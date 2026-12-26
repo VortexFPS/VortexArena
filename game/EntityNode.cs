@@ -108,6 +108,8 @@ public partial class EntityNode : Node3D, IEntityPresence
     private float _lastScale;
     private byte _lastItemAnimate;
     private bool _syncValid;
+    /// <summary>A flat icon stands still instead of floating and turning (QC ItemDraw: <c>item_simple &lt;= 0</c>).</summary>
+    public bool HoldStill { get; set; }
 
     /// <summary>Drive one frame of transform sync (called from <c>ClientWorld._Process</c>'s central loop),
     /// skipping the interop writes when nothing the sync reads has changed. An animating pickup
@@ -119,7 +121,7 @@ public partial class EntityNode : Node3D, IEntityPresence
         // Time-driven anims must re-sync every frame regardless of the dirty-gate: ItemAnimate (bob/spin pickups)
         // and ModelSpinRotate (MF_ROTATE — the pickup-key 100°/s spin main adds in SyncFromEntity, which reads the
         // render clock but is NOT coupled to ItemAnimate). Otherwise skip when nothing the sync reads changed.
-        if (e.ItemAnimate == 0 && !e.ModelSpinRotate && _syncValid
+        if ((e.ItemAnimate == 0 || HoldStill) && !e.ModelSpinRotate && _syncValid
             && e.Origin == _lastOrigin && e.Angles == _lastAngles
             && e.ScaleFactor == _lastScale && e.ItemAnimate == _lastItemAnimate)
             return; // unchanged → skip the marshalled Position/Basis/Scale writes
@@ -217,7 +219,7 @@ public partial class EntityNode : Node3D, IEntityPresence
         // wave and spins about yaw, all client-side. The bob's base offset also lifts the model clear of the
         // floor it rests on (otherwise a tall item like megahealth renders half-sunk). Resting items use absolute
         // client time so a class bobs in phase, matching QC's anim_start_time == 0 path.
-        if (Entity.ItemAnimate != 0)
+        if (Entity.ItemAnimate != 0 && !HoldStill)
         {
             float time = Api.Services is not null ? Api.Clock.Time : 0f;
             (float bobHeight, float yawSpinDeg) = ItemBobAnim.Sample(Entity.ItemAnimate, time);

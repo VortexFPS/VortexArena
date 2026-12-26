@@ -136,7 +136,7 @@ public ref struct BitReader
         public string? Value;
     }
 
-    private const int StringCacheSize = 256;
+    private const int StringCacheSize = 2048;
     private const int StringCacheMask = StringCacheSize - 1;
     private const int StringCacheMaxBytes = 128;
 

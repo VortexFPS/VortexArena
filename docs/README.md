@@ -15,6 +15,7 @@ Guides for playing, developing, operating dedicated servers, and debugging Vorte
 - **[Client Mods (WebAssembly)](MODDING.md)** — enabling, consenting to, testing, and serving sandboxed WebAssembly client mods (see also [`modding-sdk/README.md`](../modding-sdk/README.md))
 - **[Demos & Video Capture](DEMOS.md)** — recording and replaying `.xgd` demos, rewind and `demo_*` timeline commands, bookmarks, camera directors, and rendering clips to video (`--capture*`)
 - **[Legacy Xonotic Mode](LEGACY-MODE.md)** — joining stock DarkPlaces/Xonotic servers, configuration isolation, DarkPlaces audio mixer, and renderer comparison commands
+- **[Skies & Weather](ATMOSPHERE.md)** — procedural sky and weather presets, the editor panel, map keys, `target_weather`, and the quality settings
 
 ## Server Operators & Releases
 

@@ -624,18 +624,14 @@ public static class Teleporters
         return RoundHandler.RoundGateBlocks();
     }
 
-    private static float Cvar(string name, float fallback)
-    {
-        if (Api.Services is null) return fallback;
-        float v = Api.Cvars.GetFloat(name);
-        return v != 0f ? v : fallback;
-    }
+    private static float Cvar(string name, float fallback) => CvarOr(name, fallback);
 
     /// <summary>
     /// Read a float cvar but fall back to <paramref name="fallback"/> only when the cvar is unset/empty —
-    /// distinguishing "unset" (use the Base default) from an explicit "set to 0". Needed for a cvar whose
-    /// Base default is truthy but which a server may legitimately disable (e.g. <c>g_telefrags_avoid</c>),
-    /// where the plain <see cref="Cvar"/> helper would wrongly mask a deliberate 0 back to the default.
+    /// distinguishing "unset" (use the Base default) from an explicit "set to 0". Needed for cvars whose
+    /// Base default is truthy but which a server may legitimately disable (e.g. <c>g_telefrags</c>,
+    /// <c>g_telefrags_teamplay</c>, <c>g_telefrags_avoid</c>), where treating 0 as unset would wrongly mask
+    /// a deliberate 0 back to the default.
     /// </summary>
     private static float CvarOr(string name, float fallback)
     {

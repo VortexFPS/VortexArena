@@ -282,7 +282,7 @@ public sealed partial class ServerNet
                 continue;
             if (ReplayLiveSend.ItemsTime(st.ReplayLive ??= new ReplayViewerLive(), rs, _scratchWriter) == ReplayLiveAction.None)
                 continue;
-            st.ItemsTimeKey = ""; // the live path resends in full if it ever takes over again
+            st.LastItemsTimeKey = default; // the live path resends in full if it ever takes over again
             SendPacket(st.PeerId, _scratchWriter.WrittenSpan, reliable: true);
         }
         return true;

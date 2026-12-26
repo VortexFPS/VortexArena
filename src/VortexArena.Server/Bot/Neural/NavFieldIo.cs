@@ -117,7 +117,7 @@ public static class NavFieldIo
 
             return new NavField(mapName, hash, new Vector3(ox, oy, 0f), width, height, starts, counts, spans);
         }
-        catch (EndOfStreamException)
+        catch (FormatException)
         {
             return null;
         }

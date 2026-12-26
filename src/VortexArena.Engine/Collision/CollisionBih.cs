@@ -296,6 +296,12 @@ public sealed class CollisionBih
         void Visit(int leaf);
     }
 
+    public interface IBoxLeafVisitor
+    {
+        /// <summary>Visit <paramref name="leaf"/>; return false to stop traversal early.</summary>
+        bool Visit(int leaf);
+    }
+
     public interface ISweptLeafVisitor
     {
         /// <summary>Visit <paramref name="leaf"/> and tighten <paramref name="activeMins"/>/<paramref name="activeMaxs"/>
@@ -347,14 +353,103 @@ public sealed class CollisionBih
     }
 
     /// <summary>
+    /// Stationary AABB query through the BIH in exact DarkPlaces order, with zero line-clipping
+    /// or division math and early-exit support (used for <c>TestBoxStartSolid</c> / <c>NudgeOutOfSolid</c>).
+    /// Matches <see cref="WalkSwept"/> for <c>start == end</c> bit-for-bit.
+    /// </summary>
+    public void WalkBox<TVisitor>(Walker walker, Vector3 boxMins, Vector3 boxMaxs, ref TVisitor visitor)
+        where TVisitor : struct, IBoxLeafVisitor
+    {
+        if (_nodeCount == 0) return;
+        int[] stack = walker.Nodes;
+        Node[] nodes = _nodes;
+        int[] children = _children;
+        Vector3[] leafMins = _leafMins, leafMaxs = _leafMaxs;
+        Vector3 qMins = boxMins - Vector3.One;
+        Vector3 qMaxs = boxMaxs + Vector3.One;
+        int pos = 0;
+        stack[pos++] = 0;
+        while (pos != 0)
+        {
+            ref readonly Node node = ref nodes[stack[--pos]];
+            if (!CollisionWorld.BoxesOverlap(qMins, qMaxs, node.Mins, node.Maxs))
+                continue;
+            if (node.Type != Unordered)
+            {
+                if (pos > StackSize - 2) continue;
+                int axis = node.Type;
+                float bMin, bMax;
+                if (axis == 0) { bMin = boxMins.X; bMax = boxMaxs.X; }
+                else if (axis == 1) { bMin = boxMins.Y; bMax = boxMaxs.Y; }
+                else { bMin = boxMins.Z; bMax = boxMaxs.Z; }
+                if (bMin <= node.BackMax) stack[pos++] = node.Back;
+                if (bMax >= node.FrontMin) stack[pos++] = node.Front;
+                continue;
+            }
+            if (!CollisionWorld.BoxesOverlap(boxMins, boxMaxs, node.Mins, node.Maxs))
+                continue;
+            int last = node.FirstChild + node.ChildCount;
+            for (int i = node.FirstChild; i < last; i++)
+            {
+                int leaf = children[i];
+                if (CollisionWorld.BoxesOverlap(qMins, qMaxs, leafMins[leaf], leafMaxs[leaf]))
+                {
+                    if (!visitor.Visit(leaf))
+                        return;
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Descend from the root to the deepest BIH node that strictly contains [<paramref name="boxMins"/>,
+    /// <paramref name="boxMaxs"/>] on one side of every ancestor split without clipping, or -1 if disjoint
+    /// from the root. Starting <see cref="WalkSwept"/> at this node visits the exact same leaves in exact
+    /// DarkPlaces order while amortizing upper-tree traversal across a batch of co-located rays.
+    /// </summary>
+    public int FindEnclosingNode(Vector3 boxMins, Vector3 boxMaxs)
+    {
+        if (_nodeCount == 0) return -1;
+        Node[] nodes = _nodes;
+        Vector3 qMins = boxMins - Vector3.One;
+        Vector3 qMaxs = boxMaxs + Vector3.One;
+        int cur = 0;
+        while (true)
+        {
+            ref readonly Node node = ref nodes[cur];
+            if (!CollisionWorld.BoxesOverlap(qMins, qMaxs, node.Mins, node.Maxs))
+                return -1;
+            if (node.Type == Unordered)
+                return cur;
+            int axis = node.Type;
+            float bMin, bMax;
+            if (axis == 0) { bMin = boxMins.X; bMax = boxMaxs.X; }
+            else if (axis == 1) { bMin = boxMins.Y; bMax = boxMaxs.Y; }
+            else { bMin = boxMins.Z; bMax = boxMaxs.Z; }
+
+            if (bMax < node.FrontMin && bMax <= node.BackMax)
+            {
+                cur = node.Back;
+                continue;
+            }
+            if (bMin > node.BackMax && bMin >= node.FrontMin)
+            {
+                cur = node.Front;
+                continue;
+            }
+            return cur;
+        }
+    }
+
+    /// <summary>
     /// Inline swept BIH walk in exact DarkPlaces order, dynamically pruning subtrees and leaves
     /// outside <c>[activeMins, activeMaxs]</c> as the visitor shortens the trace on hits.
     /// </summary>
     public void WalkSwept<TVisitor>(Walker walker, Vector3 start, Vector3 end, Vector3 mins, Vector3 maxs,
-        Vector3 activeMins, Vector3 activeMaxs, ref TVisitor visitor)
+        Vector3 activeMins, Vector3 activeMaxs, ref TVisitor visitor, int rootNode = 0)
         where TVisitor : struct, ISweptLeafVisitor
     {
-        if (_nodeCount == 0) return;
+        if (_nodeCount == 0 || rootNode < 0) return;
         int[] stack = walker.Nodes;
         Vector3[] starts = walker.Starts, ends = walker.Ends;
         Node[] nodes = _nodes;
@@ -363,7 +458,7 @@ public sealed class CollisionBih
         int pos = 0;
         starts[pos] = start;
         ends[pos] = end;
-        stack[pos++] = 0;
+        stack[pos++] = rootNode;
         Vector3 one = Vector3.One;
         while (pos != 0)
         {
@@ -377,22 +472,47 @@ public sealed class CollisionBih
             {
                 if (pos > StackSize - 2) continue;
                 int axis = node.Type;
-                float s = Axis(nodeStart, axis), e = Axis(nodeEnd, axis);
-                float d1 = node.BackMax - Axis(mins, axis) - s;
-                float d2 = node.BackMax - Axis(mins, axis) - e;
-                float d3 = s - (node.FrontMin - Axis(maxs, axis));
-                float d4 = e - (node.FrontMin - Axis(maxs, axis));
-                float f = 1.0f / (e - s);
-                if (!(d1 < 0 && d2 < 0))
+                float s, e, mMin, mMax;
+                if (axis == 0) { s = nodeStart.X; e = nodeEnd.X; mMin = mins.X; mMax = maxs.X; }
+                else if (axis == 1) { s = nodeStart.Y; e = nodeEnd.Y; mMin = mins.Y; mMax = maxs.Y; }
+                else { s = nodeStart.Z; e = nodeEnd.Z; mMin = mins.Z; mMax = maxs.Z; }
+                float backBound = node.BackMax - mMin;
+                float frontBound = node.FrontMin - mMax;
+                float d1 = backBound - s;
+                float d2 = backBound - e;
+                float d3 = s - frontBound;
+                float d4 = e - frontBound;
+                bool backOpen = !(d1 < 0f && d2 < 0f);
+                bool frontOpen = !(d3 < 0f && d4 < 0f);
+                bool needBackClip = backOpen && (d1 < 0f || d2 < 0f);
+                bool needFrontClip = frontOpen && (d3 < 0f || d4 < 0f);
+                float f = (needBackClip || needFrontClip) ? 1.0f / (e - s) : 0f;
+                if (backOpen)
                 {
-                    starts[pos] = d1 < 0 ? Lerp(nodeStart, d1 * f, nodeEnd) : nodeStart;
-                    ends[pos] = d1 >= 0 && d2 < 0 ? Lerp(nodeStart, d1 * f, nodeEnd) : nodeEnd;
+                    if (needBackClip)
+                    {
+                        starts[pos] = d1 < 0f ? Lerp(nodeStart, d1 * f, nodeEnd) : nodeStart;
+                        ends[pos] = d1 >= 0f && d2 < 0f ? Lerp(nodeStart, d1 * f, nodeEnd) : nodeEnd;
+                    }
+                    else
+                    {
+                        starts[pos] = nodeStart;
+                        ends[pos] = nodeEnd;
+                    }
                     stack[pos++] = node.Back;
                 }
-                if (!(d3 < 0 && d4 < 0))
+                if (frontOpen)
                 {
-                    starts[pos] = d3 < 0 ? Lerp(nodeStart, -d3 * f, nodeEnd) : nodeStart;
-                    ends[pos] = d3 >= 0 && d4 < 0 ? Lerp(nodeStart, -d3 * f, nodeEnd) : nodeEnd;
+                    if (needFrontClip)
+                    {
+                        starts[pos] = d3 < 0f ? Lerp(nodeStart, -d3 * f, nodeEnd) : nodeStart;
+                        ends[pos] = d3 >= 0f && d4 < 0f ? Lerp(nodeStart, -d3 * f, nodeEnd) : nodeEnd;
+                    }
+                    else
+                    {
+                        starts[pos] = nodeStart;
+                        ends[pos] = nodeEnd;
+                    }
                     stack[pos++] = node.Front;
                 }
                 continue;

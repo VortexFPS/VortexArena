@@ -84,6 +84,15 @@ public sealed partial class EditorGrid : MeshInstance3D
     private ShaderMaterial? _material;
     private EditorController? _controller;
 
+    private int _cachedCvarVer = int.MinValue;
+    private bool _cachedEnabled;
+    private float _cachedSize = 64f, _cachedMajorEvery = 8f, _cachedFadeStart = 1024f, _cachedFadeEnd = 6144f;
+    private bool _pushedOnce;
+    private float _pushedSize, _pushedMajorEvery, _pushedFadeStart, _pushedFadeEnd, _pushedAlphaScale;
+    private bool _pushedHlActive;
+    private Vector4 _pushedHlPlane;
+    private Vector3 _pushedHlColor;
+
     /// <summary>Point the grid at the editor controller so it can tint the plane under the crosshair.</summary>
     public void Attach(EditorController controller) => _controller = controller;
 
@@ -125,17 +134,52 @@ public sealed partial class EditorGrid : MeshInstance3D
         if (_material is null)
             return;
 
-        bool enabled = _controller is { Active: true } && Cvar(CvarEnabled, 0f) != 0f;
+        if (_controller is not { Active: true })
+        {
+            if (Visible) Visible = false;
+            return;
+        }
+
+        if (Menu.MenuState.Cvars is { } cvars)
+        {
+            int ver = cvars.ChangeVersion;
+            if (ver == 0 || ver != _cachedCvarVer)
+            {
+                _cachedCvarVer = ver;
+                _cachedEnabled = Cvar(CvarEnabled, 0f) != 0f;
+                _cachedSize = Mathf.Clamp(Cvar(CvarSize, 64f), MinSize, MaxSize);
+                _cachedMajorEvery = MathF.Max(1f, Cvar(CvarMajorEvery, 8f));
+                _cachedFadeStart = MathF.Max(0f, Cvar(CvarFadeStart, 1024f));
+                _cachedFadeEnd = MathF.Max(1f, Cvar(CvarFadeEnd, 6144f));
+            }
+        }
+
+        bool enabled = _cachedEnabled;
         if (Visible != enabled)
             Visible = enabled;
         if (!enabled)
             return;
 
-        float size = Mathf.Clamp(Cvar(CvarSize, 64f), MinSize, MaxSize);
-        _material.SetShaderParameter(GridSizeUniform, size);
-        _material.SetShaderParameter(MajorEveryUniform, MathF.Max(1f, Cvar(CvarMajorEvery, 8f)));
-        _material.SetShaderParameter(FadeStartUniform, MathF.Max(0f, Cvar(CvarFadeStart, 1024f)));
-        _material.SetShaderParameter(FadeEndUniform, MathF.Max(1f, Cvar(CvarFadeEnd, 6144f)));
+        if (!_pushedOnce || _pushedSize != _cachedSize)
+        {
+            _pushedSize = _cachedSize;
+            _material.SetShaderParameter(GridSizeUniform, _cachedSize);
+        }
+        if (!_pushedOnce || _pushedMajorEvery != _cachedMajorEvery)
+        {
+            _pushedMajorEvery = _cachedMajorEvery;
+            _material.SetShaderParameter(MajorEveryUniform, _cachedMajorEvery);
+        }
+        if (!_pushedOnce || _pushedFadeStart != _cachedFadeStart)
+        {
+            _pushedFadeStart = _cachedFadeStart;
+            _material.SetShaderParameter(FadeStartUniform, _cachedFadeStart);
+        }
+        if (!_pushedOnce || _pushedFadeEnd != _cachedFadeEnd)
+        {
+            _pushedFadeEnd = _cachedFadeEnd;
+            _material.SetShaderParameter(FadeEndUniform, _cachedFadeEnd);
+        }
 
         // Tint the grid ON the face being worked with, so the plane you are about to move reads distinctly from
         // the rest of the world grid. Uses the DRAG selection while dragging (that is the plane actually moving)
@@ -164,12 +208,29 @@ public sealed partial class EditorGrid : MeshInstance3D
 
         // The ortho view carries the geometry as a wireframe, so a full-strength grid competes with it there.
         float alphaScale = _controller?.Ortho is { IsOpen: true } ? EditorOrthoView.GridAlphaScale : 1f;
-        _material.SetShaderParameter(MinorAlphaUniform, 0.20f * alphaScale);
-        _material.SetShaderParameter(MajorAlphaUniform, 0.42f * alphaScale);
+        if (!_pushedOnce || _pushedAlphaScale != alphaScale)
+        {
+            _pushedAlphaScale = alphaScale;
+            _material.SetShaderParameter(MinorAlphaUniform, 0.20f * alphaScale);
+            _material.SetShaderParameter(MajorAlphaUniform, 0.42f * alphaScale);
+        }
 
-        _material.SetShaderParameter(HlActiveUniform, active ? 1f : 0f);
-        _material.SetShaderParameter(HlPlaneUniform, plane);
-        _material.SetShaderParameter(HlColorUniform, tint);
+        if (!_pushedOnce || _pushedHlActive != active)
+        {
+            _pushedHlActive = active;
+            _material.SetShaderParameter(HlActiveUniform, active ? 1f : 0f);
+        }
+        if (!_pushedOnce || _pushedHlPlane != plane)
+        {
+            _pushedHlPlane = plane;
+            _material.SetShaderParameter(HlPlaneUniform, plane);
+        }
+        if (!_pushedOnce || _pushedHlColor != tint)
+        {
+            _pushedHlColor = tint;
+            _material.SetShaderParameter(HlColorUniform, tint);
+        }
+        _pushedOnce = true;
     }
 
     private static float Cvar(string name, float fallback)

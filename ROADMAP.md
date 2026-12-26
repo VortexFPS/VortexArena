@@ -11,8 +11,8 @@ Vortex Arena is built in the open across three major release milestones—from a
 
 | Milestone | Status | Features | Checklist progress |
 |---|---|---|---|
-| [**Alpha**](#alpha) | In Progress | 7 (6 active, 0 complete) | 10/33 (30%) |
-| [**Beta**](#beta) | Planned | 11 (2 active, 0 complete) | 2/44 (5%) |
+| [**Alpha**](#alpha) | In Progress | 7 (6 active, 0 complete) | 11/33 (33%) |
+| [**Beta**](#beta) | Planned | 11 (2 active, 0 complete) | 4/46 (9%) |
 | [**1.0**](#10) | Planned | 7 planned | 0/29 (0%) |
 
 ---
@@ -55,7 +55,7 @@ Let mappers build, texture, light, validate, and playtest .vmap arenas directly 
 - [x] Visual editor HUD, multi-workspace workflow (Blocks, Fly, Radiant, Decorate), shape builders, live map checker, and editor settings menu
 - [ ] Merge the editor overhaul to main and complete live interactive usability and playtest passes
 - [ ] Bake rendering occluders for .vmap builds and finish .map interop export with layer flattening
-- [ ] Complete co-editing sync (host document handshake on join and guest-local undo)
+- [x] Complete co-editing sync (host document handshake on join and guest-local undo)
 
 *Related:* [Map editor backlog](https://github.com/VortexFPS/VortexArena/blob/main/planning/map-editor-backlog.md)
 
@@ -126,7 +126,9 @@ Let modified or newer servers safely push client-side UI, HUD, and presentation 
 Mature the theme-driven procedural map decorator into a complete production system that dresses blockouts into detailed, competitively readable arenas.
 
 - [x] Core room/architecture analyzer, deterministic solver, fairness checker, theme packs, and headless ./vx decorate CLI
+- [x] Generate-then-edit workflow (automatic detection, then click, drag, add, erase and paint single decorations)
 - [ ] Expand architectural kit geometry, surface weathering/overgrowth layers, lighting integration, and environmental detail across all themes
+- [x] Procedural skies (67 presets with whole landscapes and planets around the map) and changing weather, with presets and sliders in the editor
 - [ ] Refine competitive fairness and silhouette-clarity guarantees across rooms, doorways, and sightlines
 - [ ] Publish creator documentation and polished tools for authoring custom community themes
 

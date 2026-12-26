@@ -1,8 +1,9 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using Godot;
 using VortexArena.Formats.Vfs;
 using VortexArena.Formats.Vmap;
+using VortexArena.Formats.Lighting;
 using VortexArena.Common;            // GameInit
 using VortexArena.Common.Framework;
 using VortexArena.Common.Gameplay;   // Player (LocalServerPlayer)
@@ -64,10 +65,16 @@ public sealed partial class NetGame : Node3D
     /// <summary>The default VortexArena/Xonotic game port (DP <c>port</c> 26000).</summary>
     public const int DefaultPort = 26000;
 
+    /// <summary>How many ports above the chosen one a listen server tries when its bind loses a race.</summary>
+    private const int ListenPortRetrySpan = 100;
+
     // --- configuration (set via the factory helpers before the node enters the tree) ---
     private bool _isListenServer;
     private string _host = "127.0.0.1";
     private int _port = DefaultPort;
+    /// <summary>True when the host port was chosen automatically (no <c>--port</c>), so a windowed listen server
+    /// may move to the next free port if another program binds this one while the map loads. See StartListenServer.</summary>
+    private bool _portMayMove;
     private string _map = "";
     private string _gametype = "dm";
     private int _botCount;
@@ -135,7 +142,9 @@ public sealed partial class NetGame : Node3D
     // The editor renders the world from the EDITABLE document, not the compiled BSP. Without this the textured
     // geometry never reflects an edit: the overlay outline moves and the wall stays put.
     private Node3D? _editorMapRoot;
+    private Func<int, WarpzoneCamera.Pose?>? _monitorPose;
     private int _editorMapVersion = -1;
+    private bool _initialEditorBuildGcDone;
     private int _editorMapModeKey = -1;
     private int _editorMapGeometryVersion = -1;
     private VortexArena.Formats.Vmap.VmapDocument? _editorMapDocument;
@@ -149,11 +158,32 @@ public sealed partial class NetGame : Node3D
 
     // K2: per-chunk collision tracking so block edits swap ONLY dirty block chunks in place.
     private uint _lastEditorBlockCollisionVersion;
-    private readonly System.Collections.Generic.Dictionary<VortexArena.Formats.Vmap.ChunkCoord, uint> _syncedCollisionBlockChunks = new();
+    private readonly System.Collections.Generic.Dictionary<VortexArena.Formats.Vmap.ChunkCoord, ulong> _syncedCollisionBlockChunks = new();
     private int _syncedCollisionBlockSize = VortexArena.Formats.Vmap.VmapBlockLayer.DefaultBlockSize;
 
     /// <summary>The editor's live light rig (design doc §10.1 rung 1); null when lighting is off.</summary>
     private Vmap.EditorLighting? _editorLights;
+    private Vmap.VmapMapBuilder.BackgroundWorldBuild? _bgWorldBuild;
+    private Vmap.VmapMapBuilder.BackgroundDirtyCellBuild? _bgDirtyCellBuild;
+    private System.Collections.Generic.HashSet<(int X, int Y, int Z)>? _inflightDirtyCells;
+    private bool _inflightDirtyFullRebuild;
+    private Vmap.EditorLighting? _bgWorldLights;
+    private const double EditorWorldUploadBudgetMs = 6.0;
+
+    // Speculative background playtest collision pre-build (debounced while idle in free-fly edit mode) so
+    // entering PLAYTEST after editing brushes swaps in the fresh CollisionWorld in <0.1 ms instead of 40-90 ms.
+    // Uses VmapCollisionBuilder.IncrementalSnapshot (harvesting immutable cached Brush references in ~0.4 ms
+    // slices with ~0.6 MB total instead of ~300 MB VmapDocumentSnapshot hydration on 75K-brush maps).
+    private System.Threading.Tasks.Task<BspCollisionBuilder.Result>? _bgCollisionTask;
+    private VmapCollisionBuilder.IncrementalSnapshot? _bgCollisionCapture;
+    private VortexArena.Formats.Vmap.VmapDocument? _bgCollisionDoc;
+    private int _bgCollisionCaptureVersion = -1;
+    private int _bgCollisionVersion = -1;
+    private uint _bgCollisionBlockVersion;
+    private int _bgCollisionBlockSize = VortexArena.Formats.Vmap.VmapBlockLayer.DefaultBlockSize;
+    private System.Collections.Generic.Dictionary<VortexArena.Formats.Vmap.ChunkCoord, ulong>? _bgCollisionBlockChunks;
+    private int _bgCollisionObservedGeomVersion = -1;
+    private ulong _bgCollisionEditAtMs;
 
     /// <summary>Wall clock at bake start, for the timing line (ms since engine start).</summary>
     private ulong _bakeClock;
@@ -178,6 +208,10 @@ public sealed partial class NetGame : Node3D
     }
     private RadarPanel _radar = null!;
     private bool _radarBindHeld;
+    private VortexArena.Game.Hud.WeaponWheelOverlay? _weaponWheel;
+    private AudioStreamPlayer? _chatSoundPlayer;
+    private AudioStream? _chatSoundPublic, _chatSoundTeam;
+    private string _chatSoundPublicFile = "", _chatSoundTeamFile = "";
     private NetHud _hud = null!;                 // crosshair + health/armor readout (the always-on lightweight HUD)
     private VortexArena.Game.Hud.ReplayControlBar? _replayBar; // [T63·P2] demo replay: scrub/pause/speed bar (replay only)
     // The full CSQC HUD panel set (weapon bar / ammo / kill-feed / centerprint / timer) on the net play path —
@@ -194,7 +228,6 @@ public sealed partial class NetGame : Node3D
     private MapClientVisualSettings _lastServerMapVisualSuggestions;
     private bool _clientMapLoaded;                                         // a pure --connect client has loaded the server's map (render + prediction collision) — one-shot
     private VortexArena.Game.Client.PortalRenderer? _portalRenderer;      // see-through warpzone portal render (listen host)
-    private VortexArena.Game.Client.PortalDiscRenderer? _portalDiscRenderer; // warpzone portal DISC (skinned model) — listen host, reads the same AmbientManager zones
     private VortexArena.Game.Client.NadeOrbRenderer? _orbRenderer;        // 3D nade orb effect models (heal/ammo/entrap/veil/darkness) — fed by the entity stream, read for the in-orb color flash
     private VortexArena.Game.Client.ShowNamesLayer? _shownamesLayer; // [T68] floating player name + health/armor tags
     private VortexArena.Game.Client.HitSound? _hitSound;          // client-side hit-confirmation beep (cl_hitsound modes 0-3)
@@ -301,6 +334,7 @@ public sealed partial class NetGame : Node3D
     // DP's impulse-down bit for every move button (BindTable.TapLatch): a press since the last sampled command is
     // in that command even when the key is already up again — a +jump on the mouse wheel, a short side-button click.
     private readonly BindTable.TapLatch _tapLatch = new();
+    private readonly BindTable.ShiftFlyGuard _shiftFly = new();
 
     // Local fire prediction (cl_predictfire, default on): a client-side refire clock that fires the view-model
     // muzzle flash + a local fire SOUND on every shot the moment the player fires (not just the first), so
@@ -419,6 +453,7 @@ public sealed partial class NetGame : Node3D
     // teardown frees this node, so clearing it would let a second OnConnectionFailed reach a Shell that has
     // already torn the match down and moved on.
     private ulong _connectDeadlineMsec;
+    private ulong _connectCheckedMsec;      // when the deadline was last looked at, to notice a frame that blocked
     private bool _connectFailed;
 
     /// <summary>True when this node is hosting a listen server (vs a pure remote <c>--connect</c> client).</summary>
@@ -613,11 +648,12 @@ public sealed partial class NetGame : Node3D
         int port = DefaultPort, string playerName = "player", string serverName = "Vortex Arena Listen Server",
         VirtualFileSystem? vfs = null, VortexArena.Engine.Simulation.CvarService? cvars = null,
         string campaignName = "", int campaignIndex = 0, AssetLoader? sharedAssets = null,
-        IReadOnlyDictionary<string, string>? matchLimitOverrides = null)
+        IReadOnlyDictionary<string, string>? matchLimitOverrides = null, bool portMayMove = false)
     {
         _isListenServer = true;
         _host = "127.0.0.1";
         _port = port;
+        _portMayMove = portMayMove;
         _map = map ?? "";
         _gametype = string.IsNullOrWhiteSpace(gametype) ? "dm" : gametype;
         _botCount = Math.Max(0, botCount);
@@ -686,6 +722,8 @@ public sealed partial class NetGame : Node3D
 
         // O5: wall-clock accounting for the load blocks (see LoadTimeline for why this is not Prof.Sample).
         LoadTimeline.Begin(_isListenServer ? $"host {_map}" : $"connect {_host}");
+        if (_isListenServer && !_dedicatedSlim && !_dedicatedNoClient)
+            _assets?.Assets.BeginLevel(_map);
         _lastLoadYieldTicks = System.Diagnostics.Stopwatch.GetTimestamp(); // capture-audit: load pacing (yield frames during the load), before a capture's seek
 
         // Start multi-core load prewarming at t=0: Wave 0 (EffectInfo + ParticleFont + server cfg snapshot)
@@ -727,27 +765,28 @@ public sealed partial class NetGame : Node3D
         {
         if (_isListenServer)
         {
-            LoadingScreen?.BeginStage("Loading map…", 0.30f, 4.0f);
+            LoadingScreen?.BeginStage("Loading the map", 0.30f, 4.0f);
             await YieldForLoadingFrame();
             if (!IsInsideTree()) return;
 
             using (LoadTimeline.Phase("server.start"))
                 StartListenServer();
+            if (_compilerRejected) return;
 
-            LoadingScreen?.BeginStage("Booting world…", 0.42f, 0.5f);
+            LoadingScreen?.BeginStage("Starting the match", 0.42f, 0.5f);
             await YieldIfDueAsync();
             if (!IsInsideTree()) return;
         }
         else
         {
-            LoadingScreen?.BeginStage("Preparing client…", 0.30f, 0.5f);
+            LoadingScreen?.BeginStage("Getting ready", 0.30f, 0.5f);
             await YieldForLoadingFrame();
             if (!IsInsideTree()) return;
 
             using (LoadTimeline.Phase("client.boot"))
                 BootClientFacade();
 
-            LoadingScreen?.BeginStage("Resolving server…", 0.42f, 0.5f);
+            LoadingScreen?.BeginStage("Finding the server", 0.42f, 0.5f);
             await YieldIfDueAsync();
             if (!IsInsideTree()) return;
         }
@@ -758,7 +797,7 @@ public sealed partial class NetGame : Node3D
             using (LoadTimeline.Phase("client.start"))
                 StartClient();
 
-        LoadingScreen?.BeginStage("Setting up renderer…", 0.55f, 1.0f);
+        LoadingScreen?.BeginStage("Building the map", 0.55f, 1.0f);
         await YieldIfDueAsync();
         if (!IsInsideTree()) return;
 
@@ -795,7 +834,7 @@ public sealed partial class NetGame : Node3D
             }
         }
 
-        LoadingScreen?.BeginStage("Starting music…", 0.62f, 0.3f);
+        LoadingScreen?.BeginStage("Starting the music", 0.62f, 0.3f);
         if (!IsInsideTree()) return;
 
         // Map music: read the cdtrack from the mapinfo file (VFS) and wire a MusicPlayer into the render tree.
@@ -805,7 +844,7 @@ public sealed partial class NetGame : Node3D
             using (LoadTimeline.Phase("music"))
                 SetupMusic();
 
-        LoadingScreen?.BeginStage("Precaching weapon models…", 0.82f, 3.0f);
+        LoadingScreen?.BeginStage("Loading weapons", 0.82f, 3.0f);
         // Submit one loading frame right after SetupRender/SetupCameraAndHud (when all map textures, lightmaps,
         // world meshes, and portal shaders are queued, and heavy main-thread scene/HUD construction is done) so
         // Godot's separate Render Thread drains GPU uploads and compiles world/portal PSOs IN PARALLEL with
@@ -827,7 +866,7 @@ public sealed partial class NetGame : Node3D
         // Dedicated-slim: pure client warm — the server plays no audio and renders no players; skip it all.
         if (!_dedicatedSlim)
         {
-            LoadingScreen?.BeginStage("Precaching sounds…", 0.87f, 1.5f);
+            LoadingScreen?.BeginStage("Loading players and sounds", 0.87f, 1.5f);
             if (!IsInsideTree()) return;
             LoadTimeline.Handle soundPhase = LoadTimeline.Open("precache.sounds+models");
             await PrecacheCombatSoundsAndModelsAsync();
@@ -866,7 +905,18 @@ public sealed partial class NetGame : Node3D
                         var itemWarms = BuildItemWarmupInstances();
                         _deferredGpuWarmNodes.AddRange(itemWarms);
                         _render.Water.PrepareForGpuWarm(GetViewport(), _deferredGpuWarmNodes);
-                        VortexArena.Game.Client.GpuWarmPass.AppendExtraMultiMeshAndTier1Warmups(itemWarms, _deferredGpuWarmNodes);
+                        VortexArena.Game.Client.GpuWarmPass.AppendExtraMultiMeshAndTier1Warmups(
+                            itemWarms, _deferredGpuWarmNodes, portalGunExpected: IsPortalGunExpectedInMatch());
+                    }
+                    if (IsEditorGametype)
+                    {
+                        using (LoadTimeline.Phase("warm.decor"))
+                        {
+                            _deferredGpuWarmNodes.AddRange(Decor.DecorRenderer.BuildWarmupInstances());
+                            _deferredGpuWarmNodes.AddRange(Vmap.VmapMapBuilder.BuildEditorShaderWarmupInstances());
+                            if (_preloadedEditorDoc is not null && _assets is not null)
+                                _deferredGpuWarmNodes.AddRange(Vmap.VmapMapBuilder.BuildEditorDocumentOverlayWarmups(_preloadedEditorDoc, _assets.Assets));
+                        }
                     }
                 }
                 // All prewarmed assets are now consumed; shut down load worker threads before GPU PSO warm.
@@ -900,9 +950,9 @@ public sealed partial class NetGame : Node3D
         // Dedicated-slim: never — the idle warmer would decode the ENTIRE registered sound set + 5 player models
         // into a server that plays/renders none of it.
         if (!_dedicatedSlim)
-            GetTree().CreateTimer(IdleWarmupDelaySeconds).Timeout += () => { if (IsInsideTree()) StartIdleWarmup(); };
+            GetTree().CreateTimer(IdleWarmupDelaySeconds).Timeout += () => { if (IsMatchAlive()) StartIdleWarmup(); };
 
-        LoadingScreen?.BeginStage("Connecting…", 0.90f, 0.5f);
+        LoadingScreen?.BeginStage("Connecting", 0.90f, 0.5f);
 
         // Keep the cursor FREE during load: the per-frame reassert in _Process grabs it for mouse-look the frame
         // the local player spawns (gated on LoadingScreen going null), so there's nothing to capture here — and
@@ -935,6 +985,8 @@ public sealed partial class NetGame : Node3D
         {
             using (LoadTimeline.Phase("gc.cleanup"))
                 GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: false);
+            await ForgetEarlierLevelAsync();
+            if (!IsInsideTree()) return;
         }
 
         // Engage SustainedLowLatency GC mode for live client gameplay so blocking Gen-2 stop-the-world sweeps
@@ -1022,12 +1074,20 @@ public sealed partial class NetGame : Node3D
             // past and be failed instantly, before its first packet. Clearing it here means the next
             // not-yet-accepted frame arms a fresh one and the watchdog measures the handshake actually in
             // flight, with no coordination needed from whoever triggers the reconnect.
-            _connectDeadlineMsec = 0UL;
+            _connectDeadlineMsec = _connectCheckedMsec = 0UL;
             return;
         }
+        // One long frame is this side being busy, not the server being silent. The first lit build of a large map in
+        // the editor can hold a frame for 20 to 45 seconds, and the answer of a listen server waits behind it, so such
+        // a frame moves the deadline instead of using it up.
+        ulong now = Time.GetTicksMsec(); // capture-audit: connect timeout: only decides when a failed connect is given up
+        ulong blocked = _connectCheckedMsec == 0UL ? 0UL : now - _connectCheckedMsec;
+        _connectCheckedMsec = now;
         if (_connectDeadlineMsec == 0UL)
-            _connectDeadlineMsec = Time.GetTicksMsec() + (ulong)(ConnectTimeoutSeconds * 1000f); // capture-audit: connect timeout: only decides when a failed connect is given up
-        else if (Time.GetTicksMsec() >= _connectDeadlineMsec) // capture-audit: connect timeout
+            _connectDeadlineMsec = now + (ulong)(ConnectTimeoutSeconds * 1000f);
+        else if (blocked > 1000UL)
+            _connectDeadlineMsec += blocked;
+        else if (now >= _connectDeadlineMsec)
             FailConnection("Couldn't connect to the server.");
     }
 
@@ -1049,6 +1109,45 @@ public sealed partial class NetGame : Node3D
         if (!IsInsideTree()) return;
         await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
         _lastLoadYieldTicks = System.Diagnostics.Stopwatch.GetTimestamp(); // capture-audit: load pacing (yield frames during the load), before a capture's seek
+    }
+
+    /// <summary>
+    /// Forgets the wall materials and textures only earlier levels used. The asset system is shared by every match
+    /// and by the menu, so without this each new map leaves 130-180 MB of video memory behind for good. Runs behind
+    /// the loading screen, after a full collection, and only when the map differs from the one before.
+    /// </summary>
+    private async System.Threading.Tasks.Task ForgetEarlierLevelAsync()
+    {
+        if (_assets?.Assets is not { LevelTrimDue: true } assets)
+            return;
+        long began = System.Diagnostics.Stopwatch.GetTimestamp(); // capture-audit: level-trim load timing log before capture starts
+        // The old meshes hold their materials, and those their textures, until the finalizers have run.
+        if (!await DrainFinalizersAsync()) return;
+        int materials = assets.ForgetUnreferencedMaterials();
+        GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: false);
+        if (!await DrainFinalizersAsync()) return;
+        (int textures, long bytes) = assets.ForgetUnreferencedTextures();
+        assets.EndLevelTrim();
+        double ms = System.Diagnostics.Stopwatch.GetElapsedTime(began).TotalMilliseconds; // capture-audit: level-trim load timing log before capture starts
+        LoadTimeline.Mark("assets.trim", ms);
+        GD.Print(string.Create(System.Globalization.CultureInfo.InvariantCulture,
+            $"[NetGame] earlier level: {materials} materials and {textures} textures forgotten (about {bytes / 1048576.0:0} MB) in {ms:0} ms"));
+    }
+
+    /// <summary>Lets pending finalizers finish while frames keep running: a Godot wrapper's finalizer can queue a
+    /// render command, so waiting for it on this thread could deadlock. False when the node left the tree or the
+    /// queue took too long; the trim is then left for the next load.</summary>
+    private async System.Threading.Tasks.Task<bool> DrainFinalizersAsync()
+    {
+        long began = System.Diagnostics.Stopwatch.GetTimestamp(); // capture-audit: level-trim finalizer drain timeout before capture starts
+        var drain = System.Threading.Tasks.Task.Run(GC.WaitForPendingFinalizers);
+        while (!drain.IsCompleted)
+        {
+            if (!IsInsideTree() || System.Diagnostics.Stopwatch.GetElapsedTime(began).TotalSeconds > 2) // capture-audit: level-trim finalizer drain timeout before capture starts
+                return false;
+            await YieldForLoadingFrame();
+        }
+        return IsInsideTree();
     }
 
     /// <summary>Time-sliced loading yield: repaints the loading bar at ~4 Hz without burning extra full-3D
@@ -1078,11 +1177,11 @@ public sealed partial class NetGame : Node3D
         {
             string botFile = _sharedCvars?.GetString("bot_config_file") ?? string.Empty;
             if (string.IsNullOrWhiteSpace(botFile)) botFile = "bots.txt";
-            if (_vfs.Exists(botFile))
+            if (_vfs.BaseExists(botFile))
             {
                 try
                 {
-                    foreach (string rawLine in _vfs.ReadText(botFile).Split('\n'))
+                    foreach (string rawLine in (_vfs.ReadBaseText(botFile) ?? "").Split('\n'))
                     {
                         string line = rawLine.TrimEnd('\r');
                         if (line.Length == 0 || line.StartsWith("//", System.StringComparison.Ordinal)
@@ -1102,7 +1201,7 @@ public sealed partial class NetGame : Node3D
     /// <summary>Free any unconsumed detached warm nodes (e.g. if _Ready exits early before GPU warm).</summary>
     private void FreeDeferredGpuWarmNodes()
     {
-        if (_deferredGpuWarmNodes.Count == 0)
+        if (_deferredGpuWarmNodes.Count == 0 && _prewarmedPoolPlayers.Count == 0)
             return;
         var kept = new System.Collections.Generic.HashSet<Node3D>();
         foreach ((Node3D Node, Transform3D Attach) v in _viewEquipCache.Values)
@@ -1111,6 +1210,13 @@ public sealed partial class NetGame : Node3D
             if (!kept.Contains(r) && GodotObject.IsInstanceValid(r) && r.GetParent() is null)
                 r.QueueFree();
         _deferredGpuWarmNodes.Clear();
+        foreach (PlayerModel pm in _prewarmedPoolPlayers)
+            if (GodotObject.IsInstanceValid(pm) && pm.GetParent() is null)
+            {
+                pm.ReleaseSkeleton();
+                pm.QueueFree();
+            }
+        _prewarmedPoolPlayers.Clear();
     }
 
     /// <summary>Run ONE unified GPU warm pass over all deferred warm instances (effects, projectiles, items,
@@ -1125,6 +1231,10 @@ public sealed partial class NetGame : Node3D
         var kept = new System.Collections.Generic.HashSet<Node3D>();
         foreach ((Node3D Node, Transform3D Attach) v in _viewEquipCache.Values)
             kept.Add(v.Node);
+        var pooledPlayers = new System.Collections.Generic.List<PlayerModel>(_prewarmedPoolPlayers);
+        _prewarmedPoolPlayers.Clear();
+        foreach (PlayerModel pm in pooledPlayers)
+            kept.Add(pm);
 
         var tcs = new System.Threading.Tasks.TaskCompletionSource(
             System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1133,10 +1243,22 @@ public sealed partial class NetGame : Node3D
             foreach (Node3D r in batch)
                 if (!kept.Contains(r) && GodotObject.IsInstanceValid(r))
                     r.QueueFree();
+            foreach (PlayerModel pm in pooledPlayers)
+            {
+                if (GodotObject.IsInstanceValid(pm))
+                {
+                    if (_render is not null && GodotObject.IsInstanceValid(_render))
+                        _render.SeedPooledPlayerModel(pm);
+                    else
+                        pm.QueueFree();
+                }
+            }
             tcs.TrySetResult();
-        });
+        }, warmEditorPostProcess: IsEditorGametype);
         await tcs.Task;
     }
+
+    private readonly System.Collections.Generic.List<PlayerModel> _prewarmedPoolPlayers = new();
 
     /// <summary>
     /// Boot the listen server: build the map (or a test floor), stand up a <see cref="GameWorld"/> on it,
@@ -1206,6 +1328,7 @@ public sealed partial class NetGame : Node3D
                     try
                     {
                         _preloadedEditorDoc = VortexArena.Formats.Vmap.VmapPackage.Read(saved);
+                        VortexArena.Formats.Vmap.BspToVmap.RestoreMeshes(_preloadedEditorDoc, bsp);
                         VortexArena.Common.Diagnostics.Log.Info($"editor: reopened {saved}");
                     }
                     catch (Exception ex)
@@ -1225,7 +1348,7 @@ public sealed partial class NetGame : Node3D
                 _preloadedEditorDoc ??= VortexArena.Formats.Vmap.BspToVmap.Import(
                     bsp, _map, $"maps/{_map}.bsp", sourceHash: "", droppedSubmodels: _droppedSubmodels);
 
-                built = Vmap.EditorWorldCollision.Build(_preloadedEditorDoc, _droppedSubmodels);
+                built = BuildInitialEditorCollision(_preloadedEditorDoc);
                 collision = built.World;
                 VortexArena.Common.Diagnostics.Log.Info(
                     $"editor: map is the {(fromSave ? "saved" : "imported")} document "
@@ -1252,15 +1375,19 @@ public sealed partial class NetGame : Node3D
             // cache key away from the on-disk .vmap.
             _vmapDoc = vmapDoc;
             _resolvedVmap = resolvedVmap;
-            _vmapDocHash = VortexArena.Formats.Vmap.VmapBuildCache.ComputeDocumentHash(vmapDoc);
+            using (LoadTimeline.Phase("vmap.hash"))
+                _vmapDocHash = VortexArena.Formats.Vmap.VmapBuildCache.ComputeDocumentHash(vmapDoc);
+            RestoreVmapMeshes(vmapDoc);
             if (!string.IsNullOrEmpty(resolvedVmap.Stem))
                 _map = resolvedVmap.Stem;
+            ReadSourceVisibility(vmapDoc);
+            if (!PrepareCompilerWorld()) return;
             _droppedSubmodels = GameMapView.ComputeDroppedSubmodels(vmapDoc, _gametype);
 
             if (IsEditorGametype)
             {
                 _preloadedEditorDoc = vmapDoc;
-                built = Vmap.EditorWorldCollision.Build(_preloadedEditorDoc, _droppedSubmodels);
+                built = BuildInitialEditorCollision(_preloadedEditorDoc);
                 collision = built.World;
                 VortexArena.Common.Diagnostics.Log.Info(
                     $"editor: map is .vmap '{resolvedVmap.Path}' ({vmapDoc.Brushes.Count} brushes, "
@@ -1268,8 +1395,14 @@ public sealed partial class NetGame : Node3D
             }
             else
             {
-                using (LoadTimeline.Phase("collision.build"))
-                    built = VmapCollisionBuilder.Build(vmapDoc, _droppedSubmodels);
+                var written = new TaskCompletionSource();
+                ReadStoredAhead(vmapDoc, _vmapDocHash, written.Task);
+                try
+                {
+                    using (LoadTimeline.Phase("collision.build"))
+                        built = VmapCollisionBuilder.Build(vmapDoc, _droppedSubmodels);
+                }
+                finally { written.SetResult(); }
                 collision = built.World;
                 VortexArena.Common.Diagnostics.Log.Info(
                     $"[NetGame] loaded .vmap '{resolvedVmap.Path}' for mode '{_gametype}' "
@@ -1340,8 +1473,24 @@ public sealed partial class NetGame : Node3D
         bool unifyStore = _sharedCvars is not null && !wantThreaded;
 
         _serverWorld = new GameWorld(collision, mapEntities,
-            sharedCvars: unifyStore ? _sharedCvars : null) { MapName = _map, MatchLimitOverrides = _matchLimitOverrides };
+            sharedCvars: unifyStore ? _sharedCvars : null)
+        {
+            MapName = _map,
+            MatchLimitOverrides = _matchLimitOverrides,
+            OperatorCvars = _sharedCvars, // names the server mods to load; Boot, below, loads them
+        };
+        _serverWorld.NeuralLog = message => VortexArena.Common.Diagnostics.Log.Info(message);
+        // Nav fields are binary. Passing them through the text config reader corrupts cached geometry.
+        if (_vfs is not null)
+            _serverWorld.NavFieldReader = path => _vfs.Exists(path) ? _vfs.ReadBytes(path) : null;
         if (IsReplay) _serverWorld.ReplayMode = true; // [T63] match logic inert; entities injected from the demo
+        else if (!_dedicatedNoClient && _sharedCvars is not null && _sharedCvars.GetFloat(DemoFiles.AutoCvar) != 0f)
+        {
+            _serverWorld.Demo.AlsoRecord = true;
+            _serverWorld.Demo.NameMatch = map => DemoFiles.AutoName(map, System.DateTime.Now); // capture-audit: autodemo filename; off under replay/capture
+            DemoFiles.Prune((int)_sharedCvars.GetFloat(DemoFiles.KeepCvar) - 1);
+        }
+        else _serverWorld.Demo.NameMatch = map => DemoFiles.ServerName(map, System.DateTime.Now); // capture-audit: autodemo filename; off under replay/capture
         // B3: on the interactive client-hosted path (a windowed listen server), clamp the per-render-frame
         // catch-up so a hitch isn't followed by a frame running 16× the sim — that second spike would miss
         // another vblank. The small backlog drains over the next few frames instead. A headless dedicated host
@@ -1363,10 +1512,13 @@ public sealed partial class NetGame : Node3D
             _sharedBspPvs ??= new VortexArena.Formats.Bsp.BspPvs(bsp);
             _serverWorld.Pvs = _sharedBspPvs;            // checkpvs culling (bot LOS / sound / net)
         }
+        else if (SourceVisibility is { } pvs)
+            _serverWorld.Pvs = pvs;
         if (_vfs is not null)
         {
             _serverWorld.Services.EntityTable.MeshModels = new ModelCollisionCache(_vfs);
-            _serverWorld.ConfigReader = path => _vfs.Exists(path) ? _vfs.ReadText(path) : null;
+            _serverWorld.ConfigReader = path => _vfs.ReadBaseText(path);
+            _serverWorld.ContentReader = path => _vfs.Exists(path) ? _vfs.ReadBytes(path) : null;
             if (bspPath is not null)
                 _serverWorld.HasQ3MapCompanion = VortexArena.Formats.Bsp.MapInfoCatalog.HasQ3Companion(_vfs, bspPath);
         }
@@ -1390,6 +1542,16 @@ public sealed partial class NetGame : Node3D
                 startupCvarNames = new(store.Names, StringComparer.Ordinal);
                 startupCvarNames.UnionWith(BootAuthoredCvars);
                 VortexArena.Engine.Simulation.CvarService.BackfillModified(source, store, BootAuthoredCvars);
+            };
+        }
+        else if (!unifyStore && _sharedCvars is { } campaignSettings)
+        {
+            // Campaigns own match rules and skill, but the host still chooses the bot brain.
+            applyStartupOverrides = store =>
+            {
+                foreach (string name in campaignSettings.Names)
+                    if (name == "bot_neural" || name.StartsWith("bot_neural_", StringComparison.Ordinal))
+                        store.Set(name, campaignSettings.GetString(name));
             };
         }
 
@@ -1546,6 +1708,10 @@ public sealed partial class NetGame : Node3D
             else if (!string.IsNullOrEmpty(_campaignName))
                 CopyCvarIfSet(_sharedCvars, _serverWorld.Services.Cvars, "sv_weaponstats_file");
 
+            // Before the bridge, which forwards only names the match's store has.
+            VortexArena.Engine.Simulation.CvarService.CopyMissingClientSettings(
+                _sharedCvars, _serverWorld.Services.CvarsImpl);
+
             _sharedCvarBridge = name =>
             {
                 var server = _serverWorld?.Services.CvarsImpl;   // re-read the field so a map change is followed
@@ -1584,10 +1750,38 @@ public sealed partial class NetGame : Node3D
         int slots = VortexArena.Common.Config.ServerSlots.Adopt();
         _serverWorld.Bots.MaxClients = slots;
 
+        // Bake route costs after launch and map skill overrides, before the
+        // server worker starts. Leave bot-free servers on the lazy path.
+        if (_serverWorld.Services.Cvars.GetFloat("bot_number") >= 1f)
+        {
+            using (LoadTimeline.Phase("bots.navigation"))
+                _serverWorld.Bots.EnsureWaypointNetwork();
+        }
+
         ServerNet? server;
         using (LoadTimeline.Phase("server.net"))
         {
             server = ServerNet.Start(_serverWorld, _port, maxClients: slots, serverName: _serverName);
+            // Shell probes the port before the load starts, but the bind happens here, seconds later (after the
+            // BSP, collision and bot navigation are built). Another instance that probed at the same moment can
+            // take the port in between: on 2026-12-24 a second game's listen server grabbed 26000 during this
+            // load, our bind failed, the self-connect went to the OTHER game and the match never started. A
+            // windowed listen server on an automatic port moves to the next free one instead; a dedicated
+            // server or a --port pin never moves (see Shell.ResolveHostPort for why).
+            if (server is null && _portMayMove && !_dedicatedNoClient && !_isHeadless)
+            {
+                for (int candidate = _port + 1; candidate <= _port + ListenPortRetrySpan && server is null; candidate++)
+                {
+                    if (!NetTransport.Server.IsPortFree(candidate))
+                        continue;
+                    server = ServerNet.Start(_serverWorld, candidate, maxClients: slots, serverName: _serverName);
+                    if (server is not null)
+                    {
+                        GD.PushWarning($"[NetGame] UDP {_port} was taken during the map load — hosting on {candidate} instead.");
+                        _port = candidate;
+                    }
+                }
+            }
             if (server is null)
             {
                 string hostType = _dedicatedNoClient ? "dedicated" : "listen";
@@ -1607,6 +1801,11 @@ public sealed partial class NetGame : Node3D
                 server.BakedWarpzoneCameras = BspWarpzoneViews.StaticCameras(bsp,
                     GameMapView.GametypeContext(bsp, advertisedGametype, embedded: true));
             }
+            else if (_vmapDoc is not null && built is not null)
+            {
+                server.BakedWarpzoneCameras = BspWarpzoneViews.StaticCameras(WarpzoneMap.From(_vmapDoc, built.Submodels),
+                    GameMapView.GametypeContext(_vmapDoc, _serverWorld.GameType?.RegistryName ?? "dm"));
+            }
         }
         _serverWorld.JoinWelcomeInSignon = true;
         _serverWorld.Commands.OpenCommandExport = UserPaths.OpenGameExport;
@@ -1616,7 +1815,7 @@ public sealed partial class NetGame : Node3D
         // 9.6). TryCreate returns null - and nothing is attached - unless the operator set sv_mod_module or
         // sv_mod_packs, which is the default; such a server sends no mod frame at all. The cvars live on the
         // shared store (Shell registers them there), which is not the world's own store on a threaded host.
-        if ((_sharedCvars ?? _serverWorld.Services.CvarsImpl) is { } modCvars && modCvars.Has("sv_mod_module"))
+        if (!IsReplay && (_sharedCvars ?? _serverWorld.Services.CvarsImpl) is { } modCvars && modCvars.Has("sv_mod_module"))
         {
             server.AttachMods(VortexArena.Game.Modding.ModServerBridge.TryCreate(modCvars, NetProtocol.BuildParity(), line =>
             {
@@ -2307,12 +2506,24 @@ public sealed partial class NetGame : Node3D
             return;
         }
         _client = client;
+        if (_isListenServer)
+        {
+            // Once runtime windows arrive, prediction and presentation use the
+            // same ordered state as remote clients, independent of the server thread.
+            client.MapPortals.MembershipChanged += () =>
+            {
+                var manager = client.MapPortals.Manager;
+                if (_movementStep is not null) _movementStep.MapWarpzones = manager;
+                if (_render is not null) _render.MapWarpzones = manager;
+                if (_view is not null) _view.MapWarpzones = manager;
+            };
+        }
         _client.LocalPlayerName = _playerName;
         ConfigureJoinAccess(_client); // [T80] password + spectate intent (NetGame.Relay.cs)
         if (_sharedCvars is { } clientCvars)
             _client.ReplicatedCvarSource = clientCvars.GetString;
         // Relay server console output (clc_stringcmd replies / notices) to the in-game console via the Shell.
-        _client.PrintReceived += s => ConsolePrint?.Invoke(s);
+        _client.PrintReceived += s => ConsolePrint?.Invoke(VortexArena.Engine.Console.ChatFormatting.ParseMessage(s).Text);
         if (!_dedicatedSlim)
         {
             var noticeLayer = new CanvasLayer { Name = "JoinNotices", Layer = 5 };
@@ -2361,7 +2572,9 @@ public sealed partial class NetGame : Node3D
         mods.EntityCountProvider = ModEntityCount;
         mods.EntityProvider = ModEntity;
         mods.MatchProvider = ModMatch;
+        mods.HudExtraProvider = ModHudExtra;
         mods.TimeProvider = () => _client?.LatestServerTime ?? 0.0;
+        mods.MatchAssets = _assets;
         mods.SoundLoader = path => _assets?.LoadSound(path);
         WireModPresentation(mods); // [T75] mod camera + local replay control (NetGame.ModCamera.cs)
     }
@@ -2375,9 +2588,61 @@ public sealed partial class NetGame : Node3D
         mods.EntityCountProvider = null;
         mods.EntityProvider = null;
         mods.MatchProvider = null;
+        mods.HudExtraProvider = null;
         mods.TimeProvider = null;
+        mods.MatchAssets = null;
         mods.SoundLoader = null;
         UnwireModPresentation(mods); // [T75]
+    }
+
+    private ModHudExtraState? ModHudExtra()
+    {
+        if (_client is not { Accepted: true } client) return null;
+        int followed = client.SpectatingNetId;
+        int id = followed != 0 ? followed : client.LocalNetId;
+        if (!client.TryGetViewedState(id, out var state)) return null;
+        var inventory = followed == 0 ? client.LocalInventory : default;
+        int weapon = followed == 0 ? client.ActiveWeaponId : state.Weapon;
+        var hud = new ModHudExtraState
+        {
+            ActiveWeaponId = weapon,
+            ActiveWeaponFlags = (uint)weapon < Registry<Weapon>.Count ? Registry<Weapon>.ById(weapon).SpawnFlags : 0,
+            AmmoShells = (int)inventory.Shells, AmmoNails = (int)inventory.Bullets,
+            AmmoRockets = (int)inventory.Rockets, AmmoCells = (int)inventory.Cells,
+            ItemsMask = inventory.ItemFlags,
+            AliveState = state.Health > 0 ? 1 : 0, SpectatingEntityIndex = followed,
+            DamageFlash = _viewEffects?.DamageFlash ?? 0f,
+            UnderwaterFraction = _viewEffects?.UnderwaterFraction ?? 0f,
+        };
+        byte[]? blob = followed == 0 ? client.LocalState?.StatusEffects : state.StatusEffects;
+        if (blob is { Length: > 0 })
+        {
+            foreach (var (key, effect) in StatusEffectsCatalog.Read(blob))
+            {
+                if ((uint)key >= StatusEffectsCatalog.Count) continue;
+                float left = Math.Max(0f, effect.Time - client.LatestServerTime);
+                switch (StatusEffectsCatalog.All[key].Name)
+                {
+                    case "strength": hud.QuadTime = left; hud.PowerupsMask |= 1; break;
+                    case "shield": hud.InvulnTime = left; hud.PowerupsMask |= 2; break;
+                    case "invisibility": hud.InvisTime = left; hud.PowerupsMask |= 4; break;
+                    case "speed": hud.PowerupsMask |= 8; break;
+                }
+            }
+        }
+        if (client.LatestScoreboard is { } board)
+        {
+            foreach (var row in board.Rows)
+            {
+                if (row.NetId != id) continue;
+                int kills = VortexArena.Common.Gameplay.Scoring.GameScores.Kills.RegistryId;
+                int score = VortexArena.Common.Gameplay.Scoring.GameScores.Score.RegistryId;
+                if ((uint)kills < row.Columns.Length) hud.Frags = row.Columns[kills];
+                if ((uint)score < row.Columns.Length) hud.Score = row.Columns[score];
+                break;
+            }
+        }
+        return hud;
     }
 
     private ModLocalPlayerState? ModLocalPlayer()
@@ -2653,9 +2918,9 @@ public sealed partial class NetGame : Node3D
         // CSQC appearance context (FORCEMODEL/FORCECOLORS need the local player + gametype): read live each frame.
         _render.AppearanceProvider = BuildAppearanceContext;
 
-        // [W14b LI3] the server clock for the remote torso-action overlay — the networked Entity.AnimActionTime is
-        // stamped on this clock, so the client derives the action play phase as LatestServerTime − start.
-        _render.ServerTimeProvider = () => _client?.LatestServerTime ?? 0f;
+        // Action timestamps are in server seconds. Advance their phase between
+        // snapshots on the same clock ClientEntityView uses for player transforms.
+        _render.ServerTimeProvider = () => _client?.PlayerRenderTime ?? 0f;
 
         // Render the world geometry + PVS entity-cull + client particle/decal collision from the loaded BSP.
         // On a listen server _bsp is already set (StartListenServer); a pure --connect client has no BSP here and
@@ -2690,6 +2955,9 @@ public sealed partial class NetGame : Node3D
             _client.OnslaughtDestructionChanged += OnOnslaughtDestructionChanged;
             _client.SoundReceived += OnSoundReceived;
             _client.SoundPrecacheReceived += _render.PrecacheSound;
+            _client.EditorSnapshotReceived += OnEditorSnapshotReceived;
+            _client.EditorOpReceived += OnEditorOpReceived;
+            _client.EditorUndoStateReceived += OnEditorUndoStateReceived;
 
             // Looping positional sounds (Arc beam, vehicle engines) follow their emitter each frame: resolve a
             // net id → its live origin (the local player from prediction, remotes from their interpolated pose).
@@ -2697,30 +2965,38 @@ public sealed partial class NetGame : Node3D
         }
 
         // Editor nodes are only instantiated in the editor gametype (all references in NetGame are null-safe).
-        if (IsEditorGametype)
-        {
-            LoadTimeline.Handle editorNodes = LoadTimeline.Open("editor.nodes");
-            var editorGrid = new Vmap.EditorGrid();
-            AddChild(editorGrid);
-
-            _editor = new Vmap.EditorController();
-            _editor.Attach(_camera);
-            AddChild(_editor);
-
-            _editorGizmos = new Vmap.EditorGizmos();
-            _editorGizmos.Attach(_editor);
-            AddChild(_editorGizmos);
-
-            _editorOrtho = new Vmap.EditorOrthoView { Name = "EditorOrtho" };
-            _editorOrtho.Attach(_camera, _editor, _editorGizmos);
-            AddChild(_editorOrtho);
-            _editor.Ortho = _editorOrtho;
-            editorGrid.Attach(_editor);
-            editorNodes.Close();
-        }
+        // Pure --connect guests learn the server's gametype after handshake, so EnsureEditorNodes() is also
+        // called once IsEditorGametype becomes true on the client.
+        EnsureEditorNodes();
 
         using (LoadTimeline.Phase("light"))
             AddLight();
+        BindRuntimeLighting();
+    }
+
+    private void EnsureEditorNodes()
+    {
+        if (!IsEditorGametype || _editor is not null || _camera is null)
+            return;
+
+        LoadTimeline.Handle editorNodes = LoadTimeline.Open("editor.nodes");
+        var editorGrid = new Vmap.EditorGrid();
+        AddChild(editorGrid);
+
+        _editor = new Vmap.EditorController();
+        _editor.Attach(_camera);
+        AddChild(_editor);
+
+        _editorGizmos = new Vmap.EditorGizmos();
+        _editorGizmos.Attach(_editor);
+        AddChild(_editorGizmos);
+
+        _editorOrtho = new Vmap.EditorOrthoView { Name = "EditorOrtho" };
+        _editorOrtho.Attach(_camera, _editor, _editorGizmos);
+        AddChild(_editorOrtho);
+        _editor.Ortho = _editorOrtho;
+        editorGrid.Attach(_editor);
+        editorNodes.Close();
     }
 
     /// <summary>
@@ -2754,62 +3030,7 @@ public sealed partial class NetGame : Node3D
             return;
         }
 
-        // The client draws the worldmodel it loaded locally (DP VF_DRAWWORLD=1 + renderscene(); the server ships
-        // no geometry). Reuses the SAME BSP + gametype submodel filter the collision was built from — render and
-        // collision MUST agree (GameDemo.cs:134/181). The map name resolves external lm_NNNN lightmaps.
-        IReadOnlySet<int>? scriptedSubmodels = SetupMapBgm(_bsp);
-        // Compile each entity-owned mesh once. Exclude its face range from static cells,
-        // PVS and occluders even while the entity is absent (e.g. a broken wall).
-        var (_, separate) = MapEntityFilter.SplitEntitySubmodels(_bsp, _droppedSubmodels, BrushSnapshot.UsesPose);
-        if (scriptedSubmodels is not null) separate.UnionWith(scriptedSubmodels);
-        using (LoadTimeline.Phase("map.build"))
-        {
-            MapLoader.PreparedWorldGeometry? preparedGeom = null;
-            if (_loadPrewarmer is not null && (scriptedSubmodels is null || scriptedSubmodels.Count == 0))
-            {
-                using (LoadTimeline.Phase("map.wait-geom"))
-                    _loadPrewarmer.WaitWorldGeometry();
-                preparedGeom = _loadPrewarmer.PreloadedWorldGeometry;
-            }
-            else
-            {
-                _loadPrewarmer?.WaitLightmaps();
-            }
-            _mapRoot = MapLoader.BuildMap(_bsp, _assets.Assets, _map, _droppedSubmodels, separate,
-                includeEmbeddedMonitors: !_isListenServer,
-                prebuiltPvs: _sharedBspPvs,
-                preloadedLightmaps: _loadPrewarmer?.PreloadedLightmaps,
-                beforeMaterialResolve: _loadPrewarmer is not null ? () => _loadPrewarmer.WaitMapTextures() : null,
-                preparedGeometry: preparedGeom);
-        }
-        var brushes = new MapBrushModels();
-        using (LoadTimeline.Phase("map.brushes"))
-        foreach (int index in separate)
-        {
-            if (_droppedSubmodels?.Contains(index) == true || scriptedSubmodels?.Contains(index) == true)
-                continue;
-            if (MapLoader.BuildInlineMapModel(_bsp, _assets.Assets, _map, index) is { } mesh)
-                brushes.Add(index, mesh);
-        }
-        AddChild(_mapRoot);
-        if (_client is not null && brushes.Count != 0)
-        {
-            _mapRoot.AddChild(brushes);
-            _client.BrushesChanged += brushes.Sync;
-            brushes.Sync(_client.BrushModels);
-            GD.Print($"[MapLoader] '{_map}' built {brushes.Count} inline meshes for snapshot rendering.");
-        }
-        else
-            brushes.Free();
-        if (_bgmModels is not null)
-            _mapRoot.AddChild(_bgmModels);
-
-        // (§12.8) The render world's PVS so it DP-faithfully culls remote entities behind walls (r_pvs_cull_entities).
-        // NOTE (O5): this is the map's THIRD BspPvs construction on a listen server — StartListenServer builds one
-        // for the server (checkpvs) and MapLoader.BuildMap builds another for its cell cluster sets. Measured
-        // separately so the duplication is visible rather than inferred.
-        using (LoadTimeline.Phase("render.pvs"))
-            _render.Pvs = _sharedBspPvs ??= new VortexArena.Formats.Bsp.BspPvs(_bsp);
+        AttachCompiledGeometry(_bsp);
 
         // Client-side collision for the particle systems: decal splats conform to the real brush faces (DP
         // R_DecalSystem — else marks fall back to flat quads). Both listen servers and pure clients share the
@@ -2819,13 +3040,7 @@ public sealed partial class NetGame : Node3D
         using (LoadTimeline.Phase("effects.collision"))
             effectsWorld = sharedEffectsWorld ?? MapLoader.BuildCollision(_bsp, _assets.Assets);
         _render.Effects.SetCollisionWorld(effectsWorld);
-        // Splats clip against the RENDER triangles (DP's actual target) — marks roll over visible trim/patch edges.
-        using (LoadTimeline.Phase("decal.geometry"))
-        {
-            _loadPrewarmer?.WaitDecalGeometry();
-            _render.Effects.SetPreparedDecalGeometry(_loadPrewarmer?.PreloadedDecalGeometry, _bsp);
-        }
-
+        _render.FakeShadows.WorldTrace = new VortexArena.Engine.Collision.TraceService(effectsWorld.ShareForThread());
         // Chunked-SDF collision field for modern particles (planning/particles-dual-system.md §A). Built only in a
         // modern-collision mode (cl_particles_modern 1/2) — mode 0 (the faithful default) needs no SDF, so the
         // default connect pays nothing here. ShareForThread() gives the background SDF task its own share with
@@ -2843,29 +3058,102 @@ public sealed partial class NetGame : Node3D
         }
     }
 
-    /// <summary>
-    /// P5 + P6 render attachment for a <c>.vmap</c> loaded outside the editor gametype: builds world geometry
-    /// via <see cref="Vmap.VmapMapBuilder.BuildMap"/> backed by <see cref="VmapBuildCache"/> (Tier 1 derived
-    /// surface cache hit/miss + Tier 2 baked cache check with plain degraded notice on miss/hash-mismatch,
-    /// attaching <see cref="OccluderInstance3D"/> when a baked occluder blob exists) and wires client-side
-    /// effects collision from <see cref="VmapCollisionBuilder"/>.
-    /// </summary>
-    private void AttachVmapWorldRender(CollisionWorld? sharedEffectsWorld)
+    // Stock BSP and q3map2-compatible .vmap must share the entire draw path,
+    // including patch tessellation, vertex colours, shader selection and culling.
+    private void AttachCompiledGeometry(VortexArena.Formats.Bsp.BspData world)
     {
-        if (_vmapDoc is null || _render is null || _assets?.Assets is null)
-            return;
+        AssetSystem.WorldScope = true;   // the level's own walls: see ForgetEarlierLevelAsync
+        try { BuildCompiledGeometry(world); }
+        finally { AssetSystem.WorldScope = false; }
+    }
 
-        if (_dedicatedSlim)
+    private void BuildCompiledGeometry(VortexArena.Formats.Bsp.BspData world)
+    {
+        // The client draws the worldmodel it loaded locally (DP VF_DRAWWORLD=1 + renderscene(); the server ships
+        // no geometry). Reuses the SAME BSP + gametype submodel filter the collision was built from — render and
+        // collision MUST agree (GameDemo.cs:134/181). The map name resolves external lm_NNNN lightmaps.
+        IReadOnlySet<int>? scriptedSubmodels = SetupMapBgm(world);
+        // Compile each entity-owned mesh once. Exclude its face range from static cells,
+        // PVS and occluders even while the entity is absent (e.g. a broken wall).
+        var (_, separate) = MapEntityFilter.SplitEntitySubmodels(world, _droppedSubmodels, BrushSnapshot.UsesPose);
+        if (scriptedSubmodels is not null) separate.UnionWith(scriptedSubmodels);
+        // The prewarmer and the server's shared PVS were built from the map's own .bsp. A compiled .vmap world
+        // has different faces and leaves, so it must build everything from its own data.
+        bool shipped = ReferenceEquals(world, _bsp);
+        LoadPrewarmer? prewarmer = shipped ? _loadPrewarmer : null;
+        using (LoadTimeline.Phase("map.build"))
         {
-            GD.Print($"[MapLoader] '{_map}' dedicated slim (.vmap): render geometry skipped " +
-                $"(collision brushes + entities only; {_vmapDoc.Brushes.Count} brushes, {_vmapDoc.Patches.Count} patches).");
+            MapLoader.PreparedWorldGeometry? preparedGeom = null;
+            if (prewarmer is not null && (scriptedSubmodels is null || scriptedSubmodels.Count == 0))
+            {
+                using (LoadTimeline.Phase("map.wait-geom"))
+                    prewarmer.WaitWorldGeometry();
+                preparedGeom = prewarmer.PreloadedWorldGeometry;
+            }
+            else
+            {
+                prewarmer?.WaitLightmaps();
+            }
+            _mapRoot = MapLoader.BuildMap(world, _assets!.Assets, _map, _droppedSubmodels, separate,
+                includeEmbeddedMonitors: !_isListenServer,
+                prebuiltPvs: shipped ? _sharedBspPvs : null,
+                preloadedLightmaps: prewarmer?.PreloadedLightmaps,
+                beforeMaterialResolve: prewarmer is not null ? () => prewarmer.WaitMapTextures() : null,
+                preparedGeometry: preparedGeom);
+        }
+        var brushes = new MapBrushModels();
+        using (LoadTimeline.Phase("map.brushes"))
+        foreach (int index in separate)
+        {
+            if (_droppedSubmodels?.Contains(index) == true || scriptedSubmodels?.Contains(index) == true)
+                continue;
+            if (MapLoader.BuildInlineMapModel(world, _assets.Assets, _map, index) is { } mesh)
+                brushes.Add(index, mesh);
+        }
+        AddChild(_mapRoot);
+        AttachBrushModels(brushes);
+        if (_bgmModels is not null)
+            _mapRoot.AddChild(_bgmModels);
+
+        // (§12.8) The render world's PVS so it DP-faithfully culls remote entities behind walls (r_pvs_cull_entities).
+        // NOTE (O5): this is the map's THIRD BspPvs construction on a listen server — StartListenServer builds one
+        // for the server (checkpvs) and MapLoader.BuildMap builds another for its cell cluster sets. Measured
+        // separately so the duplication is visible rather than inferred.
+        using (LoadTimeline.Phase("render.pvs"))
+            _render!.Pvs = shipped
+                ? _sharedBspPvs ??= new VortexArena.Formats.Bsp.BspPvs(world)
+                : new VortexArena.Formats.Bsp.BspPvs(world);
+
+        // Splats clip against the RENDER triangles (DP's actual target) — marks roll over visible trim/patch edges.
+        using (LoadTimeline.Phase("decal.geometry"))
+        {
+            prewarmer?.WaitDecalGeometry();
+            _render!.Effects.SetPreparedDecalGeometry(prewarmer?.PreloadedDecalGeometry, world);
+        }
+    }
+
+    // Models restored at load are not in the file the hash was taken from, so the stored surfaces lack them.
+    private static string SurfaceHash(VmapDocument doc, string docHash) => doc.Meshes.Count == 0 ? docHash
+        : VmapPackage.HashBytes(System.Text.Encoding.UTF8.GetBytes($"{docHash} {doc.Meshes.Count} meshes"));
+
+    private void AttachBrushModels(MapBrushModels brushes)
+    {
+        if (_client is null || brushes.Count == 0)
+        {
+            _brushModels = null;
+            brushes.Free();
             return;
         }
+        _mapRoot!.AddChild(brushes);
+        _client.BrushesChanged += brushes.Sync;
+        brushes.Sync(_client.BrushModels);
+        _brushModels = brushes;
+        GD.Print($"[MapLoader] '{_map}' built {brushes.Count} inline meshes for snapshot rendering.");
+    }
 
-        string docHash = string.IsNullOrEmpty(_vmapDocHash)
-            ? VortexArena.Formats.Vmap.VmapBuildCache.ComputeDocumentHash(_vmapDoc)
-            : _vmapDocHash;
-        string? cacheDir = VortexArena.Formats.Vmap.VmapMapSource.ResolveCacheDir(
+    private VmapBakedCache? LoadVmapBakedCache(string docHash, out string? cacheDir)
+    {
+        cacheDir = VortexArena.Formats.Vmap.VmapMapSource.ResolveCacheDir(
             _resolvedVmap, _vfs, UserPaths.Resolve("vmapcache"));
 
         VortexArena.Formats.Vmap.VmapBakedCache? baked = null;
@@ -2891,26 +3179,111 @@ public sealed partial class NetGame : Node3D
         else
         {
             VortexArena.Common.Diagnostics.Log.Info(
-                $"[VmapBuildCache] '{_map}' running degraded (unlit / no baked occluders): {missReason}");
+                $"[VmapBuildCache] '{_map}' baked cache unavailable: {missReason}");
         }
 
+        return baked;
+    }
+
+    /// <summary>
+    /// P5 + P6 render attachment for a <c>.vmap</c> loaded outside the editor gametype: builds world geometry
+    /// via <see cref="Vmap.VmapMapBuilder.BuildMap"/> backed by <see cref="VmapBuildCache"/> (Tier 1 derived
+    /// surface cache hit/miss + Tier 2 baked cache check with plain degraded notice on miss/hash-mismatch,
+    /// attaching <see cref="OccluderInstance3D"/> when a baked occluder blob exists) and wires client-side
+    /// effects collision from <see cref="VmapCollisionBuilder"/>.
+    /// </summary>
+    private void AttachVmapWorldRender(CollisionWorld? sharedEffectsWorld)
+    {
+        AssetSystem.WorldScope = !IsEditorGametype;
+        try { BuildVmapWorldRender(sharedEffectsWorld); }
+        finally { AssetSystem.WorldScope = false; }
+    }
+
+    private void BuildVmapWorldRender(CollisionWorld? sharedEffectsWorld)
+    {
+        if (_vmapDoc is null || _render is null || _assets?.Assets is null)
+            return;
+
+        if (_dedicatedSlim)
+        {
+            GD.Print($"[MapLoader] '{_map}' dedicated slim (.vmap): render geometry skipped " +
+                $"(collision brushes + entities only; {_vmapDoc.Brushes.Count} brushes, {_vmapDoc.Patches.Count} patches).");
+            return;
+        }
+
+        string docHash = string.IsNullOrEmpty(_vmapDocHash)
+            ? VortexArena.Formats.Vmap.VmapBuildCache.ComputeDocumentHash(_vmapDoc)
+            : _vmapDocHash;
+        if (_runtimeCompilerWorld is { } compiled)
+        {
+            AttachCompiledGeometry(compiled);
+            CollisionWorld compiledEffects = sharedEffectsWorld ??
+                VmapCollisionBuilder.Build(_vmapDoc, _droppedSubmodels).World;
+            _render.Effects.SetCollisionWorld(compiledEffects);
+            _render.FakeShadows.WorldTrace = new VortexArena.Engine.Collision.TraceService(compiledEffects.ShareForThread());
+            return;
+        }
+        VmapBakedCache? baked;
+        string? cacheDir;
+        if (_ahead is { } ahead && ReferenceEquals(ahead.Doc, _vmapDoc))
+            (baked, cacheDir) = ahead.Baked.GetAwaiter().GetResult();
+        else
+            baked = LoadVmapBakedCache(docHash, out cacheDir);
+        if (IsEditorGametype && !_resolvedVmap.IsFileSystemPath && MapLighting.Read(_vmapDoc).Path == LightingPath.Q3Map2)
+            _openingCompilerCache = baked;
+
+        // Doors, lifts and glass are drawn at their entity's pose, as on a compiled map. The editor shows them
+        // in place instead: nothing moves there.
+        var (document, dropped) = (_vmapDoc, _droppedSubmodels);
+        var separate = IsEditorGametype ? new HashSet<int>()
+            : MapEntityFilter.SplitEntitySubmodels(_vmapDoc, _droppedSubmodels, BrushSnapshot.UsesPose);
+        IReadOnlySet<int>? hidden = _droppedSubmodels;
+        if (separate.Count > 0)
+        {
+            var all = new HashSet<int>(separate);
+            if (_droppedSubmodels is not null) all.UnionWith(_droppedSubmodels);
+            hidden = all;
+        }
         var surfaceOptions = new VortexArena.Formats.Vmap.VmapSurfaceOptions
         {
-            HiddenSubmodels = _droppedSubmodels,
+            HiddenSubmodels = hidden,
+            HiddenPatches = hidden is null ? null : VmapSubmodels.PatchIds(_vmapDoc, hidden),
             CullOccludedFaces = true,
         };
+        var settings = IsEditorGametype ? default : MapLighting.Read(_vmapDoc);
+        bool authored = settings.Path != LightingPath.Legacy;
+        var atlas = RuntimeAtlas(_vmapDoc, baked, docHash, settings);
+        _hasRuntimeAtlas = atlas is { HasLightmapPages: true };
         using (LoadTimeline.Phase("map.build"))
             _mapRoot = Vmap.VmapMapBuilder.BuildMap(
-                _vmapDoc, _assets.Assets, surfaceOptions, lit: false,
-                cacheDir: cacheDir, bakedCache: baked, documentHash: docHash);
+                _vmapDoc, _assets.Assets, surfaceOptions, lit: authored,
+                cacheDir: cacheDir, bakedCache: baked, documentHash: SurfaceHash(_vmapDoc, docHash), lightmapAtlas: atlas,
+                runtime: !IsEditorGametype);
+        if (separate.Count > 0)
+        {
+            var brushes = new MapBrushModels
+            {
+                Layers = authored ? Vmap.EditorLighting.WorldLayerMask : 1u,
+                CastShadow = authored ? GeometryInstance3D.ShadowCastingSetting.DoubleSided
+                    : GeometryInstance3D.ShadowCastingSetting.Off,
+            };
+            using (LoadTimeline.Phase("map.brushes"))
+                foreach (var (index, mesh) in Vmap.VmapMapBuilder.BuildSubmodels(_vmapDoc, _assets.Assets, separate,
+                    surfaceOptions with { LightmapAtlas = atlas }))
+                    brushes.Add(index, mesh);
+            AttachBrushModels(brushes);
+        }
+        AddLiveLights(_mapRoot, _vmapDoc, settings);
         if (_vmapDoc.Blocks.TotalBlockCount > 0)
         {
             var blockWorld = new Vmap.EditorBlockWorld { Name = "VmapBlockWorld" };
-            blockWorld.SyncAll(_vmapDoc.Blocks, _assets.Assets, lit: false);
+            blockWorld.SyncAll(_vmapDoc.Blocks, _assets.Assets, lit: authored);
             _mapRoot.AddChild(blockWorld);
         }
         AddChild(_mapRoot);
-        AttachVmapRuntimeDecoration(_vmapDoc, baked, cacheDir);
+        var effects = sharedEffectsWorld is null
+            ? Task.Run(() => VmapCollisionBuilder.Build(document, dropped).World) : Task.FromResult(sharedEffectsWorld);
+        AttachVmapRuntimeDecoration(_vmapDoc, baked, cacheDir, docHash);
 
         if (_mapRoot.GetNodeOrNull<OccluderInstance3D>(Vmap.VmapMapBuilder.BakedOccluderNodeName) is not null
             && GetViewport() is { } vp)
@@ -2918,12 +3291,22 @@ public sealed partial class NetGame : Node3D
             vp.UseOcclusionCulling = true;
         }
 
-        _render.Pvs = null;
+        _render.Pvs = SourceVisibility;
+        if (SourceVisibility is { } sight)
+        {
+            using var phase = LoadTimeline.Phase("render.pvs");
+            var culler = WorldPvsCuller.ForMeshes(sight,
+                _mapRoot.FindChildren("*", nameof(MeshInstance3D), owned: false).OfType<MeshInstance3D>()
+                    .Where(static m => m.GetParent() is not (WaterRenderer or MapBrushModels) && !m.HasMeta("wz_origin") && !m.HasMeta("wz_camera_model")));
+            _mapRoot.AddChild(culler);
+            VortexArena.Common.Diagnostics.Log.Info($"[NetGame] '{_map}' uses the visibility of its compiled map for {culler.Count.All} meshes.");
+        }
 
         CollisionWorld effectsWorld;
         using (LoadTimeline.Phase("effects.collision"))
-            effectsWorld = sharedEffectsWorld ?? VmapCollisionBuilder.Build(_vmapDoc, _droppedSubmodels).World;
+            effectsWorld = effects.GetAwaiter().GetResult();
         _render.Effects.SetCollisionWorld(effectsWorld);
+        _render.FakeShadows.WorldTrace = new VortexArena.Engine.Collision.TraceService(effectsWorld.ShareForThread());
     }
 
     private IReadOnlySet<int>? SetupMapBgm(VortexArena.Formats.Bsp.BspData bsp)
@@ -3157,6 +3540,17 @@ public sealed partial class NetGame : Node3D
             _fullHud = new VortexArena.Game.Hud.Hud { Name = "FullHud", Layer = 4 };
             AddChild(_fullHud);
         }
+        // Pre-pack stock HUD borders, progress bars, weapon icons, common icons, and common ASCII HUD glyphs
+        // AFTER _fullHud._Ready() has synced the active hud_skin so the active skin's borders/icons are packed
+        // behind the loading screen and the first live HUD frame uploads 0 bytes.
+        if (_assets is not null && !_dedicatedSlim)
+        {
+            using (LoadTimeline.Phase("hud.prewarm"))
+            {
+                VortexArena.Game.Hud.HudIconAtlas.PrewarmStockIcons();
+                VortexArena.Game.Text.DpText.PrewarmHudGlyphs();
+            }
+        }
         // The full HUD owns the normal reticle for both listen hosts and remote players.
         _fullHud.Crosshair.Visible = false;
         //
@@ -3308,6 +3702,22 @@ public sealed partial class NetGame : Node3D
         if (_client is not null)
             _client.OnslaughtRadarRequested += ToggleClickRadar;
         ConsoleState.Opened += ReleaseRadarBind;
+        ConsoleState.Opened += CancelWeaponWheel;
+        BindTable.OffhandHookEnabled = () => IsOffhandHookEnabled;
+        PadInput.WantsKeys = () => PadTypesKeys;
+
+        if (!_dedicatedSlim)
+        {
+            var wheelLayer = new CanvasLayer { Name = "WeaponWheelLayer", Layer = 8 };
+            AddChild(wheelLayer);
+            _weaponWheel = new VortexArena.Game.Hud.WeaponWheelOverlay
+            {
+                Name = "WeaponWheel",
+                ResolveSlotState = ResolveWheelSlotState,
+                SelectCommand = RunBoundCommand,
+            };
+            wheelLayer.AddChild(_weaponWheel);
+        }
 
         // 3D in-world waypoint sprites (QC Draw_WaypointSprite): floating objective/ping markers projected through
         // the first-person camera, on their OWN layer BELOW the HUD panels (Layer 3 < the HUD's 4/5) so the
@@ -3334,17 +3744,6 @@ public sealed partial class NetGame : Node3D
                 // Publish this frame's exit views before world and entity visibility run.
                 MoveChild(_portalRenderer, 0);
                 _portalRenderer.Setup(_mapRoot, _camera);
-
-                // Warpzone portal DISC (the cosmetic skinned-model ring DP draws on a warpzone face, separate from the
-                // see-through SubViewport portal above). Client-only — it reads the SAME un-networked
-                // WarpzoneTrace.AmbientManager zone transforms PortalRenderer/WarpzoneFixView use, so it is LIVE on a
-                // listen host. The node self-drives via its own _Process once in the tree (same as _portalRenderer);
-                // we only construct + wire its skinned-model factory here. AssetLoader.LoadModel already supports the
-                // `_N.skin` variant via its (vpath, skinIndex=0) overload; tolerate a null _assets the same way the
-                // ProjectileRenderer.ModelFactory wiring (above) does.
-                _portalDiscRenderer = new VortexArena.Game.Client.PortalDiscRenderer { Name = "PortalDiscRenderer" };
-                AddChild(_portalDiscRenderer);
-                _portalDiscRenderer.Setup(_camera, (path, skin) => _assets?.LoadModel(path, skin));
             }
         }
 
@@ -3416,6 +3815,8 @@ public sealed partial class NetGame : Node3D
             }; // [T76] keys/buttons run demo_* commands (NetGame.Replay.cs)
             ConfigureReplayEventStrip(_replayBar); // [match events] the icons above the bar (NetGame.ReplayEvents.cs)
             replayLayer.AddChild(_replayBar);
+            // Health, weapons and the rest belong to a player, and the viewer is not one.
+            if (_fullHud is not null) _fullHud.Visible = false;
         }
 
         // Screen-effects layer (damage red-flash + liquid tint) — the SAME reusable ViewEffects node T4 built for
@@ -3666,6 +4067,12 @@ public sealed partial class NetGame : Node3D
                 VortexArena.Common.Gameplay.Weapon outgoing = VortexArena.Common.Gameplay.Weapons.ById(_equippedWeaponId);
                 _switchDropLeft = outgoing?.SwitchDelayDrop() ?? 0f;
                 _viewModel.PlayHolster(); // no-op refresh if the manual keypress already started the slide
+                if (MenuState.Cvars.GetFloat("cl_unpress_zoom_on_weapon_switch") != 0f) BindTable.ReleaseZoom();
+                if (MenuState.Cvars.GetFloat("cl_unpress_attack_on_weapon_switch") != 0f)
+                {
+                    BindTable.ReleaseAttack();
+                    _attackLatch = _attack2Latch = false;
+                }
 
                 // Out-of-ammo FORCED switch with the trigger still down: Base (cl_unpress_attack_on_weapon_switch
                 // 0 default) lets the switched-to weapon open fire the moment it raises — surprising, since the
@@ -3878,8 +4285,13 @@ public sealed partial class NetGame : Node3D
                     }
                     string m = materials[mi++];
                     _streamer.Request(
-                        () => { loader.Assets.WithUploadGate(() => loader.Assets.ResolveMaterial(m)); return m; },
-                        _ => NextMaterial(),
+                        () => m,
+                        matName =>
+                        {
+                            if (matName is not null)
+                                loader.Assets.ResolveMaterial(matName);
+                            NextMaterial();
+                        },
                         VortexArena.Game.Client.BackgroundAssetStreamer.Priority.High, $"equip-warm mat {m}");
                 }
                 void NextTexture()
@@ -4090,7 +4502,7 @@ public sealed partial class NetGame : Node3D
     {
         if (_viewModel is null || !GodotObject.IsInstanceValid(_viewModel))
             return;
-        VortexArena.Formats.Bsp.LightGridData? grid = _bsp?.LightGrid;
+        VortexArena.Formats.Bsp.LightGridData? grid = LightingBsp?.LightGrid;
         if (grid is null || _camera is null || !GodotObject.IsInstanceValid(_camera))
         {
             _viewModel.SetGridLight(false, Vector3.One, Vector3.Zero, Vector3.Up);
@@ -4257,6 +4669,8 @@ public sealed partial class NetGame : Node3D
         {
             "models/player/erebus.iqm",
         };
+        foreach (string idle in IdleWarmPlayerModels)
+            models.Add(idle);
         string local = _sharedCvars?.GetString("_cl_playermodel") ?? string.Empty;
         if (!string.IsNullOrEmpty(local))
             models.Add(local);
@@ -4308,7 +4722,6 @@ public sealed partial class NetGame : Node3D
         bool warmAll = (_sharedCvars?.GetFloat("cl_precache_all_weapons") ?? 1f) != 0f;
 
         int warmed = 0, skipped = 0, muzzles = 0;
-        var weaponWarmRoots = new System.Collections.Generic.List<Node3D>();
         foreach (VortexArena.Common.Gameplay.Weapon w in VortexArena.Common.Gameplay.Weapons.All)
         {
             string vModel = WeaponVModelPath(w);
@@ -4337,11 +4750,11 @@ public sealed partial class NetGame : Node3D
                     // Apply ViewModelRenderFx BEFORE GpuWarmPass so first-person short-depth-range converted
                     // materials and CastShadow=Off PSOs compile during load instead of on first weapon switch.
                     ViewModelRenderFx.Apply(eqRoot);
-                    weaponWarmRoots.Add(eqRoot);
+                    _deferredGpuWarmNodes.Add(eqRoot);
                     _viewEquipCache[vModel] = (eqRoot, eqBuilt.Attach);
                 }
                 if (_assets.LoadModel(vModel) is { } vRoot)
-                    weaponWarmRoots.Add(vRoot);
+                    _deferredGpuWarmNodes.Add(vRoot);
                 warmed++;
             }
             else
@@ -4376,13 +4789,11 @@ public sealed partial class NetGame : Node3D
                         MuzzleFlashModel.ApplyFlashMaterialFx(mRoot, firstPerson: fp);
                         if (fp) ViewModelRenderFx.Apply(mRoot);
                         MuzzleFlashModel.SetFlashAlpha(mRoot, 0.75f);
-                        weaponWarmRoots.Add(mRoot);
+                        _deferredGpuWarmNodes.Add(mRoot);
                     }
                 }
             }
 
-        if (weaponWarmRoots.Count > 0)
-            _deferredGpuWarmNodes.AddRange(weaponWarmRoots);
         GD.Print($"[NetGame] precached {warmed} weapon models, skipped {skipped} (lazy), {muzzles} muzzle tags.");
     }
 
@@ -4430,24 +4841,62 @@ public sealed partial class NetGame : Node3D
 
         System.Collections.Generic.HashSet<string> models = PrecachePlayerModelSet();
 
-        int modelsWarmed = 0;
-        var warmRoots = new System.Collections.Generic.List<Node3D>();
+        _warmedPlayerModels.Clear();
+        var warmedBindCounts = new System.Collections.Generic.HashSet<int>();
         foreach (string m in models)
         {
-            AssetLoader.SkeletalModelParts? parts = _assets.LoadSkeletalModel(m, 0);
+            AssetLoader.SkeletalModelParts? parts;
+            using (LoadTimeline.Phase("roster " + m))
+                parts = _assets.LoadSkeletalModel(m, 0);
             if (parts is not null)
             {
-                warmRoots.Add(parts.Root);
-                modelsWarmed++;
+                _deferredGpuWarmNodes.Add(parts.Root);
+                _warmedPlayerModels.Add(m);
+                // Pre-allocate pooled RenderingServer skeleton RIDs scaled to active match player count so
+                // mid-match spawns avoid Vulkan storage-buffer stalls without over-allocating on small matches.
+                int bindCount = PlayerModel.InspectSkinBindCount(parts.Root);
+                int skelTarget = System.Math.Clamp(_botCount + 6, 6, 16);
+                if (bindCount > 0 && warmedBindCounts.Add(bindCount))
+                    PlayerModel.PrewarmSkeletonPool(bindCount, skelTarget);
+                // Pre-build & GPU-warm a bounded set of pooled PlayerModel instances per distinct roster model
+                // on bot listen hosts (capped to <=24 shells, 1-3 per model scaled to _botCount).
+                int maxPrewarmedPlayers = System.Math.Clamp(_botCount * 2 + 4, 8, 24);
+                int copiesPerModel = _botCount > 0
+                    ? System.Math.Clamp((_botCount + models.Count - 1) / System.Math.Max(1, models.Count) + 1, 1, 3)
+                    : 0;
+                if (_isListenServer && !_dedicatedNoClient && copiesPerModel > 0 && _prewarmedPoolPlayers.Count < maxPrewarmedPlayers)
+                {
+                    using var phase = LoadTimeline.Phase("roster player pool");
+                    string poolKey = PlayerModel.MakePoolKey(m, 0);
+                    for (int copy = 0; copy < copiesPerModel && _prewarmedPoolPlayers.Count < maxPrewarmedPlayers; copy++)
+                    {
+                        if (_assets.LoadSkeletalModel(m, 0) is { } rig)
+                        {
+                            var player = new PlayerModel { Name = $"warm_pool_{copy}", PoolKey = poolKey };
+                            player.Setup(rig.Iqm, rig.Root, rig.Groups, rig.Info);
+                            if (player.Active)
+                            {
+                                _prewarmedPoolPlayers.Add(player);
+                                _deferredGpuWarmNodes.Add(player);
+                            }
+                            else
+                            {
+                                player.QueueFree();
+                            }
+                        }
+                    }
+                }
             }
             await YieldIfDueAsync(600);
             if (!IsInsideTree()) return;
         }
-        if (warmRoots.Count > 0)
-            _deferredGpuWarmNodes.AddRange(warmRoots);
-        GD.Print($"[NetGame] precached {sounds} combat sounds, {modelsWarmed} player models (rendered for pipeline warm).");
+        GD.Print($"[NetGame] precached {sounds} combat sounds, {_warmedPlayerModels.Count} player models (rendered for pipeline warm).");
         GD.Print($"[NetGame] roster warm set: [{string.Join(", ", models)}] → {_assets.DescribeSkeletalParseCache()}");
     }
+
+    // Only successfully built roots count. Failed loads and non-roster models
+    // must still get their idle warm and live player resolution is independent.
+    private readonly HashSet<string> _warmedPlayerModels = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>The stock player models the idle warmer warms after load (the local + erebus default are already
     /// eagerly precached by A3). Warming these in the background means the first sight of another player's chosen
@@ -4458,56 +4907,98 @@ public sealed partial class NetGame : Node3D
         "models/player/pyria.iqm", "models/player/seraphina.iqm", "models/player/umbra.iqm",
     };
 
+    /// <summary>True while this match node has not been shut down or freed and is still in the scene tree.
+    /// Checking <see cref="GodotObject.IsInstanceValid"/> first prevents <see cref="ObjectDisposedException"/>
+    /// when a <see cref="SceneTreeTimer"/> or background callback fires after the match closes.</summary>
+    private bool IsMatchAlive() => !_shutDown && GodotObject.IsInstanceValid(this) && IsInsideTree();
+
     /// <summary>Spin up the idle-time asset warmer (S3): warm the long tail of sounds + the other stock player
     /// models STRICTLY OFF-THREAD and serially (1 unit in flight at a time, matching MenuAssetWarmer's zero-hitch
     /// discipline) so neither OGG container decodes nor skeletal builds / SubViewport PSO passes ever touch or
     /// stall a live gameplay frame (the 114 ms mid-match megaerebus hitch).</summary>
     private void StartIdleWarmup()
     {
-        if (_assets is null || _dedicatedSlim || _streamer is null)
+        if (!IsMatchAlive() || _assets is null || _dedicatedSlim || _streamer is null || IsEditorGametype)
             return;
         if (_sharedCvars is not null && _sharedCvars.GetString("cl_idle_warmup") == "0")
             return;
 
         AssetLoader loader = _assets;
         var soundQueue = new System.Collections.Generic.Queue<string>();
+        bool isOnslaught = string.Equals(_gametype, "ons", StringComparison.OrdinalIgnoreCase);
+        bool isCtfOrVehicles = isOnslaught || string.Equals(_gametype, "ctf", StringComparison.OrdinalIgnoreCase);
         foreach (VortexArena.Common.Gameplay.GameSound s in VortexArena.Common.Gameplay.Sounds.All)
         {
             string sample = s.Sample;
-            if (!string.IsNullOrEmpty(sample))
-                soundQueue.Enqueue(sample);
+            if (string.IsNullOrEmpty(sample))
+                continue;
+            // Avoid decoding unused subsystem banks (onslaught/turrets/vehicles/porto) in the background during
+            // active matches where they burn CPU cores and allocate ~20-40 MB/s of PCM buffers (they still
+            // lazy-load on demand if triggered).
+            if (!isOnslaught && (sample.StartsWith("onslaught/", StringComparison.OrdinalIgnoreCase)
+                || sample.StartsWith("turrets/", StringComparison.OrdinalIgnoreCase)))
+                continue;
+            if (!isCtfOrVehicles && sample.StartsWith("vehicles/", StringComparison.OrdinalIgnoreCase))
+                continue;
+            if (sample.StartsWith("porto/", StringComparison.OrdinalIgnoreCase))
+                continue;
+            soundQueue.Enqueue(sample);
         }
 
-        var modelQueue = new System.Collections.Generic.Queue<string>(IdleWarmPlayerModels);
+        var modelQueue = new System.Collections.Generic.Queue<string>();
+        foreach (string m in IdleWarmPlayerModels)
+            if (!_warmedPlayerModels.Contains(m))
+                modelQueue.Enqueue(m);
 
         VortexArena.Game.Audio.DpSampleBank? dpIdleBank = VortexArena.Game.Audio.DpNative.Active
             ? VortexArena.Game.Audio.DpNative.Bank((Func<string, AudioStream?>)loader.LoadSound)
             : null;
 
+        bool AliveForWarmup() =>
+            IsMatchAlive()
+            && _streamer is not null
+            && GodotObject.IsInstanceValid(_streamer);
+
         void PumpNextSound()
         {
-            if (!IsInsideTree() || _streamer is null)
+            if (!AliveForWarmup())
                 return;
-            if (soundQueue.Count == 0)
+            // Skip sounds already precached during map load so IdleWarmer never posts hundreds of
+            // redundant streamer jobs or fires mid-combat GC/CommandQueueMT bursts.
+            string? sample = null;
+            while (soundQueue.Count > 0)
+            {
+                string cand = soundQueue.Dequeue();
+                if (dpIdleBank is not null && dpIdleBank.IsCached(cand))
+                    continue;
+                sample = cand;
+                break;
+            }
+            if (sample is null)
             {
                 PumpNextModel();
                 return;
             }
-            string sample = soundQueue.Dequeue();
-            _streamer.Request<string>(
+            _streamer!.Request<string>(
                 () =>
                 {
+                    if (_shutDown) return sample;
                     if (dpIdleBank is not null) dpIdleBank.Get(sample, forPlay: false);
                     else loader.WarmSoundOffThread(sample);
                     return sample;
                 },
-                _ => PumpNextSound(),
-                VortexArena.Game.Client.BackgroundAssetStreamer.Priority.Low);
+                _ =>
+                {
+                    if (!AliveForWarmup()) return;
+                    // Pace idle sound warmups (1 every 500 ms) so background Vorbis decodes never trigger GC bursts mid-fight.
+                    GetTree().CreateTimer(0.50).Timeout += PumpNextSound;
+                },
+                VortexArena.Game.Client.BackgroundAssetStreamer.Priority.Low, $"idle sound {sample}");
         }
 
         void PumpNextModel()
         {
-            if (!IsInsideTree() || _streamer is null)
+            if (!AliveForWarmup())
                 return;
             if (modelQueue.Count == 0)
             {
@@ -4515,24 +5006,55 @@ public sealed partial class NetGame : Node3D
                 return;
             }
             string m = modelQueue.Dequeue();
-            _streamer.Request<string>(
+            _streamer!.Request<List<string>>(
                 () =>
                 {
+                    if (_shutDown) return null;
                     AssetLoader.SkeletalModelParse? parse = loader.ParseSkeletalModel(m, 0);
-                    if (parse is not null)
-                    {
-                        List<string> mats = AssetLoader.EffectiveMaterials(parse);
-                        foreach (string mat in mats)
-                            foreach (string tex in loader.Assets.EnumerateMaterialTextureNames(mat))
-                                if (!loader.Assets.IsTextureCached(tex))
-                                    loader.Assets.WarmTextureOffThread(tex);
-                        foreach (string mat in mats)
-                            loader.Assets.WithUploadGate(() => loader.Assets.ResolveMaterial(mat));
-                    }
-                    return m;
+                    if (parse is null)
+                        return null;
+                    List<string> mats = AssetLoader.EffectiveMaterials(parse);
+                    foreach (string mat in mats)
+                        foreach (string tex in loader.Assets.EnumerateMaterialTextureNames(mat))
+                            if (!loader.Assets.IsTextureCached(tex))
+                                loader.Assets.WarmTextureOffThread(tex);
+                    return mats;
                 },
-                _ => PumpNextModel(),
-                VortexArena.Game.Client.BackgroundAssetStreamer.Priority.Low);
+                mats =>
+                {
+                    if (!AliveForWarmup())
+                        return;
+                    if (mats is null || mats.Count == 0)
+                    {
+                        PumpNextModel();
+                        return;
+                    }
+                    int mi = 0;
+                    void PumpNextMaterial()
+                    {
+                        if (!AliveForWarmup())
+                            return;
+                        if (mi >= mats.Count)
+                        {
+                            PumpNextModel();
+                            return;
+                        }
+                        string mat = mats[mi++];
+                        _streamer!.Request(
+                            () => mat,
+                            matName =>
+                            {
+                                if (!AliveForWarmup())
+                                    return;
+                                if (matName is not null)
+                                    loader.Assets.ResolveMaterial(matName);
+                                PumpNextMaterial();
+                            },
+                            VortexArena.Game.Client.BackgroundAssetStreamer.Priority.Low, $"idle mat {mat}");
+                    }
+                    PumpNextMaterial();
+                },
+                VortexArena.Game.Client.BackgroundAssetStreamer.Priority.Low, $"idle model {m}");
         }
 
         PumpNextSound();
@@ -4649,10 +5171,68 @@ public sealed partial class NetGame : Node3D
 
         // The blaster is granted on spawn in essentially every stock gametype — always include it.
         set.Add("blaster");
+        if (IsPortalGunExpectedInMatch())
+            set.Add("porto");
 
         return set;
     }
 
+    private bool IsPortalGunExpectedInMatch()
+    {
+        if (!_isListenServer || _serverWorld is null)
+            return false;
+
+        IEnumerable<string>? mapClassNames = null;
+        if (_bsp is not null)
+        {
+            var names = new List<string>();
+            foreach (IReadOnlyDictionary<string, string> dict in _bsp.Entities)
+                if (dict.TryGetValue("classname", out string? cls) && !string.IsNullOrEmpty(cls))
+                    names.Add(cls);
+            mapClassNames = names;
+        }
+        else if (_vmapDoc is not null)
+        {
+            var names = new List<string>();
+            foreach (VortexArena.Formats.Vmap.VmapEntity ent in _vmapDoc.Entities)
+                if (!string.IsNullOrEmpty(ent.ClassName))
+                    names.Add(ent.ClassName);
+            mapClassNames = names;
+        }
+
+        return VortexArena.Common.Gameplay.Porto.IsExpectedInMatch(
+            _serverWorld.Services.Cvars,
+            _gametype,
+            mapClassNames,
+            _serverWorld.Services.Entities.All);
+    }
+
+    private void WarmRemotePortalGunIfExpected(IEnumerable<string> mapClassNames)
+    {
+        if (_render is null || DisplayServer.GetName() == "headless")
+            return;
+        bool hasPickup = false;
+        foreach (string cls in mapClassNames)
+        {
+            if (string.Equals(cls, "weapon_porto", StringComparison.OrdinalIgnoreCase))
+            {
+                hasPickup = true;
+                break;
+            }
+        }
+        bool hasActiveGunPortals = _client is not null
+            && _client.MapPortals.Manager.Zones.Any(z => z.IsGunPortal);
+        if (!hasPickup && !hasActiveGunPortals)
+            return;
+
+        List<Node3D> nodes = VortexArena.Game.Client.GpuWarmPass.BuildPortalGunWarmupInstances();
+        VortexArena.Game.Client.GpuWarmPass.WarmNodes(_render, nodes, () =>
+        {
+            foreach (Node3D r in nodes)
+                if (GodotObject.IsInstanceValid(r))
+                    r.QueueFree();
+        });
+    }
     /// <summary>
     /// Build the third-person world model for a carried weapon id (RC6 — wired into
     /// <see cref="ClientEntityView.WeaponModelFactory"/>). Uses the same <c>v_*</c> model + asset pipeline as
@@ -4735,6 +5315,8 @@ public sealed partial class NetGame : Node3D
             {
                 if (_assets.LoadModel(path) is { } node)
                     list.Add(node);
+                if (_render?.SimpleItemModel(path) is { } icon && _assets.LoadModel(icon) is { } flat)
+                    list.Add(flat);
             }
             catch { /* a missing / unsupported item model simply isn't warmed */ }
         }
@@ -4793,27 +5375,49 @@ public sealed partial class NetGame : Node3D
     public override void _ExitTree()
     {
         ConsoleState.Opened -= ReleaseRadarBind;
+        ConsoleState.Opened -= CancelWeaponWheel;
+        BindTable.OffhandHookEnabled = null;
+        PadInput.WantsKeys = null;
+        CancelBackgroundWorldBuild();
+        ResetMapLighting();
+        CaptureGate.DecorPending = false;
         _loadPrewarmer?.Dispose();
         _loadPrewarmer = null;
         _assets?.Assets.EndWorldTextureImageCache();
         FreeDeferredGpuWarmNodes();
-        Vmap.EditorLightBake.Cancel();   // never tear the scene down with rays still in flight
+        Vmap.EditorLightBake.Cancel(wait: true);   // never tear the scene down with rays still in flight
         Shutdown();
+        // Process-wide caches keyed by this match's parsed map: nothing can use them once the match is gone.
+        if (_bsp is not null) MapLoader.ReleaseLightmaps(_bsp);
+        if (_runtimeCompilerWorld is not null) MapLoader.ReleaseLightmaps(_runtimeCompilerWorld);
+        if (_vmapDoc is not null) Vmap.VmapMapBuilder.ClearMaterialCache();
+        _editorAutosave.WaitPending(2000);
+        if (_editorAutosave.TryTakeCompleted(out var autosaveDone))
+        {
+            if (autosaveDone.Error is null)
+                VortexArena.Common.Diagnostics.Log.Info($"editor: autosaved to {autosaveDone.Path}");
+            else
+                VortexArena.Common.Diagnostics.Log.Warn($"editor autosave: {autosaveDone.Error.Message}");
+        }
         VortexArena.Game.Loaders.AssetSystem.FlushPendingDdsSaves();
     }
 
     public override void _Notification(int what)
     {
         if (what == NotificationPaused || what == NotificationApplicationFocusOut || what == NotificationWMWindowFocusOut)
+        {
             ReleaseRadarBind();
+            _weaponWheel?.Cancel();
+        }
     }
 
-    private bool _shutDown;
+    private volatile bool _shutDown;
     private RaceRecordFile? _raceRecordFile;
     private DamagetextMutator? _cachedDamageTextMutator;
     private ItemstimeMutator? _cachedItemsTimeMutator;
     private VortexArena.Game.Client.VignetteOverlay? _vignette;
     private WorldPvsCuller? _pumpedPvs;
+    private VortexArena.Game.Client.MapBrushModels? _brushModels;
     private bool _managedPumpAttached;
 
     private void AttachManagedFramePump()
@@ -4832,7 +5436,6 @@ public sealed partial class NetGame : Node3D
         _waypointLayer?.SetProcess(false);
         _shownamesLayer?.SetProcess(false);
         _portalRenderer?.SetProcess(false);
-        _portalDiscRenderer?.SetProcess(false);
         _orbRenderer?.SetProcess(false);
         _vignette?.SetProcess(false);
     }
@@ -4840,10 +5443,9 @@ public sealed partial class NetGame : Node3D
     private void PumpManagedChildren(double delta)
     {
         if (!_managedPumpAttached) return;
-        _joinNoticeOverlay?.TickFrame(delta);
-        _entityView?.TickFrame(delta);
-        _render?.TickFrame(delta);
-        _streamer?.TickFrame(delta);
+        // Run PortalRenderer and WorldPvsCuller BEFORE ClientWorld and MapBrushModels so every consumer
+        // (dynamic lights, emitters, decals, brush submodels) sees THIS frame's active exit views and PVS cluster.
+        _portalRenderer?.TickFrame(delta, _client?.MapPortals.Manager);
         if (WorldPvsCuller.Instance is { } pvs)
         {
             if (!ReferenceEquals(pvs, _pumpedPvs))
@@ -4853,6 +5455,12 @@ public sealed partial class NetGame : Node3D
             }
             pvs.TickFrame(delta);
         }
+        _joinNoticeOverlay?.TickFrame(delta);
+        _entityView?.TickFrame(delta);
+        _render?.TickFrame(delta);
+        if (_brushModels is { } brushes && GodotObject.IsInstanceValid(brushes))
+            brushes.CullFrame();
+        _streamer?.TickFrame(delta);
         _musicPlayer?.TickFrame(delta);
         _viewModel?.TickFrame(delta);
         if (_fullHud is not null)
@@ -4862,11 +5470,13 @@ public sealed partial class NetGame : Node3D
         }
         _damageText?.TickFrame(delta);
         _hud?.TickFrame(delta);
-        // The live radar is a sibling of the scoreboard, outside HudManager's panel list.
+        // Neither the scoreboard nor the live radar is in HudManager's panel list, so nobody else drives them.
+        _scoreboard?.DriveFrame(delta);
         if (_radar is { Visible: true })
         {
             _radar.LoadConfig(_radar.GetViewportRect().Size, _fullHud?.HudFadeAlpha ?? 1f,
-                _radar.Maximized ? 1f : 1f - (_scoreboard?.FadeAlpha ?? 0f));
+                _radar.Maximized || _scoreboard is { LeavesRoom: true } b && !b.PanelRect.Intersects(_radar.PanelRect)
+                    ? 1f : 1f - (_scoreboard?.FadeAlpha ?? 0f));
             _radar.DriveFrame(delta);
         }
         // The networked scoreboard is the other sibling outside HudManager's list: its cross-fade (and so whether it
@@ -4879,8 +5489,6 @@ public sealed partial class NetGame : Node3D
             _waypointLayer.ServerTime = _client.LatestServerTime;
             _waypointLayer.TickFrame(delta);
         }
-        _portalRenderer?.TickFrame(delta);
-        _portalDiscRenderer?.TickFrame(delta);
         _shownamesLayer?.TickFrame(delta);
         _orbRenderer?.TickFrame(delta);
         _vignette?.TickFrame(delta);
@@ -4924,6 +5532,7 @@ public sealed partial class NetGame : Node3D
         if (_shutDown)
             return;
         _shutDown = true;
+        DetachAtmosphere();
         if (_worldEnv is not null)
             Client.SceneLightingSettings.Detach(_worldEnv);
 
@@ -4985,6 +5594,9 @@ public sealed partial class NetGame : Node3D
             _client.OnslaughtRadarRequested -= ToggleClickRadar;
             _client.SoundReceived -= OnSoundReceived;
             _client.SoundPrecacheReceived -= _render.PrecacheSound;
+            _client.EditorSnapshotReceived -= OnEditorSnapshotReceived;
+            _client.EditorOpReceived -= OnEditorOpReceived;
+            _client.EditorUndoStateReceived -= OnEditorUndoStateReceived;
             _client.NotificationReceived -= OnNotificationReceived;
             _client.MinigameStateReceived -= OnMinigameStateReceived;
             _client.PrintReceived -= OnServerPrintForMinigame;
@@ -5070,6 +5682,7 @@ public sealed partial class NetGame : Node3D
     private bool _interpCushionCv = true;  // cl_interp_cushion: full measured-interval slew target (DP boundmode-5 parity; see InterpBias)
     private bool _netClockDp5Cv;           // cl_netclock_dp5: DP boundmode-5 stepped correction law instead of the rate slew (A/B)
     private bool _frameGovernorCv = false; // cl_frame_governor: adaptive frame pacing (r16; default OFF — opt-in experiment)
+    private NVec3? _deadView; // what the camera of a dead player looks at
     private bool _clMovementCv = true;     // DP cl_movement: 0 = no client prediction (view rides the server owner state)
     private bool _noLerpCv;                // DP cl_nolerp: 1 = remote entities render raw newest snapshots
     private bool _immediateButtonsCv = true; // cl_netimmediatebuttons: send fire/jump/impulse immediately past the rate gate (DP)
@@ -5189,7 +5802,10 @@ public sealed partial class NetGame : Node3D
             return;
 
         using (VortexArena.Game.Client.FrameProfiler.Scope("ng.process")) // [profiling] whole-method cost
+        {
             ProcessNetGameCore(delta);
+            UpdateAtmosphere();
+        }
 
         if (!_shutDown && !_dedicatedNoClient && !_connectFailed)
         {
@@ -5258,7 +5874,15 @@ public sealed partial class NetGame : Node3D
         // camera, radar) sees this frame's view angles. rawDt = cl.realframetime for the accel math (the
         // audited contract); dt = the conditioned display-interval estimate for m_smoothdt's yaw-channel
         // conditioning (see FlushMouseLook).
+        if (_weaponWheel is { IsOpen: true }
+            && (GetTree().Paused || ConsoleState.IsOpen || ChatPrompt.IsOpen || UiOwnsInput
+                || MouseCapture.MenuWantsCursor
+                || (_client?.MatchIntermission ?? false) || (_client?.IsObserving ?? false)
+                || (_client?.SpectatingNetId ?? 0) != 0 || (_client is { Health: <= 0 })))
+            _weaponWheel.Cancel();
+
         FlushMouseLook(rawDt, dt);
+        ApplyPadLook(dt);
 
         // slowmo / host_timescale: the CLIENT-side time accumulators (input cadence + render clock) scale by the
         // SAME factor the server applies to its sim (ServerNet.StepWorld → SimulationLoop.TimeScale), so the player's
@@ -5563,6 +6187,7 @@ public sealed partial class NetGame : Node3D
             else if (MathF.Abs(err) > MaxClockResync)
                 _renderClock = _client.LatestServerTime;
             // (no per-snapshot step otherwise — the rate slew above owns convergence)
+            _client.RenderNow = _renderClock;
             if (firstSnapshot)
             {
                 // Seed the carrier from the server's authoritative owner state so the predictor's first replay
@@ -5583,6 +6208,7 @@ public sealed partial class NetGame : Node3D
                 GD.Print($"[NetGame] handshake accepted by '{_client.ServerName}': netId {_client.LocalNetId}.");
                 // A pure --connect client now knows the server's map — load its BSP so the remote player renders
                 // and collides with the REAL world instead of the flat prediction floor (no-op on a listen server).
+                LoadingScreen?.Found(_client.ServerMapName, _client.ServerGametype, _isListenServer ? "" : _client.ServerName);
                 if (!_isListenServer)
                     LoadClientMapFromServer(_client.ServerMapName, _client.ServerGametype);
             }
@@ -5734,6 +6360,13 @@ public sealed partial class NetGame : Node3D
 
             // Apply the forced facing before the next input sample can send an old view back to the server.
             ApplyWarpFrame();
+            // Recover an upright horizon after a floor/wall turn. Commands are
+            // converted back into the original frame by ClientNet before sending.
+            if (_levelPortalRoll)
+            {
+                _viewAngles.Z = Mathf.MoveToward(_viewAngles.Z, 0f, 360f * dt);
+                _levelPortalRoll = _viewAngles.Z != 0f;
+            }
             NVec3? fixAngle = _client.ConsumeFixAngle();
             if (LocalServerPlayer is { FixAngle: true } fixSelf)
             {
@@ -5891,15 +6524,18 @@ public sealed partial class NetGame : Node3D
                 switch (stage)
                 {
                     case HandshakeStage.Connecting:
-                        LoadingScreen?.BeginStage("Connecting to server…", 0.94f, 1.0f);
+                        LoadingScreen?.BeginStage("Connecting to the server", 0.94f, 1.0f);
                         break;
                     case HandshakeStage.WaitingForServer:
-                        LoadingScreen?.BeginStage("Waiting for first snapshot…", 0.97f, 0.5f);
+                        LoadingScreen?.BeginStage("Waiting for the match", 0.97f, 0.5f);
                         break;
                     case HandshakeStage.Joining:
-                        LoadingScreen?.BeginStage("Joining game…", 0.99f, 0.5f);
+                        LoadingScreen?.BeginStage("Joining", 0.99f, 0.5f);
                         break;
                     case HandshakeStage.Spawned:
+                        BenchCounter.MarkPlayable();
+                        Main.TraceLifetime("playable");
+                        ObserverCamera.StartLoop();
                         LoadingScreen?.UpdateProgress(1f, "");
                         DismissLoadingScreen?.Invoke();
                         LoadingScreen = null;
@@ -5961,7 +6597,11 @@ public sealed partial class NetGame : Node3D
             {
                 _view.TriggerSpawnZoom();
                 _everAlive = true; // first/again alive: now Health<=0 means a real death (enables the death-cam)
+                if (MenuState.Cvars.GetFloat("cl_unpress_zoom_on_spawn") != 0f) BindTable.ReleaseZoom();
             }
+            // Also while dead: no zoom again until the respawn.
+            if (h <= 0 && BindTable.ZoomHeld && !IsLocalObserving && MenuState.Cvars.GetFloat("cl_unpress_zoom_on_death") != 0f)
+                BindTable.ReleaseZoom();
             _prevAliveHealth = h;
         }
 
@@ -5972,7 +6612,8 @@ public sealed partial class NetGame : Node3D
         // view zooms out on death), paused, or the console is open. Fed to the shared view, which lerps
         // current_viewzoom toward the target in UpdateView.
         RefreshClientViewCvars();
-        bool zoomActive = !Shell.IsTreePaused && !ConsoleState.IsOpen && _client.Accepted && _client.Health > 0;
+        bool zoomActive = !Shell.IsTreePaused && !ConsoleState.IsOpen && _client.Accepted
+            && (_client.Health > 0 || MenuState.Cvars.GetFloat("cl_unpress_zoom_on_death") == 0f);
         VortexArena.Common.Gameplay.Weapon? activeWep =
             _client.ActiveWeaponId >= 0 ? VortexArena.Common.Gameplay.Weapons.ById(_client.ActiveWeaponId) : null;
         bool weaponZoom = activeWep is not null && activeWep.ZoomOnSecondary && BindTable.Attack2Held;
@@ -6094,7 +6735,10 @@ public sealed partial class NetGame : Node3D
 
             int health = _client.Health;
             if (_prevHealth >= 0 && health < _prevHealth)
+            {
                 _viewEffects.ReportDamage(_prevHealth - health);
+                if (_client.SpectateeStatus == 0) PadInput.Hurt(_prevHealth - health);
+            }
             _prevHealth = health;
             // Observing/spectating (spectatee_status != 0) suppresses the death-fade like the pre-spawn window:
             // a free-fly observer has Health 0 (would otherwise ramp the death fade), and a follower's copied
@@ -6207,7 +6851,7 @@ public sealed partial class NetGame : Node3D
             if (_netHudLayer is not null)
             {
                 bool wantNetHudLayer = (_hud is not null && !_hud.IsIdle)
-                    || (_radar is { Visible: true } && _radar.ShouldDrawInCurrentMode())
+                    || (!IsReplay && _radar is { Visible: true } && _radar.ShouldDrawInCurrentMode())
                     || (_scoreboard is { Visible: true });
                 VortexArena.Game.Client.CanvasLayerDetach.SetActive(_netHudLayer, wantNetHudLayer);
             }
@@ -6408,7 +7052,7 @@ public sealed partial class NetGame : Node3D
     private readonly float[] _dtRing = new float[9];
     private int _dtRingN;                // filled entries (grows to ring size)
     private int _dtRingI;                // next write slot
-    private float _dtDrift;             // Î£(raw) - Î£(smooth): positive = smooth is BEHIND wall time
+    private float _dtDrift;             // Σ(raw) - Σ(smooth): positive = smooth is BEHIND wall time
     private readonly float[] _dtSort = new float[9];
 
     private float ConditionDt(float rawDt)
@@ -7624,7 +8268,6 @@ public sealed partial class NetGame : Node3D
         => hud.MedalStatus >= 0 && hud.MedalTime != 0f && now < hud.MedalTime + RaceMedalSeconds;
 
     private VortexArena.Net.ModeHud? _lastFedRaceHud;
-
     /// <summary>QC <c>count_ordinal</c> (common/util.qc): 1 → "1st", 2 → "2nd", 3 → "3rd", 11..13 → "Nth".</summary>
     private static string CountOrdinal(int n)
     {
@@ -7880,6 +8523,8 @@ public sealed partial class NetGame : Node3D
         if (editorSession || _editorWasActive)
         {
             _editorWasActive = editorSession;
+            if (editorSession)
+                EnsureEditorNodes();
             bool editorFreeFly = editorSession && (_client?.IsObserving ?? true);
             if (_editor is not null)
             {
@@ -7899,6 +8544,7 @@ public sealed partial class NetGame : Node3D
             // (E6) Apply what other mappers submitted. Here, on the main thread, because this is where the
             // document is written from — the packet thread only queues.
             DrainEditorOps();
+            PumpEditorSnapshotHandshakes();
 
             // Session opens with the GAMETYPE, not with the first free-fly frame: the world swap to the
             // document happens before the player ever sees the compiled BSP, and playtest is in the
@@ -7920,21 +8566,81 @@ public sealed partial class NetGame : Node3D
                 if (_editorCollisionVersion != _editor.GeometryVersion)
                 {
                     _editorCollisionVersion = _editor.GeometryVersion;
-                    BspCollisionBuilder.Result rebuilt =
-                        Vmap.EditorWorldCollision.Build(_editor.Document, _droppedSubmodels);
+                    BspCollisionBuilder.Result rebuilt;
+                    bool usedBgCollision = false;
+                    uint bgBlockVer = 0;
+                    int bgBlockSize = _editor.Document.Blocks.BlockSize;
+                    System.Collections.Generic.Dictionary<VortexArena.Formats.Vmap.ChunkCoord, ulong>? bgBlockChunks = null;
+                    if (_bgCollisionTask is { IsCompletedSuccessfully: true } readyCol
+                        && ReferenceEquals(_bgCollisionDoc, _editor.Document)
+                        && _bgCollisionVersion == _editor.GeometryVersion)
+                    {
+                        rebuilt = readyCol.Result;
+                        usedBgCollision = true;
+                        bgBlockVer = _bgCollisionBlockVersion;
+                        bgBlockSize = _bgCollisionBlockSize;
+                        bgBlockChunks = _bgCollisionBlockChunks;
+                    }
+                    else
+                    {
+                        rebuilt = Vmap.EditorWorldCollision.Build(_editor.Document, _droppedSubmodels);
+                    }
+                    _bgCollisionTask = null;
+                    _bgCollisionCapture = null;
+                    _bgCollisionDoc = null;
+                    _bgCollisionCaptureVersion = -1;
+                    _bgCollisionVersion = -1;
+                    _bgCollisionBlockChunks = null;
+
                     _serverWorld.Services.SetCollisionWorld(rebuilt.World);
                     _serverWorld.BrushModels = rebuilt.Submodels;
                     BspCollisionBuilder.RegisterSubmodels(rebuilt.Submodels, _serverWorld.Services.ModelsImpl);
-                    Vmap.EditorWorldCollision.SeedBlockChunkVersions(
-                        _editor.Document.Blocks, _syncedCollisionBlockChunks, out _syncedCollisionBlockSize);
-                    _lastEditorBlockCollisionVersion = _editor.Document.Blocks.BlockVersion;
+
+                    if (usedBgCollision)
+                    {
+                        // Seed chunk stamps from the snapshot's actual captured block state, then immediately
+                        // apply any block edits made after the background snapshot copied Blocks — BEFORE sharing
+                        // CollisionWorld snapshots with Effects / FakeShadows.
+                        _syncedCollisionBlockChunks.Clear();
+                        if (bgBlockChunks is not null)
+                            foreach (var kv in bgBlockChunks)
+                                _syncedCollisionBlockChunks[kv.Key] = kv.Value;
+                        _syncedCollisionBlockSize = bgBlockSize;
+                        _lastEditorBlockCollisionVersion = bgBlockVer;
+                        if (_lastEditorBlockCollisionVersion != _editor.Document.Blocks.BlockVersion)
+                        {
+                            Vmap.EditorWorldCollision.SyncBlockChunks(
+                                _serverWorld.Services.CollisionWorld,
+                                _editor.Document.Blocks,
+                                _syncedCollisionBlockChunks,
+                                ref _syncedCollisionBlockSize);
+                            _lastEditorBlockCollisionVersion = _editor.Document.Blocks.BlockVersion;
+                        }
+                    }
+                    else
+                    {
+                        Vmap.EditorWorldCollision.SeedBlockChunkVersions(
+                            _editor.Document.Blocks, _syncedCollisionBlockChunks, out _syncedCollisionBlockSize);
+                        _lastEditorBlockCollisionVersion = _editor.Document.Blocks.BlockVersion;
+                    }
+
+                    if (_render is not null && GodotObject.IsInstanceValid(_render))
+                    {
+                        _render.Effects?.SetCollisionWorld(_serverWorld.Services.CollisionWorld);
+                        if (_render.FakeShadows is not null)
+                        {
+                            _render.FakeShadows.WorldTrace = new VortexArena.Engine.Collision.TraceService(
+                                _serverWorld.Services.CollisionWorld.ShareForThread());
+                            _render.FakeShadows.InvalidateCache();
+                        }
+                    }
                     VortexArena.Common.Diagnostics.Log.Info(
                         $"editor: collision rebuilt from the document (v{_editor.GeometryVersion})");
                 }
                 else if (_lastEditorBlockCollisionVersion != _editor.Document.Blocks.BlockVersion)
                 {
                     // K2: only the block layer changed — swap ONLY dirty 16^3 block chunks in place without
-                    // rebuilding any brush or patch collision.
+                    // rebuilding any brush or patch collision, then rebind shared read-only collision snapshots.
                     int swapped = Vmap.EditorWorldCollision.SyncBlockChunks(
                         _serverWorld.Services.CollisionWorld,
                         _editor.Document.Blocks,
@@ -7943,8 +8649,63 @@ public sealed partial class NetGame : Node3D
                     _lastEditorBlockCollisionVersion = _editor.Document.Blocks.BlockVersion;
                     if (swapped > 0)
                     {
+                        if (_render is not null && GodotObject.IsInstanceValid(_render))
+                        {
+                            _render.Effects?.SetCollisionWorld(_serverWorld.Services.CollisionWorld);
+                            if (_render.FakeShadows is not null)
+                            {
+                                _render.FakeShadows.WorldTrace = new VortexArena.Engine.Collision.TraceService(
+                                    _serverWorld.Services.CollisionWorld.ShareForThread());
+                                _render.FakeShadows.InvalidateCache();
+                            }
+                        }
                         VortexArena.Common.Diagnostics.Log.Info(
                             $"editor: swapped collision for {swapped} block chunk(s) (bv{_lastEditorBlockCollisionVersion})");
+                    }
+                }
+            }
+            else if (editorFreeFly && IsEditorGametype && _editor.Document is not null && _serverWorld is not null)
+            {
+                // Debounced background playtest collision pre-build while idle in EDIT mode.
+                int curGeom = _editor.GeometryVersion;
+                if (curGeom != _bgCollisionObservedGeomVersion || !ReferenceEquals(_bgCollisionDoc, _editor.Document))
+                {
+                    _bgCollisionObservedGeomVersion = curGeom;
+                    _bgCollisionEditAtMs = Time.GetTicksMsec(); // capture-audit: map editor background collision rebuild debounce; editor-only
+                    _bgCollisionCapture = null;
+                    _bgCollisionCaptureVersion = -1;
+                    if (!ReferenceEquals(_bgCollisionDoc, _editor.Document))
+                    {
+                        _bgCollisionTask = null;
+                        _bgCollisionVersion = -1;
+                        _bgCollisionBlockChunks = null;
+                        _bgCollisionDoc = _editor.Document;
+                    }
+                }
+                if (_editorCollisionVersion != curGeom
+                    && _bgCollisionVersion != curGeom
+                    && (_bgCollisionTask is null || _bgCollisionTask.IsCompleted)
+                    && Time.GetTicksMsec() - _bgCollisionEditAtMs >= 250UL) // capture-audit: map editor background collision rebuild debounce; editor-only
+                {
+                    if (_bgCollisionCapture is null
+                        || _bgCollisionCaptureVersion != curGeom
+                        || !ReferenceEquals(_bgCollisionCapture.Document, _editor.Document))
+                    {
+                        AssignMissingBrushEntityModels(_editor.Document);
+                        _bgCollisionCapture = new VmapCollisionBuilder.IncrementalSnapshot(_editor.Document, _droppedSubmodels);
+                        _bgCollisionCaptureVersion = curGeom;
+                    }
+                    if (_bgCollisionCapture.Step(4096))
+                    {
+                        VmapCollisionBuilder.IncrementalSnapshot readyColSnap = _bgCollisionCapture;
+                        _bgCollisionCapture = null;
+                        _bgCollisionCaptureVersion = -1;
+                        _bgCollisionDoc = readyColSnap.Document;
+                        _bgCollisionVersion = curGeom;
+                        _bgCollisionBlockVersion = readyColSnap.CapturedBlockVersion;
+                        _bgCollisionBlockSize = readyColSnap.CapturedBlockSize;
+                        _bgCollisionBlockChunks = readyColSnap.CapturedBlockChunkStamps;
+                        _bgCollisionTask = System.Threading.Tasks.Task.Run(() => readyColSnap.BuildResultOffThread());
                     }
                 }
             }
@@ -7969,9 +8730,20 @@ public sealed partial class NetGame : Node3D
             panOrtho.PanByAxes(BindTable.Forward, BindTable.Side, (float)GetProcessDeltaTime());
 
         RefreshEditorWorld();
+        SyncBakeUniforms();
+        // A style brings its own lights once generated, and a map view rebuilding in the background may still hold
+        // a theme-lit world without editor lights until the swap lands.
+        bool needsFullLight = (_themeLit || (_bgWorldBuild is not null && _editorLights is null))
+            && _editorDecorRenderer?.ControlsSceneLighting != true;
+        Vmap.EditorLighting.ShowAtFullLight(_worldEnv, needsFullLight);
         if (_editorLights is not null && GodotObject.IsInstanceValid(_editorLights) && _camera is not null)
         {
-            _editorLights.Update(_camera.GlobalPosition, Menu.MenuState.Cvars, (float)Time.GetTicksMsec() / 1000f); // capture-audit: map editor light preview: editor sessions only
+            SyncSkySun();
+            bool hasShadowReceivers = !(_editorHudShell?.IsEditing ?? false)
+                || (_editorBlockWorld is { HasChunks: true })
+                || (_editorDecorRenderer is not null && GodotObject.IsInstanceValid(_editorDecorRenderer)
+                    && (_editorDecorRenderer.ControlsSceneLighting || _editorDecorRenderer.CurrentSolution is not null));
+            _editorLights.Update(_camera.GlobalPosition, Menu.MenuState.Cvars, (float)Time.GetTicksMsec() / 1000f, hasShadowReceivers); // capture-audit: map editor light preview: editor sessions only
             // Per-frame, not once at build: the environment is owned by the WorldEnvironment NODE (_worldEnv),
             // which may not exist yet when the first world is built, and the GI/ambient cvars are things a
             // mapper changes mid-session. ApplyEnvironment itself no-ops when nothing changed.
@@ -7980,81 +8752,64 @@ public sealed partial class NetGame : Node3D
             // Applying the bake is SPREAD over frames: the world already on screen has the right geometry,
             // so only its vertex colours change, a few cell meshes per frame. A full rebuild here was ~880 ms
             // of frozen main thread the instant a bake landed — the one moment the editor should feel free.
-            if (Vmap.VmapMapBuilder.RecolorRemaining > 0)
-                Vmap.VmapMapBuilder.RecolorStep(3.0);   // ~3 ms a frame: invisible at 144 Hz, done in about a second
-
-            if (Vmap.EditorLightBake.BakeFinished)
+            if (_lighting.Path == LightingPath.Legacy)
             {
-                Vmap.EditorLightBake.ClearFinished();
-                Vmap.EditorLightBake.End();
-                if (Vmap.EditorLightBake.TakeFinishedAtlas() is { } bakedAtlas)
+                if (Vmap.VmapMapBuilder.RecolorRemaining > 0)
                 {
-                    _editorLightmapAtlas = bakedAtlas;
-                    _editorLightmapAtlasVersion++;
-                    _editorMapVersion = -1;
-                    _bakedShadowsStale = false;
-                    GD.Print($"[EditorLighting] lightmap atlas bake: {Vmap.EditorLightBake.RaysTraced:N0} rays in "
-                        + $"{Time.GetTicksMsec() - _bakeClock} ms " // capture-audit: map editor bake timing log
-                        + $"({bakedAtlas.Charts.Count:N0} charts, {bakedAtlas.PageCount} pages @ {bakedAtlas.PageSize}px, "
-                        + $"luxel={bakedAtlas.LuxelSize:0.#}u, p99={bakedAtlas.EncodeRange:F1}, "
-                        + $"filled {Vmap.EditorLightBake.FilledSamples:N0} buried luxels)");
+                    using (VortexArena.Game.Client.FrameProfiler.Scope("editor.world"))
+                        Vmap.VmapMapBuilder.RecolorStep(3.0);   // ~3 ms a frame: invisible at 144 Hz, done in about a second
                 }
-                else
+
+                if (Vmap.EditorLightBake.BakeFinished)
                 {
-                    GD.Print($"[EditorLighting] bake: {Vmap.EditorLightBake.RaysTraced:N0} rays in "
-                        + $"{Time.GetTicksMsec() - _bakeClock} ms (background)"); // capture-audit: map editor bake timing log
-                    GD.Print($"[EditorLighting] encode range p99={Vmap.EditorLightBake.EncodeRange:F1}, "
-                        + $"filled {Vmap.EditorLightBake.FilledSamples:N0} black samples, "
-                        + $"{_pendingTraceCount:N0} occluders");
-                    GD.Print($"[EditorLighting] samples {Vmap.EditorLightBake.CapturedUnique:N0} unique of "
-                        + $"{Vmap.EditorLightBake.CapturedOffered:N0} vertices "
-                        + $"({Vmap.EditorLightBake.CpuBudget:P0} cpu budget)");
-                    _bakedShadowsStale = false;
-                    Vmap.VmapMapBuilder.BeginRecolor();
+                    Vmap.EditorLightBake.ClearFinished();
+                    Vmap.EditorLightBake.End();
+                    if (Vmap.EditorLightBake.TakeFinishedAtlas() is { } bakedAtlas)
+                    {
+                        _editorLightmapAtlas = bakedAtlas;
+                        _editorLightmapAtlasVersion++;
+                        _editorMapVersion = -1;
+                        _bakedShadowsStale = false;
+                        GD.Print($"[EditorLighting] lightmap atlas bake: {Vmap.EditorLightBake.RaysTraced:N0} rays in "
+                            + $"{Time.GetTicksMsec() - _bakeClock} ms " // capture-audit: map editor bake timing log
+                            + $"({bakedAtlas.Charts.Count:N0} charts, {bakedAtlas.PageCount} pages @ {bakedAtlas.PageSize}px, "
+                            + $"luxel={bakedAtlas.LuxelSize:0.#}u, p99={bakedAtlas.EncodeRange:F1}, "
+                            + $"filled {Vmap.EditorLightBake.FilledSamples:N0} buried luxels)");
+                    }
+                    else
+                    {
+                        GD.Print($"[EditorLighting] bake: {Vmap.EditorLightBake.RaysTraced:N0} rays in "
+                            + $"{Time.GetTicksMsec() - _bakeClock} ms (background)"); // capture-audit: map editor bake timing log
+                        GD.Print($"[EditorLighting] encode range p99={Vmap.EditorLightBake.EncodeRange:F1}, "
+                            + $"filled {Vmap.EditorLightBake.FilledSamples:N0} black samples, "
+                            + $"{_pendingTraceCount:N0} occluders");
+                        GD.Print($"[EditorLighting] samples {Vmap.EditorLightBake.CapturedUnique:N0} unique of "
+                            + $"{Vmap.EditorLightBake.CapturedOffered:N0} vertices "
+                            + $"({Vmap.EditorLightBake.CpuBudget:P0} cpu budget)");
+                        _bakedShadowsStale = false;
+                        Vmap.VmapMapBuilder.BeginRecolor();
+                    }
+                }
+            }
+            else
+            {
+                if (Vmap.VmapMapBuilder.RecolorRemaining > 0)
+                    Vmap.VmapMapBuilder.CancelRecolor();
+                if (Vmap.EditorLightBake.BakeFinished)
+                {
+                    Vmap.EditorLightBake.ClearFinished();
+                    Vmap.EditorLightBake.End();
+                    Vmap.EditorLightBake.TakeFinishedAtlas();
                 }
             }
 
-            if (_worldEnv is not null)
+            // Compare and Clear restore the editor's saved atmosphere. While a theme is
+            // active, leave its ambient, fog and shadow-casting sun in control.
+            bool themeLighting = _editorDecorRenderer?.ControlsSceneLighting == true;
+            if (!themeLighting && !needsFullLight && _lighting.Path != LightingPath.Q3Map2 && _worldEnv is not null)
                 Vmap.EditorLighting.ApplyEnvironment(_worldEnv, Menu.MenuState.Cvars);
 
-            // The baked-light controls are GLOBAL shader uniforms fed from cvars every frame, changed-gated.
-            // Their first incarnation was per-material uniforms, frozen into the material cache at build
-            // time — which is why "_scale and _ambient don't appear to do anything" was literally true.
-            if (Menu.MenuState.Cvars is { } lc)
-            {
-                // The editor's baked-light globals live with the other world globals; an editor session can
-                // reach this before anything else has caused them to be registered.
-                WorldTint.EnsureRegistered();
-                // Clamped to the range these knobs MEAN, because their meaning changed: cl_editor_light_ambient
-                // used to be a Godot environment energy (where 10 was merely strong) and is now an in-shader
-                // floor (where 10 is an opaque white wash). A value saved under the old semantics must not be
-                // able to flatten the world — clamp it rather than let a stale config outrank every default.
-                float sc2 = Math.Clamp(CvarOr(lc, Vmap.EditorLighting.CvarBakeScale, 0.0043f), 0f, 2f);
-                float am2 = Math.Clamp(CvarOr(lc, Vmap.EditorLighting.CvarAmbient, 0.004f), 0f, 1f);
-                float gm2 = Math.Clamp(CvarOr(lc, Vmap.EditorLighting.CvarBakeGamma, 1.05f), 0.25f, 4f);
-                float dx2 = Math.Clamp(CvarOr(lc, Vmap.EditorLighting.CvarDeluxe, 1f), 0f, 1f);
-                if (dx2 != _bakeUniformDeluxe)
-                {
-                    _bakeUniformDeluxe = dx2;
-                    RenderingServer.GlobalShaderParameterSet("editor_deluxe", dx2);
-
-                }
-                if (sc2 != _bakeUniformScale || am2 != _bakeUniformAmbient || gm2 != _bakeUniformGamma)
-                {
-                    _bakeUniformScale = sc2;
-                    _bakeUniformAmbient = am2;
-                    _bakeUniformGamma = gm2;
-                    RenderingServer.GlobalShaderParameterSet("editor_bake_scale", sc2);
-                    RenderingServer.GlobalShaderParameterSet("editor_bake_ambient", am2);
-                    RenderingServer.GlobalShaderParameterSet("editor_bake_gamma", gm2);
-                }
-                if (_bakeUniformRange != Vmap.EditorLightBake.EncodeRange)
-                {
-                    _bakeUniformRange = Vmap.EditorLightBake.EncodeRange;
-                    RenderingServer.GlobalShaderParameterSet("editor_bake_range", _bakeUniformRange);
-                }
-            }
-            Vmap.EditorLighting.SuppressSceneSun(this, true);
+            if (!themeLighting && _lighting.Path != LightingPath.Q3Map2) Vmap.EditorLighting.SuppressSceneSun(this, true);
         }
         }
 
@@ -8083,14 +8838,12 @@ public sealed partial class NetGame : Node3D
 
             if (_editorHudShell is not null && GodotObject.IsInstanceValid(_editorHudShell))
             {
-                Editor.Hud.EditorBrowserDialog editorDialog = _editorHudShell.BrowserDialog;
-                editorDialog.IsEditorSession = IsEditorGametype;
-                editorDialog.Thumbnails ??= EditorThumbnails();
-                _editorHudShell.RadiantWorkspace.Thumbnails ??= EditorThumbnails();
+                _editorHudShell.ThumbnailsProvider ??= EditorThumbnails;
+                _editorHudShell.SyncBrowserDialogSession(IsEditorGametype);
 
                 // Leaving EDIT must not strand a modal dialog holding the cursor, same as the context menu.
-                if (editorDialog.IsOpen && !(IsEditorGametype && (_client?.IsObserving ?? false)))
-                    editorDialog.Close();
+                if (!(IsEditorGametype && (_client?.IsObserving ?? false)))
+                    _editorHudShell.CloseBrowserDialogIfOpen();
             }
 
             // The cvar is the same switch key 0 flips, so a scripted capture and a keypress cannot disagree.
@@ -8143,6 +8896,10 @@ public sealed partial class NetGame : Node3D
             _editorHudShell.CommandSink ??= line => Menu.MenuState.Interp?.ExecuteLine(line);
             _editorHudShell.ClearMeasureCallback ??= () => _editor?.ClearMeasurePoints();
             _editorHudShell.ApplyInspectorOp ??= ApplyEditorInspectorOp;
+            _editorHudShell.ReadGameFile ??= ReadAtmosphereFile;
+            // A new sky or weather needs none of the rebuilding that other edits do.
+            _editorHudShell.AtmospherePanel.CommitOp ??= op => _editor?.CommitOp(op) == true;
+            _editorHudShell.AtmospherePanel.MapSun ??= MapSunOfEditedMap;
             _editorHudShell.FocusSelectionCallback ??= FocusEditorSelection;
             _editorHudShell.ControllerProvider ??= () => _editor;
             _editorHudShell.FlyToCallback ??= (pos, lookAt) => MoveEditorCameraTo(pos, lookAt);
@@ -8161,7 +8918,10 @@ public sealed partial class NetGame : Node3D
 
             Vmap.EditorBinds.ActiveWorkspace = _editorHudShell.ActiveWorkspace;
             if (_editor is not null)
+            {
                 _editor.BlocksWorkspaceActive = _editorHudShell.IsBlocksActive;
+                _editor.DecorateWorkspaceActive = _editorHudShell.IsDecorateActive;
+            }
 
             if (IsEditorGametype && editorFreeFly)
             {
@@ -8176,7 +8936,14 @@ public sealed partial class NetGame : Node3D
             _editorHudShell.SyncGizmoOverlay(_editor, Menu.MenuState.Cvars);
             _editorHudShell.SyncRadiantWorkspace(_editor, Menu.MenuState.Cvars, _camera);
             _editorHudShell.SyncBlocksWorkspace(_editor, Menu.MenuState.Cvars, _camera);
-            SyncEditorDecorateIntegration();
+            using (VortexArena.Game.Client.FrameProfiler.Scope("editor.world"))
+            {
+                SyncEditorDecorateIntegration();
+                _editorHudShell.SyncGeneration(_editorDecorRenderer?.Building == true);
+            }
+            bool needsFullLightAfterDecor = (_themeLit || (_bgWorldBuild is not null && _editorLights is null))
+                && _editorDecorRenderer?.ControlsSceneLighting != true;
+            Vmap.EditorLighting.ShowAtFullLight(_worldEnv, needsFullLightAfterDecor);
         }
         }
 
@@ -8377,6 +9144,8 @@ public sealed partial class NetGame : Node3D
                 ? _scoreboard.DrawnRect
                 : _scoreboard.PanelRect;
             _fullHud.Vehicle.ScoreboardActive = show;
+            _fullHud.ScoreboardLeavesRoom = _scoreboard.LeavesRoom;
+            if (show) _scoreboard.SetClock(_fullHud.Timer.ClockSeconds(out bool left, out string note), left, note);
         }
         // QC GET_NEXTMAP: feed the "Next map:" line from the server-broadcast _nextmap (ClientNet.NextMap).
         if (show && _scoreboard.NextMap != _client.NextMap)
@@ -8389,7 +9158,7 @@ public sealed partial class NetGame : Node3D
             _scoreboard.RespawnServerTime = _client.LatestServerTime;
             // QC scoreboard.qc:2792 getcommandkey(_("jump"), "+jump"): show the actual key bound to +jump in the
             // "press X to respawn" line, falling back to the literal "jump" when nothing is bound.
-            _scoreboard.RespawnJumpKey = VortexArena.Engine.Console.BindTable.CommandKey("jump", "+jump");
+            _scoreboard.RespawnJumpKey = VortexArena.Engine.Console.BindHints.CommandKey("jump", "+jump");
             // QC Scoreboard_AccuracyStats_WouldDraw (scoreboard.qc:1864): suppress the accuracy block during warmup.
             if (_scoreboard.MatchWarmup != _client.MatchWarmup)
             {
@@ -8713,6 +9482,8 @@ public sealed partial class NetGame : Node3D
     }
 
     // [T57] last-fed accuracy generation (rebuild the dictionaries only when the server's changes). -1 = none yet.
+    private string? _cachedRacePbMap, _cachedRacePbType, _cachedRacePbUid;
+    private float _cachedRacePbLastRecTime = float.NaN, _cachedRacePbValue;
     private int _lastFedAccuracyGen = -1;
     private readonly System.Collections.Generic.Dictionary<string, int> _itemStatsById = new();   // item icon name -> pickup count (QC Inventory.inv_items)
     private readonly System.Collections.Generic.Dictionary<int, int> _accuracyById = new();          // weapon registry id → hit% (-1 never fired)
@@ -8872,6 +9643,7 @@ public sealed partial class NetGame : Node3D
                 GetViewport().SetInputAsHandled();
                 return;
             }
+            scoreboard.UiMouse(@event);
             if (@event is InputEventMouseButton button)
             {
                 if (!button.Pressed)
@@ -8922,6 +9694,49 @@ public sealed partial class NetGame : Node3D
             return;
         }
 
+        // Maximized chat history scrolling (+con_chat_maximize / U key): wheel and PageUp/PageDown scroll
+        // chat scrollback instead of switching weapons while chat is maximized.
+        if (!ConsoleState.IsOpen && !GetTree().Paused && !ChatPrompt.IsOpen
+            && _fullHud?.Chat is { IsMaximized: true } maxChat)
+        {
+            if (@event is InputEventMouseButton { Pressed: true } cWheel
+                && (cWheel.ButtonIndex == MouseButton.WheelUp || cWheel.ButtonIndex == MouseButton.WheelDown))
+            {
+                maxChat.ScrollMaximized(cWheel.ButtonIndex == MouseButton.WheelUp ? 3f : -3f);
+                GetViewport().SetInputAsHandled();
+                return;
+            }
+            if (@event is InputEventKey { Pressed: true } cKey
+                && (cKey.Keycode == Key.Pageup || cKey.Keycode == Key.Pagedown))
+            {
+                maxChat.ScrollMaximized(cKey.Keycode == Key.Pageup ? 8f : -8f);
+                GetViewport().SetInputAsHandled();
+                return;
+            }
+        }
+
+        // Radial weapon wheel: swallow lingering LMB/RMB release right after a click-to-select closed the wheel,
+        // and while open intercept mouse direction, clicks, scroll-wheel layer cycling, and 1–4 layer keys while
+        // letting WASD/Jump/Crouch/Hook and the wheel key's own press/release flow through to BindInput.
+        if (_weaponWheel is not null)
+        {
+            if (_weaponWheel.ConsumeSuppressedRelease(@event))
+            {
+                GetViewport().SetInputAsHandled();
+                return;
+            }
+            if (_weaponWheel.IsOpen && !ConsoleState.IsOpen && !GetTree().Paused && !ChatPrompt.IsOpen)
+            {
+                string? bound = BindInput.EventKey(@event) is { } ek ? BindTable.Get(ek) : null;
+                bool isWheelBind = string.Equals(bound, "+weapon_wheel", StringComparison.OrdinalIgnoreCase);
+                if (!isWheelBind && _weaponWheel.HandleInput(@event))
+                {
+                    GetViewport().SetInputAsHandled();
+                    return;
+                }
+            }
+        }
+
         // Zoom-scroll (QC client/view.qc View_InputEvent / ZoomScroll): while +zoom is held and cl_zoomscroll is on,
         // the mousewheel adjusts the zoom factor instead of switching weapons. View_InputEvent consumes the wheel
         // event in that case (returns true), so feed it to the shared view BEFORE the gameplay binds and swallow the
@@ -8948,7 +9763,8 @@ public sealed partial class NetGame : Node3D
         // held +attack the moment the prompt closes).
         if (!ConsoleState.IsOpen && !GetTree().Paused && !MinigameMenuOpen
             && !VortexArena.Game.Hud.ChatPrompt.IsOpen
-            && @event is InputEventKey or InputEventMouseButton)
+            && (@event is InputEventKey or InputEventMouseButton
+                || PadInput.KeyOf(@event, out bool padDown) is not null && !(padDown && MouseCapture.MenuWantsCursor)))
         {
             if (_fullHud?.GetPanel<QuickMenuPanel>() is { IsOpen: true } quickMenu)
             {
@@ -9058,6 +9874,34 @@ public sealed partial class NetGame : Node3D
         _viewAngles.X = Mathf.Clamp(_viewAngles.X, _pitchMinCv, _pitchMaxCv);
     }
 
+    /// <summary>The gamepad's look stick, on top of the mouse and held back by the same things. It turns at a speed, so
+    /// this needs the frame's length and none of the mouse's sensitivity; a zoomed view slows it as it slows the mouse.</summary>
+    private void ApplyPadLook(float dt)
+    {
+        if (!GameplayInputActive || MouseCapture.MenuWantsCursor || CameraTrace.Active
+            || _weaponWheel is { IsOpen: true }
+            || _client is not { MatchIntermission: false } client)
+            return;
+        (float yaw, float pitch) = PadInput.Look(MathF.Min(dt, 0.1f));
+        if (yaw == 0f && pitch == 0f)
+            return;
+        if (client is { IsObserving: false, SpectatingNetId: 0, ActiveViewLocation: { } region } && !ObserverCamera.Active)
+        {
+            // A side view: the stick moves the aiming point, a whole screen in the time it takes to turn half around.
+            if (region.FreeAim)
+                _viewLocationCursor = (_viewLocationCursor + new Vector2(-yaw, pitch) / 180f).Clamp(Vector2.Zero, Vector2.One);
+            if (region.SideScroll)
+                return;
+        }
+        float scale = _view.SensitivityScale;
+        _viewAngles.Y += yaw * scale;
+        _viewAngles.X = Mathf.Clamp(_viewAngles.X + pitch * scale, _pitchMinCv, _pitchMaxCv);
+    }
+
+    /// <summary>True while something is open that takes keys and knows nothing of a gamepad (<see cref="PadInput"/>).</summary>
+    private bool PadTypesKeys => ChatPrompt.IsOpen || _fullHud?.MapVote.Visible == true || MinigameMenuOpen || QuickMenuOpen
+                                 || _scoreboard is { UiInputActive: true };
+
     /// <summary>
     /// QC client/mapvoting.qc <c>MapVote_InputEvent</c>: feed a keyboard/mouse event to the showing map-vote
     /// panel. Arrows move the selection; enter/space/digits/left-click cast a vote, which the panel forwards
@@ -9123,6 +9967,21 @@ public sealed partial class NetGame : Node3D
 
         if (command.Equals("+show_info", StringComparison.OrdinalIgnoreCase))
             return;
+
+        if (command.Equals("+weapon_wheel", StringComparison.OrdinalIgnoreCase))
+        {
+            if (_weaponWheel is not null && !QuickMenuBlocked && !UiOwnsInput
+                && !MouseCapture.MenuWantsCursor
+                && !(_client?.MatchIntermission ?? false) && !(_client?.IsObserving ?? false)
+                && (_client?.SpectatingNetId ?? 0) == 0 && !(_client is { Health: <= 0 }))
+                _weaponWheel.OnBindPressed();
+            return;
+        }
+        if (command.Equals("-weapon_wheel", StringComparison.OrdinalIgnoreCase))
+        {
+            _weaponWheel?.OnBindReleased();
+            return;
+        }
 
         // Remember the held alias so input owners that swallow releases can unmaximize it.
         if (command.Equals("+hud_panel_radar_maximized", StringComparison.OrdinalIgnoreCase))
@@ -9273,7 +10132,7 @@ public sealed partial class NetGame : Node3D
             string? text = null;
             if (hasFile && _vfs is not null && VortexArena.Legacy.Csqc.LegacyQcHost.IsSafePath(file))
             {
-                try { text = _vfs.ReadText(file); }
+                try { text = _vfs.ReadBaseText(file); }
                 catch (Formats.AssetParseException) { }
             }
             if (text is not null)
@@ -9306,8 +10165,90 @@ public sealed partial class NetGame : Node3D
         _radar?.SetMaximized(false);
     }
 
+    private void CancelWeaponWheel() => _weaponWheel?.Cancel();
+
+    private bool IsOffhandHookEnabled =>
+        (((_client?.ServerFlags ?? Common.Gameplay.ServerFlags.Value) & Common.Gameplay.ServerFlags.OffhandHook) != 0);
+
+    private VortexArena.Game.Hud.WheelSlotState ResolveWheelSlotState(VortexArena.Common.Input.WheelSlot slot)
+    {
+        if (slot.Kind != VortexArena.Common.Input.WheelSlotKind.Weapon)
+            return new VortexArena.Game.Hud.WheelSlotState(
+                Owned: true, Equipped: false, HasAmmo: true, AmmoFraction: 1f, AmmoCount: 0, ShowAmmo: false, UnlimitedAmmo: false);
+
+        Weapon? w = Weapons.ByName(slot.Value);
+        if (w is null)
+            return new VortexArena.Game.Hud.WheelSlotState(
+                Owned: false, Equipped: false, HasAmmo: false, AmmoFraction: 0f, AmmoCount: 0, ShowAmmo: false, UnlimitedAmmo: false);
+
+        bool owned;
+        bool equipped;
+        bool unlimited;
+        float ammo = 0f;
+        ResourceType ammoType = VortexArena.Game.Hud.WeaponHud.AmmoType(w);
+
+        if (_client is not null)
+        {
+            var inv = _client.LocalInventory;
+            owned = w.RegistryId >= 0 && w.RegistryId < 64 && (inv.WeaponBits & (1UL << w.RegistryId)) != 0;
+            equipped = _client.ActiveWeaponId == w.RegistryId;
+            unlimited = inv.UnlimitedAmmo;
+            ammo = ammoType switch
+            {
+                ResourceType.Shells => inv.Shells,
+                ResourceType.Bullets => inv.Bullets,
+                ResourceType.Rockets => inv.Rockets,
+                ResourceType.Cells => inv.Cells,
+                ResourceType.Fuel => inv.Fuel,
+                _ => 0f,
+            };
+        }
+        else if (_fullHud?.Weapons.Player is { } p)
+        {
+            owned = p.OwnedWeaponSet.Has(w);
+            equipped = Inventory.CurrentWeapon(p)?.RegistryId == w.RegistryId;
+            unlimited = p.UnlimitedAmmo;
+            ammo = ammoType != ResourceType.None ? p.GetResource(ammoType) : 0f;
+        }
+        else
+        {
+            owned = false;
+            equipped = false;
+            unlimited = false;
+        }
+
+        bool showAmmo = ammoType != ResourceType.None;
+        float full = _sharedCvars is not null
+            ? ammoType switch
+            {
+                ResourceType.Shells => CvarOr(_sharedCvars, "hud_panel_weapons_ammo_full_shells", 60f),
+                ResourceType.Bullets => CvarOr(_sharedCvars, "hud_panel_weapons_ammo_full_nails", 200f),
+                ResourceType.Rockets => CvarOr(_sharedCvars, "hud_panel_weapons_ammo_full_rockets", 160f),
+                ResourceType.Cells => CvarOr(_sharedCvars, "hud_panel_weapons_ammo_full_cells", 180f),
+                ResourceType.Fuel => CvarOr(_sharedCvars, "hud_panel_weapons_ammo_full_fuel", 100f),
+                _ => 60f,
+            }
+            : ammoType switch
+            {
+                ResourceType.Bullets => 200f,
+                ResourceType.Rockets => 160f,
+                ResourceType.Cells => 180f,
+                ResourceType.Fuel => 100f,
+                _ => 60f,
+            };
+        if (full <= 0f) full = 60f;
+        bool hasAmmo = !showAmmo || unlimited || ammo > 0f;
+        float frac = !showAmmo || unlimited ? 1f : Mathf.Clamp(ammo / full, 0f, 1f);
+        return new VortexArena.Game.Hud.WheelSlotState(owned, equipped, hasAmmo, frac, Mathf.FloorToInt(ammo), showAmmo, unlimited);
+    }
+
     public bool HandleHudOverlayEscape()
     {
+        if (_weaponWheel is { IsOpen: true })
+        {
+            _weaponWheel.Cancel();
+            return true;
+        }
         if (_editorHudShell is { IsSettingsOpen: true } && _editorHudShell.HandleSettingsEscape())
             return true;
         if (_editorHudShell?.HandleEscape() == true)
@@ -9478,6 +10419,9 @@ public sealed partial class NetGame : Node3D
             }
         }
 
+        if (!editorModalOpen && HandleDecorateInput(@event))
+            return true;
+
         // (H1) While cursor mode (or a temporary RMB peek from cursor mode) is active:
         // - Holding RMB over empty viewport space looks around temporarily; releasing restores the free cursor.
         // - While the pointer is visible, panel clicks have already been handled by Godot's GUI pass;
@@ -9502,9 +10446,12 @@ public sealed partial class NetGame : Node3D
                     }
                     else if (_editorHudShell.HandleRightMouse(pressed: false, pointerOverUi: false))
                     {
-                        BindTable.ReleaseAll();
+                        if (!FliesWithPointer)
+                            BindTable.ReleaseAll();
                         if (!GetTree().Paused && !ConsoleState.IsOpen)
                             MouseCapture.SetWantCapture(!UiOwnsCursor);
+                        if (_editorHudShell.IsDecorateActive)
+                            GetViewport().WarpMouse(_decoratePointer);
                         return true;
                     }
 
@@ -9894,7 +10841,8 @@ public sealed partial class NetGame : Node3D
     {
         if (_editorHudShell is { PointerVisible: true } or { IsAnyOverlayOpen: true })
         {
-            BindTable.ReleaseAll();
+            if (!FliesWithPointer)
+                BindTable.ReleaseAll();
             _rightPressArmedMenu = false;
         }
         if (IsInsideTree() && !GetTree().Paused && !ConsoleState.IsOpen)
@@ -9958,8 +10906,8 @@ public sealed partial class NetGame : Node3D
             if (c.Session is { } session)
             {
                 isDirty = session.IsDirty;
-                canUndo = session.CanUndo;
-                undoLabel = session.UndoLabel;
+                canUndo = c.CanUndo;
+                undoLabel = c.UndoLabel;
 
                 if (session.Selection.Count > 0)
                 {
@@ -10073,14 +11021,15 @@ public sealed partial class NetGame : Node3D
             FlySpeed = LocalServerPlayer?.SpectatorSpeed ?? 1f,
 
             LightingEnabled = lightingEnabled,
-            LightingBaked = baked,
+            LightingBaked = baked || _mapAtlas is { HasLightmapPages: true } || _editorCompiler != null && !EditorSurfaceFilterActive(),
             LightCount = lightCount,
-            BakeRunning = Vmap.EditorLightBake.BakeRunning,
+            BakeRunning = _snapshotAt != 0 || _lightingJob != null || Vmap.EditorLightBake.BakeRunning,
             BakeProgress = bakeProgress,
             BakePhase = Vmap.EditorLightBake.ProgressPhase,
             ApplyRemaining = Vmap.VmapMapBuilder.RecolorRemaining,
             ApplyTotal = Vmap.VmapMapBuilder.RecolorTotal,
-            ShadowsStale = _bakedShadowsStale,
+            ShadowsStale = _lighting.Path == LightingPath.Legacy
+                && (_bakedShadowsStale || baked && _editorLights!.SkySignature != _bakedSky),
 
             CanUndo = canUndo,
             UndoLabel = undoLabel,
@@ -10271,10 +11220,10 @@ public sealed partial class NetGame : Node3D
             HiddenCount = c?.Visibility.ExplicitHiddenCount ?? 0,
             HasRegion = c?.Visibility.HasRegion ?? false,
 
-            CanUndo = session?.CanUndo ?? false,
-            UndoLabel = session?.UndoLabel ?? string.Empty,
-            CanRedo = session?.CanRedo ?? false,
-            RedoLabel = session?.RedoLabel ?? string.Empty,
+            CanUndo = c?.CanUndo ?? false,
+            UndoLabel = c?.UndoLabel ?? string.Empty,
+            CanRedo = c?.CanRedo ?? false,
+            RedoLabel = c?.RedoLabel ?? string.Empty,
             IsDirty = session?.IsDirty ?? false,
 
             OrthoOpen = _editorOrtho is { IsOpen: true },
@@ -10408,6 +11357,21 @@ public sealed partial class NetGame : Node3D
     /// <summary>True once <see cref="WireEditorReplication"/> has run for the current session.</summary>
     private bool _editorReplicationWired;
 
+    /// <summary>Host-side in-flight background snapshot encode for a joining co-editor peer.</summary>
+    private sealed class PendingSnapshotEncode(int peerId, System.Threading.Tasks.Task<byte[]> task)
+    {
+        public readonly int PeerId = peerId;
+        public readonly System.Threading.Tasks.Task<byte[]> Task = task;
+        public readonly List<string> TrailingOps = new();
+    }
+
+    private readonly List<PendingSnapshotEncode> _pendingSnapshotEncodes = new();
+    private byte[]? _pendingGuestSnapshot;
+    private bool _guestSnapshotReceived;
+    private ulong _guestSnapshotWaitStartMsec;
+    private readonly List<string> _queuedGuestEditorOps = new();
+    private const ulong GuestSnapshotGraceMs = 3000;
+
     /// <summary>
     /// True when this process owns the authoritative document — a listen host or a solo editing session.
     ///
@@ -10436,7 +11400,10 @@ public sealed partial class NetGame : Node3D
             // The server-authoritative apply path shares the session, which on a listen host is the same object
             // the local editor draws from. That sharing is the whole reason the editor can be in-process at all
             // (it is what _preloadedEditorDoc already relies on for collision).
-            _serverWorld!.Commands.EditorOps = new VortexArena.Formats.Vmap.VmapEditServer(session);
+            var editServer = new VortexArena.Formats.Vmap.VmapEditServer(session);
+            editServer.ClientUndoStateChanged += OnClientEditorUndoStateChanged;
+            editServer.ClientNotice += OnClientEditorNotice;
+            _serverWorld!.Commands.EditorOps = editServer;
 
             // Every applied op goes out, whoever originated it — the host's own gesture and the drained
             // submission from a guest take the same path out.
@@ -10446,22 +11413,84 @@ public sealed partial class NetGame : Node3D
             // goes out is the state it put back. Without this, Ctrl+Z on the host is invisible everywhere else.
             session.Restored += OnEditorStateRestored;
             session.BlocksRestored += OnEditorBlocksRestored;
+            session.DecorRestored += OnEditorDecorRestored;
             return;
         }
 
         // A guest submits and waits. Nothing is applied locally, so there is no Applied hook here: the only
-        // thing that changes this document is an op arriving from the server.
+        // thing that changes this document is the host snapshot and ops arriving from the server. Undo/Redo
+        // also go to the server so each guest undoes only its own edits without diverging from the host.
         editor.OpSubmit = SubmitEditorOp;
+        editor.UndoSubmit = SubmitEditorUndo;
+        editor.RedoSubmit = SubmitEditorRedo;
         if (_client is not null)
-            _client.EditorOpReceived += OnEditorOpReceived;
+            editor.SetRemoteUndoState(
+                _client.GuestCanUndo, _client.GuestCanRedo, _client.GuestUndoLabel, _client.GuestRedoLabel);
 
-        // The guest built its document by importing the same BSP, not by receiving the host's. That matches
-        // whenever the host is editing the compiled map, and does NOT when the host opened a saved .vmap — the
-        // ids would be numbered differently and every replicated op would land on the wrong brush. Said out
-        // loud because the failure is otherwise invisible until the geometry is already wrong.
-        VortexArena.Common.Diagnostics.Log.Info(
-            "editor: joined as a guest — edits are submitted to the server; "
-            + "the document is the locally imported map (no document handshake yet)");
+        VortexArena.Common.Diagnostics.Log.Info(_guestSnapshotReceived
+            ? "editor: joined as a guest — synced document snapshot from host; edits are submitted to the server"
+            : "editor: joined as a guest — edits are submitted to the server; "
+              + "using locally imported map (no host snapshot received)");
+    }
+
+    private bool SubmitEditorUndo()
+    {
+        if (_editor?.Session is null)
+            return false;
+        if (!_editor.CanUndo)
+            return false;
+        SendStringCommand("editor_undo");
+        return true;
+    }
+
+    private bool SubmitEditorRedo()
+    {
+        if (_editor?.Session is null)
+            return false;
+        if (!_editor.CanRedo)
+            return false;
+        SendStringCommand("editor_redo");
+        return true;
+    }
+
+    private void OnEditorUndoStateReceived(bool canUndo, bool canRedo, string? undoLabel, string? redoLabel)
+    {
+        if (!IsEditorAuthority)
+            _editor?.SetRemoteUndoState(canUndo, canRedo, undoLabel, redoLabel);
+    }
+
+    private void OnClientEditorUndoStateChanged(int clientId, VortexArena.Formats.Vmap.VmapClientUndoState state)
+    {
+        if (_server is not { } server || FindEditorPlayer(clientId) is not { } player)
+            return;
+        object? gate = server.SimGate;
+        if (gate is null)
+            server.SendEditorUndoState(player, state.CanUndo, state.CanRedo, state.UndoLabel, state.RedoLabel);
+        else
+            lock (gate)
+                server.SendEditorUndoState(player, state.CanUndo, state.CanRedo, state.UndoLabel, state.RedoLabel);
+    }
+
+    private void OnClientEditorNotice(int clientId, string message)
+    {
+        if (_server is not { } server || FindEditorPlayer(clientId) is not { } player)
+            return;
+        object? gate = server.SimGate;
+        if (gate is null)
+            server.SendChatToPlayer(player, message);
+        else
+            lock (gate)
+                server.SendChatToPlayer(player, message);
+    }
+
+    private Player? FindEditorPlayer(int clientId)
+    {
+        if (_serverWorld is null)
+            return null;
+        foreach (Player p in _serverWorld.Clients.Players)
+            if (p.GetHashCode() == clientId)
+                return p;
+        return null;
     }
 
     /// <summary>
@@ -10523,17 +11552,32 @@ public sealed partial class NetGame : Node3D
         if (_editor is { } editor)
         {
             editor.OpSubmit = null;
+            editor.UndoSubmit = null;
+            editor.RedoSubmit = null;
+            editor.SetRemoteUndoState(false, false, null, null);
             if (editor.Session is { } session)
             {
                 session.Applied -= OnEditorOpApplied;
                 session.Restored -= OnEditorStateRestored;
                 session.BlocksRestored -= OnEditorBlocksRestored;
+                session.DecorRestored -= OnEditorDecorRestored;
             }
         }
-        if (_client is not null)
-            _client.EditorOpReceived -= OnEditorOpReceived;
         if (_serverWorld is not null)
+        {
+            if (_serverWorld.Commands.EditorOps is { } existingOps)
+            {
+                existingOps.ClientUndoStateChanged -= OnClientEditorUndoStateChanged;
+                existingOps.ClientNotice -= OnClientEditorNotice;
+                existingOps.Dispose();
+            }
             _serverWorld.Commands.EditorOps = null;
+        }
+        _pendingSnapshotEncodes.Clear();
+        _pendingGuestSnapshot = null;
+        _queuedGuestEditorOps.Clear();
+        _guestSnapshotReceived = false;
+        _guestSnapshotWaitStartMsec = 0;
     }
 
     /// <summary>Send an op that just changed the authoritative document out to every connected editor.</summary>
@@ -10571,12 +11615,145 @@ public sealed partial class NetGame : Node3D
         if (_server is not { } server)
             return;
 
+        // Record the op for any joining peer whose initial snapshot is currently compressing off-thread so
+        // it is sent right after the snapshot (while ServerNet holds AwaitingEditorSnapshot for that peer).
+        for (int i = 0; i < _pendingSnapshotEncodes.Count; i++)
+            _pendingSnapshotEncodes[i].TrailingOps.Add(line);
+
         object? gate = server.SimGate;
         if (gate is null)
             server.BroadcastEditorOp(line);
         else
             lock (gate)
                 server.BroadcastEditorOp(line);
+    }
+
+    /// <summary>
+    /// Host-side co-edit handshake: clone the live document on the main thread when a remote co-editor joins,
+    /// gzip-encode it on a background worker, and send the compressed snapshot plus any ops applied during
+    /// encoding atomically on the reliable channel.
+    /// </summary>
+    private void PumpEditorSnapshotHandshakes()
+    {
+        if (!IsEditorAuthority || _server is not { } server || _editor?.Session is not { } session)
+            return;
+
+        while (server.TryDequeueEditorSnapshotPeer(out int peerId))
+        {
+            VortexArena.Formats.Vmap.VmapDocument clone = session.Document.Clone();
+            System.Threading.Tasks.Task<byte[]> encodeTask = System.Threading.Tasks.Task.Run(
+                () => VortexArena.Formats.Vmap.VmapSnapshotWire.Encode(clone));
+            _pendingSnapshotEncodes.Add(new PendingSnapshotEncode(peerId, encodeTask));
+        }
+
+        for (int i = _pendingSnapshotEncodes.Count - 1; i >= 0; i--)
+        {
+            PendingSnapshotEncode entry = _pendingSnapshotEncodes[i];
+            if (!entry.Task.IsCompleted)
+                continue;
+            _pendingSnapshotEncodes.RemoveAt(i);
+
+            if (entry.Task.IsCompletedSuccessfully)
+            {
+                byte[] payload = entry.Task.Result;
+                bool sent = SendEditorSnapshotGated(server, entry.PeerId, payload, entry.TrailingOps);
+                if (sent)
+                    VortexArena.Common.Diagnostics.Log.Info(
+                        $"editor: sent document snapshot to peer {entry.PeerId} ({payload.Length:N0} B compressed, " +
+                        $"{entry.TrailingOps.Count} trailing op(s))");
+            }
+            else
+            {
+                VortexArena.Common.Diagnostics.Log.Warn(
+                    $"editor: failed to encode document snapshot for peer {entry.PeerId}: " +
+                    $"{entry.Task.Exception?.GetBaseException().Message}");
+                ClearAwaitingEditorSnapshotGated(server, entry.PeerId);
+            }
+        }
+    }
+
+    private static bool SendEditorSnapshotGated(
+        ServerNet server, int peerId, byte[] compressedSnapshot, List<string> trailingOps)
+    {
+        object? gate = server.SimGate;
+        if (gate is null)
+            return server.SendEditorSnapshot(peerId, compressedSnapshot, trailingOps);
+        lock (gate)
+            return server.SendEditorSnapshot(peerId, compressedSnapshot, trailingOps);
+    }
+
+    private static void ClearAwaitingEditorSnapshotGated(ServerNet server, int peerId)
+    {
+        object? gate = server.SimGate;
+        if (gate is null)
+            server.ClearAwaitingEditorSnapshot(peerId);
+        else
+            lock (gate)
+                server.ClearAwaitingEditorSnapshot(peerId);
+    }
+
+    /// <summary>
+    /// Guest-side co-edit handshake: receive the host's compressed <see cref="VortexArena.Formats.Vmap.VmapDocument"/>
+    /// snapshot, either staging it for <see cref="EnsureEditorSession"/> or replacing a fallback session in place.
+    /// </summary>
+    private void OnEditorSnapshotReceived(byte[] compressed)
+    {
+        if (IsEditorAuthority)
+            return;
+
+        if (_editor?.Session is null)
+        {
+            _pendingGuestSnapshot = compressed;
+            return;
+        }
+
+        VortexArena.Formats.Vmap.VmapDocument? doc =
+            VortexArena.Formats.Vmap.VmapSnapshotWire.Decode(compressed, out string? error);
+        if (doc is null)
+        {
+            VortexArena.Common.Diagnostics.Log.Warn($"editor: could not decode host document snapshot ({error})");
+            return;
+        }
+
+        ReplaceGuestEditorSession(doc);
+    }
+
+    private void ReplaceGuestEditorSession(VortexArena.Formats.Vmap.VmapDocument doc)
+    {
+        if (_editor is null)
+            return;
+
+        RestoreVmapMeshes(doc);
+        _guestSnapshotReceived = true;
+        _editor.OpenSession(doc);
+        _editorMapVersion = -1;
+        _editorMapModeKey = -1;
+        _editorMapGeometryVersion = -1;
+        _editorMapDocument = null;
+        _lastEditorBlendVersion = -1;
+        _editorCollisionVersion = -1;
+        ResetMapLighting();
+        CancelBackgroundWorldBuild();
+        Vmap.EditorWorldCollision.SeedBlockChunkVersions(
+            doc.Blocks, _syncedCollisionBlockChunks, out _syncedCollisionBlockSize);
+        _lastEditorBlockCollisionVersion = doc.Blocks.BlockVersion;
+        _editor.SetGametypeFilter(_gametype, _droppedSubmodels);
+        VortexArena.Common.Diagnostics.Log.Info(
+            $"editor: adopted host document snapshot ({doc.Brushes.Count} brushes, {doc.Patches.Count} patches, " +
+            $"{doc.Entities.Count} entities)");
+        DrainQueuedGuestEditorOps();
+        RefreshEditorWorld();
+    }
+
+    private void DrainQueuedGuestEditorOps()
+    {
+        if (_queuedGuestEditorOps.Count == 0 || _editor?.Session is null)
+            return;
+
+        string[] pending = _queuedGuestEditorOps.ToArray();
+        _queuedGuestEditorOps.Clear();
+        for (int i = 0; i < pending.Length; i++)
+            OnEditorOpReceived(pending[i]);
     }
 
     /// <summary>
@@ -10593,7 +11770,7 @@ public sealed partial class NetGame : Node3D
             return;
 
         var op = VortexArena.Formats.Vmap.SetObjectsOp.Capture(
-            session.Document, brushIds, patchIds, entityIds);
+            session.Document, brushIds, patchIds, entityIds, session.LastRestoredMeshIds);
         if (!op.IsEmpty && VortexArena.Formats.Vmap.VmapOpWire.Serialize(op) is { } line)
             BroadcastEditorOpGated(line);
 
@@ -10616,6 +11793,17 @@ public sealed partial class NetGame : Node3D
             BroadcastEditorOpGated(line);
     }
 
+    /// <summary>Send the decoration an undo or redo put back to every connected editor.</summary>
+    private void OnEditorDecorRestored(VortexArena.Formats.Vmap.VmapDecorDelta delta)
+    {
+        if (_server is null || _editor?.Session is not { } session)
+            return;
+
+        var state = new VortexArena.Formats.Vmap.SetDecorStateOp(session.Document.Decor);
+        if (VortexArena.Formats.Vmap.VmapOpWire.Serialize(state) is { } line)
+            BroadcastEditorOpGated(line);
+    }
+
     /// <summary>
     /// Apply an op the server has already accepted — the only thing that changes a guest's document.
     ///
@@ -10624,8 +11812,13 @@ public sealed partial class NetGame : Node3D
     /// </summary>
     private void OnEditorOpReceived(string line)
     {
-        if (IsEditorAuthority || _editor?.Session is not { } session)
+        if (IsEditorAuthority)
             return;
+        if (_editor?.Session is not { } session)
+        {
+            _queuedGuestEditorOps.Add(line);
+            return;
+        }
 
         VortexArena.Formats.Vmap.IVmapOp? op =
             VortexArena.Formats.Vmap.VmapOpWire.Deserialize(line, session.Document);
@@ -10635,7 +11828,7 @@ public sealed partial class NetGame : Node3D
             return;
         }
 
-        if (!session.Apply(op))
+        if (!session.Apply(op, recordInUndo: false))
         {
             // The op landed on the server but not here: the two documents no longer agree, and every op after
             // this one is suspect. Better to know than to keep editing a divergent copy.
@@ -10649,7 +11842,7 @@ public sealed partial class NetGame : Node3D
         if (op is VortexArena.Formats.Vmap.PaintBlendOp or VortexArena.Formats.Vmap.SetBlendRegionOp)
             _editor.BumpBlendVersion();
         else if (session.LastTransitionTouchedBrushes)
-            _editor.BumpGeometryVersion();
+            _editor.BumpSessionGeometryVersion();
         RefreshEditorWorld();
     }
 
@@ -10670,7 +11863,7 @@ public sealed partial class NetGame : Node3D
         // Only bump GeometryVersion if a drained op actually touched brush/patch/entity geometry; pure
         // block ops bump doc.Blocks.BlockVersion and update only dirty block chunks.
         if (session.GeometryVersion != geomBefore)
-            _editor.BumpGeometryVersion();
+            _editor.BumpSessionGeometryVersion();
         RefreshEditorWorld();
     }
 
@@ -10684,36 +11877,81 @@ public sealed partial class NetGame : Node3D
         if (_editor is null || _editor.Session is not null || _assets is null)
             return;
 
+        // Pre-parse shipped/user decor .vtheme JSON files off-thread as soon as an editor session opens so
+        // switching to the Decorate workspace (F8) never stalls the main thread on disk I/O + JSON deserialization.
+        Decor.EditorDecorateWorkspace.PreloadDefaultCatalogAsync();
+
         try
         {
-            string? existing = Vmap.VmapService.FindPackage(_map);
-            VortexArena.Formats.Vmap.VmapDocument doc;
-            if (_preloadedEditorDoc is not null)
+            VortexArena.Formats.Vmap.VmapDocument? doc = null;
+            if (!IsEditorAuthority)
             {
-                // The listen host already imported the document at load (it is what collision was built
-                // from). The session MUST edit that same instance — a copy would let the render and the
-                // playtest collision drift apart.
-                doc = _preloadedEditorDoc;
+                byte[]? snapshotBytes = _pendingGuestSnapshot ?? _client?.TakePendingEditorSnapshot();
+                _pendingGuestSnapshot = null;
+                if (snapshotBytes is not null)
+                {
+                    doc = VortexArena.Formats.Vmap.VmapSnapshotWire.Decode(snapshotBytes, out string? error);
+                    if (doc is not null)
+                    {
+                        RestoreVmapMeshes(doc);
+                        _guestSnapshotReceived = true;
+                        VortexArena.Common.Diagnostics.Log.Info(
+                            $"editor: received host document snapshot ({doc.Brushes.Count} brushes, " +
+                            $"{doc.Patches.Count} patches, {doc.Entities.Count} entities)");
+                    }
+                    else
+                    {
+                        VortexArena.Common.Diagnostics.Log.Warn(
+                            $"editor: could not decode host document snapshot ({error}); falling back to local map");
+                    }
+                }
+                else if (!_guestSnapshotReceived)
+                {
+                    ulong nowMs = Time.GetTicksMsec(); // capture-audit: map editor co-edit snapshot wait grace; editor-only
+                    if (_guestSnapshotWaitStartMsec == 0)
+                        _guestSnapshotWaitStartMsec = nowMs;
+                    // Give the host a short grace window to send its snapshot (and keep waiting while chunks
+                    // are actively streaming) so we don't waste seconds importing a stale local BSP first.
+                    if (_client?.IsReceivingEditorSnapshot == true || (nowMs - _guestSnapshotWaitStartMsec) < GuestSnapshotGraceMs)
+                        return;
+                }
             }
-            else if (existing is not null)
-            {
-                doc = VortexArena.Formats.Vmap.VmapPackage.Read(existing);
-                VortexArena.Common.Diagnostics.Log.Info($"editor: opened {existing}");
-            }
-            else if (_bsp is not null)
-            {
-                doc = VortexArena.Formats.Vmap.BspToVmap.Import(
-                    _bsp, _map, $"maps/{_map}.bsp", sourceHash: "", droppedSubmodels: _droppedSubmodels);
-                VortexArena.Common.Diagnostics.Log.Info(
-                    $"editor: imported {_map} from BSP ({doc.Brushes.Count} brushes) — vmap_import to keep it");
-                LogEditorFaceHistogram(doc);
 
-            }
-            else
+            if (doc is null)
             {
-                return;
+                string? existing = Vmap.VmapService.FindPackage(_map);
+                if (_preloadedEditorDoc is not null)
+                {
+                    // The listen host already imported the document at load (it is what collision was built
+                    // from). The session MUST edit that same instance — a copy would let the render and the
+                    // playtest collision drift apart.
+                    doc = _preloadedEditorDoc;
+                }
+                else if (existing is not null)
+                {
+                    doc = VortexArena.Formats.Vmap.VmapPackage.Read(existing);
+                    RestoreVmapMeshes(doc);
+                    VortexArena.Common.Diagnostics.Log.Info($"editor: opened {existing}");
+                }
+                else if (_bsp is not null)
+                {
+                    doc = VortexArena.Formats.Vmap.BspToVmap.Import(
+                        _bsp, _map, $"maps/{_map}.bsp", sourceHash: "", droppedSubmodels: _droppedSubmodels);
+                    VortexArena.Common.Diagnostics.Log.Info(
+                        $"editor: imported {_map} from BSP ({doc.Brushes.Count} brushes) — vmap_import to keep it");
+                    LogEditorFaceHistogram(doc);
+                }
+                else
+                {
+                    return;
+                }
             }
             _editor.OpenSession(doc);
+            // Warm shipped + user .vtheme packs on a background worker so opening the Decorate workspace
+            // hits memory with zero disk I/O or parser stall on the main thread.
+            System.Threading.Tasks.Task.Run(() =>
+                VortexArena.Decor.DecorThemeCatalog.PrewarmDirectories(
+                    VortexArena.Game.Decor.EditorDecorateWorkspace.GetDefaultThemeDirectories()));
             WireEditorReplication();
             LoadEntityDefs();
             // The load-time collision was built from this same document, so the live collision is already
@@ -10725,9 +11963,11 @@ public sealed partial class NetGame : Node3D
             // Default to the mode actually running, so the editor opens showing the map the player sees.
             _editor.SetGametypeFilter(_gametype, _droppedSubmodels);
             Menu.MenuState.Interp?.RegisterCommand("editor_gametype", CmdEditorGametype);
+            Menu.MenuState.Interp?.RegisterCommand("editor_lighting", CmdEditorLighting);
             Menu.MenuState.Interp?.RegisterCommand("editor_rebake", CmdEditorRebake);
             Menu.MenuState.Interp?.RegisterCommand("editor_bake_atlas", CmdEditorBakeAtlas);
             RegisterEditorCommands();
+            DrainQueuedGuestEditorOps();
         }
         catch (Exception ex)
         {
@@ -10742,6 +11982,51 @@ public sealed partial class NetGame : Node3D
     /// have to treat "observer" as a finished, playable state rather than a pending one.
     /// </summary>
     private bool IsEditorGametype => string.Equals(_gametype, "editor", StringComparison.OrdinalIgnoreCase);
+
+    private void SyncBakeUniforms()
+    {
+        // The baked-light controls are GLOBAL shader uniforms fed from cvars every frame, changed-gated.
+        // Their first incarnation was per-material uniforms, frozen into the material cache at build
+        // time — which is why "_scale and _ambient don't appear to do anything" was literally true.
+        if (Menu.MenuState.Cvars is { } lc)
+        {
+            // The editor's baked-light globals live with the other world globals; an editor session can
+            // reach this before anything else has caused them to be registered.
+            WorldTint.EnsureRegistered();
+            // Clamped to the range these knobs MEAN, because their meaning changed: cl_editor_light_ambient
+            // used to be a Godot environment energy (where 10 was merely strong) and is now an in-shader
+            // floor (where 10 is an opaque white wash). A value saved under the old semantics must not be
+            // able to flatten the world — clamp it rather than let a stale config outrank every default.
+            float sc2 = Math.Clamp(CvarOr(lc, Vmap.EditorLighting.CvarBakeScale, 0.0043f), 0f, 2f);
+            float am2 = Math.Clamp(CvarOr(lc, Vmap.EditorLighting.CvarAmbient, 0.004f), 0f, 1f);
+            float gm2 = Math.Clamp(CvarOr(lc, Vmap.EditorLighting.CvarBakeGamma, 1.05f), 0.25f, 4f);
+            float dx2 = Math.Clamp(CvarOr(lc, Vmap.EditorLighting.CvarDeluxe, 1f), 0f, 1f);
+            // No baked light to show yet: the textures at full light, until the first bake is on the world.
+            Vmap.EditorLightBake.UpdateWorldUnlit();
+            if (Vmap.EditorLightBake.WorldUnlit)
+                (sc2, am2) = (0f, Vmap.EditorLighting.FullLight);
+            if (dx2 != _bakeUniformDeluxe)
+            {
+                _bakeUniformDeluxe = dx2;
+                RenderingServer.GlobalShaderParameterSet("editor_deluxe", dx2);
+
+            }
+            if (sc2 != _bakeUniformScale || am2 != _bakeUniformAmbient || gm2 != _bakeUniformGamma)
+            {
+                _bakeUniformScale = sc2;
+                _bakeUniformAmbient = am2;
+                _bakeUniformGamma = gm2;
+                RenderingServer.GlobalShaderParameterSet("editor_bake_scale", sc2);
+                RenderingServer.GlobalShaderParameterSet("editor_bake_ambient", am2);
+                RenderingServer.GlobalShaderParameterSet("editor_bake_gamma", gm2);
+            }
+            if (_bakeUniformRange != Vmap.EditorLightBake.EncodeRange)
+            {
+                _bakeUniformRange = Vmap.EditorLightBake.EncodeRange;
+                RenderingServer.GlobalShaderParameterSet("editor_bake_range", _bakeUniformRange);
+            }
+        }
+    }
 
     /// <summary>
     /// Diagnostic for the "floating brushes" hunt: report how many brush FACES survive the visible-surface
@@ -10775,6 +12060,16 @@ public sealed partial class NetGame : Node3D
 
         if (!wantEditorWorld)
         {
+            CancelBackgroundWorldBuild();
+            _inflightDirtyCells = null;
+            _inflightDirtyFullRebuild = false;
+            _bgCollisionTask = null;
+            _bgCollisionCapture = null;
+            _bgCollisionDoc = null;
+            _bgCollisionVersion = -1;
+            _bgCollisionCaptureVersion = -1;
+            _bgCollisionBlockChunks = null;
+            _bakeShadowsNextBuild = false;
             // Left the editor: restore the compiled world.
             if (_editorMapRoot is not null)
             {
@@ -10782,10 +12077,12 @@ public sealed partial class NetGame : Node3D
                     _editorMapRoot.QueueFree();
                 _editorMapRoot = null;
                 _editorMapVersion = -1;
+                _initialEditorBuildGcDone = false;
                 _editorMapModeKey = -1;
                 _editorMapGeometryVersion = -1;
                 _editorMapDocument = null;
                 _lastEditorBlendVersion = -1;
+                ResetMapLighting();
                 Vmap.VmapMapBuilder.ClearLiveWorld();
                 _editorLightmapAtlas = null;
                 _editorLightmapAtlasVersion = 0;
@@ -10793,7 +12090,9 @@ public sealed partial class NetGame : Node3D
                 _atlasBakePending = false;
                 _pendingAtlas = null;
                 _pendingAtlasAlbedos = null;
+                _pendingBakeLights = null;
                 _atlasLuxelOverride = 0f;
+                Vmap.EditorLightBake.DiscardCapture();
                 Vmap.VmapMapBuilder.UploadLightmapAtlas(null);
                 if (_editorLights is not null && GodotObject.IsInstanceValid(_editorLights))
                     _editorLights.QueueFree();
@@ -10806,14 +12105,17 @@ public sealed partial class NetGame : Node3D
                 }
                 _editorBlockWorldDocument = null;
                 _lastEditorBlockRenderVersion = 0;
+                Vmap.EditorLighting.ShowAtFullLight(_worldEnv, false);
                 Vmap.EditorLighting.RestoreEnvironment();
                 Vmap.EditorLighting.SuppressSceneSun(this, false);
+                Vmap.EditorLightBake.NoteWorldBuilt(false);
+                SyncBakeUniforms();
                 if (_mapRoot is not null && GodotObject.IsInstanceValid(_mapRoot))
                 {
                     _mapRoot.Visible = true;
                     // Hand the warpzone windows back to the compiled world's own portal nodes.
                     if (_portalRenderer is not null && _camera is not null)
-                        _portalRenderer.Rebind(_mapRoot, _camera);
+                        _portalRenderer.Rebind(_mapRoot, _camera, _view.MapWarpzones, _monitorPose);
                 }
             }
             return;
@@ -10828,14 +12130,25 @@ public sealed partial class NetGame : Node3D
         bool bakeEnabled = lit && (Menu.MenuState.Cvars is not { } bakeCv
             || string.IsNullOrEmpty(bakeCv.GetString(Vmap.EditorLighting.CvarBakeLights))
             || bakeCv.GetFloat(Vmap.EditorLighting.CvarBakeLights) != 0f);
-        bool wantAtlas = lit && Vmap.EditorLighting.LightmapAtlasEnabled(Menu.MenuState.Cvars);
+        using (VortexArena.Game.Client.FrameProfiler.Scope("editor.world"))
+            SyncMapLighting(lit);
+        CaptureGate.AtlasPending = _snapshotAt != 0 || _lightingCapture != null || _lightingJob != null || _bgWorldBuild != null || _bgDirtyCellBuild != null;
+        bool authored = _lighting.Path != LightingPath.Legacy;
+        bool wantAtlas = lit && !authored && Vmap.EditorLighting.LightmapAtlasEnabled(Menu.MenuState.Cvars);
         int modeKey = HashCode.Combine(
             _editor.GametypeFilter, _editor.IncludeToolBrushes,
             _editor.CullOccludedFaces, lit, _editor.Visibility.Version, patchSubdiv, bakeEnabled,
-            HashCode.Combine(wantAtlas, _editorLightmapAtlasVersion));
+            HashCode.Combine(wantAtlas, _editorLightmapAtlasVersion, _lightingGeneration,
+                VortexArena.Decor.DecorRuntimePolicy.ShouldRenderDecoration(_editor.Document)));
         int viewKey = HashCode.Combine(_editor.GeometryVersion, modeKey);
-        if (_editorMapVersion == viewKey)
+        bool queuedBakeReady = lit && !authored && bakeEnabled
+            && !Vmap.EditorLightBake.BakeBusy
+            && (wantAtlas ? _bakeAtlasNextBuild : _bakeShadowsNextBuild);
+        if (_editorMapVersion == viewKey && !queuedBakeReady)
         {
+            CancelBackgroundWorldBuild();
+            _inflightDirtyCells = null;
+            _inflightDirtyFullRebuild = false;
             SyncEditorBlockWorld(lit);
             if (_editor.BlendVersion == _lastEditorBlendVersion)
                 return;
@@ -10865,29 +12178,135 @@ public sealed partial class NetGame : Node3D
             PatchSubdivisions = patchSubdiv,
         };
 
+        // If a background dirty-cell rebuild is in flight for this exact viewKey, poll and commit when ready.
+        if (_bgDirtyCellBuild is not null)
+        {
+            if (_bgDirtyCellBuild.ViewKey != viewKey || !ReferenceEquals(_bgDirtyCellBuild.Document, _editor.Document))
+            {
+                bool sameDoc = ReferenceEquals(_bgDirtyCellBuild.Document, _editor.Document);
+                _bgDirtyCellBuild.Cancel();
+                _bgDirtyCellBuild = null;
+                if (!sameDoc)
+                {
+                    _inflightDirtyCells = null;
+                    _inflightDirtyFullRebuild = false;
+                }
+            }
+            else if (!_bgDirtyCellBuild.IsWorkerCompleted)
+            {
+                _bgDirtyCellBuild.StepCapture(8192);
+                CaptureGate.AtlasPending = true;
+                return;
+            }
+            else
+            {
+                bool resampleBake = lit && _editorLights is { Baking: true };
+                if (_bgDirtyCellBuild.StepCommit(_editorMapRoot!, _editor.Document!, resampleBake, EditorWorldUploadBudgetMs, out bool fallbackToFull))
+                {
+                    Vmap.VmapMapBuilder.BackgroundDirtyCellBuild finishedDirty = _bgDirtyCellBuild;
+                    _bgDirtyCellBuild = null;
+                    _inflightDirtyCells = null;
+                    _inflightDirtyFullRebuild = false;
+                    if (resampleBake)
+                        _bakedShadowsStale = true;
+                    _editorMapVersion = finishedDirty.ViewKey;
+                    _editorMapModeKey = finishedDirty.ModeKey;
+                    _editorMapGeometryVersion = finishedDirty.GeometryVersion;
+                    _lastEditorBlendVersion = finishedDirty.BlendVersion;
+                    SyncEditorBlockWorld(lit);
+                    ApplyEditorWorldVisibility();
+                    CaptureGate.AtlasPending = _snapshotAt != 0 || _lightingCapture != null || _lightingJob != null || _bgWorldBuild != null || _bgDirtyCellBuild != null;
+                    return;
+                }
+                if (!fallbackToFull)
+                {
+                    CaptureGate.AtlasPending = true;
+                    return;
+                }
+                _bgDirtyCellBuild.Cancel();
+                _bgDirtyCellBuild = null;
+                _inflightDirtyCells = null;
+                _inflightDirtyFullRebuild = true;
+                // Fallback to full background/sync rebuild below.
+            }
+        }
+
+        // If a background world build is already in flight for this exact viewKey, advance it instead of restarting.
+        bool forceSyncFallback = false;
+        if (_bgWorldBuild is not null)
+        {
+            bool sameDoc = ReferenceEquals(_bgWorldBuild.Document, _editor.Document);
+            if (_bgWorldBuild.ViewKey != viewKey || !sameDoc)
+            {
+                CancelBackgroundWorldBuild();
+                if (!sameDoc)
+                {
+                    _inflightDirtyCells = null;
+                    _inflightDirtyFullRebuild = false;
+                }
+            }
+            else if (TryAdvanceBackgroundWorldBuild(authored, lit, wantAtlas, surfaceOptions))
+            {
+                CaptureGate.AtlasPending = _snapshotAt != 0 || _lightingCapture != null || _lightingJob != null || _bgWorldBuild != null || _bgDirtyCellBuild != null;
+                return;
+            }
+            else
+            {
+                // Fallback requested (e.g. lighting state changed mid-flight): bypass async once so we never loop.
+                forceSyncFallback = true;
+            }
+        }
+
         // P7 incremental world rebuild: when the world root already exists, only GeometryVersion changed (not
         // gametype/visibility/lighting/show-tool-brushes mode), and the session's dirty cell set is bounded,
         // swap ONLY the touched VmapCell_X_Y_Z meshes instead of tearing down and rebuilding the entire map.
         bool incrementalEnabled = Menu.MenuState.Cvars is not { } incCv
             || CvarOr(incCv, VortexArena.Formats.Vmap.EditorCvarRegistry.CvarIncrementalRebuild, 1f) != 0f;
         bool needsInitialBake = lit && _editorLights is { Baking: true }
-            && !Vmap.EditorLightBake.CacheReady && !Vmap.EditorLightBake.BakeRunning;
-        bool onlyGeometryChanged = _editorMapVersion != -1
+            && !Vmap.EditorLightBake.CacheReady && !Vmap.EditorLightBake.BakeBusy;
+        bool onlyGeometryChanged = (!authored || _themeLit) && _editorMapVersion != -1
             && _editorMapRoot is not null && GodotObject.IsInstanceValid(_editorMapRoot)
             && ReferenceEquals(_editorMapDocument, _editor.Document)
             && _editorMapModeKey == modeKey
             && _editorMapGeometryVersion != _editor.GeometryVersion
             && (!_bakeShadowsNextBuild)
             && !needsInitialBake
-            && (!lit || (_editorLights is not null && GodotObject.IsInstanceValid(_editorLights)));
+            && !wantAtlas
+            && !Vmap.VmapMapBuilder.HasActiveLightmapAtlas
+            && (!lit || authored || (_editorLights is not null && GodotObject.IsInstanceValid(_editorLights)));
 
         if (onlyGeometryChanged && incrementalEnabled && _editor.Session is { } incSession)
         {
             HashSet<(int X, int Y, int Z)> dirtyCells = incSession.ConsumeDirtyCells(
                 Vmap.VmapMapBuilder.CellSize, out bool fullRebuild);
+            if (_inflightDirtyFullRebuild)
+                fullRebuild = true;
+            if (!fullRebuild && _inflightDirtyCells is { Count: > 0 } priorDirty)
+            {
+                dirtyCells.UnionWith(priorDirty);
+                if (dirtyCells.Count > VortexArena.Formats.Vmap.VmapIncrementalTracker.MaxDirtyCells)
+                    fullRebuild = true;
+            }
             if (!fullRebuild && dirtyCells.Count > 0)
             {
                 bool resampleBake = lit && _editorLights is { Baking: true };
+                if (_editor.Document!.Brushes.Count >= Vmap.VmapMapBuilder.BackgroundBuildBrushThreshold)
+                {
+                    float dirtySpacing = Menu.MenuState.Cvars is { } dlCv
+                        ? Math.Clamp(CvarOr(dlCv, Vmap.EditorLighting.CvarLuxel, 24f), 16f, 256f)
+                        : 24f;
+                    bool dirtyPhong = Menu.MenuState.Cvars is not { } dpCv
+                        || CvarOr(dpCv, Vmap.EditorLighting.CvarBakePhong, 1f) != 0f;
+                    _inflightDirtyCells = new System.Collections.Generic.HashSet<(int X, int Y, int Z)>(dirtyCells);
+                    _inflightDirtyFullRebuild = false;
+                    _bgDirtyCellBuild = Vmap.VmapMapBuilder.BeginBackgroundDirtyCellsBuild(
+                        _editor.Document!, _assets.Assets, dirtyCells, surfaceOptions, lit,
+                        resampleBake, dirtyPhong, dirtySpacing,
+                        viewKey, modeKey, _editor.GeometryVersion, _editor.BlendVersion);
+                    CaptureGate.AtlasPending = true;
+                    return;
+                }
+
                 if (resampleBake)
                 {
                     _bakedShadowsStale = true;
@@ -10902,6 +12321,8 @@ public sealed partial class NetGame : Node3D
 
                 if (patched)
                 {
+                    _inflightDirtyCells = null;
+                    _inflightDirtyFullRebuild = false;
                     _editorMapVersion = viewKey;
                     _editorMapModeKey = modeKey;
                     _editorMapGeometryVersion = _editor.GeometryVersion;
@@ -10915,6 +12336,65 @@ public sealed partial class NetGame : Node3D
 
         // Full rebuild path: drain any accumulated dirty regions so subsequent edits start clean.
         _editor.Session?.ConsumeDirtyCells(Vmap.VmapMapBuilder.CellSize, out _);
+        _inflightDirtyCells = null;
+
+        // When a large map already has a world on screen (e.g. undoing a style or switching lighting/visibility),
+        // keep the old view live while building the replacement in the background and streaming GPU uploads.
+        bool canBuildInBackground = !forceSyncFallback
+            && _editorMapRoot is not null && GodotObject.IsInstanceValid(_editorMapRoot)
+            && (_editorCompiler is null || EditorSurfaceFilterActive())
+            && _editor.Document!.Brushes.Count >= Vmap.VmapMapBuilder.BackgroundBuildBrushThreshold;
+        if (canBuildInBackground)
+        {
+            VmapLightmapAtlas? bgAtlas = wantAtlas && _editorLightmapAtlas is { HasLightmapPages: true }
+                ? _editorLightmapAtlas
+                : _mapAtlas;
+            bool bgAtlasOnItsWay = bgAtlas is null && (authored
+                ? _snapshotAt != 0 || _lightingJob != null
+                : wantAtlas && !Vmap.EditorLightBake.Active && (_atlasBakePending || Vmap.EditorLightBake.BakeRunning
+                    || _bakeAtlasNextBuild || _editorLightmapAtlas is null));
+            bool bgEffectiveLit = lit && _lighting.Path != LightingPath.Q3Map2 && !bgAtlasOnItsWay;
+            bool bgWillVertexBake = !authored && lit && bakeEnabled
+                && (!wantAtlas || Vmap.EditorLightBake.CacheReady);
+            float bgSampleSpacing = Menu.MenuState.Cvars is { } luxCv
+                ? Math.Clamp(CvarOr(luxCv, Vmap.EditorLighting.CvarLuxel, 24f), 16f, 256f)
+                : 24f;
+            bool bgPhong = Menu.MenuState.Cvars is not { } phCv
+                || CvarOr(phCv, Vmap.EditorLighting.CvarBakePhong, 1f) != 0f;
+            bool bgShadowsWanted = Menu.MenuState.Cvars is not { } shCv
+                || string.IsNullOrEmpty(shCv.GetString(Vmap.EditorLighting.CvarBakeShadows))
+                || shCv.GetFloat(Vmap.EditorLighting.CvarBakeShadows) != 0f;
+            bool bgWillDoBake = !authored && lit && bakeEnabled && !Vmap.EditorLightBake.BakeBusy
+                && (wantAtlas
+                    ? (_bakeAtlasNextBuild || _editorLightmapAtlas is null)
+                    : (_bakeShadowsNextBuild || !Vmap.EditorLightBake.CacheReady));
+            bool hasVisFilter = _editor.Visibility.ExplicitHiddenCount > 0
+                || _editor.Visibility.HiddenGroups.Count > 0
+                || _editor.Visibility.HasRegion
+                || _editor.Visibility.HasKindFilters;
+            bool bgBuildShadowTrace = bgWillDoBake && bgShadowsWanted && !hasVisFilter;
+            if (bgBuildShadowTrace && Menu.MenuState.Cvars is { } stCv)
+            {
+                Vmap.EditorShadowTrace.PatchShadows = CvarOr(stCv, Vmap.EditorLighting.CvarPatchShadows, 1f) != 0f;
+                Vmap.EditorShadowTrace.PatchThickness = Math.Clamp(
+                    CvarOr(stCv, Vmap.EditorLighting.CvarPatchThickness, 0.1f), 0.01f, 8f);
+                Vmap.EditorShadowTrace.SurfaceBias = Math.Clamp(
+                    CvarOr(stCv, Vmap.EditorLighting.CvarSampleOffset, 1f), 0.05f, 8f);
+            }
+            bool bgResampleCached = bgWillVertexBake && !bgWillDoBake;
+
+            // Preserve full-rebuild-required until this background world build actually lands (or the
+            // document changes), so canceling it on a subsequent small edit never drops the drained dirty set.
+            _inflightDirtyFullRebuild = true;
+            _bgWorldBuild = Vmap.VmapMapBuilder.BeginBackgroundBuild(
+                _editor.Document!, _assets.Assets, surfaceOptions, bgEffectiveLit, bgAtlas,
+                bgWillVertexBake, bgPhong, bgSampleSpacing,
+                viewKey, modeKey, _editor.GeometryVersion, _editor.BlendVersion,
+                buildShadowTrace: bgBuildShadowTrace,
+                resampleCached: bgResampleCached);
+            CaptureGate.AtlasPending = true;
+            return;
+        }
 
         if (_editorMapRoot is not null && GodotObject.IsInstanceValid(_editorMapRoot))
             _editorMapRoot.QueueFree();
@@ -10924,14 +12404,150 @@ public sealed partial class NetGame : Node3D
         if (_editorLights is not null && GodotObject.IsInstanceValid(_editorLights))
             _editorLights.QueueFree();
         _editorLights = null;
-        VmapLightmapAtlas? activeAtlas = wantAtlas && _editorLightmapAtlas is { HasLightmapPages: true }
-            ? _editorLightmapAtlas
-            : null;
-        if (lit)
-        {
-            _editorLights = Vmap.EditorLighting.Build(_editor.Document!, _assets.Assets, Menu.MenuState.Cvars);
+        PrepareEditorLightsForBuild(authored, lit, wantAtlas, surfaceOptions,
+            out VmapLightmapAtlas? activeAtlas, out bool atlasOnItsWay, out _editorLights);
+        if (_editorLights is not null)
             AddChild(_editorLights);
-            if (_editorLights.Baking)
+
+        if (_editorCompiler is { } preview && !EditorSurfaceFilterActive())
+        {
+            Vmap.VmapMapBuilder.ClearLiveWorld();
+            _editorMapRoot = MapLoader.BuildMap(preview.World, _assets.Assets, _map, surfaceOptions.HiddenSubmodels);
+        }
+        else
+        {
+            // A compiler mesh can combine many brushes. Hide/isolate needs editable
+            // geometry, which must never be presented as a valid q3map2 bake.
+            _editorMapRoot = Vmap.VmapMapBuilder.BuildMap(_editor.Document!, _assets.Assets,
+                surfaceOptions, lit && _lighting.Path != LightingPath.Q3Map2 && !atlasOnItsWay,
+                lightmapAtlas: activeAtlas);
+        }
+        FinishEditorWorldBuild(lit, wantAtlas, viewKey, modeKey, _editor.GeometryVersion, _editor.BlendVersion);
+    }
+
+    private void CancelBackgroundWorldBuild()
+    {
+        if (_bgDirtyCellBuild is not null)
+        {
+            _bgDirtyCellBuild.Cancel();
+            _bgDirtyCellBuild = null;
+        }
+        if (_bgWorldBuild is null)
+            return;
+        _bgWorldBuild.Cancel();
+        _bgWorldBuild = null;
+        if (_bgWorldLights is not null && !ReferenceEquals(_bgWorldLights, _editorLights)
+            && GodotObject.IsInstanceValid(_bgWorldLights) && _bgWorldLights.GetParent() is null)
+            _bgWorldLights.QueueFree();
+        _bgWorldLights = null;
+        if (_bakePending || _atlasBakePending)
+        {
+            _bakePending = false;
+            _atlasBakePending = false;
+            _pendingAtlas = null;
+            _pendingAtlasAlbedos = null;
+            _pendingBakeLights = null;
+            _pendingTrace = null;
+            _pendingTraceSnapshot = null;
+            Vmap.EditorLightBake.Deferred = false;
+            Vmap.EditorLightBake.DiscardCapture();
+            Vmap.EditorLightBake.End();
+        }
+    }
+
+    /// <summary>
+    /// Advance an in-flight background world build by one frame. Returns <c>true</c> if handled (still building,
+    /// streaming uploads, or just swapped in); returns <c>false</c> to fall back to synchronous <c>BuildMap</c>.
+    /// </summary>
+    private bool TryAdvanceBackgroundWorldBuild(
+        bool authored, bool lit, bool wantAtlas, VmapSurfaceOptions surfaceOptions)
+    {
+        if (_bgWorldBuild is null)
+            return false;
+        if (!_bgWorldBuild.IsWorkerCompleted)
+            return true;
+
+        if (!_bgWorldBuild.IsPrepared)
+        {
+            Vmap.EditorShadowTrace? precomputedTrace = _bgWorldBuild.TakeShadowTrace();
+            PrepareEditorLightsForBuild(authored, lit, wantAtlas, surfaceOptions,
+                out _, out _, out _bgWorldLights, precomputedTrace);
+            if (!_bgWorldBuild.PrepareForUpload(_editor!.Document!, out bool fallbackToSync))
+            {
+                CancelBackgroundWorldBuild();
+                return !fallbackToSync;
+            }
+        }
+
+        if (!_bgWorldBuild.StepUpload(EditorWorldUploadBudgetMs))
+            return true;
+
+        Vmap.VmapMapBuilder.BackgroundWorldBuild finished = _bgWorldBuild;
+        _bgWorldBuild = null;
+
+        if (!ReferenceEquals(_editorLights, _bgWorldLights))
+        {
+            if (_editorLights is not null && GodotObject.IsInstanceValid(_editorLights))
+                _editorLights.QueueFree();
+            _editorLights = _bgWorldLights;
+            if (_editorLights is not null)
+                AddChild(_editorLights);
+        }
+        _bgWorldLights = null;
+
+        if (_editorMapRoot is not null && GodotObject.IsInstanceValid(_editorMapRoot))
+            _editorMapRoot.QueueFree();
+        _editorMapRoot = finished.CommitStagedWorld();
+
+        FinishEditorWorldBuild(lit, wantAtlas, finished.ViewKey, finished.ModeKey,
+            finished.GeometryVersion, finished.BlendVersion);
+        return true;
+    }
+
+    private void PrepareEditorLightsForBuild(
+        bool authored,
+        bool lit,
+        bool wantAtlas,
+        VmapSurfaceOptions surfaceOptions,
+        out VmapLightmapAtlas? activeAtlas,
+        out bool atlasOnItsWay,
+        out Vmap.EditorLighting? newLights,
+        Vmap.EditorShadowTrace? precomputedTrace = null)
+    {
+        newLights = null;
+        activeAtlas = wantAtlas && _editorLightmapAtlas is { HasLightmapPages: true }
+            ? _editorLightmapAtlas
+            : _mapAtlas;
+        if (authored)
+        {
+            if (_editorDecorRenderer?.ControlsSceneLighting != true)
+            {
+                Vmap.EditorLighting.SuppressSceneSun(this, _mapAtlas is { HasLightmapPages: true });
+                Vmap.EditorLighting.RestoreEnvironment();
+            }
+        }
+        else if (lit)
+        {
+            bool bakeCvarOn = Menu.MenuState.Cvars is not { } bcOn
+                || string.IsNullOrEmpty(bcOn.GetString(Vmap.EditorLighting.CvarBakeLights))
+                || bcOn.GetFloat(Vmap.EditorLighting.CvarBakeLights) != 0f;
+            bool willDoBake = (_bakeShadowsNextBuild || !Vmap.EditorLightBake.CacheReady)
+                && !Vmap.EditorLightBake.BakeBusy;
+            if (!wantAtlas && bakeCvarOn && !willDoBake
+                && _editorLights is { Baking: true } existingLights && GodotObject.IsInstanceValid(existingLights)
+                && string.Equals(SkyBake.Signature(_editor!.Document!), existingLights.SkySignature, StringComparison.Ordinal))
+            {
+                // Resampling (or editing while the initial background bake is still in flight) does not use new
+                // BakeLights at all — reuse the existing rig instead of re-winding all emissive faces and
+                // rebuilding hundreds of lights only to immediately suppress them.
+                newLights = existingLights;
+                _bakedShadowsStale = true;
+                Vmap.EditorLightBake.BeginCached();
+                existingLights.SuppressBakeLights();
+                goto builtLights;
+            }
+            newLights = Vmap.EditorLighting.Build(_editor!.Document!, _assets!.Assets, Menu.MenuState.Cvars);
+            if (newLights.Baking)
             {
                 bool shadowsWanted = Menu.MenuState.Cvars is not { } sc
                     || string.IsNullOrEmpty(sc.GetString(Vmap.EditorLighting.CvarBakeShadows))
@@ -10940,8 +12556,7 @@ public sealed partial class NetGame : Node3D
                 if (wantAtlas)
                 {
                     bool doAtlasBake = (_bakeAtlasNextBuild || _editorLightmapAtlas is null)
-                        && !Vmap.EditorLightBake.BakeRunning;
-                    _bakeAtlasNextBuild = false;
+                        && !Vmap.EditorLightBake.BakeBusy;
                     if (doAtlasBake)
                     {
                         Vmap.EditorShadowTrace.PatchShadows =
@@ -10966,17 +12581,20 @@ public sealed partial class NetGame : Node3D
                         float luxelSize = _atlasLuxelOverride > 0f
                             ? _atlasLuxelOverride
                             : Vmap.EditorLighting.LightmapLuxelSize(Menu.MenuState.Cvars);
-                        _atlasLuxelOverride = 0f;
 
                         _pendingAtlas = VmapLightmapAtlas.BuildCharts(_editor.Document!, surfaceOptions, luxelSize);
                         _pendingAtlasAlbedos = CollectChartAlbedos(_editor.Document!, _pendingAtlas, _assets.Assets);
-                        _pendingTrace = shadowsWanted
-                            ? new Vmap.EditorShadowTrace(_editor.Document!,
+                        // Snapshot lights BEFORE SuppressBakeLights() clears newLights.BakeLights below.
+                        _pendingBakeLights = System.Linq.Enumerable.ToArray(newLights.BakeLights);
+                        _pendingTrace = shadowsWanted ? precomputedTrace : null;
+                        _pendingTraceSnapshot = shadowsWanted && precomputedTrace is null
+                            ? Vmap.EditorShadowTrace.CaptureSnapshot(_editor.Document!,
                                 b2 => b2.SubmodelIndex == 0 || !_editor.PickIndex.HiddenSubmodels.Contains(b2.SubmodelIndex))
                             : null;
                         _pendingBounce = atlasBounce;
                         _pendingBounces = atlasBounces;
                         _atlasBakePending = true;
+                        _bakedSky = newLights.SkySignature;
                         _bakedShadowsStale = true;
                     }
 
@@ -10986,13 +12604,15 @@ public sealed partial class NetGame : Node3D
                             Vmap.EditorLightBake.BeginCached();
                         else
                             Vmap.EditorLightBake.End();
-                        _editorLights.SuppressBakeLights();
+                        newLights.SuppressBakeLights();
                     }
                     else if (Vmap.EditorLightBake.CacheReady)
                     {
                         Vmap.EditorLightBake.BeginCached();
-                        _editorLights.SuppressBakeLights();
+                        newLights.SuppressBakeLights();
                     }
+                    else
+                        Vmap.EditorLightBake.End();   // a first bake that still runs lights nothing here
                     goto builtLights;
                 }
 
@@ -11000,14 +12620,13 @@ public sealed partial class NetGame : Node3D
                 // other rebuild (every brush you drag) RESAMPLES the retained bake, which costs milliseconds
                 // and, more importantly, does not visibly downgrade the lighting mid-edit.
                 bool doBake = (_bakeShadowsNextBuild || !Vmap.EditorLightBake.CacheReady)
-                    && !Vmap.EditorLightBake.BakeRunning;
+                    && !Vmap.EditorLightBake.BakeBusy;
                 bool tracedShadows = shadowsWanted && doBake;
-                _bakeShadowsNextBuild = false;
                 _bakedShadowsStale = !doBake;
                 if (!doBake)
                 {
                     Vmap.EditorLightBake.BeginCached();
-                    _editorLights.SuppressBakeLights();
+                    newLights.SuppressBakeLights();
                     goto builtLights;
                 }
                 Vmap.EditorShadowTrace.PatchShadows =
@@ -11018,8 +12637,9 @@ public sealed partial class NetGame : Node3D
                     CvarOr(Menu.MenuState.Cvars!, Vmap.EditorLighting.CvarSampleOffset, 1f), 0.05f, 8f);
                 Vmap.VmapMapBuilder.PhongShading =
                     CvarOr(Menu.MenuState.Cvars!, Vmap.EditorLighting.CvarBakePhong, 1f) != 0f;
-                var shadowTrace = tracedShadows
-                    ? new Vmap.EditorShadowTrace(_editor.Document!,
+                Vmap.EditorShadowTrace? shadowTrace = tracedShadows ? precomputedTrace : null;
+                Vmap.EditorShadowTrace.ShadowSnapshot? shadowSnapshot = tracedShadows && precomputedTrace is null
+                    ? Vmap.EditorShadowTrace.CaptureSnapshot(_editor.Document!,
                         b2 => b2.SubmodelIndex == 0 || !_editor.PickIndex.HiddenSubmodels.Contains(b2.SubmodelIndex))
                     : null;
                 Vmap.EditorLightBake.RaysTraced = 0;
@@ -11039,8 +12659,10 @@ public sealed partial class NetGame : Node3D
                     bounces = (int)bn.GetFloat(Vmap.EditorLighting.CvarBakeBounces);
                 // Armed WITHOUT the occluder index for the preview pass the build itself does: the preview
                 // must cost no rays. RunBackground re-arms with the real trace below.
-                Vmap.EditorLightBake.Begin(_editorLights.BakeLights, null, false, bounces);
+                Vmap.EditorLightBake.Begin(newLights.BakeLights, null, false, bounces);
+                _pendingBakeLights = System.Linq.Enumerable.ToArray(newLights.BakeLights);
                 _pendingTrace = shadowTrace;
+                _pendingTraceSnapshot = shadowSnapshot;
                 _pendingBounce = bounce;
                 _pendingBounces = bounces;
 
@@ -11050,54 +12672,104 @@ public sealed partial class NetGame : Node3D
                 Vmap.EditorLightBake.Deferred = true;
                 Vmap.EditorLightBake.BeginCapture(1 << 20);
                 _bakePending = true;
+                _bakedSky = newLights.SkySignature;
             }
         }
 
         builtLights:
-        _editorMapRoot = Vmap.VmapMapBuilder.BuildMap(
-            _editor.Document!, _assets.Assets, surfaceOptions, lit, lightmapAtlas: activeAtlas);
+        // Light that is still being worked out must not leave the map black: until it is here, the textures are
+        // drawn at full light. An atlas arrives with a rebuild, so its first build can simply be an unlit one. The
+        // vertex bake recolours this same world, so there the shader is told instead (EditorLightBake.WorldUnlit).
+        atlasOnItsWay = activeAtlas is null && (authored
+            ? _snapshotAt != 0 || _lightingJob != null
+            : wantAtlas && !Vmap.EditorLightBake.Active && (_atlasBakePending || Vmap.EditorLightBake.BakeRunning));
+    }
+
+    private void FinishEditorWorldBuild(
+        bool lit, bool wantAtlas, int viewKey, int modeKey, int geomVersion, int blendVersion)
+    {
+        Vmap.EditorLightBake.NoteWorldBuilt(_editorLights is { Baking: true } && !wantAtlas);
         if (_editorLights is { Baking: true } && !_atlasBakePending)
             GD.Print($"[EditorLighting] bake: {Vmap.EditorLightBake.RaysTraced:N0} shadow rays in "
                 + $"{Time.GetTicksMsec() - _bakeClock} ms"); // capture-audit: map editor bake timing log
         if (_atlasBakePending)
         {
             _atlasBakePending = false;
+            _bakeAtlasNextBuild = false;
+            _atlasLuxelOverride = 0f;
             _bakeClock = Time.GetTicksMsec(); // capture-audit: map editor bake timing log
+            Vmap.EditorShadowTrace.ShadowSnapshot? snap = _pendingTraceSnapshot;
+            _pendingTraceSnapshot = null;
             _pendingTraceCount = _pendingTrace?.OccluderCount ?? 0;
-            Vmap.EditorLightBake.Begin(_editorLights!.BakeLights, _pendingTrace, _pendingBounce, _pendingBounces);
+            IReadOnlyList<Vmap.BakedLight> bakeLights = (IReadOnlyList<Vmap.BakedLight>?)_pendingBakeLights ?? _editorLights!.BakeLights;
+            _pendingBakeLights = null;
+            Vmap.EditorLightBake.Begin(bakeLights, _pendingTrace, _pendingBounce, _pendingBounces);
             _pendingTrace = null;
             VmapLightmapAtlas atlasToBake = _pendingAtlas!;
             Dictionary<(int BrushId, int FaceIndex), Color>? albedos = _pendingAtlasAlbedos;
             _pendingAtlas = null;
             _pendingAtlasAlbedos = null;
-            _ = Vmap.EditorLightBake.RunBackgroundLightmapAtlas(atlasToBake, albedos);
+            Func<Vmap.EditorShadowTrace>? buildShadows = snap is not null
+                ? () =>
+                {
+                    var t = new Vmap.EditorShadowTrace(snap);
+                    _pendingTraceCount = t.OccluderCount;
+                    return t;
+                }
+                : null;
+            _ = Vmap.EditorLightBake.RunBackgroundLightmapAtlas(atlasToBake, albedos, buildShadows);
         }
         else if (_bakePending)
         {
             _bakePending = false;
+            _bakeShadowsNextBuild = false;
             Vmap.EditorLightBake.Deferred = false;
             _bakeClock = Time.GetTicksMsec(); // capture-audit: map editor bake timing log
             // Now arm the REAL bake — traced shadows, dirt and bounce — for the worker.
+            Vmap.EditorShadowTrace.ShadowSnapshot? snap = _pendingTraceSnapshot;
+            _pendingTraceSnapshot = null;
             _pendingTraceCount = _pendingTrace?.OccluderCount ?? 0;
-            Vmap.EditorLightBake.Begin(_editorLights!.BakeLights, _pendingTrace, _pendingBounce, _pendingBounces);
+            IReadOnlyList<Vmap.BakedLight> bakeLights = (IReadOnlyList<Vmap.BakedLight>?)_pendingBakeLights ?? _editorLights!.BakeLights;
+            _pendingBakeLights = null;
+            Vmap.EditorLightBake.Begin(bakeLights, _pendingTrace, _pendingBounce, _pendingBounces);
             _pendingTrace = null;
-            _ = Vmap.EditorLightBake.RunBackground();   // fire and forget; polled in the editor tick
+            Func<Vmap.EditorShadowTrace>? buildShadows = snap is not null
+                ? () =>
+                {
+                    var t = new Vmap.EditorShadowTrace(snap);
+                    _pendingTraceCount = t.OccluderCount;
+                    return t;
+                }
+                : null;
+            _ = Vmap.EditorLightBake.RunBackground(buildShadows);   // fire and forget; polled in the editor tick
         }
         else
         {
             Vmap.EditorLightBake.End();
         }
+        AddLiveLights(_editorMapRoot!, _editor!.Document!, _lighting);
         AddChild(_editorMapRoot);
         _editorMapVersion = viewKey;
         _editorMapModeKey = modeKey;
-        _editorMapGeometryVersion = _editor.GeometryVersion;
+        _editorMapGeometryVersion = geomVersion;
         _editorMapDocument = _editor.Document;
-        _lastEditorBlendVersion = _editor.BlendVersion;
+        _lastEditorBlendVersion = blendVersion;
+        _inflightDirtyCells = null;
+        _inflightDirtyFullRebuild = false;
+        // Initial VmapMapBuilder.BuildMap runs after SustainedLowLatency is engaged and allocates 0.5-4.5 GB of
+        // transient geometry/cut buffers on dense maps (e.g. catharsis). Reclaim dead Gen-2 build garbage once
+        // right here so it does not bloat live heap to 4.7 GB and trigger dozens of 65 ms GC pauses mid-session.
+        if (!_initialEditorBuildGcDone)
+        {
+            _initialEditorBuildGcDone = true;
+            if (GC.GetTotalMemory(forceFullCollection: false) > 768L * 1024 * 1024)
+                GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: false);
+        }
 
         // The regenerated world carries its own "Portals" node, so the portal renderer has to be re-pointed at
         // it — including after every edit, since the rebuild frees the nodes it was holding.
         if (_portalRenderer is not null && _camera is not null)
-            _portalRenderer.Rebind(_editorMapRoot, _camera);
+            _portalRenderer.Rebind(_editorMapRoot!, _camera, _view.MapWarpzones, _monitorPose);
 
         // Hide the compiled world rather than freeing it, so leaving the editor restores it instantly —
         // unless the mapper is holding the BSP-comparison view, which a rebuild must not silently exit.
@@ -11168,14 +12840,23 @@ public sealed partial class NetGame : Node3D
             VortexArena.Common.Diagnostics.Log.Warn("editor_rebake: no editing session");
             return;
         }
+        if (_lighting.Path != LightingPath.Legacy)
+        {
+            _lightingDoc = null;
+            _ignoreLightCache = true;
+            _editor.BumpGeometryVersion();
+            return;
+        }
         if (Vmap.EditorLighting.LightmapAtlasEnabled(Menu.MenuState.Cvars))
         {
+            CancelBackgroundWorldBuild();
             Vmap.EditorLightBake.Cancel();
             _bakeAtlasNextBuild = true;
             _editorMapVersion = -1;
             VortexArena.Common.Diagnostics.Log.Info("editor_rebake: recomputing lightmap atlas (traced shadows + dirt + bounce)...");
             return;
         }
+        CancelBackgroundWorldBuild();
         _bakeShadowsNextBuild = true;
         _editorMapVersion = -1;      // force the next RefreshEditorWorld to rebuild
         VortexArena.Common.Diagnostics.Log.Info("editor_rebake: recomputing lighting (traced shadows + dirt + bounce)...");
@@ -11193,6 +12874,12 @@ public sealed partial class NetGame : Node3D
             return;
         }
 
+        if (_lighting.Path != LightingPath.Legacy)
+        {
+            VortexArena.Common.Diagnostics.Log.Info("Using saved spacing. Change it with editor_lighting.");
+            CmdEditorRebake(args);
+            return;
+        }
         float luxelSize = Vmap.EditorLighting.LightmapLuxelSize(Menu.MenuState.Cvars);
         if (args.Count >= 2
             && float.TryParse(args[1], System.Globalization.NumberStyles.Float,
@@ -11209,6 +12896,7 @@ public sealed partial class NetGame : Node3D
         }
 
         Menu.MenuState.Cvars?.Set(Vmap.EditorLighting.CvarLightmapAtlas, "1");
+        CancelBackgroundWorldBuild();
         Vmap.EditorLightBake.Cancel();
         _bakeAtlasNextBuild = true;
         _editorMapVersion = -1;
@@ -11240,6 +12928,8 @@ public sealed partial class NetGame : Node3D
     public const string CvarAutosave = "cl_editor_autosave";
 
     private double _nextAutosave;
+    private readonly VortexArena.Formats.Vmap.VmapAutosaveWorker _editorAutosave = new();
+    private (VortexArena.Formats.Vmap.VmapDocument? Doc, int Geom, uint SessionGeom, uint Blocks, uint Decor, int Blend) _lastAutosavedRev;
 
     /// <summary>
     /// Periodic autosave (design doc §11.8).
@@ -11248,12 +12938,22 @@ public sealed partial class NetGame : Node3D
     /// deliberate one — the whole value of the thing is that it costs nothing to have running, and a version
     /// that could overwrite good work would not be worth its risk.
     ///
-    /// Only fires when the session is actually dirty, so an editor left open overnight does not rewrite the
-    /// same bytes every minute.
+    /// Only fires when the session is actually dirty and its document revision moved since the last autosave,
+    /// so an editor left open overnight does not rewrite the same bytes every minute. Text serialization and
+    /// disk I/O run on a background worker via <see cref="VortexArena.Formats.Vmap.VmapAutosaveWorker"/> so
+    /// large maps never hitch the editor main thread.
     /// </summary>
     private void TickEditorAutosave(double now)
     {
-        if (_editor is not { Session: { IsDirty: true } } ed || string.IsNullOrEmpty(_map))
+        if (_editorAutosave.TryTakeCompleted(out var done))
+        {
+            if (done.Error is null)
+                VortexArena.Common.Diagnostics.Log.Info($"editor: autosaved to {done.Path}");
+            else
+                VortexArena.Common.Diagnostics.Log.Warn($"editor autosave: {done.Error.Message}");
+        }
+
+        if (_editor is not { Session: { IsDirty: true } session, Document: { } doc } ed || string.IsNullOrEmpty(_map))
             return;
 
         float interval = Menu.MenuState.Cvars is { } cv
@@ -11264,16 +12964,29 @@ public sealed partial class NetGame : Node3D
         if (interval <= 0f)
             return;
 
-        if (now < _nextAutosave)
+        if (_nextAutosave <= 0.0)
+        {
+            _nextAutosave = now + interval;
             return;
-        _nextAutosave = now + interval;
+        }
 
+        if (now < _nextAutosave || _editorAutosave.IsRunning)
+            return;
+
+        var rev = (doc, ed.GeometryVersion, session.GeometryVersion, ed.BlockVersion, doc.Decor.DecorVersion, ed.BlendVersion);
+        if (ReferenceEquals(rev.doc, _lastAutosavedRev.Doc) && rev == _lastAutosavedRev)
+        {
+            _nextAutosave = now + interval;
+            return;
+        }
+
+        _nextAutosave = now + interval;
         try
         {
             string path = System.IO.Path.Combine(Vmap.VmapService.EditorOutputDirectory(),
                 _map + ".autosave" + VortexArena.Formats.Vmap.VmapPackage.Extension);
-            VortexArena.Formats.Vmap.VmapPackage.Write(ed.Session!.Document, path);
-            VortexArena.Common.Diagnostics.Log.Info($"editor: autosaved to {path}");
+            if (_editorAutosave.TryStart(doc, path))
+                _lastAutosavedRev = rev;
         }
         catch (Exception ex)
         {
@@ -11291,6 +13004,7 @@ public sealed partial class NetGame : Node3D
     private bool _atlasBakePending;
     private VmapLightmapAtlas? _pendingAtlas;
     private Dictionary<(int BrushId, int FaceIndex), Color>? _pendingAtlasAlbedos;
+    private Vmap.BakedLight[]? _pendingBakeLights;
     private float _atlasLuxelOverride;
 
     /// <summary>
@@ -11318,7 +13032,7 @@ public sealed partial class NetGame : Node3D
             }
 
             var defs = VortexArena.Formats.Vmap.EntityDefs.Parse(
-                _assets.Vfs.ReadText(VortexArena.Formats.Vmap.EntityDefs.VirtualPath));
+                _assets.Vfs.ReadText(VortexArena.Formats.Vmap.EntityDefs.VirtualPath)).WithOwnEntities();
             _editor.Defs = defs;
             VortexArena.Common.Diagnostics.Log.Info($"editor: {defs.Count} entity classes loaded");
         }
@@ -12301,6 +14015,12 @@ public sealed partial class NetGame : Node3D
         {
             case "goto":
             {
+                if (!IsEditorAuthority)
+                {
+                    VortexArena.Common.Diagnostics.Log.Info(
+                        "editor: history jump is only available on the host; use undo/redo for your own edits");
+                    return;
+                }
                 if (args.Count < 3 || !int.TryParse(args[2], out int step))
                 {
                     VortexArena.Common.Diagnostics.Log.Help("usage: editor_history goto <step>");
@@ -12944,13 +14664,22 @@ public sealed partial class NetGame : Node3D
 
     private void EditorUndo()
     {
+        string? pendingGuestLabel = _editor is { UndoSubmit: not null } ? _editor.UndoLabel : null;
         if (_editor?.Undo(out VortexArena.Formats.Vmap.VmapUndoStepKind kind) == true)
         {
             if (kind == VortexArena.Formats.Vmap.VmapUndoStepKind.Edit)
             {
-                RefreshEditorWorld();
-                string label = _editor.Session?.RedoLabel ?? "edit";
-                _editorHudShell?.ShowStatusToast($"Undone: {label}", Editor.Hud.EditorTone.Info, 2.0, EditorIconId.ActionUndo);
+                if (_editor.UndoSubmit is null)
+                {
+                    RefreshEditorWorld();
+                    string label = _editor.Session?.RedoLabel ?? "edit";
+                    _editorHudShell?.ShowStatusToast($"Undone: {label}", Editor.Hud.EditorTone.Info, 2.0, EditorIconId.ActionUndo);
+                }
+                else
+                {
+                    string label = pendingGuestLabel ?? "edit";
+                    _editorHudShell?.ShowStatusToast($"Undoing: {label}", Editor.Hud.EditorTone.Info, 1.5, EditorIconId.ActionUndo);
+                }
             }
             else
             {
@@ -12971,13 +14700,22 @@ public sealed partial class NetGame : Node3D
 
     private void EditorRedo()
     {
+        string? pendingGuestLabel = _editor is { RedoSubmit: not null } ? _editor.RedoLabel : null;
         if (_editor?.Redo(out VortexArena.Formats.Vmap.VmapUndoStepKind kind) == true)
         {
             if (kind == VortexArena.Formats.Vmap.VmapUndoStepKind.Edit)
             {
-                RefreshEditorWorld();
-                string label = _editor.Session?.UndoLabel ?? "edit";
-                _editorHudShell?.ShowStatusToast($"Redone: {label}", Editor.Hud.EditorTone.Info, 2.0, EditorIconId.ActionRedo);
+                if (_editor.RedoSubmit is null)
+                {
+                    RefreshEditorWorld();
+                    string label = _editor.Session?.UndoLabel ?? "edit";
+                    _editorHudShell?.ShowStatusToast($"Redone: {label}", Editor.Hud.EditorTone.Info, 2.0, EditorIconId.ActionRedo);
+                }
+                else
+                {
+                    string label = pendingGuestLabel ?? "edit";
+                    _editorHudShell?.ShowStatusToast($"Redoing: {label}", Editor.Hud.EditorTone.Info, 1.5, EditorIconId.ActionRedo);
+                }
             }
             else
             {
@@ -13663,6 +15401,7 @@ public sealed partial class NetGame : Node3D
             string dir = Vmap.VmapService.EditorOutputDirectory();
             string path = System.IO.Path.Combine(dir, name + VortexArena.Formats.Vmap.VmapPackage.Extension);
             ed.Save(path);
+            bool lightingReady = SaveMapLighting(session.Document, path);
 
             // The mapinfo is part of the map, so a save that wrote geometry and left stale metadata behind
             // would be half a save.
@@ -13672,11 +15411,16 @@ public sealed partial class NetGame : Node3D
             VortexArena.Common.Diagnostics.Log.Info(
                 $"editor: saved {session.Document.Brushes.Count} brushes, {session.Document.Patches.Count} patches,"
                 + $" {session.Document.Entities.Count} entities to {path}");
-            _editorHudShell?.ShowStatusToast(
-                $"Saved {name}{VortexArena.Formats.Vmap.VmapPackage.Extension}",
-                Editor.Hud.EditorTone.Good,
-                3.0,
-                EditorIconId.ActionSave);
+            string message = $"Saved {name}{VortexArena.Formats.Vmap.VmapPackage.Extension}";
+            if (!lightingReady)
+            {
+                message += ". Bake with vx light before playing.";
+                VortexArena.Common.Diagnostics.Log.Warn(message);
+            }
+            _editorHudShell?.ShowStatusToast(message,
+                lightingReady ? Editor.Hud.EditorTone.Good : Editor.Hud.EditorTone.Warn,
+                lightingReady ? 3.0 : 7.0,
+                lightingReady ? EditorIconId.ActionSave : EditorIconId.StatusWarning);
         }
         catch (Exception ex)
         {
@@ -13792,9 +15536,14 @@ public sealed partial class NetGame : Node3D
             return false;
         if (!_editor.CommitOp(op))
             return false;
-        if (!_editor.LastOpDeferred)
+        // A decoration edit (picking a theme, moving a dial) leaves the map itself alone. Rebuilding every map mesh
+        // for it stalled the editor on each click; the Decorate workspace re-solves from the new decoration version.
+        if (!_editor.LastOpDeferred && _editor.Session is not { LastTransitionWasDecorOnly: true })
         {
-            _editor.BumpGeometryVersion();
+            // Decoration is drawn by its own renderer. Counting such an edit as new geometry would read
+            // the whole map again for every plant that moves.
+            if (op is not VortexArena.Formats.Vmap.IVmapDecorOp || _editor.Session is { LastTransitionTouchedBrushes: true })
+                _editor.BumpGeometryVersion();
             RefreshEditorWorld();
         }
         return true;
@@ -13870,6 +15619,14 @@ public sealed partial class NetGame : Node3D
                     doc.Patches.Add(pt.Clone());
                 foreach (VortexArena.Formats.Vmap.VmapEntity e in clip.Entities)
                     doc.Entities.Add(e.Clone());
+                foreach (VortexArena.Formats.Vmap.VmapMesh m in clip.Meshes)
+                    doc.Meshes.Add(m.Clone());
+                int left = VortexArena.Formats.Vmap.VmapMeshCarry.LeftBehind(
+                    session.Document, clip.Brushes.Select(static b => b.Id).ToArray());
+                if (left > 0)
+                    VortexArena.Common.Diagnostics.Log.Info(
+                        $"editor: {left} {(left == 1 ? "model" : "models")} inside this selection stayed behind. "
+                        + "A model comes along when it touches a selected brush and fits within the selection, so select the brushes around it too.");
 
                 try
                 {
@@ -14064,6 +15821,36 @@ public sealed partial class NetGame : Node3D
     /// Runs under the sim gate: sv_threaded defaults on, so the worker owns the world while this runs on the
     /// main thread.
     /// </summary>
+    private static void AssignMissingBrushEntityModels(VortexArena.Formats.Vmap.VmapDocument doc)
+    {
+        HashSet<string>? taken = null;
+        int nextModelIndex = 1;
+        for (int i = 0; i < doc.Entities.Count; i++)
+        {
+            var e = doc.Entities[i];
+            if (!e.IsBrushEntity)
+                continue;
+            if (e.Fields.TryGetValue("model", out string? existing) && existing.StartsWith('*'))
+                continue;
+            if (taken is null)
+            {
+                taken = new HashSet<string>(StringComparer.Ordinal);
+                for (int j = 0; j < doc.Entities.Count; j++)
+                {
+                    var ej = doc.Entities[j];
+                    if (ej.IsBrushEntity && ej.Fields.TryGetValue("model", out string? held) && held.StartsWith('*'))
+                        taken.Add(held);
+                }
+            }
+            while (taken.Contains($"*{nextModelIndex}"))
+                nextModelIndex++;
+            string name = $"*{nextModelIndex}";
+            taken.Add(name);
+            e.Fields["model"] = name;
+            nextModelIndex++;
+        }
+    }
+
     private void ReconcileEntitiesForPlaytest()
     {
         if (_editor?.Document is not { } doc || _serverWorld is not { } world)
@@ -14203,6 +15990,7 @@ public sealed partial class NetGame : Node3D
     }
 
     private Vmap.EditorShadowTrace? _pendingTrace;
+    private Vmap.EditorShadowTrace.ShadowSnapshot? _pendingTraceSnapshot;
     private int _pendingTraceCount;
     private bool _pendingBounce;
     private int _pendingBounces = 8;
@@ -14438,14 +16226,19 @@ public sealed partial class NetGame : Node3D
     /// the control bar instead of looking around.</summary>
     private bool ReplayPointing => _replayBar is { Visible: true } && BindTable.ShowScores && !VideoCaptureHook.Active;
 
-    private bool UiOwnsCursor => _fullHud?.MapVote.Visible == true
+    private bool UiOwnsCursor => UiOwnsInput
+                                 || (_editorHudShell?.PointerVisible ?? false)
+                                 || ReplayPointing // Tab in a replay: click a player, drag the seek bar
+                                 || CampathEditorPointing; // [T75] the camera-path editor panel (NetGame.CampathEditor.cs)
+
+    /// <summary>Whether an in-world HUD UI also takes the movement keys. The map editor's free pointer is told apart,
+    /// because the Decorate workspace keeps flying under it (<see cref="FliesWithPointer"/>).</summary>
+    private bool UiOwnsInput => _fullHud?.MapVote.Visible == true
+                                 || _scoreboard is { WantsCursor: true }
                                  || MinigameMenuOpen || QuickMenuOpen || _radar is { Clickable: true }
                                  || (_editorOrtho?.IsOpen ?? false) || EditorMenuOpen || EditorDialogOpen
                                  || EditorSettingsOpen
-                                 || (_editorHudShell?.PointerVisible ?? false)
-                                 || (_editorHudShell?.IsAnyOverlayOpen ?? false)
-                                 || ReplayPointing // Tab in a replay: click a player, drag the seek bar
-                                 || CampathEditorPointing; // [T75] the camera-path editor panel (NetGame.CampathEditor.cs)
+                                 || (_editorHudShell?.IsAnyOverlayOpen ?? false);
 
     /// <summary>True while the unified Map Editor Settings dialog is open (backlog S1).</summary>
     private bool EditorSettingsOpen
@@ -14457,14 +16250,15 @@ public sealed partial class NetGame : Node3D
 
     /// <summary>True while an editor browser/properties/gallery dialog is up. Modal for the same reason: it owns the keyboard.</summary>
     private bool EditorDialogOpen
-        => _editorHudShell is { BrowserDialog.IsOpen: true };
+        => _editorHudShell is { IsBrowserDialogOpen: true };
 
     /// <summary>Whether gameplay owns keyboard/mouse input this frame — false whenever a UI owner has it (the DP
     /// key_dest states): the pause/auto-pause, the console, the messagemode chat prompt (key_dest = message:
     /// movement/fire suspended while typing), or a cursor-owning HUD UI (minigame/quickmenu/maximized radar). The
     /// single source of truth for the input-active gate (SampleInput + the fire-feedback edge).</summary>
     private bool GameplayInputActive =>
-        !GetTree().Paused && !ConsoleState.IsOpen && !VortexArena.Game.Hud.ChatPrompt.IsOpen && !UiOwnsCursor
+        !GetTree().Paused && !ConsoleState.IsOpen && !VortexArena.Game.Hud.ChatPrompt.IsOpen
+        && !UiOwnsInput && (_editorHudShell is not { PointerVisible: true } || FliesWithPointer)
         && _scoreboard is not { UiInputActive: true };
 
     /// <summary>
@@ -14528,6 +16322,7 @@ public sealed partial class NetGame : Node3D
     private float _lastSmoothedTeleportTime = -1f;
 
     private WarpFrame _viewFrame;
+    private bool _levelPortalRoll;
 
     private void ApplyWarpFrame()
     {
@@ -14537,6 +16332,8 @@ public sealed partial class NetGame : Node3D
         _viewAngles = current.ConvertFrom(_viewFrame, _viewAngles);
         _viewAngles.X = Mathf.Clamp(_viewAngles.X, _pitchMinCv, _pitchMaxCv);
         _viewFrame = current;
+        _levelPortalRoll = _viewAngles.Z != 0f && _client.MapPortals.Manager.Zones.Any(z => z.IsGunPortal
+            && z.Linked && NVec3.DistanceSquared(z.InOrigin, _client.PredictedOrigin) < 128f * 128f);
         _client.ResetSmoothing();
         _faithfulSmoothing.CrossWarp();
         if (_viewModel is not null && GodotObject.IsInstanceValid(_viewModel))
@@ -15064,6 +16861,13 @@ public sealed partial class NetGame : Node3D
             if (_tapLatch.Sample(BindTable.MoveButton.Crouch)) buttons |= InputButtons.Crouch;
             if (_tapLatch.Sample(BindTable.MoveButton.Zoom)) buttons |= InputButtons.Zoom;
             if (_tapLatch.Sample(BindTable.MoveButton.Use)) buttons |= InputButtons.Use;
+            if (IsEditorFreeFly && _shiftFly.Sample(Input.IsKeyPressed(Key.Shift), Input.IsKeyPressed(Key.Ctrl),
+                    Input.IsMouseButtonPressed(MouseButton.Left), Input.MouseMode == Input.MouseModeEnum.Visible,
+                    Time.GetTicksMsec() / 1000.0)) // capture-audit: map editor free-fly shift-tap detector; editor-only
+            {
+                up = Math.Max(up, 0f);
+                buttons &= ~InputButtons.Crouch;
+            }
             // PHYS_INPUT_BUTTON_HOOK (+hook): the offhand-fire button — grapple hook / offhand blaster / nade.
             if (_tapLatch.Sample(BindTable.MoveButton.Hook)) buttons |= InputButtons.Hook;
             if (_tapLatch.Sample(BindTable.MoveButton.Drag)) buttons |= InputButtons.Drag;
@@ -15217,11 +17021,12 @@ public sealed partial class NetGame : Node3D
         {
             _view.Spectating = false;
             _view.CameraMode = Client.FirstPersonView.ChaseMode.None;
+            var (eye, angles) = ObserverCamera.View();
             var ost = new Client.FirstPersonView.ViewState
             {
-                OriginQuake = ObserverCamera.OriginQuake - new NVec3(0f, 0f, PinEyeOfs),
+                OriginQuake = eye - new NVec3(0f, 0f, PinEyeOfs),
                 VelocityQuake = NVec3.Zero,
-                ViewAnglesQuake = ObserverCamera.AnglesQuake,
+                ViewAnglesQuake = angles,
                 IsDead = false,
                 EyeHeightZ = PinEyeOfs,   // exactly what was subtracted above, so the camera lands on the point
             };
@@ -15325,6 +17130,11 @@ public sealed partial class NetGame : Node3D
         // bhop-timing jitter; the proper fix (a gravity-correct partial-tic sub-step, like DP) supersedes it.
         if (CvarOr(Api.Cvars, "cl_movement_subtic_extrapolate", 1f) != 0f)
             predicted += viewVelocity * _inputAccum;
+
+        // The camera follows the body of the dead player, which tumbles and slides in the server's steps.
+        if (!localDead) _deadView = null;
+        else predicted = (_deadView = _deadView is { } was && NVec3.DistanceSquared(was, predicted) < 250f * 250f
+            ? NVec3.Lerp(was, predicted, 1f - MathF.Exp(-dt / 0.07f)) : predicted).Value;
 
         // cl_movement_smoothing_faithful (default 1): route the view smoothing through the FAITHFUL Base algorithm
         // (CSQCPlayer_ApplySmoothing — bound()-based stairsmoothz glide + viewheightavg eye-height blend, error
@@ -15572,7 +17382,10 @@ public sealed partial class NetGame : Node3D
             return null;
         if (netId == _client.LocalNetId)
             return _client.PredictedOrigin;
-        if (_client.SampleRemote(netId, _client.LatestServerTime, out NVec3 origin, out _))
+        float sampleTime = _client.TryGetRemoteState(netId, out NetEntityState s)
+            && s.Kind is NetEntityKind.Player or NetEntityKind.Body
+            ? _client.PlayerRenderTime : _client.LatestServerTime;
+        if (_client.SampleRemote(netId, sampleTime, out NVec3 origin, out _))
             return origin;
         return null;
     }
@@ -15622,7 +17435,81 @@ public sealed partial class NetGame : Node3D
         string trimmed = line.Trim();
         if (!trimmed.Contains(' ') && _minigame is not null && trimmed.IndexOf('_') > 0)
             return;
-        _fullHud?.GetPanel<VortexArena.Game.Hud.ChatPanel>()?.AddLine(line);
+
+        int teamMask = _sharedCvars is not null
+            ? Mathf.RoundToInt(CvarOr(_sharedCvars, "con_chatsound_team_mask", VortexArena.Engine.Console.ChatFormatting.DefaultTeamMaskChar))
+            : VortexArena.Engine.Console.ChatFormatting.DefaultTeamMaskChar;
+        var parsed = VortexArena.Engine.Console.ChatFormatting.ParseMessage(line, teamMask);
+        if (string.IsNullOrWhiteSpace(parsed.Text))
+            return;
+
+        _fullHud?.GetPanel<VortexArena.Game.Hud.ChatPanel>()?.AddLine(parsed.Text);
+
+        if (parsed.PlaySound && VortexArena.Game.Hud.ChatPanel.ChatSoundEnabled && !_dedicatedSlim)
+            PlayChatSound(parsed.IsTeamChat);
+    }
+
+    private void PlayChatSound(bool teamChat)
+    {
+        string cvar = teamChat ? "con_chatsound_team_file" : "con_chatsound_file";
+        string fallback = teamChat ? "misc/talk2.wav" : "misc/talk.wav";
+        string sample = _sharedCvars?.GetString(cvar) ?? "";
+        if (string.IsNullOrWhiteSpace(sample)) sample = fallback;
+        // Strip optional leading "sound/" and extension for AssetLoader.LoadSound / DpNative.
+        string bare = sample.Trim();
+        if (bare.StartsWith("sound/", StringComparison.OrdinalIgnoreCase))
+            bare = bare["sound/".Length..];
+        if (bare.EndsWith(".wav", StringComparison.OrdinalIgnoreCase) || bare.EndsWith(".ogg", StringComparison.OrdinalIgnoreCase))
+            bare = bare[..^4];
+
+        if (VortexArena.Game.Audio.DpNative.Active
+            && _assets is not null
+            && VortexArena.Game.Audio.DpNative.Local(_assets.LoadSound, bare, 0, 0.7f, 1f) >= 0)
+            return;
+
+        AudioStream? stream = teamChat ? _chatSoundTeam : _chatSoundPublic;
+        string prevFile = teamChat ? _chatSoundTeamFile : _chatSoundPublicFile;
+        if (stream is null || !string.Equals(prevFile, bare, StringComparison.Ordinal))
+        {
+            stream = _assets?.LoadSound(bare);
+            if (teamChat) { _chatSoundTeam = stream; _chatSoundTeamFile = bare; }
+            else { _chatSoundPublic = stream; _chatSoundPublicFile = bare; }
+        }
+        if (stream is null)
+            return;
+
+        if (_chatSoundPlayer is null || !GodotObject.IsInstanceValid(_chatSoundPlayer))
+        {
+            _chatSoundPlayer = new AudioStreamPlayer { Name = "ChatSound", Bus = "SFX", VolumeDb = Mathf.LinearToDb(0.75f) };
+            AddChild(_chatSoundPlayer);
+        }
+        _chatSoundPlayer.Stream = stream;
+        _chatSoundPlayer.Play();
+    }
+
+    /// <summary>Anchor rectangle right below the active HUD ChatPanel for Shell's <see cref="ChatPrompt"/>.</summary>
+    public Rect2 GetChatPromptAnchor(Vector2 viewport) =>
+        _fullHud?.Chat is { } chat
+            ? chat.GetPromptAnchorRect(viewport)
+            : VortexArena.Game.Hud.ChatPanel.ComputeFallbackPromptRect(viewport);
+
+    /// <summary>Live player display names for <see cref="ChatPrompt"/> Tab completion.</summary>
+    public System.Collections.Generic.IReadOnlyList<string> GetChatPlayerNames()
+    {
+        var names = new System.Collections.Generic.List<string>();
+        if (_client?.LatestScoreboard?.Rows is { Count: > 0 } rows)
+        {
+            for (int i = 0; i < rows.Count; i++)
+                if (!string.IsNullOrWhiteSpace(rows[i].Name))
+                    names.Add(rows[i].Name);
+        }
+        else if (_serverWorld?.Clients.Players is { Count: > 0 } players)
+        {
+            for (int i = 0; i < players.Count; i++)
+                if (!string.IsNullOrWhiteSpace(players[i].NetName))
+                    names.Add(players[i].NetName);
+        }
+        return names;
     }
 
     // =====================================================================================
@@ -15658,6 +17545,10 @@ public sealed partial class NetGame : Node3D
     /// </summary>
     private PlayerModel? StreamSkeletalInto(Entity e, string model, int skin, string shellName, bool forced)
     {
+        if (_render is not null && GodotObject.IsInstanceValid(_render)
+            && _render.TryRentPooledPlayerModel(model, skin, shellName) is { } pooled)
+            return pooled;
+
         var pm = new PlayerModel { Name = shellName };
         pm.ShowPlaceholder();
         if (_streamer is null || _assets is not { } assets)
@@ -15667,6 +17558,7 @@ public sealed partial class NetGame : Node3D
             if (parts is null) { pm.QueueFree(); return null; }
             pm.Setup(parts.Iqm, parts.Root, parts.Groups, parts.Info);
             if (!pm.Active) { pm.QueueFree(); return null; }
+            pm.PoolKey = PlayerModel.MakePoolKey(model, skin);
             return pm;
         }
 
@@ -15677,20 +17569,19 @@ public sealed partial class NetGame : Node3D
             () => new SkeletalParseBox(assets.ParseSkeletalModel(model, skin)),
             box =>
             {
-                if (box?.Parse is null)
+                // A missing parse takes the usual fallback. A live mesh already has materials.
+                if (box?.Parse is null || assets.HasSkeletalMesh(box.Parse))
                 {
-                    DeliverPlayerModel(pm, e, model, skin, null, forced);   // miss → fall-back attach, as before
+                    DeliverPlayerModel(pm, e, model, skin, box?.Parse, forced);
                     return;
                 }
-                // (§12.3-1) Stage the texture pipeline BEFORE the delivery: one streamer job per material
-                // (worker pre-decodes its images, main thread only uploads), then the now-cheap assembly.
-                // The old single delivery paid ~395 ms of synchronous decode+upload in one frame.
+                // Only a new mesh needs the per-texture decode and upload stages.
                 EnqueueStagedSkeletalBuild(assets, box.Parse,
                     VortexArena.Game.Client.BackgroundAssetStreamer.Priority.High, $"player model {model}",
                     () => DeliverPlayerModel(pm, e, model, skin, box.Parse, forced));
             },
             VortexArena.Game.Client.BackgroundAssetStreamer.Priority.High,
-            label: $"player model {model} (parse)");
+            label: $"player model {model} skin {skin}");
         return pm;
     }
 
@@ -15841,6 +17732,7 @@ public sealed partial class NetGame : Node3D
             _render.RebuildEntityModel(e);
             return;
         }
+        pm.PoolKey = PlayerModel.MakePoolKey(model, skin);
 
         // Tint immediately (team colormap / forcecolors) — the per-frame appearance pass keeps it fresh, but
         // seeding now avoids one untinted frame, mirroring TryAttachModel's eager seed.
@@ -16012,6 +17904,7 @@ public sealed partial class NetGame : Node3D
 
         try
         {
+            using var phase = LoadTimeline.Phase("vmap.read");
             return VortexArena.Formats.Vmap.VmapMapSource.Read(resolved, vfs);
         }
         catch (Exception ex) when (ex is VortexArena.Formats.AssetParseException or System.IO.IOException
@@ -16021,6 +17914,80 @@ public sealed partial class NetGame : Node3D
             resolved = default;
             return null;
         }
+    }
+
+    /// <summary>
+    /// Bring the compiled models back into a map saved before the converter kept them. Call it after hashing the
+    /// document: baked light and decoration were stored under the file's own hash and still fit.
+    /// </summary>
+    private void RestoreVmapMeshes(VortexArena.Formats.Vmap.VmapDocument doc)
+    {
+        if (_dedicatedSlim || !VortexArena.Formats.Vmap.BspToVmap.NeedsMeshes(doc) || (_assets?.Vfs ?? _vfs) is not { } vfs)
+            return;
+        if (SourceBsp(doc, vfs) is not { } name)
+            return;
+        try
+        {
+            using var phase = LoadTimeline.Phase("map.restore-models");
+            byte[] bytes = vfs.ReadBytes(name);
+            if (VortexArena.Formats.Vmap.BspToVmap.RestoreMeshes(doc, VortexArena.Formats.Bsp.BspReader.Read(bytes),
+                    VortexArena.Formats.Vmap.VmapPackage.HashBytes(bytes)))
+                VortexArena.Common.Diagnostics.Log.Info(
+                    $"[NetGame] '{_map}' was saved without its models; took {doc.Meshes.Count} from {name}. "
+                    + "Saving it once in the editor keeps them.");
+        }
+        catch (Exception ex) when (ex is VortexArena.Formats.AssetParseException or System.IO.IOException)
+        {
+            VortexArena.Common.Diagnostics.Log.Warn($"[NetGame] could not read the models of {name}: {ex.Message}");
+        }
+    }
+
+    // The command-line tools used to write down where on their own disk the file was, so its name is tried too.
+    private string? SourceBsp(VortexArena.Formats.Vmap.VmapDocument doc, VirtualFileSystem vfs)
+    {
+        string from = doc.Manifest.SourcePath.Replace('\\', '/');
+        string name = from.Length == 0 ? $"maps/{_map}.bsp" : from;
+        if (vfs.Exists(name))
+            return name;
+        name = $"maps/{from[(from.LastIndexOf('/') + 1)..]}";
+        return vfs.Exists(name) ? name : null;
+    }
+
+    private Task<VortexArena.Formats.Bsp.BspPvs?>? _sourceVisibility;
+
+    /// <summary>What can be seen from where, for a <c>.vmap</c> whose walls still stand where the compiled map it was
+    /// imported from had them. Null when they do not, or when that map is not here: then everything counts as visible.</summary>
+    private VortexArena.Formats.Bsp.BspPvs? SourceVisibility => _sourceVisibility?.Result;
+
+    /// <summary>
+    /// Start reading it beside the rest of the load. The editor does without: there the walls can move at any time.
+    /// </summary>
+    private void ReadSourceVisibility(VortexArena.Formats.Vmap.VmapDocument doc)
+    {
+        _sourceVisibility = null;
+        if (IsEditorGametype || !doc.Manifest.SourceKind.Equals("bsp", StringComparison.OrdinalIgnoreCase)
+            || (_assets?.Vfs ?? _vfs) is not { } vfs || SourceBsp(doc, vfs) is not { } name)
+            return;
+        // Asked for here, since the shaders are not read from two threads at once.
+        var clear = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string material in System.Linq.Enumerable.ToHashSet(System.Linq.Enumerable.SelectMany(doc.Brushes,
+                     b => System.Linq.Enumerable.Select(b.Faces, f => f.Material)), StringComparer.OrdinalIgnoreCase))
+            if (_assets?.Assets.GetSurfaceInfo(material) is not { Translucent: false, NoDraw: false, Liquid: false })
+                clear.Add(material);
+        _sourceVisibility = Task.Run(() =>
+        {
+            try
+            {
+                var bsp = VortexArena.Formats.Bsp.BspReader.Read(vfs.ReadBytes(name));
+                var pvs = new VortexArena.Formats.Bsp.BspPvs(bsp);
+                return pvs.HasVis && VortexArena.Formats.Vmap.VmapCompiledVisibility.StillHolds(doc, bsp, clear.Contains) ? pvs : null;
+            }
+            catch (Exception ex) when (ex is VortexArena.Formats.AssetParseException or System.IO.IOException)
+            {
+                VortexArena.Common.Diagnostics.Log.Warn($"[NetGame] could not read the visibility of {name}: {ex.Message}");
+                return null;
+            }
+        });
     }
 
     private void AttachRemoteBrushCollision(VortexArena.Engine.Simulation.EngineServices es, BspCollisionBuilder.Result built)
@@ -16086,25 +18053,20 @@ public sealed partial class NetGame : Node3D
         // (DP mod_q3bsp_lightgrid_texture, its default). Must run BEFORE the model renderers mark instances
         // grid-lit, since ModelLighting.HasGrid is what that decision reads. A map with no lump 15 leaves the
         // binding off and models fall back to the per-entity CPU sample exactly as before.
-        _loadPrewarmer?.WaitLightGrid();
-        Client.ModelLighting.ApplyMap(_bsp?.LightGrid, _loadPrewarmer?.PreloadedLightGrid);
+        BindModelGrid();
         // (F4) load this map authored world lights (.rtlights, else the map light entities).
         if (_render is not null && GodotObject.IsInstanceValid(_render) && _render.WorldLights is not null)
         {
             _render.WorldLights.Assets = _assets;
-            _render.WorldLights.LoadForMap(_map, _bsp);
+            _render.WorldLights.LoadForMap(_map, LightingBsp);
             // (N7) hand the console commands the live renderer + map context.
             Client.RtLightsCommands.Renderer = _render.WorldLights;
             Client.RtLightsCommands.MapName = _map;
-            Client.RtLightsCommands.Bsp = _bsp;
+            Client.RtLightsCommands.Bsp = LightingBsp;
         }
 
         // (C10) the texture-encoder benchmark needs a mounted VFS to pull real textures through.
         Client.TextureCompressBench.Assets = _assets?.Assets;
-
-        // (F5) mode 1 throws the blob along the map baked light direction; hand the same grid over.
-        if (_render is not null && GodotObject.IsInstanceValid(_render) && _render.FakeShadows is not null)
-            _render.FakeShadows.Grid = _bsp?.LightGrid;
 
         // (F9) The map has now been built with the current gl_picmip / gl_texturecompression /
         // r_subdivisions_tolerance / r_shadow_world_casts, so that IS what is running - record it and the
@@ -16124,12 +18086,13 @@ public sealed partial class NetGame : Node3D
         AddChild(new DirectionalLight3D { Name = "Sun", RotationDegrees = new GVec3(-50f, -30f, 0f), ShadowEnabled = sunShadow });
 
         // The map's real Xonotic skybox (DP R_LoadSkyBox semantics), falling back to the procedural sky when
-        // the map declares none. Uses the off-thread decoded/muxed 6 faces when LoadPrewarmer prepared them.
+        // the map declares none. Uses the off-thread decoded/muxed 6 faces when LoadPrewarmer prepared them, which
+        // is only ever done for the .bsp this map was opened from.
         _loadPrewarmer?.WaitSkybox();
-        Sky sky = (_loadPrewarmer?.PreloadedSkybox is { } preparedSky
+        Sky sky = (ReferenceEquals(LightingBsp, _bsp) && _loadPrewarmer?.PreloadedSkybox is { } preparedSky
                       ? VortexArena.Game.Loaders.SkyboxLoader.BuildFromPrepared(preparedSky)
                       : null)
-                  ?? VortexArena.Game.Loaders.SkyboxLoader.TryBuild(_bsp, _assets?.Assets)
+                  ?? VortexArena.Game.Loaders.SkyboxLoader.TryBuild(LightingBsp, _assets?.Assets)
                   ?? VortexArena.Game.Loaders.SkyboxLoader.TryBuild(_vmapDoc, _assets?.Assets)
                   ?? new Sky
                   {
@@ -16169,8 +18132,8 @@ public sealed partial class NetGame : Node3D
 
         // Map-declared colour tint baseline (worldspawn "_map_tint"/"_scene_tint"); identity if unset. Live cvars
         // and the C# API can override it at runtime (VortexArena.Game.WorldTint).
-        if (_bsp is not null)
-            VortexArena.Game.WorldTint.ApplyWorldspawn(_bsp);
+        if (LightingBsp is not null)
+            VortexArena.Game.WorldTint.ApplyWorldspawn(LightingBsp);
         else
             VortexArena.Game.WorldTint.ApplyWorldspawn(_vmapDoc);
 
@@ -16180,6 +18143,7 @@ public sealed partial class NetGame : Node3D
 
         _worldEnv = env; // kept so a pure client can swap in the real map's sky/fog/tint once its BSP loads (ApplyMapSky)
         AddChild(new WorldEnvironment { Name = "WorldEnvironment", Environment = env });
+        AttachAtmosphere();
     }
 
     /// <summary>
@@ -16196,10 +18160,10 @@ public sealed partial class NetGame : Node3D
         float farBase = _sharedCvars is { } c && c.Has("r_farclip_base") ? c.GetFloat("r_farclip_base") : VortexArena.Common.Math.RenderFarClip.DefaultBase;
         float farWorld = _sharedCvars is { } c2 && c2.Has("r_farclip_world") ? c2.GetFloat("r_farclip_world") : VortexArena.Common.Math.RenderFarClip.DefaultWorld;
         NVec3? worldMins = null, worldMaxs = null;
-        if (_bsp is not null && _bsp.Models.Length > 0)
+        if (LightingBsp is not null && LightingBsp.Models.Length > 0)
         {
-            worldMins = _bsp.Models[0].Mins;
-            worldMaxs = _bsp.Models[0].Maxs;
+            worldMins = LightingBsp.Models[0].Mins;
+            worldMaxs = LightingBsp.Models[0].Maxs;
         }
         else if (_vmapDoc is not null
             && VortexArena.Formats.Vmap.VmapMapSource.TryComputeBounds(_vmapDoc, out NVec3 vMin, out NVec3 vMax))
@@ -16219,11 +18183,11 @@ public sealed partial class NetGame : Node3D
     /// </summary>
     private void ApplyMapSky(VortexArena.Common.Menu.MapInfo? info)
     {
-        if (_worldEnv is null || (_bsp is null && _vmapDoc is null))
+        if (_worldEnv is null || (LightingBsp is null && _vmapDoc is null))
             return;
         ApplyFarClip(); // the world radius is known only now on a pure client (#79)
-        Sky? sky = _bsp is not null
-            ? VortexArena.Game.Loaders.SkyboxLoader.TryBuild(_bsp, _assets?.Assets)
+        Sky? sky = LightingBsp is not null
+            ? VortexArena.Game.Loaders.SkyboxLoader.TryBuild(LightingBsp, _assets?.Assets)
             : VortexArena.Game.Loaders.SkyboxLoader.TryBuild(_vmapDoc, _assets?.Assets);
         if (sky is not null)
             _worldEnv.Sky = sky;
@@ -16231,14 +18195,16 @@ public sealed partial class NetGame : Node3D
         // here (and a later r_sky 1 would restore the boot-time procedural sky instead of the map one).
         Client.SceneLightingSettings.NoteSkyChanged(_worldEnv.Sky);
         Client.SceneLightingSettings.NoteMapSettingsChanged(ResolveClientMapSettings(info, _gametype));
-        if (_bsp is not null)
+        _atmosphere?.ReleaseFog();
+        ReadMapAtmosphere();
+        if (LightingBsp is not null)
         {
-            VortexArena.Game.MapLoader.ApplyMountedMapFog(_worldEnv, _bsp, info?.Fog);
+            VortexArena.Game.MapLoader.ApplyMountedMapFog(_worldEnv, LightingBsp, info?.Fog);
             Client.SceneLightingSettings.NoteMapFogChanged();
-            VortexArena.Game.WorldTint.ApplyWorldspawn(_bsp);
+            VortexArena.Game.WorldTint.ApplyWorldspawn(LightingBsp);
             // F1-B: a pure --connect client only learns the map here, so this is where its lightgrid binds. The
             // listen-server path binds in AddLight; both funnel through ModelLighting so there is one owner.
-            Client.ModelLighting.ApplyMap(_bsp.LightGrid);
+            BindModelGrid();
         }
         else if (_vmapDoc is not null)
         {
@@ -16278,6 +18244,7 @@ public sealed partial class NetGame : Node3D
         _lastServerFog = client.ServerFog;
         if (!MapFogSettings.TryParse(client.ServerFog, out var fog))
             return;
+        _atmosphere?.ReleaseFog();
         VortexArena.Game.MapLoader.ApplyMapFog(_worldEnv, fog);
         Client.SceneLightingSettings.NoteMapFogChanged();
     }
@@ -16347,7 +18314,7 @@ public sealed partial class NetGame : Node3D
 
     private string? ReadMountedMapText(string path)
     {
-        try { return _vfs?.Exists(path) == true ? _vfs.ReadText(path) : null; }
+        try { return _vfs?.ReadBaseText(path); }
         catch (VortexArena.Formats.AssetParseException) { return null; }
     }
 
@@ -16394,6 +18361,16 @@ public sealed partial class NetGame : Node3D
                 LoadClientVmapFromServer(vmapDoc, resolvedVmap, gametype);
                 return;
             }
+            if (string.Equals(gametype, "editor", StringComparison.OrdinalIgnoreCase))
+            {
+                // Host may be editing a saved or unsaved .vmap not installed on the guest: enter editor mode
+                // anyway so EnsureEditorNodes() runs and receives the host's document snapshot.
+                _clientMapLoaded = true;
+                _map = mapName;
+                _gametype = gametype;
+                GD.Print($"[NetGame] client: map '{mapName}' not installed locally — waiting for host editor snapshot.");
+                return;
+            }
             GD.PrintErr($"[NetGame] client: server map '{mapName}' not found in the VFS — staying on the flat " +
                         "prediction floor (world will not render).");
             return;
@@ -16401,6 +18378,7 @@ public sealed partial class NetGame : Node3D
         bspPath ??= $"maps/{mapName}.bsp";
         _clientMapLoaded = true;
         _map = mapName;
+        _assets?.Assets.BeginLevel(_map);   // trimmed by the next load: this one runs in live play
         if (!string.IsNullOrWhiteSpace(gametype))
             _gametype = gametype;
         _bsp = bsp;
@@ -16468,65 +18446,82 @@ public sealed partial class NetGame : Node3D
                 GD.Print($"[NetGame] map music: '{resolvedTrack}' (from mapinfo, client map load)");
             }
         }
-        // The movement predictor uses the mounted pairs only when the server confirms their geometry.
-        if (_mapRoot is not null && _camera is not null && _portalRenderer is null)
-        {
-            var context = GameMapView.GametypeContext(bsp, _gametype);
-            var bakedCameras = BspWarpzoneViews.StaticCameras(bsp, GameMapView.GametypeContext(bsp, _gametype, embedded: true));
-            if (Api.Services is VortexArena.Engine.Simulation.EngineServices clientServices
-                && bsp.Entities.Any(entity => entity.TryGetValue("classname", out string? classname)
-                    && classname == "trigger_warpzone"))
-            {
-                BspSurfaceBuilder.BuildAndAttach(bsp, clientServices.ModelsImpl);
-                _view.MapWarpzones = BspWarpzoneViews.StaticZones(bsp, context, clientServices.Surfaces);
-                _render.MapWarpzones = _view.MapWarpzones;
-                if (_movementStep is not null && _client is not null
-                    && BspWarpzoneViews.EnablePrediction(bsp, _view.MapWarpzones, _client.ServerWarpzonePredictionKey))
-                {
-                    _movementStep.MapWarpzones = _view.MapWarpzones;
-                    GD.Print($"[NetGame] verified warpzone prediction for '{_map}'.");
-                }
-            }
-
-            WarpzoneCamera.Pose? MonitorPose(int model)
-            {
-                return _client?.WarpzoneCameraPoses.TryGetValue(model, out var pose) == true
-                    ? pose : bakedCameras.GetValueOrDefault(model);
-            }
-
-            _portalRenderer = new VortexArena.Game.Client.PortalRenderer { Name = "PortalRenderer" };
-            AddChild(_portalRenderer);
-            // Publish this frame's exit views before world and entity visibility run.
-            MoveChild(_portalRenderer, 0);
-            // Control packets can straddle the map load. Adopt a complete set now
-            // or on delivery, before reconciliation reads it. Subsequent pose and
-            // link changes mutate the same zone objects without rebuilding viewports.
-            void AdoptPortals()
-            {
-                if (_client is null || !_client.MapPortals.Received) return;
-                var manager = _client.MapPortals.Manager;
-                foreach (var zone in manager.Zones)
-                    if (!BspWarpzoneViews.TryInlineModel(zone.Trigger!.Model, out int model)
-                        || model >= bsp.Models.Length || _droppedSubmodels?.Contains(model) == true)
-                        return;
-                _render.MapWarpzones = _view.MapWarpzones = manager;
-                if (_movementStep is not null) _movementStep.MapWarpzones = manager;
-                GD.Print($"[NetGame] adopted {manager.Zones.Count} authoritative map portals for '{_map}'.");
-            }
-
-            if (_client is not null)
-            {
-                AdoptPortals();
-                _client.MapPortals.MembershipChanged += () =>
-                {
-                    AdoptPortals();
-                    _portalRenderer.Rebind(_mapRoot, _camera, _view.MapWarpzones, MonitorPose);
-                };
-            }
-            _portalRenderer.Setup(_mapRoot, _camera, _view.MapWarpzones, MonitorPose);
-        }
+        var warpzoneMap = WarpzoneMap.From(bsp);
+        if (warpzoneMap.HasWarpzones && Api.Services is VortexArena.Engine.Simulation.EngineServices surfaceServices)
+            BspSurfaceBuilder.BuildAndAttach(bsp, surfaceServices.ModelsImpl);
+        AttachClientPortals(warpzoneMap, GameMapView.GametypeContext(bsp, _gametype),
+            GameMapView.GametypeContext(bsp, _gametype, embedded: true));
 
         GD.Print($"[NetGame] client loaded map '{_map}' ({_gametype}) for render + prediction collision.");
+    }
+
+    /// <summary>
+    /// A remote client's warpzones: where they lead, what is seen through them, and walking through them without
+    /// waiting for the server. The inline models and their surfaces must be registered first.
+    /// </summary>
+    private void AttachClientPortals(WarpzoneMap map, MapEntityFilter.GametypeContext context,
+        MapEntityFilter.GametypeContext embedded)
+    {
+        // The movement predictor uses the mounted pairs only when the server confirms their geometry.
+        if (_mapRoot is null || _camera is null || _portalRenderer is not null)
+            return;
+
+        var bakedCameras = BspWarpzoneViews.StaticCameras(map, embedded);
+        if (Api.Services is VortexArena.Engine.Simulation.EngineServices clientServices && map.HasWarpzones)
+        {
+            _view.MapWarpzones = BspWarpzoneViews.StaticZones(map, context, clientServices.Surfaces);
+            _render.MapWarpzones = _view.MapWarpzones;
+            if (_movementStep is not null && _client is not null
+                && BspWarpzoneViews.EnablePrediction(map.Entities, _view.MapWarpzones, _client.ServerWarpzonePredictionKey))
+            {
+                _movementStep.MapWarpzones = _view.MapWarpzones;
+                GD.Print($"[NetGame] verified warpzone prediction for '{_map}'.");
+            }
+        }
+
+        WarpzoneCamera.Pose? MonitorPose(int model)
+        {
+            return _client?.WarpzoneCameraPoses.TryGetValue(model, out var pose) == true
+                ? pose : bakedCameras.GetValueOrDefault(model);
+        }
+        _monitorPose = MonitorPose;
+
+        _portalRenderer = new VortexArena.Game.Client.PortalRenderer { Name = "PortalRenderer" };
+        AddChild(_portalRenderer);
+        // Publish this frame's exit views before world and entity visibility run.
+        MoveChild(_portalRenderer, 0);
+        // Control packets can straddle the map load. Adopt a complete set now
+        // or on delivery, before reconciliation reads it. Subsequent pose and
+        // link changes mutate the same zone objects without rebuilding viewports.
+        void AdoptPortals()
+        {
+            if (_client is null || !_client.MapPortals.Received) return;
+            var manager = _client.MapPortals.Manager;
+            foreach (var zone in manager.Zones)
+                if (!zone.IsGunPortal && (!BspWarpzoneViews.TryInlineModel(zone.Trigger!.Model, out int model)
+                    || !map.Bounds.ContainsKey(model) || _droppedSubmodels?.Contains(model) == true))
+                    return;
+            _render.MapWarpzones = _view.MapWarpzones = manager;
+            if (_movementStep is not null) _movementStep.MapWarpzones = manager;
+            GD.Print($"[NetGame] adopted {manager.Zones.Count} authoritative map portals for '{_map}'.");
+        }
+
+        if (_client is not null)
+        {
+            AdoptPortals();
+            _client.MapPortals.MembershipChanged += () =>
+            {
+                AdoptPortals();
+                if (!_client.MapPortals.MapBindingsChanged)
+                    return;
+                // While the editor is open its own world is the one on screen.
+                Node3D? shown = GodotObject.IsInstanceValid(_editorMapRoot) ? _editorMapRoot : _mapRoot;
+                if (shown is not null)
+                    _portalRenderer.Rebind(shown, _camera, _view.MapWarpzones, _monitorPose);
+            };
+        }
+        _portalRenderer.Setup(_mapRoot, _camera, _view.MapWarpzones, _monitorPose);
+        WarmRemotePortalGunIfExpected(map.Entities.Select(e => e.TryGetValue("classname", out string? c) ? c : string.Empty));
     }
 
     /// <summary>
@@ -16542,20 +18537,28 @@ public sealed partial class NetGame : Node3D
     {
         _clientMapLoaded = true;
         _map = string.IsNullOrEmpty(resolvedVmap.Stem) ? _map : resolvedVmap.Stem;
+        _assets?.Assets.BeginLevel(_map);   // trimmed by the next load: this one runs in live play
         if (!string.IsNullOrWhiteSpace(gametype))
             _gametype = gametype;
 
         _vmapDoc = doc;
         _resolvedVmap = resolvedVmap;
         _vmapDocHash = VortexArena.Formats.Vmap.VmapBuildCache.ComputeDocumentHash(doc);
+        RestoreVmapMeshes(doc);
+        ReadSourceVisibility(doc);
+        if (!PrepareCompilerWorld()) return;
         _droppedSubmodels = GameMapView.ComputeDroppedSubmodels(doc, _gametype);
 
         // (1) Prediction/gameplay collision from VmapCollisionBuilder.
-        BspCollisionBuilder.Result built = VmapCollisionBuilder.Build(doc, _droppedSubmodels);
+        var written = new TaskCompletionSource();
+        ReadStoredAhead(doc, _vmapDocHash, written.Task);
+        BspCollisionBuilder.Result built;
+        try { built = VmapCollisionBuilder.Build(doc, _droppedSubmodels); }
+        finally { written.SetResult(); }
         if (Api.Services is VortexArena.Engine.Simulation.EngineServices es)
         {
             es.SetCollisionWorld(built.World);
-            es.Pvs = null;
+            es.Pvs = SourceVisibility;
             BspCollisionBuilder.RegisterSubmodels(built.Submodels, es.ModelsImpl);
             AttachRemoteBrushCollision(es, built);
         }
@@ -16567,6 +18570,8 @@ public sealed partial class NetGame : Node3D
         string mapInfoPath = $"maps/{_map}.mapinfo";
         var mapInfo = new MapInfoBackend(path => path == mapInfoPath ? ReadMountedMapText(path) : null, _ => false);
         ApplyMapSky(mapInfo.Parse(_map));
+
+        BindRuntimeLighting();
 
         // (4) HUD / ambience feeds.
         if (_radar is not null)
@@ -16596,14 +18601,8 @@ public sealed partial class NetGame : Node3D
                 GD.Print($"[NetGame] map music: '{resolvedTrack}' (from mapinfo/worldspawn, client .vmap load)");
             }
         }
-        if (_mapRoot is not null && _camera is not null && _portalRenderer is null)
-        {
-            _portalRenderer = new VortexArena.Game.Client.PortalRenderer { Name = "PortalRenderer" };
-            AddChild(_portalRenderer);
-            // Publish this frame's exit views before world and entity visibility run.
-            MoveChild(_portalRenderer, 0);
-            _portalRenderer.Setup(_mapRoot, _camera);
-        }
+        MapEntityFilter.GametypeContext vmapContext = GameMapView.GametypeContext(doc, _gametype);
+        AttachClientPortals(WarpzoneMap.From(doc, built.Submodels), vmapContext, vmapContext);
 
         GD.Print($"[NetGame] client loaded .vmap '{_map}' ({_gametype}) for render + prediction collision.");
     }

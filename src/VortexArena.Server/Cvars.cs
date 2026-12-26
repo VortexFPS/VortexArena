@@ -332,6 +332,18 @@ public static class Cvars
         new("g_respawn_ghosts_time", "4.5"),
         new("g_respawn_ghosts_fadetime", "1.5"),
         new("g_respawn_ghosts_alpha", "1"),
+        new("g_ragdolls", "8", "how many dead players the server moves as ragdolls at once, so that everybody sees them lie in the same place; more than that, or 0, leaves ragdolls to each client"),
+
+        // ---- playermodel lean (the never-merged Base branch mirceakitsune/lean_players, 2011; recovered
+        //      from tip c3fe0de24 — see PlayerLean.cs for the port + fixes). Defaults are the original
+        //      branch's defaultXonotic.cfg values, except g_leanplayer_damage: the original shipped 0.015,
+        //      the port ships 0 = damage lean DISABLED by default (accel lean stays on). ----
+        new("g_leanplayer_acceleration", "0.05", "lean players as they accelerate, by this amount (0 = off)"),
+        new("g_leanplayer_acceleration_fade", "5", "velocity averaging rate (1/s) for acceleration lean; higher values cause a shorter leaning"),
+        new("g_leanplayer_acceleration_max", "10", "acceleration leaning is limited to this amount"),
+        new("g_leanplayer_damage", "0", "lean players that are shot by this amount, based on the force they take (0 = off; the original branch shipped 0.015)"),
+        new("g_leanplayer_damage_fade", "6.3", "damage lean decay rate (1/s; ≈ the original 0.9-per-tick at 60 Hz)"),
+        new("g_leanplayer_damage_max", "0.5", "damage leaning force is limited to this amount"),
 
         // ---- bot management (bot cvars; defaults = SHIPPED xonotic-server.cfg:120-195 values — these matter
         //      when the real cfg tree isn't mounted, so they must not drift from stock) ----
@@ -386,11 +398,8 @@ public static class Cvars
         new("bot_ai_custom_weapon_priority_distances", "300 850"),
 
         // ---- neural bots (planning/neural-bots-2026-08-07.md) ----
-        // Off by default and staying off until the policy beats the classic steer on HELD-OUT maps. A
-        // learned locomotor that only wins where it trained is a lookup table, and the default is the one
-        // place that distinction has to be enforced rather than argued about.
-        new("bot_neural", "0", "drive bot movement with the learned locomotion policy instead of the waypoint steer"),
-        new("bot_neural_weights", "data/neural/policy.vxpw", "path to the policy weight file"),
+        new("bot_neural", "1", "bot brain: 1 = neural movement, 0 = classic waypoint steering (switches live)"),
+        new("bot_neural_weights", "auto", "auto or best selects the highest ranked compatible policy, or pin a .vxpw path"),
         // The bake is seconds of work (see NavFieldBaker) and runs off the sim thread. Setting this to 0
         // disables the fallback bake entirely, so a server with no cached field simply keeps the classic
         // steer rather than spending cores on a map it may be about to rotate away from.
@@ -400,7 +409,16 @@ public static class Cvars
         // different policy: measured 41.6% arrivals at ~34 Hz against 9.6% at 18 Hz on the same network.
         // This MUST match the rate the policy was trained at (the trainer's ticks-per-step), so changing it
         // without retraining changes what the network is.
-        new("bot_neural_hz", "18", "decision rate for the learned locomotor; must match the training rate"),
+        new("bot_neural_hz", "16", "decision rate for the learned locomotor; must match the training rate (16 Hz = 4 ticks at 64 Hz)"),
+        new("bot_neural_ticks_per_think", "0", "exact sim ticks per neural think; 0 = derive integer ticks from bot_neural_hz and tick rate"),
+        new("bot_neural_map_cache", "32", "maximum prepared real maps kept resident per neural training host"),
+        new("bot_neural_world_reuse", "4", "consecutive real-map episodes reused in-place via ResetMap before rebuilding the world (1 = always rebuild)"),
+        new("bot_neural_auto_reset", "1", "immediately respawn arrived/dead training agents onto fresh routes within a world episode (always off in --policy eval)"),
+        new("bot_neural_expert_aim_ownership", "1", "1 = expert BotAim owns camera angles and combat weapon during active combat tracking; 0 = legacy neural mouse ownership"),
+        new("bot_neural_settle_guard", "1", "1 = programmatic settle guard holds neutral posture once a Stop/Hold destination has settled; 0 = raw policy unguarded"),
+        new("bot_neural_isolate_generated", "1", "1 = give generated courses physically separated lanes per agent when Agents > 1; 0 = legacy shared spawn"),
+        new("bot_neural_ctf_defender", "0", "1 = spawn a scripted opposing defender outside the learner batch in Stage 10 RealCtf"),
+        new("bot_neural_ctf_live_role", "0", "1 = use live HavocBot CTF role strategy instead of the controlled capture objective planner in Stage 10 RealCtf"),
         new("bot_directed_weapon_movement", "0",
             "allow a HERE-directed bot's movement policy to spend weapons; combat logic always remains disabled"),
         // The shipped xonotic-server.cfg values, NOT empty strings. These are the fallbacks used when the cfg
@@ -591,6 +609,7 @@ public static class Cvars
         //      client gates fullbright + the pickup timer off these). Defaults from xonotic-server.cfg:611/614. ----
         new("sv_allow_fullbright", "1", "allow clients to use r_fullbright without the night-vision overlay"),
         new("sv_forbid_pickuptimer", "0", "disallow clients from seeing item pickup timers"),
+        new("sv_weather_fog_required", "0", "clients draw the fog of the map's weather even with r_weather 0 or r_weather_force"),
         // The published serverflags bitfield (GameWorld.ReadLevelCvars mirrors ServerFlags.Value here); the
         // shared-store client reads it where QC reads the engine `serverflags` global.
         new("serverflags", "0", "computed server flags (SERVERFLAG_* bits); set by the server at map init"),
@@ -656,9 +675,9 @@ public static class Cvars
         new("timelimit_max", "60"),
 
         // ---- demo recording (engine sv_autodemo; host-driven) ----
-        // DELIBERATE deviation from DP/Xonotic (which ship sv_autodemo 0): we default the omniscient server demo
-        // ON so a replay/cinematic always exists (demo-replay-and-spectator.md §4). One-cvar opt-out. NOT a parity bug.
-        new("sv_autodemo", "1", Save, "record a server demo of the whole match (default ON — replay source)"),
+        // Off for servers, as in Xonotic: a dedicated server would fill its disk. A player's own hosted matches are
+        // recorded through cl_autodemo instead (DemoControl.AlsoRecord), which also deletes the oldest ones.
+        new("sv_autodemo", "0", Save, "record a server demo of every match to demos/ (nothing deletes them)"),
         new("sv_autodemo_perclient", "0", Save, "record a per-client demo (0=off,1=players,2=all)"),
         new("sv_autodemo_perclient_discardable", "0", Save, "per-client demos may be auto-deleted"),
         new("demo_keyframe_interval", "144", Save, "demo keyframe cadence in ticks (~2s @ 72Hz) — file size vs seek latency"),

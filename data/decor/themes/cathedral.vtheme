@@ -405,9 +405,9 @@ theme "cathedral" {
     greenery_bias 0.15
     light_warmth 0.7
     brightness 1.06
-    sun_color 1.1 0.94 0.72
-    sun_direction 0.72 -0.18 0.67
-    ambient_color 0.12 0.1 0.08
+    sun_color 1.06 0.945 0.788
+    sun_direction -0.36 0.53 0.77
+    ambient_color 0.229 0.21 0.19
     fog_color 0.12 0.09 0.06
     fog_density 0.00045
     sky "textures/skies/heaven"
@@ -427,9 +427,9 @@ theme "cathedral" {
     greenery_bias 2.25
     light_warmth -0.3
     brightness 0.9
-    sun_color 0.68 0.78 0.94
+    sun_color 0.703 0.778 0.897
     sun_direction 0.5 0.24 0.83
-    ambient_color 0.08 0.1 0.12
+    ambient_color 0.187 0.206 0.225
     fog_color 0.07 0.09 0.11
     fog_density 0.00075
     sky "textures/skies/calm_sea"
@@ -479,9 +479,9 @@ theme "cathedral" {
     greenery_bias 0.65
     light_warmth -0.55
     brightness 0.78
-    sun_color 0.36 0.46 0.64
+    sun_color 0.395 0.457 0.568
     sun_direction 0.35 -0.4 0.85
-    ambient_color 0.05 0.07 0.1
+    ambient_color 0.144 0.159 0.183
     fog_color 0.04 0.06 0.09
     fog_density 0.0011
     sky "textures/skies/purple_nebulae"
@@ -517,7 +517,391 @@ theme "cathedral" {
     }
   }
 
+  variant "ivory_gilt" {
+    display_name "Ivory and Gilt"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.06
+      brightness 1.02
+    }
+    dirt_bias 0.4
+    wear_bias 0.35
+    greenery_bias 0.15
+    light_warmth 0.7
+    brightness 1.06
+    sun_color 1.06 0.945 0.788
+    sun_direction -0.36 0.53 0.77
+    ambient_color 0.229 0.21 0.19
+    fog_color 0.12 0.09 0.06
+    fog_density 0.00045
+    sky "textures/skies/heaven"
+    paint "crypt" {
+      wall 0.34 0.05 0.045
+      dado 0.045 0.03 0.028
+      frame 0.6 0.52 0.4
+      metal 0.72 0.42 0.1
+      accent 0.62 0.42 0.14
+      light 1 0.9 0.76
+      floor 0.32 0.26 0.19
+      tile 0.12 0.03 0.026
+    }
+    paint "lady_chapel" {
+      wall 0.5 0.41 0.27
+      dado 0.022 0.026 0.034
+      frame 0.62 0.55 0.43
+      metal 0.72 0.42 0.1
+      accent 0.02 0.16 0.3
+      light 1.04 0.94 0.8
+      floor 0.34 0.28 0.2
+      tile 0.03 0.034 0.042
+    }
+    paint "nave" {
+      wall 0.62 0.55 0.42
+      dado 0.17 0.08 0.038
+      frame 0.68 0.62 0.52
+      metal 0.72 0.42 0.1
+      accent 0.36 0.02 0.045
+      light 1.05 0.95 0.8
+      floor 0.42 0.36 0.27
+      tile 0.15 0.07 0.04
+    }
+  }
+
+  variant "malachite" {
+    display_name "Malachite"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.06
+      brightness 1.02
+    }
+    dirt_bias 0.4
+    wear_bias 0.35
+    greenery_bias 0.15
+    light_warmth 0.7
+    brightness 1.06
+    sun_color 1.06 0.945 0.788
+    sun_direction -0.36 0.53 0.77
+    ambient_color 0.229 0.21 0.19
+    fog_color 0.12 0.09 0.06
+    fog_density 0.00045
+    sky "textures/skies/heaven"
+    paint "crypt" {
+      wall 0.19 0.28 0.2
+      dado 0.03 0.042 0.038
+      frame 0.5 0.46 0.37
+      metal 0.5 0.3 0.1
+      accent 0.45 0.08 0.03
+      light 0.98 1.02 0.86
+      floor 0.16 0.16 0.14
+      tile 0.08 0.1 0.085
+    }
+    paint "lady_chapel" {
+      wall 0.52 0.5 0.4
+      dado 0.03 0.13 0.085
+      frame 0.42 0.4 0.33
+      metal 0.66 0.4 0.11
+      accent 0.03 0.26 0.16
+      light 1.02 1 0.86
+      floor 0.34 0.31 0.24
+      tile 0.05 0.13 0.09
+    }
+    paint "nave" {
+      wall 0.055 0.2 0.135
+      dado 0.018 0.05 0.038
+      frame 0.55 0.5 0.4
+      metal 0.66 0.4 0.11
+      accent 0.5 0.28 0.06
+      light 1.03 0.95 0.8
+      floor 0.3 0.28 0.22
+      tile 0.03 0.09 0.065
+    }
+  }
+
+  variant "ultramarine" {
+    display_name "Ultramarine"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.06
+      brightness 1.02
+    }
+    dirt_bias 0.4
+    wear_bias 0.35
+    greenery_bias 0.15
+    light_warmth 0.7
+    brightness 1.06
+    sun_color 1.06 0.945 0.788
+    sun_direction -0.36 0.53 0.77
+    ambient_color 0.229 0.21 0.19
+    fog_color 0.12 0.09 0.06
+    fog_density 0.00045
+    sky "textures/skies/heaven"
+    paint "crypt" {
+      wall 0.16 0.25 0.4
+      dado 0.03 0.036 0.05
+      frame 0.56 0.56 0.54
+      metal 0.5 0.5 0.5
+      accent 0.6 0.12 0.03
+      light 0.86 0.96 1.16
+      floor 0.15 0.17 0.2
+      tile 0.07 0.085 0.11
+    }
+    paint "lady_chapel" {
+      wall 0.56 0.56 0.54
+      dado 0.04 0.07 0.2
+      frame 0.4 0.41 0.42
+      metal 0.6 0.4 0.16
+      accent 0.03 0.1 0.42
+      light 0.96 1 1.06
+      floor 0.32 0.33 0.34
+      tile 0.06 0.085 0.18
+    }
+    paint "nave" {
+      wall 0.07 0.115 0.34
+      dado 0.02 0.028 0.075
+      frame 0.6 0.59 0.55
+      metal 0.7 0.42 0.12
+      accent 0.62 0.4 0.1
+      light 0.92 0.97 1.1
+      floor 0.34 0.34 0.34
+      tile 0.045 0.06 0.14
+    }
+  }
+
+  variant "rosso" {
+    display_name "Rosso"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.06
+      brightness 1.02
+    }
+    dirt_bias 0.4
+    wear_bias 0.35
+    greenery_bias 0.15
+    light_warmth 0.7
+    brightness 1.06
+    sun_color 1.06 0.945 0.788
+    sun_direction -0.36 0.53 0.77
+    ambient_color 0.229 0.21 0.19
+    fog_color 0.12 0.09 0.06
+    fog_density 0.00045
+    sky "textures/skies/heaven"
+    paint "crypt" {
+      wall 0.21 0.1 0.075
+      dado 0.036 0.03 0.03
+      frame 0.4 0.35 0.28
+      metal 0.5 0.29 0.09
+      accent 0.55 0.07 0.02
+      light 0.98 0.87 0.72
+      floor 0.13 0.115 0.105
+      tile 0.08 0.04 0.034
+    }
+    paint "lady_chapel" {
+      wall 0.55 0.46 0.33
+      dado 0.19 0.026 0.018
+      frame 0.46 0.4 0.31
+      metal 0.56 0.32 0.09
+      accent 0.38 0.03 0.02
+      light 1.04 0.94 0.79
+      floor 0.31 0.26 0.19
+      tile 0.13 0.045 0.035
+    }
+    paint "nave" {
+      wall 0.34 0.034 0.024
+      dado 0.05 0.026 0.024
+      frame 0.55 0.48 0.37
+      metal 0.6 0.33 0.08
+      accent 0.6 0.36 0.07
+      light 1.02 0.92 0.77
+      floor 0.26 0.21 0.155
+      tile 0.1 0.028 0.022
+    }
+  }
+
+  variant "amethyst" {
+    display_name "Amethyst"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.06
+      brightness 1.02
+    }
+    dirt_bias 0.4
+    wear_bias 0.35
+    greenery_bias 0.15
+    light_warmth 0.7
+    brightness 1.06
+    sun_color 1.06 0.945 0.788
+    sun_direction -0.36 0.53 0.77
+    ambient_color 0.229 0.21 0.19
+    fog_color 0.12 0.09 0.06
+    fog_density 0.00045
+    sky "textures/skies/heaven"
+    paint "crypt" {
+      wall 0.09 0.09 0.17
+      dado 0.022 0.022 0.042
+      frame 0.42 0.4 0.46
+      metal 0.5 0.44 0.5
+      accent 0.08 0.5 0.52
+      light 0.86 0.92 1.2
+      floor 0.09 0.088 0.115
+      tile 0.055 0.05 0.08
+    }
+    paint "lady_chapel" {
+      wall 0.5 0.46 0.51
+      dado 0.11 0.05 0.18
+      frame 0.36 0.33 0.38
+      metal 0.56 0.4 0.24
+      accent 0.3 0.07 0.46
+      light 1 0.96 1.06
+      floor 0.3 0.28 0.31
+      tile 0.11 0.07 0.15
+    }
+    paint "nave" {
+      wall 0.2 0.1 0.32
+      dado 0.04 0.024 0.068
+      frame 0.54 0.51 0.54
+      metal 0.62 0.4 0.18
+      accent 0.62 0.42 0.12
+      light 0.98 0.92 1.1
+      floor 0.28 0.26 0.29
+      tile 0.075 0.045 0.11
+    }
+  }
+
+  ground {
+    rock 0.235 0.215 0.195
+    soil 0.16 0.135 0.105
+    cover 0.4
+    grain 0.62
+  }
+
+  water {
+    body 0.02 0.06 0.1
+    clarity 0.9
+  }
+
+  district "nave" {
+    display_name "Nave"
+    wall 0.47 0.365 0.225
+    dado 0.12 0.05 0.026
+    frame 0.56 0.475 0.35
+    metal 0.5 0.27 0.07
+    accent 0.34 0.02 0.05
+    light 1.037 0.932 0.788
+    bays 1
+    motif 0
+    paving Checker
+    floor 0.37 0.285 0.185
+    tile 0.115 0.03 0.024
+    soffit Coffer
+  }
+
+  district "lady_chapel" {
+    display_name "Lady Chapel"
+    wall 0.085 0.15 0.33
+    dado 0.034 0.044 0.084
+    frame 0.48 0.44 0.37
+    metal 0.54 0.31 0.09
+    accent 0.03 0.1 0.38
+    light 0.86 0.95 1.2
+    bays 0.9
+    motif 1
+    paving Lozenge
+    floor 0.3 0.29 0.27
+    tile 0.036 0.064 0.145
+    soffit Coffer
+  }
+
+  district "crypt" {
+    display_name "Crypt"
+    wall 0.21 0.046 0.034
+    dado 0.05 0.036 0.03
+    frame 0.45 0.385 0.29
+    metal 0.5 0.28 0.08
+    accent 0.04 0.24 0.12
+    light 0.989 0.889 0.752
+    bays 1.12
+    motif 2
+    paving Flag
+    floor 0.2 0.16 0.118
+    tile 0.145 0.108 0.078
+    soffit Coffer
+  }
+
   kit {
+    rule "cathedral_downlight" {
+      kind LightFixture
+      target CeilingCenter
+      profile "ceiling_pendant"
+      material_role Detail
+      secondary_role MetalAccent
+      relief_depth 14
+      width 22
+      height 32
+      spacing 288
+      min_span 128
+      max_span 0
+      min_height 144
+      density_weight 0.8
+      dial Detail
+      dial_sensitivity 0.8
+      soft true
+      emits_light true
+      light_color 0.986 0.804 0.552
+      light_intensity 1.52
+      light_radius 373
+      reason "Pendant lights pool under the deep overhangs between routes."
+    }
+    rule "cathedral_panels" {
+      kind Module
+      target Panel
+      profile "lancet"
+      material_role Trim
+      secondary_role Detail
+      relief_depth 7.5
+      width 148
+      height 248
+      spacing 0
+      min_span 52
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.62
+      soft false
+      emits_light false
+      light_color 1 0.47 0.17
+      reason "Pointed stone recesses with fluted ribs and an illuminated boss."
+    }
+    rule "cathedral_surround" {
+      kind Module
+      target WallBay
+      profile "reliquary"
+      material_role Arch
+      secondary_role Trim
+      relief_depth 8
+      width 208
+      height 240
+      spacing 192
+      min_span 112
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.36
+      soft false
+      emits_light false
+      reason "Carved archivolt with fluted jambs and radial stonework."
+    }
     rule "cath_skirting" {
       kind Sweep
       target WallFoot
@@ -696,7 +1080,7 @@ theme "cathedral" {
       dial_sensitivity 0.8
       soft false
       emits_light true
-      light_color 1.2 0.78 0.38
+      light_color 1.005 0.819 0.563
       light_intensity 1.35
       light_radius 310
       reason "Wrought-iron candle sconces on cathedral piers bathe the nave in warm amber glow."
@@ -719,7 +1103,7 @@ theme "cathedral" {
       dial_sensitivity 0.9
       soft false
       emits_light true
-      light_color 1.24 0.74 0.34
+      light_color 0.978 0.797 0.548
       light_intensity 1.6
       light_radius 340
       reason "Standing sanctuary brazier lights recessed side chapels and alcoves."
@@ -767,22 +1151,22 @@ theme "cathedral" {
     rule "cath_vines" {
       kind FoliageCluster
       target WallHead
-      profile "hanging_vines"
+      profile "spider_web"
       material_role Detail
       secondary_role WallUpper
       relief_depth 8
-      width 36
-      height 76
+      width 125
+      height 112
       spacing 224
       min_span 96
       max_span 0
       min_height 112
-      density_weight 0.75
+      density_weight 0.29
       dial Greenery
       dial_sensitivity 1.5
       soft true
       emits_light false
-      reason "Hanging sanctuary vines drape softly down from high tracery cornices."
+      reason "Dusty silk spans a sheltered section of high tracery."
     }
     rule "cath_moss" {
       kind FoliageCluster
@@ -803,6 +1187,46 @@ theme "cathedral" {
       soft true
       emits_light false
       reason "Soft moss clumps settle in damp corners of ruined nave floors."
+    }
+    rule "cathedral_scatter" {
+      kind Prop
+      target FloorMargin
+      profile "rubble_fan"
+      material_role Detail
+      secondary_role Floor
+      relief_depth 7
+      width 116
+      height 7
+      spacing 208
+      min_span 80
+      max_span 0
+      min_height 0
+      density_weight 1.18
+      dial Clutter
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Broken stone and fine chips gather at the foot of weathered masonry."
+    }
+    rule "wall_order" {
+      kind Module
+      target WallField
+      profile "order_gothic"
+      material_role Trim
+      secondary_role WallMain
+      relief_depth 6
+      width 192
+      height 52
+      spacing 0
+      min_span 0
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Clustered shafts carry the vault, with blind tracery between them above an oak wainscot."
     }
   }
 }

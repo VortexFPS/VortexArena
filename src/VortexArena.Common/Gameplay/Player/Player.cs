@@ -86,6 +86,14 @@ public sealed class Player : Entity
     /// <summary>QC IS_BOT_CLIENT(this) — true for an AI-controlled player (affects spawn restriction filtering).</summary>
     public bool IsBot;
 
+    /// <summary>Opaque server-side per-player state cache slot owned by <c>ServerPlayerStates</c> (avoids per-tick dictionary lookups).</summary>
+    [System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+    public object? ServerStateSlot;
+
+    /// <summary>Opaque server-side per-bot brain cache slot owned by <c>BotPopulation</c> (avoids per-tick dictionary lookups).</summary>
+    [System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+    public object? BotBrainSlot;
+
     /// <summary>The floating chat-bubble entity shown over this player while typing (QC <c>.chatbubbleentity</c>,
     /// server/client.qc <c>UpdateChatBubble</c>/<c>ChatBubbleThink</c>). Spawned, followed and freed by
     /// <c>GameWorld.UpdateChatBubble</c>. (playtest #35c)</summary>
@@ -282,7 +290,7 @@ public sealed class Player : Entity
     /// player's first death (which, with a zero <see cref="DeathOrigin"/>, disables the penalty anyway).
     /// </summary>
     public float DeathTime;
-    internal bool CorpseHullPending;
+    public bool CorpseHullPending;
     public float CorpseFadeStart;
 
     // ===== chat state (server/chat.qc Say + server/command/cmd.qc ignore-list CRUD — T46) =====

@@ -21,6 +21,9 @@ public class NetControlIdTests
     /// <summary>Members defined as a Godot-free mirror constant rather than a literal.</summary>
     private static readonly Dictionary<string, int> KnownConstants = new()
     {
+        ["VortexArena.Net.Replay.ReplayDiscontinuityWire.ControlReplayDiscontinuity"] = ReplayDiscontinuityWire.ControlReplayDiscontinuity,
+        ["VortexArena.Net.Demo.DemoEventIndex.ControlReplayChat"] = DemoEventIndex.ControlReplayChat,
+        ["VortexArena.Net.Replay.ReplayFollowWire.ControlReplayFollow"] = ReplayFollowWire.ControlReplayFollow,
         ["VortexArena.Net.Relay.RelayTimelineWire.Control"] = RelayTimelineWire.Control,
         ["VortexArena.Net.ModeHud.Control"] = ModeHud.Control,
     };
@@ -54,9 +57,10 @@ public class NetControlIdTests
     public void The_Godot_Free_Mirrors_Match_The_Enum_Source()
     {
         string src = File.ReadAllText(Path.Combine(TestPaths.RepoRoot, "game", "net", "NetProtocol.cs"));
-        Assert.Matches(new Regex($@"\bReplayFollow = {ReplayFollowWire.ControlReplayFollow},"), src);
-        Assert.Matches(new Regex($@"\bReplayChat = {DemoEventIndex.ControlReplayChat},"), src);
-        Assert.Matches(new Regex($@"\bReplayDiscontinuity = {ReplayDiscontinuityWire.ControlReplayDiscontinuity},"), src);
+        Assert.Matches(new Regex(@"\bReplayDiscontinuity = VortexArena\.Net\.Replay\.ReplayDiscontinuityWire\.ControlReplayDiscontinuity,"), src);
+        Assert.Matches(new Regex(@"\bReplayChat = VortexArena\.Net\.Demo\.DemoEventIndex\.ControlReplayChat,"), src);
+        Assert.Matches(new Regex(@"\bReplayFollow = VortexArena\.Net\.Replay\.ReplayFollowWire\.ControlReplayFollow,"), src);
         Assert.Matches(new Regex(@"\bRelayTimeline = VortexArena\.Net\.Relay\.RelayTimelineWire\.Control,"), src);
+        Assert.Matches(new Regex(@"\bModeHud = VortexArena\.Net\.ModeHud\.Control,"), src);
     }
 }

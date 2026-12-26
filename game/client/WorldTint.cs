@@ -102,6 +102,7 @@ public static class WorldTint
         if (_registered)
             return;
         _registered = true;
+        Atmosphere.AtmoShaders.RegisterGlobals();
         RenderingServer.GlobalShaderParameterAdd(
             MapTintUniform, RenderingServer.GlobalShaderParameterType.Vec3, Vector3.One);
         RenderingServer.GlobalShaderParameterAdd(
@@ -455,6 +456,8 @@ public static class WorldTint
 
     private static void PushMap(Vector3 v)
     {
+        _mapWanted = v;
+        v *= _mapWeather;
         if (v == _mapApplied)
             return;
         _mapApplied = v;
@@ -463,10 +466,30 @@ public static class WorldTint
 
     private static void PushEntity(Vector3 v)
     {
+        _entityWanted = v;
+        v *= _entityWeather;
         if (v == _entityApplied)
             return;
         _entityApplied = v;
         RenderingServer.GlobalShaderParameterSet(EntityTintUniform, v);
+    }
+
+    private static Vector3 _mapWanted = Vector3.One, _entityWanted = Vector3.One;
+    private static Vector3 _mapWeather = Vector3.One, _entityWeather = Vector3.One;
+
+    /// <summary>
+    /// Light change from the weather (<c>Atmosphere.AtmosphereHost</c>): a dark sky or a lightning flash. It is
+    /// multiplied onto whatever tint the map or the cvars ask for. One is no change.
+    /// </summary>
+    public static void SetWeather(Vector3 map, Vector3 entities)
+    {
+        if (map == _mapWeather && entities == _entityWeather)
+            return;
+        EnsureRegistered();
+        _mapWeather = map;
+        _entityWeather = entities;
+        PushMap(_mapWanted);
+        PushEntity(_entityWanted);
     }
 
     /// <summary>Parse an "r g b" cvar string (0..1 per channel) into a colour; white on any parse failure.</summary>

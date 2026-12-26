@@ -58,10 +58,40 @@ public static class ObserverCamera
         }
 
         AnglesQuake = new NVec3(pitch, yaw, 0f);
+        _loopFrames = 0;
+        _loopStart = null;
         Active = true;
         Log.Info($"[observe] camera pinned at ({OriginQuake.X} {OriginQuake.Y} {OriginQuake.Z}) "
                  + $"pitch {AnglesQuake.X:0.#} yaw {AnglesQuake.Y:0.#}");
         return true;
+    }
+
+    private static int _loopFrames;
+    private static ulong? _loopStart;
+
+    internal static void SetLoop(string value)
+    {
+        if (!int.TryParse(value, out int frames) || frames < 16 || frames > 60000)
+        {
+            Log.Severe("[observe] --observe-loop needs a period of 16 to 60000 frames");
+            return;
+        }
+        _loopFrames = frames;
+    }
+
+    // Use the presented frame number, independent of simulation ticks. Multiple
+    // camera updates in one frame must see the same pose, even during a hitch.
+    internal static void StartLoop()
+    {
+        if (!Active || _loopFrames == 0 || _loopStart != null) return;
+        _loopStart = Godot.Engine.GetProcessFrames();
+        Log.Info($"[observe] loop starts at frame {_loopStart}, period {_loopFrames}");
+    }
+
+    internal static (NVec3 Eye, NVec3 Angles) View()
+    {
+        if (_loopStart is not { } start) return (OriginQuake, AnglesQuake);
+        return ObserverSweep.At(OriginQuake, AnglesQuake, Godot.Engine.GetProcessFrames() - start, _loopFrames);
     }
 
     /// <summary>
@@ -73,6 +103,8 @@ public static class ObserverCamera
     {
         if (!Active)
             return;
+        _loopStart = null;
+        _loopFrames = 0;
         Active = false;
         Log.Info("[observe] disarmed (game session ended)");
     }

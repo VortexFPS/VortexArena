@@ -109,7 +109,7 @@ internal static class Setup
         var manual = new List<string>();
 
         if (Env.Which("dotnet") is null)
-            manual.Add("install the .NET SDK 8.0+ — https://dotnet.microsoft.com/download");
+            manual.Add("install the .NET SDK 10.0.100 or newer — https://dotnet.microsoft.com/download");
 
         string[] missingDeps = SystemDeps.Where(d => d.Missing()).Select(d => d.Dep).ToArray();
         if (missingDeps.Length > 0)

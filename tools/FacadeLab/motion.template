@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Vortex Arena · Sightlines in motion</title>
+<style>
+*{box-sizing:border-box} :root{color-scheme:dark;--accent:#94e2cf;--dim:#b2bfc4;--line:#344249}
+body{background:#0e151a;color:#eef1ef;font:14px/1.45 system-ui,sans-serif;margin:0}
+main{max-width:1990px;margin:auto;padding:18px clamp(10px,2vw,34px)}
+header,nav,.row,.transport,.score{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+header,.row,.score{justify-content:space-between}
+small,.meta{font:12px/1.5 ui-monospace,monospace;color:var(--dim)}
+small{color:var(--accent);font-weight:600;letter-spacing:.12em}
+h1{font-size:clamp(20px,2vw,26px);font-weight:550;letter-spacing:-.03em;margin:0}
+nav{border-block:1px solid var(--line);padding:7px 0;margin:12px 0;gap:3px}
+button,select{background:#213037;color:inherit;font:inherit;border:1px solid transparent;border-radius:5px;padding:6px 10px;cursor:pointer}
+nav button{background:transparent;color:var(--dim)}
+button:hover:not(:disabled),select:hover{border-color:var(--accent)}
+nav button[aria-pressed=true],#play{background:var(--accent);color:#0e2426}
+button:disabled{opacity:.5;cursor:default}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+#route{max-width:100%}
+#stage{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:clamp(6px,1vw,15px)}
+article{border-top:2px solid var(--swatch);background:#17232a}
+article:nth-child(1){--swatch:#edc384}article:nth-child(2){--swatch:#f39665}article:nth-child(3){--swatch:#94c6ff}
+h2{font-size:16px;font-weight:600;color:var(--swatch);margin:8px 10px}
+canvas{background:#121c22;width:100%;aspect-ratio:16/9;display:block}
+.score{padding:9px 10px 6px;color:var(--dim);font-size:13px}
+strong{font-weight:600;font-variant-numeric:tabular-nums;color:white}
+article button{background:transparent;font-size:12px;padding:3px 6px;margin:0 4px 7px;color:var(--swatch)}
+.transport{margin:14px 0}#play{min-width:76px;font-weight:600}
+input{accent-color:var(--accent)}#cursor{flex:1;min-width:110px;cursor:pointer}
+#frame{font:13px/1.5 ui-monospace,monospace;color:var(--accent)}
+#status{font-size:13px;color:var(--accent)}
+#camera{margin:10px 0;font-size:12px}
+section{border-top:1px solid var(--line);margin-top:10px;padding-top:6px;color:var(--dim);font-size:13px}
+p{margin:5px 0;max-width:1100px}b{color:#eef1ef}
+[hidden]{display:none!important}
+@media(max-width:800px){#stage{grid-template-columns:1fr}main{max-width:660px}
+.transport{position:sticky;top:0;z-index:1;padding:6px 0;background:#0e151af5;margin:6px 0}
+#cursor{order:1;flex-basis:100%}button,select{padding:5px 8px;font-size:13px}.score{font-size:13px}h2{margin:4px 10px}}
+</style>
+</head>
+<body>
+<main>
+<header><div><small>VORTEX ARENA &nbsp; / &nbsp; FACADE LAB</small><h1>Sightlines in motion</h1></div><div class="meta" id="count"></div></header>
+<nav id="maps" aria-label="Map"></nav>
+<div class="row">
+<select id="route" aria-label="Camera path"></select>
+<div id="status" role="status"></div>
+</div>
+<div class="transport">
+<button id="play">Play</button>
+<button id="back" aria-label="Previous frame" title="Previous frame">◀</button>
+<button id="next" aria-label="Next frame" title="Next frame">▶</button>
+<input id="cursor" type="range" aria-label="Shared frame" min="0" value="0" step="1">
+<span id="frame"></span>
+<select id="rate" aria-label="Playback speed"><option value="2">2 fps</option><option value="4" selected>4 fps</option><option value="8">8 fps</option></select>
+<label><input id="loop" type="checkbox" checked>Loop</label>
+</div>
+<div id="stage"></div>
+<div class="meta" id="camera"></div>
+<section>
+<p><b>Visible</b> is the unoccluded fraction of the test figure. <b>Edge contrast</b> is the median absolute luminance difference across its silhouette, from 0 to 1. The shortcut under each view finds its lowest contrast among frames with at least some figure visible.</p>
+<p>All three styles share a camera at each sample. These are offline CPU renders, downscaled from 800 × 450 for playback. The scores come from the original samples. The frame rate controls review speed only.</p>
+<p>A test silhouette cannot establish player recognition in a live match. These samples omit intervening camera positions, animation and production lighting effects, and do not measure collision or game performance.</p>
+</section>
+<noscript>Enable JavaScript to play the images embedded in this file.</noscript>
+</main>
+<script>
+const maps=__MOTION__;
+const $=id=>document.getElementById(id);
+const paths=maps.flatMap(m=>m.paths);
+$('count').textContent=maps.length+' maps · '+paths.length+' paths · '+paths.reduce((n,p)=>n+p.frames.length,0)+' matched positions';
+let current=0,frames=[],strips=[],index=0,timer=null,version=0;
+const controls=['play','next','back','cursor'];
+const cards=['Tide','Basalt','Porcelain'].map(title=>{
+ const card=document.createElement('article');
+ card.innerHTML='<h2>'+title+'</h2><canvas width="640" height="360"></canvas>'+
+  '<div class="score"><span>Visible <strong></strong></span><span>Edge contrast <strong></strong></span></div><button></button>';
+ $('stage').append(card);
+ const canvas=card.querySelector('canvas');
+ canvas.setAttribute('aria-label',title+' test figure');
+ const [visible,contrast]=card.querySelectorAll('strong');
+ return {canvas,ctx:canvas.getContext('2d'),visible,contrast,lowest:card.querySelector('button')};
+});
+function pause(){
+ clearInterval(timer);timer=null;
+ $('play').textContent='Play';
+}
+function render(i){
+ index=i;
+ const frame=frames[i];
+ cards.forEach(({ctx,visible,contrast},n)=>{
+  ctx.drawImage(strips[i],n*640,0,640,360,0,0,640,360);
+  const [v,c]=frame.scores[n];
+  visible.textContent=(100*v).toFixed(1)+'%';
+  contrast.textContent=v>0?c.toFixed(3):'—';
+ });
+ $('cursor').value=i;
+ $('frame').textContent='Frame '+(i+1)+' / '+frames.length;
+ $('back').disabled=i===0;
+ $('next').disabled=i===frames.length-1;
+ const xyz=p=>p.map(x=>Number(x.toFixed(2))).join(', ');
+ $('camera').textContent=maps[current].title+'   ·   Eye ('+xyz(frame.eye)+')   →   Target ('+xyz(frame.target)+')';
+}
+function seek(i){
+ pause();
+ if(strips.length)render(Math.max(0,Math.min(i,frames.length-1)));
+}
+function play(){
+ if(strips.length<2)return;
+ if(index===frames.length-1)render(0);
+ $('play').textContent='Pause';
+ timer=setInterval(()=>{
+  if(index===frames.length-1 && !$('loop').checked){pause();return}
+  render((index+1)%frames.length);
+ },1000/Number($('rate').value));
+}
+async function load(){
+ const ticket=++version;
+ pause();strips=[];
+ frames=maps[current].paths[$('route').selectedIndex].frames;
+ $('cursor').max=frames.length-1;
+ $('cursor').value=0;
+ $('frame').textContent=$('camera').textContent='';
+ controls.forEach(id=>$(id).disabled=true);
+ $('stage').hidden=true;
+ $('status').textContent='Loading matched views…';
+ try{
+  const decoded=await Promise.all(frames.map(async f=>{
+   const img=new Image();
+   img.src=f.strip;
+   await img.decode();
+   if(img.naturalWidth!==1920||img.naturalHeight!==360)throw Error('Frame size');
+   return img;
+  }));
+  if(ticket!==version)return;
+  strips=decoded;
+  cards.forEach(({lowest},n)=>{
+   let worst=-1;
+   frames.forEach((f,i)=>{
+    const [visible,contrast]=f.scores[n];
+    if(visible>0&&(worst<0||contrast<frames[worst].scores[n][1]))worst=i;
+   });
+   lowest.disabled=worst<0;
+   lowest.textContent=worst<0?'Figure hidden throughout':'Lowest edge contrast · Frame '+(worst+1);
+   lowest.onclick=()=>seek(worst);
+  });
+  controls.forEach(id=>$(id).disabled=frames.length<2);
+  render(0);
+  $('stage').hidden=false;
+  $('status').textContent='Synchronized · '+frames.length+' samples';
+ }catch(e){
+  if(ticket===version)$('status').textContent='Could not decode the selected path.';
+ }
+}
+function selectMap(i){
+ const route=$('route'),old=route.value;
+ current=i;
+ Array.from($('maps').children).forEach((b,j)=>b.setAttribute('aria-pressed',String(j===i)));
+ route.replaceChildren();
+ for(const path of maps[i].paths)route.add(new Option(path.title,path.id));
+ if(maps[i].paths.some(p=>p.id===old))route.value=old;
+ route.disabled=maps[i].paths.length===1;
+ load();
+}
+maps.forEach((m,i)=>{
+ const b=document.createElement('button');
+ b.textContent=m.title;b.onclick=()=>selectMap(i);$('maps').append(b);
+});
+$('route').onchange=load;
+$('play').onclick=()=>timer===null?play():pause();
+$('back').onclick=()=>seek(index-1);
+$('next').onclick=()=>seek(index+1);
+$('cursor').oninput=()=>seek(Number($('cursor').value));
+$('rate').onchange=()=>{if(timer!==null){pause();play()}};
+document.addEventListener('visibilitychange',()=>{if(document.hidden)pause()});
+selectMap(0);
+</script>
+</body>
+</html>

@@ -1,72 +1,65 @@
-// The engine `messagemode`/`messagemode2` chat prompt — the DarkPlaces engine-side chat input line the
-// original game uses for ALL chat (Base binds ENTER/T → messagemode, Y/Z → messagemode2; there is NO
-// QC-side chat input). Reproduces its user-visible behavior: a "say:" / "say_team:" prompt line, typed
-// text with a caret, ENTER sends (`say <text>` / `say_team <text>` through the same command channel a
-// console line takes), ESCAPE cancels. While open, movement keys are released (DP key_dest = message)
-// but mouse-look stays captured — and the input layer raises PHYS_INPUT_BUTTON_CHAT so the server shows
-// the chat bubble (playtest #46/#48).
+// The engine `messagemode`/`messagemode2`/`commandmode` chat prompt — anchored directly below the bottom-left
+// ChatPanel (matching Xonotic / DarkPlaces Con_DrawNotifyRect) with full line editing (movable caret, word
+// navigation, Delete, Ctrl+W/Ctrl+Backspace/Ctrl+U/Ctrl+K, Up/Down message history, Tab player-name completion,
+// horizontal scroll, and Xonotic color-code preview).
+using System;
+using System.Collections.Generic;
 using Godot;
-using VortexArena.Game.Text;   // DpText: DarkPlaces-accurate text (font slots, baked outline, colour lift)
+using VortexArena.Engine.Console;
+using VortexArena.Game.Text;
 
 namespace VortexArena.Game.Hud;
 
 /// <summary>
-/// The messagemode chat input line. Owned by the Shell (created once, lives across matches); opened by the
-/// <c>messagemode</c>/<c>messagemode2</c> commands the stock binds fire (ENTER/T public, Y/Z team). The
-/// submitted line goes to <see cref="Submit"/> as a full command line ("say &lt;text&gt;" / "say_team &lt;text&gt;")
-/// so the host routes it exactly like a console-typed chat command.
+/// The messagemode chat input line. Owned by the Shell (lives across matches); opened by <c>messagemode</c>
+/// (T/Enter), <c>messagemode2</c> (Y), or <c>commandmode</c> (scoreboard Ctrl+T). Anchors directly beneath the
+/// active <see cref="ChatPanel"/> via <see cref="AnchorProvider"/> so chat input and chat history sit together
+/// in the bottom-left HUD area like Xonotic.
 /// </summary>
 public partial class ChatPrompt : Control
 {
-    /// <summary>True while the prompt is open (the DP <c>key_dest == key_message</c> state). Read by the
-    /// gameplay input layer: movement/fire suppressed, PHYS_INPUT_BUTTON_CHAT raised.</summary>
+    /// <summary>True while the prompt is open (DP <c>key_dest == key_message</c>: movement/fire suppressed,
+    /// <c>PHYS_INPUT_BUTTON_CHAT</c> raised).</summary>
     public static volatile bool IsOpen;
 
     /// <summary>Host-wired sink for the submitted command line ("say hello" / "say_team hello").</summary>
-    public System.Action<string>? Submit { get; set; }
+    public Action<string>? Submit { get; set; }
 
-    // DP MAX_INPUTLINE is far larger; Base chat lines are engine-truncated well below this. 255 is safe.
-    private const int MaxLength = 255;
+    /// <summary>Returns the screen-space anchor rectangle directly below the active <see cref="ChatPanel"/>.</summary>
+    public Func<Vector2, Rect2>? AnchorProvider { get; set; }
 
+    /// <summary>Returns live player display names for Tab completion.</summary>
+    public Func<IReadOnlyList<string>>? PlayerNamesProvider { get; set; }
+
+    private readonly ChatLineEditor _editor = new(ChatLineEditor.DefaultMaxLength);
     private bool _team;
-    /// <summary>DP <c>commandmode</c> (the <c>/</c> prompt): the typed line is a raw COMMAND, submitted verbatim
-    /// instead of being wrapped in <c>say</c>. Used by the interactive scoreboard's Ctrl+T (QC
-    /// <c>localcmd("commandmode tell \"name^7\"")</c>), which prefills the line and lets the player finish it.</summary>
     private bool _commandMode;
-    private string _text = "";
     private float _caretPhase;
 
     public override void _Ready()
     {
-        // Full-rect passive overlay: draws its own line, never eats mouse events (mouse-look stays live).
         SetAnchorsPreset(LayoutPreset.FullRect);
         MouseFilter = MouseFilterEnum.Ignore;
         Visible = false;
-        // Keep processing while the tree is paused (a solo local game auto-pauses when a UI is up) so the
-        // prompt still types/closes — same reasoning as the console overlay.
         ProcessMode = ProcessModeEnum.Always;
-        SetProcess(false); // only the caret blink needs _Process, and only while open (Open/Close toggle it)
+        SetProcess(false);
     }
 
     /// <summary>Open the prompt (QC/DP <c>messagemode</c> = public, <c>messagemode2</c> = team chat).</summary>
     public void Open(bool team) => Open(team, commandMode: false, prefill: "");
 
-    /// <summary>
-    /// DP <c>messagemode</c> / <c>messagemode2</c> / <c>commandmode</c> with an optional prefilled line.
-    /// <paramref name="commandMode"/> submits the text as a raw console/server command (DP's <c>commandmode</c>),
-    /// which is how QC's scoreboard opens a half-typed <c>tell "player"</c> for the player to complete.
-    /// </summary>
+    /// <summary>Open the prompt for public chat, team chat, or raw <c>commandmode</c> with optional prefill.</summary>
     public void Open(bool team, bool commandMode, string prefill)
     {
         _team = team;
         _commandMode = commandMode;
-        _text = prefill ?? "";
-        if (_text.Length > MaxLength) _text = _text[..MaxLength];
+        _editor.Reset(prefill);
+        _caretPhase = 0f;
         Visible = true;
         if (GetParent() is CanvasLayer chatLayer)
             VortexArena.Game.Client.CanvasLayerDetach.SetActive(chatLayer, true);
         IsOpen = true;
-        SetProcess(true); // run the caret-blink _Process while open
+        SetProcess(true);
         QueueRedraw();
     }
 
@@ -77,18 +70,16 @@ public partial class ChatPrompt : Control
             VortexArena.Game.Client.CanvasLayerDetach.SetActive(chatLayer, false);
         IsOpen = false;
         _commandMode = false;
-        _text = "";
-        SetProcess(false); // stop ticking when closed (the node lives for the whole session)
+        _editor.Reset("");
+        SetProcess(false);
     }
 
     public override void _Process(double delta)
     {
         if (!Visible) return;
-        // House rule: a per-frame node ships with a Prof scope registered in FrameProfiler.TopLevelNodeScopes
-        // (else it leaks into proc:other). Only runs while open (SetProcess is off otherwise), so it's free idle.
         using var _prof = VortexArena.Game.Client.FrameProfiler.Scope("chat");
         _caretPhase += (float)delta;
-        QueueRedraw(); // caret blink (cheap: one small Control)
+        QueueRedraw();
     }
 
     public override void _Input(InputEvent @event)
@@ -96,63 +87,110 @@ public partial class ChatPrompt : Control
         if (!Visible || @event is not InputEventKey key || !key.Pressed)
             return;
 
-        // The console takes priority when open (DP opens it OVER messagemode): yield its keystrokes so it can be
-        // typed. We run before it in _input (reverse tree order), so without this we'd eat everything it needs.
         if (VortexArena.Game.Console.ConsoleState.IsOpen)
             return;
 
-        // Escape cancels the prompt, but the Shell owns the Escape toggle (pause menu / HUD-editor exit) and
-        // closes us from there on the RELEASE edge — the only edge that reliably arrives while the mouse is
-        // captured. So do NOT consume Escape: let both edges flow to Shell._UnhandledKeyInput. Consuming it here
-        // would swallow the release Shell needs (leaving us open under the pause menu with a captured mouse).
-        if (key.Keycode == Key.Escape)
+        // Escape cancels via Shell._UnhandledKeyInput release edge; backtick opens console over chat.
+        if (key.Keycode is Key.Escape or Key.Quoteleft)
             return;
 
-        // The console-toggle key opens the console over the prompt (DP behavior): pass it through un-consumed to
-        // ConsoleOverlay._Input instead of typing a literal backtick.
-        if (key.Keycode == Key.Quoteleft)
-            return;
-
-        // The prompt owns the rest of the keyboard while open (DP key_dest = message): consume every other key so
-        // binds (fire/jump) can't fire underneath; mouse events are untouched (mouse-look stays live).
         GetViewport().SetInputAsHandled();
+        _caretPhase = 0f;
 
         switch (key.Keycode)
         {
             case Key.Enter:
             case Key.KpEnter:
                 if (key.Echo)
-                    return; // a HELD Enter (the bind that opened us) must not auto-submit/close on its OS repeat
-                string text = _text.Trim();
+                    return;
+                string text = _editor.Text.Trim();
                 if (text.Length > 0)
+                {
+                    _editor.CommitHistory(text);
                     Submit?.Invoke(_commandMode ? text : (_team ? "say_team " : "say ") + text);
+                }
                 Close();
                 return;
+
             case Key.Backspace:
-                if (_text.Length > 0)
-                    _text = _text[..^1];
+                if (key.CtrlPressed) _editor.DeleteWordBack();
+                else _editor.Backspace();
                 QueueRedraw();
                 return;
-            case Key.V when key.CtrlPressed:
-                string clip = DisplayServer.ClipboardGet();
-                if (!string.IsNullOrEmpty(clip))
-                {
-                    clip = clip.Replace("\r", "").Replace("\n", " ");
-                    _text += clip;
-                    if (_text.Length > MaxLength) _text = _text[..MaxLength];
-                }
+
+            case Key.Delete:
+                _editor.Delete();
                 QueueRedraw();
+                return;
+
+            case Key.Left:
+                _editor.MoveLeft(key.CtrlPressed);
+                QueueRedraw();
+                return;
+
+            case Key.Right:
+                _editor.MoveRight(key.CtrlPressed);
+                QueueRedraw();
+                return;
+
+            case Key.Home:
+                _editor.Home();
+                QueueRedraw();
+                return;
+
+            case Key.End:
+                _editor.End();
+                QueueRedraw();
+                return;
+
+            case Key.Up:
+                _editor.HistoryPrev();
+                QueueRedraw();
+                return;
+
+            case Key.Down:
+                _editor.HistoryNext();
+                QueueRedraw();
+                return;
+
+            case Key.Tab:
+                _editor.TabComplete(PlayerNamesProvider?.Invoke());
+                QueueRedraw();
+                return;
+
+            case Key.W when key.CtrlPressed:
+                _editor.DeleteWordBack();
+                QueueRedraw();
+                return;
+
+            case Key.U when key.CtrlPressed:
+                _editor.ClearToStart();
+                QueueRedraw();
+                return;
+
+            case Key.K when key.CtrlPressed:
+                _editor.ClearToEnd();
+                QueueRedraw();
+                return;
+
+            case Key.V when key.CtrlPressed:
+                _editor.Insert(DisplayServer.ClipboardGet());
+                QueueRedraw();
+                return;
+
+            case Key.C when key.CtrlPressed:
+                if (_editor.Text.Length > 0)
+                    DisplayServer.ClipboardSet(_editor.Text);
                 return;
         }
 
-        // Printable characters (the engine takes any unicode the OS delivers). Guard the code point: Godot
-        // normally merges surrogate pairs before delivery, but a lone surrogate / out-of-range value would make
-        // ConvertFromUtf32 throw — skip those rather than crash inside _Input.
+        if (key.CtrlPressed || key.AltPressed)
+            return;
+
         if (key.Unicode >= 32 && key.Unicode <= 0x10FFFF
-            && !(key.Unicode >= 0xD800 && key.Unicode <= 0xDFFF)
-            && _text.Length < MaxLength)
+            && !(key.Unicode >= 0xD800 && key.Unicode <= 0xDFFF))
         {
-            _text += char.ConvertFromUtf32((int)key.Unicode);
+            _editor.Insert(char.ConvertFromUtf32((int)key.Unicode));
             QueueRedraw();
         }
     }
@@ -160,18 +198,144 @@ public partial class ChatPrompt : Control
     public override void _Draw()
     {
         if (!Visible) return;
-        // console.c Con_DrawInput / Con_DrawNotify: the chat input line is drawn in FONT_CHAT at con_chatsize
-        // virtual units ("inputsize = (numChatlines ? con_chatsize : con_notifysize).value").
+
+        Vector2 viewport = GetViewportRect().Size;
+        if (viewport.X <= 0f || viewport.Y <= 0f)
+            return;
+
         float chatSize = VortexArena.Game.Menu.MenuState.Cvars.GetFloat("con_chatsize");
-        if (!(chatSize > 0f)) chatSize = 10f;
-        int fs = Mathf.Max(6, Mathf.RoundToInt(chatSize * DpText.PixelsPerUnit));
-        string prompt = _commandMode ? "]" : _team ? "say_team:" : "say:";
-        // DP draws the prompt at the top-left of the screen over the game view.
-        var pos = new Vector2(8f, 8f);
-        string caret = (int)(_caretPhase * 2f) % 2 == 0 ? "_" : " ";
-        // Faint backdrop band so the line reads over a bright sky.
-        DrawRect(new Rect2(4f, 6f, GetViewportRect().Size.X * 0.6f, fs * 1.5f), new Color(0f, 0f, 0f, 0.35f));
-        DpText.Draw(this, DpText.Chat, pos, $"{prompt} {_text}{caret}", fs,
-            _commandMode ? new Color(1f, 0.9f, 0.5f) : _team ? new Color(0.55f, 1f, 0.55f) : Colors.White);
+        if (!(chatSize > 0f)) chatSize = ChatPanel.DefaultChatSize;
+        int fs = Mathf.Clamp(Mathf.RoundToInt(chatSize * DpText.PixelsPerUnit), 8, 64);
+
+        Rect2 box = AnchorProvider?.Invoke(viewport) ?? ChatPanel.ComputeFallbackPromptRect(viewport);
+        box.Size = new Vector2(box.Size.X, Mathf.Max(box.Size.Y, fs + 10f));
+        if (box.End.Y > viewport.Y - 4f)
+            box.Position = new Vector2(box.Position.X, Mathf.Max(4f, viewport.Y - box.Size.Y - 4f));
+
+        Color accent = _commandMode
+            ? new Color(1f, 0.78f, 0.28f, 0.95f)
+            : _team
+                ? new Color(0.28f, 0.92f, 0.48f, 0.95f)
+                : new Color(0.26f, 0.74f, 1f, 0.95f);
+
+        Color promptColor = _commandMode
+            ? new Color(1f, 0.90f, 0.55f)
+            : _team
+                ? new Color(0.55f, 1f, 0.62f)
+                : new Color(0.76f, 0.92f, 1f);
+
+        // Sleek dark backdrop + left mode stripe right under the chat history box.
+        DrawRect(box, new Color(0.03f, 0.06f, 0.11f, 0.78f));
+        DrawRect(new Rect2(box.Position, new Vector2(3f, box.Size.Y)), accent);
+        DrawRect(box.Grow(-0.5f), new Color(accent.R, accent.G, accent.B, 0.42f), false, 1f);
+
+        string prompt = _commandMode ? "] " : _team ? "say_team: " : "say: ";
+        float padX = 9f;
+        float textY = Mathf.Round(box.Position.Y + (box.Size.Y - fs) * 0.5f);
+        float promptW = DpText.Measure(DpText.Chat, prompt, fs);
+
+        DpText.Draw(this, DpText.Chat, new Vector2(box.Position.X + padX, textY), prompt, fs, promptColor);
+
+        float fieldX = box.Position.X + padX + promptW;
+        float fieldW = Mathf.Max(24f, box.End.X - fieldX - 10f);
+
+        string full = _editor.Text;
+        int caret = Math.Clamp(_editor.Caret, 0, full.Length);
+
+        if (_commandMode)
+        {
+            DrawPlainInput(full, caret, fieldX, textY, fieldW, fs, box.End.X, accent);
+            return;
+        }
+
+        // Live Xonotic color-code preview: active tags tint the text in place while any tag the caret
+        // is inside or touching reveals its raw syntax (e.g. "^1", "^x0f8") so it stays effortless to edit.
+        List<ChatInputSegment> segments = ChatFormatting.BuildPromptPreview(full, caret, out int displayCaret);
+        var displaySb = new System.Text.StringBuilder(full.Length);
+        for (int i = 0; i < segments.Count; i++)
+            displaySb.Append(segments[i].Text);
+        string displayPlain = displaySb.ToString();
+        displayCaret = Math.Clamp(displayCaret, 0, displayPlain.Length);
+
+        // Compute horizontal windowing so the caret always stays visible even on long lines.
+        int viewStart = 0;
+        float caretOffsetPx = DpText.Measure(DpText.Chat, displayPlain.Substring(0, displayCaret), fs);
+        if (caretOffsetPx > fieldW - 6f)
+        {
+            while (viewStart < displayCaret && DpText.Measure(DpText.Chat, displayPlain.Substring(viewStart, displayCaret - viewStart), fs) > fieldW - 10f)
+                viewStart++;
+        }
+
+        int viewEnd = displayPlain.Length;
+        while (viewEnd > viewStart && DpText.Measure(DpText.Chat, displayPlain.Substring(viewStart, viewEnd - viewStart), fs) > fieldW)
+            viewEnd--;
+
+        int segStart = 0;
+        for (int i = 0; i < segments.Count; i++)
+        {
+            ChatInputSegment seg = segments[i];
+            int segEnd = segStart + seg.Text.Length;
+            int visFrom = Math.Max(segStart, viewStart);
+            int visTo = Math.Min(segEnd, viewEnd);
+            if (visTo > visFrom)
+            {
+                string piece = seg.Text.Substring(visFrom - segStart, visTo - visFrom);
+                float segX = fieldX + DpText.Measure(DpText.Chat, displayPlain.Substring(viewStart, visFrom - viewStart), fs);
+                Color col;
+                if (seg.IsRevealedTag)
+                {
+                    Color resolved = HudText.ResolveColorTag(seg.Text, new Color(0.76f, 0.88f, 1f));
+                    col = new Color(
+                        Mathf.Lerp(0.64f, resolved.R, 0.45f),
+                        Mathf.Lerp(0.76f, resolved.G, 0.45f),
+                        Mathf.Lerp(0.90f, resolved.B, 0.45f),
+                        0.92f);
+                    float pieceW = DpText.Measure(DpText.Chat, piece, fs);
+                    DrawRect(new Rect2(Mathf.Round(segX) - 1f, textY - 1f, pieceW + 2f, fs + 2f),
+                        new Color(col.R, col.G, col.B, 0.16f));
+                }
+                else
+                {
+                    col = HudText.ResolveColorTag(seg.ColorTag, Colors.White);
+                }
+                DpText.Draw(this, DpText.Chat, new Vector2(segX, textY), piece, fs, col);
+            }
+            segStart = segEnd;
+        }
+
+        DrawCaret(displayPlain, viewStart, displayCaret, fieldX, textY, fs, box.End.X, accent);
+    }
+
+    private void DrawPlainInput(string full, int caret, float fieldX, float textY, float fieldW, int fs, float boxRight, Color accent)
+    {
+        int viewStart = 0;
+        float caretOffsetPx = DpText.Measure(DpText.Chat, full.Substring(0, caret), fs);
+        if (caretOffsetPx > fieldW - 6f)
+        {
+            while (viewStart < caret && DpText.Measure(DpText.Chat, full.Substring(viewStart, caret - viewStart), fs) > fieldW - 10f)
+                viewStart++;
+        }
+
+        int viewEnd = full.Length;
+        while (viewEnd > viewStart && DpText.Measure(DpText.Chat, full.Substring(viewStart, viewEnd - viewStart), fs) > fieldW)
+            viewEnd--;
+
+        string visibleSlice = full.Substring(viewStart, viewEnd - viewStart);
+        if (visibleSlice.Length > 0)
+            DpText.Draw(this, DpText.Chat, new Vector2(fieldX, textY), visibleSlice, fs, Colors.White);
+
+        DrawCaret(full, viewStart, caret, fieldX, textY, fs, boxRight, accent);
+    }
+
+    private void DrawCaret(string displayPlain, int viewStart, int displayCaret, float fieldX, float textY, int fs, float boxRight, Color accent)
+    {
+        // Crisp blinking bar caret at exact pixel offset (solid immediately after any key press).
+        bool showCaret = (int)(_caretPhase * 2.2f) % 2 == 0;
+        if (!showCaret)
+            return;
+
+        float cx = fieldX + DpText.Measure(DpText.Chat, displayPlain.Substring(viewStart, Math.Max(0, displayCaret - viewStart)), fs);
+        cx = Mathf.Clamp(cx, fieldX, boxRight - 6f);
+        DrawRect(new Rect2(Mathf.Round(cx), textY - 1f, 2f, fs + 2f), accent);
     }
 }

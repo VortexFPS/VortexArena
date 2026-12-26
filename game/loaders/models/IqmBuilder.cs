@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using Godot;
 using VortexArena.Common.Diagnostics;
+using VortexArena.Engine.Simulation;
 using VortexArena.Formats.Iqm;
 using VortexArena.Formats.Sidecars;
 using SN = System.Numerics;
@@ -131,6 +132,7 @@ public static class IqmBuilder
     public static PreparedSurface[] PrepareMesh(IqmData iqm, SkinFile? skin)
     {
         bool skinned = HasSkinning(iqm);
+        var skinning = PlayerFingerSkin.Resolve(iqm);
         int totalVerts = iqm.Positions.Length;
         bool haveNormals = iqm.Normals is { Length: > 0 };
         var list = new List<PreparedSurface>(iqm.Meshes.Length);
@@ -171,7 +173,7 @@ public static class IqmBuilder
                     ? new Vector2(iqm.TexCoords[g].X, iqm.TexCoords[g].Y)
                     : Vector2.Zero;
                 if (skinned)
-                    FillSkinVertex(iqm, g, v, bones!, weights!);
+                    FillSkinVertex(iqm.Joints.Length, skinning, g, v, bones!, weights!);
             }
 
             int triStart = sub.FirstTriangle * 3;
@@ -198,6 +200,33 @@ public static class IqmBuilder
     // teardown path. Written on the main thread during a build, read on the main thread during teardown.
     private static readonly HashSet<ulong> _sharedResourceIds = new();
 
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Mesh, bool[]> _meshUsedBones = new();
+
+    /// <summary>Return the per-bind-slot weighted mask recorded while building <paramref name="mesh"/> on the
+    /// CPU (zero Vulkan readback), or null if the mesh is unskinned or was not built by <see cref="IqmBuilder"/>.</summary>
+    public static bool[]? GetUsedBindSlots(Mesh? mesh)
+        => mesh is not null && _meshUsedBones.TryGetValue(mesh, out bool[]? used) ? used : null;
+
+    private static void AccumulateUsedBones(int[]? bones, float[]? weights, bool[]? used, ref bool anyWeighted)
+    {
+        if (bones is null || weights is null || used is null)
+            return;
+        int len = Math.Min(bones.Length, weights.Length);
+        int cap = used.Length;
+        for (int j = 0; j < len; j++)
+        {
+            if (weights[j] > 0f)
+            {
+                int b = bones[j];
+                if ((uint)b < (uint)cap)
+                {
+                    used[b] = true;
+                    anyWeighted = true;
+                }
+            }
+        }
+    }
+
     /// <summary>Register a resource as cache-owned + shared across model instances (see
     /// <see cref="SharedSkinnedGeometry"/>).</summary>
     public static void MarkShared(Resource? r)
@@ -205,6 +234,9 @@ public static class IqmBuilder
         if (r is not null)
             _sharedResourceIds.Add(r.GetInstanceId());
     }
+
+    /// <summary>Forget a shared resource whose owner is about to free it.</summary>
+    internal static void UnmarkShared(Resource r) => _sharedResourceIds.Remove(r.GetInstanceId());
 
     /// <summary>True when this resource is shared across instances, so a single instance's teardown must not
     /// dispose it. Cheap enough for the per-mesh teardown walk. Safe on an already-disposed wrapper (answers
@@ -253,7 +285,7 @@ public static class IqmBuilder
         {
             using (Prof.Sample("iqm.mesh"))
                 meshInstance.Mesh = shared?.PreparedSurfaces is { } prepped
-                    ? BuildMeshFromPrepared(prepped, assets)
+                    ? BuildMeshFromPrepared(prepped, assets, iqm.Joints.Length)
                     : BuildMesh(iqm, assets, skin);
             if (shared is not null)
             {
@@ -311,6 +343,33 @@ public static class IqmBuilder
             {
                 player.Autoplay = string.IsNullOrEmpty(LibraryName) ? defaultClip : $"{LibraryName}/{defaultClip}";
             }
+            else
+            {
+                // No autoplay clip (static IQM prop/weapon or SkipModelAnimations): disable AnimationPlayer
+                // and Skeleton3D internal processing now AND upon tree entry (Skeleton3D::NOTIFICATION_ENTER_TREE
+                // unconditionally re-enables set_process_internal(true)).
+                player.SetProcess(false);
+                player.SetPhysicsProcess(false);
+                player.SetProcessInternal(false);
+                skeleton.SetProcess(false);
+                skeleton.SetProcessInternal(false);
+                skeleton.TreeEntered += () =>
+                {
+                    skeleton.SetProcess(false);
+                    skeleton.SetProcessInternal(false);
+                };
+            }
+        }
+        else
+        {
+            // Non-animated IQM build: keep Skeleton3D out of SceneTree internal process on tree entry too.
+            skeleton.SetProcess(false);
+            skeleton.SetProcessInternal(false);
+            skeleton.TreeEntered += () =>
+            {
+                skeleton.SetProcess(false);
+                skeleton.SetProcessInternal(false);
+            };
         }
 
         return root;
@@ -411,9 +470,11 @@ public static class IqmBuilder
         return buf;
     }
 
-    private static ArrayMesh BuildMeshFromPrepared(PreparedSurface[] surfaces, AssetSystem assets)
+    private static ArrayMesh BuildMeshFromPrepared(PreparedSurface[] surfaces, AssetSystem assets, int jointCount)
     {
         var mesh = new ArrayMesh { ResourceName = "IqmMesh" };
+        bool[]? usedBones = jointCount > 0 ? new bool[jointCount] : null;
+        bool anyWeighted = false;
         for (int i = 0; i < surfaces.Length; i++)
         {
             PreparedSurface s = surfaces[i];
@@ -426,11 +487,11 @@ public static class IqmBuilder
             {
                 arrays[(int)Mesh.ArrayType.Bones] = s.Bones;
                 arrays[(int)Mesh.ArrayType.Weights] = s.Weights;
+                AccumulateUsedBones(s.Bones, s.Weights, usedBones, ref anyWeighted);
             }
             arrays[(int)Mesh.ArrayType.Index] = s.Indices;
 
-            mesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays);
-            GC.KeepAlive(arrays);
+            mesh.AddSurfaceKept(Mesh.PrimitiveType.Triangles, arrays);
 
             Material? material;
             using (Prof.Sample("iqm.materials"))
@@ -443,6 +504,8 @@ public static class IqmBuilder
                 mesh.SurfaceSetMaterial(i, material);
             mesh.SurfaceSetName(i, s.SurfaceName);
         }
+        if (anyWeighted && usedBones is not null)
+            _meshUsedBones.AddOrUpdate(mesh, usedBones);
         return mesh;
     }
 
@@ -450,6 +513,9 @@ public static class IqmBuilder
     {
         var mesh = new ArrayMesh { ResourceName = "IqmMesh" };
         bool skinned = HasSkinning(iqm);
+        bool[]? usedBones = skinned && iqm.Joints.Length > 0 ? new bool[iqm.Joints.Length] : null;
+        bool anyWeighted = false;
+        var skinning = PlayerFingerSkin.Resolve(iqm);
         int totalVerts = iqm.Positions.Length;
 
         int surfaceIndex = 0;
@@ -499,7 +565,7 @@ public static class IqmBuilder
 
                 if (skinned)
                 {
-                    FillSkinVertex(iqm, g, v, bones!, weights!);
+                    FillSkinVertex(iqm.Joints.Length, skinning, g, v, bones!, weights!);
                 }
             }
 
@@ -527,11 +593,11 @@ public static class IqmBuilder
             {
                 arrays[(int)Mesh.ArrayType.Bones] = bones;
                 arrays[(int)Mesh.ArrayType.Weights] = weights;
+                AccumulateUsedBones(bones, weights, usedBones, ref anyWeighted);
             }
             arrays[(int)Mesh.ArrayType.Index] = indices;
 
-            mesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays);
-            GC.KeepAlive(arrays);
+            mesh.AddSurfaceKept(Mesh.PrimitiveType.Triangles, arrays);
 
             // Resolve and attach the surface material from the (possibly skin-remapped) shader name. If a
             // remap resolved to the magenta fallback (a variant-only name with no shader/texture), keep the
@@ -551,6 +617,8 @@ public static class IqmBuilder
             surfaceIndex++;
         }
 
+        if (anyWeighted && usedBones is not null)
+            _meshUsedBones.AddOrUpdate(mesh, usedBones);
         return mesh;
     }
 
@@ -560,12 +628,13 @@ public static class IqmBuilder
     /// 0..255 bytes normalized to 0..1 floats. Falls back to a rigid bind to bone 0 if the file lacks
     /// per-vertex skin data for this index.
     /// </summary>
-    private static void FillSkinVertex(IqmData iqm, int globalVertex, int localVertex, int[] bones, float[] weights)
+    private static void FillSkinVertex(int jointCount, (byte[]? Bones, byte[]? Weights) skinning,
+        int globalVertex, int localVertex, int[] bones, float[] weights)
     {
         int b = localVertex * 4;
         int g = globalVertex * 4;
-        byte[]? bi = iqm.BlendIndexes;
-        byte[]? bw = iqm.BlendWeights;
+        byte[]? bi = skinning.Bones;
+        byte[]? bw = skinning.Weights;
 
         if (bi is null || bw is null || g < 0 || g + 4 > bi.Length || g + 4 > bw.Length)
         {
@@ -575,7 +644,6 @@ public static class IqmBuilder
             return;
         }
 
-        int jointCount = iqm.Joints.Length;
         float sum = 0f;
         for (int j = 0; j < 4; j++)
         {

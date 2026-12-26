@@ -29,18 +29,13 @@ namespace VortexArena.Tests;
 [Collection("GlobalState")]
 public class InvasionMonsterSpawnTests : IDisposable
 {
-    // Invasion's hooks are static (one of them blocks all player-on-player damage): every Invasion a test starts is
-    // stopped when the test ends, or it would decide later tests' outcomes. The class runs in GlobalState, sequentially.
-    private static readonly List<Invasion> s_started = new();
-
-    public void Dispose()
-    {
-        foreach (Invasion inv in s_started)
-            inv.Deactivate();
-        s_started.Clear();
-    }
-
     private const float Gravity = 800f;
+
+    private Invasion? _active;
+
+    /// <summary>An activated gametype hooks the process-wide mutator chains, so one left active changes the
+    /// starting items of every player a later test spawns. Runs even when an assertion failed.</summary>
+    public void Dispose() => _active?.Deactivate();
 
     private sealed class Harness
     {
@@ -50,7 +45,7 @@ public class InvasionMonsterSpawnTests : IDisposable
     }
 
     /// <summary>Engine facade + sim loop on a big flat floor, with the registries booted (monsters registered).</summary>
-    private static Harness Build()
+    private Harness Build()
     {
         var world = new CollisionWorld();
         // Big floor slab (Quake Z up): top at Z=0, so a monster/player hull rests on it.
@@ -65,7 +60,7 @@ public class InvasionMonsterSpawnTests : IDisposable
         // round 1, 10 players => skill = 1 + (int)max(1, 10*0.3) = 1 + 3 = 4 (distinct from the engine default of 1).
         var inv = new Invasion { PlayerCount = 10 };
         inv.Activate();
-        s_started.Add(inv);
+        _active = inv;
         return new Harness { Services = services, Sim = sim, Inv = inv };
     }
 

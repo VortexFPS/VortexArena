@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using Godot;
+using VortexArena.Common.Atmosphere;
 using VortexArena.Common.Framework;
 using VortexArena.Common.Gameplay;
 using VortexArena.Common.Menu;
@@ -85,13 +86,12 @@ public sealed partial class ClientNet : IDisposable
     public float LatestServerTime { get; private set; }
 
     /// <summary>
-    /// The ENTITY render clock: the time every remote entity model is drawn at (ClientEntityView) and the time a
+    /// The ENTITY render clock: the time every remote player model is drawn at (ClientEntityView) and the time a
     /// camera director samples its subject at (T77), named once so the two cannot drift apart — a camera sampled
-    /// on another clock than the model it films trails or leads it by up to a snapshot interval. Today this is
-    /// <see cref="LatestServerTime"/> (the one-snapshot delay falls out of the two-snapshot lerp); it is NOT
-    /// NetGame's <c>_renderClock</c>, the local prediction/HUD clock slewed about one interval behind it.
+    /// on another clock than the model it films trails or leads it by up to a snapshot interval. Aliases
+    /// <see cref="PlayerRenderTime"/> so camera directors and <see cref="ClientEntityView"/> stay in exact phase.
     /// </summary>
-    public float RemoteRenderTime => LatestServerTime;
+    public float RemoteRenderTime => PlayerRenderTime;
     /// <summary>Monotonic revision bumped whenever a snapshot updates remote entities or disconnects clear them.</summary>
     public uint SnapshotRevision { get; private set; }
     /// <summary>True after a complete entity set has been decoded for the current connection, even if empty.</summary>
@@ -121,6 +121,9 @@ public sealed partial class ClientNet : IDisposable
     public WarpFrame ViewFrame => UseClientMovement ? _reconciler.Predicted.WarpFrame : _serverState.WarpFrame;
     public bool NoLerp;
     public float RenderNow;
+    // Positions, body angles, lean and action clips share one presentation time.
+    // Sampling at LatestServerTime always returns the newest endpoint.
+    public float PlayerRenderTime => NoLerp ? LatestServerTime : RenderNow;
     private NVec3 _ownerOrigin, _ownerVelocity;
     private float _ownerTime = -1f;
 
@@ -425,7 +428,7 @@ public sealed partial class ClientNet : IDisposable
             TickRate = 72f,
         };
 
-        _transport.PacketReceived += OnPacket;
+        _transport.PacketSpanReceived += OnPacket;
     }
 
     /// <summary>Convenience: connect to <paramref name="host"/>:<paramref name="port"/> and build the driver.</summary>
@@ -524,10 +527,10 @@ public sealed partial class ClientNet : IDisposable
         if (t is null)
             return false;
 
-        _transport.PacketReceived -= OnPacket;
+        _transport.PacketSpanReceived -= OnPacket;
         _transport.Dispose();
         _transport = t;
-        _transport.PacketReceived += OnPacket;
+        _transport.PacketSpanReceived += OnPacket;
 
         _handshakeSent = false;
         _wasConnected = false;
@@ -826,7 +829,7 @@ public sealed partial class ClientNet : IDisposable
     //  Receive
     // =====================================================================================
 
-    private void OnPacket(int from, int channel, byte[] data)
+    private void OnPacket(int from, int channel, ReadOnlySpan<byte> data)
     {
         var r = new BitReader(data);
         var control = (NetControl)r.ReadByte();
@@ -877,8 +880,14 @@ public sealed partial class ClientNet : IDisposable
             case NetControl.RadarLinks: HandleRadarLinks(ref r); break;
             case NetControl.ClientInit: HandleClientInit(ref r); break;
             case NetControl.MapVote: HandleMapVote(ref r); break;
+            case NetControl.Weather:
+                if (Accepted && WeatherWire.Read(ref r) is { } weather)
+                    Weather = weather;
+                break;
             case NetControl.EditorOp: HandleEditorOp(ref r); break;
-            case NetControl.ModFrame: HandleModFrame(data); break;
+            case NetControl.EditorSnapshot: HandleEditorSnapshot(ref r); break;
+            case NetControl.EditorUndoState: HandleEditorUndoState(ref r); break;
+            case NetControl.ModFrame: HandleModFrame(data.ToArray()); break;
             case NetControl.JoinNotice:
                 if (Accepted && JoinNotice.Read(ref r) is { } notice)
                     JoinNoticeReceived?.Invoke(notice);
@@ -1064,6 +1073,9 @@ public sealed partial class ClientNet : IDisposable
 
     /// <summary>Effective server map fog, with explicit "none" distinguished from an absent value.</summary>
     public string ServerFog { get; private set; } = "";
+
+    /// <summary>The server's weather. Null until it sent one; the map's own keys count until then.</summary>
+    public WeatherOrder? Weather { get; private set; }
 
     /// <summary>QC <c>g_nexball_meter_period</c> — the nexball powershot meter cycle period.</summary>
     public float NexballMeterPeriod { get; private set; }
@@ -1386,6 +1398,76 @@ public sealed partial class ClientNet : IDisposable
     public event Action<string>? EditorOpReceived;
 
     /// <summary>
+    /// Raised with a complete compressed <see cref="VortexArena.Formats.Vmap.VmapSnapshotWire"/> document
+    /// snapshot sent by an editor host when joining a co-editing session.
+    /// </summary>
+    public event Action<byte[]>? EditorSnapshotReceived;
+
+    private readonly VortexArena.Formats.Vmap.VmapSnapshotWire.Reassembler _editorSnapshot = new();
+    private byte[]? _pendingEditorSnapshot;
+
+    /// <summary>True while a multi-chunk <see cref="NetControl.EditorSnapshot"/> transfer is in flight.</summary>
+    public bool IsReceivingEditorSnapshot => _editorSnapshot.IsReceiving;
+
+    /// <summary>Take any snapshot that arrived before <see cref="EditorSnapshotReceived"/> was wired.</summary>
+    public byte[]? TakePendingEditorSnapshot()
+    {
+        byte[]? snap = _pendingEditorSnapshot;
+        _pendingEditorSnapshot = null;
+        return snap;
+    }
+
+    private void HandleEditorSnapshot(ref BitReader r)
+    {
+        byte flags = (byte)r.ReadByte();
+        int totalBytes = (flags & VortexArena.Formats.Vmap.VmapSnapshotWire.FlagFirst) != 0 ? r.ReadLong() : 0;
+        int chunkLen = r.ReadUShort();
+        ReadOnlySpan<byte> chunk = r.ReadBytes(chunkLen);
+        if (r.BadRead)
+        {
+            _editorSnapshot.Reset();
+            return;
+        }
+
+        if (!_editorSnapshot.Feed(flags, totalBytes, chunk, out byte[]? completed, out string? error))
+        {
+            VortexArena.Common.Diagnostics.Log.Warn($"editor: dropped malformed host snapshot chunk ({error})");
+            return;
+        }
+
+        if (completed is null)
+            return;
+
+        if (EditorSnapshotReceived is { } handler)
+            handler(completed);
+        else
+            _pendingEditorSnapshot = completed;
+    }
+
+    /// <summary>Raised when the server updates this co-editor guest's personal undo/redo stack state.</summary>
+    public event Action<bool, bool, string?, string?>? EditorUndoStateReceived;
+
+    public bool GuestCanUndo { get; private set; }
+    public bool GuestCanRedo { get; private set; }
+    public string? GuestUndoLabel { get; private set; }
+    public string? GuestRedoLabel { get; private set; }
+
+    private void HandleEditorUndoState(ref BitReader r)
+    {
+        byte flags = (byte)r.ReadByte();
+        string undoLabel = r.ReadString();
+        string redoLabel = r.ReadString();
+        if (r.BadRead)
+            return;
+
+        GuestCanUndo = (flags & 1) != 0;
+        GuestCanRedo = (flags & 2) != 0;
+        GuestUndoLabel = string.IsNullOrEmpty(undoLabel) ? null : undoLabel;
+        GuestRedoLabel = string.IsNullOrEmpty(redoLabel) ? null : redoLabel;
+        EditorUndoStateReceived?.Invoke(GuestCanUndo, GuestCanRedo, GuestUndoLabel, GuestRedoLabel);
+    }
+
+    /// <summary>
     /// Longest op line we will reassemble. An op that large is not something a mapper produced, and without a
     /// ceiling a hostile server could grow this buffer for as long as it liked by never clearing the
     /// more-to-come flag.
@@ -1671,7 +1753,8 @@ public sealed partial class ClientNet : IDisposable
             _ownerTime = serverTime;
             Health = health;
             Armor = armor;
-            ActiveWeaponId = activeWeaponId;
+            // A server mod may add weapons this client has never heard of; to it, such a one is no weapon.
+            ActiveWeaponId = activeWeaponId < Registry<Weapon>.Count ? activeWeaponId : -1;
             RespawnTimeStat = respawnTimeStat;
             OwnerPressedKeys = ownerPressedKeys;
             PunchAngle = punchAngle;
@@ -1775,11 +1858,13 @@ public sealed partial class ClientNet : IDisposable
         Dictionary<int, NetEntityState>? entities = _snapHistory.DecodeSnapshot(ref r);
         if (entities is not null)
         {
+            bool hadBrushes = _brushModels.Count > 0;
             _brushModels.Clear();
             foreach (var (id, state) in entities)
                 if (state.Kind == NetEntityKind.BrushCollider)
                     _brushModels.Add(id, state);
-            BrushesChanged?.Invoke(_brushModels);
+            if (hadBrushes || _brushModels.Count > 0)
+                BrushesChanged?.Invoke(_brushModels);
         }
 
         // Fix B — POST-HITCH STALL HOLD (defense-in-depth for the spawn-rubberband; Fix A removes the pre-match-freeze
@@ -1869,7 +1954,7 @@ public sealed partial class ClientNet : IDisposable
                 && ((re.State.Flags ^ s.Flags) & NetEntityFlags.SpawnParity) != 0;
             re.State = s;
             bool teleported = (s.Flags & NetEntityFlags.Teleported) != 0;
-            var snap = new Snapshot { Time = serverTime, Origin = s.Origin, Angles = s.Angles };
+            var snap = new Snapshot { Time = serverTime, Origin = s.Origin, Angles = s.Angles, Lean = s.Lean };
             re.Interp.Note(snap, teleported, re.LastServerTime, _entityMovement?.MapWarpzones ?? WarpzoneTrace.AmbientManager,
                 respawned);
             re.LastServerTime = serverTime;
@@ -1923,15 +2008,20 @@ public sealed partial class ClientNet : IDisposable
     /// <paramref name="now"/> (origin + seam-safe blended angles). Returns false when interpolation is disabled
     /// or there is no sample.
     /// Interpolate slightly behind the latest server time for smoothness; here <paramref name="now"/> is
-    /// typically <see cref="LatestServerTime"/> (a one-snapshot delay falls out of the two-snapshot lerp).
+    /// typically <see cref="RenderNow"/>. Passing <see cref="LatestServerTime"/> selects the newest pose.
     /// </summary>
     public bool SampleRemote(int netId, float now, out NVec3 origin, out NVec3 angles)
+        => SampleRemote(netId, now, out origin, out angles, out _);
+
+    /// <inheritdoc cref="SampleRemote(int, float, out NVec3, out NVec3)"/>
+    public bool SampleRemote(int netId, float now, out NVec3 origin, out NVec3 angles, out NVec3 lean)
     {
         if (NoLerp)
         {
             // DP cl_nolerp 1: no two-snapshot interpolation — callers fall back to the raw newest state.
             origin = default;
             angles = default;
+            lean = default;
             return false;
         }
         if (_remotes.TryGetValue(netId, out RemoteEntity? re) && re.Interp.HasData)
@@ -1939,20 +2029,24 @@ public sealed partial class ClientNet : IDisposable
             Snapshot s = re.Interp.Sample(now);
             origin = s.Origin;
             angles = s.Angles;
+            lean = s.Lean;
             return true;
         }
         origin = default;
         angles = default;
+        lean = default;
         return false;
     }
 
-    /// <summary>Resolve the followed player's view pose, using the latest snapshot if interpolation is unavailable.</summary>
+    /// <summary>Resolve the followed player's view pose on <see cref="PlayerRenderTime"/> (interpolated across
+    /// snapshots, matching <see cref="ClientEntityView"/>), falling back to the latest snapshot when interpolation
+    /// is disabled or unavailable.</summary>
     internal bool TryGetFollowedPose(out NVec3 origin, out NVec3 angles)
     {
         int followId = SpectatingNetId;
         if (followId != 0)
         {
-            if (SampleRemote(followId, RemoteRenderTime, out origin, out angles))
+            if (SampleRemote(followId, PlayerRenderTime, out origin, out angles))
                 return true;
             if (TryGetViewedState(followId, out var state))
             {

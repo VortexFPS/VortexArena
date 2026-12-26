@@ -166,7 +166,10 @@ public static class NetProtocol
     /// VortexArena.Net.HandshakeWire.)
     /// v36: waypoint lookup id and display flags, plus per-viewer radar visibility.
     /// v37: render all inline movers from snapshots and honor NonSolidBrush in prediction.
-    public const uint ProtocolVersion = 37;
+    /// v38: player snapshots append the render-only lean offset under delta bit 29.
+    /// v39: the weather order.
+    /// v40: snapshots append the ragdolls of dead players under delta bit 30.
+    public const uint ProtocolVersion = 40;
 
     /// <summary>Ordered, reliable ENet channel — handshake, spawns/removes, notifications, scores.</summary>
     public const int ReliableChannel = 0;
@@ -378,11 +381,26 @@ public enum NetControl : byte
     /// <summary>Server to client, reliable replacement of dynamic map portals.</summary>
     WarpzoneState = 39,
 
+    /// <summary>Server → client (reliable): the weather, as a <c>WeatherOrder</c> on the server's clock. Sent on join
+    /// and when the weather is changed. Clients work out every moment of a change or a cycle themselves.</summary>
+    Weather = 40,
+
+    /// <summary>Server → joining co-editor (reliable, chunked): the host's current
+    /// <see cref="VortexArena.Formats.Vmap.VmapDocument"/> encoded via
+    /// <see cref="VortexArena.Formats.Vmap.VmapSnapshotWire"/>. Sent once when a remote peer joins an editor
+    /// session so mid-session joiners and saved <c>.vmap</c> hosts start with matching document state and IDs
+    /// before subsequent <see cref="EditorOp"/> broadcasts apply.</summary>
+    EditorSnapshot = 41,
+
+    /// <summary>Server → one co-editor guest (reliable): that guest's personal server-side undo/redo stack state
+    /// (canUndo, canRedo, undoLabel, redoLabel) so the guest HUD mirrors its own undo history.</summary>
+    EditorUndoState = 42,
+
     /// <summary>[T76] Replay host → viewer (reliable): the demo playhead jumped (seek, backward step, smooth rewind
     /// start/settle). Clear transients, maybe cut the camera, then silently re-apply the notification packets it
     /// carries. Layout: <see cref="VortexArena.Net.Replay.ReplayDiscontinuityWire"/> (which mirrors this value).
     /// Only a replay host or relay sends it; unknown to old clients (dispatch falls through harmlessly).</summary>
-    ReplayDiscontinuity = 40,
+    ReplayDiscontinuity = VortexArena.Net.Replay.ReplayDiscontinuityWire.ControlReplayDiscontinuity,
 
     /// <summary>[T78] Replay host → viewer (reliable): one RECORDED chat line, re-sent by demo playback (a recorded
     /// <see cref="ServerPrint"/> re-tagged by <c>VortexArena.Net.Demo.DemoEventIndex.RetagChat</c>, which mirrors
@@ -391,14 +409,14 @@ public enum NetControl : byte
     /// it; unknown to old clients (dispatch falls through harmlessly), so, like <see cref="ReplayDiscontinuity"/>, it
     /// does not bump <see cref="NetProtocol.ProtocolVersion"/> (a bump would change BuildParity and orphan every
     /// recorded demo).</summary>
-    ReplayChat = 41,
+    ReplayChat = VortexArena.Net.Demo.DemoEventIndex.ControlReplayChat,
 
     /// <summary>[T78 recorder gaps] Viewer → replay host (reliable): the recorded player this viewer follows, so the
     /// host sends that player's recorded HUD in the viewer's owner block, as a live server does for a spectator.
     /// Layout and validation: <see cref="VortexArena.Net.Replay.ReplayFollowWire"/> (which mirrors this value). Sent
     /// only to a server whose accept carried the replay flag; a host not serving a replay ignores it, and an older one
     /// drops the unknown id. No <see cref="NetProtocol.ProtocolVersion"/> bump (BuildParity would orphan every demo).</summary>
-    ReplayFollow = 42,
+    ReplayFollow = VortexArena.Net.Replay.ReplayFollowWire.ControlReplayFollow,
 
     /// <summary>[T80] Relay → viewer: the viewer's own DVR timeline (playhead, live edge, buffer start, speed, pause) or
     /// the marker ticks, for the replay control bar of a remote relay viewer. Layout and bounds:

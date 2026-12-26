@@ -31,6 +31,28 @@ public sealed class TraceService : ITraceService
         /// superset of the entities the move could touch; the trace applies the precise per-entity test.</summary>
         void EntitiesInBox(Vector3 mins, Vector3 maxs, List<Entity> results);
 
+        /// <summary>Solid-only broadphase (<see cref="Solid"/> &gt;= <see cref="Solid.BBox"/>). Defaults to
+        /// <see cref="EntitiesInBox"/> for custom providers.</summary>
+        void SolidEntitiesInBox(Vector3 mins, Vector3 maxs, List<Entity> results)
+            => EntitiesInBox(mins, maxs, results);
+
+        /// <summary>Optional zero-copy single-cell fast path for <see cref="SolidEntitiesInBox"/>.</summary>
+        bool TryGetSingleSolidCell(Vector3 mins, Vector3 maxs, out List<Entity>? cell)
+        {
+            cell = null;
+            return false;
+        }
+
+        /// <summary>Direct list of active <see cref="Solid.Bsp"/> entities, or null to fall back to
+        /// <see cref="EntitiesInBox"/>.</summary>
+        IReadOnlyList<Entity>? BspEntities => null;
+
+        /// <summary>Whether any active <see cref="Solid.Bsp"/> entity may carry slick surfaces.</summary>
+        bool HasAnyBspSlick => true;
+
+        /// <summary>Whether any active <see cref="Solid.Bsp"/> entity may carry liquid contents.</summary>
+        bool HasAnyBspLiquid => true;
+
         /// <summary>
         /// For a SOLID_BSP entity, return its brush model's collision brushes in MODEL-LOCAL space (origin-
         /// relative) and the entity's local→world transform (origin + angles, scale 1). The trace clips the
@@ -125,6 +147,7 @@ public sealed class TraceService : ITraceService
     // mid-sweep, so these are never re-entered within one Trace/PointContents call).
     private readonly List<Brush> _candidates = new(64);
     private readonly List<Entity> _entCandidates = new(64);   // entity-area-grid broadphase result for the sweep (D1)
+    private readonly List<Entity> _batchEnts = new(16);       // pre-filtered solid entities for TraceBatchFromOrigin
     private readonly List<Entity> _pcCandidates = new(16);    // entity-area-grid broadphase result for PointContents (D1)
 
     // The MOVING trace box is rebuilt every Trace via Brush.FromBox — a Brush + Vector3[8] + BrushPlane[6]
@@ -343,14 +366,20 @@ public sealed class TraceService : ITraceService
         Vector3 sweepMins, sweepMaxs;
         SweptBounds(start, end, mins, maxs, out sweepMins, out sweepMaxs);
 
-        // A box of no size is a point, and DP does not sweep a point against a collision triangle
-        // (Mod_CollisionBIH_TraceLine / TracePoint): see ClipLineToTriangle. No world built by default has one.
         bool pointBox = box.Sides.Length == 0;
         bool exact = DarkPlacesArithmetic;
-        if (exact && !pointBox) SetExactBox(box, start, end);
+        bool usePackedBih = exact && !pointBox && !_world.HasChunks
+            && box.IsAabb && box.Mins.X <= box.Maxs.X && box.Mins.Y <= box.Maxs.Y && box.Mins.Z <= box.Maxs.Z
+            && box.SurfaceFlags == 0 && box.Texture is null
+            && _world.PackedBih is not null;
 
-        if (_world.Bih is { } worldBih && !_world.HasChunks && _world.BihBrushes is { } bihBrushes)
+        if (usePackedBih)
         {
+            _world.PackedBih!.TraceSweptAabbExact(_world.BihWalker, start, end, mins, maxs, ref trace);
+        }
+        else if (_world.Bih is { } worldBih && !_world.HasChunks && _world.BihBrushes is { } bihBrushes)
+        {
+            if (exact && !pointBox) SetExactBox(box, start, end);
             Vector3 centre = (mins + maxs) * 0.5f;
             var visitor = new BihSweptVisitor
             {
@@ -377,6 +406,7 @@ public sealed class TraceService : ITraceService
         }
         else
         {
+            if (exact && !pointBox) SetExactBox(box, start, end);
             _candidates.Clear();
             _world.QuerySwept(start, end, mins, maxs, _candidates);
             for (int i = 0; i < _candidates.Count; i++)
@@ -416,14 +446,15 @@ public sealed class TraceService : ITraceService
             {
                 entMins -= new Vector3(15f, 15f, 15f);
                 entMaxs += new Vector3(15f, 15f, 15f);
+                // Gather over the grown box on both paths, retaining any larger Q1 hull bounds.
+                SweptBounds(start, end, entMins, entMaxs, out var grownMin, out var grownMax);
+                sweepMins = Vector3.Min(sweepMins, grownMin);
+                sweepMaxs = Vector3.Max(sweepMaxs, grownMax);
             }
             Brush entBox = (entMins == mins && entMaxs == maxs) ? box : BoxBrush(entMins, entMaxs);
 
             if (MissileGrowsOnlyAgainstMonsters && filter == MoveFilter.Missile)
             {
-                // DP: "create the bounding box of the entire move" from min(hullmins, clipmins2) / max(hullmaxs,
-                // clipmaxs2) - the grown box - and choose the box per entity in the loop.
-                SweptBounds(start, end, entMins, entMaxs, out sweepMins, out sweepMaxs);
                 ClipToEntities(ref trace, box, start, end, sweepMins, sweepMaxs, filter, ignore, mins, maxs, monsterBox: entBox);
             }
             else
@@ -438,6 +469,294 @@ public sealed class TraceService : ITraceService
 
     /// <summary>QC <c>checkpvs</c>: delegate to the BSP visibility set, or "visible" when the world is unvised.</summary>
     public bool CheckPvs(Vector3 viewpoint, Vector3 target) => Pvs?.IsInPvs(viewpoint, target) ?? true;
+
+    public bool HasSlickSurfaces => _world.HasSlickSurfaces || (_entities is not null && _entities.HasAnyBspSlick);
+
+    public bool HasLiquidBrushes => _world.HasLiquidBrushes || (_entities is not null && _entities.HasAnyBspLiquid);
+
+    public int PointLiquidContents(Vector3 point)
+    {
+        object? gate = ConcurrencyGate;
+        if (gate is null)
+            return PointLiquidContentsUnlocked(point);
+        if (!VortexArena.Common.Diagnostics.Prof.Enabled)
+        {
+            lock (gate)
+                return PointLiquidContentsUnlocked(point);
+        }
+        long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+        lock (gate)
+        {
+            GateWaitTicks += System.Diagnostics.Stopwatch.GetTimestamp() - t0;
+            return PointLiquidContentsUnlocked(point);
+        }
+    }
+
+    private int PointLiquidContentsUnlocked(Vector3 point)
+    {
+        int contents = _world.PointLiquidContents(point);
+        if (_entities is not null && _entities.HasAnyBspLiquid && _entities.BspEntities is { Count: > 0 } bspEnts)
+        {
+            for (int i = 0; i < bspEnts.Count; i++)
+            {
+                Entity touch = bspEnts[i];
+                if (touch.IsFreed || touch.Solid != Solid.Bsp) continue;
+                if (!CollisionWorld.BoxesOverlap(point, point, touch.Origin + touch.Mins, touch.Origin + touch.Maxs))
+                    continue;
+                if (_entities.TryGetEntityHullModel(touch, out Q1HullCollision? entHulls, out int hullModel, out EntityMatrix hullToWorld) && entHulls is not null)
+                {
+                    contents |= entHulls.PointContents(hullModel, hullToWorld.Inverted().TransformPoint(point)) & SuperContents.LiquidsMask;
+                    continue;
+                }
+                if (!_entities.TryGetEntityBrushModel(touch, out IReadOnlyList<Brush> localBrushes, out EntityMatrix toWorld) || localBrushes.Count == 0)
+                    continue;
+
+                Vector3 local = toWorld.Inverted().TransformPoint(point);
+                for (int b = 0; b < localBrushes.Count; b++)
+                {
+                    Brush mb = localBrushes[b];
+                    if (mb is not null && !mb.IsTriangle && (mb.Contents & SuperContents.LiquidsMask) != 0 && mb.ContainsPoint(local))
+                        contents |= mb.Contents & SuperContents.LiquidsMask;
+                }
+            }
+        }
+        return contents;
+    }
+
+    public bool TestBoxStartSolid(Vector3 pos, Vector3 mins, Vector3 maxs, MoveFilter filter, Entity? ignore)
+    {
+        object? gate = ConcurrencyGate;
+        if (gate is null)
+            return TestBoxStartSolidUnlocked(pos, mins, maxs, filter, ignore);
+        if (!VortexArena.Common.Diagnostics.Prof.Enabled)
+        {
+            lock (gate)
+                return TestBoxStartSolidUnlocked(pos, mins, maxs, filter, ignore);
+        }
+        long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+        lock (gate)
+        {
+            GateWaitTicks += System.Diagnostics.Stopwatch.GetTimestamp() - t0;
+            return TestBoxStartSolidUnlocked(pos, mins, maxs, filter, ignore);
+        }
+    }
+
+    private bool TestBoxStartSolidUnlocked(Vector3 pos, Vector3 mins, Vector3 maxs, MoveFilter filter, Entity? ignore)
+    {
+        if (!DarkPlacesArithmetic || _world.Hulls is not null || _world.HasChunks || mins == maxs
+            || filter == MoveFilter.NormalWithVisibleTriggers || filter == MoveFilter.HitModel || filter == MoveFilter.Missile
+            || _world.PackedBih is not { } packedBih)
+        {
+            return TraceUnlocked(pos, mins, maxs, pos, filter, ignore).StartSolid;
+        }
+
+        int hitMask = GenericHitMask(ignore);
+        Vector3 boxMin = pos + mins;
+        Vector3 boxMax = pos + maxs;
+        if (packedBih.TestBoxStartSolid(_world.BihWalker, boxMin, boxMax, hitMask))
+            return true;
+
+        if (filter == MoveFilter.WorldOnly || _entities is null)
+            return false;
+
+        if (filter == MoveFilter.NoMonsters && _entities.BspEntities is { } bspEnts)
+        {
+            if (bspEnts.Count == 0)
+                return false;
+            Vector3 qMin = boxMin - Vector3.One;
+            Vector3 qMax = boxMax + Vector3.One;
+            for (int i = 0; i < bspEnts.Count; i++)
+            {
+                Entity touch = bspEnts[i];
+                if (touch.IsFreed || touch.Solid != Solid.Bsp) continue;
+                if (ignore is not null && (touch == ignore || touch.Owner == ignore || ignore.Owner == touch))
+                    continue;
+                if (CollisionWorld.BoxesOverlap(qMin, qMax, touch.Origin + touch.Mins, touch.Origin + touch.Maxs))
+                    return TraceUnlocked(pos, mins, maxs, pos, filter, ignore).StartSolid;
+            }
+            return false;
+        }
+
+        return TraceUnlocked(pos, mins, maxs, pos, filter, ignore).StartSolid;
+    }
+
+    public void TraceBatchFromOrigin(Vector3 start, Vector3 mins, Vector3 maxs, ReadOnlySpan<Vector3> ends,
+        MoveFilter filter, Entity? ignore, Span<float> outFractions, Span<float> outNormalZs)
+    {
+        object? gate = ConcurrencyGate;
+        if (gate is null)
+        {
+            TraceBatchFromOriginUnlocked(start, mins, maxs, ends, filter, ignore, outFractions, outNormalZs);
+            return;
+        }
+        if (!VortexArena.Common.Diagnostics.Prof.Enabled)
+        {
+            lock (gate)
+                TraceBatchFromOriginUnlocked(start, mins, maxs, ends, filter, ignore, outFractions, outNormalZs);
+            return;
+        }
+        long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+        lock (gate)
+        {
+            GateWaitTicks += System.Diagnostics.Stopwatch.GetTimestamp() - t0;
+            TraceBatchFromOriginUnlocked(start, mins, maxs, ends, filter, ignore, outFractions, outNormalZs);
+        }
+    }
+
+    private void TraceBatchFromOriginUnlocked(Vector3 start, Vector3 mins, Vector3 maxs, ReadOnlySpan<Vector3> ends,
+        MoveFilter filter, Entity? ignore, Span<float> outFractions, Span<float> outNormalZs)
+    {
+        int n = ends.Length;
+        if (n == 0) return;
+
+        if (_world.Hulls is not null || _world.HasChunks || mins == maxs || filter != MoveFilter.Normal)
+        {
+            for (int i = 0; i < n; i++)
+            {
+                TraceResult tr = TraceUnlocked(start, mins, maxs, ends[i], filter, ignore);
+                outFractions[i] = tr.Fraction;
+                outNormalZs[i] = tr.Fraction >= 1f ? 0f : tr.PlaneNormal.Z;
+            }
+            return;
+        }
+
+        Brush box = BoxBrush(mins, maxs);
+        int hitMask = GenericHitMask(ignore);
+        bool exact = DarkPlacesArithmetic;
+        PackedBih? packedBih = exact && box.IsAabb && box.SurfaceFlags == 0 && box.Texture is null
+            ? _world.PackedBih
+            : null;
+
+        // Compute tight union bounds across all rays to share both the upper BIH root and entity broadphase.
+        Vector3 endMin = start, endMax = start;
+        for (int i = 0; i < n; i++)
+        {
+            endMin = Vector3.Min(endMin, ends[i]);
+            endMax = Vector3.Max(endMax, ends[i]);
+        }
+        Vector3 unionBoxMin = endMin + mins;
+        Vector3 unionBoxMax = endMax + maxs;
+        Vector3 unionSweepMin = unionBoxMin - Vector3.One;
+        Vector3 unionSweepMax = unionBoxMax + Vector3.One;
+
+        int rootNode = packedBih is not null ? packedBih.FindEnclosingNode(unionBoxMin, unionBoxMax) : -1;
+
+        // Gather and pre-filter solid entity candidates ONCE for all rays in the fan.
+        _batchEnts.Clear();
+        if (_entities is not null)
+        {
+            IReadOnlyList<Entity>? rawEnts;
+            if (_entities.TryGetSingleSolidCell(unionSweepMin, unionSweepMax, out List<Entity>? singleCell))
+            {
+                rawEnts = singleCell;
+            }
+            else
+            {
+                _entities.SolidEntitiesInBox(unionSweepMin, unionSweepMax, _entCandidates);
+                rawEnts = _entCandidates;
+            }
+            if (rawEnts is not null)
+            {
+                for (int i = 0; i < rawEnts.Count; i++)
+                {
+                    Entity touch = rawEnts[i];
+                    if (touch.IsFreed || touch.Solid < Solid.BBox) continue;
+                    if (ignore is not null && (touch == ignore || touch.Owner == ignore || ignore.Owner == touch))
+                        continue;
+                    if (!CollisionWorld.BoxesOverlap(unionSweepMin, unionSweepMax, touch.Origin + touch.Mins, touch.Origin + touch.Maxs))
+                        continue;
+                    _batchEnts.Add(touch);
+                }
+            }
+        }
+
+        CollisionBih.Walker? walker = packedBih is not null ? _world.BihWalker : null;
+        bool hasEnts = _batchEnts.Count > 0;
+
+        for (int i = 0; i < n; i++)
+        {
+            Vector3 end = ends[i];
+            var trace = new SweepState { Fraction = 1f, HitMask = hitMask };
+
+            if (packedBih is not null)
+            {
+                if (rootNode >= 0)
+                    packedBih.TraceSweptAabbExact(walker!, start, end, mins, maxs, ref trace, rootNode, ignoreStartContents: true);
+            }
+            else
+            {
+                if (exact) SetExactBox(box, start, end);
+                _candidates.Clear();
+                _world.QuerySwept(start, end, mins, maxs, _candidates);
+                for (int c = 0; c < _candidates.Count; c++)
+                {
+                    Brush candidate = _candidates[c];
+                    if (exact)
+                        TraceBrushVsBrushExact(ref trace, box, candidate, hitEnt: null);
+                    else
+                        TraceBrushVsBrush(ref trace, box, start, end, candidate, worldBrush: true, hitEnt: null);
+                }
+            }
+
+            if (hasEnts)
+            {
+                SweptBounds(start, end, mins, maxs, out Vector3 sweepMins, out Vector3 sweepMaxs);
+                for (int j = 0; j < _batchEnts.Count; j++)
+                {
+                    Entity touch = _batchEnts[j];
+                    Vector3 absMin = touch.Origin + touch.Mins;
+                    Vector3 absMax = touch.Origin + touch.Maxs;
+                    if (!CollisionWorld.BoxesOverlap(sweepMins, sweepMaxs, absMin, absMax))
+                        continue;
+
+                    if (touch.Solid == Solid.Bsp)
+                    {
+                        if (_entities!.TryGetEntityHullModel(touch, out Q1HullCollision? entHulls, out int hullModel, out EntityMatrix hullToWorld) && entHulls is not null)
+                        {
+                            SweepState own = new() { Fraction = 1f, HitMask = hitMask };
+                            Q1HullClip.Entity(ref own, entHulls, hullModel, hullToWorld, start, mins, maxs, end, touch);
+                            CombineTraces(ref trace, own, touch);
+                            continue;
+                        }
+                        if (_entities.TryGetEntityBrushModel(touch, out IReadOnlyList<Brush> localBrushes, out EntityMatrix toWorld))
+                        {
+                            if (localBrushes.Count == 0) continue;
+                            if (exact)
+                            {
+                                SweepState own = new() { Fraction = 1f, HitMask = hitMask };
+                                ClipToBrushModel(ref own, box, start, end, localBrushes, toWorld, touch);
+                                CombineTraces(ref trace, own, touch);
+                            }
+                            else
+                                ClipToBrushModel(ref trace, box, start, end, localBrushes, toWorld, touch);
+                            continue;
+                        }
+                        if (_entities.TryGetEntityMeshModel(touch, filter, out CollisionMesh? mesh, out EntityMatrix meshToWorld) && mesh is not null)
+                        {
+                            if (exact)
+                            {
+                                SweepState own = new() { Fraction = 1f, HitMask = hitMask };
+                                ClipToMesh(ref own, box, start, end, mesh, meshToWorld, touch);
+                                CombineTraces(ref trace, own, touch);
+                            }
+                            else
+                                ClipToMesh(ref trace, box, start, end, mesh, meshToWorld, touch);
+                            continue;
+                        }
+                    }
+
+                    if (exact)
+                        ClipToEntityBoxExactCombined(ref trace, box, start, end, touch);
+                    else
+                        TraceAabbVsEntityBox(ref trace, box, start, end, absMin, absMax, touch);
+                }
+            }
+
+            float fraction = trace.Fraction < 0f ? 0f : trace.Fraction;
+            outFractions[i] = fraction;
+            outNormalZs[i] = (fraction >= 1f || !trace.Hit) ? 0f : trace.PlaneNormal.Z;
+        }
+    }
 
     public int PointContents(Vector3 point)
     {
@@ -489,10 +808,19 @@ public sealed class TraceService : ITraceService
         // OR in the contents of any local brush that contains it. (Bounding-box entities don't contribute.)
         if (_entities != null)
         {
-            // Broadphase (D1): only entities whose footprint overlaps the point, not every solid entity. The
-            // SOLID_BSP + overlap filters below are unchanged, so the OR'd contents are identical.
-            _entities.EntitiesInBox(point, point, _pcCandidates);
-            var ents = _pcCandidates;
+            IReadOnlyList<Entity> ents;
+            if (_entities.BspEntities is { } bspEnts)
+            {
+                if (bspEnts.Count == 0)
+                    return contents;
+                ents = bspEnts;
+            }
+            else
+            {
+                // Broadphase (D1): only entities whose footprint overlaps the point, not every solid entity.
+                _entities.EntitiesInBox(point, point, _pcCandidates);
+                ents = _pcCandidates;
+            }
             for (int i = 0; i < ents.Count; i++)
             {
                 Entity touch = ents[i];
@@ -532,10 +860,35 @@ public sealed class TraceService : ITraceService
     {
         bool pointTrace = pointMins == pointMaxs;
         Brush plainBox = box;
-        // Broadphase (D1): only the entities whose footprint overlaps the swept AABB, not every solid entity.
-        // The precise BoxesOverlap + Solid/filter tests below are unchanged, so the clipped set is identical.
-        _entities!.EntitiesInBox(sweepMins, sweepMaxs, _entCandidates);
-        var ents = _entCandidates;
+        bool exact = DarkPlacesArithmetic;
+        IReadOnlyList<Entity> ents;
+        if (filter == MoveFilter.NoMonsters && _entities!.BspEntities is { } bspEnts)
+        {
+            if (bspEnts.Count == 0)
+                return;
+            ents = bspEnts;
+        }
+        else if (filter != MoveFilter.NormalWithVisibleTriggers)
+        {
+            if (_entities!.TryGetSingleSolidCell(sweepMins, sweepMaxs, out List<Entity>? singleCell))
+            {
+                if (singleCell is null || singleCell.Count == 0)
+                    return;
+                ents = singleCell;
+            }
+            else
+            {
+                _entities.SolidEntitiesInBox(sweepMins, sweepMaxs, _entCandidates);
+                ents = _entCandidates;
+            }
+        }
+        else
+        {
+            // Broadphase (D1): only the entities whose footprint overlaps the swept AABB, not every solid entity.
+            // The precise BoxesOverlap + Solid/filter tests below are unchanged, so the clipped set is identical.
+            _entities!.EntitiesInBox(sweepMins, sweepMaxs, _entCandidates);
+            ents = _entCandidates;
+        }
         for (int i = 0; i < ents.Count; i++)
         {
             Entity touch = ents[i];
@@ -600,7 +953,7 @@ public sealed class TraceService : ITraceService
             {
                 if (localBrushes.Count == 0)
                     continue;
-                if (DarkPlacesArithmetic)
+                if (exact)
                 {
                     SweepState own = new() { Fraction = 1f, HitMask = trace.HitMask };
                     ClipToBrushModel(ref own, box, start, end, localBrushes, toWorld, touch);
@@ -619,7 +972,7 @@ public sealed class TraceService : ITraceService
                 // "model->TracePoint ... else Collision_ClipTrace_Point(bodymins, bodymaxs)": see CollisionMesh.PointUsesBodyBox
                 if (!(box.Sides.Length == 0 && start == end && mesh.PointUsesBodyBox))
                 {
-                    if (DarkPlacesArithmetic)
+                    if (exact)
                     {
                         SweepState own = new() { Fraction = 1f, HitMask = trace.HitMask };
                         ClipToMesh(ref own, box, start, end, mesh, meshToWorld, touch);
@@ -631,18 +984,26 @@ public sealed class TraceService : ITraceService
                 }
             }
 
-            if (DarkPlacesArithmetic)
+            if (exact)
             {
-                SweepState own = new() { Fraction = 1f, HitMask = trace.HitMask };
-                ClipToEntityBoxExact(ref own, box, start, end, touch);
-                CombineTraces(ref trace, own, touch);
+                ClipToEntityBoxExactCombined(ref trace, box, start, end, touch);
                 continue;
             }
 
-            // The touched entity's bounding box becomes a static brush at its world position — refilled into the
-            // pooled box brush (no per-candidate allocation), except a degenerate point entity which needs a
-            // point brush (kept as a rare fresh alloc).
-            int bodyContents = touch.Solid == Solid.Corpse ? SuperContents.Corpse : SuperContents.Body;
+            TraceAabbVsEntityBox(ref trace, box, start, end, absMin, absMax, touch);
+        }
+    }
+
+    /// <summary>
+    /// Fast analytical 6-slab AABB-vs-AABB sweep for non-exact entity body boxes, preserving bit-exact
+    /// arithmetic and plane order with <see cref="Brush.RefillBox"/> + <see cref="TraceBrushVsBrush"/>.
+    /// </summary>
+    private void TraceAabbVsEntityBox(ref SweepState trace, Brush box, Vector3 start, Vector3 end,
+        Vector3 absMin, Vector3 absMax, Entity touch)
+    {
+        int bodyContents = touch.Solid == Solid.Corpse ? SuperContents.Corpse : SuperContents.Body;
+        if (absMin == absMax || !box.IsAabb)
+        {
             Brush other;
             if (absMin == absMax)
                 other = Brush.FromBox(absMin, absMax, bodyContents);
@@ -651,8 +1012,255 @@ public sealed class TraceService : ITraceService
                 Brush.RefillBox(_entBrush, absMin, absMax, bodyContents);
                 other = _entBrush;
             }
-
             TraceBrushVsBrush(ref trace, box, start, end, other, worldBrush: false, hitEnt: touch);
+            return;
+        }
+
+        Vector3 bMins = box.Sides.Length == 0 ? box.Points[0] : box.Mins;
+        Vector3 bMaxs = box.Sides.Length == 0 ? box.Points[0] : box.Maxs;
+        Vector3 move = end - start;
+
+        float enterFrac = -1f, leaveFrac = 1f, enterFrac2 = -1f;
+        int hitPlane = -1;
+        float impactDist = 0f;
+
+        // Exact Brush.FromBox plane order: (-X, +X, -Y, +Y, -Z, +Z).
+        // Plane 0: (-1, 0, 0), otherDist = -absMin.X
+        {
+            float od = -absMin.X;
+            float bs = (-bMaxs.X) + (-start.X);
+            float be = bs + (-move.X);
+            float sd = bs - od, ed = be - od;
+            if (sd > ed)
+            {
+                if (ed > 0f) return;
+                if (sd >= 0f)
+                {
+                    float imove = 1f / (sd - ed);
+                    float f = sd * imove;
+                    if (enterFrac < f)
+                    {
+                        enterFrac = f;
+                        if (enterFrac > leaveFrac) return;
+                        enterFrac2 = (sd - Collision.ImpactNudge) * imove;
+                        if (enterFrac2 >= trace.Fraction) return;
+                        hitPlane = 0;
+                        impactDist = od;
+                    }
+                }
+            }
+            else
+            {
+                if (sd >= 0f) return;
+                if (ed > 0f)
+                {
+                    float f = sd / (sd - ed);
+                    if (leaveFrac > f) { leaveFrac = f; if (enterFrac > leaveFrac) return; }
+                }
+            }
+        }
+        // Plane 1: (+1, 0, 0), otherDist = absMax.X
+        {
+            float od = absMax.X;
+            float bs = bMins.X + start.X;
+            float be = bs + move.X;
+            float sd = bs - od, ed = be - od;
+            if (sd > ed)
+            {
+                if (ed > 0f) return;
+                if (sd >= 0f)
+                {
+                    float imove = 1f / (sd - ed);
+                    float f = sd * imove;
+                    if (enterFrac < f)
+                    {
+                        enterFrac = f;
+                        if (enterFrac > leaveFrac) return;
+                        enterFrac2 = (sd - Collision.ImpactNudge) * imove;
+                        if (enterFrac2 >= trace.Fraction) return;
+                        hitPlane = 1;
+                        impactDist = od;
+                    }
+                }
+            }
+            else
+            {
+                if (sd >= 0f) return;
+                if (ed > 0f)
+                {
+                    float f = sd / (sd - ed);
+                    if (leaveFrac > f) { leaveFrac = f; if (enterFrac > leaveFrac) return; }
+                }
+            }
+        }
+        // Plane 2: (0, -1, 0), otherDist = -absMin.Y
+        {
+            float od = -absMin.Y;
+            float bs = (-bMaxs.Y) + (-start.Y);
+            float be = bs + (-move.Y);
+            float sd = bs - od, ed = be - od;
+            if (sd > ed)
+            {
+                if (ed > 0f) return;
+                if (sd >= 0f)
+                {
+                    float imove = 1f / (sd - ed);
+                    float f = sd * imove;
+                    if (enterFrac < f)
+                    {
+                        enterFrac = f;
+                        if (enterFrac > leaveFrac) return;
+                        enterFrac2 = (sd - Collision.ImpactNudge) * imove;
+                        if (enterFrac2 >= trace.Fraction) return;
+                        hitPlane = 2;
+                        impactDist = od;
+                    }
+                }
+            }
+            else
+            {
+                if (sd >= 0f) return;
+                if (ed > 0f)
+                {
+                    float f = sd / (sd - ed);
+                    if (leaveFrac > f) { leaveFrac = f; if (enterFrac > leaveFrac) return; }
+                }
+            }
+        }
+        // Plane 3: (0, +1, 0), otherDist = absMax.Y
+        {
+            float od = absMax.Y;
+            float bs = bMins.Y + start.Y;
+            float be = bs + move.Y;
+            float sd = bs - od, ed = be - od;
+            if (sd > ed)
+            {
+                if (ed > 0f) return;
+                if (sd >= 0f)
+                {
+                    float imove = 1f / (sd - ed);
+                    float f = sd * imove;
+                    if (enterFrac < f)
+                    {
+                        enterFrac = f;
+                        if (enterFrac > leaveFrac) return;
+                        enterFrac2 = (sd - Collision.ImpactNudge) * imove;
+                        if (enterFrac2 >= trace.Fraction) return;
+                        hitPlane = 3;
+                        impactDist = od;
+                    }
+                }
+            }
+            else
+            {
+                if (sd >= 0f) return;
+                if (ed > 0f)
+                {
+                    float f = sd / (sd - ed);
+                    if (leaveFrac > f) { leaveFrac = f; if (enterFrac > leaveFrac) return; }
+                }
+            }
+        }
+        // Plane 4: (0, 0, -1), otherDist = -absMin.Z
+        {
+            float od = -absMin.Z;
+            float bs = (-bMaxs.Z) + (-start.Z);
+            float be = bs + (-move.Z);
+            float sd = bs - od, ed = be - od;
+            if (sd > ed)
+            {
+                if (ed > 0f) return;
+                if (sd >= 0f)
+                {
+                    float imove = 1f / (sd - ed);
+                    float f = sd * imove;
+                    if (enterFrac < f)
+                    {
+                        enterFrac = f;
+                        if (enterFrac > leaveFrac) return;
+                        enterFrac2 = (sd - Collision.ImpactNudge) * imove;
+                        if (enterFrac2 >= trace.Fraction) return;
+                        hitPlane = 4;
+                        impactDist = od;
+                    }
+                }
+            }
+            else
+            {
+                if (sd >= 0f) return;
+                if (ed > 0f)
+                {
+                    float f = sd / (sd - ed);
+                    if (leaveFrac > f) { leaveFrac = f; if (enterFrac > leaveFrac) return; }
+                }
+            }
+        }
+        // Plane 5: (0, 0, +1), otherDist = absMax.Z
+        {
+            float od = absMax.Z;
+            float bs = bMins.Z + start.Z;
+            float be = bs + move.Z;
+            float sd = bs - od, ed = be - od;
+            if (sd > ed)
+            {
+                if (ed > 0f) return;
+                if (sd >= 0f)
+                {
+                    float imove = 1f / (sd - ed);
+                    float f = sd * imove;
+                    if (enterFrac < f)
+                    {
+                        enterFrac = f;
+                        if (enterFrac > leaveFrac) return;
+                        enterFrac2 = (sd - Collision.ImpactNudge) * imove;
+                        if (enterFrac2 >= trace.Fraction) return;
+                        hitPlane = 5;
+                        impactDist = od;
+                    }
+                }
+            }
+            else
+            {
+                if (sd >= 0f) return;
+                if (ed > 0f)
+                {
+                    float f = sd / (sd - ed);
+                    if (leaveFrac > f) { leaveFrac = f; if (enterFrac > leaveFrac) return; }
+                }
+            }
+        }
+
+        if (enterFrac > -1f)
+        {
+            if ((trace.HitMask & bodyContents) != 0)
+            {
+                trace.Fraction = Clamp01(enterFrac2);
+                trace.PlaneNormal = hitPlane switch
+                {
+                    0 => new Vector3(-1f, 0f, 0f),
+                    1 => new Vector3(1f, 0f, 0f),
+                    2 => new Vector3(0f, -1f, 0f),
+                    3 => new Vector3(0f, 1f, 0f),
+                    4 => new Vector3(0f, 0f, -1f),
+                    _ => new Vector3(0f, 0f, 1f),
+                };
+                trace.PlaneDist = impactDist;
+                trace.HitContents = bodyContents;
+                trace.HitSurfaceFlags = 0;
+                trace.HitTexture = null;
+                trace.Ent = touch;
+                trace.Hit = true;
+            }
+        }
+        else
+        {
+            trace.StartContents |= bodyContents;
+            if ((trace.HitMask & bodyContents) != 0)
+            {
+                trace.StartSolid = true;
+                if (leaveFrac < 1f)
+                    trace.AllSolid = true;
+            }
         }
     }
 
@@ -923,12 +1531,33 @@ public sealed class TraceService : ITraceService
             }
 
             // Plane dist of 'other' along this axis = furthest point of other in +axis direction.
-            float otherDist = FurthestDist(axis, other.Points);
+            float otherDist;
+            if (other.IsAabb && other.Mins.X <= other.Maxs.X && other.Mins.Y <= other.Maxs.Y && other.Mins.Z <= other.Maxs.Z)
+            {
+                float ox = axis.X >= 0f ? other.Maxs.X : other.Mins.X;
+                float oy = axis.Y >= 0f ? other.Maxs.Y : other.Mins.Y;
+                float oz = axis.Z >= 0f ? other.Maxs.Z : other.Mins.Z;
+                otherDist = ox * axis.X + oy * axis.Y + oz * axis.Z;
+            }
+            else
+            {
+                otherDist = FurthestDist(axis, other.Points);
+            }
 
             // Start/end distance: nearest point of the (translated) box minus otherDist.
-            // At t=0 the box is at boxStart; at t=1 it's at boxEnd. Translating a point set by 'd'
-            // shifts every projection by Dot(axis, d), so nearest(box + d) = nearest(box) + Dot(axis,d).
-            float boxNearestStart = NearestDist(axis, box.Points) + Vector3.Dot(axis, boxStart);
+            float boxNearest;
+            if (box.IsAabb && box.Mins.X <= box.Maxs.X && box.Mins.Y <= box.Maxs.Y && box.Mins.Z <= box.Maxs.Z)
+            {
+                float bx = axis.X >= 0f ? box.Mins.X : box.Maxs.X;
+                float by = axis.Y >= 0f ? box.Mins.Y : box.Maxs.Y;
+                float bz = axis.Z >= 0f ? box.Mins.Z : box.Maxs.Z;
+                boxNearest = bx * axis.X + by * axis.Y + bz * axis.Z;
+            }
+            else
+            {
+                boxNearest = NearestDist(axis, box.Points);
+            }
+            float boxNearestStart = boxNearest + Vector3.Dot(axis, boxStart);
             float boxNearestEnd = boxNearestStart + Vector3.Dot(axis, move);
 
             float startDist = boxNearestStart - otherDist;
@@ -1068,41 +1697,275 @@ public sealed class TraceService : ITraceService
         clip.StartContents |= trace.StartContents;
     }
 
-    // The six planes of Collision_ClipTrace_Box / Collision_ClipTrace_Point, refilled per entity.
-    private readonly Brush _cbox = new(new BrushPlane[6], Array.Empty<Vector3>(), Array.Empty<Vector3>(), 0, 0, isAabb: true, texture: null);
-
     /// <summary>
-    /// A box-shaped entity as DP clips against one: Collision_ClipTrace_Box (and Collision_ClipTrace_Point for
-    /// a point at rest), in the entity's own space - the move's ends less the entity's origin. The entity's
-    /// box is grown by the moving box ("cbox_planes[0].dist = cmaxs[0] - mins[0]" and so on) and the move's
-    /// origin is traced through it as a line; so a body of no size is still the size of the mover, and what
-    /// is compared are plane distances near zero rather than map coordinates.
+    /// Direct 6-slab analytical counterpart to DP's <c>Collision_ClipTrace_Box</c> + <see cref="CombineTraces"/>:
+    /// tests the exact same 6 axis-aligned planes <c>(+X, -X, +Y, -Y, +Z, -Z)</c> in exact IEEE-754 order with
+    /// zero scratch-brush plane writes, zero multiplies by 0, and immediate exit on miss.
     /// </summary>
-    private void ClipToEntityBoxExact(ref SweepState trace, Brush box, Vector3 start, Vector3 end, Entity touch)
+    private static void ClipToEntityBoxExactCombined(ref SweepState clip, Brush box, Vector3 start, Vector3 end, Entity touch)
     {
-        // the moving box's mins / maxs: a box brush keeps them as its bounds, a point brush as its point
-        Vector3 mins = box.Sides.Length == 0 ? box.Points[0] : box.Mins, maxs = box.Sides.Length == 0 ? box.Points[0] : box.Maxs;
         bool point = box.Sides.Length == 0;
-        // SV_TraceBox hands a point over already shifted by its offset, as a box of no size
+        Vector3 mins = point ? box.Points[0] : box.Mins;
+        Vector3 maxs = point ? box.Points[0] : box.Maxs;
         Vector3 offset = point ? mins : Vector3.Zero;
         if (point) mins = maxs = Vector3.Zero;
+
         Vector3 cmins = touch.Mins, cmaxs = touch.Maxs;
         int contents = touch.Solid == Solid.Corpse ? SuperContents.Corpse : SuperContents.Body;
-        BrushPlane[] p = _cbox.Sides;
-        p[0] = new BrushPlane(new Vector3(1, 0, 0), cmaxs.X - mins.X, 0, contents, null);
-        p[1] = new BrushPlane(new Vector3(-1, 0, 0), maxs.X - cmins.X, 0, contents, null);
-        p[2] = new BrushPlane(new Vector3(0, 1, 0), cmaxs.Y - mins.Y, 0, contents, null);
-        p[3] = new BrushPlane(new Vector3(0, -1, 0), maxs.Y - cmins.Y, 0, contents, null);
-        p[4] = new BrushPlane(new Vector3(0, 0, 1), cmaxs.Z - mins.Z, 0, contents, null);
-        p[5] = new BrushPlane(new Vector3(0, 0, -1), maxs.Z - cmins.Z, 0, contents, null);
-        _cbox.Contents = contents;
-        // Matrix4x4_Transform by the inverse of a translation
-        Vector3 localStart = start + offset - touch.Origin, localEnd = end + offset - touch.Origin;
-        float prevFrac = trace.Fraction;
-        if (point && start == end) TracePointVsBrushExact(ref trace, localStart, _cbox);
-        else TraceLineVsBrushExact(ref trace, localStart, localEnd, _cbox, touch);
-        // "transform plane": by a translation, the normal stays and the distance moves with the origin
-        if (trace.Fraction < prevFrac) trace.PlaneDist += DotExact(trace.PlaneNormal, touch.Origin);
+
+        float d0 = cmaxs.X - mins.X;
+        float d1 = maxs.X - cmins.X;
+        float d2 = cmaxs.Y - mins.Y;
+        float d3 = maxs.Y - cmins.Y;
+        float d4 = cmaxs.Z - mins.Z;
+        float d5 = maxs.Z - cmins.Z;
+
+        Vector3 ls = start + offset - touch.Origin;
+        Vector3 le = end + offset - touch.Origin;
+
+        if (ls == le)
+        {
+            if (ls.X - d0 > 0f || -ls.X - d1 > 0f
+                || ls.Y - d2 > 0f || -ls.Y - d3 > 0f
+                || ls.Z - d4 > 0f || -ls.Z - d5 > 0f)
+                return;
+            clip.StartContents |= contents;
+            if ((clip.HitMask & contents) != 0)
+            {
+                clip.StartSolid = true;
+                clip.AllSolid = true;
+            }
+            return;
+        }
+
+        float enterfrac = -1f, leavefrac = 1f, enterfrac2 = -1f;
+        int hitAxis = -1;
+        float hitDist = 0f;
+        const float fracLimit = 1f;
+
+        // Plane 0: (+1, 0, 0), dist = d0
+        {
+            float sd = ls.X - d0, ed = le.X - d0;
+            if (sd > ed)
+            {
+                if (ed > 0.0f) return;
+                if (sd > 0f)
+                {
+                    float imove = 1f / (sd - ed);
+                    float f = sd * imove;
+                    if (enterfrac < f)
+                    {
+                        enterfrac = f;
+                        if (enterfrac > leavefrac) return;
+                        enterfrac2 = (sd - Collision.ImpactNudge) * imove;
+                        if (enterfrac2 >= fracLimit) return;
+                        hitAxis = 0; hitDist = d0;
+                    }
+                }
+            }
+            else
+            {
+                if (sd > 0f) return;
+                if (ed > 0f)
+                {
+                    float f = sd / (sd - ed);
+                    if (leavefrac > f) { leavefrac = f; if (enterfrac > leavefrac) return; }
+                }
+            }
+        }
+        // Plane 1: (-1, 0, 0), dist = d1
+        {
+            float sd = -ls.X - d1, ed = -le.X - d1;
+            if (sd > ed)
+            {
+                if (ed > 0.0f) return;
+                if (sd > 0f)
+                {
+                    float imove = 1f / (sd - ed);
+                    float f = sd * imove;
+                    if (enterfrac < f)
+                    {
+                        enterfrac = f;
+                        if (enterfrac > leavefrac) return;
+                        enterfrac2 = (sd - Collision.ImpactNudge) * imove;
+                        if (enterfrac2 >= fracLimit) return;
+                        hitAxis = 1; hitDist = d1;
+                    }
+                }
+            }
+            else
+            {
+                if (sd > 0f) return;
+                if (ed > 0f)
+                {
+                    float f = sd / (sd - ed);
+                    if (leavefrac > f) { leavefrac = f; if (enterfrac > leavefrac) return; }
+                }
+            }
+        }
+        // Plane 2: (0, +1, 0), dist = d2
+        {
+            float sd = ls.Y - d2, ed = le.Y - d2;
+            if (sd > ed)
+            {
+                if (ed > 0.0f) return;
+                if (sd > 0f)
+                {
+                    float imove = 1f / (sd - ed);
+                    float f = sd * imove;
+                    if (enterfrac < f)
+                    {
+                        enterfrac = f;
+                        if (enterfrac > leavefrac) return;
+                        enterfrac2 = (sd - Collision.ImpactNudge) * imove;
+                        if (enterfrac2 >= fracLimit) return;
+                        hitAxis = 2; hitDist = d2;
+                    }
+                }
+            }
+            else
+            {
+                if (sd > 0f) return;
+                if (ed > 0f)
+                {
+                    float f = sd / (sd - ed);
+                    if (leavefrac > f) { leavefrac = f; if (enterfrac > leavefrac) return; }
+                }
+            }
+        }
+        // Plane 3: (0, -1, 0), dist = d3
+        {
+            float sd = -ls.Y - d3, ed = -le.Y - d3;
+            if (sd > ed)
+            {
+                if (ed > 0.0f) return;
+                if (sd > 0f)
+                {
+                    float imove = 1f / (sd - ed);
+                    float f = sd * imove;
+                    if (enterfrac < f)
+                    {
+                        enterfrac = f;
+                        if (enterfrac > leavefrac) return;
+                        enterfrac2 = (sd - Collision.ImpactNudge) * imove;
+                        if (enterfrac2 >= fracLimit) return;
+                        hitAxis = 3; hitDist = d3;
+                    }
+                }
+            }
+            else
+            {
+                if (sd > 0f) return;
+                if (ed > 0f)
+                {
+                    float f = sd / (sd - ed);
+                    if (leavefrac > f) { leavefrac = f; if (enterfrac > leavefrac) return; }
+                }
+            }
+        }
+        // Plane 4: (0, 0, +1), dist = d4
+        {
+            float sd = ls.Z - d4, ed = le.Z - d4;
+            if (sd > ed)
+            {
+                if (ed > 0.0f) return;
+                if (sd > 0f)
+                {
+                    float imove = 1f / (sd - ed);
+                    float f = sd * imove;
+                    if (enterfrac < f)
+                    {
+                        enterfrac = f;
+                        if (enterfrac > leavefrac) return;
+                        enterfrac2 = (sd - Collision.ImpactNudge) * imove;
+                        if (enterfrac2 >= fracLimit) return;
+                        hitAxis = 4; hitDist = d4;
+                    }
+                }
+            }
+            else
+            {
+                if (sd > 0f) return;
+                if (ed > 0f)
+                {
+                    float f = sd / (sd - ed);
+                    if (leavefrac > f) { leavefrac = f; if (enterfrac > leavefrac) return; }
+                }
+            }
+        }
+        // Plane 5: (0, 0, -1), dist = d5
+        {
+            float sd = -ls.Z - d5, ed = -le.Z - d5;
+            if (sd > ed)
+            {
+                if (ed > 0.0f) return;
+                if (sd > 0f)
+                {
+                    float imove = 1f / (sd - ed);
+                    float f = sd * imove;
+                    if (enterfrac < f)
+                    {
+                        enterfrac = f;
+                        if (enterfrac > leavefrac) return;
+                        enterfrac2 = (sd - Collision.ImpactNudge) * imove;
+                        if (enterfrac2 >= fracLimit) return;
+                        hitAxis = 5; hitDist = d5;
+                    }
+                }
+            }
+            else
+            {
+                if (sd > 0f) return;
+                if (ed > 0f)
+                {
+                    float f = sd / (sd - ed);
+                    if (leavefrac > f) { leavefrac = f; if (enterfrac > leavefrac) return; }
+                }
+            }
+        }
+
+        if (enterfrac > -1f)
+        {
+            if ((clip.HitMask & contents) != 0)
+            {
+                float frac = Clamp01(enterfrac2);
+                bool nearer = clip.HasExactFraction ? frac < clip.ExactFraction : frac < clip.Fraction;
+                if (nearer)
+                {
+                    float ie = 1.0f - enterfrac;
+                    float unit = ie + enterfrac;
+                    Vector3 wn = hitAxis switch
+                    {
+                        0 => new Vector3(unit, 0f, 0f),
+                        1 => new Vector3(-unit, 0f, 0f),
+                        2 => new Vector3(0f, unit, 0f),
+                        3 => new Vector3(0f, -unit, 0f),
+                        4 => new Vector3(0f, 0f, unit),
+                        _ => new Vector3(0f, 0f, -unit),
+                    };
+                    float wd = hitDist * ie + hitDist * enterfrac + DotExact(wn, touch.Origin);
+                    clip.HasExactFraction = false;
+                    clip.ExactFraction = 0.0;
+                    clip.Fraction = frac;
+                    clip.PlaneNormal = wn;
+                    clip.PlaneDist = wd;
+                    clip.Ent = touch;
+                    clip.HitContents = contents;
+                    clip.HitSurfaceFlags = 0;
+                    clip.HitTexture = null;
+                    clip.Hit = true;
+                }
+            }
+        }
+        else
+        {
+            clip.StartContents |= contents;
+            if ((clip.HitMask & contents) != 0)
+            {
+                clip.StartSolid = true;
+                if (leavefrac < 1f) clip.AllSolid = true;
+            }
+        }
     }
 
     /// <summary>Collision_TraceLineBrushFloat (collision.c:760): a line against a brush, by its planes alone.</summary>
@@ -1266,6 +2129,7 @@ public sealed class TraceService : ITraceService
     private readonly Vector3[] _exactStart = new Vector3[8], _exactEnd = new Vector3[8];
     private bool _exactIsAabb;
     private Vector3 _exactStartMin, _exactStartMax, _exactEndMin, _exactEndMax;
+    private Vector3 _exactSweepMin, _exactSweepMax;
     private readonly Brush _exactRotatedBox = new(new BrushPlane[6], new Vector3[8], new Vector3[3], 0, 0, isAabb: false, texture: null);
 
     // Collision_BrushForBox(start + mins, start + maxs) and the same at the end: the box where it is.
@@ -1278,6 +2142,8 @@ public sealed class TraceService : ITraceService
             _exactStartMax = box.Maxs + start;
             _exactEndMin = box.Mins + end;
             _exactEndMax = box.Maxs + end;
+            _exactSweepMin = Vector3.Min(_exactStartMin, _exactEndMin);
+            _exactSweepMax = Vector3.Max(_exactStartMax, _exactEndMax);
             return box;
         }
         _exactIsAabb = false;
@@ -1338,12 +2204,112 @@ public sealed class TraceService : ITraceService
         Vector3[] otherPoints = other.Points;
         if (otherPoints.Length == 0) return;
         bool isAabb = _exactIsAabb;
-        if (isAabb && (trace.HitMask & other.Contents) == 0
-            && !CollisionWorld.BoxesOverlap(_exactStartMin, _exactStartMax, other.Mins, other.Maxs))
-            return;
+        if (isAabb)
+        {
+            if (_exactSweepMin.X > other.Maxs.X || _exactSweepMax.X < other.Mins.X
+                || _exactSweepMin.Y > other.Maxs.Y || _exactSweepMax.Y < other.Mins.Y
+                || _exactSweepMin.Z > other.Maxs.Z || _exactSweepMax.Z < other.Mins.Z)
+                return;
+            if ((trace.HitMask & other.Contents) == 0
+                && !CollisionWorld.BoxesOverlap(_exactStartMin, _exactStartMax, other.Mins, other.Maxs))
+                return;
+        }
 
         Vector3[] startPoints = _exactStart, endPoints = _exactEnd;
         Vector3 startMin = _exactStartMin, startMax = _exactStartMax, endMin = _exactEndMin, endMax = _exactEndMax;
+
+        // Specialized fast path for ALL immutable world brushes and patch triangles against an axis-aligned
+        // moving trace box: precomputes all SAT planes (sides + box axes + normalized edge-cross axes and their
+        // furthest distances) once per brush, eliminating per-trace cross products, Math.Sqrt, and vertex loops
+        // while staying bit-for-bit identical in IEEE-754 operation order.
+        if (isAabb && !ReferenceEquals(other, _entBrush) && !ReferenceEquals(other, _meshTriangle)
+            && (other.IsAabb || other.HasAabbPlanes || (box.SurfaceFlags == 0 && box.Texture is null)))
+        {
+            Brush.AabbSatPlane[] planes = other.GetAabbSatPlanes();
+            int count = planes.Length;
+            float ef = -1f, lf = 1f, ef2 = -1f;
+            Vector3 impNormal = Vector3.Zero;
+            float impDist = 0f;
+            int impSurf = 0;
+            string? impTex = null;
+
+            for (int nplane = 0; nplane < count; nplane++)
+            {
+                ref readonly Brush.AabbSatPlane sp = ref planes[nplane];
+                float nx = sp.NX, ny = sp.NY, nz = sp.NZ;
+                float planeDist = sp.Dist;
+
+                float sx, ex, sy, ey, sz, ez;
+                if (nx >= 0f) { sx = startMin.X; ex = endMin.X; } else { sx = startMax.X; ex = endMax.X; }
+                if (ny >= 0f) { sy = startMin.Y; ey = endMin.Y; } else { sy = startMax.Y; ey = endMax.Y; }
+                if (nz >= 0f) { sz = startMin.Z; ez = endMin.Z; } else { sz = startMax.Z; ez = endMax.Z; }
+
+                float startdist = (sx * nx + sy * ny + sz * nz) - planeDist;
+                float enddist = (ex * nx + ey * ny + ez * nz) - planeDist;
+
+                if (startdist > enddist)
+                {
+                    if (enddist > 0.0f) return;
+                    if (startdist >= 0f)
+                    {
+                        float imove = 1f / (startdist - enddist);
+                        float f = startdist * imove;
+                        if (ef < f)
+                        {
+                            ef = f;
+                            if (ef > lf) return;
+                            ef2 = (startdist - Collision.ImpactNudge) * imove;
+                            if (ef2 >= trace.Fraction) return;
+                            float ie = 1.0f - ef;
+                            impNormal = new Vector3(nx * ie + nx * ef, ny * ie + ny * ef, nz * ie + nz * ef);
+                            impDist = planeDist * ie + planeDist * ef;
+                            impSurf = sp.SurfaceFlags;
+                            impTex = sp.Texture;
+                        }
+                    }
+                }
+                else
+                {
+                    if (startdist >= 0f) return;
+                    if (enddist > 0f)
+                    {
+                        float f = startdist / (startdist - enddist);
+                        if (lf > f)
+                        {
+                            lf = f;
+                            if (ef > lf) return;
+                        }
+                    }
+                }
+            }
+
+            if (ef > -1f)
+            {
+                if ((trace.HitMask & other.Contents) != 0)
+                {
+                    trace.HitContents = other.Contents;
+                    trace.HitSurfaceFlags = impSurf;
+                    trace.HitTexture = impTex;
+                    trace.Fraction = Clamp01(ef2);
+                    trace.PlaneNormal = impNormal;
+                    trace.PlaneDist = impDist;
+                    trace.Ent = hitEnt;
+                    trace.Hit = true;
+                }
+            }
+            else
+            {
+                trace.StartContents |= other.Contents;
+                if ((trace.HitMask & other.Contents) != 0)
+                {
+                    trace.StartSolid = true;
+                    if (lf < 1f) trace.AllSolid = true;
+                    trace.PlaneNormal = impNormal;
+                    trace.PlaneDist = impDist;
+                }
+            }
+            return;
+        }
         float[]? sideDists = !other.IsTriangle && !ReferenceEquals(other, _entBrush) ? other.GetSideFurthestDists() : null;
         int traceEdgeDirs = box.EdgeDirs.Length;
         int numplanes1 = other.Sides.Length;
@@ -1632,7 +2598,7 @@ public sealed class TraceService : ITraceService
     }
 
     /// <summary>Mutable accumulator threaded through the per-brush sweep (DP's trace_t under construction).</summary>
-    private struct SweepState
+    internal struct SweepState
     {
         public float Fraction;
         public bool Hit;

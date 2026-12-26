@@ -1,0 +1,9 @@
+.iris{--cy:#22d3ee;--bl:#1d9bf0;--ink:#0b0e13;--txt:#f2f5f7;--mut:#a3b0bc;--red:#ff5d55;--blu:#4ea8ff;--good:#7fe3a5;--warn:#ffb84d;--bad:#ff6b5e;font-family:Figtree;font-weight:560;color:var(--txt);font-size:21px;background:#0b0e13}
+.iris .big{font-weight:800;letter-spacing:-.025em;line-height:1}
+.iris .mut{color:var(--mut)}
+.iris .btn{height:72px;border-radius:36px;display:inline-flex;align-items:center;justify-content:center;padding:0 40px;font-size:27px;font-weight:720}
+.iris .btn.p{background:var(--cy);color:var(--ink)}.iris .btn.s{border:2px solid rgba(242,245,247,.45)}
+.iris .hs{text-shadow:0 0 3px rgba(5,8,12,.9),0 2px 8px rgba(5,8,12,.75)}
+.iris .disc{border-radius:50%;background:rgba(11,14,19,.8);display:flex;align-items:center;justify-content:center;position:absolute}
+.iris .pill{height:42px;border-radius:21px;background:rgba(11,14,19,.8);display:flex;align-items:center;gap:12px;padding:0 20px;font-size:20px;font-weight:640}
+.iris .wr{position:absolute;height:50px;display:flex;align-items:center;font-variant-numeric:tabular-nums}

@@ -190,6 +190,9 @@ public partial class EffectSystem : Node3D
     /// <summary>Faithful surface-splat decals (DP R_DecalSystem) — every particle mark draws here.</summary>
     public DecalSplats Splats { get; private set; } = null!;
 
+    /// <summary>Traces the static map on the main thread, without the server's entities or its lock. Null until a map is loaded.</summary>
+    internal TraceService? WorldTrace { get; private set; }
+
     /// <summary>
     /// Wire the map's static collision world so decal splats conform to the real brush faces (DP
     /// R_DecalSystem clips the mark against the surfaces around the impact). Call after map load with the
@@ -217,6 +220,7 @@ public partial class EffectSystem : Node3D
         // Local debris sweeps the same static world on the main thread. Casings and Raptor
         // fragments are points; ordinary model gibs pass their QC hull to the same tracer.
         var debrisTrace = new TraceService(world);
+        WorldTrace = debrisTrace;
         TraceResult TraceDebris(NVec3 from, NVec3 to, NVec3 halfSize)
             => debrisTrace.Trace(from, -halfSize, halfSize, to, MoveFilter.WorldOnly, null);
         DebrisTrace trace = TraceDebris;
@@ -723,6 +727,7 @@ public partial class EffectSystem : Node3D
     /// </summary>
     public Node3D? Spawn(string effectName, NVec3 origin, NVec3 velocity = default, float count = 1f, Color? color = null, ArcPath? path = null)
     {
+        using var spawnScope = VortexArena.Common.Diagnostics.Prof.Sample("effects.spawn");
         if (string.IsNullOrEmpty(effectName))
             return null;
 
@@ -1018,13 +1023,21 @@ public partial class EffectSystem : Node3D
         string name = ModelSpeciesEffects.Prefix(species) + "bloodshower";
         var cvars = VortexArena.Game.Menu.MenuState.Cvars;
         float quality = cvars.Has(ParticleCvars.Quality) ? cvars.GetFloat(ParticleCvars.Quality) : 1f;
-        if (!(quality > 0f) || !float.IsFinite(quality) || GetInfoBlocks(name) is not { Count: > 0 })
+        if (!(quality > 0f) || !float.IsFinite(quality) || GetInfoBlocks(name) is not { Count: > 0 } blocks)
             return;
         // new_te_bloodshower issues separate calls. Blocks with countabsolute depend on that count.
         // The stock settings slider spans 0–3 (0–150 calls). Bound extreme console values.
         int samples = (int)MathF.Ceiling(MathF.Min(50f * quality, 1024f));
+        float perCall = amount / 50f;
+        if (Router is { Faithful: { } faithful } router && router.IsFaithfulOnlyMode())
+        {
+            var rng = VisualRandom.Effects;
+            for (int i = 0; i < samples; i++)
+                faithful.Spawn(blocks, origin, PointParticleEmitter.RandomVec(rng) * 1200f, perCall, 0xFFFFFFFFu);
+            return;
+        }
         for (int i = 0; i < samples; i++)
-            Spawn(name, origin, PointParticleEmitter.RandomVec(VisualRandom.Effects) * 1200f, amount / 50f);
+            Spawn(name, origin, PointParticleEmitter.RandomVec(VisualRandom.Effects) * 1200f, perCall);
     }
 
     // --- decals / casings / model-gibs entry points (T20) -------------------------------------------

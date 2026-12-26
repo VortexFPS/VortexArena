@@ -30,7 +30,15 @@ public sealed class DemoControl
     /// <summary>Stop a per-client demo (clientId).</summary>
     public Action<int>? StopClientRecording { get; set; }
 
-    /// <summary>True while whole-server automatic recording is active. Manual recordings belong to the host.</summary>
+    /// <summary>Record this match even with <c>sv_autodemo</c> off: the host's player asked for it
+    /// (<c>cl_autodemo</c>). Set before <see cref="GameWorld.Boot"/>.</summary>
+    public bool AlsoRecord { get; set; }
+
+    /// <summary>Names the recording of a match from its map; without it <see cref="NameFor"/> is used, whose counter
+    /// only moves when event logs are written to files, so later matches would overwrite earlier ones.</summary>
+    public Func<string, string>? NameMatch { get; set; }
+
+    /// <summary>True while a whole-server automatic recording is active. Manual recordings belong to the host.</summary>
     public bool Recording { get; private set; }
 
     /// <summary>The name of the demo currently recording, or "" when idle.</summary>
@@ -54,13 +62,13 @@ public sealed class DemoControl
     {
         if (Recording)
             OnMatchEnd();
-        if (!Cvars.Bool("sv_autodemo"))
+        if (!Cvars.Bool("sv_autodemo") && !AlsoRecord)
             return;
 
         // The event-log counter only advances when file logging is enabled. The writer arbitrates
         // collisions (e.g. two hosts starting the same map in the same millisecond).
         _matchStartMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-        CurrentDemoName = NameFor(mapName, gametype, _matchStartMs);
+        CurrentDemoName = NameMatch?.Invoke(mapName) ?? NameFor(mapName, gametype, _matchStartMs);
         Recording = true;
         StartRecording?.Invoke(CurrentDemoName);
 

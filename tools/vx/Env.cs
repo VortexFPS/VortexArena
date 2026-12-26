@@ -37,8 +37,6 @@ internal static class Env
         Architecture.Arm => "arm32",
         Architecture.Ppc64le => "ppc64le",
         Architecture.LoongArch64 => "loongarch64",
-        // RiscV64 is deliberately absent: the enum member does not exist on net8.0, which is the TFM
-        // this tool is pinned to, and the fallback already yields "riscv64" for it.
         var other => other.ToString().ToLowerInvariant(),
     };
 

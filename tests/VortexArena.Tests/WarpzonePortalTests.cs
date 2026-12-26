@@ -99,10 +99,10 @@ public class WarpzonePortalTests
         // Sampling a shared-World3D SubViewport texture with `: source_color` forces an extra sRGB->linear
         // decode when r_darkplaces_colour = 1 (dp_framebuffer = 1), making portals much darker than the
         // direct view on the other side of the plane. Both linked portals and fixed cameras must sample
-        // portal_tex raw and route it through dp_fb(...) so both colour pipelines match the main camera.
+        // portal_tex raw and route it through dp_fb(...) (inside wz_shown) so both colour pipelines match the main camera.
         Assert.DoesNotContain("uniform sampler2D portal_tex : source_color", src);
         Assert.Contains("uniform sampler2D portal_tex : filter_linear, repeat_disable;", src);
-        Assert.Contains("ALBEDO = dp_fb(texture(portal_tex, dp_distort(uv, shift, vec2(textureSize(portal_tex, 0)))).rgb);", src);
+        Assert.Contains("ALBEDO = wz_shown(texture(portal_tex, dp_distort(uv, shift, vec2(textureSize(portal_tex, 0)))).rgb);", src);
         Assert.Contains("DpWaterModel.SafeDistortion", src);
         Assert.Contains("0.5 / size_px", DpWaterModel.SafeDistortion);
         Assert.Contains("clamp(base + shift", DpWaterModel.SafeDistortion);
@@ -110,8 +110,35 @@ public class WarpzonePortalTests
         Assert.Contains("texture(wz_normal_map, UV + wz_scroll * dp_time)", src);
         Assert.Contains("smoothstep(0.0, 6.0, min(edge.x, edge.y))", src);
         Assert.Contains("if (wz_match_view) { uv = SCREEN_UV; }", src);
-        Assert.Contains("ALBEDO = dp_fb(texture(portal_tex, UV).rgb);", src);
+        Assert.Contains("ALBEDO = wz_shown(texture(portal_tex, UV).rgb);", src);
         Assert.Contains("WorldTint.EnsureRegistered();", src);
+        Assert.Contains("vec3 c = dp_fb(display);", src);
+    }
+
+    [Theory]
+    [InlineData(0.0)]
+    [InlineData(0.02)]
+    [InlineData(0.18)]
+    [InlineData(0.5)]
+    [InlineData(1.0)]
+    public void ADecoratedMapsToneCurveIsTakenOffBeforeTheWindowIsDrawn(double light)
+    {
+        // Godot's filmic curve at white 1 (servers/rendering/renderer_rd/shaders/effects/tonemap.glsl).
+        static double Bend(double x) => (x * (0.88 * x + 0.06) + 0.002) / (x * (0.88 * x + 0.6) + 0.06) - 0.01 / 0.3;
+        double once = Bend(light) / Bend(1.0);
+
+        // The window shader's inverse, with the numbers it carries.
+        double y = once * 0.578355 + 0.0333333;
+        double a = 0.88 * (1.0 - y), b = 0.6 * (0.1 - y), c = 0.2 * (0.01 - 0.3 * y);
+        double back = Math.Max(0.0, (Math.Sqrt(Math.Max(0.0, b * b - 4.0 * a * c)) - b) / (2.0 * a));
+
+        Assert.Equal(light, back, 4);
+        string? src = PortalRendererSource();
+        if (src is null) return;
+        Assert.Contains("vec3 y = c * 0.578355 + 0.0333333;", src);
+        Assert.Contains("vec3 qa = 0.88 * (1.0 - y);", src);
+        Assert.Contains("vec3 qb = 0.6 * (0.1 - y);", src);
+        Assert.Contains("vec3 qc = 0.2 * (0.01 - 0.3 * y);", src);
     }
 
     [Fact]

@@ -1,60 +1,33 @@
 # Engine patches (custom Godot export template)
 
-The Windows and Linux release exports are built from a Godot 4.6.3 export template pinned in
-`engine.lock.json`, so the engine they ship is a recorded fact rather than whatever the build machine
-happened to have installed. The editor and C# tooling stay stock; only the template binary the export
-embeds is ours. Three of the four presets in `export_presets.cfg` set `custom_template/release`;
-`macos-client` is a declared exception, below.
+Every shipped build is exported with a Godot 4.6.3 export template pinned in `engine.lock.json`, so the
+engine it runs is a recorded fact rather than whatever the build machine happened to have installed. The
+editor and C# tooling stay stock; only the template binary the export embeds is ours.
 
-Only the **Windows** template differs from stock in behaviour: the patch set touches
-`platform/windows/` exclusively, so the Linux and macOS templates carry none of it and are equivalent
-to the official builds. Linux is pinned for **provenance**, which is weaker than the Windows guarantee
-but not nothing: a build from known inputs whose hash we can check.
-
-That asymmetry decides what can be verified where, and the differences are real rather than an
-unfinished job:
+All templates carry the cross-platform patches below. The mouse-input backport touches
+`platform/windows/` alone.
 
 | | Windows | Linux | macOS |
 | --- | --- | --- | --- |
-| template fetched + sha256 checked | yes | yes | n/a, not consumed |
-| `custom_template/release` gated before export | yes | yes | no, declared gap |
-| **shipped binary's content proves which engine** | **yes** | **no, and cannot** | **no, and cannot** |
+| template fetched, sha256 and form checked before export | yes | yes | yes |
+| **shipped binary's content proves which engine** | **yes** | **yes** | **yes** |
 
-There is no marker that could tell our Linux template from a stock one, because there is nothing
-different to find; requiring one would fail a perfectly good binary. So `verify-engine-template.py`
-prints `NOT CONTENT-VERIFIED` on those platforms and qualifies its summary line rather than implying a
-check it did not run. What covers Linux instead is the pre-export gate plus Godot's hard abort on a
-populated-but-missing template path, leaving only "Godot ignored a valid path" uncovered, versus the
-empty-field case, which is the one that fails silently.
+Since `vortex6`, `release-lost-device-report.patch` compiles the Vulkan lost-device breadcrumb text into
+every release template (stock builds omit it outside debug builds), so `verify-engine-template.py --binary`
+proves the patched engine on Windows, Linux, Linux ARM64, and macOS (Windows also checks `GetRawInputBuffer`
+from the mouse-input backport). Every preset is also checked before export (`--preset-config`).
 
-### macOS is not pinned, and pinning it as published would break the build
+### The macOS template is a zip
 
-Windows and Linux go through `EditorExportPlatformPC`, which takes the template **binary**, copies it
-and appends the pck. macOS does not: `platform/macos/export/export_plugin.cpp` calls `unzOpen2()` on
-`custom_template/release` and reads entries under `macos_template.app/`, i.e. it wants the
-**`macos.zip` form**. The asset we publish is the raw `lipo` output — first bytes `ca fe ba be`, a
-Mach-O fat binary. (Verified against the 4.6.3 editor binary, which carries `macos.zip`,
-`macos_template.app/` and `Could not find template app to export: "%s".` in that order, and against the
-published asset's leading bytes.)
+Windows and Linux take the template **binary**, copy it and append the pck. macOS does not:
+`platform/macos/export/export_plugin.cpp` opens `custom_template/release` as a zip and reads entries under
+`macos_template.app/`. `tools/make-macos-template-zip.py` wraps the raw universal binary from `lipo` in
+Godot's empty app bundle. Pointing the preset at the raw binary stops the export with "Could not find
+template app to export"; it does not fall back to stock.
 
-Pointing `macos-client` at it therefore does **not** fall back to stock. It aborts the export at
-"Creating app bundle", and because the macOS release job is `continue-on-error` the macOS build would
-vanish from the release without failing anything — a worse silence than the empty field, since a green
-run would be hiding a missing artifact rather than a mis-built one.
-
-So the field is empty on purpose and the reason lives in `engine.lock.json` under `unpinned_presets`,
-where the tooling reports it as `KNOWN GAP` on every run instead of leaving a blank nobody reads.
-Nothing is lost in behaviour: the patch set is Windows-only, so the stock macOS template is exactly
-what a pinned one would have been. What is lost is the ability to say which template a macOS build
-used. To close it: take the official Godot 4.6.3 mono `macos.zip`, replace
-`macos_template.app/Contents/MacOS/godot_macos_release.universal` with our `lipo` output, publish that,
-and re-pin `filename` / `sha256` / `template_form` together.
-
-`verify-engine-template.py --preset-config` asserts the pinned file's **form** as well as its hash,
-because a sha256 says the bytes are the ones we published and says nothing about whether Godot can open
-them. `--audit-presets` asserts every preset is either pinned or declared: the per-preset gates are
-invoked by name from `ci/ci.sh` and `release.yml`, so a preset added later would otherwise be gated by
-no step at all, with every job still green.
+`verify-engine-template.py --preset-config` therefore asserts the pinned file's **form** as well as its
+hash. `--audit-presets` asserts every preset is pinned, declared a gap, or declared built from source, so a
+preset added later cannot go unchecked.
 
 ## Current patches
 
@@ -121,8 +94,7 @@ no step at all, with every job still green.
   Vulkan (and a fatal OOB crash in GLES3). Cross-platform (`modules/`), no binary marker; verify
   behaviourally under `thread_model=2`.
 
-- **godot-4.6.3-rd-ownership-after-render-thread.patch** (2026-12-20, **not yet in any published
-  template**; ships in the next rebuild) — backport of
+- **godot-4.6.3-rd-ownership-after-render-thread.patch** (2026-12-20, template `vortex4`) — backport of
   [godotengine/godot#126350](https://github.com/godotengine/godot/pull/126350) (merged to `master`
   2026-12-11, milestone 4.9; fixes [#119000](https://github.com/godotengine/godot/issues/119000)).
   `RenderingServerDefault::finish()` in `servers/rendering/rendering_server_default.cpp` now calls
@@ -138,10 +110,61 @@ no step at all, with every job still green.
   upstream is the missing `#ifdef RD_ENABLED`: 4.6.3 uses `RenderingDevice` unguarded in the same file.
   Drop it at 4.9, or earlier if it is cherry-picked to 4.8.x.
 
+- **godot-4.6.3-csharp-released-handle.patch** (2026-12-22, template `vortex5`) — our own fix, not
+  an upstream backport. In `modules/mono/csharp_script.cpp`, `_instance_binding_free_callback` and
+  `_instance_binding_reference_callback` now skip a C# wrapper handle that is already released. Without it,
+  a reference-counted object that native code takes up again after its C# wrapper was collected logs
+  `System.InvalidOperationException: Handle is not initialized`; the object itself is unharmed. Built for Windows
+  x86_64 and tested as an editor and as a release template. Cross-platform (`modules/mono/`), no binary marker.
+  Verify it with the reproduction in `planning/csharp-handle-error-2026-12-22.md`: three errors without the patch,
+  none with it. Drop it when upstream checks the handle in both functions.
+
+- **godot-4.6.3-rd-buffer-sync-and-depth-copy.patch** (2026-12-24, template `vortex6`; TAA copy added
+  2026-12-25, template `vortex7`) — four mistakes in how the renderer talks to Vulkan, all reported by
+  the Vulkan validation layer (the Khronos tool that checks a program's Vulkan calls) during a match.
+  Vulkan leaves the result of each undefined. They were found while looking into a graphics-card hang;
+  nothing proves that any of them caused it.
+  - *Depth copy* (`servers/rendering/renderer_rd/renderer_scene_render_rd.cpp`). The copy of the depth
+    buffer that shaders read used `copy_to_rect`, whose compute shader declares an `rgba16f` image,
+    while the target is `r32f`. It now uses `copy_depth_to_rect`, Godot's own variant for this. `master`
+    has the same change, so drop this part at the first engine that contains it.
+  - *TAA motion-vector copy* (`servers/rendering/renderer_rd/shaders/effects/copy.glsl`,
+    `effects/copy_effects.h/.cpp`, `effects/taa.cpp`). With TAA on, `TAA::process` copied `velocity_buffer`
+    into `prev_velocity` (`R16G16_SFLOAT`) via `copy_to_rect`, whose shader declares `rgba16f`. Adds
+    `COPY_MODE_SIMPLY_COPY_RG16F` (`DST_IMAGE_RG16F` -> `layout(rg16f)`) and `CopyEffects::copy_rg16f_to_rect`,
+    and switches `TAA::process` to it.
+  - *SSIL image format* (`ssil.glsl`, `ssil_blur.glsl`, `ssil_interleave.glsl` under
+    `servers/rendering/renderer_rd/shaders/effects/`). Screen-space indirect lighting declared four of
+    its images `rgba16` (whole numbers scaled to 0..1) while the textures are `RGBA16F` (floating
+    point). They now say `rgba16f`, the same four lines as `master`.
+  - *Buffer ordering* (`servers/rendering/rendering_device_graph.cpp`). The render graph forgets a
+    buffer's last writer at the start of each frame, so a buffer written in two consecutive frames with
+    no read between them got no barrier, and the two writes could overlap on the card. The first
+    write of a frame now gets one when the previous use was also a write. `master` still has the
+    mistake. An upstream candidate.
+
+  Cross-platform (`servers/`), no binary marker. To verify: run a match with SSIL and TAA on, with
+  `VK_LAYER_KHRONOS_validation` and synchronization validation enabled, and raise the layer's
+  `duplicate_message_limit` (it otherwise stops after a few copies of a message, and frequent messages
+  hide rare ones). There should be no `SYNC-HAZARD-WRITE-AFTER-WRITE` on `vkCmdCopyBuffer`, and no
+  `Undefined-Value-StorageImage-FormatMismatch-ImageView` naming `VK_FORMAT_R32_SFLOAT` (depth),
+  `VK_FORMAT_R16G16_SFLOAT` (TAA motion vectors), or `Rgba16` (SSIL).
+
+- **godot-4.6.3-release-lost-device-report.patch** (2026-12-24, template `vortex6`) — a release
+  build that loses the graphics device now prints what the card was doing. Godot marks each render pass
+  with a "breadcrumb" and lists the last ones when the device is lost, but compiles that into debug
+  builds only, so a player's log used to end at `Vulkan device was lost`. The patch removes those
+  `DEBUG_ENABLED` guards from `rendering_device_graph.h/.cpp` and
+  `drivers/vulkan/rendering_device_driver_vulkan.h/.cpp`, and lets a release build take
+  `--accurate-breadcrumbs` (`core/config/engine.h/.cpp`, `main/main.cpp`). Two limits: only render
+  passes are marked, not compute work, and the list is approximate unless the game is started with
+  `--accurate-breadcrumbs`, which is slower. Vulkan only; Metal and Direct3D 12 ignore the marks. A deliberate deviation from
+  upstream, so re-check the guards on every engine upgrade.
+
 ## Rebuilding the template
 
-**Use `tools/build-engine.sh`** (`./vx build-engine`). It is the executable copy of
-`.github/workflows/build-engine-template.yml` — same tag, same patch set, same scons flags, same order —
+**Use `tools/build-engine.sh`** (`./vx build-engine`). It is the executable copy of the
+[`build-templates` workflow in VortexEngine](https://github.com/VortexFPS/VortexEngine/blob/main/.github/workflows/build-templates.yml) — same tag, same patch set, same scons flags, same order —
 and it also builds the editor, which the workflow does only as a means to the C# glue:
 
 ```bash
@@ -230,20 +253,13 @@ python tools/data/fetch-engine-template.py          # every pinned platform; --o
 The filenames the fetcher writes are exactly the ones the presets name, so a fetch followed by an export
 needs no manual step. `ci/ci.sh --export` does the fetch itself.
 
-Templates for all three platforms are published at
-[`engine-4.6.3-stable-vortex1`](https://github.com/VortexFPS/VortexArena/releases/tag/engine-4.6.3-stable-vortex1),
-deliberately as a **prerelease** — GitHub resolves `releases/latest` to the newest non-prerelease, and the
-launcher's update feed reads `/releases/latest/download/latest.json`. The macOS asset is published and
-hash-pinned but consumed by no preset, for the form reason above; fetching it is harmless and pointless.
+Templates are published in [VortexFPS/VortexEngine](https://github.com/VortexFPS/VortexEngine/releases),
+which also holds the workflow that builds them. They used to be prereleases of this repository, where the
+launcher, searching for the newest game build, picked an engine release instead (2026-12-22). The older
+releases stay here because older commits pin them.
 
-**Widened 2026-07-31.** Until then only `windows-client` set the field and the other three presets were
-empty, which meant Linux players and every dedicated server ran whatever stock template the build
-machine had. The Linux template carries no patches either way, so this bought provenance rather than a
-behaviour change, but it also closed the case where a future cross-platform patch would have missed
-those presets silently. `linux-dedicated` is pinned too, deliberately: it consumes the same file
-`linux-client` already fetches, so it costs nothing, and leaving it unpinned re-creates the hole in the
-place hardest to notice. `macos-client` was pinned in the same pass and **corrected the same day** once
-the exporter's zip requirement was measured — that is the declared gap above, not an oversight.
+Every shipped preset is pinned. The macOS file is a zip because Godot's macOS exporter opens one:
+`tools/make-macos-template-zip.py` wraps the raw universal binary in Godot's empty app bundle.
 
 The paragraph below describes the OLD arrangement and is kept because its failure analysis still applies
 to anyone who points the field somewhere by hand:

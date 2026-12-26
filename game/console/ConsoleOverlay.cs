@@ -97,6 +97,7 @@ public partial class ConsoleOverlay : CanvasLayer
     {
         Layer = 128;                              // above the menu (10), HUD (5), engine overlay (120)
         ProcessMode = ProcessModeEnum.Always;     // usable even while the in-game menu pauses the tree
+        SetProcess(false);                        // toggled on while Open() so closed console does 0 per-frame work
         BuildUi();
 
         // Subscribe to the Log facade's ALWAYS-ON ring buffer. The buffer captures every Log.* call BEFORE the
@@ -1047,6 +1048,7 @@ public partial class ConsoleOverlay : CanvasLayer
             return;
         VortexArena.Game.Client.CanvasLayerDetach.SetActive(this, true);
         _panel.Visible = true;
+        SetProcess(true);
         ConsoleState.IsOpen = true;               // freezes the play path's polled input + fires release-all
         MouseCapture.SetWantCapture(false);        // free the cursor for typing (focus-gated in MouseCapture)
         _input.Clear();
@@ -1060,6 +1062,7 @@ public partial class ConsoleOverlay : CanvasLayer
         if (!IsOpen)
             return;
         _panel.Visible = false;
+        SetProcess(false);
         VortexArena.Game.Client.CanvasLayerDetach.SetActive(this, false);
         ConsoleState.IsOpen = false;
         _output.Deselect();

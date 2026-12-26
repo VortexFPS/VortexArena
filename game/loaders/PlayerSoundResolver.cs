@@ -28,8 +28,13 @@ namespace VortexArena.Game.Loaders;
 public static class PlayerSoundResolver
 {
     // Parsed manifests, keyed by their VFS vpath (default.sounds + each model's .sounds). null = parsed-but-absent.
-    private static readonly Dictionary<string, Dictionary<string, ModelSound>?> _cache =
+    private static volatile Dictionary<string, Dictionary<string, ModelSound>?> _cache =
         new(StringComparer.Ordinal);
+
+    internal static void Invalidate(VirtualFileSystem vfs)
+    {
+        if (_vfs == vfs) _cache = new(StringComparer.Ordinal);
+    }
 
     private static VirtualFileSystem? _vfs;
     private static Random _rng => VisualRandom.Sounds; // [T65] the sound visual stream (seeded in replay/capture)
@@ -44,7 +49,7 @@ public static class PlayerSoundResolver
     public static void Install(VirtualFileSystem? vfs)
     {
         _vfs = vfs;
-        _cache.Clear();
+        _cache = new(StringComparer.Ordinal);
         Sounds.ModelSoundResolver = vfs is null ? null : Resolve;
     }
 
@@ -78,7 +83,8 @@ public static class PlayerSoundResolver
 
     private static Dictionary<string, ModelSound>? GetManifest(string vpath)
     {
-        if (_cache.TryGetValue(vpath, out Dictionary<string, ModelSound>? cached))
+        var cache = _cache;
+        if (cache.TryGetValue(vpath, out Dictionary<string, ModelSound>? cached))
             return cached;
 
         Dictionary<string, ModelSound>? map = null;
@@ -97,7 +103,7 @@ public static class PlayerSoundResolver
             }
         }
 
-        _cache[vpath] = map;
+        cache[vpath] = map;
         return map;
     }
 }

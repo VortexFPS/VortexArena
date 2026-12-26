@@ -1,0 +1,19 @@
+@font-face{font-family:Archivo;src:url(fonts/archivo.woff2);font-weight:100 900;font-stretch:62% 125%}
+@font-face{font-family:Saira;src:url(fonts/saira.woff2);font-weight:100 900;font-stretch:50% 125%}
+@font-face{font-family:Figtree;src:url(fonts/figtree.woff2);font-weight:300 900}
+@font-face{font-family:SofiaXC;src:url(fonts/sofiaxc.woff2);font-weight:1 1000}
+@font-face{font-family:SofiaSC;src:url(fonts/sofiasc.woff2);font-weight:1 1000}
+@font-face{font-family:PlexC;src:url(fonts/plexc400.woff2);font-weight:400}
+@font-face{font-family:PlexC;src:url(fonts/plexc500.woff2);font-weight:500}
+@font-face{font-family:PlexC;src:url(fonts/plexc600.woff2);font-weight:600}
+@font-face{font-family:PlexC;src:url(fonts/plexc700.woff2);font-weight:700}
+@font-face{font-family:Stencil;src:url(fonts/stencil.woff2)}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{width:1920px;height:1080px;overflow:hidden;background:#000}
+#s{position:relative;width:1920px;height:1080px;overflow:hidden;font-variant-numeric:tabular-nums}
+#s .a{position:absolute}
+.bg{position:absolute;inset:0;background-size:cover;background-position:center}
+.i{display:inline-block;background:currentColor;-webkit-mask:var(--m) center/contain no-repeat;mask:var(--m) center/contain no-repeat;flex:none}
+.row{display:flex;align-items:center}.col{display:flex;flex-direction:column}.sp{flex:1}
+table{border-collapse:collapse}
+svg{display:block;overflow:visible}

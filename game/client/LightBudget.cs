@@ -93,6 +93,8 @@ public sealed partial class LightBudget : Node
     private readonly List<Entry> _lights = new();
     private readonly Dictionary<ulong, Entry> _byId = new();
     private readonly List<Entry> _ranked = new();
+    private readonly List<(Light3D Light, float Range)> _litScratch = new(16);
+    private readonly List<(Light3D Light, float Corona, float Size)> _coronaScratch = new(16);
     private readonly DpDynamicLightBuffer.PackedLight[] _packed = new DpDynamicLightBuffer.PackedLight[DpDynamicLightBuffer.MaxLights];
 
     /// <summary>Live counts, for the console/HUD readout and for tests.</summary>
@@ -405,12 +407,14 @@ public sealed partial class LightBudget : Node
 
     /// <summary>
     /// (N2) The lights that are actually lit this frame, with their reach - for the per-entity dynamic-light
-    /// probe. Yields the budget OWN view of visibility, so a light the cap hid does not keep contributing.
+    /// probe. Returns a reusable list (zero iterator allocation per call).
     /// </summary>
-    public IEnumerable<(Light3D Light, float Range)> Lit()
+    public List<(Light3D Light, float Range)> Lit()
     {
-        foreach (Entry e in _ranked)
+        _litScratch.Clear();
+        for (int i = 0; i < _ranked.Count; i++)
         {
+            Entry e = _ranked[i];
             if (!e.BudgetVisible || !GodotObject.IsInstanceValid(e.Light))
                 continue;
             float range = e.Light switch
@@ -420,22 +424,26 @@ public sealed partial class LightBudget : Node
                 _ => 0f,
             };
             if (range > 0f)
-                yield return (e.Light, range);
+                _litScratch.Add((e.Light, range));
         }
+        return _litScratch;
     }
 
     /// <summary>
-    /// (F2) The lights that are visible this frame AND carry a corona, for the flare renderer. Yields the
-    /// budget's OWN view of visibility, so a light the cap hid does not keep flaring.
+    /// (F2) The lights that are visible this frame AND carry a corona, for the flare renderer. Returns a
+    /// reusable list (zero iterator allocation per frame).
     /// </summary>
-    public IEnumerable<(Light3D Light, float Corona, float Size)> Coronas()
+    public List<(Light3D Light, float Corona, float Size)> Coronas()
     {
-        foreach (Entry e in _ranked)
+        _coronaScratch.Clear();
+        for (int i = 0; i < _ranked.Count; i++)
         {
+            Entry e = _ranked[i];
             if (e.Corona <= 0f || !e.BudgetVisible || !GodotObject.IsInstanceValid(e.Light))
                 continue;
-            yield return (e.Light, e.Corona, e.CoronaSize);
+            _coronaScratch.Add((e.Light, e.Corona, e.CoronaSize));
         }
+        return _coronaScratch;
     }
 
     /// <summary>One-line status for the console (`r_lightbudget`) and the perf HUD.</summary>

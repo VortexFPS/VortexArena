@@ -69,7 +69,7 @@ public static class DemoEventIndex
     public const byte ControlFireballBlast = 28;
     /// <summary>[T78] The replay-only re-tag of a recorded <see cref="ControlServerPrint"/> (mirror of
     /// <c>NetControl.ReplayChat</c>).</summary>
-    public const byte ControlReplayChat = 41;
+    public const byte ControlReplayChat = 44;
 
     /// <summary>Classify a recorded event packet by its leading control byte.</summary>
     public static DemoEventKind Classify(ReadOnlySpan<byte> packet)

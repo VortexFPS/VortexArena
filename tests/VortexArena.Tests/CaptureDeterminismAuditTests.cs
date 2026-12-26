@@ -35,7 +35,7 @@ public sealed class CaptureDeterminismAuditTests
 
     /// <summary>game/ folders whose code draws or sounds a frame of a replay, or runs in the render child beside it
     /// (game/net: NetGame and its partials build the replay's visuals; the console and the mod layer draw over it).</summary>
-    private static readonly string[] GameVisualDirs = { "client", "hud", "audio", "loaders", "decor", "text", "net", "modding", "console" };
+    private static readonly string[] GameVisualDirs = { "atmosphere", "client", "hud", "audio", "loaders", "decor", "text", "net", "modding", "console" };
 
     /// <summary>src/ folders of Godot-free code that decides what a frame shows or what is mixed.</summary>
     private static readonly string[] SrcVisualDirs =

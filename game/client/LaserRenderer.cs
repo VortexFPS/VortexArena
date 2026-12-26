@@ -53,6 +53,23 @@ public partial class LaserRenderer : Node3D
         public Node3D Root = null!;              // hosts the end-light (segment lives in the shared CylindricLine)
         public CylindricLine.Segment Segment = null!; // the cross-ribbon beam, leased from the shared primitive
         public OmniLight3D Light = null!;
+
+        // Conservative cached beam+dlight visibility bounds (recomputed whenever start/target/range changes).
+        public bool HasCachedBounds;
+        public NVec3 CachedStart;
+        public NVec3 CachedTarget;
+        public float CachedOmniRange;
+        public NVec3 CachedQuakeMin;
+        public NVec3 CachedQuakeMax;
+        public Aabb CachedGodotAabb;
+
+        // Change-gating state for the endpoint OmniLight3D.
+        public bool LightVisible;
+        public bool HasLightProps;
+        public Vector3 LastLightPos;
+        public float LastLightRange;
+        public Color LastLightColor;
+        public float LastLightEnergy;
     }
 
     private readonly Dictionary<Entity, BeamNode> _beams = new();
@@ -114,6 +131,14 @@ public partial class LaserRenderer : Node3D
         }
     }
 
+    private void SetLightVisible(BeamNode b, bool visible)
+    {
+        if (b.LightVisible == visible)
+            return;
+        b.LightVisible = visible;
+        LightBudget.SetOwnerVisible(b.Light, visible);
+    }
+
     private BeamNode BuildBeam(Entity e)
     {
         var root = new Node3D { Name = $"laser#{e.Index}" };
@@ -123,6 +148,7 @@ public partial class LaserRenderer : Node3D
         // segment owns its own mesh/material/transform; we just feed it endpoints + texture per frame.
         EnsureBeamTexture();
         CylindricLine.Segment seg = Lines!.AcquireSegment();
+        seg.Hide();
 
         // The QC dlight at the hit point (adddynamiclight(endpos+normal, modelscale-based radius, color*5)).
         var light = new OmniLight3D
@@ -163,7 +189,16 @@ public partial class LaserRenderer : Node3D
         if (e.Active != MapMover.ActiveActive)
         {
             b.Segment.Hide();
-            LightBudget.SetOwnerVisible(b.Light, false);
+            SetLightVisible(b, false);
+            return;
+        }
+
+        // QC wire decode: client beam width = 2 * server .scale; scale 0 draws no beam (laser.qc:322,369).
+        float width = 2f * e.ScaleFactor;
+        if (width <= 0f)
+        {
+            b.Segment.Hide();
+            SetLightVisible(b, false);
             return;
         }
 
@@ -182,12 +217,62 @@ public partial class LaserRenderer : Node3D
         else if (finite)
         {
             b.Segment.Hide(); // FINITE with no resolved endpoint: nothing to draw yet
-            LightBudget.SetOwnerVisible(b.Light, false);
+            SetLightVisible(b, false);
             return;
         }
         else
         {
             target = start + QMath.Forward(e.MAngle) * Laser.BeamMaxLength;
+        }
+
+        float omniRange = (e.BeamColor != NVec3.Zero && e.ModelScale > 0f)
+            ? Mathf.Clamp(50f * e.ModelScale, 1f, 512f)
+            : 0f;
+
+        // Compute conservative visibility bounds (beam segment + endpoint dlight radius) once whenever
+        // start/target/omniRange changes. Use world-only trace for the unblocked max extent so an entity
+        // briefly cutting the beam never shrinks the cached bounds below the real wall hit point.
+        if (!b.HasCachedBounds || start != b.CachedStart || target != b.CachedTarget || omniRange != b.CachedOmniRange)
+        {
+            NVec3 maxEnd = target;
+            if (!noTrace)
+            {
+                TraceResult worldTr = Api.Trace.Trace(start, NVec3.Zero, NVec3.Zero, target, MoveFilter.NoMonsters, e);
+                maxEnd = worldTr.EndPos;
+                bool worldSky = (worldTr.DpHitQ3SurfaceFlags & Q3SurfaceFlagSky) != 0;
+                if (!finite && worldSky)
+                    maxEnd = start + QMath.Normalize(target - start) * Laser.BeamMaxWorldSize;
+            }
+            float pad = MathF.Max(width + 16f, omniRange + 32f);
+            NVec3 qMin = NVec3.Min(start, maxEnd) - new NVec3(pad);
+            NVec3 qMax = NVec3.Max(start, maxEnd) + new NVec3(pad);
+            Vector3 gA = Coords.ToGodot(start);
+            Vector3 gB = Coords.ToGodot(maxEnd);
+            Vector3 gMin = new Vector3(MathF.Min(gA.X, gB.X) - pad, MathF.Min(gA.Y, gB.Y) - pad, MathF.Min(gA.Z, gB.Z) - pad);
+            Vector3 gMax = new Vector3(MathF.Max(gA.X, gB.X) + pad, MathF.Max(gA.Y, gB.Y) + pad, MathF.Max(gA.Z, gB.Z) + pad);
+
+            b.CachedStart = start;
+            b.CachedTarget = target;
+            b.CachedOmniRange = omniRange;
+            b.CachedQuakeMin = qMin;
+            b.CachedQuakeMax = qMax;
+            b.CachedGodotAabb = new Aabb(gMin, gMax - gMin);
+            b.HasCachedBounds = true;
+        }
+
+        // Conservative PVS + multi-viewport frustum cull BEFORE per-frame entity trace, Godot interop,
+        // OmniLight3D registration, or off-screen impact particle spawning.
+        bool pvsHidden = WaterRenderer.ActiveRenderedPlanes == 0
+            && WorldPvsCuller.Instance is { CullActive: true } pvs
+            && !pvs.BoxVisibleFromAnyView(b.CachedQuakeMin, b.CachedQuakeMax);
+        bool frustumHidden = !pvsHidden
+            && CameraFrustumCache.Valid
+            && CameraFrustumCache.BoxOutsideAllActiveGodot(in b.CachedGodotAabb, pad: 32f);
+        if (pvsHidden || frustumHidden)
+        {
+            b.Segment.Hide();
+            SetLightVisible(b, false);
+            return;
         }
 
         NVec3 end = target;
@@ -206,20 +291,10 @@ public partial class LaserRenderer : Node3D
             hitSurface = tr.Fraction < 1f && !sky && !noImpact;
         }
 
-        // --- beam segment update ---
-        // QC wire decode: client beam width = 2 * server .scale; scale 0 draws no beam (laser.qc:322,369).
-        float width = 2f * e.ScaleFactor;
-        if (width <= 0f)
+        if ((end - start).LengthSquared() < 1f)
         {
             b.Segment.Hide();
-            LightBudget.SetOwnerVisible(b.Light, false);
-            return;
-        }
-
-        if ((end - start).Length() < 1f)
-        {
-            b.Segment.Hide();
-            LightBudget.SetOwnerVisible(b.Light, false);
+            SetLightVisible(b, false);
             return;
         }
 
@@ -239,7 +314,7 @@ public partial class LaserRenderer : Node3D
         }
 
         // The shared cross-ribbon segment takes Quake-space endpoints + width directly and builds its own
-        // basis-aligned mesh; the old hand-rolled Godot basis math + per-ribbon scaling lives there now.
+        // basis-aligned mesh; change-gated inside Segment so static lasers only scroll Uv1Offset.
         b.Segment.Update(start, end, width, rgba, blend);
         // Sliding texcoord (Draw_Laser: time*3); the segment tiles + scrolls U so the beam visibly flows.
         b.Segment.SetTexture(_beamTex, scrollTiled: true, scrollU: now * TexScrollRate);
@@ -248,18 +323,39 @@ public partial class LaserRenderer : Node3D
         if (hitSurface)
         {
             // dlight: radius 50*modelscale (the QC wire decode base), color beam_color*5 (clamped to a hue+energy).
-            if (e.BeamColor != NVec3.Zero && e.ModelScale > 0f)
+            if (omniRange > 0f)
             {
-                LightBudget.SetOwnerVisible(b.Light, true);
-                b.Light.Position = b.Root.ToLocal(Coords.ToGodot(end + hitNormal * 1f));
-                b.Light.OmniRange = Mathf.Clamp(50f * e.ModelScale, 1f, 512f);
+                SetLightVisible(b, true);
+                Vector3 lightPos = Coords.ToGodot(end + hitNormal * 1f);
                 float maxc = MathF.Max(1f, MathF.Max(color.R, MathF.Max(color.G, color.B)) * 5f);
-                b.Light.LightColor = new Color(color.R * 5f / maxc, color.G * 5f / maxc, color.B * 5f / maxc);
-                b.Light.LightEnergy = MathF.Min(4f, maxc);
+                Color lightColor = new Color(color.R * 5f / maxc, color.G * 5f / maxc, color.B * 5f / maxc);
+                float lightEnergy = MathF.Min(4f, maxc);
+
+                if (!b.HasLightProps || lightPos != b.LastLightPos)
+                {
+                    b.Light.Position = b.Root.ToLocal(lightPos);
+                    b.LastLightPos = lightPos;
+                }
+                if (!b.HasLightProps || omniRange != b.LastLightRange)
+                {
+                    b.Light.OmniRange = omniRange;
+                    b.LastLightRange = omniRange;
+                }
+                if (!b.HasLightProps || lightColor != b.LastLightColor)
+                {
+                    b.Light.LightColor = lightColor;
+                    b.LastLightColor = lightColor;
+                }
+                if (!b.HasLightProps || lightEnergy != b.LastLightEnergy)
+                {
+                    b.Light.LightEnergy = lightEnergy;
+                    b.LastLightEnergy = lightEnergy;
+                }
+                b.HasLightProps = true;
             }
             else
             {
-                LightBudget.SetOwnerVisible(b.Light, false);
+                SetLightVisible(b, false);
             }
 
             // particles: Draw_Laser spawns the cnt-effect burst EVERY frame at count = drawframetime*1000
@@ -275,7 +371,7 @@ public partial class LaserRenderer : Node3D
         }
         else
         {
-            LightBudget.SetOwnerVisible(b.Light, false);
+            SetLightVisible(b, false);
         }
     }
 }

@@ -209,6 +209,9 @@ public static class SpawnFuncs
         return false;
     }
 
+    /// <summary>Drop a classname again (a server mod being unloaded). False when it was not registered.</summary>
+    public static bool Unregister(string className) => _map.Remove(className);
+
     public static int Count => _map.Count;
     public static IReadOnlyDictionary<string, Action<Entity>> All => _map;
 }

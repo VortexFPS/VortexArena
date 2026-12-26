@@ -437,6 +437,14 @@ public sealed partial class EditorHudButton : Button
         SyncMinimumSize();
     }
 
+    /// <summary>Put a small control, such as a strip of colors, in front of the label.</summary>
+    public void SetLeading(Control control)
+    {
+        _content.AddChild(control);
+        _content.MoveChild(control, 0);
+        SyncMinimumSize();
+    }
+
     public void SetLabel(string? text)
     {
         string value = text ?? string.Empty;

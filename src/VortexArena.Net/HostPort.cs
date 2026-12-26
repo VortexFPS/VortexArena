@@ -38,8 +38,13 @@ public static class HostPort
     public static bool IsValid(int port) => port is >= Min and <= Max;
 
     /// <summary>
-    /// True when nothing else on this machine is bound to UDP <paramref name="port"/>. Invalid ports are
-    /// reported as not free rather than throwing — see <see cref="IsValid"/>.
+    /// True when nothing else on this machine is bound to UDP <paramref name="port"/> on either IPv4 or
+    /// dual-stack IPv6. Invalid ports are reported as not free rather than throwing — see <see cref="IsValid"/>.
+    ///
+    /// <para>Both families are probed sequentially (closing the IPv4 probe before opening the IPv6 one so they
+    /// never collide with each other). Godot's ENet binds a dual-stack IPv6 socket (<c>[::]:port</c>), which on
+    /// Windows does not collide with an IPv4-only probe; probing IPv4 alone missed another game instance already
+    /// holding UDP 26000 on <c>[::]</c> and let the host load the entire map before failing the bind.</para>
     ///
     /// <para>Probe-then-bind is racy in principle: another program can take the port between this returning
     /// true and the real bind. In practice the window is microseconds, and the loser of that race gets the
@@ -51,12 +56,30 @@ public static class HostPort
         if (!IsValid(port))
             return false;
 
+        if (!TryProbe(System.Net.Sockets.AddressFamily.InterNetwork, System.Net.IPAddress.Any, port, dualMode: false))
+            return false;
+
+        if (System.Net.Sockets.Socket.OSSupportsIPv6
+            && !TryProbe(System.Net.Sockets.AddressFamily.InterNetworkV6, System.Net.IPAddress.IPv6Any, port, dualMode: true))
+            return false;
+
+        return true;
+    }
+
+    private static bool TryProbe(
+        System.Net.Sockets.AddressFamily family,
+        System.Net.IPAddress address,
+        int port,
+        bool dualMode)
+    {
         try
         {
             using var probe = new System.Net.Sockets.Socket(
-                System.Net.Sockets.AddressFamily.InterNetwork,
+                family,
                 System.Net.Sockets.SocketType.Dgram,
                 System.Net.Sockets.ProtocolType.Udp);
+            if (dualMode)
+                probe.DualMode = true;
             // What actually matters is that this probe does NOT enable SO_REUSEADDR: a default UDP bind
             // already fails against an existing binder, which is how an occupied port is detected.
             //
@@ -67,7 +90,17 @@ public static class HostPort
             // regression the test actually guards. The flag stays because it states the intent explicitly and
             // is the documented way to ask for exclusivity; it is belt, not braces.
             probe.ExclusiveAddressUse = true;
-            probe.Bind(new System.Net.IPEndPoint(System.Net.IPAddress.Any, port));
+            probe.Bind(new System.Net.IPEndPoint(address, port));
+            return true;
+        }
+        catch (System.Net.Sockets.SocketException ex) when (
+            dualMode && ex.SocketErrorCode is
+                System.Net.Sockets.SocketError.AddressFamilyNotSupported
+                or System.Net.Sockets.SocketError.ProtocolNotSupported
+                or System.Net.Sockets.SocketError.ProtocolOption)
+        {
+            // Host cannot bind a dual-mode IPv6 socket (for example IPv6 disabled in a container); do not
+            // report every port as busy when only IPv4 exists.
             return true;
         }
         catch (System.Net.Sockets.SocketException)

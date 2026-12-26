@@ -177,6 +177,8 @@ public static class MapObjectsRegistry
         SpawnFuncs.Register("func_pointparticles", PointParticles.PointParticlesSetup);
         SpawnFuncs.Register("func_sparks", PointParticles.SparksSetup);
 
+        SpawnFuncs.Register("target_weather", TargetWeather.Setup);
+
         // ---- weather volumes (T48: func/rainsnow.qc) — drawn by game/client/WeatherSystem.cs. ----
         SpawnFuncs.Register("func_rain", RainSnow.RainSetup);
         SpawnFuncs.Register("func_snow", RainSnow.SnowSetup);

@@ -187,11 +187,17 @@ public sealed partial class EditorGizmos
         Vector3 p111 = Coords.ToGodot(new NVec3(maxs.X, maxs.Y, maxs.Z));
         Vector3 p011 = Coords.ToGodot(new NVec3(mins.X, maxs.Y, maxs.Z));
 
-        FillPolygon(new[] { p001, p101, p111, p011 }, color); // +Z top
-        FillPolygon(new[] { p000, p010, p110, p100 }, color); // -Z bottom
-        FillPolygon(new[] { p000, p100, p101, p001 }, color); // -Y
-        FillPolygon(new[] { p010, p011, p111, p110 }, color); // +Y
-        FillPolygon(new[] { p000, p001, p011, p010 }, color); // -X
-        FillPolygon(new[] { p100, p110, p111, p101 }, color); // +X
+        FillQuad(p001, p101, p111, p011, color); // +Z top
+        FillQuad(p000, p010, p110, p100, color); // -Z bottom
+        FillQuad(p000, p100, p101, p001, color); // -Y
+        FillQuad(p010, p011, p111, p110, color); // +Y
+        FillQuad(p000, p001, p011, p010, color); // -X
+        FillQuad(p100, p110, p111, p101, color); // +X
+    }
+
+    private void FillQuad(Vector3 a, Vector3 b, Vector3 c, Vector3 d, Color color)
+    {
+        _fills.Add((a, b, c, color));
+        _fills.Add((a, c, d, color));
     }
 }

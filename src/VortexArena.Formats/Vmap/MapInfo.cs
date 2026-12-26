@@ -19,10 +19,24 @@ public sealed class MapInfoGametype
     /// </summary>
     public List<KeyValuePair<string, string>> Settings { get; } = new();
 
+    /// <summary>
+    /// True when this entry came from a legacy Nexuiz <c>type &lt;mode&gt; [args...]</c> directive rather than
+    /// modern Xonotic <c>gametype &lt;mode&gt; [k=v...]</c>. Preserved so <see cref="MapInfo.Write"/> round-trips
+    /// legacy files without silently stripping their positional limits.
+    /// </summary>
+    public bool IsLegacyType { get; set; }
+
+    /// <summary>Raw positional arguments after the mode name on a legacy <c>type</c> line (e.g. <c>"300 15 2"</c>).</summary>
+    public string LegacyArgs { get; set; } = "";
+
     public override string ToString()
-        => Settings.Count == 0
+    {
+        if (IsLegacyType)
+            return LegacyArgs.Length == 0 ? Name : $"{Name} {LegacyArgs}";
+        return Settings.Count == 0
             ? Name
             : $"{Name} {string.Join(' ', Settings.Select(kv => $"{kv.Key}={kv.Value}"))}";
+    }
 }
 
 /// <summary>
@@ -178,6 +192,19 @@ public sealed class MapInfo
                     info.Gametypes.Add(ParseGametype(rest));
                     break;
 
+                case "type":
+                {
+                    // Legacy Nexuiz directive: `type <mode> [scorelimit timelimit [teams [leadlimit]]]`
+                    // (mapinfo.qc:1216-1226). Keep the keyword and raw positional tail so round-tripping
+                    // preserves legacy files verbatim while exposing the mode through Gametypes/Supports.
+                    (string mode, string tail) = SplitFirst(rest);
+                    if (mode.Length > 0)
+                        info.Gametypes.Add(new MapInfoGametype { Name = mode, IsLegacyType = true, LegacyArgs = tail });
+                    else
+                        info.Unrecognised.Add(line);
+                    break;
+                }
+
                 case "settemp_for_type":
                     info.SetTemp.Add(rest);
                     break;
@@ -303,7 +330,7 @@ public sealed class MapInfo
 
         foreach (MapInfoGametype g in Gametypes)
             if (g.Name.Length > 0)
-                sb.Append("gametype ").Append(g).Append('\n');
+                sb.Append(g.IsLegacyType ? "type " : "gametype ").Append(g).Append('\n');
 
         foreach (string t in SetTemp)
             Line("settemp_for_type", t);

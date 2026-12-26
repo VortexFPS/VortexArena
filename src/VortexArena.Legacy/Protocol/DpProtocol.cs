@@ -60,6 +60,12 @@ public static class DpProtocol
 
     /// <summary>entity_state_t.active values (protocol.h entity_state_active_t).</summary>
     public const byte ActiveNot = 0, ActiveNetwork = 1, ActiveShared = 2;
+
+    /// <summary>entity_state_t.flags bits (protocol.h RENDER_*).</summary>
+    public const byte RenderStep = 1;
+
+    /// <summary>entity_state_t.effects bits relevant to client interpolation (protocol.h EF_*).</summary>
+    public const int EfRestartAnimBit = 1 << 20, EfTeleportBit = 1 << 21;
 }
 
 /// <summary>Server-to-client message ids (protocol.h svc_*). 54 was svc_sound2 before DP6.</summary>

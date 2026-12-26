@@ -51,10 +51,12 @@ public sealed partial class ClientEntityView : Node
 
     private struct StaticItemCache
     {
-        public NVec3 Origin, Angles;
-        public int ModelIndex, Skin, Effects, Alpha, Colormap, Colors, ColorMapOverride, Weapon;
+        public NetEntityKind Kind;
+        public NVec3 Origin, Angles, Velocity;
+        public int ModelIndex, Skin, Frame, Effects, Alpha, Colormap, Colors, ColorMapOverride, Weapon;
         public CountdownIndicatorState Countdown;
-        public byte Scale, ObjState;
+        public byte Scale, ObjState, TurFlags, ObjHealthByte;
+        public float Health, TurHeadPitch, TurHeadYaw, TurHeadAVelYaw;
         public NetEntityFlags Flags;
         public byte[]? StatusBlob;
         public string? Model;
@@ -163,9 +165,10 @@ public sealed partial class ClientEntityView : Node
             _attachedDamageMatchStart = _net.MatchStartTime;
         }
 
-        // Interpolate remote entities at the entity render clock (= the latest server time; a one-snapshot delay
-        // falls out of the lerp). Camera directors sample their subject at the same clock (T77).
-        float now = _net.RemoteRenderTime;
+        // Player poses move between snapshots on the same clock as their action clips and camera directors (T77).
+        // Keep non-player entities on their original snapshot timing.
+        float PoseTime(NetEntityKind kind) => kind is NetEntityKind.Player or NetEntityKind.Body
+            ? _net.RemoteRenderTime : _net.LatestServerTime;
         float animationDelta = ClientRenderTime.ScaleDelta((float)delta);
         _iconTime += animationDelta;
 
@@ -193,10 +196,11 @@ public sealed partial class ClientEntityView : Node
                 if (LocalBgmModel?.Invoke(id) == true || !_net.TryGetRemoteState(id, out NetEntityState s))
                     continue;
 
-                if (!_net.SampleRemote(id, now, out NVec3 origin, out NVec3 angles))
+                if (!_net.SampleRemote(id, PoseTime(s.Kind), out NVec3 origin, out NVec3 angles, out NVec3 lean))
                 {
                     origin = s.Origin;
                     angles = s.Angles;
+                    lean = s.Lean;
                 }
 
                 // A player leaving the PVS can remain on radar. Let CullDeparted
@@ -207,7 +211,7 @@ public sealed partial class ClientEntityView : Node
                 if (!TrySkipUnchangedStaticItem(id, in s, origin, angles))
                 {
                     _dynamicIds.Add(id);
-                    DriveEntity(id, s, origin, angles, animationDelta);
+                    DriveEntity(id, s, origin, angles, lean, animationDelta);
                 }
             }
 
@@ -215,7 +219,7 @@ public sealed partial class ClientEntityView : Node
             {
                 _seen.Add(_net.LocalNetId);
                 DriveEntity(_net.LocalNetId, local, LocalBodyOrigin ?? _net.PredictedOrigin,
-                    LocalBodyOrigin.HasValue ? LocalBodyAngles : local.Angles, animationDelta);
+                    LocalBodyOrigin.HasValue ? LocalBodyAngles : local.Angles, local.Lean, animationDelta);
             }
 
             using (FrameProfiler.Scope("cev.cull"))
@@ -234,18 +238,19 @@ public sealed partial class ClientEntityView : Node
                 int id = _dynamicIds[i];
                 if (!_net.TryGetRemoteState(id, out NetEntityState s))
                     continue;
-                if (!_net.SampleRemote(id, now, out NVec3 origin, out NVec3 angles))
+                if (!_net.SampleRemote(id, PoseTime(s.Kind), out NVec3 origin, out NVec3 angles, out NVec3 lean))
                 {
                     origin = s.Origin;
                     angles = s.Angles;
+                    lean = s.Lean;
                 }
-                DriveEntity(id, s, origin, angles, animationDelta);
+                DriveEntity(id, s, origin, angles, lean, animationDelta);
             }
 
             if (localBody && _net.LocalState is { Kind: NetEntityKind.Player } local)
             {
                 DriveEntity(_net.LocalNetId, local, LocalBodyOrigin ?? _net.PredictedOrigin,
-                    LocalBodyOrigin.HasValue ? LocalBodyAngles : local.Angles, animationDelta);
+                    LocalBodyOrigin.HasValue ? LocalBodyAngles : local.Angles, local.Lean, animationDelta);
             }
 
             using (FrameProfiler.Scope("cev.cull"))
@@ -253,56 +258,65 @@ public sealed partial class ClientEntityView : Node
         }
     }
 
+    private static bool IsStaticCacheEligible(in NetEntityState s)
+        => (s.Kind == NetEntityKind.Item && s.ObjState == 0)
+        || (s.Kind == NetEntityKind.Generic && s.ObjState == 0 && s.Velocity == NVec3.Zero && s.Frame == 0);
+
+    private static bool MatchesStaticCache(in StaticItemCache c, in NetEntityState s, NVec3 origin, NVec3 angles)
+        => c.Kind == s.Kind
+        && c.Origin == origin && c.Angles == angles && c.Velocity == s.Velocity
+        && c.ModelIndex == s.ModelIndex && c.Skin == s.Skin && c.Frame == s.Frame
+        && c.Effects == s.Effects && c.Alpha == s.Alpha
+        && c.Colormap == s.Colormap && c.Colors == s.Colors
+        && c.ColorMapOverride == s.ColorMapOverride && c.Weapon == s.Weapon
+        && c.Scale == s.Scale && c.Flags == s.Flags && c.ObjState == s.ObjState
+        && c.Health == s.Health
+        && c.TurHeadPitch == s.TurHeadPitch && c.TurHeadYaw == s.TurHeadYaw
+        && c.TurHeadAVelYaw == s.TurHeadAVelYaw && c.TurFlags == s.TurFlags
+        && c.ObjHealthByte == s.ObjHealthByte
+        && c.Countdown.Equals(s.CountdownIndicator)
+        && ReferenceEquals(c.StatusBlob, s.StatusEffects)
+        && string.Equals(c.Model, s.Model, StringComparison.Ordinal);
+
     private bool TrySkipUnchangedStaticItem(int id, in NetEntityState s, NVec3 origin, NVec3 angles)
     {
-        if (s.Kind != NetEntityKind.Item || s.ObjState != 0 || !_proxies.ContainsKey(id))
+        if (!IsStaticCacheEligible(in s) || !_proxies.ContainsKey(id))
             return false;
         if (origin != s.Origin || angles != s.Angles)
             return false;
         return _staticItemCache.TryGetValue(id, out StaticItemCache c)
-            && c.Origin == origin && c.Angles == angles
-            && c.ModelIndex == s.ModelIndex && c.Skin == s.Skin
-            && c.Effects == s.Effects && c.Alpha == s.Alpha
-            && c.Colormap == s.Colormap && c.Colors == s.Colors
-            && c.ColorMapOverride == s.ColorMapOverride && c.Weapon == s.Weapon
-            && c.Scale == s.Scale && c.Flags == s.Flags && c.ObjState == s.ObjState
-            && c.Countdown.Equals(s.CountdownIndicator)
-            && ReferenceEquals(c.StatusBlob, s.StatusEffects)
-            && string.Equals(c.Model, s.Model, StringComparison.Ordinal);
+            && MatchesStaticCache(in c, in s, origin, angles);
     }
 
     // =====================================================================================
     //  Per-entity drive
     // =====================================================================================
 
-    private void DriveEntity(int id, in NetEntityState s, NVec3 origin, NVec3 angles, float animationDelta)
+    private void DriveEntity(int id, in NetEntityState s, NVec3 origin, NVec3 angles, NVec3 lean, float animationDelta)
     {
-        // Fast skip for unchanged static pickups/items (~80-145 entities per map that rarely change):
+        // Fast skip for unchanged static pickups/items and motionless static map props (~80-160 entities per map):
         // when the proxy already exists and every visual field matches last frame, skip the 40-field copy,
         // identity lookup, status decode, and OnEntityUpdate dispatch.
-        if (s.Kind == NetEntityKind.Item && s.ObjState == 0 && _proxies.ContainsKey(id))
+        if (IsStaticCacheEligible(in s) && _proxies.ContainsKey(id))
         {
             if (_staticItemCache.TryGetValue(id, out StaticItemCache c)
-                && c.Origin == origin && c.Angles == angles
-                && c.ModelIndex == s.ModelIndex && c.Skin == s.Skin
-                && c.Effects == s.Effects && c.Alpha == s.Alpha
-                && c.Colormap == s.Colormap && c.Colors == s.Colors
-                && c.ColorMapOverride == s.ColorMapOverride && c.Weapon == s.Weapon
-                && c.Scale == s.Scale && c.Flags == s.Flags && c.ObjState == s.ObjState
-                && c.Countdown.Equals(s.CountdownIndicator)
-                && ReferenceEquals(c.StatusBlob, s.StatusEffects)
-                && string.Equals(c.Model, s.Model, StringComparison.Ordinal))
+                && MatchesStaticCache(in c, in s, origin, angles))
             {
                 return;
             }
             _staticItemCache[id] = new StaticItemCache
             {
-                Origin = origin, Angles = angles,
-                ModelIndex = s.ModelIndex, Skin = s.Skin,
+                Kind = s.Kind,
+                Origin = origin, Angles = angles, Velocity = s.Velocity,
+                ModelIndex = s.ModelIndex, Skin = s.Skin, Frame = s.Frame,
                 Effects = s.Effects, Alpha = s.Alpha,
                 Colormap = s.Colormap, Colors = s.Colors,
                 ColorMapOverride = s.ColorMapOverride, Weapon = s.Weapon,
                 Scale = s.Scale, Flags = s.Flags, ObjState = s.ObjState,
+                Health = s.Health,
+                TurHeadPitch = s.TurHeadPitch, TurHeadYaw = s.TurHeadYaw,
+                TurHeadAVelYaw = s.TurHeadAVelYaw, TurFlags = s.TurFlags,
+                ObjHealthByte = s.ObjHealthByte,
                 Countdown = s.CountdownIndicator,
                 StatusBlob = s.StatusEffects, Model = s.Model,
             };
@@ -336,6 +350,8 @@ public sealed partial class ClientEntityView : Node
             e.Angles = angles;
             e.ViewPitch = 0f;
         }
+        e.LeanAngles = lean;
+        e.RagdollPose = s.Ragdoll;
         e.Velocity = id == _net.LocalNetId && LocalBodyOrigin.HasValue ? _net.PredictedVelocity : s.Velocity;
         e.Frame = s.Frame;
         float oldSkin = e.Skin;
@@ -418,6 +434,7 @@ public sealed partial class ClientEntityView : Node
         // priority (matches the client's if/else if). EntityNode reads this to drive the float + rotation.
         e.ItemAnimate = (s.Flags & NetEntityFlags.ItemAnimate1) != 0 ? (byte)1
                       : (s.Flags & NetEntityFlags.ItemAnimate2) != 0 ? (byte)2 : (byte)0;
+        e.ItemNoSimple = (s.Flags & NetEntityFlags.NoSimpleItem) != 0;
         // QC FL_DUCKED: a remote player's crouch drives LocomotionBlend (duck legs) + the lowered hull/nameplate.
         e.IsDucked = (s.Flags & NetEntityFlags.Crouched) != 0;
         // QC IT_USING_JETPACK (common/physics/player.qc:878): a firing jetpack → the client derives
@@ -629,14 +646,7 @@ public sealed partial class ClientEntityView : Node
         list.Clear();
         if (blob is null || blob.Length == 0)
             return;
-        foreach (KeyValuePair<int, (float Time, StatusEffectFlags Flags)> kv in StatusEffectsCatalog.Read(blob))
-            list.Add(new ActiveStatusEffect
-            {
-                DefId = kv.Key,
-                ExpireTime = kv.Value.Time,
-                Flags = kv.Value.Flags,
-                Strength = 1f,
-            });
+        StatusEffectsCatalog.ReadInto(blob, list);
     }
 
     private Entity GetOrCreateProxy(int id)

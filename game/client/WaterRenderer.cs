@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using Godot;
+using VortexArena.Engine.Particles;
 using VortexArena.Formats.Materials;
 using VortexArena.Game.Loaders;
 using VortexArena.Game.Menu;
@@ -47,6 +48,28 @@ public sealed partial class WaterRenderer : Node
 
     /// <summary>True when the current map has at least one registered <c>dp_water</c> reflection plane.</summary>
     public static bool ActiveMapHasPlanes { get; private set; }
+
+    /// <summary>Active Quake-space water reflection camera poses registered this frame so particle culling
+    /// never drops particles visible in water reflections.</summary>
+    internal static readonly List<ParticleView> ActiveWaterViewsQuake = new();
+
+    /// <summary>Live renderer whose pooled <c>WaterReflection_0</c> SubViewport should be warmed directly inside
+    /// <see cref="GpuWarmPass"/> so the compiled Vulkan renderpass + attachment + MSAA pipeline key is 100%
+    /// identical to live water reflections.</summary>
+    internal static WaterRenderer? ActiveWarmRenderer { get; private set; }
+
+    internal bool TryGetPrimaryWarmViewport(out SubViewport vp, out Camera3D cam)
+    {
+        if (_slots[0] is { } slot && GodotObject.IsInstanceValid(slot.Viewport) && GodotObject.IsInstanceValid(slot.Camera))
+        {
+            vp = slot.Viewport;
+            cam = slot.Camera;
+            return true;
+        }
+        vp = null!;
+        cam = null!;
+        return false;
+    }
 
     private static readonly StringName ParamWaterOn = "water_on";
     private static readonly StringName ParamWaterDistort = "water_distort";
@@ -110,6 +133,8 @@ public sealed partial class WaterRenderer : Node
         public float Distance;
         public ViewportTexture? LastBoundTex;
         public bool LastWaterOn;
+        public float LastRefract = float.NaN;
+        public float LastReflect = float.NaN;
     }
 
     private readonly List<Plane> _planes = new();
@@ -118,13 +143,18 @@ public sealed partial class WaterRenderer : Node
     private bool _applied;
 
     private int _wCvarVer = int.MinValue;
+    private ulong _lastTickFrame = ulong.MaxValue;
     private bool _cvWaterOn;
     private float _cvResMul = 0.5f, _cvRefract = DpWaterModel.XonoticRefractDistort, _cvReflect = DpWaterModel.DefaultReflectDistort, _cvBias = 1f;
 
     public override void _ExitTree()
     {
+        _lastTickFrame = ulong.MaxValue;
         ActiveRenderedPlanes = 0;
         ActiveMapHasPlanes = false;
+        ActiveWaterViewsQuake.Clear();
+        if (ReferenceEquals(ActiveWarmRenderer, this))
+            ActiveWarmRenderer = null;
     }
 
     /// <summary>Run the world-cell water scan, swap <c>dp_water</c> shaders, pre-create the pooled reflection
@@ -149,6 +179,8 @@ public sealed partial class WaterRenderer : Node
         ActiveMapHasPlanes = _planes.Count > 0;
         if (!_cvWaterOn || _planes.Count == 0)
             return;
+
+        ActiveWarmRenderer = this;
 
         _applied = true;
         Vector2 view = mainViewport is not null ? mainViewport.GetVisibleRect().Size : new Vector2(1280f, 720f);
@@ -201,10 +233,12 @@ public sealed partial class WaterRenderer : Node
             Size = size,
             World3D = mainViewport.World3D,
             Msaa3D = Viewport.Msaa.Disabled,
-            ScreenSpaceAA = mainViewport.ScreenSpaceAA,
-            UseTaa = mainViewport.UseTaa,
-            UseDebanding = mainViewport.UseDebanding,
-            Scaling3DMode = mainViewport.Scaling3DMode,
+            // Distorted water reflections don't benefit from post-AA/TAA/debanding; skipping them avoids
+            // secondary full-screen post-process passes on every water reflection every frame.
+            ScreenSpaceAA = Viewport.ScreenSpaceAAEnum.Disabled,
+            UseTaa = false,
+            UseDebanding = false,
+            Scaling3DMode = Viewport.Scaling3DModeEnum.Bilinear,
             AnisotropicFilteringLevel = mainViewport.AnisotropicFilteringLevel,
             PositionalShadowAtlasSize = 0, // reflections never need a 2048/4096 secondary shadow atlas
             UseOcclusionCulling = false,   // the camera sits under the water, inside the level's solid
@@ -213,6 +247,7 @@ public sealed partial class WaterRenderer : Node
         var cam = new Camera3D { Name = "WaterCamera", Current = true };
         vp.AddChild(cam);
         AddChild(vp);
+        PictureSettings.Follow(vp, samples: false); // drawn small and rippled: never multisampled
         slot = new ViewportSlot
         {
             Viewport = vp,
@@ -230,6 +265,7 @@ public sealed partial class WaterRenderer : Node
             if (_slots[i] is { } slot)
                 StopSlot(slot);
         ActiveRenderedPlanes = 0;
+        ActiveWaterViewsQuake.Clear();
     }
 
     private static void StopSlot(ViewportSlot slot)
@@ -244,6 +280,11 @@ public sealed partial class WaterRenderer : Node
 
     public void TickFrame(double delta)
     {
+        ulong frame = Godot.Engine.GetProcessFrames();
+        if (_lastTickFrame == frame)
+            return;
+        _lastTickFrame = frame;
+        ActiveWaterViewsQuake.Clear();
         int cver = MenuState.Cvars.ChangeVersion;
         if (cver == 0 || cver != _wCvarVer)
         {
@@ -333,13 +374,19 @@ public sealed partial class WaterRenderer : Node
                 ViewportTexture tex = activeSlot!.Texture;
                 bool texChanged = !ReferenceEquals(plane.LastBoundTex, tex);
                 bool onChanged = !plane.LastWaterOn;
+                bool distortChanged = plane.LastRefract != refract || plane.LastReflect != reflect;
                 plane.LastBoundTex = tex;
                 plane.LastWaterOn = true;
+                plane.LastRefract = refract;
+                plane.LastReflect = reflect;
                 foreach ((ShaderMaterial material, WaterMaterial source) in plane.Materials)
                 {
                     if (onChanged) material.SetShaderParameter(ParamWaterOn, 1f);
-                    (float refractScale, float reflectScale) = DpWaterModel.Distort(refract, reflect, source.Def.RefractFactor, source.Def.ReflectFactor);
-                    material.SetShaderParameter(ParamWaterDistort, new Vector2(refractScale, reflectScale));
+                    if (distortChanged || onChanged)
+                    {
+                        (float refractScale, float reflectScale) = DpWaterModel.Distort(refract, reflect, source.Def.RefractFactor, source.Def.ReflectFactor);
+                        material.SetShaderParameter(ParamWaterDistort, new Vector2(refractScale, reflectScale));
+                    }
                     if (texChanged) material.SetShaderParameter(ParamReflectionTex, tex);
                     material.SetShaderParameter(ParamReflectionVp, _matrix);
                 }
@@ -443,6 +490,11 @@ public sealed partial class WaterRenderer : Node
         camera.SetFrustum(windowHeight, offset, near, far);
         camera.GlobalTransform = camXform;
         _matrix = proj * new Projection(camXform.AffineInverse());
+        CameraFrustumCache.AddSecondaryFrustumFromProjection(in proj, in camXform);
+        System.Numerics.Vector3 qWaterFwd = Coords.ToQuake(-camXform.Basis.Z);
+        float qWaterFwdLen = qWaterFwd.Length();
+        if (qWaterFwdLen > 1e-6f)
+            ActiveWaterViewsQuake.Add(new ParticleView(Coords.ToQuake(camXform.Origin), qWaterFwd / qWaterFwdLen));
         if (!slot.Rendering)
         {
             slot.Rendering = true;

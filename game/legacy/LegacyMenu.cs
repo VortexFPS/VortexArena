@@ -761,7 +761,16 @@ public partial class LegacyMenu : Node
                 if (!_scriptMouseActive) _mouse = m.Position;
                 break;
             default:
-                return;
+                key = LegacyKeyMap.PadNumber(@event, out down);
+                // Xonotic's menu knows no gamepad: there the buttons are the keys that do the same.
+                if (HasKeys && key >= 0)
+                    key = CsqcKeys.StringToKeynum(CsqcKeys.KeynumToString(key) switch
+                    {
+                        "X360_A" => "ENTER", "X360_B" or "X360_START" => "ESCAPE", "X360_DPAD_UP" => "UPARROW", "X360_DPAD_DOWN" => "DOWNARROW",
+                        "X360_DPAD_LEFT" => "LEFTARROW", "X360_DPAD_RIGHT" => "RIGHTARROW", "X360_LEFT_SHOULDER" => "PGUP", "X360_RIGHT_SHOULDER" => "PGDN",
+                        var other => other,
+                    });
+                break;
         }
         if (key < 0) return;
         // With no session there is nothing behind the menu for a key to fall through to; with one, every key

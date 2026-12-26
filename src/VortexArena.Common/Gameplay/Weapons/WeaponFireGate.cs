@@ -457,20 +457,25 @@ public abstract partial class Weapon
 
     // --- reload / switch-delay balance reads (QC reloading_ammo/reloading_time + switchdelay_raise/drop) ---
 
+    private string? _reloadAmmoCvar;
+    private string? _reloadTimeCvar;
+    private string? _switchDelayRaiseCvar;
+    private string? _switchDelayDropCvar;
+
     /// <summary>QC <c>this.reloading_ammo</c> (== g_balance_&lt;netname&gt;_reload_ammo): the magazine capacity.</summary>
-    public virtual float ReloadingAmmo() => Bal($"g_balance_{NetName}_reload_ammo", 0f);
+    public virtual float ReloadingAmmo() => Bal(_reloadAmmoCvar ??= $"g_balance_{NetName}_reload_ammo", 0f);
 
     /// <summary>QC <c>this.reloading_time</c> (== g_balance_&lt;netname&gt;_reload_time): the reload duration.</summary>
-    public virtual float ReloadingTime() => Bal($"g_balance_{NetName}_reload_time", 0f);
+    public virtual float ReloadingTime() => Bal(_reloadTimeCvar ??= $"g_balance_{NetName}_reload_time", 0f);
 
     /// <summary>The per-shot ammo floor used as W_Reload's <c>sent_ammo_min</c> default; 1 unless overridden.</summary>
     protected virtual float ReloadingAmmoMin() => 1f;
 
     /// <summary>QC <c>this.switchdelay_raise</c> (== g_balance_&lt;netname&gt;_switchdelay_raise): raise-in delay.</summary>
-    public float SwitchDelayRaise() => Bal($"g_balance_{NetName}_switchdelay_raise", 0f);
+    public float SwitchDelayRaise() => Bal(_switchDelayRaiseCvar ??= $"g_balance_{NetName}_switchdelay_raise", 0f);
 
     /// <summary>QC <c>this.switchdelay_drop</c> (== g_balance_&lt;netname&gt;_switchdelay_drop): drop-out delay.</summary>
-    public float SwitchDelayDrop() => Bal($"g_balance_{NetName}_switchdelay_drop", 0f);
+    public float SwitchDelayDrop() => Bal(_switchDelayDropCvar ??= $"g_balance_{NetName}_switchdelay_drop", 0f);
 
     /// <summary>
     /// Read a standard balance-timing cvar for <paramref name="fire"/>: tries

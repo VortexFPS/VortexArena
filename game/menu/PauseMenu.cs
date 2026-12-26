@@ -15,7 +15,7 @@ namespace VortexArena.Game.Menu;
 /// closes and the match resumes. The gameplay commands reach the live match through
 /// <see cref="MenuCommand.SendGameCommand"/> (wired in <see cref="Shell"/>).
 /// </summary>
-public partial class PauseMenu : MenuScreen, IQcDialog
+public partial class PauseMenu : MenuScreen, IQcDialog, IPauseMenu
 {
     public string QcTitle => Localization.Tr("Game menu");
     public float QcIntendedWidth => 0.3f;
@@ -97,6 +97,9 @@ public partial class PauseMenu : MenuScreen, IQcDialog
         return b;
     }
 }
+
+/// <summary>The menu Escape opens over a match, in either style: backing out of it resumes the match.</summary>
+public interface IPauseMenu { }
 
 /// <summary>
 /// The Leave-match button — a faithful C# port of <c>XonoticLeaveMatchButton</c> (leavematchbutton.qc). Its

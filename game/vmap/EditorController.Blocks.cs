@@ -42,6 +42,9 @@ public sealed partial class EditorController
     /// <summary>Pure Godot-free Blocks workspace tool state (hotbar, shape, rotation, fill mode, saved builds, 2-click).</summary>
     public BlockBuildToolState Blocks { get; } = new();
 
+    /// <summary>True in the Decorate workspace, where the mouse picks decorations and brushes are neither picked nor outlined.</summary>
+    public bool DecorateWorkspaceActive { get; set; }
+
     /// <summary>True while the shell's active workspace is <see cref="EditorWorkspace.Blocks"/>.</summary>
     public bool BlocksWorkspaceActive
     {

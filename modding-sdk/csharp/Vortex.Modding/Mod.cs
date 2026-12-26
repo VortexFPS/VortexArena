@@ -71,7 +71,7 @@ public static unsafe partial class Native
     public static extern int DemoAtClear();
 }
 
-/// <summary>The view as presented this frame (state_read kind 5). Quake axes; positive pitch looks down.</summary>
+/// <summary>The view as presented this frame (state_read kind 7). Quake axes; positive pitch looks down.</summary>
 [StructLayout(LayoutKind.Sequential, Pack = 4)]
 public struct CameraState
 {
@@ -104,7 +104,7 @@ public enum CameraDirector { None = 0, FreeFly = 1, Follow = 2, Campath = 3, Act
 [Flags]
 public enum CameraFlags { None = 0, CutThisFrame = 1, FirstPerson = 2, DirectorDriving = 4, Controllable = 8, ModControlled = 16 }
 
-/// <summary>The local demo playhead (state_read kind 6). Seconds from the start of the demo.</summary>
+/// <summary>The local demo playhead (state_read kind 8). Seconds from the start of the demo.</summary>
 [StructLayout(LayoutKind.Sequential, Pack = 4)]
 public struct ReplayState
 {
@@ -117,7 +117,7 @@ public struct ReplayState
     public readonly bool Controllable => (Flags & 4) != 0;
 }
 
-/// <summary>The payload of client event -1 (<see cref="ClientEvents.ReplayTrigger"/>).</summary>
+/// <summary>The payload of client event -3 (<see cref="ClientEvents.ReplayTrigger"/>).</summary>
 [StructLayout(LayoutKind.Sequential, Pack = 4)]
 public struct ReplayTriggerEvent
 {
@@ -128,7 +128,7 @@ public struct ReplayTriggerEvent
 /// <summary>Event ids the client raises through mod_event (below zero; a server half's ids are zero or above).</summary>
 public static class ClientEvents
 {
-    public const int ReplayTrigger = -1;
+    public const int ReplayTrigger = -3;
 }
 
 /// <summary>
@@ -141,7 +141,7 @@ public static unsafe class Camera
     public static bool TryGet(out CameraState state)
     {
         CameraState value = default;
-        int written = Native.StateRead(5, 0, &value, sizeof(CameraState));
+        int written = Native.StateRead(7, 0, &value, sizeof(CameraState));
         state = value;
         return written > 0;
     }
@@ -174,7 +174,7 @@ public static unsafe class Replay
     public static bool TryGet(out ReplayState state)
     {
         ReplayState value = default;
-        int written = Native.StateRead(6, 0, &value, sizeof(ReplayState));
+        int written = Native.StateRead(8, 0, &value, sizeof(ReplayState));
         state = value;
         return written > 0;
     }
@@ -251,7 +251,7 @@ public static class Fonts
 }
 
 /// <summary>State, logging, assets and messaging.</summary>
-public static unsafe class Mod
+public static unsafe partial class Mod
 {
     public static ScreenState Screen => Read<ScreenState>(1, 0, out _);
     public static LocalPlayerState LocalPlayer => Read<LocalPlayerState>(2, 0, out _);
@@ -329,7 +329,7 @@ public static unsafe class Mod
 /// The per-frame command buffer. Calls here only write into this module's own memory;
 /// <see cref="Flush"/> is the single call that crosses the sandbox boundary.
 /// </summary>
-public static unsafe class Draw
+public static unsafe partial class Draw
 {
     // Native memory rather than a managed array: the pointer handed to the host must not move, and
     // nothing here should give the garbage collector work during a frame.

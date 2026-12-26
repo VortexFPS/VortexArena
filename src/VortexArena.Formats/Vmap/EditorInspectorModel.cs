@@ -175,8 +175,9 @@ public sealed class CompositeVmapOp : IVmapBlockOp
         bool anyApplied = false;
         for (int i = 0; i < _ops.Length; i++)
         {
+            // False means this child changed nothing. Earlier changes still need their undo entry.
             if (!_ops[i].Apply(doc))
-                return false;
+                continue;
             anyApplied = true;
 
             if (_ops[i] is IVmapBlockOp blockOp && blockOp.LastBlockDelta is { IsEmpty: false } delta)

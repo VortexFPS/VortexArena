@@ -164,7 +164,7 @@ public class ModCameraApiTests
     {
         host.Now += dt;
         host.Control.BeginFrame();
-        while (host.Control.TryDequeueEvent(out int id, out byte[] payload)) sandbox.Event(id, payload);
+        while (host.Control.TryDequeueEvent(out int id, out byte[] payload)) sandbox.DeliverClientEvent(id, payload);
         bool ran = sandbox.Frame((float)dt);
         if (ran) host.Control.EndFrame();
         return ran;
@@ -234,8 +234,8 @@ public class ModCameraApiTests
         (call $report (call $req (i32.const 0) (i32.const 6)))
         (call $report (call $seek (f64.const 5)))
         (call $report (call $at (f64.const 30) (i32.const 1)))
-        (call $report (i32.gt_s (call $state (i32.const 5) (i32.const 0) (i32.const 512) (i32.const 40)) (i32.const 0)))
-        (call $report (i32.gt_s (call $state (i32.const 6) (i32.const 0) (i32.const 512) (i32.const 32)) (i32.const 0)))
+        (call $report (i32.gt_s (call $state (i32.const 7) (i32.const 0) (i32.const 512) (i32.const 40)) (i32.const 0)))
+        (call $report (i32.gt_s (call $state (i32.const 8) (i32.const 0) (i32.const 512) (i32.const 32)) (i32.const 0)))
         """;
 
     [Fact]
@@ -686,7 +686,7 @@ public class ModCameraApiTests
         if (!WasmModSandbox.IsAvailable) return;
         FakeBackend backend = new();
         PresentingHost host = new(backend);
-        // mod_event logs "<id><tag>" as two characters: '0' - id (so -1 reads as '1') and '0' + tag.
+        // mod_event logs "<id><tag>" as two characters: '0' - id (so -3 reads as '3') and '0' + tag.
         using WasmModSandbox sandbox = Run(Probe(
             "(if (i32.eqz (i32.load (i32.const 2000))) (then (i32.store (i32.const 2000) (i32.const 1)) (drop (call $at (f64.const 12.5) (i32.const 7)))))",
             """
@@ -702,7 +702,7 @@ public class ModCameraApiTests
         Assert.Single(backend.Triggers);
         backend.ToFire.Add((7, 12.5));
         Assert.True(Frame(sandbox, host));
-        Assert.Equal("17", Results(host));
+        Assert.Equal("37", Results(host));
         Assert.Equal(ModSandboxState.Running, sandbox.State);
     }
 

@@ -57,7 +57,7 @@ public sealed partial class ClientNet
     /// <summary>[T80] A relay timeline message: applied to <see cref="RelayTimeline"/> when the relay announced it,
     /// ignored otherwise (any other server sending this byte is ignored, as an older client would). The proxy refuses
     /// malformed and stale packets itself.</summary>
-    private void HandleRelayTimeline(byte[] data)
+    private void HandleRelayTimeline(ReadOnlySpan<byte> data)
     {
         if (!Accepted || RelayTimeline is not { } proxy)
             return;

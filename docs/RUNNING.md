@@ -14,7 +14,7 @@ For specialized topics, see:
 
 ## Toolchain Resolution
 
-You only need Git and the **.NET 8.0+ SDK** installed system-wide (`global.json` pins `8.0.0` with `rollForward: latestMajor`). Run `./vx setup` (`.\vx.cmd setup` on Windows) to download the pinned **Godot 4.6.3 (.NET)** editor into `.godot-bin/`, fetch compiled maps into `data/maps/`, and fetch the pinned export templates.
+You only need Git and the **.NET 10.0+ SDK** installed system-wide (`global.json` pins `10.0.100` with `rollForward: latestMajor`). Run `./vx setup` (`.\vx.cmd setup` on Windows) to download the pinned **Godot 4.6.3 (.NET)** editor into `.godot-bin/`, fetch compiled maps into `data/maps/`, and fetch the pinned export templates.
 
 Every script resolves Godot through `tools/lib/find-godot.sh` (and `tools/lib/Find-Godot.ps1` / `tools/vx/Env.cs`) in this order:
 
@@ -95,7 +95,11 @@ ci/ci.sh                # add --no-smoke without Godot, or --export to also test
 
 ### Disabling the separate render thread (`--no-render-thread`)
 
-`project.godot` uses `rendering/driver/threads/thread_model=2` (separate render thread) for higher frame rates. If a machine hits an upstream Godot threaded-renderer issue (window resize, particles, or background-loading contention), switch back to single-threaded rendering:
+`project.godot` uses `rendering/driver/threads/thread_model=2` (separate render thread) for higher frame rates.
+On Linux the editor binary, including `./vx run debug`, defaults to safe rendering through
+`thread_model.linux.editor=1`. This avoids the stock engine's font atlas upload race during loading and
+render device ownership failure on exit. The patched export templates retain the separate render thread.
+Use a release export for performance comparisons. To disable the separate thread on other targets:
 
 ```bash
 ./vx build --no-render-thread    # writes gitignored override.cfg (thread_model=1)
@@ -119,7 +123,7 @@ Normal development uses prebuilt binaries downloaded by `./vx setup` and `./vx e
 2. **You are modifying a patch** in `tools/engine-patches/` and testing it locally before CI.
 3. **You are rehearsing a Godot engine upgrade.**
 
-`./vx build-engine` mirrors `.github/workflows/build-engine-template.yml`—same upstream tag, patches, scons flags, and verification checks:
+`./vx build-engine` mirrors the `build-templates` workflow in [VortexEngine](https://github.com/VortexFPS/VortexEngine)—same upstream tag, patches, scons flags, and verification checks:
 
 ```bash
 ./vx build-engine --dry-run                    # inspect the plan without running anything
@@ -173,10 +177,40 @@ Prebuilt releases cover Windows x86_64, Linux x86_64, and macOS universal. `ppc6
 | `--fx-demo shockwave_attack` | Preview the native Compression pulse along the aim line on a local map. The separate Shockwave weapon is reserved for future use. |
 | `--screenshot <path>` | Capture a windowed frame PNG after settling (`--screenshot-frames N`, default 90) and quit |
 | `--observe "<x y z> [yaw pitch]"` | Pin an observer camera in Quake coordinates (optionally pair with `--look-at "<x y z>"`) |
+| `--check-models` | Build every shipped `.md3`, list any that would draw nothing, and exit (0 = all fine). Works headless; `ci/ci.sh` runs it |
 | `--model <name>` | Open the player-model viewer on `models/player/<name>.iqm` |
+| `--model <name> --anim-lab <routine>` | Run a player model through a scripted movement routine on a gridded floor, seen from the side and the front, then quit: `run`, `walk`, `directions`, `turn`, `jump`, `hop`, `bunnyhop`, `crouch`, `terrain`, `switch` (changes guns standing, running and in a jump), `fight`, or the deaths: `die` (standing), `dierun` (running and strafing), `dieblast` (rockets and charged shots) and `dieplaces` (a ledge, a ramp, steps, a wall). `weapons` instead shows three guns at three distances, to judge `cl_player_weapon_scale` by. Add Godot's own `--write-movie out.avi --fixed-fps 60` to film it frame for frame, and `--anim-lab-csv <file>` to write the joint positions |
+| `--menu-script "<steps>"` | Press keys, click, change page and take pictures in the menu, then quit: `"wait 60; go settings/keys; press Down; shot keys.png"` (all steps: `game/MenuScript.cs`) |
 | `--menu-screen <id>` | Open a specific menu dialog for inspection (`settings:Audio`, `multiplayer`, `nexposee:Multiplayer:Create`, etc.) |
 
 > **Background windows and auto-pause:** Solo local matches pause automatically when the window loses focus (`sv_autopause 1`). Pass `--cvar sv_autopause 0` on scripted or unattended windowed runs so simulation and animations keep advancing.
+
+### The menu's own settings
+
+| Console variable | What it does |
+| --- | --- |
+| `menu_style` | `vortex` (default), or `classic` for Xonotic's fan of dialogs. Run `menu_restart` after changing it in the console |
+| `menu_size` | How large the Vortex menu is drawn, in percent: `85` large, `75` medium (default), `65` small |
+| `cl_menu_stage_quality` | The battle scene behind the menu: `0` still pictures, `1` low, `2` medium (default), `3` high |
+| `cl_menu_maxfps` | The highest frame rate while that scene is up: `120` by default, `0` for no limit of its own. `cl_maxfps` applies as well, and a match is not affected |
+
+### Gamepad
+
+The left stick moves, the right stick aims, and every button and trigger is a key like any other: `bind X360_A "+jump"`
+(names: `X360_A/B/X/Y`, `X360_LEFT_SHOULDER`, `X360_RIGHT_TRIGGER`, `X360_DPAD_UP`, `X360_START` and so on). The first
+binds are in `data/core.pk3dir/vortex-binds.cfg`. A script can work one: `--menu-script "axis LeftY -1; pad +A"`.
+
+| Console variable | What it does |
+| --- | --- |
+| `joy_enable` | `1` (default) listens to a gamepad, `0` ignores it everywhere |
+| `cl_gamepad_look_h`, `cl_gamepad_look_v` | Turning speed at full stick, in degrees a second (250 and 150) |
+| `cl_gamepad_deadzone_move`, `cl_gamepad_deadzone_look` | How far a stick moves before it counts, 0 to 0.9 (0.15 and 0.12) |
+| `cl_gamepad_curve` | `1` is even; higher aims more finely near the middle (2, up to 4) |
+| `cl_gamepad_invert`, `cl_gamepad_swapsticks` | Up looks down; the right stick moves and the left one aims |
+| `cl_gamepad_vibration` | How hard the gamepad shakes when you are hurt, 0 to 1 (0.5) |
+| `cl_input_hints` | Which buttons hints name: `auto` (default, whatever was used last), `keyboard`, `gamepad`, `none` |
+
+`--menu-stage measure` draws every camera position of that scene at every quality with no frame limit, prints the graphics card, processor and memory cost of each, and quits. It takes about 40 seconds. Only compare release builds.
 
 ---
 
@@ -200,6 +234,22 @@ A healthy boot reports zero `ERROR:`, `SCRIPT ERROR`, or `Unhandled exception` l
 ---
 
 ## Visual QA
+
+### Silent pictures on a hidden desktop (`tools/quiet-run.sh`)
+
+Runs the working tree with no sound, on a screen nobody sees, so it neither shows a window nor takes the
+keyboard. On Windows that is a separate desktop (needs PowerShell 7), on Linux a virtual screen (needs `xvfb-run`).
+It waits while another copy of the game is running, and stops its own after `QUIET_LIMIT` seconds (300).
+
+```bash
+./vx build -c Debug              # it loads the editor project's build
+tools/quiet-run.sh --menu-script "wait 90; press Enter; go settings/video; wait 30; shot _scratch/video.png"
+QUIET_SIZE=1280x720 tools/quiet-run.sh --host stormkeep --bots 4 --menu-script "wait 900; shot _scratch/match.png"
+```
+
+`--menu-script` steps are separated by `;`: `wait FRAMES`, `press KEY`, `pad BUTTON`, `type TEXT`, `move X Y`,
+`click X Y`, `go TAB/PAGE`, `run CONSOLE COMMAND` and `shot FILE`. The game quits after the last one. Frames can be
+under a millisecond in the menu; add `--cvar cl_maxfps 60` when a wait has to mean a time.
 
 ### Native weapon effects
 
@@ -230,6 +280,30 @@ tools/visual-qa.sh --map stormkeep # single map
 tools/visual-qa.sh --models        # player models only
 tools/visual-qa.sh --frames 240    # longer settle time
 ```
+
+### Portal Gun playtest
+
+The Portal Gun keeps the weapon key `porto`. To start a local match with only the gun in the
+initial loadout, build Debug and run the following command with Courtfun installed.
+
+```sh
+./vx run debug --host courtfun --gametype dm --bots 0 --cvar g_balance_porto_weaponstartoverride 1 --cvar g_balance_blaster_weaponstartoverride 0 --cvar g_balance_shotgun_weaponstartoverride 0 --cvar sv_warpzone_trace 1
+```
+
+Primary fire places red and secondary fire places blue. Aim at a flat, stationary surface with
+a 96 × 96 unit patch and 96 units of clear space in front of it. An invalid shot leaves the
+current pair intact. A single end pulses while waiting for its partner. Both ends work in
+either direction. A linked pair expires after 15 idle seconds under the default balance.
+Set `g_balance_portal_lifetime -1` to disable expiry for a longer test.
+
+1. Place red on a wall and blue on the floor. Strafe past red and check that the view into
+   the other room changes with your position. The wall behind blue should stay hidden.
+2. Jump into blue. The fall should become outward speed at red. Walk back through red and
+   check that you launch upward. Fire a rocket through either end after picking up a launcher.
+3. Re-fire blue. Only blue should move. Try an edge or a narrow pillar and check that both
+   previous windows stay in place. A second client joining now should see the same pair.
+4. Check the console for `[wz] cross` lines with the entry and exit velocities. The
+   `PortalGunTests` test class covers placement, movement, shots and replication headlessly.
 
 ### Windowed checklist
 
@@ -274,7 +348,7 @@ that need the simulation to keep advancing after loading, add `--cvar sv_autopau
 These are single-run counts. The upload results agree with the
 [font atlas race](../tools/engine-patches/README.md) and the shutdown messages match the
 separate-thread teardown documented in `project.godot`. All four runs wrote PNGs and exited
-successfully. Use safe mode for diagnosis only, since it changes rendering performance.
+successfully. For this Windows comparison safe mode was diagnostic. On Linux it is the development default.
 
 ---
 
@@ -295,13 +369,13 @@ Optional skill level: `--bot-player 5` (0–10, default 5). It prints a 5-second
 
 ### Neural bots
 
-Bots can optionally use a learned locomotion policy instead of classic waypoint steering (off by default until validated on unseen maps):
+Neural movement is enabled by default for playtesting. In **Multiplayer > Host a match**, **Singleplayer > Instant action**, or **Settings > Game > Bots**, set **Bot brain** to **Neural (Best)** or **Classic**. Open **Singleplayer > Bot brain**, select **Neural model**, or press **F11** to browse discovered models, verify weights, inspect live navigation field status, or adjust expert combat aiming, calm arrival, auto-bake, and obstacle vision. Double-click a row to apply it. **Refresh models** rescans model directories and reloads the selection on a local host.
 
-```bash
-./vx run -- --host stormkeep --bots 4 --cvar bot_neural 1 --cvar bot_neural_weights data/neural/policy.vxpw
-```
+The console switch `bot_neural 0` restores classic waypoint steering immediately. `bot_neural 1` uses the selected model. The default `bot_neural_weights auto` (also `best`) checks `data/neural/`, `runs/` and an optional `VORTEX_POLICY_ROOT`. It prefers compatible recurrent v2 models over feed-forward v1, then higher arrival rates, faster mean arrivals and newer files. Set `bot_neural_weights data/neural/policy.vxpw` to pin the bundled Wave 9 GRU-128.
 
-Run `bot_neural_status` in the console to verify policy readiness or see why it fell back to classic steering. Training lives in [VortexFPS/NeuralBotLab](https://github.com/VortexFPS/NeuralBotLab); see [`tools/neural/README.md`](../tools/neural/README.md) for the environment host contract.
+`bot_neural_status` reports the loaded policy and navigation field. Bots use local observations while the field bakes. A failed live reload retains the previous working policy. Without any usable model, bots use classic steering.
+
+Training lives in [VortexFPS/NeuralBotLab](https://github.com/VortexFPS/NeuralBotLab); see [`tools/neural/README.md`](../tools/neural/README.md) for the environment host contract.
 
 ---
 

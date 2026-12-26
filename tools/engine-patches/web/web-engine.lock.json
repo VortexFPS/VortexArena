@@ -1,0 +1,39 @@
+{
+  "engine": {
+    "version": "4.7.2",
+    "upstream_tag": "4.7.2-stable",
+    "revision": "ed1daf0bf001b61586d9930840f2f1394092c079",
+    "patched_tree": "dff6e3a40afcab595f3788b483ebfd8392a51d3c"
+  },
+  "libgodot": {
+    "pr": 123930,
+    "base": "6210a2fd88ed3f512b3093d0be74e2541f463b84",
+    "head": "785804f94cd7edd4be2b2157280157e85a399ecc",
+    "demo": "8aa8b99d6ecec8e74d63d11208bdb570e80bc752",
+    "demo_engine": "a5612de699ab1fbad8e5ade0f635469234433c7f"
+  },
+  "emscripten": "3.1.56",
+  "scons": [
+    "platform=web",
+    "target=template_release",
+    "arch=wasm32",
+    "library_type=static_library",
+    "module_mono_enabled=yes",
+    "threads=no",
+    "lto=none"
+  ],
+  "patches": [
+    {
+      "file": "libgodot-4.7.2.patch",
+      "sha256": "07f4138d0baae74001b1976794b5f78d9005f26b208f76cbf2f7bcd94cc4a0c8"
+    },
+    {
+      "file": "vortex-4.7.2.patch",
+      "sha256": "2001a0b19d01ec829d77d4b232956a7ae72ea35fd11af3ce587c04a5ee500ea9"
+    },
+    {
+      "file": "dotnet10-web-template.patch",
+      "sha256": "34cc95e1ed46f6b546d5b4bb8535754045aa1c97550f7d96660d107b4f097bcd"
+    }
+  ]
+}

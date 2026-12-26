@@ -3,8 +3,10 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 using System.Numerics;
+using VortexArena.Common.Config;
 using VortexArena.Common.Gameplay;
 using VortexArena.Engine.Collision;
+using VortexArena.Engine.Simulation;
 using VortexArena.Formats.Bsp;
 using VortexArena.Formats.Vfs;
 
@@ -39,6 +41,7 @@ public sealed class MapCourseSource
         public BspData Bsp = null!;
         public CollisionWorld World = null!;
         public IReadOnlyList<BspCollisionBuilder.Submodel> Submodels = Array.Empty<BspCollisionBuilder.Submodel>();
+        public List<ModelSurface>[] Surfaces = Array.Empty<List<ModelSurface>>();
         public NavField Field = null!;
         /// <summary>Standable points drawn from the waypoint graph, used as episode origins and targets.</summary>
         public List<Vector3> Anchors = new();
@@ -76,6 +79,17 @@ public sealed class MapCourseSource
     /// <summary>Exposes the VFS so a caller can wire GameWorld.ConfigReader to the same mounted content.</summary>
     public VirtualFileSystem Vfs => _vfs;
 
+    private ConfigLoader.ServerConfigSnapshot? _serverConfig;
+
+    /// <summary>
+    /// Pre-parsed server cfg chain snapshot shared across every <see cref="GameWorld.Boot"/> on this source,
+    /// avoiding re-reading and re-interpreting ~32 <c>.cfg</c> files on every episode reset.
+    /// </summary>
+    public ConfigLoader.ServerConfigSnapshot ServerConfig =>
+        _serverConfig ??= ConfigLoader.ServerConfigSnapshot.Build(
+            path => _vfs.Exists(path) ? _vfs.ReadText(path) : null,
+            Cvars.RegisterDefaultsInto);
+
     private readonly VirtualFileSystem _vfs = new();
     /// <summary>
     /// How many prepared maps to keep resident. Least-recently-used beyond this are dropped.
@@ -95,40 +109,222 @@ public sealed class MapCourseSource
     /// biggest measured effect. Tunable at runtime via <c>bot_neural_map_cache</c> so host count can be
     /// traded against cache depth without a rebuild.</para>
     /// </summary>
-    public int MaxResidentMaps = (int)Cvars.FloatOr("bot_neural_map_cache", 3f);
+    private int _maxResidentMaps = Math.Max(1, (int)Cvars.FloatOr("bot_neural_map_cache", 32f));
+
+    /// <summary>
+    /// How many prepared maps to keep resident. Least-recently-used beyond this are dropped.
+    /// Updating this value clamps to <c>&gt;= 1</c> and immediately evicts excess cached maps.
+    /// </summary>
+    public int MaxResidentMaps
+    {
+        get => _maxResidentMaps;
+        set
+        {
+            _maxResidentMaps = Math.Max(1, value);
+            Evict();
+        }
+    }
+
+    /// <summary>Number of prepared maps currently resident in memory (for cache/soak diagnostics and tests).</summary>
+    public int ResidentMapCount => _prepared.Count;
 
     private readonly Dictionary<string, PreparedMap> _prepared = new(StringComparer.OrdinalIgnoreCase);
     /// <summary>Preparation order, oldest first. Used to pick the eviction victim.</summary>
     private readonly List<string> _residentOrder = new();
     private readonly List<string> _pool = new();
     private readonly string _dataRoot;
+    private string[]? _ctfMapsCache;
+    private readonly HashSet<string> _quarantinedCtfMaps = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>CTF maps quarantined from automatic Stage 10 rotation after failing 3D reachability preflight.</summary>
+    public IReadOnlyCollection<string> QuarantinedCtfMaps => _quarantinedCtfMaps;
+
+    /// <summary>
+    /// Exclude <paramref name="name"/> from subsequent Stage 10 CTF rotation after failing 3D navfield
+    /// reachability or team-side spawn preflight.
+    /// </summary>
+    public void QuarantineCtfMap(string name)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return;
+        if (_quarantinedCtfMaps.Add(name))
+        {
+            _ctfMapsCache = null;
+            _mapDeck.RemoveAll(m => m.Equals(name, StringComparison.OrdinalIgnoreCase));
+            if (_mapDeckCursor > _mapDeck.Count)
+                _mapDeckCursor = _mapDeck.Count;
+        }
+    }
+
+    // Wave 7 F2: seeded shuffled map schedule so every eligible map receives fair quota across resets.
+    private readonly List<string> _mapDeck = new();
+    private int _mapDeckCursor;
+    private string _mapDeckKey = "";
+
+    /// <summary>Number of episodes served per map name (Wave 7 F2 coverage tracking).</summary>
+    public readonly Dictionary<string, int> MapDrawCounts = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Count of secondary-agent draws that fell back to the shared episode route (Wave 7 F2).</summary>
+    public long FallbackDraws;
+
+    /// <summary>Monotonic route ID incremented on each accepted route draw (Wave 7 F2).</summary>
+    public long NextRouteId { get; private set; }
+
+    /// <summary>Filter relaxation tier used by the most recent <see cref="NextEpisode"/> draw (0 = strict).</summary>
+    public int LastDrawFilterTier { get; private set; }
+
+    /// <summary>Record a fallback route substitution so it is reported separately from strict draws.</summary>
+    public void RecordFallbackDraw() => FallbackDraws++;
+
+    /// <summary>
+    /// Discover genuine two-flag CTF maps in <see cref="Pool"/> by checking each BSP entity lump for both
+    /// <c>item_flag_team1</c> and <c>item_flag_team2</c> (excluding <c>nexballarena</c> and strictly
+    /// enforcing <see cref="HeldOut"/> isolation — <c>catharsis</c> is excluded unless
+    /// <see cref="IncludesHeldOutForEval"/> is true).
+    /// </summary>
+    public IReadOnlyList<string> DiscoverCtfMaps()
+    {
+        if (_ctfMapsCache is not null)
+            return _ctfMapsCache;
+
+        var ctf = new List<string>();
+        for (int i = 0; i < _pool.Count; i++)
+        {
+            string name = _pool[i];
+            if (_quarantinedCtfMaps.Contains(name)) continue;
+            string bspPath = $"maps/{name}.bsp";
+            if (!_vfs.Exists(bspPath)) continue;
+            try
+            {
+                var entities = BspReader.ReadEntityLump(_vfs.ReadBytes(bspPath));
+                bool hasTeam1 = false, hasTeam2 = false;
+                for (int e = 0; e < entities.Count; e++)
+                {
+                    if (!entities[e].TryGetValue("classname", out string? cls) || cls is null) continue;
+                    if (cls.Equals("item_flag_team1", StringComparison.OrdinalIgnoreCase)) hasTeam1 = true;
+                    else if (cls.Equals("item_flag_team2", StringComparison.OrdinalIgnoreCase)) hasTeam2 = true;
+                    if (hasTeam1 && hasTeam2) break;
+                }
+                if (hasTeam1 && hasTeam2)
+                    ctf.Add(name);
+            }
+            catch (Exception ex)
+            {
+                Log?.Invoke($"[maps] CTF scan skipped {name}: {ex.Message}");
+            }
+        }
+        _ctfMapsCache = ctf.ToArray();
+        return _ctfMapsCache;
+    }
+
+    /// <summary>
+    /// Pick the next map from a seeded Fisher-Yates shuffled deck of currently eligible maps (respecting
+    /// <see cref="Only"/> intersected with <see cref="Pool"/>, never admitting held-out maps in training).
+    /// </summary>
+    public string? PickScheduledMap(Random rng)
+    {
+        string key = Only.Length == 0 ? "*" : string.Join(",", Only);
+        if (!string.Equals(key, _mapDeckKey, StringComparison.Ordinal) || _mapDeck.Count == 0)
+        {
+            _mapDeckKey = key;
+            _mapDeck.Clear();
+            if (Only.Length > 0)
+            {
+                for (int i = 0; i < Only.Length; i++)
+                {
+                    string candidate = Only[i];
+                    if (_pool.Contains(candidate, StringComparer.OrdinalIgnoreCase)
+                        && !_mapDeck.Contains(candidate, StringComparer.OrdinalIgnoreCase))
+                        _mapDeck.Add(candidate);
+                }
+            }
+            else
+            {
+                _mapDeck.AddRange(_pool);
+            }
+            _mapDeckCursor = _mapDeck.Count; // force shuffle on first deal
+        }
+
+        if (_mapDeck.Count == 0)
+            return null;
+
+        if (_mapDeckCursor >= _mapDeck.Count)
+        {
+            // Seeded Fisher-Yates shuffle for equal per-map quota across each full pass.
+            for (int i = _mapDeck.Count - 1; i > 0; i--)
+            {
+                int j = rng.Next(i + 1);
+                (_mapDeck[i], _mapDeck[j]) = (_mapDeck[j], _mapDeck[i]);
+            }
+            _mapDeckCursor = 0;
+        }
+
+        return _mapDeck[_mapDeckCursor++];
+    }
 
     /// <summary>Console sink; null stays silent.</summary>
     public Action<string>? Log;
 
-    /// <summary>Maps available to train on after the held-out set is removed.</summary>
+    /// <summary>Maps available to draw from (training maps by default; held-out eval maps only when explicitly opted in).</summary>
     public IReadOnlyList<string> Pool => _pool;
 
+    /// <summary>True only when constructed for held-out policy evaluation (<c>--bench --policy --eval-held-out</c>).</summary>
+    public bool IncludesHeldOutForEval { get; }
+
     /// <summary>
-    /// Mount <paramref name="dataRoot"/> and work out which maps are trainable.
+    /// Mount <paramref name="dataRoot"/> and work out which maps are available.
     /// </summary>
     /// <param name="dataRoot">The game's content root (the directory holding <c>maps/</c>).</param>
     /// <param name="mapList">
-    /// Comma-separated map names, or empty for "every installed map". Held-out maps are removed either way.
+    /// Comma-separated map names, or empty for "every installed map" (or the held-out set when
+    /// <paramref name="allowHeldOutForEvalOnly"/> is true). Held-out maps are ALWAYS removed unless
+    /// <paramref name="allowHeldOutForEvalOnly"/> is explicitly set for evaluation.
     /// </param>
-    public MapCourseSource(string dataRoot, string mapList = "")
+    /// <param name="allowHeldOutForEvalOnly">
+    /// EVAL ONLY (<c>--bench --policy --eval-held-out</c>): allow benchmarking trained policies on
+    /// <see cref="HeldOut"/> unseen maps while keeping all training runs strictly barred from them.
+    /// </param>
+    /// <summary>True when <paramref name="name"/> is a plain single-segment map stem (no path separators or traversal).</summary>
+    private static bool IsValidMapBasename(string name)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return false;
+        if (name == "." || name == "..") return false;
+        foreach (char c in name)
+        {
+            if (c == '/' || c == '\\' || c == ':' || c == '\0' || char.IsControl(c))
+                return false;
+        }
+        return !name.Contains("..", StringComparison.Ordinal);
+    }
+
+    public MapCourseSource(string dataRoot, string mapList = "", bool allowHeldOutForEvalOnly = false,
+        int? maxResidentMaps = null)
     {
         _dataRoot = dataRoot;
+        IncludesHeldOutForEval = allowHeldOutForEvalOnly;
+        if (maxResidentMaps.HasValue)
+            _maxResidentMaps = Math.Max(1, maxResidentMaps.Value);
         if (!_vfs.MountContentRoot(dataRoot))
             throw new InvalidOperationException($"no content at {dataRoot}");
 
         bool explicitMapList = !string.IsNullOrWhiteSpace(mapList);
-        IEnumerable<string> candidates = !explicitMapList
-            ? DiscoverInstalledMaps()
-            : mapList.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        IEnumerable<string> candidates = explicitMapList
+            ? mapList.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            : (allowHeldOutForEvalOnly ? HeldOut : DiscoverInstalledMaps());
 
-        foreach (string m in candidates)
+        foreach (string raw in candidates)
         {
+            string m = raw.Trim();
+            if (!IsValidMapBasename(m))
+            {
+                Log?.Invoke($"[maps] rejecting non-basename map name '{m}'");
+                continue;
+            }
+            bool isHeldOut = HeldOut.Contains(m, StringComparer.OrdinalIgnoreCase);
+            if (allowHeldOutForEvalOnly && !isHeldOut)
+            {
+                Log?.Invoke($"[maps] EVAL HELD-OUT: skipping non-held-out map {m}");
+                continue;
+            }
             if (Excluded.Contains(m, StringComparer.OrdinalIgnoreCase))
             {
                 if (!explicitMapList)
@@ -138,10 +334,14 @@ public sealed class MapCourseSource
                 }
                 Log?.Invoke($"[maps] WARNING: explicitly testing excluded map {m}");
             }
-            if (HeldOut.Contains(m, StringComparer.OrdinalIgnoreCase))
+            if (isHeldOut)
             {
-                Log?.Invoke($"[maps] {m} is held out for eval — not training on it");
-                continue;
+                if (!allowHeldOutForEvalOnly)
+                {
+                    Log?.Invoke($"[maps] {m} is held out for eval — not training on it");
+                    continue;
+                }
+                Log?.Invoke($"[maps] EVAL HELD-OUT: including unseen eval map {m}");
             }
             if (!_vfs.Exists($"maps/{m}.bsp"))
             {
@@ -153,7 +353,9 @@ public sealed class MapCourseSource
 
         if (_pool.Count == 0)
             throw new InvalidOperationException(
-                $"no trainable maps under {dataRoot} (held out: {string.Join(", ", HeldOut)})");
+                allowHeldOutForEvalOnly
+                    ? $"no held-out eval maps installed under {dataRoot} (held out: {string.Join(", ", HeldOut)})"
+                    : $"no trainable maps under {dataRoot} (held out: {string.Join(", ", HeldOut)})");
     }
 
     /// <summary>Every map with a <c>.bsp</c> in the mounted content, by scanning the pack index.</summary>
@@ -176,6 +378,14 @@ public sealed class MapCourseSource
     /// </summary>
     public PreparedMap? Prepare(string name)
     {
+        if (!IsValidMapBasename(name))
+            throw new InvalidOperationException($"invalid map name '{name}' (must be a plain basename)");
+        bool isHeldOut = HeldOut.Contains(name, StringComparer.OrdinalIgnoreCase);
+        if (!IncludesHeldOutForEval && isHeldOut)
+            throw new InvalidOperationException($"map '{name}' is held out for evaluation and cannot be prepared in training mode");
+        if (IncludesHeldOutForEval && !isHeldOut)
+            throw new InvalidOperationException($"map '{name}' is not in the held-out evaluation split");
+
         if (_prepared.TryGetValue(name, out PreparedMap? cached))
         {
             Touch(name);
@@ -260,6 +470,8 @@ public sealed class MapCourseSource
             entities.Add(d);
         }
 
+        var surfaces = BspSurfaceBuilder.BuildAll(bsp, maxDop: BakeThreads);
+
         sw.Stop();
         var prepared = new PreparedMap
         {
@@ -267,6 +479,7 @@ public sealed class MapCourseSource
             Bsp = bsp,
             World = built.World,
             Submodels = built.Submodels,
+            Surfaces = surfaces,
             Field = field,
             Anchors = anchors,
             Entities = entities,
@@ -303,11 +516,16 @@ public sealed class MapCourseSource
     /// <summary>Drop least-recently-used maps until at most <see cref="MaxResidentMaps"/> remain.</summary>
     private void Evict()
     {
-        while (_residentOrder.Count > MaxResidentMaps && _residentOrder.Count > 1)
+        while (_residentOrder.Count > _maxResidentMaps && _residentOrder.Count > 1)
         {
             string victim = _residentOrder[0];
             _residentOrder.RemoveAt(0);
-            _prepared.Remove(victim);
+            if (_prepared.Remove(victim, out PreparedMap? evicted) && ReferenceEquals(evicted.Field, _distCacheField))
+            {
+                _distCache.Clear();
+                _distCacheField = null;
+                _distCacheWarpToken = null;
+            }
             Log?.Invoke($"[maps] evicted {victim} ({_residentOrder.Count} resident)");
         }
     }
@@ -354,14 +572,16 @@ public sealed class MapCourseSource
     public string FilterStats()
     {
         long seen = RejectedUntouchable + RejectedStepUp + RejectedExposed + AcceptedRoutes;
-        if (seen == 0) return "course filters: no candidates seen";
-        float Pct(long v) => v * 100f / seen;
+        if (seen == 0 && FallbackDraws == 0) return "course filters: no candidates seen";
+        float Pct(long v) => seen > 0 ? v * 100f / seen : 0f;
         return $"course filters: accepted {AcceptedRoutes} ({Pct(AcceptedRoutes):F1}%), "
              + $"rejected untouchable-target {RejectedUntouchable} ({Pct(RejectedUntouchable):F1}%), "
              + $"step-up {RejectedStepUp} ({Pct(RejectedStepUp):F1}%), "
-             + $"exposed-route {RejectedExposed} ({Pct(RejectedExposed):F1}%); "
+             + $"exposed-route {RejectedExposed} ({Pct(RejectedExposed):F1}%), "
+             + $"fallback {FallbackDraws}; "
              + $"draws by tier [strict {RelaxedDraws[0]}, no-step-bound {RelaxedDraws[1]}, "
-             + $"no-exposure {RelaxedDraws[2]}, unfiltered {RelaxedDraws[3]}]";
+             + $"no-exposure {RelaxedDraws[2]}, unfiltered {RelaxedDraws[3]}]; "
+             + $"maps {MapDrawCounts.Count}/{_pool.Count}";
     }
 
     /// <summary>
@@ -377,7 +597,7 @@ public sealed class MapCourseSource
     /// it is available vertically. That makes this the most generous form of the test the runtime will
     /// actually apply: anything this rejects was genuinely impossible.</para>
     /// </remarks>
-    private static bool TargetIsTouchable(NavField field, Vector3 target)
+    public static bool TargetIsTouchable(NavField field, Vector3 target)
     {
         if (!field.TrySampleBelow(target, out FloorSpan span)) return false;
         float originZ = span.FloorZ - SpawnSystem.PlayerMins.Z;
@@ -390,34 +610,6 @@ public sealed class MapCourseSource
     /// <summary>Cap on route samples, so a pathological descent cannot spin. 96 x 48 qu covers 4600 qu.</summary>
     private const int RouteSampleLimit = 96;
 
-    /// <summary>
-    /// The tallest upward step along the route, in qu, or 0 for a route that only ever descends or stays level.
-    /// </summary>
-    /// <remarks>
-    /// Walks the same greedy descent the observation's corridor uses, so this measures the route the bot is
-    /// actually being pointed down rather than the straight line to the target.
-    /// </remarks>
-    private static float MaxStepUpAlongRoute(NavField field, NavDistanceField dist, Vector3 spawn)
-    {
-        float worst = 0f;
-        Vector3 cur = spawn;
-        float prevFloor = field.GroundHeight(cur, cur.Z);
-
-        for (int i = 0; i < RouteSampleLimit; i++)
-        {
-            Vector3 next = dist.PointAlongRoute(cur, RouteSampleSpacing);
-            // PointAlongRoute returns its input when the position is off-graph, and the goal itself once the
-            // route is shorter than the look-ahead. Either way there is nothing further to walk.
-            if ((next - cur).LengthSquared() < 1f) break;
-
-            float floor = field.GroundHeight(next, next.Z);
-            worst = MathF.Max(worst, floor - prevFloor);
-            prevFloor = floor;
-            cur = next;
-        }
-        return worst;
-    }
-
     /// <summary>A drop this deep or deeper cannot be climbed back up without a jump pad or a weapon.</summary>
     private const float UnrecoverableDrop = 128f;
 
@@ -427,46 +619,57 @@ public sealed class MapCourseSource
     /// <summary>
     /// Reject if more than this share of route samples sit beside space the goal is unreachable from.
     /// </summary>
-    /// <remarks>
-    /// Not zero: real arenas are full of railed walkways over pits, and a route is allowed to pass one. What
-    /// this rejects is a route that spends much of its length on the lip of one, where a single missed input
-    /// ends the episode with 45 s left on the clock and no path back.
-    /// </remarks>
     private const float MaxExposedShare = 0.25f;
 
+    private enum RouteShapeResult { Ok = 0, StepUp = 1, Exposed = 2 }
+
     /// <summary>
-    /// Does this route spend much of its length beside a drop the goal is not reachable from?
+    /// Single-pass route shape check fusing step-up bounding and unrecoverable-drop exposure along the
+    /// geodesic descent, avoiding walking <see cref="NavDistanceField.PointAlongRoute"/> twice per candidate.
     /// </summary>
-    private static bool RouteHugsUnrecoverableDrop(NavField field, NavDistanceField dist, Vector3 spawn)
+    private static RouteShapeResult EvaluateRouteShape(NavField field, NavDistanceField dist, Vector3 spawn,
+        float maxStepUp, bool testExposure)
     {
+        bool checkStep = !float.IsPositiveInfinity(maxStepUp);
+        if (!checkStep && !testExposure) return RouteShapeResult.Ok;
+
         ReadOnlySpan<float> dxs = stackalloc float[] { 1f, 0.707f, 0f, -0.707f, -1f, -0.707f, 0f, 0.707f };
         ReadOnlySpan<float> dys = stackalloc float[] { 0f, 0.707f, 1f, 0.707f, 0f, -0.707f, -1f, -0.707f };
 
         Vector3 cur = spawn;
+        float prevFloor = field.GroundHeight(cur, cur.Z);
         int samples = 0, exposed = 0;
 
         for (int i = 0; i < RouteSampleLimit; i++)
         {
-            float floor = field.GroundHeight(cur, cur.Z);
-            samples++;
-
-            for (int d = 0; d < 8; d++)
+            if (testExposure)
             {
-                var probe = new Vector3(cur.X + dxs[d] * LedgeProbe, cur.Y + dys[d] * LedgeProbe, cur.Z);
-                // No floor at all beneath the probe is the void: falling there is a death, not a strand.
-                if (!field.TrySampleBelow(probe, out FloorSpan span)) continue;
-                if (floor - span.FloorZ < UnrecoverableDrop) continue;
-
-                // Deep enough to be one-way. Only counts if you also cannot route to the goal from down there.
-                var landing = new Vector3(probe.X, probe.Y, span.FloorZ + 1f);
-                if (dist.DistanceAt(landing) >= NavDistanceField.Unreachable) { exposed++; break; }
+                samples++;
+                for (int d = 0; d < 8; d++)
+                {
+                    var probe = new Vector3(cur.X + dxs[d] * LedgeProbe, cur.Y + dys[d] * LedgeProbe, cur.Z);
+                    if (!field.TrySampleBelow(probe, out FloorSpan span)) continue;
+                    if (prevFloor - span.FloorZ < UnrecoverableDrop) continue;
+                    var landing = new Vector3(probe.X, probe.Y, span.FloorZ + 1f);
+                    if (dist.DistanceAt(landing) >= NavDistanceField.Unreachable) { exposed++; break; }
+                }
             }
 
             Vector3 next = dist.PointAlongRoute(cur, RouteSampleSpacing);
             if ((next - cur).LengthSquared() < 1f) break;
+
+            float nextFloor = field.GroundHeight(next, next.Z);
+            if (checkStep && nextFloor - prevFloor > maxStepUp)
+                return RouteShapeResult.StepUp;
+
+            prevFloor = nextFloor;
             cur = next;
         }
-        return samples > 0 && exposed / (float)samples > MaxExposedShare;
+
+        if (testExposure && samples > 0 && exposed / (float)samples > MaxExposedShare)
+            return RouteShapeResult.Exposed;
+
+        return RouteShapeResult.Ok;
     }
 
     /// <summary>How many draws each relaxation tier had to serve. Tier 0 is the stage's real constraints.</summary>
@@ -502,6 +705,10 @@ public sealed class MapCourseSource
             if (draw is not null)
             {
                 RelaxedDraws[tier]++;
+                LastDrawFilterTier = tier;
+                NextRouteId++;
+                MapDrawCounts.TryGetValue(draw.Value.Map.Name, out int c);
+                MapDrawCounts[draw.Value.Map.Name] = c + 1;
                 return draw;
             }
         }
@@ -512,13 +719,13 @@ public sealed class MapCourseSource
         Random rng, float minRouteLength, float maxRouteLength,
         float stepUp, bool testExposure, bool testTouchable)
     {
-        // A handful of attempts, then give up for this episode rather than spin: a map whose graph is all
-        // short hops has no long routes to find however long we look for one.
-        for (int attempt = 0; attempt < 12; attempt++)
+        // Draw maps from the seeded shuffled schedule so every eligible map gets equal quota rather than
+        // repeating easy maps. Try up to max(12, activeDeck) attempts before relaxing the filter tier.
+        int maxAttempts = Math.Max(12, Math.Min(32, Only.Length > 0 ? Only.Length * 2 : _pool.Count));
+        for (int attempt = 0; attempt < maxAttempts; attempt++)
         {
-            string name = Only.Length > 0
-                ? Only[rng.Next(Only.Length)]
-                : _pool[rng.Next(_pool.Count)];
+            string? name = PickScheduledMap(rng);
+            if (name is null) break;
             PreparedMap? map = Prepare(name);
             if (map is null) continue;
 
@@ -526,21 +733,22 @@ public sealed class MapCourseSource
             // F1: unwinnable however well it navigates.
             if (FiltersEnabled && testTouchable && !TargetIsTouchable(map.Field, target))
             { RejectedUntouchable++; continue; }
-            NavDistanceField dist = NavDistanceField.Build(map.Field, target);
-            if (dist.ReachedSpans < 32) continue;   // the target sits somewhere the field cannot route to
+            NavDistanceField probe = GetOrBuildDistanceField(map.Field, target, out bool cached);
+            if (probe.ReachedSpans < 32) continue;   // the target sits somewhere the field cannot route to
 
             for (int pick = 0; pick < 24; pick++)
             {
                 Vector3 spawn = map.Anchors[rng.Next(map.Anchors.Count)];
-                float d = dist.DistanceAt(spawn);
+                float d = probe.DistanceAt(spawn);
                 if (d >= NavDistanceField.Unreachable || d < minRouteLength || d > maxRouteLength) continue;
-                // Route shape last: both walk the descent, so they only run on a candidate that already
-                // passed the cheap length test.
-                if (FiltersEnabled && MaxStepUpAlongRoute(map.Field, dist, spawn) > stepUp) { RejectedStepUp++; continue; }
-                if (FiltersEnabled && testExposure && RouteHugsUnrecoverableDrop(map.Field, dist, spawn))
-                { RejectedExposed++; continue; }
+                if (FiltersEnabled)
+                {
+                    RouteShapeResult shape = EvaluateRouteShape(map.Field, probe, spawn, stepUp, testExposure);
+                    if (shape == RouteShapeResult.StepUp) { RejectedStepUp++; continue; }
+                    if (shape == RouteShapeResult.Exposed) { RejectedExposed++; continue; }
+                }
                 AcceptedRoutes++;
-                return (map, spawn, target, dist);
+                return (map, spawn, target, cached ? probe : probe.DetachCopy());
             }
         }
         return null;
@@ -563,18 +771,86 @@ public sealed class MapCourseSource
     /// on the box ended in an out-of-memory kill. Only the accepted route allocates now.</para>
     /// </summary>
     private float[]? _probeBuffer;
+    private int[]? _probeNextBuffer;
+
+    // Bounded per-active-map immutable NavDistanceField cache (~32 MB cap, cleared on map switch or warp-table
+    // registration). Targets are drawn repeatedly from the active map's anchors across episodes and O5 per-agent
+    // auto-resets; caching immutable distance fields turns repeated ~1 ms Dijkstra floods + 200 KB DetachCopy
+    // operations into O(1) dictionary hits with 100% bit-exact distance/parent arrays.
+    private const int DistCacheMaxBytes = 32 * 1024 * 1024;
+    private const int DistCacheMinEntries = 8;
+    private const int DistCacheMaxEntries = 128;
+    private NavField? _distCacheField;
+    private object? _distCacheWarpToken;
+    private readonly Dictionary<int, NavDistanceField> _distCache = new();
+
+    /// <summary>
+    /// Cached immutable distance field lookup for a prepared map and world target (Wave 7 S10/S11/S12).
+    /// Returns a detached copy when the cache is full or the target has no valid seed span.
+    /// </summary>
+    public NavDistanceField GetOrBuildCachedDistanceField(NavField field, Vector3 target)
+    {
+        NavDistanceField probe = GetOrBuildDistanceField(field, target, out bool cached);
+        return cached ? probe : probe.DetachCopy();
+    }
+
+    private NavDistanceField GetOrBuildDistanceField(NavField field, Vector3 target, out bool fromCache)
+    {
+        if (NavDistanceField.TryResolveCacheKey(field, target, out int seedSpan, out object? warpToken, out int totalSpans))
+        {
+            if (!ReferenceEquals(_distCacheField, field) || !ReferenceEquals(_distCacheWarpToken, warpToken))
+            {
+                _distCache.Clear();
+                _distCacheField = field;
+                _distCacheWarpToken = warpToken;
+            }
+            if (_distCache.TryGetValue(seedSpan, out NavDistanceField? hit))
+            {
+                fromCache = true;
+                return hit;
+            }
+
+            NavDistanceField built = NavDistanceField.Build(field, target, _probeBuffer, _probeNextBuffer);
+            _probeBuffer = built.Buffer;
+            _probeNextBuffer = built.NextBuffer;
+
+            if (built.ReachedSpans >= 32)
+            {
+                int bytesPerEntry = Math.Max(1, totalSpans * (sizeof(float) + sizeof(int)));
+                int maxEntries = Math.Clamp(DistCacheMaxBytes / bytesPerEntry, DistCacheMinEntries, DistCacheMaxEntries);
+                if (_distCache.Count < maxEntries)
+                {
+                    NavDistanceField immutable = built.DetachCopy();
+                    immutable.IsSharedImmutable = true;
+                    _distCache[seedSpan] = immutable;
+                    fromCache = true;
+                    return immutable;
+                }
+            }
+
+            fromCache = false;
+            return built;
+        }
+
+        fromCache = false;
+        NavDistanceField probe = NavDistanceField.Build(field, target, _probeBuffer, _probeNextBuffer);
+        _probeBuffer = probe.Buffer;
+        _probeNextBuffer = probe.NextBuffer;
+        return probe;
+    }
 
     public (Vector3 Spawn, Vector3 Target, NavDistanceField Distance)? NextRouteOn(
         PreparedMap map, Random rng, float minRouteLength = 700f,
         float maxRouteLength = float.PositiveInfinity,
-        float maxStepUp = float.PositiveInfinity)
+        float maxStepUp = float.PositiveInfinity,
+        float[]? destDistBuffer = null,
+        int[]? destNextBuffer = null)
     {
         for (int attempt = 0; attempt < 8; attempt++)
         {
             Vector3 target = map.Anchors[rng.Next(map.Anchors.Count)];
             if (FiltersEnabled && !TargetIsTouchable(map.Field, target)) { RejectedUntouchable++; continue; }
-            NavDistanceField probe = NavDistanceField.Build(map.Field, target, _probeBuffer);
-            _probeBuffer = probe.Buffer;
+            NavDistanceField probe = GetOrBuildDistanceField(map.Field, target, out bool cached);
             if (probe.ReachedSpans < 32) continue;
 
             for (int pick = 0; pick < 24; pick++)
@@ -582,12 +858,14 @@ public sealed class MapCourseSource
                 Vector3 spawn = map.Anchors[rng.Next(map.Anchors.Count)];
                 float d = probe.DistanceAt(spawn);
                 if (d >= NavDistanceField.Unreachable || d < minRouteLength || d > maxRouteLength) continue;
-                if (FiltersEnabled && MaxStepUpAlongRoute(map.Field, probe, spawn) > maxStepUp) { RejectedStepUp++; continue; }
-                if (FiltersEnabled && RouteHugsUnrecoverableDrop(map.Field, probe, spawn)) { RejectedExposed++; continue; }
+                if (FiltersEnabled)
+                {
+                    RouteShapeResult shape = EvaluateRouteShape(map.Field, probe, spawn, maxStepUp, testExposure: true);
+                    if (shape == RouteShapeResult.StepUp) { RejectedStepUp++; continue; }
+                    if (shape == RouteShapeResult.Exposed) { RejectedExposed++; continue; }
+                }
                 AcceptedRoutes++;
-                // The caller keeps this one, so it needs its own buffer; the probe buffer goes on being
-                // reused by the next agent's draw.
-                return (spawn, target, probe.DetachCopy());
+                return (spawn, target, cached ? probe : probe.DetachCopy(destDistBuffer, destNextBuffer));
             }
         }
         return null;

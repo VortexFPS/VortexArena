@@ -217,12 +217,27 @@ public sealed partial class FakeShadowRenderer : Node3D
     private readonly Dictionary<int, Drop> _drops = new();
     private static readonly long DropLifetime = System.Diagnostics.Stopwatch.Frequency / 2; // capture-audit: a duration constant (ticks per half second), not a read
 
+    /// <summary>Optional gate-free static-world tracer (from <c>CollisionWorld.ShareForThread()</c>) so
+    /// <see cref="MoveFilter.WorldOnly"/> ground drops never contend with the server sim's <c>ConcurrencyGate</c>.
+    /// Falls back to <c>Api.Trace</c> when unset.</summary>
+    public ITraceService? WorldTrace { get; set; }
+
+    /// <summary>Flush cached ground-drop traces after the world collision geometry changes (e.g. editor playtest
+    /// rebuild or block-chunk edit) so shadows immediately conform to the new surfaces.</summary>
+    public void InvalidateCache()
+    {
+        _drops.Clear();
+        _lastSimTime = float.NaN;
+        _nextRevalidateAt = 0;
+    }
+
     private Drop DropFor(int index, NVec3 start, NVec3 dir, float throwDist, long now)
     {
         if (_drops.TryGetValue(index, out Drop d) && d.Start == start && d.Dir == dir && d.ThrowDist == throwDist
             && now - d.At < DropLifetime)
             return d;
-        TraceResult tr = Api.Trace.Trace(start, NVec3.Zero, NVec3.Zero,
+        ITraceService tracer = WorldTrace ?? Api.Trace;
+        TraceResult tr = tracer.Trace(start, NVec3.Zero, NVec3.Zero,
             start + dir * throwDist, MoveFilter.WorldOnly, null);
         // Spread the re-checks out: without the offset every pickup on the map would re-trace on one frame.
         long jitter = (index & 15) * (DropLifetime / 16);
@@ -330,6 +345,7 @@ public sealed partial class FakeShadowRenderer : Node3D
             Multimesh = _mm,
             MaterialOverride = SharedMaterial(),
             CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,
+            Layers = 1u | VortexArena.Formats.Materials.DpSurfaceShaderGen.WaterRenderSkipBit,
             CustomAabb = new Aabb(new Vector3(-32768f, -32768f, -32768f), new Vector3(65536f, 65536f, 65536f)),
             Visible = false,
         };
@@ -397,7 +413,7 @@ public sealed partial class FakeShadowRenderer : Node3D
     /// <summary>Pre-compile the fake-shadow blob shader off the main load path.</summary>
     internal static void PrimeShader()
     {
-        Shader s = _shader ??= new Shader { Code = BlobShaderCode };
+        Shader s = _shader ??= new Shader { Code = BlobShaderCode }; // capture-shader-time: BlobShaderCode reads no TIME builtin
         using var mat = new ShaderMaterial { Shader = s };
         mat.SetShaderParameter("blob_tex", default);
     }
@@ -406,7 +422,7 @@ public sealed partial class FakeShadowRenderer : Node3D
     /// so <see cref="GpuWarmPass"/> compiles its Vulkan PSO during load.</summary>
     public static MultiMeshInstance3D BuildWarmupInstance()
     {
-        _shader ??= new Shader { Code = BlobShaderCode };
+        _shader ??= new Shader { Code = BlobShaderCode }; // capture-shader-time: BlobShaderCode reads no TIME builtin
         var mat = new ShaderMaterial { Shader = _shader };
         mat.SetShaderParameter("blob_tex", BlobTexture());
         var mm = new MultiMesh
@@ -436,7 +452,7 @@ public sealed partial class FakeShadowRenderer : Node3D
     {
         if (_sharedMat is not null)
             return _sharedMat;
-        _shader ??= new Shader { Code = BlobShaderCode };
+        _shader ??= new Shader { Code = BlobShaderCode }; // capture-shader-time: BlobShaderCode reads no TIME builtin
         var mat = new ShaderMaterial { Shader = _shader };
         mat.SetShaderParameter("blob_tex", BlobTexture());
         return _sharedMat = mat;

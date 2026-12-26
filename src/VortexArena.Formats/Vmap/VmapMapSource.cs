@@ -224,6 +224,16 @@ public static class VmapMapSource
             }
         }
 
+        foreach (VmapMesh mesh in doc.Meshes)
+        {
+            if (mesh.TryGetBounds(out Vector3 lo, out Vector3 hi))
+            {
+                mins = Vector3.Min(mins, lo);
+                maxs = Vector3.Max(maxs, hi);
+                any = true;
+            }
+        }
+
         if (doc.Blocks.TryGetWorldBounds(out Vector3 bMins, out Vector3 bMaxs))
         {
             mins = Vector3.Min(mins, bMins);

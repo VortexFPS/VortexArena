@@ -27,6 +27,25 @@ public static class HudSkin
     /// <see cref="HudPanel.HudFont"/>. Falls back to the regular HUD font when null.</summary>
     public static Font? BoldFont { get; set; }
 
+    private static string? s_cachedSkin;
+    private static int s_cachedTexGen = -1;
+    private static readonly System.Collections.Generic.Dictionary<string, Texture2D?> s_borderCache = new(System.StringComparer.Ordinal);
+    private static readonly System.Collections.Generic.Dictionary<string, Texture2D?> s_skinPicCache = new(System.StringComparer.Ordinal);
+    private static readonly System.Collections.Generic.Dictionary<(string Art, bool Vertical), Texture2D?> s_barCache = new();
+
+    private static void EnsureSkinCacheValid()
+    {
+        int gen = TextureCache.Generation;
+        if (s_cachedTexGen != gen || !string.Equals(s_cachedSkin, SkinName, System.StringComparison.Ordinal))
+        {
+            s_cachedTexGen = gen;
+            s_cachedSkin = SkinName;
+            s_borderCache.Clear();
+            s_skinPicCache.Clear();
+            s_barCache.Clear();
+        }
+    }
+
     /// <summary>
     /// Resolve a border/background image by its luma <paramref name="bg"/> name, trying the active skin then
     /// the default skin then the bare <c>border_default</c> atlas. Returns null when nothing resolves (caller
@@ -35,11 +54,43 @@ public static class HudSkin
     public static Texture2D? ResolveBorderTex(string bg)
     {
         if (string.IsNullOrEmpty(bg) || bg == "0") return null;
-        return TextureCache.GetFirst(
+        EnsureSkinCacheValid();
+        if (s_borderCache.TryGetValue(bg, out Texture2D? cached) && (cached is null || GodotObject.IsInstanceValid(cached)))
+            return cached;
+        Texture2D? tex = TextureCache.GetFirst(
             $"gfx/hud/{SkinName}/{bg}",
             $"gfx/hud/default/{bg}",
             $"gfx/hud/{SkinName}/border_default",
             "gfx/hud/default/border_default");
+        s_borderCache[bg] = tex;
+        return tex;
+    }
+
+    /// <summary>Cached skin-pic lookup (eliminates per-frame string interpolation in <see cref="HudPanel.DrawSkinPic"/>).</summary>
+    public static Texture2D? ResolveSkinPicTex(string bareName)
+    {
+        if (string.IsNullOrEmpty(bareName)) return null;
+        EnsureSkinCacheValid();
+        if (s_skinPicCache.TryGetValue(bareName, out Texture2D? cached) && (cached is null || GodotObject.IsInstanceValid(cached)))
+            return cached;
+        Texture2D? tex = TextureCache.GetFirst($"gfx/hud/{SkinName}/{bareName}", $"gfx/hud/default/{bareName}");
+        s_skinPicCache[bareName] = tex;
+        return tex;
+    }
+
+    /// <summary>Cached progress-bar texture lookup for <see cref="HudPanel.DrawProgressBar"/>.</summary>
+    public static Texture2D? ResolveProgressBarTex(string art, bool vertical)
+    {
+        EnsureSkinCacheValid();
+        var key = (art, vertical);
+        if (s_barCache.TryGetValue(key, out Texture2D? cached) && (cached is null || GodotObject.IsInstanceValid(cached)))
+            return cached;
+        string skinArt = vertical ? art + "_vertical" : art;
+        Texture2D? tex = TextureCache.GetFirst(
+            $"gfx/hud/{SkinName}/{skinArt}", $"gfx/hud/default/{skinArt}",
+            vertical ? "gfx/hud/default/progressbar_vertical" : "gfx/hud/default/progressbar");
+        s_barCache[key] = tex;
+        return tex;
     }
 
     /// <summary>
@@ -82,133 +133,61 @@ public static class HudSkin
             float hw = w * 0.5f;
             if (shortH)
             {
-                // not wide AND not high → four cropped corners only (QC:71-74), batched into 1 draw call.
+                // not wide AND not high → four cropped corners only (QC:71-74), batched via HudIconAtlas.
                 float bH = 0.25f * h / (t * 2f);
                 float hh = h * 0.5f;
-                BeginBatch();
-                AddQuad(x,      y,      hw, hh, 0f,      0f,      bW, bH);
-                AddQuad(x + hw, y,      hw, hh, 1f - bW, 0f,      bW, bH);
-                AddQuad(x,      y + hh, hw, hh, 0f,      1f - bH, bW, bH);
-                AddQuad(x + hw, y + hh, hw, hh, 1f - bW, 1f - bH, bW, bH);
-                FlushBatch(ci, tex, mod);
+                Blit(ci, tex, mod, new Rect2(x,      y,      hw, hh), new Rect2(0f,      0f,      bW, bH));
+                Blit(ci, tex, mod, new Rect2(x + hw, y,      hw, hh), new Rect2(1f - bW, 0f,      bW, bH));
+                Blit(ci, tex, mod, new Rect2(x,      y + hh, hw, hh), new Rect2(0f,      1f - bH, bW, bH));
+                Blit(ci, tex, mod, new Rect2(x + hw, y + hh, hw, hh), new Rect2(1f - bW, 1f - bH, bW, bH));
             }
             else
             {
-                // not wide enough → left+right columns, full height in 3 rows (QC:79-84), batched into 1 draw call.
-                BeginBatch();
-                AddQuad(x,      y,         hw, t,          0f,      0f,    bW, 0.25f);
-                AddQuad(x + hw, y,         hw, t,          1f - bW, 0f,    bW, 0.25f);
-                AddQuad(x,      y + t,     hw, h - 2f * t, 0f,      0.25f, bW, 0.5f);
-                AddQuad(x + hw, y + t,     hw, h - 2f * t, 1f - bW, 0.25f, bW, 0.5f);
-                AddQuad(x,      y + h - t, hw, t,          0f,      0.75f, bW, 0.25f);
-                AddQuad(x + hw, y + h - t, hw, t,          1f - bW, 0.75f, bW, 0.25f);
-                FlushBatch(ci, tex, mod);
+                // not wide enough → left+right columns, full height in 3 rows (QC:79-84), batched via HudIconAtlas.
+                Blit(ci, tex, mod, new Rect2(x,      y,         hw, t),          new Rect2(0f,      0f,    bW, 0.25f));
+                Blit(ci, tex, mod, new Rect2(x + hw, y,         hw, t),          new Rect2(1f - bW, 0f,    bW, 0.25f));
+                Blit(ci, tex, mod, new Rect2(x,      y + t,     hw, h - 2f * t), new Rect2(0f,      0.25f, bW, 0.5f));
+                Blit(ci, tex, mod, new Rect2(x + hw, y + t,     hw, h - 2f * t), new Rect2(1f - bW, 0.25f, bW, 0.5f));
+                Blit(ci, tex, mod, new Rect2(x,      y + h - t, hw, t),          new Rect2(0f,      0.75f, bW, 0.25f));
+                Blit(ci, tex, mod, new Rect2(x + hw, y + h - t, hw, t),          new Rect2(1f - bW, 0.75f, bW, 0.25f));
             }
             return true;
         }
 
         if (shortH)
         {
-            // not high enough → top+bottom rows, full width in 3 columns (QC:94-99), batched into 1 draw call.
+            // not high enough → top+bottom rows, full width in 3 columns (QC:94-99), batched via HudIconAtlas.
             float bH = 0.25f * h / (t * 2f);
             float hh = h * 0.5f;
-            BeginBatch();
-            AddQuad(x,         y,      t,          hh, 0f,    0f,      0.25f, bH);
-            AddQuad(x + t,     y,      w - 2f * t, hh, 0.25f, 0f,      0.5f,  bH);
-            AddQuad(x + w - t, y,      t,          hh, 0.75f, 0f,      0.25f, bH);
-            AddQuad(x,         y + hh, t,          hh, 0f,    1f - bH, 0.25f, bH);
-            AddQuad(x + t,     y + hh, w - 2f * t, hh, 0.25f, 1f - bH, 0.5f,  bH);
-            AddQuad(x + w - t, y + hh, t,          hh, 0.75f, 1f - bH, 0.25f, bH);
-            FlushBatch(ci, tex, mod);
+            Blit(ci, tex, mod, new Rect2(x,         y,      t,          hh), new Rect2(0f,    0f,      0.25f, bH));
+            Blit(ci, tex, mod, new Rect2(x + t,     y,      w - 2f * t, hh), new Rect2(0.25f, 0f,      0.5f,  bH));
+            Blit(ci, tex, mod, new Rect2(x + w - t, y,      t,          hh), new Rect2(0.75f, 0f,      0.25f, bH));
+            Blit(ci, tex, mod, new Rect2(x,         y + hh, t,          hh), new Rect2(0f,    1f - bH, 0.25f, bH));
+            Blit(ci, tex, mod, new Rect2(x + t,     y + hh, w - 2f * t, hh), new Rect2(0.25f, 1f - bH, 0.5f,  bH));
+            Blit(ci, tex, mod, new Rect2(x + w - t, y + hh, t,          hh), new Rect2(0.75f, 1f - bH, 0.25f, bH));
             return true;
         }
 
-        // Full 9-slice (QC:105-113), batched into ONE triangle array call (9 quads → 1 CanvasItem command).
+        // Full 9-slice (QC:105-113): emit ITEM_COMMAND_TYPE_RECT on the shared HudIconAtlas so Godot 4 batches
+        // all 9 slices together with every subsequent progress bar and icon in the panel into 1 draw call.
         float x0 = x, x1 = x + t, x2 = x + w - t, x3 = x + w;
         float y0 = y, y1 = y + t, y2 = y + h - t, y3 = y + h;
-        BeginBatch();
-        AddQuad(x0, y0, x1 - x0, y1 - y0, 0f,    0f,    0.25f, 0.25f);
-        AddQuad(x1, y0, x2 - x1, y1 - y0, 0.25f, 0f,    0.5f,  0.25f);
-        AddQuad(x2, y0, x3 - x2, y1 - y0, 0.75f, 0f,    0.25f, 0.25f);
-        AddQuad(x0, y1, x1 - x0, y2 - y1, 0f,    0.25f, 0.25f, 0.5f);
-        AddQuad(x1, y1, x2 - x1, y2 - y1, 0.25f, 0.25f, 0.5f,  0.5f);
-        AddQuad(x2, y1, x3 - x2, y2 - y1, 0.75f, 0.25f, 0.25f, 0.5f);
-        AddQuad(x0, y2, x1 - x0, y3 - y2, 0f,    0.75f, 0.25f, 0.25f);
-        AddQuad(x1, y2, x2 - x1, y3 - y2, 0.25f, 0.75f, 0.5f,  0.25f);
-        AddQuad(x2, y2, x3 - x2, y3 - y2, 0.75f, 0.75f, 0.25f, 0.25f);
-        FlushBatch(ci, tex, mod);
+        Blit(ci, tex, mod, new Rect2(x0, y0, x1 - x0, y1 - y0), new Rect2(0f,    0f,    0.25f, 0.25f));
+        Blit(ci, tex, mod, new Rect2(x1, y0, x2 - x1, y1 - y0), new Rect2(0.25f, 0f,    0.5f,  0.25f));
+        Blit(ci, tex, mod, new Rect2(x2, y0, x3 - x2, y1 - y0), new Rect2(0.75f, 0f,    0.25f, 0.25f));
+        Blit(ci, tex, mod, new Rect2(x0, y1, x1 - x0, y2 - y1), new Rect2(0f,    0.25f, 0.25f, 0.5f));
+        Blit(ci, tex, mod, new Rect2(x1, y1, x2 - x1, y2 - y1), new Rect2(0.25f, 0.25f, 0.5f,  0.5f));
+        Blit(ci, tex, mod, new Rect2(x2, y1, x3 - x2, y2 - y1), new Rect2(0.75f, 0.25f, 0.25f, 0.5f));
+        Blit(ci, tex, mod, new Rect2(x0, y2, x1 - x0, y3 - y2), new Rect2(0f,    0.75f, 0.25f, 0.25f));
+        Blit(ci, tex, mod, new Rect2(x1, y2, x2 - x1, y3 - y2), new Rect2(0.25f, 0.75f, 0.5f,  0.25f));
+        Blit(ci, tex, mod, new Rect2(x2, y2, x3 - x2, y3 - y2), new Rect2(0.75f, 0.75f, 0.25f, 0.25f));
         return true;
     }
 
-    // Reusable 9-slice scratch buffers (main-thread _Draw only, max 9 quads = 36 verts / 54 indices).
-    private static int s_quadCount;
-    private static readonly Vector2[] s_verts = new Vector2[36];
-    private static readonly Vector2[] s_uvs = new Vector2[36];
-    private static readonly Color[] s_colors = new Color[36];
-    private static readonly int[] s_indices = BuildQuadIndices(9);
-
-    private static int[] BuildQuadIndices(int maxQuads)
-    {
-        var idx = new int[maxQuads * 6];
-        for (int q = 0; q < maxQuads; q++)
-        {
-            int v = q * 4, o = q * 6;
-            idx[o] = v; idx[o + 1] = v + 1; idx[o + 2] = v + 2;
-            idx[o + 3] = v; idx[o + 4] = v + 2; idx[o + 5] = v + 3;
-        }
-        return idx;
-    }
-
-    private static void BeginBatch() => s_quadCount = 0;
-
-    private static void AddQuad(float dx, float dy, float dw, float dh, float ux, float uy, float uw, float uh)
-    {
-        if (dw <= 0f || dh <= 0f) return;
-        int v = s_quadCount * 4;
-        s_verts[v]     = new Vector2(dx,      dy);
-        s_verts[v + 1] = new Vector2(dx + dw, dy);
-        s_verts[v + 2] = new Vector2(dx + dw, dy + dh);
-        s_verts[v + 3] = new Vector2(dx,      dy + dh);
-        s_uvs[v]       = new Vector2(ux,      uy);
-        s_uvs[v + 1]   = new Vector2(ux + uw, uy);
-        s_uvs[v + 2]   = new Vector2(ux + uw, uy + uh);
-        s_uvs[v + 3]   = new Vector2(ux,      uy + uh);
-        s_quadCount++;
-    }
-
-    private static void FlushBatch(CanvasItem ci, Texture2D tex, Color mod)
-    {
-        int q = s_quadCount;
-        if (q == 0) return;
-        int vc = q * 4;
-        int ic = q * 6;
-        if (q == 9)
-        {
-            for (int i = 0; i < 36; i++) s_colors[i] = mod;
-            RenderingServer.CanvasItemAddTriangleArray(ci.GetCanvasItem(), s_indices, s_verts, s_colors, s_uvs, null, null, tex.GetRid());
-        }
-        else
-        {
-            var idx = new int[ic];
-            var pts = new Vector2[vc];
-            var uvs = new Vector2[vc];
-            var col = new Color[vc];
-            System.Array.Copy(s_indices, idx, ic);
-            System.Array.Copy(s_verts, pts, vc);
-            System.Array.Copy(s_uvs, uvs, vc);
-            for (int i = 0; i < vc; i++) col[i] = mod;
-            RenderingServer.CanvasItemAddTriangleArray(ci.GetCanvasItem(), idx, pts, col, uvs, null, null, tex.GetRid());
-        }
-    }
-
     /// <summary>Blit a 0..1 UV sub-region (QC <c>drawsubpic</c>) of <paramref name="tex"/> into the (panel-local)
-    /// destination <paramref name="dst"/>, converting the UV rect to the texture's pixel rect.</summary>
+    /// destination <paramref name="dst"/> through the shared <see cref="HudIconAtlas"/>.</summary>
     private static void Blit(CanvasItem ci, Texture2D tex, Color mod, Rect2 dst, Rect2 srcUv)
     {
-        if (dst.Size.X <= 0f || dst.Size.Y <= 0f) return;
-        Vector2 ts = tex.GetSize();
-        var srcPx = new Rect2(srcUv.Position.X * ts.X, srcUv.Position.Y * ts.Y,
-                              srcUv.Size.X * ts.X, srcUv.Size.Y * ts.Y);
-        ci.DrawTextureRectRegion(tex, dst, srcPx, mod);
+        HudIconAtlas.DrawSubPic(ci, tex, dst, srcUv, mod);
     }
 }

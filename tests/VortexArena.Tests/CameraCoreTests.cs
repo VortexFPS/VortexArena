@@ -1561,10 +1561,10 @@ public class CameraRenderClockGuardTests
         // ClientNet names the clock once.
         Assert.Matches(@"public float RemoteRenderTime\s*=>", Code("game", "net", "ClientNet.cs"));
 
-        // The renderer draws remote models at it...
+        // The renderer draws remote player models at it...
         string view = Code("game", "net", "ClientEntityView.cs");
-        Assert.Matches(@"float now = _net\.RemoteRenderTime;", view);
-        Assert.Matches(@"_net\.SampleRemote\(id, now,", view);
+        Assert.Matches(@"PoseTime\(NetEntityKind kind\)\s*=>[^\n]*\n\s*\?\s*_net\.RemoteRenderTime", view);
+        Assert.Matches(@"_net\.SampleRemote\(id,\s*PoseTime\(s\.Kind\),", view);
         Assert.DoesNotMatch(@"SampleRemote\([^,]+,\s*(_net\.)?LatestServerTime", view);
 
         // ...the camera's entity source reports the same property as its render clock...

@@ -114,7 +114,12 @@ public sealed class BspCollisionOptions
 public static class BspCollisionBuilder
 {
     /// <summary>An inline <c>"*N"</c> brush model: its name, world-space bounds, and model-local clip brushes.</summary>
-    public readonly record struct Submodel(string Name, Vector3 Mins, Vector3 Maxs, Brush[] Brushes);
+    public readonly record struct Submodel(string Name, Vector3 Mins, Vector3 Maxs, Brush[] Brushes)
+    {
+        /// <summary>The model's drawn faces, for the <c>getsurface*</c> builtins. Null when another step attaches them,
+        /// as <see cref="BspSurfaceBuilder"/> does for a compiled map.</summary>
+        public List<ModelSurface>? Surfaces { get; init; }
+    }
 
     /// <summary>The product of <see cref="Build"/>: the static collision world + the inline brush models.</summary>
     public sealed class Result
@@ -265,6 +270,8 @@ public static class BspCollisionBuilder
             def.Mins = sm.Mins;
             def.Maxs = sm.Maxs;
             def.CollisionBrushes = sm.Brushes ?? Array.Empty<Brush>();
+            if (sm.Surfaces is not null)
+                def.Surfaces = sm.Surfaces;
         }
     }
 

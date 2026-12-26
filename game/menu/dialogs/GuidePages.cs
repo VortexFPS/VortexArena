@@ -14,6 +14,8 @@ public static class GuidePages
     public sealed record Page(string SourceName, Func<string> Describe);
 
     private static string T(string s) => Localization.Tr(s);
+    /// <summary>A text about this game: it carries on from Xonotic's, so the translations are kept and only the name changes.</summary>
+    private static string Ours(string s) => Localization.TrOurs(s);
 
     /// <summary>PAR: the paragraph, sprintf'd with its arguments, after a blank line.</summary>
     private static string Text(params string[] paragraphs) => string.Join("\n\n", paragraphs);
@@ -51,9 +53,9 @@ public static class GuidePages
     public static readonly IReadOnlyList<Page> Introduction = new Page[]
     {
         new("About this guide", () => Text(
-            T("Welcome to Xonotic, the free and fast arena shooter!"),
+            Ours("Welcome to Xonotic, the free and fast arena shooter!"),
             T("This guide covers the basics one should know about the weapons, items, and other aspects of the game, but most of what you will learn will come from trying it out in practice."),
-            T("Please note that this guide describes the default game behavior with vanilla settings. Xonotic is highly customizable and there are tons of servers out there that run with lightly or highly modified settings."),
+            Ours("Please note that this guide describes the default game behavior with vanilla settings. Xonotic is highly customizable and there are tons of servers out there that run with lightly or highly modified settings."),
             F(T("You can usually find out which settings are modified by issuing %s in console after connecting to a server."), "^3cvar_changes^7"))),
         new("Community", () => Text(
             T("Xonotic stands out for its friendly, mature, and welcoming player community, and many long-term players argue that this is probably one of the best things about Xonotic. If you approach other players friendly and respectfully, this will be recognized, while acting toxic on the other hand will not make your life easier on the servers."),
@@ -72,7 +74,7 @@ public static class GuidePages
     public static readonly IReadOnlyList<Page> Movement = new Page[]
     {
         new("Introduction", () => Text(
-            T("Xonotic is a very fast-paced arena shooter. Fast-paced does not only relate to reaction times but also to movement speed. That means mastering movement skills is an essential part of Xonotic gameplay and must not be underestimated."),
+            Ours("Xonotic is a very fast-paced arena shooter. Fast-paced does not only relate to reaction times but also to movement speed. That means mastering movement skills is an essential part of Xonotic gameplay and must not be underestimated."),
             T("For a new player, the most important tricks to learn are:"),
             F("* %s\n* %s\n* %s\n* %s\n* %s\n* %s", T("Bunny Hopping"), T("Strafe Turning"), T("Blaster Jumping"), T("Rocket Flying"), T("Crylink Running"), T("Ramp Jumping")))),
         new("Bunny Hopping", () => Text(
@@ -106,7 +108,7 @@ public static class GuidePages
             F(T("By shooting the %s secondary against a wall next to you (just above your head), you can climb up walls quickly. This is called \"wall climbing\" with the %s."), Crylink, Crylink),
             T("This is also a good way to save yourself from falling off the map, as it reliably stops your downfall."))),
         new("Ramp Jumping", () => Text(
-            T("Ramps are an important part of Xonotic map design. Any sloped surface that you hit with the right speed and the right angle will give you a significant upwards boost and enable you to reach places that are otherwise accessible only with laser jumps, which cost health and make noise."),
+            Ours("Ramps are an important part of Xonotic map design. Any sloped surface that you hit with the right speed and the right angle will give you a significant upwards boost and enable you to reach places that are otherwise accessible only with laser jumps, which cost health and make noise."),
             T("When doing ramp jumps, it is vital to hit the ramp at a flat angle to receive the upwards boost and not lose too much speed."),
             F(T("In order to make a ramp jump, approach a sloped surface (\"ramp\"), jump just before the ramp and keep %s pressed so you jump again once you hit the ramp."), Key("jump")),
             T("The higher the speed you have when you hit the ramp (at the right angle), the stronger the upwards boost. As always, you can gain speed before the ramp by bunny hopping."),

@@ -1,0 +1,19 @@
+@import "blend.css";
+.breakwater .top{left:0;right:0;top:0;height:88px;background:var(--ink);display:flex;align-items:center;padding:0 48px}
+.breakwater .bot{left:0;right:0;bottom:0;height:60px;background:var(--ink);display:flex;align-items:center;padding:0 48px;gap:34px}
+.breakwater .tabs{margin-left:56px}.breakwater .tabs span{padding:0 30px;color:#c3ccd6}.breakwater .tabs .on{background:var(--frost);color:var(--ink)}
+.breakwater .who{display:flex;align-items:center;gap:12px;font-size:25px}
+.breakwater .list{left:0;bottom:104px}.breakwater .list>div{height:76px;padding:0 48px;display:flex;align-items:center;gap:30px;font-size:38px;text-shadow:0 1px 10px rgba(0,0,0,.7);width:max-content}
+.breakwater .list .on{background:var(--frost);color:var(--ink);text-shadow:none}.breakwater .list em{font:500 20px Inter;color:#2c3744}
+.breakwater .pane{background:rgba(9,12,17,.9);padding:0 32px 0 48px}
+.breakwater .sub{height:76px;gap:38px;font:400 21px/1 Vortexal;color:var(--mut)}.breakwater .sub .on{color:#fff;box-shadow:0 4px 0 var(--blue);padding-bottom:10px;margin-bottom:-10px}
+.breakwater .fld{font:450 19px/1 Inter;border:1.5px solid rgba(226,234,242,.35);height:44px;display:flex;align-items:center;padding:0 60px 0 16px}.breakwater .fld.b{padding:0 16px;margin-left:-24px;color:#fff}
+.breakwater .srv{display:grid;grid-template-columns:1fr 170px 190px 190px 64px;height:58px;align-items:center;border-top:1px solid var(--ln);padding:0 32px 0 48px;margin:0 -32px 0 -48px;font:600 23px/1 Rajdhani}.breakwater .srv.h{height:36px;color:var(--mut);font-size:19px;border:0}.breakwater .srv .n{font:550 21px/1.2 Inter}.breakwater .srv.on{background:var(--frost);color:var(--ink)}.breakwater .r{text-align:right}
+.breakwater .pop{display:flex;gap:3px}.breakwater .pop i{width:7px;height:18px;background:currentColor;opacity:.24}.breakwater .pop i.f{opacity:1}
+.breakwater .fx{display:grid;grid-template-columns:1fr 1fr;gap:0 36px;margin:24px 0 28px;font:600 22px/1 Rajdhani}.breakwater .fx div{display:flex;justify-content:space-between;height:44px;align-items:center;border-top:1px solid var(--ln)}
+.breakwater .btn{height:74px;background:var(--blue);color:#04121f;font:400 30px/74px Vortexal;text-align:center}.breakwater .btn2{height:54px;border:1.5px solid rgba(226,234,242,.45);font:600 23px/51px Rajdhani;text-align:center}
+.breakwater .set{display:grid;grid-template-columns:1fr 430px;height:68px;align-items:center;border-top:1px solid var(--ln);padding:0 32px 0 48px;margin:0 -32px 0 -48px;font-size:22px}.breakwater .set.on{background:var(--frost);color:var(--ink);font-weight:600}
+.breakwater .sheet{left:0;top:0;bottom:0;width:720px;background:rgba(9,12,17,.9)}.breakwater .hd{height:88px;background:var(--ink);padding:0 32px 0 56px}
+.breakwater .tb{margin:0 -12px;width:calc(100% + 24px)}.breakwater .tall .tb td{height:42px}.breakwater .tb td:not(.n),.breakwater .tb th:not(.n){width:84px}
+.breakwater .ex{display:flex;justify-content:space-between;background:rgba(241,245,249,.14);margin:0 -12px;padding:10px 12px;font:700 21px/1 Rajdhani}.breakwater .ex em{display:block;font:600 17px/1 Rajdhani;color:var(--mut);margin-bottom:6px}
+.breakwater .st{inset:0;display:grid;grid-template-columns:1fr 1fr;align-items:center;justify-items:center;padding:40px 60px}

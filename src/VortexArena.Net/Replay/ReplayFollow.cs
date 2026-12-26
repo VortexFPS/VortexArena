@@ -22,7 +22,7 @@ namespace VortexArena.Net.Replay;
 public static class ReplayFollowWire
 {
     /// <summary>Mirror of <c>NetControl.ReplayFollow</c> (checked against the real enum when a replay opens).</summary>
-    public const byte ControlReplayFollow = 42;
+    public const byte ControlReplayFollow = 45;
 
     /// <summary>Payload bytes after the control byte.</summary>
     public const int Length = 3;

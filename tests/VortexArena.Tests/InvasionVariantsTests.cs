@@ -1,5 +1,4 @@
 using System.Collections.Generic;
-using System;
 using VortexArena.Common.Gameplay;
 using VortexArena.Common.Services;
 using VortexArena.Engine.Collision;
@@ -13,17 +12,24 @@ namespace VortexArena.Tests;
 /// (invasion_wave spawnmob), including the wave-entity resolution (exact + fallback).
 /// </summary>
 [Collection("GlobalState")]
-public class InvasionVariantsTests : IDisposable
+public class InvasionVariantsTests : System.IDisposable
 {
-    // Invasion's hooks are static (one of them blocks all player-on-player damage): every Invasion a test starts is
-    // stopped when the test ends, or it would decide later tests' outcomes. The class runs in GlobalState, sequentially.
-    private static readonly List<Invasion> s_started = new();
+    private readonly List<Invasion> _active = new();
 
+    /// <summary>
+    /// Activating a game mode adds hooks to process-wide lists. Left there, Invasion's start-item hook gave every
+    /// player in later test classes 200 health and 200 armor, and those tests failed when they ran after this class.
+    /// </summary>
     public void Dispose()
     {
-        foreach (Invasion inv in s_started)
+        foreach (Invasion inv in _active)
             inv.Deactivate();
-        s_started.Clear();
+    }
+
+    private void Activate(Invasion inv)
+    {
+        _active.Add(inv);
+        inv.Activate();
     }
 
     private static EngineServices Facade()
@@ -65,8 +71,7 @@ public class InvasionVariantsTests : IDisposable
         var f = Facade();
         f.Cvars.Set("g_invasion_type", "1"); // INV_TYPE_HUNT
         var inv = new Invasion();
-        inv.Activate();
-        s_started.Add(inv);
+        Activate(inv);
         Assert.Equal(Invasion.InvasionType.Hunt, inv.Type);
 
         // simulate: the placed set fully spawned and all killed, none alive.
@@ -85,8 +90,7 @@ public class InvasionVariantsTests : IDisposable
         var f = Facade();
         f.Cvars.Set("g_invasion_type", "1");
         var inv = new Invasion();
-        inv.Activate();
-        s_started.Add(inv);
+        Activate(inv);
         inv.Wave.MaxSpawned = 2;
         inv.Wave.Spawned = 2;
         inv.Wave.Killed = 2;
@@ -101,8 +105,7 @@ public class InvasionVariantsTests : IDisposable
         var f = Facade();
         f.Cvars.Set("g_invasion_type", "2"); // INV_TYPE_STAGE
         var inv = new Invasion();
-        inv.Activate();
-        s_started.Add(inv);
+        Activate(inv);
         Assert.Equal(Invasion.InvasionType.Stage, inv.Type);
 
         Assert.False(inv.RoundEndReached);
@@ -155,8 +158,7 @@ public class InvasionVariantsTests : IDisposable
         var f = Facade();
         f.Cvars.Set("g_invasion_type", "1"); // INV_TYPE_HUNT
         var inv = new Invasion();
-        inv.Activate();
-        s_started.Add(inv);
+        Activate(inv);
         // No monsters placed/spawned; LiveMonsters is empty; world entity scan returns 0.
         inv.Tick();
         Assert.True(inv.MatchEnded); // empty HUNT map → insta-win (matches Base behavior)

@@ -176,7 +176,8 @@ public sealed class VmapLightmapAtlas
         VmapDocument doc,
         VmapSurfaceOptions? options = null,
         float luxelSize = DefaultLuxelSize,
-        int pageSize = DefaultPageSize)
+        int pageSize = DefaultPageSize,
+        bool includeEndSample = false)
     {
         ArgumentNullException.ThrowIfNull(doc);
         if (!float.IsFinite(luxelSize) || luxelSize <= 0f)
@@ -193,46 +194,109 @@ public sealed class VmapLightmapAtlas
         VmapFaceCulling? culling = options.CullOccludedFaces ? new VmapFaceCulling(doc, Visible) : null;
 
         var charts = new List<VmapLightmapChart>();
-        var scratchVerts = new List<Vector3>(32);
 
-        foreach (VmapBrush brush in doc.Brushes)
+        if (doc.Brushes.Count >= 64)
         {
-            if (!Visible(brush))
-                continue;
-
-            Vector3[][] windings = VmapWinding.BuildBrushWindings(brush);
-            for (int i = 0; i < windings.Length; i++)
+            var opts = new System.Threading.Tasks.ParallelOptions
             {
-                Vector3[] w = windings[i];
-                if (w.Length < 3)
-                    continue;
-
-                VmapFace face = brush.Faces[i];
-                if (!IsDrawableFace(face, options.IncludeSky))
-                    continue;
-
-                IReadOnlyList<Vector3> pts;
-                if (culling is null)
+                MaxDegreeOfParallelism = Math.Max(1, Math.Min(Environment.ProcessorCount, 8)),
+            };
+            object mergeLock = new();
+            System.Threading.Tasks.Parallel.For(
+                0,
+                doc.Brushes.Count,
+                opts,
+                () => (Cull: culling?.Fork(), Scratch: new List<Vector3>(32), Local: new List<VmapLightmapChart>()),
+                (bi, _, state) =>
                 {
-                    pts = w;
-                }
-                else
-                {
-                    scratchVerts.Clear();
-                    foreach (List<Vector3> fragment in culling.Subtract(brush, face.Plane, w))
+                    VmapBrush brush = doc.Brushes[bi];
+                    if (!Visible(brush))
+                        return state;
+
+                    Vector3[][] windings = VmapWinding.BuildBrushWindings(brush);
+                    for (int i = 0; i < windings.Length; i++)
                     {
-                        if (fragment.Count < 3)
+                        Vector3[] w = windings[i];
+                        if (w.Length < 3)
                             continue;
-                        for (int v = 0; v < fragment.Count; v++)
-                            scratchVerts.Add(fragment[v]);
-                    }
-                    if (scratchVerts.Count < 3)
-                        continue;
-                    pts = scratchVerts;
-                }
 
-                if (TryCreateChart(brush.Id, i, face.Plane, pts, luxelSize, out VmapLightmapChart? chart))
-                    charts.Add(chart!);
+                        VmapFace face = brush.Faces[i];
+                        if (!IsDrawableFace(face, options.IncludeSky))
+                            continue;
+
+                        IReadOnlyList<Vector3> pts;
+                        if (state.Cull is null)
+                        {
+                            pts = w;
+                        }
+                        else
+                        {
+                            state.Scratch.Clear();
+                            foreach (List<Vector3> fragment in state.Cull.Subtract(brush, face.Plane, w))
+                            {
+                                if (fragment.Count < 3)
+                                    continue;
+                                for (int v = 0; v < fragment.Count; v++)
+                                    state.Scratch.Add(fragment[v]);
+                            }
+                            if (state.Scratch.Count < 3)
+                                continue;
+                            pts = state.Scratch;
+                        }
+
+                        if (TryCreateChart(brush.Id, i, face.Plane, pts, luxelSize, includeEndSample, out VmapLightmapChart? chart))
+                            state.Local.Add(chart!);
+                    }
+                    return state;
+                },
+                state =>
+                {
+                    if (state.Local.Count > 0)
+                        lock (mergeLock) charts.AddRange(state.Local);
+                });
+        }
+        else
+        {
+            var scratchVerts = new List<Vector3>(32);
+            foreach (VmapBrush brush in doc.Brushes)
+            {
+                if (!Visible(brush))
+                    continue;
+
+                Vector3[][] windings = VmapWinding.BuildBrushWindings(brush);
+                for (int i = 0; i < windings.Length; i++)
+                {
+                    Vector3[] w = windings[i];
+                    if (w.Length < 3)
+                        continue;
+
+                    VmapFace face = brush.Faces[i];
+                    if (!IsDrawableFace(face, options.IncludeSky))
+                        continue;
+
+                    IReadOnlyList<Vector3> pts;
+                    if (culling is null)
+                    {
+                        pts = w;
+                    }
+                    else
+                    {
+                        scratchVerts.Clear();
+                        foreach (List<Vector3> fragment in culling.Subtract(brush, face.Plane, w))
+                        {
+                            if (fragment.Count < 3)
+                                continue;
+                            for (int v = 0; v < fragment.Count; v++)
+                                scratchVerts.Add(fragment[v]);
+                        }
+                        if (scratchVerts.Count < 3)
+                            continue;
+                        pts = scratchVerts;
+                    }
+
+                    if (TryCreateChart(brush.Id, i, face.Plane, pts, luxelSize, includeEndSample, out VmapLightmapChart? chart))
+                        charts.Add(chart!);
+                }
             }
         }
 
@@ -839,6 +903,7 @@ public sealed class VmapLightmapAtlas
         VmapPlane plane,
         IReadOnlyList<Vector3> pts,
         float luxelSize,
+        bool includeEndSample,
         out VmapLightmapChart? chart)
     {
         chart = null;
@@ -891,8 +956,8 @@ public sealed class VmapLightmapAtlas
         if (spanU < 1e-4f || spanV < 1e-4f)
             return false;
 
-        int width = Math.Clamp((int)MathF.Ceiling(spanU / luxelSize - 1e-4f), MinChartSide, MaxChartSide);
-        int height = Math.Clamp((int)MathF.Ceiling(spanV / luxelSize - 1e-4f), MinChartSide, MaxChartSide);
+        int width = Math.Clamp((int)MathF.Ceiling(spanU / luxelSize - 1e-4f) + (includeEndSample ? 1 : 0), MinChartSide, MaxChartSide);
+        int height = Math.Clamp((int)MathF.Ceiling(spanV / luxelSize - 1e-4f) + (includeEndSample ? 1 : 0), MinChartSide, MaxChartSide);
 
         float planeDist = (float)(planeDistSum / pts.Count);
         Vector3 origin = n * planeDist + unitU * minU + unitV * minV;

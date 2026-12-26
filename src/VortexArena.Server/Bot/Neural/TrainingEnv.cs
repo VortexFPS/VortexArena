@@ -16,22 +16,18 @@ namespace VortexArena.Server.Bot.Neural;
 /// and the episode machinery around them.
 ///
 /// <para><b>It drives real bots through the real server loop.</b> Not a reduced-order movement model, not a
-/// hand-rolled tick loop: <see cref="GameWorld.Frame"/>, which means triggers fire, jump pads launch,
-/// teleporters relocate, splash damage knocks back, and the observation comes out of the same
-/// <see cref="NeuralObservation"/> builder the live server uses. Anything the policy learns to exploit here
-/// exists in a match, and anything it learns to fear does too. This is affordable because the simulation is
-/// Godot-free and runs at 23x real time per core with eight agents in it
-/// (<c>planning/neural-bots-2026-08-07.md</c> section 2.2).</para>
+/// hand-rolled tick loop: <see cref="GameWorld.Frame"/>, stepped at the world's actual
+/// <see cref="SimulationLoop.TickSeconds"/> with exact integer-tick neural cadence matching
+/// <see cref="Config.TicksPerStep"/>.</para>
 ///
 /// <para><b>The network stays in Python.</b> The trainer samples an action and sends it; the locomotor's
 /// <see cref="NeuralLocomotor.UseExternalAction"/> path builds the observation and applies that action
-/// without evaluating any weights here. Keeping one copy of the policy is what stops a run training against
-/// something other than the thing it exports.</para>
+/// without evaluating any weights here.</para>
 ///
 /// <para>Not thread-safe: <see cref="Api"/> is process-ambient, so one env owns it while it steps.
 /// Parallelism comes from several env host PROCESSES, which is also how the trainer scales past one core.</para>
 /// </summary>
-public sealed class TrainingEnv
+public sealed partial class TrainingEnv
 {
     /// <summary>Config the trainer sends at handshake.</summary>
     public sealed class Config
@@ -39,13 +35,13 @@ public sealed class TrainingEnv
         /// <summary>Agents in this one world. Batching amortises the fixed per-tick cost by about 1.7x.</summary>
         public int Agents = 8;
 
-        /// <summary>Sim ticks per policy action. 4 ticks at 72 Hz is an 18 Hz decision rate.</summary>
+        /// <summary>Sim ticks per policy action. 4 ticks at 64 Hz is a 16 Hz decision rate.</summary>
         public int TicksPerStep = 4;
 
-        /// <summary>The episode cap every stage trains at: 900 policy steps at 18 Hz is 50 s of game time.</summary>
+        /// <summary>The episode cap every stage trains at: 900 policy steps.</summary>
         public const int DefaultMaxSteps = 900;
 
-        /// <summary>Episode cap in policy steps. 900 at 18 Hz is 50 s of game time.</summary>
+        /// <summary>Episode cap in policy steps.</summary>
         public int MaxSteps = DefaultMaxSteps;
 
         /// <summary>Emit a <c>[stuck]</c> line characterising where each timed-out agent stopped. Diagnostic.</summary>
@@ -63,27 +59,32 @@ public sealed class TrainingEnv
         /// <summary>Probability an episode grants the movement weapons at all.</summary>
         public float WeaponChance = 1f;
 
-        /// <summary>
-        /// Probability an episode revokes the weapon permit partway through. Without this the policy only
-        /// ever sees one setting of the flag and treats the other as out of distribution, which is exactly
-        /// the case that matters: combat claiming the weapon mid-route.
-        /// </summary>
+        /// <summary>Probability an episode revokes the weapon permit partway through.</summary>
         public float PermitFlipChance = 0.35f;
 
-        /// <summary>
-        /// Probability an episode imposes a synthetic aim constraint. Cheaper than staging a real enemy and
-        /// it exercises the same machinery: a required angle, a weight, and a reward penalty for missing it.
-        /// </summary>
+        /// <summary>Probability an episode imposes a synthetic aim constraint.</summary>
         public float AimConstraintChance = 0.4f;
 
         /// <summary>Spend the per-think trace fan. Off is faster; on is what the live server does.</summary>
         public bool TraceFan = true;
 
-        /// <summary>Content root for <see cref="CourseGenerator.Stage.RealMaps"/>. Ignored by every other stage.</summary>
+        /// <summary>Content root for real-map stages. Ignored by generated-only stages.</summary>
         public string DataRoot = "";
 
-        /// <summary>Comma-separated map names for stage 6, or empty for "every installed map".</summary>
+        /// <summary>Comma-separated map names for real-map stages, or empty for "every installed map".</summary>
         public string MapList = "";
+
+        /// <summary>
+        /// EVAL ONLY (<c>--bench --policy --eval-held-out</c>): permit benchmarking a trained policy on
+        /// <see cref="MapCourseSource.HeldOut"/> unseen maps. Rejected whenever <see cref="SetEvalPolicy"/> is not set.
+        /// </summary>
+        public bool AllowHeldOutForEvalOnly;
+
+        /// <summary>
+        /// True when driven by <c>--bench</c>: forces strict evaluation defaults (e.g. Stage 12 calm ramp off / Tier 2)
+        /// even when evaluating via <c>--policy-external</c> or scripted/random actions.
+        /// </summary>
+        public bool BenchMode;
     }
 
     private readonly Config _cfg;
@@ -101,17 +102,32 @@ public sealed class TrainingEnv
     private MapCourseSource.PreparedMap? _currentMap;
     private PolicyNetwork _dummyNet = null!;
     private NeuralBotService _service = null!;
-
-    /// <summary>
-    /// A trained policy to evaluate INSIDE the environment, instead of taking actions from the trainer.
-    ///
-    /// <para>Training keeps the network in Python, so the env normally runs on external actions. Set this
-    /// and the locomotors evaluate the weight file themselves: the same code the live server runs, scored
-    /// against the same courses the curriculum trains on. That answers "is this checkpoint any good on
-    /// stage 4" without a Python process, and it is the only way to score a policy on the curriculum at all
-    /// — the time trial measures real maps, which is a different question.</para>
-    /// </summary>
     private PolicyNetwork? _evalPolicy;
+
+    // O2 world reuse state (real maps): reuse the booted GameWorld via ResetMap for K consecutive episodes.
+    private int _worldReuseCount;
+    private CourseGenerator.Stage _worldStage;
+    private bool _autoReset;
+    private bool _hasCustomTicksPerThink;
+    private SpawnSystem.FastTrainingSpawnConfig? _fastSpawnCfg;
+    private int _worldStep;
+
+    // Per-world-cycle cumulative episode counters (covers both auto-reset episodes and final batch).
+    private int _cycleCompleted;
+    private int _cycleArrived;
+    private int _cycleDied;
+    private int _cycleFell;
+    private int _cycleTimedOut;
+    private float _cycleArrivalTimeSum;
+    private float _cycleRemainingSum;
+    private readonly int[] _cycleBucketArrived = new int[RouteBuckets.Length];
+    private readonly int[] _cycleBucketAttempts = new int[RouteBuckets.Length];
+
+    /// <summary>Total active agent-steps where the submitted external action was consumed exactly once.</summary>
+    public long CadenceConsumptions { get; private set; }
+
+    /// <summary>Total active agent-steps where external action consumption deviated from 1:1 (must stay 0).</summary>
+    public long CadenceMismatches { get; private set; }
 
     /// <summary>
     /// Run <paramref name="policy"/> inside the environment rather than accepting external actions. Pass
@@ -119,137 +135,124 @@ public sealed class TrainingEnv
     /// </summary>
     public void SetEvalPolicy(PolicyNetwork? policy) => _evalPolicy = policy;
 
+    /// <summary>Switch curriculum stage (takes effect at the next <see cref="Reset"/>).</summary>
+    public void SetStage(CourseGenerator.Stage stage)
+    {
+        ValidateStageAgentCount(stage, _cfg.Agents);
+        _cfg.Stage = stage;
+    }
+
+    /// <summary>Current configured curriculum stage.</summary>
+    public CourseGenerator.Stage Stage => _cfg.Stage;
+
     /// <summary>True when the env is scoring its own policy and the trainer's actions are ignored.</summary>
     public bool IsEvaluating => _evalPolicy is not null;
+
+    /// <summary>The live simulation tick duration (seconds), reflecting the loaded <c>sys_ticrate</c>.</summary>
+    public float TickSeconds => _world?.Simulation.TickSeconds ?? SimulationLoop.TicRate;
+
+    /// <summary>Total agent-episodes completed during the current world cycle (including auto-resets).</summary>
+    public int CompletedAgentEpisodes => _cycleCompleted;
 
     private readonly List<Agent> _agents = new();
     private int _episodeIndex;
 
-    private sealed class Agent
+    private sealed partial class Agent
     {
+        public int Index;
         public BotBrain Brain = null!;
         public Player Player = null!;
         public NeuralLocomotor Loco = null!;
         public int Step;
+        public float EpisodeStartTime;
+        public float RouteStartTime;
         public float PrevPotential;
         public float PrevHealth;
         public bool Done;
         public bool Arrived;
         public float ArrivalTime;
-
-        /// <summary>
-        /// Geodesic distance from the spawn to the target, measured once at episode start.
-        ///
-        /// <para>Diagnostic only -- nothing in the reward reads it. It exists so an eval can report arrival
-        /// rate as a function of how long the course actually was, which is the difference between "the
-        /// policy cannot navigate" and "the policy is being handed courses nothing could finish".</para>
-        /// </summary>
         public float StartPotential;
 
         /// <summary>How the episode ended: 0 running, 1 arrived, 2 died, 3 fell out of the world, 4 timed out.</summary>
         public int Outcome;
+        public Vector3 Spawn;
         public Vector3 Target;
 
-        /// <summary>
-        /// Closest geodesic approach to the target this episode, and the step it happened on.
-        ///
-        /// <para>Diagnostic only. The gap between this and the final distance separates "never got near the
-        /// target" from "got near and then wedged", and <see cref="BestStep"/> against the episode cap says
-        /// how long it stayed wedged -- which is what distinguishes a slow policy from a blocked one.</para>
-        /// </summary>
         public float BestPotential = float.MaxValue;
         public int BestStep;
-
-        /// <summary>
-        /// A position sample refreshed every <see cref="StuckAnchorPeriod"/> steps, so a timeout can report
-        /// how far the agent moved recently.
-        ///
-        /// <para>This is what separates the two failures that look identical in the distance trace: an agent
-        /// physically wedged against geometry moves ~0 qu, while one circling in open ground moves hundreds
-        /// without ever closing on the goal. They need opposite fixes, so the report has to tell them
-        /// apart.</para>
-        /// </summary>
         public Vector3 RecentAnchor;
         public int RecentAnchorStep;
 
-        /// <summary>
-        /// How long this agent has read "goal unreachable" while standing on the ground, and whether it ever
-        /// recovered from such a spell.
-        /// </summary>
-        /// <remarks>
-        /// These exist to answer one question before acting on it: is <see cref="NavDistanceField.IsReachable"/>
-        /// trustworthy enough to END an episode on? It has at least two known false-negative sources. Airborne
-        /// bots have no graph distance at all -- <see cref="Potential"/> already works around exactly that --
-        /// and the flood carries no jump-pad or teleporter edges, so a pit whose only exit is a launch reads
-        /// unreachable while the bot can in fact leave. The ground requirement removes the first; the recovery
-        /// tally measures whatever is left.
-        /// </remarks>
         public int UnreachStreak;
         public int UnreachLongest;
         public int UnreachRecovered;
-
-        /// <summary>
-        /// Sampled once, when an unreachable spell begins: how many spans the bot's own column holds, whether
-        /// ANY of them can route to the goal, and whether any of the eight neighbouring columns can.
-        /// </summary>
-        /// <remarks>
-        /// This decides between the two remaining explanations for a reading that reverses itself seconds
-        /// later. If another span in the same column can route, the query picked the wrong surface and the
-        /// resolution rule is at fault. If nothing in the column can route but a neighbour can, the bot is
-        /// standing in a genuinely unreached pocket of a 32 qu lattice and "recovers" by walking out of it --
-        /// in which case the reading was correct and the metric, not the field, is what needs rethinking.
-        /// </remarks>
         public int UnreachColSpans = -1;
         public bool UnreachColAny;
         public bool UnreachNbrAny;
 
-        /// <summary>
-        /// How often the route's own suggested direction reversed between consecutive steps, and how many
-        /// steps were sampled.
-        /// </summary>
-        /// <remarks>
-        /// 94.5% of agents that look pinned are in fact moving -- oscillating without net progress, two
-        /// fifths of them in open space with nothing near them. <see cref="NavDistanceField.PointAlongRoute"/>
-        /// descends the flood greedily, and its own comment says the walk is step-bounded because "a
-        /// numerically flat region could otherwise oscillate between two equal-cost neighbours". The corridor
-        /// and route-ribbon observations are built from that walk, so if the direction flips on alternate
-        /// steps the policy is being told to go left, then right, then left. That would be our bug, not the
-        /// policy's, and this counts it rather than assuming it.
-        /// </remarks>
         public int RouteFlips;
         public int RouteSamples;
         public Vector3 PrevRouteDir;
 
-        /// <summary>
-        /// This agent's own goal-distance field, so every agent on a host can run a DIFFERENT route.
-        ///
-        /// <para>Geometry is per HOST -- one GameWorld, one map -- but a route is just a spawn/target pair
-        /// and a Dijkstra flood, which is a few milliseconds and a float per navigation cell. Sharing one
-        /// route across all sixteen agents made route diversity scale with host count when it did not have
-        /// to: 20 hosts x 16 agents is 320 distinct routes, not 20.</para>
-        /// </summary>
         public NavDistanceField Distance = null!;
+        /// <summary>Optional prebuilt next-leg distance field for composite cross-leg lookahead (Wave 7 D4/S10/S11).</summary>
+        public NavDistanceField? NextDistance;
+        // Reusable per-agent Dijkstra buffers so episode resets and auto-resets allocate zero LOH arrays.
+        public float[]? DistBuffer;
+        public int[]? NextBuffer;
+
         public bool WeaponPermit;
         public int PermitFlipStep;
         public bool AimConstraint;
         public Vector3 AimTarget;
         public float AimWeight;
+        public float Urgency = 1f;
 
-        /// <summary>
-        /// Corridor look-ahead, refreshed once per env step by <see cref="RefreshCorridor"/>.
-        ///
-        /// <para>These come from walking the distance field, which costs up to eight directions by ten
-        /// outward probes per lattice step. BuildIntent is called three times per env step -- once from the
-        /// brain's IntentOverride on every think, twice more from the observation builds -- so computing
-        /// them inline ran the walk six times for one answer, and cost stage-1 throughput a factor of
-        /// nearly four (70,589 agent-steps/s down to 18,969 on the same box).</para>
-        /// </summary>
+        // Synthetic Tier-B tactical signals during training so those inputs never sit at zero variance.
+        public bool StopAtGoal;
+        public Vector3 GoalVelocity;
+        public int DangerStartStep = -1;
+        public int DangerDuration;
+        public Vector3 DangerDir;
+        public float DangerUrgency;
+
+        // Previous action values for true jerk (view acceleration + wishmove reversal) reward shaping.
+        public bool HasPrevAction;
+        public float PrevYawDelta;
+        public float PrevPitchDelta;
+        public float PrevMoveForward;
+        public float PrevMoveRight;
+
+        // Cadence verification snapshot before physics ticks.
+        public long ThinksBeforeStep;
+
         public Vector3 CorridorNear;
         public Vector3 CorridorFar;
+        public readonly Vector3[] RibbonPoints = new Vector3[NeuralObservation.RouteSamples];
+        public readonly float[] RibbonHazards = new float[NeuralObservation.RouteSamples];
+        public float LastDistanceHere = NavDistanceField.Unreachable;
+        public bool HasPrecomputedRibbon;
+
+        // Shared hull-safe same-layer stagnant escape detour (Wave 9 S6/S9/S11; NEVER rebases reward potential!).
+        public readonly NeuralStagnantDetour StagnantDetour = new();
+        public bool DetourActive;
+        public Vector3 DetourPoint;
+        public bool InHostileTurretLos;
+    }
+
+    public const string SingleLearnerObjectiveStageError =
+        "Stages 9-12 require --agents 1 (single learner per world) to prevent peer combat/flag contamination and dead-row padding";
+
+    /// <summary>Enforce single-learner isolation on Stages 9–12.</summary>
+    public static void ValidateStageAgentCount(CourseGenerator.Stage stage, int agents)
+    {
+        if (IsObjectiveStage(stage) && agents != 1)
+            throw new InvalidOperationException(SingleLearnerObjectiveStageError);
     }
 
     public TrainingEnv(Config cfg)
     {
+        ValidateStageAgentCount(cfg.Stage, cfg.Agents);
         _cfg = cfg;
         _rng = new Random(cfg.Seed);
     }
@@ -260,154 +263,300 @@ public sealed class TrainingEnv
     /// <summary>Agents in this env.</summary>
     public int AgentCount => _cfg.Agents;
 
-    /// <summary>Sim seconds elapsed in the current episode.</summary>
+    /// <summary>Sim seconds elapsed in the current world.</summary>
     public float Time => _world?.Time ?? 0f;
 
-    /// <summary>Episodes completed since construction, for the throughput report.</summary>
+    /// <summary>Episodes (resets) started since construction, for the throughput report.</summary>
     public int EpisodeCount => _episodeIndex;
+
+    /// <summary>Validated spawn position assigned to agent <paramref name="index"/> (for tests).</summary>
+    public Vector3 AgentSpawn(int index) => _agents[index].Spawn;
+
+    /// <summary>Current world origin of agent <paramref name="index"/> (for tests).</summary>
+    public Vector3 AgentOrigin(int index) => _agents[index].Player.Origin;
+
+    /// <summary>Target position assigned to agent <paramref name="index"/> (for tests).</summary>
+    public Vector3 AgentTarget(int index) => _agents[index].Target;
+
+    /// <summary>Whether agent <paramref name="index"/> has completed its episode in the current world cycle.</summary>
+    public bool IsAgentDone(int index) => _agents[index].Done;
+
+    /// <summary>Total neural thinks executed by agent <paramref name="index"/> (for lifecycle/cadence tests).</summary>
+    public long AgentThinkCount(int index) => _agents[index].Loco.ThinkCount;
+
+    /// <summary>Live GRU hidden state of agent <paramref name="index"/> (for recurrent lifecycle tests).</summary>
+    public ReadOnlySpan<float> AgentHiddenState(int index) => _agents[index].Loco.HiddenState;
+
+    /// <summary>Player entity for agent <paramref name="index"/> (for lifecycle tests).</summary>
+    public Player AgentPlayer(int index) => _agents[index].Player;
+
+    /// <summary>Active <see cref="GameWorld"/> instance (for deterministic integration tests).</summary>
+    public GameWorld? World => _world;
+
+    /// <summary>Active <see cref="BotBrain"/> for agent <paramref name="index"/> (for tests).</summary>
+    public BotBrain AgentBrain(int index) => _agents[index].Brain;
+
+    /// <summary>Whether a temporary stagnant escape detour is currently active for agent <paramref name="index"/> (for tests).</summary>
+    public bool AgentDetourActive(int index) => _agents[index].DetourActive;
+
+    /// <summary>Active temporary stagnant escape detour point for agent <paramref name="index"/> (for tests).</summary>
+    public Vector3 AgentDetourPoint(int index) => _agents[index].DetourPoint;
+
+    /// <summary>Best episode geodesic potential tracked for agent <paramref name="index"/> (for tests).</summary>
+    public float AgentBestPotential(int index) => _agents[index].BestPotential;
+
+    /// <summary>Active <see cref="MapCourseSource"/> (for tests).</summary>
+    public MapCourseSource? MapSource => _mapSource;
+
+    /// <summary>True when <paramref name="stage"/> is one of the Wave 7 real-map objective stages (S9-S12).</summary>
+    public static bool IsObjectiveStage(CourseGenerator.Stage stage) =>
+        stage is CourseGenerator.Stage.CombatTraversal
+            or CourseGenerator.Stage.RealCtf
+            or CourseGenerator.Stage.WaypointCircuits
+            or CourseGenerator.Stage.ArrivalHold;
 
     // =============================================================================================
     // episode lifecycle
     // =============================================================================================
 
-    /// <summary>Build a fresh course, spawn the roster, and write the opening observations.</summary>
+    private void ClearCycleStats()
+    {
+        _worldStep = 0;
+        _cycleCompleted = 0;
+        _cycleArrived = 0;
+        _cycleDied = 0;
+        _cycleFell = 0;
+        _cycleTimedOut = 0;
+        _cycleArrivalTimeSum = 0f;
+        _cycleRemainingSum = 0f;
+        Array.Clear(_cycleBucketArrived);
+        Array.Clear(_cycleBucketAttempts);
+    }
+
+    private void RecordCompletedAgent(Agent a)
+    {
+        _cycleCompleted++;
+        switch (a.Outcome)
+        {
+            case 1:
+                _cycleArrived++;
+                _cycleArrivalTimeSum += a.ArrivalTime;
+                break;
+            case 2: _cycleDied++; break;
+            case 3: _cycleFell++; break;
+            case 4: _cycleTimedOut++; break;
+        }
+        float remain = Potential(a, a.Player.Origin);
+        _cycleRemainingSum += MathF.Min(remain, 8000f);
+
+        int b = 0;
+        while (b < RouteBuckets.Length - 1 && a.StartPotential > RouteBuckets[b]) b++;
+        _cycleBucketAttempts[b]++;
+        if (a.Arrived) _cycleBucketArrived[b]++;
+    }
+
+    /// <summary>Build a fresh course (or reuse the current real-map world in-place), spawn/reset the roster, and write opening observations.</summary>
     public void Reset(Span<float> observations)
     {
+        ValidateStageAgentCount(_cfg.Stage, _cfg.Agents);
+
+        if (_cfg.AllowHeldOutForEvalOnly)
+        {
+            if (_evalPolicy is null)
+                throw new InvalidOperationException(
+                    "AllowHeldOutForEvalOnly is strictly permitted only with an evaluation policy (SetEvalPolicy), never in training mode.");
+            if (!StageUsesRealMaps(_cfg.Stage) || string.IsNullOrWhiteSpace(_cfg.DataRoot))
+                throw new InvalidOperationException(
+                    "AllowHeldOutForEvalOnly requires a real-map stage and a valid DataRoot.");
+        }
+
         _episodeIndex++;
-        // Stages 5, 7 and 8 are focused generated stages. Everything else runs on shipped maps.
-        //
-        // The generated curriculum taught locomotion and did not transfer: 71% on generated terrain against
-        // 12.5% on real arenas for the same policy. The generator's own note says why -- stairwells, tight
-        // doorways, railings and multi-level loops are not in it -- so the early stages were teaching a
-        // world the bot would never see, and stage 6 was where it met the real one all at once.
-        //
-        // They stay generated because it is the only way to GUARANTEE the skill each teaches. Stage 5 builds a
-        // 560 qu gap against a ~320 qu running jump, and a 250 qu ledge against a ~105 qu jump apex, so a
-        // rocket or blaster jump is the only way through. A real map's route almost always has a walkable
-        // path, so a bot trained only on real maps is never forced to weapon-jump and would likely never
-        // find it. Stage 7 disconnects transit entrances from their exits; stage 8 supplies repeatable
-        // momentum/air-control jumps without movement weapons.
-        //
-        // Without a data root there are no maps to draw from, so the stage falls back to generated
-        // geometry. That path exists for tests and for anyone running the env without a content install;
-        // a training run always sets DataRoot, and a data root that exists but holds no usable map fails
-        // loudly in ResetOnRealMap rather than quietly generating something instead.
-        if (StageUsesRealMaps(_cfg.Stage) && _cfg.DataRoot.Length > 0) { ResetOnRealMap(observations); return; }
+        ClearCycleStats();
+
+        if (StageUsesRealMaps(_cfg.Stage) && _cfg.DataRoot.Length > 0)
+        {
+            ResetOnRealMap(observations);
+            return;
+        }
+
         _currentMap = null;
-        _course = CourseGenerator.Generate(_cfg.Stage, _cfg.Seed * 7919 + _episodeIndex);
+        _worldReuseCount = 0;
+        _worldStage = _cfg.Stage;
+        bool isolateGenerated = ReadTrainingCvar("bot_neural_isolate_generated", 1f) != 0f
+            && _cfg.Agents > 1
+            && _cfg.Stage is CourseGenerator.Stage.WeaponGaps
+                or CourseGenerator.Stage.Transits
+                or CourseGenerator.Stage.TrickJumps;
+        _course = isolateGenerated
+            ? CourseGenerator.GenerateIsolated(_cfg.Stage, _cfg.Seed * 7919 + _episodeIndex, _cfg.Agents)
+            : CourseGenerator.Generate(_cfg.Stage, _cfg.Seed * 7919 + _episodeIndex);
 
-        // bot_neural OFF across Boot, then on again below.
-        //
-        // Boot reads the cvar and, when it is set, builds its own NeuralBotService and kicks off a
-        // BACKGROUND parallel bake of the map. That is right for a server and wrong here: the cvar is still
-        // 1 from the previous episode, so from the second Reset onward every episode spawned a detached
-        // bake against a course that was already being discarded. A few hundred episodes in, the host died
-        // and the trainer saw only "connection forcibly closed".
+        // Wave 7 F1: verify physically isolated lanes never share overlapping spawns.
+        if (isolateGenerated && _course.LaneSpawns.Count > 1)
+        {
+            for (int i = 0; i < _course.LaneSpawns.Count; i++)
+            {
+                for (int j = i + 1; j < _course.LaneSpawns.Count; j++)
+                {
+                    if ((_course.LaneSpawns[i] - _course.LaneSpawns[j]).LengthSquared() < 64f * 64f)
+                        throw new InvalidOperationException(
+                            $"isolated generated lanes {i} and {j} overlap at {_course.LaneSpawns[i]}");
+                }
+            }
+        }
+
         Cvars.Set("bot_neural", "0");
-
-        // Detach the OUTGOING world before building the next one.
-        //
-        // GameWorld.Shutdown removes its OnServerCvarChanged handler from the cvar store, and that store is
-        // process-wide -- every episode's world subscribes to the same one. Without this, every world ever
-        // built stays reachable from the store's event list and is never collected. Its own doc comment
-        // says so ("a map change builds a fresh world on the same store, so it must be detached or every
-        // retired world keeps re-deriving balance on every cvar change"); the listen-server host calls it
-        // and this env did not.
-        //
-        // Measured: about 1.6 MB retained per episode, a managed heap climbing straight through gen2
-        // collections, and roughly 3.4 MB/s of RSS growth in a flat-out bench. It is the cause of every
-        // out-of-memory kill in this training setup -- at 16 GB, at 24 GB, and at every host count from 14
-        // to 24. Host count only ever changed how long a run survived it.
         RetireWorld();
 
         _world = new GameWorld(_course.World, BuildEntityDicts()) { MapName = $"nbcourse{_episodeIndex}" };
-        _world.Boot("dm");
+        BootTrainingWorld(_world, "dm");
         ApplyTrainingCvars();
 
-        // Generated seamless portals carry plane orientation that EntityDict's generic key/value surface
-        // cannot express. Spawn and link them on the real WarpzoneManager after Boot, so training crosses
-        // the same trigger/transform code as a match rather than a reduced teleport approximation.
         foreach (CourseGenerator.WarpzoneSpec wz in _course.Warpzones)
             _world.Warpzones.Spawn(wz.Origin, wz.Angles, wz.TargetName, wz.Target, wz.Mins, wz.Maxs);
         if (_course.Warpzones.Count > 0) _world.Warpzones.Link();
 
-        // Bake the field for this course. Courses are a few thousand columns, so a single-threaded bake is
-        // milliseconds; doing it inline keeps the env deterministic, with no background work racing a step.
         ulong hash = NavFieldIo.GeometryHash(_course.World);
         _field = NavFieldBaker.Bake(_course.World, _world.MapName!, hash, _world.Services.EntityTable.All);
         _features = new MapFeatures();
         _features.Build(_world.Services.EntityTable.All, _world.Warpzones.Zones);
-        // Register one-way furniture links before flooding from the goal. Otherwise the observation sees
-        // the pad/portal while both the reward and route incorrectly call its landing disconnected.
         NavDistanceField.RegisterWarps(_field, _features);
         _distance = NavDistanceField.Build(_field, _course.Target);
 
-        // The locomotor's constructor wants a network even though UseExternalAction means it never runs
-        // one. An untrained net of the right shape is the cheapest way to satisfy that without a nullable
-        // field on the runtime path.
         _dummyNet ??= PolicyNetwork.CreateUntrained(NeuralObservation.Size, ActionSpace.Size);
         _service = NeuralBotService.ForPreparedMap(_evalPolicy ?? _dummyNet, _field, _features, _world.MapName!);
 
-        // Hand the service to the population and turn the feature on, so BotPopulation's per-frame sync
-        // creates and owns the locomotors. The env then borrows them and switches them to external-action
-        // mode.
-        //
-        // The env used to construct its own locomotors and assign brain.Locomotor directly. That worked
-        // only while the sync happened to early-out; once the sync was corrected to handle bots joining
-        // mid-match, it saw bot_neural off and cleared the env's locomotors every single frame. The bots
-        // silently fell back to the classic steer, fought each other with the movement weapons they had
-        // been granted, and died in about twelve steps — 3,364 episodes in a 40,000-step bench, mean reward
-        // -0.52, throughput down from 4,200 steps/s to 174. One owner for the locomotors, not two.
+        _world.Bots.TrainingMode = true;
         _world.Bots.Neural = _service;
         Cvars.Set("bot_neural", "1");
 
         SpawnRosterAndSettle(observations);
     }
 
-    /// <summary>The cvar state every training episode runs under, shared by both reset paths.</summary>
+    private static void BootTrainingWorld(GameWorld world, string gameType = "dm")
+    {
+        world.TrainingMode = true;
+        VortexArena.Common.Physics.PlayerPhysics.SuppressMovementSounds = true;
+        world.Boot(gameType, applyStartupOverrides: cv =>
+        {
+            cv.Set("bot_neural", "0");
+            cv.Set("g_warmup", "0");
+            cv.Set("g_start_delay", "0");
+            cv.Set("g_spawnshieldtime", "0");
+            cv.Set("timelimit", "0");
+            cv.Set("timelimit_override", "0");
+            cv.Set("fraglimit", "0");
+            cv.Set("fraglimit_override", "0");
+            if (string.Equals(gameType, "ctf", StringComparison.OrdinalIgnoreCase))
+            {
+                cv.Set("capturelimit", "0");
+                cv.Set("capturelimit_override", "0");
+                cv.Set("leadlimit", "0");
+                cv.Set("leadlimit_override", "0");
+                cv.Set("g_ctf_shield_max_ratio", "0");
+                cv.Set("g_ctf_stalemate", "0");
+            }
+            // Explicit stock-off defaults for ExprEvaluate()-gated mutators: on generated stages without
+            // mutators.cfg loaded, an unset cvar evaluates expr_evaluate("") == true and would silently turn on
+            // Piñata (dropping 2 weapons per death), Grappling Hook, SpawnNearTeammate, etc.
+            cv.Set("g_pinata", "0");
+            cv.Set("g_campcheck", "0");
+            cv.Set("g_spawn_near_teammate", "0");
+            cv.Set("g_grappling_hook", "0");
+            cv.Set("g_vampirehook", "0");
+            cv.Set("g_spawn_unique", "0");
+            cv.Set("g_rocket_flying", "0");
+            cv.Set("g_melee_only", "0");
+            cv.Set("g_superspectate", "0");
+            // Spectator HUD item-timer panel and floating damage-text events: zero gameplay/physics effect,
+            // avoids per-tick full-entity scans and static entity retention in headless training.
+            cv.Set("sv_itemstime", "0");
+            cv.Set("sv_damagetext", "0");
+            foreach (KeyValuePair<string, string> kv in ExtraCvars)
+                if (!string.Equals(kv.Key, "bot_neural", StringComparison.OrdinalIgnoreCase))
+                    cv.Set(kv.Key, kv.Value);
+        });
+        NotificationSystem.WarmupStage = false;
+        VortexArena.Common.Gameplay.Scoring.GameScores.GameStopped = false;
+    }
+
     /// <summary>
     /// Cvars to apply after the training defaults, for the host's <c>--cvar</c> option.
-    ///
-    /// <para>This exists because <see cref="Cvars.Set"/> is a silent no-op until <c>Api.Services</c> is
-    /// built, which is long after command-line parsing. Setting a cvar from an option handler therefore
-    /// does nothing and <see cref="Cvars.FloatOr"/> later returns the fallback -- an A/B run that way
-    /// compares a configuration against itself and reads exactly like a rejected hypothesis.</para>
     /// </summary>
     public static readonly Dictionary<string, string> ExtraCvars = new();
+
+    private static float ReadTrainingCvar(string name, float fallback)
+    {
+        if (ExtraCvars.TryGetValue(name, out string? raw)
+            && float.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out float parsed))
+            return parsed;
+        return Cvars.FloatOr(name, fallback);
+    }
 
     private void ApplyTrainingCvars()
     {
         Cvars.Set("bot_join_empty", "1");
-        // bot_number must MATCH the roster this env creates by hand.
-        //
-        // It was 0, on the reasoning that the roster is built directly so fixcount has nothing to do. What
-        // fixcount actually does with a target of 0 and eight connected bots is remove them, one per frame,
-        // and it starts doing that during the warm-up frames. Every agent's Player was freed a few ticks
-        // after spawning; the env kept stepping stale references, so position and velocity froze at
-        // whatever they held at disconnect and nothing ever moved again. The scripted hold-forward probe
-        // read as "closes 24 qu/s", which looks like bad movement and was actually no movement.
         Cvars.Set("bot_number", _cfg.Agents.ToString(CultureInfo.InvariantCulture));
         Cvars.Set("skill", "10");
         Cvars.Set("g_balance_selfdamagepercent", "0.65");
         Cvars.Set("bot_nofire", "0");
-        // Agents share a world for throughput, not to fight. Without this they acquire each other as
-        // enemies, combat claims the weapon (so the policy never gets to weapon-jump), and they shoot each
-        // other down in seconds — which is a deathmatch, not a locomotion curriculum.
-        Cvars.Set("bot_ignore_bots", "1");
-        // One think per env step, exactly. The policy's decision rate is part of what it learns, so the
-        // trainer's step rate and the runtime's bot_neural_hz have to be the same number.
-        Cvars.Set("bot_neural_hz", (72f / _cfg.TicksPerStep).ToString(CultureInfo.InvariantCulture));
+        bool combatEnabledStage = _cfg.Stage is CourseGenerator.Stage.CombatTraversal
+            or CourseGenerator.Stage.RealCtf;
+        Cvars.Set("bot_ignore_bots", combatEnabledStage ? "0" : "1");
+        Cvars.Set("g_spawnshieldtime", "0");
+        if (combatEnabledStage)
+            Cvars.Set("bot_ai_enemydetectioninterval", "0.1");
+        Cvars.Set("g_warmup", "0");
+        Cvars.Set("g_start_delay", "0");
+        Cvars.Set("timelimit", "0");
+        Cvars.Set("timelimit_override", "0");
+        Cvars.Set("fraglimit", "0");
+        Cvars.Set("fraglimit_override", "0");
+        if (_cfg.Stage == CourseGenerator.Stage.RealCtf)
+        {
+            Cvars.Set("capturelimit", "0");
+            Cvars.Set("capturelimit_override", "0");
+            Cvars.Set("leadlimit", "0");
+            Cvars.Set("leadlimit_override", "0");
+            Cvars.Set("g_ctf_shield_max_ratio", "0");
+            Cvars.Set("g_ctf_stalemate", "0");
+        }
 
-        // Last, so an explicit --cvar wins over the training defaults above.
+        // Wave 7 F9: train S12 ArrivalHold with the programmatic settle guard disabled so the raw policy
+        // learns genuine braking & stillness; live play and --bench default to enabled (1) unless overridden.
+        if (_cfg.Stage == CourseGenerator.Stage.ArrivalHold && _evalPolicy is null && !_cfg.BenchMode)
+            Cvars.Set("bot_neural_settle_guard", "0");
+        else
+            Cvars.Set("bot_neural_settle_guard", "1");
+
+        // Prevent dead training bots from littering the shared arena with dropped weapon pickups (which
+        // otherwise stack up during high-death stages like Stage 5 WeaponGaps and contaminate peers).
+        Cvars.Set("g_balance_crylink_weaponthrowable", "0");
+        Cvars.Set("g_balance_devastator_weaponthrowable", "0");
+        Cvars.Set("g_balance_shotgun_weaponthrowable", "0");
+
+        // Suppress floating damage-text event queueing in headless training unless explicitly overridden.
+        Cvars.Set("sv_damagetext", "0");
+
+        // Exact integer-tick cadence matching TicksPerStep and the world's real sys_ticrate (A2).
+        float tickSec = TickSeconds > 1e-4f ? TickSeconds : SimulationLoop.TicRate;
+        Cvars.Set("bot_neural_ticks_per_think", _cfg.TicksPerStep.ToString(CultureInfo.InvariantCulture));
+        Cvars.Set("bot_neural_hz", (1f / (tickSec * _cfg.TicksPerStep)).ToString(CultureInfo.InvariantCulture));
+
         foreach (KeyValuePair<string, string> kv in ExtraCvars)
             Cvars.Set(kv.Key, kv.Value);
+
+        _world.Bots.MaxClients = Math.Max(_world.Bots.MaxClients, _cfg.Agents * 2 + 4);
+        _hasCustomTicksPerThink = ExtraCvars.ContainsKey("bot_neural_ticks_per_think");
+        // Wave 7 F1/F8: Objective stages (S9-S12) and single-learner worlds use clean whole-world resets so
+        // multi-leg CTF/circuit/dwell episodes are never truncated mid-run by a shared world boundary.
+        _autoReset = _evalPolicy is null
+            && _cfg.Agents > 1
+            && !IsObjectiveStage(_cfg.Stage)
+            && ReadTrainingCvar("bot_neural_auto_reset", 1f) != 0f;
+        _fastSpawnCfg = SpawnSystem.FastTrainingSpawnConfig.Capture();
     }
 
-    /// <summary>
-    /// Stage 6's reset: draw a map and an A/B pair from <see cref="MapCourseSource"/>, then build the world
-    /// around it. The map's collision, entity lump and navigation field are prepared once and reused; only
-    /// the goal-relative distance field is rebuilt, which is a few milliseconds.
-    /// </summary>
     /// <summary>
     /// Ordinary locomotion stages draw from shipped maps. Weapon gaps and the two focused advanced stages
     /// stay generated because their defining movement must be mandatory rather than an accidental shortcut.
@@ -417,149 +566,261 @@ public sealed class TrainingEnv
             or CourseGenerator.Stage.Transits
             or CourseGenerator.Stage.TrickJumps);
 
-    /// <summary>
-    /// Difficulty ramp for the real-map stages: which maps, and how long a route.
-    ///
-    /// <para>Route length is the ramp, because it is what arrival rate actually tracks. Measured on stage 6
-    /// with a scripted straight-line runner: 60.9% under 1000 qu, 38.9% to 1500, 20.5% to 2500, 8.0% to
-    /// 4000, 2.3% beyond. A short route on a complex map is a genuinely easier problem than a long one, and
-    /// it is the same geometry the policy has to end up handling.</para>
-    ///
-    /// <para>Every stage now uses the WHOLE map pool. Stages 1 and 2 were restricted to four simple
-    /// arenas, and it failed exactly as the note here predicted: 24 worlds held 24 routes across only 4
-    /// distinct geometries, and stage 1 plateaued at 52-56% shipped against an 85% gate -- below the 59.9%
-    /// a scripted straight-line runner scores on the same band -- for 20.7M steps. Four layouts is fewer
-    /// than the six that scored 46.3% in the diversity A/B, against 24 that scored 95.0%.</para>
-    ///
-    /// <para><b>Route length is no longer the only ramp, because it was not carrying the one the stage names.</b>
-    /// Stage 2 is defined as "flat, but long -- learns bunnyhop and strafe-jump chaining", with jump timing
-    /// deferred to stage 3. With length as the only filter it was serving stairwells and ledges instead: of
-    /// 396 stage-2 timeouts, 31.6% were pinned at the foot of a step up taller than a jump clears, on a stage
-    /// that hands out no weapons and follows nothing that ever taught jumping. MaxStepUp restores the stated
-    /// ordering by filtering on the vertical profile of the route the bot is actually pointed down.</para>
-    ///
-    /// <para>The numbers are the movement envelope, not round figures: a step is 18 qu, a standing jump apex
-    /// is about 105, and a running jump clears about 320 of gap. So stage 1 and 2 stay under a standing jump,
-    /// stage 3 opens up to the full jump, and stages 4 and up take whatever the map has.</para>
-    /// </summary>
+    private static readonly string[] CombatPreferredMaps =
+    {
+        "stormkeep", "finalrage", "runningman", "dance", "runningmanctf", "vorix",
+    };
+
     public static (string[] Maps, float MinRoute, float MaxRoute, float MaxStepUp) StageProfile(
         CourseGenerator.Stage stage)
     {
         return stage switch
         {
-            CourseGenerator.Stage.Flat      => (Array.Empty<string>(), 700f, 1200f, 64f),
-            CourseGenerator.Stage.Corridor  => (Array.Empty<string>(), 1200f, 2500f, 64f),
-            CourseGenerator.Stage.Terrain   => (Array.Empty<string>(), 700f, 1500f, 112f),
-            CourseGenerator.Stage.Furniture => (Array.Empty<string>(), 1500f, 3000f, float.PositiveInfinity),
-            _                               => (Array.Empty<string>(), 700f, float.PositiveInfinity,
-                                                float.PositiveInfinity),
+            CourseGenerator.Stage.Flat             => (Array.Empty<string>(), 700f, 1200f, 64f),
+            CourseGenerator.Stage.Corridor         => (Array.Empty<string>(), 1200f, 2500f, 64f),
+            CourseGenerator.Stage.Terrain          => (Array.Empty<string>(), 700f, 1500f, 112f),
+            CourseGenerator.Stage.Furniture        => (Array.Empty<string>(), 1500f, 3000f, float.PositiveInfinity),
+            CourseGenerator.Stage.CombatTraversal  => (CombatPreferredMaps, 700f, 3000f, float.PositiveInfinity),
+            CourseGenerator.Stage.RealCtf          => (Array.Empty<string>(), 400f, float.PositiveInfinity, float.PositiveInfinity),
+            CourseGenerator.Stage.WaypointCircuits => (Array.Empty<string>(), 600f, 2600f, float.PositiveInfinity),
+            CourseGenerator.Stage.ArrivalHold      => (Array.Empty<string>(), 250f, 2200f, float.PositiveInfinity),
+            _                                      => (Array.Empty<string>(), 700f, float.PositiveInfinity,
+                                                       float.PositiveInfinity),
         };
     }
 
     private void ResetOnRealMap(Span<float> observations)
     {
-        _mapSource ??= new MapCourseSource(_cfg.DataRoot, _cfg.MapList)
+        if (_cfg.AllowHeldOutForEvalOnly && _evalPolicy is null)
+            throw new InvalidOperationException(
+                "AllowHeldOutForEvalOnly is strictly permitted only with an evaluation policy (SetEvalPolicy), never in training mode.");
+
+        int mapCacheLimit = Math.Max(1, (int)MathF.Round(ReadTrainingCvar("bot_neural_map_cache", 32f)));
+        _mapSource ??= new MapCourseSource(
+            _cfg.DataRoot, _cfg.MapList,
+            allowHeldOutForEvalOnly: _cfg.AllowHeldOutForEvalOnly && _evalPolicy is not null,
+            maxResidentMaps: mapCacheLimit)
         {
             Log = Log,
             FiltersEnabled = _cfg.CourseFilters,
         };
+        _mapSource.MaxResidentMaps = mapCacheLimit;
 
         (string[] maps, float minRoute, float maxRoute, float maxStepUp) = StageProfile(_cfg.Stage);
-        // An explicit --maps list from the caller wins over the stage's own subset.
-        if (_cfg.MapList.Length == 0) _mapSource.Only = maps;
+        if (_cfg.Stage == CourseGenerator.Stage.RealCtf)
+        {
+            IReadOnlyList<string> ctfMaps = _mapSource.DiscoverCtfMaps();
+            if (ctfMaps.Count == 0)
+                throw new InvalidOperationException(
+                    $"no eligible two-flag CTF maps found under {_cfg.DataRoot} (evalHeldOut={_mapSource.IncludesHeldOutForEval})");
+            _mapSource.Only = ctfMaps as string[] ?? new List<string>(ctfMaps).ToArray();
+        }
+        else if (_cfg.MapList.Length == 0 && !_mapSource.IncludesHeldOutForEval && maps.Length > 0)
+        {
+            // Restrict to installed subset of stage-preferred maps; fall back to full pool if none installed.
+            var avail = new List<string>();
+            for (int i = 0; i < maps.Length; i++)
+                if (_mapSource.Pool.Contains(maps[i], StringComparer.OrdinalIgnoreCase))
+                    avail.Add(maps[i]);
+            _mapSource.Only = avail.Count > 0 ? avail.ToArray() : Array.Empty<string>();
+        }
+        else if (_cfg.MapList.Length == 0)
+        {
+            _mapSource.Only = Array.Empty<string>();
+        }
 
-        var draw = _mapSource.NextEpisode(_rng, minRoute, maxRoute, maxStepUp);
-        if (draw is null)
-            throw new InvalidOperationException(
-                "no map in the pool produced a reachable A/B pair — check the map list and the held-out set");
+        // O2: Reuse the booted GameWorld in-place via GameWorld.ResetMap for K consecutive episodes on the
+        // same map (configurable via bot_neural_world_reuse, default 4; 1 restores full rebuild).
+        int maxReuse = Math.Max(1, (int)MathF.Round(ReadTrainingCvar("bot_neural_world_reuse", 4f)));
+        bool canReuse = _world is not null
+            && _currentMap is not null
+            && _worldStage == _cfg.Stage
+            && _agents.Count == _cfg.Agents
+            && _worldReuseCount < maxReuse
+            && (_mapSource.Only.Length == 0 || Array.Exists(_mapSource.Only,
+                m => string.Equals(m, _currentMap.Name, StringComparison.OrdinalIgnoreCase)));
 
-        (MapCourseSource.PreparedMap map, Vector3 spawn, Vector3 target, NavDistanceField dist) = draw.Value;
+        if (canReuse && TryReuseCurrentRealMap(observations))
+            return;
+
+        MapCourseSource.PreparedMap map;
+        Vector3 spawn, target;
+        NavDistanceField dist;
+
+        if (_cfg.Stage == CourseGenerator.Stage.RealCtf)
+        {
+            BootValidatedCtfWorld(observations);
+            return;
+        }
+        else
+        {
+            // S12 ArrivalHold mixes short approaches (250..700 qu, ~35%) with standard routes (700..2200 qu).
+            // Wave 9 S6 long-route curriculum: bias 30% of S6 RealMaps training draws to >= 4000 qu
+            // (with clean fallback to >= 2500 qu -> normal draw when a map lacks >= 4000 qu routes).
+            float effMin = minRoute;
+            float effMax = maxRoute;
+            bool biasedLongS6 = _cfg.Stage == CourseGenerator.Stage.RealMaps
+                && !_cfg.BenchMode && _evalPolicy is null
+                && _rng.NextDouble() < 0.30;
+            if (_cfg.Stage == CourseGenerator.Stage.ArrivalHold)
+            {
+                bool shortApproach = _rng.NextDouble() < 0.35;
+                effMin = shortApproach ? 250f : 700f;
+                effMax = shortApproach ? 700f : 2200f;
+            }
+            else if (biasedLongS6)
+            {
+                effMin = MathF.Max(minRoute, 4000f);
+            }
+            var draw = _mapSource.NextEpisode(_rng, effMin, effMax, maxStepUp);
+            if (draw is null && biasedLongS6)
+                draw = _mapSource.NextEpisode(_rng, MathF.Max(minRoute, 2500f), maxRoute, maxStepUp);
+            if (draw is null && biasedLongS6)
+                draw = _mapSource.NextEpisode(_rng, minRoute, maxRoute, maxStepUp);
+            if (draw is null)
+                throw new InvalidOperationException(
+                    "no map in the pool produced a reachable A/B pair — check the map list and the held-out set");
+            (map, spawn, target, dist) = draw.Value;
+        }
+
         _currentMap = map;
+        _worldReuseCount = 1;
+        _worldStage = _cfg.Stage;
 
-        // A spawn point exactly at the episode origin, appended to the map's own entity lump so the roster
-        // starts where the route does.
         var dicts = new List<EntityDict>(map.Entities) { new("info_player_deathmatch", spawn) };
 
-        Cvars.Set("bot_neural", "0");   // see the note in the generated-course reset
+        Cvars.Set("bot_neural", "0");
+        RetireWorld();
 
-        RetireWorld();                  // see RetireWorld: detaches everything this env attached
-
-        _world = new GameWorld(map.World, dicts) { MapName = map.Name };
-        _world.BrushModels = map.Submodels;
-        _world.MapBsp = map.Bsp;
-        // Wire the content reader so the bot population loads the map's SHIPPED waypoint file.
-        //
-        // Without it, WaypointNetwork.ForMap falls back to GenerateFromEntities(autoLink: true), an O(N^2)
-        // tracewalk over every item and spawn point. A fresh GameWorld is built per episode, so that ran on
-        // every single reset. Measured: 1341 ms on stormkeep, 630 on catharsis, 541 on courtfun, against
-        // 10-11 ms to read the file. The graph is not even used by a neural bot -- the policy navigates on
-        // the baked field and the destination comes from the environment -- but the population loads it
-        // lazily whichever way, so the cheap path is the one to be on.
-        _world.ConfigReader = path => _mapSource!.Vfs.Exists(path) ? _mapSource.Vfs.ReadText(path) : null;
-        _world.Boot("dm");
+        _world = new GameWorld(map.World, dicts)
+        {
+            MapName = map.Name,
+            BrushModels = map.Submodels,
+            MapBsp = map.Bsp,
+            // O2: pre-parsed server cfg snapshot + prebuilt BSP surfaces cut Boot() from ~122 ms to a few ms.
+            PreloadedServerConfig = _mapSource.ServerConfig,
+            PreloadedBspSurfaces = map.Surfaces,
+            ConfigReader = path => _mapSource!.Vfs.Exists(path) ? _mapSource.Vfs.ReadText(path) : null,
+        };
+        BootTrainingWorld(_world, "dm");
         ApplyTrainingCvars();
 
         _field = map.Field;
         _features = new MapFeatures();
         _features.Build(_world.Services.EntityTable.All, _world.Warpzones.Zones);
-        // Pads and teleporters into the router, before any route is flooded over this field. Without it the
-        // graph models only what the bot can do under its own power, and a pit whose exit is a launch reads
-        // as unreachable when it is not.
         (int warpDests, int warpSources) = NavDistanceField.RegisterWarps(_field, _features);
         if (_cfg.StuckReport)
             Log?.Invoke($"[warps] map={map.Name} destSpans={warpDests} ridingSpans={warpSources}");
-        _distance = dist;
+        // Astra #2: If this map has jump pads/teleporters/warpzones, rebuild agent 0's distance field AFTER
+        // RegisterWarps so agent 0 and fallback routes include warp transits just like agents 1..N.
+        _distance = warpSources > 0 ? NavDistanceField.Build(_field, target) : dist;
 
-        // The generated-course record the rest of the class reads for spawn, target and world bounds.
         _course = new CourseGenerator.Course { World = map.World, Spawn = spawn, Target = target };
 
         _dummyNet ??= PolicyNetwork.CreateUntrained(NeuralObservation.Size, ActionSpace.Size);
         _service = NeuralBotService.ForPreparedMap(_evalPolicy ?? _dummyNet, _field, _features, map.Name);
+        _world.Bots.TrainingMode = true;
+        _world.Bots.ObjectiveStrategyTokens = false;
         _world.Bots.Neural = _service;
         Cvars.Set("bot_neural", "1");
 
+        if (_cfg.Stage == CourseGenerator.Stage.CombatTraversal)
+            AttachCombatTelemetry();
+
         SpawnRosterAndSettle(observations);
+    }
+
+    private bool TryReuseCurrentRealMap(Span<float> observations)
+    {
+        if (_world is null || _currentMap is null || _mapSource is null) return false;
+        // Verify no agent was freed externally.
+        for (int i = 0; i < _agents.Count; i++)
+            if (_agents[i].Player.IsFreed || _agents[i].Loco is null) return false;
+
+        _worldReuseCount++;
+        _autoReset = _evalPolicy is null
+            && _cfg.Agents > 1
+            && !IsObjectiveStage(_cfg.Stage)
+            && ReadTrainingCvar("bot_neural_auto_reset", 1f) != 0f;
+
+        // Cleanly reset projectiles, movers, items, status effects, and respawn every player in-place.
+        _world.ResetMap(fakeRoundStart: true);
+        if (_world.GameType is Ctf ctf)
+            ResetCtfFlagsClean(ctf);
+        _features.RefreshState();
+
+        // Update network if eval policy changed between resets.
+        PolicyNetwork desiredNet = _evalPolicy ?? _dummyNet;
+        if (!ReferenceEquals(_service.Network, desiredNet))
+        {
+            _service = NeuralBotService.ForPreparedMap(desiredNet, _field, _features, _currentMap.Name);
+            _world.Bots.Neural = _service;
+        }
+
+        // Two-pass placement (Astra #6): place EVERY agent first before building opening observations,
+        // so trace fans and peer checks see every agent at its final reset spawn.
+        for (int i = 0; i < _agents.Count; i++)
+        {
+            Agent a = _agents[i];
+            if (!ReferenceEquals(_service.Network, a.Brain.Neural?.Network))
+            {
+                a.Brain.Neural = _service;
+                a.Loco.SetNetwork(desiredNet);
+            }
+            a.Loco.UseExternalAction = _evalPolicy is null;
+            a.Loco.DeferObservationBuild = _evalPolicy is null;
+
+            ConfigureAgentForFreshEpisode(a, useSharedEpisodeRoute: false, respawnPlayer: false);
+        }
+
+        if (IsObjectiveStage(_cfg.Stage))
+            SetupWave7WorldTargetsAfterPlacement();
+
+        for (int i = 0; i < _agents.Count; i++)
+        {
+            Agent a = _agents[i];
+            if (IsObjectiveStage(_cfg.Stage))
+                PrepareWave7Decision(a);
+            RunLocomotor(a);
+            a.Loco.LastObservation.CopyTo(observations.Slice(i * ObservationSize, ObservationSize));
+        }
+        return true;
     }
 
     /// <summary>Console sink for the map loader; null stays silent.</summary>
     public Action<string>? Log;
 
-    /// <summary>
-    /// Weak handles on retired worlds, so the env can say how many are still reachable.
-    ///
-    /// <para>Diagnostic for the leak that has killed every training run: about 1.6 MB is retained per
-    /// episode, the managed heap climbs straight through gen2 collections, and it happens on a single map
-    /// so it is not map handling. Detaching the world's cvar-store subscription -- the one retainer the
-    /// code documents -- changed nothing, which means either the world is not what leaks or something else
-    /// holds it too. Counting live retired worlds separates those two cases instead of guessing at a third
-    /// candidate.</para>
-    /// </summary>
     private readonly List<WeakReference<GameWorld>> _retired = new();
 
-    /// <summary>
-    /// Break every reference this env attached to the outgoing world, then record it weakly.
-    ///
-    /// <para>Diagnostic as much as fix. Retired worlds survive a forced collect one per episode, and
-    /// detaching the cvar-store subscription -- the only retainer the code documents -- changed nothing.
-    /// If clearing all of these drives retiredWorldsAlive to zero, the retainer is one of them and can be
-    /// bisected; if the count keeps climbing, it is held by something outside this class and the search
-    /// moves to the engine.</para>
-    /// </summary>
     private void RetireWorld()
     {
+        // Flush per-agent settle-guard deltas BEFORE clearing/retiring agents on world switch.
+        FlushAllAgentGuardCounters();
+        DetachCombatTelemetry();
+        _combatTargets.Clear();
+        _ctfRedField = null;
+        _ctfBlueField = null;
         if (_world is null) return;
 
-        // Detach from the process-wide cvar store: GameWorld.Shutdown's whole purpose.
         _world.Shutdown();
 
-        // The closure here captures THIS env, so it makes the world hold the env rather than the reverse --
-        // but it also keeps the world's own graph alive through the delegate, so clear it anyway.
+        // Clear process-wide static/singleton entity tables that otherwise pin Player -> BotBrainSlot -> GameWorld
+        // across multi-map episode resets (Wave 9 memory leak fix, t-2ef7570f).
+        StatusEffectsCatalog.ResetNetworkState();
+        PowerupsMutator.ResetStaticState();
+        DamagetextMutator.ResetStaticState();
+        TurretAI.ClearAllStates();
+        TurretSpawn.ClearShootdowns();
+        MapVolumes.ResetTracking();
+        MutatorActivation.SettempCvarHandler = null;
+
         _world.ConfigReader = null;
-        _world.BrushModels = null;
+        _world.BrushModels = Array.Empty<BspCollisionBuilder.Submodel>();
         _world.MapBsp = null;
+        _world.PreloadedServerConfig = null;
+        _world.PreloadedBspSurfaces = null;
         _world.Bots.Neural = null;
 
-        // Agents hold Player and BotBrain, which belong to the outgoing world.
         foreach (Agent a in _agents)
         {
             a.Brain = null!;
@@ -568,8 +829,12 @@ public sealed class TrainingEnv
             a.Distance = null!;
         }
         _agents.Clear();
-        _service = null;
+        _service = null!;
 
+        // O6: prune already-collected weak handles so _retired stays O(live) across long runs.
+        for (int i = _retired.Count - 1; i >= 0; i--)
+            if (!_retired[i].TryGetTarget(out _))
+                _retired.RemoveAt(i);
         _retired.Add(new WeakReference<GameWorld>(_world));
     }
 
@@ -580,22 +845,27 @@ public sealed class TrainingEnv
         GC.WaitForPendingFinalizers();
         GC.Collect();
         int alive = 0;
-        foreach (WeakReference<GameWorld> w in _retired)
-            if (w.TryGetTarget(out _)) alive++;
+        for (int i = _retired.Count - 1; i >= 0; i--)
+        {
+            if (_retired[i].TryGetTarget(out _)) alive++;
+            else _retired.RemoveAt(i);
+        }
         return alive;
     }
 
-    /// <summary>Connect the roster, let the world settle, and write the opening observations.</summary>
+    /// <summary>Connect the roster, let the sync attach locomotors, place each agent at its validated spawn, and write opening observations.</summary>
     private void SpawnRosterAndSettle(Span<float> observations)
     {
         _agents.Clear();
         for (int i = 0; i < _cfg.Agents; i++)
             _agents.Add(SpawnAgent(i));
 
-        // A few frames so the sync attaches locomotors, the bots are alive, and the first ground contact
-        // has happened.
-        for (int t = 0; t < 6; t++) _world.Frame(SimulationLoop.TicRate);
+        // Two frames at the world's real tick rate so BotPopulation.SyncNeuralLocomotors attaches locomotors.
+        float tickSec = TickSeconds;
+        for (int t = 0; t < 2; t++) _world.Frame(tickSec);
 
+        // Two-pass placement (Astra #6): place EVERY agent cleanly at its validated route spawn AFTER warm-up
+        // before tracing ANY opening observations.
         for (int i = 0; i < _agents.Count; i++)
         {
             Agent a = _agents[i];
@@ -605,18 +875,22 @@ public sealed class TrainingEnv
             a.Loco = a.Brain.Locomotor
                      ?? throw new InvalidOperationException(
                          "the bot population did not attach a locomotor — bot_neural or the service is unset");
-            // Evaluating: let the locomotor run the network. Training: it builds the observation and
-            // applies the action the trainer sampled.
             a.Loco.UseExternalAction = _evalPolicy is null;
-            // With external actions the env owns the step boundary, so it also owns when the observation is
-            // built: after the physics, not inside the think. See NeuralLocomotor.DeferObservationBuild.
             a.Loco.DeferObservationBuild = _evalPolicy is null;
-            RefreshCorridor(a);
-            a.PrevPotential = Potential(a, a.Player.Origin);
-            a.StartPotential = a.PrevPotential;
-            a.PrevHealth = Vitality(a.Player);
-            // Build the opening observation through the locomotor, so it is produced by exactly the code
-            // that will produce every later one.
+
+            // A3: Place each agent cleanly at its OWN validated route spawn AFTER warm-up so dummy-net
+            // warm-up ticks never drift the bot away from its validated starting point.
+            FinalizeAgentPlacementAndState(a);
+        }
+
+        if (IsObjectiveStage(_cfg.Stage))
+            SetupWave7WorldTargetsAfterPlacement();
+
+        for (int i = 0; i < _agents.Count; i++)
+        {
+            Agent a = _agents[i];
+            if (IsObjectiveStage(_cfg.Stage))
+                PrepareWave7Decision(a);
             RunLocomotor(a);
             a.Loco.LastObservation.CopyTo(observations.Slice(i * ObservationSize, ObservationSize));
         }
@@ -625,7 +899,15 @@ public sealed class TrainingEnv
     private IReadOnlyList<EntityDict> BuildEntityDicts()
     {
         var dicts = new List<EntityDict> { new("worldspawn") };
-        dicts.Add(new EntityDict("info_player_deathmatch", _course.Spawn));
+        if (_course.LaneSpawns.Count > 0)
+        {
+            for (int i = 0; i < _course.LaneSpawns.Count; i++)
+                dicts.Add(new EntityDict("info_player_deathmatch", _course.LaneSpawns[i]));
+        }
+        else
+        {
+            dicts.Add(new EntityDict("info_player_deathmatch", _course.Spawn));
+        }
         foreach ((string cn, Vector3 origin, Vector3 mins, Vector3 maxs, string target, string targetName) in _course.Entities)
         {
             var d = new EntityDict(cn, origin);
@@ -636,7 +918,7 @@ public sealed class TrainingEnv
             }
             if (target.Length > 0) d.Fields["target"] = target;
             if (targetName.Length > 0) d.Fields["targetname"] = targetName;
-            if (cn == "trigger_hurt") d.Fields["dmg"] = "1000";   // lethal, so falling short is a real loss
+            if (cn == "trigger_hurt") d.Fields["dmg"] = "1000";
             if (cn == "trigger_push") d.Fields["height"] = "180";
             dicts.Add(d);
         }
@@ -646,47 +928,140 @@ public sealed class TrainingEnv
     private static string Fmt(Vector3 v) => string.Create(CultureInfo.InvariantCulture, $"{v.X} {v.Y} {v.Z}");
 
     /// <summary>
-    /// A target and its distance field for one agent. On a real map this is an independent draw; on a
-    /// generated course it is the host's shared route.
+    /// Draw a validated (Spawn, Target, Distance) triple for one agent (A3). On a real map, each agent gets
+    /// its own independent draw and actually starts at <c>Spawn</c>; on a generated course, all agents share
+    /// the generated course route.
     /// </summary>
-    private (Vector3 Target, NavDistanceField Distance) DrawAgentRoute()
+    private (Vector3 Spawn, Vector3 Target, NavDistanceField Distance) DrawAgentRoute(
+        int agentIndex, bool useSharedEpisodeRoute, float[]? distBuf, int[]? nextBuf)
     {
-        if (_currentMap is null || _mapSource is null) return (_course.Target, _distance);
+        if (_currentMap is null && _course.LaneSpawns.Count > agentIndex && agentIndex > 0)
+        {
+            Vector3 laneSpawn = _course.LaneSpawns[agentIndex];
+            Vector3 laneTarget = _course.LaneTargets[agentIndex];
+            NavDistanceField laneDist = NavDistanceField.Build(_field, laneTarget, distBuf, nextBuf);
+            return (laneSpawn, laneTarget, laneDist);
+        }
+        if (useSharedEpisodeRoute || _currentMap is null || _mapSource is null)
+            return (_course.Spawn, _course.Target, _distance);
 
         (_, float minRoute, float maxRoute, float maxStepUp) = StageProfile(_cfg.Stage);
-        var draw = _mapSource.NextRouteOn(_currentMap, _rng, minRoute, maxRoute, maxStepUp);
-        return draw is null ? (_course.Target, _distance) : (draw.Value.Target, draw.Value.Distance);
+        bool biasedLongS6 = _cfg.Stage == CourseGenerator.Stage.RealMaps
+            && !_cfg.BenchMode && _evalPolicy is null
+            && _rng.NextDouble() < 0.30;
+        var draw = biasedLongS6
+            ? _mapSource.NextRouteOn(_currentMap, _rng, MathF.Max(minRoute, 4000f), maxRoute, maxStepUp, distBuf, nextBuf)
+            : null;
+        if (draw is null && biasedLongS6)
+            draw = _mapSource.NextRouteOn(_currentMap, _rng, MathF.Max(minRoute, 2500f), maxRoute, maxStepUp, distBuf, nextBuf);
+        draw ??= _mapSource.NextRouteOn(_currentMap, _rng, minRoute, maxRoute, maxStepUp, distBuf, nextBuf);
+        if (draw is null)
+        {
+            _mapSource.RecordFallbackDraw();
+            return (_course.Spawn, _course.Target, _distance);
+        }
+        return (draw.Value.Spawn, draw.Value.Target, draw.Value.Distance);
     }
 
     private Agent SpawnAgent(int index)
     {
-        // ClientConnect's own OnBotConnected hook routes into BotPopulation.RegisterBot, so the brain
-        // exists by the time this returns; that is the same path a fixcount fill takes.
         Player p = _world.Clients.ClientConnect(isBot: true, netName: $"nb{index}").Player;
         BotBrain brain = _world.Bots.BrainOf(p)
             ?? throw new InvalidOperationException("bot connected without a brain — OnBotConnected is unwired");
 
-        // Each agent draws its OWN route through this host's map, so route diversity does not scale with
-        // host count. Geometry cannot vary within a host -- one GameWorld, one map -- but a route is a
-        // spawn/target pair plus a Dijkstra flood, which costs a few milliseconds and a float per cell.
-        // Generated stages keep the shared course: there the geometry IS the course, so there is nothing
-        // else to draw.
-        (Vector3 agentTarget, NavDistanceField agentDist) = DrawAgentRoute();
-
         var a = new Agent
         {
+            Index = index,
             Brain = brain,
             Player = p,
-            Target = agentTarget,
-            Distance = agentDist,
-            WeaponPermit = _rng.NextDouble() < _cfg.WeaponChance,
-            PermitFlipStep = _rng.NextDouble() < _cfg.PermitFlipChance ? _rng.Next(60, Math.Max(61, _cfg.MaxSteps)) : -1,
-            AimConstraint = _rng.NextDouble() < _cfg.AimConstraintChance,
         };
+
+        // Agent 0 on a fresh map episode reuses the validated route already drawn by NextEpisode (saves 1 flood).
+        AssignAgentRouteAndEpisodeParams(a, useSharedEpisodeRoute: index == 0);
+        GrantAgentLoadout(a);
+
+        if (IsObjectiveStage(_cfg.Stage))
+        {
+            bool ctfLiveRole = _cfg.Stage == CourseGenerator.Stage.RealCtf
+                && ReadTrainingCvar("bot_neural_ctf_live_role", 0f) != 0f;
+            if (!ctfLiveRole)
+                brain.ScenarioDestinationProvider = baseIntent => BuildWave7ScenarioIntent(a, baseIntent);
+        }
+        else
+        {
+            brain.IntentOverride = _ => BuildIntent(a);
+        }
+        return a;
+    }
+
+    private void AssignAgentRouteAndEpisodeParams(Agent a, bool useSharedEpisodeRoute)
+    {
+        a.NextDistance = null;
+        if (IsObjectiveStage(_cfg.Stage))
+        {
+            if (_currentMap is null)
+                throw new InvalidOperationException(
+                    $"Stage {_cfg.Stage} requires real map data (--data with maps/*.pk3); generated Flat fallback is not supported.");
+            AssignWave7ObjectiveParams(a, useSharedEpisodeRoute);
+            return;
+        }
+
+        (Vector3 spawn, Vector3 target, NavDistanceField dist) = DrawAgentRoute(
+            a.Index, useSharedEpisodeRoute, a.DistBuffer, a.NextBuffer);
+        a.Spawn = spawn;
+        a.Target = target;
+        a.Distance = dist;
+        if (!ReferenceEquals(dist, _distance) && !dist.IsSharedImmutable)
+        {
+            a.DistBuffer = dist.Buffer;
+            a.NextBuffer = dist.NextBuffer;
+        }
+
+        a.Step = 0;
+        a.Done = false;
+        a.Arrived = false;
+        a.ArrivalTime = 0f;
+        a.Outcome = 0;
+        a.BestPotential = float.MaxValue;
+        a.BestStep = 0;
+        a.RecentAnchor = spawn;
+        a.RecentAnchorStep = 0;
+        a.UnreachStreak = 0;
+        a.UnreachLongest = 0;
+        a.UnreachRecovered = 0;
+        a.UnreachColSpans = -1;
+        a.UnreachColAny = false;
+        a.UnreachNbrAny = false;
+        a.RouteFlips = 0;
+        a.RouteSamples = 0;
+        a.PrevRouteDir = Vector3.Zero;
+        a.HasPrevAction = false;
+        a.PrevYawDelta = 0f;
+        a.PrevPitchDelta = 0f;
+        a.PrevMoveForward = 0f;
+        a.PrevMoveRight = 0f;
+        ResetWave7AgentTracking(a);
+
+        if (_cfg.Stage == CourseGenerator.Stage.WeaponGaps)
+        {
+            // Wave 7 §1 fix: Stage 5 WeaponGaps guarantees legal movement-weapon availability.
+            a.WeaponPermit = true;
+            a.PermitFlipStep = -1;
+            a.AimConstraint = false;
+        }
+        else
+        {
+            a.WeaponPermit = _rng.NextDouble() < _cfg.WeaponChance;
+            a.PermitFlipStep = _rng.NextDouble() < _cfg.PermitFlipChance ? _rng.Next(60, Math.Max(61, _cfg.MaxSteps)) : -1;
+            a.AimConstraint = _rng.NextDouble() < _cfg.AimConstraintChance;
+        }
+
+        // A5: Randomize Urgency (0.45..1.0) so the urgency channel carries real training variance.
+        a.Urgency = _evalPolicy is null ? 0.45f + (float)_rng.NextDouble() * 0.55f : 1f;
 
         if (a.AimConstraint)
         {
-            Vector3 toGoal = a.Target - p.Origin;
+            Vector3 toGoal = a.Target - a.Spawn;
             float baseYaw = toGoal.LengthSquared() > 1f ? QMath.VecToAngles(QMath.Normalize(toGoal)).Y : 0f;
             a.AimTarget = new Vector3(
                 (float)(_rng.NextDouble() * 40.0 - 20.0),
@@ -694,83 +1069,361 @@ public sealed class TrainingEnv
                 0f);
             a.AimWeight = 0.4f + (float)_rng.NextDouble() * 0.6f;
         }
+        else
+        {
+            a.AimTarget = Vector3.Zero;
+            a.AimWeight = 0f;
+        }
 
-        if (a.WeaponPermit) GrantMovementWeapons(p);
+        // A5: Inject occasional synthetic tactical signals in training so Tier-B tactical channels are never
+        // zero-variance cliffs at deployment. Disabled during --policy evaluation to keep eval clean.
+        // Stage 6 and all pass-through stages (S1-S11) strictly force StopAtGoal = false so StopAtGoal[320]
+        // carries 100% clean stop-vs-passthrough semantics.
+        a.StopAtGoal = false;
+        a.ArrivalMode = ArrivalSemantic.PassThrough;
+        if (_evalPolicy is null)
+        {
+            if (_rng.NextDouble() < 0.20)
+            {
+                float gvAngle = (float)(_rng.NextDouble() * Math.Tau);
+                float gvSpeed = 80f + (float)_rng.NextDouble() * 240f;
+                a.GoalVelocity = new Vector3(MathF.Cos(gvAngle) * gvSpeed, MathF.Sin(gvAngle) * gvSpeed, 0f);
+            }
+            else
+            {
+                a.GoalVelocity = Vector3.Zero;
+            }
 
-        // The tactician's goal is replaced wholesale: this episode has exactly one destination and the
-        // curriculum owns the permit and the aim constraint.
-        brain.IntentOverride = _ => BuildIntent(a);
-        return a;
+            if (_rng.NextDouble() < 0.25)
+            {
+                int maxStart = Math.Max(11, Math.Min(200, _cfg.MaxSteps / 2));
+                a.DangerStartStep = _rng.Next(10, maxStart);
+                a.DangerDuration = _rng.Next(20, 41);
+                float dAngle = (float)(_rng.NextDouble() * Math.Tau);
+                a.DangerDir = new Vector3(MathF.Cos(dAngle), MathF.Sin(dAngle), 0f);
+                a.DangerUrgency = 0.35f + (float)_rng.NextDouble() * 0.65f;
+            }
+            else
+            {
+                a.DangerStartStep = -1;
+                a.DangerDuration = 0;
+                a.DangerDir = Vector3.Zero;
+                a.DangerUrgency = 0f;
+            }
+        }
+        else
+        {
+            a.GoalVelocity = Vector3.Zero;
+            a.DangerStartStep = -1;
+            a.DangerDuration = 0;
+            a.DangerDir = Vector3.Zero;
+            a.DangerUrgency = 0f;
+        }
+    }
+
+    private void RemoveOwnedProjectiles(Player owner)
+    {
+        if (_world is null || Api.Services is null) return;
+        // EntityService.Remove marks IsFreed=true in place without shrinking _all, so iterating backwards
+        // directly over Inner.All avoids allocating a snapshot copy on every O5 respawn.
+        IReadOnlyList<Entity> all = _world.ServerServices.ServerEntities.Inner.All;
+        for (int i = all.Count - 1; i >= 0; i--)
+        {
+            Entity e = all[i];
+            if (e.IsFreed || e is Player) continue;
+            if (!GameWorld.IsProjectileClass(e.ClassName)) continue;
+            if (ReferenceEquals(e.Owner, owner) || ReferenceEquals(e.ProjectileFirer, owner))
+                Api.Entities.Remove(e);
+        }
+    }
+
+    private void ConfigureAgentForFreshEpisode(Agent a, bool useSharedEpisodeRoute, bool respawnPlayer)
+    {
+        // Astra #8: clear any live projectiles owned by this agent so O5 in-place auto-reset never lets
+        // an old rocket/spike/blasterbolt kill or boost the newly respawned agent or its neighbors.
+        RemoveOwnedProjectiles(a.Player);
+
+        AssignAgentRouteAndEpisodeParams(a, useSharedEpisodeRoute);
+
+        if (respawnPlayer)
+        {
+            // Fast parity-identical training respawn: resets every physics, damage, status-effect, weapon,
+            // and timer field identically to Clients.Spawn + PutPlayerInServer without running SelectSpawnPoint's
+            // O(N_agents) LOS scan or VFS model-species reads (FinalizeAgentPlacementAndState places the agent
+            // directly at its validated route spawn a.Spawn right below).
+            StatusEffectsCatalog.ClearAll(a.Player);
+            VortexArena.Common.Gameplay.Nades.NadesMutator.OnPutClientInServer(a.Player);
+            _fastSpawnCfg ??= SpawnSystem.FastTrainingSpawnConfig.Capture();
+            SpawnSystem.PutPlayerInServerFast(a.Player, a.Spawn, _fastSpawnCfg);
+            _world.PlayerStates.Of(a.Player).OnSpawn();
+            VortexArena.Common.Gameplay.Handicap.Initialize(a.Player);
+            _world.PlayerStats.BeginAlivetime(a.Player, _world.Time);
+        }
+
+        // Reset weapon slot timers/state cleanly and grant stage loadout.
+        WeaponSlotState st = a.Player.WeaponState(new WeaponSlot(0));
+        st.AttackFinished = 0f;
+        st.WeaponNextThink = 0f;
+        st.WeaponThink = null;
+        st.Reloading = false;
+        st.State = WeaponFireState.Ready;
+        GrantAgentLoadout(a);
+        st.CurrentWeaponId = a.Player.ActiveWeaponId;
+        st.SwitchWeaponId = a.Player.ActiveWeaponId;
+        st.SwitchingWeaponId = a.Player.ActiveWeaponId;
+
+        FinalizeAgentPlacementAndState(a);
+    }
+
+    private void FinalizeAgentPlacementAndState(Agent a)
+    {
+        bool placed = PlaceAtSpawn(a.Player, a.Spawn, a.Target);
+        int maxRetries = IsObjectiveStage(_cfg.Stage) ? 16 : 4;
+        if (!placed && _currentMap is not null && _mapSource is not null)
+        {
+            // Astra #8: redraw route/spawn if the selected spawn starts inside solid geometry or lacks solid floor.
+            for (int retry = 0; retry < maxRetries && !placed; retry++)
+            {
+                AssignAgentRouteAndEpisodeParams(a, useSharedEpisodeRoute: false);
+                placed = PlaceAtSpawn(a.Player, a.Spawn, a.Target);
+            }
+        }
+        if (!placed)
+        {
+            // Finding #4: NEVER replace an objective target on Stages 9-12 with an unrelated _course anchor!
+            if (IsObjectiveStage(_cfg.Stage))
+                throw new InvalidOperationException(
+                    $"Failed to place agent on a valid standable floor for stage {_cfg.Stage} on map '{_world.MapName}'");
+
+            // Non-objective stages: validate and ground-settle at episode course spawn; link only if fallback settles cleanly.
+            a.Spawn = _course.Spawn;
+            a.Target = _course.Target;
+            a.Distance = _distance;
+            if (!PlaceAtSpawn(a.Player, a.Spawn, a.Target))
+            {
+                a.Player.Origin = a.Spawn;
+                a.Player.OldOrigin = a.Spawn;
+                _world.ServerServices.ServerEntities.LinkPlayer(a.Player);
+            }
+        }
+
+        ArmStage10CtfReturnCarryIfRequested(a);
+
+        a.Brain.Aim.ViewAngles = a.Player.ViewAngles;
+        a.Brain.ResetForNewEpisode(_world.Time);
+        a.Loco.Reset(a.Player, _world.Time);
+        a.Loco.SnapGoal(a.Target);
+
+        a.EpisodeStartTime = _world.Time;
+        a.RouteStartTime = _world.Time;
+        a.DetourActive = false;
+        a.DetourPoint = Vector3.Zero;
+        a.StagnantDetour.Reset(a.Player.Origin, Potential(a, a.Player.Origin), a.Player.LastTeleportTime, a.Player.JumpPadCount);
+        RefreshCorridor(a);
+        a.PrevPotential = a.LastDistanceHere >= NavDistanceField.Unreachable
+            ? (a.Player.Origin - a.Target).Length() * 1.5f
+            : a.LastDistanceHere;
+        a.StartPotential = a.PrevPotential;
+        a.PrevHealth = Vitality(a.Player);
+        a.RecentAnchor = a.Player.Origin;
+        a.RecentAnchorStep = 0;
+        a.PrevOrigin = a.Player.Origin;
+        a.PrevOnGround = a.Player.OnGround;
+        a.PrevViewYaw = a.Player.ViewAngles.Y;
+        a.PrevViewPitch = a.Player.ViewAngles.X;
+        a.GuardInterventionsAtStart = a.Brain.SettleGuardInterventions;
+        a.GuardEngagedThinksAtStart = a.Brain.SettleGuardEngagedThinks;
+        if (_cfg.Stage == CourseGenerator.Stage.ArrivalHold)
+            InitializeS12InwardHighWater(a);
+    }
+
+    /// <summary>
+    /// Place <paramref name="p"/> directly at its validated <paramref name="spawn"/>, clear motion, orient
+    /// cleanly toward <paramref name="target"/>, and ground-settle onto the floor below. Returns false if
+    /// both ground-settle traces start inside solid geometry.
+    /// </summary>
+    private bool PlaceAtSpawn(Player p, Vector3 spawn, Vector3 target)
+    {
+        p.Origin = spawn;
+        p.OldOrigin = spawn;
+        p.Velocity = Vector3.Zero;
+        p.AVelocity = Vector3.Zero;
+        p.Flags &= ~EntFlags.OnGround;
+        p.GroundEntity = null;
+        p.GroundNormal = Vector3.Zero;
+        p.JumpPadCount = 0;
+        p.AntilagNeedsClear = true;
+
+        // Ground-settle with the real player hull against world/brush-model geometry (NoMonsters, matching
+        // SpawnSystem.CanPlaceSpawn so stacked spawns on generated stages settle onto the floor rather than
+        // colliding with peer players). Require a real standable floor (never silently accept void/floating spawns).
+        Vector3 mins = p.Mins != Vector3.Zero ? p.Mins : SpawnSystem.PlayerMins;
+        Vector3 maxs = p.Maxs != Vector3.Zero ? p.Maxs : SpawnSystem.PlayerMaxs;
+        Vector3 start = spawn + new Vector3(0f, 0f, 8f);
+        Vector3 end = spawn - new Vector3(0f, 0f, 128f);
+        TraceResult tr = Api.Trace.Trace(start, mins, maxs, end, MoveFilter.NoMonsters, p);
+        if (tr.StartSolid)
+            tr = Api.Trace.Trace(spawn, mins, maxs, end, MoveFilter.NoMonsters, p);
+        if (tr.StartSolid || tr.AllSolid || tr.Fraction >= 1f || tr.PlaneNormal.Z <= 0.7f)
+            return false;
+
+        TraceResult settleCheck = Api.Trace.Trace(tr.EndPos, mins, maxs, tr.EndPos, MoveFilter.NoMonsters, p);
+        if (settleCheck.StartSolid || settleCheck.AllSolid)
+            return false;
+
+        p.Origin = tr.EndPos;
+        p.OldOrigin = tr.EndPos;
+        p.Flags |= EntFlags.OnGround;
+        p.GroundEntity = tr.Ent;
+        p.GroundNormal = tr.PlaneNormal;
+
+        Vector3 toGoal = target - p.Origin;
+        toGoal.Z = 0f;
+        float yaw = toGoal.LengthSquared() > 1f ? QMath.VecToAngles(QMath.Normalize(toGoal)).Y : 0f;
+        p.Angles = new Vector3(0f, yaw, 0f);
+        p.ViewAngles = p.Angles;
+        _world.ServerServices.ServerEntities.LinkPlayer(p);
+        return true;
     }
 
     private void GrantMovementWeapons(Player p)
     {
-        foreach (string name in NeuralObservation.MovementWeapons)
+        for (int i = 0; i < NeuralObservation.MovementWeapons.Length; i++)
         {
-            if (Weapons.ByName(name) is not { } w) continue;
+            if (NeuralObservation.MovementWeaponAt(i) is not { } w) continue;
             p.OwnedWeaponSet.Add(w);
             if (w.AmmoType != ResourceType.None)
                 p.SetResource(w.AmmoType, 200f);
         }
-        if (Weapons.ByName("blaster") is { } b)
+        if (NeuralObservation.MovementWeaponAt(0) is { } b)
             Inventory.SwitchWeapon(p, b);
     }
 
-    /// <summary>
-    /// Recompute one agent's corridor look-ahead. Called once per env step, before anything reads the
-    /// intent, because the walk is the most expensive thing in BuildIntent and the answer does not change
-    /// within a step.
-    /// </summary>
     private void RefreshCorridor(Agent a)
     {
-        a.CorridorNear = a.Distance.PointAlongRoute(a.Player.Origin, 320f);
-        a.CorridorFar = a.Distance.PointAlongRoute(a.CorridorNear, 320f);
+        a.Distance.SampleCompositeCorridorAndRibbon(
+            a.Player.Origin, a.NextDistance, 320f, NeuralObservation.RouteSpacing,
+            a.RibbonPoints, a.RibbonHazards,
+            out a.CorridorNear, out a.CorridorFar, out a.LastDistanceHere,
+            isAirborne: !a.Player.OnGround);
+        a.HasPrecomputedRibbon = true;
+
+        // Inside the unobstructed local brake region, aim CorridorA/CorridorB directly at exact GoalPos
+        // so quantized navfield span centers do not pull a braking/settling bot off-center.
+        bool inLocalStopZone = a.StopAtGoal && BotBrain.IsInsideLocalStopZone(a.Player.Origin, a.Target, _field);
+        if (inLocalStopZone)
+        {
+            a.CorridorNear = a.Target;
+            a.CorridorFar = a.Target;
+        }
+
+        // Wave 9 + Wave 10 F2 shared hull-safe stagnant escape & blocked-edge backtrack detour on
+        // S6/S9/S10/S11 AND S12 Approach (outside local brake zone) / Release — NEVER during S12 Brake/Dwell!
+        // Nudges the transient corridor/intent WITHOUT rebasing a.Target, a.Distance, a.PrevPotential, or a.BestPotential.
+        bool allowStagnantDetour = (!a.StopAtGoal
+                && _cfg.Stage is CourseGenerator.Stage.RealMaps
+                    or CourseGenerator.Stage.CombatTraversal
+                    or CourseGenerator.Stage.RealCtf
+                    or CourseGenerator.Stage.WaypointCircuits)
+            || (_cfg.Stage == CourseGenerator.Stage.ArrivalHold
+                && (a.Phase == HoldPhase.Release
+                    || (a.Phase == HoldPhase.Approach && !inLocalStopZone)));
+        if (allowStagnantDetour
+            && a.StagnantDetour.Update(a.Player, _field, a.Distance, a.Target, enabled: true, out Vector3 detourPt, _features))
+        {
+            a.DetourActive = true;
+            a.DetourPoint = detourPt;
+            NeuralStagnantDetour.ApplyToCorridorAndRibbon(
+                detourPt, a.Target, _field, a.Distance,
+                a.RibbonPoints, a.RibbonHazards,
+                out a.CorridorNear, out a.CorridorFar);
+        }
+        else
+        {
+            a.DetourActive = false;
+            if (!allowStagnantDetour)
+                a.StagnantDetour.ClearActive();
+        }
     }
 
     private MoveIntent BuildIntent(Agent a)
     {
+        float now = _world.Time;
         bool permit = a.WeaponPermit && (a.PermitFlipStep < 0 || a.Step < a.PermitFlipStep);
+        // Align TrainingEnv observation WeaponPermit with BotBrainNeural.cs:516-520 when synthetic aim
+        // activates expert aim ownership (Stages 3, 4, 6), preventing obs vs execution disagreement.
+        if (a.AimConstraint && BotBrain.ExpertAimOwnershipEnabled)
+            permit = false;
+        BotBrain.ReadWeaponSlotTiming(a.Player, now, out bool fireReady, out bool switchPending);
 
-        // Corridor look-ahead, walked down the distance field once per step by RefreshCorridor.
-        //
-        // Both of these used to be set to the target, which made six of the 206 observation floats constant
-        // for the whole of training. At runtime they carry the next two waypoint-route nodes
-        // (BotBrainNeural reads Nav.RouteNode), so the policy was learning to ignore an input that then
-        // started carrying information. Walking the field produces the same quantity from the same
-        // geometry, and unlike the waypoint graph it exists on generated courses too.
-        Vector3 near = a.CorridorNear;
-        Vector3 far = a.CorridorFar;
+        Vector3 dangerDir = Vector3.Zero;
+        float dangerUrgency = 0f;
+        float dangerTti = 0f;
+        if (a.DangerStartStep >= 0 && a.Step >= a.DangerStartStep && a.Step < a.DangerStartStep + a.DangerDuration)
+        {
+            float fracLeft = 1f - (a.Step - a.DangerStartStep) / (float)Math.Max(1, a.DangerDuration);
+            dangerDir = a.DangerDir;
+            dangerUrgency = a.DangerUrgency;
+            dangerTti = MathF.Max(0f, fracLeft * 1.5f);
+        }
+
+        // Wave 9 real-map projected landing hazard & hostile team-relative turret perception on S6/real maps.
+        a.InHostileTurretLos = false;
+        if (_currentMap is not null)
+        {
+            a.InHostileTurretLos = BotBrain.SampleLiveDanger(a.Player, _field, _features,
+                a.CorridorNear - a.Player.Origin, now,
+                out Vector3 liveDir, out float liveUrg, out float liveTti);
+            if (liveUrg > dangerUrgency)
+            {
+                dangerDir = liveDir;
+                dangerUrgency = liveUrg;
+                dangerTti = liveTti;
+            }
+        }
 
         return new MoveIntent
         {
-            GoalPos = a.Target,
+            GoalPos = a.DetourActive ? a.DetourPoint : a.Target,
             Route = a.Distance,
-            CorridorA = near,
-            CorridorB = far,
-            Urgency = 1f,
+            CorridorA = a.CorridorNear,
+            CorridorB = a.CorridorFar,
+            Urgency = a.Urgency,
             WeaponMovementAllowed = permit,
             AimRequired = a.AimConstraint,
             RequiredAimAngles = a.AimTarget,
             AimWeight = a.AimConstraint ? a.AimWeight : 0f,
             HullMins = a.Player.Mins,
             HullMaxs = a.Player.Maxs,
+            EffectiveJumpHeld = a.Brain.IsJumpHeld(now),
+            WeaponFireReady = fireReady,
+            WeaponSwitchPending = switchPending,
+            RouteAgeSeconds = MathF.Max(0f, now - a.RouteStartTime),
+            DangerDir = dangerDir,
+            DangerUrgency = dangerUrgency,
+            DangerTimeToImpact = dangerTti,
+            GoalVelocity = a.GoalVelocity,
+            StopAtGoal = _cfg.Stage == CourseGenerator.Stage.ArrivalHold && a.StopAtGoal,
+            ArrivalMode = _cfg.Stage == CourseGenerator.Stage.ArrivalHold ? a.ArrivalMode : ArrivalSemantic.PassThrough,
+            NextRoute = a.NextDistance,
+            WeaponCommitActive = a.Brain.IsWeaponCommitActive(now),
+            PrecomputedRibbonPoints = a.HasPrecomputedRibbon ? a.RibbonPoints : null,
+            PrecomputedRibbonHazards = a.HasPrecomputedRibbon ? a.RibbonHazards : null,
+            PrecomputedDistanceHere = a.LastDistanceHere,
+            HasPrecomputedDistanceHere = a.HasPrecomputedRibbon,
         };
     }
 
-    /// <summary>
-    /// Build this agent's observation without advancing the world, by running the locomotor with its
-    /// current pending action. Used to produce the opening observation of an episode.
-    /// </summary>
-    private void RunLocomotor(Agent a)
+    private void RunLocomotor(Agent a, bool advanceSlew = false)
     {
-        if (_evalPolicy is null)
-        {
-            a.Loco.BuildObservationOnly(a.Player, BuildIntent(a), _field, _features,
-                a.Player.ViewAngles, _world.Time, _cfg.TraceFan);
-            return;
-        }
-        a.Loco.Think(a.Player, BuildIntent(a), _field, _features,
-            a.Player.ViewAngles, _world.Time, 1f / 18f, 400f, _cfg.TraceFan);
+        // Astra #7: ALWAYS build the opening observation without running Think() during reset/settle
+        // (both training and eval), so eval never discards a phantom action into prev_action before tick 0.
+        MoveIntent intent = IsObjectiveStage(_cfg.Stage)
+            ? BuildWave7ObservationIntent(a)
+            : BuildIntent(a);
+        float slewDt = advanceSlew ? TickSeconds * _cfg.TicksPerStep : 0f;
+        a.Loco.BuildObservationOnly(a.Player, intent, _field, _features,
+            a.Player.ViewAngles, _world.Time, _cfg.TraceFan, slewDt);
     }
 
     // =============================================================================================
@@ -778,26 +1431,74 @@ public sealed class TrainingEnv
     // =============================================================================================
 
     /// <summary>
-    /// Apply one action per agent, advance the world by <see cref="Config.TicksPerStep"/> ticks, and report
-    /// the observation, reward and termination for each.
+    /// Apply one action per agent, advance the world by <see cref="Config.TicksPerStep"/> ticks at the
+    /// world's actual <see cref="TickSeconds"/>, and report observation, reward, done, and truncated flags.
     /// </summary>
-    /// <param name="actions"><see cref="ActionEncoding.Size"/> floats per agent, in agent order.</param>
     public void Step(ReadOnlySpan<float> actions, Span<float> observations, Span<float> rewards,
         Span<byte> dones, Span<byte> truncated)
     {
+        _worldStep++;
+
         for (int i = 0; i < _agents.Count; i++)
         {
             Agent a = _agents[i];
             if (a.Done) continue;
-            RefreshCorridor(a);
+            a.ThinksBeforeStep = a.Loco.ThinkCount;
+            a.PrevOrigin = a.Player.Origin;
+            a.PrevOnGround = a.Player.OnGround;
+            a.TickOrigins[0] = a.Player.Origin;
+            a.TickOriginCount = 1;
+            a.HadMeasuredDwellTickThisStep = false;
+            a.DwellReachedTargetInStep = false;
+            a.DwellHPrev = a.DwellH;
             if (_evalPolicy is not null) continue;
             a.Loco.PendingExternalAction = ActionEncoding.Decode(actions.Slice(i * ActionEncoding.Size, ActionEncoding.Size));
         }
 
-        // The whole server tick: bot thinks (which run the locomotor and consume the pending action),
-        // physics, weapons, triggers, damage, thinks.
+        // Step using the world's actual sys_ticrate (A2), guaranteeing exact 1 tick per Frame() call.
+        // Record per-physics-tick player origins (Stage 11 sweeps) and per-tick Stage 12 strict continuous calm.
+        float tickSec = TickSeconds;
+        bool trackS12Dwell = _cfg.Stage == CourseGenerator.Stage.ArrivalHold;
+        Span<bool> s12WasInGrace = trackS12Dwell ? stackalloc bool[_agents.Count] : default;
+        Span<bool> s12PrevGround = trackS12Dwell ? stackalloc bool[_agents.Count] : default;
+
         for (int t = 0; t < _cfg.TicksPerStep; t++)
-            _world.Frame(SimulationLoop.TicRate);
+        {
+            if (trackS12Dwell)
+            {
+                for (int i = 0; i < _agents.Count; i++)
+                {
+                    Agent a = _agents[i];
+                    if (a.Done || a.Phase != HoldPhase.Dwell) continue;
+                    s12WasInGrace[i] = a.DwellGraceRemaining > 0f;
+                    s12PrevGround[i] = a.Player.OnGround;
+                }
+            }
+
+            _world.Frame(tickSec);
+
+            for (int i = 0; i < _agents.Count; i++)
+            {
+                Agent a = _agents[i];
+                if (a.Done) continue;
+                if (a.TickOriginCount < a.TickOrigins.Length)
+                    a.TickOrigins[a.TickOriginCount++] = a.Player.Origin;
+                if (trackS12Dwell && a.Phase == HoldPhase.Dwell)
+                    UpdateStage12DwellTick(a, tickSec, s12WasInGrace[i], s12PrevGround[i]);
+            }
+        }
+
+        // Refresh moving platform bounds/phases once per step before reading observations (A6).
+        _service.RefreshFeatures(_world.Time);
+        _totalSimSeconds += tickSec * _cfg.TicksPerStep;
+
+        bool checkStrictCadence = _evalPolicy is null && !_hasCustomTicksPerThink;
+        bool atWorldBoundary = _autoReset && _worldStep >= _cfg.MaxSteps;
+
+        // Astra #1/#6: in O5 auto-reset mode, perform terminal respawns for ALL agents first (pass 1) before
+        // building post-step/post-reset observations (pass 2), so no agent's trace fan sees a peer before respawn.
+        Span<bool> emitObs = stackalloc bool[_agents.Count];
+        Span<bool> freshlyReset = stackalloc bool[_agents.Count];
 
         for (int i = 0; i < _agents.Count; i++)
         {
@@ -808,33 +1509,132 @@ public sealed class TrainingEnv
                 dones[i] = 1;
                 truncated[i] = 0;
                 observations.Slice(i * ObservationSize, ObservationSize).Clear();
+                emitObs[i] = false;
                 continue;
+            }
+
+            // A2: Verify every submitted external action was consumed exactly once by the neural locomotor
+            // on living bots. Bots that died mid-step (hazard/telefrag) take BotBrain's dead-bot early return
+            // before their think fires and are handled cleanly as terminal in Reward().
+            if (checkStrictCadence && !a.Player.IsDead && a.Player.Health > 0f && !a.Player.IsObserver)
+            {
+                long consumed = a.Loco.ThinkCount - a.ThinksBeforeStep;
+                if (consumed == 1)
+                {
+                    CadenceConsumptions++;
+                }
+                else
+                {
+                    CadenceMismatches++;
+                    throw new InvalidOperationException(
+                        $"neural cadence mismatch on agent {i} at step {_worldStep}: " +
+                        $"expected 1 Think consumption across {_cfg.TicksPerStep} ticks, observed {consumed}");
+                }
             }
 
             a.Step++;
             rewards[i] = Reward(a, out bool terminal, out bool cut);
+
+            if (_autoReset)
+            {
+                if (atWorldBoundary)
+                {
+                    if (!terminal)
+                    {
+                        cut = true;
+                        a.Outcome = 4;
+                        if (_cfg.StuckReport) ReportStuck(a);
+                    }
+                    dones[i] = (byte)(terminal ? 1 : 0);
+                    truncated[i] = (byte)(cut ? 1 : 0);
+                    a.Done = true;
+                    if (a.Player.IsDead || a.Player.Health <= 0f)
+                        a.Brain.ResetForNewEpisode(_world.Time, clearSuspension: false);
+                    a.Brain.NeuralSuspended = true;
+                    RecordCompletedAgent(a);
+                    LogReachIfNeeded(a);
+                    RefreshCorridor(a);
+                    emitObs[i] = true;
+                }
+                else if (terminal)
+                {
+                    // O5: Immediate in-place auto-reset on terminal (arrived/died/fell). Because done=1
+                    // masks PPO's bootstrap to 0, returning the fresh reset observation in observations[i]
+                    // preserves exact PPO math with zero protocol changes and zero done-agent padding waste.
+                    dones[i] = 1;
+                    truncated[i] = 0;
+                    RecordCompletedAgent(a);
+                    LogReachIfNeeded(a);
+                    ConfigureAgentForFreshEpisode(a, useSharedEpisodeRoute: _currentMap is null, respawnPlayer: true);
+                    freshlyReset[i] = true;
+                    emitObs[i] = true;
+                }
+                else
+                {
+                    dones[i] = 0;
+                    truncated[i] = 0;
+                    RefreshCorridor(a);
+                    emitObs[i] = true;
+                }
+                continue;
+            }
+
+            // Legacy / eval mode (auto-reset off): exact full-episode semantics per agent.
             dones[i] = (byte)(terminal ? 1 : 0);
             truncated[i] = (byte)(cut ? 1 : 0);
             if (terminal || cut)
             {
                 a.Done = true;
-                // Every outcome, not just timeouts: the question is what fraction of agents that looked
-                // permanently stranded went on to ARRIVE, and those never reach the timeout path.
-                if (_cfg.StuckReport && (a.UnreachLongest > 0 || a.UnreachRecovered > 0))
-                    Log?.Invoke($"[reach] longest={a.UnreachLongest} recovered={a.UnreachRecovered} "
-                              + $"outcome={a.Outcome} arrived={(a.Outcome == 1 ? 1 : 0)} "
-                              + $"colSpans={a.UnreachColSpans} colAny={(a.UnreachColAny ? 1 : 0)} "
-                              + $"nbrAny={(a.UnreachNbrAny ? 1 : 0)}");
+                a.Brain.NeuralSuspended = true;
+                RecordCompletedAgent(a);
+                LogReachIfNeeded(a);
             }
 
-            // Build the observation HERE, after the step's physics, so what the trainer sees is the state
-            // its next action will act on. Reading whatever the last think happened to build put a
-            // one-think lag between the two and cost 4x the arrival rate.
+            RefreshCorridor(a);
+            emitObs[i] = true;
+        }
+
+        // Pass 2: for Wave 7 objective stages, run dummy reveal/refresh + freeze ONE authoritative
+        // scenario decision BEFORE writing the observation so obs offset 41 (AimRequired) and offset 26
+        // (WeaponPermit) match the control mode executed on the next step with 0 nonterminal mismatches.
+        if (IsObjectiveStage(_cfg.Stage))
+        {
+            bool anyLive = false;
+            for (int i = 0; i < _agents.Count; i++)
+            {
+                if (!emitObs[i] || _agents[i].Done) continue;
+                anyLive = true;
+                break;
+            }
+            if (anyLive)
+            {
+                PreStepWave7();
+                for (int i = 0; i < _agents.Count; i++)
+                {
+                    if (!emitObs[i] || _agents[i].Done) continue;
+                    PrepareWave7Decision(_agents[i]);
+                }
+            }
+        }
+
+        // Build and emit observations once every resetting agent is at its final spawn and frozen intent is ready.
+        for (int i = 0; i < _agents.Count; i++)
+        {
+            if (!emitObs[i]) continue;
+            Agent a = _agents[i];
             if (_evalPolicy is null)
-                a.Loco.BuildObservationOnly(a.Player, BuildIntent(a), _field, _features,
-                    a.Player.ViewAngles, _world.Time, _cfg.TraceFan);
+                RunLocomotor(a, advanceSlew: !freshlyReset[i]);
             a.Loco.LastObservation.CopyTo(observations.Slice(i * ObservationSize, ObservationSize));
         }
+    }
+
+    private void LogReachIfNeeded(Agent a)
+    {
+        if (_cfg.StuckReport && (a.UnreachLongest > 0 || a.UnreachRecovered > 0))
+            Log?.Invoke($"[reach] longest={a.UnreachLongest} recovered={a.UnreachRecovered} "
+                      + $"outcome={a.Outcome} arrived={(a.Outcome == 1 ? 1 : 0)} "
+                      + $"colSpans={a.UnreachColSpans} colAny={(a.UnreachColAny ? 1 : 0)} "
+                      + $"nbrAny={(a.UnreachNbrAny ? 1 : 0)}");
     }
 
     /// <summary>True when every agent has finished, so the trainer should call <see cref="Reset"/>.</summary>
@@ -844,10 +1644,6 @@ public sealed class TrainingEnv
         return true;
     }
 
-    /// <summary>
-    /// Diagnostic snapshot of agent 0: where it is, how fast, how far from its target, and whether the
-    /// locomotor the env holds is still the one the brain is using. For the env host's bench only.
-    /// </summary>
     public string DebugAgent0()
     {
         if (_agents.Count == 0) return "no agents";
@@ -863,34 +1659,53 @@ public sealed class TrainingEnv
                $"move {a.Brain.LastInput.MoveValues.X:F0},{a.Brain.LastInput.MoveValues.Y:F0}";
     }
 
-    /// <summary>Per-episode summary the trainer logs.</summary>
-    public (int Arrived, float MeanArrivalTime, float MeanRemaining) EpisodeSummary()
+    /// <summary>
+    /// Full episode summary for the current world cycle, reporting both exact arrivals and exact completed
+    /// agent-episodes (which exceeds <see cref="AgentCount"/> when per-agent auto-reset is enabled).
+    /// </summary>
+    public (int Arrived, int Completed, float MeanArrivalTime, float MeanRemaining) DetailedEpisodeSummary()
     {
+        if (_cycleCompleted > 0)
+        {
+            return (_cycleArrived,
+                _cycleCompleted,
+                _cycleArrived > 0 ? _cycleArrivalTimeSum / _cycleArrived : 0f,
+                _cycleRemainingSum / _cycleCompleted);
+        }
+
         int arrived = 0;
         float timeSum = 0f, remainSum = 0f;
         for (int i = 0; i < _agents.Count; i++)
         {
             Agent a = _agents[i];
             if (a.Arrived) { arrived++; timeSum += a.ArrivalTime; }
-            float d = Potential(a, a.Player.Origin);
-            remainSum += MathF.Min(d, 8000f);
+            remainSum += MathF.Min(Potential(a, a.Player.Origin), 8000f);
         }
         return (arrived,
+            _agents.Count,
             arrived > 0 ? timeSum / arrived : 0f,
             _agents.Count > 0 ? remainSum / _agents.Count : 0f);
     }
 
     /// <summary>
-    /// How the current episode ended for each agent, indexed by outcome: arrived, died, fell, timed out.
-    ///
-    /// <para>The reward's dense terms are net negative -- measured mean per-step reward is about -0.007 for
-    /// every arm including the scripted one -- so surviving to the 900-step cap accrues roughly -6.3, while
-    /// dying at step 100 costs about -0.7 of dense terms plus the -5 death penalty. If that arithmetic
-    /// holds, ending the episode early is competitive with finishing it, and a policy that optimises the
-    /// objective will find that out. This counts whether it has.</para>
+    /// Wire-compatible 3-tuple episode summary for <c>StepResult</c> (where the trainer computes
+    /// <c>arrived / agents_per_host</c>). Normalized to <see cref="AgentCount"/> when auto-reset produced
+    /// multiple completions per slot so the reported arrival rate never exceeds 100%.
     /// </summary>
+    public (int Arrived, float MeanArrivalTime, float MeanRemaining) EpisodeSummary()
+    {
+        (int arrived, int completed, float meanTime, float meanRemaining) = DetailedEpisodeSummary();
+        int scaledArrived = completed > _agents.Count && _agents.Count > 0
+            ? (int)MathF.Round(arrived * (_agents.Count / (float)completed))
+            : arrived;
+        return (scaledArrived, meanTime, meanRemaining);
+    }
+
     public (int Arrived, int Died, int Fell, int TimedOut) OutcomeCounts()
     {
+        if (_cycleCompleted > 0)
+            return (_cycleArrived, _cycleDied, _cycleFell, _cycleTimedOut);
+
         int arrived = 0, died = 0, fell = 0, timedOut = 0;
         for (int i = 0; i < _agents.Count; i++)
         {
@@ -905,18 +1720,13 @@ public sealed class TrainingEnv
         return (arrived, died, fell, timedOut);
     }
 
-    /// <summary>Upper edge, in qu, of each route-length bucket reported by <see cref="ArrivalByRouteLength"/>.</summary>
     public static readonly float[] RouteBuckets = { 1000f, 1500f, 2500f, 4000f, float.PositiveInfinity };
 
-    /// <summary>
-    /// Arrivals and attempts per starting-route-length bucket, for the current episode.
-    ///
-    /// <para>A single arrival rate cannot distinguish a policy that never learned to navigate from one that
-    /// navigates well over 900 qu and is being handed 4000 qu courses. Bucketing separates them: skill that
-    /// exists shows up as a rate that falls with distance, and skill that does not shows up as a flat line.</para>
-    /// </summary>
     public (int[] Arrived, int[] Attempts) ArrivalByRouteLength()
     {
+        if (_cycleCompleted > 0)
+            return ((int[])_cycleBucketArrived.Clone(), (int[])_cycleBucketAttempts.Clone());
+
         int[] arrived = new int[RouteBuckets.Length];
         int[] attempts = new int[RouteBuckets.Length];
         for (int i = 0; i < _agents.Count; i++)
@@ -934,102 +1744,22 @@ public sealed class TrainingEnv
     // reward
     // =============================================================================================
 
-    /// <summary>Arrival radius. Generous, so the policy is not scored on final centimetres.</summary>
     public const float ArriveRadius = 96f;
-
-    /// <summary>
-    /// Cost of dying, or of falling out of the world.
-    ///
-    /// <para>This has to beat the whole remaining cost of staying alive, or ending the episode early is
-    /// simply the cheaper option and a policy maximising return will take it. It did not, and the policy
-    /// did. The dense terms -- aim error, turn, and progress once the bot is stuck -- run about -0.007 per
-    /// step for every arm including the scripted one, so surviving to the 900-step cap accrues roughly
-    /// -6.3, while dying at step 100 cost about -0.7 of dense terms plus the old -5 penalty: -5.7, and
-    /// therefore strictly better than living.</para>
-    ///
-    /// <para>Measured on stage 6 at -5, against the scripted "run at the target" baseline:</para>
-    /// <code>
-    ///              arrived   died    timed out   return
-    ///   scripted    20.6%     6.8%     72.4%     -6.594
-    ///   policy       8.6%    65.1%     26.2%     -6.672
-    /// </code>
-    /// <para>Ten times the death rate for less than half the arrivals, and the objective scored the two
-    /// within 0.08 of each other. That is not a policy that failed to learn; it is a policy that learned
-    /// exactly what it was asked. It also explains why entropy, the action frame, gamma, the learning rate,
-    /// the view-delta sigma and the padding mask all moved their own diagnostics and never moved arrivals:
-    /// each one only helped the search find this optimum faster.</para>
-    ///
-    /// <para>-20 puts death clearly below the worst survival outcome while staying within the arrival
-    /// bonus's own 10-30 range, so the gradient toward arriving is not swamped by the one away from
-    /// dying.</para>
-    /// </summary>
     public const float DeathPenalty = 20f;
-
-    /// <summary>
-    /// Reward per Quake unit of geodesic distance closed. At a 400 qu/s run and 4 ticks per step that is
-    /// about 0.22 per step, an order above the 0.02 time cost, so progress dominates and standing still
-    /// loses.
-    /// </summary>
     public const float ProgressScale = 0.01f;
-
-    /// <summary>Paid for arriving at all, regardless of how long it took.</summary>
     public const float ArriveBase = 10f;
-
-    /// <summary>
-    /// Paid for arriving FAST, scaled by the fraction of the step budget still unspent.
-    ///
-    /// <para>Speed is the goal, so this is the term that has to dominate, and it is the only safe place to
-    /// put that pressure. Arriving at step 100 of 900 pays this almost in full; arriving at step 800 pays
-    /// about a ninth of it. Raising it cannot make any failure more attractive, because it is only ever paid
-    /// on success.</para>
-    ///
-    /// <para>The tempting alternative -- a bigger per-step time penalty -- is the one to avoid. The time
-    /// cost is already -0.02 x 900 = -18 over a full episode against a death penalty of -20, so doubling it
-    /// would make surviving to the cap cost -36 and dying cost -20, and dying would be the cheaper option
-    /// again. That is exactly the bug that had the policy killing itself in 65% of stage-6 episodes.</para>
-    ///
-    /// <para>At 60, arriving at step 100 is worth about 63 against 17 for arriving at step 800, and the time
-    /// term adds another 14 to the gap: roughly 60 for speed against 17 for merely finishing.</para>
-    /// </summary>
     public const float ArriveSpeedBonus = 60f;
 
     private static float Vitality(Player p) => p.Health + p.GetResource(ResourceType.Armor);
 
-    /// <summary>Lookaheads along the route, in qu, used by <see cref="ReportStuck"/>.</summary>
-    /// <remarks>
-    /// Chosen against the movement envelope rather than round numbers: a standing jump clears about 105 qu
-    /// of ledge and a running one about 320 qu of gap, so 64 is "inside one step", 160 is "past anything
-    /// walkable", and 320 is "at the limit of a running jump". An obstacle that shows up at 64 is something
-    /// the bot is standing against; one that only shows at 320 is something it would have to commit to.
-    /// </remarks>
     private static readonly float[] StuckLookaheads = { 64f, 160f, 320f };
-
-    /// <summary>How often <see cref="Agent.RecentAnchor"/> is refreshed, in policy steps (90 = 5 s at 18 Hz).</summary>
     private const int StuckAnchorPeriod = 90;
 
-    /// <summary>
-    /// Characterise where a timed-out agent actually stopped, so a plateau can be attributed to a named
-    /// obstacle rather than to "the policy is bad".
-    ///
-    /// <para>One line per timeout. <c>left</c> against <c>best</c> separates "never got near the target"
-    /// from "got near and then wedged", and <c>stalled</c> -- steps since the closest approach -- says how
-    /// long it stayed wedged. <c>reach</c> is the one that matters most: 0 means the goal is no longer
-    /// reachable from where it stands, so it has fallen somewhere it cannot climb out of and the episode
-    /// was unwinnable from that moment, which is a course-generation problem and not a policy one.</para>
-    ///
-    /// <para>The trailing <c>+N=dz/clearance/content</c> triples are the floor profile along the descending
-    /// route. A large positive dz is a ledge, NOFLOOR is a gap, and a Lethal/Harmful/Water content bit is a
-    /// hazard the route runs straight through.</para>
-    /// </summary>
-    /// <summary>
-    /// Sample the neighbourhood at the instant an unreachable spell begins. See <see cref="Agent.UnreachColSpans"/>.
-    /// </summary>
     private void ProbeUnreachable(Agent a, Vector3 at)
     {
         if (!_field.TryCell(at, out int cx, out int cy)) return;
         a.UnreachColSpans = _field.Column(cx, cy).Length;
 
-        // Any span in this column, at any height, that can route to the goal.
         foreach (FloorSpan s in _field.Column(cx, cy))
         {
             if (a.Distance.DistanceAt(new Vector3(at.X, at.Y, s.FloorZ + NavDistanceField.OriginAboveFloor))
@@ -1040,7 +1770,6 @@ public sealed class TrainingEnv
             }
         }
 
-        // Any of the eight neighbouring columns, one cell out.
         for (int dy = -1; dy <= 1 && !a.UnreachNbrAny; dy++)
         {
             for (int dx = -1; dx <= 1; dx++)
@@ -1077,18 +1806,10 @@ public sealed class TrainingEnv
             Vector3 ahead = a.Distance.PointAlongRoute(at, look);
             line += $" +{F(look)}=";
             if (!_field.TrySampleBelow(ahead, out FloorSpan span)) { line += "NOFLOOR"; continue; }
-            // Commas would break whitespace-delimited aggregation, so flag sets join on '|'.
             string content = ((NavContent)span.Content).ToString().Replace(", ", "|");
             line += $"{F(span.FloorZ - ownFloor)}/{span.Clearance}/{content}";
         }
 
-        // Does the observation's trace fan see what the bot is actually stuck on?
-        //
-        // The fan sweeps a box shrunk to 0.6x the hull, deliberately, so it clears doorways the real hull
-        // squeezes through. The cost of that is the opposite error: a gap the shrunken box passes and the
-        // real hull jams on reads as open ground. Lateral wedging -- an agent pinned with nothing on its
-        // route line, moving 0 qu -- is exactly what that would look like from the outside, so this reports
-        // both traces along the route direction and lets the aggregate say whether the fan was blind.
         Vector3 fwd = a.Distance.PointAlongRoute(at, 64f) - at;
         fwd.Z = 0f;
         if (fwd.LengthSquared() > 1f)
@@ -1109,24 +1830,17 @@ public sealed class TrainingEnv
 
     private float Reward(Agent a, out bool terminal, out bool truncatedOut)
     {
+        RecordStepSmoothness(a);
+
+        if (IsObjectiveStage(_cfg.Stage))
+            return EvaluateWave7Reward(a, out terminal, out truncatedOut);
+
         terminal = false;
         truncatedOut = false;
         Player p = a.Player;
         float r = 0f;
 
         // --- progress along the geodesic ---
-        // The plain difference d - d', NOT the discounted potential form gamma*phi(s') - phi(s).
-        //
-        // The discounted form is what the shaping theorem is stated in, and it is what this originally used.
-        // It is also, with phi = -d, worth d*(1-gamma) per step to an agent that does not move: at gamma 0.99
-        // and 1000 qu from the target that is +0.1 per step for standing still, five times the time penalty.
-        // Measured with random actions it gave a mean reward of +0.057/step, so the best thing a policy could
-        // learn was to stay far away and do nothing. The telescoping sum still respects the theorem; the
-        // finite horizon and the time cost are what turn the drift into a local optimum.
-        //
-        // The difference form is zero for a stationary agent, positive only for real progress, and its total
-        // over an episode is exactly the distance closed. Standard practice, and the one that survives
-        // contact with a time penalty.
         float potential = Potential(a, p.Origin);
         r += (a.PrevPotential - potential) * ProgressScale;
         a.PrevPotential = potential;
@@ -1137,70 +1851,79 @@ public sealed class TrainingEnv
             a.RecentAnchorStep = a.Step;
         }
 
-        // Route stability. Sampled only while on the ground: an airborne bot is off-graph, so PointAlongRoute
-        // returns its input and the "direction" is meaningless rather than reversed.
-        if (_cfg.StuckReport && p.OnGround)
+        // O6: Gate diagnostic route-stability & pocket-tolerant reachability probes behind StuckReport.
+        if (_cfg.StuckReport)
         {
-            Vector3 dir = a.Distance.PointAlongRoute(p.Origin, 96f) - p.Origin;
-            dir.Z = 0f;
-            if (dir.LengthSquared() > 1f)
+            if (p.OnGround)
             {
-                dir = Vector3.Normalize(dir);
-                if (a.PrevRouteDir != Vector3.Zero)
+                Vector3 dir = a.Distance.PointAlongRoute(p.Origin, 96f) - p.Origin;
+                dir.Z = 0f;
+                if (dir.LengthSquared() > 1f)
                 {
-                    a.RouteSamples++;
-                    // A reversal, not a turn: real corners are gradual over 18 Hz steps, so only a direction
-                    // that swings past 90 degrees in one step counts.
-                    if (Vector3.Dot(dir, a.PrevRouteDir) < 0f) a.RouteFlips++;
+                    dir = Vector3.Normalize(dir);
+                    if (a.PrevRouteDir != Vector3.Zero)
+                    {
+                        a.RouteSamples++;
+                        if (Vector3.Dot(dir, a.PrevRouteDir) < 0f) a.RouteFlips++;
+                    }
+                    a.PrevRouteDir = dir;
                 }
-                a.PrevRouteDir = dir;
+            }
+
+            if (a.Distance.IsReachable(p.Origin))
+            {
+                if (a.UnreachStreak > a.UnreachRecovered) a.UnreachRecovered = a.UnreachStreak;
+                a.UnreachStreak = 0;
+            }
+            else if (p.OnGround)
+            {
+                a.UnreachStreak++;
+                if (a.UnreachStreak > a.UnreachLongest) a.UnreachLongest = a.UnreachStreak;
+                if (a.UnreachStreak == 1 && a.UnreachColSpans < 0) ProbeUnreachable(a, p.Origin);
             }
         }
 
-        // Reachability streak, for the S1 question. Only counted on the ground, because an airborne bot has
-        // no graph distance and would otherwise register a false spell every jump.
-        // IsReachable, not a raw DistanceAt: the question is "is this position hopeless", which is exactly
-        // what the pocket-tolerant query answers and what an S1 termination would have to trust.
-        if (a.Distance.IsReachable(p.Origin))
-        {
-            // Recovered: whatever spell just ended was survivable, so ending an episode on it would have
-            // been wrong.
-            if (a.UnreachStreak > a.UnreachRecovered) a.UnreachRecovered = a.UnreachStreak;
-            a.UnreachStreak = 0;
-        }
-        else if (p.OnGround)
-        {
-            a.UnreachStreak++;
-            if (a.UnreachStreak > a.UnreachLongest) a.UnreachLongest = a.UnreachStreak;
-            if (a.UnreachStreak == 1 && a.UnreachColSpans < 0) ProbeUnreachable(a, p.Origin);
-        }
-
         // --- time ---
-        // Small, constant, and the only reason bunnyhopping is worth the trouble.
         r -= 0.02f;
 
         // --- damage taken ---
-        // Non-zero, or the policy rocket-jumps everywhere at 15 health and dies to the first stray shot in a
-        // real match. Small, or it never learns to weapon-jump at all.
         float vit = Vitality(p);
         if (vit < a.PrevHealth) r -= (a.PrevHealth - vit) * 0.004f;
         a.PrevHealth = vit;
 
+        // --- bounded hostile turret LOS exposure shaping (Wave 9) ---
+        if (a.InHostileTurretLos)
+            r -= 0.015f;
+
         // --- aim constraint ---
-        if (a.AimConstraint)
+        if (a.AimConstraint && !BotBrain.ExpertAimOwnershipEnabled)
         {
             Vector3 d = WrapPitchYaw(a.AimTarget - p.ViewAngles);
             float err = MathF.Sqrt(d.X * d.X + d.Y * d.Y);
             r -= a.AimWeight * MathF.Min(err / 90f, 2f) * 0.03f;
         }
 
-        // --- jerk ---
-        // The term that actually produces smooth motion; slewing the goal input alone yields a policy that
-        // snaps the moment the smoothed signal arrives.
+        // --- smoothness / true jerk (A7) ---
+        // Smaller raw turn cost + genuine view-acceleration jerk + wishmove direction reversal penalty.
         NeuralAction last = a.Loco.LastAction;
         float turn = MathF.Abs(last.YawDelta) / NeuralAction.MaxYawRate
                      + MathF.Abs(last.PitchDelta) / NeuralAction.MaxPitchRate;
-        r -= turn * 0.004f;
+        r -= turn * 0.0015f;
+        if (a.HasPrevAction)
+        {
+            float yawJerk = MathF.Abs(last.YawDelta - a.PrevYawDelta) / NeuralAction.MaxYawRate;
+            float pitchJerk = MathF.Abs(last.PitchDelta - a.PrevPitchDelta) / NeuralAction.MaxPitchRate;
+            r -= (yawJerk + pitchJerk) * 0.003f;
+
+            float moveDot = last.MoveForward * a.PrevMoveForward + last.MoveRight * a.PrevMoveRight;
+            if (moveDot < -0.5f)
+                r -= 0.004f;
+        }
+        a.PrevYawDelta = last.YawDelta;
+        a.PrevPitchDelta = last.PitchDelta;
+        a.PrevMoveForward = last.MoveForward;
+        a.PrevMoveRight = last.MoveRight;
+        a.HasPrevAction = true;
 
         // --- terminal states ---
         if (p.IsDead || p.Health <= 0f)
@@ -1211,13 +1934,11 @@ public sealed class TrainingEnv
             return r;
         }
 
-        if ((p.Origin - a.Target).Length() <= ArriveRadius)
+        if ((p.Origin - a.Target).LengthSquared() <= ArriveRadius * ArriveRadius)
         {
             a.Arrived = true;
             a.Outcome = 1;
-            a.ArrivalTime = _world.Time;
-            // Scaled by the step budget left, so a faster route pays strictly more. A flat bonus makes
-            // "arrive eventually" as good as "arrive fast" once the time cost is amortised.
+            a.ArrivalTime = MathF.Max(0f, _world.Time - a.EpisodeStartTime);
             float budgetLeft = 1f - a.Step / (float)_cfg.MaxSteps;
             r += ArriveBase + ArriveSpeedBonus * MathF.Max(0f, budgetLeft);
             terminal = true;
@@ -1243,12 +1964,9 @@ public sealed class TrainingEnv
         return r;
     }
 
-    /// <summary>Geodesic distance from <paramref name="at"/> to THIS AGENT'S target.</summary>
     private static float Potential(Agent a, Vector3 at)
     {
         float d = a.Distance.DistanceAt(at);
-        // Off-graph (mid-air over a pit, mid jump-pad arc) has no graph distance. Fall back to a padded
-        // straight line so the shaping term stays finite and airborne states are not all identical.
         return d >= NavDistanceField.Unreachable ? (at - a.Target).Length() * 1.5f : d;
     }
 
@@ -1265,12 +1983,6 @@ public sealed class TrainingEnv
 /// <summary>
 /// Wire encoding for one action as the trainer sends it: six discrete choices as indices, then the two
 /// continuous view deltas in [-1,1].
-///
-/// <para>Deliberately distinct from <see cref="ActionSpace"/>, which decodes network LOGITS at runtime.
-/// During training the Python side samples from the distribution and sends the chosen indices; at runtime
-/// the C# side takes the argmax itself. Keeping the two paths separate stops a sampling change on one side
-/// silently reinterpreting the other, and the shared <see cref="MoveTable"/> is the one thing that must
-/// match (guarded by <c>NeuralBotTests.MoveTablesAgree</c>).</para>
 /// </summary>
 public static class ActionEncoding
 {

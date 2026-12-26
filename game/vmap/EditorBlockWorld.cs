@@ -31,6 +31,9 @@ public sealed partial class EditorBlockWorld : Node3D
     /// <summary>Number of non-empty chunk <see cref="MeshInstance3D"/> nodes currently attached.</summary>
     public int ChunkNodeCount => _chunks.Count;
 
+    /// <summary>True when at least one dynamic block chunk mesh exists on Layer 1.</summary>
+    public bool HasChunks => _chunks.Count > 0;
+
     /// <summary>How many chunk meshes were rebuilt or removed by the most recent sync call (diagnostics).</summary>
     public int LastRebuiltChunkCount { get; private set; }
 
@@ -230,6 +233,6 @@ public sealed partial class EditorBlockWorld : Node3D
         arrays[(int)Mesh.ArrayType.TexUV] = uvs;
         arrays[(int)Mesh.ArrayType.Index] = surface.Indices.ToArray();
 
-        mesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays);
+        mesh.AddSurfaceKept(Mesh.PrimitiveType.Triangles, arrays);
     }
 }

@@ -45,6 +45,12 @@ public static class Localization
     }
 
     /// <summary>
+    /// <see cref="Tr"/> for a text of Xonotic's in which the game talks about itself: the lookup uses Xonotic's
+    /// wording, so its translations still apply, and the name shown is this game's.
+    /// </summary>
+    public static string TrOurs(string source) => Tr(source).Replace("Xonotic", "Vortex Arena");
+
+    /// <summary>
     /// Strip a <c>PREFIX^</c> disambiguation context off a string WITHOUT translating — the C# stand-in for
     /// <c>CTX(s)</c>. Use when the literal carries a context prefix that should not be displayed but no PO lookup
     /// is wanted (e.g. a string already passed through <see cref="Tr"/> elsewhere).

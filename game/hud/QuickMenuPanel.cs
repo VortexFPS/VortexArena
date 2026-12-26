@@ -86,6 +86,7 @@ public partial class QuickMenuPanel : HudPanel
 
     // ---- interaction state ----
     private int _hover = -1;                            // hovered row (0-based into _page; -1 = none)
+    private bool _keyed;                                // the arrows chose the row: it stands until the mouse moves over the list
     private bool _leftPressed, _rightPressed;
     private double _activatedTime;                      // QC QuickMenu_Page_ActivatedEntry_Time (flash window)
     private int _activatedRow = -1;                     // 0-based row that flashed
@@ -239,6 +240,7 @@ public partial class QuickMenuPanel : HudPanel
         _pageIndex = 0;
         _isLastPage = true;
         _hover = -1;
+        _keyed = false;
         _leftPressed = _rightPressed = false;
         _activatedRow = -1;
         _activatedTime = 0;
@@ -652,6 +654,8 @@ public partial class QuickMenuPanel : HudPanel
 
         if (@event is InputEventMouseMotion mm)
         {
+            if (_keyed && mm.Relative.LengthSquared() < 4f) return;
+            _keyed = false;
             int idx = RowAt(mm.Position);
             if (idx != _hover) { _hover = idx; ResetTimeout(); QueueRedraw(); }
             return;
@@ -669,6 +673,7 @@ public partial class QuickMenuPanel : HudPanel
             // which then opened the game menu over the just-closed quickmenu (#82). Shell closes it on the release
             // edge instead (NetGame.HandleHudEscape), whether or not this panel still has focus.
             if (k.Keycode == Key.Escape) return;
+            if (k.Device == VortexArena.Game.Console.PadInput.TypedDevice && HandlePadKey(k.Keycode)) { AcceptEvent(); return; }
             int digit = DigitOf(k.Keycode);
             if (digit >= 0)
             {
@@ -676,6 +681,27 @@ public partial class QuickMenuPanel : HudPanel
                 Activate(digit == 0 ? -1 : digit - 1, k.CtrlPressed);
                 AcceptEvent();
             }
+        }
+    }
+
+    /// <summary>The gamepad's arrows and Enter (a port addition). A keyboard's own arrows stay with the match, as in QC.</summary>
+    private bool HandlePadKey(Key key)
+    {
+        int rows = _page.Count + (_isLastPage ? 0 : 1), at = _hover == ContinueRowIndex ? _page.Count : _hover;
+        switch (key)
+        {
+            case Key.Up or Key.Down when rows > 0:
+                at = at < 0 ? key == Key.Down ? 0 : rows - 1 : (at + (key == Key.Down ? 1 : rows - 1)) % rows;
+                _hover = at == _page.Count ? ContinueRowIndex : at;
+                _keyed = true;
+                ResetTimeout();
+                QueueRedraw();
+                return true;
+            case Key.Enter:
+                if (at >= 0) Activate(at == _page.Count ? -1 : at, invertClose: false);
+                return true;
+            default:
+                return key is Key.Left or Key.Right;
         }
     }
 
@@ -712,6 +738,7 @@ public partial class QuickMenuPanel : HudPanel
     /// purely mouse-driven open still highlights without needing a motion event.</summary>
     private void UpdateHover()
     {
+        if (_keyed) return;
         int idx = RowAt(GetLocalMousePosition());
         if (idx != _hover) { _hover = idx; QueueRedraw(); }
     }

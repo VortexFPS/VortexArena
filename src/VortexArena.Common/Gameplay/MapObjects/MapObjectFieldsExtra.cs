@@ -118,6 +118,11 @@ namespace VortexArena.Common.Framework
         /// <summary>Port: sim time target_music_use last fired (-1 = never). The client player evaluates the
         /// lifetime window against this (QC stamps <c>e.lifetime = time + tim</c> client-side on receive).</summary>
         public float MusicActivationTime = -1f;
+
+        // ---- target_weather ----
+        public string WeatherText = "";  // key "atmo_weather": a preset with changes, a cycle, or "map"
+        public float WeatherFade = VortexArena.Common.Gameplay.TargetWeather.DefaultFade; // key "fade_time": seconds a change takes
+        public bool WeatherOn;           // a toggling one that is in effect
     }
 }
 
@@ -213,6 +218,13 @@ namespace VortexArena.Common.Gameplay
             if (TryF(fields, "lifetime", out float lt)) e.MusicLifetime = lt;
             if (TryF(fields, "fade_time", out float ft)) e.MusicFadeIn = ft;
             if (TryF(fields, "fade_rate", out float fr)) e.MusicFadeOut = fr;
+
+            // --- target_weather keys ---
+            if (e.ClassName == "target_weather")
+            {
+                if (fields.TryGetValue(VortexArena.Common.Atmosphere.AtmoKeys.Weather, out string? weather)) e.WeatherText = weather;
+                if (TryF(fields, "fade_time", out float change)) e.WeatherFade = System.MathF.Max(change, 0f);
+            }
 
             // --- target_changelevel keys (QC .chmap / .gametype, changelevel.qc:3) ---
             //     `chmap` = the map to switch to ("" = end the match); `gametype` = the next map's gametype.

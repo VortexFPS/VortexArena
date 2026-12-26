@@ -91,7 +91,9 @@ public partial class ModConsentPrompt : PanelContainer
         // [T75] Presentation only, and the prompt says where: never the player's own view while playing.
         if (manifest.HasCapability(ModCapabilities.Camera)) body.Append(", move your camera while you spectate or watch a replay");
         if (manifest.HasCapability(ModCapabilities.ReplayControl)) body.Append(", seek and pause demos you play on your own");
-        body.Append(" and read the game state your HUD shows. It cannot read or write files, open network connections or run programs.\n");
+        body.Append(" and read the game state your HUD shows. It can read files only from its own packs. It cannot access personal files, open sockets or run programs.\n");
+        body.Append("\nWhile you play it can take over your mouse and keyboard. It can then read key presses and text you type. ");
+        body.Append("It never sees what you type in chat, the console or a game menu. Escape, the console key, function keys and Alt or system key combinations stay yours.\n\n");
 
         body.Append(request.DownloadBytes > 0
             ? $"Download: {request.DownloadBytes / (1024.0 * 1024.0):0.0} MB in {request.DownloadFiles} file(s).\n"

@@ -15,9 +15,14 @@ public static class CaptureGate
     /// <summary>True once the active scene reports it is fully on screen and safe to capture.</summary>
     public static bool Ready { get; private set; }
 
+    // The capture hook also waits for opted-in editor lighting and decor jobs.
+    internal static bool AtlasPending { get; set; }
+    internal static bool DecorPending { get; set; }
+    internal static bool LightingPending => AtlasPending || DecorPending;
+
     /// <summary>Signal that the scene is ready to capture (idempotent).</summary>
     public static void MarkReady() => Ready = true;
 
     /// <summary>Clear the latch (e.g. on a changelevel, before the next map's spawn).</summary>
-    public static void Reset() => Ready = false;
+    public static void Reset() => Ready = AtlasPending = DecorPending = false;
 }

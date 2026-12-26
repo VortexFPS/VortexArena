@@ -1,0 +1,1261 @@
+diff --git a/core/extension/godot_instance.cpp b/core/extension/godot_instance.cpp
+index 7825006a..1c6633f2 100644
+--- a/core/extension/godot_instance.cpp
++++ b/core/extension/godot_instance.cpp
+@@ -37,6 +37,11 @@
+ #include "main/main.h"
+ #include "servers/display/display_server.h"
+ 
++static bool default_iteration() {
++	DisplayServer::get_singleton()->process_events();
++	return Main::iteration();
++}
++
+ void GodotInstance::_bind_methods() {
+ 	ClassDB::bind_method(D_METHOD("start"), &GodotInstance::start);
+ 	ClassDB::bind_method(D_METHOD("is_started"), &GodotInstance::is_started);
+@@ -47,7 +52,7 @@ void GodotInstance::_bind_methods() {
+ 	ClassDB::bind_method(D_METHOD("resume"), &GodotInstance::resume);
+ }
+ 
+-GodotInstance::GodotInstance() {
++GodotInstance::GodotInstance() : iteration_func(&default_iteration) {
+ }
+ 
+ GodotInstance::~GodotInstance() {
+@@ -79,8 +84,15 @@ bool GodotInstance::is_started() {
+ }
+ 
+ bool GodotInstance::iteration() {
+-	DisplayServer::get_singleton()->process_events();
+-	return Main::iteration();
++	return iteration_func();
++}
++
++void GodotInstance::set_iteration(IterationFunction p_iteration_func) {
++	if (p_iteration_func) {
++		iteration_func = p_iteration_func;
++	} else {
++		iteration_func = &default_iteration;
++	}
+ }
+ 
+ void GodotInstance::stop() {
+diff --git a/core/extension/godot_instance.h b/core/extension/godot_instance.h
+index 5014f68a..16a96527 100644
+--- a/core/extension/godot_instance.h
++++ b/core/extension/godot_instance.h
+@@ -36,6 +36,9 @@
+ class GodotInstance : public Object {
+ 	GDCLASS(GodotInstance, Object);
+ 
++	typedef bool (*IterationFunction)();
++
++	IterationFunction iteration_func;
+ 	bool started = false;
+ 
+ protected:
+@@ -50,6 +53,7 @@ public:
+ 	bool start();
+ 	bool is_started();
+ 	bool iteration();
++	void set_iteration(IterationFunction p_iteration_func);
+ 	void stop();
+ 
+ 	void focus_out();
+diff --git a/core/extension/libgodot.cpp b/core/extension/libgodot.cpp
+new file mode 100644
+index 00000000..74e3ebe0
+--- /dev/null
++++ b/core/extension/libgodot.cpp
+@@ -0,0 +1,37 @@
++/**************************************************************************/
++/*  libgodot.cpp                                                          */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#include "libgodot.h"
++
++#include "modules/modules_enabled.gen.h" // IWYU pragma: keep. For mono.
++
++#ifndef MODULE_MONO_ENABLED
++void libgodot_mono_set_plugins_initialize([[maybe_unused]] void *p_plugins_initialize) {}
++#endif
+diff --git a/core/extension/libgodot.h b/core/extension/libgodot.h
+index 17d0753f..4f275b52 100644
+--- a/core/extension/libgodot.h
++++ b/core/extension/libgodot.h
+@@ -70,6 +70,17 @@ LIBGODOT_API GDExtensionObjectPtr libgodot_create_godot_instance(int p_argc, cha
+  */
+ LIBGODOT_API void libgodot_destroy_godot_instance(GDExtensionObjectPtr p_godot_instance);
+ 
++/**
++ * @name libgodot_mono_set_plugins_initialize
++ * @since 4.x
++ *
++ * Sets plugins initialize function that is used to initialize the module mono.
++ * Does nothing when used outside of mono build.
++ *
++ * @param p_plugins_initialize The plugins initialize function.
++ */
++LIBGODOT_API void libgodot_mono_set_plugins_initialize(void *p_plugins_initialize);
++
+ #ifdef __cplusplus
+ }
+ #endif // __cplusplus
+diff --git a/doc/classes/ProjectSettings.xml b/doc/classes/ProjectSettings.xml
+index 14e3133a..01a71a66 100644
+--- a/doc/classes/ProjectSettings.xml
++++ b/doc/classes/ProjectSettings.xml
+@@ -1118,6 +1118,9 @@
+ 		<member name="dotnet/project/assembly_reload_attempts" type="int" setter="" getter="" default="3">
+ 			Number of times to attempt assembly reloading after rebuilding .NET assemblies. Effectively also the timeout in seconds to wait for unloading of script assemblies to finish.
+ 		</member>
++		<member name="dotnet/project/ignore_not_supported_export_error" type="bool" setter="" getter="" default="false">
++			Ignores the non supported error when exporting from the non supported platform, e.g. [EditorExportPlatformWeb], [EditorExportPlatformExtension].
++		</member>
+ 		<member name="dotnet/project/solution_directory" type="String" setter="" getter="" default="&quot;&quot;">
+ 			Directory that contains the [code].sln[/code] file. By default, the [code].sln[/code] files is in the root of the project directory, next to the [code]project.godot[/code] and [code].csproj[/code] files.
+ 			Changing this value allows setting up a multi-project scenario where there are multiple [code].csproj[/code]. Keep in mind that the Godot project is considered one of the C# projects in the workspace and it's root directory should contain the [code]project.godot[/code] and [code].csproj[/code] next to each other.
+diff --git a/main/main.cpp b/main/main.cpp
+index 2fc62fdc..c3196c20 100644
+--- a/main/main.cpp
++++ b/main/main.cpp
+@@ -4206,10 +4206,11 @@ int Main::start() {
+ #ifndef MODULE_MONO_ENABLED
+ 		// Hack to define .NET-specific project settings even on non-.NET builds,
+ 		// so that we don't lose their descriptions and default values in DocTools.
+-		// Default values should be synced with mono_gd/gd_mono.cpp.
++		// Default values should be synced with csharp_script.cpp.
+ 		GLOBAL_DEF("dotnet/project/assembly_name", "");
+ 		GLOBAL_DEF("dotnet/project/solution_directory", "");
+ 		GLOBAL_DEF(PropertyInfo(Variant::INT, "dotnet/project/assembly_reload_attempts", PROPERTY_HINT_RANGE, "1,16,1,or_greater"), 3);
++		GLOBAL_DEF(PropertyInfo(Variant::BOOL, "dotnet/project/ignore_not_supported_export_error"), false);
+ #endif
+ 
+ 		Error err;
+diff --git a/modules/mono/config.py b/modules/mono/config.py
+index 24d028a9..f56d8604 100644
+--- a/modules/mono/config.py
++++ b/modules/mono/config.py
+@@ -6,13 +6,16 @@ def can_build(env, platform):
+ 
+ 
+ def configure(env):
++    import sys
++
+     # Check if the platform has marked mono as supported.
+     supported = env.get("supported", [])
+     if "mono" not in supported:
+-        import sys
+-
+         print("The 'mono' module does not currently support building for this platform. Aborting.")
+         sys.exit(255)
++    if env["platform"] == "web" and env["library_type"] != "static_library":
++        print("The 'mono' module only supports \"library_type=static_library\" on web. Aborting.")
++        sys.exit(255)
+ 
+     env.add_module_version_string("mono")
+ 
+diff --git a/modules/mono/csharp_script.cpp b/modules/mono/csharp_script.cpp
+index 6fc8a5ed..c810dd94 100644
+--- a/modules/mono/csharp_script.cpp
++++ b/modules/mono/csharp_script.cpp
+@@ -119,6 +119,7 @@ void CSharpLanguage::init() {
+ #ifdef TOOLS_ENABLED
+ 	GLOBAL_DEF("dotnet/project/solution_directory", "");
+ 	GLOBAL_DEF(PropertyInfo(Variant::INT, "dotnet/project/assembly_reload_attempts", PROPERTY_HINT_RANGE, "1,16,1,or_greater"), 3);
++	GLOBAL_DEF(PropertyInfo(Variant::BOOL, "dotnet/project/ignore_not_supported_export_error"), false);
+ #endif
+ 
+ #ifdef TOOLS_ENABLED
+@@ -2086,8 +2087,11 @@ void GD_CLR_STDCALL CSharpScript::_add_property_info_list_callback(CSharpScript
+ 	for (int i = 0; i < p_count; i++) {
+ 		const GDMonoCache::godotsharp_property_info &prop = props[i];
+ 
+-		StringName name = *reinterpret_cast<const StringName *>(&prop.name);
+-		String hint_string = *reinterpret_cast<const String *>(&prop.hint_string);
++		uint8_t buffer_name[sizeof(StringName)];
++		uint8_t buffer_hint_string[sizeof(String)];
++
++		const StringName &name = *static_cast<StringName *>(memcpy(buffer_name, &prop.name, sizeof(StringName)));
++		const String &hint_string = *static_cast<String *>(memcpy(buffer_hint_string, &prop.hint_string, sizeof(String)));
+ 
+ 		PropertyInfo pinfo(prop.type, name, prop.hint, hint_string, prop.usage);
+ 
+@@ -2112,8 +2116,11 @@ void GD_CLR_STDCALL CSharpScript::_add_property_default_values_callback(CSharpSc
+ 	for (int i = 0; i < p_count; i++) {
+ 		const GDMonoCache::godotsharp_property_def_val_pair &def_val_pair = def_vals[i];
+ 
+-		StringName name = *reinterpret_cast<const StringName *>(&def_val_pair.name);
+-		Variant value = *reinterpret_cast<const Variant *>(&def_val_pair.value);
++		uint8_t buffer_name[sizeof(StringName)];
++		uint8_t buffer_value[sizeof(Variant)];
++
++		const StringName &name = *static_cast<StringName *>(memcpy(buffer_name, &def_val_pair.name, sizeof(StringName)));
++		const Variant &value = *static_cast<Variant *>(memcpy(buffer_value, &def_val_pair.value, sizeof(Variant)));
+ 
+ 		p_script->exported_members_defval_cache[name] = value;
+ 	}
+diff --git a/modules/mono/editor/GodotTools/GodotTools/Export/ExportPlugin.cs b/modules/mono/editor/GodotTools/GodotTools/Export/ExportPlugin.cs
+index fc38b6ab..eceeb750 100644
+--- a/modules/mono/editor/GodotTools/GodotTools/Export/ExportPlugin.cs
++++ b/modules/mono/editor/GodotTools/GodotTools/Export/ExportPlugin.cs
+@@ -116,6 +116,23 @@ namespace GodotTools.Export
+             Console.Error.WriteLine(exception);
+         }
+ 
++        private void ThrowIfNotIgnored([DoesNotReturnIf(false)] bool ignoreNotSupportedError, EditorExportPlatform platform, Exception exception)
++        {
++            if (ignoreNotSupportedError)
++            {
++                string? exceptionMessage = exception.Message;
++                if (string.IsNullOrEmpty(exceptionMessage))
++                {
++                    exceptionMessage = $"Exception thrown: {exception.GetType().Name}";
++                }
++                platform.AddMessage(EditorExportPlatform.ExportMessageType.Warning, "Export .NET Project", $"Ignored error: {exceptionMessage}");
++            }
++            else
++            {
++                throw exception;
++            }
++        }
++
+         // With this method we can override how a file is exported in the PCK
+         public override void _ExportFile(string path, string type, string[] features)
+         {
+@@ -175,14 +192,19 @@ namespace GodotTools.Export
+                 return;
+ 
+             string osName = GetExportPlatform().GetOsName();
++            bool ignoreNotSupportedError = (bool)GetExportPreset().GetProjectSetting("dotnet/project/ignore_not_supported_export_error");
+ 
+             if (!TryDeterminePlatformFromOSName(osName, out string? platform))
+-                throw new NotSupportedException("Target platform not supported.");
++            {
++                ThrowIfNotIgnored(ignoreNotSupportedError, GetExportPlatform(), new NotSupportedException("Target platform not supported."));
++                return;
++            }
+ 
+             if (!new[] { OS.Platforms.Windows, OS.Platforms.LinuxBSD, OS.Platforms.MacOS, OS.Platforms.Android, OS.Platforms.iOS }
+                     .Contains(platform))
+             {
+-                throw new NotImplementedException("Target platform not yet implemented.");
++                ThrowIfNotIgnored(ignoreNotSupportedError, GetExportPlatform(), new NotImplementedException("Target platform not yet implemented."));
++                return;
+             }
+ 
+             bool useAndroidLinuxBionic = (bool)GetOption("dotnet/android_use_linux_bionic");
+diff --git a/modules/mono/interop_types.h b/modules/mono/interop_types.h
+index 90c024ff..cc053dae 100644
+--- a/modules/mono/interop_types.h
++++ b/modules/mono/interop_types.h
+@@ -36,165 +36,175 @@
+ extern "C" {
+ #endif
+ 
+-// This is taken from the old GDNative, which was removed.
+-
+-#define GODOT_VARIANT_SIZE (sizeof(real_t) * 4 + sizeof(int64_t))
+-
+-typedef struct {
+-	uint8_t _dont_touch_that[GODOT_VARIANT_SIZE];
++// Keep in sync with modules/mono/glue/GodotSharp/GodotSharp/Core/NativeInterop/InteropStructs.cs,
++// and C# math structs.
++
++typedef struct {
++	struct godot_variant_obj_data {
++		uint64_t _dont_touch_that_0;
++		void *_dont_touch_that_1;
++	};
++	struct godot_variant_vector4 {
++		real_t _dont_touch_that_0;
++		real_t _dont_touch_that_1;
++		real_t _dont_touch_that_2;
++		real_t _dont_touch_that_3;
++	};
++	int32_t _dont_touch_that_0;
++	union {
++		void *_dont_touch_that_0;
++		struct godot_variant_obj_data _dont_touch_that_1;
++		struct godot_variant_vector4 _dont_touch_that_2;
++	} _dont_touch_that_1 alignas(8);
+ } godot_variant;
+ 
+-#define GODOT_ARRAY_SIZE sizeof(void *)
+-
+ typedef struct {
+-	uint8_t _dont_touch_that[GODOT_ARRAY_SIZE];
++	union {
++		uint8_t _dont_touch_that_0;
++		void *_dont_touch_that_1;
++	};
+ } godot_array;
+ 
+-#define GODOT_DICTIONARY_SIZE sizeof(void *)
+-
+ typedef struct {
+-	uint8_t _dont_touch_that[GODOT_DICTIONARY_SIZE];
++	union {
++		uint8_t _dont_touch_that_0;
++		void *_dont_touch_that_1;
++	};
+ } godot_dictionary;
+ 
+-#define GODOT_STRING_SIZE sizeof(void *)
+-
+ typedef struct {
+-	uint8_t _dont_touch_that[GODOT_STRING_SIZE];
++	void *_dont_touch_that;
+ } godot_string;
+ 
+-#define GODOT_STRING_NAME_SIZE sizeof(void *)
+-
+ typedef struct {
+-	uint8_t _dont_touch_that[GODOT_STRING_NAME_SIZE];
++	void *_dont_touch_that;
+ } godot_string_name;
+ 
+-#define GODOT_PACKED_ARRAY_SIZE (2 * sizeof(void *))
+-
+ typedef struct {
+-	uint8_t _dont_touch_that[GODOT_PACKED_ARRAY_SIZE];
++	void *_dont_touch_that_0;
++	void *_dont_touch_that_1;
+ } godot_packed_array;
+ 
+-#define GODOT_VECTOR2_SIZE (sizeof(real_t) * 2)
+-
+ typedef struct {
+-	uint8_t _dont_touch_that[GODOT_VECTOR2_SIZE];
++	real_t _dont_touch_that_0;
++	real_t _dont_touch_that_1;
+ } godot_vector2;
+ 
+-#define GODOT_VECTOR2I_SIZE (sizeof(int32_t) * 2)
+-
+ typedef struct {
+-	uint8_t _dont_touch_that[GODOT_VECTOR2I_SIZE];
++	int32_t _dont_touch_that_0;
++	int32_t _dont_touch_that_1;
+ } godot_vector2i;
+ 
+-#define GODOT_RECT2_SIZE (sizeof(real_t) * 4)
+-
+-typedef struct godot_rect2 {
+-	uint8_t _dont_touch_that[GODOT_RECT2_SIZE];
++typedef struct {
++	godot_vector2 _dont_touch_that_0;
++	godot_vector2 _dont_touch_that_1;
+ } godot_rect2;
+ 
+-#define GODOT_RECT2I_SIZE (sizeof(int32_t) * 4)
+-
+-typedef struct godot_rect2i {
+-	uint8_t _dont_touch_that[GODOT_RECT2I_SIZE];
++typedef struct {
++	godot_vector2i _dont_touch_that_0;
++	godot_vector2i _dont_touch_that_1;
+ } godot_rect2i;
+ 
+-#define GODOT_VECTOR3_SIZE (sizeof(real_t) * 3)
+-
+ typedef struct {
+-	uint8_t _dont_touch_that[GODOT_VECTOR3_SIZE];
++	real_t _dont_touch_that_0;
++	real_t _dont_touch_that_1;
++	real_t _dont_touch_that_2;
+ } godot_vector3;
+ 
+-#define GODOT_VECTOR3I_SIZE (sizeof(int32_t) * 3)
+-
+ typedef struct {
+-	uint8_t _dont_touch_that[GODOT_VECTOR3I_SIZE];
++	int32_t _dont_touch_that_0;
++	int32_t _dont_touch_that_1;
++	int32_t _dont_touch_that_2;
+ } godot_vector3i;
+ 
+-#define GODOT_TRANSFORM2D_SIZE (sizeof(real_t) * 6)
+-
+ typedef struct {
+-	uint8_t _dont_touch_that[GODOT_TRANSFORM2D_SIZE];
++	godot_vector2 _dont_touch_that_0;
++	godot_vector2 _dont_touch_that_1;
++	godot_vector2 _dont_touch_that_2;
+ } godot_transform2d;
+ 
+-#define GODOT_VECTOR4_SIZE (sizeof(real_t) * 4)
+-
+ typedef struct {
+-	uint8_t _dont_touch_that[GODOT_VECTOR4_SIZE];
++	real_t _dont_touch_that_0;
++	real_t _dont_touch_that_1;
++	real_t _dont_touch_that_2;
++	real_t _dont_touch_that_3;
+ } godot_vector4;
+ 
+-#define GODOT_VECTOR4I_SIZE (sizeof(int32_t) * 4)
+-
+ typedef struct {
+-	uint8_t _dont_touch_that[GODOT_VECTOR4I_SIZE];
++	int32_t _dont_touch_that_0;
++	int32_t _dont_touch_that_1;
++	int32_t _dont_touch_that_2;
++	int32_t _dont_touch_that_3;
+ } godot_vector4i;
+ 
+-#define GODOT_PLANE_SIZE (sizeof(real_t) * 4)
+-
+ typedef struct {
+-	uint8_t _dont_touch_that[GODOT_PLANE_SIZE];
++	godot_vector3 _dont_touch_that_0;
++	real_t _dont_touch_that_1;
+ } godot_plane;
+ 
+-#define GODOT_QUATERNION_SIZE (sizeof(real_t) * 4)
+-
+ typedef struct {
+-	uint8_t _dont_touch_that[GODOT_QUATERNION_SIZE];
++	real_t _dont_touch_that_0;
++	real_t _dont_touch_that_1;
++	real_t _dont_touch_that_2;
++	real_t _dont_touch_that_3;
+ } godot_quaternion;
+ 
+-#define GODOT_AABB_SIZE (sizeof(real_t) * 6)
+-
+ typedef struct {
+-	uint8_t _dont_touch_that[GODOT_AABB_SIZE];
++	godot_vector3 _dont_touch_that_0;
++	godot_vector3 _dont_touch_that_1;
+ } godot_aabb;
+ 
+-#define GODOT_BASIS_SIZE (sizeof(real_t) * 9)
+-
+ typedef struct {
+-	uint8_t _dont_touch_that[GODOT_BASIS_SIZE];
++	godot_vector3 _dont_touch_that_0;
++	godot_vector3 _dont_touch_that_1;
++	godot_vector3 _dont_touch_that_2;
+ } godot_basis;
+ 
+-#define GODOT_TRANSFORM3D_SIZE (sizeof(real_t) * 12)
+-
+ typedef struct {
+-	uint8_t _dont_touch_that[GODOT_TRANSFORM3D_SIZE];
++	godot_basis _dont_touch_that_0;
++	godot_vector3 _dont_touch_that_1;
+ } godot_transform3d;
+ 
+-#define GODOT_PROJECTION_SIZE (sizeof(real_t) * 4 * 4)
+-
+ typedef struct {
+-	uint8_t _dont_touch_that[GODOT_PROJECTION_SIZE];
++	godot_vector4 _dont_touch_that_0;
++	godot_vector4 _dont_touch_that_1;
++	godot_vector4 _dont_touch_that_2;
++	godot_vector4 _dont_touch_that_3;
+ } godot_projection;
+ 
+ // Colors should always use 32-bit floats, so don't use real_t here.
+-#define GODOT_COLOR_SIZE (sizeof(float) * 4)
+-
+ typedef struct {
+-	uint8_t _dont_touch_that[GODOT_COLOR_SIZE];
++	float _dont_touch_that_0;
++	float _dont_touch_that_1;
++	float _dont_touch_that_2;
++	float _dont_touch_that_3;
+ } godot_color;
+ 
+-#define GODOT_NODE_PATH_SIZE sizeof(void *)
+-
+ typedef struct {
+-	uint8_t _dont_touch_that[GODOT_NODE_PATH_SIZE];
++	void *_dont_touch_that;
+ } godot_node_path;
+ 
+-#define GODOT_RID_SIZE sizeof(uint64_t)
+-
+ typedef struct {
+-	uint8_t _dont_touch_that[GODOT_RID_SIZE];
++	uint64_t _dont_touch_that;
+ } godot_rid;
+ 
+-// Alignment hardcoded in `core/variant/callable.h`.
+-#define GODOT_CALLABLE_SIZE (16)
+-
+ typedef struct {
+-	uint8_t _dont_touch_that[GODOT_CALLABLE_SIZE];
++	union {
++		uint8_t _dont_touch_that_0;
++		godot_string_name _dont_touch_that_1;
++	} _dont_touch_that_0;
++	union {
++		uint64_t _dont_touch_that_0;
++		void *_dont_touch_that_1;
++	} _dont_touch_that_1 alignas(8);
+ } godot_callable;
+ 
+-// Alignment hardcoded in `core/variant/callable.h`.
+-#define GODOT_SIGNAL_SIZE (16)
+-
+ typedef struct {
+-	uint8_t _dont_touch_that[GODOT_SIGNAL_SIZE];
++	union {
++		uint8_t _dont_touch_that_0;
++		godot_string_name _dont_touch_that_1;
++	} _dont_touch_that_0;
++	uint64_t _dont_touch_that_1 alignas(8);
+ } godot_signal;
+ 
+ #ifdef __cplusplus
+diff --git a/modules/mono/mono_gd/gd_mono.cpp b/modules/mono/mono_gd/gd_mono.cpp
+index 8805ab6f..0ab6f927 100644
+--- a/modules/mono/mono_gd/gd_mono.cpp
++++ b/modules/mono/mono_gd/gd_mono.cpp
+@@ -63,6 +63,10 @@
+ #endif
+ #endif
+ 
++#ifdef LIBGODOT_ENABLED
++#include "core/extension/libgodot.h"
++#endif
++
+ GDMono *GDMono::singleton = nullptr;
+ 
+ namespace {
+@@ -87,6 +91,10 @@ mono_assembly_load_from_full_fn mono_assembly_load_from_full = nullptr;
+ #endif
+ #endif
+ 
++#ifdef LIBGODOT_ENABLED
++void *libgodot_plugins_initialize = nullptr;
++#endif
++
+ #ifdef _WIN32
+ static_assert(sizeof(char_t) == sizeof(char16_t));
+ using HostFxrCharString = Char16String;
+@@ -428,6 +436,17 @@ using godot_plugins_initialize_fn = bool (*)(void *, bool, gdmono::PluginCallbac
+ using godot_plugins_initialize_fn = bool (*)(void *, GDMonoCache::ManagedCallbacks *, const void **, int32_t);
+ #endif
+ 
++godot_plugins_initialize_fn try_load_libgodot_runtime(bool &r_runtime_initialized) {
++#if defined(LIBGODOT_ENABLED)
++	if (libgodot_plugins_initialize) {
++		print_verbose("Found plugins_initialize set by LibGodot");
++		r_runtime_initialized = true;
++		return (godot_plugins_initialize_fn)libgodot_plugins_initialize;
++	}
++#endif
++	return nullptr;
++}
++
+ #ifdef TOOLS_ENABLED
+ godot_plugins_initialize_fn initialize_hostfxr_and_godot_plugins(bool &r_runtime_initialized) {
+ 	godot_plugins_initialize_fn godot_plugins_initialize = nullptr;
+@@ -610,6 +629,13 @@ godot_plugins_initialize_fn initialize_coreclr_and_godot_plugins(bool &r_runtime
+ 
+ } // namespace
+ 
++#ifdef LIBGODOT_ENABLED
++// Implement function from "core/extension/libgodot.h"
++void libgodot_mono_set_plugins_initialize(void *p_plugins_initialize) {
++	libgodot_plugins_initialize = p_plugins_initialize;
++}
++#endif
++
+ bool GDMono::should_initialize() {
+ #ifdef TOOLS_ENABLED
+ 	// The editor always needs to initialize the .NET module for now.
+@@ -641,40 +667,42 @@ void GDMono::initialize() {
+ 
+ 	_init_godot_api_hashes();
+ 
+-	godot_plugins_initialize_fn godot_plugins_initialize = nullptr;
++	godot_plugins_initialize_fn godot_plugins_initialize = try_load_libgodot_runtime(runtime_initialized);
+ 
++	if (!godot_plugins_initialize) {
+ #if !defined(APPLE_EMBEDDED_ENABLED)
+-	// Check that the .NET assemblies directory exists before trying to use it.
+-	if (!DirAccess::exists(GodotSharpDirs::get_api_assemblies_dir())) {
+-		OS::get_singleton()->alert(vformat(RTR("Unable to find the .NET assemblies directory.\nMake sure the '%s' directory exists and contains the .NET assemblies."), GodotSharpDirs::get_api_assemblies_dir()), RTR(".NET assemblies not found"));
+-		ERR_FAIL_MSG(".NET: Assemblies not found");
+-	}
++		// Check that the .NET assemblies directory exists before trying to use it.
++		if (!DirAccess::exists(GodotSharpDirs::get_api_assemblies_dir())) {
++			OS::get_singleton()->alert(vformat(RTR("Unable to find the .NET assemblies directory.\nMake sure the '%s' directory exists and contains the .NET assemblies."), GodotSharpDirs::get_api_assemblies_dir()), RTR(".NET assemblies not found"));
++			ERR_FAIL_MSG(".NET: Assemblies not found");
++		}
+ #endif
+ 
+-	if (load_hostfxr(hostfxr_dll_handle)) {
+-		godot_plugins_initialize = initialize_hostfxr_and_godot_plugins(runtime_initialized);
+-		ERR_FAIL_NULL(godot_plugins_initialize);
+-	} else {
+-#if !defined(TOOLS_ENABLED)
+-		if (load_coreclr(coreclr_dll_handle)) {
+-			godot_plugins_initialize = initialize_coreclr_and_godot_plugins(runtime_initialized);
++		if (load_hostfxr(hostfxr_dll_handle)) {
++			godot_plugins_initialize = initialize_hostfxr_and_godot_plugins(runtime_initialized);
++			ERR_FAIL_NULL(godot_plugins_initialize);
+ 		} else {
+-			void *dll_handle = nullptr;
+-			godot_plugins_initialize = try_load_native_aot_library(dll_handle);
+-			if (godot_plugins_initialize != nullptr) {
+-				runtime_initialized = true;
++#if !defined(TOOLS_ENABLED)
++			if (load_coreclr(coreclr_dll_handle)) {
++				godot_plugins_initialize = initialize_coreclr_and_godot_plugins(runtime_initialized);
++			} else {
++				void *dll_handle = nullptr;
++				godot_plugins_initialize = try_load_native_aot_library(dll_handle);
++				if (godot_plugins_initialize != nullptr) {
++					runtime_initialized = true;
++				}
+ 			}
+-		}
+ 
+-		if (godot_plugins_initialize == nullptr) {
+-			ERR_FAIL_MSG(".NET: Failed to load hostfxr");
+-		}
++			if (godot_plugins_initialize == nullptr) {
++				ERR_FAIL_MSG(".NET: Failed to load hostfxr");
++			}
+ #else
+ 
+-		// Show a message box to the user to make the problem explicit (and explain a potential crash).
+-		OS::get_singleton()->alert(TTR("Unable to load .NET runtime, specifically hostfxr.\nAttempting to create/edit a project will lead to a crash.\n\nPlease install the .NET SDK 8.0 or later from https://get.dot.net and restart Godot."), TTR("Failed to load .NET runtime"));
+-		ERR_FAIL_MSG(".NET: Failed to load hostfxr");
++			// Show a message box to the user to make the problem explicit (and explain a potential crash).
++			OS::get_singleton()->alert(TTR("Unable to load .NET runtime, specifically hostfxr.\nAttempting to create/edit a project will lead to a crash.\n\nPlease install the .NET SDK 8.0 or later from https://get.dot.net and restart Godot."), TTR("Failed to load .NET runtime"));
++			ERR_FAIL_MSG(".NET: Failed to load hostfxr");
+ #endif
++		}
+ 	}
+ 
+ 	int32_t interop_funcs_size = 0;
+diff --git a/platform/linuxbsd/SCsub b/platform/linuxbsd/SCsub
+index 87586c5f..41d7307c 100644
+--- a/platform/linuxbsd/SCsub
++++ b/platform/linuxbsd/SCsub
+@@ -1,6 +1,8 @@
+ #!/usr/bin/env python
+ from misc.utility.scons_hints import *
+ 
++from platform_methods import combine_libs_ar, get_libs_as_nodes
++
+ Import("env")
+ 
+ import platform_linuxbsd_builders
+@@ -41,7 +43,10 @@ if env["dbus"]:
+         common_linuxbsd.append("dbus-so_wrap.c")
+ 
+ if env["library_type"] == "static_library":
+-    prog = env.add_library("#bin/godot", common_linuxbsd)
++    linuxbsd_lib = env.add_library("linuxbsd", common_linuxbsd)
++    prog = env.CommandNoCache(
++        "#bin/libgodot" + env["LIBSUFFIX"], [linuxbsd_lib] + get_libs_as_nodes(env), env.Run(combine_libs_ar)
++    )
+ elif env["library_type"] == "shared_library":
+     prog = env.add_shared_library("#bin/godot", common_linuxbsd)
+ else:
+diff --git a/platform/linuxbsd/detect.py b/platform/linuxbsd/detect.py
+index cb86815a..3a3d9307 100644
+--- a/platform/linuxbsd/detect.py
++++ b/platform/linuxbsd/detect.py
+@@ -225,7 +225,11 @@ def configure(env: "SConsEnvironment"):
+             env.Append(CCFLAGS=["-flto"])
+             env.Append(LINKFLAGS=["-flto"])
+ 
+-        if not env["use_llvm"]:
++    if env["lto"] != "none" or env["library_type"] == "static_library":
++        if env["use_llvm"]:
++            env["RANLIB"] = "llvm-ranlib"
++            env["AR"] = "llvm-ar"
++        else:
+             env["RANLIB"] = "gcc-ranlib"
+             env["AR"] = "gcc-ar"
+ 
+diff --git a/platform/linuxbsd/libgodot_linuxbsd.cpp b/platform/linuxbsd/libgodot_linuxbsd.cpp
+index a5434a65..61b58970 100644
+--- a/platform/linuxbsd/libgodot_linuxbsd.cpp
++++ b/platform/linuxbsd/libgodot_linuxbsd.cpp
+@@ -38,6 +38,11 @@ static OS_LinuxBSD *os = nullptr;
+ 
+ static GodotInstance *instance = nullptr;
+ 
++static bool linuxbsd_iteration() {
++	os->process_events();
++	return Main::iteration();
++}
++
+ GDExtensionObjectPtr libgodot_create_godot_instance(int p_argc, char *p_argv[], GDExtensionInitializationFunction p_init_func) {
+ 	ERR_FAIL_COND_V_MSG(instance != nullptr, nullptr, "Only one Godot Instance may be created.");
+ 
+@@ -49,6 +54,7 @@ GDExtensionObjectPtr libgodot_create_godot_instance(int p_argc, char *p_argv[],
+ 	}
+ 
+ 	instance = memnew(GodotInstance);
++	instance->set_iteration(&linuxbsd_iteration);
+ 	if (!instance->initialize(p_init_func)) {
+ 		memdelete(instance);
+ 		// Note: When Godot Engine supports reinitialization, clear the instance pointer here.
+diff --git a/platform/linuxbsd/os_linuxbsd.cpp b/platform/linuxbsd/os_linuxbsd.cpp
+index 43d71295..96c5c8be 100644
+--- a/platform/linuxbsd/os_linuxbsd.cpp
++++ b/platform/linuxbsd/os_linuxbsd.cpp
+@@ -997,12 +997,7 @@ void OS_LinuxBSD::run() {
+ 	while (true) {
+ 		GodotProfileFrameMark;
+ 		GodotProfileZone("OS_LinuxBSD::run");
+-		DisplayServer::get_singleton()->process_events(); // get rid of pending events
+-#ifdef SDL_ENABLED
+-		if (joypad_sdl) {
+-			joypad_sdl->process_events();
+-		}
+-#endif
++		process_events();
+ 		if (Main::iteration()) {
+ 			break;
+ 		}
+@@ -1011,6 +1006,15 @@ void OS_LinuxBSD::run() {
+ 	main_loop->finalize();
+ }
+ 
++void OS_LinuxBSD::process_events() {
++	DisplayServer::get_singleton()->process_events(); // get rid of pending events
++#ifdef SDL_ENABLED
++	if (joypad_sdl) {
++		joypad_sdl->process_events();
++	}
++#endif
++}
++
+ void OS_LinuxBSD::disable_crash_handler() {
+ 	crash_handler.disable();
+ }
+diff --git a/platform/linuxbsd/os_linuxbsd.h b/platform/linuxbsd/os_linuxbsd.h
+index d483e619..85fee775 100644
+--- a/platform/linuxbsd/os_linuxbsd.h
++++ b/platform/linuxbsd/os_linuxbsd.h
+@@ -126,6 +126,7 @@ public:
+ 	virtual bool _check_internal_feature_support(const String &p_feature) override;
+ 
+ 	void run();
++	void process_events();
+ 
+ 	virtual void disable_crash_handler() override;
+ 	virtual bool is_disable_crash_handler() const override;
+diff --git a/platform/web/SCsub b/platform/web/SCsub
+index c5c06809..88cf83b4 100644
+--- a/platform/web/SCsub
++++ b/platform/web/SCsub
+@@ -2,6 +2,7 @@
+ from misc.utility.scons_hints import *
+ 
+ from methods import print_error
++from platform_methods import combine_libs_ar, get_libs_as_nodes
+ 
+ Import("env")
+ 
+@@ -26,10 +27,14 @@ web_files = [
+     "display_server_web.cpp",
+     "http_client_web.cpp",
+     "javascript_bridge_singleton.cpp",
+-    "web_main.cpp",
+     "os_web.cpp",
+ ]
+ 
++if env["library_type"] == "executable":
++    web_files += ["web_main.cpp"]
++else:
++    web_files += ["web_libgodot.cpp"]
++
+ if env["target"] == "editor":
+     env.add_source_files(web_files, "editor/*.cpp")
+ 
+@@ -74,9 +79,32 @@ if len(env["EXPORTED_FUNCTIONS"]):
+ if len(env["EXPORTED_RUNTIME_METHODS"]):
+     sys_env.Append(LINKFLAGS=["-sEXPORTED_RUNTIME_METHODS=" + repr(sorted(list(set(env["EXPORTED_RUNTIME_METHODS"]))))])
+ 
+-build = []
++main_js = None
++main_wasm = None
++side_wasm = None
+ build_targets = ["#bin/godot${PROGSUFFIX}.js", "#bin/godot${PROGSUFFIX}.wasm"]
+-if env["dlink_enabled"]:
++side_target = "#bin/godot.side${PROGSUFFIX}.wasm"
++
++if env["library_type"] == "static_library":
++    # Create dummy js file.
++    main_js = env.NoCache(env.Textfile(build_targets[0], ""))[0]
++    web_lib = sys_env.add_library("web", web_files)
++    prog = sys_env.CommandNoCache(
++        "#bin/libgodot" + sys_env["LIBSUFFIX"], [web_lib] + get_libs_as_nodes(sys_env), sys_env.Run(combine_libs_ar)
++    )
++elif env["library_type"] == "shared_library":
++    # Create dummy js file.
++    main_js = env.NoCache(env.Textfile(build_targets[0], ""))[0]
++    # Export LibGodot related functions from the side library.
++    libgodot_api = [
++        "_libgodot_create_godot_instance",
++        "_libgodot_destroy_godot_instance",
++        "_libgodot_mono_set_plugins_initialize",
++    ]
++    env.Append(LINKFLAGS=["-sEXPORTED_FUNCTIONS=" + repr(sorted(list(set(libgodot_api))))])
++    # The side library, containing all Godot code.
++    side_wasm = env.add_program(side_target, web_files)
++elif env["dlink_enabled"]:
+     # Reset libraries. The main runtime will only link emscripten libraries, not godot ones.
+     sys_env["LIBS"] = []
+     # We use IDBFS. Since Emscripten 1.39.1 it needs to be linked explicitly.
+@@ -92,20 +120,19 @@ if env["dlink_enabled"]:
+     sys_env["LINKFLAGS"].remove("-fvisibility=hidden")
+ 
+     # The main emscripten runtime, with exported standard libraries.
+-    sys = sys_env.add_program(build_targets, ["web_runtime.cpp"])
++    main_js, main_wasm = sys_env.add_program(build_targets, ["web_runtime.cpp"])
+ 
+     # The side library, containing all Godot code.
+-    wasm = env.add_program("#bin/godot.side${PROGSUFFIX}.wasm", web_files)
+-    build = sys + [wasm[0]]
++    side_wasm = env.add_program(side_target, web_files)
+ else:
+     # We use IDBFS. Since Emscripten 1.39.1 it needs to be linked explicitly.
+     sys_env.Append(LIBS=["idbfs.js"])
+-    build = sys_env.add_program(build_targets, web_files + ["web_runtime.cpp"])
++    main_js, main_wasm = sys_env.add_program(build_targets, web_files + ["web_runtime.cpp"])
+ 
+-sys_env.Depends(build[0], sys_env["JS_LIBS"])
+-sys_env.Depends(build[0], sys_env["JS_PRE"])
+-sys_env.Depends(build[0], sys_env["JS_POST"])
+-sys_env.Depends(build[0], sys_env["JS_EXTERNS"])
++sys_env.Depends(main_js, sys_env["JS_LIBS"])
++sys_env.Depends(main_js, sys_env["JS_PRE"])
++sys_env.Depends(main_js, sys_env["JS_POST"])
++sys_env.Depends(main_js, sys_env["JS_EXTERNS"])
+ 
+ engine = [
+     "js/engine/features.js",
+@@ -118,7 +145,7 @@ js_engine = env.CreateEngineFile("#bin/godot${PROGSUFFIX}.engine.js", engine, ex
+ env.Depends(js_engine, externs)
+ 
+ wrap_list = [
+-    build[0],
++    main_js,
+     js_engine,
+ ]
+ js_wrapped = env.NoCache(
+@@ -126,6 +153,6 @@ js_wrapped = env.NoCache(
+ )
+ 
+ # 0 - unwrapped js file (use wrapped one instead)
+-# 1 - wasm file
+-# 2 - wasm side (when dlink is enabled).
+-env.CreateTemplateZip(js_wrapped, build[1], build[2] if len(build) > 2 else None)
++# 1 - wasm file (when libgodot is disabled).
++# 2 - wasm side (when dlink is enabled or shared libgodot is used).
++env.CreateTemplateZip(js_wrapped, main_wasm, side_wasm)
+diff --git a/platform/web/detect.py b/platform/web/detect.py
+index 57b79b2c..847f2069 100644
+--- a/platform/web/detect.py
++++ b/platform/web/detect.py
+@@ -79,6 +79,7 @@ def get_flags():
+     return {
+         "arch": "wasm32",
+         "target": "template_debug",
++        "supported": ["library", "mono"],
+         "builtin_pcre2_with_jit": False,
+         "vulkan": False,
+         # Embree is heavy and requires too much memory (GH-70621).
+@@ -297,11 +298,13 @@ def configure(env: "SConsEnvironment"):
+             env["proxy_to_pthread"] = False
+ 
+         env.Append(CPPDEFINES=["WEB_DLINK_ENABLED"])
++        env.extra_suffix = ".dlink" + env.extra_suffix
++
++    if env["dlink_enabled"] or env["library_type"] == "shared_library":
+         env.Append(CCFLAGS=["-sSIDE_MODULE=2"])
+         env.Append(LINKFLAGS=["-sSIDE_MODULE=2"])
+         env.Append(CCFLAGS=["-fvisibility=hidden"])
+         env.Append(LINKFLAGS=["-fvisibility=hidden"])
+-        env.extra_suffix = ".dlink" + env.extra_suffix
+ 
+     env.Append(LINKFLAGS=["-sWASM_BIGINT"])
+     env.Append(CCFLAGS=[f"-sMEMORY64={0 if env['arch'] == 'wasm32' else 1}"])
+diff --git a/platform/web/emscripten_helpers.py b/platform/web/emscripten_helpers.py
+index 612e3e87..a10bee45 100644
+--- a/platform/web/emscripten_helpers.py
++++ b/platform/web/emscripten_helpers.py
+@@ -35,18 +35,20 @@ def create_template_zip(env, js, wasm, side):
+     zip_dir = env.Dir(env.GetTemplateZipPath())
+     in_files = [
+         js,
+-        wasm,
+         "#platform/web/js/libs/audio.worklet.js",
+         "#platform/web/js/libs/audio.position.worklet.js",
+     ]
+     out_files = [
+         zip_dir.File(binary_name + ".js"),
+-        zip_dir.File(binary_name + ".wasm"),
+         zip_dir.File(binary_name + ".audio.worklet.js"),
+         zip_dir.File(binary_name + ".audio.position.worklet.js"),
+     ]
+-    # Dynamic linking (extensions) specific.
+-    if env["dlink_enabled"]:
++
++    if wasm is not None:
++        in_files.append(wasm)  # Wasm (contains the actual Godot code or pure runtime).
++        out_files.append(zip_dir.File(binary_name + ".wasm"))
++    # Dynamic linking specific.
++    if side is not None:
+         in_files.append(side)  # Side wasm (contains the actual Godot code).
+         out_files.append(zip_dir.File(binary_name + ".side.wasm"))
+ 
+diff --git a/platform/web/export/editor_http_server.cpp b/platform/web/export/editor_http_server.cpp
+index 72b188a5..23bba05d 100644
+--- a/platform/web/export/editor_http_server.cpp
++++ b/platform/web/export/editor_http_server.cpp
+@@ -88,7 +88,7 @@ void EditorHTTPServer::_send_response() {
+ 	const int query_index = req[1].find_char('?');
+ 	const String path = (query_index == -1) ? req[1] : req[1].substr(0, query_index);
+ 
+-	const String req_file = path.get_file();
++	const String req_file = path.trim_prefix("/");
+ 	const String req_ext = path.get_extension();
+ 	const String cache_path = EditorPaths::get_singleton()->get_temp_dir().path_join("web");
+ 	const String filepath = cache_path.path_join(req_file);
+@@ -250,6 +250,16 @@ EditorHTTPServer::EditorHTTPServer() {
+ 	mimes["png"] = "image/png";
+ 	mimes["svg"] = "image/svg";
+ 	mimes["wasm"] = "application/wasm";
++
++	// https://github.com/dotnet/runtime/blob/v11.0.0-rc.1.26425.128/src/mono/wasm/features.md#mime-types
++	mimes["bin"] = "application/octet-stream";
++	mimes["dat"] = "application/octet-stream";
++	mimes["map"] = "application/json";
++	mimes["symbols"] = "text/plain";
++	mimes["pdb"] = "application/octet-stream";
++	mimes["dll"] = "application/octet-stream";
++	mimes["webcil"] = "application/octet-stream";
++
+ 	server.instantiate();
+ 	stop();
+ }
+diff --git a/platform/web/export/export_plugin.cpp b/platform/web/export/export_plugin.cpp
+index aded5956..22a2a474 100644
+--- a/platform/web/export/export_plugin.cpp
++++ b/platform/web/export/export_plugin.cpp
+@@ -64,6 +64,8 @@ Error EditorExportPlatformWeb::_extract_template(const String &p_template, const
+ 		return ERR_FILE_CORRUPT;
+ 	}
+ 
++	Ref<DirAccess> dst_dir_da = DirAccess::open(p_dir);
++
+ 	do {
+ 		//get filename
+ 		unz_file_info info;
+@@ -81,6 +83,14 @@ Error EditorExportPlatformWeb::_extract_template(const String &p_template, const
+ 		if (!pwa && (file == "godot.service.worker.js" || file == "godot.offline.html")) {
+ 			continue;
+ 		}
++
++		// Create missing directories.
++		String file_dir = file.get_base_dir();
++		if (!file_dir.is_empty() && !dst_dir_da->exists(file_dir)) {
++			Error err = dst_dir_da->make_dir_recursive(file_dir);
++			ERR_CONTINUE_MSG(err != OK, vformat("Cannot create directory '%s'.", file_dir));
++		}
++
+ 		Vector<uint8_t> data;
+ 		data.resize(info.uncompressed_size);
+ 
+@@ -423,11 +433,13 @@ Ref<Texture2D> EditorExportPlatformWeb::get_logo() const {
+ 
+ bool EditorExportPlatformWeb::has_valid_export_configuration(const Ref<EditorExportPreset> &p_preset, String &r_error, bool &r_missing_templates, bool p_debug) const {
+ #ifdef MODULE_MONO_ENABLED
+-	// Don't check for additional errors, as this particular error cannot be resolved.
+-	r_error += TTR("Exporting to Web is currently not supported in Godot 4 when using C#/.NET. Use Godot 3 to target Web with C#/Mono instead.") + "\n";
+-	r_error += TTR("If this project does not use C#, use a non-C# editor build to export the project.") + "\n";
+-	return false;
+-#else
++	if (!p_preset->get_project_setting("dotnet/project/ignore_not_supported_export_error").operator bool()) {
++		// Don't check for additional errors, as this particular error cannot be resolved.
++		r_error += TTR("Exporting to Web is currently not supported in Godot 4 when using C#/.NET. Use Godot 3 to target Web with C#/Mono instead.") + "\n";
++		r_error += TTR("If this project does not use C#, use a non-C# editor build to export the project.") + "\n";
++		return false;
++	}
++#endif
+ 
+ 	String err;
+ 	bool valid = false;
+@@ -459,7 +471,6 @@ bool EditorExportPlatformWeb::has_valid_export_configuration(const Ref<EditorExp
+ 	}
+ 
+ 	return valid;
+-#endif // !MODULE_MONO_ENABLED
+ }
+ 
+ bool EditorExportPlatformWeb::has_valid_project_configuration(const Ref<EditorExportPreset> &p_preset, String &r_error) const {
+@@ -863,18 +874,9 @@ Error EditorExportPlatformWeb::_export_project(const Ref<EditorExportPreset> &p_
+ 	Error err = export_project(p_preset, true, basepath + ".html", p_debug_flags);
+ 	if (err != OK) {
+ 		// Export generates several files, clean them up on failure.
+-		DirAccess::remove_file_or_error(basepath + ".html");
+-		DirAccess::remove_file_or_error(basepath + ".offline.html");
+-		DirAccess::remove_file_or_error(basepath + ".js");
+-		DirAccess::remove_file_or_error(basepath + ".audio.worklet.js");
+-		DirAccess::remove_file_or_error(basepath + ".audio.position.worklet.js");
+-		DirAccess::remove_file_or_error(basepath + ".service.worker.js");
+-		DirAccess::remove_file_or_error(basepath + ".pck");
+-		DirAccess::remove_file_or_error(basepath + ".png");
+-		DirAccess::remove_file_or_error(basepath + ".side.wasm");
+-		DirAccess::remove_file_or_error(basepath + ".wasm");
+-		DirAccess::remove_file_or_error(basepath + ".icon.png");
+-		DirAccess::remove_file_or_error(basepath + ".apple-touch-icon.png");
++		Ref<DirAccess> dest_da = DirAccess::open(dest);
++		ERR_FAIL_COND_V(dest_da.is_null(), err);
++		ERR_FAIL_COND_V_MSG(dest_da->erase_contents_recursive() != OK, err, "Failed to delete temporary files.");
+ 	}
+ 	return err;
+ }
+diff --git a/platform/web/web_libgodot.cpp b/platform/web/web_libgodot.cpp
+new file mode 100644
+index 00000000..9f2e8115
+--- /dev/null
++++ b/platform/web/web_libgodot.cpp
+@@ -0,0 +1,137 @@
++/**************************************************************************/
++/*  web_libgodot.cpp                                                      */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#include "display_server_web.h"
++#include "godot_js.h"
++#include "os_web.h"
++
++#include "core/config/engine.h"
++#include "core/extension/godot_instance.h"
++#include "core/extension/libgodot.h"
++#include "core/io/resource_loader.h"
++#include "core/os/os.h"
++#include "core/string/print_string.h"
++#include "core/variant/variant.h"
++#include "main/main.h"
++
++#include <cstdlib>
++
++static OS_Web *os = nullptr;
++#ifndef PROXY_TO_PTHREAD_ENABLED
++static uint64_t target_ticks = 0;
++#endif
++
++static GodotInstance *instance = nullptr;
++
++// Keep in sync with web_main.cpp.
++static bool web_iteration() {
++#ifndef PROXY_TO_PTHREAD_ENABLED
++	uint64_t current_ticks = os->get_ticks_usec();
++#endif
++
++	bool force_draw = DisplayServerWeb::get_singleton()->check_size_force_redraw();
++	if (force_draw) {
++		Main::force_redraw();
++#ifndef PROXY_TO_PTHREAD_ENABLED
++	} else if (current_ticks < target_ticks) {
++		return false; // Skip frame.
++#endif
++	}
++
++#ifndef PROXY_TO_PTHREAD_ENABLED
++	int max_fps = Engine::get_singleton()->get_max_fps();
++	if (max_fps > 0) {
++		if (current_ticks - target_ticks > 1000000) {
++			// When the window loses focus, we stop getting updates and accumulate delay.
++			// For this reason, if the difference is too big, we reset target ticks to the current ticks.
++			target_ticks = current_ticks;
++		}
++		target_ticks += (uint64_t)(1000000 / max_fps);
++	}
++#endif
++
++	return os->main_loop_iterate();
++}
++
++void print_web_header() {
++	// Emscripten.
++	char *emscripten_version_char = godot_js_emscripten_get_version();
++	String emscripten_version = vformat("Emscripten %s", emscripten_version_char);
++	// `free()` is used here because it's not memory that was allocated by Godot.
++	free(emscripten_version_char);
++
++	// Build features.
++	String thread_support = OS::get_singleton()->has_feature("threads")
++			? "multi-threaded"
++			: "single-threaded";
++	String extensions_support = OS::get_singleton()->has_feature("web_extensions")
++			? "GDExtension support"
++			: "no GDExtension support";
++
++	Vector<String> build_configuration = { emscripten_version, thread_support, extensions_support };
++	print_line(vformat("Build configuration: %s.", String(", ").join(build_configuration)));
++}
++
++GDExtensionObjectPtr libgodot_create_godot_instance(int p_argc, char *p_argv[], GDExtensionInitializationFunction p_init_func) {
++	ERR_FAIL_COND_V_MSG(instance != nullptr, nullptr, "Only one Godot Instance may be created.");
++
++	os = new OS_Web();
++
++	Error err = Main::setup(p_argv[0], p_argc - 1, &p_argv[1], false);
++	if (err != OK) {
++		return nullptr;
++	}
++
++	instance = memnew(GodotInstance);
++	instance->set_iteration(&web_iteration);
++	if (!instance->initialize(p_init_func)) {
++		memdelete(instance);
++		// Note: When Godot Engine supports reinitialization, clear the instance pointer here.
++		//instance = nullptr;
++		return nullptr;
++	}
++
++	print_web_header();
++
++	// Ease up compatibility.
++	ResourceLoader::set_abort_on_missing_resources(false);
++
++	return (GDExtensionObjectPtr)instance;
++}
++
++void libgodot_destroy_godot_instance(GDExtensionObjectPtr p_godot_instance) {
++	GodotInstance *godot_instance = (GodotInstance *)p_godot_instance;
++	if (instance == godot_instance) {
++		godot_instance->stop();
++		memdelete(godot_instance);
++		instance = nullptr;
++		Main::cleanup();
++	}
++}
+diff --git a/platform_methods.py b/platform_methods.py
+index 7a702c08..1c6c020e 100644
+--- a/platform_methods.py
++++ b/platform_methods.py
+@@ -161,6 +161,64 @@ def detect_mvk(env, osname):
+     return ""
+ 
+ 
++def get_libs_as_nodes(env):
++    """
++    Returns `$LIBS` as a list of scons Nodes.
++    Tries to transform string entries into File nodes.
++    """
++    from itertools import product
++
++    from SCons.Node import Node
++
++    def get_list(key, default=""):
++        try:
++            list_val = env[key]
++            if not isinstance(list_val, list):
++                list_val = [list_val]
++        except KeyError:
++            list_val = [default]
++        return list_val
++
++    nodes = []
++    for lib in env.Flatten(get_list("LIBS", None)):
++        if isinstance(lib, str) and lib:
++            for prefix, suffix in product(get_list("LIBPREFIXES"), get_list("LIBSUFFIXES")):
++                file = env.FindFile(prefix + lib + suffix, get_list("LIBPATH", "."))
++                if file is not None:
++                    lib = file  # Replace string with a scons File node.
++                    break
++        if isinstance(lib, Node):
++            nodes.append(lib)
++    return nodes
++
++
++def combine_libs_ar(target, source, env):
++    import tempfile
++
++    lib_path = target[0].srcnode().abspath
++
++    paths = [lib.srcnode().abspath for lib in env.Flatten(source)]
++    paths = [path for path in paths if os.path.isfile(path) and (path.endswith(".a") or path.endswith(".lib"))]
++
++    file = None
++    try:
++        file = tempfile.NamedTemporaryFile(mode="w+t", suffix=".mri", delete=False)
++        file.write(f"create {lib_path}\n")
++        for path in paths:
++            file.write(f"addlib {path}\n")
++        file.write("save\n")
++        file.write("end")
++        file.flush()
++        file.close()
++
++        env.Execute(f'$AR -M < "{file.name}"')
++    finally:
++        if file is not None:
++            os.unlink(file.name)
++
++    env.Execute(f'$RANLIB "{lib_path}"')
++
++
+ def combine_libs_apple_embedded(target, source, env):
+     lib_path = target[0].srcnode().abspath
+     if "osxcross" in env:

@@ -51,6 +51,29 @@ internal static class ViewModelRenderFx
     /// </summary>
     public const float ShortDepthRange = 0.0625f;
 
+    internal static void InvalidateMaterialCaches()
+    {
+        DepthDuplicates.Clear();
+        ConvertedSkin.Clear();
+    }
+
+    internal static Material ScreenMaterial(Material? source, Texture2D texture)
+    {
+        if (source is ShaderMaterial shader &&
+            (shader.Shader == Md3MorphShader.Shader || PlayerSkinShader.IsPlayerSkinShader(shader.Shader)))
+        {
+            var copy = (ShaderMaterial)shader.Duplicate();
+            copy.SetShaderParameter(PlayerSkinShader.AlbedoUniform, texture);
+            return copy;
+        }
+        var screen = source is BaseMaterial3D material
+            ? (BaseMaterial3D)material.Duplicate()
+            : new StandardMaterial3D { NoDepthTest = true };
+        screen.AlbedoTexture = texture;
+        screen.TextureFilter = BaseMaterial3D.TextureFilterEnum.Nearest;
+        return screen;
+    }
+
     /// <summary>Meta key marking a material this class produced (a gun-owned duplicate/conversion), so the
     /// change-gated re-walks recognize an already-correct override without re-building it.</summary>
     private static readonly StringName DepthMaterialMeta = "vm_depth_material";

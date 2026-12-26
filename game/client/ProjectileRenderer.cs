@@ -47,6 +47,7 @@ public partial class ProjectileRenderer : Node3D
         public string? SegmentTrail;          // faithful per-segment trail effect (DP CL_ParticleTrail); null = legacy emitters
         public float FadeAlpha = 1f;
         public NVec3 TrailPos;                // Quake-space tail of the last emitted trail segment
+        internal IEntityPresence? Presence;   // cached presence adapter reused across pooled projectile spawns
     }
 
     private readonly Dictionary<int, Visual> _visuals = new();
@@ -159,7 +160,8 @@ public partial class ProjectileRenderer : Node3D
                 if (recycled.DpLoop is not null && GodotObject.IsInstanceValid(recycled.DpLoop))
                     recycled.DpLoop.StartLoop();
                 _visuals[entity.Index] = recycled;
-                entity.Presence ??= new ProjectilePresence(recycled.Root);
+                recycled.Presence ??= new ProjectilePresence(recycled.Root);
+                entity.Presence ??= recycled.Presence;
                 return recycled;
             }
         }
@@ -247,7 +249,9 @@ public partial class ProjectileRenderer : Node3D
         _visuals[entity.Index] = visual;
 
         // Bind as the entity's presence link so the sim can find its node (mirrors EntityNode.Bind).
-        entity.Presence ??= new ProjectilePresence(visual.Root);
+        var presence = new ProjectilePresence(visual.Root);
+        visual.Presence = presence;
+        entity.Presence ??= presence;
         return visual;
     }
 
@@ -450,14 +454,16 @@ public partial class ProjectileRenderer : Node3D
                     }
                     curPosQ = v.Predictor.Step(v.Entity.Origin, v.Entity.Velocity, delta, TraceOrbDelegate,
                         bounce: true, bounceFactor: orbBounce, zones: zones,
-                        gravity: orbGravity.Value, bounceStop: orbStop);
+                        gravity: orbGravity.Value, bounceStop: orbStop, extent: new NVec3(4f));
                 }
                 else
                 {
+                    bool portalBolt = v.Type is PType.PortoRed or PType.PortoBlue;
                     curPosQ = mode == ProjectileCatalog.CollisionMode.None
                         ? v.Predictor.Step(v.Entity.Origin, v.Entity.Velocity, delta, zones: zones)
                         : v.Predictor.Step(v.Entity.Origin, v.Entity.Velocity, delta, TraceWorldDelegate,
-                            bounce: mode == ProjectileCatalog.CollisionMode.Bounce, bounceFactor: 1f, zones: zones);
+                            bounce: !portalBolt && mode == ProjectileCatalog.CollisionMode.Bounce, bounceFactor: 1f,
+                            zones: zones, includeGun: !portalBolt);
                 }
                 curPosG = Coords.ToGodot(curPosQ);
                 v.Root.Position = curPosG;

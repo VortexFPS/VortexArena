@@ -144,6 +144,7 @@ public sealed class SpeedItem : PowerupPickup
     {
         item.Skin = 9;
         ApplyMutatorBlock();
+        item.Skin = 9;
         if (item.SpeedFinished == 0f)
             item.SpeedFinished = item.Count != 0 ? item.Count
                 : ItemPickupRules.CvarOr("g_balance_powerup_speed_time", 30f);
@@ -175,6 +176,7 @@ public sealed class InvisibilityItem : PowerupPickup
     {
         item.Skin = 12;
         ApplyMutatorBlock();
+        item.Skin = 12;
         if (item.InvisibilityFinished == 0f)
             item.InvisibilityFinished = item.Count != 0 ? item.Count
                 : ItemPickupRules.CvarOr("g_balance_powerup_invisibility_time", 30f);

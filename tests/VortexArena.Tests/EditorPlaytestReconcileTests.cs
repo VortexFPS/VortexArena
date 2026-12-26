@@ -1,5 +1,7 @@
 using System.Numerics;
+using VortexArena.Common.Atmosphere;
 using VortexArena.Common.Framework;
+using VortexArena.Common.Gameplay;
 using VortexArena.Engine.Collision;
 using VortexArena.Server;
 using Xunit;
@@ -100,5 +102,38 @@ public class EditorPlaytestReconcileTests
         world.RespawnMapEntities(Dicts());
 
         Assert.False(bystander.IsFreed);
+    }
+
+    [Fact]
+    public void Reconciling_TakesTheWeatherOfTheEditedDocument()
+    {
+        static EntityDict WorldWith(string weather)
+        {
+            var dict = new EntityDict { ClassName = "worldspawn" };
+            dict.Fields[AtmoKeys.Weather] = weather;
+            return dict;
+        }
+
+        GameWorld world = EditorWorld();
+        try
+        {
+            world.RespawnMapEntities([WorldWith("rain")]);
+            Assert.True(MapWeather.Change("fog", 0f, 1));
+
+            world.RespawnMapEntities([WorldWith("snow")]);
+            Assert.StartsWith("snow", MapWeather.Order.To);
+
+            // A trigger that goes back to the map's own weather finds the edited one.
+            Assert.True(MapWeather.Change("fog", 0f, 2));
+            Assert.True(MapWeather.Change("map", 0f, 3));
+            Assert.StartsWith("snow", MapWeather.Order.To);
+
+            world.RespawnMapEntities([new EntityDict { ClassName = "worldspawn" }]);
+            Assert.True(MapWeather.Order.IsEmpty);
+        }
+        finally
+        {
+            MapWeather.Load(null);
+        }
     }
 }

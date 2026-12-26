@@ -387,6 +387,17 @@ public sealed class DamageSystem : IDamageSystem
         if (AttachedDamageHit.Create(targ, deathType, info.HitLocation, damage) is { } attachedDamage)
             EffectEmitter.Sink.Emit(attachedDamage);
 
+        // Playermodel lean (the recovered mirceakitsune/lean_players branch, QC Damage() lean block — the
+        // original sat exactly here, just before "apply push"): register the hit's lever arm + scaled force
+        // on the victim's damage lean so PlayerLean.Step tips the model away from the shot. Ships DISABLED
+        // (g_leanplayer_damage defaults 0 → AccumulateDamage no-ops). Reads the cvar raw (not through
+        // Cvar(), whose 0-means-fallback contract would un-disable the default-off gate).
+        if (IsPlayer(targ) && Api.Services is not null)
+            PlayerLean.AccumulateDamage(targ, info.HitLocation, force,
+                Api.Cvars.GetFloat("g_leanplayer_damage"), Api.Cvars.GetFloat("g_leanplayer_damage_max"));
+
+        if (IsPlayer(targ) || targ.IsCorpse) targ.RagdollHit = info.HitLocation;
+
         // ----- apply knockback (QC damage.qc "apply push" ~671) -----
         ApplyKnockback(targ, attacker, info.HitLocation, force);
 
@@ -844,6 +855,10 @@ public sealed class DamageSystem : IDamageSystem
         // A gametype hook (e.g. Freeze Tag) may have resuscitated the player to HP>=1 — then don't die.
         if (victim.GetResource(ResourceType.Health) >= 1f)
             return;
+
+        // Server mods: the death is final from here on.
+        if (victim is Player deadPlayer)
+            GameHooks.FirePlayerDeath(deadPlayer, attacker, inflictor, deathType);
 
         // --- death / drown voice (QC player.qc ~463): played on the live player before it becomes a corpse,
         //     gated on sv_gentle<1 + sound_allowed(MSG_BROADCAST, attacker). DROWN gets the drown gurgle. T40. ---

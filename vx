@@ -19,11 +19,11 @@ set -eu
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 PROJ="$ROOT/tools/vx/Vx.csproj"
-DLL="$ROOT/tools/vx/bin/Release/net8.0/vx.dll"
+DLL="$ROOT/tools/vx/bin/Release/net10.0/vx.dll"
 
-# Every project in this tree targets net8.0, and a host that has only a NEWER .NET refuses to START a net8.0
+# Every project in this tree targets net10.0, and a host that has only a NEWER .NET refuses to START a net10.0
 # app even though the BUILD just succeeded: global.json rolls the SDK forward, and nothing rolled the RUNTIME
-# forward. The symptom names the wrong culprit —
+# forward. The symptom names the wrong culprit (this report is from when the tree targeted 8.0) —
 #
 #     Framework: 'Microsoft.NETCore.App', version '8.0.0'
 #     The following frameworks were found:  10.0.3 at [/opt/dotnet-sdk-bin-10.0/shared/...]
@@ -47,8 +47,8 @@ vx: the .NET SDK is not installed (or not on PATH).
 It is the one dependency vx cannot install for you, because it is what vx runs on.
 Everything else — Godot, the maps, the engine templates — vx handles once it can start.
 
-  Install 8.0 or newer:  https://dotnet.microsoft.com/download
-  (global.json pins 8.0.0 with rollForward latestMajor)
+  Install 10.0 or newer:  https://dotnet.microsoft.com/download
+  (global.json pins 10.0.100 with rollForward latestMajor)
 
 EOF
     exit 1
@@ -59,7 +59,8 @@ fi
 #
 # "Source" is every .cs and .csproj under tools/vx AND under the projects Vx.csproj references
 # (VortexArena.Formats and VortexArena.Decor, and VortexArena.Common beneath both): they are compiled into
-# vx.dll too, so an edit there leaves it just as stale. Keep this list in step with VX_SRC_DIRS in vx.cmd
+# vx.dll too, so an edit there leaves it just as stale. Directory.Build.props counts too: it sets their
+# target framework. Keep this list in step with VX_SRC_DIRS in vx.cmd
 # and with Vx.csproj's ProjectReferences.
 #
 # obj/ and bin/ are PRUNED, and that is not tidiness. The build writes its own C# into
@@ -78,13 +79,13 @@ fi
 # vx.dll comparison rebuilds on every call after such an edit. The stamp is created BEFORE the build and
 # moved into place after it succeeds, so it carries the build's start time: a file saved while the build
 # ran is still newer than the stamp and triggers the next rebuild. Same scheme as vx.cmd.
-STAMP="$ROOT/tools/vx/bin/Release/net8.0/vx.built"
+STAMP="$ROOT/tools/vx/bin/Release/net10.0/vx.built"
 needs_build=0
 if [ ! -f "$DLL" ] || [ ! -f "$STAMP" ]; then
     needs_build=1
 elif [ -n "$(find "$ROOT/tools/vx" "$ROOT/src/VortexArena.Formats" "$ROOT/src/VortexArena.Decor" \
-             "$ROOT/src/VortexArena.Common" \( -name obj -o -name bin \) -prune -o \
-             \( -name '*.cs' -o -name '*.csproj' \) -newer "$STAMP" -print -quit 2>/dev/null)" ]; then
+             "$ROOT/src/VortexArena.Common" "$ROOT/Directory.Build.props" \( -name obj -o -name bin \) -prune -o \
+             \( -name '*.cs' -o -name '*.csproj' -o -name Directory.Build.props \) -newer "$STAMP" -print -quit 2>/dev/null)" ]; then
     needs_build=1
 fi
 
@@ -95,7 +96,7 @@ if [ "$needs_build" -eq 1 ]; then
     # by another process" — which is what a caller sees as vx randomly refusing to start.
     mkdir -p "$(dirname "$STAMP")" && : > "$STAMP.building"
     if ! dotnet build "$PROJ" -c Release --nologo -v quiet -nodeReuse:false \
-         -o "$ROOT/tools/vx/bin/Release/net8.0" >&2; then
+         -o "$ROOT/tools/vx/bin/Release/net10.0" >&2; then
         echo "" >&2
         echo "vx: could not build the task runner." >&2
         echo "    If this is a restore failure, check nuget.config is reachable — it is nuget.org-only." >&2

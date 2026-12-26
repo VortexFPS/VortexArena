@@ -47,6 +47,8 @@ public static class ClientSettings
             "Toggle relocation near teammates when the server uses per-client spawn preferences.");
         RegisterParticleDefaults(MenuState.Cvars);
         RegisterGamepadDefaults(MenuState.Cvars);
+        KeybindPresets.RegisterDefaults(MenuState.Cvars);
+        WeaponWheelCvars.RegisterDefaults(MenuState.Cvars);
         Client.AdaptiveQuality.RegisterDefaults(MenuState.Cvars);
         ApplyTextureCompression();
     }

@@ -12,10 +12,10 @@ Exit 0 on pass, 1 on a failed assertion, 2 on a usage/lockfile problem — the s
 tools/verify-engine-template.py uses, and for the same reason: exit 1 means the artifact is bad, exit 2
 means this script verified NOTHING, and a CI step must be able to tell those apart.
 
-NOT every platform has markers. Only the mouse-input backport (Windows) adds a string to the binary;
-asserting it elsewhere would fail a perfectly good template.
-So a leg with no entry reports "nothing to assert" out loud instead of skipping quietly — silence and
-success must not look the same.
+Every matrix leg (windows, linux, linux-arm64, macos) carries required markers in engine.lock.json:
+the cross-platform lost-device breadcrumb report text on every platform, plus the mouse-input backport
+symbol on Windows. If a future leg has no entry, this script reports "nothing to assert" out loud
+instead of skipping quietly — silence and success must not look the same.
 """
 
 from __future__ import annotations
@@ -24,14 +24,15 @@ import json
 import pathlib
 import sys
 
-# Which lockfile `binary_markers` entry covers which matrix leg. A leg absent from here has nothing to
-# assert; add it the moment a patch starts touching that platform.
-#
-# Deliberately NOT extended when linux-client/macos-client gained binary_markers entries on 2026-07-31.
-# Those entries carry only the FORBIDDEN contamination canary, which is about dev material leaking into
-# an exported game's pck. This script checks a freshly built TEMPLATE, which has no pck at all, so the
-# canary could never fire here and wiring it in would add a check that passes by construction.
-LEG_TO_MARKER_KEY = {"windows": "windows-client"}
+# Which lockfile `binary_markers` entry covers which matrix leg. Every published leg now carries
+# required markers (the cross-platform lost-device report string from release-lost-device-report.patch,
+# plus GetRawInputBuffer on Windows). A leg absent from here has nothing to assert.
+LEG_TO_MARKER_KEY = {
+    "windows": "windows-client",
+    "linux": "linux-client",
+    "linux-arm64": "linux-dedicated-arm64",
+    "macos": "macos-client",
+}
 
 LOCKFILE = pathlib.Path(__file__).resolve().parent / "engine-patches" / "engine.lock.json"
 

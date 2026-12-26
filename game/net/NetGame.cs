@@ -984,7 +984,7 @@ public sealed partial class NetGame : Node3D
         // Dedicated-slim: never — the idle warmer would decode the ENTIRE registered sound set + 5 player models
         // into a server that plays/renders none of it.
         if (!_dedicatedSlim)
-            GetTree().CreateTimer(IdleWarmupDelaySeconds).Timeout += () => { if (IsInsideTree()) StartIdleWarmup(); };
+            GetTree().CreateTimer(IdleWarmupDelaySeconds).Timeout += () => { if (IsMatchAlive()) StartIdleWarmup(); };
 
         LoadingScreen?.BeginStage("Connecting", 0.90f, 0.5f);
 
@@ -5005,13 +5005,18 @@ public sealed partial class NetGame : Node3D
         "models/player/pyria.iqm", "models/player/seraphina.iqm", "models/player/umbra.iqm",
     };
 
+    /// <summary>True while this match node has not been shut down or freed and is still in the scene tree.
+    /// Checking <see cref="GodotObject.IsInstanceValid"/> first prevents <see cref="ObjectDisposedException"/>
+    /// when a <see cref="SceneTreeTimer"/> or background callback fires after the match closes.</summary>
+    private bool IsMatchAlive() => !_shutDown && GodotObject.IsInstanceValid(this) && IsInsideTree();
+
     /// <summary>Spin up the idle-time asset warmer (S3): warm the long tail of sounds + the other stock player
     /// models STRICTLY OFF-THREAD and serially (1 unit in flight at a time, matching MenuAssetWarmer's zero-hitch
     /// discipline) so neither OGG container decodes nor skeletal builds / SubViewport PSO passes ever touch or
     /// stall a live gameplay frame (the 114 ms mid-match megaerebus hitch).</summary>
     private void StartIdleWarmup()
     {
-        if (_assets is null || _dedicatedSlim || _streamer is null || IsEditorGametype)
+        if (!IsMatchAlive() || _assets is null || _dedicatedSlim || _streamer is null || IsEditorGametype)
             return;
         if (_sharedCvars is not null && _sharedCvars.GetString("cl_idle_warmup") == "0")
             return;
@@ -5049,7 +5054,7 @@ public sealed partial class NetGame : Node3D
 
         void PumpNextSound()
         {
-            if (!IsInsideTree() || _streamer is null)
+            if (!IsMatchAlive() || _streamer is null)
                 return;
             // Skip sounds already precached during map load so IdleWarmer never posts hundreds of
             // redundant streamer jobs or fires mid-combat GC/CommandQueueMT bursts.
@@ -5070,13 +5075,14 @@ public sealed partial class NetGame : Node3D
             _streamer.Request<string>(
                 () =>
                 {
+                    if (_shutDown) return sample;
                     if (dpIdleBank is not null) dpIdleBank.Get(sample, forPlay: false);
                     else loader.WarmSoundOffThread(sample);
                     return sample;
                 },
                 _ =>
                 {
-                    if (!IsInsideTree()) return;
+                    if (!IsMatchAlive()) return;
                     // Pace idle sound warmups (1 every 500 ms) so background Vorbis decodes never trigger GC bursts mid-fight.
                     GetTree().CreateTimer(0.50).Timeout += PumpNextSound;
                 },
@@ -5085,7 +5091,7 @@ public sealed partial class NetGame : Node3D
 
         void PumpNextModel()
         {
-            if (!IsInsideTree() || _streamer is null)
+            if (!IsMatchAlive() || _streamer is null)
                 return;
             if (modelQueue.Count == 0)
             {
@@ -5096,6 +5102,7 @@ public sealed partial class NetGame : Node3D
             _streamer.Request<List<string>>(
                 () =>
                 {
+                    if (_shutDown) return null;
                     AssetLoader.SkeletalModelParse? parse = loader.ParseSkeletalModel(m, 0);
                     if (parse is null)
                         return null;
@@ -5108,7 +5115,9 @@ public sealed partial class NetGame : Node3D
                 },
                 mats =>
                 {
-                    if (mats is null || mats.Count == 0 || !IsInsideTree() || _streamer is null)
+                    if (!IsMatchAlive() || _streamer is null)
+                        return;
+                    if (mats is null || mats.Count == 0)
                     {
                         PumpNextModel();
                         return;
@@ -5116,7 +5125,7 @@ public sealed partial class NetGame : Node3D
                     int mi = 0;
                     void PumpNextMaterial()
                     {
-                        if (!IsInsideTree() || _streamer is null)
+                        if (!IsMatchAlive() || _streamer is null)
                             return;
                         if (mi >= mats.Count)
                         {
@@ -5128,6 +5137,8 @@ public sealed partial class NetGame : Node3D
                             () => mat,
                             matName =>
                             {
+                                if (!IsMatchAlive())
+                                    return;
                                 if (matName is not null)
                                     loader.Assets.ResolveMaterial(matName);
                                 PumpNextMaterial();
@@ -5489,7 +5500,7 @@ public sealed partial class NetGame : Node3D
             ReleaseRadarBind();
     }
 
-    private bool _shutDown;
+    private volatile bool _shutDown;
     private RaceRecordFile? _raceRecordFile;
     private DamagetextMutator? _cachedDamageTextMutator;
     private ItemstimeMutator? _cachedItemsTimeMutator;

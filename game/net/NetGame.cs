@@ -16976,7 +16976,7 @@ public sealed partial class NetGame : Node3D
             return true; // infinite-ammo weapon (e.g. blaster)
         var p = LocalServerPlayer ?? _hudMirror;
         if (p is null)
-            return true;
+            return _isListenServer;
         // Unlimited ammo (QC IT_UNLIMITED_AMMO — g_weaponarena / give unlimited_ammo): the numeric count can be 0
         // yet firing is allowed, so gate on the flag first (same check as Inventory.cs HasWeapon's ammo arm).
         // Without this the weapon-arena Devastator had ammo=False, which silently killed ALL fire prediction —
@@ -16985,13 +16985,16 @@ public sealed partial class NetGame : Node3D
         var slot = LocalServerPlayer?.WeaponState(new WeaponSlot(0));
         float clipLoad = slot?.ClipLoad ?? _client.LocalWeaponRings.ClipLoad;
         float reserve = VortexArena.Common.Gameplay.Resources.GetResource(p, w.AmmoType);
-        if (w is not (Electro or Crylink))
+        if (w is not (Electro or Crylink or Shotgun))
             return unlimited || clipLoad > 0f || reserve > 0f;
+        if (w is Shotgun && secondary)
+            return true; // Shotgun secondary (melee) consumes no ammo
 
         float cost = w switch
         {
             Electro e => secondary ? e.Secondary.Ammo : e.Primary.Ammo,
             Crylink c => secondary ? c.Secondary.Ammo : c.Primary.Ammo,
+            Shotgun sg => MathF.Max(0.0001f, sg.Primary.Ammo),
             _ => 0f,
         };
         // Unlimited ammo covers the reserve, but a magazine still has to reload.

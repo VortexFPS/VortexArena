@@ -109,8 +109,10 @@ common/physics_jitter_fix=0.0
 ; Exits under this setting used to end with "This function (finalize) can only be called from the render
 ; thread." and "ObjectDB instances leaked at exit". The pinned engine template (since vortex4) fixes that with
 ; tools/engine-patches/godot-4.6.3-rd-ownership-after-render-thread.patch. A stock editor (`vx run debug`)
-; still prints both lines; they are harmless there. From a release build they mean something regressed.
+; lacks both that fix and the font atlas upload patch. On Linux this can abort during teardown.
+; Use safe submission only for the Linux tools binary. Patched exports keep the separate thread.
 driver/threads/thread_model=2
+driver/threads/thread_model.linux.editor=1
 ; (perf 2026-08-03) DEPTH PREPASS OFF. It re-records the ENTIRE opaque render list a second time
 ; (render_forward_clustered.cpp runs _render_list_with_draw_list over RENDER_LIST_OPAQUE for PASS_MODE_DEPTH,
 ; then again for colour), i.e. it doubles opaque draw SUBMISSION - CPU work - to save overdraw, which is GPU

@@ -35,7 +35,11 @@ vec3 world(vec3 ro, vec3 rd, float jitter, out float far, out float solid) {
     #if LAND_TERRAIN
     if (P_SEA > -499.0 && shell(ro.y, rd.y, P_SEA, s) && s.x > 0.0 && (far < 0.0 || s.x < far)) { far = s.x; wet = true; }
     if (far < 0.0 && shell(ro.y, rd.y, min(P_SEA, 0.0), s) && s.x > 0.0) far = s.x;
-    if (far > 0.0) { vec3 p = ro + rd * far; col = wet ? shadeWater(ro, p, rd, far) : shadeLand(p, rd, far, false); }
+    bool hitTree = false;
+    #if HAS_FOREST && defined(PASS_SCENE)
+    hitTree = traceForest(ro, rd, far, col);
+    #endif
+    if (!hitTree && far > 0.0) { vec3 p = ro + rd * far; col = wet ? shadeWater(ro, p, rd, far) : shadeLand(p, rd, far, false); }
     #endif
     vec3 seen;
     if (far < 0.0) {
@@ -50,7 +54,7 @@ vec3 world(vec3 ro, vec3 rd, float jitter, out float far, out float solid) {
     { vec4 m = valleyMist(ro, rd, far < 0.0 ? 60000.0 : far); col = col * (1.0 - m.a) + m.rgb; }
     #endif
     { vec4 m = plume(ro, rd, far < 0.0 ? 1e9 : far, jitter); col = col * (1.0 - m.a) + m.rgb; solid = max(solid, m.a); }
-    if (far > 0.0) { vec4 c = allClouds(ro, rd, far, 48, jitter); col = col * (1.0 - c.a) + c.rgb; }
+    if (far > 0.0) { vec4 c = allClouds(ro, rd, far, 96, jitter); col = col * (1.0 - c.a) + c.rgb; }
     return col;
 }
 
@@ -104,9 +108,17 @@ void main() {
     ivec2 at = ivec2(gl_GlobalInvocationID.xy) + pc.area.xy, size = pc.area.zw; if (any(greaterThanEqual(at, size))) return;
     vec3 ro = vec3(0, eyeAltitude(), 0); cloudSetup(ro.y); int side = max(int(pc.right.w), 1); vec4 sum = vec4(0); float near = 0.0, block = 0.0, land = 0.0;
     for (int i = 0; i < side * side; i++) {
-        vec2 q = (vec2(at) + (vec2(i % side, i / side) + 0.5) / float(side)) / vec2(size) * 2.0 - 1.0; vec3 rd = normalize(pc.fwd.xyz + pc.right.xyz * q.x + pc.down.xyz * q.y); float jitter = fract(hash2(at, 9).x + float(i) * 0.61803);
+        vec2 sub = vec2(i % side, i / side) + 0.5;
+        #if LAND_TERRAIN && defined(PASS_SCENE)
+        // One ray in every stratum along both axes, even for thin trunks. Fixed
+        // offsets keep a smooth gradient free of random per-pixel sampling noise.
+        sub += (vec2(sub.y, float(side) - sub.x) / float(side) - 0.5);
+        #endif
+        vec2 q = (vec2(at) + sub / float(side)) / vec2(size) * 2.0 - 1.0;
+        vec3 rd = normalize(pc.fwd.xyz + pc.right.xyz * q.x + pc.down.xyz * q.y);
+        float jitter = (float(i) + 0.5) / float(side * side);
         #if defined(PASS_CLOUD)
-        vec4 c = allClouds(ro, rd, 1e9, 110, jitter); float k = max(max(c.a, 1.0 - exp(-lum(c.rgb))), 1e-4); sum += vec4(tone(c.rgb / k) * k, c.a);
+        vec4 c = allClouds(ro, rd, 1e9, 164, jitter); float k = max(max(c.a, 1.0 - exp(-lum(c.rgb))), 1e-4); sum += vec4(tone(c.rgb / k) * k, c.a);
         #else
         float far, solid; vec3 c = world(ro, rd, jitter, far, solid);
         if (pc.fwd.w > 0.5 && far < 0.0) {
@@ -117,7 +129,7 @@ void main() {
             #if HAS_SUN2
             { float a = acos(clamp(dot(rd, sun2Dir()), -1.0, 1.0)) / radians(P_SUN2_SIZE * 0.5); vec3 e = E[5].rgb; float m = max(max(e.r, e.g), e.b); if (m > 1e-3) glow += e / m * sat(m * 2.0) * (smoothstep(1.03, 0.97, a) * 2.5 + 0.3 / (1.0 + a * a * 0.7)) * (1.0 - solid); }
             #endif
-            vec4 k = allClouds(ro, rd, 1e9, 80, jitter); float g = max(max(k.a, 1.0 - exp(-lum(k.rgb))), 1e-4);
+            vec4 k = allClouds(ro, rd, 1e9, 164, jitter); float g = max(max(k.a, 1.0 - exp(-lum(k.rgb))), 1e-4);
             sum.rgb += (sky + glow) * (1.0 - k.a) + tone(k.rgb / g) * g;
         } else sum.rgb += tone(c);
         if (far > 0.0) { land += 1.0; near += sat(20.0 / max(far, 20.0)); } else block += solid;

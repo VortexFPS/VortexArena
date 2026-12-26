@@ -3,8 +3,10 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
 using System.Text;
+using System.Threading;
 using Godot;
 using VortexArena.Common.Atmosphere;
 using Vec3 = System.Numerics.Vector3;
@@ -19,12 +21,12 @@ internal static class SkyStore
 
     public static string Key(AtmoValues sky) => SkyKey.Of(sky);
 
-    // A sheet has the faces in three columns and two rows, and below them their alpha as grey at half the size.
+    // A sheet has the faces in three columns and two rows, and below them their alpha as grey at full resolution.
     // Alpha has to be apart: a lossy format forgets the colour of what it thinks is invisible.
     public static Image Pack(Image[] faces)
     {
-        int n = faces[0].GetWidth(), half = n / 2;
-        Image sheet = Image.CreateEmpty(n * 3, n * 3, false, Image.Format.Rgb8);
+        int n = faces[0].GetWidth();
+        Image sheet = Image.CreateEmpty(n * 3, n * 4, false, Image.Format.Rgb8);
         for (int i = 0; i < 6; i++)
         {
             byte[] data = faces[i].GetData();
@@ -38,10 +40,9 @@ internal static class SkyStore
             }
             using Image color = Image.CreateFromData(n, n, false, Image.Format.Rgb8, rgb);
             using Image alpha = Image.CreateFromData(n, n, false, Image.Format.L8, grey);
-            alpha.Resize(half, half, Image.Interpolation.Bilinear);
             alpha.Convert(Image.Format.Rgb8);
             sheet.BlitRect(color, new Rect2I(0, 0, n, n), new Vector2I(i % 3 * n, i / 3 * n));
-            sheet.BlitRect(alpha, new Rect2I(0, 0, half, half), new Vector2I(i % 3 * half, n * 2 + i / 3 * half));
+            sheet.BlitRect(alpha, new Rect2I(0, 0, n, n), new Vector2I(i % 3 * n, n * 2 + i / 3 * n));
         }
         return sheet;
     }
@@ -49,13 +50,12 @@ internal static class SkyStore
     public static Image[] Unpack(Image sheet)
     {
         sheet.Convert(Image.Format.Rgb8);
-        int n = sheet.GetWidth() / 3, half = n / 2;
+        int n = sheet.GetWidth() / 3;
         var faces = new Image[6];
         for (int i = 0; i < 6; i++)
         {
             using Image color = sheet.GetRegion(new Rect2I(i % 3 * n, i / 3 * n, n, n));
-            using Image alpha = sheet.GetRegion(new Rect2I(i % 3 * half, n * 2 + i / 3 * half, half, half));
-            alpha.Resize(n, n, Image.Interpolation.Bilinear);
+            using Image alpha = sheet.GetRegion(new Rect2I(i % 3 * n, n * 2 + i / 3 * n, n, n));
             byte[] rgb = color.GetData(), grey = alpha.GetData(), data = new byte[n * n * 4];
             for (int p = 0; p < n * n; p++)
             {
@@ -111,7 +111,7 @@ internal static class SkyStore
         if (file is null)
             return null;
         using var sheet = new Image();
-        return sheet.LoadWebpFromBuffer(file) == Error.Ok && sheet.GetWidth() == sheet.GetHeight() ? Unpack(sheet) : null;
+        return sheet.LoadWebpFromBuffer(file) == Error.Ok && sheet.GetWidth() * 4 == sheet.GetHeight() * 3 ? Unpack(sheet) : null;
     }
 
 #if DEBUG
@@ -119,24 +119,31 @@ internal static class SkyStore
     public static void Ship(string folder, string id, AtmoValues sky, SkyBaker baker, float quality)
     {
         Directory.CreateDirectory(Path.Combine(folder, "thumb"));
-        // Small on purpose: it is on screen only until this computer has made its own.
-        SkyBake bake = baker.Bake(sky, new SkyBakeSize(640, 320, 2, 4096));
+        // This preview also serves as the finished sky on Low.
+        static void Save(Image image, string path, float quality)
+        {
+            Error error = image.SaveWebp(path, true, quality);
+            if (error != Error.Ok)
+                throw new IOException($"Could not save {path}: {error}");
+        }
+        var size = SkyKey.HasTerrain(sky) ? new SkyBakeSize(1536, 640, 2, 6144) : new SkyBakeSize(1024, 640, 2, 5120);
+        SkyBake bake = baker.Bake(sky, size);
         using (Image sheet = Pack(bake.Scene))
-            sheet.SaveWebp(Path.Combine(folder, id + ".webp"), true, quality);
+            Save(sheet, Path.Combine(folder, id + ".webp"), quality);
         string clouds = Path.Combine(folder, id + "_clouds.webp");
         if (bake.Clouds is not null)
         {
             using Image sheet = Pack(bake.Clouds);
-            sheet.SaveWebp(clouds, true, quality);
+            Save(sheet, clouds, quality);
         }
         else
             File.Delete(clouds);
 
         // The gallery shows the side with the sun, or the landmark when there is one.
-        (Image picture, _) = baker.Picture(sky, 768, 432, View(sky), 12f, 95f, 1, 4096);
+        (Image picture, _) = baker.Picture(sky, 768, 432, View(sky), 12f, 95f, 2, size.LandWidth);
         picture.Resize(320, 180, Image.Interpolation.Lanczos);
         picture.Convert(Image.Format.Rgb8);
-        picture.SaveWebp(Path.Combine(folder, "thumb", id + ".webp"), true, 0.85f);
+        Save(picture, Path.Combine(folder, "thumb", id + ".webp"), 0.94f);
         picture.Dispose();
 
         string index = Path.Combine(folder, "index.txt");
@@ -172,40 +179,85 @@ internal static class SkyStore
 
     private static string Folder => UserPaths.Resolve("skycache");
 
-    public static SkyBake? Cached(AtmoValues sky, SkyBakeSize size)
+    // Keep the final RGBA bytes losslessly, including colour behind zero alpha. Streaming
+    // faces avoids a second 108-megapixel sheet and lets another request interrupt disk work.
+    public static SkyBake? Cached(AtmoValues sky, SkyBakeSize size, CancellationToken cancel)
     {
+        string path = Path.Combine(Folder, $"{Key(sky)}_{size.Face}.sky");
+        if (!File.Exists(path)) return null;
         try
         {
-            string stem = Path.Combine(Folder, $"{Key(sky)}_{size.Face}");
-            if (!File.Exists(stem + ".txt") || ReadLight(File.ReadAllText(stem + ".txt")) is not { } light)
-                return null;
-            if (Decode(File.ReadAllBytes(stem + ".webp")) is not { } scene || scene[0].GetWidth() != size.Face)
-                return null;
-            Image[]? clouds = File.Exists(stem + "_clouds.webp") ? Decode(File.ReadAllBytes(stem + "_clouds.webp")) : null;
-            File.SetLastWriteTimeUtc(stem + ".txt", DateTime.UtcNow);
-            return new SkyBake(scene, clouds, light);
+            using var file = File.OpenRead(path);
+            using var zip = new ZLibStream(file, CompressionMode.Decompress);
+            using var reader = new BinaryReader(zip);
+            if (ReadLight(reader.ReadString()) is not { } light) return null;
+            bool clouds = reader.ReadBoolean();
+            Image[] ReadCube(int width)
+            {
+                var faces = new Image[6];
+                byte[] pixels = new byte[width * width * 4];
+                for (int i = 0; i < faces.Length; i++)
+                {
+                    cancel.ThrowIfCancellationRequested();
+                    zip.ReadExactly(pixels);
+                    faces[i] = Image.CreateFromData(width, width, false, Image.Format.Rgba8, pixels);
+                }
+                return faces;
+            }
+            var bake = new SkyBake(ReadCube(size.Face), clouds ? ReadCube(size.CloudFace) : null, light);
+            if (reader.ReadUInt32() != EndMarker || zip.ReadByte() != -1) return null;
+            File.SetLastWriteTimeUtc(path, DateTime.UtcNow);
+            return bake;
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or FormatException)
         {
             return null;
         }
     }
 
-    public static void Keep(AtmoValues sky, SkyBakeSize size, SkyBake bake)
+    private const uint EndMarker = 0x534B5932;  // A truncated deflate stream can end without an exception.
+
+    public static void Keep(AtmoValues sky, SkyBakeSize size, SkyBake bake, CancellationToken cancel)
     {
+        string path = Path.Combine(Folder, $"{Key(sky)}_{size.Face}.sky");
+        string temp = path + "." + Guid.NewGuid().ToString("N");
         try
         {
             Directory.CreateDirectory(Folder);
-            string stem = Path.Combine(Folder, $"{Key(sky)}_{size.Face}");
-            using (Image sheet = Pack(bake.Scene))
-                File.WriteAllBytes(stem + ".webp", sheet.SaveWebpToBuffer(true, 0.96f));
-            if (bake.Clouds is { } clouds)
-                using (Image sheet = Pack(clouds))
-                    File.WriteAllBytes(stem + "_clouds.webp", sheet.SaveWebpToBuffer(true, 0.94f));
-            File.WriteAllText(stem + ".txt", Write(bake.Light));   // last, so a half-written set is never read
-            foreach (FileInfo old in new DirectoryInfo(Folder).GetFiles("*.txt").OrderByDescending(f => f.LastWriteTimeUtc).Skip(KeepFiles))
-                foreach (string end in new[] { ".txt", ".webp", "_clouds.webp" })
-                    File.Delete(Path.ChangeExtension(old.FullName, null) + end);
+            try
+            {
+                using (var file = File.Create(temp))
+                using (var zip = new ZLibStream(file, CompressionLevel.Fastest))
+                using (var writer = new BinaryWriter(zip))
+                {
+                    writer.Write(Write(bake.Light));
+                    writer.Write(bake.Clouds != null);
+                    foreach (Image image in bake.Scene.Concat(bake.Clouds ?? []))
+                    {
+                        cancel.ThrowIfCancellationRequested();
+                        byte[] bytes = image.GetData();
+                        const int block = 512 * 1024;
+                        for (int at = 0; at < bytes.Length; at += block)
+                        {
+                            cancel.ThrowIfCancellationRequested();
+                            zip.Write(bytes, at, Math.Min(block, bytes.Length - at));
+                        }
+                    }
+                    writer.Write(EndMarker);
+                }
+                File.Move(temp, path, overwrite: true);
+            }
+            finally
+            {
+                File.Delete(temp);
+            }
+            long remaining = 1024L * 1024 * 1024;
+            int count = 0;
+            foreach (FileInfo item in new DirectoryInfo(Folder).GetFiles("*.sky").OrderByDescending(f => f.LastWriteTimeUtc))
+            {
+                remaining -= item.Length;
+                if (++count > KeepFiles || remaining < 0) item.Delete();
+            }
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {

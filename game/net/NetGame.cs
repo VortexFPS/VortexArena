@@ -9157,7 +9157,10 @@ public sealed partial class NetGame : Node3D
             _editorHudShell.SyncRadiantWorkspace(_editor, Menu.MenuState.Cvars, _camera);
             _editorHudShell.SyncBlocksWorkspace(_editor, Menu.MenuState.Cvars, _camera);
             using (VortexArena.Game.Client.FrameProfiler.Scope("editor.world"))
+            {
                 SyncEditorDecorateIntegration();
+                _editorHudShell.SyncGeneration(_editorDecorRenderer?.Building == true);
+            }
             bool needsFullLightAfterDecor = (_themeLit || (_bgWorldBuild is not null && _editorLights is null))
                 && _editorDecorRenderer?.ControlsSceneLighting != true;
             Vmap.EditorLighting.ShowAtFullLight(_worldEnv, needsFullLightAfterDecor);

@@ -71,6 +71,22 @@ public class AtmosphereTests
     }
 
     [Fact]
+    public void Forest_bakes_require_trees_and_plant_cover_on_terrain()
+    {
+        AtmoValues sky = AtmoCatalog.Skies.Find("alpine_ring")!.Values.Clone();
+        Assert.True(SkyKey.HasForest(sky));
+        string key = SkyKey.Of(sky);
+        foreach (string change in new[] { "trees=0", "green=0", "land=none", "land=sky-islands", "land=city" })
+        {
+            AtmoValues changed = sky.Clone();
+            Assert.Equal(0, changed.Apply(change));
+            Assert.False(SkyKey.HasForest(changed));
+            Assert.NotEqual(key, SkyKey.Of(changed));
+        }
+        Assert.Equal(key, SkyKey.Of(sky.Clone()));
+    }
+
+    [Fact]
     public void Shipped_pictures_match_the_presets()
     {
         string folder = Path.Combine(TestPaths.Data, "core.pk3dir", "gfx", "atmosphere");
@@ -81,6 +97,13 @@ public class AtmosphereTests
             || !File.Exists(Path.Combine(folder, p.Id + ".webp")) || !File.Exists(Path.Combine(folder, "thumb", p.Id + ".webp"))).Select(p => p.Id)];
         Assert.True(stale.Length == 0, "Make these again: " + string.Join(' ', stale));
         Assert.Equal(AtmoCatalog.Skies.Presets.Count, index.Count);
+        foreach (AtmoPreset preset in AtmoCatalog.Skies.Presets)
+        {
+            var sky = preset.Values;
+            bool clouds = sky.Get("cloud_cover") > 0 || sky.Get("cirrus") > 0 || sky.Get("aurora") > 0;
+            Assert.True(clouds == File.Exists(Path.Combine(folder, preset.Id + "_clouds.webp")),
+                $"Cloud layer does not match {preset.Id}");
+        }
     }
 
     [Theory]
@@ -294,6 +317,29 @@ public class AtmosphereTests
         // The external compiler does not know these skies.
         Assert.Equal(VmapBuildCache.ComputeDocumentHash(Doc((MapLighting.Key, "q3map2"))),
             VmapBuildCache.ComputeDocumentHash(Doc((MapLighting.Key, "q3map2"), (AtmoKeys.Sky, "halo_day"))));
+    }
+
+    [Fact]
+    public void Grouped_edits_skip_repeated_values_and_undo_all_changes_together()
+    {
+        var doc = new VmapDocument();
+        var world = new VmapEntity { Id = 1, ClassName = "worldspawn" };
+        world.Fields["message"] = "Test";
+        doc.Entities.Add(world);
+        var session = new VmapEditSession(doc);
+        var group = new CompositeVmapOp("sky and weather",
+            [new SetEntityKeyOp(1, AtmoKeys.Sky, "halo_day"), new SetEntityKeyOp(1, "message", "Test"),
+             new SetEntityKeyOp(1, AtmoKeys.Weather, "rain")]);
+
+        Assert.True(session.Apply(group));
+        Assert.Equal("rain", doc.FindEntity(1)!.Fields[AtmoKeys.Weather]);
+        Assert.False(session.Apply(group));
+        Assert.True(session.Undo());
+        Assert.Single(doc.FindEntity(1)!.Fields);
+        Assert.False(session.Undo());
+        Assert.True(session.Redo());
+        Assert.Equal("halo_day", doc.FindEntity(1)!.Fields[AtmoKeys.Sky]);
+        Assert.Equal("rain", doc.FindEntity(1)!.Fields[AtmoKeys.Weather]);
     }
 
     [Fact]

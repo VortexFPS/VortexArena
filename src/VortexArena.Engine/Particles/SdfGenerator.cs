@@ -39,14 +39,30 @@ public sealed class SdfGenerator
     }
 
     /// <summary>
+    /// Default runtime worker cap for in-game async generation: keeps CPU usage modest so gameplay and
+    /// rendering are never starved (issue #46). Offline baking (<see cref="SdfBakeCli"/>) can pass a higher cap.
+    /// </summary>
+    public static int RuntimeMaxDegreeOfParallelism => Math.Clamp(Environment.ProcessorCount / 4, 1, 2);
+
+    /// <summary>
     /// Generate the chunked SDF over <paramref name="world"/>. Only chunks that gather at least one solid
     /// brush are recorded (empty chunks are skipped, §A.3 step 1). <paramref name="onChunk"/> is invoked once
     /// per occupied chunk as it completes (thread-safe — callers append into their own collections). The
     /// returned field has BspHash/ParamsHash left for the caller to fill (§A.2).
+    /// <paramref name="maxDegreeOfParallelism"/> bounds worker concurrency (values &lt;= 0 default to
+    /// <see cref="RuntimeMaxDegreeOfParallelism"/> so unbounded ThreadPool saturation cannot occur).
     /// </summary>
-    public SdfField Generate(CollisionWorld world, Action<SdfChunk>? onChunk = null, CancellationToken ct = default)
+    public SdfField Generate(
+        CollisionWorld world,
+        Action<SdfChunk>? onChunk = null,
+        CancellationToken ct = default,
+        int maxDegreeOfParallelism = 0)
     {
         if (world is null) throw new ArgumentNullException(nameof(world));
+
+        int workerLimit = maxDegreeOfParallelism > 0
+            ? maxDegreeOfParallelism
+            : RuntimeMaxDegreeOfParallelism;
 
         float chunkSize = _p.ChunkSize;
         float voxel = _p.VoxelSize;
@@ -85,13 +101,16 @@ public sealed class SdfGenerator
             GridDimsZ = dimsZ,
         };
 
-        // ---- pass 1 (serial): find occupied chunks ------------------------------------------------------
+        // ---- pass 1 (serial): find occupied chunks & pre-prepare each unique solid brush ----------------
         // CollisionWorld.Query is NOT thread-safe (it mutates a shared epoch-mark array for broadphase dedup),
-        // so we do the cheap gather single-threaded here, then parallelize only the expensive voxel sweep
-        // (pass 2) — the same split MapLoader uses (decide on the main thread, run the math on workers). A cell
-        // whose ±skirt gather has no SOLID brush is unoccupied → no record / no collider node (§A.3 step 1).
-        var jobs = new List<(int Cx, int Cy, int Cz, Vector3 CellMins, Brush[] Solids)>();
+        // so we do the cheap gather single-threaded here, then parallelize only the voxel sweep (pass 2).
+        // Each unique Brush is prepared ONCE (AABB, pure-box detection, pre-sorted convex face polygons and
+        // outward edge normals) instead of re-sorting face polygons on every voxel.
+        var preparedCache = new Dictionary<Brush, PreparedBrush?>();
+        var jobs = new List<(int Cx, int Cy, int Cz, Vector3 CellMins, PreparedBrush[] Solids)>();
         var gathered = new List<Brush>();
+        var chunkSolids = new List<PreparedBrush>();
+
         for (int cz = 0; cz < dimsZ; cz++)
         for (int cy = 0; cy < dimsY; cy++)
         for (int cx = 0; cx < dimsX; cx++)
@@ -107,35 +126,59 @@ public sealed class SdfGenerator
             world.Query(gMins, gMaxs, gathered);
 
             // Keep only SOLID-bearing brushes (water/lava/hint don't block particles).
+            chunkSolids.Clear();
             int solidCount = 0;
             for (int k = 0; k < gathered.Count; k++)
-                if ((gathered[k].Contents & SuperContents.Solid) != 0)
-                    solidCount++;
+            {
+                Brush b = gathered[k];
+                if ((b.Contents & SuperContents.Solid) == 0)
+                    continue;
+                solidCount++;
+                if (!preparedCache.TryGetValue(b, out PreparedBrush? pb))
+                {
+                    pb = PrepareBrush(b);
+                    preparedCache[b] = pb;
+                }
+                if (pb is not null)
+                    chunkSolids.Add(pb);
+            }
             if (solidCount == 0)
                 continue; // unoccupied chunk — no record (§A.3 step 1)
 
-            var solids = new Brush[solidCount];
-            int si = 0;
-            for (int k = 0; k < gathered.Count; k++)
-                if ((gathered[k].Contents & SuperContents.Solid) != 0)
-                    solids[si++] = gathered[k];
-
-            jobs.Add((cx, cy, cz, cellMins, solids));
+            jobs.Add((cx, cy, cz, cellMins, chunkSolids.ToArray()));
         }
 
-        // ---- pass 2 (parallel): voxel sweep per occupied chunk ------------------------------------------
+        // ---- pass 2 (bounded parallel or serial): voxel sweep per occupied chunk ------------------------
         var results = new SdfChunk[jobs.Count];
-        var sync = new object();
-        var pOptions = new ParallelOptions { CancellationToken = ct };
-        Parallel.For(0, jobs.Count, pOptions, i =>
+        if (workerLimit == 1 || jobs.Count <= 1)
         {
-            ct.ThrowIfCancellationRequested();
-            var (cx, cy, cz, cellMins, solids) = jobs[i];
-            SdfChunk chunk = GenerateChunk(cx, cy, cz, cellMins, res, voxel, band, dilate, solids);
-            results[i] = chunk;
-            if (onChunk != null)
-                lock (sync) { onChunk(chunk); }
-        });
+            for (int i = 0; i < jobs.Count; i++)
+            {
+                ct.ThrowIfCancellationRequested();
+                var (cx, cy, cz, cellMins, solids) = jobs[i];
+                SdfChunk chunk = GenerateChunk(cx, cy, cz, cellMins, res, voxel, band, dilate, solids, ct);
+                results[i] = chunk;
+                onChunk?.Invoke(chunk);
+            }
+        }
+        else
+        {
+            var sync = new object();
+            var pOptions = new ParallelOptions
+            {
+                CancellationToken = ct,
+                MaxDegreeOfParallelism = workerLimit,
+            };
+            Parallel.For(0, jobs.Count, pOptions, i =>
+            {
+                ct.ThrowIfCancellationRequested();
+                var (cx, cy, cz, cellMins, solids) = jobs[i];
+                SdfChunk chunk = GenerateChunk(cx, cy, cz, cellMins, res, voxel, band, dilate, solids, ct);
+                results[i] = chunk;
+                if (onChunk != null)
+                    lock (sync) { onChunk(chunk); }
+            });
+        }
 
         for (int i = 0; i < results.Length; i++)
             field.Chunks.Add(results[i]);
@@ -143,48 +186,187 @@ public sealed class SdfGenerator
         return field;
     }
 
+    private const int TileSize = 8;
+
     /// <summary>
     /// Voxel sweep for one chunk: Res³ signed distances (X fastest, then Y, then Z) to the union of
     /// <paramref name="solids"/>, dilated and band-clamped (§A.3 steps 3-5). Voxel centers are at
     /// cellMins + (i+0.5)*voxel so samples sit in the middle of each voxel cell.
+    /// Bins brushes into coarse 8³ voxel tiles expanded by <paramref name="band"/> so empty tiles fill in
+    /// O(1) and occupied tiles test only nearby brushes — mathematically identical to testing every brush
+    /// since distances are initialized to <paramref name="band"/>.
     /// </summary>
     private static SdfChunk GenerateChunk(int cx, int cy, int cz, Vector3 cellMins, int res, float voxel,
-        float band, float dilate, Brush[] solids)
+        float band, float dilate, PreparedBrush[] solids, CancellationToken ct)
     {
         var dist = new float[res * res * res];
 
-        for (int z = 0; z < res; z++)
-        {
-            float wz = cellMins.Z + (z + 0.5f) * voxel;
-            int zBase = z * res * res;
-            for (int y = 0; y < res; y++)
-            {
-                float wy = cellMins.Y + (y + 0.5f) * voxel;
-                int yBase = zBase + y * res;
-                for (int x = 0; x < res; x++)
-                {
-                    float wx = cellMins.X + (x + 0.5f) * voxel;
-                    var p = new Vector3(wx, wy, wz);
+        // Value produced when no brush is within `band` of a voxel (matches the un-optimized loop exactly).
+        float emptyVal = FinalizeDistance(band, voxel, band, dilate);
 
-                    // min signed distance over the gathered solid brushes (union of convex polytopes).
-                    float best = band;
-                    for (int b = 0; b < solids.Length; b++)
+        if (solids.Length == 0)
+        {
+            Array.Fill(dist, emptyVal);
+            return new SdfChunk
+            {
+                Cx = cx, Cy = cy, Cz = cz,
+                Res = res,
+                Flags = 0,
+                Distances = dist,
+                CellMins = cellMins,
+            };
+        }
+
+        int tilesPerAxis = (res + TileSize - 1) / TileSize;
+        int tileCount = tilesPerAxis * tilesPerAxis * tilesPerAxis;
+        var tileBrushes = new List<PreparedBrush>?[tileCount];
+        float tileWorldSize = TileSize * voxel;
+        float invTileWorldSize = 1f / tileWorldSize;
+
+        // Invert binning: for each brush, add it only to the tiles whose AABB comes within `band`.
+        // Voxel centers in tile t span [cellMins + (t*TileSize + 0.5)*voxel, cellMins + ((t+1)*TileSize - 0.5)*voxel].
+        // Using the full tile bounds [t*tileWorldSize, (t+1)*tileWorldSize] is a strict superset (conservative).
+        float margin = band + 1e-3f;
+        for (int b = 0; b < solids.Length; b++)
+        {
+            PreparedBrush pb = solids[b];
+            int tx0 = (int)MathF.Floor((pb.Mins.X - margin - cellMins.X) * invTileWorldSize);
+            int tx1 = (int)MathF.Floor((pb.Maxs.X + margin - cellMins.X) * invTileWorldSize);
+            if (tx1 < 0 || tx0 >= tilesPerAxis) continue;
+
+            int ty0 = (int)MathF.Floor((pb.Mins.Y - margin - cellMins.Y) * invTileWorldSize);
+            int ty1 = (int)MathF.Floor((pb.Maxs.Y + margin - cellMins.Y) * invTileWorldSize);
+            if (ty1 < 0 || ty0 >= tilesPerAxis) continue;
+
+            int tz0 = (int)MathF.Floor((pb.Mins.Z - margin - cellMins.Z) * invTileWorldSize);
+            int tz1 = (int)MathF.Floor((pb.Maxs.Z + margin - cellMins.Z) * invTileWorldSize);
+            if (tz1 < 0 || tz0 >= tilesPerAxis) continue;
+
+            if (tx0 < 0) tx0 = 0;
+            if (tx1 >= tilesPerAxis) tx1 = tilesPerAxis - 1;
+            if (ty0 < 0) ty0 = 0;
+            if (ty1 >= tilesPerAxis) ty1 = tilesPerAxis - 1;
+            if (tz0 < 0) tz0 = 0;
+            if (tz1 >= tilesPerAxis) tz1 = tilesPerAxis - 1;
+
+            for (int tz = tz0; tz <= tz1; tz++)
+            {
+                int tzBase = tz * tilesPerAxis * tilesPerAxis;
+                for (int ty = ty0; ty <= ty1; ty++)
+                {
+                    int tyBase = tzBase + ty * tilesPerAxis;
+                    for (int tx = tx0; tx <= tx1; tx++)
                     {
-                        float d = SignedDistanceToBrush(p, solids[b]);
-                        if (d < best) best = d;
+                        int idx = tyBase + tx;
+                        (tileBrushes[idx] ??= new List<PreparedBrush>(4)).Add(pb);
+                    }
+                }
+            }
+        }
+
+        // Once best <= deepInteriorStop, FinalizeDistance(best) is guaranteed to clamp to -band.
+        float deepInteriorStop = dilate - band;
+
+        for (int tz = 0; tz < tilesPerAxis; tz++)
+        {
+            ct.ThrowIfCancellationRequested();
+            int zStart = tz * TileSize;
+            int zEnd = Math.Min(zStart + TileSize, res);
+            int tzBase = tz * tilesPerAxis * tilesPerAxis;
+
+            for (int ty = 0; ty < tilesPerAxis; ty++)
+            {
+                int yStart = ty * TileSize;
+                int yEnd = Math.Min(yStart + TileSize, res);
+                int tyBase = tzBase + ty * tilesPerAxis;
+
+                for (int tx = 0; tx < tilesPerAxis; tx++)
+                {
+                    int xStart = tx * TileSize;
+                    int xEnd = Math.Min(xStart + TileSize, res);
+                    List<PreparedBrush>? bucket = tileBrushes[tyBase + tx];
+
+                    if (bucket is null)
+                    {
+                        for (int z = zStart; z < zEnd; z++)
+                        {
+                            int zBase = z * res * res;
+                            for (int y = yStart; y < yEnd; y++)
+                            {
+                                dist.AsSpan(zBase + y * res + xStart, xEnd - xStart).Fill(emptyVal);
+                            }
+                        }
+                        continue;
                     }
 
-                    // §A.3 step 4 thickness dilation: subtract dilate (= 0.5*voxel + Thickness). Then clamp the
-                    // interior of any hit surface to ≤ -voxel so a sub-voxel wall/grate reads ≥1 voxel thick.
-                    best -= dilate;
-                    if (best < 0f && best > -voxel)
-                        best = -voxel;
+                    int bCount = bucket.Count;
+                    for (int z = zStart; z < zEnd; z++)
+                    {
+                        float wz = cellMins.Z + (z + 0.5f) * voxel;
+                        int zBase = z * res * res;
+                        for (int y = yStart; y < yEnd; y++)
+                        {
+                            float wy = cellMins.Y + (y + 0.5f) * voxel;
+                            int yBase = zBase + y * res;
+                            for (int x = xStart; x < xEnd; x++)
+                            {
+                                float wx = cellMins.X + (x + 0.5f) * voxel;
+                                var p = new Vector3(wx, wy, wz);
 
-                    // §A.3 step 2/5: clamp to ±band (Godot only needs accuracy near surfaces).
-                    if (best > band) best = band;
-                    else if (best < -band) best = -band;
+                                float best = band;
+                                for (int b = 0; b < bCount; b++)
+                                {
+                                    PreparedBrush pb = bucket[b];
 
-                    dist[yBase + x] = best;
+                                    // Exact AABB lower-bound reject: any point outside the brush's AABB has
+                                    // signed distance >= sqrt(aabbSq) > 0.
+                                    float dx = wx < pb.Mins.X ? pb.Mins.X - wx : (wx > pb.Maxs.X ? wx - pb.Maxs.X : 0f);
+                                    float dy = wy < pb.Mins.Y ? pb.Mins.Y - wy : (wy > pb.Maxs.Y ? wy - pb.Maxs.Y : 0f);
+                                    float dz = wz < pb.Mins.Z ? pb.Mins.Z - wz : (wz > pb.Maxs.Z ? wz - pb.Maxs.Z : 0f);
+                                    float aabbSq = dx * dx + dy * dy + dz * dz;
+
+                                    if (best > 0f)
+                                    {
+                                        if (aabbSq >= best * best)
+                                            continue;
+                                    }
+                                    else if (aabbSq > 0f)
+                                    {
+                                        continue;
+                                    }
+
+                                    float d;
+                                    if (pb.IsPureBox)
+                                    {
+                                        if (aabbSq > 0f)
+                                        {
+                                            d = MathF.Sqrt(aabbSq);
+                                        }
+                                        else
+                                        {
+                                            float ix = MathF.Max(pb.Mins.X - wx, wx - pb.Maxs.X);
+                                            float iy = MathF.Max(pb.Mins.Y - wy, wy - pb.Maxs.Y);
+                                            float iz = MathF.Max(pb.Mins.Z - wz, wz - pb.Maxs.Z);
+                                            d = MathF.Max(ix, MathF.Max(iy, iz));
+                                        }
+                                    }
+                                    else
+                                    {
+                                        d = SignedDistanceToPreparedBrush(p, pb, best);
+                                    }
+
+                                    if (d < best)
+                                    {
+                                        best = d;
+                                        if (best <= deepInteriorStop)
+                                            break;
+                                    }
+                                }
+
+                                dist[yBase + x] = FinalizeDistance(best, voxel, band, dilate);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -199,29 +381,246 @@ public sealed class SdfGenerator
         };
     }
 
+    private static float FinalizeDistance(float best, float voxel, float band, float dilate)
+    {
+        // §A.3 step 4 thickness dilation: subtract dilate (= 0.5*voxel + Thickness). Then clamp the
+        // interior of any hit surface to ≤ -voxel so a sub-voxel wall/grate reads ≥1 voxel thick.
+        best -= dilate;
+        if (best < 0f && best > -voxel)
+            best = -voxel;
+
+        // §A.3 step 2/5: clamp to ±band (Godot only needs accuracy near surfaces).
+        if (best > band) best = band;
+        else if (best < -band) best = -band;
+        return best;
+    }
+
     // =================================================================================================
-    //  Exact signed distance from a point to a convex brush (intersection of its plane half-spaces).
-    //
-    //  Inside (behind every plane): the signed distance is the largest (closest-to-zero, i.e. least
-    //  negative) plane signed distance — that is the negative distance to the nearest face. Convexity
-    //  guarantees this is the true negative distance to the boundary.
-    //
-    //  Outside (in front of ≥1 plane): the closest point lies on the boundary. We take the min over all
-    //  faces of the distance to that face's polygon (point clamped into the convex face polygon). The face
-    //  polygon is the subset of the brush's corner Points lying on that plane, ordered around the face
-    //  normal. This also covers edge/vertex closest features (a clamp to the polygon boundary lands on the
-    //  shared edge/vertex). Mirrors DP's convex-brush nearest-feature reasoning (collision.c brush tests).
+    //  Precomputed convex brush representation (built once per unique Brush before pass 2).
     // =================================================================================================
-    private static float SignedDistanceToBrush(Vector3 p, Brush brush)
+
+    private sealed class PreparedFace
+    {
+        public Vector3 Normal;
+        public float Dist;
+        public Vector3[] Verts = Array.Empty<Vector3>();
+        public Vector3[] OutwardNormals = Array.Empty<Vector3>();
+        public Vector3[] EdgeDirs = Array.Empty<Vector3>();
+        public float[] EdgeInvLen2 = Array.Empty<float>();
+        public bool IsDegenerate;
+    }
+
+    private sealed class PreparedBrush
+    {
+        public Vector3 Mins;
+        public Vector3 Maxs;
+        public bool IsPureBox;
+        public bool IsPointBrush;
+        public Vector3 PointOrigin;
+        public BrushPlane[] Sides = Array.Empty<BrushPlane>();
+        public PreparedFace[] Faces = Array.Empty<PreparedFace>();
+    }
+
+    private const float OnPlaneEps = 0.1f;
+
+    private static PreparedBrush? PrepareBrush(Brush brush)
     {
         BrushPlane[] sides = brush.Sides;
+        Vector3[] points = brush.Points;
+
         if (sides.Length == 0)
         {
-            // Degenerate point brush (FromBox mins==maxs). Distance to that single point.
-            return brush.Points.Length > 0 ? Vector3.Distance(p, brush.Points[0]) : float.MaxValue;
+            if (points.Length == 0)
+                return null;
+            return new PreparedBrush
+            {
+                Mins = points[0],
+                Maxs = points[0],
+                IsPointBrush = true,
+                PointOrigin = points[0],
+            };
         }
 
-        // inside-all-planes test → negative signed distance = max plane signed distance.
+        Vector3 mins = brush.Mins;
+        Vector3 maxs = brush.Maxs;
+        if (points.Length > 0 && mins == Vector3.Zero && maxs == Vector3.Zero)
+        {
+            mins = maxs = points[0];
+            for (int i = 1; i < points.Length; i++)
+            {
+                mins = Vector3.Min(mins, points[i]);
+                maxs = Vector3.Max(maxs, points[i]);
+            }
+        }
+
+        if (IsExactAxisAlignedBox(sides, mins, maxs))
+        {
+            return new PreparedBrush
+            {
+                Mins = mins,
+                Maxs = maxs,
+                IsPureBox = true,
+            };
+        }
+
+        var faces = new List<PreparedFace>(sides.Length);
+        const int StackCap = 64;
+        Span<Vector3> polyStack = stackalloc Vector3[StackCap];
+        Span<float> angStack = stackalloc float[StackCap];
+
+        for (int s = 0; s < sides.Length; s++)
+        {
+            BrushPlane plane = sides[s];
+            Vector3 n = plane.Normal;
+
+            Span<Vector3> poly = points.Length <= StackCap ? polyStack : new Vector3[points.Length];
+            int count = 0;
+            Vector3 centroid = Vector3.Zero;
+            for (int i = 0; i < points.Length; i++)
+            {
+                if (MathF.Abs(Vector3.Dot(n, points[i]) - plane.Dist) <= OnPlaneEps)
+                {
+                    poly[count] = points[i];
+                    centroid += points[i];
+                    count++;
+                }
+            }
+
+            if (count == 0)
+                continue;
+
+            if (count < 3)
+            {
+                var verts = new Vector3[count];
+                for (int i = 0; i < count; i++) verts[i] = poly[i];
+                faces.Add(new PreparedFace
+                {
+                    Normal = n,
+                    Dist = plane.Dist,
+                    Verts = verts,
+                    IsDegenerate = true,
+                });
+                continue;
+            }
+
+            centroid /= count;
+
+            // Order the face corners CCW around the plane normal so the inside-edge test is consistent.
+            Vector3 u = Vector3.Cross(n, MathF.Abs(n.Z) < 0.9f ? new Vector3(0, 0, 1) : new Vector3(1, 0, 0));
+            float ulen2 = u.LengthSquared();
+            if (ulen2 < 1e-12f) u = new Vector3(1, 0, 0); else u *= 1f / MathF.Sqrt(ulen2);
+            Vector3 v = Vector3.Cross(n, u);
+
+            Span<float> ang = count <= StackCap ? angStack : new float[count];
+            for (int i = 0; i < count; i++)
+            {
+                Vector3 r = poly[i] - centroid;
+                ang[i] = MathF.Atan2(Vector3.Dot(r, v), Vector3.Dot(r, u));
+            }
+            for (int i = 1; i < count; i++)
+            {
+                float a = ang[i];
+                Vector3 pt = poly[i];
+                int j = i - 1;
+                while (j >= 0 && ang[j] > a)
+                {
+                    ang[j + 1] = ang[j];
+                    poly[j + 1] = poly[j];
+                    j--;
+                }
+                ang[j + 1] = a;
+                poly[j + 1] = pt;
+            }
+
+            var orderedVerts = new Vector3[count];
+            var outward = new Vector3[count];
+            var edgeDirs = new Vector3[count];
+            var edgeInvLen2 = new float[count];
+
+            for (int i = 0; i < count; i++)
+                orderedVerts[i] = poly[i];
+
+            for (int i = 0; i < count; i++)
+            {
+                Vector3 a = orderedVerts[i];
+                Vector3 b = orderedVerts[(i + 1) % count];
+                Vector3 edge = b - a;
+                edgeDirs[i] = edge;
+                outward[i] = Vector3.Cross(edge, n);
+                float len2 = edge.LengthSquared();
+                edgeInvLen2[i] = len2 < 1e-12f ? 0f : 1f / len2;
+            }
+
+            faces.Add(new PreparedFace
+            {
+                Normal = n,
+                Dist = plane.Dist,
+                Verts = orderedVerts,
+                OutwardNormals = outward,
+                EdgeDirs = edgeDirs,
+                EdgeInvLen2 = edgeInvLen2,
+                IsDegenerate = false,
+            });
+        }
+
+        return new PreparedBrush
+        {
+            Mins = mins,
+            Maxs = maxs,
+            IsPureBox = false,
+            Sides = sides,
+            Faces = faces.ToArray(),
+        };
+    }
+
+    private static bool IsExactAxisAlignedBox(BrushPlane[] sides, Vector3 mins, Vector3 maxs)
+    {
+        if (sides.Length != 6 || mins.X > maxs.X || mins.Y > maxs.Y || mins.Z > maxs.Z)
+            return false;
+
+        int mask = 0;
+        const float NormalEps = 1e-5f;
+        const float DistEps = 1e-4f;
+
+        for (int i = 0; i < 6; i++)
+        {
+            Vector3 n = sides[i].Normal;
+            float d = sides[i].Dist;
+
+            if (MathF.Abs(n.X - 1f) <= NormalEps && MathF.Abs(n.Y) <= NormalEps && MathF.Abs(n.Z) <= NormalEps &&
+                MathF.Abs(d - maxs.X) <= DistEps)
+                mask |= 1;
+            else if (MathF.Abs(n.X + 1f) <= NormalEps && MathF.Abs(n.Y) <= NormalEps && MathF.Abs(n.Z) <= NormalEps &&
+                     MathF.Abs(d + mins.X) <= DistEps)
+                mask |= 2;
+            else if (MathF.Abs(n.Y - 1f) <= NormalEps && MathF.Abs(n.X) <= NormalEps && MathF.Abs(n.Z) <= NormalEps &&
+                     MathF.Abs(d - maxs.Y) <= DistEps)
+                mask |= 4;
+            else if (MathF.Abs(n.Y + 1f) <= NormalEps && MathF.Abs(n.X) <= NormalEps && MathF.Abs(n.Z) <= NormalEps &&
+                     MathF.Abs(d + mins.Y) <= DistEps)
+                mask |= 8;
+            else if (MathF.Abs(n.Z - 1f) <= NormalEps && MathF.Abs(n.X) <= NormalEps && MathF.Abs(n.Y) <= NormalEps &&
+                     MathF.Abs(d - maxs.Z) <= DistEps)
+                mask |= 16;
+            else if (MathF.Abs(n.Z + 1f) <= NormalEps && MathF.Abs(n.X) <= NormalEps && MathF.Abs(n.Y) <= NormalEps &&
+                     MathF.Abs(d + mins.Z) <= DistEps)
+                mask |= 32;
+            else
+                return false;
+        }
+
+        return mask == 63;
+    }
+
+    // =================================================================================================
+    //  Exact signed distance from a point to a prepared convex brush.
+    // =================================================================================================
+    private static float SignedDistanceToPreparedBrush(Vector3 p, PreparedBrush brush, float currentBest)
+    {
+        if (brush.IsPointBrush)
+            return Vector3.Distance(p, brush.PointOrigin);
+
+        BrushPlane[] sides = brush.Sides;
         float maxPlane = float.NegativeInfinity;
         bool inside = true;
         for (int i = 0; i < sides.Length; i++)
@@ -233,107 +632,60 @@ public sealed class SdfGenerator
         if (inside)
             return maxPlane; // ≤ 0; the nearest face is at -maxPlane below
 
-        // Outside: nearest point on the brush surface. Min over faces of point-to-face-polygon distance.
-        Vector3[] points = brush.Points;
-        float best = float.MaxValue;
-        for (int i = 0; i < sides.Length; i++)
+        // Already inside another brush (currentBest <= 0): an outside distance (> 0) cannot improve best.
+        if (currentBest <= 0f)
+            return float.MaxValue;
+
+        // Outside: nearest point lies on a front-facing face (within OnPlaneEps for numeric robustness).
+        PreparedFace[] faces = brush.Faces;
+        float bestSq = currentBest * currentBest;
+        bool found = false;
+
+        for (int i = 0; i < faces.Length; i++)
         {
-            float d = DistanceToFacePolygon(p, sides[i], points);
-            if (d < best) best = d;
-        }
-        return best;
-    }
+            PreparedFace face = faces[i];
+            float signed = Vector3.Dot(face.Normal, p) - face.Dist;
+            if (signed < -OnPlaneEps)
+                continue;
+            if (signed > 0f && signed * signed >= bestSq)
+                continue;
 
-    private const float OnPlaneEps = 0.1f;
-
-    /// <summary>
-    /// Distance from <paramref name="p"/> to the convex face polygon on <paramref name="plane"/> — the subset
-    /// of brush <paramref name="points"/> lying on the plane. Projects p onto the plane; if the projection is
-    /// inside the polygon, the distance is just the perpendicular distance; otherwise it's the distance to the
-    /// nearest polygon edge (segment). A face with &lt;3 on-plane points falls back to nearest-vertex distance.
-    /// </summary>
-    private static float DistanceToFacePolygon(Vector3 p, BrushPlane plane, Vector3[] points)
-    {
-        Vector3 n = plane.Normal;
-
-        // Collect on-plane vertices (the face's corners) and their centroid. A convex brush face has very few
-        // corners; a fixed stack buffer covers every real case, with a heap fallback for pathological brushes.
-        // (Separate statements — a stackalloc inside a conditional expression isn't a valid span source.)
-        const int StackCap = 64;
-        Span<Vector3> polyStack = stackalloc Vector3[StackCap];
-        Span<Vector3> poly = points.Length <= StackCap ? polyStack : new Vector3[points.Length];
-        int count = 0;
-        Vector3 centroid = Vector3.Zero;
-        for (int i = 0; i < points.Length; i++)
-        {
-            if (MathF.Abs(Vector3.Dot(n, points[i]) - plane.Dist) <= OnPlaneEps)
+            float dSq = DistanceSquaredToPreparedFace(p, face, signed);
+            if (dSq < bestSq)
             {
-                poly[count] = points[i];
-                centroid += points[i];
-                count++;
+                bestSq = dSq;
+                found = true;
             }
         }
 
-        if (count == 0)
-            return float.MaxValue; // shouldn't happen for a closed brush; caller mins it away
-        if (count < 3)
+        return found ? MathF.Sqrt(bestSq) : float.MaxValue;
+    }
+
+    private static float DistanceSquaredToPreparedFace(Vector3 p, PreparedFace face, float signed)
+    {
+        Vector3[] verts = face.Verts;
+        int count = verts.Length;
+
+        if (face.IsDegenerate)
         {
-            // Degenerate face (edge or vertex): nearest of those points.
             float dv = float.MaxValue;
             for (int i = 0; i < count; i++)
             {
-                float d = Vector3.Distance(p, poly[i]);
+                float d = Vector3.DistanceSquared(p, verts[i]);
                 if (d < dv) dv = d;
             }
             return dv;
         }
-        centroid /= count;
-
-        // Order the face corners CCW around the plane normal so the inside-edge test is consistent.
-        // Build an in-plane basis (u,v) and sort by angle about the centroid.
-        Vector3 u = Vector3.Cross(n, Math.Abs(n.Z) < 0.9f ? new Vector3(0, 0, 1) : new Vector3(1, 0, 0));
-        float ulen2 = u.LengthSquared();
-        if (ulen2 < 1e-12f) u = new Vector3(1, 0, 0); else u *= 1f / MathF.Sqrt(ulen2);
-        Vector3 v = Vector3.Cross(n, u);
-
-        Span<float> angStack = stackalloc float[StackCap];
-        Span<float> ang = count <= StackCap ? angStack : new float[count];
-        for (int i = 0; i < count; i++)
-        {
-            Vector3 r = poly[i] - centroid;
-            ang[i] = MathF.Atan2(Vector3.Dot(r, v), Vector3.Dot(r, u));
-        }
-        // simple insertion sort (faces have very few corners)
-        for (int i = 1; i < count; i++)
-        {
-            float a = ang[i];
-            Vector3 pt = poly[i];
-            int j = i - 1;
-            while (j >= 0 && ang[j] > a)
-            {
-                ang[j + 1] = ang[j];
-                poly[j + 1] = poly[j];
-                j--;
-            }
-            ang[j + 1] = a;
-            poly[j + 1] = pt;
-        }
 
         // Project p onto the plane.
-        float signed = Vector3.Dot(n, p) - plane.Dist;
-        Vector3 proj = p - n * signed;
+        Vector3 proj = p - face.Normal * signed;
+        Vector3[] outward = face.OutwardNormals;
 
-        // Is the projection inside the convex polygon? (all cross products same sign about n)
+        // Is the projection inside the convex polygon?
         bool insidePoly = true;
         for (int i = 0; i < count; i++)
         {
-            Vector3 a = poly[i];
-            Vector3 b = poly[(i + 1) % count];
-            Vector3 edge = b - a;
-            Vector3 toP = proj - a;
-            // outward edge normal in-plane = cross(edge, n); proj inside if Dot(toP, outwardN) <= 0
-            Vector3 outward = Vector3.Cross(edge, n);
-            if (Vector3.Dot(toP, outward) > 1e-4f)
+            if (Vector3.Dot(proj - verts[i], outward[i]) > 1e-4f)
             {
                 insidePoly = false;
                 break;
@@ -341,30 +693,31 @@ public sealed class SdfGenerator
         }
 
         if (insidePoly)
-            return MathF.Abs(signed); // perpendicular distance to the face
+            return signed * signed; // perpendicular distance squared to the face
 
         // Otherwise nearest point on the polygon boundary (min over edge segments).
-        float best = float.MaxValue;
+        Vector3[] edgeDirs = face.EdgeDirs;
+        float[] edgeInvLen2 = face.EdgeInvLen2;
+        float bestSq = float.MaxValue;
         for (int i = 0; i < count; i++)
         {
-            Vector3 a = poly[i];
-            Vector3 b = poly[(i + 1) % count];
-            float d = DistanceToSegment(p, a, b);
-            if (d < best) best = d;
+            Vector3 a = verts[i];
+            float invLen2 = edgeInvLen2[i];
+            float dSq;
+            if (invLen2 == 0f)
+            {
+                dSq = Vector3.DistanceSquared(p, a);
+            }
+            else
+            {
+                Vector3 ab = edgeDirs[i];
+                float t = Vector3.Dot(p - a, ab) * invLen2;
+                if (t < 0f) t = 0f; else if (t > 1f) t = 1f;
+                Vector3 diff = p - (a + ab * t);
+                dSq = diff.LengthSquared();
+            }
+            if (dSq < bestSq) bestSq = dSq;
         }
-        return best;
-    }
-
-    /// <summary>Distance from <paramref name="p"/> to segment [<paramref name="a"/>,<paramref name="b"/>].</summary>
-    private static float DistanceToSegment(Vector3 p, Vector3 a, Vector3 b)
-    {
-        Vector3 ab = b - a;
-        float len2 = ab.LengthSquared();
-        if (len2 < 1e-12f)
-            return Vector3.Distance(p, a);
-        float t = Vector3.Dot(p - a, ab) / len2;
-        if (t < 0f) t = 0f; else if (t > 1f) t = 1f;
-        Vector3 closest = a + ab * t;
-        return Vector3.Distance(p, closest);
+        return bestSq;
     }
 }

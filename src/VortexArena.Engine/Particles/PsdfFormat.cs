@@ -204,19 +204,16 @@ public static class PsdfFile
     /// <summary>Deflate a float array as R16F (System.Half) little-endian, return the compressed bytes.</summary>
     private static byte[] DeflateHalfArray(float[] values)
     {
+        byte[] raw = new byte[values.Length * 2];
+        for (int i = 0; i < values.Length; i++)
+        {
+            ushort bits = BitConverter.HalfToUInt16Bits((Half)values[i]);
+            raw[i * 2] = (byte)(bits & 0xFF);
+            raw[i * 2 + 1] = (byte)(bits >> 8);
+        }
         using var outMs = new MemoryStream();
         using (var deflate = new DeflateStream(outMs, CompressionLevel.Optimal, leaveOpen: true))
-        {
-            Span<byte> two = stackalloc byte[2];
-            foreach (float f in values)
-            {
-                Half h = (Half)f;
-                ushort bits = BitConverter.HalfToUInt16Bits(h);
-                two[0] = (byte)(bits & 0xFF);
-                two[1] = (byte)(bits >> 8);
-                deflate.Write(two);
-            }
-        }
+            deflate.Write(raw, 0, raw.Length);
         return outMs.ToArray();
     }
 

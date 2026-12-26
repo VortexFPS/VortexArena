@@ -469,11 +469,15 @@ public class BotLiveLoopTests
     {
         var world = new GameWorld(FlatFloor(), SpawnDicts(
             new Vector3(-256f, 0f, 32f), new Vector3(256f, 0f, 32f), new Vector3(0f, 320f, 32f)));
-        world.Boot("dm");
+        // Pin classic HavocBot steering here (same as CombatMoveMagnitudes): this test covers the T39
+        // HavocBot live-loop wiring, not the neural locomotor (which defaults on via bot_neural=1).
+        world.Boot("dm", applyStartupOverrides: cv => cv.Set("bot_neural", "0"));
         // QC: with zero real clients bots only stay when bot_join_empty is set (bot.qc:644).
         Cvars.Set("bot_join_empty", "1");
         Cvars.Set("bot_number", "2");
         Cvars.Set("skill", "8");
+        Cvars.Set("bot_nofire", "0");
+        Cvars.Set("_independent_players", "0");
         // Stated rather than inherited. Cvars is global and this assembly runs with
         // DisableTestParallelization, so an earlier test's leftovers are this test's starting state — and
         // xunit does not promise an order. A leaked `bot_wander_enable 0` (BotUnstuckTests, since fixed to
@@ -517,7 +521,7 @@ public class BotLiveLoopTests
         {
             foreach (BotBrain b in world.Bots.Brains)
             {
-                anyAttack |= b.LastInput.ButtonAttack1;
+                anyAttack |= b.LastInput.ButtonAttack1 || b.LastInput.ButtonAttack2;
                 anyEnemy |= b.Enemy is not null;
             }
             for (int i = 0; i < world.Bots.Brains.Count && i < 2; i++)

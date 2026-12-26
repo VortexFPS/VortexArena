@@ -857,4 +857,227 @@ public sealed class DecorRendererModelTests
         Assert.Equal(pieceCount * 4, res.TotalVertices);
         Assert.All(res.Batches, b => Assert.True(b.VertexCount <= DecorMeshBatcher.MaxBatchVertices));
     }
+
+    // =============================================================================================
+    //  6. Cross-Room Skin Batching, Per-Vertex Landing Levels & Shadow Block Guards (W2-A)
+    // =============================================================================================
+
+    [Fact]
+    public void SkinBatcher_MergesNearbyRoomsWithDistinctLevelsAndRailHeights_AndEncodesPerVertexLevels()
+    {
+        var doc = new VmapDocument();
+        // Room 1 and Room 2 are nearby (< 2560u apart); Room 3 is far away (> 2560u away).
+        VmapBrush b1 = MakeBox(1, new Vector3(0, 0, 0), new Vector3(128, 128, 128));
+        VmapBrush b2 = MakeBox(2, new Vector3(384, 0, 0), new Vector3(512, 128, 128));
+        VmapBrush b3 = MakeBox(3, new Vector3(3200, 0, 0), new Vector3(3328, 128, 128));
+        doc.Brushes.AddRange([b1, b2, b3]);
+
+        var spec = new DecorRoleMaterialSpec
+        {
+            Role = SurfaceRole.WallMain,
+            BaseTexture = "textures/stone/wall01",
+            TexScale = 1f,
+        };
+        var baseFinish = new DecorFinish(
+            Profile: "ashlar",
+            Texture: "",
+            Accent: Vector3.One,
+            Pitch: 128f,
+            Detail: 0.9f,
+            Material: DecorMaterialSet.Travertine,
+            Palette: "stone_keep");
+
+        var s1 = new DecorSolvedSurface
+        {
+            RoomId = 1,
+            SurfaceRunId = 1,
+            SourceFaces = [(1, 0)],
+            SurfaceRole = SurfaceRole.WallMain,
+            ResolvedMaterial = spec,
+            Finish = baseFinish with { Levels = new Vector3(0f, 128f, 256f), Rail = 44f, Broad = true, District = 0 },
+        };
+        var s2 = new DecorSolvedSurface
+        {
+            RoomId = 2,
+            SurfaceRunId = 2,
+            SourceFaces = [(2, 0)],
+            SurfaceRole = SurfaceRole.WallMain,
+            ResolvedMaterial = spec,
+            // Different room, different landing_z, different positive rail magnitude, different Broad/District -> must merge with s1!
+            Finish = baseFinish with { Levels = new Vector3(64f, 192f, 320f), Rail = 58f, Broad = false, District = 1 },
+        };
+        var s3 = new DecorSolvedSurface
+        {
+            RoomId = 3,
+            SurfaceRunId = 3,
+            SourceFaces = [(3, 0)],
+            SurfaceRole = SurfaceRole.WallMain,
+            ResolvedMaterial = spec,
+            // Beyond the 2560u spatial cell -> must stay in its own batch for coarse culling.
+            Finish = baseFinish with { Levels = new Vector3(0f, 128f, 256f), Rail = 44f },
+        };
+
+        DecorSkinBatch[] batches = DecorSkinBatcher.Build(doc, [s1, s2, s3]).ToArray();
+        Assert.Equal(2, batches.Length);
+
+        DecorSkinBatch merged = Assert.Single(batches, b => b.Runs.Length == 2);
+        Assert.Equal(merged.Skin.VerticesQuake.Count, merged.Skin.Plan.Count);
+        Assert.Contains(merged.Skin.Plan, p => p == new Vector4(0f, 128f, 256f, 0f));
+        Assert.Contains(merged.Skin.Plan, p => p == new Vector4(64f, 192f, 320f, 0f));
+
+        // Every triangle in the merged batch keeps its own face's landing_z uniformly across its 3 vertices.
+        foreach (int[] tri in merged.Skin.Indices.Chunk(3))
+        {
+            Assert.Equal(merged.Skin.Plan[tri[0]], merged.Skin.Plan[tri[1]]);
+            Assert.Equal(merged.Skin.Plan[tri[0]], merged.Skin.Plan[tri[2]]);
+        }
+    }
+
+    [Fact]
+    public void SkinBatcher_KeepsFloorRampCeilingWallRolesAndRailSignDistinct()
+    {
+        var doc = new VmapDocument();
+        doc.Brushes.Add(MakeBox(1, Vector3.Zero, new Vector3(128, 128, 128)));
+
+        var spec = new DecorRoleMaterialSpec { Role = SurfaceRole.Floor, BaseTexture = "textures/stone/floor01" };
+        var finish = new DecorFinish("slab", "", Vector3.One, 128f, 0.9f, DecorMaterialSet.Slate, "stone_keep");
+
+        DecorSolvedSurface Make(int id, int face, SurfaceRole role, float rail) => new()
+        {
+            RoomId = 1,
+            SurfaceRunId = id,
+            SourceFaces = [(1, face)],
+            SurfaceRole = role,
+            ResolvedMaterial = spec,
+            Finish = finish with { Rail = rail },
+        };
+
+        // Floor, Ramp, Ceiling (+rail), Ceiling (-rail), WallMain must stay in separate role/rail-sign batches
+        // so DecorElevation.PaintLevels, DecorRoomLight.Reflections, DecorRadiance.Tone, and negative-rail soffits stay exact.
+        var inputs = new[]
+        {
+            Make(1, 4, SurfaceRole.Floor, 48f),
+            Make(2, 0, SurfaceRole.Ramp, 48f),
+            Make(3, 5, SurfaceRole.Ceiling, 48f),
+            Make(4, 1, SurfaceRole.Ceiling, -1f),
+            Make(5, 2, SurfaceRole.WallMain, 48f),
+        };
+
+        DecorSkinBatch[] batches = DecorSkinBatcher.Build(doc, inputs).ToArray();
+        Assert.Equal(5, batches.Length);
+    }
+
+    [Fact]
+    public void SkinBatcher_PreservesFloorPlanCoordinatesAndSkipsLevelsOnNaturalGround()
+    {
+        var doc = new VmapDocument();
+        doc.Brushes.Add(MakeBox(1, Vector3.Zero, new Vector3(128, 128, 128)));
+
+        var spec = new DecorRoleMaterialSpec { Role = SurfaceRole.Floor, BaseTexture = "textures/stone/floor01" };
+        var rockFinish = new DecorFinish("cliff", "", Vector3.One, 128f, 0.9f, DecorMaterialSet.Rock, "stone_keep");
+        var floorFinish = new DecorFinish("slab", "", Vector3.One, 128f, 0.9f, DecorMaterialSet.Slate, "stone_keep")
+        {
+            Levels = new Vector3(0f, 128f, 256f),
+        };
+
+        var rock = new DecorSolvedSurface
+        {
+            RoomId = 1,
+            SurfaceRunId = 1,
+            SourceFaces = [(1, 0)],
+            SurfaceRole = SurfaceRole.WallMain,
+            ResolvedMaterial = spec,
+            Finish = rockFinish,
+        };
+        var plannedFloor = new DecorSolvedSurface
+        {
+            RoomId = 1,
+            SurfaceRunId = 2,
+            SourceFaces = [(1, 4)],
+            SurfaceRole = SurfaceRole.Floor,
+            ResolvedMaterial = spec,
+            Finish = floorFinish,
+            Plan = new DecorPlanFrame(Vector2.Zero, new Vector2(64f, 64f), 4f, true),
+        };
+
+        DecorSkinBatch[] batches = DecorSkinBatcher.Build(doc, [rock, plannedFloor]).ToArray();
+        Assert.Equal(2, batches.Length);
+
+        DecorSkinBatch rockBatch = Assert.Single(batches, b => b.Runs[0].SurfaceRunId == 1);
+        Assert.Empty(rockBatch.Skin.Plan);
+
+        DecorSkinBatch floorBatch = Assert.Single(batches, b => b.Runs[0].SurfaceRunId == 2);
+        Assert.Equal(floorBatch.Skin.VerticesQuake.Count, floorBatch.Skin.Plan.Count);
+        // Must hold floor-plan coordinates from Plan.At(v), NOT floorFinish.Levels!
+        Assert.DoesNotContain(floorBatch.Skin.Plan, p => p == new Vector4(0f, 128f, 256f, 0f));
+    }
+
+    [Fact]
+    public void BatchingShaderAndShadowBlockContracts_AreWiredAcrossRendererAndVmapBuilder()
+    {
+        string repoRoot = TestPaths.RepoRoot;
+        string shaderSrc = File.ReadAllText(Path.Combine(repoRoot, "game", "decor", "EditorDecorShader.cs"));
+        string rendererSrc = File.ReadAllText(Path.Combine(repoRoot, "game", "decor", "DecorRenderer.cs"));
+        string vmapSrc = File.ReadAllText(Path.Combine(repoRoot, "game", "vmap", "VmapMapBuilder.cs"));
+        string vmapBgSrc = File.ReadAllText(Path.Combine(repoRoot, "game", "vmap", "VmapMapBuilder.Background.cs"));
+
+        // Shader supports per-vertex wall landing levels and up to 12 portal reveal jambs for merged skins.
+        Assert.Contains("uniform bool surface_levels = false;", shaderSrc, StringComparison.Ordinal);
+        Assert.Contains("surface_levels ? v_plan.xyz : landing_z", shaderSrc, StringComparison.Ordinal);
+        Assert.Contains("uniform vec4 jamb_centres[12];", shaderSrc, StringComparison.Ordinal);
+
+        // Renderer names cross-room shadow blocks uniquely (no duplicate "RoomShadow" Godot auto-renames)
+        // and guards floor_plan vs surface_levels bindings.
+        Assert.Contains("RoomShadow_{(block.Far ? \"F\" : \"N\")}_", rendererSrc, StringComparison.Ordinal);
+        Assert.Contains("mat.SetShaderParameter(\"surface_levels\", true);", rendererSrc, StringComparison.Ordinal);
+
+        // VmapMapBuilder groups 1024u world cells into coarser shadow super-blocks across sync, background, and dirty paths.
+        Assert.Contains("ShadowBlockOf(", vmapSrc, StringComparison.Ordinal);
+        Assert.Contains("Name = $\"VmapShadow_{block.X}_{block.Y}_{block.Z}\"", vmapSrc, StringComparison.Ordinal);
+        Assert.Contains("RebuildShadowBlocks(", vmapBgSrc, StringComparison.Ordinal);
+        Assert.Contains("RebuildDirtyShadowBlocks(", vmapBgSrc, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void SkinBatcher_SplitsSunlitAndShadedSurfacesWhenTowardSunProvided()
+    {
+        var doc = new VmapDocument();
+        // Room 1: open floor with clear sky above.
+        doc.Brushes.Add(MakeBox(1, new Vector3(0, 0, -32), new Vector3(256, 256, 0)));
+        // Room 2: nearby floor covered by a solid roof blocking overhead sun.
+        doc.Brushes.Add(MakeBox(2, new Vector3(384, 0, -32), new Vector3(640, 256, 0)));
+        doc.Brushes.Add(MakeBox(3, new Vector3(352, -32, 160), new Vector3(672, 288, 192)));
+
+        var spec = new DecorRoleMaterialSpec { Role = SurfaceRole.Floor, BaseTexture = "textures/stone/floor01" };
+        var finish = new DecorFinish("slab", "", Vector3.One, 128f, 0.9f, DecorMaterialSet.Slate, "stone_keep");
+
+        var openFloor = new DecorSolvedSurface
+        {
+            RoomId = 1,
+            SurfaceRunId = 1,
+            SourceFaces = [(1, 4)],
+            SurfaceRole = SurfaceRole.Floor,
+            ResolvedMaterial = spec,
+            Finish = finish,
+        };
+        var roofedFloor = new DecorSolvedSurface
+        {
+            RoomId = 2,
+            SurfaceRunId = 2,
+            SourceFaces = [(2, 4)],
+            SurfaceRole = SurfaceRole.Floor,
+            ResolvedMaterial = spec,
+            Finish = finish,
+        };
+
+        // Without towardSun, both nearby floors merge into 1 batch.
+        Assert.Single(DecorSkinBatcher.Build(doc, [openFloor, roofedFloor]));
+
+        // With overhead sun, sunlit Room 1 and roofed Room 2 stay separate so ShadeFromSun keeps Room 2 on ShadedLayerMask.
+        var sunlitRooms = new HashSet<int>();
+        DecorSkinBatch[] batches = DecorSkinBatcher.Build(doc, [openFloor, roofedFloor], Vector3.UnitZ, sunlitRooms).ToArray();
+        Assert.Equal(2, batches.Length);
+        Assert.Contains(1, sunlitRooms);
+        Assert.DoesNotContain(2, sunlitRooms);
+    }
 }

@@ -1629,7 +1629,8 @@ public sealed class ClientNet : IDisposable
             _ownerTime = serverTime;
             Health = health;
             Armor = armor;
-            ActiveWeaponId = activeWeaponId;
+            // A server mod may add weapons this client has never heard of; to it, such a one is no weapon.
+            ActiveWeaponId = activeWeaponId < Registry<Weapon>.Count ? activeWeaponId : -1;
             RespawnTimeStat = respawnTimeStat;
             OwnerPressedKeys = ownerPressedKeys;
             PunchAngle = punchAngle;
@@ -1907,13 +1908,15 @@ public sealed class ClientNet : IDisposable
         return false;
     }
 
-    /// <summary>Resolve the followed player's view pose, using the latest snapshot if interpolation is unavailable.</summary>
+    /// <summary>Resolve the followed player's view pose on <see cref="PlayerRenderTime"/> (interpolated across
+    /// snapshots, matching <see cref="ClientEntityView"/>), falling back to the latest snapshot when interpolation
+    /// is disabled or unavailable.</summary>
     internal bool TryGetFollowedPose(out NVec3 origin, out NVec3 angles)
     {
         int followId = SpectatingNetId;
         if (followId != 0)
         {
-            if (SampleRemote(followId, LatestServerTime, out origin, out angles))
+            if (SampleRemote(followId, PlayerRenderTime, out origin, out angles))
                 return true;
             if (TryGetViewedState(followId, out var state))
             {

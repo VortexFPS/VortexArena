@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using VortexArena.Engine.Simulation;
 using VortexArena.Modding;
+using VortexArena.Server.Modding;
 
 namespace VortexArena.Game.Modding;
 
@@ -13,8 +14,11 @@ namespace VortexArena.Game.Modding;
 /// A server with <c>sv_mod_module</c> and <c>sv_mod_packs</c> both empty - the default - has no bridge
 /// (<see cref="TryCreate"/> returns null), creates no peers and sends no mod frames, so its traffic is
 /// byte for byte what it was before this existed.
+///
+/// It is also what the server's own mods (<c>sv_mod_server_assembly</c>, see <see cref="ServerModManager"/>) reach
+/// their client halves through. Such a mod works without a bridge too; it then just has nobody to talk to.
 /// </summary>
-public sealed class ModServerBridge : IDisposable
+public sealed class ModServerBridge : IServerModTransport, IDisposable
 {
     private readonly ModOfferHub _hub;
     private readonly Action<string> _print;
@@ -42,6 +46,8 @@ public sealed class ModServerBridge : IDisposable
         cvars.Register("sv_mod_author", "", none, "author shown to players when they are asked to accept the mod");
         cvars.Register("sv_mod_capabilities", "", none, "what the mod uses beyond drawing: any of \"net\" (messages to and from this server) and \"sound\", space-separated");
         cvars.Register("sv_mod_required", "0", none, "1 = disconnect players who do not end up running the mod; 0 = they play without it");
+        // Private: a map's own settings must not be able to name code to load.
+        cvars.Register(ServerModManager.AssemblyCvar, "", VortexArena.Common.Services.CvarFlags.Private, ServerModManager.AssemblyCvarHelp);
     }
 
     /// <summary>
@@ -157,6 +163,29 @@ public sealed class ModServerBridge : IDisposable
     /// <summary>Server half of the mod to one client's mod. False when that client is not running the mod.</summary>
     public bool SendToClient(int peerId, int eventId, ReadOnlySpan<byte> payload) =>
         _hub.Peer(peerId) is { } peer && peer.TrySendToClient(eventId, payload);
+
+    /// <summary>Server half of the mod to every client running the mod. Returns how many that was.</summary>
+    public int BroadcastToClients(int eventId, ReadOnlySpan<byte> payload)
+    {
+        int sent = 0;
+        foreach (KeyValuePair<int, ModPeerState> peer in _seen)
+            if (SendToClient(peer.Key, eventId, payload)) sent++;
+        return sent;
+    }
+
+    /// <summary>The next message from any client's mod, and which client sent it.</summary>
+    public bool TryReceive(out int peerId, out byte[] payload)
+    {
+        foreach (KeyValuePair<int, ModPeerState> peer in _seen)
+            if (TryReceive(peer.Key, out payload))
+            {
+                peerId = peer.Key;
+                return true;
+            }
+        peerId = -1;
+        payload = Array.Empty<byte>();
+        return false;
+    }
 
     /// <summary>The next message a client's mod sent to the server half, already size- and rate-limited.</summary>
     public bool TryReceive(int peerId, out byte[] payload)

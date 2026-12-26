@@ -63,6 +63,18 @@ public static class ModCommandDecoder
                     if (p.Length != 16 || !Finite(p[8..], 2)) return -1;
                     sink.PlaySound(I(p, 0), I(p, 4), F(p, 8), F(p, 12));
                     break;
+                case ModCommand.DrawDynamicTex:
+                    if (p.Length != 24 || !Finite(p[4..], 4)) return -1;
+                    sink.DrawDynamicTex(I(p, 0), F(p, 4), F(p, 8), F(p, 12), F(p, 16), U(p, 20));
+                    break;
+                case ModCommand.DrawSubPic:
+                    if (p.Length != 40 || !Finite(p[4..], 8)) return -1;
+                    sink.DrawSubPic(I(p, 0), F(p, 4), F(p, 8), F(p, 12), F(p, 16), F(p, 20), F(p, 24), F(p, 28), F(p, 32), U(p, 36));
+                    break;
+                case ModCommand.DrawLine:
+                    if (p.Length != 24 || !Finite(p, 5)) return -1;
+                    sink.DrawLine(F(p, 0), F(p, 4), F(p, 8), F(p, 12), F(p, 16), U(p, 20));
+                    break;
                 default:
                     return -1;
             }
@@ -129,6 +141,25 @@ public sealed class ModCommandWriter
     {
         Span<byte> p = Begin(ModCommand.PlaySound, 16);
         W(p, 0, assetId); W(p, 4, channel); W(p, 8, volume); W(p, 12, pitch);
+    }
+
+    public void DrawDynamicTex(int texId, float x, float y, float w, float h, uint rgba)
+    {
+        Span<byte> p = Begin(ModCommand.DrawDynamicTex, 24);
+        W(p, 0, texId); W(p, 4, x); W(p, 8, y); W(p, 12, w); W(p, 16, h); W(p, 20, rgba);
+    }
+
+    public void DrawSubPic(int assetId, float x, float y, float w, float h, float u0, float v0, float u1, float v1, uint rgba)
+    {
+        Span<byte> p = Begin(ModCommand.DrawSubPic, 40);
+        W(p, 0, assetId); W(p, 4, x); W(p, 8, y); W(p, 12, w); W(p, 16, h);
+        W(p, 20, u0); W(p, 24, v0); W(p, 28, u1); W(p, 32, v1); W(p, 36, rgba);
+    }
+
+    public void DrawLine(float x0, float y0, float x1, float y1, float thickness, uint rgba)
+    {
+        Span<byte> p = Begin(ModCommand.DrawLine, 24);
+        W(p, 0, x0); W(p, 4, y0); W(p, 8, x1); W(p, 12, y1); W(p, 16, thickness); W(p, 20, rgba);
     }
 
     private Span<byte> Begin(ModCommand opcode, int payload)

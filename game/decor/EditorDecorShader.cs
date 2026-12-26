@@ -799,6 +799,7 @@ void fragment() {
         + "shader_type spatial;\n"
         + "render_mode cull_back, depth_draw_opaque, ambient_light_disabled;\n"
         + CommonUniforms
+        + Vmap.EditorWorldShader.OriginalLightFunctions
         + AtlasUniforms
         + CommonFunctions
         + AtlasVertexStage
@@ -834,7 +835,8 @@ void fragment() {
         }
 
         vec3 glow = overlay_mode == 0 ? texture(glow_tex, base_uv).rgb * glow_energy * (1.0-coverage) : vec3(0.0);
-        EMISSION = final_albedo * (baked + vec3(editor_bake_ambient)) + glow + diag_emission;
+        EMISSION = original_light(final_albedo, baked + vec3(editor_bake_ambient), glow) + diag_emission;
+        ALBEDO = final_albedo;
     }
 }
 ";
@@ -875,8 +877,8 @@ varying flat int support_kind;
 uniform int paint_style = 0;
 uniform float order_rail = 0.0;
 uniform int jamb_count = 0;
-uniform vec4 jamb_centres[4];
-uniform vec4 jamb_axes[4];
+uniform vec4 jamb_centres[12];
+uniform vec4 jamb_axes[12];
 varying flat int pipe_axis;
 uniform sampler2D surroundings : filter_linear_mipmap, repeat_enable;
 uniform vec4 capture_centres[16];
@@ -894,6 +896,7 @@ uniform vec3 weather_amount = vec3(0.0);
 uniform vec3 wall_pigment = vec3(0.0);
 uniform vec3 paint_levels = vec3(-1000000.);
 uniform vec3 landing_z = vec3(0.0);
+uniform bool surface_levels = false;
 // 1 for rock, 2 for loose soil, 0 for anything built. How far up a slope soil lies, and how coarse it is.
 uniform int natural = 0;
 uniform vec2 ground_lay = vec2(0.0);
@@ -2376,7 +2379,7 @@ void vertex() {
                     material_metal *= 0.28;
                     material_rough = clamp(nr.a * 0.78 + 0.21 * (macro-0.5), 0.32, 0.87);
                 }} else if (abs(turned) < 0.58) {{
-                    vec3 dist = abs(landing_z - vec3(v_world_pos.y));
+                    vec3 dist = abs((surface_levels ? v_plan.xyz : landing_z) - vec3(v_world_pos.y));
                     float base_dist = min(dist.x,min(dist.y,dist.z));
                     float foot = 1.0-smoothstep(0.0,60.0+macro*25.0,base_dist);
                     vec3 shade = deck_pigment * (0.67 + 0.49 * streak);

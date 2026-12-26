@@ -274,6 +274,7 @@ public sealed class Crylink : Weapon
             Entity proj = Api.Entities.Spawn();
             proj.ClassName = "spike";
             proj.Owner = actor;
+            proj.ProjectileFirer = actor;
             proj.NetName = NetName;
             proj.MoveType = MoveType.BounceMissile;
             Projectiles.MakeTrigger(proj); // QC PROJECTILE_MAKETRIGGER (SOLID_CORPSE): transparent to the firer's movement

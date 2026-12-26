@@ -34,6 +34,10 @@ public sealed class PhysicsContext
     /// </summary>
     public Action<Vector3, Vector3, System.Collections.Generic.List<Entity>>? EntitiesInBox { get; set; }
 
+    /// <summary>Optional trigger-only broadphase for <see cref="TouchAreaGrid"/> (skips SOLID_NOT and solid-body
+    /// entities that <see cref="TriggerTouch.Run"/> discards immediately).</summary>
+    public Action<Vector3, Vector3, System.Collections.Generic.List<Entity>>? TriggersInBox { get; set; }
+
     // Re-entrancy-safe candidate-list pool for TouchAreaGrid: a trigger .touch can recursively move another
     // entity (a nested TouchAreaGrid), so each call rents its own list (a distinct one when nested) and returns
     // it on exit — alloc-free in steady state (the common non-nested case reuses one list).
@@ -64,6 +68,11 @@ public sealed class PhysicsContext
 
     /// <summary>DP sv_gameplayfix_nudgeoutofsolid: try to push a stuck entity out of solid before giving up.</summary>
     public bool NudgeOutOfSolid = true;
+
+    /// <summary>
+    /// Moves a dead player as something better than a tossed box. Returns false for whoever has to be tossed after all.
+    /// </summary>
+    public Func<Entity, bool>? MoveCorpse { get; set; }
 
     /// <summary>
     /// Emit a server sound (DP SV_StartSound) — used by the movetype integrators for splash / land /
@@ -247,7 +256,8 @@ public sealed class PhysicsContext
     /// </summary>
     public void TouchAreaGrid(Entity ent)
     {
-        if (EntitiesInBox is null)
+        Action<Vector3, Vector3, System.Collections.Generic.List<Entity>>? query = TriggersInBox ?? EntitiesInBox;
+        if (query is null)
         {
             TriggerTouch.Run(Entities(), ent); // no grid wired (test/host) — flat scan, identical result
             return;
@@ -260,7 +270,7 @@ public sealed class PhysicsContext
             _touchListPool.Count > 0 ? _touchListPool.Pop() : new System.Collections.Generic.List<Entity>(32);
         try
         {
-            EntitiesInBox(ent.AbsMin - Vector3.One, ent.AbsMax + Vector3.One, cands);
+            query(ent.AbsMin - Vector3.One, ent.AbsMax + Vector3.One, cands);
             TriggerTouch.Run(cands, ent);
         }
         finally

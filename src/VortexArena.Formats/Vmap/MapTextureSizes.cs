@@ -22,7 +22,7 @@ public sealed class MapTextureSizes
         else
         {
             // Same script precedence as AssetSystem, including the first definition winning.
-            var scripts = files.Find("scripts/", "shader").Order(StringComparer.Ordinal).Select(files.ReadText);
+            var scripts = files.Find("scripts/", "shader").OrderBy(files.IsModPackFile).ThenBy(p => p, StringComparer.Ordinal).Select(files.ReadText);
             var definitions = Q3ShaderParser.ParseFiles(scripts);
             _shader = name => definitions.GetValueOrDefault(name);
         }

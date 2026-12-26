@@ -269,8 +269,6 @@ public sealed class Vortex : Weapon
     // GameWorld.OnPlayerPostThink). `frametime` is the server tick length (QC `frametime`).
     public void RotCharge(Entity actor, WeaponSlot slot, bool equipped, float frametime)
     {
-        var st = actor.WeaponState(slot);
-
         float chargelimit = Cvars.ChargeLimit;
         float chargerate = Cvars.ChargeRotRate;
         // QC: only switch to the unequipped pair when its rate is set AND this slot isn't the Vortex.
@@ -279,8 +277,11 @@ public sealed class Vortex : Weapon
             chargelimit = Cvars.ChargeRotUnequippedLimit;
             chargerate = Cvars.ChargeRotUnequippedRate;
         }
+        if (chargerate == 0f)
+            return;
 
-        if (chargerate != 0f && st.VortexCharge > chargelimit && st.VortexChargeRotTime < Api.Clock.Time)
+        var st = actor.WeaponState(slot);
+        if (st.VortexCharge > chargelimit && st.VortexChargeRotTime < Api.Clock.Time)
             st.VortexCharge = QMath.Bound(chargelimit,
                 st.VortexCharge - chargerate * frametime / WTicsPerFrame, 1f);
     }

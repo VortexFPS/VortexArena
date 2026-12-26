@@ -396,6 +396,8 @@ public sealed class DamageSystem : IDamageSystem
             PlayerLean.AccumulateDamage(targ, info.HitLocation, force,
                 Api.Cvars.GetFloat("g_leanplayer_damage"), Api.Cvars.GetFloat("g_leanplayer_damage_max"));
 
+        if (IsPlayer(targ) || targ.IsCorpse) targ.RagdollHit = info.HitLocation;
+
         // ----- apply knockback (QC damage.qc "apply push" ~671) -----
         ApplyKnockback(targ, attacker, info.HitLocation, force);
 
@@ -848,6 +850,10 @@ public sealed class DamageSystem : IDamageSystem
         // A gametype hook (e.g. Freeze Tag) may have resuscitated the player to HP>=1 — then don't die.
         if (victim.GetResource(ResourceType.Health) >= 1f)
             return;
+
+        // Server mods: the death is final from here on.
+        if (victim is Player deadPlayer)
+            GameHooks.FirePlayerDeath(deadPlayer, attacker, inflictor, deathType);
 
         // --- death / drown voice (QC player.qc ~463): played on the live player before it becomes a corpse,
         //     gated on sv_gentle<1 + sound_allowed(MSG_BROADCAST, attacker). DROWN gets the drown gurgle. T40. ---

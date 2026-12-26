@@ -46,6 +46,9 @@ public static class NeuralLayoutDescriptor
         Section(sb, "route", NeuralObservation.RouteFloats);
         Section(sb, "features", MapFeatures.ObservationFloats);
         Section(sb, "trace_fan", NeuralObservation.TraceFanFloats);
+        Section(sb, "orientation", NeuralObservation.OrientationFloats);
+        Section(sb, "phys_extra", NeuralObservation.PhysExtraFloats);
+        Section(sb, "tactical", NeuralObservation.TacticalFloats);
 
         sb.Append("|act:");
         Section(sb, "move", ActionSpace.MoveCount, first: true);

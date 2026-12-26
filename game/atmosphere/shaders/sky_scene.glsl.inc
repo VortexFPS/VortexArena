@@ -29,7 +29,7 @@ float marchLand(vec3 ro, vec3 rd, float tmax, bool rough) {
     float top = landTop(), flat_ = length(rd.xz), t = 0.5, last = 0.0, gapLast = 1.0; vec2 s;
     if (ro.y > top) { if (rd.y >= 0.0) return -1.0; t = (ro.y - top) / -rd.y * 0.98; }
     if (flat_ < 1e-4) return rd.y < 0.0 ? ro.y - groundAt(ro.xz) : -1.0;
-    int count = rough ? 90 : 420; float grow = rough ? 0.02 : 0.0025, lean = rough ? 0.7 : P_SPIRES + P_CRYSTALS > 0.0 ? 0.28 : 0.42;
+    int count = rough ? 90 : 720; float grow = rough ? 0.02 : 0.0012, lean = rough ? 0.7 : P_SPIRES + P_CRYSTALS > 0.0 ? 0.24 : 0.31;
     for (int i = 0; i < count && t < tmax; i++) {
         vec3 p = ro + rd * t; float r = length(p.xz), h = altitude(p); if (r > 89000.0 || (h > top && rd.y >= 0.0)) return -1.0;
         float gap = h - groundAt(p.xz);
@@ -55,19 +55,38 @@ float landShadow(vec3 p, vec3 S) {
 
 vec3 lavaGlow(float heat) { vec3 c = lin(P_LAVA_TINT); return mix(c * c * 1.2, mix(c, vec3(1.0, 0.75, 0.35), 0.35), sat(heat * heat)) * heat * 2.0; }
 
+#if HAS_FOREST && defined(PASS_SCENE)
+float treeShadow(vec3 p, vec3 S, float bias);
+#endif
+
+// Exposed rock needs detail along the vertical axis as well as across a slope.
+// Two oblique families of fractures break up faces that would otherwise show
+// vertical streaks from the polar terrain grid. Fade each scale before it aliases.
+float fissures(vec3 p, float foot) {
+    vec3 q = vec3(p.x + p.y * 0.26, p.y + dot(p.xz, vec2(-0.18, 0.12)), p.z - p.y * 0.37);
+    float broad = vnoise(q / vec3(76.0, 32.0, 87.0));
+    float fine = vnoise(ROT3 * q / vec3(25.0, 11.0, 32.0) + 0.35 * broad);
+    return (0.20 - abs(broad)) * holds(56.0, foot) + (0.20 - abs(fine)) * 0.41 * holds(19.0, foot);
+}
+
 vec3 shadeLand(vec3 p, vec3 rd, float t, bool cheap) {
     float h = altitude(p), foot = t * pc.down.w, r = length(p.xz); vec2 uv = toMap(p.xz); vec4 kind = textureLod(kindMap, uv, 0.0);
     vec3 n = groundNormal(p.xz);
     vec3 S = sunDir();
     float big = fbm(p.xz / 640.0 + shift(), cheap ? 3 : 5, 801), mid = fbm(p.xz / 41.0, 4, 811) * sat(8.0 / max(foot, 0.01) * 0.25 + 0.2);
-    float grain = foot < 1.2 ? fbm(p.xz / 3.1, 4, 821) * sat(1.2 - foot) : 0.0;
-    if (!cheap && foot < 6.0) {                              // small bumps the map cannot hold
-        float e = max(0.35, foot), amount = 0.5 * sat(1.5 - foot * 0.25) * mix(1.0, 0.35, n.y * n.y); vec2 q = p.xz / 5.0 + p.y * vec2(0.13, 0.17);
-        float b = fbm(q, 4, 831); n = normalize(n + vec3(b - fbm(q + vec2(e / 5.0, 0), 4, 831), 0, b - fbm(q + vec2(0, e / 5.0), 4, 831)) * amount * 1.5 / max(e, 0.6));
+    float groundFoot = foot / max(0.15, abs(dot(n, rd)));
+    float grain = vnoise(p.xz / 3.1, 821) * holds(3.1, groundFoot) * 0.48;
+    float cliff = 1.0 - smoothstep(0.55, 0.92, n.y), strata = 0.0;
+    if (!cheap && cliff > 0.0 && foot < 28.0) {
+        vec3 across = normalize(vec3(n.z, 0.0, -n.x)), up = cross(n, across);
+        float e = max(1.4, foot * 0.68);
+        strata = fissures(p, foot);
+        vec2 grad = vec2(fissures(p + across * e, foot), fissures(p + up * e, foot)) - strata;
+        n = normalize(n - (across * grad.x + up * grad.y) * (3.9 * cliff / e));
     }
     float slope = n.y, layer = h / 34.0 + big * 3.2 + P_TERRACES * h / 60.0;
     float bands = 0.5 + 0.5 * sin(layer * 1.9 + sin(layer * 0.73) * 1.6) * 0.75 + 0.25 * vnoise(vec2(layer * 3.1, 3.0), 841);
-    vec3 rock = mix(lin(P_ROCK), lin(P_ROCK2), sat(bands * (0.55 + 0.45 * P_TERRACES) + big * 0.5)) * (0.86 + 0.5 * mid + 0.4 * grain);
+    vec3 rock = mix(lin(P_ROCK), lin(P_ROCK2), sat(bands * (0.55 + 0.45 * P_TERRACES) + big * 0.5)) * max(0.24, 0.86 + 0.5 * mid + 0.4 * grain + 0.5 * strata * cliff);
     vec3 soil = lin(P_SOIL) * (0.92 + 0.35 * big + 0.3 * mid + 0.3 * grain);
     vec3 alb = mix(rock, soil, smoothstep(0.66, 0.88, slope + mid * 0.16));
     #if HAS_CRATERS
@@ -80,13 +99,21 @@ vec3 shadeLand(vec3 p, vec3 rd, float t, bool cheap) {
             * smoothstep(P_SNOWLINE + 40.0, P_SNOWLINE - 380.0, h + big * 260.0);
         vec3 grass = leafy(); grass = mix(grass, lin(P_SOIL) * vec3(0.95, 1.0, 0.8), 0.26 + 0.5 * sat(big * 0.9 + 0.1)) * (0.95 + 0.6 * mid + 0.4 * grain);
         alb = mix(alb, grass, veg);
-        tree = kind.g * smoothstep(0.02, 0.35, kind.a + kind.g * 0.25);
-        vec3 leaf = leafy() * mix(0.55, 0.95, sat(kind.a * 1.2)) * (0.9 + 0.7 * vnoise(p.xz / 23.0, 861) + 0.3 * big + (foot < 1.0 ? 0.9 * fbm(p.xz / 1.6 + p.y, 3, 863) : 0.0));
+        #if HAS_FOREST
+        tree = smoothstep(0.025, 0.82, kind.g);
+        // Beyond the distance at which individual trees are resolved, group them into
+        // stands. Shade the forest floor separately so clearings still admit sun.
+        float distant = smoothstep(1450.0, 2800.0, r);
+        vec3 needles = mix(vec3(0.55, 0.72, 0.84), vec3(0.92, 1.06, 0.78), kind.a);
+        vec3 understory = mix(leafy(), lin(P_SOIL), 0.28) * vec3(0.70, 0.74, 0.61);
+        float crowns = vnoise(p.xz / 12.0, 861) * holds(12.0, groundFoot);
+        vec3 leaf = mix(understory, leafy() * needles * (0.85 + 0.48 * crowns), distant) * (0.93 + 0.48 * mid + 0.28 * big);
         alb = mix(alb, leaf, tree);
+        #endif
     }
     float cold = 0.0;
     if (P_SNOWLINE < 5999.0) {
-        cold = smoothstep(P_SNOWLINE - 130.0, P_SNOWLINE + 170.0, h + big * 300.0 + mid * 90.0) * smoothstep(0.26, 0.50, slope + mid * 0.22 + 0.1 * sat((h - P_SNOWLINE) / 900.0));
+        cold = smoothstep(P_SNOWLINE - 130.0, P_SNOWLINE + 170.0, h + big * 300.0 + mid * 90.0) * smoothstep(0.52, 0.80, slope + mid * 0.15 + 0.09 * sat((h - P_SNOWLINE) / 900.0) - 0.10 * dot(n, S));
         alb = mix(alb, lin(P_SNOW) * 0.90, cold * mix(1.0, 0.55, tree));
     }
     vec3 emit = vec3(0);
@@ -112,9 +139,13 @@ vec3 shadeLand(vec3 p, vec3 rd, float t, bool cheap) {
     #endif
     float gem = kind.b;
     if (gem > 0.01) { alb = mix(alb, lin(P_CRYSTAL_TINT) * 0.75, gem); }
-    float open = kind.r * kind.r * 0.75 + kind.r * 0.25; if (tree > 0.0) open *= mix(1.0, 0.45 + 0.65 * kind.a, tree);
+    float open = kind.r * kind.r * 0.75 + kind.r * 0.25;
+    if (tree > 0.0) open *= mix(1.0, 0.56 + 0.27 * kind.a + 0.16 * smoothstep(1450.0, 2800.0, r), tree);
     float ndl = sat(dot(n, S)); if (tree > 0.0) ndl = mix(ndl, sat(ndl * 0.7 + 0.14), tree);
     float sh = ndl > 0.0 && dot(sunE(), vec3(1)) > 0.0 ? (cheap ? 0.75 : landShadow(p + n * (0.6 + foot), S) * cloudShadow(p, S)) : 0.0;
+    #if HAS_FOREST && defined(PASS_SCENE)
+    if (!cheap && sh > 0.0 && r < 3000.0) sh *= treeShadow(p, S, 0.5);
+    #endif
     vec3 sun = sunE() * lightThrough(h, S.y) / PI;
     vec3 c = alb * sun * ndl * sh;
     #if HAS_SUN2

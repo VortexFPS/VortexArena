@@ -840,6 +840,7 @@ public sealed class ClientNet : IDisposable
                 break;
             case NetControl.EditorOp: HandleEditorOp(ref r); break;
             case NetControl.EditorSnapshot: HandleEditorSnapshot(ref r); break;
+            case NetControl.EditorUndoState: HandleEditorUndoState(ref r); break;
             case NetControl.ModFrame: HandleModFrame(data.ToArray()); break;
             case NetControl.JoinNotice:
                 if (Accepted && JoinNotice.Read(ref r) is { } notice)
@@ -1390,6 +1391,29 @@ public sealed class ClientNet : IDisposable
             handler(completed);
         else
             _pendingEditorSnapshot = completed;
+    }
+
+    /// <summary>Raised when the server updates this co-editor guest's personal undo/redo stack state.</summary>
+    public event Action<bool, bool, string?, string?>? EditorUndoStateReceived;
+
+    public bool GuestCanUndo { get; private set; }
+    public bool GuestCanRedo { get; private set; }
+    public string? GuestUndoLabel { get; private set; }
+    public string? GuestRedoLabel { get; private set; }
+
+    private void HandleEditorUndoState(ref BitReader r)
+    {
+        byte flags = (byte)r.ReadByte();
+        string undoLabel = r.ReadString();
+        string redoLabel = r.ReadString();
+        if (r.BadRead)
+            return;
+
+        GuestCanUndo = (flags & 1) != 0;
+        GuestCanRedo = (flags & 2) != 0;
+        GuestUndoLabel = string.IsNullOrEmpty(undoLabel) ? null : undoLabel;
+        GuestRedoLabel = string.IsNullOrEmpty(redoLabel) ? null : redoLabel;
+        EditorUndoStateReceived?.Invoke(GuestCanUndo, GuestCanRedo, GuestUndoLabel, GuestRedoLabel);
     }
 
     /// <summary>

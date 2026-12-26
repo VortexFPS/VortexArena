@@ -1480,6 +1480,7 @@ public sealed class ServerNet : IDisposable
         if (_peers.Remove(peerId, out PeerState? st) && st.Player is not null)
         {
             _byPlayer.Remove(st.Player);
+            _world.Commands.EditorOps?.EnqueueRemoveClient(st.Player.GetHashCode());
             _antilag.Remove(st.Player);
             _lastSnapOrigin.Remove(st.Player);
             _statusBlob.Remove(st.Player);
@@ -1785,6 +1786,31 @@ public sealed class ServerNet : IDisposable
     {
         if (_peers.TryGetValue(peerId, out PeerState? st))
             st.AwaitingEditorSnapshot = false;
+    }
+
+    /// <summary>
+    /// Send one remote co-editor its personal server-tracked undo/redo availability and labels so its HUD and
+    /// Undo/Redo buttons mirror its own stack rather than other mappers' edits.
+    /// </summary>
+    public void SendEditorUndoState(Player player, bool canUndo, bool canRedo, string? undoLabel, string? redoLabel)
+    {
+        if (player is null)
+            return;
+        if (!_byPlayer.TryGetValue(player, out PeerState? st) || !st.Accepted)
+            return;
+        if (st.PeerId == NetTransport.LocalLoopbackPeerId)
+            return;
+
+        byte flags = 0;
+        if (canUndo) flags |= 1;
+        if (canRedo) flags |= 2;
+
+        _scratchWriter.Reset();
+        _scratchWriter.WriteByte((byte)NetControl.EditorUndoState);
+        _scratchWriter.WriteByte(flags);
+        _scratchWriter.WriteString(undoLabel ?? string.Empty);
+        _scratchWriter.WriteString(redoLabel ?? string.Empty);
+        SendPacket(st.PeerId, _scratchWriter.WrittenSpan, reliable: true);
     }
 
     /// <summary>

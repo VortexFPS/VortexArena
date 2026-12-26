@@ -891,4 +891,265 @@ public class VmapCoEditTests
             host.Decor.Recipe.PieceOverrides.Select(o => (o.PieceId, o.Removed)),
             guest.Decor.Recipe.PieceOverrides.Select(o => (o.PieceId, o.Removed)));
     }
+
+    // ---------------------------------------------------------------- guest-local undo / redo
+
+    [Fact]
+    public void GuestLocalUndo_UndoesOnlyThatGuestsEditsWithoutAffectingHostOrOtherGuests()
+    {
+        var doc = new VmapDocument();
+        doc.Brushes.Add(Box(Vector3.Zero, new Vector3(64, 64, 64), id: 1));
+        var session = new VmapEditSession(doc);
+        using var server = new VmapEditServer(session);
+
+        // Host moves brush 1 locally.
+        Assert.True(session.Apply(new TranslateBrushesOp(new[] { 1 }, new Vector3(0, 0, 32))));
+
+        // Guest 101 creates brush A and translates it.
+        var g1Create = new CreateBoxBrushOp(new Vector3(128, 0, 0), new Vector3(192, 64, 64), "textures/test/wall");
+        Assert.Equal(VmapEditServer.Result.Applied, server.Submit(101, g1Create, out _));
+        int g1BrushId = g1Create.CreatedBrushId;
+        Assert.Equal(VmapEditServer.Result.Applied,
+            server.Submit(101, new TranslateBrushesOp(new[] { g1BrushId }, new Vector3(0, 64, 0)), out _));
+
+        // Guest 202 creates brush B and translates it.
+        var g2Create = new CreateBoxBrushOp(new Vector3(256, 0, 0), new Vector3(320, 64, 64), "textures/test/wall");
+        Assert.Equal(VmapEditServer.Result.Applied, server.Submit(202, g2Create, out _));
+        int g2BrushId = g2Create.CreatedBrushId;
+        Assert.Equal(VmapEditServer.Result.Applied,
+            server.Submit(202, new TranslateBrushesOp(new[] { g2BrushId }, new Vector3(0, -64, 0)), out _));
+
+        // Host's own undo stack contains ONLY Host's edit (guests' ops did not pollute Host's stack).
+        Assert.Equal(1, session.HistoryPosition);
+
+        // Guest 101 undoes its translate, then its create — Host's brush 1 and Guest 202's brush B stay untouched.
+        Assert.Equal(VmapEditServer.UndoResult.Applied, server.Undo(101, out _));
+        Assert.True(VmapWinding.TryGetBounds(doc.FindBrush(g1BrushId)!, out Vector3 g1MinAfterUndo1, out _));
+        Assert.Equal(0f, g1MinAfterUndo1.Y, 3);
+
+        Assert.Equal(VmapEditServer.UndoResult.Applied, server.Undo(101, out _));
+        Assert.Null(doc.FindBrush(g1BrushId));
+        Assert.Equal(VmapEditServer.UndoResult.Empty, server.Undo(101, out _));
+
+        // Host's brush 1 is still at Z=32 and Guest 202's brush B is still at Y=-64.
+        Assert.True(VmapWinding.TryGetBounds(doc.FindBrush(1)!, out Vector3 b1Min, out _));
+        Assert.Equal(32f, b1Min.Z, 3);
+        Assert.True(VmapWinding.TryGetBounds(doc.FindBrush(g2BrushId)!, out Vector3 b2Min, out _));
+        Assert.Equal(-64f, b2Min.Y, 3);
+
+        // Guest 101 redoes both steps and gets brush A back at Y=64.
+        Assert.Equal(VmapEditServer.UndoResult.Applied, server.Redo(101, out _));
+        Assert.NotNull(doc.FindBrush(g1BrushId));
+        Assert.Equal(VmapEditServer.UndoResult.Applied, server.Redo(101, out _));
+        Assert.True(VmapWinding.TryGetBounds(doc.FindBrush(g1BrushId)!, out Vector3 g1MinAfterRedo2, out _));
+        Assert.Equal(64f, g1MinAfterRedo2.Y, 3);
+    }
+
+    [Fact]
+    public void GuestLocalUndo_ReplicatesRestoredStateToPeersAcrossUndoAndRedo()
+    {
+        VmapDocument hostDoc = DocWithBox(Vector3.Zero, new Vector3(64, 64, 64), id: 1);
+        VmapDocument peerDoc = DocWithBox(Vector3.Zero, new Vector3(64, 64, 64), id: 1);
+
+        var hostSession = new VmapEditSession(hostDoc);
+        var peerSession = new VmapEditSession(peerDoc);
+        using var server = new VmapEditServer(hostSession);
+
+        var broadcasts = new List<string>();
+        hostSession.Applied += op =>
+        {
+            if (VmapOpWire.SerializeAfterApply(op, hostDoc) is { } line)
+                broadcasts.Add(line);
+        };
+        hostSession.Restored += (b, p, e, _) =>
+        {
+            var set = SetObjectsOp.Capture(hostDoc, b, p, e, hostSession.LastRestoredMeshIds);
+            if (!set.IsEmpty && VmapOpWire.Serialize(set) is { } line)
+                broadcasts.Add(line);
+        };
+        hostSession.DecorRestored += _ =>
+        {
+            var dec = new SetDecorStateOp(hostDoc.Decor);
+            if (VmapOpWire.Serialize(dec) is { } line)
+                broadcasts.Add(line);
+        };
+
+        void FlushToPeer()
+        {
+            foreach (string line in broadcasts)
+            {
+                IVmapOp? op = VmapOpWire.Deserialize(line, peerDoc);
+                Assert.NotNull(op);
+                Assert.True(peerSession.Apply(op!, recordInUndo: false));
+            }
+            broadcasts.Clear();
+        }
+
+        // Guest queues a box creation and a decoration freeze via the deferred queue.
+        string createWire = VmapOpWire.Serialize(
+            new CreateBoxBrushOp(new Vector3(128, 0, 0), new Vector3(192, 64, 64), "textures/test/wall"))!;
+        string freezeWire = VmapOpWire.Serialize(new FreezeDecorPieceOp("room:6/trim/1", "trim",
+            new AddObjectsOp([Box(new Vector3(256, 0, 0), new Vector3(272, 16, 64), id: 0)], [], [])))!;
+
+        server.Enqueue(101, createWire);
+        server.Enqueue(101, freezeWire);
+        Assert.Equal(2, server.Drain());
+        FlushToPeer();
+
+        Assert.Equal(3, hostDoc.Brushes.Count);
+        Assert.Equal(hostDoc.Brushes.Select(b => b.Id).Order(), peerDoc.Brushes.Select(b => b.Id).Order());
+        Assert.Single(peerDoc.Decor.Recipe.PieceOverrides);
+        Assert.False(peerSession.CanUndo);
+
+        // Guest undoes the freeze, then redoes it via EnqueueUndo/EnqueueRedo.
+        server.EnqueueUndo(101);
+        Assert.Equal(1, server.Drain());
+        FlushToPeer();
+        Assert.Equal(2, hostDoc.Brushes.Count);
+        Assert.Equal(hostDoc.Brushes.Select(b => b.Id).Order(), peerDoc.Brushes.Select(b => b.Id).Order());
+        Assert.Empty(peerDoc.Decor.Recipe.PieceOverrides);
+
+        server.EnqueueRedo(101);
+        Assert.Equal(1, server.Drain());
+        FlushToPeer();
+        Assert.Equal(3, hostDoc.Brushes.Count);
+        Assert.Equal(hostDoc.Brushes.Select(b => b.Id).Order(), peerDoc.Brushes.Select(b => b.Id).Order());
+        Assert.Single(peerDoc.Decor.Recipe.PieceOverrides);
+        Assert.False(peerSession.CanUndo);
+    }
+
+    [Fact]
+    public void GuestLocalUndo_DetectsConflictWhenAnotherEditorModifiesSameObject()
+    {
+        var doc = new VmapDocument();
+        doc.Brushes.Add(Box(Vector3.Zero, new Vector3(64, 64, 64), id: 1));
+        doc.Brushes.Add(Box(new Vector3(128, 0, 0), new Vector3(192, 64, 64), id: 2));
+        var session = new VmapEditSession(doc);
+        using var server = new VmapEditServer(session);
+
+        // Guest 101 moves brush 2 (earlier step), then moves brush 1 (top step).
+        Assert.Equal(VmapEditServer.Result.Applied,
+            server.Submit(101, new TranslateBrushesOp(new[] { 2 }, new Vector3(0, 32, 0)), out _));
+        Assert.Equal(VmapEditServer.Result.Applied,
+            server.Submit(101, new TranslateBrushesOp(new[] { 1 }, new Vector3(64, 0, 0)), out _));
+
+        // Host now edits brush 1 locally.
+        Assert.True(session.Apply(new TranslateBrushesOp(new[] { 1 }, new Vector3(128, 0, 0))));
+
+        // Guest 101's undo of brush 1 must be refused as Conflict so Host's edit is never clobbered.
+        string? notice = null;
+        server.ClientNotice += (_, msg) => notice = msg;
+        server.EnqueueUndo(101);
+        Assert.Equal(0, server.Drain());
+        Assert.NotNull(notice);
+        Assert.Contains("another editor modified", notice!);
+
+        Assert.True(VmapWinding.TryGetBounds(doc.FindBrush(1)!, out Vector3 b1Min, out _));
+        Assert.Equal(192f, b1Min.X, 3);
+
+        // Because the conflicted top step was dropped, Guest 101 can still undo its earlier non-conflicting edit on brush 2.
+        Assert.Equal(VmapEditServer.UndoResult.Applied, server.Undo(101, out _));
+        Assert.True(VmapWinding.TryGetBounds(doc.FindBrush(2)!, out Vector3 b2Min, out _));
+        Assert.Equal(0f, b2Min.Y, 3);
+
+        // Interleaved case: Guest edits brush 2 -> Host edits brush 2 -> Guest edits brush 2 again.
+        // Guest can undo its latest edit (back to Host's position), then attempting to undo past Host's edit conflicts.
+        Assert.Equal(VmapEditServer.Result.Applied,
+            server.Submit(101, new TranslateBrushesOp(new[] { 2 }, new Vector3(0, 16, 0)), out _));
+        Assert.True(session.Apply(new TranslateBrushesOp(new[] { 2 }, new Vector3(0, 32, 0))));
+        Assert.Equal(VmapEditServer.Result.Applied,
+            server.Submit(101, new TranslateBrushesOp(new[] { 2 }, new Vector3(0, 64, 0)), out _));
+
+        Assert.Equal(VmapEditServer.UndoResult.Applied, server.Undo(101, out _));
+        Assert.True(VmapWinding.TryGetBounds(doc.FindBrush(2)!, out Vector3 afterInterleavedUndo, out _));
+        Assert.Equal(48f, afterInterleavedUndo.Y, 3); // 16 + 32 (Host's edit preserved!)
+
+        Assert.Equal(VmapEditServer.UndoResult.Conflict, server.Undo(101, out _));
+        Assert.True(VmapWinding.TryGetBounds(doc.FindBrush(2)!, out Vector3 stillHost, out _));
+        Assert.Equal(48f, stillHost.Y, 3);
+    }
+
+    [Fact]
+    public void GuestLocalUndo_RefusesLockedBrushWithoutDroppingStep()
+    {
+        VmapDocument doc = DocWithBox(Vector3.Zero, new Vector3(64, 64, 64), id: 1);
+        var session = new VmapEditSession(doc);
+        using var server = new VmapEditServer(session);
+
+        Assert.Equal(VmapEditServer.Result.Applied,
+            server.Submit(101, new TranslateBrushesOp(new[] { 1 }, new Vector3(64, 0, 0)), out _));
+
+        Assert.True(server.Locks.TryAcquire(202, new[] { 1 }));
+        Assert.Equal(VmapEditServer.UndoResult.Locked, server.Undo(101, out _));
+        Assert.True(server.GetClientUndoState(101).CanUndo);
+
+        server.Locks.ReleaseAll(202);
+        Assert.Equal(VmapEditServer.UndoResult.Applied, server.Undo(101, out _));
+        Assert.True(VmapWinding.TryGetBounds(doc.FindBrush(1)!, out Vector3 b1Min, out _));
+        Assert.Equal(0f, b1Min.X, 3);
+    }
+
+    [Fact]
+    public void GuestLocalUndo_BlocksOnDisjointCellsUndoIndependentlyWhileSameCellConflicts()
+    {
+        var doc = new VmapDocument();
+        var session = new VmapEditSession(doc);
+        using var server = new VmapEditServer(session);
+
+        var c1 = new BlockCoord(1, 1, 1);
+        var c2 = new BlockCoord(5, 5, 5);
+        var c3 = new BlockCoord(2, 2, 2);
+
+        Assert.Equal(VmapEditServer.Result.Applied,
+            server.Submit(101, new SetBlockOp(c1, "stone", BlockShape.Block, 0), out _));
+        Assert.True(session.Apply(new SetBlockOp(c2, "wood", BlockShape.Block, 0)));
+
+        // Disjoint cell: Guest 101 undoes c1 cleanly while Host's c2 remains untouched.
+        Assert.Equal(VmapEditServer.UndoResult.Applied, server.Undo(101, out _));
+        Assert.True(doc.Blocks.GetCell(c1).IsEmpty);
+        Assert.Equal("wood", doc.Blocks.GetSnapshot(c2).Material);
+
+        // Same cell overwritten by Host: Guest 101's undo reports Conflict and preserves Host's block.
+        Assert.Equal(VmapEditServer.Result.Applied,
+            server.Submit(101, new SetBlockOp(c3, "stone", BlockShape.Block, 0), out _));
+        Assert.True(session.Apply(new SetBlockOp(c3, "metal", BlockShape.Block, 0)));
+        Assert.Equal(VmapEditServer.UndoResult.Conflict, server.Undo(101, out _));
+        Assert.Equal("metal", doc.Blocks.GetSnapshot(c3).Material);
+    }
+
+    [Fact]
+    public void GuestLocalUndo_EmitsClientUndoStateAndCleansUpOnRemoveClient()
+    {
+        VmapDocument doc = DocWithBox(Vector3.Zero, new Vector3(64, 64, 64), id: 1);
+        var session = new VmapEditSession(doc);
+        using var server = new VmapEditServer(session);
+
+        var states = new List<VmapClientUndoState>();
+        server.ClientUndoStateChanged += (cid, st) =>
+        {
+            if (cid == 101) states.Add(st);
+        };
+
+        Assert.Equal(VmapEditServer.Result.Applied,
+            server.Submit(101, new TranslateBrushesOp(new[] { 1 }, new Vector3(32, 0, 0)), out _));
+        Assert.Single(states);
+        Assert.True(states[^1].CanUndo);
+        Assert.False(states[^1].CanRedo);
+        Assert.False(string.IsNullOrEmpty(states[^1].UndoLabel));
+
+        Assert.Equal(VmapEditServer.UndoResult.Applied, server.Undo(101, out _));
+        Assert.False(states[^1].CanUndo);
+        Assert.True(states[^1].CanRedo);
+        Assert.False(string.IsNullOrEmpty(states[^1].RedoLabel));
+
+        server.EnqueueRemoveClient(101);
+        server.Drain();
+        VmapClientUndoState afterRemove = server.GetClientUndoState(101);
+        Assert.False(afterRemove.CanUndo);
+        Assert.False(afterRemove.CanRedo);
+
+        Assert.True(VortexArena.Server.ClientCommandRegistry.IsClientCallable("editor_op"));
+        Assert.True(VortexArena.Server.ClientCommandRegistry.IsClientCallable("editor_undo"));
+        Assert.True(VortexArena.Server.ClientCommandRegistry.IsClientCallable("editor_redo"));
+    }
 }

@@ -3181,6 +3181,7 @@ public sealed partial class NetGame : Node3D
             _client.SoundPrecacheReceived += _render.PrecacheSound;
             _client.EditorSnapshotReceived += OnEditorSnapshotReceived;
             _client.EditorOpReceived += OnEditorOpReceived;
+            _client.EditorUndoStateReceived += OnEditorUndoStateReceived;
 
             // Looping positional sounds (Arc beam, vehicle engines) follow their emitter each frame: resolve a
             // net id → its live origin (the local player from prediction, remotes from their interpolated pose).
@@ -5108,9 +5109,15 @@ public sealed partial class NetGame : Node3D
             ? VortexArena.Game.Audio.DpNative.Bank((Func<string, AudioStream?>)loader.LoadSound)
             : null;
 
+        bool AliveForWarmup() =>
+            GodotObject.IsInstanceValid(this)
+            && IsInsideTree()
+            && _streamer is not null
+            && GodotObject.IsInstanceValid(_streamer);
+
         void PumpNextSound()
         {
-            if (!IsInsideTree() || _streamer is null)
+            if (!AliveForWarmup())
                 return;
             // Skip sounds already precached during map load so IdleWarmer never posts hundreds of
             // redundant streamer jobs or fires mid-combat GC/CommandQueueMT bursts.
@@ -5128,7 +5135,7 @@ public sealed partial class NetGame : Node3D
                 PumpNextModel();
                 return;
             }
-            _streamer.Request<string>(
+            _streamer!.Request<string>(
                 () =>
                 {
                     if (dpIdleBank is not null) dpIdleBank.Get(sample, forPlay: false);
@@ -5137,7 +5144,7 @@ public sealed partial class NetGame : Node3D
                 },
                 _ =>
                 {
-                    if (!IsInsideTree()) return;
+                    if (!AliveForWarmup()) return;
                     // Pace idle sound warmups (1 every 500 ms) so background Vorbis decodes never trigger GC bursts mid-fight.
                     GetTree().CreateTimer(0.50).Timeout += PumpNextSound;
                 },
@@ -5146,7 +5153,7 @@ public sealed partial class NetGame : Node3D
 
         void PumpNextModel()
         {
-            if (!IsInsideTree() || _streamer is null)
+            if (!AliveForWarmup())
                 return;
             if (modelQueue.Count == 0)
             {
@@ -5154,7 +5161,7 @@ public sealed partial class NetGame : Node3D
                 return;
             }
             string m = modelQueue.Dequeue();
-            _streamer.Request<List<string>>(
+            _streamer!.Request<List<string>>(
                 () =>
                 {
                     AssetLoader.SkeletalModelParse? parse = loader.ParseSkeletalModel(m, 0);
@@ -5169,7 +5176,9 @@ public sealed partial class NetGame : Node3D
                 },
                 mats =>
                 {
-                    if (mats is null || mats.Count == 0 || !IsInsideTree() || _streamer is null)
+                    if (!AliveForWarmup())
+                        return;
+                    if (mats is null || mats.Count == 0)
                     {
                         PumpNextModel();
                         return;
@@ -5177,7 +5186,7 @@ public sealed partial class NetGame : Node3D
                     int mi = 0;
                     void PumpNextMaterial()
                     {
-                        if (!IsInsideTree() || _streamer is null)
+                        if (!AliveForWarmup())
                             return;
                         if (mi >= mats.Count)
                         {
@@ -5185,10 +5194,12 @@ public sealed partial class NetGame : Node3D
                             return;
                         }
                         string mat = mats[mi++];
-                        _streamer.Request(
+                        _streamer!.Request(
                             () => mat,
                             matName =>
                             {
+                                if (!AliveForWarmup())
+                                    return;
                                 if (matName is not null)
                                     loader.Assets.ResolveMaterial(matName);
                                 PumpNextMaterial();
@@ -5724,6 +5735,7 @@ public sealed partial class NetGame : Node3D
             _client.SoundPrecacheReceived -= _render.PrecacheSound;
             _client.EditorSnapshotReceived -= OnEditorSnapshotReceived;
             _client.EditorOpReceived -= OnEditorOpReceived;
+            _client.EditorUndoStateReceived -= OnEditorUndoStateReceived;
             _client.NotificationReceived -= OnNotificationReceived;
             _client.MinigameStateReceived -= OnMinigameStateReceived;
             _client.PrintReceived -= OnServerPrintForMinigame;
@@ -10964,8 +10976,8 @@ public sealed partial class NetGame : Node3D
             if (c.Session is { } session)
             {
                 isDirty = session.IsDirty;
-                canUndo = session.CanUndo;
-                undoLabel = session.UndoLabel;
+                canUndo = c.CanUndo;
+                undoLabel = c.UndoLabel;
 
                 if (session.Selection.Count > 0)
                 {
@@ -11278,10 +11290,10 @@ public sealed partial class NetGame : Node3D
             HiddenCount = c?.Visibility.ExplicitHiddenCount ?? 0,
             HasRegion = c?.Visibility.HasRegion ?? false,
 
-            CanUndo = session?.CanUndo ?? false,
-            UndoLabel = session?.UndoLabel ?? string.Empty,
-            CanRedo = session?.CanRedo ?? false,
-            RedoLabel = session?.RedoLabel ?? string.Empty,
+            CanUndo = c?.CanUndo ?? false,
+            UndoLabel = c?.UndoLabel ?? string.Empty,
+            CanRedo = c?.CanRedo ?? false,
+            RedoLabel = c?.RedoLabel ?? string.Empty,
             IsDirty = session?.IsDirty ?? false,
 
             OrthoOpen = _editorOrtho is { IsOpen: true },
@@ -11458,7 +11470,10 @@ public sealed partial class NetGame : Node3D
             // The server-authoritative apply path shares the session, which on a listen host is the same object
             // the local editor draws from. That sharing is the whole reason the editor can be in-process at all
             // (it is what _preloadedEditorDoc already relies on for collision).
-            _serverWorld!.Commands.EditorOps = new VortexArena.Formats.Vmap.VmapEditServer(session);
+            var editServer = new VortexArena.Formats.Vmap.VmapEditServer(session);
+            editServer.ClientUndoStateChanged += OnClientEditorUndoStateChanged;
+            editServer.ClientNotice += OnClientEditorNotice;
+            _serverWorld!.Commands.EditorOps = editServer;
 
             // Every applied op goes out, whoever originated it — the host's own gesture and the drained
             // submission from a guest take the same path out.
@@ -11473,13 +11488,79 @@ public sealed partial class NetGame : Node3D
         }
 
         // A guest submits and waits. Nothing is applied locally, so there is no Applied hook here: the only
-        // thing that changes this document is the host snapshot and ops arriving from the server.
+        // thing that changes this document is the host snapshot and ops arriving from the server. Undo/Redo
+        // also go to the server so each guest undoes only its own edits without diverging from the host.
         editor.OpSubmit = SubmitEditorOp;
+        editor.UndoSubmit = SubmitEditorUndo;
+        editor.RedoSubmit = SubmitEditorRedo;
+        if (_client is not null)
+            editor.SetRemoteUndoState(
+                _client.GuestCanUndo, _client.GuestCanRedo, _client.GuestUndoLabel, _client.GuestRedoLabel);
 
         VortexArena.Common.Diagnostics.Log.Info(_guestSnapshotReceived
             ? "editor: joined as a guest — synced document snapshot from host; edits are submitted to the server"
             : "editor: joined as a guest — edits are submitted to the server; "
               + "using locally imported map (no host snapshot received)");
+    }
+
+    private bool SubmitEditorUndo()
+    {
+        if (_editor?.Session is null)
+            return false;
+        if (!_editor.CanUndo)
+            return false;
+        SendStringCommand("editor_undo");
+        return true;
+    }
+
+    private bool SubmitEditorRedo()
+    {
+        if (_editor?.Session is null)
+            return false;
+        if (!_editor.CanRedo)
+            return false;
+        SendStringCommand("editor_redo");
+        return true;
+    }
+
+    private void OnEditorUndoStateReceived(bool canUndo, bool canRedo, string? undoLabel, string? redoLabel)
+    {
+        if (!IsEditorAuthority)
+            _editor?.SetRemoteUndoState(canUndo, canRedo, undoLabel, redoLabel);
+    }
+
+    private void OnClientEditorUndoStateChanged(int clientId, VortexArena.Formats.Vmap.VmapClientUndoState state)
+    {
+        if (_server is not { } server || FindEditorPlayer(clientId) is not { } player)
+            return;
+        object? gate = server.SimGate;
+        if (gate is null)
+            server.SendEditorUndoState(player, state.CanUndo, state.CanRedo, state.UndoLabel, state.RedoLabel);
+        else
+            lock (gate)
+                server.SendEditorUndoState(player, state.CanUndo, state.CanRedo, state.UndoLabel, state.RedoLabel);
+    }
+
+    private void OnClientEditorNotice(int clientId, string message)
+    {
+        if (_server is not { } server || FindEditorPlayer(clientId) is not { } player)
+            return;
+        object? gate = server.SimGate;
+        if (gate is null)
+            server.SendChatToPlayer(player, message);
+        else
+            lock (gate)
+                server.SendChatToPlayer(player, message);
+    }
+
+    private Player? FindEditorPlayer(int clientId)
+    {
+        if (_serverWorld is null)
+            return null;
+        foreach (Player p in _serverWorld.Clients.Players)
+            if (p.GetHashCode() == clientId)
+                return p;
+        return null;
     }
 
     /// <summary>
@@ -11541,6 +11622,9 @@ public sealed partial class NetGame : Node3D
         if (_editor is { } editor)
         {
             editor.OpSubmit = null;
+            editor.UndoSubmit = null;
+            editor.RedoSubmit = null;
+            editor.SetRemoteUndoState(false, false, null, null);
             if (editor.Session is { } session)
             {
                 session.Applied -= OnEditorOpApplied;
@@ -11550,7 +11634,15 @@ public sealed partial class NetGame : Node3D
             }
         }
         if (_serverWorld is not null)
+        {
+            if (_serverWorld.Commands.EditorOps is { } existingOps)
+            {
+                existingOps.ClientUndoStateChanged -= OnClientEditorUndoStateChanged;
+                existingOps.ClientNotice -= OnClientEditorNotice;
+                existingOps.Dispose();
+            }
             _serverWorld.Commands.EditorOps = null;
+        }
         _pendingSnapshotEncodes.Clear();
         _pendingGuestSnapshot = null;
         _queuedGuestEditorOps.Clear();
@@ -11806,7 +11898,7 @@ public sealed partial class NetGame : Node3D
             return;
         }
 
-        if (!session.Apply(op))
+        if (!session.Apply(op, recordInUndo: false))
         {
             // The op landed on the server but not here: the two documents no longer agree, and every op after
             // this one is suspect. Better to know than to keep editing a divergent copy.
@@ -13993,6 +14085,12 @@ public sealed partial class NetGame : Node3D
         {
             case "goto":
             {
+                if (!IsEditorAuthority)
+                {
+                    VortexArena.Common.Diagnostics.Log.Info(
+                        "editor: history jump is only available on the host; use undo/redo for your own edits");
+                    return;
+                }
                 if (args.Count < 3 || !int.TryParse(args[2], out int step))
                 {
                     VortexArena.Common.Diagnostics.Log.Help("usage: editor_history goto <step>");
@@ -14636,13 +14734,22 @@ public sealed partial class NetGame : Node3D
 
     private void EditorUndo()
     {
+        string? pendingGuestLabel = _editor is { UndoSubmit: not null } ? _editor.UndoLabel : null;
         if (_editor?.Undo(out VortexArena.Formats.Vmap.VmapUndoStepKind kind) == true)
         {
             if (kind == VortexArena.Formats.Vmap.VmapUndoStepKind.Edit)
             {
-                RefreshEditorWorld();
-                string label = _editor.Session?.RedoLabel ?? "edit";
-                _editorHudShell?.ShowStatusToast($"Undone: {label}", Editor.Hud.EditorTone.Info, 2.0, EditorIconId.ActionUndo);
+                if (_editor.UndoSubmit is null)
+                {
+                    RefreshEditorWorld();
+                    string label = _editor.Session?.RedoLabel ?? "edit";
+                    _editorHudShell?.ShowStatusToast($"Undone: {label}", Editor.Hud.EditorTone.Info, 2.0, EditorIconId.ActionUndo);
+                }
+                else
+                {
+                    string label = pendingGuestLabel ?? "edit";
+                    _editorHudShell?.ShowStatusToast($"Undoing: {label}", Editor.Hud.EditorTone.Info, 1.5, EditorIconId.ActionUndo);
+                }
             }
             else
             {
@@ -14663,13 +14770,22 @@ public sealed partial class NetGame : Node3D
 
     private void EditorRedo()
     {
+        string? pendingGuestLabel = _editor is { RedoSubmit: not null } ? _editor.RedoLabel : null;
         if (_editor?.Redo(out VortexArena.Formats.Vmap.VmapUndoStepKind kind) == true)
         {
             if (kind == VortexArena.Formats.Vmap.VmapUndoStepKind.Edit)
             {
-                RefreshEditorWorld();
-                string label = _editor.Session?.UndoLabel ?? "edit";
-                _editorHudShell?.ShowStatusToast($"Redone: {label}", Editor.Hud.EditorTone.Info, 2.0, EditorIconId.ActionRedo);
+                if (_editor.RedoSubmit is null)
+                {
+                    RefreshEditorWorld();
+                    string label = _editor.Session?.UndoLabel ?? "edit";
+                    _editorHudShell?.ShowStatusToast($"Redone: {label}", Editor.Hud.EditorTone.Info, 2.0, EditorIconId.ActionRedo);
+                }
+                else
+                {
+                    string label = pendingGuestLabel ?? "edit";
+                    _editorHudShell?.ShowStatusToast($"Redoing: {label}", Editor.Hud.EditorTone.Info, 1.5, EditorIconId.ActionRedo);
+                }
             }
             else
             {

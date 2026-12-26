@@ -956,6 +956,8 @@ public sealed partial class Commands
         Register("spec", "spec — become a spectator (alias of spectate, F3)", CmdSpectate);
         Register("team_auto", "team_auto — join the team the balancer picks (F6)", CmdTeamAuto);
         Register("editor_op", "editor_op <wire> — apply a map-editor geometry op (server-authoritative)", CmdEditorOp);
+        Register("editor_undo", "editor_undo — undo your own last map-editor edit (server-authoritative)", CmdEditorUndo);
+        Register("editor_redo", "editor_redo — redo your own last undone map-editor edit (server-authoritative)", CmdEditorRedo);
         Register("selectteam", "selectteam <red|blue|yellow|pink|auto> — choose a team", CmdSelectTeam);
         // QC the engine `color` command → SV_ChangeTeam (server/teamplay.qc:1340): in DP `color`/`topcolor`/
         // `bottomcolor` are engine-handled (host_cmd.c) and call SV_ChangeTeam, which only re-colors in a NON-team
@@ -1925,6 +1927,42 @@ public sealed partial class Commands
         // the editor on the main thread; the host drains the queue there and broadcasts what landed. The reply
         // is therefore an acknowledgement of receipt — the outcome arrives as the echo, or as its absence.
         EditorOps.Enqueue(clientId, ctx.ArgTail(1));
+        return true;
+    }
+
+    private bool CmdEditorUndo(CommandContext ctx)
+    {
+        if (_world.GameType is not VortexArena.Common.Gameplay.EditorMode)
+        {
+            ctx.Print("editor_undo: not in the editor gametype");
+            return true;
+        }
+        if (EditorOps is null)
+        {
+            ctx.Print("editor_undo: no editing session is open on the server");
+            return true;
+        }
+
+        int clientId = ctx.Caller?.GetHashCode() ?? 0;
+        EditorOps.EnqueueUndo(clientId);
+        return true;
+    }
+
+    private bool CmdEditorRedo(CommandContext ctx)
+    {
+        if (_world.GameType is not VortexArena.Common.Gameplay.EditorMode)
+        {
+            ctx.Print("editor_redo: not in the editor gametype");
+            return true;
+        }
+        if (EditorOps is null)
+        {
+            ctx.Print("editor_redo: no editing session is open on the server");
+            return true;
+        }
+
+        int clientId = ctx.Caller?.GetHashCode() ?? 0;
+        EditorOps.EnqueueRedo(clientId);
         return true;
     }
 

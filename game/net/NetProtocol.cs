@@ -383,4 +383,8 @@ public enum NetControl : byte
     /// session so mid-session joiners and saved <c>.vmap</c> hosts start with matching document state and IDs
     /// before subsequent <see cref="EditorOp"/> broadcasts apply.</summary>
     EditorSnapshot = 41,
+
+    /// <summary>Server → one co-editor guest (reliable): that guest's personal server-side undo/redo stack state
+    /// (canUndo, canRedo, undoLabel, redoLabel) so the guest HUD mirrors its own undo history.</summary>
+    EditorUndoState = 42,
 }

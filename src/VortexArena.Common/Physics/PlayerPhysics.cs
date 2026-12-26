@@ -149,19 +149,28 @@ public sealed class PlayerPhysics : IPlayerPhysics
     public static bool SuppressMovementSounds { get; set; }
 
     /// <summary>
-    /// PORT EXTENSION <c>sv_player_softcollision</c> (unset → ON): the clip filter for the PLAYER MOVEMENT hull
-    /// traces. When on, the moving player's hull passes through other players (<see cref="MoveFilter.NoPlayers"/>)
-    /// — no hard body-block; the server's post-move <see cref="PlayerSeparation"/> pass gently pushes overlapping
-    /// players apart instead. 0 restores stock solid player-vs-player clipping. Read ambiently like
-    /// <c>sv_gameplayfix_nudgeoutofsolid</c> and replicated to clients via <c>MoveVarsBlock</c> (so prediction
-    /// resolves the same filter); the <c>MovementParameters.PlayerSoftCollision</c> field mirrors it for the wire.
-    /// ONLY the movement traces use this — weapon/hitscan/melee traces keep their own filters, so players stay
-    /// fully shootable.
+    /// PORT EXTENSION <c>sv_player_softcollision</c> (unset → ON): numeric interpretation matching
+    /// <see cref="MovementParameters.FromCvars"/> and <c>MoveVarsBlock.CaptureOne</c>, so values such as
+    /// <c>"0.0"</c> or <c>"00"</c> agree between server simulation, separation, and replicated client prediction.
     /// </summary>
-    private static MoveFilter PlayerClipFilter()
-        => Api.Services is null || Api.Cvars.GetString("sv_player_softcollision") != "0"
-            ? MoveFilter.NoPlayers
-            : MoveFilter.Normal;
+    internal static bool SoftCollisionEnabledFromCvars()
+    {
+        if (Api.Services is null)
+            return true;
+        string raw = Api.Cvars.GetString("sv_player_softcollision");
+        if (string.IsNullOrWhiteSpace(raw))
+            return true;
+        return Api.Cvars.GetFloat("sv_player_softcollision") != 0f;
+    }
+
+    /// <summary>
+    /// PORT EXTENSION <c>sv_player_softcollision</c>: the clip filter for PLAYER MOVEMENT hull traces.
+    /// Driven from <see cref="MovementParameters.PlayerSoftCollision"/> so per-player presets, prediction
+    /// overrides, and replicated movevars stay exact. ONLY movement traces use this — weapon/hitscan/melee
+    /// traces keep their own filters so players stay fully shootable.
+    /// </summary>
+    private static MoveFilter PlayerClipFilter(bool softCollision)
+        => softCollision ? MoveFilter.NoPlayers : MoveFilter.Normal;
 
     public void Move(Entity player, IMovementInput input) => Move(player, input, null);
 
@@ -1124,7 +1133,7 @@ public sealed class PlayerPhysics : IPlayerPhysics
             player.Flags |= EntFlags.JumpReleased; // UNSET_JUMP_HELD
 
         if (player.WaterLevel == WaterLevelSwimming)
-            CheckWaterJump(player, input);
+            CheckWaterJump(player, input, mp.PlayerSoftCollision);
 
         return wantThrust && player.UsingJetpack;
     }
@@ -1216,7 +1225,7 @@ public sealed class PlayerPhysics : IPlayerPhysics
             {
                 Vector3 up = player.Origin + new Vector3(0f, 0f, 0.01f);
                 Vector3 down = player.Origin - new Vector3(0f, 0f, 0.01f);
-                TraceResult tr = Api.Trace.Trace(up, player.Mins, player.Maxs, down, PlayerClipFilter(), player);
+                TraceResult tr = Api.Trace.Trace(up, player.Mins, player.Maxs, down, PlayerClipFilter(mp.PlayerSoftCollision), player);
                 onRamp = tr.Fraction < 1f && tr.PlaneNormal.Z < 0.98f && mp.JumpSpeedCapMaxDisableOnRamps;
             }
             if (!onRamp)
@@ -1275,22 +1284,23 @@ public sealed class PlayerPhysics : IPlayerPhysics
     /// QC <c>CheckWaterJump</c>: when swimming and facing a wall at waist height with open space at eye
     /// height, set FL_WATERJUMP and launch the player up + forward out of the water.
     /// </summary>
-    private static void CheckWaterJump(Entity player, IMovementInput input)
+    private static void CheckWaterJump(Entity player, IMovementInput input, bool softCollision)
     {
         QMath.AngleVectors(player.Angles == Vector3.Zero ? input.ViewAngles : player.Angles, out Vector3 forward, out _, out _);
         forward.Z = 0f;
         forward = QMath.Normalize(forward);
 
+        MoveFilter clip = PlayerClipFilter(softCollision);
         Vector3 start = player.Origin;
         start.Z += 8f;
         Vector3 end = start + forward * 24f;
-        TraceResult t = Api.Trace.Trace(start, Vector3.Zero, Vector3.Zero, end, MoveFilter.Normal, player);
+        TraceResult t = Api.Trace.Trace(start, Vector3.Zero, Vector3.Zero, end, clip, player);
         if (t.Fraction < 1f) // solid at waist
         {
             start.Z = start.Z + player.Maxs.Z - 8f;
             end = start + forward * 24f;
             player.MoveDir = t.PlaneNormal * -50f;
-            TraceResult t2 = Api.Trace.Trace(start, Vector3.Zero, Vector3.Zero, end, MoveFilter.Normal, player);
+            TraceResult t2 = Api.Trace.Trace(start, Vector3.Zero, Vector3.Zero, end, clip, player);
             if (t2.Fraction == 1f) // open at eye level
             {
                 player.Velocity = new Vector3(player.Velocity.X, player.Velocity.Y, 225f);
@@ -1432,7 +1442,7 @@ public sealed class PlayerPhysics : IPlayerPhysics
         else if (player.IsDucked)
         {
             // only stand up if the standing hull isn't blocked (a nearby player never blocks under softcollision)
-            TraceResult tr = Api.Trace.Trace(player.Origin, mp.PlayerMins, mp.PlayerMaxs, player.Origin, PlayerClipFilter(), player);
+            TraceResult tr = Api.Trace.Trace(player.Origin, mp.PlayerMins, mp.PlayerMaxs, player.Origin, PlayerClipFilter(mp.PlayerSoftCollision), player);
             if (!tr.StartSolid)
             {
                 player.IsDucked = false;
@@ -1560,7 +1570,7 @@ public sealed class PlayerPhysics : IPlayerPhysics
         {
             Vector3 up = player.Origin + new Vector3(0f, 0f, 1f);
             Vector3 down = player.Origin - new Vector3(0f, 0f, 1f);
-            TraceResult tr = Api.Trace.Trace(up, player.Mins, player.Maxs, down, PlayerClipFilter(), player);
+            TraceResult tr = Api.Trace.Trace(up, player.Mins, player.Maxs, down, PlayerClipFilter(mp.PlayerSoftCollision), player);
             if (tr.Fraction < 1f && tr.PlaneNormal.Z > OnGroundNormalZ)
             {
                 clip |= 1;
@@ -1613,7 +1623,7 @@ public sealed class PlayerPhysics : IPlayerPhysics
             player.Velocity = startVelocity;
 
             Vector3 upmove = new(0f, 0f, mp.StepHeight);
-            if (!PushEntity(player, upmove, out _))
+            if (!PushEntity(player, upmove, mp.PlayerSoftCollision, out _))
                 return; // teleported on the up-step
 
             // move forward with z velocity zeroed, then restore it
@@ -1667,7 +1677,7 @@ public sealed class PlayerPhysics : IPlayerPhysics
         }
 
         Vector3 downmove = new(0f, 0f, -mp.StepHeight + startVelocity.Z * dt);
-        if (!PushEntity(player, downmove, out TraceResult dtr))
+        if (!PushEntity(player, downmove, mp.PlayerSoftCollision, out TraceResult dtr))
             return; // teleported on the down-step
 
         if (dtr.Fraction < 1f && dtr.PlaneNormal.Z > OnGroundNormalZ)
@@ -1789,7 +1799,7 @@ public sealed class PlayerPhysics : IPlayerPhysics
 
             Vector3 push = player.Velocity * timeLeft + slideOffset;
             slideOffset = Vector3.Zero;
-            if (!PushEntity(player, push, out TraceResult trace))
+            if (!PushEntity(player, push, mp.PlayerSoftCollision, out TraceResult trace))
             {
                 blockedflag |= 8; // teleported by a touch
                 break;
@@ -1854,11 +1864,11 @@ public sealed class PlayerPhysics : IPlayerPhysics
                 Vector3 steppush = new(0f, 0f, stepheight);
                 push = player.Velocity * timeLeft;
 
-                if (!PushEntity(player, steppush, out _)) { blockedflag |= 8; break; }
-                if (!PushEntity(player, push, out TraceResult fwd)) { blockedflag |= 8; break; }
+                if (!PushEntity(player, steppush, mp.PlayerSoftCollision, out _)) { blockedflag |= 8; break; }
+                if (!PushEntity(player, push, mp.PlayerSoftCollision, out TraceResult fwd)) { blockedflag |= 8; break; }
                 float trace2Fraction = fwd.Fraction;
                 steppush = new Vector3(0f, 0f, org.Z - player.Origin.Z);
-                if (!PushEntity(player, steppush, out _)) { blockedflag |= 8; break; }
+                if (!PushEntity(player, steppush, mp.PlayerSoftCollision, out _)) { blockedflag |= 8; break; }
 
                 if (player.Origin.X - org.X != 0f || player.Origin.Y - org.Y != 0f)
                 {
@@ -1950,11 +1960,11 @@ public sealed class PlayerPhysics : IPlayerPhysics
     /// move to the trace endpoint, dispatch the blocking touch, and report the trace. Returns false only
     /// when a touch teleported the player (modelled via <see cref="Entity.TeleportTime"/> bumping).
     /// </summary>
-    private static bool PushEntity(Entity player, Vector3 push, out TraceResult trace)
+    private static bool PushEntity(Entity player, Vector3 push, bool softCollision, out TraceResult trace)
     {
         Vector3 start = player.Origin;
         Vector3 end = start + push;
-        trace = Api.Trace.Trace(start, player.Mins, player.Maxs, end, PlayerClipFilter(), player);
+        trace = Api.Trace.Trace(start, player.Mins, player.Maxs, end, PlayerClipFilter(softCollision), player);
 
         if (trace.StartSolid)
         {
@@ -2096,7 +2106,7 @@ public sealed class PlayerPhysics : IPlayerPhysics
             CheckHitground(player);
             Footsteps(player, mp, priorLastGroundTime);
         }
-        else if (IsFlying(player))
+        else if (IsFlying(player, mp.PlayerSoftCollision))
         {
             player.WasFlying = true;
         }
@@ -2191,14 +2201,14 @@ public sealed class PlayerPhysics : IPlayerPhysics
     /// directly below. Latches <see cref="Entity.WasFlying"/> so the landing sound fires only after a genuine
     /// fall. Distinct from the EV_IsFlying mutator hook (<see cref="CallIsFlying"/>), which forces the fly
     /// movement branch.</summary>
-    private static bool IsFlying(Entity player)
+    private static bool IsFlying(Entity player, bool softCollision)
     {
         if (player.OnGround)
             return false;
         if (player.WaterLevel >= WaterLevelSwimming)
             return false;
         Vector3 end = player.Origin - new Vector3(0f, 0f, 24f);
-        TraceResult tr = Api.Trace.Trace(player.Origin, player.Mins, player.Maxs, end, PlayerClipFilter(), player);
+        TraceResult tr = Api.Trace.Trace(player.Origin, player.Mins, player.Maxs, end, PlayerClipFilter(softCollision), player);
         return tr.Fraction >= 1f;
     }
 

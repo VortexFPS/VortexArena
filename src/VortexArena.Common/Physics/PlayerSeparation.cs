@@ -39,31 +39,23 @@ public static class PlayerSeparation
     {
         if (Api.Services is null || !float.IsFinite(dt) || dt <= 0f || players.Count < 2)
             return;
-        if (Api.Cvars.GetString("sv_player_softcollision") == "0")
+        if (!PlayerPhysics.SoftCollisionEnabledFromCvars())
             return;
         float speed = PushSpeed();
         if (!float.IsFinite(speed) || speed <= 0f)
             return;
 
-        _relink = relink;
-        try
+        using var _ = Prof.Sample("sim.playersep");
+        for (int i = 0; i < players.Count; i++)
         {
-            using var _ = Prof.Sample("sim.playersep");
-            for (int i = 0; i < players.Count; i++)
+            Entity a = players[i];
+            if (!Eligible(a)) continue;
+            for (int j = i + 1; j < players.Count; j++)
             {
-                Entity a = players[i];
-                if (!Eligible(a)) continue;
-                for (int j = i + 1; j < players.Count; j++)
-                {
-                    Entity b = players[j];
-                    if (!Eligible(b)) continue;
-                    SeparatePair(a, b, i, j, speed, dt);
-                }
+                Entity b = players[j];
+                if (!Eligible(b)) continue;
+                SeparatePair(a, b, i, j, speed, dt, relink);
             }
-        }
-        finally
-        {
-            _relink = null;
         }
     }
 
@@ -81,7 +73,8 @@ public static class PlayerSeparation
         => !p.IsFreed && p.Solid == Solid.SlideBox && (p.Flags & EntFlags.Client) != 0
            && p.DeadState == DeadFlag.No;
 
-    private static void SeparatePair(Entity a, Entity b, int i, int j, float speed, float dt)
+    private static void SeparatePair(Entity a, Entity b, int i, int j, float speed, float dt,
+        System.Action<Entity>? relink)
     {
         // Hull overlap (STRICT — touching faces don't count, so settled bodies rest adjacent without jitter).
         Vector3 aMin = a.Origin + a.Mins, aMax = a.Origin + a.Maxs;
@@ -122,25 +115,22 @@ public static class PlayerSeparation
         var dir = new Vector3(dx, dy, 0f);
         if (aMoves && bMoves)
         {
-            Nudge(a, dir * (-0.5f * step));
-            Nudge(b, dir * (0.5f * step));
+            Nudge(a, dir * (-0.5f * step), relink);
+            Nudge(b, dir * (0.5f * step), relink);
         }
-        else if (aMoves) Nudge(a, dir * -step);
-        else Nudge(b, dir * step);
+        else if (aMoves) Nudge(a, dir * -step, relink);
+        else Nudge(b, dir * step, relink);
     }
-
-    // The current Run's relink seam (server-tick single-threaded; prediction never calls Run).
-    private static System.Action<Entity>? _relink;
 
     /// <summary>Trace-guarded positional slide: world/movers block (endpos short of the wall), other players
     /// don't (<see cref="MoveFilter.NoPlayers"/> — a third body must not wedge the push). A start-solid body
     /// (embedded in world geometry) is left for NudgeOutOfSolid on its next move.</summary>
-    private static void Nudge(Entity p, Vector3 delta)
+    private static void Nudge(Entity p, Vector3 delta, System.Action<Entity>? relink)
     {
         TraceResult tr = Api.Trace.Trace(p.Origin, p.Mins, p.Maxs, p.Origin + delta, MoveFilter.NoPlayers, p);
         if (tr.StartSolid)
             return;
         p.Origin = tr.EndPos;
-        _relink?.Invoke(p);
+        relink?.Invoke(p);
     }
 }

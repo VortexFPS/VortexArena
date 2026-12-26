@@ -189,4 +189,94 @@ public class PlayerSoftCollisionTests
         Assert.True(float.IsFinite(free.Origin.X) && free.Origin.X >= 32f - 0.01f,
             $"free body should absorb push without NaN: {free.Origin.X}");
     }
+
+    [Theory]
+    [InlineData(null, true)]
+    [InlineData("1", true)]
+    [InlineData("0", false)]
+    [InlineData("0.0", false)]
+    [InlineData("00", false)]
+    public void Numeric_Cvar_Semantics_Agree_Across_MoveVars_Physics_And_Separation(string? value, bool expectedEnabled)
+    {
+        var svc = new EngineServices(new CollisionWorld());
+        Api.Services = svc;
+        if (value is not null)
+            Api.Cvars.Set("sv_player_softcollision", value);
+
+        // 1. MovementParameters and replicated MoveVarsBlock must agree.
+        MovementParameters mp = MovementParameters.FromCvars();
+        Assert.Equal(expectedEnabled, mp.PlayerSoftCollision);
+
+        float[] wire = VortexArena.Net.MoveVarsBlock.Capture(Api.Cvars);
+        Assert.Equal(expectedEnabled, MovementParameters.FromValues(wire).PlayerSoftCollision);
+        var clientSvc = new EngineServices(new CollisionWorld());
+        VortexArena.Net.MoveVarsBlock.Apply(clientSvc.Cvars, wire);
+        Api.Services = clientSvc;
+        Assert.Equal(expectedEnabled, MovementParameters.FromCvars().PlayerSoftCollision);
+        Api.Services = svc;
+
+        // 2. PlayerSeparation must match the same numeric value.
+        Entity a = SpawnBody(svc, new Vector3(0, 0, 0));
+        Entity b = SpawnBody(svc, new Vector3(4, 0, 0));
+        RunTicks(svc, new[] { a, b }, 30);
+        if (expectedEnabled)
+            Assert.True(System.MathF.Abs(b.Origin.X - a.Origin.X) > 4.5f, "soft collision ON should separate");
+        else
+            Assert.Equal(4f, b.Origin.X - a.Origin.X, 4);
+
+        // 3. PlayerPhysics movement must honor the same numeric value (and pass through or clip another player).
+        Entity mover = SpawnBody(svc, new Vector3(0, 200, 0));
+        mover.MoveType = MoveType.Walk;
+        mover.Velocity = new Vector3(320f, 0f, 0f);
+        SpawnBody(svc, new Vector3(40, 200, 0)); // blocking player directly ahead (32u wide => contact at x=8)
+
+        var physics = new PlayerPhysics();
+        var input = new MovementInput { MoveValues = new Vector3(360f, 0f, 0f), FrameTime = Dt };
+        for (int t = 0; t < 12; t++)
+            physics.Move(mover, input);
+
+        if (expectedEnabled)
+            Assert.True(mover.Origin.X > 16f, $"soft collision ON should slip past player, x={mover.Origin.X}");
+        else
+            Assert.True(mover.Origin.X < 9f, $"soft collision OFF ({value}) should clip player, x={mover.Origin.X}");
+    }
+
+    [Fact]
+    public void WaterJump_Ignores_Other_Players_Under_SoftCollision_But_Still_Jumps_World_Ledge()
+    {
+        // Build a water basin with top at z=20 (origin z=0 => waist z=8 underwater, eyes z=35 above => WaterLevelSwimming=2)
+        // and a solid ledge at x=120..180, z=-64..20 (solid at waist z=8, open at eye z=45).
+        var world = new CollisionWorld();
+        world.AddBrush(Brush.FromBox(new Vector3(-256, -256, -128), new Vector3(256, 256, 20), SuperContents.Water));
+        world.AddBrush(Brush.FromBox(new Vector3(120, -64, -128), new Vector3(180, 64, 20), SuperContents.Solid));
+        world.BuildGrid();
+        var svc = new EngineServices(world);
+        Api.Services = svc;
+        Api.Cvars.Set("sv_player_softcollision", "1");
+
+        var physics = new PlayerPhysics();
+        var input = new MovementInput { MoveValues = new Vector3(360f, 0f, 0f), ButtonJump = false, FrameTime = Dt };
+
+        // Case 1: another player stands directly in front of the swimmer at x=20 (waist probe reaches 24u).
+        Entity swimmer = SpawnBody(svc, new Vector3(0, 0, 0));
+        swimmer.MoveType = MoveType.Walk;
+        swimmer.ViewOfs = PlayerPhysics.StandViewOfs;
+        swimmer.Angles = Vector3.Zero;
+        SpawnBody(svc, new Vector3(20, 0, -20)); // waist-high torso, open above eye
+
+        physics.Move(swimmer, input);
+        Assert.Equal(2, swimmer.WaterLevel);
+        Assert.Equal(0, (int)(swimmer.Flags & EntFlags.WaterJump));
+
+        // Case 2: same swimmer facing the real world ledge at x=120 (within 24u probe from x=104).
+        Entity ledgeSwimmer = SpawnBody(svc, new Vector3(104, 0, 0));
+        ledgeSwimmer.MoveType = MoveType.Walk;
+        ledgeSwimmer.ViewOfs = PlayerPhysics.StandViewOfs;
+        ledgeSwimmer.Angles = Vector3.Zero;
+
+        physics.Move(ledgeSwimmer, input);
+        Assert.Equal(2, ledgeSwimmer.WaterLevel);
+        Assert.True((ledgeSwimmer.Flags & EntFlags.WaterJump) != 0, "real world ledge must still trigger water jump");
+        Assert.True(ledgeSwimmer.Velocity.Z > 200f, $"water jump should launch upward (225 - 1 tick gravity), got {ledgeSwimmer.Velocity.Z}");
+    }
 }

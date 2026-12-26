@@ -141,10 +141,11 @@ public sealed class ServerNet : IDisposable
     // Per-recipient viewpoint clusters for the PVS entity cull: the viewer's own cluster plus the exit cluster
     // of every linked warpzone whose window the viewer can see (see RelevantEntitiesFor's warpzone union).
     private readonly List<int> _viewClustersScratch = new();
+    private readonly List<int> _pvsPruneScratch = new();
     // Memoized "<classname> <netname>" catalog keys for model-less projectiles so BuildEntitySet doesn't
     // allocate a fresh interpolated string per projectile per tick-frame (3.2-4). Keyed by (classname, netname)
     // — both stable per projectile — so the set of distinct entries is tiny (one per projectile type).
-    private readonly Dictionary<(string, string), string> _projKeyCache = new();
+    private readonly Dictionary<(string, string, bool, int), string> _projKeyCache = new();
 
     // Small stable per-player net ids (humans AND bots), decoupled from the large/random ENet peer id and kept
     // below EntityNetBase so the player and non-player id spaces never collide.
@@ -308,6 +309,13 @@ public sealed class ServerNet : IDisposable
 
         /// <summary>Per-client delta-compression baseline ring (the entity stream this client interpolates).</summary>
         public readonly ServerSnapshotHistory SnapHistory = new();
+
+        // Per-client exact PVS visibility memoization: static items and motionless entities skip recursive BSP
+        // descents whenever the peer's viewpoint cluster set and entity bounds match the previous tick.
+        public int PvsStamp;
+        public VortexArena.Formats.Bsp.BspPvs? LastPvs;
+        public readonly List<int> LastViewClusters = new(4);
+        public readonly Dictionary<int, (int Stamp, NVec3 Min, NVec3 Max, bool Visible)> PvsCache = new();
 
         /// <summary>The movevars hash last sent to this client (re-send the block only when the physics changes).</summary>
         public uint LastMoveVarsHash;
@@ -2136,44 +2144,59 @@ public sealed class ServerNet : IDisposable
     /// countdowns. Reliable + small; resent to a peer only when ITS view changes (the table, the tier, or its
     /// own send-gate flipping on join/observe/spawn — covers QC's ClientConnect / MakePlayerObserver / PlayerSpawn
     /// hooks). The client decode mirrors this field order (<see cref="ClientNet.HandleItemsTime"/>).</summary>
+    private VortexArena.Common.Gameplay.ItemstimeMutator? _cachedItemstimeMutator;
+    private System.Collections.Generic.IReadOnlyDictionary<string, float>? _lastItemsTimeRef;
+    private ulong _lastItemsTimeHash;
+
     private void SendItemsTime()
     {
-        if (VortexArena.Common.Gameplay.Mutators.ByName("itemstime")
-            is not VortexArena.Common.Gameplay.ItemstimeMutator itm || !itm.IsEnabled)
+        _cachedItemstimeMutator ??= VortexArena.Common.Gameplay.Mutators.ByName("itemstime") as VortexArena.Common.Gameplay.ItemstimeMutator;
+        if (_cachedItemstimeMutator is not { IsEnabled: true } itm)
             return;
 
         int tier = itm.Tier; // QC STAT(ITEMSTIME) = autocvar_sv_itemstime (0/1/2)
         bool warmup = _world.Warmup.WarmupStage;
         System.Collections.Generic.IReadOnlyDictionary<string, float> times = itm.CurrentTimes;
 
-        // Order-independent zero-alloc hash over the current item-respawn table (centisecond precision matching F2).
-        ulong tableHash = 14695981039346656037UL;
+        // ItemstimeMutator.CurrentTimes is an immutable snapshot swapped only when contents change: reuse the
+        // previous hash directly by reference instead of re-hashing every item name at 64 Hz.
         int itemCount = times.Count;
-        if (times is Dictionary<string, float> concreteTimes)
+        ulong tableHash;
+        if (ReferenceEquals(times, _lastItemsTimeRef))
         {
-            foreach (KeyValuePair<string, float> kv in concreteTimes)
-            {
-                ulong entryHash = 14695981039346656037UL;
-                string k = kv.Key;
-                for (int c = 0; c < k.Length; c++)
-                    entryHash = (entryHash ^ k[c]) * 1099511628211UL;
-                int centi = (int)MathF.Round(kv.Value * 100f);
-                entryHash = (entryHash ^ unchecked((uint)centi)) * 1099511628211UL;
-                tableHash ^= entryHash;
-            }
+            tableHash = _lastItemsTimeHash;
         }
         else
         {
-            foreach (KeyValuePair<string, float> kv in times)
+            tableHash = 14695981039346656037UL;
+            if (times is Dictionary<string, float> concreteTimes)
             {
-                ulong entryHash = 14695981039346656037UL;
-                string k = kv.Key;
-                for (int c = 0; c < k.Length; c++)
-                    entryHash = (entryHash ^ k[c]) * 1099511628211UL;
-                int centi = (int)MathF.Round(kv.Value * 100f);
-                entryHash = (entryHash ^ unchecked((uint)centi)) * 1099511628211UL;
-                tableHash ^= entryHash;
+                foreach (KeyValuePair<string, float> kv in concreteTimes)
+                {
+                    ulong entryHash = 14695981039346656037UL;
+                    string k = kv.Key;
+                    for (int c = 0; c < k.Length; c++)
+                        entryHash = (entryHash ^ k[c]) * 1099511628211UL;
+                    int centi = (int)MathF.Round(kv.Value * 100f);
+                    entryHash = (entryHash ^ unchecked((uint)centi)) * 1099511628211UL;
+                    tableHash ^= entryHash;
+                }
             }
+            else
+            {
+                foreach (KeyValuePair<string, float> kv in times)
+                {
+                    ulong entryHash = 14695981039346656037UL;
+                    string k = kv.Key;
+                    for (int c = 0; c < k.Length; c++)
+                        entryHash = (entryHash ^ k[c]) * 1099511628211UL;
+                    int centi = (int)MathF.Round(kv.Value * 100f);
+                    entryHash = (entryHash ^ unchecked((uint)centi)) * 1099511628211UL;
+                    tableHash ^= entryHash;
+                }
+            }
+            _lastItemsTimeRef = times;
+            _lastItemsTimeHash = tableHash;
         }
 
         foreach (PeerState st in _peers.Values)
@@ -2380,8 +2403,16 @@ public sealed class ServerNet : IDisposable
             // Gather the peer-visible subset (manager persistents + gametype objectives), capped to a byte count.
             _wpVisible.Clear();
             Player view = peer.Spectatee ?? peer;
-            foreach (var wp in mgr) if (WaypointVisible(wp, view) && _wpVisible.Count < 255) _wpVisible.Add(wp);
-            foreach (var wp in _wpScratch) if (WaypointVisible(wp, view) && _wpVisible.Count < 255) _wpVisible.Add(wp);
+            for (int wi = 0, wn = mgr.Count; wi < wn && _wpVisible.Count < 255; wi++)
+            {
+                var wp = mgr[wi];
+                if (WaypointVisible(wp, view)) _wpVisible.Add(wp);
+            }
+            for (int wi = 0, wn = _wpScratch.Count; wi < wn && _wpVisible.Count < 255; wi++)
+            {
+                var wp = _wpScratch[wi];
+                if (WaypointVisible(wp, view)) _wpVisible.Add(wp);
+            }
 
             bool hasVisible = _wpVisible.Count != 0;
             if (!hasVisible && !st.SentVisibleWaypoints)
@@ -3134,6 +3165,7 @@ public sealed class ServerNet : IDisposable
     private int _broadcastCvarVer = int.MinValue;
     private bool _cachedCullEntitiesPvs;
     private bool _cachedRadarShowEnemies;
+    private bool _cachedSimpleItems = true;
 
     private void BroadcastSnapshots()
     {
@@ -3150,6 +3182,8 @@ public sealed class ServerNet : IDisposable
             _moveVarsHash = MoveVarsBlock.Hash(_moveVars);
             _cachedCullEntitiesPvs = _world.Services.Cvars.GetFloat("sv_cullentities_pvs") != 0f;
             _cachedRadarShowEnemies = _world.Services.Cvars.GetFloat("radar_showenemies") != 0f;
+            _cachedSimpleItems = _world.Services.Cvars.GetString("sv_simple_items") is not { Length: > 0 }
+                || _world.Services.Cvars.GetFloat("sv_simple_items") != 0f;
         }
 
         BuildEntitySet(now);
@@ -3290,7 +3324,7 @@ public sealed class ServerNet : IDisposable
             // delta-compressed entity section (everyone but the recipient's own entity). DP-faithful per-client
             // PVS cull (sv_cullentities_pvs): out-of-PVS entities are dropped from THIS client's set and the
             // delta encoder removes them against its baseline (re-spawning them when they return into view).
-            IReadOnlyDictionary<int, NetEntityState> sendSet =
+            Dictionary<int, NetEntityState> sendSet =
                 RelevantEntitiesFor(st, owner, st.NetId, cullEntitiesPvs, radarShowEnemies, teamplay);
             // v14: the recipient's OWN entity is included (it used to be excluded via excludeEntNum). The client
             // never interpolates it — ClientNet.HandleSnapshot diverts it into LocalState, the decoded own-entity
@@ -3315,7 +3349,7 @@ public sealed class ServerNet : IDisposable
         _attachedDamageHits.Clear();
     }
 
-    private void SendAttachedDamage(PeerState peer, IReadOnlyDictionary<int, NetEntityState> visible, float now)
+    private void SendAttachedDamage(PeerState peer, Dictionary<int, NetEntityState> visible, float now)
     {
         if (_attachedDamageHits.Count == 0)
             return;
@@ -3355,17 +3389,26 @@ public sealed class ServerNet : IDisposable
         }
     }
 
-    /// <summary>The memoized "&lt;classname&gt; &lt;netname&gt;" catalog key a model-less projectile networks in its
-    /// (otherwise unused) model field so the client's <c>ProjectileCatalog</c> picks the right type. Cached per
-    /// (classname, netname) so the per-tick entity build allocates no interpolated string (3.2-4).</summary>
-    private string ProjectileCatalogKey(string className, string netName)
+    /// <summary>The memoized "&lt;classname&gt; &lt;netname&gt; [bouncing] [&lt;nadetype&gt;]" catalog key a
+    /// model-less projectile networks in its (otherwise unused) model field so the client's
+    /// <c>ProjectileCatalog</c> picks the right type. Cached so the per-tick entity build allocates nothing.</summary>
+    private string ProjectileCatalogKey(string className, string netName, bool bouncing, int nadeBonusType)
     {
-        if (string.IsNullOrEmpty(netName))
+        int nadeKey = className == "nade" ? nadeBonusType : 0;
+        if (string.IsNullOrEmpty(netName) && !bouncing && nadeKey == 0)
             return className;
-        var key = (className, netName);
+        var key = (className, netName ?? "", bouncing, nadeKey);
         if (!_projKeyCache.TryGetValue(key, out string? combined))
         {
-            combined = $"{className} {netName}";
+            combined = string.IsNullOrEmpty(netName) ? className : $"{className} {netName}";
+            if (bouncing)
+                combined += " bouncing";
+            if (nadeKey != 0)
+            {
+                var def = VortexArena.Common.Gameplay.Nades.NadeRegistry.ById(nadeKey);
+                if (def is not null && def.Id != 0)
+                    combined += " " + def.NetName;
+            }
             _projKeyCache[key] = combined;
         }
         return combined;
@@ -3385,7 +3428,7 @@ public sealed class ServerNet : IDisposable
         _onslaughtShields.Clear();
         _scratchHasOwnerPrivate = false;
         // sv_simple_items: whether this server lets its players draw pickups as flat icons (yes unless it says no).
-        bool simpleItems = _world.Services.Cvars.GetString("sv_simple_items") is not { Length: > 0 } || _world.Services.Cvars.GetFloat("sv_simple_items") != 0f;
+        bool simpleItems = _cachedSimpleItems;
 
         // [T63] Replay injection (spec §6): the recorded set REPLACES the live scan — a replay world has no
         // match players (all humans are observers, skipped below) and its own map entities must not shadow the
@@ -3607,6 +3650,10 @@ public sealed class ServerNet : IDisposable
             Entity e = all[i];
             if (e is null || e.IsFreed || e is Player)
                 continue;
+            // Antilag breadth (world.qc:EndFrame): record monsters/nades/manned vehicles BEFORE render skips so
+            // antilag-eligibility remains independent of render-eligibility without a second full pass over `all`.
+            if (IsAntilagged(e))
+                RecordAntilagEntity(e, altime);
             if (!string.IsNullOrEmpty(e.Model) && e.Model.StartsWith('*'))
             {
                 int brushId = EntityNetBase + e.Index;
@@ -3643,22 +3690,7 @@ public sealed class ServerNet : IDisposable
             // model field. ProjectileRenderer ignores the model geometry, so this only feeds ProjectileCatalog.
             string netModel = e.Model;
             if (kind == NetEntityKind.Projectile && string.IsNullOrEmpty(netModel))
-            {
-                netModel = ProjectileCatalogKey(e.ClassName, e.NetName);
-                // QC CSQCProjectile sub-variant: a bouncing grenade (mortar type 1) networks its own model token so
-                // the client picks PROJECTILE_GRENADE_BOUNCING (sideways tumble) instead of PROJECTILE_GRENADE.
-                if (e.CsqcProjectileBouncing)
-                    netModel += " bouncing";
-                // [W-nadeclient] a thrown nade encodes its TYPE into the same catalog key so the client classifier
-                // picks the right CSQCProjectile model/trail (napalm/ice/heal/…) instead of the generic nade. The
-                // registry id 0 is the "random/null" sentinel (no specific type) — only append a concrete netname.
-                if (e.ClassName == "nade")
-                {
-                    var def = VortexArena.Common.Gameplay.Nades.NadeRegistry.ById(e.NadeBonusType);
-                    if (def is not null && def.Id != 0)
-                        netModel += " " + def.NetName;
-                }
-            }
+                netModel = ProjectileCatalogKey(e.ClassName, e.NetName, e.CsqcProjectileBouncing, e.NadeBonusType);
 
             int netId = EntityNetBase + e.Index;
             if (netId > ushort.MaxValue)
@@ -3666,7 +3698,7 @@ public sealed class ServerNet : IDisposable
             if (e.ClassName == OnslaughtControlPoint.ShieldClassName)
                 _onslaughtShields[netId] = e;
             var (modelOrigin, modelAngles) = Follow.RenderPose(e);
-            _entityScratch[netId] = new NetEntityState
+            var s = new NetEntityState
             {
                 EntNum = netId,
                 Kind = kind,
@@ -3722,10 +3754,8 @@ public sealed class ServerNet : IDisposable
             };
 
             // [objstream] Fold the turret-head + objective-state extras into the SAME snapshot record (no second
-            // loop): both groups stay default on every non-turret/non-objective entity, so NetEntityState.Diff
-            // leaves EntityField.TurretHead / EntityField.ObjState clear and a normal item/projectile costs nothing
-            // for them. Read the struct back, set the extras, write it back (NetEntityState is a value type).
-            var s = _entityScratch[netId];
+            // loop or extra dictionary roundtrip): both groups stay default on every non-turret/non-objective entity,
+            // so NetEntityState.Diff leaves EntityField.TurretHead / EntityField.ObjState clear.
             // TURRET head aim/active (QC cl_turrets tur_head.angles/.avelocity + .active/DEAD_DEAD): TryGetState is the
             // non-allocating probe (State(e) would alloc for every non-turret entity each tick), so only a real turret
             // populates the head block; everything else leaves it default.
@@ -3764,11 +3794,9 @@ public sealed class ServerNet : IDisposable
             _entityBounds[netId] = RelevanceBounds(modelOrigin, e.Mins, e.Maxs);
         }
 
-        // Antilag breadth (world.qc:EndFrame): besides players, record the position history of every MONSTER and
-        // every NADE so they can also be rewound at fire time (antilag_takeback_all/restore_all walk g_monsters +
-        // g_projectiles[classname=="nade"] too). Done as its own pass over `all` because antilag-eligibility is
-        // independent of render-eligibility — a monster/nade is recorded whether or not it made the snapshot set.
-        RecordAntilagEntities(all, altime);
+        // Prune antilag rings for monsters/nades/vehicles that died/expired since last frame (recording was
+        // folded into the single pass over `all` above).
+        PruneAntilagEntities();
     }
 
     /// <summary>
@@ -3837,7 +3865,7 @@ public sealed class ServerNet : IDisposable
     /// the PVS, only private ent_cs contacts survive, as lightweight Nameplate records.
     /// Returns <see cref="_entityScratch"/> unchanged only when NEITHER filter applies (a fast no-op path).
     /// </summary>
-    private IReadOnlyDictionary<int, NetEntityState> RelevantEntitiesFor(
+    private Dictionary<int, NetEntityState> RelevantEntitiesFor(
         PeerState st, Player owner, int ownNetId, bool cullPvs, bool radarShowEnemies, bool teamplay)
     {
         // ent_cs privacy applies only when the recipient is an enemy that could read another player's private
@@ -3892,6 +3920,45 @@ public sealed class ServerNet : IDisposable
         if (!havePvsCull && !applyPrivacy && !_scratchHasOwnerPrivate && _onslaughtShields.Count == 0)
             return _entityScratch;
 
+        int peerPvsStamp = 0;
+        if (havePvsCull)
+        {
+            bool sameView = ReferenceEquals(st.LastPvs, pvs)
+                && st.LastViewClusters.Count == _viewClustersScratch.Count;
+            if (sameView)
+            {
+                for (int vc = 0; vc < _viewClustersScratch.Count; vc++)
+                    if (st.LastViewClusters[vc] != _viewClustersScratch[vc]) { sameView = false; break; }
+            }
+            if (!sameView)
+            {
+                if (!ReferenceEquals(st.LastPvs, pvs))
+                {
+                    st.LastPvs = pvs;
+                    st.PvsCache.Clear();
+                }
+                st.LastViewClusters.Clear();
+                for (int vc = 0; vc < _viewClustersScratch.Count; vc++)
+                    st.LastViewClusters.Add(_viewClustersScratch[vc]);
+                st.PvsStamp++;
+                if (st.PvsStamp == 0)
+                {
+                    st.PvsCache.Clear();
+                    st.PvsStamp = 1;
+                }
+            }
+            peerPvsStamp = st.PvsStamp;
+            if (st.PvsCache.Count > _entityScratch.Count + 64)
+            {
+                _pvsPruneScratch.Clear();
+                foreach (int k in st.PvsCache.Keys)
+                    if (!_entityScratch.ContainsKey(k))
+                        _pvsPruneScratch.Add(k);
+                for (int pi = 0; pi < _pvsPruneScratch.Count; pi++)
+                    st.PvsCache.Remove(_pvsPruneScratch[pi]);
+            }
+        }
+
         int ownerTeam = (int)owner.Team;
         // QC EndFrame stamps a follow-spectator's feedback stats from `it.enemy` (the spectatee), so a
         // spectator legitimately receives the watched player's hit/kill feedback — it becomes their own STAT
@@ -3914,14 +3981,24 @@ public sealed class ServerNet : IDisposable
 
             // PVS cull: never cull the recipient's own entity (it ships as the client's LocalState slice); keep anything
             // whose bounds touch a cluster the recipient can see — DIRECTLY or THROUGH a visible portal (the
-            // warpzone cluster union above).
+            // warpzone cluster union above). Exact memoization per (peer view cluster set, entity bounds) skips
+            // redundant BSP tree descents for motionless pickups/props (~95% of entities).
             if (havePvsCull && !isOwn
                 && _entityBounds.TryGetValue(kv.Key, out (NVec3 Min, NVec3 Max) b))
             {
-                bool anyVisible = false;
-                for (int vc = 0; vc < _viewClustersScratch.Count && !anyVisible; vc++)
-                    anyVisible = pvs!.BoxAnyClusterVisibleFrom(_viewClustersScratch[vc], b.Min, b.Max);
-                modelVisible = anyVisible;
+                if (st.PvsCache.TryGetValue(kv.Key, out var cached)
+                    && cached.Stamp == peerPvsStamp && cached.Min == b.Min && cached.Max == b.Max)
+                {
+                    modelVisible = cached.Visible;
+                }
+                else
+                {
+                    bool anyVisible = false;
+                    for (int vc = 0; vc < _viewClustersScratch.Count && !anyVisible; vc++)
+                        anyVisible = pvs!.BoxAnyClusterVisibleFrom(_viewClustersScratch[vc], b.Min, b.Max);
+                    st.PvsCache[kv.Key] = (peerPvsStamp, b.Min, b.Max, anyVisible);
+                    modelVisible = anyVisible;
+                }
             }
 
             NetEntityState state = kv.Value;
@@ -3987,35 +4064,29 @@ public sealed class ServerNet : IDisposable
     /// subsystem that spawns it is T11, so this is currently a no-op until those entities exist, but the rewind is
     /// in place for when they do).
     /// </summary>
-    private void RecordAntilagEntities(IReadOnlyList<Entity> all, float altime)
+    private void RecordAntilagEntity(Entity e, float altime)
     {
-        for (int i = 0; i < all.Count; i++)
+        if (!_antilagEntities.TryGetValue(e, out AntilagBuffer? hist))
         {
-            Entity e = all[i];
-            if (e is null || e.IsFreed || e is Player)
-                continue;
-            if (!IsAntilagged(e))
-                continue;
-
-            if (!_antilagEntities.TryGetValue(e, out AntilagBuffer? hist))
-            {
-                hist = new AntilagBuffer();
-                _antilagEntities[e] = hist;
-            }
-            // A monster/nade/vehicle that teleported or (re)spawned in place gets its ring wiped first, mirroring
-            // the player-side antilag_clear, so a shot can't rewind it to a pre-jump position. altime is strictly
-            // newer than every stored stamp, so SampleAt(altime) returns the head (last recorded) origin to
-            // diff against without a new API. The explicit one-shot AntilagNeedsClear flag is the QC
-            // antilag_clear lifecycle (vehicle enter/exit sets it on the body, sv_vehicles.qc) — it catches a
-            // board/unboard that doesn't move the body far enough to trip the jump heuristic.
-            bool explicitClear = e.AntilagNeedsClear;
-            e.AntilagNeedsClear = false;
-            if (explicitClear
-                || (hist.HasData && (e.Origin - hist.SampleAt(altime)).Length() > TeleportTickDistance))
-                hist.Clear();
-            hist.Store(altime, e.Origin);
+            hist = new AntilagBuffer();
+            _antilagEntities[e] = hist;
         }
+        // A monster/nade/vehicle that teleported or (re)spawned in place gets its ring wiped first, mirroring
+        // the player-side antilag_clear, so a shot can't rewind it to a pre-jump position. altime is strictly
+        // newer than every stored stamp, so SampleAt(altime) returns the head (last recorded) origin to
+        // diff against without a new API. The explicit one-shot AntilagNeedsClear flag is the QC
+        // antilag_clear lifecycle (vehicle enter/exit sets it on the body, sv_vehicles.qc) — it catches a
+        // board/unboard that doesn't move the body far enough to trip the jump heuristic.
+        bool explicitClear = e.AntilagNeedsClear;
+        e.AntilagNeedsClear = false;
+        if (explicitClear
+            || (hist.HasData && (e.Origin - hist.SampleAt(altime)).Length() > TeleportTickDistance))
+            hist.Clear();
+        hist.Store(altime, e.Origin);
+    }
 
+    private void PruneAntilagEntities()
+    {
         // prune rings for monsters/nades that died/expired since last frame (freed, or no longer antilagged) so the
         // dictionary tracks only live entities — the QC equivalent is the entity simply leaving its intrusive list
         // on remove. Cheap over a small dict, so done every frame rather than gated on a (churn-blind) count check.
@@ -4114,7 +4185,7 @@ public sealed class ServerNet : IDisposable
 
         // Wire order supplies the QC client-slot tiebreak without changing stable entity IDs.
         _scoreRows.Clear();
-        foreach (Player p in _world.Clients.PlayersByClientSlot)
+        foreach (Player p in _world.Clients.PlayersByClientSlotValues)
         {
             // QC ping_packetloss (server/world.qc:74): a connected human's measured ENet packet loss, quantized
             // to a 0..255 byte (min(ceil(loss*255),255)); bots and unmapped players send 0.
@@ -4242,18 +4313,22 @@ public sealed class ServerNet : IDisposable
     /// <summary>Classify a networked non-player entity into its CSQC render kind (None = not networkable).</summary>
     private static NetEntityKind Classify(Entity e)
     {
-        string cn = e.ClassName.ToLowerInvariant();
+        string cn = e.ClassName ?? "";
 
-        if (cn == PlayerBody.ClassName)
+        if (string.Equals(cn, PlayerBody.ClassName, StringComparison.OrdinalIgnoreCase))
             return NetEntityKind.Body;
 
         // Pickups (map items, weapon/ammo boxes, dropped loot) rest with MOVETYPE_TOSS but are NOT projectiles —
         // they must render their item MODEL via an EntityNode, not the procedural projectile visual. Match them by
         // their item classnames FIRST, because the projectile test below also keys on the shared FL_ITEM marker
         // (the port reuses EntFlags.Item as the FL_PROJECTILE stand-in) and would otherwise steal every Toss item.
-        if (cn == "item" || cn.StartsWith("item_") || cn.StartsWith("weapon_") || cn.StartsWith("ammo_"))
+        if (string.Equals(cn, "item", StringComparison.OrdinalIgnoreCase)
+            || cn.StartsWith("item_", StringComparison.OrdinalIgnoreCase)
+            || cn.StartsWith("weapon_", StringComparison.OrdinalIgnoreCase)
+            || cn.StartsWith("ammo_", StringComparison.OrdinalIgnoreCase))
             return NetEntityKind.Item;
-        if (cn.Contains("gib") || cn.Contains("debris"))
+        if (cn.Contains("gib", StringComparison.OrdinalIgnoreCase)
+            || cn.Contains("debris", StringComparison.OrdinalIgnoreCase))
             return NetEntityKind.Gib;
 
         // A live projectile: the port marks every projectile with EntFlags.Item (its FL_PROJECTILE stand-in — see
@@ -4266,16 +4341,18 @@ public sealed class ServerNet : IDisposable
         // (mine.md3 / hook.md3) oriented from their angles as DarkPlaces draws an alias model; as a generic entity
         // the mine went through EntityNode's yaw/pitch shortcuts and sat flipped off the surface, and the latched
         // hook head vanished from the snapshot (playtests #85, #88).
-        if ((e.Flags & EntFlags.Item) != 0 && e.Owner is not null && cn is "mine" or "grapplinghook")
+        if ((e.Flags & EntFlags.Item) != 0 && e.Owner is not null
+            && (string.Equals(cn, "mine", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(cn, "grapplinghook", StringComparison.OrdinalIgnoreCase)))
             return NetEntityKind.Projectile;
 
         // [W-nadeclient] the nade_orb effect entity (heal/ammo/entrap/veil/ice/darkness orb) is SOLID_TRIGGER, so the
         // generic Trigger→Item branch below would mis-classify it as an Item AND then drop it for carrying no server
         // model (orbs render procedurally, like projectiles). Classify it explicitly BEFORE that branch.
-        if (cn == "nade_orb")
+        if (string.Equals(cn, "nade_orb", StringComparison.OrdinalIgnoreCase))
             return NetEntityKind.NadeOrb;
 
-        if (cn.Contains("_item") || e.Solid == Solid.Trigger)
+        if (cn.Contains("_item", StringComparison.OrdinalIgnoreCase) || e.Solid == Solid.Trigger)
             return NetEntityKind.Item;
         return NetEntityKind.Generic; // monsters, turrets, vehicles, mapobjects with alias models
     }
@@ -4391,8 +4468,13 @@ public sealed class ServerNet : IDisposable
     private int CountLiveMines(Player p)
     {
         int n = 0;
-        foreach (Entity e in _world.Services.Entities.FindByClass("mine"))
-            if (ReferenceEquals(e.Owner, p) && !e.IsFreed) ++n;
+        IReadOnlyList<Entity> all = _world.Services.EntityTable.All;
+        for (int i = 0, count = all.Count; i < count; i++)
+        {
+            Entity e = all[i];
+            if (e is not null && !e.IsFreed && ReferenceEquals(e.Owner, p) && e.ClassName == "mine")
+                ++n;
+        }
         return n;
     }
 

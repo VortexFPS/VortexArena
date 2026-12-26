@@ -51,6 +51,19 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
     private float _sizeSetting, _finishSetting;
     private bool _swallowEscape;
     private Tween? _slide;
+    private int _lastCvarVer = int.MinValue;
+    private string _lastAccountEntry = "";
+    private static bool s_transitioning;
+    private static ulong s_lastInteractionMsec;
+
+    /// <summary>True during the short 0.22 s page-slide animation so background menu asset warming pauses cleanly.</summary>
+    public static bool IsTransitioning => s_transitioning;
+
+    /// <summary>Engine tick (ms) of the latest menu navigation or user input so background prefetching yields during active navigation.</summary>
+    public static ulong LastInteractionMsec => System.Threading.Volatile.Read(ref s_lastInteractionMsec);
+
+    internal static void NoteInteraction()
+        => System.Threading.Volatile.Write(ref s_lastInteractionMsec, Time.GetTicksMsec());
 
     /// <summary>The main menu in the style the player picked. Every place that shows the main menu asks here.</summary>
     public static MenuScreen CreateMain()
@@ -113,6 +126,8 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
 
     public override void _ExitTree()
     {
+        s_transitioning = false;
+        VortexArena.Game.Client.MenuAssetWarmer.NotifyResume();
         if (Menu is not null && IsInstanceValid(Menu)) Menu.VisibilityChanged -= SyncStage;
         DropStage();
     }
@@ -361,6 +376,7 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
 
     private void Show(VxPage page, bool instant)
     {
+        NoteInteraction();
         CloseOverlay();
         if (_page is { } old)
         {
@@ -382,15 +398,22 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
         _stage?.ShowShot(page.Shot, instant);
 
         _slide?.Kill();
+        s_transitioning = false;
         page.Modulate = Colors.White;
         page.Position = Vector2.Zero;
         if (!instant && MenuState.Cvars.GetFloat("menu_animations") != 0f)
         {
+            s_transitioning = true;
             page.Modulate = new Color(1f, 1f, 1f, 0f);
             page.Position = new Vector2(0f, Vx.F(14));
             _slide = CreateTween().SetParallel().SetTrans(Tween.TransitionType.Cubic).SetEase(Tween.EaseType.Out);
             _slide.TweenProperty(page, "modulate:a", 1f, 0.22f);
             _slide.TweenProperty(page, "position:y", 0f, 0.22f);
+            _slide.Finished += () => { s_transitioning = false; VortexArena.Game.Client.MenuAssetWarmer.NotifyResume(); };
+        }
+        else
+        {
+            VortexArena.Game.Client.MenuAssetWarmer.NotifyResume();
         }
         if (Vx.KeyNav) Callable.From(FocusPage).CallDeferred();
         if (_notice && !Alone(page)) ShowNotice();
@@ -439,6 +462,8 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
     {
         if (!OnTop || !IsVisibleInTree())
             return;
+        if (e is InputEventKey { Pressed: true } or InputEventMouseButton { Pressed: true } or InputEventJoypadButton { Pressed: true })
+            NoteInteraction();
         if (Vx.NavFrom(e, GetViewport()) is { } now && now != Vx.KeyNav)
         {
             Vx.KeyNav = now;
@@ -634,13 +659,26 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
     public override void _Process(double delta)
     {
         using var _ = Prof.Sample("vortexmenu");
-        if (MenuState.Cvars.GetFloat(Vx.SizeCvar) != _sizeSetting || MenuState.Cvars.GetFloat(Vx.FinishCvar) != _finishSetting)
+        int cv = MenuState.Cvars.ChangeVersion;
+        string acct = PlayerAccount.Entry;
+        if (cv == 0 || cv != _lastCvarVer || !ReferenceEquals(acct, _lastAccountEntry))
         {
-            FitWindow();
-            Rebuild();
+            _lastCvarVer = cv;
+            _lastAccountEntry = acct;
+            if (MenuState.Cvars.GetFloat(Vx.SizeCvar) != _sizeSetting || MenuState.Cvars.GetFloat(Vx.FinishCvar) != _finishSetting)
+            {
+                FitWindow();
+                Rebuild();
+            }
+            WatchProfile();
         }
-        WatchProfile();
-        if (Vx.LoadNextPicture()) _page?.PictureLoaded();
+        long picDeadline = System.Diagnostics.Stopwatch.GetTimestamp() + (long)(System.Diagnostics.Stopwatch.Frequency * 0.0015);
+        for (int n = 0; n < 4 && Vx.LoadNextPictureKey() is { } img; n++)
+        {
+            _page?.PictureLoaded(img);
+            if (System.Diagnostics.Stopwatch.GetTimestamp() >= picDeadline)
+                break;
+        }
         _page?.Tick(delta);
         _hints.Tick();
     }
@@ -689,6 +727,7 @@ public sealed partial class VxHints : Control
     private string _status = "";
     private bool _fps;
     private int _version = -1;
+    private int _cvarVer = int.MinValue;
 
     public VxHints(VortexMenu menu) { _menu = menu; MouseFilter = MouseFilterEnum.Ignore; }
 
@@ -720,7 +759,13 @@ public sealed partial class VxHints : Control
     {
         if (_version != BindHints.Version) Refresh();
         string s = _menu.CurrentPage?.Status() ?? "";
-        bool fps = VortexArena.Game.Menu.MenuState.Cvars.GetFloat("cl_showfps") > 0f;
+        int cv = VortexArena.Game.Menu.MenuState.Cvars.ChangeVersion;
+        bool fps = _fps;
+        if (cv == 0 || cv != _cvarVer)
+        {
+            _cvarVer = cv;
+            fps = VortexArena.Game.Menu.MenuState.Cvars.GetFloat("cl_showfps") > 0f;
+        }
         if (s == _status && fps == _fps) return;
         (_status, _fps) = (s, fps);
         QueueRedraw();
@@ -776,6 +821,8 @@ public abstract partial class VxPage : Control
     public virtual void Tick(double delta) { }
     /// <summary>A picture asked for with <see cref="Vx.Later"/> is there: draw what shows it again.</summary>
     public virtual void PictureLoaded() { }
+    /// <summary>Key-aware overload so map grids redraw only the tile whose picture finished loading.</summary>
+    public virtual void PictureLoaded(string image) => PictureLoaded();
     /// <summary>A key nothing on the page used, for the shortcuts in <see cref="Hints"/>. True when it was one.</summary>
     protected virtual bool Shortcut(Key key) => false;
 

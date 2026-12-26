@@ -44,12 +44,14 @@ public static class EditorWorldShader
     public static readonly StringName AtlasEncodeRangeParam = "atlas_encode_range";
 
     private static Shader? _shader;
+    private static Shader? _maskedShader;
     private static Shader? _megaShader;
     private static Shader? _megaMaskedShader;
     private static Shader? _overlayMix;
     private static Shader? _overlayAdd;
     private static Shader? _overlayMul;
     private static Shader? _atlasShader;
+    private static Shader? _atlasMaskedShader;
     private static Shader? _megaAtlasShader;
     private static Shader? _megaAtlasMaskedShader;
     private static Shader? _atlasOverlayMix;
@@ -57,6 +59,9 @@ public static class EditorWorldShader
     private static Shader? _atlasOverlayMul;
 
     public static Shader Instance => _shader ??= new Shader { Code = Code };
+
+    /// <summary>Alpha-scissor variant of <see cref="Instance"/> (keeps opaque surfaces free of <c>discard</c> for Hi-Z and solid shadow batching).</summary>
+    public static Shader MaskedInstance => _maskedShader ??= new Shader { Code = MaskedCode };
 
     /// <summary>Texture2DArray mega-batch variant of <see cref="Instance"/> (opaque baked vertex lighting).</summary>
     public static Shader MegaBatchInstance => _megaShader ??= new Shader { Code = MegaBatchCode };
@@ -70,6 +75,9 @@ public static class EditorWorldShader
     /// <c>COLOR</c>/<c>CUSTOM0</c>.
     /// </summary>
     public static Shader LightmapAtlasInstance => _atlasShader ??= new Shader { Code = LightmapAtlasCode };
+
+    /// <summary>Alpha-scissor variant of <see cref="LightmapAtlasInstance"/> (keeps opaque atlas surfaces free of <c>discard</c>).</summary>
+    public static Shader LightmapAtlasMaskedInstance => _atlasMaskedShader ??= new Shader { Code = LightmapAtlasMaskedCode };
 
     /// <summary>Texture2DArray mega-batch variant of <see cref="LightmapAtlasInstance"/> (opaque Enhanced / atlas).</summary>
     public static Shader MegaBatchAtlasInstance => _megaAtlasShader ??= new Shader { Code = MegaBatchAtlasCode };
@@ -147,7 +155,7 @@ shader_type spatial;
 // top washes out exactly the contrast the bake exists to provide.
 ";
 
-    private const string ShaderBody = @"
+    private const string ShaderBodyPrefix = @"
 uniform sampler2D albedo_tex : source_color, filter_linear_mipmap_anisotropic;
 uniform vec3 albedo_tint = vec3(1.0);
 uniform vec2 uv_scale = vec2(1.0, 1.0);
@@ -188,10 +196,9 @@ void vertex() {
 
 void fragment() {
     vec4 t = texture(albedo_tex, UV * uv_scale);
-    if (alpha_cutoff > 0.0 && t.a < alpha_cutoff) {
-        discard;
-    }
+";
 
+    private const string ShaderBodySuffix = @"
     vec3 base = t.rgb * albedo_tint;
 
     // ALBEDO feeds the real-time lights (the sun): its shadows and direction stay live and correct.
@@ -239,7 +246,19 @@ void fragment() {
         + texture(glow_tex, UV * uv_scale).rgb * glow_energy;
 ";
 
+    private const string ShaderBody =
+        ShaderBodyPrefix
+        + "    if (alpha_cutoff > 0.0 && t.a < alpha_cutoff) {\n        discard;\n    }\n"
+        + ShaderBodySuffix;
+
     public const string Code =
+        ShaderHeader
+        + "render_mode cull_back, depth_draw_opaque, ambient_light_disabled;\n"
+        + ShaderBodyPrefix
+        + ShaderBodySuffix
+        + "}\n";
+
+    public const string MaskedCode =
         ShaderHeader
         + "render_mode cull_back, depth_draw_opaque, ambient_light_disabled;\n"
         + ShaderBody
@@ -347,7 +366,7 @@ vec3 map_light(inout vec3 base, vec3 irradiance, vec3 glow) {
 }
 ";
 
-    private const string AtlasShaderBody = MapLightFunctions + @"
+    private const string AtlasShaderBodyPrefix = MapLightFunctions + @"
 uniform sampler2D albedo_tex : source_color, filter_linear_mipmap_anisotropic;
 uniform vec3 albedo_tint = vec3(1.0);
 uniform vec2 uv_scale = vec2(1.0, 1.0);
@@ -380,10 +399,9 @@ const float DELUXE_SOFT = 0.25;
 
 void fragment() {
     vec4 t = texture(albedo_tex, UV * uv_scale);
-    if (alpha_cutoff > 0.0 && t.a < alpha_cutoff) {
-        discard;
-    }
+";
 
+    private const string AtlasShaderBodySuffix = @"
     vec3 base = t.rgb * albedo_tint;
     ROUGHNESS = 0.9;
     METALLIC = 0.0;
@@ -421,7 +439,19 @@ void fragment() {
     ALBEDO = base;
 ";
 
+    private const string AtlasShaderBody =
+        AtlasShaderBodyPrefix
+        + "    if (alpha_cutoff > 0.0 && t.a < alpha_cutoff) {\n        discard;\n    }\n"
+        + AtlasShaderBodySuffix;
+
     public const string LightmapAtlasCode =
+        AtlasShaderHeader
+        + "render_mode cull_back, depth_draw_opaque, ambient_light_disabled;\n"
+        + AtlasShaderBodyPrefix
+        + AtlasShaderBodySuffix
+        + "}\n";
+
+    public const string LightmapAtlasMaskedCode =
         AtlasShaderHeader
         + "render_mode cull_back, depth_draw_opaque, ambient_light_disabled;\n"
         + AtlasShaderBody

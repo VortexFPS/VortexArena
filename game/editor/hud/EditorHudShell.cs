@@ -90,19 +90,19 @@ public sealed partial class EditorHudShell : CanvasLayer
     private EditorDecorateWorkspace? _decorateWorkspace;
     private EditorTopBar _topBar = null!;
     private EditorStatusBar _statusBar = null!;
-    private EditorInspectorPanel _inspector = null!;
-    private EditorShapeBuilderCard _shapeBuilderCard = null!;
-    private EditorFilterPanel _filterPanel = null!;
-    private Atmosphere.EditorAtmospherePanel _atmospherePanel = null!;
+    private EditorInspectorPanel? _inspector;
+    private EditorShapeBuilderCard? _shapeBuilderCard;
+    private EditorFilterPanel? _filterPanel;
+    private Atmosphere.EditorAtmospherePanel? _atmospherePanel;
     private EditorCrosshairLabel _crosshairLabel = null!;
     private EditorHintStrip _hintStrip = null!;
     private EditorSettingsDialog? _settingsDialog;
-    private EditorToolWheel _toolWheel = null!;
-    private EditorContextMenu _contextMenu = null!;
-    private EditorCommandFinder _commandFinder = null!;
+    private EditorToolWheel? _toolWheel;
+    private EditorContextMenu? _contextMenu;
+    private EditorCommandFinder? _commandFinder;
     private EditorFindReplaceDialog? _findReplaceDialog;
     private EditorBrowserDialog? _browserDialog;
-    private EditorProblemsPanel _problemsPanel = null!;
+    private EditorProblemsPanel? _problemsPanel;
     private EditorToastStack _toastStack = null!;
     private EditorTourCard _tourCard = null!;
     private CenterContainer _cursorBannerAnchor = null!;
@@ -153,6 +153,7 @@ public sealed partial class EditorHudShell : CanvasLayer
     private uint _mapCheckJobBlockVersion = uint.MaxValue;
     private ulong _mapCheckDueMs;
     private bool _mapCheckDirty;
+    private bool _mapCheckBackoff;
     private bool _mapCheckLogOnComplete;
     private IReadOnlyList<MapCheckIssue> _cachedProblems = Array.Empty<MapCheckIssue>();
     private int _cachedProblemCount;
@@ -346,7 +347,7 @@ public sealed partial class EditorHudShell : CanvasLayer
         get
         {
             EnsureBuilt();
-            return _inspector;
+            return EnsureInspector();
         }
     }
 
@@ -356,7 +357,7 @@ public sealed partial class EditorHudShell : CanvasLayer
         get
         {
             EnsureBuilt();
-            return _shapeBuilderCard;
+            return EnsureShapeBuilderCard();
         }
     }
 
@@ -366,7 +367,7 @@ public sealed partial class EditorHudShell : CanvasLayer
         get
         {
             EnsureBuilt();
-            return _filterPanel;
+            return EnsureFilterPanel();
         }
     }
 
@@ -379,7 +380,7 @@ public sealed partial class EditorHudShell : CanvasLayer
         get
         {
             EnsureBuilt();
-            return _atmospherePanel;
+            return EnsureAtmospherePanel();
         }
     }
 
@@ -387,14 +388,28 @@ public sealed partial class EditorHudShell : CanvasLayer
     public void ToggleFilterPanel()
     {
         EnsureBuilt();
-        _filterPanel.Toggle();
+        if (_filterPanel is { IsOpen: true })
+        {
+            _filterPanel.Toggle();
+            return;
+        }
+        EditorFilterPanel panel = EnsureFilterPanel();
+        panel.Sync(_controllerProvider?.Invoke()?.Visibility, shellActive: IsEditorSession && IsEditing && !_suppressCursorPill, hudPanelsVisible: _hudPanelsVisible);
+        panel.Toggle();
     }
 
     /// <summary>Explicitly open or close the T14 visibility filter panel.</summary>
     public void SetFilterPanelOpen(bool open)
     {
         EnsureBuilt();
-        _filterPanel.SetOpen(open);
+        if (!open)
+        {
+            _filterPanel?.SetOpen(false);
+            return;
+        }
+        EditorFilterPanel panel = EnsureFilterPanel();
+        panel.Sync(_controllerProvider?.Invoke()?.Visibility, shellActive: IsEditorSession && IsEditing && !_suppressCursorPill, hudPanelsVisible: _hudPanelsVisible);
+        panel.SetOpen(true);
     }
     /// <summary>Centered radial tool &amp; mode wheel overlay (backlog H6).</summary>
     public EditorToolWheel ToolWheel
@@ -402,7 +417,7 @@ public sealed partial class EditorHudShell : CanvasLayer
         get
         {
             EnsureBuilt();
-            return _toolWheel;
+            return EnsureToolWheel();
         }
     }
 
@@ -412,7 +427,7 @@ public sealed partial class EditorHudShell : CanvasLayer
         get
         {
             EnsureBuilt();
-            return _contextMenu;
+            return EnsureContextMenu();
         }
     }
 
@@ -422,7 +437,7 @@ public sealed partial class EditorHudShell : CanvasLayer
         get
         {
             EnsureBuilt();
-            return _commandFinder;
+            return EnsureCommandFinder();
         }
     }
 
@@ -452,7 +467,7 @@ public sealed partial class EditorHudShell : CanvasLayer
         get
         {
             EnsureBuilt();
-            return _problemsPanel;
+            return EnsureProblemsPanel();
         }
     }
 
@@ -467,7 +482,9 @@ public sealed partial class EditorHudShell : CanvasLayer
 
     /// <summary>True while any modal editor overlay (<see cref="ToolWheel"/>, <see cref="ContextMenu"/>, <see cref="CommandFinder"/>, <see cref="FindReplaceDialog"/>, <see cref="BrowserDialog"/>, Blocks Palette, or Decorate Style Editor) is open.</summary>
     public bool IsAnyOverlayOpen
-        => _built && (_toolWheel.IsOpen || _contextMenu.IsOpen || _commandFinder.IsOpen
+        => _built && (_toolWheel is { IsOpen: true }
+                      || _contextMenu is { IsOpen: true }
+                      || _commandFinder is { IsOpen: true }
                       || _findReplaceDialog is { IsOpen: true }
                       || _browserDialog is { IsOpen: true }
                       || _blocksWorkspace is { IsPaletteOpen: true }
@@ -495,9 +512,9 @@ public sealed partial class EditorHudShell : CanvasLayer
                 _topBar.CommandSink = value;
                 _statusBar.CommandSink = value;
                 if (_settingsDialog is not null) _settingsDialog.CommandSink = value;
-                _toolWheel.CommandSink = DispatchCommand;
-                _contextMenu.CommandSink = DispatchCommand;
-                _commandFinder.CommandSink = DispatchCommand;
+                if (_toolWheel is not null) _toolWheel.CommandSink = DispatchCommand;
+                if (_contextMenu is not null) _contextMenu.CommandSink = DispatchCommand;
+                if (_commandFinder is not null) _commandFinder.CommandSink = DispatchCommand;
                 if (_browserDialog is not null) _browserDialog.CommandSink = DispatchCommand;
                 if (_blocksWorkspace is not null) _blocksWorkspace.CommandSink = DispatchCommand;
                 if (_decorateWorkspace is not null) _decorateWorkspace.CommandSink = DispatchCommand;
@@ -517,7 +534,7 @@ public sealed partial class EditorHudShell : CanvasLayer
             _applyInspectorOp = value;
             if (_built)
             {
-                _inspector.ApplyOpSink = DispatchInspectorOp;
+                if (_inspector is not null) _inspector.ApplyOpSink = DispatchInspectorOp;
                 if (_findReplaceDialog is not null) _findReplaceDialog.ApplyOpSink = DispatchInspectorOp;
                 if (_radiantWorkspace is not null) _radiantWorkspace.CommitOpSink = DispatchInspectorOp;
                 if (_decorateWorkspace is not null) _decorateWorkspace.ApplyOpSink = DispatchInspectorOp;
@@ -563,7 +580,7 @@ public sealed partial class EditorHudShell : CanvasLayer
         set
         {
             _focusSelectionCallback = value;
-            if (_built)
+            if (_built && _inspector is not null)
                 _inspector.FocusSelectionCallback = DispatchFocusSelection;
         }
     }
@@ -575,7 +592,7 @@ public sealed partial class EditorHudShell : CanvasLayer
         set
         {
             _shapeBuilderCommitCallback = value;
-            if (_built)
+            if (_built && _shapeBuilderCard is not null)
                 _shapeBuilderCard.CommitRequested = value;
         }
     }
@@ -587,17 +604,17 @@ public sealed partial class EditorHudShell : CanvasLayer
         set
         {
             _shapeBuilderCancelCallback = value;
-            if (_built)
+            if (_built && _shapeBuilderCard is not null)
                 _shapeBuilderCard.CancelRequested = value;
         }
     }
 
     /// <summary>True when a text-entry control inside the HUD shell (such as an Inspector, Find &amp; Replace, Shape Builder, or Browser Dialog field) holds focus.</summary>
     public bool HasTextInputFocus =>
-        _built && (_inspector.HasTextInputFocus
+        _built && ((_inspector is { HasTextInputFocus: true })
                    || (_findReplaceDialog is { HasTextInputFocus: true })
                    || (_browserDialog is { HasTextInputFocus: true })
-                   || _shapeBuilderCard.HasTextInputFocus
+                   || (_shapeBuilderCard is { HasTextInputFocus: true })
                    || (_radiantWorkspace is { HasTextInputFocus: true })
                    || (_blocksWorkspace is { HasTextInputFocus: true })
                    || (_decorateWorkspace is { HasTextInputFocus: true })
@@ -1085,6 +1102,7 @@ public sealed partial class EditorHudShell : CanvasLayer
     public override void _ExitTree()
     {
         CancelMapCheckJob();
+        VmapMapCheckJob.ClearPools();
         Cursor.StateChanged -= OnCursorStateChanged;
         base._ExitTree();
     }
@@ -1331,9 +1349,9 @@ public sealed partial class EditorHudShell : CanvasLayer
             _crosshairLabel.ApplyHudScale(_hudScale);
             _hintStrip.ApplyHudScale(_hudScale);
             _settingsDialog?.ApplyHudScale(_hudScale, forceRefresh: contrastChanged);
-            _toolWheel.ApplyHudScale(_hudScale);
-            _contextMenu.ApplyHudScale(_hudScale);
-            _commandFinder.ApplyHudScale(_hudScale);
+            _toolWheel?.ApplyHudScale(_hudScale);
+            _contextMenu?.ApplyHudScale(_hudScale);
+            _commandFinder?.ApplyHudScale(_hudScale);
             _findReplaceDialog?.ApplyHudScale(_hudScale);
             if (_radiantWorkspace is not null)
             {
@@ -1404,6 +1422,11 @@ public sealed partial class EditorHudShell : CanvasLayer
             if (_toastStack.Visible)
                 _toastStack.Visible = false;
             _gizmoOverlay.Clear();
+            if (_mapCheckJob is not null || _mapCheckCapture is not null)
+                _mapCheckDirty = true;
+            _mapCheckLogOnComplete = false;
+            _mapCheckBackoff = false;
+            CancelMapCheckJob();
             _radiantWorkspace?.Sync(
                 visible: false,
                 controller: null,
@@ -1428,10 +1451,10 @@ public sealed partial class EditorHudShell : CanvasLayer
                 camera: null);
             _crosshairLabel.Clear();
             _hintStrip.Clear();
-            _inspector.Clear();
-            _shapeBuilderCard.Clear();
-            _filterPanel.Sync(null, shellActive: false, hudPanelsVisible: false);
-            _atmospherePanel.Sync(null, show: false);
+            _inspector?.Clear();
+            _shapeBuilderCard?.Clear();
+            _filterPanel?.Sync(null, shellActive: false, hudPanelsVisible: false);
+            _atmospherePanel?.Sync(null, show: false);
             _tourCard.SyncVisibility(shellActive: false, suppressed: true, pointerVisible: false);
             _hasCrosshairCacheKey = false;
             _hasInspectorCache = false;
@@ -1507,7 +1530,7 @@ public sealed partial class EditorHudShell : CanvasLayer
         {
             ToolRail.DescriptionPanel.Visible = false;
         }
-        if (_toolWheel.IsOpen)
+        if (_toolWheel is { IsOpen: true })
             _toolWheel.UpdateAlignGridSize(state.AlignStepSize);
     }
 
@@ -1518,14 +1541,14 @@ public sealed partial class EditorHudShell : CanvasLayer
         if (!IsEditorSession || !IsEditing)
             return;
 
-        if (_contextMenu.IsOpen) _contextMenu.Close();
-        if (_commandFinder.IsOpen) _commandFinder.Close();
+        if (_contextMenu is { IsOpen: true }) _contextMenu.Close();
+        if (_commandFinder is { IsOpen: true }) _commandFinder.Close();
         if (_findReplaceDialog is { IsOpen: true }) _findReplaceDialog.Close();
         if (_browserDialog is { IsOpen: true }) _browserDialog.Close();
 
         (EditorTool tool, ToolMode mode, float gridSize) = ToolWheelStateProvider?.Invoke()
             ?? (ToolRail?.ActiveTool ?? EditorTool.Select, OptionBar?.ActiveMode ?? ToolMode.Object, 16f);
-        _toolWheel.Open(tool, mode, toggleMode, gridSize);
+        EnsureToolWheel().Open(tool, mode, toggleMode, gridSize);
     }
 
     /// <summary>Open or toggle the cascading right-click context menu at <paramref name="anchor"/>.</summary>
@@ -1535,17 +1558,17 @@ public sealed partial class EditorHudShell : CanvasLayer
         if (!IsEditorSession || !IsEditing)
             return;
 
-        if (_contextMenu.IsOpen)
+        if (_contextMenu is { IsOpen: true })
         {
             _contextMenu.Close();
             return;
         }
 
-        if (_toolWheel.IsOpen) _toolWheel.Cancel();
-        if (_commandFinder.IsOpen) _commandFinder.Close();
+        if (_toolWheel is { IsOpen: true }) _toolWheel.Cancel();
+        if (_commandFinder is { IsOpen: true }) _commandFinder.Close();
         if (_findReplaceDialog is { IsOpen: true }) _findReplaceDialog.Close();
         if (_browserDialog is { IsOpen: true }) _browserDialog.Close();
-        _contextMenu.Open(anchor);
+        EnsureContextMenu().Open(anchor);
     }
 
     /// <summary>Open the modal Command Finder (<c>F1</c> / <c>editor_find</c>).</summary>
@@ -1555,11 +1578,11 @@ public sealed partial class EditorHudShell : CanvasLayer
         if (!IsEditorSession || !IsEditing)
             return;
 
-        if (_toolWheel.IsOpen) _toolWheel.Cancel();
-        if (_contextMenu.IsOpen) _contextMenu.Close();
+        if (_toolWheel is { IsOpen: true }) _toolWheel.Cancel();
+        if (_contextMenu is { IsOpen: true }) _contextMenu.Close();
         if (_findReplaceDialog is { IsOpen: true }) _findReplaceDialog.Close();
         if (_browserDialog is { IsOpen: true }) _browserDialog.Close();
-        _commandFinder.Open(initialQuery);
+        EnsureCommandFinder().Open(initialQuery);
     }
 
     /// <summary>Toggle the modal Command Finder open or closed.</summary>
@@ -1569,7 +1592,7 @@ public sealed partial class EditorHudShell : CanvasLayer
         if (!IsEditorSession || !IsEditing)
             return;
 
-        if (_commandFinder.IsOpen)
+        if (_commandFinder is { IsOpen: true })
             _commandFinder.Close();
         else
             OpenCommandFinder(initialQuery);
@@ -1582,9 +1605,9 @@ public sealed partial class EditorHudShell : CanvasLayer
         if (!IsEditorSession || !IsEditing)
             return;
 
-        if (_toolWheel.IsOpen) _toolWheel.Cancel();
-        if (_contextMenu.IsOpen) _contextMenu.Close();
-        if (_commandFinder.IsOpen) _commandFinder.Close();
+        if (_toolWheel is { IsOpen: true }) _toolWheel.Cancel();
+        if (_contextMenu is { IsOpen: true }) _contextMenu.Close();
+        if (_commandFinder is { IsOpen: true }) _commandFinder.Close();
         if (_findReplaceDialog is { IsOpen: true }) _findReplaceDialog.Close();
         if (_browserDialog is { IsOpen: true }) _browserDialog.Close();
         EnsureFindReplaceDialog().Open(initialTab);
@@ -1619,7 +1642,7 @@ public sealed partial class EditorHudShell : CanvasLayer
             return;
 
         _problemsPanelWantedOpen = true;
-        _problemsPanel.Open();
+        EnsureProblemsPanel().Open();
         if (!PointerVisible)
             SetCursorFree(true);
     }
@@ -1629,7 +1652,7 @@ public sealed partial class EditorHudShell : CanvasLayer
     {
         _problemsPanelWantedOpen = false;
         if (_built)
-            _problemsPanel.Close();
+            _problemsPanel?.Close();
     }
 
     /// <summary>Toggle the docked live Map Problems panel (backlog T10).</summary>
@@ -1639,7 +1662,7 @@ public sealed partial class EditorHudShell : CanvasLayer
         if (!IsEditorSession || !IsEditing)
             return;
 
-        if (_problemsPanel.IsOpen)
+        if (_problemsPanel is { IsOpen: true })
             CloseProblemsPanel();
         else
         {
@@ -1661,6 +1684,7 @@ public sealed partial class EditorHudShell : CanvasLayer
         {
             CancelMapCheckJob();
             _mapCheckDirty = false;
+            _mapCheckBackoff = false;
             _mapCheckLogOnComplete = false;
             if (_lastCheckedDoc is not null)
             {
@@ -1670,7 +1694,7 @@ public sealed partial class EditorHudShell : CanvasLayer
                 _cachedProblems = Array.Empty<MapCheckIssue>();
                 _cachedProblemCount = 0;
                 _cachedErrorCount = 0;
-                _problemsPanel.SetIssues(_cachedProblems);
+                _problemsPanel?.SetIssues(_cachedProblems);
             }
             return;
         }
@@ -1686,15 +1710,25 @@ public sealed partial class EditorHudShell : CanvasLayer
                 && blockVer == _mapCheckJobBlockVersion;
             _mapCheckJob = null;
             _mapCheckJobDoc = null;
-            if (finished.TryTake(out IReadOnlyList<MapCheckIssue> issues) && sameVersion)
+            try
             {
-                ApplyMapCheckResult(issues);
-                _mapCheckDirty = false;
-                if (_mapCheckLogOnComplete)
+                if (finished.TryTake(out IReadOnlyList<MapCheckIssue> issues, documentUnchanged: sameVersion) && sameVersion)
                 {
-                    _mapCheckLogOnComplete = false;
-                    LogMapCheckSummary();
+                    ApplyMapCheckResult(issues);
+                    _mapCheckDirty = false;
+                    if (_mapCheckLogOnComplete)
+                    {
+                        _mapCheckLogOnComplete = false;
+                        LogMapCheckSummary();
+                    }
                 }
+            }
+            catch (Exception ex)
+            {
+                _mapCheckDirty = true;
+                _mapCheckBackoff = true;
+                _mapCheckDueMs = Godot.Time.GetTicksMsec() + 1000UL;
+                Log.Warn($"editor map check worker failed; retrying in 1s: {ex.Message}");
             }
         }
 
@@ -1709,7 +1743,8 @@ public sealed partial class EditorHudShell : CanvasLayer
             _lastCheckedBlockVersion = blockVer;
             CancelMapCheckJob();
             _mapCheckDirty = true;
-            ulong debounceMs = doc.Brushes.Count >= 16384 && !_problemsPanel.Visible
+            _mapCheckBackoff = false;
+            ulong debounceMs = doc.Brushes.Count >= 16384 && (_problemsPanel is null || !_problemsPanel.Visible)
                 ? 2000UL
                 : MapCheckDebounceMs;
             _mapCheckDueMs = Godot.Time.GetTicksMsec() + debounceMs;
@@ -1722,28 +1757,40 @@ public sealed partial class EditorHudShell : CanvasLayer
         {
             if (logSummary)
                 _mapCheckLogOnComplete = true;
+            _mapCheckBackoff = false;
 
-            if (!VmapMapCheckJob.ShouldRunInBackground(doc))
+            try
+            {
+                if (!VmapMapCheckJob.ShouldRunInBackground(doc))
+                {
+                    CancelMapCheckJob();
+                    ApplyMapCheckResult(VmapMapChecker.Check(doc, controller.Defs));
+                    _mapCheckDirty = false;
+                    if (_mapCheckLogOnComplete)
+                    {
+                        _mapCheckLogOnComplete = false;
+                        LogMapCheckSummary();
+                    }
+                    return;
+                }
+
+                // Already checking this exact revision in the background — let it finish and log if asked.
+                if (_mapCheckJob is not null
+                    && ReferenceEquals(doc, _mapCheckJobDoc)
+                    && geomVer == _mapCheckJobGeomVersion
+                    && blockVer == _mapCheckJobBlockVersion)
+                    return;
+
+                StartMapCheckJob(doc, controller.Defs, geomVer, blockVer);
+            }
+            catch (Exception ex)
             {
                 CancelMapCheckJob();
-                ApplyMapCheckResult(VmapMapChecker.Check(doc, controller.Defs));
-                _mapCheckDirty = false;
-                if (_mapCheckLogOnComplete)
-                {
-                    _mapCheckLogOnComplete = false;
-                    LogMapCheckSummary();
-                }
-                return;
+                _mapCheckDirty = true;
+                _mapCheckBackoff = true;
+                _mapCheckDueMs = Godot.Time.GetTicksMsec() + 1000UL;
+                Log.Warn($"editor map check refresh failed; retrying in 1s: {ex.Message}");
             }
-
-            // Already checking this exact revision in the background — let it finish and log if asked.
-            if (_mapCheckJob is not null
-                && ReferenceEquals(doc, _mapCheckJobDoc)
-                && geomVer == _mapCheckJobGeomVersion
-                && blockVer == _mapCheckJobBlockVersion)
-                return;
-
-            StartMapCheckJob(doc, controller.Defs, geomVer, blockVer);
             return;
         }
 
@@ -1752,26 +1799,58 @@ public sealed partial class EditorHudShell : CanvasLayer
 
         if (!VmapMapCheckJob.ShouldRunInBackground(doc))
         {
-            ApplyMapCheckResult(VmapMapChecker.Check(doc, controller.Defs));
-            _mapCheckDirty = false;
+            if (_mapCheckBackoff && Godot.Time.GetTicksMsec() < _mapCheckDueMs)
+                return;
+            try
+            {
+                ApplyMapCheckResult(VmapMapChecker.Check(doc, controller.Defs));
+                _mapCheckDirty = false;
+                _mapCheckBackoff = false;
+                if (_mapCheckLogOnComplete)
+                {
+                    _mapCheckLogOnComplete = false;
+                    LogMapCheckSummary();
+                }
+            }
+            catch (Exception ex)
+            {
+                CancelMapCheckJob();
+                _mapCheckDirty = true;
+                _mapCheckBackoff = true;
+                _mapCheckDueMs = Godot.Time.GetTicksMsec() + 1000UL;
+                Log.Warn($"editor map check failed; retrying in 1s: {ex.Message}");
+            }
             return;
         }
 
         if (Godot.Time.GetTicksMsec() >= _mapCheckDueMs)
         {
-            if (doc.Brushes.Count >= VmapMapCheckJob.IncrementalCaptureBrushThreshold)
+            try
             {
-                _mapCheckCapture ??= new VmapMapCheckJob.IncrementalCapture(doc);
-                if (_mapCheckCapture.Step(4096))
+                if (doc.Brushes.Count >= VmapMapCheckJob.IncrementalCaptureBrushThreshold)
                 {
-                    VmapMapCheckJob.IncrementalCapture ready = _mapCheckCapture;
-                    _mapCheckCapture = null;
-                    StartMapCheckJobFromCapture(ready, doc, controller.Defs, geomVer, blockVer);
+                    _mapCheckCapture ??= new VmapMapCheckJob.IncrementalCapture(doc);
+                    if (_mapCheckCapture.Step(4096, maxMillis: 1.5))
+                    {
+                        VmapMapCheckJob.IncrementalCapture ready = _mapCheckCapture;
+                        _mapCheckCapture = null;
+                        _mapCheckBackoff = false;
+                        StartMapCheckJobFromCapture(ready, doc, controller.Defs, geomVer, blockVer);
+                    }
+                }
+                else
+                {
+                    _mapCheckBackoff = false;
+                    StartMapCheckJob(doc, controller.Defs, geomVer, blockVer);
                 }
             }
-            else
+            catch (Exception ex)
             {
-                StartMapCheckJob(doc, controller.Defs, geomVer, blockVer);
+                CancelMapCheckJob();
+                _mapCheckDirty = true;
+                _mapCheckBackoff = true;
+                _mapCheckDueMs = Godot.Time.GetTicksMsec() + 1000UL;
+                Log.Warn($"editor map check failed; retrying in 1s: {ex.Message}");
             }
         }
     }
@@ -1788,16 +1867,28 @@ public sealed partial class EditorHudShell : CanvasLayer
     private void StartMapCheckJobFromCapture(
         VmapMapCheckJob.IncrementalCapture capture, VmapDocument doc, EntityDefs? defs, int geomVer, uint blockVer)
     {
-        CancelMapCheckJob();
-        _mapCheckJobDoc = doc;
-        _mapCheckJobGeomVersion = geomVer;
-        _mapCheckJobBlockVersion = blockVer;
-        _mapCheckJob = new VmapMapCheckJob(capture, defs);
+        try
+        {
+            CancelMapCheckJob();
+            _mapCheckJobDoc = doc;
+            _mapCheckJobGeomVersion = geomVer;
+            _mapCheckJobBlockVersion = blockVer;
+            _mapCheckJob = new VmapMapCheckJob(capture, defs);
+        }
+        catch
+        {
+            capture.Cancel();
+            throw;
+        }
     }
 
     private void CancelMapCheckJob()
     {
-        _mapCheckCapture = null;
+        if (_mapCheckCapture is not null)
+        {
+            _mapCheckCapture.Cancel();
+            _mapCheckCapture = null;
+        }
         if (_mapCheckJob is not null)
         {
             _mapCheckJob.Cancel();
@@ -1813,7 +1904,7 @@ public sealed partial class EditorHudShell : CanvasLayer
         _cachedProblems = issues;
         VmapMapChecker.CountBySeverity(_cachedProblems, out _cachedErrorCount, out _, out _);
         _cachedProblemCount = _cachedProblems.Count;
-        _problemsPanel.SetIssues(_cachedProblems);
+        _problemsPanel?.SetIssues(_cachedProblems);
     }
 
     private void LogMapCheckSummary()
@@ -1838,7 +1929,7 @@ public sealed partial class EditorHudShell : CanvasLayer
         if (!_built)
             return false;
 
-        if (_commandFinder.IsOpen)
+        if (_commandFinder is { IsOpen: true })
         {
             if (_commandFinder.IsCapturingBind)
                 _commandFinder.CancelBindCapture();
@@ -1856,13 +1947,13 @@ public sealed partial class EditorHudShell : CanvasLayer
             return true;
         }
 
-        if (_contextMenu.IsOpen)
+        if (_contextMenu is { IsOpen: true })
         {
             _contextMenu.Close();
             return true;
         }
 
-        if (_toolWheel.IsOpen)
+        if (_toolWheel is { IsOpen: true })
         {
             _toolWheel.Cancel();
             return true;
@@ -1880,7 +1971,7 @@ public sealed partial class EditorHudShell : CanvasLayer
             return true;
         }
 
-        if (_atmospherePanel.IsOpen && _atmospherePanel.Visible)
+        if (_atmospherePanel is { IsOpen: true, Visible: true })
         {
             _atmospherePanel.SetOpen(false);
             return true;
@@ -1913,9 +2004,9 @@ public sealed partial class EditorHudShell : CanvasLayer
         if (!_built)
             return;
 
-        if (_toolWheel.IsOpen) _toolWheel.Cancel();
-        if (_contextMenu.IsOpen) _contextMenu.Close();
-        if (_commandFinder.IsOpen) _commandFinder.Close();
+        if (_toolWheel is { IsOpen: true }) _toolWheel.Cancel();
+        if (_contextMenu is { IsOpen: true }) _contextMenu.Close();
+        if (_commandFinder is { IsOpen: true }) _commandFinder.Close();
         if (_findReplaceDialog is { IsOpen: true }) _findReplaceDialog.Close();
         if (_browserDialog is { IsOpen: true }) _browserDialog.Close();
         if (_blocksWorkspace is { IsPaletteOpen: true }) _blocksWorkspace.ClosePalette();
@@ -1934,20 +2025,20 @@ public sealed partial class EditorHudShell : CanvasLayer
         if (!IsEditorSession || !IsEditing || _suppressCursorPill
             || controller is not { Document: { } doc, Session: { } session })
         {
-            _inspector.Clear();
-            _filterPanel.Sync(controller?.Visibility, shellActive: false, hudPanelsVisible: _hudPanelsVisible);
-            _atmospherePanel.Sync(null, show: false);
+            _inspector?.Clear();
+            _filterPanel?.Sync(controller?.Visibility, shellActive: false, hudPanelsVisible: _hudPanelsVisible);
+            _atmospherePanel?.Sync(null, show: false);
             _hasInspectorCache = false;
             _lastInspectorDoc = null;
             return;
         }
 
-        _filterPanel.Sync(controller.Visibility, shellActive: true, hudPanelsVisible: _hudPanelsVisible);
-        _atmospherePanel.Sync(doc, show: _hudPanelsVisible);
+        _filterPanel?.Sync(controller.Visibility, shellActive: true, hudPanelsVisible: _hudPanelsVisible);
+        _atmospherePanel?.Sync(doc, show: _hudPanelsVisible);
 
         if (IsRadiantActive || IsBlocksActive || IsDecorateActive)
         {
-            _inspector.Clear();
+            _inspector?.Clear();
             _hasInspectorCache = false;
             return;
         }
@@ -1975,8 +2066,11 @@ public sealed partial class EditorHudShell : CanvasLayer
         _lastInspectorSelHash = selHash;
         _lastInspectorTexLock = texLock;
 
+        if (selCount == 0 && _inspector is null)
+            return;
+
         EditorInspectorSnapshot snapshot = EditorInspectorModel.BuildSnapshot(doc, selection, controller.Defs);
-        _inspector.Sync(in snapshot, doc, selection, controller.Defs, texLock);
+        EnsureInspector().Sync(in snapshot, doc, selection, controller.Defs, texLock);
     }
 
     /// <summary>
@@ -1994,12 +2088,15 @@ public sealed partial class EditorHudShell : CanvasLayer
 
         if (!IsEditorSession || !IsEditing || _suppressCursorPill || doc is null || selection is null)
         {
-            _inspector.Clear();
+            _inspector?.Clear();
             return;
         }
 
+        if (selection.Count == 0 && _inspector is null)
+            return;
+
         EditorInspectorSnapshot snapshot = EditorInspectorModel.BuildSnapshot(doc, selection, defs);
-        _inspector.Sync(in snapshot, doc, selection, defs, textureLock);
+        EnsureInspector().Sync(in snapshot, doc, selection, defs, textureLock);
     }
 
     /// <summary>
@@ -2013,11 +2110,14 @@ public sealed partial class EditorHudShell : CanvasLayer
         if (!IsEditorSession || !IsEditing || _suppressCursorPill || !_hudPanelsVisible || IsAnyOverlayOpen
             || IsBlocksActive || IsDecorateActive || controller is null)
         {
-            _shapeBuilderCard.Clear();
+            _shapeBuilderCard?.Clear();
             return;
         }
 
-        _shapeBuilderCard.Sync(controller.ShapeBuilder, _inspector.Visible);
+        if (!controller.ShapeBuilder.IsActive && _shapeBuilderCard is null)
+            return;
+
+        EnsureShapeBuilderCard().Sync(controller.ShapeBuilder, _inspector is { Visible: true });
     }
     /// <summary>Route the cursor-mode key (<c>Tab</c>) into <see cref="Cursor"/> while editing.</summary>
     public bool HandleTabKey(bool pressed)
@@ -2062,7 +2162,7 @@ public sealed partial class EditorHudShell : CanvasLayer
         {
             _crosshairLabel.Clear();
             _hintStrip.Clear();
-            _inspector.Clear();
+            _inspector?.Clear();
             _hasCrosshairCacheKey = false;
             _hasInspectorCache = false;
             _lastInspectorDoc = null;
@@ -2172,7 +2272,8 @@ public sealed partial class EditorHudShell : CanvasLayer
     {
         EnsureBuilt();
 
-        if (!IsRadiantActive && _radiantWorkspace is null)
+        bool show = IsRadiantActive && _hudPanelsVisible;
+        if (!show && _radiantWorkspace is null)
             return;
 
         bool hasCam = camera is not null && GodotObject.IsInstanceValid(camera);
@@ -2193,7 +2294,7 @@ public sealed partial class EditorHudShell : CanvasLayer
         }
 
         EnsureRadiantWorkspace().Sync(
-            visible: IsRadiantActive,
+            visible: show,
             controller: controller,
             cvars: cvars,
             rmbFlying: Cursor.TemporaryLookHeld,
@@ -2348,19 +2449,19 @@ public sealed partial class EditorHudShell : CanvasLayer
             if (!GodotObject.IsInstanceValid(panel))
                 continue;
 
-            if (ReferenceEquals(panel, _problemsPanel))
+            if (_problemsPanel is not null && ReferenceEquals(panel, _problemsPanel))
             {
                 panel.Visible = _hudPanelsVisible && _problemsPanelWantedOpen;
             }
-            else if (ReferenceEquals(panel, _filterPanel))
+            else if (_filterPanel is not null && ReferenceEquals(panel, _filterPanel))
             {
                 panel.Visible = _hudPanelsVisible && _filterPanel.IsOpen;
             }
-            else if (ReferenceEquals(panel, _atmospherePanel))
+            else if (_atmospherePanel is not null && ReferenceEquals(panel, _atmospherePanel))
             {
                 panel.Visible = _hudPanelsVisible && _atmospherePanel.IsOpen;
             }
-            else if (ReferenceEquals(panel, _shapeBuilderCard))
+            else if (_shapeBuilderCard is not null && ReferenceEquals(panel, _shapeBuilderCard))
             {
                 panel.Visible = _hudPanelsVisible && !hideFlyChrome && _shapeBuilderCard.IsCardActive;
             }
@@ -2371,7 +2472,7 @@ public sealed partial class EditorHudShell : CanvasLayer
             else if (ReferenceEquals(panel, ToolRail)
                      || (ToolRail is not null && ReferenceEquals(panel, ToolRail.DescriptionPanel))
                      || ReferenceEquals(panel, OptionBar)
-                     || ReferenceEquals(panel, _inspector)
+                     || (_inspector is not null && ReferenceEquals(panel, _inspector))
                      || ReferenceEquals(panel, _tourCard))
             {
                 panel.Visible = _hudPanelsVisible && !hideFlyChrome;
@@ -2390,7 +2491,12 @@ public sealed partial class EditorHudShell : CanvasLayer
             EnsureDecorateWorkspace();
 
         if (_radiantWorkspace is not null && GodotObject.IsInstanceValid(_radiantWorkspace))
-            _radiantWorkspace.Visible = _hudPanelsVisible && radiant;
+        {
+            bool showRadiant = _hudPanelsVisible && radiant;
+            _radiantWorkspace.Visible = showRadiant;
+            if (!showRadiant)
+                _radiantWorkspace.CancelPendingWork();
+        }
         if (_blocksWorkspace is not null && GodotObject.IsInstanceValid(_blocksWorkspace))
             _blocksWorkspace.Visible = _hudPanelsVisible && blocks;
         if (_decorateWorkspace is not null && GodotObject.IsInstanceValid(_decorateWorkspace))
@@ -2431,6 +2537,7 @@ public sealed partial class EditorHudShell : CanvasLayer
         };
         _root.SetAnchorsAndOffsetsPreset(Control.LayoutPreset.FullRect);
         AddChild(_root);
+        EditorIconAtlas.EnsureAttached(_root);
 
         _gizmoOverlay = new EditorGizmoOverlay();
         _root.AddChild(_gizmoOverlay);
@@ -2456,8 +2563,6 @@ public sealed partial class EditorHudShell : CanvasLayer
         _toastStack = new EditorToastStack();
         _toastStack.ApplyHudScale(_hudScale);
         _root.AddChild(_toastStack);
-
-        BuildOverlays();
     }
 
     private EditorRadiantWorkspace EnsureRadiantWorkspace()
@@ -2570,8 +2675,19 @@ public sealed partial class EditorHudShell : CanvasLayer
         Menu.MenuState.Cvars?.Set(CvarTourDone, "1");
     }
 
-    private void BuildOverlays()
+    private void AddDockedPanel(EditorHudPanel panel)
     {
+        AddPanel(panel);
+        // Keep lazily-constructed docked tool panels in their original Z-order layer strictly beneath
+        // _toastStack and any modal dialogs/overlays.
+        if (_toastStack is not null && GodotObject.IsInstanceValid(_toastStack) && panel.GetParent() == _root)
+            _root.MoveChild(panel, _toastStack.GetIndex());
+    }
+
+    private EditorToolWheel EnsureToolWheel()
+    {
+        if (_toolWheel is not null)
+            return _toolWheel;
         _toolWheel = new EditorToolWheel
         {
             CommandSink = DispatchCommand,
@@ -2579,7 +2695,13 @@ public sealed partial class EditorHudShell : CanvasLayer
         _toolWheel.ApplyHudScale(_hudScale);
         _toolWheel.StateChanged += OnOverlayStateChanged;
         _root.AddChild(_toolWheel);
+        return _toolWheel;
+    }
 
+    private EditorContextMenu EnsureContextMenu()
+    {
+        if (_contextMenu is not null)
+            return _contextMenu;
         _contextMenu = new EditorContextMenu
         {
             CommandSink = DispatchCommand,
@@ -2587,7 +2709,13 @@ public sealed partial class EditorHudShell : CanvasLayer
         _contextMenu.ApplyHudScale(_hudScale);
         _contextMenu.StateChanged += OnOverlayStateChanged;
         _root.AddChild(_contextMenu);
+        return _contextMenu;
+    }
 
+    private EditorCommandFinder EnsureCommandFinder()
+    {
+        if (_commandFinder is not null)
+            return _commandFinder;
         _commandFinder = new EditorCommandFinder
         {
             CommandSink = DispatchCommand,
@@ -2596,6 +2724,76 @@ public sealed partial class EditorHudShell : CanvasLayer
         _commandFinder.StateChanged += OnOverlayStateChanged;
         _commandFinder.BindAssigned += OnCommandFinderBindAssigned;
         _root.AddChild(_commandFinder);
+        return _commandFinder;
+    }
+
+    private EditorInspectorPanel EnsureInspector()
+    {
+        if (_inspector is not null)
+            return _inspector;
+        _inspector = new EditorInspectorPanel(DispatchCommand, DispatchInspectorOp, DispatchFocusSelection)
+        {
+            Name = "EditorInspectorPanel",
+        };
+        AddDockedPanel(_inspector);
+        return _inspector;
+    }
+
+    private EditorProblemsPanel EnsureProblemsPanel()
+    {
+        if (_problemsPanel is not null)
+            return _problemsPanel;
+        _problemsPanel = new EditorProblemsPanel();
+        _problemsPanel.RefreshRequested += () => ForceRefreshMapCheck(logSummary: true);
+        _problemsPanel.IssueSelected += OnProblemIssueSelected;
+        _problemsPanel.OpenChanged += open => _problemsPanelWantedOpen = open;
+        AddDockedPanel(_problemsPanel);
+        _problemsPanel.SetIssues(_cachedProblems);
+        return _problemsPanel;
+    }
+
+    private EditorShapeBuilderCard EnsureShapeBuilderCard()
+    {
+        if (_shapeBuilderCard is not null)
+            return _shapeBuilderCard;
+        _shapeBuilderCard = new EditorShapeBuilderCard(_shapeBuilderCommitCallback, _shapeBuilderCancelCallback)
+        {
+            Name = "EditorShapeBuilderCard",
+        };
+        AddDockedPanel(_shapeBuilderCard);
+        return _shapeBuilderCard;
+    }
+
+    private EditorFilterPanel EnsureFilterPanel()
+    {
+        if (_filterPanel is not null)
+            return _filterPanel;
+        _filterPanel = new EditorFilterPanel(DispatchCommand)
+        {
+            Name = "EditorFilterPanel",
+        };
+        AddDockedPanel(_filterPanel);
+        _filterPanel.Visible = false;
+        return _filterPanel;
+    }
+
+    private Atmosphere.EditorAtmospherePanel EnsureAtmospherePanel()
+    {
+        if (_atmospherePanel is not null)
+            return _atmospherePanel;
+        _atmospherePanel = new Atmosphere.EditorAtmospherePanel(path => ReadGameFile?.Invoke(path)) { Name = "EditorAtmospherePanel" };
+        _atmospherePanel.OpenChanged += open =>
+        {
+            _topBar.SetAtmosphereOpen(open);
+            _decorateWorkspace?.SetAtmosphereOpen(open);
+            if (open && !PointerVisible)
+                SetCursorFree(true);
+        };
+        AddDockedPanel(_atmospherePanel);
+        _atmospherePanel.Visible = false;
+        if (IsEditorSession && IsEditing && _controllerProvider?.Invoke()?.Document is { } doc)
+            _atmospherePanel.Sync(doc, show: _hudPanelsVisible);
+        return _atmospherePanel;
     }
 
     private void OnOverlayStateChanged()
@@ -2660,42 +2858,9 @@ public sealed partial class EditorHudShell : CanvasLayer
         ToolRail = new EditorToolRail(DispatchCommand) { Name = "EditorToolRail" };
         AddPanel(ToolRail);
         AddPanel(ToolRail.DescriptionPanel);
-
-        _inspector = new EditorInspectorPanel(DispatchCommand, DispatchInspectorOp, DispatchFocusSelection)
-        {
-            Name = "EditorInspectorPanel",
-        };
-        AddPanel(_inspector);
-
-        _problemsPanel = new EditorProblemsPanel();
-        _problemsPanel.RefreshRequested += () => ForceRefreshMapCheck(logSummary: true);
-        _problemsPanel.IssueSelected += OnProblemIssueSelected;
-        _problemsPanel.OpenChanged += open => _problemsPanelWantedOpen = open;
-        AddPanel(_problemsPanel);
-
-        _shapeBuilderCard = new EditorShapeBuilderCard(_shapeBuilderCommitCallback, _shapeBuilderCancelCallback)
-        {
-            Name = "EditorShapeBuilderCard",
-        };
-        AddPanel(_shapeBuilderCard);
-
-        _filterPanel = new EditorFilterPanel(DispatchCommand)
-        {
-            Name = "EditorFilterPanel",
-        };
-        AddPanel(_filterPanel);
-        _filterPanel.Visible = false;
-
-        _atmospherePanel = new Atmosphere.EditorAtmospherePanel(path => ReadGameFile?.Invoke(path)) { Name = "EditorAtmospherePanel" };
-        _atmospherePanel.OpenChanged += open =>
-        {
-            _topBar.SetAtmosphereOpen(open);
-            _decorateWorkspace?.SetAtmosphereOpen(open);
-            if (open && !PointerVisible)
-                SetCursorFree(true);
-        };
-        AddPanel(_atmospherePanel);
-        _atmospherePanel.Visible = false;
+        // Inspector, ProblemsPanel, ShapeBuilderCard, FilterPanel, AtmospherePanel, ToolWheel,
+        // ContextMenu, and CommandFinder are constructed lazily on first use (Ensure*()) so editor boot
+        // avoids creating thousands of hidden Controls and ticking hidden LineEdits.
     }
 
     private void OnProblemIssueSelected(MapCheckIssue issue)

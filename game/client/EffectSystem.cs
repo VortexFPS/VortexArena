@@ -184,6 +184,21 @@ public partial class EffectSystem : Node3D
     /// <summary>Faithful surface-splat decals (DP R_DecalSystem) — every particle mark draws here.</summary>
     public DecalSplats Splats { get; private set; } = null!;
 
+    // Lock-free static client world tracer shared by main-thread particle/decal/dlight/debris callers.
+    private ITraceService? _mainWorldTrace;
+    private int _modernModeCvarVer = int.MinValue;
+    private int _cachedModernMode;
+
+    private int ReadModernMode()
+    {
+        int ver = VortexArena.Game.Menu.MenuState.Cvars.ChangeVersion;
+        if (ver != 0 && ver == _modernModeCvarVer)
+            return _cachedModernMode;
+        _modernModeCvarVer = ver;
+        _cachedModernMode = (int)VortexArena.Game.Menu.MenuState.Cvars.GetFloat(ParticleCvars.Modern);
+        return _cachedModernMode;
+    }
+
     /// <summary>
     /// Wire the map's static collision world so decal splats conform to the real brush faces (DP
     /// R_DecalSystem clips the mark against the surfaces around the impact). Call after map load with the
@@ -191,8 +206,13 @@ public partial class EffectSystem : Node3D
     /// </summary>
     public void SetCollisionWorld(CollisionWorld world)
     {
+        var mainTrace = new TraceService(world);
+        _mainWorldTrace = mainTrace;
         if (Splats is not null)
+        {
             Splats.World = world;
+            Splats.WorldTrace = mainTrace;
+        }
 
         // Give the faithful particle sim its OWN static, world-only tracer over the CLIENT collision world
         // (NetGame builds it per map via MapLoader.BuildCollision). This mirrors DP's CL_TraceLine: particle
@@ -206,13 +226,12 @@ public partial class EffectSystem : Node3D
         // a collision world keeps scratch state per query, so the simulation's tracer is over a share of the
         // world with scratch of its own; main-thread callers that used the simulation's tracer get a second one
         // over the world itself. Same brushes, same broadphase, same answers.
-        FaithfulParticles?.SetTrace(new TraceService(world.ShareForThread()), new TraceService(world));
+        FaithfulParticles?.SetTrace(new TraceService(world.ShareForThread()), mainTrace);
 
         // Local debris sweeps the same static world on the main thread. Casings and Raptor
         // fragments are points; ordinary model gibs pass their QC hull to the same tracer.
-        var debrisTrace = new TraceService(world);
         TraceResult TraceDebris(NVec3 from, NVec3 to, NVec3 halfSize)
-            => debrisTrace.Trace(from, -halfSize, halfSize, to, MoveFilter.WorldOnly, null);
+            => mainTrace.Trace(from, -halfSize, halfSize, to, MoveFilter.WorldOnly, null);
         DebrisTrace trace = TraceDebris;
         if (Casings is not null)
             Casings.WorldTrace = trace;
@@ -226,8 +245,7 @@ public partial class EffectSystem : Node3D
     /// is not in all-modern mode. Read per projectile spawn (live mode switches apply to new projectiles).
     /// </summary>
     public bool UseFaithfulTrails =>
-        FaithfulParticles is not null &&
-        (int)VortexArena.Game.Menu.MenuState.Cvars.GetFloat(ParticleCvars.Modern) != 2;
+        FaithfulParticles is not null && ReadModernMode() != 2;
 
     /// <summary>
     /// DP CL_ParticleTrail: spawn one trail segment of <paramref name="effectName"/> along
@@ -633,7 +651,7 @@ public partial class EffectSystem : Node3D
     /// <summary>Lazily load effectinfo.txt the first time we need it (so a TextLoader set after _Ready still applies).</summary>
     private void EnsureInfoLoaded()
     {
-        int mode = (int)VortexArena.Game.Menu.MenuState.Cvars.GetFloat(ParticleCvars.Modern);
+        int mode = ReadModernMode();
         bool original = mode == 0;
         bool firstLoad = !_infoLoadAttempted;
 
@@ -1552,8 +1570,12 @@ public partial class EffectSystem : Node3D
         // DP cl_particles.c:1600-1602: compute the spawn-center water state ONCE per call and gate each block
         // by it (underwater/notunderwater). Only WATER|SLIME count as "underwater" (not lava) — matching DP.
         NVec3 center = (originMin + originMax) * 0.5f;
-        bool underwater = Api.Services is not null
-            && (Api.Trace.PointContents(center) & (SuperContents.Water | SuperContents.Slime)) != 0;
+        int centerContents = Api.Services is null
+            ? 0
+            : Api.Trace is VortexArena.Engine.Collision.BoundedGateTracer bgt
+                ? bgt.PointContentsLiquid(center)
+                : Api.Trace.PointContents(center);
+        bool underwater = (centerContents & (SuperContents.Water | SuperContents.Slime)) != 0;
 
         // The velocity-derived forward/right/up basis the relative origin/velocity offsets rotate into (DP
         // cl_particles.c:1745-1752). DP uses AnglesFromVectors(.., flippitch:false) → the makevectors-consistent
@@ -2320,16 +2342,20 @@ public partial class EffectSystem : Node3D
         NVec3 center = (origin + end) * 0.5f;
         bool underwater = false, underwaterKnown = false;
 
-        foreach (EffectInfoEmitter info in blocks)
+        for (int i = 0; i < blocks.Count; i++)
         {
+            EffectInfoEmitter info = blocks[i];
             if (!info.Defined || info.LightRadius <= 0f)
                 continue;
             if (info.Underwater || info.NotUnderwater)
             {
                 if (!underwaterKnown) // probe lazily; most blocks carry no water gate
                 {
-                    underwater = Api.Services is not null
-                        && (Api.Trace.PointContents(center) & (SuperContents.Water | SuperContents.Slime)) != 0;
+                    ITraceService? tracer = Api.Services?.Trace ?? _mainWorldTrace;
+                    int contents = tracer is VortexArena.Engine.Collision.BoundedGateTracer bgt
+                        ? bgt.PointContentsLiquid(center)
+                        : (tracer?.PointContents(center) ?? 0);
+                    underwater = (contents & (SuperContents.Water | SuperContents.Slime)) != 0;
                     underwaterKnown = true;
                 }
                 if (info.Underwater && !underwater) continue;

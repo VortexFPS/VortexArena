@@ -134,6 +134,13 @@ public partial class Entity
     /// </summary>
     public float SpamTime;
 
+    /// <summary>Spawn-time captured projectile balance parameters (used by zero-alloc shared touch handlers such
+    /// as HLAC so mid-flight bolts preserve the exact balance values from when they were fired).</summary>
+    internal float ProjDamage;
+    internal float ProjEdgeDamage;
+    internal float ProjRadius;
+    internal float ProjForce;
+
     public Entity() { }
 
     public bool OnGround => (Flags & EntFlags.OnGround) != 0;

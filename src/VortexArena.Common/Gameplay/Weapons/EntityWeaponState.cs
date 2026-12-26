@@ -101,6 +101,23 @@ public partial class Entity
         foreach (var s in _weaponSlots.Values) action(s);
     }
 
+    /// <summary>Zero-allocation check for whether any populated weapon slot holds an active grappling hook.</summary>
+    public bool HasActiveHook()
+    {
+        if (_weaponSlots is null) return false;
+        foreach (var s in _weaponSlots.Values)
+            if (s.Hook is not null) return true;
+        return false;
+    }
+
+    /// <summary>Zero-allocation per-tick countdown for <see cref="WeaponSlotState.PortoForbidden"/>.</summary>
+    public void DecrementPortoForbidden()
+    {
+        if (_weaponSlots is null) return;
+        foreach (var s in _weaponSlots.Values)
+            if (s.PortoForbidden > 0) s.PortoForbidden -= 1;
+    }
+
     // NOTE: weapon-SELECTION scratch (selectweapon / weaponcomplainindex / hasweapon_complain_spam) lives on the
     // per-slot WeaponSlotState (slot 0) — see that class — because QC stores selectweapon/weaponcomplainindex on
     // the weapon entity (this.(weaponentity)). The Inventory selection API reads them via WeaponState(slot 0).
@@ -394,8 +411,14 @@ public sealed class WeaponSlotState
     public int TubaLastNotesLast;
     /// <summary>QC <c>.tuba_lastnotes_cnt</c> — how many notes are valid in the ring (capped at MAX_TUBANOTES).</summary>
     public int TubaLastNotesCount;
-    /// <summary>QC <c>.tuba_lastnotes[MAX_TUBANOTES]</c> — ring of (on, off, pitch) note records.</summary>
-    public Vector3[] TubaLastNotes = new Vector3[Tuba.MaxTubaNotes];
+    /// <summary>QC <c>.tuba_lastnotes[MAX_TUBANOTES]</c> — ring of (on, off, pitch) note records (lazily
+    /// allocated on first Tuba note so projectiles/items/proxies do not allocate a 384-byte array on construction).</summary>
+    private Vector3[]? _tubaLastNotes;
+    public Vector3[] TubaLastNotes
+    {
+        get => _tubaLastNotes ??= new Vector3[Tuba.MaxTubaNotes];
+        set => _tubaLastNotes = value;
+    }
 
     // --- Hook grapple (server/hook.qc) ---
     /// <summary>QC <c>actor.(weaponentity).hook</c> — the live grapple chain entity.</summary>

@@ -180,6 +180,9 @@ public partial class RadarPanel : HudPanel
     private static ShaderMaterial SharedMinimapAddMaterial()
         => s_minimapAddMaterial ??= new ShaderMaterial { Shader = _sharedMinimapAddShader ??= new Shader { Code = MinimapAddShader } };
 
+    internal static ShaderMaterial SharedMinimapMulMaterialForWarmup => SharedMinimapMulMaterial();
+    internal static ShaderMaterial SharedMinimapAddMaterialForWarmup => SharedMinimapAddMaterial();
+
     private Control _minimapBackdrop = null!;
     private Control _minimapMulLayer = null!;
     private Control _minimapLayer = null!;

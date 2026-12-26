@@ -24,7 +24,7 @@ public sealed partial class EditorRadiantWorkspace
     private EditorRadiantChrome _radiantChrome = null!;
     private VBoxContainer _rightDockWrapper = null!;
     private EditorSegmentedControl _rightDockTabs = null!;
-    private EditorEntityPanel _entityPanel = null!;
+    private EditorEntityPanel? _entityPanel;
     private EditorSurfacePanel _surfacePanel = null!;
     private EditorRadiantStatusBar _radiantStatusBar = null!;
 
@@ -33,12 +33,34 @@ public sealed partial class EditorRadiantWorkspace
     private EditorThumbnailCache? _thumbnails;
     private bool _materialsPopulated;
     private string _activeRightDockTab = DockTabSurface;
+    private int _lastStatusSelCount = -1;
+    private VmapSelectionKind _lastStatusSelKind = VmapSelectionKind.None;
+    private string _lastStatusSelSummary = "No selection";
 
     /// <summary>R4 top menu bar and icon toolbar mounted in Radiant workspace.</summary>
     public EditorRadiantChrome Chrome => _radiantChrome;
 
-    /// <summary>R5 docked entity list and plain-language entity inspector.</summary>
-    public EditorEntityPanel EntityPanel => _entityPanel;
+    /// <summary>R5 docked entity list and plain-language entity inspector (constructed lazily on first access).</summary>
+    public EditorEntityPanel EntityPanel => EnsureEntityPanel();
+
+    private EditorEntityPanel EnsureEntityPanel()
+    {
+        if (_entityPanel is not null)
+            return _entityPanel;
+        _entityPanel = new EditorEntityPanel
+        {
+            ApplyOpSink = _commitOpSink,
+            CommandSink = _commandSink,
+            EntitySelected = OnEntityListEntrySelected,
+            SizeFlagsHorizontal = SizeFlags.ExpandFill,
+            SizeFlagsVertical = SizeFlags.ExpandFill,
+            Visible = _activeRightDockTab == DockTabEntity,
+        };
+        _entityPanel.ApplyHudScale(_hudScale);
+        _entityPanel.HoverExplanationChanged += OnPanelHoverExplanation;
+        _rightDockWrapper.AddChild(_entityPanel);
+        return _entityPanel;
+    }
 
     /// <summary>R6 docked surface inspector and embedded T6 texture browser.</summary>
     public EditorSurfacePanel SurfacePanel => _surfacePanel;
@@ -98,10 +120,11 @@ public sealed partial class EditorRadiantWorkspace
     public void FocusEntityPanel(bool inspectorTab)
     {
         SelectRightDockTab(DockTabEntity);
+        EditorEntityPanel panel = EnsureEntityPanel();
         if (inspectorTab)
-            _entityPanel.ShowInspector();
+            panel.ShowInspector();
         else
-            _entityPanel.ShowEntityList();
+            panel.ShowEntityList();
     }
 
     /// <summary>Switch right dock directly to Surface Inspector (<c>S</c>) or Texture Browser (<c>T</c>).</summary>
@@ -154,18 +177,7 @@ public sealed partial class EditorRadiantWorkspace
         _surfacePanel.RefusalRaised += OnPanelRefusal;
         _rightDockWrapper.AddChild(_surfacePanel);
 
-        _entityPanel = new EditorEntityPanel
-        {
-            ApplyOpSink = _commitOpSink,
-            CommandSink = _commandSink,
-            EntitySelected = OnEntityListEntrySelected,
-            SizeFlagsHorizontal = SizeFlags.ExpandFill,
-            SizeFlagsVertical = SizeFlags.ExpandFill,
-            Visible = false,
-        };
-        _entityPanel.HoverExplanationChanged += OnPanelHoverExplanation;
-        _rightDockWrapper.AddChild(_entityPanel);
-
+        // _entityPanel is constructed lazily on first switch to the Entities tab (EnsureEntityPanel).
         SetRightDock(_rightDockWrapper);
 
         _radiantStatusBar = new EditorRadiantStatusBar(_commandSink);
@@ -179,7 +191,10 @@ public sealed partial class EditorRadiantWorkspace
             : DockTabSurface;
         _rightDockTabs.Select(_activeRightDockTab, notify: false);
         _surfacePanel.Visible = _activeRightDockTab == DockTabSurface;
-        _entityPanel.Visible = _activeRightDockTab == DockTabEntity;
+        if (_activeRightDockTab == DockTabEntity)
+            EnsureEntityPanel().Visible = true;
+        else if (_entityPanel is not null)
+            _entityPanel.Visible = false;
     }
 
     private void OnPanelHoverExplanation(string explanation)
@@ -240,8 +255,10 @@ public sealed partial class EditorRadiantWorkspace
         ToolMode activeMode = controller?.Mode ?? ToolMode.Object;
         _radiantChrome.Sync(activeTool, activeMode);
 
-        // Populate material browser catalog lazily from current document if asset catalog wasn't pushed yet
-        if (!_materialsPopulated && doc is not null && doc.Brushes.Count > 0)
+        // Populate material browser catalog lazily ONLY when the user opens the Textures tab so opening
+        // Radiant on 75k-brush maps never stalls scanning 450k faces and building 160 hidden thumbnail tiles.
+        if (!_materialsPopulated && _surfacePanel.Visible && _surfacePanel.IsTexturesTabActive
+            && doc is not null && doc.Brushes.Count > 0)
         {
             var seen = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
             for (int b = 0; b < doc.Brushes.Count; b++)
@@ -258,18 +275,28 @@ public sealed partial class EditorRadiantWorkspace
             _materialsPopulated = true;
         }
 
-        EditorEntityLabelStyle labelStyle = ParseEntityLabelStyle(
-            cvars?.GetString(EditorCvarRegistry.CvarEntityLabels));
-        _entityPanel.Sync(doc, selection, defs: null, geometryVersion: geomVer, labelStyle: labelStyle);
-        _surfacePanel.Sync(doc, selection, geometryVersion: geomVer, textureLock: controller?.TextureLock ?? true);
+        if (_entityPanel is { Visible: true })
+        {
+            EditorEntityLabelStyle labelStyle = ParseEntityLabelStyle(
+                cvars?.GetString(EditorCvarRegistry.CvarEntityLabels));
+            _entityPanel.Sync(doc, selection, defs: null, geometryVersion: geomVer, labelStyle: labelStyle);
+        }
+        if (_surfacePanel.Visible)
+            _surfacePanel.Sync(doc, selection, geometryVersion: geomVer, textureLock: controller?.TextureLock ?? true);
 
         int selCount = selection?.Count ?? 0;
         VmapSelectionKind selKind = selCount > 0 ? selection![0].Kind : VmapSelectionKind.None;
-        string selSummary = selCount == 0
-            ? "No selection"
-            : selCount == 1
-                ? $"1 {selKind.ToString().ToLowerInvariant()}"
-                : $"{selCount} items";
+        if (selCount != _lastStatusSelCount || selKind != _lastStatusSelKind)
+        {
+            _lastStatusSelCount = selCount;
+            _lastStatusSelKind = selKind;
+            _lastStatusSelSummary = selCount == 0
+                ? "No selection"
+                : selCount == 1
+                    ? $"1 {selKind.ToString().ToLowerInvariant()}"
+                    : $"{selCount} items";
+        }
+        string selSummary = _lastStatusSelSummary;
 
         RadiantActionStatus lastStatus = Interaction.LastStatus;
         var statusState = new EditorRadiantStatusState

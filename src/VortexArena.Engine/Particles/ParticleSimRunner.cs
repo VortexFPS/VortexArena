@@ -40,6 +40,7 @@ public sealed class ParticleSimRunner : IDisposable
     private readonly ManualResetEventSlim _go = new(false, spinCount: 0), _done = new(true, spinCount: 20);
     private Thread? _thread;
     private volatile bool _inFlight, _stop;
+    private bool _warmOnly;
     private volatile Exception? _failure;
     private float _time;
     private ParticleSim.UpdateSettings _settings;
@@ -147,6 +148,35 @@ public sealed class ParticleSimRunner : IDisposable
     }
 
     /// <summary>
+    /// Eagerly start the background worker thread and execute one no-op synchronization cycle so OS thread
+    /// creation, scheduling, and <see cref="Work"/> JIT compilation happen during map load instead of causing
+    /// a 20-40 ms <c>particles.join</c> hitch on the first mid-match particle burst.
+    /// </summary>
+    public void WarmWorkerThread()
+    {
+        if (!Threaded || _stop || _thread is not null)
+            return;
+        _thread = new Thread(Work)
+        {
+            IsBackground = true,
+            Name = "particle-sim",
+            Priority = ThreadPriority.Normal,
+        };
+        _thread.Start();
+        // Run one empty sync cycle so the thread wakes, enters Work(), and parks cleanly on _go
+        // without touching _sim state regardless of when WarmWorkerThread is called.
+        if (_inFlight)
+            return;
+        _warmOnly = true;
+        _afterUpdate = null;
+        _done.Reset();
+        _inFlight = true;
+        _go.Set();
+        Join();
+        _warmOnly = false;
+    }
+
+    /// <summary>
     /// Starts, on the worker: the spawns recorded so far, in order; then <c>sim.Update(time, settings)</c>; then
     /// <paramref name="afterUpdate"/> (the owner's reading of the pool for drawing - it must touch nothing the
     /// owner's thread uses before Join). Joins a run still in flight first.
@@ -242,9 +272,12 @@ public sealed class ParticleSimRunner : IDisposable
             if (_stop) return;
             try
             {
-                Apply(_working);
-                _sim.Update(_time, _settings);
-                _afterUpdate?.Invoke();
+                if (!_warmOnly)
+                {
+                    Apply(_working);
+                    _sim.Update(_time, _settings);
+                    _afterUpdate?.Invoke();
+                }
             }
             catch (Exception e) when (e is not OutOfMemoryException)
             {

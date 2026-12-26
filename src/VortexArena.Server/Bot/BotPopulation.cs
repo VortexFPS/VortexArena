@@ -450,8 +450,10 @@ public sealed class BotPopulation
         bool lmsActive = _world.GameType is VortexArena.Common.Gameplay.LastManStanding;
         VortexArena.Common.Gameplay.LastManStanding? lms =
             lmsActive ? (VortexArena.Common.Gameplay.LastManStanding)_world.GameType! : null;
-        foreach (ClientManager.ClientInfo c in _world.Clients.Clients)
+        IReadOnlyList<ClientManager.ClientInfo> clientList = _world.Clients.Clients;
+        for (int i = 0, n = clientList.Count; i < n; i++)
         {
+            ClientManager.ClientInfo c = clientList[i];
             if (c.IsBot) continue;
             realPlayers++;
             if (!c.Player.IsObserver)

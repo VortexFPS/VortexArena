@@ -48,14 +48,24 @@ public sealed class PortoTickerMutator : MutatorBase
     private bool OnStartFrame(ref MutatorHooks.SvStartFrameArgs args)
     {
         if (Api.Services is null) return false;
-        foreach (Entity it in Api.Entities.FindByClass("player"))
+        if (Api.Entities.All is { } all)
         {
-            if (it.IsFreed || (it.Flags & EntFlags.Client) == 0) continue;
-            if (it is Player ply && ply.IsObserver) continue; // QC IS_PLAYER excludes observers
-            it.ForEachWeaponSlot(s =>
+            for (int i = 0, n = all.Count; i < n; i++)
             {
-                if (s.PortoForbidden > 0) s.PortoForbidden -= 1; // QC max(0, porto_forbidden - 1)
-            });
+                Entity it = all[i];
+                if (it.IsFreed || (it.Flags & EntFlags.Client) == 0 || it.ClassName != "player") continue;
+                if (it is Player ply && ply.IsObserver) continue; // QC IS_PLAYER excludes observers
+                it.DecrementPortoForbidden(); // QC max(0, porto_forbidden - 1)
+            }
+        }
+        else
+        {
+            foreach (Entity it in Api.Entities.FindByClass("player"))
+            {
+                if (it.IsFreed || (it.Flags & EntFlags.Client) == 0) continue;
+                if (it is Player ply && ply.IsObserver) continue; // QC IS_PLAYER excludes observers
+                it.DecrementPortoForbidden();
+            }
         }
         return false;
     }

@@ -86,6 +86,7 @@ public sealed class ClientManager
     private readonly SortedDictionary<int, Player> _playersByClientSlot = new();
 
     public IEnumerable<Player> PlayersByClientSlot => _playersByClientSlot.Values;
+    public SortedDictionary<int, Player>.ValueCollection PlayersByClientSlotValues => _playersByClientSlot.Values;
     private readonly List<Player> _players = new();          // dense Player view (matches SimulationLoop.Clients)
     private readonly SimulationLoop _sim;
     private readonly Scores _scores;

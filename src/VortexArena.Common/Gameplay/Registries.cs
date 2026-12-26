@@ -39,8 +39,24 @@ public static class Weapons
     }
 
     /// <summary>QC <c>STAT(WEAPONS) &amp; WEPSET_SUPERWEAPONS</c>: does this owned-weapon set contain any superweapon?</summary>
+    public static bool OwnsAnySuperWeapon(HashSet<string> ownedNetNames)
+    {
+        if (ownedNetNames.Count == 0) return false;
+        IReadOnlyList<Weapon> all = Registry<Weapon>.All;
+        for (int i = 0, n = all.Count; i < n; i++)
+        {
+            Weapon w = all[i];
+            if (w.IsSuperWeapon && ownedNetNames.Contains(w.NetName))
+                return true;
+        }
+        return false;
+    }
+
+    /// <summary>QC <c>STAT(WEAPONS) &amp; WEPSET_SUPERWEAPONS</c>: does this owned-weapon set contain any superweapon?</summary>
     public static bool OwnsAnySuperWeapon(IEnumerable<string> ownedNetNames)
     {
+        if (ownedNetNames is HashSet<string> hs)
+            return OwnsAnySuperWeapon(hs);
         foreach (string n in ownedNetNames)
             if (IsSuperWeapon(n)) return true;
         return false;

@@ -139,6 +139,11 @@ public sealed class AssetSystem
     /// <see cref="VirtualFileSystem.Rescan"/> draws, and the reason a rescan is not a substitute for a map
     /// reload when the goal is to restyle what is already on screen.</para>
     /// </summary>
+    private int _contentGeneration;
+
+    /// <summary>Monotonically incremented whenever <see cref="ReloadShaders"/> refreshes the mounted content.</summary>
+    public int ContentGeneration => System.Threading.Volatile.Read(ref _contentGeneration);
+
     public void ReloadShaders()
     {
         _shaders = LoadShaders(_vfs);
@@ -149,6 +154,7 @@ public sealed class AssetSystem
             _autospriteCache.Clear();
         lock (_staticMd3MeshGate)
             _staticMd3MeshCache.Clear();
+        _modelSkinCache = new System.Collections.Concurrent.ConcurrentDictionary<string, SkinFile?>(StringComparer.Ordinal);
 
         // Textures are dropped SELECTIVELY: a null entry is a cached "this file does not exist", which a new
         // pack may have just made false. A live entry is a GPU texture the running scene is sharing — evicting
@@ -167,6 +173,9 @@ public sealed class AssetSystem
         }
 
         ClearPredecodedImages();
+        // Publish the incremented generation AFTER all caches are refreshed so concurrent off-thread builders
+        // (such as MenuStage.Prepare) never tag pre-reload data with the post-reload generation.
+        System.Threading.Interlocked.Increment(ref _contentGeneration);
     }
 
     // -------------------------------------------------------------------------------------------------
@@ -512,25 +521,38 @@ public sealed class AssetSystem
     /// </summary>
     public Material ResolveMaterial(string nameOrTexture) => ResolveMaterial(nameOrTexture, forModel: false);
 
+    private volatile System.Collections.Concurrent.ConcurrentDictionary<string, SkinFile?> _modelSkinCache =
+        new(StringComparer.Ordinal);
+
     /// <summary>
     /// Load and parse the model's <c>_N.skin</c> sidecar (e.g. <c>player.iqm_0.skin</c>): per-mesh material
     /// overrides for the requested skin variant. Returns null when there is no matching skin file.
+    /// Cached per (normalized modelKey, skinIndex) so entity spawns never re-read PK3 text on the main thread;
+    /// rotated atomically on <see cref="ReloadShaders"/> and never caches transient read/parse exceptions.
     /// </summary>
     internal SkinFile? LoadModelSkin(string modelKey, int skinIndex)
     {
         // DP convention: "<modelname>_<index>.skin" (the index after the full filename, including extension).
         string sidecar = $"{AssetPaths.Normalize(modelKey)}_{skinIndex}.skin";
-        if (!_vfs.Exists(sidecar))
-            return null;
-        try
+        var cache = _modelSkinCache;
+        if (cache.TryGetValue(sidecar, out SkinFile? cached))
+            return cached;
+
+        SkinFile? parsed = null;
+        if (_vfs.Exists(sidecar))
         {
-            return SkinFile.Parse(_vfs.ReadText(sidecar));
+            try
+            {
+                parsed = SkinFile.Parse(_vfs.ReadText(sidecar));
+            }
+            catch (Exception ex)
+            {
+                GD.PrintErr($"[AssetSystem] skin '{sidecar}' failed: {ex.Message}");
+                return null;
+            }
         }
-        catch (Exception ex)
-        {
-            GD.PrintErr($"[AssetSystem] skin '{sidecar}' failed: {ex.Message}");
-            return null;
-        }
+        cache.TryAdd(sidecar, parsed);
+        return parsed;
     }
 
     /// <summary>
@@ -1327,20 +1349,32 @@ public sealed class AssetSystem
         // prevent happening anyway. The decode is still outside the gate, so a slow decode blocks nobody.
         // Decode, mip and compress OUTSIDE the gate — a slow texture must never block another uploader.
         Image? image = PrepareImage(vpath);
-
-        lock (_uploadGate)
+        bool handedToEngine = false;
+        try
         {
-            // Re-check under the gate: whoever held it may have been uploading this very vpath.
-            lock (_textureCacheGate)
-                if (_textureCache.TryGetValue(vpath, out Texture2D? raced))
-                    return raced;
+            lock (_uploadGate)
+            {
+                // Re-check under the gate: whoever held it may have been uploading this very vpath.
+                lock (_textureCacheGate)
+                    if (_textureCache.TryGetValue(vpath, out Texture2D? raced))
+                        return raced;
 
-            Texture2D? tex = image is null ? null : UploadImage(vpath, image);
-            lock (_textureCacheGate)
-                _textureCache[vpath] = tex; // cache even null to avoid re-probing a known-bad image
-            if (tex is not null && image is not null)
-                TryStashMegaBatchImage(tex, image, duplicate: false);
-            return tex;
+                // Once handed to ImageTexture.CreateFromImage under thread_model=2, the separate render
+                // thread holds a Ref<Image> asynchronously; do not synchronously Dispose() on the caller
+                // thread (racing Godot's lock-free C# RefCounted handle swap). Let GC unref it safely.
+                handedToEngine = image is not null;
+                Texture2D? tex = image is null ? null : UploadImage(vpath, image);
+                lock (_textureCacheGate)
+                    _textureCache[vpath] = tex; // cache even null to avoid re-probing a known-bad image
+                if (tex is not null && image is not null)
+                    TryStashMegaBatchImage(tex, image, duplicate: false);
+                return tex;
+            }
+        }
+        finally
+        {
+            if (!handedToEngine)
+                image?.Dispose();
         }
     }
 
@@ -1394,16 +1428,28 @@ public sealed class AssetSystem
             // though it was doing no work of its own. One upload in flight turns that burst into a trickle.
             // Everything above is done by the time we take the gate, so waiting here is cheap — and now the
             // gate really does hold nothing but the upload, which is what its comment always claimed.
-            lock (_uploadGate)
+            bool handedToEngine = false;
+            try
             {
-                lock (_textureCacheGate)
-                    if (_textureCache.ContainsKey(vpath))
-                        return;                     // another uploader won; `image` is a local and is collected
-                Texture2D? tex;
-                using (VortexArena.Common.Diagnostics.Prof.Sample("stream.upload"))
-                    tex = UploadImage(vpath, image);
-                lock (_textureCacheGate)
-                    _textureCache[vpath] = tex;
+                lock (_uploadGate)
+                {
+                    lock (_textureCacheGate)
+                        if (_textureCache.ContainsKey(vpath))
+                            return;                     // another uploader won; `image` is disposed in finally
+                    handedToEngine = true;
+                    Texture2D? tex;
+                    using (VortexArena.Common.Diagnostics.Prof.Sample("stream.upload"))
+                        tex = UploadImage(vpath, image);
+                    lock (_textureCacheGate)
+                        _textureCache[vpath] = tex;
+                    if (tex is not null)
+                        TryStashMegaBatchImage(tex, image, duplicate: false);
+                }
+            }
+            finally
+            {
+                if (!handedToEngine)
+                    image.Dispose();
             }
         }
         catch (Exception ex)
@@ -1440,13 +1486,41 @@ public sealed class AssetSystem
     // Texture2D.GetImage() GPU readbacks during map.megabatch by retaining the already-decoded/compressed
     // Image for map world textures until TryBuildPlan finishes (then deterministically disposing all of them).
     private readonly object _megaBatchImageGate = new();
+    private readonly HashSet<object> _megaBatchImageLeases = new();
+    private static readonly object s_legacyWorldImageLease = new();
     private Dictionary<ulong, Image>? _megaBatchImageCache;
+
+    private sealed class WorldTextureImageLease : IDisposable
+    {
+        private AssetSystem? _owner;
+        public WorldTextureImageLease(AssetSystem owner) => _owner = owner;
+        public void Dispose()
+        {
+            AssetSystem? owner = System.Threading.Interlocked.Exchange(ref _owner, null);
+            owner?.ReleaseWorldTextureImageCacheLease(this);
+        }
+    }
+
+    /// <summary>Acquire an owner-scoped lease keeping the load-time world texture Image cache alive until
+    /// disposed; concurrent callers (e.g. menu stage + match prewarmer) never dispose each other's borrowed images.</summary>
+    public IDisposable AcquireWorldTextureImageCache()
+    {
+        var lease = new WorldTextureImageLease(this);
+        lock (_megaBatchImageGate)
+        {
+            _megaBatchImageLeases.Add(lease);
+            _megaBatchImageCache ??= new Dictionary<ulong, Image>(128);
+        }
+        return lease;
+    }
 
     public void BeginWorldTextureImageCache()
     {
-        EndWorldTextureImageCache();
         lock (_megaBatchImageGate)
-            _megaBatchImageCache = new Dictionary<ulong, Image>(128);
+        {
+            _megaBatchImageLeases.Add(s_legacyWorldImageLease);
+            _megaBatchImageCache ??= new Dictionary<ulong, Image>(128);
+        }
     }
 
     public Image? TryGetMegaBatchImage(Texture2D tex)
@@ -1457,19 +1531,23 @@ public sealed class AssetSystem
                 : null;
     }
 
-    public void EndWorldTextureImageCache()
+    public void EndWorldTextureImageCache() => ReleaseWorldTextureImageCacheLease(s_legacyWorldImageLease);
+
+    private void ReleaseWorldTextureImageCacheLease(object lease)
     {
-        Dictionary<ulong, Image>? old;
+        Dictionary<ulong, Image>? old = null;
         lock (_megaBatchImageGate)
         {
-            old = _megaBatchImageCache;
-            _megaBatchImageCache = null;
+            _megaBatchImageLeases.Remove(lease);
+            if (_megaBatchImageLeases.Count == 0)
+            {
+                old = _megaBatchImageCache;
+                _megaBatchImageCache = null;
+            }
         }
         if (old is null) return;
-        foreach (Image img in old.Values)
-        {
-            try { img.Dispose(); } catch { }
-        }
+        // Drop C# references without calling Dispose() synchronously: stashed entries may alias uploaded
+        // originals whose Ref<Image> is released asynchronously by the separate render thread (thread_model=2).
         old.Clear();
     }
 
@@ -1547,6 +1625,9 @@ public sealed class AssetSystem
                     lock (_textureCacheGate)
                         if (_textureCache.ContainsKey(vpath))
                             return;
+                    // Once handed to UploadImage/CreateFromImage under thread_model=2, do not synchronously
+                    // Dispose() on the caller thread; let GC release the wrapper after the render thread drains.
+                    handedOffImage = true;
                     using (VortexArena.Common.Diagnostics.Prof.Sample("stream.upload"))
                         tex = UploadImage(vpath, image);
                     lock (_textureCacheGate)
@@ -1560,12 +1641,11 @@ public sealed class AssetSystem
                 {
                     if (stashForMegaBatch && published && tex is not null)
                         TryStashMegaBatchImage(tex, image, duplicate: true);
-                    handedOffImage = true;
                     SaveDdsCache(vpath, image, DdsCacheRoot, deferCopy: true);
                 }
                 else if (stashForMegaBatch && published && tex is not null)
                 {
-                    handedOffImage = TryStashMegaBatchImage(tex, image, duplicate: false);
+                    TryStashMegaBatchImage(tex, image, duplicate: false);
                 }
             }
             finally
@@ -1859,7 +1939,8 @@ public sealed class AssetSystem
             }
             finally
             {
-                job.DeferredImage?.Dispose();
+                // Do not synchronously Dispose() job.DeferredImage: it may alias an uploaded original whose
+                // Ref<Image> is still being released on the separate render thread (thread_model=2).
                 System.Threading.Interlocked.Decrement(ref _pendingDdsSaves);
                 _ddsWriteSlots.Release();
             }
@@ -2531,7 +2612,6 @@ public sealed class AssetSystem
             case Image.Format.RgtcRg: fourCc = DdsWriter.FourCcBc5; blockBytes = 16; break;
             case Image.Format.BptcRgba: fourCc = DdsWriter.Dx10; dxgi = DdsWriter.DxgiBc7Unorm; blockBytes = 16; break;
             default:
-                if (deferCopy) image.Dispose();
                 return;   // not a block format we can express; nothing to cache
         }
 
@@ -2545,7 +2625,6 @@ public sealed class AssetSystem
     private static void SaveDdsCacheRaw(string vpath, int width, int height, int mips,
         string fourCc, uint dxgi, byte[]? rawPixels, Image? deferredImage, int blockBytes, string? cacheRoot = null)
     {
-        bool handedOff = false;
         try
         {
             // (P6) Never cache a texture that CAME from the cache. The vpath here is where the bytes were found,
@@ -2573,7 +2652,6 @@ public sealed class AssetSystem
                 EnsureDdsWriterThread();
                 System.Threading.Interlocked.Increment(ref _pendingDdsSaves);
                 _ddsWriteQueue.Enqueue(new DdsWriteJob(dir, full, width, height, mips, fourCc, dxgi, rawPixels, deferredImage, blockBytes));
-                handedOff = true;
                 _ddsWriteSignal.Release();
             }
             else
@@ -2586,11 +2664,6 @@ public sealed class AssetSystem
         catch
         {
             System.Threading.Interlocked.Increment(ref _ddsSaveFailed);
-        }
-        finally
-        {
-            if (!handedOff)
-                deferredImage?.Dispose();
         }
     }
 
@@ -3009,28 +3082,210 @@ public sealed class AssetSystem
         return false;
     }
 
-    private static bool TrySampleAverageColorCpu(Image image, out Color avgColor)
+    private sealed class BoxedColor
+    {
+        public readonly Color Value;
+        public BoxedColor(Color value) => Value = value;
+    }
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Image, BoxedColor> _knownAvgColor = new();
+
+    internal static void RecordKnownAverageColor(Image? image, Color color)
+    {
+        if (image is null)
+            return;
+        _knownAvgColor.AddOrUpdate(image, new BoxedColor(color));
+    }
+
+    /// <summary>Compute the exact mip-0 average RGB of a DXT1/DXT3/DXT5 image directly from its BC1 color
+    /// blocks without decompression, heap allocation, GPU readbacks, or relying on lower/authored mipmaps.</summary>
+    internal static bool TryDecodeBc1Mip0Average(
+        byte[] data, int offset, int byteLength, int width, int height, Image.Format fmt, out Color avgColor)
     {
         avgColor = default;
-        if (image.IsCompressed())
+        if (width <= 0 || height <= 0 || offset < 0)
             return false;
+        if (fmt is not (Image.Format.Dxt1 or Image.Format.Dxt3 or Image.Format.Dxt5))
+            return false;
+        int blockStride = fmt == Image.Format.Dxt1 ? 8 : 16;
+        int colorOffset = fmt == Image.Format.Dxt1 ? 0 : 8;
+        long bw = (width + 3L) >> 2;
+        long bh = (height + 3L) >> 2;
+        long mip0Bytes = bw * bh * blockStride;
+        if (byteLength > data.Length || offset + mip0Bytes > byteLength)
+            return false;
+
+        double sumR = 0.0, sumG = 0.0, sumB = 0.0;
+        const double inv31 = 1.0 / 31.0;
+        const double inv63 = 1.0 / 63.0;
+        const double third = 1.0 / 3.0;
+
+        int pos = offset;
+        for (int by = 0; by < bh; by++)
+        {
+            int validH = Math.Min(4, height - (by << 2));
+            for (int bx = 0; bx < bw; bx++)
+            {
+                int validW = Math.Min(4, width - (bx << 2));
+                int off = pos + colorOffset;
+                pos += blockStride;
+
+                ushort c0 = (ushort)(data[off] | (data[off + 1] << 8));
+                ushort c1 = (ushort)(data[off + 2] | (data[off + 3] << 8));
+                uint idx = (uint)(data[off + 4] | (data[off + 5] << 8) | (data[off + 6] << 16) | (data[off + 7] << 24));
+
+                double r0 = ((c0 >> 11) & 31) * inv31;
+                double g0 = ((c0 >> 5) & 63) * inv63;
+                double b0 = (c0 & 31) * inv31;
+                double r1 = ((c1 >> 11) & 31) * inv31;
+                double g1 = ((c1 >> 5) & 63) * inv63;
+                double b1 = (c1 & 31) * inv31;
+
+                bool fourColor = fmt != Image.Format.Dxt1 || c0 > c1;
+                double r2, g2, b2, r3, g3, b3;
+                if (fourColor)
+                {
+                    r2 = (2.0 * r0 + r1) * third; g2 = (2.0 * g0 + g1) * third; b2 = (2.0 * b0 + b1) * third;
+                    r3 = (r0 + 2.0 * r1) * third; g3 = (g0 + 2.0 * g1) * third; b3 = (b0 + 2.0 * b1) * third;
+                }
+                else
+                {
+                    r2 = (r0 + r1) * 0.5; g2 = (g0 + g1) * 0.5; b2 = (b0 + b1) * 0.5;
+                    r3 = 0.0; g3 = 0.0; b3 = 0.0;
+                }
+
+                int n0 = 0, n1 = 0, n2 = 0, n3 = 0;
+                if (validW == 4 && validH == 4)
+                {
+                    for (int k = 0; k < 16; k++)
+                    {
+                        switch (idx & 3u)
+                        {
+                            case 0: n0++; break;
+                            case 1: n1++; break;
+                            case 2: n2++; break;
+                            default: n3++; break;
+                        }
+                        idx >>= 2;
+                    }
+                }
+                else
+                {
+                    for (int py = 0; py < validH; py++)
+                    {
+                        for (int px = 0; px < validW; px++)
+                        {
+                            switch ((idx >> ((py * 4 + px) * 2)) & 3u)
+                            {
+                                case 0: n0++; break;
+                                case 1: n1++; break;
+                                case 2: n2++; break;
+                                default: n3++; break;
+                            }
+                        }
+                    }
+                }
+
+                sumR += n0 * r0 + n1 * r1 + n2 * r2 + n3 * r3;
+                sumG += n0 * g0 + n1 * g1 + n2 * g2 + n3 * g3;
+                sumB += n0 * b0 + n1 * b1 + n2 * b2 + n3 * b3;
+            }
+        }
+
+        double invPixels = 1.0 / ((double)width * height);
+        avgColor = new Color((float)(sumR * invPixels), (float)(sumG * invPixels), (float)(sumB * invPixels));
+        return true;
+    }
+
+    private static bool TrySampleAverageColorCpu(Image image, out Color avgColor)
+    {
+        if (_knownAvgColor.TryGetValue(image, out BoxedColor? known))
+        {
+            avgColor = known.Value;
+            return true;
+        }
+        avgColor = default;
         int w = image.GetWidth(), h = image.GetHeight();
         if (w <= 0 || h <= 0)
             return false;
-        // 4x4 stratified sample directly in CPU RAM — zero decompression, zero resize allocation.
-        float r = 0f, g = 0f, b = 0f;
-        for (int sy = 0; sy < 4; sy++)
+        Image.Format fmt = image.GetFormat();
+        if (image.IsCompressed())
         {
-            int py = Math.Min(h - 1, (sy * h + (h >> 1)) >> 2);
-            for (int sx = 0; sx < 4; sx++)
+            if (fmt is Image.Format.Dxt1 or Image.Format.Dxt3 or Image.Format.Dxt5)
             {
-                int px = Math.Min(w - 1, (sx * w + (w >> 1)) >> 2);
-                Color c = image.GetPixel(px, py);
-                r += c.R; g += c.G; b += c.B;
+                byte[] raw = image.GetData();
+                return TryDecodeBc1Mip0Average(raw, 0, raw.Length, w, h, fmt, out avgColor);
+            }
+            return false;
+        }
+        // Exact full-image mip-0 average in pure C# for standard 8-bit uncompressed formats (zero high-contrast
+        // aliasing and zero per-pixel Godot C++ interop overhead).
+        long pixelCount = (long)w * h;
+        if (fmt is Image.Format.Rgba8 or Image.Format.Rgb8 or Image.Format.L8 or Image.Format.La8 or Image.Format.R8 or Image.Format.Rg8)
+        {
+            byte[] raw = image.GetData();
+            int bpp = fmt switch
+            {
+                Image.Format.Rgba8 => 4,
+                Image.Format.Rgb8 => 3,
+                Image.Format.La8 or Image.Format.Rg8 => 2,
+                _ => 1,
+            };
+            long mip0Bytes = pixelCount * bpp;
+            if (mip0Bytes <= raw.Length)
+            {
+                long sr = 0, sg = 0, sb = 0;
+                if (fmt is Image.Format.Rgba8 or Image.Format.Rgb8)
+                {
+                    for (int i = 0; i < mip0Bytes; i += bpp)
+                    {
+                        sr += raw[i];
+                        sg += raw[i + 1];
+                        sb += raw[i + 2];
+                    }
+                }
+                else if (fmt is Image.Format.L8 or Image.Format.La8)
+                {
+                    for (int i = 0; i < mip0Bytes; i += bpp)
+                        sr += raw[i];
+                    sg = sr;
+                    sb = sr;
+                }
+                else if (fmt == Image.Format.Rg8)
+                {
+                    for (int i = 0; i < mip0Bytes; i += 2)
+                    {
+                        sr += raw[i];
+                        sg += raw[i + 1];
+                    }
+                }
+                else // R8
+                {
+                    for (int i = 0; i < mip0Bytes; i++)
+                        sr += raw[i];
+                }
+                double inv = 1.0 / (255.0 * pixelCount);
+                avgColor = new Color((float)(sr * inv), (float)(sg * inv), (float)(sb * inv));
+                return true;
             }
         }
-        avgColor = new Color(r * (1f / 16f), g * (1f / 16f), b * (1f / 16f));
-        return true;
+        // Fallback for non-8-bit uncompressed formats (e.g. float/half): match VmapMapBuilder's bilinear 4×4 average.
+        if (image.Duplicate() is Image copy)
+        {
+            using (copy)
+            {
+                copy.Resize(4, 4, Image.Interpolation.Bilinear);
+                float r = 0f, g = 0f, b = 0f;
+                for (int y = 0; y < 4; y++)
+                for (int x = 0; x < 4; x++)
+                {
+                    Color c = copy.GetPixel(x, y);
+                    r += c.R; g += c.G; b += c.B;
+                }
+                avgColor = new Color(r * (1f / 16f), g * (1f / 16f), b * (1f / 16f));
+                return true;
+            }
+        }
+        return false;
     }
 
     /// <summary>True when <paramref name="t"/> uploaded as two-channel RGTC_RG (BC5) — the consuming

@@ -737,7 +737,11 @@ public sealed partial class EditorController : Node3D
         UpdateEntityVisibility();
 
         if (!_dragging)
+        {
             UpdateCrosshairHover();
+            if (Tool == EditorTool.None && _document.Brushes.Count >= 4096)
+                PickIndex.StepIncrementalWarmup(_document, GeometryVersion, IncludeToolBrushes);
+        }
 
         UpdateHandles();
         UpdateControlHandles();

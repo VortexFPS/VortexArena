@@ -57,12 +57,38 @@ public sealed partial class DecalSplats : Node3D
     /// multiplicative marks read at gameplay brightness.</summary>
     [Export] public float IntensityMultiplier { get; set; } = 2f;
 
-    /// <summary>Read a float cvar, honouring an explicit 0; unset returns <paramref name="fallback"/>.</summary>
-    private static float CvarOr(string name, float fallback)
+    /// <summary>Read a float cvar, honouring an explicit 0; unset returns false.</summary>
+    private static bool TryReadCvar(string name, out float value)
     {
         string s = VortexArena.Game.Menu.MenuState.Cvars.GetString(name);
-        return string.IsNullOrWhiteSpace(s) ? fallback : VortexArena.Game.Menu.MenuState.Cvars.GetFloat(name);
+        if (string.IsNullOrWhiteSpace(s))
+        {
+            value = 0f;
+            return false;
+        }
+        value = VortexArena.Game.Menu.MenuState.Cvars.GetFloat(name);
+        return true;
     }
+
+    private int _cvarVersion = int.MinValue;
+    private bool _cvHasDecalTime, _cvHasFadeTime;
+    private float _cvDecalTime, _cvFadeTime, _cvDrawDistance;
+
+    private void RefreshCvars()
+    {
+        int ver = VortexArena.Game.Menu.MenuState.Cvars.ChangeVersion;
+        if (ver != 0 && ver == _cvarVersion)
+            return;
+        _cvarVersion = ver;
+        _cvHasDecalTime = TryReadCvar("cl_decals_time", out _cvDecalTime);
+        _cvHasFadeTime = TryReadCvar("cl_decals_fadetime", out _cvFadeTime);
+        _cvDrawDistance = TryReadCvar("r_drawdecals_drawdistance", out float dd) ? dd : 0f;
+    }
+
+    /// <summary>Lock-free static world tracer wired by <see cref="EffectSystem.SetCollisionWorld"/> so
+    /// <see cref="ExecuteSplatPoint"/> probes static world geometry without acquiring the listen-server
+    /// simulation gate on every ray.</summary>
+    public ITraceService? WorldTrace { get; set; }
 
     /// <summary>The static collision world supplying brush faces to conform to (wired at map load via
     /// <see cref="EffectSystem.SetCollisionWorld"/>). Secondary geometry source — the render-triangle soup
@@ -78,24 +104,27 @@ public sealed partial class DecalSplats : Node3D
 
     private const float GridCell = 256f;          // qu per grid cell
     private float[]? _tris;                       // 9 floats per triangle (Quake space)
-    private Dictionary<long, List<int>> _grid = new();
+    private int[] _cellTris = Array.Empty<int>(); // flat CSR triangle index table (zero per-cell List<int> GC scan)
+    private Dictionary<long, (int Start, int Count)> _cellSpans = new();
     private int[] _triStamp = Array.Empty<int>(); // per-tri visited stamp (dedup across cells)
     private int _stamp;
 
     /// <summary>
-    /// Thread-safe precomputed splat triangle soup + spatial hash grid. Can be built on a worker thread right
-    /// after BSP parse and handed to <see cref="ApplyPreparedGeometry"/> on the main thread in &lt;0.1 ms.
+    /// Thread-safe precomputed splat triangle soup + flat CSR spatial hash grid. Can be built on a worker thread
+    /// right after BSP parse and handed to <see cref="ApplyPreparedGeometry"/> on the main thread in &lt;0.1 ms.
     /// </summary>
     public sealed class PreparedGeometry
     {
         internal readonly float[] Tris;
-        internal readonly Dictionary<long, List<int>> Grid;
+        internal readonly int[] CellTris;
+        internal readonly Dictionary<long, (int Start, int Count)> CellSpans;
         internal readonly int TriCount;
 
-        internal PreparedGeometry(float[] tris, Dictionary<long, List<int>> grid, int triCount)
+        internal PreparedGeometry(float[] tris, int[] cellTris, Dictionary<long, (int Start, int Count)> cellSpans, int triCount)
         {
             Tris = tris;
-            Grid = grid;
+            CellTris = cellTris;
+            CellSpans = cellSpans;
             TriCount = triCount;
         }
     }
@@ -171,6 +200,7 @@ public sealed partial class DecalSplats : Node3D
         int triCount = arr.Length / 9;
         var grid = new Dictionary<long, List<int>>(Math.Max(64, triCount / 32));
         const float invCell = 1f / GridCell;
+        int totalEntries = 0;
         for (int t = 0; t < triCount; t++)
         {
             int o = t * 9;
@@ -194,20 +224,35 @@ public sealed partial class DecalSplats : Node3D
                         if (!grid.TryGetValue(key, out List<int>? list))
                             grid[key] = list = new List<int>(8);
                         list.Add(t);
+                        totalEntries++;
                     }
         }
 
-        return new PreparedGeometry(arr, grid, triCount);
+        // Pack into one flat int[] + value-type span map so GC never scans thousands of long-lived List<int> objects.
+        int[] cellTris = totalEntries > 0 ? new int[totalEntries] : Array.Empty<int>();
+        var cellSpans = new Dictionary<long, (int Start, int Count)>(grid.Count);
+        int cursor = 0;
+        foreach (KeyValuePair<long, List<int>> kv in grid)
+        {
+            List<int> list = kv.Value;
+            int count = list.Count;
+            list.CopyTo(0, cellTris, cursor, count);
+            cellSpans[kv.Key] = (cursor, count);
+            cursor += count;
+        }
+
+        return new PreparedGeometry(arr, cellTris, cellSpans, triCount);
     }
 
     /// <summary>Attach a geometry soup prepared off-thread via <see cref="BuildPreparedGeometry"/>.</summary>
     public void ApplyPreparedGeometry(PreparedGeometry prepared)
     {
         _tris = prepared.Tris;
-        _grid = prepared.Grid;
+        _cellTris = prepared.CellTris;
+        _cellSpans = prepared.CellSpans;
         _triStamp = new int[prepared.TriCount];
         _stamp = 0;
-        GD.Print($"[DecalSplats] geometry: {prepared.TriCount} render triangles, {_grid.Count} grid cells");
+        GD.Print($"[DecalSplats] geometry: {prepared.TriCount} render triangles, {_cellSpans.Count} grid cells");
     }
 
     /// <summary>
@@ -292,13 +337,14 @@ public sealed partial class DecalSplats : Node3D
         // (F9 wiring) cl_decals_time / cl_decals_fadetime: adopt the player values before this splat is
         // stamped (they feed the shader uniforms + the reaper). Read here, not per frame - a decal lifetime
         // is fixed at birth in DP too. Unset keeps the tuned defaults.
-        DecalTime = CvarOr("cl_decals_time", DecalTime);
-        FadeTime = MathF.Max(0.05f, CvarOr("cl_decals_fadetime", FadeTime));
+        RefreshCvars();
+        if (_cvHasDecalTime) DecalTime = _cvDecalTime;
+        FadeTime = MathF.Max(0.05f, _cvHasFadeTime ? _cvFadeTime : FadeTime);
         // r_drawdecals_drawdistance (DP: decals beyond this range are not drawn; preset range 200-500).
         // Approximated at SPAWN rather than per frame: a splat born beyond the range is skipped, the cheap
         // 95% of the same idea (the camera rarely closes on a fresh decal fast enough for the difference to
         // read). 0/unset = no limit.
-        float dd = CvarOr("r_drawdecals_drawdistance", 0f);
+        float dd = _cvDrawDistance;
         if (dd > 0f && GetViewport()?.GetCamera3D() is { } ddCam
             && NVec3.DistanceSquared(org, Coords.ToQuake(ddCam.GlobalPosition)) > dd * dd)
             return;
@@ -391,7 +437,7 @@ public sealed partial class DecalSplats : Node3D
     /// </summary>
     public void SplatPoint(NVec3 org, float maxDist, float halfSize, Color removal, float alpha, int texnum)
     {
-        if (Api.Services is null)
+        if (WorldTrace is null && Api.Services is null)
             return;
         if (_pointSplatsThisFrame >= MaxPointSplatsPerFrame)
         {
@@ -409,14 +455,14 @@ public sealed partial class DecalSplats : Node3D
 
     private void ExecuteSplatPoint(NVec3 org, float maxDist, float halfSize, Color removal, float alpha, int texnum)
     {
-        if (Api.Services is null)
+        ITraceService? tracer = WorldTrace ?? Api.Services?.Trace;
+        if (tracer is null)
             return;
         float dist = MathF.Max(maxDist, 4f);
 
         bool found = false;
         float bestDist = dist;
         NVec3 bestPos = org, bestNormal = new(0f, 0f, 1f);
-        ITraceService tracer = Api.Trace;
         for (int i = 0; i < 32; i++)
         {
             NVec3 d = RandomUnitVector();
@@ -480,25 +526,48 @@ public sealed partial class DecalSplats : Node3D
         float dr = NVec3.Dot(pr, org), du = NVec3.Dot(pu, org), dn = NVec3.Dot(pn, org);
         float rHi = dr + h, rLo = -dr + h, uHi = du + h, uLo = -du + h, nHi = dn + h, nLo = -dn + h;
 
-        int x0 = (int)MathF.Floor((org.X - h) / GridCell), x1 = (int)MathF.Floor((org.X + h) / GridCell);
-        int y0 = (int)MathF.Floor((org.Y - h) / GridCell), y1 = (int)MathF.Floor((org.Y + h) / GridCell);
-        int z0 = (int)MathF.Floor((org.Z - h) / GridCell), z1 = (int)MathF.Floor((org.Z + h) / GridCell);
+        // Exact tight world-axis AABB of the oriented splat box: rejects >95% of cell triangles in a few scalar
+        // comparisons before touching dot products, while keeping rotated corners conservatively included.
+        float extX = h * (MathF.Abs(pr.X) + MathF.Abs(pu.X) + MathF.Abs(pn.X));
+        float extY = h * (MathF.Abs(pr.Y) + MathF.Abs(pu.Y) + MathF.Abs(pn.Y));
+        float extZ = h * (MathF.Abs(pr.Z) + MathF.Abs(pu.Z) + MathF.Abs(pn.Z));
+        float boxMinX = org.X - extX, boxMaxX = org.X + extX;
+        float boxMinY = org.Y - extY, boxMaxY = org.Y + extY;
+        float boxMinZ = org.Z - extZ, boxMaxZ = org.Z + extZ;
+
+        const float invCell = 1f / GridCell;
+        int x0 = (int)MathF.Floor(boxMinX * invCell), x1 = (int)MathF.Floor(boxMaxX * invCell);
+        int y0 = (int)MathF.Floor(boxMinY * invCell), y1 = (int)MathF.Floor(boxMaxY * invCell);
+        int z0 = (int)MathF.Floor(boxMinZ * invCell), z1 = (int)MathF.Floor(boxMaxZ * invCell);
+        int[] cellTris = _cellTris;
         for (int x = x0; x <= x1; x++)
             for (int y = y0; y <= y1; y++)
                 for (int z = z0; z <= z1; z++)
                 {
-                    if (!_grid.TryGetValue(CellKey(x, y, z), out List<int>? cell))
+                    if (!_cellSpans.TryGetValue(CellKey(x, y, z), out (int Start, int Count) span))
                         continue;
-                    foreach (int t in cell)
+                    int end = span.Start + span.Count;
+                    for (int ci = span.Start; ci < end; ci++)
                     {
+                        int t = cellTris[ci];
                         if (_triStamp[t] == stamp)
                             continue;       // already processed via another overlapped cell
                         _triStamp[t] = stamp;
 
                         int o = t * 9;
-                        NVec3 va = new(tris[o], tris[o + 1], tris[o + 2]);
-                        NVec3 vb = new(tris[o + 3], tris[o + 4], tris[o + 5]);
-                        NVec3 vc = new(tris[o + 6], tris[o + 7], tris[o + 8]);
+                        float ax = tris[o], bx = tris[o + 3], cx = tris[o + 6];
+                        if ((ax < boxMinX && bx < boxMinX && cx < boxMinX) || (ax > boxMaxX && bx > boxMaxX && cx > boxMaxX))
+                            continue;
+                        float ay = tris[o + 1], by = tris[o + 4], cy = tris[o + 7];
+                        if ((ay < boxMinY && by < boxMinY && cy < boxMinY) || (ay > boxMaxY && by > boxMaxY && cy > boxMaxY))
+                            continue;
+                        float az = tris[o + 2], bz = tris[o + 5], cz = tris[o + 8];
+                        if ((az < boxMinZ && bz < boxMinZ && cz < boxMinZ) || (az > boxMaxZ && bz > boxMaxZ && cz > boxMaxZ))
+                            continue;
+
+                        NVec3 va = new(ax, ay, az);
+                        NVec3 vb = new(bx, by, bz);
+                        NVec3 vc = new(cx, cy, cz);
                         // "Outside" is the clipper's own test negated: dot(plane normal, p) - d > 0.
                         float ar = NVec3.Dot(pr, va), br = NVec3.Dot(pr, vb), cr = NVec3.Dot(pr, vc);
                         if ((ar - rHi > 0f && br - rHi > 0f && cr - rHi > 0f) || (-ar - rLo > 0f && -br - rLo > 0f && -cr - rLo > 0f))
@@ -621,20 +690,40 @@ public sealed partial class DecalSplats : Node3D
         return true;
     }
 
-    /// <summary>Sort the on-plane corner points into a convex winding around their centroid.</summary>
+    /// <summary>Sort the on-plane corner points into a convex winding around their centroid (zero heap allocs).</summary>
     private static void WindAroundCentroid(List<NVec3> poly, NVec3 normal)
     {
+        int n = poly.Count;
+        if (n <= 2)
+            return;
         NVec3 c = default;
-        foreach (NVec3 p in poly) c += p;
-        c /= poly.Count;
+        for (int i = 0; i < n; i++) c += poly[i];
+        c /= n;
         NVec3 axisA = Normalize(poly[0] - c, new NVec3(1f, 0f, 0f));
         NVec3 axisB = NVec3.Cross(normal, axisA);
-        poly.Sort((p, q) =>
+
+        Span<float> angles = n <= 32 ? stackalloc float[n] : new float[n];
+        for (int i = 0; i < n; i++)
         {
-            float ap = MathF.Atan2(NVec3.Dot(p - c, axisB), NVec3.Dot(p - c, axisA));
-            float aq = MathF.Atan2(NVec3.Dot(q - c, axisB), NVec3.Dot(q - c, axisA));
-            return ap.CompareTo(aq);
-        });
+            NVec3 d = poly[i] - c;
+            angles[i] = MathF.Atan2(NVec3.Dot(d, axisB), NVec3.Dot(d, axisA));
+        }
+
+        // Brush faces have 3–12 vertices; insertion sort avoids closure allocation and computes Atan2 once per vertex.
+        for (int i = 1; i < n; i++)
+        {
+            float keyAngle = angles[i];
+            NVec3 keyPoint = poly[i];
+            int j = i - 1;
+            while (j >= 0 && angles[j] > keyAngle)
+            {
+                angles[j + 1] = angles[j];
+                poly[j + 1] = poly[j];
+                j--;
+            }
+            angles[j + 1] = keyAngle;
+            poly[j + 1] = keyPoint;
+        }
     }
 
     private static void EmitVertex(NVec3 p, in SplatContext ctx, List<Vector3> verts, List<Vector2> uvs, List<float> falloffs)
@@ -1016,11 +1105,12 @@ public sealed partial class DecalSplats : Node3D
 
     private static NVec3 RandomUnitVector()
     {
+        Random rng = Random.Shared;
         for (int tries = 0; tries < 16; tries++)
         {
-            float x = (float)GD.RandRange(-1.0, 1.0);
-            float y = (float)GD.RandRange(-1.0, 1.0);
-            float z = (float)GD.RandRange(-1.0, 1.0);
+            float x = rng.NextSingle() * 2f - 1f;
+            float y = rng.NextSingle() * 2f - 1f;
+            float z = rng.NextSingle() * 2f - 1f;
             float l2 = x * x + y * y + z * z;
             if (l2 > 0.0001f && l2 <= 1f)
                 return new NVec3(x, y, z) / MathF.Sqrt(l2);

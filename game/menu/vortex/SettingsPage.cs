@@ -32,6 +32,14 @@ public sealed partial class SettingsPage : VxPage
     private Label? _value;
     private string _seen = "", _pending = "";
     private double _since;
+    private int _tickCvarVer = int.MinValue;
+    private int _tickBindTableVer = int.MinValue;
+    private int _tickBindVer = int.MinValue;
+    private int _tickLangVer = int.MinValue;
+    private DisplayServer.WindowMode _tickWinMode = (DisplayServer.WindowMode)(-1);
+    private Vector2I _tickWinSize = new(-1, -1);
+    private int? _tickWantedMode;
+    private Vector2I? _tickWantedSize;
 
     public SettingsPage(int at) => _at = at;
     public override string Shot => "settings";
@@ -217,6 +225,24 @@ public sealed partial class SettingsPage : VxPage
         Confirming(delta);
         if ((_since += delta) < 0.25) return;
         _since = 0;
+        int cv = MenuState.Cvars.ChangeVersion;
+        int btv = VortexArena.Engine.Console.BindTable.Version;
+        int bv = VortexArena.Engine.Console.BindHints.Version;
+        int lv = Localization.Version;
+        DisplayServer.WindowMode wm = DisplayServer.WindowGetMode();
+        Vector2I ws = DisplayServer.WindowGetSize();
+        if (cv != 0 && cv == _tickCvarVer && btv == _tickBindTableVer && bv == _tickBindVer && lv == _tickLangVer
+            && wm == _tickWinMode && ws == _tickWinSize && s_mode == _tickWantedMode && s_size == _tickWantedSize
+            && _pending.Length == 0)
+            return;
+        _tickCvarVer = cv;
+        _tickBindTableVer = btv;
+        _tickBindVer = bv;
+        _tickLangVer = lv;
+        _tickWinMode = wm;
+        _tickWinSize = ws;
+        _tickWantedMode = s_mode;
+        _tickWantedSize = s_size;
         string now = State();
         if (now != _seen) { _seen = now; foreach (VxSettingRow r in _rows) r.Refresh(); }
         ShowPending();

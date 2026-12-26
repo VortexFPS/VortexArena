@@ -37,11 +37,19 @@ public static partial class VmapMapBuilder
             int SampledBakeGen);
 
         private readonly CancellationTokenSource _cts = new();
-        private readonly Task<WorkerOutput?> _workerTask;
+        private Task<WorkerOutput?>? _workerTask;
+        private VmapSurfaceSnapshot.IncrementalFullCapture? _capture;
         private readonly AssetSystem _assets;
         private readonly LightingPath _lightingPath;
         private readonly int _blendPageSize;
         private readonly bool _bakeExpected;
+        private readonly bool _phongShading;
+        private readonly float _sampleSpacing;
+        private readonly bool _buildShadowTrace;
+        private readonly bool _resampleCached;
+        private readonly bool _repainted;
+        private readonly SortedDictionary<int, VmapEntity> _openings;
+        private readonly VmapSurfaceOptions _worldOptions;
 
         private WorkerOutput? _output;
         private bool _workerCollected;
@@ -53,8 +61,9 @@ public static partial class VmapMapBuilder
         private List<((int X, int Y, int Z) Key, CellPart Part)>? _stagedLiveCells;
         private Dictionary<(int X, int Y, int Z), (Node3D Node, CellPart[] Parts)>? _stagedCellNodes;
         private Dictionary<(int X, int Y, int Z), (int TriCount, ulong HashSum)>? _stagedPortalCellHashes;
-        private HashSet<(int X, int Y, int Z)>? _stagedLiquidCells;
-        private bool _stagedLiquidOverflow;
+        private Dictionary<(int X, int Y, int Z), (int TriCount, ulong HashSum)>? _stagedLiquidSurfaceHashes;
+        private (int Count, ulong HashSum) _stagedLiquidBrushHash;
+        private (int Count, ulong HashSum) _stagedOpeningPortalHash;
         private EditorWorldMegaBatch.Plan? _stagedMegaPlan;
         private bool _deferMegaFoldToStepUpload;
         private int _uploadIndex;
@@ -75,13 +84,18 @@ public static partial class VmapMapBuilder
             int viewKey,
             int modeKey,
             int geometryVersion,
-            int blendVersion)
+            int blendVersion,
+            Func<int>? geometryRevisionProvider = null)
         {
             Document = doc;
             _assets = assets;
             LitRequested = lit;
             ActiveAtlas = activeAtlas is { IsEmpty: false, HasLightmapPages: true } ? activeAtlas : null;
             _bakeExpected = bakeExpected;
+            _phongShading = phongShading;
+            _sampleSpacing = sampleSpacing;
+            _buildShadowTrace = buildShadowTrace;
+            _resampleCached = resampleCached;
             ViewKey = viewKey;
             ModeKey = modeKey;
             GeometryVersion = geometryVersion;
@@ -89,23 +103,71 @@ public static partial class VmapMapBuilder
             _lightingPath = MapLighting.Read(doc).Path;
             _blendPageSize = options.BlendAtlasPageSize > 0 ? options.BlendAtlasPageSize : VmapBlendAtlas.DefaultPageSize;
 
-            bool repainted = DecorRuntimePolicy.ShouldRenderDecoration(doc);
-            VmapSurfaceSnapshot surfaceSnapshot = VmapSurfaceSnapshot.Capture(doc, options);
+            _repainted = DecorRuntimePolicy.ShouldRenderDecoration(doc);
 
             var workerOptions = new VmapSurfaceOptions
             {
                 IncludeSky = options.IncludeSky,
                 PatchSubdivisions = options.PatchSubdivisions,
-                IncludeToolBrushes = true, // already filtered during VmapSurfaceSnapshot.Capture
+                IncludeToolBrushes = true, // already filtered during VmapSurfaceSnapshot capture
                 CullOccludedFaces = options.CullOccludedFaces,
                 BlendAtlasPageSize = _blendPageSize,
                 LightmapAtlas = ActiveAtlas,
             };
             // The snapshot holds the openings too: they are drawn apart, and still cast shadows.
-            var openings = new SortedDictionary<int, VmapEntity>();
+            _openings = new SortedDictionary<int, VmapEntity>();
             foreach ((int submodel, VmapEntity owner) in Openings(doc, options))
-                openings[submodel] = owner.Clone();
-            VmapSurfaceOptions worldOptions = WithoutOpenings(doc, workerOptions, openings);
+                _openings[submodel] = owner.Clone();
+            _stagedOpeningPortalHash = ComputeOpeningPortalHash(doc, _openings);
+            _worldOptions = WithoutOpenings(doc, workerOptions, _openings);
+
+            if (doc.Brushes.Count >= VmapDocumentSnapshot.IncrementalCaptureThreshold)
+            {
+                _capture = new VmapSurfaceSnapshot.IncrementalFullCapture(
+                    doc,
+                    options,
+                    () => HashCode.Combine(
+                        geometryRevisionProvider?.Invoke() ?? geometryVersion,
+                        doc.Brushes.Count, doc.Patches.Count, doc.Meshes.Count, doc.BlendMaps.Count,
+                        doc.Decor.DecorVersion, doc.Blocks.BlockVersion));
+                if (_capture.Step(8192, maxMillis: 1.5))
+                {
+                    VmapSurfaceSnapshot snap = _capture.Result!;
+                    _capture = null;
+                    StartWorker(snap);
+                }
+            }
+            else
+            {
+                VmapSurfaceSnapshot surfaceSnapshot = VmapSurfaceSnapshot.Capture(doc, options);
+                StartWorker(surfaceSnapshot);
+            }
+        }
+
+        /// <summary>Advance time-sliced full-document snapshot capture on the main thread for huge maps.</summary>
+        public void StepCapture(int brushBudget = 8192, double maxMillis = 1.5)
+        {
+            if (_canceled || _capture is null)
+                return;
+            if (_capture.Step(brushBudget, maxMillis))
+            {
+                VmapSurfaceSnapshot snap = _capture.Result!;
+                _capture = null;
+                StartWorker(snap);
+            }
+        }
+
+        private void StartWorker(VmapSurfaceSnapshot surfaceSnapshot)
+        {
+            AssetSystem assets = _assets;
+            bool bakeExpected = _bakeExpected;
+            bool phongShading = _phongShading;
+            float sampleSpacing = _sampleSpacing;
+            bool buildShadowTrace = _buildShadowTrace;
+            bool resampleCached = _resampleCached;
+            bool repainted = _repainted;
+            SortedDictionary<int, VmapEntity> openings = _openings;
+            VmapSurfaceOptions worldOptions = _worldOptions;
 
             CancellationToken token = _cts.Token;
             _workerTask = Task.Run<WorkerOutput?>(() =>
@@ -246,7 +308,7 @@ public static partial class VmapMapBuilder
         public int ModeKey { get; }
         public int GeometryVersion { get; }
         public int BlendVersion { get; }
-        public bool IsWorkerCompleted => _workerTask.IsCompleted;
+        public bool IsWorkerCompleted => _workerTask is { IsCompleted: true };
         public bool IsPrepared => _prepared;
         public bool IsCanceled => _canceled;
 
@@ -254,6 +316,7 @@ public static partial class VmapMapBuilder
         public void Cancel()
         {
             _canceled = true;
+            _capture = null;
             try { _cts.Cancel(); }
             catch (ObjectDisposedException) { }
 
@@ -266,8 +329,9 @@ public static partial class VmapMapBuilder
             _stagedLiveCells = null;
             _stagedCellNodes = null;
             _stagedPortalCellHashes = null;
-            _stagedLiquidCells = null;
-            _stagedLiquidOverflow = false;
+            _stagedLiquidSurfaceHashes = null;
+            _stagedLiquidBrushHash = default;
+            _stagedOpeningPortalHash = default;
             _stagedMegaPlan = null;
             _shadowTrace = null;
             _output = null;
@@ -281,7 +345,7 @@ public static partial class VmapMapBuilder
                 fallbackToSync = _workerFailed;
                 return _output is not null && !_canceled;
             }
-            if (!_workerTask.IsCompleted || _canceled)
+            if (_workerTask is null || !_workerTask.IsCompleted || _canceled)
                 return false;
 
             _workerCollected = true;
@@ -421,8 +485,8 @@ public static partial class VmapMapBuilder
             _stagedLiveCells = new List<((int X, int Y, int Z) Key, CellPart Part)>(output.OrderedCells.Length);
             _stagedCellNodes = new Dictionary<(int X, int Y, int Z), (Node3D Node, CellPart[] Parts)>(output.OrderedCells.Length);
             _stagedPortalCellHashes = new Dictionary<(int X, int Y, int Z), (int TriCount, ulong HashSum)>();
-            _stagedLiquidCells = new HashSet<(int X, int Y, int Z)>();
-            _stagedLiquidOverflow = false;
+            _stagedLiquidSurfaceHashes = new Dictionary<(int X, int Y, int Z), (int TriCount, ulong HashSum)>();
+            _stagedLiquidBrushHash = ComputeLiquidBrushHash(Document);
             _uploadIndex = 0;
             _prepared = true;
             return true;
@@ -436,7 +500,7 @@ public static partial class VmapMapBuilder
         {
             if (!_prepared || _canceled || _output is null || _stagedRoot is null || _stagedPortalRoot is null
                 || _stagedLiveCells is null || _stagedCellNodes is null || _stagedPortalCellHashes is null
-                || _stagedLiquidCells is null)
+                || _stagedLiquidSurfaceHashes is null)
                 return false;
 
             ApplyStaticBuildFlags();
@@ -464,7 +528,8 @@ public static partial class VmapMapBuilder
 
                 foreach ((VmapSurface surface, bool isDecor, int submodel, VmapEntity? owner) in _output.PortalSurfaces)
                 {
-                    RecordPortalCells(surface, _stagedPortalCellHashes);
+                    if (submodel == 0 && owner is null)
+                        RecordPortalCells(surface, _stagedPortalCellHashes);
                     AppendPortalNodes(_stagedPortalRoot, surface, _assets, isDecor, submodel, owner);
                 }
                 if (_stagedPortalRoot.GetChildCount() > 0)
@@ -475,13 +540,10 @@ public static partial class VmapMapBuilder
                 for (int i = 0; i < _output.Surfaces.Count; i++)
                 {
                     if (VmapLiquids.KindOf(_assets, _output.Surfaces[i].Material) != LiquidKind.None)
-                        RecordLiquidCells(_output.Surfaces[i], _stagedLiquidCells, ref _stagedLiquidOverflow);
+                        RecordPortalCells(_output.Surfaces[i], _stagedLiquidSurfaceHashes);
                 }
-                if (VmapLiquids.Volumes(Document, _assets, _output.Surfaces, out List<LiquidPool> liquidPools) is { } liquids)
-                {
-                    RecordLiquidPools(liquidPools, _stagedLiquidCells, ref _stagedLiquidOverflow);
+                if (VmapLiquids.Volumes(Document, _assets, _output.Surfaces, out _) is { } liquids)
                     _stagedRoot.AddChild(liquids);
-                }
                 _output = null;
                 return true;
             }
@@ -500,7 +562,7 @@ public static partial class VmapMapBuilder
         public Node3D CommitStagedWorld()
         {
             if (_stagedRoot is null || _stagedLiveCells is null || _stagedCellNodes is null
-                || _stagedPortalCellHashes is null || _stagedLiquidCells is null)
+                || _stagedPortalCellHashes is null || _stagedLiquidSurfaceHashes is null)
                 throw new InvalidOperationException("BackgroundWorldBuild is not ready to commit.");
 
             LiveCells.Clear();
@@ -512,11 +574,11 @@ public static partial class VmapMapBuilder
             _livePortalCellHashes.Clear();
             foreach (var kv in _stagedPortalCellHashes)
                 _livePortalCellHashes[kv.Key] = kv.Value;
-            _liveLiquidCells.Clear();
-            _liveLiquidOverflow = _stagedLiquidOverflow;
-            if (!_liveLiquidOverflow)
-                foreach (var cell in _stagedLiquidCells)
-                    _liveLiquidCells.Add(cell);
+            _liveLiquidSurfaceHashes.Clear();
+            foreach (var kv in _stagedLiquidSurfaceHashes)
+                _liveLiquidSurfaceHashes[kv.Key] = kv.Value;
+            _liveLiquidBrushHash = _stagedLiquidBrushHash;
+            _liveOpeningPortalHash = _stagedOpeningPortalHash;
             _liveMegaPlan = _stagedMegaPlan;
             _liveWorldRoot = _stagedRoot;
             CancelRecolor();
@@ -535,8 +597,9 @@ public static partial class VmapMapBuilder
             _stagedLiveCells = null;
             _stagedCellNodes = null;
             _stagedPortalCellHashes = null;
-            _stagedLiquidCells = null;
-            _stagedLiquidOverflow = false;
+            _stagedLiquidSurfaceHashes = null;
+            _stagedLiquidBrushHash = default;
+            _stagedOpeningPortalHash = default;
             _stagedMegaPlan = null;
             return root;
         }
@@ -564,7 +627,8 @@ public static partial class VmapMapBuilder
         int geometryVersion,
         int blendVersion,
         bool buildShadowTrace = false,
-        bool resampleCached = false)
+        bool resampleCached = false,
+        Func<int>? geometryRevisionProvider = null)
     {
         ArgumentNullException.ThrowIfNull(doc);
         ArgumentNullException.ThrowIfNull(assets);
@@ -572,7 +636,7 @@ public static partial class VmapMapBuilder
         return new BackgroundWorldBuild(
             doc, assets, options, lit, activeAtlas, bakeExpected, phongShading, sampleSpacing,
             buildShadowTrace, resampleCached,
-            viewKey, modeKey, geometryVersion, blendVersion);
+            viewKey, modeKey, geometryVersion, blendVersion, geometryRevisionProvider);
     }
 
     /// <summary>
@@ -588,7 +652,8 @@ public static partial class VmapMapBuilder
             ((int X, int Y, int Z) Key, Dictionary<string, CellSurface> ByStack)[] OrderedCells,
             bool ColorsPrecomputed,
             bool MegaFolded,
-            int SampledBakeGen);
+            int SampledBakeGen,
+            string? FallbackDetail = null);
 
         private readonly CancellationTokenSource _cts = new();
         private Task<DirtyWorkerOutput?>? _workerTask;
@@ -601,6 +666,9 @@ public static partial class VmapMapBuilder
         private readonly float _sampleSpacing;
         private readonly bool _repainted;
         private readonly Dictionary<(int X, int Y, int Z), (int TriCount, ulong HashSum)> _oldPortalHashes;
+        private readonly Dictionary<(int X, int Y, int Z), (int TriCount, ulong HashSum)> _oldLiquidHashes;
+        private readonly SortedDictionary<int, VmapEntity> _openings;
+        private readonly List<(int Submodel, VmapSurfaceSnapshot Snapshot)>? _openingSnapshots;
         private readonly VmapSurfaceOptions _workerOptions;
         private readonly EditorWorldMegaBatch.Plan? _workerMegaPlan;
         private DirtyWorkerOutput? _output;
@@ -624,7 +692,8 @@ public static partial class VmapMapBuilder
             int viewKey,
             int modeKey,
             int geometryVersion,
-            int blendVersion)
+            int blendVersion,
+            Func<int>? geometryRevisionProvider = null)
         {
             Document = doc;
             _assets = assets;
@@ -640,9 +709,14 @@ public static partial class VmapMapBuilder
             _blendPageSize = options.BlendAtlasPageSize > 0 ? options.BlendAtlasPageSize : VmapBlendAtlas.DefaultPageSize;
             _repainted = DecorRuntimePolicy.ShouldRenderDecoration(doc);
             _oldPortalHashes = new Dictionary<(int X, int Y, int Z), (int TriCount, ulong HashSum)>(_dirtyCells.Count);
+            _oldLiquidHashes = new Dictionary<(int X, int Y, int Z), (int TriCount, ulong HashSum)>(_dirtyCells.Count);
             foreach (var c in _dirtyCells)
+            {
                 if (_livePortalCellHashes.TryGetValue(c, out var hv))
                     _oldPortalHashes[c] = hv;
+                if (_liveLiquidSurfaceHashes.TryGetValue(c, out var lv))
+                    _oldLiquidHashes[c] = lv;
+            }
 
             _workerOptions = new VmapSurfaceOptions
             {
@@ -654,34 +728,97 @@ public static partial class VmapMapBuilder
             };
             _workerMegaPlan = lit && bakeExpected && _liveMegaPlan is { AtlasMode: false } mp ? mp : null;
 
-            // If any dirty cell previously contained liquid geometry or a LiquidPool volume (e.g. deleting the
-            // last pool), or now overlaps any liquid-contents brush (including hidden/tool brushes scanned by
-            // LiquidPool.Find), fall back immediately to a full world rebuild so VmapLiquids volumes stay in sync.
-            bool touchesLiquid = _liveLiquidOverflow;
-            if (!touchesLiquid && _liveLiquidCells.Count > 0)
+            // Only fall back to a full rebuild when a liquid-contents brush or warpzone/camera opening actually
+            // changed anywhere in the document; world-brush portal and liquid diffs in dirtyCells are verified
+            // per-cell below on the worker thread.
+            SortedDictionary<int, VmapEntity> openings = Openings(doc, options);
+            _openings = new SortedDictionary<int, VmapEntity>();
+            foreach ((int submodel, VmapEntity owner) in openings)
+                _openings[submodel] = owner.Clone();
+            bool liqBrushChanged = ComputeLiquidBrushHash(doc) != _liveLiquidBrushHash;
+            bool openingChanged = ComputeOpeningPortalHash(doc, openings) != _liveOpeningPortalHash;
+            if (liqBrushChanged || openingChanged)
             {
-                foreach ((int X, int Y, int Z) cell in _dirtyCells)
-                {
-                    if (_liveLiquidCells.Contains(cell))
-                    {
-                        touchesLiquid = true;
-                        break;
-                    }
-                }
-            }
-            if (!touchesLiquid && HasLiquidBrushInCells(doc, _dirtyCells))
-                touchesLiquid = true;
-            if (touchesLiquid)
-            {
+                string detail = liqBrushChanged ? "liquid-brush-changed" : "opening-portal-changed";
                 _workerTask = Task.FromResult<DirtyWorkerOutput?>(new DirtyWorkerOutput(
-                    true, Array.Empty<((int, int, int), Dictionary<string, CellSurface>)>(), false, false, 0));
+                    true, Array.Empty<((int, int, int), Dictionary<string, CellSurface>)>(), false, false, 0, detail));
                 return;
             }
+            if (_openings.Count > 0 && _dirtyCells.Count > 0)
+            {
+                // Only extract & snapshot opening submodels whose geometry can overlap _dirtyCells so edits
+                // elsewhere on a portal map avoid cloning opening documents & blend maps on every edit.
+                int minCx = int.MaxValue, minCy = int.MaxValue, minCz = int.MaxValue;
+                int maxCx = int.MinValue, maxCy = int.MinValue, maxCz = int.MinValue;
+                foreach ((int cx, int cy, int cz) in _dirtyCells)
+                {
+                    if (cx < minCx) minCx = cx;
+                    if (cy < minCy) minCy = cy;
+                    if (cz < minCz) minCz = cz;
+                    if (cx > maxCx) maxCx = cx;
+                    if (cy > maxCy) maxCy = cy;
+                    if (cz > maxCz) maxCz = cz;
+                }
+                var uMin = new System.Numerics.Vector3(minCx * CellSize - 1f, minCy * CellSize - 1f, minCz * CellSize - 1f);
+                var uMax = new System.Numerics.Vector3((maxCx + 1) * CellSize + 1f, (maxCy + 1) * CellSize + 1f, (maxCz + 1) * CellSize + 1f);
+                var uCenter = (uMin + uMax) * 0.5f;
+                var uExtent = (uMax - uMin) * 0.5f;
+
+                HashSet<int>? relevantOpenings = null;
+                for (int bi = 0; bi < doc.Brushes.Count; bi++)
+                {
+                    VmapBrush b = doc.Brushes[bi];
+                    if (b.SubmodelIndex <= 0 || !_openings.ContainsKey(b.SubmodelIndex))
+                        continue;
+                    if (relevantOpenings is not null && relevantOpenings.Contains(b.SubmodelIndex))
+                        continue;
+                    if (!VmapIncrementalTracker.BoxIsOutsideBrush(b, uCenter, uExtent, tolerance: 0.5f))
+                        (relevantOpenings ??= new HashSet<int>()).Add(b.SubmodelIndex);
+                }
+                for (int mi = 0; mi < doc.Meshes.Count; mi++)
+                {
+                    int sm = doc.Meshes[mi].SubmodelIndex;
+                    if (sm > 0 && _openings.ContainsKey(sm))
+                        (relevantOpenings ??= new HashSet<int>()).Add(sm);
+                }
+                if (doc.Patches.Count > 0)
+                {
+                    foreach (VmapEntity e in _openings.Values)
+                    {
+                        if (e.PatchIds.Count > 0
+                            && e.Fields.TryGetValue("model", out string? m)
+                            && Engine.Collision.BspWarpzoneViews.TryInlineModel(m, out int sm))
+                            (relevantOpenings ??= new HashSet<int>()).Add(sm);
+                    }
+                }
+
+                if (relevantOpenings is { Count: > 0 })
+                {
+                    // Snapshot each overlapping opening submodel on the main thread with the exact visibility
+                    // filters used by full capture so the background worker never reads live document objects.
+                    VmapSurfaceOptions openCaptureOpts = options with
+                    {
+                        HiddenSubmodels = null,
+                        HiddenPatches = null,
+                        CullOccludedFaces = false,
+                        BlendAtlasPageSize = _blendPageSize,
+                    };
+                    _openingSnapshots = new List<(int Submodel, VmapSurfaceSnapshot Snapshot)>(relevantOpenings.Count);
+                    foreach ((int submodel, VmapDocument part) in VmapSubmodels.Extract(doc, relevantOpenings))
+                        _openingSnapshots.Add((submodel, VmapSurfaceSnapshot.Capture(part, openCaptureOpts)));
+                }
+            }
+            VmapSurfaceOptions captureOptions = WithoutOpenings(doc, options, openings);
 
             if (doc.Brushes.Count >= VmapDocumentSnapshot.IncrementalCaptureThreshold)
             {
-                _capture = new VmapSurfaceSnapshot.IncrementalCellCapture(doc, options, _dirtyCells, CellSize);
-                if (_capture.Step(8192))
+                _capture = new VmapSurfaceSnapshot.IncrementalCellCapture(
+                    doc, captureOptions, _dirtyCells, CellSize,
+                    () => HashCode.Combine(
+                        geometryRevisionProvider?.Invoke() ?? geometryVersion,
+                        doc.Brushes.Count, doc.Patches.Count, doc.Meshes.Count, doc.BlendMaps.Count,
+                        doc.Decor.DecorVersion, doc.Blocks.BlockVersion));
+                if (_capture.Step(8192, maxMillis: 1.5))
                 {
                     VmapSurfaceSnapshot snap = _capture.Result!;
                     _capture = null;
@@ -690,17 +827,17 @@ public static partial class VmapMapBuilder
             }
             else
             {
-                VmapSurfaceSnapshot surfaceSnapshot = VmapSurfaceSnapshot.CaptureForCells(doc, options, _dirtyCells, CellSize);
+                VmapSurfaceSnapshot surfaceSnapshot = VmapSurfaceSnapshot.CaptureForCells(doc, captureOptions, _dirtyCells, CellSize);
                 StartWorker(surfaceSnapshot);
             }
         }
 
         /// <summary>Advance time-sliced dirty-cell brush capture on the main thread for huge maps.</summary>
-        public void StepCapture(int brushBudget = 8192)
+        public void StepCapture(int brushBudget = 8192, double maxMillis = 1.5)
         {
             if (_canceled || _capture is null)
                 return;
-            if (_capture.Step(brushBudget))
+            if (_capture.Step(brushBudget, maxMillis))
             {
                 VmapSurfaceSnapshot snap = _capture.Result!;
                 _capture = null;
@@ -714,6 +851,9 @@ public static partial class VmapMapBuilder
             AssetSystem assets = _assets;
             VmapSurfaceOptions workerOptions = _workerOptions;
             Dictionary<(int X, int Y, int Z), (int TriCount, ulong HashSum)> oldPortalHashes = _oldPortalHashes;
+            Dictionary<(int X, int Y, int Z), (int TriCount, ulong HashSum)> oldLiquidHashes = _oldLiquidHashes;
+            SortedDictionary<int, VmapEntity> openings = _openings;
+            List<(int Submodel, VmapSurfaceSnapshot Snapshot)>? openingSnapshots = _openingSnapshots;
             bool bakeExpected = _bakeExpected;
             bool phongShading = _phongShading;
             float sampleSpacing = _sampleSpacing;
@@ -730,16 +870,12 @@ public static partial class VmapMapBuilder
                     token.ThrowIfCancellationRequested();
                     VmapDocument snapshot = surfaceSnapshot.Hydrate(token);
                     token.ThrowIfCancellationRequested();
-                    for (int i = 0; i < snapshot.Brushes.Count; i++)
-                    {
-                        if (LiquidPool.KindOf(snapshot.Brushes[i].ContentFlags) != LiquidKind.None)
-                            return new DirtyWorkerOutput(true, Array.Empty<((int, int, int), Dictionary<string, CellSurface>)>(), false, false, 0);
-                    }
                     IReadOnlyList<VmapSurface> surfaces = VmapGeometryBuilder.BuildSurfacesForCells(
                         snapshot, workerOptions, dirtyCopy, CellSize, maxWorkers);
                     token.ThrowIfCancellationRequested();
 
                     Dictionary<(int X, int Y, int Z), (int TriCount, ulong HashSum)>? newPortalHashes = null;
+                    Dictionary<(int X, int Y, int Z), (int TriCount, ulong HashSum)>? newLiquidHashes = null;
                     bool[]? isPortalSurf = null;
                     for (int i = 0; i < surfaces.Count; i++)
                     {
@@ -752,7 +888,10 @@ public static partial class VmapMapBuilder
                             RecordPortalCells(surfaces[i], newPortalHashes);
                         }
                         if (VmapLiquids.KindOf(assets, mat) != LiquidKind.None)
-                            return new DirtyWorkerOutput(true, Array.Empty<((int, int, int), Dictionary<string, CellSurface>)>(), false, false, 0);
+                        {
+                            newLiquidHashes ??= new Dictionary<(int X, int Y, int Z), (int, ulong)>();
+                            RecordPortalCells(surfaces[i], newLiquidHashes);
+                        }
                     }
                     if (newPortalHashes is not null || oldPortalHashes.Count > 0)
                     {
@@ -763,7 +902,21 @@ public static partial class VmapMapBuilder
                             if (newPortalHashes is not null)
                                 newPortalHashes.TryGetValue(cell, out newVal);
                             if (oldVal != newVal)
-                                return new DirtyWorkerOutput(true, Array.Empty<((int, int, int), Dictionary<string, CellSurface>)>(), false, false, 0);
+                                return new DirtyWorkerOutput(true, Array.Empty<((int, int, int), Dictionary<string, CellSurface>)>(), false, false, 0,
+                                    $"world-portal-cell:{cell} old={oldVal.TriCount}/{oldVal.HashSum:X} new={newVal.TriCount}/{newVal.HashSum:X}");
+                        }
+                    }
+                    if (newLiquidHashes is not null || oldLiquidHashes.Count > 0)
+                    {
+                        foreach (var cell in dirtyCopy)
+                        {
+                            oldLiquidHashes.TryGetValue(cell, out var oldVal);
+                            (int TriCount, ulong HashSum) newVal = default;
+                            if (newLiquidHashes is not null)
+                                newLiquidHashes.TryGetValue(cell, out newVal);
+                            if (oldVal != newVal)
+                                return new DirtyWorkerOutput(true, Array.Empty<((int, int, int), Dictionary<string, CellSurface>)>(), false, false, 0,
+                                    $"liquid-surface-cell:{cell} old={oldVal.TriCount}/{oldVal.HashSum:X} new={newVal.TriCount}/{newVal.HashSum:X}");
                         }
                     }
 
@@ -780,6 +933,29 @@ public static partial class VmapMapBuilder
                             continue;
                         if (!repainted || !MapInterpreter.IsPaintedMark(surfaces[i].Material))
                             VmapGeometryBuilder.BucketSurfaceTriangles(cells, surfaces[i], CellSize, createCell, addTriangle);
+                    }
+                    if (openingSnapshots is { Count: > 0 })
+                    {
+                        VmapSurfaceOptions openOpts = workerOptions with
+                        {
+                            HiddenSubmodels = null,
+                            HiddenPatches = null,
+                            CullOccludedFaces = false,
+                        };
+                        foreach ((int submodel, VmapSurfaceSnapshot openSnap) in openingSnapshots)
+                        {
+                            token.ThrowIfCancellationRequested();
+                            VmapDocument part = openSnap.Hydrate(token);
+                            VmapEntity owner = openings[submodel];
+                            bool screen = owner.ClassName != "trigger_warpzone";
+                            foreach (VmapSurface surface in VmapGeometryBuilder.BuildSurfaces(part, openOpts))
+                            {
+                                bool isPortal = screen || IsWarpzoneDecorShader(assets, surface.Material)
+                                    || IsPortalCameraShader(assets, surface.Material);
+                                if (!isPortal)
+                                    VmapGeometryBuilder.BucketSurfaceTriangles(cells, surface, CellSize, createCell, addTriangle);
+                            }
+                        }
                     }
 
                     token.ThrowIfCancellationRequested();
@@ -876,6 +1052,26 @@ public static partial class VmapMapBuilder
                         megaFolded = true;
                     }
 
+                    // Pre-pack vertex/color/deluxe/tangent arrays and trim retained lists off the main thread
+                    // whenever main-thread StepCommit won't need to re-bake colors — eliminates the ~18 MB /
+                    // ~31 ms single-cell upload hitch on huge maps like catharsis.
+                    bool colorsReady = !bakeExpected || colorsPrecomputed;
+                    if (colorsReady && ordered.Length > 0)
+                    {
+                        float encodeRange = EditorLightBake.EncodeRange;
+                        bool litReq = LitRequested;
+                        for (int i = 0; i < ordered.Length; i++)
+                        {
+                            token.ThrowIfCancellationRequested();
+                            foreach (CellSurface cs in ordered[i].Item2.Values)
+                            {
+                                cs.PreparePackedBuffers(litReq, encodeRange);
+                                if (litReq)
+                                    cs.TrimForWorker();
+                            }
+                        }
+                    }
+
                     return new DirtyWorkerOutput(false, ordered, colorsPrecomputed, megaFolded, sampledBakeGen);
                 }
                 catch (OperationCanceledException)
@@ -953,7 +1149,7 @@ public static partial class VmapMapBuilder
                     if (!_canceled)
                     {
                         string reason = output is null ? "null-output"
-                            : output.FullRebuildRequired ? "portal-or-liquid-changed"
+                            : output.FullRebuildRequired ? (output.FallbackDetail ?? "portal-or-liquid-changed")
                             : !GodotObject.IsInstanceValid(worldRoot) ? "invalid-root"
                             : !ReferenceEquals(worldRoot, _liveWorldRoot) ? "root-changed"
                             : _activeLightmapAtlas is not null ? "atlas-active"
@@ -1106,7 +1302,8 @@ public static partial class VmapMapBuilder
         int viewKey,
         int modeKey,
         int geometryVersion,
-        int blendVersion)
+        int blendVersion,
+        Func<int>? geometryRevisionProvider = null)
     {
         ArgumentNullException.ThrowIfNull(doc);
         ArgumentNullException.ThrowIfNull(assets);
@@ -1114,6 +1311,6 @@ public static partial class VmapMapBuilder
         ArgumentNullException.ThrowIfNull(options);
         return new BackgroundDirtyCellBuild(
             doc, assets, dirtyCells, options, lit, bakeExpected, phongShading, sampleSpacing,
-            viewKey, modeKey, geometryVersion, blendVersion);
+            viewKey, modeKey, geometryVersion, blendVersion, geometryRevisionProvider);
     }
 }

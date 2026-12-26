@@ -93,6 +93,7 @@ public sealed partial class EditorSurfacePanel : EditorHudPanel
     private readonly List<string> _groupIds = new();
 
     private string _activeTab = TabSurface;
+    private bool _textureGridDirty;
     private VmapDocument? _doc;
     private EditorSurfaceSnapshot _snapshot = EditorSurfaceSnapshot.Empty;
     private int _lastGeomVersion = -1;
@@ -418,12 +419,23 @@ public sealed partial class EditorSurfacePanel : EditorHudPanel
         SelectTab(TabTextures);
     }
 
+    /// <summary>True when the embedded Texture Browser tab is currently selected.</summary>
+    public bool IsTexturesTabActive => _activeTab == TabTextures;
+
     /// <summary>Populate the embedded Texture Browser with the asset system's shader catalog.</summary>
     public void SetMaterials(IEnumerable<string> materialNames)
     {
         _browserModel.SetMaterials(materialNames);
         RebuildGroupDropdown();
-        RebuildTextureGrid();
+        if (_activeTab == TabTextures && Visible)
+        {
+            _textureGridDirty = false;
+            RebuildTextureGrid();
+        }
+        else
+        {
+            _textureGridDirty = true;
+        }
     }
 
     /// <summary>
@@ -560,7 +572,14 @@ public sealed partial class EditorSurfacePanel : EditorHudPanel
         _surfaceTab.Visible = _activeTab == TabSurface;
         _texturesTab.Visible = _activeTab == TabTextures;
         if (_activeTab == TabTextures)
+        {
+            if (_textureGridDirty)
+            {
+                _textureGridDirty = false;
+                RebuildTextureGrid();
+            }
             RefreshVisibleThumbnails();
+        }
     }
 
     private void ApplySurfaceSnapshot()

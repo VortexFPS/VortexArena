@@ -151,8 +151,28 @@ public struct MovementParameters
             ? full
             : _cvarNameCache.GetOrAdd((prefix, name), static k => k.Prefix + k.Name);
 
+    // Per-thread cache of FromCvars keyed on (ICvarService instance, ChangeVersion, prefix) so each player move
+    // pays 1 integer comparison instead of ~60 ConcurrentDictionary + CvarService lookups per player per tick.
+    // ThreadStatic isolates the listen-server sim worker from main-thread client prediction with zero locking.
+    private static class ThreadCvarCache
+    {
+        [System.ThreadStatic] internal static ICvarService? Store;
+        [System.ThreadStatic] internal static int Version;
+        [System.ThreadStatic] internal static string? Prefix;
+        [System.ThreadStatic] internal static MovementParameters Value;
+    }
+
     public static MovementParameters FromCvars(string prefix = "sv_")
     {
+        ICvarService? cv = Api.Services?.Cvars;
+        int ver = cv?.ChangeVersion ?? 0;
+        if (ver != 0 && ReferenceEquals(cv, ThreadCvarCache.Store)
+            && ver == ThreadCvarCache.Version
+            && string.Equals(prefix, ThreadCvarCache.Prefix, System.StringComparison.Ordinal))
+        {
+            return ThreadCvarCache.Value;
+        }
+
         MovementParameters p = Defaults;
 
         // Floats: read the cvar, keep the Xonotic default if the cvar is unset (GetFloat -> 0).
@@ -226,6 +246,13 @@ public struct MovementParameters
         // override the hull can set the fields after FromCvars().
         // (PlayerMins/PlayerMaxs already carry the Xonotic defaults via `Defaults`.)
 
+        if (ver != 0 && cv is not null)
+        {
+            ThreadCvarCache.Store = cv;
+            ThreadCvarCache.Version = ver;
+            ThreadCvarCache.Prefix = prefix;
+            ThreadCvarCache.Value = p;
+        }
         return p;
     }
 

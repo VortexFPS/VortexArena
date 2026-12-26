@@ -86,13 +86,13 @@ public sealed class VmapPickIndex
         public required Vector3 Maxs { get; init; }
     }
 
-    private readonly List<Entry> _entries = new();
-    private readonly List<PatchEntry> _patches = new();
-    private readonly List<EntityEntry> _entities = new();
+    private List<Entry> _entries = new();
+    private List<PatchEntry> _patches = new();
+    private List<EntityEntry> _entities = new();
     // Reuse unchanged brush windings & tessellated patches across edits on the same document in-place
     // (avoiding multi-megabyte Dictionary/List/array reallocations on every single edit of huge maps).
     private readonly Dictionary<VmapBrush, (ulong PlaneHash, Entry? Entry, uint Epoch)> _brushCache = new(ReferenceEqualityComparer.Instance);
-    private readonly Dictionary<int, int> _brushIdToEntryIndex = new();
+    private Dictionary<int, int> _brushIdToEntryIndex = new();
     private readonly List<VmapBrush> _visibleBrushesScratch = new();
     private readonly List<int> _toBuildScratch = new();
     private readonly List<int> _gridChangedScratch = new(32);
@@ -206,6 +206,47 @@ public sealed class VmapPickIndex
     /// must invoke <see cref="NotifyExternalMutation"/> (or <see cref="Invalidate"/>); middle removals, patch/entity
     /// edits, and visibility changes transparently fall back to a full scan.
     /// </summary>
+    // Incremental idle warmup state: populates PickIndex across 1.5 ms frames while Tool == None on huge maps
+    // (e.g. 75k-brush Catharsis) so the first edit/tool pick hits O(k) TryApplyBrushDelta instead of a 158 ms stall.
+    private VmapDocument? _warmDoc;
+    private int _warmVersion = -1;
+    private bool _warmIncludeTools;
+    private int _warmHiddenStamp = -1;
+    private int _warmVisStamp = -1;
+    private int _warmBrushCount = -1;
+    private int _warmPatchCount = -1;
+    private int _warmEntityCount = -1;
+    private int _warmPhase;
+    private int _warmCursor;
+    private uint _warmSessionGeomVersion;
+    private List<Entry> _warmEntries = new();
+    private readonly List<(VmapBrush Brush, ulong Hash, Entry? Entry)> _warmCacheRecords = new();
+    private List<PatchEntry> _warmPatches = new();
+    private Dictionary<VmapPatch, (ulong PatchHash, PatchEntry? Entry)>? _warmPatchCache;
+    private List<EntityEntry> _warmEntities = new();
+    private float[]? _warmBrushBounds;
+    private Dictionary<int, int>? _warmBrushIdToEntryIndex;
+    private bool _warmUniqueIds = true;
+
+    private void ResetWarmup()
+    {
+        _warmDoc = null;
+        _warmVersion = -1;
+        _warmBrushCount = -1;
+        _warmPatchCount = -1;
+        _warmEntityCount = -1;
+        _warmPhase = 0;
+        _warmCursor = 0;
+        _warmEntries.Clear();
+        _warmCacheRecords.Clear();
+        _warmPatches.Clear();
+        _warmPatchCache = null;
+        _warmEntities.Clear();
+        _warmBrushBounds = null;
+        _warmBrushIdToEntryIndex = null;
+        _warmUniqueIds = true;
+    }
+
     public void BindSession(VmapEditSession? session)
     {
         if (ReferenceEquals(_boundSession, session))
@@ -218,10 +259,12 @@ public sealed class VmapPickIndex
         _deltaReady = false;
         _deltaNeedsFull = true;
         _deltaBrushIds.Clear();
+        ResetWarmup();
     }
 
     private void OnSessionGeometryDelta(IReadOnlyCollection<int> touchedBrushIds, bool patchesOrEntitiesTouched, bool requiresFullRebuild)
     {
+        ResetWarmup();
         if (!_deltaReady || _deltaNeedsFull || patchesOrEntitiesTouched || requiresFullRebuild)
         {
             _deltaNeedsFull = true;
@@ -472,9 +515,357 @@ public sealed class VmapPickIndex
     /// Include q3map2 tool brushes (hint/skip/clip/trigger/caulk). Off by default: they are scaffolding rather
     /// than architecture, and they sit in front of the geometry you actually want to grab.
     /// </param>
+    /// <summary>
+    /// Incrementally pre-warm the brush entries across bounded frame slices (~1.5 ms/frame) while the editor
+    /// sits idle (e.g. <c>Tool == EditorTool.None</c> after opening a 75k-brush map). Returns <c>true</c> once
+    /// the index is live and up to date; <c>false</c> while more slices remain.
+    /// </summary>
+    public bool StepIncrementalWarmup(
+        VmapDocument doc,
+        int version,
+        bool includeToolBrushes = false,
+        int brushBudget = 2048,
+        double maxMillis = 1.5)
+    {
+        ArgumentNullException.ThrowIfNull(doc);
+        int visStamp = Visibility?.Version ?? 0;
+        if (!_externalDirty && Version == version && ReferenceEquals(_doc, doc) && _includedTools == includeToolBrushes
+            && _hiddenStamp == HiddenSubmodels.Count && _visStamp == visStamp)
+        {
+            ResetWarmup();
+            return true;
+        }
+
+        long startTicks = maxMillis > 0.0 ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
+        long budgetTicks = maxMillis > 0.0
+            ? (long)(maxMillis * System.Diagnostics.Stopwatch.Frequency / 1000.0)
+            : long.MaxValue;
+
+        // O(k) fast path for small brush edits (e.g. create/undo/redo/drag): patch the live pick index
+        // in place instead of throwing away and re-warming all 75,000 brushes across dozens of frames.
+        // Respect brushBudget and latch _deltaNeedsFull on failure so subsequent warmup slices for the
+        // same revision never repeat a failed delta scan.
+        int maxDeltaCount = Math.Min(16, Math.Max(1, brushBudget));
+        if (_deltaReady && !_deltaNeedsFull
+            && _boundSession is not null
+            && ReferenceEquals(_boundSession.Document, doc)
+            && ReferenceEquals(_doc, doc)
+            && _includedTools == includeToolBrushes
+            && _hiddenStamp == HiddenSubmodels.Count
+            && _visStamp == visStamp
+            && _boundSession.GeometryVersion != _syncedSessionGeomVersion
+            && doc.Patches.Count == _lastDocPatchCount
+            && doc.Entities.Count == _lastDocEntityCount
+            && _deltaBrushIds.Count > 0 && _deltaBrushIds.Count <= maxDeltaCount)
+        {
+            if (TryApplyBrushDelta(doc, version, includeToolBrushes))
+            {
+                ResetWarmup();
+                return true;
+            }
+            _deltaNeedsFull = true;
+        }
+
+        int brushCount = doc.Brushes.Count;
+        int patchCount = doc.Patches.Count;
+        int entityCount = doc.Entities.Count;
+        uint sessionGeomVer = _boundSession is not null && ReferenceEquals(_boundSession.Document, doc)
+            ? _boundSession.GeometryVersion
+            : 0u;
+        if (!ReferenceEquals(_warmDoc, doc)
+            || _warmVersion != version
+            || _warmIncludeTools != includeToolBrushes
+            || _warmHiddenStamp != HiddenSubmodels.Count
+            || _warmVisStamp != visStamp
+            || _warmBrushCount != brushCount
+            || _warmPatchCount != patchCount
+            || _warmEntityCount != entityCount
+            || _warmSessionGeomVersion != sessionGeomVer)
+        {
+            ResetWarmup();
+            _warmDoc = doc;
+            _warmVersion = version;
+            _warmIncludeTools = includeToolBrushes;
+            _warmHiddenStamp = HiddenSubmodels.Count;
+            _warmVisStamp = visStamp;
+            _warmBrushCount = brushCount;
+            _warmPatchCount = patchCount;
+            _warmEntityCount = entityCount;
+            _warmSessionGeomVersion = sessionGeomVer;
+            if (_warmEntries.Capacity < brushCount)
+                _warmEntries.Capacity = brushCount;
+            if (_warmCacheRecords.Capacity < brushCount)
+                _warmCacheRecords.Capacity = brushCount;
+        }
+
+        bool sameDoc = ReferenceEquals(_doc, doc);
+
+        // Phase 0: incrementally filter & compute brush bounds.
+        if (_warmPhase == 0)
+        {
+            int end = Math.Min(brushCount, _warmCursor + Math.Max(1, brushBudget));
+            int processed = 0;
+            int actualEnd = _warmCursor;
+            bool hasPrev = sameDoc && _brushCache.Count > 0;
+            for (int i = _warmCursor; i < end; i++)
+            {
+                actualEnd = i + 1;
+                processed++;
+                VmapBrush brush = doc.Brushes[i];
+                if (IsBrushVisibleForIndex(brush, includeToolBrushes))
+                {
+                    ulong hash = brush.ComputePlaneHash();
+                    Entry? entry = null;
+                    bool hit = false;
+                    if (hasPrev && _brushCache.TryGetValue(brush, out var prev) && prev.PlaneHash == hash)
+                    {
+                        entry = prev.Entry;
+                        hit = true;
+                    }
+                    if (!hit)
+                        entry = BuildBrushEntry(brush);
+                    _warmCacheRecords.Add((brush, hash, entry));
+                    if (entry is not null)
+                        _warmEntries.Add(entry);
+                }
+                if ((processed & 255) == 0 && processed >= 256
+                    && System.Diagnostics.Stopwatch.GetTimestamp() - startTicks >= budgetTicks)
+                    break;
+            }
+            _warmCursor = actualEnd;
+            if (_warmCursor < brushCount)
+                return false;
+            _warmPhase = 1;
+            _warmCursor = 0;
+            _warmPatchCache = new Dictionary<VmapPatch, (ulong, PatchEntry?)>(patchCount, ReferenceEqualityComparer.Instance);
+            if (budgetTicks < long.MaxValue && System.Diagnostics.Stopwatch.GetTimestamp() - startTicks >= budgetTicks)
+                return false;
+        }
+
+        // Phase 1: incrementally tessellate Bezier patches within the same frame budget.
+        if (_warmPhase == 1)
+        {
+            var nextPatchCache = _warmPatchCache!;
+            int processed = 0;
+            int actualEnd = _warmCursor;
+            for (int i = _warmCursor; i < patchCount; i++)
+            {
+                if (processed > 0 && budgetTicks < long.MaxValue
+                    && System.Diagnostics.Stopwatch.GetTimestamp() - startTicks >= budgetTicks)
+                    break;
+                actualEnd = i + 1;
+                processed++;
+                VmapPatch patch = doc.Patches[i];
+                if (!patch.IsValid)
+                    continue;
+                if (Visibility is { } patchVis && !patchVis.IsPatchVisible(patch))
+                    continue;
+
+                ulong pHash = ComputePatchHash(patch);
+                if (_patchCache.TryGetValue(patch, out var cachedPatch) && cachedPatch.PatchHash == pHash)
+                {
+                    nextPatchCache[patch] = cachedPatch;
+                    if (cachedPatch.Entry is not null)
+                        _warmPatches.Add(cachedPatch.Entry);
+                    continue;
+                }
+
+                PatchEntry? builtPatch = BuildPatchEntry(patch);
+                nextPatchCache[patch] = (pHash, builtPatch);
+                if (builtPatch is not null)
+                    _warmPatches.Add(builtPatch);
+            }
+            _warmCursor = actualEnd;
+            if (_warmCursor < patchCount)
+                return false;
+            _warmPhase = 2;
+            _warmCursor = 0;
+            if (budgetTicks < long.MaxValue && System.Diagnostics.Stopwatch.GetTimestamp() - startTicks >= budgetTicks)
+                return false;
+        }
+
+        // Phase 2: incrementally collect point-entity boxes.
+        if (_warmPhase == 2)
+        {
+            int processed = 0;
+            int actualEnd = _warmCursor;
+            for (int i = _warmCursor; i < entityCount; i++)
+            {
+                actualEnd = i + 1;
+                processed++;
+                VmapEntity ent = doc.Entities[i];
+                if (ent.IsBrushEntity)
+                    continue;
+                if (string.Equals(ent.ClassName, "worldspawn", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (Visibility is { } entVis && !entVis.IsEntityVisible(ent))
+                    continue;
+                EntityClassDef def = Defs?.GetOrPlaceholder(ent.ClassName)
+                    ?? new EntityClassDef { Name = ent.ClassName };
+                Vector3 origin = ent.Origin();
+                _warmEntities.Add(new EntityEntry
+                {
+                    Entity = ent,
+                    Mins = origin + def.DrawMins,
+                    Maxs = origin + def.DrawMaxs,
+                });
+                if ((processed & 255) == 0 && processed >= 256
+                    && System.Diagnostics.Stopwatch.GetTimestamp() - startTicks >= budgetTicks)
+                    break;
+            }
+            _warmCursor = actualEnd;
+            if (_warmCursor < entityCount)
+                return false;
+            _warmPhase = 3;
+            _warmCursor = 0;
+            // Give the final dictionary/bounds commit its own fresh frame slice so we never stack work on the same frame.
+            if (budgetTicks < long.MaxValue && System.Diagnostics.Stopwatch.GetTimestamp() - startTicks >= budgetTicks)
+                return false;
+        }
+
+        // Phase 3: incrementally populate _brushCache and _brushIdToEntryIndex before committing.
+        if (_warmPhase == 3)
+        {
+            if (_warmCursor == 0)
+            {
+                _brushCache.Clear();
+                _brushCache.EnsureCapacity(_warmCacheRecords.Count);
+                uint epoch = ++_brushCacheEpoch;
+                if (epoch == 0)
+                    _brushCacheEpoch = 1;
+            }
+            uint curEpoch = _brushCacheEpoch;
+            int recCount = _warmCacheRecords.Count;
+            int end = Math.Min(recCount, _warmCursor + Math.Max(1, brushBudget * 2));
+            int processed = 0;
+            int actualEnd = _warmCursor;
+            for (int i = _warmCursor; i < end; i++)
+            {
+                actualEnd = i + 1;
+                processed++;
+                (VmapBrush b, ulong h, Entry? e) = _warmCacheRecords[i];
+                _brushCache[b] = (h, e, curEpoch);
+                if ((processed & 511) == 0 && processed >= 512
+                    && System.Diagnostics.Stopwatch.GetTimestamp() - startTicks >= budgetTicks)
+                    break;
+            }
+            _warmCursor = actualEnd;
+            if (_warmCursor < recCount)
+                return false;
+            _warmPhase = 4;
+            _warmCursor = 0;
+            if (budgetTicks < long.MaxValue && System.Diagnostics.Stopwatch.GetTimestamp() - startTicks >= budgetTicks)
+                return false;
+        }
+
+        // Phase 4: incrementally flatten brush bounds into _warmBrushBounds within the frame budget.
+        if (_warmPhase == 4)
+        {
+            int entryCount = _warmEntries.Count;
+            if (_warmBrushBounds is null)
+                _warmBrushBounds = new float[entryCount * 6 + 256 * 6];
+            float[] flat = _warmBrushBounds;
+            int processed = 0;
+            int actualEnd = _warmCursor;
+            for (int i = _warmCursor; i < entryCount; i++)
+            {
+                actualEnd = i + 1;
+                processed++;
+                Entry e = _warmEntries[i];
+                int b = i * 6;
+                flat[b] = e.Mins.X;
+                flat[b + 1] = e.Mins.Y;
+                flat[b + 2] = e.Mins.Z;
+                flat[b + 3] = e.Maxs.X;
+                flat[b + 4] = e.Maxs.Y;
+                flat[b + 5] = e.Maxs.Z;
+                if ((processed & 511) == 0 && processed >= 512
+                    && System.Diagnostics.Stopwatch.GetTimestamp() - startTicks >= budgetTicks)
+                    break;
+            }
+            _warmCursor = actualEnd;
+            if (_warmCursor < entryCount)
+                return false;
+            _warmPhase = 5;
+            _warmCursor = 0;
+            _warmBrushIdToEntryIndex = new Dictionary<int, int>(entryCount);
+            _warmUniqueIds = true;
+            if (budgetTicks < long.MaxValue && System.Diagnostics.Stopwatch.GetTimestamp() - startTicks >= budgetTicks)
+                return false;
+        }
+
+        // Phase 5: incrementally populate the brush-ID lookup dictionary within the frame budget.
+        if (_warmPhase == 5)
+        {
+            int entryCount = _warmEntries.Count;
+            Dictionary<int, int> idMap = _warmBrushIdToEntryIndex ??= new Dictionary<int, int>(entryCount);
+            int processed = 0;
+            int actualEnd = _warmCursor;
+            for (int i = _warmCursor; i < entryCount; i++)
+            {
+                actualEnd = i + 1;
+                processed++;
+                if (!idMap.TryAdd(_warmEntries[i].Brush.Id, i))
+                    _warmUniqueIds = false;
+                if ((processed & 511) == 0 && processed >= 512
+                    && System.Diagnostics.Stopwatch.GetTimestamp() - startTicks >= budgetTicks)
+                    break;
+            }
+            _warmCursor = actualEnd;
+            if (_warmCursor < entryCount)
+                return false;
+            _warmPhase = 6;
+            _warmCursor = 0;
+            if (budgetTicks < long.MaxValue && System.Diagnostics.Stopwatch.GetTimestamp() - startTicks >= budgetTicks)
+                return false;
+        }
+
+        // Phase 6: O(1) swap of pre-built lists, flattened bounds, and ID dictionary.
+        _includedTools = includeToolBrushes;
+        _hiddenStamp = HiddenSubmodels.Count;
+        _visStamp = visStamp;
+        _doc = doc;
+        Version = version;
+
+        _entries = _warmEntries;
+        _warmEntries = new List<Entry>();
+        _patches = _warmPatches;
+        _warmPatches = new List<PatchEntry>();
+        _patchCache = _warmPatchCache ?? new Dictionary<VmapPatch, (ulong, PatchEntry?)>(0, ReferenceEqualityComparer.Instance);
+        _entities = _warmEntities;
+        _warmEntities = new List<EntityEntry>();
+        _brushBounds = _warmBrushBounds ?? Array.Empty<float>();
+        _brushIdToEntryIndex = _warmBrushIdToEntryIndex ?? new Dictionary<int, int>(0);
+        bool uniqueIds = _warmUniqueIds;
+        ResetWarmup();
+
+        _patchBounds = FlattenPatchBounds(_patchBounds, _patches);
+        _brushGrid.Reset();
+        _gridChangedScratch.Clear();
+        _patchGrid.Reset();
+        _lastDocBrushCount = doc.Brushes.Count;
+        _lastDocPatchCount = doc.Patches.Count;
+        _lastDocEntityCount = doc.Entities.Count;
+        CaptureDocBrushAnchors(doc);
+        _deltaBrushIds.Clear();
+        _deltaNeedsFull = false;
+        _externalDirty = false;
+        if (uniqueIds && _boundSession is not null && ReferenceEquals(_boundSession.Document, doc))
+        {
+            _syncedSessionGeomVersion = _boundSession.GeometryVersion;
+            _deltaReady = true;
+        }
+        else
+        {
+            _deltaReady = false;
+        }
+        return true;
+    }
+
     public void EnsureBuilt(VmapDocument doc, int version, bool includeToolBrushes = false)
     {
         ArgumentNullException.ThrowIfNull(doc);
+        ResetWarmup();
         // The submodel stamp is a COUNT, so swapping one hidden submodel for another of the same set size
         // would reuse a stale index. The visibility object carries a monotonic version instead, which is why
         // it is the one new axes key on.
@@ -630,6 +1021,38 @@ public sealed class VmapPickIndex
                 _brushCache.Remove(dead[i]);
         }
 
+        RebuildPatchesEntitiesAndFinalize(doc, canPatchGrid);
+    }
+
+    private static PatchEntry? BuildPatchEntry(VmapPatch patch)
+    {
+        var single = new VmapDocument();
+        single.Patches.Add(patch);
+        IReadOnlyList<VmapSurface> surfaces = VmapGeometryBuilder.BuildSurfaces(single, includeSky: true);
+
+        var tris = new List<Vector3>(256);
+        var pmins = new Vector3(float.MaxValue);
+        var pmaxs = new Vector3(float.MinValue);
+        foreach (VmapSurface surf in surfaces)
+        {
+            foreach (int idx in surf.Indices)
+            {
+                Vector3 v = surf.Positions[idx];
+                tris.Add(v);
+                pmins = Vector3.Min(pmins, v);
+                pmaxs = Vector3.Max(pmaxs, v);
+            }
+        }
+        return tris.Count < 3
+            ? null
+            : new PatchEntry { Patch = patch, Mins = pmins, Maxs = pmaxs, Triangles = tris.ToArray() };
+    }
+
+    private void RebuildPatchesEntitiesAndFinalize(VmapDocument doc, bool canPatchGrid)
+    {
+        _patches.Clear();
+        _entities.Clear();
+
         // Patches are tessellated once and cached per (patch reference, control-point hash) so brush edits
         // never re-tessellate unchanged Bezier patches serially on the main thread.
         var nextPatchCache = new Dictionary<VmapPatch, (ulong, PatchEntry?)>(doc.Patches.Count, ReferenceEqualityComparer.Instance);
@@ -649,26 +1072,7 @@ public sealed class VmapPickIndex
                 continue;
             }
 
-            var single = new VmapDocument();
-            single.Patches.Add(patch);
-            IReadOnlyList<VmapSurface> surfaces = VmapGeometryBuilder.BuildSurfaces(single, includeSky: true);
-
-            var tris = new List<Vector3>(256);
-            var pmins = new Vector3(float.MaxValue);
-            var pmaxs = new Vector3(float.MinValue);
-            foreach (VmapSurface surf in surfaces)
-            {
-                foreach (int idx in surf.Indices)
-                {
-                    Vector3 v = surf.Positions[idx];
-                    tris.Add(v);
-                    pmins = Vector3.Min(pmins, v);
-                    pmaxs = Vector3.Max(pmaxs, v);
-                }
-            }
-            PatchEntry? builtPatch = tris.Count < 3
-                ? null
-                : new PatchEntry { Patch = patch, Mins = pmins, Maxs = pmaxs, Triangles = tris.ToArray() };
+            PatchEntry? builtPatch = BuildPatchEntry(patch);
             nextPatchCache[patch] = (pHash, builtPatch);
             if (builtPatch is not null)
                 _patches.Add(builtPatch);
@@ -697,6 +1101,12 @@ public sealed class VmapPickIndex
                 Maxs = origin + def.DrawMaxs,
             });
         }
+
+        FinalizeBoundsAndDelta(doc, canPatchGrid);
+    }
+
+    private void FinalizeBoundsAndDelta(VmapDocument doc, bool canPatchGrid)
+    {
 
         if (canPatchGrid && _gridChangedScratch.Count <= 16
             && _entries.Count * 6 <= _brushBounds.Length
@@ -757,7 +1167,10 @@ public sealed class VmapPickIndex
     {
         int count = entries.Count;
         int need = count * 6;
-        float[] flat = reuse.Length >= need && reuse.Length <= Math.Max(need * 2, 1024) ? reuse : new float[need];
+        // Allocate 256 brushes of tail headroom so subsequent CreateBoxBrushOp appends do not reallocate the
+        // multi-megabyte flat bounds array on huge maps (e.g. 75k-brush Catharsis).
+        int alloc = need + 256 * 6;
+        float[] flat = reuse.Length >= need && reuse.Length <= Math.Max(alloc * 2, 2048) ? reuse : new float[alloc];
         for (int i = 0; i < count; i++)
         {
             Entry e = entries[i];
@@ -845,6 +1258,7 @@ public sealed class VmapPickIndex
         _deltaReady = false;
         _deltaNeedsFull = true;
         _deltaBrushIds.Clear();
+        ResetWarmup();
     }
 
     /// <summary>Force a rebuild on the next <see cref="EnsureBuilt"/> call.</summary>

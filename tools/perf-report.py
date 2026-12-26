@@ -263,11 +263,54 @@ def clusters(events: list[dict], gap_s: float = 2.0) -> list[dict]:
 # ---------------------------------------------------------------------------- report
 
 
-def analyze(arg: str | None, postload_secs: float = 20.0) -> dict:
+def parse_gpu_telemetry(path: Path | None) -> dict | None:
+    """Parse 1 Hz nvidia-smi CSV samples (clk_mhz, max_clk_mhz, pstate, util_pct)."""
+    if path is None or not path.exists():
+        return None
+    clks: list[float] = []
+    hw_max: list[float] = []
+    utils: list[float] = []
+    pstates: dict[str, int] = {}
+    for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        parts = [p.strip() for p in raw.split(",")]
+        if len(parts) < 4:
+            continue
+        try:
+            clk = float(parts[0])
+            mclk = float(parts[1])
+            util = float(parts[3])
+        except ValueError:
+            continue
+        if not (math.isfinite(clk) and math.isfinite(mclk) and math.isfinite(util)):
+            continue
+        clks.append(clk)
+        hw_max.append(mclk)
+        utils.append(util)
+        ps = parts[2]
+        if ps:
+            pstates[ps] = pstates.get(ps, 0) + 1
+    if not clks:
+        return None
+    sclks = sorted(clks)
+    return {
+        "samples": len(clks),
+        "avg_clk_mhz": sum(clks) / len(clks),
+        "p50_clk_mhz": percentile(sclks, 0.50),
+        "min_clk_mhz": sclks[0],
+        "max_clk_mhz": sclks[-1],
+        "hw_max_clk_mhz": max(hw_max),
+        "avg_util_pct": sum(utils) / len(utils),
+        "pstates": dict(sorted(pstates.items(), key=lambda kv: -kv[1])),
+    }
+
+
+def analyze(arg: str | None, postload_secs: float = 20.0, gpu_telemetry_path: Path | None = None) -> dict:
     log_path, csv_path = resolve_session(arg)
     data = {"session": log_path.stem, "log": str(log_path)}
     data.update(parse_csv(csv_path, postload_secs))
     data["logdata"] = parse_log(log_path, data.get("first_bot_spawn", {}).get("frame"))
+    if (gpu := parse_gpu_telemetry(gpu_telemetry_path)) is not None:
+        data["gpu_telemetry"] = gpu
     # Cluster the SUBSTANTIVE hitches only — VSYNC/PRESENT pacing blips pepper the whole session and would
     # merge everything into one blob (they are also the machine-load-noisy class).
     data["clusters"] = clusters([e for e in data["logdata"]["events"] if e["cls"] != "VSYNC/PRESENT"])
@@ -320,6 +363,12 @@ def fmt_report(d: dict) -> str:
             out.append(f"utilization: proc {d['util_proc']:.0%} + rcpu {d['util_rcpu']:.0%}"
                        f" + rest {d['util_rest']:.0%} of frame (main-loop CPU) | gpu busy {gpu_busy:.0%}"
                        f" (idle {1 - gpu_busy:.0%}) -> {verdict}")
+        if gt := d.get("gpu_telemetry"):
+            ps_str = " ".join(f"{k}:{v}" for k, v in list(gt.get("pstates", {}).items())[:4])
+            out.append(f"gpu clocks: avg {gt['avg_clk_mhz']:.0f} MHz (p50 {gt['p50_clk_mhz']:.0f},"
+                       f" range {gt['min_clk_mhz']:.0f}–{gt['max_clk_mhz']:.0f} / max {gt['hw_max_clk_mhz']:.0f} MHz)"
+                       f" | util {gt['avg_util_pct']:.0f}%"
+                       + (f" | pstates {ps_str}" if ps_str else ""))
         pl = d.get("postload")
         if pl and pl.get("frames"):
             out.append(f"post-load (t>={d.get('postload_secs', 20.0):.0f}s): avg {pl['avg_fps']:.1f} fps"
@@ -395,6 +444,15 @@ def fmt_diff(a: dict, b: dict) -> str:
         out.append(f"  !! RENDER LOADS DIFFER (draws p50 {da:.0f} vs {db:.0f}) — likely a portal-facing spawn; "
                    "frame-time rows below are NOT comparable")
 
+    ga, gb = a.get("gpu_telemetry"), b.get("gpu_telemetry")
+    if ga and gb and ga.get("avg_clk_mhz", 0) > 0 and gb.get("avg_clk_mhz", 0) > 0:
+        ca, cb = ga["avg_clk_mhz"], gb["avg_clk_mhz"]
+        ratio = ca / cb
+        if max(ca, cb) / min(ca, cb) > 1.20:
+            out.append(f"  !! GPU CLOCKS DIFFER ({ca:.0f} vs {cb:.0f} MHz, {ratio:.2f}x) — GPU P-state downclocking "
+                       "confounds gpu/p50 frame-time comparisons")
+        out.append(f"     {'gpu avg MHz':<22} {ca:>9.0f} vs {cb:>9.0f}  ({ca - cb:+.0f})")
+
     row("avg fps", a.get("avg_fps", 0), b.get("avg_fps", 0), better="higher")
     row("p50 ms", a.get("p50_ms", 0), b.get("p50_ms", 0))
     row("p99 ms", a.get("p99_ms", 0), b.get("p99_ms", 0))
@@ -442,9 +500,12 @@ def main() -> None:
     ap.add_argument("--json", metavar="OUT", nargs="?", const="-", help="write machine-readable summary (- = stdout)")
     ap.add_argument("--postload", type=float, default=20.0, metavar="SECS",
                     help="post-load window start (default 20; frames/hitches before this are load/join)")
+    ap.add_argument("--gpu-telemetry", metavar="CSV",
+                    help="optional 1 Hz nvidia-smi CSV (clk,max_clk,pstate,util) captured during the run")
     args = ap.parse_args()
 
-    a = analyze(args.session, args.postload)
+    gpu_path = Path(args.gpu_telemetry) if args.gpu_telemetry else None
+    a = analyze(args.session, args.postload, gpu_path)
     if args.diff:
         if args.diff.endswith(".json"):
             b = json.loads(Path(args.diff).read_text(encoding="utf-8"))
@@ -457,7 +518,7 @@ def main() -> None:
         print(fmt_report(a))
 
     if args.json:
-        payload = json.dumps(a, indent=1, default=str)
+        payload = json.dumps(a, indent=1, default=str, allow_nan=False)
         if args.json == "-":
             print(payload)
         else:

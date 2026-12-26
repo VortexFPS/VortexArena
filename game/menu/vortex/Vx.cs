@@ -76,10 +76,24 @@ public static class Vx
         }
     }
 
+    private static readonly Vector2[] s_gradPts = new Vector2[4];
+    private static readonly Color[] s_gradCols = new Color[4];
+
     public static void GradientFill(CanvasItem on, Rect2 r, Color start, Color end, bool vertical = false)
     {
-        on.DrawPolygon(new[] { r.Position, new Vector2(r.End.X, r.Position.Y), r.End, new Vector2(r.Position.X, r.End.Y) },
-            vertical ? new[] { start, start, end, end } : new[] { start, end, end, start });
+        s_gradPts[0] = r.Position;
+        s_gradPts[1] = new Vector2(r.End.X, r.Position.Y);
+        s_gradPts[2] = r.End;
+        s_gradPts[3] = new Vector2(r.Position.X, r.End.Y);
+        if (vertical)
+        {
+            s_gradCols[0] = start; s_gradCols[1] = start; s_gradCols[2] = end; s_gradCols[3] = end;
+        }
+        else
+        {
+            s_gradCols[0] = start; s_gradCols[1] = end; s_gradCols[2] = end; s_gradCols[3] = start;
+        }
+        on.DrawPolygon(s_gradPts, s_gradCols);
     }
 
     // ------------------------------------------------------------------------------------------------- size
@@ -320,31 +334,113 @@ public static class Vx
     public static Texture2D? MapPicture(string map) => map.Length > 0 && map != "?" ? MenuSkin.Image("maps/" + map) : null;
 
     private static readonly Dictionary<string, Texture2D?> Loaded = new();
-    private static readonly List<string> Wanted = new();
+    private static readonly Queue<string> Wanted = new();
+    private static readonly HashSet<string> WantedSet = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly Queue<string> ReadyKeys = new();
+    private const int MaxPictureDecoders = 4;
+    private static readonly List<(string Key, int Gen, System.Threading.Tasks.Task<Image?> Task)> s_decodeTasks = new(MaxPictureDecoders);
+    private static readonly HashSet<string> s_decodingKeys = new(StringComparer.OrdinalIgnoreCase);
+    private static int s_pictureGen = int.MinValue;
+
+    private static void SyncPictureGeneration()
+    {
+        int gen = MenuSkin.ImageGeneration;
+        if (s_pictureGen == gen) return;
+        s_pictureGen = gen;
+        Loaded.Clear();
+        Wanted.Clear();
+        WantedSet.Clear();
+        ReadyKeys.Clear();
+        s_decodingKeys.Clear();
+        DiscardPendingDecodeTasks();
+    }
+
+    private static void DiscardPendingDecodeTasks()
+    {
+        for (int i = 0; i < s_decodeTasks.Count; i++)
+        {
+            System.Threading.Tasks.Task<Image?> task = s_decodeTasks[i].Task;
+            if (task.IsCompleted)
+            {
+                if (task.IsCompletedSuccessfully) task.Result?.Dispose();
+            }
+            else
+            {
+                _ = task.ContinueWith(static t =>
+                {
+                    if (t.IsCompletedSuccessfully) t.Result?.Dispose();
+                }, System.Threading.Tasks.TaskScheduler.Default);
+            }
+        }
+        s_decodeTasks.Clear();
+    }
 
     /// <summary>
-    /// A picture for a list: null at first, then there a few frames later. Reading one takes a few milliseconds, so a
-    /// page of thirty loads them one per frame (<see cref="LoadNextPicture"/>), those asked for last first.
+    /// A picture for a list: null at first, then decoded off-thread in FIFO order (top visible items first)
+    /// across up to 4 parallel workers and uploaded lazily by <see cref="LoadNextPictureKey"/>.
     /// </summary>
     public static Texture2D? Later(string image)
     {
+        SyncPictureGeneration();
         if (Loaded.TryGetValue(image, out Texture2D? had)) return had;
-        Wanted.Remove(image);
-        Wanted.Add(image);
+        if (MenuSkin.TryGetCachedImage(image, out Texture2D? skinCached))
+            return Loaded[image] = skinCached;
+        if (!s_decodingKeys.Contains(image) && WantedSet.Add(image))
+            Wanted.Enqueue(image);
         return null;
     }
 
     public static Texture2D? MapThumb(string map) => map.Length > 0 && map != "?" ? Later("maps/" + map) : null;
 
-    /// <summary>Reads one waiting picture. True when there was one, so the page can draw itself again.</summary>
-    public static bool LoadNextPicture()
+    /// <summary>Advance off-thread picture decoders (FIFO, up to 4 concurrent); returns one image key that
+    /// just became ready on this call, or null if none completed yet.</summary>
+    public static string? LoadNextPictureKey()
     {
-        if (Wanted.Count == 0) return false;
-        string image = Wanted[^1];
-        Wanted.RemoveAt(Wanted.Count - 1);
-        Loaded[image] = MenuSkin.Image(image);
-        return true;
+        SyncPictureGeneration();
+        int gen = s_pictureGen;
+        string? finished = ReadyKeys.Count > 0 ? ReadyKeys.Dequeue() : null;
+        if (finished is null)
+        {
+            for (int i = 0; i < s_decodeTasks.Count; i++)
+            {
+                var (imgKey, taskGen, task) = s_decodeTasks[i];
+                if (!task.IsCompleted)
+                    continue;
+                s_decodeTasks.RemoveAt(i);
+                s_decodingKeys.Remove(imgKey);
+                Image? decoded = task.IsCompletedSuccessfully ? task.Result : null;
+                if (taskGen != gen || gen != MenuSkin.ImageGeneration)
+                {
+                    decoded?.Dispose();
+                    i--;
+                    continue;
+                }
+                Loaded[imgKey] = MenuSkin.CacheDecodedImage(imgKey, decoded);
+                finished = imgKey;
+                break;
+            }
+        }
+        while (s_decodeTasks.Count < MaxPictureDecoders && Wanted.Count > 0)
+        {
+            string next = Wanted.Dequeue();
+            WantedSet.Remove(next);
+            if (Loaded.ContainsKey(next) || s_decodingKeys.Contains(next)) continue;
+            if (MenuSkin.TryGetCachedImage(next, out Texture2D? cached))
+            {
+                Loaded[next] = cached;
+                if (finished is null) finished = next;
+                else ReadyKeys.Enqueue(next);
+                continue;
+            }
+            s_decodingKeys.Add(next);
+            string capture = next;
+            s_decodeTasks.Add((capture, gen, System.Threading.Tasks.Task.Run(() => MenuSkin.DecodeImageOffThread(capture))));
+        }
+        return finished;
     }
+
+    /// <summary>Reads one waiting picture. True when there was one, so the page can draw itself again.</summary>
+    public static bool LoadNextPicture() => LoadNextPictureKey() is not null;
 
     private static readonly Dictionary<(string, int), Texture2D?> Svgs = new();
 
@@ -372,6 +468,14 @@ public static class Vx
 
     // ------------------------------------------------------------------------------------------------- shapes
 
+    private static readonly Vector2[] s_cutPts = new Vector2[5];
+    private static readonly Color[] s_oneCol = new Color[1];
+    private static readonly Vector2[] s_chevPts = new Vector2[3];
+    private static readonly Vector2[] s_starPts = new Vector2[11];
+    private static readonly Vector2[] s_starFill = new Vector2[10];
+    internal static readonly Vector2[] s_edgePts = new Vector2[6];
+    internal static readonly Color[] s_edgeCol = new Color[1];
+
     /// <summary>A filled box with its bottom-right corner cut off, the shape of every panel and button here.</summary>
     public static void Cut(Rid ci, Rect2 r, Color fill, float cut, float insetLeft = 0f)
     {
@@ -384,9 +488,13 @@ public static class Vx
             RenderingServer.CanvasItemAddRect(ci, r, fill);
             return;
         }
-        RenderingServer.CanvasItemAddPolygon(ci,
-            new[] { a + new Vector2(insetLeft, 0f), new Vector2(b.X, a.Y), new Vector2(b.X, b.Y - c), new Vector2(b.X - c, b.Y), new Vector2(a.X, b.Y) },
-            new[] { fill });
+        s_cutPts[0] = a + new Vector2(insetLeft, 0f);
+        s_cutPts[1] = new Vector2(b.X, a.Y);
+        s_cutPts[2] = new Vector2(b.X, b.Y - c);
+        s_cutPts[3] = new Vector2(b.X - c, b.Y);
+        s_cutPts[4] = new Vector2(a.X, b.Y);
+        s_oneCol[0] = fill;
+        RenderingServer.CanvasItemAddPolygon(ci, s_cutPts, s_oneCol);
         // The one slanted edge: a hairline of the same colour hides its steps.
         RenderingServer.CanvasItemAddLine(ci, new Vector2(b.X, b.Y - c), new Vector2(b.X - c, b.Y), A(fill, 0.6f), 1f, true);
     }
@@ -400,23 +508,30 @@ public static class Vx
         if (dir is 2 or -2)
         {
             w *= dir * 0.5f;
-            on.DrawPolyline(new[] { centre + new Vector2(-h, -w), centre + new Vector2(0f, w), centre + new Vector2(h, -w) }, c, L(2.4f), true);
+            s_chevPts[0] = centre + new Vector2(-h, -w);
+            s_chevPts[1] = centre + new Vector2(0f, w);
+            s_chevPts[2] = centre + new Vector2(h, -w);
+            on.DrawPolyline(s_chevPts, c, L(2.4f), true);
             return;
         }
-        on.DrawPolyline(new[] { centre + new Vector2(-w * dir, -h), centre + new Vector2(w * dir, 0f), centre + new Vector2(-w * dir, h) }, c, L(2.4f), true);
+        s_chevPts[0] = centre + new Vector2(-w * dir, -h);
+        s_chevPts[1] = centre + new Vector2(w * dir, 0f);
+        s_chevPts[2] = centre + new Vector2(-w * dir, h);
+        on.DrawPolyline(s_chevPts, c, L(2.4f), true);
     }
 
     public static void Star(CanvasItem on, Vector2 centre, float size, bool filled, Color c)
     {
-        var pts = new Vector2[11];
         float r = F(size) * 0.5f;
         for (int i = 0; i <= 10; i++)
         {
             float a = -Mathf.Pi / 2f + i * Mathf.Pi / 5f;
-            pts[i] = centre + new Vector2(Mathf.Cos(a), Mathf.Sin(a)) * (i % 2 == 0 ? r : r * 0.45f);
+            Vector2 pt = centre + new Vector2(Mathf.Cos(a), Mathf.Sin(a)) * (i % 2 == 0 ? r : r * 0.45f);
+            s_starPts[i] = pt;
+            if (i < 10) s_starFill[i] = pt;
         }
-        if (filled) on.DrawColoredPolygon(pts[..10], c);
-        on.DrawPolyline(pts, c, 1.25f, true);
+        if (filled) on.DrawColoredPolygon(s_starFill, c);
+        on.DrawPolyline(s_starPts, c, 1.25f, true);
     }
 
     // ------------------------------------------------------------------------------------------------- theme
@@ -476,8 +591,15 @@ public static class Vx
         Masks.Clear();
         Svgs.Clear();
         Loaded.Clear();
+        Wanted.Clear();
+        WantedSet.Clear();
+        ReadyKeys.Clear();
+        DiscardPendingDecodeTasks();
+        s_decodingKeys.Clear();
+        s_pictureGen = int.MinValue;
         Fitted.Clear();
         Drawn.Clear();
+        VxPaint.ResetCaches();
     }
 
     // ---------------------------------------------------------------------------------------------- building
@@ -618,7 +740,14 @@ public partial class CutBox : StyleBox
         {
             float c = Vx.F(Corner), o = 0.5f;
             Vector2 a = r.Position + new Vector2(o, o), b = r.End - new Vector2(o, o);
-            RenderingServer.CanvasItemAddPolyline(ci, new[] { a, new(b.X, a.Y), new(b.X, b.Y - c), new(b.X - c, b.Y), new(a.X, b.Y), a }, new[] { Edge }, 1f);
+            Vx.s_edgePts[0] = a;
+            Vx.s_edgePts[1] = new Vector2(b.X, a.Y);
+            Vx.s_edgePts[2] = new Vector2(b.X, b.Y - c);
+            Vx.s_edgePts[3] = new Vector2(b.X - c, b.Y);
+            Vx.s_edgePts[4] = new Vector2(a.X, b.Y);
+            Vx.s_edgePts[5] = a;
+            Vx.s_edgeCol[0] = Edge;
+            RenderingServer.CanvasItemAddPolyline(ci, Vx.s_edgePts, Vx.s_edgeCol, 1f);
         }
     }
 }

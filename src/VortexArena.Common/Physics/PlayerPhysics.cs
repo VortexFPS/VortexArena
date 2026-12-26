@@ -1313,8 +1313,7 @@ public sealed class PlayerPhysics : IPlayerPhysics
         // have_hook: a grappling hook held in ANY weapon slot forces standing (so a hooked player isn't stuck
         // ducked). QC loops weaponentities[slot] and checks .hook; the port stores the hook on the per-slot
         // WeaponSlotState, so walk the populated slots.
-        bool haveHook = false;
-        player.ForEachWeaponSlot(s => { if (s.Hook is not null) haveHook = true; });
+        bool haveHook = player.HasActiveHook();
 
         if (haveHook)
             doCrouch = false;
@@ -2018,8 +2017,7 @@ public sealed class PlayerPhysics : IPlayerPhysics
         // same field UpdateCrouch's have_hook reads), so walk the populated slots like the QC loop.
         if (player.LadderEntity is not null)
             return;
-        bool haveHook = false;
-        player.ForEachWeaponSlot(s => { if (s.Hook is not null) haveHook = true; });
+        bool haveHook = player.HasActiveHook();
         if (haveHook)
             return;
         // QC nextstep = time + 0.3 + random()*0.1: jittered suppression window after landing.

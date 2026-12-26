@@ -300,6 +300,9 @@ public sealed class Electro : Weapon
     public override float BotAimShotSpeed(float defaultSpeed, ref BotAimState ctx)
         => ctx.SecondaryToggle ? Secondary.Speed : Primary.Speed;
 
+    private EntityTouch? _explodeBoltDel;
+    private EntityThink? _explodeComboDel;
+
     // W_Electro_Attack_Bolt — fast straight bolt that bursts on impact. electro.qc
     private void AttackBolt(Entity actor, WeaponSlot slot)
     {
@@ -327,7 +330,7 @@ public sealed class Electro : Weapon
         proj.BotDodgeRating = Primary.Damage;
 
         float deathTime = Api.Clock.Time + Primary.Lifetime;
-        proj.Touch = (self, other) => ExplodeBolt(self, other);
+        proj.Touch = _explodeBoltDel ??= ExplodeBolt;
         proj.Think = self => BoltThink(self, deathTime); // W_Electro_Bolt_Think: midair combo + lifetime
         proj.NextThink = Api.Clock.Time;
 
@@ -412,7 +415,7 @@ public sealed class Electro : Weapon
             // (ExplodeCombo -> TriggerCombo) then uses the normal combo_speed for the rest (electro.qc:290-298).
             float delay = (Primary.MidairComboSpeed > 0f)
                 ? (e.Origin - hit.LocalBlastOrigin).Length() / Primary.MidairComboSpeed : 0f;
-            e.Think = self => ExplodeCombo(self);
+            e.Think = _explodeComboDel ??= ExplodeCombo;
             e.NextThink = Api.Clock.Time + delay;
             if (delay <= 0f) ExplodeCombo(e);
 
@@ -668,20 +671,68 @@ public sealed class Electro : Weapon
 
     private long _orbSpawnOrder;
 
+    [ThreadStatic] private static System.Collections.Generic.List<Entity>? t_electroOrbs;
+
     // The QC rubble list tracks launch order independently of an orb's rescheduled detonation.
     private void EnforceOrbLimit(Entity actor)
     {
-        var orbs = Api.Entities.FindByClass("electro_orb")
-            .Where(e => !e.IsFreed && e.ElectroRubbleOrder != 0 && ReferenceEquals(e.Owner, actor))
-            .OrderBy(e => e.ElectroRubbleOrder).ToList();
-
-        while (orbs.Count > Secondary.Limit)
+        var orbs = t_electroOrbs ??= new System.Collections.Generic.List<Entity>(16);
+        orbs.Clear();
+        try
         {
-            Entity oldest = orbs[0];
-            orbs.RemoveAt(0);
-            oldest.Use?.Invoke(oldest, actor);
-            // The blast can also destroy nearby orbs when projectile damage is enabled.
-            orbs.RemoveAll(e => e.IsFreed || e.ClassName != "electro_orb" || !ReferenceEquals(e.Owner, actor));
+            if (Api.Entities.All is { } allEnts)
+            {
+                for (int i = 0, n = allEnts.Count; i < n; i++)
+                {
+                    Entity e = allEnts[i];
+                    if (!e.IsFreed && e.ElectroRubbleOrder != 0 && ReferenceEquals(e.Owner, actor)
+                        && e.ClassName == "electro_orb")
+                        orbs.Add(e);
+                }
+            }
+            else
+            {
+                foreach (Entity e in Api.Entities.FindByClass("electro_orb"))
+                {
+                    if (!e.IsFreed && e.ElectroRubbleOrder != 0 && ReferenceEquals(e.Owner, actor))
+                        orbs.Add(e);
+                }
+            }
+
+            if (orbs.Count <= Secondary.Limit)
+                return;
+
+            // Insertion sort by launch order (typically <= 10 orbs; zero delegate/LINQ allocation).
+            for (int i = 1; i < orbs.Count; i++)
+            {
+                Entity cur = orbs[i];
+                long key = cur.ElectroRubbleOrder;
+                int j = i - 1;
+                while (j >= 0 && orbs[j].ElectroRubbleOrder > key)
+                {
+                    orbs[j + 1] = orbs[j];
+                    j--;
+                }
+                orbs[j + 1] = cur;
+            }
+
+            while (orbs.Count > Secondary.Limit)
+            {
+                Entity oldest = orbs[0];
+                orbs.RemoveAt(0);
+                oldest.Use?.Invoke(oldest, actor);
+                // The blast can also destroy nearby orbs when projectile damage is enabled.
+                for (int i = orbs.Count - 1; i >= 0; i--)
+                {
+                    Entity e = orbs[i];
+                    if (e.IsFreed || e.ClassName != "electro_orb" || !ReferenceEquals(e.Owner, actor))
+                        orbs.RemoveAt(i);
+                }
+            }
+        }
+        finally
+        {
+            orbs.Clear();
         }
     }
 
@@ -762,7 +813,7 @@ public sealed class Electro : Weapon
             e.ProjectileDamage = null;
 
             float delay = (ComboSpeed > 0f) ? dist / ComboSpeed : 0f;
-            e.Think = self => ExplodeCombo(self);
+            e.Think = _explodeComboDel ??= ExplodeCombo;
             e.NextThink = Api.Clock.Time + delay;
             if (delay <= 0f) ExplodeCombo(e);
         }

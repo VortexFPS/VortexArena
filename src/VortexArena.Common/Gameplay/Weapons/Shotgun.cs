@@ -239,17 +239,17 @@ public sealed class Shotgun : Weapon
         // QC: when spread_pattern_scale > 0, pellets lay out via W_CalculateSpreadPattern (a deterministic
         // fan); otherwise each pellet gets independent W_CalculateSpread random spread. We use the random
         // per-pellet path (g_balance_shotgun_primary_spread_pattern defaults off in xonotic balance).
+        Vector3 impEnd = shot.Origin + shot.Dir * WeaponFiring.CurrentMaxShotDistance;
         for (int i = 0; i < pellets; ++i)
         {
             WeaponFiring.FireBullet(actor, shot.Origin, shot.Dir, WeaponFiring.CurrentMaxShotDistance, Primary.Damage,
                 deathType, Primary.Spread, Primary.SolidPenetration, force: Primary.Force);
-            Vector3 impEnd = shot.Origin + shot.Dir * WeaponFiring.CurrentMaxShotDistance;
-            TraceResult impTr = WeaponFiring.HitscanImpactTrace(actor, shot.Origin, impEnd).Trace; // [T45] warpzone-aware: impact FX land on the far side of a portal
-            // w_backoff = the impact surface normal (trace_plane_normal), -force_dir fallback when no hit.
-            Vector3 backoff = impTr.PlaneNormal.LengthSquared() > 1e-6f ? impTr.PlaneNormal : -shot.Dir;
             // QC wr_impacteffect (CSQC shotgun.qc:400-410): EFFECT_SHOTGUN_IMPACT at w_org + w_backoff*2 plus
             // the 5%-chance / 0.25s-throttled SND_RIC_RANDOM ricochet — both routed through the shared seam now
             // (BulletImpactFx owns the impact puff + the previously-dead SoundSystem.PlayRic).
+            TraceResult impTr = WeaponFiring.HitscanImpactTrace(actor, shot.Origin, impEnd).Trace; // [T45] warpzone-aware: impact FX land on the far side of a portal
+            // w_backoff = the impact surface normal (trace_plane_normal), -force_dir fallback when no hit.
+            Vector3 backoff = impTr.PlaneNormal.LengthSquared() > 1e-6f ? impTr.PlaneNormal : -shot.Dir;
             WeaponFiring.BulletImpactFx(actor, impTr.EndPos, backoff, "SHOTGUN_IMPACT");
         }
 

@@ -48,6 +48,7 @@ public static class CsqcModelEffects
                                        // render-flags (additive/fullbright/depthhack/shadow/visibility) on clear
         public int LastAppliedRenderFlags; // bitmask of (EF_ADDITIVE|EF_FULLBRIGHT|EF_NODEPTHTEST|EF_NOSHADOW|EF_NODRAW|RESPAWNGHOST) last written
         public bool HasAppliedRenderFlags;
+        public int RenderFlagsResetVersion; // bumped whenever ResetRenderFlags mutates MaterialOverride properties
 
         // Cached flattened MeshInstance3D list for the current model node (3.2-2). The per-frame render-flag
         // passes (ResetRenderFlags + each set-bit setter) used to each re-walk the tree via GetChildren(), which
@@ -116,7 +117,10 @@ public static class CsqcModelEffects
         {
             List<MeshInstance3D> meshes = EnsureMeshCache(st, root);
             if (st.HasAppliedRenderFlags && (st.LastAppliedRenderFlags & ~EFlags.EF_NODRAW) != 0)
+            {
                 ResetRenderFlags(meshes);
+                st.RenderFlagsResetVersion++;
+            }
             if ((wantRenderFlags & (EFlags.EF_ADDITIVE | EFlags.CSQCMODEL_EF_RESPAWNGHOST)) != 0)
                 SetAdditive(meshes, true);
             if ((wantRenderFlags & EFlags.EF_FULLBRIGHT) != 0)
@@ -419,11 +423,16 @@ public static class CsqcModelEffects
     /// <summary>Recursively flatten every <see cref="MeshInstance3D"/> under <paramref name="node"/> into
     /// <paramref name="into"/>. Called once per model node (then cached on <see cref="State"/>), so the
     /// per-node GetChildren() marshaling happens at build time, not every frame (3.2-2).</summary>
+    private static readonly StringName s_muzzleFlashName = MuzzleFlashModel.NodeName;
+
     private static void CollectMeshes(Node node, List<MeshInstance3D> into)
     {
+        if (node.Name == s_muzzleFlashName)
+            return; // MuzzleFlashModel owns its additive/unshaded/no-shadow flash node
         if (node is MeshInstance3D mi)
             into.Add(mi);
-        foreach (Node child in node.GetChildren())
-            CollectMeshes(child, into);
+        int count = node.GetChildCount();
+        for (int i = 0; i < count; i++)
+            CollectMeshes(node.GetChild(i), into);
     }
 }

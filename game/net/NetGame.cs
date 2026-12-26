@@ -6296,6 +6296,7 @@ public sealed partial class NetGame : Node3D
             else if (MathF.Abs(err) > MaxClockResync)
                 _renderClock = _client.LatestServerTime;
             // (no per-snapshot step otherwise — the rate slew above owns convergence)
+            _client.RenderNow = _renderClock;
             if (firstSnapshot)
             {
                 // Seed the carrier from the server's authoritative owner state so the predictor's first replay
@@ -17322,7 +17323,10 @@ public sealed partial class NetGame : Node3D
             return null;
         if (netId == _client.LocalNetId)
             return _client.PredictedOrigin;
-        if (_client.SampleRemote(netId, _client.LatestServerTime, out NVec3 origin, out _))
+        float sampleTime = _client.TryGetRemoteState(netId, out NetEntityState s)
+            && s.Kind is NetEntityKind.Player or NetEntityKind.Body
+            ? _client.PlayerRenderTime : _client.LatestServerTime;
+        if (_client.SampleRemote(netId, sampleTime, out NVec3 origin, out _))
             return origin;
         return null;
     }

@@ -53,6 +53,11 @@ public sealed class CsqcMessageHandler : IDpClientHandler
     /// frames, signon): whatever else the owner needs to see.</summary>
     public IDpClientHandler? Next { get; set; }
 
+    /// <summary>Optional client clock owned by the session: when set, <see cref="OnTime"/> advances it
+    /// first so <see cref="CsqcHost.UpdateNetworkTimes"/> sees the exact clamped <c>cl.mtime[1]</c> and
+    /// nudged <c>cl.time</c> before CSQC entity updates in the same message run.</summary>
+    public DpClientClock? Clock { get; set; }
+
     /// <summary>Set when svc_serverinfo arrived in the current message: a new level, for which the
     /// owner must unload the old program and load the new one.</summary>
     public bool ServerInfoReceived { get; private set; }
@@ -99,7 +104,13 @@ public sealed class CsqcMessageHandler : IDpClientHandler
 
     public void OnTime(float time)
     {
-        State.NetworkTimeReceived(time);
+        if (Clock is { } clock)
+        {
+            clock.NetworkTimeReceived(time, State.Signon >= DpProtocol.Signons);
+            State.SyncNetworkTime(clock.ServerTime, clock.ServerPrevTime, clock.Time);
+        }
+        else
+            State.NetworkTimeReceived(time);
         TimeReceived = true;
         Host?.UpdateNetworkTimes();
         Next?.OnTime(time);
@@ -126,7 +137,7 @@ public sealed class CsqcMessageHandler : IDpClientHandler
     public void OnUpdateName(int client, string name) => State.SetPlayerName(client, name);
     public void OnUpdateFrags(int client, int frags) => State.SetPlayerFrags(client, frags);
     public void OnUpdateColors(int client, int colors) => State.SetPlayerColors(client, colors);
-    public void OnSetAngle(Vector3 angles) => State.ViewAngles = new QcVector(angles.X, angles.Y, angles.Z);
+    public void OnSetAngle(Vector3 angles) => State.ApplySetAngle(new QcVector(angles.X, angles.Y, angles.Z));
     public void OnSetPause(bool paused) => State.Paused = paused;
 
     public void OnSignonNum(int stage)
@@ -140,6 +151,7 @@ public sealed class CsqcMessageHandler : IDpClientHandler
         // "first update is the final signon stage"
         if (State.Signon == DpProtocol.Signons - 1) State.Signon = DpProtocol.Signons;
         State.NetworkEntities = entities;
+        entities.MoveLerpStates(frame, State.ServerTime, State.ServerPrevTime, State.FixAngle0 && !State.FixAngle1);
         if (State.ViewEntity > 0 && State.ViewEntity < entities.Count)
         {
             Vector3 origin = entities.Current(State.ViewEntity).Origin;

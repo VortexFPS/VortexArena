@@ -201,13 +201,48 @@ public sealed class MasterServerLink : IDisposable
         {
             RconReceived?.Invoke(from, body.ToArray());
         }
-        else if (text.StartsWith("getinfo", StringComparison.Ordinal))
+        else if (TryParseGetInfoCommand(body, out string challenge))
         {
-            // a client probing this server — pass the challenge token (everything after "getinfo ").
-            int sp = text.IndexOf(' ');
-            string challenge = sp >= 0 ? text[(sp + 1)..].Trim() : "";
             GetInfoRequested?.Invoke(from, challenge);
         }
+    }
+
+    /// <summary>
+    /// Parse an OOB <c>getinfo</c> or <c>getinfo &lt;challenge&gt;</c> command from raw body bytes before
+    /// any lossy decoding or whitespace trimming. Allows at most one trailing protocol newline (<c>\n</c> or
+    /// <c>\r\n</c>) and rejects malformed command prefixes or control/non-ASCII/delimiter challenge bytes.
+    /// </summary>
+    public static bool TryParseGetInfoCommand(ReadOnlySpan<byte> body, out string challenge)
+    {
+        challenge = "";
+        // Strip at most one trailing protocol line terminator (LF or CRLF).
+        if (body.Length > 0 && body[^1] == (byte)'\n')
+        {
+            body = body[..^1];
+            if (body.Length > 0 && body[^1] == (byte)'\r')
+                body = body[..^1];
+        }
+
+        ReadOnlySpan<byte> prefix = "getinfo"u8;
+        if (!body.StartsWith(prefix))
+            return false;
+
+        if (body.Length == prefix.Length)
+            return true;
+
+        if (body[prefix.Length] != (byte)' ')
+            return false;
+
+        ReadOnlySpan<byte> token = body[(prefix.Length + 1)..];
+        if (token.Length > MaxEchoedChallengeLength)
+            return false;
+        foreach (byte b in token)
+        {
+            if (b < 0x20 || b >= 0x7F || b == (byte)'\\')
+                return false;
+        }
+        challenge = System.Text.Encoding.ASCII.GetString(token);
+        return true;
     }
 
     /// <summary>DS-6: send a pre-built connectionless packet (rcon reply / challenge reply) to <paramref name="to"/>.

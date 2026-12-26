@@ -118,9 +118,21 @@ public class MasterServerLinkTests
     [InlineData("tok\nline")]
     [InlineData("tok\rline")]
     [InlineData("tok\0null")]
+    [InlineData("\ttok")]
+    [InlineData("tok\t")]
     public void A_Challenge_With_Delimiters_Or_Control_Chars_Gets_No_Reply(string token)
     {
         Assert.Null(Probe(token, new Dictionary<string, string> { ["hostname"] = "h" }));
+    }
+
+    [Fact]
+    public void Malformed_GetInfo_Prefix_And_NonAscii_Bytes_Are_Rejected()
+    {
+        Assert.False(MasterServerLink.TryParseGetInfoCommand("getinfoExtra"u8, out _));
+        Assert.False(MasterServerLink.TryParseGetInfoCommand("getinfo \tbad"u8, out _));
+        Assert.False(MasterServerLink.TryParseGetInfoCommand(new byte[] { (byte)'g', (byte)'e', (byte)'t', (byte)'i', (byte)'n', (byte)'f', (byte)'o', (byte)' ', 0x80 }, out _));
+        Assert.True(MasterServerLink.TryParseGetInfoCommand("getinfo\r\n"u8, out string bare) && bare == "");
+        Assert.True(MasterServerLink.TryParseGetInfoCommand("getinfo abc123\n"u8, out string tok) && tok == "abc123");
     }
 
     [Fact]

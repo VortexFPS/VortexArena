@@ -151,4 +151,20 @@ public class MasterAnnounceWireTests : IDisposable
         Assert.True(WaitFor(() => _log.Any(l => l.StartsWith("master announce failed", StringComparison.Ordinal))),
             "the bad body produced no log line: " + string.Join(" | ", _log));
     }
+
+    [Fact]
+    public void ResolveRetryDelay_HandlesDelta_HttpDate_AndClamping()
+    {
+        var now = new DateTimeOffset(2026, 12, 26, 12, 0, 0, TimeSpan.Zero);
+        Assert.Equal(TimeSpan.FromSeconds(120),
+            MasterAnnounce.ResolveRetryDelay(new System.Net.Http.Headers.RetryConditionHeaderValue(TimeSpan.FromSeconds(120)), now));
+        Assert.Equal(TimeSpan.FromSeconds(90),
+            MasterAnnounce.ResolveRetryDelay(new System.Net.Http.Headers.RetryConditionHeaderValue(now.AddSeconds(90)), now));
+        Assert.Equal(MasterAnnounce.MinRetryDelay,
+            MasterAnnounce.ResolveRetryDelay(new System.Net.Http.Headers.RetryConditionHeaderValue(now.AddSeconds(-30)), now));
+        Assert.Equal(MasterAnnounce.MaxRetryDelay,
+            MasterAnnounce.ResolveRetryDelay(new System.Net.Http.Headers.RetryConditionHeaderValue(TimeSpan.FromDays(2)), now));
+        Assert.Equal(TimeSpan.FromSeconds(Conductor.Protocol.AnnounceProtocol.AnnounceIntervalSeconds),
+            MasterAnnounce.ResolveRetryDelay(null, now));
+    }
 }

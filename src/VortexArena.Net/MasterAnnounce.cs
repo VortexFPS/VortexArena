@@ -200,12 +200,11 @@ public sealed class MasterAnnounce : IDisposable
             using var response = await _http.PostAsJsonAsync(
                 url, request, AnnounceProtocol.Json, ct);
 
-            // §3: 429 and 503 both carry Retry-After, and both are honoured.
+            // §3: 429 and 503 both carry Retry-After (delta-seconds or HTTP-date), and both are honoured.
             if (response.StatusCode is System.Net.HttpStatusCode.TooManyRequests
                 or System.Net.HttpStatusCode.ServiceUnavailable)
             {
-                var retry = response.Headers.RetryAfter?.Delta
-                            ?? TimeSpan.FromSeconds(AnnounceProtocol.AnnounceIntervalSeconds);
+                var retry = ResolveRetryDelay(response.Headers.RetryAfter, DateTimeOffset.UtcNow);
                 _nextAnnounce = DateTime.UtcNow.Add(retry);
                 _log($"master busy: {await DescribeAsync(response, ct)}, retrying in {(int)retry.TotalSeconds} s");
                 return;
@@ -379,6 +378,24 @@ public sealed class MasterAnnounce : IDisposable
     }
 
     public string? ServerId => _serverId;
+
+    public static readonly TimeSpan MinRetryDelay = TimeSpan.FromSeconds(10);
+    public static readonly TimeSpan MaxRetryDelay = TimeSpan.FromHours(1);
+
+    /// <summary>Resolve an HTTP Retry-After header (delta-seconds or HTTP-date), clamped to safe bounds.</summary>
+    public static TimeSpan ResolveRetryDelay(
+        System.Net.Http.Headers.RetryConditionHeaderValue? retryAfter, DateTimeOffset nowUtc)
+    {
+        TimeSpan? raw = retryAfter?.Delta
+            ?? (retryAfter?.Date is { } date ? date - nowUtc : null);
+        if (raw is null)
+            return TimeSpan.FromSeconds(AnnounceProtocol.AnnounceIntervalSeconds);
+        if (raw.Value < MinRetryDelay)
+            return MinRetryDelay;
+        if (raw.Value > MaxRetryDelay)
+            return MaxRetryDelay;
+        return raw.Value;
+    }
 
     public void Dispose()
     {

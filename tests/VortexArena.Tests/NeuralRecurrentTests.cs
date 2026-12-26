@@ -966,13 +966,16 @@ public sealed class NeuralRecurrentTests
             seenFirstPass.Add(trainSource.PickScheduledMap(deckRng)!);
         Assert.Equal(trainCtfMaps.Count, seenFirstPass.Count);
 
-        // Eval-only opt-in discovers catharsis ONLY.
+        // Eval-only opt-in discovers ONLY held-out CTF maps (catharsis plus any installed Wave 14 held-out CTF maps).
         var evalSource = new MapCourseSource(dataRoot, "", allowHeldOutForEvalOnly: true);
         IReadOnlyList<string> evalCtfMaps = evalSource.DiscoverCtfMaps();
         if (File.Exists(Path.Combine(dataRoot, "maps", "catharsis.pk3")))
         {
-            Assert.Single(evalCtfMaps);
-            Assert.Equal("catharsis", evalCtfMaps[0], StringComparer.OrdinalIgnoreCase);
+            Assert.Contains("catharsis", evalCtfMaps, StringComparer.OrdinalIgnoreCase);
+            foreach (string m in evalCtfMaps)
+                Assert.Contains(m, MapCourseSource.HeldOut, StringComparer.OrdinalIgnoreCase);
+            foreach (string m in trainCtfMaps)
+                Assert.DoesNotContain(m, MapCourseSource.HeldOut, StringComparer.OrdinalIgnoreCase);
         }
 
         PolicyNetwork policy = PolicyNetwork.CreateUntrainedRecurrent(
@@ -2583,17 +2586,19 @@ public sealed class NeuralRecurrentTests
     [Fact]
     public void Wave9_VerifyWeights_AdditiveTolerance_And_ByteExactContractFixtures()
     {
-        // 1. Contract invariants MUST stay 100% unchanged for Wave 8 -> Wave 9 warm-start.
-        Assert.Equal(322, NeuralObservation.Size);
+        // 1. Contract invariants: Wave 14 576-float contract + preserved legacy 322-float contract.
+        Assert.Equal(576, NeuralObservation.Size);
+        Assert.Equal(322, NeuralObservation.LegacySize);
         Assert.Equal(23, ActionSpace.Size);
         Assert.Equal(8, ActionEncoding.Size);
-        Assert.Equal("0a87e28dc85c9e5e", NeuralLayoutDescriptor.ShortForm);
+        Assert.Equal("c3ef4af651a12912", NeuralLayoutDescriptor.ShortForm);
+        Assert.Equal(0x0a87e28dc85c9e5eUL, NeuralLayoutDescriptor.Fingerprint(NeuralLayoutDescriptor.BuildLegacy()));
 
         // 2. Additive logit tolerance (1e-5 + 2e-6 * maxAbs) cleanly admits 1.05e-5 drift at maxAbs=4.56.
         float tolAt456 = 1e-5f + 2e-6f * 4.56f;
         Assert.True(1.05e-5f < tolAt456, $"expected 1.05e-5 < {tolAt456:E3}");
 
-        // 3. Verify BOTH Wave 8 exported policies when present on disk.
+        // 3. Verify BOTH legacy Wave 8 exported 322-float policies under dual-fingerprint compatibility.
         const string wave8Dir = "/home/tasual/projects/NeuralBotLab/runs/wave8-mastery-v1";
         string stage6Best = Path.Combine(wave8Dir, "stage6-best.vxpw");
         string wave8Policy = Path.Combine(wave8Dir, "policy.vxpw");
@@ -2602,8 +2607,14 @@ public sealed class NeuralRecurrentTests
         if (File.Exists(wave8Policy))
             Assert.Equal(0, VortexArena.NeuralHost.Program.Main(new[] { "--verify-weights", wave8Policy }));
 
-        // 4. Byte-exact export of all 4 v1/v2 contract fixtures against NeuralBotLab's checked-in fixtures.
-        string tmpDir = Path.Combine(Path.GetTempPath(), "va_w9_contract_" + Guid.NewGuid().ToString("N"));
+        // 4. Legacy 322-float reference fixtures still load & verify cleanly, while current --export-contract-fixture
+        //    produces deterministic 576-float v1/v2 contract fixtures stamped with 0xc3ef4af651a12912.
+        const string refDir = "/home/tasual/projects/NeuralBotLab/tests/fixtures";
+        string legacyRecurrent = Path.Combine(refDir, "contract_recurrent.vxpw");
+        if (File.Exists(legacyRecurrent))
+            Assert.Equal(0, VortexArena.NeuralHost.Program.Main(new[] { "--verify-weights", legacyRecurrent }));
+
+        string tmpDir = Path.Combine(Path.GetTempPath(), "va_w14_contract_" + Guid.NewGuid().ToString("N"));
         try
         {
             Assert.Equal(0, VortexArena.NeuralHost.Program.Main(new[] { "--export-contract-fixture", tmpDir }));
@@ -2614,20 +2625,16 @@ public sealed class NeuralRecurrentTests
                 "contract_recurrent.vxpw",
                 "contract_recurrent.json",
             };
-            const string refDir = "/home/tasual/projects/NeuralBotLab/tests/fixtures";
             foreach (string name in names)
             {
                 string exported = Path.Combine(tmpDir, name);
                 Assert.True(File.Exists(exported), $"expected exported fixture {name}");
-                string reference = Path.Combine(refDir, name);
-                if (File.Exists(reference))
-                {
-                    byte[] got = File.ReadAllBytes(exported);
-                    byte[] exp = File.ReadAllBytes(reference);
-                    Assert.Equal(exp.Length, got.Length);
-                    Assert.True(got.AsSpan().SequenceEqual(exp), $"contract fixture {name} drifted from reference bytes!");
-                }
             }
+            Assert.Equal(0, VortexArena.NeuralHost.Program.Main(new[] { "--verify-weights", Path.Combine(tmpDir, "contract_fixture.vxpw") }));
+            Assert.Equal(0, VortexArena.NeuralHost.Program.Main(new[] { "--verify-weights", Path.Combine(tmpDir, "contract_recurrent.vxpw") }));
+            string json = File.ReadAllText(Path.Combine(tmpDir, "contract_recurrent.json"));
+            Assert.Contains("\"layout_fingerprint\": \"c3ef4af651a12912\"", json);
+            Assert.Contains("\"obs_size\": 576", json);
         }
         finally
         {

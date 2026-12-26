@@ -199,10 +199,10 @@ public sealed class NeuralBotService
             return false;
         }
 
-        if (net.InputSize != NeuralObservation.Size || net.OutputSize != ActionSpace.Size)
+        if (!NeuralLayoutDescriptor.IsSupportedPolicyShape(net))
         {
-            Log?.Invoke($"neural: {path} is {net.InputSize}x{net.OutputSize}, this build needs " +
-                        $"{NeuralObservation.Size}x{ActionSpace.Size} — refusing to load");
+            Log?.Invoke($"neural: {path} is {net.InputSize}x{net.OutputSize} (fp 0x{net.LayoutFingerprint:x16}), this build supports " +
+                        $"{NeuralObservation.Size}x{ActionSpace.Size} or legacy {NeuralObservation.LegacySize}x{ActionSpace.Size} — refusing to load");
             UpdateStatus();
             return false;
         }

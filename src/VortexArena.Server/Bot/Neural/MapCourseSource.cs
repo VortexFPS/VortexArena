@@ -52,11 +52,22 @@ public sealed class MapCourseSource
     /// <summary>
     /// Maps never trained on, whatever the map list says. The eval split.
     ///
-    /// <para>Three maps of the shipped 32, picked for variety rather than convenience: a large open arena,
-    /// a tight multi-level one, and one built around a central pit. Change this set deliberately and record
-    /// why; silently widening it is how a generalisation claim becomes untrue.</para>
+    /// <para>Starts from three of the shipped 32 maps (a large open arena, a tight multi-level one, and one
+    /// built around a central pit) plus five sealed public XonStat arenas added in Wave 14 for unseen-map
+    /// generalisation evaluation. Change this set deliberately and record why; silently widening it is how
+    /// a generalisation claim becomes untrue.</para>
     /// </summary>
-    public static readonly string[] HeldOut = { "catharsis", "fuse", "afterslime" };
+    public static readonly string[] HeldOut =
+    {
+        "catharsis",
+        "fuse",
+        "afterslime",
+        "revving",
+        "dreamscape_r1",
+        "monstrosity_a6",
+        "Lumia2",
+        "cupolaarena1",
+    };
 
     /// <summary>Maps deliberately excluded from both training and evaluation due to known geometry faults.</summary>
     public static readonly string[] Excluded = { "erbium" };

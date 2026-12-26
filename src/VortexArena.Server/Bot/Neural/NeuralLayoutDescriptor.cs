@@ -26,13 +26,24 @@ namespace VortexArena.Server.Bot.Neural;
 /// </remarks>
 public static class NeuralLayoutDescriptor
 {
+    /// <summary>FNV-1a fingerprint of the legacy 322-float observation contract (W10_BASE / W12_u3000).</summary>
+    public const ulong LegacyFingerprint = 0x0a87e28dc85c9e5eUL;
+
+    /// <summary>FNV-1a fingerprint of the Wave 14 576-float observation contract.</summary>
+    public const ulong CurrentFingerprint = 0xc3ef4af651a12912UL;
+
     /// <summary>
     /// Build the descriptor from the live constants. Deriving it rather than restating it is the point: a
     /// section that changes width cannot change it here and stay silent there.
     /// </summary>
-    public static string Build()
+    public static string Build() => BuildCore(includeWave14Sections: true);
+
+    /// <summary>Build the exact legacy 322-float layout descriptor for dual-fingerprint backward compatibility.</summary>
+    public static string BuildLegacy() => BuildCore(includeWave14Sections: false);
+
+    private static string BuildCore(bool includeWave14Sections)
     {
-        var sb = new StringBuilder(256);
+        var sb = new StringBuilder(320);
 
         sb.Append("obs:");
         Section(sb, "proprio", NeuralObservation.ProprioFloats, first: true);
@@ -49,6 +60,12 @@ public static class NeuralLayoutDescriptor
         Section(sb, "orientation", NeuralObservation.OrientationFloats);
         Section(sb, "phys_extra", NeuralObservation.PhysExtraFloats);
         Section(sb, "tactical", NeuralObservation.TacticalFloats);
+        if (includeWave14Sections)
+        {
+            Section(sb, "patch", NeuralObservation.PatchFloats);
+            Section(sb, "ribbon_extra", NeuralObservation.RibbonExtraFloats);
+            Section(sb, "context", NeuralObservation.ContextFloats);
+        }
 
         sb.Append("|act:");
         Section(sb, "move", ActionSpace.MoveCount, first: true);
@@ -67,6 +84,27 @@ public static class NeuralLayoutDescriptor
         sb.Append("|wire=").Append(ActionEncoding.Size);
 
         return sb.ToString();
+    }
+
+    /// <summary>
+    /// True ONLY for the two validated <c>.vxpw</c> v2 contracts: current 576-float (<c>0xc3ef4af651a12912</c>)
+    /// and legacy 322-float (<c>0x0a87e28dc85c9e5e</c>). Every other <c>(inputSize, fingerprint)</c> pair is rejected.
+    /// </summary>
+    public static bool IsSupportedV2Contract(int inputSize, ulong fingerprint)
+        => (inputSize == NeuralObservation.Size && fingerprint == Fingerprint(Build()))
+           || (inputSize == NeuralObservation.LegacySize && fingerprint == LegacyFingerprint);
+
+    /// <summary>True when <paramref name="inputSize"/> matches either the current 576-float or legacy 322-float layout.</summary>
+    public static bool IsSupportedInputSize(int inputSize)
+        => inputSize == NeuralObservation.Size || inputSize == NeuralObservation.LegacySize;
+
+    /// <summary>True when <paramref name="net"/> matches a validated input/output contract supported by this build.</summary>
+    public static bool IsSupportedPolicyShape(PolicyNetwork net)
+    {
+        if (net.OutputSize != ActionSpace.Size) return false;
+        return net.IsRecurrent
+            ? IsSupportedV2Contract(net.InputSize, net.LayoutFingerprint)
+            : IsSupportedInputSize(net.InputSize);
     }
 
     private static void Section(StringBuilder sb, string name, int width, bool first = false)

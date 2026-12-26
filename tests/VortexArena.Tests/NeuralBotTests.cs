@@ -331,7 +331,11 @@ public class NeuralBotTests
         Assert.Equal(5, NeuralObservation.OrientationFloats);
         Assert.Equal(7, NeuralObservation.PhysExtraFloats);
         Assert.Equal(8, NeuralObservation.TacticalFloats);
-        Assert.Equal(322, NeuralObservation.Size);
+        Assert.Equal(322, NeuralObservation.LegacySize);
+        Assert.Equal(200, NeuralObservation.PatchFloats);
+        Assert.Equal(24, NeuralObservation.RibbonExtraFloats);
+        Assert.Equal(30, NeuralObservation.ContextFloats);
+        Assert.Equal(576, NeuralObservation.Size);
 
         // Offsets are a prefix sum of the sections; a gap or an overlap means someone edited one and not
         // the other.
@@ -349,7 +353,11 @@ public class NeuralBotTests
         Assert.Equal(NeuralObservation.OffTraceFan + NeuralObservation.TraceFanFloats, NeuralObservation.OffOrientation);
         Assert.Equal(NeuralObservation.OffOrientation + NeuralObservation.OrientationFloats, NeuralObservation.OffPhysExtra);
         Assert.Equal(NeuralObservation.OffPhysExtra + NeuralObservation.PhysExtraFloats, NeuralObservation.OffTactical);
-        Assert.Equal(NeuralObservation.OffTactical + NeuralObservation.TacticalFloats, NeuralObservation.Size);
+        Assert.Equal(NeuralObservation.OffTactical + NeuralObservation.TacticalFloats, NeuralObservation.OffPatch);
+        Assert.Equal(NeuralObservation.LegacySize, NeuralObservation.OffPatch);
+        Assert.Equal(NeuralObservation.OffPatch + NeuralObservation.PatchFloats, NeuralObservation.OffRibbonExtra);
+        Assert.Equal(NeuralObservation.OffRibbonExtra + NeuralObservation.RibbonExtraFloats, NeuralObservation.OffContext);
+        Assert.Equal(NeuralObservation.OffContext + NeuralObservation.ContextFloats, NeuralObservation.Size);
     }
 
     /// <summary>
@@ -368,18 +376,29 @@ public class NeuralBotTests
     [Fact]
     public void LayoutDescriptorMatchesTheCrossLanguageContract()
     {
-        const string expected =
+        const string expectedLegacy =
             "obs:proprio=15,weapon=12,goal=11,aim=4,history=8,prev_action=8,navfield=96,navfield_up=48," +
             "route=24,features=64,trace_fan=12,orientation=5,phys_extra=7,tactical=8" +
             "|act:move=9,jump=2,crouch=2,attack1=2,attack2=2,weapon=4,yaw=1,pitch=1" +
             "|wire=8";
+        const string expected =
+            "obs:proprio=15,weapon=12,goal=11,aim=4,history=8,prev_action=8,navfield=96,navfield_up=48," +
+            "route=24,features=64,trace_fan=12,orientation=5,phys_extra=7,tactical=8," +
+            "patch=200,ribbon_extra=24,context=30" +
+            "|act:move=9,jump=2,crouch=2,attack1=2,attack2=2,weapon=4,yaw=1,pitch=1" +
+            "|wire=8";
+
+        Assert.Equal(expectedLegacy, NeuralLayoutDescriptor.BuildLegacy());
+        Assert.Equal(0x0a87e28dc85c9e5eUL, NeuralLayoutDescriptor.Fingerprint(expectedLegacy));
+        Assert.Equal(NeuralLayoutDescriptor.LegacyFingerprint, NeuralLayoutDescriptor.Fingerprint(expectedLegacy));
 
         Assert.Equal(expected, NeuralLayoutDescriptor.Build());
 
         // FNV-1a is hand-rolled in both languages precisely so this number is reproducible. If it drifts
         // while the descriptor above still matches, the hash implementations have diverged, not the layout.
-        Assert.Equal(0x0a87e28dc85c9e5eUL, NeuralLayoutDescriptor.Fingerprint(expected));
-        Assert.Equal("0a87e28dc85c9e5e", NeuralLayoutDescriptor.ShortForm);
+        Assert.Equal(0xc3ef4af651a12912UL, NeuralLayoutDescriptor.Fingerprint(expected));
+        Assert.Equal(NeuralLayoutDescriptor.CurrentFingerprint, NeuralLayoutDescriptor.Fingerprint(expected));
+        Assert.Equal("c3ef4af651a12912", NeuralLayoutDescriptor.ShortForm);
     }
 
     /// <summary>

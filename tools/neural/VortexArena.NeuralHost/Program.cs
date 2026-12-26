@@ -439,14 +439,14 @@ public static class Program
                               : "(feed-forward MLP)"));
         if (net.IsRecurrent)
             Console.WriteLine($"fingerprint    0x{net.LayoutFingerprint:x16}");
-        Console.WriteLine($"input          {net.InputSize} (this build expects {NeuralObservation.Size})");
+        Console.WriteLine($"input          {net.InputSize} (this build supports {NeuralObservation.Size} or legacy {NeuralObservation.LegacySize})");
         Console.WriteLine($"output         {net.OutputSize} (this build expects {ActionSpace.Size})");
         Console.WriteLine($"parameters     {net.ParameterCount:N0}");
         Console.WriteLine($"widest layer   {net.MaxLayerWidth}");
 
-        if (net.InputSize != NeuralObservation.Size || net.OutputSize != ActionSpace.Size)
+        if (!NeuralLayoutDescriptor.IsSupportedPolicyShape(net))
         {
-            Console.Error.WriteLine("[verify] FAILED: shape does not match this build's observation/action layout");
+            Console.Error.WriteLine("[verify] FAILED: shape/contract does not match this build's observation/action layout");
             return 1;
         }
 
@@ -856,10 +856,10 @@ public static class Program
                 Console.Error.WriteLine($"[bench] cannot load {opts.PolicyPath}: {err}");
                 return 1;
             }
-            if (net.InputSize != NeuralObservation.Size || net.OutputSize != ActionSpace.Size)
+            if (!NeuralLayoutDescriptor.IsSupportedPolicyShape(net))
             {
-                Console.Error.WriteLine($"[bench] {opts.PolicyPath} is {net.InputSize}x{net.OutputSize}, " +
-                                        $"this build needs {NeuralObservation.Size}x{ActionSpace.Size}");
+                Console.Error.WriteLine($"[bench] {opts.PolicyPath} is {net.InputSize}x{net.OutputSize} (fp 0x{net.LayoutFingerprint:x16}), " +
+                                        $"this build supports {NeuralObservation.Size}x{ActionSpace.Size} or legacy {NeuralObservation.LegacySize}x{ActionSpace.Size}");
                 return 1;
             }
             if (opts.PolicyExternal)
@@ -1013,6 +1013,9 @@ public static class Program
             ("orient",    NeuralObservation.OffOrientation, NeuralObservation.OrientationFloats),
             ("physEx",    NeuralObservation.OffPhysExtra,   NeuralObservation.PhysExtraFloats),
             ("tact",      NeuralObservation.OffTactical,    NeuralObservation.TacticalFloats),
+            ("patch",     NeuralObservation.OffPatch,       NeuralObservation.PatchFloats),
+            ("ribExtra",  NeuralObservation.OffRibbonExtra, NeuralObservation.RibbonExtraFloats),
+            ("context",   NeuralObservation.OffContext,     NeuralObservation.ContextFloats),
         };
         foreach ((string name, int off, int len) in sections)
         {
@@ -1208,7 +1211,7 @@ public static class Program
                 continue;
             }
             ReadOnlySpan<float> obs = observations.AsSpan(i * obsSize, obsSize);
-            net.Evaluate(obs, scratches[i], logits);
+            net.Evaluate(obs[..net.InputSize], scratches[i], logits);
             for (int wi = 0; wi < weaponReady.Length; wi++)
                 weaponReady[wi] = obs[NeuralObservation.OffWeapon + 8 + wi] > 0.5f;
             bool weaponAllowed = obs[NeuralObservation.OffWeapon + 11] > 0.5f;
@@ -1397,7 +1400,8 @@ public static class Program
                               eval split is removed either way, whatever this says (unless
                               --eval-held-out is passed with --bench --policy).
               --eval-held-out EVAL ONLY (requires --bench and --policy): benchmark trained policies
-                              on the 3 held-out unseen maps (catharsis, fuse, afterslime). Rejected
+                              on the 8 held-out unseen maps (catharsis, fuse, afterslime, revving,
+                              dreamscape_r1, monstrosity_a6, Lumia2, cupolaarena1). Rejected
                               in server/training mode.
               --strict-maps   fail loudly in --bench if a real-map stage has empty --data (always
                               enforced in server mode)

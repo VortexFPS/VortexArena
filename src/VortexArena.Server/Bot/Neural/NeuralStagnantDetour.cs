@@ -386,6 +386,25 @@ public sealed class NeuralStagnantDetour
     }
 
     /// <summary>
+    /// Populate the Wave 14 R3 recovery and edge-ban execution context fields on <paramref name="intent"/>
+    /// identically across training and live play with zero allocations.
+    /// </summary>
+    public void PopulateContext(Vector3 origin, Vector3 plannedCorridor, NavField? field, ref MoveIntent intent)
+    {
+        intent.DetourActive = IsActive;
+        intent.BacktrackActive = IsBacktrackActive;
+        intent.BreadcrumbActive = IsBreadcrumbBacktrackActive;
+        intent.StagnantDecisions = _stagnantCount;
+        intent.NoProgressDecisions = _noProgressCount;
+        intent.UnreachableDecisions = _unreachableCount;
+        intent.SpanLoopRevisits = _spanLoopRevisits;
+        int activeBans = ActiveBannedEdgeCount;
+        intent.ActiveBanCount = activeBans;
+        intent.PlannedEdgeBanned = field is not null && activeBans > 0
+            && IsEdgeBanned(origin, plannedCorridor, field);
+    }
+
+    /// <summary>
     /// Apply an active temporary detour waypoint identically across live play (<see cref="BotBrain"/>) and
     /// training (<see cref="TrainingEnv"/>): routes <paramref name="corridorNear"/> and ribbon sample 0 to
     /// <paramref name="detourPoint"/>, projects <paramref name="corridorFar"/> along <paramref name="route"/>
@@ -400,17 +419,49 @@ public sealed class NeuralStagnantDetour
         float[]? ribbonHazards,
         out Vector3 corridorNear,
         out Vector3 corridorFar)
+        => ApplyToCorridorAndRibbon(detourPoint, realGoal, field, route, ribbonPoints, ribbonHazards,
+            origin: detourPoint, ribbonExtra: null, out corridorNear, out corridorFar);
+
+    /// <summary>
+    /// Overload of <see cref="ApplyToCorridorAndRibbon(Vector3, Vector3, NavField?, NavDistanceField?, Vector3[]?, float[]?, out Vector3, out Vector3)"/>
+    /// that also refreshes segment 0 of the Wave 14 extended route ribbon when <paramref name="ribbonExtra"/> is supplied.
+    /// </summary>
+    public static void ApplyToCorridorAndRibbon(
+        Vector3 detourPoint,
+        Vector3 realGoal,
+        NavField? field,
+        NavDistanceField? route,
+        Vector3[]? ribbonPoints,
+        float[]? ribbonHazards,
+        Vector3 origin,
+        float[]? ribbonExtra,
+        out Vector3 corridorNear,
+        out Vector3 corridorFar)
     {
         corridorNear = detourPoint;
         corridorFar = route is not null ? route.PointAlongRoute(detourPoint, 320f) : realGoal;
         if (ribbonPoints is { Length: > 0 })
         {
             ribbonPoints[0] = detourPoint;
+            FloorSpan ds = default;
+            bool hasSpan = field is not null && field.TrySampleBelow(detourPoint, out ds);
             if (ribbonHazards is { Length: > 0 })
+                ribbonHazards[0] = hasSpan ? NavField.HazardScore(ds) : 0f;
+
+            if (ribbonExtra is { Length: >= NeuralObservation.RibbonExtraChannels })
             {
-                ribbonHazards[0] = field is not null && field.TrySampleBelow(detourPoint, out FloorSpan ds)
-                    ? NavField.HazardScore(ds)
-                    : 0f;
+                float dz = detourPoint.Z - origin.Z;
+                float category = dz > BotNavigation.StepHeight
+                    ? NeuralObservation.RibbonTransition.Jump
+                    : dz < -BotNavigation.StepHeight
+                        ? NeuralObservation.RibbonTransition.Drop
+                        : MathF.Abs(dz) > 2f
+                            ? NeuralObservation.RibbonTransition.StepOrSlope
+                            : NeuralObservation.RibbonTransition.FlatWalk;
+                ribbonExtra[0] = hasSpan ? Math.Clamp(ds.Clearance / 288f, 0f, 1f) : 0f;
+                ribbonExtra[1] = Math.Clamp(dz / 128f, -2f, 2f);
+                ribbonExtra[2] = category;
+                ribbonExtra[3] = 1f;
             }
         }
     }

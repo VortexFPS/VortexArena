@@ -3043,6 +3043,8 @@ public sealed partial class TrainingEnv
         float now = _world.Time;
         MoveIntent intent = liveBase;
         intent.GoalPos = a.DetourActive ? a.DetourPoint : a.Target;
+        intent.OriginalGoalPos = a.Target;
+        intent.HasOriginalGoalPos = true;
         intent.Route = a.Distance;
         intent.NextRoute = a.NextDistance;
         intent.CorridorA = a.CorridorNear;
@@ -3053,8 +3055,13 @@ public sealed partial class TrainingEnv
         intent.ArrivalMode = a.ArrivalMode;
         intent.PrecomputedRibbonPoints = a.HasPrecomputedRibbon ? a.RibbonPoints : null;
         intent.PrecomputedRibbonHazards = a.HasPrecomputedRibbon ? a.RibbonHazards : null;
+        intent.PrecomputedRibbonExtra = a.HasPrecomputedRibbon ? a.RibbonExtra : null;
         intent.PrecomputedDistanceHere = a.LastDistanceHere;
         intent.HasPrecomputedDistanceHere = a.HasPrecomputedRibbon;
+        intent.RecentLegChange = a.LegChangeCountdown / 8f;
+        intent.CarryingFlag = _cfg.Stage == CourseGenerator.Stage.RealCtf && a.CtfIsCarrying;
+        intent.SwimExitDir = NavDistanceField.ComputeSwimExitDirection(a.Player, _field, a.Distance, _features);
+        a.StagnantDetour.PopulateContext(a.Player.Origin, a.PlannedCorridorNear, _field, ref intent);
 
         if (_cfg.Stage == CourseGenerator.Stage.RealCtf)
         {
@@ -4075,6 +4082,7 @@ public sealed partial class TrainingEnv
         a.NextDistance = nextLookahead;
         a.DetourActive = false;
         a.DetourPoint = Vector3.Zero;
+        a.LegChangeCountdown = 8;
         a.StagnantDetour.Reset(a.Player.Origin, a.Distance.DistanceAt(a.Player.Origin),
             a.Player.LastTeleportTime, a.Player.JumpPadCount, resetDiagnostics: false);
         a.Loco.SnapGoal(nextGoal);

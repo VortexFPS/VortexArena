@@ -1106,10 +1106,20 @@ public sealed class PolicyNetwork
         string label = labelLen == 0 ? "" : Encoding.UTF8.GetString(labelBytes);
 
         // 4. Layout fingerprint — validate BEFORE allocating any tensors!
+        // Wave 14 dual-fingerprint compatibility: accept BOTH current 576-float (0xc3ef4af651a12912)
+        // and legacy 322-float (0x0a87e28dc85c9e5e), rejecting every other (InputSize, Fingerprint) pair.
         ulong fingerprint = r.ReadUInt64();
-        ulong expectedFingerprint = NeuralLayoutDescriptor.Fingerprint(NeuralLayoutDescriptor.Build());
-        if (fingerprint != expectedFingerprint)
-            return Fail($"layout fingerprint mismatch: file has 0x{fingerprint:x16}, expected 0x{expectedFingerprint:x16}", out error);
+        ulong currentFingerprint = NeuralLayoutDescriptor.Fingerprint(NeuralLayoutDescriptor.Build());
+        ulong legacyFingerprint = NeuralLayoutDescriptor.LegacyFingerprint;
+        int expectedInputSize;
+        if (fingerprint == currentFingerprint)
+            expectedInputSize = NeuralObservation.Size;
+        else if (fingerprint == legacyFingerprint)
+            expectedInputSize = NeuralObservation.LegacySize;
+        else
+            return Fail(
+                $"layout fingerprint mismatch: file has 0x{fingerprint:x16}, expected 0x{currentFingerprint:x16} (or legacy 0x{legacyFingerprint:x16})",
+                out error);
 
         // 5-9. Architecture header & flags.
         int inputSize = r.ReadInt32();
@@ -1120,6 +1130,10 @@ public sealed class PolicyNetwork
 
         if (inputSize <= 0 || inputSize > MaxDim)
             return Fail($"implausible v2 input_size: {inputSize}", out error);
+        if (inputSize != expectedInputSize)
+            return Fail(
+                $"v2 input_size {inputSize} does not match contract width {expectedInputSize} for layout fingerprint 0x{fingerprint:x16}",
+                out error);
         if (outputSize <= 0 || outputSize > MaxDim)
             return Fail($"implausible v2 output_size: {outputSize}", out error);
         if (trunkLayerCount < 0 || trunkLayerCount > MaxLayers)
@@ -1541,7 +1555,9 @@ public sealed class PolicyNetwork
             }
         }
 
-        ulong fp = NeuralLayoutDescriptor.Fingerprint(NeuralLayoutDescriptor.Build());
+        ulong fp = inputSize == NeuralObservation.LegacySize
+            ? NeuralLayoutDescriptor.LegacyFingerprint
+            : NeuralLayoutDescriptor.Fingerprint(NeuralLayoutDescriptor.Build());
         return new PolicyNetwork(
             inputSize, outputSize, fp, trunk, trunkOut,
             gruIh, gruHh, head, gruHidden, skipConcat,

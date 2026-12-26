@@ -264,8 +264,10 @@ public sealed partial class TrainingEnv
 
         public Vector3 CorridorNear;
         public Vector3 CorridorFar;
+        public Vector3 PlannedCorridorNear;
         public readonly Vector3[] RibbonPoints = new Vector3[NeuralObservation.RouteSamples];
         public readonly float[] RibbonHazards = new float[NeuralObservation.RouteSamples];
+        public readonly float[] RibbonExtra = new float[NeuralObservation.RibbonExtraFloats];
         public float LastDistanceHere = NavDistanceField.Unreachable;
         public bool HasPrecomputedRibbon;
 
@@ -274,6 +276,7 @@ public sealed partial class TrainingEnv
         public bool DetourActive;
         public Vector3 DetourPoint;
         public bool InHostileTurretLos;
+        public int LegChangeCountdown;
         public S6RouteMixKind S6RouteKind;
     }
 
@@ -1320,6 +1323,7 @@ public sealed partial class TrainingEnv
         a.RouteStartTime = _world.Time;
         a.DetourActive = false;
         a.DetourPoint = Vector3.Zero;
+        a.LegChangeCountdown = 0;
         a.StagnantDetour.Reset(a.Player.Origin, a.Distance.DistanceAt(a.Player.Origin), a.Player.LastTeleportTime, a.Player.JumpPadCount);
         RefreshCorridor(a, updateDetour: false);
         a.PrevPotential = a.LastDistanceHere >= NavDistanceField.Unreachable
@@ -1414,7 +1418,7 @@ public sealed partial class TrainingEnv
     {
         a.Distance.SampleCompositeCorridorAndRibbon(
             a.Player.Origin, a.NextDistance, 320f, NeuralObservation.RouteSpacing,
-            a.RibbonPoints, a.RibbonHazards,
+            a.RibbonPoints, a.RibbonHazards, a.RibbonExtra,
             out a.CorridorNear, out a.CorridorFar, out a.LastDistanceHere,
             isAirborne: !a.Player.OnGround);
         a.HasPrecomputedRibbon = true;
@@ -1427,6 +1431,8 @@ public sealed partial class TrainingEnv
             a.CorridorNear = a.Target;
             a.CorridorFar = a.Target;
         }
+
+        a.PlannedCorridorNear = a.CorridorNear;
 
         // Wave 9 + Wave 10 F2 shared hull-safe stagnant escape & blocked-edge backtrack detour on
         // S6/S9/S10/S11 AND S12 Approach (outside local brake zone) / Release — NEVER during S12 Brake/Dwell!
@@ -1442,13 +1448,14 @@ public sealed partial class TrainingEnv
         if (updateDetour
             && allowStagnantDetour
             && a.StagnantDetour.Update(a.Player, _field, a.Distance, a.Target, enabled: true, out Vector3 detourPt,
-                _features, plannedCorridor: a.CorridorNear, stopAtGoal: a.StopAtGoal))
+                _features, plannedCorridor: a.PlannedCorridorNear, stopAtGoal: a.StopAtGoal))
         {
             a.DetourActive = true;
             a.DetourPoint = detourPt;
             NeuralStagnantDetour.ApplyToCorridorAndRibbon(
                 detourPt, a.Target, _field, a.Distance,
                 a.RibbonPoints, a.RibbonHazards,
+                a.Player.Origin, a.RibbonExtra,
                 out a.CorridorNear, out a.CorridorFar);
         }
         else
@@ -1482,11 +1489,12 @@ public sealed partial class TrainingEnv
 
         // Wave 9 real-map projected landing hazard & hostile team-relative turret perception on S6/real maps.
         a.InHostileTurretLos = false;
+        BotBrain.LiveDangerDetails liveDetails = default;
         if (_currentMap is not null)
         {
             a.InHostileTurretLos = BotBrain.SampleLiveDanger(a.Player, _field, _features,
                 a.CorridorNear - a.Player.Origin, now,
-                out Vector3 liveDir, out float liveUrg, out float liveTti);
+                out Vector3 liveDir, out float liveUrg, out float liveTti, out liveDetails);
             if (liveUrg > dangerUrgency)
             {
                 dangerDir = liveDir;
@@ -1495,9 +1503,11 @@ public sealed partial class TrainingEnv
             }
         }
 
-        return new MoveIntent
+        var intent = new MoveIntent
         {
             GoalPos = a.DetourActive ? a.DetourPoint : a.Target,
+            OriginalGoalPos = a.Target,
+            HasOriginalGoalPos = true,
             Route = a.Distance,
             CorridorA = a.CorridorNear,
             CorridorB = a.CorridorFar,
@@ -1522,9 +1532,20 @@ public sealed partial class TrainingEnv
             WeaponCommitActive = a.Brain.IsWeaponCommitActive(now),
             PrecomputedRibbonPoints = a.HasPrecomputedRibbon ? a.RibbonPoints : null,
             PrecomputedRibbonHazards = a.HasPrecomputedRibbon ? a.RibbonHazards : null,
+            PrecomputedRibbonExtra = a.HasPrecomputedRibbon ? a.RibbonExtra : null,
             PrecomputedDistanceHere = a.LastDistanceHere,
             HasPrecomputedDistanceHere = a.HasPrecomputedRibbon,
+            RecentLegChange = a.LegChangeCountdown / 8f,
+            CarryingFlag = _cfg.Stage == CourseGenerator.Stage.RealCtf && a.CtfIsCarrying,
+            SwimExitDir = NavDistanceField.ComputeSwimExitDirection(a.Player, _field, a.Distance, _features),
+            TurretExposed = liveDetails.TurretExposed,
+            TurretSourceDir = liveDetails.TurretSourceDir,
+            IncomingProjectileRelVel = liveDetails.IncomingProjectileRelVel,
+            ProjectedLandingDanger = liveDetails.ProjectedLandingDanger,
+            ProjectedLandingTimeToUnsafe = liveDetails.ProjectedLandingTimeToUnsafe,
         };
+        a.StagnantDetour.PopulateContext(a.Player.Origin, a.PlannedCorridorNear, _field, ref intent);
+        return intent;
     }
 
     private void RunLocomotor(Agent a, bool advanceSlew = false)
@@ -1662,6 +1683,7 @@ public sealed partial class TrainingEnv
             }
 
             a.Step++;
+            if (a.LegChangeCountdown > 0) a.LegChangeCountdown--;
             rewards[i] = Reward(a, out bool terminal, out bool cut);
 
             if (_autoReset)

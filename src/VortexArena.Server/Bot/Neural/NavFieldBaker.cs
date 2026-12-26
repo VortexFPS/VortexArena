@@ -238,9 +238,10 @@ public static class NavFieldBaker
                 content |= NavContent.Void;
 
             // Liquid a hands-breadth above the floor decides the medium. One PointContents, not a trace.
+            // Wave 14 R2: preserve legacy Lethal/Harmful bits while also stamping distinct Lava/Slime bits.
             int pc = trace.PointContents(new Vector3(wx, wy, floorZ + 8f));
-            if ((pc & SuperContents.Lava) != 0) content |= NavContent.Lethal;
-            else if ((pc & SuperContents.Slime) != 0) content |= NavContent.Harmful;
+            if ((pc & SuperContents.Lava) != 0) content |= NavContent.Lethal | NavContent.Lava;
+            else if ((pc & SuperContents.Slime) != 0) content |= NavContent.Harmful | NavContent.Slime;
             else if ((pc & SuperContents.Water) != 0) content |= NavContent.Water;
 
             // Entity hazards: trigger_hurt volumes overlapping the standing space.

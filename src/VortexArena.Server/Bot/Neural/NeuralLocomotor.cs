@@ -239,7 +239,7 @@ public sealed class NeuralLocomotor
         }
         else
         {
-            _net.Evaluate(_observation, _scratch, _output);
+            _net.Evaluate(_observation.AsSpan(0, _net.InputSize), _scratch, _output);
             if (!DeferObservationBuild)
             {
                 for (int i = 0; i < _weaponReady.Length; i++)

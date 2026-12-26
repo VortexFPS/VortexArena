@@ -1496,10 +1496,12 @@ public sealed class Wave11ReliabilityTests
     [Fact]
     public void Wave11Invariants_LayoutFingerprintUnchanged_AndZeroRetiredWorldsWithEpisodeJson()
     {
-        Assert.Equal(322, NeuralObservation.Size);
+        Assert.Equal(576, NeuralObservation.Size);
+        Assert.Equal(322, NeuralObservation.LegacySize);
         Assert.Equal(23, ActionSpace.Size);
         Assert.Equal(8, ActionEncoding.Size);
-        Assert.Equal("0a87e28dc85c9e5e", NeuralLayoutDescriptor.ShortForm);
+        Assert.Equal("c3ef4af651a12912", NeuralLayoutDescriptor.ShortForm);
+        Assert.Equal(0x0a87e28dc85c9e5eUL, NeuralLayoutDescriptor.Fingerprint(NeuralLayoutDescriptor.BuildLegacy()));
 
         string? dataRoot = ResolveRealMapDataRoot();
         if (dataRoot is null) return;

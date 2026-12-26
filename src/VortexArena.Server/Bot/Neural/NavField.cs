@@ -20,6 +20,10 @@ public enum NavContent : byte
     Standable = 1 << 4,
     /// <summary>The floor is a mover (func_plat / func_door / func_train): the height is not static.</summary>
     Mover = 1 << 5,
+    /// <summary>Lava medium specifically (always stamped alongside <see cref="Lethal"/>).</summary>
+    Lava = 1 << 6,
+    /// <summary>Slime medium specifically (always stamped alongside <see cref="Harmful"/>).</summary>
+    Slime = 1 << 7,
 }
 
 /// <summary>
@@ -542,6 +546,138 @@ public sealed class NavField
         if (s.Has(NavContent.Harmful)) return 0.5f;
         if (s.Has(NavContent.Water)) return 0.15f;
         return s.Has(NavContent.Standable) ? -1f : 0.25f;
+    }
+
+    // ---- 5x5 egocentric local terrain patch (Wave 14 R2, offsets 322..521) ----
+
+    /// <summary>Grid dimension per axis for the egocentric local terrain patch.</summary>
+    public const int PatchGridDim = 5;
+
+    /// <summary>Total cells in the 5x5 egocentric local terrain patch.</summary>
+    public const int PatchCells = PatchGridDim * PatchGridDim;
+
+    /// <summary>Channels per local terrain patch cell.</summary>
+    public const int PatchChannels = 8;
+
+    /// <summary>Total floats written by <see cref="SampleLocalPatch"/> (25 cells x 8 channels = 200).</summary>
+    public const int PatchFloats = PatchCells * PatchChannels;
+
+    /// <summary>Egocentric axis offsets (qu) for both forward and right axes of the 5x5 patch.</summary>
+    public static readonly float[] PatchAxisOffsets = { -96f, -48f, 0f, 48f, 96f };
+
+    /// <summary>
+    /// Fill <paramref name="dest"/> with the explicit unavailable representation (channel 0 = -1, channels 1..7 = 0)
+    /// when no baked <see cref="NavField"/> is available.
+    /// </summary>
+    public static void FillUnavailableLocalPatch(Span<float> dest)
+    {
+        if (dest.Length < PatchFloats) throw new ArgumentException($"need {PatchFloats} floats", nameof(dest));
+        dest[..PatchFloats].Clear();
+        for (int i = 0; i < PatchCells; i++)
+            dest[i * PatchChannels] = -1f;
+    }
+
+    /// <summary>
+    /// Sample the 5x5 egocentric local terrain patch aligned to <paramref name="forward"/> into
+    /// <paramref name="dest"/> (200 floats) using pure baked array reads with zero allocations and zero traces.
+    /// </summary>
+    public void SampleLocalPatch(Vector3 origin, Vector3 forward, Span<float> dest)
+    {
+        if (dest.Length < PatchFloats) throw new ArgumentException($"need {PatchFloats} floats", nameof(dest));
+
+        float fx = forward.X, fy = forward.Y;
+        float flen = MathF.Sqrt(fx * fx + fy * fy);
+        if (flen < 1e-4f) { fx = 1f; fy = 0f; }
+        else { fx /= flen; fy /= flen; }
+
+        SampleLocalPatchPreNormalized(origin, fx, fy, dest);
+    }
+
+    internal void SampleLocalPatchPreNormalized(Vector3 origin, float fx, float fy, Span<float> dest)
+    {
+        float feetZ = NavDistanceField.FeetResolution ? origin.Z - NavDistanceField.OriginAboveFloor : origin.Z;
+        float probeBelowZ = feetZ + BotNavigation.StepHeight;
+
+        float originX = Origin.X, originY = Origin.Y;
+        int width = Width, height = Height;
+        int[] colStarts = _columnStart;
+        byte[] colCounts = _columnCount;
+        FloorSpan[] spans = _spans;
+        float[] offsets = PatchAxisOffsets;
+
+        const float inv256 = 1f / 256f;
+        const float inv288 = 1f / 288f;
+
+        // Egocentric frame basis: forward = (fx, fy), right = (fy, -fx) — identical to NeuralObservation.ToFrame.
+        int w = 0;
+        for (int r = 0; r < PatchGridDim; r++)
+        {
+            float fwd = offsets[r];
+            float rowX = origin.X + fx * fwd;
+            float rowY = origin.Y + fy * fwd;
+            for (int c = 0; c < PatchGridDim; c++)
+            {
+                float right = offsets[c];
+                float wx = rowX + fy * right;
+                float wy = rowY - fx * right;
+
+                int cx = (int)MathF.Floor((wx - originX) * InvCellSize + 0.5f);
+                int cy = (int)MathF.Floor((wy - originY) * InvCellSize + 0.5f);
+                if ((uint)cx >= (uint)width || (uint)cy >= (uint)height)
+                {
+                    dest[w++] = -1f;
+                    dest[w++] = 0f;
+                    dest[w++] = 0f;
+                    dest[w++] = 0f;
+                    dest[w++] = 0f;
+                    dest[w++] = 0f;
+                    dest[w++] = 0f;
+                    dest[w++] = 0f;
+                    continue;
+                }
+
+                int cell = cy * width + cx;
+                int start = colStarts[cell];
+                int count = colCounts[cell];
+                int hit = -1;
+                for (int i = 0; i < count; i++)
+                {
+                    if (spans[start + i].FloorZ <= probeBelowZ)
+                    {
+                        hit = start + i;
+                        break;
+                    }
+                }
+
+                if (hit < 0)
+                {
+                    dest[w++] = 0f;
+                    dest[w++] = 0f;
+                    dest[w++] = 0f;
+                    dest[w++] = 0f;
+                    dest[w++] = 0f;
+                    dest[w++] = 0f;
+                    dest[w++] = 0f;
+                    dest[w++] = 0f;
+                    continue;
+                }
+
+                ref readonly FloorSpan sp = ref spans[hit];
+                byte bits = sp.Content;
+                dest[w++] = 1f;
+                dest[w++] = Clamp((sp.FloorZ - feetZ) * inv256, -1f, 1f);
+                dest[w++] = Clamp((sp.CeilZ - sp.FloorZ) * inv288, 0f, 1f);
+                dest[w++] = (bits & (byte)NavContent.Standable) != 0 ? 1f : 0f;
+                dest[w++] = (bits & (byte)NavContent.Void) != 0 ? 1f : 0f;
+                dest[w++] = (bits & (byte)NavContent.Lava) != 0
+                    ? 1f
+                    : ((bits & (byte)NavContent.Lethal) != 0 ? 0.5f : 0f);
+                dest[w++] = (bits & (byte)NavContent.Slime) != 0
+                    ? 1f
+                    : ((bits & (byte)NavContent.Harmful) != 0 ? 0.5f : 0f);
+                dest[w++] = (bits & (byte)NavContent.Water) != 0 ? 1f : 0f;
+            }
+        }
     }
 
     private static float Clamp(float v, float lo, float hi) => v < lo ? lo : v > hi ? hi : v;

@@ -105,6 +105,10 @@ public sealed class NavDistanceField
         public readonly float[] FlatWorldX;
         public readonly float[] FlatWorldY;
         public readonly int Total;
+        public readonly bool HasAnyWaterSpans;
+        // Cached water-surface world Z per span (NaN = unprobed, -Infinity = not a live water column, finite = surface Z).
+        // Stores ONLY primitive floats (zero GameWorld/Player/Entity references) inside ConditionalWeakTable<NavField, SpanIndex>.
+        private readonly float[]? _waterSurfaceZ;
 
         // CSR reverse-adjacency: for destination span `cur`, edges [EdgeOffset[cur] .. EdgeOffset[cur + 1])
         // list every predecessor span `pred` that can legally walk/jump/drop FORWARD into `cur`, with cost.
@@ -138,6 +142,7 @@ public sealed class NavDistanceField
             FlatFloorZ = new short[total];
             FlatWorldX = new float[total];
             FlatWorldY = new float[total];
+            bool hasWater = false;
             for (int y = 0; y < h; y++)
             {
                 int rowOff = y * w;
@@ -153,8 +158,21 @@ public sealed class NavDistanceField
                         FlatFloorZ[s + t] = col[t].FloorZ;
                         FlatWorldX[s + t] = centre.X;
                         FlatWorldY[s + t] = centre.Y;
+                        if (!hasWater
+                            && col[t].Has(NavContent.Water)
+                            && col[t].Has(NavContent.Standable)
+                            && !col[t].Has(NavContent.Lethal | NavContent.Void | NavContent.Harmful))
+                        {
+                            hasWater = true;
+                        }
                     }
                 }
+            }
+            HasAnyWaterSpans = hasWater;
+            if (hasWater)
+            {
+                _waterSurfaceZ = new float[total];
+                Array.Fill(_waterSurfaceZ, float.NaN);
             }
 
             EdgeOffset = new int[total + 1];
@@ -236,6 +254,79 @@ public sealed class NavDistanceField
             EdgeOffset[total] = preds.Count;
             EdgePred = preds.ToArray();
             EdgeCost = costs.ToArray();
+        }
+
+        /// <summary>
+        /// Cached water-surface Z for a safe standable water floor span (probed once per span per <see cref="NavField"/>
+        /// lifetime using <see cref="Api.Trace"/>, then served from a primitive <c>float[]</c> with zero allocations).
+        /// </summary>
+        public float GetOrProbeWaterSurfaceZ(int spanIdx, in FloorSpan sp)
+        {
+            float[]? cache = _waterSurfaceZ;
+            if (cache is null) return float.NegativeInfinity;
+            float cached = System.Threading.Volatile.Read(ref cache[spanIdx]);
+            if (!float.IsNaN(cached))
+                return cached;
+
+            // Geometry-only fallback when Api.Services is unbound (do not cache so live TraceService can refine).
+            if (Api.Services is null)
+                return sp.CeilZ;
+
+            float wx = FlatWorldX[spanIdx];
+            float wy = FlatWorldY[spanIdx];
+            float floorZ = sp.FloorZ;
+            float ceilZ = sp.CeilZ;
+            float probeZ = floorZ + 8f;
+            if (probeZ > ceilZ)
+            {
+                System.Threading.Volatile.Write(ref cache[spanIdx], float.NegativeInfinity);
+                return float.NegativeInfinity;
+            }
+
+            int pc = Api.Trace.PointContents(new Vector3(wx, wy, probeZ));
+            if ((pc & SuperContents.Water) == 0
+                || (pc & (SuperContents.Solid | SuperContents.Lava | SuperContents.Slime | SuperContents.Sky)) != 0)
+            {
+                System.Threading.Volatile.Write(ref cache[spanIdx], float.NegativeInfinity);
+                return float.NegativeInfinity;
+            }
+
+            float lastWaterZ = probeZ;
+            float nextZ = probeZ + 16f;
+            const int maxSteps = 64;
+            int steps = 0;
+            while (nextZ <= ceilZ && steps++ < maxSteps)
+            {
+                int npc = Api.Trace.PointContents(new Vector3(wx, wy, nextZ));
+                if ((npc & SuperContents.Water) != 0
+                    && (npc & (SuperContents.Solid | SuperContents.Lava | SuperContents.Slime | SuperContents.Sky)) == 0)
+                {
+                    lastWaterZ = nextZ;
+                    nextZ += 16f;
+                }
+                else
+                {
+                    float lo = lastWaterZ;
+                    float hi = nextZ;
+                    for (int b = 0; b < 4; b++)
+                    {
+                        float mid = 0.5f * (lo + hi);
+                        int mpc = Api.Trace.PointContents(new Vector3(wx, wy, mid));
+                        if ((mpc & SuperContents.Water) != 0
+                            && (mpc & (SuperContents.Solid | SuperContents.Lava | SuperContents.Slime | SuperContents.Sky)) == 0)
+                            lo = mid;
+                        else
+                            hi = mid;
+                    }
+                    lastWaterZ = lo;
+                    System.Threading.Volatile.Write(ref cache[spanIdx], lastWaterZ);
+                    return lastWaterZ;
+                }
+            }
+
+            float finalSurf = MathF.Min(lastWaterZ, ceilZ);
+            System.Threading.Volatile.Write(ref cache[spanIdx], finalSurf);
+            return finalSurf;
         }
     }
 
@@ -347,6 +438,9 @@ public sealed class NavDistanceField
     {
         /// <summary>Destination span -> the spans that can reach it by entering a pad or teleporter, and at what cost.</summary>
         public readonly Dictionary<int, List<(int Source, float Cost)>> IntoDest = new();
+
+        /// <summary>Directed transit edge <c>(src &lt;&lt; 32) | (uint)dest</c> -&gt; <see cref="MapFeatureKind"/> byte for extended ribbon classification.</summary>
+        public readonly Dictionary<long, byte> EdgeKinds = new();
     }
 
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<NavField, WarpLinks> _warpCache = new();
@@ -400,7 +494,11 @@ public sealed class NavDistanceField
                         if (col[t].FloorZ < f.Mins.Z - WarpVolumeSlack) continue;
                         if (col[t].FloorZ > f.Maxs.Z + WarpVolumeSlack) continue;
                         int src = index.Start[cy * field.Width + cx] + t;
-                        if (src != dest) sources.Add((src, cost));
+                        if (src != dest)
+                        {
+                            sources.Add((src, cost));
+                            links.EdgeKinds[((long)src << 32) | (uint)dest] = (byte)f.Kind;
+                        }
                     }
                 }
             }
@@ -462,9 +560,9 @@ public sealed class NavDistanceField
         if (total == 0) return result;
 
         if (!field.TryCell(goal, out int gx, out int gy)) return result;
-        int seed = result.SpanIndexUnder(gx, gy, goal.Z, enforceSameLayer: true);
+        int seed = result.SpanIndexUnder(gx, gy, goal.Z, enforceSameLayer: true, allowWaterResolve: false);
         if (seed < 0)
-            seed = result.SpanIndexUnder(gx, gy, goal.Z, enforceSameLayer: false);
+            seed = result.SpanIndexUnder(gx, gy, goal.Z, enforceSameLayer: false, allowWaterResolve: false);
         if (seed < 0) return result;
 
         dist[seed] = 0f;
@@ -524,12 +622,12 @@ public sealed class NavDistanceField
     public float DistanceAt(Vector3 world)
     {
         if (!_field.TryCell(world, out int cx, out int cy)) return Unreachable;
-        int idx = SpanIndexUnder(cx, cy, world.Z);
+        int idx = SpanIndexUnder(cx, cy, world.X, world.Y, world.Z);
         return idx < 0 ? Unreachable : _dist[idx];
     }
 
     /// <summary>Fast-path lookup when the caller has already resolved the cell and its column span.</summary>
-    internal float DistanceAtCell(int cx, int cy, ReadOnlySpan<FloorSpan> col, float z)
+    public float DistanceAtCell(int cx, int cy, ReadOnlySpan<FloorSpan> col, float z)
     {
         int c = cy * _field.Width + cx;
         float feet = FeetResolution ? z - OriginAboveFloor : z;
@@ -539,9 +637,12 @@ public sealed class NavDistanceField
         {
             if (col[i].FloorZ <= probe)
             {
-                if (MathF.Abs(col[i].FloorZ + originOffset - z) > BotNavigation.JumpStepHeight)
-                    return Unreachable;
-                return _dist[_index.Start[c] + i];
+                if (MathF.Abs(col[i].FloorZ + originOffset - z) <= BotNavigation.JumpStepHeight)
+                    return _dist[_index.Start[c] + i];
+                int spanIdx = _index.Start[c] + i;
+                if (TryResolveWaterSpanInColumn(c, col, i, _index.FlatWorldX[spanIdx], _index.FlatWorldY[spanIdx], z, feet, out int waterIdx))
+                    return _dist[waterIdx];
+                return Unreachable;
             }
         }
         return Unreachable;
@@ -553,7 +654,7 @@ public sealed class NavDistanceField
     public bool IsReachable(Vector3 from)
     {
         if (!_field.TryCell(from, out int cx, out int cy)) return false;
-        int rawIdx = SpanIndexUnder(cx, cy, from.Z, enforceSameLayer: true);
+        int rawIdx = SpanIndexUnder(cx, cy, from.X, from.Y, from.Z, enforceSameLayer: true);
         if (rawIdx >= 0 && _dist[rawIdx] < Unreachable) return true;
         if (!PocketTolerantReach) return false;
         return TryFindNearbyReachableSameLayerSpan(from, cx, cy, out _);
@@ -568,7 +669,65 @@ public sealed class NavDistanceField
     /// <summary>Set false to restore the pre-S6 resolution, for A/B.</summary>
     public static bool FeetResolution = true;
 
-    private int SpanIndexUnder(int cx, int cy, float z, bool enforceSameLayer = true)
+    /// <summary>
+    /// Wave 14 N2-A: unified cached water-column resolution shared by <see cref="DistanceAt"/>,
+    /// <see cref="DistanceAtCell"/>, <see cref="TryResolveStartSpan"/>, and <see cref="IsReachable"/>.
+    /// Defaults to off (0) to preserve strict zero-regression on legacy W10_BASE S11; enable via
+    /// <c>bot_neural_water_resolve=1</c> for Wave 14 training/eval (rescues solarium 1777/39 on W12_u3000).
+    /// </summary>
+    public static bool WaterResolveEnabled => Cvars.FloatOr("bot_neural_water_resolve", 0f) != 0f;
+
+    private bool TryResolveWaterSpanInColumn(int cell, ReadOnlySpan<FloorSpan> col, int colIdx,
+        float wx, float wy, float z, float feet, out int waterIdx)
+    {
+        waterIdx = -1;
+        if (!WaterResolveEnabled || !_index.HasAnyWaterSpans)
+            return false;
+
+        ref readonly FloorSpan sp = ref col[colIdx];
+        if (!sp.Has(NavContent.Water) || !sp.Has(NavContent.Standable))
+            return false;
+        if (sp.Has(NavContent.Lethal | NavContent.Void | NavContent.Harmful))
+            return false;
+        if (z > sp.CeilZ)
+            return false;
+
+        int spanIdx = _index.Start[cell] + colIdx;
+        float surfZ = _index.GetOrProbeWaterSurfaceZ(spanIdx, in sp);
+        if (float.IsNegativeInfinity(surfZ))
+            return false;
+
+        // Require the player/probe feet (z - 23 qu, matching PlayerPhysics.CheckWater) to occupy
+        // the connected safe liquid column at or below the cached water surface (never dry air above).
+        if (feet + 1f > surfZ)
+            return false;
+
+        // When a live collision world is active, confirm the actual probe XY feet point is genuinely
+        // inside safe water (matching PlayerPhysics.CheckWater) so dry pool-rim ledges never false-trigger.
+        if (Api.Services is not null)
+        {
+            if (!Api.Trace.HasLiquidBrushes)
+                return false;
+            int pc = Api.Trace.PointLiquidContents(new Vector3(wx, wy, feet + 1f));
+            if ((pc & SuperContents.Water) == 0 || (pc & (SuperContents.Lava | SuperContents.Slime)) != 0)
+                return false;
+        }
+
+        waterIdx = spanIdx;
+        return true;
+    }
+
+    private int SpanIndexUnder(int cx, int cy, float z, bool enforceSameLayer = true, bool allowWaterResolve = true)
+    {
+        int c = cy * _field.Width + cx;
+        int start = _index.Start[c];
+        float wx = _index.Count[c] > 0 ? _index.FlatWorldX[start] : 0f;
+        float wy = _index.Count[c] > 0 ? _index.FlatWorldY[start] : 0f;
+        return SpanIndexUnder(cx, cy, wx, wy, z, enforceSameLayer, allowWaterResolve);
+    }
+
+    private int SpanIndexUnder(int cx, int cy, float wx, float wy, float z,
+        bool enforceSameLayer = true, bool allowWaterResolve = true)
     {
         int c = cy * _field.Width + cx;
         ReadOnlySpan<FloorSpan> col = _field.Column(cx, cy);
@@ -579,9 +738,11 @@ public sealed class NavDistanceField
         {
             if (col[i].FloorZ <= probe)
             {
-                if (enforceSameLayer && MathF.Abs(col[i].FloorZ + originOffset - z) > BotNavigation.JumpStepHeight)
-                    return -1;
-                return _index.Start[c] + i;
+                if (!enforceSameLayer || MathF.Abs(col[i].FloorZ + originOffset - z) <= BotNavigation.JumpStepHeight)
+                    return _index.Start[c] + i;
+                if (allowWaterResolve && TryResolveWaterSpanInColumn(c, col, i, wx, wy, z, feet, out int waterIdx))
+                    return waterIdx;
+                return -1;
             }
         }
         return -1;
@@ -821,7 +982,7 @@ public sealed class NavDistanceField
         out int startIdx, out Vector3 startPos, out float rawDistHere, out bool airborneResolved)
     {
         airborneResolved = false;
-        int rawIdx = SpanIndexUnder(cx, cy, origin.Z, enforceSameLayer: true);
+        int rawIdx = SpanIndexUnder(cx, cy, origin.X, origin.Y, origin.Z, enforceSameLayer: true);
         rawDistHere = rawIdx < 0 ? Unreachable : _dist[rawIdx];
         if (rawIdx >= 0 && rawDistHere < Unreachable)
         {
@@ -879,6 +1040,138 @@ public sealed class NavDistanceField
         return WalkFromSpan(startPos, curIdx, lookahead - initTravel, out _);
     }
 
+    private struct SegmentMeta
+    {
+        public int MinClearance;
+        public float BestCategory;
+        public int BestPriority;
+        public bool AnyUncertain;
+        public bool HasAnyHop;
+
+        public static SegmentMeta Empty => new()
+        {
+            MinClearance = int.MaxValue,
+            BestCategory = NeuralObservation.RibbonTransition.FlatWalk,
+            BestPriority = 0,
+            AnyUncertain = false,
+            HasAnyHop = false,
+        };
+
+        public void NoteSpan(in FloorSpan sp)
+        {
+            int cl = sp.Clearance;
+            if (cl < MinClearance) MinClearance = cl;
+            if (!sp.Has(NavContent.Standable)
+                || sp.Has(NavContent.Harmful | NavContent.Lethal | NavContent.Void)
+                || cl < NavField.MinStandClearance)
+                AnyUncertain = true;
+        }
+
+        public void NoteHop(float category, int priority, bool uncertain)
+        {
+            HasAnyHop = true;
+            if (priority > BestPriority)
+            {
+                BestPriority = priority;
+                BestCategory = category;
+            }
+            if (uncertain) AnyUncertain = true;
+        }
+    }
+
+    private void ClassifyHop(int fromIdx, int toIdx, bool isTransit, WarpLinks? warps,
+        out float category, out int priority, out bool uncertain)
+    {
+        if (isTransit)
+        {
+            if (warps is not null
+                && warps.EdgeKinds.TryGetValue(((long)fromIdx << 32) | (uint)toIdx, out byte kindByte)
+                && (MapFeatureKind)kindByte == MapFeatureKind.JumpPad)
+            {
+                category = NeuralObservation.RibbonTransition.JumpPad;
+                priority = 6;
+                uncertain = false;
+                return;
+            }
+            category = NeuralObservation.RibbonTransition.TeleporterOrWarpzone;
+            priority = 7;
+            uncertain = false;
+            return;
+        }
+
+        ref readonly FloorSpan spA = ref _field.SpanAt(fromIdx);
+        ref readonly FloorSpan spB = ref _field.SpanAt(toIdx);
+        float hopDz = spB.FloorZ - spA.FloorZ;
+        int w = _field.Width;
+        int cellA = _index.FlatToCell[fromIdx];
+        int cellB = _index.FlatToCell[toIdx];
+        int dx = Math.Abs((cellB % w) - (cellA % w));
+        int dy = Math.Abs((cellB / w) - (cellA / w));
+        int cheb = dx > dy ? dx : dy;
+
+        uncertain = !spB.Has(NavContent.Standable)
+            || spB.Has(NavContent.Harmful | NavContent.Lethal | NavContent.Void)
+            || spB.Clearance < NavField.MinStandClearance
+            || hopDz <= -192f;
+
+        if (spA.Has(NavContent.Water) && !spB.Has(NavContent.Water))
+        {
+            category = NeuralObservation.RibbonTransition.SwimExit;
+            priority = 4;
+        }
+        else if (cheb > 1 || hopDz > BotNavigation.StepHeight)
+        {
+            category = NeuralObservation.RibbonTransition.Jump;
+            priority = 5;
+        }
+        else if (hopDz < -BotNavigation.StepHeight)
+        {
+            category = NeuralObservation.RibbonTransition.Drop;
+            priority = 3;
+        }
+        else if (MathF.Abs(hopDz) > 2f || spB.SlopeDot < 250)
+        {
+            category = NeuralObservation.RibbonTransition.StepOrSlope;
+            priority = 2;
+        }
+        else
+        {
+            category = NeuralObservation.RibbonTransition.FlatWalk;
+            priority = 1;
+        }
+    }
+
+    private static void WriteSegmentExtra(Span<float> ribbonExtra, int segIdx, float segStartZ, float segEndZ,
+        in SegmentMeta meta, int fallbackClearance, bool available)
+    {
+        int o = segIdx * NeuralObservation.RibbonExtraChannels;
+        if (o + 3 >= ribbonExtra.Length) return;
+        if (!available)
+        {
+            ribbonExtra[o + 0] = 0f;
+            ribbonExtra[o + 1] = Math.Clamp((segEndZ - segStartZ) / 128f, -2f, 2f);
+            ribbonExtra[o + 2] = NeuralObservation.RibbonTransition.Unknown;
+            ribbonExtra[o + 3] = -1f;
+            return;
+        }
+        int cl = meta.MinClearance < int.MaxValue ? meta.MinClearance : fallbackClearance;
+        ribbonExtra[o + 0] = Math.Clamp(cl / 288f, 0f, 1f);
+        ribbonExtra[o + 1] = Math.Clamp((segEndZ - segStartZ) / 128f, -2f, 2f);
+        ribbonExtra[o + 2] = meta.HasAnyHop ? meta.BestCategory : NeuralObservation.RibbonTransition.FlatWalk;
+        ribbonExtra[o + 3] = meta.AnyUncertain ? 0f : 1f;
+    }
+
+    private static void FillUnavailableRibbonExtra(Span<float> ribbonExtra)
+    {
+        for (int i = 0; i + 3 < ribbonExtra.Length; i += 4)
+        {
+            ribbonExtra[i + 0] = 0f;
+            ribbonExtra[i + 1] = 0f;
+            ribbonExtra[i + 2] = NeuralObservation.RibbonTransition.Unknown;
+            ribbonExtra[i + 3] = -1f;
+        }
+    }
+
     /// <summary>
     /// Fused corridor + route ribbon walk: resolves <c>TryCell</c>/<c>SpanIndexUnder</c> once at
     /// <paramref name="origin"/>, shares the initial walk prefix between the first ribbon sample and
@@ -891,7 +1184,17 @@ public sealed class NavDistanceField
         Span<Vector3> ribbonPoints, Span<float> ribbonHazards,
         out Vector3 corridorNear, out Vector3 corridorFar, out float distanceHere,
         bool isAirborne = false)
+        => SampleCorridorAndRibbon(origin, corridorDist, ribbonSpacing,
+            ribbonPoints, ribbonHazards, Span<float>.Empty,
+            out corridorNear, out corridorFar, out distanceHere, isAirborne);
+
+    /// <inheritdoc cref="SampleCorridorAndRibbon(Vector3, float, float, Span{Vector3}, Span{float}, out Vector3, out Vector3, out float, bool)"/>
+    public void SampleCorridorAndRibbon(Vector3 origin, float corridorDist, float ribbonSpacing,
+        Span<Vector3> ribbonPoints, Span<float> ribbonHazards, Span<float> ribbonExtra,
+        out Vector3 corridorNear, out Vector3 corridorFar, out float distanceHere,
+        bool isAirborne = false)
     {
+        bool wantExtra = !ribbonExtra.IsEmpty;
         if (!_field.TryCell(origin, out int cx, out int cy))
         {
             distanceHere = Unreachable;
@@ -900,6 +1203,7 @@ public sealed class NavDistanceField
             float h0 = _field.TrySampleBelow(origin, out FloorSpan s0) ? NavField.HazardScore(s0) : 0f;
             ribbonPoints.Fill(origin);
             ribbonHazards.Fill(h0);
+            if (wantExtra) FillUnavailableRibbonExtra(ribbonExtra);
             return;
         }
 
@@ -912,10 +1216,13 @@ public sealed class NavDistanceField
             float h0 = _field.TrySampleBelow(origin, out FloorSpan s0) ? NavField.HazardScore(s0) : 0f;
             ribbonPoints.Fill(origin);
             ribbonHazards.Fill(h0);
+            if (wantExtra) FillUnavailableRibbonExtra(ribbonExtra);
             return;
         }
 
         distanceHere = rawDistHere;
+        WarpLinks? warps = null;
+        if (wantExtra) _warpCache.TryGetValue(_field, out warps);
 
         // Shared first walk: capture Ribbon[0] at ribbonSpacing and CorridorNear at corridorDist in one pass.
         float[] flatWorldX = _index.FlatWorldX;
@@ -936,6 +1243,9 @@ public sealed class NavDistanceField
         Vector3 near = startPos;
         int nearIdx = startIdx;
 
+        SegmentMeta seg0Meta = SegmentMeta.Empty;
+        if (wantExtra) seg0Meta.NoteSpan(_field.SpanAt(startIdx));
+
         while (travelled < maxWalk && steps++ < 96)
         {
             int nxt = nextSpan[curIdx];
@@ -945,6 +1255,13 @@ public sealed class NavDistanceField
 
             float stepSq = (next - cur).LengthSquared();
             if (travelled > 0f && stepSq > TransitHopDistSq) break;
+
+            if (wantExtra && !gotR0)
+            {
+                ClassifyHop(curIdx, nxt, stepSq > TransitHopDistSq, warps, out float cat, out int prio, out bool unc);
+                seg0Meta.NoteSpan(_field.SpanAt(nxt));
+                seg0Meta.NoteHop(cat, prio, unc);
+            }
 
             travelled += MathF.Sqrt(stepSq);
             cur = next;
@@ -977,13 +1294,32 @@ public sealed class NavDistanceField
         {
             ribbonPoints[0] = r0;
             ribbonHazards[0] = HazardAtSample(r0, r0Idx);
+            if (wantExtra)
+                WriteSegmentExtra(ribbonExtra, 0, origin.Z, r0.Z, in seg0Meta, _field.SpanAt(r0Idx).Clearance, available: true);
+
             Vector3 rp = r0;
             int rIdx = r0Idx;
             for (int i = 1; i < ribbonPoints.Length; i++)
             {
+                float prevZ = rp.Z;
                 int resolved = ResolveChainedSpan(rIdx, rp);
                 if (resolved >= 0 && _dist[resolved] < Unreachable)
-                    rp = WalkFromSpan(rp, resolved, ribbonSpacing, out rIdx);
+                {
+                    if (wantExtra)
+                    {
+                        rp = WalkFromSpanWithMeta(rp, resolved, ribbonSpacing, warps, out rIdx, out SegmentMeta segMeta);
+                        WriteSegmentExtra(ribbonExtra, i, prevZ, rp.Z, in segMeta, _field.SpanAt(rIdx).Clearance, available: true);
+                    }
+                    else
+                    {
+                        rp = WalkFromSpan(rp, resolved, ribbonSpacing, out rIdx);
+                    }
+                }
+                else if (wantExtra)
+                {
+                    SegmentMeta stale = SegmentMeta.Empty;
+                    WriteSegmentExtra(ribbonExtra, i, prevZ, rp.Z, in stale, 0, available: false);
+                }
                 ribbonPoints[i] = rp;
                 ribbonHazards[i] = HazardAtSample(rp, rIdx);
             }
@@ -1011,7 +1347,17 @@ public sealed class NavDistanceField
         out Vector3 corridorNear, out Vector3 corridorFar, out float distanceHere,
         bool isAirborne = false)
         => SampleCompositeCorridorAndRibbon(origin, nextRoute, corridorDist, ribbonSpacing,
-            CompositeTransitionRadius, ribbonPoints, ribbonHazards,
+            CompositeTransitionRadius, ribbonPoints, ribbonHazards, Span<float>.Empty,
+            out corridorNear, out corridorFar, out distanceHere, isAirborne);
+
+    /// <inheritdoc cref="SampleCompositeCorridorAndRibbon(Vector3, NavDistanceField?, float, float, Span{Vector3}, Span{float}, out Vector3, out Vector3, out float, bool)"/>
+    public void SampleCompositeCorridorAndRibbon(Vector3 origin, NavDistanceField? nextRoute,
+        float corridorDist, float ribbonSpacing,
+        Span<Vector3> ribbonPoints, Span<float> ribbonHazards, Span<float> ribbonExtra,
+        out Vector3 corridorNear, out Vector3 corridorFar, out float distanceHere,
+        bool isAirborne = false)
+        => SampleCompositeCorridorAndRibbon(origin, nextRoute, corridorDist, ribbonSpacing,
+            CompositeTransitionRadius, ribbonPoints, ribbonHazards, ribbonExtra,
             out corridorNear, out corridorFar, out distanceHere, isAirborne);
 
     /// <inheritdoc cref="SampleCompositeCorridorAndRibbon(Vector3, NavDistanceField?, float, float, Span{Vector3}, Span{float}, out Vector3, out Vector3, out float, bool)"/>
@@ -1020,14 +1366,25 @@ public sealed class NavDistanceField
         Span<Vector3> ribbonPoints, Span<float> ribbonHazards,
         out Vector3 corridorNear, out Vector3 corridorFar, out float distanceHere,
         bool isAirborne = false)
+        => SampleCompositeCorridorAndRibbon(origin, nextRoute, corridorDist, ribbonSpacing,
+            transitionRadius, ribbonPoints, ribbonHazards, Span<float>.Empty,
+            out corridorNear, out corridorFar, out distanceHere, isAirborne);
+
+    /// <inheritdoc cref="SampleCompositeCorridorAndRibbon(Vector3, NavDistanceField?, float, float, Span{Vector3}, Span{float}, out Vector3, out Vector3, out float, bool)"/>
+    public void SampleCompositeCorridorAndRibbon(Vector3 origin, NavDistanceField? nextRoute,
+        float corridorDist, float ribbonSpacing, float transitionRadius,
+        Span<Vector3> ribbonPoints, Span<float> ribbonHazards, Span<float> ribbonExtra,
+        out Vector3 corridorNear, out Vector3 corridorFar, out float distanceHere,
+        bool isAirborne = false)
     {
         if (nextRoute is null)
         {
-            SampleCorridorAndRibbon(origin, corridorDist, ribbonSpacing, ribbonPoints, ribbonHazards,
+            SampleCorridorAndRibbon(origin, corridorDist, ribbonSpacing, ribbonPoints, ribbonHazards, ribbonExtra,
                 out corridorNear, out corridorFar, out distanceHere, isAirborne);
             return;
         }
 
+        bool wantExtra = !ribbonExtra.IsEmpty;
         if (!_field.TryCell(origin, out int cx, out int cy))
         {
             distanceHere = Unreachable;
@@ -1036,6 +1393,7 @@ public sealed class NavDistanceField
             float h0 = _field.TrySampleBelow(origin, out FloorSpan s0) ? NavField.HazardScore(s0) : 0f;
             ribbonPoints.Fill(origin);
             ribbonHazards.Fill(h0);
+            if (wantExtra) FillUnavailableRibbonExtra(ribbonExtra);
             return;
         }
 
@@ -1048,12 +1406,15 @@ public sealed class NavDistanceField
             float h0 = _field.TrySampleBelow(origin, out FloorSpan s0) ? NavField.HazardScore(s0) : 0f;
             ribbonPoints.Fill(origin);
             ribbonHazards.Fill(h0);
+            if (wantExtra) FillUnavailableRibbonExtra(ribbonExtra);
             return;
         }
 
         distanceHere = rawDistHere;
 
         NavDistanceField active = this;
+        WarpLinks? activeWarps = null;
+        if (wantExtra) _warpCache.TryGetValue(active._field, out activeWarps);
         bool switched = false;
         int curIdx = startIdx;
         Vector3 cur = startPos;
@@ -1068,10 +1429,23 @@ public sealed class NavDistanceField
         float farDist = corridorDist * 2f;
         float safeSpacing = MathF.Max(1f, ribbonSpacing);
         float maxTarget = MathF.Max(farDist, ribbonPoints.Length * safeSpacing);
+
+        float prevRibbonZ = origin.Z;
+        SegmentMeta curSegMeta = SegmentMeta.Empty;
+        if (wantExtra) curSegMeta.NoteSpan(active._field.SpanAt(startIdx));
+
         while (nextRibbon < ribbonPoints.Length && travelled >= (nextRibbon + 1) * safeSpacing)
         {
             ribbonPoints[nextRibbon] = startPos;
             ribbonHazards[nextRibbon] = active.HazardAtSample(startPos, startIdx);
+            if (wantExtra)
+            {
+                WriteSegmentExtra(ribbonExtra, nextRibbon, prevRibbonZ, startPos.Z, in curSegMeta,
+                    active._field.SpanAt(startIdx).Clearance, available: true);
+                prevRibbonZ = startPos.Z;
+                curSegMeta = SegmentMeta.Empty;
+                curSegMeta.NoteSpan(active._field.SpanAt(startIdx));
+            }
             nextRibbon++;
         }
         int steps = 0;
@@ -1104,6 +1478,11 @@ public sealed class NavDistanceField
                     active = nextRoute;
                     curIdx = switchedIdx;
                     switched = true;
+                    if (wantExtra)
+                    {
+                        _warpCache.TryGetValue(active._field, out activeWarps);
+                        curSegMeta.NoteSpan(active._field.SpanAt(curIdx));
+                    }
                 }
             }
 
@@ -1119,6 +1498,11 @@ public sealed class NavDistanceField
                     active = nextRoute;
                     curIdx = switchedIdx2;
                     switched = true;
+                    if (wantExtra)
+                    {
+                        _warpCache.TryGetValue(active._field, out activeWarps);
+                        curSegMeta.NoteSpan(active._field.SpanAt(curIdx));
+                    }
                     continue;
                 }
                 break;
@@ -1143,6 +1527,13 @@ public sealed class NavDistanceField
                     gotNear = true;
                 }
 
+                if (wantExtra)
+                {
+                    active.ClassifyHop(curIdx, nxt, isTransit: true, activeWarps, out float cat, out int prio, out bool unc);
+                    curSegMeta.NoteSpan(active._field.SpanAt(nxt));
+                    curSegMeta.NoteHop(cat, prio, unc);
+                }
+
                 cur = next;
                 curIdx = nxt;
 
@@ -1162,6 +1553,14 @@ public sealed class NavDistanceField
                 {
                     ribbonPoints[nextRibbon] = cur;
                     ribbonHazards[nextRibbon] = active.HazardAtSample(cur, curIdx);
+                    if (wantExtra)
+                    {
+                        WriteSegmentExtra(ribbonExtra, nextRibbon, prevRibbonZ, cur.Z, in curSegMeta,
+                            active._field.SpanAt(curIdx).Clearance, available: true);
+                        prevRibbonZ = cur.Z;
+                        curSegMeta = SegmentMeta.Empty;
+                        curSegMeta.NoteSpan(active._field.SpanAt(curIdx));
+                    }
                     nextRibbon++;
                 }
                 travelled = hopEnd;
@@ -1174,6 +1573,13 @@ public sealed class NavDistanceField
                 cur = next;
                 curIdx = nxt;
                 continue;
+            }
+
+            if (wantExtra)
+            {
+                active.ClassifyHop(curIdx, nxt, isTransit: false, activeWarps, out float cat, out int prio, out bool unc);
+                curSegMeta.NoteSpan(active._field.SpanAt(nxt));
+                curSegMeta.NoteHop(cat, prio, unc);
             }
 
             float segEnd = travelled + stepLen;
@@ -1196,8 +1602,17 @@ public sealed class NavDistanceField
                 if (segEnd < targetArc) break;
                 float t = (targetArc - travelled) / stepLen;
                 Vector3 pt = cur + seg * t;
+                int sampleSpan = t < 0.5f ? curIdx : nxt;
                 ribbonPoints[nextRibbon] = pt;
-                ribbonHazards[nextRibbon] = active.HazardAtSample(pt, t < 0.5f ? curIdx : nxt);
+                ribbonHazards[nextRibbon] = active.HazardAtSample(pt, sampleSpan);
+                if (wantExtra)
+                {
+                    WriteSegmentExtra(ribbonExtra, nextRibbon, prevRibbonZ, pt.Z, in curSegMeta,
+                        active._field.SpanAt(sampleSpan).Clearance, available: true);
+                    prevRibbonZ = pt.Z;
+                    curSegMeta = SegmentMeta.Empty;
+                    curSegMeta.NoteSpan(active._field.SpanAt(sampleSpan));
+                }
                 nextRibbon++;
             }
 
@@ -1213,10 +1628,18 @@ public sealed class NavDistanceField
             float endHazard = curIdx >= 0
                 ? active.HazardAtSample(cur, curIdx)
                 : (active._field.TrySampleBelow(cur, out FloorSpan sEnd) ? NavField.HazardScore(sEnd) : 0f);
+            int endClearance = curIdx >= 0 ? active._field.SpanAt(curIdx).Clearance : 0;
             for (int j = nextRibbon; j < ribbonPoints.Length; j++)
             {
                 ribbonPoints[j] = cur;
                 ribbonHazards[j] = endHazard;
+                if (wantExtra)
+                {
+                    WriteSegmentExtra(ribbonExtra, j, prevRibbonZ, cur.Z, in curSegMeta, endClearance, available: true);
+                    prevRibbonZ = cur.Z;
+                    curSegMeta = SegmentMeta.Empty;
+                    if (curIdx >= 0) curSegMeta.NoteSpan(active._field.SpanAt(curIdx));
+                }
             }
         }
     }
@@ -1263,13 +1686,20 @@ public sealed class NavDistanceField
     /// </summary>
     public void SampleRouteRibbon(Vector3 origin, float spacing, Span<Vector3> ribbonPoints, Span<float> ribbonHazards,
         bool isAirborne = false)
+        => SampleRouteRibbon(origin, spacing, ribbonPoints, ribbonHazards, Span<float>.Empty, isAirborne);
+
+    /// <inheritdoc cref="SampleRouteRibbon(Vector3, float, Span{Vector3}, Span{float}, bool)"/>
+    public void SampleRouteRibbon(Vector3 origin, float spacing, Span<Vector3> ribbonPoints, Span<float> ribbonHazards,
+        Span<float> ribbonExtra, bool isAirborne = false)
     {
         if (ribbonPoints.Length == 0) return;
+        bool wantExtra = !ribbonExtra.IsEmpty;
         if (!_field.TryCell(origin, out int cx, out int cy))
         {
             float h0 = _field.TrySampleBelow(origin, out FloorSpan s0) ? NavField.HazardScore(s0) : 0f;
             ribbonPoints.Fill(origin);
             ribbonHazards.Fill(h0);
+            if (wantExtra) FillUnavailableRibbonExtra(ribbonExtra);
             return;
         }
         if (!TryResolveStartSpan(origin, cx, cy, isAirborne, out int curIdx, out Vector3 startPos, out _, out bool airborneResolved))
@@ -1277,33 +1707,200 @@ public sealed class NavDistanceField
             float h0 = _field.TrySampleBelow(origin, out FloorSpan s0) ? NavField.HazardScore(s0) : 0f;
             ribbonPoints.Fill(origin);
             ribbonHazards.Fill(h0);
+            if (wantExtra) FillUnavailableRibbonExtra(ribbonExtra);
             return;
         }
 
+        WarpLinks? warps = null;
+        if (wantExtra) _warpCache.TryGetValue(_field, out warps);
+
         Vector3 rp = startPos;
+        float prevZ = origin.Z;
         float firstRemaining = MathF.Max(0f, spacing - InitialWalkTravel(origin, startPos, airborneResolved));
         for (int i = 0; i < ribbonPoints.Length; i++)
         {
             if (i > 0)
             {
+                prevZ = rp.Z;
                 curIdx = ResolveChainedSpan(curIdx, rp);
                 if (curIdx < 0 || _dist[curIdx] >= Unreachable)
                 {
                     float h = _field.TrySampleBelow(rp, out FloorSpan s) ? NavField.HazardScore(s) : 0f;
+                    SegmentMeta stale = SegmentMeta.Empty;
                     for (int j = i; j < ribbonPoints.Length; j++)
                     {
                         ribbonPoints[j] = rp;
                         ribbonHazards[j] = h;
+                        if (wantExtra) WriteSegmentExtra(ribbonExtra, j, prevZ, rp.Z, in stale, 0, available: false);
+                        prevZ = rp.Z;
                     }
                     return;
                 }
             }
             float stepDist = i == 0 ? firstRemaining : spacing;
-            if (stepDist > 0f)
+            if (wantExtra)
+            {
+                SegmentMeta segMeta;
+                if (stepDist > 0f)
+                {
+                    rp = WalkFromSpanWithMeta(rp, curIdx, stepDist, warps, out curIdx, out segMeta);
+                }
+                else
+                {
+                    segMeta = SegmentMeta.Empty;
+                    segMeta.NoteSpan(_field.SpanAt(curIdx));
+                }
+                WriteSegmentExtra(ribbonExtra, i, prevZ, rp.Z, in segMeta, _field.SpanAt(curIdx).Clearance, available: true);
+            }
+            else if (stepDist > 0f)
+            {
                 rp = WalkFromSpan(rp, curIdx, stepDist, out curIdx);
+            }
             ribbonPoints[i] = rp;
             ribbonHazards[i] = HazardAtSample(rp, curIdx);
         }
+    }
+
+    private Vector3 WalkFromSpanWithMeta(Vector3 from, int curIdx, float lookahead, WarpLinks? warps,
+        out int endIdx, out SegmentMeta meta)
+    {
+        float[] flatWorldX = _index.FlatWorldX;
+        float[] flatWorldY = _index.FlatWorldY;
+        short[] flatFloorZ = _index.FlatFloorZ;
+        int[] nextSpan = _nextSpan;
+
+        meta = SegmentMeta.Empty;
+        meta.NoteSpan(_field.SpanAt(curIdx));
+
+        float travelled = 0f;
+        Vector3 cur = from;
+        int steps = 0;
+
+        while (travelled < lookahead && steps++ < 96)
+        {
+            int nxt = nextSpan[curIdx];
+            if (nxt < 0) break;
+
+            var next = new Vector3(flatWorldX[nxt], flatWorldY[nxt], flatFloorZ[nxt] + OriginAboveFloor);
+
+            float stepSq = (next - cur).LengthSquared();
+            if (travelled > 0f && stepSq > TransitHopDistSq) break;
+
+            ClassifyHop(curIdx, nxt, stepSq > TransitHopDistSq, warps, out float cat, out int prio, out bool unc);
+            meta.NoteSpan(_field.SpanAt(nxt));
+            meta.NoteHop(cat, prio, unc);
+
+            travelled += MathF.Sqrt(stepSq);
+            cur = next;
+            curIdx = nxt;
+        }
+        endIdx = curIdx;
+        return cur;
+    }
+
+    /// <summary>
+    /// Compute a validated world-space unit swim-exit direction toward a reachable dry shore/surface or ladder
+    /// exit when the bot is in water (<c>WaterLevel &gt; 0</c>). Returns <see cref="Vector3.Zero"/> on dry land
+    /// or when no exit is available. Zero heap allocations.
+    /// </summary>
+    public static Vector3 ComputeSwimExitDirection(Player bot, NavField? field, NavDistanceField? route, MapFeatures? features)
+    {
+        if (bot.WaterLevel <= 0 || field is null)
+            return Vector3.Zero;
+
+        Vector3 origin = bot.Origin;
+
+        // 1. Follow the active water-resolved route up to 16 hops for the first dry standable span.
+        if (route is not null && field.TryCell(origin, out int cx, out int cy)
+            && route.TryResolveStartSpan(origin, cx, cy, isAirborne: !bot.OnGround, out int curIdx, out _, out _, out _))
+        {
+            int idx = curIdx;
+            for (int hop = 0; hop < 16; hop++)
+            {
+                int nxt = route._nextSpan[idx];
+                if (nxt < 0) break;
+                ref readonly FloorSpan sp = ref field.SpanAt(nxt);
+                if (sp.Has(NavContent.Standable)
+                    && !sp.Has(NavContent.Water | NavContent.Lethal | NavContent.Void | NavContent.Harmful))
+                {
+                    var exitPos = new Vector3(
+                        route._index.FlatWorldX[nxt],
+                        route._index.FlatWorldY[nxt],
+                        route._index.FlatFloorZ[nxt] + OriginAboveFloor);
+                    Vector3 d = exitPos - origin;
+                    float lenSq = d.LengthSquared();
+                    if (lenSq > 1e-4f)
+                        return d * (1f / MathF.Sqrt(lenSq));
+                }
+                idx = nxt;
+            }
+        }
+
+        // 2. Nearby ladder volume extending above the bot's current height.
+        if (features is not null)
+        {
+            Vector3 bestLadderDir = Vector3.Zero;
+            float bestLadderDistSq = 512f * 512f;
+            IReadOnlyList<MapFeature> all = features.All;
+            for (int i = 0; i < all.Count; i++)
+            {
+                MapFeature f = all[i];
+                if (f.Kind != MapFeatureKind.Ladder || f.Maxs.Z <= origin.Z) continue;
+                var target = new Vector3(f.Centre.X, f.Centre.Y, MathF.Min(f.Maxs.Z, origin.Z + 128f));
+                Vector3 d = target - origin;
+                float dSq = d.LengthSquared();
+                if (dSq > 1e-4f && dSq < bestLadderDistSq)
+                {
+                    bestLadderDistSq = dSq;
+                    bestLadderDir = d * (1f / MathF.Sqrt(dSq));
+                }
+            }
+            if (bestLadderDir != Vector3.Zero)
+                return bestLadderDir;
+        }
+
+        // 3. Local 8-direction shore scan at 64, 128, 192 qu for nearest dry standable span.
+        ReadOnlySpan<float> dxs = stackalloc float[] { 1f, 0.7071f, 0f, -0.7071f, -1f, -0.7071f, 0f, 0.7071f };
+        ReadOnlySpan<float> dys = stackalloc float[] { 0f, 0.7071f, 1f, 0.7071f, 0f, -0.7071f, -1f, -0.7071f };
+        ReadOnlySpan<float> radii = stackalloc float[] { 64f, 128f, 192f };
+        float bestScore = float.MaxValue;
+        Vector3 bestDir = Vector3.Zero;
+        for (int ri = 0; ri < radii.Length; ri++)
+        {
+            float r = radii[ri];
+            for (int d = 0; d < 8; d++)
+            {
+                var probe = new Vector3(origin.X + dxs[d] * r, origin.Y + dys[d] * r, origin.Z + BotNavigation.JumpStepHeight);
+                if (!field.TryCell(probe, out int pcx, out int pcy)) continue;
+                ReadOnlySpan<FloorSpan> col = field.Column(pcx, pcy);
+                for (int si = 0; si < col.Length; si++)
+                {
+                    FloorSpan sp = col[si];
+                    if (!sp.Has(NavContent.Standable)
+                        || sp.Has(NavContent.Water | NavContent.Lethal | NavContent.Void | NavContent.Harmful))
+                        continue;
+                    float shoreZ = sp.FloorZ + OriginAboveFloor;
+                    if (shoreZ > origin.Z + 96f || shoreZ < origin.Z - 96f) continue;
+                    Vector3 centre = field.CellCentre(pcx, pcy);
+                    var cand = new Vector3(centre.X, centre.Y, shoreZ);
+                    float score = route is not null ? route.DistanceAt(cand) : (cand - origin).Length();
+                    if (score >= Unreachable) score = 1e6f + (cand - origin).Length();
+                    if (score < bestScore)
+                    {
+                        Vector3 delta = cand - origin;
+                        float lenSq = delta.LengthSquared();
+                        if (lenSq > 1e-4f)
+                        {
+                            bestScore = score;
+                            bestDir = delta * (1f / MathF.Sqrt(lenSq));
+                        }
+                    }
+                }
+            }
+            if (bestDir != Vector3.Zero)
+                return bestDir;
+        }
+        return Vector3.Zero;
     }
 
     private Vector3 WalkFromSpan(Vector3 from, int curIdx, float lookahead, out int endIdx)

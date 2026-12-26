@@ -6,19 +6,24 @@ using Mode = Godot.Viewport.Scaling3DModeEnum;
 
 namespace VortexArena.Game.Client;
 
-/// <summary>Owns the root's 3D buffer settings for one playable match. Canvas layers and
-/// independent portal, water and editor viewports keep their own output sizes.</summary>
+/// <summary>Owns the root's 3D buffer settings (<c>r_viewscale</c>, <c>r_upscaler</c>, and live
+/// <c>vid_samples</c> MSAA with FSR 2.2 override) for one playable match. Canvas layers and independent
+/// portal, water, menu, and editor viewports keep their own output sizes.</summary>
 internal sealed class GameRenderScale : IDisposable
 {
+    private static GameRenderScale? s_active;
+    private static bool? s_supportsFsr;
+
     private readonly Viewport _view;
     private readonly CvarService _cvars;
-    private readonly Viewport.Msaa _msaa;
-    private readonly Mode _mode;
-    private readonly float _scale;
     private volatile bool _disposed;
 
+    /// <summary>True while a playable match owns the root viewport's 3D render scale and MSAA.</summary>
+    public static bool IsActive => s_active is not null;
+
     // Use the active renderer after driver fallback, never the project preference or GPU vendor.
-    public static bool SupportsFsr => DisplayServer.GetName() != "headless"
+    // Cached because UI visibility predicates (SettingsData.cs) query this repeatedly.
+    public static bool SupportsFsr => s_supportsFsr ??= DisplayServer.GetName() != "headless"
         && RenderingServer.GetCurrentRenderingMethod() == "forward_plus"
         && RenderingServer.GetRenderingDevice() is not null;
 
@@ -26,16 +31,14 @@ internal sealed class GameRenderScale : IDisposable
     {
         _view = view;
         _cvars = cvars;
-        _msaa = view.Msaa3D;
-        _mode = view.Scaling3DMode;
-        _scale = view.Scaling3DScale;
+        s_active = this;
         _cvars.Changed += OnChanged;
         Apply();
     }
 
     private void OnChanged(string name)
     {
-        if (!_disposed && name is "r_viewscale" or "r_upscaler")
+        if (!_disposed && name is "r_viewscale" or "r_upscaler" or "vid_samples")
             Callable.From(Apply).CallDeferred(); // shared cvars may be written by the sim thread
     }
 
@@ -56,8 +59,9 @@ internal sealed class GameRenderScale : IDisposable
             _ => Mode.Bilinear,
         };
 
-        // FSR2 already anti-aliases. Avoid paying for the project's 4x MSAA as well.
-        var msaa = resolved.DisableMsaa ? Viewport.Msaa.Disabled : _msaa;
+        // FSR2 already anti-aliases; override live vid_samples to Disabled only while FSR2 is active.
+        Viewport.Msaa liveMsaa = PictureSettings.CurrentMsaa(_cvars);
+        Viewport.Msaa msaa = resolved.DisableMsaa ? Viewport.Msaa.Disabled : liveMsaa;
         if (_view.Scaling3DScale == resolved.Scale && _view.Scaling3DMode == mode && _view.Msaa3D == msaa)
             return;
         Set(resolved.Scale, mode, msaa);
@@ -77,7 +81,9 @@ internal sealed class GameRenderScale : IDisposable
             return;
         _disposed = true;
         _cvars.Changed -= OnChanged;
+        if (ReferenceEquals(s_active, this))
+            s_active = null;
         if (GodotObject.IsInstanceValid(_view))
-            Set(_scale, _mode, _msaa);
+            Set(1f, Mode.Bilinear, PictureSettings.CurrentMsaa(_cvars));
     }
 }

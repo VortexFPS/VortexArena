@@ -83,17 +83,6 @@ public sealed partial class MenuStage
         env.FogEnabled = q == Low && _def.Fog > 0f;
     }
 
-    /// <summary>Set the size the world is drawn at (r_viewscale). While the scene is up that is what the viewport
-    /// goes back to afterwards: the scene has its own.</summary>
-    public static void WorldScale(Viewport vp, float scale)
-    {
-        // FidelityFX Super Resolution keeps edges sharper than a plain enlargement, on the renderer that has it.
-        var mode = scale < 1f && RenderingServer.GetCurrentRenderingMethod() == "forward_plus"
-            ? Viewport.Scaling3DModeEnum.Fsr : Viewport.Scaling3DModeEnum.Bilinear;
-        if (s_before is { } b) s_before = b with { Scale = scale, Mode = mode };
-        else (vp.Scaling3DScale, vp.Scaling3DMode) = (scale, mode);
-    }
-
     /// <summary>Set the anti-aliasing of the world (vid_samples). The scene never uses more than its quality is
     /// meant to cost, and none when the player turned it off.</summary>
     public static void WorldSamples(Viewport vp, Viewport.Msaa samples)

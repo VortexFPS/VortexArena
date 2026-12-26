@@ -63,4 +63,26 @@ public sealed class RenderScalePolicyTests
         Assert.Equal(RenderUpscalerMode.Bilinear, s.Mode);
         Assert.False(s.DisableMsaa);
     }
+
+    [Fact]
+    public void RenderScaleOwnership_AndDisplayFramebufferThreadSafety_ContractsHold()
+    {
+        string repoRoot = TestPaths.RepoRoot;
+        string pictureSrc = System.IO.File.ReadAllText(System.IO.Path.Combine(repoRoot, "game", "client", "PictureSettings.cs"));
+        string scaleSrc = System.IO.File.ReadAllText(System.IO.Path.Combine(repoRoot, "game", "client", "GameRenderScale.cs"));
+        string fbSrc = System.IO.File.ReadAllText(System.IO.Path.Combine(repoRoot, "game", "client", "DisplayFramebuffer.cs"));
+
+        // PictureSettings must never scale the root viewport or stomp on GameRenderScale's MSAA override.
+        Assert.DoesNotContain("WorldScale(", pictureSrc, System.StringComparison.Ordinal);
+        Assert.DoesNotContain("\"r_viewscale\"", pictureSrc, System.StringComparison.Ordinal);
+        Assert.Contains("if (!GameRenderScale.IsActive)", pictureSrc, System.StringComparison.Ordinal);
+
+        // GameRenderScale listens to live vid_samples and caches SupportsFsr.
+        Assert.Contains("\"vid_samples\"", scaleSrc, System.StringComparison.Ordinal);
+        Assert.Contains("s_supportsFsr ??=", scaleSrc, System.StringComparison.Ordinal);
+
+        // DisplayFramebuffer publishes Active+NeedsInverse atomically via Volatile before off-thread PreEncode reads it.
+        Assert.Contains("Volatile.Write(ref s_state", fbSrc, System.StringComparison.Ordinal);
+        Assert.Contains("Volatile.Read(ref s_state)", fbSrc, System.StringComparison.Ordinal);
+    }
 }

@@ -1,4 +1,5 @@
 using System;
+using System.Threading;
 using Godot;
 
 namespace VortexArena.Game.Client;
@@ -25,11 +26,17 @@ public static class DisplayFramebuffer
     /// <summary>Global shader parameter: 1 while the 3D buffer holds display values, 0 for linear light.</summary>
     public static readonly StringName Uniform = "dp_framebuffer";
 
+    // Atomic state bitmask published via Volatile.Write/Read so off-thread PreEncode readers never observe
+    // Active=true before the rendering-method flag has been resolved on the main thread.
+    // Bits: bit 0 = Active, bit 1 = NeedsInverseKnown, bit 2 = NeedsInverse.
+    private const int FlagActive = 1;
+    private const int FlagNeedsKnown = 2;
+    private const int FlagNeedsInverse = 4;
+    private static int s_state;
+
     /// <summary>True while a legacy session has the 3D buffer on display values. Read where a shader is
     /// generated or a colour is handed to the engine; never true in the native game.</summary>
-    public static bool Active { get; private set; }
-
-    private static int s_needsInverse = -1;
+    public static bool Active => (Volatile.Read(ref s_state) & FlagActive) != 0;
 
     /// <summary>True when the active rendering backend renders 3D in linear space and applies a linear→sRGB
     /// output encode (Vulkan Forward+ / Mobile), requiring <see cref="InverseOutputTable"/> to cancel it.
@@ -40,16 +47,30 @@ public static class DisplayFramebuffer
     {
         get
         {
-            int v = s_needsInverse;
-            if (v < 0)
+            int state = Volatile.Read(ref s_state);
+            if ((state & FlagNeedsKnown) == 0)
             {
-                string method = RenderingServer.GetCurrentRenderingMethod() ?? "";
-                v = (method.Equals("forward_plus", StringComparison.OrdinalIgnoreCase)
-                     || method.Equals("mobile", StringComparison.OrdinalIgnoreCase)) ? 1 : 0;
-                s_needsInverse = v;
+                bool needs = ComputeNeedsInverseOnMainThread();
+                int bits = FlagNeedsKnown | (needs ? FlagNeedsInverse : 0);
+                // Publish NeedsKnown + NeedsInverse atomically while preserving current Active bit.
+                int prev, next;
+                do
+                {
+                    prev = Volatile.Read(ref s_state);
+                    next = (prev & FlagActive) | bits;
+                }
+                while (Interlocked.CompareExchange(ref s_state, next, prev) != prev);
+                return needs;
             }
-            return v != 0;
+            return (state & FlagNeedsInverse) != 0;
         }
+    }
+
+    private static bool ComputeNeedsInverseOnMainThread()
+    {
+        string method = RenderingServer.GetCurrentRenderingMethod() ?? "";
+        return method.Equals("forward_plus", StringComparison.OrdinalIgnoreCase)
+            || method.Equals("mobile", StringComparison.OrdinalIgnoreCase);
     }
 
     public static void ReleaseStaticResources()
@@ -59,9 +80,14 @@ public static class DisplayFramebuffer
 
     public static void Set(bool on)
     {
-        Active = on;
-        // Cache rendering method on the main thread so off-thread PreEncode never calls RenderingServer.
-        _ = NeedsInverseOutputTable;
+        // Resolve NeedsInverse BEFORE publishing Active = true so off-thread PreEncode never calls
+        // RenderingServer.GetCurrentRenderingMethod() off the main thread.
+        int state = Volatile.Read(ref s_state);
+        bool needs = (state & FlagNeedsKnown) != 0
+            ? (state & FlagNeedsInverse) != 0
+            : ComputeNeedsInverseOnMainThread();
+        int next = FlagNeedsKnown | (needs ? FlagNeedsInverse : 0) | (on ? FlagActive : 0);
+        Volatile.Write(ref s_state, next);
         WorldTint.EnsureRegistered();
         RenderingServer.GlobalShaderParameterSet(Uniform, on ? 1f : 0f);
     }
@@ -117,7 +143,11 @@ public static class DisplayFramebuffer
     /// </summary>
     internal static void PreEncode(Texture2D? texture, Image? sourceImage)
     {
-        if (!Active || !NeedsInverseOutputTable || texture is null || sourceImage is null || sourceImage.IsEmpty()) return;
+        // Read the atomic state snapshot directly: never enter the lazy RenderingServer getter off-thread.
+        int state = Volatile.Read(ref s_state);
+        if ((state & (FlagActive | FlagNeedsKnown | FlagNeedsInverse)) != (FlagActive | FlagNeedsKnown | FlagNeedsInverse)
+            || texture is null || sourceImage is null || sourceImage.IsEmpty())
+            return;
         if (s_encoded.TryGetValue(texture, out _)) return;
         Image work = sourceImage;
         bool cloned = false;

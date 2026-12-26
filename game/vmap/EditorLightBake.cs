@@ -226,11 +226,11 @@ public static class EditorLightBake
     /// <summary>Samples repaired by the last fill pass (diagnostics).</summary>
     public static int FilledSamples { get; private set; }
 
-    /// <summary>Set <see cref="EncodeRange"/> from a completed bake's value distribution.</summary>
-    private static void MeasureEncodeRange(Color[] values)
+    /// <summary>Compute <see cref="EncodeRange"/> from a completed bake's value distribution without publishing it early.</summary>
+    private static float MeasureEncodeRange(Color[] values)
     {
         if (values.Length == 0)
-            return;
+            return EncodeRange;
         var mags = new float[values.Length];
         for (int i = 0; i < values.Length; i++)
             mags[i] = MathF.Max(values[i].R, MathF.Max(values[i].G, values[i].B));
@@ -238,7 +238,7 @@ public static class EditorLightBake
         // p99, not the maximum: a handful of luxels sitting on top of an emitter would otherwise set the
         // range for the whole map and push everything else into the noise floor.
         float p99 = mags[(int)(0.99f * (mags.Length - 1))];
-        EncodeRange = Math.Clamp(p99, 1f, 100000f);
+        return Math.Clamp(p99, 1f, 100000f);
     }
 
     // ---- dirtmapping (q3map2 -dirty) --------------------------------------------------------------
@@ -311,10 +311,13 @@ public static class EditorLightBake
             NVec3 dir = NVec3.Normalize(
                 side * (rxy * MathF.Cos(phi)) + up * (rxy * MathF.Sin(phi)) + normal * z);
 
-            System.Threading.Interlocked.Increment(ref RaysTraced);
             if (!shadows.IsOccluded(from, from + dir * DirtDepth))
                 open++;
         }
+        if (t_useLocalBounce)
+            t_localRays += DirtRays;
+        else
+            System.Threading.Interlocked.Add(ref RaysTraced, DirtRays);
 
         float openness = (float)open / DirtRays;
         return 1f - _dirtStrength * (1f - openness);
@@ -326,11 +329,14 @@ public static class EditorLightBake
     {
         public Grid(IReadOnlyList<BakedLight> lights)
         {
-            Lights = lights;
+            // Snapshot to an immutable array so later calls to EditorLighting.SuppressBakeLights() on the main
+            // thread can never clear or mutate the collection while a background bake worker indexes Lights[i].
+            BakedLight[] snapshot = lights is BakedLight[] arr ? arr : lights.ToArray();
+            Lights = snapshot;
             var suns = new List<int>();
-            for (int i = 0; i < lights.Count; i++)
+            for (int i = 0; i < snapshot.Length; i++)
             {
-                BakedLight l = lights[i];
+                BakedLight l = snapshot[i];
 
                 // A SUN has no position and infinite reach, so it cannot go in a position index at all.
                 // Putting one in anyway is not merely wasteful: Range is float.MaxValue, and
@@ -384,7 +390,46 @@ public static class EditorLightBake
     /// bake on every edit, is both slow and a visible downgrade: the world flashes to flatter lighting the
     /// instant you nudge a brush, which reads as the editor breaking the map.
     /// </summary>
-    private static readonly Dictionary<(int, int, int), (NVec3 Sum, int Count)> _cache = new();
+    private sealed class BakeCacheSnapshot
+    {
+        public readonly Dictionary<(int, int, int), (NVec3 Sum, int Count)> Cells;
+        public readonly Dictionary<(int, int, int), NVec3> Exact;
+        public readonly Dictionary<(int, int, int), NVec3> ExactDir;
+
+        public BakeCacheSnapshot(int exactCapacity = 0, int cellCapacity = 0)
+        {
+            Exact = new Dictionary<(int, int, int), NVec3>(exactCapacity);
+            ExactDir = new Dictionary<(int, int, int), NVec3>(exactCapacity);
+            Cells = new Dictionary<(int, int, int), (NVec3 Sum, int Count)>(cellCapacity);
+        }
+
+        public BakeCacheSnapshot(BakeCacheSnapshot other)
+        {
+            Exact = new Dictionary<(int, int, int), NVec3>(other.Exact);
+            ExactDir = new Dictionary<(int, int, int), NVec3>(other.ExactDir);
+            Cells = new Dictionary<(int, int, int), (NVec3 Sum, int Count)>(other.Cells);
+        }
+
+        public void Add(NVec3 positionQuake, Color color, NVec3 lightDir)
+        {
+            (int, int, int) exactKey = ExactKey(positionQuake);
+            var rgb = new NVec3(color.R, color.G, color.B);
+            Exact[exactKey] = rgb;
+            ExactDir[exactKey] = lightDir;
+
+            var cellKey = (
+                (int)MathF.Floor(positionQuake.X / CacheCell),
+                (int)MathF.Floor(positionQuake.Y / CacheCell),
+                (int)MathF.Floor(positionQuake.Z / CacheCell));
+            Cells.TryGetValue(cellKey, out (NVec3 Sum, int Count) acc);
+            Cells[cellKey] = (acc.Sum + rgb, acc.Count + 1);
+        }
+    }
+
+    private static readonly object _publishGate = new();
+    private static BakeCacheSnapshot? _publishedCache;
+    private static BakeCacheSnapshot? _stagingCache;
+    private static int _publishedCacheGen;
 
     private static bool _cacheMode;
 
@@ -396,7 +441,10 @@ public static class EditorLightBake
     private const float CacheCell = 64f;
 
     /// <summary>True when a completed bake is available to resample.</summary>
-    public static bool CacheReady => _cache.Count > 0;
+    public static bool CacheReady => Volatile.Read(ref _publishedCache) is { Cells.Count: > 0 };
+
+    /// <summary>Monotonic generation incremented every time the published vertex-bake cache changes.</summary>
+    public static int CacheGeneration => Volatile.Read(ref _publishedCacheGen);
 
     /// <summary>True when this build is resampling the retained bake rather than computing one.</summary>
     public static bool Resampling => _cacheMode;
@@ -463,42 +511,66 @@ public static class EditorLightBake
     /// <summary>The vertices captured by the last deferred build.</summary>
     public static SampleSet? Captured { get; private set; }
 
-    /// <summary>Begin a capture for a build of roughly <paramref name="capacity"/> vertices.</summary>
-    public static void BeginCapture(int capacity) => Captured = new SampleSet(capacity);
+    private static Action<SampleSet>? _capture;
 
-    /// <summary>Record one vertex for the background bake.</summary>
-    public static void Capture(NVec3 position, NVec3 normal, Color albedo) =>
-        Capture(position, normal, normal, albedo);
+    /// <summary>Begin a capture for a build of roughly <paramref name="capacity"/> vertices.</summary>
+    public static void BeginCapture(int capacity)
+    {
+        Captured = new SampleSet(capacity);
+        _capture = null;
+    }
+
+    /// <summary>Leave the capture itself to the bake's worker: <paramref name="capture"/> calls
+    /// <see cref="Capture"/> for every vertex of the finished build.</summary>
+    public static void CaptureLater(Action<SampleSet> capture) => _capture = capture;
+
+    /// <summary>Release any staged deferred capture buffers (e.g. when a staged world build is canceled before
+    /// launching <see cref="RunBackground"/>) so large SampleSets and cell closures are not retained statically.</summary>
+    public static void DiscardCapture()
+    {
+        Captured = null;
+        _capture = null;
+    }
+
+    /// <summary>
+    /// True while the world has no light of its own yet, because its first bake still runs. The world shader then
+    /// shows plain textures at full light instead of black. It ends when that bake has been put on the world.
+    /// </summary>
+    public static bool WorldUnlit { get; private set; }
+
+    /// <summary>A world was just built from the bake: note whether there was any light to build it with.</summary>
+    public static void NoteWorldBuilt(bool baking) => WorldUnlit = baking && !CacheReady;
+
+    /// <summary>Polled each frame: the finished bake is on the world, so its light may show.</summary>
+    public static void UpdateWorldUnlit()
+    {
+        if (WorldUnlit && CacheReady && !BakeRunning && !BakeFinished && VmapMapBuilder.RecolorRemaining == 0)
+            WorldUnlit = false;
+    }
 
     /// <summary>Record one vertex for the background bake, with both of its normals.</summary>
-    public static void Capture(NVec3 position, NVec3 shadeNormal, NVec3 geoNormal, Color albedo)
+    public static void Capture(SampleSet set, NVec3 position, NVec3 shadeNormal, NVec3 geoNormal, Color albedo)
     {
-        SampleSet? set = Captured;
-        if (set is null)
+        set.Offered++;
+
+        // DEDUPE, and it is nearly free information: a finished bake is read back out of a cache keyed
+        // by quarter-unit POSITION (see CacheStore/ExactKey), so two captured vertices at the same point
+        // can only ever yield one answer — but without this each was first traced against every light in
+        // the map. The luxel clipper fans every grid piece independently, so a large face emits about six
+        // copies of each of its grid corners. On stormkeep that was 163.6M shadow rays to compute a
+        // result that a fraction of them determines.
+        //
+        // Coincident vertices with DIFFERENT normals (a wall meeting a floor) collapse to one sample,
+        // which is what already happened: they both wrote the same cache key and the last one won. This
+        // picks the first instead of the last — the same arbitrary choice, made once instead of twice.
+        // Keying the cache by position AND normal would fix that properly; it is a separate change.
+        if (!set.Seen.Add(ExactKey(position)))
             return;
-        lock (set)
-        {
-            set.Offered++;
 
-            // DEDUPE, and it is nearly free information: a finished bake is read back out of a cache keyed
-            // by quarter-unit POSITION (see CacheStore/ExactKey), so two captured vertices at the same point
-            // can only ever yield one answer — but without this each was first traced against every light in
-            // the map. The luxel clipper fans every grid piece independently, so a large face emits about six
-            // copies of each of its grid corners. On stormkeep that was 163.6M shadow rays to compute a
-            // result that a fraction of them determines.
-            //
-            // Coincident vertices with DIFFERENT normals (a wall meeting a floor) collapse to one sample,
-            // which is what already happened: they both wrote the same cache key and the last one won. This
-            // picks the first instead of the last — the same arbitrary choice, made once instead of twice.
-            // Keying the cache by position AND normal would fix that properly; it is a separate change.
-            if (!set.Seen.Add(ExactKey(position)))
-                return;
-
-            set.Positions.Add(position);
-            set.Normals.Add(shadeNormal);
-            set.GeoNormals.Add(geoNormal);
-            set.Albedos.Add(albedo);
-        }
+        set.Positions.Add(position);
+        set.Normals.Add(shadeNormal);
+        set.GeoNormals.Add(geoNormal);
+        set.Albedos.Add(albedo);
     }
 
     /// <summary>Vertices offered to the last capture, before dedupe (diagnostics).</summary>
@@ -519,16 +591,29 @@ public static class EditorLightBake
     private static volatile string _phase = "";
 
     /// <summary>True while a background bake is running.</summary>
-    public static bool BakeRunning => Volatile.Read(ref _running) != 0;
+    public static bool BakeRunning => Volatile.Read(ref _activeWorkers) > 0;
 
     /// <summary>True once a background bake has finished and its result is waiting to be shown.</summary>
     public static bool BakeFinished => Volatile.Read(ref _finished) != 0;
+
+    /// <summary>Atomic check under <see cref="_publishGate"/>: true while any background bake worker is active
+    /// OR a completed bake result has not yet been acknowledged via <see cref="ClearFinished"/>. Eliminates the
+    /// lock-free observation gap between decrementing <c>_activeWorkers</c> and publishing <c>_finished</c>.</summary>
+    public static bool BakeBusy
+    {
+        get
+        {
+            lock (_publishGate)
+                return Volatile.Read(ref _activeWorkers) > 0 || Volatile.Read(ref _finished) != 0;
+        }
+    }
 
     /// <summary>Acknowledge a finished bake (the caller is about to rebuild the world from it).</summary>
     public static void ClearFinished() => Volatile.Write(ref _finished, 0);
 
     private static int _progress;
-    private static int _running;
+    private static int _activeWorkers;
+    private static int _bakeGen;
     private static int _finished;
     private static int _cancel;
     private static VmapLightmapAtlas? _finishedAtlas;
@@ -558,7 +643,9 @@ public static class EditorLightBake
 
         Dictionary<(int BrushId, int FaceIndex), Color> chartAlbedos =
             ResolveChartAlbedos(doc, atlas, albedoLookup);
-        BakeAtlasCore(atlas, chartAlbedos, trackProgress: false);
+        float range = BakeAtlasCore(atlas, chartAlbedos, trackProgress: false, checkCancel: false);
+        lock (_publishGate)
+            EncodeRange = range;
         return atlas;
     }
 
@@ -569,21 +656,31 @@ public static class EditorLightBake
     /// </summary>
     public static async System.Threading.Tasks.Task RunBackgroundLightmapAtlas(
         VmapLightmapAtlas atlas,
-        IReadOnlyDictionary<(int BrushId, int FaceIndex), Color>? chartAlbedos = null)
+        IReadOnlyDictionary<(int BrushId, int FaceIndex), Color>? chartAlbedos = null,
+        Func<EditorShadowTrace>? buildShadows = null)
     {
         ArgumentNullException.ThrowIfNull(atlas);
         if (atlas.IsEmpty || _grid is null)
         {
-            Interlocked.Exchange(ref _finishedAtlas, atlas);
-            Volatile.Write(ref _finished, 1);
+            lock (_publishGate)
+            {
+                Interlocked.Exchange(ref _finishedAtlas, atlas);
+                Volatile.Write(ref _finished, 1);
+            }
             return;
         }
 
-        _armed = false;     // the worker lights these; a world build meanwhile must not
-        Volatile.Write(ref _running, 1);
-        Volatile.Write(ref _progress, 0);
-        Volatile.Write(ref _cancel, 0);
-        Interlocked.Exchange(ref _finishedAtlas, null);
+        int gen;
+        lock (_publishGate)
+        {
+            gen = Interlocked.Increment(ref _bakeGen);
+            _armed = false;     // the worker lights these; a world build meanwhile must not
+            Interlocked.Increment(ref _activeWorkers);
+            Volatile.Write(ref _progress, 0);
+            Volatile.Write(ref _cancel, 0);
+            Volatile.Write(ref _finished, 0);
+            Interlocked.Exchange(ref _finishedAtlas, null);
+        }
 
         VmapLightmapChart[] ordered = atlas.GetOrderedCharts();
         int totalLuxels = 0;
@@ -594,20 +691,41 @@ public static class EditorLightBake
         CapturedUnique = totalLuxels;
         _phase = "direct";
 
+        bool workerDecremented = false;
         try
         {
+            float bakedRange = EncodeRange;
             await System.Threading.Tasks.Task.Run(() =>
             {
-                BakeAtlasCore(atlas, chartAlbedos, trackProgress: true);
+                if (buildShadows is not null && Volatile.Read(ref _cancel) == 0 && Volatile.Read(ref _bakeGen) == gen)
+                    _shadows = buildShadows();
+                if (Volatile.Read(ref _cancel) == 0 && Volatile.Read(ref _bakeGen) == gen)
+                    bakedRange = BakeAtlasCore(atlas, chartAlbedos, trackProgress: true);
             }).ConfigureAwait(false);
 
-            if (Volatile.Read(ref _cancel) == 0)
-                Interlocked.Exchange(ref _finishedAtlas, atlas);
+            // Publish results BEFORE decrementing _activeWorkers and setting _finished inside _publishGate
+            // so any observer seeing BakeRunning == false or BakeFinished == true already sees the published atlas.
+            lock (_publishGate)
+            {
+                if (Volatile.Read(ref _cancel) == 0 && Volatile.Read(ref _bakeGen) == gen)
+                {
+                    EncodeRange = bakedRange;
+                    Interlocked.Exchange(ref _finishedAtlas, atlas);
+                    Interlocked.Decrement(ref _activeWorkers);
+                    workerDecremented = true;
+                    Volatile.Write(ref _finished, 1);
+                }
+                else
+                {
+                    Interlocked.Decrement(ref _activeWorkers);
+                    workerDecremented = true;
+                }
+            }
         }
         finally
         {
-            Volatile.Write(ref _running, 0);
-            Volatile.Write(ref _finished, 1);
+            if (!workerDecremented)
+                Interlocked.Decrement(ref _activeWorkers);
         }
     }
 
@@ -643,14 +761,15 @@ public static class EditorLightBake
         return result;
     }
 
-    private static void BakeAtlasCore(
+    private static float BakeAtlasCore(
         VmapLightmapAtlas atlas,
         IReadOnlyDictionary<(int BrushId, int FaceIndex), Color>? chartAlbedos,
-        bool trackProgress)
+        bool trackProgress,
+        bool checkCancel = true)
     {
         VmapLightmapChart[] ordered = atlas.GetOrderedCharts();
         if (ordered.Length == 0)
-            return;
+            return EncodeRange;
 
         var chartLights = new NVec3[ordered.Length][];
         var chartDeluxes = new NVec3[ordered.Length][];
@@ -662,7 +781,7 @@ public static class EditorLightBake
         _phase = "direct";
         RunBudgeted(ordered.Length, c =>
         {
-            if (Volatile.Read(ref _cancel) != 0)
+            if (checkCancel && Volatile.Read(ref _cancel) != 0)
                 return;
 
             VmapLightmapChart chart = ordered[c];
@@ -680,7 +799,7 @@ public static class EditorLightBake
                 : _greyAlbedo;
             float bounceAreaScale = Math.Clamp(chart.LuxelArea / baseLuxelArea, 0.01f, 64f);
 
-            for (int ly = 0; ly < h && Volatile.Read(ref _cancel) == 0; ly++)
+            for (int ly = 0; ly < h && (!checkCancel || Volatile.Read(ref _cancel) == 0); ly++)
             {
                 int row = ly * w;
                 for (int lx = 0; lx < w; lx++)
@@ -706,8 +825,8 @@ public static class EditorLightBake
                 Interlocked.Add(ref _progress, count);
         });
 
-        if (Volatile.Read(ref _cancel) != 0)
-            return;
+        if (checkCancel && Volatile.Read(ref _cancel) != 0)
+            return EncodeRange;
 
         // Pass 2: Multi-bounce radiosity gather scaled by each luxel's dirt factor.
         _phase = "bounce";
@@ -715,7 +834,7 @@ public static class EditorLightBake
         {
             RunBudgeted(ordered.Length, c =>
             {
-                if (Volatile.Read(ref _cancel) != 0)
+                if (checkCancel && Volatile.Read(ref _cancel) != 0)
                     return;
 
                 VmapLightmapChart chart = ordered[c];
@@ -724,7 +843,7 @@ public static class EditorLightBake
                 NVec3[] lights = chartLights[c];
                 float[] dirts = chartDirts[c];
 
-                for (int ly = 0; ly < h && Volatile.Read(ref _cancel) == 0; ly++)
+                for (int ly = 0; ly < h && (!checkCancel || Volatile.Read(ref _cancel) == 0); ly++)
                 {
                     int row = ly * w;
                     for (int lx = 0; lx < w; lx++)
@@ -748,14 +867,18 @@ public static class EditorLightBake
             Interlocked.Add(ref _progress, total);
         }
 
-        if (Volatile.Read(ref _cancel) != 0)
-            return;
+        if (checkCancel && Volatile.Read(ref _cancel) != 0)
+            return EncodeRange;
 
         // Pass 3: Chart-local buried/seam luxel repair (never crosses walls into neighboring faces).
         _phase = "finalize";
         int totalFilled = 0;
+        NVec3[] nextLightsScratch = [];
+        NVec3[] nextDeluxesScratch = [];
+        bool[] nextBuriedScratch = [];
         for (int c = 0; c < ordered.Length; c++)
-            totalFilled += FillBuriedChartLuxels(ordered[c], chartLights[c], chartDeluxes[c], chartBuried[c]);
+            totalFilled += FillBuriedChartLuxels(ordered[c], chartLights[c], chartDeluxes[c], chartBuried[c],
+                ref nextLightsScratch, ref nextDeluxesScratch, ref nextBuriedScratch);
         FilledSamples = totalFilled;
 
         var lightDict = new Dictionary<(int BrushId, int FaceIndex), NVec3[]>(ordered.Length);
@@ -768,7 +891,7 @@ public static class EditorLightBake
         }
 
         atlas.EncodeSamples(lightDict, deluxeDict);
-        EncodeRange = atlas.EncodeRange;
+        return atlas.EncodeRange;
     }
 
     /// <summary>
@@ -777,20 +900,25 @@ public static class EditorLightBake
     /// bleeds black seams while legitimately dark rooms remain dark.
     /// </summary>
     private static int FillBuriedChartLuxels(
-        VmapLightmapChart chart, NVec3[] lights, NVec3[] deluxes, bool[] buried)
+        VmapLightmapChart chart, NVec3[] lights, NVec3[] deluxes, bool[] buried,
+        ref NVec3[] nextLights, ref NVec3[] nextDeluxes, ref bool[] nextBuried)
     {
         int w = chart.Width;
         int h = chart.Height;
+        int count = lights.Length;
         int filled = 0;
-        var nextLights = new NVec3[lights.Length];
-        var nextDeluxes = new NVec3[deluxes.Length];
-        var nextBuried = new bool[buried.Length];
+        if (nextLights.Length < count)
+        {
+            nextLights = new NVec3[count];
+            nextDeluxes = new NVec3[count];
+            nextBuried = new bool[count];
+        }
 
         for (int pass = 0; pass < 4; pass++)
         {
-            Array.Copy(lights, nextLights, lights.Length);
-            Array.Copy(deluxes, nextDeluxes, deluxes.Length);
-            Array.Copy(buried, nextBuried, buried.Length);
+            Array.Copy(lights, nextLights, count);
+            Array.Copy(deluxes, nextDeluxes, count);
+            Array.Copy(buried, nextBuried, count);
             int passFilled = 0;
 
             for (int ly = 0; ly < h; ly++)
@@ -845,9 +973,9 @@ public static class EditorLightBake
             if (passFilled == 0)
                 break;
 
-            Array.Copy(nextLights, lights, lights.Length);
-            Array.Copy(nextDeluxes, deluxes, deluxes.Length);
-            Array.Copy(nextBuried, buried, buried.Length);
+            Array.Copy(nextLights, lights, count);
+            Array.Copy(nextDeluxes, deluxes, count);
+            Array.Copy(nextBuried, buried, count);
             filled += passFilled;
         }
 
@@ -862,11 +990,18 @@ public static class EditorLightBake
     /// that tears the scene down while minutes of ray tracing are still in flight is a process that looks
     /// hung to whoever is closing it.
     /// </summary>
-    public static void Cancel()
+    public static void Cancel(bool wait = false)
     {
-        if (!BakeRunning)
+        lock (_publishGate)
+        {
+            Interlocked.Increment(ref _bakeGen);
+            Volatile.Write(ref _cancel, 1);
+            Volatile.Write(ref _finished, 0);
+            Interlocked.Exchange(ref _finishedAtlas, null);
+        }
+        DiscardCapture();
+        if (!wait || !BakeRunning)
             return;
-        Volatile.Write(ref _cancel, 1);
         for (int i = 0; i < 100 && BakeRunning; i++)
             Thread.Sleep(10);
     }
@@ -879,49 +1014,75 @@ public static class EditorLightBake
     /// thread is an unresponsive window that looks exactly like a hang, which is precisely what it was.
     /// The editor keeps rendering the previous lighting while this runs.
     /// </summary>
-    public static async System.Threading.Tasks.Task RunBackground()
+    public static async System.Threading.Tasks.Task RunBackground(Func<EditorShadowTrace>? buildShadows = null)
     {
         SampleSet? set = Captured;
-        if (set is null || set.Count == 0 || _grid is null)
+        Action<SampleSet>? capture = _capture;
+        Captured = null;
+        _capture = null;
+        if (set is null || (set.Count == 0 && capture is null) || _grid is null)
         {
-            Volatile.Write(ref _finished, 1);
+            lock (_publishGate)
+                Volatile.Write(ref _finished, 1);
             return;
         }
 
-        _armed = false;     // the worker lights these; a world build meanwhile must not
-        Volatile.Write(ref _running, 1);
-        Volatile.Write(ref _progress, 0);
-        Volatile.Write(ref _cancel, 0);
-        // The bar covers EVERYTHING the worker does. Counting only the direct pass made it hit 100% and
-        // then sit there through the whole bounce gather and finalize — a full bar that is still working is
-        // indistinguishable from a hang, which is the exact confusion a progress bar exists to remove.
-        ProgressTotal = set.Count * (_bounceWanted ? 2 : 1);
-        CapturedOffered = set.Offered;
-        CapturedUnique = set.Count;
+        int gen;
+        lock (_publishGate)
+        {
+            gen = Interlocked.Increment(ref _bakeGen);
+            _armed = false;     // the worker lights these; a world build meanwhile must not
+            Interlocked.Increment(ref _activeWorkers);
+            Volatile.Write(ref _progress, 0);
+            Volatile.Write(ref _cancel, 0);
+            Volatile.Write(ref _finished, 0);
+            Interlocked.Exchange(ref _finishedAtlas, null);
+        }
+        ProgressTotal = 0;
         _phase = "direct";
 
+        bool workerDecremented = false;
         try
         {
-            NVec3[] pos = set.Positions.ToArray();
-            NVec3[] nrm = set.Normals.ToArray();
-            NVec3[] geo = set.GeoNormals.Count == set.Normals.Count ? set.GeoNormals.ToArray() : nrm;
-            Color[] alb = set.Albedos.ToArray();
-            var result = new Color[pos.Length];
-            var dirt = new float[pos.Length];
-            var dirs = new NVec3[pos.Length];
-            var buried = new bool[pos.Length];
+            NVec3[] pos = [], nrm = [], geo = [];
+            Color[] alb = [], result = [];
+            float[] dirt = [];
+            NVec3[] dirs = [];
+            bool[] buried = [];
 
             await System.Threading.Tasks.Task.Run(() =>
             {
+                if (buildShadows is not null && Volatile.Read(ref _cancel) == 0 && Volatile.Read(ref _bakeGen) == gen)
+                    _shadows = buildShadows();
+                if (Volatile.Read(ref _cancel) != 0 || Volatile.Read(ref _bakeGen) != gen)
+                    return;
+                capture?.Invoke(set);
+                CapturedOffered = set.Offered;
+                CapturedUnique = set.Count;
+                // The bar covers EVERYTHING the worker does. Counting only the direct pass made it hit 100% and
+                // then sit there through the whole bounce gather and finalize — a full bar that is still working
+                // is indistinguishable from a hang, which is the exact confusion a progress bar exists to remove.
+                ProgressTotal = set.Count * (_bounceWanted ? 2 : 1);
+
+                pos = set.Positions.ToArray();
+                nrm = set.Normals.ToArray();
+                geo = set.GeoNormals.Count == set.Normals.Count ? set.GeoNormals.ToArray() : nrm;
+                alb = set.Albedos.ToArray();
+                result = new Color[pos.Length];
+                dirt = new float[pos.Length];
+                dirs = new NVec3[pos.Length];
+                buried = new bool[pos.Length];
+                set = null;     // copied; a large map's lists need not live as long as the bake
+
                 // Direct + dirt, in chunks so the progress counter moves without an interlock per vertex.
                 // RunBudgeted owns its threads: see its note for why Parallel.For could not hold the budget.
                 RunBudgeted((pos.Length + ChunkSize - 1) / ChunkSize, chunk =>
                 {
-                    if (Volatile.Read(ref _cancel) != 0)
+                    if (Volatile.Read(ref _cancel) != 0 || Volatile.Read(ref _bakeGen) != gen)
                         return;
                     int start = chunk * ChunkSize;
                     int end = Math.Min(start + ChunkSize, pos.Length);
-                    for (int i = start; i < end && Volatile.Read(ref _cancel) == 0; i++)
+                    for (int i = start; i < end && Volatile.Read(ref _cancel) == 0 && Volatile.Read(ref _bakeGen) == gen; i++)
                     {
                         result[i] = SampleDirect(pos[i], nrm[i], geo[i], alb[i],
                             out float d, out NVec3 ld, out bool b);
@@ -933,15 +1094,15 @@ public static class EditorLightBake
                 });
 
                 _phase = "bounce";
-                if (Volatile.Read(ref _cancel) == 0 && _bounceWanted && BuildBounceLights() > 0)
+                if (Volatile.Read(ref _cancel) == 0 && Volatile.Read(ref _bakeGen) == gen && _bounceWanted && BuildBounceLights() > 0)
                 {
                     RunBudgeted((pos.Length + ChunkSize - 1) / ChunkSize, chunk =>
                     {
-                        if (Volatile.Read(ref _cancel) != 0)
+                        if (Volatile.Read(ref _cancel) != 0 || Volatile.Read(ref _bakeGen) != gen)
                             return;
                         int start = chunk * ChunkSize;
                         int end = Math.Min(start + ChunkSize, pos.Length);
-                        for (int i = start; i < end && Volatile.Read(ref _cancel) == 0; i++)
+                        for (int i = start; i < end && Volatile.Read(ref _cancel) == 0 && Volatile.Read(ref _bakeGen) == gen; i++)
                         {
                             Color bounce = SampleBounce(pos[i], nrm[i]);
                             Color c = result[i];
@@ -959,29 +1120,50 @@ public static class EditorLightBake
                 }
             }).ConfigureAwait(false);
 
-            // Publish only a COMPLETE bake: half of one written over the retained lighting would leave the
-            // map lit in patches, which is worse than the lighting it replaced.
+            // Publish only a COMPLETE, uncancelled bake atomically as an immutable snapshot so concurrent
+            // ResampleColors() workers never observe a half-populated or concurrently-cleared dictionary.
             _phase = "finalize";
-            if (Volatile.Read(ref _cancel) == 0)
+            BakeCacheSnapshot? snap = null;
+            float bakedRange = EncodeRange;
+            if (Volatile.Read(ref _cancel) == 0 && Volatile.Read(ref _bakeGen) == gen)
             {
                 FillBlackSamples(pos, result, buried);
-                MeasureEncodeRange(result);
-                CacheReset();
-                // Millions of dictionary inserts follow; growing the tables incrementally rehashes them
-                // log-n times over, and this tail runs AFTER the bar looks done - exactly where seconds hurt.
-                _exact.EnsureCapacity(pos.Length);
-                _cache.EnsureCapacity(pos.Length / 4 + 1);
-                for (int i = 0; i < pos.Length && Volatile.Read(ref _cancel) == 0; i++)
-                    CacheStore(pos[i], result[i], dirs[i]);
-                if (Volatile.Read(ref _cancel) != 0)
-                    CacheReset();
+                if (Volatile.Read(ref _cancel) == 0 && Volatile.Read(ref _bakeGen) == gen)
+                {
+                    bakedRange = MeasureEncodeRange(result);
+                    var builtSnap = new BakeCacheSnapshot(pos.Length, pos.Length / 4 + 1);
+                    for (int i = 0; i < pos.Length && Volatile.Read(ref _cancel) == 0 && Volatile.Read(ref _bakeGen) == gen; i++)
+                        builtSnap.Add(pos[i], result[i], dirs[i]);
+                    if (Volatile.Read(ref _cancel) == 0 && Volatile.Read(ref _bakeGen) == gen)
+                        snap = builtSnap;
+                }
+            }
+
+            // Publish cache & generation BEFORE decrementing _activeWorkers and setting _finished inside _publishGate
+            // so observers checking (BakeRunning || CacheGeneration != sampledGen) never observe a stale-gen gap,
+            // and pollers seeing BakeFinished == true already see BakeRunning == false.
+            lock (_publishGate)
+            {
+                if (snap is not null && Volatile.Read(ref _cancel) == 0 && Volatile.Read(ref _bakeGen) == gen)
+                {
+                    EncodeRange = bakedRange;
+                    Volatile.Write(ref _publishedCache, snap);
+                    Interlocked.Increment(ref _publishedCacheGen);
+                    Interlocked.Decrement(ref _activeWorkers);
+                    workerDecremented = true;
+                    Volatile.Write(ref _finished, 1);
+                }
+                else
+                {
+                    Interlocked.Decrement(ref _activeWorkers);
+                    workerDecremented = true;
+                }
             }
         }
         finally
         {
-            Volatile.Write(ref _running, 0);
-            Volatile.Write(ref _finished, 1);
-            Captured = null;
+            if (!workerDecremented)
+                Interlocked.Decrement(ref _activeWorkers);
         }
     }
 
@@ -1005,9 +1187,15 @@ public static class EditorLightBake
     private static float _cpuBudget = 0.75f;
 
     /// <summary>Worker count for the current budget: at least one, never more than the machine has.</summary>
-    private static int BudgetThreads =>
-        Math.Clamp((int)MathF.Round(System.Environment.ProcessorCount * _cpuBudget), 1,
-            System.Environment.ProcessorCount);
+    private static int BudgetThreads
+    {
+        get
+        {
+            int cores = System.Environment.ProcessorCount;
+            int cap = _cpuBudget < 1f && cores >= 6 ? cores - 2 : cores;
+            return Math.Clamp((int)MathF.Round(cores * _cpuBudget), 1, Math.Max(1, cap));
+        }
+    }
 
     /// <summary>Priority for the current budget — see <see cref="CpuBudget"/>.</summary>
     private static ThreadPriority BudgetPriority =>
@@ -1040,6 +1228,13 @@ public static class EditorLightBake
 
         void Work()
         {
+            bool prevLocal = t_useLocalBounce;
+            t_useLocalBounce = true;
+            if (!prevLocal)
+            {
+                t_localBounce?.Clear();
+                t_localRays = 0;
+            }
             try
             {
                 int i;
@@ -1051,6 +1246,23 @@ public static class EditorLightBake
                 // An unhandled exception on a bare Thread takes the PROCESS down; hold it and rethrow on
                 // the caller, which is where a bake failure is already handled.
                 Interlocked.CompareExchange(ref failure, ex, null);
+            }
+            finally
+            {
+                if (!prevLocal)
+                {
+                    t_useLocalBounce = false;
+                    if (t_localRays != 0)
+                    {
+                        Interlocked.Add(ref RaysTraced, t_localRays);
+                        t_localRays = 0;
+                    }
+                    if (t_localBounce is { Count: > 0 } local)
+                    {
+                        MergeLocalBounce(local);
+                        local.Clear();
+                    }
+                }
             }
         }
 
@@ -1079,37 +1291,58 @@ public static class EditorLightBake
             throw new InvalidOperationException("baked lighting worker failed", failure);
     }
 
-    /// <summary>Drop the retained bake (a fresh one is about to replace it).</summary>
+    /// <summary>Drop the retained bake atomically.</summary>
     public static void CacheReset()
     {
-        _cache.Clear();
-        _exact.Clear();
-        _exactDir.Clear();
+        lock (_publishGate)
+        {
+            Volatile.Write(ref _publishedCache, null);
+            Interlocked.Increment(ref _publishedCacheGen);
+            _stagingCache = null;
+        }
     }
 
-    /// <summary>Retain one baked sample. Called for every vertex of a completed bake.</summary>
+    /// <summary>Begin populating a new synchronous bake cache snapshot off the published slot.</summary>
+    public static void CacheBeginBatch(int expectedSamples = 0)
+    {
+        _stagingCache = new BakeCacheSnapshot(expectedSamples, expectedSamples / 4 + 1);
+    }
+
+    /// <summary>Publish the staged synchronous bake cache snapshot atomically to all readers.</summary>
+    public static void CacheCommitBatch()
+    {
+        lock (_publishGate)
+        {
+            BakeCacheSnapshot? staged = _stagingCache;
+            _stagingCache = null;
+            Volatile.Write(ref _publishedCache, staged is { Cells.Count: > 0 } ? staged : null);
+            Interlocked.Increment(ref _publishedCacheGen);
+        }
+    }
+
+    /// <summary>Retain one baked sample into the active batch (call <see cref="CacheBeginBatch"/> /
+    /// <see cref="CacheCommitBatch"/> around bulk synchronous writes so readers see only complete snapshots).</summary>
     public static void CacheStore(NVec3 positionQuake, Color color, NVec3 lightDir = default)
     {
-        // EXACT, keyed to a quarter unit: a rebuild of unedited geometry regenerates the very same vertex
-        // positions, so this hands back the bake bit for bit rather than a neighbourhood average.
-        _exact[ExactKey(positionQuake)] = new NVec3(color.R, color.G, color.B);
-        _exactDir[ExactKey(positionQuake)] = lightDir;
-
-        var key = (
-            (int)MathF.Floor(positionQuake.X / CacheCell),
-            (int)MathF.Floor(positionQuake.Y / CacheCell),
-            (int)MathF.Floor(positionQuake.Z / CacheCell));
-        _cache.TryGetValue(key, out (NVec3 Sum, int Count) acc);
-        _cache[key] = (acc.Sum + new NVec3(color.R, color.G, color.B), acc.Count + 1);
+        if (_stagingCache is { } staging)
+        {
+            staging.Add(positionQuake, color, lightDir);
+            return;
+        }
+        // Copy-on-write fallback for standalone single-sample callers so already-published snapshots remain
+        // immutable for any concurrent ResampleColors() worker reading them without locks.
+        lock (_publishGate)
+        {
+            BakeCacheSnapshot? prev = Volatile.Read(ref _publishedCache);
+            var copy = prev is not null ? new BakeCacheSnapshot(prev) : new BakeCacheSnapshot();
+            copy.Add(positionQuake, color, lightDir);
+            Volatile.Write(ref _publishedCache, copy);
+            Interlocked.Increment(ref _publishedCacheGen);
+        }
     }
 
     private static (int, int, int) ExactKey(NVec3 p) => (
         (int)MathF.Round(p.X * 4f), (int)MathF.Round(p.Y * 4f), (int)MathF.Round(p.Z * 4f));
-
-    private static readonly Dictionary<(int, int, int), NVec3> _exact = new();
-
-    /// <summary>Deluxe direction per exact vertex, so a resample keeps the per-pixel term too.</summary>
-    private static readonly Dictionary<(int, int, int), NVec3> _exactDir = new();
 
     /// <summary>
     /// Retained light at a position: its own cell, else the mean of whatever neighbours have samples.
@@ -1119,9 +1352,14 @@ public static class EditorLightBake
     private static Color SampleCached(NVec3 position, out NVec3 lightDir)
     {
         lightDir = NVec3.Zero;
-        if (_exact.TryGetValue(ExactKey(position), out NVec3 exact))
+        BakeCacheSnapshot? snap = Volatile.Read(ref _publishedCache);
+        if (snap is null)
+            return Colors.Black;
+
+        (int, int, int) exactKey = ExactKey(position);
+        if (snap.Exact.TryGetValue(exactKey, out NVec3 exact))
         {
-            _exactDir.TryGetValue(ExactKey(position), out lightDir);
+            snap.ExactDir.TryGetValue(exactKey, out lightDir);
             return new Color(exact.X, exact.Y, exact.Z);
         }
 
@@ -1129,7 +1367,7 @@ public static class EditorLightBake
         int cy = (int)MathF.Floor(position.Y / CacheCell);
         int cz = (int)MathF.Floor(position.Z / CacheCell);
 
-        if (_cache.TryGetValue((cx, cy, cz), out (NVec3 Sum, int Count) hit) && hit.Count > 0)
+        if (snap.Cells.TryGetValue((cx, cy, cz), out (NVec3 Sum, int Count) hit) && hit.Count > 0)
             return Col(hit.Sum / hit.Count);
 
         NVec3 sum = NVec3.Zero;
@@ -1137,7 +1375,7 @@ public static class EditorLightBake
         for (int x = -1; x <= 1; x++)
         for (int y = -1; y <= 1; y++)
         for (int z = -1; z <= 1; z++)
-            if (_cache.TryGetValue((cx + x, cy + y, cz + z), out (NVec3 Sum, int Count) near) && near.Count > 0)
+            if (snap.Cells.TryGetValue((cx + x, cy + y, cz + z), out (NVec3 Sum, int Count) near) && near.Count > 0)
             {
                 sum += near.Sum / near.Count;
                 n++;
@@ -1173,7 +1411,8 @@ public static class EditorLightBake
         _bounceWanted = bounce && bounces > 0;
         _bounces = Math.Clamp(bounces, 1, 16);
         _bounceGrid = null;
-        _bounceAccum.Clear();
+        lock (_bounceGate)
+            _bounceAccum.Clear();
     }
 
     /// <summary>
@@ -1190,7 +1429,8 @@ public static class EditorLightBake
         _grid = null;
         _bounceGrid = null;
         _shadows = null;
-        _bounceAccum.Clear();
+        lock (_bounceGate)
+            _bounceAccum.Clear();
     }
 
     /// <summary>True when the builder should write baked vertex colours — computing them or resampling them.</summary>
@@ -1240,15 +1480,6 @@ public static class EditorLightBake
     /// <see cref="Sample"/> so that a main-thread rebuild flipping into resample mode mid-bake cannot
     /// silently turn the worker's own output into a copy of the bake it is replacing.
     /// </summary>
-    /// <summary>
-    /// Cheap preview light for a build that has no retained bake to resample: the direct term only, with
-    /// whatever occluder index is currently armed (none, on the preview pass). Without this the very first
-    /// build of a session renders BLACK for as long as the background bake takes, which reads as a broken
-    /// editor rather than a working one.
-    /// </summary>
-    public static Color Preview(NVec3 position, NVec3 normal, out NVec3 lightDir) =>
-        SampleDirect(position, normal, normal, _greyAlbedo, out _, out lightDir, out _);
-
     private static Color SampleDirect(
         NVec3 position, NVec3 shadeNormal, NVec3 geoNormal, Color albedo,
         out float dirt, out NVec3 lightDir, out bool buried, float bounceAreaScale = 1f)
@@ -1368,14 +1599,14 @@ public static class EditorLightBake
                 NVec3 from = position + geoNormal * EditorShadowTrace.SurfaceBias;
                 if (l.Kind == BakedLightKind.Sun)
                 {
-                    System.Threading.Interlocked.Increment(ref RaysTraced);
+                    if (t_useLocalBounce) t_localRays++; else System.Threading.Interlocked.Increment(ref RaysTraced);
                     if (shadows.IsOccluded(from, from + dir * SunRayLength))
                         continue;
                 }
                 else if (l.Radius <= 0f)
                 {
                     // A true point: one ray, one answer. Hard shadows are what a point light casts.
-                    System.Threading.Interlocked.Increment(ref RaysTraced);
+                    if (t_useLocalBounce) t_localRays++; else System.Threading.Interlocked.Increment(ref RaysTraced);
                     if (shadows.IsOccluded(from, l.Position))
                         continue;
                 }
@@ -1396,9 +1627,9 @@ public static class EditorLightBake
                     areaTargets[1] = l.Position - side * spread;
                     areaTargets[2] = l.Position + up * spread;
                     areaTargets[3] = l.Position - up * spread;
+                    if (t_useLocalBounce) t_localRays += 4; else System.Threading.Interlocked.Add(ref RaysTraced, 4);
                     foreach (NVec3 t in areaTargets)
                     {
-                        System.Threading.Interlocked.Increment(ref RaysTraced);
                         if (!shadows.IsOccluded(from, t))
                             unoccluded++;
                     }
@@ -1437,13 +1668,34 @@ public static class EditorLightBake
         public float W;
     }
 
-    private static readonly System.Collections.Concurrent.ConcurrentDictionary<(int, int, int), BounceAccum>
-        _bounceAccum = new();
+    private static readonly object _bounceGate = new();
+    private static readonly Dictionary<(int, int, int), BounceAccum> _bounceAccum = new();
+    [ThreadStatic] private static Dictionary<(int, int, int), BounceAccum>? t_localBounce;
+    [ThreadStatic] private static bool t_useLocalBounce;
+    [ThreadStatic] private static long t_localRays;
+
+    private static void MergeLocalBounce(Dictionary<(int, int, int), BounceAccum> local)
+    {
+        lock (_bounceGate)
+        {
+            foreach (KeyValuePair<(int, int, int), BounceAccum> kv in local)
+            {
+                ref BounceAccum dst = ref System.Runtime.InteropServices.CollectionsMarshal.GetValueRefOrAddDefault(_bounceAccum, kv.Key, out _);
+                BounceAccum src = kv.Value;
+                dst.R += src.R; dst.G += src.G; dst.B += src.B;
+                dst.PosW += src.PosW;
+                dst.NormW += src.NormW;
+                dst.W += src.W;
+            }
+        }
+    }
 
     /// <summary>
     /// Record light RECEIVED at a sample, so the region can re-emit it. The sum over a cell weights by lit
     /// AREA — what radiosity wants — but only because samples are one-per-luxel-position; see
     /// <see cref="BuildBounceLights"/> for the area conversion that makes that true independent of density.
+    /// Zero per-sample allocations: parallel workers accumulate into a thread-local dictionary merged once on
+    /// thread exit, eliminating the closure/delegate/ConcurrentDictionary GC storm during editor light bakes.
     /// </summary>
     private static void AccumulateBounce(NVec3 position, NVec3 normal, Color direct)
     {
@@ -1452,20 +1704,25 @@ public static class EditorLightBake
                    (int)MathF.Floor(position.Z / BounceCell));
         float luma = direct.R + direct.G + direct.B;
 
-        _bounceAccum.AddOrUpdate(key,
-            _ => new BounceAccum
-            {
-                R = direct.R, G = direct.G, B = direct.B,
-                PosW = position * luma, NormW = normal * luma, W = luma,
-            },
-            (_, acc) =>
-            {
-                acc.R += direct.R; acc.G += direct.G; acc.B += direct.B;
-                acc.PosW += position * luma;
-                acc.NormW += normal * luma;
-                acc.W += luma;
-                return acc;
-            });
+        if (t_useLocalBounce)
+        {
+            Dictionary<(int, int, int), BounceAccum> local = t_localBounce ??= new Dictionary<(int, int, int), BounceAccum>(512);
+            ref BounceAccum acc = ref System.Runtime.InteropServices.CollectionsMarshal.GetValueRefOrAddDefault(local, key, out _);
+            acc.R += direct.R; acc.G += direct.G; acc.B += direct.B;
+            acc.PosW += position * luma;
+            acc.NormW += normal * luma;
+            acc.W += luma;
+            return;
+        }
+
+        lock (_bounceGate)
+        {
+            ref BounceAccum acc = ref System.Runtime.InteropServices.CollectionsMarshal.GetValueRefOrAddDefault(_bounceAccum, key, out _);
+            acc.R += direct.R; acc.G += direct.G; acc.B += direct.B;
+            acc.PosW += position * luma;
+            acc.NormW += normal * luma;
+            acc.W += luma;
+        }
     }
 
     /// <summary>
@@ -1481,38 +1738,36 @@ public static class EditorLightBake
     /// </summary>
     public static int BuildBounceLights(float sampleSpacingOverride)
     {
-        if (!_bounceWanted || _bounceAccum.IsEmpty)
+        if (!_bounceWanted)
         {
             _bounceGrid = null;
             return 0;
         }
 
         float spacing = sampleSpacingOverride > 0f ? sampleSpacingOverride : SampleSpacing;
-        var pos = new List<NVec3>(_bounceAccum.Count);
-        var nrm = new List<NVec3>(_bounceAccum.Count);
-        var col = new List<NVec3>(_bounceAccum.Count);   // rgb energy, unnormalised
-        foreach (BounceAccum acc in _bounceAccum.Values)
+        List<NVec3> pos;
+        List<NVec3> nrm;
+        List<NVec3> col;   // rgb energy, unnormalised
+        lock (_bounceGate)
         {
-            if (acc.W <= 1e-3f)
-                continue;
-            NVec3 p2 = acc.PosW / acc.W;
-            NVec3 n2 = acc.NormW.LengthSquared() > 1e-6f ? NVec3.Normalize(acc.NormW) : new NVec3(0f, 0f, 1f);
-            pos.Add(p2 + n2 * 24f);
-            nrm.Add(n2);
-            // Per-sample TEXTURE albedo is already folded in at accumulation. What is left is turning a sum
-            // over SAMPLES into energy over AREA, which is the only form radiosity is meaningful in.
-            //
-            // This used to be the raw sum times a constant, on the stated assumption that samples were
-            // spaced one luxel apart. They were not: the luxel clipper fans every grid piece independently,
-            // so each position appeared about six times and the sum was inflated by a factor that varied
-            // with face size. Deduplicating the capture made the assumption true for the first time and, in
-            // doing so, dropped every bounce emitter by that same factor — a 30% darkening of the map that
-            // had nothing to do with light transport.
-            //
-            // Multiplying by the luxel's own area states the intent directly: one sample stands for one
-            // luxel of surface. The result no longer moves when sample density does, so cl_editor_bake_luxel
-            // is now a quality knob rather than a brightness knob, which it had silently been all along.
-            col.Add(new NVec3(acc.R, acc.G, acc.B) * (BounceEmitterScale * spacing * spacing));
+            if (_bounceAccum.Count == 0)
+            {
+                _bounceGrid = null;
+                return 0;
+            }
+            pos = new List<NVec3>(_bounceAccum.Count);
+            nrm = new List<NVec3>(_bounceAccum.Count);
+            col = new List<NVec3>(_bounceAccum.Count);
+            foreach (BounceAccum acc in _bounceAccum.Values)
+            {
+                if (acc.W <= 1e-3f)
+                    continue;
+                NVec3 p2 = acc.PosW / acc.W;
+                NVec3 n2 = acc.NormW.LengthSquared() > 1e-6f ? NVec3.Normalize(acc.NormW) : new NVec3(0f, 0f, 1f);
+                pos.Add(p2 + n2 * 24f);
+                nrm.Add(n2);
+                col.Add(new NVec3(acc.R, acc.G, acc.B) * (BounceEmitterScale * spacing * spacing));
+            }
         }
 
         // Bounces 2..N as EMITTER-TO-EMITTER radiosity. Iterating at the patch level is what makes "8

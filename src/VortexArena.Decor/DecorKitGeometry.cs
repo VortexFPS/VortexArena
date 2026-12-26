@@ -136,6 +136,13 @@ public static partial class DecorKitGeometry
     private static readonly HashSet<string> ModuleSet = new(ModuleIds, StringComparer.OrdinalIgnoreCase);
     private static readonly HashSet<string> PropSet = new(PropIds, StringComparer.OrdinalIgnoreCase);
 
+    /// <summary>
+    /// The modules that go round an opening and leave it free. Every other one is made for a wall or a pillar and would
+    /// stand in the middle of the doorway.
+    /// </summary>
+    public static bool IsDoorFrame(string? id)
+        => id?.ToLowerInvariant() is "flat_lintel" or "industrial_frame" or "pointed_arch" or "round_arch" or "tech_bulkhead_frame";
+
     public static bool IsKnownSweepProfile(string? id) => !string.IsNullOrEmpty(id) && SweepSet.Contains(id);
     public static bool IsKnownModule(string? id) => !string.IsNullOrEmpty(id) && ModuleSet.Contains(id);
     public static bool IsKnownProp(string? id) => !string.IsNullOrEmpty(id) && PropSet.Contains(id);

@@ -184,7 +184,12 @@ public sealed partial class ShellCasings : Node3D
         if (_pool.IsEmpty)
         {
             for (int k = 0; k < _batches.Length; k++)
-                if (_batches[k] is { } idle && idle.Visible != 0) { idle.Mesh.VisibleInstanceCount = 0; idle.Visible = 0; }
+                if (_batches[k] is { } idle && idle.Visible != 0)
+                {
+                    idle.Mesh.VisibleInstanceCount = 0;
+                    idle.Visible = 0;
+                    idle.Node.Visible = false;
+                }
             return;
         }
 
@@ -236,7 +241,15 @@ public sealed partial class ShellCasings : Node3D
             if (_batches[k] is not { } bb)
                 continue;
             int want = counts[k];
-            if (bb.Visible != want) { bb.Mesh.VisibleInstanceCount = want; bb.Visible = want; }
+            if (bb.Visible != want)
+            {
+                bool wasVis = bb.Visible > 0;
+                bool nowVis = want > 0;
+                bb.Mesh.VisibleInstanceCount = want;
+                bb.Visible = want;
+                if (wasVis != nowVis)
+                    bb.Node.Visible = nowVis;
+            }
         }
     }
 
@@ -307,6 +320,9 @@ public sealed partial class ShellCasings : Node3D
             CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,
             GIMode = GeometryInstance3D.GIModeEnum.Disabled,
             ExtraCullMargin = 16384f,
+            // Tiny brass casings are invisible in distorted water reflections; also start hidden until active.
+            Layers = 1u | VortexArena.Formats.Materials.DpSurfaceShaderGen.WaterRenderSkipBit,
+            Visible = false,
         };
         return new Batch { Node = node, Mesh = instances, BaseXform = pose };
     }
@@ -465,9 +481,11 @@ public sealed partial class ShellCasings : Node3D
             Batch fade = CreateBatch(kind, mesh, material, pose, fading: true, 1);
             opaque.Mesh.SetInstanceTransform(0, pose);
             opaque.Mesh.VisibleInstanceCount = 1;
+            opaque.Node.Visible = true;
             fade.Mesh.SetInstanceTransform(0, pose);
             fade.Mesh.SetInstanceColor(0, new Color(1f, 1f, 1f, 0.5f));
             fade.Mesh.VisibleInstanceCount = 1;
+            fade.Node.Visible = true;
             list.Add(opaque.Node);
             list.Add(fade.Node);
         }

@@ -41,6 +41,30 @@ public sealed record ModLimits
 
     public uint MaxTableElements { get; init; } = 100_000;
 
+    /// <summary>Dynamic textures (<c>texture_create</c>) one guest may hold at a time.</summary>
+    public int MaxDynamicTextures { get; init; } = 16;
+
+    /// <summary>Largest width or height of a dynamic texture, in pixels.</summary>
+    public int MaxDynamicTextureDim { get; init; } = 512;
+
+    /// <summary>Largest dynamic texture in bytes of RGBA8, which is also the most one <c>texture_update</c> can upload.</summary>
+    public int MaxDynamicTextureBytes { get; init; } = 512 * 512 * 4;
+
+    /// <summary>
+    /// Dynamic textures created per call into the guest. The live count is capped above; this stops a
+    /// create-and-destroy loop from handing the renderer thousands of short-lived textures in one frame.
+    /// </summary>
+    public int MaxTextureCreatesPerCall { get; init; } = 16;
+
+    /// <summary>Most bytes <c>data_read</c> or <c>data_list</c> copies into the guest in one call.</summary>
+    public int MaxDataReadBytes { get; init; } = 4 * 1024 * 1024;
+
+    /// <summary>Largest <c>audio_pcm_push</c>: 16,384 mono samples.</summary>
+    public int MaxPcmPushBytes { get; init; } = 32768;
+
+    /// <summary><c>audio_pcm_push</c> calls accepted per call into the guest; the rest are dropped.</summary>
+    public int MaxPcmPushesPerCall { get; init; } = 8;
+
     public static ModLimits Default { get; } = new();
 
     /// <summary>Returns these limits with every field lowered to <paramref name="ceiling"/> where it exceeds it.</summary>
@@ -55,5 +79,12 @@ public sealed record ModLimits
         MaxStringBytes = Math.Clamp(MaxStringBytes, 0, ceiling.MaxStringBytes),
         MaxLogLinesPerCall = Math.Clamp(MaxLogLinesPerCall, 0, ceiling.MaxLogLinesPerCall),
         MaxTableElements = Math.Min(MaxTableElements, ceiling.MaxTableElements),
+        MaxDynamicTextures = Math.Clamp(MaxDynamicTextures, 0, ceiling.MaxDynamicTextures),
+        MaxDynamicTextureDim = Math.Clamp(MaxDynamicTextureDim, 0, ceiling.MaxDynamicTextureDim),
+        MaxDynamicTextureBytes = Math.Clamp(MaxDynamicTextureBytes, 0, ceiling.MaxDynamicTextureBytes),
+        MaxTextureCreatesPerCall = Math.Clamp(MaxTextureCreatesPerCall, 0, ceiling.MaxTextureCreatesPerCall),
+        MaxDataReadBytes = Math.Clamp(MaxDataReadBytes, 0, ceiling.MaxDataReadBytes),
+        MaxPcmPushBytes = Math.Clamp(MaxPcmPushBytes, 0, ceiling.MaxPcmPushBytes),
+        MaxPcmPushesPerCall = Math.Clamp(MaxPcmPushesPerCall, 0, ceiling.MaxPcmPushesPerCall),
     };
 }

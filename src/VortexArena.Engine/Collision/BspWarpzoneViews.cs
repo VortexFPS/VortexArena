@@ -5,23 +5,61 @@ using VortexArena.Common.Framework;
 using VortexArena.Common.Gameplay;
 using VortexArena.Common.Services;
 using VortexArena.Formats.Bsp;
+using VortexArena.Formats.Vmap;
 
 namespace VortexArena.Engine.Collision;
+
+/// <summary>What the warpzone views need to know about a map, whichever format it is mounted from.</summary>
+/// <param name="Entities">The entities the game spawns.</param>
+/// <param name="EmbeddedEntities">The entities the map was built with, when a side file replaces them.</param>
+/// <param name="Bounds">Bounds of each inline model, by its number N in <c>"*N"</c>.</param>
+public sealed record WarpzoneMap(
+    IReadOnlyList<IReadOnlyDictionary<string, string>> Entities,
+    IReadOnlyList<IReadOnlyDictionary<string, string>> EmbeddedEntities,
+    IReadOnlyDictionary<int, (Vector3 Mins, Vector3 Maxs)> Bounds)
+{
+    public static WarpzoneMap From(BspData bsp)
+    {
+        ArgumentNullException.ThrowIfNull(bsp);
+        return new WarpzoneMap(bsp.Entities, bsp.EmbeddedEntities ?? bsp.Entities,
+            Enumerable.Range(0, bsp.Models.Length).ToDictionary(i => i, i => (bsp.Models[i].Mins, bsp.Models[i].Maxs)));
+    }
+
+    /// <summary>Call after the collision build, which names the inline models of entities that had none.</summary>
+    public static WarpzoneMap From(VmapDocument doc, IEnumerable<BspCollisionBuilder.Submodel> submodels)
+    {
+        ArgumentNullException.ThrowIfNull(doc);
+        ArgumentNullException.ThrowIfNull(submodels);
+        IReadOnlyDictionary<string, string>[] entities = doc.Entities.Select(e => e.Fields).ToArray();
+        var bounds = new Dictionary<int, (Vector3, Vector3)>();
+        foreach (BspCollisionBuilder.Submodel submodel in submodels)
+            if (BspWarpzoneViews.TryInlineModel(submodel.Name, out int index))
+                bounds[index] = (submodel.Mins, submodel.Maxs);
+        return new WarpzoneMap(entities, entities, bounds);
+    }
+
+    public bool HasWarpzones => Entities.Any(entity => entity.TryGetValue("classname", out string? name)
+        && name == "trigger_warpzone");
+}
 
 /// <summary>View data derivable from mounted map entities, without spawning gameplay entities.</summary>
 public static class BspWarpzoneViews
 {
     public static Dictionary<int, WarpzoneCamera.Pose> StaticCameras(
-        BspData bsp, MapEntityFilter.GametypeContext gametype)
+        BspData bsp, MapEntityFilter.GametypeContext gametype) => StaticCameras(WarpzoneMap.From(bsp), gametype);
+
+    public static Dictionary<int, WarpzoneCamera.Pose> StaticCameras(
+        WarpzoneMap map, MapEntityFilter.GametypeContext gametype)
     {
-        var entities = (bsp.EmbeddedEntities ?? bsp.Entities)
+        ArgumentNullException.ThrowIfNull(map);
+        var entities = map.EmbeddedEntities
             .Where(entity => MapEntityFilter.ShouldKeepEntity(entity, gametype)).ToArray();
         var targets = entities.ToLookup(entity => Field(entity, "targetname"), StringComparer.Ordinal);
         var cameras = new Dictionary<int, WarpzoneCamera.Pose>();
         foreach (var entity in entities)
         {
             if (Field(entity, "classname") is not ("func_camera" or "func_warpzone_camera")
-                || !TryInlineModel(Field(entity, "model"), out int model) || model >= bsp.Models.Length
+                || !TryInlineModel(Field(entity, "model"), out int model) || !map.Bounds.ContainsKey(model)
                 || IsMoving(entity) || Field(entity, "target") is not { Length: > 0 } name)
                 continue;
 
@@ -38,10 +76,14 @@ public static class BspWarpzoneViews
     }
 
     public static WarpzoneManager StaticZones(BspData bsp, MapEntityFilter.GametypeContext gametype,
+        ISurfaceService surfaces) => StaticZones(WarpzoneMap.From(bsp), gametype, surfaces);
+
+    public static WarpzoneManager StaticZones(WarpzoneMap map, MapEntityFilter.GametypeContext gametype,
         ISurfaceService surfaces)
     {
+        ArgumentNullException.ThrowIfNull(map);
         var manager = new WarpzoneManager();
-        var entities = bsp.Entities.Where(entity => MapEntityFilter.ShouldKeepEntity(entity, gametype)).ToArray();
+        var entities = map.Entities.Where(entity => MapEntityFilter.ShouldKeepEntity(entity, gametype)).ToArray();
         var zones = entities.Where(entity => Field(entity, "classname") == "trigger_warpzone").ToArray();
         var zonesByName = zones.ToLookup(entity => Field(entity, "targetname"), StringComparer.Ordinal);
         var zonesByTarget = zones.ToLookup(entity => Field(entity, "target"), StringComparer.Ordinal);
@@ -59,11 +101,11 @@ public static class BspWarpzoneViews
             if ((name.Length == 0 && target.Length == 0) || name == target || IsMoving(entity)
                 || (name.Length > 0 && zonesByName[name].Count() != 1) || partners.Count() != 1
                 || IsMoving(partners.First())
-                || !TryInlineModel(Field(entity, "model"), out int model) || model >= bsp.Models.Length)
+                || !TryInlineModel(Field(entity, "model"), out int model)
+                || !map.Bounds.TryGetValue(model, out var bounds))
                 continue;
 
             Entity brush = ReadEntity(entity);
-            var bounds = bsp.Models[model];
             brush.Mins = Vector(entity, "mins");
             brush.Maxs = Vector(entity, "maxs");
             if (brush.Mins == Vector3.Zero && brush.Maxs == Vector3.Zero)
@@ -93,9 +135,11 @@ public static class BspWarpzoneViews
 
     /// <summary>Fingerprint the inputs to movement prediction on both peers. Moving and map-relinked
     /// zones use the authoritative WarpzoneState control message instead.</summary>
-    public static string PredictionKey(BspData? bsp, WarpzoneManager manager)
+    public static string PredictionKey(BspData? bsp, WarpzoneManager manager) => PredictionKey(bsp?.Entities, manager);
+
+    public static string PredictionKey(IEnumerable<IReadOnlyDictionary<string, string>>? entities, WarpzoneManager manager)
     {
-        if (bsp is null || bsp.Entities.Any(entity => Field(entity, "classname")
+        if (entities is null || entities.Any(entity => Field(entity, "classname")
             is "trigger_warpzone_reconnect" or "target_warpzone_reconnect"))
             return "";
 
@@ -132,8 +176,12 @@ public static class BspWarpzoneViews
     }
 
     public static bool EnablePrediction(BspData bsp, WarpzoneManager manager, string serverKey)
+        => EnablePrediction(bsp.Entities, manager, serverKey);
+
+    public static bool EnablePrediction(IEnumerable<IReadOnlyDictionary<string, string>> entities,
+        WarpzoneManager manager, string serverKey)
     {
-        if (serverKey.Length == 0 || PredictionKey(bsp, manager) != serverKey)
+        if (serverKey.Length == 0 || PredictionKey(entities, manager) != serverKey)
             return false;
         foreach (Warpzone zone in manager.Zones)
             zone.Trigger!.Solid = Solid.Trigger;

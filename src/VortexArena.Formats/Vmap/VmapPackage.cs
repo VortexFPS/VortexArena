@@ -293,6 +293,7 @@ public static class VmapPackage
                     }
                     brush.Faces.Add(face);
                 }
+                brush.MarkNoContents();
                 doc.Brushes.Add(brush);
             }
 

@@ -39,7 +39,28 @@ public sealed class ParticleRouter
     /// lacks these client cvars (cl_particles_modern reads 0, so the console could never switch modes).</summary>
     public ICvarService? Cvars { get; set; }
 
+    private int _cvarVer = int.MinValue;
+    private int _cachedMode;
+    private bool _cachedNoSdf;
+
     private float Cv(string name) => (Cvars ?? Api.Cvars).GetFloat(name);
+
+    private void RefreshCvars()
+    {
+        ICvarService? store = Cvars ?? Api.Cvars;
+        if (store is VortexArena.Engine.Simulation.CvarService cs)
+        {
+            int ver = cs.ChangeVersion;
+            if (ver != 0 && ver == _cvarVer)
+                return;
+            _cvarVer = ver;
+            _cachedMode = (int)cs.GetFloat(ParticleCvars.Modern);
+            _cachedNoSdf = cs.GetFloat(ParticleCvars.ModernNoSdf) != 0f;
+            return;
+        }
+        _cachedMode = (int)Cv(ParticleCvars.Modern);
+        _cachedNoSdf = Cv(ParticleCvars.ModernNoSdf) != 0f;
+    }
 
     public ParticleRouter(FaithfulParticleBackend? faithful, ModernParticleBackend? modern,
         EffectStyleRegistry? registry, SdfCollisionService? sdf)
@@ -63,54 +84,52 @@ public sealed class ParticleRouter
         if (blocks is null || blocks.Count == 0)
             return false;
 
-        int mode = (int)Cv(ParticleCvars.Modern);
+        RefreshCvars();
+        int mode = _cachedMode;
+        if (mode == 0 && Faithful is not null)
+        {
+            SpawnFaithful(blocks, origin, velocity, count, isTrail, color);
+            return true;
+        }
+
         EffectStyleEntry style = Registry?.GetStyle(effectName) ?? EffectStyleEntry.Default;
         ParticleBackendKind kind = ResolveKind(mode, style.Style);
 
         if (kind == ParticleBackendKind.Modern && Modern is not null)
         {
-            ModernPreset preset = ResolvePreset(style, blocks);
-
             // §A.6 nosdf gate: no covering chunk + nosdf 0 => reroute this spawn to the faithful backend.
             bool coverage = Sdf?.HasCoverage(origin) ?? false;
-            bool nosdf = Cv(ParticleCvars.ModernNoSdf) != 0f;
-            if (!coverage && !nosdf && Faithful is not null)
+            if (!coverage && !_cachedNoSdf && Faithful is not null)
             {
-                SpawnFaithful(effectName, blocks, style, preset, origin, velocity, count, isTrail, color);
+                SpawnFaithful(blocks, origin, velocity, count, isTrail, color);
                 return true;
             }
 
+            ModernPreset preset = ResolvePreset(style, blocks);
             Modern.Spawn(blocks, origin, velocity, count, preset, collisionEnabled: coverage);
             return true;
         }
 
         if (Faithful is not null)
         {
-            SpawnFaithful(effectName, blocks, style, ResolvePreset(style, blocks),
-                origin, velocity, count, isTrail, color);
+            SpawnFaithful(blocks, origin, velocity, count, isTrail, color);
             return true;
         }
 
-        // Chosen modern but no modern backend wired — fall back to faithful if present, else legacy.
-        if (Modern is null && Faithful is not null)
-        {
-            SpawnFaithful(effectName, blocks, style, ResolvePreset(style, blocks),
-                origin, velocity, count, isTrail, color);
-            return true;
-        }
         return false;
     }
 
-    private void SpawnFaithful(string effectName, IReadOnlyList<EffectInfoEmitter> blocks,
-        EffectStyleEntry style, ModernPreset preset, NVec3 origin, NVec3 velocity, float count, bool isTrail, Color? color)
+    /// <summary>Fast direct spawn onto the faithful backend when the caller already resolved <paramref name="blocks"/>
+    /// (used by batched bursts like <c>SpawnGibShower</c>).</summary>
+    public bool IsFaithfulOnlyMode()
     {
-        // The blocks passed in are the effect's REAL effectinfo definition (Route is only called with a
-        // non-empty upstream lookup) — the faithful backend always renders those verbatim, even when the
-        // overlay styles the effect modern (§D.2 mode 0: the per-effect style only matters to the MODERN
-        // route; the modern→original translation, ParticleTranslation.ToFaithful, applies only to
-        // modern-ONLY effects that have no effectinfo definition — a spawn path the overlay-defined
-        // effects will use when wired). Translating a defined effect here replaced the authored fire/
-        // smoke blocks with synthesized defaults — white-dot explosions.
+        RefreshCvars();
+        return _cachedMode == 0 && Faithful is not null;
+    }
+
+    private void SpawnFaithful(IReadOnlyList<EffectInfoEmitter> blocks,
+        NVec3 origin, NVec3 velocity, float count, bool isTrail, Color? color)
+    {
         uint tint = PackTint(color);
         if (isTrail)
             Faithful!.Trail(blocks, origin, velocity, NVec3.Zero, count, tint);

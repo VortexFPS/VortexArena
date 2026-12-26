@@ -1,4 +1,5 @@
 using System.Numerics;
+using VortexArena.Formats.Lighting;
 using VortexArena.Formats.Vmap;
 
 namespace VortexArena.Decor;
@@ -6,7 +7,6 @@ namespace VortexArena.Decor;
 /// <summary>One material, one weather atlas and one mesh for a spatially coherent set of skins.</summary>
 public sealed record DecorSkinBatch(DecorSolvedSurface[] Runs, DecorSurfaceSkinMesh Skin, byte[]? Atlas, byte[]? LightingRgba, int Size)
 {
-    public IReadOnlyList<DecorRampEnd> RampEnds { get; init; } = [];
 }
 
 public static class DecorSkinBatcher
@@ -29,7 +29,7 @@ public static class DecorSkinBatcher
     /// <summary>Faces of one material share a draw whatever their resolution. The largest come first, as <see cref="Shelve"/> needs them.</summary>
     private static IEnumerable<DecorSolvedSurface[]> Pages(IEnumerable<DecorSolvedSurface> group)
     {
-        const int MostFaces = 1024, MostTexels = 640 * 640;
+        const int MostFaces = 2048, MostTexels = 1024 * 1024;
         var page = new List<DecorSolvedSurface>();
         int texels = 0;
         foreach (var s in group.OrderByDescending(Side))
@@ -70,33 +70,139 @@ public static class DecorSkinBatcher
         }
     }
 
-    public static IEnumerable<DecorSkinBatch> Build(VmapDocument doc, IReadOnlyList<DecorSolvedSurface> surfaces)
+    private static int RoleGroup(SurfaceRole role) => role switch
     {
+        SurfaceRole.Floor => 0,
+        SurfaceRole.Ramp => 1,
+        SurfaceRole.Ceiling => 2,
+        SurfaceRole.StairTread => 3,
+        _ => 4,
+    };
+
+    public static IEnumerable<DecorSkinBatch> Build(
+        VmapDocument doc,
+        IReadOnlyList<DecorSolvedSurface> surfaces,
+        Vector3? towardSun = null,
+        ISet<int>? sunlitRooms = null)
+    {
+        const float CellXY = 2560f, CellZ = 2048f;
         var brushes = DecorSurfaceSkinBuilder.IndexBrushes(doc);
         var patches = doc.Patches.ToDictionary(p => p.Id);
         var fixtures = new Dictionary<int,int>();
-        var groups = surfaces.Where(s => !s.PreservedCustomTexture).GroupBy(s =>
+        // Build every non-preserved surface skin once so rock rounding and room-centroid spatial bucketing share the exact meshes.
+        var built = new Dictionary<DecorSolvedSurface, DecorSurfaceSkinMesh>(ReferenceEqualityComparer.Instance);
+        var groundList = new List<(DecorSolvedSurface Surface, DecorSurfaceSkinMesh Mesh)>();
+        var active = new List<DecorSolvedSurface>();
+        var roomMin = new Dictionary<int, Vector3>();
+        var roomMax = new Dictionary<int, Vector3>();
+        Vector3 worldMin = new(float.PositiveInfinity);
+        foreach (var s in surfaces)
+        {
+            if (s.PreservedCustomTexture || built.ContainsKey(s)) continue;
+            var source = DecorSurfaceSkinBuilder.Build(brushes, patches, s, DecorSurfaceSkinBuilder.DefaultNormalOffset);
+            built[s] = source;
+            if (DecorGround.Is(s.Finish.Material)) groundList.Add((s, source));
+            if (source.IsEmpty) continue;
+            active.Add(s);
+            Vector3 lo = source.VerticesQuake[0], hi = lo;
+            for (int v = 1; v < source.VerticesQuake.Count; v++)
+            {
+                lo = Vector3.Min(lo, source.VerticesQuake[v]);
+                hi = Vector3.Max(hi, source.VerticesQuake[v]);
+            }
+            worldMin = Vector3.Min(worldMin, lo);
+            if (roomMin.TryGetValue(s.RoomId, out var rLo))
+            {
+                roomMin[s.RoomId] = Vector3.Min(rLo, lo);
+                roomMax[s.RoomId] = Vector3.Max(roomMax[s.RoomId], hi);
+            }
+            else
+            {
+                roomMin[s.RoomId] = lo;
+                roomMax[s.RoomId] = hi;
+            }
+        }
+        // Rock is rounded across runs, rooms and batches.
+        if (groundList.Count > 0)
+            DecorGround.Round(groundList, DecorSurfaceSkinBuilder.DefaultNormalOffset);
+        if (active.Count == 0) yield break;
+
+        // Keep sunlit surfaces separate from shaded indoor surfaces when merging across rooms so
+        // ShadeFromSun can move every shaded batch onto ShadedLayerMask and skip sun-cascade sampling.
+        Dictionary<DecorSolvedSurface, bool>? sunlitSurface = null;
+        if (towardSun is { } sunDir && sunDir.LengthSquared() > 0.01f)
+        {
+            var walls = LightReach.Walls(doc).ToArray();
+            if (walls.Length > 0)
+            {
+                var reach = new LightReach(walls, Vector3.Normalize(sunDir));
+                var flags = new bool[active.Count];
+                Parallel.For(0, active.Count, new ParallelOptions
+                {
+                    MaxDegreeOfParallelism = Math.Max(1, Environment.ProcessorCount / 2),
+                }, i =>
+                {
+                    var mesh = built[active[i]];
+                    flags[i] = reach.Any(mesh.VerticesQuake,
+                        mesh.NormalsQuake.Count == mesh.VerticesQuake.Count ? mesh.NormalsQuake : null,
+                        mesh.Indices);
+                });
+                sunlitSurface = new Dictionary<DecorSolvedSurface, bool>(active.Count, ReferenceEqualityComparer.Instance);
+                for (int i = 0; i < active.Count; i++)
+                {
+                    sunlitSurface[active[i]] = flags[i];
+                    if (flags[i]) sunlitRooms?.Add(active[i].RoomId);
+                }
+            }
+        }
+
+        var roomCell = new Dictionary<int, (int X, int Y, int Z)>(roomMin.Count);
+        foreach (var (roomId, lo) in roomMin)
+        {
+            Vector3 c = (lo + roomMax[roomId]) * 0.5f - worldMin;
+            roomCell[roomId] = ((int)MathF.Floor(c.X / CellXY), (int)MathF.Floor(c.Y / CellXY), (int)MathF.Floor(c.Z / CellZ));
+        }
+
+        // Merge across rooms within coarse map-anchored spatial cells while keeping district finishes,
+        // sunlit/shaded partitioning, floor/ramp/ceiling role groups, and resolved textures exact.
+        var groups = active.GroupBy(s =>
         {
             var m = s.ResolvedMaterial;
-            return (s.RoomId, Field: Side(s) > 0, s.Plan.Valid, s.Finish with { PipeAxis=0 }, m.Role, m.BaseTexture, m.BaseGrade, m.TexScale, Key(m, 0), Key(m, 1), Key(m, 2));
+            var finishKey = s.Finish with
+            {
+                PipeAxis = 0,
+                Broad = false,
+                Levels = default,
+                District = 0,
+                Rail = MathF.Sign(s.Finish.Rail),
+            };
+            return (
+                Cell: roomCell[s.RoomId],
+                Sunlit: sunlitSurface is not null && sunlitSurface.GetValueOrDefault(s),
+                Field: Side(s) > 0,
+                s.Plan.Valid,
+                Role: RoleGroup(s.SurfaceRole),
+                Finish: finishKey,
+                m.Role,
+                m.BaseTexture,
+                m.BaseGrade,
+                m.TexScale,
+                Key(m, 0),
+                Key(m, 1),
+                Key(m, 2));
         });
-        // Rock is rounded across runs, rooms and batches.
-        var ground = surfaces.Where(s => !s.PreservedCustomTexture && DecorGround.Is(s.Finish.Material)).Distinct()
-            .ToDictionary(s => s, s => DecorSurfaceSkinBuilder.Build(brushes, patches, s, DecorSurfaceSkinBuilder.DefaultNormalOffset));
-        DecorGround.Round(ground.Select(g => (g.Key, g.Value)), DecorSurfaceSkinBuilder.DefaultNormalOffset);
         foreach (var group in groups)
         {
             foreach (var runs in Pages(group))
             {
                 var included = new List<DecorSolvedSurface>(runs.Length);
-                var ends = new List<DecorRampEnd>();
-                var mesh = new DecorSurfaceSkinMesh { RoomId = group.Key.RoomId, SurfaceRunId = runs[0].SurfaceRunId };
+                var mesh = new DecorSurfaceSkinMesh { RoomId = runs[0].RoomId, SurfaceRunId = runs[0].SurfaceRunId };
                 var (size, tiles) = group.Key.Field ? Shelve(runs) : (0, []);
                 byte[]? atlas = size > 0 ? new byte[size * size * 4] : null;
                 byte[]? lighting = size > 0 ? new byte[size * size * 4] : null;
                 for (int i = 0; i < runs.Length; i++)
                 {
-                    if (!ground.TryGetValue(runs[i], out var source)) source = DecorSurfaceSkinBuilder.Build(brushes, patches, runs[i], DecorSurfaceSkinBuilder.DefaultNormalOffset);
+                    var source = built[runs[i]];
                     if (source.IsEmpty) continue;
                     included.Add(runs[i]);
                     int start = mesh.VerticesQuake.Count;
@@ -104,7 +210,17 @@ public static class DecorSkinBatcher
                     mesh.NormalsQuake.AddRange(source.NormalsQuake);
                     mesh.Uv1.AddRange(source.Uv1);
                     if (runs[i].Plan is { Valid: true } plan)
+                    {
                         foreach (var v in source.VerticesQuake) mesh.Plan.Add(plan.At(v));
+                    }
+                    else if (runs[i].Finish.Detail > 0 && runs[i].Finish.Material != DecorMaterialSet.None &&
+                        !DecorGround.Is(runs[i].Finish.Material))
+                    {
+                        // Carry each run's floor-landing levels in CUSTOM0 (unused when floor_plan is false)
+                        // so walls from different rooms merge into one draw with bit-exact lower-wall transitions.
+                        var levels = new Vector4(runs[i].Finish.Levels, 0f);
+                        for (int k = 0; k < source.VerticesQuake.Count; k++) mesh.Plan.Add(levels);
+                    }
                     if (runs[i].Finish.Material != DecorMaterialSet.None)
                     {
                         var support = DecorElevation.Support(runs[i]);
@@ -120,7 +236,7 @@ public static class DecorSkinBatcher
                             }
                         }
                         if (local == null && runs[i].SurfaceRole == SurfaceRole.Ramp && !DecorGround.Is(runs[i].Finish.Material) && support == DecorSupport.Field)
-                            local = DecorRamp.Coordinates(source, ends);
+                            local = DecorRamp.Coordinates(source);
                         if (local is null)
                         {
                             // A complete vessel returns to its first control
@@ -170,7 +286,7 @@ public static class DecorSkinBatcher
                     foreach (var uv in source.Uv2)
                         mesh.Uv2.Add((new Vector2(left, top) + uv * res) / size);
                 }
-                if (!mesh.IsEmpty) yield return new(included.ToArray(), mesh, atlas, lighting, size) { RampEnds = ends };
+                if (!mesh.IsEmpty) yield return new(included.ToArray(), mesh, atlas, lighting, size);
             }
         }
     }

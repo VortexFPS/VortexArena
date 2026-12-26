@@ -194,14 +194,15 @@ public sealed class PhysicsContext
         {
             for (int depth = 0; depth < WarpzoneTrace.MaxZoneDepth; depth++)
             {
-                var zone = WarpzoneTrace.FindCrossedZone(zones!, start, trace.EndPos, lastZone, out var hit, mapMovement: true);
+                var zone = WarpzoneTrace.FindCrossedZone(zones!, start, trace.EndPos, lastZone, out var hit,
+                    mapMovement: true, includeGun: ent.ClassName != "porto", mins: ent.Mins, maxs: ent.Maxs);
                 if (zone is null) break;
                 var t = zone.Transform;
                 ent.Origin = hit;
                 if (!zones!.CrossMapPlane(ent, zone) || ent.IsFreed) return false;
                 lastZone = zone.Partner;
                 start = ent.Origin;
-                end = t.TransformOrigin(end);
+                end = start + t.Rotate(end - hit);
                 trace = Trace.Trace(start, ent.Mins, ent.Maxs, end, type, ent);
             }
         }

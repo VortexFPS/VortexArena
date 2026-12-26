@@ -53,20 +53,27 @@ public sealed partial class DecorRenderer
     private static Shader? _scatterShadowShader;
     internal static Shader ScatterShadowShader => SharedShader(ref _scatterShadowShader, ScatterShadow);
 
-    private void BuildScatterContacts(Prepared prepared)
+    private void BuildScatterContacts(DecorSolution solution, IEnumerable<ScatterPage> pages)
     {
         const float pad = DecorScatterContact.Margin;
-        foreach (var (group, cols, pixels) in prepared.Scatter)
+        if (_scatter is null || !GodotObject.IsInstanceValid(_scatter.Node) || _scatter.Node.GetParent() == null)
+        {
+            _scatter = new RoomKit(new Node3D { Name = "DecorScatterContacts" });
+            _piecesRoot!.AddChild(_scatter.Node);
+        }
+        foreach (var (group, cols, pixels) in pages)
         {
             int stride = DecorScatterContact.Size * cols;
             var points = new Vector3[group.Length * 4];
+            var owners = new string[group.Length];
             var uvs = new Vector2[points.Length];
-            bool windblown = prepared.Solution.ThemeId is "sun_temple" or "salt_palace";
+            bool windblown = solution.Joinery is "sun_temple" or "salt_palace";
             var seats = windblown ? new Vector2[points.Length] : null;
             var indices = new int[group.Length * 6];
             for (int i = 0; i < group.Length; i++)
             {
                 var mesh = group[i].Mesh;
+                owners[i] = group[i].PieceId;
                 int x = i % cols, y = i / cols;
                 var lo = mesh.BoundsMin;
                 var hi = mesh.BoundsMax;
@@ -92,6 +99,7 @@ public sealed partial class DecorRenderer
             mat.SetShaderParameter("footprints", ImageTexture.CreateFromImage(img));
             mat.SetShaderParameter("windblown",windblown);
             _activeMaterials.Add(mat);
+            _scatter.Materials.Add(mat);
             using var arrays = new Godot.Collections.Array();
             arrays.Resize((int)Mesh.ArrayType.Max);
             arrays[(int)Mesh.ArrayType.Vertex] = points;
@@ -100,6 +108,7 @@ public sealed partial class DecorRenderer
             arrays[(int)Mesh.ArrayType.Index] = indices;
             var surface = new ArrayMesh();
             surface.AddSurfaceKept(Mesh.PrimitiveType.Triangles, arrays);
+            for (int i = 0; i < owners.Length; i++) _scatter.Drawn.Add((owners[i], surface, i * 4, 4));
             var instance = new MeshInstance3D
             {
                 Name = "FloorContact", Mesh = surface, MaterialOverride = mat,
@@ -107,7 +116,7 @@ public sealed partial class DecorRenderer
                 GIMode = GeometryInstance3D.GIModeEnum.Disabled,
             };
             if (Enhanced) instance.Layers = EditorLighting.WorldLayerMask;
-            _piecesRoot!.AddChild(instance);
+            _scatter.Node.AddChild(instance);
         }
     }
 }

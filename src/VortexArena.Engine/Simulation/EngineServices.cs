@@ -994,6 +994,22 @@ public sealed class CvarService : ICvarService
         }
     }
 
+    private static readonly string[] ClientPrefixes =
+        { "cl_", "r_", "hud_", "crosshair", "con_", "snd_", "v_", "m_", "chase_", "gl_", "vid_", "scr_" };
+
+    /// <summary>
+    /// Give <paramref name="to"/>, a hosted match's own store, the player's settings it does not have. It loads only
+    /// the server's cfg files, while the drawing code reads the player's settings through it: a missing one reads as
+    /// the caller's fallback, whatever the player chose.
+    /// </summary>
+    public static void CopyMissingClientSettings(CvarService from, CvarService to)
+    {
+        foreach (string name in from.VarNames())
+            if (!to.HasVar(name) && !from.IsPrivate(name)
+                && Array.Exists(ClientPrefixes, p => name.StartsWith(p, StringComparison.Ordinal)))
+                to.Set(name, from.GetString(name));
+    }
+
     /// <summary>Mark a cvar as archived (DP <c>seta</c>) so the menu persists it to the user config.</summary>
     public void MarkArchived(string name)
     {

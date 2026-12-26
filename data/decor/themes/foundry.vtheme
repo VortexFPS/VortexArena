@@ -619,11 +619,276 @@ theme "foundry" {
     }
   }
 
+  variant "signal" {
+    display_name "Signal Orange"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.001
+      brightness 1.13
+    }
+    dirt_bias 1
+    wear_bias 0.95
+    greenery_bias 0.1
+    light_warmth 0.65
+    brightness 1.02
+    sun_color 0.994 0.802 0.633
+    sun_direction 0.58 -0.32 0.75
+    ambient_color 0.288 0.256 0.235
+    fog_color 0.15 0.1 0.07
+    fog_density 0.00055
+    sky "textures/skies/polluted_earth"
+    paint "casting_hall" {
+      wall 0.6 0.61 0.61
+      dado 0.42 0.12 0.015
+      frame 0.11 0.12 0.135
+      metal 0.42 0.44 0.46
+      accent 0.8 0.24 0.015
+      light 0.97 1 1.05
+      floor 0.16 0.17 0.185
+      tile 0.09 0.097 0.11
+    }
+    paint "control_rooms" {
+      wall 0.2 0.225 0.25
+      dado 0.03 0.07 0.16
+      frame 0.5 0.51 0.52
+      metal 0.42 0.44 0.46
+      accent 0.03 0.26 0.62
+      light 0.88 0.98 1.16
+      floor 0.1 0.108 0.12
+      tile 0.06 0.07 0.095
+    }
+    paint "smelter" {
+      wall 0.55 0.56 0.54
+      dado 0.06 0.066 0.075
+      frame 0.14 0.145 0.155
+      metal 0.42 0.44 0.46
+      accent 0.78 0.5 0.02
+      light 0.98 1 1.02
+      floor 0.14 0.145 0.15
+      tile 0.2 0.2 0.195
+    }
+  }
+
+  variant "graphite" {
+    display_name "Graphite"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.001
+      brightness 1.13
+    }
+    dirt_bias 1
+    wear_bias 0.95
+    greenery_bias 0.1
+    light_warmth 0.65
+    brightness 1.02
+    sun_color 0.994 0.802 0.633
+    sun_direction 0.58 -0.32 0.75
+    ambient_color 0.288 0.256 0.235
+    fog_color 0.15 0.1 0.07
+    fog_density 0.00055
+    sky "textures/skies/polluted_earth"
+    paint "casting_hall" {
+      wall 0.095 0.1 0.108
+      dado 0.028 0.03 0.034
+      frame 0.5 0.51 0.52
+      metal 0.42 0.43 0.45
+      accent 0.75 0.32 0.02
+      light 0.95 0.98 1.04
+      floor 0.085 0.09 0.098
+      tile 0.13 0.135 0.143
+    }
+    paint "control_rooms" {
+      wall 0.2 0.208 0.22
+      dado 0.03 0.032 0.036
+      frame 0.42 0.43 0.44
+      metal 0.5 0.51 0.53
+      accent 0.62 0.62 0.6
+      light 0.9 0.97 1.1
+      floor 0.06 0.063 0.07
+      tile 0.1 0.104 0.112
+    }
+    paint "smelter" {
+      wall 0.44 0.45 0.46
+      dado 0.045 0.048 0.054
+      frame 0.07 0.074 0.08
+      metal 0.42 0.43 0.45
+      accent 0.75 0.32 0.02
+      light 0.97 0.99 1.02
+      floor 0.16 0.165 0.172
+      tile 0.06 0.062 0.067
+    }
+  }
+
+  variant "ember_ash" {
+    display_name "Ember and Ash"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.001
+      brightness 1.13
+    }
+    dirt_bias 1
+    wear_bias 0.95
+    greenery_bias 0.1
+    light_warmth 0.65
+    brightness 1.02
+    sun_color 0.994 0.802 0.633
+    sun_direction 0.58 -0.32 0.75
+    ambient_color 0.288 0.256 0.235
+    fog_color 0.15 0.1 0.07
+    fog_density 0.00055
+    sky "textures/skies/polluted_earth"
+    paint "casting_hall" {
+      wall 0.19 0.16 0.145
+      dado 0.035 0.029 0.027
+      frame 0.09 0.08 0.076
+      metal 0.42 0.2 0.06
+      accent 0.75 0.2 0.015
+      light 1.04 0.85 0.62
+      floor 0.095 0.084 0.08
+      tile 0.062 0.055 0.053
+    }
+    paint "control_rooms" {
+      wall 0.4 0.345 0.29
+      dado 0.05 0.04 0.037
+      frame 0.1 0.09 0.085
+      metal 0.44 0.23 0.08
+      accent 0.6 0.11 0.015
+      light 1.04 0.9 0.72
+      floor 0.2 0.175 0.155
+      tile 0.09 0.07 0.062
+    }
+    paint "smelter" {
+      wall 0.36 0.135 0.05
+      dado 0.042 0.03 0.027
+      frame 0.12 0.105 0.1
+      metal 0.46 0.22 0.06
+      accent 0.78 0.36 0.03
+      light 1.02 0.86 0.66
+      floor 0.13 0.11 0.1
+      tile 0.07 0.052 0.046
+    }
+  }
+
+  variant "patina" {
+    display_name "Patina"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.001
+      brightness 1.13
+    }
+    dirt_bias 1
+    wear_bias 0.95
+    greenery_bias 0.1
+    light_warmth 0.65
+    brightness 1.02
+    sun_color 0.994 0.802 0.633
+    sun_direction 0.58 -0.32 0.75
+    ambient_color 0.288 0.256 0.235
+    fog_color 0.15 0.1 0.07
+    fog_density 0.00055
+    sky "textures/skies/polluted_earth"
+    paint "casting_hall" {
+      wall 0.42 0.42 0.36
+      dado 0.04 0.14 0.115
+      frame 0.12 0.2 0.17
+      metal 0.1 0.3 0.24
+      accent 0.5 0.25 0.05
+      light 0.98 1.02 0.92
+      floor 0.22 0.215 0.19
+      tile 0.1 0.135 0.12
+    }
+    paint "control_rooms" {
+      wall 0.3 0.23 0.155
+      dado 0.045 0.05 0.042
+      frame 0.1 0.17 0.145
+      metal 0.44 0.24 0.08
+      accent 0.05 0.42 0.32
+      light 1.03 0.95 0.8
+      floor 0.15 0.14 0.12
+      tile 0.085 0.09 0.078
+    }
+    paint "smelter" {
+      wall 0.13 0.29 0.24
+      dado 0.03 0.06 0.052
+      frame 0.46 0.44 0.37
+      metal 0.48 0.26 0.08
+      accent 0.6 0.3 0.05
+      light 0.95 1.04 0.92
+      floor 0.2 0.2 0.18
+      tile 0.07 0.12 0.1
+    }
+  }
+
+  variant "ice_slate" {
+    display_name "Ice and Slate"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.001
+      brightness 1.13
+    }
+    dirt_bias 1
+    wear_bias 0.95
+    greenery_bias 0.1
+    light_warmth 0.65
+    brightness 1.02
+    sun_color 0.994 0.802 0.633
+    sun_direction 0.58 -0.32 0.75
+    ambient_color 0.288 0.256 0.235
+    fog_color 0.15 0.1 0.07
+    fog_density 0.00055
+    sky "textures/skies/polluted_earth"
+    paint "casting_hall" {
+      wall 0.5 0.55 0.58
+      dado 0.05 0.085 0.13
+      frame 0.2 0.24 0.28
+      metal 0.42 0.46 0.5
+      accent 0.03 0.3 0.5
+      light 0.88 1 1.14
+      floor 0.2 0.23 0.26
+      tile 0.12 0.15 0.185
+    }
+    paint "control_rooms" {
+      wall 0.34 0.38 0.41
+      dado 0.045 0.055 0.07
+      frame 0.14 0.165 0.19
+      metal 0.46 0.48 0.5
+      accent 0.62 0.2 0.03
+      light 0.93 1 1.08
+      floor 0.14 0.155 0.175
+      tile 0.085 0.1 0.12
+    }
+    paint "smelter" {
+      wall 0.2 0.32 0.4
+      dado 0.03 0.055 0.085
+      frame 0.52 0.56 0.58
+      metal 0.4 0.45 0.5
+      accent 0.1 0.5 0.58
+      light 0.82 1 1.18
+      floor 0.3 0.34 0.37
+      tile 0.1 0.15 0.19
+    }
+  }
+
   ground {
     rock 0.15 0.135 0.125
     soil 0.105 0.092 0.082
     cover 0.45
     grain 0.85
+  }
+
+  water {
+    body 0.024 0.088 0.092
+    clarity 0.75
   }
 
   district "casting_hall" {

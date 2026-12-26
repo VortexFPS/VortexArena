@@ -608,10 +608,7 @@ public static class ItemPickupRules
         if (CvarOr("g_fullbrightitems", 0f) != 0f)
             e.Effects |= EffectFlags.FullBright;
 
-        // ITS_ALLOWSI (autocvar_sv_simple_items, Base default 1): permits the client to swap to the flat _simple
-        // sprite (client/items/items.qc:78). The port has no _simple model-swap pipeline (no client model
-        // resolver for the *_simple variants, no bob suppression), so this bit has no render effect yet; left
-        // unset rather than faked. See the items-pickups simple-items gap.
+        // ITS_ALLOWSI (autocvar_sv_simple_items) is added where the item is sent: ServerNet, NoSimpleItem.
 
         // QC: relink (solid may have changed) — setorigin(e, e.origin) updates the area grid link.
         if (Api.Services is not null)

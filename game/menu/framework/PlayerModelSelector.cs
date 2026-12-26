@@ -23,7 +23,7 @@ namespace VortexArena.Game.Menu;
 /// </summary>
 public partial class PlayerModelSelector : Control
 {
-    private sealed class ModelEntry
+    internal sealed class ModelEntry
     {
         public string Title = "";
         public string Model = "";   // _cl_playermodel value, e.g. "models/player/erebus.iqm"
@@ -47,10 +47,10 @@ public partial class PlayerModelSelector : Control
         LoadModels();
     }
 
-    /// <summary>QC loadModels + loadCvars + go(0): enumerate the datafiles, match the current cvars, show it.</summary>
-    private void LoadModels()
+    /// <summary>QC loadModels: every player model there is a description file for, except hidden ones.</summary>
+    internal static List<ModelEntry> FindModels()
     {
-        _models.Clear();
+        var models = new List<ModelEntry>();
         VirtualFileSystem? vfs = MenuState.Vfs;
         if (vfs is not null)
         {
@@ -67,7 +67,7 @@ public partial class PlayerModelSelector : Control
                     if (!seen.Add(model + "\0" + skin)) continue;
                     (string? name, bool hidden, string sex) = ReadModelParams(vfs, fn);
                     if (hidden || string.IsNullOrEmpty(name)) continue;
-                    _models.Add(new ModelEntry
+                    models.Add(new ModelEntry
                     {
                         Title = name!,
                         Model = model,
@@ -79,6 +79,15 @@ public partial class PlayerModelSelector : Control
                 }
             }
         }
+
+        return models;
+    }
+
+    /// <summary>QC loadModels + loadCvars + go(0): enumerate the datafiles, match the current cvars, show it.</summary>
+    private void LoadModels()
+    {
+        _models.Clear();
+        _models.AddRange(FindModels());
 
         // loadCvars: select the entry matching _cl_playermodel + _cl_playerskin, else 0.
         string curModel = Cvars.GetString("_cl_playermodel");

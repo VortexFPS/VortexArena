@@ -25,7 +25,7 @@ namespace VortexArena.Game.Legacy;
 /// </summary>
 public sealed class LegacyGlyphAtlas
 {
-    private const int PageSize = 512, MaxPages = 24, MaxGlyphs = 16384;
+    private const int PageSize = 1024, MaxPages = 8, MaxGlyphs = 16384;
 
     /// <summary>One glyph ready to draw. <see cref="Texture"/> is null for a glyph with no picture (a space).</summary>
     public readonly record struct Glyph(Texture2D? Texture, Rect2 Region, Vector2 Offset, float Advance);

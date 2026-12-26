@@ -53,7 +53,7 @@ _scratch/*
 # Repo-local Godot install. tools/lib/find-godot.sh probes this BEFORE PATH, so a clone can pin its own
 # engine without touching the machine and two clones can disagree about the version; `./vx setup` will
 # install here. Never committed — it is a ~100 MB binary, and which one you want is a per-machine choice.
-/.godot-bin/
+/.godot-bin
 
 # Compiled golden-trace generator (the .c source + the generated golden/*.json fixtures ARE tracked)
 /tools/movement-ref/movement_ref
@@ -80,7 +80,7 @@ __pycache__/
 *.pyc
 
 # Compiled maps are fetched per data/maps.lock.json, never committed (restructure D7).
-data/maps/
+data/maps
 
 # Fetched engine export templates (tools/data/fetch-engine-template.py, pinned by
 # tools/engine-patches/engine.lock.json). Build inputs, not source — ~300 MB across three platforms.

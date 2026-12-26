@@ -100,6 +100,7 @@ public static class BindTable
         _table.Clear();
         _releaseCommands.Clear();
         ReleaseAll();
+        SetStick(0f, 0f);
     }
 
     // =============================================================================================
@@ -215,6 +216,9 @@ public static class BindTable
         _attack2.Clear();
     }
 
+    /// <summary>Release zoom (DP <c>-zoom</c>, what Base's <c>cl_unpress_zoom_on_*</c> run) until it is pressed again.</summary>
+    public static void ReleaseZoom() => _zoom.Clear();
+
     /// <summary>
     /// Release the <c>+showscores</c> button (QC <c>HUD_Scoreboard_UI_Disable</c> sets <c>sb_showscores = false</c>,
     /// scoreboard.qc:184). Closing the interactive scoreboard while the scoreboard key is still HELD must clear the
@@ -246,6 +250,19 @@ public static class BindTable
         "showscores" or "score" => _showScores,
         _ => null,
     };
+
+    /// <summary>Bind a key unless the player gave it something to do. False when it was taken.</summary>
+    public static bool BindIfFree(string key, string command)
+    {
+        if (_table.TryGetValue(key, out string? bound) && !string.IsNullOrEmpty(bound)) return false;
+        Bind(key, command);
+        return true;
+    }
+
+    /// <summary>True when two binds do the same thing: the same text, or two names of one button (+fire, +attack).</summary>
+    public static bool SameCommand(string a, string b) =>
+        string.Equals(a, b, StringComparison.OrdinalIgnoreCase)
+        || (a.Length > 1 && b.Length > 1 && a[0] == '+' && b[0] == '+' && ButtonFor(a) is { } button && ReferenceEquals(button, ButtonFor(b)));
 
     /// <summary>The held buttons that become bits of a move, the ones DP packs from <c>state &amp; 3</c>
     /// (cl_input.c:1801-1817): attack, jump, button3 (+fire2), button4 (+zoom), button5 (+crouch), button6 (+hook),
@@ -296,15 +313,55 @@ public static class BindTable
         }
     }
 
+    /// <summary>
+    /// Lets one key be both "fly down" and the Shift of the map editor's shortcuts. Shift is <c>+crouch</c> by
+    /// default, so Ctrl+Shift+Z and Shift+click also sank the camera. Once Shift has been part of a shortcut it
+    /// stays out of the flying until it is let go, so a row of Shift+clicks does not sink between the clicks.
+    /// Shift goes down before the key or button it belongs to, so while a click is likely the flying waits a moment.
+    /// </summary>
+    public sealed class ShiftFlyGuard
+    {
+        /// <summary>How long Shift alone has to be down before it flies, in seconds, when it can also start a shortcut.</summary>
+        public const double Wait = .3;
+
+        private bool _shortcut;
+        private double? _since;
+
+        /// <summary>True when Shift means "with Shift" now, not "fly down".</summary>
+        /// <param name="cursorFree">The mouse points at things instead of looking around, so a click may follow.</param>
+        /// <param name="now">The time in seconds.</param>
+        public bool Sample(bool shiftHeld, bool ctrlHeld, bool clicking, bool cursorFree, double now)
+        {
+            if (!shiftHeld || Get("SHIFT").ToLowerInvariant() is not ("+crouch" or "+movedown"))
+            {
+                (_shortcut, _since) = (false, null);
+                return false;
+            }
+            _since ??= now;
+            _shortcut |= ctrlHeld || clicking;
+            return _shortcut || cursorFree && now - _since < Wait;
+        }
+    }
+
     // =============================================================================================
     //  sampled state (read by NetGame.SampleInput; consumer assembles InputButtons from the *Held bools)
     // =============================================================================================
 
-    /// <summary>Forward axis: +forward minus +back, in [-1, 1] (the sampler rescales against sv_maxspeed).</summary>
-    public static float Forward => (_fwd.Down ? 1f : 0f) - (_back.Down ? 1f : 0f);
+    /// <summary>Forward axis: +forward minus +back, plus the stick, in [-1, 1] (the sampler rescales against sv_maxspeed).</summary>
+    public static float Forward => Math.Clamp(KeyForward + StickForward, -1f, 1f);
 
-    /// <summary>Side axis: +moveright minus +moveleft.</summary>
-    public static float Side => (_right.Down ? 1f : 0f) - (_left.Down ? 1f : 0f);
+    /// <summary>Side axis: +moveright minus +moveleft, plus the stick.</summary>
+    public static float Side => Math.Clamp(KeySide + StickSide, -1f, 1f);
+
+    /// <summary>The keys' share of <see cref="Forward"/> and <see cref="Side"/>: -1, 0 or 1.</summary>
+    public static float KeyForward => (_fwd.Down ? 1f : 0f) - (_back.Down ? 1f : 0f);
+    public static float KeySide => (_right.Down ? 1f : 0f) - (_left.Down ? 1f : 0f);
+
+    /// <summary>The gamepad's share, anywhere between -1 and 1. Its owner sets it every frame.</summary>
+    public static float StickForward { get; private set; }
+    public static float StickSide { get; private set; }
+
+    public static void SetStick(float forward, float side) => (StickForward, StickSide) = (forward, side);
 
     /// <summary>Up axis: +jump minus +crouch (jump/swim-up vs crouch/down).</summary>
     public static float Up => (_up.Down ? 1f : 0f) - (_down.Down ? 1f : 0f);

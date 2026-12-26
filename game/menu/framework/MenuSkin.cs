@@ -697,8 +697,19 @@ public static class MenuSkin
     /// failing that the hardcoded default skin name. (Base uses <c>wickedx</c> as the final hardcoded fallback, but
     /// only <c>luma</c> ships in the content repo, so luma is the de-facto floor here — see EnsureValues.) Cached
     /// in <see cref="_skinFolder"/> by <see cref="EnsureValues"/>.
+    /// <para>With the Vortex menu on, the default skin is <c>vortex</c> (tools/make-menu-skin.py), so the older dialogs
+    /// that open over it match. A skin the player picked themselves is left alone.</para>
     /// </summary>
     private static string SkinName
+    {
+        get
+        {
+            string picked = PickedSkin;
+            return picked == "luma" && Vortex.Vx.Enabled ? "vortex" : picked;
+        }
+    }
+
+    private static string PickedSkin
     {
         get
         {
@@ -802,10 +813,11 @@ public static class MenuSkin
                 return null;
             byte[] bytes = vfs.ReadBytes(vpath);
             string ext = System.IO.Path.GetExtension(vpath).TrimStart('.').ToLowerInvariant();
-            // The VFS can prefer a cached DDS over a map's original JPEG.
-            if (ext == "dds")
-                return DdsDecoder.Decode(bytes) is { } dds ? ImageTexture.CreateFromImage(dds) : null;
-            Image? img = ext == "tga" ? TgaDecoder.Decode(bytes) : null;
+            // A map that has been played has its picture in the texture cache too (dds/ and dds1/), and that copy is found
+            // first; without this its preview went blank from then on.
+            Image? img = ext == "tga" ? TgaDecoder.Decode(bytes) : ext == "dds" ? DdsDecoder.Decode(bytes) : null;
+            if (img == null && ext == "dds")
+                return null;
             if (img == null)
             {
                 img = new Image();

@@ -57,7 +57,7 @@ public sealed class EditorShadowTrace
     /// </summary>
     public static float SurfaceBias { get; set; } = 1.0f;
 
-    private readonly struct Occluder
+    internal readonly struct Occluder
     {
         public Occluder(VmapPlane[] planes, NVec3 min, NVec3 max)
         {
@@ -77,34 +77,93 @@ public sealed class EditorShadowTrace
     /// <summary>Number of indexed occluders (diagnostics).</summary>
     public int OccluderCount => _occluders.Count;
 
-    public EditorShadowTrace(VmapDocument doc, Func<VmapBrush, bool>? isVisible = null)
+    /// <summary>
+    /// Immutable lightweight snapshot of solid occluder brushes + patches captured on the main thread in ~2ms
+    /// so the heavy grid bucketing and patch tessellation can run entirely off-thread inside the bake worker.
+    /// </summary>
+    public sealed class ShadowSnapshot
+    {
+        internal readonly List<Occluder> BrushOccluders;
+        internal readonly List<VmapPatch> Patches;
+
+        internal ShadowSnapshot(List<Occluder> brushOccluders, List<VmapPatch> patches)
+        {
+            BrushOccluders = brushOccluders;
+            Patches = patches;
+        }
+    }
+
+    /// <summary>Capture an immutable snapshot of occluder planes/bounds and cloned patches for off-thread build.</summary>
+    public static ShadowSnapshot CaptureSnapshot(VmapDocument doc, Func<VmapBrush, bool>? isVisible = null)
     {
         ArgumentNullException.ThrowIfNull(doc);
-
-        foreach (VmapBrush brush in doc.Brushes)
+        var occluders = new Occluder?[doc.Brushes.Count];
+        var opts = new System.Threading.Tasks.ParallelOptions
         {
+            MaxDegreeOfParallelism = Math.Max(1, Math.Min(System.Environment.ProcessorCount, 8)),
+        };
+        System.Threading.Tasks.Parallel.For(0, occluders.Length, opts, b =>
+        {
+            VmapBrush brush = doc.Brushes[b];
             if (brush.IsToolBrush)
-                continue;
-            if ((brush.ContentFlags & ContentsSolid) == 0 || (brush.ContentFlags & ContentsTranslucent) != 0)
-                continue;
-            // SKY IS NOT AN OCCLUDER. In q3map2 a sky surface is where the sun and the sky dome come FROM;
-            // treating it as solid seals the map against its own light source, which is why the compiled
-            // map's sunlit floor had no counterpart here at all.
+                return;
+            if ((brush.ContentFlags & ContentsSolid) == 0 || (brush.ContentFlags & ContentsTranslucent) != 0
+                || brush.HasWarpzoneWindow())
+                return;
             if (IsSky(brush))
-                continue;
+                return;
             if (isVisible is not null && !isVisible(brush))
-                continue;
+                return;
             if (!VmapWinding.TryGetBounds(brush, out NVec3 min, out NVec3 max))
-                continue;
+                return;
 
             var planes = new VmapPlane[brush.Faces.Count];
             for (int i = 0; i < brush.Faces.Count; i++)
                 planes[i] = brush.Faces[i].Plane;
 
-            Insert(new Occluder(planes, min, max));
-        }
+            occluders[b] = new Occluder(planes, min, max);
+        });
 
-        AddPatchOccluders(doc);
+        var list = new List<Occluder>(occluders.Length);
+        for (int i = 0; i < occluders.Length; i++)
+            if (occluders[i] is { } o)
+                list.Add(o);
+
+        var patches = new List<VmapPatch>();
+        if (PatchShadows && doc.Patches.Count > 0)
+        {
+            for (int i = 0; i < doc.Patches.Count; i++)
+            {
+                VmapPatch p = doc.Patches[i];
+                if (!p.IsValid || (p.SurfaceFlags & SurfaceNonSolid) != 0)
+                    continue;
+                if ((p.SurfaceFlags & VmapGeometryBuilder.SurfaceSky) != 0)
+                    continue;
+                patches.Add(p.Clone());
+            }
+        }
+        return new ShadowSnapshot(list, patches);
+    }
+
+    /// <summary>Build the shadow DDA grid + patch occluder prisms off-thread from a captured <see cref="ShadowSnapshot"/>.</summary>
+    public EditorShadowTrace(ShadowSnapshot snapshot)
+    {
+        ArgumentNullException.ThrowIfNull(snapshot);
+        for (int i = 0; i < snapshot.BrushOccluders.Count; i++)
+            Insert(snapshot.BrushOccluders[i]);
+
+        if (snapshot.Patches.Count > 0 && PatchShadows)
+        {
+            var patchDoc = new VmapDocument();
+            for (int i = 0; i < snapshot.Patches.Count; i++)
+                patchDoc.Patches.Add(snapshot.Patches[i]);
+            AddPatchOccludersFromDoc(patchDoc);
+        }
+    }
+
+    public EditorShadowTrace(VmapDocument doc, Func<VmapBrush, bool>? isVisible = null)
+        : this(CaptureSnapshot(doc, isVisible))
+    {
     }
 
     /// <summary>Index one occluder into every grid cell its bounds touch.</summary>
@@ -152,6 +211,11 @@ public sealed class EditorShadowTrace
         }
         if (patchDoc.Patches.Count == 0)
             return;
+        AddPatchOccludersFromDoc(patchDoc);
+    }
+
+    private void AddPatchOccludersFromDoc(VmapDocument patchDoc)
+    {
 
         IReadOnlyList<VmapSurface> surfaces;
         try

@@ -685,6 +685,17 @@ public sealed partial class Commands
     // dispatch (QC SV_ParseServerCommand: tokenize, look up, invoke)
     // =============================================================================================
 
+    /// <summary>Offers a player's command to the server mods; true when one of them carried it out.</summary>
+    private bool HandledByMod(CommandContext ctx, Player caller)
+    {
+        if (GameHooks.ClientCommand.Count == 0) return false;
+        string[] args = new string[ctx.ArgCount - 1];
+        for (int i = 0; i < args.Length; i++) args[i] = ctx.Arg(i + 1);
+        var a = new GameHooks.ClientCommandArgs(_world.PeerIdOf(caller), caller, ctx.Arg(0).ToLowerInvariant(), args,
+            ctx.RawTail(1), ctx.Print);
+        return GameHooks.ClientCommand.Call(ref a, ref a.Handled);
+    }
+
     /// <summary>
     /// Tokenize and dispatch one command line (QC <c>tokenize_console</c> → command lookup → handler). The
     /// first token is the command name (case-insensitive). Returns a context carrying the handler output;
@@ -732,7 +743,10 @@ public sealed partial class Commands
         // isServerConsole:true to keep admin power (see the integrationContract host wire-up note). The server's
         // own caller-bearing internal invocations (impulse on the input path, sentcvar) are allowlisted, so they
         // pass either way.
-        if (!isServerConsole && caller is not null && !ClientCommandRegistry.IsClientCallable(argv[0]))
+        bool fromClient = !isServerConsole && caller is not null;
+        bool clientCallable = ClientCommandRegistry.IsClientCallable(argv[0]);
+        // A verb nobody here knows may still be one of a server mod. An administrator's verb never gets that far.
+        if (fromClient && !clientCallable && (GameHooks.ClientCommand.Count == 0 || _commands.ContainsKey(argv[0])))
         {
             ctx.Print($"Unknown command \"{argv[0]}\"");
             return ctx;
@@ -743,8 +757,17 @@ public sealed partial class Commands
         // a ban INSERTED after the client connected (e.g. an admin `ban`s them mid-session, or the list changed on a
         // map carry-over) still drops them the moment they next act. A no-op for an unbanned client; for a banned one
         // it notifies + drops and we must stop parsing (the client entity is gone). Server-console/rcon is exempt.
-        if (!isServerConsole && caller is not null && _world.Bans.MaybeEnforceBan(caller))
+        if (fromClient && _world.Bans.MaybeEnforceBan(caller!))
             return ctx;
+
+        // Impulses have a hook of their own (see DispatchImpulse).
+        if (fromClient && !argv[0].Equals("impulse", StringComparison.OrdinalIgnoreCase) && HandledByMod(ctx, caller!))
+            return ctx;
+        if (fromClient && !clientCallable)
+        {
+            ctx.Print($"Unknown command \"{argv[0]}\"");
+            return ctx;
+        }
 
         if (_commands.TryGetValue(argv[0], out ConsoleCommand? cmd))
         {
@@ -764,7 +787,8 @@ public sealed partial class Commands
             else
                 ctx.Print($"\"{argv[0]}\" is \"{Cvars.String(argv[0])}\"");
         }
-        else
+        // The player at the server's own keyboard issues commands as the console, and may use a mod's as well.
+        else if (!isServerConsole || caller is null || !HandledByMod(ctx, caller))
         {
             ctx.Print($"Unknown command \"{argv[0]}\"");
         }
@@ -820,6 +844,8 @@ public sealed partial class Commands
         // ---- match flow (QC GameCommand restart/endmatch/reducematchtime/extendmatchtime) ----
         Register("restart", "restart — restart the match (warmup → countdown → live)", CmdRestart);
         Register("endmatch", "endmatch — end the current match immediately (go to intermission)", CmdEndMatch);
+        Register("weather", "weather [<preset> [key=value ...] | <preset:seconds ...> | map | list] [over <seconds>] — change the weather for everyone",
+            CmdWeather);
         // QC GameCommand_reduce/extendmatchtime: delta = ±timelimit_increment/decrement*60s (sv_cmd.qc:752/1297).
         Register("reducematchtime", "reducematchtime — reduce the match time limit",
             ctx => ChangeMatchTime(ctx, -Cvars.FloatOr("timelimit_decrement", 5f) * 60f));
@@ -1126,6 +1152,37 @@ public sealed partial class Commands
     {
         _world.RestartMatch();
         ctx.Print("match restarted");
+        return true;
+    }
+
+    private bool CmdWeather(CommandContext ctx)
+    {
+        int count = ctx.ArgCount;
+        float fade = VortexArena.Common.Gameplay.TargetWeather.DefaultFade;
+        if (count >= 4 && ctx.Arg(count - 2).Equals("over", StringComparison.OrdinalIgnoreCase))
+        {
+            fade = ctx.ArgFloat(count - 1);
+            count -= 2;
+        }
+        string text = string.Join(' ', ctx.Argv.Skip(1).Take(count - 1));
+        if (text.Equals("list", StringComparison.OrdinalIgnoreCase))
+        {
+            foreach (var preset in VortexArena.Common.Atmosphere.AtmoCatalog.Weathers.Presets)
+                ctx.Print($"  {preset.Id} - {preset.Title}. {preset.Help}");
+            return true;
+        }
+        if (text.Length == 0)
+        {
+            var now = VortexArena.Common.Gameplay.MapWeather.Order;
+            ctx.Print("weather: " + (now.IsEmpty ? "none" : now.Cycle.Length > 0 ? now.Cycle : now.To));
+            return true;
+        }
+        if (!VortexArena.Common.Gameplay.MapWeather.Change(text, fade, _world.Time))
+        {
+            ctx.Print($"unknown weather '{text}'. 'weather list' shows the presets.");
+            return true;
+        }
+        ctx.Print($"weather: {text}");
         return true;
     }
 
@@ -2460,6 +2517,9 @@ public sealed partial class Commands
         // yet live when IsRoundStarted is false (WaitingToStart / Countdown phases).
         if (_world.Rounds is { IsRoundStarted: false }
             && (imp == 17 || imp == 20 || imp == 21))
+            return true;
+        // A server mod may give an impulse a meaning of its own.
+        if (GameHooks.FirePlayerImpulse(caller, imp))
             return true;
         // [T37] SEAM C: a seated pilot's impulse routes to the per-vehicle mode switch/cycle BEFORE weapon
         // impulses (QC vehicle_impulse runs first). The existing C2S impulse path then makes the weapon-group

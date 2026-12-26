@@ -49,6 +49,22 @@ public sealed class DecorThemeCatalog
     /// <summary>Empty catalog.</summary>
     public static DecorThemeCatalog Empty { get; } = new(Array.Empty<DecorThemeEntry>(), Array.Empty<DecorThemeLoadError>());
 
+    // Process-wide cache for default (availableTextures == null) directory loads, validated by exact
+    // directory paths + file names + sizes + UTC write timestamps so edited/added user .vtheme packs
+    // invalidate immediately while opening the Decorate workspace skips synchronous disk reads + parsing.
+    private static readonly object s_dirCacheLock = new();
+    private static string? s_dirCacheKey;
+    private static DecorThemeCatalog? s_dirCacheCatalog;
+
+    /// <summary>Warm the directory cache off-thread (e.g. when an editor session opens) so the first
+    /// switch to the Decorate workspace hits memory with zero disk I/O or JSON/text parse stall.</summary>
+    public static void PrewarmDirectories(IEnumerable<string> directories)
+    {
+        if (directories is null) return;
+        try { _ = LoadFromDirectories(directories); }
+        catch { /* best-effort background prewarm */ }
+    }
+
     /// <summary>
     /// Load all valid <c>*.vtheme</c> files from <paramref name="directories"/> in ascending priority order
     /// (earlier = shipped defaults, later = user overrides). Missing directories are ignored cleanly.
@@ -59,13 +75,18 @@ public sealed class DecorThemeCatalog
     {
         ArgumentNullException.ThrowIfNull(directories);
 
-        var sources = new List<(string SourcePath, string Text)>();
-        var errors = new List<DecorThemeLoadError>();
+        var dirList = directories as IReadOnlyList<string> ?? directories.ToArray();
+        var fileGroups = new List<string[]>(dirList.Count);
+        System.Text.StringBuilder? sig = availableTextures is null ? new System.Text.StringBuilder(512) : null;
 
-        foreach (string dir in directories)
+        for (int d = 0; d < dirList.Count; d++)
         {
+            string dir = dirList[d];
             if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir))
+            {
+                sig?.Append("|-|");
                 continue;
+            }
 
             string[] files = Directory.GetFiles(dir, "*" + FileExtension, SearchOption.TopDirectoryOnly);
             Array.Sort(files, static (a, b) =>
@@ -73,7 +94,37 @@ public sealed class DecorThemeCatalog
                 int c = StringComparer.OrdinalIgnoreCase.Compare(Path.GetFileName(a), Path.GetFileName(b));
                 return c != 0 ? c : StringComparer.Ordinal.Compare(a, b);
             });
+            fileGroups.Add(files);
+            if (sig is not null)
+            {
+                sig.Append(dir).Append('#');
+                for (int i = 0; i < files.Length; i++)
+                {
+                    var fi = new FileInfo(files[i]);
+                    sig.Append(fi.Name).Append(':')
+                       .Append(fi.Exists ? fi.Length : -1L).Append(':')
+                       .Append(fi.Exists ? fi.LastWriteTimeUtc.Ticks : 0L).Append(';');
+                }
+                sig.Append('|');
+            }
+        }
 
+        string? cacheKey = sig?.ToString();
+        if (cacheKey is not null)
+        {
+            lock (s_dirCacheLock)
+            {
+                if (string.Equals(s_dirCacheKey, cacheKey, StringComparison.Ordinal) && s_dirCacheCatalog is not null)
+                    return s_dirCacheCatalog;
+            }
+        }
+
+        var sources = new List<(string SourcePath, string Text)>();
+        var errors = new List<DecorThemeLoadError>();
+
+        for (int g = 0; g < fileGroups.Count; g++)
+        {
+            string[] files = fileGroups[g];
             foreach (string file in files)
             {
                 try
@@ -92,7 +143,16 @@ public sealed class DecorThemeCatalog
             }
         }
 
-        return LoadFromSources(sources, errors, availableTextures);
+        DecorThemeCatalog catalog = LoadFromSources(sources, errors, availableTextures);
+        if (cacheKey is not null)
+        {
+            lock (s_dirCacheLock)
+            {
+                s_dirCacheKey = cacheKey;
+                s_dirCacheCatalog = catalog;
+            }
+        }
+        return catalog;
     }
 
     /// <summary>

@@ -1,6 +1,8 @@
 using Godot;
 using VortexArena.Formats.Materials;
 using VortexArena.Engine.Simulation;
+using VortexArena.Common.Atmosphere;
+using VortexArena.Formats.Lighting;
 using VortexArena.Formats.Vmap;
 using VortexArena.Game.Loaders;
 using NVec3 = System.Numerics.Vector3;
@@ -490,6 +492,19 @@ public sealed partial class EditorLighting : Node3D
             if (brush.IsToolBrush)
                 continue;
 
+            // Fast pre-check: 99%+ of brushes on large maps have no emissive faces, so avoid winding them.
+            bool hasEmissive = false;
+            for (int f = 0; f < brush.Faces.Count; f++)
+            {
+                if (VmapMapBuilder.SurfaceEmit(assets, brush.Faces[f].Material) > 0f)
+                {
+                    hasEmissive = true;
+                    break;
+                }
+            }
+            if (!hasEmissive)
+                continue;
+
             NVec3[][] windings = VmapWinding.BuildBrushWindings(brush);
             for (int i = 0; i < windings.Length && i < brush.Faces.Count; i++)
             {
@@ -778,7 +793,7 @@ public sealed partial class EditorLighting : Node3D
     /// is — it was missing entirely, which is why our open areas read as lit from one direction only while
     /// the compiled map has light coming from the whole opening.
     /// </summary>
-    private void AddBakedSkyLight(SkyLightParms sky, float brightness)
+    private void AddBakedSkyLight(SkyLightParms sky, float brightness, Color color)
     {
         if (sky.Amount <= 0f || sky.Iterations < 2)
             return;
@@ -790,9 +805,7 @@ public sealed partial class EditorLighting : Node3D
         int numSuns = angleSteps * elevationSteps + 1;
         float photons = sky.Amount * brightness / numSuns;
 
-        // q3map2 passes the shader's own colour, which is white unless the shader sets q3map_lightRGB.
-        Color color = Colors.White;
-
+        // For a shader the caller passes white, which is q3map2's colour unless q3map_lightRGB is set.
         float elevation = elevationStep * 0.5f;
         float angle = 0f;
         for (int i = 0; i < elevationSteps; i++)
@@ -823,6 +836,15 @@ public sealed partial class EditorLighting : Node3D
     /// </summary>
     public const uint WorldLayerMask = 1u << 1;
 
+    /// <summary>
+    /// Layer for the parts of that world the live sun of a theme can never reach. They skip its shadow lookups;
+    /// every other light that skips or includes the world treats them like the rest of it.
+    /// </summary>
+    public const uint ShadedLayerMask = 1u << 12;
+
+    /// <summary>The whole baked world, in sun and shade.</summary>
+    public const uint WorldLayers = WorldLayerMask | ShadedLayerMask;
+
     /// <summary>True when the map's sky shader declares <c>q3map_skylight</c>.</summary>
     public bool HasSkyLight { get; private set; }
 
@@ -842,19 +864,26 @@ public sealed partial class EditorLighting : Node3D
         try
         {
             Texture2D? tex = assets.ResolveLightmapDiffuse(shaderName).Texture ?? assets.LoadTexture(shaderName);
-            if (tex?.GetImage() is { } img)
+            if (AssetSystem.TryGetAverageColor(tex, out Color cpuAvg))
             {
-                if (img.IsCompressed())
-                    img.Decompress();
-                img.Resize(4, 4, Image.Interpolation.Bilinear);
-                float r = 0f, g = 0f, b = 0f;
-                for (int y = 0; y < 4; y++)
-                for (int x = 0; x < 4; x++)
+                result = Normalize(new NVec3(cpuAvg.R, cpuAvg.G, cpuAvg.B));
+            }
+            else if (tex?.GetImage() is { } img)
+            {
+                using (img)
                 {
-                    Color px = img.GetPixel(x, y);
-                    r += px.R; g += px.G; b += px.B;
+                    if (img.IsCompressed())
+                        img.Decompress();
+                    img.Resize(4, 4, Image.Interpolation.Bilinear);
+                    float r = 0f, g = 0f, b = 0f;
+                    for (int y = 0; y < 4; y++)
+                    for (int x = 0; x < 4; x++)
+                    {
+                        Color px = img.GetPixel(x, y);
+                        r += px.R; g += px.G; b += px.B;
+                    }
+                    result = Normalize(new NVec3(r, g, b));
                 }
-                result = Normalize(new NVec3(r, g, b));
             }
         }
         catch (Exception)
@@ -887,7 +916,8 @@ public sealed partial class EditorLighting : Node3D
         return null;
     }
 
-    private void BuildSun(VmapDocument doc, AssetSystem assets, float brightness, CvarService? cvars)
+    /// <summary>The sun and the sky light written in the shader of the map's own sky, or null for each.</summary>
+    public static (SunParms? Sun, SkyLightParms? Sky) MapSun(VmapDocument doc, AssetSystem assets)
     {
         SunParms? sun = null;
         SkyLightParms? skyLight = null;
@@ -909,17 +939,60 @@ public sealed partial class EditorLighting : Node3D
             if (sun is not null || skyLight is not null)
                 break;
         }
+        return (sun, skyLight);
+    }
+
+    /// <summary>The light of the procedural sky this rig was made for. Empty when the map keeps its own.</summary>
+    public string SkySignature { get; private set; } = "";
+
+    /// <summary>Turn the real-time sun to the map's present sky. The baked world waits for the next rebake.</summary>
+    public void UpdateSun(VmapDocument doc, AssetSystem assets, CvarService? cvars)
+    {
+        if (_sun is not null && IsInstanceValid(_sun))
+            _sun.QueueFree();
+        _sun = null;
+        BuildSun(doc, assets, 1f, cvars, bake: false);
+    }
+
+    // A procedural sky's sun in the form of a shader's. Shader colours are sRGB with the strength beside them.
+    private static SunParms? Parms(SkyLamp? lamp)
+    {
+        if (lamp is null)
+            return null;
+        NVec3 c = lamp.Photons / lamp.Strength;
+        return new SunParms
+        {
+            Red = MapEmitter.Srgb(c.X), Green = MapEmitter.Srgb(c.Y), Blue = MapEmitter.Srgb(c.Z),
+            Intensity = lamp.Strength, Degrees = lamp.Azimuth, Elevation = lamp.Elevation,
+            Deviance = lamp.Spread, Samples = 6,
+        };
+    }
+
+    private void BuildSun(VmapDocument doc, AssetSystem assets, float brightness, CvarService? cvars, bool bake = true)
+    {
+        SkyLighting? own = SkyBake.Of(doc);
+        SkySignature = own?.Signature ?? "";
+        (SunParms? sun, SkyLightParms? skyLight) = own is null ? MapSun(doc, assets) : (Parms(own.Sun), null);
 
         HasMapSun = sun is not null;
-        HasSkyLight = skyLight is not null;
+        HasSkyLight = skyLight is not null || own is not null;
 
         // ---- BAKED: emit the sun and the sky dome as real lights, the way q3map2 does ----------------
-        if (Baking)
+        if (Baking && bake)
         {
             if (sun is not null)
                 AddBakedSun(sun, brightness);
+            if (Parms(own?.Sun2) is { } second)
+                AddBakedSun(second, brightness);
+            if (own is not null)
+            {
+                // Three steps give seventeen weak suns, which is enough for a light without edges.
+                float amount = MathF.Max(own.Dome.X, MathF.Max(own.Dome.Y, own.Dome.Z));
+                AddBakedSkyLight(new SkyLightParms { Amount = amount, Iterations = 3 }, brightness,
+                    new Color(own.Dome.X / amount, own.Dome.Y / amount, own.Dome.Z / amount));
+            }
             if (skyLight is not null)
-                AddBakedSkyLight(skyLight, brightness);
+                AddBakedSkyLight(skyLight, brightness, Colors.White);
             // ...and fall through to build the real-time sun anyway, restricted to the MODEL layer. The
             // world has the sun baked in and must not receive it twice, but players, weapons and items are
             // not in the bake at all and would otherwise be pitch black during a playtest.
@@ -944,21 +1017,26 @@ public sealed partial class EditorLighting : Node3D
             // q3map_sun intensity is in bake units (typically 50-300); map it into a sane real-time energy
             // rather than passing it through, which would blow the exposure out entirely.
             LightEnergy = ReadFloat(cvars, CvarSunScale, 1f)
-                * (sun is not null ? Math.Clamp(sun.Intensity / 150f, 0.15f, 2f) : 0.6f),
-            ShadowEnabled = true,
+                * (sun is not null ? Math.Clamp(sun.Intensity / 150f, 0.15f, 2f) : own is not null ? 0.15f : 0.6f),
+            ShadowEnabled = !Baking,
             // Baked world excluded: it already carries this sun in its vertex colours.
-            LightCullMask = Baking ? WorldLayerMask ^ 0xFFFFF : 0xFFFFF,
+            LightCullMask = Baking ? WorldLayers ^ 0xFFFFF : 0xFFFFF,
             LightSpecular = 0.2f,
             LightBakeMode = _bakeMode,
             // Godot's directional shadow only covers DirectionalShadowMaxDistance around the camera, and its
             // default is 100 units. A Quake map is thousands of units across, so at the default the sun is
             // unshadowed almost everywhere — it shines straight through walls and floods a sealed interior
-            // with an even light that no geometry blocks. That is what makes a lit indoor map look like it is
-            // lit only by the sun, with nothing casting a shadow.
-            DirectionalShadowMaxDistance = ReadFloat(cvars, CvarSunShadowDistance, 6000f),
-            // Two splits, not four: the shadow cost scales with the number of cascades rendered, and a mapper
-            // needs "is this wall blocking the sun" answered, not film-quality cascade transitions.
-            DirectionalShadowMode = DirectionalLight3D.ShadowMode.Parallel2Splits,
+            // with an even light that no geometry blocks.
+            // When Baking is active the entire world is already shadow-baked into vertex/atlas colours and
+            // excluded from LightCullMask; EditorSun only lights nearby dynamic items/players, so one
+            // orthogonal cascade within 1536u gives crisp real shadows on dynamic models while cutting editor
+            // shadow-pass draw calls by ~4x (510 -> ~100 draws on stormkeep).
+            DirectionalShadowMaxDistance = Baking
+                ? MathF.Min(ReadFloat(cvars, CvarSunShadowDistance, 6000f), 1536f)
+                : ReadFloat(cvars, CvarSunShadowDistance, 6000f),
+            DirectionalShadowMode = Baking
+                ? DirectionalLight3D.ShadowMode.Orthogonal
+                : DirectionalLight3D.ShadowMode.Parallel2Splits,
         };
         Vector3 sunDir = Coords.ToGodot(fromSun).Normalized();
         light.LookAtFromPosition(Vector3.Zero, sunDir, Mathf.Abs(sunDir.Y) > 0.99f ? Vector3.Right : Vector3.Up);
@@ -976,12 +1054,20 @@ public sealed partial class EditorLighting : Node3D
     /// second rather than every frame — the budget only has to follow the mapper around, and sorting 119
     /// lights per frame to change which eight cast shadows would cost more than the shadows.
     /// </summary>
-    public void Update(Vector3 cameraPosition, CvarService? cvars, float now)
+    public void Update(Vector3 cameraPosition, CvarService? cvars, float now, bool hasShadowReceivers = true)
     {
         int budget = (int)ReadFloat(cvars, CvarShadowBudget, 6f);
 
         if (_sun is not null)
-            _sun.ShadowEnabled = budget > 0;
+        {
+            // When Baking is active, VmapWorld lives on WorldLayerMask (excluded from EditorSun.LightCullMask)
+            // so the sun shadow map is only sampled by Layer-1 receivers (playtest entities, placed block chunks,
+            // or decor props). Disabling ShadowEnabled when none exist skips 250-500 wasted shadow-pass draw calls
+            // per frame in Edit mode with zero visual change.
+            bool wantSunShadow = budget > 0 && (!Baking || hasShadowReceivers);
+            if (_sun.ShadowEnabled != wantSunShadow)
+                _sun.ShadowEnabled = wantSunShadow;
+        }
 
         if (now < _nextShadowSort)
             return;
@@ -1137,7 +1223,17 @@ public sealed partial class EditorLighting : Node3D
     {
         if (sceneRoot is null)
             return;
-        if (sceneRoot.FindChild("Sun", true, false) is not DirectionalLight3D sun || !GodotObject.IsInstanceValid(sun))
+        if (!suppress && !_sunSuppressed)
+            return;
+
+        DirectionalLight3D? sun = _cachedSceneSun;
+        if (!ReferenceEquals(_cachedSceneSunRoot, sceneRoot) || sun is null || !GodotObject.IsInstanceValid(sun))
+        {
+            sun = sceneRoot.FindChild("Sun", true, false) as DirectionalLight3D;
+            _cachedSceneSunRoot = sceneRoot;
+            _cachedSceneSun = sun;
+        }
+        if (sun is null || !GodotObject.IsInstanceValid(sun))
             return;
 
         if (suppress)
@@ -1146,9 +1242,14 @@ public sealed partial class EditorLighting : Node3D
             {
                 _savedSceneSunEnergy = sun.LightEnergy;
                 _sunSuppressed = true;
+                sun.LightEnergy = 0f;
+                sun.ShadowEnabled = false;
             }
-            sun.LightEnergy = 0f;
-            sun.ShadowEnabled = false;
+            else if (sun.LightEnergy != 0f || sun.ShadowEnabled)
+            {
+                sun.LightEnergy = 0f;
+                sun.ShadowEnabled = false;
+            }
         }
         else if (_sunSuppressed)
         {
@@ -1162,6 +1263,48 @@ public sealed partial class EditorLighting : Node3D
 
     private static bool _sunSuppressed;
     private static float _savedSceneSunEnergy = 1f;
+    private static Node? _cachedSceneSunRoot;
+    private static DirectionalLight3D? _cachedSceneSun;
+
+    /// <summary>How brightly a world without light of its own is shown. Quake textures are painted dark, for light brighter than white.</summary>
+    public const float FullLight = 3f;
+
+    private static (Godot.Environment Env, Godot.Environment.AmbientSource Source, Color Colour, float Energy, bool Ssao, bool Sdfgi)? _beforeFullLight;
+
+    /// <summary>
+    /// Show a world that waits for a style's lights (or a background world swap) at full light instead of black.
+    /// SSAO and SDFGI are paused alongside the ambient lift because the editor's indoor SSAO preset crushes
+    /// ambient-only PBR surfaces to black. The style takes over an untouched environment, so this has to be off
+    /// before it applies or restores its atmosphere.
+    /// </summary>
+    public static void ShowAtFullLight(Godot.Environment? env, bool on)
+    {
+        if (_beforeFullLight is { } was && (!on || was.Env != env))
+        {
+            _beforeFullLight = null;
+            if (GodotObject.IsInstanceValid(was.Env))
+            {
+                was.Env.AmbientLightSource = was.Source;
+                was.Env.AmbientLightColor = was.Colour;
+                was.Env.AmbientLightEnergy = was.Energy;
+                was.Env.SsaoEnabled = was.Ssao;
+                was.Env.SdfgiEnabled = was.Sdfgi;
+            }
+        }
+        if (!on || env is null) return;
+        if (!_beforeFullLight.HasValue)
+            _beforeFullLight = (env, env.AmbientLightSource, env.AmbientLightColor, env.AmbientLightEnergy, env.SsaoEnabled, env.SdfgiEnabled);
+        if (env.AmbientLightSource != Godot.Environment.AmbientSource.Color)
+            env.AmbientLightSource = Godot.Environment.AmbientSource.Color;
+        if (env.AmbientLightColor != Colors.White)
+            env.AmbientLightColor = Colors.White;
+        if (!Mathf.IsEqualApprox(env.AmbientLightEnergy, FullLight))
+            env.AmbientLightEnergy = FullLight;
+        if (env.SsaoEnabled)
+            env.SsaoEnabled = false;
+        if (env.SdfgiEnabled)
+            env.SdfgiEnabled = false;
+    }
 
     /// <summary>Put back the environment the match had before the editor imposed its own preset.</summary>
     public static void RestoreEnvironment()

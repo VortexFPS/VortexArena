@@ -13,8 +13,7 @@ public sealed partial class DecorFieldSampler
     {
         private const float Thickness = 6;
 
-        public readonly List<TraceSolid> Solids = [];
-        public readonly Dictionary<(int X, int Y, int Z), List<int>> Grid = [];
+        public readonly SolidGrid Solids = new();
 
         public CurveSolids(DecorFieldSampler fields)
         {
@@ -51,6 +50,7 @@ public sealed partial class DecorFieldSampler
                     }
                 }
             }
+            Solids.Pack();
         }
 
         // A pipe or cable. Mouldings run through behind it, as they would on a real wall.
@@ -114,16 +114,7 @@ public sealed partial class DecorFieldSampler
                     hi = Vector3.Max(hi, p);
                 }
             }
-            int id = Solids.Count;
-            Solids.Add(new TraceSolid { Planes = planes, BoundsMin = lo - new Vector3(.02f), BoundsMax = hi + new Vector3(.02f), IsCurve = true, IsRough = rough });
-            static int Cell(float v) => (int)MathF.Floor(v / SpatialCellSize);
-            for (int z = Cell(lo.Z); z <= Cell(hi.Z); z++)
-            for (int y = Cell(lo.Y); y <= Cell(hi.Y); y++)
-            for (int x = Cell(lo.X); x <= Cell(hi.X); x++)
-            {
-                if (!Grid.TryGetValue((x, y, z), out var bucket)) Grid[(x, y, z)] = bucket = [];
-                bucket.Add(id);
-            }
+            Solids.Add(new TraceSolid(planes) { BoundsMin = lo - new Vector3(.02f), BoundsMax = hi + new Vector3(.02f), IsCurve = true, IsRough = rough });
         }
     }
 
@@ -132,36 +123,20 @@ public sealed partial class DecorFieldSampler
     private CurveSolids Curves => LazyInitializer.EnsureInitialized(ref _curves, () => new CurveSolids(this))!;
 
     /// <summary>A brush or a curved mesh fills the point.</summary>
-    internal bool Occupied(Vector3 p) => Fills(p, _solids, _grid) != null || Fills(p, Curves.Solids, Curves.Grid) != null;
+    internal bool Occupied(Vector3 p) => SolidAt(p) != null;
 
     /// <summary>The wall lies behind the back of a curved mesh, where no player can see it.</summary>
     internal bool Cased(Vector3 wall, Vector3 normal)
     {
+        if (Curves.Solids.Solids.Count == 0) return false;
         for (float away = 1; away < 160; away += 4)
         {
             var p = wall + normal * away;
-            if (Fills(p, _solids, _grid) != null) return false;
-            if (Fills(p, Curves.Solids, Curves.Grid) is { } curve) return Vector3.Dot(curve.Planes[0].Normal, normal) > .02f;
+            if (_solids.At(p) != null) return false;
+            if (Curves.Solids.At(p) is { } curve) return Vector3.Dot(curve.Planes[0].Normal, normal) > .02f;
         }
         return false;
     }
 
-    private TraceSolid? SolidAt(Vector3 p) => Fills(p, _solids, _grid) ?? Fills(p, Curves.Solids, Curves.Grid);
-
-    private static TraceSolid? Fills(Vector3 p, List<TraceSolid> solids, Dictionary<(int X, int Y, int Z), List<int>> grid)
-    {
-        var key = ((int)MathF.Floor(p.X / SpatialCellSize), (int)MathF.Floor(p.Y / SpatialCellSize), (int)MathF.Floor(p.Z / SpatialCellSize));
-        if (!grid.TryGetValue(key, out var bucket)) return null;
-        foreach (int id in bucket)
-        {
-            var s = solids[id];
-            if (p.X < s.BoundsMin.X || p.Y < s.BoundsMin.Y || p.Z < s.BoundsMin.Z ||
-                p.X > s.BoundsMax.X || p.Y > s.BoundsMax.Y || p.Z > s.BoundsMax.Z) continue;
-            bool inside = true;
-            foreach (var plane in s.Planes)
-                if (Vector3.Dot(plane.Normal, p) > plane.Dist + .001f) { inside = false; break; }
-            if (inside) return s;
-        }
-        return null;
-    }
+    private TraceSolid? SolidAt(Vector3 p) => _solids.At(p) ?? Curves.Solids.At(p);
 }

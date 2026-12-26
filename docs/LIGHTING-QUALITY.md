@@ -1,16 +1,18 @@
 # Enhanced lighting for Vortex Arena
 
-Choose **F8 → Style → Map lighting → Enhanced → Balanced** for a first pass. The setting belongs to the map. Fast, Balanced and High preserve the other budget controls when changed in the editor. The corresponding console command is `editor_lighting enhanced 24 8 6 2 1`. The arguments are brush spacing, diffuse rays, live local lights, local shadow maps and quality. The last value defaults to 1 for existing Enhanced documents. Original remains the default for an unmarked map without decoration. A map with an active theme that replaces its lights defaults to Balanced. For the exact offline compiler workflow see [Lighting editable maps](LIGHTING-PATHS.md).
+Choose **F8 → Style → Map lighting → Enhanced → Balanced** for a first pass. The setting belongs to the map. Fast, Balanced and High keep the spacing, ray and lamp budgets when changed in the editor. Fast also sets the number of local shadow maps to zero, and leaving Fast brings two back. The corresponding console command is `editor_lighting enhanced 24 8 6 2 1`. The arguments are brush spacing, diffuse rays, live local lights, local shadow maps and quality. The last value defaults to 1 for existing Enhanced documents. Original remains the default for an unmarked map without decoration. A map with an active theme that replaces its lights defaults to Balanced. For the exact offline compiler workflow see [Lighting editable maps](LIGHTING-PATHS.md).
 
 ## Where the time goes
 
-| Preset | Quality | Baked source visibility | Live sun in Forward+ | Local shadows |
-|---|---:|---|---|---|
-| Fast | 0 | Single segment | Two cascades | Standard filtering |
-| Balanced | 1 | Up to four disk samples | Four blended cascades | Finite source size |
-| High | 2 | Up to eight disk samples, also trace architectural relief | Four blended cascades | Finite source size |
+| Preset | Recipe | Baked source visibility | Live sun in Forward+ | Local lamps | Per-pixel extras |
+|---|---|---|---|---|---|
+| Fast | `enhanced 24 8 6 0 0` | Single segment | None, the sun is baked | None, every lamp is baked | None |
+| Balanced | `enhanced 24 8 6 2 1` | Up to four disk samples | Four cascades with plain joins | Two with shadows, fixed blur | Polished surfaces mirror a baked picture of the room, light beams in the air |
+| High | `enhanced 24 8 6 2 2` | Up to eight disk samples, also trace architectural relief | Four blended cascades | Two with shadows that widen with distance | As Balanced, with contact shading and screen-space reflections |
 
-For these mostly static arenas the expensive lighting can be saved. The renderer then spends its shadow budget on the sun and selected local lights. This follows [Godot’s guidance on PCSS](https://docs.godotengine.org/en/4.6/tutorials/3d/lights_and_shadows.html#pcss-recommendations), the filter that widens a shadow with distance. The sun does without it. Local light size scales with range, capped at seven map units. The shadowed lights fade with distance, leaving their baked fraction. Other local lights do not shine unshadowed through the walls of the world layer. A renderer without Forward+ falls back to conventional shadows and two cascades. A theme with zero shadow budget bakes the direct sun. A zero diffuse ray budget keeps primary visibility, disables secondary rays and limits disk sampling to one segment. Spacing controls brush lightmaps. Decoration uses the skin mask resolution.
+[What a decorated map costs](#what-a-decorated-map-costs) gives the frame rate of each on Solarium.
+
+For these mostly static arenas the expensive lighting can be saved. The renderer then spends its shadow budget on the sun and selected local lights. This follows [Godot’s guidance on PCSS](https://docs.godotengine.org/en/4.6/tutorials/3d/lights_and_shadows.html#pcss-recommendations), the filter that widens a shadow with distance. The sun does without it. On High a local lamp has a size that scales with its range, up to seven map units, which widens its shadow with distance. On Balanced it is a point with a fixed blur. The shadowed lights fade with distance, leaving their baked fraction. Other local lights do not shine unshadowed through the walls of the world layer. A renderer without Forward+ falls back to conventional shadows and two cascades. A map with a shadow budget of zero bakes the direct sun as well as its lamps. A zero diffuse ray budget keeps primary visibility, disables secondary rays and limits disk sampling to one segment. Spacing controls brush lightmaps. Decoration uses the skin mask resolution.
 
 The CPU traces real segments against a triangle hierarchy. Traversal visits the nearer side of the split first, reuses cached triangle edges and exits on the first blocker for shadow rays. Oblique shadow rays to a source disk give partial visibility at penumbrae. The brush and decoration paths share a deterministic cosine-weighted diffuse gather. Each bounce ray uses the nearest surface out to 768 units and checks the path from there to each contributing source. Static occlusion has two ranges, 56 and 224 units. It modulates ambient light. The direct and bounced terms already tested visibility. For a sunlit theme an upward miss also checks for distant ceiling geometry before adding skylight. A real-time sun contributes direct light once. Non-solid translucent BSP surfaces marked `SURF_NOLIGHTMAP` such as decal and effect patches pass light in this approximation.
 
@@ -59,9 +61,44 @@ The bake uses half the processor cores, so the editor stays responsive. It is mo
 Measured on an RTX 3080 at 1600 × 900 with four samples of anti-aliasing, these four choices brought Fuse in Stone Keep from a median of 5.1–7.4 GPU milliseconds per view to 3.6–4.6. The pictures before and after differ by less than one percent.
 
 - **A shader that casts shadows must not read the clock and also move vertices or discard pixels.** Godot keeps the shadow map of a lamp until something in its reach changes. It treats a mesh as changing all the time when its shader reads `TIME` and also writes `VERTEX` or uses `discard`. Godot looks at the text of the shader, not at what it does for one mesh. One shared shader for stone and leaves therefore kept every lamp shadow of every map redrawing in each frame. Masonry and joinery now use [`FixedLitInstance`](../game/decor/EditorDecorShader.cs), which has neither. Foliage casts the shadow of its resting pose through `CutoutShadowInstance`. The cutaway and the split view cut a mesh open, so `SelectClipping` switches to the full shader while one of them is on.
-- **One shadow caster per room.** Visible kit meshes cast nothing. Each room has one merged mesh named `RoomShadow`, with positions only, that casts for all of them.
+- **Coarse cross-room shadow casters and merged decoration batches.** Visible kit meshes cast nothing. Solid kit casters merge across rooms into uniquely named `RoomShadow_*` blocks (coarse `1536 × 1536 × 2048` blocks for bold casters deeper than 12 units; tighter `768³` blocks for shallow 2–12 unit trim so `VisibilityRangeEnd` still culls distant trim from outer sun cascades), and opaque world shadow casters merge `1024³` cells into `2048³` `VmapShadow_*` super-blocks. Visible kit pieces share `ShaderMaterial` instances across identical effective finishes and merge across rooms in matches; surface skins (`DecorSkinBatcher`) merge across rooms within coarse map-anchored cells while carrying per-vertex wall landing levels in `CUSTOM0` (`surface_levels`) and separating sunlit from shaded surfaces so `ShadeFromSun` retains `ShadedLayerMask` on indoor geometry.
 - **No soft disc on the sun.** The sun has four cascades and a fixed blur, and its angular size is zero. It used to be 0.53 degrees. At this scale that widened an edge by one map unit at most, and the filter cost as much as all the shadow maps.
-- **The map itself is the rest.** Of about 3,000 shadow draws on Fuse, about 2,300 are the plain walls of the map, drawn once for each cascade.
+- **The map itself is the rest.** World shadow super-blocks (`VmapShadow_*`) reduce plain-wall shadow submissions 2–4× across all four sun cascades while keeping the same shadow geometry.
+
+### What a decorated map costs
+
+Solarium is an expensive map to decorate, with a wide pool and long views across the whole arena. These are matches with eight bots on an RTX 3080 and a Ryzen 5 3600, Foundry style, measured over the same stretch of play in December 2026. "Before" is the same map and style in the previous version of the generator.
+
+| Solarium · Foundry | 2560 × 1440 | 3840 × 2160 | Against before, 4K |
+|---|---:|---:|---:|
+| Before | 159 fps | 88 fps | |
+| Balanced | 321 fps | 180 fps | 2.0 × |
+| Balanced, resolution scaling at 75 % | not measured | 241 fps | 2.7 × |
+| Fast | 464 fps | 250 fps | 2.8 × |
+| Fast, resolution scaling at 75 % | 550 fps | 322 fps | 3.7 × |
+| The map without any decoration | 673 fps | 399 fps | 4.5 × |
+
+Runs of one build differ by up to 15 percent. The last row is the ceiling: players, weapons, items, the head-up display and the map's own geometry take that long whatever the decoration does. Resolution scaling is a player's setting (Settings → Video, or `r_viewscale`). It draws the world at a lower resolution and enlarges it, and leaves the head-up display sharp. The lighting preset belongs to the map.
+
+At 4K a frame of Balanced takes 5.6 ms and a frame of Fast 4.0 ms. Taking one part away at a time from the same view shows where that goes:
+
+| Without | Balanced | Fast |
+|---|---:|---:|
+| All decoration | −3.3 ms | −1.7 ms |
+| Water | −0.4 ms | −0.4 ms |
+| Anti-aliasing | −0.5 ms | −0.9 ms |
+| Head-up display | not measured | −0.3 ms |
+| A quarter of the resolution each way | −1.9 ms | −1.5 ms |
+
+What brought the cost down, in the order of what it saved:
+
+- **Faces are cut only where something covers them.** The importer removes the parts of a wall that are buried in another solid. It also cut faces that only came near a solid, and kept the cuts. A model that is compiled into a map has one collision brush for each of its triangles, so four crates on Solarium turned into a million slivers. [VmapFaceCulling](../src/VortexArena.Formats/Vmap/VmapFaceCulling.cs) now hands back a face whole when nothing was taken from it, and such models are drawn from their own mesh. Solarium went from 1,419,618 to 154,882 triangles, Finalrage from 943,649 to 196,442, Stormkeep from 199,404 to 78,797 and Warfare from 174,987 to 69,737.
+- **Rooms out of sight are not drawn.** A map compiled with a visibility table knows which rooms can see each other. Decorated maps used to ignore the table, because their world is rebuilt from brushes. `r_pvs_cull` now covers them too.
+- **Each surface compiles the shader it needs.** One shader paints every surface of every style, and each pixel used to walk through its switches. [`EditorDecorShader.Specialise`](../game/decor/EditorDecorShader.Exact.cs) writes the settled switches of a material into its text, so the compiler removes the parts it does not use. The editor puts the full shader back while the cutaway or the split view is open.
+- **A baked surface does no lighting at runtime.** With nothing live in reach it leaves out the engine's light loop.
+- **Effects that did not show were removed from Balanced.** Screen-space reflections, blended cascades and the wide lamp shadow remain on High.
+
+`DecorReview.tscn` with `cost` prints the second table for any map and style.
 
 ## Asset audit
 

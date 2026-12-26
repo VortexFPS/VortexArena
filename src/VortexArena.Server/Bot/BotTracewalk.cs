@@ -85,7 +85,7 @@ public static class BotTracewalk
     /// Graph building (AutoLink) MUST keep the default 0 = exact QC semantics, or cached waypoint links change.
     /// </summary>
     public static bool CanWalk(Vector3 start, Vector3 end, Vector3 mins, Vector3 maxs,
-        float endHeight = 0f, Entity? ignore = null, float maxWalkDistance = 0f)
+        float endHeight = 0f, Entity? ignore = null, float maxWalkDistance = 0f, bool consumeTickBudget = true)
     {
         if (Api.Services is null)
             return true; // no collision world: optimistically reachable (offline graph build)
@@ -102,9 +102,10 @@ public static class BotTracewalk
         flatDir = flatDist > 0f ? flatDir / flatDist : Vector3.Zero;
 
         bool budgeted = maxWalkDistance > 0f;
+        bool usePool = budgeted && consumeTickBudget;
         if (budgeted && flatDist > maxWalkDistance)
             return false; // strategy pre-gate: too far for a direct walk to ever be the right answer
-        if (budgeted && _tickTracesLeft <= 0)
+        if (usePool && _tickTracesLeft <= 0)
             return false; // this tick's strategy trace pool is spent — the pass retries on its interval
         // Budgeted floor search: enough for stairs and jumpable-scale descents along a sane direct path —
         // and deliberately SHORT: this sweep runs once per step and its length dominates the step's trace cost
@@ -129,12 +130,12 @@ public static class BotTracewalk
         // budget-1 vs budget-200 A/B put ~half the measured iteration cost outside the hull traces).
         TraceResult BoxC(Vector3 from, Vector3 to)
         {
-            if (budgeted) _tickTracesLeft--;
+            if (usePool) _tickTracesLeft--;
             return Box(from, mins, maxs, to, ignore);
         }
         NavAction WaterState(Vector3 at)
         {
-            if (budgeted) _tickTracesLeft -= 2;
+            if (usePool) _tickTracesLeft -= 2;
             return WetFeet(at) ? (Submerged(at) ? NavAction.SwimUnderwater : NavAction.SwimOnWater) : NavAction.Walk;
         }
 
@@ -144,7 +145,7 @@ public static class BotTracewalk
         int iterCap = budgeted ? BudgetedMaxIterations : MaxIterations;
         for (int iter = 0; iter < iterCap; iter++)
         {
-            if (budgeted && _tickTracesLeft <= 0)
+            if (usePool && _tickTracesLeft <= 0)
                 return false; // tick pool spent mid-walk — conservative unreachable (the pass retries on interval)
 
             // --- arrival check (the flatdist<=0 block in QC) ---

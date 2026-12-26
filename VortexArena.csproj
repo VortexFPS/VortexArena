@@ -94,6 +94,10 @@
     <ProjectReference Include="src\VortexArena.QuakeC\VortexArena.QuakeC.csproj" />
     <ProjectReference Include="src\VortexArena.Decor\VortexArena.Decor.csproj" />
   </ItemGroup>
+  <ItemGroup>
+    <!-- The sky generator's compute shaders. SkyBaker compiles them at run time, so Godot must not import them. -->
+    <EmbeddedResource Include="game/atmosphere/shaders/*.glsl.inc" LogicalName="atmosphere/%(Filename)%(Extension)" />
+  </ItemGroup>
   <!-- C3: run the StringApiAnalyzer over game/ (where all the Godot interop lives). The analyzer is also an
        Analyzer reference from VortexArena.Common; analyzers don't flow transitively through ProjectReference,
        so the host needs its own. ReferenceOutputAssembly=false — we consume only its analyzers, not its API. -->

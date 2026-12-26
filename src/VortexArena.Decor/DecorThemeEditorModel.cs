@@ -121,6 +121,8 @@ public sealed class DecorThemeEditorSession
             KitRules = cloned.KitRules,
             Districts = cloned.Districts,
             Ground = cloned.Ground,
+            Water = cloned.Water,
+            Craft = cloned.Craft,
             GameplayKeep = new DecorGameplayKeepDefaults(
                 KeepCollision: true,
                 KeepItems: cloned.GameplayKeep.KeepItems,
@@ -465,6 +467,7 @@ public sealed class DecorThemeEditorSession
             FogDensity = current.FogDensity,
             SkyId = current.SkyId,
             MaterialOverrides = current.MaterialOverrides,
+            Paint = current.Paint,
         };
 
         CommitEdit(WithPack(Draft, variants: variants), $"Edit variant '{current.DisplayName}' colour grade", coalesceKey);
@@ -534,6 +537,7 @@ public sealed class DecorThemeEditorSession
             FogDensity = nextFogDensity,
             SkyId = nextSky,
             MaterialOverrides = current.MaterialOverrides,
+            Paint = current.Paint,
         };
 
         CommitEdit(WithPack(Draft, variants: variants), $"Edit variant '{current.DisplayName}' settings", coalesceKey);
@@ -1234,6 +1238,8 @@ public sealed class DecorThemeEditorSession
             KitRules = rules,
             Districts = source.Districts.ToArray(),
             Ground = source.Ground,
+            Water = source.Water,
+            Craft = source.Craft,
             GameplayKeep = source.GameplayKeep,
         };
     }
@@ -1492,6 +1498,8 @@ public sealed class DecorThemeEditorSession
         KitRules = kitRules ?? p.KitRules,
         Districts = p.Districts,
         Ground = p.Ground,
+        Water = p.Water,
+        Craft = p.Craft,
         GameplayKeep = gameplayKeep ?? p.GameplayKeep,
     };
 
@@ -1554,6 +1562,7 @@ public sealed class DecorThemeEditorSession
         FogDensity = v.FogDensity,
         SkyId = v.SkyId,
         MaterialOverrides = CloneMaterialMap(v.MaterialOverrides),
+        Paint = v.Paint,
     };
 
     private static DecorKitRule CloneRule(

@@ -1267,7 +1267,7 @@ public sealed partial class BotBrain
                     }
                 }
                 if (ChosenWeapon is { } dw
-                    && dw.BotWantsDetonate(bot, new WeaponSlot(0), Skill, Players(), ShouldAttack))
+                    && dw.BotWantsDetonate(bot, new WeaponSlot(0), Skill, Players(), ShouldAttackDelegate))
                 {
                     wantAttack = false;
                     wantAttack2 = true;

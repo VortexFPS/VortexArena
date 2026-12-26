@@ -367,6 +367,18 @@ public static class EditorIconPainter
                 break;
             }
 
+            // A sun behind a cloud, with rain under it.
+            case EditorIconId.SkyWeather:
+            {
+                canvas.DrawArc(P(0.66f, 0.30f), S(0.17f), 0f, MathF.Tau, 18, color, w, antialiased: true);
+                Vector2[] cloud = { P(0.22f, 0.66f), P(0.12f, 0.54f), P(0.22f, 0.42f), P(0.34f, 0.40f), P(0.44f, 0.30f), P(0.58f, 0.36f), P(0.64f, 0.48f), P(0.80f, 0.52f), P(0.80f, 0.64f), P(0.70f, 0.66f), P(0.22f, 0.66f) };
+                canvas.DrawColoredPolygon(cloud, softFill);
+                canvas.DrawPolyline(cloud, color, w, antialiased: true);
+                for (int i = 0; i < 3; i++)
+                    canvas.DrawLine(P(0.32f + i * 0.17f, 0.74f), P(0.26f + i * 0.17f, 0.90f), color, w, antialiased: true);
+                break;
+            }
+
             case EditorIconId.ChevronRight:
             {
                 Vector2[] pts = { P(0.36f, 0.22f), P(0.66f, 0.50f), P(0.36f, 0.78f) };

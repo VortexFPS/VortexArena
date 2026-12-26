@@ -179,6 +179,7 @@ public sealed class Warpzone
     /// OUT-portal (false, QC <c>own.portal_out</c>). Used to enforce QC's one-in/one-out-per-owner replacement
     /// (<c>Portal_SetInPortal</c>/<c>Portal_SetOutPortal</c>) so re-firing tears down the prior portal of that role.</summary>
     public bool IsInPortal;
+    public bool IsGunPortal;
 
     /// <summary>QC <c>portal.portal_activatetime</c> (server/portals.qc:301-306): the time before which the portal
     /// OWNER (the player who just shot the in-portal, QC <c>this.aiment</c>) is NOT re-teleported by their own
@@ -317,6 +318,56 @@ public sealed class WarpzoneManager
     /// </summary>
     public bool Teleport(Entity e, Warpzone wz) => Teleport(e, wz, false);
 
+    public bool OverlapsPortal(Vector3 hit, Vector3 normal, Entity owner, bool primary)
+    {
+        foreach (var z in _zones)
+        {
+            if (!z.IsGunPortal || (z.Owner == owner && z.IsInPortal == primary)) continue;
+            var offset = hit - z.InOrigin;
+            if (MathF.Abs(Vector3.Dot(offset, normal)) < 1f
+                && offset.LengthSquared() < 4 * PortalAperture.Radius * PortalAperture.Radius) return true;
+        }
+        return false;
+    }
+
+    // A solid wall stops the leading hull face before the eye can cross. Intercept
+    // that contact before slide clipping, then continue the remaining time at the exit.
+    public bool CrossGunPortal(Entity player, Vector3 plane, bool predicted, ITraceService trace)
+    {
+        var center = (player.Maxs + player.Mins) * 0.5f;
+        var half = (player.Maxs - player.Mins) * 0.5f;
+        foreach (var zone in _zones)
+        {
+            if (!zone.IsGunPortal || !zone.Linked) continue;
+            var t = zone.Transform;
+            if (Vector3.Dot(plane, t.InForward) < 0.9999f) continue;
+            var offset = player.Origin + center - t.InOrigin;
+            float depth = Vector3.Dot(offset, t.InForward);
+            if (MathF.Abs(depth - Vector3.Dot(half, Vector3.Abs(t.InForward))) > 0.75f
+                || !PortalAperture.Inside(offset, t.InForward, PortalAperture.Radius - 16)) continue;
+
+            var lateral = t.Rotate(offset - depth * t.InForward);
+            // Upright hulls keep their world vertical even through a floor/wall pair.
+            // Keep feet and head inside the validated exit clearance.
+            if (MathF.Abs(t.OutForward.Z) < 0.001f)
+            {
+                float limit = MathF.Max(0, PortalAperture.Radius - half.Z);
+                lateral.Z = System.Math.Clamp(lateral.Z, -limit, limit);
+            }
+            float clearance = Vector3.Dot(half, Vector3.Abs(t.OutForward));
+            var end = t.OutOrigin + lateral + t.OutForward * clearance - center;
+            var check = trace.Trace(end, player.Mins, player.Maxs, end, MoveFilter.NoMonsters, player);
+            if (check.StartSolid || check.AllSolid) continue;
+            if (!CrossPlayer(player, zone, end, predicted)) return false;
+            // Walking over a horizontal opening has no inward velocity because
+            // ground physics suppresses gravity. Give that step a small drop.
+            if (plane.Z > 0.99f && MathF.Abs(Vector3.Dot(player.Velocity, t.OutForward)) < 0.01f)
+                player.Velocity += t.OutForward * 120f;
+            return true;
+        }
+        return false;
+    }
+
     /// <summary>Run once per movement command on both sides, even when several commands
     /// arrive in a single packet. Only authority fires targets and changes the world.</summary>
     public bool MovePlayer(Entity player, Vector3 previousOrigin, bool predicted, ITraceService? trace = null)
@@ -325,7 +376,7 @@ public sealed class WarpzoneManager
             return false;
         var eye = player.ViewOfs;
         var zone = WarpzoneTrace.FindCrossedZone(this, previousOrigin + eye, player.Origin + eye,
-            null, out var hit, mapMovement: true);
+            null, out var hit, mapMovement: true, includeGun: false);
         if (zone is null) return false;
         var t = zone.Transform;
         var end = t.TransformOrigin(player.Origin + eye) - eye;
@@ -342,8 +393,14 @@ public sealed class WarpzoneManager
                     player.Velocity = t.Inverse().Rotate(velocity - inward * sweep.PlaneNormal);
             }
         }
+        return CrossPlayer(player, zone, end, predicted);
+    }
+
+    private bool CrossPlayer(Entity player, Warpzone zone, Vector3 end, bool predicted)
+    {
         if (!predicted)
             return Teleport(player, zone, true, end);
+        var t = zone.Transform;
 
         player.Origin = player.OldOrigin = end;
         player.Velocity = t.Rotate(player.Velocity);
@@ -357,7 +414,8 @@ public sealed class WarpzoneManager
     // A swept crossing proves front-to-back motion independently of the overlap cooldown.
     // Several input commands (including a genuine reversal) can run in one server tick.
     public bool CrossMapPlane(Entity e, Warpzone wz) =>
-        wz.Owner is null && Teleport(e, wz, true);
+        (wz.Owner is null || wz.IsGunPortal) && Teleport(e, wz, true,
+            wz.IsGunPortal ? PortalAperture.Exit(wz, e.Origin, e.Mins, e.Maxs) : null);
 
     private bool Teleport(Entity e, Warpzone wz, bool swept, Vector3? destination = null)
     {
@@ -387,7 +445,7 @@ public sealed class WarpzoneManager
         // activate window — instead the window slides forward 0.1s so the owner can clear the muzzle of their fresh
         // portal without immediately falling back through it. Only the warpzone's owner is skipped; everyone else
         // crosses normally. (No-op for map warpzones, which carry no owner.)
-        if (wz.Owner is not null && ReferenceEquals(e, wz.Owner) && now < wz.ActivateTime)
+        if (!swept && wz.Owner is not null && ReferenceEquals(e, wz.Owner) && now < wz.ActivateTime)
         {
             wz.ActivateTime = now + 0.1f;
             return false;
@@ -689,12 +747,15 @@ public sealed class WarpzoneManager
         t.MoveType = MoveType.None;
         Api.Entities.SetSize(t, mins, maxs);
         Api.Entities.SetOrigin(t, wz.InOrigin);
-        t.Touch = (self, other) => { if (!other.IsFreed && other.Solid != Solid.Not) Teleport(other, wz); };
+        // A gun portal has solid backing. Only a front-side sweep can cross it.
+        // Overlap touches would pull entities through the back of thin walls.
+        if (!wz.IsGunPortal)
+            t.Touch = (self, other) => { if (!other.IsFreed && other.Solid != Solid.Not) Teleport(other, wz); };
         wz.Trigger = t;
     }
 
-    private static readonly Vector3 PortoMins = new(-48, -48, -48);
-    private static readonly Vector3 PortoMaxs = new(48, 48, 48);
+    private static readonly Vector3 PortoMins = new(-PortalAperture.Radius);
+    private static readonly Vector3 PortoMaxs = new(PortalAperture.Radius);
 
     // QC own.portal_in / own.portal_out: the owner's CURRENT in/out portal slot. Each owner holds at most one of
     // each; placing a fresh portal of a role tears down the prior one in that slot (Portal_SetInPortal /
@@ -731,17 +792,13 @@ public sealed class WarpzoneManager
     /// </summary>
     public void PlacePortoPortal(Vector3 origin, Vector3 surfaceNormal, Vector3 rightVector, bool isInPortal, int portalId, Entity? owner)
     {
-        // QC fixedvectoangles2(plane_normal, right_vector) (server/portals.qc): the wall normal is the portal's
-        // forward, and right_vector (carried + reflected on the porto projectile) fixes its roll. Fall back to the
-        // normal-only derivation when no usable roll axis was handed over.
-        Vector3 angles = rightVector.LengthSquared() > 0.0001f
-            ? QMath.FixedVecToAngles2(surfaceNormal, rightVector)
-            : QMath.FixedVecToAngles(surfaceNormal); // forward = the wall normal
+        Vector3 angles = PortalAperture.Angles(surfaceNormal, rightVector);
+        origin += surfaceNormal * PortalAperture.Skin;
         // QC Portal_Spawn (portals.qc:646): portal.portal_activatetime = time + 0.1 — a 0.1s grace where the owner
         // who just shot this portal isn't pulled straight back through it (see Warpzone.ActivateTime / Teleport).
         var wz = new Warpzone
         {
-            InOrigin = origin, InAngles = angles, Owner = owner, IsInPortal = isInPortal,
+            InOrigin = origin, InAngles = angles, IsGunPortal = true, Owner = owner, IsInPortal = isInPortal,
             ActivateTime = MapMover.Now() + 0.1f, TargetName = $"porto_{portalId}_{(isInPortal ? "in" : "out")}",
         };
         SpawnTriggerFor(wz, PortoMins, PortoMaxs);
@@ -821,7 +878,11 @@ public sealed class WarpzoneManager
     private void RemoveZone(Warpzone wz)
     {
         _zones.Remove(wz);
-        if (wz.Partner is { } partner) partner.Partner = null;
+        if (wz.Partner is { } partner)
+        {
+            partner.Partner = null;
+            partner.Transform = default;
+        }
         if (wz.Owner is { } own)
         {
             if (_portalIn.TryGetValue(own, out Warpzone? pin) && ReferenceEquals(pin, wz)) _portalIn.Remove(own);

@@ -80,12 +80,45 @@ internal sealed class MuzzleFlashModel
         }
     }
 
+    // Cached additive unshaded materials keyed by (sourceMaterialId, firstPerson, quantizedAlphaBucket) so
+    // live gunshots reuse the exact same Material + Vulkan PSO instead of duplicating a StandardMaterial3D
+    // on every shot and every fade step.
+    private static readonly System.Collections.Generic.Dictionary<(ulong SourceId, bool FirstPerson, int AlphaQ), BaseMaterial3D> s_flashMats = new();
+
+    private static BaseMaterial3D? GetOrCreateFlashMat(Material source, bool firstPerson, float alpha)
+    {
+        int alphaQ = System.Math.Clamp((int)MathF.Round(alpha * 100f), 0, 100);
+        var key = (source.GetInstanceId(), firstPerson, alphaQ);
+        if (s_flashMats.TryGetValue(key, out BaseMaterial3D? cached) && GodotObject.IsInstanceValid(cached))
+            return cached;
+
+        BaseMaterial3D ov;
+        if (source is BaseMaterial3D bm)
+            ov = (BaseMaterial3D)bm.Duplicate();
+        else if (source is ShaderMaterial sm
+            && sm.GetShaderParameter(PlayerSkinShader.AlbedoUniform).AsGodotObject() is Texture2D albedo)
+            ov = new StandardMaterial3D { AlbedoTexture = albedo };
+        else
+            return null;
+
+        ov.ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded;  // EF_FULLBRIGHT
+        ov.Transparency = BaseMaterial3D.TransparencyEnum.Alpha;
+        ov.BlendMode = BaseMaterial3D.BlendModeEnum.Add;            // EF_ADDITIVE
+        // Only viewmodel attachments bypass world depth. Walls must occlude remote shots.
+        ov.NoDepthTest = firstPerson;
+        Color c = ov.AlbedoColor;
+        ov.AlbedoColor = new Color(c.R, c.G, c.B, alphaQ * 0.01f);
+        if (s_flashMats.Count < 128)
+            s_flashMats[key] = ov;
+        return ov;
+    }
+
     /// <summary>
     /// Apply EF_ADDITIVE (blend mode additive) + EF_FULLBRIGHT (unshaded) to every surface of the flash node —
     /// faithful to Base <c>EF_ADDITIVE | EF_FULLBRIGHT</c> on the muzzle flash model entity. Walks all
-    /// <see cref="MeshInstance3D"/> descendants, duplicating surface materials so the shared mesh is not mutated.
+    /// <see cref="MeshInstance3D"/> descendants, reusing pooled surface materials so the shared mesh is not mutated.
     /// </summary>
-    internal static void ApplyFlashMaterialFx(Node node, bool firstPerson)
+    internal static void ApplyFlashMaterialFx(Node node, bool firstPerson, float alpha = 0.75f)
     {
         if (node is MeshInstance3D mi && mi.Mesh is { } mesh)
         {
@@ -93,33 +126,19 @@ internal sealed class MuzzleFlashModel
             int surfaces = mesh.GetSurfaceCount();
             for (int i = 0; i < surfaces; i++)
             {
-                var ov = mi.GetSurfaceOverrideMaterial(i) as BaseMaterial3D;
-                if (ov is null)
-                {
-                    Material source = mi.GetSurfaceOverrideMaterial(i) ?? mesh.SurfaceGetMaterial(i);
-                    if (source is BaseMaterial3D bm)
-                        ov = (BaseMaterial3D)bm.Duplicate();
-                    else if (source is ShaderMaterial sm
-                        && sm.GetShaderParameter(PlayerSkinShader.AlbedoUniform).AsGodotObject() is Texture2D albedo)
-                        ov = new StandardMaterial3D { AlbedoTexture = albedo };
-                    else
-                        continue;
+                Material? source = mesh.SurfaceGetMaterial(i);
+                if (source is null)
+                    continue;
+                if (GetOrCreateFlashMat(source, firstPerson, alpha) is { } ov)
                     mi.SetSurfaceOverrideMaterial(i, ov);
-                }
-                ov.ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded;  // EF_FULLBRIGHT
-                ov.Transparency = BaseMaterial3D.TransparencyEnum.Alpha;
-                ov.BlendMode = BaseMaterial3D.BlendModeEnum.Add;            // EF_ADDITIVE
-                // Only viewmodel attachments bypass world depth. Walls must occlude remote shots.
-                ov.NoDepthTest = firstPerson;
             }
         }
         foreach (Node child in node.GetChildren())
-            ApplyFlashMaterialFx(child, firstPerson);
+            ApplyFlashMaterialFx(child, firstPerson, alpha);
     }
 
     /// <summary>
-    /// Set the alpha on every surface material of the flash node (already additive/unshaded from
-    /// <see cref="ApplyFlashMaterialFx"/>). Walks <see cref="MeshInstance3D"/> descendants in place.
+    /// Set the alpha on every surface material of the flash node (reusing cached alpha-bucketed additive materials).
     /// </summary>
     internal static void SetFlashAlpha(Node node, float alpha)
     {
@@ -128,10 +147,10 @@ internal sealed class MuzzleFlashModel
             int surfaces = mesh.GetSurfaceCount();
             for (int i = 0; i < surfaces; i++)
             {
-                if (mi.GetSurfaceOverrideMaterial(i) is BaseMaterial3D ov)
+                if (mi.GetSurfaceOverrideMaterial(i) is BaseMaterial3D cur && mesh.SurfaceGetMaterial(i) is { } src)
                 {
-                    Color c = ov.AlbedoColor;
-                    ov.AlbedoColor = new Color(c.R, c.G, c.B, alpha);
+                    if (GetOrCreateFlashMat(src, cur.NoDepthTest, alpha) is { } ov)
+                        mi.SetSurfaceOverrideMaterial(i, ov);
                 }
             }
         }

@@ -80,6 +80,7 @@ public class HudClientCvarStoreTests
     [InlineData("FpsPanel.cs", "showfps")]
     [InlineData("PingPanel.cs", "showping")]
     [InlineData("PositionPanel.cs", "showposition")]
+    [InlineData("ClockPanel.cs", "showtime")]
     public void ShowTogglesGoThroughTheSharedReader(string fileName, string cvar)
     {
         string path = Path.Combine(HudDir, fileName);

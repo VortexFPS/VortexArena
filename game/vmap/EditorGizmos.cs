@@ -39,10 +39,245 @@ public sealed partial class EditorGizmos : Node3D
     private EditorController? _controller;
     private MeshInstance3D _overlay = null!;
     private MeshInstance3D _wireframe = null!;
-    private ImmediateMesh _overlayMesh = null!;
+    private ArrayMesh _overlayMesh = null!;
+    private StandardMaterial3D _wireframeMat = null!;
     private int _builtGeometryVersion = -1;
+    private VmapDocument? _builtWireDoc;
+    private bool _builtWireTools;
+    private int _builtWireVisVersion = -1;
     private float _builtWireAlpha = -1f;
     private bool _wireframeVisible;
+    private bool _hasOverlaySig;
+    private ulong _lastOverlaySig;
+
+    // Async chunked wireframe builder for huge maps (>= 2048 brushes) so toggling ortho view never freezes
+    // the main thread for ~1.4s building millions of edge vertices on 75,000-brush maps like catharsis.
+    private const int AsyncWireframeBrushThreshold = 2048;
+    private WireframeBuildJob? _wireframeJob;
+
+    private sealed class WireframeBuildJob
+    {
+        private readonly record struct BrushItem(
+            NVec3[][]? CachedWindings,
+            int PlaneStart,
+            int PlaneCount,
+            ulong DrawableMask,
+            bool[]? DrawableOverflow);
+
+        private readonly VmapDocument _doc;
+        private readonly bool _includeTools;
+        private readonly HashSet<int> _hiddenSubmodels;
+        private readonly VmapVisibility? _visibility;
+        private readonly List<BrushItem> _items;
+        private readonly List<VmapPlane> _planes = new();
+        private readonly System.Threading.CancellationTokenSource _cts = new();
+        private int _cursor;
+        private System.Threading.Tasks.Task<Vector3[]?>? _worker;
+        private bool _canceled;
+
+        public WireframeBuildJob(EditorController c, VmapDocument doc)
+        {
+            _doc = doc;
+            Document = doc;
+            GeometryVersion = c.GeometryVersion;
+            IncludeTools = c.IncludeToolBrushes;
+            VisVersion = c.Visibility.Version;
+            _includeTools = c.IncludeToolBrushes;
+            _hiddenSubmodels = c.PickIndex.HiddenSubmodels;
+            _visibility = c.Visibility;
+            _items = new List<BrushItem>(Math.Min(doc.Brushes.Count, 16384));
+        }
+
+        public VmapDocument Document { get; }
+        public int GeometryVersion { get; }
+        public bool IncludeTools { get; }
+        public int VisVersion { get; }
+        public bool IsWorkerStarted => _worker is not null;
+        public bool IsWorkerCompleted => _worker is { IsCompleted: true };
+
+        public void Cancel()
+        {
+            _canceled = true;
+            try { _cts.Cancel(); } catch (ObjectDisposedException) { }
+        }
+
+        /// <summary>Capture up to <paramref name="brushBudget"/> brushes per frame (~1-2 ms), then launch worker.</summary>
+        public void StepCapture(int brushBudget = 4096)
+        {
+            if (_canceled || _worker is not null)
+                return;
+
+            List<VmapBrush> brushes = _doc.Brushes;
+            int end = Math.Min(brushes.Count, _cursor + brushBudget);
+            for (int i = _cursor; i < end; i++)
+            {
+                VmapBrush b = brushes[i];
+                if (b.IsToolBrush && !_includeTools)
+                    continue;
+                if (b.SubmodelIndex != 0 && _hiddenSubmodels.Contains(b.SubmodelIndex))
+                    continue;
+                if (_visibility is not null && !_visibility.IsBrushVisible(b))
+                    continue;
+
+                List<VmapFace> faces = b.Faces;
+                int fc = faces.Count;
+                ulong drawMask = 0;
+                bool[]? drawOverflow = fc > 64 ? new bool[fc - 64] : null;
+                bool anyDrawable = false;
+                for (int fi = 0; fi < fc; fi++)
+                {
+                    VmapFace f = faces[fi];
+                    bool drawable = (f.SurfaceFlags & VmapGeometryBuilder.SurfaceNoDraw) == 0
+                        && !VmapBrush.IsToolMaterial(f.Material);
+                    if (!drawable)
+                        continue;
+                    anyDrawable = true;
+                    if (fi < 64) drawMask |= 1UL << fi;
+                    else drawOverflow![fi - 64] = true;
+                }
+                if (!anyDrawable)
+                    continue;
+
+                if (VmapWinding.TryGetCachedBrushWindings(b, out NVec3[][] cachedWindings))
+                {
+                    _items.Add(new BrushItem(cachedWindings, 0, 0, drawMask, drawOverflow));
+                }
+                else
+                {
+                    int pStart = _planes.Count;
+                    for (int fi = 0; fi < fc; fi++)
+                        _planes.Add(faces[fi].Plane);
+                    _items.Add(new BrushItem(null, pStart, fc, drawMask, drawOverflow));
+                }
+            }
+            _cursor = end;
+            if (_cursor < brushes.Count)
+                return;
+
+            BrushItem[] itemsArr = _items.ToArray();
+            VmapPlane[] planesArr = _planes.ToArray();
+            _items.Clear();
+            _planes.Clear();
+            System.Threading.CancellationToken token = _cts.Token;
+            _worker = System.Threading.Tasks.Task.Run<Vector3[]?>(() =>
+            {
+                try
+                {
+                    return BuildVerticesWorker(itemsArr, planesArr, token);
+                }
+                catch (OperationCanceledException)
+                {
+                    return null;
+                }
+            });
+        }
+
+        public bool TryTakeVertices(out Vector3[]? verts)
+        {
+            verts = null;
+            if (_canceled || _worker is not { IsCompleted: true })
+                return false;
+            try
+            {
+                verts = _worker.GetAwaiter().GetResult();
+            }
+            finally
+            {
+                _cts.Dispose();
+            }
+            return !_canceled;
+        }
+
+        private static bool FaceDraws(in BrushItem item, int fi)
+            => fi < 64
+                ? (item.DrawableMask & (1UL << fi)) != 0
+                : (item.DrawableOverflow is not null && (uint)(fi - 64) < (uint)item.DrawableOverflow.Length && item.DrawableOverflow[fi - 64]);
+
+        private static Vector3[] BuildVerticesWorker(BrushItem[] items, VmapPlane[] planes, System.Threading.CancellationToken token)
+        {
+            int n = items.Length;
+            if (n == 0)
+                return Array.Empty<Vector3>();
+
+            var perBrushWindings = new NVec3[n][][];
+            var edgeCounts = new int[n];
+            var opts = new System.Threading.Tasks.ParallelOptions
+            {
+                CancellationToken = token,
+                MaxDegreeOfParallelism = Math.Max(1, Math.Min(System.Environment.ProcessorCount - 1, 4)),
+            };
+            System.Threading.Tasks.Parallel.For(0, n, opts, i =>
+            {
+                BrushItem item = items[i];
+                NVec3[][] windings;
+                if (item.CachedWindings is { } cw)
+                {
+                    windings = cw;
+                }
+                else
+                {
+                    var tmp = new VmapBrush();
+                    int endP = item.PlaneStart + item.PlaneCount;
+                    for (int p = item.PlaneStart; p < endP; p++)
+                        tmp.Faces.Add(new VmapFace { Plane = planes[p] });
+                    windings = VmapWinding.BuildBrushWindings(tmp);
+                }
+                perBrushWindings[i] = windings;
+                int edges = 0;
+                for (int fi = 0; fi < windings.Length; fi++)
+                {
+                    if (!FaceDraws(in item, fi))
+                        continue;
+                    int len = windings[fi].Length;
+                    if (len >= 3)
+                        edges += len;
+                }
+                edgeCounts[i] = edges;
+            });
+
+            token.ThrowIfCancellationRequested();
+            var offsets = new int[n];
+            int totalEdges = 0;
+            for (int i = 0; i < n; i++)
+            {
+                offsets[i] = totalEdges * 2;
+                totalEdges += edgeCounts[i];
+            }
+            if (totalEdges == 0)
+                return Array.Empty<Vector3>();
+
+            var verts = new Vector3[totalEdges * 2];
+            System.Threading.Tasks.Parallel.For(0, n, opts, i =>
+            {
+                if (edgeCounts[i] == 0)
+                    return;
+                BrushItem item = items[i];
+                NVec3[][] windings = perBrushWindings[i];
+                int dst = offsets[i];
+                for (int fi = 0; fi < windings.Length; fi++)
+                {
+                    if (!FaceDraws(in item, fi))
+                        continue;
+                    NVec3[] w = windings[fi];
+                    int len = w.Length;
+                    if (len < 3)
+                        continue;
+                    Vector3 prev = Coords.ToGodot(w[0]);
+                    Vector3 first = prev;
+                    for (int k = 1; k < len; k++)
+                    {
+                        Vector3 cur = Coords.ToGodot(w[k]);
+                        verts[dst++] = prev;
+                        verts[dst++] = cur;
+                        prev = cur;
+                    }
+                    verts[dst++] = prev;
+                    verts[dst++] = first;
+                }
+            });
+            return verts;
+        }
+    }
 
     /// <summary>Show the full world wireframe (the orthographic view's geometry, and a 3D debug overlay).</summary>
     public bool ShowWorldWireframe
@@ -62,7 +297,7 @@ public sealed partial class EditorGizmos : Node3D
     {
         Name = "EditorGizmos";
 
-        _overlayMesh = new ImmediateMesh();
+        _overlayMesh = new ArrayMesh();
         _overlay = new MeshInstance3D
         {
             Name = "Overlay",
@@ -76,10 +311,13 @@ public sealed partial class EditorGizmos : Node3D
         };
         AddChild(_overlay);
 
+        _wireframeMat = LineMaterial(depthTest: true);
+        _wireframeMat.VertexColorUseAsAlbedo = false;
+        _wireframeMat.AlbedoColor = WireColor;
         _wireframe = new MeshInstance3D
         {
             Name = "Wireframe",
-            MaterialOverride = LineMaterial(depthTest: true),
+            MaterialOverride = _wireframeMat,
             CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,
             GIMode = GeometryInstance3D.GIModeEnum.Disabled,
             Visible = false,
@@ -96,33 +334,257 @@ public sealed partial class EditorGizmos : Node3D
         {
             if (_overlay.Visible) _overlay.Visible = false;
             if (_wireframe.Visible) _wireframe.Visible = false;
+            CancelWireframeJob();
             return;
         }
 
         _overlay.Visible = true;
-        _wireframe.Visible = _wireframeVisible;
+        float wireAlphaNow = _controller.Ortho?.WireAlpha ?? 1f;
+        bool showWire = _wireframeVisible && wireAlphaNow > 0.001f;
+        _wireframe.Visible = showWire;
 
         RebuildOverlay();
 
-        float wireAlphaNow = _controller.Ortho?.WireAlpha ?? 1f;
-        if (_wireframeVisible
-            && (_builtGeometryVersion != _controller.GeometryVersion
-                || MathF.Abs(_builtWireAlpha - wireAlphaNow) > 0.001f))
+        if (showWire)
         {
-            RebuildWorldWireframe();
-            _builtGeometryVersion = _controller.GeometryVersion;
-            _builtWireAlpha = wireAlphaNow;
+            VmapDocument doc = _controller.Document;
+            int geomVer = _controller.GeometryVersion;
+            bool incTools = _controller.IncludeToolBrushes;
+            int visVer = _controller.Visibility.Version;
+            bool wireCurrent = ReferenceEquals(_builtWireDoc, doc)
+                && _builtGeometryVersion == geomVer
+                && _builtWireTools == incTools
+                && _builtWireVisVersion == visVer;
+            if (!wireCurrent)
+            {
+                if (doc.Brushes.Count < AsyncWireframeBrushThreshold)
+                {
+                    CancelWireframeJob();
+                    RebuildWorldWireframe();
+                    _builtWireDoc = doc;
+                    _builtGeometryVersion = geomVer;
+                    _builtWireTools = incTools;
+                    _builtWireVisVersion = visVer;
+                }
+                else
+                {
+                    StepAsyncWorldWireframe(doc, geomVer, incTools, visVer);
+                }
+            }
+            else
+            {
+                CancelWireframeJob();
+            }
+            if (MathF.Abs(_builtWireAlpha - wireAlphaNow) > 0.001f)
+            {
+                _builtWireAlpha = wireAlphaNow;
+                _wireframeMat.AlbedoColor = new Color(WireColor.R, WireColor.G, WireColor.B, WireColor.A * wireAlphaNow);
+            }
         }
+        else
+        {
+            CancelWireframeJob();
+        }
+    }
+
+    private void CancelWireframeJob()
+    {
+        if (_wireframeJob is not null)
+        {
+            _wireframeJob.Cancel();
+            _wireframeJob = null;
+        }
+    }
+
+    private void StepAsyncWorldWireframe(VmapDocument doc, int geomVer, bool incTools, int visVer)
+    {
+        if (_wireframeJob is not null
+            && (!ReferenceEquals(_wireframeJob.Document, doc)
+                || _wireframeJob.GeometryVersion != geomVer
+                || _wireframeJob.IncludeTools != incTools
+                || _wireframeJob.VisVersion != visVer))
+        {
+            CancelWireframeJob();
+        }
+
+        _wireframeJob ??= new WireframeBuildJob(_controller!, doc);
+        if (!_wireframeJob.IsWorkerStarted)
+        {
+            _wireframeJob.StepCapture(4096);
+            return;
+        }
+        if (!_wireframeJob.IsWorkerCompleted)
+            return;
+
+        WireframeBuildJob finished = _wireframeJob;
+        _wireframeJob = null;
+        if (!finished.TryTakeVertices(out Vector3[]? verts))
+            return;
+
+        if (verts is null || verts.Length == 0)
+        {
+            _wireframe.Mesh = null;
+        }
+        else
+        {
+            var arrays = new Godot.Collections.Array();
+            arrays.Resize((int)Mesh.ArrayType.Max);
+            arrays[(int)Mesh.ArrayType.Vertex] = verts;
+            var mesh = new ArrayMesh();
+            mesh.AddSurfaceKept(Mesh.PrimitiveType.Lines, arrays);
+            _wireframe.Mesh = mesh;
+        }
+
+        _builtWireDoc = doc;
+        _builtGeometryVersion = geomVer;
+        _builtWireTools = incTools;
+        _builtWireVisVersion = visVer;
     }
 
     // =============================================================================================
     //  Per-frame overlay
     // =============================================================================================
 
+    private static bool TryComputeStaticOverlaySig(EditorController c, VmapDocument doc, out ulong sig)
+    {
+        sig = 0;
+        // Dynamic interactive modes always rebuild on demand.
+        if (c.IsDragging || c.ShapeBuilder.IsActive
+            || c.ShowPlayerGhost || c.ShowReachOverlay || c.ShowVertices || c.ShowCollision
+            || c.Tool == EditorTool.Clip || c.Mode == ToolMode.Paste
+            || (c.Tool == EditorTool.Patch && c.Mode == ToolMode.ControlPoints)
+            || c.HandleList.Count > 0)
+        {
+            return false;
+        }
+
+        ulong h = 14695981039346656037UL;
+        static ulong Mix(ulong acc, ulong v) => (acc ^ v) * 1099511628211UL;
+        h = Mix(h, (ulong)(uint)System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(doc));
+        h = Mix(h, (ulong)(uint)c.GeometryVersion);
+        h = Mix(h, (c.BlocksWorkspaceActive ? 1UL : 0UL) | (c.DecorateWorkspaceActive ? 2UL : 0UL));
+        h = Mix(h, (c.ShowEntityLinks ? 1UL : 0UL) | (c.ShowJumpPadArcs ? 2UL : 0UL) | (c.IncludeToolBrushes ? 4UL : 0UL));
+
+        if (c.ShowEntityLinks || c.ShowJumpPadArcs)
+        {
+            NVec3 eye = c.OverlayCenter;
+            h = Mix(h, (ulong)(long)MathF.Floor(eye.X * 0.125f));
+            h = Mix(h, (ulong)(long)MathF.Floor(eye.Y * 0.125f));
+            h = Mix(h, (ulong)(long)MathF.Floor(eye.Z * 0.125f));
+        }
+
+        // Blocks workspace overlay depends only on BlocksAim + BlockBuildToolState + BlockSize (plus optional links/arcs).
+        // Caching its signature avoids rebuilding & re-uploading the GPU ArrayMesh 150x/sec while idle/flying.
+        if (c.BlocksWorkspaceActive)
+        {
+            BlockBuildToolState state = c.Blocks;
+            if (state.PendingTwoClick is not null)
+                return false;
+
+            BlocksAimResult aim = c.BlocksAim;
+            h = Mix(h, (ulong)(uint)doc.Blocks.BlockSize);
+            h = Mix(h, (aim.HasHit ? 1UL : 0UL)
+                | (aim.CanBreak ? 2UL : 0UL)
+                | (aim.CanPlace ? 4UL : 0UL)
+                | (aim.IsDragActive ? 8UL : 0UL)
+                | ((ulong)(int)aim.HitKind << 4)
+                | ((ulong)(int)aim.DragMode << 8));
+            if (aim.HasHit)
+            {
+                h = Mix(h, (ulong)(uint)aim.HitCell.X);
+                h = Mix(h, (ulong)(uint)aim.HitCell.Y);
+                h = Mix(h, (ulong)(uint)aim.HitCell.Z);
+                h = Mix(h, (ulong)(uint)aim.PlaceCell.X);
+                h = Mix(h, (ulong)(uint)aim.PlaceCell.Y);
+                h = Mix(h, (ulong)(uint)aim.PlaceCell.Z);
+                if (aim.IsDragActive)
+                {
+                    h = Mix(h, (ulong)(uint)aim.BoxMin.X);
+                    h = Mix(h, (ulong)(uint)aim.BoxMin.Y);
+                    h = Mix(h, (ulong)(uint)aim.BoxMin.Z);
+                    h = Mix(h, (ulong)(uint)aim.BoxMax.X);
+                    h = Mix(h, (ulong)(uint)aim.BoxMax.Y);
+                    h = Mix(h, (ulong)(uint)aim.BoxMax.Z);
+                    h = Mix(h, (ulong)(int)state.ActiveFillMode);
+                    if (state.FillStartCell is { } anchor)
+                    {
+                        h = Mix(h, 1UL);
+                        h = Mix(h, (ulong)(uint)anchor.X);
+                        h = Mix(h, (ulong)(uint)anchor.Y);
+                        h = Mix(h, (ulong)(uint)anchor.Z);
+                    }
+                    else
+                    {
+                        h = Mix(h, 0UL);
+                    }
+                }
+                else
+                {
+                    h = Mix(h, (ulong)(int)state.ActiveSlot.Kind);
+                    h = Mix(h, (ulong)(uint)(state.ActiveSlot.ItemId?.GetHashCode(StringComparison.Ordinal) ?? 0));
+                    h = Mix(h, (ulong)(int)state.ActiveShape);
+                    h = Mix(h, (ulong)(uint)state.ActiveRotation);
+                    h = Mix(h, (ulong)(uint)state.ActiveFlags);
+                }
+            }
+            sig = h;
+            return true;
+        }
+
+        h = Mix(h, (ulong)(int)c.Tool);
+        h = Mix(h, (ulong)(int)c.Mode);
+        h = Mix(h, c.ColorblindAxes ? 1UL : 0UL);
+
+        if (c.Hover.Hit)
+        {
+            VmapSelection hs = c.Hover.Selection;
+            h = Mix(h, 1UL);
+            h = Mix(h, (ulong)(int)hs.Kind);
+            h = Mix(h, (ulong)(uint)hs.BrushId);
+            h = Mix(h, (ulong)(uint)hs.FaceIndex);
+            h = Mix(h, (ulong)(uint)hs.PatchId);
+            h = Mix(h, (ulong)(uint)hs.EntityId);
+        }
+        else
+        {
+            h = Mix(h, 0UL);
+        }
+
+        if (c.Session is { } session)
+        {
+            IReadOnlyList<VmapSelection> selList = session.Selection;
+            h = Mix(h, (ulong)(uint)selList.Count);
+            for (int i = 0; i < selList.Count; i++)
+            {
+                VmapSelection s = selList[i];
+                h = Mix(h, (ulong)(int)s.Kind);
+                h = Mix(h, (ulong)(uint)s.BrushId);
+                h = Mix(h, (ulong)(uint)s.FaceIndex);
+                h = Mix(h, (ulong)(uint)s.PatchId);
+                h = Mix(h, (ulong)(uint)s.EntityId);
+            }
+        }
+
+        sig = h;
+        return true;
+    }
+
     private void RebuildOverlay()
     {
         EditorController c = _controller!;
         VmapDocument doc = c.Document!;
+        if (TryComputeStaticOverlaySig(c, doc, out ulong sig))
+        {
+            if (_hasOverlaySig && _lastOverlaySig == sig)
+                return;
+            _hasOverlaySig = true;
+            _lastOverlaySig = sig;
+        }
+        else
+        {
+            _hasOverlaySig = false;
+        }
+
         _segments.Clear();
         _fills.Clear();
 
@@ -136,6 +598,12 @@ public sealed partial class EditorGizmos : Node3D
                 anything |= DrawEntityLinksAndJumpPads(c, doc);
             if (c.ShowPlayerGhost)
                 anything |= DrawPlayerSizeGhost(c);
+            EmitOverlaySurfaces();
+            return;
+        }
+
+        if (c.DecorateWorkspaceActive)
+        {
             EmitOverlaySurfaces();
             return;
         }
@@ -248,35 +716,47 @@ public sealed partial class EditorGizmos : Node3D
     {
         _overlayMesh.ClearSurfaces();
 
-        // Fills first, outlines second: the translucent face wash reads as "this is the thing", and drawing the
-        // crisp outline over it keeps the exact boundary legible against busy level art.
+        // Fills first, outlines second: batch into ArrayMesh vertex/color arrays (2 native calls total instead
+        // of tens of thousands of per-vertex ImmediateMesh SurfaceAddVertex crossings).
         if (_fills.Count > 0)
         {
-            _overlayMesh.SurfaceBegin(Mesh.PrimitiveType.Triangles);
-            foreach ((Vector3 fa, Vector3 fb, Vector3 fc, Color color) in _fills)
+            int nVerts = _fills.Count * 3;
+            var verts = new Vector3[nVerts];
+            var colors = new Color[nVerts];
+            for (int i = 0; i < _fills.Count; i++)
             {
-                _overlayMesh.SurfaceSetColor(color);
-                _overlayMesh.SurfaceAddVertex(fa);
-                _overlayMesh.SurfaceSetColor(color);
-                _overlayMesh.SurfaceAddVertex(fb);
-                _overlayMesh.SurfaceSetColor(color);
-                _overlayMesh.SurfaceAddVertex(fc);
+                (Vector3 fa, Vector3 fb, Vector3 fc, Color color) = _fills[i];
+                int o = i * 3;
+                verts[o] = fa; verts[o + 1] = fb; verts[o + 2] = fc;
+                colors[o] = color; colors[o + 1] = color; colors[o + 2] = color;
             }
-            _overlayMesh.SurfaceEnd();
+            var arrays = new Godot.Collections.Array();
+            arrays.Resize((int)Mesh.ArrayType.Max);
+            arrays[(int)Mesh.ArrayType.Vertex] = verts;
+            arrays[(int)Mesh.ArrayType.Color] = colors;
+            _overlayMesh.AddSurfaceKept(Mesh.PrimitiveType.Triangles, arrays);
         }
 
         if (_segments.Count == 0)
             return;
 
-        _overlayMesh.SurfaceBegin(Mesh.PrimitiveType.Lines);
-        foreach ((Vector3 a, Vector3 b, Color color) in _segments)
         {
-            _overlayMesh.SurfaceSetColor(color);
-            _overlayMesh.SurfaceAddVertex(a);
-            _overlayMesh.SurfaceSetColor(color);
-            _overlayMesh.SurfaceAddVertex(b);
+            int nVerts = _segments.Count * 2;
+            var verts = new Vector3[nVerts];
+            var colors = new Color[nVerts];
+            for (int i = 0; i < _segments.Count; i++)
+            {
+                (Vector3 a, Vector3 b, Color color) = _segments[i];
+                int o = i * 2;
+                verts[o] = a; verts[o + 1] = b;
+                colors[o] = color; colors[o + 1] = color;
+            }
+            var arrays = new Godot.Collections.Array();
+            arrays.Resize((int)Mesh.ArrayType.Max);
+            arrays[(int)Mesh.ArrayType.Vertex] = verts;
+            arrays[(int)Mesh.ArrayType.Color] = colors;
+            _overlayMesh.AddSurfaceKept(Mesh.PrimitiveType.Lines, arrays);
         }
-        _overlayMesh.SurfaceEnd();
     }
 
     // Axis colours follow the universal convention (X red, Y green, Z blue) so the handles are readable
@@ -876,7 +1356,11 @@ public sealed partial class EditorGizmos : Node3D
                 VmapBrush brush = resolvedBrush!;
                 if (sel.FaceIndex < 0 || sel.FaceIndex >= brush.Faces.Count)
                     return false;
-                Vector3[] w = ToGodot(VmapWinding.BuildFaceWinding(brush, sel.FaceIndex), offset);
+                NVec3[][] cached = VmapWinding.GetOrBuildBrushWindings(brush, out _, out _, out _);
+                NVec3[] rawWinding = sel.FaceIndex < cached.Length
+                    ? cached[sel.FaceIndex]
+                    : VmapWinding.BuildFaceWinding(brush, sel.FaceIndex);
+                Vector3[] w = ToGodot(rawWinding, offset);
                 DrawLoop(w, color);
                 if (fillAlpha > 0f)
                     FillPolygon(w, new Color(color.R, color.G, color.B, fillAlpha));
@@ -913,7 +1397,7 @@ public sealed partial class EditorGizmos : Node3D
             case VmapSelectionKind.Brush:
             {
                 VmapBrush brush = resolvedBrush!;
-                NVec3[][] windings = VmapWinding.BuildBrushWindings(brush);
+                NVec3[][] windings = VmapWinding.GetOrBuildBrushWindings(brush, out _, out _, out _);
                 bool drew = false;
                 for (int i = 0; i < windings.Length; i++)
                 {
@@ -943,52 +1427,72 @@ public sealed partial class EditorGizmos : Node3D
     /// </summary>
     private void RebuildWorldWireframe()
     {
-        var verts = new List<Vector3>(4096);
+        // Reuse the picking cache's windings with the controller's active IncludeToolBrushes flag so we never
+        // thrash PickIndex's cache between wireframe and hover picking.
+        _controller!.PickIndex.EnsureBuilt(_controller.Document!, _controller.GeometryVersion, _controller.IncludeToolBrushes);
 
-        // Reuse the picking cache's windings: they are already built for this geometry version, and deriving
-        // them a second time here is what used to make opening the ortho view stall on a large map.
-        _controller!.PickIndex.EnsureBuilt(_controller.Document!, _controller.GeometryVersion);
-
-        foreach (VmapPickIndex.Entry entry in _controller.PickIndex.Entries)
+        var entries = _controller.PickIndex.Entries;
+        int edgeCount = 0;
+        for (int ei = 0; ei < entries.Count; ei++)
         {
+            VmapPickIndex.Entry entry = entries[ei];
+            var faces = entry.Brush.Faces;
             for (int fi = 0; fi < entry.Windings.Length; fi++)
             {
-                // Only outline surfaces that actually render. A wireframe of every brush side — including the
-                // caulk and noshader planes buried inside walls — is an unreadable thicket, and it is exactly
-                // the geometry the mapper said gets in the way.
-                if (fi < entry.Brush.Faces.Count
-                    && ((entry.Brush.Faces[fi].SurfaceFlags & VmapGeometryBuilder.SurfaceNoDraw) != 0
-                        || VmapBrush.IsToolMaterial(entry.Brush.Faces[fi].Material)))
+                if (fi < faces.Count
+                    && ((faces[fi].SurfaceFlags & VmapGeometryBuilder.SurfaceNoDraw) != 0
+                        || VmapBrush.IsToolMaterial(faces[fi].Material)))
                     continue;
-
-                NVec3[] winding = entry.Windings[fi];
-                if (winding.Length < 3)
-                    continue;
-                for (int i = 0; i < winding.Length; i++)
-                {
-                    verts.Add(Coords.ToGodot(winding[i]));
-                    verts.Add(Coords.ToGodot(winding[(i + 1) % winding.Length]));
-                }
+                int len = entry.Windings[fi].Length;
+                if (len >= 3)
+                    edgeCount += len;
             }
         }
 
-        if (verts.Count == 0)
+        if (edgeCount == 0)
         {
             _wireframe.Mesh = null;
             return;
         }
 
-        // Edge lines can obscure the art underneath, so their opacity is a user-cycled setting.
-        float wireAlpha = _controller?.Ortho?.WireAlpha ?? 1f;
-        var tinted = new Color(WireColor.R, WireColor.G, WireColor.B, WireColor.A * wireAlpha);
-        var colors = new Color[verts.Count];
-        for (int i = 0; i < colors.Length; i++)
-            colors[i] = tinted;
+        // Exact pre-sized vertex array without a redundant uniform Color[] stream (WireColor + alpha live on _wireframeMat).
+        var verts = new Vector3[edgeCount * 2];
+        int dst = 0;
+        for (int ei = 0; ei < entries.Count; ei++)
+        {
+            VmapPickIndex.Entry entry = entries[ei];
+            var faces = entry.Brush.Faces;
+            for (int fi = 0; fi < entry.Windings.Length; fi++)
+            {
+                // Only outline surfaces that actually render. A wireframe of every brush side — including the
+                // caulk and noshader planes buried inside walls — is an unreadable thicket, and it is exactly
+                // the geometry the mapper said gets in the way.
+                if (fi < faces.Count
+                    && ((faces[fi].SurfaceFlags & VmapGeometryBuilder.SurfaceNoDraw) != 0
+                        || VmapBrush.IsToolMaterial(faces[fi].Material)))
+                    continue;
+
+                NVec3[] winding = entry.Windings[fi];
+                int len = winding.Length;
+                if (len < 3)
+                    continue;
+                Vector3 prev = Coords.ToGodot(winding[0]);
+                Vector3 first = prev;
+                for (int i = 1; i < len; i++)
+                {
+                    Vector3 cur = Coords.ToGodot(winding[i]);
+                    verts[dst++] = prev;
+                    verts[dst++] = cur;
+                    prev = cur;
+                }
+                verts[dst++] = prev;
+                verts[dst++] = first;
+            }
+        }
 
         var arrays = new Godot.Collections.Array();
         arrays.Resize((int)Mesh.ArrayType.Max);
-        arrays[(int)Mesh.ArrayType.Vertex] = verts.ToArray();
-        arrays[(int)Mesh.ArrayType.Color] = colors;
+        arrays[(int)Mesh.ArrayType.Vertex] = verts;
 
         var mesh = new ArrayMesh();
         mesh.AddSurfaceKept(Mesh.PrimitiveType.Lines, arrays);
@@ -1243,7 +1747,7 @@ public sealed partial class EditorGizmos : Node3D
     /// (so a selection reads through the geometry in front of it) and on for the world wireframe (where
     /// see-through lines would just be visual noise).
     /// </summary>
-    private static StandardMaterial3D LineMaterial(bool depthTest) => new()
+    internal static StandardMaterial3D LineMaterial(bool depthTest) => new()
     {
         ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded,
         VertexColorUseAsAlbedo = true,

@@ -292,8 +292,8 @@ public partial class LegacyGame : Node
                 return;
             }
             SeedFromPlayer();
-            if (PlayerCvars is { } playerAudio)
-                playerAudio.Changed += OnPlayerAudioVolumeChanged;
+            if (PlayerCvars is { } playerSettings)
+                playerSettings.Changed += OnPlayerSettingChanged;
             Log($"data {DataDirectory}: {_vfs.MountedPaths.Count} packages mounted, {engineCvars} engine cvars, default.cfg executed ({_interpreter.FilesExecuted} files, {_interpreter.AliasesDefined} aliases)");
         }
         else
@@ -361,7 +361,6 @@ public partial class LegacyGame : Node
         _session = new LegacyClientSession(services, _interpreter, _presentation, _options) { EngineMessages = _presentation };
         // Every block of an in-band download is acknowledged, also after a long frame (see DpDownload.MaxPendingAcks).
         _session.Client.Download.MaxPendingAcks = 64;
-        if (_cvars.Has("cl_nettimesyncboundmode")) _session.Clock.BoundMode = (int)_cvars.GetFloat("cl_nettimesyncboundmode");
         _session.Event += text => Log("event: " + Printable(text, 600));
         // What is sent to the server as console commands, for the log file: each level's first commands in
         // full, then counted by name once a second (LegacyCommandLog; a chat line's words are never written).
@@ -765,7 +764,7 @@ public partial class LegacyGame : Node
     {
         if (!ConsoleState.IsOpen || _server is null || _shutDown || _failed || _session is null) return;
         if (PlayerCvars is not { } player || _cvars is not { } cvars || !cvars.Has(name) || name.StartsWith("legacy_", StringComparison.Ordinal)) return;
-        if (_shared is null && LegacyAudioCvars.IsVolumeSetting(name)) return; // handled by the audio bridge
+        if (_shared is null && (LegacyAudioCvars.IsVolumeSetting(name) || LegacyPlayerCvars.IsPlayerSetting(name))) return; // OnPlayerSettingChanged has it
         string value = player.GetString(name);
         if (value.Length > 512) return;
         foreach (char c in value)
@@ -812,9 +811,10 @@ public partial class LegacyGame : Node
 
     /// <summary>
     /// What crosses from the player's real configuration into the session, all of it read-only and all of
-    /// it here: the name, the shirt and pants colours, the mouse sensitivity and pitch direction, and the
-    /// field of view and audio volume preferences. (Key binds are consulted live, also read-only: <see cref="KeyBinding"/> and the bind
-    /// table's held buttons.) Everything else in the session is Xonotic's default.
+    /// it here: the name, the audio volumes, and every setting <see cref="LegacyPlayerCvars"/> lets through
+    /// that the player has changed (colours, mouse, view, crosshair, HUD, chat, particles). The same settings
+    /// follow live: <see cref="OnPlayerSettingChanged"/>. (Key binds are consulted live, also read-only:
+    /// <see cref="KeyBinding"/> and the bind table's held buttons.) Everything else in the session is Xonotic's default.
     /// </summary>
     private void SeedFromPlayer()
     {
@@ -826,18 +826,34 @@ public partial class LegacyGame : Node
             session.Set("_cl_name", name);
             session.Set("name", name);
         }
+        // These always cross, changed or not.
         foreach (string cvar in new[] { "_cl_color", "sensitivity", "m_pitch", "m_yaw", "fov" })
-            if (player.Has(cvar) && player.GetString(cvar) is { Length: > 0 } value && float.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out float number) && float.IsFinite(number))
-                session.Set(cvar, value);
+            LegacyPlayerCvars.Copy(player, session, cvar);
+        int copied = 0;
         foreach (string cvar in player.Names)
+        {
             LegacyAudioCvars.Copy(player, session, cvar);
+            if (player.IsModified(cvar) && LegacyPlayerCvars.Copy(player, session, cvar)) copied++;
+        }
+        Log($"{copied} of the player's own settings copied into the session");
     }
 
-    private void OnPlayerAudioVolumeChanged(string name)
+    /// <summary>Whether a setting of the player's does anything in this session. Only those that belong to the part
+    /// the server's own program plays (its HUD, crosshair, messages and view) can fail to.</summary>
+    public bool SettingReaches(string name)
+    {
+        if (_shared is not null || _cvars is not { } session) return true;
+        bool theirs = name.StartsWith("hud_", StringComparison.Ordinal) || name.StartsWith("crosshair", StringComparison.Ordinal)
+            || name.StartsWith("notification_", StringComparison.Ordinal) || name.StartsWith("g_waypointsprite_", StringComparison.Ordinal)
+            || LegacyPlayerCvars.IsPlayerSetting(name) || name.StartsWith("cl_movement_", StringComparison.Ordinal);
+        return !theirs || LegacyPlayerCvars.IsPlayerSetting(name) && session.Has(name);
+    }
+
+    private void OnPlayerSettingChanged(string name)
     {
         if (_shutDown || _failed || _shared is not null || PlayerCvars is not { } player || _cvars is not { } session)
             return;
-        LegacyAudioCvars.Copy(player, session, name);
+        if (!LegacyAudioCvars.Copy(player, session, name)) LegacyPlayerCvars.Copy(player, session, name);
     }
 
     /// <summary>"host" or "host:port" (the last colon, when a port number follows it).</summary>
@@ -1281,7 +1297,8 @@ public partial class LegacyGame : Node
         if (!CheckConnection(session, now, frameStartedAt)) return;
         LegacyPerfLog.Part(LegacyPerfLog.Send);
 
-        // --- draw: the engine's view for the frame, CSQC_UpdateView, then what it submitted ---
+        // --- world lerp + draw: CL_UpdateWorld, the engine's view for the frame, CSQC_UpdateView, then what it submitted ---
+        session.UpdateWorld();
         if (_timedemoStartedAt < 0 && _inGame && session.State.IsDemo && session.Clock.TimeDemo)
             _timedemoStartedAt = Now;
         presentation.BeginFrame(_viewSize, session.State.Time);
@@ -1294,7 +1311,8 @@ public partial class LegacyGame : Node
             builtinsBefore = frameProfile.BuiltinTicks;
             drawBegan = System.Diagnostics.Stopwatch.GetTimestamp();
         }
-        session.Draw(delta);
+        // cl_screen.c SCR_DrawScreen: CL_VM_UpdateView receives max(0.0, cl.time - cl.oldtime).
+        session.Draw(Math.Max(0.0, session.Clock.Time - session.Clock.OldTime));
         if (frameProfile is not null && System.Diagnostics.Stopwatch.GetElapsedTime(drawBegan).TotalMilliseconds >= 8) NoteSlowProgramFrame(session, frameProfile, drawBegan, builtinsBefore, profiled);
         LegacyPerfLog.Part(LegacyPerfLog.Program);
         presentation.AdvanceParticles(delta);
@@ -1956,7 +1974,9 @@ public partial class LegacyGame : Node
                 down = m.Pressed;
                 break;
             default:
-                return;
+                key = LegacyKeyMap.PadNumber(@event, out down);
+                if (key < 0) return;
+                break;
         }
         if (key >= 0 && session.Host is { Initialized: true } host && host.InputEvent(down ? 0 : 1, key, character))
         {
@@ -1973,6 +1993,8 @@ public partial class LegacyGame : Node
         if (_session is null || command.Length is 0 or > 1024) return;
         _session.Console.AddText(command + "\n");
     }
+
+    private double _padLookAt;
 
     private LegacyInput SampleInput(LegacyClientSession session)
     {
@@ -2003,10 +2025,10 @@ public partial class LegacyGame : Node
         else if (focus)
         {
             // The bind table folds +forward/+back into one axis, and so on; opposite keys cancel either way.
-            held.Forward |= BindTable.Forward > 0;
-            held.Back |= BindTable.Forward < 0;
-            held.MoveRight |= BindTable.Side > 0;
-            held.MoveLeft |= BindTable.Side < 0;
+            held.Forward |= BindTable.KeyForward > 0;
+            held.Back |= BindTable.KeyForward < 0;
+            held.MoveRight |= BindTable.KeySide > 0;
+            held.MoveLeft |= BindTable.KeySide < 0;
             held.Attack |= _tapLatch.Sample(BindTable.MoveButton.Attack);
             held.Jump |= _tapLatch.Sample(BindTable.MoveButton.Jump);
             held.Button3 |= _tapLatch.Sample(BindTable.MoveButton.Attack2);  // +fire2
@@ -2034,10 +2056,24 @@ public partial class LegacyGame : Node
             else if (focus && delta != Vector2.Zero)
             {
                 host.InputEvent(2, delta.X, delta.Y);
-                float zoom = state.Stats[CsqcClientState.StatViewZoom] > 0 ? state.Stats[CsqcClientState.StatViewZoom] / 255f : 1;
+                float zoom = state.ViewZoom > 0 ? state.ViewZoom : 1f;
                 state.ViewAngles = LegacyInputMath.MouseLook(state.ViewAngles, delta.X, delta.Y,
                     Positive(cvars, "sensitivity", 3), float.IsFinite(state.SensitivityScale) ? state.SensitivityScale : 1, zoom,
                     Number(cvars, "m_yaw", 0.022f), Number(cvars, "m_pitch", 0.022f), Number(cvars, "in_pitch_min", -90), Number(cvars, "in_pitch_max", 90));
+            }
+        }
+
+        double now = Now;
+        float since = (float)Math.Clamp(now - _padLookAt, 0, 0.1);
+        _padLookAt = now;
+        if (focus && !state.WantsMouseMove)
+        {
+            (float yaw, float pitch) = PadInput.Look(since);
+            if (yaw != 0f || pitch != 0f)
+            {
+                float scale = float.IsFinite(state.SensitivityScale) ? state.SensitivityScale : 1;
+                QcVector v = state.ViewAngles;
+                state.ViewAngles = new QcVector(Math.Clamp(v.X + pitch * scale, Number(cvars, "in_pitch_min", -90), Number(cvars, "in_pitch_max", 90)), v.Y + yaw * scale, v.Z);
             }
         }
 
@@ -2047,6 +2083,12 @@ public partial class LegacyGame : Node
             Up = Positive(cvars, "cl_upspeed", 400), SpeedKey = Positive(cvars, "cl_movespeedkey", 2),
         };
         LegacyInputMath.Move(held, speeds, out float forward, out float side, out float up);
+        if (focus)
+        {
+            // The stick adds to the keys, but not past what the keys alone can ask for.
+            forward = Math.Clamp(forward + BindTable.StickForward * speeds.Forward, Math.Min(forward, -speeds.Back), Math.Max(forward, speeds.Forward));
+            side = Math.Clamp(side + BindTable.StickSide * speeds.Side, Math.Min(side, -speeds.Side), Math.Max(side, speeds.Side));
+        }
         LegacyInput input = new()
         {
             ForwardMove = forward, SideMove = side, UpMove = up, Buttons = LegacyInputMath.Buttons(held, focus), Impulse = _pendingImpulse,
@@ -2264,7 +2306,7 @@ public partial class LegacyGame : Node
             if (PlayerCvars is { } nativeCvars)
             {
                 nativeCvars.Changed -= OnNativeCvarTyped;
-                nativeCvars.Changed -= OnPlayerAudioVolumeChanged;
+                nativeCvars.Changed -= OnPlayerSettingChanged;
             }
             if (_server is { } server)
             {

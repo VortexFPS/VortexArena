@@ -701,7 +701,11 @@ public partial class CrosshairPanel : HudPanel
         Color c = BaseColor(mode, weapon, baseAlpha);
 
         // ---- goal scale (QC wcross_scale): start at 1, add pickup + hit-indication bumps, divide on teammate ----
+        // The size belongs to the eased scale with crosshair_effect_scalefade, so a change of it glides and the
+        // pulses add to it; without, it multiplies the result, so a change is a jump and the pulses are in proportion.
+        float resolution = GlobalF("crosshair_size", 0.4f) * BasePicScale() * PerWeaponSizeMult(weapon);
         float scale = 1f;
+        if (GlobalF("crosshair_effect_scalefade", 1f) != 0f) (scale, resolution) = (resolution, 1f);
         Color hitTint = c; // running color the hit-indication tint is folded into (QC wcross_color += sin*col)
 
         // pickup pulse (QC: wcross_scale += sin(pickup_crosshair_size) * autocvar_crosshair_pickup).
@@ -758,9 +762,7 @@ public partial class CrosshairPanel : HudPanel
         Texture2D? pic = ResolveCrosshair(weapon);
 
         // Resolution: QC scales the pic by crosshair_size, then by the per-weapon size multiplier in per-weapon
-        // mode (QC wcross_resolution *= e.w_crosshair_size). With scalefade the size lives in wcross_scale; we
-        // always fold it into the draw scale.
-        float resolution = GlobalF("crosshair_size", 0.4f) * BasePicScale() * PerWeaponSizeMult(weapon);
+        // mode (QC wcross_resolution *= e.w_crosshair_size). Which of the two factors holds it was decided above.
         float drawScale = scale * resolution;
         // QC: skip when scale/alpha collapse. Also reject non-finite values (a NaN drawScale/alpha would slip past
         // a `< 0.001f` test — NaN compares false — and feed NaN-sized rects into the draw calls / off-panel garbage).
@@ -1129,7 +1131,12 @@ public partial class CrosshairPanel : HudPanel
 
         // QC ringsize is the width of the reticle quad times the ring scale.
         float halfSize = picW * drawScale * ringScale * 0.5f;
+        // crosshair_ring_alpha: Xonotic offers it but only ever draws with the rings' own alphas. Here it scales
+        // them all, and its default leaves them as they are.
+        float strength = Mathf.Max(0f, GlobalF("crosshair_ring_alpha", 0.2f)) / 0.2f;
         float alpha = crossColor.A * ringFade;
+        ringAlpha = Mathf.Min(1f, ringAlpha * strength);
+        innerAlpha = Mathf.Min(1f, innerAlpha * strength);
 
         if (GlobalF("crosshair_ring_inner", 0f) != 0f && hasInner && innerValue > 0f)
             QueueStatRing(center, halfSize, innerValue, innerImage, new Color(innerRgb, alpha * innerAlpha));
@@ -1530,13 +1537,13 @@ public partial class CrosshairPanel : HudPanel
                 for (int j = -2; j <= 2; j++)
                 {
                     var off = new Vector2(i * spread, j * spread);
-                    DrawTextureRect(pic, new Rect2(center - s * 0.5f + off, s), false, bc);
+                    HudIconAtlas.DrawPic(this, pic, new Rect2(center - s * 0.5f + off, s), bc);
                 }
             return;
         }
 
         var at = new Rect2(center - s * 0.5f, s);
-        DrawTextureRect(pic, at, false, c);
+        HudIconAtlas.DrawPic(this, pic, at, c);
     }
 
     /// <summary>Draw the center dot (QC autocvar_crosshair_dot, gfx/crosshairdot at crosshair_dot_size).</summary>
@@ -1557,7 +1564,7 @@ public partial class CrosshairPanel : HudPanel
         {
             Vector2 s = dotPic.GetSize() * drawScale * dotSize;
             if (s.X <= 0f || s.Y <= 0f) return;
-            DrawTextureRect(dotPic, new Rect2(center - s * 0.5f, s), false, dotColor);
+            HudIconAtlas.DrawPic(this, dotPic, new Rect2(center - s * 0.5f, s), dotColor);
         }
         else if (DotRadius > 0f)
         {
@@ -1575,10 +1582,10 @@ public partial class CrosshairPanel : HudPanel
         float half = thick * 0.5f;
 
         // Four ticks (left, right, up, down), leaving GapPixels of empty space at the center.
-        DrawRect(new Rect2(center.X - g - t, center.Y - half, t, thick), c); // left
-        DrawRect(new Rect2(center.X + g, center.Y - half, t, thick), c);     // right
-        DrawRect(new Rect2(center.X - half, center.Y - g - t, thick, t), c); // up
-        DrawRect(new Rect2(center.X - half, center.Y + g, thick, t), c);     // down
+        HudIconAtlas.DrawSolidRect(this, new Rect2(center.X - g - t, center.Y - half, t, thick), c); // left
+        HudIconAtlas.DrawSolidRect(this, new Rect2(center.X + g, center.Y - half, t, thick), c);     // right
+        HudIconAtlas.DrawSolidRect(this, new Rect2(center.X - half, center.Y - g - t, thick, t), c); // up
+        HudIconAtlas.DrawSolidRect(this, new Rect2(center.X - half, center.Y + g, thick, t), c);     // down
 
         if (DotRadius > 0f)
             DrawCircle(center, DotRadius * s, c);

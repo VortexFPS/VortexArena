@@ -799,6 +799,7 @@ void fragment() {
         + "shader_type spatial;\n"
         + "render_mode cull_back, depth_draw_opaque, ambient_light_disabled;\n"
         + CommonUniforms
+        + Vmap.EditorWorldShader.OriginalLightFunctions
         + AtlasUniforms
         + CommonFunctions
         + AtlasVertexStage
@@ -834,7 +835,8 @@ void fragment() {
         }
 
         vec3 glow = overlay_mode == 0 ? texture(glow_tex, base_uv).rgb * glow_energy * (1.0-coverage) : vec3(0.0);
-        EMISSION = final_albedo * (baked + vec3(editor_bake_ambient)) + glow + diag_emission;
+        EMISSION = original_light(final_albedo, baked + vec3(editor_bake_ambient), glow) + diag_emission;
+        ALBEDO = final_albedo;
     }
 }
 ";

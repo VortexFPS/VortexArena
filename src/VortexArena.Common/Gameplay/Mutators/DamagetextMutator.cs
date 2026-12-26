@@ -110,12 +110,22 @@ public sealed class DamagetextMutator : MutatorBase
         if (_onDamaged is not null) MutatorHooks.PlayerDamaged.Remove(_onDamaged);
         if (_onSpawn is not null) MutatorHooks.PlayerSpawn.Remove(_onSpawn);
         if (_onDisconnect is not null) MutatorHooks.ClientDisconnect.Remove(_onDisconnect);
+        ClearWorldState();
+    }
+
+    /// <summary>Clear queued damage-text events and same-frame accumulation entity references on teardown.</summary>
+    public void ClearWorldState()
+    {
         lock (_pendingLock)
         {
             _pending.Clear();
             ResetPrevLocked();
         }
     }
+
+    /// <summary>Clear static-registry damagetext pending queue and entity refs after <c>GameWorld.Shutdown()</c>.</summary>
+    public static void ResetStaticState()
+        => (Mutators.ByName("damagetext") as DamagetextMutator)?.ClearWorldState();
 
     // The queued events for the client to draw, plus the QC same-frame accumulation state (static entity
     // net_text_prev / static float net_damagetext_prev_time). _prev points at the last queued event's index.

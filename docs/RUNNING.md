@@ -95,7 +95,11 @@ ci/ci.sh                # add --no-smoke without Godot, or --export to also test
 
 ### Disabling the separate render thread (`--no-render-thread`)
 
-`project.godot` uses `rendering/driver/threads/thread_model=2` (separate render thread) for higher frame rates. If a machine hits an upstream Godot threaded-renderer issue (window resize, particles, or background-loading contention), switch back to single-threaded rendering:
+`project.godot` uses `rendering/driver/threads/thread_model=2` (separate render thread) for higher frame rates.
+On Linux the editor binary, including `./vx run debug`, defaults to safe rendering through
+`thread_model.linux.editor=1`. This avoids the stock engine's font atlas upload race during loading and
+render device ownership failure on exit. The patched export templates retain the separate render thread.
+Use a release export for performance comparisons. To disable the separate thread on other targets:
 
 ```bash
 ./vx build --no-render-thread    # writes gitignored override.cfg (thread_model=1)
@@ -175,6 +179,7 @@ Prebuilt releases cover Windows x86_64, Linux x86_64, and macOS universal. `ppc6
 | `--observe "<x y z> [yaw pitch]"` | Pin an observer camera in Quake coordinates (optionally pair with `--look-at "<x y z>"`) |
 | `--check-models` | Build every shipped `.md3`, list any that would draw nothing, and exit (0 = all fine). Works headless; `ci/ci.sh` runs it |
 | `--model <name>` | Open the player-model viewer on `models/player/<name>.iqm` |
+| `--model <name> --anim-lab <routine>` | Run a player model through a scripted movement routine on a gridded floor, seen from the side and the front, then quit: `run`, `walk`, `directions`, `turn`, `jump`, `hop`, `bunnyhop`, `crouch`, `terrain`, `switch` (changes guns standing, running and in a jump), `fight`, or the deaths: `die` (standing), `dierun` (running and strafing), `dieblast` (rockets and charged shots) and `dieplaces` (a ledge, a ramp, steps, a wall). `weapons` instead shows three guns at three distances, to judge `cl_player_weapon_scale` by. Add Godot's own `--write-movie out.avi --fixed-fps 60` to film it frame for frame, and `--anim-lab-csv <file>` to write the joint positions |
 | `--menu-script "<steps>"` | Press keys, click, change page and take pictures in the menu, then quit: `"wait 60; go settings/keys; press Down; shot keys.png"` (all steps: `game/MenuScript.cs`) |
 | `--menu-screen <id>` | Open a specific menu dialog for inspection (`settings:Audio`, `multiplayer`, `nexposee:Multiplayer:Create`, etc.) |
 
@@ -343,7 +348,7 @@ that need the simulation to keep advancing after loading, add `--cvar sv_autopau
 These are single-run counts. The upload results agree with the
 [font atlas race](../tools/engine-patches/README.md) and the shutdown messages match the
 separate-thread teardown documented in `project.godot`. All four runs wrote PNGs and exited
-successfully. Use safe mode for diagnosis only, since it changes rendering performance.
+successfully. For this Windows comparison safe mode was diagnostic. On Linux it is the development default.
 
 ---
 
@@ -364,13 +369,13 @@ Optional skill level: `--bot-player 5` (0–10, default 5). It prints a 5-second
 
 ### Neural bots
 
-Bots can optionally use a learned locomotion policy instead of classic waypoint steering (off by default until validated on unseen maps):
+Neural movement is enabled by default for playtesting. In **Multiplayer > Host a match**, **Singleplayer > Instant action**, or **Settings > Game > Bots**, set **Bot brain** to **Neural (Best)** or **Classic**. Open **Singleplayer > Bot brain**, select **Neural model**, or press **F11** to browse discovered models, verify weights, inspect live navigation field status, or adjust expert combat aiming, calm arrival, auto-bake, and obstacle vision. Double-click a row to apply it. **Refresh models** rescans model directories and reloads the selection on a local host.
 
-```bash
-./vx run -- --host stormkeep --bots 4 --cvar bot_neural 1 --cvar bot_neural_weights data/neural/policy.vxpw
-```
+The console switch `bot_neural 0` restores classic waypoint steering immediately. `bot_neural 1` uses the selected model. The default `bot_neural_weights auto` (also `best`) checks `data/neural/`, `runs/` and an optional `VORTEX_POLICY_ROOT`. It prefers compatible recurrent v2 models over feed-forward v1, then higher arrival rates, faster mean arrivals and newer files. Set `bot_neural_weights data/neural/policy.vxpw` to pin the bundled Wave 9 GRU-128.
 
-Run `bot_neural_status` in the console to verify policy readiness or see why it fell back to classic steering. Training lives in [VortexFPS/NeuralBotLab](https://github.com/VortexFPS/NeuralBotLab); see [`tools/neural/README.md`](../tools/neural/README.md) for the environment host contract.
+`bot_neural_status` reports the loaded policy and navigation field. Bots use local observations while the field bakes. A failed live reload retains the previous working policy. Without any usable model, bots use classic steering.
+
+Training lives in [VortexFPS/NeuralBotLab](https://github.com/VortexFPS/NeuralBotLab); see [`tools/neural/README.md`](../tools/neural/README.md) for the environment host contract.
 
 ---
 

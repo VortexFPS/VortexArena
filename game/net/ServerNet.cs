@@ -3155,16 +3155,13 @@ public sealed class ServerNet : IDisposable
 
     /// <summary>
     /// The +use rising-edge dispatcher (QC PlayerUseKey, client.qc): the engine fires PlayerUseKey once per press
-    /// and every interested mutator/gametype hooks it. We run the vehicle board/exit hook first (matching the
-    /// shipped order), then — if no vehicle consumed the key — the active gametype's +use hook. CTF's hook
-    /// (Ctf.HandleUseKey) throws the carried flag (g_ctf_throw) or requests a pass from the nearest carrier
-    /// (g_ctf_pass_request); the roster is the live player list it scans to find a carrier to request from.
+    /// and every interested mutator/gametype hooks it. VehicleBoarding handles seated exit / vehicle boarding first;
+    /// if no vehicle consumed the key it fires <see cref="MutatorHooks.FirePlayerUseKey"/> which reaches CTF flag
+    /// passing/requesting/throwing, Keepaway/Nexball drops, and KeyHunt key drops without double-firing on exit.
     /// </summary>
     private void UseKeyEdge(Player p)
     {
         VehicleBoarding.UseKey(p);
-        if (_world.GameType is Ctf ctf)
-            ctf.HandleUseKey(p, _world.Clients.Players);
     }
 
     /// <summary>
@@ -3580,6 +3577,7 @@ public sealed class ServerNet : IDisposable
                 // render-only angle transform the client composes onto the body basis. Zero for a player at
                 // constant velocity / with lean disabled, so the EntityField.Lean bit stays clear then.
                 Lean = p.LeanAngles,
+                Ragdoll = p.RagdollPose,
                 // The remote player's velocity drives the client-side locomotion pick (LocomotionBlend.SelectLegs
                 // → run/walk/idle) for the skeletal PlayerModel — exactly as CSQC's animdecide derives walk/run
                 // from the networked velocity. Without it every remote velocity reads 0 and (combined with the
@@ -3809,6 +3807,7 @@ public sealed class ServerNet : IDisposable
                 Colors = kind == NetEntityKind.Body ? e.Colors : 0,
                 UpperAction = kind == NetEntityKind.Body ? (byte)e.AnimUpperAction : (byte)0,
                 AnimActionTime = kind == NetEntityKind.Body ? e.AnimActionStart : 0f,
+                Ragdoll = e.RagdollPose,
                 Origin = modelOrigin,
                 Angles = modelAngles,
                 Velocity = e.Velocity,             // static entities keep 0 → the delta never sends it

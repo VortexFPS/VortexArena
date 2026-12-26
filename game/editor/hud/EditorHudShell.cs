@@ -104,6 +104,66 @@ public sealed partial class EditorHudShell : CanvasLayer
     private EditorBrowserDialog? _browserDialog;
     private EditorProblemsPanel _problemsPanel = null!;
     private EditorToastStack _toastStack = null!;
+    private readonly JobBadge _skyJob = new("Sky");
+    private readonly JobBadge _decorJob = new("Decorating");
+
+    // Driven by the editor's existing sync. Keep the timers independent when a sky edit
+    // also starts a decoration bake. Only touch label layout when something changes.
+    private sealed class JobBadge(string title)
+    {
+        private Label? _label;
+        private long _start, _lastTenth;
+        private string? _lastStage;
+        private float _scale;
+
+        public void Sync(Control parent, float scale, string? stage, long start = 0)
+        {
+            if (stage == null)
+            {
+                if (_lastStage != null) _label!.Visible = false;
+                _lastStage = null;
+                return;
+            }
+            long now = System.Environment.TickCount64;
+            if (_lastStage == null || start != 0) _start = start == 0 ? now : start;
+            long tenth = (now - _start) / 100;
+            if (_label == null)
+            {
+                _label = new Label
+                {
+                    MouseFilter = Control.MouseFilterEnum.Ignore,
+                    SizeFlagsHorizontal = Control.SizeFlags.ShrinkCenter,
+                };
+                parent.AddChild(_label);
+            }
+            if (_scale != scale)
+            {
+                _scale = scale;
+                _label.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, EditorHudStyle.Px(14, scale));
+                _label.AddThemeColorOverride(EditorHudStyle.PropFontColor, EditorHudPalette.Bright);
+                _label.AddThemeStyleboxOverride("normal", EditorHudStyle.MakeChipBox(EditorHudPalette.Info, scale));
+            }
+            if (_lastStage == stage && _lastTenth == tenth) return;
+            _lastStage = stage;
+            _lastTenth = tenth;
+            _label.Text = $"{title}   ·   {stage}   ·   {tenth / 600}:{tenth / 10 % 60:00}.{tenth % 10}";
+            _label.Visible = true;
+        }
+    }
+
+    private VBoxContainer _jobs = null!;
+
+    internal void SyncGeneration(bool building)
+    {
+        var atmosphere = Atmosphere.AtmosphereHost.Current;
+        if (IsEditing && atmosphere?.TakeSkyWarning() is { } warning)
+            ShowStatusToast(warning, EditorTone.Warn);
+        var (stage, started) = atmosphere?.SkyProgress ?? default;
+        string? decor = _decorateWorkspace?.GenerationStage ?? (building ? "Applying details" : null);
+        _skyJob.Sync(_jobs, _hudScale, stage, started);
+        _decorJob.Sync(_jobs, _hudScale, decor);
+        _jobs.Visible = _hudPanelsVisible && IsEditing && (stage != null || decor != null);
+    }
     private EditorTourCard _tourCard = null!;
     private CenterContainer _cursorBannerAnchor = null!;
     private PanelContainer _cursorBanner = null!;
@@ -1462,6 +1522,9 @@ public sealed partial class EditorHudShell : CanvasLayer
         }
 
         _toastStack.Tick(Time.GetTicksMsec(), Visible);
+        float jobTop = IsDecorateActive ? EditorDecorateWorkspace.StepPanelTopOffsetPx + 6f : EditorTopBar.BaseHeight + 44f;
+        _jobs.OffsetTop = EditorHudStyle.Px(jobTop, _hudScale)
+            + (_toastStack.Visible ? _toastStack.Size.Y + 4 : 0);
         _tourCard.SyncVisibility(active, _suppressCursorPill, PointerVisible);
 
         if (_browserDialog is { IsOpen: true })
@@ -2456,6 +2519,13 @@ public sealed partial class EditorHudShell : CanvasLayer
         _toastStack = new EditorToastStack();
         _toastStack.ApplyHudScale(_hudScale);
         _root.AddChild(_toastStack);
+        _jobs = new VBoxContainer
+        {
+            Name = "GenerationProgress", Visible = false,
+            MouseFilter = Control.MouseFilterEnum.Ignore,
+            AnchorRight = 1f, GrowVertical = Control.GrowDirection.End, ZIndex = 20,
+        };
+        _root.AddChild(_jobs);
 
         BuildOverlays();
     }

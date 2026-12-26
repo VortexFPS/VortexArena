@@ -397,6 +397,162 @@ public sealed partial class SettingsPage : VxPage
         Host.Overlay(p, control);
     }
 
+    private void OpenWeaponWheelEditor(VxSettingRow row)
+    {
+        var p = new VxPanel("Weapon wheel customizer", "Fixed-position multi-layer ring", gap: 10f, fill: Vx.Solid);
+        var editor = new WeaponWheelEditor(() =>
+        {
+            Host.CloseOverlay();
+            if (IsInstanceValid(row)) row.Changed();
+            Changed();
+        });
+        p.Body.AddChild(editor);
+        Host.Overlay(p, editor.InitialFocus);
+    }
+
+    private void OpenKeybindProfiles(VxSettingRow row)
+    {
+        var p = new VxPanel("Saved keybind profiles", "Personal bind snapshots", gap: 14f, fill: Vx.Solid);
+
+        var nameEdit = new LineEdit
+        {
+            CustomMinimumSize = new Vector2(Vx.F(380), Vx.F(40)),
+            PlaceholderText = "Profile name (e.g. Duel, CTF)",
+            MaxLength = VortexArena.Common.Input.KeybindProfiles.MaxNameLength,
+            SizeFlagsHorizontal = SizeFlags.ExpandFill,
+        };
+        Label feedback = Vx.Data(" ", Vx.Face.Body, 17f, Vx.Muted);
+        VBoxContainer list = Vx.Col(4f);
+
+        bool dirty = false;
+
+        void MarkDirty() => dirty = true;
+
+        void ShowFeedback(string message, Color color)
+        {
+            feedback.Text = message;
+            feedback.AddThemeColorOverride("font_color", color);
+        }
+
+        void RebuildList()
+        {
+            foreach (Node n in list.GetChildren()) { list.RemoveChild(n); n.QueueFree(); }
+            var profiles = MenuState.ListKeybindProfiles();
+            string active = MenuState.CurrentKeybindPreset();
+
+            if (profiles.Count == 0)
+            {
+                list.AddChild(Vx.Pad(Vx.T("No saved profiles yet. Customize your keys and save a snapshot above.", Vx.Face.Body, 18f, Vx.Muted, wrap: true), 8f, 14f, 8f, 14f));
+                return;
+            }
+
+            foreach (var profile in profiles)
+            {
+                string slug = profile.Slug;
+                string title = profile.DisplayName;
+                int count = profile.BindCount;
+                bool isActive = string.Equals(active, VortexArena.Common.Input.KeybindProfiles.ProfileOptionId(slug), StringComparison.OrdinalIgnoreCase);
+
+                var info = new VxItem(0f, 44f, x =>
+                {
+                    x.RowBack(line: true);
+                    float cy = x.Size.Y * 0.5f;
+                    float leftX = Vx.F(12);
+                    if (isActive)
+                    {
+                        float cw = VxPaint.Chip(x, leftX, cy, "ACTIVE", VxPaint.Tone.Blue, size: 14f);
+                        leftX += cw + Vx.F(10);
+                    }
+                    string meta = $"{count} binds";
+                    float metaW = Vx.Width(meta, Vx.Face.Body, 16f);
+                    x.Put(x.Size.X - metaW - Vx.F(12), cy, meta, Vx.Face.Body, 16f, x.Dim, metaW + 2f);
+                    x.Put(leftX, cy, title, Vx.Face.Semi, 19f, x.Text, Mathf.Max(Vx.F(80), x.Size.X - leftX - metaW - Vx.F(24)));
+                }, () =>
+                {
+                    if (MenuState.LoadKeybindProfile(slug))
+                    {
+                        MarkDirty();
+                        ShowFeedback($"Loaded \"{title}\".", Vx.Green);
+                        RebuildList();
+                    }
+                }) { SizeFlagsHorizontal = SizeFlags.ExpandFill };
+
+                var loadBtn = new VxButton("Load", VxButton.Kind.Plain, 3, () =>
+                {
+                    if (MenuState.LoadKeybindProfile(slug))
+                    {
+                        MarkDirty();
+                        ShowFeedback($"Loaded \"{title}\".", Vx.Green);
+                        RebuildList();
+                    }
+                });
+                var updateBtn = new VxButton("Update", VxButton.Kind.Plain, 3, () =>
+                {
+                    if (MenuState.SaveKeybindProfile(title, out var saved, out string err) && saved is not null)
+                    {
+                        MarkDirty();
+                        ShowFeedback($"Updated \"{saved.DisplayName}\" ({saved.BindCount} binds).", Vx.Green);
+                        RebuildList();
+                    }
+                    else
+                    {
+                        ShowFeedback(err, Vx.Red);
+                    }
+                });
+                var deleteBtn = new VxButton("Delete", VxButton.Kind.Plain, 3, () =>
+                {
+                    if (MenuState.DeleteKeybindProfile(slug))
+                    {
+                        MarkDirty();
+                        ShowFeedback($"Deleted \"{title}\".", Vx.Amber);
+                        RebuildList();
+                    }
+                });
+
+                list.AddChild(Vx.Row(8f, info, loadBtn, updateBtn, deleteBtn));
+            }
+        }
+
+        void SaveFromInput()
+        {
+            if (MenuState.SaveKeybindProfile(nameEdit.Text, out var saved, out string err) && saved is not null)
+            {
+                MarkDirty();
+                nameEdit.Text = "";
+                ShowFeedback($"Saved \"{saved.DisplayName}\" ({saved.BindCount} binds).", Vx.Green);
+                RebuildList();
+            }
+            else
+            {
+                ShowFeedback(err, Vx.Red);
+            }
+        }
+
+        nameEdit.TextSubmitted += _ => SaveFromInput();
+        var saveBtn = new VxButton("Save current binds", VxButton.Kind.Primary, 2, SaveFromInput);
+        p.Body.AddChild(Vx.Row(10f, nameEdit, saveBtn));
+        p.Body.AddChild(feedback);
+
+        ScrollContainer scroll = Vx.Scroll(list);
+        scroll.CustomMinimumSize = new Vector2(Vx.F(680), Vx.F(280));
+        p.Body.AddChild(scroll);
+        RebuildList();
+
+        p.TreeExiting += () =>
+        {
+            if (dirty)
+                Callable.From(() => { if (IsInstanceValid(this) && IsInsideTree()) Fill(); }).CallDeferred();
+        };
+
+        p.Body.AddChild(Vx.Pad(Vx.Row(12f,
+            new VxButton("Done", VxButton.Kind.Primary, 2, () =>
+            {
+                Host.CloseOverlay();
+            }, 160f),
+            Vx.T("Console: keybind_profile list | save <name> | load <name> | delete <name>", Vx.Face.Body, 15f, Vx.Muted)), 0f, 6f, 0f, 0f));
+        Host.Overlay(p, nameEdit);
+    }
+
     private const string OrderCvar = "cl_weaponpriority";
 
     private static List<int> WeaponIds()

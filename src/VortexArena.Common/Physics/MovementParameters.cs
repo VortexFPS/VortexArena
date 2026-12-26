@@ -151,8 +151,39 @@ public struct MovementParameters
             ? full
             : _cvarNameCache.GetOrAdd((prefix, name), static k => k.Prefix + k.Name);
 
+    private struct CachedFromCvars
+    {
+        public ICvarService? Store;
+        public string? Prefix;
+        public int Version;
+        public MovementParameters Value;
+    }
+
+    [System.ThreadStatic]
+    private static CachedFromCvars t_fromCvarsCache;
+
     public static MovementParameters FromCvars(string prefix = "sv_")
     {
+        MovementParameters scratch = default;
+        return FromCvarsRef(ref scratch, prefix);
+    }
+
+    /// <summary>
+    /// Zero-copy counterpart to <see cref="FromCvars"/>: returns a <c>ref readonly</c> view directly into the
+    /// thread-local cache when valid, writing into <paramref name="scratch"/> only when cvar versioning is disabled.
+    /// </summary>
+    internal static ref readonly MovementParameters FromCvarsRef(ref MovementParameters scratch, string prefix = "sv_")
+    {
+        ICvarService? cvars = Api.Services?.Cvars;
+        int version = cvars?.ChangeVersion ?? 0;
+        if (version != 0
+            && ReferenceEquals(t_fromCvarsCache.Store, cvars)
+            && t_fromCvarsCache.Version == version
+            && string.Equals(t_fromCvarsCache.Prefix, prefix, System.StringComparison.Ordinal))
+        {
+            return ref t_fromCvarsCache.Value;
+        }
+
         MovementParameters p = Defaults;
 
         // Floats: read the cvar, keep the Xonotic default if the cvar is unset (GetFloat -> 0).
@@ -226,7 +257,20 @@ public struct MovementParameters
         // override the hull can set the fields after FromCvars().
         // (PlayerMins/PlayerMaxs already carry the Xonotic defaults via `Defaults`.)
 
-        return p;
+        if (version != 0 && cvars is not null && cvars.ChangeVersion == version)
+        {
+            t_fromCvarsCache = new CachedFromCvars
+            {
+                Store = cvars,
+                Prefix = prefix,
+                Version = version,
+                Value = p,
+            };
+            return ref t_fromCvarsCache.Value;
+        }
+
+        scratch = p;
+        return ref scratch;
     }
 
     /// <summary>
@@ -373,6 +417,29 @@ public struct MovementParameters
         if (predicted)
             return PredictionOverride ?? FromCvars();
         return PresetProvider?.Invoke(player) is { } v ? FromValues(v) : FromCvars();
+    }
+
+    /// <summary>
+    /// Zero-copy counterpart to <see cref="Resolve"/> for <see cref="PlayerPhysics.Move"/>: avoids copying the
+    /// ~200-byte parameter struct when reading from the thread-local cvar cache.
+    /// </summary>
+    internal static ref readonly MovementParameters ResolveRef(Entity player, bool predicted, ref MovementParameters scratch)
+    {
+        if (predicted)
+        {
+            if (OverrideStore.Prediction is { } ov)
+            {
+                scratch = ov;
+                return ref scratch;
+            }
+            return ref FromCvarsRef(ref scratch);
+        }
+        if (OverrideStore.Provider is { } provider && provider(player) is { } v)
+        {
+            scratch = FromValues(v);
+            return ref scratch;
+        }
+        return ref FromCvarsRef(ref scratch);
     }
 
     /// <summary>

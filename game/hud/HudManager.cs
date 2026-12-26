@@ -497,6 +497,8 @@ public partial class Hud : CanvasLayer
         // overriding HudPanel.DriveFrame. Runs BEFORE the visibility/redraw gating below so a panel whose
         // animation drives its own NeedsRedraw sees this frame's clock — and, unlike the old per-node
         // callback, it keeps ticking on the same schedule whether or not the panel ends up visible.
+        Chat.MapVoteActive = MapVote.Visible;
+
         for (int i = 0; i < _panelEntries.Count; i++)
             _panelEntries[i].Panel.DriveFrame(delta);
 

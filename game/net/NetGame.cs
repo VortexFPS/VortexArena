@@ -65,10 +65,16 @@ public sealed partial class NetGame : Node3D
     /// <summary>The default VortexArena/Xonotic game port (DP <c>port</c> 26000).</summary>
     public const int DefaultPort = 26000;
 
+    /// <summary>How many ports above the chosen one a listen server tries when its bind loses a race.</summary>
+    private const int ListenPortRetrySpan = 100;
+
     // --- configuration (set via the factory helpers before the node enters the tree) ---
     private bool _isListenServer;
     private string _host = "127.0.0.1";
     private int _port = DefaultPort;
+    /// <summary>True when the host port was chosen automatically (no <c>--port</c>), so a windowed listen server
+    /// may move to the next free port if another program binds this one while the map loads. See StartListenServer.</summary>
+    private bool _portMayMove;
     private string _map = "";
     private string _gametype = "dm";
     private int _botCount;
@@ -216,6 +222,10 @@ public sealed partial class NetGame : Node3D
     }
     private RadarPanel _radar = null!;
     private bool _radarBindHeld;
+    private VortexArena.Game.Hud.WeaponWheelOverlay? _weaponWheel;
+    private AudioStreamPlayer? _chatSoundPlayer;
+    private AudioStream? _chatSoundPublic, _chatSoundTeam;
+    private string _chatSoundPublicFile = "", _chatSoundTeamFile = "";
     private NetHud _hud = null!;                 // crosshair + health/armor readout (the always-on lightweight HUD)
     private VortexArena.Game.Hud.ReplayControlBar? _replayBar; // [T63·P2] demo replay: scrub/pause/speed bar (replay only)
     // The full CSQC HUD panel set (weapon bar / ammo / kill-feed / centerprint / timer) on the net play path —
@@ -644,11 +654,12 @@ public sealed partial class NetGame : Node3D
         int port = DefaultPort, string playerName = "player", string serverName = "Vortex Arena Listen Server",
         VirtualFileSystem? vfs = null, VortexArena.Engine.Simulation.CvarService? cvars = null,
         string campaignName = "", int campaignIndex = 0, AssetLoader? sharedAssets = null,
-        IReadOnlyDictionary<string, string>? matchLimitOverrides = null)
+        IReadOnlyDictionary<string, string>? matchLimitOverrides = null, bool portMayMove = false)
     {
         _isListenServer = true;
         _host = "127.0.0.1";
         _port = port;
+        _portMayMove = portMayMove;
         _map = map ?? "";
         _gametype = string.IsNullOrWhiteSpace(gametype) ? "dm" : gametype;
         _botCount = Math.Max(0, botCount);
@@ -984,7 +995,7 @@ public sealed partial class NetGame : Node3D
         // Dedicated-slim: never — the idle warmer would decode the ENTIRE registered sound set + 5 player models
         // into a server that plays/renders none of it.
         if (!_dedicatedSlim)
-            GetTree().CreateTimer(IdleWarmupDelaySeconds).Timeout += () => { if (IsInsideTree()) StartIdleWarmup(); };
+            GetTree().CreateTimer(IdleWarmupDelaySeconds).Timeout += () => { if (IsMatchAlive()) StartIdleWarmup(); };
 
         LoadingScreen?.BeginStage("Connecting", 0.90f, 0.5f);
 
@@ -1517,6 +1528,10 @@ public sealed partial class NetGame : Node3D
             MatchLimitOverrides = _matchLimitOverrides,
             OperatorCvars = _sharedCvars, // names the server mods to load; Boot, below, loads them
         };
+        _serverWorld.NeuralLog = message => VortexArena.Common.Diagnostics.Log.Info(message);
+        // Nav fields are binary. Passing them through the text config reader corrupts cached geometry.
+        if (_vfs is not null)
+            _serverWorld.NavFieldReader = path => _vfs.Exists(path) ? _vfs.ReadBytes(path) : null;
         if (IsReplay) _serverWorld.ReplayMode = true; // [T63] match logic inert; entities injected from the demo
         else if (!_dedicatedNoClient && _sharedCvars is not null && _sharedCvars.GetFloat(DemoFiles.AutoCvar) != 0f)
         {
@@ -1552,6 +1567,7 @@ public sealed partial class NetGame : Node3D
         {
             _serverWorld.Services.EntityTable.MeshModels = new ModelCollisionCache(_vfs);
             _serverWorld.ConfigReader = path => _vfs.ReadBaseText(path);
+            _serverWorld.ContentReader = path => _vfs.Exists(path) ? _vfs.ReadBytes(path) : null;
             if (bspPath is not null)
                 _serverWorld.HasQ3MapCompanion = VortexArena.Formats.Bsp.MapInfoCatalog.HasQ3Companion(_vfs, bspPath);
         }
@@ -1575,6 +1591,16 @@ public sealed partial class NetGame : Node3D
                 startupCvarNames = new(store.Names, StringComparer.Ordinal);
                 startupCvarNames.UnionWith(BootAuthoredCvars);
                 VortexArena.Engine.Simulation.CvarService.BackfillModified(source, store, BootAuthoredCvars);
+            };
+        }
+        else if (!unifyStore && _sharedCvars is { } campaignSettings)
+        {
+            // Campaigns own match rules and skill, but the host still chooses the bot brain.
+            applyStartupOverrides = store =>
+            {
+                foreach (string name in campaignSettings.Names)
+                    if (name == "bot_neural" || name.StartsWith("bot_neural_", StringComparison.Ordinal))
+                        store.Set(name, campaignSettings.GetString(name));
             };
         }
 
@@ -1785,6 +1811,26 @@ public sealed partial class NetGame : Node3D
         using (LoadTimeline.Phase("server.net"))
         {
             server = ServerNet.Start(_serverWorld, _port, maxClients: slots, serverName: _serverName);
+            // Shell probes the port before the load starts, but the bind happens here, seconds later (after the
+            // BSP, collision and bot navigation are built). Another instance that probed at the same moment can
+            // take the port in between: on 2026-12-24 a second game's listen server grabbed 26000 during this
+            // load, our bind failed, the self-connect went to the OTHER game and the match never started. A
+            // windowed listen server on an automatic port moves to the next free one instead; a dedicated
+            // server or a --port pin never moves (see Shell.ResolveHostPort for why).
+            if (server is null && _portMayMove && !_dedicatedNoClient && !_isHeadless)
+            {
+                for (int candidate = _port + 1; candidate <= _port + ListenPortRetrySpan && server is null; candidate++)
+                {
+                    if (!NetTransport.Server.IsPortFree(candidate))
+                        continue;
+                    server = ServerNet.Start(_serverWorld, candidate, maxClients: slots, serverName: _serverName);
+                    if (server is not null)
+                    {
+                        GD.PushWarning($"[NetGame] UDP {_port} was taken during the map load — hosting on {candidate} instead.");
+                        _port = candidate;
+                    }
+                }
+            }
             if (server is null)
             {
                 string hostType = _dedicatedNoClient ? "dedicated" : "listen";
@@ -2749,7 +2795,7 @@ public sealed partial class NetGame : Node3D
         if (_sharedCvars is { } clientCvars)
             _client.ReplicatedCvarSource = clientCvars.GetString;
         // Relay server console output (clc_stringcmd replies / notices) to the in-game console via the Shell.
-        _client.PrintReceived += s => ConsolePrint?.Invoke(s);
+        _client.PrintReceived += s => ConsolePrint?.Invoke(VortexArena.Engine.Console.ChatFormatting.ParseMessage(s).Text);
         if (!_dedicatedSlim)
         {
             var noticeLayer = new CanvasLayer { Name = "JoinNotices", Layer = 5 };
@@ -3920,7 +3966,22 @@ public sealed partial class NetGame : Node3D
         if (_client is not null)
             _client.OnslaughtRadarRequested += ToggleClickRadar;
         ConsoleState.Opened += ReleaseRadarBind;
+        ConsoleState.Opened += CancelWeaponWheel;
+        BindTable.OffhandHookEnabled = () => IsOffhandHookEnabled;
         PadInput.WantsKeys = () => PadTypesKeys;
+
+        if (!_dedicatedSlim)
+        {
+            var wheelLayer = new CanvasLayer { Name = "WeaponWheelLayer", Layer = 8 };
+            AddChild(wheelLayer);
+            _weaponWheel = new VortexArena.Game.Hud.WeaponWheelOverlay
+            {
+                Name = "WeaponWheel",
+                ResolveSlotState = ResolveWheelSlotState,
+                SelectCommand = RunBoundCommand,
+            };
+            wheelLayer.AddChild(_weaponWheel);
+        }
 
         // 3D in-world waypoint sprites (QC Draw_WaypointSprite): floating objective/ping markers projected through
         // the first-person camera, on their OWN layer BELOW the HUD panels (Layer 3 < the HUD's 4/5) so the
@@ -5067,13 +5128,18 @@ public sealed partial class NetGame : Node3D
         "models/player/pyria.iqm", "models/player/seraphina.iqm", "models/player/umbra.iqm",
     };
 
+    /// <summary>True while this match node has not been shut down or freed and is still in the scene tree.
+    /// Checking <see cref="GodotObject.IsInstanceValid"/> first prevents <see cref="ObjectDisposedException"/>
+    /// when a <see cref="SceneTreeTimer"/> or background callback fires after the match closes.</summary>
+    private bool IsMatchAlive() => !_shutDown && GodotObject.IsInstanceValid(this) && IsInsideTree();
+
     /// <summary>Spin up the idle-time asset warmer (S3): warm the long tail of sounds + the other stock player
     /// models STRICTLY OFF-THREAD and serially (1 unit in flight at a time, matching MenuAssetWarmer's zero-hitch
     /// discipline) so neither OGG container decodes nor skeletal builds / SubViewport PSO passes ever touch or
     /// stall a live gameplay frame (the 114 ms mid-match megaerebus hitch).</summary>
     private void StartIdleWarmup()
     {
-        if (_assets is null || _dedicatedSlim || _streamer is null || IsEditorGametype)
+        if (!IsMatchAlive() || _assets is null || _dedicatedSlim || _streamer is null || IsEditorGametype)
             return;
         if (_sharedCvars is not null && _sharedCvars.GetString("cl_idle_warmup") == "0")
             return;
@@ -5110,8 +5176,7 @@ public sealed partial class NetGame : Node3D
             : null;
 
         bool AliveForWarmup() =>
-            GodotObject.IsInstanceValid(this)
-            && IsInsideTree()
+            IsMatchAlive()
             && _streamer is not null
             && GodotObject.IsInstanceValid(_streamer);
 
@@ -5138,6 +5203,7 @@ public sealed partial class NetGame : Node3D
             _streamer!.Request<string>(
                 () =>
                 {
+                    if (_shutDown) return sample;
                     if (dpIdleBank is not null) dpIdleBank.Get(sample, forPlay: false);
                     else loader.WarmSoundOffThread(sample);
                     return sample;
@@ -5164,6 +5230,7 @@ public sealed partial class NetGame : Node3D
             _streamer!.Request<List<string>>(
                 () =>
                 {
+                    if (_shutDown) return null;
                     AssetLoader.SkeletalModelParse? parse = loader.ParseSkeletalModel(m, 0);
                     if (parse is null)
                         return null;
@@ -5530,6 +5597,8 @@ public sealed partial class NetGame : Node3D
     public override void _ExitTree()
     {
         ConsoleState.Opened -= ReleaseRadarBind;
+        ConsoleState.Opened -= CancelWeaponWheel;
+        BindTable.OffhandHookEnabled = null;
         PadInput.WantsKeys = null;
         CancelBackgroundWorldBuild();
         ResetMapLighting();
@@ -5558,10 +5627,13 @@ public sealed partial class NetGame : Node3D
     public override void _Notification(int what)
     {
         if (what == NotificationPaused || what == NotificationApplicationFocusOut || what == NotificationWMWindowFocusOut)
+        {
             ReleaseRadarBind();
+            _weaponWheel?.Cancel();
+        }
     }
 
-    private bool _shutDown;
+    private volatile bool _shutDown;
     private RaceRecordFile? _raceRecordFile;
     private DamagetextMutator? _cachedDamageTextMutator;
     private ItemstimeMutator? _cachedItemsTimeMutator;
@@ -5816,6 +5888,7 @@ public sealed partial class NetGame : Node3D
     private bool _interpCushionCv = true;  // cl_interp_cushion: full measured-interval slew target (DP boundmode-5 parity; see InterpBias)
     private bool _netClockDp5Cv;           // cl_netclock_dp5: DP boundmode-5 stepped correction law instead of the rate slew (A/B)
     private bool _frameGovernorCv = false; // cl_frame_governor: adaptive frame pacing (r16; default OFF — opt-in experiment)
+    private NVec3? _deadView; // what the camera of a dead player looks at
     private bool _clMovementCv = true;     // DP cl_movement: 0 = no client prediction (view rides the server owner state)
     private bool _noLerpCv;                // DP cl_nolerp: 1 = remote entities render raw newest snapshots
     private bool _immediateButtonsCv = true; // cl_netimmediatebuttons: send fire/jump/impulse immediately past the rate gate (DP)
@@ -5994,6 +6067,13 @@ public sealed partial class NetGame : Node3D
         // camera, radar) sees this frame's view angles. rawDt = cl.realframetime for the accel math (the
         // audited contract); dt = the conditioned display-interval estimate for m_smoothdt's yaw-channel
         // conditioning (see FlushMouseLook).
+        if (_weaponWheel is { IsOpen: true }
+            && (GetTree().Paused || ConsoleState.IsOpen || ChatPrompt.IsOpen || UiOwnsInput
+                || MouseCapture.MenuWantsCursor
+                || (_client?.MatchIntermission ?? false) || (_client?.IsObserving ?? false)
+                || (_client?.SpectatingNetId ?? 0) != 0 || (_client is { Health: <= 0 })))
+            _weaponWheel.Cancel();
+
         FlushMouseLook(rawDt, dt);
         ApplyPadLook(dt);
 
@@ -9131,7 +9211,10 @@ public sealed partial class NetGame : Node3D
             _editorHudShell.SyncRadiantWorkspace(_editor, Menu.MenuState.Cvars, _camera);
             _editorHudShell.SyncBlocksWorkspace(_editor, Menu.MenuState.Cvars, _camera);
             using (VortexArena.Game.Client.FrameProfiler.Scope("editor.world"))
+            {
                 SyncEditorDecorateIntegration();
+                _editorHudShell.SyncGeneration(_editorDecorRenderer?.Building == true);
+            }
             bool needsFullLightAfterDecor = (_themeLit || (_bgWorldBuild is not null && _editorLights is null))
                 && _editorDecorRenderer?.ControlsSceneLighting != true;
             Vmap.EditorLighting.ShowAtFullLight(_worldEnv, needsFullLightAfterDecor);
@@ -9906,6 +9989,49 @@ public sealed partial class NetGame : Node3D
             return;
         }
 
+        // Maximized chat history scrolling (+con_chat_maximize / U key): wheel and PageUp/PageDown scroll
+        // chat scrollback instead of switching weapons while chat is maximized.
+        if (!ConsoleState.IsOpen && !GetTree().Paused && !ChatPrompt.IsOpen
+            && _fullHud?.Chat is { IsMaximized: true } maxChat)
+        {
+            if (@event is InputEventMouseButton { Pressed: true } cWheel
+                && (cWheel.ButtonIndex == MouseButton.WheelUp || cWheel.ButtonIndex == MouseButton.WheelDown))
+            {
+                maxChat.ScrollMaximized(cWheel.ButtonIndex == MouseButton.WheelUp ? 3f : -3f);
+                GetViewport().SetInputAsHandled();
+                return;
+            }
+            if (@event is InputEventKey { Pressed: true } cKey
+                && (cKey.Keycode == Key.Pageup || cKey.Keycode == Key.Pagedown))
+            {
+                maxChat.ScrollMaximized(cKey.Keycode == Key.Pageup ? 8f : -8f);
+                GetViewport().SetInputAsHandled();
+                return;
+            }
+        }
+
+        // Radial weapon wheel: swallow lingering LMB/RMB release right after a click-to-select closed the wheel,
+        // and while open intercept mouse direction, clicks, scroll-wheel layer cycling, and 1–4 layer keys while
+        // letting WASD/Jump/Crouch/Hook and the wheel key's own press/release flow through to BindInput.
+        if (_weaponWheel is not null)
+        {
+            if (_weaponWheel.ConsumeSuppressedRelease(@event))
+            {
+                GetViewport().SetInputAsHandled();
+                return;
+            }
+            if (_weaponWheel.IsOpen && !ConsoleState.IsOpen && !GetTree().Paused && !ChatPrompt.IsOpen)
+            {
+                string? bound = BindInput.EventKey(@event) is { } ek ? BindTable.Get(ek) : null;
+                bool isWheelBind = string.Equals(bound, "+weapon_wheel", StringComparison.OrdinalIgnoreCase);
+                if (!isWheelBind && _weaponWheel.HandleInput(@event))
+                {
+                    GetViewport().SetInputAsHandled();
+                    return;
+                }
+            }
+        }
+
         // Zoom-scroll (QC client/view.qc View_InputEvent / ZoomScroll): while +zoom is held and cl_zoomscroll is on,
         // the mousewheel adjusts the zoom factor instead of switching weapons. View_InputEvent consumes the wheel
         // event in that case (returns true), so feed it to the shared view BEFORE the gameplay binds and swallow the
@@ -10047,7 +10173,9 @@ public sealed partial class NetGame : Node3D
     /// this needs the frame's length and none of the mouse's sensitivity; a zoomed view slows it as it slows the mouse.</summary>
     private void ApplyPadLook(float dt)
     {
-        if (!GameplayInputActive || MouseCapture.MenuWantsCursor || CameraTrace.Active || _client is not { MatchIntermission: false } client)
+        if (!GameplayInputActive || MouseCapture.MenuWantsCursor || CameraTrace.Active
+            || _weaponWheel is { IsOpen: true }
+            || _client is not { MatchIntermission: false } client)
             return;
         (float yaw, float pitch) = PadInput.Look(MathF.Min(dt, 0.1f));
         if (yaw == 0f && pitch == 0f)
@@ -10134,6 +10262,21 @@ public sealed partial class NetGame : Node3D
 
         if (command.Equals("+show_info", StringComparison.OrdinalIgnoreCase))
             return;
+
+        if (command.Equals("+weapon_wheel", StringComparison.OrdinalIgnoreCase))
+        {
+            if (_weaponWheel is not null && !QuickMenuBlocked && !UiOwnsInput
+                && !MouseCapture.MenuWantsCursor
+                && !(_client?.MatchIntermission ?? false) && !(_client?.IsObserving ?? false)
+                && (_client?.SpectatingNetId ?? 0) == 0 && !(_client is { Health: <= 0 }))
+                _weaponWheel.OnBindPressed();
+            return;
+        }
+        if (command.Equals("-weapon_wheel", StringComparison.OrdinalIgnoreCase))
+        {
+            _weaponWheel?.OnBindReleased();
+            return;
+        }
 
         // Remember the held alias so input owners that swallow releases can unmaximize it.
         if (command.Equals("+hud_panel_radar_maximized", StringComparison.OrdinalIgnoreCase))
@@ -10317,8 +10460,90 @@ public sealed partial class NetGame : Node3D
         _radar?.SetMaximized(false);
     }
 
+    private void CancelWeaponWheel() => _weaponWheel?.Cancel();
+
+    private bool IsOffhandHookEnabled =>
+        (((_client?.ServerFlags ?? Common.Gameplay.ServerFlags.Value) & Common.Gameplay.ServerFlags.OffhandHook) != 0);
+
+    private VortexArena.Game.Hud.WheelSlotState ResolveWheelSlotState(VortexArena.Common.Input.WheelSlot slot)
+    {
+        if (slot.Kind != VortexArena.Common.Input.WheelSlotKind.Weapon)
+            return new VortexArena.Game.Hud.WheelSlotState(
+                Owned: true, Equipped: false, HasAmmo: true, AmmoFraction: 1f, AmmoCount: 0, ShowAmmo: false, UnlimitedAmmo: false);
+
+        Weapon? w = Weapons.ByName(slot.Value);
+        if (w is null)
+            return new VortexArena.Game.Hud.WheelSlotState(
+                Owned: false, Equipped: false, HasAmmo: false, AmmoFraction: 0f, AmmoCount: 0, ShowAmmo: false, UnlimitedAmmo: false);
+
+        bool owned;
+        bool equipped;
+        bool unlimited;
+        float ammo = 0f;
+        ResourceType ammoType = VortexArena.Game.Hud.WeaponHud.AmmoType(w);
+
+        if (_client is not null)
+        {
+            var inv = _client.LocalInventory;
+            owned = w.RegistryId >= 0 && w.RegistryId < 64 && (inv.WeaponBits & (1UL << w.RegistryId)) != 0;
+            equipped = _client.ActiveWeaponId == w.RegistryId;
+            unlimited = inv.UnlimitedAmmo;
+            ammo = ammoType switch
+            {
+                ResourceType.Shells => inv.Shells,
+                ResourceType.Bullets => inv.Bullets,
+                ResourceType.Rockets => inv.Rockets,
+                ResourceType.Cells => inv.Cells,
+                ResourceType.Fuel => inv.Fuel,
+                _ => 0f,
+            };
+        }
+        else if (_fullHud?.Weapons.Player is { } p)
+        {
+            owned = p.OwnedWeaponSet.Has(w);
+            equipped = Inventory.CurrentWeapon(p)?.RegistryId == w.RegistryId;
+            unlimited = p.UnlimitedAmmo;
+            ammo = ammoType != ResourceType.None ? p.GetResource(ammoType) : 0f;
+        }
+        else
+        {
+            owned = false;
+            equipped = false;
+            unlimited = false;
+        }
+
+        bool showAmmo = ammoType != ResourceType.None;
+        float full = _sharedCvars is not null
+            ? ammoType switch
+            {
+                ResourceType.Shells => CvarOr(_sharedCvars, "hud_panel_weapons_ammo_full_shells", 60f),
+                ResourceType.Bullets => CvarOr(_sharedCvars, "hud_panel_weapons_ammo_full_nails", 200f),
+                ResourceType.Rockets => CvarOr(_sharedCvars, "hud_panel_weapons_ammo_full_rockets", 160f),
+                ResourceType.Cells => CvarOr(_sharedCvars, "hud_panel_weapons_ammo_full_cells", 180f),
+                ResourceType.Fuel => CvarOr(_sharedCvars, "hud_panel_weapons_ammo_full_fuel", 100f),
+                _ => 60f,
+            }
+            : ammoType switch
+            {
+                ResourceType.Bullets => 200f,
+                ResourceType.Rockets => 160f,
+                ResourceType.Cells => 180f,
+                ResourceType.Fuel => 100f,
+                _ => 60f,
+            };
+        if (full <= 0f) full = 60f;
+        bool hasAmmo = !showAmmo || unlimited || ammo > 0f;
+        float frac = !showAmmo || unlimited ? 1f : Mathf.Clamp(ammo / full, 0f, 1f);
+        return new VortexArena.Game.Hud.WheelSlotState(owned, equipped, hasAmmo, frac, Mathf.FloorToInt(ammo), showAmmo, unlimited);
+    }
+
     public bool HandleHudOverlayEscape()
     {
+        if (_weaponWheel is { IsOpen: true })
+        {
+            _weaponWheel.Cancel();
+            return true;
+        }
         if (_editorHudShell is { IsSettingsOpen: true } && _editorHudShell.HandleSettingsEscape())
             return true;
         if (_editorHudShell?.HandleEscape() == true)
@@ -17193,6 +17418,11 @@ public sealed partial class NetGame : Node3D
         if (CvarOr(Api.Cvars, "cl_movement_subtic_extrapolate", 1f) != 0f)
             predicted += viewVelocity * _inputAccum;
 
+        // The camera follows the body of the dead player, which tumbles and slides in the server's steps.
+        if (!localDead) _deadView = null;
+        else predicted = (_deadView = _deadView is { } was && NVec3.DistanceSquared(was, predicted) < 250f * 250f
+            ? NVec3.Lerp(was, predicted, 1f - MathF.Exp(-dt / 0.07f)) : predicted).Value;
+
         // cl_movement_smoothing_faithful (default 1): route the view smoothing through the FAITHFUL Base algorithm
         // (CSQCPlayer_ApplySmoothing — bound()-based stairsmoothz glide + viewheightavg eye-height blend, error
         // compensation OFF so corrections SNAP), so the rendered eye matches stock Xonotic exactly and the only
@@ -17492,7 +17722,81 @@ public sealed partial class NetGame : Node3D
         string trimmed = line.Trim();
         if (!trimmed.Contains(' ') && _minigame is not null && trimmed.IndexOf('_') > 0)
             return;
-        _fullHud?.GetPanel<VortexArena.Game.Hud.ChatPanel>()?.AddLine(line);
+
+        int teamMask = _sharedCvars is not null
+            ? Mathf.RoundToInt(CvarOr(_sharedCvars, "con_chatsound_team_mask", VortexArena.Engine.Console.ChatFormatting.DefaultTeamMaskChar))
+            : VortexArena.Engine.Console.ChatFormatting.DefaultTeamMaskChar;
+        var parsed = VortexArena.Engine.Console.ChatFormatting.ParseMessage(line, teamMask);
+        if (string.IsNullOrWhiteSpace(parsed.Text))
+            return;
+
+        _fullHud?.GetPanel<VortexArena.Game.Hud.ChatPanel>()?.AddLine(parsed.Text);
+
+        if (parsed.PlaySound && VortexArena.Game.Hud.ChatPanel.ChatSoundEnabled && !_dedicatedSlim)
+            PlayChatSound(parsed.IsTeamChat);
+    }
+
+    private void PlayChatSound(bool teamChat)
+    {
+        string cvar = teamChat ? "con_chatsound_team_file" : "con_chatsound_file";
+        string fallback = teamChat ? "misc/talk2.wav" : "misc/talk.wav";
+        string sample = _sharedCvars?.GetString(cvar) ?? "";
+        if (string.IsNullOrWhiteSpace(sample)) sample = fallback;
+        // Strip optional leading "sound/" and extension for AssetLoader.LoadSound / DpNative.
+        string bare = sample.Trim();
+        if (bare.StartsWith("sound/", StringComparison.OrdinalIgnoreCase))
+            bare = bare["sound/".Length..];
+        if (bare.EndsWith(".wav", StringComparison.OrdinalIgnoreCase) || bare.EndsWith(".ogg", StringComparison.OrdinalIgnoreCase))
+            bare = bare[..^4];
+
+        if (VortexArena.Game.Audio.DpNative.Active
+            && _assets is not null
+            && VortexArena.Game.Audio.DpNative.Local(_assets.LoadSound, bare, 0, 0.7f, 1f) >= 0)
+            return;
+
+        AudioStream? stream = teamChat ? _chatSoundTeam : _chatSoundPublic;
+        string prevFile = teamChat ? _chatSoundTeamFile : _chatSoundPublicFile;
+        if (stream is null || !string.Equals(prevFile, bare, StringComparison.Ordinal))
+        {
+            stream = _assets?.LoadSound(bare);
+            if (teamChat) { _chatSoundTeam = stream; _chatSoundTeamFile = bare; }
+            else { _chatSoundPublic = stream; _chatSoundPublicFile = bare; }
+        }
+        if (stream is null)
+            return;
+
+        if (_chatSoundPlayer is null || !GodotObject.IsInstanceValid(_chatSoundPlayer))
+        {
+            _chatSoundPlayer = new AudioStreamPlayer { Name = "ChatSound", Bus = "SFX", VolumeDb = Mathf.LinearToDb(0.75f) };
+            AddChild(_chatSoundPlayer);
+        }
+        _chatSoundPlayer.Stream = stream;
+        _chatSoundPlayer.Play();
+    }
+
+    /// <summary>Anchor rectangle right below the active HUD ChatPanel for Shell's <see cref="ChatPrompt"/>.</summary>
+    public Rect2 GetChatPromptAnchor(Vector2 viewport) =>
+        _fullHud?.Chat is { } chat
+            ? chat.GetPromptAnchorRect(viewport)
+            : VortexArena.Game.Hud.ChatPanel.ComputeFallbackPromptRect(viewport);
+
+    /// <summary>Live player display names for <see cref="ChatPrompt"/> Tab completion.</summary>
+    public System.Collections.Generic.IReadOnlyList<string> GetChatPlayerNames()
+    {
+        var names = new System.Collections.Generic.List<string>();
+        if (_client?.LatestScoreboard?.Rows is { Count: > 0 } rows)
+        {
+            for (int i = 0; i < rows.Count; i++)
+                if (!string.IsNullOrWhiteSpace(rows[i].Name))
+                    names.Add(rows[i].Name);
+        }
+        else if (_serverWorld?.Clients.Players is { Count: > 0 } players)
+        {
+            for (int i = 0; i < players.Count; i++)
+                if (!string.IsNullOrWhiteSpace(players[i].NetName))
+                    names.Add(players[i].NetName);
+        }
+        return names;
     }
 
     // =====================================================================================

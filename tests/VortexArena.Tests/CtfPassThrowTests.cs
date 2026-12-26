@@ -275,4 +275,172 @@ public class CtfPassThrowTests
         ctf.Tick();
         Assert.Same(blue, ctf.CarriedBy(requester));
     }
+
+    [Fact]
+    public void CheckPassDirection_AcceptsAimedTeammateAndRejectsOffAxisOrBehind()
+    {
+        Facade();
+        Ctf ctf = TwoBase(out _, out _);
+        try
+        {
+            var passer = new Vector3(0, 0, 24);
+            var aimPlusX = new Vector3(0, 0, 0); // yaw 0 → +X
+
+            // Directly ahead at 200u: accepted.
+            Assert.True(ctf.CheckPassDirection(new Vector3(200, 0, 24), passer, aimPlusX, new Vector3(200, 0, 24)));
+            // Far off to the side at 200u (Y = 250 > spread limit): rejected.
+            Assert.False(ctf.CheckPassDirection(new Vector3(200, 250, 24), passer, aimPlusX, new Vector3(200, 250, 24)));
+            // Directly behind (-X): rejected.
+            Assert.False(ctf.CheckPassDirection(new Vector3(-150, 0, 24), passer, aimPlusX, new Vector3(-150, 0, 24)));
+        }
+        finally { ctf.Deactivate(); }
+    }
+
+    [Fact]
+    public void HandleUseKey_CarrierPassesToAimedTeammate_OrThrowsWhenNotAimed()
+    {
+        Facade();
+        Ctf ctf = TwoBase(out _, out FlagState blue);
+        try
+        {
+            var carrier = NewPlayer(Teams.Red, new Vector3(0, 0, 0));
+            carrier.NetName = "Carrier";
+            carrier.Angles = new Vector3(0, 0, 0); // facing +X
+            var mate = NewPlayer(Teams.Red, new Vector3(220, 0, 0));
+            mate.NetName = "Mate";
+            var roster = new[] { carrier, mate };
+
+            Assert.True(ctf.Pickup(carrier, blue));
+            // Aiming at mate → passes (FLAG_PASSING), does NOT throw.
+            Assert.True(ctf.HandleUseKey(carrier, roster));
+            Assert.Equal(FlagStatus.Passing, blue.Status);
+            Assert.Same(mate, blue.PassTarget);
+
+            // Reset: now carrier looks away (-X, yaw 180) → falls back to throwing the flag.
+            var blueDefender = NewPlayer(Teams.Blue, new Vector3(500, 0, 0));
+            ctf.ReturnFlag(blueDefender, blue);
+            carrier.GtThrowAntispam = 0f;
+            carrier.Angles = new Vector3(0, 180, 0);
+            Assert.True(ctf.Pickup(carrier, blue));
+            Assert.True(ctf.HandleUseKey(carrier, roster));
+            Assert.Equal(FlagStatus.Dropped, blue.Status);
+            Assert.Null(blue.PassTarget);
+        }
+        finally { ctf.Deactivate(); }
+    }
+
+    [Fact]
+    public void HandleUseKey_HumanPassRequestNotifiesWithoutStealing_BotAutoPasses()
+    {
+        Facade();
+        NotificationsList.RegisterAll();
+        NotificationSystem.Recorder.Clear();
+        Ctf ctf = TwoBase(out _, out FlagState blue);
+        try
+        {
+            var humanCarrier = NewPlayer(Teams.Red, new Vector3(180, 0, 0));
+            humanCarrier.NetName = "HumanFC";
+            humanCarrier.IsBot = false;
+            var requester = NewPlayer(Teams.Red, new Vector3(0, 0, 0));
+            requester.NetName = "Requester";
+            requester.Angles = new Vector3(0, 0, 0); // aiming at carrier (+X)
+            var roster = new[] { humanCarrier, requester };
+
+            Assert.True(ctf.Pickup(humanCarrier, blue));
+            NotificationSystem.Recorder.Clear();
+
+            // Requesting from a HUMAN carrier notifies both without forcing the drop.
+            Assert.True(ctf.HandleUseKey(requester, roster));
+            Assert.Equal(FlagStatus.Carried, blue.Status);
+            Assert.Same(humanCarrier, ctf.CarriedBy(humanCarrier) is not null ? humanCarrier : null);
+            Assert.Contains(NotificationSystem.Recorder.Log,
+                d => d.Notification.RegistryName == "CENTER_CTF_PASS_REQUESTED" && ReferenceEquals(d.Target, humanCarrier));
+            Assert.Contains(NotificationSystem.Recorder.Log,
+                d => d.Notification.RegistryName == "CENTER_CTF_PASS_REQUESTING" && ReferenceEquals(d.Target, requester));
+
+            // Requesting from a BOT carrier auto-passes immediately.
+            humanCarrier.IsBot = true;
+            requester.GtThrowAntispam = 0f;
+            NotificationSystem.Recorder.Clear();
+            Assert.True(ctf.HandleUseKey(requester, roster));
+            Assert.Equal(FlagStatus.Passing, blue.Status);
+            Assert.Same(requester, blue.PassTarget);
+            Assert.Contains(NotificationSystem.Recorder.Log,
+                d => d.Notification.RegistryName == "CENTER_CTF_PASS_REQUESTING" && ReferenceEquals(d.Target, requester));
+        }
+        finally { ctf.Deactivate(); }
+    }
+
+    [Fact]
+    public void Pass_ArcsOverMultipleTicksAndNotifiesSenderReceiverAndTeammate()
+    {
+        var es = Facade();
+        NotificationsList.RegisterAll();
+        NotificationSystem.Recorder.Clear();
+        Ctf ctf = TwoBase(out _, out FlagState blue);
+        try
+        {
+            var sender = NewPlayer(Teams.Red, new Vector3(0, 0, 0));
+            sender.NetName = "Sender";
+            var receiver = NewPlayer(Teams.Red, new Vector3(300, 0, 0));
+            receiver.NetName = "Receiver";
+            var bystander = NewPlayer(Teams.Red, new Vector3(50, 200, 0));
+            bystander.NetName = "Bystander";
+            var roster = new[] { sender, receiver, bystander };
+            ctf.RosterProvider = () => roster;
+
+            Assert.True(ctf.Pickup(sender, blue));
+            Assert.True(ctf.PassFlag(sender, receiver));
+            Assert.Equal(FlagStatus.Passing, blue.Status);
+
+            // Advance 1 tick (0.05s): flag moves along the arc and is STILL in flight (not teleported).
+            float t = 0.05f;
+            SetTime(es, t);
+            ctf.Tick(roster);
+            Assert.Equal(FlagStatus.Passing, blue.Status);
+            Assert.True(blue.Entity!.Origin.X > 10f);
+            Assert.True(blue.Entity!.Origin.Z > 0f); // upward arc
+
+            // Keep stepping until the flag arrives at receiver.
+            NotificationSystem.Recorder.Clear();
+            for (int step = 0; step < 30 && blue.Status == FlagStatus.Passing; step++)
+            {
+                t += 0.05f;
+                SetTime(es, t);
+                ctf.Tick(roster);
+            }
+
+            Assert.Equal(FlagStatus.Carried, blue.Status);
+            Assert.Same(blue, ctf.CarriedBy(receiver));
+            Assert.Contains(NotificationSystem.Recorder.Log,
+                d => d.Notification.RegistryName == "CENTER_CTF_PASS_SENT_BLUE" && ReferenceEquals(d.Target, sender));
+            Assert.Contains(NotificationSystem.Recorder.Log,
+                d => d.Notification.RegistryName == "CENTER_CTF_PASS_RECEIVED_BLUE" && ReferenceEquals(d.Target, receiver));
+            Assert.Contains(NotificationSystem.Recorder.Log,
+                d => d.Notification.RegistryName == "CENTER_CTF_PASS_OTHER_BLUE" && ReferenceEquals(d.Target, bystander));
+        }
+        finally { ctf.Deactivate(); }
+    }
+
+    [Fact]
+    public void PlayerUseKeyHook_ReachesCtfViaMutatorHooks()
+    {
+        Facade();
+        Ctf ctf = TwoBase(out _, out FlagState blue);
+        try
+        {
+            var carrier = NewPlayer(Teams.Red, new Vector3(0, 0, 0));
+            carrier.Angles = new Vector3(0, 0, 0);
+            var mate = NewPlayer(Teams.Red, new Vector3(160, 0, 0));
+            var roster = new[] { carrier, mate };
+            ctf.RosterProvider = () => roster;
+
+            Assert.True(ctf.Pickup(carrier, blue));
+            MutatorHooks.FirePlayerUseKey(carrier);
+
+            Assert.Equal(FlagStatus.Passing, blue.Status);
+            Assert.Same(mate, blue.PassTarget);
+        }
+        finally { ctf.Deactivate(); }
+    }
 }

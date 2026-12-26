@@ -17,10 +17,9 @@
     "    checked when it is fetched and again before an export (--preset-config), which is what catches an",
     "    emptied or re-pointed custom_template/release.",
     "  'binary_markers' pins the RESULT — byte sequences that must (or must not) appear in the exported",
-    "    game binary, which is the only check that speaks to what actually shipped. It can only",
-    "    discriminate patched-vs-stock where a patch exists to discriminate on, i.e. Windows; see the",
-    "    binary_markers comment below, which is deliberately explicit about what the other presets do NOT",
-    "    prove.",
+    "    game binary, which is the only check that speaks to what actually shipped. Every pinned platform",
+    "    checks the cross-platform lost-device report string from release-lost-device-report.patch, and",
+    "    the Windows presets also check GetRawInputBuffer from the mouse-input backport.",
     "Verify with tools/verify-engine-template.py; see tools/engine-patches/README.md for the rebuild recipe."
   ],
   "engine": {
@@ -182,15 +181,18 @@
     },
     {
       "file": "godot-4.6.3-rd-buffer-sync-and-depth-copy.patch",
-      "sha256": "35b7252a16069af50c8362b798522307143e79867383eca1fbcdb6155caf379b",
-      "bytes": 4832,
-      "upstream": "the depth copy and the SSIL formats: already fixed on master the same way (copy_depth_to_rect, rgba16f). The buffer ordering: none yet - found here 2026-12-24, still in master, not reported upstream",
-      "drop_at_engine": "depth copy: any engine whose _render_buffers_copy_depth_texture calls copy_depth_to_rect. SSIL: any engine whose ssil*.glsl declare no plain rgba16 image. Buffer ordering: when RenderingDeviceGraph::_add_command_to_graph orders a buffer write after a write from an earlier frame",
+      "sha256": "f44e52ea36a71e71e00efef89b8a693ac2aa27e6b444dd24edf501651c3dbed3",
+      "bytes": 11658,
+      "upstream": "the depth copy and the SSIL formats: already fixed on master the same way (copy_depth_to_rect, rgba16f). The TAA motion-vector copy format and the buffer ordering: none yet - found here 2026-12-24, still in master, not reported upstream",
+      "drop_at_engine": "depth copy: any engine whose _render_buffers_copy_depth_texture calls copy_depth_to_rect. SSIL: any engine whose ssil*.glsl declare no plain rgba16 image. TAA motion copy: when TAA::process copies velocity_buffer into prev_velocity using an rg16f shader. Buffer ordering: when RenderingDeviceGraph::_add_command_to_graph orders a buffer write after a write from an earlier frame",
       "$comment": [
-        "Three mistakes the Vulkan validation layer reports in a match. All are undefined behaviour, so what",
+        "Four mistakes the Vulkan validation layer reports in a match. All are undefined behaviour, so what",
         "happens is up to the graphics driver.",
         "renderer_scene_render_rd.cpp: the depth back buffer was filled by copy_to_rect, whose shader declares",
         "an rgba16f image, while the target is r32f. copy_depth_to_rect is the variant written for it.",
+        "copy.glsl, copy_effects.h/.cpp, taa.cpp: with TAA enabled, TAA::process copied velocity_buffer into",
+        "prev_velocity (R16G16_SFLOAT) via copy_to_rect (rgba16f). Now uses a dedicated copy_rg16f_to_rect",
+        "variant declaring dest_buffer as rg16f.",
         "ssil.glsl, ssil_blur.glsl, ssil_interleave.glsl: four images declared rgba16 (normalized integer) are",
         "bound to RGBA16F (floating point) textures. Now rgba16f, the same four lines as master.",
         "rendering_device_graph.cpp: a buffer written in two consecutive frames with no read between them got",
@@ -199,7 +201,7 @@
         "CROSS-PLATFORM (servers/). NO binary marker: it adds no symbol or string. Verify it with the Vulkan",
         "validation layer; see README.md.",
         "",
-        "Ships in vortex6."
+        "Depth, SSIL and buffer ordering shipped in vortex6; TAA rg16f copy ships in vortex7."
       ]
     },
     {
@@ -214,6 +216,8 @@
         "loses the graphics device prints which render passes the card was running. Without it a player's log ends at 'Vulkan device was lost'.",
         "",
         "CROSS-PLATFORM (servers/, drivers/vulkan/). It does nothing under Metal or Direct3D 12.",
+        "Binary marker: 'Printing last known breadcrumbs in reverse order' (0x in stock release templates,",
+        "1x in Windows/Linux templates, 2x in macOS universal), checked on every pinned preset.",
         "",
         "Ships in vortex6."
       ]
@@ -284,38 +288,25 @@
   },
   "binary_markers": {
     "$comment": [
-      "REQUIRED markers exist for the Windows presets ONLY. The mouse-input backport is the one patch that",
-      "adds a string to the binary. Since vortex2 the Linux and macOS templates carry patches too (texture",
-      "encoders, font fixes, render-thread shutdown), but those add no symbol or string that a stock binary",
-      "lacks, so there is no marker to look for. Inventing one would repeat the RAWINPUTHEADER mistake",
-      "below: a required marker that is absent from a perfectly good binary.",
+      "REQUIRED markers exist for EVERY pinned platform since vortex6.",
+      "  'Printing last known breadcrumbs in reverse order'  stock 0  patched 1 (macOS universal: 2)",
+      "    Comes from godot-4.6.3-release-lost-device-report.patch (drivers/vulkan/rendering_device_driver_vulkan.cpp),",
+      "    which compiles breadcrumb reporting into template_release on all platforms (stock gates it on",
+      "    DEBUG_ENABLED || DEV_ENABLED). Measured against all four vortex6 templates and all stock 4.6.3",
+      "    release templates.",
+      "  'GetRawInputBuffer'  stock 0  patched 1  (Windows only)",
+      "    Comes from godot-4.6.3-pr109639-mouse-input-backport.patch (platform/windows/). Chosen by",
+      "    measuring all three candidates against real templates because two did not discriminate:",
+      "      GetRawInputData    stock 2  patched 1   (present in both; passes on stock)",
+      "      RAWINPUTHEADER     stock 0  patched 0   (compile-time struct name; fails on patched)",
       "",
-      "So the non-Windows presets carry the FORBIDDEN canary and nothing else. That canary is genuinely",
-      "platform-independent - it asserts no dev material leaked into the pck - and it was previously",
-      "checked on Windows alone even though exclude_filter can regress on any preset.",
-      "",
-      "What guards the pinned non-Windows presets against G10 instead is verify-engine-template.py",
-      "--preset-config: custom_template/release is non-empty, names the file this lockfile pins, that",
-      "file's sha256 matches, and its FORM is one the platform's exporter can actually open. Combined",
-      "with Godot's HARD ABORT on a",
-      "populated-but-missing template path, that leaves only 'Godot ignored a valid path' uncovered,",
-      "versus the empty-field case which is the one that fails silently. It is a check on the INPUT, not",
-      "on what shipped. Do not let the absence of a required marker below read as 'verified' -",
-      "verify-engine-template.py prints the gap out loud.",
-      "",
-      "Chosen by MEASURING all three candidates against both real templates rather than by reading the",
-      "patch, because two of the three do not discriminate:",
-      "  GetRawInputBuffer  stock 0  patched 1   <- the only usable marker",
-      "  GetRawInputData    stock 2  patched 1   <- present in BOTH; the backport REPLACES per-message",
-      "                                            calls with the buffered path, so the count falls.",
-      "                                            A presence check here passes on a stock build.",
-      "  RAWINPUTHEADER     stock 0  patched 0   <- a struct type name; compile-time only, never in the",
-      "                                            binary. A presence check here fails on a GOOD build.",
-      "Both wrong choices are silent in the direction that matters, which is why this list is short."
+      "Every preset also carries the FORBIDDEN contamination canary ('engine.lock.json') to catch dev",
+      "material leaking into the game pck — which would otherwise make any required-marker check a tautology."
     ],
     "windows-client": {
       "required": [
-        "GetRawInputBuffer"
+        "GetRawInputBuffer",
+        "Printing last known breadcrumbs in reverse order"
       ],
       "forbidden": [
         "engine.lock.json"
@@ -333,61 +324,60 @@
     },
     "windows-dedicated": {
       "required": [
-        "GetRawInputBuffer"
+        "GetRawInputBuffer",
+        "Printing last known breadcrumbs in reverse order"
       ],
       "forbidden": [
         "engine.lock.json"
       ],
       "$comment": [
-        "Same marker as windows-client, because it is the same pinned Windows template: a dedicated_server",
+        "Same markers as windows-client, because it is the same pinned Windows template: a dedicated_server",
         "export changes which resources are packed and which subsystem the binary asks for, not which engine",
-        "it was built from. VERIFIED rather than assumed - the exported dedicated binary was checked against",
-        "binary_markers['windows-client'] and reported 'GetRawInputBuffer present (1x)'.",
-        "",
-        "Added because the preset shipped without it, and the gap was the silent kind: verify-engine-template",
-        "printed 'NOT CONTENT-VERIFIED ... nothing here was asserted about the shipped binary' on every export",
-        "and still exited 0. Windows is the ONLY platform where this check can say anything at all (the patch",
-        "set touches platform/windows/ only), so leaving the second Windows preset canary-only gave up the one",
-        "assertion that speaks to what actually ships."
+        "it was built from."
       ]
     },
     "linux-client": {
-      "required": [],
+      "required": [
+        "Printing last known breadcrumbs in reverse order"
+      ],
       "forbidden": [
         "engine.lock.json"
       ],
       "$comment": [
-        "No required marker: the patches this template carries add no symbol or string a stock one lacks.",
-        "This entry exists so the contamination canary runs here too, and so a reader finds a stated reason",
-        "rather than a gap."
+        "Lost-device breadcrumb marker from release-lost-device-report.patch (present 1x in vortex6+, 0x in stock)",
+        "plus the contamination canary."
       ]
     },
     "linux-dedicated": {
-      "required": [],
+      "required": [
+        "Printing last known breadcrumbs in reverse order"
+      ],
       "forbidden": [
         "engine.lock.json"
       ],
       "$comment": [
-        "Same as linux-client - same template file, and the mouse backport is doubly irrelevant to a",
-        "headless server. Pinned anyway so 'which engine is this server running' has an answer; see the",
-        "linux-dedicated note in export_presets.cfg for why an unpinned preset was judged the worse option."
+        "Same as linux-client - same template file."
       ]
     },
     "linux-dedicated-arm64": {
-      "required": [],
+      "required": [
+        "Printing last known breadcrumbs in reverse order"
+      ],
       "forbidden": [
         "engine.lock.json"
       ],
-      "$comment": "Same as linux-dedicated, for the ARM64 template."
+      "$comment": "Same as linux-dedicated, for the ARM64 template (present 1x in vortex6+, 0x in stock)."
     },
     "macos-client": {
-      "required": [],
+      "required": [
+        "Printing last known breadcrumbs in reverse order"
+      ],
       "forbidden": [
         "engine.lock.json"
       ],
       "$comment": [
-        "No required marker, for the same reason as linux-client. The canary is still worth running: it is",
-        "about dev material in the pck, which is a property of exclude_filter, not of the template.",
+        "Lost-device breadcrumb marker from release-lost-device-report.patch (present 2x in the universal",
+        "Mach-O binary — once per arm64/x86_64 slice — and 0x in stock), plus the contamination canary.",
         "Note the binary lives INSIDE the bundle at VortexArena.app/Contents/MacOS/ -",
         "verify-engine-template.py resolves a .app path to it rather than reading the directory, because a",
         "check pointed at a path that cannot exist would fail for the wrong reason and teach everyone to",
@@ -418,14 +408,14 @@
       "'presets' is what verify-engine-template.py reads to tell a preset it knows from a preset name",
       "someone typo'd. Keep it in step with export_presets.cfg; --audit-presets fails if they drift."
     ],
-    "tag": "engine-4.6.3-stable-vortex6",
-    "release_url": "https://github.com/VortexFPS/VortexEngine/releases/tag/engine-4.6.3-stable-vortex6",
+    "tag": "engine-4.6.3-stable-vortex7",
+    "release_url": "https://github.com/VortexFPS/VortexEngine/releases/tag/engine-4.6.3-stable-vortex7",
     "platforms": {
       "windows": {
         "filename": "godot.windows.template_release.x86_64.mono.exe",
-        "url": "https://github.com/VortexFPS/VortexEngine/releases/download/engine-4.6.3-stable-vortex6/godot.windows.template_release.x86_64.mono.exe",
-        "sha256": "52c0b4ddfb94f9fa0e1502bbedaa31735a836b5774082275f79b97a610c30b17",
-        "bytes": 65803264,
+        "url": "https://github.com/VortexFPS/VortexEngine/releases/download/engine-4.6.3-stable-vortex7/godot.windows.template_release.x86_64.mono.exe",
+        "sha256": "0c2eb8cde1053ee769f9e218fd2c18440e19bebfb083ce5a97893f8ee83c44e2",
+        "bytes": 65805824,
         "template_form": "pe",
         "presets": [
           "windows-client",
@@ -433,6 +423,9 @@
         ],
         "patched": true,
         "$comment": [
+          "vortex7 (built 2026-12-25, VortexEngine Actions run 51890083227 at ae23d3577e): vortex6 plus the",
+          "TAA rg16f motion-vector copy routine (CopyEffects::copy_rg16f_to_rect) in rd-buffer-sync-and-depth-copy.patch,",
+          "clearing the remaining 143 R16G16_SFLOAT storage-image format warnings under Vulkan validation.",
           "vortex6 (built 2026-12-25, VortexEngine Actions run 51735644774 at de3c23a211): vortex5 plus the",
           "rd-buffer-sync-and-depth-copy and release-lost-device-report patches. Measured against vortex5 on the",
           "RTX 3080 dev box (stormkeep, 6 bots, capped at 144 fps, two runs each): same frame and GPU time.",
@@ -448,8 +441,8 @@
       },
       "linux": {
         "filename": "godot.linuxbsd.template_release.x86_64.mono",
-        "url": "https://github.com/VortexFPS/VortexEngine/releases/download/engine-4.6.3-stable-vortex6/godot.linuxbsd.template_release.x86_64.mono",
-        "sha256": "46971e3dadf0855eb93c760de56e01da968005ba7b6774bb3848d627ffa0e7a5",
+        "url": "https://github.com/VortexFPS/VortexEngine/releases/download/engine-4.6.3-stable-vortex7/godot.linuxbsd.template_release.x86_64.mono",
+        "sha256": "f4f1ddb488e75b76c8ce0735d2fe71b2378935eb8a16db7028b6e9ecc4bffa78",
         "bytes": 87505672,
         "template_form": "elf",
         "presets": [
@@ -457,31 +450,31 @@
           "linux-dedicated"
         ],
         "patched": true,
-        "$comment": "vortex6 (built 2026-12-25 on Ubuntu 24.04, VortexEngine Actions run 51735644774)."
+        "$comment": "vortex7 (built 2026-12-25 on Ubuntu 24.04, VortexEngine Actions run 51890083227)."
       },
       "linux-arm64": {
         "filename": "godot.linuxbsd.template_release.arm64.mono",
-        "url": "https://github.com/VortexFPS/VortexEngine/releases/download/engine-4.6.3-stable-vortex6/godot.linuxbsd.template_release.arm64.mono",
-        "sha256": "b86f59df68da496f9c4fc020862d7cd9542f0994249eb67c9d0c5aef76932881",
+        "url": "https://github.com/VortexFPS/VortexEngine/releases/download/engine-4.6.3-stable-vortex7/godot.linuxbsd.template_release.arm64.mono",
+        "sha256": "7854955f63ff5fb320c6a5d9f4df9df95b7ea699aa2b337239d51d96994dbb80",
         "bytes": 82535568,
         "template_form": "elf",
         "presets": [
           "linux-dedicated-arm64"
         ],
         "patched": true,
-        "$comment": "vortex6 (built 2026-12-25 on Ubuntu 24.04 for ARM64, VortexEngine Actions run 51735644774)."
+        "$comment": "vortex7 (built 2026-12-25 on Ubuntu 24.04 for ARM64, VortexEngine Actions run 51890083227)."
       },
       "macos": {
         "filename": "godot.macos.template_release.universal.mono.zip",
-        "url": "https://github.com/VortexFPS/VortexEngine/releases/download/engine-4.6.3-stable-vortex6/godot.macos.template_release.universal.mono.zip",
-        "sha256": "e85e83fb06511e61d5010e332f4875ce9b2875676cad3f9e614e35eb99eabbee",
-        "bytes": 50037620,
+        "url": "https://github.com/VortexFPS/VortexEngine/releases/download/engine-4.6.3-stable-vortex7/godot.macos.template_release.universal.mono.zip",
+        "sha256": "e3c7be7ed648835e20c910c7006a04a7b80a295b6fbfba50e382ff6e366fee40",
+        "bytes": 50040078,
         "template_form": "macos_app_zip",
         "presets": [
           "macos-client"
         ],
         "patched": true,
-        "$comment": "vortex6 (built 2026-12-25, VortexEngine Actions run 51735644774): arm64 + x86_64 in one binary, wrapped by tools/make-macos-template-zip.py. Release exports only; it holds no debug binary."
+        "$comment": "vortex7 (built 2026-12-25, VortexEngine Actions run 51890083227): arm64 + x86_64 in one binary, wrapped by tools/make-macos-template-zip.py. Release exports only; it holds no debug binary."
       }
     }
   }

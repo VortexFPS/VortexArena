@@ -332,6 +332,7 @@ public static class Cvars
         new("g_respawn_ghosts_time", "4.5"),
         new("g_respawn_ghosts_fadetime", "1.5"),
         new("g_respawn_ghosts_alpha", "1"),
+        new("g_ragdolls", "8", "how many dead players the server moves as ragdolls at once, so that everybody sees them lie in the same place; more than that, or 0, leaves ragdolls to each client"),
 
         // ---- playermodel lean (the never-merged Base branch mirceakitsune/lean_players, 2011; recovered
         //      from tip c3fe0de24 — see PlayerLean.cs for the port + fixes). Defaults are the original
@@ -397,11 +398,8 @@ public static class Cvars
         new("bot_ai_custom_weapon_priority_distances", "300 850"),
 
         // ---- neural bots (planning/neural-bots-2026-08-07.md) ----
-        // Off by default and staying off until the policy beats the classic steer on HELD-OUT maps. A
-        // learned locomotor that only wins where it trained is a lookup table, and the default is the one
-        // place that distinction has to be enforced rather than argued about.
-        new("bot_neural", "0", "drive bot movement with the learned locomotion policy instead of the waypoint steer"),
-        new("bot_neural_weights", "data/neural/policy.vxpw", "path to the policy weight file"),
+        new("bot_neural", "1", "bot brain: 1 = neural movement, 0 = classic waypoint steering (switches live)"),
+        new("bot_neural_weights", "auto", "auto or best selects the highest ranked compatible policy, or pin a .vxpw path"),
         // The bake is seconds of work (see NavFieldBaker) and runs off the sim thread. Setting this to 0
         // disables the fallback bake entirely, so a server with no cached field simply keeps the classic
         // steer rather than spending cores on a map it may be about to rotate away from.
@@ -411,7 +409,16 @@ public static class Cvars
         // different policy: measured 41.6% arrivals at ~34 Hz against 9.6% at 18 Hz on the same network.
         // This MUST match the rate the policy was trained at (the trainer's ticks-per-step), so changing it
         // without retraining changes what the network is.
-        new("bot_neural_hz", "18", "decision rate for the learned locomotor; must match the training rate"),
+        new("bot_neural_hz", "16", "decision rate for the learned locomotor; must match the training rate (16 Hz = 4 ticks at 64 Hz)"),
+        new("bot_neural_ticks_per_think", "0", "exact sim ticks per neural think; 0 = derive integer ticks from bot_neural_hz and tick rate"),
+        new("bot_neural_map_cache", "32", "maximum prepared real maps kept resident per neural training host"),
+        new("bot_neural_world_reuse", "4", "consecutive real-map episodes reused in-place via ResetMap before rebuilding the world (1 = always rebuild)"),
+        new("bot_neural_auto_reset", "1", "immediately respawn arrived/dead training agents onto fresh routes within a world episode (always off in --policy eval)"),
+        new("bot_neural_expert_aim_ownership", "1", "1 = expert BotAim owns camera angles and combat weapon during active combat tracking; 0 = legacy neural mouse ownership"),
+        new("bot_neural_settle_guard", "1", "1 = programmatic settle guard holds neutral posture once a Stop/Hold destination has settled; 0 = raw policy unguarded"),
+        new("bot_neural_isolate_generated", "1", "1 = give generated courses physically separated lanes per agent when Agents > 1; 0 = legacy shared spawn"),
+        new("bot_neural_ctf_defender", "0", "1 = spawn a scripted opposing defender outside the learner batch in Stage 10 RealCtf"),
+        new("bot_neural_ctf_live_role", "0", "1 = use live HavocBot CTF role strategy instead of the controlled capture objective planner in Stage 10 RealCtf"),
         new("bot_directed_weapon_movement", "0",
             "allow a HERE-directed bot's movement policy to spend weapons; combat logic always remains disabled"),
         // The shipped xonotic-server.cfg values, NOT empty strings. These are the fallbacks used when the cfg

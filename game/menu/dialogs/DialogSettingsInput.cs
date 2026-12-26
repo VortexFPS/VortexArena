@@ -27,7 +27,9 @@ public partial class DialogSettingsInput : QcTab
         var kb = new QcKeyBinder();
 
         TR();
-            TD(1, 3, Qc.Header("Key Bindings"));
+            TD(1, 1.5f, Qc.Header("Key Bindings"));
+            TD(1, 0.75f, Qc.Button("Vortex", () => { MenuState.ApplyKeybindPreset(VortexArena.Common.Input.KeybindPresets.DefaultId); kb.QueueRedraw(); }));
+            TD(1, 0.75f, Qc.Button("Classic", () => { MenuState.ApplyKeybindPreset(VortexArena.Common.Input.KeybindPresets.ClassicId); kb.QueueRedraw(); }));
         TR();
             TD(Rows - 3, 3, kb);
         GotoRC(Rows - 2, 0);

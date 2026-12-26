@@ -396,6 +396,8 @@ public sealed class DamageSystem : IDamageSystem
             PlayerLean.AccumulateDamage(targ, info.HitLocation, force,
                 Api.Cvars.GetFloat("g_leanplayer_damage"), Api.Cvars.GetFloat("g_leanplayer_damage_max"));
 
+        if (IsPlayer(targ) || targ.IsCorpse) targ.RagdollHit = info.HitLocation;
+
         // ----- apply knockback (QC damage.qc "apply push" ~671) -----
         ApplyKnockback(targ, attacker, info.HitLocation, force);
 

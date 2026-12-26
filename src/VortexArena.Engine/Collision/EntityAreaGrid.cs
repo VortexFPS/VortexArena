@@ -104,6 +104,34 @@ public sealed class EntityAreaGrid
     }
 
     /// <summary>
+    /// Fast path for read-only callers (such as <see cref="TraceService"/>): when the query box falls inside a
+    /// single grid cell and there are no oversized entities, returns <c>true</c> and exposes the cell's list
+    /// directly (or null when empty) without copying into a scratch list or touching deduplication tags.
+    /// </summary>
+    internal bool TryGetSingleCell(Vector3 mins, Vector3 maxs, out List<Entity>? cell)
+    {
+        if (_oversized.Count != 0)
+        {
+            cell = null;
+            return false;
+        }
+        int x0 = Coord(mins.X), x1 = Coord(maxs.X);
+        if (x0 != x1)
+        {
+            cell = null;
+            return false;
+        }
+        int y0 = Coord(mins.Y), y1 = Coord(maxs.Y);
+        if (y0 != y1)
+        {
+            cell = null;
+            return false;
+        }
+        _cells.TryGetValue(Key(x0, y0), out cell);
+        return true;
+    }
+
+    /// <summary>
     /// Gather every entity whose footprint overlaps [<paramref name="mins"/>,<paramref name="maxs"/>] (XY) into
     /// <paramref name="results"/> (cleared first), de-duplicated — DP <c>World_EntitiesInBox</c>. A conservative
     /// superset; the caller applies the precise box/distance test. <paramref name="results"/> must not alias a
@@ -112,14 +140,30 @@ public sealed class EntityAreaGrid
     public void EntitiesInBox(Vector3 mins, Vector3 maxs, List<Entity> results)
     {
         results.Clear();
+        int x0 = Coord(mins.X), y0 = Coord(mins.Y);
+        int x1 = Coord(maxs.X), y1 = Coord(maxs.Y);
+
+        // Single-cell fast path when no oversized entities exist: each entity appears at most once in a cell,
+        // so deduplication tags and _queryId increments can be skipped completely.
+        if (_oversized.Count == 0 && x0 == x1 && y0 == y1)
+        {
+            if (_cells.TryGetValue(Key(x0, y0), out List<Entity>? single))
+            {
+                for (int i = 0; i < single.Count; i++)
+                {
+                    Entity e = single[i];
+                    if (!e.IsFreed) results.Add(e);
+                }
+            }
+            return;
+        }
+
         int qid = NextQueryId();
 
         // areagrid_outside: oversized entities are candidates for every query.
         for (int i = 0; i < _oversized.Count; i++)
             TryAdd(_oversized[i], qid, results);
 
-        int x0 = Coord(mins.X), y0 = Coord(mins.Y);
-        int x1 = Coord(maxs.X), y1 = Coord(maxs.Y);
         for (int cx = x0; cx <= x1; cx++)
             for (int cy = y0; cy <= y1; cy++)
             {

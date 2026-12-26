@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Numerics;
+using System.Runtime.InteropServices;
 using VortexArena.Common.Framework;
 using VortexArena.Common.Gameplay;
 
@@ -104,9 +105,24 @@ public sealed class MapFeatures
     /// <summary>Beyond this range a feature is not worth an observation slot.</summary>
     public const float RelevanceRadius = 1400f;
 
+    private const float BucketCellSize = 512f;
+    private const float InvBucketCellSize = 1f / BucketCellSize;
+    private const int BucketThreshold = 16;
+    private const int MaxCellsPerFeature = 16;
+
     private readonly List<MapFeature> _features = new();
+    private readonly List<int> _moverIndices = new();
+    private readonly List<int> _oversizedStatic = new();
+    private readonly Dictionary<long, List<int>> _staticBuckets = new();
+    private bool _useSpatialBuckets;
+    private int[] _visitTag = Array.Empty<int>();
+    private int _visitEpoch;
+
     private readonly int[] _nearestScratch = new int[ObservedCount];
     private readonly float[] _nearestDist = new float[ObservedCount];
+
+    private static long BucketKey(int cx, int cy) => ((long)cx << 32) | (uint)cy;
+    private static int BucketCoord(float v) => (int)MathF.Floor(v * InvBucketCellSize);
 
     public IReadOnlyList<MapFeature> All => _features;
     public int Count => _features.Count;
@@ -156,35 +172,84 @@ public sealed class MapFeatures
             _features.Add(f);
         }
 
-        if (warpzones is null) return;
-        foreach (Warpzone wz in warpzones)
+        if (warpzones is not null)
         {
-            if (!wz.Linked || wz.Trigger is not { IsFreed: false } trigger) continue;
-            Vector3 mins = trigger.AbsMin, maxs = trigger.AbsMax;
-            if (mins == maxs)
+            foreach (Warpzone wz in warpzones)
             {
-                mins = trigger.Origin + trigger.Mins;
-                maxs = trigger.Origin + trigger.Maxs;
-            }
-            if (mins == maxs)
-            {
-                mins = wz.Transform.InOrigin - new Vector3(24f, 64f, 64f);
-                maxs = wz.Transform.InOrigin + new Vector3(24f, 64f, 64f);
-            }
+                if (!wz.Linked || wz.Trigger is not { IsFreed: false } trigger) continue;
+                Vector3 mins = trigger.AbsMin, maxs = trigger.AbsMax;
+                if (mins == maxs)
+                {
+                    mins = trigger.Origin + trigger.Mins;
+                    maxs = trigger.Origin + trigger.Maxs;
+                }
+                if (mins == maxs)
+                {
+                    mins = wz.Transform.InOrigin - new Vector3(24f, 64f, 64f);
+                    maxs = wz.Transform.InOrigin + new Vector3(24f, 64f, 64f);
+                }
 
-            _features.Add(new MapFeature
+                _features.Add(new MapFeature
+                {
+                    Kind = MapFeatureKind.Warpzone,
+                    Mins = mins,
+                    Maxs = maxs,
+                    Centre = wz.Transform.InOrigin,
+                    // The plane itself often lies inside the wall that owns the portal. One nav cell along the
+                    // exit normal lands in the room the player actually emerges into and therefore on a usable span.
+                    Exit = wz.Transform.OutOrigin + wz.Transform.OutForward * NavField.CellSize,
+                    TransitTime = 0f,
+                    State = 1f,
+                    Source = trigger,
+                });
+            }
+        }
+
+        RebuildSpatialIndex();
+    }
+
+    private void RebuildSpatialIndex()
+    {
+        _moverIndices.Clear();
+        _oversizedStatic.Clear();
+        _staticBuckets.Clear();
+
+        ReadOnlySpan<MapFeature> span = CollectionsMarshal.AsSpan(_features);
+        for (int i = 0; i < span.Length; i++)
+        {
+            if (span[i].Kind == MapFeatureKind.Mover)
+                _moverIndices.Add(i);
+        }
+
+        _useSpatialBuckets = span.Length > BucketThreshold;
+        if (!_useSpatialBuckets)
+            return;
+
+        if (_visitTag.Length < span.Length)
+            _visitTag = new int[span.Length];
+        _visitEpoch = 0;
+
+        for (int i = 0; i < span.Length; i++)
+        {
+            ref readonly MapFeature f = ref span[i];
+            if (f.Kind == MapFeatureKind.Mover) continue;
+            int x0 = BucketCoord(f.Mins.X), y0 = BucketCoord(f.Mins.Y);
+            int x1 = BucketCoord(f.Maxs.X), y1 = BucketCoord(f.Maxs.Y);
+            if ((long)(x1 - x0 + 1) * (y1 - y0 + 1) > MaxCellsPerFeature)
             {
-                Kind = MapFeatureKind.Warpzone,
-                Mins = mins,
-                Maxs = maxs,
-                Centre = wz.Transform.InOrigin,
-                // The plane itself often lies inside the wall that owns the portal. One nav cell along the
-                // exit normal lands in the room the player actually emerges into and therefore on a usable span.
-                Exit = wz.Transform.OutOrigin + wz.Transform.OutForward * NavField.CellSize,
-                TransitTime = 0f,
-                State = 1f,
-                Source = trigger,
-            });
+                _oversizedStatic.Add(i);
+                continue;
+            }
+            for (int cx = x0; cx <= x1; cx++)
+            {
+                for (int cy = y0; cy <= y1; cy++)
+                {
+                    long k = BucketKey(cx, cy);
+                    if (!_staticBuckets.TryGetValue(k, out List<int>? list))
+                        _staticBuckets[k] = list = new List<int>(4);
+                    list.Add(i);
+                }
+            }
         }
     }
 
@@ -253,13 +318,16 @@ public sealed class MapFeatures
     /// </summary>
     public void RefreshState()
     {
-        for (int i = 0; i < _features.Count; i++)
+        if (_moverIndices.Count == 0) return;
+        Span<MapFeature> span = CollectionsMarshal.AsSpan(_features);
+        for (int mi = 0; mi < _moverIndices.Count; mi++)
         {
-            MapFeature f = _features[i];
-            if (f.Kind != MapFeatureKind.Mover || f.Source is not { IsFreed: false } src) continue;
+            int i = _moverIndices[mi];
+            ref MapFeature f = ref span[i];
+            if (f.Source is not { IsFreed: false } src) continue;
             Vector3 p1 = src.Pos1, p2 = src.Pos2;
-            float span = (p2 - p1).Length();
-            f.State = span > 1f ? Math.Clamp((src.Origin - p1).Length() / span, 0f, 1f) : 0f;
+            float spanLen = (p2 - p1).Length();
+            f.State = spanLen > 1f ? Math.Clamp((src.Origin - p1).Length() / spanLen, 0f, 1f) : 0f;
             // The volume moves with the platform, so the AABB has to follow or the distance query points at
             // where the lift used to be.
             Vector3 mins = src.AbsMin, maxs = src.AbsMax;
@@ -267,7 +335,6 @@ public sealed class MapFeatures
             {
                 f.Mins = mins; f.Maxs = maxs; f.Centre = (mins + maxs) * 0.5f;
             }
-            _features[i] = f;
         }
     }
 
@@ -280,55 +347,126 @@ public sealed class MapFeatures
     {
         if (dest.Length < ObservationFloats)
             throw new ArgumentException($"need {ObservationFloats} floats", nameof(dest));
-        dest[..ObservationFloats].Clear();
 
-        for (int i = 0; i < ObservedCount; i++) { _nearestScratch[i] = -1; _nearestDist[i] = float.MaxValue; }
-
-        float maxSq = RelevanceRadius * RelevanceRadius;
-        for (int i = 0; i < _features.Count; i++)
-        {
-            float d = _features[i].DistanceSquared(origin);
-            if (d > maxSq) continue;
-            // Insertion into a K=4 sorted list. A heap would be asymptotically better and slower at this size.
-            for (int k = 0; k < ObservedCount; k++)
-            {
-                if (d >= _nearestDist[k]) continue;
-                for (int j = ObservedCount - 1; j > k; j--)
-                {
-                    _nearestDist[j] = _nearestDist[j - 1];
-                    _nearestScratch[j] = _nearestScratch[j - 1];
-                }
-                _nearestDist[k] = d;
-                _nearestScratch[k] = i;
-                break;
-            }
-        }
-
-        // Frame basis: forward flattened, plus its left perpendicular. Same frame the NavField ring uses, so
-        // "ahead" means one thing across the whole observation.
         float fx = forward.X, fy = forward.Y;
         float flen = MathF.Sqrt(fx * fx + fy * fy);
         if (flen < 1e-4f) { fx = 1f; fy = 0f; } else { fx /= flen; fy /= flen; }
 
+        WriteObservationNormalized(origin, fx, fy, dest, alreadyCleared: false);
+    }
+
+    internal void WriteObservationNormalized(Vector3 origin, float fx, float fy, Span<float> dest, bool alreadyCleared)
+    {
+        if (!alreadyCleared)
+            dest[..ObservationFloats].Clear();
+
+        ReadOnlySpan<MapFeature> features = CollectionsMarshal.AsSpan(_features);
+        if (features.Length == 0)
+            return;
+
+        int[] nearestIdx = _nearestScratch;
+        float[] nearestDist = _nearestDist;
+        for (int i = 0; i < ObservedCount; i++) { nearestIdx[i] = -1; nearestDist[i] = float.MaxValue; }
+
+        float maxSq = RelevanceRadius * RelevanceRadius;
+        float ox = origin.X, oy = origin.Y, oz = origin.Z;
+
+        if (!_useSpatialBuckets)
+        {
+            for (int i = 0; i < features.Length; i++)
+                ConsiderFeature(in features[i], i, ox, oy, oz, ref maxSq, nearestIdx, nearestDist);
+        }
+        else
+        {
+            if (++_visitEpoch == int.MaxValue)
+            {
+                Array.Clear(_visitTag);
+                _visitEpoch = 1;
+            }
+            int epoch = _visitEpoch;
+            int[] visitTag = _visitTag;
+
+            for (int i = 0; i < _oversizedStatic.Count; i++)
+            {
+                int idx = _oversizedStatic[i];
+                visitTag[idx] = epoch;
+                ConsiderFeature(in features[idx], idx, ox, oy, oz, ref maxSq, nearestIdx, nearestDist);
+            }
+            for (int i = 0; i < _moverIndices.Count; i++)
+            {
+                int idx = _moverIndices[i];
+                visitTag[idx] = epoch;
+                ConsiderFeature(in features[idx], idx, ox, oy, oz, ref maxSq, nearestIdx, nearestDist);
+            }
+
+            int x0 = BucketCoord(ox - RelevanceRadius), y0 = BucketCoord(oy - RelevanceRadius);
+            int x1 = BucketCoord(ox + RelevanceRadius), y1 = BucketCoord(oy + RelevanceRadius);
+            for (int cx = x0; cx <= x1; cx++)
+            {
+                for (int cy = y0; cy <= y1; cy++)
+                {
+                    if (!_staticBuckets.TryGetValue(BucketKey(cx, cy), out List<int>? list))
+                        continue;
+                    for (int bi = 0; bi < list.Count; bi++)
+                    {
+                        int idx = list[bi];
+                        if (visitTag[idx] == epoch) continue;
+                        visitTag[idx] = epoch;
+                        ConsiderFeature(in features[idx], idx, ox, oy, oz, ref maxSq, nearestIdx, nearestDist);
+                    }
+                }
+            }
+        }
+
         for (int k = 0; k < ObservedCount; k++)
         {
-            int idx = _nearestScratch[k];
-            if (idx < 0) continue;
-            MapFeature f = _features[idx];
+            int idx = nearestIdx[k];
+            if (idx < 0) break;
+            ref readonly MapFeature f = ref features[idx];
             int w = k * FloatsPerFeature;
 
             WriteLocalDir(dest, ref w, f.Centre - origin, fx, fy);
-            dest[w++] = MathF.Log(1f + MathF.Sqrt(_nearestDist[k])) * 0.2f;
+            dest[w++] = MathF.Log(1f + MathF.Sqrt(nearestDist[k])) * 0.2f;
 
-            // Kind one-hot. Seven slots covers None plus the six real kinds, so adding a kind is a constant
-            // bump here and a retrain, not a silent reinterpretation of an existing column.
-            for (int t = 0; t < 7; t++) dest[w + t] = 0f;
+            // Kind one-hot (slots already zeroed by dest.Clear()).
             dest[w + (int)f.Kind] = 1f;
             w += 7;
 
             WriteLocalDir(dest, ref w, f.Exit - origin, fx, fy);
             dest[w++] = MathF.Min(f.TransitTime, 8f) * 0.25f;
             dest[w++] = f.Kind == MapFeatureKind.Hurt ? MathF.Min(f.Damage / 100f, 2f) : f.State;
+        }
+    }
+
+    private static void ConsiderFeature(in MapFeature f, int idx, float ox, float oy, float oz,
+        ref float maxSq, int[] nearestIdx, float[] nearestDist)
+    {
+        float dx = ox < f.Mins.X ? f.Mins.X - ox : ox > f.Maxs.X ? ox - f.Maxs.X : 0f;
+        float dx2 = dx * dx;
+        if (dx2 > maxSq) return;
+        float dy = oy < f.Mins.Y ? f.Mins.Y - oy : oy > f.Maxs.Y ? oy - f.Maxs.Y : 0f;
+        float dxy2 = dx2 + dy * dy;
+        if (dxy2 > maxSq) return;
+        float dz = oz < f.Mins.Z ? f.Mins.Z - oz : oz > f.Maxs.Z ? oz - f.Maxs.Z : 0f;
+        float d = dxy2 + dz * dz;
+        if (d > maxSq) return;
+
+        // Insertion into a K=4 sorted list, breaking equal-distance ties by smaller feature index so spatial
+        // bucket order is 100% bit-identical to a linear scan.
+        for (int k = 0; k < ObservedCount; k++)
+        {
+            float dk = nearestDist[k];
+            if (d > dk || (d == dk && idx >= nearestIdx[k])) continue;
+            for (int j = ObservedCount - 1; j > k; j--)
+            {
+                nearestDist[j] = nearestDist[j - 1];
+                nearestIdx[j] = nearestIdx[j - 1];
+            }
+            nearestDist[k] = d;
+            nearestIdx[k] = idx;
+            if (nearestIdx[ObservedCount - 1] >= 0)
+                maxSq = nearestDist[ObservedCount - 1];
+            return;
         }
     }
 
@@ -359,5 +497,38 @@ public sealed class MapFeatures
         }
         found = default;
         return false;
+    }
+
+    /// <summary>
+    /// Returns true if the world AABB [<paramref name="boxMins"/>, <paramref name="boxMaxs"/>] overlaps any
+    /// <see cref="MapFeatureKind.Hurt"/> volume (matching <c>TriggerTouch</c> bounding-box overlap semantics,
+    /// including overhead hurt triggers that intersect the upper standing hull 40–50 qu above floor).
+    /// </summary>
+    public bool OverlapsHurtBox(Vector3 boxMins, Vector3 boxMaxs)
+    {
+        // Match TriggerTouch.Run's 1-qu DP areagrid expansion (SV_LinkEdict_TouchAreaGrid).
+        for (int i = 0; i < _features.Count; i++)
+        {
+            MapFeature f = _features[i];
+            if (f.Kind != MapFeatureKind.Hurt) continue;
+            if (boxMins.X - 1f <= f.Maxs.X && boxMaxs.X + 1f >= f.Mins.X
+                && boxMins.Y - 1f <= f.Maxs.Y && boxMaxs.Y + 1f >= f.Mins.Y
+                && boxMins.Z - 1f <= f.Maxs.Z && boxMaxs.Z + 1f >= f.Mins.Z)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Returns true if a hull [<paramref name="hullMins"/>, <paramref name="hullMaxs"/>] swept linearly from
+    /// <paramref name="from"/> to <paramref name="to"/> overlaps any <see cref="MapFeatureKind.Hurt"/> volume.
+    /// </summary>
+    public bool SweptHullOverlapsHurt(Vector3 from, Vector3 to, Vector3 hullMins, Vector3 hullMaxs)
+    {
+        Vector3 boxMins = Vector3.Min(from, to) + hullMins;
+        Vector3 boxMaxs = Vector3.Max(from, to) + hullMaxs;
+        return OverlapsHurtBox(boxMins, boxMaxs);
     }
 }

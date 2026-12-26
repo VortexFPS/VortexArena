@@ -246,6 +246,18 @@ public static class QMath
         return t;
     }
 
+    /// <summary>
+    /// Wrap an angle in degrees into the signed interval <c>(-180, 180]</c>.
+    /// Use before negating or clamping pitch returned by <see cref="VecToAngles"/> (which wraps to <c>[0, 360)</c>,
+    /// so a −45° downward vector arrives as 315° and becomes −45° signed, then +45° down-positive view pitch).
+    /// </summary>
+    public static float NormalizeSignedAngle(float deg)
+    {
+        deg -= MathF.Floor((deg + 180f) / 360f) * 360f;
+        if (deg <= -180f) deg += 360f;
+        return deg;
+    }
+
     public static float Clamp(float v, float lo, float hi) => v < lo ? lo : (v > hi ? hi : v);
 
     /// <summary>QuakeC bound(min, value, max).</summary>

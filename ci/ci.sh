@@ -244,10 +244,8 @@ if $do_export; then
     "$PYTHON" "$ROOT/tools/data/fetch-engine-template.py" --only windows --only linux
 
     # Cheap and BEFORE the slow part: catches an emptied or re-pointed custom_template/release in a
-    # second rather than after three full exports, and asserts each template is in a form that
-    # platform's exporter can actually open (a sha256 cannot see that). This is the only G10 gate the
-    # Linux presets have, because no binary marker can discriminate a patched Linux template from a
-    # stock one.
+    # second rather than after four full exports, and asserts each template is in a form that
+    # platform's exporter can actually open (a sha256 cannot see that).
     step "engine template configured + hashes + form match (pre-export gate)"
     "$PYTHON" "$ROOT/tools/verify-engine-template.py" \
         --preset-config windows-client --preset-config windows-dedicated \
@@ -262,11 +260,9 @@ if $do_export; then
     "$GODOT" --headless --path "$ROOT" --export-release "linux-dedicated"   "$ROOT/dist/linux-dedicated/vortexarena-dedicated.x86_64"
 
     # Assert on the SHIPPED BYTES, which is the only thing that speaks to what a player would run.
-    # Windows is the real content check (the backport's marker is present or the build is stock). The
-    # two Linux invocations assert only the contamination canary and SAY SO — they print
-    # "NOT CONTENT-VERIFIED" and the summary line refuses to claim otherwise. Running them is still
-    # worth it: exclude_filter is per-preset and can regress on any one of them.
-    step "windows: verify the engine template that was used; linux: contamination canary only"
+    # Every pinned preset now checks both required patch markers (lost-device report on all platforms,
+    # plus GetRawInputBuffer on Windows) and the contamination canary (no dev material in the pck).
+    step "verify the engine template that was used (windows + linux)"
     "$PYTHON" "$ROOT/tools/verify-engine-template.py" \
         --binary "$ROOT/dist/windows-client/VortexArena.exe" --preset windows-client
     "$PYTHON" "$ROOT/tools/verify-engine-template.py" \

@@ -332,7 +332,9 @@ internal static class Doctor
         List<RenderThread.Site> sites = RenderThread.Sites();
         RenderThread.Site[] off = sites.Where(s => s.Overridden).ToArray();
         yield return off.Length == 0
-            ? new Check("render thread", Status.Ok, "separate (project.godot thread_model=2)")
+            ? new Check("render thread", Status.Ok, OperatingSystem.IsLinux()
+                ? "safe in the Linux editor, separate in exports (project.godot)"
+                : "separate (project.godot thread_model=2)")
             : new Check("render thread", Status.Warn,
                 $"DISABLED for {off.Length} of {sites.Count} target(s): {string.Join(", ", off.Select(s => s.Label))}",
                 Fix: "frame times are not comparable to a default build — './vx build --render-thread' restores it");

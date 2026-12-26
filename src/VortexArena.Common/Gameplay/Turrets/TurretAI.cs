@@ -288,6 +288,9 @@ public static class TurretAI
     /// <summary>Drop a turret's state (call on remove/free). Keeps the table from leaking across a match.</summary>
     public static void Forget(Entity e) => _states.Remove(e);
 
+    /// <summary>Clear all turret runtime state entries on world teardown so retired world entities cannot be retained.</summary>
+    public static void ClearAllStates() => _states.Clear();
+
     /// <summary>
     /// Non-allocating turret probe for the per-tick snapshot producer (ServerNet): is <paramref name="e"/> a
     /// live turret, and if so hand back its existing <see cref="TurretState"/> WITHOUT creating one. Unlike

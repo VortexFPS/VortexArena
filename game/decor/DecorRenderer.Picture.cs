@@ -22,6 +22,7 @@ public sealed partial class DecorRenderer
         public VmapDocument? Document;
         public AssetSystem? Assets;
         public MapLighting MapLighting;
+        public bool Editable;
         public DecorLightingPreviewConfig LightingConfig = DecorLightingPreviewConfig.Empty;
         public Func<DecorSolution, DecorLightingPreviewConfig>? LightingFor;
         public Prepared? Prepared; // only while it is being built
@@ -32,12 +33,16 @@ public sealed partial class DecorRenderer
         public (Vector3[] Points, int[] Indices)? Skylights;
         public (Texture2D Texture, Vector4[] Sites, int Count)? Surroundings;
 
-        public Node3D? PiecesRoot, SurfacesRoot, LightsRoot;
+        public Node3D? PiecesRoot, ShadowsRoot, SurfacesRoot, LightsRoot;
         public MeshInstance3D? ContactShadows;
         public ImageTexture3D? ContactLight;
         public Vector3 ContactScale, ContactOffset;
 
+        public readonly HashSet<int> SunlitRooms = new();
         public readonly Dictionary<int, RoomKit> Rooms = new();
+        public readonly Dictionary<CasterBlock, MeshInstance3D> ShadowBlocks = new();
+        public readonly Dictionary<KitMaterialKey, ShaderMaterial> KitMaterials = new();
+        public readonly Dictionary<CutoutShadowKey, ShaderMaterial> CutoutShadowMaterials = new();
         public RoomKit? Scatter;
         public readonly Dictionary<Resource, Func<UInt128?>> Uploaded = new(ReferenceEqualityComparer.Instance);
         public readonly List<ShaderMaterial> ActiveMaterials = new();
@@ -60,6 +65,7 @@ public sealed partial class DecorRenderer
     private VmapDocument? _document => _picture.Document;
     private AssetSystem? _assets => _picture.Assets;
     private MapLighting _mapLighting => _picture.MapLighting;
+    private bool _editable => _picture.Editable;
     private bool Enhanced => _mapLighting.Path == LightingPath.Enhanced;
     private DecorLightingPreviewConfig _lightingConfig { get => _picture.LightingConfig; set => _picture.LightingConfig = value; }
     private Func<DecorSolution, DecorLightingPreviewConfig>? _lightingFor { get => _picture.LightingFor; set => _picture.LightingFor = value; }
@@ -71,13 +77,18 @@ public sealed partial class DecorRenderer
     private (Vector3[] Points, int[] Indices)? _skylights { get => _picture.Skylights; set => _picture.Skylights = value; }
     private (Texture2D Texture, Vector4[] Sites, int Count)? _surroundings { get => _picture.Surroundings; set => _picture.Surroundings = value; }
     private Node3D? _piecesRoot { get => _picture.PiecesRoot; set => _picture.PiecesRoot = value; }
+    private Node3D? _shadowsRoot { get => _picture.ShadowsRoot; set => _picture.ShadowsRoot = value; }
     private Node3D? _surfacesRoot { get => _picture.SurfacesRoot; set => _picture.SurfacesRoot = value; }
     private Node3D? _lightsRoot { get => _picture.LightsRoot; set => _picture.LightsRoot = value; }
     private MeshInstance3D? _contactShadows { get => _picture.ContactShadows; set => _picture.ContactShadows = value; }
     private ImageTexture3D? _contactLight { get => _picture.ContactLight; set => _picture.ContactLight = value; }
     private Vector3 _contactScale { get => _picture.ContactScale; set => _picture.ContactScale = value; }
     private Vector3 _contactOffset { get => _picture.ContactOffset; set => _picture.ContactOffset = value; }
+    private HashSet<int> _sunlitRooms => _picture.SunlitRooms;
     private Dictionary<int, RoomKit> _rooms => _picture.Rooms;
+    private Dictionary<CasterBlock, MeshInstance3D> _shadowBlocks => _picture.ShadowBlocks;
+    private Dictionary<KitMaterialKey, ShaderMaterial> _kitMaterials => _picture.KitMaterials;
+    private Dictionary<CutoutShadowKey, ShaderMaterial> _cutoutShadowMaterials => _picture.CutoutShadowMaterials;
     private RoomKit? _scatter { get => _picture.Scatter; set => _picture.Scatter = value; }
     private Dictionary<Resource, Func<UInt128?>> _uploaded => _picture.Uploaded;
     private List<ShaderMaterial> _activeMaterials => _picture.ActiveMaterials;

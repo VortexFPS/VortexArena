@@ -685,6 +685,17 @@ public sealed partial class Commands
     // dispatch (QC SV_ParseServerCommand: tokenize, look up, invoke)
     // =============================================================================================
 
+    /// <summary>Offers a player's command to the server mods; true when one of them carried it out.</summary>
+    private bool HandledByMod(CommandContext ctx, Player caller)
+    {
+        if (GameHooks.ClientCommand.Count == 0) return false;
+        string[] args = new string[ctx.ArgCount - 1];
+        for (int i = 0; i < args.Length; i++) args[i] = ctx.Arg(i + 1);
+        var a = new GameHooks.ClientCommandArgs(_world.PeerIdOf(caller), caller, ctx.Arg(0).ToLowerInvariant(), args,
+            ctx.RawTail(1), ctx.Print);
+        return GameHooks.ClientCommand.Call(ref a, ref a.Handled);
+    }
+
     /// <summary>
     /// Tokenize and dispatch one command line (QC <c>tokenize_console</c> → command lookup → handler). The
     /// first token is the command name (case-insensitive). Returns a context carrying the handler output;
@@ -732,7 +743,10 @@ public sealed partial class Commands
         // isServerConsole:true to keep admin power (see the integrationContract host wire-up note). The server's
         // own caller-bearing internal invocations (impulse on the input path, sentcvar) are allowlisted, so they
         // pass either way.
-        if (!isServerConsole && caller is not null && !ClientCommandRegistry.IsClientCallable(argv[0]))
+        bool fromClient = !isServerConsole && caller is not null;
+        bool clientCallable = ClientCommandRegistry.IsClientCallable(argv[0]);
+        // A verb nobody here knows may still be one of a server mod. An administrator's verb never gets that far.
+        if (fromClient && !clientCallable && (GameHooks.ClientCommand.Count == 0 || _commands.ContainsKey(argv[0])))
         {
             ctx.Print($"Unknown command \"{argv[0]}\"");
             return ctx;
@@ -743,8 +757,17 @@ public sealed partial class Commands
         // a ban INSERTED after the client connected (e.g. an admin `ban`s them mid-session, or the list changed on a
         // map carry-over) still drops them the moment they next act. A no-op for an unbanned client; for a banned one
         // it notifies + drops and we must stop parsing (the client entity is gone). Server-console/rcon is exempt.
-        if (!isServerConsole && caller is not null && _world.Bans.MaybeEnforceBan(caller))
+        if (fromClient && _world.Bans.MaybeEnforceBan(caller!))
             return ctx;
+
+        // Impulses have a hook of their own (see DispatchImpulse).
+        if (fromClient && !argv[0].Equals("impulse", StringComparison.OrdinalIgnoreCase) && HandledByMod(ctx, caller!))
+            return ctx;
+        if (fromClient && !clientCallable)
+        {
+            ctx.Print($"Unknown command \"{argv[0]}\"");
+            return ctx;
+        }
 
         if (_commands.TryGetValue(argv[0], out ConsoleCommand? cmd))
         {
@@ -764,7 +787,8 @@ public sealed partial class Commands
             else
                 ctx.Print($"\"{argv[0]}\" is \"{Cvars.String(argv[0])}\"");
         }
-        else
+        // The player at the server's own keyboard issues commands as the console, and may use a mod's as well.
+        else if (!isServerConsole || caller is null || !HandledByMod(ctx, caller))
         {
             ctx.Print($"Unknown command \"{argv[0]}\"");
         }
@@ -846,7 +870,7 @@ public sealed partial class Commands
         Register("bot_add", "bot_add [name] [skill] — add an AI player", CmdBotAdd);
         Register("bot_remove", "bot_remove [name] — remove a bot", CmdBotRemove);
         Register("bot_neural_status", "bot_neural_status — what the learned locomotion policy is doing (or why it is not)", CmdBotNeuralStatus);
-        Register("bot_policy_apply", "bot_policy_apply <classic|weights.vxpw> — switch bot locomotion live", CmdBotPolicyApply);
+        Register("bot_policy_apply", "bot_policy_apply <classic|auto|weights.vxpw> — switch bot locomotion live", CmdBotPolicyApply);
         Register("bot_directed_add", "bot_directed_add [name] — spawn a bot that only follows your HERE markers", CmdBotDirectedAdd);
         Register("setbots", "setbots <n> — keep this many bots on the server", CmdSetBots);
         Register("removebots", "removebots — remove all bots", CmdRemoveBots);
@@ -932,6 +956,8 @@ public sealed partial class Commands
         Register("spec", "spec — become a spectator (alias of spectate, F3)", CmdSpectate);
         Register("team_auto", "team_auto — join the team the balancer picks (F6)", CmdTeamAuto);
         Register("editor_op", "editor_op <wire> — apply a map-editor geometry op (server-authoritative)", CmdEditorOp);
+        Register("editor_undo", "editor_undo — undo your own last map-editor edit (server-authoritative)", CmdEditorUndo);
+        Register("editor_redo", "editor_redo — redo your own last undone map-editor edit (server-authoritative)", CmdEditorRedo);
         Register("selectteam", "selectteam <red|blue|yellow|pink|auto> — choose a team", CmdSelectTeam);
         // QC the engine `color` command → SV_ChangeTeam (server/teamplay.qc:1340): in DP `color`/`topcolor`/
         // `bottomcolor` are engine-handled (host_cmd.c) and call SV_ChangeTeam, which only re-colors in a NON-team
@@ -1448,7 +1474,7 @@ public sealed partial class Commands
     {
         if (ctx.ArgCount < 2)
         {
-            ctx.Print("usage: bot_policy_apply <classic|weights.vxpw>");
+            ctx.Print("usage: bot_policy_apply <classic|auto|weights.vxpw>");
             return true;
         }
         ctx.Print(_world.ApplyBotPolicy(ctx.ArgTail(1)));
@@ -1901,6 +1927,42 @@ public sealed partial class Commands
         // the editor on the main thread; the host drains the queue there and broadcasts what landed. The reply
         // is therefore an acknowledgement of receipt — the outcome arrives as the echo, or as its absence.
         EditorOps.Enqueue(clientId, ctx.ArgTail(1));
+        return true;
+    }
+
+    private bool CmdEditorUndo(CommandContext ctx)
+    {
+        if (_world.GameType is not VortexArena.Common.Gameplay.EditorMode)
+        {
+            ctx.Print("editor_undo: not in the editor gametype");
+            return true;
+        }
+        if (EditorOps is null)
+        {
+            ctx.Print("editor_undo: no editing session is open on the server");
+            return true;
+        }
+
+        int clientId = ctx.Caller?.GetHashCode() ?? 0;
+        EditorOps.EnqueueUndo(clientId);
+        return true;
+    }
+
+    private bool CmdEditorRedo(CommandContext ctx)
+    {
+        if (_world.GameType is not VortexArena.Common.Gameplay.EditorMode)
+        {
+            ctx.Print("editor_redo: not in the editor gametype");
+            return true;
+        }
+        if (EditorOps is null)
+        {
+            ctx.Print("editor_redo: no editing session is open on the server");
+            return true;
+        }
+
+        int clientId = ctx.Caller?.GetHashCode() ?? 0;
+        EditorOps.EnqueueRedo(clientId);
         return true;
     }
 
@@ -2493,6 +2555,9 @@ public sealed partial class Commands
         // yet live when IsRoundStarted is false (WaitingToStart / Countdown phases).
         if (_world.Rounds is { IsRoundStarted: false }
             && (imp == 17 || imp == 20 || imp == 21))
+            return true;
+        // A server mod may give an impulse a meaning of its own.
+        if (GameHooks.FirePlayerImpulse(caller, imp))
             return true;
         // [T37] SEAM C: a seated pilot's impulse routes to the per-vehicle mode switch/cycle BEFORE weapon
         // impulses (QC vehicle_impulse runs first). The existing C2S impulse path then makes the weapon-group

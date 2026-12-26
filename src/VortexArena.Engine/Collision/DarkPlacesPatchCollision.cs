@@ -592,6 +592,8 @@ public static class DarkPlacesPatchCollision
         brush.Texture = texture;
         brush.IsAabb = false;
         brush.IsTriangle = true;
+        brush.SideFurthestDists = null;
+        brush.AabbSatPlanes = null;
         // The broadphase box of a BIH_COLLISIONTRIANGLE leaf: the triangle's bounds grown by one unit.
         brush.Mins = Vector3.Min(p0, Vector3.Min(p1, p2)) - Vector3.One;
         brush.Maxs = Vector3.Max(p0, Vector3.Max(p1, p2)) + Vector3.One;

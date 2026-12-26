@@ -1029,7 +1029,13 @@ public sealed class ClientManager
     }
 
     /// <summary>Find a connected client's info by its player (null if not connected).</summary>
-    public ClientInfo? InfoOf(Player p) => _clients.Find(c => ReferenceEquals(c.Player, p));
+    public ClientInfo? InfoOf(Player p)
+    {
+        for (int i = 0; i < _clients.Count; i++)
+            if (ReferenceEquals(_clients[i].Player, p))
+                return _clients[i];
+        return null;
+    }
 
     // ----- helpers -----
 

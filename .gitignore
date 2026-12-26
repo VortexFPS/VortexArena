@@ -8,6 +8,9 @@ obj/
 # Godot 4
 .godot/
 .import/
+# Godot 4 per-file import sidecars (generated for images such as branding/*.png on export;
+# the repo tracks 0 *.import files).
+*.import
 export.cfg
 # NOTE: export_presets.cfg IS tracked (the windows-client/linux-dedicated presets carry no
 # secrets — no keystores/credentials; Godot keeps those in export_credentials.cfg, which stays
@@ -53,7 +56,7 @@ _scratch/*
 # Repo-local Godot install. tools/lib/find-godot.sh probes this BEFORE PATH, so a clone can pin its own
 # engine without touching the machine and two clones can disagree about the version; `./vx setup` will
 # install here. Never committed — it is a ~100 MB binary, and which one you want is a per-machine choice.
-/.godot-bin/
+/.godot-bin
 
 # Compiled golden-trace generator (the .c source + the generated golden/*.json fixtures ARE tracked)
 /tools/movement-ref/movement_ref
@@ -80,7 +83,7 @@ __pycache__/
 *.pyc
 
 # Compiled maps are fetched per data/maps.lock.json, never committed (restructure D7).
-data/maps/
+data/maps
 
 # Fetched engine export templates (tools/data/fetch-engine-template.py, pinned by
 # tools/engine-patches/engine.lock.json). Build inputs, not source — ~300 MB across three platforms.
@@ -102,6 +105,7 @@ runs/
 *.pt
 *.ckpt
 *.vxpw
+!data/neural/policy.vxpw
 
 # Points the trainer at a built env host (va_neural/env.py, VX_NEURAL_HOST's file equivalent). Untracked for
 # the same reason as /override.cfg above: it holds a path that is true on one machine, and a machine-specific

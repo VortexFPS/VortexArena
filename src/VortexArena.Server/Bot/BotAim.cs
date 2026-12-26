@@ -157,6 +157,7 @@ public sealed class BotAim
     private float _prevAimTime;
     private float _fireTimer;
     private bool _initialized;
+    private bool _filterSeeded;
 
     /// <summary>
     /// The <c>deltaT</c> the last <see cref="ComputeDesiredAngles"/> pass measured. <see cref="AimAt"/>'s
@@ -186,6 +187,7 @@ public sealed class BotAim
         _f1 = _f2 = _f3 = _f4 = _f5 = Vector3.Zero;
         _fireTimer = 0f;
         _initialized = true;
+        _filterSeeded = false;
     }
 
     /// <summary>
@@ -250,7 +252,8 @@ public sealed class BotAim
         if (skill > SuperbotSkill)
         {
             var ang = QMath.VecToAngles(QMath.Normalize(dir));
-            ang.X *= -1f; // QC negates pitch here
+            ang.X = QMath.Clamp(-QMath.NormalizeSignedAngle(ang.X), -90f, 90f);
+            ang.Z = 0f;
             ViewAngles = ang;
             UpdateShotVectors(origin);
             _fireTimer = now + 0.001f;
@@ -260,6 +263,34 @@ public sealed class BotAim
         if (dir == Vector3.Zero) return; // invalid (bot overlaps target)
 
         Vector3 desiredang = ComputeDesiredAngles(dir, skill, now, hasEnemy);
+        TurnTowardDesired(desiredang, skill, hasEnemy);
+        ArmFireTimer(dir, origin, skill, now, maxFireDeviation);
+    }
+
+    /// <summary>
+    /// Turn <see cref="ViewAngles"/> one skill-dependent, rate-limited step toward an already-computed
+    /// <paramref name="desiredang"/> (produced by <see cref="ComputeDesiredAngles"/>). Extracted from
+    /// <see cref="AimAt"/> so the neural locomotor's expert combat-tracking mode can execute
+    /// <see cref="ComputeDesiredAngles"/> exactly once per think and apply the identical skill turn step
+    /// before late movement projection (<c>ActionSpace.ToMoveValues</c>).
+    /// </summary>
+    /// <param name="desiredang">Target angles in degrees (Quake convention, pitch down-positive).</param>
+    /// <param name="skill">Bot skill level; above <see cref="SuperbotSkill"/> snaps directly.</param>
+    /// <param name="hasEnemy">True when tracking a combat target; false applies the gentler walking floor.</param>
+    /// <param name="deltaTOverride">Optional elapsed time override when <see cref="ComputeDesiredAngles"/> was not invoked (e.g. synthetic training aim targets).</param>
+    public void TurnTowardDesired(Vector3 desiredang, float skill, bool hasEnemy, float? deltaTOverride = null)
+    {
+        // keep yaw sane
+        ViewAngles.Y -= MathF.Floor(ViewAngles.Y / 360f) * 360f;
+        ViewAngles.Z = 0f;
+
+        if (skill > SuperbotSkill)
+        {
+            float pitch = QMath.NormalizeSignedAngle(desiredang.X);
+            ViewAngles = new Vector3(QMath.Clamp(pitch, -90f, 90f), desiredang.Y, 0f);
+            ViewAngles.Y -= MathF.Floor(ViewAngles.Y / 360f) * 360f;
+            return;
+        }
 
         // final turn toward desiredang, rate-limited by skill
         AimCvarCache cv = ReadAimCvars();
@@ -267,18 +298,18 @@ public sealed class BotAim
         float fixedRate = cv.FixedRate;
         float blendRate = cv.BlendRate;
         float effSkill = hasEnemy ? skill : MathF.Max(4f, skill);
+        float dt = deltaTOverride is float ov ? MathF.Max(1e-4f, ov) : _lastDeltaT;
 
         Vector3 diffang = WrapPitchYaw(desiredang - ViewAngles);
         float dist = diffang.Length();
 
         float fixedrate = fixedRate / QMath.Bound(1f, dist, 1000f);
         float r = MathF.Max(fixedrate, blendRate);
-        r = QMath.Bound(_lastDeltaT, r * _lastDeltaT * (2f + MathF.Pow(effSkill + MouseSkill, 3f) * 0.005f - Random01()), 1f); // QC aim.qc:294
+        r = QMath.Bound(dt, r * dt * (2f + MathF.Pow(effSkill + MouseSkill, 3f) * 0.005f - Random01()), 1f); // QC aim.qc:294
         ViewAngles += diffang * (r + (1f - r) * QMath.Clamp(1f - mouseCvar, 0f, 1f));
+        ViewAngles.X = QMath.Clamp(ViewAngles.X, -90f, 90f);
         ViewAngles.Z = 0f;
         ViewAngles.Y -= MathF.Floor(ViewAngles.Y / 360f) * 360f;
-
-        ArmFireTimer(dir, origin, skill, now, maxFireDeviation);
     }
 
     /// <summary>
@@ -301,7 +332,8 @@ public sealed class BotAim
         if (skill > SuperbotSkill)
         {
             var exact = QMath.VecToAngles(QMath.Normalize(dir));
-            exact.X *= -1f;
+            exact.X = QMath.Clamp(-QMath.NormalizeSignedAngle(exact.X), -90f, 90f);
+            exact.Z = 0f;
             return exact;
         }
 
@@ -338,21 +370,33 @@ public sealed class BotAim
         float enemyFactor = hasEnemy ? 5f : 2f;
 
         var desiredang = QMath.VecToAngles(dir) + _badAimOffset * enemyFactor;
-        if (desiredang.X >= 180f) desiredang.X -= 360f;
-        desiredang.X = QMath.Clamp(-desiredang.X, -90f, 90f);
+        desiredang.X = QMath.Clamp(-QMath.NormalizeSignedAngle(desiredang.X), -90f, 90f);
         desiredang.Z = ViewAngles.Z;
 
-        // higher-order filters anticipate the coming aim direction
-        var diffang = WrapPitchYaw(desiredang - _olddesiredang);
-        _olddesiredang = desiredang;
+        // higher-order filters anticipate the coming aim direction.
+        // On the first sample after Reset (or if now has not advanced yet), seed _olddesiredang without
+        // injecting a 1/1e-4 Dirac derivative spike into the 1st..5th order anticipation filters.
+        float deltaT;
+        if (!_filterSeeded)
+        {
+            _filterSeeded = true;
+            _olddesiredang = desiredang;
+            _prevAimTime = now;
+            deltaT = 1f / 64f;
+        }
+        else
+        {
+            var diffang = WrapPitchYaw(desiredang - _olddesiredang);
+            _olddesiredang = desiredang;
 
-        float deltaT = MathF.Max(1e-4f, now - _prevAimTime);
-        _prevAimTime = now;
-        _f1 += (diffang * (1f / deltaT) - _f1) * QMath.Clamp(filt1, 0f, 1f);
-        _f2 += (_f1 - _f2) * QMath.Clamp(filt2, 0f, 1f);
-        _f3 += (_f2 - _f3) * QMath.Clamp(filt3, 0f, 1f);
-        _f4 += (_f3 - _f4) * QMath.Clamp(filt4, 0f, 1f);
-        _f5 += (_f4 - _f5) * QMath.Clamp(filt5, 0f, 1f);
+            deltaT = MathF.Max(1f / 144f, now - _prevAimTime);
+            _prevAimTime = now;
+            _f1 += (diffang * (1f / deltaT) - _f1) * QMath.Clamp(filt1, 0f, 1f);
+            _f2 += (_f1 - _f2) * QMath.Clamp(filt2, 0f, 1f);
+            _f3 += (_f2 - _f3) * QMath.Clamp(filt3, 0f, 1f);
+            _f4 += (_f3 - _f4) * QMath.Clamp(filt4, 0f, 1f);
+            _f5 += (_f4 - _f5) * QMath.Clamp(filt5, 0f, 1f);
+        }
 
         // QC aim.qc:242 is bound(0, skill + bot_aimskill, 10) — the port applied bot_aimskill to the fire
         // CONE but not here, which is worse than not applying it at all: a good-aim bot got a tightened cone
@@ -363,15 +407,15 @@ public sealed class BotAim
         desiredang.X = QMath.Clamp(desiredang.X, -90f, 90f);
 
         // mouse-think: jitter the intermediate aim target on a slower clock
-        diffang = WrapPitchYaw(desiredang - _mouseaim);
+        var mouseDiff = WrapPitchYaw(desiredang - _mouseaim);
         if (now >= _aimThinkTime)
         {
             _aimThinkTime = MathF.Max(_aimThinkTime + 0.5f - 0.05f * (effSkill + ThinkSkill), now); // QC aim.qc:263
-            _mouseaim += diffang * (1f - Random01() * 0.1f * QMath.Bound(1f, 10f - (effSkill + ThinkSkill), 10f));
+            _mouseaim += mouseDiff * (1f - Random01() * 0.1f * QMath.Bound(1f, 10f - (effSkill + ThinkSkill), 10f));
         }
 
-        diffang = WrapPitchYaw(_mouseaim - desiredang);
-        desiredang += diffang * QMath.Clamp(thinkCvar, 0f, 1f);
+        mouseDiff = WrapPitchYaw(_mouseaim - desiredang);
+        desiredang += mouseDiff * QMath.Clamp(thinkCvar, 0f, 1f);
 
         // The turn rate needs the same deltaT this pass measured. AimAt reads it back rather than
         // recomputing, because _prevAimTime has already advanced by the time it runs.
@@ -396,6 +440,12 @@ public sealed class BotAim
             return;
 
         UpdateShotVectors(origin);
+
+        if (skill > SuperbotSkill)
+        {
+            _fireTimer = now + 0.001f;
+            return;
+        }
 
         // QC: !autocvar_bot_ai_aimskill_firetolerance → flat 0.2s fire timer (no deviation cone).
         // Read the live cvar (default 1/on); fall back to the FireTolerance field when headless.

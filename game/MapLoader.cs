@@ -687,12 +687,15 @@ public static class MapLoader
         BspData bsp,
         AssetSystem assets,
         PreparedWorldGeometry geom,
-        bool skipReflectCubes = false)
+        bool skipReflectCubes = false,
+        System.Threading.CancellationToken ct = default)
     {
         var textures = new HashSet<string>(System.StringComparer.OrdinalIgnoreCase);
         var cubes = skipReflectCubes ? null : new HashSet<string>(System.StringComparer.OrdinalIgnoreCase);
         foreach (SurfaceKey key in CollectUniqueWorldMaterialKeys(bsp, assets, geom))
         {
+            if (ct.IsCancellationRequested)
+                return;
             if (key.TextureIndex < 0 || key.TextureIndex >= bsp.Textures.Length)
                 continue;
             string shaderName = bsp.Textures[key.TextureIndex].ShaderName ?? string.Empty;
@@ -702,10 +705,20 @@ public static class MapLoader
                 assets.CollectWorldSurfaceReflectCube(shaderName, cubes);
         }
         foreach (string tex in textures)
+        {
+            if (ct.IsCancellationRequested)
+                return;
             assets.WarmTextureOffThread(tex);
+        }
         if (cubes is not null)
+        {
             foreach (string cube in cubes)
+            {
+                if (ct.IsCancellationRequested)
+                    return;
                 assets.LoadReflectCubemap(cube);
+            }
+        }
     }
 
     /// <summary>
@@ -1163,6 +1176,8 @@ public static class MapLoader
                 }
                 if (missingTextures.Count > 0)
                 {
+                    if (AssetSystem.WorldScope)
+                        assets.TagWorldTextures(missingTextures);
                     string[] texArr = System.Linq.Enumerable.ToArray(missingTextures);
                     System.Threading.Tasks.Parallel.For(0, texArr.Length, i => assets.WarmTextureForLoad(texArr[i]));
                 }
@@ -3868,10 +3883,11 @@ public static class MapLoader
 
     /// <summary>
     /// Forgets the lightmap and deluxe pages uploaded for <paramref name="bsp"/> and gives up this cache's
-    /// hold on them and on the parsed map itself. For an owner whose level is over (a legacy session leaving
-    /// its level): both caches are keyed by the map object and are otherwise kept for the life of the
-    /// process. Nothing is destroyed here: a page still bound to a material lives until that material is
-    /// freed, and the rest goes when the collector finds it unreferenced. Returns how many pages were let go. The native game does not call this; its map lifetime is unchanged.
+    /// hold on them and on the parsed map itself. For an owner whose level is over: both caches are keyed by the
+    /// map object, so nothing can ask for these pages again once that object is dropped, and they are otherwise
+    /// kept for the life of the process. Nothing is destroyed here: a page still bound to a material lives until that material is
+    /// freed, and the rest goes when the collector finds it unreferenced.
+    /// Returns how many pages were let go.
     /// </summary>
     public static int ReleaseLightmaps(BspData bsp)
     {
@@ -3889,6 +3905,36 @@ public static class MapLoader
                 foreach ((BspData, int) key in keys) cache.Remove(key);
         }
         return released;
+    }
+
+    /// <summary>
+    /// Adds every image, texture and material made for one map to <paramref name="into"/> and forgets the lightmap pages,
+    /// for an owner that is about to free them all. Meshes are the caller's: it has the nodes.
+    /// </summary>
+    internal static void CollectResources(BspData? bsp, PreparedLightmapPages? light, PreparedWorldGeometry? world, ICollection<Resource> into)
+    {
+        void Take(Resource? r) { if (r is not null) into.Add(r); }
+        if (light is not null)
+        {
+            foreach (Image i in light.Pages.Values) Take(i);
+            foreach (Image i in light.DeluxePages.Values) Take(i);
+            Take(light.PackedAtlasImage);
+            Take(light.PackedDeluxeImage);
+            Take(light.PackedAtlasTexture);
+            Take(light.PackedDeluxeTexture);
+        }
+        if (world is not null)
+        {
+            foreach (Material m in world.PrebuiltMaterials.Values) Take(m);
+            Take(world.Atlas?.Lightmap);
+            Take(world.Atlas?.Deluxe);
+            Take(world.Atlas?.DeluxeTangent);
+        }
+        if (bsp is null) return;
+        foreach (Dictionary<(BspData, int), Texture2D?> cache in new[] { _lightmapCache, _deluxemapCache })
+            foreach (KeyValuePair<(BspData, int), Texture2D?> entry in cache)
+                if (ReferenceEquals(entry.Key.Item1, bsp)) Take(entry.Value);
+        ReleaseLightmaps(bsp);
     }
 
     /// <summary>

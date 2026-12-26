@@ -97,6 +97,7 @@ public sealed partial class MenuStage : Node3D
     {
         s_alive++;
         _counted = true;
+        if (Background) ClientSettings.SetMenuScene(MenuState.Cvars, true);
         if (!Background) GetTree().Root.FindChild("FrameProfiler", recursive: true, owned: false)?.QueueFree();
         if (SharedVfs is null)
         {
@@ -105,9 +106,9 @@ public sealed partial class MenuStage : Node3D
                 CaptureGate.MarkReady();
             return;
         }
-        _assets = MenuState.SharedAssets is { } shared && ReferenceEquals(shared.Vfs, SharedVfs)
-            ? shared
-            : new AssetLoader(SharedVfs);
+        // Own a private AssetLoader so StageResources.FreeResources() can release menu VRAM on leaving the
+        // menu without touching MenuState.SharedAssets.
+        _assets = new AssetLoader(SharedVfs);
         string json = DefFile is not null ? System.IO.File.ReadAllText(DefFile)
             : System.Text.Encoding.UTF8.GetString(SharedVfs.ReadBytes(DefPath));
         _def = StageDef.Parse(json);
@@ -125,7 +126,8 @@ public sealed partial class MenuStage : Node3D
     private void BuildScene()
     {
         ulong t = Time.GetTicksMsec();
-        Prepared set = Prepare(CaptureStageWorldCacheEpoch());
+        Prepared set = Prepare(CaptureStageWorldCacheEpoch(), System.Threading.CancellationToken.None);
+        _work = System.Threading.Tasks.Task.FromResult(set);
         foreach (Action step in BuildSteps(set)) step();
         _built = true;
         GD.Print($"[MenuStage] built in {Time.GetTicksMsec() - t} ms");
@@ -169,7 +171,9 @@ public sealed partial class MenuStage : Node3D
         Godot.Collections.Array<Image>? Noise,
         BspData? Bsp,
         PackedStageWorld? StageWorld,
-        float? Floor);
+        float? Floor,
+        MapLoader.PreparedLightmapPages? Light = null,
+        MapLoader.PreparedWorldGeometry? World = null);
 
     private static readonly object s_stageWorldCacheGate = new();
     private static long s_stageWorldCacheEpoch;
@@ -220,19 +224,26 @@ public sealed partial class MenuStage : Node3D
             return s_stageWorldCacheEpoch;
     }
 
-    /// <summary>Safe on any thread, as long as nothing else mutates the same entries meanwhile.</summary>
-    private Prepared Prepare(long buildEpoch)
+    /// <summary>Safe on any thread, as long as nothing else uses <see cref="_assets"/> meanwhile.</summary>
+    private Prepared Prepare(long buildEpoch, System.Threading.CancellationToken ct)
     {
-        Godot.Collections.Array<Image>? noise = s_cachedNoise is not null ? null : NoiseSlices();
+        var emptyNoise = new Godot.Collections.Array<Image>();
+        if (ct.IsCancellationRequested) return new Prepared(emptyNoise, null, null, null);
+        Godot.Collections.Array<Image> noise = NoiseSlices();
+        if (ct.IsCancellationRequested) return new Prepared(noise, null, null, null);
         // Figures, weapons and rockets come out of the loader's caches afterwards.
         var figures = new List<StageDef.Figure> { _def.Hero };
         figures.AddRange(_def.Figures);
         foreach (StageDef.Figure f in figures)
         {
-            if (_assets.ParseSkeletalModel($"models/player/{f.Model}.iqm", f.Skin) is { } parse) Warm(AssetLoader.EffectiveMaterials(parse));
-            if (f.Weapon.Length > 0) Warm(_assets.PrepareModel($"models/weapons/{f.Weapon}.md3"));
+            if (ct.IsCancellationRequested) return new Prepared(noise, null, null, null);
+            if (_assets.ParseSkeletalModel($"models/player/{f.Model}.iqm", f.Skin) is { } parse) Warm(AssetLoader.EffectiveMaterials(parse), ct);
+            if (ct.IsCancellationRequested) return new Prepared(noise, null, null, null);
+            if (f.Weapon.Length > 0) Warm(_assets.PrepareModel($"models/weapons/{f.Weapon}.md3"), ct);
         }
-        if (_def.Rockets.Count > 0) Warm(_assets.PrepareModel("models/rocket.md3"));
+        if (ct.IsCancellationRequested) return new Prepared(noise, null, null, null);
+        if (_def.Rockets.Count > 0) Warm(_assets.PrepareModel("models/rocket.md3"), ct);
+        if (ct.IsCancellationRequested) return new Prepared(noise, null, null, null);
 
         if (_def.Map.Length == 0) return new Prepared(noise, null, null, null);
         AssetSystem assets = _assets.Assets;
@@ -263,12 +274,15 @@ public sealed partial class MenuStage : Node3D
         if (bsp is null) return new Prepared(noise, null, null, null);
         float cellSize = MapLoader.ResolveStageCellSize(bsp);
         MapLoader.PreparedLightmapPages? light = MapLoader.PreloadExternalLightmaps(bsp, assets, path, maxDop: 2);
+        if (ct.IsCancellationRequested) return new Prepared(noise, bsp, null, null, light, null);
         MapLoader.PreparedWorldGeometry world = MapLoader.PrepareWorldGeometry(
             bsp, assets, path, null, false,
             tessTol, cellSize, () => light,
             maxDop: 2, mergeBelow: -1, skipOccluder: true, skipPvs: true);
+        if (ct.IsCancellationRequested) return new Prepared(noise, bsp, null, null, light, world);
 
-        PackedStageWorld stageWorld = PackStageWorldOffThread(bsp, assets, world);
+        PackedStageWorld stageWorld = PackStageWorldOffThread(bsp, assets, world, ct);
+        if (ct.IsCancellationRequested) return new Prepared(noise, bsp, stageWorld, null, light, world);
         float? floor = FindFloor(bsp, origin);
         lock (s_stageWorldCacheGate)
         {
@@ -286,20 +300,21 @@ public sealed partial class MenuStage : Node3D
                 s_cachedWorldFloor = floor;
             }
         }
-        return new Prepared(noise, bsp, stageWorld, floor);
+        return new Prepared(noise, bsp, stageWorld, floor, light, world);
     }
 
-    private static PackedStageWorld PackStageWorldOffThread(BspData bsp, AssetSystem assets, MapLoader.PreparedWorldGeometry world)
+    private static PackedStageWorld PackStageWorldOffThread(
+        BspData bsp, AssetSystem assets, MapLoader.PreparedWorldGeometry world, System.Threading.CancellationToken ct)
     {
         int atlasKey = MapLoader.AtlasLitKeyValue;
         int vertexLitKey = MapLoader.VertexLitKeyValue;
         WorldMegaBatch.StagePlan? plan = null;
         using (assets.AcquireWorldTextureImageCache())
         {
-            if (assets.SupportsParallelTextureUploads)
-                MapLoader.WarmWorldSurfaceTexturesOffThread(bsp, assets, world, skipReflectCubes: true);
+            if (!ct.IsCancellationRequested && assets.SupportsParallelTextureUploads)
+                MapLoader.WarmWorldSurfaceTexturesOffThread(bsp, assets, world, skipReflectCubes: true, ct: ct);
 
-            if (world.Atlas is not null)
+            if (!ct.IsCancellationRequested && world.Atlas is not null)
             {
                 var atlasTexIndices = new HashSet<int>();
                 foreach (var cellKv in world.Cells)
@@ -426,13 +441,19 @@ public sealed partial class MenuStage : Node3D
         return result;
     }
 
-    private void Warm(IReadOnlyList<string> materials)
+    private void Warm(IReadOnlyList<string> materials, System.Threading.CancellationToken ct)
     {
         AssetSystem assets = _assets.Assets;
         if (!assets.SupportsParallelTextureUploads) return;
         foreach (string m in materials)
+        {
+            if (ct.IsCancellationRequested) return;
             foreach (string t in assets.EnumerateMaterialTextureNames(m))
+            {
+                if (ct.IsCancellationRequested) return;
                 assets.WarmTextureOffThread(t);
+            }
+        }
     }
 
     private void AddCamera()
@@ -450,7 +471,7 @@ public sealed partial class MenuStage : Node3D
         // SpotLight3D/OmniLight3D light configuration already active instead of compiling twice (unlit then shadowed).
         yield return () =>
         {
-            _noise = s_cachedNoise ??= BuildNoise(set.Noise!);
+            _noise = Own(BuildNoise(set.Noise!));
             _sky?.SetShaderParameter("noise_tex", _noise);
             int q = Math.Max(Low, WantedQuality);
             foreach (StageDef.Lamp l in _def.Lamps) AddLamp(l);
@@ -515,7 +536,8 @@ public sealed partial class MenuStage : Node3D
             Prepared preparedSet;
             if (_assets.Assets.SupportsParallelTextureUploads)
             {
-                System.Threading.Tasks.Task<Prepared> work = System.Threading.Tasks.Task.Run(() => Prepare(buildEpoch));
+                System.Threading.Tasks.Task<Prepared>? work = StartPrepare(buildEpoch);
+                if (work is null) return;
                 while (!work.IsCompleted)
                 {
                     if (!await WaitFrames(1)) return;
@@ -531,7 +553,11 @@ public sealed partial class MenuStage : Node3D
             else
             {
                 // Dummy/headless texture storage is not thread-safe for off-thread RID allocation; build on main thread.
-                try { preparedSet = Prepare(buildEpoch); }
+                try
+                {
+                    preparedSet = Prepare(buildEpoch, System.Threading.CancellationToken.None);
+                    _work = System.Threading.Tasks.Task.FromResult(preparedSet);
+                }
                 catch (Exception ex)
                 {
                     GD.PrintErr($"[MenuStage] the scene could not be loaded, keeping the picture: {ex.Message}");
@@ -808,17 +834,19 @@ public sealed partial class MenuStage : Node3D
 
     // ------------------------------------------------------------------------------------------------- set
 
+    private static Shader? _skyShader;
+
     private void BuildEnvironment()
     {
-        var sky = new ShaderMaterial { Shader = new Shader { Code = StageShaders.Sky } };
+        ShaderMaterial sky = Own(new ShaderMaterial { Shader = _skyShader ??= new Shader { Code = StageShaders.Sky } });
         _sky = sky;
         AddChild(new WorldEnvironment
         {
             Name = "StageEnvironment",
-            Environment = _env = new Godot.Environment
+            Environment = _env = Own(new Godot.Environment
             {
                 BackgroundMode = Godot.Environment.BGMode.Sky,
-                Sky = new Sky { SkyMaterial = sky, RadianceSize = Sky.RadianceSizeEnum.Size128 },
+                Sky = Own(new Sky { SkyMaterial = sky, RadianceSize = Sky.RadianceSizeEnum.Size128 }),
                 AmbientLightSource = Godot.Environment.AmbientSource.Sky,
                 AmbientLightEnergy = 0.7f,
                 ReflectedLightSource = Godot.Environment.ReflectionSource.Sky,
@@ -853,12 +881,11 @@ public sealed partial class MenuStage : Node3D
                 AdjustmentEnabled = true,
                 AdjustmentContrast = 1.06f,
                 AdjustmentSaturation = 1.05f,
-            },
+            }),
         });
     }
 
     private static Shader? s_megaWorldShader;
-    private static StandardMaterial3D? s_shadowMat;
 
     private static Shader MegaWorldShader => s_megaWorldShader ??= new Shader { Code = StageShaders.WorldMegaSurface };
 
@@ -1063,11 +1090,11 @@ public sealed partial class MenuStage : Node3D
                 {
                     Name = "StageWorldShadow",
                     Mesh = shMesh,
-                    MaterialOverride = s_shadowMat ??= new StandardMaterial3D
+                    MaterialOverride = Own(new StandardMaterial3D
                     {
                         ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded,
                         CullMode = BaseMaterial3D.CullModeEnum.Back,
-                    },
+                    }),
                     CastShadow = GeometryInstance3D.ShadowCastingSetting.ShadowsOnly,
                 });
             }
@@ -1292,7 +1319,7 @@ public sealed partial class MenuStage : Node3D
     private static Shader? _surfaceShader;
     private ShaderMaterial NewSurface(float wetness, Vector3 bake)
     {
-        var m = new ShaderMaterial { Shader = _surfaceShader ??= new Shader { Code = StageShaders.Surface } };
+        ShaderMaterial m = Own(new ShaderMaterial { Shader = _surfaceShader ??= new Shader { Code = StageShaders.Surface } });
         m.SetShaderParameter("noise_tex", _noise);
         m.SetShaderParameter("wetness", wetness);
         m.SetShaderParameter("bake_tint", bake);
@@ -1340,7 +1367,10 @@ public sealed partial class MenuStage : Node3D
         if (f.Weapon.Length > 0)
         {
             if (_assets.LoadModel($"models/weapons/{f.Weapon}.md3") is { } gun && pm.TagWeaponMarker is { } hand)
+            {
+                gun.Scale = Vector3.One * MenuState.Cvars.GetFloat("cl_player_weapon_scale");
                 hand.AddChild(gun);
+            }
         }
 
         foreach (MeshInstance3D mi in Meshes(pm))
@@ -1364,7 +1394,9 @@ public sealed partial class MenuStage : Node3D
     {
         bool still = f.Air || f.Action != 0 || body.Velocity != default;
         // Anyone caught mid-move stays caught; only a standing player is allowed to breathe.
-        pm.Pose(body, still && _clock > 0f ? 0f : dt, isLocal: true, serverNow: f.Action != 0 ? f.Time : float.NaN, blendTime: 0f);
+        // A step has to be walked into, so the frozen ones use the model's own clips.
+        pm.Pose(body, still && _clock > 0f ? 0f : dt, isLocal: true, serverNow: f.Action != 0 ? f.Time : float.NaN, blendTime: 0f,
+            proceduralLegs: !still);
     }
 
     // --------------------------------------------------------------------------------------------- effects
@@ -1516,17 +1548,17 @@ public sealed partial class MenuStage : Node3D
 
     private void AddSparks(StageDef.Burst b)
     {
-        var m = new ShaderMaterial { Shader = _sparkShader ??= new Shader { Code = StageShaders.Spark } };
+        ShaderMaterial m = Own(new ShaderMaterial { Shader = _sparkShader ??= new Shader { Code = StageShaders.Spark } });
         m.SetShaderParameter("rate", b.Rate);
         m.SetShaderParameter("stretch", b.Stretch);
         m.SetShaderParameter("gravity", b.Gravity);
         m.SetShaderParameter("energy", b.Energy);
         var rng = new Random(b.Seed);
-        var mm = new MultiMesh
+        MultiMesh mm = Own(new MultiMesh
         {
             TransformFormat = MultiMesh.TransformFormatEnum.Transform3D, UseColors = true, UseCustomData = true,
-            Mesh = new QuadMesh { Size = Vector2.One }, InstanceCount = b.Count,
-        };
+            Mesh = Own(new QuadMesh { Size = Vector2.One }), InstanceCount = b.Count,
+        });
         Color tint = StageDef.C(b.Color);
         for (int i = 0; i < b.Count; i++)
         {
@@ -1547,7 +1579,7 @@ public sealed partial class MenuStage : Node3D
     private void AddDebris(StageDef.Burst b)
     {
         var rng = new Random(b.Seed);
-        var mat = new ShaderMaterial { Shader = _debrisShader ??= new Shader { Code = StageShaders.DebrisSurface } };
+        ShaderMaterial mat = Own(new ShaderMaterial { Shader = _debrisShader ??= new Shader { Code = StageShaders.DebrisSurface } });
         mat.SetShaderParameter("albedo_tint", new Vector3(0.10f, 0.10f, 0.11f));
         mat.SetShaderParameter(ParamClock, _clock);
         _debrisMats.Add(mat);
@@ -1555,14 +1587,14 @@ public sealed partial class MenuStage : Node3D
         for (int k = 0; k < kinds; k++)
         {
             int n = b.Count / kinds;
-            var mm = new MultiMesh
+            MultiMesh mm = Own(new MultiMesh
             {
                 TransformFormat = MultiMesh.TransformFormatEnum.Transform3D,
                 UseColors = true,
                 UseCustomData = true,
-                Mesh = Rock(rng),
+                Mesh = Own(Rock(rng)),
                 InstanceCount = n,
-            };
+            });
             Vector3 minBounds = new(float.PositiveInfinity, float.PositiveInfinity, float.PositiveInfinity);
             Vector3 maxBounds = new(float.NegativeInfinity, float.NegativeInfinity, float.NegativeInfinity);
             for (int i = 0; i < n; i++)
@@ -1634,7 +1666,6 @@ public sealed partial class MenuStage : Node3D
     }
 
     private const int NoiseSize = 64;
-    private static ImageTexture3D? s_cachedNoise;
 
     private static Godot.Collections.Array<Image> NoiseSlices()
     {

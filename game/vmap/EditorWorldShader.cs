@@ -155,7 +155,20 @@ shader_type spatial;
 // top washes out exactly the contrast the bake exists to provide.
 ";
 
-    private const string ShaderBodyPrefix = @"
+    // Original bakes and source_color textures are linear. The native display framebuffer
+    // cancels Godot's final sRGB conversion, so encode the combined contribution here once.
+    internal const string OriginalLightFunctions = Client.DisplayFramebuffer.ShaderFunctions + @"
+vec3 original_light(inout vec3 base, vec3 light, vec3 glow) {
+    vec3 lit = base * light + glow;
+    if (dp_framebuffer > 0.5 && !OUTPUT_IS_SRGB) {
+        base = dp_display(base);
+        return dp_display(lit);
+    }
+    return lit;
+}
+";
+
+    private const string ShaderBodyPrefix = OriginalLightFunctions + @"
 uniform sampler2D albedo_tex : source_color, filter_linear_mipmap_anisotropic;
 uniform vec3 albedo_tint = vec3(1.0);
 uniform vec2 uv_scale = vec2(1.0, 1.0);
@@ -202,7 +215,6 @@ void fragment() {
     vec3 base = t.rgb * albedo_tint;
 
     // ALBEDO feeds the real-time lights (the sun): its shadows and direction stay live and correct.
-    ALBEDO = base;
     ROUGHNESS = 0.9;
     METALLIC = 0.0;
 
@@ -242,8 +254,8 @@ void fragment() {
         float k = clamp(nd_px / nd_flat, DELUXE_FLOOR, DELUXE_CEIL);
         baked *= mix(1.0, k, editor_deluxe);
     }
-    EMISSION = base * (baked + vec3(editor_bake_ambient))
-        + texture(glow_tex, UV * uv_scale).rgb * glow_energy;
+    EMISSION = original_light(base, baked + vec3(editor_bake_ambient), texture(glow_tex, UV * uv_scale).rgb * glow_energy);
+    ALBEDO = base;
 ";
 
     private const string ShaderBody =
@@ -264,7 +276,7 @@ void fragment() {
         + ShaderBody
         + "}\n";
 
-    private const string MegaBatchBodyPrefix = @"
+    private const string MegaBatchBodyPrefix = OriginalLightFunctions + @"
 uniform sampler2DArray albedo_arr : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
 uniform sampler2DArray normal_arr : hint_normal, filter_linear_mipmap_anisotropic, repeat_enable;
 uniform sampler2DArray glow_arr : source_color, filter_linear_mipmap, repeat_enable;
@@ -295,7 +307,6 @@ void fragment() {
 
     private const string MegaBatchBodySuffix = @"
     vec3 base = t.rgb;
-    ALBEDO = base;
     ROUGHNESS = 0.9;
     METALLIC = 0.0;
 
@@ -323,7 +334,8 @@ void fragment() {
             glow_col = base * v_layers.w;
         }
     }
-    EMISSION = base * (baked + vec3(editor_bake_ambient)) + glow_col;
+    EMISSION = original_light(base, baked + vec3(editor_bake_ambient), glow_col);
+    ALBEDO = base;
 }
 ";
 
@@ -348,7 +360,7 @@ shader_type spatial;
     // Match LightmapShader's combine for normalized brush atlases. Both colour textures
     // here have source_color and the atlas contains *linear* samples. Recover display
     // values before the DarkPlaces multiply, including the 2x lightmap factor.
-    internal const string MapLightFunctions = Client.DisplayFramebuffer.ShaderFunctions + @"
+    internal const string MapLightFunctions = OriginalLightFunctions + @"
 global uniform float world_gamma_space;
 global uniform float world_lightmap_scale;
 global uniform vec3 map_tint;
@@ -434,7 +446,7 @@ void fragment() {
     if (map_lighting) {
         EMISSION = map_light(base, baked, glow);
     } else {
-        EMISSION = base * (baked + vec3(editor_bake_ambient)) + glow;
+        EMISSION = original_light(base, baked + vec3(editor_bake_ambient), glow);
     }
     ALBEDO = base;
 ";
@@ -528,7 +540,7 @@ void fragment() {
     if (map_lighting) {
         EMISSION = map_light(base, baked, glow_col);
     } else {
-        EMISSION = base * (baked + vec3(editor_bake_ambient)) + glow_col;
+        EMISSION = original_light(base, baked + vec3(editor_bake_ambient), glow_col);
     }
     ALBEDO = base;
 }

@@ -186,6 +186,8 @@ public partial class EffectSystem : Node3D
 
     // Lock-free static client world tracer shared by main-thread particle/decal/dlight/debris callers.
     private ITraceService? _mainWorldTrace;
+    /// <summary>Traces the static map on the main thread, without the server's entities or its lock. Null until a map is loaded.</summary>
+    internal TraceService? WorldTrace { get; private set; }
     private int _modernModeCvarVer = int.MinValue;
     private int _cachedModernMode;
 
@@ -230,6 +232,7 @@ public partial class EffectSystem : Node3D
 
         // Local debris sweeps the same static world on the main thread. Casings and Raptor
         // fragments are points; ordinary model gibs pass their QC hull to the same tracer.
+        WorldTrace = mainTrace;
         TraceResult TraceDebris(NVec3 from, NVec3 to, NVec3 halfSize)
             => mainTrace.Trace(from, -halfSize, halfSize, to, MoveFilter.WorldOnly, null);
         DebrisTrace trace = TraceDebris;

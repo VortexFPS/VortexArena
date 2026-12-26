@@ -234,7 +234,13 @@ public static class VxServers
             if (MultiplayerScreen.LegacyConnectRequested is { } legacy && VortexArena.Game.Legacy.LegacyData.IsConfigured(MenuState.Cvars))
                 legacy(old.Address);
             else
-                host.Menu?.Push(new DialogIncompatibleServer(old.Name, old.Address));
+            {
+                string who = MenuColorCodes.Strip(old.Name).Trim();
+                if (who.Length == 0) who = old.Address;
+                host.Ask("Xonotic server",
+                    $"{who}\n\nThis is a stock Xonotic server. Vortex Arena joins Xonotic servers in legacy compatibility mode automatically when Xonotic game data is configured.\n\nSet legacy_xonotic_data in the console to a Xonotic \"data\" folder, or pick a Vortex Arena server.",
+                    ("OK", () => { }));
+            }
             return;
         }
         Browser.Connect(address);

@@ -151,26 +151,37 @@ public struct MovementParameters
             ? full
             : _cvarNameCache.GetOrAdd((prefix, name), static k => k.Prefix + k.Name);
 
-    // Per-thread cache of FromCvars keyed on (ICvarService instance, ChangeVersion, prefix) so each player move
-    // pays 1 integer comparison instead of ~60 ConcurrentDictionary + CvarService lookups per player per tick.
-    // ThreadStatic isolates the listen-server sim worker from main-thread client prediction with zero locking.
-    private static class ThreadCvarCache
+    private struct CachedFromCvars
     {
-        [System.ThreadStatic] internal static ICvarService? Store;
-        [System.ThreadStatic] internal static int Version;
-        [System.ThreadStatic] internal static string? Prefix;
-        [System.ThreadStatic] internal static MovementParameters Value;
+        public ICvarService? Store;
+        public string? Prefix;
+        public int Version;
+        public MovementParameters Value;
     }
+
+    [System.ThreadStatic]
+    private static CachedFromCvars t_fromCvarsCache;
 
     public static MovementParameters FromCvars(string prefix = "sv_")
     {
-        ICvarService? cv = Api.Services?.Cvars;
-        int ver = cv?.ChangeVersion ?? 0;
-        if (ver != 0 && ReferenceEquals(cv, ThreadCvarCache.Store)
-            && ver == ThreadCvarCache.Version
-            && string.Equals(prefix, ThreadCvarCache.Prefix, System.StringComparison.Ordinal))
+        MovementParameters scratch = default;
+        return FromCvarsRef(ref scratch, prefix);
+    }
+
+    /// <summary>
+    /// Zero-copy counterpart to <see cref="FromCvars"/>: returns a <c>ref readonly</c> view directly into the
+    /// thread-local cache when valid, writing into <paramref name="scratch"/> only when cvar versioning is disabled.
+    /// </summary>
+    internal static ref readonly MovementParameters FromCvarsRef(ref MovementParameters scratch, string prefix = "sv_")
+    {
+        ICvarService? cvars = Api.Services?.Cvars;
+        int version = cvars?.ChangeVersion ?? 0;
+        if (version != 0
+            && ReferenceEquals(t_fromCvarsCache.Store, cvars)
+            && t_fromCvarsCache.Version == version
+            && string.Equals(t_fromCvarsCache.Prefix, prefix, System.StringComparison.Ordinal))
         {
-            return ThreadCvarCache.Value;
+            return ref t_fromCvarsCache.Value;
         }
 
         MovementParameters p = Defaults;
@@ -246,14 +257,20 @@ public struct MovementParameters
         // override the hull can set the fields after FromCvars().
         // (PlayerMins/PlayerMaxs already carry the Xonotic defaults via `Defaults`.)
 
-        if (ver != 0 && cv is not null)
+        if (version != 0 && cvars is not null && cvars.ChangeVersion == version)
         {
-            ThreadCvarCache.Store = cv;
-            ThreadCvarCache.Version = ver;
-            ThreadCvarCache.Prefix = prefix;
-            ThreadCvarCache.Value = p;
+            t_fromCvarsCache = new CachedFromCvars
+            {
+                Store = cvars,
+                Prefix = prefix,
+                Version = version,
+                Value = p,
+            };
+            return ref t_fromCvarsCache.Value;
         }
-        return p;
+
+        scratch = p;
+        return ref scratch;
     }
 
     /// <summary>
@@ -400,6 +417,29 @@ public struct MovementParameters
         if (predicted)
             return PredictionOverride ?? FromCvars();
         return PresetProvider?.Invoke(player) is { } v ? FromValues(v) : FromCvars();
+    }
+
+    /// <summary>
+    /// Zero-copy counterpart to <see cref="Resolve"/> for <see cref="PlayerPhysics.Move"/>: avoids copying the
+    /// ~200-byte parameter struct when reading from the thread-local cvar cache.
+    /// </summary>
+    internal static ref readonly MovementParameters ResolveRef(Entity player, bool predicted, ref MovementParameters scratch)
+    {
+        if (predicted)
+        {
+            if (OverrideStore.Prediction is { } ov)
+            {
+                scratch = ov;
+                return ref scratch;
+            }
+            return ref FromCvarsRef(ref scratch);
+        }
+        if (OverrideStore.Provider is { } provider && provider(player) is { } v)
+        {
+            scratch = FromValues(v);
+            return ref scratch;
+        }
+        return ref FromCvarsRef(ref scratch);
     }
 
     /// <summary>

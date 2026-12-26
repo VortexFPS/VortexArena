@@ -229,7 +229,15 @@ public sealed class ItemstimeMutator : MutatorBase
     public void Recompute()
     {
         if (Api.Services is null) return;
-        if (Api.Cvars.GetFloat("sv_itemstime") == 0f) { _times.Clear(); PublishTimes(); return; }
+        if (Api.Cvars.GetFloat("sv_itemstime") == 0f)
+        {
+            if (_times.Count != 0 || _published.Count != 0)
+            {
+                _times.Clear();
+                PublishTimes();
+            }
+            return;
+        }
 
         float now = Api.Clock.Time;
         Dictionary<string, string> classKey = ClassKeyMap();
@@ -269,6 +277,20 @@ public sealed class ItemstimeMutator : MutatorBase
             _times[kv.Key] = avail ? -t : t;
         }
 
-        PublishTimes();
+        Dictionary<string, float> prev = _published;
+        bool changed = prev.Count != _times.Count;
+        if (!changed)
+        {
+            foreach (var kv in _times)
+            {
+                if (!prev.TryGetValue(kv.Key, out float oldVal) || oldVal != kv.Value)
+                {
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        if (changed)
+            PublishTimes();
     }
 }

@@ -43,30 +43,22 @@ public sealed class PortoTickerMutator : MutatorBase
         if (_onStartFrame is not null) MutatorHooks.SvStartFrame.Remove(_onStartFrame);
     }
 
+    private readonly List<Entity> _playerScratch = new(32);
+
     // MUTATOR_HOOKFUNCTION(porto_ticker, SV_StartFrame):
     //   FOREACH_CLIENT(IS_PLAYER(it), it.porto_forbidden = max(0, it.porto_forbidden - 1));
     private bool OnStartFrame(ref MutatorHooks.SvStartFrameArgs args)
     {
         if (Api.Services is null) return false;
-        if (Api.Entities.All is { } all)
+        Api.Entities.FindByClass("player", _playerScratch);
+        for (int i = 0; i < _playerScratch.Count; i++)
         {
-            for (int i = 0, n = all.Count; i < n; i++)
-            {
-                Entity it = all[i];
-                if (it.IsFreed || (it.Flags & EntFlags.Client) == 0 || it.ClassName != "player") continue;
-                if (it is Player ply && ply.IsObserver) continue; // QC IS_PLAYER excludes observers
-                it.DecrementPortoForbidden(); // QC max(0, porto_forbidden - 1)
-            }
+            Entity it = _playerScratch[i];
+            if (it.IsFreed || (it.Flags & EntFlags.Client) == 0) continue;
+            if (it is Player ply && ply.IsObserver) continue; // QC IS_PLAYER excludes observers
+            it.DecrementPortoForbidden();
         }
-        else
-        {
-            foreach (Entity it in Api.Entities.FindByClass("player"))
-            {
-                if (it.IsFreed || (it.Flags & EntFlags.Client) == 0) continue;
-                if (it is Player ply && ply.IsObserver) continue; // QC IS_PLAYER excludes observers
-                it.DecrementPortoForbidden();
-            }
-        }
+        _playerScratch.Clear();
         return false;
     }
 }

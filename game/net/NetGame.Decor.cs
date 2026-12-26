@@ -311,7 +311,8 @@ public partial class NetGame
                 sceneSun: null,
                 keepCustomLights: keepCustomLights,
                 // Without prepared data this frame pauses anyway, as when a saved map opens.
-                overFrames: prepared is not null);
+                overFrames: prepared is not null,
+                editable: true);
         }
         if (!_editorDecorRenderer.Building) LabelShownDecor();
     }

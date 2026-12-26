@@ -377,10 +377,26 @@ public static class ItemPickupRules
     public static void ItemTouch(Entity item, Entity toucher)
     {
         // (1) loot in a NODROP brush / on a sky surface is removed on touch (QC ITEM_TOUCH_NEEDKILL).
-        if (item.ItemIsLoot && LootInNoDrop(item))
+        // Only test on an actual movement/world impact (TouchTrace active) or against a non-trigger toucher
+        // (players/world); trigger-vs-trigger overlap between stacked dropped items cannot hit world NODROP/sky
+        // and would otherwise trigger O(N^2) traces per tick when many dropped weapons overlap.
+        if (item.ItemIsLoot)
         {
-            RemoveItem(item);
-            return;
+            if (TouchTrace.TryGet(out TraceResult impact))
+            {
+                if ((impact.DpHitContents & NoDropContents) != 0
+                    || (impact.DpHitQ3SurfaceFlags & Q3SurfaceFlagSky) != 0
+                    || LootInNoDrop(item))
+                {
+                    RemoveItem(item);
+                    return;
+                }
+            }
+            else if (toucher.Solid != Solid.Trigger && LootInNoDrop(item))
+            {
+                RemoveItem(item);
+                return;
+            }
         }
 
         // (2) the QC gate: only a live, alive, non-owner picker, on a SOLID_TRIGGER item, past its spawnshield.

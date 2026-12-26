@@ -37,17 +37,16 @@ exporter takes a ZIP (`macos.zip`: a zip with `macos_template.app/` inside) whil
 the template binary directly. A raw Mach-O pinned for macOS hashes correctly, exists, and then aborts the
 export at "Creating app bundle". So the form is pinned in the lockfile and asserted here.
 
-WHAT --binary CAN AND CANNOT PROVE, because getting this wrong is worse than not checking:
+WHAT --binary PROVES, AND HOW IT HANDLES PRESETS WITHOUT MARKERS:
 
-Only the Windows presets have a REQUIRED marker: the mouse-input backport is the one patch that adds a
-string to the binary. The Linux and macOS templates carry patches too, but nothing a search can find, and
-inventing a required marker there would fail a perfectly good binary — the RAWINPUTHEADER mistake recorded
-in engine.lock.json, in its worst form.
+Since vortex6, every pinned platform (Windows, Linux x86_64, Linux ARM64, macOS) has a REQUIRED marker:
+the lost-device breadcrumb report text compiled into all release templates (plus GetRawInputBuffer on
+Windows from the mouse-input backport). Every preset also asserts the contamination canary (no dev
+material in the pck) so a leaked lockfile cannot turn the marker check into a tautology.
 
-So on Linux and macOS this mode asserts only the contamination canary (no dev material in the pck),
-which is real but says NOTHING about which engine went in. It prints that gap out loud and the final
-line reports content verification as PARTIAL rather than "passed". What actually guards those platforms is
---preset-config plus Godot's hard abort on a populated-but-missing template path.
+If a preset ever has no required marker, this mode asserts only the contamination canary, prints that
+gap out loud, and reports content verification as NOT CONTENT-VERIFIED rather than claiming the engine
+was proven.
 
 Exit 0 on pass, 1 on any failure, 2 on a usage or lockfile problem. Never exits 0 having checked nothing:
 an empty patch list or an unknown preset is an error, not a pass.
@@ -595,8 +594,7 @@ def check_binary(lock: dict, binary: Path, preset: str) -> tuple[list[str], bool
             failures.append(
                 f"{binary.name}: required marker '{marker}' is ABSENT.\n"
                 f"    This binary was built from the STOCK engine template, not the patched one, so it "
-                f"ships without the backports in tools/engine-patches/ — for the mouse-input backport "
-                f"that means the frame-cadence stutter while turning is back.\n"
+                f"ships without the patches in tools/engine-patches/.\n"
                 f"    Most likely cause: custom_template/release in export_presets.cfg is empty. Godot "
                 f"falls back to stock on an empty field WITHOUT failing the export, which is why this "
                 f"check exists (G10).")

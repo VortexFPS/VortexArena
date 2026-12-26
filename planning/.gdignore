@@ -1,0 +1,3 @@
+# Design docs, postmortems, and parity captures. Tell the Godot editor to skip this
+# tree so exports and editor scans don't generate *.import or *.gd.uid sidecars for
+# documentation images and standalone probe scripts.

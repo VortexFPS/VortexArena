@@ -57,9 +57,11 @@ public static partial class VmapMapBuilder
         private int _sampledBakeGen;
         private EditorShadowTrace? _shadowTrace;
         private Node3D? _stagedRoot;
+        private Node3D? _stagedShadowRoot;
         private Node3D? _stagedPortalRoot;
         private List<((int X, int Y, int Z) Key, CellPart Part)>? _stagedLiveCells;
         private Dictionary<(int X, int Y, int Z), (Node3D Node, CellPart[] Parts)>? _stagedCellNodes;
+        private Dictionary<(int X, int Y, int Z), MeshInstance3D>? _stagedShadowNodes;
         private Dictionary<(int X, int Y, int Z), (int TriCount, ulong HashSum)>? _stagedPortalCellHashes;
         private Dictionary<(int X, int Y, int Z), (int TriCount, ulong HashSum)>? _stagedLiquidSurfaceHashes;
         private (int Count, ulong HashSum) _stagedLiquidBrushHash;
@@ -323,11 +325,13 @@ public static partial class VmapMapBuilder
             if (_stagedRoot is not null && GodotObject.IsInstanceValid(_stagedRoot))
                 _stagedRoot.QueueFree();
             _stagedRoot = null;
+            _stagedShadowRoot = null;
             if (_stagedPortalRoot is not null && GodotObject.IsInstanceValid(_stagedPortalRoot) && _stagedPortalRoot.GetParent() is null)
                 _stagedPortalRoot.QueueFree();
             _stagedPortalRoot = null;
             _stagedLiveCells = null;
             _stagedCellNodes = null;
+            _stagedShadowNodes = null;
             _stagedPortalCellHashes = null;
             _stagedLiquidSurfaceHashes = null;
             _stagedLiquidBrushHash = default;
@@ -481,9 +485,11 @@ public static partial class VmapMapBuilder
             }
 
             _stagedRoot = new Node3D { Name = "VmapWorld" };
+            _stagedShadowRoot = null;
             _stagedPortalRoot = new Node3D { Name = "Portals" };
             _stagedLiveCells = new List<((int X, int Y, int Z) Key, CellPart Part)>(output.OrderedCells.Length);
             _stagedCellNodes = new Dictionary<(int X, int Y, int Z), (Node3D Node, CellPart[] Parts)>(output.OrderedCells.Length);
+            _stagedShadowNodes = new Dictionary<(int X, int Y, int Z), MeshInstance3D>();
             _stagedPortalCellHashes = new Dictionary<(int X, int Y, int Z), (int TriCount, ulong HashSum)>();
             _stagedLiquidSurfaceHashes = new Dictionary<(int X, int Y, int Z), (int TriCount, ulong HashSum)>();
             _stagedLiquidBrushHash = ComputeLiquidBrushHash(Document);
@@ -525,6 +531,8 @@ public static partial class VmapMapBuilder
                     if (Stopwatch.GetElapsedTime(start).TotalMilliseconds >= budgetMs)
                         return false;
                 }
+                if (_stagedShadowNodes is not null)
+                    RebuildShadowBlocks(_stagedRoot, LitRequested, _stagedCellNodes, _stagedShadowNodes, ref _stagedShadowRoot);
 
                 foreach ((VmapSurface surface, bool isDecor, int submodel, VmapEntity? owner) in _output.PortalSurfaces)
                 {
@@ -568,9 +576,14 @@ public static partial class VmapMapBuilder
             LiveCells.Clear();
             LiveCells.AddRange(_stagedLiveCells);
             _liveCellNodes.Clear();
+            _liveShadowNodes.Clear();
+            _liveShadowRoot = _stagedShadowRoot;
             _coveredVisible = true;
             foreach (var kv in _stagedCellNodes)
                 _liveCellNodes[kv.Key] = kv.Value;
+            if (_stagedShadowNodes is not null)
+                foreach (var kv in _stagedShadowNodes)
+                    _liveShadowNodes[kv.Key] = kv.Value;
             _livePortalCellHashes.Clear();
             foreach (var kv in _stagedPortalCellHashes)
                 _livePortalCellHashes[kv.Key] = kv.Value;
@@ -594,8 +607,10 @@ public static partial class VmapMapBuilder
 
             Node3D root = _stagedRoot;
             _stagedRoot = null;
+            _stagedShadowRoot = null;
             _stagedLiveCells = null;
             _stagedCellNodes = null;
+            _stagedShadowNodes = null;
             _stagedPortalCellHashes = null;
             _stagedLiquidSurfaceHashes = null;
             _stagedLiquidBrushHash = default;
@@ -1264,6 +1279,7 @@ public static partial class VmapMapBuilder
                     worldRoot.AddChild(kv.Value.Node);
                     _liveCellNodes[kv.Key] = kv.Value;
                 }
+                RebuildDirtyShadowBlocks(worldRoot, _dirtyCells, LitRequested);
                 int addedCount = _stagedLiveCells.Count;
                 LiveCells.AddRange(_stagedLiveCells);
                 _stagedRoot.QueueFree();

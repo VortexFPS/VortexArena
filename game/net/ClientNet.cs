@@ -839,6 +839,8 @@ public sealed class ClientNet : IDisposable
                     Weather = weather;
                 break;
             case NetControl.EditorOp: HandleEditorOp(ref r); break;
+            case NetControl.EditorSnapshot: HandleEditorSnapshot(ref r); break;
+            case NetControl.EditorUndoState: HandleEditorUndoState(ref r); break;
             case NetControl.ModFrame: HandleModFrame(data.ToArray()); break;
             case NetControl.JoinNotice:
                 if (Accepted && JoinNotice.Read(ref r) is { } notice)
@@ -1345,6 +1347,76 @@ public sealed class ClientNet : IDisposable
     public event Action<string>? EditorOpReceived;
 
     /// <summary>
+    /// Raised with a complete compressed <see cref="VortexArena.Formats.Vmap.VmapSnapshotWire"/> document
+    /// snapshot sent by an editor host when joining a co-editing session.
+    /// </summary>
+    public event Action<byte[]>? EditorSnapshotReceived;
+
+    private readonly VortexArena.Formats.Vmap.VmapSnapshotWire.Reassembler _editorSnapshot = new();
+    private byte[]? _pendingEditorSnapshot;
+
+    /// <summary>True while a multi-chunk <see cref="NetControl.EditorSnapshot"/> transfer is in flight.</summary>
+    public bool IsReceivingEditorSnapshot => _editorSnapshot.IsReceiving;
+
+    /// <summary>Take any snapshot that arrived before <see cref="EditorSnapshotReceived"/> was wired.</summary>
+    public byte[]? TakePendingEditorSnapshot()
+    {
+        byte[]? snap = _pendingEditorSnapshot;
+        _pendingEditorSnapshot = null;
+        return snap;
+    }
+
+    private void HandleEditorSnapshot(ref BitReader r)
+    {
+        byte flags = (byte)r.ReadByte();
+        int totalBytes = (flags & VortexArena.Formats.Vmap.VmapSnapshotWire.FlagFirst) != 0 ? r.ReadLong() : 0;
+        int chunkLen = r.ReadUShort();
+        ReadOnlySpan<byte> chunk = r.ReadBytes(chunkLen);
+        if (r.BadRead)
+        {
+            _editorSnapshot.Reset();
+            return;
+        }
+
+        if (!_editorSnapshot.Feed(flags, totalBytes, chunk, out byte[]? completed, out string? error))
+        {
+            VortexArena.Common.Diagnostics.Log.Warn($"editor: dropped malformed host snapshot chunk ({error})");
+            return;
+        }
+
+        if (completed is null)
+            return;
+
+        if (EditorSnapshotReceived is { } handler)
+            handler(completed);
+        else
+            _pendingEditorSnapshot = completed;
+    }
+
+    /// <summary>Raised when the server updates this co-editor guest's personal undo/redo stack state.</summary>
+    public event Action<bool, bool, string?, string?>? EditorUndoStateReceived;
+
+    public bool GuestCanUndo { get; private set; }
+    public bool GuestCanRedo { get; private set; }
+    public string? GuestUndoLabel { get; private set; }
+    public string? GuestRedoLabel { get; private set; }
+
+    private void HandleEditorUndoState(ref BitReader r)
+    {
+        byte flags = (byte)r.ReadByte();
+        string undoLabel = r.ReadString();
+        string redoLabel = r.ReadString();
+        if (r.BadRead)
+            return;
+
+        GuestCanUndo = (flags & 1) != 0;
+        GuestCanRedo = (flags & 2) != 0;
+        GuestUndoLabel = string.IsNullOrEmpty(undoLabel) ? null : undoLabel;
+        GuestRedoLabel = string.IsNullOrEmpty(redoLabel) ? null : redoLabel;
+        EditorUndoStateReceived?.Invoke(GuestCanUndo, GuestCanRedo, GuestUndoLabel, GuestRedoLabel);
+    }
+
+    /// <summary>
     /// Longest op line we will reassemble. An op that large is not something a mapper produced, and without a
     /// ceiling a hostile server could grow this buffer for as long as it liked by never clearing the
     /// more-to-come flag.
@@ -1629,7 +1701,8 @@ public sealed class ClientNet : IDisposable
             _ownerTime = serverTime;
             Health = health;
             Armor = armor;
-            ActiveWeaponId = activeWeaponId;
+            // A server mod may add weapons this client has never heard of; to it, such a one is no weapon.
+            ActiveWeaponId = activeWeaponId < Registry<Weapon>.Count ? activeWeaponId : -1;
             RespawnTimeStat = respawnTimeStat;
             OwnerPressedKeys = ownerPressedKeys;
             PunchAngle = punchAngle;

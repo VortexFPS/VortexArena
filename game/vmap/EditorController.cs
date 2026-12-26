@@ -190,6 +190,42 @@ public sealed partial class EditorController : Node3D
     public Func<IVmapOp, bool>? OpSubmit { get; set; }
 
     /// <summary>
+    /// Where Undo goes when this editor is a GUEST in a co-editing session. Null on the host and in solo mode
+    /// (local <see cref="VmapEditSession.Undo"/> runs directly). On a guest, submits <c>editor_undo</c> to the
+    /// server so only this guest's own edits are undone without diverging from the host.
+    /// </summary>
+    public Func<bool>? UndoSubmit { get; set; }
+
+    /// <summary>Guest counterpart of <see cref="UndoSubmit"/> for Redo (<c>editor_redo</c>).</summary>
+    public Func<bool>? RedoSubmit { get; set; }
+
+    private bool _remoteCanUndo;
+    private bool _remoteCanRedo;
+    private string? _remoteUndoLabel;
+    private string? _remoteRedoLabel;
+
+    /// <summary>Update the guest's HUD undo/redo availability from the server's authoritative per-client stack.</summary>
+    public void SetRemoteUndoState(bool canUndo, bool canRedo, string? undoLabel, string? redoLabel)
+    {
+        _remoteCanUndo = canUndo;
+        _remoteCanRedo = canRedo;
+        _remoteUndoLabel = undoLabel;
+        _remoteRedoLabel = redoLabel;
+    }
+
+    /// <summary>Whether an edit undo step is currently available (authoritative remote stack on guests, local journal on host).</summary>
+    public bool CanUndo => UndoSubmit is not null ? _remoteCanUndo : (_session?.CanUndo ?? false);
+
+    /// <summary>Whether an edit redo step is currently available (authoritative remote stack on guests, local journal on host).</summary>
+    public bool CanRedo => RedoSubmit is not null ? _remoteCanRedo : (_session?.CanRedo ?? false);
+
+    /// <summary>Description of the next edit that Undo will revert, if any.</summary>
+    public string? UndoLabel => UndoSubmit is not null ? _remoteUndoLabel : _session?.UndoLabel;
+
+    /// <summary>Description of the next edit that Redo will re-apply, if any.</summary>
+    public string? RedoLabel => RedoSubmit is not null ? _remoteRedoLabel : _session?.RedoLabel;
+
+    /// <summary>
     /// True when the last <see cref="Commit"/> was submitted rather than applied. Callers that read what an
     /// op CREATED check this: nothing exists yet on a guest, so selecting the result would select id 0.
     /// </summary>
@@ -3086,6 +3122,24 @@ public sealed partial class EditorController : Node3D
         if (_session is null)
             return false;
 
+        if (UndoSubmit is { } submitUndo)
+        {
+            if (SelectionUndoEnabled && _session.CanUndoSelection)
+            {
+                if (_session.UndoSelection())
+                {
+                    kind = VmapUndoStepKind.Selection;
+                    UpdateHandles();
+                    Log.Info($"undo selection: {_session.SelectionRedoLabel ?? "selection"}");
+                    return true;
+                }
+            }
+            if (!submitUndo())
+                return false;
+            kind = VmapUndoStepKind.Edit;
+            return true;
+        }
+
         if (SelectionUndoEnabled)
         {
             if (!_session.UndoWithSelection(out kind))
@@ -3122,6 +3176,24 @@ public sealed partial class EditorController : Node3D
         kind = VmapUndoStepKind.None;
         if (_session is null)
             return false;
+
+        if (RedoSubmit is { } submitRedo)
+        {
+            if (SelectionUndoEnabled && _session.CanRedoSelection)
+            {
+                if (_session.RedoSelection())
+                {
+                    kind = VmapUndoStepKind.Selection;
+                    UpdateHandles();
+                    Log.Info($"redo selection: {_session.SelectionUndoLabel ?? "selection"}");
+                    return true;
+                }
+            }
+            if (!submitRedo())
+                return false;
+            kind = VmapUndoStepKind.Edit;
+            return true;
+        }
 
         if (SelectionUndoEnabled)
         {

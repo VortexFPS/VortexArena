@@ -33,8 +33,21 @@ public static class PlayerSoundResolver
 
     // Parsed manifests, keyed by their VFS vpath (default.sounds + each model's .sounds). null = parsed-but-absent.
     private static readonly object _gate = new();
+    private static int _generation;
     private static readonly Dictionary<string, Dictionary<string, CachedSound>?> _cache =
         new(StringComparer.Ordinal);
+
+    internal static void Invalidate(VirtualFileSystem vfs)
+    {
+        lock (_gate)
+        {
+            if (ReferenceEquals(_vfs, vfs))
+            {
+                _generation++;
+                _cache.Clear();
+            }
+        }
+    }
 
     private static VirtualFileSystem? _vfs;
 
@@ -50,6 +63,7 @@ public static class PlayerSoundResolver
         lock (_gate)
         {
             _vfs = vfs;
+            _generation++;
             _cache.Clear();
         }
         Sounds.ModelSoundResolver = vfs is null ? null : Resolve;
@@ -168,11 +182,13 @@ public static class PlayerSoundResolver
     private static Dictionary<string, CachedSound>? GetManifest(string vpath)
     {
         VirtualFileSystem? vfs;
+        int gen;
         lock (_gate)
         {
             if (_cache.TryGetValue(vpath, out Dictionary<string, CachedSound>? cached))
                 return cached;
             vfs = _vfs;
+            gen = _generation;
         }
 
         Dictionary<string, CachedSound>? map = null;
@@ -210,7 +226,7 @@ public static class PlayerSoundResolver
 
         lock (_gate)
         {
-            if (ReferenceEquals(_vfs, vfs))
+            if (ReferenceEquals(_vfs, vfs) && _generation == gen)
                 _cache[vpath] = map;
         }
         return map;

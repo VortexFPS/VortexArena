@@ -75,8 +75,9 @@ public partial class Entity
     /// </summary>
     public Action<Entity, Entity?>? ProjectileDamage;
 
-    // QC stored these on actor.(weaponentity); here a tiny per-slot table on the actor entity.
-    // Lazily created so non-player entities (projectiles) never pay for it.
+    // QC stored these on actor.(weaponentity); here slot 0 (used by every actor) lives in a direct field
+    // to avoid per-tick dictionary lookup/allocation, with a lazy table for any extra slots.
+    private WeaponSlotState? _slot0;
     private Dictionary<int, WeaponSlotState>? _weaponSlots;
 
     /// <summary>
@@ -85,6 +86,8 @@ public partial class Entity
     /// </summary>
     public WeaponSlotState WeaponState(WeaponSlot slot)
     {
+        if (slot.Index == 0)
+            return _slot0 ??= new WeaponSlotState();
         _weaponSlots ??= new Dictionary<int, WeaponSlotState>(2);
         if (!_weaponSlots.TryGetValue(slot.Index, out var s))
         {
@@ -97,22 +100,26 @@ public partial class Entity
     /// <summary>Run <paramref name="action"/> over every populated weapon slot (QC <c>for(slot…)</c> resets).</summary>
     public void ForEachWeaponSlot(Action<WeaponSlotState> action)
     {
+        if (_slot0 is not null) action(_slot0);
         if (_weaponSlots is null) return;
         foreach (var s in _weaponSlots.Values) action(s);
     }
 
-    /// <summary>Zero-allocation check for whether any populated weapon slot holds an active grappling hook.</summary>
+    /// <summary>Zero-allocation check whether any populated weapon slot holds an active grapple hook.</summary>
     public bool HasActiveHook()
     {
+        if (_slot0?.Hook is not null) return true;
         if (_weaponSlots is null) return false;
         foreach (var s in _weaponSlots.Values)
             if (s.Hook is not null) return true;
         return false;
     }
 
-    /// <summary>Zero-allocation per-tick countdown for <see cref="WeaponSlotState.PortoForbidden"/>.</summary>
+    /// <summary>Zero-allocation decrement of <see cref="WeaponSlotState.PortoForbidden"/> on every populated slot.</summary>
     public void DecrementPortoForbidden()
     {
+        if (_slot0 is not null && _slot0.PortoForbidden > 0)
+            _slot0.PortoForbidden -= 1;
         if (_weaponSlots is null) return;
         foreach (var s in _weaponSlots.Values)
             if (s.PortoForbidden > 0) s.PortoForbidden -= 1;

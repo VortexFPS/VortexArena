@@ -562,6 +562,16 @@ public static class Vx
         t.SetColor("selection_color", "LineEdit", A(Blue, 0.5f));
         t.SetFontSize("font_size", "LineEdit", Fs(19));
 
+        t.SetStylebox("normal", "TextEdit", box);
+        t.SetStylebox("focus", "TextEdit", boxOn);
+        t.SetStylebox("read_only", "TextEdit", box);
+        t.SetColor("font_color", "TextEdit", Frost);
+        t.SetColor("font_readonly_color", "TextEdit", ChipText);
+        t.SetColor("font_placeholder_color", "TextEdit", Muted);
+        t.SetColor("caret_color", "TextEdit", Frost);
+        t.SetColor("selection_color", "TextEdit", A(Blue, 0.5f));
+        t.SetFontSize("font_size", "TextEdit", Fs(17));
+
         foreach (string type in new[] { "VScrollBar", "HScrollBar" })
         {
             var track = new StyleBoxFlat { BgColor = Light(0.06f) };

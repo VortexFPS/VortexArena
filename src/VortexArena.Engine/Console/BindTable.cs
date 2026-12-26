@@ -60,6 +60,23 @@ public static class BindTable
 
     private static readonly Dictionary<string, string> _releaseCommands = new(StringComparer.OrdinalIgnoreCase);
 
+    // Keys currently holding +hook via the context-aware +weapon_last_or_hook bind, so a release always frees the
+    // hook cleanly even if offhand hook state changes while the key is held down.
+    private static readonly HashSet<string> _contextHookKeys = new(StringComparer.OrdinalIgnoreCase);
+
+    private static volatile Func<bool>? _offhandHookEnabled;
+
+    /// <summary>
+    /// Host-supplied predicate indicating whether the offhand grappling hook mutator (<c>g_grappling_hook</c>)
+    /// is active in the current match. Drives <c>+weapon_last_or_hook</c>: when true the key holds <c>+hook</c>,
+    /// otherwise pressing it fires <c>weapon_last</c>.
+    /// </summary>
+    public static Func<bool>? OffhandHookEnabled
+    {
+        get => _offhandHookEnabled;
+        set => _offhandHookEnabled = value;
+    }
+
     // held-button state (cl_input.c kbutton_t), pressed/released by +/- commands. Each remembers WHICH keys hold
     // it (DP KeyDown/KeyUp), so releasing one of two keys bound to the same +command leaves the button down.
     private static readonly KeyButton _fwd = new(), _back = new(), _left = new(), _right = new(), _up = new(),
@@ -193,6 +210,8 @@ public static class BindTable
             _orderedSnapshot = null;
             System.Threading.Volatile.Write(ref _version, _version + 1);
             _releaseCommands.Clear();
+            _contextHookKeys.Clear();
+            OffhandHookEnabled = null;
         }
         ReleaseAll();
         SetStick(0f, 0f);
@@ -211,11 +230,16 @@ public static class BindTable
     {
         if (key is null)
             return;
+        bool releaseContextHook = false;
         string? release = null;
         string? command = null;
         lock (_tableLock)
         {
-            if (!pressed && _releaseCommands.Remove(key, out release))
+            if (!pressed && _contextHookKeys.Remove(key))
+            {
+                releaseContextHook = true;
+            }
+            else if (!pressed && _releaseCommands.Remove(key, out release))
             {
                 // Run release command outside _tableLock below so re-entrant bind/unbind commands cannot deadlock.
             }
@@ -224,6 +248,11 @@ public static class BindTable
                 return;
             }
         }
+        if (releaseContextHook)
+        {
+            _hook.Release(key);
+            return;
+        }
         if (release is not null)
         {
             runCommand(release);
@@ -231,6 +260,26 @@ public static class BindTable
         }
         if (string.IsNullOrEmpty(command))
             return;
+
+        // Context-aware bind: acts as held +hook while offhand grappling hook is enabled, otherwise switches to
+        // last weapon on press (Vortex Default's E bind).
+        if (command.Equals("+weapon_last_or_hook", StringComparison.OrdinalIgnoreCase))
+        {
+            if (pressed)
+            {
+                if (OffhandHookEnabled?.Invoke() == true)
+                {
+                    lock (_tableLock)
+                        _contextHookKeys.Add(key);
+                    _hook.Press(key);
+                }
+                else
+                {
+                    runCommand("weapon_last");
+                }
+            }
+            return;
+        }
 
         if (command[0] == '+' || command[0] == '-')
         {
@@ -283,6 +332,8 @@ public static class BindTable
     /// pauses so a key held at that moment doesn't stay "down" once input resumes.</summary>
     public static void ReleaseAll()
     {
+        lock (_tableLock)
+            _contextHookKeys.Clear();
         foreach (KeyButton b in AllButtons)
             b.Clear();
     }

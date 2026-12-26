@@ -152,6 +152,7 @@ public sealed class SimulationLoop
             Gravity = 800f,
             Entities = () => _entities.All,
             EntitiesInBox = _entities.EntitiesInBox, // D1: grid broadphase for the trigger-touch pass
+            TriggersInBox = _entities.TriggerEntitiesInBox,
             SetOriginEpoch = () => _entities.SetOriginEpoch,
             PlaySound = (e, ch, sample) => _services.SoundImpl.Play(e, ch, sample),
         };
@@ -171,6 +172,7 @@ public sealed class SimulationLoop
             Gravity = 800f,
             Entities = () => _entities.All,
             EntitiesInBox = _entities.EntitiesInBox, // D1: grid broadphase for the trigger-touch pass
+            TriggersInBox = _entities.TriggerEntitiesInBox,
             SetOriginEpoch = () => _entities.SetOriginEpoch,
         };
         FrameTime = TicRate;
@@ -307,12 +309,15 @@ public sealed class SimulationLoop
         // snapshot count: entities spawned during this pass move next tick (DP's delayprojectiles
         // behavior — newly spawned ents don't run their move the frame they appear).
         int count = all.Count;
+        float frameEnd = Time + FrameTime;
         using (Prof.Sample("sim.integrate"))
         for (int i = 0; i < count; i++)
         {
             Entity e = all[i];
             if (e.IsFreed) continue;
             if (IsClient(e)) continue; // clients handled above
+            if (e.MoveType == MoveType.None && (e.NextThink <= 0f || e.NextThink > frameEnd))
+                continue;
             MoveTypePhysics.RunEntity(_physics, e, _runThink);
         }
 

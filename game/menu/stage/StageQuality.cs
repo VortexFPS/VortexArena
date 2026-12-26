@@ -121,9 +121,13 @@ public sealed partial class MenuStage
         Visible = false;
         DropStills();
         SetProcess(false);
+        FreeResources();
         if (_counted) s_alive--;
         if (s_alive <= 0)
+        {
             ClearCachedStageWorld();
+            ClientSettings.SetMenuScene(MenuState.Cvars, false);
+        }
         if (s_alive > 0 || s_before is not { } b)
             return;
         Viewport vp = GetViewport();

@@ -33,6 +33,7 @@ public partial class PlayerModel : Node3D
     private int _skel;
 
     private PlayerAnimation _animation = null!;
+    private PlayerCorpse _corpse = null!;
 
     // 3.3: off-screen / distant pose-cull state (gated by cl_pose_cull at the call site). The notifier tracks
     // whether this model is on-screen; when culling is enabled we skip the interop pose PUSH for an off-screen
@@ -51,6 +52,7 @@ public partial class PlayerModel : Node3D
     // is in the same space as the posed bones (worldGodot[]); PushBones sets its local transform from the
     // resolved BoneWeapon. Null when the weapon bone is unresolved (the caller falls back to old behavior).
     private Node3D? _tagWeapon;
+    private bool _limp;
     private int _boneWeaponIndex; // 0-based index into the Skeleton3D bones (BoneWeapon - 1); -1 = unresolved
 
     /// <summary>The marker tracking the resolved weapon bone, or null when the bone is unresolved / not skeletal.
@@ -135,6 +137,9 @@ public partial class PlayerModel : Node3D
         _skinPushed = null;
         _bonePushed = null;
         _animation?.Reset();
+        if (_animation is not null) _corpse = new PlayerCorpse(_animation);
+        _limp = false;
+        _pendingEntity = null!;
     }
 
     internal void PrepareForReuse(string shellName)
@@ -153,6 +158,9 @@ public partial class PlayerModel : Node3D
         _bonePushed = null;
         _farPhase = (_farPhaseSeq++) & 1;
         _animation?.Reset();
+        if (_animation is not null) _corpse = new PlayerCorpse(_animation);
+        _limp = false;
+        _pendingEntity = null!;
     }
 
     private bool _needsRebindAfterTreeEnter;
@@ -206,6 +214,8 @@ public partial class PlayerModel : Node3D
     // the placeholder is what invalidates that cache once the real meshes arrive.
     private static readonly BoxMesh PlaceholderMesh = new() { Size = new Vector3(24f, 56f, 24f) };
     private static readonly StandardMaterial3D PlaceholderMaterial = new() { AlbedoColor = new Color(0.6f, 0.6f, 0.65f) };
+    /// <summary>True for the box every player shares while its model loads: nobody may free it.</summary>
+    internal static bool IsPlaceholder(Resource r) => ReferenceEquals(r, PlaceholderMesh) || ReferenceEquals(r, PlaceholderMaterial);
     private MeshInstance3D? _placeholder;
     private Node3D? _bodyRoot;
 
@@ -283,11 +293,9 @@ public partial class PlayerModel : Node3D
         // unconditionally re-enables set_process_internal(true).
         SetupDirectSkinning(iqmRoot, skel);
         AddChild(iqmRoot);
-        if (_directSkinningActive)
-        {
-            skel.SetProcessInternal(false);
-            skel.SetProcess(false);
-        }
+        // A streamed model gets here while this node is already in the tree. Its meshes have just entered, which made
+        // Godot drop their skeleton, and our own _EnterTree will not run again to notice: they would stay in the bind pose.
+        RebindDirectSkinning();
         (GetParent() as EntityNode)?.BumpModelGeneration();
         var model = new IqmSkeletalModel(iqm);
         _mgr = new SkeletonManager();
@@ -301,6 +309,7 @@ public partial class PlayerModel : Node3D
         _player = new PlayerSkeleton(_mgr, model, cfg);
 
         _animation = new PlayerAnimation(iqm, groups, cfg.BoneUpperBody > 0);
+        _corpse = new PlayerCorpse(_animation);
 
         // QW1: wire the weapon-tag marker once the poser knows the resolved weapon bone. BoneWeapon is a 1-based
         // bonenum (0 = unresolved); the Skeleton3D bones are 0-based in the SAME order, so the index is
@@ -326,6 +335,9 @@ public partial class PlayerModel : Node3D
         _farPhase = (_farPhaseSeq++) & 1;
     }
 
+    /// <summary>A ragdoll moves this player, who may lie some way from their origin.</summary>
+    public bool Limp => _limp;
+
     /// <summary>
     /// Pose the skeleton for this frame from the entity's movement + view pitch. <paramref name="dt"/> advances
     /// the legs clip. Call once per rendered frame from <c>ClientWorld._Process</c>.
@@ -338,20 +350,26 @@ public partial class PlayerModel : Node3D
     /// default so existing callers (the <c>--skeleton-smoke</c> test) keep cull OFF and push every frame.
     /// </para>
     /// </summary>
+    /// <param name="ground">Finds the floor for the boots of walking players; flat ground without it.</param>
+    /// <param name="riding">The player stands on a moving lift or train (see <see cref="PlayerGait.Body"/>).</param>
+    /// <param name="ragdolls">What dead players fall on; they play their death clip without it.</param>
     /// <param name="hidden">The model is not drawn at all this frame (the caller hid the node: a player
     /// outside the server's view set, or the one the camera sits inside). Its clocks still advance, but the
     /// pose is neither synthesised nor sent - see the note where the push is decided.</param>
     public void Pose(Entity e, float dt, bool cullEnabled = false, bool isLocal = false,
         float distSqToView = 0f, float cullDistSq = 0f, float serverNow = float.NaN,
-        bool hidden = false, float blendTime = 0.05f, float moveBlend = 0.11f)
+        bool hidden = false, float blendTime = 0.05f, float moveBlend = 0.11f,
+        bool proceduralLegs = true, GroundProbe? ground = null, bool riding = false, RagdollStage? ragdolls = null)
     {
-        if (!PreparePose(e, dt, cullEnabled, isLocal, distSqToView, cullDistSq, serverNow, hidden, blendTime, moveBlend))
+        if (!PreparePose(e, dt, cullEnabled, isLocal, distSqToView, cullDistSq, serverNow, hidden, blendTime, moveBlend,
+                proceduralLegs, ground, riding, ragdolls))
             return;
         using (FrameProfiler.Scope("cw.player.pose"))
             ComputePoseCpu();
         FlushBones();
     }
 
+    private Entity _pendingEntity = null!;
     private SkeletonAnim _pendingLower;
     private SkeletonAnim _pendingUpper;
     private float _pendingAimPitch;
@@ -362,7 +380,8 @@ public partial class PlayerModel : Node3D
     /// should run this frame.</summary>
     internal bool PreparePose(Entity e, float dt, bool cullEnabled = false, bool isLocal = false,
         float distSqToView = 0f, float cullDistSq = 0f, float serverNow = float.NaN,
-        bool hidden = false, float blendTime = 0.05f, float moveBlend = 0.11f)
+        bool hidden = false, float blendTime = 0.05f, float moveBlend = 0.11f,
+        bool proceduralLegs = true, GroundProbe? ground = null, bool riding = false, RagdollStage? ragdolls = null)
     {
         // Render the networked per-entity alpha (Cloaked / fades) when visible, before the skeletal early-out so
         // a non-skeletal static prop / streaming placeholder also fades. Skipped while hidden (PVS-culled or
@@ -373,11 +392,26 @@ public partial class PlayerModel : Node3D
         if (!Active) return false;
 
         bool dead = e.DeadState is DeadFlag.Dying or DeadFlag.Dead || (e.Health <= 0f && e.MaxHealth > 0f);
+        if (dead && _corpse.NotYet(e, ragdolls))
+            dead = false;
         if (!dead)
             _deadPoseFrozen = false;
+        bool limp;
+        using (FrameProfiler.Scope("cw.player.ragdoll"))
+            limp = _corpse.Advance(e, dead, dt, ragdolls);
+        if (limp != _limp)
+        {
+            _limp = limp;
+            _deadPoseFrozen = false;
+            _forcePush = true;
+        }
+        bool last = _corpse.WantsLivePose; // the pose they died in, even if nobody is looking
         // Resolve the animation tracks even when culled so the next visible pose has current
         // clip times and transitions. Skip the skeleton build and upload when nothing is drawn.
-        var (lower, upper) = _animation.Pose(e, dead, FrozenHold, dt, serverNow, blendTime, moveBlend);
+        SkeletonAnim lower, upper;
+        using (FrameProfiler.Scope("cw.player.gait"))
+            (lower, upper) = _animation.Pose(e, dead && !last, FrozenHold, dt, serverNow, blendTime, moveBlend,
+                proceduralLegs, hidden ? null : ground, riding); // nobody sees where a hidden player's boots land
         bool doPush;
         if (hidden) doPush = false;
         else if (dead && _deadPoseFrozen && _animation.DeadPoseSettled && !_forcePush) doPush = false;
@@ -387,7 +421,7 @@ public partial class PlayerModel : Node3D
         else if (cullDistSq > 0f && distSqToView > cullDistSq) doPush = ((_frameTick & 1) == _farPhase);
         else doPush = true;
         _frameTick++;
-        if (!doPush)
+        if (!doPush && !last || limp && _corpse.Still(e) && !_forcePush)
             return false;
 
         int n = _boneCount >= 0 ? _boneCount : (_boneCount = _skeleton.GetBoneCount());
@@ -405,10 +439,11 @@ public partial class PlayerModel : Node3D
         // — read that. The local player's own body (third-person crosshair-chase) is bound to a direct entity that
         // never passed through that choke point, so its pitch still rides Angles.X and ViewPitch is 0; fall back to
         // Angles.X there. The two are never both non-zero, so this can't double-count.
+        _pendingEntity = e;
         _pendingLower = lower;
         _pendingUpper = upper;
         _pendingAimPitch = e.ViewPitch != 0f ? e.ViewPitch : e.Angles.X;
-        _pendingDead = dead;
+        _pendingDead = dead && !last;
         return true;
     }
 
@@ -416,16 +451,22 @@ public partial class PlayerModel : Node3D
     /// forward kinematics, Quake->Godot conjugation, and skin-bind multiplies for active weighted slots.</summary>
     internal void ComputePoseCpu()
     {
-        _player.FromAnimation(_pendingLower, _pendingUpper, _pendingAimPitch, _pendingDead, _animation);
-
         int n = _boneCount;
         Transform3D[] worldGodot = _worldGodot!;
 
         // Single O(N) topological forward pass for all bone model-space transforms (avoids O(N*depth)
         // repeated ancestor chain walks inside GetBoneAbs), then direct algebraic Quake->Godot similarity
         // transform M * W * M^-1 where M(x,y,z) = (x,z,-y) with 0 matrix multiplies!
-        Span<BoneMatrix> absBones = n <= 256 ? stackalloc BoneMatrix[n] : new BoneMatrix[n];
-        _player.ComputeAllBoneAbs(absBones);
+        ReadOnlySpan<BoneMatrix> absBones;
+        if (_limp) absBones = _corpse.Bones(_pendingEntity);
+        else
+        {
+            // Kept for the moment the player dies.
+            BoneMatrix[] pose = _corpse.Next(n);
+            _player.FromAnimation(_pendingLower, _pendingUpper, _pendingAimPitch, _pendingDead, _animation);
+            _player.ComputeAllBoneAbs(pose);
+            absBones = pose;
+        }
         for (int i = 0; i < n; i++)
         {
             ref readonly BoneMatrix abs = ref absBones[i];
@@ -463,9 +504,10 @@ public partial class PlayerModel : Node3D
     /// the weapon-tag marker.</summary>
     internal void FlushBones()
     {
+        if (!_limp) _corpse.Keep(_pendingEntity);
         PushBones();
         _forcePush = false;
-        if (_pendingDead && _animation.DeadPoseSettled)
+        if (!_limp && _pendingDead && _animation.DeadPoseSettled)
             _deadPoseFrozen = true;
     }
 
@@ -760,6 +802,9 @@ public partial class PlayerModel : Node3D
 
     private static readonly bool s_disableDirectSkinning =
         System.Environment.GetEnvironmentVariable("VORTEX_NO_DIRECT_SKINNING") == "1";
+
+    /// <summary>Whether the legs were placed by the procedural gait on the last pose, not by a clip.</summary>
+    internal bool LegsAreProcedural => _animation?.Gait is not null;
 
     /// <summary>Zero-interop read of the latest posed bone global transform in Skeleton3D space (used by
     /// <see cref="AttachedDamageEffects"/> so it never queries <c>Skeleton3D.GetBoneGlobalPose</c>).</summary>

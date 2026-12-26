@@ -121,6 +121,7 @@ public sealed partial class DpAudio : Node
     public double CaptureClock => _clock is { Playing: true } clock ? clock.GetPlaybackPosition() : -1;
     private AudioStreamGeneratorPlayback? _playback;
     private AudioEffectRecord? _record;
+    private AudioEffectAmplify? _silentCut;
     private Stream? _dump;
     private byte[] _dumpBytes = Array.Empty<byte>();
     private readonly object _dumpLock = new();
@@ -170,7 +171,8 @@ public sealed partial class DpAudio : Node
             // Three ways silent: the mixer hands over zeros (MixInto), the Master bus ends in an 80 dB cut
             // (after the capture's recorder, so a capture still sees engine-node sounds), and the bus is
             // muted - again every frame, because applying the audio settings un-mutes it.
-            AudioServer.AddBusEffect(0, new AudioEffectAmplify { VolumeDb = -80f });
+            _silentCut = new AudioEffectAmplify { VolumeDb = -80f };
+            AudioServer.AddBusEffect(0, _silentCut);
             AudioServer.SetBusMute(0, true);
         }
         if (s_latencyTest) MakeLatencyTest();
@@ -499,7 +501,15 @@ public sealed partial class DpAudio : Node
         if (_record is { } record)
         {
             record.SetRecordingActive(false);
+            RemoveMasterBusEffect(record);
+            record.Dispose();
             _record = null;
+        }
+        if (_silentCut is { } cut)
+        {
+            RemoveMasterBusEffect(cut);
+            cut.Dispose();
+            _silentCut = null;
         }
         lock (_dumpLock)
         {
@@ -512,6 +522,18 @@ public sealed partial class DpAudio : Node
         }
         if (ReferenceEquals(s_instance, this))
             s_instance = null;
+    }
+
+    private static void RemoveMasterBusEffect(AudioEffect target)
+    {
+        if (!IsInstanceValid(target)) return;
+        ulong targetId = target.GetInstanceId();
+        for (int i = AudioServer.GetBusEffectCount(0) - 1; i >= 0; i--)
+        {
+            AudioEffect? fx = AudioServer.GetBusEffect(0, i);
+            if (fx is not null && (ReferenceEquals(fx, target) || (IsInstanceValid(fx) && fx.GetInstanceId() == targetId)))
+                AudioServer.RemoveBusEffect(0, i);
+        }
     }
 
     private void StopDirect()

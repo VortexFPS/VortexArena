@@ -214,6 +214,8 @@ public partial class PlayerModel : Node3D
     // the placeholder is what invalidates that cache once the real meshes arrive.
     private static readonly BoxMesh PlaceholderMesh = new() { Size = new Vector3(24f, 56f, 24f) };
     private static readonly StandardMaterial3D PlaceholderMaterial = new() { AlbedoColor = new Color(0.6f, 0.6f, 0.65f) };
+    /// <summary>True for the box every player shares while its model loads: nobody may free it.</summary>
+    internal static bool IsPlaceholder(Resource r) => ReferenceEquals(r, PlaceholderMesh) || ReferenceEquals(r, PlaceholderMaterial);
     private MeshInstance3D? _placeholder;
     private Node3D? _bodyRoot;
 

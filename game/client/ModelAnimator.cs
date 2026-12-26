@@ -123,6 +123,9 @@ public partial class ModelAnimator : Node3D
     /// <summary>The mesh node this animator rebuilds each tick (exposed so callers can attach materials).</summary>
     public MeshInstance3D MeshInstance => _mesh;
 
+    // A viewmodel screen can temporarily replace one morph surface with its own material.
+    internal ShaderMaterial? ScreenMorphMaterial { get; set; }
+
     /// <summary>The currently playing clip name, or "" when idle / frame-driven.</summary>
     public string CurrentClip => _hasClip ? _current.Name : "";
 
@@ -710,6 +713,7 @@ public partial class ModelAnimator : Node3D
     /// </summary>
     private void ApplyFrameGpu(int frameA, int frameB, float t)
     {
+        ScreenMorphMaterial?.SetShaderParameter(Md3MorphShader.MorphAmountUniform, t);
         bool bracketChanged = !_gpuSurfacesUploaded || frameA != _lastBracketA || frameB != _lastBracketB;
         if (bracketChanged)
         {

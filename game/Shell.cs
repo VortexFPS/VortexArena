@@ -385,6 +385,7 @@ public partial class Shell : Node
         AddChild(modCanvas);
         VortexArena.Game.Client.CanvasLayerDetach.SetActive(modCanvas, false);
         var modLayer = new Game.Modding.ModLayer { Name = "Mods" };
+        modLayer.SharedAssets = MenuState.SharedAssets;
         modCanvas.AddChild(modLayer);
         modLayer.Initialize(MenuState.Interp!, MenuState.Cvars, _console.Print);
         // The server's half: the sv_mod_* cvars a host sets to offer a mod. Registered here, on the shared

@@ -76,6 +76,7 @@ public sealed class AssetSystem
 
     internal ArrayMesh GetOrBuildStaticMd3Mesh(object md3, object? skin, int frame, bool withAutosprite, Func<ArrayMesh> build)
     {
+        int generation = _assetGeneration;
         var key = new StaticMd3Key(md3, skin, frame, withAutosprite);
         lock (_staticMd3MeshGate)
         {
@@ -88,7 +89,7 @@ public sealed class AssetSystem
         {
             if (_staticMd3MeshCache.TryGetValue(key, out ArrayMesh? raced) && GodotObject.IsInstanceValid(raced))
                 return raced;
-            _staticMd3MeshCache[key] = built;
+            if (generation == _assetGeneration) _staticMd3MeshCache[key] = built;
         }
         return built;
     }
@@ -128,6 +129,20 @@ public sealed class AssetSystem
     /// </summary>
     public IEnumerable<string> ShaderNames() => _shaders.Keys;
 
+    // Background workers decode outside cache locks. Ignore results from an earlier overlay.
+    private volatile int _assetGeneration;
+
+    internal void InvalidateModAssets(bool shadersChanged)
+    {
+        // Most packs contain no shader scripts. In that case only the derived materials need rebuilding.
+        if (shadersChanged) _shaders = LoadShaders(_vfs);
+        _assetGeneration++;
+        lock (_reflectCubes) _reflectCubes.Clear();
+        LoadImageCache?.Clear();
+        EndWorldTextureImageCache();
+        ClearShaderCaches(dropModTextures: true);
+    }
+
     /// <summary>
     /// Re-parse every <c>scripts/*.shader</c> off the CURRENT search path and swap the table in — the
     /// <c>fs_rescan</c> half that makes a newly mounted pack's shaders take effect (most map packs ship one).
@@ -142,7 +157,11 @@ public sealed class AssetSystem
     public void ReloadShaders()
     {
         _shaders = LoadShaders(_vfs);
+        ClearShaderCaches(dropModTextures: false);
+    }
 
+    private void ClearShaderCaches(bool dropModTextures)
+    {
         lock (_materialCacheGate)
             _materialCache.Clear();
         lock (_autospriteCacheGate)
@@ -156,10 +175,15 @@ public sealed class AssetSystem
         // gain, since the bytes behind a texture that still resolves the same way have not changed.
         lock (_textureCacheGate)
         {
+            if (dropModTextures)
+            {
+                foreach (string path in _textureContentFlags.Keys)
+                    if (!_vfs.BaseExists(path)) _textureContentFlags.TryRemove(path, out _);
+            }
             var misses = new List<string>();
             foreach (var kv in _textureCache)
             {
-                if (kv.Value is null)
+                if (kv.Value is null || (dropModTextures && !_vfs.BaseExists(kv.Key)))
                     misses.Add(kv.Key);
             }
             foreach (string key in misses)
@@ -170,7 +194,7 @@ public sealed class AssetSystem
     }
 
     // -------------------------------------------------------------------------------------------------
-    //  Trimming (legacy compatibility mode: a level change inside one session)
+    //  Trimming (a level change: the last level's walls give up their video memory)
     // -------------------------------------------------------------------------------------------------
 
     // The materials and textures asked for on a thread while its WorldScope was set: what a level's walls are
@@ -181,11 +205,56 @@ public sealed class AssetSystem
 
     /// <summary>Set by an owner, on its own thread, around the building of a level's own geometry (the world
     /// and its doors): the materials and textures asked for meanwhile are the ones the Forget methods may
-    /// forget once nothing uses them. Never set by the native game.</summary>
+    /// forget once nothing uses them.</summary>
     public static bool WorldScope
     {
         get => t_worldScope;
         set => t_worldScope = value;
+    }
+
+    // Native game only (null until BeginLevel is first called): what the level now being loaded, or last
+    // loaded, asked for. This asset system outlives the match, so a level's textures stay behind in the menu;
+    // that is what makes playing the same map again quick, and the Forget methods never take these.
+    private HashSet<string>? _levelTextures, _levelMaterials, _levelCubes;
+    private string? _levelName;
+
+    /// <summary>True once a level other than the last one has begun loading, until <see cref="EndLevelTrim"/>:
+    /// the caches then hold walls that only an earlier level used.</summary>
+    public bool LevelTrimDue { get; private set; }
+
+    /// <summary>Call as a level starts loading, before anything asks for its textures. Everything asked for by its
+    /// geometry from here on belongs to it and is kept by the Forget methods. Frame thread.</summary>
+    public void BeginLevel(string name)
+    {
+        lock (_worldTextures)
+        {
+            LevelTrimDue |= _levelName is not null && !string.Equals(_levelName, name, StringComparison.OrdinalIgnoreCase);
+            _levelName = name;
+            _levelTextures = new HashSet<string>(StringComparer.Ordinal);
+            _levelMaterials = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            _levelCubes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        }
+    }
+
+    /// <summary>Call after the Forget methods have run for the level begun last.</summary>
+    public void EndLevelTrim() => LevelTrimDue = false;
+
+    /// <summary>Marks textures as asked for by a level's own geometry, for a caller that loads them on worker
+    /// threads, where <see cref="WorldScope"/> is not set. Any thread.</summary>
+    public void TagWorldTextures(IEnumerable<string> baseNames)
+    {
+        foreach (string name in baseNames)
+            if (!string.IsNullOrEmpty(name) && name[0] != '$' && _vfs.ResolveImage(name) is { } vpath)
+                TagWorldTexture(vpath);
+    }
+
+    private void TagWorldTexture(string vpath)
+    {
+        lock (_worldTextures)
+        {
+            _worldTextures.Add(vpath);
+            _levelTextures?.Add(vpath);
+        }
     }
 
     /// <summary>
@@ -205,7 +274,7 @@ public sealed class AssetSystem
         {
             lock (_worldTextures)
                 foreach (var kv in _materialCache)
-                    if (_worldMaterials.Contains(kv.Key)
+                    if (_worldMaterials.Contains(kv.Key) && _levelMaterials?.Contains(kv.Key) != true
                         && (!GodotObject.IsInstanceValid(kv.Value) || kv.Value.GetReferenceCount() <= 1))
                         names.Add(kv.Key);
             foreach (string name in names)
@@ -215,6 +284,9 @@ public sealed class AssetSystem
                     _worldMaterials.Remove(name);
             forgotten += names.Count;
         }
+        // Autosprite materials are only worn by models. The native game keeps those (see above).
+        if (_levelMaterials is not null)
+            return forgotten;
         names.Clear();
         lock (_autospriteCacheGate)
         {
@@ -253,8 +325,8 @@ public sealed class AssetSystem
                 if (texture.GetReferenceCount() > 1)
                     continue;
                 lock (_worldTextures)
-                    if (!_worldTextures.Remove(kv.Key))
-                        continue;   // a model's, or the HUD's: kept
+                    if (_levelTextures?.Contains(kv.Key) == true || !_worldTextures.Remove(kv.Key))
+                        continue;   // the current level's, a model's, or the HUD's: kept
                 bytes += EstimateTextureBytes(texture, out _);
                 lock (_texMetaGate)
                     _texMeta.Remove(texture.GetInstanceId());
@@ -268,13 +340,75 @@ public sealed class AssetSystem
         lock (_reflectCubes)
         {
             foreach (var kv in _reflectCubes)
-                if (kv.Value is { } cube && (!GodotObject.IsInstanceValid(cube) || cube.GetReferenceCount() <= 1))
+                if (kv.Value is { } cube && !IsLevelCube(kv.Key)
+                    && (!GodotObject.IsInstanceValid(cube) || cube.GetReferenceCount() <= 1))
                     names.Add(kv.Key);
             foreach (string name in names)
                 _reflectCubes.Remove(name);
             forgotten += names.Count;
         }
         return (forgotten, bytes);
+    }
+
+    private bool IsLevelCube(string name)
+    {
+        lock (_worldTextures)
+            return _levelCubes?.Contains(name) == true;
+    }
+
+    /// <summary>
+    /// Empties every cache and adds what was in them to <paramref name="into"/>, for the owner of a private asset
+    /// system that is about to free it all. Never call this on the shared one: other scenes use its resources.
+    /// Shaders are not included, because they are kept for the life of the process. Frame thread, with nothing else
+    /// using this instance.
+    /// </summary>
+    internal void ReleaseResources(ICollection<Resource> into)
+    {
+        void Take(Resource? r) { if (r is not null) into.Add(r); }
+        lock (_materialCacheGate)
+        {
+            foreach (Material m in _materialCache.Values) Take(m);
+            _materialCache.Clear();
+        }
+        lock (_autospriteCacheGate)
+        {
+            foreach (ShaderMaterial? m in _autospriteCache.Values) Take(m);
+            _autospriteCache.Clear();
+        }
+        lock (_staticMd3MeshGate)
+        {
+            foreach (ArrayMesh m in _staticMd3MeshCache.Values)
+            {
+                if (!GodotObject.IsInstanceValid(m)) continue;
+                Models.IqmBuilder.UnmarkShared(m);
+                Take(m);
+            }
+            _staticMd3MeshCache.Clear();
+        }
+        lock (_textureCacheGate)
+        {
+            foreach (Texture2D? t in _textureCache.Values)
+            {
+                if (t is null || !GodotObject.IsInstanceValid(t)) continue;
+                lock (_texMetaGate) _texMeta.Remove(t.GetInstanceId());
+                Take(t);
+            }
+            _textureCache.Clear();
+        }
+        lock (_reflectCubes)
+        {
+            foreach (Cubemap? c in _reflectCubes.Values) Take(c);
+            _reflectCubes.Clear();
+        }
+        Take(_defaultReflectCube);
+        Take(_whiteCube);
+        Take(_fallbackMaterial);
+        Take(_fallbackTexture);
+        Take(_whiteTexture);
+        Take(_blackTexture);
+        (_defaultReflectCube, _defaultReflectCubeTried, _whiteCube) = (null, false, null);
+        (_fallbackMaterial, _fallbackTexture, _whiteTexture, _blackTexture) = (null, null, null, null);
+        ClearPredecodedImages();
     }
 
     // -------------------------------------------------------------------------------------------------
@@ -314,6 +448,12 @@ public sealed class AssetSystem
         var sb = new System.Text.StringBuilder();
         sb.AppendLine($"[vram census] {rows.Count} resident textures, est {total / (1024.0 * 1024.0):F0} MB "
             + "(textures only; Godot's vram monitor adds mesh/render-target buffers)");
+        // The engine's own totals, whoever holds the resource: what the list below does not explain is held elsewhere.
+        const double mb = 1024.0 * 1024.0;
+        sb.AppendLine($"  engine: textures {Performance.GetMonitor(Performance.Monitor.RenderTextureMemUsed) / mb:F0} MB, "
+            + $"buffers {Performance.GetMonitor(Performance.Monitor.RenderBufferMemUsed) / mb:F0} MB, "
+            + $"all {Performance.GetMonitor(Performance.Monitor.RenderVideoMemUsed) / mb:F0} MB; "
+            + $"{Performance.GetMonitor(Performance.Monitor.ObjectResourceCount):F0} resources, {Performance.GetMonitor(Performance.Monitor.ObjectNodeCount):F0} nodes");
         sb.AppendLine($"  {CompressionStats()}");
         foreach (var kv in perCat.OrderByDescending(k => k.Value.Bytes))
             sb.AppendLine($"  {kv.Key,-16} {kv.Value.Bytes / (1024.0 * 1024.0),8:F1} MB in {kv.Value.Count} textures");
@@ -459,7 +599,15 @@ public sealed class AssetSystem
         IReadOnlyDictionary<string, ShaderDef> dict;
         try
         {
-            dict = Q3ShaderParser.ParseFiles(texts);
+            int firstMod = paths.FindIndex(vfs.IsModPackFile);
+            if (firstMod < 0) dict = Q3ShaderParser.ParseFiles(texts);
+            else
+            {
+                var merged = new Dictionary<string, ShaderDef>(Q3ShaderParser.ParseFiles(texts.Take(firstMod)), StringComparer.OrdinalIgnoreCase);
+                foreach (var (name, shader) in Q3ShaderParser.ParseFiles(texts.Skip(firstMod)))
+                    if (!vfs.HasBaseImage(name)) merged.TryAdd(name, shader);
+                dict = merged;
+            }
         }
         catch (Exception ex)
         {
@@ -478,8 +626,8 @@ public sealed class AssetSystem
         var list = new List<string>();
         foreach (string p in vfs.Find("scripts/", "shader"))
             list.Add(p);
-        list.Sort(StringComparer.Ordinal);
-        return list;
+        // The first definition of a shader wins, so a mod pack's scripts go last whatever they are called.
+        return list.OrderBy(vfs.IsModPackFile).ThenBy(p => p, StringComparer.Ordinal).ToList();
     }
 
     /// <summary>
@@ -567,11 +715,15 @@ public sealed class AssetSystem
         // A material the level's own geometry asked for (see ForgetUnreferencedMaterials).
         if (t_worldScope)
             lock (_worldTextures)
+            {
                 _worldMaterials.Add(cacheKey);
+                _levelMaterials?.Add(cacheKey);
+            }
         lock (_materialCacheGate)
             if (_materialCache.TryGetValue(cacheKey, out Material? cached))
                 return cached;
 
+        int generation = _assetGeneration;
         Material result;
         try
         {
@@ -604,7 +756,7 @@ public sealed class AssetSystem
             // thread, over the same AssetSystem.
             if (_materialCache.TryGetValue(cacheKey, out Material? raced))
                 return raced;
-            _materialCache[cacheKey] = result;
+            if (generation == _assetGeneration) _materialCache[cacheKey] = result;
         }
         return result;
     }
@@ -655,6 +807,7 @@ public sealed class AssetSystem
     /// </summary>
     public ShaderMaterial? ResolveAutospriteMaterial(string nameOrTexture)
     {
+        int generation = _assetGeneration;
         if (string.IsNullOrEmpty(nameOrTexture))
             return null;
 
@@ -684,7 +837,7 @@ public sealed class AssetSystem
         {
             if (_autospriteCache.TryGetValue(key, out ShaderMaterial? raced))
                 return raced;
-            _autospriteCache[key] = result;
+            if (generation == _assetGeneration) _autospriteCache[key] = result;
         }
         return result;
     }
@@ -944,6 +1097,8 @@ public sealed class AssetSystem
     public Cubemap? LoadReflectCubemap(string? name)
     {
         if (string.IsNullOrWhiteSpace(name)) return null;
+        lock (_worldTextures)
+            _levelCubes?.Add(name);
         lock (_reflectCubes)
         {
             if (_reflectCubes.TryGetValue(name, out Cubemap? cached)) return cached;
@@ -1158,7 +1313,7 @@ public sealed class AssetSystem
         return tex;
     }
 
-    private void InspectCompanionContent(string vpath, Image image)
+    private void InspectCompanionContent(string vpath, Image image, int generation)
     {
         if (image.IsCompressed() || image.IsEmpty())
             return;
@@ -1247,7 +1402,8 @@ public sealed class AssetSystem
             if (allFlat)
                 flags |= TexFlagFlatNormal;
         }
-        _textureContentFlags[vpath] = flags;
+        lock (_textureCacheGate)
+            if (generation == _assetGeneration) _textureContentFlags[vpath] = flags;
     }
 
     /// <summary>The Godot alpha-scissor cutoff for a stage's Q3 <c>alphaFunc</c> (GE128→0.5, GT0→~0, else 0.5);
@@ -1297,6 +1453,7 @@ public sealed class AssetSystem
     /// </summary>
     public Texture2D? LoadTexture(string baseNameNoExt)
     {
+        int generation = _assetGeneration;
         if (string.IsNullOrEmpty(baseNameNoExt))
             return null;
 
@@ -1311,8 +1468,7 @@ public sealed class AssetSystem
 
         // A texture the level's own geometry asked for (see ForgetUnreferencedTextures).
         if (t_worldScope)
-            lock (_worldTextures)
-                _worldTextures.Add(vpath);
+            TagWorldTexture(vpath);
 
         lock (_textureCacheGate)
             if (_textureCache.TryGetValue(vpath, out Texture2D? cached))
@@ -1326,7 +1482,7 @@ public sealed class AssetSystem
         // while a already-built Material still referenced it, and the driver-ingest burst the gate exists to
         // prevent happening anyway. The decode is still outside the gate, so a slow decode blocks nobody.
         // Decode, mip and compress OUTSIDE the gate — a slow texture must never block another uploader.
-        Image? image = PrepareImage(vpath);
+        Image? image = PrepareImage(vpath, generation);
 
         lock (_uploadGate)
         {
@@ -1337,7 +1493,7 @@ public sealed class AssetSystem
 
             Texture2D? tex = image is null ? null : UploadImage(vpath, image);
             lock (_textureCacheGate)
-                _textureCache[vpath] = tex; // cache even null to avoid re-probing a known-bad image
+                if (generation == _assetGeneration) _textureCache[vpath] = tex; // cache even null to avoid re-probing a known-bad image
             if (tex is not null && image is not null)
                 TryStashMegaBatchImage(tex, image, duplicate: false);
             return tex;
@@ -1362,6 +1518,7 @@ public sealed class AssetSystem
     /// </summary>
     public void WarmTextureOffThread(string baseNameNoExt)
     {
+        int generation = _assetGeneration;
         if (string.IsNullOrEmpty(baseNameNoExt) || baseNameNoExt[0] == '$')
             return;
         try
@@ -1384,7 +1541,7 @@ public sealed class AssetSystem
             // below simply drops a local: the parked image can no longer be stranded, which it was when the
             // early-out returned while it was still in the dictionary (nothing drains it after the vpath is
             // cached, so it survived to the next map change — ~21 MB for a 2048² chain, per lost race).
-            Image? image = PrepareImage(vpath);
+            Image? image = PrepareImage(vpath, generation);
             if (image is null)
                 return;
 
@@ -1403,7 +1560,7 @@ public sealed class AssetSystem
                 using (VortexArena.Common.Diagnostics.Prof.Sample("stream.upload"))
                     tex = UploadImage(vpath, image);
                 lock (_textureCacheGate)
-                    _textureCache[vpath] = tex;
+                    if (generation == _assetGeneration) _textureCache[vpath] = tex;
             }
         }
         catch (Exception ex)
@@ -1507,6 +1664,7 @@ public sealed class AssetSystem
 
     public void WarmTextureForLoad(string baseNameNoExt, bool stashForMegaBatch = false)
     {
+        int generation = _assetGeneration;
         if (string.IsNullOrEmpty(baseNameNoExt) || baseNameNoExt[0] == '$')
             return;
         string? vpath = null;
@@ -1550,13 +1708,13 @@ public sealed class AssetSystem
                     using (VortexArena.Common.Diagnostics.Prof.Sample("stream.upload"))
                         tex = UploadImage(vpath, image);
                     lock (_textureCacheGate)
-                        published = _textureCache.TryAdd(vpath, tex);
+                        published = generation == _assetGeneration && _textureCache.TryAdd(vpath, tex);
                 }
                 finally { _loadUploadGate.Release(); }
 
                 // Defer image.GetData() + disk write onto the BelowNormal DDS writer threads so high-priority
                 // load workers never spend ~1.2s copying 460 MB C++->C# during cold loads.
-                if (shouldSaveDds)
+                if (shouldSaveDds && _vfs.BaseExists(vpath))
                 {
                     if (stashForMegaBatch && published && tex is not null)
                         TryStashMegaBatchImage(tex, image, duplicate: true);
@@ -2018,6 +2176,7 @@ public sealed class AssetSystem
 
     public void PredecodeTexture(string baseNameNoExt)
     {
+        int generation = _assetGeneration;
         if (string.IsNullOrEmpty(baseNameNoExt) || baseNameNoExt[0] == '$')
             return;
         // (perf 2026-07-03) Named scope: the worker-side read+decode was the biggest UNATTRIBUTED allocator in
@@ -2061,7 +2220,8 @@ public sealed class AssetSystem
             PrepareDecoded(vpath, img, DdsCacheRoot);  // picmip + mips + block compress, all on the WORKER
         else
             EnsureMipmaps(vpath, img);   // on the WORKER — the main-thread upload then includes mips for free
-        _predecodedImages.TryAdd(vpath, new Parked(img, prepared));
+        lock (_textureCacheGate)
+            if (generation == _assetGeneration) _predecodedImages.TryAdd(vpath, new Parked(img, prepared));
     }
 
     /// <summary>
@@ -2371,7 +2531,7 @@ public sealed class AssetSystem
         return ok;
     }
 
-    private static bool MaybeCompress(string vpath, Image image, string? cacheRoot = null, bool deferDdsSave = false)
+    private bool MaybeCompress(string vpath, Image image, string? cacheRoot = null, bool deferDdsSave = false)
     {
         // Cheap pre-check before taking the gate: the great majority of calls bail immediately (compression
         // off, already compressed, category disabled), and queueing those behind the budget would serialise
@@ -2517,8 +2677,14 @@ public sealed class AssetSystem
     /// and the user dir is already the highest-priority mount, so what we write is what gets found. Failures
     /// are counted and swallowed — a read-only disk or a full one should cost the cache, not the load.</para>
     /// </summary>
-    private static void SaveDdsCache(string vpath, Image image, string? cacheRoot = null, bool deferCopy = false)
+    private void SaveDdsCache(string vpath, Image image, string? cacheRoot = null, bool deferCopy = false)
     {
+        // Delayed compression can finish after unmount. Require a positive base source.
+        if (!_vfs.BaseExists(vpath))
+        {
+            if (deferCopy) image.Dispose();
+            return;
+        }
         string? fourCc = null;
         uint dxgi = 0;
         int blockBytes;
@@ -2810,7 +2976,7 @@ public sealed class AssetSystem
     /// and the gate stopped being what its own comment claims — "held around the upload itself, never around
     /// the decode".
     /// </summary>
-    private Image? PrepareImage(string vpath)
+    private Image? PrepareImage(string vpath, int generation)
     {
         // Consume the off-thread predecode when one is parked for this vpath (removed so memory is freed).
         if (_predecodedImages.TryRemove(vpath, out Parked parked))
@@ -2819,13 +2985,13 @@ public sealed class AssetSystem
             // second time (MaybePicmip is not idempotent), so this early-out is load-bearing, not an optimisation.
             if (parked.Prepared)
                 return parked.Image;
-            PrepareOrDefer(vpath, parked.Image);
+            PrepareOrDefer(vpath, parked.Image, generation);
             return parked.Image;
         }
         Image? image = LoadImageFromVpath(vpath, allowPremip: true);
         if (image == null)
             return null;
-        PrepareOrDefer(vpath, image);
+        PrepareOrDefer(vpath, image, generation);
         return image;
     }
 
@@ -2839,9 +3005,9 @@ public sealed class AssetSystem
     /// </summary>
     public Action<string>? DeferCompression { get; set; }
 
-    private void PrepareOrDefer(string vpath, Image image)
+    private void PrepareOrDefer(string vpath, Image image, int generation)
     {
-        InspectCompanionContent(vpath, image);
+        InspectCompanionContent(vpath, image, generation);
         if (DeferCompression is { } defer && TextureCompression > 0 && !image.IsCompressed() && !image.IsEmpty()
             && (VortexArena.Common.Diagnostics.Prof.IsMainThread || UsesBptcEncoder()))
         {
@@ -2954,7 +3120,7 @@ public sealed class AssetSystem
     /// <see cref="PrepareImage"/>, or on a streamer worker from <see cref="PredecodeTexture"/> when
     /// <see cref="CompressOffThread"/> is set. <b>Not idempotent</b> — see <see cref="Parked"/>.
     /// </summary>
-    private static bool PrepareDecoded(string vpath, Image image, string? cacheRoot = null, bool deferDdsSave = false)
+    private bool PrepareDecoded(string vpath, Image image, string? cacheRoot = null, bool deferDdsSave = false)
     {
         MaybePicmip(vpath, image);     // gl_picmip: halve the resolution N times before mips/compression
         EnsureMipmaps(vpath, image);   // mip chain must exist before block compression
@@ -3115,7 +3281,7 @@ public sealed class AssetSystem
 
     private Texture2D? LoadTextureFromVpath(string vpath)
     {
-        Image? image = PrepareImage(vpath);
+        Image? image = PrepareImage(vpath, _assetGeneration);
         return image is null ? null : UploadImage(vpath, image);
     }
 
@@ -3278,6 +3444,8 @@ public sealed class AssetSystem
         if (image is null) return null;
         string companion = vpath[..^(ext.Length + 1)] + "_alpha." + ext;
         if (!_vfs.Exists(companion)) return image;
+        // Persisted base JPEGs must never incorporate a downloaded alpha mask.
+        if (_vfs.BaseExists(vpath) && !_vfs.BaseExists(companion)) return image;
         Image? mask;
         try
         {

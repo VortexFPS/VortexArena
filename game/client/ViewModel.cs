@@ -1,5 +1,6 @@
 using System;
 using Godot;
+using VortexArena.Game.Modding;
 using VortexArena.Formats.Md3;
 using VortexArena.Game.Loaders;
 using NVec3 = System.Numerics.Vector3;
@@ -222,6 +223,68 @@ public partial class ViewModel : Node3D
     //  Construction / weapon swap
     // =================================================================================================
 
+    private ModLayer? _screenLayer;
+    private MeshInstance3D? _screenMesh;
+    private int _screenSlot;
+    private Material? _originalScreen, _screenOverride;
+    private ModelAnimator? _screenAnimator;
+
+    public override void _EnterTree()
+    {
+        _screenLayer = ModLayer.Instance;
+        if (_screenLayer is not null) _screenLayer.ViewmodelScreenChanged += RefreshScreen;
+        RefreshScreen();
+    }
+
+    public override void _ExitTree()
+    {
+        if (_screenLayer is not null) _screenLayer.ViewmodelScreenChanged -= RefreshScreen;
+        _screenLayer = null;
+        RestoreScreen();
+    }
+
+    private void RestoreScreen()
+    {
+        if (_screenMesh is not { } mesh) return;
+        if (GodotObject.IsInstanceValid(mesh) && mesh.Mesh is { } model && _screenSlot < model.GetSurfaceCount()
+            && mesh.GetSurfaceOverrideMaterial(_screenSlot) == _screenOverride)
+            mesh.SetSurfaceOverrideMaterial(_screenSlot, _originalScreen);
+        if (_screenAnimator is not null) _screenAnimator.ScreenMorphMaterial = null;
+        _screenAnimator = null;
+        _screenMesh = null;
+        _screenOverride = _originalScreen = null;
+    }
+
+    private void RefreshScreen()
+    {
+        RestoreScreen();
+        if (_modelRoot is null || _screenLayer?.ViewmodelScreenTexture is not { } texture) return;
+        _screenSlot = _screenLayer.ViewmodelScreenSlot;
+        Bind(_modelRoot);
+
+        bool Bind(Node node)
+        {
+            if (node.IsQueuedForDeletion() || node == _flash.Current) return false;
+            if (node is MeshInstance3D { Mesh: { } model, MaterialOverride: null } mesh && _screenSlot < model.GetSurfaceCount())
+            {
+                _screenMesh = mesh;
+                _originalScreen = mesh.GetSurfaceOverrideMaterial(_screenSlot);
+                Material? source = _originalScreen ?? model.SurfaceGetMaterial(_screenSlot);
+                _screenOverride = ViewModelRenderFx.ScreenMaterial(source, texture);
+                mesh.SetSurfaceOverrideMaterial(_screenSlot, _screenOverride);
+                if (_screenOverride is ShaderMaterial sm && sm.Shader == Md3MorphShader.Shader && mesh.GetParent() is ModelAnimator animator)
+                {
+                    _screenAnimator = animator;
+                    animator.ScreenMorphMaterial = sm;
+                }
+                return true;
+            }
+            foreach (Node child in node.GetChildren())
+                if (Bind(child)) return true;
+            return false;
+        }
+    }
+
     public override void _Ready()
     {
         _modelRoot = new Node3D { Name = "WeaponModel" };
@@ -279,6 +342,7 @@ public partial class ViewModel : Node3D
             MuzzleTagName = muzzleTag!;
 
         // Clear old model.
+        RestoreScreen();
         foreach (Node c in _modelRoot.GetChildren())
             c.QueueFree();
         _animator = null;
@@ -312,6 +376,7 @@ public partial class ViewModel : Node3D
         ViewModelRenderFx.Apply(_modelRoot); // viewmodel layer + no shadows + no occlusion cull + short-depth-range materials
         ReseedInstanceTint(); // AFTER attach — the new meshes start untinted (playtest #36)
         CaptureAuthoredShotSide();
+        RefreshScreen();
     }
 
     /// <summary>Set a weapon that has no model yet (uses a placeholder bar) but still flashes correctly.</summary>
@@ -327,12 +392,13 @@ public partial class ViewModel : Node3D
     public Node3D? ReleaseWeaponModel()
     {
         Node3D? released = null;
+        RestoreScreen();
         foreach (Node c in _modelRoot.GetChildren())
         {
             // The FIRST model-shaped Node3D child is the installed model (SetWeaponModel adds exactly one);
             // a placeholder install adds a "Placeholder" MeshInstance3D plus a bare tag_shot Marker3D —
             // neither is cache-owned, so both are freed instead of returned.
-            if (released is null && c is Node3D n3 && n3 is not Marker3D && n3.Name != "Placeholder")
+            if (released is null && !c.IsQueuedForDeletion() && c is Node3D n3 && n3 is not Marker3D && n3.Name != "Placeholder")
             {
                 _modelRoot.RemoveChild(n3);
                 released = n3;
@@ -356,6 +422,7 @@ public partial class ViewModel : Node3D
         MuzzleModelPath = muzzleModel;
         if (!string.IsNullOrEmpty(muzzleTag)) MuzzleTagName = muzzleTag!;
 
+        RestoreScreen();
         foreach (Node c in _modelRoot.GetChildren())
             c.QueueFree();
         _animator = null;
@@ -413,6 +480,7 @@ public partial class ViewModel : Node3D
         if (!string.IsNullOrEmpty(muzzleTag))
             MuzzleTagName = muzzleTag!;
 
+        RestoreScreen();
         foreach (Node c in _modelRoot.GetChildren())
             c.QueueFree();
         _animator = null;
@@ -449,6 +517,7 @@ public partial class ViewModel : Node3D
         // its own per-model amount. CaptureAuthoredShotSide composes the marker relative to _modelRoot, so it
         // works for both a nested v_ Marker3D and a skeleton bone-rest marker.
         CaptureAuthoredShotSide();
+        RefreshScreen();
     }
 
     /// <summary>
@@ -1105,8 +1174,10 @@ public partial class ViewModel : Node3D
         // the team color in teamplay) + glowmod (emission) — only reachable on the legacy BaseMaterial3D
         // fallback surfaces; converted/skin surfaces take their tint from the instance uniforms
         // (ReapplyInstanceTint), which is DP's actual model: no _shirt/_pants/_glow map → no team color.
+        RestoreScreen();
         ApplyMaterialFx(_modelRoot, a, _hasTeam ? _pantsColor : (Color?)null, _hasTeam ? _teamGlow : (Color?)null,
             _flash.Current);
+        RefreshScreen();
     }
 
     /// <summary>Forget the applied material fx so the NEXT frame re-walks the freshly-built model (depth state +

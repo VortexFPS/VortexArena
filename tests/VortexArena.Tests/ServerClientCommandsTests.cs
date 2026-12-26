@@ -635,6 +635,18 @@ public class ServerClientCommandsTests
     }
 
     [Theory]
+    [InlineData("editor", 2)]   // no map file names the editor as a gametype, and it opens every map
+    [InlineData("ctf", 1)]
+    [InlineData("dm", 0)]
+    public void Lsmaps_FiltersByGametypeButListsEveryMapInTheEditor(string mode, int expected)
+    {
+        var world = NewWorld(mode);
+        world.Commands.Replies.RecordMapCatalog =
+            asked => asked == "" ? new[] { "one", "two" } : asked == "ctf" ? new[] { "one" } : new string[0];
+        Assert.Contains($"Maps available ({expected})", world.Commands.Execute("lsmaps", isServerConsole: true).Output);
+    }
+
+    [Theory]
     [InlineData("ctf")]
     [InlineData("cts")]
     [InlineData("rc")]

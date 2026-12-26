@@ -416,14 +416,15 @@ public sealed class TraceService : ITraceService
             {
                 entMins -= new Vector3(15f, 15f, 15f);
                 entMaxs += new Vector3(15f, 15f, 15f);
+                // Gather over the grown box on both paths, retaining any larger Q1 hull bounds.
+                SweptBounds(start, end, entMins, entMaxs, out var grownMin, out var grownMax);
+                sweepMins = Vector3.Min(sweepMins, grownMin);
+                sweepMaxs = Vector3.Max(sweepMaxs, grownMax);
             }
             Brush entBox = (entMins == mins && entMaxs == maxs) ? box : BoxBrush(entMins, entMaxs);
 
             if (MissileGrowsOnlyAgainstMonsters && filter == MoveFilter.Missile)
             {
-                // DP: "create the bounding box of the entire move" from min(hullmins, clipmins2) / max(hullmaxs,
-                // clipmaxs2) - the grown box - and choose the box per entity in the loop.
-                SweptBounds(start, end, entMins, entMaxs, out sweepMins, out sweepMaxs);
                 ClipToEntities(ref trace, box, start, end, sweepMins, sweepMaxs, filter, ignore, mins, maxs, monsterBox: entBox);
             }
             else

@@ -750,6 +750,8 @@ public sealed partial class NetGame : Node3D
 
         // O5: wall-clock accounting for the load blocks (see LoadTimeline for why this is not Prof.Sample).
         LoadTimeline.Begin(_isListenServer ? $"host {_map}" : $"connect {_host}");
+        if (_isListenServer && !_dedicatedSlim && !_dedicatedNoClient)
+            _assets?.Assets.BeginLevel(_map);
         _lastLoadYieldTicks = System.Diagnostics.Stopwatch.GetTimestamp();
 
         // Start multi-core load prewarming at t=0: Wave 0 (EffectInfo + ParticleFont + server cfg snapshot)
@@ -1024,6 +1026,8 @@ public sealed partial class NetGame : Node3D
         {
             using (LoadTimeline.Phase("gc.cleanup"))
                 GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: false);
+            await ForgetEarlierLevelAsync();
+            if (!IsInsideTree()) return;
         }
 
         // Engage SustainedLowLatency GC mode for live client gameplay so blocking Gen-2 stop-the-world sweeps
@@ -1147,6 +1151,45 @@ public sealed partial class NetGame : Node3D
         _lastLoadYieldTicks = System.Diagnostics.Stopwatch.GetTimestamp();
     }
 
+    /// <summary>
+    /// Forgets the wall materials and textures only earlier levels used. The asset system is shared by every match
+    /// and by the menu, so without this each new map leaves 130-180 MB of video memory behind for good. Runs behind
+    /// the loading screen, after a full collection, and only when the map differs from the one before.
+    /// </summary>
+    private async System.Threading.Tasks.Task ForgetEarlierLevelAsync()
+    {
+        if (_assets?.Assets is not { LevelTrimDue: true } assets)
+            return;
+        long began = System.Diagnostics.Stopwatch.GetTimestamp();
+        // The old meshes hold their materials, and those their textures, until the finalizers have run.
+        if (!await DrainFinalizersAsync()) return;
+        int materials = assets.ForgetUnreferencedMaterials();
+        GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: false);
+        if (!await DrainFinalizersAsync()) return;
+        (int textures, long bytes) = assets.ForgetUnreferencedTextures();
+        assets.EndLevelTrim();
+        double ms = System.Diagnostics.Stopwatch.GetElapsedTime(began).TotalMilliseconds;
+        LoadTimeline.Mark("assets.trim", ms);
+        GD.Print(string.Create(System.Globalization.CultureInfo.InvariantCulture,
+            $"[NetGame] earlier level: {materials} materials and {textures} textures forgotten (about {bytes / 1048576.0:0} MB) in {ms:0} ms"));
+    }
+
+    /// <summary>Lets pending finalizers finish while frames keep running: a Godot wrapper's finalizer can queue a
+    /// render command, so waiting for it on this thread could deadlock. False when the node left the tree or the
+    /// queue took too long; the trim is then left for the next load.</summary>
+    private async System.Threading.Tasks.Task<bool> DrainFinalizersAsync()
+    {
+        long began = System.Diagnostics.Stopwatch.GetTimestamp();
+        var drain = System.Threading.Tasks.Task.Run(GC.WaitForPendingFinalizers);
+        while (!drain.IsCompleted)
+        {
+            if (!IsInsideTree() || System.Diagnostics.Stopwatch.GetElapsedTime(began).TotalSeconds > 2)
+                return false;
+            await YieldForLoadingFrame();
+        }
+        return IsInsideTree();
+    }
+
     /// <summary>Time-sliced loading yield: repaints the loading bar at ~4 Hz without burning extra full-3D
     /// render frames between fast cache-hit stages.</summary>
     private async System.Threading.Tasks.Task YieldIfDueAsync(int minIntervalMs = 250)
@@ -1174,11 +1217,11 @@ public sealed partial class NetGame : Node3D
         {
             string botFile = _sharedCvars?.GetString("bot_config_file") ?? string.Empty;
             if (string.IsNullOrWhiteSpace(botFile)) botFile = "bots.txt";
-            if (_vfs.Exists(botFile))
+            if (_vfs.BaseExists(botFile))
             {
                 try
                 {
-                    foreach (string rawLine in _vfs.ReadText(botFile).Split('\n'))
+                    foreach (string rawLine in (_vfs.ReadBaseText(botFile) ?? "").Split('\n'))
                     {
                         string line = rawLine.TrimEnd('\r');
                         if (line.Length == 0 || line.StartsWith("//", System.StringComparison.Ordinal)
@@ -1475,7 +1518,12 @@ public sealed partial class NetGame : Node3D
         bool unifyStore = _sharedCvars is not null && !wantThreaded;
 
         _serverWorld = new GameWorld(collision, mapEntities,
-            sharedCvars: unifyStore ? _sharedCvars : null) { MapName = _map, MatchLimitOverrides = _matchLimitOverrides };
+            sharedCvars: unifyStore ? _sharedCvars : null)
+        {
+            MapName = _map,
+            MatchLimitOverrides = _matchLimitOverrides,
+            OperatorCvars = _sharedCvars, // names the server mods to load; Boot, below, loads them
+        };
         if (IsReplay) _serverWorld.ReplayMode = true; // [T63] match logic inert; entities injected from the demo
         else if (!_dedicatedNoClient && _sharedCvars is not null && _sharedCvars.GetFloat(DemoFiles.AutoCvar) != 0f)
         {
@@ -1510,7 +1558,7 @@ public sealed partial class NetGame : Node3D
         if (_vfs is not null)
         {
             _serverWorld.Services.EntityTable.MeshModels = new ModelCollisionCache(_vfs);
-            _serverWorld.ConfigReader = path => _vfs.Exists(path) ? _vfs.ReadText(path) : null;
+            _serverWorld.ConfigReader = path => _vfs.ReadBaseText(path);
             _serverWorld.ContentReader = path => _vfs.Exists(path) ? _vfs.ReadBytes(path) : null;
             if (bspPath is not null)
                 _serverWorld.HasQ3MapCompanion = VortexArena.Formats.Bsp.MapInfoCatalog.HasQ3Companion(_vfs, bspPath);
@@ -1798,7 +1846,7 @@ public sealed partial class NetGame : Node3D
         // 9.6). TryCreate returns null - and nothing is attached - unless the operator set sv_mod_module or
         // sv_mod_packs, which is the default; such a server sends no mod frame at all. The cvars live on the
         // shared store (Shell registers them there), which is not the world's own store on a threaded host.
-        if ((_sharedCvars ?? _serverWorld.Services.CvarsImpl) is { } modCvars && modCvars.Has("sv_mod_module"))
+        if (!IsReplay && (_sharedCvars ?? _serverWorld.Services.CvarsImpl) is { } modCvars && modCvars.Has("sv_mod_module"))
         {
             server.AttachMods(VortexArena.Game.Modding.ModServerBridge.TryCreate(modCvars, NetProtocol.BuildParity(), line =>
             {
@@ -2778,7 +2826,9 @@ public sealed partial class NetGame : Node3D
         mods.EntityCountProvider = ModEntityCount;
         mods.EntityProvider = ModEntity;
         mods.MatchProvider = ModMatch;
+        mods.HudExtraProvider = ModHudExtra;
         mods.TimeProvider = () => _client?.LatestServerTime ?? 0.0;
+        mods.MatchAssets = _assets;
         mods.SoundLoader = path => _assets?.LoadSound(path);
     }
 
@@ -2791,8 +2841,60 @@ public sealed partial class NetGame : Node3D
         mods.EntityCountProvider = null;
         mods.EntityProvider = null;
         mods.MatchProvider = null;
+        mods.HudExtraProvider = null;
         mods.TimeProvider = null;
+        mods.MatchAssets = null;
         mods.SoundLoader = null;
+    }
+
+    private ModHudExtraState? ModHudExtra()
+    {
+        if (_client is not { Accepted: true } client) return null;
+        int followed = client.SpectatingNetId;
+        int id = followed != 0 ? followed : client.LocalNetId;
+        if (!client.TryGetViewedState(id, out var state)) return null;
+        var inventory = followed == 0 ? client.LocalInventory : default;
+        int weapon = followed == 0 ? client.ActiveWeaponId : state.Weapon;
+        var hud = new ModHudExtraState
+        {
+            ActiveWeaponId = weapon,
+            ActiveWeaponFlags = (uint)weapon < Registry<Weapon>.Count ? Registry<Weapon>.ById(weapon).SpawnFlags : 0,
+            AmmoShells = (int)inventory.Shells, AmmoNails = (int)inventory.Bullets,
+            AmmoRockets = (int)inventory.Rockets, AmmoCells = (int)inventory.Cells,
+            ItemsMask = inventory.ItemFlags,
+            AliveState = state.Health > 0 ? 1 : 0, SpectatingEntityIndex = followed,
+            DamageFlash = _viewEffects?.DamageFlash ?? 0f,
+            UnderwaterFraction = _viewEffects?.UnderwaterFraction ?? 0f,
+        };
+        byte[]? blob = followed == 0 ? client.LocalState?.StatusEffects : state.StatusEffects;
+        if (blob is { Length: > 0 })
+        {
+            foreach (var (key, effect) in StatusEffectsCatalog.Read(blob))
+            {
+                if ((uint)key >= StatusEffectsCatalog.Count) continue;
+                float left = Math.Max(0f, effect.Time - client.LatestServerTime);
+                switch (StatusEffectsCatalog.All[key].Name)
+                {
+                    case "strength": hud.QuadTime = left; hud.PowerupsMask |= 1; break;
+                    case "shield": hud.InvulnTime = left; hud.PowerupsMask |= 2; break;
+                    case "invisibility": hud.InvisTime = left; hud.PowerupsMask |= 4; break;
+                    case "speed": hud.PowerupsMask |= 8; break;
+                }
+            }
+        }
+        if (client.LatestScoreboard is { } board)
+        {
+            foreach (var row in board.Rows)
+            {
+                if (row.NetId != id) continue;
+                int kills = VortexArena.Common.Gameplay.Scoring.GameScores.Kills.RegistryId;
+                int score = VortexArena.Common.Gameplay.Scoring.GameScores.Score.RegistryId;
+                if ((uint)kills < row.Columns.Length) hud.Frags = row.Columns[kills];
+                if ((uint)score < row.Columns.Length) hud.Score = row.Columns[score];
+                break;
+            }
+        }
+        return hud;
     }
 
     private ModLocalPlayerState? ModLocalPlayer()
@@ -3209,6 +3311,13 @@ public sealed partial class NetGame : Node3D
     // including patch tessellation, vertex colours, shader selection and culling.
     private void AttachCompiledGeometry(VortexArena.Formats.Bsp.BspData world)
     {
+        AssetSystem.WorldScope = true;   // the level's own walls: see ForgetEarlierLevelAsync
+        try { BuildCompiledGeometry(world); }
+        finally { AssetSystem.WorldScope = false; }
+    }
+
+    private void BuildCompiledGeometry(VortexArena.Formats.Bsp.BspData world)
+    {
         // The client draws the worldmodel it loaded locally (DP VF_DRAWWORLD=1 + renderscene(); the server ships
         // no geometry). Reuses the SAME BSP + gametype submodel filter the collision was built from — render and
         // collision MUST agree (GameDemo.cs:134/181). The map name resolves external lm_NNNN lightmaps.
@@ -3333,6 +3442,13 @@ public sealed partial class NetGame : Node3D
     /// effects collision from <see cref="VmapCollisionBuilder"/>.
     /// </summary>
     private void AttachVmapWorldRender(CollisionWorld? sharedEffectsWorld)
+    {
+        AssetSystem.WorldScope = !IsEditorGametype;
+        try { BuildVmapWorldRender(sharedEffectsWorld); }
+        finally { AssetSystem.WorldScope = false; }
+    }
+
+    private void BuildVmapWorldRender(CollisionWorld? sharedEffectsWorld)
     {
         if (_vmapDoc is null || _render is null || _assets?.Assets is null)
             return;
@@ -5439,6 +5555,10 @@ public sealed partial class NetGame : Node3D
         FreeDeferredGpuWarmNodes();
         Vmap.EditorLightBake.Cancel(wait: true);   // never tear the scene down with rays still in flight
         Shutdown();
+        // Process-wide caches keyed by this match's parsed map: nothing can use them once the match is gone.
+        if (_bsp is not null) MapLoader.ReleaseLightmaps(_bsp);
+        if (_runtimeCompilerWorld is not null) MapLoader.ReleaseLightmaps(_runtimeCompilerWorld);
+        if (_vmapDoc is not null) Vmap.VmapMapBuilder.ClearMaterialCache();
         _editorAutosave.WaitPending(2000);
         if (_editorAutosave.TryTakeCompleted(out var autosaveDone))
         {
@@ -6201,6 +6321,7 @@ public sealed partial class NetGame : Node3D
             else if (MathF.Abs(err) > MaxClockResync)
                 _renderClock = _client.LatestServerTime;
             // (no per-snapshot step otherwise — the rate slew above owns convergence)
+            _client.RenderNow = _renderClock;
             if (firstSnapshot)
             {
                 // Seed the carrier from the server's authoritative owner state so the predictor's first replay
@@ -10175,7 +10296,7 @@ public sealed partial class NetGame : Node3D
             string? text = null;
             if (hasFile && _vfs is not null && VortexArena.Legacy.Csqc.LegacyQcHost.IsSafePath(file))
             {
-                try { text = _vfs.ReadText(file); }
+                try { text = _vfs.ReadBaseText(file); }
                 catch (Formats.AssetParseException) { }
             }
             if (text is not null)
@@ -17044,7 +17165,10 @@ public sealed partial class NetGame : Node3D
             return null;
         if (netId == _client.LocalNetId)
             return _client.PredictedOrigin;
-        if (_client.SampleRemote(netId, _client.LatestServerTime, out NVec3 origin, out _))
+        float sampleTime = _client.TryGetRemoteState(netId, out NetEntityState s)
+            && s.Kind is NetEntityKind.Player or NetEntityKind.Body
+            ? _client.PlayerRenderTime : _client.LatestServerTime;
+        if (_client.SampleRemote(netId, sampleTime, out NVec3 origin, out _))
             return origin;
         return null;
     }
@@ -17899,7 +18023,7 @@ public sealed partial class NetGame : Node3D
 
     private string? ReadMountedMapText(string path)
     {
-        try { return _vfs?.Exists(path) == true ? _vfs.ReadText(path) : null; }
+        try { return _vfs?.ReadBaseText(path); }
         catch (VortexArena.Formats.AssetParseException) { return null; }
     }
 
@@ -17953,6 +18077,7 @@ public sealed partial class NetGame : Node3D
         bspPath ??= $"maps/{mapName}.bsp";
         _clientMapLoaded = true;
         _map = mapName;
+        _assets?.Assets.BeginLevel(_map);   // trimmed by the next load: this one runs in live play
         if (!string.IsNullOrWhiteSpace(gametype))
             _gametype = gametype;
         _bsp = bsp;
@@ -18111,6 +18236,7 @@ public sealed partial class NetGame : Node3D
     {
         _clientMapLoaded = true;
         _map = string.IsNullOrEmpty(resolvedVmap.Stem) ? _map : resolvedVmap.Stem;
+        _assets?.Assets.BeginLevel(_map);   // trimmed by the next load: this one runs in live play
         if (!string.IsNullOrWhiteSpace(gametype))
             _gametype = gametype;
 

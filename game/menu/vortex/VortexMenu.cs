@@ -650,12 +650,24 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
     /// <summary>The battle scene lives exactly as long as this menu is on screen with no match behind it.</summary>
     private void SyncStage()
     {
-        bool want = Menu is { Visible: true, IsOpen: true } && !InMatch && MenuState.Vfs is not null && IsInsideTree();
+        bool want = Menu is { Visible: true, IsOpen: true } && !InMatch && MenuState.Vfs is not null && IsInsideTree() && !Replaced();
         if (want == (_stage is not null))
             return;
         if (!want) { DropStage(); return; }
         _stage = new MenuStage { Name = "MenuStage", SharedVfs = MenuState.Vfs, StartShot = _page?.Shot ?? "home", Background = true, ProcessMode = ProcessModeEnum.Always };
         AddChild(_stage);
+    }
+
+    /// <summary>
+    /// Whether another screen has taken this one's place. A replaced screen stays in the tree until the frame ends, and
+    /// on the way back from a match the menu is shown in that same frame: without this check the outgoing screen
+    /// started a scene of its own, only to throw it away.
+    /// </summary>
+    private bool Replaced()
+    {
+        for (Node? n = this; n is not null && n != Menu; n = n.GetParent())
+            if (n.IsQueuedForDeletion()) return true;
+        return false;
     }
 
     private void DropStage()

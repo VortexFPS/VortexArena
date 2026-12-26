@@ -17,10 +17,12 @@ public sealed class DecorEditSessionTests
         public int Ops, Solves;
         private readonly VmapPickIndex _index = new();
 
+        // The brush strews at random, and now and then leaves gaps that a second stroke fills. A fixed seed
+        // gives every run the same pieces.
         public Editor()
         {
             _index.EnsureBuilt(Scene.Doc, 0);
-            Edit = new(State, (o, d, far) => DecorEditSession.Trace(_index, o, d, far)) { Commit = Apply };
+            Edit = new(State, (o, d, far) => DecorEditSession.Trace(_index, o, d, far), new Random(1)) { Commit = Apply };
             Edit.SetContext(Scene.Doc, Scene.Shown, Scene.Map);
         }
 

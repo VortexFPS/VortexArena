@@ -32,6 +32,73 @@ public sealed class BotAim
     private const float Mix1Default = 0.01f, Mix2Default = 0.075f, Mix3Default = 0.01f, Mix4Default = 0.0375f, Mix5Default = 0.01f;
     private const float Filt1Default = 0.2f, Filt2Default = 0.2f, Filt3Default = 0.1f, Filt4Default = 0.2f, Filt5Default = 0.25f;
 
+    private struct AimCvarCache
+    {
+        public ICvarService? Store;
+        public int Version;
+        public float Offset, Think, Mouse, FixedRate, BlendRate;
+        public float Mix1, Mix2, Mix3, Mix4, Mix5;
+        public float Filt1, Filt2, Filt3, Filt4, Filt5;
+        public bool FireTolerance;
+    }
+
+    [ThreadStatic] private static AimCvarCache t_cvarCache;
+
+    private static AimCvarCache ReadAimCvars()
+    {
+        ICvarService? cv = Api.Services?.Cvars;
+        if (cv is null)
+        {
+            return new AimCvarCache
+            {
+                Offset = OffsetDefault,
+                Think = ThinkDefault,
+                Mouse = MouseDefault,
+                FixedRate = FixedRateDefault,
+                BlendRate = BlendRateDefault,
+                Mix1 = Mix1Default,
+                Mix2 = Mix2Default,
+                Mix3 = Mix3Default,
+                Mix4 = Mix4Default,
+                Mix5 = Mix5Default,
+                Filt1 = Filt1Default,
+                Filt2 = Filt2Default,
+                Filt3 = Filt3Default,
+                Filt4 = Filt4Default,
+                Filt5 = Filt5Default,
+                FireTolerance = true,
+            };
+        }
+        int ver = cv.ChangeVersion;
+        if (ver != 0 && ReferenceEquals(t_cvarCache.Store, cv) && t_cvarCache.Version == ver)
+            return t_cvarCache;
+
+        var c = new AimCvarCache
+        {
+            Store = cv,
+            Version = ver,
+            Offset = Cvars.FloatOr("bot_ai_aimskill_offset", OffsetDefault),
+            Think = Cvars.FloatOr("bot_ai_aimskill_think", ThinkDefault),
+            Mouse = Cvars.FloatOr("bot_ai_aimskill_mouse", MouseDefault),
+            FixedRate = Cvars.FloatOr("bot_ai_aimskill_fixedrate", FixedRateDefault),
+            BlendRate = Cvars.FloatOr("bot_ai_aimskill_blendrate", BlendRateDefault),
+            Mix1 = Cvars.FloatOr("bot_ai_aimskill_order_mix_1st", Mix1Default),
+            Mix2 = Cvars.FloatOr("bot_ai_aimskill_order_mix_2nd", Mix2Default),
+            Mix3 = Cvars.FloatOr("bot_ai_aimskill_order_mix_3th", Mix3Default),
+            Mix4 = Cvars.FloatOr("bot_ai_aimskill_order_mix_4th", Mix4Default),
+            Mix5 = Cvars.FloatOr("bot_ai_aimskill_order_mix_5th", Mix5Default),
+            Filt1 = Cvars.FloatOr("bot_ai_aimskill_order_filter_1st", Filt1Default),
+            Filt2 = Cvars.FloatOr("bot_ai_aimskill_order_filter_2nd", Filt2Default),
+            Filt3 = Cvars.FloatOr("bot_ai_aimskill_order_filter_3th", Filt3Default),
+            Filt4 = Cvars.FloatOr("bot_ai_aimskill_order_filter_4th", Filt4Default),
+            Filt5 = Cvars.FloatOr("bot_ai_aimskill_order_filter_5th", Filt5Default),
+            FireTolerance = Cvars.Bool("bot_ai_aimskill_firetolerance"),
+        };
+        if (ver != 0)
+            t_cvarCache = c;
+        return c;
+    }
+
     /// <summary>
     /// QC bot_ai_aimskill_firetolerance: gate fire on the deviation cone (vs a flat 0.2s timer).
     /// Live value is read from the bot_ai_aimskill_firetolerance cvar each frame (default on = true);
@@ -226,9 +293,10 @@ public sealed class BotAim
         }
 
         // final turn toward desiredang, rate-limited by skill
-        float mouseCvar = Cvars.FloatOr("bot_ai_aimskill_mouse", MouseDefault);
-        float fixedRate = Cvars.FloatOr("bot_ai_aimskill_fixedrate", FixedRateDefault);
-        float blendRate = Cvars.FloatOr("bot_ai_aimskill_blendrate", BlendRateDefault);
+        AimCvarCache cv = ReadAimCvars();
+        float mouseCvar = cv.Mouse;
+        float fixedRate = cv.FixedRate;
+        float blendRate = cv.BlendRate;
         float effSkill = hasEnemy ? skill : MathF.Max(4f, skill);
         float dt = deltaTOverride is float ov ? MathF.Max(1e-4f, ov) : _lastDeltaT;
 
@@ -269,23 +337,24 @@ public sealed class BotAim
             return exact;
         }
 
-        // Live aim-skill tuning (QC reads autocvar_bot_ai_aimskill_* every frame). Falls back to the
-        // stock defaults when the cvar service is absent (headless tests), so behaviour is unchanged.
-        float offsetCvar = Cvars.FloatOr("bot_ai_aimskill_offset", OffsetDefault);
-        float thinkCvar = Cvars.FloatOr("bot_ai_aimskill_think", ThinkDefault);
-        float mouseCvar = Cvars.FloatOr("bot_ai_aimskill_mouse", MouseDefault);
-        float fixedRate = Cvars.FloatOr("bot_ai_aimskill_fixedrate", FixedRateDefault);
-        float blendRate = Cvars.FloatOr("bot_ai_aimskill_blendrate", BlendRateDefault);
-        float mix1 = Cvars.FloatOr("bot_ai_aimskill_order_mix_1st", Mix1Default);
-        float mix2 = Cvars.FloatOr("bot_ai_aimskill_order_mix_2nd", Mix2Default);
-        float mix3 = Cvars.FloatOr("bot_ai_aimskill_order_mix_3th", Mix3Default);
-        float mix4 = Cvars.FloatOr("bot_ai_aimskill_order_mix_4th", Mix4Default);
-        float mix5 = Cvars.FloatOr("bot_ai_aimskill_order_mix_5th", Mix5Default);
-        float filt1 = Cvars.FloatOr("bot_ai_aimskill_order_filter_1st", Filt1Default);
-        float filt2 = Cvars.FloatOr("bot_ai_aimskill_order_filter_2nd", Filt2Default);
-        float filt3 = Cvars.FloatOr("bot_ai_aimskill_order_filter_3th", Filt3Default);
-        float filt4 = Cvars.FloatOr("bot_ai_aimskill_order_filter_4th", Filt4Default);
-        float filt5 = Cvars.FloatOr("bot_ai_aimskill_order_filter_5th", Filt5Default);
+        // Live aim-skill tuning (QC reads autocvar_bot_ai_aimskill_* every frame). Cached per thread on
+        // ICvarService.ChangeVersion so 10 bots × 64 Hz avoid 20,000+ cvar dictionary lookups/sec.
+        AimCvarCache cv = ReadAimCvars();
+        float offsetCvar = cv.Offset;
+        float thinkCvar = cv.Think;
+        float mouseCvar = cv.Mouse;
+        float fixedRate = cv.FixedRate;
+        float blendRate = cv.BlendRate;
+        float mix1 = cv.Mix1;
+        float mix2 = cv.Mix2;
+        float mix3 = cv.Mix3;
+        float mix4 = cv.Mix4;
+        float mix5 = cv.Mix5;
+        float filt1 = cv.Filt1;
+        float filt2 = cv.Filt2;
+        float filt3 = cv.Filt3;
+        float filt4 = cv.Filt4;
+        float filt5 = cv.Filt5;
 
         // walking (no enemy) gets a gentler minimum skill so turns look natural
         float effSkill = hasEnemy ? skill : MathF.Max(4f, skill);
@@ -381,7 +450,7 @@ public sealed class BotAim
         // QC: !autocvar_bot_ai_aimskill_firetolerance → flat 0.2s fire timer (no deviation cone).
         // Read the live cvar (default 1/on); fall back to the FireTolerance field when headless.
         bool fireTolerance = Api.Services is not null
-            ? Cvars.Bool("bot_ai_aimskill_firetolerance")
+            ? ReadAimCvars().FireTolerance
             : FireTolerance;
         if (!fireTolerance)
         {

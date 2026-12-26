@@ -196,6 +196,8 @@ public sealed partial class FaithfulParticleBackend : Node3D
         // The update started in _Process is ended, and its buffer handed over, just before the frame is drawn.
         _preDraw = Callable.From(OnFramePreDraw);
         RenderingServer.Singleton.Connect(RenderingServer.SignalName.FramePreDraw, _preDraw);
+        if (UseWorker)
+            _runner.WarmWorkerThread();
     }
 
     private Callable _preDraw;
@@ -545,14 +547,15 @@ public sealed partial class FaithfulParticleBackend : Node3D
             return;
         }
         // Adaptive inline path for light/typical combat frames: waking a sleeping worker via futex and then
-        // blocking FramePreDraw's Join() adds 0.5-1.2 ms of kernel scheduler latency per frame, whereas
-        // stepping + packing <384 particles inline takes ~0.02-0.06 ms with 0 futex syscalls and 0% worker CPU.
-        // Heavy bursts (>=384 active, >=16 pending requests, >=48 estimated emitted particles, or recent
-        // inline step >=0.35 ms) offload to the worker thread so explosions never spike 1% lows.
-        const int InlineHighWaterThreshold = 384;
-        const int InlinePendingThreshold = 16;
-        const float InlineEstimatedEmitThreshold = 48f;
-        const double InlineMaxRecentMs = 0.35;
+        // blocking FramePreDraw's Join() adds 0.2-1.2 ms of kernel scheduler latency per frame (especially since
+        // Advance runs near the end of ClientWorld._Process right before FramePreDraw), whereas stepping +
+        // packing moderate particle counts inline takes <0.15 ms with 0 futex syscalls. Heavy bursts (>=768
+        // active, >=24 pending requests, >=96 estimated emitted particles, or recent inline step >=0.45 ms)
+        // offload to the prewarmed worker thread so explosions never spike 1% lows.
+        const int InlineHighWaterThreshold = 768;
+        const int InlinePendingThreshold = 24;
+        const float InlineEstimatedEmitThreshold = 96f;
+        const double InlineMaxRecentMs = 0.45;
         if (!UseWorker || (_sim.HighWater < InlineHighWaterThreshold
             && _runner.PendingSpawns < InlinePendingThreshold
             && _runner.PendingParticleEstimate < InlineEstimatedEmitThreshold

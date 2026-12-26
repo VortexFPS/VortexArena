@@ -69,6 +69,14 @@ public sealed class AssetLoader
     // prints once per model. Concurrent because model parsing runs off the main thread in PrepareModel.
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> _renamedBoneNotices =
         new(StringComparer.Ordinal);
+    // Per-weapon shot-origin (QC movedir, Quake model-local coords), keyed by the "v|h" vpath pair (or just v
+    // when no hand rig); null caches "neither model has a shot tag".
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, System.Numerics.Vector3?> _muzzleOffsetCache = new(StringComparer.Ordinal);
+    // Per-weapon exterior muzzle origin (third-person carried weapon flash socket), keyed by "v|h".
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, System.Numerics.Vector3?> _exteriorMuzzleCache = new(StringComparer.Ordinal);
+    // Per-h_-rig first-person render bucket: true = invisible-hand (render v_ attached to "weapon" bone),
+    // false = full-model (render the h_ rig itself), null = missing/unparsable. Keyed by normalized vpath.
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, bool?> _rigBucketCache = new(StringComparer.Ordinal);
     // Resolved sample -> decoded AudioStream (or null when the sample resolves to nothing). The stream is
     // immutable and safe to share across many AudioStreamPlayer3D, so unlike models we cache the built resource.
     private readonly Dictionary<(string Path, bool Exact), AudioStream?> _soundCache = new();
@@ -171,6 +179,9 @@ public sealed class AssetLoader
         lock (_skeletalCacheGate) _skeletalParseCache.Clear();
         _skeletalGeometryCache.Clear();
         _spriteCache.Clear();
+        _muzzleOffsetCache.Clear();
+        _exteriorMuzzleCache.Clear();
+        _rigBucketCache.Clear();
         _assets.InvalidateModAssets(shadersChanged);
     }
 
@@ -429,17 +440,32 @@ public sealed class AssetLoader
     }
 
     public System.Numerics.Vector3? LoadExteriorMuzzle(string visual, string rig)
-        => VortexArena.Formats.MuzzleTag.ExteriorShotOrigin(
-            TryLoadMuzzleModel(AssetPaths.Normalize(visual)), TryLoadMuzzleModel(AssetPaths.Normalize(rig)));
+    {
+        string vKey = AssetPaths.Normalize(visual);
+        string hKey = string.IsNullOrEmpty(rig) ? "" : AssetPaths.Normalize(rig);
+        string cacheKey = hKey.Length == 0 ? vKey : $"{vKey}|{hKey}";
+        if (_exteriorMuzzleCache.TryGetValue(cacheKey, out System.Numerics.Vector3? cached))
+            return cached;
+        var vModel = TryLoadMuzzleModel(vKey, out bool vFailed);
+        var hModel = TryLoadMuzzleModel(hKey, out bool hFailed);
+        System.Numerics.Vector3? result = VortexArena.Formats.MuzzleTag.ExteriorShotOrigin(vModel, hModel);
+        if (!vFailed && !hFailed)
+            _exteriorMuzzleCache[cacheKey] = result;
+        return result;
+    }
 
     /// <summary>Parse a model into a <see cref="VortexArena.Formats.MuzzleTag.Model"/>, or <c>None</c> on any
     /// failure (empty key, missing file, unparsable) — so one model's absence never nulls the muzzle result.</summary>
     private VortexArena.Formats.MuzzleTag.Model TryLoadMuzzleModel(string key)
+        => TryLoadMuzzleModel(key, out _);
+
+    private VortexArena.Formats.MuzzleTag.Model TryLoadMuzzleModel(string key, out bool failed)
     {
+        failed = false;
         if (key.Length == 0)
             return VortexArena.Formats.MuzzleTag.Model.None;
         try { return LoadMuzzleModel(key); }
-        catch { return VortexArena.Formats.MuzzleTag.Model.None; }
+        catch { failed = true; return VortexArena.Formats.MuzzleTag.Model.None; }
     }
 
     /// <summary>
@@ -905,6 +931,15 @@ public sealed class AssetLoader
 
             Node3D root = IqmBuilder.Build(parse.Iqm, _assets, parse.Groups, parse.Skin,
                 parse.Anims, parse.DefaultClip, shared, skipAnimations: parse.Anims is null);
+            // Once the shared GPU ArrayMesh is cached in _skeletalGeometryCache, drop the CPU staging
+            // PreparedSurface[] arrays from _assetGeneration.Skins so they are not pinned in Gen-2 for the match.
+            var skinCache = _assetGeneration.Skins;
+            if (shared is { Mesh: not null } && parse.GeometryKey.Length != 0
+                && skinCache.TryGetValue(parse.GeometryKey, out var cachedSkin)
+                && cachedSkin.Prepared is not null)
+            {
+                skinCache[parse.GeometryKey] = (cachedSkin.Skin, cachedSkin.Info, null);
+            }
             return new SkeletalModelParts(parse.Iqm, root, parse.Groups, parse.Info);
         }
         catch (Exception ex) { GD.PrintErr($"[AssetLoader] skeletal model build failed: {ex.Message}"); return null; }

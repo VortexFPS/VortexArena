@@ -41,13 +41,40 @@ public static class WorldMegaBatch
         public int BatchedNormal;
     }
 
+    public readonly record struct StageSlot(
+        int BucketId,
+        int AlbedoLayer,
+        int NormalLayer,
+        int GlossLayer,
+        int GlowLayer,
+        Vector2 UvScale,
+        Vector2 TileScale);
+
+    public sealed class StageBucket
+    {
+        public Texture2DArray AlbedoArr = null!;
+        public Texture2DArray? NormalArr;
+        public bool NormRg;
+        public Texture2DArray? GlossArr;
+        public Texture2DArray? GlowArr;
+    }
+
+    public sealed class StagePlan
+    {
+        public readonly Dictionary<int, StageSlot> Slots = new();
+        public readonly List<StageBucket> Buckets = new();
+        public int BatchedMaterials;
+    }
+
     private readonly record struct TexSpec(int Width, int Height, Image.Format Format, bool HasMipmaps, int MipmapCount);
 
     private sealed class Candidate
     {
         public int TextureIndex;
         public bool Masked;
+        public bool AllowTiling = true;
         public Vector2 UvScale;
+        public Vector2 TileScale = Vector2.One;
         public float DpGlossExpMod;
         public float DpGlossIntMod;
         public float GlowScale;
@@ -75,15 +102,6 @@ public static class WorldMegaBatch
         public TexSpec? ReflectMaskSpec;
         public Cubemap? ReflectCube;
         public ulong ReflectCubeId;
-
-        public void DisposeImages()
-        {
-            if (AlbedoOwned) AlbedoImg?.Dispose();
-            if (NormalOwned) NormalImg?.Dispose();
-            if (GlossOwned) GlossImg?.Dispose();
-            if (GlowOwned) GlowImg?.Dispose();
-            if (ReflectMaskOwned) ReflectMaskImg?.Dispose();
-        }
     }
 
     private sealed class Bucket
@@ -243,6 +261,7 @@ public static class WorldMegaBatch
                 {
                     TextureIndex = texIdx,
                     Masked = diffuse.AlphaCutoff > 0f,
+                    AllowTiling = !HasClampedStage(def),
                     UvScale = diffuse.UvScale,
                     DpGlossExpMod = expMod,
                     DpGlossIntMod = intMod,
@@ -486,14 +505,265 @@ public static class WorldMegaBatch
         }
         finally
         {
-            foreach (Candidate c in candidates)
-                c.DisposeImages();
+            // Drop managed references without synchronous Image.Dispose() — tiled/promoted images were
+            // handed to CreateFromImagesKept and may still be retained by the separate render thread.
+            candidates.Clear();
         }
     }
 
-    private static bool IsPow2(int v) => v > 0 && (v & (v - 1)) == 0;
+    /// <summary>
+    /// OFF-THREAD-SAFE: pack relit menu-stage world materials (<see cref="Menu.Stage.MenuStage"/>) into lossless
+    /// <see cref="Texture2DArray"/> buckets using the same compressed POT block tiling and BC1→BC3 promotion as
+    /// <see cref="TryBuildPlan"/>, preserving exact <see cref="StageSlot.TileScale"/> so screen-derivative normal
+    /// mapping stays bit-exact.
+    /// </summary>
+    public static StagePlan? TryBuildStagePlan(
+        BspData bsp,
+        AssetSystem assets,
+        IEnumerable<int> atlasTextureIndices)
+    {
+        var candidates = new List<Candidate>();
+        var buckets = new List<Bucket>();
 
-    private static int CompressedBlockBytes(Image.Format fmt) => fmt switch
+        try
+        {
+            foreach (int texIdx in atlasTextureIndices)
+            {
+                string shaderName = (texIdx >= 0 && texIdx < bsp.Textures.Length)
+                    ? bsp.Textures[texIdx].ShaderName
+                    : string.Empty;
+
+                ShaderDef? def = assets.GetShader(shaderName);
+                if (def is not null && (def.PolygonOffset || (assets.DarkPlacesRules && DpSurfaceShader.UsesLightmappedDpShader(def))))
+                    continue;
+
+                AssetSystem.LightmapDiffuse diffuse = assets.ResolveLightmapDiffuse(shaderName);
+                if (diffuse.Translucent || diffuse.Texture is null)
+                    continue;
+
+                if (!TryReadImage(assets, diffuse.Texture, out Image? albedoImg, out TexSpec albedoSpec, out bool albedoOwned))
+                    continue;
+
+                Image? normImg = null; TexSpec? normSpec = null; bool normRg = false; bool normOwned = false;
+                if (diffuse.Normal is not null)
+                {
+                    if (!TryReadImage(assets, diffuse.Normal, out normImg, out TexSpec ns, out normOwned))
+                    {
+                        if (albedoOwned) albedoImg!.Dispose();
+                        continue;
+                    }
+                    normSpec = ns;
+                    normRg = AssetSystem.IsRgTexture(diffuse.Normal);
+                }
+
+                Image? glossImg = null; TexSpec? glossSpec = null; bool glossOwned = false;
+                if (diffuse.Gloss is not null)
+                {
+                    if (!TryReadImage(assets, diffuse.Gloss, out glossImg, out TexSpec gs, out glossOwned))
+                    {
+                        if (albedoOwned) albedoImg!.Dispose();
+                        if (normOwned) normImg?.Dispose();
+                        continue;
+                    }
+                    glossSpec = gs;
+                }
+
+                Image? glowImg = null; TexSpec? glowSpec = null; bool glowOwned = false;
+                if (diffuse.Glow is not null)
+                {
+                    if (!TryReadImage(assets, diffuse.Glow, out glowImg, out TexSpec gws, out glowOwned))
+                    {
+                        if (albedoOwned) albedoImg!.Dispose();
+                        if (normOwned) normImg?.Dispose();
+                        if (glossOwned) glossImg?.Dispose();
+                        continue;
+                    }
+                    glowSpec = gws;
+                }
+
+                Vector2 uvScale = diffuse.UvScale.X != 0f && diffuse.UvScale.Y != 0f ? diffuse.UvScale : Vector2.One;
+                candidates.Add(new Candidate
+                {
+                    TextureIndex = texIdx,
+                    Masked = false, // MenuStage relights all non-translucent surfaces as opaque PBR StageShaders.Surface
+                    AllowTiling = !HasClampedStage(def),
+                    UvScale = uvScale,
+                    AlbedoTex = diffuse.Texture,
+                    AlbedoImg = albedoImg!,
+                    AlbedoOwned = albedoOwned,
+                    AlbedoSpec = albedoSpec,
+                    NormalTex = diffuse.Normal,
+                    NormalImg = normImg,
+                    NormalOwned = normOwned,
+                    NormalSpec = normSpec,
+                    NormRg = normRg,
+                    GlossTex = diffuse.Gloss,
+                    GlossImg = glossImg,
+                    GlossOwned = glossOwned,
+                    GlossSpec = glossSpec,
+                    GlowTex = diffuse.Glow,
+                    GlowImg = glowImg,
+                    GlowOwned = glowOwned,
+                    GlowSpec = glowSpec,
+                });
+            }
+
+            if (candidates.Count < 2)
+                return null;
+
+            TileSmallCandidatesToStandardSizes(candidates);
+            PromoteMixedDxt1Candidates(candidates);
+
+            for (int ci = 0; ci < candidates.Count; ci++)
+            {
+                Candidate cand = candidates[ci];
+                Bucket? matched = null;
+                for (int b = 0; b < buckets.Count; b++)
+                {
+                    Bucket bk = buckets[b];
+                    if (bk.AlbedoSpec != cand.AlbedoSpec)
+                        continue;
+                    if (cand.NormalSpec is { } ns2 && bk.NormalSpec is { } bns && (ns2 != bns || cand.NormRg != bk.NormRg))
+                        continue;
+                    if (cand.GlossSpec is { } gs2 && bk.GlossSpec is { } bgs && gs2 != bgs)
+                        continue;
+                    if (cand.GlowSpec is { } gws2 && bk.GlowSpec is { } bgws && gws2 != bgws)
+                        continue;
+                    matched = bk;
+                    break;
+                }
+                if (matched is null)
+                {
+                    matched = new Bucket
+                    {
+                        AlbedoSpec = cand.AlbedoSpec,
+                        NormalSpec = cand.NormalSpec,
+                        NormRg = cand.NormRg,
+                        GlossSpec = cand.GlossSpec,
+                        GlowSpec = cand.GlowSpec,
+                    };
+                    buckets.Add(matched);
+                }
+                else
+                {
+                    if (matched.NormalSpec is null && cand.NormalSpec is not null)
+                    {
+                        matched.NormalSpec = cand.NormalSpec;
+                        matched.NormRg = cand.NormRg;
+                    }
+                    if (matched.GlossSpec is null && cand.GlossSpec is not null)
+                        matched.GlossSpec = cand.GlossSpec;
+                    if (matched.GlowSpec is null && cand.GlowSpec is not null)
+                        matched.GlowSpec = cand.GlowSpec;
+                }
+                matched.Members.Add(cand);
+            }
+
+            var plan = new StagePlan();
+            var eligible = new List<(Bucket Bk,
+                Godot.Collections.Array<Image> Albedo,
+                Godot.Collections.Array<Image> Norm,
+                Godot.Collections.Array<Image> Gloss,
+                Godot.Collections.Array<Image> Glow,
+                List<(Candidate Cand, int A, int N, int G, int Gw)> MemberSlots)>(buckets.Count);
+            var arrayUploads = new List<(int BucketIdx, int Kind, Godot.Collections.Array<Image> Layers)>(buckets.Count * 4);
+
+            for (int b = 0; b < buckets.Count; b++)
+            {
+                Bucket bk = buckets[b];
+                if (bk.Members.Count < 2)
+                    continue;
+                var albedoList = new Godot.Collections.Array<Image>();
+                var albedoIds = new Dictionary<ulong, int>();
+                var normList = new Godot.Collections.Array<Image>();
+                var normIds = new Dictionary<ulong, int>();
+                var glossList = new Godot.Collections.Array<Image>();
+                var glossIds = new Dictionary<ulong, int>();
+                var glowList = new Godot.Collections.Array<Image>();
+                var glowIds = new Dictionary<ulong, int>();
+
+                var memberSlots = new List<(Candidate Cand, int A, int N, int G, int Gw)>(bk.Members.Count);
+                foreach (Candidate c in bk.Members)
+                {
+                    int aIdx = AddUnique(albedoIds, albedoList, c.AlbedoTex, c.AlbedoImg);
+                    int nIdx = c.NormalTex is not null && c.NormalImg is not null ? AddUnique(normIds, normList, c.NormalTex, c.NormalImg) : -1;
+                    int gIdx = c.GlossTex is not null && c.GlossImg is not null ? AddUnique(glossIds, glossList, c.GlossTex, c.GlossImg) : -1;
+                    int gwIdx = c.GlowTex is not null && c.GlowImg is not null ? AddUnique(glowIds, glowList, c.GlowTex, c.GlowImg) : -1;
+                    memberSlots.Add((c, aIdx, nIdx, gIdx, gwIdx));
+                }
+
+                int eIdx = eligible.Count;
+                eligible.Add((bk, albedoList, normList, glossList, glowList, memberSlots));
+                arrayUploads.Add((eIdx, 0, albedoList));
+                if (normList.Count > 0) arrayUploads.Add((eIdx, 1, normList));
+                if (glossList.Count > 0) arrayUploads.Add((eIdx, 2, glossList));
+                if (glowList.Count > 0) arrayUploads.Add((eIdx, 3, glowList));
+            }
+
+            if (eligible.Count == 0)
+                return null;
+
+            var uploaded = new Texture2DArray?[eligible.Count, 4];
+            if (arrayUploads.Count >= 2 && assets.SupportsParallelTextureUploads)
+            {
+                System.Threading.Tasks.Parallel.For(0, arrayUploads.Count,
+                    new System.Threading.Tasks.ParallelOptions { MaxDegreeOfParallelism = 2 },
+                    u =>
+                    {
+                        var job = arrayUploads[u];
+                        uploaded[job.BucketIdx, job.Kind] = BuildArray(job.Layers);
+                    });
+            }
+            else
+            {
+                for (int u = 0; u < arrayUploads.Count; u++)
+                {
+                    var job = arrayUploads[u];
+                    uploaded[job.BucketIdx, job.Kind] = BuildArray(job.Layers);
+                }
+            }
+
+            for (int e = 0; e < eligible.Count; e++)
+            {
+                var (bk, _, normList, glossList, glowList, memberSlots) = eligible[e];
+                Texture2DArray? albedoArr = uploaded[e, 0];
+                if (albedoArr is null) continue;
+                Texture2DArray? normArr = uploaded[e, 1];
+                if (normList.Count > 0 && normArr is null) continue;
+                Texture2DArray? glossArr = uploaded[e, 2];
+                if (glossList.Count > 0 && glossArr is null) continue;
+                Texture2DArray? glowArr = uploaded[e, 3];
+                if (glowList.Count > 0 && glowArr is null) continue;
+
+                int bucketId = plan.Buckets.Count;
+                plan.Buckets.Add(new StageBucket
+                {
+                    AlbedoArr = albedoArr,
+                    NormalArr = normArr,
+                    NormRg = bk.NormRg,
+                    GlossArr = glossArr,
+                    GlowArr = glowArr,
+                });
+
+                foreach (var (c, aIdx, nIdx, gIdx, gwIdx) in memberSlots)
+                {
+                    plan.Slots[c.TextureIndex] = new StageSlot(bucketId, aIdx, nIdx, gIdx, gwIdx, c.UvScale, c.TileScale);
+                    plan.BatchedMaterials++;
+                }
+            }
+
+            return plan.Buckets.Count > 0 ? plan : null;
+        }
+        finally
+        {
+            // Drop managed references without synchronous Image.Dispose() under thread_model=2.
+            candidates.Clear();
+        }
+    }
+
+    internal static bool IsPow2(int v) => v > 0 && (v & (v - 1)) == 0;
+
+    internal static int CompressedBlockBytes(Image.Format fmt) => fmt switch
     {
         Image.Format.Dxt1 => 8,
         Image.Format.Dxt5 => 16,
@@ -503,7 +773,7 @@ public static class WorldMegaBatch
         _ => 0,
     };
 
-    private static int ExpectedMipCount(int w, int h)
+    internal static int ExpectedMipCount(int w, int h)
     {
         int m = 0;
         int cw = w, ch = h;
@@ -568,6 +838,7 @@ public static class WorldMegaBatch
         }
 
         byte[] dst = new byte[dstTotal];
+        Span<byte> tiledBlock = stackalloc byte[16];
         int dOff = 0;
         for (int m = 0; m < dstLevels; m++)
         {
@@ -578,12 +849,45 @@ public static class WorldMegaBatch
             int dRowBytes = dbx * blockBytes;
 
             int sm = Math.Min(m, srcLevels - 1);
+            int smw = Math.Max(1, srcW >> sm);
+            int smh = Math.Max(1, srcH >> sm);
             int sbx = srcBx[sm];
             int sby = srcBy[sm];
             int sOff = srcOff[sm];
             int sRowBytes = sbx * blockBytes;
 
-            if (dbx >= sbx && (dbx % sbx) == 0 && dby >= sby && (dby % sby) == 0)
+            // At sub-4 source mip dimensions on either axis (e.g. a 64x512 strip reaching 2x16 at mip 5, or
+            // 2x2 at the tail) where the tiled destination grows wider or taller, unused texels in each 4x4
+            // source BC block (x >= smw or y >= smh) would become real texels if copied verbatim. Replicate the
+            // valid (min(4, smw) x min(4, smh)) index pattern periodically inside each source block and tile it.
+            if ((smw < 4 && dw > smw) || (smh < 4 && dh > smh))
+            {
+                int vw = Math.Min(4, smw);
+                int vh = Math.Min(4, smh);
+                if ((smw < 4 && sbx != 1) || (smh < 4 && sby != 1))
+                    return null;
+                if ((dbx % sbx) != 0 || (dby % sby) != 0)
+                    return null;
+                int tilesX = dbx / sbx;
+                int tilesY = dby / sby;
+                for (int sy = 0; sy < sby; sy++)
+                {
+                    for (int sx = 0; sx < sbx; sx++)
+                    {
+                        if (!TryMakePeriodicSub4Block(
+                                raw.AsSpan(sOff + (sy * sbx + sx) * blockBytes, blockBytes),
+                                src.GetFormat(), vw, vh, tiledBlock[..blockBytes]))
+                            return null;
+                        for (int ty = 0; ty < tilesY; ty++)
+                        {
+                            int rowBase = dOff + (ty * sby + sy) * dRowBytes;
+                            for (int tx = 0; tx < tilesX; tx++)
+                                tiledBlock[..blockBytes].CopyTo(dst.AsSpan(rowBase + (tx * sbx + sx) * blockBytes, blockBytes));
+                        }
+                    }
+                }
+            }
+            else if (dbx >= sbx && (dbx % sbx) == 0 && dby >= sby && (dby % sby) == 0)
             {
                 int tilesX = dbx / sbx;
                 int tilesY = dby / sby;
@@ -618,10 +922,93 @@ public static class WorldMegaBatch
         return Image.CreateFromData(targetW, targetH, true, src.GetFormat(), dst);
     }
 
-    private static bool TryPickTileTarget(Candidate c, out int targetW, out int targetH)
+    private static bool TryMakePeriodicSub4Block(
+        ReadOnlySpan<byte> srcBlock, Image.Format fmt, int validW, int validH, Span<byte> dstBlock)
     {
-        targetW = 0;
-        targetH = 0;
+        static void Replicate2BitIndices(ReadOnlySpan<byte> src8, Span<byte> dst8, int vw, int vh)
+        {
+            src8[..4].CopyTo(dst8[..4]); // c0, c1 endpoints unchanged
+            uint srcBits = (uint)(src8[4] | (src8[5] << 8) | (src8[6] << 16) | (src8[7] << 24));
+            uint dstBits = 0u;
+            for (int y = 0; y < 4; y++)
+            {
+                int sy = y % vh;
+                for (int x = 0; x < 4; x++)
+                {
+                    int sx = x % vw;
+                    uint idx = (srcBits >> ((sy * 4 + sx) * 2)) & 0x3u;
+                    dstBits |= idx << ((y * 4 + x) * 2);
+                }
+            }
+            dst8[4] = (byte)(dstBits & 0xFFu);
+            dst8[5] = (byte)((dstBits >> 8) & 0xFFu);
+            dst8[6] = (byte)((dstBits >> 16) & 0xFFu);
+            dst8[7] = (byte)((dstBits >> 24) & 0xFFu);
+        }
+
+        static void Replicate3BitIndices(ReadOnlySpan<byte> src8, Span<byte> dst8, int vw, int vh)
+        {
+            dst8[0] = src8[0]; // endpoint0 unchanged
+            dst8[1] = src8[1]; // endpoint1 unchanged
+            ulong srcBits = (ulong)src8[2] | ((ulong)src8[3] << 8) | ((ulong)src8[4] << 16)
+                          | ((ulong)src8[5] << 24) | ((ulong)src8[6] << 32) | ((ulong)src8[7] << 40);
+            ulong dstBits = 0UL;
+            for (int y = 0; y < 4; y++)
+            {
+                int sy = y % vh;
+                for (int x = 0; x < 4; x++)
+                {
+                    int sx = x % vw;
+                    ulong idx = (srcBits >> ((sy * 4 + sx) * 3)) & 0x7UL;
+                    dstBits |= idx << ((y * 4 + x) * 3);
+                }
+            }
+            dst8[2] = (byte)(dstBits & 0xFFUL);
+            dst8[3] = (byte)((dstBits >> 8) & 0xFFUL);
+            dst8[4] = (byte)((dstBits >> 16) & 0xFFUL);
+            dst8[5] = (byte)((dstBits >> 24) & 0xFFUL);
+            dst8[6] = (byte)((dstBits >> 32) & 0xFFUL);
+            dst8[7] = (byte)((dstBits >> 40) & 0xFFUL);
+        }
+
+        switch (fmt)
+        {
+            case Image.Format.Dxt1:
+                Replicate2BitIndices(srcBlock, dstBlock, validW, validH);
+                return true;
+            case Image.Format.Dxt5:
+                Replicate3BitIndices(srcBlock[..8], dstBlock[..8], validW, validH);
+                Replicate2BitIndices(srcBlock[8..16], dstBlock[8..16], validW, validH);
+                return true;
+            case Image.Format.RgtcR:
+                Replicate3BitIndices(srcBlock, dstBlock, validW, validH);
+                return true;
+            case Image.Format.RgtcRg:
+                Replicate3BitIndices(srcBlock[..8], dstBlock[..8], validW, validH);
+                Replicate3BitIndices(srcBlock[8..16], dstBlock[8..16], validW, validH);
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    internal static bool HasClampedStage(ShaderDef? def)
+    {
+        if (def is null)
+            return false;
+        for (int i = 0; i < def.Stages.Count; i++)
+        {
+            ShaderStage st = def.Stages[i];
+            if (st.ClampMap || st.AnimMap is { Clamp: true })
+                return true;
+        }
+        return false;
+    }
+
+    private static bool IsTileEligible(Candidate c)
+    {
+        if (!c.AllowTiling)
+            return false;
         TexSpec a = c.AlbedoSpec;
         int w = a.Width, h = a.Height;
         if (!a.HasMipmaps || !IsPow2(w) || !IsPow2(h) || CompressedBlockBytes(a.Format) == 0)
@@ -637,21 +1024,37 @@ public static class WorldMegaBatch
             return false;
         if (c.ReflectMaskSpec is { } rms && (rms.Width != w || rms.Height != h || !rms.HasMipmaps || CompressedBlockBytes(rms.Format) == 0))
             return false;
+        return true;
+    }
 
-        if (w <= 256 && h <= 256 && (w < 256 || h < 256))
+    private static bool TryPickTileTarget(
+        Candidate c, bool has512Group, bool has1024Group, out int targetW, out int targetH)
+    {
+        targetW = 0;
+        targetH = 0;
+        if (!IsTileEligible(c))
+            return false;
+
+        int w = c.AlbedoSpec.Width, h = c.AlbedoSpec.Height;
+        // Prefer collapsing small textures & strips (256x256, 64x512, 512x64, 512x32, 32x512, 256x32,
+        // 128x128, 128x256, 256x128) directly into an existing 512x512 group (<= 16x expansion = 170 KB DXT1
+        // per layer, 100% lossless via verbatim BC block tiling + exact sub-4 periodic mip replication).
+        if (w <= 512 && h <= 512 && (w < 512 || h < 512))
         {
-            int factor = (256 / w) * (256 / h);
-            if (factor <= 4)
+            int factor512 = (512 / w) * (512 / h);
+            if (has512Group && factor512 <= 16)
+            {
+                targetW = 512;
+                targetH = 512;
+                return true;
+            }
+            if (w <= 256 && h <= 256 && (w < 256 || h < 256) && (256 / w) * (256 / h) <= 8)
             {
                 targetW = 256;
                 targetH = 256;
                 return true;
             }
-        }
-        else if (w <= 512 && h <= 512 && (w < 512 || h < 512))
-        {
-            int factor = (512 / w) * (512 / h);
-            if (factor <= 4)
+            if (factor512 <= 4)
             {
                 targetW = 512;
                 targetH = 512;
@@ -660,8 +1063,8 @@ public static class WorldMegaBatch
         }
         else if (w <= 1024 && h <= 1024 && (w == 1024 || h == 1024) && (w < 1024 || h < 1024))
         {
-            int factor = (1024 / w) * (1024 / h);
-            if (factor <= 4)
+            int factor1024 = (1024 / w) * (1024 / h);
+            if (factor1024 <= (has1024Group ? 8 : 4))
             {
                 targetW = 1024;
                 targetH = 1024;
@@ -673,29 +1076,48 @@ public static class WorldMegaBatch
 
     private static void TileSmallCandidatesToStandardSizes(List<Candidate> candidates)
     {
-        // Count how many candidates already live at (or could tile to) 256x256, 512x512, and 1024x1024 so we
-        // never tile a lone singleton into an empty bucket, and cap expansion to <=4x pixel area.
-        int count256 = 0, count512 = 0, count1024 = 0;
+        // Count existing native square buckets separately for opaque (0) and alpha-masked (1) so strips and
+        // 256x256 textures collapse directly into existing 512x512 / 1024x1024 groups without creating
+        // standalone tiled singletons.
+        Span<int> native512 = stackalloc int[2];
+        Span<int> native1024 = stackalloc int[2];
         for (int i = 0; i < candidates.Count; i++)
         {
             Candidate c = candidates[i];
-            if (c.AlbedoSpec.Width == 256 && c.AlbedoSpec.Height == 256) count256++;
-            else if (c.AlbedoSpec.Width == 512 && c.AlbedoSpec.Height == 512) count512++;
-            else if (c.AlbedoSpec.Width == 1024 && c.AlbedoSpec.Height == 1024) count1024++;
-            else if (TryPickTileTarget(c, out int tw, out _))
+            int mk = c.Masked ? 1 : 0;
+            if (c.AlbedoSpec.Width == 512 && c.AlbedoSpec.Height == 512) native512[mk]++;
+            else if (c.AlbedoSpec.Width == 1024 && c.AlbedoSpec.Height == 1024) native1024[mk]++;
+        }
+
+        Span<int> count256 = stackalloc int[2];
+        Span<int> count512 = stackalloc int[2];
+        Span<int> count1024 = stackalloc int[2];
+        for (int i = 0; i < candidates.Count; i++)
+        {
+            Candidate c = candidates[i];
+            int mk = c.Masked ? 1 : 0;
+            if (c.AlbedoSpec.Width == 256 && c.AlbedoSpec.Height == 256)
             {
-                if (tw == 256) count256++;
-                else if (tw == 512) count512++;
-                else if (tw == 1024) count1024++;
+                if (native512[mk] >= 2 && IsTileEligible(c)) count512[mk]++;
+                else count256[mk]++;
+            }
+            else if (c.AlbedoSpec.Width == 512 && c.AlbedoSpec.Height == 512) count512[mk]++;
+            else if (c.AlbedoSpec.Width == 1024 && c.AlbedoSpec.Height == 1024) count1024[mk]++;
+            else if (TryPickTileTarget(c, native512[mk] >= 2, native1024[mk] >= 2, out int tw, out _))
+            {
+                if (tw == 256) count256[mk]++;
+                else if (tw == 512) count512[mk]++;
+                else if (tw == 1024) count1024[mk]++;
             }
         }
 
         for (int i = 0; i < candidates.Count; i++)
         {
             Candidate c = candidates[i];
-            if (!TryPickTileTarget(c, out int tw, out int th))
+            int mk = c.Masked ? 1 : 0;
+            if (!TryPickTileTarget(c, native512[mk] >= 2, native1024[mk] >= 2, out int tw, out int th))
                 continue;
-            if ((tw == 256 && count256 < 2) || (tw == 512 && count512 < 2) || (tw == 1024 && count1024 < 2))
+            if ((tw == 256 && count256[mk] < 2) || (tw == 512 && count512[mk] < 2) || (tw == 1024 && count1024[mk] < 2))
                 continue;
 
             int origW = c.AlbedoSpec.Width, origH = c.AlbedoSpec.Height;
@@ -760,6 +1182,9 @@ public static class WorldMegaBatch
             c.UvScale = new Vector2(
                 c.UvScale.X * (origW / (float)tw),
                 c.UvScale.Y * (origH / (float)th));
+            c.TileScale = new Vector2(
+                c.TileScale.X * (tw / (float)origW),
+                c.TileScale.Y * (th / (float)origH));
         }
     }
 
@@ -949,7 +1374,8 @@ public static class WorldMegaBatch
             lock (s_gate)
             {
                 if (s_dummyBlackArr is not null) return s_dummyBlackArr;
-                using Image img = Image.CreateFromData(1, 1, false, Image.Format.Rgba8, new byte[] { 0, 0, 0, 0 });
+                // Do not synchronously Dispose() img after CreateFromImagesKept under thread_model=2.
+                Image img = Image.CreateFromData(1, 1, false, Image.Format.Rgba8, new byte[] { 0, 0, 0, 0 });
                 var arr = new Texture2DArray();
                 arr.CreateFromImagesKept(new Godot.Collections.Array<Image> { img });
                 return s_dummyBlackArr = arr;
@@ -964,7 +1390,7 @@ public static class WorldMegaBatch
             lock (s_gate)
             {
                 if (s_dummyNormalArr is not null) return s_dummyNormalArr;
-                using Image img = Image.CreateFromData(1, 1, false, Image.Format.Rgba8, new byte[] { 128, 128, 255, 255 });
+                Image img = Image.CreateFromData(1, 1, false, Image.Format.Rgba8, new byte[] { 128, 128, 255, 255 });
                 var arr = new Texture2DArray();
                 arr.CreateFromImagesKept(new Godot.Collections.Array<Image> { img });
                 return s_dummyNormalArr = arr;

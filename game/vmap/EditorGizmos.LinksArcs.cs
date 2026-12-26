@@ -28,6 +28,7 @@ public sealed partial class EditorGizmos
 
     private VmapDocument? _cachedLinksDoc;
     private int _cachedLinksGeomVersion = -1;
+    private uint _cachedLinksBlockVersion;
     private bool _cachedLinksBuilt;
     private bool _cachedArcsBuilt;
     private List<VmapEntityLink> _cachedLinks = new();
@@ -35,24 +36,44 @@ public sealed partial class EditorGizmos
 
     private void EnsureLinksCache(VmapDocument doc, int geometryVersion, bool wantLinks, bool wantArcs)
     {
-        if (!ReferenceEquals(doc, _cachedLinksDoc) || geometryVersion != _cachedLinksGeomVersion)
+        uint blockVersion = doc.Blocks.BlockVersion;
+        if (!ReferenceEquals(doc, _cachedLinksDoc))
         {
             _cachedLinksDoc = doc;
             _cachedLinksGeomVersion = geometryVersion;
+            _cachedLinksBlockVersion = blockVersion;
             _cachedLinksBuilt = false;
+            _cachedArcsBuilt = false;
+            // Clear stale arcs/links immediately on document switch so previous-map geometry never bleeds across maps.
+            _cachedLinks = new List<VmapEntityLink>();
+            _cachedJumpPadArcs = new List<JumpPadArc>();
+        }
+        else if (geometryVersion != _cachedLinksGeomVersion || blockVersion != _cachedLinksBlockVersion)
+        {
+            if (geometryVersion != _cachedLinksGeomVersion)
+                _cachedLinksBuilt = false;
+            _cachedLinksGeomVersion = geometryVersion;
+            _cachedLinksBlockVersion = blockVersion;
             _cachedArcsBuilt = false;
         }
 
         if (wantLinks && !_cachedLinksBuilt)
         {
-            _cachedLinks = VmapEntityLinks.ResolveLinks(doc);
+            _cachedLinks = VmapEntityLinks.GetCachedLinks(doc, geometryVersion);
             _cachedLinksBuilt = true;
         }
 
         if (wantArcs && !_cachedArcsBuilt)
         {
-            _cachedJumpPadArcs = VmapEntityLinks.ComputeAllJumpPadArcs(doc);
-            _cachedArcsBuilt = true;
+            if (VmapEntityLinks.TryStepCachedJumpPadArcs(doc, geometryVersion, maxMillis: 1.5, out List<JumpPadArc> arcs))
+            {
+                _cachedJumpPadArcs = arcs;
+                _cachedArcsBuilt = true;
+            }
+            else if (arcs.Count > 0)
+            {
+                _cachedJumpPadArcs = arcs;
+            }
         }
     }
 

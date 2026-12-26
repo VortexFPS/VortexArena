@@ -565,7 +565,11 @@ public sealed class FirstPersonView
 
         // QC HUD_Contents samples pointcontents(view_origin) at the FINAL render origin (view.qc:1176) — the
         // pulled-back cam during a chase, the eye otherwise — so the liquid tint reflects where the camera is.
-        EyeContents = Api.Services is not null ? Api.Trace.PointContents(camQuake) : 0;
+        EyeContents = Api.Services is null
+            ? 0
+            : Api.Trace is VortexArena.Engine.Collision.BoundedGateTracer bgt
+                ? bgt.PointContentsLiquid(camQuake)
+                : Api.Trace.PointContents(camQuake);
     }
 
     /// <summary>

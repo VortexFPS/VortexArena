@@ -5,6 +5,7 @@
 using System;
 using System.Collections.Generic;
 using System.Threading;
+using System.Threading.Tasks;
 using Godot;
 using VortexArena.Engine.Audio;
 
@@ -35,6 +36,7 @@ public sealed class DpSampleBank
     private readonly Action<string>? _warn;
     private readonly Dictionary<string, Entry> _entries = new(StringComparer.Ordinal);
     private readonly Dictionary<string, Entry> _byRawName = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, TaskCompletionSource<Entry>> _inFlight = new(StringComparer.Ordinal);
     private readonly object _lock = new();
     private long _decodedBytes;
     private int _decoded;
@@ -74,17 +76,51 @@ public sealed class DpSampleBank
     {
         if (string.IsNullOrEmpty(name)) return null;
         Entry? entry;
+        string? resolved = null;
+        TaskCompletionSource<Entry>? ownLoad = null;
+        TaskCompletionSource<Entry>? waitLoad = null;
         lock (_lock)
         {
             if (!_byRawName.TryGetValue(name, out entry))
             {
-                string resolved = DpSoundFiles.WithDefaultExtension(name, DefaultExtension);
-                if (!_entries.TryGetValue(resolved, out entry))
+                resolved = DpSoundFiles.WithDefaultExtension(name, DefaultExtension);
+                if (_entries.TryGetValue(resolved, out entry))
+                    _byRawName[name] = entry;
+                else if (!_inFlight.TryGetValue(resolved, out waitLoad))
+                    _inFlight[resolved] = ownLoad = new TaskCompletionSource<Entry>(TaskCreationOptions.RunContinuationsAsynchronously);
+            }
+        }
+        if (entry is null)
+        {
+            if (ownLoad is not null)
+            {
+                // Single-flight load outside _lock: unrelated samples never block each other, while concurrent
+                // misses for the same resolved name share one VFS read, one WAV/OGG parse, and one missing warning.
+                try
                 {
-                    entry = Load(resolved);
-                    _entries[resolved] = entry;
+                    Entry loaded = Load(resolved!);
+                    lock (_lock)
+                    {
+                        _entries[resolved!] = loaded;
+                        _byRawName[name] = loaded;
+                        _inFlight.Remove(resolved!);
+                    }
+                    ownLoad.TrySetResult(loaded);
+                    entry = loaded;
                 }
-                _byRawName[name] = entry;
+                catch (Exception ex)
+                {
+                    lock (_lock)
+                        _inFlight.Remove(resolved!);
+                    ownLoad.TrySetException(ex);
+                    throw;
+                }
+            }
+            else
+            {
+                entry = waitLoad!.Task.GetAwaiter().GetResult();
+                lock (_lock)
+                    _byRawName[name] = entry;
             }
         }
         if (entry.Ogg is not null && Volatile.Read(ref entry.DecodeState) != 2)

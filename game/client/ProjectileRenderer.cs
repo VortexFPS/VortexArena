@@ -48,13 +48,19 @@ public partial class ProjectileRenderer : Node3D
         public float FadeAlpha = 1f;
         public NVec3 TrailPos;                // Quake-space tail of the last emitted trail segment
         internal IEntityPresence? Presence;   // cached presence adapter reused across pooled projectile spawns
+        internal string? CachedClassName;
+        internal string? CachedModel;
+        internal string? CachedNetName;
+        internal int CachedEffects;
+        internal bool CachedBouncing;
     }
 
     private readonly Dictionary<int, Visual> _visuals = new();
     private readonly Dictionary<PType, Stack<Visual>> _pool = new();
     private readonly List<(GpuParticles3D Trail, float Remaining)> _tails = new();
+    private static readonly List<GpuParticles3D> s_emptyTrails = new(0);
     private float _trailScale = 1f;
-    private const int MaxPooledPerType = 16;
+    private const int MaxPooledPerType = 48;
 
     /// <summary>Reused per-frame iteration buffer so <see cref="Process"/> never allocates a snapshot list.</summary>
     private readonly List<Visual> _iterBuffer = new();
@@ -141,6 +147,11 @@ public partial class ProjectileRenderer : Node3D
             {
                 recycled.Entity = entity;
                 recycled.Type = type;
+                recycled.CachedClassName = entity.ClassName;
+                recycled.CachedModel = entity.Model;
+                recycled.CachedNetName = entity.NetName;
+                recycled.CachedEffects = entity.Effects;
+                recycled.CachedBouncing = entity.CsqcProjectileBouncing;
                 recycled.SpinDegPerSec = desc.SpinDegPerSec;
                 recycled.LastPos = startPos;
                 recycled.TrailPos = entity.Origin;
@@ -194,7 +205,7 @@ public partial class ProjectileRenderer : Node3D
         if (!string.IsNullOrEmpty(desc.TrailEffect) && Effects?.UseFaithfulTrails == true)
         {
             segmentTrail = desc.TrailEffect;
-            trails = new List<GpuParticles3D>();
+            trails = s_emptyTrails;
         }
         else
         {
@@ -245,6 +256,11 @@ public partial class ProjectileRenderer : Node3D
             Predictor = predictor,
             SegmentTrail = segmentTrail,
             TrailPos = entity.Origin,
+            CachedClassName = entity.ClassName,
+            CachedModel = entity.Model,
+            CachedNetName = entity.NetName,
+            CachedEffects = entity.Effects,
+            CachedBouncing = entity.CsqcProjectileBouncing,
         };
         _visuals[entity.Index] = visual;
 
@@ -264,8 +280,20 @@ public partial class ProjectileRenderer : Node3D
 
         // CSQCProjectile(..., true) "change type" — the porto flips its networked type from PORTO_RED to
         // PORTO_BLUE mid-flight when a combined shot lays its in-portal and continues as the out-portal
-        // (porto.qc:251). The classifier keys on the entity's EF_RED/EF_BLUE bits, so re-classify on each update
-        // and recolour the bolt's glow + light when it changes, so the blue variant renders mid-flight.
+        // (porto.qc:251). Skip reclassification completely when none of the classifier's inputs changed.
+        if (string.Equals(v.CachedClassName, entity.ClassName, StringComparison.Ordinal)
+            && string.Equals(v.CachedModel, entity.Model, StringComparison.Ordinal)
+            && string.Equals(v.CachedNetName, entity.NetName, StringComparison.Ordinal)
+            && v.CachedBouncing == entity.CsqcProjectileBouncing
+            && (v.Type is not (PType.PortoRed or PType.PortoBlue) || v.CachedEffects == entity.Effects))
+        {
+            return;
+        }
+        v.CachedClassName = entity.ClassName;
+        v.CachedModel = entity.Model;
+        v.CachedNetName = entity.NetName;
+        v.CachedEffects = entity.Effects;
+        v.CachedBouncing = entity.CsqcProjectileBouncing;
         PType reclass = ProjectileCatalog.Classify(entity);
         if (reclass != v.Type)
         {

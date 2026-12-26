@@ -133,6 +133,7 @@ internal static class EditorWorldMegaBatch
     {
         public string MaterialName = string.Empty;
         public bool Masked;
+        public bool AllowTiling;
         public Vector2 UvScale;
         public float AlphaCutoff;
         public float GlowEnergy;
@@ -149,13 +150,6 @@ internal static class EditorWorldMegaBatch
         public Image? GlowImg;
         public bool GlowOwned;
         public TexSpec? GlowSpec;
-
-        public void DisposeImages()
-        {
-            if (AlbedoOwned) AlbedoImg?.Dispose();
-            if (NormalOwned) NormalImg?.Dispose();
-            if (GlowOwned) GlowImg?.Dispose();
-        }
     }
 
     private sealed class Bucket
@@ -171,6 +165,7 @@ internal static class EditorWorldMegaBatch
     private static Texture2DArray? s_dummyBlackArr;
     private static Texture2DArray? s_dummyNormalArr;
     private static WeakReference<AssetSystem>? s_cachedPlanAssets;
+    private static int s_cachedPlanGen = -1;
     private static HashSet<string>? s_cachedEligibleSet;
     private static Plan? s_cachedPlan;
 
@@ -182,7 +177,9 @@ internal static class EditorWorldMegaBatch
             {
                 if (s_dummyBlackArr is not null && GodotObject.IsInstanceValid(s_dummyBlackArr))
                     return s_dummyBlackArr;
-                using Image img = Image.CreateFromData(1, 1, false, Image.Format.Rgba8, new byte[] { 0, 0, 0, 0 });
+                // Do not synchronously Dispose() img after CreateFromImagesKept: Godot's separate render thread
+                // (thread_model=2) holds Ref<Image> asynchronously during upload.
+                Image img = Image.CreateFromData(1, 1, false, Image.Format.Rgba8, new byte[] { 0, 0, 0, 0 });
                 var arr = new Texture2DArray();
                 arr.CreateFromImagesKept(new Godot.Collections.Array<Image> { img });
                 return s_dummyBlackArr = arr;
@@ -198,7 +195,7 @@ internal static class EditorWorldMegaBatch
             {
                 if (s_dummyNormalArr is not null && GodotObject.IsInstanceValid(s_dummyNormalArr))
                     return s_dummyNormalArr;
-                using Image img = Image.CreateFromData(1, 1, false, Image.Format.Rgba8, new byte[] { 128, 128, 255, 255 });
+                Image img = Image.CreateFromData(1, 1, false, Image.Format.Rgba8, new byte[] { 128, 128, 255, 255 });
                 var arr = new Texture2DArray();
                 arr.CreateFromImagesKept(new Godot.Collections.Array<Image> { img });
                 return s_dummyNormalArr = arr;
@@ -211,6 +208,7 @@ internal static class EditorWorldMegaBatch
         lock (s_gate)
         {
             s_cachedPlanAssets = null;
+            s_cachedPlanGen = -1;
             s_cachedEligibleSet = null;
             s_cachedPlan = null;
         }
@@ -223,6 +221,7 @@ internal static class EditorWorldMegaBatch
             s_dummyBlackArr = null;
             s_dummyNormalArr = null;
             s_cachedPlanAssets = null;
+            s_cachedPlanGen = -1;
             s_cachedEligibleSet = null;
             s_cachedPlan = null;
         }
@@ -247,6 +246,7 @@ internal static class EditorWorldMegaBatch
         // Fast path: reuse cached Texture2DArray buckets & Slots whenever the same AssetSystem already built a
         // superset plan (eliminates 60-86 ms + 36 MB Texture2DArray rebuilds across Legacy <-> Enhanced swaps,
         // visibility/region toggles, and background world rebuilds on the same map).
+        int contentGen = assets.ContentGeneration;
         lock (s_gate)
         {
             if (s_cachedPlan is { } cached
@@ -254,6 +254,7 @@ internal static class EditorWorldMegaBatch
                 && s_cachedPlanAssets is { } weakAssets
                 && weakAssets.TryGetTarget(out AssetSystem? cachedAssets)
                 && ReferenceEquals(cachedAssets, assets)
+                && s_cachedPlanGen == contentGen
                 && filteredNames.IsSubsetOf(cachedSet)
                 && cached.AreArraysValid())
             {
@@ -261,6 +262,7 @@ internal static class EditorWorldMegaBatch
             }
         }
 
+        using IDisposable imageLease = assets.AcquireWorldTextureImageCache();
         var candidates = new List<Candidate>(filteredNames.Count);
         var buckets = new List<Bucket>();
         var imageCache = new Dictionary<ulong, (Image Img, TexSpec Spec)>();
@@ -345,6 +347,7 @@ internal static class EditorWorldMegaBatch
                 {
                     MaterialName = matName,
                     Masked = diffuse.AlphaCutoff > 0f,
+                    AllowTiling = !WorldMegaBatch.HasClampedStage(assets.GetShader(matName)),
                     UvScale = uvScale,
                     AlphaCutoff = diffuse.AlphaCutoff,
                     GlowEnergy = glowEnergy,
@@ -364,6 +367,7 @@ internal static class EditorWorldMegaBatch
             if (candidates.Count < 2)
                 return null;
 
+            TileSmallCandidatesToStandardSizes(candidates);
             PromoteMixedDxt1(candidates);
 
             for (int ci = 0; ci < candidates.Count; ci++)
@@ -470,6 +474,7 @@ internal static class EditorWorldMegaBatch
             lock (s_gate)
             {
                 s_cachedPlanAssets = new WeakReference<AssetSystem>(assets);
+                s_cachedPlanGen = contentGen;
                 s_cachedEligibleSet = filteredNames;
                 s_cachedPlan = plan;
             }
@@ -477,10 +482,120 @@ internal static class EditorWorldMegaBatch
         }
         finally
         {
-            for (int i = 0; i < candidates.Count; i++)
-                candidates[i].DisposeImages();
-            for (int i = 0; i < ownedCacheImages.Count; i++)
-                ownedCacheImages[i].Dispose();
+            // Only drop managed references — never synchronously Dispose() images handed to CreateFromImagesKept
+            // while Godot's separate render thread (thread_model=2) may still hold Ref<Image> during upload.
+            candidates.Clear();
+            ownedCacheImages.Clear();
+        }
+    }
+
+    private static bool TryPickTileTarget(Candidate c, bool has512Group, bool has1024Group, out int targetW, out int targetH)
+    {
+        targetW = 0;
+        targetH = 0;
+        if (!c.AllowTiling)
+            return false;
+        TexSpec a = c.AlbedoSpec;
+        int w = a.Width, h = a.Height;
+        if (!a.HasMipmaps || !WorldMegaBatch.IsPow2(w) || !WorldMegaBatch.IsPow2(h) || WorldMegaBatch.CompressedBlockBytes(a.Format) == 0)
+            return false;
+        if (c.NormalSpec is { } ns && (ns.Width != w || ns.Height != h || !ns.HasMipmaps || WorldMegaBatch.CompressedBlockBytes(ns.Format) == 0))
+            return false;
+        if (c.GlowSpec is { } gws && (gws.Width != w || gws.Height != h || !gws.HasMipmaps || WorldMegaBatch.CompressedBlockBytes(gws.Format) == 0))
+            return false;
+
+        if (w <= 512 && h <= 512 && (w < 512 || h < 512))
+        {
+            int factor512 = (512 / w) * (512 / h);
+            if (has512Group && factor512 <= 16)
+            {
+                targetW = 512; targetH = 512; return true;
+            }
+            if (w <= 256 && h <= 256 && (w < 256 || h < 256) && (256 / w) * (256 / h) <= 8)
+            {
+                targetW = 256; targetH = 256; return true;
+            }
+            if (factor512 <= 4)
+            {
+                targetW = 512; targetH = 512; return true;
+            }
+        }
+        else if (w <= 1024 && h <= 1024 && (w == 1024 || h == 1024) && (w < 1024 || h < 1024))
+        {
+            int factor1024 = (1024 / w) * (1024 / h);
+            if ((has1024Group && factor1024 <= 8) || factor1024 <= 4)
+            {
+                targetW = 1024; targetH = 1024; return true;
+            }
+        }
+        return false;
+    }
+
+    private static void TileSmallCandidatesToStandardSizes(List<Candidate> candidates)
+    {
+        Span<int> native512 = stackalloc int[2];
+        Span<int> native1024 = stackalloc int[2];
+        for (int i = 0; i < candidates.Count; i++)
+        {
+            Candidate c = candidates[i];
+            int mk = c.Masked ? 1 : 0;
+            if (c.AlbedoSpec.Width == 512 && c.AlbedoSpec.Height == 512) native512[mk]++;
+            else if (c.AlbedoSpec.Width == 1024 && c.AlbedoSpec.Height == 1024) native1024[mk]++;
+        }
+
+        Span<int> count256 = stackalloc int[2];
+        Span<int> count512 = stackalloc int[2];
+        Span<int> count1024 = stackalloc int[2];
+        for (int i = 0; i < candidates.Count; i++)
+        {
+            Candidate c = candidates[i];
+            int mk = c.Masked ? 1 : 0;
+            if (c.AlbedoSpec.Width == 256 && c.AlbedoSpec.Height == 256 && !(c.AllowTiling && native512[mk] >= 2))
+                count256[mk]++;
+            else if (c.AlbedoSpec.Width == 512 && c.AlbedoSpec.Height == 512)
+                count512[mk]++;
+            else if (c.AlbedoSpec.Width == 1024 && c.AlbedoSpec.Height == 1024)
+                count1024[mk]++;
+            else if (TryPickTileTarget(c, native512[mk] >= 2, native1024[mk] >= 2, out int tw, out _))
+            {
+                if (tw == 256) count256[mk]++;
+                else if (tw == 512) count512[mk]++;
+                else if (tw == 1024) count1024[mk]++;
+            }
+        }
+        for (int i = 0; i < candidates.Count; i++)
+        {
+            Candidate c = candidates[i];
+            int mk = c.Masked ? 1 : 0;
+            if (!TryPickTileTarget(c, native512[mk] >= 2, native1024[mk] >= 2, out int tw, out int th))
+                continue;
+            if ((tw == 256 && count256[mk] < 2) || (tw == 512 && count512[mk] < 2) || (tw == 1024 && count1024[mk] < 2))
+                continue;
+            int origW = c.AlbedoSpec.Width, origH = c.AlbedoSpec.Height;
+            Image? tAlb = WorldMegaBatch.TryTileCompressedImage(c.AlbedoImg, tw, th);
+            if (tAlb is null) continue;
+            Image? tNorm = c.NormalImg is not null ? WorldMegaBatch.TryTileCompressedImage(c.NormalImg, tw, th) : null;
+            if (c.NormalImg is not null && tNorm is null) { tAlb.Dispose(); continue; }
+            Image? tGlow = c.GlowImg is not null ? WorldMegaBatch.TryTileCompressedImage(c.GlowImg, tw, th) : null;
+            if (c.GlowImg is not null && tGlow is null) { tAlb.Dispose(); tNorm?.Dispose(); continue; }
+
+            int dstMips = WorldMegaBatch.ExpectedMipCount(tw, th);
+            if (c.AlbedoOwned) c.AlbedoImg.Dispose();
+            c.AlbedoImg = tAlb; c.AlbedoOwned = true;
+            c.AlbedoSpec = c.AlbedoSpec with { Width = tw, Height = th, MipmapCount = dstMips };
+            if (tNorm is not null && c.NormalSpec is { } ns)
+            {
+                if (c.NormalOwned) c.NormalImg!.Dispose();
+                c.NormalImg = tNorm; c.NormalOwned = true;
+                c.NormalSpec = ns with { Width = tw, Height = th, MipmapCount = dstMips };
+            }
+            if (tGlow is not null && c.GlowSpec is { } gws)
+            {
+                if (c.GlowOwned) c.GlowImg!.Dispose();
+                c.GlowImg = tGlow; c.GlowOwned = true;
+                c.GlowSpec = gws with { Width = tw, Height = th, MipmapCount = dstMips };
+            }
+            c.UvScale = new Vector2(c.UvScale.X * (origW / (float)tw), c.UvScale.Y * (origH / (float)th));
         }
     }
 

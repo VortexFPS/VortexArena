@@ -26,17 +26,30 @@ namespace VortexArena.Game.Loaders;
 /// </summary>
 public static class PlayerSoundResolver
 {
+    private const int MaxEagerVariants = 32;
+    private const int DefaultMaxPrewarmVoiceSamples = 512;
+
+    private readonly record struct CachedSound(string BasePath, int VariantCount, string[]? Variants);
+
     // Parsed manifests, keyed by their VFS vpath (default.sounds + each model's .sounds). null = parsed-but-absent.
-    private static volatile Dictionary<string, Dictionary<string, ModelSound>?> _cache =
+    private static readonly object _gate = new();
+    private static int _generation;
+    private static readonly Dictionary<string, Dictionary<string, CachedSound>?> _cache =
         new(StringComparer.Ordinal);
 
     internal static void Invalidate(VirtualFileSystem vfs)
     {
-        if (_vfs == vfs) _cache = new(StringComparer.Ordinal);
+        lock (_gate)
+        {
+            if (ReferenceEquals(_vfs, vfs))
+            {
+                _generation++;
+                _cache.Clear();
+            }
+        }
     }
 
     private static VirtualFileSystem? _vfs;
-    private static readonly Random _rng = new();
 
     private const string DefaultManifest = "sound/player/default.sounds";
 
@@ -47,9 +60,92 @@ public static class PlayerSoundResolver
     /// </summary>
     public static void Install(VirtualFileSystem? vfs)
     {
-        _vfs = vfs;
-        _cache = new(StringComparer.Ordinal);
+        lock (_gate)
+        {
+            _vfs = vfs;
+            _generation++;
+            _cache.Clear();
+        }
         Sounds.ModelSoundResolver = vfs is null ? null : Resolve;
+    }
+
+    /// <summary>
+    /// Collect every voice sample path referenced by <c>sound/player/default.sounds</c> and the
+    /// <c>.sounds</c> manifests of <paramref name="modelPaths"/> so <see cref="Client.LoadPrewarmer"/> can
+    /// precache them off-thread into <see cref="Audio.DpSampleBank"/> before combat starts.
+    /// </summary>
+    public static void CollectVoiceSamples(IEnumerable<string>? modelPaths, ISet<string> dst,
+        bool includeDefault = true, int maxSamples = DefaultMaxPrewarmVoiceSamples)
+    {
+        IEnumerable<(string Model, int Skin)>? pairs = null;
+        if (modelPaths is not null)
+        {
+            var list = new List<(string, int)>();
+            foreach (string m in modelPaths)
+                if (!string.IsNullOrEmpty(m))
+                    list.Add((m, 0));
+            pairs = list;
+        }
+        CollectVoiceSamples(pairs, dst, includeDefault, maxSamples);
+    }
+
+    /// <summary>
+    /// Collect voice sample paths referenced by <c>sound/player/default.sounds</c> (when <paramref name="includeDefault"/>
+    /// is true) and the per-skin <c>.sounds</c> manifests of <paramref name="modelSkins"/>, capped at
+    /// <paramref name="maxSamples"/> total additions so malformed manifests with huge variant counts never
+    /// blow up memory or prewarm queues.
+    /// </summary>
+    public static void CollectVoiceSamples(IEnumerable<(string Model, int Skin)>? modelSkins, ISet<string> dst,
+        bool includeDefault = true, int maxSamples = DefaultMaxPrewarmVoiceSamples)
+    {
+        int added = 0;
+        var seenManifests = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        void AddManifest(string vpath)
+        {
+            if (added >= maxSamples || !seenManifests.Add(vpath))
+                return;
+            Dictionary<string, CachedSound>? map = GetManifest(vpath);
+            if (map is null)
+                return;
+            foreach (CachedSound cs in map.Values)
+            {
+                if (added >= maxSamples)
+                    return;
+                if (cs.Variants is { Length: > 0 } vars)
+                {
+                    for (int i = 0; i < vars.Length && added < maxSamples; i++)
+                        if (dst.Add(vars[i])) added++;
+                }
+                else if (cs.VariantCount <= 0 && !string.IsNullOrEmpty(cs.BasePath))
+                {
+                    if (dst.Add(cs.BasePath)) added++;
+                }
+                else if (cs.VariantCount > 0 && !string.IsNullOrEmpty(cs.BasePath))
+                {
+                    // Oversized variant count (> MaxEagerVariants): prewarm only the first bounded slice.
+                    int limit = Math.Min(cs.VariantCount, MaxEagerVariants);
+                    for (int n = 1; n <= limit && added < maxSamples; n++)
+                        if (dst.Add(cs.BasePath + n.ToString(System.Globalization.CultureInfo.InvariantCulture)))
+                            added++;
+                }
+            }
+        }
+
+        if (includeDefault)
+            AddManifest(DefaultManifest);
+        if (modelSkins is null)
+            return;
+        foreach ((string model, int skin) in modelSkins)
+        {
+            if (added >= maxSamples)
+                break;
+            if (string.IsNullOrEmpty(model))
+                continue;
+            string? manifest = Sounds.ModelSoundsFile(model, skin);
+            if (!string.IsNullOrEmpty(manifest))
+                AddManifest(manifest);
+        }
     }
 
     /// <summary>
@@ -69,32 +165,58 @@ public static class PlayerSoundResolver
 
     private static string? Lookup(string manifestVpath, string id)
     {
-        Dictionary<string, ModelSound>? map = GetManifest(manifestVpath);
-        if (map is null || !map.TryGetValue(id, out ModelSound s))
+        Dictionary<string, CachedSound>? map = GetManifest(manifestVpath);
+        if (map is null || !map.TryGetValue(id, out CachedSound s))
             return null;
 
-        // QC: a count of 0 is a single file at the exact path; N>0 picks randomly among {path}1..{path}N.
-        if (s.IsSingle)
-            return s.Path;
-        int n = _rng.Next(1, s.VariantCount + 1);
-        return s.Path + n.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        // Pre-built variant strings avoid per-sound string concatenation allocations during combat;
+        // oversized variant counts (> MaxEagerVariants) resolve lazily without unbounded allocation.
+        if (s.Variants is { Length: > 0 } vars)
+            return vars[Random.Shared.Next(vars.Length)];
+        if (s.VariantCount > 0)
+            return s.BasePath + (Random.Shared.Next(s.VariantCount) + 1)
+                .ToString(System.Globalization.CultureInfo.InvariantCulture);
+        return s.BasePath;
     }
 
-    private static Dictionary<string, ModelSound>? GetManifest(string vpath)
+    private static Dictionary<string, CachedSound>? GetManifest(string vpath)
     {
-        var cache = _cache;
-        if (cache.TryGetValue(vpath, out Dictionary<string, ModelSound>? cached))
-            return cached;
+        VirtualFileSystem? vfs;
+        int gen;
+        lock (_gate)
+        {
+            if (_cache.TryGetValue(vpath, out Dictionary<string, CachedSound>? cached))
+                return cached;
+            vfs = _vfs;
+            gen = _generation;
+        }
 
-        Dictionary<string, ModelSound>? map = null;
-        VirtualFileSystem? vfs = _vfs;
+        Dictionary<string, CachedSound>? map = null;
         if (vfs is not null && vfs.Exists(vpath))
         {
             try
             {
-                map = new Dictionary<string, ModelSound>(StringComparer.Ordinal);
+                map = new Dictionary<string, CachedSound>(StringComparer.Ordinal);
                 foreach (ModelSound entry in ModelSounds.ParseEntries(vfs.ReadText(vpath)))
-                    map[entry.Id] = entry; // last definition wins, as QC strcpy overwrites
+                {
+                    CachedSound cs;
+                    if (entry.IsSingle)
+                    {
+                        cs = new CachedSound(entry.Path, 0, null);
+                    }
+                    else if (entry.VariantCount <= MaxEagerVariants)
+                    {
+                        var variants = new string[entry.VariantCount];
+                        for (int n = 0; n < variants.Length; n++)
+                            variants[n] = entry.Path + (n + 1).ToString(System.Globalization.CultureInfo.InvariantCulture);
+                        cs = new CachedSound(entry.Path, entry.VariantCount, variants);
+                    }
+                    else
+                    {
+                        cs = new CachedSound(entry.Path, entry.VariantCount, null);
+                    }
+                    map[entry.Id] = cs; // last definition wins, as QC strcpy overwrites
+                }
             }
             catch (AssetParseException)
             {
@@ -102,7 +224,11 @@ public static class PlayerSoundResolver
             }
         }
 
-        cache[vpath] = map;
+        lock (_gate)
+        {
+            if (ReferenceEquals(_vfs, vfs) && _generation == gen)
+                _cache[vpath] = map;
+        }
         return map;
     }
 }

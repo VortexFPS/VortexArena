@@ -1020,7 +1020,7 @@ public sealed partial class BotBrain
             // this frame, a skill >= 2 bot may remote-detonate its in-flight rockets when the predicted splash
             // damage favours it. This runs independently of the primary-fire decision and, when it fires the
             // secondary, suppresses the primary ("don't fire a new shot at the same time", devastator.qc:447-449).
-            if (ChosenWeapon is { } dw
+            if (ChosenWeapon is { SupportsBotDetonate: true } dw
                 && dw.BotWantsDetonate(bot, new WeaponSlot(0), Skill, Players(), ShouldAttackDelegate))
             {
                 wantAttack = false;
@@ -1607,17 +1607,20 @@ public sealed partial class BotBrain
     /// </summary>
     private Weapon? PickRotating(float secsPerWeapon)
     {
+        IReadOnlyList<Weapon> all = Weapons.All;
+        int n = all.Count;
         int count = 0;
-        foreach (Weapon w in Weapons.All)
-            if (Bot.OwnedWeaponSet.Has(w))
+        for (int i = 0; i < n; i++)
+            if (Bot.OwnedWeaponSet.Has(all[i]))
                 count++;
         if (count == 0)
             return null;
         // Bot entity slots are NEGATIVE (server-assigned), so take the magnitude for the phase — the modulo
         // must see only non-negative terms or it returns a negative index and the pick silently misses.
         int idx = ((int)(Now / secsPerWeapon) + System.Math.Abs(Bot.Index)) % count;
-        foreach (Weapon w in Weapons.All)
+        for (int i = 0; i < n; i++)
         {
+            Weapon w = all[i];
             if (!Bot.OwnedWeaponSet.Has(w))
                 continue;
             if (idx-- == 0)

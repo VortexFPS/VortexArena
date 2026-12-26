@@ -90,23 +90,25 @@ public static class BotTracewalk
         if (Api.Services is null)
             return true; // no collision world: optimistically reachable (offline graph build)
 
-        // Bad start: the hull is stuck in solid where it begins.
-        TraceResult t0 = Box(start, mins, maxs, start, ignore);
-        if (t0.StartSolid)
-            return false;
-
-        Vector3 org = start;
         Vector3 flatDir = end - start;
         flatDir.Z = 0f;
         float flatDist = flatDir.Length();
-        flatDir = flatDist > 0f ? flatDir / flatDist : Vector3.Zero;
 
         bool budgeted = maxWalkDistance > 0f;
         bool usePool = budgeted && consumeTickBudget;
         if (budgeted && flatDist > maxWalkDistance)
             return false; // strategy pre-gate: too far for a direct walk to ever be the right answer
         if (usePool && _tickTracesLeft <= 0)
-            return false; // this tick's strategy trace pool is spent — the pass retries on its interval
+            return false; // this tick's strategy trace pool is spent — check BEFORE running t0 Box()!
+
+        // Bad start: the hull is stuck in solid where it begins.
+        TraceResult t0 = Box(start, mins, maxs, start, ignore);
+        if (t0.StartSolid)
+            return false;
+
+        Vector3 org = start;
+        flatDir = flatDist > 0f ? flatDir / flatDist : Vector3.Zero;
+
         // Budgeted floor search: enough for stairs and jumpable-scale descents along a sane direct path —
         // and deliberately SHORT: this sweep runs once per step and its length dominates the step's trace cost
         // (the 65536u column sweep was the single most expensive query in the measured strategy tails).
@@ -261,8 +263,7 @@ public static class BotTracewalk
 
     private static bool IsWater(int contents)
     {
-        // Engine SUPERCONTENTS water bit OR the legacy CONTENT_WATER/SLIME/LAVA range.
-        const int superContentsWater = 0x00000020; // SUPERCONTENTS_WATER
+        // Engine SUPERCONTENTS liquid bits (water|slime|lava) OR the legacy CONTENT_WATER/SLIME/LAVA range.
         const int superContentsLiquids = 0x00000020 | 0x00000010 | 0x00000008; // water|slime|lava
         if ((contents & superContentsLiquids) != 0) return true;
         return contents <= (int)Contents.Water && contents >= (int)Contents.Lava;

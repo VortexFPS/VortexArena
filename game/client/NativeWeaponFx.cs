@@ -25,6 +25,8 @@ public sealed partial class NativeWeaponFx : Node3D
     private static readonly Color Rail = new(.035f, .88f, 1);
     private static readonly Color Red = new(1, .035f, .092f);
     private float _clock;
+    private int _particlesCvarVer = int.MinValue;
+    private bool _particlesDetails = true;
 
     // Consume the matching native events here so the stock flash does not obscure the new impact.
     internal bool Receive(string name, NVec3 from, NVec3 to, Color? tint, ArcPath? path)
@@ -111,7 +113,13 @@ public sealed partial class NativeWeaponFx : Node3D
         using var scope = Prof.Sample("weapon.fx");
         _used = _caps = 0;
         var cvars = Menu.MenuState.Cvars;
-        bool details = !cvars.Has(ParticleCvars.Particles) || cvars.GetFloat(ParticleCvars.Particles) != 0;
+        int ver = cvars.ChangeVersion;
+        if (ver == 0 || ver != _particlesCvarVer)
+        {
+            _particlesCvarVer = ver;
+            _particlesDetails = !cvars.Has(ParticleCvars.Particles) || cvars.GetFloat(ParticleCvars.Particles) != 0;
+        }
+        bool details = _particlesDetails;
         for (int i = _shots.Count - 1; i >= 0; i--)
         {
             Shot s = _shots[i];

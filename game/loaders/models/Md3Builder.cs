@@ -214,9 +214,33 @@ public partial class Md3Morph : Node3D
         public required Godot.Collections.Array Arrays;
         public ShaderMaterial? MorphMaterial;
     }
+    private sealed class AutospriteMorphSurface
+    {
+        public required Md3Surface Surface;
+        public required Material? Material;
+        public required bool Axial;
+        public required Vector3[] Positions;
+        public required Vector3[] Normals;
+        public required System.Numerics.Vector3[] QuakePos;
+        public required float[] S;
+        public required float[] T;
+        public required AutospriteQuads.Quad[] Quads;
+        public required float[] Custom0;
+        public required float[] Custom1;
+        public required Godot.Collections.Array Arrays;
+    }
+
     private bool _gpuMorphChecked;
     private bool _gpuMorphEnabled;
     private List<GpuMorphSurface>? _gpuSurfaces;
+    private List<AutospriteMorphSurface>? _gpuAutospriteSurfaces;
+    private MeshInstance3D? _autospriteMeshNode;
+    private ArrayMesh? _autospriteCpuMesh;
+    private bool _autospriteCompanionActive;
+    private Aabb _gpuUnionAabb;
+    private bool _hasGpuUnionAabb;
+    private Aabb _autospriteUnionAabb;
+    private bool _hasAutospriteUnionAabb;
     private Dictionary<long, ArrayMesh>? _gpuBracketCache;
     private ArrayMesh? _gpuScratchMesh;
     private int _gpuLastBracketA = int.MinValue;
@@ -291,6 +315,20 @@ public partial class Md3Morph : Node3D
 
         _mesh = new MeshInstance3D { Name = "Mesh" };
         AddChild(_mesh);
+
+        // Eagerly attach the companion autosprite mesh node for multi-frame mixed models (e.g. relic.md3)
+        // BEFORE returning the built node so every caller (ClientWorld, EntityNode, GodotLegacyPresentation)
+        // collects both meshes into its initial geometry list and applies alpha/shadow/layer/tint changes
+        // uniformly even at a fixed pose.
+        if (_md3.FrameCount > 1 && HasAutospriteAndNonAutospriteSurfaces())
+        {
+            _autospriteMeshNode = new MeshInstance3D
+            {
+                Name = "AutospriteMesh",
+                Visible = false,
+            };
+            AddChild(_autospriteMeshNode);
+        }
 
         BuildTagSockets(skin);
 
@@ -541,7 +579,7 @@ public partial class Md3Morph : Node3D
     {
         if (GodotObject.IsInstanceValid(_mesh) && _mesh.Mesh is { } cur && !IqmBuilder.IsShared(cur))
             _mesh.Mesh = null;
-        DisposeGpuMorphState();
+        DisposeGpuMorphState(freeAutospriteNode: true);
         if (_privateCpuMesh is not null)
         {
             if (!IqmBuilder.IsShared(_privateCpuMesh))
@@ -550,8 +588,10 @@ public partial class Md3Morph : Node3D
         }
     }
 
-    private void DisposeGpuMorphState()
+    private void DisposeGpuMorphState(bool freeAutospriteNode = false)
     {
+        if (GodotObject.IsInstanceValid(_mesh))
+            _mesh.CustomAabb = new Aabb();
         if (_gpuBracketCache is not null)
         {
             foreach (ArrayMesh m in _gpuBracketCache.Values)
@@ -573,8 +613,33 @@ public partial class Md3Morph : Node3D
             _gpuSurfaces.Clear();
             _gpuSurfaces = null;
         }
+        _autospriteCompanionActive = false;
+        if (_autospriteMeshNode is not null)
+        {
+            if (GodotObject.IsInstanceValid(_autospriteMeshNode))
+            {
+                _autospriteMeshNode.Mesh = null;
+                _autospriteMeshNode.Visible = false;
+                _autospriteMeshNode.CustomAabb = new Aabb();
+                if (freeAutospriteNode)
+                    _autospriteMeshNode.QueueFree();
+            }
+            if (freeAutospriteNode)
+                _autospriteMeshNode = null;
+        }
+        _autospriteCpuMesh?.Dispose();
+        _autospriteCpuMesh = null;
+        if (_gpuAutospriteSurfaces is not null)
+        {
+            for (int i = 0; i < _gpuAutospriteSurfaces.Count; i++)
+                _gpuAutospriteSurfaces[i].Arrays.Dispose();
+            _gpuAutospriteSurfaces.Clear();
+            _gpuAutospriteSurfaces = null;
+        }
         _gpuMorphChecked = false;
         _gpuMorphEnabled = false;
+        _hasGpuUnionAabb = false;
+        _hasAutospriteUnionAabb = false;
         _gpuLastBracketA = int.MinValue;
         _gpuLastBracketB = int.MinValue;
     }
@@ -677,6 +742,7 @@ public partial class Md3Morph : Node3D
             {
                 _gpuLastBracketA = int.MinValue;
                 _gpuLastBracketB = int.MinValue;
+                HideAutospriteCompanion();
                 _mesh.Mesh = cached;
                 PoseTags(0, 0, 0f);
                 return;
@@ -688,6 +754,7 @@ public partial class Md3Morph : Node3D
                 shared.Mesh = fastMesh;
                 _gpuLastBracketA = int.MinValue;
                 _gpuLastBracketB = int.MinValue;
+                HideAutospriteCompanion();
                 _mesh.Mesh = fastMesh;
                 PoseTags(0, 0, 0f);
                 return;
@@ -703,6 +770,7 @@ public partial class Md3Morph : Node3D
                 shareTarget0.Mesh = cachedMesh;
             _gpuLastBracketA = int.MinValue;
             _gpuLastBracketB = int.MinValue;
+            HideAutospriteCompanion();
             _mesh.Mesh = cachedMesh;
         }
         else if (TryApplyFrameGpu(frameA, frameB, t))
@@ -713,6 +781,7 @@ public partial class Md3Morph : Node3D
         {
             _gpuLastBracketA = int.MinValue;
             _gpuLastBracketB = int.MinValue;
+            HideAutospriteCompanion();
             ArrayMesh built = BuildFrameMesh(frameA, frameB, t);
             if (frameA == 0 && frameB == 0 && t == 0f && _sharedFrame0 is { } shareTarget && !_surfaceOverridesActive)
             {
@@ -745,7 +814,7 @@ public partial class Md3Morph : Node3D
         if (!_gpuMorphEnabled || _gpuSurfaces is null || _gpuSurfaces.Count == 0)
             return false;
 
-        const int MaxCachedBrackets = 16;
+        const int MaxCachedBrackets = 64;
         bool bracketChanged = _gpuLastBracketA != frameA || _gpuLastBracketB != frameB;
         if (bracketChanged)
         {
@@ -816,13 +885,187 @@ public partial class Md3Morph : Node3D
 
             if (!ReferenceEquals(_mesh.Mesh, bracketMesh))
                 _mesh.Mesh = bracketMesh;
+            if (_hasGpuUnionAabb)
+                _mesh.CustomAabb = _gpuUnionAabb;
             _gpuLastBracketA = frameA;
             _gpuLastBracketB = frameB;
         }
 
         for (int i = 0; i < _gpuSurfaces.Count; i++)
             _gpuSurfaces[i].MorphMaterial?.SetShaderParameter(Md3MorphShader.MorphAmountUniform, t);
+
+        if (_gpuAutospriteSurfaces is { Count: > 0 } && _autospriteMeshNode is { } an
+            && GodotObject.IsInstanceValid(an) && _autospriteCpuMesh is { } am)
+        {
+            _autospriteCompanionActive = true;
+            if (!ReferenceEquals(an.Mesh, am))
+                an.Mesh = am;
+            if (_hasAutospriteUnionAabb)
+                an.CustomAabb = _autospriteUnionAabb;
+            SyncAutospriteCompanionState(an);
+            UpdateAutospriteCompanionMesh(am, frameA, frameB, t);
+        }
         return true;
+    }
+
+    private void HideAutospriteCompanion()
+    {
+        _autospriteCompanionActive = false;
+        if (GodotObject.IsInstanceValid(_mesh) && _mesh.CustomAabb.Size != Vector3.Zero)
+            _mesh.CustomAabb = new Aabb();
+        if (_autospriteMeshNode is { } an && GodotObject.IsInstanceValid(an) && an.Visible)
+            an.Visible = false;
+    }
+
+    private void SyncAutospriteCompanionState(MeshInstance3D an)
+    {
+        bool wantVis = _autospriteCompanionActive && _mesh.Visible;
+        if (an.Visible != wantVis) an.Visible = wantVis;
+        if (an.Layers != _mesh.Layers) an.Layers = _mesh.Layers;
+        if (an.CastShadow != _mesh.CastShadow) an.CastShadow = _mesh.CastShadow;
+        if (an.Transparency != _mesh.Transparency) an.Transparency = _mesh.Transparency;
+        if (!ReferenceEquals(an.MaterialOverride, _mesh.MaterialOverride)) an.MaterialOverride = _mesh.MaterialOverride;
+    }
+
+    private bool HasAutospriteAndNonAutospriteSurfaces()
+    {
+        bool hasAuto = false, hasPlain = false;
+        for (int i = 0; i < _surfaces.Count; i++)
+        {
+            var (surface, _, visible, autospriteAxial) = _surfaces[i];
+            if (!visible || surface.VertexCount <= 0 || surface.Triangles.Length == 0 || surface.FrameVertices.Length == 0)
+                continue;
+            if (autospriteAxial.HasValue) hasAuto = true;
+            else hasPlain = true;
+            if (hasAuto && hasPlain)
+                return true;
+        }
+        return false;
+    }
+
+    private static bool TryComputeAllFramesUnionAabb(List<GpuMorphSurface> surfaces, out Aabb unionAabb)
+    {
+        Vector3 min = new(float.PositiveInfinity, float.PositiveInfinity, float.PositiveInfinity);
+        Vector3 max = new(float.NegativeInfinity, float.NegativeInfinity, float.NegativeInfinity);
+        bool any = false;
+        for (int i = 0; i < surfaces.Count; i++)
+        {
+            Md3Surface s = surfaces[i].Surface;
+            int vcount = s.VertexCount;
+            for (int f = 0; f < s.FrameVertices.Length; f++)
+            {
+                Md3Vertex[] fv = s.FrameVertices[f];
+                int n = Math.Min(vcount, fv.Length);
+                for (int v = 0; v < n; v++)
+                {
+                    Vector3 p = Coords.ToGodot(fv[v].Position);
+                    if (p.X < min.X) min.X = p.X;
+                    if (p.Y < min.Y) min.Y = p.Y;
+                    if (p.Z < min.Z) min.Z = p.Z;
+                    if (p.X > max.X) max.X = p.X;
+                    if (p.Y > max.Y) max.Y = p.Y;
+                    if (p.Z > max.Z) max.Z = p.Z;
+                    any = true;
+                }
+            }
+        }
+        unionAabb = any ? new Aabb(min, max - min) : new Aabb();
+        return any;
+    }
+
+    private static bool TryComputeAutospriteUnionAabb(List<AutospriteMorphSurface> surfaces, out Aabb unionAabb)
+    {
+        Vector3 min = new(float.PositiveInfinity, float.PositiveInfinity, float.PositiveInfinity);
+        Vector3 max = new(float.NegativeInfinity, float.NegativeInfinity, float.NegativeInfinity);
+        bool any = false;
+        for (int i = 0; i < surfaces.Count; i++)
+        {
+            Md3Surface s = surfaces[i].Surface;
+            int vcount = s.VertexCount;
+            for (int f = 0; f < s.FrameVertices.Length; f++)
+            {
+                Md3Vertex[] fv = s.FrameVertices[f];
+                int n = Math.Min(vcount, fv.Length);
+                for (int q = 0; q + 3 < n; q += 4)
+                {
+                    Vector3 p0 = Coords.ToGodot(fv[q].Position);
+                    Vector3 p1 = Coords.ToGodot(fv[q + 1].Position);
+                    Vector3 p2 = Coords.ToGodot(fv[q + 2].Position);
+                    Vector3 p3 = Coords.ToGodot(fv[q + 3].Position);
+                    Vector3 c = (p0 + p1 + p2 + p3) * 0.25f;
+                    float r = MathF.Sqrt(MathF.Max(
+                        MathF.Max((p0 - c).LengthSquared(), (p1 - c).LengthSquared()),
+                        MathF.Max((p2 - c).LengthSquared(), (p3 - c).LengthSquared())));
+                    Vector3 pad = new(r, r, r);
+                    Vector3 qMin = c - pad;
+                    Vector3 qMax = c + pad;
+                    if (qMin.X < min.X) min.X = qMin.X;
+                    if (qMin.Y < min.Y) min.Y = qMin.Y;
+                    if (qMin.Z < min.Z) min.Z = qMin.Z;
+                    if (qMax.X > max.X) max.X = qMax.X;
+                    if (qMax.Y > max.Y) max.Y = qMax.Y;
+                    if (qMax.Z > max.Z) max.Z = qMax.Z;
+                    any = true;
+                }
+            }
+        }
+        unionAabb = any ? new Aabb(min, max - min) : new Aabb();
+        return any;
+    }
+
+    private void UpdateAutospriteCompanionMesh(ArrayMesh am, int frameA, int frameB, float t)
+    {
+        am.ClearSurfaces();
+        const Mesh.ArrayFormat customFlags = (Mesh.ArrayFormat)(
+            ((ulong)Mesh.ArrayCustomFormat.RgbaFloat << (int)Mesh.ArrayFormat.FormatCustom0Shift) |
+            ((ulong)Mesh.ArrayCustomFormat.RgbaFloat << (int)Mesh.ArrayFormat.FormatCustom1Shift));
+
+        int surfIdx = 0;
+        for (int i = 0; i < _gpuAutospriteSurfaces!.Count; i++)
+        {
+            AutospriteMorphSurface sb = _gpuAutospriteSurfaces[i];
+            Md3Surface surface = sb.Surface;
+            int vcount = surface.VertexCount;
+            int fa = Math.Clamp(frameA, 0, surface.FrameVertices.Length - 1);
+            int fb = Math.Clamp(frameB, 0, surface.FrameVertices.Length - 1);
+            Md3Vertex[] va = surface.FrameVertices[fa];
+            Md3Vertex[] vb = surface.FrameVertices[fb];
+            if (va.Length < vcount || vb.Length < vcount)
+                continue;
+
+            bool morph = fa != fb && t > 0f;
+            Vector3[] positions = sb.Positions;
+            Vector3[] normals = sb.Normals;
+            System.Numerics.Vector3[] qpos = sb.QuakePos;
+            for (int v = 0; v < vcount; v++)
+            {
+                System.Numerics.Vector3 p = morph ? System.Numerics.Vector3.Lerp(va[v].Position, vb[v].Position, t) : va[v].Position;
+                System.Numerics.Vector3 nrm = morph ? System.Numerics.Vector3.Lerp(va[v].Normal, vb[v].Normal, t) : va[v].Normal;
+                qpos[v] = p;
+                positions[v] = Coords.ToGodot(p);
+                Vector3 gn = Coords.ToGodot(nrm);
+                normals[v] = gn.LengthSquared() > 1e-8f ? gn.Normalized() : Vector3.Up;
+            }
+
+            sb.Arrays[(int)Mesh.ArrayType.Vertex] = positions;
+            sb.Arrays[(int)Mesh.ArrayType.Normal] = normals;
+            Mesh.ArrayFormat flags = 0;
+            if (BakeAutospriteCustomsInto(surface, qpos, sb.Axial, sb.S, sb.T, sb.Quads, sb.Custom0, sb.Custom1))
+            {
+                sb.Arrays[(int)Mesh.ArrayType.Custom0] = sb.Custom0;
+                sb.Arrays[(int)Mesh.ArrayType.Custom1] = sb.Custom1;
+                flags = customFlags;
+            }
+            else
+            {
+                sb.Arrays[(int)Mesh.ArrayType.Custom0] = default;
+                sb.Arrays[(int)Mesh.ArrayType.Custom1] = default;
+            }
+            am.AddSurfaceKept(Mesh.PrimitiveType.Triangles, sb.Arrays, flags);
+            if (sb.Material is not null)
+                am.SurfaceSetMaterial(surfIdx, sb.Material);
+            surfIdx++;
+        }
     }
 
     private bool InitGpuMorphSurfaces()
@@ -837,13 +1080,17 @@ public partial class Md3Morph : Node3D
         }
 
         int drawableCount = 0;
+        int autospriteCount = 0;
         for (int i = 0; i < _surfaces.Count; i++)
         {
             var (surface, material, visible, autospriteAxial) = _surfaces[i];
             if (!visible || surface.VertexCount <= 0 || surface.Triangles.Length == 0 || surface.FrameVertices.Length == 0)
                 continue;
             if (autospriteAxial.HasValue)
-                return false;
+            {
+                autospriteCount++;
+                continue;
+            }
             if (material is null)
             {
                 drawableCount++;
@@ -865,9 +1112,10 @@ public partial class Md3Morph : Node3D
             return false;
 
         _gpuSurfaces = new List<GpuMorphSurface>(drawableCount);
+        _gpuAutospriteSurfaces = autospriteCount > 0 ? new List<AutospriteMorphSurface>(autospriteCount) : null;
         for (int i = 0; i < _surfaces.Count; i++)
         {
-            var (surface, material, visible, _) = _surfaces[i];
+            var (surface, material, visible, autospriteAxial) = _surfaces[i];
             if (!visible || surface.VertexCount <= 0 || surface.Triangles.Length == 0 || surface.FrameVertices.Length == 0)
                 continue;
 
@@ -890,8 +1138,28 @@ public partial class Md3Morph : Node3D
             arrays[(int)Mesh.ArrayType.TexUV] = uvs;
             arrays[(int)Mesh.ArrayType.Index] = indices;
 
+            if (autospriteAxial.HasValue)
+            {
+                _gpuAutospriteSurfaces!.Add(new AutospriteMorphSurface
+                {
+                    Surface = surface,
+                    Material = material,
+                    Axial = autospriteAxial.Value,
+                    Positions = new Vector3[vcount],
+                    Normals = new Vector3[vcount],
+                    QuakePos = new System.Numerics.Vector3[vcount],
+                    S = new float[vcount],
+                    T = new float[vcount],
+                    Quads = new AutospriteQuads.Quad[vcount / 4],
+                    Custom0 = new float[vcount * 4],
+                    Custom1 = new float[vcount * 4],
+                    Arrays = arrays,
+                });
+                continue;
+            }
+
             ShaderMaterial morphMat = material is ShaderMaterial existingSm
-                ? (ShaderMaterial)existingSm.Duplicate()
+                ? AssetSystem.CloneShaderMaterialFast(existingSm)
                 : WrapStandardMorphMaterial(material as StandardMaterial3D);
 
             _gpuSurfaces.Add(new GpuMorphSurface
@@ -904,6 +1172,34 @@ public partial class Md3Morph : Node3D
                 Arrays = arrays,
                 MorphMaterial = morphMat,
             });
+        }
+
+        _hasGpuUnionAabb = TryComputeAllFramesUnionAabb(_gpuSurfaces, out _gpuUnionAabb);
+        if (_gpuAutospriteSurfaces is { Count: > 0 })
+        {
+            _hasAutospriteUnionAabb = TryComputeAutospriteUnionAabb(_gpuAutospriteSurfaces, out _autospriteUnionAabb);
+            _autospriteCpuMesh = new ArrayMesh { ResourceName = "Md3Autosprite" };
+            if (_autospriteMeshNode is null || !GodotObject.IsInstanceValid(_autospriteMeshNode))
+            {
+                _autospriteMeshNode = new MeshInstance3D
+                {
+                    Name = "AutospriteMesh",
+                    Visible = false,
+                };
+                AddChild(_autospriteMeshNode);
+                for (Node? p = GetParent(); p is not null; p = p.GetParent())
+                {
+                    if (p is EntityNode en)
+                    {
+                        en.BumpModelGeneration();
+                        break;
+                    }
+                }
+            }
+            _autospriteMeshNode.Mesh = _autospriteCpuMesh;
+            if (_hasAutospriteUnionAabb)
+                _autospriteMeshNode.CustomAabb = _autospriteUnionAabb;
+            SyncAutospriteCompanionState(_autospriteMeshNode);
         }
         return true;
     }
@@ -1388,18 +1684,13 @@ public partial class Md3Morph : Node3D
     /// deform material's CUSTOM reads are zero — the quad simply collapses to its center rather than
     /// rendering garbage; in practice ResolveSurfaces already guarded vcount % 4).
     /// </summary>
-    private static (float[], float[])? BakeAutospriteCustoms(
-        Md3Surface surface, System.Numerics.Vector3[] qpos, bool axial)
+    private static bool BakeAutospriteCustomsInto(
+        Md3Surface surface, System.Numerics.Vector3[] qpos, bool axial,
+        float[] s, float[] t, AutospriteQuads.Quad[] quads, float[] c0, float[] c1)
     {
         int vcount = qpos.Length;
-        var s = new float[vcount];
-        var t = new float[vcount];
-        var quads = new AutospriteQuads.Quad[vcount / 4];
         if (!AutospriteQuads.Bake(qpos, surface.TexCoords, axial, s, t, quads))
-            return null;
-
-        var c0 = new float[vcount * 4];
-        var c1 = new float[vcount * 4];
+            return false;
         for (int v = 0; v < vcount; v++)
         {
             AutospriteQuads.Quad quad = quads[v / 4];
@@ -1409,7 +1700,19 @@ public partial class Md3Morph : Node3D
             c0[d + 0] = center.X; c0[d + 1] = center.Y; c0[d + 2] = center.Z; c0[d + 3] = s[v];
             c1[d + 0] = axis.X;   c1[d + 1] = axis.Y;   c1[d + 2] = axis.Z;   c1[d + 3] = t[v];
         }
-        return (c0, c1);
+        return true;
+    }
+
+    private static (float[], float[])? BakeAutospriteCustoms(
+        Md3Surface surface, System.Numerics.Vector3[] qpos, bool axial)
+    {
+        int vcount = qpos.Length;
+        var s = new float[vcount];
+        var t = new float[vcount];
+        var quads = new AutospriteQuads.Quad[vcount / 4];
+        var c0 = new float[vcount * 4];
+        var c1 = new float[vcount * 4];
+        return BakeAutospriteCustomsInto(surface, qpos, axial, s, t, quads, c0, c1) ? (c0, c1) : null;
     }
 
     /// <summary>Re-pose each tag marker by interpolating its transform between the two frames.</summary>

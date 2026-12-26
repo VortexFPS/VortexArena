@@ -1,0 +1,369 @@
+{
+ "session": "session-20261226-042533-p1680313",
+ "log": "/home/tasual/.tasual/worktrees/vortexarena/perf-vortex-arena-performance-optimization/_scratch/perf-userdir/logs/session-20261226-042533-p1680313.log",
+ "frames": 6261,
+ "duration_s": 39.598,
+ "avg_fps": 159.85138748502274,
+ "p50_ms": 5.71,
+ "p95_ms": 7.66,
+ "p99_ms": 9.37,
+ "p999_ms": 42.3,
+ "low1_fps": 106.72358591248667,
+ "low01_fps": 23.64066193853428,
+ "max_ms": 830.39,
+ "hitch_time_ms": 2405.3399999999997,
+ "slow_frames": 17,
+ "slow_cut_ms": 12.0,
+ "util_proc": 0.1801426330875777,
+ "util_rcpu": 0.08799664416764558,
+ "util_rest": 0.7317900010799735,
+ "util_gpu_busy": 0.21657501360179313,
+ "old_schema": false,
+ "first_bot_spawn": {
+  "frame": 13,
+  "ms": 15.54,
+  "stream_build_ms": 0.0
+ },
+ "top_offenders": [
+  [
+   "stream.upload",
+   824.68
+  ],
+  [
+   "iqm.mesh",
+   804.81
+  ],
+  [
+   "sim.start",
+   539.62
+  ],
+  [
+   "proc:other",
+   117.32
+  ],
+  [
+   "ng.process",
+   54.01
+  ],
+  [
+   "cev.process",
+   44.05
+  ],
+  [
+   "sim.move",
+   7.55
+  ],
+  [
+   "hud.radar",
+   6.930000000000001
+  ]
+ ],
+ "alloc_total_mb": 1224.5185546875,
+ "alloc_storms": [
+  {
+   "t": 3.208,
+   "mb": 821.28125,
+   "top1": "stream.upload",
+   "gc2": 4
+  },
+  {
+   "t": 3.451,
+   "mb": 204.77734375,
+   "top1": "iqm.mesh",
+   "gc2": 0
+  },
+  {
+   "t": 3.835,
+   "mb": 66.361328125,
+   "top1": "ng.process",
+   "gc2": 0
+  },
+  {
+   "t": 3.81,
+   "mb": 39.888671875,
+   "top1": "proc:other",
+   "gc2": 0
+  }
+ ],
+ "gc": {
+  "gc0": 81,
+  "gc1": 29,
+  "gc2": 5
+ },
+ "gc_pause_ms": 245.73,
+ "pipe_total": 362,
+ "pipe_sync": [
+  {
+   "t": 3.208,
+   "n": 29,
+   "ms": 830.39
+  },
+  {
+   "t": 3.451,
+   "n": 162,
+   "ms": 810.52
+  },
+  {
+   "t": 3.933,
+   "n": 3,
+   "ms": 49.76
+  },
+  {
+   "t": 6.202,
+   "n": 2,
+   "ms": 13.27
+  }
+ ],
+ "draws_p50": 65.0,
+ "postload_secs": 20.0,
+ "postload": {
+  "frames": 3538,
+  "duration_s": 20.655,
+  "avg_fps": 171.22865026040014,
+  "p50_ms": 5.66,
+  "p95_ms": 7.64,
+  "p99_ms": 9.08,
+  "p999_ms": 11.26,
+  "low1_fps": 110.13215859030836,
+  "low01_fps": 88.80994671403198,
+  "max_ms": 14.29,
+  "hitch_time_ms": 16.229999999999997,
+  "slow_frames": 2,
+  "slow_cut_ms": 12.0,
+  "util_proc": 0.1640683114231966,
+  "util_rcpu": 0.08834198107386207,
+  "util_rest": 0.747524855498603,
+  "util_gpu_busy": 0.2354873071560315,
+  "draws_p50": 60.0,
+  "census": {
+   "VSYNC/PRESENT": 5
+  },
+  "recovery": 3
+ },
+ "logdata": {
+  "events": [
+   {
+    "t": 4.0,
+    "cls": "VSYNC/PRESENT",
+    "ms": 10.1,
+    "n": 1,
+    "rec": false
+   },
+   {
+    "t": 4.0,
+    "cls": "CPU-LOGIC",
+    "ms": 12.2,
+    "n": 1,
+    "rec": false
+   },
+   {
+    "t": 5.8,
+    "cls": "GC-PAUSE",
+    "ms": 11.9,
+    "n": 1,
+    "rec": false
+   },
+   {
+    "t": 6.2,
+    "cls": "PIPELINE-COMPILE",
+    "ms": 13.3,
+    "n": 1,
+    "rec": false
+   },
+   {
+    "t": 6.5,
+    "cls": "VSYNC/PRESENT",
+    "ms": 11.4,
+    "n": 1,
+    "rec": true
+   },
+   {
+    "t": 8.5,
+    "cls": "VSYNC/PRESENT",
+    "ms": 10.6,
+    "n": 1,
+    "rec": false
+   },
+   {
+    "t": 8.5,
+    "cls": "VSYNC/PRESENT",
+    "ms": 9.9,
+    "n": 1,
+    "rec": true
+   },
+   {
+    "t": 10.1,
+    "cls": "VSYNC/PRESENT",
+    "ms": 10.4,
+    "n": 1,
+    "rec": false
+   },
+   {
+    "t": 10.5,
+    "cls": "VSYNC/PRESENT",
+    "ms": 12.6,
+    "n": 1,
+    "rec": true
+   },
+   {
+    "t": 11.4,
+    "cls": "VSYNC/PRESENT",
+    "ms": 12.6,
+    "n": 1,
+    "rec": true
+   },
+   {
+    "t": 11.4,
+    "cls": "VSYNC/PRESENT",
+    "ms": 11.2,
+    "n": 1,
+    "rec": false
+   },
+   {
+    "t": 11.4,
+    "cls": "VSYNC/PRESENT",
+    "ms": 11.7,
+    "n": 1,
+    "rec": true
+   },
+   {
+    "t": 13.1,
+    "cls": "VSYNC/PRESENT",
+    "ms": 12.0,
+    "n": 1,
+    "rec": true
+   },
+   {
+    "t": 16.4,
+    "cls": "VSYNC/PRESENT",
+    "ms": 10.6,
+    "n": 1,
+    "rec": false
+   },
+   {
+    "t": 16.8,
+    "cls": "VSYNC/PRESENT",
+    "ms": 10.6,
+    "n": 1,
+    "rec": true
+   },
+   {
+    "t": 18.3,
+    "cls": "VSYNC/PRESENT",
+    "ms": 11.8,
+    "n": 1,
+    "rec": true
+   },
+   {
+    "t": 21.4,
+    "cls": "VSYNC/PRESENT",
+    "ms": 10.1,
+    "n": 1,
+    "rec": false
+   },
+   {
+    "t": 21.7,
+    "cls": "VSYNC/PRESENT",
+    "ms": 14.3,
+    "n": 1,
+    "rec": true
+   },
+   {
+    "t": 24.4,
+    "cls": "VSYNC/PRESENT",
+    "ms": 13.3,
+    "n": 1,
+    "rec": false
+   },
+   {
+    "t": 27.5,
+    "cls": "VSYNC/PRESENT",
+    "ms": 11.4,
+    "n": 1,
+    "rec": false
+   },
+   {
+    "t": 31.7,
+    "cls": "VSYNC/PRESENT",
+    "ms": 10.0,
+    "n": 1,
+    "rec": false
+   },
+   {
+    "t": 37.3,
+    "cls": "VSYNC/PRESENT",
+    "ms": 10.5,
+    "n": 1,
+    "rec": false
+   },
+   {
+    "t": 37.7,
+    "cls": "VSYNC/PRESENT",
+    "ms": 10.7,
+    "n": 1,
+    "rec": true
+   },
+   {
+    "t": 39.2,
+    "cls": "VSYNC/PRESENT",
+    "ms": 11.3,
+    "n": 1,
+    "rec": true
+   }
+  ],
+  "census": {
+   "VSYNC/PRESENT": 10,
+   "CPU-LOGIC": 1,
+   "GC-PAUSE": 1,
+   "PIPELINE-COMPILE": 1
+  },
+  "recovery": 11,
+  "env": "managed-debugger=False godot-context=release csharp=Release(optimized) vsync=Enabled maxfps=0 refresh=NaNHz cpu=6c gpu=NVIDIA GeForce RTX 3080 rendertime=1",
+  "spawn_builds": [],
+  "debug_build": false,
+  "summary": [
+   "=== frame profiler session summary (41s, 6261 frames) ===",
+   "  fps: avg 159.9  1%low 107  0.1%low 42  (median 5.6ms, worst 830.4ms)",
+   "  hitches: 24 total \u2014 13 primaries: 1 PIPELINE-COMPILE, 1 GC-PAUSE, 10 VSYNC/PRESENT, 1 CPU-LOGIC; +11 VSYNC/PRESENT recovery tails",
+   "    worst[1]: 14.3ms VSYNC/PRESENT (ng.process) @ t=21.7s",
+   "    worst[2]: 13.3ms PIPELINE-COMPILE (ng.process) @ t=6.2s",
+   "    worst[3]: 13.3ms VSYNC/PRESENT (sim.move) @ t=24.4s",
+   "    worst[4]: 12.6ms VSYNC/PRESENT (hud.radar) @ t=10.5s",
+   "    worst[5]: 12.2ms CPU-LOGIC (ng.process) @ t=4.0s",
+   "  gc: g0+92 g1+36 g2+11, total pause 328ms",
+   "  alloc: 1.2GB total, 1MB/s recent, peak 821.3MB in one frame @ t=3.2s, heap 399.1MB",
+   "  scope coverage debt: proc:other dominated 0 hitch(es), watchdog '(unscoped)' won 18 \u2014 add Prof scopes there",
+   "  [vram census] 696 resident textures, est 520 MB (textures only; Godot's vram monitor adds mesh/render-target buffers)",
+   "    compression: mode 1, s3tc yes, ok 0, bc7-fallback 0, failed 0",
+   "    Normal              143.9 MB in 108 textures"
+  ]
+ },
+ "gpu_telemetry": {
+  "samples": 42,
+  "avg_clk_mhz": 766.7857142857143,
+  "p50_clk_mhz": 615.0,
+  "min_clk_mhz": 240.0,
+  "max_clk_mhz": 1755.0,
+  "hw_max_clk_mhz": 2100.0,
+  "avg_util_pct": 31.571428571428573,
+  "pstates": {
+   "P5": 35,
+   "P0": 5,
+   "P8": 1,
+   "P3": 1
+  }
+ },
+ "clusters": [
+  {
+   "start": 4.0,
+   "end": 6.2,
+   "count": 3,
+   "ms": 37.400000000000006,
+   "classes": {
+    "CPU-LOGIC": 1,
+    "GC-PAUSE": 1,
+    "PIPELINE-COMPILE": 1
+   }
+  }
+ ]
+}

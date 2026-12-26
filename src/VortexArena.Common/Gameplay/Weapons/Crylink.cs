@@ -236,6 +236,8 @@ public sealed class Crylink : Weapon
     // — the reload's per-shot ammo floor is the cheaper of the two modes' costs, not the generic 1.
     protected override float ReloadingAmmoMin() => MathF.Min(Primary.Ammo, Secondary.Ammo);
 
+    private static readonly EntityThink s_removeEntity = static s => Api.Entities.Remove(s);
+
     // W_Crylink_Attack / W_Crylink_Attack2 — spray `shots` spikes in a spread, linked into a converge group.
     private void Attack(Entity actor, WeaponSlot slot, WeaponSlotState st, ModeBalance bal, bool secondary)
     {
@@ -269,6 +271,11 @@ public sealed class Crylink : Weapon
         int middleIndex = secondary ? (int)((shots - 1) * 0.5f) : 0;
 
         var group = new List<Entity>(shots);
+        // QC realowner (the damage attacker) stays the firer even after the bounce clears proj.owner; share one
+        // Touch delegate across all spikes in this fan instead of allocating one closure per spike.
+        Entity realOwner = actor;
+        EntityTouch fanTouch = (self, other) => OnTouch(self, other, realOwner, damage, edge, radius, force,
+            bounceFactor, linkExplode, baseDeathType, group, secondary);
         for (int i = 0; i < shots; ++i)
         {
             Entity proj = Api.Entities.Spawn();
@@ -314,13 +321,9 @@ public sealed class Crylink : Weapon
             proj.Count = maxBounces;                            // QC .cnt = remaining bounces
             proj.LTime = Api.Clock.Time;                        // group spawn time (for joindelay)
 
-            proj.Think = self => Api.Entities.Remove(self);     // W_Crylink_Fadethink
+            proj.Think = s_removeEntity;     // W_Crylink_Fadethink
             proj.NextThink = proj.MaxHealth + fadeTime;
-            // QC realowner (the damage attacker) stays the firer even after the bounce clears proj.owner; the port
-            // has a single Owner field, so capture `actor` here as the immutable attacker passed to RadiusDamage.
-            Entity realOwner = actor;
-            proj.Touch = (self, other) => OnTouch(self, other, realOwner, damage, edge, radius, force,
-                bounceFactor, linkExplode, baseDeathType, group, secondary);
+            proj.Touch = fanTouch;
 
             // MUTATOR_CALLHOOK(EditProjectile, actor, proj) — fired per spike (crylink.qc).
             var ep = new MutatorHooks.EditProjectileArgs(actor, proj);

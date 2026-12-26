@@ -19,6 +19,7 @@ public sealed partial class EditorIconRect : Control
     {
         MouseFilter = MouseFilterEnum.Ignore;
         SizeFlagsVertical = SizeFlags.ShrinkCenter;
+        TextureFilter = TextureFilterEnum.Linear;
         CustomMinimumSize = new Vector2(_iconSize, _iconSize);
     }
 
@@ -77,6 +78,35 @@ public sealed partial class EditorIconRect : Control
         }
     }
 
+    private bool _subscribedAtlas;
+
+    public override void _EnterTree()
+    {
+        base._EnterTree();
+        if (!EditorIconAtlas.IsBakedReady && !_subscribedAtlas)
+        {
+            _subscribedAtlas = true;
+            EditorIconAtlas.AtlasReady += OnAtlasReady;
+        }
+    }
+
+    public override void _ExitTree()
+    {
+        if (_subscribedAtlas)
+        {
+            _subscribedAtlas = false;
+            EditorIconAtlas.AtlasReady -= OnAtlasReady;
+        }
+        base._ExitTree();
+    }
+
+    private void OnAtlasReady()
+    {
+        _subscribedAtlas = false;
+        if (GodotObject.IsInstanceValid(this) && IsInsideTree())
+            QueueRedraw();
+    }
+
     public override void _Draw()
     {
         float side = MathF.Min(Size.X, Size.Y);
@@ -84,6 +114,14 @@ public sealed partial class EditorIconRect : Control
             return;
 
         Vector2 origin = (Size - new Vector2(side, side)) * 0.5f;
-        EditorIconPainter.Draw(this, _iconId, new Rect2(origin, new Vector2(side, side)), _iconColor, _strokeWidth);
+        var dest = new Rect2(origin, new Vector2(side, side));
+        if (_iconColor.A >= 0.999f
+            && MathF.Abs(_strokeWidth - 1.5f) < 0.05f
+            && EditorIconAtlas.TryGetGlyph(_iconId, side, out Texture2D atlas, out Rect2 src))
+        {
+            DrawTextureRectRegion(atlas, dest, src, _iconColor);
+            return;
+        }
+        EditorIconPainter.Draw(this, _iconId, dest, _iconColor, _strokeWidth);
     }
 }

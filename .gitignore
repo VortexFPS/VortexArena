@@ -8,6 +8,9 @@ obj/
 # Godot 4
 .godot/
 .import/
+# Godot 4 per-file import sidecars (generated for images such as branding/*.png on export;
+# the repo tracks 0 *.import files).
+*.import
 export.cfg
 # NOTE: export_presets.cfg IS tracked (the windows-client/linux-dedicated presets carry no
 # secrets — no keystores/credentials; Godot keeps those in export_credentials.cfg, which stays

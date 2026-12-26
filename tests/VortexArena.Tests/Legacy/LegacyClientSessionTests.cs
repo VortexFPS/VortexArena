@@ -513,19 +513,34 @@ public partial class LegacyClientSessionTests
     }
 
     [Fact]
-    public void LegacyGame_SampleInput_SuppressesLook_WhenFixAngleOrCsqcConsumed()
+    public void LegacyInputMath_GatedMouseAndPadLook_HonorConsumedFixAngleAndFocus()
     {
-        // Regression pin for issue #48: LegacyGame.SampleInput must honor host.InputEvent(2, ...)
-        // consumption and !state.FixAngle0 for mouse look, and !state.FixAngle0 for gamepad look.
-        string repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
-        string src = File.ReadAllText(Path.Combine(repoRoot, "game", "legacy", "LegacyGame.cs"));
+        QcVector start = new(10f, 20f, 0f);
 
-        int sampleIdx = src.IndexOf("private LegacyInput SampleInput(", StringComparison.Ordinal);
-        Assert.True(sampleIdx > 0);
-        string body = src.Substring(sampleIdx, 4000);
+        // Mouse consumed by CSQC -> angles unchanged.
+        Assert.Equal(start, VortexArena.Legacy.Presentation.LegacyInputMath.ApplyMouseLook(
+            start, consumed: true, fixAngle: false, dx: 50f, dy: 25f, sensitivity: 3f, sensitivityScale: 1f, viewZoom: 1f));
 
-        Assert.Contains("bool consumed = host.InputEvent(2, delta.X, delta.Y);", body);
-        Assert.Contains("if (!consumed && !state.FixAngle0)", body);
-        Assert.Contains("if (focus && !state.WantsMouseMove && !state.FixAngle0)", body);
+        // Server locked camera via svc_setangle (spectating) -> mouse and gamepad both ignored.
+        Assert.Equal(start, VortexArena.Legacy.Presentation.LegacyInputMath.ApplyMouseLook(
+            start, consumed: false, fixAngle: true, dx: 50f, dy: 25f, sensitivity: 3f, sensitivityScale: 1f, viewZoom: 1f));
+        Assert.Equal(start, VortexArena.Legacy.Presentation.LegacyInputMath.ApplyPadLook(
+            start, focus: true, wantsMouseMove: false, fixAngle: true, yawDelta: 15f, pitchDelta: 10f, sensitivityScale: 1f));
+
+        // Cursor mode or lost focus -> gamepad look ignored.
+        Assert.Equal(start, VortexArena.Legacy.Presentation.LegacyInputMath.ApplyPadLook(
+            start, focus: false, wantsMouseMove: false, fixAngle: false, yawDelta: 15f, pitchDelta: 10f, sensitivityScale: 1f));
+        Assert.Equal(start, VortexArena.Legacy.Presentation.LegacyInputMath.ApplyPadLook(
+            start, focus: true, wantsMouseMove: true, fixAngle: false, yawDelta: 15f, pitchDelta: 10f, sensitivityScale: 1f));
+
+        // First frame after FixAngle clears -> normal mouse and gamepad look apply immediately.
+        QcVector afterMouse = VortexArena.Legacy.Presentation.LegacyInputMath.ApplyMouseLook(
+            start, consumed: false, fixAngle: false, dx: 50f, dy: 25f, sensitivity: 3f, sensitivityScale: 1f, viewZoom: 1f);
+        Assert.NotEqual(start, afterMouse);
+        Assert.True(afterMouse.Y < start.Y && afterMouse.X > start.X);
+
+        QcVector afterPad = VortexArena.Legacy.Presentation.LegacyInputMath.ApplyPadLook(
+            start, focus: true, wantsMouseMove: false, fixAngle: false, yawDelta: 15f, pitchDelta: 10f, sensitivityScale: 1f);
+        Assert.Equal(new QcVector(20f, 35f, 0f), afterPad);
     }
 }

@@ -37,6 +37,17 @@ public struct OwnerInventory
     /// <summary>The "no owner data" zero state a client holds before its first snapshot.</summary>
     public static OwnerInventory None => default;
 
+    /// <summary>Reserve count for a weapon's <see cref="VortexArena.Common.Gameplay.ResourceType"/>.</summary>
+    public readonly float GetReserve(VortexArena.Common.Gameplay.ResourceType resource) => resource switch
+    {
+        VortexArena.Common.Gameplay.ResourceType.Shells => Shells,
+        VortexArena.Common.Gameplay.ResourceType.Bullets => Bullets,
+        VortexArena.Common.Gameplay.ResourceType.Rockets => Rockets,
+        VortexArena.Common.Gameplay.ResourceType.Cells => Cells,
+        VortexArena.Common.Gameplay.ResourceType.Fuel => Fuel,
+        _ => 0f,
+    };
+
     /// <summary>Append the inventory block (fixed layout). Mirror of <see cref="Read"/>.</summary>
     public readonly void Write(BitWriter w)
     {

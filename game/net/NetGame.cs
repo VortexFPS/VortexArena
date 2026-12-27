@@ -17912,7 +17912,9 @@ public sealed partial class NetGame : Node3D
         => LocalServerPlayer is { } self ? self.IsDead : (_everAlive && _client is { } c && c.Health <= 0);
 
     /// <summary>Whether the active weapon has ammo to fire — else predicting would play phantom shots after the
-    /// magazine empties. A remote client reads the inventory and clip from its last owner snapshot.</summary>
+    /// magazine empties. A remote client reads reserve ammo, unlimited flags, and clip state from the same
+    /// freshly polled owner snapshot (<see cref="ClientNet.LocalInventory"/> + <see cref="ClientNet.LocalWeaponRings"/>)
+    /// rather than the 1-frame-lagged <see cref="_hudMirror"/>.</summary>
     private bool HasAmmoNow(bool secondary = false)
     {
         if (_client is null || _client.ActiveWeaponId < 0)
@@ -17920,31 +17922,30 @@ public sealed partial class NetGame : Node3D
         VortexArena.Common.Gameplay.Weapon w = VortexArena.Common.Gameplay.Weapons.ById(_client.ActiveWeaponId);
         if (w is null || w.AmmoType == VortexArena.Common.Gameplay.ResourceType.None)
             return true; // infinite-ammo weapon (e.g. blaster)
-        var p = LocalServerPlayer ?? _hudMirror;
-        if (p is null)
-            return true;
-        // Unlimited ammo (QC IT_UNLIMITED_AMMO — g_weaponarena / give unlimited_ammo): the numeric count can be 0
-        // yet firing is allowed, so gate on the flag first (same check as Inventory.cs HasWeapon's ammo arm).
-        // Without this the weapon-arena Devastator had ammo=False, which silently killed ALL fire prediction —
-        // including the legitimate press-edge flash (#24 diagnostic: `ammo=False` was the only failing input).
-        bool unlimited = p.UnlimitedAmmo || (p.Items & (int)ItemFlag.UnlimitedAmmo) != 0;
-        var slot = LocalServerPlayer?.WeaponState(new WeaponSlot(0));
-        float clipLoad = slot?.ClipLoad ?? _client.LocalWeaponRings.ClipLoad;
-        float reserve = VortexArena.Common.Gameplay.Resources.GetResource(p, w.AmmoType);
-        if (w is not (Electro or Crylink))
-            return unlimited || clipLoad > 0f || reserve > 0f;
 
-        float cost = w switch
+        bool unlimited;
+        float clipSize;
+        float clipLoad;
+        float reserve;
+        if (LocalServerPlayer is { } self)
         {
-            Electro e => secondary ? e.Secondary.Ammo : e.Primary.Ammo,
-            Crylink c => secondary ? c.Secondary.Ammo : c.Primary.Ammo,
-            _ => 0f,
-        };
-        // Unlimited ammo covers the reserve, but a magazine still has to reload.
-        if ((slot?.ClipSize ?? _client.LocalWeaponRings.ClipSize) > 0f && clipLoad < cost)
-            return false;
-        float required = secondary && w is Electro electro ? electro.SecondaryAmmoRequired : cost;
-        return unlimited || clipLoad >= required || reserve >= required;
+            unlimited = self.UnlimitedAmmo || (self.Items & (int)ItemFlag.UnlimitedAmmo) != 0;
+            WeaponSlotState slot = self.WeaponState(new WeaponSlot(0));
+            clipSize = slot.ClipSize;
+            clipLoad = slot.ClipLoad;
+            reserve = VortexArena.Common.Gameplay.Resources.GetResource(self, w.AmmoType);
+        }
+        else
+        {
+            VortexArena.Net.OwnerInventory inv = _client.LocalInventory;
+            unlimited = inv.UnlimitedAmmo || (inv.ItemFlags & (int)ItemFlag.UnlimitedAmmo) != 0;
+            clipSize = _client.LocalWeaponRings.ClipSize;
+            clipLoad = _client.LocalWeaponRings.ClipLoad;
+            reserve = inv.GetReserve(w.AmmoType);
+        }
+
+        return VortexArena.Common.Gameplay.WeaponAmmoCheck.CanPredictFire(
+            w, secondary, unlimited, clipSize, clipLoad, reserve);
     }
 
 #if VA_BOTPLAYER

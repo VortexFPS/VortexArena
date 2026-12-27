@@ -2156,12 +2156,12 @@ public partial class LegacyGame : Node
             }
             else if (focus)
             {
-                if (delta != Vector2.Zero)
-                    host.InputEvent(2, delta.X, delta.Y);
+                bool consumed = delta != Vector2.Zero && host.InputEvent(2, delta.X, delta.Y);
                 float zoom = state.ViewZoom > 0 ? state.ViewZoom : 1f;
                 float sens = Positive(cvars, "sensitivity", 3);
                 VortexArena.Common.Input.MouseAccelParams accelParams = LegacyInputMath.ReadMouseAccelParams(cvars);
-                state.ViewAngles = LegacyInputMath.MouseLook(state.ViewAngles, delta.X, delta.Y, frameDelta,
+                state.ViewAngles = LegacyInputMath.ApplyMouseLook(
+                    state.ViewAngles, consumed, state.FixAngle0, delta.X, delta.Y, frameDelta,
                     _mouseAccel, in accelParams, sens,
                     float.IsFinite(state.SensitivityScale) ? state.SensitivityScale : 1, zoom,
                     Number(cvars, "m_yaw", 0.022f), Number(cvars, "m_pitch", 0.022f), Number(cvars, "in_pitch_min", -90), Number(cvars, "in_pitch_max", 90));
@@ -2179,16 +2179,11 @@ public partial class LegacyGame : Node
         double now = Now;
         float since = (float)Math.Clamp(now - _padLookAt, 0, 0.1);
         _padLookAt = now;
-        if (focus && !state.WantsMouseMove)
-        {
-            (float yaw, float pitch) = PadInput.Look(since);
-            if (yaw != 0f || pitch != 0f)
-            {
-                float scale = float.IsFinite(state.SensitivityScale) ? state.SensitivityScale : 1;
-                QcVector v = state.ViewAngles;
-                state.ViewAngles = new QcVector(Math.Clamp(v.X + pitch * scale, Number(cvars, "in_pitch_min", -90), Number(cvars, "in_pitch_max", 90)), v.Y + yaw * scale, v.Z);
-            }
-        }
+        (float padYaw, float padPitch) = focus && !state.WantsMouseMove && !state.FixAngle0 ? PadInput.Look(since) : (0f, 0f);
+        state.ViewAngles = LegacyInputMath.ApplyPadLook(
+            state.ViewAngles, focus, state.WantsMouseMove, state.FixAngle0,
+            padYaw, padPitch, state.SensitivityScale,
+            Number(cvars, "in_pitch_min", -90), Number(cvars, "in_pitch_max", 90));
 
         LegacyMoveSpeeds speeds = new()
         {

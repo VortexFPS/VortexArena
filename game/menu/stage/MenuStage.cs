@@ -511,7 +511,8 @@ public sealed partial class MenuStage : Node3D
             if (tree is null) return false;
             await ToSignal(tree, SceneTree.SignalName.ProcessFrame);
             // A match may have the screen by now. The work goes on when the menu is back.
-            while (_paused && _resumed is { } resumed) await resumed.Task;
+            // Released while paused (the game quits from a match) it is never resumed: without that check this spins forever.
+            while (_paused && !_released && _resumed is { } resumed) await resumed.Task;
             if (!IsAliveAndInTree()) return false;
         }
         return true;

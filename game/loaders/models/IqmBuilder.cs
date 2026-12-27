@@ -730,7 +730,8 @@ public static class IqmBuilder
         }
 
         // Renormalize so the four weights sum to exactly 1 (IQM stores ~255 total but rounding leaves slack;
-        // Godot does not renormalize for us). If all-zero (degenerate), pin to the first listed bone.
+        // Godot does not renormalize for us). IqmReader gives every vertex of a mesh some weight, so all-zero can
+        // only come from data made another way: pin it to the first listed bone.
         if (sum > 1e-6f)
         {
             float inv = 1f / sum;

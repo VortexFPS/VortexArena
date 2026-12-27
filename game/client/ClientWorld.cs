@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using Godot;
 using VortexArena.Formats.Materials;
 using VortexArena.Formats.Md3;
+using VortexArena.Formats.Sprites;
 using VortexArena.Common.Framework;
 using VortexArena.Common.Gameplay;
 using VortexArena.Common.Services;
@@ -225,6 +226,8 @@ public partial class ClientWorld : Node3D
         public VortexArena.Formats.Sidecars.SkinFile? DeferredMorphSkin;
         public int DeferredMorphFrame;
         public MeshInstance3D? DeferredMorphMesh;
+        /// <summary>The entity's model when that is a sprite: it shows the frame, blend and colour it is told to.</summary>
+        public SpriteModel? Sprite;
     }
     private readonly Dictionary<int, CsqcState> _csqc = new();
 
@@ -2319,12 +2322,30 @@ public partial class ClientWorld : Node3D
                 node.SetGameplayVisible(e.Alpha > 0f);
             }
 
+            DriveSprite(e, st);
+
             // (5) STATUS-EFFECT BURNING: the flame visual is now driven by the networked EF_FLAME .effects bit
             //     that BurningTick ORs in server-side (burning.qc:21) and CsqcModelEffects.Apply renders (the
             //     orange light + the EF_FLAME particle burst, step 3 above) — exactly like spawnshield/stunned.
             //     The former per-frame client-side EF_FLAME stand-in here was removed so the burst isn't emitted
             //     twice; the frozen tint still rides the appearance pass above.
         }
+    }
+
+    /// <summary>
+    /// Shows an entity's sprite with the entity's own <c>.frame</c>, EF_ADDITIVE, colour and alpha. The sprite keeps
+    /// what it was last told, so an entity that does not change costs a few compares. The colour is the one the item
+    /// pass settled on for this frame, so this runs after it.
+    /// </summary>
+    private void DriveSprite(Entity e, CsqcState st)
+    {
+        if (st.Sprite is not { } sprite || !GodotObject.IsInstanceValid(sprite))
+            return;
+        Godot.Vector3 colormod = st.ItemTintSpecValid && st.ItemTintSpecApplied.Kind == ItemTintKind.Colormod
+            ? st.ItemTintSpecApplied.Colormod : Godot.Vector3.One;
+        System.Numerics.Vector4 tint = SpriteBlendRules.EntityTint(new NVec3(colormod.X, colormod.Y, colormod.Z), e.Alpha);
+        sprite.ShowFrame(sprite.Data.PoseFor(e.Frame, Now()), (e.Effects & CsqcModelEffectFlags.EF_ADDITIVE) != 0,
+            new Color(tint.X, tint.Y, tint.Z, tint.W));
     }
 
     /// <summary>
@@ -2463,15 +2484,16 @@ public partial class ClientWorld : Node3D
     /// <summary>The desired item look, as one value: compare-for-equality is the whole change gate.</summary>
     private readonly record struct ItemTintSpec(ItemTintKind Kind, Godot.Vector3 Colormod, ItemPaint Paint)
     {
-        /// <summary>Tint only the plain materials, not the shaders (see <see cref="ForPlainMaterials"/>).</summary>
-        public bool PlainMaterialsOnly { get; init; }
+        /// <summary>The shaders take the colour as their glowmod alone (see <see cref="ForRelic"/>).</summary>
+        public bool GlowOnly { get; init; }
 
         /// <summary>Whether this look writes the colormod/glowmod/shirt/pants instance uniforms.</summary>
-        public bool PaintsUniforms => Kind == ItemTintKind.Duotone || (Kind == ItemTintKind.Colormod && !PlainMaterialsOnly);
+        public bool PaintsUniforms => Kind != ItemTintKind.None;
 
         /// <summary>A buff relic's colour. In QuakeC it is the relic's glowmod and not its colormod
-        /// (sv_buffs.qc), so its shaders must not be multiplied by it.</summary>
-        public static ItemTintSpec ForPlainMaterials(Godot.Vector3 c) => ForColormod(c) with { PlainMaterialsOnly = true };
+        /// (sv_buffs.qc), so it colours the glow of its shaders and does not multiply their picture
+        /// (<see cref="ItemTintRules.Uniforms"/>). A plain material has no glowmod and is tinted as a whole.</summary>
+        public static ItemTintSpec ForRelic(Godot.Vector3 c) => ForColormod(c) with { GlowOnly = true };
 
         public static readonly ItemTintSpec None = new(ItemTintKind.None, Godot.Vector3.One, default);
 
@@ -2539,15 +2561,17 @@ public partial class ClientWorld : Node3D
         // team ApplyColormap (step 1 of this same loop) would be overwritten to a gray banner on every frame
         // this gate re-opens (spawn, model stream-in).
         bool prevPainted = st.ItemTintSpecValid && st.ItemTintSpecApplied.PaintsUniforms;
+        var tint = new System.Numerics.Vector3(spec.Colormod.X, spec.Colormod.Y, spec.Colormod.Z);
         float cr = Mathf.Max(spec.Colormod.X, 0f), cg = Mathf.Max(spec.Colormod.Y, 0f), cb = Mathf.Max(spec.Colormod.Z, 0f);
         if (spec.Kind == ItemTintKind.Duotone)
             ModelTint.Apply(meshes, spec.Paint.Colormod, spec.Paint.Glowmod, spec.Paint.Shirt, spec.Paint.Pants);
         else if (spec.PaintsUniforms)
-            ModelTint.Apply(meshes, new Color(cr, cg, cb), new Color(cr, cg, cb), ModelTint.Black, ModelTint.Black);
+        {
+            var (body, glow) = ItemTintRules.Uniforms(tint, spec.GlowOnly);
+            ModelTint.Apply(meshes, new Color(body.X, body.Y, body.Z), new Color(glow.X, glow.Y, glow.Z), ModelTint.Black, ModelTint.Black);
+        }
         else if (prevPainted)
             ModelTint.Apply(meshes, ModelTint.White, ModelTint.White, ModelTint.Black, ModelTint.Black);
-
-        var tint = new System.Numerics.Vector3(spec.Colormod.X, spec.Colormod.Y, spec.Colormod.Z);
 
         for (int i = 0; i < meshes.Count; i++)
         {
@@ -2565,7 +2589,7 @@ public partial class ClientWorld : Node3D
                     all = mesh.SurfaceGetMaterial(s) switch
                     {
                         BaseMaterial3D => true,
-                        ShaderMaterial { Shader: { } shader } => !spec.PlainMaterialsOnly && TakesColormod(shader),
+                        ShaderMaterial { Shader: { } shader } => TakesColormod(shader),
                         _ => false,
                     };
                 darkFlat = ItemTintRules.ChannelFor(tint, all) == ItemTintChannel.Fill;
@@ -2633,7 +2657,7 @@ public partial class ClientWorld : Node3D
                 var def = buffs[i];
                 if (!def.IsBuff || def.Skin != e.Skin)
                     continue;
-                ApplyItemTint(node, st, ItemTintSpec.ForPlainMaterials(new Godot.Vector3(def.Color.R, def.Color.G, def.Color.B)));
+                ApplyItemTint(node, st, ItemTintSpec.ForRelic(new Godot.Vector3(def.Color.R, def.Color.G, def.Color.B)));
                 return;
             }
         }
@@ -3326,6 +3350,8 @@ public partial class ClientWorld : Node3D
     {
         node.BuiltModel = entity.Model ?? "";
         node.BuiltSkin = (int)entity.Skin;
+        if (_csqc.TryGetValue(entity.Index, out CsqcState? before))
+            before.Sprite = null;
         TryAttachModelCore(entity, node);
         node.BumpModelGeneration();
         // F1-B: every model this port draws is lit from the map's baked light grid, the way DarkPlaces lights
@@ -3379,6 +3405,12 @@ public partial class ClientWorld : Node3D
             if (EntityModelFactory?.Invoke(entity) is { } built)
             {
                 node.AddChild(built);
+                if (built is SpriteModel sprite)
+                {
+                    CsqcState state = CsqcStateFor(entity);
+                    state.Sprite = sprite;
+                    DriveSprite(entity, state);
+                }
                 // CSQCMODEL_AUTOUPDATE for skeletal DPM monsters (golem/spider/mage/zombie/wyvern): a networked
                 // frame-driven entity plays the frame GROUP its server brain stamped onto Entity.Frame (QC mr_anim
                 // → MonsterAI.DriveAnimFrame). DpmBuilder bakes the .framegroups ranges into AnimationPlayer clips

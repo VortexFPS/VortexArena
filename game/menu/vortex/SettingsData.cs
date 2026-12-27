@@ -269,6 +269,7 @@ public sealed partial class SettingsPage
             S.Toggle("Hats and capes", PlayerCosmetics.ShowCvar, "Draws the hats and capes players wear over their characters. Turned off, yours is hidden too, but others still see it."),
             S.Slide("Bodies fade over", "cl_deathglow", 0f, 2f, 0.2f, "Players lose their glow when they die, so you can tell they are dead.", Secs),
             S.Choice("Body parts", "cl_nogibs", "What is left after a rocket.", ("None", "1"), ("Few", "0.75"), ("Many", "0.5"), ("All of them", "0")).If(() => S.Num("cl_gentle") == 0f),
+            S.Toggle("Enhanced gore & body-part gibs", "cl_gore", "Players burst into their own limbs, with guts and bones, and wounds spray blood away from the shot. Turned off, gore looks as it does in Xonotic.").If(() => S.Num("cl_gentle") == 0f),
             S.Toggle("No blood", "cl_gentle", "No blood or body parts, and calmer messages.").Also("cl_gentle_gibs cl_gentle_damage cl_gentle_messages"),
 
             S.Group("Other players"),

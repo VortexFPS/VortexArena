@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using Godot;
 using VortexArena.Common.Framework;
 using VortexArena.Common.Gameplay;
+using VortexArena.Engine.Simulation;
 using VortexArena.Net;
 using NVec3 = System.Numerics.Vector3;
 using PType = VortexArena.Game.Client.ProjectileCatalog.ProjectileType;
@@ -47,6 +48,8 @@ public partial class ProjectileRenderer : Node3D
         public string? SegmentTrail;          // faithful per-segment trail effect (DP CL_ParticleTrail); null = legacy emitters
         public float FadeAlpha = 1f;
         public NVec3 TrailPos;                // Quake-space tail of the last emitted trail segment
+        public NVec3 MuzzleOffset;            // still drawn this far from its true place (ThirdPersonMuzzle)
+        public float MuzzleBlend, Age;
         internal IEntityPresence? Presence;   // cached presence adapter reused across pooled projectile spawns
         internal string? CachedClassName;
         internal string? CachedModel;
@@ -87,6 +90,23 @@ public partial class ProjectileRenderer : Node3D
     /// </summary>
     public bool Predict { get; set; } = true;
     public WarpzoneManager? MapWarpzones { get; set; }
+
+    /// <summary>The barrel a new projectile leaves, when its shooter is the player on screen seen from outside.</summary>
+    public Func<Entity, NVec3?>? ShotMuzzle { get; set; }
+
+    private void StartAtMuzzle(Visual v, Entity entity)
+    {
+        v.Age = 0f;
+        v.MuzzleOffset = ShotMuzzle?.Invoke(entity) is { } muzzle
+            ? ThirdPersonMuzzle.ProjectileOffset(muzzle, entity.Origin) : NVec3.Zero;
+        if (v.MuzzleOffset == NVec3.Zero) return;
+        v.MuzzleBlend = ThirdPersonMuzzle.BlendTime(v.MuzzleOffset, entity.Velocity.Length());
+        v.TrailPos = entity.Origin + v.MuzzleOffset;
+        v.LastPos = Coords.ToGodot(v.TrailPos);
+        v.Root.Position = v.LastPos;
+        // Without prediction the picture eases from LastPos to the true place on its own.
+        if (!Predict) v.MuzzleOffset = NVec3.Zero;
+    }
 
     /// <summary>
     /// Resolves a QC sound sample path (e.g. "weapons/rocket_fly") to a Godot audio resource path. Host-set
@@ -159,6 +179,7 @@ public partial class ProjectileRenderer : Node3D
                 recycled.TrailPos = entity.Origin;
                 recycled.Predictor.Spawn(entity.Origin, entity.Velocity);
                 recycled.Root.Position = startPos;
+                StartAtMuzzle(recycled, entity);
                 if (recycled.Body is not null && GodotObject.IsInstanceValid(recycled.Body))
                 {
                     recycled.Body.Rotation = Vector3.Zero;
@@ -267,6 +288,7 @@ public partial class ProjectileRenderer : Node3D
             CachedBouncing = entity.CsqcProjectileBouncing,
         };
         _visuals[entity.Index] = visual;
+        StartAtMuzzle(visual, entity);
 
         // Bind as the entity's presence link so the sim can find its node (mirrors EntityNode.Bind).
         var presence = new ProjectilePresence(visual.Root);
@@ -536,6 +558,23 @@ public partial class ProjectileRenderer : Node3D
                     curPosG = prevPos.Lerp(target, Mathf.Clamp(delta * 30f, 0f, 1f));
                 v.Root.Position = curPosG;
                 curPosQ = Coords.ToQuake(curPosG);
+            }
+
+            if (v.MuzzleOffset != NVec3.Zero)
+            {
+                v.Age += delta;
+                NVec3 left = ThirdPersonMuzzle.OffsetAt(v.MuzzleOffset, v.Age, v.MuzzleBlend);
+                // Through a warpzone the offset would point somewhere else.
+                if (left == NVec3.Zero || Predict && v.Predictor.EntryPoint is not null)
+                {
+                    v.MuzzleOffset = NVec3.Zero;
+                }
+                else
+                {
+                    curPosQ += left;
+                    curPosG = Coords.ToGodot(curPosQ);
+                    v.Root.Position = curPosG;
+                }
             }
 
             v.DpLoop?.UpdateOriginQuake(curPosQ);

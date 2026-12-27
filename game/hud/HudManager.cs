@@ -42,6 +42,7 @@ public partial class Hud : CanvasLayer
     public NotifyPanel Notify { get; private set; } = null!;
     public CrosshairPanel Crosshair { get; private set; } = null!;
     public DamageIndicatorPanel DamageIndicator { get; private set; } = null!;
+    public KilledByPanel KilledBy { get; private set; } = null!;
     public TimerPanel Timer { get; private set; } = null!;
     public InfoMessagesPanel InfoMessages { get; private set; } = null!;
     public VehicleHud Vehicle { get; private set; } = null!;
@@ -135,7 +136,7 @@ public partial class Hud : CanvasLayer
     // Panels that use special blend modes (Add or hint_screen_texture), redraw every frame, or draw nothing
     // live directly on the Hud CanvasLayer; pure blend_mix panels live inside _hudCacheVp and composite with PremultAlpha.
     private static bool ShouldBypassHudCache(HudPanel panel)
-        => panel is CrosshairPanel or DamageIndicatorPanel or RadarPanel or VehicleHud or ShownamesPanel;
+        => panel is CrosshairPanel or DamageIndicatorPanel or KilledByPanel or RadarPanel or VehicleHud or ShownamesPanel;
 
     private sealed partial class HudCacheBlit : Control
     {
@@ -270,6 +271,7 @@ public partial class Hud : CanvasLayer
         Notify          = Get<NotifyPanel>();
         Crosshair       = Get<CrosshairPanel>();
         DamageIndicator = Get<DamageIndicatorPanel>();
+        KilledBy        = Get<KilledByPanel>();
         Timer           = Get<TimerPanel>();
         InfoMessages = Get<InfoMessagesPanel>();
         Vehicle      = Get<VehicleHud>();

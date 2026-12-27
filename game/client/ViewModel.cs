@@ -713,12 +713,19 @@ public partial class ViewModel : Node3D
     public void TriggerFireEffects(string? effectOverride = null, string? modelOverride = null)
     {
         string effect = effectOverride ?? MuzzleEffect;
+        if (FireOutside?.Invoke(effect, modelOverride ?? MuzzleModelPath, AlignedOffset()) == true)
+            return;
         if (effect.Length != 0)
             EmitMuzzleParticles(effect);
         if (_muzzleMarker is not null && GodotObject.IsInstanceValid(_muzzleMarker))
             _flash.Play(_muzzleMarker, FlashModelFactory, modelOverride ?? MuzzleModelPath, firstPerson: true, FlashFramesFactory);
         _recoil = Mathf.Min(_recoil + RecoilKick, RecoilKick * 2f);
     }
+
+    /// <summary>Asked first for every shot: true when the player is seen from outside, where the flash belongs to the
+    /// gun in the hand and not to this one, which hangs unseen in front of the camera. Gets the effect name, the
+    /// flash model and the gun's muzzle offset (forward, left, up).</summary>
+    internal Func<string, string, NVec3, bool>? FireOutside { get; set; }
 
     private void EmitMuzzleParticles(string effect)
     {
@@ -1578,6 +1585,8 @@ public partial class ViewModel : Node3D
     /// adjustment — right (3) = authored, left (4) mirrors Y, center (1/2) zeroes Y and drops 2u. This is the
     /// visual shot origin the first-person muzzle flash spawns from (unaffected by shootfromeye).
     /// </summary>
+    private NVec3 AlignedOffset() { Vector3 md = MovedirAligned(); return new NVec3(md.X, md.Y, md.Z); }
+
     private Vector3 MovedirAligned()
     {
         Vector3 md = MuzzleMovedir;

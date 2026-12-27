@@ -670,6 +670,9 @@ public partial class PlayerModel : Node3D
             }
     }
 
+    /// <summary>Whether <see cref="ApplyAlpha"/> already sets this mesh's transparency.</summary>
+    internal bool OwnsAlphaOf(GeometryInstance3D mesh) => _alphaMeshes.Contains(mesh);
+
     /// <summary>Rebuild the flattened mesh list when the model tree changed (swap / freed mesh / placeholder→real),
     /// keyed on a cheap child-fingerprint; otherwise reuse it. A rebuild also forces the next alpha re-apply (the
     /// new meshes start opaque and must pick up the current value).</summary>

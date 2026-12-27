@@ -393,4 +393,9 @@ public enum NetControl : byte
     /// <summary>Server → damaged victim (unreliable): attacker/inflictor world origin + dealt damage amount
     /// driving the client-side 2D directional damage indicator (UW-0056 / UW-0063).</summary>
     DamageIndicator = 43,
+
+    /// <summary>Server → a player another player just killed (reliable): the killer's net id and weapon
+    /// (<see cref="VortexArena.Net.KilledByWire"/>), for the death camera. Additive within v41: a client that does
+    /// not know the id ignores it, and without it the death camera stays where it was.</summary>
+    KilledBy = 44,
 }

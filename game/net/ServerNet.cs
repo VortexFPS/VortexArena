@@ -420,6 +420,8 @@ public sealed class ServerNet : IDisposable
         _world.Services.SoundImpl.Broadcast += OnSoundEmitted;
         _world.Services.SoundImpl.SamplePrecached += OnSoundPrecached;
         VortexArena.Common.Gameplay.Damage.DamageSystem.PlayerDamaged += OnPlayerDamaged;
+        _killedByHandler = OnPlayerKilled;
+        VortexArena.Common.Gameplay.Damage.Combat.Death.Add(_killedByHandler, VortexArena.Common.Framework.HookOrder.Last);
 
         // Install the lag-compensation hook so hitscan weapon traces rewind other players to the shooter's view
         // time (antilag.qc). Weapons call LagComp.Begin/End ambiently; this routes it to our rewind/restore.
@@ -4933,6 +4935,37 @@ public sealed class ServerNet : IDisposable
         FlushSounds();
         FlushNotifications();
         FlushDamageIndicators();
+        FlushKilledBy();
+    }
+
+    private VortexArena.Common.Framework.HookHandler<VortexArena.Common.Gameplay.Damage.DeathEvent>? _killedByHandler;
+    private readonly List<(Player Victim, Player Killer, int WeaponId)> _killedByQueue = new();
+
+    // Runs last on the death bus, once a gametype had its chance to change who gets the kill.
+    private bool OnPlayerKilled(ref VortexArena.Common.Gameplay.Damage.DeathEvent ev)
+    {
+        if (ev.Victim is Player victim && ev.Attacker is Player killer && !ReferenceEquals(victim, killer)
+            && _byPlayer.ContainsKey(victim))
+        {
+            string weapon = VortexArena.Common.Gameplay.Damage.DeathTypes.WeaponNetNameOf(ev.DeathType);
+            int weaponId = weapon.Length > 0 && Weapons.ByName(weapon) is { } w ? w.RegistryId : -1;
+            _killedByQueue.Add((victim, killer, weaponId));
+        }
+        return false;
+    }
+
+    private void FlushKilledBy()
+    {
+        foreach (var (victim, killer, weaponId) in _killedByQueue)
+        {
+            if (!_byPlayer.TryGetValue(victim, out PeerState? peer) || !peer.Accepted)
+                continue;
+            _scratchWriter.Reset();
+            _scratchWriter.WriteByte((byte)NetControl.KilledBy);
+            KilledByWire.Write(_scratchWriter, new KilledBy(NetIdFor(killer), weaponId));
+            SendPacket(peer.PeerId, _scratchWriter.WrittenSpan, reliable: true);
+        }
+        _killedByQueue.Clear();
     }
 
     private void OnPlayerDamaged(Player victim, NVec3 sourceOrigin, float damage)
@@ -5035,7 +5068,7 @@ public sealed class ServerNet : IDisposable
     }
 
     private readonly record struct EncodedEffect(Entity? Except, int CasingQueueIndex,
-        int Offset, int FirstPersonOffset, int Length);
+        int Offset, int FirstPersonOffset, int Length, Entity? ShotOwner);
 
     private void FlushEffects()
     {
@@ -5057,7 +5090,7 @@ public sealed class ServerNet : IDisposable
                 DemoSink.RecordEventPacket(_scratchWriter.WrittenSpan, reliable: false);
         }
 
-        if (_effectQueue.Exists(static request => request.Except is not null || request.CasingOwner is not null))
+        if (_effectQueue.Exists(static request => request.Except is not null || request.CasingOwner is not null || request.ShotOwner is not null))
         {
             // Encode once, then filter in queue order so casings stay in sequence with shared gib splashes.
             _effectRecordsWriter.Reset();
@@ -5071,8 +5104,10 @@ public sealed class ServerNet : IDisposable
                 int viewOffset = _effectRecordsWriter.Length;
                 if (request.CasingOwner is not null)
                     WriteEffect(_effectRecordsWriter, request, firstPersonCasing: true);
+                else if (request.ShotOwner is not null)
+                    WriteEffect(_effectRecordsWriter, request, ownShot: true);
                 int casingQueueIndex = request.CasingOwner is not null ? i : -1;
-                _encodedEffects.Add(new EncodedEffect(request.Except, casingQueueIndex, offset, viewOffset, length));
+                _encodedEffects.Add(new EncodedEffect(request.Except, casingQueueIndex, offset, viewOffset, length, request.ShotOwner));
             }
 
             foreach (PeerState peer in _peers.Values)
@@ -5128,6 +5163,11 @@ public sealed class ServerNet : IDisposable
                 if (casingDeliveries[deliveryIndex++].FirstPerson)
                     offset = effect.FirstPersonOffset;
             }
+            else if (effect.ShotOwner is { } shooter && (ReferenceEquals(recipient, shooter)
+                || recipient.IsObserver && ReferenceEquals(recipient.Spectatee, shooter)))
+            {
+                offset = effect.FirstPersonOffset;
+            }
 
             _eventWriter.WriteBytes(_effectRecordsWriter.WrittenSpan.Slice(offset, effect.Length));
             count++;
@@ -5154,7 +5194,7 @@ public sealed class ServerNet : IDisposable
     /// <see cref="EffectNetProtocol.Encode"/> (the faithful QC Net_Write_Effect layout). Returns false for a
     /// non-networkable request (no registered effect / count-0 point effect) so the count stays accurate.
     /// </summary>
-    private bool WriteEffect(BitWriter w, in EffectRequest r, bool firstPersonCasing = false)
+    private bool WriteEffect(BitWriter w, in EffectRequest r, bool firstPersonCasing = false, bool ownShot = false)
     {
         // Engine-fallback by-name path (QC Send_Effect_ → __pointparticles(_particleeffectnum(name))): no registered
         // Effect carries the name, so write the ByNameSentinelId + the effectinfo NAME and let the client resolve it
@@ -5173,6 +5213,8 @@ public sealed class ServerNet : IDisposable
             body[12] |= MuzzleFlashSource.Flag; // extraflags immediately after the origin
         if (r.ArcPath is not null)
             body[12] |= ArcPathWire.Flag;
+        if (ownShot)
+            body[12] |= EffectNetProtocol.NetOwnShot;
         w.WriteUShort(r.Effect?.RegistryId ?? EffectNetProtocol.ByNameSentinelId);
         int sizePos = w.Length;
         w.WriteUShort(length + (shooter > 0 ? MuzzleFlashSource.Size : 0)
@@ -5402,6 +5444,8 @@ public sealed class ServerNet : IDisposable
         _world.Services.SoundImpl.SamplePrecached -= OnSoundPrecached;
         VortexArena.Common.Gameplay.Damage.DamageSystem.PlayerDamaged -= OnPlayerDamaged;
         _damageIndicatorQueue.Clear();
+        if (_killedByHandler is not null) VortexArena.Common.Gameplay.Damage.Combat.Death.Remove(_killedByHandler);
+        _killedByQueue.Clear();
         if (LagComp.Provider is LagCompProvider) LagComp.Provider = null;
         // drop the per-player physics resolver only if it is still OURS (a re-host may have installed a new one).
         if (ReferenceEquals(MovementParameters.PresetProvider, _presetProvider))

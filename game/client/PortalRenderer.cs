@@ -357,7 +357,8 @@ public partial class PortalRenderer : Node3D
             return;
         _built = true;
 
-        if (DisplayServer.GetName() == "headless" || Api.Services is null || !PortalRenderEnabled())
+        // A caller that hands over its zones (legacy mode) needs no native game services.
+        if (DisplayServer.GetName() == "headless" || (Api.Services is null && mapZones is null) || !PortalRenderEnabled())
             return; // disabled → portal surfaces keep their placeholder material
 
         _gunsEnabled = true;

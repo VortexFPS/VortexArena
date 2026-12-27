@@ -247,6 +247,7 @@ public sealed partial class SettingsPage
             zooming.If("chase_active"),
             S.Choice("Switching", "chase_transition_speed", "How the view changes between first and third person.", ("Instant", "0"), ("Slow", "5"), ("Normal", "10"), ("Fast", "18")),
             S.Toggle("From behind when dead", "cl_eventchase_death", "The camera steps back when you die.", "2", "0"),
+            S.Toggle("Show who killed you", "cl_killcam", "The view turns to the player who killed you, with their name and an outline you can see through walls."),
 
             S.Group("Zoom"),
             S.Slide("Strength", "cl_zoomfactor", 2f, 30f, 1f, "How much closer the zoom key brings things.", Times),

@@ -293,8 +293,10 @@ public sealed partial class GodotLegacyPresentation : ILegacyPresentation, ILega
             // The client draws the world it loaded locally (VF_DRAWWORLD): model 0 only. Every "*N" submodel (a
             // door, a platform, a gametype-only wall) is an entity's model and is built when one is submitted
             // (BuildSubmodel), so it moves with its entity and is not there when nothing submits it.
-            HashSet<int> submodels = new();
-            for (int i = 1; i < bsp.Models.Length; i++) submodels.Add(i);
+            // The windows of warpzones are the exception: they stand still, and the renderer that shows the view
+            // behind them looks for them in the level (GodotLegacyPresentation.Warpzones.cs).
+            LegacyWarpzones warpzones = LegacyWarpzones.From(bsp);
+            HashSet<int> submodels = warpzones.EntityModels(bsp.Models.Length);
             _levelBsp = bsp;
             _levelMaps.Add(bsp);
             _levelName = levelName;
@@ -309,6 +311,7 @@ public sealed partial class GodotLegacyPresentation : ILegacyPresentation, ILega
                 AssetSystem.WorldScope = false;
             }
             _sceneRoot.AddChild(_mapRoot);
+            AttachWarpzones(bsp, warpzones);
             // Particles collide with the same world the game does.
             if (Map.Collision is { } collision) _effects.SetCollisionWorld(collision);
             _effects.SetDecalGeometry(bsp);
@@ -485,6 +488,7 @@ public sealed partial class GodotLegacyPresentation : ILegacyPresentation, ILega
     // which got pages of its own) is taken out, or each level ever played stays in memory.
     private void ReleaseLevelMaps(HashSet<Resource>? collectInto = null)
     {
+        ReleaseWarpzones();
         ReleasePrebuiltSubmodels();
         int pages = 0;
         foreach (BspData map in _levelMaps)

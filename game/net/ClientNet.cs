@@ -328,14 +328,17 @@ public sealed class ClientNet : IDisposable
         public readonly NVec3 ColorMin;
         public readonly NVec3 ColorMax;
         public readonly bool FirstPersonCasing;
+        public readonly bool OwnShot;         // a beam or tracer from the gun of the player this client plays or follows
         public readonly ArcPath? ArcPath;
         public readonly MuzzleFlashSource Flash;
         public EffectEvent(Effect? effect, NVec3 origin, NVec3 velocity, int count, NVec3 colorMin, NVec3 colorMax)
             : this(effect, effect?.Name ?? "", origin, velocity, count, colorMin, colorMax) { }
 
         public EffectEvent(Effect? effect, string effectName, NVec3 origin, NVec3 velocity, int count,
-            NVec3 colorMin, NVec3 colorMax, bool firstPersonCasing = false, MuzzleFlashSource flash = default, ArcPath? arcPath = null)
+            NVec3 colorMin, NVec3 colorMax, bool firstPersonCasing = false, MuzzleFlashSource flash = default, ArcPath? arcPath = null,
+            bool ownShot = false)
         {
+            OwnShot = ownShot;
             Effect = effect;
             EffectName = effectName;
             Origin = origin;
@@ -913,6 +916,10 @@ public sealed class ClientNet : IDisposable
                         DamageIndicatorReceived?.Invoke(src, dmg);
                 }
                 break;
+            case NetControl.KilledBy:
+                if (Accepted && KilledByWire.Read(ref r) is { } kill)
+                    KilledByReceived?.Invoke(kill);
+                break;
             case NetControl.FixAngle:
                 _fixAngle.Receive(ref r, Accepted);
                 break;
@@ -925,6 +932,9 @@ public sealed class ClientNet : IDisposable
     /// <summary>Raised when the server reports non-self damage to the local player (or followed spectatee),
     /// carrying the attacker/inflictor world origin and total health+armor damage dealt.</summary>
     public event Action<NVec3, float>? DamageIndicatorReceived;
+
+    /// <summary>Raised when another player killed the local player.</summary>
+    public event Action<KilledBy>? KilledByReceived;
 
     private readonly EntityMovementStep? _entityMovement;
     public ViewLocationState? ActiveViewLocation { get; private set; }
@@ -2165,7 +2175,7 @@ public sealed class ClientNet : IDisposable
             ? ArcPathWire.Read(ref br, origin, velocity) : null;
         bool firstPersonCasing = (flags & EffectNetProtocol.NetFirstPersonCasing) != 0;
         EffectReceived?.Invoke(new EffectEvent(effect, effect?.Name ?? "", origin, velocity, count,
-            colorMin, colorMax, firstPersonCasing, flash, path));
+            colorMin, colorMax, firstPersonCasing, flash, path, (flags & EffectNetProtocol.NetOwnShot) != 0));
     }
 
     // EFF_NET color components are quantized as rint(bound(0,16*c,255)); decode back to the [0,16) float range.

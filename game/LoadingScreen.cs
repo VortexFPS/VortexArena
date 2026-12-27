@@ -2,31 +2,30 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using Godot;
+using VortexArena.Common.Diagnostics;
+using VortexArena.Common.Loading;
+using VortexArena.Formats.Vfs;
 using VortexArena.Game.Menu;
 using VortexArena.Game.Menu.Vortex;
 
 namespace VortexArena.Game;
 
 /// <summary>
-/// What is on screen while a match loads: the menu scene behind a centered band with the map preview
-/// that says where you are going (map, mode, server), how far along it is, what wins the mode, and a tip.
+/// What is on screen while a match loads: a picture of the map over the whole window, and on it where you are going (map,
+/// mode, server), which step the load is at, what a server is sending, and a tip. <c>cl_loading_style</c> picks one of two
+/// looks (<see cref="LoadingStyle"/>); how they are drawn is in LoadingScreen.Draw.cs.
 ///
-/// <para>Created by <see cref="Shell"/> before a match enters the tree, and passed to
-/// <see cref="Net.NetGame"/> (or <see cref="GameDemo"/>) which updates progress during its load
-/// sequence and dismisses it when the player spawns.</para>
+/// <para>Created by <see cref="Shell"/> before a match enters the tree, and passed to <see cref="Net.NetGame"/> or
+/// <see cref="Legacy.LegacyGame"/>, which update it during their load and dismiss it when the player spawns.</para>
 /// </summary>
 public sealed partial class LoadingScreen : Control
 {
-    private const int Blocks = 40;
-
-    private Control _band = null!;
     private string _map = "", _gametype = "", _server = "";
-    private int _shownBlocks = -1, _shownPercent = -1;
-    private string _shownStatus = "";
-    private readonly string _tip = Tips[(int)(GD.Randi() % (uint)Tips.Length)];
 
-    private float _progress;
+    // Where the load is, and where the bar is drawn: the second glides after the first.
+    private float _progress, _shown;
     private string _status = "Loading";
+    private readonly LoadingStageTracker _stages = new();
 
     // Stage animation state — see BeginStage. When _animating is true, _Process advances _progress
     // asymptotically from _stageStartProgress toward _stageTargetProgress over _stageExpectedSeconds:
@@ -42,6 +41,17 @@ public sealed partial class LoadingScreen : Control
     // Cap fraction so we never quite touch the target — gives the visual "slow down, almost there" pause
     // until the next stage explicitly takes over. Roughly 96% of the allotted range.
     private const float StageMaxFraction = 0.96f;
+
+    // The download on top of the load. The state is kept while its card closes, so the card does not empty first.
+    private LoadingDownloadState? _download;
+    private bool _downloadOpen, _downloadChanged;
+    private float _drawer;
+    private double _downloadDrawnAt;
+    private const double DrawerSeconds = 0.28, DownloadRedrawSeconds = 0.05;
+
+    private readonly int _firstTip = (int)(GD.Randi() % (uint)Tips.Length);
+    private readonly ulong _createdMsec = Time.GetTicksMsec();
+    private double Age => (Time.GetTicksMsec() - _createdMsec) / 1000.0;
 
     /// <summary>What wins each mode, in a sentence.</summary>
     private static readonly Dictionary<string, string> Goals = new(StringComparer.Ordinal)
@@ -143,16 +153,19 @@ public sealed partial class LoadingScreen : Control
         }
     }
 
-    private Control? CancelRow()
+    /// <summary>The round trip to the server as the server list measured it, or -1.</summary>
+    public int Ping { get; set; } = -1;
+
+    /// <summary>One more fact about the server, already translated: "11 of 16 players".</summary>
+    public string ServerNote { get; set; } = "";
+
+    /// <summary>The server has answered. Until then the screen does not claim to be connected.</summary>
+    public bool Connected
     {
-        if (CancelRequested is null) return null;
-        // Neither takes the focus: a stray Enter or Space while waiting must not throw the match away.
-        var button = new VxButton(CancelLabel, VxButton.Kind.Plain, 1, Cancel, w: 240f) { FocusMode = FocusModeEnum.None };
-        string esc = Localization.Tr("Esc");
-        var key = new VxItem(Vx.Width(esc, Vx.Face.Semi, 19f) / Vx.S + 14f, 54f, x => VxPaint.KeyCap(x, 0f, x.Size.Y * 0.5f, esc))
-            { FocusMode = FocusModeEnum.None, MouseFilter = MouseFilterEnum.Ignore };
-        return Vx.Pad(Vx.Row(16f, Vx.Spring(), key, button), 0f, 22f, 0f, 0f);
+        get => _connected;
+        set { if (_connected == value) return; _connected = value; _board?.QueueRedraw(); }
     }
+    private bool _connected;
 
     public override void _Ready()
     {
@@ -161,6 +174,13 @@ public sealed partial class LoadingScreen : Control
         MouseFilter = MouseFilterEnum.Stop;
         Resized += Build;
         Build();
+    }
+
+    public override void _ExitTree()
+    {
+        _backdrop?.Dispose();
+        _backdrop = null;
+        _pictureOf = null;
     }
 
     /// <summary>Where the player is going. Any part may be empty and told later, once the server says so.</summary>
@@ -172,112 +192,42 @@ public sealed partial class LoadingScreen : Control
     }
 
     /// <summary>The server has said which map and mode it is; its name stays as the menu knew it, unless it had none.</summary>
-    public void Found(string map, string gametype, string server) => Describe(map, gametype, _server.Length > 0 && !_server.Contains(':') ? _server : server);
+    public void Found(string map, string gametype, string server) => Describe(
+        map.Length > 0 ? map : _map, gametype.Length > 0 ? gametype : _gametype, _server.Length > 0 && !_server.Contains(':') ? _server : server);
 
-    private void Build()
+    /// <summary>
+    /// Files the game itself does not have, where the picture of the map may be: what a Xonotic session has mounted. Call
+    /// it again after a package arrives, since the map's picture usually comes in the package with the map.
+    /// </summary>
+    public void LookForPictureIn(VirtualFileSystem files)
     {
-        foreach (Node n in GetChildren()) { RemoveChild(n); n.QueueFree(); }
-        Vector2 window = GetViewportRect().Size;
-        Vx.Fit(window);
-        Theme = Vx.Theme;
-
-        AddChild(new ColorRect { Color = Vx.Ink, MouseFilter = MouseFilterEnum.Ignore }.At(0f, 0f, 0f, 0f));
-        Texture2D? map = Vx.MapPicture(_map);
-        AddChild(new TextureRect
-        {
-            Texture = MenuSkin.Image("menu/stage/pickup"), StretchMode = TextureRect.StretchModeEnum.KeepAspectCovered,
-            ExpandMode = TextureRect.ExpandModeEnum.IgnoreSize, MouseFilter = MouseFilterEnum.Ignore, Modulate = new Color(0.67f, 0.67f, 0.72f),
-        }.At(0f, 0f, 0f, 0f));
-
-        float wide = window.X / Vx.S, inner = Mathf.Min(1600f, wide - 128f), side = (wide - inner) * 0.5f;
-        var logo = Vx.Row(12f, Mark("emblem", 40f), Mark("wordmark", 34f));
-        var top = new ColorRect { Color = Vx.A(Vx.Ink, 0.96f) }.At(0f, 0f, 0f, null, h: VortexMenu.TopBar);
-        top.AddChild(logo.At(48f, 0f, null, 0f));
-        AddChild(top);
-
-        string title = VxServers.MapTitle(_map), mode = VxServers.ModeName(_gametype), below = string.Join(", ", new[] { title.Length > 0 ? mode : "", _server }.Where(x => x.Length > 0));
-        if (title.Length == 0) title = mode.Length > 0 ? mode : Localization.Tr("Loading");
-        Texture2D? icon = _gametype.Length > 0 ? Vx.ModeIcon(_gametype) : null;
-
-        const float head = 206f;
-        _band = new Control { CustomMinimumSize = new Vector2(0f, Vx.F(head)), MouseFilter = MouseFilterEnum.Ignore };
-        _band.Draw += () =>
-        {
-            float x = 0f, end = _band.Size.X, cy = Vx.F(90);
-            if (icon is not null)
-            {
-                float size = Vx.F(78);
-                _band.DrawTextureRect(icon, new Rect2(0f, Mathf.Round(cy - size * 0.5f), size, size), false, Vx.Frost);
-                x = size + Vx.F(26);
-            }
-            float right = Vx.F(480);
-            Vx.Text(_band, x, below.Length > 0 ? cy - Vx.F(19) : cy, title, Vx.Face.Display, 50f, Vx.Frost, end - x - right);
-            Vx.Text(_band, x, cy + Vx.F(32), below, Vx.Face.Semi, 23f, Vx.ChipText, end - x - right);
-            Vx.Text(_band, end - right, cy - Vx.F(19), $"{_shownPercent}%", Vx.Face.Display, 60f, Vx.Frost, right, 1);
-            Vx.Text(_band, end - right, cy + Vx.F(36), _shownStatus, Vx.Face.Semi, 23f, Vx.ChipText, right, 1);
-            float gap = Vx.L(4), w = (end + gap) / Blocks, y = Vx.F(162), h = Vx.F(12);
-            for (int i = 0; i < Blocks; i++)
-            {
-                float a = Mathf.Round(i * w), b = Mathf.Round((i + 1) * w - gap);
-                _band.DrawRect(new Rect2(a, y, b - a, h), i < _shownBlocks ? Vx.Cyan : Vx.Light(0.16f));
-            }
-        };
-
-        string goal = Goals.GetValueOrDefault(_gametype == "freezetag" ? "ft" : _gametype, "");
-        Control words = Vx.Row(64f, goal.Length > 0 ? Words("How to win", Localization.Tr(goal)) : null, Words("Tip", FillTip(_tip)), goal.Length > 0 ? null : Vx.Spring());
-        Control? cancel = CancelRow();
-        VBoxContainer col = Vx.Col(0f, _band, words, cancel);
-        MarginContainer pad = Vx.Pad(col, side, 0f, side, cancel is null ? 52f : 34f);
-
-        var back = new PanelContainer { MouseFilter = MouseFilterEnum.Ignore };
-        back.AddThemeStyleboxOverride("panel", new StyleBoxEmpty());
-        back.Draw += () =>
-        {
-            var area = new Rect2(Vector2.Zero, back.Size);
-            back.DrawRect(area, Vx.A(Vx.Ink, 0.97f));
-            if (map is not null)
-            {
-                var preview = new Rect2(area.Size.X * 0.49f, 0f, area.Size.X * 0.51f, area.Size.Y);
-                VxPaint.Cover(back, map, preview);
-                Vx.GradientFill(back, preview, Vx.Ink, Vx.A(Vx.Ink, 0.45f));
-                Vx.GradientFill(back, preview, Vx.A(Vx.Ink, 0.02f), Vx.A(Vx.Ink, 0.94f), vertical: true);
-            }
-            back.DrawRect(new Rect2(0f, 0f, area.Size.X, Vx.L(4)), Vx.Blue);
-            back.DrawRect(new Rect2(0f, area.Size.Y - 1f, area.Size.X, 1f), Vx.Line);
-        };
-        back.AddChild(pad);
-        AddChild(Vx.Col(0f, Vx.Spring(), back, Vx.Spring()).At(0f, 0f, 0f, 0f));
-        _shownBlocks = _shownPercent = -1;
-        ApplyProgress();
+        _alsoIn = files;
+        if (_backdrop is not null) return;
+        _pictureOf = null;
+        if (IsInsideTree()) Build();
     }
 
-    private static Control Mark(string name, float h) => new TextureRect
-    {
-        Texture = Vx.Svg(name, h), StretchMode = TextureRect.StretchModeEnum.KeepCentered, MouseFilter = MouseFilterEnum.Ignore, SizeFlagsVertical = SizeFlags.ShrinkCenter,
-    };
+    // ------------------------------------------------------------------------------------------------- progress
 
-    private static Control Words(string label, string text)
+    /// <summary>Which steps this load has, before it starts. A load that is not told shows all but the download.</summary>
+    public void PlanStages(params LoadingStage[] stages)
     {
-        Label body = Vx.Data(text, Vx.Face.Body, 21f, Vx.ChipText, wrap: true);
-        body.VerticalAlignment = VerticalAlignment.Top;
-        body.CustomMinimumSize = new Vector2(0f, Vx.F(62));       // two lines, so nothing moves when a text is short
-        VBoxContainer c = Vx.Col(6f, Vx.T(label, Vx.Face.Display, 22f, Vx.Cyan), body);
-        c.SizeFlagsHorizontal = SizeFlags.ExpandFill;
-        return c;
+        _stages.Restart(stages);
+        _board?.QueueRedraw();
     }
 
     /// <summary>Update the progress bar and status text. <paramref name="fraction"/> is 0..1.
-    /// Cancels any active stage animation — the bar snaps to <paramref name="fraction"/>. Use this for the
+    /// Cancels any active stage animation — the bar goes to <paramref name="fraction"/>. Use this for the
     /// final dismiss or any time the caller wants exact control. Prefer <see cref="BeginStage"/> for the
     /// load sequence so the bar advances smoothly even when the main thread is briefly busy between steps.</summary>
-    public void UpdateProgress(float fraction, string status)
+    public void UpdateProgress(float fraction, string status, LoadingStage? stage = null)
     {
         _progress = Mathf.Clamp(fraction, 0f, 1f);
         _status = status ?? "";
         _animating = false;
-        SetProcess(false);
-        if (IsInsideTree())
-            ApplyProgress();
+        if (stage is { } s) _stages.Enter(s);
+        if (!IsInsideTree()) _shown = _progress;
+        _board?.QueueRedraw();
     }
 
     /// <summary>
@@ -288,51 +238,90 @@ public sealed partial class LoadingScreen : Control
     /// position to wherever the bar is now and aims at the new target — so a stage that finishes early just
     /// hands a partial range to the next one cleanly, with no visual snap-back.
     /// </summary>
+    /// <param name="stage">The step this work belongs to. Several pieces of work can share one.</param>
     /// <param name="status">User-facing status line ("Loading the map", "Loading weapons").</param>
     /// <param name="targetProgress">0..1 — where this stage WANTS to end up (the next stage will start here).</param>
     /// <param name="expectedSeconds">Best-guess duration. Tunes the curve so the bar paces itself; if the stage
     /// runs long, the bar slows but keeps creeping forward (never stalls — that's the asymptote).</param>
-    public void BeginStage(string status, float targetProgress, float expectedSeconds = 2.0f)
+    public void BeginStage(LoadingStage stage, string status, float targetProgress, float expectedSeconds = 2.0f)
     {
+        _stages.Enter(stage);
         _stageStartProgress = _progress;
         _stageTargetProgress = Mathf.Clamp(targetProgress, 0f, 1f);
         _stageExpectedSeconds = Mathf.Max(0.1f, expectedSeconds);
         _stageStartMsec = Time.GetTicksMsec();
         _status = status ?? "";
         _animating = _stageTargetProgress > _stageStartProgress;
-        SetProcess(_animating);
-        if (IsInsideTree())
-            ApplyProgress();
+        _board?.QueueRedraw();
+    }
+
+    /// <summary>
+    /// A file is on its way from the server. Call it as often as you like, every frame if that is simplest; the first call
+    /// opens the download display and adds its step, and <see cref="ClearDownloadProgress"/> closes it. The bar of the
+    /// whole load is not touched. Texts in <paramref name="state"/> must already be safe to show.
+    /// </summary>
+    public void SetDownloadProgress(LoadingDownloadState state)
+    {
+        bool opened = _stages.BeginDownload() || !_downloadOpen;
+        _downloadOpen = true;
+        if (opened) _board?.QueueRedraw();
+        else if (state == _download) return;
+        _download = state;
+        _downloadChanged = true;
+    }
+
+    /// <summary>Nothing is being downloaded any more. Does nothing when nothing was.</summary>
+    public void ClearDownloadProgress()
+    {
+        if (!_downloadOpen) return;
+        _downloadOpen = false;
+        _stages.EndDownload();
+        _board?.QueueRedraw();
     }
 
     public override void _Process(double delta)
     {
-        if (!_animating || !IsVisibleInTree())
+        if (_board is null || !IsVisibleInTree()) return;
+        using var _prof = Prof.Sample("loadscreen");
+
+        if (_animating)
         {
-            if (!_animating) SetProcess(false);
-            return;
+            double elapsed = (Time.GetTicksMsec() - _stageStartMsec) / 1000.0;
+            double tau = _stageExpectedSeconds / DefaultStageK;
+            float fraction = Mathf.Min((float)(1.0 - System.Math.Exp(-elapsed / tau)), StageMaxFraction);
+            _progress = Mathf.Max(_progress, _stageStartProgress + (_stageTargetProgress - _stageStartProgress) * fraction);
         }
 
-        double elapsed = (Time.GetTicksMsec() - _stageStartMsec) / 1000.0;
-        double tau = _stageExpectedSeconds / DefaultStageK;
-        float fraction = (float)(1.0 - System.Math.Exp(-elapsed / tau));
-        if (fraction > StageMaxFraction) fraction = StageMaxFraction;
-        float next = _stageStartProgress + (_stageTargetProgress - _stageStartProgress) * fraction;
-        if (next > _progress)
+        bool redraw = false;
+        if (_shown != _progress)
         {
-            _progress = next;
-            ApplyProgress();
+            float before = _shown;
+            _shown = Mathf.Lerp(_shown, _progress, 1f - Mathf.Exp(-12f * (float)delta));
+            if (Mathf.Abs(_shown - _progress) < 0.0005f) _shown = _progress;
+            // Only when the bar or the number reads differently.
+            redraw = Mathf.RoundToInt(before * Size.X) != Mathf.RoundToInt(_shown * Size.X);
         }
-    }
-
-    private void ApplyProgress()
-    {
-        if (_band is null) return;
-        // Redrawn only when something on it reads differently.
-        int blocks = Mathf.RoundToInt(_progress * Blocks), percent = Mathf.RoundToInt(_progress * 100f);
-        string status = Localization.Tr(_status);
-        if (blocks == _shownBlocks && percent == _shownPercent && status == _shownStatus) return;
-        (_shownBlocks, _shownPercent, _shownStatus) = (blocks, percent, status);
-        _band.QueueRedraw();
+        float open = _downloadOpen ? 1f : 0f;
+        if (_drawer != open)
+        {
+            _drawer = Mathf.MoveToward(_drawer, open, (float)(delta / DrawerSeconds));
+            redraw = true;
+        }
+        double age = Age;
+        if (_downloadChanged && age - _downloadDrawnAt >= DownloadRedrawSeconds)
+        {
+            _downloadChanged = false;
+            _downloadDrawnAt = age;
+            redraw = true;
+        }
+        int tip = LoadingTipClock.IndexAt(_firstTip, age, Tips.Length);
+        float tipAlpha = LoadingTipClock.AlphaAt(age);
+        if (tip != _tipShown || tipAlpha != _tipAlpha)
+        {
+            if (tip != _tipShown) _tipText = FillTip(Tips[tip]);
+            (_tipShown, _tipAlpha) = (tip, tipAlpha);
+            redraw = true;
+        }
+        if (redraw) _board.QueueRedraw();
     }
 }

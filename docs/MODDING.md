@@ -23,6 +23,8 @@ When you join a server that offers a mod:
    - `mod_deny [once|mod|server]`
 3. Manage remembered decisions with `mod_consent_list` and `mod_consent_forget` (stored in `~/XonData/mod-consent.json`). Consent is bound to the manifest SHA-256—any file or metadata change triggers a fresh prompt.
 
+While the files arrive during a join, the loading screen names the one being downloaded (`WASM MOD` for the module, `ASSET PACK` for its packages), with its size, speed, time left and place among the others.
+
 Downloaded modules are stored by content hash in `~/XonData/modcache/` and compiled native caches in `~/XonData/modcompiled/`. Both directories are safe to delete at any time.
 
 ### Testing a local `.wasm` module without a server

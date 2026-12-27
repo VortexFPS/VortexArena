@@ -856,10 +856,11 @@ public static class MenuSkin
     }
 
     private static Godot.Image? DecodeImageRaw(string baseNameNoExt)
+        => MenuState.Vfs is { } vfs ? DecodeImage(vfs, baseNameNoExt) : null;
+
+    /// <summary>Reads and decodes an image from any file system. Nothing is cached: the caller owns what comes back.</summary>
+    internal static Godot.Image? DecodeImage(VirtualFileSystem vfs, string baseNameNoExt)
     {
-        VirtualFileSystem? vfs = MenuState.Vfs;
-        if (vfs == null)
-            return null;
         try
         {
             string? vpath = vfs.ResolveImage(baseNameNoExt);

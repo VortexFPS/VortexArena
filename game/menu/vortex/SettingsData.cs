@@ -6,6 +6,7 @@ using Godot;
 using VortexArena.Common.Diagnostics;
 using VortexArena.Common.Gameplay;
 using VortexArena.Common.Input;
+using VortexArena.Common.Loading;
 using VortexArena.Common.Localization;
 using VortexArena.Common.Menu;
 using VortexArena.Engine.Console;
@@ -492,6 +493,9 @@ public sealed partial class SettingsPage
             S.Slide("Red edges when hurt", "hud_damage", 0f, 1f, 0.05f, "How strongly the edges of the screen turn red.", Share),
             DamageBlur(),
             S.Choice("Speed shown in", "hud_speed_unit", "For the speed meter.", ("Game units", "1"), ("m/s", "2"), ("km/h", "3"), ("mph", "4"), ("Knots", "5")),
+
+            S.Group("While a match loads"),
+            S.Choice(LoadingStyles.SettingLabel, LoadingStyles.Cvar, LoadingStyles.SettingHelp, LoadingStyles.Options.ToArray()),
 
             S.Group("Scoreboard"),
             S.Choice("Look", Board + "style", "The new one covers less of the match. Classic is the one from Xonotic.", ("New", "vortex"), ("Classic", "classic")),

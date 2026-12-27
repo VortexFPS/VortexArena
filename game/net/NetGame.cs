@@ -6,6 +6,7 @@ using VortexArena.Formats.Vmap;
 using VortexArena.Formats.Lighting;
 using VortexArena.Common;            // GameInit
 using VortexArena.Common.Framework;
+using VortexArena.Common.Loading;
 using VortexArena.Common.Gameplay;   // Player (LocalServerPlayer)
 using VortexArena.Common.Math;
 using VortexArena.Common.Menu;
@@ -887,9 +888,12 @@ public sealed partial class NetGame : Node3D
         }
         try
         {
+        // A match on this computer has nobody to connect to; a replay runs as one too.
+        if (_isListenServer)
+            LoadingScreen?.PlanStages(LoadingStage.Map, LoadingStage.Assets, LoadingStage.Shaders, LoadingStage.Ready);
         if (_isListenServer)
         {
-            LoadingScreen?.BeginStage("Loading the map", 0.30f, 4.0f);
+            LoadingScreen?.BeginStage(LoadingStage.Map, "Loading the map", 0.30f, 4.0f);
             await YieldForLoadingFrame();
             if (!IsMatchAlive()) return;
 
@@ -897,20 +901,20 @@ public sealed partial class NetGame : Node3D
                 StartListenServer();
             if (_compilerRejected) return;
 
-            LoadingScreen?.BeginStage("Starting the match", 0.42f, 0.5f);
+            LoadingScreen?.BeginStage(LoadingStage.Map, "Starting the match", 0.42f, 0.5f);
             await YieldIfDueAsync();
             if (!IsMatchAlive()) return;
         }
         else
         {
-            LoadingScreen?.BeginStage("Getting ready", 0.30f, 0.5f);
+            LoadingScreen?.BeginStage(LoadingStage.Connect, "Getting ready", 0.30f, 0.5f);
             await YieldForLoadingFrame();
             if (!IsMatchAlive()) return;
 
             using (LoadTimeline.Phase("client.boot"))
                 BootClientFacade();
 
-            LoadingScreen?.BeginStage("Finding the server", 0.42f, 0.5f);
+            LoadingScreen?.BeginStage(LoadingStage.Connect, "Finding the server", 0.42f, 0.5f);
             await YieldIfDueAsync();
             if (!IsMatchAlive()) return;
         }
@@ -921,7 +925,7 @@ public sealed partial class NetGame : Node3D
             using (LoadTimeline.Phase("client.start"))
                 StartClient();
 
-        LoadingScreen?.BeginStage("Building the map", 0.55f, 1.0f);
+        LoadingScreen?.BeginStage(LoadingStage.Map, "Building the map", 0.55f, 1.0f);
         await YieldIfDueAsync();
         if (!IsMatchAlive()) return;
 
@@ -971,7 +975,7 @@ public sealed partial class NetGame : Node3D
             }
         }
 
-        LoadingScreen?.BeginStage("Starting the music", 0.62f, 0.3f);
+        LoadingScreen?.BeginStage(LoadingStage.Assets, "Starting the music", 0.62f, 0.3f);
         if (!IsMatchAlive()) return;
 
         // Map music: read the cdtrack from the mapinfo file (VFS) and wire a MusicPlayer into the render tree.
@@ -981,7 +985,7 @@ public sealed partial class NetGame : Node3D
             using (LoadTimeline.Phase("music"))
                 SetupMusic();
 
-        LoadingScreen?.BeginStage("Loading weapons", 0.82f, 3.0f);
+        LoadingScreen?.BeginStage(LoadingStage.Assets, "Loading weapons", 0.82f, 3.0f);
         // Submit one loading frame right after SetupRender/SetupCameraAndHud (when all map textures, lightmaps,
         // world meshes, and portal shaders are queued, and heavy main-thread scene/HUD construction is done) so
         // Godot's separate Render Thread drains GPU uploads and compiles world/portal PSOs IN PARALLEL with
@@ -1003,7 +1007,7 @@ public sealed partial class NetGame : Node3D
         // Dedicated-slim: pure client warm — the server plays no audio and renders no players; skip it all.
         if (!_dedicatedSlim)
         {
-            LoadingScreen?.BeginStage("Loading players and sounds", 0.87f, 1.5f);
+            LoadingScreen?.BeginStage(LoadingStage.Assets, "Loading players and sounds", 0.87f, 1.5f);
             if (!IsMatchAlive()) return;
             LoadTimeline.Handle soundPhase = LoadTimeline.Open("precache.sounds+models");
             await PrecacheCombatSoundsAndModelsAsync();
@@ -1106,6 +1110,7 @@ public sealed partial class NetGame : Node3D
                 _loadPrewarmer = null;
                 if (_deferredGpuWarmNodes.Count > 0)
                 {
+                    LoadingScreen?.BeginStage(LoadingStage.Shaders, "Preparing shaders", 0.89f, 1.0f);
                     LoadTimeline.Handle psoPhase = LoadTimeline.Open("gpu.pso-warm");
                     await RunUnifiedGpuWarmAsync();
                     psoPhase.Close();
@@ -1134,7 +1139,7 @@ public sealed partial class NetGame : Node3D
         if (!_dedicatedSlim)
             GetTree().CreateTimer(IdleWarmupDelaySeconds).Timeout += () => { if (IsMatchAlive()) StartIdleWarmup(); };
 
-        LoadingScreen?.BeginStage("Connecting", 0.90f, 0.5f);
+        LoadingScreen?.BeginStage(LoadingStage.Ready, "Connecting", 0.90f, 0.5f);
 
         // Keep the cursor FREE during load: the per-frame reassert in _Process grabs it for mouse-look the frame
         // the local player spawns (gated on LoadingScreen going null), so there's nothing to capture here — and
@@ -7149,6 +7154,7 @@ public sealed partial class NetGame : Node3D
                 GD.Print($"[NetGame] handshake accepted by '{_client.ServerName}': netId {_client.LocalNetId}.");
                 // A pure --connect client now knows the server's map — load its BSP so the remote player renders
                 // and collides with the REAL world instead of the flat prediction floor (no-op on a listen server).
+                if (LoadingScreen is { } screen) screen.Connected = true;
                 LoadingScreen?.Found(_client.ServerMapName, _client.ServerGametype, _isListenServer ? "" : _client.ServerName);
                 if (!_isListenServer)
                     LoadClientMapFromServer(_client.ServerMapName, _client.ServerGametype);
@@ -7445,6 +7451,12 @@ public sealed partial class NetGame : Node3D
         // DismissLoadingScreen when the player spawns. Final dismiss uses UpdateProgress to snap to 1.
         if (LoadingScreen is not null || _fallbackOverlay is not null)
         {
+            // What the server sends before the match can start: its client mod and the packages that go with it.
+            if (VortexArena.Game.Modding.ModLayer.Instance?.DownloadState(_client.ServerName) is { } download)
+                LoadingScreen?.SetDownloadProgress(download);
+            else
+                LoadingScreen?.ClearDownloadProgress();
+
             // [T63] A replay viewer never spawns (it stays a Health-0 observer forever), so treat the first
             // snapshot as "spawned" there — otherwise the loading screen would never dismiss.
             HandshakeStage stage =
@@ -7459,13 +7471,13 @@ public sealed partial class NetGame : Node3D
                 switch (stage)
                 {
                     case HandshakeStage.Connecting:
-                        LoadingScreen?.BeginStage("Connecting to the server", 0.94f, 1.0f);
+                        LoadingScreen?.BeginStage(LoadingStage.Ready, "Connecting to the server", 0.94f, 1.0f);
                         break;
                     case HandshakeStage.WaitingForServer:
-                        LoadingScreen?.BeginStage("Waiting for the match", 0.97f, 0.5f);
+                        LoadingScreen?.BeginStage(LoadingStage.Ready, "Waiting for the match", 0.97f, 0.5f);
                         break;
                     case HandshakeStage.Joining:
-                        LoadingScreen?.BeginStage("Joining", 0.99f, 0.5f);
+                        LoadingScreen?.BeginStage(LoadingStage.Ready, "Joining", 0.99f, 0.5f);
                         break;
                     case HandshakeStage.Spawned:
                         BenchCounter.MarkPlayable();

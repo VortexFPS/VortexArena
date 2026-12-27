@@ -126,6 +126,7 @@ public static class Vx
         c.Register(SizeCvar, "75", CvarFlags.Save, "how large the Vortex menu is drawn, in percent of full size: 85 large, 75 medium, 65 small");
         c.Register(FinishCvar, ((int)Finish.Slipstream).ToString(System.Globalization.CultureInfo.InvariantCulture),
             CvarFlags.Save, "menu and scoreboard finish: 0 Slipstream, 1 Afterburn, 2 Aurora");
+        VortexArena.Common.Loading.LoadingStyles.Register(c);
         VxServers.RegisterDefaults(c);
         VxNews.RegisterDefaults(c);
         WelcomePage.RegisterDefaults(c);

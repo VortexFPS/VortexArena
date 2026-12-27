@@ -2051,6 +2051,9 @@ public partial class Shell : Node
         ServerEntry? s = Game.Menu.Vortex.VxServers.Known().FirstOrDefault(e => e.Address == address && e.Queried);
         if (s is null) ShowLoadingScreen("", "", address, cancel: "Cancel join");
         else ShowLoadingScreen(s.Map, s.Gametype, Game.Menu.Vortex.VxServers.Name(s), cancel: "Cancel join");
+        if (s is null || _loadingScreen is null) return;
+        _loadingScreen.Ping = s.Ping;
+        if (s.MaxPlayers > 0) _loadingScreen.ServerNote = string.Format(Localization.Tr("{0} of {1} players"), s.Humans, s.MaxPlayers);
     }
 
     /// <summary>Show the loading screen on a high CanvasLayer above the HUD, before a match enters the tree.</summary>

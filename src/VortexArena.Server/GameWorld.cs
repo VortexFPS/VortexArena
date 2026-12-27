@@ -308,6 +308,11 @@ public sealed class GameWorld
     /// <summary>The player-stats game report accumulator (QC common/playerstats.qc).</summary>
     public PlayerStats PlayerStats { get; } = new();
 
+    private HookHandler<DeathEvent>? _playerStatsDeathHandler;
+    private HookHandler<MutatorHooks.MakePlayerObserverArgs>? _playerStatsObserverHandler;
+    private Action<Entity, Common.Gameplay.Scoring.ScoreField, int>? _playerStatsScorePrevHook;
+    private Action<Entity, Common.Gameplay.Scoring.ScoreField, int>? _playerStatsScoreHook;
+
     /// <summary>The single-player campaign core (QC server/campaign.qc); active only when <c>g_campaign</c>.</summary>
     public Campaign Campaign { get; } = new();
 
@@ -1785,14 +1790,40 @@ public sealed class GameWorld
             Cvars.Set("modifications", pretty);
         }
 
-        // Player stats: warmup gate + the score/anticheat/winner feeds.
+        // Player stats: full V9 parity wiring (consent gates, V9 metadata headers, per-weapon accuracy,
+        // score columns, team Q feeds, per-death alivetime flush, kills/achievements, and total-* deltas).
         PlayerStats.IsWarmup = () => Warmup.WarmupStage;
+        PlayerStats.AllowUidTrackingProvider = p => (int)Commands.GetClientCvarFloat(p, "cl_allow_uidtracking", 1f);
+        PlayerStats.AllowUid2NameProvider = p => (int)Commands.GetClientCvarFloat(p, "cl_allow_uid2name", -1f);
+        PlayerStats.AllowUidRankingProvider = p => (int)Commands.GetClientCvarFloat(p, "cl_allow_uidranking", 1f);
+        PlayerStats.WatermarkProvider = () =>
+        {
+            string v = Cvars.String("g_vortexversion");
+            return !string.IsNullOrEmpty(v) ? v : VortexArena.Common.BuildInfo.Version;
+        };
+        PlayerStats.GametypeProvider = () => GameType?.NetName ?? DefaultGameType;
+        PlayerStats.MapNameProvider = () => MapName;
+        PlayerStats.MatchIdProvider = () => GameLog.MatchId;
+        PlayerStats.PurechangesCountProvider = () => Commands.Replies.CvarPurechangesCount;
+        PlayerStats.PortProvider = () => Cvars.Int("port");
+        PlayerStats.GameStartTimeProvider = () => GameStartTime;
+        PlayerStats.RoundsPlayedProvider = () => Rounds?.RoundsPlayed ?? 0;
+        PlayerStats.MaxPlayersProvider = () => Cvars.Int("g_maxplayers");
+        PlayerStats.ActivePlayerCountProvider = () => Clients.Players.Count(c => !c.IsObserver);
         PlayerStats.AnticheatReporter = (p, add) => AntiCheat.ReportToPlayerStats(p, Time, add);
         PlayerStats.RankProvider = p => RankOf(p);
         PlayerStats.ScoreboardPosProvider = p => ScoreboardPosOf(p);
         PlayerStats.WinnerPredicate = p => p.Winning;
         PlayerStats.HandicapReportProvider = p => Scores.HandicapReportAverages(p);
+        PlayerStats.AccuracyProvider = CollectPlayerAccuracyStats;
+        PlayerStats.ScoreColumnsProvider = CollectPlayerScoreColumns;
+        PlayerStats.TeamScoreColumnsProvider = CollectTeamScoreColumns;
         PlayerStats.Init();
+        Cvars.Set("serverflags", ServerFlags.Value);
+        if (Teamplay.IsTeamGame)
+            foreach (int t in Teamplay.ActiveTeams)
+                PlayerStats.AddTeam(t);
+        SubscribePlayerStatsHooks();
 
         // Campaign: file reader from the config reader; transition through the change-level pipeline.
         if (ConfigReader is not null)
@@ -2512,11 +2543,110 @@ public sealed class GameWorld
         // builds a world per EPISODE: about 1.6 MB retained each time, a managed heap climbing through
         // gen2, and an out-of-memory kill on every training run at every host count tried.
         Scores.UnsubscribeFromDeaths();
+        UnsubscribePlayerStatsHooks();
         if (GameType is Race or KeyHunt or Ctf)
             GameType.Deactivate();
 
         // Pending network updates hold entities and their mod callbacks past the final match tick.
         StatusEffectsCatalog.ResetNetworkState();
+    }
+
+    private void SubscribePlayerStatsHooks()
+    {
+        UnsubscribePlayerStatsHooks();
+
+        // HookOrder.Last so Scores.Obituary and the active gametype have already updated KillStreak & ScoreFrags.
+        _playerStatsDeathHandler = (ref DeathEvent ev) =>
+        {
+            if (ev.Victim is not Player victim)
+                return false;
+            Player? attacker = ev.Attacker as Player;
+            int streak = attacker is not null ? Scores.Row(attacker).KillStreak : 0;
+            PlayerStats.RecordDeath(attacker, victim, Time, Teamplay.IsTeamGame, streak, victim.ScoreFrags);
+            return false;
+        };
+        Combat.Death.Add(_playerStatsDeathHandler, HookOrder.Last);
+
+        _playerStatsObserverHandler = (ref MutatorHooks.MakePlayerObserverArgs args) =>
+        {
+            if (args.Player is Player observer)
+                PlayerStats.FlushAlivetime(observer, Time);
+            return false;
+        };
+        MutatorHooks.MakePlayerObserver.Add(_playerStatsObserverHandler, HookOrder.Last);
+
+        _playerStatsScorePrevHook = GameScores.AddedPlayerScoreHook;
+        _playerStatsScoreHook = (entity, field, delta) =>
+        {
+            _playerStatsScorePrevHook?.Invoke(entity, field, delta);
+            if (entity is Player p && !string.IsNullOrEmpty(field.Label))
+                PlayerStats.RecordScoreDelta(p, field.Label, delta);
+        };
+        GameScores.AddedPlayerScoreHook = _playerStatsScoreHook;
+    }
+
+    private void UnsubscribePlayerStatsHooks()
+    {
+        if (_playerStatsDeathHandler is not null)
+        {
+            Combat.Death.Remove(_playerStatsDeathHandler);
+            _playerStatsDeathHandler = null;
+        }
+        if (_playerStatsObserverHandler is not null)
+        {
+            MutatorHooks.MakePlayerObserver.Remove(_playerStatsObserverHandler);
+            _playerStatsObserverHandler = null;
+        }
+        if (_playerStatsScoreHook is not null)
+        {
+            if (ReferenceEquals(GameScores.AddedPlayerScoreHook, _playerStatsScoreHook))
+                GameScores.AddedPlayerScoreHook = _playerStatsScorePrevHook;
+            _playerStatsScoreHook = null;
+            _playerStatsScorePrevHook = null;
+        }
+    }
+
+    private IEnumerable<(string eventId, float value)> CollectPlayerAccuracyStats(Player p)
+    {
+        WeaponAccuracy acc = Scores.Row(p).Accuracy;
+        foreach (string w in acc.Weapons())
+        {
+            float real = acc.RealDamage(w);
+            if (real != 0f) yield return ($"acc-{w}-real", real);
+            float hit = acc.HitDamage(w);
+            if (hit != 0f) yield return ($"acc-{w}-hit", hit);
+            float fired = acc.FiredDamage(w);
+            if (fired != 0f) yield return ($"acc-{w}-fired", fired);
+            int cntHit = acc.CntHit(w);
+            if (cntHit != 0) yield return ($"acc-{w}-cnt-hit", cntHit);
+            int cntFired = acc.CntFired(w);
+            if (cntFired != 0) yield return ($"acc-{w}-cnt-fired", cntFired);
+            int frags = acc.Frags(w);
+            if (frags != 0) yield return ($"acc-{w}-frags", frags);
+        }
+    }
+
+    private static IEnumerable<(string label, int value)> CollectPlayerScoreColumns(Player p)
+    {
+        foreach (Common.Gameplay.Scoring.ScoreField f in GameScores.Fields)
+        {
+            if (f.ClientOnly || string.IsNullOrEmpty(f.Label)) continue;
+            int val = GameScores.Get(p, f);
+            if (val != 0)
+                yield return (f.Label, val);
+        }
+    }
+
+    private static IEnumerable<(string label, int value)> CollectTeamScoreColumns(int team)
+    {
+        for (int slot = 0; slot < GameScores.MaxTeamScore; slot++)
+        {
+            string label = GameScores.TeamLabel(slot);
+            if (string.IsNullOrEmpty(label)) continue;
+            int val = GameScores.TeamScore(team, slot);
+            if (val != 0)
+                yield return (label, val);
+        }
     }
 
     private void UnloadServerMods()

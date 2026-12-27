@@ -20,6 +20,7 @@ using VortexArena.Game.Client;
 using VortexArena.Game.Console;
 using VortexArena.Game.Loaders;
 using VortexArena.Legacy;
+using VortexArena.Legacy.Crypto;
 using VortexArena.Legacy.Csqc;
 using VortexArena.Legacy.Local;
 using VortexArena.Legacy.Presentation;
@@ -115,6 +116,7 @@ public partial class LegacyGame : Node
     private ConfigInterpreter? _interpreter;
     private LegacyCommandLog? _commandLog;
     private LegacyClientOptions? _options;
+    private LegacyIdentityStore? _identityStore;
     private VortexArena.Legacy.Downloads.LegacyUriRequests? _uriRequests;
     private LegacyClientSession? _session;
     private ILegacyTransport? _transport;
@@ -361,6 +363,18 @@ public partial class LegacyGame : Node
         if (PlayerCvars is { } playerSettings)
             _cvarSync = new LegacyCvarSync(playerSettings, _cvars, OnPlayerSettingSyncedToLegacy);
 
+        // --- d0_blind_id identity store (reuses menu's store when launched from LegacyMenu) ---
+        if (Menu?.IdentityStore is { } menuIdentity)
+        {
+            _identityStore = menuIdentity;
+        }
+        else
+        {
+            _identityStore = new LegacyIdentityStore(LegacyData.UserRoot) { Log = text => Log("crypto: " + text) };
+            _identityStore.Load();
+            _identityStore.LoadAuthorityKeysFromVfs(path => _vfs.Exists(path) ? _vfs.ReadBytes(path) : null);
+        }
+
         // --- the client ---
         LegacyQcHost services = new(_cvars, _vfs)
         {
@@ -373,15 +387,17 @@ public partial class LegacyGame : Node
         // HTTP for the client program (uri_get), for a server somebody else runs and for a local game; a
         // recording has no use for it. Every limit comes from the player's own settings, and the session owns it.
         _uriRequests = string.IsNullOrEmpty(DemoPath)
-            ? new VortexArena.Legacy.Downloads.LegacyUriRequests(LegacyData.UriLimits(PlayerCvars)) { Print = text => Log(Printable(text.TrimEnd(), 300)) }
+            ? new VortexArena.Legacy.Downloads.LegacyUriRequests(LegacyData.UriLimits(PlayerCvars)) { IdentityStore = _identityStore, Print = text => Log(Printable(text.TrimEnd(), 300)) }
             : null;
         _options = new LegacyClientOptions
         {
             AlwaysDownloadProgram = forceDownload,
-            Host = new CsqcHostOptions { KeyBinding = KeyBinding, FindKeysForCommand = FindKeysForCommand, CenterPrint = text => ConsolePrint?.Invoke(text), UriRequests = _uriRequests },
+            Host = new CsqcHostOptions { KeyBinding = KeyBinding, FindKeysForCommand = FindKeysForCommand, CenterPrint = text => ConsolePrint?.Invoke(text), UriRequests = _uriRequests, IdentityStore = _identityStore },
             ProgramCache = (name, size, crc) => LegacyData.ReadCachedProgram(dataDirectory, name, size, crc),
             ProgramDownloaded = LegacyData.WriteCachedProgram,
         };
+        _options.Client.Crypto.IdentityStore = _identityStore;
+        _options.Client.Crypto.AesLevel = _cvars.Has("crypto_aeslevel") ? Math.Clamp((int)_cvars.GetFloat("crypto_aeslevel"), 0, 3) : 1;
         DpSignonConfig signon = _options.Client.Signon;
         _assetLoader = assets;
         if (LocalGame is null && string.IsNullOrEmpty(DemoPath))
@@ -502,6 +518,7 @@ public partial class LegacyGame : Node
             }
         }
         _transport = new DpUdpTransport(new IPEndPoint(ip, port));
+        _options.Client.Crypto.PeerAddress = ip.AddressFamily == AddressFamily.InterNetworkV6 ? $"[{ip}]:{port}" : $"{ip}:{port}";
         if (_uriRequests is { } uri)
         {
             // As for package downloads: "http:///x" means the game server, and a request may go to this

@@ -90,6 +90,9 @@ public sealed class CsqcHostOptions
     /// </summary>
     public VortexArena.Legacy.Downloads.LegacyUriRequests? UriRequests { get; init; }
 
+    /// <summary>Local d0_blind_id identity store and peer host-key cache for crypto_get* builtins.</summary>
+    public VortexArena.Legacy.Crypto.LegacyIdentityStore? IdentityStore { get; init; }
+
     /// <summary>Seed for the program's random() and randomvec(). Null (the default): unseeded, as in play.
     /// A measuring or comparing run sets it so that two runs of one build do the same thing.</summary>
     public int? RandomSeed { get; init; }
@@ -685,11 +688,12 @@ public sealed partial class CsqcHost : IDisposable
     internal bool HasKeyBindings => _options.KeyBinding is not null;
     internal CsqcFindKeys? FindKeysForCommand => _options.FindKeysForCommand;
     internal int UriGetCallbackFunction => _fnUriGetCallback;
+    internal VortexArena.Legacy.Crypto.LegacyIdentityStore? IdentityStore => _options.IdentityStore;
 
     // Curl_Begin_ToMemory_POST: true if the request was taken and URI_Get_Callback will hear of it.
-    internal bool UriBegin(string url, float id, string? postContentType, byte[]? postBody)
+    internal bool UriBegin(string url, float id, string? postContentType, byte[]? postBody, int keyId = -1)
     {
-        if (_options.UriRequests is { } requests) return requests.Begin(url, id, postContentType, postBody);
+        if (_options.UriRequests is { } requests) return requests.Begin(url, id, postContentType, postBody, keyId);
         return postContentType is null && (_options.UriGet?.Invoke(url, QcVm.FloatToInt(id)) ?? false);
     }
 

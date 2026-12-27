@@ -4,6 +4,7 @@
 // svc_updatefrags / svc_updatecolors / svc_updatestat cases), cl_main.c CL_LerpPlayer and cl_input.c
 // CL_RotateMoves.
 using System.Numerics;
+using VortexArena.Legacy.Crypto;
 using VortexArena.Legacy.Protocol;
 using VortexArena.QuakeC;
 
@@ -213,6 +214,12 @@ public sealed class CsqcClientState
 
     /// <summary>cl.entities, as far as getentity (#504) needs it. Null until something supplies one.</summary>
     public DpEntityTable? NetworkEntities { get; set; }
+
+    /// <summary>Peer address of the active legacy connection (e.g. "192.0.2.1:26000"), for crypto_get* lookups.</summary>
+    public string PeerAddress { get; set; } = "";
+
+    /// <summary>Live negotiated crypto state for the active connection, or null when unauthenticated/disconnected.</summary>
+    public PeerCryptoInfo? ActivePeerCrypto { get; set; }
 
     public CsqcClientState()
     {

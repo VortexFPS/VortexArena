@@ -6,6 +6,7 @@ using System.Numerics;
 using System.Security.Cryptography;
 using System.Text;
 using VortexArena.Common.Config;
+using VortexArena.Common.Framework;
 using VortexArena.Common.Gameplay;
 using VortexArena.Engine.Collision;
 using VortexArena.Engine.Simulation;
@@ -612,20 +613,6 @@ public sealed class MapCourseSource
             return null;
         }
 
-        ulong hash = NavFieldIo.GeometryHash(built.World);
-        if (Excluded.Contains(name, StringComparer.OrdinalIgnoreCase))
-        {
-            int bspWorldBrushes = bsp.Models.Length > 0 ? bsp.Models[0].BrushCount : bsp.Brushes.Length;
-            Log?.Invoke($"[maps] {name} collision expansion: {bspWorldBrushes:N0} BSP world brushes -> " +
-                        $"{built.World.Brushes.Count:N0} runtime brushes " +
-                        $"({Math.Max(0, built.World.Brushes.Count - bspWorldBrushes):N0} patch/derived)");
-        }
-        NavField? field = TryReadCachedField(name, hash);
-        bool fromCache = field is not null;
-        if (field is null)
-            field = ReadOrBakeField(name, hash, built.World);
-        field.BindCollisionWorld(built.World);
-
         var entities = new List<EntityDict>();
         foreach (Dictionary<string, string> e in bsp.Entities)
         {
@@ -637,6 +624,23 @@ public sealed class MapCourseSource
                     d.Fields[kv.Key] = kv.Value;
             entities.Add(d);
         }
+
+        bool q3compat = _vfs.Exists($"maps/{name}.arena") || _vfs.Exists($"maps/{name}.defi");
+        List<Entity> bakeEntities = BuildNavBakeEntities(entities, built.Submodels, q3compat);
+
+        ulong hash = NavFieldIo.GeometryHash(built.World);
+        if (Excluded.Contains(name, StringComparer.OrdinalIgnoreCase))
+        {
+            int bspWorldBrushes = bsp.Models.Length > 0 ? bsp.Models[0].BrushCount : bsp.Brushes.Length;
+            Log?.Invoke($"[maps] {name} collision expansion: {bspWorldBrushes:N0} BSP world brushes -> " +
+                        $"{built.World.Brushes.Count:N0} runtime brushes " +
+                        $"({Math.Max(0, built.World.Brushes.Count - bspWorldBrushes):N0} patch/derived)");
+        }
+        NavField? field = TryReadCachedField(name, hash);
+        bool fromCache = field is not null;
+        if (field is null)
+            field = ReadOrBakeField(name, hash, built.World, bakeEntities);
+        field.BindCollisionWorld(built.World);
 
         var surfaces = BspSurfaceBuilder.BuildAll(bsp, maxDop: BakeThreads);
 
@@ -1190,7 +1194,155 @@ public sealed class MapCourseSource
         catch (UnauthorizedAccessException) { return null; }
     }
 
-    private NavField ReadOrBakeField(string name, ulong hash, CollisionWorld world)
+    /// <summary>
+    /// Construct lightweight <see cref="Entity"/> records for <c>trigger_hurt</c> and mover brush entities
+    /// directly from parsed BSP <see cref="EntityDict"/>s and <see cref="BspCollisionBuilder.Submodel"/> bounds
+    /// so training/benchmark NavFields match live <see cref="NeuralBotService"/> bit-for-bit on
+    /// <see cref="NavContent.Lethal"/>, <see cref="NavContent.Harmful"/>, and <see cref="NavContent.Mover"/>.
+    /// </summary>
+    public static List<Entity> BuildNavBakeEntities(
+        IReadOnlyList<EntityDict> entities,
+        IReadOnlyList<BspCollisionBuilder.Submodel> submodels,
+        bool q3compat)
+    {
+        var result = new List<Entity>();
+        if (entities.Count == 0)
+            return result;
+
+        Dictionary<string, BspCollisionBuilder.Submodel>? submodelMap = null;
+        if (submodels.Count > 0)
+        {
+            submodelMap = new Dictionary<string, BspCollisionBuilder.Submodel>(submodels.Count, StringComparer.Ordinal);
+            for (int i = 0; i < submodels.Count; i++)
+                submodelMap[submodels[i].Name] = submodels[i];
+        }
+
+        Dictionary<string, Vector3>? pathCorners = null;
+        for (int i = 0; i < entities.Count; i++)
+        {
+            EntityDict d = entities[i];
+            if (d.ClassName.Equals("path_corner", StringComparison.Ordinal)
+                && d.Fields.TryGetValue("targetname", out string? tn)
+                && !string.IsNullOrEmpty(tn))
+            {
+                pathCorners ??= new Dictionary<string, Vector3>(StringComparer.Ordinal);
+                pathCorners.TryAdd(tn, d.Origin);
+            }
+        }
+
+        for (int i = 0; i < entities.Count; i++)
+        {
+            EntityDict dict = entities[i];
+            string cn = dict.ClassName;
+            bool isHurt = cn.StartsWith("trigger_hurt", StringComparison.Ordinal);
+            bool isPlat = !isHurt && cn.StartsWith("func_plat", StringComparison.Ordinal);
+            bool isDoor = !isHurt && !isPlat && cn.StartsWith("func_door", StringComparison.Ordinal);
+            bool isTrain = !isHurt && !isPlat && !isDoor && cn.StartsWith("func_train", StringComparison.Ordinal);
+            bool isBobbing = !isHurt && !isPlat && !isDoor && !isTrain && cn.StartsWith("func_bobbing", StringComparison.Ordinal);
+            if (!(isHurt || isPlat || isDoor || isTrain || isBobbing))
+                continue;
+
+            Vector3 mins = Vector3.Zero, maxs = Vector3.Zero;
+            if (submodelMap is not null
+                && dict.Fields.TryGetValue("model", out string? model)
+                && !string.IsNullOrEmpty(model)
+                && submodelMap.TryGetValue(model, out BspCollisionBuilder.Submodel sm))
+            {
+                mins = sm.Mins;
+                maxs = sm.Maxs;
+            }
+            else if (dict.Fields.TryGetValue("mins", out string? minsStr)
+                     && dict.Fields.TryGetValue("maxs", out string? maxsStr)
+                     && TryVec(minsStr, out Vector3 parsedMins)
+                     && TryVec(maxsStr, out Vector3 parsedMaxs))
+            {
+                mins = parsedMins;
+                maxs = parsedMaxs;
+            }
+
+            if (mins == maxs)
+                continue;
+
+            Vector3 origin = dict.Origin;
+
+            if (isDoor && cn.Equals("func_door_rotating", StringComparison.Ordinal))
+            {
+                int sf = dict.Fields.TryGetValue("spawnflags", out string? sfs) && int.TryParse(sfs, out int sfi) ? sfi : 0;
+                Vector3 angles = dict.Angles;
+                if (angles == Vector3.Zero
+                    && dict.Fields.TryGetValue("angle", out string? angStr)
+                    && float.TryParse(angStr, NumberStyles.Float, CultureInfo.InvariantCulture, out float yaw))
+                    angles = new Vector3(0f, yaw, 0f);
+                Vector3 axis = (sf & Doors.RotatingXAxis) != 0
+                    ? new Vector3(0f, 0f, 1f)
+                    : (sf & Doors.RotatingYAxis) != 0
+                        ? new Vector3(1f, 0f, 0f)
+                        : new Vector3(0f, 1f, 0f);
+                float swing = angles.Y != 0f ? angles.Y : 90f;
+                (mins, maxs) = MapMover.RotationBounds(mins, maxs, Vector3.Zero, axis * swing);
+            }
+            else if (isPlat)
+            {
+                // Mirror Platforms.PlatSetup / PlatReset: untargeted (or q3compat) plats spawn lowered at Pos2.
+                string targetName = dict.Fields.TryGetValue("targetname", out string? tn) ? tn : "";
+                if (string.IsNullOrEmpty(targetName) || q3compat)
+                {
+                    float lip = dict.Fields.TryGetValue("lip", out string? lp)
+                        && float.TryParse(lp, NumberStyles.Float, CultureInfo.InvariantCulture, out float lpf) && lpf != 0f
+                        ? lpf
+                        : (q3compat ? 8f : 16f);
+                    float height = dict.Fields.TryGetValue("height", out string? ht)
+                        && float.TryParse(ht, NumberStyles.Float, CultureInfo.InvariantCulture, out float htf) && htf != 0f
+                        ? htf
+                        : (maxs.Z - mins.Z) - lip;
+                    origin.Z -= height;
+                }
+            }
+            else if (isTrain && pathCorners is not null
+                     && dict.Fields.TryGetValue("target", out string? target)
+                     && !string.IsNullOrEmpty(target)
+                     && pathCorners.TryGetValue(target, out Vector3 cornerOrigin))
+            {
+                // Mirror MovingBrushes.TrainSetup / PlaceTrains: snap train to first path_corner.
+                int sf = dict.Fields.TryGetValue("spawnflags", out string? sfs) && int.TryParse(sfs, out int sfi) ? sfi : 0;
+                bool trainTurn = (sf & MovingBrushes.TrainTurn) != 0;
+                if (trainTurn)
+                    (mins, maxs) = MapMover.RotationBounds(mins, maxs, Vector3.Zero, Vector3.UnitX);
+                Vector3 destVec = trainTurn ? Vector3.Zero : mins;
+                origin = cornerOrigin - destVec;
+            }
+
+            var entity = new Entity
+            {
+                ClassName = cn,
+                Origin = origin,
+                Mins = mins,
+                Maxs = maxs,
+                AbsMin = origin + mins,
+                AbsMax = origin + maxs,
+            };
+
+            if (isHurt)
+            {
+                float dmg = 0f;
+                if (dict.Fields.TryGetValue("dmg", out string? dg)
+                    && float.TryParse(dg, NumberStyles.Float, CultureInfo.InvariantCulture, out float parsedDmg))
+                {
+                    dmg = parsedDmg;
+                }
+                // Match Triggers.HurtSetup exactly: default dmg is 10000 on Xonotic maps, 5 on q3compat imports.
+                if (dmg == 0f)
+                    dmg = q3compat ? 5f : 10000f;
+                entity.Dmg = dmg;
+            }
+
+            result.Add(entity);
+        }
+
+        return result;
+    }
+
+    private NavField ReadOrBakeField(string name, ulong hash, CollisionWorld world, IReadOnlyList<Entity>? mapEntities = null)
     {
         // Host processes share this cache. The old "racy by design" path was tolerable for small fields,
         // but a migrated/stale real-map field made eight evaluators bake the same geometry concurrently.
@@ -1262,7 +1414,7 @@ public sealed class MapCourseSource
                             $"({100.0 * done / Math.Max(1, total):F1}%) in {seconds:F0}s");
             }
             NavField baked = NavFieldBaker.BakeParallel(
-                world, name, hash, progress: BakeProgress, threads: BakeThreads);
+                world, name, hash, mapEntities, progress: BakeProgress, threads: BakeThreads);
             sw.Stop();
             TryWriteCachedField(name, baked);
             Log?.Invoke($"[maps] baked {name} nav field in {sw.Elapsed.TotalSeconds:F1}s");

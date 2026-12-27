@@ -738,7 +738,12 @@ public sealed partial class TrainingEnv
 
         // O2: Reuse the booted GameWorld in-place via GameWorld.ResetMap for K consecutive episodes on the
         // same map (configurable via bot_neural_world_reuse, default 4; 1 restores full rebuild).
-        int maxReuse = Math.Max(1, (int)MathF.Round(ReadTrainingCvar("bot_neural_world_reuse", 4f)));
+        // Wave 15 F1: BenchMode ALWAYS boots a clean world per episode so elapsed world time, movers
+        // (func_bobbing/func_train/func_pendulum/func_door/func_plat), triggers, item timers, and
+        // team/player score counters start at exact episode-0 initial state across paired policy comparisons.
+        int maxReuse = _cfg.BenchMode
+            ? 1
+            : Math.Max(1, (int)MathF.Round(ReadTrainingCvar("bot_neural_world_reuse", 4f)));
         bool canReuse = _world is not null
             && _currentMap is not null
             && _worldStage == _cfg.Stage
@@ -875,8 +880,10 @@ public sealed partial class TrainingEnv
             && !IsObjectiveStage(_cfg.Stage)
             && ReadTrainingCvar("bot_neural_auto_reset", 1f) != 0f;
 
-        // Cleanly reset projectiles, movers, items, status effects, and respawn every player in-place.
+        // Cleanly reset projectiles, movers, items, status effects, scores, and respawn every player in-place.
         _world.ResetMap(fakeRoundStart: true);
+        _world.Scores.ClearAll();
+        VortexArena.Common.Gameplay.Scoring.GameScores.ClearAll(_world.Clients.Players);
         if (_world.GameType is Ctf ctf)
             ResetCtfFlagsClean(ctf);
         _features.RefreshState();
@@ -1578,7 +1585,7 @@ public sealed partial class TrainingEnv
             a.Player.Origin, a.NextDistance, 320f, NeuralObservation.RouteSpacing,
             a.RibbonPoints, a.RibbonHazards, a.RibbonExtra,
             out a.CorridorNear, out a.CorridorFar, out a.LastDistanceHere,
-            isAirborne: !a.Player.OnGround);
+            isAirborne: !a.Player.OnGround, features: _features);
         a.HasPrecomputedRibbon = true;
 
         // Inside the unobstructed local brake region, aim CorridorA/CorridorB directly at exact GoalPos
@@ -2350,9 +2357,12 @@ public sealed partial class TrainingEnv
         return r;
     }
 
-    private static float Potential(Agent a, Vector3 at)
+    private float Potential(Agent a, Vector3 at)
     {
         float d = a.Distance.DistanceAt(at);
+        if (d >= NavDistanceField.Unreachable
+            && a.Distance.TryResolvePhysicalFloorDistance(at, _features, out _, out float fbD))
+            d = fbD;
         return d >= NavDistanceField.Unreachable ? (at - a.Target).Length() * 1.5f : d;
     }
 

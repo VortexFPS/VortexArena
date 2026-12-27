@@ -25,7 +25,7 @@ public static class NavFieldIo
     private const uint Magic = 0x464E5856;
 
     /// <summary>Bump when the on-disk layout or semantics change; an older file is rejected and re-baked.</summary>
-    public const int Version = 2;
+    public const int Version = 3;
 
     /// <summary>The conventional filename for a map's field.</summary>
     public static string FileNameFor(string mapName) => $"maps/{mapName}.navfield";

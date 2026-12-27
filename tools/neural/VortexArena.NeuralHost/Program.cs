@@ -1192,8 +1192,11 @@ public static class Program
             episodes[i] = new
             {
                 episode_id = r.EpisodeId,
+                episode_index = r.EpisodeIndex,
                 agent_id = r.AgentId,
                 scenario_id = r.ScenarioId,
+                occurrence_index = r.OccurrenceIndex,
+                pair_key = r.PairKey,
                 opening_obs_sha256 = r.OpeningObsSha256,
                 map = r.Map,
                 stage = r.Stage,

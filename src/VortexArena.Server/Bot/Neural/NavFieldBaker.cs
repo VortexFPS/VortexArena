@@ -239,7 +239,9 @@ public static class NavFieldBaker
             var content = NavContent.None;
 
             // Sky underfoot is the void: falling here is a death, not a drop.
-            if ((down.DpHitContents & SuperContents.Sky) != 0)
+            // Check both SUPERCONTENTS_SKY (Q1/synthetic fixtures) and Q3SURFACEFLAG_SKY (real Q3/Xonotic IBSPs).
+            if ((down.DpHitContents & SuperContents.Sky) != 0
+                || (down.DpHitQ3SurfaceFlags & Q3SurfaceFlags.Sky) != 0)
                 content |= NavContent.Void;
 
             // Liquid a hands-breadth above the floor decides the medium. One PointContents, not a trace.
@@ -411,7 +413,8 @@ public static class NavFieldBaker
             Entity e = entities[i];
             if (e.IsFreed) continue;
             string cn = e.ClassName;
-            if (!(cn.StartsWith("func_plat", StringComparison.Ordinal)
+            if (!(cn is "plat" or "door" or "door_rotating"
+                  || cn.StartsWith("func_plat", StringComparison.Ordinal)
                   || cn.StartsWith("func_door", StringComparison.Ordinal)
                   || cn.StartsWith("func_train", StringComparison.Ordinal)
                   || cn.StartsWith("func_bobbing", StringComparison.Ordinal)))

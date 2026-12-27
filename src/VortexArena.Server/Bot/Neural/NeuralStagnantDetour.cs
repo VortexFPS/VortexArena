@@ -157,7 +157,7 @@ public sealed class NeuralStagnantDetour
 
     private static readonly float[] BacktrackDistances = { 320f, 256f, 192f, 128f, 96f };
 
-    private static readonly float[] UnreachableRescueDistances = { 48f, 64f, 96f, 128f, 160f, 224f, 288f };
+    private static readonly float[] UnreachableRescueDistances = { 32f, 48f, 64f, 96f, 128f, 160f, 224f, 288f };
 
     private Vector3 _anchor;
     private bool _anchorPrimed;
@@ -868,6 +868,11 @@ public sealed class NeuralStagnantDetour
 
         Vector3 origin = bot.Origin;
         float rawDist = route.DistanceAt(origin);
+        if (rawDist >= NavDistanceField.Unreachable
+            && route.TryResolvePhysicalFloorDistance(origin, features, out _, out float physicalFallbackDist))
+        {
+            rawDist = physicalFallbackDist;
+        }
         bool hasFiniteGeo = rawDist < NavDistanceField.Unreachable;
         float euclidDist = (origin - realGoal).Length() * 1.5f;
         float curDist = hasFiniteGeo ? rawDist : euclidDist;
@@ -1432,6 +1437,16 @@ public sealed class NeuralStagnantDetour
             }
         }
 
+        // 1b. Bounded physical-floor-supported fallback: when standing on a real non-lethal floor whose
+        //     NavField column lacks a baked span, snap to the nearest hull-safe, hurt-free finite-route span.
+        if (route.TryResolvePhysicalFloorDistance(origin, features, out Vector3 snappedPos, out _)
+            && !IsDirectedEdgeBanned(origin, snappedPos, field, blocked, nowDecision)
+            && IsHullAndFloorSafe(bot, origin, snappedPos, mins, maxs, field, features))
+        {
+            rescuePos = snappedPos;
+            return true;
+        }
+
         // 2. Search nearby concentric rings for the closest physically reachable safe span with a finite onward route.
         bool found = false;
         float bestScore = float.NegativeInfinity;
@@ -1710,6 +1725,7 @@ public sealed class NeuralStagnantDetour
 
         // Dense floor + hazard verification every <= 32 qu along the entire candidate segment (including endpoint).
         float prevFloorZ = origin.Z;
+        Vector3 lastFloorPos = candPos;
         for (int k = 1; k <= samples; k++)
         {
             float t = k / (float)samples;
@@ -1719,7 +1735,8 @@ public sealed class NeuralStagnantDetour
                 c - new Vector3(0f, 0f, 72f), MoveFilter.NoMonsters, bot);
             if (floorTr.StartSolid || floorTr.AllSolid || floorTr.Fraction >= 1f || floorTr.PlaneNormal.Z <= 0.7f)
                 return false;
-            if ((floorTr.DpHitContents & (SuperContents.Lava | SuperContents.Slime | SuperContents.Sky)) != 0)
+            if ((floorTr.DpHitContents & (SuperContents.Lava | SuperContents.Slime | SuperContents.Sky)) != 0
+                || (floorTr.DpHitQ3SurfaceFlags & Q3SurfaceFlags.Sky) != 0)
                 return false;
 
             float sampleZ = floorTr.EndPos.Z;
@@ -1733,7 +1750,8 @@ public sealed class NeuralStagnantDetour
                 ptStart - new Vector3(0f, 0f, 96f), MoveFilter.NoMonsters, bot);
             if (ptDown.StartSolid || ptDown.AllSolid || ptDown.Fraction >= 1f || ptDown.PlaneNormal.Z <= 0.7f)
                 return false;
-            if ((ptDown.DpHitContents & (SuperContents.Lava | SuperContents.Slime | SuperContents.Sky)) != 0)
+            if ((ptDown.DpHitContents & (SuperContents.Lava | SuperContents.Slime | SuperContents.Sky)) != 0
+                || (ptDown.DpHitQ3SurfaceFlags & Q3SurfaceFlags.Sky) != 0)
                 return false;
             if (MathF.Abs(ptDown.EndPos.Z + NavDistanceField.OriginAboveFloor - origin.Z) > BotNavigation.JumpStepHeight)
                 return false;
@@ -1753,28 +1771,39 @@ public sealed class NeuralStagnantDetour
                 return false;
             }
 
-            if (!field.TrySampleBelow(floorTr.EndPos, out FloorSpan under)
-                || !under.Has(NavContent.Standable)
-                || under.Has(NavContent.Harmful | NavContent.Lethal | NavContent.Void)
-                || MathF.Abs(under.FloorZ + NavDistanceField.OriginAboveFloor - sampleZ) > BotNavigation.JumpStepHeight)
+            if (field.TrySampleBelow(floorTr.EndPos, out FloorSpan under)
+                && MathF.Abs(under.FloorZ + NavDistanceField.OriginAboveFloor - sampleZ) <= BotNavigation.JumpStepHeight)
             {
+                if (!under.Has(NavContent.Standable)
+                    || under.Has(NavContent.Harmful | NavContent.Lethal | NavContent.Void))
+                {
+                    return false;
+                }
+            }
+            else if (k == samples)
+            {
+                // Destination MUST sit on a valid standable non-hazard NavField span; intermediate samples may
+                // cross a missing-span column only because full player-hull sweep, hull+point floor traces,
+                // liquid/sky checks, and hurt-box overlap checks all passed above.
                 return false;
             }
 
             prevFloorZ = sampleZ;
+            lastFloorPos = floorTr.EndPos;
         }
 
-        // Verify destination hull itself is completely free of solid overlap and hazards.
-        TraceResult destOverlap = Api.Trace.Trace(candPos, mins, maxs, candPos, MoveFilter.NoMonsters, bot);
+        // Verify destination hull on the physical settled floor (avoids false StartSolid when FloorSpan.FloorZ
+        // integer quantization rounds a fractional BSP floor like 28.19 down to 28) is free of overlap/hazards.
+        TraceResult destOverlap = Api.Trace.Trace(lastFloorPos, mins, maxs, lastFloorPos, MoveFilter.NoMonsters, bot);
         if (destOverlap.StartSolid || destOverlap.AllSolid)
             return false;
-        int destPc = Api.Trace.PointContents(candPos)
-            | Api.Trace.PointContents(new Vector3(candPos.X, candPos.Y, candPos.Z + mins.Z + 4f));
+        int destPc = Api.Trace.PointContents(lastFloorPos)
+            | Api.Trace.PointContents(new Vector3(lastFloorPos.X, lastFloorPos.Y, lastFloorPos.Z + mins.Z + 4f));
         if ((destPc & (SuperContents.Lava | SuperContents.Slime | SuperContents.Sky)) != 0)
             return false;
         if (features is not null
-            && (features.TryFind(candPos, MapFeatureKind.Hurt, out _)
-                || features.OverlapsHurtBox(candPos + mins, candPos + maxs)))
+            && (features.TryFind(lastFloorPos, MapFeatureKind.Hurt, out _)
+                || features.OverlapsHurtBox(lastFloorPos + mins, lastFloorPos + maxs)))
             return false;
         return true;
     }

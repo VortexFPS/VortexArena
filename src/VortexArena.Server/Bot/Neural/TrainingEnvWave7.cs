@@ -1146,10 +1146,17 @@ public sealed partial class TrainingEnv
             if (flag.Entity is not null)
                 flag.Entity.Origin = flag.HomeOrigin;
         }
+        _world.Scores.ClearAll();
+        VortexArena.Common.Gameplay.Scoring.GameScores.ClearAll(_world.Clients.Players);
         foreach (Player p in _world.Clients.Players)
         {
             p.GtCaptureShielded = false;
             p.GtNextTakeTime = 0f;
+            p.ScoreFrags = 0;
+            p.TriggerHurtTime = 0f;
+            p.LastTeleportTime = 0f;
+            p.LastGroundTime = 0f;
+            p.JumpPadCount = 0;
         }
     }
 

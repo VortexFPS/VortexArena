@@ -37,6 +37,8 @@ public sealed partial class TrainingEnv
     private readonly FailureReplayDeck _replayDeck = new();
     private FailureReplayMailbox? _replayMailbox;
     private readonly List<ReplayOutcomeEvent> _replayDrainBuffer = new(32);
+    // Deterministic per-shard occurrence counter keyed by canonical scenario_id (Wave 15 F1).
+    private readonly Dictionary<string, int> _scenarioOccurrenceCounts = new(StringComparer.Ordinal);
 
     // Per-episode replay metadata (cold path, updated only on Reset).
     private int _activeScenarioSeed;
@@ -71,6 +73,9 @@ public sealed partial class TrainingEnv
     private sealed partial class Agent
     {
         public string LastScenarioKey = "";
+        public int LastEpisodeIndex;
+        public int LastOccurrenceIndex;
+        public string LastPairKey = "";
         public string LastOpeningObsSha256 = "";
         public ReplayScenario? LastCapturedScenario;
         public string ReplayTicketId = "";
@@ -822,6 +827,34 @@ public sealed partial class TrainingEnv
     }
 
     /// <summary>
+    /// Format the deterministic unique paired-evaluation key from a canonical <paramref name="scenarioId"/> and
+    /// zero-based within-shard <paramref name="occurrenceIndex"/> (<c>scenarioId</c> when 0, else
+    /// <c>"{scenarioId}#occ{occurrenceIndex}"</c>).
+    /// </summary>
+    public static string FormatPairKey(string scenarioId, int occurrenceIndex)
+    {
+        if (string.IsNullOrEmpty(scenarioId))
+            return "";
+        return occurrenceIndex == 0 ? scenarioId : $"{scenarioId}#occ{occurrenceIndex}";
+    }
+
+    private void AssignEpisodeOccurrenceKey(Agent a)
+    {
+        a.LastEpisodeIndex = Math.Max(0, _episodeIndex - 1);
+        string sid = a.LastScenarioKey;
+        if (string.IsNullOrEmpty(sid))
+        {
+            a.LastOccurrenceIndex = 0;
+            a.LastPairKey = "";
+            return;
+        }
+        int occ = _scenarioOccurrenceCounts.TryGetValue(sid, out int prev) ? prev : 0;
+        _scenarioOccurrenceCounts[sid] = occ + 1;
+        a.LastOccurrenceIndex = occ;
+        a.LastPairKey = FormatPairKey(sid, occ);
+    }
+
+    /// <summary>
     /// Passive scenario identity &amp; opening observation SHA-256 capture for <c>--bench --episode-json</c>.
     /// Performs zero RNG draws and zero world mutations.
     /// </summary>
@@ -851,6 +884,7 @@ public sealed partial class TrainingEnv
                 System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(tag))).ToLowerInvariant();
             a.LastCapturedScenario = null;
         }
+        AssignEpisodeOccurrenceKey(a);
     }
 
     private RWeapon CaptureWeaponState(Player p, bool permit, int permitFlipStep)
@@ -1405,6 +1439,7 @@ public sealed partial class TrainingEnv
         a.LastCapturedScenario = recordedScenario;
         a.LastScenarioKey = key;
         a.LastOpeningObsSha256 = liveObsSha;
+        AssignEpisodeOccurrenceKey(a);
         a.ReplayTicketId = ticketId;
         a.ReplayParentKey = parentKey;
         a.ReplayPerturbation = perturbation;

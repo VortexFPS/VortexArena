@@ -648,13 +648,19 @@ public sealed class NavDistanceField
     /// <summary>
     /// Whether a route exists from <paramref name="from"/> to the goal this field was built for.
     /// </summary>
-    public bool IsReachable(Vector3 from)
+    public bool IsReachable(Vector3 from) => IsReachable(from, features: null);
+
+    /// <summary>
+    /// Whether a route exists from <paramref name="from"/> to the goal this field was built for, including
+    /// bounded physical-floor-supported fallback when the exact column lacks a baked span.
+    /// </summary>
+    public bool IsReachable(Vector3 from, MapFeatures? features)
     {
         if (!_field.TryCell(from, out int cx, out int cy)) return false;
         int rawIdx = SpanIndexUnder(cx, cy, from.X, from.Y, from.Z, enforceSameLayer: true);
         if (rawIdx >= 0 && _dist[rawIdx] < Unreachable) return true;
-        if (!PocketTolerantReach) return false;
-        return TryFindNearbyReachableSameLayerSpan(from, cx, cy, out _);
+        if (PocketTolerantReach && TryFindNearbyReachableSameLayerSpan(from, cx, cy, out _)) return true;
+        return TryFindPhysicalFloorFallbackSpan(from, cx, cy, features, out _, out _, out _);
     }
 
     /// <summary>Set false to restore the single-cell reachability test, for A/B.</summary>
@@ -843,7 +849,8 @@ public sealed class NavDistanceField
             TraceResult down = Api.Trace.Trace(downStart, Vector3.Zero, Vector3.Zero, downEnd, MoveFilter.NoMonsters, null);
             if (down.StartSolid || down.AllSolid || down.Fraction >= 1f || down.PlaneNormal.Z <= 0.7f)
                 return false;
-            if ((down.DpHitContents & (SuperContents.Lava | SuperContents.Sky)) != 0)
+            if ((down.DpHitContents & (SuperContents.Lava | SuperContents.Sky)) != 0
+                || (down.DpHitQ3SurfaceFlags & Q3SurfaceFlags.Sky) != 0)
                 return false;
             if (!originAlreadyHarmful && (down.DpHitContents & SuperContents.Slime) != 0)
                 return false;
@@ -909,6 +916,347 @@ public sealed class NavDistanceField
         return bestSpanIdx >= 0;
     }
 
+    // Maximum horizontal Chebyshev cell radius for bounded physical-floor fallback (5 cells = 160 qu).
+    private const int PhysicalFallbackMaxCellRadius = 5;
+
+    private static bool OverlapsHurtVolume(Vector3 boxMins, Vector3 boxMaxs, MapFeatures? features)
+    {
+        if (features is not null)
+            return features.OverlapsHurtBox(boxMins, boxMaxs);
+        IReadOnlyList<Entity>? all = Api.Services?.Entities.All;
+        if (all is null) return false;
+        for (int i = 0; i < all.Count; i++)
+        {
+            Entity e = all[i];
+            if (e.IsFreed || !e.ClassName.StartsWith("trigger_hurt", StringComparison.Ordinal))
+                continue;
+            Vector3 mins = e.AbsMin, maxs = e.AbsMax;
+            if (mins == maxs) { mins = e.Origin + e.Mins; maxs = e.Origin + e.Maxs; }
+            if (mins == maxs) continue;
+            if (boxMins.X - 1f <= maxs.X && boxMaxs.X + 1f >= mins.X
+                && boxMins.Y - 1f <= maxs.Y && boxMaxs.Y + 1f >= mins.Y
+                && boxMins.Z - 1f <= maxs.Z && boxMaxs.Z + 1f >= mins.Z)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool SweptHullOverlapsHurtVolume(Vector3 from, Vector3 to, Vector3 hullMins, Vector3 hullMaxs,
+        MapFeatures? features)
+    {
+        if (features is not null)
+            return features.SweptHullOverlapsHurt(from, to, hullMins, hullMaxs);
+        Vector3 boxMins = Vector3.Min(from, to) + hullMins;
+        Vector3 boxMaxs = Vector3.Max(from, to) + hullMaxs;
+        return OverlapsHurtVolume(boxMins, boxMaxs, features: null);
+    }
+
+    /// <summary>
+    /// Verify via live collision traces bound to this <see cref="NavField"/>'s exact <see cref="CollisionWorld"/>
+    /// that <paramref name="origin"/> is physically supported by a non-lethal, walkable solid floor within 32 qu
+    /// (zero heap allocations). Never bypasses lava, slime, sky/void, steep slopes, or <c>trigger_hurt</c> volumes.
+    /// </summary>
+    private bool TryVerifyPhysicalFloorSupport(Vector3 origin, MapFeatures? features,
+        out ITraceService trace, out float supportOriginZ)
+    {
+        supportOriginZ = origin.Z;
+        if (!TryGetMatchingTraceService(out trace))
+            return false;
+
+        Vector3 mins = SpawnSystem.PlayerMins;
+        Vector3 maxs = SpawnSystem.PlayerMaxs;
+        Vector3 downEnd = new(origin.X, origin.Y, origin.Z - 32f);
+        TraceResult down = trace.Trace(origin, mins, maxs, downEnd, MoveFilter.NoMonsters, null);
+        if (down.StartSolid)
+        {
+            // Tolerate a tiny (<= 2 qu) resting floor-contact embed only if lifting 2 qu clears solid and
+            // immediately lands on a walkable floor within 4 qu of origin.Z (rejects walls/ceilings).
+            Vector3 lifted = new(origin.X, origin.Y, origin.Z + 2f);
+            down = trace.Trace(lifted, mins, maxs, downEnd, MoveFilter.NoMonsters, null);
+            if (down.StartSolid || down.AllSolid || down.Fraction >= 1f
+                || MathF.Abs(down.EndPos.Z - origin.Z) > 4f)
+            {
+                return false;
+            }
+        }
+
+        if (down.StartSolid || down.AllSolid || down.Fraction >= 1f
+            || down.PlaneNormal.Z < NavField.MinWalkableSlope)
+        {
+            return false;
+        }
+        if ((down.DpHitContents & (SuperContents.Lava | SuperContents.Slime | SuperContents.Sky)) != 0
+            || (down.DpHitQ3SurfaceFlags & Q3SurfaceFlags.Sky) != 0)
+        {
+            return false;
+        }
+
+        supportOriginZ = down.EndPos.Z;
+        float floorZ = supportOriginZ + mins.Z;
+        if (origin.Z - supportOriginZ > 32f)
+            return false;
+
+        int pcFeet = trace.PointContents(new Vector3(origin.X, origin.Y, floorZ + 4f));
+        int pcBody = trace.PointContents(down.EndPos);
+        if (((pcFeet | pcBody) & (SuperContents.Lava | SuperContents.Slime | SuperContents.Sky)) != 0)
+            return false;
+
+        // Confirm solid walkable non-hazard floor directly under center (prevents overhanging a void/lava pit).
+        Vector3 ptStart = new(origin.X, origin.Y, supportOriginZ + 2f);
+        TraceResult ptDown = trace.Trace(ptStart, Vector3.Zero, Vector3.Zero,
+            new Vector3(origin.X, origin.Y, supportOriginZ - 56f), MoveFilter.NoMonsters, null);
+        if (ptDown.StartSolid || ptDown.AllSolid || ptDown.Fraction >= 1f
+            || ptDown.PlaneNormal.Z < NavField.MinWalkableSlope)
+        {
+            return false;
+        }
+        if ((ptDown.DpHitContents & (SuperContents.Lava | SuperContents.Slime | SuperContents.Sky)) != 0
+            || (ptDown.DpHitQ3SurfaceFlags & Q3SurfaceFlags.Sky) != 0)
+        {
+            return false;
+        }
+        if (MathF.Abs(ptDown.EndPos.Z + OriginAboveFloor - supportOriginZ) > BotNavigation.JumpStepHeight)
+            return false;
+        if ((trace.PointContents(ptDown.EndPos + new Vector3(0f, 0f, 4f)) & (SuperContents.Lava | SuperContents.Slime | SuperContents.Sky)) != 0)
+            return false;
+
+        if (OverlapsHurtVolume(down.EndPos + mins, down.EndPos + maxs, features))
+            return false;
+
+        // If the NavField already has a same-layer span here and stamped it Lethal/Void/Harmful, never bypass it.
+        if (_field.TrySampleBelow(down.EndPos, out FloorSpan colSpan)
+            && MathF.Abs(colSpan.FloorZ + OriginAboveFloor - supportOriginZ) <= BotNavigation.JumpStepHeight
+            && colSpan.Has(NavContent.Lethal | NavContent.Void | NavContent.Harmful))
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Full player-hull sweep (&gt;= 0.999f), dense physical floor/crack/liquid/sky probes, and hurt-volume
+    /// checks between a physically supported <paramref name="supportOrigin"/> and a candidate finite-route
+    /// <see cref="NavField"/> span <paramref name="candPos"/> (zero heap allocations).
+    /// </summary>
+    private bool HasPhysicalFloorFallbackClearance(ITraceService trace, Vector3 supportOrigin, Vector3 candPos,
+        MapFeatures? features)
+    {
+        Vector3 mins = SpawnSystem.PlayerMins;
+        Vector3 maxs = SpawnSystem.PlayerMaxs;
+
+        if (SweptHullOverlapsHurtVolume(supportOrigin, candPos, mins, maxs, features))
+            return false;
+
+        float maxZ = MathF.Max(supportOrigin.Z, candPos.Z);
+        Vector3 start = new(supportOrigin.X, supportOrigin.Y, supportOrigin.Z + 8f);
+        Vector3 end = new(candPos.X, candPos.Y, maxZ + 8f);
+
+        if (SweptHullOverlapsHurtVolume(start, end, mins, maxs, features))
+            return false;
+
+        TraceResult sweep = trace.Trace(start, mins, maxs, end, MoveFilter.NoMonsters, null);
+        if (sweep.StartSolid)
+        {
+            start = supportOrigin;
+            end = new Vector3(candPos.X, candPos.Y, maxZ);
+            sweep = trace.Trace(start, mins, maxs, end, MoveFilter.NoMonsters, null);
+        }
+        if (sweep.StartSolid || sweep.AllSolid || sweep.Fraction < 0.999f)
+            return false;
+
+        float horizLen = MathF.Sqrt(
+            (candPos.X - supportOrigin.X) * (candPos.X - supportOrigin.X)
+            + (candPos.Y - supportOrigin.Y) * (candPos.Y - supportOrigin.Y));
+        int samples = Math.Max(2, (int)MathF.Ceiling(horizLen / 32f));
+        float prevFloorZ = supportOrigin.Z;
+        Vector3 lastFloorPos = candPos;
+
+        for (int k = 1; k <= samples; k++)
+        {
+            float t = k / (float)samples;
+            Vector3 c = Vector3.Lerp(start, end, t);
+
+            TraceResult floorTr = trace.Trace(c, mins, maxs,
+                c - new Vector3(0f, 0f, 72f), MoveFilter.NoMonsters, null);
+            if (floorTr.StartSolid || floorTr.AllSolid || floorTr.Fraction >= 1f
+                || floorTr.PlaneNormal.Z < NavField.MinWalkableSlope)
+            {
+                return false;
+            }
+            if ((floorTr.DpHitContents & (SuperContents.Lava | SuperContents.Slime | SuperContents.Sky)) != 0
+                || (floorTr.DpHitQ3SurfaceFlags & Q3SurfaceFlags.Sky) != 0)
+            {
+                return false;
+            }
+
+            float sampleZ = floorTr.EndPos.Z;
+            if (MathF.Abs(sampleZ - supportOrigin.Z) > BotNavigation.JumpStepHeight
+                || MathF.Abs(sampleZ - prevFloorZ) > BotNavigation.JumpStepHeight)
+            {
+                return false;
+            }
+
+            Vector3 ptStart = new(c.X, c.Y, sampleZ);
+            TraceResult ptDown = trace.Trace(ptStart, Vector3.Zero, Vector3.Zero,
+                ptStart - new Vector3(0f, 0f, 96f), MoveFilter.NoMonsters, null);
+            if (ptDown.StartSolid || ptDown.AllSolid || ptDown.Fraction >= 1f
+                || ptDown.PlaneNormal.Z < NavField.MinWalkableSlope)
+            {
+                return false;
+            }
+            if ((ptDown.DpHitContents & (SuperContents.Lava | SuperContents.Slime | SuperContents.Sky)) != 0
+                || (ptDown.DpHitQ3SurfaceFlags & Q3SurfaceFlags.Sky) != 0)
+            {
+                return false;
+            }
+            if (MathF.Abs(ptDown.EndPos.Z + OriginAboveFloor - supportOrigin.Z) > BotNavigation.JumpStepHeight)
+                return false;
+
+            int pc = trace.PointContents(new Vector3(c.X, c.Y, sampleZ + mins.Z + 4f))
+                | trace.PointContents(floorTr.EndPos)
+                | trace.PointContents(ptDown.EndPos + new Vector3(0f, 0f, 4f));
+            if ((pc & (SuperContents.Lava | SuperContents.Slime | SuperContents.Sky)) != 0)
+                return false;
+
+            if (OverlapsHurtVolume(floorTr.EndPos + mins, floorTr.EndPos + maxs, features))
+                return false;
+
+            if (_field.TrySampleBelow(floorTr.EndPos, out FloorSpan under)
+                && MathF.Abs(under.FloorZ + OriginAboveFloor - sampleZ) <= BotNavigation.JumpStepHeight
+                && (!under.Has(NavContent.Standable)
+                    || under.Has(NavContent.Lethal | NavContent.Void | NavContent.Harmful)))
+            {
+                return false;
+            }
+
+            prevFloorZ = sampleZ;
+            lastFloorPos = floorTr.EndPos;
+        }
+
+        // Verify destination player hull on the physical settled surface (tolerates <= 0.5 qu integer
+        // FloorSpan.FloorZ rounding, e.g. 28.19 -> 28 on monstrosity_a6) is free of overlap and hazards.
+        TraceResult destOverlap = trace.Trace(lastFloorPos, mins, maxs, lastFloorPos, MoveFilter.NoMonsters, null);
+        if (destOverlap.StartSolid || destOverlap.AllSolid)
+            return false;
+        int destPc = trace.PointContents(lastFloorPos)
+            | trace.PointContents(new Vector3(lastFloorPos.X, lastFloorPos.Y, lastFloorPos.Z + mins.Z + 4f));
+        if ((destPc & (SuperContents.Lava | SuperContents.Slime | SuperContents.Sky)) != 0)
+            return false;
+        if (OverlapsHurtVolume(lastFloorPos + mins, lastFloorPos + maxs, features))
+            return false;
+
+        return true;
+    }
+
+    /// <summary>
+    /// Bounded concentric-ring fallback for a physically supported bot standing on a real non-lethal floor
+    /// whose column has no baked <see cref="NavField"/> span (e.g. a 5th stacked floor truncated by
+    /// <see cref="NavField.MaxSpansPerColumn"/>). Returns the closest nearby standable, non-lethal,
+    /// hurt-free, unobstructed player-hull-verified finite-route span (zero allocations).
+    /// </summary>
+    private bool TryFindPhysicalFloorFallbackSpan(Vector3 origin, int cx, int cy, MapFeatures? features,
+        out int bestSpanIdx, out Vector3 bestPos, out float bestRouteDist)
+    {
+        bestSpanIdx = -1;
+        bestPos = origin;
+        bestRouteDist = Unreachable;
+
+        if (!TryVerifyPhysicalFloorSupport(origin, features, out ITraceService trace, out float supportOriginZ))
+            return false;
+
+        Vector3 supportOrigin = new(origin.X, origin.Y, supportOriginZ);
+        int w = _field.Width, h = _field.Height;
+
+        for (int radius = 1; radius <= PhysicalFallbackMaxCellRadius; radius++)
+        {
+            float bestMetric = float.MaxValue;
+            float bestDist = float.MaxValue;
+            int ringBestIdx = -1;
+            Vector3 ringBestPos = origin;
+
+            for (int dy = -radius; dy <= radius; dy++)
+            {
+                int ny = cy + dy;
+                if ((uint)ny >= (uint)h) continue;
+                for (int dx = -radius; dx <= radius; dx++)
+                {
+                    if (Math.Max(Math.Abs(dx), Math.Abs(dy)) != radius) continue;
+                    int nx = cx + dx;
+                    if ((uint)nx >= (uint)w) continue;
+
+                    int c = ny * w + nx;
+                    int colStart = _index.Start[c];
+                    ReadOnlySpan<FloorSpan> col = _field.Column(nx, ny);
+                    for (int i = 0; i < col.Length; i++)
+                    {
+                        ref readonly FloorSpan sp = ref col[i];
+                        if (!sp.Has(NavContent.Standable)) continue;
+                        if (sp.Has(NavContent.Lethal | NavContent.Void | NavContent.Harmful)) continue;
+
+                        int idx = colStart + i;
+                        float d = _dist[idx];
+                        if (d >= Unreachable) continue;
+
+                        float posZ = sp.FloorZ + OriginAboveFloor;
+                        float dz = MathF.Abs(posZ - supportOriginZ);
+                        if (dz > BotNavigation.JumpStepHeight) continue;
+
+                        float ox = _index.FlatWorldX[idx] - supportOrigin.X;
+                        float oy = _index.FlatWorldY[idx] - supportOrigin.Y;
+                        float metric = ox * ox + oy * oy + dz * dz * 4f;
+                        if (metric > bestMetric + 1e-3f
+                            || (MathF.Abs(metric - bestMetric) <= 1e-3f && d >= bestDist))
+                        {
+                            continue;
+                        }
+
+                        var candPos = new Vector3(_index.FlatWorldX[idx], _index.FlatWorldY[idx], posZ);
+                        if (!HasPhysicalFloorFallbackClearance(trace, supportOrigin, candPos, features))
+                            continue;
+
+                        bestMetric = metric;
+                        bestDist = d;
+                        ringBestIdx = idx;
+                        ringBestPos = candPos;
+                    }
+                }
+            }
+
+            if (ringBestIdx >= 0)
+            {
+                bestSpanIdx = ringBestIdx;
+                bestPos = ringBestPos;
+                bestRouteDist = bestDist + (ringBestPos - supportOrigin).Length();
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Shared live + training query: when <see cref="DistanceAt"/> returns <see cref="Unreachable"/> at a
+    /// physically supported floor position, snap to the nearest hull-safe, non-lethal, hurt-free finite-route
+    /// span and return its snapped world origin and finite geodesic distance (zero allocations).
+    /// Returns false if <paramref name="origin"/> already resolves directly via <see cref="DistanceAt"/> or
+    /// fails physical floor / hull / hazard checks.
+    /// </summary>
+    public bool TryResolvePhysicalFloorDistance(Vector3 origin, MapFeatures? features,
+        out Vector3 snappedPos, out float routeDist)
+    {
+        snappedPos = origin;
+        routeDist = Unreachable;
+        if (!_field.TryCell(origin, out int cx, out int cy))
+            return false;
+        int rawIdx = SpanIndexUnder(cx, cy, origin.X, origin.Y, origin.Z, enforceSameLayer: true);
+        if (rawIdx >= 0 && _dist[rawIdx] < Unreachable)
+            return false;
+        return TryFindPhysicalFloorFallbackSpan(origin, cx, cy, features, out _, out snappedPos, out routeDist);
+    }
+
     /// <summary>
     /// Wave 10 F1a: when an airborne bot is &gt; <see cref="BotNavigation.JumpStepHeight"/> above the floor
     /// (jump arc or jump-pad flight) and same-layer start + 3x3 pocket recovery both fail, trace straight down
@@ -917,7 +1265,7 @@ public sealed class NavDistanceField
     /// Rejects intervening solid upper decks (trace stops at upper deck), steep slopes (&lt; 0.7 normal Z),
     /// void/sky drops, and lava/slime/harmful surfaces. Used ONLY for airborne corridor/ribbon guidance.
     /// </summary>
-    private bool TryResolveAirborneLandingSpan(Vector3 origin, int cx, int cy,
+    private bool TryResolveAirborneLandingSpan(Vector3 origin, int cx, int cy, MapFeatures? features,
         out int startIdx, out Vector3 startPos, out float distHere)
     {
         startIdx = -1;
@@ -932,7 +1280,8 @@ public sealed class NavDistanceField
             TraceResult tr = Api.Trace.Trace(origin, mins, maxs, downEnd, MoveFilter.NoMonsters, null);
             if (tr.StartSolid || tr.AllSolid || tr.Fraction >= 1f || tr.PlaneNormal.Z < 0.7f)
                 return false;
-            if ((tr.DpHitContents & (SuperContents.Lava | SuperContents.Slime | SuperContents.Sky)) != 0)
+            if ((tr.DpHitContents & (SuperContents.Lava | SuperContents.Slime | SuperContents.Sky)) != 0
+                || (tr.DpHitQ3SurfaceFlags & Q3SurfaceFlags.Sky) != 0)
                 return false;
 
             Vector3 landingPos = tr.EndPos;
@@ -960,6 +1309,14 @@ public sealed class NavDistanceField
                 startPos = new Vector3(_index.FlatWorldX[nearIdx], _index.FlatWorldY[nearIdx],
                     _index.FlatFloorZ[nearIdx] + OriginAboveFloor);
                 distHere = _dist[nearIdx];
+                return true;
+            }
+
+            if (TryFindPhysicalFloorFallbackSpan(landingPos, cx, cy, features, out int fbIdx, out Vector3 fbPos, out float fbDist))
+            {
+                startIdx = fbIdx;
+                startPos = fbPos;
+                distHere = fbDist;
                 return true;
             }
             return false;
@@ -994,7 +1351,8 @@ public sealed class NavDistanceField
     }
 
     private bool TryResolveStartSpan(Vector3 origin, int cx, int cy, bool isAirborne,
-        out int startIdx, out Vector3 startPos, out float rawDistHere, out bool airborneResolved)
+        out int startIdx, out Vector3 startPos, out float rawDistHere, out bool airborneResolved,
+        MapFeatures? features = null)
     {
         airborneResolved = false;
         int rawIdx = SpanIndexUnder(cx, cy, origin.X, origin.Y, origin.Z, enforceSameLayer: true);
@@ -1016,7 +1374,15 @@ public sealed class NavDistanceField
             return true;
         }
 
-        if (isAirborne && TryResolveAirborneLandingSpan(origin, cx, cy, out int landIdx, out Vector3 landPos, out float landDist))
+        if (TryFindPhysicalFloorFallbackSpan(origin, cx, cy, features, out int fbIdx, out Vector3 fbPos, out float fbDist))
+        {
+            startIdx = fbIdx;
+            startPos = fbPos;
+            rawDistHere = fbDist;
+            return true;
+        }
+
+        if (isAirborne && TryResolveAirborneLandingSpan(origin, cx, cy, features, out int landIdx, out Vector3 landPos, out float landDist))
         {
             startIdx = landIdx;
             startPos = landPos;
@@ -1207,7 +1573,7 @@ public sealed class NavDistanceField
     public void SampleCorridorAndRibbon(Vector3 origin, float corridorDist, float ribbonSpacing,
         Span<Vector3> ribbonPoints, Span<float> ribbonHazards, Span<float> ribbonExtra,
         out Vector3 corridorNear, out Vector3 corridorFar, out float distanceHere,
-        bool isAirborne = false)
+        bool isAirborne = false, MapFeatures? features = null)
     {
         bool wantExtra = !ribbonExtra.IsEmpty;
         if (!_field.TryCell(origin, out int cx, out int cy))
@@ -1223,7 +1589,7 @@ public sealed class NavDistanceField
         }
 
         if (!TryResolveStartSpan(origin, cx, cy, isAirborne, out int startIdx, out Vector3 startPos,
-                out float rawDistHere, out bool airborneResolved))
+                out float rawDistHere, out bool airborneResolved, features))
         {
             distanceHere = rawDistHere;
             corridorNear = origin;
@@ -1370,10 +1736,10 @@ public sealed class NavDistanceField
         float corridorDist, float ribbonSpacing,
         Span<Vector3> ribbonPoints, Span<float> ribbonHazards, Span<float> ribbonExtra,
         out Vector3 corridorNear, out Vector3 corridorFar, out float distanceHere,
-        bool isAirborne = false)
+        bool isAirborne = false, MapFeatures? features = null)
         => SampleCompositeCorridorAndRibbon(origin, nextRoute, corridorDist, ribbonSpacing,
             CompositeTransitionRadius, ribbonPoints, ribbonHazards, ribbonExtra,
-            out corridorNear, out corridorFar, out distanceHere, isAirborne);
+            out corridorNear, out corridorFar, out distanceHere, isAirborne, features);
 
     /// <inheritdoc cref="SampleCompositeCorridorAndRibbon(Vector3, NavDistanceField?, float, float, Span{Vector3}, Span{float}, out Vector3, out Vector3, out float, bool)"/>
     public void SampleCompositeCorridorAndRibbon(Vector3 origin, NavDistanceField? nextRoute,
@@ -1383,19 +1749,19 @@ public sealed class NavDistanceField
         bool isAirborne = false)
         => SampleCompositeCorridorAndRibbon(origin, nextRoute, corridorDist, ribbonSpacing,
             transitionRadius, ribbonPoints, ribbonHazards, Span<float>.Empty,
-            out corridorNear, out corridorFar, out distanceHere, isAirborne);
+            out corridorNear, out corridorFar, out distanceHere, isAirborne, features: null);
 
     /// <inheritdoc cref="SampleCompositeCorridorAndRibbon(Vector3, NavDistanceField?, float, float, Span{Vector3}, Span{float}, out Vector3, out Vector3, out float, bool)"/>
     public void SampleCompositeCorridorAndRibbon(Vector3 origin, NavDistanceField? nextRoute,
         float corridorDist, float ribbonSpacing, float transitionRadius,
         Span<Vector3> ribbonPoints, Span<float> ribbonHazards, Span<float> ribbonExtra,
         out Vector3 corridorNear, out Vector3 corridorFar, out float distanceHere,
-        bool isAirborne = false)
+        bool isAirborne = false, MapFeatures? features = null)
     {
         if (nextRoute is null)
         {
             SampleCorridorAndRibbon(origin, corridorDist, ribbonSpacing, ribbonPoints, ribbonHazards, ribbonExtra,
-                out corridorNear, out corridorFar, out distanceHere, isAirborne);
+                out corridorNear, out corridorFar, out distanceHere, isAirborne, features);
             return;
         }
 
@@ -1413,7 +1779,7 @@ public sealed class NavDistanceField
         }
 
         if (!TryResolveStartSpan(origin, cx, cy, isAirborne, out int startIdx, out Vector3 startPos,
-                out float rawDistHere, out bool airborneResolved))
+                out float rawDistHere, out bool airborneResolved, features))
         {
             distanceHere = rawDistHere;
             corridorNear = origin;

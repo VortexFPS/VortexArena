@@ -135,7 +135,10 @@ public sealed partial class TrainingEnv
         int DwellContactLosses,
         int EarlyBrakes,
         string ScenarioId = "",
-        string OpeningObsSha256 = "");
+        string OpeningObsSha256 = "",
+        int EpisodeIndex = 0,
+        int OccurrenceIndex = 0,
+        string PairKey = "");
 
     // Preallocated O(1)-amortized 2.0-second sliding-window unwrapped-yaw min/max tracker for spin360_per_min.
     // Zero per-tick heap allocations after Agent construction.
@@ -663,6 +666,7 @@ public sealed partial class TrainingEnv
         _guardEarlyBrakes = 0;
         _completedEpisodeRecords.Clear();
         _recordedEpisodeSeq = 0;
+        _scenarioOccurrenceCounts.Clear();
         for (int i = 0; i < _agents.Count; i++)
         {
             Agent a = _agents[i];
@@ -671,6 +675,8 @@ public sealed partial class TrainingEnv
             a.EpisodeDwellTakeoffs = 0;
             a.EpisodeDwellCommandedJumps = 0;
             a.EpisodeDwellContactLosses = 0;
+            if (!string.IsNullOrEmpty(a.LastScenarioKey))
+                AssignEpisodeOccurrenceKey(a);
         }
     }
 
@@ -1262,6 +1268,9 @@ public sealed partial class TrainingEnv
             DwellContactLosses: a.EpisodeDwellContactLosses,
             EarlyBrakes: earlyBrakes,
             ScenarioId: a.LastScenarioKey,
-            OpeningObsSha256: a.LastOpeningObsSha256));
+            OpeningObsSha256: a.LastOpeningObsSha256,
+            EpisodeIndex: a.LastEpisodeIndex,
+            OccurrenceIndex: a.LastOccurrenceIndex,
+            PairKey: a.LastPairKey));
     }
 }

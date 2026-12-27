@@ -762,6 +762,9 @@ public sealed partial class BotBrain
         if (br is not null && (br.Goal - finalGoal).LengthSquared() < 96f * 96f)
         {
             float d = br.Field.DistanceAt(bot.Origin);
+            if (d >= NavDistanceField.Unreachable
+                && br.Field.TryResolvePhysicalFloorDistance(bot.Origin, Neural?.Features, out _, out float fbD))
+                d = fbD;
             if (d < NavDistanceField.Unreachable)
                 dist = d;
         }
@@ -1668,7 +1671,7 @@ public sealed partial class BotBrain
                 intent.Urgency = ResolveUrgency(enemy);
             }
 
-            PopulateLiveCorridor(bot.Origin, !bot.OnGround, curLeg.GoalPos, route, nextRoute, svc.Field, ref intent);
+            PopulateLiveCorridor(bot.Origin, !bot.OnGround, curLeg.GoalPos, route, nextRoute, svc.Field, svc.Features, ref intent);
             ApplyLiveStagnantDetour(bot, svc.Field, routeReadyForGoal ? route : null, svc.Features,
                 curLeg.GoalPos, plan, plan.Cursor, ref intent);
             intent.RecentLegChange = _liveLegChangeCountdown / 8f;
@@ -1725,7 +1728,7 @@ public sealed partial class BotBrain
                 intent.Urgency = ResolveUrgency(enemy);
             }
 
-            PopulateLiveCorridor(bot.Origin, !bot.OnGround, goal, route, nextRoute: null, svc.Field, ref intent);
+            PopulateLiveCorridor(bot.Origin, !bot.OnGround, goal, route, nextRoute: null, svc.Field, svc.Features, ref intent);
             if (hasGoal)
                 ApplyLiveStagnantDetour(bot, svc.Field, routeReadyForGoal ? route : null, svc.Features,
                     goal, plan: null, planCursor: -1, ref intent);
@@ -1843,7 +1846,7 @@ public sealed partial class BotBrain
     }
 
     private void PopulateLiveCorridor(Vector3 origin, bool isAirborne, Vector3 goal, NavDistanceField? route,
-        NavDistanceField? nextRoute, NavField? field, ref MoveIntent intent)
+        NavDistanceField? nextRoute, NavField? field, MapFeatures? features, ref MoveIntent intent)
     {
         if (route is not null)
         {
@@ -1853,7 +1856,7 @@ public sealed partial class BotBrain
                 origin, nextRoute, 320f, NeuralObservation.RouteSpacing,
                 _liveRibbonPoints, _liveRibbonHazards, _liveRibbonExtra,
                 out intent.CorridorA, out intent.CorridorB, out intent.PrecomputedDistanceHere,
-                isAirborne: isAirborne);
+                isAirborne: isAirborne, features: features);
             intent.PrecomputedRibbonPoints = _liveRibbonPoints;
             intent.PrecomputedRibbonHazards = _liveRibbonHazards;
             intent.PrecomputedRibbonExtra = _liveRibbonExtra;

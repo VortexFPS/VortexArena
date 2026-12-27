@@ -873,6 +873,35 @@ public partial class PlayerModel : Node3D
         return false;
     }
 
+    /// <summary>The pieces this model comes apart into, or null for a model that is not cut up.</summary>
+    internal SeveredBody[]? Severed()
+    {
+        // While a simpler version is shown, the pieces still belong to the full mesh.
+        if (_details is { } all)
+            return IqmBuilder.Severed(all[0]);
+        if (!GodotObject.IsInstanceValid(_skeleton))
+            return null;
+        foreach (Node child in _skeleton.GetChildren())
+            if (child is MeshInstance3D mi && IqmBuilder.Severed(mi.Mesh) is { } pieces)
+                return pieces;
+        return null;
+    }
+
+    /// <summary>Where a bone has carried the skin that hangs on it: from the bind pose to the world (Godot space).</summary>
+    internal bool TryGetSkinPose(int bone, out Transform3D pose)
+    {
+        pose = Transform3D.Identity;
+        if (!GodotObject.IsInstanceValid(_skeleton) || !_skeleton.IsInsideTree() || (uint)bone >= (uint)_skeleton.GetBoneCount())
+            return false;
+        if (!TryGetBoneGlobalPose(bone, out Transform3D posed))
+            posed = _skeleton.GetBoneGlobalPose(bone);
+        pose = _skeleton.GlobalTransform * posed * _skeleton.GetBoneGlobalRest(bone).AffineInverse();
+        return pose.IsFinite() && MathF.Abs(pose.Basis.Determinant()) > 1e-6f;
+    }
+
+    /// <summary>When this player last burst, in engine milliseconds. One body bursts once.</summary>
+    internal ulong BurstAt { get; set; }
+
     private void SetupDirectSkinning(Node3D iqmRoot, Skeleton3D skel)
     {
         if (KeepSkeleton || s_disableDirectSkinning || DisplayServer.GetName() == "headless")

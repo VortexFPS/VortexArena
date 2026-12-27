@@ -1028,7 +1028,7 @@ internal sealed class LoadPrewarmer : IDisposable
             try
             {
                 if (!_stopping)
-                    PreloadedDecalGeometry = DecalSplats.BuildPreparedGeometry(bsp);
+                    PreloadedDecalGeometry = DecalSplats.BuildPreparedGeometry(bsp, tessTol);
             }
             finally { _decalsLatch.Done(); }
         }, PrioMap);

@@ -599,6 +599,8 @@ public static class ClientSettings
             "Dead players fall as jointed bodies that collide with the map (1), or play their death animation (0).");
         c.Register("cl_ragdoll_max", "8", CvarFlags.Save,
             "How many dead players may be falling at once. Whoever dies beyond that plays the death animation; bodies that lie still do not count.");
+        c.Register("cl_gore", "1", CvarFlags.Save,
+            "Players burst into their own limbs with guts and bones, and wounds spray blood away from the shot (1), or as in Xonotic (0). cl_gentle, cl_nogibs and cl_particles_blood apply to both.");
         c.Register("cl_player_weapon_scale", "0.75", CvarFlags.None,
             "Size of the weapons other players are seen holding (0.4 to 1.5). 1 is the size of the original models. Your own first-person weapon stays as it is.");
         // (perf 2026-11-19) The HUD's redraw cap - see HudManager.RedrawIntervalTicks.

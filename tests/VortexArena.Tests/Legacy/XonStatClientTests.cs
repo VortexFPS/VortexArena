@@ -687,13 +687,90 @@ public sealed class XonStatClientTests
         Assert.Contains("text/plain", captured[1].ContentType!, StringComparison.OrdinalIgnoreCase);
         Assert.Equal("V 9\nG dm\nM dance\n", captured[1].Body);
         Assert.NotNull(captured[1].Sig);
-        Assert.True(D0BlindId.VerifyDetached(
+        byte[] expectedSignedInput = VortexArena.Server.PlayerStatsUploader.BuildDetachedSignatureInput(
             Encoding.UTF8.GetBytes(captured[1].Body),
+            "");
+        Assert.True(D0BlindId.VerifyDetached(
+            expectedSignedInput,
             captured[1].Sig!,
             ca.PublicKey,
             out string fp,
             out D0KeyStatus status));
         Assert.Equal(id.Fingerprint, fp);
         Assert.Equal(D0KeyStatus.Signed, status);
+    }
+
+    [Fact]
+    public async Task PlayerStatsUploader_SkipsUnsignedOfficialXonStat_SignsQueryString_AndLogsSanitizedErrorBody()
+    {
+        D0AuthorityKeyPair ca = D0BlindId.GenerateAuthority();
+        D0Identity id = ca.SignIdentity(D0BlindId.GenerateIdentity(ca.PublicKey));
+
+        int httpHits = 0;
+        var logs = new List<string>();
+        string? capturedSig = null;
+        string? capturedUa = null;
+
+        var handler = new MockHttpHandler((req, _) =>
+        {
+            httpHits++;
+            capturedSig = req.Headers.TryGetValues(D0BlindId.DetachedSignatureHeaderName, out var vs)
+                ? vs.FirstOrDefault()
+                : null;
+            capturedUa = req.Headers.TryGetValues("User-Agent", out var uas)
+                ? string.Join(" ", uas)
+                : null;
+
+            string longDirtyError = "  unable to verify request:\r\n\tmissing\u0007 X-D0-Blind-Id-Detached-Signature header  "
+                + new string('x', 400);
+            return new HttpResponseMessage(HttpStatusCode.BadRequest)
+            {
+                ReasonPhrase = "Bad Request",
+                Content = new StringContent(longDirtyError, Encoding.UTF8, "text/plain"),
+            };
+        });
+
+        // 1) Unsigned upload to official stats.xonotic.org skips cleanly WITHOUT issuing an HTTP POST.
+        var unsignedUploader = VortexArena.Server.PlayerStatsUploader.Create(
+            handler: handler,
+            signDetached: null,
+            log: logs.Add);
+        bool unsignedOk = await unsignedUploader("https://stats.xonotic.org/stats/submit", "V 9\nG dm\n");
+        Assert.False(unsignedOk);
+        Assert.Equal(0, httpHits);
+        Assert.Contains(logs, l => l.Contains("Skipping upload") && l.Contains(D0BlindId.DetachedSignatureHeaderName));
+
+        // 2) Signed upload to official XonStat with query string signs `payload + \0 + queryString`
+        //    (matching DarkPlaces prvm_cmds.c:6288 & xonstat-go pkg/d0/verification.go:28),
+        //    and surfaces the sanitized, truncated 400 response body in logs.
+        logs.Clear();
+        const string bodyText = "V 9\nG dm\nM xoylent\n";
+        var signedUploader = VortexArena.Server.PlayerStatsUploader.Create(
+            handler: handler,
+            signDetached: bytes => D0BlindId.SignDetached(id, bytes),
+            log: logs.Add,
+            userAgent: "Xonotic VortexArena/Test");
+        bool signedOk = await signedUploader("https://stats.xonotic.org/stats/submit?ladder=cup", bodyText);
+        Assert.False(signedOk);
+        Assert.Equal(1, httpHits);
+        Assert.Equal("Xonotic VortexArena/Test", capturedUa);
+        Assert.NotNull(capturedSig);
+
+        byte[] expectedSigned = VortexArena.Server.PlayerStatsUploader.BuildDetachedSignatureInput(
+            Encoding.UTF8.GetBytes(bodyText),
+            "?ladder=cup");
+        Assert.Equal(Encoding.UTF8.GetBytes(bodyText).Length + 1 + "ladder=cup".Length, expectedSigned.Length);
+        Assert.Equal((byte)0, expectedSigned[Encoding.UTF8.GetBytes(bodyText).Length]);
+        Assert.True(D0BlindId.VerifyDetached(expectedSigned, capturedSig!, ca.PublicKey, out string fp, out D0KeyStatus st));
+        Assert.Equal(id.Fingerprint, fp);
+        Assert.Equal(D0KeyStatus.Signed, st);
+
+        string errLog = Assert.Single(logs, l => l.Contains("HTTP 400 (Bad Request):"));
+        Assert.Contains("unable to verify request: missing X-D0-Blind-Id-Detached-Signature header", errLog);
+        Assert.DoesNotContain("\r", errLog);
+        Assert.DoesNotContain("\n", errLog);
+        Assert.DoesNotContain("\u0007", errLog);
+        Assert.EndsWith("...", errLog);
+        Assert.True(errLog.Length < 400);
     }
 }

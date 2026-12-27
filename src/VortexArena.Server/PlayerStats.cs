@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text;
 using VortexArena.Common;
+using VortexArena.Common.Diagnostics;
 using VortexArena.Common.Gameplay;
 
 namespace VortexArena.Server;
@@ -14,6 +15,21 @@ public sealed class PlayerStats
 {
     /// <summary>Official XonStat game-report submission endpoint (used to distinguish SERVERFLAG_PLAYERSTATS_CUSTOM).</summary>
     public const string DefaultGameReportUri = "https://stats.xonotic.org/stats/submit";
+
+    /// <summary>Canonical host name of the official XonStat service.</summary>
+    public const string OfficialXonStatHost = "stats.xonotic.org";
+
+    /// <summary>Default Xonotic/Vortex server UDP port emitted on the V9 <c>U</c> line when <c>port</c> cvar is unset.</summary>
+    public const int DefaultServerPort = 26000;
+
+    /// <summary>Default minimum match duration (seconds) required before dispatching a remote HTTP(S) stats upload.</summary>
+    public const float DefaultMinMatchDurationSeconds = 15f;
+
+    /// <summary>Minimum duration (seconds) for CTS speedrun maps (short maps can complete in a few seconds).</summary>
+    public const float DefaultCtsMinMatchDurationSeconds = 1f;
+
+    /// <summary>Default minimum human participants required for remote HTTP(S) upload (matches xonstat-go MinimumRequiredPlayers = 2; CTS allows 1).</summary>
+    public const int DefaultMinHumanPlayers = 2;
 
     // ---- canonical event-id strings (QC PLAYERSTATS_* constants) ----
     public const string Alivetime = "alivetime";
@@ -57,8 +73,29 @@ public sealed class PlayerStats
     /// <summary>The most recently built V9 report payload (empty when disabled or discarded during warmup).</summary>
     public string LastReport { get; private set; } = "";
 
+    /// <summary>Human-readable reason why the most recent <see cref="GameReport"/> skipped remote HTTP upload (empty when uploaded or not applicable).</summary>
+    public string LastSkipReason { get; private set; } = "";
+
     /// <summary>True once a match is in warmup (suppresses accumulation + discards the report). Host-wired.</summary>
     public Func<bool> IsWarmup { get; set; } = static () => false;
+
+    /// <summary>True when running singleplayer campaign mode (QC <c>world.qc:931</c>: disables PlayerStats). Defaults to <c>g_campaign</c>.</summary>
+    public Func<bool>? IsCampaignProvider { get; set; }
+
+    /// <summary>True when the server is public (<c>sv_public &gt; 0</c>). Gates official XonStat <see cref="ServerFlags.PlayerStats"/> and uploads (QC <c>common/playerstats.qc:271,303</c>).</summary>
+    public Func<bool>? IsPublicServerProvider { get; set; }
+
+    /// <summary>True when a <c>d0_blind_id</c> server signer is available for official XonStat (QC <c>checkextension("DP_CRYPTO")</c> in <c>common/playerstats.qc:303</c>).</summary>
+    public Func<bool>? HasCryptoSignerProvider { get; set; }
+
+    /// <summary>Minimum distinct human players who participated required for remote HTTP(S) upload (non-CTS). Default: 2.</summary>
+    public int MinHumanPlayers { get; set; } = DefaultMinHumanPlayers;
+
+    /// <summary>Minimum match duration (seconds) required for remote HTTP(S) upload (non-CTS). Default: 15s.</summary>
+    public float MinMatchDurationSeconds { get; set; } = DefaultMinMatchDurationSeconds;
+
+    /// <summary>Optional log sink for gating/diagnostic notices (defaults to <see cref="Log.Info"/>).</summary>
+    public Action<string>? LogSink { get; set; }
 
     // ---- consent providers (QC replicated cl_allow_uid* cvars) ----
 
@@ -178,18 +215,27 @@ public sealed class PlayerStats
         _lastTeamplay = false;
         _lastActivePlayers = 0;
         LastReport = "";
+        LastSkipReason = "";
         PendingUpload = null;
 
-        _configuredUri = Cvars.String("g_playerstats_gamereport_uri").Trim();
+        bool isCampaign = IsCampaignProvider?.Invoke() ?? Cvars.Bool("g_campaign");
+        _configuredUri = isCampaign ? "" : Cvars.String("g_playerstats_gamereport_uri").Trim();
         Enabled = !string.IsNullOrEmpty(_configuredUri);
 
         // QC common/playerstats.qc:298-308: maintain SERVERFLAG_PLAYERSTATS and SERVERFLAG_PLAYERSTATS_CUSTOM.
+        // Official XonStat requires sv_public > 0 and crypto signing capability (DP_CRYPTO) so private/listen
+        // servers and unsigned hosts never falsely advertise stats recording.
         int sf = ServerFlags.Value & ~(ServerFlags.PlayerStats | ServerFlags.PlayerStatsCustom);
         if (Enabled)
         {
-            sf |= ServerFlags.PlayerStats;
-            if (!string.Equals(_configuredUri, DefaultGameReportUri, StringComparison.Ordinal))
-                sf |= ServerFlags.PlayerStatsCustom;
+            if (!IsOfficialXonStatUriList(_configuredUri))
+            {
+                sf |= ServerFlags.PlayerStats | ServerFlags.PlayerStatsCustom;
+            }
+            else if (IsPublicServer() && HasCryptoSigner())
+            {
+                sf |= ServerFlags.PlayerStats;
+            }
         }
         ServerFlags.Value = sf;
 
@@ -296,15 +342,69 @@ public sealed class PlayerStats
     {
         string s;
         if (p.IsBot)
-            s = $"bot#{Skill:0.######}#{p.NetName}";
+        {
+            // QC common/playerstats.qc:89 uses e.cleanname (decolorized bot name, sanitized to a single line).
+            string cleanName = SanitizeSingleLine(Log.StripColors(p.NetName ?? ""));
+            s = $"bot#{Skill:0.######}#{cleanName}";
+        }
         else if (AllowUidTrackingProvider(p) == 1 && !string.IsNullOrEmpty(p.PersistentId))
-            s = p.PersistentId;
+            s = SanitizeSingleLine(p.PersistentId);
         else
             s = "";
 
         if (s == "" || _playerSet.Contains(s))
             s = p.IsBot ? $"bot#{p.PlayerId}" : $"player#{p.PlayerId}";
         return s;
+    }
+
+    /// <summary>
+    /// Converts Vortex Arena's 0-based Quake color team codes (<see cref="Teams.Red"/>=4,
+    /// <see cref="Teams.Blue"/>=13, <see cref="Teams.Yellow"/>=12, <see cref="Teams.Pink"/>=9) to
+    /// Xonotic SVQC / XonStat V9 1-based <c>NUM_TEAM_*</c> wire numbers (Red=5, Blue=14, Yellow=13, Pink=10).
+    /// </summary>
+    public static int ToWireTeamNumber(int team) => team switch
+    {
+        Teams.Red => 5,
+        Teams.Blue => 14,
+        Teams.Yellow => 13,
+        Teams.Pink => 10,
+        _ => team,
+    };
+
+    /// <summary>Returns true when <paramref name="uri"/> is an HTTP or HTTPS remote endpoint.</summary>
+    public static bool IsRemoteHttpUri(string uri)
+    {
+        string trimmed = (uri ?? "").Trim();
+        return trimmed.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
+            || trimmed.StartsWith("https://", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>Returns true when <paramref name="uri"/> targets the official XonStat service (<c>stats.xonotic.org</c>).</summary>
+    public static bool IsOfficialXonStatUri(string uri)
+    {
+        string trimmed = (uri ?? "").Trim();
+        if (string.Equals(trimmed, DefaultGameReportUri, StringComparison.OrdinalIgnoreCase))
+            return true;
+        return Uri.TryCreate(trimmed, UriKind.Absolute, out Uri? parsed)
+            && string.Equals(parsed.Host, OfficialXonStatHost, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsOfficialXonStatUriList(string uriList)
+    {
+        string[] uris = uriList.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        return uris.Length > 0 && uris.All(IsOfficialXonStatUri);
+    }
+
+    private bool IsPublicServer() => IsPublicServerProvider?.Invoke() ?? (Cvars.Int("sv_public") > 0);
+
+    private bool HasCryptoSigner() => HasCryptoSignerProvider?.Invoke() ?? true;
+
+    private void EmitLog(string message)
+    {
+        if (LogSink is not null)
+            LogSink(message);
+        else
+            Log.Info(message);
     }
 
     /// <summary>QC <c>PlayerStats_GameReport_AddTeam</c>: register a team number (deduped, ordered).</summary>
@@ -473,7 +573,7 @@ public sealed class PlayerStats
             _meta.Remove($"{id}:_netname");
 
         if (teamplay)
-            _meta[$"{id}:_team"] = ((int)p.Team).ToString(CultureInfo.InvariantCulture);
+            _meta[$"{id}:_team"] = ToWireTeamNumber((int)p.Team).ToString(CultureInfo.InvariantCulture);
 
         // Real clients write the `r <0|1>` ranked line from cl_allow_uidranking.
         if (!p.IsBot)
@@ -543,6 +643,18 @@ public sealed class PlayerStats
             }
         }
 
+        // Capture active non-observer human stats IDs before FinalizePlayer clears _statsId.
+        var activeHumanIds = new HashSet<string>(StringComparer.Ordinal);
+        foreach (Player p in clientList)
+        {
+            if (!p.IsBot && !p.IsObserver)
+            {
+                string sid = IdOf(p);
+                if (!string.IsNullOrEmpty(sid))
+                    activeHumanIds.Add(sid);
+            }
+        }
+
         foreach (Player p in clientList)
         {
             if (RankProvider is not null)
@@ -577,17 +689,52 @@ public sealed class PlayerStats
             DelayMapVote = false;
             Enabled = false;
             LastReport = "";
+            LastSkipReason = "match ended in warmup";
             return "";
         }
 
         string report = BuildReport(now, teamplayOverride: teamplay);
         LastReport = report;
+        LastSkipReason = "";
         Enabled = false; // DB closed after building report (prevents double-report on Shutdown).
 
         if (ReportUploader is { } uploader && !string.IsNullOrEmpty(_configuredUri))
         {
-            DelayMapVote = true;
-            PendingUpload = UploadWithFailoverAsync(_configuredUri, report, uploader);
+            string[] allUris = _configuredUri.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            var eligibleUris = new List<string>(allUris.Length);
+            string? firstSkipReason = null;
+
+            foreach (string uri in allUris)
+            {
+                if (!IsRemoteHttpUri(uri))
+                {
+                    // Local console "-" or filename targets always write for operator/dev debugging.
+                    eligibleUris.Add(uri);
+                    continue;
+                }
+
+                string? skipReason = EvaluateRemoteUploadGate(uri, finished, now, activeHumanIds);
+                if (skipReason is null)
+                {
+                    eligibleUris.Add(uri);
+                }
+                else
+                {
+                    firstSkipReason ??= skipReason;
+                }
+            }
+
+            if (eligibleUris.Count > 0)
+            {
+                DelayMapVote = true;
+                PendingUpload = UploadWithFailoverAsync(eligibleUris, report, uploader);
+            }
+            else
+            {
+                DelayMapVote = false;
+                LastSkipReason = firstSkipReason ?? "no eligible upload URIs";
+                EmitLog($"[PlayerStats] Skipping remote stats upload: {LastSkipReason}.");
+            }
         }
         else
         {
@@ -597,11 +744,100 @@ public sealed class PlayerStats
         return report;
     }
 
-    private async Task UploadWithFailoverAsync(string uriList, string report, Func<string, string, Task<bool>> uploader)
+    /// <summary>
+    /// Evaluates whether a remote HTTP(S) stats submission should proceed or be skipped cleanly.
+    /// Returns <c>null</c> when eligible, or a human-readable skip reason otherwise.
+    /// </summary>
+    private string? EvaluateRemoteUploadGate(string uri, bool finished, float now, HashSet<string> activeHumanIds)
+    {
+        if (IsCampaignProvider?.Invoke() ?? Cvars.Bool("g_campaign"))
+            return "campaign match";
+
+        if (IsOfficialXonStatUri(uri))
+        {
+            // QC common/playerstats.qc:271: never upload local/private (sv_public <= 0) matches to official XonStat.
+            if (!IsPublicServer())
+                return $"server is not public (sv_public <= 0) for official XonStat ({uri})";
+
+            // Official XonStat enforces D0Verify (HTTP 400 without X-D0-Blind-ID-Detached-Signature).
+            if (!HasCryptoSigner())
+                return $"no server d0_blind_id signer configured for official XonStat ({uri})";
+        }
+
+        string gametype = ResolveGametype();
+        bool isCts = string.Equals(gametype, "cts", StringComparison.OrdinalIgnoreCase);
+
+        // xonstat-go rejects non-CTS unfinished matches with HTTP 422 (no `e matches 1` -> blank game).
+        if (!finished && !(isCts && AnyHumanHasFastestLap()))
+            return "match did not finish (aborted/shutdown)";
+
+        // Minimum match duration prevents smoke tests / instant map changes from spamming stats endpoints.
+        float rawDuration = now - GameStartTimeProvider();
+        float duration = float.IsFinite(rawDuration) ? Math.Max(0f, rawDuration) : 0f;
+        float minDuration = isCts
+            ? Math.Min(MinMatchDurationSeconds, DefaultCtsMinMatchDurationSeconds)
+            : MinMatchDurationSeconds;
+        if (minDuration > 0f && duration < minDuration)
+            return string.Format(
+                CultureInfo.InvariantCulture,
+                "match duration {0:0.0}s is below minimum {1:0.0}s",
+                duration,
+                minDuration);
+
+        // xonstat-go requires >= 2 human participants (1 for CTS); bot-only / solo-vs-bots always HTTP 422.
+        int requiredHumans = isCts ? 1 : Math.Max(1, MinHumanPlayers);
+        int humanParticipants = CountHumanParticipants(activeHumanIds);
+        if (humanParticipants < requiredHumans)
+            return $"{humanParticipants} human player(s) participated (minimum {requiredHumans} required for {gametype})";
+
+        // xonstat-go requires G, M, I, S metadata (missing any yields HTTP 422 invalid game metadata).
+        string mapName = ResolveMapName();
+        string matchId = SanitizeSingleLine(MatchIdProvider?.Invoke() ?? "");
+        string hostname = SanitizeSingleLine(Cvars.String("hostname"));
+        if (string.IsNullOrEmpty(gametype) || string.IsNullOrEmpty(mapName)
+            || string.IsNullOrEmpty(matchId) || string.IsNullOrEmpty(hostname))
+            return "missing required V9 metadata (G/M/I/S)";
+
+        return null;
+    }
+
+    private int CountHumanParticipants(HashSet<string> activeHumanIds)
+    {
+        int count = 0;
+        foreach (string pid in _players)
+        {
+            if (pid.StartsWith("bot#", StringComparison.Ordinal))
+                continue;
+            bool participated = activeHumanIds.Contains(pid)
+                || GetEventById(pid, Joins) > 0f
+                || GetEventById(pid, Alivetime) > 0f
+                || GetEventById(pid, ScoreboardValid) > 0f;
+            if (participated)
+                count++;
+        }
+        return count;
+    }
+
+    private bool AnyHumanHasFastestLap()
+    {
+        foreach (string pid in _players)
+        {
+            if (pid.StartsWith("bot#", StringComparison.Ordinal))
+                continue;
+            if (GetEventById(pid, ScoreboardPrefix + "fastest") > 0f
+                || GetEventById(pid, TotalPrefix + "fastest") > 0f)
+                return true;
+        }
+        return false;
+    }
+
+    private float GetEventById(string prefix, string eventId)
+        => _events.TryGetValue(prefix + ":" + eventId, out float v) && float.IsFinite(v) ? v : 0f;
+
+    private async Task UploadWithFailoverAsync(IReadOnlyList<string> uris, string report, Func<string, string, Task<bool>> uploader)
     {
         try
         {
-            string[] uris = uriList.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
             foreach (string uri in uris)
             {
                 try
@@ -659,34 +895,39 @@ public sealed class PlayerStats
         var sb = new StringBuilder();
         sb.Append("V 9\n");
 
-        string watermark = ResolveWatermark();
+        string watermark = SanitizeSingleLine(ResolveWatermark());
         sb.Append("R ").Append(watermark).Append('\n');
-        sb.Append("G ").Append(ResolveGametype()).Append('\n');
-        sb.Append("O ").Append(Cvars.String("modname")).Append('\n');
+        sb.Append("G ").Append(SanitizeSingleLine(ResolveGametype())).Append('\n');
 
-        string mapName = MapNameProvider?.Invoke() ?? "";
-        if (string.IsNullOrEmpty(mapName))
-            mapName = Cvars.String("mapname");
+        string modName = SanitizeSingleLine(Cvars.String("modname"));
+        if (string.IsNullOrEmpty(modName))
+            modName = "Xonotic";
+        sb.Append("O ").Append(modName).Append('\n');
+
+        string mapName = ResolveMapName();
         sb.Append("M ").Append(mapName).Append('\n');
 
-        string matchId = MatchIdProvider?.Invoke() ?? "";
+        string matchId = SanitizeSingleLine(MatchIdProvider?.Invoke() ?? "");
         sb.Append("I ").Append(matchId).Append('\n');
-        sb.Append("S ").Append(Cvars.String("hostname")).Append('\n');
+        sb.Append("S ").Append(SanitizeSingleLine(Cvars.String("hostname"))).Append('\n');
 
         int pureChanges = PurechangesCountProvider?.Invoke() ?? 0;
         sb.Append("C ").Append(pureChanges.ToString(CultureInfo.InvariantCulture)).Append('\n');
 
         int port = PortProvider?.Invoke() ?? Cvars.Int("port");
+        if (port <= 0)
+            port = DefaultServerPort;
         sb.Append("U ").Append(port.ToString(CultureInfo.InvariantCulture)).Append('\n');
 
-        float duration = Math.Max(0f, now - GameStartTimeProvider());
+        float rawDuration = now - GameStartTimeProvider();
+        float duration = float.IsFinite(rawDuration) ? Math.Max(0f, rawDuration) : 0f;
         sb.Append("D ").Append(Fmt(duration)).Append('\n');
 
         int roundsPlayed = RoundsPlayedProvider?.Invoke() ?? 0;
         if (roundsPlayed > 0)
             sb.Append("RP ").Append(roundsPlayed.ToString(CultureInfo.InvariantCulture)).Append('\n');
 
-        string ladder = (LadderProvider?.Invoke() ?? Cvars.String("g_playerstats_gamereport_ladder")).Trim();
+        string ladder = SanitizeSingleLine((LadderProvider?.Invoke() ?? Cvars.String("g_playerstats_gamereport_ladder")).Trim());
         if (!string.IsNullOrEmpty(ladder))
             sb.Append("L ").Append(ladder).Append('\n');
 
@@ -695,10 +936,10 @@ public sealed class PlayerStats
         {
             foreach (int t in _teams)
             {
-                sb.Append("Q team#").Append(t.ToString(CultureInfo.InvariantCulture)).Append('\n');
+                sb.Append("Q team#").Append(ToWireTeamNumber(t).ToString(CultureInfo.InvariantCulture)).Append('\n');
                 foreach (string e in _eventIds)
                 {
-                    if (_events.TryGetValue($"team#{t}:{e}", out float v) && v != 0f)
+                    if (_events.TryGetValue($"team#{t}:{e}", out float v) && float.IsFinite(v) && v != 0f)
                         sb.Append("e ").Append(e).Append(' ').Append(Fmt(v)).Append('\n');
                 }
             }
@@ -706,24 +947,49 @@ public sealed class PlayerStats
 
         foreach (string p in _players)
         {
-            sb.Append("P ").Append(p).Append('\n');
+            sb.Append("P ").Append(SanitizeSingleLine(p)).Append('\n');
             if (_meta.TryGetValue($"{p}:_playerid", out string? pid) && !string.IsNullOrEmpty(pid))
-                sb.Append("i ").Append(pid).Append('\n');
+                sb.Append("i ").Append(SanitizeSingleLine(pid)).Append('\n');
             if (_meta.TryGetValue($"{p}:_netname", out string? nn) && !string.IsNullOrEmpty(nn))
-                sb.Append("n ").Append(nn).Append('\n');
+                sb.Append("n ").Append(SanitizeSingleLine(nn)).Append('\n');
             if (teamplay && _meta.TryGetValue($"{p}:_team", out string? tm) && !string.IsNullOrEmpty(tm))
-                sb.Append("t ").Append(tm).Append('\n');
+                sb.Append("t ").Append(SanitizeSingleLine(tm)).Append('\n');
             if (_meta.TryGetValue($"{p}:_ranked", out string? ranked) && !string.IsNullOrEmpty(ranked))
-                sb.Append("r ").Append(ranked).Append('\n');
+                sb.Append("r ").Append(SanitizeSingleLine(ranked)).Append('\n');
             foreach (string e in _eventIds)
             {
-                if (_events.TryGetValue($"{p}:{e}", out float v) && v != 0f)
+                if (_events.TryGetValue($"{p}:{e}", out float v) && float.IsFinite(v) && v != 0f)
                     sb.Append("e ").Append(e).Append(' ').Append(Fmt(v)).Append('\n');
             }
         }
 
         sb.Append('\n');
         return sb.ToString();
+    }
+
+    private string ResolveMapName()
+    {
+        string mapName = MapNameProvider?.Invoke() ?? "";
+        if (string.IsNullOrEmpty(mapName))
+            mapName = Cvars.String("mapname");
+        return SanitizeSingleLine(mapName);
+    }
+
+    private static string SanitizeSingleLine(string value)
+    {
+        if (string.IsNullOrEmpty(value))
+            return "";
+        if (value.IndexOfAny(new[] { '\r', '\n', '\0' }) < 0)
+            return value;
+        var sb = new StringBuilder(value.Length);
+        foreach (char c in value)
+        {
+            if (c is '\r' or '\n' or '\0')
+                sb.Append(' ');
+            else
+                sb.Append(c);
+        }
+        return sb.ToString().Trim();
     }
 
     private string ResolveWatermark()

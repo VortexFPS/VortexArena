@@ -1800,6 +1800,8 @@ public sealed class GameWorld
         // Player stats: full V9 parity wiring (consent gates, V9 metadata headers, per-weapon accuracy,
         // score columns, team Q feeds, per-death alivetime flush, kills/achievements, and total-* deltas).
         PlayerStats.IsWarmup = () => Warmup.WarmupStage;
+        PlayerStats.IsCampaignProvider = () => Cvars.Bool("g_campaign");
+        PlayerStats.IsPublicServerProvider = () => Cvars.Int("sv_public") > 0;
         PlayerStats.AllowUidTrackingProvider = p => (int)Commands.GetClientCvarFloat(p, "cl_allow_uidtracking", 1f);
         PlayerStats.AllowUid2NameProvider = p => (int)Commands.GetClientCvarFloat(p, "cl_allow_uid2name", -1f);
         PlayerStats.AllowUidRankingProvider = p => (int)Commands.GetClientCvarFloat(p, "cl_allow_uidranking", 1f);
@@ -1812,7 +1814,11 @@ public sealed class GameWorld
         PlayerStats.MapNameProvider = () => MapName;
         PlayerStats.MatchIdProvider = () => GameLog.MatchId;
         PlayerStats.PurechangesCountProvider = () => Commands.Replies.CvarPurechangesCount;
-        PlayerStats.PortProvider = () => Cvars.Int("port");
+        PlayerStats.PortProvider = () =>
+        {
+            int p = Cvars.Int("port");
+            return p > 0 ? p : PlayerStats.DefaultServerPort;
+        };
         PlayerStats.GameStartTimeProvider = () => GameStartTime;
         PlayerStats.RoundsPlayedProvider = () => Rounds?.RoundsPlayed ?? 0;
         PlayerStats.MaxPlayersProvider = () => Cvars.Int("g_maxplayers");
@@ -1826,7 +1832,10 @@ public sealed class GameWorld
         PlayerStats.ScoreColumnsProvider = CollectPlayerScoreColumns;
         PlayerStats.TeamScoreColumnsProvider = CollectTeamScoreColumns;
         if (!TrainingMode && PlayerStats.ReportUploader is null)
+        {
             PlayerStats.ReportUploader = PlayerStatsUploader.Create();
+            PlayerStats.HasCryptoSignerProvider ??= static () => false;
+        }
         PlayerStats.Init();
         Cvars.Set("serverflags", ServerFlags.Value);
         if (Teamplay.IsTeamGame)

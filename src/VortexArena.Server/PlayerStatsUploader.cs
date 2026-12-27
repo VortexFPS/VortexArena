@@ -31,6 +31,12 @@ public static class PlayerStatsUploader
     /// <summary>Default User-Agent matching Xonotic/DarkPlaces server submissions.</summary>
     public const string DefaultUserAgent = "Xonotic VortexArena/1.0";
 
+    /// <summary>Maximum response body bytes read for diagnostic logging on non-2xx responses.</summary>
+    public const int MaxErrorBodyReadBytes = 1024;
+
+    /// <summary>Maximum sanitized characters included from a non-2xx response body in logs.</summary>
+    public const int MaxErrorBodyLogChars = 240;
+
     private static readonly Lazy<HttpClient> SharedHttp = new(() =>
     {
         var handler = new SocketsHttpHandler
@@ -49,6 +55,29 @@ public static class PlayerStatsUploader
     });
 
     /// <summary>
+    /// Builds the exact byte buffer signed by DarkPlaces <c>crypto_uri_postbuf</c> (<c>prvm_cmds.c:6283-6293</c>)
+    /// and verified by <c>xonstat-go</c> (<c>pkg/d0/verification.go:25-29</c>):
+    /// <c>postdata + '\0' + queryString</c> (without leading <c>'?'</c>) for non-empty POST bodies,
+    /// or <c>queryString</c> alone when the POST body is empty.
+    /// </summary>
+    public static byte[] BuildDetachedSignatureInput(byte[] payload, string? queryString = null)
+    {
+        string qs = queryString ?? "";
+        if (qs.StartsWith('?'))
+            qs = qs[1..];
+        byte[] qsBytes = qs.Length > 0 ? Encoding.UTF8.GetBytes(qs) : Array.Empty<byte>();
+        if (payload.Length == 0)
+            return qsBytes;
+
+        byte[] buffer = new byte[payload.Length + 1 + qsBytes.Length];
+        Buffer.BlockCopy(payload, 0, buffer, 0, payload.Length);
+        buffer[payload.Length] = 0;
+        if (qsBytes.Length > 0)
+            Buffer.BlockCopy(qsBytes, 0, buffer, payload.Length + 1, qsBytes.Length);
+        return buffer;
+    }
+
+    /// <summary>
     /// Create a <see cref="PlayerStats.ReportUploader"/> delegate. Pass a custom
     /// <paramref name="handler"/> in unit tests for deterministic, zero-network verification.
     /// </summary>
@@ -58,7 +87,8 @@ public static class PlayerStatsUploader
         Action<string>? log = null,
         string? localOutputDirectory = null,
         TimeSpan? timeout = null,
-        string? userAgent = null)
+        string? userAgent = null,
+        bool requireSignatureForOfficialXonStat = true)
     {
         Action<string> emit = log ?? (msg => Log.Info(msg));
         string ua = string.IsNullOrWhiteSpace(userAgent) ? DefaultUserAgent : userAgent.Trim();
@@ -87,28 +117,40 @@ public static class PlayerStatsUploader
                 }
 
                 byte[] payload = Encoding.UTF8.GetBytes(reportBody ?? "");
-                using var req = new HttpRequestMessage(HttpMethod.Post, parsed)
-                {
-                    Content = new ByteArrayContent(payload),
-                };
-                req.Content.Headers.TryAddWithoutValidation("Content-Type", "text/plain; charset=utf-8");
-                req.Headers.TryAddWithoutValidation("Accept", "text/plain, application/json;q=0.8");
-                if (handler is not null)
-                    req.Headers.TryAddWithoutValidation("User-Agent", ua);
-
+                string? sig = null;
                 if (signDetached is not null)
                 {
                     try
                     {
-                        string? sig = signDetached(payload);
-                        if (!string.IsNullOrWhiteSpace(sig))
-                            req.Headers.TryAddWithoutValidation(DetachedSignatureHeaderName, sig);
+                        byte[] signedInput = BuildDetachedSignatureInput(payload, parsed.Query);
+                        sig = signDetached(signedInput);
                     }
                     catch (Exception ex)
                     {
                         emit($"[PlayerStats] Failed to sign gamereport payload: {ex.Message}");
                     }
                 }
+
+                // Official XonStat enforces D0Verify middleware and always rejects unsigned POSTs with HTTP 400.
+                if (requireSignatureForOfficialXonStat
+                    && PlayerStats.IsOfficialXonStatUri(target)
+                    && string.IsNullOrWhiteSpace(sig))
+                {
+                    emit($"[PlayerStats] Skipping upload to {parsed}: no server d0_blind_id identity configured ({DetachedSignatureHeaderName} required).");
+                    return false;
+                }
+
+                using var req = new HttpRequestMessage(HttpMethod.Post, parsed)
+                {
+                    Content = new ByteArrayContent(payload),
+                };
+                req.Content.Headers.TryAddWithoutValidation("Content-Type", "text/plain; charset=utf-8");
+                req.Headers.TryAddWithoutValidation("Accept", "text/plain, application/json;q=0.8");
+                if (handler is not null || !string.Equals(ua, DefaultUserAgent, StringComparison.Ordinal))
+                    req.Headers.TryAddWithoutValidation("User-Agent", ua);
+
+                if (!string.IsNullOrWhiteSpace(sig))
+                    req.Headers.TryAddWithoutValidation(DetachedSignatureHeaderName, sig);
 
                 HttpClient? ownedClient = null;
                 try
@@ -128,10 +170,11 @@ public static class PlayerStatsUploader
                     }
 
                     using var cts = timeout.HasValue ? new CancellationTokenSource(timeout.Value) : null;
+                    CancellationToken ct = cts?.Token ?? CancellationToken.None;
                     using HttpResponseMessage resp = await http.SendAsync(
                         req,
                         HttpCompletionOption.ResponseHeadersRead,
-                        cts?.Token ?? CancellationToken.None).ConfigureAwait(false);
+                        ct).ConfigureAwait(false);
 
                     int code = (int)resp.StatusCode;
                     if (resp.IsSuccessStatusCode)
@@ -140,7 +183,11 @@ public static class PlayerStatsUploader
                         return true;
                     }
 
-                    emit($"[PlayerStats] Upload to {parsed} failed: HTTP {code} ({resp.ReasonPhrase}).");
+                    string detail = await ReadTruncatedResponseBodyAsync(resp.Content, MaxErrorBodyReadBytes, ct).ConfigureAwait(false);
+                    if (detail.Length > 0)
+                        emit($"[PlayerStats] Upload to {parsed} failed: HTTP {code} ({resp.ReasonPhrase}): {detail}");
+                    else
+                        emit($"[PlayerStats] Upload to {parsed} failed: HTTP {code} ({resp.ReasonPhrase}).");
                     return false;
                 }
                 catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or OperationCanceledException or IOException)
@@ -178,5 +225,100 @@ public static class PlayerStatsUploader
             emit($"[PlayerStats] Unsupported gamereport URI: '{target}'");
             return false;
         };
+    }
+
+    /// <summary>
+    /// Sanitizes and truncates an HTTP error response body for single-line diagnostic logging:
+    /// strips control characters, collapses whitespace/newlines, and caps length to <paramref name="maxChars"/>.
+    /// </summary>
+    public static string SanitizeErrorBody(string? raw, int maxChars = MaxErrorBodyLogChars)
+    {
+        if (string.IsNullOrWhiteSpace(raw) || maxChars <= 0)
+            return "";
+
+        var sb = new StringBuilder(Math.Min(raw.Length, maxChars + 3));
+        bool lastWasSpace = true; // trims leading whitespace
+        bool truncated = false;
+
+        foreach (char c in raw)
+        {
+            if (c is '\r' or '\n' or '\t' or ' ')
+            {
+                if (!lastWasSpace)
+                {
+                    if (sb.Length >= maxChars)
+                    {
+                        truncated = true;
+                        break;
+                    }
+                    sb.Append(' ');
+                    lastWasSpace = true;
+                }
+                continue;
+            }
+
+            if (char.IsControl(c))
+                continue;
+
+            if (sb.Length >= maxChars)
+            {
+                truncated = true;
+                break;
+            }
+
+            sb.Append(c);
+            lastWasSpace = false;
+        }
+
+        while (sb.Length > 0 && sb[^1] == ' ')
+            sb.Length--;
+
+        if (sb.Length == 0)
+            return "";
+
+        if (truncated)
+        {
+            if (sb.Length > maxChars - 3 && maxChars >= 3)
+                sb.Length = maxChars - 3;
+            while (sb.Length > 0 && sb[^1] == ' ')
+                sb.Length--;
+            sb.Append("...");
+        }
+
+        return sb.ToString();
+    }
+
+    private static async Task<string> ReadTruncatedResponseBodyAsync(HttpContent? content, int maxBytes, CancellationToken ct)
+    {
+        if (content is null || maxBytes <= 0)
+            return "";
+
+        try
+        {
+            await using Stream stream = await content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+            byte[] buf = new byte[maxBytes + 1];
+            int total = 0;
+            while (total < buf.Length)
+            {
+                int read = await stream.ReadAsync(buf.AsMemory(total, buf.Length - total), ct).ConfigureAwait(false);
+                if (read <= 0)
+                    break;
+                total += read;
+            }
+
+            if (total == 0)
+                return "";
+
+            bool hitByteCap = total > maxBytes;
+            int decodeLen = hitByteCap ? maxBytes : total;
+            string text = Encoding.UTF8.GetString(buf, 0, decodeLen);
+            if (hitByteCap)
+                text += " ...";
+            return SanitizeErrorBody(text, MaxErrorBodyLogChars);
+        }
+        catch (Exception ex) when (ex is IOException or HttpRequestException or OperationCanceledException or ObjectDisposedException)
+        {
+            return "";
+        }
     }
 }

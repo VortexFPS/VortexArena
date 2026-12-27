@@ -122,7 +122,7 @@ public sealed class OkRpc : Weapon
         DecreaseAmmo(actor, slot, Cvars.Ammo);
 
         QMath.AngleVectors(actor.Angles, out Vector3 forward, out _, out _);
-        ShotInfo shot = WeaponFiring.SetupShot(actor, forward, new Vector3(-3, -3, -3), new Vector3(3, 3, 3));
+        ShotInfo shot = WeaponFiring.SetupShot(actor, forward, new Vector3(-3, -3, -3), new Vector3(3, 3, 3), recoil: 5f); // QC okrpc.qc W_SetupShot_ProjectileSize recoil 5
 
         Entity missile = Api.Entities.Spawn();
         missile.ClassName = "okrpc_missile";

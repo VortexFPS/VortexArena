@@ -499,7 +499,7 @@ public static class Cvars
         // ---- voting (server/command/vote.qc) ----
         new("sv_vote_call", "1", "allow players to call votes"),
         new("sv_vote_change", "0", "allow changing a vote after casting"),
-        new("sv_vote_commands", "restart fraglimit chmap gotomap nextmap endmatch reducematchtime extendmatchtime allready kick kickban cointoss shuffleteams", "votable command whitelist"),
+        new("sv_vote_commands", "restart fraglimit chmap gotomap nextmap endmatch reducematchtime extendmatchtime allready kick kickban cointoss shuffleteams rebalanceplayer", "votable command whitelist"),
         new("sv_vote_master", "0", "allow vote-master subsystem"),
         new("sv_vote_master_callable", "0", "allow calling a vote to become master"),
         new("sv_vote_master_commands", "movetoauto movetored movetoblue movetoyellow movetopink movetospec", "extra commands the master may run"),

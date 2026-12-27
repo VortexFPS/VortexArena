@@ -37,6 +37,7 @@ public sealed class FormatLegacyModels : ILegacyModels
     private readonly BspLegacyWorld? _world;
     private readonly Dictionary<string, long>? _calls;
     private readonly Dictionary<string, CacheEntry> _cache = new(StringComparer.Ordinal);
+    private int _lastMountVersion;
     private long _useCounter;
     private CsqcHost? _host;
     private Skeleton?[] _skeletons = new Skeleton?[64];
@@ -91,6 +92,7 @@ public sealed class FormatLegacyModels : ILegacyModels
         _files = files ?? throw new ArgumentNullException(nameof(files));
         _world = world;
         _calls = calls;
+        _lastMountVersion = _files.MountVersion;
     }
 
     /// <summary>
@@ -134,6 +136,7 @@ public sealed class FormatLegacyModels : ILegacyModels
     public LegacyModel? Load(string name)
     {
         if (string.IsNullOrEmpty(name)) return null;
+        SyncMountVersion();
         if (_cache.TryGetValue(name, out CacheEntry? entry))
         {
             entry.LastUse = ++_useCounter;
@@ -147,6 +150,8 @@ public sealed class FormatLegacyModels : ILegacyModels
         {
             if (_world is not null && _world.TryGetSubmodel(name, out Vector3 mins, out Vector3 maxs, out _))
                 model = LegacyModelLoader.Submodel(name, mins, maxs);
+            else
+                return null; // never negative-cache an inline submodel before its map loads
         }
         else if (_preparsed is { } preparsed && preparsed.TryRemove(name, out Lazy<Parsed>? ahead))
         {
@@ -177,6 +182,33 @@ public sealed class FormatLegacyModels : ILegacyModels
         if (_cache.Count >= MaxCachedModels) Evict();
         _cache[name] = new CacheEntry { Model = model, LastUse = ++_useCounter };
         return model;
+    }
+
+    private void SyncMountVersion()
+    {
+        int current = _files.MountVersion;
+        if (current == _lastMountVersion) return;
+        _lastMountVersion = current;
+        InvalidateNegativeCache();
+    }
+
+    /// <summary>Drops cached missing-model misses so models from newly mounted packages are retried.</summary>
+    public void InvalidateNegativeCache()
+    {
+        if (_cache.Count > 0)
+        {
+            List<string>? missing = null;
+            foreach (KeyValuePair<string, CacheEntry> kv in _cache)
+                if (kv.Value.Model is null) (missing ??= new()).Add(kv.Key);
+            if (missing is not null)
+                foreach (string key in missing) _cache.Remove(key);
+        }
+        if (_preparsed is { } preparsed)
+        {
+            foreach (KeyValuePair<string, Lazy<Parsed>> kv in preparsed)
+                if (!kv.Value.IsValueCreated || kv.Value.Value.Model is null)
+                    preparsed.TryRemove(kv.Key, out _);
+        }
     }
 
     // One model file read and parsed: the model (null if it is missing or malformed), the bytes read and the
@@ -216,6 +248,7 @@ public sealed class FormatLegacyModels : ILegacyModels
     /// <param name="workers">How many threads may parse at once.</param>
     public void Preparse(IEnumerable<string?> names, int workers)
     {
+        SyncMountVersion();
         System.Collections.Concurrent.ConcurrentDictionary<string, Lazy<Parsed>> table = _preparsed ??= new(StringComparer.Ordinal);
         List<Lazy<Parsed>> work = new();
         VirtualFileSystem files = _files;
@@ -246,6 +279,7 @@ public sealed class FormatLegacyModels : ILegacyModels
     {
         _cache.Clear();
         _preparsed = null;
+        _lastMountVersion = _files.MountVersion;
     }
 
     public bool TryGetBounds(string model, out QcVector mins, out QcVector maxs)
@@ -278,7 +312,7 @@ public sealed class FormatLegacyModels : ILegacyModels
         LegacyModel? rootModel = LoadFor(host, edict);
         if (rootModel is null) { FillIdentityTagInfo(out info); return 3; }
 
-        int code = TagMatrixWithModel(host, edict, tagIndex, rootModel, out BoneMatrix matrix, out BoneMatrix local, out int localParent, out string? localName);
+        int code = TagMatrixWithModel(host, edict, tagIndex, rootModel, out BoneMatrix matrix, out BoneMatrix local, out int localParent, out string? localName, out _, applyViewTransform: true);
         info.Origin = Q(matrix.Origin);
         info.Forward = Q(matrix.Fwd);
         info.Right = Q(-matrix.Left);
@@ -303,31 +337,47 @@ public sealed class FormatLegacyModels : ILegacyModels
         info.LocalUp = new QcVector(0, 0, 1);
     }
 
+    /// <summary>Builds the world-space view matrix for an <c>RF_VIEWMODEL</c> chain from the final camera origin and angles.</summary>
+    public static BoneMatrix ViewMatrix(QcVector origin, QcVector angles) => FromQuakeEntity(V(origin), V(angles), 1);
+
     /// <summary>
     /// CL_GetTagMatrix: where a tag of an entity is in the world, following the chain of
     /// .tag_entity / .tag_index attachments up to an unattached entity. Returns the C's code:
     /// 0 ok, 1 world entity, 2 free entity, 3 no model, 4 no such tag, 5 attachment loop.
     /// "warnings and errors return identical matrix".
     /// </summary>
-    public int TagMatrix(int edict, int tagIndex, out BoneMatrix matrix)
+    public int TagMatrix(int edict, int tagIndex, out BoneMatrix matrix) =>
+        TagMatrix(edict, tagIndex, out matrix, out _, applyViewTransform: true);
+
+    /// <summary>
+    /// CL_GetTagMatrix with optional deferral of the <c>RF_VIEWMODEL</c> view transform: when
+    /// <paramref name="applyViewTransform"/> is false and the attachment chain is rooted in an
+    /// <c>RF_VIEWMODEL</c> entity, <paramref name="matrix"/> is returned in view-local space and
+    /// <paramref name="isViewModel"/> is set true so the renderer can compose it against the final
+    /// committed camera transform in <c>RenderScene</c>.
+    /// </summary>
+    public int TagMatrix(int edict, int tagIndex, out BoneMatrix matrix, out bool isViewModel, bool applyViewTransform = true)
     {
         matrix = BoneMatrix.Identity;
+        isViewModel = false;
         if (_host is not { } host) return 3;
         QcVm vm = host.Vm;
         if (edict == 0) return 1;
         if ((uint)edict >= (uint)vm.NumEdicts || vm.IsFree(edict)) return 2;
         LegacyModel? rootModel = LoadFor(host, edict);
         if (rootModel is null) return 3;
-        return TagMatrixWithModel(host, edict, tagIndex, rootModel, out matrix, out _, out _, out _);
+        return TagMatrixWithModel(host, edict, tagIndex, rootModel, out matrix, out _, out _, out _, out isViewModel, applyViewTransform);
     }
 
     private int TagMatrixWithModel(CsqcHost host, int edict, int tagIndex, LegacyModel? firstModel,
-        out BoneMatrix matrix, out BoneMatrix firstLocal, out int firstParent, out string? firstName)
+        out BoneMatrix matrix, out BoneMatrix firstLocal, out int firstParent, out string? firstName,
+        out bool isViewModel, bool applyViewTransform)
     {
         matrix = BoneMatrix.Identity;
         firstLocal = BoneMatrix.Identity;
         firstParent = 0;
         firstName = null;
+        isViewModel = false;
         QcVm vm = host.Vm;
         CsqcFieldOffsets f = host.Fields;
 
@@ -359,7 +409,8 @@ public sealed class FormatLegacyModels : ILegacyModels
         }
 
         // "RENDER_VIEWMODEL magic": the root of the chain is drawn relative to the view.
-        if ((QcVm.FloatToInt(vm.PeekFieldFloat(edict, f.RenderFlags)) & RfViewModel) != 0)
+        isViewModel = (QcVm.FloatToInt(vm.PeekFieldFloat(edict, f.RenderFlags)) & RfViewModel) != 0;
+        if (isViewModel && applyViewTransform)
         {
             (QcVector origin, QcVector angles) = View?.Invoke() ?? default;
             result = BoneMatrix.Concat(FromQuakeEntity(V(origin), V(angles), 1), result);

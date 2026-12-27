@@ -8,7 +8,7 @@ using VortexArena.Common.Atmosphere;
 namespace VortexArena.Game.Atmosphere;
 
 /// <summary>The shelter map on the graphics card.</summary>
-internal readonly record struct ShelterTextures(ImageTexture? Top, ImageTexture? Low, ImageTexture? Ground, Vector4 Rect)
+internal readonly record struct ShelterTextures(ImageTexture? Top, ImageTexture? Low, ImageTexture? Gap, ImageTexture? Ground, Vector4 Rect)
 {
     public static ShelterTextures From(SkyExposure map)
     {
@@ -20,10 +20,17 @@ internal readonly record struct ShelterTextures(ImageTexture? Top, ImageTexture?
         for (int i = 0; i < srcGround.Length; i++)
             dstHalf[i] = (Half)srcGround[i];
 
-        using Image top = Image.CreateFromData(map.Width, map.Height, false, Image.Format.Rf, MemoryMarshal.AsBytes(map.Top.AsSpan()).ToArray());
+        // The highest point of each block goes in the mipmaps, for the long steps towards the wind.
+        byte[] topChain = GC.AllocateUninitializedArray<byte>((map.Top.Length + map.Peaks.Length) * sizeof(float));
+        Span<float> chain = MemoryMarshal.Cast<byte, float>(topChain.AsSpan());
+        map.Top.CopyTo(chain);
+        map.Peaks.CopyTo(chain[map.Top.Length..]);
+        using Image top = Image.CreateFromData(map.Width, map.Height, map.Peaks.Length > 0, Image.Format.Rf, topChain);
+        using Image gap = Image.CreateFromData(map.Width, map.Height, false, Image.Format.Rgh, MemoryMarshal.AsBytes(map.Gap.AsSpan()).ToArray());
         using Image low = Image.CreateFromData(map.Width, map.Height, false, Image.Format.R8, map.Low);
         using Image ground = Image.CreateFromData(map.GroundWidth, map.GroundHeight, false, Image.Format.Rh, groundHalf);
-        return new ShelterTextures(ImageTexture.CreateFromImage(top), ImageTexture.CreateFromImage(low), ImageTexture.CreateFromImage(ground),
+        return new ShelterTextures(ImageTexture.CreateFromImage(top), ImageTexture.CreateFromImage(low), ImageTexture.CreateFromImage(gap),
+            ImageTexture.CreateFromImage(ground),
             new Vector4(map.Origin.X, map.Origin.Y, map.Cell, 1f));
     }
 }
@@ -31,7 +38,7 @@ internal readonly record struct ShelterTextures(ImageTexture? Top, ImageTexture?
 /// <summary>A material that only sends the values that changed.</summary>
 internal sealed class AtmoMaterial
 {
-    private static readonly StringName TopName = "top_map", LowName = "low_map", GroundName = "ground_map", RectName = "map_rect", NoiseName = "noise";
+    private static readonly StringName TopName = "top_map", LowName = "low_map", GapName = "gap_map", GroundName = "ground_map", RectName = "map_rect", NoiseName = "noise";
 
     private readonly StringName[] _names;
     private readonly Vector4[] _known;
@@ -72,6 +79,7 @@ internal sealed class AtmoMaterial
             return;
         Material.SetShaderParameter(TopName, s.Top!);
         Material.SetShaderParameter(LowName, s.Low!);
+        Material.SetShaderParameter(GapName, s.Gap!);
         Material.SetShaderParameter(GroundName, s.Ground!);
         Material.SetShaderParameter(RectName, s.Top is null ? new Vector4(0, 0, 8, 0) : s.Rect);
     }
@@ -108,7 +116,7 @@ internal sealed class AtmoMaterial
 internal sealed class GroundPass
 {
     private static readonly StringName MirrorName = "mirror";
-    private readonly AtmoMaterial _m = new(-128, "ground", "3:cover_tint", "3:water_tint", "3:glow_tint", "3:sky_light");
+    private readonly AtmoMaterial _m = new(-128, "ground", "3:cover_tint", "3:water_tint", "3:glow_tint", "3:sky_light", "3:slant", "3:air", "tide");
     private Texture? _mirror;
 
     public MeshInstance3D Node { get; }
@@ -131,14 +139,17 @@ internal sealed class GroundPass
             _m.Material.SetShaderParameter(MirrorName, _mirror = mirror);
         // Rings come from the drops that fall now, not from the preset alone.
         var kind = (PrecipKind)v.GetChoice(WeatherView.Fall);
-        bool drops = kind is PrecipKind.Rain or PrecipKind.AcidRain or PrecipKind.Sleet or PrecipKind.Hail;
-        float ripples = drops ? v.Get(WeatherView.Ripples) * MathF.Min(v.Get(WeatherView.Amount) * 4f, 1f) : 0f;
+        float ripples = WeatherMotion.IsDrops(kind) ? v.Get(WeatherView.Ripples) * MathF.Min(v.Get(WeatherView.Amount) * 4f, 1f) : 0f;
         Vector3 water = AtmosphereHost.Linear(v.GetColor(WeatherView.WaterTint));
         _m.Set(0, new Vector4(wet, puddles, ripples, cover));
         _m.Set(1, AtmosphereHost.Linear(v.GetColor(WeatherView.CoverTint)));
         _m.Set(2, water);
         _m.Set(3, water * (v.Get(WeatherView.Glow) * 1.6f));
         _m.Set(4, light);
+        _m.Set(5, f.Ground.Slant);
+        float pace = MathF.Sqrt(f.Wind.X * f.Wind.X + f.Wind.Z * f.Wind.Z);
+        _m.Set(6, pace > 1f ? new Vector3(f.Wind.X / pace, f.Wind.Z / pace, MathF.Min(pace / (16f * WeatherView.UnitsPerMetre), 1.3f)) : new Vector3(1f, 0f, 0f));
+        _m.Set(7, f.Ground.TideVector);
         _m.Sent();
     }
 }
@@ -173,7 +184,7 @@ internal enum FallKind { None = -1, Rain, Snow, Hail, Ash, Ember, Dust, Leaf, Pe
 /// <summary>One box of falling pieces around the viewer.</summary>
 internal sealed class FallLayer
 {
-    private static readonly StringName KindName = "kind", BoxName = "box", HollowName = "hollow";
+    private static readonly StringName KindName = "kind", BoxName = "box", HollowName = "hollow", StepsName = "reach_steps";
 
     /// <param name="Speed">Metres per second downward.</param>
     /// <param name="Share">Pieces compared with rain.</param>
@@ -183,10 +194,10 @@ internal sealed class FallLayer
 
     private static readonly Nature[] Natures =
     [
-        new(14f, 1f, 1000f, 2500f, 0.44f, true),       // rain
-        new(1.5f, 1.5f, 1000f, 2500f, 0.92f, true),      // snow
-        new(17f, 0.35f, 1000f, 2500f, 0.9f, true),     // hail
-        new(0.9f, 1.5f, 1000f, 2500f, 0.9f, true),     // ash
+        new(WeatherMotion.RainFall, 1f, 1000f, 2500f, 0.44f, true),       // rain
+        new(WeatherMotion.SnowFall, 1.5f, 1000f, 2500f, 0.92f, true),      // snow
+        new(WeatherMotion.HailFall, 0.35f, 1000f, 2500f, 0.9f, true),     // hail
+        new(WeatherMotion.AshFall, 1.5f, 1000f, 2500f, 0.9f, true),     // ash
         new(-1.3f, 0.35f, 1000f, 2500f, 0.95f, false), // ember
         new(0.15f, 0.12f, 1250f, 2500f, 0.8f, true),   // dust
         new(1.4f, 0.10f, 1250f, 2500f, 1f, true),      // leaf
@@ -199,6 +210,7 @@ internal sealed class FallLayer
     private readonly int _salt;
     private FallKind _kind = FallKind.None;
     private double _fallen;
+    private int _steps;
 
     public MultiMeshInstance3D Node { get; }
 
@@ -233,6 +245,8 @@ internal sealed class FallLayer
             _m.Material.SetShaderParameter(BoxName, box);
             _m.Material.SetShaderParameter(HollowName, far ? 0.16f : 0f);
         }
+        if (_steps != f.ReachSteps)
+            _m.Material.SetShaderParameter(StepsName, _steps = f.ReachSteps);
         _fallen += down * f.Delta;
         _fallen -= Math.Floor(_fallen / (box * 8.0)) * box * 8.0;
 
@@ -253,7 +267,7 @@ internal sealed class FallLayer
 /// <summary>Splashes where drops land.</summary>
 internal sealed class SplashLayer
 {
-    private readonly AtmoMaterial _m = new(1, "tint", "3:shape");
+    private readonly AtmoMaterial _m = new(1, "tint", "3:shape", "3:slant");
     private readonly MultiMesh _mesh;
 
     public MultiMeshInstance3D Node { get; }
@@ -279,7 +293,8 @@ internal sealed class SplashLayer
         _m.Use(AtmoShaders.Get("weather_splash", ""));
         Vector3 c = AtmosphereHost.Linear(f.Values.GetColor(WeatherView.Tint)) * light;
         _m.Set(0, new Vector4(c.X, c.Y, c.Z, 0.55f));
-        _m.Set(1, new Vector3(900f, MathF.Min(f.Values.Get(WeatherView.Size), 1.8f), 0f));
+        _m.Set(1, new Vector3(900f, MathF.Min(f.Values.Get(WeatherView.Size), 1.8f), f.ReachSteps));
+        _m.Set(2, f.Ground.Slant);
         _m.Sent();
     }
 }

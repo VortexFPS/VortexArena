@@ -76,14 +76,14 @@ public static class MenuBuiltinTable
     };
 
     /// <summary>
-    /// vm_m_extensions[]: what checkextension answers true for. As the C has it, with three removed
-    /// because this host does not have what they name: DP_CRYPTO (no d0_blind_id: the crypto builtins
-    /// answer "no key"), DP_CINEMATIC_DPV (no video playback) and DP_QC_RENDER_SCENE (the menu table's
-    /// scene builtins are NULL in the C too; the name is in its list by oversight).
+    /// vm_m_extensions[]: what checkextension answers true for. <c>DP_CRYPTO</c> and
+    /// <c>DP_QC_DIGEST_SHA256</c> are advertised via the pure-C# <c>d0_blind_id</c> engine; only
+    /// <c>DP_CINEMATIC_DPV</c> (no video playback) and <c>DP_QC_RENDER_SCENE</c> (scene builtins are NULL
+    /// in the C too) remain omitted.
     /// </summary>
     public static readonly string[] Extensions =
     {
-        "BX_WAL_SUPPORT", "DP_COVERAGE", "DP_CSQC_BINDMAPS", "DP_GFX_FONTS", "DP_GFX_FONTS_FREETYPE", "DP_UTF8",
+        "BX_WAL_SUPPORT", "DP_COVERAGE", "DP_CRYPTO", "DP_CSQC_BINDMAPS", "DP_GFX_FONTS", "DP_GFX_FONTS_FREETYPE", "DP_UTF8",
         "DP_FONT_VARIABLEWIDTH", "DP_MENU_EXTRESPONSEPACKET", "DP_QC_ASINACOSATANATAN2TAN", "DP_QC_AUTOCVARS", "DP_QC_CMD",
         "DP_QC_CRC16", "DP_QC_CVAR_TYPE", "DP_QC_CVAR_DESCRIPTION", "DP_QC_DIGEST", "DP_QC_DIGEST_SHA256",
         "DP_QC_FINDCHAIN_TOFIELD", "DP_QC_I18N", "DP_QC_LOG", "DP_QC_SPRINTF", "DP_QC_STRFTIME", "DP_QC_STRINGBUFFERS",

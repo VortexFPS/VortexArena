@@ -56,7 +56,7 @@ public sealed class CommandReplies
     /// reporting nothing. Native splits long lists over several lines and reports a remainder if the list
     /// exceeds the page budget.</para>
     /// </summary>
-    internal string GetMaplist()
+    public string GetMaplist()
     {
         // Resolve the same input tiers as rotation. An explicitly configured list remains visible
         // as configured until rotation initialization drops it if every entry is unusable.
@@ -96,12 +96,35 @@ public sealed class CommandReplies
 
     /// <summary>
     /// QC <c>getlsmaps()</c>: "^7Maps available (N): &lt;colorized catalog&gt;" over every installed map that
-    /// supports the current gametype. A host without an installed catalog falls back to the rotation cvar.
-    /// The map editor opens any map and no map file names it as a gametype, so there the list is every map.
+    /// supports <paramref name="requestedGametype"/> (or the current gametype when omitted; <c>all</c>/<c>*</c>
+    /// lists every installed map). A host without an installed catalog falls back gracefully to the rotation
+    /// catalog (<see cref="MapRotation.AllowedMaps"/>) and then <c>g_maplist</c> / <c>maplist.txt</c>.
+    /// The map editor opens any map and no map file names it as a gametype, so there the default is every map.
     /// </summary>
-    internal string GetLsmaps()
+    public string GetLsmaps(string? requestedGametype = null)
     {
-        string mode = _world.GameType is EditorMode ? "" : _world.CatalogGametype;
+        string mode;
+        string? recordMode;
+        if (!string.IsNullOrWhiteSpace(requestedGametype))
+        {
+            string trimmed = requestedGametype.Trim();
+            if (trimmed == "*" || trimmed.Equals("all", System.StringComparison.OrdinalIgnoreCase))
+            {
+                mode = "";
+                recordMode = "";
+            }
+            else
+            {
+                mode = GameTypes.ByName(trimmed)?.NetName ?? trimmed.ToLowerInvariant();
+                recordMode = mode;
+            }
+        }
+        else
+        {
+            mode = _world.GameType is EditorMode ? "" : _world.CatalogGametype;
+            recordMode = Mode;
+        }
+
         if (MapCatalogReply is { } catalog)
         {
             // The gametype the filter is against — QC MapInfo_CheckMap against MapInfo_CurrentGametype.
@@ -109,8 +132,22 @@ public sealed class CommandReplies
             catch (System.Exception) { /* a broken host seam must not take the command down; fall through */ }
         }
 
-        var maps = RecordMapCatalog?.Invoke(mode) ?? SplitWords(Cvars.String("g_maplist"));
-        return FormatMapCatalog(maps, Mode);
+        IReadOnlyList<string> maps;
+        if (RecordMapCatalog is { } recordCatalog)
+        {
+            maps = recordCatalog(mode);
+        }
+        else
+        {
+            // Graceful fallback when RecordMapCatalog was not wired: prefer the host's installed-map rotation
+            // catalog so installed maps are not hidden, then fall back to g_maplist / maplist.txt.
+            IReadOnlyList<string> allowed = _world.Rotation.AllowedMaps?.Invoke() ?? System.Array.Empty<string>();
+            maps = allowed.Count > 0
+                ? allowed
+                : MapListStore.Resolve(static () => System.Array.Empty<string>());
+        }
+
+        return FormatMapCatalog(maps, recordMode);
     }
 
     public const int LsmapsMax = 250;

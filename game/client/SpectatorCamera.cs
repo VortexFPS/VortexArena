@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using Godot;
 using VortexArena.Common.Services;
 using VortexArena.Engine.Console;
+using VortexArena.Engine.Simulation;
 using NVec3 = System.Numerics.Vector3;
 
 namespace VortexArena.Game.Client;
@@ -17,7 +18,8 @@ namespace VortexArena.Game.Client;
 ///         speeds up, the +jump/+crouch binds fly up/down.</item>
 ///   <item><b>Follow</b> — <c>F</c> cycles through the recorded players (provider-fed from the client's decoded
 ///         entity stream); the camera orbits the target at a fixed chase distance, mouse-look picks the angle;
-///         pressing <c>F</c> past the last target returns to FreeFly.</item>
+///         pressing <c>F</c> past the last target returns to FreeFly. Walls stop the camera, so it never looks at
+///         the player from inside or behind one.</item>
 /// </list>
 ///
 /// The camera position is critically-damped toward its goal (<see cref="SmoothingRate"/>) so switching targets
@@ -131,6 +133,7 @@ public sealed partial class SpectatorCamera : Camera3D
     {
         if (!Current)
             return;
+        using var scope = FrameProfiler.Scope("spectatorcam");
         float dt = (float)delta;
 
         RotationDegrees = new Vector3(_pitchDeg, _yawDeg, 0f);
@@ -145,11 +148,17 @@ public sealed partial class SpectatorCamera : Camera3D
             CycleFollowTarget();
         }
 
+        float blend = _seeded ? 1f - Mathf.Exp(-SmoothingRate * dt) : 1f;
         if (_followNetId != 0 && TryResolveFollowTarget(out NVec3 targetQuake))
         {
             // Chase: sit ChaseDistance behind the view direction from the target's head, so mouse-look orbits.
-            Vector3 eye = Coords.ToGodot(targetQuake + new NVec3(0f, 0f, EyeHeight));
-            _goalPos = eye + basis.Z * ChaseDistance + Vector3.Up * ChaseHeight;
+            NVec3 eye = targetQuake + new NVec3(0f, 0f, EyeHeight);
+            NVec3 goal = Coords.ToQuake(Coords.ToGodot(eye) + basis.Z * ChaseDistance + Vector3.Up * ChaseHeight);
+            NVec3 at = FollowCameraCollision.Step(ChaseCamera.WorldSweep, eye, Coords.ToQuake(GlobalPosition), goal, blend);
+            // Free flight takes over from where the camera is, not from a goal that may be inside a wall.
+            _goalPos = GlobalPosition = Coords.ToGodot(at);
+            _seeded = true;
+            return;
         }
         else
         {
@@ -183,7 +192,6 @@ public sealed partial class SpectatorCamera : Camera3D
         }
 
         // Critically-damped glide toward the goal (frame-rate independent) — the "no jarring cuts" contract.
-        float blend = 1f - Mathf.Exp(-SmoothingRate * dt);
         GlobalPosition = GlobalPosition.Lerp(_goalPos, blend);
     }
 

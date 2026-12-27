@@ -300,7 +300,7 @@ public class LoadingScreenModelTests
     [Fact]
     public void A_Large_Picture_Is_Taken_Before_The_Small_One()
     {
-        string[] order = { "maps/previews/boil", "maps/boil_preview", "maps/boil", "levelshots/boil" };
+        string[] order = { "maps/previews/boil", "maps/previews/boil_preview", "maps/boil_preview", "maps/boil", "levelshots/boil" };
         Assert.Equal(order, MapPreview.Candidates("boil"));
         for (int i = 0; i < order.Length; i++)
         {

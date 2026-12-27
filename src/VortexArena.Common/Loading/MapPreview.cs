@@ -25,7 +25,7 @@ public static class MapPreview
         string name = CleanName(map);
         return name.Length == 0
             ? Array.Empty<string>()
-            : new[] { "maps/previews/" + name, "maps/" + name + "_preview", "maps/" + name, "levelshots/" + name };
+            : new[] { "maps/previews/" + name, "maps/previews/" + name + "_preview", "maps/" + name + "_preview", "maps/" + name, "levelshots/" + name };
     }
 
     /// <summary>The first candidate that <paramref name="resolve"/> (name without extension to real path, or null) knows.</summary>

@@ -477,7 +477,12 @@ public partial class VxTable : Control
     /// <param name="Width">Design units, or 0 to share what is left over.</param>
     public readonly record struct Column(string Title, float Width, int Align = -1, int SortKey = 0);
 
-    public delegate void CellPainter(VxTable t, int row, int col, Rect2 cell, bool selected);
+    /// <summary>How much of the finish's accent is in the picked row's ground.</summary>
+    private const float SelectedTint = 0.24f;
+
+    /// <param name="onLight">The cell lies on a light ground and wants dark ink. No row does: the picked one is dark too,
+    /// so every cell keeps its bright inks. A page that wants to mark the picked row's text asks <see cref="Selected"/>.</param>
+    public delegate void CellPainter(VxTable t, int row, int col, Rect2 cell, bool onLight);
 
     public Column[] Columns = Array.Empty<Column>();
     public CellPainter? Cell;
@@ -666,7 +671,7 @@ public partial class VxTable : Control
     public override void _Draw()
     {
         float headH = HeadH;
-        // With the keyboard somewhere else on the page the row stays marked, but quietly: only one white bar is "here".
+        // With the keyboard somewhere else on the page the row stays marked, but quietly: only one framed row is "here".
         bool here = !Vx.KeyNav || HasFocus();
         int first = RowOf(_scroll), last = _count == 0 ? -1 : RowOf(_scroll + ViewH);
         for (int r = first; r <= last; r++)
@@ -675,7 +680,14 @@ public partial class VxTable : Control
             var box = new Rect2(0f, y, Size.X - (MaxScroll > 0f ? BarW * 1.5f : 0f), rowH);
             if (!Picks(r)) { Heading?.Invoke(this, r, box); continue; }
             bool sel = r == _selected && here;
-            if (sel) DrawRect(box, Vx.Frost);
+            if (sel)
+            {
+                // A dark ground tinted with the accent, never a bright one: names with Quake letters are drawn by the
+                // game's own text, which outlines every letter in black, and dark ink inside that outline is a smudge.
+                DrawRect(box, new Color(Vx.Solid, 1f).Lerp(new Color(Vx.Blue, 1f), SelectedTint));
+                DrawRect(box.Grow(-0.5f), Vx.A(Vx.Blue, 0.7f), false, 1f);
+                DrawRect(new Rect2(box.Position, new Vector2(Vx.L(5), box.Size.Y)), Vx.Blue);
+            }
             else if (r == _selected)
             {
                 DrawRect(box, Vx.Light(0.14f));
@@ -684,7 +696,7 @@ public partial class VxTable : Control
             else if (r == _over) DrawRect(box, Vx.Light(0.10f));
             if (!sel) DrawRect(new Rect2(box.Position.X, box.End.Y - 1f, box.Size.X, 1f), Vx.Light(0.09f));
             for (int c = 0; c < Columns.Length; c++)
-                Cell?.Invoke(this, r, c, ColumnBox(c, y, rowH), sel);
+                Cell?.Invoke(this, r, c, ColumnBox(c, y, rowH), false);
         }
         if (_count == 0 && Empty.Length > 0)
             Vx.Text(this, 0f, headH + Vx.F(70), Empty, Vx.Face.Medium, 21f, Vx.Muted, Size.X, 0);

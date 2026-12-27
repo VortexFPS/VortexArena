@@ -366,11 +366,13 @@ public sealed partial class FakeShadowRenderer : Node3D
     {
         _casters.Clear();
         bool drawUnavailableAsGhost = _cvGhostItems > 0.001f;
+        if (Api.Entities is null)
+            return;
         float radius = MathF.Max(1024f, throwDist * 4f);
         Api.Entities.FindInRadius(eye, radius, _scratch);
         foreach (Entity e in _scratch)
         {
-            if (!VortexArena.Engine.Collision.FakeShadowTrace.IsValidCaster(e, drawUnavailableAsGhost))
+            if (e is null || !VortexArena.Engine.Collision.FakeShadowTrace.IsValidCaster(e, drawUnavailableAsGhost))
                 continue;
             NVec3 size = e.Maxs - e.Mins;
             _casters.Add(new Caster
@@ -402,7 +404,7 @@ public sealed partial class FakeShadowRenderer : Node3D
     private readonly List<Entity> _scratch = new();
 
     /// <summary>Players and pickups ground; everything else does not (see CollectCasters).</summary>
-    private static bool IsCaster(string cn)
+    internal static bool IsCaster(string? cn)
         => VortexArena.Engine.Collision.FakeShadowTrace.IsCasterClass(cn);
 
     /// <summary>

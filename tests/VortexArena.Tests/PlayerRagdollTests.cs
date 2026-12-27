@@ -330,4 +330,34 @@ public partial class PlayerRagdollTests
         Vector3 pelvis = doll.Corpse.Body.Solver.Bodies[R.Pelvis].At;
         Assert.InRange(pelvis.Length(), 0f, 60f);
     }
+
+    [Theory]
+    [InlineData(185.0f, 63.7f, 150f, -150f)] // oblique ray clips upper tread (z=60) while ball is left of x=188 and clear of corner
+    [InlineData(185.4f, 63.6f, 120f, -240f)] // oblique ray clips vertical riser (x=188) while ball is above z=60 and clear of corner
+    public void Oblique_hit_past_a_step_corner_does_not_invent_phantom_penetration(float startX, float startZ, float vx, float vz)
+    {
+        var script = PlayerMotionScript.Named("dieplaces"); // stair step rises from z=48 to z=60 at x=188
+        var bodies = new[]
+        {
+            new RagdollSolver.Body
+            {
+                At = new Vector3(startX, 0f, startZ),
+                Velocity = new Vector3(vx, 0f, vz),
+                Turn = Quaternion.Identity,
+                InvMass = 1f / 10f,
+                InvInertia = new Vector3(1f / 40f),
+            },
+        };
+        var balls = new[] { new RagdollSolver.Ball { Body = 0, Radius = 4.4f, Friction = 0.6f } };
+        var solver = new RagdollSolver(bodies, Array.Empty<RagdollSolver.Joint>(), balls, Array.Empty<RagdollSolver.Pair>())
+        {
+            Gravity = Vector3.Zero,
+            Drag = 0f,
+            SpinDrag = 0f,
+        };
+        float before = solver.Energy();
+        solver.Advance(script.Solid);
+        float after = solver.Energy();
+        Assert.True(after <= before + 1f, $"gained phantom energy past step corner: {before:0} -> {after:0}");
+    }
 }

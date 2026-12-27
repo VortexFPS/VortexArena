@@ -109,6 +109,7 @@ public sealed partial class MenuStage : Node3D
         // Own a private AssetLoader so StageResources.FreeResources() can release menu VRAM on leaving the
         // menu without touching MenuState.SharedAssets.
         _assets = new AssetLoader(SharedVfs);
+        Own(_lens);
         string json = DefFile is not null ? System.IO.File.ReadAllText(DefFile)
             : System.Text.Encoding.UTF8.GetString(SharedVfs.ReadBytes(DefPath));
         _def = StageDef.Parse(json);
@@ -1053,9 +1054,15 @@ public sealed partial class MenuStage : Node3D
                         Material mat = relit ?? src;
                         if (relit is not null)
                         {
+                            // ResolveStageFallbackMaterial constructs uncached LightmapShader/DpSurfaceShader
+                            // materials holding native Ref<Texture2D> to the lightmap/deluxe atlases and diffuse
+                            // companions; track replaced originals so StageResources.FreeLater disposes them
+                            // instead of leaving them in Gen-2 pinning VRAM after MenuStage exits.
+                            if (!ReferenceEquals(relit, src))
+                                Own(src);
                             if (opaqueSurfIdx >= RenderingServer.MaxMeshSurfaces)
                                 FlushOpaqueFallback();
-                            opaqueFbMesh ??= new ArrayMesh();
+                            opaqueFbMesh ??= Own(new ArrayMesh());
                             MapLoader.AddStageFallbackSurface(opaqueFbMesh, in fb.Data);
                             opaqueFbMesh.SurfaceSetMaterial(opaqueSurfIdx++, mat);
                             if (fb.Data.Indices.Length > 0 && fb.Data.Positions.Length > 0)

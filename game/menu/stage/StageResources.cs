@@ -212,9 +212,18 @@ public sealed partial class MenuStage
     /// <summary>Free resources a few at a time, so that no frame is late for it.</summary>
     private static async Task<int> DisposeAll(SceneTree tree, HashSet<Resource> all)
     {
+        // Dispose owners before the textures they reference (meshes/multimeshes -> materials/env -> textures/other)
+        // so native RefCounted drops hit 0 deterministically without depending on HashSet iteration order.
+        var ordered = new List<Resource>(all.Count);
+        foreach (Resource r in all)
+            if (r is Mesh or MultiMesh) ordered.Add(r);
+        foreach (Resource r in all)
+            if (r is Material or Godot.Environment or Sky) ordered.Add(r);
+        foreach (Resource r in all)
+            if (r is not (Mesh or MultiMesh or Material or Godot.Environment or Sky)) ordered.Add(r);
         int count = 0;
         ulong deadline = Time.GetTicksMsec() + 4;
-        foreach (Resource r in all)
+        foreach (Resource r in ordered)
         {
             // PlayerModel frees some of its own on the way out.
             if (!IsInstanceValid(r)) continue;

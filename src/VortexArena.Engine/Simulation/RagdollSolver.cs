@@ -233,12 +233,12 @@ internal sealed class RagdollSolver
                 float reach = ball.Radius + Skin, far = going.Length();
                 bool inside = false;
                 if (far > 0.25f)
-                    inside = Probe(trace, at, at + going * ((far + reach) / far), planes, ref count);
+                    inside = Probe(trace, at, at + going * ((far + reach) / far), planes, ref count, reach);
                 if (!inside)
                     inside = Probe(trace, at, at - new Vector3(0, 0, reach + MathF.Max(0f, -going.Z)), planes, ref count);
                 for (int k = 0; k < had && !inside && count < PlanesPerBall; k++)
                     if (held[k].Z < 0.99f)
-                        Probe(trace, at, at - held[k] * (reach + 1f), planes, ref count);
+                        Probe(trace, at, at - held[k] * (reach + 1f), planes, ref count, reach);
                 if (inside)
                 {
                     // Pushed into something. Whatever stands between it and the middle of its body is what it went through.
@@ -256,12 +256,38 @@ internal sealed class RagdollSolver
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private bool Probe(RagdollTrace trace, Vector3 from, Vector3 to, Span<Plane> planes, ref int count)
+    private bool Probe(RagdollTrace trace, Vector3 from, Vector3 to, Span<Plane> planes, ref int count, float obliqueReach = 0f)
     {
         RagdollHit hit = trace(from + Offset, to + Offset, out Vector3 point, out Vector3 normal);
         if (hit == RagdollHit.Inside) return true;
         if (hit == RagdollHit.Clear || count >= PlanesPerBall || normal.LengthSquared() < 0.5f) return false;
-        var plane = new Plane { Normal = normal, Distance = Vector3.Dot(point - Offset, normal) };
+        Vector3 hitLocal = point - Offset;
+        if (obliqueReach > 0f)
+        {
+            // An oblique ray can clip past a convex edge (such as a stair riser or ledge) and hit a face that does
+            // not extend directly behind the ball. Keeping that face's infinite plane invents phantom depth in open
+            // air and launches the body; verify straight along -normal and fall back to the radial contact normal
+            // through the hit point when no matching face sits behind the ball.
+            Vector3 rel = from - hitLocal;
+            float perp = Vector3.Dot(rel, normal);
+            float bound = MathF.Max(0f, perp) + 0.05f;
+            if (perp < obliqueReach && rel.LengthSquared() > bound * bound)
+            {
+                Vector3 worldFrom = from + Offset;
+                RagdollHit behind = trace(worldFrom, worldFrom - normal * (MathF.Max(0f, perp) + 0.25f), out Vector3 pPt, out Vector3 pNorm);
+                if (behind == RagdollHit.Surface && Vector3.Dot(pNorm, normal) > 0.98f && MathF.Abs(Vector3.Dot(pPt - point, normal)) < 0.25f)
+                {
+                    hitLocal = pPt - Offset;
+                    normal = pNorm;
+                }
+                else if (behind != RagdollHit.Inside)
+                {
+                    float dist = rel.Length();
+                    if (dist > 1e-4f) normal = rel / dist;
+                }
+            }
+        }
+        var plane = new Plane { Normal = normal, Distance = Vector3.Dot(hitLocal, normal) };
         for (int k = 0; k < count; k++)
             if (Vector3.Dot(planes[k].Normal, normal) > 0.98f)
             {

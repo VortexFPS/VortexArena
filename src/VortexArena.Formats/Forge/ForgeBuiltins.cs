@@ -46,8 +46,8 @@ public sealed class ForgeBuiltins : IGeneratedFiles
     /// other painting), or players keep the compressed copies of the old ones.</summary>
     private const int Art = 1;
 
-    private const int KeptModels = 3,
-        KeptSheets = 3;
+    private const int KeptModels = 10,
+        KeptSheets = 6;
     private const string PortraitFile = ".iqm_0.png";
     private static readonly string[] Suffixes = ["", "_norm", "_orm", "_glow", "_shirt", "_pants"];
     private static readonly string[] Levels = ["", "_lod1", "_lod2"];

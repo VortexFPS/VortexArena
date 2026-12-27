@@ -1324,13 +1324,48 @@ public sealed partial class NetGame : Node3D
         _lastLoadYieldTicks = System.Diagnostics.Stopwatch.GetTimestamp();
     }
 
-    /// <summary>Player models known at t=0 (stock default + local pick + bots.txt roster) so
+    /// <summary>True when a player model can be precached quickly on the loading screen (non-Forge models,
+    /// Forge models already parsed in memory, Forge models whose primary armor DDS cache already sits on disk,
+    /// or any model when slow BC7 compression is off). Cold Forge bot models under BC7 stream cleanly off-thread
+    /// via BackgroundAssetStreamer (pure-managed Bc7Mode6Encoder) after spawn instead of blocking the loading bar
+    /// at 84% for minutes.</summary>
+    private bool IsForgeModelReadyForPrecache(string modelPath)
+    {
+        if (!VortexArena.Common.Gameplay.ForgeModels.IsBuiltin(modelPath)
+            && !VortexArena.Common.Gameplay.ForgeModels.IsPack(modelPath))
+            return true;
+        if (_assets is not null && _assets.HasSkeletalParse(modelPath))
+            return true;
+        if (!VortexArena.Game.Loaders.AssetSystem.SlowEncoder)
+            return true;
+        if (VortexArena.Common.Gameplay.ForgeModels.IsBuiltin(modelPath)
+            && _vfs is not null
+            && VortexArena.Formats.Forge.ForgeBuiltins.Of(_vfs) is { } builtins)
+        {
+            string cacheDir = VortexArena.Formats.Vfs.VirtualFileSystem.DdsCacheDir;
+            if (cacheDir.Length > 0)
+            {
+                try
+                {
+                    string armorMat = builtins.Material(modelPath, VortexArena.Formats.Forge.ForgeMesh.Armor);
+                    string rel = System.IO.Path.Combine(cacheDir, armorMat.Replace('/', System.IO.Path.DirectorySeparatorChar)) + ".dds";
+                    string full = System.IO.Path.Combine(_assets?.Assets.DdsCacheRoot ?? UserPaths.GameDir, rel);
+                    if (System.IO.File.Exists(full))
+                        return true;
+                }
+                catch { }
+            }
+        }
+        return false;
+    }
+
+    /// <summary>Player models known at t=0 (default Forge model + local pick + warm bot models) so
     /// <see cref="LoadPrewarmer"/> can parse &amp; warm them during map boot.</summary>
     private System.Collections.Generic.HashSet<string> InitialPlayerModelPrewarmSet()
     {
         var models = new System.Collections.Generic.HashSet<string>(System.StringComparer.OrdinalIgnoreCase)
         {
-            "models/player/erebus.iqm",
+            VortexArena.Common.Gameplay.ForgeModels.Default,
         };
         string local = _sharedCvars?.GetString("_cl_playermodel") ?? string.Empty;
         if (!string.IsNullOrEmpty(local))
@@ -1353,7 +1388,11 @@ public sealed partial class NetGame : Node3D
                             continue;
                         string[] cols = line.Split('\t');
                         if (cols.Length > 1 && !string.IsNullOrWhiteSpace(cols[1]))
-                            models.Add($"models/player/{cols[1].Trim()}.iqm");
+                        {
+                            string bm = $"models/player/{cols[1].Trim()}.iqm";
+                            if (IsForgeModelReadyForPrecache(bm))
+                                models.Add(bm);
+                        }
                     }
                 }
                 catch { }
@@ -1366,7 +1405,7 @@ public sealed partial class NetGame : Node3D
     {
         var skins = new System.Collections.Generic.HashSet<(string Model, int Skin)>
         {
-            ("models/player/erebus.iqm", 0),
+            (VortexArena.Common.Gameplay.ForgeModels.Default, 0),
         };
         string local = _sharedCvars?.GetString("_cl_playermodel") ?? string.Empty;
         int localSkin = _sharedCvars is not null ? Math.Clamp((int)_sharedCvars.GetFloat("_cl_playerskin"), 0, 255) : 0;
@@ -1389,11 +1428,14 @@ public sealed partial class NetGame : Node3D
                         string[] cols = line.Split('\t');
                         if (cols.Length > 1 && !string.IsNullOrWhiteSpace(cols[1]))
                         {
+                            string bm = $"models/player/{cols[1].Trim()}.iqm";
+                            if (!IsForgeModelReadyForPrecache(bm))
+                                continue;
                             int bSkin = cols.Length > 2 && int.TryParse(cols[2].Trim(),
                                 System.Globalization.NumberStyles.Integer,
                                 System.Globalization.CultureInfo.InvariantCulture, out int parsedSkin)
                                 ? Math.Clamp(parsedSkin, 0, 255) : 0;
-                            skins.Add(($"models/player/{cols[1].Trim()}.iqm", bSkin));
+                            skins.Add((bm, bSkin));
                         }
                     }
                 }
@@ -3418,6 +3460,10 @@ public sealed partial class NetGame : Node3D
         }
         using (LoadTimeline.Phase("render.clientworld"))
             AddChild(_render);
+        // SetupRender runs after StartListenServer on initial boot, so wire the server simulation gate
+        // onto FakeShadows here as well (StartListenServer only saw _render == null).
+        if (_simGate is not null && _render.FakeShadows is not null)
+            _render.FakeShadows.EntityReadGate = _simGate;
 
         // The background asset streamer (S1) — created unconditionally (not just for the idle warm) because the
         // LIVE player-model resolve streams through it: parse on the thread pool, Godot build under the per-frame
@@ -4015,6 +4061,8 @@ public sealed partial class NetGame : Node3D
         if (_serverWorld is not null)
         {
             _musicPlayer.EntityList = _serverWorld.Services.EntityTable.All;
+            if (_simGate is not null)
+                _musicPlayer.SimGate = _simGate;
             // The server time is needed for trigger_music touch freshness.
             // Updated each frame in _Process via the music player's ServerTime property.
         }
@@ -5273,15 +5321,13 @@ public sealed partial class NetGame : Node3D
             string editorLocal = _sharedCvars?.GetString("_cl_playermodel") ?? string.Empty;
             return new System.Collections.Generic.HashSet<string>(System.StringComparer.OrdinalIgnoreCase)
             {
-                string.IsNullOrEmpty(editorLocal) ? "models/player/erebus.iqm" : editorLocal,
+                string.IsNullOrEmpty(editorLocal) ? VortexArena.Common.Gameplay.ForgeModels.Default : editorLocal,
             };
         }
         var models = new System.Collections.Generic.HashSet<string>(System.StringComparer.OrdinalIgnoreCase)
         {
-            "models/player/erebus.iqm",
+            VortexArena.Common.Gameplay.ForgeModels.Default,
         };
-        foreach (string idle in IdleWarmPlayerModels)
-            models.Add(idle);
         string local = _sharedCvars?.GetString("_cl_playermodel") ?? string.Empty;
         if (!string.IsNullOrEmpty(local))
             models.Add(local);
@@ -5289,7 +5335,8 @@ public sealed partial class NetGame : Node3D
             models.Add(ForgeTrialModel);
         if (_isListenServer && _serverWorld is not null)
             foreach (string bm in _serverWorld.Bots.CandidateModelPaths())
-                models.Add(bm);
+                if (IsForgeModelReadyForPrecache(bm))
+                    models.Add(bm);
         return models;
     }
 
@@ -5423,14 +5470,17 @@ public sealed partial class NetGame : Node3D
         if (_assets is null)
             return;
 
-        // Wait for LoadPrewarmer's parallel OGG sound decodes + skeletal player-model parses/textures,
-        // yielding cleanly so the loading screen stays responsive while workers finish.
+        // Ensure every model in PrecachePlayerModelSet() (including pure --connect clients and newly
+        // forged Player Forge models) is queued on LoadPrewarmer workers before waiting so BC7/S3TC
+        // compression runs off the main frame thread while the loading screen keeps yielding smoothly.
         if (_loadPrewarmer is not null)
         {
+            _loadPrewarmer.QueuePlayerModels(PrecachePlayerModelSet(), InitialPlayerSkinPrewarmSet());
             LoadTimeline.Handle waitPhase = LoadTimeline.Open("sounds+models.wait");
             if (!_loadPrewarmer.IsSoundsAndPlayersReady)
                 _loadPrewarmer.BoostForWait();
-            while (!_loadPrewarmer.WaitSoundsAndPlayers(300))
+            int waitSliceMs = VortexArena.Game.Loaders.AssetSystem.SlowEncoder ? 50 : 300;
+            while (!_loadPrewarmer.WaitSoundsAndPlayers(waitSliceMs))
             {
                 await YieldForLoadingFrame();
                 if (!IsMatchAlive()) { waitPhase.Close(); return; }
@@ -5528,10 +5578,8 @@ public sealed partial class NetGame : Node3D
     /// eagerly precached by A3). Warming these in the background means the first sight of another player's chosen
     /// model doesn't stall building its skeletal IQM + textures.</summary>
     private static readonly string[] IdleWarmPlayerModels =
-    {
-        "models/player/megaerebus.iqm", "models/player/nyx.iqm",
-        "models/player/pyria.iqm", "models/player/seraphina.iqm", "models/player/umbra.iqm",
-    };
+        System.Linq.Enumerable.ToArray(System.Linq.Enumerable.Select(
+            VortexArena.Common.Gameplay.ForgeModels.BotSlugs, VortexArena.Common.Gameplay.ForgeModels.PathOf));
 
     /// <summary>True while this match node has not been shut down or freed and is still in the scene tree.
     /// Checking <see cref="GodotObject.IsInstanceValid"/> first prevents <see cref="ObjectDisposedException"/>
@@ -13209,12 +13257,14 @@ public sealed partial class NetGame : Node3D
                 }
             }
             VortexArena.Game.Client.GpuWarmPass.TagEditorPostFxWarmNodes(lazyEnh);
+            // Pace live-editor lazy Decor/Enhanced shader compiles (2 per frame) so entering Decorate
+            // never compiles 40+ heavy shaders in one frame and stalls the editor/ServerNet outbox.
             VortexArena.Game.Client.GpuWarmPass.WarmNodes(_render, lazyWarm, () =>
             {
                 for (int i = 0; i < lazyWarm.Count; i++)
                     if (GodotObject.IsInstanceValid(lazyWarm[i]))
                         lazyWarm[i].QueueFree();
-            }, warmEditorPostProcess: true, allowLiveSceneMutation: false);
+            }, warmEditorPostProcess: true, allowLiveSceneMutation: false, maxNodesPerFrame: 2);
         }
         int modeKey = HashCode.Combine(
             _editor.GametypeFilter, _editor.IncludeToolBrushes,
@@ -18815,7 +18865,7 @@ public sealed partial class NetGame : Node3D
         {
             string t = tex;
             _streamer.Request(
-                () => { loader.Assets.PredecodeTexture(t); return t; },     // worker: VFS read + decode
+                () => { loader.Assets.PredecodeTexture(t, allowSlowEncoder: true); return t; }, // worker: VFS read + decode + managed BC7 if needed
                 _ =>
                 {
                     using (VortexArena.Game.Client.FrameProfiler.Scope("iqm.materials"))

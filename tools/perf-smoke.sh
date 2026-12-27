@@ -18,10 +18,11 @@
 # the kind of rule that teaches people to ignore rules. The headless half is the portable half: the bench is
 # an ordinary test and asserts the same budgets everywhere.
 #
-# THE --live / --heavy HALF IS PLATFORM-SENSITIVE, and deliberately loud about it. tools/perf-baselines/ was
-# captured on the Windows/RTX 3080 dev box, so a diff against it from another machine compares two different
-# computers and means nothing. Off Windows this runs the capture and reports it WITHOUT the baseline diff
-# unless PERF_ALLOW_CROSS_PLATFORM_BASELINE=1 says otherwise.
+# THE --live / --heavy HALF IS PLATFORM-SENSITIVE, and deliberately loud about it. tools/perf-baselines/<map>-release.json
+# was captured on the Windows/RTX 3080 dev box, while Linux baselines live under tools/perf-baselines/linux/<map>-release.json.
+# On Linux, perf-smoke automatically diffs against tools/perf-baselines/linux/<map>-release.json when present; on other
+# non-Windows hosts (or when no matching Linux baseline exists) it reports without diffing unless
+# PERF_ALLOW_CROSS_PLATFORM_BASELINE=1 says otherwise.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -45,27 +46,42 @@ fi
 
 run_live_capture() {
     local preset="$1" label="$2" secs="$3" map_name="$4"
-    local baseline="$ROOT/tools/perf-baselines/${map_name}-release.json"
+    local uname_s
+    uname_s="$(uname -s)"
     local is_windows=false
-    case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*|Windows_NT) is_windows=true ;; esac
+    case "$uname_s" in MINGW*|MSYS*|CYGWIN*|Windows_NT) is_windows=true ;; esac
 
+    local baseline="$ROOT/tools/perf-baselines/${map_name}-release.json"
+    local linux_baseline="$ROOT/tools/perf-baselines/linux/${map_name}-release.json"
     local base_env=""
-    if [ ! -f "$baseline" ]; then
-        echo "(no baseline at ${baseline#"$ROOT/"} — copy _scratch/perf_${label}.json there on a known-good build to enable diffs)"
+    if [ "$uname_s" = "Linux" ] && [ -f "$linux_baseline" ]; then
+        base_env="$linux_baseline"
+    elif [ ! -f "$baseline" ]; then
+        local hint_path="${baseline#"$ROOT/"}"
+        [ "$uname_s" = "Linux" ] && hint_path="${linux_baseline#"$ROOT/"}"
+        echo "(no baseline at ${hint_path} — copy _scratch/perf_${label}.json there on a known-good build to enable diffs)"
     elif $is_windows || [ "${PERF_ALLOW_CROSS_PLATFORM_BASELINE:-0}" = "1" ]; then
         base_env="$baseline"
     else
         echo "(a baseline exists at ${baseline#"$ROOT/"}, but it is the Windows/RTX 3080 dev box's — NOT diffing"
-        echo " against it from $(uname -s). For a real before/after here, capture both arms locally with"
-        echo " tools/perf-run.sh. Override with PERF_ALLOW_CROSS_PLATFORM_BASELINE=1 if the machines match.)"
+        echo " against it from ${uname_s}. For a real before/after here, record ${linux_baseline#"$ROOT/"} or"
+        echo " capture both arms locally with tools/perf-run.sh. Override with PERF_ALLOW_CROSS_PLATFORM_BASELINE=1 if the machines match.)"
     fi
 
-    PERF_PRESET="$preset" PERF_BASELINE="$base_env" bash "$ROOT/tools/perf-run.sh" "$label" "$secs"
+    PERF_MAP="$map_name" PERF_PRESET="$preset" PERF_BASELINE="$base_env" bash "$ROOT/tools/perf-run.sh" "$label" "$secs"
 }
 
 if [ "$LIVE" -eq 1 ]; then
     echo "=== perf-smoke: live release capture ==="
-    live_map="${PERF_MAP:-catharsis}"
+    preset_default_map="catharsis"
+    case "${PERF_PRESET:-}" in
+        ""|catharsis)   preset_default_map="catharsis" ;;
+        stormkeep)      preset_default_map="stormkeep" ;;
+        space-elevator) preset_default_map="space-elevator" ;;
+        solarium)       preset_default_map="solarium" ;;
+        *)              preset_default_map="${PERF_PRESET}" ;;
+    esac
+    live_map="${PERF_MAP:-$preset_default_map}"
     run_live_capture "${PERF_PRESET:-$live_map}" smoke 30 "$live_map"
 fi
 

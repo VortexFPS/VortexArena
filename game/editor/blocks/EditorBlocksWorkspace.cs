@@ -20,6 +20,7 @@ public sealed partial class EditorBlocksWorkspace : Control
 {
     private float _hudScale = 1f;
     private Action<string>? _commandSink;
+    private EditorBlocksPalette? _palette;
 
     public EditorBlocksWorkspace()
     {
@@ -30,17 +31,27 @@ public sealed partial class EditorBlocksWorkspace : Control
 
         Hud = new EditorBlocksHud();
         AddChild(Hud);
-
-        Palette = new EditorBlocksPalette();
-        Palette.OpenChanged += open => PaletteOpenChanged?.Invoke(open);
-        AddChild(Palette);
     }
 
     public EditorBlocksHud Hud { get; }
-    public EditorBlocksPalette Palette { get; }
 
-    public bool IsPaletteOpen => Palette.IsOpen;
-    public bool HasTextInputFocus => Palette.HasTextInputFocus;
+    /// <summary>Lazily constructed K5 Block Palette modal (<c>E</c>) so entering Blocks mode skips building
+    /// hundreds of hidden palette controls until the user actually opens it.</summary>
+    public EditorBlocksPalette Palette => EnsurePalette();
+
+    private EditorBlocksPalette EnsurePalette()
+    {
+        if (_palette is not null)
+            return _palette;
+        _palette = new EditorBlocksPalette { CommandSink = _commandSink };
+        _palette.ApplyHudScale(_hudScale);
+        _palette.OpenChanged += open => PaletteOpenChanged?.Invoke(open);
+        AddChild(_palette);
+        return _palette;
+    }
+
+    public bool IsPaletteOpen => _palette is { IsOpen: true };
+    public bool HasTextInputFocus => _palette is { HasTextInputFocus: true };
 
     public Action<string>? CommandSink
     {
@@ -49,7 +60,8 @@ public sealed partial class EditorBlocksWorkspace : Control
         {
             _commandSink = value;
             Hud.CommandSink = value;
-            Palette.CommandSink = value;
+            if (_palette is not null)
+                _palette.CommandSink = value;
         }
     }
 
@@ -63,13 +75,13 @@ public sealed partial class EditorBlocksWorkspace : Control
             return;
         _hudScale = clamped;
         Hud.ApplyHudScale(_hudScale);
-        Palette.ApplyHudScale(_hudScale);
+        _palette?.ApplyHudScale(_hudScale);
     }
 
     public void RefreshChrome()
     {
         Hud.RefreshChrome();
-        Palette.RefreshChrome();
+        _palette?.RefreshChrome();
     }
 
     public void SetInteractive(bool interactive)
@@ -81,7 +93,7 @@ public sealed partial class EditorBlocksWorkspace : Control
     {
         if (!Visible)
             return false;
-        if (Palette.IsOpen)
+        if (_palette is { IsOpen: true })
             return true;
         return Hud.IsPointOverInteractiveChrome(screenPos);
     }
@@ -90,7 +102,7 @@ public sealed partial class EditorBlocksWorkspace : Control
     {
         if (controller is null)
             return;
-        Palette.Toggle(controller.Blocks);
+        EnsurePalette().Toggle(controller.Blocks);
     }
 
     public void SetPaletteOpen(EditorController? controller, bool open)
@@ -98,18 +110,18 @@ public sealed partial class EditorBlocksWorkspace : Control
         if (open)
         {
             if (controller is not null)
-                Palette.Open(controller.Blocks);
+                EnsurePalette().Open(controller.Blocks);
         }
         else
         {
-            Palette.Close();
+            _palette?.Close();
         }
     }
 
-    public void ClosePalette() => Palette.Close();
+    public void ClosePalette() => _palette?.Close();
 
     public bool HandlePaletteKey(InputEventKey key)
-        => Palette.IsOpen && Palette.HandleKey(key);
+        => _palette is { IsOpen: true } && _palette.HandleKey(key);
 
     /// <summary>Change-gated sync driven from <see cref="EditorHudShell.SyncBlocksWorkspace"/>.</summary>
     public void Sync(
@@ -121,8 +133,8 @@ public sealed partial class EditorBlocksWorkspace : Control
     {
         if (!visible || controller is not { Document: { } doc })
         {
-            if (Palette.IsOpen)
-                Palette.Close();
+            if (_palette is { IsOpen: true })
+                _palette.Close();
             if (Visible)
                 Visible = false;
             return;
@@ -149,7 +161,7 @@ public sealed partial class EditorBlocksWorkspace : Control
             totalBlockCount: doc.Blocks.TotalBlockCount,
             reachBlocks: reachBlocks,
             facingCardinal: facing,
-            hideCrosshair: overlaySuppressed || Palette.IsOpen);
+            hideCrosshair: overlaySuppressed || IsPaletteOpen);
     }
 
     private static string FormatCardinal(NVec3 fwd)

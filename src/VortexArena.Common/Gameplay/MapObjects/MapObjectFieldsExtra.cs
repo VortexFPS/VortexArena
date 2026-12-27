@@ -123,6 +123,10 @@ namespace VortexArena.Common.Framework
         public string WeatherText = "";  // key "atmo_weather": a preset with changes, a cycle, or "map"
         public float WeatherFade = VortexArena.Common.Gameplay.TargetWeather.DefaultFade; // key "fade_time": seconds a change takes
         public bool WeatherOn;           // a toggling one that is in effect
+
+        // ---- destination orientation (teleport_dest / target_position) ----
+        /// <summary>True when the map entity carried an explicit <c>mangle</c> key (so setup must not overwrite it with <see cref="Angles"/>, even if <c>mangle</c> is <c>0 0 0</c>).</summary>
+        public bool HasExplicitMAngle;
     }
 }
 
@@ -151,6 +155,11 @@ namespace VortexArena.Common.Gameplay
                 e.Angles = new Vector3(-90, 0, 0);
             else if (e.Angles == new Vector3(0, -2, 0))
                 e.Angles = new Vector3(90, 0, 0);
+            if (TryVec(fields, "mangle", out Vector3 mangle))
+            {
+                e.MAngle = mangle;
+                e.HasExplicitMAngle = true;
+            }
 
             // --- effect / emitter keys ---
             if (fields.TryGetValue("mdl", out string? mdl)) e.Mdl = mdl;
@@ -239,6 +248,7 @@ namespace VortexArena.Common.Gameplay
                 if (TryF(fields, "dmg_radius", out float radius)) e.DmgRadius = radius;
                 if (TryF(fields, "dmg_edge", out float edge)) e.DmgEdge = edge;
                 if (TryF(fields, "dmg_force", out float force)) e.DmgForce = force;
+                if (fields.TryGetValue("mdl_dead", out string? mdlDead)) e.MdlDead = mdlDead;
             }
 
             // --- keys GameWorld promotes but GameDemo's slimmer twin never did (demo-path completion) ---

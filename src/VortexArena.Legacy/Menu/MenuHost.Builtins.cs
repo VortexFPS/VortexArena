@@ -9,6 +9,7 @@
 // VM_CL_videoplaying, VM_CL_getextresponse, VM_netaddress_resolve, VM_uri_get, VM_getsoundtime,
 // VM_soundlength, VM_gecko_*; menu.c video_resolutions_hardcoded[].
 using System.Text;
+using VortexArena.Legacy.Crypto;
 using VortexArena.Legacy.Csqc;
 using VortexArena.QuakeC;
 
@@ -155,12 +156,12 @@ public sealed partial class MenuHost
         _own["VM_M_getgamedirinfo"] = GetGameDirInfo;
         _own["VM_CL_getextresponse"] = GetExtResponse;
         _own["VM_netaddress_resolve"] = NetAddressResolve;
-        _own["VM_M_crypto_getkeyfp"] = vm => CryptoHostKey(vm, "VM_M_crypto_getkeyfp");
-        _own["VM_M_crypto_getidfp"] = vm => CryptoHostKey(vm, "VM_M_crypto_getidfp");
-        _own["VM_M_crypto_getencryptlevel"] = vm => CryptoHostKey(vm, "VM_M_crypto_getencryptlevel");
-        _own["VM_M_crypto_getidstatus"] = vm => { Parms(1, "VM_M_crypto_getidstatus"); CheckEmptyString(vm.ArgString(0)); vm.ReturnFloat(0); };
-        _own["VM_M_crypto_getmykeyfp"] = vm => CryptoLocalKey(vm, "VM_M_crypto_getmykeyfp");
-        _own["VM_M_crypto_getmyidfp"] = vm => CryptoLocalKey(vm, "VM_M_crypto_getmyidfp");
+        _own["VM_M_crypto_getkeyfp"] = CryptoGetKeyFp;
+        _own["VM_M_crypto_getidfp"] = CryptoGetIdFp;
+        _own["VM_M_crypto_getencryptlevel"] = CryptoGetEncryptLevel;
+        _own["VM_M_crypto_getidstatus"] = CryptoGetIdStatus;
+        _own["VM_M_crypto_getmykeyfp"] = CryptoGetMyKeyFp;
+        _own["VM_M_crypto_getmyidfp"] = CryptoGetMyIdFp;
         _own["VM_M_crypto_getmyidstatus"] = CryptoMyIdStatus;
         AddServerListBuiltins();
     }
@@ -647,14 +648,51 @@ public sealed partial class MenuHost
     }
 
     // #513 float(string uri, float id[, string post_contenttype, string post_delim[, float buf[, float keyid]]]) uri_get.
-    // The C writes the result as an integer cell (PRVM_G_INT(OFS_RETURN) = 1): a QuakeC float whose
-    // bits are 1 is a denormal, but it is not zero, and "if (uri_get(...))" is a bit test.
+    // Supports GET, POST (with delimiter or string buffer), and signed POST via crypto_uri_postbuf (keyid)
+    // when MenuHostOptions.UriRequests is wired (so stock Xonotic PlayerStats_PlayerDetail POST /player/me works).
     private void UriGet(QcVm vm)
     {
         if (_fnUriGetCallback == 0) throw Fault("uri_get called by menu without URI_Get_Callback defined");
         Parms(2, 6, "VM_uri_get");
         string url = vm.ArgString(0);
-        // Only a plain fetch is offered to the owner; a POST (and a signed one even more so) is refused.
+        float id = vm.ArgFloat(1);
+
+        if (_options.UriRequests is { } requests)
+        {
+            string? postType = vm.ArgCount >= 3 ? vm.ArgString(2) : null;
+            string? postSeparator = vm.ArgCount >= 4 ? vm.ArgString(3) : null;
+            int postBuffer = vm.ArgCount >= 5 ? ArgInt(4) : -1;
+            int keyId = vm.ArgCount >= 6 ? ArgInt(5) : -1;
+
+            byte[]? body = null;
+            if (postSeparator is not null && !string.IsNullOrEmpty(postType))
+            {
+                string text = postSeparator;
+                if (postBuffer >= 0)
+                {
+                    const int most = 1 << 20;
+                    if (_strings.Implode(vm.ArgFloat(4), postSeparator, most) is not { } imploded)
+                    {
+                        Warning($"uri_get: invalid buffer {postBuffer}\n");
+                        return;
+                    }
+                    if (imploded.Length > most)
+                    {
+                        Warning($"uri_get: string buffer {postBuffer} holds more than {most} characters, nothing is posted\n");
+                        vm.ReturnInt(0);
+                        return;
+                    }
+                    text = imploded;
+                }
+                body = Encoding.UTF8.GetBytes(text);
+            }
+            else postType = null;
+
+            vm.ReturnInt(requests.Begin(url, id, postType, body, keyId) ? 1 : 0);
+            return;
+        }
+
+        // Legacy fallback when only a plain GET delegate is wired.
         bool started = vm.ArgCount == 2 && url.Length is > 0 and < 2048 && _options.UriGet?.Invoke(url, ArgInt(1)) == true;
         vm.ReturnInt(started ? 1 : 0);
     }
@@ -668,34 +706,81 @@ public sealed partial class MenuHost
         vm.ReturnFloat(0);
     }
 
-    // #633 crypto_getkeyfp, #634 crypto_getidfp, #635 crypto_getencryptlevel: string(string addr).
-    // Crypto_RetrieveHostKey finds nothing - this client has no d0_blind_id and has stored no host
-    // keys - so each answers the null string, which is what DarkPlaces answers for an unknown server.
-    private void CryptoHostKey(QcVm vm, string name)
+    // #633 string(string addr) crypto_getkeyfp
+    private void CryptoGetKeyFp(QcVm vm)
     {
-        Parms(1, name);
-        CheckEmptyString(vm.ArgString(0));
-        vm.ReturnInt(0);
+        Parms(1, "VM_M_crypto_getkeyfp");
+        string address = vm.ArgString(0);
+        CheckEmptyString(address);
+        if (_options.IdentityStore is { } store && store.TryGetPeerCrypto(address, out PeerCryptoInfo info))
+            vm.ReturnString(info.KeyFp);
+        else
+            vm.ReturnInt(0);
     }
 
-    // crypto.h MAX_PUBKEYS: the identity slots DarkPlaces has, all of them empty here.
-    private const int MaxPubKeys = 16;
-
-    // #636 crypto_getmykeyfp, #637 crypto_getmyidfp: string(float i). Crypto_RetrieveLocalKey answers -1
-    // for a slot with no key in it ("have no ID there": the empty string) and 0 past the last slot (the
-    // null string, which ends the menu's loop over the slots).
-    private void CryptoLocalKey(QcVm vm, string name)
+    // #634 string(string addr) crypto_getidfp
+    private void CryptoGetIdFp(QcVm vm)
     {
-        Parms(1, name);
+        Parms(1, "VM_M_crypto_getidfp");
+        string address = vm.ArgString(0);
+        CheckEmptyString(address);
+        if (_options.IdentityStore is { } store && store.TryGetPeerCrypto(address, out PeerCryptoInfo info))
+            vm.ReturnString(info.IdFp);
+        else
+            vm.ReturnInt(0);
+    }
+
+    // #635 string(string addr) crypto_getencryptlevel
+    private void CryptoGetEncryptLevel(QcVm vm)
+    {
+        Parms(1, "VM_M_crypto_getencryptlevel");
+        string address = vm.ArgString(0);
+        CheckEmptyString(address);
+        if (_options.IdentityStore is { } store && store.TryGetPeerCrypto(address, out PeerCryptoInfo info))
+            vm.ReturnString(info.EncryptLevelString);
+        else
+            vm.ReturnInt(0);
+    }
+
+    // #643 float(string addr) crypto_getidstatus
+    private void CryptoGetIdStatus(QcVm vm)
+    {
+        Parms(1, "VM_M_crypto_getidstatus");
+        string address = vm.ArgString(0);
+        CheckEmptyString(address);
+        vm.ReturnFloat(_options.IdentityStore is { } store && store.TryGetPeerCrypto(address, out PeerCryptoInfo info) ? info.IdStatus : 0);
+    }
+
+    // #636 string(float i) crypto_getmykeyfp
+    private void CryptoGetMyKeyFp(QcVm vm)
+    {
+        Parms(1, "VM_M_crypto_getmykeyfp");
         int slot = ArgInt(0);
-        if (slot is >= 0 and < MaxPubKeys) vm.ReturnString("");
-        else vm.ReturnInt(0);
+        string? fp = _options.IdentityStore is { } store
+            ? store.GetMyKeyFp(slot)
+            : (slot is >= 0 and < LegacyIdentityStore.MaxSlots ? "" : null);
+        ReturnStringOrNull(fp);
     }
 
-    // #641 float(float i) crypto_getmyidstatus: 0 "have no ID there", -1 "out of range".
+    // #637 string(float i) crypto_getmyidfp
+    private void CryptoGetMyIdFp(QcVm vm)
+    {
+        Parms(1, "VM_M_crypto_getmyidfp");
+        int slot = ArgInt(0);
+        string? fp = _options.IdentityStore is { } store
+            ? store.GetMyIdFp(slot)
+            : (slot is >= 0 and < LegacyIdentityStore.MaxSlots ? "" : null);
+        ReturnStringOrNull(fp);
+    }
+
+    // #641 float(float i) crypto_getmyidstatus: -1 out of range, 0 none, 1 unsigned, 2 signed.
     private void CryptoMyIdStatus(QcVm vm)
     {
         Parms(1, "VM_M_crypto_getmyidstatus");
-        vm.ReturnFloat(ArgInt(0) is >= 0 and < MaxPubKeys ? 0 : -1);
+        int slot = ArgInt(0);
+        int status = _options.IdentityStore is { } store
+            ? store.GetMyIdStatus(slot)
+            : (slot is >= 0 and < LegacyIdentityStore.MaxSlots ? 0 : -1);
+        vm.ReturnFloat(status);
     }
 }

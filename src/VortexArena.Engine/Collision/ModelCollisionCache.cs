@@ -11,6 +11,7 @@ using VortexArena.Formats.Iqm;
 using VortexArena.Formats.Materials;
 using VortexArena.Formats.Md3;
 using VortexArena.Formats.Vfs;
+using VortexArena.Formats.Wavefront;
 
 namespace VortexArena.Engine.Collision;
 
@@ -118,6 +119,7 @@ public sealed class ModelCollisionCache
         if (data.Length < 8 || data.Length > MaxFileBytes) return null;
         if (data.AsSpan().StartsWith("IDP3"u8)) return FromMd3(name, Md3Reader.Read(data));
         if (data.AsSpan().StartsWith("INTERQUAKEMODEL\0"u8)) return FromIqm(name, IqmReader.Read(data));
+        if (name.EndsWith(".obj", StringComparison.OrdinalIgnoreCase)) return FromMd3(name, ObjReader.Read(data));
         return null;
     }
 

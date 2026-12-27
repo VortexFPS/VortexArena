@@ -20,6 +20,11 @@ public partial class EntityNode : Node3D, IEntityPresence
     /// <summary>The bound simulation entity. Set this (and optionally <see cref="Entity.Presence"/>) after construction.</summary>
     public Entity? Entity { get; set; }
 
+    /// <summary>The model path and skin index currently built as children under this node, so
+    /// <c>ClientWorld.OnEntityUpdate</c> can detect in-place model/skin swaps on reused slots and rebuild cleanly.</summary>
+    public string BuiltModel { get; set; } = "";
+    public int BuiltSkin { get; set; }
+
     // Visibility has two independent owners that must AND together: gameplay (item respawn-ghost / death fade)
     // and the §12.8 entity PVS cull. Routing both through these setters keeps them from clobbering each other
     // (a faded-out item behind a wall stays hidden; an in-PVS ghosting item still shows its ghost).

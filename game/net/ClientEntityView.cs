@@ -45,6 +45,10 @@ public sealed partial class ClientEntityView : Node
 
     // One reusable proxy entity per net id (mutated in place each frame, like a CSQCModel slot).
     private readonly Dictionary<int, Entity> _proxies = new();
+    private readonly Dictionary<int, NetEntityKind> _proxyKinds = new();
+    private readonly HashSet<int> _projectileOnlyProxies = new();
+    private readonly Stack<Entity> _projectileProxyPool = new(64);
+    private const int MaxPooledProjectileProxies = 128;
     private readonly Dictionary<int, StaticItemCache> _staticItemCache = new();
     private readonly HashSet<int> _seen = new();
 
@@ -62,6 +66,7 @@ public sealed partial class ClientEntityView : Node
     }
     private readonly List<int> _stale = new();
     private readonly Dictionary<int, ControlPointIconAnimation> _controlPointIcons = new();
+    private readonly Dictionary<int, string> _playerLooks = new();
     private float _iconTime;
 
     // The render cache keeps some departed entries for PVS flicker. Diagnostics see this frame's set.
@@ -105,6 +110,11 @@ public sealed partial class ClientEntityView : Node
     internal Func<string, Node3D?>? FlashModelFactory
     {
         set => _viewEntities.FlashModelFactory = value;
+    }
+
+    internal Func<string, ArrayMesh?[]?>? FlashFramesFactory
+    {
+        set => _viewEntities.FlashFramesFactory = value;
     }
 
     internal void Flash(in MuzzleFlashSource source)
@@ -195,6 +205,7 @@ public sealed partial class ClientEntityView : Node
                 if (s.Kind == NetEntityKind.Nameplate)
                     continue;
                 _seen.Add(id);
+                ApplyLocalCarriedFlagAttachment(in s, ref origin, ref angles);
                 if (!TrySkipUnchangedStaticItem(id, in s, origin, angles))
                 {
                     _dynamicIds.Add(id);
@@ -231,6 +242,7 @@ public sealed partial class ClientEntityView : Node
                     angles = s.Angles;
                     lean = s.Lean;
                 }
+                ApplyLocalCarriedFlagAttachment(in s, ref origin, ref angles);
                 DriveEntity(id, s, origin, angles, lean, animationDelta);
             }
 
@@ -246,8 +258,34 @@ public sealed partial class ClientEntityView : Node
     }
 
     private static bool IsStaticCacheEligible(in NetEntityState s)
-        => (s.Kind == NetEntityKind.Item && s.ObjState == 0)
+        => (s.Kind == NetEntityKind.Item && s.ObjState == 0 && s.Owner == 0)
         || (s.Kind == NetEntityKind.Generic && s.ObjState == 0 && s.Velocity == NVec3.Zero && s.Frame == 0);
+
+    /// <summary>
+    /// Smoothly attach a CTF flag carried by the local player onto the local predicted player pose
+    /// (instead of lagging behind on the interpolated server snapshot, eliminating 3rd-person &amp; reflection jitter).
+    /// Leaves vehicle-mounted flags on their server cockpit pose.
+    /// </summary>
+    private void ApplyLocalCarriedFlagAttachment(in NetEntityState s, ref NVec3 origin, ref NVec3 angles)
+    {
+        if (s.Kind != NetEntityKind.Item || s.Owner == 0 || s.Owner != _net.LocalNetId)
+            return;
+        if (_net.IsObserving || _net.SpectatingNetId != 0 || _net.Health <= 0)
+            return;
+        if (_net.LocalState is not { Kind: NetEntityKind.Player } local || local.VehicleView.VehKind != 0)
+            return;
+
+        string modelPath = s.Model;
+        if (string.IsNullOrEmpty(modelPath) && s.ModelIndex != 0 && ResolveModelIndex is not null)
+            modelPath = ResolveModelIndex(s.ModelIndex).Model;
+        if (!CtfFlagAttachment.IsCtfFlagModel(modelPath))
+            return;
+
+        NVec3 carrierOrigin = LocalBodyOrigin ?? _net.PredictedOrigin;
+        float carrierYaw = LocalBodyOrigin.HasValue ? LocalBodyAngles.Y : local.Angles.Y;
+        CtfFlagAttachment.ComputeCarriedPose(
+            carrierOrigin, carrierYaw, CtfFlagAttachment.DefaultCarryOffset, out origin, out angles);
+    }
 
     private static bool MatchesStaticCache(in StaticItemCache c, in NetEntityState s, NVec3 origin, NVec3 angles)
         => c.Kind == s.Kind
@@ -313,7 +351,7 @@ public sealed partial class ClientEntityView : Node
             _staticItemCache.Remove(id);
         }
 
-        Entity e = GetOrCreateProxy(id);
+        Entity e = GetOrCreateProxy(id, s.Kind, out bool newlyCreated);
 
         // Fill the proxy from the decoded state + interpolated pose (the CSQCModel property copy).
         e.Origin = origin;
@@ -443,11 +481,11 @@ public sealed partial class ClientEntityView : Node
         // (and any consumer of Entity.StatusEffects) reads to draw the burning particles / frozen tint.
         ApplyStatusEffects(e, s.StatusEffects);
         string oldModel = e.Model;
+        bool newLook = false;
         if (e.ClassName == OnslaughtControlPoint.IconClassName)
             e.ClassName = "";
         ApplyIdentity(e, s);
 
-        bool onslaughtModel = e.Model.StartsWith("models/onslaught/", StringComparison.Ordinal);
         // The snapshot precaches a model name, not a classname. Identify the icon independently
         // of which damage mesh is currently selected so a swap preserves the animation state.
         if (s.ObjState is 1 or 2 && e.Model.StartsWith("models/onslaught/controlpoint_icon", StringComparison.Ordinal))
@@ -460,11 +498,22 @@ public sealed partial class ClientEntityView : Node
             _controlPointIcons.Remove(id);
         }
 
-        // OnEntityUpdate reuses the existing mesh. Rebind it when the server changes the
-        // objective model (pad capture/reset, damage/healing, or generator destruction).
-        if ((oldModel != e.Model && (onslaughtModel || oldModel.StartsWith("models/onslaught/", StringComparison.Ordinal)))
-            || (CosmeticModelLayer.IsBuffRelic(e.Model) && (oldModel != e.Model || oldSkin != e.Skin)))
+        // A player may change character in the middle of a match.
+        if (s.Kind == NetEntityKind.Player && e.Model.Length > 0)
+        {
+            newLook = _playerLooks.TryGetValue(id, out string? look) && look != e.Model;
+            _playerLooks[id] = e.Model;
+        }
+
+        // Rebuild the 3D visual whenever an existing non-projectile proxy swaps model or skin in place
+        // (same-kind slot reuse, item/pickup change, onslaught stage change, player look swap, buff relic swap, etc.).
+        bool modelOrSkinChanged = !string.Equals(oldModel, e.Model, StringComparison.Ordinal) || oldSkin != e.Skin;
+        if (!newlyCreated
+            && s.Kind is not (NetEntityKind.Projectile or NetEntityKind.ViewModel or NetEntityKind.Nameplate or NetEntityKind.NadeOrb)
+            && (newLook || modelOrSkinChanged))
+        {
             _render.RebuildEntityModel(e);
+        }
 
         switch (s.Kind)
         {
@@ -573,41 +622,12 @@ public sealed partial class ClientEntityView : Node
         return Random.Shared.Next(2) == 0 ? angle : -angle;
     }
 
-    /// <summary>Set the proxy's classname/model from the precache resolver, or a kind-derived default.</summary>
+    /// <summary>Set the proxy's classname/model from the snapshot + precache resolver, clearing stale strings.</summary>
     private void ApplyIdentity(Entity e, in NetEntityState s)
     {
-        // Prefer the networked model NAME (QC .model): players/bots carry their playermodel path so the client
-        // loads the skeletal IQM directly, without a shared precache-index table (which wouldn't survive a real
-        // client/server split). ModelIndex stays available as the fallback below.
-        if (!string.IsNullOrEmpty(s.Model))
-            e.Model = s.Model;
-        if (s.Kind == NetEntityKind.Body)
-        {
-            e.ClassName = PlayerBody.ClassName;
-            if (!string.IsNullOrEmpty(e.Model))
-                return;
-        }
-
-        if (ResolveModelIndex is not null && s.ModelIndex > 0)
-        {
-            (string className, string model) = ResolveModelIndex(s.ModelIndex);
-            if (!string.IsNullOrEmpty(className)) e.ClassName = className;
-            if (!string.IsNullOrEmpty(model)) e.Model = model;
-            if (!string.IsNullOrEmpty(e.ClassName)) return;
-        }
-
-        // Kind-derived fallback (enough for ClientWorld.IsProjectile routing + a placeholder model).
-        e.ClassName = s.Kind switch
-        {
-            NetEntityKind.Projectile => "projectile",
-            NetEntityKind.Player => "player",
-            NetEntityKind.Body => PlayerBody.ClassName,
-            NetEntityKind.Item => "item",
-            NetEntityKind.Gib => "gib",
-            NetEntityKind.ViewModel => "weaponentity",
-            NetEntityKind.Nameplate => "nameplate",
-            _ => e.ClassName,
-        };
+        NetEntityRouting.ResolveIdentity(s.Kind, s.Model, s.ModelIndex, ResolveModelIndex, out string className, out string model);
+        e.ClassName = className;
+        e.Model = model;
     }
 
     /// <summary>
@@ -636,14 +656,82 @@ public sealed partial class ClientEntityView : Node
         StatusEffectsCatalog.ReadInto(blob, list);
     }
 
-    private Entity GetOrCreateProxy(int id)
+    private Entity GetOrCreateProxy(int id, NetEntityKind kind, out bool newlyCreated)
     {
-        if (!_proxies.TryGetValue(id, out Entity? e))
+        if (_proxies.TryGetValue(id, out Entity? e))
+        {
+            if (_proxyKinds.TryGetValue(id, out NetEntityKind prevKind) && prevKind == kind)
+            {
+                newlyCreated = false;
+                return e;
+            }
+            // Same net ID transitioned to a different NetEntityKind without an intervening CullDeparted:
+            // tear down the previous entity's visual/cache state cleanly so stale identity cannot leak.
+            _unseenSince.Remove(id);
+            _controlPointIcons.Remove(id);
+            _viewEntities.Remove(id);
+            _render.NadeOrbs?.OnRemove(id);
+            _render.OnEntityRemove(id, e.Origin);
+            _proxies.Remove(id);
+            _proxyKinds.Remove(id);
+            _staticItemCache.Remove(id);
+            _playerLooks.Remove(id);
+            if (_projectileOnlyProxies.Remove(id) && _projectileProxyPool.Count < MaxPooledProjectileProxies)
+            {
+                ResetProjectileProxy(e, 0);
+                _projectileProxyPool.Push(e);
+            }
+        }
+
+        if (kind == NetEntityKind.Projectile && _projectileProxyPool.Count > 0)
+        {
+            e = _projectileProxyPool.Pop();
+            ResetProjectileProxy(e, id);
+            _projectileOnlyProxies.Add(id);
+        }
+        else
         {
             e = new Entity { Index = id };
-            _proxies[id] = e;
+            if (kind == NetEntityKind.Projectile)
+                _projectileOnlyProxies.Add(id);
         }
+        _proxies[id] = e;
+        _proxyKinds[id] = kind;
+        newlyCreated = true;
         return e;
+    }
+
+    private static void ResetProjectileProxy(Entity e, int id)
+    {
+        e.Index = id;
+        e.IsFreed = false;
+        e.Presence = null;
+        e.ClassName = "";
+        e.Model = "";
+        e.NetName = "";
+        e.Origin = default;
+        e.OldOrigin = default;
+        e.Angles = default;
+        e.Velocity = default;
+        e.LeanAngles = default;
+        e.ViewPitch = 0f;
+        e.Frame = 0f;
+        e.Skin = 0f;
+        e.ModelIndex = 0;
+        e.Effects = 0;
+        e.Alpha = 1f;
+        e.Health = 0f;
+        e.Team = 0f;
+        e.Colors = 0;
+        e.ColorMapOverride = 0;
+        e.ScaleFactor = 0f;
+        e.ItemWeaponId = -1;
+        e.ActiveWeaponId = -1;
+        e.CsqcProjectileBouncing = false;
+        e.Flags = default;
+        e.DeadState = DeadFlag.No;
+        e.LastStatusBlob = null;
+        e.StatusEffects.Clear();
     }
 
     // [crash fix 2026-07-26] PVS-flicker grace: sv_cullentities_pvs removes an entity from the snapshot
@@ -703,9 +791,22 @@ public sealed partial class ClientEntityView : Node
             _render.NadeOrbs?.OnRemove(id);
             _render.OnEntityRemove(id, e.Origin);
             _proxies.Remove(id);
+            _proxyKinds.Remove(id);
             _staticItemCache.Remove(id);
+            _playerLooks.Remove(id);
+            if (_projectileOnlyProxies.Remove(id) && _projectileProxyPool.Count < MaxPooledProjectileProxies)
+            {
+                ResetProjectileProxy(e, 0);
+                _projectileProxyPool.Push(e);
+            }
         }
     }
 
-    public override void _ExitTree() => _viewEntities.Clear();
+    public override void _ExitTree()
+    {
+        _viewEntities.Clear();
+        _projectileProxyPool.Clear();
+        _projectileOnlyProxies.Clear();
+        _proxyKinds.Clear();
+    }
 }

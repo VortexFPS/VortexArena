@@ -3,9 +3,9 @@
 namespace VortexArena.Legacy.Csqc;
 
 /// <summary>
-/// The extension names DarkPlaces answers true for in checkextension. Three are left out because their
-/// answer in the C depends on a library this client does not have: DP_CRYPTO and DP_QC_DIGEST_SHA256
-/// (d0_blind_id) and DP_PHYSICS_ODE (ODE). The two whose answer is "is libcurl there" are in
+/// The extension names DarkPlaces answers true for in checkextension. <c>DP_CRYPTO</c> and
+/// <c>DP_QC_DIGEST_SHA256</c> are advertised via the pure-C# <c>d0_blind_id</c> engine; only
+/// <c>DP_PHYSICS_ODE</c> (ODE) is omitted. The two whose answer is "is libcurl there" are in
 /// <see cref="Http"/>: the host adds them when the program has an HTTP client (CsqcHostOptions.UriRequests).
 /// </summary>
 public static class CsqcExtensions
@@ -17,6 +17,7 @@ public static class CsqcExtensions
     {
         "BX_WAL_SUPPORT", "DP_BUTTONCHAT", "DP_BUTTONUSE", "DP_CL_LOADSKY", "DP_CON_ALIASPARAMETERS",
         "DP_CON_BESTWEAPON", "DP_CON_EXPANDCVAR", "DP_CON_SET", "DP_CON_SETA", "DP_CON_STARTMAP", "DP_COVERAGE",
+        "DP_CRYPTO",
         "DP_CSQC_BINDMAPS", "DP_CSQC_ENTITYWORLDOBJECT", "DP_CSQC_ENTITYMODELLIGHT",
         "DP_CSQC_ENTITYTRANSPARENTSORTING_OFFSET", "DP_CSQC_MAINVIEW", "DP_CSQC_MINFPS_QUALITY",
         "DP_CSQC_MULTIFRAME_INTERPOLATION", "DP_CSQC_BOXPARTICLES", "DP_CSQC_SPAWNPARTICLE",
@@ -33,7 +34,7 @@ public static class CsqcExtensions
         "DP_LITSPRITES", "DP_LITSUPPORT", "DP_MONSTERWALK", "DP_MOVETYPEBOUNCEMISSILE", "DP_MOVETYPEFLYWORLDONLY",
         "DP_MOVETYPEFOLLOW", "DP_NULL_MODEL", "DP_QC_ASINACOSATANATAN2TAN", "DP_QC_AUTOCVARS", "DP_QC_CHANGEPITCH",
         "DP_QC_CMD", "DP_QC_COPYENTITY", "DP_QC_CRC16", "DP_QC_CVAR_DEFSTRING", "DP_QC_CVAR_DESCRIPTION",
-        "DP_QC_CVAR_STRING", "DP_QC_CVAR_TYPE", "DP_QC_DIGEST", "DP_QC_EDICT_NUM", "DP_QC_ENTITYDATA",
+        "DP_QC_CVAR_STRING", "DP_QC_CVAR_TYPE", "DP_QC_DIGEST", "DP_QC_DIGEST_SHA256", "DP_QC_EDICT_NUM", "DP_QC_ENTITYDATA",
         "DP_QC_ENTITYSTRING", "DP_QC_ETOS", "DP_QC_EXTRESPONSEPACKET", "DP_QC_FINDBOX", "DP_QC_FINDCHAIN",
         "DP_QC_FINDCHAINFLAGS", "DP_QC_FINDCHAINFLOAT", "DP_QC_FINDCHAIN_TOFIELD", "DP_QC_FINDFLAGS",
         "DP_QC_FINDFLOAT", "DP_QC_FS_SEARCH", "DP_QC_FS_SEARCH_PACKFILE", "DP_QC_GETLIGHT", "DP_QC_GETSURFACE",

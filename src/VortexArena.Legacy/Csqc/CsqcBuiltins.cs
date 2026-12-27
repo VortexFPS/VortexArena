@@ -60,6 +60,7 @@ public sealed partial class CsqcBuiltins
     internal void Register()
     {
         RegisterNetwork();
+        RegisterCrypto();
         RegisterWorld();
         RegisterInput();
         RegisterScene();

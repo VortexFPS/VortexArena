@@ -26,6 +26,9 @@ public sealed class SkyExposure
         Origin = origin;
         Top = new float[width * height];
         Low = new byte[width * height];
+        _liquid = new bool[width * height];
+        Gap = new Half[width * height * 2];
+        Array.Fill(Gap, NoGap);
     }
 
     public int Width { get; }
@@ -40,8 +43,29 @@ public sealed class SkyExposure
     /// <summary>Row by row: the height of the open ground, or of the roof over an indoor place.</summary>
     public float[] Top { get; }
 
-    /// <summary>128 on level ground, more where water would collect, less where it would run off.</summary>
+    /// <summary>128 on level ground, more where water would collect, less where it would run off, but not less than
+    /// <see cref="LeastLow"/>. 0 is open water, slime or lava, on which no puddle and no snow lies.</summary>
     public byte[] Low { get; }
+
+    private bool[] _liquid;   // the topmost thing is water, slime or lava; only while the map is built
+
+    /// <summary>Two heights per column: the lower side of whatever carries <see cref="Top"/>, and the next solid thing
+    /// below that. The space between them is a room under a roof, or the opening of a door or a window.</summary>
+    public Half[] Gap { get; }
+
+    /// <summary>Stands for minus infinity in <see cref="Gap"/>.</summary>
+    public static readonly Half NoGap = (Half)(-60000f);
+
+    /// <summary>Smaller and smaller versions of <see cref="Top"/>, one after another, where each place holds the highest
+    /// of those it stands for. The layout is that of a texture's mipmaps, without the full-size one.</summary>
+    public float[] Peaks { get; private set; } = [];
+
+    private (int Start, int Width, int Height)[] _levels = [];
+
+    public const byte LeastLow = 64;
+
+    /// <summary>True where the topmost thing is water, slime or lava.</summary>
+    public bool IsLiquid(float x, float y) => ColumnAt(new Vector2(x, y)) is >= 0 and var at && Low[at] == 0;
 
     /// <summary>Height that nearly all open ground lies above. Ground fog starts here.</summary>
     public float Floor { get; private set; }
@@ -101,6 +125,8 @@ public sealed class SkyExposure
         }
         if (solids.Count == 0)
             return null;
+        // From the top down, so that Pile meets the parts of a column in order.
+        solids.Sort((a, b) => b.Maxs.Z.CompareTo(a.Maxs.Z));
         float cell = MathF.Max(4f, MathF.Max(hi.X - lo.X, hi.Y - lo.Y) / maxSize);
         int w = System.Math.Clamp((int)MathF.Ceiling((hi.X - lo.X) / cell), 1, maxSize);
         int h = System.Math.Clamp((int)MathF.Ceiling((hi.Y - lo.Y) / cell), 1, maxSize);
@@ -131,17 +157,178 @@ public sealed class SkyExposure
             foreach (Brush b in solids)
             {
                 cancel.ThrowIfCancellationRequested();
+                bool liquid = (b.Contents & SuperContents.Solid) == 0;
                 map.Fill(b, from, to, (at, bottom, top) =>
                 {
                     if (bottom < under[at])
-                        map.Top[at] = MathF.Max(map.Top[at], MathF.Min(top, under[at]));
+                        map.Pile(at, bottom, MathF.Min(top, under[at]), liquid);
                 });
             }
         });
+        map.FindPeaks();
         map.FindLowGround(cancel);
+        map._liquid = [];
         map.Measure(under, skies.Count > 0);
         map.FindGround(under);
         return map;
+    }
+
+    // Solid parts closer together than this count as one piece.
+    private const float Seam = 2f;
+
+    // Add one solid part to a column.
+    private void Pile(int at, float bottom, float top, bool liquid)
+    {
+        float was = Top[at], none = (float)NoGap, eave = (float)Gap[at * 2], sill = (float)Gap[at * 2 + 1];
+        if (was <= Nothing)
+            eave = bottom;
+        else if (bottom > was + Seam)
+            (eave, sill) = (bottom, was);   // a new roof over everything so far
+        else if (top >= eave - Seam)
+            eave = MathF.Min(eave, bottom);
+        else
+            sill = MathF.Max(sill, top);
+        // The roof has grown down to the floor of the gap: what lies below that floor is not known any more.
+        if (sill > none && sill >= eave - Seam)
+            eave = sill = none;
+        Gap[at * 2] = (Half)MathF.Max(eave, none);
+        Gap[at * 2 + 1] = (Half)MathF.Max(sill, none);
+        // A solid floor exactly at the surface of the water is dry land.
+        if (top > was || top == was && !liquid)
+            _liquid[at] = liquid;
+        Top[at] = MathF.Max(was, top);
+    }
+
+    private void FindPeaks()
+    {
+        var levels = new List<(int Start, int Width, int Height)>();
+        int total = 0;
+        for (int w = Width, h = Height; w > 1 || h > 1;)
+        {
+            w = System.Math.Max(1, w / 2);
+            h = System.Math.Max(1, h / 2);
+            levels.Add((total, w, h));
+            total += w * h;
+        }
+        _levels = [.. levels];
+        Peaks = new float[total];
+        Array.Fill(Peaks, Nothing);
+        ReadOnlySpan<float> from = Top;
+        int fromWidth = Width, fromHeight = Height;
+        foreach ((int start, int w, int h) in _levels)
+        {
+            Span<float> to = Peaks.AsSpan(start, w * h);
+            for (int y = 0; y < fromHeight; y++)
+            {
+                // An odd last row or column joins the one before it.
+                int row = System.Math.Min(y / 2, h - 1) * w;
+                for (int x = 0; x < fromWidth; x++)
+                {
+                    ref float peak = ref to[row + System.Math.Min(x / 2, w - 1)];
+                    peak = MathF.Max(peak, from[y * fromWidth + x]);
+                }
+            }
+            from = to;
+            (fromWidth, fromHeight) = (w, h);
+        }
+    }
+
+    // The column at a place, or -1 outside the map.
+    private int ColumnAt(Vector2 p)
+    {
+        int cx = (int)MathF.Floor((p.X - Origin.X) / Cell), cy = (int)MathF.Floor((p.Y - Origin.Y) / Cell);
+        return (uint)cx < (uint)Width && (uint)cy < (uint)Height ? cy * Width + cx : -1;
+    }
+
+    // The highest point near a place. Level 0 is the column itself, and every further level is twice as wide.
+    private float PeakAt(Vector2 p, int level)
+    {
+        int at = ColumnAt(p);
+        if (at < 0)
+            return Nothing;
+        level = System.Math.Clamp(level, 0, _levels.Length);
+        if (level == 0)
+            return Top[at];
+        (int start, int w, int h) = _levels[level - 1];
+        return Peaks[start + System.Math.Min((at / Width) >> level, h - 1) * w + System.Math.Min((at % Width) >> level, w - 1)];
+    }
+
+    // How the path of slanted rain is followed. The shaders have the same numbers in weather_map.glsl.inc.
+    internal const float ReachStraight = 0.04f, ReachNear = 8f, ReachFar = 640f, ReachIn = 10f;
+
+    /// <summary>
+    /// How much of the rain that falls at a slant arrives at a point, from 0 to 1. The path is followed back towards the
+    /// wind: a wall or a roof in the way shelters the point, and rain that blows in under an eave or through a door
+    /// reaches a little way inside. Without wind only the point's own column counts.
+    /// </summary>
+    /// <param name="slant">Units moved sideways for each unit fallen, in the direction the wind blows.</param>
+    /// <param name="steps">Places looked at on the way. More of them find thin walls from farther away.</param>
+    /// <param name="bias">Height that does not count as an obstacle.</param>
+    public float RainReach(Vector3 p, Vector2 slant, int steps, float bias = 2f)
+    {
+        float slope = slant.Length();
+        int own = ColumnAt(new Vector2(p.X, p.Y));
+        // Close under a thin roof the slack would reach through it.
+        bool covered = own >= 0 && (Top[own] > p.Z + bias || p.Z < (float)Gap[own * 2]);
+        if (slope < ReachStraight)
+            return covered ? 0f : 1f;
+        Vector2 at = new(p.X, p.Y), upwind = slant / -slope;
+        float lift = 1f / slope, reach = 1f, start = 0f;
+        if (covered)
+        {
+            // Look for the way out from under the roof.
+            float stride = MathF.Max(Cell, ReachIn);
+            for (int i = 0; ; i++)
+            {
+                if (i > steps)
+                    return 0f;
+                start = stride * i;
+                Vector2 q = at + upwind * start;
+                float z = p.Z + start * lift;
+                int column = ColumnAt(q);
+                // Only open ground may stand a little higher. The same slack on a thin roof would let the rain through.
+                if (column < 0 || Top[column] <= z + (Gap[column * 2] > NoGap ? 0f : bias))
+                    break;
+                reach = MathF.Min(reach, Smooth(0f, 6f, (float)Gap[column * 2] - z));
+                if (reach < 0.01f || z < (float)Gap[column * 2 + 1] - bias)
+                    return 0f;
+            }
+            reach *= 1f - Smooth(0.4f, 1f, start / (stride * steps));
+        }
+        float before = start, along = ReachNear, ratio = MathF.Pow(ReachFar / ReachNear, 1f / (steps - 1));
+        for (int i = 0; i < steps; i++, along *= ratio)
+        {
+            float d = start + along, part = (d - before) * 0.25f, foot = p.Z + bias;
+            if (Peaks.Length > 0 && foot + before * lift > Peaks[^1])
+                break;
+            // The blocks at both ends are as long as the step, so they miss nothing. Where they find something, short
+            // steps say where it is.
+            int level = (int)MathF.Ceiling(MathF.Log2(MathF.Max(part * 4f / Cell, 1f)));
+            Vector2 next = at + upwind * d;
+            bool leaves = ColumnAt(next) < 0;
+            if (leaves || MathF.Max(PeakAt(next, level), PeakAt(at + upwind * before, level)) > foot + before * lift)
+            {
+                float over = Nothing;
+                for (int k = 0; k <= 4; k++)
+                {
+                    float e = before + part * k;
+                    over = MathF.Max(over, PeakAt(at + upwind * e, System.Math.Max(level - 2, 0)) - foot - e * lift);
+                }
+                reach = MathF.Min(reach, 1f - Smooth(0f, 3f + 0.15f * d * lift, over));
+                if (reach < 0.01f)
+                    return 0f;
+            }
+            if (leaves)
+                break;
+            before = d;
+        }
+        return reach;
+    }
+
+    internal static float Smooth(float from, float to, float x)
+    {
+        float t = System.Math.Clamp((x - from) / (to - from), 0f, 1f);
+        return t * t * (3f - 2f * t);
     }
 
     // Weapon clip and the like: solid, but nothing to see. The game code knows them by the same three signs.
@@ -237,13 +424,15 @@ public sealed class SkyExposure
         {
             for (int x = 0; x < Width; x++)
             {
+                if (_liquid[y * Width + x])
+                    continue;   // stays 0
                 float here = Top[y * Width + x], sum = 0f;
                 foreach ((int dx, int dy) in at)
                 {
                     int nx = System.Math.Clamp(x + dx, 0, Width - 1), ny = System.Math.Clamp(y + dy, 0, Height - 1);
                     sum += System.Math.Clamp(Top[ny * Width + nx] - here, -20f, 20f);
                 }
-                Low[y * Width + x] = (byte)System.Math.Clamp(128f + sum * (127f / (16f * 12f)), 0f, 255f);
+                Low[y * Width + x] = (byte)System.Math.Clamp(128f + sum * (127f / (16f * 12f)), LeastLow, 255f);
             }
         });
     }

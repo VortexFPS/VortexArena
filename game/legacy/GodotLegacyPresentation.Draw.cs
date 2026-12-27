@@ -34,7 +34,7 @@ public sealed partial class GodotLegacyPresentation
     /// line is at the bottom of the rectangle ("Con_DrawNotifyRect(..., align_y 1.0)"). Lines are not wrapped:
     /// one that is wider than the area is cut by the font, not continued.
     /// </summary>
-    public void DrawChatArea(IReadOnlyList<(double Time, string Text)> lines, double now)
+    public void DrawChatArea(IReadOnlyList<(double Time, string Text, bool MentionsMe)> lines, double now)
     {
         int count = (int)_cvars.GetFloat("con_chat");
         if (count <= 0 || lines.Count == 0) return;
@@ -62,9 +62,18 @@ public sealed partial class GodotLegacyPresentation
         float bottom = top + count * size;
         for (int i = lines.Count - 1; i >= 0 && shown < count; i--)
         {
-            (double time, string text) = lines[i];
+            (double time, string text, bool mentionsMe) = lines[i];
             if (now - time > life) break;
             shown++;
+            if (mentionsMe)
+            {
+                // Not DarkPlaces': a line that calls for the local player stands on a band (gold, as its @name).
+                float width = _cvars.GetFloat("con_chatwidth");
+                width = (width is > 0 and <= 1 ? width : 1) * View.ConWidth;
+                QcVector gold = new(1, 0.8f, 0.27f), at = new(x, bottom - shown * size, 0);
+                DrawList.Fill(at, new QcVector(width, size, 0), gold, 0.18f, 0);
+                DrawList.Fill(at, new QcVector(1.5f, size, 0), gold, 0.9f, 0);
+            }
             DrawList.Text(new LegacyText
             {
                 Position = new QcVector(x, bottom - shown * size, 0), Scale = new QcVector(size, size, 0), Color = new QcVector(1, 1, 1), Alpha = 1,

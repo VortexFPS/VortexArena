@@ -406,10 +406,24 @@ public static class Log
         if (tint != null)
             sb.Append("[color=").Append(tint).Append(']');
 
-        bool spanOpen = false;          // a ^-code colour span currently open inside the level tint
+        string? activeSpan = null;      // active ^-code colour span inside the level tint (reopened across newlines)
         for (int i = 0; i < line.Length; i++)
         {
             char c = line[i];
+            if (c == '\r' && i + 1 < line.Length && line[i + 1] == '\n')
+                continue;               // normalize CRLF to LF before closing/reopening color tags per paragraph
+            if (c == '\n')
+            {
+                // Keep every paragraph's [color] tags self-contained across line breaks so Godot 4.6.x
+                // RichTextLabel.RemoveParagraph(0) never has to reparent nested items out of a deleted
+                // cross-paragraph ItemColor (an upstream _remove_frame/subitems.clear bug that leaks Item RIDs).
+                if (activeSpan != null) sb.Append("[/color]");
+                if (tint != null) sb.Append("[/color]");
+                sb.Append('\n');
+                if (tint != null) sb.Append("[color=").Append(tint).Append(']');
+                if (activeSpan != null) sb.Append("[color=").Append(activeSpan).Append(']');
+                continue;
+            }
             if (c == '^' && i + 1 < line.Length)
             {
                 char n = line[i + 1];
@@ -417,8 +431,8 @@ public static class Log
                 string? span = QuakeColorToBBCode(n, line, i, out int extra);
                 if (span != null)
                 {
-                    if (spanOpen) { sb.Append("[/color]"); spanOpen = false; }
-                    if (span.Length > 0) { sb.Append("[color=").Append(span).Append(']'); spanOpen = true; }
+                    if (activeSpan != null) { sb.Append("[/color]"); activeSpan = null; }
+                    if (span.Length > 0) { sb.Append("[color=").Append(span).Append(']'); activeSpan = span; }
                     i += extra;
                     continue;
                 }
@@ -428,8 +442,72 @@ public static class Log
             sb.Append(c);
         }
 
-        if (spanOpen) sb.Append("[/color]");
+        if (activeSpan != null) sb.Append("[/color]");
         if (tint != null) sb.Append("[/color]");
+        return sb.ToString();
+    }
+
+    /// <summary>
+    /// Ensure every <c>[color=...]</c> tag in <paramref name="bbcode"/> is balanced within its own paragraph
+    /// (closed before every <c>\n</c>, reopened on the next line, closed at end-of-string, and stray
+    /// <c>[/color]</c> tags dropped). Guards Godot 4.6.x <c>RichTextLabel.RemoveParagraph(0)</c> against
+    /// upstream <c>RichTextLabel::Item</c> RID leaks when any <c>ItemColor</c> spans across paragraphs.
+    /// </summary>
+    public static string BalanceColorTagsPerLine(string bbcode)
+    {
+        if (string.IsNullOrEmpty(bbcode))
+            return "";
+        const string openPrefix = "[color=";
+        const string closeTag = "[/color]";
+        if (!bbcode.Contains(openPrefix, StringComparison.Ordinal)
+            && !bbcode.Contains(closeTag, StringComparison.Ordinal))
+            return bbcode;
+
+        var openStack = new List<string>(4);
+        var sb = new StringBuilder(bbcode.Length + 16);
+        for (int i = 0; i < bbcode.Length; i++)
+        {
+            char c = bbcode[i];
+            if (c == '\r' && i + 1 < bbcode.Length && bbcode[i + 1] == '\n')
+                continue;
+            if (c == '\n')
+            {
+                for (int k = openStack.Count - 1; k >= 0; k--)
+                    sb.Append(closeTag);
+                sb.Append('\n');
+                for (int k = 0; k < openStack.Count; k++)
+                    sb.Append(openStack[k]);
+                continue;
+            }
+            if (c == '[')
+            {
+                if (bbcode.AsSpan(i).StartsWith(closeTag, StringComparison.Ordinal))
+                {
+                    if (openStack.Count > 0)
+                    {
+                        openStack.RemoveAt(openStack.Count - 1);
+                        sb.Append(closeTag);
+                    }
+                    i += closeTag.Length - 1;
+                    continue;
+                }
+                if (bbcode.AsSpan(i).StartsWith(openPrefix, StringComparison.Ordinal))
+                {
+                    int end = bbcode.IndexOf(']', i + openPrefix.Length);
+                    if (end > i && bbcode.AsSpan(i + 1, end - i - 1).IndexOfAny('[', '\n', '\r') < 0)
+                    {
+                        string tag = bbcode.Substring(i, end - i + 1);
+                        openStack.Add(tag);
+                        sb.Append(tag);
+                        i = end;
+                        continue;
+                    }
+                }
+            }
+            sb.Append(c);
+        }
+        for (int k = openStack.Count - 1; k >= 0; k--)
+            sb.Append(closeTag);
         return sb.ToString();
     }
 

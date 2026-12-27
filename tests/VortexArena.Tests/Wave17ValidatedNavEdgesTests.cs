@@ -687,4 +687,438 @@ public sealed class Wave17ValidatedNavEdgesTests
             if (Directory.Exists(tmpCache)) Directory.Delete(tmpCache, recursive: true);
         }
     }
+
+    [Fact]
+    public void Wave17_G1_Audit2_F1_LiveSealedPlayerClipWall_UnreachableAndPointAlongRouteBlocked()
+    {
+        // Reproduces Astra Finding #1 exact probe:
+        // Sealed PlayerClip wall at X in [-8, +8] separating (-32, 0, 24) and (32, 0, 24) in a LIVE GameWorld.
+        // Live direct-LOS / physical-floor fallback traces MUST use the PlayerClip-aware player mover so
+        // DistanceAt >= 1e8f, IsReachable == false, and PointAlongRoute NEVER returns (32, 0, 24) across the wall.
+        var col = new CollisionWorld();
+        col.AddBrush(Brush.FromBox(new Vector3(-192f, -192f, -32f), new Vector3(192f, 192f, 0f), SuperContents.Solid));
+        col.AddBrush(Brush.FromBox(new Vector3(-8f, -192f, 0f), new Vector3(8f, 192f, 256f), SuperContents.PlayerClip));
+        col.BuildGrid();
+
+        var gw = new GameWorld(col, new List<EntityDict>
+        {
+            new("worldspawn"),
+            new("info_player_deathmatch", new Vector3(-32f, 0f, 24f)),
+        }) { MapName = "w17_live_playerclip_sealed" };
+        gw.Boot("dm", applyStartupOverrides: cv =>
+        {
+            cv.Set("bot_neural", "0");
+            cv.Set("g_warmup", "0");
+            cv.Set("g_start_delay", "0");
+        });
+
+        try
+        {
+            Vector3 from = new(-32f, 0f, NavDistanceField.OriginAboveFloor);
+            Vector3 goal = new(32f, 0f, NavDistanceField.OriginAboveFloor);
+
+            // Confirm live walking player trace hits the sealed PlayerClip wall at ~0.12451172.
+            var playerMover = new Entity { Solid = Solid.SlideBox };
+            TraceResult playerTr = gw.Services.Trace.Trace(
+                from, SpawnSystem.PlayerMins, SpawnSystem.PlayerMaxs, goal, MoveFilter.NoMonsters, playerMover);
+            Assert.True(playerTr.Fraction < 0.2f,
+                $"sanity check: live player trace must stop at PlayerClip wall (~0.1245), got {playerTr.Fraction:F6}");
+
+            NavField field = NavFieldBaker.Bake(col, "w17_live_playerclip_sealed", col.GetGeometryHash(), gw.Services.EntityTable.All);
+            NavDistanceField dist = NavDistanceField.Build(field, goal);
+
+            Assert.True(dist.DistanceAt(from) >= 1e8f,
+                $"DistanceAt across sealed PlayerClip wall must be Unreachable (>= 1e8f), got {dist.DistanceAt(from)}");
+            Assert.False(dist.IsReachable(from),
+                "IsReachable across live sealed PlayerClip wall MUST be false");
+            Vector3 pt = dist.PointAlongRoute(from, 128f);
+            Assert.Equal(from, pt);
+            Assert.True(pt.X < -8f,
+                $"PointAlongRoute MUST NOT cross sealed PlayerClip wall x=-8..8 (returned {pt})");
+            Assert.False(dist.TryResolvePhysicalFloorDistance(from, features: null, out _, out _),
+                "TryResolvePhysicalFloorDistance MUST NOT cross sealed PlayerClip wall");
+
+            var rib = new Vector3[NeuralObservation.RouteSamples];
+            var haz = new float[NeuralObservation.RouteSamples];
+            dist.SampleCorridorAndRibbon(from, 128f, NeuralObservation.RouteSpacing, rib, haz,
+                out Vector3 near, out _, out float distHere);
+            Assert.True(distHere >= 1e8f);
+            Assert.Equal(from, near);
+            Assert.Equal(from, rib[0]);
+
+            // Positive control: same side of PlayerClip wall remains reachable.
+            Assert.True(dist.IsReachable(new Vector3(64f, 0f, NavDistanceField.OriginAboveFloor)));
+        }
+        finally
+        {
+            gw.Shutdown();
+        }
+
+        // Adjacent step=1 thin PlayerClip wall (X in [12, 20]) between (0, 0, 24) and (32, 0, 24):
+        // verify 3x3 pocket recovery ALSO blocks across the PlayerClip wall both live and offline!
+        var thinCol = new CollisionWorld();
+        thinCol.AddBrush(Brush.FromBox(new Vector3(-192f, -192f, -32f), new Vector3(192f, 192f, 0f), SuperContents.Solid));
+        thinCol.AddBrush(Brush.FromBox(new Vector3(12f, -192f, 0f), new Vector3(20f, 192f, 256f), SuperContents.PlayerClip));
+        thinCol.BuildGrid();
+
+        NavField thinField = NavFieldBaker.Bake(thinCol, "w17_thin_playerclip_offline", thinCol.GetGeometryHash());
+        NavDistanceField thinDist = NavDistanceField.Build(thinField, new Vector3(32f, 0f, NavDistanceField.OriginAboveFloor));
+        Vector3 thinFrom = new(0f, 0f, NavDistanceField.OriginAboveFloor);
+        Assert.Equal(NavDistanceField.Unreachable, thinDist.DistanceAt(thinFrom));
+        Assert.False(thinDist.IsReachable(thinFrom),
+            "offline 3x3 pocket recovery MUST NOT bypass adjacent thin PlayerClip wall");
+        Assert.Equal(thinFrom, thinDist.PointAlongRoute(thinFrom, 128f));
+
+        var thinGw = new GameWorld(thinCol, new List<EntityDict>
+        {
+            new("worldspawn"),
+            new("info_player_deathmatch", thinFrom),
+        }) { MapName = "w17_thin_playerclip_live" };
+        thinGw.Boot("dm", applyStartupOverrides: cv =>
+        {
+            cv.Set("bot_neural", "0");
+            cv.Set("g_warmup", "0");
+            cv.Set("g_start_delay", "0");
+        });
+        try
+        {
+            Assert.False(thinDist.IsReachable(thinFrom),
+                "live 3x3 pocket recovery MUST NOT bypass adjacent thin PlayerClip wall");
+            Assert.Equal(thinFrom, thinDist.PointAlongRoute(thinFrom, 128f));
+        }
+        finally
+        {
+            thinGw.Shutdown();
+        }
+    }
+
+    [Fact]
+    public void Wave17_G1_Audit2_F2_MapCourseSourceCache_InvalidatesOnAddBrushAndLethalHurtRegistration()
+    {
+        // Reproduces Astra Finding #2 exact probes:
+        // MapCourseSource cached NavDistanceField MUST invalidate immediately on BOTH:
+        //   (1) CollisionWorld.AddBrush(...) mutation (384 -> 1E+09 matching fresh build)
+        //   (2) Post-build lethal trigger_hurt registration via RegisterWarps (455.45 -> 1E+09 matching fresh build).
+        string tmpData = Path.Combine(Path.GetTempPath(), $"va_w17_f2_cache_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(Path.Combine(tmpData, "maps"));
+        File.WriteAllBytes(Path.Combine(tmpData, "maps", "w17_dummy.bsp"), new byte[] { 0 });
+        try
+        {
+            var src = new MapCourseSource(tmpData, mapList: "", allowHeldOutForEvalOnly: false);
+
+            // Probe 2a: AddBrush invalidation.
+            Vector3 start = new(-192f, 0f, NavDistanceField.OriginAboveFloor);
+            Vector3 goal = new(192f, 0f, NavDistanceField.OriginAboveFloor);
+
+            var col = new CollisionWorld();
+            col.AddBrush(Brush.FromBox(new Vector3(-256f, -192f, -32f), new Vector3(256f, 192f, 0f), SuperContents.Solid));
+            col.BuildGrid();
+            NavField field = NavFieldBaker.Bake(col, "w17_f2_addbrush", col.GetGeometryHash());
+
+            NavDistanceField cachedBefore = src.GetOrBuildCachedDistanceField(field, goal);
+            NavDistanceField cachedBeforeHit = src.GetOrBuildCachedDistanceField(field, goal);
+            Assert.Same(cachedBefore, cachedBeforeHit); // sanity: field genuinely entered MapCourseSource._distCache
+            Assert.InRange(cachedBefore.DistanceAt(start), 383.5f, 384.5f);
+
+            // Mutate world with a sealed wall -> cached lookup MUST invalidate and match fresh build (Unreachable).
+            col.AddBrush(Brush.FromBox(new Vector3(-16f, -192f, 0f), new Vector3(16f, 192f, 256f), SuperContents.Solid));
+            NavDistanceField cachedAfter = src.GetOrBuildCachedDistanceField(field, goal);
+            NavDistanceField freshAfter = NavDistanceField.Build(field, goal);
+            Assert.Equal(NavDistanceField.Unreachable, freshAfter.DistanceAt(start));
+            Assert.Equal(freshAfter.DistanceAt(start), cachedAfter.DistanceAt(start));
+
+            // Probe 2b: Post-build lethal trigger_hurt registration via RegisterWarps (0 warps -> warpToken stays null!).
+            var dropCol = new CollisionWorld();
+            dropCol.AddBrush(Brush.FromBox(new Vector3(-256f, -192f, 268f), new Vector3(0f, 192f, 300f), SuperContents.Solid));
+            dropCol.AddBrush(Brush.FromBox(new Vector3(-256f, -192f, -32f), new Vector3(384f, 192f, 0f), SuperContents.Solid));
+            dropCol.BuildGrid();
+
+            NavField dropField = NavFieldBaker.Bake(dropCol, "w17_f2_lethal_reg", dropCol.GetGeometryHash());
+            Vector3 upperLedge = new(-32f, 0f, 300f + NavDistanceField.OriginAboveFloor);
+            Vector3 lowerGoal = new(96f, 0f, NavDistanceField.OriginAboveFloor);
+
+            NavDistanceField dropCachedBefore = src.GetOrBuildCachedDistanceField(dropField, lowerGoal);
+            NavDistanceField dropCachedBeforeHit = src.GetOrBuildCachedDistanceField(dropField, lowerGoal);
+            Assert.Same(dropCachedBefore, dropCachedBeforeHit); // sanity: drop field entered MapCourseSource._distCache
+            float openDist = dropCachedBefore.DistanceAt(upperLedge);
+            Assert.True(openDist < NavDistanceField.Unreachable && openDist > 200f,
+                $"expected open drop distance before lethal trigger registration, got {openDist}");
+
+            var lethalHurt = new Entity
+            {
+                ClassName = "trigger_hurt",
+                AbsMin = new Vector3(-256f, -192f, 125f),
+                AbsMax = new Vector3(384f, 192f, 150f),
+                Dmg = 1000f,
+                Active = MapMover.ActiveActive,
+            };
+            var hurtFeatures = new MapFeatures();
+            hurtFeatures.Build(new[] { lethalHurt });
+            NavDistanceField.RegisterWarps(dropField, hurtFeatures, dropCol);
+
+            NavDistanceField dropCachedAfter = src.GetOrBuildCachedDistanceField(dropField, lowerGoal);
+            NavDistanceField dropFreshAfter = NavDistanceField.Build(dropField, lowerGoal);
+            Assert.Equal(NavDistanceField.Unreachable, dropFreshAfter.DistanceAt(upperLedge));
+            Assert.Equal(dropFreshAfter.DistanceAt(upperLedge), dropCachedAfter.DistanceAt(upperLedge));
+        }
+        finally
+        {
+            if (Directory.Exists(tmpData)) Directory.Delete(tmpData, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void Wave17_G1_Audit2_F3_ShareForThreadDivergentStaleAndForeignRegisterWarps_NeverPoisonOwner()
+    {
+        Vector3 start = new(-192f, 0f, NavDistanceField.OriginAboveFloor);
+        Vector3 goal = new(192f, 0f, NavDistanceField.OriginAboveFloor);
+        var emptyFeatures = new MapFeatures();
+
+        // Probe 3(a): Divergent ShareForThread() copy mutated independently CANNOT produce the same
+        // StaticGeometryVersion as the owner and CANNOT poison the owner's cached static graph!
+        {
+            // Sub-case 3(a)-i: Both owner and share mutated via AddBrush.
+            var owner = new CollisionWorld();
+            owner.AddBrush(Brush.FromBox(new Vector3(-256f, -192f, -32f), new Vector3(256f, 192f, 0f), SuperContents.Solid));
+            owner.BuildGrid();
+
+            NavField field = NavFieldBaker.Bake(owner, "w17_f3a_addbrush", owner.GetGeometryHash());
+            CollisionWorld divergentShare = owner.ShareForThread();
+
+            owner.AddBrush(Brush.FromBox(new Vector3(-16f, -192f, 0f), new Vector3(16f, 192f, 256f), SuperContents.Solid));
+            divergentShare.AddBrush(Brush.FromBox(new Vector3(900f, 900f, 0f), new Vector3(932f, 932f, 32f), SuperContents.Solid));
+            Assert.NotEqual(owner.StaticGeometryVersion, divergentShare.StaticGeometryVersion);
+
+            _ = NavDistanceField.GetOrBuildGraphStats(field, divergentShare);
+            _ = NavDistanceField.RegisterWarps(field, emptyFeatures, divergentShare);
+
+            Assert.Equal(NavDistanceField.Unreachable, NavDistanceField.Build(field, goal).DistanceAt(start));
+
+            // Sub-case 3(a)-ii: Both owner and share mutated via SetChunkBrushes (same IdentityId!).
+            var chunkOwner = new CollisionWorld();
+            chunkOwner.AddBrush(Brush.FromBox(new Vector3(-256f, -192f, -32f), new Vector3(256f, 192f, 0f), SuperContents.Solid));
+            chunkOwner.BuildGrid();
+
+            NavField chunkField = NavFieldBaker.Bake(chunkOwner, "w17_f3a_chunk", chunkOwner.GetGeometryHash());
+            CollisionWorld chunkShare = chunkOwner.ShareForThread();
+
+            chunkOwner.SetChunkBrushes(0, 0, 0, 256f, new[]
+            {
+                Brush.FromBox(new Vector3(-16f, -192f, 0f), new Vector3(16f, 192f, 256f), SuperContents.Solid),
+            });
+            chunkShare.SetChunkBrushes(4, 4, 0, 256f, new[]
+            {
+                Brush.FromBox(new Vector3(1024f, 1024f, 0f), new Vector3(1056f, 1056f, 32f), SuperContents.Solid),
+            });
+            Assert.NotEqual(chunkOwner.StaticGeometryVersion, chunkShare.StaticGeometryVersion);
+            Assert.False(chunkOwner.HasSameStaticGeometryAs(chunkShare));
+
+            _ = NavDistanceField.GetOrBuildGraphStats(chunkField, chunkShare);
+            _ = NavDistanceField.RegisterWarps(chunkField, emptyFeatures, chunkShare);
+
+            Assert.Equal(NavDistanceField.Unreachable, NavDistanceField.Build(chunkField, goal).DistanceAt(start));
+        }
+
+        // Probe 3(b): Stale ShareForThread() copy passed to RegisterWarps / graph build CANNOT override
+        // owner's lethal drop (stays 1E+09, never reverts to open drop ~455.45)!
+        {
+            Vector3 upperLedge = new(-32f, 0f, 300f + NavDistanceField.OriginAboveFloor);
+            Vector3 lowerGoal = new(96f, 0f, NavDistanceField.OriginAboveFloor);
+
+            // Sub-case 3(b)-i: Owner gains a mid-shaft lava brush after ShareForThread snapshot.
+            var dropOwner = new CollisionWorld();
+            dropOwner.AddBrush(Brush.FromBox(new Vector3(-256f, -192f, 268f), new Vector3(0f, 192f, 300f), SuperContents.Solid));
+            dropOwner.AddBrush(Brush.FromBox(new Vector3(-256f, -192f, -32f), new Vector3(384f, 192f, 0f), SuperContents.Solid));
+            dropOwner.BuildGrid();
+
+            NavField dropField = NavFieldBaker.Bake(dropOwner, "w17_f3b_stale_lava", dropOwner.GetGeometryHash());
+            CollisionWorld staleShare = dropOwner.ShareForThread();
+
+            dropOwner.AddBrush(Brush.FromBox(new Vector3(-256f, -192f, 125f), new Vector3(384f, 192f, 150f), SuperContents.Lava));
+            Assert.Equal(NavDistanceField.Unreachable, NavDistanceField.Build(dropField, lowerGoal).DistanceAt(upperLedge));
+
+            _ = NavDistanceField.GetOrBuildGraphStats(dropField, staleShare);
+            _ = NavDistanceField.RegisterWarps(dropField, emptyFeatures, staleShare);
+            Assert.Equal(NavDistanceField.Unreachable, NavDistanceField.Build(dropField, lowerGoal).DistanceAt(upperLedge));
+
+            // Sub-case 3(b)-ii: Owner has a lethal trigger_hurt + geometry update making staleShare stale;
+            // passing staleShare with non-lethal/empty features MUST NOT clear owner's lethal hurt box!
+            var hurtOwner = new CollisionWorld();
+            hurtOwner.AddBrush(Brush.FromBox(new Vector3(-256f, -192f, 268f), new Vector3(0f, 192f, 300f), SuperContents.Solid));
+            hurtOwner.AddBrush(Brush.FromBox(new Vector3(-256f, -192f, -32f), new Vector3(384f, 192f, 0f), SuperContents.Solid));
+            hurtOwner.BuildGrid();
+
+            var lethalEntity = new Entity
+            {
+                ClassName = "trigger_hurt",
+                AbsMin = new Vector3(-256f, -192f, 125f),
+                AbsMax = new Vector3(384f, 192f, 150f),
+                Dmg = 1000f,
+                Active = MapMover.ActiveActive,
+            };
+            NavField hurtField = NavFieldBaker.Bake(hurtOwner, "w17_f3b_stale_hurt", hurtOwner.GetGeometryHash(), new[] { lethalEntity });
+            CollisionWorld staleHurtShare = hurtOwner.ShareForThread();
+
+            // Mutate owner slightly so staleHurtShare is stale.
+            hurtOwner.AddBrush(Brush.FromBox(new Vector3(900f, 900f, 0f), new Vector3(932f, 932f, 32f), SuperContents.Solid));
+            Assert.Equal(NavDistanceField.Unreachable, NavDistanceField.Build(hurtField, lowerGoal).DistanceAt(upperLedge));
+
+            var benignFeatures = new MapFeatures();
+            benignFeatures.Build(Array.Empty<Entity>());
+            _ = NavDistanceField.RegisterWarps(hurtField, benignFeatures, staleHurtShare);
+
+            Assert.Equal(NavDistanceField.Unreachable, NavDistanceField.Build(hurtField, lowerGoal).DistanceAt(upperLedge));
+        }
+
+        // Probe 3(c): Foreign CollisionWorld with a Warpzone passed to RegisterWarps CANNOT alter owner
+        // distance (must stay 384, never drop to 128)!
+        {
+            var ownerWorld = new CollisionWorld();
+            ownerWorld.AddBrush(Brush.FromBox(new Vector3(-256f, -192f, -32f), new Vector3(256f, 192f, 0f), SuperContents.Solid));
+            ownerWorld.BuildGrid();
+
+            var foreignWorld = new CollisionWorld();
+            foreignWorld.AddBrush(Brush.FromBox(new Vector3(-256f, -192f, -32f), new Vector3(256f, 192f, 0f), SuperContents.Solid));
+            foreignWorld.BuildGrid();
+
+            NavField ownerField = NavFieldBaker.Bake(ownerWorld, "w17_f3c_foreign_warp", ownerWorld.GetGeometryHash());
+            Assert.InRange(NavDistanceField.Build(ownerField, goal).DistanceAt(start), 383.5f, 384.5f);
+
+            var wzMgr = new WarpzoneManager();
+            var wzIn = wzMgr.Add(new Warpzone
+            {
+                InOrigin = start,
+                InAngles = Vector3.Zero,
+                Trigger = new Entity
+                {
+                    ClassName = "trigger_warpzone",
+                    AbsMin = start - new Vector3(32f, 32f, 24f),
+                    AbsMax = start + new Vector3(32f, 32f, 48f),
+                },
+            });
+            var wzOut = wzMgr.Add(new Warpzone
+            {
+                InOrigin = new Vector3(goal.X + NavField.CellSize, goal.Y, goal.Z),
+                InAngles = new Vector3(0f, 180f, 0f),
+                Trigger = new Entity
+                {
+                    ClassName = "trigger_warpzone",
+                    AbsMin = goal - new Vector3(32f, 32f, 24f),
+                    AbsMax = goal + new Vector3(32f, 32f, 48f),
+                },
+            });
+            wzMgr.LinkPair(wzIn, wzOut);
+
+            var warpFeatures = new MapFeatures();
+            warpFeatures.Build(Array.Empty<Entity>(), wzMgr.Zones);
+
+            // Foreign world MUST be rejected completely: 0 registered links, owner distance remains 384!
+            (int fDests, int fSources) = NavDistanceField.RegisterWarps(ownerField, warpFeatures, foreignWorld);
+            Assert.Equal(0, fDests);
+            Assert.Equal(0, fSources);
+            Assert.InRange(NavDistanceField.Build(ownerField, goal).DistanceAt(start), 383.5f, 384.5f);
+
+            // Positive control: registering the same warpzone against the true owner world DOES take effect (~128).
+            (int oDests, int oSources) = NavDistanceField.RegisterWarps(ownerField, warpFeatures, ownerWorld);
+            Assert.True(oDests >= 1 && oSources >= 1);
+            Assert.InRange(NavDistanceField.Build(ownerField, goal).DistanceAt(start), 127.5f, 128.5f);
+        }
+    }
+
+    [Fact]
+    public void Wave17_G1_Audit2_F4_DowngradingLastLethalTriggerHurt_1000To999_ClearsHazardMatchingFreshControl()
+    {
+        // Reproduces Astra Finding #4 exact probe:
+        // Register lethal trigger_hurt (Dmg = 1000) blocking a 300u drop shaft (1E+09),
+        // then downgrade to Dmg = 999 (yielding 0 lethal hurt boxes) and re-register ->
+        // stale lethal hurt box MUST be cleared so distance matches fresh control!
+        static CollisionWorld BuildDropWorld()
+        {
+            var col = new CollisionWorld();
+            col.AddBrush(Brush.FromBox(new Vector3(-256f, -192f, 268f), new Vector3(0f, 192f, 300f), SuperContents.Solid));
+            col.AddBrush(Brush.FromBox(new Vector3(-256f, -192f, -32f), new Vector3(384f, 192f, 0f), SuperContents.Solid));
+            col.BuildGrid();
+            return col;
+        }
+
+        Vector3 upperLedge = new(-32f, 0f, 300f + NavDistanceField.OriginAboveFloor);
+        Vector3 lowerGoal = new(96f, 0f, NavDistanceField.OriginAboveFloor);
+
+        // Fresh control with Dmg = 999 (non-lethal).
+        CollisionWorld ctrlWorld = BuildDropWorld();
+        var ctrlHurt = new Entity
+        {
+            ClassName = "trigger_hurt",
+            AbsMin = new Vector3(-256f, -192f, 125f),
+            AbsMax = new Vector3(384f, 192f, 150f),
+            Dmg = 999f,
+            Active = MapMover.ActiveActive,
+        };
+        NavField ctrlField = NavFieldBaker.Bake(ctrlWorld, "w17_f4_ctrl", ctrlWorld.GetGeometryHash(), new[] { ctrlHurt });
+        var ctrlFeats = new MapFeatures();
+        ctrlFeats.Build(new[] { ctrlHurt });
+        NavDistanceField.RegisterWarps(ctrlField, ctrlFeats, ctrlWorld);
+        float freshControlDist = NavDistanceField.Build(ctrlField, lowerGoal).DistanceAt(upperLedge);
+        Assert.True(freshControlDist < NavDistanceField.Unreachable && freshControlDist > 200f,
+            $"control sanity: Dmg=999 must not block drop, got {freshControlDist}");
+
+        string tmpData = Path.Combine(Path.GetTempPath(), $"va_w17_f4_downgrade_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(Path.Combine(tmpData, "maps"));
+        File.WriteAllBytes(Path.Combine(tmpData, "maps", "w17_dummy.bsp"), new byte[] { 0 });
+        try
+        {
+            var src = new MapCourseSource(tmpData, mapList: "", allowHeldOutForEvalOnly: false);
+
+            // Target field: register Dmg = 1000 -> blocked (1E+09).
+            CollisionWorld world = BuildDropWorld();
+            NavField field = NavFieldBaker.Bake(world, "w17_f4_target", world.GetGeometryHash());
+            var hurt = new Entity
+            {
+                ClassName = "trigger_hurt",
+                AbsMin = new Vector3(-256f, -192f, 125f),
+                AbsMax = new Vector3(384f, 192f, 150f),
+                Dmg = 1000f,
+                Active = MapMover.ActiveActive,
+            };
+            var feats = new MapFeatures();
+            feats.Build(new[] { hurt });
+            NavDistanceField.RegisterWarps(field, feats, world);
+
+            Assert.Equal(NavDistanceField.Unreachable, NavDistanceField.Build(field, lowerGoal).DistanceAt(upperLedge));
+            Assert.Equal(NavDistanceField.Unreachable, src.GetOrBuildCachedDistanceField(field, lowerGoal).DistanceAt(upperLedge));
+
+            // Case 1: Downgrade Dmg 1000 -> 999, rebuild MapFeatures, re-register -> cleared, matches fresh control!
+            hurt.Dmg = 999f;
+            feats.Build(new[] { hurt });
+            NavDistanceField.RegisterWarps(field, feats, world);
+
+            Assert.Equal(freshControlDist, NavDistanceField.Build(field, lowerGoal).DistanceAt(upperLedge));
+            Assert.Equal(freshControlDist, src.GetOrBuildCachedDistanceField(field, lowerGoal).DistanceAt(upperLedge));
+
+            // Case 2: Re-upgrade to 1000 -> blocked again, then downgrade in-place WITHOUT rebuilding MapFeatures -> still clears!
+            hurt.Dmg = 1000f;
+            feats.Build(new[] { hurt });
+            NavDistanceField.RegisterWarps(field, feats, world);
+            Assert.Equal(NavDistanceField.Unreachable, NavDistanceField.Build(field, lowerGoal).DistanceAt(upperLedge));
+
+            hurt.Dmg = 999f;
+            NavDistanceField.RegisterWarps(field, feats, world);
+            Assert.Equal(freshControlDist, NavDistanceField.Build(field, lowerGoal).DistanceAt(upperLedge));
+            Assert.Equal(freshControlDist, src.GetOrBuildCachedDistanceField(field, lowerGoal).DistanceAt(upperLedge));
+
+            // Case 3: Re-upgrade to 1000 -> blocked again, then clear with empty feature scan (0 features) -> clears!
+            hurt.Dmg = 1000f;
+            feats.Build(new[] { hurt });
+            NavDistanceField.RegisterWarps(field, feats, world);
+            Assert.Equal(NavDistanceField.Unreachable, NavDistanceField.Build(field, lowerGoal).DistanceAt(upperLedge));
+
+            feats.Build(Array.Empty<Entity>());
+            NavDistanceField.RegisterWarps(field, feats, world);
+            Assert.Equal(freshControlDist, NavDistanceField.Build(field, lowerGoal).DistanceAt(upperLedge));
+        }
+        finally
+        {
+            if (Directory.Exists(tmpData)) Directory.Delete(tmpData, recursive: true);
+        }
+    }
 }

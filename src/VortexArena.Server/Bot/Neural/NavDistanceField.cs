@@ -52,6 +52,16 @@ public sealed class NavDistanceField
     /// <summary>True when this field lives in a shared read-only cache whose buffers must never be reused/overwritten.</summary>
     internal bool IsSharedImmutable { get; set; }
 
+    // Immutable read-only player-collision mover sentinel matching PlayerPhysics (Solid | Body | PlayerClip,
+    // thread-safe, 0 B alloc). Used for live NoMonsters reachability, direct-LOS, physical-floor fallback,
+    // airborne landing, composite checkpoint LOS, and warp validation traces so PlayerClip barriers block
+    // identically to a walking player while WorldOnly static graph traces keep moving submodels passable.
+    private static readonly Entity LivePlayerTraceMover = new()
+    {
+        Solid = Solid.SlideBox,
+        DpHitContentsMask = SuperContents.Solid | SuperContents.Body | SuperContents.PlayerClip,
+    };
+
     internal int TotalSpans => _index.Total;
 
     private NavDistanceField(NavField field, SpanIndex index, float[] dist, int[] nextSpan)
@@ -125,9 +135,30 @@ public sealed class NavDistanceField
         public readonly CollisionWorld? ValidatedWorld;
         public readonly long ValidatedGeometryVersion;
         public readonly ulong ValidatedHurtHash;
+        public readonly long ValidatedHurtVersion;
         public readonly double BuildMilliseconds;
         public readonly int AdmittedEdges;
         public readonly int RejectedEdges;
+
+        // Lazily initialized static-world-only TraceService for offline fallback/LOS checks when Api.Services
+        // is null. Wraps ValidatedWorld (field.BoundWorld) only: zero Entity references, 0 B hot-path allocs.
+        private TraceService? _staticWorldTrace;
+        private object? _staticWorldTraceGate;
+
+        public TraceService? GetStaticWorldTrace()
+        {
+            CollisionWorld? w = ValidatedWorld;
+            if (w is null)
+                return null;
+            TraceService? existing = System.Threading.Volatile.Read(ref _staticWorldTrace);
+            if (existing is not null)
+                return existing;
+            object gate = System.Threading.Volatile.Read(ref _staticWorldTraceGate)
+                ?? (System.Threading.Interlocked.CompareExchange(ref _staticWorldTraceGate, new object(), null)
+                    ?? System.Threading.Volatile.Read(ref _staticWorldTraceGate)!);
+            var created = new TraceService(w) { ConcurrencyGate = gate };
+            return System.Threading.Interlocked.CompareExchange(ref _staticWorldTrace, created, null) ?? created;
+        }
 
         private const float MaxJumpClimb = 72f;
         private const float FarJumpClimb = 32f;
@@ -160,7 +191,7 @@ public sealed class NavDistanceField
         };
 
         public SpanIndex(NavField field, CollisionWorld? traceWorld = null, CollisionWorld? cacheWorld = null,
-            long geoVersion = 0L, ulong hurtHash = 0UL)
+            long geoVersion = 0L, ulong hurtHash = 0UL, long hurtVersion = 0L)
         {
             var buildSw = System.Diagnostics.Stopwatch.StartNew();
             int w = field.Width, h = field.Height;
@@ -226,6 +257,7 @@ public sealed class NavDistanceField
             ValidatedWorld = cacheWorld;
             ValidatedGeometryVersion = geoVersion;
             ValidatedHurtHash = hurtHash;
+            ValidatedHurtVersion = hurtVersion;
             EdgeOffset = new int[total + 1];
             if (total == 0)
             {
@@ -1150,20 +1182,19 @@ public sealed class NavDistanceField
     {
         CollisionWorld? boundWorld = field.BoundWorld;
         ulong hurtHash = field.LethalHurtBoxesHash;
+        long hurtVersion = field.LethalHurtBoxesVersion;
 
         if (explicitWorld is not null)
         {
-            bool isBound = boundWorld is not null && ReferenceEquals(explicitWorld, boundWorld);
-            bool isBoundThreadView = !isBound
-                && boundWorld is not null
-                && field.MatchesCollisionWorld(explicitWorld)
-                && explicitWorld.StaticGeometryVersion == boundWorld.StaticGeometryVersion;
+            bool isAuthoritativeWorld = boundWorld is not null
+                && field.IsAuthoritativeCollisionWorld(explicitWorld);
 
-            if (!isBound && !isBoundThreadView)
+            if (!isAuthoritativeWorld)
             {
-                // Explicit CollisionWorld differs from field.BoundWorld: NEVER poison field's cached graph.
+                // Explicit CollisionWorld is foreign, stale, or a diverged ShareForThread copy:
+                // NEVER poison field's cached graph! Build uncached for this call only.
                 return new SpanIndex(field, traceWorld: explicitWorld, cacheWorld: null,
-                    geoVersion: explicitWorld.StaticGeometryVersion, hurtHash: hurtHash);
+                    geoVersion: explicitWorld.StaticGeometryVersion, hurtHash: hurtHash, hurtVersion: hurtVersion);
             }
 
             CollisionWorld cacheWorld = boundWorld!;
@@ -1171,14 +1202,21 @@ public sealed class NavDistanceField
             if (_indexCache.TryGetValue(field, out SpanIndex? existingExp)
                 && ReferenceEquals(existingExp.ValidatedWorld, cacheWorld)
                 && existingExp.ValidatedGeometryVersion == geoVersion
-                && existingExp.ValidatedHurtHash == hurtHash)
+                && existingExp.ValidatedHurtHash == hurtHash
+                && existingExp.ValidatedHurtVersion == hurtVersion)
             {
                 return existingExp;
             }
 
             var rebuiltExp = new SpanIndex(field, traceWorld: explicitWorld, cacheWorld: cacheWorld,
-                geoVersion: geoVersion, hurtHash: hurtHash);
-            _indexCache.AddOrUpdate(field, rebuiltExp);
+                geoVersion: geoVersion, hurtHash: hurtHash, hurtVersion: hurtVersion);
+            if (cacheWorld.HasSameStaticGeometryAs(explicitWorld)
+                && cacheWorld.StaticGeometryVersion == geoVersion
+                && field.LethalHurtBoxesHash == hurtHash
+                && field.LethalHurtBoxesVersion == hurtVersion)
+            {
+                _indexCache.AddOrUpdate(field, rebuiltExp);
+            }
             return rebuiltExp;
         }
 
@@ -1186,11 +1224,13 @@ public sealed class NavDistanceField
         {
             if (_indexCache.TryGetValue(field, out SpanIndex? existingUnval)
                 && existingUnval.ValidatedWorld is null
-                && existingUnval.ValidatedHurtHash == hurtHash)
+                && existingUnval.ValidatedHurtHash == hurtHash
+                && existingUnval.ValidatedHurtVersion == hurtVersion)
             {
                 return existingUnval;
             }
-            var unvalidated = new SpanIndex(field, traceWorld: null, cacheWorld: null, geoVersion: 0L, hurtHash: hurtHash);
+            var unvalidated = new SpanIndex(field, traceWorld: null, cacheWorld: null,
+                geoVersion: 0L, hurtHash: hurtHash, hurtVersion: hurtVersion);
             _indexCache.AddOrUpdate(field, unvalidated);
             return unvalidated;
         }
@@ -1199,13 +1239,14 @@ public sealed class NavDistanceField
         if (_indexCache.TryGetValue(field, out SpanIndex? existing)
             && ReferenceEquals(existing.ValidatedWorld, boundWorld)
             && existing.ValidatedGeometryVersion == curVersion
-            && existing.ValidatedHurtHash == hurtHash)
+            && existing.ValidatedHurtHash == hurtHash
+            && existing.ValidatedHurtVersion == hurtVersion)
         {
             return existing;
         }
 
         var validated = new SpanIndex(field, traceWorld: boundWorld, cacheWorld: boundWorld,
-            geoVersion: curVersion, hurtHash: hurtHash);
+            geoVersion: curVersion, hurtHash: hurtHash, hurtVersion: hurtVersion);
         _indexCache.AddOrUpdate(field, validated);
         return validated;
     }
@@ -1440,6 +1481,7 @@ public sealed class NavDistanceField
                 h = MixF32(h, s.Speed);
                 h = MixF32(h, s.Count);
                 h = MixF32(h, s.Team);
+                h = MixF32(h, s.Dmg);
                 h = MixVec3(h, s.MoveDir);
                 h = MixVec3(h, s.AbsMin);
                 h = MixVec3(h, s.AbsMax);
@@ -1481,6 +1523,15 @@ public sealed class NavDistanceField
     /// <inheritdoc cref="RegisterWarps(NavField, MapFeatures)"/>
     public static (int Dests, int Sources) RegisterWarps(NavField field, MapFeatures features, CollisionWorld? world)
     {
+        CollisionWorld? boundWorld = field.BoundWorld;
+        bool hasBoundOwner = boundWorld is not null || field.OwnerCollisionWorldId != 0;
+        if (world is not null && hasBoundOwner && !field.IsAuthoritativeCollisionWorld(world))
+        {
+            // Foreign CollisionWorld or stale/divergent ShareForThread snapshot:
+            // NEVER mutate field.LethalHurtBoxes, cached SpanIndex, or cached WarpLinks!
+            return (0, 0);
+        }
+
         ITraceService? trace = null;
         ulong worldHash = 0UL;
         if (world is not null)
@@ -1493,12 +1544,12 @@ public sealed class NavDistanceField
             trace = ts;
             worldHash = MixU64(ts.World.GetGeometryHash(), (ulong)ts.World.StaticGeometryVersion);
         }
+        else if (boundWorld is not null)
+        {
+            worldHash = MixU64(boundWorld.GetGeometryHash(), (ulong)boundWorld.StaticGeometryVersion);
+        }
 
-        CollisionWorld? boundWorld = field.BoundWorld;
-        bool worldMatchesField = world is null
-            || (boundWorld is not null && (ReferenceEquals(world, boundWorld) || field.MatchesCollisionWorld(world)));
-        if (worldMatchesField && features.Count > 0)
-            field.BindLethalHurtBoxesIfPresent(features);
+        field.BindLethalHurtBoxes(features);
 
         float gravity = Api.Services is not null && Api.Cvars.GetFloat("sv_gravity") is > 0f and float svG
             ? svG
@@ -1508,6 +1559,8 @@ public sealed class NavDistanceField
 
         if (!WarpsEnabled || features.Count == 0)
         {
+            if (world is not null && hasBoundOwner && !field.IsAuthoritativeCollisionWorld(world))
+                return (0, 0);
             if (_warpCache.TryGetValue(field, out WarpLinks? existingEmpty)
                 && existingEmpty.Key == key
                 && existingEmpty.IntoDest.Count == 0)
@@ -1523,7 +1576,7 @@ public sealed class NavDistanceField
 
         CollisionWorld? validationWorld = world
             ?? (trace is TraceService tsWorld ? tsWorld.World : null)
-            ?? field.BoundWorld;
+            ?? boundWorld;
         SpanIndex index = GetOrBuildSpanIndex(field, validationWorld);
         var links = new WarpLinks(key);
 
@@ -1635,6 +1688,8 @@ public sealed class NavDistanceField
             }
         }
 
+        if (world is not null && hasBoundOwner && !field.IsAuthoritativeCollisionWorld(world))
+            return (0, 0);
         _warpCache.AddOrUpdate(field, links);
         return (links.IntoDest.Count, links.TotalSourceCount);
     }
@@ -1714,7 +1769,7 @@ public sealed class NavDistanceField
                         if (features.SweptHullOverlapsHurt(pos, destPos, mins, maxs)) continue;
                         Vector3 s0 = new(pos.X, pos.Y, MathF.Max(pos.Z, sz) + 4f);
                         Vector3 s1 = new(destPos.X, destPos.Y, MathF.Max(pos.Z, sz) + 4f);
-                        TraceResult tr = trace.Trace(s0, mins, maxs, s1, MoveFilter.NoMonsters, null);
+                        TraceResult tr = trace.Trace(s0, mins, maxs, s1, MoveFilter.NoMonsters, LivePlayerTraceMover);
                         if (tr.StartSolid || tr.AllSolid || tr.Fraction < 0.95f) continue;
                     }
                     bestDistSq = dSq;
@@ -1782,10 +1837,10 @@ public sealed class NavDistanceField
                     {
                         continue;
                     }
-                    TraceResult hTr = trace.Trace(apexProbe, mins, maxs, overBalcony, MoveFilter.NoMonsters, null);
+                    TraceResult hTr = trace.Trace(apexProbe, mins, maxs, overBalcony, MoveFilter.NoMonsters, LivePlayerTraceMover);
                     if (hTr.StartSolid || hTr.AllSolid || hTr.Fraction < 0.95f)
                         continue;
-                    TraceResult dTr = trace.Trace(overBalcony, mins, maxs, destPos, MoveFilter.NoMonsters, null);
+                    TraceResult dTr = trace.Trace(overBalcony, mins, maxs, destPos, MoveFilter.NoMonsters, LivePlayerTraceMover);
                     if (dTr.StartSolid || dTr.AllSolid)
                         continue;
                     if ((dTr.DpHitContents & (SuperContents.Lava | SuperContents.Slime | SuperContents.Sky)) != 0
@@ -1844,11 +1899,11 @@ public sealed class NavDistanceField
         if (trace is not null)
         {
             // Occupiable player hull check (allowing <= 2 qu floor-contact nudge matching PlayerPhysics).
-            TraceResult occ = trace.Trace(exitOrg, mins, maxs, exitOrg, MoveFilter.NoMonsters, null);
+            TraceResult occ = trace.Trace(exitOrg, mins, maxs, exitOrg, MoveFilter.NoMonsters, LivePlayerTraceMover);
             if (occ.StartSolid || occ.AllSolid)
             {
                 Vector3 lifted = exitOrg + new Vector3(0f, 0f, 2f);
-                occ = trace.Trace(lifted, mins, maxs, lifted, MoveFilter.NoMonsters, null);
+                occ = trace.Trace(lifted, mins, maxs, lifted, MoveFilter.NoMonsters, LivePlayerTraceMover);
                 if (occ.StartSolid || occ.AllSolid)
                     return false;
                 exitOrg = lifted;
@@ -1861,7 +1916,7 @@ public sealed class NavDistanceField
 
             // Verify a survivable non-lethal walkable floor exists underneath the exit hull.
             TraceResult down = trace.Trace(exitOrg, mins, maxs,
-                exitOrg - new Vector3(0f, 0f, 400f), MoveFilter.NoMonsters, null);
+                exitOrg - new Vector3(0f, 0f, 400f), MoveFilter.NoMonsters, LivePlayerTraceMover);
             if (down.StartSolid || down.AllSolid || down.Fraction >= 1f
                 || down.PlaneNormal.Z < NavField.MinWalkableSlope)
             {
@@ -1964,7 +2019,7 @@ public sealed class NavDistanceField
             for (int ci = 0; ci < candidates.Length; ci++)
             {
                 Vector3 c = candidates[ci];
-                TraceResult occ = trace.Trace(c, mins, maxs, c, MoveFilter.NoMonsters, null);
+                TraceResult occ = trace.Trace(c, mins, maxs, c, MoveFilter.NoMonsters, LivePlayerTraceMover);
                 if (!occ.StartSolid && !occ.AllSolid)
                 {
                     startPos = c;
@@ -1972,11 +2027,11 @@ public sealed class NavDistanceField
                     break;
                 }
                 Vector3 high = new(c.X, c.Y, MathF.Max(c.Z, f.Maxs.Z + OriginAboveFloor) + 28f);
-                TraceResult settleTr = trace.Trace(high, mins, maxs, c - new Vector3(0f, 0f, 16f), MoveFilter.NoMonsters, null);
+                TraceResult settleTr = trace.Trace(high, mins, maxs, c - new Vector3(0f, 0f, 16f), MoveFilter.NoMonsters, LivePlayerTraceMover);
                 if (!settleTr.StartSolid && !settleTr.AllSolid)
                 {
                     Vector3 lifted = settleTr.EndPos + new Vector3(0f, 0f, 2f);
-                    TraceResult check = trace.Trace(lifted, mins, maxs, lifted, MoveFilter.NoMonsters, null);
+                    TraceResult check = trace.Trace(lifted, mins, maxs, lifted, MoveFilter.NoMonsters, LivePlayerTraceMover);
                     if (!check.StartSolid && !check.AllSolid)
                     {
                         startPos = lifted;
@@ -2126,13 +2181,13 @@ public sealed class NavDistanceField
             if (features.SweptHullOverlapsHurt(pos, nextPos, mins, maxs))
                 return false;
 
-            TraceResult tr = trace.Trace(pos, mins, maxs, nextPos, MoveFilter.NoMonsters, null);
+            TraceResult tr = trace.Trace(pos, mins, maxs, nextPos, MoveFilter.NoMonsters, LivePlayerTraceMover);
             if (tr.AllSolid || (tr.StartSolid && step > 0))
                 return false;
             if (tr.StartSolid)
             {
                 pos.Z += 4f;
-                tr = trace.Trace(pos, mins, maxs, nextPos, MoveFilter.NoMonsters, null);
+                tr = trace.Trace(pos, mins, maxs, nextPos, MoveFilter.NoMonsters, LivePlayerTraceMover);
                 if (tr.StartSolid || tr.AllSolid)
                     return false;
             }
@@ -2227,7 +2282,7 @@ public sealed class NavDistanceField
                 return false;
         }
 
-        TraceResult landOcc = trace.Trace(landPos, mins, maxs, landPos, MoveFilter.NoMonsters, null);
+        TraceResult landOcc = trace.Trace(landPos, mins, maxs, landPos, MoveFilter.NoMonsters, LivePlayerTraceMover);
         if (landOcc.StartSolid || landOcc.AllSolid)
             return false;
         if (features.OverlapsHurtBox(landPos + mins, landPos + maxs))
@@ -2653,16 +2708,85 @@ public sealed class NavDistanceField
     }
 
     /// <summary>
-    /// Resolve the deterministic cache key for <see cref="Build"/> on <paramref name="field"/>: the seed
-    /// span index and the registered warp-links identity token (null before <see cref="RegisterWarps"/>).
+    /// Value-type cache validity stamp for cached <see cref="NavDistanceField"/> instances (zero heap
+    /// allocations). Invalidates immediately whenever the bound <see cref="CollisionWorld"/> identity,
+    /// static geometry version, lethal hurt-box set, static <see cref="SpanIndex"/>, or registered warp
+    /// links change.
+    /// </summary>
+    internal readonly struct DistanceCacheStamp : IEquatable<DistanceCacheStamp>
+    {
+        public readonly long WorldIdentityId;
+        public readonly long StaticGeometryVersion;
+        public readonly ulong LethalHurtBoxesHash;
+        public readonly long LethalHurtBoxesVersion;
+        public readonly object? SpanIndexToken;
+        public readonly object? WarpToken;
+        public readonly ulong WarpInputFingerprint;
+
+        public DistanceCacheStamp(
+            long worldIdentityId,
+            long staticGeometryVersion,
+            ulong lethalHurtBoxesHash,
+            long lethalHurtBoxesVersion,
+            object? spanIndexToken,
+            object? warpToken,
+            ulong warpInputFingerprint)
+        {
+            WorldIdentityId = worldIdentityId;
+            StaticGeometryVersion = staticGeometryVersion;
+            LethalHurtBoxesHash = lethalHurtBoxesHash;
+            LethalHurtBoxesVersion = lethalHurtBoxesVersion;
+            SpanIndexToken = spanIndexToken;
+            WarpToken = warpToken;
+            WarpInputFingerprint = warpInputFingerprint;
+        }
+
+        public bool Equals(DistanceCacheStamp other)
+            => WorldIdentityId == other.WorldIdentityId
+                && StaticGeometryVersion == other.StaticGeometryVersion
+                && LethalHurtBoxesHash == other.LethalHurtBoxesHash
+                && LethalHurtBoxesVersion == other.LethalHurtBoxesVersion
+                && ReferenceEquals(SpanIndexToken, other.SpanIndexToken)
+                && ReferenceEquals(WarpToken, other.WarpToken)
+                && WarpInputFingerprint == other.WarpInputFingerprint;
+
+        public override bool Equals(object? obj) => obj is DistanceCacheStamp other && Equals(other);
+
+        public override int GetHashCode()
+            => HashCode.Combine(WorldIdentityId, StaticGeometryVersion, LethalHurtBoxesHash,
+                LethalHurtBoxesVersion, WarpInputFingerprint);
+
+        public static bool operator ==(DistanceCacheStamp left, DistanceCacheStamp right) => left.Equals(right);
+        public static bool operator !=(DistanceCacheStamp left, DistanceCacheStamp right) => !left.Equals(right);
+    }
+
+    /// <summary>
+    /// Resolve the deterministic cache key and full validity stamp for <see cref="Build"/> on
+    /// <paramref name="field"/>: seed span index plus bound world identity/geometry version, lethal hurt-box
+    /// hash/version, static <see cref="SpanIndex"/> token, and registered warp-links token/fingerprint.
     /// Returns false when <paramref name="goal"/> does not map to a valid span.
     /// </summary>
-    internal static bool TryResolveCacheKey(NavField field, Vector3 goal, out int seedSpan, out object? warpToken, out int totalSpans)
+    internal static bool TryResolveCacheKey(
+        NavField field,
+        Vector3 goal,
+        out int seedSpan,
+        out DistanceCacheStamp cacheStamp,
+        out int totalSpans)
     {
         SpanIndex index = GetOrBuildSpanIndex(field);
         totalSpans = index.Total;
         _warpCache.TryGetValue(field, out WarpLinks? warps);
-        warpToken = warps is not null && warps.IntoDest.Count > 0 ? warps : null;
+        object? warpToken = warps is not null && warps.IntoDest.Count > 0 ? warps : null;
+        ulong warpFp = warps is not null && warps.IntoDest.Count > 0 ? warps.Key.InputFingerprint : 0UL;
+        CollisionWorld? bw = field.BoundWorld;
+        cacheStamp = new DistanceCacheStamp(
+            worldIdentityId: bw?.IdentityId ?? field.OwnerCollisionWorldId,
+            staticGeometryVersion: bw?.StaticGeometryVersion ?? 0L,
+            lethalHurtBoxesHash: field.LethalHurtBoxesHash,
+            lethalHurtBoxesVersion: field.LethalHurtBoxesVersion,
+            spanIndexToken: index,
+            warpToken: warpToken,
+            warpInputFingerprint: warpFp);
         if (totalSpans == 0 || !field.TryCell(goal, out int gx, out int gy))
         {
             seedSpan = -1;
@@ -2961,19 +3085,29 @@ public sealed class NavDistanceField
 
         if (horizSq < 4f)
         {
-            if (Api.Services is null)
+            ITraceService vTrace;
+            if (Api.Services is not null)
+            {
+                if (!TryGetMatchingTraceService(out vTrace))
+                    return false;
+            }
+            else if (_index.GetStaticWorldTrace() is { } staticVTrace)
+            {
+                vTrace = staticVTrace;
+            }
+            else
+            {
                 return true;
-            if (!TryGetMatchingTraceService(out ITraceService vTrace))
-                return false;
+            }
             if (((vTrace.PointContents(origin) | vTrace.PointContents(candPos))
                  & (SuperContents.Lava | SuperContents.Slime | SuperContents.Sky)) != 0)
                 return false;
             if (MathF.Abs(delta.Z) <= 2f)
                 return true;
-            TraceResult vTr = vTrace.Trace(origin, Vector3.Zero, Vector3.Zero, candPos, MoveFilter.NoMonsters, null);
+            TraceResult vTr = vTrace.Trace(origin, Vector3.Zero, Vector3.Zero, candPos, MoveFilter.NoMonsters, LivePlayerTraceMover);
             if (vTr.StartSolid || vTr.AllSolid || vTr.Fraction < 0.999f)
                 return false;
-            TraceResult vHull = vTrace.Trace(origin, mins, maxs, candPos, MoveFilter.NoMonsters, null);
+            TraceResult vHull = vTrace.Trace(origin, mins, maxs, candPos, MoveFilter.NoMonsters, LivePlayerTraceMover);
             return !vHull.StartSolid && !vHull.AllSolid && vHull.Fraction >= 0.999f;
         }
 
@@ -3000,11 +3134,20 @@ public sealed class NavDistanceField
             }
         }
 
-        if (Api.Services is null)
+        ITraceService trace;
+        if (Api.Services is not null)
+        {
+            if (!TryGetMatchingTraceService(out trace))
+                return false;
+        }
+        else if (_index.GetStaticWorldTrace() is { } staticTrace)
+        {
+            trace = staticTrace;
+        }
+        else
+        {
             return true;
-
-        if (!TryGetMatchingTraceService(out ITraceService trace))
-            return false;
+        }
 
         if ((trace.PointContents(origin) & (SuperContents.Lava | SuperContents.Slime | SuperContents.Sky)) != 0)
             return false;
@@ -3013,14 +3156,14 @@ public sealed class NavDistanceField
         //    enters solid hazards or trigger_hurt volumes (closing the overhead/descent trigger bypass).
         Vector3 downEnd = new(origin.X, origin.Y, origin.Z - BotNavigation.JumpStepHeight);
         Vector3 traceStart = origin;
-        TraceResult origDown = trace.Trace(origin, mins, maxs, downEnd, MoveFilter.NoMonsters, null);
+        TraceResult origDown = trace.Trace(origin, mins, maxs, downEnd, MoveFilter.NoMonsters, LivePlayerTraceMover);
         if (origDown.StartSolid)
         {
             Vector3 lifted = new(origin.X, origin.Y, origin.Z + 2f);
             if (OverlapsHurtVolume(lifted + mins, lifted + maxs, features))
                 return false;
             traceStart = lifted;
-            origDown = trace.Trace(lifted, mins, maxs, downEnd, MoveFilter.NoMonsters, null);
+            origDown = trace.Trace(lifted, mins, maxs, downEnd, MoveFilter.NoMonsters, LivePlayerTraceMover);
             if (origDown.StartSolid || origDown.AllSolid || origDown.Fraction >= 1f
                 || MathF.Abs(origDown.EndPos.Z - origin.Z) > 4f)
             {
@@ -3051,14 +3194,14 @@ public sealed class NavDistanceField
         if ((origPc & (SuperContents.Lava | SuperContents.Slime | SuperContents.Sky)) != 0)
             return false;
 
-        // 3. Unobstructed LOS at origin and torso (+16 qu) heights rejects solid walls/partitions.
-        TraceResult losLow = trace.Trace(origin, Vector3.Zero, Vector3.Zero, candPos, MoveFilter.NoMonsters, null);
+        // 3. Unobstructed LOS at origin and torso (+16 qu) heights rejects solid walls/PlayerClip partitions.
+        TraceResult losLow = trace.Trace(origin, Vector3.Zero, Vector3.Zero, candPos, MoveFilter.NoMonsters, LivePlayerTraceMover);
         if (losLow.StartSolid || losLow.AllSolid || losLow.Fraction < 0.999f)
             return false;
 
         Vector3 torsoOffset = new(0f, 0f, 16f);
         TraceResult losHigh = trace.Trace(origin + torsoOffset, Vector3.Zero, Vector3.Zero,
-            candPos + torsoOffset, MoveFilter.NoMonsters, null);
+            candPos + torsoOffset, MoveFilter.NoMonsters, LivePlayerTraceMover);
         if (losHigh.StartSolid || losHigh.AllSolid || losHigh.Fraction < 0.999f)
             return false;
 
@@ -3186,7 +3329,7 @@ public sealed class NavDistanceField
 
         Vector3 downEnd = new(origin.X, origin.Y, origin.Z - 32f);
         Vector3 traceStart = origin;
-        TraceResult down = trace.Trace(origin, mins, maxs, downEnd, MoveFilter.NoMonsters, null);
+        TraceResult down = trace.Trace(origin, mins, maxs, downEnd, MoveFilter.NoMonsters, LivePlayerTraceMover);
         if (down.StartSolid)
         {
             // Tolerate a tiny (<= 2 qu) resting floor-contact embed only if lifting 2 qu clears solid and
@@ -3195,7 +3338,7 @@ public sealed class NavDistanceField
             if (OverlapsHurtVolume(lifted + mins, lifted + maxs, features))
                 return false;
             traceStart = lifted;
-            down = trace.Trace(lifted, mins, maxs, downEnd, MoveFilter.NoMonsters, null);
+            down = trace.Trace(lifted, mins, maxs, downEnd, MoveFilter.NoMonsters, LivePlayerTraceMover);
             if (down.StartSolid || down.AllSolid || down.Fraction >= 1f
                 || MathF.Abs(down.EndPos.Z - origin.Z) > 4f)
             {
@@ -3236,7 +3379,7 @@ public sealed class NavDistanceField
         // Confirm solid walkable non-hazard floor directly under center (prevents overhanging a void/lava pit).
         Vector3 ptStart = new(origin.X, origin.Y, supportOriginZ + 2f);
         TraceResult ptDown = trace.Trace(ptStart, Vector3.Zero, Vector3.Zero,
-            new Vector3(origin.X, origin.Y, supportOriginZ - 56f), MoveFilter.NoMonsters, null);
+            new Vector3(origin.X, origin.Y, supportOriginZ - 56f), MoveFilter.NoMonsters, LivePlayerTraceMover);
         if (ptDown.StartSolid || ptDown.AllSolid || ptDown.Fraction >= 1f
             || ptDown.PlaneNormal.Z < NavField.MinWalkableSlope)
         {
@@ -3284,14 +3427,14 @@ public sealed class NavDistanceField
         if (SweptHullOverlapsHurtVolume(start, end, mins, maxs, features))
             return false;
 
-        TraceResult sweep = trace.Trace(start, mins, maxs, end, MoveFilter.NoMonsters, null);
+        TraceResult sweep = trace.Trace(start, mins, maxs, end, MoveFilter.NoMonsters, LivePlayerTraceMover);
         if (sweep.StartSolid)
         {
             start = supportOrigin;
             end = new Vector3(candPos.X, candPos.Y, maxZ);
             if (SweptHullOverlapsHurtVolume(start, end, mins, maxs, features))
                 return false;
-            sweep = trace.Trace(start, mins, maxs, end, MoveFilter.NoMonsters, null);
+            sweep = trace.Trace(start, mins, maxs, end, MoveFilter.NoMonsters, LivePlayerTraceMover);
         }
         if (sweep.StartSolid || sweep.AllSolid || sweep.Fraction < 0.999f)
             return false;
@@ -3309,7 +3452,7 @@ public sealed class NavDistanceField
             Vector3 c = Vector3.Lerp(start, end, t);
 
             TraceResult floorTr = trace.Trace(c, mins, maxs,
-                c - new Vector3(0f, 0f, 72f), MoveFilter.NoMonsters, null);
+                c - new Vector3(0f, 0f, 72f), MoveFilter.NoMonsters, LivePlayerTraceMover);
             if (floorTr.StartSolid || floorTr.AllSolid || floorTr.Fraction >= 1f
                 || floorTr.PlaneNormal.Z < NavField.MinWalkableSlope)
             {
@@ -3330,7 +3473,7 @@ public sealed class NavDistanceField
 
             Vector3 ptStart = new(c.X, c.Y, sampleZ);
             TraceResult ptDown = trace.Trace(ptStart, Vector3.Zero, Vector3.Zero,
-                ptStart - new Vector3(0f, 0f, 96f), MoveFilter.NoMonsters, null);
+                ptStart - new Vector3(0f, 0f, 96f), MoveFilter.NoMonsters, LivePlayerTraceMover);
             if (ptDown.StartSolid || ptDown.AllSolid || ptDown.Fraction >= 1f
                 || ptDown.PlaneNormal.Z < NavField.MinWalkableSlope)
             {
@@ -3368,7 +3511,7 @@ public sealed class NavDistanceField
 
         // Verify destination player hull on the physical settled surface (tolerates <= 0.5 qu integer
         // FloorSpan.FloorZ rounding, e.g. 28.19 -> 28 on monstrosity_a6) is free of overlap and hazards.
-        TraceResult destOverlap = trace.Trace(lastFloorPos, mins, maxs, lastFloorPos, MoveFilter.NoMonsters, null);
+        TraceResult destOverlap = trace.Trace(lastFloorPos, mins, maxs, lastFloorPos, MoveFilter.NoMonsters, LivePlayerTraceMover);
         if (destOverlap.StartSolid || destOverlap.AllSolid)
             return false;
         int destPc = trace.PointContents(lastFloorPos)
@@ -3512,7 +3655,7 @@ public sealed class NavDistanceField
             if (!TryGetMatchingTraceService(out ITraceService trace))
                 return false;
             Vector3 downEnd = new(origin.X, origin.Y, origin.Z - 2048f);
-            TraceResult tr = trace.Trace(origin, mins, maxs, downEnd, MoveFilter.NoMonsters, null);
+            TraceResult tr = trace.Trace(origin, mins, maxs, downEnd, MoveFilter.NoMonsters, LivePlayerTraceMover);
             if (tr.StartSolid || tr.AllSolid || tr.Fraction >= 1f || tr.PlaneNormal.Z < 0.7f)
                 return false;
             if ((tr.DpHitContents & (SuperContents.Lava | SuperContents.Slime | SuperContents.Sky)) != 0
@@ -4082,7 +4225,7 @@ public sealed class NavDistanceField
                 && MathF.Abs(cur.Z - active.Goal.Z) <= 48f;
             bool atSeed = active._nextSpan[curIdx] < 0;
             if (!switched && !ReferenceEquals(active, nextRoute) && withinTouchAndLayer
-                && HasCompositeCheckpointLos(cur, active.Goal)
+                && active.HasCompositeCheckpointLos(cur, active.Goal)
                 && TrySwitchCompositeField(nextRoute, cur, features, out int switchedIdx))
             {
                 bool abruptDrop = false;
@@ -4115,7 +4258,7 @@ public sealed class NavDistanceField
                 if (!switched && !ReferenceEquals(active, nextRoute)
                     && (cur - active.Goal).LengthSquared() <= transitionRadius * transitionRadius
                     && MathF.Abs(cur.Z - active.Goal.Z) <= 48f
-                    && HasCompositeCheckpointLos(cur, active.Goal)
+                    && active.HasCompositeCheckpointLos(cur, active.Goal)
                     && TrySwitchCompositeField(nextRoute, cur, features, out int switchedIdx2))
                 {
                     active = nextRoute;
@@ -4267,19 +4410,30 @@ public sealed class NavDistanceField
         }
     }
 
-    private static bool HasCompositeCheckpointLos(Vector3 cur, Vector3 goal)
+    private bool HasCompositeCheckpointLos(Vector3 cur, Vector3 goal)
     {
-        if (VortexArena.Common.Services.Api.Services is null)
-            return true;
         if ((goal - cur).LengthSquared() <= 4f)
             return true;
-        var trOrigin = VortexArena.Common.Services.Api.Trace.Trace(
-            cur, Vector3.Zero, Vector3.Zero, goal, VortexArena.Common.Framework.MoveFilter.NoMonsters, null);
+        ITraceService? trace;
+        if (VortexArena.Common.Services.Api.Services is not null)
+        {
+            trace = TryGetMatchingTraceService(out ITraceService liveTrace)
+                ? liveTrace
+                : (_field.BoundWorld is null ? VortexArena.Common.Services.Api.Trace : _index.GetStaticWorldTrace());
+        }
+        else
+        {
+            trace = _index.GetStaticWorldTrace();
+        }
+        if (trace is null)
+            return true;
+        var trOrigin = trace.Trace(
+            cur, Vector3.Zero, Vector3.Zero, goal, VortexArena.Common.Framework.MoveFilter.NoMonsters, LivePlayerTraceMover);
         if (!trOrigin.StartSolid && !trOrigin.AllSolid && trOrigin.Fraction >= 0.99f)
             return true;
         Vector3 eye = new(0f, 0f, 24f);
-        var trEye = VortexArena.Common.Services.Api.Trace.Trace(
-            cur + eye, Vector3.Zero, Vector3.Zero, goal + eye, VortexArena.Common.Framework.MoveFilter.NoMonsters, null);
+        var trEye = trace.Trace(
+            cur + eye, Vector3.Zero, Vector3.Zero, goal + eye, VortexArena.Common.Framework.MoveFilter.NoMonsters, LivePlayerTraceMover);
         return !trEye.StartSolid && !trEye.AllSolid && trEye.Fraction >= 0.99f;
     }
 

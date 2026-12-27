@@ -638,8 +638,12 @@ public sealed class CollisionWorld
     private Vector3 _liquidMins;
     private Vector3 _liquidMaxs;
     private static long s_nextIdentityId;
+    private static long s_nextStaticGeometryVersion;
     private long _identityId;
     private long _staticGeometryVersion;
+    private long _brushGeometryVersion;
+    private long _chunkGeometryVersion;
+    private long _resetEpoch;
     private ulong _geometryHash;
     private volatile bool _geometryHashComputed;
     [ThreadStatic] private static CollisionBih.Walker? t_bihWalker;
@@ -684,14 +688,53 @@ public sealed class CollisionWorld
     public long IdentityId => _identityId;
 
     /// <summary>
-    /// Monotonic version counter bumped on every static brush or chunk geometry mutation
-    /// (<see cref="AddBrush"/>, <see cref="AddBrushes"/>, <see cref="Clear"/>, <see cref="LoadPrebuilt"/>,
-    /// <see cref="SetChunkBrushes"/>, <see cref="ClearChunkBrushes"/>). Preserved across
-    /// <see cref="ShareForThread()"/> snapshots.
+    /// Globally unique monotonic version counter bumped via <see cref="System.Threading.Interlocked.Increment(ref long)"/>
+    /// on every static brush or chunk geometry mutation (<see cref="AddBrush"/>, <see cref="AddBrushes"/>,
+    /// <see cref="Clear"/>, <see cref="LoadPrebuilt"/>, <see cref="SetChunkBrushes"/>, <see cref="ClearChunkBrushes"/>)
+    /// and on fresh world construction. Preserved across unmutated <see cref="ShareForThread()"/> snapshots, while
+    /// any mutation to either the owner or a share yields a globally unique value that cannot collide.
     /// </summary>
-    public long StaticGeometryVersion => _chunkSource is { } owner
-        ? System.Threading.Volatile.Read(ref owner._staticGeometryVersion)
-        : System.Threading.Volatile.Read(ref _staticGeometryVersion);
+    public long StaticGeometryVersion
+    {
+        get
+        {
+            long selfVer = System.Threading.Volatile.Read(ref _staticGeometryVersion);
+            if (_chunkSource is { } owner)
+            {
+                long ownerChunkVer = System.Threading.Volatile.Read(ref owner._chunkGeometryVersion);
+                if (ownerChunkVer > selfVer)
+                    return ownerChunkVer;
+            }
+            return selfVer;
+        }
+    }
+
+    internal long BrushGeometryVersion => System.Threading.Volatile.Read(ref _brushGeometryVersion);
+
+    internal long ChunkGeometryVersion => _chunkSource is { } owner
+        ? System.Threading.Volatile.Read(ref owner._chunkGeometryVersion)
+        : System.Threading.Volatile.Read(ref _chunkGeometryVersion);
+
+    /// <summary>
+    /// Monotonic reset epoch bumped on full world replacement (<see cref="Clear"/> / <see cref="LoadPrebuilt"/>).
+    /// </summary>
+    public long ResetEpoch => System.Threading.Volatile.Read(ref _resetEpoch);
+
+    /// <summary>
+    /// True iff <paramref name="other"/> represents the exact same static brush and chunk geometry snapshot
+    /// as this world (either the same instance or an unmutated <see cref="ShareForThread()"/> view whose
+    /// identity, reset epoch, brush version, and chunk version still match this world).
+    /// </summary>
+    public bool HasSameStaticGeometryAs(CollisionWorld other)
+    {
+        if (ReferenceEquals(this, other))
+            return true;
+        return _identityId == other._identityId
+            && ResetEpoch == other.ResetEpoch
+            && BrushGeometryVersion == other.BrushGeometryVersion
+            && ChunkGeometryVersion == other.ChunkGeometryVersion
+            && StaticGeometryVersion == other.StaticGeometryVersion;
+    }
 
     /// <summary>
     /// Order-stable FNV-1a 64-bit fingerprint of this collision world's static brushes and world bounds,
@@ -742,12 +785,18 @@ public sealed class CollisionWorld
     public CollisionWorld()
     {
         _identityId = System.Threading.Interlocked.Increment(ref s_nextIdentityId);
+        long ver = System.Threading.Interlocked.Increment(ref s_nextStaticGeometryVersion);
+        _brushGeometryVersion = ver;
+        _staticGeometryVersion = ver;
     }
 
     private CollisionWorld(CollisionWorld source, bool followChunkUpdates)
     {
         _identityId = source._identityId;
+        _brushGeometryVersion = System.Threading.Volatile.Read(ref source._brushGeometryVersion);
+        _chunkGeometryVersion = System.Threading.Volatile.Read(ref source.ChunkOwner._chunkGeometryVersion);
         _staticGeometryVersion = source.StaticGeometryVersion;
+        _resetEpoch = System.Threading.Volatile.Read(ref source._resetEpoch);
         _geometryHash = source._geometryHash;
         _geometryHashComputed = source._geometryHashComputed;
         _brushes = new List<Brush>(source._brushes);
@@ -819,7 +868,10 @@ public sealed class CollisionWorld
         _flagsComputed = false;
         _gridBuilt = false;
         _identityId = System.Threading.Interlocked.Increment(ref s_nextIdentityId);
-        System.Threading.Interlocked.Increment(ref _staticGeometryVersion);
+        System.Threading.Interlocked.Increment(ref _resetEpoch);
+        long ver = System.Threading.Interlocked.Increment(ref s_nextStaticGeometryVersion);
+        System.Threading.Volatile.Write(ref _brushGeometryVersion, ver);
+        System.Threading.Volatile.Write(ref _staticGeometryVersion, ver);
         _geometryHashComputed = false;
         _bih = bih;
         _packedBih = null;
@@ -1019,7 +1071,9 @@ public sealed class CollisionWorld
         _boundsComputed = false;
         _flagsComputed = false;
         _identityId = System.Threading.Interlocked.Increment(ref s_nextIdentityId);
-        System.Threading.Interlocked.Increment(ref _staticGeometryVersion);
+        long ver = System.Threading.Interlocked.Increment(ref s_nextStaticGeometryVersion);
+        System.Threading.Volatile.Write(ref _brushGeometryVersion, ver);
+        System.Threading.Volatile.Write(ref _staticGeometryVersion, ver);
         _geometryHashComputed = false;
         _bih = null;
         _packedBih = null;
@@ -1033,7 +1087,9 @@ public sealed class CollisionWorld
         _boundsComputed = false;
         _flagsComputed = false;
         _identityId = System.Threading.Interlocked.Increment(ref s_nextIdentityId);
-        System.Threading.Interlocked.Increment(ref _staticGeometryVersion);
+        long ver = System.Threading.Interlocked.Increment(ref s_nextStaticGeometryVersion);
+        System.Threading.Volatile.Write(ref _brushGeometryVersion, ver);
+        System.Threading.Volatile.Write(ref _staticGeometryVersion, ver);
         _geometryHashComputed = false;
         _bih = null;
         _packedBih = null;
@@ -1049,7 +1105,11 @@ public sealed class CollisionWorld
         _boundsComputed = false;
         _flagsComputed = false;
         _identityId = System.Threading.Interlocked.Increment(ref s_nextIdentityId);
-        System.Threading.Interlocked.Increment(ref _staticGeometryVersion);
+        System.Threading.Interlocked.Increment(ref _resetEpoch);
+        long ver = System.Threading.Interlocked.Increment(ref s_nextStaticGeometryVersion);
+        System.Threading.Volatile.Write(ref _brushGeometryVersion, ver);
+        System.Threading.Volatile.Write(ref _chunkGeometryVersion, ver);
+        System.Threading.Volatile.Write(ref _staticGeometryVersion, ver);
         _geometryHashComputed = false;
         _bih = null;
         _packedBih = null;
@@ -1074,7 +1134,9 @@ public sealed class CollisionWorld
             removed.Remove(key);
             _chunkBrushes = removed.Count > 0 ? removed : null;
             _flagsComputed = false;
-            System.Threading.Interlocked.Increment(ref _staticGeometryVersion);
+            long remVer = System.Threading.Interlocked.Increment(ref s_nextStaticGeometryVersion);
+            System.Threading.Volatile.Write(ref _chunkGeometryVersion, remVer);
+            System.Threading.Volatile.Write(ref _staticGeometryVersion, remVer);
             return;
         }
 
@@ -1105,7 +1167,9 @@ public sealed class CollisionWorld
             _worldMaxs = Vector3.Max(_worldMaxs, hi);
         }
         _geometryHashComputed = false;
-        System.Threading.Interlocked.Increment(ref _staticGeometryVersion);
+        long chunkVer = System.Threading.Interlocked.Increment(ref s_nextStaticGeometryVersion);
+        System.Threading.Volatile.Write(ref _chunkGeometryVersion, chunkVer);
+        System.Threading.Volatile.Write(ref _staticGeometryVersion, chunkVer);
     }
 
     /// <summary>Remove all per-chunk block collision brushes without disturbing static world brushes.</summary>
@@ -1114,7 +1178,9 @@ public sealed class CollisionWorld
         _chunkBrushes = null;
         _chunkWorldSize = 0f;
         _flagsComputed = false;
-        System.Threading.Interlocked.Increment(ref _staticGeometryVersion);
+        long ver = System.Threading.Interlocked.Increment(ref s_nextStaticGeometryVersion);
+        System.Threading.Volatile.Write(ref _chunkGeometryVersion, ver);
+        System.Threading.Volatile.Write(ref _staticGeometryVersion, ver);
     }
 
     private void QueryChunkBrushes(Vector3 mins, Vector3 maxs, List<Brush> result)

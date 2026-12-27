@@ -702,7 +702,7 @@ public sealed class MapCourseSource
             {
                 _distCache.Clear();
                 _distCacheField = null;
-                _distCacheWarpToken = null;
+                _distCacheStamp = default;
             }
             Log?.Invoke($"[maps] evicted {victim} ({_residentOrder.Count} resident)");
         }
@@ -1229,7 +1229,7 @@ public sealed class MapCourseSource
     private const int DistCacheMinEntries = 8;
     private const int DistCacheMaxEntries = 128;
     private NavField? _distCacheField;
-    private object? _distCacheWarpToken;
+    private NavDistanceField.DistanceCacheStamp _distCacheStamp;
     private readonly Dictionary<int, NavDistanceField> _distCache = new();
 
     /// <summary>
@@ -1244,13 +1244,13 @@ public sealed class MapCourseSource
 
     private NavDistanceField GetOrBuildDistanceField(NavField field, Vector3 target, out bool fromCache)
     {
-        if (NavDistanceField.TryResolveCacheKey(field, target, out int seedSpan, out object? warpToken, out int totalSpans))
+        if (NavDistanceField.TryResolveCacheKey(field, target, out int seedSpan, out NavDistanceField.DistanceCacheStamp cacheStamp, out int totalSpans))
         {
-            if (!ReferenceEquals(_distCacheField, field) || !ReferenceEquals(_distCacheWarpToken, warpToken))
+            if (!ReferenceEquals(_distCacheField, field) || _distCacheStamp != cacheStamp)
             {
                 _distCache.Clear();
                 _distCacheField = field;
-                _distCacheWarpToken = warpToken;
+                _distCacheStamp = cacheStamp;
             }
             if (_distCache.TryGetValue(seedSpan, out NavDistanceField? hit))
             {

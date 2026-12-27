@@ -879,12 +879,18 @@ public sealed partial class TrainingEnv
         _field = map.Field;
         _features = new MapFeatures();
         _features.Build(_world.Services.EntityTable.All, _world.Warpzones.Zones);
+        ulong hurtHashBeforeWarps = _field.LethalHurtBoxesHash;
+        long hurtVerBeforeWarps = _field.LethalHurtBoxesVersion;
         (int warpDests, int warpSources) = NavDistanceField.RegisterWarps(_field, _features);
         if (_cfg.StuckReport)
             Log?.Invoke($"[warps] map={map.Name} destSpans={warpDests} ridingSpans={warpSources}");
-        // Astra #2: If this map has jump pads/teleporters/warpzones, rebuild agent 0's distance field AFTER
-        // RegisterWarps so agent 0 and fallback routes include warp transits just like agents 1..N.
-        _distance = warpSources > 0 ? NavDistanceField.Build(_field, target) : dist;
+        // Astra #2: If this map has jump pads/teleporters/warpzones or lethal trigger_hurt updates,
+        // rebuild agent 0's distance field AFTER RegisterWarps so agent 0 and fallback routes stay in sync.
+        _distance = (warpSources > 0
+                || _field.LethalHurtBoxesHash != hurtHashBeforeWarps
+                || _field.LethalHurtBoxesVersion != hurtVerBeforeWarps)
+            ? NavDistanceField.Build(_field, target)
+            : dist;
 
         _course = new CourseGenerator.Course { World = map.World, Spawn = spawn, Target = target };
 

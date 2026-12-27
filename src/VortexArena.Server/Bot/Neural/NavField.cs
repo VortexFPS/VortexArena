@@ -138,15 +138,17 @@ public sealed class NavField
     // Bound static collision geometry (worldspawn brushes/BIH only; zero GameWorld/Entity references)
     // used once per map load to geometry-validate static NavDistanceField graph edges (Wave 17 G1).
     private CollisionWorld? _boundWorld;
+    private long _boundWorldResetEpoch;
 
     // Primitive AABBs of active lethal trigger_hurt volumes bound to this map (zero Entity references).
     private LethalHurtBox[] _lethalHurtBoxes = Array.Empty<LethalHurtBox>();
     private ulong _lethalHurtBoxesHash;
+    private long _lethalHurtBoxesVersion;
 
     /// <summary>
     /// The bound static <see cref="CollisionWorld"/> instance (or null when deserialized standalone).
     /// Graph cache invalidation keys strictly on <c>(ReferenceEquals(world, cachedWorld), world.StaticGeometryVersion)</c>,
-    /// while <see cref="MatchesCollisionWorld"/> remains strictly <see cref="OwnerCollisionWorldId"/>-authoritative.
+    /// while <see cref="MatchesCollisionWorld"/> checks exact world snapshot identity and reset epoch.
     /// </summary>
     internal CollisionWorld? BoundWorld => _boundWorld;
 
@@ -156,20 +158,23 @@ public sealed class NavField
     /// <summary>Deterministic 64-bit fingerprint of <see cref="LethalHurtBoxes"/> for graph cache invalidation.</summary>
     internal ulong LethalHurtBoxesHash => _lethalHurtBoxesHash;
 
+    /// <summary>Monotonic version counter bumped whenever <see cref="LethalHurtBoxes"/> changes (including clearing to empty).</summary>
+    internal long LethalHurtBoxesVersion => System.Threading.Volatile.Read(ref _lethalHurtBoxesVersion);
+
     internal static bool IsLethalHurtDamage(float dmg) => dmg >= 1000f || dmg < 0f;
 
     internal void BindCollisionWorld(CollisionWorld world)
     {
         OwnerCollisionWorldId = world.IdentityId;
         _boundWorld = world;
+        _boundWorldResetEpoch = world.ResetEpoch;
     }
 
     internal void BindLethalHurtBoxes(IReadOnlyList<Entity>? entities)
     {
         if (entities is null || entities.Count == 0)
         {
-            _lethalHurtBoxes = Array.Empty<LethalHurtBox>();
-            _lethalHurtBoxesHash = 0UL;
+            SetLethalHurtBoxes(Array.Empty<LethalHurtBox>());
             return;
         }
 
@@ -189,7 +194,7 @@ public sealed class NavField
         SetLethalHurtBoxes(list is not null ? list.ToArray() : Array.Empty<LethalHurtBox>());
     }
 
-    internal void BindLethalHurtBoxesIfPresent(MapFeatures features)
+    internal void BindLethalHurtBoxes(MapFeatures features)
     {
         ReadOnlySpan<MapFeature> span = features.AsSpan();
         List<LethalHurtBox>? list = null;
@@ -197,21 +202,32 @@ public sealed class NavField
         {
             ref readonly MapFeature f = ref span[i];
             if (f.Kind != MapFeatureKind.Hurt) continue;
-            if (!IsLethalHurtDamage(f.Damage)) continue;
-            if (f.Source is { } src && (src.IsFreed || src.Active == MapMover.ActiveNot)) continue;
+            if (f.Source is { } src)
+            {
+                if (src.IsFreed || src.Active == MapMover.ActiveNot) continue;
+                if (!IsLethalHurtDamage(src.Dmg)) continue;
+            }
+            else if (!IsLethalHurtDamage(f.Damage))
+            {
+                continue;
+            }
             if (f.Mins == f.Maxs) continue;
             (list ??= new List<LethalHurtBox>(4)).Add(new LethalHurtBox(f.Mins, f.Maxs));
         }
-        if (list is not null && list.Count > 0)
-            SetLethalHurtBoxes(list.ToArray());
+        // Always replace (never treat 0 lethal triggers as a no-op) so downgrading or removing
+        // the last lethal trigger_hurt immediately clears stale blocked edges.
+        SetLethalHurtBoxes(list is not null ? list.ToArray() : Array.Empty<LethalHurtBox>());
     }
 
     private void SetLethalHurtBoxes(LethalHurtBox[] boxes)
     {
         if (boxes.Length == 0)
         {
+            if (_lethalHurtBoxes.Length == 0 && _lethalHurtBoxesHash == 0UL)
+                return;
             _lethalHurtBoxes = Array.Empty<LethalHurtBox>();
             _lethalHurtBoxesHash = 0UL;
+            System.Threading.Interlocked.Increment(ref _lethalHurtBoxesVersion);
             return;
         }
         if (boxes.Length > 1)
@@ -244,9 +260,22 @@ public sealed class NavField
         }
         ulong finalHash = h == 0UL ? 1UL : h;
         if (finalHash == _lethalHurtBoxesHash && _lethalHurtBoxes.Length == boxes.Length)
-            return;
+        {
+            bool identical = true;
+            for (int i = 0; i < boxes.Length; i++)
+            {
+                if (_lethalHurtBoxes[i].Mins != boxes[i].Mins || _lethalHurtBoxes[i].Maxs != boxes[i].Maxs)
+                {
+                    identical = false;
+                    break;
+                }
+            }
+            if (identical)
+                return;
+        }
         _lethalHurtBoxes = boxes;
         _lethalHurtBoxesHash = finalHash;
+        System.Threading.Interlocked.Increment(ref _lethalHurtBoxesVersion);
     }
 
     internal bool MatchesCollisionWorld(CollisionWorld world)
@@ -255,9 +284,41 @@ public sealed class NavField
         if (ownerId == 0)
             return false;
 
-        // The sampled bake hash cannot prove live ownership.
-        // Collision-world clones preserve the identity token.
-        return world.IdentityId == ownerId;
+        // Strictly IdentityId-authoritative against the baked geometry (Wave 15 F2: AddBrush on the
+        // owner invalidates water-cache ownership) AND rejects stale or diverged ShareForThread() copies
+        // whose snapshot versions no longer match the bound owner (Wave 17 G1).
+        if (world.IdentityId != ownerId)
+            return false;
+
+        CollisionWorld? bound = _boundWorld;
+        if (bound is not null)
+        {
+            if (bound.ResetEpoch != _boundWorldResetEpoch)
+                return false;
+            return bound.HasSameStaticGeometryAs(world);
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// True iff <paramref name="world"/> is either this field's bound <see cref="CollisionWorld"/> instance
+    /// itself (without full <see cref="CollisionWorld.Clear"/>/<see cref="CollisionWorld.LoadPrebuilt"/>
+    /// replacement) or an unmutated, up-to-date <see cref="CollisionWorld.ShareForThread()"/> snapshot of it.
+    /// Rejects foreign worlds and stale or diverged <see cref="CollisionWorld.ShareForThread()"/> copies.
+    /// </summary>
+    internal bool IsAuthoritativeCollisionWorld(CollisionWorld world)
+    {
+        CollisionWorld? bound = _boundWorld;
+        if (bound is not null)
+        {
+            if (bound.ResetEpoch != _boundWorldResetEpoch)
+                return false;
+            return ReferenceEquals(world, bound) || bound.HasSameStaticGeometryAs(world);
+        }
+
+        long ownerId = OwnerCollisionWorldId;
+        return ownerId != 0 && world.IdentityId == ownerId;
     }
 
     // Column c = y * Width + x indexes into _spans at _columnStart[c], for _columnCount[c] entries.

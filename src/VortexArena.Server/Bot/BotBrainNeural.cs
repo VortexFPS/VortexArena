@@ -200,7 +200,14 @@ public sealed partial class BotBrain
     private static float Vitality(Player p) => p.Health + p.GetResource(ResourceType.Armor);
 
     // ---- the live route: a Dijkstra flood over the baked field, per goal ----
-    private sealed record BuiltRoute(Vector3 Goal, float BuiltTime, NavDistanceField Field);
+    private sealed record BuiltRoute(
+        Vector3 Goal,
+        float BuiltTime,
+        NavDistanceField Field,
+        NavField NavField,
+        long StaticGeometryVersion,
+        ulong LethalHurtBoxesHash,
+        long LethalHurtBoxesVersion);
     private volatile BuiltRoute? _builtRoute;
     private System.Threading.Tasks.Task? _routeBuild;
     private int _routeEpoch;
@@ -240,8 +247,17 @@ public sealed partial class BotBrain
     private NavDistanceField? RouteFor(NavField field, Vector3 goal, float now, out bool routeReadyForGoal,
         out float builtTime)
     {
+        long curGeoVer = field.BoundWorld?.StaticGeometryVersion ?? 0L;
+        ulong curHurtHash = field.LethalHurtBoxesHash;
+        long curHurtVer = field.LethalHurtBoxesVersion;
+
         BuiltRoute? current = _builtRoute;
-        if (current is not null && (goal - current.Goal).LengthSquared() < 96f * 96f)
+        if (current is not null
+            && ReferenceEquals(current.NavField, field)
+            && current.StaticGeometryVersion == curGeoVer
+            && current.LethalHurtBoxesHash == curHurtHash
+            && current.LethalHurtBoxesVersion == curHurtVer
+            && (goal - current.Goal).LengthSquared() < 96f * 96f)
         {
             routeReadyForGoal = true;
             builtTime = current.BuiltTime;
@@ -259,10 +275,13 @@ public sealed partial class BotBrain
         int epoch = System.Threading.Volatile.Read(ref _routeEpoch);
         _routeBuild = System.Threading.Tasks.Task.Run(() =>
         {
+            long buildGeoVer = field.BoundWorld?.StaticGeometryVersion ?? 0L;
+            ulong buildHurtHash = field.LethalHurtBoxesHash;
+            long buildHurtVer = field.LethalHurtBoxesVersion;
             NavDistanceField built = NavDistanceField.Build(field, target);
             if (epoch != System.Threading.Volatile.Read(ref _routeEpoch))
                 return; // a HERE retarget superseded this in-flight build
-            _builtRoute = new BuiltRoute(target, requestTime, built);
+            _builtRoute = new BuiltRoute(target, requestTime, built, field, buildGeoVer, buildHurtHash, buildHurtVer);
         });
         return current?.Field;
     }

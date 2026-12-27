@@ -234,13 +234,13 @@ public sealed class Wave14PerceptionAndWaterTests
     }
 
     // =============================================================================================
-    // Component 2B: NavContent.Lava / Slime bits + NavFieldIo.Version == 3 round-trip
+    // Component 2B: NavContent.Lava / Slime bits + NavFieldIo.Version == 4 round-trip
     // =============================================================================================
 
     [Fact]
     public void Wave14_NavField_LavaSlimeBits_Version2RoundTrip_And_RejectsStaleV1()
     {
-        Assert.Equal(3, NavFieldIo.Version);
+        Assert.Equal(4, NavFieldIo.Version);
         Assert.Equal((byte)(1 << 6), (byte)NavContent.Lava);
         Assert.Equal((byte)(1 << 7), (byte)NavContent.Slime);
         // Zero struct size increase: FloorSpan remains compact (8 bytes).
@@ -309,14 +309,14 @@ public sealed class Wave14PerceptionAndWaterTests
         Assert.True(harmTrigger.Has(NavContent.Harmful));
         Assert.False(harmTrigger.Has(NavContent.Slime));
 
-        // Round-trip through NavFieldIo v3 and confirm bits are preserved.
+        // Round-trip through NavFieldIo v4 and confirm bits are preserved.
         byte[] serialized;
         using (var ms = new MemoryStream())
         {
             NavFieldIo.Write(ms, baked);
             serialized = ms.ToArray();
         }
-        Assert.Equal(3, BitConverter.ToInt32(serialized, 4));
+        Assert.Equal(4, BitConverter.ToInt32(serialized, 4));
 
         NavField? reloaded;
         using (var ms = new MemoryStream(serialized))
@@ -327,16 +327,14 @@ public sealed class Wave14PerceptionAndWaterTests
         Assert.True(reloaded.TrySampleBelow(new Vector3(-96f, 0f, 24f), out FloorSpan slime2));
         Assert.True(slime2.Has(NavContent.Slime | NavContent.Harmful));
 
-        // Stale v1 and v2 streams MUST be rejected (returns null -> triggers automatic re-bake).
-        byte[] staleV1 = (byte[])serialized.Clone();
-        BitConverter.TryWriteBytes(staleV1.AsSpan(4, 4), 1);
-        using (var ms = new MemoryStream(staleV1))
+        // Stale v1, v2, and v3 streams MUST be rejected (returns null -> triggers automatic re-bake).
+        foreach (int oldVer in new[] { 1, 2, 3 })
+        {
+            byte[] stale = (byte[])serialized.Clone();
+            BitConverter.TryWriteBytes(stale.AsSpan(4, 4), oldVer);
+            using var ms = new MemoryStream(stale);
             Assert.Null(NavFieldIo.Read(ms));
-
-        byte[] staleV2 = (byte[])serialized.Clone();
-        BitConverter.TryWriteBytes(staleV2.AsSpan(4, 4), 2);
-        using (var ms = new MemoryStream(staleV2))
-            Assert.Null(NavFieldIo.Read(ms));
+        }
 
         // 5x5 local terrain patch exactness around origin=(0,0,24) facing +X=(1,0,0):
         // Axis offsets are {-96, -48, 0, +48, +96}.

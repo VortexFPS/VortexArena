@@ -659,7 +659,7 @@ public sealed class NavDistanceField
         if (!_field.TryCell(from, out int cx, out int cy)) return false;
         int rawIdx = SpanIndexUnder(cx, cy, from.X, from.Y, from.Z, enforceSameLayer: true);
         if (rawIdx >= 0 && _dist[rawIdx] < Unreachable) return true;
-        if (PocketTolerantReach && TryFindNearbyReachableSameLayerSpan(from, cx, cy, out _)) return true;
+        if (PocketTolerantReach && TryFindNearbyReachableSameLayerSpan(from, cx, cy, features, out _)) return true;
         return TryFindPhysicalFloorFallbackSpan(from, cx, cy, features, out _, out _, out _);
     }
 
@@ -773,25 +773,49 @@ public sealed class NavDistanceField
     private const float TransitHopDistSq = (MaxJumpCells * NavField.CellSize * 1.5f) * (MaxJumpCells * NavField.CellSize * 1.5f);
 
     /// <summary>
-    /// Verify clear line-of-sight, passable corridor clearance, and continuous walkable floor between
-    /// <paramref name="origin"/> and a candidate 3x3 recovery span <paramref name="candPos"/> so pocket
-    /// recovery never points straight through a solid wall or across a pit/lava gap.
+    /// Verify clear line-of-sight, full player-hull clearance, continuous walkable floor, and full hurt-box
+    /// safety between <paramref name="origin"/> and a candidate 3x3 recovery span <paramref name="candPos"/>
+    /// so pocket recovery never bypasses a wall, pit/lava gap, or <c>trigger_hurt</c> volume.
     /// </summary>
-    private bool HasNeighborRecoveryClearance(Vector3 origin, Vector3 candPos)
+    private bool HasNeighborRecoveryClearance(Vector3 origin, Vector3 candPos, MapFeatures? features)
     {
+        Vector3 mins = SpawnSystem.PlayerMins;
+        Vector3 maxs = SpawnSystem.PlayerMaxs;
+
+        // 1. Unconditional full-hull hurt-box safety at origin, destination, and swept segment.
+        if (OverlapsHurtVolume(origin + mins, origin + maxs, features)
+            || OverlapsHurtVolume(candPos + mins, candPos + maxs, features)
+            || SweptHullOverlapsHurtVolume(origin, candPos, mins, maxs, features))
+        {
+            return false;
+        }
+
         Vector3 delta = candPos - origin;
         float horizSq = delta.X * delta.X + delta.Y * delta.Y;
 
         if (horizSq < 4f)
         {
-            if (Api.Services is null || MathF.Abs(delta.Z) <= 2f)
+            if (Api.Services is null)
                 return true;
-            TraceResult vTr = Api.Trace.Trace(origin, Vector3.Zero, Vector3.Zero, candPos, MoveFilter.NoMonsters, null);
-            return !vTr.StartSolid && !vTr.AllSolid && vTr.Fraction >= 0.999f;
+            if (!TryGetMatchingTraceService(out ITraceService vTrace))
+                return false;
+            if (((vTrace.PointContents(origin) | vTrace.PointContents(candPos))
+                 & (SuperContents.Lava | SuperContents.Slime | SuperContents.Sky)) != 0)
+                return false;
+            if (MathF.Abs(delta.Z) <= 2f)
+                return true;
+            TraceResult vTr = vTrace.Trace(origin, Vector3.Zero, Vector3.Zero, candPos, MoveFilter.NoMonsters, null);
+            if (vTr.StartSolid || vTr.AllSolid || vTr.Fraction < 0.999f)
+                return false;
+            TraceResult vHull = vTrace.Trace(origin, mins, maxs, candPos, MoveFilter.NoMonsters, null);
+            return !vHull.StartSolid && !vHull.AllSolid && vHull.Fraction >= 0.999f;
         }
 
-        bool originAlreadyHarmful = _field.TrySampleBelow(origin, out FloorSpan origSpan)
-            && origSpan.Has(NavContent.Harmful);
+        bool hasSameLayerOrig = _field.TrySampleBelow(origin, out FloorSpan origSpan)
+            && MathF.Abs(origSpan.FloorZ + OriginAboveFloor - origin.Z) <= BotNavigation.JumpStepHeight;
+        if (hasSameLayerOrig && origSpan.Has(NavContent.Lethal | NavContent.Void))
+            return false;
+        bool originAlreadyHarmful = hasSameLayerOrig && origSpan.Has(NavContent.Harmful);
         float maxZ = MathF.Max(origin.Z, candPos.Z);
         float horizDist = MathF.Sqrt(horizSq);
         int floorSamples = horizDist > 48f ? 2 : 1;
@@ -813,66 +837,81 @@ public sealed class NavDistanceField
         if (Api.Services is null)
             return true;
 
-        // 1. Unobstructed LOS at origin and torso (+16 qu) heights rejects solid walls/partitions.
-        TraceResult losLow = Api.Trace.Trace(origin, Vector3.Zero, Vector3.Zero, candPos, MoveFilter.NoMonsters, null);
+        if (!TryGetMatchingTraceService(out ITraceService trace))
+            return false;
+
+        if ((trace.PointContents(origin) & (SuperContents.Lava | SuperContents.Slime | SuperContents.Sky)) != 0)
+            return false;
+
+        // 2. Verify vertical support under origin and that descending from origin to settled support never
+        //    enters solid hazards or trigger_hurt volumes (closing the overhead/descent trigger bypass).
+        Vector3 downEnd = new(origin.X, origin.Y, origin.Z - BotNavigation.JumpStepHeight);
+        Vector3 traceStart = origin;
+        TraceResult origDown = trace.Trace(origin, mins, maxs, downEnd, MoveFilter.NoMonsters, null);
+        if (origDown.StartSolid)
+        {
+            Vector3 lifted = new(origin.X, origin.Y, origin.Z + 2f);
+            if (OverlapsHurtVolume(lifted + mins, lifted + maxs, features))
+                return false;
+            traceStart = lifted;
+            origDown = trace.Trace(lifted, mins, maxs, downEnd, MoveFilter.NoMonsters, null);
+            if (origDown.StartSolid || origDown.AllSolid || origDown.Fraction >= 1f
+                || MathF.Abs(origDown.EndPos.Z - origin.Z) > 4f)
+            {
+                return false;
+            }
+        }
+        if (origDown.StartSolid || origDown.AllSolid || origDown.Fraction >= 1f
+            || origDown.PlaneNormal.Z < NavField.MinWalkableSlope)
+        {
+            return false;
+        }
+        if ((origDown.DpHitContents & (SuperContents.Lava | SuperContents.Slime | SuperContents.Sky)) != 0
+            || (origDown.DpHitQ3SurfaceFlags & Q3SurfaceFlags.Sky) != 0)
+        {
+            return false;
+        }
+
+        Vector3 originSupport = origDown.EndPos;
+        if (SweptHullOverlapsHurtVolume(origin, originSupport, mins, maxs, features)
+            || (traceStart != origin && SweptHullOverlapsHurtVolume(traceStart, originSupport, mins, maxs, features))
+            || OverlapsHurtVolume(originSupport + mins, originSupport + maxs, features))
+        {
+            return false;
+        }
+
+        int origPc = trace.PointContents(originSupport)
+            | trace.PointContents(new Vector3(originSupport.X, originSupport.Y, originSupport.Z + mins.Z + 4f));
+        if ((origPc & (SuperContents.Lava | SuperContents.Slime | SuperContents.Sky)) != 0)
+            return false;
+
+        // 3. Unobstructed LOS at origin and torso (+16 qu) heights rejects solid walls/partitions.
+        TraceResult losLow = trace.Trace(origin, Vector3.Zero, Vector3.Zero, candPos, MoveFilter.NoMonsters, null);
         if (losLow.StartSolid || losLow.AllSolid || losLow.Fraction < 0.999f)
             return false;
 
         Vector3 torsoOffset = new(0f, 0f, 16f);
-        TraceResult losHigh = Api.Trace.Trace(origin + torsoOffset, Vector3.Zero, Vector3.Zero,
+        TraceResult losHigh = trace.Trace(origin + torsoOffset, Vector3.Zero, Vector3.Zero,
             candPos + torsoOffset, MoveFilter.NoMonsters, null);
         if (losHigh.StartSolid || losHigh.AllSolid || losHigh.Fraction < 0.999f)
             return false;
 
-        // 2. Clearance box sweep (24x24x40) rejects narrow cracks/slits through walls while tolerating corner contact.
-        var clearMins = new Vector3(-12f, -12f, -16f);
-        var clearMaxs = new Vector3(12f, 12f, 24f);
-        Vector3 sweepStart = new(origin.X, origin.Y, maxZ + 8f);
-        Vector3 sweepEnd = new(candPos.X, candPos.Y, maxZ + 8f);
-        TraceResult sweep = Api.Trace.Trace(sweepStart, clearMins, clearMaxs, sweepEnd, MoveFilter.NoMonsters, null);
-        if (sweep.StartSolid)
-        {
-            sweepStart = new Vector3(origin.X, origin.Y, maxZ);
-            sweepEnd = new Vector3(candPos.X, candPos.Y, maxZ);
-            sweep = Api.Trace.Trace(sweepStart, clearMins, clearMaxs, sweepEnd, MoveFilter.NoMonsters, null);
-        }
-        if (sweep.StartSolid || sweep.AllSolid || sweep.Fraction < 0.999f)
-            return false;
-
-        // 3. Physical downward floor & liquid probes at midpoint(s) reject pits, voids, and lava trenches.
-        for (int s = 1; s <= floorSamples; s++)
-        {
-            float t = s / (float)(floorSamples + 1);
-            Vector3 mid = Vector3.Lerp(origin, candPos, t);
-            Vector3 downStart = new(mid.X, mid.Y, maxZ + 8f);
-            Vector3 downEnd = new(mid.X, mid.Y, maxZ - 88f);
-            TraceResult down = Api.Trace.Trace(downStart, Vector3.Zero, Vector3.Zero, downEnd, MoveFilter.NoMonsters, null);
-            if (down.StartSolid || down.AllSolid || down.Fraction >= 1f || down.PlaneNormal.Z <= 0.7f)
-                return false;
-            if ((down.DpHitContents & (SuperContents.Lava | SuperContents.Sky)) != 0
-                || (down.DpHitQ3SurfaceFlags & Q3SurfaceFlags.Sky) != 0)
-                return false;
-            if (!originAlreadyHarmful && (down.DpHitContents & SuperContents.Slime) != 0)
-                return false;
-            if (MathF.Abs(down.EndPos.Z + OriginAboveFloor - origin.Z) > BotNavigation.JumpStepHeight)
-                return false;
-            int pc = Api.Trace.PointContents(down.EndPos + new Vector3(0f, 0f, 4f));
-            if ((pc & (SuperContents.Lava | SuperContents.Sky)) != 0)
-                return false;
-            if (!originAlreadyHarmful && (pc & SuperContents.Slime) != 0)
-                return false;
-        }
-
-        return true;
+        // 4. Full player-hull sweep (>= 0.999f), dense physical floor/crack/liquid/sky probes, and hurt-box
+        //    checks from settled support to candidate span — identical safety bar to physical-floor fallback.
+        return HasPhysicalFloorFallbackClearance(trace, originSupport, candPos, features);
     }
 
     /// <summary>
-    /// Find the closest reachable, standable, same-layer (<c>|dz| &lt;= JumpStepHeight</c>), LOS/clearance-verified
+    /// Find the closest reachable, standable, same-layer (<c>|dz| &lt;= JumpStepHeight</c>), LOS/hull/hurt-verified
     /// span in the 3x3 cell neighborhood around <paramref name="origin"/> when the exact cell/span is unreachable.
     /// </summary>
-    private bool TryFindNearbyReachableSameLayerSpan(Vector3 origin, int cx, int cy, out int bestSpanIdx)
+    private bool TryFindNearbyReachableSameLayerSpan(Vector3 origin, int cx, int cy, MapFeatures? features,
+        out int bestSpanIdx)
     {
         bestSpanIdx = -1;
+        if (OverlapsHurtVolume(origin + SpawnSystem.PlayerMins, origin + SpawnSystem.PlayerMaxs, features))
+            return false;
+
         float bestMetric = float.MaxValue;
         float bestRouteDist = float.MaxValue;
         int w = _field.Width, h = _field.Height;
@@ -904,7 +943,7 @@ public sealed class NavDistanceField
                     if (metric < bestMetric - 1e-3f || (MathF.Abs(metric - bestMetric) <= 1e-3f && d < bestRouteDist))
                     {
                         var candPos = new Vector3(_index.FlatWorldX[idx], _index.FlatWorldY[idx], posZ);
-                        if (!HasNeighborRecoveryClearance(origin, candPos))
+                        if (!HasNeighborRecoveryClearance(origin, candPos, features))
                             continue;
                         bestMetric = metric;
                         bestRouteDist = d;
@@ -962,18 +1001,34 @@ public sealed class NavDistanceField
         out ITraceService trace, out float supportOriginZ)
     {
         supportOriginZ = origin.Z;
+        Vector3 mins = SpawnSystem.PlayerMins;
+        Vector3 maxs = SpawnSystem.PlayerMaxs;
+
+        // Immediately reject if the player's ACTUAL current hull at origin overlaps any trigger_hurt volume
+        // (including overhead triggers that would be missed after settling downward onto the floor).
+        if (OverlapsHurtVolume(origin + mins, origin + maxs, features))
+        {
+            trace = null!;
+            return false;
+        }
+
         if (!TryGetMatchingTraceService(out trace))
             return false;
 
-        Vector3 mins = SpawnSystem.PlayerMins;
-        Vector3 maxs = SpawnSystem.PlayerMaxs;
+        if ((trace.PointContents(origin) & (SuperContents.Lava | SuperContents.Slime | SuperContents.Sky)) != 0)
+            return false;
+
         Vector3 downEnd = new(origin.X, origin.Y, origin.Z - 32f);
+        Vector3 traceStart = origin;
         TraceResult down = trace.Trace(origin, mins, maxs, downEnd, MoveFilter.NoMonsters, null);
         if (down.StartSolid)
         {
             // Tolerate a tiny (<= 2 qu) resting floor-contact embed only if lifting 2 qu clears solid and
             // immediately lands on a walkable floor within 4 qu of origin.Z (rejects walls/ceilings).
             Vector3 lifted = new(origin.X, origin.Y, origin.Z + 2f);
+            if (OverlapsHurtVolume(lifted + mins, lifted + maxs, features))
+                return false;
+            traceStart = lifted;
             down = trace.Trace(lifted, mins, maxs, downEnd, MoveFilter.NoMonsters, null);
             if (down.StartSolid || down.AllSolid || down.Fraction >= 1f
                 || MathF.Abs(down.EndPos.Z - origin.Z) > 4f)
@@ -998,6 +1053,15 @@ public sealed class NavDistanceField
         if (origin.Z - supportOriginZ > 32f)
             return false;
 
+        // Verify the entire vertical descent segment (origin / lifted -> settled support) AND the settled
+        // hull do not enter any trigger_hurt volume.
+        if (SweptHullOverlapsHurtVolume(origin, down.EndPos, mins, maxs, features)
+            || (traceStart != origin && SweptHullOverlapsHurtVolume(traceStart, down.EndPos, mins, maxs, features))
+            || OverlapsHurtVolume(down.EndPos + mins, down.EndPos + maxs, features))
+        {
+            return false;
+        }
+
         int pcFeet = trace.PointContents(new Vector3(origin.X, origin.Y, floorZ + 4f));
         int pcBody = trace.PointContents(down.EndPos);
         if (((pcFeet | pcBody) & (SuperContents.Lava | SuperContents.Slime | SuperContents.Sky)) != 0)
@@ -1020,9 +1084,6 @@ public sealed class NavDistanceField
         if (MathF.Abs(ptDown.EndPos.Z + OriginAboveFloor - supportOriginZ) > BotNavigation.JumpStepHeight)
             return false;
         if ((trace.PointContents(ptDown.EndPos + new Vector3(0f, 0f, 4f)) & (SuperContents.Lava | SuperContents.Slime | SuperContents.Sky)) != 0)
-            return false;
-
-        if (OverlapsHurtVolume(down.EndPos + mins, down.EndPos + maxs, features))
             return false;
 
         // If the NavField already has a same-layer span here and stamped it Lethal/Void/Harmful, never bypass it.
@@ -1062,6 +1123,8 @@ public sealed class NavDistanceField
         {
             start = supportOrigin;
             end = new Vector3(candPos.X, candPos.Y, maxZ);
+            if (SweptHullOverlapsHurtVolume(start, end, mins, maxs, features))
+                return false;
             sweep = trace.Trace(start, mins, maxs, end, MoveFilter.NoMonsters, null);
         }
         if (sweep.StartSolid || sweep.AllSolid || sweep.Fraction < 0.999f)
@@ -1121,7 +1184,8 @@ public sealed class NavDistanceField
             if ((pc & (SuperContents.Lava | SuperContents.Slime | SuperContents.Sky)) != 0)
                 return false;
 
-            if (OverlapsHurtVolume(floorTr.EndPos + mins, floorTr.EndPos + maxs, features))
+            if (OverlapsHurtVolume(floorTr.EndPos + mins, floorTr.EndPos + maxs, features)
+                || SweptHullOverlapsHurtVolume(c, floorTr.EndPos, mins, maxs, features))
                 return false;
 
             if (_field.TrySampleBelow(floorTr.EndPos, out FloorSpan under)
@@ -1272,12 +1336,17 @@ public sealed class NavDistanceField
         startPos = origin;
         distHere = Unreachable;
 
+        Vector3 mins = SpawnSystem.PlayerMins;
+        Vector3 maxs = SpawnSystem.PlayerMaxs;
+        if (OverlapsHurtVolume(origin + mins, origin + maxs, features))
+            return false;
+
         if (Api.Services is not null)
         {
-            Vector3 mins = SpawnSystem.PlayerMins;
-            Vector3 maxs = SpawnSystem.PlayerMaxs;
+            if (!TryGetMatchingTraceService(out ITraceService trace))
+                return false;
             Vector3 downEnd = new(origin.X, origin.Y, origin.Z - 2048f);
-            TraceResult tr = Api.Trace.Trace(origin, mins, maxs, downEnd, MoveFilter.NoMonsters, null);
+            TraceResult tr = trace.Trace(origin, mins, maxs, downEnd, MoveFilter.NoMonsters, null);
             if (tr.StartSolid || tr.AllSolid || tr.Fraction >= 1f || tr.PlaneNormal.Z < 0.7f)
                 return false;
             if ((tr.DpHitContents & (SuperContents.Lava | SuperContents.Slime | SuperContents.Sky)) != 0
@@ -1285,8 +1354,12 @@ public sealed class NavDistanceField
                 return false;
 
             Vector3 landingPos = tr.EndPos;
-            int pcFeet = Api.Trace.PointContents(new Vector3(landingPos.X, landingPos.Y, landingPos.Z + mins.Z + 4f));
-            int pcBody = Api.Trace.PointContents(landingPos);
+            if (SweptHullOverlapsHurtVolume(origin, landingPos, mins, maxs, features)
+                || OverlapsHurtVolume(landingPos + mins, landingPos + maxs, features))
+                return false;
+
+            int pcFeet = trace.PointContents(new Vector3(landingPos.X, landingPos.Y, landingPos.Z + mins.Z + 4f));
+            int pcBody = trace.PointContents(landingPos);
             if (((pcFeet | pcBody) & (SuperContents.Lava | SuperContents.Slime | SuperContents.Sky)) != 0)
                 return false;
 
@@ -1303,7 +1376,7 @@ public sealed class NavDistanceField
                 }
             }
 
-            if (PocketTolerantReach && TryFindNearbyReachableSameLayerSpan(landingPos, cx, cy, out int nearIdx))
+            if (PocketTolerantReach && TryFindNearbyReachableSameLayerSpan(landingPos, cx, cy, features, out int nearIdx))
             {
                 startIdx = nearIdx;
                 startPos = new Vector3(_index.FlatWorldX[nearIdx], _index.FlatWorldY[nearIdx],
@@ -1332,6 +1405,9 @@ public sealed class NavDistanceField
             return false;
 
         Vector3 topPos = new(origin.X, origin.Y, _index.FlatFloorZ[topIdx] + OriginAboveFloor);
+        if (SweptHullOverlapsHurtVolume(origin, topPos, mins, maxs, features)
+            || OverlapsHurtVolume(topPos + mins, topPos + maxs, features))
+            return false;
         if (_dist[topIdx] < Unreachable)
         {
             startIdx = topIdx;
@@ -1339,7 +1415,7 @@ public sealed class NavDistanceField
             distHere = _dist[topIdx];
             return true;
         }
-        if (PocketTolerantReach && TryFindNearbyReachableSameLayerSpan(topPos, cx, cy, out int fallbackNearIdx))
+        if (PocketTolerantReach && TryFindNearbyReachableSameLayerSpan(topPos, cx, cy, features, out int fallbackNearIdx))
         {
             startIdx = fallbackNearIdx;
             startPos = new Vector3(_index.FlatWorldX[fallbackNearIdx], _index.FlatWorldY[fallbackNearIdx],
@@ -1366,7 +1442,7 @@ public sealed class NavDistanceField
 
         startIdx = -1;
         startPos = origin;
-        if (PocketTolerantReach && TryFindNearbyReachableSameLayerSpan(origin, cx, cy, out int nearIdx))
+        if (PocketTolerantReach && TryFindNearbyReachableSameLayerSpan(origin, cx, cy, features, out int nearIdx))
         {
             startIdx = nearIdx;
             startPos = new Vector3(_index.FlatWorldX[nearIdx], _index.FlatWorldY[nearIdx],
@@ -1841,7 +1917,7 @@ public sealed class NavDistanceField
             bool atSeed = active._nextSpan[curIdx] < 0;
             if (!switched && !ReferenceEquals(active, nextRoute) && withinTouchAndLayer
                 && HasCompositeCheckpointLos(cur, active.Goal)
-                && TrySwitchCompositeField(nextRoute, cur, out int switchedIdx))
+                && TrySwitchCompositeField(nextRoute, cur, features, out int switchedIdx))
             {
                 bool abruptDrop = false;
                 if (!atSeed)
@@ -1874,7 +1950,7 @@ public sealed class NavDistanceField
                     && (cur - active.Goal).LengthSquared() <= transitionRadius * transitionRadius
                     && MathF.Abs(cur.Z - active.Goal.Z) <= 48f
                     && HasCompositeCheckpointLos(cur, active.Goal)
-                    && TrySwitchCompositeField(nextRoute, cur, out int switchedIdx2))
+                    && TrySwitchCompositeField(nextRoute, cur, features, out int switchedIdx2))
                 {
                     active = nextRoute;
                     curIdx = switchedIdx2;
@@ -2041,7 +2117,8 @@ public sealed class NavDistanceField
         return !trEye.StartSolid && !trEye.AllSolid && trEye.Fraction >= 0.99f;
     }
 
-    private static bool TrySwitchCompositeField(NavDistanceField nextField, Vector3 at, out int switchedIdx)
+    private static bool TrySwitchCompositeField(NavDistanceField nextField, Vector3 at, MapFeatures? features,
+        out int switchedIdx)
     {
         switchedIdx = -1;
         if (!nextField._field.TryCell(at, out int ncx, out int ncy))
@@ -2053,7 +2130,7 @@ public sealed class NavDistanceField
             switchedIdx = idx;
             return true;
         }
-        if (PocketTolerantReach && nextField.TryFindNearbyReachableSameLayerSpan(at, ncx, ncy, out int nearIdx))
+        if (PocketTolerantReach && nextField.TryFindNearbyReachableSameLayerSpan(at, ncx, ncy, features, out int nearIdx))
         {
             switchedIdx = nearIdx;
             return true;
@@ -2193,7 +2270,7 @@ public sealed class NavDistanceField
 
         // 1. Follow the active water-resolved route up to 16 hops for the first dry standable span.
         if (route is not null && field.TryCell(origin, out int cx, out int cy)
-            && route.TryResolveStartSpan(origin, cx, cy, isAirborne: !bot.OnGround, out int curIdx, out _, out _, out _))
+            && route.TryResolveStartSpan(origin, cx, cy, isAirborne: !bot.OnGround, out int curIdx, out _, out _, out _, features))
         {
             int idx = curIdx;
             for (int hop = 0; hop < 16; hop++)

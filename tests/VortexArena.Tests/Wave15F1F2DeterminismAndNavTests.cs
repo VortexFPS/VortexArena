@@ -39,13 +39,13 @@ public sealed class Wave15F1F2DeterminismAndNavTests
         => Directory.Exists(Path.Combine(EvalDataRoot, "maps")) ? EvalDataRoot : null;
 
     // =============================================================================================
-    // F2-A: NavFieldIo v3 cache invalidation, BSP entity baking parity, Q3 sky void channel, Lumia2
+    // F2-A / B2: NavFieldIo v4 cache invalidation, BSP entity baking parity, Q3 sky void, Lumia2, xoylent
     // =============================================================================================
 
     [Fact]
-    public void F2A_NavFieldIo_Version3_RejectsStaleV2_And_PreservesGeometryHash()
+    public void F2A_NavFieldIo_Version4_RejectsStaleV1ToV3_And_PreservesGeometryHash()
     {
-        Assert.Equal(3, NavFieldIo.Version);
+        Assert.Equal(4, NavFieldIo.Version);
 
         var col = new CollisionWorld();
         col.AddBrush(Brush.FromBox(new Vector3(-128f, -128f, -32f), new Vector3(128f, 128f, 0f), SuperContents.Solid));
@@ -55,16 +55,16 @@ public sealed class Wave15F1F2DeterminismAndNavTests
         ulong hash2 = NavFieldIo.GeometryHash(col);
         Assert.Equal(hash1, hash2);
 
-        NavField baked = NavFieldBaker.Bake(col, "f2a_v3_test", hash1);
+        NavField baked = NavFieldBaker.Bake(col, "f2a_v4_test", hash1);
         byte[] bytes;
         using (var ms = new MemoryStream())
         {
             NavFieldIo.Write(ms, baked);
             bytes = ms.ToArray();
         }
-        Assert.Equal(3, BitConverter.ToInt32(bytes, 4));
+        Assert.Equal(4, BitConverter.ToInt32(bytes, 4));
 
-        // v3 loads cleanly.
+        // v4 loads cleanly.
         using (var ms = new MemoryStream(bytes))
         {
             NavField? reloaded = NavFieldIo.Read(ms);
@@ -73,8 +73,8 @@ public sealed class Wave15F1F2DeterminismAndNavTests
             Assert.Equal(baked.SpanCount, reloaded.SpanCount);
         }
 
-        // Stale v2 and v1 caches MUST be rejected so they re-bake with entities.
-        foreach (int oldVer in new[] { 1, 2 })
+        // Stale v1, v2, and v3 caches MUST be rejected so stale cached navfields (e.g. xoylent v3) re-bake cleanly.
+        foreach (int oldVer in new[] { 1, 2, 3 })
         {
             byte[] stale = (byte[])bytes.Clone();
             BitConverter.TryWriteBytes(stale.AsSpan(4, 4), oldVer);
@@ -273,6 +273,214 @@ public sealed class Wave15F1F2DeterminismAndNavTests
         }
     }
 
+    [Fact]
+    public void B2_BuildNavBakeEntities_StartOpenDoors_MatchLiveDoorsPlacement()
+    {
+        var col = new CollisionWorld();
+        col.AddBrush(Brush.FromBox(new Vector3(-1024f, -1024f, -32f), new Vector3(1024f, 1024f, 0f), SuperContents.Solid));
+        col.BuildGrid();
+
+        var submodels = new List<BspCollisionBuilder.Submodel>
+        {
+            // *1: xoylent-style START_OPEN door (spawnflags=37, angle=270, lip=-480, size.Y=32 -> moves -512 along Y)
+            new("*1", new Vector3(-32f, 0f, 0f), new Vector3(32f, 32f, 64f), Array.Empty<Brush>()),
+            // *2: START_OPEN door with default lip (omitted -> 8), angle=0 (+X), size.X=64 -> moves +56 along X
+            new("*2", new Vector3(100f, -32f, 0f), new Vector3(164f, 32f, 64f), Array.Empty<Brush>()),
+            // *3: START_OPEN door with vertical sentinel angle=-1 (+Z), lip=4, size.Z=100 -> moves +96 along Z
+            new("*3", new Vector3(200f, -32f, 0f), new Vector3(232f, 32f, 100f), Array.Empty<Brush>()),
+            // *4: START_OPEN door with explicit movedir="0 2 0" (normalized to +Y), lip=16, size.Y=64 -> moves +48 along Y
+            new("*4", new Vector3(300f, 0f, 0f), new Vector3(332f, 64f, 64f), Array.Empty<Brush>()),
+            // *5: closed door (spawnflags=36, START_OPEN bit 1 NOT set) -> stays at spawn origin
+            new("*5", new Vector3(400f, 0f, 0f), new Vector3(464f, 32f, 64f), Array.Empty<Brush>()),
+        };
+
+        var d1 = new EntityDict("func_door") { Fields = { ["model"] = "*1", ["spawnflags"] = "37", ["angle"] = "270", ["lip"] = "-480", ["targetname"] = "d1" } };
+        var d2 = new EntityDict("func_door") { Fields = { ["model"] = "*2", ["spawnflags"] = "1", ["angle"] = "0", ["targetname"] = "d2" } };
+        var d3 = new EntityDict("func_door") { Fields = { ["model"] = "*3", ["spawnflags"] = "1", ["angle"] = "-1", ["lip"] = "4", ["targetname"] = "d3" } };
+        var d4 = new EntityDict("func_door") { Fields = { ["model"] = "*4", ["spawnflags"] = "1", ["movedir"] = "0 2 0", ["lip"] = "16", ["targetname"] = "d4" } };
+        var d5 = new EntityDict("func_door") { Fields = { ["model"] = "*5", ["spawnflags"] = "36", ["angle"] = "270", ["lip"] = "-480", ["targetname"] = "d5" } };
+        var dicts = new List<EntityDict>
+        {
+            new("worldspawn"),
+            new("info_player_deathmatch", new Vector3(0f, 256f, 24f)),
+            d1, d2, d3, d4, d5,
+        };
+
+        List<Entity> bakeEnts = MapCourseSource.BuildNavBakeEntities(dicts, submodels, q3compat: false);
+        Assert.Equal(5, bakeEnts.Count);
+
+        var world = new GameWorld(col, dicts)
+        {
+            MapName = "b2_startopen_doors_test",
+            BrushModels = submodels,
+        };
+        try
+        {
+            world.Boot("dm", applyStartupOverrides: cv =>
+            {
+                cv.Set("bot_neural", "0");
+                cv.Set("g_warmup", "0");
+                cv.Set("g_start_delay", "0");
+            });
+
+            var liveByModel = new Dictionary<string, Entity>(StringComparer.Ordinal);
+            foreach (Entity e in world.Services.EntityTable.All)
+            {
+                if (!e.IsFreed && e.ClassName == "door" && !string.IsNullOrEmpty(e.Model))
+                    liveByModel[e.Model] = e;
+            }
+            Assert.Equal(5, liveByModel.Count);
+
+            string[] models = { "*1", "*2", "*3", "*4", "*5" };
+            for (int i = 0; i < models.Length; i++)
+            {
+                Entity live = liveByModel[models[i]];
+                Entity bake = bakeEnts[i];
+                Assert.Equal(live.Origin, bake.Origin);
+                Assert.Equal(live.AbsMin, bake.AbsMin);
+                Assert.Equal(live.AbsMax, bake.AbsMax);
+            }
+
+            // Explicit delta verification for *1 (xoylent *10 mirror: -512 along Y).
+            Assert.Equal(-512f, bakeEnts[0].Origin.Y, 3);
+            Assert.Equal(56f, bakeEnts[1].Origin.X, 3);
+            Assert.Equal(96f, bakeEnts[2].Origin.Z, 3);
+            Assert.Equal(48f, bakeEnts[3].Origin.Y, 3);
+            Assert.Equal(Vector3.Zero, bakeEnts[4].Origin);
+        }
+        finally
+        {
+            world.Shutdown();
+        }
+    }
+
+    [Fact]
+    public void B2_RealMap_Xoylent_StartOpenDoor10_MatchesLiveNeuralBotServiceBitForBit()
+    {
+        string? evalData = ResolveEvalDataRoot();
+        if (evalData is null || !File.Exists(Path.Combine(evalData, "maps", "xoylent.pk3")))
+            return;
+
+        string tmpCache = Path.Combine(Path.GetTempPath(), $"va_b2_xoylent_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmpCache);
+        try
+        {
+            var src = new MapCourseSource(evalData, "xoylent", allowHeldOutForEvalOnly: false)
+            {
+                CacheDir = tmpCache,
+            };
+            MapCourseSource.PreparedMap? pm = src.Prepare("xoylent");
+            Assert.NotNull(pm);
+
+            var world = new GameWorld(pm!.World, pm.Entities)
+            {
+                MapName = "xoylent",
+                BrushModels = pm.Submodels,
+                MapBsp = pm.Bsp,
+                PreloadedServerConfig = src.ServerConfig,
+                PreloadedBspSurfaces = pm.Surfaces,
+                ConfigReader = p => src.Vfs.Exists(p) ? src.Vfs.ReadText(p) : null,
+            };
+            try
+            {
+                world.Boot("dm", applyStartupOverrides: cv =>
+                {
+                    cv.Set("bot_neural", "0");
+                    cv.Set("g_warmup", "0");
+                    cv.Set("g_start_delay", "0");
+                });
+
+                // Confirm door *10 START_OPEN placement matches live world exact bounds.
+                Entity? liveDoor10 = null;
+                foreach (Entity e in world.Services.EntityTable.All)
+                {
+                    if (!e.IsFreed && e.Model == "*10")
+                    {
+                        liveDoor10 = e;
+                        break;
+                    }
+                }
+                Assert.NotNull(liveDoor10);
+
+                List<Entity> bakeEnts = MapCourseSource.BuildNavBakeEntities(pm.Entities, pm.Submodels, q3compat: false);
+                bool foundDoor10Match = false;
+                for (int i = 0; i < bakeEnts.Count; i++)
+                {
+                    if (bakeEnts[i].AbsMin == liveDoor10!.AbsMin && bakeEnts[i].AbsMax == liveDoor10.AbsMax)
+                    {
+                        foundDoor10Match = true;
+                        break;
+                    }
+                }
+                Assert.True(foundDoor10Match,
+                    $"BuildNavBakeEntities must place xoylent *10 START_OPEN door at live bounds {liveDoor10!.AbsMin}..{liveDoor10.AbsMax}");
+
+                ulong hash = NavFieldIo.GeometryHash(pm.World);
+                NavField liveField = NavFieldBaker.BakeParallel(
+                    pm.World, "xoylent", hash, new List<Entity>(world.Services.EntityTable.All),
+                    threads: src.BakeThreads);
+
+                // Training/benchmark NavField MUST match live NeuralBotService 100.0% bit-for-bit across ALL spans!
+                Assert.Equal(liveField.GeometryHash, pm.Field.GeometryHash);
+                Assert.Equal(liveField.Width, pm.Field.Width);
+                Assert.Equal(liveField.Height, pm.Field.Height);
+                Assert.Equal(liveField.SpanCount, pm.Field.SpanCount);
+
+                int mismatches = 0;
+                for (int y = 0; y < liveField.Height; y++)
+                {
+                    for (int x = 0; x < liveField.Width; x++)
+                    {
+                        ReadOnlySpan<FloorSpan> liveCol = liveField.Column(x, y);
+                        ReadOnlySpan<FloorSpan> trainCol = pm.Field.Column(x, y);
+                        Assert.Equal(liveCol.Length, trainCol.Length);
+                        for (int i = 0; i < liveCol.Length; i++)
+                        {
+                            if (liveCol[i].FloorZ != trainCol[i].FloorZ
+                                || liveCol[i].CeilZ != trainCol[i].CeilZ
+                                || liveCol[i].SlopeDot != trainCol[i].SlopeDot
+                                || liveCol[i].Content != trainCol[i].Content
+                                || liveCol[i].JumpReachMask != trainCol[i].JumpReachMask)
+                            {
+                                mismatches++;
+                            }
+                        }
+                    }
+                }
+                Assert.Equal(0, mismatches);
+
+                // Explicitly verify Astra's two previously disagreeing cells (71, 42) and (71, 43) at floor Z=640.
+                foreach ((int cx, int cy) in new[] { (71, 42), (71, 43) })
+                {
+                    ReadOnlySpan<FloorSpan> liveCol = liveField.Column(cx, cy);
+                    ReadOnlySpan<FloorSpan> trainCol = pm.Field.Column(cx, cy);
+                    Assert.Equal(liveCol.Length, trainCol.Length);
+                    bool found640 = false;
+                    for (int i = 0; i < liveCol.Length; i++)
+                    {
+                        Assert.Equal(liveCol[i].Content, trainCol[i].Content);
+                        if (liveCol[i].FloorZ == 640)
+                        {
+                            found640 = true;
+                            _out.WriteLine($"xoylent ({cx},{cy}) Z=640 content={(NavContent)trainCol[i].Content}");
+                        }
+                    }
+                    Assert.True(found640, $"expected floor Z=640 span in xoylent cell ({cx},{cy})");
+                }
+
+                _out.WriteLine($"xoylent parity OK: {pm.Field.SpanCount}/{liveField.SpanCount} spans 100% bit-identical, door *10={liveDoor10.AbsMin}..{liveDoor10.AbsMax}");
+            }
+            finally
+            {
+                world.Shutdown();
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(tmpCache)) Directory.Delete(tmpCache, recursive: true);
+        }
+    }
+
     // =============================================================================================
     // F2-B: Physical-floor-supported navigation / recovery fallback (synthetic + monstrosity_a6)
     // =============================================================================================
@@ -363,7 +571,7 @@ public sealed class Wave15F1F2DeterminismAndNavTests
             // Negative safety gate 1: airborne 80 qu above floor (outside 32u support range) MUST NOT use floor fallback.
             Assert.False(route.TryResolvePhysicalFloorDistance(new Vector3(0f, 0f, 104f), features, out _, out _));
 
-            // Negative safety gate 2: trigger_hurt overlapping origin MUST be rejected by fallback!
+            // Negative safety gate 2: trigger_hurt overlapping origin MUST be rejected by fallback AND IsReachable!
             Entity hurt = Api.Entities.Spawn();
             hurt.ClassName = "trigger_hurt";
             hurt.Origin = origin;
@@ -376,10 +584,199 @@ public sealed class Wave15F1F2DeterminismAndNavTests
             hurtFeatures.Build(world.Services.EntityTable.All, world.Warpzones.Zones);
             Assert.False(route.TryResolvePhysicalFloorDistance(origin, hurtFeatures, out _, out _),
                 "physical-floor fallback MUST fail closed when origin overlaps trigger_hurt");
+            Assert.False(route.IsReachable(origin, hurtFeatures),
+                "IsReachable MUST fail closed when origin overlaps trigger_hurt");
         }
         finally
         {
             world.Shutdown();
+        }
+    }
+
+    [Fact]
+    public void B1_OverheadTrigger30uAboveSupport_And_GroundedPocketRecoveryHurtBox_StrictlyRejected()
+    {
+        // Part A: Overhead trigger 30u above settled support (reproduces Astra B1-a).
+        // Truncated center column over X in [-48..48], Y in [-48..48] with continuous Z=0 floor and open +X route.
+        {
+            var col = new CollisionWorld();
+            col.AddBrush(Brush.FromBox(new Vector3(-256f, -256f, -32f), new Vector3(256f, 256f, 0f), SuperContents.Solid));
+            col.AddBrush(Brush.FromBox(new Vector3(-48f, -48f, 160f), new Vector3(48f, 48f, 168f), SuperContents.Solid));
+            col.AddBrush(Brush.FromBox(new Vector3(-48f, -48f, 260f), new Vector3(48f, 48f, 268f), SuperContents.Solid));
+            col.AddBrush(Brush.FromBox(new Vector3(-48f, -48f, 360f), new Vector3(48f, 48f, 368f), SuperContents.Solid));
+            col.AddBrush(Brush.FromBox(new Vector3(-48f, -48f, 460f), new Vector3(48f, 48f, 468f), SuperContents.Solid));
+            col.BuildGrid();
+
+            var world = new GameWorld(col, new List<EntityDict>
+            {
+                new("worldspawn"),
+                new("info_player_deathmatch", new Vector3(160f, 0f, 24f)),
+            }) { MapName = "b1_overhead_trigger_test" };
+            try
+            {
+                world.Boot("dm", applyStartupOverrides: cv =>
+                {
+                    cv.Set("bot_neural", "0");
+                    cv.Set("g_warmup", "0");
+                    cv.Set("g_start_delay", "0");
+                });
+
+                NavField field = NavFieldBaker.Bake(col, "b1_overhead_trigger_test", NavFieldIo.GeometryHash(col),
+                    world.Services.EntityTable.All);
+                NavDistanceField route = NavDistanceField.Build(field, new Vector3(192f, 0f, 24f));
+
+                // Player standing 30 qu above settled floor (settled Z=24 -> player origin Z=54; hull Z in [30, 99]).
+                Vector3 settledOrigin = new(0f, 0f, 24f);
+                Vector3 elevatedOrigin = new(0f, 0f, 54f);
+                Assert.False(field.TrySampleBelow(elevatedOrigin, out _), "center column Z=0 span must be truncated");
+
+                var cleanFeatures = new MapFeatures();
+                cleanFeatures.Build(world.Services.EntityTable.All, world.Warpzones.Zones);
+                // Baseline without trigger: 30u above supported floor resolves cleanly.
+                Assert.True(route.TryResolvePhysicalFloorDistance(elevatedOrigin, cleanFeatures, out _, out _));
+
+                // Overhead trigger_hurt at Z in [78, 108]: overlaps player's ACTUAL hull at elevatedOrigin [30, 99],
+                // but does NOT overlap settledOrigin hull [0, 69] (69 + 1 = 70 < 78)!
+                Entity overheadHurt = Api.Entities.Spawn();
+                overheadHurt.ClassName = "trigger_hurt";
+                overheadHurt.Origin = new Vector3(0f, 0f, 93f);
+                overheadHurt.Mins = new Vector3(-24f, -24f, -15f);
+                overheadHurt.Maxs = new Vector3(24f, 24f, 15f);
+                overheadHurt.AbsMin = overheadHurt.Origin + overheadHurt.Mins;
+                overheadHurt.AbsMax = overheadHurt.Origin + overheadHurt.Maxs;
+                overheadHurt.Dmg = 1000f;
+
+                var overheadFeatures = new MapFeatures();
+                overheadFeatures.Build(world.Services.EntityTable.All, world.Warpzones.Zones);
+
+                Assert.True(overheadFeatures.OverlapsHurtBox(
+                    elevatedOrigin + SpawnSystem.PlayerMins, elevatedOrigin + SpawnSystem.PlayerMaxs),
+                    "precondition: overhead trigger must overlap player's actual hull at 30u above support");
+                Assert.False(overheadFeatures.OverlapsHurtBox(
+                    settledOrigin + SpawnSystem.PlayerMins, settledOrigin + SpawnSystem.PlayerMaxs),
+                    "precondition: overhead trigger must NOT overlap settled lower hull");
+
+                Assert.False(route.TryResolvePhysicalFloorDistance(elevatedOrigin, overheadFeatures, out _, out _),
+                    "B1-a: TryResolvePhysicalFloorDistance MUST reject when OverlapsHurtBox(origin) is true");
+                Assert.False(route.IsReachable(elevatedOrigin, overheadFeatures),
+                    "B1-a: IsReachable(features) MUST reject overhead trigger overlapping origin");
+                Assert.False(route.IsReachable(elevatedOrigin),
+                    "B1-a: IsReachable(null features) MUST also reject via Api.Entities.All fallback");
+
+                var ribPts = new Vector3[NeuralObservation.RouteSamples];
+                var ribHaz = new float[NeuralObservation.RouteSamples];
+                var ribExt = new float[NeuralObservation.RibbonExtraFloats];
+                route.SampleCompositeCorridorAndRibbon(elevatedOrigin, null, 320f, NeuralObservation.RouteSpacing,
+                    ribPts, ribHaz, ribExt, out _, out _, out float distOverhead,
+                    isAirborne: false, features: overheadFeatures);
+                Assert.True(distOverhead >= NavDistanceField.Unreachable,
+                    "B1-a: SampleCompositeCorridorAndRibbon MUST reject overhead trigger overlapping origin");
+
+                // Also test a lower vertical-descent trigger at Z in [8, 20]:
+                // does NOT overlap elevatedOrigin hull [30, 99], DOES overlap vertical descent to settledOrigin [0, 69]!
+                Api.Entities.Remove(overheadHurt);
+                Entity descentHurt = Api.Entities.Spawn();
+                descentHurt.ClassName = "trigger_hurt";
+                descentHurt.Origin = new Vector3(0f, 0f, 14f);
+                descentHurt.Mins = new Vector3(-24f, -24f, -6f);
+                descentHurt.Maxs = new Vector3(24f, 24f, 6f);
+                descentHurt.AbsMin = descentHurt.Origin + descentHurt.Mins;
+                descentHurt.AbsMax = descentHurt.Origin + descentHurt.Maxs;
+                descentHurt.Dmg = 1000f;
+
+                var descentFeatures = new MapFeatures();
+                descentFeatures.Build(world.Services.EntityTable.All, world.Warpzones.Zones);
+                Assert.False(descentFeatures.OverlapsHurtBox(
+                    elevatedOrigin + SpawnSystem.PlayerMins, elevatedOrigin + SpawnSystem.PlayerMaxs));
+                Assert.True(descentFeatures.SweptHullOverlapsHurt(
+                    elevatedOrigin, settledOrigin, SpawnSystem.PlayerMins, SpawnSystem.PlayerMaxs));
+
+                Assert.False(route.TryResolvePhysicalFloorDistance(elevatedOrigin, descentFeatures, out _, out _),
+                    "B1-a: TryResolvePhysicalFloorDistance MUST reject hurt volume intersected during vertical descent");
+                Assert.False(route.IsReachable(elevatedOrigin, descentFeatures),
+                    "B1-a: IsReachable MUST reject hurt volume intersected during vertical descent");
+            }
+            finally
+            {
+                world.Shutdown();
+            }
+        }
+
+        // Part B: Grounded probe 1 cell away from a reachable span where pocket recovery is active (reproduces Astra B1-b).
+        {
+            var col = new CollisionWorld();
+            col.AddBrush(Brush.FromBox(new Vector3(-256f, -256f, -32f), new Vector3(256f, 256f, 0f), SuperContents.Solid));
+            // Truncate ONLY cell (0,0) via 4 narrow overhead slabs over X in [-12..12], Y in [-12..12],
+            // leaving 1-cell neighbor (32, 0) open and reachable so 3x3 pocket recovery IS active!
+            col.AddBrush(Brush.FromBox(new Vector3(-12f, -12f, 160f), new Vector3(12f, 12f, 168f), SuperContents.Solid));
+            col.AddBrush(Brush.FromBox(new Vector3(-12f, -12f, 260f), new Vector3(12f, 12f, 268f), SuperContents.Solid));
+            col.AddBrush(Brush.FromBox(new Vector3(-12f, -12f, 360f), new Vector3(12f, 12f, 368f), SuperContents.Solid));
+            col.AddBrush(Brush.FromBox(new Vector3(-12f, -12f, 460f), new Vector3(12f, 12f, 468f), SuperContents.Solid));
+            col.BuildGrid();
+
+            var world = new GameWorld(col, new List<EntityDict>
+            {
+                new("worldspawn"),
+                new("info_player_deathmatch", new Vector3(160f, 0f, 24f)),
+            }) { MapName = "b1_pocket_hurt_test" };
+            try
+            {
+                world.Boot("dm", applyStartupOverrides: cv =>
+                {
+                    cv.Set("bot_neural", "0");
+                    cv.Set("g_warmup", "0");
+                    cv.Set("g_start_delay", "0");
+                });
+
+                NavField field = NavFieldBaker.Bake(col, "b1_pocket_hurt_test", NavFieldIo.GeometryHash(col),
+                    world.Services.EntityTable.All);
+                NavDistanceField route = NavDistanceField.Build(field, new Vector3(192f, 0f, 24f));
+
+                // Grounded probe at (10, 0, 24): exact cell (0, 0) has no Z=0 span, while (32, 0) is 1 cell away
+                // and midpoint (21, 0) lands in open cell (32, 0), so pocket recovery is genuinely active here!
+                Vector3 grounded = new(10f, 0f, 24f);
+                Assert.True(route.DistanceAt(grounded) >= NavDistanceField.Unreachable,
+                    "precondition: grounded probe must have no direct span so pocket recovery runs");
+
+                var cleanFeatures = new MapFeatures();
+                cleanFeatures.Build(world.Services.EntityTable.All, world.Warpzones.Zones);
+                Assert.True(NavDistanceField.PocketTolerantReach);
+                Assert.True(route.IsReachable(grounded, cleanFeatures),
+                    "precondition: without hurt trigger, pocket recovery must reach 1-cell neighbor cleanly");
+
+                // Add grounded trigger_hurt overlapping the probe (both torso-level and overhead standing-hull cases).
+                Entity groundedHurt = Api.Entities.Spawn();
+                groundedHurt.ClassName = "trigger_hurt";
+                groundedHurt.Origin = new Vector3(10f, 0f, 52f); // overhead Z in [44, 60] inside standing hull [0, 69]!
+                groundedHurt.Mins = new Vector3(-12f, -12f, -8f);
+                groundedHurt.Maxs = new Vector3(12f, 12f, 8f);
+                groundedHurt.AbsMin = groundedHurt.Origin + groundedHurt.Mins;
+                groundedHurt.AbsMax = groundedHurt.Origin + groundedHurt.Maxs;
+                groundedHurt.Dmg = 1000f;
+
+                var hurtFeatures = new MapFeatures();
+                hurtFeatures.Build(world.Services.EntityTable.All, world.Warpzones.Zones);
+
+                Assert.False(route.TryResolvePhysicalFloorDistance(grounded, hurtFeatures, out _, out _),
+                    "physical fallback MUST reject grounded trigger_hurt");
+                Assert.False(route.IsReachable(grounded, hurtFeatures),
+                    "B1-b: IsReachable MUST NOT bypass hurt-box rejection via pocket recovery");
+                Assert.False(route.IsReachable(grounded),
+                    "B1-b: IsReachable(null features) MUST NOT bypass hurt-box rejection via pocket recovery");
+
+                var ribPts = new Vector3[NeuralObservation.RouteSamples];
+                var ribHaz = new float[NeuralObservation.RouteSamples];
+                var ribExt = new float[NeuralObservation.RibbonExtraFloats];
+                route.SampleCompositeCorridorAndRibbon(grounded, null, 320f, NeuralObservation.RouteSpacing,
+                    ribPts, ribHaz, ribExt, out _, out _, out float distPocketHurt,
+                    isAirborne: false, features: hurtFeatures);
+                Assert.True(distPocketHurt >= NavDistanceField.Unreachable,
+                    "B1-b: SampleCompositeCorridorAndRibbon MUST NOT bypass hurt-box rejection via pocket recovery");
+            }
+            finally
+            {
+                world.Shutdown();
+            }
         }
     }
 
@@ -454,11 +851,25 @@ public sealed class Wave15F1F2DeterminismAndNavTests
 
                     var detour = new NeuralStagnantDetour();
                     detour.Reset(pt, float.MaxValue);
+                    long detourFirstBefore = GC.GetAllocatedBytesForCurrentThread();
                     for (int s = 0; s < 40; s++)
                         detour.Update(bot, pm.Field, route, pm.Anchors[0], enabled: true, out _, features);
+                    long detourFirstAlloc = GC.GetAllocatedBytesForCurrentThread() - detourFirstBefore;
                     Assert.Equal(0, detour.UnreachableDecisions);
+                    Assert.Equal(0L, detourFirstAlloc);
 
-                    _out.WriteLine($"monstrosity_a6 OK at {pt}: snapped={snapped} fbDist={fbDist:F1} near={near}");
+                    // Continue past StagnantThreshold (68) so Tier-1 escape selection fires too — 0 B even on first trigger!
+                    long detourSecondBefore = GC.GetAllocatedBytesForCurrentThread();
+                    for (int s = 0; s < 40; s++)
+                        detour.Update(bot, pm.Field, route, pm.Anchors[0], enabled: true, out _, features);
+                    long detourSecondAlloc = GC.GetAllocatedBytesForCurrentThread() - detourSecondBefore;
+                    Assert.Equal(0L, detourSecondAlloc);
+
+                    Assert.Equal(928f, snapped.X, 1);
+                    Assert.Equal(736f, snapped.Y, 1);
+                    Assert.Equal(52f, snapped.Z, 1);
+
+                    _out.WriteLine($"monstrosity_a6 OK at {pt}: snapped={snapped} fbDist={fbDist:F1} near={near} firstAlloc={detourFirstAlloc}B secondAlloc={detourSecondAlloc}B");
                 }
             }
             finally

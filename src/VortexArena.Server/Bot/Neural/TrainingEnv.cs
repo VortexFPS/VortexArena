@@ -2124,7 +2124,7 @@ public sealed partial class TrainingEnv
 
         string line = $"[stuck] map={_world.MapName} left={F(a.Distance.DistanceAt(at))}"
                     + $" best={F(a.BestPotential)} stalled={_cfg.MaxSteps - a.BestStep}"
-                    + $" reach={(a.Distance.IsReachable(at) ? 1 : 0)} longest={a.UnreachLongest}"
+                    + $" reach={(a.Distance.IsReachable(at, _features) ? 1 : 0)} longest={a.UnreachLongest}"
                     + $" goalDZ={F(a.Target.Z - at.Z)}"
                     + $" moved={F((at - a.RecentAnchor).Length())}/{a.Step - a.RecentAnchorStep}"
                     + $" spd={F(a.Player.Velocity.Length())}";
@@ -2246,7 +2246,7 @@ public sealed partial class TrainingEnv
                 }
             }
 
-            if (a.Distance.IsReachable(p.Origin))
+            if (a.Distance.IsReachable(p.Origin, _features))
             {
                 if (a.UnreachStreak > a.UnreachRecovered) a.UnreachRecovered = a.UnreachStreak;
                 a.UnreachStreak = 0;

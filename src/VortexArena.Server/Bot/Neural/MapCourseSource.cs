@@ -8,6 +8,7 @@ using System.Text;
 using VortexArena.Common.Config;
 using VortexArena.Common.Framework;
 using VortexArena.Common.Gameplay;
+using VortexArena.Common.Math;
 using VortexArena.Engine.Collision;
 using VortexArena.Engine.Simulation;
 using VortexArena.Formats.Bsp;
@@ -1236,10 +1237,16 @@ public sealed class MapCourseSource
             string cn = dict.ClassName;
             bool isHurt = cn.StartsWith("trigger_hurt", StringComparison.Ordinal);
             bool isPlat = !isHurt && cn.StartsWith("func_plat", StringComparison.Ordinal);
-            bool isDoor = !isHurt && !isPlat && cn.StartsWith("func_door", StringComparison.Ordinal);
+            bool isDoor = !isHurt && !isPlat
+                && (cn.Equals("func_door", StringComparison.Ordinal)
+                    || cn.Equals("func_door_rotating", StringComparison.Ordinal)
+                    || cn.Equals("door", StringComparison.Ordinal)
+                    || cn.Equals("door_rotating", StringComparison.Ordinal));
             bool isTrain = !isHurt && !isPlat && !isDoor && cn.StartsWith("func_train", StringComparison.Ordinal);
             bool isBobbing = !isHurt && !isPlat && !isDoor && !isTrain && cn.StartsWith("func_bobbing", StringComparison.Ordinal);
             if (!(isHurt || isPlat || isDoor || isTrain || isBobbing))
+                continue;
+            if (isTrain && (!dict.Fields.TryGetValue("target", out string? trainTargetCheck) || string.IsNullOrEmpty(trainTargetCheck)))
                 continue;
 
             Vector3 mins = Vector3.Zero, maxs = Vector3.Zero;
@@ -1265,7 +1272,8 @@ public sealed class MapCourseSource
 
             Vector3 origin = dict.Origin;
 
-            if (isDoor && cn.Equals("func_door_rotating", StringComparison.Ordinal))
+            if (isDoor && (cn.Equals("func_door_rotating", StringComparison.Ordinal)
+                           || cn.Equals("door_rotating", StringComparison.Ordinal)))
             {
                 int sf = dict.Fields.TryGetValue("spawnflags", out string? sfs) && int.TryParse(sfs, out int sfi) ? sfi : 0;
                 Vector3 angles = dict.Angles;
@@ -1280,6 +1288,47 @@ public sealed class MapCourseSource
                         : new Vector3(0f, 1f, 0f);
                 float swing = angles.Y != 0f ? angles.Y : 90f;
                 (mins, maxs) = MapMover.RotationBounds(mins, maxs, Vector3.Zero, axis * swing);
+            }
+            else if (isDoor)
+            {
+                // Mirror GameWorld.ApplyDictFields + MapObjectFieldsExtra.Apply + Doors.DoorSetup / DoorInitStartOpen:
+                // START_OPEN sliding doors spawn at Pos2 = Pos1 + movedir * (|movedir · size| - lip), lip default 8.
+                int sf = dict.Fields.TryGetValue("spawnflags", out string? sfs) && int.TryParse(sfs, out int sfi) ? sfi : 0;
+                if ((sf & Doors.StartOpen) != 0)
+                {
+                    Vector3 moveDir;
+                    if (dict.Fields.TryGetValue("movedir", out string? mdStr)
+                        && TryVec(mdStr, out Vector3 parsedMd)
+                        && parsedMd != Vector3.Zero)
+                    {
+                        moveDir = QMath.Normalize(parsedMd);
+                    }
+                    else
+                    {
+                        Vector3 angles = dict.Angles;
+                        if (angles == Vector3.Zero
+                            && dict.Fields.TryGetValue("angle", out string? angStr)
+                            && float.TryParse(angStr, NumberStyles.Float, CultureInfo.InvariantCulture, out float yaw))
+                        {
+                            angles = new Vector3(0f, yaw, 0f);
+                        }
+                        moveDir = angles switch
+                        {
+                            { X: 0f, Y: -1f, Z: 0f } or { X: -90f, Y: 0f, Z: 0f } => Vector3.UnitZ,
+                            { X: 0f, Y: -2f, Z: 0f } or { X: 90f, Y: 0f, Z: 0f } => -Vector3.UnitZ,
+                            _ => QMath.Forward(angles),
+                        };
+                    }
+
+                    float lip = dict.Fields.TryGetValue("lip", out string? lp)
+                        && float.TryParse(lp, NumberStyles.Float, CultureInfo.InvariantCulture, out float lpf) && lpf != 0f
+                        ? lpf
+                        : 8f;
+
+                    Vector3 size = maxs - mins;
+                    Vector3 absMoveDir = new(MathF.Abs(moveDir.X), MathF.Abs(moveDir.Y), MathF.Abs(moveDir.Z));
+                    origin += moveDir * (QMath.Dot(absMoveDir, size) - lip);
+                }
             }
             else if (isPlat)
             {

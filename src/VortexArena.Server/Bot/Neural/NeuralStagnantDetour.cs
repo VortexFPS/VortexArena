@@ -128,8 +128,9 @@ public sealed class NeuralStagnantDetour
     }
 
     // Bearing offsets (radians) ordered to break out of corners sideways/backwards before trying straight ahead.
-    private static readonly float[] EscapeBearings =
-    {
+    // Exposed as ReadOnlySpan<float> over RVA static data so even the very first detour call allocates 0 bytes.
+    private static ReadOnlySpan<float> EscapeBearings =>
+    [
         MathF.PI * 0.5f, -MathF.PI * 0.5f,
         MathF.PI * 0.75f, -MathF.PI * 0.75f,
         MathF.PI * 0.333f, -MathF.PI * 0.333f,
@@ -137,13 +138,13 @@ public sealed class NeuralStagnantDetour
         MathF.PI * 0.85f, -MathF.PI * 0.85f,
         MathF.PI * 0.2f, -MathF.PI * 0.2f,
         0f,
-    };
+    ];
 
-    private static readonly float[] EscapeDistances = { 160f, 112f, 224f, 80f, 64f };
+    private static ReadOnlySpan<float> EscapeDistances => [160f, 112f, 224f, 80f, 64f];
 
     // Backtrack bearings prioritize backing cleanly out of dead-end alcoves/loops before considering forward headings.
-    private static readonly float[] BacktrackBearings =
-    {
+    private static ReadOnlySpan<float> BacktrackBearings =>
+    [
         MathF.PI,
         MathF.PI * 0.75f, -MathF.PI * 0.75f,
         MathF.PI * 0.625f, -MathF.PI * 0.625f,
@@ -153,11 +154,11 @@ public sealed class NeuralStagnantDetour
         MathF.PI * 0.25f, -MathF.PI * 0.25f,
         MathF.PI * 0.125f, -MathF.PI * 0.125f,
         0f,
-    };
+    ];
 
-    private static readonly float[] BacktrackDistances = { 320f, 256f, 192f, 128f, 96f };
+    private static ReadOnlySpan<float> BacktrackDistances => [320f, 256f, 192f, 128f, 96f];
 
-    private static readonly float[] UnreachableRescueDistances = { 32f, 48f, 64f, 96f, 128f, 160f, 224f, 288f };
+    private static ReadOnlySpan<float> UnreachableRescueDistances => [32f, 48f, 64f, 96f, 128f, 160f, 224f, 288f];
 
     private Vector3 _anchor;
     private bool _anchorPrimed;
@@ -1528,8 +1529,8 @@ public sealed class NeuralStagnantDetour
         float bestScore = float.NegativeInfinity;
         Vector3 bestPos = Vector3.Zero;
 
-        float[] bearings = backtrackMode ? BacktrackBearings : EscapeBearings;
-        float[] distances = backtrackMode ? BacktrackDistances : EscapeDistances;
+        ReadOnlySpan<float> bearings = backtrackMode ? BacktrackBearings : EscapeBearings;
+        ReadOnlySpan<float> distances = backtrackMode ? BacktrackDistances : EscapeDistances;
 
         int nBearings = bearings.Length;
         int startIdx = (attemptOffset * 3) % nBearings;

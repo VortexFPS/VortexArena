@@ -104,6 +104,8 @@ public partial class FrameProfiler : CanvasLayer
           "worldlights",
           // The frozen battle behind the main menu (menu only; never alive during a match).
           "menustage",
+          // The demo replay's own camera: free flight, or a followed player with the traces that keep it out of walls.
+          "spectatorcam",
           // The Vortex menu's own frame: page polling (servers, music) and the hint bar. Menu only as well.
           "vortexmenu", "menumusic", "replaybar",
           // The gamepad: the movement stick into the bind table, once a frame, menu or match.

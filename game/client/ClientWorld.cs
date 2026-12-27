@@ -1503,7 +1503,19 @@ public partial class ClientWorld : Node3D
     private int _viewedFirstPersonNetId;
 
     /// <inheritdoc cref="_viewedFirstPersonNetId"/>
-    public void SetViewedFirstPerson(int netId) => _viewedFirstPersonNetId = netId;
+    /// <param name="netId">The player, or 0 for none.</param>
+    /// <param name="exterior"><c>r_drawexteriormodel</c>: 0 hides the body, 1 leaves only its shadow, 2 draws all of it.</param>
+    public void SetViewedFirstPerson(int netId, int exterior = 0)
+    {
+        _viewedFirstPersonNetId = netId;
+        _viewedExterior = exterior;
+    }
+
+    private int _viewedExterior;
+    private readonly ShadowOnlyBody _shadowOnly = new();
+
+    /// <summary>Whether this player is drawn as a shadow only, because the camera is behind their eyes.</summary>
+    internal bool IsShadowOnly(int netId) => netId != 0 && netId == _viewedFirstPersonNetId && _viewedExterior == 1;
 
     // =================================================================================================
     //  Per-frame drive
@@ -1702,7 +1714,7 @@ public partial class ClientWorld : Node3D
                 if (e is not null && !e.IsFreed && GodotObject.IsInstanceValid(pm))
                 {
                     bool isLocal = e.Index == localId;
-                    bool viewedFp = e.Index == _viewedFirstPersonNetId;
+                    bool viewedFp = e.Index == _viewedFirstPersonNetId && _viewedExterior <= 0;
                     bool wantVisible = !viewedFp && !_graceHidden.Contains(e.Index);
                     if (pm.Visible != wantVisible)
                         pm.Visible = wantVisible;
@@ -1781,6 +1793,10 @@ public partial class ClientWorld : Node3D
         }
         using (FrameProfiler.Scope("cw.vehicles")) DriveVehicles(dtAnim);
         _attachedDamage.Advance(this, dtAnim, serverNow, localId, _viewedFirstPersonNetId);
+        using (FrameProfiler.Scope("cw.selfshadow"))
+            _shadowOnly.Drive(IsShadowOnly(_viewedFirstPersonNetId)
+                && _entityNodes.TryGetValue(_viewedFirstPersonNetId, out EntityNode? viewed)
+                && GodotObject.IsInstanceValid(viewed) ? viewed : null);
         WorldTint.PollCvars();
         NativeColour.Frame(dtAnim, this);   // dp_time, the clock of the DarkPlaces-rule surface shaders
         ModelLighting.PollCvars();
@@ -1953,7 +1969,7 @@ public partial class ClientWorld : Node3D
                 && (MapWarpzones ?? WarpzoneTrace.AmbientManager) is { } zones
                 && WarpzoneView.Straddling(zones, e.Origin + new NVec3(0, 0, 12), PlayerReach(e)) != null)
                 pvsVis = true;
-            node.SetPvsVisible(pvsVis && !firstPerson);
+            node.SetPvsVisible(pvsVis && !(firstPerson && _viewedExterior <= 0));
 
             // R1/R2: only an effectively-visible node pays the transform sync; a hidden one re-syncs on regain.
             if (node.EffectiveVisible || firstPerson && _attachedDamage.HasTarget(e.Index))

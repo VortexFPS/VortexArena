@@ -47,10 +47,31 @@ public static class ClientSettings
             "Toggle relocation near teammates when the server uses per-client spawn preferences.");
         RegisterParticleDefaults(MenuState.Cvars);
         RegisterGamepadDefaults(MenuState.Cvars);
+        RegisterChaseCameraDefaults(MenuState.Cvars);
         KeybindPresets.RegisterDefaults(MenuState.Cvars);
         WeaponWheelCvars.RegisterDefaults(MenuState.Cvars);
         Client.AdaptiveQuality.RegisterDefaults(MenuState.Cvars);
         ApplyTextureCompression();
+    }
+
+    /// <summary>The third-person camera (read by <see cref="Client.ChaseCamera"/> and the crosshair) and one's own shadow.</summary>
+    private static void RegisterChaseCameraDefaults(CvarService c)
+    {
+        const CvarFlags save = CvarFlags.Save;
+        c.Register("chase_active", "0", save, "third-person view: 0 looks through your character's eyes, 1 shows your character from behind");
+        c.Register("chase_back", "48", save, "how far behind you the third-person camera is, in game units (20 to 160 is useful)");
+        c.Register("chase_up", "24", save, "how far above your eyes the third-person camera is, in game units (-10 to 80 is useful)");
+        c.Register("chase_right", "18", save, "how far to the side of you the third-person camera is, in game units; 0 is straight behind, as in Xonotic");
+        c.Register("chase_shoulder", "1", save, "the shoulder the third-person camera looks over: 1 is the right one, -1 the left one (see chase_shoulder_swap)");
+        c.Register("chase_transition_speed", "10", save, "how fast the camera glides between first and third person; higher is faster, 0 switches at once as in Xonotic");
+        c.Register("chase_smooth", "1", save, "the third-person camera eases back out after a wall has pushed it in, and follows steps and jumps gently; turning is never delayed");
+        c.Register("chase_dynamic_fov", "1", save, "the third-person camera falls back and widens a little at high speed");
+        c.Register("chase_zoom_pullin", "1", save, "zooming moves the third-person camera closer over the shoulder");
+        c.Register("chase_zoom_firstperson", "0", save, "zooming switches from third to first person for as long as it lasts");
+        c.Register("chase_aim_converge", "1", save, "in third person, shots go to the point under the crosshair in the middle of the screen; 0 moves the crosshair to where the shot goes instead, as in Xonotic");
+        c.Register("chase_muzzle_indicator", "1", save, "in third person, mark the place where a wall you can see past would stop your shot (needs chase_aim_converge)");
+        c.Register("chase_smart_fade", "1", save, "in third person, fade your character to crosshair_chase_playeralpha when a wall pushes the camera against it");
+        c.Register("r_drawexteriormodel", "0", save, "your own body in first person: 0 is not there, 1 throws a shadow, 2 is drawn in full (it will cover part of the view)");
     }
 
     /// <summary>The gamepad (read by <see cref="GamepadSettings"/>) and which key hints to show.</summary>

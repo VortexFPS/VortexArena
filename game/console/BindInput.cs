@@ -62,6 +62,8 @@ public static class BindInput
         // view
         ["zoom"] = "+zoom",
         ["togglezoom"] = "togglezoom",
+        ["thirdperson"] = "toggle chase_active",
+        ["shoulder_swap"] = "chase_shoulder_swap",
         ["scoreboard"] = "+showscores",
         ["screenshot"] = "screenshot",
         ["botpolicies"] = "menu_showbotpolicies",
@@ -147,6 +149,9 @@ public static class BindInput
         foreach (string key in KeysForCommand(cmd))
             BindTable.Unbind(key);
     }
+
+    /// <summary>The console command an action runs, or "" for an unknown id.</summary>
+    public static string CommandForAction(string actionId) => ActionToCommand.GetValueOrDefault(actionId, "");
 
     /// <summary>The current key bound to an action's command, or "" if none — drives the menu row's face
     /// (keybinder.qc <c>findkeysforcommand</c>). Returns the first match (this binder keeps one key per action).</summary>

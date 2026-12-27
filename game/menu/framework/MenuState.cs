@@ -264,6 +264,14 @@ public static class MenuState
             "open the Bot Policies dialog");
         _interp.RegisterCommand("menu_showplayerforge", _ => MenuCommand.Run("menu_showplayerforge"),
             "open the Player Forge character dialog");
+        // The third-person camera. Here for the same reason: binds, the quick menu and the console all share this interpreter.
+        _interp.RegisterCommand("thirdperson", _ => _cvars?.Set("chase_active", "1"),
+            "see your own character from behind (same as chase_active 1)");
+        _interp.RegisterCommand("firstperson", _ => _cvars?.Set("chase_active", "0"),
+            "look through your character's eyes (same as chase_active 0)");
+        _interp.RegisterCommand("chase_shoulder_swap",
+            _ => _cvars?.Set("chase_shoulder", _cvars.GetFloat("chase_shoulder") < 0f ? "1" : "-1"),
+            "move the third-person camera to the other shoulder");
         _interp.RegisterCommand("keybind_preset", argv =>
         {
             if (argv.Count < 2)
@@ -400,6 +408,7 @@ public static class MenuState
         if (!freshCvars)
             LoadUserConfig();
         SeedGamepadBinds();
+        SeedThirdPersonBinds();
 
         // --- i18n: load the active language's gettext catalog so the menu builds translated (menu.qc m_init +
         //     the engine's PRVM_PO_Load at progs load). prvm_language defaults to "en" (xonotic-client.cfg:91);
@@ -653,6 +662,19 @@ public static class MenuState
                 VortexArena.Engine.Console.BindTable.BindIfFree(key, argv[2]);
         });
         scratch.ExecuteFile("vortex-binds.cfg");
+        _cvars.Set(done, "1");
+        _cvars.MarkArchived(done);
+    }
+
+    /// <summary>The same, for the third-person camera's two keys: a player who uses C or H for something keeps it, and
+    /// one who already has a key for either command gets no second one.</summary>
+    private static void SeedThirdPersonBinds()
+    {
+        const string done = "_cl_thirdperson_binds";
+        if (_cvars is null || _cvars.GetFloat(done) != 0f) return;
+        foreach (string id in new[] { "thirdperson", "shoulder_swap" })
+            if (BindInput.KeyForAction(id).Length == 0)
+                VortexArena.Engine.Console.BindTable.BindIfFree(KeyBindings.Defaults[id], BindInput.CommandForAction(id));
         _cvars.Set(done, "1");
         _cvars.MarkArchived(done);
     }

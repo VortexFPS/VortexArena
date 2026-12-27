@@ -19,7 +19,7 @@ public static class LegacyPlayerCvars
     private static readonly HashSet<string> Single = new(StringComparer.Ordinal)
     {
         "sensitivity", "m_pitch", "m_yaw", "m_filter", "fov", "v_idlescale", "_cl_color", "_cl_playermodel", "_cl_playerskin",
-        "r_drawviewmodel", "r_bloom", "r_coronas", "r_coronas_occlusionquery", "r_motionblur", "r_damageblur",
+        "r_drawviewmodel", "r_drawexteriormodel", "r_bloom", "r_coronas", "r_coronas_occlusionquery", "r_motionblur", "r_damageblur",
         "r_drawparticles", "r_drawparticles_drawdistance", "r_drawdecals", "r_drawdecals_drawdistance", "r_textshadow",
         "r_sky", "r_water", "r_water_resolutionmultiplier",
     };

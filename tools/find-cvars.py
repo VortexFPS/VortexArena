@@ -64,7 +64,7 @@ from dataclasses import dataclass, field
 CVAR_PREFIXES = [
     "crosshair_", "hud_panel_", "hud_", "cl_", "sv_", "g_", "r_", "snd_",
     "vid_", "menu_", "con_", "net_", "bot_", "sys_", "music_", "prvm_",
-    "gl_", "scr_", "in_", "joy_", "m_",
+    "gl_", "scr_", "in_", "joy_", "m_", "chase_",
 ]
 
 # Leading-underscore (private/internal) cvar prefixes we trust. A bare leading
@@ -104,6 +104,7 @@ BARE_ALLOWLIST = {
 # cvar) — see add(); this set is only for the no-trailing-underscore lookalikes.
 NAME_DENYLIST = {
     "cl_cmd", "sv_cmd", "menu_cmd", "g_cmd", "common_cmd",
+    "chase_shoulder_swap",
     "g_balance",  # category label (cvar reset/grouping), not a cvar
 }
 

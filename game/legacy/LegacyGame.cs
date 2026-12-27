@@ -827,7 +827,7 @@ public partial class LegacyGame : Node
             session.Set("name", name);
         }
         // These always cross, changed or not.
-        foreach (string cvar in new[] { "_cl_color", "sensitivity", "m_pitch", "m_yaw", "fov" })
+        foreach (string cvar in new[] { "_cl_color", "sensitivity", "m_pitch", "m_yaw", "fov", "r_drawexteriormodel" })
             LegacyPlayerCvars.Copy(player, session, cvar);
         int copied = 0;
         foreach (string cvar in player.Names)

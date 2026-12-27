@@ -199,20 +199,43 @@ public sealed partial class SettingsPage
     private List<S> Game()
     {
         bool Eyes() => S.Num("chase_active") == 0f;
+        S zooming = new()
+        {
+            Type = S.Kind.Choice, Label = "When zooming", Help = "What the camera behind you does while you hold the zoom key.",
+            Options = new() { ("Moves closer", "closer"), ("Goes to first person", "eyes"), ("Stays", "stay") },
+            Get = () => S.Num("chase_zoom_firstperson") != 0f ? "eyes" : S.Num("chase_zoom_pullin") != 0f ? "closer" : "stay",
+            Set = v =>
+            {
+                MenuState.Cvars.Set("chase_zoom_firstperson", v == "eyes" ? "1" : "0");
+                MenuState.Cvars.Set("chase_zoom_pullin", v == "stay" ? "0" : "1");
+            },
+        };
         BotBrainPage.EnsureCatalogLoaded();
         return new List<S>
         {
             S.Group("View"),
             S.Slide("Field of view", "fov", 60f, 130f, 5f, "How much you see to the sides. Wider shows more and makes everything smaller. Most players use 90 to 120.", v => $"{v:0}°"),
-            S.Toggle("From behind", "chase_active", "See your own character instead of looking through their eyes."),
-            S.Slide("Camera distance", "chase_back", 10f, 100f, 5f, "How far behind the camera is.", Units).If("chase_active"),
-            S.Slide("Camera height", "chase_up", 10f, 50f, 5f, "How far above you the camera is.", Units).If("chase_active"),
-            S.Toggle("From behind when dead", "cl_eventchase_death", "The camera steps back when you die.", "2", "0"),
+            S.Toggle("Shadow of your own body", "r_drawexteriormodel", "In first person you still throw a shadow. Needs shadows to be on."),
             S.Toggle("Dip on landing", "cl_bobfall", "The view drops a little when you land.", "0.05", "0").If(Eyes),
             S.Toggle("Smooth crouching and steps", "cl_smoothviewheight", "The view glides up and down instead of jumping.", "0.05", "0").If(Eyes),
             S.Toggle("Sway while running", "cl_bob", "The view swings with each step.", "0.01", "0").Also("cl_bob2").If(Eyes),
             S.Toggle("Sway standing still", "v_idlescale", "The view drifts slightly when you do nothing.").If(Eyes),
             S.Toggle("Fly through walls when watching", "cl_clippedspectating", "As a spectator nothing stops you.", "0", "1"),
+
+            S.Group("Third-person camera"),
+            S.Toggle("Third person", "chase_active", "See your own character from behind instead of looking through their eyes. There is a key for this too."),
+            S.Slide("Camera distance", "chase_back", 20f, 160f, 4f, "How far behind you the camera is.", Units).If("chase_active"),
+            S.Slide("Camera height", "chase_up", -10f, 80f, 2f, "How far above your eyes the camera is.", Units).If("chase_active"),
+            S.Slide("Shoulder offset", "chase_right", 0f, 48f, 2f, "How far to the side the camera is. At 0 it is straight behind you.", Units).If("chase_active"),
+            S.Choice("Shoulder", "chase_shoulder", "The side the camera looks past. There is a key to swap it during a match.", ("Left", "-1"), ("Right", "1")).If(() => !Eyes() && S.Num("chase_right") != 0f),
+            S.Toggle("Shots go to the crosshair", "chase_aim_converge", "The crosshair stays in the middle and your shots meet it. Off moves the crosshair to where the shot goes.").If("chase_active"),
+            S.Toggle("Mark blocked shots", "chase_muzzle_indicator", "Shows where a corner next to you would stop a shot that the camera can see past.").If(() => !Eyes() && S.Num("chase_aim_converge") != 0f),
+            S.Toggle("Smooth camera", "chase_smooth", "Eases out again after a wall pushed the camera in. Turning is never slowed.").If("chase_active"),
+            S.Toggle("Moves with speed", "chase_dynamic_fov", "The camera falls back and widens a little when you go fast.").If("chase_active"),
+            S.Toggle("See through yourself", "chase_smart_fade", "Fades your character when a wall pushes the camera against it.").If("chase_active"),
+            zooming.If("chase_active"),
+            S.Choice("Switching", "chase_transition_speed", "How the view changes between first and third person.", ("Instant", "0"), ("Slow", "5"), ("Normal", "10"), ("Fast", "18")),
+            S.Toggle("From behind when dead", "cl_eventchase_death", "The camera steps back when you die.", "2", "0"),
 
             S.Group("Zoom"),
             S.Slide("Strength", "cl_zoomfactor", 2f, 30f, 1f, "How much closer the zoom key brings things.", Times),

@@ -112,6 +112,7 @@ public static class IqmReader
         IqmMesh[] meshes = ReadMeshes(data, in h, text);
         int[] triangles = ReadTriangles(data, in h);
         VertexArrays va = ReadVertexArrays(data, in h);
+        IqmSkinRepair.Apply(joints, meshes, va.Positions, va.BlendIndexes, va.BlendWeights);
         IqmAnim[] anims = ReadAnims(data, in h, text);
         IqmPose[] poses = ReadPoses(data, in h);
         IqmFrame[] decoded = frames ? DecodeFrames(data, in h, poses) : [];

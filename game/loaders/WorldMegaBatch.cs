@@ -51,7 +51,8 @@ public static class WorldMegaBatch
         int GlossLayer,
         int GlowLayer,
         Vector2 UvScale,
-        Vector2 TileScale);
+        Vector2 TileScale,
+        float AlphaCutoff);
 
     public sealed class StageBucket
     {
@@ -60,6 +61,8 @@ public static class WorldMegaBatch
         public bool NormRg;
         public Texture2DArray? GlossArr;
         public Texture2DArray? GlowArr;
+        /// <summary>Every material in the bucket is alpha-tested, at its slot's own <see cref="StageSlot.AlphaCutoff"/>.</summary>
+        public bool Masked;
     }
 
     public sealed class StagePlan
@@ -557,6 +560,9 @@ public static class WorldMegaBatch
                 AssetSystem.LightmapDiffuse diffuse = assets.ResolveLightmapDiffuse(shaderName);
                 if (diffuse.Translucent || diffuse.Texture is null)
                     continue;
+                // The batches cull back faces; a two-sided grate is drawn on its own.
+                if (diffuse.AlphaCutoff > 0f && def?.Cull == CullMode.None)
+                    continue;
 
                 if (!TryReadImage(assets, diffuse.Texture, out Image? albedoImg, out TexSpec albedoSpec, out bool albedoOwned))
                     continue;
@@ -602,7 +608,8 @@ public static class WorldMegaBatch
                 candidates.Add(new Candidate
                 {
                     TextureIndex = texIdx,
-                    Masked = false, // MenuStage relights all non-translucent surfaces as opaque PBR StageShaders.Surface
+                    Masked = diffuse.AlphaCutoff > 0f,
+                    AlphaCutoff = diffuse.AlphaCutoff,
                     AllowTiling = !HasClampedStage(def),
                     UvScale = uvScale,
                     AlbedoTex = diffuse.Texture,
@@ -638,7 +645,7 @@ public static class WorldMegaBatch
                 for (int b = 0; b < buckets.Count; b++)
                 {
                     Bucket bk = buckets[b];
-                    if (bk.AlbedoSpec != cand.AlbedoSpec)
+                    if (bk.Masked != cand.Masked || bk.AlbedoSpec != cand.AlbedoSpec)
                         continue;
                     if (cand.NormalSpec is { } ns2 && bk.NormalSpec is { } bns && (ns2 != bns || cand.NormRg != bk.NormRg))
                         continue;
@@ -653,6 +660,7 @@ public static class WorldMegaBatch
                 {
                     matched = new Bucket
                     {
+                        Masked = cand.Masked,
                         AlbedoSpec = cand.AlbedoSpec,
                         NormalSpec = cand.NormalSpec,
                         NormRg = cand.NormRg,
@@ -760,11 +768,12 @@ public static class WorldMegaBatch
                     NormRg = bk.NormRg,
                     GlossArr = glossArr,
                     GlowArr = glowArr,
+                    Masked = bk.Masked,
                 });
 
                 foreach (var (c, aIdx, nIdx, gIdx, gwIdx) in memberSlots)
                 {
-                    plan.Slots[c.TextureIndex] = new StageSlot(bucketId, aIdx, nIdx, gIdx, gwIdx, c.UvScale, c.TileScale);
+                    plan.Slots[c.TextureIndex] = new StageSlot(bucketId, aIdx, nIdx, gIdx, gwIdx, c.UvScale, c.TileScale, c.AlphaCutoff);
                     plan.AbsorbedTextureIds.Add(c.AlbedoTex.GetInstanceId());
                     if (c.NormalTex is not null) plan.AbsorbedTextureIds.Add(c.NormalTex.GetInstanceId());
                     if (c.GlossTex is not null) plan.AbsorbedTextureIds.Add(c.GlossTex.GetInstanceId());

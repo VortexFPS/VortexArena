@@ -27,6 +27,12 @@ public sealed class SpectateViewStateSmoother
     private bool _hasLastOrigin;
     private bool _lastTeleportedFlag;
 
+    // The ground as the smoothed velocity tells it: see FirstPersonMotion.
+    private const float Takeoff = 90f;       // JumpLandView's own threshold for a jump
+    private const float MaxGroundHold = 0.25f;
+    private bool _viewGround;
+    private float _airTime, _lastRise;
+
     /// <summary>True when actively tracking a spectated player.</summary>
     public bool Active { get; private set; }
 
@@ -42,6 +48,35 @@ public sealed class SpectateViewStateSmoother
     /// <summary>Whether the spectated player is currently standing on the ground.</summary>
     public bool OnGround { get; private set; }
 
+    /// <summary>
+    /// The velocity and ground state that drive the camera's own motion (<c>FirstPersonView.ViewState</c>: the jump
+    /// and landing motion, view bob, roll and velocity zoom). Both are at rest unless the camera is in the eyes of a
+    /// living player: a corpse, an orbiting camera or a free observer has none of that motion.
+    /// <para>The ground flag comes from the newest snapshot while the velocity is interpolated and smoothed behind
+    /// it. Used as it is, the player would leave the ground at no speed and no jump would ever be seen. So the ground
+    /// here is held after the flag clears, until the smoothed rise has reached its peak or it is clear that the
+    /// player only walked off a ledge.</para>
+    /// </summary>
+    public (Vector3 VelocityQuake, bool OnGround) FirstPersonMotion(bool alive, bool firstPerson)
+        => Active && alive && firstPerson ? (VelocityQuake, _viewGround) : (Vector3.Zero, false);
+
+    private void UpdateViewGround(float dt)
+    {
+        float rise = VelocityQuake.Z;
+        if (OnGround)
+        {
+            _viewGround = true;
+            _airTime = 0f;
+        }
+        else if (_viewGround)
+        {
+            _airTime += MathF.Max(dt, 0f);
+            if ((rise > Takeoff && rise <= _lastRise) || _airTime > MaxGroundHold)
+                _viewGround = false;
+        }
+        _lastRise = rise;
+    }
+
     /// <summary>Clears all tracked spectating state (e.g. when returning to playing or free-observing).</summary>
     public void Reset()
     {
@@ -54,6 +89,8 @@ public sealed class SpectateViewStateSmoother
         _lastAngles = Vector3.Zero;
         _hasLastOrigin = false;
         _lastTeleportedFlag = false;
+        _viewGround = false;
+        _airTime = _lastRise = 0f;
     }
 
     /// <summary>
@@ -94,7 +131,8 @@ public sealed class SpectateViewStateSmoother
             TargetNetId = targetNetId;
             VelocityQuake = Vector3.Zero;
             ViewAnglesQuake = IsFinite(viewAnglesQuake) ? viewAnglesQuake : Vector3.Zero;
-            OnGround = onGround;
+            OnGround = _viewGround = onGround;
+            _airTime = _lastRise = 0f;
             _lastOrigin = IsFinite(interpolatedOrigin) ? interpolatedOrigin : Vector3.Zero;
             _lastAngles = ViewAnglesQuake;
             _hasLastOrigin = IsFinite(interpolatedOrigin);
@@ -124,6 +162,7 @@ public sealed class SpectateViewStateSmoother
 
         ViewAnglesQuake = IsFinite(viewAnglesQuake) ? viewAnglesQuake : ViewAnglesQuake;
         OnGround = onGround;
+        UpdateViewGround(dt);
         if (IsFinite(interpolatedOrigin))
         {
             _lastOrigin = interpolatedOrigin;

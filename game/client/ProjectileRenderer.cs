@@ -69,9 +69,6 @@ public partial class ProjectileRenderer : Node3D
     /// <summary>Reused per-frame iteration buffer so <see cref="Process"/> never allocates a snapshot list.</summary>
     private readonly List<Visual> _iterBuffer = new();
 
-    /// <summary>Soft round glow sprite texture — identical for every energy bolt, so built once and shared.</summary>
-    private static ImageTexture? _glowTexture;
-
     /// <summary>Dependency: the effect system, used when a projectile is removed/explodes (optional).</summary>
     public EffectSystem? Effects { get; set; }
 
@@ -683,7 +680,7 @@ public partial class ProjectileRenderer : Node3D
     // type draws an IDENTICAL solid body (radius/color derive from the catalog Desc, nothing per-instance), so
     // the heavy Resources are built once and SHARED across instances (Godot lets many MeshInstance3D reference
     // the same Mesh/material) — only the lightweight MeshInstance3D node is per-projectile. Mirrors the
-    // _trailResCache / _glowTexture pattern; removes the CapsuleMesh/SphereMesh + StandardMaterial3D allocs per
+    // _trailResCache / GlowSprite pattern; removes the CapsuleMesh/SphereMesh + StandardMaterial3D allocs per
     // spawn (and the first-of-a-color pipeline compile churn) in a firefight.
     private static readonly Dictionary<(BodyFamily, int), (Mesh Mesh, StandardMaterial3D Mat)> _bodyResCache = new();
     private static readonly object _bodyResGate = new();
@@ -693,7 +690,7 @@ public partial class ProjectileRenderer : Node3D
     /// texture, and Generic fallback trail resources so <see cref="BuildWarmupInstances"/> hits cache on main.</summary>
     internal static void PrimeSharedResources()
     {
-        _glowTexture ??= MakeGlowTexture();
+        GlowSprite.Warm();
         var grenade = BodyMeshRes(BodyFamily.GrenadeMesh, ProjectileCatalog.DescOf(PType.Hookbomb).GlowColor);
         _ = grenade.Mesh.GetRid();
         _ = grenade.Mat.GetRid();
@@ -791,22 +788,7 @@ public partial class ProjectileRenderer : Node3D
                 return holder;
             }
             default: // GlowSprite / FireSprite — a bright additive billboard (no real model needed).
-            {
-                var sprite = new Sprite3D
-                {
-                    Name = "Glow",
-                    Texture = _glowTexture ??= MakeGlowTexture(),
-                    Modulate = color,
-                    Billboard = BaseMaterial3D.BillboardModeEnum.Enabled,
-                    Shaded = false,
-                    DoubleSided = true,
-                    PixelSize = desc.Body == BodyFamily.FireSprite ? 0.4f : 0.25f,
-                    NoDepthTest = false,
-                    AlphaCut = SpriteBase3D.AlphaCutMode.Disabled,
-                    TextureFilter = BaseMaterial3D.TextureFilterEnum.Linear,
-                };
-                return sprite;
-            }
+                return GlowSprite.Create(color, desc.Body == BodyFamily.FireSprite ? 0.4f : 0.25f);
         }
     }
 
@@ -1071,29 +1053,6 @@ public partial class ProjectileRenderer : Node3D
             return null;
         try { return ResourceLoader.Load<AudioStream>(resPath); }
         catch { return null; }
-    }
-
-    /// <summary>Build a soft round glow texture for energy-bolt sprites (radial alpha falloff).</summary>
-    private static ImageTexture MakeGlowTexture()
-    {
-        const int size = 32;
-        var bytes = new byte[size * size * 4];
-        float c = (size - 1) * 0.5f;
-        int o = 0;
-        for (int y = 0; y < size; y++)
-        for (int x = 0; x < size; x++)
-        {
-            float dx = (x - c) / c, dy = (y - c) / c;
-            float d = MathF.Sqrt(dx * dx + dy * dy);
-            float a = Math.Clamp(1f - d, 0f, 1f);
-            a *= a; // sharpen the core
-            bytes[o++] = 255;
-            bytes[o++] = 255;
-            bytes[o++] = 255;
-            bytes[o++] = (byte)Math.Clamp((int)MathF.Round(a * 255f), 0, 255);
-        }
-        var img = Image.CreateFromData(size, size, false, Image.Format.Rgba8, bytes);
-        return ImageTexture.CreateFromImage(img);
     }
 
     /// <summary>

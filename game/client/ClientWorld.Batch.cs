@@ -561,9 +561,10 @@ public partial class ClientWorld
         }
         else if (tint.PaintsUniforms)
         {
-            var factor = new Color(MathF.Max(tint.Colormod.X, 0f), MathF.Max(tint.Colormod.Y, 0f), MathF.Max(tint.Colormod.Z, 0f));
-            node.SetInstanceShaderParameter(PlayerSkinShader.ColormodUniform, factor);
-            node.SetInstanceShaderParameter(PlayerSkinShader.GlowmodUniform, factor);
+            var (body, glow) = ItemTintRules.Uniforms(
+                new System.Numerics.Vector3(tint.Colormod.X, tint.Colormod.Y, tint.Colormod.Z), tint.GlowOnly);
+            node.SetInstanceShaderParameter(PlayerSkinShader.ColormodUniform, new Color(body.X, body.Y, body.Z));
+            node.SetInstanceShaderParameter(PlayerSkinShader.GlowmodUniform, new Color(glow.X, glow.Y, glow.Z));
         }
         AddChild(node);
 

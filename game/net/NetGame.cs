@@ -18598,11 +18598,18 @@ public sealed partial class NetGame : Node3D
                 _viewModel?.NotifyTeleported();
                 _view.NotifyTeleported();
             }
+            // The followed player's own motion moves the view as it does theirs (jump, landing, bob); at rest for a
+            // corpse and in third person.
+            bool specAlive = _client.TryGetViewedState(_client.SpectatingNetId, out var specState)
+                && (specState.Flags & NetEntityFlags.Dead) == 0 && !_client.MatchIntermission;
+            var (viewVel, viewGround) = _spectateViewSmoother.FirstPersonMotion(specAlive,
+                firstPerson: _view.CameraMode == Client.FirstPersonView.ChaseMode.None);
             var sst = new Client.FirstPersonView.ViewState
             {
                 OriginQuake = specOrg,
                 MapCamera = MapCamera(specOrg),
-                VelocityQuake = NVec3.Zero,
+                VelocityQuake = viewVel,
+                OnGround = viewGround,
                 // See what the spectated player sees — through a smoother: a bot only re-aims every AI think
                 // and a human's angles arrive at the tick rate, so the raw follow angles pan in visible steps.
                 ViewAnglesQuake = viewAngles,

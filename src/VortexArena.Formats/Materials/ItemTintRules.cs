@@ -27,6 +27,14 @@ public static class ItemTintRules
     /// <summary>The factor DarkPlaces ends up drawing with: a negative colour comes out black.</summary>
     public static Vector3 Factor(Vector3 colormod) => Vector3.Max(colormod, Vector3.Zero);
 
+    /// <summary>
+    /// The colours a model shader gets for a tint. The fx tints are both the colormod and the glowmod. A buff
+    /// relic's colour is its glowmod alone (sv_buffs.qc), so it colours the glow picture and
+    /// leaves the relic's body its own colours.
+    /// </summary>
+    public static (Vector3 Colormod, Vector3 Glowmod) Uniforms(Vector3 colour, bool glowOnly) =>
+        (glowOnly ? Vector3.One : Factor(colour), Factor(colour));
+
     public static bool IsSilhouette(Vector3 colormod)
     {
         Vector3 c = Factor(colormod);

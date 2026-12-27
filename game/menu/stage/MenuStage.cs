@@ -379,11 +379,15 @@ public sealed partial class MenuStage : Node3D
                 if (plan is not null && kv.Key.LightmapIndex == atlasKey
                     && plan.Slots.TryGetValue(kv.Key.TextureIndex, out WorldMegaBatch.StageSlot slot))
                 {
-                    // Mega-batched surfaces are guaranteed opaque; merge their shadow geometry into one bare shadow mesh.
-                    int shBase = shadowPos.Count;
-                    shadowPos.AddRange(sb.Positions);
-                    for (int i = 0; i < sb.Indices.Count; i++)
-                        shadowIdx.Add(shBase + sb.Indices[i]);
+                    // Opaque surfaces merge their shadow geometry into one bare shadow mesh. A cutout surface casts
+                    // its own shadow, with the holes in it.
+                    if (slot.AlphaCutoff <= 0f)
+                    {
+                        int shBase = shadowPos.Count;
+                        shadowPos.AddRange(sb.Positions);
+                        for (int i = 0; i < sb.Indices.Count; i++)
+                            shadowIdx.Add(shBase + sb.Indices[i]);
+                    }
 
                     int b = slot.BucketId;
                     int vBase = megaPos[b].Count;
@@ -403,7 +407,7 @@ public sealed partial class MenuStage : Node3D
                     for (int i = 0; i < vCount; i++)
                     {
                         c0.Add(la); c0.Add(ln); c0.Add(lg); c0.Add(lgw);
-                        c1.Add(tx); c1.Add(ty); c1.Add(0f); c1.Add(0f);
+                        c1.Add(tx); c1.Add(ty); c1.Add(slot.AlphaCutoff); c1.Add(0f);
                     }
                     List<int> idxDst = megaIdx[b];
                     for (int i = 0; i < sb.Indices.Count; i++)
@@ -932,6 +936,10 @@ public sealed partial class MenuStage : Node3D
 
     private static Shader MegaWorldShader => s_megaWorldShader ??= new Shader { Code = StageShaders.WorldMegaSurface };
 
+    private static Shader? s_megaWorldCutoutShader;
+
+    private static Shader MegaWorldCutoutShader => s_megaWorldCutoutShader ??= new Shader { Code = StageShaders.WorldMegaCutout() };
+
     private const uint MegaCustomFlags =
         ((uint)Mesh.ArrayCustomFormat.RgbaFloat << (int)Mesh.ArrayFormat.FormatCustom0Shift)
         | (uint)Mesh.ArrayFormat.FormatCustom0
@@ -985,7 +993,7 @@ public sealed partial class MenuStage : Node3D
                     bool hasNorm = bk.NormalArr is not null;
                     bool hasGloss = bk.GlossArr is not null;
                     bool hasGlow = bk.GlowArr is not null;
-                    var mat = new ShaderMaterial { Shader = MegaWorldShader };
+                    var mat = new ShaderMaterial { Shader = bk.Masked ? MegaWorldCutoutShader : MegaWorldShader };
                     mat.SetShaderParameter("albedo_arr", bk.AlbedoArr);
                     mat.SetShaderParameter("has_normal", hasNorm);
                     mat.SetShaderParameter("norm_rg", bk.NormRg);
@@ -1005,7 +1013,9 @@ public sealed partial class MenuStage : Node3D
                     {
                         Name = $"StageMega_{bucket.BucketId}",
                         Mesh = mesh,
-                        CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,
+                        CastShadow = bk.Masked
+                            ? GeometryInstance3D.ShadowCastingSetting.On
+                            : GeometryInstance3D.ShadowCastingSetting.Off,
                     });
                     megaDraws++;
                 };
@@ -1053,13 +1063,13 @@ public sealed partial class MenuStage : Node3D
                         Material src = MapLoader.ResolveStageFallbackMaterial(set.Bsp, _assets.Assets, fb.Key, mapPath, sw.Deluxe, sw.Atlas);
                         Material? relit = Relight(src, _def.Wetness, bake, forCharacter: false);
                         Material mat = relit ?? src;
-                        if (relit is not null)
+                        // ResolveStageFallbackMaterial can return cached materials shared across fallback
+                        // surfaces; track replaced originals in _owned so StageResources.FreeLater disposes
+                        // them safely after the stage finishes instead of disposing a shared material mid-build.
+                        if (relit is not null && !ReferenceEquals(relit, src))
+                            Own(src);
+                        if (relit is not null && !IsCutout(relit))
                         {
-                            // ResolveStageFallbackMaterial can return cached materials shared across fallback
-                            // surfaces; track replaced originals in _owned so StageResources.FreeLater disposes
-                            // them safely after the stage finishes instead of disposing a shared material mid-build.
-                            if (!ReferenceEquals(relit, src))
-                                Own(src);
                             if (opaqueSurfIdx >= RenderingServer.MaxMeshSurfaces)
                                 FlushOpaqueFallback();
                             opaqueFbMesh ??= Own(new ArrayMesh());
@@ -1336,6 +1346,13 @@ public sealed partial class MenuStage : Node3D
         if (albedo is null)
             return null;
         ShaderMaterial d = make();
+        // A grate or a leaf keeps its holes.
+        float cutoff = sm.GetShaderParameter(LightmapShader.AlphaCutoffUniform).AsSingle();
+        if (cutoff > 0f)
+        {
+            d.Shader = CutoutShader(twoSided: sm.Shader.Code.Contains("cull_disabled", StringComparison.Ordinal));
+            d.SetShaderParameter(LightmapShader.AlphaCutoffUniform, cutoff);
+        }
         d.SetShaderParameter("albedo_tex", albedo);
         if (Tex(sm, "normal_tex") is { } n)
         {
@@ -1369,7 +1386,16 @@ public sealed partial class MenuStage : Node3D
     private static Texture2D? Tex(ShaderMaterial m, string name) => m.GetShaderParameter(name).AsGodotObject() as Texture2D;
     private static Vector3 C3(float[] a) => new(a[0], a[1], a[2]);
 
-    private static Shader? _surfaceShader;
+    private static Shader? _surfaceShader, _cutoutShader, _cutoutTwoSidedShader;
+
+    private static Shader CutoutShader(bool twoSided) => twoSided
+        ? _cutoutTwoSidedShader ??= new Shader { Code = StageShaders.SurfaceCutout(twoSided: true) }
+        : _cutoutShader ??= new Shader { Code = StageShaders.SurfaceCutout(twoSided: false) };
+
+    /// <summary>The material has holes, so it casts its own shadow instead of joining the bare shadow mesh.</summary>
+    private static bool IsCutout(Material m) =>
+        m is ShaderMaterial { Shader: { } shader } && (shader == _cutoutShader || shader == _cutoutTwoSidedShader);
+
     private ShaderMaterial NewSurface(float wetness, Vector3 bake)
     {
         ShaderMaterial m = Own(PlainSurface());

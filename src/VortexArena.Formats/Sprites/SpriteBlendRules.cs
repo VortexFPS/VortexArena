@@ -1,3 +1,5 @@
+using System.Numerics;
+
 namespace VortexArena.Formats.Sprites;
 
 /// <summary>How a sprite's picture is combined with what is behind it.</summary>
@@ -26,6 +28,16 @@ public static class SpriteBlendRules
         spriteAdditive || entityAdditive ? SpriteBlend.Add
         : entityTranslucent || pictureHasAlpha ? SpriteBlend.Blend
         : SpriteBlend.Opaque;
+
+    /// <summary>
+    /// The entity's colour and opacity for a sprite's texels. A <c>colormod</c> of zero means "none given", and a
+    /// negative channel (the taken-item colour is '-1 -1 -1') is black.
+    /// </summary>
+    public static Vector4 EntityTint(Vector3 colormod, float alpha)
+    {
+        Vector3 c = colormod == Vector3.Zero ? Vector3.One : Vector3.Clamp(colormod, Vector3.Zero, new Vector3(8f));
+        return new Vector4(c, Math.Clamp(alpha, 0f, 1f));
+    }
 
     /// <summary>
     /// How a sprite turns when the engine's vertex stage does the turning. The label types draw as plain

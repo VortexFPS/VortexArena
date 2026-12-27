@@ -1441,10 +1441,10 @@ public sealed partial class MenuStage : Node3D
         hand.AddChild(gun);
     }
 
-    /// <summary>Give a figure and its weapon materials that the scene's lamps can light. The caller colors them.</summary>
-    private List<ShaderMaterial> DressFigure(PlayerModel pm) => DressFigure(pm, () => NewSurface(0f, Vector3.Zero));
+    /// <summary>Give a figure (or worn cosmetic root) and its weapon materials that the scene's lamps can light. The caller colors them.</summary>
+    private List<ShaderMaterial> DressFigure(Node3D pm) => DressFigure(pm, () => NewSurface(0f, Vector3.Zero));
 
-    internal static List<ShaderMaterial> DressFigure(PlayerModel pm, Func<ShaderMaterial> make)
+    internal static List<ShaderMaterial> DressFigure(Node3D pm, Func<ShaderMaterial> make)
     {
         var made = new List<ShaderMaterial>();
         foreach (MeshInstance3D mi in Meshes(pm))

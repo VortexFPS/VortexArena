@@ -981,6 +981,7 @@ public sealed partial class Commands
         // `bottomcolor` are engine-handled (host_cmd.c) and call SV_ChangeTeam, which only re-colors in a NON-team
         // game. The port routes it through the command bus so the clientcolors recolor is reachable.
         Register("forge_model", "forge_model <character|pack id|off> — wear a Player Forge character: a built-in one by name, or an installed pack", CmdForgeModel);
+        Register(PlayerCosmetics.Command, "player_cosmetics <hat|none> <cape|none> — wear a hat and a cape over your player model", CmdPlayerCosmetics);
         Register("name", "name <newname> — change your live player name", CmdName);
         Register("color", "color <pants> [shirt] — set your player color (FFA only)", CmdColor);
         Register("playermodel", "playermodel <model> — set your player model", CmdPlayermodel);
@@ -2506,6 +2507,18 @@ public sealed partial class Commands
         player.ForgeModel = model;
         if (!player.IsDead && !player.IsObserver && player.FragsStatus != Player.FragsSpectator)
             SpawnSystem.ApplyPlayerModel(player);
+        return true;
+    }
+
+    private bool CmdPlayerCosmetics(CommandContext ctx)
+    {
+        if (ctx.Caller is not { } player || ctx.ArgCount != 3)
+            ctx.Print("usage: player_cosmetics <hat|none> <cape|none>");
+        else if (!PlayerCosmetics.TryParse(ctx.Arg(1), ctx.Arg(2), out byte hat, out byte cape))
+            ctx.Print("No such hat or cape. Hats: " + string.Join(' ', PlayerCosmetics.Hats.Select(h => h.Slug))
+                + ". Capes: " + string.Join(' ', PlayerCosmetics.Capes.Select(c => c.Slug)) + ".");
+        else
+            (player.CosmeticHat, player.CosmeticCape) = (hat, cape);
         return true;
     }
 

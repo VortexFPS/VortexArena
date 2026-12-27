@@ -135,6 +135,80 @@ public partial class PlayerModel : Node3D
             RenderingServer.InstanceAttachSkeleton(_detailed.GetInstance(), _rsSkelRid);
     }
 
+    // What the player wears over the model. Made when they first wear something.
+    private PlayerWear? _wear;
+    private IqmData? _wearBody;
+
+    /// <summary>There is a cape on this player that has to be moved each frame.</summary>
+    internal bool HasCape => _wear is { Flows: true };
+
+    /// <summary>What the hat and cape hang from, for whoever dresses or lights them.</summary>
+    internal Node3D? WornRoot => _wear;
+
+    /// <summary>A hat can go on this model. A character made with one keeps that one.</summary>
+    internal bool TakesHat => _wearBody is null || WearCache.TakesHat(_wearBody);
+
+    /// <summary>Wear this hat and this cape, by their numbers in the catalog; 0 is none. Cheap to repeat every frame, which
+    /// is also how something still being cut gets put on. True when there are other meshes than before.</summary>
+    internal bool Wear(int hat, int cape)
+    {
+        if (_wear is null)
+        {
+            if ((hat | cape) == 0 || !Active || _wearBody is null)
+                return false;
+            _wear = new PlayerWear(this, _wearBody);
+            _skeleton.AddChild(_wear);
+        }
+        if (!_wear.Choose(hat, cape))
+            return false;
+        _alphaMeshesDirty = true;
+        (GetParent() as EntityNode)?.BumpModelGeneration();
+        return true;
+    }
+
+    internal bool PrepareCape(double now, bool coarse, System.Numerics.Vector3 run = default)
+    {
+        if (_wear is null)
+            return false;
+        if (KeepSkeleton) _wear.Follow(); // its owner posed it further
+        return _wear.Prepare(now, coarse, run);
+    }
+
+    internal void MoveCape() => _wear!.Move();
+    internal void ShowCape() => _wear!.Upload();
+
+    /// <summary>The three steps of a cape at once, where there is only one to move.</summary>
+    internal void DriveCape(double now, System.Numerics.Vector3 run = default)
+    {
+        if (!PrepareCape(now, false, run))
+            return;
+        MoveCape();
+        ShowCape();
+    }
+
+    /// <summary>Take hat and cape off, for good or until the model is worn by somebody else.</summary>
+    internal void TakeOffWear()
+    {
+        if (_wear is not { } wear)
+            return;
+        _wear = null;
+        if (!IsInstanceValid(wear))
+            return;
+        wear.Strip();
+        wear.Free();
+        _alphaMeshesDirty = true;
+        (GetParent() as EntityNode)?.BumpModelGeneration();
+    }
+
+    /// <summary>Where a joint is in the current pose, in the skeleton's space.</summary>
+    internal bool TryGetJoint(int joint, out Transform3D pose)
+    {
+        if (!KeepSkeleton || (uint)joint >= (uint)_skeleton.GetBoneCount())
+            return TryGetBoneGlobalPose(joint, out pose);
+        pose = _skeleton.GetBoneGlobalPose(joint);
+        return true;
+    }
+
     private void FindDetails(Node3D body)
     {
         _details = null;
@@ -153,6 +227,7 @@ public partial class PlayerModel : Node3D
 
     internal void PrepareForPool(Node3D detachTarget)
     {
+        TakeOffWear();
         // Detach any third-person held weapon still hanging off tag_weapon so it neither leaks into
         // the next borrower nor gets hidden/freed under the pool root.
         if (_tagWeapon is not null && GodotObject.IsInstanceValid(_tagWeapon) && _tagWeapon.GetChildCount() > 0)
@@ -358,6 +433,7 @@ public partial class PlayerModel : Node3D
             ? PlayerSkeletonConfig.FromModelInfo(info, _mgr, _skel)
             : new PlayerSkeletonConfig();
         _player = new PlayerSkeleton(_mgr, model, cfg);
+        _wearBody = iqm;
 
         _animation = new PlayerAnimation(iqm, groups, cfg.BoneUpperBody > 0) { Touchdown = step => SteppedDown?.Invoke(this, step) };
         _corpse = new PlayerCorpse(_animation);
@@ -557,6 +633,7 @@ public partial class PlayerModel : Node3D
     {
         if (!_limp) _corpse.Keep(_pendingEntity);
         PushBones();
+        _wear?.Follow();
         _forcePush = false;
         if (!_limp && _pendingDead && _animation.DeadPoseSettled)
             _deadPoseFrozen = true;
@@ -584,6 +661,7 @@ public partial class PlayerModel : Node3D
     {
         if (PreserveOnExitTree)
             return;
+        TakeOffWear();     // its meshes belong to WearCache
         ReleaseSkeleton(); // idempotent (guarded by Active) — normal teardown already called it
         ReleaseDirectSkinning();
         DisposeOwnedVisuals(this);
@@ -770,6 +848,24 @@ public partial class PlayerModel : Node3D
             return true;
         rid = default;
         return false;
+    }
+
+    /// <summary>A skeleton that only the renderer knows, for a mesh somebody poses by hand (see <see cref="PlayerWear"/>).
+    /// Invalid without a renderer.</summary>
+    internal static Rid RentSkeleton(int bones) => DisplayServer.GetName() == "headless" ? default : RentSkeletonRid(bones);
+
+    internal static void ReturnSkeleton(int bones, Rid rid) => ReturnSkeletonRid(bones, rid);
+
+    internal static void AttachSkeleton(MeshInstance3D mesh, Rid rid)
+    {
+        RenderingServer.InstanceAttachSkeleton(mesh.GetInstance(), rid);
+        s_meshDirectSkelRid[mesh.GetInstanceId()] = rid;
+    }
+
+    internal static void DetachSkeleton(MeshInstance3D mesh)
+    {
+        s_meshDirectSkelRid.Remove(mesh.GetInstanceId());
+        RenderingServer.InstanceAttachSkeleton(mesh.GetInstance(), default);
     }
 
     private static Rid RentSkeletonRid(int bindCount)

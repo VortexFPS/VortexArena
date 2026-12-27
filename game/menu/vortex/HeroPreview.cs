@@ -37,9 +37,11 @@ internal sealed partial class HeroPreview : Node, IPosableHero
         public required float TauntSeconds;
         public readonly Entity Body = new() { Health = 100f, MaxHealth = 100f };
         public readonly List<ShaderMaterial> Materials = new();
+        public List<ShaderMaterial> Worn = new();
         /// <summary>What has to be freed with this model and is not in its loader's caches.</summary>
         public readonly HashSet<Resource> Owned = new();
         public int Color = -1;
+        public double Now;
     }
 
     private readonly HeroPreviewPolicy _policy = new();
@@ -58,12 +60,14 @@ internal sealed partial class HeroPreview : Node, IPosableHero
     private MenuStage.HeroKey _wanted, _loading;
     private Task<MenuStage.HeroLoad>? _work;
     private int _color;
+    private byte _hat, _cape;
     private bool _pending, _released;
 
     /// <summary>Whether there is a renderer to draw with, and game data to draw.</summary>
     public static bool Possible => MenuState.Vfs is not null && DisplayServer.GetName() != "headless";
 
     public HeroStance Stance => _stance.Stance;
+    public bool HeroHasOwnHat => _hero is { Model.HasOwnHat: true };
 
     /// <summary>The player is there to be seen. Until then the page shows the model's still picture.</summary>
     public bool Live => !_released && _hero is not null && _policy.Shown;
@@ -180,11 +184,17 @@ internal sealed partial class HeroPreview : Node, IPosableHero
         _stance.Trigger(HeroStance.Idle);
     }
 
-    /// <summary>Another color alone changes the materials of the model that is there; nothing is loaded for it.</summary>
-    public void SetHeroPreview(string model, int skin, int color)
+    /// <summary>Another color, hat or cape alone changes the model that is there; nothing is loaded for it.</summary>
+    public void SetHeroPreview(string model, int skin, int color, byte hat = 0, byte cape = 0)
     {
         if (_released) return;
         _color = color;
+        if (_hat != hat || _cape != cape)
+        {
+            _hat = hat;
+            _cape = cape;
+            _policy.Changed();
+        }
         if (_hero is not null) Tint(_hero);
         var key = new MenuStage.HeroKey(model.Length == 0 ? ForgeModels.Default : model, skin);
         if (key == _wanted) return;
@@ -229,6 +239,7 @@ internal sealed partial class HeroPreview : Node, IPosableHero
 
     private void Pose(Hero hero, float dt)
     {
+        if (hero.Model.Wear(_hat, _cape)) DressWear(hero);
         HeroMotion m = _stance.Advance(dt);
         Entity body = hero.Body;
         body.Velocity = m.Velocity;
@@ -238,6 +249,7 @@ internal sealed partial class HeroPreview : Node, IPosableHero
         // Player models face +X, the camera looks along -Z.
         hero.Model.Transform = new Transform3D(new Basis(Vector3.Up, Mathf.DegToRad(Yaw - 90f) + _turntable.Yaw), new Vector3(0f, m.Height, 0f));
         hero.Model.Pose(body, dt, isLocal: true, serverNow: _stance.Clock);
+        hero.Model.DriveCape(hero.Now += dt, body.Velocity);
     }
 
     // ----------------------------------------------------------------------------------------------- loading
@@ -307,6 +319,7 @@ internal sealed partial class HeroPreview : Node, IPosableHero
         _pending = false;
         if (_hero is { } before && before != hero) before.Model.Visible = false;
         _hero = hero;
+        hero.Now += 1;
         _stance.TauntSeconds = hero.TauntSeconds;
         Tint(hero);
         hero.Model.Visible = true;
@@ -318,7 +331,23 @@ internal sealed partial class HeroPreview : Node, IPosableHero
         if (hero.Color == _color) return;
         hero.Color = _color;
         MenuStage.TintHero(hero.Materials, _color, Glow);
+        MenuStage.TintHero(hero.Worn, _color, Glow);
         _policy.Changed();
+    }
+
+    private void DressWear(Hero hero)
+    {
+        List<ShaderMaterial> before = hero.Worn;
+        hero.Worn = new();
+        if (hero.Model.WornRoot is { } root)
+        {
+            foreach (MeshInstance3D mi in MenuStage.Meshes(root))
+                for (int s = 0; s < mi.GetSurfaceOverrideMaterialCount(); s++) mi.SetSurfaceOverrideMaterial(s, null);
+            hero.Worn = MenuStage.DressFigure(root, MenuStage.PlainSurface);
+        }
+        foreach (ShaderMaterial m in before) m.Dispose();
+        hero.Color = -1;
+        Tint(hero);
     }
 
     // ----------------------------------------------------------------------------------------------- freeing
@@ -336,6 +365,7 @@ internal sealed partial class HeroPreview : Node, IPosableHero
     {
         hero.Model.Visible = false;
         hero.Model.QueueFree();
+        hero.Owned.UnionWith(hero.Worn);
         Empty(hero.Loader, hero.Owned);
     }
 
@@ -366,6 +396,7 @@ internal sealed partial class HeroPreview : Node, IPosableHero
         {
             loaders.Add(hero.Loader);
             all.UnionWith(hero.Owned);
+            all.UnionWith(hero.Worn);
         }
         (_hero, _spare) = (null, null);
         _studio.Clear();

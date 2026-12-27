@@ -1,6 +1,8 @@
 using Godot;
 using VortexArena.Common.Framework;
 using VortexArena.Common.Gameplay;
+using VortexArena.Common.Menu;
+using VortexArena.Engine.Simulation;
 using VortexArena.Formats.Forge;
 using VortexArena.Formats.Iqm;
 using VortexArena.Formats.Sidecars;
@@ -185,6 +187,7 @@ internal sealed partial class ForgeStage : SubViewportContainer
         // Release the attached weapon (and its per-instance Relight overrides) BEFORE tearing down _body,
         // because _gun is parented under _player.TagWeaponMarker inside _body's Skeleton3D subtree.
         ReleaseGun();
+        Undress();
         DisposeBodyMeshes(_body);
         if (_player is not null && IsInstanceValid(_player))
             _player.Free();
@@ -234,6 +237,80 @@ internal sealed partial class ForgeStage : SubViewportContainer
             View.Size = Vector2I.Zero;
         }
     }
+
+    // What is worn over the character: a choice beside it, never a part of it.
+    public int Hat,
+        Cape;
+    private double _wearClock;
+    private readonly List<ShaderMaterial> _wearLit = [];
+
+    /// <summary>The character on the stage has a hat of its own, so no other goes on it.</summary>
+    public bool HasOwnHat => _player is { TakesHat: false };
+
+    private void Wear(float dt)
+    {
+        if (_player!.Wear(Hat, Cape))
+        {
+            // The match lights these from the map's light grid as well.
+            DropWearLights();
+            foreach (var node in _player.WornRoot?.FindChildren("*", nameof(MeshInstance3D), true, false) ?? [])
+            {
+                var mesh = (MeshInstance3D)node;
+                for (int i = 0; i < mesh.GetSurfaceOverrideMaterialCount(); i++)
+                {
+                    if (mesh.GetActiveMaterial(i) is not ShaderMaterial old)
+                        continue;
+                    var lit = new ShaderMaterial { Shader = _cloth ??= new Shader { Code = Cloth } };
+                    foreach (string map in new[] { "albedo_tex", "gloss_tex", "glow_tex", "pants_mask" })
+                        if (old.GetShaderParameter(map).AsGodotObject() is Texture2D image)
+                            lit.SetShaderParameter(map, image);
+                    mesh.SetSurfaceOverrideMaterial(i, lit);
+                    _wearLit.Add(lit);
+                }
+            }
+            Tint();
+        }
+        _player.DriveCape(_wearClock += dt, _who.Velocity);
+    }
+
+    private void DropWearLights()
+    {
+        foreach (var node in _player?.WornRoot?.FindChildren("*", nameof(MeshInstance3D), true, false) ?? [])
+        {
+            var mesh = (MeshInstance3D)node;
+            for (int i = 0; i < mesh.GetSurfaceOverrideMaterialCount(); i++)
+                mesh.SetSurfaceOverrideMaterial(i, null);
+        }
+        foreach (var lit in _wearLit)
+            lit.Dispose();
+        _wearLit.Clear();
+    }
+
+    /// <summary>Take hat and cape off before the character goes: their meshes are shared with the game.</summary>
+    private void Undress()
+    {
+        if (_player is null || !IsInstanceValid(_player))
+            return;
+        DropWearLights();
+        _player.TakeOffWear();
+    }
+
+    private static Shader? _cloth;
+    private const string Cloth = """
+        shader_type spatial;
+        uniform sampler2D albedo_tex : source_color, hint_default_white, filter_linear_mipmap_anisotropic;
+        uniform sampler2D gloss_tex : hint_default_black, filter_linear_mipmap_anisotropic;
+        uniform sampler2D glow_tex : source_color, hint_default_black, filter_linear_mipmap;
+        uniform sampler2D pants_mask : source_color, hint_default_black, filter_linear_mipmap;
+        uniform vec3 tint : source_color = vec3(1.0);
+        void fragment() {
+            float gloss = dot(texture(gloss_tex, UV).rgb, vec3(0.333));
+            ALBEDO = texture(albedo_tex, UV).rgb + texture(pants_mask, UV).rgb * tint;
+            ROUGHNESS = mix(0.85, 0.3, smoothstep(0.05, 0.6, gloss));
+            METALLIC = 0.5 * smoothstep(0.35, 0.8, gloss);
+            EMISSION = texture(glow_tex, UV).rgb * tint * 1.6;
+        }
+        """;
 
     private void ReleaseGun()
     {
@@ -350,6 +427,18 @@ internal sealed partial class ForgeStage : SubViewportContainer
             mesh.SetInstanceShaderParameter(PantsColor, _team);
             mesh.SetInstanceShaderParameter(GlowMod, _team);
         }
+        if (_wearLit.Count == 0)
+            return;
+        // These always carry the player's colour, also while the outfit shows its own paint.
+        var glow = _team;
+        if (_team == Colors.White)
+        {
+            int value = PlayerColors.Unpack((int)MenuState.Cvars.GetFloat("_cl_color")).Glow;
+            (float r, float g, float b) = CsqcModelAppearance.ColormapPaletteColor(value, true, 0);
+            glow = new Color(r, g, b);
+        }
+        foreach (var lit in _wearLit)
+            lit.SetShaderParameter("tint", glow);
     }
 
     /// <summary>The current view with a transparent background.</summary>
@@ -383,6 +472,7 @@ internal sealed partial class ForgeStage : SubViewportContainer
         // clearing _body's meshes first would strip _gun's Mesh and dispose the shared MD3 ArrayMesh, causing
         // DisposeGunOverrides to call SetSurfaceOverrideMaterial on a 0-surface instance.
         ReleaseGun();
+        Undress();
         DisposeBodyMeshes(_body);
         if (_player is not null && IsInstanceValid(_player))
             _player.Free();
@@ -563,6 +653,7 @@ internal sealed partial class ForgeStage : SubViewportContainer
             (_stance ??= new(_skeleton)).Apply(Paused ? at : _clock += dt, stance == "" ? moves : stance);
         else if (Relaxed && _gun == null)
             RestArms(_skeleton);
+        Wear(dt);
     }
 
     /// <summary>How far every joint is from the rest pose, one line each: its name, then a 3x4 matrix by rows.

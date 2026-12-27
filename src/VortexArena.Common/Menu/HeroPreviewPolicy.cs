@@ -6,7 +6,8 @@ namespace VortexArena.Common.Menu;
 public interface IPosableHero
 {
     HeroStance Stance { get; }
-    void SetHeroPreview(string model, int skin, int color);
+    bool HeroHasOwnHat { get; }
+    void SetHeroPreview(string model, int skin, int color, byte hat = 0, byte cape = 0);
     void AddHeroYaw(float deltaRadians);
     void GlideHeroYaw(float deltaRadians);
     void HoldHero(bool held);

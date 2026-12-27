@@ -10,6 +10,7 @@ using VortexArena.Common.Localization;
 using VortexArena.Common.Menu;
 using VortexArena.Engine.Console;
 using VortexArena.Engine.Simulation;
+using VortexArena.Legacy.Presentation;
 using VortexArena.Net;
 using S = VortexArena.Game.Menu.Vortex.VxSetting;
 
@@ -457,6 +458,16 @@ public sealed partial class SettingsPage
         return all.Length > 1 ? s.Also(string.Join(' ', all.Skip(1))) : s;
     }
 
+    /// <summary>On is two variables: how strong the blur is, and the bound that the effects presets set (0 hides it).</summary>
+    private static S DamageBlur()
+    {
+        S s = S.Toggle("Blur when hurt (legacy servers)", LegacyPostProcess.DamageBlurCvar,
+            "Blurs the whole screen when you are hit, on legacy Xonotic servers only. Vortex Arena matches never do this.");
+        s.Get = () => LegacyPostProcess.DamageBlurVisible(MenuState.Cvars) ? "1" : "0";
+        s.Set = v => LegacyPostProcess.SetDamageBlur(MenuState.Cvars, v != "0");
+        return s;
+    }
+
     private List<S> Hud()
     {
         const string Board = "hud_panel_scoreboard_";
@@ -478,6 +489,7 @@ public sealed partial class SettingsPage
             S.Toggle("Sways as you move", "hud_dynamic_follow", "The panels lag behind the view a little."),
             S.Toggle("Shakes when you are hit", "hud_dynamic_shake", "Harder hits shake more."),
             S.Slide("Red edges when hurt", "hud_damage", 0f, 1f, 0.05f, "How strongly the edges of the screen turn red.", Share),
+            DamageBlur(),
             S.Choice("Speed shown in", "hud_speed_unit", "For the speed meter.", ("Game units", "1"), ("m/s", "2"), ("km/h", "3"), ("mph", "4"), ("Knots", "5")),
 
             S.Group("Scoreboard"),

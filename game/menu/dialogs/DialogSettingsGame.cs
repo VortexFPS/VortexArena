@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using Godot;
+using VortexArena.Legacy.Presentation;
 
 namespace VortexArena.Game.Menu;
 
@@ -322,6 +323,11 @@ public partial class DialogSettingsGameHud : QcTab
         TR();
             TD(1, 1, Qc.Label("Damage overlay:"));
             TD(1, 2, Qc.Mixed("hud_damage", "", "%").Add("Disable", 0).AddRange(0.05f, 1, 0.05f).Done());
+        TR();
+            var damageBlur = Qc.CheckEx(10, 0, LegacyPostProcess.DamageBlurCvar, "Blur the screen when hurt (legacy servers)",
+                "Only on servers that run stock Xonotic");
+            damageBlur.Pressed += () => { if (damageBlur.ButtonPressed) LegacyPostProcess.LetBlurThrough(MenuState.Cvars); };
+            TD(1, 3, damageBlur);
         TR();
             TD(1, 1.2f, Qc.Check(0, "hud_dynamic_follow", "Dynamic HUD", "HUD moves around following player's movement"));
             TD(1, 1.8f, Qc.Check(0, "hud_dynamic_shake", "Shake the HUD when hurt"));

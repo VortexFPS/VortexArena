@@ -480,6 +480,7 @@ public sealed class ForgeMesh
             var skinLayer = result[^1];
             result.RemoveAt(result.Count - 1);
             FitLayers(result, skinLayer.Part, hide);
+            ForgeHat.Cover(result, skinLayer.Part, d.Amount("Height") * 2.2f);
             SplitBody(skinLayer, hide, d, result);
         }
         else
@@ -771,7 +772,7 @@ public sealed class ForgeMesh
                 int[] faces =
                     level == 0 ? part.Faces
                     : part.Coarse.Length > 0 ? part.Coarse[level - 1]
-                    : Simplify(part, level == 1 ? .48f : 1.1f);
+                    : Simplify(part, layer.Slot == "Hat" ? ForgeHat.Cell(level) : level == 1 ? .48f : 1.1f);
                 for (int i = 0; i < faces.Length; i += 3)
                 {
                     // Source triangles are counterclockwise. IQM and Godot use clockwise winding.

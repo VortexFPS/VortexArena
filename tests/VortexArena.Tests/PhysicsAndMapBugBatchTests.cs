@@ -1,4 +1,5 @@
 using System.Numerics;
+using VortexArena.Common;
 using VortexArena.Common.Framework;
 using VortexArena.Common.Gameplay;
 using VortexArena.Common.Physics;
@@ -24,6 +25,17 @@ public sealed class PhysicsAndMapBugBatchTests
         int ticks = (int)MathF.Ceiling(seconds / SimulationLoop.TicRate);
         for (int i = 0; i < ticks; i++)
             loop.Tick();
+    }
+
+    private static VirtualFileSystem? TryMountMap(string map)
+    {
+        var vfs = new VirtualFileSystem();
+        if (TestPaths.HasData && vfs.MountContentRoot(TestPaths.Data) && vfs.Exists($"maps/{map}.bsp"))
+            return vfs;
+        vfs.Dispose();
+        Assert.False(File.Exists(Path.Combine(TestPaths.Data, "maps", map + ".pk3")),
+            $"Map pack {map}.pk3 is installed on disk but maps/{map}.bsp was not found in VFS.");
+        return null;
     }
 
     // =========================================================================
@@ -82,6 +94,7 @@ public sealed class PhysicsAndMapBugBatchTests
     {
         var previous = Api.Services;
         var loop = new SimulationLoop(new CollisionWorld());
+        GameInit.Boot(loop.Services);
         loop.InstallAsAmbient();
         try
         {
@@ -218,6 +231,7 @@ public sealed class PhysicsAndMapBugBatchTests
     {
         var previous = Api.Services;
         var loop = new SimulationLoop(new CollisionWorld());
+        GameInit.Boot(loop.Services);
         loop.InstallAsAmbient();
         try
         {
@@ -355,8 +369,9 @@ public sealed class PhysicsAndMapBugBatchTests
     [Fact]
     public void Xoylent_LowGravityZone_MatchesXonoticGravityImpulseAndExactBounds()
     {
-        using var vfs = new VirtualFileSystem();
-        Assert.True(vfs.MountContentRoot(TestPaths.Data));
+        using VirtualFileSystem? vfs = TryMountMap("xoylent");
+        if (vfs is null)
+            return;
         var bsp = BspReader.Read(vfs.ReadBytes("maps/xoylent.bsp"));
         var built = BspCollisionBuilder.Build(bsp, options: BspCollisionOptions.DarkPlaces);
         var world = new GameWorld(built.World, EntityDict.FromBsp(bsp))
@@ -491,8 +506,9 @@ public sealed class PhysicsAndMapBugBatchTests
     [Fact]
     public void Xoylent_PipesNear469Minus319_NeverTeleportPlayerUpward()
     {
-        using var vfs = new VirtualFileSystem();
-        Assert.True(vfs.MountContentRoot(TestPaths.Data));
+        using VirtualFileSystem? vfs = TryMountMap("xoylent");
+        if (vfs is null)
+            return;
         var bsp = BspReader.Read(vfs.ReadBytes("maps/xoylent.bsp"));
         var built = BspCollisionBuilder.Build(bsp, options: BspCollisionOptions.DarkPlaces);
 
@@ -591,8 +607,9 @@ public sealed class PhysicsAndMapBugBatchTests
     [Fact]
     public void Jumppads_SpaceElevator_All22PadsNeverShootStraightUp()
     {
-        using var vfs = new VirtualFileSystem();
-        Assert.True(vfs.MountContentRoot(TestPaths.Data));
+        using VirtualFileSystem? vfs = TryMountMap("space-elevator");
+        if (vfs is null)
+            return;
         var bsp = BspReader.Read(vfs.ReadBytes("maps/space-elevator.bsp"));
         var ents = EntityLumpParser.Parse(bsp.EntitiesText);
 

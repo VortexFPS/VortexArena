@@ -49,3 +49,5 @@ Why this directory exists: before the repo restructure the content was fetched b
 download-assets.sh and never committed, so the licence texts stayed in the upstream
 checkout and travelled with nothing. Now that we redistribute the content, the licence
 has to travel with it. See planning/repo-restructure-2026-07-29.md D1/D2 and section 10.
+
+  playerforge.txt       Human shape, wardrobe and armor sources for Player Forge.

@@ -42,6 +42,16 @@ public static class CameraFrustumCache
     private static int _extraCount;
     private static bool _extraOverflow;
     private static ulong _extraFrameId = ulong.MaxValue;
+    private static ulong _extraFrustumsSig = 14695981039346656037UL;
+
+    private static ulong MixPlaneSig(ulong sig, in Vector3 n, float d)
+    {
+        sig = (sig ^ (uint)BitConverter.SingleToInt32Bits(n.X)) * 1099511628211UL;
+        sig = (sig ^ (uint)BitConverter.SingleToInt32Bits(n.Y)) * 1099511628211UL;
+        sig = (sig ^ (uint)BitConverter.SingleToInt32Bits(n.Z)) * 1099511628211UL;
+        sig = (sig ^ (uint)BitConverter.SingleToInt32Bits(d)) * 1099511628211UL;
+        return sig;
+    }
 
     /// <summary>True when more than <see cref="MaxExtraFrustums"/> secondary viewports or an unvalidatable
     /// projection was registered this frame — callers must fall back to conservative visibility.</summary>
@@ -58,6 +68,7 @@ public static class CameraFrustumCache
         _extraFrameId = frame;
         _extraCount = 0;
         _extraOverflow = false;
+        _extraFrustumsSig = 14695981039346656037UL;
     }
 
     /// <summary>Register a secondary viewport's frustum from its <see cref="Projection"/> and world transform
@@ -71,6 +82,7 @@ public static class CameraFrustumCache
             _extraFrameId = frame;
             _extraCount = 0;
             _extraOverflow = false;
+            _extraFrustumsSig = 14695981039346656037UL;
         }
         if (_extraOverflow || _extraCount >= MaxExtraFrustums)
         {
@@ -125,6 +137,7 @@ public static class CameraFrustumCache
             _extraGodotD[baseIdx + i] = d;
             _extraQuakeN[baseIdx + i] = Coords.ToQuake(n);
             _extraQuakeD[baseIdx + i] = d;
+            _extraFrustumsSig = MixPlaneSig(_extraFrustumsSig, in n, d);
         }
         _extraCount++;
     }
@@ -140,6 +153,7 @@ public static class CameraFrustumCache
             _extraFrameId = frame;
             _extraCount = 0;
             _extraOverflow = false;
+            _extraFrustumsSig = 14695981039346656037UL;
         }
         if (_extraOverflow || _extraCount >= MaxExtraFrustums)
         {
@@ -189,6 +203,7 @@ public static class CameraFrustumCache
         _extraGodotD[idx] = d;
         _extraQuakeN[idx] = Coords.ToQuake(n);
         _extraQuakeD[idx] = d;
+        _extraFrustumsSig = MixPlaneSig(_extraFrustumsSig, in n, d);
     }
 
     /// <summary>Copy all active secondary (portal / water reflection) Quake-space outward frustum planes
@@ -236,6 +251,20 @@ public static class CameraFrustumCache
     public static bool Valid => _valid;
     public static Transform3D CameraTransform => _camXform;
     public static ulong MainFrustumSignature => _mainFrustumSig;
+    public static ulong ActiveFrustumsSignature
+    {
+        get
+        {
+            ulong h = _mainFrustumSig;
+            if (_extraFrameId == _frameId)
+            {
+                h = (h ^ (ulong)(uint)_extraCount) * 1099511628211UL;
+                h = (h ^ (_extraOverflow ? 1UL : 0UL)) * 1099511628211UL;
+                h = (h ^ _extraFrustumsSig) * 1099511628211UL;
+            }
+            return h;
+        }
+    }
     public static Vector3 InsidePointGodot => _insideG;
 
     /// <summary>Cached per-frame <c>cam.GetCameraProjection() * camXform.AffineInverse()</c> (1 Godot interop

@@ -105,6 +105,22 @@ public sealed partial class GodotLegacyPresentation
         Array.Clear(_edictPlacementCache);
     }
 
+    private void ReleaseEdictBatchCache(int edict)
+    {
+        if ((uint)edict < (uint)_batchEdictCull.Length) _batchEdictCull[edict] = default;
+        if ((uint)edict < (uint)_edictPlacementCache.Length) _edictPlacementCache[edict] = default;
+    }
+
+    private void InvalidateIneligibleStaticBatches()
+    {
+        if (_staticBatches.Count == 0) return;
+        List<StaticBatchKey>? stale = null;
+        foreach (KeyValuePair<StaticBatchKey, StaticModelBatch> kv in _staticBatches)
+            if (!kv.Value.Eligible) (stale ??= new()).Add(kv.Key);
+        if (stale is not null)
+            foreach (StaticBatchKey key in stale) _staticBatches.Remove(key);
+    }
+
     private static uint PackHdrRgb(Color c)
     {
         // 10 bits per channel over [0, 8] -> 0.0078 step precision (exact for 8-bit sRGB and DP byte/32 wire tints).

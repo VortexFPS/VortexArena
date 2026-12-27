@@ -203,6 +203,8 @@ namespace VortexArena.Common.Gameplay
                 _pendingVmInit.Add(this_);
         }
 
+        internal static void ClearPending() => _pendingVmInit.Clear();
+
         /// <summary>
         /// Resolve every queued func_vectormamamam's reference entities + spawn its controller — the headless
         /// analogue of QC's INITPRIO_FINDTARGET pass (run by <see cref="MapObjectsRegistry.RunPostSpawn"/>).

@@ -28,6 +28,13 @@ public sealed class PlayerAnimation
     /// <summary>The procedural legs, when they are what moves this player now.</summary>
     public PlayerGait? Gait { get; private set; }
     private readonly PlayerGait? _gait;
+
+    /// <summary>Called each time a boot of the procedural legs comes down.</summary>
+    public Action<Footfall>? Touchdown
+    {
+        get => _gait?.Touchdown;
+        set { if (_gait is not null) _gait.Touchdown = value; }
+    }
     internal RagdollRig? RagdollRig { get; }
     private readonly float[] _clipPhase = new float[(int)L.DuckJump + 1];
     private float _standTime;
@@ -322,6 +329,9 @@ public sealed class PlayerAnimation
             };
         }
     }
+
+    /// <summary>Set the clock of the movement clip on show, for a timeline.</summary>
+    public void Seek(float time) => _legsTime = MathF.Max(0f, time);
 
     /// <summary>Reset all playback clocks, transition blends, and motion springs so a pooled
     /// <see cref="PlayerAnimation"/> starts a fresh life / entity cleanly with zero state leakage.</summary>

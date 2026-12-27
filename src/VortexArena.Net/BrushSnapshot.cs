@@ -13,11 +13,18 @@ public static class BrushSnapshot
         or "func_fourier" or "func_vectormamamam" or "func_breakable" or "misc_breakablemodel"
         or "func_assault_destructible" or "func_assault_wall" || CanDrawNonSolid(name);
 
-    // Non-solid doors and decorative walls are still visible. Broken/destructible brushes and
-    // disabled antiwalls disappear from the snapshot until restored. DoorSetup renames func_door.
-    private static bool CanDrawNonSolid(string name) => name is
-        "door" or "func_rotating" or "func_wall" or "func_static" or "func_clientwall" or "func_illusionary"
-        or "func_clientillusionary" or "misc_gamemodel" or "misc_clientmodel" or "misc_models";
+    // Non-solid doors, movers and decorative walls are still visible (including runtime renamed classnames from
+    // DoorSetup/PlatSetup/ButtonSetup). Broken/destructible brushes without a wreck model and disabled antiwalls
+    // disappear from the snapshot until restored.
+    internal static bool CanDrawNonSolid(string name) => name is
+        "door" or "func_door" or "door_rotating" or "func_door_rotating"
+        or "door_secret" or "func_door_secret"
+        or "plat" or "func_plat" or "button" or "func_button"
+        or "func_rotating" or "func_bobbing" or "func_pendulum" or "func_train"
+        or "func_fourier" or "func_vectormamamam" or "func_conveyor"
+        or "func_wall" or "func_static" or "func_clientwall"
+        or "func_illusionary" or "func_clientillusionary"
+        or "misc_gamemodel" or "misc_clientmodel" or "misc_models" or "misc_model";
 
     public static bool TryCreate(int id, Entity entity, out NetEntityState state)
     {
@@ -28,7 +35,11 @@ public static class BrushSnapshot
         bool solid = entity.Solid == Solid.Bsp;
         float alpha = entity.AlphaKey != 0f ? entity.AlphaKey : entity.Alpha;
         bool hidden = entity.Inactive || alpha < 0;
-        if (!solid && (hidden || !CanDrawNonSolid(entity.ClassName)))
+        bool brokenWreck = entity.ClassName is "func_breakable" or "misc_breakablemodel"
+            && entity.MoverState == Breakable.StateBroken
+            && Breakable.HasDeadModel(entity.MdlDead)
+            && entity.Model == entity.MdlDead;
+        if (!solid && (hidden || (!CanDrawNonSolid(entity.ClassName) && !brokenWreck)))
             return false;
 
         state = NetEntityState.Empty(id);

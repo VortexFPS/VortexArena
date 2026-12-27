@@ -146,6 +146,7 @@ public sealed partial class DecorRenderer : Node3D
     private SavedSunState? _savedSun;
     private uint? _sceneSunLayers;
     private bool _atmosphereApplied;
+    private bool _atmosphereDeferred;
     public bool ControlsSceneLighting => _atmosphereApplied && !_lightingConfig.PreserveOriginalMapLights;
     private bool _solidDiagnosticBuilt;
 
@@ -208,6 +209,7 @@ public sealed partial class DecorRenderer : Node3D
     /// </summary>
     public void BindSceneAtmosphere(Godot.Environment? worldEnvironment, DirectionalLight3D? sceneSun = null)
     {
+        _atmosphereDeferred = false;
         if (!ReferenceEquals(_targetEnv, worldEnvironment) || !ReferenceEquals(_targetSun, sceneSun))
             RestoreAtmosphere();
 
@@ -253,13 +255,15 @@ public sealed partial class DecorRenderer : Node3D
         float previewBrightnessScale = 1f,
         VmapBakedCache? baked = null,
         bool overFrames = false,
-        bool editable = false)
+        bool editable = false,
+        bool deferAtmosphere = false)
     {
         EnsureContainerNodes();
 
+        _atmosphereDeferred = deferAtmosphere && worldEnvironment is null && sceneSun is null;
         if (worldEnvironment is not null || sceneSun is not null)
             BindSceneAtmosphere(worldEnvironment ?? _targetEnv, sceneSun ?? _targetSun);
-        else
+        else if (!_atmosphereDeferred)
             TryAutoDiscoverAtmosphere();
 
         var lighting = MapLighting.Read(doc);
@@ -370,18 +374,134 @@ public sealed partial class DecorRenderer : Node3D
         foreach (var mat in _surfaceMaterials) LightSurface(mat);
         if (skins.Length > 0) BuildContactShadows();
         // Every switch of a material is set now, so it can get the shader for exactly those.
+        List<(ShaderMaterial Mat, bool IsSurface)>? newExactShaders = null;
         if (_compareState.ActiveMode == DecorCompareMode.Decorated)
             using (LoadTimeline.Phase("decor.shaders"))
                 for (int i = 0; i < _activeMaterials.Count; i++)
                 {
                     int known = EditorDecorShader.ExactCount;
-                    EditorDecorShader.ApplyDiagnosticOverlay(_activeMaterials[i], EditorDecorOverlayMode.None, Colors.White,
+                    ShaderMaterial mat = _activeMaterials[i];
+                    EditorDecorShader.ApplyDiagnosticOverlay(mat, EditorDecorOverlayMode.None, Colors.White,
                         _cutawayEnabled, _cutawayYMax);
-                    if (EditorDecorShader.ExactCount != known) yield return true;
+                    if (EditorDecorShader.ExactCount != known)
+                    {
+                        if (overFrames && DisplayServer.GetName() != "headless")
+                            (newExactShaders ??= new()).Add((mat, _surfaceMaterials.Contains(mat)));
+                        yield return true;
+                    }
                 }
         GD.Print($"[Decor] {_activeMaterials.Count} materials, {EditorDecorShader.ExactCount} shaders");
+        if (newExactShaders is { Count: > 0 } && IsInsideTree())
+        {
+            // Specialized ExactShaders were just created while _piecesRoot/_surfacesRoot are hidden, so Godot
+            // would otherwise compile all of them synchronously on the single ShowBuilt() frame (>=4 s stall).
+            // Warm them 1 per frame through an offscreen shared-World3D GpuWarmPass before unhiding the picture.
+            var warmExact = BuildExactShaderWarmupNodes(newExactShaders);
+            if (warmExact.Count > 0)
+            {
+                bool warmDone = false;
+                if (Enhanced)
+                    Client.GpuWarmPass.TagEditorPostFxWarmNodes(warmExact);
+                Client.GpuWarmPass pass = Client.GpuWarmPass.WarmNodes(
+                    this,
+                    warmExact,
+                    () =>
+                    {
+                        if (warmDone) return;
+                        warmDone = true;
+                        FreeExactWarmupNodes(warmExact);
+                    },
+                    warmEditorPostProcess: false,
+                    allowLiveSceneMutation: false,
+                    maxNodesPerFrame: 1);
+                try
+                {
+                    while (!warmDone && GodotObject.IsInstanceValid(pass))
+                        yield return false;
+                }
+                finally
+                {
+                    if (!warmDone)
+                    {
+                        warmDone = true;
+                        if (GodotObject.IsInstanceValid(pass))
+                            pass.QueueFree();
+                        FreeExactWarmupNodes(warmExact);
+                    }
+                }
+            }
+        }
         if (_compareState.UsesThemeAtmosphere) SkyOf(_lightingConfig);
         yield return true;
+    }
+
+    private static readonly StringName ParamFloorPlan = "floor_plan";
+    private static readonly StringName ParamSurfaceLevels = "surface_levels";
+    private static readonly StringName ParamSurfaceAttributes = "surface_attributes";
+
+    private static List<Node3D> BuildExactShaderWarmupNodes(List<(ShaderMaterial Mat, bool IsSurface)> entries)
+    {
+        var nodes = new List<Node3D>(entries.Count);
+        ArrayMesh? kitTri = null;
+        ArrayMesh? skinTri = null;
+        ArrayMesh? skinPlanTri = null;
+        ArrayMesh? skinAttrPlanTri = null;
+        for (int i = 0; i < entries.Count; i++)
+        {
+            var (mat, isSurface) = entries[i];
+            if (!GodotObject.IsInstanceValid(mat))
+                continue;
+            ArrayMesh mesh;
+            if (!isSurface)
+            {
+                mesh = kitTri ??= BuildWarmupTriangle(withNormal: true, withUv: true, withUv2: true, withColor: true, withPlan: false);
+            }
+            else
+            {
+                bool hasPlan = mat.GetShaderParameter(ParamFloorPlan).AsBool()
+                    || mat.GetShaderParameter(ParamSurfaceLevels).AsBool();
+                bool hasAttr = mat.GetShaderParameter(ParamSurfaceAttributes).AsBool();
+                mesh = (hasPlan, hasAttr) switch
+                {
+                    (true, true) => skinAttrPlanTri ??= BuildWarmupTriangle(withNormal: true, withUv: true, withUv2: true, withColor: true, withPlan: true),
+                    (true, false) => skinPlanTri ??= BuildWarmupTriangle(withNormal: true, withUv: true, withUv2: true, withColor: false, withPlan: true),
+                    (false, true) => kitTri ??= BuildWarmupTriangle(withNormal: true, withUv: true, withUv2: true, withColor: true, withPlan: false),
+                    _ => skinTri ??= BuildWarmupTriangle(withNormal: true, withUv: true, withUv2: true, withColor: false, withPlan: false),
+                };
+            }
+            nodes.Add(new MeshInstance3D
+            {
+                Name = $"WarmExactDecor_{i}",
+                Mesh = mesh,
+                MaterialOverride = mat,
+                CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,
+                GIMode = GeometryInstance3D.GIModeEnum.Disabled,
+                Layers = EditorLighting.WorldLayerMask,
+            });
+        }
+        return nodes;
+    }
+
+    private static void FreeExactWarmupNodes(List<Node3D> nodes)
+    {
+        var meshes = new HashSet<Mesh>();
+        for (int i = 0; i < nodes.Count; i++)
+        {
+            if (!GodotObject.IsInstanceValid(nodes[i]))
+                continue;
+            if (nodes[i].GetParent() is { } parent)
+                parent.RemoveChild(nodes[i]);
+            if (nodes[i] is MeshInstance3D mi)
+            {
+                if (mi.Mesh is { } m) meshes.Add(m);
+                mi.Mesh = null;
+                mi.MaterialOverride = null;
+            }
+            nodes[i].QueueFree();
+        }
+        foreach (Mesh m in meshes)
+            if (GodotObject.IsInstanceValid(m))
+                m.Dispose();
     }
 
     /// <summary>Whether a map with these settings mirrors its rooms in what shines. Fast does not.</summary>
@@ -456,6 +576,11 @@ public sealed partial class DecorRenderer : Node3D
         var litMat = new ShaderMaterial { Shader = EditorDecorShader.LitInstance };
         var doubleLitMat = new ShaderMaterial { Shader = EditorDecorShader.DoubleSidedLitInstance };
         var glassMat = new ShaderMaterial { Shader = EditorDecorShader.TranslucentGlassInstance };
+        var noiseVol = EditorDecorShader.NoiseVolume;
+        fixedLitMat.SetShaderParameter(EditorDecorShader.NoiseVolParam, noiseVol);
+        litMat.SetShaderParameter(EditorDecorShader.NoiseVolParam, noiseVol);
+        doubleLitMat.SetShaderParameter(EditorDecorShader.NoiseVolParam, noiseVol);
+        glassMat.SetShaderParameter(EditorDecorShader.NoiseVolParam, noiseVol);
         var cutoutShadowMat = new ShaderMaterial { Shader = EditorDecorShader.CutoutShadowInstance };
         var contactMat = new ShaderMaterial { Shader = ContactShadowShader, RenderPriority = -127 };
         var scatterMat = new ShaderMaterial { Shader = ScatterShadowShader };
@@ -526,6 +651,7 @@ public sealed partial class DecorRenderer : Node3D
     public void Clear()
     {
         CancelBuild();
+        _atmosphereDeferred = false;
         RestoreAtmosphere();
         Vmap.VmapLiquids.Style(null, Vector3.Zero, Vector3.Zero);
         VmapMapBuilder.StyleMetal(Vector3.Zero);
@@ -891,6 +1017,11 @@ public sealed partial class DecorRenderer : Node3D
                     _kitMaterials[first.MaterialKey] = material;
                     _activeMaterials.Add(material);
                     if (!first.Batch.IsGlass) _surfaceMaterials.Add(material);
+                }
+                if (!first.Batch.IsGlass)
+                {
+                    for (int k = 0; k < count; k++)
+                        RecordMaterialBounds(material, items[offset + k].Batch.BoundsMinQuake, items[offset + k].Batch.BoundsMaxQuake);
                 }
                 if (_editable && !kit.Materials.Contains(material))
                     kit.Materials.Add(material);
@@ -1329,6 +1460,7 @@ public sealed partial class DecorRenderer : Node3D
                 mat.SetShaderParameter(EditorDecorShader.LightingTexParam, lighting);
             RegisterMaterial(batch.Runs, mat);
             _surfaceMaterials.Add(mat);
+            RecordMaterialBounds(mat, batch.Skin.VerticesQuake);
             if (batch.Skin.SurfaceAttributes.Count != 0) mat.SetShaderParameter("surface_attributes",true);
             if (returns.Length != 0 && surface.Finish.Material != DecorMaterialSet.None)
                 BindPortalPaint(mat, batch.Skin, returns);
@@ -1358,6 +1490,27 @@ public sealed partial class DecorRenderer : Node3D
             }
             _surfacesRoot!.AddChild(inst);
         }
+    }
+
+    private void RecordMaterialBounds(ShaderMaterial mat, NVec3 lo, NVec3 hi)
+    {
+        if (_materialBounds.TryGetValue(mat, out var bounds))
+            _materialBounds[mat] = (NVec3.Min(bounds.Min, lo), NVec3.Max(bounds.Max, hi));
+        else
+            _materialBounds[mat] = (lo, hi);
+    }
+
+    private void RecordMaterialBounds(ShaderMaterial mat, IReadOnlyList<NVec3> quakeVerts)
+    {
+        if (quakeVerts.Count == 0) return;
+        NVec3 lo = new(float.MaxValue), hi = new(float.MinValue);
+        for (int i = 0; i < quakeVerts.Count; i++)
+        {
+            NVec3 v = quakeVerts[i];
+            lo = NVec3.Min(lo, v);
+            hi = NVec3.Max(hi, v);
+        }
+        RecordMaterialBounds(mat, lo, hi);
     }
 
     private void RegisterMaterial(DecorSolvedSurface[] runs, ShaderMaterial mat)
@@ -1744,7 +1897,10 @@ public sealed partial class DecorRenderer : Node3D
         }
 
         if (_compareState.UsesThemeAtmosphere && _solution is not null)
-            ApplyAtmosphere(_lightingConfig);
+        {
+            if (!_atmosphereDeferred)
+                ApplyAtmosphere(_lightingConfig);
+        }
         else
             RestoreAtmosphere();
     }

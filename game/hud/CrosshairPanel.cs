@@ -286,11 +286,37 @@ public partial class CrosshairPanel : HudPanel
         QueueRedraw();
     }
 
+    // The wall the player's own shot stops at, when the shoulder camera's crosshair is on something past it.
+    private Vector2? _muzzleBlockedPoint;
+
+    /// <summary>Where on screen (viewport coordinates) the shot is blocked, or null when it reaches the crosshair.</summary>
+    internal void SetMuzzleBlockedPoint(Vector2? point)
+    {
+        if (_muzzleBlockedPoint == point)
+            return;
+        _muzzleBlockedPoint = point;
+        QueueRedraw();
+    }
+
+    private void DrawMuzzleBlocked(Vector2 point, float alpha)
+    {
+        Vector2 at = GetGlobalTransformWithCanvas().AffineInverse() * point;
+        var tint = new Color(1f, 0.45f, 0.2f, 0.75f * Mathf.Clamp(alpha, 0f, 1f));
+        var edge = new Color(0f, 0f, 0f, tint.A * 0.5f);
+        const float radius = 8f, arm = 3.5f;
+        DrawArc(at, radius, 0f, Mathf.Tau, 32, edge, 3.5f, true);
+        DrawArc(at, radius, 0f, Mathf.Tau, 32, tint, 1.5f, true);
+        DrawLine(at + new Vector2(-arm, -arm), at + new Vector2(arm, arm), tint, 1.5f, true);
+        DrawLine(at + new Vector2(-arm, arm), at + new Vector2(arm, -arm), tint, 1.5f, true);
+    }
+
     internal void ResetCrosshairTransition()
     {
         _crossPrev = _lastResolved = null;
         _changeDoneTime = _changeDoneTimeGoal = 0f;
         _smoothSeeded = _ringPrev = _trueAimHaveCache = false;
+        _resolvedCrosshairValid = false;
+        _resolvedCrosshairTex = null;
     }
 
     // ---- T21: weapon-switch cross-fade (QC wcross_name_changestarttime / changedonetime) ----
@@ -690,6 +716,8 @@ public partial class CrosshairPanel : HudPanel
         if (!NormalCrosshairEnabled())
             return;
 
+        if (_muzzleBlockedPoint is { } blocked)
+            DrawMuzzleBlocked(blocked, GlobalF("crosshair_alpha", Color.A));
         if (_chaseScreenPoint is { } point)
             center = GetGlobalTransformWithCanvas().AffineInverse() * point;
 
@@ -1478,6 +1506,14 @@ public partial class CrosshairPanel : HudPanel
         return 1f;
     }
 
+    private bool _resolvedCrosshairValid;
+    private Weapon? _resolvedCrosshairWeapon;
+    private string? _resolvedCrosshairStyle;
+    private int _resolvedCrosshairNumber;
+    private bool _resolvedCrosshairPerWeapon;
+    private int _resolvedCrosshairTexGen = int.MinValue;
+    private Texture2D? _resolvedCrosshairTex;
+
     /// <summary>
     /// Resolve the crosshair texture. In per-weapon mode (QC <c>crosshair_per_weapon</c>) the active weapon's own
     /// <c>w_crosshair</c> pic wins (QC <c>wcross_name = e.w_crosshair</c>); a per-weapon-number override still
@@ -1496,26 +1532,62 @@ public partial class CrosshairPanel : HudPanel
             return TextureCache.GetFirst($"gfx/crosshair{n}", $"res://art/hud/crosshairs/crosshair{n}.png");
         }
 
+        bool perWeapon = weapon is not null && PerWeaponEnabled();
+        int texGen = TextureCache.Generation;
+        if (_resolvedCrosshairValid
+            && _resolvedCrosshairTexGen == texGen
+            && ReferenceEquals(_resolvedCrosshairWeapon, weapon)
+            && string.Equals(_resolvedCrosshairStyle, viewLocationStyle, StringComparison.Ordinal)
+            && _resolvedCrosshairNumber == number
+            && _resolvedCrosshairPerWeapon == perWeapon
+            && _resolvedCrosshairTex is not null
+            && GodotObject.IsInstanceValid(_resolvedCrosshairTex))
+        {
+            return _resolvedCrosshairTex;
+        }
+
+        Texture2D? resolved = null;
+
         // QC: crosshair_per_weapon — use the active weapon's own named crosshair pic (e.w_crosshair). Prefer the
         // pic carried on the weapon itself (its ATTRIB); fall back to the mirrored table by NetName.
-        if (weapon is not null && PerWeaponEnabled())
+        if (perWeapon)
         {
-            string? picName = weapon.Crosshair
+            string? picName = weapon!.Crosshair
                 ?? (PerWeaponPics.TryGetValue(weapon.NetName, out var e) ? e.pic : null);
             if (picName is not null)
             {
                 Texture2D? wp = TextureCache.GetFirst(picName, $"res://art/hud/crosshairs/{System.IO.Path.GetFileName(picName)}.png");
-                if (wp is not null) return wp;
+                if (wp is not null)
+                    resolved = wp;
                 // Fall through to the numbered art if the per-weapon pic isn't in the mounted data.
             }
         }
 
-        if (!string.IsNullOrEmpty(viewLocationStyle))
-            return TextureCache.GetFirst($"gfx/crosshair{viewLocationStyle}", $"res://art/hud/crosshairs/crosshair{viewLocationStyle}.png");
+        if (resolved is null)
+        {
+            if (!string.IsNullOrEmpty(viewLocationStyle))
+                resolved = TextureCache.GetFirst($"gfx/crosshair{viewLocationStyle}", $"res://art/hud/crosshairs/crosshair{viewLocationStyle}.png");
+            else if (number > 0)
+                // VFS art first (gfx/crosshair<N>), then a project override under res://.
+                resolved = TextureCache.GetFirst($"gfx/crosshair{number}", $"res://art/hud/crosshairs/crosshair{number}.png");
+        }
 
-        if (number <= 0) return null;
-        // VFS art first (gfx/crosshair<N>), then a project override under res://.
-        return TextureCache.GetFirst($"gfx/crosshair{number}", $"res://art/hud/crosshairs/crosshair{number}.png");
+        if (resolved is not null)
+        {
+            _resolvedCrosshairValid = true;
+            _resolvedCrosshairWeapon = weapon;
+            _resolvedCrosshairStyle = viewLocationStyle;
+            _resolvedCrosshairNumber = number;
+            _resolvedCrosshairPerWeapon = perWeapon;
+            _resolvedCrosshairTexGen = TextureCache.Generation;
+            _resolvedCrosshairTex = resolved;
+        }
+        else
+        {
+            _resolvedCrosshairValid = false;
+            _resolvedCrosshairTex = null;
+        }
+        return resolved;
     }
 
     /// <summary>The pic-fit scale that maps the crosshair texture onto its on-screen footprint (kept modest so

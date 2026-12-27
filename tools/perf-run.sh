@@ -121,6 +121,24 @@ fi
 # array as an unbound variable and aborts. bash 4.4+ does not, which is why this only ever failed off the dev
 # box. EXTRA_ARGS carries --path on a PERF_DEBUG run and --data on a release capture, so it is no longer
 # empty either way — the guard stays regardless, since which branch fills it is not this line's business.
+# Sample GPU graphics clock & P-state at 1 Hz when nvidia-smi is present so P-state downclocking is visible
+# in perf-report output and baseline diffs (disable with PERF_GPU_TELEMETRY=0).
+GPU_LOG="$ROOT/_scratch/perf_${LABEL}_gpu.csv"
+rm -f "$GPU_LOG"
+GPU_SAMPLER_PID=""
+cleanup_gpu_sampler() {
+    if [ -n "${GPU_SAMPLER_PID:-}" ]; then
+        kill "$GPU_SAMPLER_PID" 2>/dev/null || true
+        wait "$GPU_SAMPLER_PID" 2>/dev/null || true
+        GPU_SAMPLER_PID=""
+    fi
+}
+trap cleanup_gpu_sampler EXIT
+if [ "${PERF_GPU_TELEMETRY:-1}" != "0" ] && command -v nvidia-smi >/dev/null 2>&1; then
+    nvidia-smi -i "${PERF_GPU_INDEX:-0}" --query-gpu=clocks.current.graphics,clocks.max.graphics,pstate,utilization.gpu \
+        --format=csv,noheader,nounits -l 1 > "$GPU_LOG" 2>/dev/null &
+    GPU_SAMPLER_PID=$!
+fi
 run_with_timeout $((SECS+60)) ${DISPLAY_WRAP[@]+"${DISPLAY_WRAP[@]}"} "$EXE" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} --host "$MAP" --gametype "$GAMETYPE" --bots "$BOTS" \
     --cvar cl_frameprofiler 2 --cvar cl_frameprofiler_hitchms 8 \
     --cvar cl_frameprofiler_rendertime 1 \
@@ -128,6 +146,7 @@ run_with_timeout $((SECS+60)) ${DISPLAY_WRAP[@]+"${DISPLAY_WRAP[@]}"} "$EXE" ${E
     ${SCENARIO_ARGS[@]+"${SCENARIO_ARGS[@]}"} \
     ${PRESET_CVARS[@]+"${PRESET_CVARS[@]}"} \
     "$@" --quit-after-seconds "$SECS" > "$ROOT/_scratch/perf_${LABEL}.out" 2>&1
+cleanup_gpu_sampler
 sleep 2   # session-log writer flush
 NEW=$(ls -t "$LOGDIR"/*.log 2>/dev/null | head -1)
 if [ "$NEW" = "${BEFORE:-}" ] || [ -z "$NEW" ]; then
@@ -143,6 +162,9 @@ PYTHON="$(find_python)" || { python_not_found; exit 1; }
 # PERF_BASELINE is the .sh counterpart of perf-run.ps1's -Baseline. Its absence was drift, not design: the
 # two scripts are documented as twins, and perf-smoke's --live gate has nothing to compare against without it.
 REPORT_ARGS=("$NEW" --json "$ROOT/_scratch/perf_${LABEL}.json")
+if [ -s "$GPU_LOG" ]; then
+    REPORT_ARGS+=(--gpu-telemetry "$GPU_LOG")
+fi
 if [ -n "${PERF_BASELINE:-}" ]; then
     if [ -f "$PERF_BASELINE" ]; then
         REPORT_ARGS+=(--diff "$PERF_BASELINE")

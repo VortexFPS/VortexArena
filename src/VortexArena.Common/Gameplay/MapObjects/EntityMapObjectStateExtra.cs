@@ -129,7 +129,8 @@ namespace VortexArena.Common.Framework
         public float DmgRadius;           // QC .dmg_radius — radius-damage reach
         public float DmgForce;            // QC .dmg_force — radius-damage knockback
         public string Debris = "";        // QC .debris — space-separated debris model list
-        public string MdlDead = "";       // QC .mdl_dead — wreck model (or "" to hide)
+        public string MdlDead = "";       // QC .mdl_dead — wreck model (or "" / "none" to hide)
+        public string BreakableLiveModel = ""; // live .model saved at BreakableSetup so BehaveRestore swaps back from MdlDead
         public Vector3 DebrisVelocity;    // QC .debrisvelocity
         public Vector3 DebrisVelocityJitter; // QC .debrisvelocityjitter
         public Vector3 DebrisAVelocityJitter;// QC .debrisavelocityjitter

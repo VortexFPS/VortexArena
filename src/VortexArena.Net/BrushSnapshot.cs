@@ -48,6 +48,7 @@ public static class BrushSnapshot
             state.Flags |= NetEntityFlags.NonSolidBrush;
         state.Model = entity.Model;
         (state.Origin, state.Angles) = Follow.RenderPose(entity);
+        state.Velocity = entity.Velocity;
         state.Scale = NetEntityState.EncodeScale(entity.ScaleFactor);
         state.Alpha = hidden ? 255 : alpha is > 0 and < 1 ? Math.Clamp((int)MathF.Round(alpha * 255f), 1, 254) : 0;
         return true;

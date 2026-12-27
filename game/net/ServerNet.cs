@@ -4428,7 +4428,7 @@ public sealed class ServerNet : IDisposable
     }
 
     /// <summary>Net-id base for non-player entities, above the small ENet peer ids (so the two id spaces can't collide).</summary>
-    private const int EntityNetBase = 16384;
+    internal const int EntityNetBase = 16384;
 
     /// <summary>
     /// [W1-alpha-net] Quantize an entity's render alpha (QC csqcmodel m_alpha) to the wire byte: a fully-opaque
@@ -4744,6 +4744,32 @@ public sealed class ServerNet : IDisposable
             WeaponBits = p.OwnedWeaponSet.Bits,
             UnlimitedAmmo = p.UnlimitedAmmo,
             ItemFlags = p.Items,
+        }.Write(w);
+
+        // Per-player gravity multiplier (trigger_gravity, e.g. Xoylent's low-grav zone), conveyor velocity,
+        // and ground-brush mover carry velocity (func_plat / func_door / func_train / func_bobbing / func_rotating)
+        // so client prediction stays in lockstep with server authority and view smoothing snaps on movers.
+        ushort groundBrushNetId = 0;
+        NVec3 groundVelocity = NVec3.Zero;
+        float groundYawSpeed = 0f;
+        if (p.OnGround && p.GroundEntity is { IsFreed: false, Solid: Solid.Bsp } gb)
+        {
+            int bid = EntityNetBase + gb.Index;
+            if (bid > 0 && bid <= ushort.MaxValue)
+            {
+                groundBrushNetId = (ushort)bid;
+                groundVelocity = VortexArena.Engine.Simulation.PhysicsContext.ComputeRiderCarryVelocity(
+                    p, gb, _world.Simulation.FrameTime);
+                groundYawSpeed = gb.AVelocity.Y;
+            }
+        }
+        new VortexArena.Net.OwnerMoveCarry
+        {
+            Gravity = p.Gravity,
+            ConveyorMoveDir = p.ConveyorMoveDir,
+            GroundBrushNetId = groundBrushNetId,
+            GroundVelocity = groundVelocity,
+            GroundYawSpeed = groundYawSpeed,
         }.Write(w);
     }
 

@@ -81,14 +81,15 @@ public static class Platforms
 
         MapMover.IndexRegister(this_);
 
-        this_.Reset = PlatReset; // QC plat.qc: this.reset = plat_reset (round-restart re-arm)
-        PlatReset(this_);
-
-        // The "start moving" trigger that detects a creature standing on the plat (QC plat_delayedinit).
-        // QC: Q3 uses only a .targetname truth check to decide whether to spawn the inside trigger — a TARGETED
-        // Q3/Q3DF plat is driven by its trigger (plat_target_use) and gets no ride-detect volume (plat.qc:10-12).
+        // Spawn the inside ride-detect trigger WHILE the plat is still at Pos1 (top), BEFORE PlatReset lowers
+        // it to Pos2: SpawnInsideTrigger computes tmax.Z = AbsMax.Z + 8 and tmin.Z = tmax.Z - (Height + 8),
+        // which spans [Pos2 top .. Pos1 top + 8] only when evaluated at Pos1. Calling PlatReset first shifted
+        // the trigger underground by Height (breaking PLAT_LOW_TRIGGER and top-dwell refresh).
         if (!q3compat || string.IsNullOrEmpty(this_.TargetName))
             SpawnInsideTrigger(this_);
+
+        this_.Reset = PlatReset; // QC plat.qc: this.reset = plat_reset (round-restart re-arm)
+        PlatReset(this_);
     }
 
     /// <summary>
@@ -184,12 +185,12 @@ public static class Platforms
 
         if (this_.Size.X <= 50f)
         {
-            tmin.X = (this_.Mins.X + this_.Maxs.X) / 2f;
+            tmin.X = (this_.AbsMin.X + this_.AbsMax.X) * 0.5f;
             tmax.X = tmin.X + 1f;
         }
         if (this_.Size.Y <= 50f)
         {
-            tmin.Y = (this_.Mins.Y + this_.Maxs.Y) / 2f;
+            tmin.Y = (this_.AbsMin.Y + this_.AbsMax.Y) * 0.5f;
             tmax.Y = tmin.Y + 1f;
         }
 

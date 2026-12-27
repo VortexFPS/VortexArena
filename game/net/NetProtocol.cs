@@ -167,7 +167,9 @@ public static class NetProtocol
     /// v39: the weather order.
     /// v40: snapshots append the ragdolls of dead players under delta bit 30.
     /// v41: server → victim directional damage indicator (<see cref="NetControl.DamageIndicator"/>).
-    public const uint ProtocolVersion = 41;
+    /// v42: owner block appends <see cref="VortexArena.Net.OwnerMoveCarry"/> (per-player gravity multiplier,
+    /// active conveyor velocity, and ground brush mover id/velocity/yaw-rate for lockstep riding prediction).
+    public const uint ProtocolVersion = 42;
 
     /// <summary>Ordered, reliable ENet channel — handshake, spawns/removes, notifications, scores.</summary>
     public const int ReliableChannel = 0;

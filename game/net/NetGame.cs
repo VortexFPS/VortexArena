@@ -3431,8 +3431,23 @@ public sealed partial class NetGame : Node3D
         }
     }
 
+    private GameRenderScale? _gameScale;
+
+    // Remote clients learn the gametype after SetupRender, when the server supplies the map.
+    private void SyncGameScale()
+    {
+        if (IsEditorGametype)
+        {
+            _gameScale?.Dispose();
+            _gameScale = null;
+        }
+        else if (!_shutDown && DisplayServer.GetName() != "headless")
+            _gameScale ??= new GameRenderScale(GetViewport(), MenuState.Cvars);
+    }
+
     private void SetupRender()
     {
+        SyncGameScale();
         _render = new ClientWorld { Name = "Render" };
         // Resolve models/sounds straight from the mounted content VFS so remote players render as real skeletal
         // IQM models + positional sounds resolve (else the placeholder box + the res:// fallback).
@@ -6368,6 +6383,8 @@ public sealed partial class NetGame : Node3D
         _shutDown = true;
         Hud.HudPanel.EditorSession = false;
         Hud.HudPanel.EditorFreeFly = false;
+        _gameScale?.Dispose();
+        _gameScale = null;
         DetachAtmosphere();
         if (_worldEnv is not null)
             Client.SceneLightingSettings.Detach(_worldEnv);
@@ -19737,6 +19754,7 @@ public sealed partial class NetGame : Node3D
         _assets?.Assets.BeginLevel(_map);   // trimmed by the next load: this one runs in live play
         if (!string.IsNullOrWhiteSpace(gametype))
             _gametype = gametype;
+        SyncGameScale();
         _bsp = bsp;
         // Drop the SAME gametype-conditional "*N" submodels the server dropped, so the client's render + collision
         // agree with authority (render and collision MUST match — GameDemo.cs:134/181).
@@ -19902,6 +19920,7 @@ public sealed partial class NetGame : Node3D
         _assets?.Assets.BeginLevel(_map);   // trimmed by the next load: this one runs in live play
         if (!string.IsNullOrWhiteSpace(gametype))
             _gametype = gametype;
+        SyncGameScale();
 
         _vmapDoc = doc;
         _resolvedVmap = resolvedVmap;

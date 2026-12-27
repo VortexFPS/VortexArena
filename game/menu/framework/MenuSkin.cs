@@ -931,11 +931,12 @@ public static class MenuSkin
         }
     }
 
-    /// <summary>Xolonium regular as a plain scalable vector font (for crisp arbitrary pixel sizes in the editor HUD).</summary>
+    /// <summary>Xolonium regular as a plain scalable vector font, for screen-pixel UI outside the 1080p menu canvas
+    /// (such as the map editor HUD, which applies its own <c>cl_editor_hud_scale</c> and per-widget font sizes).</summary>
     public static FontFile? RawBodyFont => _fontRawBody ??= RawFont(bold: false);
 
     /// <summary>Xolonium bold as a plain scalable font, for text that is not Xonotic menu text and is drawn at
-    /// sizes no font map exists for (the fallback "XONOTIC" wordmark and the editor HUD).</summary>
+    /// sizes no font map exists for (the fallback "XONOTIC" wordmark and the map editor HUD).</summary>
     public static FontFile? RawBoldFont => _fontRawBold ??= RawFont(bold: true);
 
     /// <summary>DejaVu Sans Mono as a plain scalable vector monospace font (numeric readouts, cvars, commands).</summary>

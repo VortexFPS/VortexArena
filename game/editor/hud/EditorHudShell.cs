@@ -1386,7 +1386,8 @@ public sealed partial class EditorHudShell : CanvasLayer
 
         Cursor.HoldToFree = holdToFree;
 
-        float clampedScale = EditorHudStyle.ClampScale(hudScale);
+        Vector2 vpSize = GetViewport()?.GetVisibleRect().Size ?? Vector2.Zero;
+        float clampedScale = EditorHudStyle.FitScaleForViewport(hudScale, vpSize);
         bool highContrast = Menu.MenuState.Cvars is { } ac && ac.Has(EditorCvarRegistry.CvarHighContrast)
             && ac.GetFloat(EditorCvarRegistry.CvarHighContrast) != 0f;
         bool altAxis = Menu.MenuState.Cvars is { } ax && ax.Has(EditorCvarRegistry.CvarAltAxisColors)
@@ -1565,6 +1566,7 @@ public sealed partial class EditorHudShell : CanvasLayer
         float jobTop = IsDecorateActive ? EditorDecorateWorkspace.StepPanelTopOffsetPx + 6f : EditorTopBar.BaseHeight + 44f;
         _jobs.OffsetTop = EditorHudStyle.Px(jobTop, _hudScale)
             + (_toastStack.Visible ? _toastStack.Size.Y + 4 : 0);
+        _tourCard.UpdateLayout(vpSize, IsBlocksActive);
         _tourCard.SyncVisibility(active, _suppressCursorPill, PointerVisible);
 
         if (_browserDialog is { IsOpen: true })

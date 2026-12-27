@@ -542,7 +542,9 @@ public static class Q3ShaderParser
             return BlendMode.Opaque;
         // GL_ONE GL_ZERO == opaque overwrite.
         if (src == BlendFactor.One && dst == BlendFactor.Zero) return BlendMode.Opaque;
-        if (src == BlendFactor.One && dst == BlendFactor.One) return BlendMode.Add;
+        // GL_SRC_ALPHA GL_ONE is an add as well, scaled by the texel's alpha: DarkPlaces makes both
+        // MATERIALFLAG_ADD. Called anything else, light beams and warpzone rims are mixed over the scene.
+        if (src is BlendFactor.One or BlendFactor.SrcAlpha && dst == BlendFactor.One) return BlendMode.Add;
         if (src == BlendFactor.SrcAlpha && dst == BlendFactor.OneMinusSrcAlpha) return BlendMode.Blend;
         // Modulate: dst*src either way around.
         if (src == BlendFactor.DstColor && dst == BlendFactor.Zero) return BlendMode.Filter;

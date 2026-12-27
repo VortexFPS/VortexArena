@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using Godot;
+using VortexArena.Formats.Materials;
 using VortexArena.Formats.Md3;
 using VortexArena.Common.Framework;
 using VortexArena.Common.Gameplay;
@@ -663,6 +664,7 @@ public partial class ClientWorld : Node3D
         // materials + tint/duotone duplicates (and their textures) for the process lifetime. The dropper
         // shirt/pants palette alone is up to 16×16 variants per source material. Rebuilt on demand next map.
         _itemTintVariants.Clear();
+        _shaderTakesColormod.Clear();
         _itemDuotoneVariants.Clear();
         _weaponsByItemModel.Clear();
 
@@ -2377,6 +2379,16 @@ public partial class ClientWorld : Node3D
     /// <summary>The desired item look, as one value: compare-for-equality is the whole change gate.</summary>
     private readonly record struct ItemTintSpec(ItemTintKind Kind, Godot.Vector3 Colormod, ItemPaint Paint)
     {
+        /// <summary>Tint only the plain materials, not the shaders (see <see cref="ForPlainMaterials"/>).</summary>
+        public bool PlainMaterialsOnly { get; init; }
+
+        /// <summary>Whether this look writes the colormod/glowmod/shirt/pants instance uniforms.</summary>
+        public bool PaintsUniforms => Kind == ItemTintKind.Duotone || (Kind == ItemTintKind.Colormod && !PlainMaterialsOnly);
+
+        /// <summary>A buff relic's colour. In QuakeC it is the relic's glowmod and not its colormod
+        /// (sv_buffs.qc), so its shaders must not be multiplied by it.</summary>
+        public static ItemTintSpec ForPlainMaterials(Godot.Vector3 c) => ForColormod(c) with { PlainMaterialsOnly = true };
+
         public static readonly ItemTintSpec None = new(ItemTintKind.None, Godot.Vector3.One, default);
 
         /// <summary>QC/DP semantics: '0 0 0' means "leave the color unchanged", '1 1 1' is identity → None.</summary>
@@ -2394,16 +2406,17 @@ public partial class ClientWorld : Node3D
     /// gate (spec + mesh-list identity), so no caller can update one channel and forget the others (the
     /// stuck-tint bug class that fired three times while this machinery was split across two methods).
     ///
-    /// <para>Channel rules: a DARK colormod (max clamped channel ≤ <see cref="GhostDarkMax"/>, e.g. the shipped
-    /// <c>cl_ghost_items_color '-1 -1 -1'</c>) renders as DP does — a flat silhouette — via a PER-ENTITY
-    /// unshaded MaterialOverride (per-entity because CsqcModelEffects' render-flag setters mutate any
-    /// BaseMaterial3D MaterialOverride in place; properties re-asserted each push to heal that; and
-    /// MaterialOverride because it is the one channel that survives ModelAnimator's in-place surface rebuilds).
-    /// A BRIGHT colormod multiplies per-surface BaseMaterial3D variants (ShaderMaterial surfaces stay live —
-    /// flattening them would erase texture/animation). The duotone pushes the four instance uniforms (the
+    /// <para>Channel rules: a colormod goes to every surface on its own, as in DarkPlaces — the model shaders take it
+    /// as their <c>colormod</c>/<c>glowmod</c> uniforms, plain BaseMaterial3D surfaces get a multiplied variant.
+    /// Each shader then applies its blend function's own rule (<see cref="DpMaterialRules.AllowsColormod"/>):
+    /// the shipped ghost colour '-1 -1 -1' turns the body of a taken 25-health item into a black silhouette while
+    /// its red glass, a multiplying blend, stays red glass. Only a mesh with a shader that has no such uniform
+    /// falls back, for a DARK colormod (<see cref="ItemTintRules.IsSilhouette"/>), to a PER-ENTITY unshaded
+    /// MaterialOverride over the whole mesh (per-entity because CsqcModelEffects' render-flag setters mutate any
+    /// BaseMaterial3D MaterialOverride in place; properties re-asserted each push to heal that). The duotone pushes the four instance uniforms (the
     /// channel skin-shader weapon materials actually read) plus BaseMaterial3D duotone variants. Foreign
     /// MaterialOverrides (the placeholder box, MdlBuilder skins — meshes whose ONLY material lives there) are
-    /// never touched. Uniforms are reset to identity whenever the spec is not Duotone.</para>
+    /// never touched. Uniforms are reset to identity when a look that painted them ends.</para>
     /// </summary>
     private static void ApplyItemTint(EntityNode node, CsqcState st, in ItemTintSpec spec)
     {
@@ -2436,34 +2449,51 @@ public partial class ClientWorld : Node3D
             return;
         }
 
-        // Channel 1 — instance uniforms. ONLY touched when a Duotone is being painted or was the previously
-        // applied spec (the identity reset that un-paints it). Never write identity onto uniforms we never
+        // Channel 1 — instance uniforms. ONLY touched when the look paints them or the previously applied one did
+        // (the identity reset that un-paints it). Never write identity onto uniforms we never
         // painted: other systems own that channel on some item-classified entities — the CTF flag's per-frame
         // team ApplyColormap (step 1 of this same loop) would be overwritten to a gray banner on every frame
         // this gate re-opens (spawn, model stream-in).
-        bool prevWasDuotone = st.ItemTintSpecValid && st.ItemTintSpecApplied.Kind == ItemTintKind.Duotone;
+        bool prevPainted = st.ItemTintSpecValid && st.ItemTintSpecApplied.PaintsUniforms;
+        float cr = Mathf.Max(spec.Colormod.X, 0f), cg = Mathf.Max(spec.Colormod.Y, 0f), cb = Mathf.Max(spec.Colormod.Z, 0f);
         if (spec.Kind == ItemTintKind.Duotone)
             ModelTint.Apply(meshes, spec.Paint.Colormod, spec.Paint.Glowmod, spec.Paint.Shirt, spec.Paint.Pants);
-        else if (prevWasDuotone)
+        else if (spec.PaintsUniforms)
+            ModelTint.Apply(meshes, new Color(cr, cg, cb), new Color(cr, cg, cb), ModelTint.Black, ModelTint.Black);
+        else if (prevPainted)
             ModelTint.Apply(meshes, ModelTint.White, ModelTint.White, ModelTint.Black, ModelTint.Black);
 
-        // Channel 2 — the dark-flat whole-mesh override (DP black-silhouette ghosts).
-        float cr = Mathf.Max(spec.Colormod.X, 0f), cg = Mathf.Max(spec.Colormod.Y, 0f), cb = Mathf.Max(spec.Colormod.Z, 0f);
-        bool darkFlat = spec.Kind == ItemTintKind.Colormod && MathF.Max(cr, MathF.Max(cg, cb)) <= GhostDarkMax;
-        StandardMaterial3D? flat = null;
-        if (darkFlat)
-        {
-            flat = st.ItemFlatMat ??= new StandardMaterial3D();
-            flat.ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded;
-            flat.BlendMode = BaseMaterial3D.BlendModeEnum.Mix;
-            flat.AlbedoColor = new Color(cr, cg, cb, 1f);
-        }
+        var tint = new System.Numerics.Vector3(spec.Colormod.X, spec.Colormod.Y, spec.Colormod.Z);
 
         for (int i = 0; i < meshes.Count; i++)
         {
             MeshInstance3D mi = meshes[i];
             if (mi.Mesh is not Mesh mesh)
                 continue;
+            int surfaces = mesh.GetSurfaceCount();
+
+            // Channel 2 — the whole-mesh fill, for a dark tint on a mesh with a surface that cannot be tinted.
+            bool darkFlat = false;
+            if (spec.Kind == ItemTintKind.Colormod)
+            {
+                bool all = true;
+                for (int s = 0; s < surfaces && all; s++)
+                    all = mesh.SurfaceGetMaterial(s) switch
+                    {
+                        BaseMaterial3D => true,
+                        ShaderMaterial { Shader: { } shader } => !spec.PlainMaterialsOnly && TakesColormod(shader),
+                        _ => false,
+                    };
+                darkFlat = ItemTintRules.ChannelFor(tint, all) == ItemTintChannel.Fill;
+            }
+            StandardMaterial3D? flat = null;
+            if (darkFlat)
+            {
+                flat = st.ItemFlatMat ??= new StandardMaterial3D();
+                flat.ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded;
+                flat.BlendMode = BaseMaterial3D.BlendModeEnum.Mix;
+                flat.AlbedoColor = new Color(cr, cg, cb, 1f);
+            }
             // Only touch MaterialOverride slots we own (null or our own flat) — some meshes carry their ONLY
             // material there (the unresolved-model placeholder box, MdlBuilder skins); replacing or nulling
             // those would strip them to Godot's default white. Such meshes keep their material (alpha still
@@ -2472,7 +2502,6 @@ public partial class ClientWorld : Node3D
                 mi.MaterialOverride = darkFlat ? flat : null;
 
             // Channel 3 — per-surface override variants.
-            int surfaces = mesh.GetSurfaceCount();
             for (int s = 0; s < surfaces; s++)
             {
                 Material? ov = spec.Kind switch
@@ -2480,7 +2509,7 @@ public partial class ClientWorld : Node3D
                     ItemTintKind.Duotone => DuotoneVariant(mesh.SurfaceGetMaterial(s),
                         spec.Paint.OverrideBase, spec.Paint.OverrideEmission),
                     ItemTintKind.Colormod when !darkFlat => TintVariant(mesh.SurfaceGetMaterial(s), spec.Colormod),
-                    _ => null, // None, or darkFlat (the flat MaterialOverride carries the look)
+                    _ => null, // None, or darkFlat (the fill carries the look)
                 };
                 mi.SetSurfaceOverrideMaterial(s, ov);
             }
@@ -2520,7 +2549,7 @@ public partial class ClientWorld : Node3D
                 var def = buffs[i];
                 if (!def.IsBuff || def.Skin != e.Skin)
                     continue;
-                ApplyItemTint(node, st, ItemTintSpec.ForColormod(new Godot.Vector3(def.Color.R, def.Color.G, def.Color.B)));
+                ApplyItemTint(node, st, ItemTintSpec.ForPlainMaterials(new Godot.Vector3(def.Color.R, def.Color.G, def.Color.B)));
                 return;
             }
         }
@@ -2708,9 +2737,16 @@ public partial class ClientWorld : Node3D
     /// (built inside the ClientWorld drive).</summary>
     private static readonly Dictionary<(Material, Godot.Vector3), Material?> _itemTintVariants = new();
 
-    /// <summary>Above this per-channel clamped-multiply value a colormod is NOT a dark ghost — a flat substitute
-    /// would erase the shader's texture detail (the stay-weapon '2 0.5 0.5' tint), so we leave the live shader.</summary>
-    private const float GhostDarkMax = 0.5f;
+    /// <summary>Whether a shader has the per-entity <c>colormod</c> uniform, answered once per shader. Main-thread
+    /// only, like <see cref="_itemTintVariants"/>, and emptied with it.</summary>
+    private static readonly Dictionary<Shader, bool> _shaderTakesColormod = new();
+
+    private static bool TakesColormod(Shader shader)
+    {
+        if (!_shaderTakesColormod.TryGetValue(shader, out bool takes))
+            _shaderTakesColormod[shader] = takes = shader.Code.Contains("instance uniform vec3 colormod", StringComparison.Ordinal);
+        return takes;
+    }
 
     /// <summary>
     /// Get (or build) the tinted duplicate of a shared item surface material. DP applies colormod as a straight
@@ -2722,13 +2758,9 @@ public partial class ClientWorld : Node3D
     {
         if (source is not BaseMaterial3D src)
         {
-            // [#54] ShaderMaterial (a compiled Q3/glow/skin shader — the POWERUP models are almost entirely
-            // these): an arbitrary shader's output can't be colormod-multiplied from here. A DARK tint is now
-            // handled BEFORE this by ApplyItemTint's whole-mesh MaterialOverride flat (the DP black-silhouette
-            // path), so this only sees BRIGHT tints (the g_weapon_stay 'cl_weapon_stay_color 2 0.5 0.5'
-            // still-pickable weapon) — flattening those would erase the model's texture/animation, so leave the
-            // live shader (return null = shared material stays live, alpha-only), the least-wrong option for a
-            // positive multiply.
+            // [#54] A ShaderMaterial stays live: ApplyItemTint gives it the colour as an instance uniform. One without
+            // that uniform keeps its own look under a bright tint (a fill would erase its picture), and is
+            // covered by the whole-mesh fill under a dark one.
             return null;
         }
         var key = (source!, colormod);
@@ -2743,6 +2775,9 @@ public partial class ClientWorld : Node3D
             Color em = src.Emission;
             variant.Emission = new Color(em.R * mr, em.G * mg, em.B * mb, em.A);
         }
+        // A silhouette has no sheen: a lit black material would still show its highlights.
+        if (ItemTintRules.IsSilhouette(new System.Numerics.Vector3(colormod.X, colormod.Y, colormod.Z)))
+            variant.SpecularMode = BaseMaterial3D.SpecularModeEnum.Disabled;
         _itemTintVariants[key] = variant;
         return variant;
     }

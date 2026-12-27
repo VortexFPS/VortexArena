@@ -1570,10 +1570,13 @@ public sealed class AssetSystem
 
     /// <summary>The Godot alpha-scissor cutoff for a stage's Q3 <c>alphaFunc</c> (GE128→0.5, GT0→~0, else 0.5);
     /// 0 when the stage has no alpha test. Mirrors <see cref="ShaderCompiler"/>'s mapping.</summary>
-    private static float DiffuseAlphaCutoff(ShaderStage stage)
+    private float DiffuseAlphaCutoff(ShaderStage stage)
     {
         if (string.IsNullOrEmpty(stage.AlphaFunc))
             return 0f;
+        // DarkPlaces has one alpha test, at one half, whichever alphaFunc the shader names.
+        if (DarkPlacesRules)
+            return 0.5f;
         string f = stage.AlphaFunc!.ToUpperInvariant();
         if (f.Contains("128")) return 0.5f;
         if (f.Contains("GT0") || f.Contains("GE0")) return 0.004f;
@@ -3834,6 +3837,22 @@ public sealed class AssetSystem
         return false;
     }
 
+    /// <summary>
+    /// Whether some texel of <paramref name="t"/> may be less than fully solid. Uses what was recorded at
+    /// upload; otherwise reads the picture back. A picture that arrived block-compressed (the dds cache) cannot
+    /// be scanned - Godot's <c>DetectAlpha</c> answers "none" for BC7 - so every block format that can carry
+    /// alpha counts as having it: blending a solid picture looks the same as drawing it solid, while drawing a
+    /// transparent one solid shows its whole square.
+    /// </summary>
+    internal static bool MayHaveAlpha(Texture2D t)
+    {
+        if (TryGetHasAlpha(t, out bool known)) return known;
+        return t.GetImage() is { } image && (image.IsCompressed()
+            ? image.GetFormat() is not (Image.Format.Dxt1 or Image.Format.RgtcR or Image.Format.RgtcRg
+                or Image.Format.BptcRgbf or Image.Format.BptcRgbfu or Image.Format.Etc or Image.Format.Etc2Rgb8)
+            : image.DetectAlpha() != Image.AlphaMode.None);
+    }
+
     /// <summary>The GPU half, and the only part that belongs inside the upload gate.</summary>
     /// <summary>
     /// Apply <see cref="Picmip"/>: shrink the decoded image by half per level. Skipped for UI/font pages and
@@ -3973,7 +3992,8 @@ public sealed class AssetSystem
                 return null;
             }
             byte[] buf = _fileScratch!;
-            if (enableDedup && length > 0)
+            LightmapRepair? repair = ext == "dds" ? null : FindLightmapRepair(vpath, buf.AsSpan(0, length));
+            if (enableDedup && repair is null && length > 0)
             {
                 ContentDedupKey key = ContentDedupKey.Compute(buf.AsSpan(0, length), category, compMode, picmip);
                 contentKey = key;
@@ -3983,12 +4003,13 @@ public sealed class AssetSystem
                     return null;
                 }
             }
-            return ext switch
+            Image? decoded = ext switch
             {
                 "tga" => DecodeTga(buf, length, vpath),
                 "dds" => DecodeDds(buf, length, vpath),
                 _ => DecodePngFast(buf, length, vpath, allowPremip),
             };
+            return repair is null || decoded is null ? decoded : ApplyLightmapRepair(decoded, repair, vpath);
         }
 
         // Fast zero-copy path for loose JPEGs (.pk3dir / user gamedir): let Godot's native libjpeg-turbo
@@ -4027,6 +4048,39 @@ public sealed class AssetSystem
             "jpg" or "jpeg" => WithAlphaCompanion(LoadViaGodot(bytes, isPng: false, vpath), vpath, ext),
             _ => DecodeUnknown(bytes, vpath), // pcx/wal/etc.: unsupported
         };
+    }
+
+    /// <summary>
+    /// The correction for a map's external lightmap page, when there is one for exactly this file (see
+    /// <see cref="LightmapRepair"/>). Anything that is not a <c>maps/*/lm_*</c> page costs one string test.
+    /// </summary>
+    private LightmapRepair? FindLightmapRepair(string vpath, ReadOnlySpan<byte> file)
+    {
+        if (LightmapRepair.PathFor(vpath) is not { } path || !_vfs.Exists(path))
+            return null;
+        try
+        {
+            LightmapRepair repair = LightmapRepair.Parse(_vfs.ReadBytes(path));
+            return repair.Matches(file) ? repair : null;
+        }
+        catch (Exception ex)
+        {
+            GD.PrintErr($"[AssetSystem] lightmap repair '{path}' not used: {ex.Message}");
+            return null;
+        }
+    }
+
+    private static Image ApplyLightmapRepair(Image page, LightmapRepair repair, string vpath)
+    {
+        int channels = page.GetFormat() switch { Image.Format.Rgb8 => 3, Image.Format.Rgba8 => 4, _ => 0 };
+        byte[] pixels = channels == 0 || page.HasMipmaps() ? Array.Empty<byte>() : page.GetData();
+        if (!repair.Apply(pixels, page.GetWidth(), page.GetHeight(), channels))
+        {
+            GD.PrintErr($"[AssetSystem] lightmap repair for '{vpath}' does not fit the page; the page is used as it is.");
+            return page;
+        }
+        page.SetData(page.GetWidth(), page.GetHeight(), false, page.GetFormat(), pixels);
+        return page;
     }
 
     private Image? DecodePngFast(byte[] buf, int length, string vpath, bool allowPremip)

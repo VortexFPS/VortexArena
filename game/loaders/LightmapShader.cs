@@ -1,4 +1,5 @@
 using Godot;
+using VortexArena.Formats.Materials;
 
 namespace VortexArena.Game.Loaders;
 
@@ -600,6 +601,7 @@ void fragment() {
     /// <summary>The shared opaque <see cref="Shader"/> instance compiled from <see cref="Code"/>.</summary>
     private static readonly object _sharedGate = new();
     private static readonly System.Collections.Generic.Dictionary<Shader, Shader> _depthBiased = new();
+    private static readonly System.Collections.Generic.Dictionary<Shader, Shader> _twoSided = new();
     private static readonly System.Collections.Generic.Dictionary<uint, Shader> _specFast = new();
     private static readonly System.Collections.Generic.Dictionary<uint, Shader> _specDlight = new();
     private static readonly System.Collections.Generic.HashSet<Shader> _allShaders = new();
@@ -625,12 +627,26 @@ void fragment() {
     private const uint SpecMasked         = 1u << 9;
     private const uint SpecTranslucent    = 1u << 10;
     private const uint SpecPolygonOffset  = 1u << 11;
+    private const uint SpecTwoSided       = 1u << 12;
 
     private static Shader TrackLocked(Shader shader, bool translucent = false)
     {
         _allShaders.Add(shader);
         if (translucent) _translucentShaders.Add(shader);
         return shader;
+    }
+
+    /// <summary>The variant of <paramref name="original"/> for a <c>cull none</c> shader (grates, chain-link,
+    /// cactus leaves): drawn from behind too, with the front's lighting (see <see cref="TwoSidedShaderSource"/>).</summary>
+    private static Shader GetTwoSidedLocked(Shader original)
+    {
+        if (!_twoSided.TryGetValue(original, out Shader? twoSided))
+        {
+            twoSided = TrackLocked(new Shader { Code = TwoSidedShaderSource.Convert(original.Code) },
+                _translucentShaders.Contains(original));
+            _twoSided.Add(original, twoSided);
+        }
+        return twoSided;
     }
 
     private static Shader GetDepthBiasedLocked(Shader original)
@@ -1046,19 +1062,25 @@ void fragment() {
         bool translucent = (mask & SpecTranslucent) != 0;
         bool masked = (mask & SpecMasked) != 0;
         bool polyOffset = (mask & SpecPolygonOffset) != 0;
+        bool twoSided = (mask & SpecTwoSided) != 0;
         Shader litBase = translucent ? TranslucentShader : masked ? MaskedShader : Shader;
         bool useSpecDlight = !VortexArena.Game.Client.DpDynamicLightBuffer.UseTierSplit;
         Shader dlightBase = translucent ? UnshadedTranslucentShader : masked ? UnshadedMaskedShader : UnshadedShader;
 
         lock (_sharedGate)
         {
+            if (twoSided)
+            {
+                litBase = GetTwoSidedLocked(litBase);
+                dlightBase = GetTwoSidedLocked(dlightBase);
+            }
             Shader lit = polyOffset ? GetDepthBiasedLocked(litBase) : litBase;
             Shader dlight;
             if (useSpecDlight)
             {
                 if (!_specDlight.TryGetValue(mask, out Shader? dl))
                 {
-                    dl = TrackLocked(new Shader { Code = BuildDlightShaderCode(mask) }, translucent);
+                    dl = TrackLocked(new Shader { Code = SidedCode(BuildDlightShaderCode(mask), twoSided) }, translucent);
                     _specDlight[mask] = dl;
                 }
                 dlight = dl;
@@ -1069,18 +1091,27 @@ void fragment() {
             }
             if (!_specFast.TryGetValue(mask, out Shader? fast))
             {
-                fast = TrackLocked(new Shader { Code = BuildFastShaderCode(mask) }, translucent);
+                fast = TrackLocked(new Shader { Code = SidedCode(BuildFastShaderCode(mask), twoSided) }, translucent);
                 _specFast[mask] = fast;
             }
             return (fast, dlight, lit);
         }
     }
 
+    private static string SidedCode(string code, bool twoSided) => twoSided ? TwoSidedShaderSource.Convert(code) : code;
+
+    /// <summary>Draw <paramref name="material"/> from both sides: its shader says <c>cull none</c>.</summary>
+    internal static void ApplyTwoSided(ShaderMaterial material)
+        => ApplySpec(material, SpecTwoSided, GetTwoSidedLocked);
+
     internal static void ApplyPolygonOffset(ShaderMaterial material)
+        => ApplySpec(material, SpecPolygonOffset, GetDepthBiasedLocked);
+
+    private static void ApplySpec(ShaderMaterial material, uint spec, System.Func<Shader, Shader> variant)
     {
         if (_matSpecs.TryGetValue(material, out SpecBox? box))
         {
-            box.Mask |= SpecPolygonOffset;
+            box.Mask |= spec;
             var (fast, dlight, lit) = GetSpecTrio(box.Mask);
             material.Shader = VortexArena.Game.Client.DpDynamicLightBuffer.SelectShader(fast, dlight, lit, box.WorldCellScoped);
             VortexArena.Game.Client.DpDynamicLightBuffer.Replace(material, fast, dlight, lit, box.WorldCellScoped);
@@ -1090,7 +1121,7 @@ void fragment() {
         Shader original = material.Shader;
         lock (_sharedGate)
         {
-            material.Shader = GetDepthBiasedLocked(original);
+            material.Shader = variant(original);
         }
     }
 

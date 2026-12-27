@@ -189,6 +189,12 @@ public sealed partial class AttachedCosmeticModel : Node3D
         if (_meshes.Count == 0)
             return;
 
+        if (_model is SpriteModel sprite)
+        {
+            sprite.ShowFrame(0, additive: false, colormod);
+            return;
+        }
+
         // Player-skin path: the colormod instance-uniform (no-op where the shader has no such uniform).
         ModelTint.SetColormod(_meshes, colormod);
 

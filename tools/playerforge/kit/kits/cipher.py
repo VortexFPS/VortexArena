@@ -243,6 +243,8 @@ def trunk(kind=""):
     if kind == "pelvis":
         up = np.interp(zz, [4.5, 7, 12, 14], [0.0, 1, 1, 0.4])
         r = r + 0.26 * up * tent(np.abs(A)[None] * np.pi / 180 * r, 1, 3.4)
+    if kind == "waist":  # one keel through all lames, from the breastplate's to the pelvis plate's
+        r = r + 0.3 * tent(np.abs(A)[None] * np.pi / 180 * r, 1, 3.0)
     r = gaussian_filter1d(r, 1.3 / Skin.DU, axis=1, mode="wrap")
     return Tube(F.torso, r, ts[0], dt)
 
@@ -457,11 +459,16 @@ def rams(side):
 
 
 def abdomen(side):
-    """The waist: a bellows of deep folds."""
+    """The waist: a bellows of deep folds, which lies further in behind the lames."""
     p = Part("abdomen", (-6.6, -6.6, 10.4), (6.6, 5.6, 20.2), 0.034, ["run", (0, 0, 19.0), (0, 0, -1), 0.0, 6.4, {"spine4": 0.6, "spine3": 0.4}, {"spine2": 0.6, "spine1": 0.4}])
     s = trunk()
     fold = lambda x, y, z: cp.abs(((z - 0.06 * cp.abs(x) - 0.1) / 1.56) % 1 - 0.5) * 2  # 1 in the valley
-    core = Field(lambda x, y, z: s.dist(x, y, z) + 0.26 + 0.4 * cp.clip((z - 16.4) / 1.2, 0, 1) + 0.6 * cp.clip((14.7 - z) / 0.9, 0, 1) + 0.5 * fold(x, y, z) ** 3, (-6.4, -5.8, 11.2), (6.4, 5.0, 19.8))
+
+    def front(x, y):
+        t = cp.clip((cp.degrees(cp.arctan2(cp.abs(x), 0.2 - y)) - 56) / 16, 0, 1)
+        return 1 - t * t * (3 - 2 * t)
+
+    core = Field(lambda x, y, z: s.dist(x, y, z) + 0.26 + 1.1 * front(x, y) + 0.4 * cp.clip((z - 16.4) / 1.2, 0, 1) + 0.6 * cp.clip((14.7 - z) / 0.9, 0, 1) + 0.5 * fold(x, y, z) ** 3, (-6.4, -5.8, 11.2), (6.4, 5.0, 19.8))
     l = p.layer(core & Field(lambda x, y, z: cp.maximum(12.7 - z, z - 18.9) + 0.01 * (x * x + y * y)), "rubber", 0.05)
     l.press(Field(lambda *q: 0.12 - fold(*q)), 0.05, 0.1)
     return p
@@ -471,24 +478,52 @@ def claws(side):
     """The lower cyan slats, below the light. They turn half as far as the breastplate, or they would run into the belt."""
     p = Part("abdomen_claw", (-6.4, -7.4, 14.0), (6.4, 2.6, 20.4), 0.032, {"spine3": 1})
     low = front_([(96, 19.7, 1), (97, 18.6, 1), (66, 18.4), (3.55, 17.4), (2.5, 16.1), (1.75, 14.6, 1), (1.55, 16.0), (2.0, 17.3), (3.2, 18.75), (66, 19.6)], full=False)
-    l = shell(p, low, "accent", -0.08, 0.5, (0.17, 0.12), sym=True, pad=0.3)
-    slot(l, fspot(80, 19.1, -0.2), 0.05, 0.2, sym=True)
-    hair(l, fline([(64, 19.7), (66, 18.3)], -0.2), sym=True)
+    l = shell(p, low, "accent", 0.06, 0.36, (0.17, 0.12), sym=True, pad=None)
+    slot(l, fspot(80, 19.1, 0.06), 0.05, 0.2, sym=True)
+    hair(l, fline([(64, 19.7), (66, 18.3)], 0.06), sym=True)
     return p
 
 
-def lame(i):
-    """The plates over the bellows: a red tabard in two lames in front, gunmetal vertebrae behind, each lying on the
-    one below and long enough to slide on it. 0 is the highest."""
+LAMES = (  # lower edge, upper edge, lift at either; from the middle outwards
+    ([(0, 15.75), (1.0, 16.0), (2.2, 16.85), (3.2, 17.7), (52, 18.35), (63, 19.0, 1)], [(50, 18.9, 1), (3.0, 18.2), (2.1, 17.35), (1.5, 17.3), (1.2, 18.4), (0.9, 19.3), (0, 19.3)], -0.26, -0.46),
+    ([(0, 14.45), (1.0, 14.65), (2.2, 15.4), (3.2, 16.15), (52, 16.75), (64, 17.5, 1)], [(52, 18.3, 1), (3.0, 18.0), (1.6, 17.6), (0, 17.6)], -0.52, -0.78),
+    ([(0, 12.1), (1.0, 12.2), (2.2, 12.7), (3.2, 13.4), (54, 14.3), (62, 15.0, 1)], [(52, 17.2, 1), (3.0, 16.9), (1.6, 16.6), (0, 16.5)], -0.78, -1.06),
+)
+
+
+def front_lame(i):
+    """One of three red chevrons that carry the breastplate's keel down to the pelvis plate. 0 is the highest. Each lies
+    on the one below like the tail of a lobster and swells out to its lip, so they slide without meeting."""
+    low, high, lip, root = LAMES[i]
+    thick = 0.27
+
     def make(side):
-        p = Part(f"abdomen_lame{i}", (-2.6, -7.0, 11.4), (2.6, 5.8, 20.6), 0.034, {"spine2": 1})
-        if i != 1:
-            pts, lift = ([(0, 19.6), (1.25, 19.6), (1.32, 17.6), (1.24, 16.2), (1.0, 15.35, 1), (0, 15.1)], 0.12) if i == 0 else ([(0, 17.4), (0.95, 17.4), (1.1, 15.9), (1.3, 14.6), (1.42, 13.2), (1.5, 12.3, 1), (0, 12.1)], -0.12)
-            l = shell(p, front_(pts), "coat", lift, 0.46, (0.2, 0.14), pad=0.3)
-            z = [q[1] for q in pts]
-            hair(l, fline([(0, max(z)), (0, min(z))], lift), 0.028)
-            if i == 0:
-                slot(l, fspot(0.62, 15.95, lift), 0.05, 0.2, sym=True)
+        p = Part(f"abdomen_front{i}", (-5.2, -7.0, 11.4), (5.2, -0.6, 21.0), 0.03, {"spine2": 1})
+        shape = front_([*low, *high], "waist")
+        s = shape.view.skin
+        # the lift at a point, by how far up its own chevron it lies
+        edge = np.polyfit([q[0] ** 2 for q in low[:4]], [q[1] for q in low[:4]], 2)
+        tall = high[-1][1] - low[0][1]
+        up = lambda x, z: cp.clip((z - (edge[0] * x**4 + edge[1] * x * x + edge[2])) / tall, 0, 1)
+        off = lambda x, y, z: s.dist(x, y, z) - (lip + (root - lip) * up(x, z))
+        f = Field(lambda x, y, z: cp.abs(off(x, y, z) + thick / 2) - thick / 2) & shape.f
+        l = p.layer(near(f, shape.lo - 1.4, shape.hi + 0.4), "coat", 0.035)
+        l.press(shape.rim(0.1, lip), 0.13, 0.2, detail=False)
+        hair(l, fline([(0, high[-1][1]), (0, low[0][1])], lip, "waist"), 0.026)
+        # a bone edge along the lip
+        if i < 2:
+            rise = lambda k: [(q[0], q[1] + k) for q in low]
+            streak(l, front_([*rise(0.24)[:-1], (low[-1][0] - 3, low[-1][1] + 0.12, 1), *rise(0.44)[-2::-1]], "waist"), lip)
+        if i:
+            pin(p, l, fspot(3.35, low[3][1] + 0.85, lip, "waist"), 0.13, sym=True)
+        return p
+    return make
+
+
+def lame(i):
+    """The gunmetal vertebrae behind the bellows, each lying on the one below and long enough to slide on it. 0 is the highest."""
+    def make(side):
+        p = Part(f"abdomen_lame{i}", (-2.6, -0.6, 11.4), (2.6, 5.8, 20.6), 0.034, {"spine2": 1})
         k = 2 - i
         z, w, lift = (13.0, 15.05, 17.1)[k], (1.5, 1.35, 1.35)[k], -0.18 + 0.1 * k
         root = [(0, z + 3.3), (0.6, z + 3.3), (0.75, z + 2.6)] if i else [(0, z + 2.3), (0.6, z + 2.3)]
@@ -1032,7 +1067,7 @@ def suit():
     return dye_hands(c, F, "nylon", "rubber")
 
 
-PIECES = {"helmet": helmet, "collar": collar, "collar_neck": neck, "collar_neck_ram": rams, "chest": chest, "back": back, "abdomen": abdomen, **{f"abdomen_lame{i}": lame(i) for i in range(3)}, "abdomen_claw": claws, "belt": belt}
+PIECES = {"helmet": helmet, "collar": collar, "collar_neck": neck, "collar_neck_ram": rams, "chest": chest, "back": back, "abdomen": abdomen, **{f"abdomen_front{i}": front_lame(i) for i in range(3)}, **{f"abdomen_lame{i}": lame(i) for i in range(3)}, "abdomen_claw": claws, "belt": belt}
 GLOVES = gloves(B, F, "rubber", "steel", "metal", "rubber", trim="accent", fine=True)
 
 

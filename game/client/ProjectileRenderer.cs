@@ -722,7 +722,7 @@ public partial class ProjectileRenderer : Node3D
         }
     }
 
-    /// <summary>Quantise a color to a 5-bit-per-channel cache key (matches <c>Decals.SolidTexture</c>) so a
+    /// <summary>Quantise a color to a 5-bit-per-channel cache key so a
     /// continuum of tints collapses to a bounded set of shared resources.</summary>
     private static int ColorKey5(Color c)
         => ((int)(c.R * 31) << 10) | ((int)(c.G * 31) << 5) | (int)(c.B * 31);

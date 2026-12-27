@@ -24,15 +24,15 @@ namespace VortexArena.Game.Client.Particles;
 //  active camera's transform for the view origin/forward (Quake space — the renderer converts).
 //
 //  STAIN BRIDGE: collisions that leave a mark happen INSIDE the sim (it's headless, cl_particles.c:2996-
-//  3042). The sim cannot reference Godot's Decals, so it surfaces marks as a callback the orchestrator
+//  3042). The sim cannot reference the scene's DecalSplats, so it surfaces marks as a callback the orchestrator
 //  wires to this facade's <see cref="ForwardStain"/> (the sim's stain output -> ForwardStain). This facade
-//  then drives the Godot Decals subsystem (projected scorch / blood splat) with the particlefont decal
+//  then drives the DecalSplats node (projected scorch / blood splat) with the particlefont decal
 //  cells. The Quake-space, Godot-free <see cref="ParticleStainEvent"/> is the payload on that seam.
 // =====================================================================================================
 
 /// <summary>
 /// One stain mark raised by the faithful sim when a colliding/blood particle leaves a decal
-/// (cl_particles.c:2996-3042) — the Godot-free payload the backend forwards to <see cref="Decals"/>.
+/// (cl_particles.c:2996-3042) — the Godot-free payload the backend forwards to <see cref="DecalSplats"/>.
 /// All vectors are Quake space; color components are linear 0..1; <see cref="Alpha"/> is 0..1.
 /// </summary>
 public readonly struct ParticleStainEvent
@@ -40,7 +40,7 @@ public readonly struct ParticleStainEvent
     /// <summary>Hit position (Quake space) — the decal center.</summary>
     public readonly NVec3 Origin;
     /// <summary>Projection direction (Quake space): the impact velocity dir, or the inverse surface normal.
-    /// Ignored when <see cref="Projected"/> is true (Decals raycasts for the surface instead).</summary>
+    /// Ignored when <see cref="Projected"/> is true (DecalSplats raycasts for the surface instead).</summary>
     public readonly NVec3 Direction;
     /// <summary>Decal half-size in world units (effectinfo <c>stainsize</c> * particle size).</summary>
     public readonly float Radius;
@@ -51,8 +51,8 @@ public readonly struct ParticleStainEvent
     /// <summary>Particlefont atlas cell for the decal sprite (DP staintex index).</summary>
     public readonly int DecalTexNum;
     /// <summary>True for a point-effect immediatebloodstain / scatter mark with no precomputed hit surface:
-    /// the backend calls <see cref="Decals.SpawnProjected"/> (raycast for the nearest surface). False for a
-    /// collision mark that already has a hit point + direction (straight <see cref="Decals.Spawn"/>).</summary>
+    /// the backend calls <see cref="DecalSplats.SplatPoint"/> (raycast for the nearest surface). False for a
+    /// collision mark that already has a hit point + direction (straight <see cref="DecalSplats.SplatStain"/>).</summary>
     public readonly bool Projected;
     /// <summary>Max ray distance for the projected form (effectinfo <c>originjitter[0]</c>); unused otherwise.</summary>
     public readonly float MaxDist;
@@ -61,10 +61,15 @@ public readonly struct ParticleStainEvent
     /// and applies DP's blood decal scale/alpha (cl_particles.c:3033).</summary>
     public readonly bool IsBlood;
 
+    /// <summary>Normal of the surface that was hit, zero when the event names no surface. <see cref="Direction"/>
+    /// is the particle's velocity for a smear, so it cannot say which way the wall faces.</summary>
+    public readonly NVec3 Normal;
+
     public ParticleStainEvent(NVec3 origin, NVec3 direction, float radius,
         float colorR, float colorG, float colorB, float alpha, int decalTexNum,
-        bool projected = false, float maxDist = 0f, bool isBlood = false)
+        bool projected = false, float maxDist = 0f, bool isBlood = false, NVec3 normal = default)
     {
+        Normal = normal;
         Origin = origin;
         Direction = direction;
         Radius = radius;
@@ -123,14 +128,11 @@ public sealed partial class FaithfulParticleBackend : Node3D
     /// the renderer's atlas build and the stain decal-cell lookup.</summary>
     public ParticleFont? Font { get; private set; }
 
-    /// <summary>The projected-decal subsystem — injected from EffectSystem.Decals. Receives stain events.</summary>
-    public Decals? Decals { get; private set; }
-
-    /// <summary>The faithful surface-splat decal system (DP R_DecalSystem) — preferred over <see cref="Decals"/>
-    /// for every particle mark when wired (multiplicative, surface-conforming; see DecalSplats).</summary>
+    /// <summary>The faithful surface-splat decal system (DP R_DecalSystem): every
+    /// particle mark is drawn by it once wired.</summary>
     public DecalSplats? Splats { get; private set; }
 
-    /// <summary>Wire the splat decal system (orchestrator). Marks route here instead of the Godot-Decal path.</summary>
+    /// <summary>Wire the splat decal system (orchestrator).</summary>
     public void SetSplats(DecalSplats? splats) => Splats = splats;
 
     /// <summary>
@@ -183,7 +185,7 @@ public sealed partial class FaithfulParticleBackend : Node3D
             _renderer.BuildAtlas(Font);
 
         // STAIN BRIDGE: the headless sim raises Engine-side StainEvents on surface impact / immediate blood
-        // stain (it can't touch Godot's Decals); adapt each to the Godot-free ParticleStainEvent and forward.
+        // stain (it can't touch the scene's DecalSplats); adapt each to the Godot-free ParticleStainEvent and forward.
         // Color bytes -> linear 0..1; alpha is 0..1 for stains, 0..255 for the blood-no-staintex path -> map
         // both robustly; a negative texnum (blood picks a decal) falls back to the blood-decal cell band.
         _runner.OnStain = ev => ForwardStain(new ParticleStainEvent(
@@ -191,7 +193,7 @@ public sealed partial class FaithfulParticleBackend : Node3D
             ev.ColorR / 255f, ev.ColorG / 255f, ev.ColorB / 255f,
             ev.Alpha > 1.5f ? ev.Alpha / 255f : ev.Alpha,
             ev.TexNum,
-            ev.Projected, ev.MaxDist, ev.IsBlood));
+            ev.Projected, ev.MaxDist, ev.IsBlood, ev.Normal));
 
         // The update started in _Process is ended, and its buffer handed over, just before the frame is drawn.
         _preDraw = Callable.From(OnFramePreDraw);
@@ -259,9 +261,6 @@ public sealed partial class FaithfulParticleBackend : Node3D
         if (_renderer is not null && font is not null)
             _renderer.BuildAtlas(font);
     }
-
-    /// <summary>Set the projected-decal subsystem (orchestrator wiring) for stain forwarding.</summary>
-    public void SetDecals(Decals? decals) => Decals = decals;
 
     /// <summary>Set the CLIENT cvar store (MenuState.Cvars) the sim + renderer read cl_particles* from. MUST
     /// be the client store — on a listen server Api.Cvars is the server store and cl_particles reads 0, which
@@ -403,14 +402,14 @@ public sealed partial class FaithfulParticleBackend : Node3D
     };
 
     // ---------------------------------------------------------------------------------------------
-    //  Stain bridge — forward the sim's collision marks to the Godot Decals subsystem.
+    //  Stain bridge — forward the sim's collision marks to the DecalSplats node.
     // ---------------------------------------------------------------------------------------------
 
     /// <summary>
-    /// Forward one sim stain mark to the Godot Decals subsystem (the wiring seam: the orchestrator
-    /// subscribes the sim's stain output to this method, since the headless sim cannot reference Decals).
+    /// Forward one sim stain mark to the DecalSplats node (the wiring seam: the orchestrator
+    /// subscribes the sim's stain output to this method, since the headless sim cannot reference Godot).
     /// <paramref name="ev"/> carries the Quake-space hit position, projection direction, decal atlas cell,
-    /// color and size/alpha — exactly the inputs <see cref="Decals.Spawn"/>/<see cref="Decals.SpawnProjected"/>
+    /// color and size/alpha — exactly the inputs <see cref="DecalSplats.SplatStain"/>/<see cref="DecalSplats.SplatPoint"/>
     /// consume. Chooses the particlefont DECAL form of the stain cell so the mark reads as the real Xonotic
     /// scorch/blood sprite (cl_particles.c:2996-3042).
     /// </summary>
@@ -419,17 +418,8 @@ public sealed partial class FaithfulParticleBackend : Node3D
         DecalSplats? splats = Splats;
         if (splats is null)
             return;
-        // cl_decals master toggle (DP CL_SpawnDecalParticleForSurface gates on cl_decals.integer; the
-        // 2026-06-14 graphics audit flagged the port's toggle as dead — playtest #37 wires it). cl_decals
-        // is a DP ENGINE cvar (default 1) that the shipped cfg tree never sets, so UNSET means ON — only an
-        // explicit 0 disables (the cl_autopause unset-is-on pattern).
-        VortexArena.Common.Services.ICvarService? cv = _pendingCvars;
-        if (cv is not null)
-        {
-            string dec = cv.GetString("cl_decals");
-            if (!string.IsNullOrEmpty(dec) && cv.GetFloat("cl_decals") == 0f)
-                return;
-        }
+        if (!DecalSplats.Wanted)
+            return;
 
         // The event color is the raw INVMOD REMOVAL amount, exactly what DP feeds
         // R_DecalSystem_SplatEntities (the sim applies DP's per-path complements — see ParticleSim's
@@ -454,8 +444,11 @@ public sealed partial class FaithfulParticleBackend : Node3D
             // MaxDist is the emitter's originjitter[0], carried on the event.
             splats.SplatPoint(ev.Origin, ev.MaxDist, size, color, alpha, tex);
         else
-            splats.Splat(ev.Origin, ev.Direction, size, color, alpha, tex);
+            splats.SplatStain(ev.Origin, ev.Direction, ev.Normal, size, color, alpha, tex, wet: ev.IsBlood || IsBloodCell(tex));
     }
+
+    // tex_blooddecal: the atlas cells of the blood pictures (cl_particles.c:289). Blood blocks name them in staintex.
+    private static bool IsBloodCell(int tex) => tex is >= 16 and < 24;
 
     // ---------------------------------------------------------------------------------------------
     //  Per-frame: advance the sim, then sync the renderer to the live pool from the active camera.

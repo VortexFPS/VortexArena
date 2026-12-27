@@ -504,6 +504,8 @@ public partial class ClientWorld : Node3D
             path => CosmeticMd3Loader?.Invoke(path),
             (path, skin) => CosmeticModelLoader?.Invoke(path, skin));
 
+        Effects.Gibs.FindVictim = FindGibVictim;
+
         // Casing bounce sounds (Base Casing_Touch: brass*/casings* on touch at speed): route them through the
         // positional sound path at VOL_BASE on CH_SHOTS with ATTEN_LARGE (the DP atten value 1 → quieter/closer
         // falloff, since gain = (1 - min(1, dist*atten/radius))^exp). Matches sound(this, CH_SHOTS, s, VOL_BASE,
@@ -3160,6 +3162,34 @@ public partial class ClientWorld : Node3D
         }
         CsqcStateFor(entity).IsPlayerModel = true;
         ModelTint.ApplyAppearance(node, ResolveForcedColormap(entity), isDead: false, deathTime: 0f, isRespawnGhost: false);
+    }
+
+    /// <summary>Whose body came apart at this place. The gib event carries a place and no name, as in Xonotic,
+    /// but the body stays registered, in its last pose, until its owner spawns again.</summary>
+    private ModelGibs.Victim? FindGibVictim(NVec3 origin)
+    {
+        const float Reach = 96f, Alive = 48f;
+        ulong now = Time.GetTicksMsec();
+        PlayerModel? best = null;
+        float nearest = Reach + Alive;
+        foreach (PlayerModel model in _playerModels.Values)
+        {
+            if (!GodotObject.IsInstanceValid(model) || model.Bound is not { IsFreed: false } player
+                || (model.BurstAt != 0 && now - model.BurstAt < 1000))
+                continue;
+            float distance = NVec3.Distance(player.Origin, origin);
+            if (distance > Reach)
+                continue;
+            // The event can come before the news of the death, so the living count, but behind the dead.
+            if (player.Alpha >= 0f && !IsDeadModel(player))
+                distance += Alive;
+            if (distance < nearest)
+                (best, nearest) = (model, distance);
+        }
+        if (best?.Severed() is not { } pieces)
+            return null;
+        best.BurstAt = Math.Max(now, 1);
+        return new ModelGibs.Victim(best, pieces, _csqc.TryGetValue(best.Bound!.Index, out CsqcState? st) ? st.Effects.Tint : default);
     }
 
     private void OnFootfall(PlayerModel model, VortexArena.Engine.Simulation.Footfall step)

@@ -102,6 +102,7 @@ public partial class VxItem : Control
 
     public override void _Draw()
     {
+        _darkPick = false;
         Paint();
         if (!Frameless && Vx.KeyNav && HasFocus())
             Vx.Outline(this, Box.Grow(Vx.L(1)), Vx.White, Vx.L(2.5f));
@@ -109,10 +110,19 @@ public partial class VxItem : Control
 
     // ---- painting shorthands ------------------------------------------------------------------------------
 
-    /// <summary>A list row's background: frost when selected, a light wash under the pointer, a hairline below.</summary>
+    private bool _darkPick;
+
+    /// <summary>The dark ground of a picked row. From here on <see cref="Text"/> and <see cref="Dim"/> stay bright.</summary>
+    public void PickedBack()
+    {
+        _darkPick = true;
+        VxPaint.Picked(this, Box);
+    }
+
+    /// <summary>A list row's background: dark with the accent when selected, a light wash under the pointer, a hairline below.</summary>
     public void RowBack(bool line = true)
     {
-        if (Selected) DrawRect(Box, Vx.Frost);
+        if (Selected) PickedBack();
         else if (Hot) DrawRect(Box, Vx.Light(0.10f));
         else if (Marked)
         {
@@ -122,8 +132,10 @@ public partial class VxItem : Control
         if (line && !Selected) DrawRect(new Rect2(0f, Size.Y - 1f, Size.X, 1f), Vx.Line);
     }
 
-    public Color Text => Disabled ? Selected ? Vx.A(Vx.MutedInk, 0.6f) : Vx.A(Vx.Muted, 0.55f) : Selected ? Vx.Ink : Vx.Frost;
-    public Color Dim => Disabled ? Selected ? Vx.A(Vx.MutedInk, 0.5f) : Vx.A(Vx.Muted, 0.45f) : Selected ? Vx.MutedInk : Vx.Muted;
+    /// <summary>A selected item wants dark ink, unless it lies on <see cref="PickedBack"/>: the others fill themselves light.</summary>
+    private bool OnLight => Selected && !_darkPick;
+    public Color Text => Disabled ? OnLight ? Vx.A(Vx.MutedInk, 0.6f) : Vx.A(Vx.Muted, 0.55f) : OnLight ? Vx.Ink : Vx.Frost;
+    public Color Dim => Disabled ? OnLight ? Vx.A(Vx.MutedInk, 0.5f) : Vx.A(Vx.Muted, 0.45f) : OnLight ? Vx.MutedInk : Vx.Muted;
 
     public float Put(float x, float cy, string text, Vx.Face face, float size, Color? color = null, float width = -1f, int align = -1) =>
         Vx.Text(this, x, cy, text, face, size, color ?? Text, width, align);
@@ -143,7 +155,7 @@ public partial class VxItem : Control
     {
         float s = Vx.F(size);
         var r = new Rect2(x, Mathf.Round(cy - s * 0.5f), s, s);
-        Color edge = Selected ? Vx.MutedInk : Vx.A(Vx.Muted, Hot ? 1f : 0.75f);
+        Color edge = OnLight ? Vx.MutedInk : Vx.A(Vx.Muted, Hot ? 1f : 0.75f);
         if (on)
         {
             DrawRect(r, Vx.Blue);
@@ -217,7 +229,7 @@ public sealed class VxServerRows
         for (int i = 0; i < Items.Count; i++) { Items[i].Visible = i < shown.Count; Items[i].QueueRedraw(); }
     }
 
-    // Dark, unlike the frost of other rows: server names bring outlined Quake letters that only read on a dark ground.
+    // Like VxPaint.Picked, but the panel shows through and the row still answers to the pointer: it has a button to press.
     private static void Back(VxItem x)
     {
         if (!x.Selected) { x.RowBack(); return; }
@@ -250,6 +262,21 @@ public static class VxKey
 
 public static class VxPaint
 {
+    /// <summary>How much of the finish's accent is in a picked row's ground.</summary>
+    private const float SelectedTint = 0.24f;
+
+    /// <summary>
+    /// The ground of the picked row of a list, table or popup: dark and tinted with the accent, never a bright one. Names
+    /// with Quake letters are drawn by the game's own text, which outlines every letter in black, and dark ink inside that
+    /// outline is a smudge.
+    /// </summary>
+    public static void Picked(CanvasItem on, Rect2 box)
+    {
+        on.DrawRect(box, new Color(Vx.Solid, 1f).Lerp(new Color(Vx.Blue, 1f), SelectedTint));
+        on.DrawRect(box.Grow(-0.5f), Vx.A(Vx.Blue, 0.7f), false, 1f);
+        on.DrawRect(new Rect2(box.Position, new Vector2(Vx.L(5), box.Size.Y)), Vx.Blue);
+    }
+
     /// <summary>A picture cropped to fill a box.</summary>
     public static void Cover(CanvasItem on, Texture2D? tex, Rect2 r, Color? tint = null)
     {
@@ -282,7 +309,7 @@ public static class VxPaint
     public static float ChipWidth(string text, float size = 17f) => Vx.Width(text, Vx.Face.Semi, size) + Vx.F(16);
 
     /// <summary>A small tag. Returns its width in pixels.</summary>
-    public static float Chip(CanvasItem on, float x, float cy, string text, Tone tone = Tone.Plain, bool onLight = false, float size = 17f)
+    public static float Chip(CanvasItem on, float x, float cy, string text, Tone tone = Tone.Plain, float size = 17f)
     {
         (Color back, Color fore) = tone switch
         {
@@ -292,7 +319,6 @@ public static class VxPaint
             Tone.Blue => (Vx.Blue, Vx.OnBlue),
             _ => (Vx.Light(0.13f), Vx.ChipText),
         };
-        if (onLight && tone != Tone.Blue) (back, fore) = (new Color(Vx.Ink, 0.13f), new Color("1b2632"));
         float w = ChipWidth(text, size), h = Vx.F(size + 8f);
         on.DrawRect(new Rect2(x, Mathf.Round(cy - h * 0.5f), w, h), back);
         Vx.Text(on, x + Vx.F(8), cy, text, Vx.Face.Semi, size, fore);
@@ -477,12 +503,9 @@ public partial class VxTable : Control
     /// <param name="Width">Design units, or 0 to share what is left over.</param>
     public readonly record struct Column(string Title, float Width, int Align = -1, int SortKey = 0);
 
-    /// <summary>How much of the finish's accent is in the picked row's ground.</summary>
-    private const float SelectedTint = 0.24f;
-
-    /// <param name="onLight">The cell lies on a light ground and wants dark ink. No row does: the picked one is dark too,
-    /// so every cell keeps its bright inks. A page that wants to mark the picked row's text asks <see cref="Selected"/>.</param>
-    public delegate void CellPainter(VxTable t, int row, int col, Rect2 cell, bool onLight);
+    /// <summary>Paints one cell. Every row is dark, the picked one too, so the inks are always the bright ones. A page that
+    /// wants to mark the picked row's text asks <see cref="Selected"/>.</summary>
+    public delegate void CellPainter(VxTable t, int row, int col, Rect2 cell);
 
     public Column[] Columns = Array.Empty<Column>();
     public CellPainter? Cell;
@@ -680,14 +703,7 @@ public partial class VxTable : Control
             var box = new Rect2(0f, y, Size.X - (MaxScroll > 0f ? BarW * 1.5f : 0f), rowH);
             if (!Picks(r)) { Heading?.Invoke(this, r, box); continue; }
             bool sel = r == _selected && here;
-            if (sel)
-            {
-                // A dark ground tinted with the accent, never a bright one: names with Quake letters are drawn by the
-                // game's own text, which outlines every letter in black, and dark ink inside that outline is a smudge.
-                DrawRect(box, new Color(Vx.Solid, 1f).Lerp(new Color(Vx.Blue, 1f), SelectedTint));
-                DrawRect(box.Grow(-0.5f), Vx.A(Vx.Blue, 0.7f), false, 1f);
-                DrawRect(new Rect2(box.Position, new Vector2(Vx.L(5), box.Size.Y)), Vx.Blue);
-            }
+            if (sel) VxPaint.Picked(this, box);
             else if (r == _selected)
             {
                 DrawRect(box, Vx.Light(0.14f));
@@ -696,7 +712,7 @@ public partial class VxTable : Control
             else if (r == _over) DrawRect(box, Vx.Light(0.10f));
             if (!sel) DrawRect(new Rect2(box.Position.X, box.End.Y - 1f, box.Size.X, 1f), Vx.Light(0.09f));
             for (int c = 0; c < Columns.Length; c++)
-                Cell?.Invoke(this, r, c, ColumnBox(c, y, rowH), false);
+                Cell?.Invoke(this, r, c, ColumnBox(c, y, rowH));
         }
         if (_count == 0 && Empty.Length > 0)
             Vx.Text(this, 0f, headH + Vx.F(70), Empty, Vx.Face.Medium, 21f, Vx.Muted, Size.X, 0);
@@ -756,7 +772,7 @@ public partial class VxPopup : Control
             string text = labels[i];
             var it = new VxItem(0f, 42f, x =>
             {
-                if (x.Selected) x.DrawRect(x.Box, Vx.Frost); else if (x.Hot) x.DrawRect(x.Box, Vx.Light(0.14f));
+                if (x.Selected) x.PickedBack(); else if (x.Hot) x.DrawRect(x.Box, Vx.Light(0.14f));
                 x.Put(Vx.F(16), x.Size.Y * 0.5f, text, Vx.Face.Semi, 20f, null, x.Size.X - Vx.F(28));
             }, () => { Close(); pick(at); }) { Selected = i == selected };
             list.AddChild(it);

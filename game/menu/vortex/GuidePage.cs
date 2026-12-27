@@ -154,7 +154,7 @@ public sealed partial class GuidePage : VxPage
         static char Digit(float c) => "0123456789ABCDEF"[Mathf.Clamp((int)(c * 15f + 0.5f), 0, 15)];
     }
 
-    private void PaintCell(VxTable t, int row, int col, Rect2 r, bool sel)
+    private void PaintCell(VxTable t, int row, int col, Rect2 r)
     {
         if (row >= _list.Count) return;
         (int topic, GuideEntry e) = _list[row];
@@ -172,10 +172,10 @@ public sealed partial class GuidePage : VxPage
         if (_search.Length > 0)
         {
             string at = Localization.Tr(Topics[topic].Name);
-            Vx.Text(t, x, cy, at, Vx.Face.Medium, 18f, sel ? Vx.MutedInk : Vx.Muted, w, 1);
+            Vx.Text(t, x, cy, at, Vx.Face.Medium, 18f, Vx.Muted, w, 1);
             w -= Vx.Width(at, Vx.Face.Medium, 18f) + Vx.F(12);
         }
-        Vx.Text(t, x, cy, e.Name, Vx.Face.Semi, 21f, sel ? Vx.Ink : Vx.Frost, w);
+        Vx.Text(t, x, cy, e.Name, Vx.Face.Semi, 21f, Vx.Frost, w);
     }
 
     public override Control BarTools() => VxControl.Search(_search, "Search the guide", 300f, s => { _search = s; Fill(); });

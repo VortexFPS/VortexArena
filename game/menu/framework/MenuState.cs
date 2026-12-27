@@ -175,6 +175,8 @@ public static class MenuState
                 string userGameDir = UserPaths.GameDir;
                 Loaders.AssetSystem.DropOpaqueJpegAlphaCacheEntries(vfs, userGameDir);
                 vfs.MountContentRoot(userGameDir);
+                // The Player Forge characters every install can play as, made in memory as they are first read.
+                VortexArena.Formats.Forge.ForgeBuiltins.Attach(vfs, Vortex.ForgePaint.Decode, WebpToPng);
                 _vfs = vfs;
                 MapInfoCache.Invalidate();
                 VortexArena.Common.Diagnostics.Log.Info(
@@ -256,11 +258,22 @@ public static class MenuState
         // because this is where the VFS lives and the command needs nothing from the Godot front-end — so the
         // one registration serves a console line, a bind, and a server.cfg alike.
         _interp.RegisterCommand("fs_rescan",
-            _ => VortexArena.Common.Diagnostics.Log.Help(RescanContent()));
+            _ => VortexArena.Common.Diagnostics.Log.Help(RescanContent()),
+            "rescan mounted .pk3/.pk3dir content directories without restarting");
 
         // The default F11 bind reaches the shared console interpreter directly. This is a Vortex menu command.
-        _interp.RegisterCommand("menu_showbotpolicies", _ => MenuCommand.Run("menu_showbotpolicies"));
-        _interp.RegisterCommand("menu_showplayerforge", _ => MenuCommand.Run("menu_showplayerforge"));
+        _interp.RegisterCommand("menu_showbotpolicies", _ => MenuCommand.Run("menu_showbotpolicies"),
+            "open the Bot Policies dialog");
+        _interp.RegisterCommand("menu_showplayerforge", _ => MenuCommand.Run("menu_showplayerforge"),
+            "open the Player Forge character dialog");
+        // The third-person camera. Here for the same reason: binds, the quick menu and the console all share this interpreter.
+        _interp.RegisterCommand("thirdperson", _ => _cvars?.Set("chase_active", "1"),
+            "see your own character from behind (same as chase_active 1)");
+        _interp.RegisterCommand("firstperson", _ => _cvars?.Set("chase_active", "0"),
+            "look through your character's eyes (same as chase_active 0)");
+        _interp.RegisterCommand("chase_shoulder_swap",
+            _ => _cvars?.Set("chase_shoulder", _cvars.GetFloat("chase_shoulder") < 0f ? "1" : "-1"),
+            "move the third-person camera to the other shoulder");
         _interp.RegisterCommand("keybind_preset", argv =>
         {
             if (argv.Count < 2)
@@ -397,6 +410,7 @@ public static class MenuState
         if (!freshCvars)
             LoadUserConfig();
         SeedGamepadBinds();
+        SeedThirdPersonBinds();
 
         // --- i18n: load the active language's gettext catalog so the menu builds translated (menu.qc m_init +
         //     the engine's PRVM_PO_Load at progs load). prvm_language defaults to "en" (xonotic-client.cfg:91);
@@ -654,6 +668,19 @@ public static class MenuState
         _cvars.MarkArchived(done);
     }
 
+    /// <summary>The same, for the third-person camera's two keys: a player who uses C or H for something keeps it, and
+    /// one who already has a key for either command gets no second one.</summary>
+    private static void SeedThirdPersonBinds()
+    {
+        const string done = "_cl_thirdperson_binds";
+        if (_cvars is null || _cvars.GetFloat(done) != 0f) return;
+        foreach (string id in new[] { "thirdperson", "shoulder_swap" })
+            if (BindInput.KeyForAction(id).Length == 0)
+                VortexArena.Engine.Console.BindTable.BindIfFree(KeyBindings.Defaults[id], BindInput.CommandForAction(id));
+        _cvars.Set(done, "1");
+        _cvars.MarkArchived(done);
+    }
+
     /// <summary>
     /// Apply <c>user://config.cfg</c> (the menu's saved <c>seta</c> preferences) over the loaded defaults, and
     /// re-mark each as archived so it persists again on the next <see cref="SaveUserConfig"/>. The file is the
@@ -787,7 +814,7 @@ public static class MenuState
     }
 
     // DP Host_SaveConfig guards: skip automated runs and sessions that never booted the config chain.
-    private static bool CanSaveConfig() => _booted && _cvars is not null && ConfigSaveSuppressedBy is null;
+    internal static bool CanSaveConfig() => _booted && _cvars is not null && ConfigSaveSuppressedBy is null;
 
     private static string SerializeConfig(bool forExec)
     {
@@ -837,6 +864,13 @@ public static class MenuState
             v = v[1..^1].Replace("\\\"", "\"").Replace("\\\\", "\\");
         value = v;
         return name.Length > 0;
+    }
+
+    // For the pictures of the built-in characters: the engine reads WebP, the picture lookup asks for PNG.
+    private static byte[] WebpToPng(byte[] webp)
+    {
+        using var img = new Godot.Image();
+        return img.LoadWebpFromBuffer(webp) == Error.Ok ? img.SavePngToBuffer() : [];
     }
 
     private static string Escape(string s) => s.Replace("\\", "\\\\").Replace("\"", "\\\"");

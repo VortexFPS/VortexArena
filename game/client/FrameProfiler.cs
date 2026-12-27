@@ -78,7 +78,7 @@ public partial class FrameProfiler : CanvasLayer
     // The §18 effect nodes (music/weather/decals/vehicles/damagetext) are included so they leave proc:other.
     private static readonly string[] TopLevelNodeScopes =
         { "ng.process", "cw.process", "md3.morph", "entitynode", "hud.mgr", "proj", "viewmodel", "nethud",
-          "stream.build", "particles.cpu", "particles.join", "casings", "gibs", "music", "dpaudio", "weather", "atmosphere", "decals.splat", "vehicle.vis", "damagetext",
+          "stream.build", "particles.cpu", "particles.join", "casings", "gibs", "music", "dpaudio", "weather", "atmosphere", "footprints", "decals.splat", "vehicle.vis", "damagetext",
           // (perf-investigation 2026-06-14) the previously-unscoped client _Process nodes that leaked into
           // proc:other on big/populated maps — now attributed so the residual is provably Godot-internal.
           "cev.process", "world.pvscull", "emitters", "clientmisc", "shownames", "hud.radar", "hud.waypoints",
@@ -100,10 +100,15 @@ public partial class FrameProfiler : CanvasLayer
           // (F9) r_motionblur: the per-frame camera-delta measure that drives the smear shader. Inert
           // while the cvar is 0 (it early-outs and hides the overlay).
           "motionblur",
+          // hud_postprocessing_maxbluralpha / r_damageblur / hud_powerup: damage/underwater blur and powerup
+          // screen-edge vignette overlay. Inert while all driving cvars are 0.
+          "postprocessfx",
           // (F4) r_shadow_realtime_world: the per-frame gate + light-style animation over world lights.
           "worldlights",
           // The frozen battle behind the main menu (menu only; never alive during a match).
           "menustage",
+          // The demo replay's own camera: free flight, or a followed player with the traces that keep it out of walls.
+          "spectatorcam",
           // The Vortex menu's own frame: page polling (servers, music) and the hint bar. Menu only as well.
           "vortexmenu", "menumusic", "replaybar",
           // The gamepad: the movement stick into the bind table, once a frame, menu or match.
@@ -464,15 +469,15 @@ public partial class FrameProfiler : CanvasLayer
                 string name = rd.GetCapturedTimestampName(i);
                 ulong g = rd.GetCapturedTimestampGpuTime(i);
                 ulong c = rd.GetCapturedTimestampCpuTime(i);
-                double dg = (g >= prevGpu ? g - prevGpu : 0) / 1000.0;
-                double dc = (c >= prevCpu ? c - prevCpu : 0) / 1000.0;
+                double dg = (g >= prevGpu ? g - prevGpu : 0) / 1_000_000.0; // GPU timestamps are ns
+                double dc = (c >= prevCpu ? c - prevCpu : 0) / 1000.0; // CPU timestamps are µs
                 prevGpu = g; prevCpu = c;
                 if (dg >= 0.01 || dc >= 0.01)
                     sb.Append($"\n  {name,-48} gpu={dg,7:F3}ms cpu={dc,7:F3}ms");
             }
             ulong endGpu = rd.GetCapturedTimestampGpuTime(count - 1);
             ulong endCpu = rd.GetCapturedTimestampCpuTime(count - 1);
-            sb.Append($"\n  TOTAL                                            gpu={(endGpu - baseGpu) / 1000.0,7:F3}ms cpu={(endCpu - baseCpu) / 1000.0,7:F3}ms");
+            sb.Append($"\n  TOTAL                                            gpu={(endGpu - baseGpu) / 1_000_000.0,7:F3}ms cpu={(endCpu - baseCpu) / 1000.0,7:F3}ms");
             GD.Print(sb.ToString());
         }));
     }

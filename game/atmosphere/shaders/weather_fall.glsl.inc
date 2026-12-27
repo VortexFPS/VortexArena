@@ -11,6 +11,7 @@ uniform vec3 drop = vec3(0.0);        // distance fallen (repeats after 8 boxes)
 uniform vec3 speed = vec3(0.0);       // velocity in units per second
 uniform vec4 tint = vec4(1.0);        // linear colour, opacity
 uniform vec4 other = vec4(0.0);       // second colour, share of pieces that use it as glowing embers
+uniform int reach_steps = 8;          // places looked at on the way back to the sky
 
 varying flat vec4 shade;
 varying flat vec2 seed;
@@ -67,8 +68,15 @@ void vertex() {
             }
         }
     }
-    // Under a roof nothing falls. A little above the ground it is gone too, so that splashes take over.
-    if (top_at(at) > at.y || fade < 0.004) fade = 0.0;
+    // Under a roof nothing falls, and in the wind nothing falls behind a wall. A little above the ground it is gone
+    // too, so that splashes take over. Leaves, dust and what rises have no straight path: only a roof stops those.
+    if (fade > 0.004) {
+        float down = -speed.y * rate;
+        vec2 slant = kind < 4 && down > 1.0 ? speed.xz / down : vec2(0.0);
+        slant *= min(1.0, 2.2 / max(length(slant), 0.001));
+        fade *= rain_reach(at, slant, reach_steps, 0.0);
+    }
+    if (fade < 0.004) fade = 0.0;
     UV = c;
     shade = vec4(tint.rgb * mix(0.8, 1.15, g.x), tint.a * fade);
     if (kind == 6) shade.rgb = mix(tint.rgb, other.rgb, g.x) * mix(0.55, 1.1, h.y);

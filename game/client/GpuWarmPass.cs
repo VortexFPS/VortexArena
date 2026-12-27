@@ -904,7 +904,8 @@ public partial class GpuWarmPass : Node
         bool warmEditorPostProcess = false,
         bool warmCanvas2D = false,
         bool warmWelcomeUi = false,
-        bool allowLiveSceneMutation = true)
+        bool allowLiveSceneMutation = true,
+        int maxNodesPerFrame = 0)
     {
         var pass = new GpuWarmPass
         {
@@ -915,6 +916,7 @@ public partial class GpuWarmPass : Node
             _warmCanvas2D = warmCanvas2D,
             _warmWelcomeUi = warmWelcomeUi,
             _allowLiveSceneMutation = allowLiveSceneMutation,
+            _maxNodesPerFrame = Math.Max(0, maxNodesPerFrame),
         };
         if (DisplayServer.GetName() != "headless")
             pass._instances.AddRange(nodes);
@@ -951,6 +953,9 @@ public partial class GpuWarmPass : Node
     private bool _warmCanvas2D;
     private bool _warmWelcomeUi;
     private bool _allowLiveSceneMutation = true;
+    private int _maxNodesPerFrame;
+    private int _attachedCount;
+    private Node3D? _warmRoot;
     private bool _doneFired;
     private SubViewport? _warmMainVp;
     private SubViewport? _warmedLiveWaterVp;
@@ -1053,20 +1058,20 @@ public partial class GpuWarmPass : Node
         // wherever the instances sit; only the cull-from-the-live-view matters.
         var root = new Node3D { Name = "WarmRoot", Position = new Vector3(1_000_000f, 1_000_000f, 1_000_000f) };
         vp.AddChild(root);
+        _warmRoot = root;
 
         var cam = new Camera3D { Name = "WarmCam", Position = new Vector3(0f, 20f, 140f), Current = true };
         root.AddChild(cam);
         cam.LookAt(root.GlobalPosition, Vector3.Up);
 
-        // Park every warm instance in front of the camera. One render frame compiles each referenced pipeline;
-        // the one-shot particles (Explosiveness near 1) emit + draw within the first couple of frames.
-        foreach (Node3D n in _instances)
-            if (GodotObject.IsInstanceValid(n))
-            {
-                root.AddChild(n);
-                if (n is PlayerModel pm)
-                    pm.RebindDirectSkinning();
-            }
+        // Park warm instances in front of the camera. Behind a loading screen (_maxNodesPerFrame == 0) all
+        // attach on frame 1; during live sessions (_maxNodesPerFrame > 0), attach a small batch per frame so
+        // dozens of heavy Vulkan PSO compiles never stall the main/render thread for seconds at a time.
+        int initialBatch = _maxNodesPerFrame > 0
+            ? Math.Min(_maxNodesPerFrame, _instances.Count)
+            : _instances.Count;
+        AttachWarmBatch(root, 0, initialBatch);
+        _attachedCount = initialBatch;
 
         // When the map has WaterReflection SubViewports, warm through the ACTUAL pooled WaterReflection_0
         // SubViewport (created by WaterRenderer.PrepareForGpuWarm) for the 3 warm frames so the compiled Vulkan
@@ -1300,8 +1305,36 @@ public partial class GpuWarmPass : Node
     private float _savedSceneSunEnergy;
     private bool _savedSceneSunShadow;
 
+    private void AttachWarmBatch(Node3D root, int start, int end)
+    {
+        for (int i = start; i < end; i++)
+        {
+            Node3D n = _instances[i];
+            if (GodotObject.IsInstanceValid(n))
+            {
+                root.AddChild(n);
+                if (n is PlayerModel pm)
+                    pm.RebindDirectSkinning();
+            }
+        }
+    }
+
     public override void _Process(double delta)
     {
+        if (_attachedCount < _instances.Count)
+        {
+            if (_warmRoot is not null && GodotObject.IsInstanceValid(_warmRoot))
+            {
+                int nextEnd = Math.Min(_instances.Count, _attachedCount + _maxNodesPerFrame);
+                AttachWarmBatch(_warmRoot, _attachedCount, nextEnd);
+                _attachedCount = nextEnd;
+            }
+            else
+            {
+                _attachedCount = _instances.Count;
+            }
+            return;
+        }
         if (--_framesLeft > 0)
         {
             if (_framesLeft == 2 && _warmEditorPostProcess)

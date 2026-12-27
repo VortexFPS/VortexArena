@@ -50,6 +50,9 @@ public static class MenuCommand
     /// <summary><c>connect ADDR</c> — connect to a server.</summary>
     public static Action<string>? Connect;
 
+    /// <summary><c>reconnect</c> — reconnect to the last connected server.</summary>
+    public static Action? Reconnect;
+
     /// <summary>Play a demo selected from the mounted native game data. The second argument enables timedemo.</summary>
     public static Action<string, bool>? PlayDemo;
 
@@ -114,6 +117,24 @@ public static class MenuCommand
     /// defaults to false (no match) when unwired.
     /// </summary>
     public static Func<bool>? InMatch;
+
+    // What the quick menu shows about the running match, for both client stacks. All wired by Shell; null (nothing
+    // known) at the menu and in tests.
+
+    /// <summary>The local player only watches: a spectator or a free-flying observer.</summary>
+    public static Func<bool>? IsSpectating;
+
+    /// <summary>The running mode has teams.</summary>
+    public static Func<bool>? IsTeamplay;
+
+    /// <summary>The match is in its warmup, where the players say that they are ready.</summary>
+    public static Func<bool>? IsWarmup;
+
+    /// <summary>A recording is being played back rather than a match.</summary>
+    public static Func<bool>? IsRecording;
+
+    /// <summary>The map's file name, the mode's short name and the server's name; each empty when not known.</summary>
+    public static Func<(string Map, string Gametype, string Server)>? MatchInfo;
 
     // Only local hosts have a policy service. Never send local model paths to a remote server.
     public static Func<string?>? BotStatus;
@@ -198,12 +219,33 @@ public static class MenuCommand
                 break;
 
             case "map":
-            case "devmap":
+            case "changelevel":
+            case "chmap":
                 if (t.Count > 1) StartMap?.Invoke(t[1]);
+                break;
+
+            case "devmap":
+                if (t.Count > 1)
+                {
+                    cvars.Set("sv_cheats", "1");
+                    StartMap?.Invoke(t[1]);
+                }
                 break;
 
             case "connect":
                 if (t.Count > 1) Connect?.Invoke(t[1]);
+                break;
+
+            case "reconnect":
+                Reconnect?.Invoke();
+                break;
+
+            case "playdemo":
+                if (t.Count > 1) PlayDemo?.Invoke(t[1], false);
+                break;
+
+            case "timedemo":
+                if (t.Count > 1) PlayDemo?.Invoke(t[1], true);
                 break;
 
             case "set":
@@ -233,10 +275,17 @@ public static class MenuCommand
                 break;
 
             case "cvar_resettodefaults_all":
+                VortexArena.Engine.Console.ConsoleCommands.ResetCvarsToDefaults(cvars, archivedOnly: null);
+                break;
+
             case "cvar_resettodefaults_saved":
+            case "cvar_resettodefaults_saveonly":
+                VortexArena.Engine.Console.ConsoleCommands.ResetCvarsToDefaults(cvars, archivedOnly: true);
+                break;
+
             case "cvar_resettodefaults_nosave":
-                foreach (string name in new List<string>(cvars.Names))
-                    cvars.ResetToDefault(name);
+            case "cvar_resettodefaults_nosaveonly":
+                VortexArena.Engine.Console.ConsoleCommands.ResetCvarsToDefaults(cvars, archivedOnly: false);
                 break;
 
             // ---- nav verbs (menu_cmd.qc GameCommand) -------------------------------------------------------
@@ -348,12 +397,29 @@ public static class MenuCommand
                 SendGame(t.Count > 1 ? "g_sandbox " + string.Join(' ', t.GetRange(1, t.Count - 1)) : "g_sandbox");
                 break;
 
+            case "name":
+            case "color":
+            case "playermodel":
+            case "playerskin":
+                if (MenuState.Interp is { } playerInterp && _consoleDepth < 4 && ConsoleKnows(cmd, t))
+                {
+                    _consoleDepth++;
+                    try { playerInterp.ExecuteCommand(Join(t), null); }
+                    finally { _consoleDepth--; }
+                }
+                else
+                {
+                    ApplyPlayerProfileFallback(cmd, t, cvars);
+                }
+                break;
+
             // Direct gameplay verbs the pause-menu / team-select buttons issue. These are real server commands
             // (Commands.cs: ready/join/spectate; selectteam handles spec/spectator/spectate). resetmatch is the
             // campaign "Restart level" command.
             case "join":
             case "spec":
             case "spectate":
+            case "team":
             case "ready":
             case "resetmatch":
                 SendGame(string.Join(' ', t));
@@ -382,6 +448,7 @@ public static class MenuCommand
 
             // Config actions are issued by the local menu and share the native interpreter and user paths.
             case "saveconfig":
+            case "writeconfig":
                 if (t.Count > 1 && !t[1].Equals("config.cfg", StringComparison.OrdinalIgnoreCase))
                     MenuState.SaveNamedConfig(t[1]);
                 else MenuState.SaveUserConfig();
@@ -397,7 +464,10 @@ public static class MenuCommand
                 break;
 
             // The native widgets already observe the cvar store that the cfg just updated.
+            // DP `wait` (used in `menu_loadmap_prepare` between `disconnect` and `g_campaign 0`) is a frame
+            // yield in DP's Cbuf; our menu dispatcher runs synchronously so it is a harmless no-op here.
             case "sync":
+            case "wait":
                 break;
 
             default:
@@ -464,6 +534,85 @@ public static class MenuCommand
         }
         return sb.ToString();
     }
+
+    /// <summary>
+    /// Fallback when <see cref="MenuState.Interp"/> is unwired (e.g. headless menu tests) for player profile
+    /// commands (<c>name</c>, <c>color</c>, <c>playermodel</c>, <c>playerskin</c>): update the backing
+    /// <c>_cl_*</c> cvar and forward to the live match when connected.
+    /// </summary>
+    private static void ApplyPlayerProfileFallback(string cmd, List<string> t, VortexArena.Engine.Simulation.CvarService cvars)
+    {
+        if (t.Count < 2)
+            return;
+        var inv = System.Globalization.CultureInfo.InvariantCulture;
+        switch (cmd)
+        {
+            case "name":
+            {
+                string val = string.Join(' ', t.GetRange(1, t.Count - 1));
+                foreach (string cv in new[] { "_cl_name", "name" })
+                {
+                    cvars.Set(cv, val);
+                    cvars.MarkArchived(cv);
+                }
+                if (InMatch?.Invoke() == true)
+                    SendGame($"name {QuoteConsoleArg(val)}");
+                break;
+            }
+            case "color":
+            {
+                int cur = (int)cvars.GetFloat("_cl_color") & 0xFF;
+                int packed = cur;
+                if (t.Count >= 3
+                    && int.TryParse(t[1], System.Globalization.NumberStyles.Integer, inv, out int pants)
+                    && int.TryParse(t[2], System.Globalization.NumberStyles.Integer, inv, out int shirt))
+                {
+                    if (pants >= 0 || shirt >= 0)
+                    {
+                        int newPants = pants < 0 ? (cur & 0x0F) : (pants & 0x0F);
+                        int newShirt = shirt < 0 ? ((cur >> 4) & 0x0F) : (shirt & 0x0F);
+                        packed = (newShirt << 4) | newPants;
+                        cvars.Set("_cl_color", packed.ToString(inv));
+                        cvars.MarkArchived("_cl_color");
+                    }
+                }
+                else if (int.TryParse(t[1], System.Globalization.NumberStyles.Integer, inv, out int combined) && combined >= 0)
+                {
+                    packed = combined & 0xFF;
+                    cvars.Set("_cl_color", packed.ToString(inv));
+                    cvars.MarkArchived("_cl_color");
+                }
+                if (InMatch?.Invoke() == true)
+                    SendGame($"color {packed}");
+                break;
+            }
+            case "playermodel":
+            {
+                string model = t[1].Trim();
+                if (model.Length == 0)
+                    return;
+                cvars.Set("_cl_playermodel", model);
+                cvars.MarkArchived("_cl_playermodel");
+                if (InMatch?.Invoke() == true)
+                    SendGame($"playermodel {QuoteConsoleArg(model)}");
+                break;
+            }
+            case "playerskin":
+            {
+                if (!int.TryParse(t[1], System.Globalization.NumberStyles.Integer, inv, out int skin) || skin < 0)
+                    return;
+                string value = skin.ToString(inv);
+                cvars.Set("_cl_playerskin", value);
+                cvars.MarkArchived("_cl_playerskin");
+                if (InMatch?.Invoke() == true)
+                    SendGame($"playerskin {value}");
+                break;
+            }
+        }
+    }
+
+    private static string QuoteConsoleArg(string value)
+        => string.Concat('"', value.Replace("\\", "\\\\").Replace("\"", "\\\""), '"');
 
     /// <summary>One of the snd_attenuation_method_N aliases: the method, then the curve DarkPlaces spatializes with.</summary>
     private static void SetAttenuation(string method, string radius, string exponent, string decibel)

@@ -68,7 +68,7 @@ internal sealed class ForgePaint(VirtualFileSystem files) : IDisposable
 
     private static byte Byte(float v) => (byte)Math.Clamp((int)v, 0, 255);
 
-    private static (int Size, byte[] Grey) Decode(byte[] packed)
+    internal static (int Size, byte[] Grey) Decode(byte[] packed)
     {
         using var img = new Image();
         var error = packed[0] == 'R' ? img.LoadWebpFromBuffer(packed) : img.LoadJpgFromBuffer(packed);
@@ -92,11 +92,7 @@ internal sealed class ForgePaint(VirtualFileSystem files) : IDisposable
             sheet == _gear
                 ? string.Join(',', gear.Ids)
                 : string.Join(',', outfit!.Ids) + "/" + outfit.Frame + "/" + outfit.SuitId;
-        // Gear takes after the outfit it is worn with: the paint of its chest plate, or of the garment.
-        string? look =
-            sheet != _gear || outfit == null ? null
-            : outfit.Ids[1].Length > 0 ? outfit.Ids[1]
-            : outfit.SuitId;
+        string? look = sheet == _gear ? ForgeLook.GearLook(outfit) : null;
         string key = System.Text.Json.JsonSerializer.Serialize(
             new object?[]
             {
@@ -121,19 +117,15 @@ internal sealed class ForgePaint(VirtualFileSystem files) : IDisposable
                 : ForgeLook.Sheet(sheet == _gear ? gear : outfit!.Plates, Decode);
             sheet.Ground = new(worn, maps, places);
         }
-        ForgeInk[][] Inks(ForgeSheet s, string? all) =>
-            s.Ids.Select((id, slot) =>
-                    ForgeLook.Inks(
-                        kits[all ?? (id.Length > 0 ? id : outfit?.SuitId ?? s.Ids.First(x => x.Length > 0))],
-                        d,
-                        s.Slots[slot]
-                    )
-                )
-                .ToArray();
-        var inks =
-            sheet == _cloth ? [ForgeLook.Inks(kits[outfit!.SuitId], d, "Undersuit")]
-            : sheet == _gear ? Inks(gear, look)
-            : Inks(outfit!.Plates, null);
+        var inks = ForgeLook.Inks(
+            sheet == _cloth ? ForgeMesh.Garment
+                : sheet == _gear ? ForgeMesh.Gear
+                : ForgeMesh.Armor,
+            outfit,
+            gear,
+            kits,
+            d
+        );
         var (_, surface, points) = sheet.Ground;
         var stencils =
             sheet == _plates
@@ -219,10 +211,28 @@ internal sealed class ForgePaint(VirtualFileSystem files) : IDisposable
     {
         Interrupt();
         Release(true);
+        foreach (var coat in _coats.Values)
+        {
+            if (coat.Material is { } mat && GodotObject.IsInstanceValid(mat))
+                mat.Dispose();
+            coat.Material = null;
+            if (coat.Images is { } imgs)
+            {
+                foreach (var (_, image) in imgs)
+                    if (GodotObject.IsInstanceValid(image))
+                        image.Dispose();
+                coat.Images = null;
+            }
+        }
+        _coats.Clear();
+        _plates.Coat = _cloth.Coat = _gear.Coat = null;
+        _plates.Ground = _cloth.Ground = _gear.Ground = null;
         foreach (var material in _preview.Values)
-            material.Dispose();
+            if (GodotObject.IsInstanceValid(material))
+                material.Dispose();
         foreach (var image in Imported.Values)
-            image.Dispose();
+            if (GodotObject.IsInstanceValid(image))
+                image.Dispose();
         _preview = [];
         Imported = [];
     }
@@ -254,14 +264,7 @@ internal sealed class ForgePaint(VirtualFileSystem files) : IDisposable
         Add("_orm", p.Orm, Image.Format.Rgba8);
         Add("_glow", p.Glow, Image.Format.Rgb8);
         Add("_shirt", p.Shirt, Image.Format.L8);
-        if (p.Pants != null || p.Marks != null)
-        {
-            // Red always takes the player's colour, green only when it is a team's: see ForgeSkinShader.
-            var both = new byte[p.Size * p.Size * 3];
-            for (int i = 0; i < p.Size * p.Size; i++)
-                (both[3 * i], both[3 * i + 1]) = (p.Pants?[i] ?? 0, p.Marks?[i] ?? 0);
-            Add("_pants", both, Image.Format.Rgb8);
-        }
+        Add("_pants", ForgeLook.PantsAndMarks(p), Image.Format.Rgb8);
         if (mipmaps)
             Parallel.ForEach(list, x => x.Item2.GenerateMipmaps(x.Item1 == "_norm" && x.Item2.GetFormat() == Image.Format.Rgb8));
         return list;

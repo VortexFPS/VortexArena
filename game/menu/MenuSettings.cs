@@ -251,6 +251,6 @@ public sealed class InputSettings
 public sealed class PlayerSettings
 {
     public string Name = "player";
-    public string Model = "Erebus";
+    public string Model = "Meridian";
     public int Color = 2; // index into the menu's color list (2 = Orange)
 }

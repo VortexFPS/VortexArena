@@ -4,6 +4,7 @@
 // out this frame, lines 1918-1958, and what goes in it, lines 2074-2167), cl_parse.c
 // CL_KeepaliveMessage and cl_main.c CL_DisconnectEx.
 using System.Numerics;
+using VortexArena.Legacy.Crypto;
 
 namespace VortexArena.Legacy.Protocol;
 
@@ -43,6 +44,8 @@ public sealed class DpClientConfig
     public double Timeout { get; set; } = 300;
     /// <summary>Seconds between clc_nop keepalives while signing on and otherwise idle (CL_KeepaliveMessage sends one every 5).</summary>
     public double KeepAliveInterval { get; set; } = 5;
+    /// <summary>DarkPlaces crypto negotiation options (<c>crypto_aeslevel</c>, local identity store, peer address).</summary>
+    public DpCryptoOptions Crypto { get; } = new();
 }
 
 /// <summary>
@@ -94,7 +97,7 @@ public sealed class DpClient
         Parser = new DpServerMessageParser(_relay);
         Download = new DpDownload();
         Signon = new DpSignon(_config.Signon, Download);
-        Handshake = new DpConnectionHandshake(_config.ConnectUserInfo, _config.ConnectTries);
+        Handshake = new DpConnectionHandshake(_config.ConnectUserInfo, _config.ConnectTries, _config.Crypto);
         Channel = new DpNetChannel(0);
     }
 
@@ -107,6 +110,17 @@ public sealed class DpClient
     public DpServerMessageParser Parser { get; }
     public DpSignon Signon { get; }
     public DpDownload Download { get; }
+
+    /// <summary>Negotiated peer authority key fingerprint for this connection, or empty.</summary>
+    public string PeerKeyFp { get; private set; } = "";
+    /// <summary>Negotiated peer identity fingerprint for this connection, or empty.</summary>
+    public string PeerIdFp { get; private set; } = "";
+    /// <summary>Negotiated peer identity verification status (0 none, 1 unsigned, 2 CA-signed).</summary>
+    public int PeerIdStatus { get; private set; }
+    /// <summary>Negotiated packet encryption level (0 plaintext, 1..3 AES-256 encrypted).</summary>
+    public int EncryptLevel { get; private set; }
+    /// <summary>True when this connection completed a cryptographic handshake.</summary>
+    public bool CryptoAuthenticated { get; private set; }
 
     /// <summary>cls.servermovesequence: the newest input the server has applied, from the last entity frame.</summary>
     public uint ServerMoveSequence { get; private set; }
@@ -148,7 +162,10 @@ public sealed class DpClient
     /// <summary>CL_EstablishConnection: begin the handshake. The first datagram leaves on the next <see cref="Update"/>.</summary>
     public void Connect(double now)
     {
-        Handshake = new DpConnectionHandshake(_config.ConnectUserInfo, _config.ConnectTries);
+        Handshake.Dispose();
+        Channel.DetachCipher();
+        ClearCryptoSessionState();
+        Handshake = new DpConnectionHandshake(_config.ConnectUserInfo, _config.ConnectTries, _config.Crypto);
         Handshake.Start(now);
         DemoPlayback = false;
         State = DpClientState.Connecting;
@@ -209,7 +226,18 @@ public sealed class DpClient
     // NetConn_ConnectionEstablished
     private void ConnectionEstablished(double now)
     {
+        Channel.DetachCipher();
         Channel = new DpNetChannel(now, _config.ConnectTimeout);
+        DpAesPacketCipher? negotiatedCipher = Handshake.TakeNegotiatedCipher();
+        if (negotiatedCipher is not null)
+            Channel.AttachCipher(negotiatedCipher, requireEncryption: true);
+
+        PeerKeyFp = Handshake.PeerKeyFp;
+        PeerIdFp = Handshake.PeerIdFp;
+        PeerIdStatus = Handshake.PeerIdStatus;
+        EncryptLevel = Handshake.EncryptLevel;
+        CryptoAuthenticated = Handshake.CryptoAuthenticated;
+
         Signon.Reset();
         Parser.Entities.Clear();
         _stuffText.Clear();
@@ -582,12 +610,30 @@ public sealed class DpClient
                 Channel.Transmit(_unreliable.WrittenSpan, now, _outgoing);
         }
         State = DpClientState.Disconnected;
+        Channel.DetachCipher();
+        Handshake.Reset();
+        ClearCryptoSessionState();
     }
 
     private void End(DpClientState state, string? reason)
     {
         State = state;
         LastError = reason;
+        if (state != DpClientState.Connected)
+        {
+            Channel.DetachCipher();
+            Handshake.Reset();
+            ClearCryptoSessionState();
+        }
+    }
+
+    private void ClearCryptoSessionState()
+    {
+        PeerKeyFp = "";
+        PeerIdFp = "";
+        PeerIdStatus = 0;
+        EncryptLevel = 0;
+        CryptoAuthenticated = false;
     }
 
     /// <summary>

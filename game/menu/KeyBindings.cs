@@ -54,6 +54,8 @@ public static class KeyBindings
         // View
         ("zoom",      "Hold zoom"),
         ("togglezoom","Toggle zoom"),
+        ("thirdperson","Toggle 3rd-person view"),
+        ("shoulder_swap","Swap camera shoulder"),
         ("scoreboard","Show scores"),
         ("screenshot","Screenshot"),
         ("botpolicies","Bot brain and models"),
@@ -89,6 +91,8 @@ public static class KeyBindings
         ["weaplast"]   = "Q",
         ["reload"]     = "R",
         ["zoom"]       = "MOUSE3",
+        ["thirdperson"] = "C",
+        ["shoulder_swap"] = "H",
         ["use"]        = "F",
         ["scoreboard"] = "Tab",
         ["screenshot"] = "F12",

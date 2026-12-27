@@ -159,6 +159,8 @@ public sealed partial class SvqcHost : IDisposable
     private readonly bool[] _modelIsBrush = new bool[DpProtocol.MaxModels];
     private readonly Dictionary<string, int> _modelIndex = new(StringComparer.Ordinal), _soundIndex = new(StringComparer.Ordinal);
     private int _modelCount = 1, _soundCount = 1;
+    // Earliest model index added via late svc_precache since ReliableDatagram was last flushed to clients (0 = none).
+    private int _lateModelPrecacheFirst;
     private CsqcEffectInfo? _effects;
 
     /// <summary>sv.lightstyles.</summary>
@@ -745,8 +747,20 @@ public sealed partial class SvqcHost : IDisposable
             ReliableDatagram.WriteByte((int)Svc.Precache);
             ReliableDatagram.WriteShort(index);
             ReliableDatagram.WriteString(name);
+            if (_lateModelPrecacheFirst == 0 || index < _lateModelPrecacheFirst)
+                _lateModelPrecacheFirst = index;
         }
         return index;
+    }
+
+    /// <summary>Returns true if any model was precached after <see cref="SvState.Loading"/> since the last call,
+    /// reporting the first new index and the current <see cref="ModelCount"/>.</summary>
+    public bool ConsumeLateModelPrecache(out int firstIndex, out int modelCount)
+    {
+        firstIndex = _lateModelPrecacheFirst;
+        modelCount = _modelCount;
+        _lateModelPrecacheFirst = 0;
+        return firstIndex > 0;
     }
 
     /// <summary>SV_SoundIndex; see <see cref="ModelIndex"/>.</summary>
@@ -802,12 +816,22 @@ public sealed partial class SvqcHost : IDisposable
             bounds = World.TryGetSubmodelBounds(name, out QcVector mins, out QcVector maxs) ? SvModelBounds.FromNormal(mins, maxs) : default;
         }
         // A Wavefront OBJ (map decoration) is not a format the shared model reader knows.
+        // Default mod_obj_orientation to 0 (no Y/Z swap) when unset, matching ObjReader and Xonotic.
         else if (name.EndsWith(".obj", StringComparison.OrdinalIgnoreCase))
-            bounds = Services.ReadFile(name) is { } obj && SvObjModel.TryGetBounds(obj, !Cvars.Has("mod_obj_orientation") || Cvars.GetFloat("mod_obj_orientation") != 0, out System.Numerics.Vector3 lo, out System.Numerics.Vector3 hi)
+            bounds = Services.ReadFile(name) is { } obj && TryComputeObjBounds(obj, Cvars, out System.Numerics.Vector3 lo, out System.Numerics.Vector3 hi)
                 ? SvModelBounds.FromNormal(new QcVector(lo.X, lo.Y, lo.Z), new QcVector(hi.X, hi.Y, hi.Z)) : default;
         else bounds = Models.TryGetBounds(name, out QcVector mins, out QcVector maxs) ? SvModelBounds.FromNormal(mins, maxs) : default;
         _modelBounds[index] = bounds;
         return bounds;
+    }
+
+    /// <summary>Compute Wavefront OBJ bounds honoring <c>mod_obj_orientation</c> (default 0 / no Y/Z swap when
+    /// unset, matching <c>ObjReader</c> and Xonotic).</summary>
+    public static bool TryComputeObjBounds(ReadOnlySpan<byte> file, CvarService cvars,
+        out System.Numerics.Vector3 mins, out System.Numerics.Vector3 maxs)
+    {
+        bool fixOrientation = cvars.Has("mod_obj_orientation") && cvars.GetFloat("mod_obj_orientation") != 0f;
+        return SvObjModel.TryGetBounds(file, fixOrientation, out mins, out maxs);
     }
 
     /// <summary>Whether the model is a brush model (the map or one of its submodels) rather than an alias model or sprite.</summary>

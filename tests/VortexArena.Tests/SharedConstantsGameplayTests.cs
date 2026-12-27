@@ -106,7 +106,7 @@ public sealed class SharedConstantsGameplayTests
         var previousSink = EffectEmitter.Sink;
         try
         {
-            world.ConfigReader = name => name == "models/player/erebus.iqm_0.txt" ? $"species {sidecarSpecies}\n" : null;
+            world.ConfigReader = name => name == SpawnSystem.DefaultPlayerModel + "_0.txt" ? $"species {sidecarSpecies}\n" : null;
             world.Boot("dm", applyStartupOverrides: cvars =>
             {
                 cvars.Set("g_warmup", "0");

@@ -1140,6 +1140,9 @@ public partial class ClientWorld : Node3D
         if (VortexArena.Game.Audio.DpNative.Active && DpStartSound(bare, origin, volume, attenuation, channel, sourceNetId, pitch))
             return;
 
+        if (_dpFocusGuard.ShouldSuppress(bare, Time.GetTicksMsec() / 1000.0, isLooping: false))
+            return;
+
         AudioStream? stream = LoadStream(bare);
         if (stream is null)
             return;
@@ -1159,6 +1162,18 @@ public partial class ClientWorld : Node3D
         {
             StartOneShot(stream, bus, origin, volume, attenuation, pitch, sourceNetId);
         }
+    }
+
+    private void StopNonLoopingOneShots()
+    {
+        for (int i = 0; i < _activeOneShots.Count; i++)
+        {
+            AudioStreamPlayer3D player = _activeOneShots[i].Player;
+            if (GodotObject.IsInstanceValid(player) && player.Playing)
+                player.Stop();
+        }
+        _activeOneShots.Clear();
+        _singleChannelPlayers.Clear();
     }
 
     internal NVec3 WarpzoneSoundOrigin(NVec3 origin, NVec3 listenerQuake)

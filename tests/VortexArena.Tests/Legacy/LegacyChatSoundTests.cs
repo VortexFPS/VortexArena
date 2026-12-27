@@ -30,8 +30,15 @@ public class LegacyChatSoundTests
     [Theory]
     [InlineData("\u0001^7Alice^7: hi", "misc/talk.wav")]
     [InlineData("\u0002^7Alice^7: hi", "misc/talk.wav")]
-    [InlineData("\u0001\r^4(^7Alice^4) ^7hi", "misc/talk2.wav")]    // Xonotic's say_team and tell
-    [InlineData("\u0001(Alice) hi", "misc/talk2.wav")]               // the mask character alone
+    [InlineData("\u0001^3(1)Player^7: hi", "misc/talk.wav")]         // public say with parenthesized name prefix
+    [InlineData("\u0001(Alice): hi", "misc/talk.wav")]               // public say with colon after ')'
+    [InlineData("\u0001^0(SPEC) ^3Alice^7: hi", "misc/talk.wav")]    // public spectator say with "(SPEC) Name: msg"
+    [InlineData("\u0001^7(clan) Bob^7: gg", "misc/talk.wav")]        // public say with clan tag in parens
+    [InlineData("\u0002(Alice) hi", "misc/talk.wav")]                // \x02 global chat does not trigger team mask
+    [InlineData("\u0001\r^4(^7Alice^4) ^7hi", "misc/talk2.wav")]     // Xonotic's say_team and tell
+    [InlineData("\u0001\r* Alice: hi", "misc/talk2.wav")]            // Xonotic tell with \x01\r
+    [InlineData("\u0001(Alice) hi", "misc/talk2.wav")]               // classic DP team-chat format without \r
+    [InlineData("\u0001^4(^7Cara^4) ^7on left", "misc/talk2.wav")]   // colored classic DP team-chat format
     [InlineData("\u0003a line for the chat area only", null)]
     [InlineData("Alice connected", null)]
     [InlineData("", null)]
@@ -96,4 +103,19 @@ public class LegacyChatSoundTests
     [Fact]
     public void WithoutAnyStoreTheEngineDefaultsApply() =>
         Assert.Equal("misc/talk.wav", LegacyChatSound.Pick(null, null, "\u0001Alice: hi", false, Chime, _ => true));
+
+    [Fact]
+    public void FallsBackToPlayerTeamMaskWhenSessionOmitsIt()
+    {
+        var session = new CvarService();
+        session.Register("con_chatsound", "1");
+        session.Register("con_chatsound_file", "sound/misc/talk.wav");
+        session.Register("con_chatsound_team_file", "sound/misc/talk2.wav");
+        var player = new CvarService();
+        player.Register("con_chatsound", "1");
+        player.Register("con_chatsound_team_mask", "91"); // '['
+
+        Assert.Equal("misc/talk2.wav", LegacyChatSound.Pick(session, player, "\u0001[Alice] hi", false, Chime, _ => true));
+        Assert.Equal("misc/talk.wav", LegacyChatSound.Pick(session, player, "\u0001(Alice) hi", false, Chime, _ => true));
+    }
 }

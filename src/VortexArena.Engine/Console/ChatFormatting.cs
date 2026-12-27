@@ -87,16 +87,64 @@ public static class ChatFormatting
 
         string cleaned = sb is not null ? sb.ToString() : (start == 0 ? raw : raw[start..]);
 
-        // DarkPlaces con_chatsound_team_mask fallback: if the first visible character (skipping color tags)
-        // matches the team mask character (default 40 = '('), treat it as team chat sound.
-        if (playSound && !isTeamChat && teamMaskChar > 0)
+        // DarkPlaces con_chatsound_team_mask fallback:
+        // - Control-byte masks (< 32, e.g. 13 = '\r') match only the raw control byte right after \x01.
+        // - The default '(' (40) matches classic parenthesized team-chat headers like "(Alice) hi" or
+        //   "^4(^7Cara^4) ^7on left", while refusing public `say` lines whose sender name or server tag
+        //   happens to start with '(' (e.g. "^3(1)Player^7: hi", "^7(clan)Alice^7: hi", "^0(SPEC) ^3Bob^7: hi").
+        // - Other printable custom masks (e.g. '[' = 91) match the first visible character.
+        if (playSound && !isTeamChat && raw[0] == '\x01' && teamMaskChar > 0)
         {
-            char first = FirstVisibleChar(cleaned);
-            if (first == (char)teamMaskChar)
-                isTeamChat = true;
+            if (teamMaskChar < 32)
+            {
+                if (raw.Length > 1 && raw[1] == (char)teamMaskChar)
+                    isTeamChat = true;
+            }
+            else if (teamMaskChar == DefaultTeamMaskChar)
+            {
+                if (IsParenthesizedTeamChat(cleaned))
+                    isTeamChat = true;
+            }
+            else
+            {
+                char first = FirstVisibleChar(cleaned);
+                if (first == (char)teamMaskChar)
+                    isTeamChat = true;
+            }
         }
 
         return new ParsedChatMessage(cleaned, playSound, isTeamChat, isChatMask);
+    }
+
+    /// <summary>
+    /// True when <paramref name="cleaned"/> has the classic parenthesized team-chat shape
+    /// (<c>(Sender) message</c>, optionally color-tagged) rather than a public <c>say</c> line whose
+    /// sender name or prefix happens to begin with <c>'('</c> (such as <c>(1)Player: hi</c>,
+    /// <c>(Alice): hi</c>, or <c>^0(SPEC) ^3Alice^7: hi</c>).
+    /// </summary>
+    private static bool IsParenthesizedTeamChat(string cleaned)
+    {
+        string plain = StripColorCodes(cleaned);
+        if (plain.Length < 3 || plain[0] != '(')
+            return false;
+
+        int close = plain.IndexOf(')', 1);
+        if (close <= 1)
+            return false;
+
+        // Public say with a parenthesized name or prefix like "(1)Player: hi" or "(Alice): hi" has
+        // non-whitespace (more name characters or ':') immediately after ')'. Classic team chat has
+        // "(Sender) message" (a space or end of string right after ')').
+        if (close + 1 < plain.Length && plain[close + 1] != ' ')
+            return false;
+
+        // Xonotic public `say` with a parenthesized server tag like "^0(SPEC) ^3Alice^7: hi" carries
+        // Xonotic's signature "^7: " sender/message separator after the closing paren.
+        int rawClose = cleaned.IndexOf(')');
+        if (rawClose >= 0 && cleaned.IndexOf("^7: ", rawClose + 1, StringComparison.Ordinal) >= 0)
+            return false;
+
+        return true;
     }
 
     /// <summary>Strip Xonotic / DarkPlaces color tags (<c>^0..^9</c>, <c>^xRGB</c>, <c>^F1..^F4</c>, <c>^K1..^K3</c>,

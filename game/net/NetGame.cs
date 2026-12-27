@@ -6259,6 +6259,10 @@ public sealed partial class NetGame : Node3D
             ReleaseRadarBind();
             _weaponWheel?.Cancel();
         }
+        else if (what == NotificationApplicationFocusIn || what == NotificationWMWindowFocusIn)
+        {
+            _notifications?.OnFocusRegained();
+        }
     }
 
     private volatile bool _shutDown;
@@ -6704,6 +6708,12 @@ public sealed partial class NetGame : Node3D
             / (double)System.Diagnostics.Stopwatch.Frequency;
 
         float rawDt = (float)delta;
+        bool audioFlushed = _render?.BeginAudioFrame(delta) ?? false;
+        if (_notifications is not null)
+        {
+            if (audioFlushed) _notifications.OnFocusRegained();
+            _notifications.SuppressAnnouncer = _render?.IsAudioSuppressingOneShots ?? false;
+        }
         // [r16 rubberband FIX — the conviction after the full elimination matrix] Godot's delta is the
         // PREVIOUS frame's duration: each frame advances the world by how long the LAST frame took, then is
         // displayed for however long THIS frame takes. With uniform frame times the error is zero (why

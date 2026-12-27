@@ -1254,7 +1254,8 @@ public sealed partial class GodotLegacyPresentation
     {
         if (proxy.Node is not { } node) return;
         bool castsShadow = (renderFlags & (RfViewModel | RfNoShadow)) == 0 && (effects & (EfNoShadow | EfAdditive | EfNoDepthTest)) == 0 && alpha >= 1;
-        int exterior = (renderFlags & RfExternalModel) == 0 ? 2 : (int)_cvars.GetFloat("r_drawexteriormodel");
+        bool chaseOn = _cvars.Has("chase_active") && _cvars.GetFloat("chase_active") != 0f;
+        int exterior = (renderFlags & RfExternalModel) == 0 || chaseOn ? 2 : (int)_cvars.GetFloat("r_drawexteriormodel");
         bool shadowOnly = exterior == 1;
         bool hidden = exterior <= 0 || (shadowOnly && !castsShadow) || (effects & EfNoDraw) != 0 || !(alpha > 0);
         long step = SceneProfile is null ? 0 : System.Diagnostics.Stopwatch.GetTimestamp();

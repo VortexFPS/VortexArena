@@ -65,9 +65,15 @@ public sealed class LegacyCvarSync : IDisposable
         string syncedName = name;
         try
         {
-            changed = LegacyPlayerCvars.IsAppearance(name)
-                ? LegacyPlayerCvars.CopyAppearance(_player, _legacy)
-                : SyncAcross(_player, _legacy, name, out syncedName);
+            if (LegacyPlayerCvars.IsAppearance(name))
+                changed = LegacyPlayerCvars.CopyAppearance(_player, _legacy);
+            else if (LegacyPlayerCvars.IsLegacyChase(name))
+            {
+                changed = LegacyPlayerCvars.CopyChase(_player, _legacy);
+                syncedName = "chase_active";
+            }
+            else
+                changed = SyncAcross(_player, _legacy, name, out syncedName);
         }
         finally
         {
@@ -85,6 +91,8 @@ public sealed class LegacyCvarSync : IDisposable
         {
             if (LegacyPlayerCvars.IsAppearance(name))
                 LegacyPlayerCvars.ReturnAppearance(_legacy, _player, name);
+            else if (LegacyPlayerCvars.IsSessionChaseActive(name))
+                LegacyPlayerCvars.ReturnChase(_legacy, _player, name);
             else
                 SyncAcross(_legacy, _player, name, out _);
         }

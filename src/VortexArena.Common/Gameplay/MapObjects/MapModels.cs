@@ -40,6 +40,17 @@ public static class MapModels
     /// <summary><c>spawnfunc(misc_models)</c> — DEPRECATED compat alias of misc_gamemodel.</summary>
     public static void ModelsSetup(Entity e) { e.ClassName = "misc_models"; FlipPitch(e); GModelInit(e, Solid.Not); }
 
+    /// <summary><c>spawnfunc(misc_model)</c> — unbaked Q3Map2/Radiant static map model fallback.
+    /// Flips mapper pitch like <c>misc_gamemodel</c>; Q3Map2 spawnflag bit 1 (<c>2</c>, CLIPMODEL) makes it
+    /// solid, and spawnflags are NOT treated as <c>ALIGN_ORIGIN</c>/<c>ALIGN_BOTTOM</c> drop flags.</summary>
+    public static void ModelSetup(Entity e)
+    {
+        e.ClassName = "misc_model";
+        FlipPitch(e);
+        Solid sol = (e.SpawnFlags & 2) != 0 ? Solid.Bsp : Solid.Not;
+        GModelInit(e, sol, dropBySpawnflags: false);
+    }
+
     /// <summary><c>spawnfunc(func_illusionary)</c> — non-solid brush entity (Q1 name).</summary>
     public static void IllusionarySetup(Entity e) { e.ClassName = "func_illusionary"; GModelInit(e, Solid.Not); }
 
@@ -64,7 +75,7 @@ public static class MapModels
     /// the networking we don't need PLUS two behaviors that ARE gameplay-observable and are reproduced here: it
     /// installs <see cref="ClientModelUse"/> (the antiwall solid-toggle relay) instead of the plain colormap use,
     /// and records <see cref="Entity.DefaultSolid"/> (the original solidity the relay restores).</summary>
-    internal static void GModelInit(Entity ent, Solid sol, bool clientModel = false)
+    internal static void GModelInit(Entity ent, Solid sol, bool clientModel = false, bool dropBySpawnflags = true)
     {
         // (QC: geomtype + ODE physics — not ported, no stock map uses it.)
         if (ent.ScaleFactor == 0f)
@@ -94,7 +105,8 @@ public static class MapModels
         ent.Use = clientModel ? ClientModelUse : SetColormapToActivator;
 
         // INITPRIO_DROPTOFLOOR (models.qc:65-82) — run inline, see header.
-        DropBySpawnflags(ent);
+        if (dropBySpawnflags)
+            DropBySpawnflags(ent);
 
         // models.qc:203: default_solid = sol — the original solidity the antiwall "activate" branch restores.
         if (clientModel)
@@ -189,4 +201,63 @@ public static class MapModels
             }
         }
     }
+}
+
+/// <summary>
+/// Port of Xonotic's <c>Ent_Wall_PreDraw</c> distance-fade math (<c>qcsrc/common/mapobjects/models.qc</c>) for
+/// <c>func_clientwall</c> / <c>func_clientillusionary</c>. Godot-free so both <c>MapBrushModels</c> and unit
+/// tests evaluate the exact same formula.
+/// </summary>
+public readonly record struct WallDistanceFade(
+    float FadeStartDist,
+    float FadeEndDist,
+    float AlphaMax,
+    float AlphaMin,
+    float FadeVerticalOffset)
+{
+    public bool IsActive => FadeStartDist != 0f || FadeEndDist != 0f;
+
+    /// <summary>Parse fade keys from a BSP or Vmap entity's raw field dictionary. Returns true only when
+    /// <c>fade_start</c> or <c>fade_end</c> is non-zero.</summary>
+    public static bool TryParse(IReadOnlyDictionary<string, string> fields, out WallDistanceFade fade)
+    {
+        fade = default;
+        float start = ParseFloat(fields, "fade_start");
+        float end = ParseFloat(fields, "fade_end");
+        if (start == 0f && end == 0f)
+            return false;
+        fade = new WallDistanceFade(
+            start,
+            end,
+            ParseFloat(fields, "alpha_max"),
+            ParseFloat(fields, "alpha_min"),
+            ParseFloat(fields, "fade_vertical_offset"));
+        return true;
+    }
+
+    /// <summary>Evaluate the distance-fade multiplier in [0, 1] for a wall centered at
+    /// <paramref name="wallCenterQuake"/> viewed from <paramref name="cameraQuake"/>. Supports both fade-out
+    /// (<c>FadeStartDist &lt; FadeEndDist</c>) and fade-in (<c>FadeStartDist &gt; FadeEndDist</c>), matching
+    /// Xonotic's <c>alpha_max</c>/<c>alpha_min</c> percentage convention (<c>alpha_max == 0</c> means 100%).</summary>
+    public float Evaluate(Vector3 cameraQuake, Vector3 wallCenterQuake)
+    {
+        if (!IsActive)
+            return 1f;
+        Vector3 target = wallCenterQuake + new Vector3(0f, 0f, FadeVerticalOffset);
+        float dist = Vector3.Distance(cameraQuake, target);
+
+        float aMax = AlphaMax == 0f ? 1f : AlphaMax * 0.01f;
+        float aMin = AlphaMin * 0.01f;
+        float frac = FadeStartDist == FadeEndDist
+            ? (dist >= FadeEndDist ? 0f : 1f)
+            : System.Math.Clamp((FadeEndDist - dist) / (FadeEndDist - FadeStartDist), 0f, 1f);
+        return System.Math.Clamp(aMin + (aMax - aMin) * frac, 0f, 1f);
+    }
+
+    private static float ParseFloat(IReadOnlyDictionary<string, string> fields, string key)
+        => fields.TryGetValue(key, out string? s)
+           && float.TryParse(s, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float v)
+           && float.IsFinite(v)
+            ? v
+            : 0f;
 }

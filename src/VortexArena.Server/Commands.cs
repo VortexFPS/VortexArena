@@ -707,6 +707,12 @@ public sealed partial class Commands
         string[] argv = Tokenize(commandLine);
         if (isServerConsole && argv.Length > 0)
         {
+            if (argv.Length == 1 && argv[0].Equals("sv_cmd", StringComparison.OrdinalIgnoreCase))
+            {
+                var usageCtx = new CommandContext(argv, isServerConsole, caller, commandLine);
+                usageCtx.Print("usage: sv_cmd <command> [args]");
+                return usageCtx;
+            }
             int verb = argv.Length > 1 && argv[0].Equals("sv_cmd", StringComparison.OrdinalIgnoreCase) ? 1 : 0;
             bool operatorVote = verb == 1 && argv[1].Equals("vote", StringComparison.OrdinalIgnoreCase);
             bool operatorBotScript = verb == 1 && argv[1].Equals("bot_cmd", StringComparison.OrdinalIgnoreCase);
@@ -721,8 +727,15 @@ public sealed partial class Commands
             else if (IsLocalDiagnostic(argv[verb])
                 || argv[verb].Equals("maplist", StringComparison.OrdinalIgnoreCase)
                 || (verb == 1 && (argv[verb].Equals("lsmaps", StringComparison.OrdinalIgnoreCase)
+                    || argv[verb].Equals("maps", StringComparison.OrdinalIgnoreCase)
+                    || argv[verb].Equals("listmaps", StringComparison.OrdinalIgnoreCase)
                     || argv[verb].Equals("printmaplist", StringComparison.OrdinalIgnoreCase))))
                 argv = VortexArena.Common.Config.ConfigInterpreter.Tokenize(commandLine).Skip(verb).ToArray();
+            else if (verb == 1)
+            {
+                commandLine = new CommandContext(argv, true, caller, commandLine).RawTail(1);
+                argv = argv[1..];
+            }
         }
         var ctx = new CommandContext(argv, isServerConsole, caller, commandLine);
         if (argv.Length == 0)
@@ -877,6 +890,9 @@ public sealed partial class Commands
 
         // ---- map change (QC changelevel / gotomap / nextmap) ----
         Register("map", "map <name> — change to a map immediately", CmdMap);
+        Register("changelevel", "changelevel <name> — change to a map immediately", CmdChangeLevel);
+        Register("chmap", "chmap <name> — change to a map immediately (alias of changelevel)", CmdChangeLevel);
+        Register("devmap", "devmap <name> — change to a map immediately with sv_cheats 1", CmdDevMap);
         Register("gotomap", "gotomap <name> — queue the next map (after intermission)", CmdGotoMap);
         Register("nextmap", "nextmap [name] — get or set the next map", CmdNextMap);
         // DP FS_Rescan_f. Belongs beside the map commands because that is the workflow it exists for: an
@@ -897,6 +913,7 @@ public sealed partial class Commands
         Register("unlockteams", "unlockteams — allow team joins/switches", CmdUnlockTeams);
         Register("shuffleteams", "shuffleteams — randomly redistribute players across teams", CmdShuffleTeams);
         Register("moveplayer", "moveplayer <player> <team|spec> — move a player to a team or spectate", CmdMovePlayer);
+        Register("rebalanceplayer", "rebalanceplayer <player> — move an eligible player to balance uneven teams", CmdRebalancePlayer);
         Register("allspec", "allspec [reason] — force all players to spectate", CmdAllSpec);
         Register("nospectators", "nospectators — temporarily disallow spectating", CmdNoSpectators);
 
@@ -942,7 +959,7 @@ public sealed partial class Commands
 
         // ---- per-player commands (QC ClientCommand ready/join/spectate/selectteam/kill) ----
         Register("ready", "ready — toggle your ready state during warmup", CmdReady);
-        Register("join", "join — join the game as a player", CmdJoin);
+        Register("join", "join [red|blue|yellow|pink|auto] — join the game (optionally choosing a team)", CmdJoin);
         Register("spectate", "spectate — become a spectator", CmdSpectate);
         Register("editor_playtest", "editor_playtest — toggle between EDIT free-fly and PLAYTEST (editor gametype)",
             CmdEditorPlaytest);
@@ -958,11 +975,16 @@ public sealed partial class Commands
         Register("editor_op", "editor_op <wire> — apply a map-editor geometry op (server-authoritative)", CmdEditorOp);
         Register("editor_undo", "editor_undo — undo your own last map-editor edit (server-authoritative)", CmdEditorUndo);
         Register("editor_redo", "editor_redo — redo your own last undone map-editor edit (server-authoritative)", CmdEditorRedo);
-        Register("selectteam", "selectteam <red|blue|yellow|pink|auto> — choose a team", CmdSelectTeam);
+        Register("selectteam", "selectteam <red|blue|yellow|pink|auto|spec> — choose a team or spectate", CmdSelectTeam);
+        Register("team", "team <red|blue|yellow|pink|auto|spec> — choose a team or spectate (alias of selectteam)", CmdSelectTeam);
         // QC the engine `color` command → SV_ChangeTeam (server/teamplay.qc:1340): in DP `color`/`topcolor`/
         // `bottomcolor` are engine-handled (host_cmd.c) and call SV_ChangeTeam, which only re-colors in a NON-team
         // game. The port routes it through the command bus so the clientcolors recolor is reachable.
+        Register("forge_model", "forge_model <character|pack id|off> — wear a Player Forge character: a built-in one by name, or an installed pack", CmdForgeModel);
+        Register("name", "name <newname> — change your live player name", CmdName);
         Register("color", "color <pants> [shirt] — set your player color (FFA only)", CmdColor);
+        Register("playermodel", "playermodel <model> — set your player model", CmdPlayermodel);
+        Register("playerskin", "playerskin <skin> — set your player skin index", CmdPlayerskin);
         Register("kill", "kill — suicide (respawn)", CmdKill);
         Register("ready_up", "ready_up — alias of ready", CmdReady);
 
@@ -983,6 +1005,7 @@ public sealed partial class Commands
         Register("kickban", "kickban <player> [bantime] [masksize] [reason] — kick + ban a player", CmdKickBan);
         Register("unban", "unban <banid> — lift a ban by its banlist index", CmdUnban);
         Register("banlist", "banlist — list the active bans", CmdBanList);
+        Register("bans", "bans — list the active bans (alias of banlist)", CmdBanList);
         Register("mute", "mute <player> — mute a player in chat", CmdMute);
         Register("unmute", "unmute <player> — unmute a player", CmdUnmute);
         Register("playban", "playban <player> — force a player to spectate", CmdPlayBan);
@@ -1058,6 +1081,8 @@ public sealed partial class Commands
         // ---- engine `defer` (DP cmd.c CF_SHARED) — run a command after a delay; the passed `restart` vote
         //      enqueues `defer 1 restart` so the announcer/result shows before the match restarts. ----
         Register("defer", "defer <seconds> <command> | defer clear — run a command after a delay", CmdDefer);
+        Register("defer_clear", "defer_clear — clear all queued server deferred commands", CmdDeferClear);
+        Register("defer_clear_all", "defer_clear_all — clear all queued deferred commands", CmdDeferClearAll);
 
         // ---- generic commands (DP common/command/generic.qc + rpn.qc) — ALSO registered on the server bus so a
         //      client's `cmd rpn`/`cmd maplist`/… reaches them (QC routes the generic family through both
@@ -1065,7 +1090,7 @@ public sealed partial class Commands
         Register("rpn", "rpn <expression> — RPN calculator", CmdRpn);
         Register("addtolist", "addtolist <cvar> <value> — append a value to a list cvar", CmdAddToList);
         Register("removefromlist", "removefromlist <cvar> <value> — remove a value from a list cvar", CmdRemoveFromList);
-        Register("maplist", "maplist <add|remove|shuffle|cleanup> [<map>] — edit g_maplist", CmdMaplist);
+        Register("maplist", VortexArena.Engine.Console.ConsoleCommands.MaplistHelp, CmdMaplist);
         Register("nextframe", "nextframe <command> — run a command on the next server tick", CmdNextFrame);
 
         // ---- server client commands (QC server/command/cmd.qc ClientCommand_*) ----
@@ -1079,7 +1104,9 @@ public sealed partial class Commands
         // ---- common reply commands (QC server/command/common.qc — cached reply strings) ----
         Register("records", "records [<page>] — show the gametype records", CmdRecords);
         Register("rankings", "rankings — show the race rankings for this map", CmdRankings);
-        Register("lsmaps", "lsmaps — list the maps available on this server", CmdLsmaps);
+        Register("lsmaps", "lsmaps [gametype] — list the maps available on this server", CmdLsmaps);
+        Register("maps", "maps [gametype] — list the maps available on this server (alias of lsmaps)", CmdLsmaps);
+        Register("listmaps", "listmaps [gametype] — list the maps available on this server (alias of lsmaps)", CmdLsmaps);
         Register("printmaplist", "printmaplist — print the current map rotation", CmdPrintMapList);
         Register("ladder", "ladder — show the cross-map race ladder", CmdLadder);
 
@@ -1501,8 +1528,36 @@ public sealed partial class Commands
             ctx.Print("usage: map <name>");
             return true;
         }
+        SettempCvars.Restore(_world.Services.Cvars);
         ChangeLevelHandler?.Invoke(ctx.Arg(1));
         ctx.Print($"changing to {ctx.Arg(1)}");
+        return true;
+    }
+
+    private bool CmdChangeLevel(CommandContext ctx)
+    {
+        if (ctx.ArgCount < 2)
+        {
+            ctx.Print($"usage: {ctx.Arg(0)} <name>");
+            return true;
+        }
+        SettempCvars.Restore(_world.Services.Cvars);
+        ChangeLevelHandler?.Invoke(ctx.Arg(1));
+        ctx.Print($"changing to {ctx.Arg(1)}");
+        return true;
+    }
+
+    private bool CmdDevMap(CommandContext ctx)
+    {
+        if (ctx.ArgCount < 2)
+        {
+            ctx.Print("usage: devmap <name>");
+            return true;
+        }
+        SettempCvars.Restore(_world.Services.Cvars);
+        Cvars.Set("sv_cheats", "1");
+        ChangeLevelHandler?.Invoke(ctx.Arg(1));
+        ctx.Print($"changing to {ctx.Arg(1)} (sv_cheats 1)");
         return true;
     }
 
@@ -1769,6 +1824,85 @@ public sealed partial class Commands
         return true;
     }
 
+    /// <summary>
+    /// Votable/admin <c>rebalanceplayer &lt;player&gt;</c> (UW-0075): move an eligible active player from a
+    /// larger team to the smallest (lowest-scoring) active team to balance uneven teams (matching Xonotic's
+    /// team-balance rules). Rejects non-team games, spectators, forced-team players, and moves that would not
+    /// improve team balance.
+    /// </summary>
+    private bool CmdRebalancePlayer(CommandContext ctx)
+    {
+        if (ctx.ArgCount < 2) { ctx.Print("usage: rebalanceplayer <player>"); return true; }
+        if (!_world.Teamplay.IsTeamGame) { ctx.Print("not a team game"); return true; }
+        Player? target = FindPlayerByNameOrId(ctx.Arg(1));
+        if (target is null) { ctx.Print($"no player matching \"{ctx.Arg(1)}\""); return true; }
+        int targetTeam = (int)target.Team;
+        if (target.IsObserver || targetTeam == Teams.None)
+        {
+            ctx.Print($"{target.NetName} is not on a team");
+            return true;
+        }
+        if (_world.Teamplay.HasRealForcedTeam(target))
+        {
+            ctx.Print($"{target.NetName}'s team is forced and cannot be rebalanced");
+            return true;
+        }
+
+        IReadOnlyList<int> activeTeams = _world.Teamplay.ActiveTeams;
+        if (activeTeams.Count < 2) { ctx.Print("not enough active teams to rebalance"); return true; }
+
+        var counts = new Dictionary<int, int>(activeTeams.Count);
+        for (int i = 0; i < activeTeams.Count; i++)
+            counts[activeTeams[i]] = 0;
+        IReadOnlyList<Player> roster = _world.Clients.Players;
+        for (int i = 0; i < roster.Count; i++)
+        {
+            Player pl = roster[i];
+            if (pl.IsObserver || pl.FragsStatus == Player.FragsSpectator) continue;
+            int tm = (int)pl.Team;
+            if (counts.ContainsKey(tm))
+                counts[tm]++;
+        }
+
+        if (!counts.TryGetValue(targetTeam, out int targetCount))
+        {
+            ctx.Print($"{target.NetName} is not on an active team");
+            return true;
+        }
+
+        int bestTeam = Teams.None;
+        int bestCount = int.MaxValue;
+        int bestScore = int.MaxValue;
+        for (int i = 0; i < activeTeams.Count; i++)
+        {
+            int tm = activeTeams[i];
+            if (tm == targetTeam) continue;
+            int c = counts[tm];
+            int sc = _world.Scores.TeamScore(tm);
+            if (c < bestCount || (c == bestCount && sc < bestScore))
+            {
+                bestTeam = tm;
+                bestCount = c;
+                bestScore = sc;
+            }
+        }
+
+        int gap = targetCount - bestCount;
+        int targetScore = _world.Scores.TeamScore(targetTeam);
+        bool improvesBalance = bestTeam != Teams.None
+            && (gap >= 2 || (gap == 1 && targetScore > bestScore));
+        if (!improvesBalance)
+        {
+            ctx.Print($"teams are already balanced or {target.NetName} is not on a larger team");
+            return true;
+        }
+
+        _world.Teamplay.MoveToTeam(target, bestTeam);
+        ChatBroadcast?.Invoke($"^2* {target.NetName} was moved to {Teams.Name(bestTeam)} team to balance teams.");
+        ctx.Print($"rebalanced {target.NetName} to {Teams.Name(bestTeam)}");
+        return true;
+    }
+
     private bool CmdAllSpec(CommandContext ctx)
     {
         string reason = ctx.ArgTail(1);
@@ -1808,9 +1942,70 @@ public sealed partial class Commands
         if (ctx.Caller is null) { ctx.Print("join is a client command"); return true; }
         Player p = ctx.Caller;
 
-        // Xonotic 0.8.6 ClientCommand_join: !game_stopped && IS_CLIENT && !IS_PLAYER.
-        // Join on the welcome dialog must merely dismiss it for an existing player (even a dead one).
         _world.PlayerStates.Of(p).IdleSince = _world.Time;
+
+        // Unified `join [red|blue|yellow|pink|auto]` (UW-0009): optional team argument.
+        string requestedTeamArg = ctx.ArgCount >= 2 ? ctx.Arg(1).ToLowerInvariant() : "";
+        int explicitTeam = Teams.None;
+        if (requestedTeamArg.Length > 0)
+        {
+            if (requestedTeamArg != "auto")
+            {
+                explicitTeam = TeamFromName(requestedTeamArg);
+                if (explicitTeam == Teams.None)
+                {
+                    ctx.Print("usage: join [red|blue|yellow|pink|auto]");
+                    return true;
+                }
+                if (!_world.Teamplay.IsTeamGame)
+                {
+                    ctx.Print("Not a team game.");
+                    return true;
+                }
+                if (!_world.Teamplay.ActiveTeams.Contains(explicitTeam))
+                {
+                    ctx.Print("That team is not available.");
+                    return true;
+                }
+                if (_world.TeamsLocked)
+                {
+                    ctx.Print("Teams are locked.");
+                    return true;
+                }
+                if (_world.Teamplay.HasRealForcedTeam(p))
+                {
+                    ctx.Print("join <team> can not be used as your team is forced");
+                    return true;
+                }
+            }
+
+            // Already an active player: `join <team|auto>` switches team via selectteam semantics.
+            if (!p.IsObserver && _world.Teamplay.IsTeamGame)
+            {
+                if (explicitTeam != Teams.None && (int)p.Team == explicitTeam)
+                {
+                    if (p.IsDead && !_world.Clients.ClanArenaRoundInProgress)
+                    {
+                        _world.Clients.Spawn(p);
+                        ctx.Print("joined the game");
+                    }
+                    else
+                    {
+                        ctx.Print("already on that team");
+                    }
+                    return true;
+                }
+                var teamCtx = new CommandContext(new[] { "selectteam", requestedTeamArg }, ctx.IsServerConsole, p);
+                CmdSelectTeam(teamCtx);
+                string teamOut = teamCtx.Output.TrimEnd('\r', '\n');
+                if (teamOut.Length > 0)
+                    ctx.Print(teamOut);
+                return true;
+            }
+        }
+
+        // Xonotic 0.8.6 ClientCommand_join: !game_stopped && IS_CLIENT && !IS_PLAYER.
+        // Plain `join` (e.g. from the welcome dialog) must merely dismiss it for an existing player (even a dead one).
         if (_world.GameStopped || !p.IsObserver)
             return true;
         // QC Join_Try (client.qc:2274): check playban before grace-window deferral so a banned observer
@@ -1827,6 +2022,23 @@ public sealed partial class Commands
             // Preserve a Join pressed inside MIN_SPEC_TIME, just like the observer jump-to-join path.
             if (_world.Clients.InfoOf(p) is { } info && _world.Time < info.JoinTime + ClientManager.MinSpecTime)
                 p.AutoJoinChecked = -1;
+            return true;
+        }
+        // Explicit team selection while joining from observer/spectator: enforce imbalance prevention.
+        if (explicitTeam != Teams.None && _world.Teamplay.IsTeamGame)
+        {
+            if (!_world.Teamplay.IsTeamAllowedForSwitch(p, explicitTeam, _world.Clients.Players, _world.Warmup.WarmupStage))
+            {
+                ctx.Print("You cannot change to a larger team.");
+                NotificationSystem.Send(NotifBroadcast.OneOnly, p, MsgType.Info, "TEAMCHANGE_STRONGERTEAM");
+                NotificationSystem.Send(NotifBroadcast.OneOnly, p, MsgType.Center, "TEAMCHANGE_STRONGERTEAM");
+                return true;
+            }
+            if (p.FragsStatus == Player.FragsSpectator)
+                p.FragsStatus = Player.FragsPlayer;
+            p.Team = explicitTeam;
+            _world.Clients.Join(p);
+            ctx.Print($"joined {Teams.Name(explicitTeam)} team");
             return true;
         }
         // QC Join_Try -> QueueNeeded (server/teamplay.qc): during a live match (g_balance_teams_queue) a joiner who
@@ -2025,10 +2237,20 @@ public sealed partial class Commands
 
     private bool CmdSelectTeam(CommandContext ctx)
     {
-        if (ctx.Caller is null) { ctx.Print("selectteam is a client command"); return true; }
+        if (ctx.Caller is null) { ctx.Print($"{ctx.Arg(0)} is a client command"); return true; }
+        if (ctx.ArgCount < 2) { ctx.Print($"usage: {ctx.Arg(0)} <red|blue|yellow|pink|auto|spec>"); return true; }
+        string sel = ctx.Arg(1).ToLowerInvariant();
+        if (sel is "spec" or "spectator" or "spectate")
+        {
+            var specCtx = new CommandContext(new[] { "spectate" }, ctx.IsServerConsole, ctx.Caller);
+            CmdSpectate(specCtx);
+            string specOut = specCtx.Output.TrimEnd('\r', '\n');
+            if (specOut.Length > 0)
+                ctx.Print(specOut);
+            return true;
+        }
         if (!_world.Teamplay.IsTeamGame) { ctx.Print("Not a team game."); return true; }
         if (_world.TeamsLocked) { ctx.Print("Teams are locked."); return true; }
-        if (ctx.ArgCount < 2) { ctx.Print("usage: selectteam <red|blue|yellow|pink|auto>"); return true; }
         // QC cmd.qc:701: a forced-team player can't selectteam at all.
         if (_world.Teamplay.HasRealForcedTeam(ctx.Caller))
         {
@@ -2036,7 +2258,6 @@ public sealed partial class Commands
             return true;
         }
         Player caller = ctx.Caller;
-        string sel = ctx.Arg(1).ToLowerInvariant();
         int oldTeam = (int)caller.Team;
 
         if (sel == "auto")
@@ -2113,9 +2334,34 @@ public sealed partial class Commands
     }
 
     /// <summary>
+    /// DP engine <c>name</c> command: update the caller's live <see cref="Player.NetName"/>, bump
+    /// <see cref="VortexArena.Common.Gameplay.Scoring.GameScores.Version"/> so networked scoreboards push the
+    /// rename immediately, and broadcast the rename line to chat.
+    /// </summary>
+    private bool CmdName(CommandContext ctx)
+    {
+        if (ctx.Caller is null) { ctx.Print("name is a client command"); return true; }
+        if (ctx.ArgCount < 2) { ctx.Print($"name is \"{ctx.Caller.NetName}\""); return true; }
+
+        string raw = ctx.ArgTail(1).Replace("\r", "").Replace("\n", "").Trim();
+        if (raw.Length == 0) { ctx.Print("usage: name <newname>"); return true; }
+        if (raw.Length > 64) raw = raw[..64];
+
+        string oldName = ctx.Caller.NetName;
+        if (!string.Equals(oldName, raw, StringComparison.Ordinal))
+        {
+            ctx.Caller.NetName = raw;
+            VortexArena.Common.Gameplay.Scoring.GameScores.MarkDirty();
+            ChatBroadcast?.Invoke($"^7{oldName}^7 is now known as {raw}^7");
+        }
+        return true;
+    }
+
+    /// <summary>
     /// QC the engine <c>color</c> command → <c>SV_ChangeTeam</c> (server/teamplay.qc:1340). DP's engine accepts
     /// either one combined value (<c>color N</c>, the packed <c>16*shirt + pants</c>) or two values
-    /// (<c>color &lt;pants&gt; &lt;shirt&gt;</c>). We decode to the packed clientcolors and call
+    /// (<c>color &lt;pants&gt; &lt;shirt&gt;</c>). Negative components preserve the current nibble (DP's
+    /// <c>color -1 -1</c> from the Profile menu). We decode to the packed clientcolors and call
     /// <see cref="Teamplay.ChangeTeam"/>, which only re-colors in a NON-team game (in teamplay the color is owned
     /// by the team). A no-op (with no error) in a team game, matching SV_ChangeTeam's early-out.
     /// </summary>
@@ -2124,15 +2370,137 @@ public sealed partial class Commands
         if (ctx.Caller is null) { ctx.Print("color is a client command"); return true; }
         if (ctx.ArgCount < 2) { ctx.Print("usage: color <pants> [shirt]"); return true; }
 
+        int cur = ctx.Caller.ClientColors & 0xFF;
         int packed;
         if (ctx.ArgCount >= 3 && int.TryParse(ctx.Arg(2), out int shirt) && int.TryParse(ctx.Arg(1), out int pants))
-            // Two-arg form: pants (low nibble) + shirt (high nibble) — the engine `color <bottom> <top>` form.
-            packed = (16 * (shirt & 0x0F)) + (pants & 0x0F);
+        {
+            // Two-arg form: pants (low nibble) + shirt (high nibble) — negative preserves current nibble.
+            int newPants = pants < 0 ? (cur & 0x0F) : (pants & 0x0F);
+            int newShirt = shirt < 0 ? ((cur >> 4) & 0x0F) : (shirt & 0x0F);
+            packed = (16 * newShirt) + newPants;
+        }
         else if (int.TryParse(ctx.Arg(1), out int combined))
-            packed = combined & 0xFF;
+        {
+            packed = combined < 0 ? cur : (combined & 0xFF);
+        }
         else { ctx.Print("usage: color <pants> [shirt]"); return true; }
 
         _world.Teamplay.ChangeTeam(ctx.Caller, packed);
+        return true;
+    }
+
+    /// <summary>
+    /// DP <c>playermodel</c> command: set the caller's preferred player model (validated against path traversal
+    /// and restricted to <c>models/player/</c>) and apply it immediately when live and not overridden by
+    /// <c>sv_defaultcharacter</c>.
+    /// </summary>
+    private bool CmdPlayermodel(CommandContext ctx)
+    {
+        if (ctx.Caller is not { } player) { ctx.Print("playermodel is a client command"); return true; }
+        if (ctx.ArgCount < 2)
+        {
+            string current = !string.IsNullOrEmpty(player.DesiredPlayerModel) ? player.DesiredPlayerModel : player.Model;
+            ctx.Print($"playermodel is \"{current}\"");
+            return true;
+        }
+
+        string raw = ctx.Arg(1).Trim().Replace('\\', '/');
+        if (raw.Length == 0 || raw.Length > 128 || raw.Contains("..", StringComparison.Ordinal)
+            || raw.StartsWith('/') || raw.Contains(':') || raw.Any(c => char.IsControl(c) || char.IsWhiteSpace(c)))
+        {
+            ctx.Print("Invalid player model path.");
+            return true;
+        }
+
+        string model = raw;
+        if (!model.Contains('/'))
+        {
+            bool hasExt = model.EndsWith(".iqm", StringComparison.OrdinalIgnoreCase)
+                || model.EndsWith(".md3", StringComparison.OrdinalIgnoreCase)
+                || model.EndsWith(".zym", StringComparison.OrdinalIgnoreCase)
+                || model.EndsWith(".dpm", StringComparison.OrdinalIgnoreCase);
+            model = "models/player/" + (hasExt ? model : model + ".iqm");
+        }
+
+        if (!model.StartsWith("models/player/", StringComparison.OrdinalIgnoreCase))
+        {
+            ctx.Print("Player model must be under models/player/.");
+            return true;
+        }
+
+        if (SpawnSystem.IsForgeModel(model))
+        {
+            // Everybody can make the built-in characters, also when this server has no files for them.
+            if (!ForgeModels.IsBuiltin(model) && _world.PlayerAssetExists is { } exists
+                && (!exists(model) || !exists(model + "_0.txt") || !exists(model + ".framegroups")))
+            {
+                ctx.Print("Player model unavailable on this server.");
+                return true;
+            }
+            player.ForgeModel = model;
+            player.DesiredPlayerModel = "";
+        }
+        else
+        {
+            if (_world.PlayerAssetExists is { } exists && !exists(model))
+            {
+                ctx.Print("Player model unavailable on this server.");
+                return true;
+            }
+            player.ForgeModel = "";
+            player.DesiredPlayerModel = model;
+        }
+
+        if (Cvars.Bool("sv_defaultcharacter"))
+            ctx.Print("playermodel saved, but sv_defaultcharacter is enabled on this server.");
+        else if (!player.IsDead && !player.IsObserver && player.FragsStatus != Player.FragsSpectator)
+            SpawnSystem.ApplyPlayerModel(player);
+        return true;
+    }
+
+    /// <summary>
+    /// DP <c>playerskin</c> command: set the caller's preferred player skin index (0..32) and apply immediately
+    /// when live and not overridden by <c>sv_defaultcharacter</c>.
+    /// </summary>
+    private bool CmdPlayerskin(CommandContext ctx)
+    {
+        if (ctx.Caller is not { } player) { ctx.Print("playerskin is a client command"); return true; }
+        if (ctx.ArgCount < 2)
+        {
+            ctx.Print($"playerskin is \"{player.DesiredPlayerSkin}\"");
+            return true;
+        }
+        if (!int.TryParse(ctx.Arg(1), System.Globalization.NumberStyles.Integer,
+                System.Globalization.CultureInfo.InvariantCulture, out int skin) || skin < 0 || skin > 32)
+        {
+            ctx.Print("usage: playerskin <0-32>");
+            return true;
+        }
+        player.DesiredPlayerSkin = skin;
+        if (!Cvars.Bool("sv_defaultcharacter") && !player.IsDead && !player.IsObserver
+            && player.FragsStatus != Player.FragsSpectator)
+            SpawnSystem.ApplyPlayerModel(player);
+        return true;
+    }
+
+    private bool CmdForgeModel(CommandContext ctx)
+    {
+        if (ctx.Caller is not { } player || ctx.ArgCount != 2)
+        {
+            ctx.Print("usage: forge_model <character|pack id|off>");
+            return true;
+        }
+        string id = ctx.Arg(1);
+        string? model = id == "off" ? "" : ForgeModels.FromId(id);
+        if (model is null || ForgeModels.IsPack(model) && (_world.PlayerAssetExists is not { } exists || !exists(model)
+            || !exists(model + "_0.txt") || !exists(model + ".framegroups")))
+        {
+            ctx.Print("Player Forge pack unavailable on this server.");
+            return true;
+        }
+        player.ForgeModel = model;
+        if (!player.IsDead && !player.IsObserver && player.FragsStatus != Player.FragsSpectator)
+            SpawnSystem.ApplyPlayerModel(player);
         return true;
     }
 
@@ -3502,6 +3870,26 @@ public sealed partial class Commands
         return true;
     }
 
+    private bool CmdDeferClear(CommandContext ctx)
+    {
+        int count = Deferred.Count;
+        Deferred.Clear();
+        ctx.Print(count == 0
+            ? "No deferred commands queued."
+            : $"Cleared {count} deferred command(s).");
+        return true;
+    }
+
+    private bool CmdDeferClearAll(CommandContext ctx)
+    {
+        int count = Deferred.Count;
+        Deferred.Clear();
+        ctx.Print(count == 0
+            ? "No deferred commands queued."
+            : $"Cleared {count} deferred command(s).");
+        return true;
+    }
+
     /// <summary>QC GENERIC_COMMAND(rpn): run the RPN VM against the server cvar store, printing diagnostics.</summary>
     private bool CmdRpn(CommandContext ctx)
     {
@@ -3534,11 +3922,11 @@ public sealed partial class Commands
         return true;
     }
 
-    /// <summary>QC GenericCommand_maplist: add (PREPEND) / remove / shuffle / cleanup g_maplist.</summary>
+    /// <summary>QC GenericCommand_maplist: view or edit g_maplist.</summary>
     private bool CmdMaplist(CommandContext ctx)
     {
         VortexArena.Engine.Console.ConsoleCommands.EditMaplist(ctx.Argv, _world.Services.Cvars, ctx.Print,
-            _world.Rotation.MapExists, _world.Rotation.MapSupportsGametype, _maplistRng);
+            _world.Rotation.MapExists, _world.Rotation.MapSupportsGametype, _maplistRng, Replies.GetMaplist);
         return true;
     }
 
@@ -3836,7 +4224,12 @@ public sealed partial class Commands
 
     private bool CmdRecords(CommandContext ctx) { ctx.Write(Replies.GetRecords((int)ctx.ArgFloat(1))); return true; }
     private bool CmdRankings(CommandContext ctx) { ctx.Write(Replies.GetRankings()); return true; }
-    private bool CmdLsmaps(CommandContext ctx) { ctx.Print(Replies.GetLsmaps()); return true; }
+    private bool CmdLsmaps(CommandContext ctx)
+    {
+        string? filter = ctx.ArgCount >= 2 ? ctx.Arg(1) : null;
+        ctx.Print(Replies.GetLsmaps(filter));
+        return true;
+    }
     private bool CmdPrintMapList(CommandContext ctx) { ctx.Print(Replies.GetMaplist()); return true; }
     private bool CmdLadder(CommandContext ctx) { ctx.Write(Replies.GetLadder()); return true; }
 

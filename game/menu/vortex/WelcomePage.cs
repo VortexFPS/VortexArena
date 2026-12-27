@@ -46,6 +46,8 @@ public sealed partial class WelcomePage : VxPage
         int at = System.Array.IndexOf(Sizes, (int)MenuState.Cvars.GetFloat(Vx.SizeCvar));
         left.AddChild(new VxSegment(new[] { "Small", "Medium", "Large" }, at, i => VxServers.Save(Vx.SizeCvar, Sizes[i].ToString()), stretch: true));
         left.AddChild(Note("Pick the one you can read comfortably. It changes nothing in a match."));
+        left.AddChild(Vx.Gap(h: 24f));
+        left.AddChild(new VxButton("Import from a Xonotic folder…", VxButton.Kind.Plain, 3, () => Host.Go("migrate")) { SizeFlagsHorizontal = SizeFlags.ShrinkBegin });
         left.AddChild(Vx.Spring());
         var go = new VxButton("Continue", VxButton.Kind.Primary, 1, Finish, SideW);
         left.AddChild(go);

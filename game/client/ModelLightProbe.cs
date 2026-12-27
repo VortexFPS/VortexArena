@@ -157,6 +157,21 @@ public static class ModelLightProbe
         cache = new ProbeCache { Ambient = amb, Directed = dif, Direction = dir, Valid = !anyInvalid };
     }
 
+    /// <summary>Reset lobe-2 dynamic-light instance uniforms on <paramref name="meshes"/> back to zero defaults
+    /// (e.g. before reusing a pooled weapon model on a new owner that may attach outside the entity hierarchy).</summary>
+    public static void Reset(IReadOnlyList<MeshInstance3D> meshes)
+    {
+        for (int i = 0; i < meshes.Count; i++)
+        {
+            MeshInstance3D mi = meshes[i];
+            if (!GodotObject.IsInstanceValid(mi))
+                continue;
+            mi.SetInstanceShaderParameter(PlayerSkinShader.GridAmbientUniform, Vector3.Zero);
+            mi.SetInstanceShaderParameter(PlayerSkinShader.GridDiffuseUniform, Vector3.Zero);
+            mi.SetInstanceShaderParameter(PlayerSkinShader.GridDirUniform, Vector3.Up);
+        }
+    }
+
     /// <summary>Whether <see cref="Apply"/> can do anything at all right now: a light grid is bound and the
     /// probe is enabled. Frame-invariant, so a caller with many entities asks once and skips the per-entity
     /// work (and the arguments it would have had to fetch for it).</summary>

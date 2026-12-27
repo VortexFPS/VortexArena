@@ -108,7 +108,7 @@ public sealed class OkShotgun : Weapon
         DecreaseAmmo(actor, slot, Cvars.Ammo);
 
         QMath.AngleVectors(actor.Angles, out Vector3 forward, out _, out _);
-        ShotInfo shot = WeaponFiring.SetupShot(actor, forward);
+        ShotInfo shot = WeaponFiring.SetupShot(actor, forward, recoil: 5f); // QC okshotgun.qc W_Shotgun_Attack recoil 5
 
         int pellets = (int)Cvars.Bullets;
         for (int i = 0; i < pellets; ++i)

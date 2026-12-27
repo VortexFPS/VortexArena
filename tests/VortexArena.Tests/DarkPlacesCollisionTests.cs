@@ -65,7 +65,7 @@ public class DarkPlacesCollisionTests
         Assert.Equal(darkPlaces, BspCollisionOptions.Default.DarkPlacesBrushPoints);
 
         // Prediction creates a service on an empty world and swaps to a BSP when the map arrives.
-        bool monstersOnly = string.Equals(Environment.GetEnvironmentVariable(TraceService.MissileTrialVariable)?.Trim(), "monsters", StringComparison.OrdinalIgnoreCase);
+        bool monstersOnly = !string.Equals(Environment.GetEnvironmentVariable(TraceService.MissileTrialVariable)?.Trim(), "all", StringComparison.OrdinalIgnoreCase);
         var service = new TraceService(EmptyWorld());
         Assert.Equal(monstersOnly, service.MissileGrowsOnlyAgainstMonsters);
         Assert.False(service.DarkPlacesArithmetic);

@@ -62,6 +62,13 @@ public static class ShadowSettings
     private static int s_pollCvarVer = int.MinValue;
     private static bool s_pollLastWanted;
 
+    /// <summary>The shadow filter and map size were changed from outside (the Forge studio): put the game's back.</summary>
+    public static void Reapply()
+    {
+        (s_filter, s_pollCvarVer) = (-99, int.MinValue);
+        RenderingServer.DirectionalShadowAtlasSetSize(s_modelShadowsOn ? 1024 : 4096, true);
+    }
+
     /// <summary>Once per frame from <see cref="LightBudget"/> (inside its profiler scope).</summary>
     public static void Poll(Node any, bool lightShadowsWanted)
     {

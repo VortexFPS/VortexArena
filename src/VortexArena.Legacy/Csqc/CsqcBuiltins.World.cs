@@ -73,6 +73,7 @@ public sealed partial class CsqcBuiltins
     {
         Parms(2, "VM_CL_setmodel");
         int e = vm.ArgEdict(0);
+        _host.ClearPendingModelIndex(e);
         vm.FieldFloat(e, _f.ModelIndex) = 0;
         vm.FieldInt(e, _f.Model) = 0;
 
@@ -135,13 +136,30 @@ public sealed partial class CsqcBuiltins
         int index = ArgInt(1);
         vm.FieldInt(e, _f.Model) = 0;
         vm.FieldFloat(e, _f.ModelIndex) = 0;
-        if (index == 0) return;
+        if (index == 0)
+        {
+            _host.ClearPendingModelIndex(e);
+            return;
+        }
         string? name = _state.ModelNameForIndex(index);
         if (name is null)
         {
+            // A valid positive server precache index may arrive before its reliable svc_precache:
+            // keep .modelindex intact and track the edict so it resolves as soon as svc_precache lands,
+            // rather than permanently wiping .modelindex to 0 and leaving the entity invisible.
+            if (index > 0 && index < DpProtocol.MaxModels)
+            {
+                vm.FieldFloat(e, _f.ModelIndex) = index;
+                _host.TrackPendingModelIndex(e, index);
+            }
+            else
+            {
+                _host.ClearPendingModelIndex(e);
+            }
             Warning("VM_CL_setmodelindex: null model\n");
             return;
         }
+        _host.ClearPendingModelIndex(e);
         vm.FieldInt(e, _f.Model) = vm.EngineString(name);
         vm.FieldFloat(e, _f.ModelIndex) = index;
         _host.ModelBounds(name, out QcVector mins, out QcVector maxs);

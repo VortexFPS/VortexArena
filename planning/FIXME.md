@@ -79,7 +79,7 @@ extrapolation, no velocity-driven view bob/sway). Covered by
 
 ---
 
-## F03 — Respawn does not reset camera/view angle · FIX LANDED (listen-server; pure-client follow-up)
+## F03 — Respawn does not reset camera/view angle · FIX LANDED (listen-server + pure remote client)
 
 On respawn the view wasn't snapped to the spawn point's facing.
 
@@ -90,16 +90,15 @@ reached `_viewAngles`.
 
 **Fix (QC `fixangle`):**
 - [SpawnSystem.PutPlayerInServer](../src/VortexArena.Common/Gameplay/Player/SpawnSystem.cs)
-  now latches the spawn facing in the QC `.fixangle` channel
+  latches the spawn facing in the QC `.fixangle` channel
   (`p.FixAngle = true; p.FixAngleAngles = sp.Angles;`) — the same field
   teleporters use.
-- [NetGame](../game/net/NetGame.cs) reads `LocalServerPlayer.FixAngle` each frame
-  (before sampling input), snaps `_viewAngles` to the latched facing, and clears
-  it (one-shot). This also makes server-side (multi-destination) teleports snap
-  the view.
-
-Listen-server only (in-process read). A **pure remote client** needs the fixangle
-networked in the owner snapshot — noted as a follow-up.
+- [ServerNet](../game/net/ServerNet.cs) reliably transmits `NetControl.FixAngle`
+  (via `FixAngleWire`) for every accepted peer (pure remote client and listen host
+  alike) whenever `owner.FixAngle` is set, clearing it on the sim thread.
+- [ClientNet](../game/net/ClientNet.cs) latches validated snaps in `FixAngleInbox`
+  (clearing cleanly on `Reconnect`) and [NetGame](../game/net/NetGame.cs) applies
+  them via `FixAngleWire.ApplyAuthoritative` before sampling new input.
 
 ---
 

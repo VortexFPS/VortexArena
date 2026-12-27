@@ -38,6 +38,7 @@ public sealed class RagdollRig
     internal bool[] Finger { get; private init; } = Array.Empty<bool>();
     internal int[] ParentOf { get; private init; } = Array.Empty<int>();
     internal BoneMatrix[] BindLocal { get; private init; } = Array.Empty<BoneMatrix>();
+    internal PlayerMounts Mounts { get; private init; } = PlayerMounts.None;
     internal float ThighLength { get; private init; }
     internal float BindScale { get; private init; }
     internal float Mass { get; private init; }
@@ -185,6 +186,7 @@ public sealed class RagdollRig
         return new RagdollRig
         {
             Parts = parts, BodyOf = bodyOf, Finger = finger, ParentOf = Array.ConvertAll(joints, j => j.Parent), BindLocal = bind,
+            Mounts = PlayerMounts.Of(model),
             ThighLength = legs.Left.ThighLength, BindScale = rest[bones[Pelvis]].Up.Length(), Mass = mass,
         };
     }

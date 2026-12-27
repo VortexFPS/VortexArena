@@ -1942,6 +1942,8 @@ public sealed partial class Commands
         if (ctx.Caller is null) { ctx.Print("join is a client command"); return true; }
         Player p = ctx.Caller;
 
+        _world.PlayerStates.Of(p).IdleSince = _world.Time;
+
         // Unified `join [red|blue|yellow|pink|auto]` (UW-0009): optional team argument.
         string requestedTeamArg = ctx.ArgCount >= 2 ? ctx.Arg(1).ToLowerInvariant() : "";
         int explicitTeam = Teams.None;
@@ -2002,25 +2004,24 @@ public sealed partial class Commands
             }
         }
 
-        // QC ClientCommand_join (server/command/cmd.qc:665): the join command is gated on joinAllowed(), the
-        // SAME predicate the delayed auto-join uses. The port was calling ClientManager.Join directly, so a
-        // `join` bypassed every gametype join rule — Duel's 2-player cap, LMS's round lockout, the team lock,
-        // and the editor's "EDIT is where you live" gate — while the auto-join path honored all of them.
-        // An already-live (dead) player is a respawn, not a join, and QC lets that through unchecked.
-        if (p.IsObserver && !_world.Clients.JoinAllowed(p, _world.Time))
+        // Xonotic 0.8.6 ClientCommand_join: !game_stopped && IS_CLIENT && !IS_PLAYER.
+        // Plain `join` (e.g. from the welcome dialog) must merely dismiss it for an existing player (even a dead one).
+        if (_world.GameStopped || !p.IsObserver)
             return true;
-        if (!p.IsObserver && _world.Clients.ClanArenaRoundInProgress)
-            return true;
-        // QC Join_Try (client.qc:2274): a non-INGAME client in g_playban_list cannot (re)join — the play-ban's
-        // load-bearing enforcement. A player who isn't currently in play is one sitting as observer/spectator;
-        // a live (dead) player is already INGAME and falls through to respawn.
-        // Base: Send_Notification(NOTIF_ONE_ONLY, this, MSG_CENTER, CENTER_JOIN_PLAYBAN) then return false.
-        // The port sends the same center notification (no sprint — Base does not sprint here).
+        // QC Join_Try (client.qc:2274): check playban before grace-window deferral so a banned observer
+        // receives CENTER_JOIN_PLAYBAN immediately instead of silently deferring via AutoJoinChecked.
         if ((p.IsObserver || p.FragsStatus == Player.FragsSpectator)
             && Bans.PlayerInList(p, "g_playban_list"))
         {
             if (!p.IsBot)
                 NotificationSystem.Send(NotifBroadcast.OneOnly, p, MsgType.Center, "JOIN_PLAYBAN");
+            return true;
+        }
+        if (!_world.Clients.JoinAllowed(p, _world.Time))
+        {
+            // Preserve a Join pressed inside MIN_SPEC_TIME, just like the observer jump-to-join path.
+            if (_world.Clients.InfoOf(p) is { } info && _world.Time < info.JoinTime + ClientManager.MinSpecTime)
+                p.AutoJoinChecked = -1;
             return true;
         }
         // Explicit team selection while joining from observer/spectator: enforce imbalance prevention.
@@ -2036,10 +2037,7 @@ public sealed partial class Commands
             if (p.FragsStatus == Player.FragsSpectator)
                 p.FragsStatus = Player.FragsPlayer;
             p.Team = explicitTeam;
-            if (p.IsObserver)
-                _world.Clients.Join(p);
-            else
-                _world.Clients.Spawn(p);
+            _world.Clients.Join(p);
             ctx.Print($"joined {Teams.Name(explicitTeam)} team");
             return true;
         }
@@ -2061,12 +2059,8 @@ public sealed partial class Commands
             p.FragsStatus = Player.FragsPlayer;
         if (_world.Teamplay.IsTeamGame && (int)p.Team == Teams.None && !_world.TeamsLocked)
             _world.Teamplay.AssignBestTeam(p, _world.Clients.Players);
-        // QC Join: an OBSERVER goes through the observer→player transition (clears IsObserver/Spectatee, restores
-        // MOVETYPE_WALK/SOLID/DAMAGE via PutPlayerInServer); a live (dead) player just respawns.
-        if (p.IsObserver)
-            _world.Clients.Join(p);
-        else
-            _world.Clients.Spawn(p);
+        // Only observers may join. Normal death/respawn remains owned by the respawn state machine.
+        _world.Clients.Join(p);
         ctx.Print("joined the game");
         return true;
     }

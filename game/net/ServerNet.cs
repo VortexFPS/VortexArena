@@ -1083,7 +1083,9 @@ public sealed class ServerNet : IDisposable
             try
             {
                 _master = new MasterServerLink(candidate);
-                _master.GetInfoRequested += (from, _) => _master!.SendInfoResponse(from, BuildServerInfo(gamePort));
+                // The challenge is echoed: the browser matches on it, and Conductor lists nothing whose reply
+                // lacks it (announce-v1 §4).
+                _master.GetInfoRequested += (from, challenge) => _master!.SendInfoResponse(from, BuildServerInfo(gamePort), challenge);
                 WireRcon(candidate); // DS-6: rcon rides the same OOB socket
                 GD.Print($"[ServerNet] LAN discovery: answering getinfo on UDP {candidate} (game port {gamePort}).");
                 return;
@@ -1100,8 +1102,11 @@ public sealed class ServerNet : IDisposable
     {
         bool freshLink = _master is null;
         _master ??= new MasterServerLink();
-        _master.GetInfoRequested += (from, _) => _master!.SendInfoResponse(from, BuildServerInfo(port));
-        if (freshLink) WireRcon(_master.LocalEndPoint.Port); // DS-6: only wire once per link (EnableLanDiscovery may have already)
+        if (freshLink)
+        {
+            _master.GetInfoRequested += (from, challenge) => _master!.SendInfoResponse(from, BuildServerInfo(port), challenge);
+            WireRcon(_master.LocalEndPoint.Port); // DS-6: only wire once per link (EnableLanDiscovery may have already)
+        }
         foreach (string addr in masters)
         {
             if (TryResolve(addr, out IPEndPoint? ep))
@@ -1219,7 +1224,11 @@ public sealed class ServerNet : IDisposable
             ControlKeyFingerprint: offerControl ? fingerprint : null,
             ReportCatalog: reportCatalog,
             PackagePaths: packages ?? System.Array.Empty<string>(),
-            CatalogDownloadUrl: cv.GetString("sv_master_catalog_url"));
+            CatalogDownloadUrl: cv.GetString("sv_master_catalog_url"),
+            // announce-v1 §3 query_port: the game socket is ENet and drops the master's getinfo challenge,
+            // so the challenge has to go to the out-of-band socket EnableLanDiscovery bound beside it. Null
+            // when none bound (all eight candidates taken): nothing here could answer the challenge anyway.
+            QueryPort: _master?.LocalEndPoint.Port);
     }
 
     /// <summary>
@@ -3975,8 +3984,7 @@ public sealed class ServerNet : IDisposable
     /// </summary>
     private static int HeldWeaponId(Player p)
     {
-        int held = p.WeaponState(new WeaponSlot(0)).CurrentWeaponId;
-        return held >= 0 ? held : p.ActiveWeaponId;
+        return Inventory.HeldWeaponId(p);
     }
 
     /// <summary>
@@ -4547,7 +4555,7 @@ public sealed class ServerNet : IDisposable
         // descriptor when the matching ring is active so a pure client's g_balance_* needn't match the server.
         hagarLoadMax = 4f;
         mineLimit = 3f;
-        Weapon? active = Inventory.CurrentWeapon(p);
+        Weapon? active = Inventory.HeldWeapon(p);
         if (active is null || p.IsDead || p.IsObserver)
             return;
         if (active is Hagar hg && hg.Secondary.LoadMax > 0f)
@@ -4630,10 +4638,10 @@ public sealed class ServerNet : IDisposable
         // only slightly negative and round-trips fine. Clamp (preserving sign) instead of truncating.
         w.WriteShort(System.Math.Clamp((int)p.Health, short.MinValue, short.MaxValue));
         w.WriteShort(System.Math.Clamp((int)p.ArmorValue, short.MinValue, short.MaxValue));
-        // A busy weapon can defer the requested switch, for example while the Hagar is loading or firing
-        // its salvo. Keep showing the gun actually performing that action until the drop can begin.
-        WeaponSlotState heldSlot = p.WeaponState(new WeaponSlot(0));
-        w.WriteShort(heldSlot.State == WeaponFireState.InUse ? HeldWeaponId(p) : p.ActiveWeaponId);
+        // A busy or dropping weapon keeps its physical m_weapon on screen until the slot actually clears.
+        w.WriteShort(p.IsObserver
+            ? (p.Spectatee is { IsDead: false, IsObserver: false } observed ? HeldWeaponId(observed) : p.ActiveWeaponId)
+            : HeldWeaponId(p));
 
         // QC STAT(RESPAWN_TIME) (server/client.qc:2419-2436): the dead-player respawn countdown / "press fire"
         // prompt. Absolute sim time, negated while DEAD_RESPAWNING, 0 while alive/silent. Float (a sim time can

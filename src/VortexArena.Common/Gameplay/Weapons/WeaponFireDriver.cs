@@ -169,6 +169,24 @@ public static class WeaponFireDriver
                 st.WeaponNextThink = 0f;
                 using (VortexArena.Common.Diagnostics.Prof.Sample("wf.sched"))
                     think(player, slot);
+
+                // If the scheduled think just returned the slot to Ready while a weapon switch is pending,
+                // honor the switch BEFORE WrThink can commit another held primary attack (otherwise weapons
+                // whose animtime equals refire — e.g. Hagar — starve switching forever while fire is held).
+                if (st.State == WeaponFireState.Ready
+                    && st.SwitchWeaponId >= 0
+                    && st.SwitchWeaponId != st.CurrentWeaponId)
+                {
+                    using (VortexArena.Common.Diagnostics.Prof.Sample("wf.switch"))
+                        weapon = DriveWeaponSwitch(player, slot, st);
+                    if (weapon is null)
+                    {
+                        ClearButtons(st);
+                        if (st.State != WeaponFireState.Clear)
+                            BecomeReadyOrClear(st, ready: false);
+                        continue;
+                    }
+                }
             }
 
             // ---- call wr_think with the held fire mode(s) (QC e.wr_think(..., button bits)) ----

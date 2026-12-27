@@ -3432,8 +3432,23 @@ public sealed partial class NetGame : Node3D
         }
     }
 
+    private GameRenderScale? _gameScale;
+
+    // Remote clients learn the gametype after SetupRender, when the server supplies the map.
+    private void SyncGameScale()
+    {
+        if (IsEditorGametype)
+        {
+            _gameScale?.Dispose();
+            _gameScale = null;
+        }
+        else if (!_shutDown && DisplayServer.GetName() != "headless")
+            _gameScale ??= new GameRenderScale(GetViewport(), MenuState.Cvars);
+    }
+
     private void SetupRender()
     {
+        SyncGameScale();
         _render = new ClientWorld { Name = "Render" };
         // Resolve models/sounds straight from the mounted content VFS so remote players render as real skeletal
         // IQM models + positional sounds resolve (else the placeholder box + the res:// fallback).
@@ -3932,10 +3947,16 @@ public sealed partial class NetGame : Node3D
             ? Task.Run(() => VmapCollisionBuilder.Build(document, dropped).World) : Task.FromResult(sharedEffectsWorld);
         AttachVmapRuntimeDecoration(_vmapDoc, baked, cacheDir, docHash);
 
-        if (_mapRoot.GetNodeOrNull<OccluderInstance3D>(Vmap.VmapMapBuilder.BakedOccluderNodeName) is not null
+        if (_mapRoot.GetNodeOrNull<OccluderInstance3D>(Vmap.VmapMapBuilder.BakedOccluderNodeName) is { } bakedOccluder
             && GetViewport() is { } vp)
         {
-            vp.UseOcclusionCulling = true;
+            Menu.MenuState.Cvars?.Register("r_vmap_occlusion_cull", "1");
+            bool allowOcc = Menu.MenuState.Cvars is not { } cv
+                || cv.GetFloat("r_vmap_occlusion_cull") != 0f;
+            bakedOccluder.Visible = allowOcc;
+            vp.UseOcclusionCulling = allowOcc;
+            VortexArena.Common.Diagnostics.Log.Info(
+                $"[VmapMapBuilder] '{_map}' occlusion culling {(allowOcc ? "ENABLED" : "DISABLED (r_vmap_occlusion_cull 0)")}");
         }
 
         _render.Pvs = SourceVisibility;
@@ -4628,6 +4649,9 @@ public sealed partial class NetGame : Node3D
             return;
 
         int id = _client.ActiveWeaponId;
+        // The owner now receives the physically held weapon, not the selection target.
+        // The already-networked own-entity phase supplies its real drop/raise timing.
+        byte? phase = _client.LocalState is { } own && own.Weapon == id ? own.WepPhase : null;
         // Hide the gun when holstered (id<0), dead (Health<=0), the event/death chase camera is active — QC
         // view.qc viewmodel_draw masks the viewmodel when STAT(HEALTH)<=0 || chase_active (the shared view tracks
         // ChaseActive after UpdateCamera ran this frame), so the third-person death-cam doesn't show a floating gun.
@@ -4653,12 +4677,14 @@ public sealed partial class NetGame : Node3D
         // entity, but the reload state IS observable from the already-networked clip counter: clip_load == -1 is the
         // QC "scheduled for reload" sentinel (set for the duration of the reload think). Play the viewmodel reload
         // clip once on the rising edge so the gun visibly cycles through a reload, dropping back to idle when done.
-        UpdateViewModelReloadAnim();
+        if (id == _equippedWeaponId)
+            UpdateViewModelReloadAnim();
 
         // Networked viewmodel anim-frame (Base wframe NET_HANDLE selector): on a listen host the reload anim above is
         // already host-derived, but a pure client / a spectatee has no LocalServerPlayer slot — so drive the local
         // viewmodel's fire/raise/drop/reload clip from the networked WepentView.ViewmodelFrame selector instead.
-        UpdateViewModelAnimFromNet();
+        if (id == _equippedWeaponId)
+            UpdateViewModelAnimFromNet();
 
         // (#41) Lightgrid model light: DP lights every model from the BSP lightgrid at the entity origin
         // (Mod_Q3BSP_LightPoint) — the port lit everything with one global sun + flat ambient, so guns read
@@ -4675,6 +4701,23 @@ public sealed partial class NetGame : Node3D
         // latch _equippedWeaponId while the placeholder is still up, and this early-out would then freeze it.)
         if (id == _equippedWeaponId && vmOverride == _equippedVmOverride && _pendingEquipModel is null)
         {
+            if (phase.HasValue && !hidden)
+            {
+                if (phase.Value == 2)
+                {
+                    _switchDropLeft = 0f; // drop is in progress; gate predicted fire until the server advances
+                    _viewModel.PlayHolster();
+                }
+                else if (_switchDropLeft >= 0f)
+                {
+                    // A -> B -> A during the real drop still raises A when the drop ends.
+                    _switchDropLeft = -1f;
+                    _viewModel.PlayRaise();
+                    _switchRaiseLeft = phase.Value == 1 ? Weapons.ById(id)?.SwitchDelayRaise() ?? 0f : -1f;
+                }
+                _viewModel.Visible = true;
+                return;
+            }
             // Switching BACK to the held weapon while its drop is staged (A→B→A: a quick double-tap of "last
             // weapon", or a scroll-wheel spin that wraps round). Base does not cancel a drop: in WS_DROP the new
             // m_switchweapon is only latched, w_clear still empties the slot when the drop ends, and the WS_CLEAR
@@ -4710,11 +4753,13 @@ public sealed partial class NetGame : Node3D
         // (id check: a same-weapon wr_viewmodel override change — the Tuba instrument swap — rebuilds immediately.)
         if (!hidden && _equippedWeaponId >= 0 && id >= 0 && id != _equippedWeaponId)
         {
-            if (_switchDropLeft < 0f)
+            if (_switchDropLeft < 0f || phase.HasValue)
             {
                 VortexArena.Common.Gameplay.Weapon outgoing = VortexArena.Common.Gameplay.Weapons.ById(_equippedWeaponId);
-                _switchDropLeft = outgoing?.SwitchDelayDrop() ?? 0f;
-                _viewModel.PlayHolster(); // no-op refresh if the manual keypress already started the slide
+                // With authoritative phase, the drop already ran on the server. Do not replay its delay.
+                _switchDropLeft = phase.HasValue ? 0f : outgoing?.SwitchDelayDrop() ?? 0f;
+                if (!phase.HasValue)
+                    _viewModel.PlayHolster(); // no-op refresh if the manual keypress already started the slide
                 if (MenuState.Cvars.GetFloat("cl_unpress_zoom_on_weapon_switch") != 0f) BindTable.ReleaseZoom();
                 if (MenuState.Cvars.GetFloat("cl_unpress_attack_on_weapon_switch") != 0f)
                 {
@@ -5126,8 +5171,17 @@ public sealed partial class NetGame : Node3D
             // ATTACK_FINISHED bump: every shot pushes it forward. An int-frame rising edge can't re-trigger
             // during sustained fire; the AttackFinished VALUE change can.
             float af = st.AttackFinished;
-            if (!reloading && af > _viewmodelLastAttackFinished && _serverWorld is { } sw && af > (float)sw.Time)
-                _viewModel.PlayFireClip(fire2: st.FireAnimFrame == VortexArena.Common.Gameplay.Weapon.WFrameFire2);
+            if (!reloading && st.CurrentWeaponId == _equippedWeaponId && af > _viewmodelLastAttackFinished
+                && _serverWorld is { } sw && af > (float)sw.Time)
+            {
+                bool fire2 = st.FireAnimFrame == VortexArena.Common.Gameplay.Weapon.WFrameFire2;
+                _viewModel.PlayFireClip(fire2: fire2);
+                if (fire2 && Weapons.ById(st.CurrentWeaponId) is Hagar { SecondaryLoad: true })
+                {
+                    _viewModel.TriggerFireEffects();
+                    _hud?.PulseFire();
+                }
+            }
             else if (_serverWorld is { } sw2 && af <= (float)sw2.Time)
                 // Attack window closed (refire expired, no new shot): re-assert idle like Base's weapon state
                 // machine does explicitly (w_ready → weapon_thinkf(WFRAME_IDLE)). Needed because SOME fire
@@ -5215,7 +5269,9 @@ public sealed partial class NetGame : Node3D
         // viewmodel then never received the server's idle edge and a LOOPING fire clip (h_hagar) pumped forever
         // (playtest #51, the remote twin of the r12 host fix).
         if (watched != 0 && _client.TryGetViewedState(watched, out var rs))
-            _viewModel.SetNetAnimFrame(rs.WepentView.ViewmodelFrame);
+            _viewModel.SetNetAnimFrame(rs.WepentView.ViewmodelFrame,
+                flashSecondary: rs.Weapon >= 0 && rs.Weapon < Weapons.Count
+                    && Weapons.ById(rs.Weapon) is Hagar { SecondaryLoad: true });
     }
 
     /// <summary>Port of <c>vortex_glowcolor</c> (weapon/vortex.qc:7): a charge-scaled blend of the player's team
@@ -6334,6 +6390,10 @@ public sealed partial class NetGame : Node3D
         if (_shutDown)
             return;
         _shutDown = true;
+        Hud.HudPanel.EditorSession = false;
+        Hud.HudPanel.EditorFreeFly = false;
+        _gameScale?.Dispose();
+        _gameScale = null;
         DetachAtmosphere();
         if (_worldEnv is not null)
             Client.SceneLightingSettings.Detach(_worldEnv);
@@ -8323,7 +8383,7 @@ public sealed partial class NetGame : Node3D
             return;
         }
 
-        Weapon? active = Inventory.CurrentWeapon(p);
+        Weapon? active = Inventory.HeldWeapon(p);
         if (active is null || p.IsDead || p.IsObserver)
         {
             // Live host owner but no live weapon (dead / observing) → hide every ring (sentinels match the
@@ -9777,7 +9837,10 @@ public sealed partial class NetGame : Node3D
         // suppressed. Re-enable NetHud's lightweight one here — on the PER-FRAME path, because the player-setup
         // path only runs when the local player REFERENCE changes and would never re-evaluate this.
         if (_hud is not null && GodotObject.IsInstanceValid(_hud) && IsEditorGametype)
+        {
             _hud.SuppressCrosshairAndHealth = !IsEditorFreeFly && LocalServerPlayer is not null;
+            _hud.SuppressHealth = IsEditorFreeFly;
+        }
 
         // Ortho panning on the movement axes. The ortho view owns the cursor, so flying is suspended and those
         // keys are free; this is also far more reliable than depending on the middle mouse button arriving.
@@ -9868,8 +9931,9 @@ public sealed partial class NetGame : Node3D
         }
         }
 
-        // Suppress match-only HUD panels (standings, spectator join prompt) while inside an editor session.
+        // Suppress match-only HUD panels (standings, spectator join prompt, match clock) while inside an editor session.
         Hud.HudPanel.EditorSession = editorSession;
+        Hud.HudPanel.EditorFreeFly = editorSession && (_client?.IsObserving ?? true);
 
         // Skip all EditorHudShell setup/EnsureBuilt/Sync* calls in normal non-editor matches (avoids building
         // ~2,800 hidden editor Control nodes and running 9 per-frame Sync* passes during DM/CTF/etc.), while
@@ -11099,7 +11163,7 @@ public sealed partial class NetGame : Node3D
             // best/by-id) — NOT drop (17) or reload (20) — and only when the switch could actually succeed
             // (SwitchCouldSucceedNow, playtest #31): Base plays NO animation on a denied switch, just the
             // "weapons/unavailable" sound. Auto-recovers if the server still denies (pure-client fallback).
-            if (IsWeaponSwitchImpulse(imp) && SwitchCouldSucceedNow(imp)
+            if (IsWeaponSwitchImpulse(imp) && SwitchCouldSucceedNow(imp) && !HagarChargingOrHeldSecondary()
                 && _viewModel is not null && GodotObject.IsInstanceValid(_viewModel))
                 _viewModel.PlayHolster();
             return;
@@ -13095,6 +13159,7 @@ public sealed partial class NetGame : Node3D
             Menu.MenuState.Interp?.RegisterCommand("editor_lighting", CmdEditorLighting);
             Menu.MenuState.Interp?.RegisterCommand("editor_rebake", CmdEditorRebake);
             Menu.MenuState.Interp?.RegisterCommand("editor_bake_atlas", CmdEditorBakeAtlas);
+            Menu.MenuState.Interp?.RegisterCommand("editor_bake_occluders", CmdEditorBakeOccluders);
             RegisterEditorCommands();
             DrainQueuedGuestEditorOps();
         }
@@ -14083,6 +14148,89 @@ public sealed partial class NetGame : Node3D
         _editorMapVersion = -1;
         VortexArena.Common.Diagnostics.Log.Info(
             $"editor_bake_atlas: baking per-face lightmap + deluxemap atlas at {luxelSize:0.#}u luxels...");
+    }
+
+    /// <summary>
+    /// <c>editor_bake_occluders [min_area]</c> (backlog P4): extract conservative opaque static occluder
+    /// geometry from worldspawn brushes, opaque patches, and opaque blocks, then persist it into P6
+    /// <c>baked.vcache</c> under <see cref="VmapBakedCache.OccludersBlob"/> without clobbering sibling blobs
+    /// (<c>"lightmaps"</c>, <c>"decor"</c>).
+    /// </summary>
+    private void CmdEditorBakeOccluders(IReadOnlyList<string> args)
+    {
+        if (_editor is not { Active: true, Document: { } doc })
+        {
+            VortexArena.Common.Diagnostics.Log.Warn("editor_bake_occluders: no editing session");
+            return;
+        }
+
+        float minArea = VmapOccluderBakeOptions.DefaultMinTriangleArea;
+        if (args.Count >= 2
+            && float.TryParse(args[1], System.Globalization.NumberStyles.Float,
+                System.Globalization.CultureInfo.InvariantCulture, out float parsed)
+            && float.IsFinite(parsed)
+            && parsed >= 0f)
+        {
+            minArea = parsed;
+        }
+
+        string mapName = !string.IsNullOrEmpty(_map)
+            ? _map
+            : (!string.IsNullOrWhiteSpace(doc.Manifest.Name) ? doc.Manifest.Name : "untitled");
+        string cacheDir = _resolvedVmap.IsFileSystemPath && !string.IsNullOrEmpty(_resolvedVmap.Path)
+            ? VmapBuildCache.CacheDirFor(_resolvedVmap.Path)
+            : VmapBuildCache.CacheDirFor(System.IO.Path.Combine(
+                Vmap.VmapService.EditorOutputDirectory(),
+                mapName + VmapPackage.Extension));
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        string docHash = VmapBuildCache.ComputeDocumentHash(doc);
+        var bakeOptions = new VmapOccluderBakeOptions
+        {
+            MinTriangleArea = minArea,
+            IsOpaqueMaterial = _assets?.Assets is { } assets
+                ? mat => Vmap.VmapMapBuilder.IsOpaqueOccluderMaterial(assets, mat)
+                : null,
+        };
+
+        try
+        {
+            VmapOccluderBakeResult result = VmapOccluderBaker.BakeAndSave(doc, cacheDir, docHash, bakeOptions);
+            sw.Stop();
+
+            if (result.IsEmpty)
+            {
+                VortexArena.Common.Diagnostics.Log.Warn(
+                    $"editor_bake_occluders: '{mapName}' produced 0 occluder triangles (no opaque worldspawn geometry found)");
+                _editorHudShell?.ShowStatusToast(
+                    "No opaque worldspawn geometry to bake occluders",
+                    Editor.Hud.EditorTone.Warn,
+                    3.5,
+                    EditorIconId.StatusWarning);
+                return;
+            }
+
+            string bakedPath = VmapBuildCache.BakedPath(cacheDir);
+            VortexArena.Common.Diagnostics.Log.Info(
+                $"editor_bake_occluders: baked {result.VertexCount} verts / {result.TriangleCount} tris " +
+                $"({result.SourceBrushCount} brushes, {result.SourcePatchCount} patches, {result.SourceBlockChunkCount} block chunks; " +
+                $"welded {result.WeldedVertexCount}, dropped {result.DroppedSliverCount} slivers) " +
+                $"in {sw.Elapsed.TotalMilliseconds:F1} ms -> {bakedPath}");
+            _editorHudShell?.ShowStatusToast(
+                $"Baked occluders ({result.TriangleCount} tris)",
+                Editor.Hud.EditorTone.Good,
+                3.0,
+                EditorIconId.StatusOk);
+        }
+        catch (Exception ex)
+        {
+            VortexArena.Common.Diagnostics.Log.Warn($"editor_bake_occluders: {ex.Message}");
+            _editorHudShell?.ShowStatusToast(
+                $"Occluder bake failed: {ex.Message}",
+                Editor.Hud.EditorTone.Bad,
+                4.0,
+                EditorIconId.StatusError);
+        }
     }
 
     private static Dictionary<(int BrushId, int FaceIndex), Color> CollectChartAlbedos(
@@ -17312,6 +17460,18 @@ public sealed partial class NetGame : Node3D
     /// <see cref="LocalServerPlayer"/>): keep the old predict-always behavior — the same graceful-degradation
     /// policy as the fire-prediction ammo gate (<see cref="HasAmmoNow"/>).
     /// </summary>
+    private bool HagarChargingOrHeldSecondary()
+    {
+        if (_client is null || _client.ActiveWeaponId < 0 || _client.ActiveWeaponId >= Weapons.Count
+            || Weapons.ById(_client.ActiveWeaponId) is not Hagar)
+            return false;
+        // A switch request while loading is queued (WS_INUSE), not a holster event.
+        // The held input also covers the first frame before the load ring is replicated.
+        return BindTable.Attack2Held || (LocalServerPlayer is { } p
+            ? p.WeaponState(new WeaponSlot(0)).HagarLoad > 0
+            : _client.LocalWeaponRings.HagarLoad > 0);
+    }
+
     private bool SwitchCouldSucceedNow(int imp)
     {
         if (LocalServerPlayer is not { } p || _client is null)
@@ -17569,6 +17729,13 @@ public sealed partial class NetGame : Node3D
             return;
         }
 
+        // A primary press during a loaded Hagar charge cancels/refunds, it is not a shot.
+        bool hagarCancelling = _client is { ActiveWeaponId: >= 0 } ac && ac.ActiveWeaponId < Weapons.Count
+            && Weapons.ById(ac.ActiveWeaponId) is Hagar { SecondaryLoad: true, SecondaryEnabled: true }
+            && (LocalServerPlayer is { } hp
+                ? hp.WeaponState(new WeaponSlot(0)).HagarLoad > 0 || hp.WeaponState(new WeaponSlot(0)).HagarLoadBlock
+                : _client.LocalWeaponRings.HagarLoad > 0 || BindTable.Attack2Held);
+
         if (_predictFire)
         {
             // Client mirror of QC wepent.rl_release (devastator.qc wr_think: cleared on each rocket, re-armed any
@@ -17587,7 +17754,7 @@ public sealed partial class NetGame : Node3D
             // edge, then one per `refire` s while held) — but ONLY once the weapon's persistent ready clock has
             // elapsed, so a burst of taps / wheel-fire can't out-run the refire rate. FirePredictReady + the
             // MarkFirePredicted cadence are the client mirror of the server's ATTACK_FINISHED gate.
-            if (a1 && !LocalDeadNow() && HasAmmoNow()
+            if (a1 && !hagarCancelling && !LocalDeadNow() && HasAmmoNow()
                 && TryActivePrimaryFire(out int wid, out string fireSound, out float fireVolume, out float refire) && FirePredictReady(wid)
                 && (!PrimaryRefireRequiresRelease(wid) || _rlReleaseMirror)) // #24: release-gated weapons need the armed latch, not a press edge
             {
@@ -17596,7 +17763,7 @@ public sealed partial class NetGame : Node3D
                 _rlReleaseMirror = false; // QC: rl_release = 0 on the shot (inert for non-gated weapons)
             }
         }
-        else if (a1 && !_attackHeld && !LocalDeadNow() && HasAmmoNow()
+        else if (a1 && !hagarCancelling && !_attackHeld && !LocalDeadNow() && HasAmmoNow()
                  && TryActiveRefire(VortexArena.Common.Gameplay.FireMode.Primary, out int widOff, out float refireOff)
                  && FirePredictReady(widOff))
         {
@@ -17852,7 +18019,9 @@ public sealed partial class NetGame : Node3D
         => LocalServerPlayer is { } self ? self.IsDead : (_everAlive && _client is { } c && c.Health <= 0);
 
     /// <summary>Whether the active weapon has ammo to fire — else predicting would play phantom shots after the
-    /// magazine empties. A remote client reads the inventory and clip from its last owner snapshot.</summary>
+    /// magazine empties. A remote client reads reserve ammo, unlimited flags, and clip state from the same
+    /// freshly polled owner snapshot (<see cref="ClientNet.LocalInventory"/> + <see cref="ClientNet.LocalWeaponRings"/>)
+    /// rather than the 1-frame-lagged <see cref="_hudMirror"/>.</summary>
     private bool HasAmmoNow(bool secondary = false)
     {
         if (_client is null || _client.ActiveWeaponId < 0)
@@ -17860,31 +18029,30 @@ public sealed partial class NetGame : Node3D
         VortexArena.Common.Gameplay.Weapon w = VortexArena.Common.Gameplay.Weapons.ById(_client.ActiveWeaponId);
         if (w is null || w.AmmoType == VortexArena.Common.Gameplay.ResourceType.None)
             return true; // infinite-ammo weapon (e.g. blaster)
-        var p = LocalServerPlayer ?? _hudMirror;
-        if (p is null)
-            return true;
-        // Unlimited ammo (QC IT_UNLIMITED_AMMO — g_weaponarena / give unlimited_ammo): the numeric count can be 0
-        // yet firing is allowed, so gate on the flag first (same check as Inventory.cs HasWeapon's ammo arm).
-        // Without this the weapon-arena Devastator had ammo=False, which silently killed ALL fire prediction —
-        // including the legitimate press-edge flash (#24 diagnostic: `ammo=False` was the only failing input).
-        bool unlimited = p.UnlimitedAmmo || (p.Items & (int)ItemFlag.UnlimitedAmmo) != 0;
-        var slot = LocalServerPlayer?.WeaponState(new WeaponSlot(0));
-        float clipLoad = slot?.ClipLoad ?? _client.LocalWeaponRings.ClipLoad;
-        float reserve = VortexArena.Common.Gameplay.Resources.GetResource(p, w.AmmoType);
-        if (w is not (Electro or Crylink))
-            return unlimited || clipLoad > 0f || reserve > 0f;
 
-        float cost = w switch
+        bool unlimited;
+        float clipSize;
+        float clipLoad;
+        float reserve;
+        if (LocalServerPlayer is { } self)
         {
-            Electro e => secondary ? e.Secondary.Ammo : e.Primary.Ammo,
-            Crylink c => secondary ? c.Secondary.Ammo : c.Primary.Ammo,
-            _ => 0f,
-        };
-        // Unlimited ammo covers the reserve, but a magazine still has to reload.
-        if ((slot?.ClipSize ?? _client.LocalWeaponRings.ClipSize) > 0f && clipLoad < cost)
-            return false;
-        float required = secondary && w is Electro electro ? electro.SecondaryAmmoRequired : cost;
-        return unlimited || clipLoad >= required || reserve >= required;
+            unlimited = self.UnlimitedAmmo || (self.Items & (int)ItemFlag.UnlimitedAmmo) != 0;
+            WeaponSlotState slot = self.WeaponState(new WeaponSlot(0));
+            clipSize = slot.ClipSize;
+            clipLoad = slot.ClipLoad;
+            reserve = VortexArena.Common.Gameplay.Resources.GetResource(self, w.AmmoType);
+        }
+        else
+        {
+            VortexArena.Net.OwnerInventory inv = _client.LocalInventory;
+            unlimited = inv.UnlimitedAmmo || (inv.ItemFlags & (int)ItemFlag.UnlimitedAmmo) != 0;
+            clipSize = _client.LocalWeaponRings.ClipSize;
+            clipLoad = _client.LocalWeaponRings.ClipLoad;
+            reserve = inv.GetReserve(w.AmmoType);
+        }
+
+        return VortexArena.Common.Gameplay.WeaponAmmoCheck.CanPredictFire(
+            w, secondary, unlimited, clipSize, clipLoad, reserve);
     }
 
 #if VA_BOTPLAYER
@@ -19627,6 +19795,7 @@ public sealed partial class NetGame : Node3D
         _assets?.Assets.BeginLevel(_map);   // trimmed by the next load: this one runs in live play
         if (!string.IsNullOrWhiteSpace(gametype))
             _gametype = gametype;
+        SyncGameScale();
         _bsp = bsp;
         // Drop the SAME gametype-conditional "*N" submodels the server dropped, so the client's render + collision
         // agree with authority (render and collision MUST match — GameDemo.cs:134/181).
@@ -19792,6 +19961,7 @@ public sealed partial class NetGame : Node3D
         _assets?.Assets.BeginLevel(_map);   // trimmed by the next load: this one runs in live play
         if (!string.IsNullOrWhiteSpace(gametype))
             _gametype = gametype;
+        SyncGameScale();
 
         _vmapDoc = doc;
         _resolvedVmap = resolvedVmap;

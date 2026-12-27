@@ -83,6 +83,10 @@ public static class MenuCommand
     /// <summary>QC <c>closemenu &lt;name&gt; [args]</c> — deliver input and close the named dialog if focused.</summary>
     public static Action<string, IReadOnlyList<string>>? CloseDialog;
 
+    /// <summary>Live <c>_teams_available</c> bitmask for <see cref="DialogTeamSelect"/> (reads the active standalone
+    /// legacy session's cvar store when present, else <see cref="MenuState.Cvars"/>).</summary>
+    public static Func<int>? TeamsAvailable;
+
     /// <summary>
     /// The menu → live-match gameplay-command channel: the C# stand-in for the engine command layer that the QC
     /// command buttons (<c>"join"</c>/<c>"spec"</c>/<c>"ready"</c>/<c>"cmd ..."</c>) poke. Wired by

@@ -23,8 +23,7 @@ public sealed partial class EditorRadiantWorkspace
 
     private EditorRadiantChrome _radiantChrome = null!;
     private VBoxContainer _rightDockWrapper = null!;
-    private EditorSegmentedControl _rightDockTabs = null!;
-    private EditorEntityPanel? _entityPanel;
+    private EditorEntityPanel _entityPanel = null!;
     private EditorSurfacePanel _surfacePanel = null!;
     private EditorRadiantStatusBar _radiantStatusBar = null!;
 
@@ -40,27 +39,8 @@ public sealed partial class EditorRadiantWorkspace
     /// <summary>R4 top menu bar and icon toolbar mounted in Radiant workspace.</summary>
     public EditorRadiantChrome Chrome => _radiantChrome;
 
-    /// <summary>R5 docked entity list and plain-language entity inspector (constructed lazily on first access).</summary>
-    public EditorEntityPanel EntityPanel => EnsureEntityPanel();
-
-    private EditorEntityPanel EnsureEntityPanel()
-    {
-        if (_entityPanel is not null)
-            return _entityPanel;
-        _entityPanel = new EditorEntityPanel
-        {
-            ApplyOpSink = _commitOpSink,
-            CommandSink = _commandSink,
-            EntitySelected = OnEntityListEntrySelected,
-            SizeFlagsHorizontal = SizeFlags.ExpandFill,
-            SizeFlagsVertical = SizeFlags.ExpandFill,
-            Visible = _activeRightDockTab == DockTabEntity,
-        };
-        _entityPanel.ApplyHudScale(_hudScale);
-        _entityPanel.HoverExplanationChanged += OnPanelHoverExplanation;
-        _rightDockWrapper.AddChild(_entityPanel);
-        return _entityPanel;
-    }
+    /// <summary>R5 docked entity list and plain-language entity inspector.</summary>
+    public EditorEntityPanel EntityPanel => _entityPanel;
 
     /// <summary>R6 docked surface inspector and embedded T6 texture browser.</summary>
     public EditorSurfacePanel SurfacePanel => _surfacePanel;
@@ -120,11 +100,10 @@ public sealed partial class EditorRadiantWorkspace
     public void FocusEntityPanel(bool inspectorTab)
     {
         SelectRightDockTab(DockTabEntity);
-        EditorEntityPanel panel = EnsureEntityPanel();
         if (inspectorTab)
-            panel.ShowInspector();
+            _entityPanel.ShowInspector();
         else
-            panel.ShowEntityList();
+            _entityPanel.ShowEntityList();
     }
 
     /// <summary>Switch right dock directly to Surface Inspector (<c>S</c>) or Texture Browser (<c>T</c>).</summary>
@@ -143,27 +122,26 @@ public sealed partial class EditorRadiantWorkspace
         _radiantChrome.HoverExplanationChanged += OnPanelHoverExplanation;
         SetTopChrome(_radiantChrome);
 
+        // Mockup 04 3-column layout: Entities on the left dock, 4-pane grid in center, Surface & Textures on the right dock.
+        _entityPanel = new EditorEntityPanel
+        {
+            ApplyOpSink = _commitOpSink,
+            CommandSink = _commandSink,
+            EntitySelected = OnEntityListEntrySelected,
+            SizeFlagsHorizontal = SizeFlags.ExpandFill,
+            SizeFlagsVertical = SizeFlags.ExpandFill,
+            Visible = true,
+        };
+        _entityPanel.HoverExplanationChanged += OnPanelHoverExplanation;
+        SetLeftDock(_entityPanel);
+
         _rightDockWrapper = new VBoxContainer
         {
             Name = "RadiantRightDock",
             SizeFlagsVertical = SizeFlags.ExpandFill,
             MouseFilter = MouseFilterEnum.Stop,
         };
-        _rightDockWrapper.AddThemeConstantOverride(EditorHudStyle.PropSeparation, 4);
-
-        _rightDockTabs = new EditorSegmentedControl
-        {
-            Name = "RightDockTabs",
-            SizeFlagsHorizontal = SizeFlags.ExpandFill,
-        };
-        _rightDockTabs.SetItems(new[]
-        {
-            new EditorSegmentItem(DockTabSurface, "Surface & Textures", EditorIconId.ToolShader, Tooltip: "Surface UV controls and texture gallery (S / T)"),
-            new EditorSegmentItem(DockTabEntity, "Entities", EditorIconId.ToolEntity, Tooltip: "Entity list and plain-language inspector (L / N)"),
-        });
-        _rightDockTabs.Select(DockTabSurface, notify: false);
-        _rightDockTabs.SelectionChanged += SelectRightDockTab;
-        _rightDockWrapper.AddChild(_rightDockTabs);
+        _rightDockWrapper.AddThemeConstantOverride(EditorHudStyle.PropSeparation, 0);
 
         _surfacePanel = new EditorSurfacePanel
         {
@@ -172,12 +150,12 @@ public sealed partial class EditorRadiantWorkspace
             Thumbnails = _thumbnails,
             SizeFlagsHorizontal = SizeFlags.ExpandFill,
             SizeFlagsVertical = SizeFlags.ExpandFill,
+            Visible = true,
         };
         _surfacePanel.HoverExplanationChanged += OnPanelHoverExplanation;
         _surfacePanel.RefusalRaised += OnPanelRefusal;
         _rightDockWrapper.AddChild(_surfacePanel);
 
-        // _entityPanel is constructed lazily on first switch to the Entities tab (EnsureEntityPanel).
         SetRightDock(_rightDockWrapper);
 
         _radiantStatusBar = new EditorRadiantStatusBar(_commandSink);
@@ -189,12 +167,9 @@ public sealed partial class EditorRadiantWorkspace
         _activeRightDockTab = string.Equals(tabId, DockTabEntity, StringComparison.Ordinal)
             ? DockTabEntity
             : DockTabSurface;
-        _rightDockTabs.Select(_activeRightDockTab, notify: false);
-        _surfacePanel.Visible = _activeRightDockTab == DockTabSurface;
-        if (_activeRightDockTab == DockTabEntity)
-            EnsureEntityPanel().Visible = true;
-        else if (_entityPanel is not null)
-            _entityPanel.Visible = false;
+        // Both docks stay visible side-by-side in the 3-column Radiant layout (Mockup 04).
+        _surfacePanel.Visible = true;
+        _entityPanel.Visible = true;
     }
 
     private void OnPanelHoverExplanation(string explanation)
@@ -231,8 +206,8 @@ public sealed partial class EditorRadiantWorkspace
         _entityPanel?.ApplyHudScale(scale);
         _surfacePanel?.ApplyHudScale(scale);
         _radiantStatusBar?.ApplyHudScale(scale);
-        if (_rightDockTabs is not null)
-            _rightDockTabs.HudScale = scale;
+        if (_entityPanel is not null)
+            _entityPanel.CustomMinimumSize = new Vector2(EditorHudStyle.Px(EditorEntityPanel.BaseWidthPx, scale), 0f);
         if (_rightDockWrapper is not null)
             _rightDockWrapper.CustomMinimumSize = new Vector2(EditorHudStyle.Px(EditorSurfacePanel.BaseWidthPx, scale), 0f);
     }

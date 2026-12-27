@@ -57,7 +57,9 @@ public static class PictureSettings
         Callable.From(Apply).CallDeferred();
     }
 
-    private static bool Mine(string name) => name is "r_viewscale" or "vid_samples" or "gl_texture_anisotropy" || Array.Exists(Frame, f => f.Name == name);
+    // r_viewscale and r_upscaler are owned exclusively by GameRenderScale during playable 3D matches
+    // (never scaling menus, editor, or Legacy sessions).
+    private static bool Mine(string name) => name is "vid_samples" or "gl_texture_anisotropy" || Array.Exists(Frame, f => f.Name == name);
 
     private static readonly List<(Viewport View, bool Samples)> Views = new();
 
@@ -83,6 +85,10 @@ public static class PictureSettings
         _ => Viewport.Msaa.Disabled,
     };
 
+    /// <summary>Resolve the live <c>vid_samples</c> cvar (default 4x when unset) to a Godot MSAA level.</summary>
+    internal static Viewport.Msaa CurrentMsaa(CvarService cvars) =>
+        Samples(string.IsNullOrWhiteSpace(cvars.GetString("vid_samples")) ? 4f : cvars.GetFloat("vid_samples"));
+
     private static float Value(string name, float fallback) => string.IsNullOrWhiteSpace(_cvars.GetString(name)) ? fallback : _cvars.GetFloat(name);
 
     private static void Apply()
@@ -90,9 +96,10 @@ public static class PictureSettings
         _queued = false;
         if (_root is null || !GodotObject.IsInstanceValid(_root)) return;
 
-        Menu.Stage.MenuStage.WorldScale(_root, Mathf.Clamp(Value("r_viewscale", 1f), 0.25f, 2f));
         Viewport.Msaa samples = Samples(Value("vid_samples", 4f));
-        Menu.Stage.MenuStage.WorldSamples(_root, samples);
+        // While a playable match is active, GameRenderScale owns root Msaa3D so FSR 2.2 keeps MSAA off.
+        if (!GameRenderScale.IsActive)
+            Menu.Stage.MenuStage.WorldSamples(_root, samples);
         _root.AnisotropicFilteringLevel = Value("gl_texture_anisotropy", 8f) switch
         {
             < 2f => Viewport.AnisotropicFiltering.Disabled,

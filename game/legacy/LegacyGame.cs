@@ -173,6 +173,37 @@ public partial class LegacyGame : Node
     /// <summary>The session, for the shell's console wiring and for tests of the node.</summary>
     public LegacyClientSession? Session => _session;
     public GodotLegacyPresentation? Presentation => _presentation;
+
+    // What the server's own client program knows about the match, read from its globals by name: main.qh
+    // spectatee_status and warmup_stage, teams.qh teamplay. A program without them (another mod) gives null.
+    private float? ProgramGlobal(string name) =>
+        !Ended && _session?.Host is { Initialized: true } host && host.Vm.FindGlobal(name) is { Type: VortexArena.QuakeC.QcType.Float } def
+            ? host.Vm.GlobalFloat(def.Offset) : null;
+
+    /// <summary>The local player only watches. The program says 0 while playing, and -1 until the server has told it;
+    /// then, or without such a global, the scoreboard does: -666 frags mark a spectator.</summary>
+    public bool IsSpectating => ProgramGlobal("spectatee_status") is { } status && status >= 0f
+        ? status != 0f
+        : _session?.State is { } state && (state.IsSpectating
+            || (state.PlayerEntity is var own and >= 1 && own <= state.MaxClients && state.Scores[own - 1].Frags == -666));
+
+    public bool IsTeamplay => ProgramGlobal("teamplay") is { } teams && teams != 0f;
+    public bool IsWarmup => ProgramGlobal("warmup_stage") is { } warmup && warmup != 0f;
+
+    /// <summary>What the quick menu says about this match: the map, the mode's short name, the server.</summary>
+    public (string Map, string Gametype, string Server) MatchInfo =>
+        (_session?.State.WorldBaseName ?? "", ProgramGametype(), IsLocal || DemoPath is { Length: > 0 } ? "" : Address);
+
+    // main.qh "entity gametype": the registered mode the server told the program; its .mdl is the short name ("ctf").
+    private string ProgramGametype()
+    {
+        if (Ended || _session?.Host is not { Initialized: true } host) return LocalGame?.GameType ?? "";
+        VortexArena.QuakeC.QcVm vm = host.Vm;
+        if (vm.FindGlobal("gametype") is not { Type: VortexArena.QuakeC.QcType.Entity } def
+            || vm.FindField("mdl") is not { Type: VortexArena.QuakeC.QcType.String } name) return LocalGame?.GameType ?? "";
+        int mode = vm.GlobalInt(def.Offset);
+        return mode <= 0 ? "" : vm.GetString(vm.PeekFieldInt(mode, name.Offset));
+    }
     /// <summary>True for a local game: this session owns the server it is connected to.</summary>
     public bool IsLocal => LocalGame is not null;
     /// <summary>The local game's server, for a status line. Null on a remote session.</summary>

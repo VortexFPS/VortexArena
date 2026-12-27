@@ -792,6 +792,11 @@ public partial class Shell : Node
         };
         // QC gamestatus & (GAME_ISSERVER|GAME_CONNECTED): drives the Leave-match button's disabled state.
         MenuCommand.InMatch = () => MatchRunning;
+        MenuCommand.IsSpectating = () => _netGame?.IsSpectating ?? _legacyGame?.IsSpectating ?? false;
+        MenuCommand.IsTeamplay = () => _netGame?.IsTeamplay ?? _legacyGame?.IsTeamplay ?? false;
+        MenuCommand.IsWarmup = () => _netGame?.IsWarmup ?? _legacyGame?.IsWarmup ?? false;
+        MenuCommand.IsRecording = () => _netGame?.IsRecording ?? _legacyGame?.DemoPath is { Length: > 0 };
+        MenuCommand.MatchInfo = () => _netGame?.MatchInfo ?? _legacyGame?.MatchInfo ?? ("", "", "");
         MenuCommand.BotStatus = () => _netGame?.ServerWorld?.NeuralStatus;
         MenuCommand.RefreshBotPolicy = () => _netGame?.ServerWorld?.RequestPolicyRefresh();
         MenuCommand._reaches = () => _legacyGame is { } stock ? stock.SettingReaches : null;
@@ -927,6 +932,8 @@ public partial class Shell : Node
         MultiplayerScreen.LegacyConnectRequested = null;
         MenuCommand.BotStatus = null;
         MenuCommand.RefreshBotPolicy = null;
+        MenuCommand.IsSpectating = MenuCommand.IsTeamplay = MenuCommand.IsWarmup = MenuCommand.IsRecording = null;
+        MenuCommand.MatchInfo = null;
 
         // Release static GPU caches cleanly before Godot's ObjectDB exit audit.
         Client.DpDynamicLightBuffer.ReleaseStaticResources();
@@ -1008,6 +1015,10 @@ public partial class Shell : Node
             _chatPrompt.Close();
             return;
         }
+        // While a match loads Escape is the loading screen's: it stops the load (LoadingScreen._Input has it first).
+        // Whatever still gets here must not open the pause menu behind that screen.
+        if (_loadingScreen is not null)
+            return;
         // With Xonotic's own menu running, Escape is that menu's (LegacyMenu._Input has it first); the native
         // pause menu is never opened over it.
         if (_legacyMenu is not null)
@@ -1041,7 +1052,7 @@ public partial class Shell : Node
         }
         else
         {
-            OpenPauseMenu();
+            OpenEscapeMenu();
         }
     }
 
@@ -1051,6 +1062,8 @@ public partial class Shell : Node
     /// path is only reached by an explicit <c>togglemenu</c> command, never by the Escape bind.</summary>
     private void HandleToggleMenu(int mode)
     {
+        if (_loadingScreen is not null)
+            return;   // it would open behind the loading screen
         if (_legacyMenu is not null)
         {
             _legacyMenu.ToggleMenu(mode);   // MR_ToggleMenu: Xonotic's menu opens over the game, as in DarkPlaces
@@ -1070,7 +1083,7 @@ public partial class Shell : Node
         }
         else
         {
-            OpenPauseMenu();
+            OpenEscapeMenu();
         }
     }
 
@@ -1155,6 +1168,19 @@ public partial class Shell : Node
     private void OpenPauseMenu()
     {
         _menu.ShowScreen(Menu.Vortex.VxPauseMenu.Create());
+        ShowInteractiveMenu();
+    }
+
+    /// <summary>What Escape opens over a match, as the player set it: the quick menu, or the main menu at once. Either
+    /// is the only screen there is, so Escape again at its root resumes the match.</summary>
+    private void OpenEscapeMenu()
+    {
+        if (!Common.Menu.EscapeInMatch.OpensMainMenu(MenuState.Cvars.GetFloat(Common.Menu.EscapeInMatch.Cvar)))
+        {
+            OpenPauseMenu();
+            return;
+        }
+        _menu.ShowScreen(Menu.Vortex.VortexMenu.CreateMain());
         ShowInteractiveMenu();
     }
 
@@ -1324,9 +1350,21 @@ public partial class Shell : Node
     }
 
     /// <summary>Disconnect: tear the match down, persist preferences, and show the main menu again.</summary>
-    private void ReturnToMainMenu()
+    private void ReturnToMainMenu() => LeaveToMainMenu(detach: false);
+
+    /// <summary>The player stopped the load. Runs deferred, outside any callback of the match node, so the node can
+    /// leave the tree at once and none of its remaining load steps run.</summary>
+    private void CancelLoading()
     {
-        TeardownGame();
+        if (_loadingScreen is null || !MatchRunning)
+            return;     // it finished, or failed, in the same frame
+        Log.Info("[Shell] loading cancelled by the player.");
+        LeaveToMainMenu(detach: true);
+    }
+
+    private void LeaveToMainMenu(bool detach)
+    {
+        TeardownGame(detach);
         DismissLoadingScreen();
         if (_legacyMenu is not null)
         {
@@ -1351,7 +1389,9 @@ public partial class Shell : Node
         MouseCapture.SetWantCapture(false);
     }
 
-    private void TeardownGame()
+    /// <param name="detach">Take the match node out of the tree now instead of at the end of the frame. Only for
+    /// callers that are not running inside that node: the rest of its callback would find itself without a tree.</param>
+    private void TeardownGame(bool detach = false)
     {
         _welcome = default;
         _console?.RestoreSettemp();
@@ -1375,7 +1415,7 @@ public partial class Shell : Node
             // Dispose the transports synchronously (releases the listen server's UDP port now) BEFORE the
             // deferred free, so an immediate re-host can bind the same port this frame.
             _netGame.Shutdown();
-            _netGame.QueueFree();
+            Discard(_netGame, detach);
             _netGame = null;
 
             // --observe is a one-session boot capture: disarm when that session ENDS (not on the boot-path
@@ -1388,9 +1428,17 @@ public partial class Shell : Node
             // Says goodbye to the server and closes the socket now, before the deferred free (the same
             // order as the NetGame branch above, for the same reason).
             _legacyGame.Shutdown();
-            _legacyGame.QueueFree();
+            Discard(_legacyGame, detach);
             _legacyGame = null;
         }
+    }
+
+    private void Discard(Node match, bool detach)
+    {
+        // A match cancelled before its loading screen was painted has not been added yet.
+        if (detach && match.GetParent() == this)
+            RemoveChild(match);
+        match.QueueFree();
     }
 
     // -------------------------------------------------------------------------------------------------
@@ -1630,7 +1678,7 @@ public partial class Shell : Node
             Timedemo = timedemo,
             MapCommand = HandleLegacyMapCommand,
             // A level change (match end, vote, changelevel) puts the loading screen back up.
-            ShowLoadingScreen = map => { ShowLoadingScreen(map); return _loadingScreen; },
+            ShowLoadingScreen = map => { ShowLoadingScreen(map, cancel: "Leave the match"); return _loadingScreen; },
         };
         legacy.ConnectionFailed = reason => HandleLegacyConnectionFailed(legacy, reason, address);
         legacy.Disconnected = () =>
@@ -1947,16 +1995,18 @@ public partial class Shell : Node
     private void ShowLoadingScreenFor(string address)
     {
         ServerEntry? s = Game.Menu.Vortex.VxServers.Known().FirstOrDefault(e => e.Address == address && e.Queried);
-        if (s is null) ShowLoadingScreen("", "", address);
-        else ShowLoadingScreen(s.Map, s.Gametype, Game.Menu.Vortex.VxServers.Name(s));
+        if (s is null) ShowLoadingScreen("", "", address, cancel: "Cancel join");
+        else ShowLoadingScreen(s.Map, s.Gametype, Game.Menu.Vortex.VxServers.Name(s), cancel: "Cancel join");
     }
 
     /// <summary>Show the loading screen on a high CanvasLayer above the HUD, before a match enters the tree.</summary>
-    private void ShowLoadingScreen(string map, string gametype = "", string server = "")
+    private void ShowLoadingScreen(string map, string gametype = "", string server = "", string cancel = "Cancel")
     {
         DismissLoadingScreen();
 
-        _loadingScreen = new LoadingScreen();
+        LoadingScreen screen = _loadingScreen = new LoadingScreen { CancelLabel = cancel };
+        if (!IsUnattended)
+            screen.CancelRequested = () => Callable.From(() => { if (_loadingScreen == screen) CancelLoading(); }).CallDeferred();
         _loadingScreen.UpdateProgress(0f, "Loading");
         _loadingScreen.Describe(map, gametype, server);
 

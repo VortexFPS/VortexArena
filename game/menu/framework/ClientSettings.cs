@@ -360,6 +360,8 @@ public static class ClientSettings
         // so they have to be registered here for the port's SmoothScroll/MenuListBox to read them).
         c.Register("menu_scroll_averaging_time", "0.16", save);
         c.Register("menu_scroll_averaging_time_pressed", "0.06", save);
+        c.Register(VortexArena.Common.Menu.EscapeInMatch.Cvar, VortexArena.Common.Menu.EscapeInMatch.QuickMenu, save,
+            "what Escape opens during a match: 0 = the quick menu over the match, 1 = the full main menu");
         // Local-player movement-prediction model (read live by NetGame). DEFAULT 1 = PATH A, the Base-faithful path:
         // predict the local player ONCE per RENDER frame at the real (clamped) frame dt — Xonotic Base's
         // Movetype_Physics_NoMatchTicrate — so the predicted origin lands at the exact render time and moves smoothly

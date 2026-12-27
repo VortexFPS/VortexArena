@@ -118,6 +118,24 @@ public static class MenuCommand
     /// </summary>
     public static Func<bool>? InMatch;
 
+    // What the quick menu shows about the running match, for both client stacks. All wired by Shell; null (nothing
+    // known) at the menu and in tests.
+
+    /// <summary>The local player only watches: a spectator or a free-flying observer.</summary>
+    public static Func<bool>? IsSpectating;
+
+    /// <summary>The running mode has teams.</summary>
+    public static Func<bool>? IsTeamplay;
+
+    /// <summary>The match is in its warmup, where the players say that they are ready.</summary>
+    public static Func<bool>? IsWarmup;
+
+    /// <summary>A recording is being played back rather than a match.</summary>
+    public static Func<bool>? IsRecording;
+
+    /// <summary>The map's file name, the mode's short name and the server's name; each empty when not known.</summary>
+    public static Func<(string Map, string Gametype, string Server)>? MatchInfo;
+
     // Only local hosts have a policy service. Never send local model paths to a remote server.
     public static Func<string?>? BotStatus;
     public static Action? RefreshBotPolicy;

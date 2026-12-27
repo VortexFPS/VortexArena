@@ -1896,6 +1896,244 @@ public sealed class Wave15ReplayAndPhaseBTests
     }
 
     [Fact]
+    public void Wave15_YawPerturbationBootstrap_AcceptsValidYawSiblingsAndStrictlyRejectsBaseOrInvalid()
+    {
+        string? dataRoot = ResolveRealMapDataRoot();
+        if (dataRoot is null) return;
+
+        static float WrapYawDeg(float yaw)
+        {
+            float w = ((yaw + 180f) % 360f + 360f) % 360f - 180f;
+            return w == -180f ? 180f : w;
+        }
+
+        ResetWave15Cvars();
+        string tmpRoot = Path.Combine(Path.GetTempPath(), "va_w15_pert_boot_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmpRoot);
+        try
+        {
+            // 1. Capture a real baseline scenario on stormkeep so live ConfigSha256 & MaxSteps are authentic.
+            const int maxSteps = 12;
+            TrainingEnv.ExtraCvars["bot_neural_failure_replay"] = "1";
+            var captureEnv = new TrainingEnv(new TrainingEnv.Config
+            {
+                Agents = 1,
+                TicksPerStep = 4,
+                MaxSteps = maxSteps,
+                Stage = CourseGenerator.Stage.RealMaps,
+                Seed = 15810,
+                DataRoot = dataRoot,
+                MapList = "stormkeep",
+                TraceFan = false,
+            });
+            var obs = new float[TrainingEnv.ObservationSize];
+            captureEnv.Reset(obs);
+            ReplayScenario baseScenario = captureEnv.LastCapturedScenario!;
+            Assert.NotNull(baseScenario);
+            string baseKey = FailureReplayJson.ComputeScenarioKey(baseScenario);
+            string baseObsSha = baseScenario.OpeningObsSha256;
+            Assert.True(FailureReplayJson.IsLowerHex(baseKey, 64));
+            Assert.True(FailureReplayJson.IsLowerHex(baseObsSha, 64));
+            captureEnv.Shutdown();
+
+            TrainingEnv CreateReplayHost(string mailboxDir, int hostId) => new(new TrainingEnv.Config
+            {
+                Agents = 1,
+                TicksPerStep = 4,
+                MaxSteps = maxSteps,
+                Stage = CourseGenerator.Stage.RealMaps,
+                Seed = 15820 + hostId,
+                DataRoot = dataRoot,
+                MapList = "stormkeep",
+                TraceFan = false,
+                FailureReplayDir = mailboxDir,
+                FailureReplayHostId = hostId,
+                FailureReplayRunId = "w15-pert-boot",
+                FailureReplayGeneration = 1,
+            });
+
+            var rew = new float[1];
+            var dones = new byte[1];
+            var trunc = new byte[1];
+            var act = new float[] { 1f, 0f, 0f, 0f, 0f, 0f, 0f, 0f };
+
+            // 2. Valid yaw-8 & yaw+8 perturbation bootstrap tickets (valid ParentKey, live ConfigSha256,
+            //    valid MaxSteps, empty OpeningObsSha256) MUST succeed, compute a real new 64-hex
+            //    OpeningObsSha256, and emit it on ReplayOutcomeEvent (+ updated Scenario.OpeningObsSha256).
+            var stampedHashes = new Dictionary<string, string>(StringComparer.Ordinal);
+            var stampedScenarios = new Dictionary<string, ReplayScenario>(StringComparer.Ordinal);
+            int hostCounter = 1;
+
+            foreach ((string label, float deltaYaw) in new[] { ("yaw-8", -8f), ("yaw+8", 8f) })
+            {
+                ReplayScenario pertScenario = baseScenario with
+                {
+                    View = new RVec(baseScenario.View.X, WrapYawDeg(baseScenario.View.Y + deltaYaw), baseScenario.View.Z),
+                    OpeningObsSha256 = "",
+                };
+                string pertKey = FailureReplayJson.ComputeScenarioKey(pertScenario);
+                Assert.NotEqual(baseKey, pertKey);
+
+                string caseDir = Path.Combine(tmpRoot, $"ok_{label}");
+                int hostId = hostCounter++;
+                var mb = new FailureReplayMailbox(caseDir, hostId: hostId, runId: "w15-pert-boot", generation: 1);
+                var ticket = new ReplayTicket(
+                    TicketId: $"t-boot-{label}",
+                    Source: (byte)ReplaySource.PrioritizedFailure,
+                    RequestedSubtype: baseScenario.RouteKind,
+                    Stage: (int)CourseGenerator.Stage.RealMaps,
+                    ScenarioKey: pertKey,
+                    Scenario: pertScenario,
+                    ScenarioSeed: pertScenario.ScenarioSeed,
+                    BotSeed: pertScenario.BotSeed,
+                    SpawnSeed: pertScenario.SpawnSeed,
+                    RunId: "w15-pert-boot",
+                    HostId: hostId,
+                    Generation: 1,
+                    ParentKey: baseKey,
+                    Perturbation: label);
+                FailureReplayMailbox.PublishTicketAtomic(mb.InboxDir, 1, ticket);
+
+                var env = CreateReplayHost(caseDir, hostId);
+                env.Reset(obs);
+
+                Assert.Equal(1, env.ReplayTicketsAccepted);
+                Assert.Equal(1, env.ReplayTicketsReplayed);
+                Assert.Equal(0, env.ReplayTicketsRejected);
+                Assert.Equal(0, env.ReplayVerificationMismatches);
+                Assert.Equal(pertKey, env.LastScenarioKey);
+
+                string computedObsSha = env.LastOpeningObsSha256;
+                Assert.True(FailureReplayJson.IsLowerHex(computedObsSha, 64), $"expected 64-hex obs hash for {label}");
+                Assert.NotEqual(baseObsSha, computedObsSha);
+                Assert.NotNull(env.LastCapturedScenario);
+                Assert.Equal(computedObsSha, env.LastCapturedScenario!.OpeningObsSha256);
+
+                for (int s = 0; s < maxSteps && !env.AllDone(); s++)
+                    env.Step(act, obs, rew, dones, trunc);
+                env.Shutdown();
+
+                var seen = new HashSet<(string, int, int, long)>();
+                var events = new List<ReplayOutcomeEvent>();
+                int added = FailureReplayMailbox.IngestOutboxDirectory(mb.OutboxDir, seen, events, out _, out int malformed);
+                Assert.Equal(0, malformed);
+                Assert.Equal(1, added);
+                ReplayOutcomeEvent ev = events[0];
+                Assert.Equal($"t-boot-{label}", ev.TicketId);
+                Assert.Equal(pertKey, ev.ScenarioKey);
+                Assert.Equal(baseKey, ev.ParentKey);
+                Assert.Equal(label, ev.Perturbation);
+                Assert.Equal(computedObsSha, ev.OpeningObsSha256);
+                Assert.NotNull(ev.Scenario);
+                Assert.Equal(computedObsSha, ev.Scenario!.OpeningObsSha256);
+
+                stampedHashes[label] = computedObsSha;
+                stampedScenarios[label] = ev.Scenario!;
+                _out.WriteLine($"Bootstrap {label}: key={pertKey[..12]} openingObsSha256={computedObsSha[..12]} (base={baseObsSha[..12]})");
+            }
+
+            Assert.NotEqual(stampedHashes["yaw-8"], stampedHashes["yaw+8"]);
+
+            // 3. Subsequent replay of a stamped yaw-8 sibling MUST verify exact OpeningObsSha256:
+            //    exact stamped hash succeeds, while a wrong 64-hex hash is rejected strictly!
+            {
+                ReplayScenario stamped = stampedScenarios["yaw-8"];
+                string pertKey = FailureReplayJson.ComputeScenarioKey(stamped);
+
+                string exactDir = Path.Combine(tmpRoot, "subsequent_exact");
+                int exactHost = hostCounter++;
+                var mbExact = new FailureReplayMailbox(exactDir, hostId: exactHost, runId: "w15-pert-boot", generation: 1);
+                FailureReplayMailbox.PublishTicketAtomic(mbExact.InboxDir, 1, new ReplayTicket(
+                    TicketId: "t-sub-exact",
+                    Source: (byte)ReplaySource.PrioritizedFailure,
+                    RequestedSubtype: stamped.RouteKind,
+                    Stage: (int)CourseGenerator.Stage.RealMaps,
+                    ScenarioKey: pertKey,
+                    Scenario: stamped,
+                    ParentKey: baseKey,
+                    Perturbation: "yaw-8"));
+                var envExact = CreateReplayHost(exactDir, exactHost);
+                envExact.Reset(obs);
+                Assert.Equal(1, envExact.ReplayTicketsReplayed);
+                Assert.Equal(0, envExact.ReplayTicketsRejected);
+                Assert.Equal(0, envExact.ReplayVerificationMismatches);
+                Assert.Equal(stampedHashes["yaw-8"], envExact.LastOpeningObsSha256);
+                envExact.Shutdown();
+
+                string badHashDir = Path.Combine(tmpRoot, "subsequent_tampered_hash");
+                int badHashHost = hostCounter++;
+                var mbBad = new FailureReplayMailbox(badHashDir, hostId: badHashHost, runId: "w15-pert-boot", generation: 1);
+                FailureReplayMailbox.PublishTicketAtomic(mbBad.InboxDir, 1, new ReplayTicket(
+                    TicketId: "t-sub-bad-hash",
+                    Source: (byte)ReplaySource.PrioritizedFailure,
+                    RequestedSubtype: stamped.RouteKind,
+                    Stage: (int)CourseGenerator.Stage.RealMaps,
+                    ScenarioKey: pertKey,
+                    Scenario: stamped with { OpeningObsSha256 = new string('a', 64) },
+                    ParentKey: baseKey,
+                    Perturbation: "yaw-8"));
+                var envBad = CreateReplayHost(badHashDir, badHashHost);
+                envBad.Reset(obs);
+                Assert.Equal(0, envBad.ReplayTicketsReplayed);
+                Assert.Equal(1, envBad.ReplayTicketsRejected);
+                Assert.Equal(1, envBad.ReplayVerificationMismatches);
+                envBad.Shutdown();
+            }
+
+            // 4. Base tickets, invalid perturbations, invalid/missing ParentKey, and tampered ConfigSha256/MaxSteps
+            //    with empty OpeningObsSha256 MUST STILL fail/reject strictly!
+            ReplayScenario yawMinus8Empty = baseScenario with
+            {
+                View = new RVec(baseScenario.View.X, WrapYawDeg(baseScenario.View.Y - 8f), baseScenario.View.Z),
+                OpeningObsSha256 = "",
+            };
+            (string Name, ReplayScenario Scenario, string? ParentKey, string? Perturbation)[] rejectCases =
+            {
+                ("base_null_pert", baseScenario with { OpeningObsSha256 = "" }, null, null),
+                ("base_label_pert", baseScenario with { OpeningObsSha256 = "" }, baseKey, "base"),
+                ("invalid_pert_yaw16", yawMinus8Empty, baseKey, "yaw+16"),
+                ("invalid_pert_yaw8deg", yawMinus8Empty, baseKey, "yaw-8deg"),
+                ("missing_parent_key", yawMinus8Empty, null, "yaw-8"),
+                ("short_parent_key", yawMinus8Empty, "deadbeef", "yaw+8"),
+                ("uppercase_parent_key", yawMinus8Empty, baseKey.ToUpperInvariant(), "yaw-8"),
+                ("tampered_config_sha", yawMinus8Empty with { ConfigSha256 = new string('b', 64) }, baseKey, "yaw-8"),
+                ("tampered_max_steps", yawMinus8Empty with { MaxSteps = maxSteps + 5 }, baseKey, "yaw+8"),
+            };
+
+            foreach (var rc in rejectCases)
+            {
+                string caseDir = Path.Combine(tmpRoot, $"rej_{rc.Name}");
+                int hostId = hostCounter++;
+                var mb = new FailureReplayMailbox(caseDir, hostId: hostId, runId: "w15-pert-boot", generation: 1);
+                string candKey = FailureReplayJson.ComputeScenarioKey(rc.Scenario);
+                FailureReplayMailbox.PublishTicketAtomic(mb.InboxDir, 1, new ReplayTicket(
+                    TicketId: $"t-rej-{rc.Name}",
+                    Source: (byte)ReplaySource.PrioritizedFailure,
+                    RequestedSubtype: rc.Scenario.RouteKind,
+                    Stage: (int)CourseGenerator.Stage.RealMaps,
+                    ScenarioKey: candKey,
+                    Scenario: rc.Scenario,
+                    ParentKey: rc.ParentKey,
+                    Perturbation: rc.Perturbation));
+
+                var env = CreateReplayHost(caseDir, hostId);
+                env.Reset(obs);
+
+                Assert.True(env.ReplayTicketsReplayed == 0, $"reject case '{rc.Name}' unexpectedly replayed");
+                Assert.True(env.ReplayTicketsRejected == 1, $"reject case '{rc.Name}' expected ReplayTicketsRejected==1, got {env.ReplayTicketsRejected}");
+                Assert.True(env.ReplayVerificationMismatches == 1, $"reject case '{rc.Name}' expected ReplayVerificationMismatches==1, got {env.ReplayVerificationMismatches}");
+                Assert.NotEqual(candKey, env.LastScenarioKey);
+                env.Shutdown();
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(tmpRoot)) Directory.Delete(tmpRoot, recursive: true);
+            ResetWave15Cvars();
+        }
+    }
+
+    [Fact]
     public void Wave15_D1_PairedBenchmark_TwoDistinct576Policies_ZeroOfThirtyOpeningMismatches()
     {
         string? dataRoot = ResolveRealMapDataRoot();

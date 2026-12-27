@@ -76,6 +76,7 @@ public sealed partial class TrainingEnv
         public string ReplayTicketId = "";
         public string? ReplayParentKey;
         public string? ReplayPerturbation;
+        public bool ReplayPerturbationBootstrap;
         public byte ReplaySourceKind;
         public byte ReplayRequestedSubtype;
         public byte ReplayRealizedSubtype;
@@ -260,10 +261,12 @@ public sealed partial class TrainingEnv
         _replayRingParentKeys[slotIdx] = a.ReplayParentKey;
         _replayRingPerturbations[slotIdx] = a.ReplayPerturbation;
         // Only attach the full ReplayScenario snapshot when the episode was freshly drawn (not already known by key)
-        // or failed, keeping outbox compact while guaranteeing every new failure is replayable.
-        _replayRingScenarios[slotIdx] = a.ReplaySourceKind is (byte)ReplaySource.FreshOrdinary or (byte)ReplaySource.FreshHard
-            ? a.LastCapturedScenario
-            : null;
+        // or completed its first yaw-perturbation openingObsSha256 bootstrap, keeping outbox compact while
+        // guaranteeing every new failure and freshly stamped perturbation sibling carries its snapshot.
+        _replayRingScenarios[slotIdx] =
+            (a.ReplaySourceKind is (byte)ReplaySource.FreshOrdinary or (byte)ReplaySource.FreshHard || a.ReplayPerturbationBootstrap)
+                ? a.LastCapturedScenario
+                : null;
     }
 
     private void UpdateAgentReplayMaxProgress(Agent a)
@@ -810,6 +813,7 @@ public sealed partial class TrainingEnv
         a.ReplayTicketId = ticketId;
         a.ReplayParentKey = parentKey;
         a.ReplayPerturbation = perturbation;
+        a.ReplayPerturbationBootstrap = false;
         a.ReplaySourceKind = sourceKind;
         a.ReplayRequestedSubtype = requestedSubtype;
         a.ReplayRealizedSubtype = realizedSubtype;
@@ -1108,6 +1112,18 @@ public sealed partial class TrainingEnv
             out failureReason);
     }
 
+    private static bool IsPerturbationOpeningObsBootstrap(
+        ReplayScenario scenario,
+        bool allowEvalManifest,
+        string? parentKey,
+        string? perturbation)
+    {
+        return !allowEvalManifest
+            && string.IsNullOrEmpty(scenario.OpeningObsSha256)
+            && perturbation is "yaw-8" or "yaw+8"
+            && FailureReplayJson.IsLowerHex(parentKey, 64);
+    }
+
     private bool TryReconstructScenarioInternal(
         ReplayScenario scenario,
         Span<float> observations,
@@ -1132,7 +1148,10 @@ public sealed partial class TrainingEnv
             mismatchReason = $"ticksPerStep mismatch (saved={scenario.TicksPerStep}, live={_cfg.TicksPerStep})";
             return false;
         }
-        if (string.IsNullOrEmpty(scenario.OpeningObsSha256) || !FailureReplayJson.IsLowerHex(scenario.OpeningObsSha256, 64))
+        bool allowPerturbationBootstrap = IsPerturbationOpeningObsBootstrap(
+            scenario, allowEvalManifest, parentKey, perturbation);
+        if (!allowPerturbationBootstrap
+            && (string.IsNullOrEmpty(scenario.OpeningObsSha256) || !FailureReplayJson.IsLowerHex(scenario.OpeningObsSha256, 64)))
         {
             mismatchReason = "openingObsSha256 is null, empty, or invalid (must be 64 lowercase hex chars)";
             return false;
@@ -1376,16 +1395,20 @@ public sealed partial class TrainingEnv
         _activeSpawnSeed = scenario.SpawnSeed;
         _activeRouteKind = scenario.RouteKind;
 
-        if (!VerifyReconstructedState(a, scenario, liveObsSha, out mismatchReason))
+        if (!VerifyReconstructedState(a, scenario, liveObsSha, allowPerturbationBootstrap, out mismatchReason))
             return false;
 
-        string key = FailureReplayJson.ComputeScenarioKey(scenario);
-        a.LastCapturedScenario = scenario;
+        ReplayScenario recordedScenario = allowPerturbationBootstrap
+            ? scenario with { OpeningObsSha256 = liveObsSha }
+            : scenario;
+        string key = FailureReplayJson.ComputeScenarioKey(recordedScenario);
+        a.LastCapturedScenario = recordedScenario;
         a.LastScenarioKey = key;
         a.LastOpeningObsSha256 = liveObsSha;
         a.ReplayTicketId = ticketId;
         a.ReplayParentKey = parentKey;
         a.ReplayPerturbation = perturbation;
+        a.ReplayPerturbationBootstrap = allowPerturbationBootstrap;
         a.ReplaySourceKind = sourceKind;
         a.ReplayRequestedSubtype = requestedSubtype;
         a.ReplayRealizedSubtype = scenario.RouteKind;
@@ -1734,7 +1757,12 @@ public sealed partial class TrainingEnv
         dummyBrain.Aim.ViewAngles = cb.View.ToVector3();
     }
 
-    private bool VerifyReconstructedState(Agent a, ReplayScenario expected, string liveObsSha, out string? reason)
+    private bool VerifyReconstructedState(
+        Agent a,
+        ReplayScenario expected,
+        string liveObsSha,
+        bool allowPerturbationBootstrap,
+        out string? reason)
     {
         reason = null;
         if ((a.Player.Origin - expected.Origin.ToVector3()).LengthSquared() > 1e-2f)
@@ -1775,6 +1803,15 @@ public sealed partial class TrainingEnv
         {
             reason = $"configSha256 mismatch (expected={expected.ConfigSha256}, live={_activeConfigSha256})";
             return false;
+        }
+        if (allowPerturbationBootstrap && string.IsNullOrEmpty(expected.OpeningObsSha256))
+        {
+            if (!FailureReplayJson.IsLowerHex(liveObsSha, 64))
+            {
+                reason = "computed openingObsSha256 is invalid";
+                return false;
+            }
+            return true;
         }
         if (string.IsNullOrEmpty(expected.OpeningObsSha256))
         {

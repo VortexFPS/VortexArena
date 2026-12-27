@@ -547,6 +547,13 @@ public sealed partial class BotBrain
                 _neuralTicksUntilThink--;
                 MovementInput repeat = LastInput;
                 repeat.FrameTime = dt;
+                if (bot.Enemy is { IsFreed: false } curEnemy && !ShouldAttack(bot, curEnemy))
+                {
+                    bot.Enemy = null;
+                    repeat.ButtonAttack1 = false;
+                    repeat.ButtonAttack2 = false;
+                    LastInput = repeat;
+                }
                 if (bot.ViewAngles != Vector3.Zero && bot.ViewAngles != repeat.ViewAngles)
                 {
                     repeat.ViewAngles = bot.ViewAngles;
@@ -562,6 +569,13 @@ public sealed partial class BotBrain
         {
             MovementInput repeat = LastInput;
             repeat.FrameTime = dt;
+            if (bot.Enemy is { IsFreed: false } curEnemy && !ShouldAttack(bot, curEnemy))
+            {
+                bot.Enemy = null;
+                repeat.ButtonAttack1 = false;
+                repeat.ButtonAttack2 = false;
+                LastInput = repeat;
+            }
             if (bot.ViewAngles != Vector3.Zero && bot.ViewAngles != repeat.ViewAngles)
             {
                 repeat.ViewAngles = bot.ViewAngles;
@@ -997,7 +1011,7 @@ public sealed partial class BotBrain
             _aimTime = now + AimInterval;
 
         var enemy = bot.Enemy;
-        if (enemy is { IsFreed: false })
+        if (enemy is { IsFreed: false } && ShouldAttack(bot, enemy))
         {
             wantAttack = AimAndDecideFire(enemy, dt, now);
             // QC per-weapon wr_aim: some weapons route the bot's shot onto the SECONDARY fire by range (e.g. the

@@ -1461,9 +1461,18 @@ public static class SpawnSystem
 
     private static string ResolveWeaponArena() => MutatorHooks.FireSetWeaponArena(CvarStr("g_weaponarena"));
 
-    internal static bool WeaponArenaActive() => IsWeaponArena(ResolveWeaponArena());
+    /// <summary>Whether an effective weapon arena (via <c>g_weaponarena</c> or a gametype's SetWeaponArena hook) is active.</summary>
+    public static bool WeaponArenaActive() => IsWeaponArena(ResolveWeaponArena());
 
-    private static bool IsWeaponArena(string arena) => !string.IsNullOrEmpty(arena) && arena is not ("0" or "off");
+    /// <summary>Whether a raw <c>g_weaponarena</c> string enables weapon arena (non-empty and not <c>"0"</c>/<c>"off"</c>).</summary>
+    public static bool IsWeaponArena(string? arena)
+    {
+        if (string.IsNullOrWhiteSpace(arena))
+            return false;
+        string trimmed = arena.Trim();
+        return !trimmed.Equals("0", System.StringComparison.OrdinalIgnoreCase)
+            && !trimmed.Equals("off", System.StringComparison.OrdinalIgnoreCase);
+    }
 
     /// <summary>
     /// Port of the <c>g_weaponarena</c> string → weapon-set expansion in <c>readplayerstartcvars()</c>

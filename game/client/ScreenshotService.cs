@@ -54,6 +54,13 @@ public partial class ScreenshotService : Node
     // hide-timer win when several fire in quick succession.
     private Label? _toast;
     private int _toastToken;
+    private ScreenshotCommentPrompt? _commentPrompt;
+
+    /// <summary>Optional live match/camera metadata supplier attached to paired screenshot comment files.</summary>
+    public Func<ScreenshotCommentMetadata>? MetadataProvider { get; set; }
+
+    /// <summary>Close the screenshot comment prompt if open (e.g. Escape from Shell).</summary>
+    public void CancelCommentPrompt() => _commentPrompt?.Cancel();
 
     /// <summary>
     /// Register the stock DarkPlaces/Xonotic <c>scr_screenshot_*</c> cvar defaults (cl_screen.c + the two lines
@@ -80,6 +87,7 @@ public partial class ScreenshotService : Node
         // DP's engine default is "dp" (fs.c sets it from the gamedir); this port ships "xonotic" — the recognizable,
         // expected prefix for a Xonotic screenshot. `set scr_screenshot_name dp` restores the engine spelling.
         c.Register("scr_screenshot_name", "xonotic", save);
+        ScreenshotComments.RegisterDefaults(c);
     }
 
     /// <summary>
@@ -101,6 +109,8 @@ public partial class ScreenshotService : Node
         // toast's hide-timer keep working at the menu / pause screen.
         ProcessMode = ProcessModeEnum.Always;
         BuildToast();
+        _commentPrompt = new ScreenshotCommentPrompt { Name = "ScreenshotCommentPrompt" };
+        AddChild(_commentPrompt);
     }
 
     /// <summary>
@@ -114,7 +124,7 @@ public partial class ScreenshotService : Node
     {
         if (@event is InputEventMouseMotion)
             return;
-        if (_interp is null || KeyCaptureButton.Capturing || QcKeyBinder.AnyGrabbing)
+        if (_interp is null || KeyCaptureButton.Capturing || QcKeyBinder.AnyGrabbing || ScreenshotCommentPrompt.IsOpen)
             return;
         string? cmd = BindInput.ResolvePress(@event);
         if (cmd is null)
@@ -151,10 +161,21 @@ public partial class ScreenshotService : Node
     {
         try
         {
-            // Hide any lingering toast from a previous shot BEFORE the frame we're about to grab draws, so the
-            // confirmation text is never baked into the screenshot itself.
-            if (_toast is not null && GodotObject.IsInstanceValid(_toast))
+            // Hide any lingering toast or comment prompt BEFORE the frame we're about to grab draws, so neither
+            // confirmation text nor an open dialog can ever be baked into the screenshot itself.
+            bool hidOverlay = false;
+            if (_toast is not null && GodotObject.IsInstanceValid(_toast) && _toast.Visible)
+            {
                 _toast.Visible = false;
+                hidOverlay = true;
+            }
+            if (_commentPrompt is not null && GodotObject.IsInstanceValid(_commentPrompt) && ScreenshotCommentPrompt.IsOpen)
+            {
+                _commentPrompt.ForceCloseSilent();
+                hidOverlay = true;
+            }
+            if (hidOverlay)
+                await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
 
             await ToSignal(RenderingServer.Singleton, RenderingServer.SignalName.FramePostDraw);
             if (!IsInsideTree() || _cvars is null)
@@ -188,8 +209,32 @@ public partial class ScreenshotService : Node
             img = PostProcess(img, c);
             if (Save(img, absPath, fmt, c))
             {
+                string fileName = System.IO.Path.GetFileName(absPath);
                 Log.Info($"Wrote {absPath}");                 // DP "Wrote <file>" (absolute, so it's findable)
-                ShowToast($"Wrote {System.IO.Path.GetFileName(absPath)}");
+                if (ScreenshotComments.IsEnabled(c) && DisplayServer.GetName() != "headless"
+                    && _commentPrompt is not null && GodotObject.IsInstanceValid(_commentPrompt))
+                {
+                    ScreenshotCommentMetadata meta = BuildCommentMetadata(fileName);
+                    _commentPrompt.Open(
+                        fileName,
+                        onSubmit: text =>
+                        {
+                            if (ScreenshotComments.TryWriteComment(absPath, text, meta, out string commentPath))
+                            {
+                                Log.Info($"[screenshot] saved comment -> {commentPath}");
+                                ShowToast($"Saved comment: {System.IO.Path.GetFileName(commentPath)}");
+                            }
+                            else
+                            {
+                                ShowToast($"Wrote {fileName}");
+                            }
+                        },
+                        onCancel: () => ShowToast($"Wrote {fileName}"));
+                }
+                else
+                {
+                    ShowToast($"Wrote {fileName}");
+                }
             }
             else
             {
@@ -202,6 +247,20 @@ public partial class ScreenshotService : Node
             Log.Warn($"screenshot failed: {ex.Message}");
             ShowToast("Screenshot failed — see console");
         }
+    }
+
+    private ScreenshotCommentMetadata BuildCommentMetadata(string fileName)
+    {
+        try
+        {
+            if (MetadataProvider is { } provider)
+            {
+                ScreenshotCommentMetadata m = provider();
+                return m with { ScreenshotFileName = fileName, TimestampUtc = DateTime.UtcNow };
+            }
+        }
+        catch { /* metadata is optional — never block comment prompt */ }
+        return new ScreenshotCommentMetadata(fileName, DateTime.UtcNow);
     }
 
     // =====================================================================================================

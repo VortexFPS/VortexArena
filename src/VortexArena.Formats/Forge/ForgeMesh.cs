@@ -100,6 +100,8 @@ public sealed class ForgeMesh
         Garment = "garment",
         Gear = "gear";
     public const string Signature = "Vortex Arena Player Forge";
+    /// <summary>What a character with a hat of its own adds to <see cref="Signature"/>.</summary>
+    public const string Hatted = ", hatted";
     /// <summary>Live counterparts of kit/torso.py hinges. The parent carries the
     /// pivot and the plate takes a fraction of the next spine joint's rotation.</summary>
     public static (string Next, float Share)? PlateHinge(string name) => name switch
@@ -480,6 +482,7 @@ public sealed class ForgeMesh
             var skinLayer = result[^1];
             result.RemoveAt(result.Count - 1);
             FitLayers(result, skinLayer.Part, hide);
+            ForgeHat.Cover(result, skinLayer.Part, d.Amount("Height") * 2.2f);
             SplitBody(skinLayer, hide, d, result);
         }
         else
@@ -771,7 +774,7 @@ public sealed class ForgeMesh
                 int[] faces =
                     level == 0 ? part.Faces
                     : part.Coarse.Length > 0 ? part.Coarse[level - 1]
-                    : Simplify(part, level == 1 ? .48f : 1.1f);
+                    : Simplify(part, layer.Slot == "Hat" ? ForgeHat.Cell(level) : level == 1 ? .48f : 1.1f);
                 for (int i = 0; i < faces.Length; i += 3)
                 {
                     // Source triangles are counterclockwise. IQM and Godot use clockwise winding.
@@ -807,7 +810,7 @@ public sealed class ForgeMesh
         return new IqmData
         {
             Version = 2,
-            Comment = Signature,
+            Comment = layers.Exists(l => l.Slot == "Hat") ? Signature + Hatted : Signature,
             Joints = Rig.Joints,
             Poses = Rig.Poses,
             Frames = frames,

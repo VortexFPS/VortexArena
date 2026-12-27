@@ -127,6 +127,7 @@ public sealed partial class CsqcBuiltins
             ModelLightAmbient = vm.PeekFieldVector(edict, _f.ModelLightAmbient),
             ModelLightDiffuse = vm.PeekFieldVector(edict, _f.ModelLightDiffuse),
             ModelLightDir = vm.PeekFieldVector(edict, _f.ModelLightDir),
+            CameraTransform = vm.PeekFieldInt(edict, _f.CameraTransform),
         };
         return _presentation.Scene.AddEntity(entity);
     }

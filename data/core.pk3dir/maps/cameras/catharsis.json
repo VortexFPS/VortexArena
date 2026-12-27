@@ -1,0 +1,61 @@
+{
+  "version": 1,
+  "map": "catharsis",
+  "generated": true,
+  "cameras": [
+    {
+      "id": "mega-armor",
+      "label": "Mega armor",
+      "origin": [394, 2865, -76],
+      "angles": [18, -173, 0],
+      "action_weight": 2,
+      "hero_preview": true,
+      "tags": ["mega", "powerup", "jumppad"]
+    },
+    {
+      "id": "red-flag",
+      "label": "Red flag",
+      "origin": [130, 5794, 156],
+      "angles": [20, 137, 0],
+      "action_weight": 1.48,
+      "hero_preview": false,
+      "tags": ["flag", "item", "weapon", "overview"]
+    },
+    {
+      "id": "blue-flag",
+      "label": "Blue flag",
+      "origin": [-217, 600, 156],
+      "angles": [20, -43, 0],
+      "action_weight": 1.48,
+      "hero_preview": false,
+      "tags": ["flag", "item", "weapon", "overview"]
+    },
+    {
+      "id": "mega-armor-2",
+      "label": "Mega armor 2",
+      "origin": [-472, 3619, 84],
+      "angles": [28, 2, 0],
+      "action_weight": 1.99,
+      "hero_preview": false,
+      "tags": ["mega", "powerup", "jumppad"]
+    },
+    {
+      "id": "jump-pad",
+      "label": "Jump pad",
+      "origin": [-1104, 5422, 196],
+      "angles": [38, -104, 0],
+      "action_weight": 1.18,
+      "hero_preview": false,
+      "tags": ["jumppad", "weapon", "spawn"]
+    },
+    {
+      "id": "jump-pad-2",
+      "label": "Jump pad 2",
+      "origin": [1017, 972, 196],
+      "angles": [38, 76, 0],
+      "action_weight": 1.18,
+      "hero_preview": false,
+      "tags": ["jumppad", "weapon", "spawn"]
+    }
+  ]
+}

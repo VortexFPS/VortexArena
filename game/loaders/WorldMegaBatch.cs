@@ -36,6 +36,9 @@ public static class WorldMegaBatch
     {
         public readonly Dictionary<int, Slot> Slots = new();
         public readonly List<ShaderMaterial> BucketMaterials = new();
+        /// <summary>Standalone <see cref="Texture2D"/> instance IDs whose pixels were copied into
+        /// <see cref="Texture2DArray"/> buckets; callers may evict any that remain unreferenced after build.</summary>
+        public readonly HashSet<ulong> AbsorbedTextureIds = new();
         public int BatchedMaterials;
         public int BatchedGlow;
         public int BatchedNormal;
@@ -48,7 +51,8 @@ public static class WorldMegaBatch
         int GlossLayer,
         int GlowLayer,
         Vector2 UvScale,
-        Vector2 TileScale);
+        Vector2 TileScale,
+        float AlphaCutoff);
 
     public sealed class StageBucket
     {
@@ -57,12 +61,17 @@ public static class WorldMegaBatch
         public bool NormRg;
         public Texture2DArray? GlossArr;
         public Texture2DArray? GlowArr;
+        /// <summary>Every material in the bucket is alpha-tested, at its slot's own <see cref="StageSlot.AlphaCutoff"/>.</summary>
+        public bool Masked;
     }
 
     public sealed class StagePlan
     {
         public readonly Dictionary<int, StageSlot> Slots = new();
         public readonly List<StageBucket> Buckets = new();
+        /// <summary>Standalone <see cref="Texture2D"/> instance IDs copied into <see cref="StageBucket"/>
+        /// texture arrays; <c>MenuStage</c> evicts unreferenced ones after build to reclaim duplicate VRAM.</summary>
+        public readonly HashSet<ulong> AbsorbedTextureIds = new();
         public int BatchedMaterials;
     }
 
@@ -176,6 +185,12 @@ public static class WorldMegaBatch
                     if (def.PolygonOffset)
                     {
                         skipped?.Add($"tex#{texIdx} '{shaderName}' -> PolygonOffset");
+                        continue;
+                    }
+                    // The batches cull back faces; a two-sided grate keeps its own (cull_disabled) material.
+                    if (def.Cull == CullMode.None)
+                    {
+                        skipped?.Add($"tex#{texIdx} '{shaderName}' -> TwoSided");
                         continue;
                     }
                     if (assets.DarkPlacesRules && DpSurfaceShader.UsesLightmappedDpShader(def))
@@ -495,6 +510,11 @@ public static class WorldMegaBatch
                     plan.Slots[c.TextureIndex] = new Slot(
                         bucketId, aIdx, nIdx, gIdx, gwIdx, rmIdx,
                         c.UvScale, c.DpGlossExpMod, c.DpGlossIntMod, c.GlowScale, c.AlphaCutoff);
+                    plan.AbsorbedTextureIds.Add(c.AlbedoTex.GetInstanceId());
+                    if (c.NormalTex is not null) plan.AbsorbedTextureIds.Add(c.NormalTex.GetInstanceId());
+                    if (c.GlossTex is not null) plan.AbsorbedTextureIds.Add(c.GlossTex.GetInstanceId());
+                    if (c.GlowTex is not null) plan.AbsorbedTextureIds.Add(c.GlowTex.GetInstanceId());
+                    if (c.ReflectMaskTex is not null) plan.AbsorbedTextureIds.Add(c.ReflectMaskTex.GetInstanceId());
                     plan.BatchedMaterials++;
                     if (nIdx >= 0) plan.BatchedNormal++;
                     if (gwIdx >= 0) plan.BatchedGlow++;
@@ -539,6 +559,9 @@ public static class WorldMegaBatch
 
                 AssetSystem.LightmapDiffuse diffuse = assets.ResolveLightmapDiffuse(shaderName);
                 if (diffuse.Translucent || diffuse.Texture is null)
+                    continue;
+                // The batches cull back faces; a two-sided grate is drawn on its own.
+                if (diffuse.AlphaCutoff > 0f && def?.Cull == CullMode.None)
                     continue;
 
                 if (!TryReadImage(assets, diffuse.Texture, out Image? albedoImg, out TexSpec albedoSpec, out bool albedoOwned))
@@ -585,7 +608,8 @@ public static class WorldMegaBatch
                 candidates.Add(new Candidate
                 {
                     TextureIndex = texIdx,
-                    Masked = false, // MenuStage relights all non-translucent surfaces as opaque PBR StageShaders.Surface
+                    Masked = diffuse.AlphaCutoff > 0f,
+                    AlphaCutoff = diffuse.AlphaCutoff,
                     AllowTiling = !HasClampedStage(def),
                     UvScale = uvScale,
                     AlbedoTex = diffuse.Texture,
@@ -621,7 +645,7 @@ public static class WorldMegaBatch
                 for (int b = 0; b < buckets.Count; b++)
                 {
                     Bucket bk = buckets[b];
-                    if (bk.AlbedoSpec != cand.AlbedoSpec)
+                    if (bk.Masked != cand.Masked || bk.AlbedoSpec != cand.AlbedoSpec)
                         continue;
                     if (cand.NormalSpec is { } ns2 && bk.NormalSpec is { } bns && (ns2 != bns || cand.NormRg != bk.NormRg))
                         continue;
@@ -636,6 +660,7 @@ public static class WorldMegaBatch
                 {
                     matched = new Bucket
                     {
+                        Masked = cand.Masked,
                         AlbedoSpec = cand.AlbedoSpec,
                         NormalSpec = cand.NormalSpec,
                         NormRg = cand.NormRg,
@@ -743,11 +768,16 @@ public static class WorldMegaBatch
                     NormRg = bk.NormRg,
                     GlossArr = glossArr,
                     GlowArr = glowArr,
+                    Masked = bk.Masked,
                 });
 
                 foreach (var (c, aIdx, nIdx, gIdx, gwIdx) in memberSlots)
                 {
-                    plan.Slots[c.TextureIndex] = new StageSlot(bucketId, aIdx, nIdx, gIdx, gwIdx, c.UvScale, c.TileScale);
+                    plan.Slots[c.TextureIndex] = new StageSlot(bucketId, aIdx, nIdx, gIdx, gwIdx, c.UvScale, c.TileScale, c.AlphaCutoff);
+                    plan.AbsorbedTextureIds.Add(c.AlbedoTex.GetInstanceId());
+                    if (c.NormalTex is not null) plan.AbsorbedTextureIds.Add(c.NormalTex.GetInstanceId());
+                    if (c.GlossTex is not null) plan.AbsorbedTextureIds.Add(c.GlossTex.GetInstanceId());
+                    if (c.GlowTex is not null) plan.AbsorbedTextureIds.Add(c.GlowTex.GetInstanceId());
                     plan.BatchedMaterials++;
                 }
             }

@@ -15,6 +15,7 @@ Guides for playing, developing, operating dedicated servers, and debugging Vorte
 - **[Developer Console](CONSOLE.md)** — `search`/`apropos`, `cvar_changes`, Tab completion, shortcuts, `+command` boot flags, and alias dispatch
 - **[Client Mods (WebAssembly)](MODDING.md)** — enabling, consenting to, testing, and serving sandboxed WebAssembly client mods (see also [`modding-sdk/README.md`](../modding-sdk/README.md))
 - **[Legacy Xonotic Mode](LEGACY-MODE.md)** — joining stock DarkPlaces/Xonotic servers, configuration isolation, DarkPlaces audio mixer, and renderer comparison commands
+- **[Map Cameras, Previews & Minimaps](MAP-MEDIA-PIPELINE.md)** — the cameras behind the join menu, saving your own, and `tools/capture-map-media.py`, which takes the 1080p previews and the radar's minimaps
 - **[Skies & Weather](ATMOSPHERE.md)** — procedural sky and weather presets, the editor panel, map keys, `target_weather`, and the quality settings
 
 ## Server Operators & Releases

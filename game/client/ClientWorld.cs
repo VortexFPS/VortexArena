@@ -1,7 +1,9 @@
 using System;
 using System.Collections.Generic;
 using Godot;
+using VortexArena.Formats.Materials;
 using VortexArena.Formats.Md3;
+using VortexArena.Formats.Sprites;
 using VortexArena.Common.Framework;
 using VortexArena.Common.Gameplay;
 using VortexArena.Common.Services;
@@ -224,6 +226,8 @@ public partial class ClientWorld : Node3D
         public VortexArena.Formats.Sidecars.SkinFile? DeferredMorphSkin;
         public int DeferredMorphFrame;
         public MeshInstance3D? DeferredMorphMesh;
+        /// <summary>The entity's model when that is a sprite: it shows the frame, blend and colour it is told to.</summary>
+        public SpriteModel? Sprite;
     }
     private readonly Dictionary<int, CsqcState> _csqc = new();
 
@@ -504,6 +508,8 @@ public partial class ClientWorld : Node3D
             path => CosmeticMd3Loader?.Invoke(path),
             (path, skin) => CosmeticModelLoader?.Invoke(path, skin));
 
+        Effects.Gibs.FindVictim = FindGibVictim;
+
         // Casing bounce sounds (Base Casing_Touch: brass*/casings* on touch at speed): route them through the
         // positional sound path at VOL_BASE on CH_SHOTS with ATTEN_LARGE (the DP atten value 1 → quieter/closer
         // falloff, since gain = (1 - min(1, dist*atten/radius))^exp). Matches sound(this, CH_SHOTS, s, VOL_BASE,
@@ -663,6 +669,7 @@ public partial class ClientWorld : Node3D
         // materials + tint/duotone duplicates (and their textures) for the process lifetime. The dropper
         // shirt/pants palette alone is up to 16×16 variants per source material. Rebuilt on demand next map.
         _itemTintVariants.Clear();
+        _shaderTakesColormod.Clear();
         _itemDuotoneVariants.Clear();
         _weaponsByItemModel.Clear();
 
@@ -1140,6 +1147,9 @@ public partial class ClientWorld : Node3D
         if (VortexArena.Game.Audio.DpNative.Active && DpStartSound(bare, origin, volume, attenuation, channel, sourceNetId, pitch))
             return;
 
+        if (_dpFocusGuard.ShouldSuppress(bare, Time.GetTicksMsec() / 1000.0, isLooping: false))
+            return;
+
         AudioStream? stream = LoadStream(bare);
         if (stream is null)
             return;
@@ -1159,6 +1169,18 @@ public partial class ClientWorld : Node3D
         {
             StartOneShot(stream, bus, origin, volume, attenuation, pitch, sourceNetId);
         }
+    }
+
+    private void StopNonLoopingOneShots()
+    {
+        for (int i = 0; i < _activeOneShots.Count; i++)
+        {
+            AudioStreamPlayer3D player = _activeOneShots[i].Player;
+            if (GodotObject.IsInstanceValid(player) && player.Playing)
+                player.Stop();
+        }
+        _activeOneShots.Clear();
+        _singleChannelPlayers.Clear();
     }
 
     internal NVec3 WarpzoneSoundOrigin(NVec3 origin, NVec3 listenerQuake)
@@ -1576,6 +1598,7 @@ public partial class ClientWorld : Node3D
     private bool _cvPlayerProcedural = true;
     private float _cvPlayerWeaponScale = 0.75f;
     private int _cvRagdolls = 8;
+    private bool _cvPlayerCosmetics = true;
 
     // cl_simple_items: items as flat icons. The icon set is the file-name ending in cl_simpleitems_postfix.
     private bool _cvSimpleItems;
@@ -1630,6 +1653,7 @@ public partial class ClientWorld : Node3D
         _cvPlayerMoveBlend = Mathf.Clamp(CvarF("cl_player_locomotion_blend", 0.11f), 0f, 0.3f);
         _cvPlayerProcedural = CvarF("cl_player_procedural_motion", 1f) != 0f;
         _cvPlayerWeaponScale = Mathf.Clamp(CvarF("cl_player_weapon_scale", 0.75f), 0.4f, 1.5f);
+        _cvPlayerCosmetics = CvarF(PlayerCosmetics.ShowCvar, 1f) != 0f;
         _cvRagdolls = CvarF("cl_ragdoll", 1f) != 0f ? Mathf.Clamp((int)CvarF("cl_ragdoll_max", 8f), 0, 32) : 0;
         RefreshSimpleItems();
         _ghostColorThisFrame = CvarColormodCached("cl_ghost_items_color", new Godot.Vector3(-1f, -1f, -1f), ref _ghostColorRaw, ref _ghostColorCached);
@@ -1708,6 +1732,8 @@ public partial class ClientWorld : Node3D
         _ragdolls.NextFrame(dtAnim);
         Godot.Vector3 viewG = ListenerPos();
         float viewScale = DetailScale();
+        _capeClock += dtAnim;
+        _capes.Clear();
         using (FrameProfiler.Scope("cw.players"))
         {
             _poseBatch.Clear();
@@ -1725,7 +1751,7 @@ public partial class ClientWorld : Node3D
                     bool pvsVisible = isLocal || !_entityNodes.TryGetValue(e.Index, out en) || en.EffectiveVisible;
                     bool frustumHidden = !isLocal && playerFrustumCull && en is not null
                         && CameraFrustumCache.SphereOutsideAllActiveGodot(en.CachedTransform.Origin + new Godot.Vector3(0f, 24f, 0f), pm.Limp ? 144f : 96f);
-                    float distSq = poseCull ? ((en is not null ? en.CachedTransform.Origin : pm.GlobalPosition) - viewG).LengthSquared() : 0f;
+                    float distSq = poseCull || pm.HasCape ? ((en is not null ? en.CachedTransform.Origin : pm.GlobalPosition) - viewG).LengthSquared() : 0f;
                     pm.FrozenHold = HasStatusEffect(e, StatusEffectsCatalog.Frozen);
                     bool hidden = !wantVisible || !pvsVisible || frustumHidden;
                     if (!hidden && pm.HasDetails)
@@ -1736,6 +1762,13 @@ public partial class ClientWorld : Node3D
                         _poseBatch.Add(pm);
                     }
                     _cosmetics.Drive(e, pm);
+                    if (pm.Wear(_cvPlayerCosmetics ? e.CosmeticHat : 0, _cvPlayerCosmetics ? e.CosmeticCape : 0))
+                    {
+                        if (pm.WornRoot is { } worn) ModelTint.EnableGridLight(worn, true);
+                        InvalidateEntityMeshCache(e.Index);
+                    }
+                    if (!hidden && pm.HasCape)
+                        _capes.Add((pm, distSq));
                 }
             }
 
@@ -1762,6 +1795,7 @@ public partial class ClientWorld : Node3D
         }
 
         DriveChaseBodyAlpha(dtAnim);
+        DriveKillerHighlight();
 
         using (FrameProfiler.Scope("cw.csqc")) DriveCsqcModelHooks(dtAnim);
         using (FrameProfiler.Scope("cw.batch")) DriveStaticEntityBatches();
@@ -1816,6 +1850,7 @@ public partial class ClientWorld : Node3D
 
         // Pump DpFrame + ClientWorld's 17 child renderers + EffectSystem's 4 sub-renderers OUTSIDE cw.process so
         // FrameProfiler.TopLevelNodeScopes never double-counts them, in exact scene-tree order.
+        DriveCapes();
         DrainDeferredEffects();
         if (VortexArena.Game.Audio.DpNative.Active) DpFrame((float)delta);
         Effects.TickFrame(delta);
@@ -1837,6 +1872,29 @@ public partial class ClientWorld : Node3D
         _frustumProbe.TickFrame(delta);
     }
 
+    // The capes in view this frame, with the square of their distance. One that is out of view hangs still, and is hung
+    // anew if that took long.
+    private readonly List<(PlayerModel Model, float DistSq)> _capes = new();
+    private double _capeClock;
+    private Action<int>? _capeWorker;
+    private const float CoarseCape = 700f;
+
+    private void DriveCapes()
+    {
+        if (_capes.Count == 0) return;
+        using var scope = FrameProfiler.Scope("capes");
+        for (int i = _capes.Count - 1; i >= 0; i--)
+            if (!GodotObject.IsInstanceValid(_capes[i].Model) || !_capes[i].Model.PrepareCape(_capeClock, _capes[i].DistSq > CoarseCape * CoarseCape))
+                _capes.RemoveAt(i);
+        _capeWorker ??= i => _capes[i].Model.MoveCape();
+        if (s_parallelPoseEnabled && _capes.Count >= 3)
+            System.Threading.Tasks.Parallel.For(0, _capes.Count, s_poseParallelOptions, _capeWorker);
+        else
+            for (int i = 0; i < _capes.Count; i++) _capeWorker(i);
+        foreach ((PlayerModel model, _) in _capes) model.ShowCape();
+        _capes.Clear();
+    }
+
     // Head, stretched limbs and the held gun included. A ragdoll may lie some way from where the player died.
     private NVec3 PlayerReach(Entity e)
         => _playerModels.TryGetValue(e.Index, out PlayerModel? pm) && pm.Limp ? new NVec3(96, 96, 72) : new NVec3(48, 48, 52);
@@ -1849,17 +1907,48 @@ public partial class ClientWorld : Node3D
         return hit.StartSolid ? RagdollHit.Inside : hit.Fraction < 1f ? RagdollHit.Surface : RagdollHit.Clear;
     }
 
+    private readonly KillerHighlight _killerHighlight = new();
+    private int _killerId;
+    private float _killerLight;
+
+    /// <summary>The player who just killed the local one: kept drawn behind walls for as long as
+    /// <paramref name="netId"/> is set, and lit by <paramref name="strength"/> (0 to 1). 0, 0 ends it.</summary>
+    public void SetKiller(int netId, float strength)
+    {
+        _killerId = netId;
+        _killerLight = strength;
+    }
+
+    private void DriveKillerHighlight()
+    {
+        if (_killerId == 0 && !_killerHighlight.Active) return;
+        using var scope = FrameProfiler.Scope("cw.killer");
+        Node3D? body = _killerId != 0 && _entityNodes.TryGetValue(_killerId, out EntityNode? node)
+            && GodotObject.IsInstanceValid(node) && node.EffectiveVisible ? node : null;
+        _killerHighlight.Drive(body, _killerLight);
+    }
+
+    private readonly SilhouetteFade _silhouette = new();
+
     private void DriveChaseBodyAlpha(float delta)
     {
+        using var scope = FrameProfiler.Scope("cw.silhouette");
         if (_chaseBodyId <= 0 || !_playerModels.TryGetValue(_chaseBodyId, out PlayerModel? model)
             || !GodotObject.IsInstanceValid(model) || model.Bound is not { IsFreed: false } body)
+        {
+            _silhouette.Drive(null, null, 1f);
             return;
+        }
 
         // Pose applied the body's network alpha already. Chase must never brighten a transparent body.
         float bodyAlpha = Mathf.Clamp(body.Alpha, 0f, 1f);
         float target = Mathf.Min(bodyAlpha, _chaseBodyTargetAlpha);
         _chaseBodyAlpha = Mathf.MoveToward(Mathf.Min(_chaseBodyAlpha, bodyAlpha), target, delta * 5f);
         model.ApplyAlpha(_chaseBodyAlpha);
+        // The whole figure, gun and attachments included, fades as one flat shape.
+        Node3D whole = _entityNodes.TryGetValue(_chaseBodyId, out EntityNode? node) && GodotObject.IsInstanceValid(node)
+            ? node : model;
+        _silhouette.Drive(whole, model, _chaseBodyAlpha);
     }
 
     /// <summary>
@@ -1942,7 +2031,7 @@ public partial class ClientWorld : Node3D
             // (wrongly culling a visible entity is far worse than under-culling one behind a wall).
             bool pvsVis = true;
             bool isSubmodel = !string.IsNullOrEmpty(e.Model) && e.Model[0] == '*';
-            if (pvsEnabled && !showAll && e.Index != localId && !isSubmodel)
+            if (pvsEnabled && !showAll && e.Index != localId && e.Index != _killerId && !isSubmodel)
             {
                 float scale = e.ScaleFactor > 1f ? e.ScaleFactor : 1f;
                 float half = MathF.Max(baseMargin, node.GetPvsMeshRadius()) * scale;
@@ -2233,12 +2322,30 @@ public partial class ClientWorld : Node3D
                 node.SetGameplayVisible(e.Alpha > 0f);
             }
 
+            DriveSprite(e, st);
+
             // (5) STATUS-EFFECT BURNING: the flame visual is now driven by the networked EF_FLAME .effects bit
             //     that BurningTick ORs in server-side (burning.qc:21) and CsqcModelEffects.Apply renders (the
             //     orange light + the EF_FLAME particle burst, step 3 above) — exactly like spawnshield/stunned.
             //     The former per-frame client-side EF_FLAME stand-in here was removed so the burst isn't emitted
             //     twice; the frozen tint still rides the appearance pass above.
         }
+    }
+
+    /// <summary>
+    /// Shows an entity's sprite with the entity's own <c>.frame</c>, EF_ADDITIVE, colour and alpha. The sprite keeps
+    /// what it was last told, so an entity that does not change costs a few compares. The colour is the one the item
+    /// pass settled on for this frame, so this runs after it.
+    /// </summary>
+    private void DriveSprite(Entity e, CsqcState st)
+    {
+        if (st.Sprite is not { } sprite || !GodotObject.IsInstanceValid(sprite))
+            return;
+        Godot.Vector3 colormod = st.ItemTintSpecValid && st.ItemTintSpecApplied.Kind == ItemTintKind.Colormod
+            ? st.ItemTintSpecApplied.Colormod : Godot.Vector3.One;
+        System.Numerics.Vector4 tint = SpriteBlendRules.EntityTint(new NVec3(colormod.X, colormod.Y, colormod.Z), e.Alpha);
+        sprite.ShowFrame(sprite.Data.PoseFor(e.Frame, Now()), (e.Effects & CsqcModelEffectFlags.EF_ADDITIVE) != 0,
+            new Color(tint.X, tint.Y, tint.Z, tint.W));
     }
 
     /// <summary>
@@ -2377,6 +2484,17 @@ public partial class ClientWorld : Node3D
     /// <summary>The desired item look, as one value: compare-for-equality is the whole change gate.</summary>
     private readonly record struct ItemTintSpec(ItemTintKind Kind, Godot.Vector3 Colormod, ItemPaint Paint)
     {
+        /// <summary>The shaders take the colour as their glowmod alone (see <see cref="ForRelic"/>).</summary>
+        public bool GlowOnly { get; init; }
+
+        /// <summary>Whether this look writes the colormod/glowmod/shirt/pants instance uniforms.</summary>
+        public bool PaintsUniforms => Kind != ItemTintKind.None;
+
+        /// <summary>A buff relic's colour. In QuakeC it is the relic's glowmod and not its colormod
+        /// (sv_buffs.qc), so it colours the glow of its shaders and does not multiply their picture
+        /// (<see cref="ItemTintRules.Uniforms"/>). A plain material has no glowmod and is tinted as a whole.</summary>
+        public static ItemTintSpec ForRelic(Godot.Vector3 c) => ForColormod(c) with { GlowOnly = true };
+
         public static readonly ItemTintSpec None = new(ItemTintKind.None, Godot.Vector3.One, default);
 
         /// <summary>QC/DP semantics: '0 0 0' means "leave the color unchanged", '1 1 1' is identity → None.</summary>
@@ -2394,16 +2512,17 @@ public partial class ClientWorld : Node3D
     /// gate (spec + mesh-list identity), so no caller can update one channel and forget the others (the
     /// stuck-tint bug class that fired three times while this machinery was split across two methods).
     ///
-    /// <para>Channel rules: a DARK colormod (max clamped channel ≤ <see cref="GhostDarkMax"/>, e.g. the shipped
-    /// <c>cl_ghost_items_color '-1 -1 -1'</c>) renders as DP does — a flat silhouette — via a PER-ENTITY
-    /// unshaded MaterialOverride (per-entity because CsqcModelEffects' render-flag setters mutate any
-    /// BaseMaterial3D MaterialOverride in place; properties re-asserted each push to heal that; and
-    /// MaterialOverride because it is the one channel that survives ModelAnimator's in-place surface rebuilds).
-    /// A BRIGHT colormod multiplies per-surface BaseMaterial3D variants (ShaderMaterial surfaces stay live —
-    /// flattening them would erase texture/animation). The duotone pushes the four instance uniforms (the
+    /// <para>Channel rules: a colormod goes to every surface on its own, as in DarkPlaces — the model shaders take it
+    /// as their <c>colormod</c>/<c>glowmod</c> uniforms, plain BaseMaterial3D surfaces get a multiplied variant.
+    /// Each shader then applies its blend function's own rule (<see cref="DpMaterialRules.AllowsColormod"/>):
+    /// the shipped ghost colour '-1 -1 -1' turns the body of a taken 25-health item into a black silhouette while
+    /// its red glass, a multiplying blend, stays red glass. Only a mesh with a shader that has no such uniform
+    /// falls back, for a DARK colormod (<see cref="ItemTintRules.IsSilhouette"/>), to a PER-ENTITY unshaded
+    /// MaterialOverride over the whole mesh (per-entity because CsqcModelEffects' render-flag setters mutate any
+    /// BaseMaterial3D MaterialOverride in place; properties re-asserted each push to heal that). The duotone pushes the four instance uniforms (the
     /// channel skin-shader weapon materials actually read) plus BaseMaterial3D duotone variants. Foreign
     /// MaterialOverrides (the placeholder box, MdlBuilder skins — meshes whose ONLY material lives there) are
-    /// never touched. Uniforms are reset to identity whenever the spec is not Duotone.</para>
+    /// never touched. Uniforms are reset to identity when a look that painted them ends.</para>
     /// </summary>
     private static void ApplyItemTint(EntityNode node, CsqcState st, in ItemTintSpec spec)
     {
@@ -2436,34 +2555,53 @@ public partial class ClientWorld : Node3D
             return;
         }
 
-        // Channel 1 — instance uniforms. ONLY touched when a Duotone is being painted or was the previously
-        // applied spec (the identity reset that un-paints it). Never write identity onto uniforms we never
+        // Channel 1 — instance uniforms. ONLY touched when the look paints them or the previously applied one did
+        // (the identity reset that un-paints it). Never write identity onto uniforms we never
         // painted: other systems own that channel on some item-classified entities — the CTF flag's per-frame
         // team ApplyColormap (step 1 of this same loop) would be overwritten to a gray banner on every frame
         // this gate re-opens (spawn, model stream-in).
-        bool prevWasDuotone = st.ItemTintSpecValid && st.ItemTintSpecApplied.Kind == ItemTintKind.Duotone;
+        bool prevPainted = st.ItemTintSpecValid && st.ItemTintSpecApplied.PaintsUniforms;
+        var tint = new System.Numerics.Vector3(spec.Colormod.X, spec.Colormod.Y, spec.Colormod.Z);
+        float cr = Mathf.Max(spec.Colormod.X, 0f), cg = Mathf.Max(spec.Colormod.Y, 0f), cb = Mathf.Max(spec.Colormod.Z, 0f);
         if (spec.Kind == ItemTintKind.Duotone)
             ModelTint.Apply(meshes, spec.Paint.Colormod, spec.Paint.Glowmod, spec.Paint.Shirt, spec.Paint.Pants);
-        else if (prevWasDuotone)
-            ModelTint.Apply(meshes, ModelTint.White, ModelTint.White, ModelTint.Black, ModelTint.Black);
-
-        // Channel 2 — the dark-flat whole-mesh override (DP black-silhouette ghosts).
-        float cr = Mathf.Max(spec.Colormod.X, 0f), cg = Mathf.Max(spec.Colormod.Y, 0f), cb = Mathf.Max(spec.Colormod.Z, 0f);
-        bool darkFlat = spec.Kind == ItemTintKind.Colormod && MathF.Max(cr, MathF.Max(cg, cb)) <= GhostDarkMax;
-        StandardMaterial3D? flat = null;
-        if (darkFlat)
+        else if (spec.PaintsUniforms)
         {
-            flat = st.ItemFlatMat ??= new StandardMaterial3D();
-            flat.ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded;
-            flat.BlendMode = BaseMaterial3D.BlendModeEnum.Mix;
-            flat.AlbedoColor = new Color(cr, cg, cb, 1f);
+            var (body, glow) = ItemTintRules.Uniforms(tint, spec.GlowOnly);
+            ModelTint.Apply(meshes, new Color(body.X, body.Y, body.Z), new Color(glow.X, glow.Y, glow.Z), ModelTint.Black, ModelTint.Black);
         }
+        else if (prevPainted)
+            ModelTint.Apply(meshes, ModelTint.White, ModelTint.White, ModelTint.Black, ModelTint.Black);
 
         for (int i = 0; i < meshes.Count; i++)
         {
             MeshInstance3D mi = meshes[i];
             if (mi.Mesh is not Mesh mesh)
                 continue;
+            int surfaces = mesh.GetSurfaceCount();
+
+            // Channel 2 — the whole-mesh fill, for a dark tint on a mesh with a surface that cannot be tinted.
+            bool darkFlat = false;
+            if (spec.Kind == ItemTintKind.Colormod)
+            {
+                bool all = true;
+                for (int s = 0; s < surfaces && all; s++)
+                    all = mesh.SurfaceGetMaterial(s) switch
+                    {
+                        BaseMaterial3D => true,
+                        ShaderMaterial { Shader: { } shader } => TakesColormod(shader),
+                        _ => false,
+                    };
+                darkFlat = ItemTintRules.ChannelFor(tint, all) == ItemTintChannel.Fill;
+            }
+            StandardMaterial3D? flat = null;
+            if (darkFlat)
+            {
+                flat = st.ItemFlatMat ??= new StandardMaterial3D();
+                flat.ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded;
+                flat.BlendMode = BaseMaterial3D.BlendModeEnum.Mix;
+                flat.AlbedoColor = new Color(cr, cg, cb, 1f);
+            }
             // Only touch MaterialOverride slots we own (null or our own flat) — some meshes carry their ONLY
             // material there (the unresolved-model placeholder box, MdlBuilder skins); replacing or nulling
             // those would strip them to Godot's default white. Such meshes keep their material (alpha still
@@ -2472,7 +2610,6 @@ public partial class ClientWorld : Node3D
                 mi.MaterialOverride = darkFlat ? flat : null;
 
             // Channel 3 — per-surface override variants.
-            int surfaces = mesh.GetSurfaceCount();
             for (int s = 0; s < surfaces; s++)
             {
                 Material? ov = spec.Kind switch
@@ -2480,7 +2617,7 @@ public partial class ClientWorld : Node3D
                     ItemTintKind.Duotone => DuotoneVariant(mesh.SurfaceGetMaterial(s),
                         spec.Paint.OverrideBase, spec.Paint.OverrideEmission),
                     ItemTintKind.Colormod when !darkFlat => TintVariant(mesh.SurfaceGetMaterial(s), spec.Colormod),
-                    _ => null, // None, or darkFlat (the flat MaterialOverride carries the look)
+                    _ => null, // None, or darkFlat (the fill carries the look)
                 };
                 mi.SetSurfaceOverrideMaterial(s, ov);
             }
@@ -2520,7 +2657,7 @@ public partial class ClientWorld : Node3D
                 var def = buffs[i];
                 if (!def.IsBuff || def.Skin != e.Skin)
                     continue;
-                ApplyItemTint(node, st, ItemTintSpec.ForColormod(new Godot.Vector3(def.Color.R, def.Color.G, def.Color.B)));
+                ApplyItemTint(node, st, ItemTintSpec.ForRelic(new Godot.Vector3(def.Color.R, def.Color.G, def.Color.B)));
                 return;
             }
         }
@@ -2708,9 +2845,16 @@ public partial class ClientWorld : Node3D
     /// (built inside the ClientWorld drive).</summary>
     private static readonly Dictionary<(Material, Godot.Vector3), Material?> _itemTintVariants = new();
 
-    /// <summary>Above this per-channel clamped-multiply value a colormod is NOT a dark ghost — a flat substitute
-    /// would erase the shader's texture detail (the stay-weapon '2 0.5 0.5' tint), so we leave the live shader.</summary>
-    private const float GhostDarkMax = 0.5f;
+    /// <summary>Whether a shader has the per-entity <c>colormod</c> uniform, answered once per shader. Main-thread
+    /// only, like <see cref="_itemTintVariants"/>, and emptied with it.</summary>
+    private static readonly Dictionary<Shader, bool> _shaderTakesColormod = new();
+
+    private static bool TakesColormod(Shader shader)
+    {
+        if (!_shaderTakesColormod.TryGetValue(shader, out bool takes))
+            _shaderTakesColormod[shader] = takes = shader.Code.Contains("instance uniform vec3 colormod", StringComparison.Ordinal);
+        return takes;
+    }
 
     /// <summary>
     /// Get (or build) the tinted duplicate of a shared item surface material. DP applies colormod as a straight
@@ -2722,13 +2866,9 @@ public partial class ClientWorld : Node3D
     {
         if (source is not BaseMaterial3D src)
         {
-            // [#54] ShaderMaterial (a compiled Q3/glow/skin shader — the POWERUP models are almost entirely
-            // these): an arbitrary shader's output can't be colormod-multiplied from here. A DARK tint is now
-            // handled BEFORE this by ApplyItemTint's whole-mesh MaterialOverride flat (the DP black-silhouette
-            // path), so this only sees BRIGHT tints (the g_weapon_stay 'cl_weapon_stay_color 2 0.5 0.5'
-            // still-pickable weapon) — flattening those would erase the model's texture/animation, so leave the
-            // live shader (return null = shared material stays live, alpha-only), the least-wrong option for a
-            // positive multiply.
+            // [#54] A ShaderMaterial stays live: ApplyItemTint gives it the colour as an instance uniform. One without
+            // that uniform keeps its own look under a bright tint (a fill would erase its picture), and is
+            // covered by the whole-mesh fill under a dark one.
             return null;
         }
         var key = (source!, colormod);
@@ -2743,6 +2883,9 @@ public partial class ClientWorld : Node3D
             Color em = src.Emission;
             variant.Emission = new Color(em.R * mr, em.G * mg, em.B * mb, em.A);
         }
+        // A silhouette has no sheen: a lit black material would still show its highlights.
+        if (ItemTintRules.IsSilhouette(new System.Numerics.Vector3(colormod.X, colormod.Y, colormod.Z)))
+            variant.SpecularMode = BaseMaterial3D.SpecularModeEnum.Disabled;
         _itemTintVariants[key] = variant;
         return variant;
     }
@@ -2961,7 +3104,14 @@ public partial class ClientWorld : Node3D
         _reforce.Add(e);
     }
 
-    private static float Now() => Api.Services?.Clock?.Time ?? 0f;
+    private float Now()
+    {
+        if (ServerTimeProvider is not null)
+            return ServerTimeProvider();
+        if (ClientRenderTime.Clock > 0f)
+            return ClientRenderTime.Clock;
+        return Api.Services?.Clock?.Time ?? 0f;
+    }
 
     /// <summary>Icy-blue colormod for the frozen overlay (QC ENT_CLIENT_STATUSEFFECTS frozen tint): tilts the whole
     /// model toward cold blue (blue &gt; 1 so it reads bright/frosted, red+green pulled down).</summary>
@@ -3162,6 +3312,34 @@ public partial class ClientWorld : Node3D
         ModelTint.ApplyAppearance(node, ResolveForcedColormap(entity), isDead: false, deathTime: 0f, isRespawnGhost: false);
     }
 
+    /// <summary>Whose body came apart at this place. The gib event carries a place and no name, as in Xonotic,
+    /// but the body stays registered, in its last pose, until its owner spawns again.</summary>
+    private ModelGibs.Victim? FindGibVictim(NVec3 origin)
+    {
+        const float Reach = 96f, Alive = 48f;
+        ulong now = Time.GetTicksMsec();
+        PlayerModel? best = null;
+        float nearest = Reach + Alive;
+        foreach (PlayerModel model in _playerModels.Values)
+        {
+            if (!GodotObject.IsInstanceValid(model) || model.Bound is not { IsFreed: false } player
+                || (model.BurstAt != 0 && now - model.BurstAt < 1000))
+                continue;
+            float distance = NVec3.Distance(player.Origin, origin);
+            if (distance > Reach)
+                continue;
+            // The event can come before the news of the death, so the living count, but behind the dead.
+            if (player.Alpha >= 0f && !IsDeadModel(player))
+                distance += Alive;
+            if (distance < nearest)
+                (best, nearest) = (model, distance);
+        }
+        if (best?.Severed() is not { } pieces)
+            return null;
+        best.BurstAt = Math.Max(now, 1);
+        return new ModelGibs.Victim(best, pieces, _csqc.TryGetValue(best.Bound!.Index, out CsqcState? st) ? st.Effects.Tint : default);
+    }
+
     private void OnFootfall(PlayerModel model, VortexArena.Engine.Simulation.Footfall step)
     {
         if (model.Bound is { IsFreed: false } player)
@@ -3172,6 +3350,8 @@ public partial class ClientWorld : Node3D
     {
         node.BuiltModel = entity.Model ?? "";
         node.BuiltSkin = (int)entity.Skin;
+        if (_csqc.TryGetValue(entity.Index, out CsqcState? before))
+            before.Sprite = null;
         TryAttachModelCore(entity, node);
         node.BumpModelGeneration();
         // F1-B: every model this port draws is lit from the map's baked light grid, the way DarkPlaces lights
@@ -3225,6 +3405,12 @@ public partial class ClientWorld : Node3D
             if (EntityModelFactory?.Invoke(entity) is { } built)
             {
                 node.AddChild(built);
+                if (built is SpriteModel sprite)
+                {
+                    CsqcState state = CsqcStateFor(entity);
+                    state.Sprite = sprite;
+                    DriveSprite(entity, state);
+                }
                 // CSQCMODEL_AUTOUPDATE for skeletal DPM monsters (golem/spider/mage/zombie/wyvern): a networked
                 // frame-driven entity plays the frame GROUP its server brain stamped onto Entity.Frame (QC mr_anim
                 // → MonsterAI.DriveAnimFrame). DpmBuilder bakes the .framegroups ranges into AnimationPlayer clips
@@ -3479,7 +3665,7 @@ public partial class ClientWorld : Node3D
     /// in via <see cref="OnEffect(in EffectRequest)"/> instead.
     /// </summary>
     private readonly record struct DeferredEffect(
-        string Name, NVec3 Origin, NVec3 Velocity, int Count, Color? Tint, ArcPath? Path);
+        string Name, NVec3 Origin, NVec3 Velocity, int Count, Color? Tint, ArcPath? Path, bool OwnShot);
 
     private readonly System.Collections.Concurrent.ConcurrentQueue<DeferredEffect> _deferredEffects = new();
 
@@ -3501,10 +3687,20 @@ public partial class ClientWorld : Node3D
         st.HasFlagTrailPos = true;
     }
 
+    internal delegate void ShotStart(ref NVec3 origin, NVec3 end, ref ArcPath? path);
+
+    /// <summary>Moves the start of the local player's beam to the gun they are seen holding (third person).</summary>
+    internal ShotStart? OwnShotStart { get; set; }
+
     private void DrainDeferredEffects()
     {
         while (_deferredEffects.TryDequeue(out DeferredEffect ef))
-            Effects.Spawn(ef.Name, ef.Origin, ef.Velocity, ef.Count, ef.Tint, ef.Path);
+        {
+            NVec3 origin = ef.Origin;
+            ArcPath? path = ef.Path;
+            if (ef.OwnShot) OwnShotStart?.Invoke(ref origin, ef.Velocity, ref path);
+            Effects.Spawn(ef.Name, origin, ef.Velocity, ef.Count, ef.Tint, path);
+        }
     }
 
     private sealed class RenderSink : IEffectSink
@@ -3556,7 +3752,8 @@ public partial class ClientWorld : Node3D
             }
 
             // Enqueue onto lock-free struct queue drained on the main thread each frame (0 closure/Callable allocs).
-            _world._deferredEffects.Enqueue(new DeferredEffect(name, origin, velocity, count, tint, path));
+            _world._deferredEffects.Enqueue(new DeferredEffect(name, origin, velocity, count, tint, path,
+                request.ShotOwner is not null && ReferenceEquals(request.ShotOwner, _world.LocalHostPlayer)));
         }
     }
 }

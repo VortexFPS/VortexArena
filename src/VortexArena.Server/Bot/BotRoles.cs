@@ -600,8 +600,8 @@ public static class BotRoles
                 return wpn.BotPickupBaseValue * c;
             }
             // Owned (QC ammo_pickupevalfunc, weapon-pickup branch): the weapon's ammo value scaled by need,
-            // plus 10% of the weapon's own base. An ammoless weapon (RES_NONE → no ammo item) rates 0.
-            if (wpn.AmmoType == ResourceType.None)
+            // plus 10% of the weapon's own base. An ammoless weapon (RES_NONE → no ammo item) or unlimited ammo rates 0.
+            if (wpn.AmmoType == ResourceType.None || bot.UnlimitedAmmo)
                 return 0f;
             float ammoCap = Resources.GetResourceLimit(bot, wpn.AmmoType);
             float botAmmo = bot.GetResource(wpn.AmmoType);
@@ -613,13 +613,15 @@ public static class BotRoles
         }
 
         // Ammo box (QC ammo_pickupevalfunc, plain-ammo branch): rated only when the bot OWNS a weapon that
-        // feeds on this resource (QC: item_resource stays NULL otherwise → rating 0), then the ammo def's
-        // m_botvalue × a 0..2 need factor.
+        // feeds on this resource and does not have IT_UNLIMITED_AMMO (QC: item_resource stays NULL otherwise
+        // → rating 0), then the ammo def's m_botvalue × a 0..2 need factor.
         for (int i = 0; i < AmmoResources.Length; i++)
         {
             ResourceType ammo = AmmoResources[i];
             float amt = item.GetResource(ammo);
             if (amt <= 0f) continue;
+            if (bot.UnlimitedAmmo)
+                return 0f;
             EnsureArsenal(bot, ref arsenal);
             if ((arsenal.OwnedAmmoMask & (1 << i)) == 0)
                 return 0f;

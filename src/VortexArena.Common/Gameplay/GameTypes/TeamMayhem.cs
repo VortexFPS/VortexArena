@@ -81,6 +81,8 @@ public sealed class TeamMayhem : GameType
         TeamGame = true;
     }
 
+    public override bool IsHiddenInMenu => true;
+
     public override void OnInit()
     {
         if (UseMatchLimits)

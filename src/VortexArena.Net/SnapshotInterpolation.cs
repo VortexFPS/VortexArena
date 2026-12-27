@@ -64,19 +64,26 @@ public sealed class InterpolationBuffer
     /// <summary>Gap (seconds) between updates beyond which we stop lerping. QC: <c>dt &gt;= 0.2</c>.</summary>
     public const float MaxInterval = 0.2f;
 
-    private WarpzoneTransform _crossing;
-    private Snapshot _prev;   // iorigin1 / itime1
-    private Snapshot _cur;    // iorigin2 / itime2
-    private bool _havePrev;
-    private bool _haveCur;
+    /// <summary>Number of recent interpolation segments retained so minor arrival jitter or cushioned slowmo
+    /// render clocks stay inside a valid bracketing interval instead of freezing at f=0 on early snapshots.</summary>
+    private const int SegmentHistoryCapacity = 8;
 
-    // Collapsed-interval bounds (the QC itime1/itime2 after the don't-lerp logic).
-    private float _lerpStart; // itime1
-    private float _lerpEnd;   // itime2
-    // Whether the current interval is lerp-able (false ⇒ snap to current). Explicit flag rather than the
-    // QC's "itime1 && itime2 && itime1 != itime2" sentinel, so a legitimate serverPrevTime of 0 (match
-    // start) is not mistaken for "no interval".
-    private bool _canLerp;
+    private struct Segment
+    {
+        public Snapshot Prev;
+        public Snapshot Cur;
+        public float LerpStart;
+        public float LerpEnd;
+        public bool CanLerp;
+        public WarpzoneTransform Crossing;
+    }
+
+    private readonly Segment[] _segments = new Segment[SegmentHistoryCapacity];
+    private int _segHead;  // index of the newest segment
+    private int _segCount; // 0..SegmentHistoryCapacity
+
+    private Snapshot _cur;    // iorigin2 / itime2
+    private bool _haveCur;
 
     /// <summary>Derive velocity from the origin delta instead of trusting a sent value
     /// (<c>IFLAG_AUTOVELOCITY</c>). Default on — remote velocity is usually not networked
@@ -93,10 +100,9 @@ public sealed class InterpolationBuffer
     /// (re)spawn so the first update doesn't lerp from stale data.</summary>
     public void Reset()
     {
-        _havePrev = _haveCur = false;
-        _lerpStart = _lerpEnd = 0f;
-        _canLerp = false;
-        _prev = default;
+        _haveCur = false;
+        _segHead = 0;
+        _segCount = 0;
         _cur = default;
     }
 
@@ -109,93 +115,134 @@ public sealed class InterpolationBuffer
     /// </summary>
     public void Note(in Snapshot snap, bool teleported, float serverPrevTime, WarpzoneManager? zones = null)
     {
-        _crossing = default;
+        WarpzoneTransform crossing = default;
         float dt = _haveCur ? snap.Time - _cur.Time : 0f;
 
-        // shift current → previous
-        if (_haveCur)
-        {
-            _prev = _cur;
-            _havePrev = true;
-        }
+        bool havePrev = _haveCur;
+        Snapshot prev = _cur;
         _cur = snap;
         _haveCur = true;
 
         // Interpolate in exit coordinates, returning the entry-side pose until the
         // interpolated center actually reaches the plane. Never lerp across the map.
-        if (_havePrev && dt > 0f && dt < MaxInterval
-            && WarpzoneView.TryUnfold(zones, _prev.Origin, _cur.Origin, out _crossing))
+        if (havePrev && dt > 0f && dt < MaxInterval
+            && WarpzoneView.TryUnfold(zones, prev.Origin, _cur.Origin, out crossing))
         {
-            _prev.Origin = _crossing.TransformOrigin(_prev.Origin);
-            _prev.Angles = _crossing.TransformAngles(_prev.Angles);
-            _prev.Velocity = _crossing.Rotate(_prev.Velocity);
+            prev.Origin = crossing.TransformOrigin(prev.Origin);
+            prev.Angles = crossing.TransformAngles(prev.Angles);
+            prev.Velocity = crossing.Rotate(prev.Velocity);
             teleported = false;
         }
 
         // derive velocity from origin delta when not trusting a sent value
-        if (AutoVelocity && _havePrev && _cur.Time != _prev.Time)
-            _cur.Velocity = (_cur.Origin - _prev.Origin) * (1f / (_cur.Time - _prev.Time));
+        if (AutoVelocity && havePrev && _cur.Time != prev.Time)
+            _cur.Velocity = (_cur.Origin - prev.Origin) * (1f / (_cur.Time - prev.Time));
 
         // --- decide whether to interpolate or snap (cl interpolate.qc tail) ---
-        if (!_havePrev)
+        if (!havePrev)
         {
             // first sample: nothing to lerp from
-            _lerpStart = _lerpEnd = snap.Time;
-            _canLerp = false;
+            _segCount = 0;
+            PushSegment(new Segment
+            {
+                Prev = _cur, Cur = _cur,
+                LerpStart = snap.Time, LerpEnd = snap.Time,
+                CanLerp = false, Crossing = default,
+            });
             return;
         }
 
-        float originJump = (_cur.Origin - _prev.Origin).Length();
-        float velocityJump = (_cur.Velocity - _prev.Velocity).Length();
+        float originJump = (_cur.Origin - prev.Origin).Length();
+        float velocityJump = (_cur.Velocity - prev.Velocity).Length();
 
         if (teleported || originJump > TeleportDistance
-            || (!_crossing.Valid && AutoVelocity && velocityJump > TeleportDistance) || dt >= MaxInterval)
+            || (!crossing.Valid && AutoVelocity && velocityJump > TeleportDistance) || dt >= MaxInterval)
         {
-            // IFLAG_TELEPORTED, a big origin/velocity jump, or a long stall: collapse the interval (snap).
-            _lerpStart = _lerpEnd = snap.Time;
-            _canLerp = false;
+            // IFLAG_TELEPORTED, a big origin/velocity jump, or a long stall: clear prior history so we snap cleanly.
+            _segCount = 0;
+            PushSegment(new Segment
+            {
+                Prev = _cur, Cur = _cur,
+                LerpStart = snap.Time, LerpEnd = snap.Time,
+                CanLerp = false, Crossing = default,
+            });
         }
         else
         {
             // normal case: lerp prev→cur over [serverPrevTime, snap.Time].
-            _lerpStart = serverPrevTime;
-            _lerpEnd = snap.Time;
-            _canLerp = _lerpEnd > _lerpStart;
+            float lerpStart = serverPrevTime;
+            float lerpEnd = snap.Time;
+            PushSegment(new Segment
+            {
+                Prev = prev, Cur = _cur,
+                LerpStart = lerpStart, LerpEnd = lerpEnd,
+                CanLerp = lerpEnd > lerpStart, Crossing = crossing,
+            });
         }
+    }
+
+    private void PushSegment(in Segment seg)
+    {
+        if (_segCount == 0)
+        {
+            _segHead = 0;
+            _segCount = 1;
+        }
+        else
+        {
+            _segHead = (_segHead + 1) % SegmentHistoryCapacity;
+            if (_segCount < SegmentHistoryCapacity)
+                _segCount++;
+        }
+        _segments[_segHead] = seg;
     }
 
     /// <summary>
     /// Produce the interpolated render pose at client time <paramref name="now"/>. Port of
-    /// <c>InterpolateOrigin_Do</c>: clamps the lerp fraction to [0, 1 + <paramref name="lerpExcess"/>]
-    /// (a small overshoot is allowed, matching <c>autocvar_cl_lerpexcess</c>), then blends origin/velocity
-    /// linearly and angles via the seam-safe basis-vector blend (<c>BlendAngles</c>) between the previous and
-    /// current snapshot. When the interval is collapsed (teleport/stall) it returns the current snapshot
-    /// unblended (a hard snap).
+    /// <c>InterpolateOrigin_Do</c>: selects the bracketing segment from the short snapshot ring so slight early
+    /// snapshot arrival never clamps at <c>f = 0</c>, clamps the lerp fraction to [0, 1 + <paramref name="lerpExcess"/>]
+    /// (matching <c>autocvar_cl_lerpexcess</c>), then blends origin/velocity linearly and angles via the seam-safe
+    /// basis-vector blend (<c>BlendAngles</c>). When the interval is collapsed (teleport/stall) it returns the
+    /// current snapshot unblended (a hard snap).
     /// </summary>
     public Snapshot Sample(float now, float lerpExcess = 0f)
     {
-        if (!_haveCur) return default;
+        if (!_haveCur || _segCount == 0) return default;
+
+        // Pick the newest segment whose interval starts at or before `now` (O(1) on the steady-state newest slot;
+        // falls back into recent history when `now` sits one tick behind the newest arrival).
+        int idx = _segHead;
+        for (int age = 0; age < _segCount; age++)
+        {
+            int candidate = (_segHead - age + SegmentHistoryCapacity) % SegmentHistoryCapacity;
+            idx = candidate;
+            if (!_segments[candidate].CanLerp || now >= _segments[candidate].LerpStart)
+                break;
+        }
+
+        ref readonly Segment seg = ref _segments[idx];
 
         // collapsed interval (snap) or not enough data: return current pose as-is
-        if (!_canLerp)
-            return _cur;
+        if (!seg.CanLerp)
+            return seg.Cur;
 
-        float span = _lerpEnd - _lerpStart;
-        float f = (now - _lerpStart) / span;
-        float hi = 1f + lerpExcess;
+        float span = seg.LerpEnd - seg.LerpStart;
+        float f = (now - seg.LerpStart) / span;
+        // Only allow overshoot extrapolation on the newest segment.
+        float hi = idx == _segHead ? 1f + lerpExcess : 1f;
         if (f < 0f) f = 0f; else if (f > hi) f = hi;
         float f1 = 1f - f;
 
         Snapshot result;
         result.Time = now;
-        result.Origin = f1 * _prev.Origin + f * _cur.Origin;
-        result.Velocity = f1 * _prev.Velocity + f * _cur.Velocity;
+        result.Origin = f1 * seg.Prev.Origin + f * seg.Cur.Origin;
+        result.Velocity = f1 * seg.Prev.Velocity + f * seg.Cur.Velocity;
         // Body-local lean stays in the same frame through a warp.
-        result.Lean = BlendAngles(_prev.Lean, _cur.Lean, f);
-        result.Angles = BlendAngles(_prev.Angles, _cur.Angles, f);
-        if (_crossing.Valid && Vector3.Dot(result.Origin - _crossing.OutOrigin, _crossing.OutForward) < 0f)
+        result.Lean = BlendAngles(seg.Prev.Lean, seg.Cur.Lean, f);
+        result.Angles = BlendAngles(seg.Prev.Angles, seg.Cur.Angles, f);
+        if (seg.Crossing.Valid && Vector3.Dot(result.Origin - seg.Crossing.OutOrigin, seg.Crossing.OutForward) < 0f)
         {
-            var back = _crossing.Inverse();
+            var back = seg.Crossing.Inverse();
             result.Origin = back.TransformOrigin(result.Origin);
             result.Velocity = back.Rotate(result.Velocity);
             result.Angles = back.TransformAngles(result.Angles);

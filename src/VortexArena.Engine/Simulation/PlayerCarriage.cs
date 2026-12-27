@@ -16,12 +16,12 @@ internal sealed class PlayerCarriage
 {
     private const float Deg = MathF.PI / 180f;
 
-    private Swing _nod, _back, _aside, _trail;
-    private Spring _lookX, _lookY, _strideX, _strideY, _carry;
+    private Swing _nod, _back, _aside, _trail, _lift;
+    private Spring _lookX, _lookY, _strideX, _strideY, _carry, _float;
     private float _height, _calm, _wait, _sinceShot;
     private Vector2 _glance;
     private uint _dice = 1;
-    private bool _started;
+    private bool _started, _wasAir;
 
     /// <summary>Turn of the head away from where the player aims.</summary>
     public Vector3 Head { get; private set; }
@@ -44,8 +44,9 @@ internal sealed class PlayerCarriage
         if (!_started)
         {
             _started = true;
-            _nod = _back = _aside = _trail = default;
-            _lookX = _lookY = _strideX = _strideY = _carry = default;
+            _nod = _back = _aside = _trail = _lift = default;
+            _wasAir = d.Air;
+            _lookX = _lookY = _strideX = _strideY = _carry = _float = default;
             _height = d.Height;
             _calm = _wait = 0f;
             _sinceShot = 10f;
@@ -83,6 +84,11 @@ internal sealed class PlayerCarriage
         _back.Step(-1.5f * MathF.Tanh(push.X), 13f, 0.45f, dt);
         _aside.Step(-1.5f * MathF.Tanh(push.Y), 13f, 0.45f, dt);
         _trail.Step(-7f * MathF.Tanh(d.YawRate * 0.22f), 13f, 0.5f, dt);
+        // The arms are thrown up to help a jump, and float beside the body around its top.
+        if (d.Air && !_wasAir && d.Rise > 100f) _lift.Speed += 95f * MathF.Min(d.Rise / 260f, 1.4f);
+        _wasAir = d.Air;
+        _lift.Step(0f, 11f, 0.6f, dt);
+        _float.Step(d.Air ? 1f - MathF.Min(1f, MathF.Abs(d.Rise) / 260f) : 0f, 12f, dt);
         // The arms swing a little after the shoulders do.
         _strideX.Step(d.Beat.X, 17f, dt);
         _strideY.Step(d.Beat.Y, 17f, dt);
@@ -92,12 +98,12 @@ internal sealed class PlayerCarriage
         float carry = _carry.Value * (1f - 0.5f * d.Duck), steady = ready ? 0.5f : 1f;
         GunShift = new Vector3(_back.Value + 0.5f * d.Beat.Z * steady - 0.5f * carry,
             _aside.Value + 0.8f * side * steady + 0.6f * carry,
-            0.45f * d.Beat.Z * steady - 1.4f * carry);
+            0.45f * d.Beat.Z * steady - 1.4f * carry + steady * _lift.Value);
         GunTurn = new Vector3(-2.2f * side * steady - 4f * MathF.Tanh(go.Y),
-            8f * carry - 1.1f * armLag + 0.9f * d.Beat.Z * steady,
+            8f * carry - 1.1f * armLag - 1.2f * steady * _lift.Value + 0.9f * d.Beat.Z * steady,
             _trail.Value + 2f * swing * steady + (4f + 5f * d.Move) * carry) * Deg;
-        GunElbow = (5f * swing + 5f * _aside.Value) * Deg;
-        SupportElbow = (5f * swing + 5f * _aside.Value) * Deg;
+        GunElbow = (5f * swing + 5f * _aside.Value + 9f * _float.Value) * Deg;
+        SupportElbow = (5f * swing + 5f * _aside.Value - 9f * _float.Value) * Deg;
         FreeSwing = Math.Clamp(swing, -1f, 1f);
     }
 

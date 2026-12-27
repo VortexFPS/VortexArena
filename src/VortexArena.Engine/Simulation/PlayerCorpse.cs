@@ -174,7 +174,14 @@ public sealed class PlayerCorpse
             if (_fall.Led) _fall.Body.Follow(_track, stage.ServerTime, dt);
             else
             {
-                if (led && !_fall.Body.Asleep)
+                if (ghost && !_fall.Body.Asleep)
+                {
+                    // A respawn ghost always carries the body smoothly as it lay without fighting gravity.
+                    if (led)
+                        _fall.Body.Follow(_track, float.PositiveInfinity, 0f);
+                    _fall.Body.Rest(Of(e));
+                }
+                else if (led && !_fall.Body.Asleep)
                 {
                     // A ghost takes the body along as it lay, wherever its own flight has got to.
                     _fall.Body.Follow(_track, float.PositiveInfinity, 0f);

@@ -139,21 +139,47 @@ internal sealed partial class MapBrushModels : Node3D
 
         if (!instance.WorldAabbValid || instance.Origin != state.Origin || instance.Angles != state.Angles || instance.Scale != state.Scale)
         {
-            instance.Origin = state.Origin;
-            instance.Angles = state.Angles;
-            instance.Scale = state.Scale;
-            Basis basis = Coords.EntityBasis(state.Angles, state.Model);
-            if (state.Scale != 0)
-                basis = basis.Scaled(Vector3.One * NetEntityState.DecodeScale(state.Scale));
-            Transform3D xform = new(basis, Coords.ToGodot(state.Origin));
-            instance.Node.Transform = xform;
-            instance.WorldAabb = TransformAabb(in xform, in instance.LocalAabb);
-            instance.WorldAabbValid = true;
-            _transformGen++;
+            ApplyTransform(instance, state.Origin, state.Angles, state.Scale, state.Model);
         }
 
         instance.SnapshotAlpha = state.Alpha == 0 ? 1f : state.Alpha / 255f;
         ApplyEffectiveAlpha(instance);
+    }
+
+    /// <summary>
+    /// Advance moving inline brush visuals smoothly at display framerate (called once per render frame in
+    /// <c>NetGame.PumpManagedChildren</c> before <see cref="CullFrame"/>). Static brushes are unchanged so
+    /// their transform/AABB stay untouched and <c>_transformGen</c> does not bump.
+    /// </summary>
+    internal void UpdateAnimatedPoses(VortexArena.Game.Net.ClientNet? client, float subticLead)
+    {
+        if (client is null || _instances.Count == 0)
+            return;
+        using var scope = FrameProfiler.Scope("map.brush-sync");
+        foreach (var (id, instance) in _instances)
+        {
+            if (!client.TrySampleBrushPose(id, subticLead, out NVec3 origin, out NVec3 angles))
+                continue;
+            if (!float.IsFinite(origin.LengthSquared()) || !float.IsFinite(angles.LengthSquared()))
+                continue;
+            if (!instance.WorldAabbValid || instance.Origin != origin || instance.Angles != angles)
+                ApplyTransform(instance, origin, angles, instance.Scale, instance.Model);
+        }
+    }
+
+    private void ApplyTransform(Instance instance, NVec3 origin, NVec3 angles, byte scale, string model)
+    {
+        instance.Origin = origin;
+        instance.Angles = angles;
+        instance.Scale = scale;
+        Basis basis = Coords.EntityBasis(angles, model);
+        if (scale != 0)
+            basis = basis.Scaled(Vector3.One * NetEntityState.DecodeScale(scale));
+        Transform3D xform = new(basis, Coords.ToGodot(origin));
+        instance.Node.Transform = xform;
+        instance.WorldAabb = TransformAabb(in xform, in instance.LocalAabb);
+        instance.WorldAabbValid = true;
+        _transformGen++;
     }
 
     private void ApplyEffectiveAlpha(Instance instance)

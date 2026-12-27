@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using System.Numerics;
 using VortexArena.Common.Framework;
 using VortexArena.Common.Gameplay;
 using VortexArena.Common.Services;
@@ -334,5 +335,43 @@ public class ClientCommandSecurityTests
         // commands.cfg:155-156 — time 1, count 8. Registration is idempotent, so a fresh boot has the defaults.
         Assert.Equal(1f, Cvars.FloatOr("sv_clientcommand_antispam_time", -999f));
         Assert.Equal(8f, Cvars.FloatOr("sv_clientcommand_antispam_count", -999f));
+    }
+
+    /// <summary>
+    /// <c>flyto</c> brings a free-flying observer to one of the map's lobby cameras. It must be of no use to anybody
+    /// else, and must not put the observer inside a wall.
+    /// </summary>
+    [Fact]
+    public void FlyTo_OnlyMovesAFreeFlyingObserverIntoOpenSpace()
+    {
+        var collision = new CollisionWorld();
+        collision.AddBrush(Brush.FromBox(new Vector3(900f, -100f, -100f), new Vector3(1100f, 100f, 100f), SuperContents.Solid));
+        var world = new GameWorld(collision) { MapName = "boil" };
+        world.Boot("dm");
+        Player p = NewCaller();
+        Api.Entities.SetOrigin(p, Vector3.Zero);
+        void Run(string line) => world.Commands.Execute(line, isServerConsole: false, caller: p);
+
+        p.IsObserver = false;
+        p.MoveType = MoveType.Walk;
+        Run("flyto 10 20 30");
+        Assert.Equal(Vector3.Zero, p.Origin);
+
+        p.IsObserver = true;
+        p.MoveType = MoveType.Noclip;
+        p.Velocity = new Vector3(100f, 0f, 0f);
+        Run("flyto 10 20 30");
+        Assert.Equal(new Vector3(10f, 20f, 30f), p.Origin);
+        Assert.Equal(Vector3.Zero, p.Velocity);
+
+        foreach (string bad in new[] { "flyto 1000 0 0", "flyto nan 0 0", "flyto 1e9 0 0", "flyto 1 2" })
+        {
+            Run(bad);
+            Assert.Equal(new Vector3(10f, 20f, 30f), p.Origin);
+        }
+
+        p.Spectatee = NewCaller("other");
+        Run("flyto 0 0 0");
+        Assert.Equal(new Vector3(10f, 20f, 30f), p.Origin);
     }
 }

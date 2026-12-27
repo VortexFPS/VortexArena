@@ -95,9 +95,10 @@ public partial class LaserRenderer : Node3D
             _rescanIn = RescanInterval;
         }
 
-        float now = Api.Clock.Time;
+        float dtAnim = ClientRenderTime.ScaleDelta((float)delta);
+        float now = ClientRenderTime.Clock > 0f ? ClientRenderTime.Clock : Api.Clock.Time;
         foreach (BeamNode b in _beams.Values)
-            UpdateBeam(b, now);
+            UpdateBeam(b, now, dtAnim);
     }
 
     // =================================================================================================
@@ -179,7 +180,7 @@ public partial class LaserRenderer : Node3D
     //  Per-frame beam update (Draw_Laser)
     // =================================================================================================
 
-    private void UpdateBeam(BeamNode b, float now)
+    private void UpdateBeam(BeamNode b, float now, float dtAnim)
     {
         Entity e = b.Entity;
         if (e.IsFreed || !GodotObject.IsInstanceValid(b.Root))
@@ -362,9 +363,9 @@ public partial class LaserRenderer : Node3D
             // (laser.qc:336), so the per-second emission rate is frame-independent. Emit per-frame here too,
             // scaling the count by the real frame delta (drawframetime) exactly as DP does; the int floor of
             // small per-frame counts is fine (EffectSystem sums them across frames, matching DP's accumulation).
-            if (!string.IsNullOrEmpty(e.LaserEndEffect) && Effects is not null)
+            if (!string.IsNullOrEmpty(e.LaserEndEffect) && Effects is not null && dtAnim > 0f)
             {
-                int count = (int)(Api.Clock.FrameTime * 1000f);
+                int count = (int)(dtAnim * 1000f);
                 if (count > 0)
                     Effects.Spawn(e.LaserEndEffect, end, hitNormal, count);
             }

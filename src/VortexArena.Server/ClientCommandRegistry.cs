@@ -58,6 +58,7 @@ public static class ClientCommandRegistry
         "playermodel",  // engine `playermodel` command — validated against installed models
         "playerskin",   // engine `playerskin` command — select player skin index
         "forge_model",  // installed player packs only, validated in CmdForgeModel
+        VortexArena.Common.Gameplay.PlayerCosmetics.Command, // a hat and a cape by name, validated in CmdPlayerCosmetics
         "color",        // engine `color` command (host_cmd.c) → SV_ChangeTeam; FFA-only recolor (teamplay.qc:1340)
         "sentcvar",     // CLIENT_COMMAND(sentcvar) — internal, a client pushing a replicated cl_* cvar
         "spectate",     // CLIENT_COMMAND(spectate)
@@ -112,6 +113,9 @@ public static class ClientCommandRegistry
         //      pick `cmd ons_spawn [x y z]` is a client command (a player drives it from the radar HUD), gated
         //      server-side to the active Onslaught gametype + IS_PLAYER inside the handler. ----
         "ons_spawn",
+
+        // ---- An observer who leaves a fixed camera flies on from where it stood. Observers only, inside the handler. ----
+        "flyto",
 
         // ---- sandbox (QC the SV_ParseClientCommand mutator hook in sandbox/sv_sandbox.qc). The client `sandbox`
         //      alias (commands.cfg:193) emits `cmd g_sandbox <sub> …`, so the wire verb is `g_sandbox`. It is a

@@ -766,6 +766,42 @@ public class LegacyDownloadTests
     }
 
     [Fact]
+    public void Packages_Are_Counted_While_They_Come_In()
+    {
+        byte[] map = Zip(("maps/count.bsp", Q1BspFixture.Build(VortexArena.Formats.Bsp.Q1BspFormat.Bsp29)));
+        byte[] sounds = Zip(("sound/count/a.wav", new byte[32]));
+        using ManualResetEventSlim release = new(false);
+        // The second package is held back until the first has arrived and been looked at.
+        using MiniHttp http = new(path =>
+        {
+            if (path == "/second.pk3") release.Wait(TimeSpan.FromSeconds(20));
+            return new Reply { Body = path == "/second.pk3" ? sounds : map };
+        });
+        using Rig rig = new(limits: l => { l.MaxConcurrent = 1; l.StallTimeoutSeconds = 30; });
+        rig.Session.Connect(0);
+        rig.Settle();
+        rig.SendServerInfo("maps/count.bsp", "curl --clear_autodownload\n" +
+            $"curl --pak --forthismap --as count.pk3 --for maps/count.bsp {http.Base}count.pk3\n" +
+            $"curl --pak --forthismap --as second.pk3 --for sound/count/a.wav {http.Base}second.pk3\n" +
+            "curl --finish_autodownload\n");
+        try
+        {
+            IReadOnlyList<LegacyDownloadInfo> both = rig.Packages.Snapshot();
+            Assert.Equal(new[] { (1, 2), (2, 2) }, both.Select(i => (i.Number, i.Count)));
+            Assert.All(both, i => Assert.Equal("127.0.0.1", i.Host));   // no port, path or anything else of the address
+            Assert.Equal(new[] { "maps/count.bsp" }, both[0].For);
+            Assert.Equal(new[] { "sound/count/a.wav" }, both[1].For);
+
+            Assert.True(rig.Until(() => rig.Packages.Snapshot().Count == 1), string.Join(" | ", rig.Printed));
+            LegacyDownloadInfo last = rig.Packages.Snapshot()[0];
+            Assert.Equal(("dlcache/second.pk3", 2, 2), (last.FileName, last.Number, last.Count));
+        }
+        finally { release.Set(); }
+        Assert.True(rig.Until(() => rig.Commands.Contains("prespawn")), string.Join(" | ", rig.Printed));
+        Assert.Empty(rig.Packages.Snapshot());
+    }
+
+    [Fact]
     public void Download_Lines_Read_As_DarkPlaces_Draws_Them()
     {
         Assert.Equal("Still in queue: dlcache/a.pk3", new LegacyDownloadInfo("dlcache/a.pk3", true, -1, 0, -1, 0, true).Text);

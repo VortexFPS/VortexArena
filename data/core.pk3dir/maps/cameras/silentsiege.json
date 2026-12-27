@@ -1,0 +1,61 @@
+{
+  "version": 1,
+  "map": "silentsiege",
+  "generated": true,
+  "cameras": [
+    {
+      "id": "powerup",
+      "label": "Powerup",
+      "origin": [-824, -378, 734],
+      "angles": [46, -74, 0],
+      "action_weight": 1.94,
+      "hero_preview": true,
+      "tags": ["powerup", "control-point", "item"]
+    },
+    {
+      "id": "control-point",
+      "label": "Control point",
+      "origin": [-41, 522, 683],
+      "angles": [40, -118, 0],
+      "action_weight": 1.53,
+      "hero_preview": false,
+      "tags": ["control-point", "jumppad", "item"]
+    },
+    {
+      "id": "mega-health",
+      "label": "Mega health",
+      "origin": [-1328, 414, 554],
+      "angles": [46, -56, 0],
+      "action_weight": 1.41,
+      "hero_preview": false,
+      "tags": ["mega", "jumppad", "weapon"]
+    },
+    {
+      "id": "control-point-2",
+      "label": "Control point 2",
+      "origin": [482, -929, 760],
+      "angles": [28, 173, 0],
+      "action_weight": 1.25,
+      "hero_preview": false,
+      "tags": ["control-point", "spawn", "item"]
+    },
+    {
+      "id": "powerup-2",
+      "label": "Powerup 2",
+      "origin": [-1083, -1174, 548],
+      "angles": [28, 50, 0],
+      "action_weight": 2,
+      "hero_preview": false,
+      "tags": ["powerup", "control-point", "item"]
+    },
+    {
+      "id": "control-point-3",
+      "label": "Control point 3",
+      "origin": [-724, 181, 198],
+      "angles": [28, 62, 0],
+      "action_weight": 1.21,
+      "hero_preview": false,
+      "tags": ["control-point", "weapon", "item"]
+    }
+  ]
+}

@@ -1,0 +1,61 @@
+{
+  "version": 1,
+  "map": "bromine",
+  "generated": true,
+  "cameras": [
+    {
+      "id": "powerup",
+      "label": "Powerup",
+      "origin": [-471, 2191, 501],
+      "angles": [28, -37, 0],
+      "action_weight": 2,
+      "hero_preview": true,
+      "tags": ["powerup", "item", "jumppad", "overview"]
+    },
+    {
+      "id": "mega-health",
+      "label": "Mega health",
+      "origin": [-2287, 2785, 450],
+      "angles": [28, 20, 0],
+      "action_weight": 1.94,
+      "hero_preview": false,
+      "tags": ["mega", "control-point", "item", "overview"]
+    },
+    {
+      "id": "mega-armor",
+      "label": "Mega armor",
+      "origin": [-1577, 627, 651],
+      "angles": [28, 65, 0],
+      "action_weight": 1.59,
+      "hero_preview": false,
+      "tags": ["mega", "item", "weapon", "overview"]
+    },
+    {
+      "id": "powerup-2",
+      "label": "Powerup 2",
+      "origin": [-3300, 2077, 501],
+      "angles": [28, -55, 0],
+      "action_weight": 1.48,
+      "hero_preview": false,
+      "tags": ["powerup", "jumppad", "spawn", "overview"]
+    },
+    {
+      "id": "control-point",
+      "label": "Control point",
+      "origin": [810, 1115, 881],
+      "angles": [54, -116, 0],
+      "action_weight": 1.44,
+      "hero_preview": false,
+      "tags": ["control-point", "item", "weapon", "overview"]
+    },
+    {
+      "id": "control-point-2",
+      "label": "Control point 2",
+      "origin": [-1838, -295, 653],
+      "angles": [38, 58, 0],
+      "action_weight": 1.47,
+      "hero_preview": false,
+      "tags": ["control-point", "item", "weapon", "overview"]
+    }
+  ]
+}

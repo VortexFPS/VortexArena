@@ -119,9 +119,9 @@ public static class DpSurfaceShader
         Texture2D? glow = stage.IsWhiteImage ? null : ctx.LoadTexture(AssetPaths.StripImageExtension(imageName) + "_glow");
         int frames = stage.AnimMap is { Frames.Length: > 1 } ? Math.Min(stage.AnimMap.Frames.Length, 8) : 1;
 
-        // dpreflectcube: the stage texture's _reflect mask times the named cube map (surfaces of the level; a
-        // model's ordinary skin has it in PlayerSkinShader).
-        (Texture2D? reflectMask, Cubemap? reflectCube) = forModel || stage.IsWhiteImage ? (null, null) : ctx.ResolveReflect(def, imageName);
+        // dpreflectcube: the stage texture's _reflect mask times the named cube map. A model's ordinary skin has it
+        // in PlayerSkinShader; its blended surfaces get it here (the red glass of the 25-health item shines by it).
+        (Texture2D? reflectMask, Cubemap? reflectCube) = stage.IsWhiteImage ? (null, null) : ctx.ResolveReflect(def, imageName);
         bool reflect = reflectMask is not null && reflectCube is not null;
 
         (string code, List<ShaderUniformParam> uniforms) = DpSurfaceShaderGen.GenerateParameterized(

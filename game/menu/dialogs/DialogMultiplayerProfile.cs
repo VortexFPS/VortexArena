@@ -1,5 +1,6 @@
 using System.Globalization;
 using Godot;
+using VortexArena.Common.Gameplay;
 using VortexArena.Engine.Simulation;
 
 namespace VortexArena.Game.Menu;
@@ -28,6 +29,9 @@ public partial class DialogMultiplayerProfile : MenuScreen, INexposeeDialog
     public bool Embedded { get; set; }
 
     private CommandButton _apply = null!;
+    private CvarLineEdit _nameBox = null!;
+    private QcLabel _nameError = null!;
+    private bool _nameValid = true;
 
     protected override void BuildUi()
     {
@@ -56,16 +60,31 @@ public partial class DialogMultiplayerProfile : MenuScreen, INexposeeDialog
 
         tab.GotoRC(2.5f, 0f);
         var nameBox = Widgets.InputBox("_cl_name", "", "Name under which you will appear in the game");
+        _nameBox = nameBox;
         QcLook.InputBox(nameBox, clearButton: false, editColorCodes: true); // makeXonoticInputBox_T(1, ...), no clear button
-        nameBox.TextChanged += t => preview.Text = t;  // label.textEntity = box
-        preview.Text = nameBox.Text;
-        nameBox.TreeEntered += () => preview.Text = nameBox.Text;
+        nameBox.MaxLength = PlayerNamePolicy.MaxRawLength;
+        nameBox.ShouldCommit = t => PlayerNamePolicy.Validate(t).IsValid;
+        _nameError = new QcLabel("", 0.5f) { FontSize = MenuMetrics.FontNormal, Color = new Color(1f, 0.35f, 0.35f) };
+        void ValidateName(string t)
+        {
+            preview.Text = t;
+            PlayerNameValidationResult res = PlayerNamePolicy.Validate(t);
+            _nameValid = res.IsValid;
+            _nameError.Text = res.IsValid ? "" : (res.ErrorReason ?? "Invalid name.");
+            if (!res.IsValid && _apply is not null)
+                _apply.Disabled = true;
+        }
+        nameBox.TextChanged += ValidateName;  // label.textEntity = box
+        ValidateName(nameBox.Text);
+        nameBox.TreeEntered += () => ValidateName(nameBox.Text);
         tab.TD(1, 3f, nameBox);
+        tab.TR();
+        tab.TD(0.75f, 3f, _nameError);
         tab.TR();
         var picker = HslColorPicker.ForNameBox(nameBox);
         picker.CustomMinimumSize = Vector2.Zero;
-        tab.TD(5, 1, picker);
-        tab.TD(5, 2, new CharmapPicker(nameBox));
+        tab.TD(4.25f, 1, picker);
+        tab.TD(4.25f, 2, new CharmapPicker(nameBox));
 
         // ===============
         //  MODEL SECTION
@@ -152,7 +171,7 @@ public partial class DialogMultiplayerProfile : MenuScreen, INexposeeDialog
     private void OnCvarChanged(string name)
     {
         if (_apply is not null && name is "_cl_name" or "_cl_color" or "_cl_playermodel" or "_cl_playerskin")
-            _apply.Disabled = false;
+            _apply.Disabled = !_nameValid;
     }
 
     /// <summary>makeXonoticHeaderLabel: bold, centred, SKINCOLOR_HEADER @ SKINALPHA_HEADER.</summary>

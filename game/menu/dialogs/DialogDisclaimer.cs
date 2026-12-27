@@ -123,19 +123,27 @@ public partial class DialogDisclaimer : MenuScreen, ISelfFramedDialog
     /// and the destination is still visible on hover (the tooltip) for anyone who wants to check it before
     /// clicking.</para>
     /// </summary>
-    private static MarginContainer LinkRow(string label, string url)
+    private MarginContainer LinkRow(string label, string url)
     {
         // Inset both sides so the buttons stay centred in the column with air around them.
         var inset = new MarginContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
         inset.AddThemeConstantOverride("margin_left", 90);
         inset.AddThemeConstantOverride("margin_right", 90);
 
-        var button = MakeButton(label, () => OpenUrl(url));
+        var button = MakeButton(label, () => ConfirmOpenUrl(url));
         button.TooltipText = url;   // the destination, on demand, without spending a line on it
         button.SizeFlagsHorizontal = SizeFlags.ExpandFill;
         inset.AddChild(button);
 
         return inset;
+    }
+
+    private void ConfirmOpenUrl(string url)
+    {
+        if (Menu is not null)
+            Menu.Push(new DialogExternalLinkConfirm(url, OpenUrl));
+        else
+            OpenUrl(url);
     }
 
     /// <summary>Hand the invite to the OS browser. Logged so a failure to launch one is visible in the console.</summary>

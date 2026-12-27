@@ -47,8 +47,8 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
     private Control _root = null!, _pageHost = null!, _chrome = null!;
     private VxHints _hints = null!;
     private readonly List<VxItem> _tabItems = new(), _subItems = new();
-    private Control? _overlay, _popup;
-    private Control? _focusBefore, _popupFocusBefore;
+    private Control? _overlay, _confirmOverlay, _popup;
+    private Control? _focusBefore, _confirmFocusBefore, _popupFocusBefore;
     private Func<bool>? _overlayEscape;
     private Action? _overlayOnClose;
     private MenuStage? _stage;
@@ -575,7 +575,7 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
     }
 
     /// <summary>True while key presses are meant for this page: nothing is open over it and the menu is in front.</summary>
-    public bool Listening(VxPage page) => ReferenceEquals(page, _page) && _overlay is null && _popup is null && OnTop && IsVisibleInTree() && !VortexArena.Game.Console.ConsoleState.IsOpen;
+    public bool Listening(VxPage page) => ReferenceEquals(page, _page) && _overlay is null && _confirmOverlay is null && _popup is null && OnTop && IsVisibleInTree() && !VortexArena.Game.Console.ConsoleState.IsOpen;
 
     private bool OnTop => Menu is null || ReferenceEquals(Menu.Current, this);
 
@@ -600,7 +600,8 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
         // An open list or prompt owns Escape, both halves of it: in a match the shell acts on the release.
         if (e is InputEventKey { Keycode: Key.Escape, Echo: false } esc)
         {
-            if (esc.Pressed && _popup is not null) { ClosePopup(); _swallowEscape = true; GetViewport().SetInputAsHandled(); }
+            if (esc.Pressed && _confirmOverlay is not null) { CloseConfirmOverlay(); _swallowEscape = true; GetViewport().SetInputAsHandled(); }
+            else if (esc.Pressed && _popup is not null) { ClosePopup(); _swallowEscape = true; GetViewport().SetInputAsHandled(); }
             else if (esc.Pressed && _overlay is not null)
             {
                 if (_overlayEscape?.Invoke() != true) CloseOverlay();
@@ -611,7 +612,7 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
             else if (esc.Pressed && InMatch && _page is ProfilePage && !VortexArena.Game.Console.ConsoleState.IsOpen && _page.Back()) { _swallowEscape = true; GetViewport().SetInputAsHandled(); }
             else if (!esc.Pressed && _swallowEscape) { _swallowEscape = false; GetViewport().SetInputAsHandled(); }
         }
-        if (OnTitle && _overlay is null && _popup is null && e is (InputEventKey { Pressed: true, Echo: false } or InputEventMouseButton { Pressed: true } or InputEventJoypadButton { Pressed: true }))
+        if (OnTitle && _overlay is null && _confirmOverlay is null && _popup is null && e is (InputEventKey { Pressed: true, Echo: false } or InputEventMouseButton { Pressed: true } or InputEventJoypadButton { Pressed: true }))
         {
             if (VortexArena.Game.Console.ConsoleState.IsOpen) return;
             if (e is InputEventKey { Keycode: Key.Escape or Key.Quoteleft or Key.Print or Key.Alt or Key.Meta or Key.F12 }) return;
@@ -631,7 +632,7 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
             Menu.Pop();
             return;
         }
-        if (!OnTop || !IsVisibleInTree() || _overlay is not null || _popup is not null)
+        if (!OnTop || !IsVisibleInTree() || _overlay is not null || _confirmOverlay is not null || _popup is not null)
             return;
         int tab = 0, page = 0;
         if (e is InputEventKey { Pressed: true, Echo: false } k)
@@ -668,6 +669,7 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
     /// <summary>Escape: out of whatever the page has open, then to Home, then the question whether to quit.</summary>
     public void Back()
     {
+        if (_confirmOverlay is not null) { CloseConfirmOverlay(); return; }
         if (_popup is not null) { ClosePopup(); return; }
         if (_overlay is not null)
         {
@@ -771,9 +773,96 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
         panel.Body.AddChild(new VxCheck("Don't show this again", !again, on => VxServers.Save("cl_startup_disclaimer", on ? "0" : "1")) { SizeFlagsHorizontal = SizeFlags.ShrinkBegin });
         var ok = new VxButton("Continue", VxButton.Kind.Primary, 2, () => { CloseOverlay(); MenuState.SaveUserConfig(); }, 180f);
         panel.Body.AddChild(Vx.Pad(Vx.Row(12f, ok,
-            new VxButton("Report a problem", VxButton.Kind.Plain, 2, () => OS.ShellOpen("https://discord.gg/HnK4KfuQ2q")) { TooltipText = Localization.Tr("Opens the support Discord in your web browser") },
-            new VxButton("Community Discord", VxButton.Kind.Plain, 2, () => OS.ShellOpen("https://discord.gg/BVHvsefBqp")) { TooltipText = Localization.Tr("Opens the community Discord in your web browser") }), 0f, 8f, 0f, 0f));
+            new VxButton("Report a problem", VxButton.Kind.Plain, 2, () => ConfirmExternalLink("https://discord.gg/HnK4KfuQ2q")) { TooltipText = Localization.Tr("Opens the support Discord in your web browser") },
+            new VxButton("Community Discord", VxButton.Kind.Plain, 2, () => ConfirmExternalLink("https://discord.gg/BVHvsefBqp")) { TooltipText = Localization.Tr("Opens the community Discord in your web browser") }), 0f, 8f, 0f, 0f));
         Overlay(panel, ok);
+    }
+
+    /// <summary>
+    /// Confirm before opening an external web URL in the OS browser. Stacks above any active page or
+    /// overlay (such as Licenses or the Development release notice) so Cancel or Escape returns cleanly
+    /// without losing the underlying overlay.
+    /// </summary>
+    public void ConfirmExternalLink(string? url, Action<string>? open = null)
+    {
+        if (ExternalLinkGuard.CreatePrompt(url) is not { } prompt)
+        {
+            if (!string.IsNullOrWhiteSpace(url))
+                Log.Warn($"[menu] refused to open non-web external link: {url}");
+            return;
+        }
+        Action<string> opener = open ?? OpenExternalUrl;
+
+        CloseConfirmOverlay();
+        _confirmFocusBefore = GetViewport().GuiGetFocusOwner();
+
+        var panel = new VxPanel(gap: 16f, fill: Vx.Solid);
+        panel.Body.AddChild(Vx.T(prompt.Title, Vx.Face.Display, 27f));
+        Label body = Vx.T(prompt.Body, Vx.Face.Body, 18f, Vx.ChipText, wrap: true);
+        body.CustomMinimumSize = new Vector2(Vx.F(560), 0f);
+        panel.Body.AddChild(body);
+
+        var urlBox = new LineEdit
+        {
+            Text = prompt.Url,
+            Editable = false,
+            SelectingEnabled = true,
+            CaretBlink = false,
+            CaretColumn = 0,
+            CustomMinimumSize = new Vector2(Vx.F(560), Vx.F(42)),
+            SizeFlagsHorizontal = SizeFlags.ExpandFill,
+        };
+        urlBox.AddThemeFontOverride("font", Vx.Get(Vx.Face.Medium));
+        urlBox.AddThemeFontSizeOverride("font_size", Vx.Fs(17f));
+        urlBox.AddThemeColorOverride("font_uneditable_color", Vx.Frost);
+        urlBox.AddThemeColorOverride("selection_color", Vx.A(Vx.Blue, 0.45f));
+        var boxStyle = new StyleBoxFlat
+        {
+            BgColor = Vx.Ink,
+            BorderColor = Vx.Light(0.22f),
+            BorderWidthTop = 1,
+            BorderWidthBottom = 1,
+            BorderWidthLeft = 1,
+            BorderWidthRight = 1,
+            ContentMarginLeft = Vx.F(12),
+            ContentMarginRight = Vx.F(12),
+            ContentMarginTop = Vx.F(6),
+            ContentMarginBottom = Vx.F(6),
+        };
+        urlBox.AddThemeStyleboxOverride("read_only", boxStyle);
+        urlBox.AddThemeStyleboxOverride("normal", boxStyle);
+        urlBox.AddThemeStyleboxOverride("focus", boxStyle);
+        panel.Body.AddChild(urlBox);
+
+        var openBtn = new VxButton(prompt.OpenLabel, VxButton.Kind.Primary, 2, () => { CloseConfirmOverlay(); opener(prompt.Url); }, 160f);
+        var cancelBtn = new VxButton(prompt.CancelLabel, VxButton.Kind.Plain, 2, CloseConfirmOverlay, 160f);
+        panel.Body.AddChild(Vx.Pad(Vx.Row(12f, openBtn, cancelBtn), 0f, 8f, 0f, 0f));
+
+        _root.AddChild(_confirmOverlay = Veil(panel));
+        Callable.From(() => { if (IsInstanceValid(cancelBtn)) cancelBtn.GrabFocus(); }).CallDeferred();
+    }
+
+    public void CloseConfirmOverlay()
+    {
+        if (_confirmOverlay is null) return;
+        _confirmOverlay.QueueFree();
+        _confirmOverlay = null;
+        if (Vx.KeyNav && _confirmFocusBefore is not null && IsInstanceValid(_confirmFocusBefore) && _confirmFocusBefore.IsVisibleInTree())
+            _confirmFocusBefore.GrabFocus();
+        _confirmFocusBefore = null;
+    }
+
+    internal static void OpenExternalUrl(string url)
+    {
+        if (Array.IndexOf(OS.GetCmdlineArgs(), "--menu-script") >= 0)
+        {
+            GD.Print($"[menu] external link to open: {url}");
+            return;
+        }
+        Log.Info($"[menu] opening {url}");
+        Error err = OS.ShellOpen(url);
+        if (err != Error.Ok)
+            Log.Warn($"[menu] could not open {url} ({err}) — copy the address from the dialog instead.");
     }
 
     private void PopupClosed()
@@ -801,6 +890,7 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
 
     public void CloseOverlay()
     {
+        CloseConfirmOverlay();
         ClosePopup();
         if (_overlay is null) return;
         Action? onClose = _overlayOnClose;

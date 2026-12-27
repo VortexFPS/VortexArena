@@ -28,7 +28,7 @@ public partial class DialogCreateGameMapInfo : MenuScreen, IQcDialog
         ("freezetag", "Freeze Tag"), ("mayhem", "Mayhem"), ("tmayhem", "Team Mayhem"), ("ka", "Keepaway"),
         ("tka", "Team Keepaway"), ("kh", "Key Hunt"), ("lms", "Last Man Standing"), ("dom", "Domination"),
         ("nb", "Nexball"), ("ons", "Onslaught"), ("as", "Assault"), ("surv", "Survival"),
-        ("rc", "Race"), ("cts", "Race CTS"), ("inv", "Invasion"),
+        ("rc", "Combat Race"), ("cts", "Race"), ("inv", "Invasion"),
     };
 
     private readonly string _bspName;
@@ -88,8 +88,14 @@ public partial class DialogCreateGameMapInfo : MenuScreen, IQcDialog
         me.TR();
             me.TD(1, w, Qc.Label("Gametypes:"));
 
-        int total = MenuGametypes.Length;
-        int n = (int)System.MathF.Ceiling(total / (me.Rows - 6));
+        var visibleGametypes = new System.Collections.Generic.List<(string Net, string Name)>();
+        foreach ((string net, string name) in MenuGametypes)
+        {
+            if (!GameTypes.IsHidden(net))
+                visibleGametypes.Add((net, name));
+        }
+        int total = visibleGametypes.Count;
+        int n = System.Math.Max(1, (int)System.MathF.Ceiling(total / (me.Rows - 6)));
         float wgt = (w - 0.2f) / n;
         for (int i = 0; i < total; ++i)
         {
@@ -98,7 +104,7 @@ public partial class DialogCreateGameMapInfo : MenuScreen, IQcDialog
                 me.TR();
                 me.TDempty(0.2f);
             }
-            (string net, string name) = MenuGametypes[i];
+            (string net, string name) = visibleGametypes[i];
             me.TD(1, wgt, new QcLabel(GametypeName(net, name)) { Disabled = !info.SupportsInDetails(net, settings) });
         }
 

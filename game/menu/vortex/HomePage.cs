@@ -198,27 +198,10 @@ public sealed partial class HomePage : VxPage
         }
         if (shown == 0 && top.Intro.Length > 0) text.AddChild(Vx.Data(top.Intro.Length > 220 ? top.Intro[..220].TrimEnd() + "…" : top.Intro, Vx.Face.Body, 18f, Vx.ChipText, wrap: true));
         if (top.Url.Length > 0)
-            text.AddChild(Vx.Pad(new VxButton("What changed", VxButton.Kind.Plain, 2, () => OS.ShellOpen(top.Url), 160f)
+            text.AddChild(Vx.Pad(new VxButton("What changed", VxButton.Kind.Plain, 2, () => Host.ConfirmExternalLink(top.Url), 160f)
                 { SizeFlagsHorizontal = SizeFlags.ShrinkBegin, TooltipText = Localization.Tr("Opens the release page in your web browser") }, 0f, 6f, 0f, 0f));
         panel.Body.AddChild(Vx.Pad(text, 24f, 0f, 24f, 22f));
         _left.AddChild(panel);
-
-        if (items.Count < 2 || High < 960f) return;
-        var older = new VxPanel("Earlier releases");
-        for (int i = 1; i < Math.Min(items.Count, 5); i++)
-        {
-            VxNews.Item it = items[i];
-            string line = it.Points.Count > 0 ? it.Points[0] : it.Intro;
-            older.Body.AddChild(new VxItem(0f, 46f, x =>
-            {
-                x.RowBack();
-                float cy = x.Size.Y * 0.5f, a = Vx.F(96), b = Vx.F(120);
-                x.Put(0f, cy, VxNews.Day(it.When), Vx.Face.Medium, 18f, Vx.Muted, a);
-                x.Put(a, cy, it.Version, Vx.Face.Semi, 19f, Vx.Frost, b - Vx.F(10));
-                x.Put(a + b, cy, line, Vx.Face.Body, 17f, Vx.ChipText, x.Size.X - a - b);
-            }, () => { if (it.Url.Length > 0) OS.ShellOpen(it.Url); }));
-        }
-        _left.AddChild(older);
     }
 
     private static Texture2D? NewsArt() => MenuSkin.Image("menu/stage/media") ?? MenuSkin.Image("maps/stormkeep");

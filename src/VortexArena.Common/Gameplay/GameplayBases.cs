@@ -404,6 +404,13 @@ public abstract partial class GameType : IRegistered
     public string RegistryName => NetName;
 
     /// <summary>
+    /// Whether this gametype is hidden from player-facing gamemode selection UIs (Host a Match, Quick Play,
+    /// Instant Action, Create Game, Server Browser mode filters, Guide). Gameplay code, registry lookup, and
+    /// console/server commands (<c>gametype &lt;netname&gt;</c>) remain intact.
+    /// </summary>
+    public virtual bool IsHiddenInMenu => false;
+
+    /// <summary>
     /// QC MENUQC <c>METHOD(Gametype, describe)</c> (e.g. deathmatch.qc:7-16): the multi-paragraph guide text shown in
     /// the gametype-vote picker under the gametype icon (QC <c>MapInfo_Type_Description</c> / the vote panel's
     /// <c>Description</c> column). Returns <see langword="null"/> by default (most modes supply their own

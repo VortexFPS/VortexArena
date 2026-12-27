@@ -590,7 +590,7 @@ public sealed partial class SettingsPage
         var l = new List<S>
         {
             S.Group("Presets"),
-            new() { Type = S.Kind.Choice, Label = "Keybind preset", Help = "Switch between Vortex Default (Q radial wheel, E last weapon or offhand hook, Ctrl crouch, X best weapon), Classic Xonotic, or any of your saved personal keybind profiles.",
+            new() { Type = S.Kind.Choice, Label = "Keybind preset", Help = "Switch between Vortex Default (E radial wheel, Q last weapon or offhand hook, Ctrl crouch, X best weapon), Classic Xonotic, or any of your saved personal keybind profiles.",
                 Options = presetOptions,
                 Get = () => MenuState.CurrentKeybindPreset(),
                 Set = v => { MenuState.ApplyKeybindPreset(v); MenuState.SaveUserConfig(); } },

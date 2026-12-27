@@ -121,6 +121,8 @@ public sealed class Survival : GameType
         TeamGame = false; // QC: GAMETYPE_FLAG_USEPOINTS only (roles are hidden, not visible teams)
     }
 
+    public override bool IsHiddenInMenu => true;
+
     /// <summary>The round-phase driver (QC round_handler) — created on <see cref="Activate"/>.</summary>
     public RoundHandler? Handler { get; private set; }
 

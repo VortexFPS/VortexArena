@@ -432,7 +432,6 @@ public partial class ClientWorld : Node3D
         public bool Teamplay;        // QC teamplay
         public bool Is1v1;           // QC gametype.m_1v1 (Duel)
         public int TeamCount;        // QC team_count (2 for the 2-team force-color gate)
-        public int PlayerLocalNum;   // QC player_localnum (the FFA forced colormap = player_localnum+1)
 
         // QC cl_survival.qc NET_HANDLE(ENT_CLIENT_SURVIVALSTATUSES) + MUTATOR_HOOKFUNCTION(cl_surv,
         // ForcePlayercolors_Skip, CBC_ORDER_LAST): in Survival, once the client has received a status block (round

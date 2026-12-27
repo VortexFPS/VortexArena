@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using Godot;
 using VortexArena.Common.Diagnostics;
 using VortexArena.Common.Framework;
+using VortexArena.Common.Menu;
 using VortexArena.Formats.Bsp;
 using VortexArena.Formats.Vfs;
 using VortexArena.Game.Client;
@@ -33,8 +34,8 @@ public sealed partial class MenuStage : Node3D
     /// map instead.</summary>
     public string StartShot { get; set; } = "home";
     public string? CaptureDir { get; set; }
-    /// <summary>True behind the menu: the saved picture of the first shot is up at once, the live scene is built a
-    /// piece per frame beneath it, and the picture fades away when the scene is ready.</summary>
+    /// <summary>True behind the menu: the scene is made while the menu already answers, over a dark ground, and is there
+    /// all at once. The saved pictures are for players who chose them, and for when the scene cannot be drawn.</summary>
     public bool Background { get; set; }
     /// <summary>A stage file on disk to use in place of the gamedir's (tuning without a rebuild).</summary>
     public string? DefFile { get; set; }
@@ -61,7 +62,6 @@ public sealed partial class MenuStage : Node3D
     private Vector2 _mouse;
     private bool _warmPaused;
     private bool _live3DHeld;
-    private bool _warmingCamera;
 
     private static int s_buildingOrPending;
     private static int s_live3D;
@@ -113,10 +113,16 @@ public sealed partial class MenuStage : Node3D
             : System.Text.Encoding.UTF8.GetString(SharedVfs.ReadBytes(DefPath));
         _def = StageDef.Parse(json);
         _shotNames.AddRange(_def.Shots.Keys);
-        if (Background && StartShot != "measure" && WantedQuality != Still)
-            SetWarmPause(true);
-        SetQuality(StartShot == "measure" || Background ? Still : WantedQuality);
         ShowShot(_def.Shots.ContainsKey(StartShot) ? StartShot : _shotNames[0], instant: true);
+        if (Background && StartShot != "measure" && !StageCachePolicy.StartsWithPicture(WantedQuality))
+        {
+            _wanted = WantedQuality;
+            _quality = Still;
+            ShowCover(true);
+            BuildLater();
+        }
+        else
+            SetQuality(StartShot == "measure" || Background ? Still : WantedQuality);
         if (!Background)
             CaptureGate.MarkReady();
         if (CaptureDir is not null || StartShot == "measure")
@@ -129,7 +135,9 @@ public sealed partial class MenuStage : Node3D
         Prepared set = Prepare(CaptureStageWorldCacheEpoch(), System.Threading.CancellationToken.None);
         _work = System.Threading.Tasks.Task.FromResult(set);
         foreach (Action step in BuildSteps(set)) step();
-        _built = true;
+        _building = true;
+        BuildHeroNow();
+        (_building, _built) = (false, true);
         GD.Print($"[MenuStage] built in {Time.GetTicksMsec() - t} ms");
     }
 
@@ -231,10 +239,10 @@ public sealed partial class MenuStage : Node3D
         if (ct.IsCancellationRequested) return new Prepared(emptyNoise, null, null, null);
         Godot.Collections.Array<Image> noise = NoiseSlices();
         if (ct.IsCancellationRequested) return new Prepared(noise, null, null, null);
-        // Figures, weapons and rockets come out of the loader's caches afterwards.
-        var figures = new List<StageDef.Figure> { _def.Hero };
-        figures.AddRange(_def.Figures);
-        foreach (StageDef.Figure f in figures)
+        // Figures, weapons and rockets come out of the loader's caches afterwards. The player in the middle has loaders of
+        // their own (StageHero.cs); only their weapon is made here.
+        if (_def.Hero.Weapon.Length > 0) Warm(_assets.PrepareModel($"models/weapons/{_def.Hero.Weapon}.md3"), ct);
+        foreach (StageDef.Figure f in _def.Figures)
         {
             if (ct.IsCancellationRequested) return new Prepared(noise, null, null, null);
             if (_assets.ParseSkeletalModel($"models/player/{f.Model}.iqm", f.Skin) is { } parse) Warm(AssetLoader.EffectiveMaterials(parse), ct);
@@ -480,7 +488,6 @@ public sealed partial class MenuStage : Node3D
         };
         foreach (Action mapStep in BuildMapSteps(set))
             yield return mapStep;
-        yield return () => AddFigure(_def.Hero);
         foreach (StageDef.Figure f in _def.Figures) yield return () => AddFigure(f);
         yield return () => { foreach (StageDef.Blast b in _def.Blasts) AddBlast(b); };
         yield return () => { foreach (StageDef.Rocket r in _def.Rockets) AddRocket(r); };
@@ -494,14 +501,6 @@ public sealed partial class MenuStage : Node3D
 
     private bool IsAliveAndInTree() => IsInstanceValid(this) && IsInsideTree() && !_released;
 
-    /// <summary>True only when the opaque still-picture layer is mounted with loaded textures covering the
-    /// viewport so hidden camera warm sweeps cannot be seen on screen.</summary>
-    private bool HasOpaqueStillCover()
-        => _stills is { Visible: true }
-           && _stillFrom is { Visible: true, Texture: not null }
-           && _stillTo is { Visible: true, Texture: not null }
-           && _reveal <= 0f;
-
     private async System.Threading.Tasks.Task<bool> WaitFrames(int count)
     {
         for (int i = 0; i < count; i++)
@@ -510,6 +509,8 @@ public sealed partial class MenuStage : Node3D
             SceneTree? tree = GetTree();
             if (tree is null) return false;
             await ToSignal(tree, SceneTree.SignalName.ProcessFrame);
+            // A match may have the screen by now. The work goes on when the menu is back.
+            while (_paused && _resumed is { } resumed) await resumed.Task;
             if (!IsAliveAndInTree()) return false;
         }
         return true;
@@ -527,9 +528,9 @@ public sealed partial class MenuStage : Node3D
             // behind the picture while the game is still starting, where nobody is pressing anything yet. Drawing stays on
             // while the scene is put together, so what is added is made ready for the graphics card as it comes.
             if (_camera is null) AddCamera();
-            SetEffects(GetViewport(), _env!, Math.Max(Low, WantedQuality));
-            GetViewport().Disable3D = false;
-            if (!await WaitFrames(4)) return;        // let the menu itself come up first
+            BeginDrawing();
+            FollowSettings();
+            AdvanceHeroLoad();
 
             ulong slowest = 0, total = 0, start = Time.GetTicksMsec();
             long buildEpoch = CaptureStageWorldCacheEpoch();
@@ -544,8 +545,7 @@ public sealed partial class MenuStage : Node3D
                 }
                 if (work.IsFaulted)
                 {
-                    GD.PrintErr($"[MenuStage] the scene could not be loaded, keeping the picture: {work.Exception?.InnerException?.Message}");
-                    if (IsAliveAndInTree()) GetViewport().Disable3D = true;
+                    GD.PrintErr($"[MenuStage] the scene could not be loaded, showing the picture: {work.Exception?.InnerException?.Message}");
                     return;
                 }
                 preparedSet = work.Result;
@@ -553,6 +553,7 @@ public sealed partial class MenuStage : Node3D
             else
             {
                 // Dummy/headless texture storage is not thread-safe for off-thread RID allocation; build on main thread.
+                if (!await WaitFrames(1)) return;
                 try
                 {
                     preparedSet = Prepare(buildEpoch, System.Threading.CancellationToken.None);
@@ -560,73 +561,104 @@ public sealed partial class MenuStage : Node3D
                 }
                 catch (Exception ex)
                 {
-                    GD.PrintErr($"[MenuStage] the scene could not be loaded, keeping the picture: {ex.Message}");
-                    if (IsAliveAndInTree()) GetViewport().Disable3D = true;
+                    GD.PrintErr($"[MenuStage] the scene could not be loaded, showing the picture: {ex.Message}");
                     return;
                 }
             }
 
             if (preparedSet.Bsp is null && _def.Map.Length > 0)
             {
-                GD.Print($"[MenuStage] map '{_def.Map}' is not installed, keeping the picture");
-                if (IsAliveAndInTree()) GetViewport().Disable3D = true;
+                GD.Print($"[MenuStage] map '{_def.Map}' is not installed, showing the picture");
                 return;
             }
             ulong prepared = Time.GetTicksMsec() - start;
+            // As many steps in a frame as leave the menu answering: most are short.
+            ulong frame = 0;
             foreach (Action step in BuildSteps(preparedSet))
             {
                 if (!IsAliveAndInTree()) return;
                 ulong t = Time.GetTicksMsec();
                 step();
                 t = Time.GetTicksMsec() - t;
-                (slowest, total) = (Math.Max(slowest, t), total + t);
+                (slowest, total, frame) = (Math.Max(slowest, t), total + t, frame + t);
+                if (frame < BuildBudgetMs) continue;
+                frame = 0;
                 if (!await WaitFrames(1)) return;
             }
-            // Sweep every authored shot behind the opaque still cover before revealing the live 3D stage so
-            // frustum-culled figures, rockets, blasts, beams, sparks, debris, fallback surfaces, and lamp shadow
-            // cascades across all menu tabs compile their Vulkan PSOs up front instead of hitching on tab switches.
-            // Skip if the still picture failed to load so a warm camera sweep can never appear visibly on screen.
-            if (_camera is not null && IsAliveAndInTree() && HasOpaqueStillCover())
+            // What the scene was made from is on the graphics card now. Keep only what has to be freed one day.
+            KeepForRelease(preparedSet);
+            while (_hero is null && _heroPending)
             {
-                _warmingCamera = true;
-                foreach (StageDef.Shot shot in _def.Shots.Values)
-                {
-                    if (_camera is null || !IsAliveAndInTree() || !HasOpaqueStillCover()) break;
-                    _camera.Fov = MathF.Max(shot.Fov, 90f);
-                    _camera.LookAtFromPosition(StageDef.V(shot.Pos), StageDef.V(shot.Look), Vector3.Up);
-                    if (!await WaitFrames(1)) return;
-                }
-                if (_camera is not null && IsAliveAndInTree() && HasOpaqueStillCover())
-                {
-                    _camera.Fov = 115f;
-                    _camera.LookAtFromPosition(new Vector3(0f, 2f, -14f), new Vector3(0f, 1.5f, 4f), Vector3.Up);
-                    if (!await WaitFrames(1)) return;
-                }
-                _warmingCamera = false;
-                if (_camera is not null && IsAliveAndInTree())
-                {
-                    _camera.Fov = _fov;
-                    _lastCamFov = _fov;
-                    _camera.LookAtFromPosition(_pos, _look, Vector3.Up);
-                }
+                if (!await WaitFrames(1)) return;
+                AdvanceHeroLoad();
             }
             if (!await WaitFrames(1)) return;
             (_building, _built) = (false, true);
             GD.Print($"[MenuStage] prepared in {prepared} ms on another thread, built in {total} ms over several frames, the longest {slowest} ms");
-            GetViewport().Disable3D = WantedQuality == Still;
-            SetQuality(WantedQuality);
-            await WaitFrames(3);
+            _wanted = WantedQuality;
+            if (_wanted == Still) return;           // chosen meanwhile
+            SetQuality(_wanted);
+            ShowCover(false);
+            await WarmShots();
         }
         catch (Exception ex)
         {
-            GD.PrintErr($"[MenuStage] build step failed, keeping the picture: {ex.Message}");
-            if (IsAliveAndInTree()) GetViewport().Disable3D = true;
+            GD.PrintErr($"[MenuStage] build step failed, showing the picture: {ex.Message}");
+            _built = false;
         }
         finally
         {
-            _warmingCamera = false;
             _building = false;
             SetWarmPause(false);
+            if (_quality == Still && IsAliveAndInTree() && !_paused) FallBackToPicture();
+        }
+    }
+
+    /// <summary>How long the main thread may work on the scene in one frame, in milliseconds, before the menu gets its turn.</summary>
+    private const ulong BuildBudgetMs = 10;
+
+    /// <summary>Make the graphics card ready for the views of the other tabs, or the first visit to each would stutter.
+    /// They are drawn very small into a picture nobody sees, one per frame.</summary>
+    private async System.Threading.Tasks.Task WarmShots()
+    {
+        if (!IsAliveAndInTree() || !_assets.Assets.SupportsParallelTextureUploads) return;
+        Viewport main = GetViewport();
+        SubViewport view = _shotWarmer = new SubViewport
+        {
+            Name = "ShotWarmer", Size = new Vector2I(96, 54), World3D = main.FindWorld3D(), RenderTargetUpdateMode = SubViewport.UpdateMode.Always,
+            Msaa3D = main.Msaa3D, UseTaa = main.UseTaa, ScreenSpaceAA = main.ScreenSpaceAA, PositionalShadowAtlasSize = 1024,
+        };
+        try
+        {
+            var camera = new Camera3D { Near = 0.05f, Far = 400f, Current = true };
+            view.AddChild(camera);
+            AddChild(view);
+            foreach (StageDef.Shot shot in _def.Shots.Values)
+            {
+                camera.Fov = MathF.Max(shot.Fov, 90f);
+                camera.LookAtFromPosition(StageDef.V(shot.Pos), StageDef.V(shot.Look), Vector3.Up);
+                if (!await WaitFrames(1) || !IsInstanceValid(view)) return;
+            }
+            camera.Fov = 115f;
+            camera.LookAtFromPosition(new Vector3(0f, 2f, -14f), new Vector3(0f, 1.5f, 4f), Vector3.Up);
+            await WaitFrames(2);
+        }
+        finally
+        {
+            if (IsInstanceValid(view)) view.QueueFree();
+            _shotWarmer = null;
+        }
+    }
+
+    private SubViewport? _shotWarmer;
+
+    private void BuildHeroNow()
+    {
+        FollowSettings();
+        while (_heroPending && _heroWork is { } work)
+        {
+            Join(work);
+            AdvanceHeroLoad();
         }
     }
 
@@ -654,7 +686,7 @@ public sealed partial class MenuStage : Node3D
         if (StartShot != "measure" && WantedQuality is var q && q != _wanted && !_building)
         {
             _wanted = q;
-            if (Background && q != Still && !_built) BuildLater(); else SetQuality(q);
+            if (Background && q != Still && !_built) BuildLater(); else { ShowCover(false); SetQuality(q); }
         }
         float dt = (float)delta;
         _clock += dt;
@@ -683,8 +715,12 @@ public sealed partial class MenuStage : Node3D
 
         if (_quality == Still || _camera is null)
         {
-            if (_building && !_warmingCamera && _camera is not null)
+            if (_building && _camera is not null)
+            {
                 _camera.LookAtFromPosition(_pos, _look, Vector3.Up);
+                _camera.Fov = _fov;
+                _lastCamFov = _fov;
+            }
             MoveStills(k);
             return;
         }
@@ -707,6 +743,10 @@ public sealed partial class MenuStage : Node3D
         Basis finalBasis = SafeLookingAt(_look - finalPos);
         if (_roll != 0f)
             finalBasis *= new Basis(Vector3.Back, Mathf.DegToRad(_roll));
+        // Slide sideways, so that the player stands where the page has its open window.
+        _frameX = Mathf.Lerp(_frameX, _frameWanted, 1f - Mathf.Exp(-dt * 6f));
+        if (Mathf.Abs(_frameX) > 0.0005f && size.Y > 0f)
+            finalPos -= finalBasis.X * (_frameX * Mathf.Tan(Mathf.DegToRad(_fov) * 0.5f) * size.X / size.Y * dist0);
         _camera.Transform = new Transform3D(finalBasis, finalPos);
         if (_lastCamFov != _fov)
         {
@@ -720,6 +760,7 @@ public sealed partial class MenuStage : Node3D
             _lastLensFocus = _focus;
         }
 
+        MoveHero(dt);
         foreach (var (model, body, def, still) in _figures)
             if (!still) PoseFigure(model, body, def, dt * 0.45f);
         foreach (var (light, energy, flicker, phase) in _flickers)
@@ -840,7 +881,7 @@ public sealed partial class MenuStage : Node3D
     {
         ShaderMaterial sky = Own(new ShaderMaterial { Shader = _skyShader ??= new Shader { Code = StageShaders.Sky } });
         _sky = sky;
-        AddChild(new WorldEnvironment
+        AddChild(_world = new WorldEnvironment
         {
             Name = "StageEnvironment",
             Environment = _env = Own(new Godot.Environment
@@ -1350,10 +1391,7 @@ public sealed partial class MenuStage : Node3D
         AddChild(pm);
         // Alternate skins ship without the bone table, which names the weapon hand: take the first skin's.
         pm.Setup(parts.Iqm, parts.Root, parts.Groups, parts.Info ?? _assets.LoadModelInfo($"models/player/{f.Model}.iqm"));
-        // Player models face +X with their origin 24 units above the feet.
-        Basis b = new Basis(Vector3.Up, Mathf.DegToRad(f.Yaw - 90f));
-        if (f.Tilt != 0f) b = new Basis(Vector3.Right, Mathf.DegToRad(f.Tilt)) * b;
-        pm.Transform = new Transform3D(b.Scaled(Vector3.One * Metres), StageDef.V(f.Pos) + Vector3.Up * 24f * Metres);
+        pm.Transform = FigureTransform(f, 0f, 0f);
 
         var body = new Entity { Health = 100f, MaxHealth = 100f };
         body.Velocity = new System.Numerics.Vector3(f.Velocity[0], f.Velocity[1], f.Velocity[2]);
@@ -1364,30 +1402,48 @@ public sealed partial class MenuStage : Node3D
         bool still = f.Air || f.Action != 0 || body.Velocity != default;
         _figures.Add((pm, body, f, still));
 
-        if (f.Weapon.Length > 0)
+        ArmFigure(pm, f);
+        foreach (ShaderMaterial m in DressFigure(pm))
         {
-            if (_assets.LoadModel($"models/weapons/{f.Weapon}.md3") is { } gun && pm.TagWeaponMarker is { } hand)
-            {
-                gun.Scale = Vector3.One * MenuState.Cvars.GetFloat("cl_player_weapon_scale");
-                hand.AddChild(gun);
-            }
+            m.SetShaderParameter("shirt_color", new Color(f.Shirt[0], f.Shirt[1], f.Shirt[2]));
+            m.SetShaderParameter("pants_color", new Color(f.Pants[0], f.Pants[1], f.Pants[2]));
+            m.SetShaderParameter("glow_tint", new Vector3(f.GlowColor[0], f.GlowColor[1], f.GlowColor[2]) * f.Glow);
         }
+    }
 
+    /// <summary>Player models face +X with their origin 24 units above the feet.</summary>
+    private static Transform3D FigureTransform(StageDef.Figure f, float turned, float height)
+    {
+        Basis b = new Basis(Vector3.Up, Mathf.DegToRad(f.Yaw - 90f) + turned);
+        if (f.Tilt != 0f) b = new Basis(Vector3.Right, Mathf.DegToRad(f.Tilt)) * b;
+        return new Transform3D(b.Scaled(Vector3.One * Metres), StageDef.V(f.Pos) + Vector3.Up * (24f + height) * Metres);
+    }
+
+    private void ArmFigure(PlayerModel pm, StageDef.Figure f)
+    {
+        if (f.Weapon.Length == 0 || pm.TagWeaponMarker is not { } hand || _assets.LoadModel($"models/weapons/{f.Weapon}.md3") is not { } gun) return;
+        gun.Scale = Vector3.One * MenuState.Cvars.GetFloat("cl_player_weapon_scale");
+        hand.AddChild(gun);
+    }
+
+    /// <summary>Give a figure and its weapon materials that the scene's lamps can light. The caller colors them.</summary>
+    private List<ShaderMaterial> DressFigure(PlayerModel pm)
+    {
+        var made = new List<ShaderMaterial>();
         foreach (MeshInstance3D mi in Meshes(pm))
         {
             mi.CastShadow = GeometryInstance3D.ShadowCastingSetting.On;
             for (int s = 0; s < (mi.Mesh?.GetSurfaceCount() ?? 0); s++)
                 if (mi.GetActiveMaterial(s) is { } src && Relight(src, 0f, Vector3.Zero, forCharacter: true) is ShaderMaterial m)
                 {
-                    m.SetShaderParameter("shirt_color", new Color(f.Shirt[0], f.Shirt[1], f.Shirt[2]));
-                    m.SetShaderParameter("pants_color", new Color(f.Pants[0], f.Pants[1], f.Pants[2]));
-                    m.SetShaderParameter("glow_tint", new Vector3(f.GlowColor[0], f.GlowColor[1], f.GlowColor[2]) * f.Glow);
                     m.SetShaderParameter("metal", 0.65f);
                     m.SetShaderParameter("rough_dry", 0.72f);
                     m.SetShaderParameter("rough_gloss", 0.22f);
                     mi.SetSurfaceOverrideMaterial(s, m);
+                    made.Add(m);
                 }
         }
+        return made;
     }
 
     private void PoseFigure(PlayerModel pm, Entity body, StageDef.Figure f, float dt)

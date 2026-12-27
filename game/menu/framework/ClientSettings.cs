@@ -574,6 +574,8 @@ public static class ClientSettings
         PlayerAccount.RegisterDefaults(c); // menu_account_server
         c.Register("cl_menu_stage_quality", "2", save,
             "the battle scene behind the menu: 0 still pictures (loads no map), 1 low, 2 medium, 3 high");
+        c.Register("menu_stage_keep_warm", "1", save,
+            "keep the menu's battle scene in memory during a match, so that it is there at once afterwards (about 500 MB of video memory); 0 frees it and loads it again");
         // Paint weapon PICKUPS with their weapon's registry color (a two-tone base/icon duotone) and dropped
         // loot with the DROPPER's player colors (default ON). Port-only cosmetic: `set cl_weapon_item_colors 0`
         // restores the stock untinted item look. Read per frame by the ClientWorld item pass.

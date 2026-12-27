@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using Godot;
 using VortexArena.Common.Input;
+using VortexArena.Common.Gameplay;
+using VortexArena.Common.Menu;
 using VortexArena.Engine.Console;
 using VortexArena.Common.Diagnostics;
 using VortexArena.Game.Menu.Stage;
@@ -11,7 +13,8 @@ namespace VortexArena.Game.Menu.Vortex;
 /// <summary>
 /// The Vortex main menu: a bar of tabs along the top, a bar of key hints along the bottom, one <see cref="VxPage"/>
 /// between them, and the frozen battle scene (<see cref="MenuStage"/>) behind it all, whose camera moves to a spot of
-/// its own for each page. During a match the scene is not loaded and the match shows through a dark wash instead.
+/// its own for each page. The scene outlives this menu (<see cref="MenuStageHost"/>). During a match it is paused and the
+/// match shows through a dark wash instead.
 ///
 /// <para>It is an ordinary <see cref="MenuRoot"/> screen, so the older dialogs still open over it. Unlike them it is
 /// laid out in window pixels: it undoes the scaling MenuRoot gives its screens and sizes itself through <see cref="Vx"/>.</para>
@@ -142,7 +145,8 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
         s_transitioning = false;
         VortexArena.Game.Client.MenuAssetWarmer.NotifyResume();
         if (Menu is not null && IsInstanceValid(Menu)) Menu.VisibilityChanged -= SyncStage;
-        DropStage();
+        _stage = null;
+        MenuStageHost.Hide(this, StageEvent.Away);
         foreach (VxPage p in _pages.Values)
             if (IsInstanceValid(p) && !p.IsInsideTree()) p.Free();
         _pages.Clear();
@@ -272,7 +276,7 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
         string name = MenuColorCodes.Strip(MenuState.Cvars.GetString("_cl_name"));
         if (name.Length == 0) name = "Player";
         string model = MenuState.Cvars.GetString("_cl_playermodel");
-        if (model.Length == 0) model = "models/player/erebus.iqm";
+        if (model.Length == 0) model = ForgeModels.Default;
         Texture2D? face = MenuSkin.Image(model + "_" + (int)MenuState.Cvars.GetFloat("_cl_playerskin"));
         float w = Mathf.Min(Vx.Width(name, Vx.Face.Bold, 22f), Vx.F(260));
         string entry = Localization.Tr(PlayerAccount.Entry);
@@ -560,6 +564,7 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
     private void Step(int by, bool pages)
     {
         if (Alone(_page)) return;
+        if (pages && _page is ProfilePage profile) { profile.Step(by); return; }
         if (pages && _tab >= 0 && Tabs[_tab].Pages.Length > 1)
         {
             int n = Tabs[_tab].Pages.Length, sub = Mathf.PosMod(_sub + by, n);
@@ -602,6 +607,8 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
                 _swallowEscape = true;
                 GetViewport().SetInputAsHandled();
             }
+            // Outside a match Escape arrives at Back by itself; in one the shell would close the menu first.
+            else if (esc.Pressed && InMatch && _page is ProfilePage && !VortexArena.Game.Console.ConsoleState.IsOpen && _page.Back()) { _swallowEscape = true; GetViewport().SetInputAsHandled(); }
             else if (!esc.Pressed && _swallowEscape) { _swallowEscape = false; GetViewport().SetInputAsHandled(); }
         }
         if (OnTitle && _overlay is null && _popup is null && e is (InputEventKey { Pressed: true, Echo: false } or InputEventMouseButton { Pressed: true } or InputEventJoypadButton { Pressed: true }))
@@ -834,15 +841,18 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
 
     // ------------------------------------------------------------------------------------------------- scene
 
-    /// <summary>The battle scene lives exactly as long as this menu is on screen with no match behind it.</summary>
+    /// <summary>The battle scene is drawn exactly as long as this menu is on screen with no match behind it.</summary>
     private void SyncStage()
     {
-        bool want = _page is not ForgePage && Menu is { Visible: true, IsOpen: true } && !InMatch && MenuState.Vfs is not null && IsInsideTree() && !Replaced();
-        if (want == (_stage is not null))
+        bool shown = Menu is { Visible: true, IsOpen: true } && !InMatch && MenuState.Vfs is not null && IsInsideTree() && !Replaced();
+        if (shown && _page is not ForgePage)
+        {
+            _stage ??= MenuStageHost.Show(this, MenuState.Vfs!, _page?.Shot ?? "home");
             return;
-        if (!want) { DropStage(); return; }
-        _stage = new MenuStage { Name = "MenuStage", SharedVfs = MenuState.Vfs, StartShot = _page?.Shot ?? "home", Background = true, ProcessMode = ProcessModeEnum.Always };
-        AddChild(_stage);
+        }
+        _stage = null;
+        // The Player Forge has a stage of its own, and leads straight back.
+        MenuStageHost.Hide(this, shown ? StageEvent.Covered : StageEvent.Away);
     }
 
     /// <summary>
@@ -857,14 +867,9 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
         return false;
     }
 
-    private void DropStage()
-    {
-        if (_stage is null) return;
-        if (IsInstanceValid(_stage)) { _stage.Release(); _stage.QueueFree(); }
-        _stage = null;
-    }
-
     public bool HasScene => _stage is not null;
+    /// <summary>The scene behind the page, for pages that direct the player in it. Null in a match.</summary>
+    public MenuStage? Stage => IsInstanceValid(_stage) && MenuStageHost.Serves(this) ? _stage : null;
 
     /// <summary>What lies between the scene and the page: a gentle shade, or over a match a wash dark enough to read on.</summary>
     private sealed partial class Wash : Control

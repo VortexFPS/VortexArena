@@ -312,6 +312,10 @@ public partial class Shell : Node
         // the configuration and the --cvar pins and before anything of a level is loaded.
         Game.Client.NativeColour.ApplyAtBoot(MenuState.SharedAssets?.Assets);
 
+        // The scene behind the menu loads on another thread from here on, while everything below starts.
+        Menu.Stage.MenuStageHost.Attach(this);
+        Menu.Stage.MenuStageHost.PrepareEarly(BootsIntoMenu);
+
         WireCommandHooks();
 
         // Let the 2D overlays resolve content textures from the SHARED (session-lifetime) asset loader. NetGame
@@ -600,6 +604,14 @@ public partial class Shell : Node
         RunBootCommands();
     }
 
+    /// <summary>Nothing on the command line opens a match, a tool or a window of its own: what comes up is the main menu.</summary>
+    private bool BootsIntoMenu =>
+        !IsUnattended && !BootHost && !BootLegacyMenu && !CheckModels
+        && (string.IsNullOrWhiteSpace(DebugScreen) || DebugScreen.StartsWith("vortex:") && !DebugScreen.StartsWith("vortex:forge"))
+        && string.IsNullOrWhiteSpace(PlayDemoPath) && string.IsNullOrWhiteSpace(ConnectAddress) && string.IsNullOrWhiteSpace(LegacyConnectAddress)
+        && string.IsNullOrWhiteSpace(BootLegacyDemo) && string.IsNullOrWhiteSpace(BootLegacyMap) && string.IsNullOrWhiteSpace(BootMap)
+        && string.IsNullOrWhiteSpace(BootAnimLab) && string.IsNullOrWhiteSpace(BootModel) && string.IsNullOrWhiteSpace(BootMenuStage);
+
     // Set by `--menu-screen vortex:...`: a capture run must not have a notice over the page it asked for.
     private bool BootQuietMenu;
 
@@ -801,6 +813,8 @@ public partial class Shell : Node
         MenuCommand.BotStatus = () => _netGame?.ServerWorld?.NeuralStatus;
         MenuCommand.RefreshBotPolicy = () => _netGame?.ServerWorld?.RequestPolicyRefresh();
         MenuCommand._reaches = () => _legacyGame is { } stock ? stock.SettingReaches : null;
+        Menu.Vortex.ProfilePage.OnLegacyServer = () => _legacyGame is { DemoPath: null or "" };
+        Menu.Vortex.ProfilePage.LegacyIdentity = () => _legacyMenu?.IdentityStore;
 
         // QC m_goto(name, false): open OVER the menu, keep the menu open on close (nexposee/servers/profile/…).
         MenuCommand.OpenDialogOverlay = name => OpenMenuDialog(name, [], resumeOnClose: false);
@@ -935,6 +949,9 @@ public partial class Shell : Node
         MenuCommand.RefreshBotPolicy = null;
         MenuCommand.IsSpectating = MenuCommand.IsTeamplay = MenuCommand.IsWarmup = MenuCommand.IsRecording = null;
         MenuCommand.MatchInfo = null;
+        Menu.Vortex.ProfilePage.OnLegacyServer = null;
+        Menu.Vortex.ProfilePage.LegacyIdentity = null;
+        Menu.Stage.MenuStageHost.Shutdown();
 
         // Release static GPU caches cleanly before Godot's ObjectDB exit audit.
         Client.DpDynamicLightBuffer.ReleaseStaticResources();
@@ -1149,6 +1166,7 @@ public partial class Shell : Node
     public void StartMenuStage(string shot)
     {
         TeardownGame();
+        Menu.Stage.MenuStageHost.Drop();
         _menuStage = new Menu.Stage.MenuStage
         {
             Name = "MenuStage",

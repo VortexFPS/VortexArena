@@ -401,6 +401,9 @@ public sealed partial class NetGame : Node3D
     /// <see cref="Shell"/> forwards it to the in-game console.</summary>
     public event Action<string>? ConsolePrint;
 
+    /// <summary>The same for a line another player said, so that the console can keep chat apart.</summary>
+    public event Action<string>? ConsoleChat;
+
     /// <summary>The in-process listen-server world (host mode), or null on a pure <c>--connect</c> client. The
     /// console routes gameplay commands here directly when present (else over the remote string-command channel).</summary>
     public GameWorld? ServerWorld => _serverWorld;
@@ -603,6 +606,19 @@ public sealed partial class NetGame : Node3D
             Gametype: CurrentGametype() ?? "",
             Position: pos,
             Angles: ang);
+    }
+
+    /// <summary>The connection and the local player, for the console's inspector and watch strip.</summary>
+    public VortexArena.Engine.Console.ConsoleLiveStats GetConsoleLiveStats()
+    {
+        (string map, string mode, string server) = MatchInfo;
+        if (_client is not { } c)
+            return VortexArena.Engine.Console.ConsoleLiveStats.None with { InMatch = true, Map = map, Mode = mode };
+        (long bytesIn, long bytesOut) = c.PayloadBytes;
+        bool placed = c.LocalNetId != 0;
+        return new VortexArena.Engine.Console.ConsoleLiveStats(true, c.PingMs, c.PacketLossPercent, bytesIn, bytesOut,
+            server.Length > 0 ? server : _isListenServer ? "this computer" : "", map, mode,
+            placed ? c.PredictedOrigin : null, placed ? c.PredictedVelocity : null);
     }
 
     /// <summary>This match's live texture/material facade, for diagnostics that inventory the ACTIVE caches
@@ -3163,7 +3179,8 @@ public sealed partial class NetGame : Node3D
         if (_sharedCvars is { } clientCvars)
             _client.ReplicatedCvarSource = clientCvars.GetString;
         // Relay server console output (clc_stringcmd replies / notices) to the in-game console via the Shell.
-        _client.PrintReceived += s => ConsolePrint?.Invoke(VortexArena.Engine.Console.ChatFormatting.ToConsoleLine(s));
+        _client.PrintReceived += s => (ChatFormatting.ParseMessage(s).IsChatMask ? ConsoleChat : ConsolePrint)
+            ?.Invoke(ChatFormatting.ToConsoleLine(s));
         if (!_dedicatedSlim)
         {
             var noticeLayer = new CanvasLayer { Name = "JoinNotices", Layer = 5 };

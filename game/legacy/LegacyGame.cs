@@ -224,6 +224,26 @@ public partial class LegacyGame : Node
     public (string Map, string Gametype, string Server) MatchInfo =>
         (_session?.State.WorldBaseName ?? "", ProgramGametype(), IsLocal || DemoPath is { Length: > 0 } ? "" : Address);
 
+    // What this session's datagrams have held, for the console's inspector.
+    private long _bytesIn, _bytesOut;
+
+    /// <summary>The connection and the local player, for the console's inspector and watch strip. Ping and packet
+    /// loss stay unknown: the legacy client does not measure them.</summary>
+    public VortexArena.Engine.Console.ConsoleLiveStats GetConsoleLiveStats()
+    {
+        (string map, string mode, string server) = MatchInfo;
+        bool wire = DemoPath is not { Length: > 0 };
+        var state = _session?.State;
+        bool placed = state is { PlayerEntity: > 0 };
+        System.Numerics.Vector3 origin = default;
+        if (placed)
+            state!.GetNetworkEntityPose(state.PlayerEntity, out origin, out _);
+        return new VortexArena.Engine.Console.ConsoleLiveStats(true, -1, -1f, wire ? _bytesIn : -1, wire ? _bytesOut : -1,
+            server.Length > 0 ? server : IsLocal ? "this computer" : "", map, mode,
+            placed ? origin : null,
+            placed ? new System.Numerics.Vector3(state!.InterpolatedVelocity.X, state.InterpolatedVelocity.Y, state.InterpolatedVelocity.Z) : null);
+    }
+
     // main.qh "entity gametype": the registered mode the server told the program; its .mdl is the short name ("ctf").
     private string ProgramGametype()
     {
@@ -478,6 +498,7 @@ public partial class LegacyGame : Node
             if (_session is null || _transport is null) return;
             foreach (byte[] datagram in _session.KeepAlive(Now))
             {
+                _bytesOut += datagram.Length;
                 _transport.Send(datagram);
                 _keepAlives++;
             }
@@ -1463,6 +1484,7 @@ public partial class LegacyGame : Node
         }
         for (int i = 0; i < MaxDatagramsPerFrame && transport.TryReceive(out byte[] datagram); i++)
         {
+            _bytesIn += datagram.Length;
             session.Receive(datagram, now);
             if (_traceInstalled) CloseTracedCommand(-1);
             if (_shutDown || _failed) return;
@@ -1485,7 +1507,10 @@ public partial class LegacyGame : Node
         // A recording has its own view angles and takes no input.
         LegacyInput input = session.State.IsDemo ? default : SampleInput(session, (float)delta);
         foreach (byte[] datagram in session.Frame(now, input))
+        {
+            _bytesOut += datagram.Length;
             transport.Send(datagram);
+        }
 
         if (!CheckConnection(session, now, frameStartedAt)) return;
         LegacyPerfLog.Part(LegacyPerfLog.Send);

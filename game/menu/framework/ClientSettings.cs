@@ -319,6 +319,20 @@ public static class ClientSettings
         c.Register("scr_conscroll3_x", "0", save, "scroll speed of gfx/conback3 in x direction");
         c.Register("scr_conscroll3_y", "0", save, "scroll speed of gfx/conback3 in y direction");
         c.Register("con_textsize", "8", save, "console text size in virtual 2D pixels");
+        c.Register("con_autocomplete_drawer", "1", save,
+            "show a list of matching cvars and commands above the console input while typing; when 0, Tab prints " +
+            "the matches into the console instead");
+        c.Register("con_timestamps", "0", save,
+            "show when each console line arrived, in local time: 0 = off, 1 = seconds, 2 = milliseconds");
+        c.Register("con_inspector", "0", save,
+            "show live frame, network and cvar panels on the right side of the console");
+        c.Register("con_watchbar", "1", save,
+            "show the strip of pinned values and macro buttons above the console input; it takes no room while " +
+            "nothing is pinned");
+        c.Register(VortexArena.Engine.Console.ConsolePins.WatchesCvar, "", save,
+            "what the console's strip watches, separated by spaces (use the `pin` and `unpin` commands)");
+        c.Register(VortexArena.Engine.Console.ConsolePins.MacrosCvar, "", save,
+            "the macro buttons on the console's strip (use the `macro` and `unmacro` commands)");
         c.Register("con_closeontoggleconsole", "1", save,
             "allows toggleconsole binds to close the console as well; when set to 2, this even works when not " +
             "at the start of the line in console input");

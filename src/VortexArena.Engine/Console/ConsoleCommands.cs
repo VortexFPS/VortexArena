@@ -82,6 +82,7 @@ public sealed class ConsoleCommands
         _clear = clear;
         _localRouter = localRouter;
         _remoteSender = remoteSender;
+        Pins = new ConsolePins(cvars);
 
         Register();
 
@@ -90,7 +91,15 @@ public sealed class ConsoleCommands
         // because the overlay should have one obvious place to reach it. Its filesystem/map/key hooks are wired
         // by the host afterwards; without them it still does the full command/cvar/alias completion.
         Completion = new CommandCompletion(interp, cvars, InterpreterBuiltins, InterpreterBuiltinHelp);
+        Completion.ArgumentNames["pin"] = () => ConsolePins.BuiltinWatches
+            .Concat(_cvars.Names.Where(n => !_cvars.IsPrivate(n))).ToList();
+        Completion.ArgumentNames["unpin"] = () => Pins.Watches.Append("all").ToList();
+        Completion.ArgumentNames["macro"] = Completion.ArgumentNames["unmacro"] =
+            () => Pins.Macros.Select(m => m.Name).ToList();
     }
+
+    /// <summary>The console strip's watches and macros (<c>pin</c>, <c>macro</c>).</summary>
+    public ConsolePins Pins { get; }
 
     /// <summary>Tab completion over this console's commands, cvars and aliases (DP <c>Con_CompleteCommandLine</c>).
     /// Wire its <see cref="CommandCompletion.FileSearch"/>/<see cref="CommandCompletion.MapNames"/>/
@@ -234,6 +243,16 @@ public sealed class ConsoleCommands
             "say what a name is (command, alias, cvar), or which mounted pack provides a file: which <name or path>");
         _interp.RegisterCommand("history", CmdHistory,
             "list the console input history; `history -c` clears it, `history <n>` shows the last n lines");
+        _interp.RegisterCommand("pin", CmdPin,
+            "keep a cvar or a live number in view on the console's watch strip: pin <cvar|fps|ping|pos|vel|map>; " +
+            "alone, lists what is pinned");
+        _interp.RegisterCommand("unpin", CmdUnpin,
+            "take a watch off the console's strip: unpin <name|all>");
+        _interp.RegisterCommand("macro", CmdMacro,
+            "put a button that runs commands on the console's strip: macro <name> <command...>, with several " +
+            "commands in quotes: macro reset \"slowmo 1; god\"; macro <name> shows one, macro alone lists them");
+        _interp.RegisterCommand("unmacro", CmdUnmacro,
+            "remove a macro button from the console's strip: unmacro <name>");
 
         // route everything else (a gameplay/client command like kill/say/team) to the live game, and persist
         // `seta` to the user config the way DP's CVAR_SAVE flag does.
@@ -562,9 +581,10 @@ public sealed class ConsoleCommands
         Row("saveconfig [file]", "save cvars & binds", "which <name>", "what a name or file is");
         Row("connect <addr>", "join a server", "reconnect", "rejoin last server");
         Row("map / changelevel", "load a map", "lsmaps / maplist", "list or edit maps");
+        Row("pin <name>", "watch a value", "macro <name> <cmd>", "add a command button");
         Row("rcon <cmd>", "remote server admin", "condump [file]", "save this scrollback");
         _print("Keys: ^3Tab^7 complete · ^3Up^7/^3Down^7 history · ^3Ctrl+R^7 search history · " +
-               "^3Shift+Tab^7 previous match · ^3PgUp^7/^3PgDn^7 scroll · ^3Ctrl+L^7 clear · ^3Ctrl+-^7/^3Ctrl+=^7 text size");
+               "^3Shift+Tab^7 previous match · ^3Ctrl+F^7 filter · ^3Ctrl+I^7 inspector · ^3PgUp^7/^3PgDn^7 scroll · ^3Ctrl+L^7 clear · ^3Ctrl+-^7/^3Ctrl+=^7 text size");
     }
 
     // =============================================================================================
@@ -772,6 +792,57 @@ public sealed class ConsoleCommands
         if (h.Count == 0)
             _print("(no command history yet)");
     }
+
+    // =============================================================================================
+    //  the watch strip (pin / unpin / macro / unmacro)
+    // =============================================================================================
+
+    private void CmdPin(IReadOnlyList<string> a)
+    {
+        if (a.Count >= 2)
+        {
+            for (int i = 1; i < a.Count; i++)
+                _print(Pins.Pin(a[i]));
+            return;
+        }
+        _print(Pins.Watches.Count == 0
+            ? "Nothing is pinned. usage: pin <cvar|" + string.Join('|', ConsolePins.BuiltinWatches) + ">"
+            : "Pinned: ^3" + string.Join("^7, ^3", Pins.Watches));
+    }
+
+    private void CmdUnpin(IReadOnlyList<string> a)
+    {
+        if (a.Count < 2) { _print("usage: unpin <name|all>"); return; }
+        for (int i = 1; i < a.Count; i++)
+            _print(Pins.Unpin(a[i]));
+    }
+
+    private void CmdMacro(IReadOnlyList<string> a)
+    {
+        if (a.Count < 2)
+        {
+            foreach (ConsoleMacro macro in Pins.Macros)
+                _print($"^3{macro.Name}^7: {macro.Body}");
+            if (Pins.Macros.Count == 0)
+                _print("There are no macros. usage: macro <name> <command...>");
+            return;
+        }
+        if (a.Count == 2)
+        {
+            _print(Pins.FindMacro(a[1]) is { } found
+                ? $"^3{found.Name}^7: {found.Body}" : $"macro: there is no macro \"{a[1]}\".");
+            return;
+        }
+        // One word is a whole command line in quotes. Several are one command, whose own quotes the interpreter
+        // took off, so they go back where they mattered.
+        _print(Pins.SetMacro(a[1], a.Count == 3 ? a[2] : string.Join(' ', a.Skip(2).Select(QuoteIfNeeded))));
+    }
+
+    private void CmdUnmacro(IReadOnlyList<string> a)
+        => _print(a.Count < 2 ? "usage: unmacro <name>" : Pins.RemoveMacro(a[1]));
+
+    private static string QuoteIfNeeded(string word)
+        => word.Length == 0 || word.IndexOfAny(new[] { ' ', '\t', ';', '"' }) >= 0 ? QuoteArg(word) : word;
 
     // =============================================================================================
     //  binds (DP bind / unbind / unbindall / bindlist over the shared BindTable)

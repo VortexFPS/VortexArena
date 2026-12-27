@@ -108,6 +108,13 @@ public sealed class ClientNet : IDisposable
     /// remote one. Distinct from the server-side antilag RTT (which the server measures from the snapshot echo).</summary>
     public int PingMs => _transport.RoundTripMs();
 
+    /// <summary>Packet loss to the server in percent, as ENet measures it; -1 when not connected.</summary>
+    public float PacketLossPercent
+        => _transport.DbgEnetStats().Loss is >= 0 and var loss ? (float)(loss / 65536.0 * 100.0) : -1f;
+
+    /// <summary>Payload bytes received and sent on this connection.</summary>
+    public (long In, long Out) PayloadBytes => (_transport.PayloadBytesIn, _transport.PayloadBytesOut);
+
     /// <summary>The current predicted local origin (Quake space) — what the camera follows.</summary>
     // ---- DP cl_movement / cl_nolerp (r16 A/B switches) -------------------------------------------------
     // UseClientMovement=false (DP `cl_movement 0`): the VIEW rides the server-authoritative owner state —

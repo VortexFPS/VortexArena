@@ -344,6 +344,8 @@ public partial class Shell : Node
             IsHosting = () => _netGame?.ServerWorld is not null || _legacyGame is { IsLocal: true, Ended: false },
             RconTargetResolver = ResolveRconTarget,
             IsPlayingLegacyDemo = () => _legacyGame?.DemoPath is { Length: > 0 },
+            LiveStats = () => _netGame?.GetConsoleLiveStats() ?? _legacyGame?.GetConsoleLiveStats()
+                ?? VortexArena.Engine.Console.ConsoleLiveStats.None,
             AnswerNamePrompt = allow =>
             {
                 if (_menu?.Current is not DialogUid2Name prompt || !prompt.IsVisibleInTree())
@@ -1749,7 +1751,10 @@ public partial class Shell : Node
             }
             ReturnToMainMenu();
         };
-        legacy.ConsolePrint += line => _console.Print(VortexArena.Engine.Console.ChatFormatting.ToConsoleLine(line));
+        legacy.ConsolePrint += line => _console.Print(VortexArena.Engine.Console.ChatFormatting.ToConsoleLine(line),
+            VortexArena.Engine.Console.ChatFormatting.ParseMessage(line).IsChatMask
+                ? VortexArena.Common.Diagnostics.ConsoleChannel.Chat
+                : VortexArena.Common.Diagnostics.ConsoleChannel.Legacy);
         _legacyGame = legacy;
 
         await WaitForFramePainted();
@@ -1813,7 +1818,7 @@ public partial class Shell : Node
         {
             Name = "LegacyMenu",
             DataDirectory = dataDir,
-            ConsolePrint = _console.Print,
+            ConsolePrint = line => _console.Print(line, VortexArena.Common.Diagnostics.ConsoleChannel.Legacy),
             ConnectRequested = ConnectToLegacyServer,
             DisconnectRequested = () => { if (_legacyGame is not null) ReturnToMainMenu(); },
             QuitRequested = () => GetTree().Quit(),
@@ -2091,6 +2096,7 @@ public partial class Shell : Node
     {
         net.RunCommand = MenuState.Interp!.ExecuteLine;
         net.ConsolePrint += _console.Print;
+        net.ConsoleChat += line => _console.Print(line, VortexArena.Common.Diagnostics.ConsoleChannel.Chat);
         net.OnMatchWelcome = (data, show) =>
         {
             if (_netGame != net)

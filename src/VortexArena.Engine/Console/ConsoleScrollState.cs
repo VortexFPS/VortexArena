@@ -71,6 +71,14 @@ public sealed class ConsoleScrollState
         UnreadLines = 0;
     }
 
+    /// <summary>Freeze a view that was just rebuilt, with <paramref name="unread"/> lines below the place it was
+    /// frozen at.</summary>
+    public void Hold(int unread)
+    {
+        IsFrozen = true;
+        UnreadLines = Math.Max(0, unread);
+    }
+
     /// <summary>
     /// How many of the oldest lines to drop now, given <paramref name="lineCount"/> held. While frozen, never
     /// line <paramref name="firstVisibleLine"/> or anything after it, unless the hard limit is passed.

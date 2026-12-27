@@ -112,6 +112,7 @@ public partial class ConsoleOverlay : CanvasLayer
     private Action<string>? _cvarChangedSub;     // CvarService.Changed handler watching `developer`
     private int _renderedDeveloper = -1;         // dev level the scrollback was last rendered at
     private bool _eatEscapeRelease;              // true between the Escape press we consumed and its matching release
+    private readonly int _mainThread = System.Environment.CurrentManagedThreadId;
     private bool _exiting;                       // suppresses deferred log appends once tree teardown begins
 
     // Last applied style, so the per-frame refresh only touches the theme when something actually changed.
@@ -200,6 +201,7 @@ public partial class ConsoleOverlay : CanvasLayer
         };
         RegisterHostCommands(interp);
         WireCompletionSources(_commands.Completion);
+        WirePanels();
 
         // The console-surface commands need things only the overlay owns: the rendered scrollback (condump),
         // somewhere to write it, and the live input history.
@@ -227,6 +229,9 @@ public partial class ConsoleOverlay : CanvasLayer
         {
             if (string.Equals(name, "developer", StringComparison.Ordinal))
                 Callable.From(RebuildScrollback).CallDeferred();
+            if (name.StartsWith("con_", StringComparison.Ordinal))
+                _panelCvarsDirty = true;
+            _inspector.MarkCvarsChanged();
         };
         cvars.Changed += _cvarChangedSub;
 
@@ -1110,10 +1115,18 @@ public partial class ConsoleOverlay : CanvasLayer
         _output.SetAnchorsPreset(Control.LayoutPreset.FullRect);
         _output.GetVScrollBar().ValueChanged += OnScrollbarMoved;
 
-        // The scrollback and the jump button floating over its bottom-right corner share one cell of the column.
-        var outputArea = new Control { Name = "ConsoleOutputArea", SizeFlagsVertical = Control.SizeFlags.ExpandFill };
+        // The text on the left, the inspector and the filter rail on the right: they take width, never height.
+        var body = new HBoxContainer { Name = "ConsoleBody", SizeFlagsVertical = Control.SizeFlags.ExpandFill };
+        body.AddThemeConstantOverride("separation", (int)SideGap);
+        vbox.AddChild(body);
+
+        // The scrollback and the jump button floating over its bottom-right corner share one cell of the row.
+        var outputArea = new Control { Name = "ConsoleOutputArea", SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
         outputArea.MouseFilter = Control.MouseFilterEnum.Pass;
-        vbox.AddChild(outputArea);
+        body.AddChild(outputArea);
+        _outputArea = outputArea;
+        BuildSidePanels(body);
+        BuildWatchBar(vbox);
         outputArea.AddChild(_output);
 
         _jumpButton = MakeButton("ConsoleJump", _scroll.BadgeText, "Go to the newest line and follow new output (Ctrl+End)",
@@ -1131,6 +1144,7 @@ public partial class ConsoleOverlay : CanvasLayer
         var inputRow = new HBoxContainer { Name = "ConsoleInputRow" };
         inputRow.AddThemeConstantOverride("separation", 0);
         vbox.AddChild(inputRow);
+        _inputRow = inputRow;
 
         _prompt = new Label { Name = "ConsolePrompt", Text = "]" };
         _prompt.AddThemeColorOverride("font_color", new Color(0.55f, 0.78f, 1f));
@@ -1160,6 +1174,7 @@ public partial class ConsoleOverlay : CanvasLayer
                 _output.Deselect();
         };
         inputRow.AddChild(_input);
+        BuildDrawer();
 
         // DP draws `engineversion` in red on the console's LAST line, below the input (Con_DrawConsole). The
         // action buttons use the empty left end of that line.
@@ -1184,32 +1199,7 @@ public partial class ConsoleOverlay : CanvasLayer
     /// <summary>A small flat console button. It never takes keyboard focus, so the input line keeps it.</summary>
     private Button MakeButton(string name, string text, string tooltip, Action pressed, bool prominent = false)
     {
-        var button = new Button
-        {
-            Name = name,
-            Text = text,
-            TooltipText = tooltip,
-            FocusMode = Control.FocusModeEnum.None,
-        };
-        var accent = new Color(0.36f, 0.78f, 1f);
-        StyleBoxFlat Box(float fill)
-        {
-            var box = new StyleBoxFlat
-            {
-                BgColor = prominent ? new Color(0.05f, 0.12f + fill * 0.3f, 0.22f + fill * 0.4f, 0.94f) : new Color(accent, fill),
-                BorderColor = new Color(accent, prominent ? 0.8f : 0.25f),
-            };
-            box.SetBorderWidthAll(1);
-            box.SetCornerRadiusAll(3);
-            box.ContentMarginLeft = box.ContentMarginRight = prominent ? 10f : 7f;
-            box.ContentMarginTop = box.ContentMarginBottom = prominent ? 4f : 0f;
-            return box;
-        }
-        button.AddThemeStyleboxOverride("normal", Box(0.06f));
-        button.AddThemeStyleboxOverride("hover", Box(0.22f));
-        button.AddThemeStyleboxOverride("pressed", Box(0.36f));
-        foreach (string state in new[] { "font_color", "font_hover_color", "font_pressed_color" })
-            button.AddThemeColorOverride(state, prominent ? new Color(0.75f, 0.93f, 1f) : new Color(0.68f, 0.8f, 0.92f));
+        Button button = ConsoleLook.Style(new Button { Name = name, Text = text, TooltipText = tooltip }, prominent);
         button.Pressed += pressed;
         _buttons.Add(button);
         return button;
@@ -1244,6 +1234,7 @@ public partial class ConsoleOverlay : CanvasLayer
         _background.Advance(delta);
         AdvanceJump(delta);
         UpdateJumpButton();
+        UpdatePanels();
         RefreshGhost();
         if (_copiedLeft > 0 && (_copiedLeft -= delta) <= 0)
             _copyButton.Text = CopyCaption;
@@ -1253,12 +1244,13 @@ public partial class ConsoleOverlay : CanvasLayer
     private void RefreshGhost()
     {
         string line = _input.Text;
-        int caret = _input.CaretColumn;
+        // While a line of the drawer is chosen, that is what the keys take; the faint text would say otherwise.
+        int caret = _drawer is { IsOpen: true, Navigated: true } ? -1 : _input.CaretColumn;
         if (caret == _ghostCaret && line == _ghostLine)
             return;
         _ghostLine = line;
         _ghostCaret = caret;
-        _input.SetGhost(_commands?.Completion.Ghost(line, caret, _history.Lines) ?? "");
+        _input.SetGhost(caret < 0 ? "" : _commands?.Completion.Ghost(line, caret, _history.Lines) ?? "");
     }
 
     /// <summary>Take the suggestion into the line. False when there is none, so the key does its usual job.</summary>
@@ -1312,15 +1304,12 @@ public partial class ConsoleOverlay : CanvasLayer
         foreach (Button button in _buttons)
             ApplyFont(button, "font", "font_size", mono, fontPx);
 
-        // Tell the completion engine how wide the console is in characters, so its packed columns (DP
+        // Tell the completion engine how wide the text area is in characters, so its packed columns (DP
         // Con_DisplayList) wrap where the text actually wraps.
+        float charWidth = Math.Max(1f, MeasureCharWidth(mono, fontPx));
+        float sides = StylePanels(mono is not null ? mono : ThemeDB.FallbackFont, fontPx, charWidth, vp.X - 16f);
         if (_commands is not null)
-        {
-            float charWidth = MeasureCharWidth(mono, fontPx);
-            _commands.Completion.LineWidth = charWidth > 0.5f
-                ? Math.Clamp((int)((vp.X - 16f) / charWidth), 20, 400)
-                : 80;
-        }
+            _commands.Completion.LineWidth = Math.Clamp((int)((vp.X - 16f - sides) / charWidth), 20, 400);
     }
 
     private static void ApplyFont(Control c, string fontName, string sizeName, FontFile? font, int px)
@@ -1413,9 +1402,14 @@ public partial class ConsoleOverlay : CanvasLayer
             return;
 
         // While open, Escape closes the console (instead of opening the pause menu — Shell never sees it).
+        // One thing at a time: first out of a text box on the side, then the drawer, then the console itself.
+        LineEdit? otherEditor = OtherEditor();
         if (@event is InputEventKey { Pressed: true, Echo: false, Keycode: Key.Escape })
         {
-            Close();
+            if (otherEditor is not null)
+                LeaveEditor(otherEditor);
+            else if (_drawer?.Dismiss() != true)
+                Close();
             _eatEscapeRelease = true;        // consume the matching release so Shell's release-edge toggle no-ops
             GetViewport().SetInputAsHandled();
             return;
@@ -1426,6 +1420,25 @@ public partial class ConsoleOverlay : CanvasLayer
         if (@event is InputEventKey { Pressed: true, AltPressed: false } key)
         {
             bool command = key.IsCommandOrControlPressed();
+            if (command && !key.ShiftPressed && !key.Echo && key.Keycode is Key.F or Key.I)
+            {
+                if (key.Keycode == Key.I)
+                {
+                    ToggleInspector();
+                    _input.GrabFocus();        // the box being typed in may be about to disappear
+                }
+                else
+                {
+                    _search.GrabFocus();
+                    _search.SelectAll();
+                }
+                GetViewport().SetInputAsHandled();
+                return;
+            }
+            // The box on the side does its own copying and pasting, except that with nothing selected in it Copy
+            // means the text selected in the scrollback.
+            if (otherEditor is not null && (otherEditor.HasSelection() || !(command && key.Keycode is Key.C or Key.Insert)))
+                return;
             if (command && key.Keycode is Key.C or Key.Insert)
             {
                 string selected = _input.HasSelection() ? _input.GetSelectedText() : _output.GetSelectedText();
@@ -1479,8 +1492,9 @@ public partial class ConsoleOverlay : CanvasLayer
         SetProcess(true);
         ConsoleState.IsOpen = true;               // freezes the play path's polled input + fires release-all
         MouseCapture.SetWantCapture(false);        // free the cursor for typing (focus-gated in MouseCapture)
-        _input.Clear();
+        PutText("", 0);
         RefreshStyle(force: true);
+        OpenPanels();
         FollowOutput();
         UpdateJumpButton();
         _input.GrabFocus();
@@ -1490,6 +1504,8 @@ public partial class ConsoleOverlay : CanvasLayer
     {
         if (!IsOpen)
             return;
+        OtherEditor()?.ReleaseFocus();
+        ClosePanels();
         _panel.Visible = false;
         SetProcess(false);
         VortexArena.Game.Client.CanvasLayerDetach.SetActive(this, false);
@@ -1513,15 +1529,26 @@ public partial class ConsoleOverlay : CanvasLayer
     /// shouldn't gain a header at developer 1+.</summary>
     public void Print(string line) => Log.Help(line ?? "");
 
+    /// <summary>The same for a line whose channel the caller knows, instead of one guessed from its text.</summary>
+    public void Print(string line, ConsoleChannel channel) => Log.Help(line ?? "", channel);
+
     /// <summary>Clear the visible scrollback (the <c>clear</c> command). The Log buffer is preserved so
     /// reopening the console after `clear` still shows the history — matches DP's <c>con_clear</c> which
     /// scrolls past, not erases the journal.</summary>
     public void Clear()
     {
+        _store.Clear();
+        _hits = 0;
+        ClearView();
+        FollowOutput();
+    }
+
+    private void ClearView()
+    {
         _movingScroll = true;
         _output.Clear();
+        _paragraphs.Clear();
         _movingScroll = false;
-        FollowOutput();
     }
 
     /// <summary>Live handler installed on <see cref="Log.EntryRecorded"/>: render the entry at the current dev
@@ -1530,17 +1557,19 @@ public partial class ConsoleOverlay : CanvasLayer
     {
         if (_exiting)
             return;
+        // Asked here and not below: by then the command has finished. Another thread's line is nobody's reply.
+        bool isReply = _executing && System.Environment.CurrentManagedThreadId == _mainThread;
         Callable.From(() =>
         {
-            if (_exiting)
-                return;
+            if (_exiting || entry.Sequence <= _renderedThrough)
+                return;                        // the second: a full render since then has it already
             int dev = CurrentDeveloper();
             if (!Log.IsVisibleAt(entry.Level, dev))
                 return;
             string? rendered = Log.Render(entry, dev);
             if (rendered is null)
                 return;
-            AppendBuffer(Log.ToBBCode(entry.Level, rendered));
+            AddLine(entry, rendered, isReply, live: true);
         }).CallDeferred();
     }
 
@@ -1554,21 +1583,24 @@ public partial class ConsoleOverlay : CanvasLayer
         int dev = CurrentDeveloper();
         if (dev == _renderedDeveloper && _output.GetParagraphCount() > 0)
             return; // nothing to do — already at this level and scrollback isn't empty
-        Clear();
-        AppendBuffer("[color=#888888]VortexArena console. [/color][color=#cccccc]help[/color]" +
-                     "[color=#888888] for a hint, [/color][color=#cccccc]search <words>[/color]" +
-                     "[color=#888888] to find a setting, [/color][color=#cccccc]`[/color]" +
-                     "[color=#888888] to close. developer = [/color][color=#cccccc]" + dev.ToString() +
-                     "[/color][color=#888888].[/color]");
-        foreach (LogEntry e in Log.BufferSnapshot())
+        bool first = _renderedDeveloper < 0;
+        IReadOnlyList<LogEntry> entries = Log.BufferSnapshot();
+        _store.Reload(keepUnread: !first, fill: () =>
         {
-            if (!Log.IsVisibleAt(e.Level, dev))
-                continue;
-            string? rendered = Log.Render(e, dev);
-            if (rendered is null)
-                continue;
-            AppendBuffer(Log.ToBBCode(e.Level, rendered));
-        }
+            AddLine(new LogEntry(LogLevel.Help, "", "", "", 0, "", channel: ConsoleChannel.System, timeUtc: DateTime.UtcNow),
+                "^8VortexArena console. ^7help^8 for a hint, ^7search <words>^8 to find a setting, ^7`^8 to close. " +
+                $"developer = ^7{dev}^8.", isReply: false, live: false);
+            foreach (LogEntry e in entries)
+            {
+                _renderedThrough = Math.Max(_renderedThrough, e.Sequence);
+                if (Log.IsVisibleAt(e.Level, dev) && Log.Render(e, dev) is string rendered)
+                    AddLine(e, rendered, isReply: false, live: false);
+            }
+        });
+        ClearView();
+        _heldId = 0;
+        _scroll.Resume();
+        RebuildView();
         _renderedDeveloper = dev;
     }
 
@@ -1627,20 +1659,6 @@ public partial class ConsoleOverlay : CanvasLayer
         return sb.ToString();
     }
 
-    /// <summary>Append one already-BBCode-formatted line, trimming the oldest paragraphs past the cap.</summary>
-    private void AppendBuffer(string bbcode)
-    {
-        if (_exiting || _output == null || !GodotObject.IsInstanceValid(_output))
-            return; // a deferred log line raced node teardown
-        // Balance every [color] tag within its own paragraph before appending so Godot 4.6.x's
-        // RemoveParagraph(0) never has to reparent nested items out of an open cross-paragraph ItemColor
-        // (which strands siblings via subitems.clear() and leaks RichTextLabel::Item RIDs at exit).
-        string balanced = Log.BalanceColorTagsPerLine(LiftColors(bbcode));
-        _output.AppendText(balanced + "\n");
-        _scroll.OnAppended(balanced.AsSpan().Count('\n') + 1);
-        TrimScrollback();
-    }
-
     /// <summary>
     /// Drop the oldest lines past the cap. When the view is frozen the text being read must not move: lines are
     /// only taken from above it, and the scroll offset is reduced by exactly their height.
@@ -1663,6 +1681,7 @@ public partial class ConsoleOverlay : CanvasLayer
         _movingScroll = true;
         for (int i = 0; i < remove; i++)
             _output.RemoveParagraph(0);
+        _paragraphs.TrimStart(remove);
         if (_scroll.IsFrozen)
         {
             _output.GetContentHeight();        // lays the text out again now, so the scrollbar has its new range
@@ -1705,13 +1724,33 @@ public partial class ConsoleOverlay : CanvasLayer
             return;
         _jumpProgress = -1;
         VScrollBar bar = _output.GetVScrollBar();
+        bool wasFrozen = _scroll.IsFrozen;
         _scroll.OnScrolled(value, bar.MaxValue, bar.Page, LineHeight * 0.5);
+        _heldId = 0;                           // the user chose another place
+        if (_scroll.IsFrozen && !wasFrozen)
+            _frozenAtId = _store.LastId;
+        else if (wasFrozen && !_scroll.IsFrozen)
+            MarkShownSeen();
         if (_output.ScrollFollowing == _scroll.IsFrozen)
             _output.ScrollFollowing = !_scroll.IsFrozen;
     }
 
     /// <summary>Go to the newest line at once and follow new output.</summary>
     private void FollowOutput()
+    {
+        _heldId = 0;
+        FollowNow();
+        MarkShownSeen();
+    }
+
+    /// <summary>The newest line is in view, so what the chosen channel holds has been seen.</summary>
+    private void MarkShownSeen()
+    {
+        if (IsOpen && _filter.Words.Count == 0 && _filter.Channel is { } channel)
+            _store.MarkSeen(channel);
+    }
+
+    private void FollowNow()
     {
         _jumpProgress = -1;
         _scroll.Resume();
@@ -1727,6 +1766,8 @@ public partial class ConsoleOverlay : CanvasLayer
     private void JumpToBottom()
     {
         _scroll.Resume();
+        _heldId = 0;
+        MarkShownSeen();
         _jumpFrom = _output.GetVScrollBar().Value;
         _jumpProgress = 0;
     }
@@ -1786,6 +1827,9 @@ public partial class ConsoleOverlay : CanvasLayer
             return false;
         bool plain = !ctrl && !shift && !alt;
 
+        if (HandleDrawerKey(k, plain))
+            return true;
+
         // At the end of the line, the keys that would move the caret right take the suggestion drawn there.
         if ((plain && k.Keycode is Key.Right or Key.End || ctrl && !shift && k.Keycode == Key.E) && AcceptGhost())
             return true;
@@ -1813,7 +1857,7 @@ public partial class ConsoleOverlay : CanvasLayer
                 Fetch(_history.Last(_input.Text));
                 return true;
 
-            // ---- history search (DP Ctrl+R / Ctrl+Shift+R / Ctrl+F) ----
+            // ---- history search (DP Ctrl+R / Ctrl+Shift+R, and its Ctrl+F on Ctrl+Shift+F: plain Ctrl+F filters) ----
             // These POINT at a match and echo it without fetching, so repeating the key keeps walking; the next
             // Up/Down is what pulls the found line into the edit line.
             case Key.R when ctrl && shift:
@@ -1822,7 +1866,7 @@ public partial class ConsoleOverlay : CanvasLayer
             case Key.R when ctrl:
                 EchoHistoryMatch(_history.FindBackwards(_input.Text));
                 return true;
-            case Key.F when ctrl:
+            case Key.F when ctrl && shift:
                 PrintHistoryMatches(_input.Text);
                 return true;
 
@@ -1905,33 +1949,16 @@ public partial class ConsoleOverlay : CanvasLayer
     /// <summary>Run the typed line: echo it as DP does (<c>]command</c>), record it, and interpret it.</summary>
     private void Submit(string text)
     {
-        _input.Clear();
+        SetInputText("");
         if (string.IsNullOrWhiteSpace(text))
         {
             _history.Push("");        // resets the history cursor to "editing a fresh line"
             return;
         }
 
-        // DP Key_History_Push echoes the submitted line into the console buffer, so it survives a scrollback
-        // rebuild and shows up in `condump` — hence Print (the Log buffer) rather than a direct append.
-        // Dim, so that what was typed does not compete with what came back.
         FollowOutput();
-        Print("^5]^8" + Redact(text));
-        Remember(text);
-
-        if (_interp == null)
-        {
-            Print("console not initialised");
-            return;
-        }
-        try
-        {
-            _interp.ExecuteLine(text);
-        }
-        catch (Exception ex)
-        {
-            Log.Severe($"error: {ex.Message}");
-        }
+        // Remembered before it runs, so that `history` lists itself as it does in DP.
+        Execute(text, echoed: () => Remember(text));
     }
 
     /// <summary>The line with the value of any private cvar (<c>rcon_password</c>) masked.</summary>
@@ -1975,8 +2002,8 @@ public partial class ConsoleOverlay : CanvasLayer
             FollowOutput();            // the list is the answer to a key just pressed; do not print it out of sight
         foreach (string line in o.Output)
             Print(line);
-        _input.Text = o.Line;
-        _input.CaretColumn = Math.Clamp(o.Caret, 0, o.Line.Length);
+        _drawer?.Close();
+        PutText(o.Line, o.Caret);
     }
 
     private void Backspace()
@@ -1984,8 +2011,7 @@ public partial class ConsoleOverlay : CanvasLayer
         int caret = _input.CaretColumn;
         if (caret <= 0)
             return;
-        _input.Text = _input.Text.Remove(caret - 1, 1);
-        _input.CaretColumn = caret - 1;
+        SetInput((_input.Text.Remove(caret - 1, 1), caret - 1));
     }
 
     /// <summary>
@@ -2008,6 +2034,7 @@ public partial class ConsoleOverlay : CanvasLayer
         }
         _input.InsertTextAtCaret(flat);
         _output.Deselect();
+        RefreshDrawer();
     }
 
     /// <summary>DP Ctrl+= / Ctrl+-: step <c>con_textsize</c> within its 1..128 bounds.</summary>
@@ -2030,16 +2057,18 @@ public partial class ConsoleOverlay : CanvasLayer
         RefreshStyle(force: true);
     }
 
+    /// <summary>An editing key changed the line: the drawer follows, as it does when typing.</summary>
     private void SetInput((string Text, int Caret) edit)
     {
-        _input.Text = edit.Text;
-        _input.CaretColumn = edit.Caret;
+        PutText(edit.Text, edit.Caret);
+        RefreshDrawer();
     }
 
+    /// <summary>The whole line was replaced (history, clearing): no list pops up over it.</summary>
     private void SetInputText(string s)
     {
-        _input.Text = s;
-        _input.CaretColumn = s.Length;
+        _drawer?.Close();
+        PutText(s, s.Length);
     }
 
     // =============================================================================================

@@ -142,7 +142,7 @@ public partial class FrameProfiler : CanvasLayer
           // The two session-lifetime overlays that tick outside a match as well as inside it: the engine screen
           // overlay (showfps — DP draws it from SCR_DrawScreen, so it exists at the menu too) and the drop-down
           // console (which early-outs while closed, but animates its scrolling conback layers while open).
-          "engineoverlay", "console",
+          "engineoverlay", "console", "console.inspector",
           // The mod sandbox: one call into the guest per frame (specs/modding.md). No-op with no mod loaded,
           // but a loaded mod may legitimately spend its whole frame budget here, and that must show as its
           // own line rather than as proc:other.
@@ -267,6 +267,9 @@ public partial class FrameProfiler : CanvasLayer
     private bool _runRecovery;
 
     private long _sessionHitchCount;
+
+    /// <summary>Hitches recorded since the game started.</summary>
+    public long SessionHitchCount => _sessionHitchCount;
     // (P8) The class arrays count PRIMARIES only; recovery tails (a VSYNC/PRESENT hitch within 1 s of a primary
     // = the present queue draining that primary's backlog, hitch-resolution-2026-06-14 §1) are counted apart so
     // the census reads "N primaries" instead of drowning in the tail (102 of 179 in the 2026-07-02 session).

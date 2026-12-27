@@ -625,6 +625,10 @@ public abstract class NetTransport : IDisposable
         public bool IsConnecting => Loopback is null
             && Peer is not null && Peer.GetConnectionStatus() == MultiplayerPeer.ConnectionStatus.Connecting;
 
+        /// <summary>Payload bytes received and sent since connecting, without ENet's own headers and resends.</summary>
+        public long PayloadBytesIn { get; private set; }
+        public long PayloadBytesOut { get; private set; }
+
         private readonly NetPacketDelayQueue _sendLagQueue = new();
         private readonly NetPacketDelayQueue _recvLagQueue = new();
         private NetSimConfig _simCfg;
@@ -660,6 +664,7 @@ public abstract class NetTransport : IDisposable
         private void SendImmediate(int targetPeerId, int channel, ReadOnlySpan<byte> payload, bool reliable)
         {
             if (payload.IsEmpty) return;
+            PayloadBytesOut += payload.Length;
             if (Loopback is { } lb)
             {
                 if (!lb.Connected) return;
@@ -680,6 +685,7 @@ public abstract class NetTransport : IDisposable
 
         protected override void OnInboundPacket(int from, int channel, ReadOnlySpan<byte> payload)
         {
+            PayloadBytesIn += payload.Length;
             if (_simCfg.IsActive || _recvLagQueue.PendingCount > 0)
             {
                 bool reliable = channel == NetProtocol.ReliableChannel;

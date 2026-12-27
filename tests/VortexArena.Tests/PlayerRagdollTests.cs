@@ -438,4 +438,99 @@ public partial class PlayerRagdollTests
         Assert.True(lift < 1.0, $"stair corner injected {lift:0.00} lift units of energy");
         Assert.True(solver.Bodies[0].Velocity.X > -60f, $"catapulted backward: vel={solver.Bodies[0].Velocity}");
     }
+
+    [Fact]
+    public void Mid_jump_deaths_do_not_gain_upward_energy()
+    {
+        string[] models = { "erebus", "gak", "nyx", "pyria", "ignis", "seraphina", "umbra", "megaerebus" };
+        float[] jumpDelays = { 0.03f, 0.10f, 0.16f, 0.30f, 0.45f, 0.58f };
+        // Covers standing, running, strafing, backward, crouch-jump, high-speed blast, downward kick, and wall proximity
+        // (8 models * 6 jump phases * 7 scenarios = 336 combinations).
+        (string Label, Vector2 Move, float Speed, float YawRate, bool Crouch, Vector3 Kick, Vector3 Hit, Func<float, float>? FloorHeight)[] cases =
+        {
+            ("run-jump-chest", new(1, 0), 360f, 0f, false, new(-80, -40, 0), new(8, 0, 12), null),
+            ("run-jump-none", new(1, 0), 360f, 0f, false, new(0, 0, 0), new(0, 0, 0), null),
+            ("strafe-jump-side", new(0, 1), 360f, 90f, false, new(-40, -140, 20), new(0, 8, 8), null),
+            ("back-jump-head", new(-1, 0), 360f, 0f, false, new(-110, 0, 10), new(5, 0, 32), null),
+            ("crouch-jump", new(1, 0), 360f, 0f, true, new(-90, 30, 0), new(8, 2, 10), null),
+            ("stand-jump-down", new(0, 0), 0f, 0f, false, new(0, 0, -120), new(4, 0, 24), null),
+            // Jump toward a vertical wall (height 128 at x >= 210) so the body impacts wall + floor near takeoff/landing.
+            ("wall-jump", new(1, 0), 360f, 0f, false, new(140, 20, 40), new(-8, 2, 10), x => x >= 210f ? 128f : 0f),
+        };
+
+        int total = 0, failures = 0;
+        var all = new List<(double Most, string Line)>();
+        foreach (string model in models)
+        {
+            if (Find(model) is not { } path) continue;
+            var shared = IqmReader.Read(File.ReadAllBytes(path));
+            foreach (float delay in jumpDelays)
+            {
+                foreach (var c in cases)
+                {
+                    total++;
+                    var steps = new PlayerMotionScript.Step[]
+                    {
+                        new("approach", 0.5f, c.Move, c.Speed, YawRate: c.YawRate, Crouch: c.Crouch),
+                        new("jump", delay, c.Move, c.Speed, YawRate: c.YawRate, Jump: true, Crouch: c.Crouch),
+                        new("die", 2.4f, Dies: new(c.Kick, c.Hit)),
+                    };
+                    var script = new PlayerMotionScript($"{model}/{c.Label}@{delay:0.00}s", steps, c.FloorHeight);
+                    var doll = new Doll(path, shared);
+                    var e = Standing();
+                    var stage = new RagdollStage { Trace = script.Solid };
+                    script.Killed = at => stage.Hit(e.Index, at);
+                    script.Advance(0f, e);
+
+                    Ragdoll? body = null;
+                    double had = 0, gained = 0, worstStepGain = 0;
+                    float worstAge = 0, deathPelvisZ = 0, deathPelvisVz = 0, maxPelvisZ = float.NegativeInfinity;
+                    int worstTouch = 0;
+                    while (!script.Finished)
+                    {
+                        script.Advance(Dt, e);
+                        stage.NextFrame(Dt);
+                        doll.Draw(e, stage, script.Trace);
+                        if (doll.Corpse.Body is not { } now) { body = null; continue; }
+                        RagdollSolver s = now.Solver;
+                        float pelvisZ = s.Bodies[R.Pelvis].At.Z + s.Offset.Z;
+                        double has = s.Energy() - s.Work;
+                        if (now != body)
+                        {
+                            gained = 0;
+                            deathPelvisZ = pelvisZ;
+                            deathPelvisVz = MathF.Max(0f, s.Bodies[R.Pelvis].Velocity.Z);
+                            maxPelvisZ = pelvisZ;
+                        }
+                        else if (s.Pull == default)
+                        {
+                            maxPelvisZ = MathF.Max(maxPelvisZ, pelvisZ);
+                            double dg = Math.Max(0, has - had);
+                            gained += dg;
+                            if (dg > worstStepGain)
+                            {
+                                worstStepGain = dg;
+                                worstAge = now.Age;
+                                worstTouch = s.Touching;
+                            }
+                        }
+                        Assert.All(s.Bodies, b => Assert.True(float.IsFinite(b.At.LengthSquared() + b.Turn.LengthSquared())));
+                        (body, had) = (now, has);
+                    }
+                    double mass = doll.Animation.RagdollRig!.Mass;
+                    double most = gained / (800.0 * mass);
+                    double worstStepLift = worstStepGain / (800.0 * mass);
+                    float ballisticPeak = deathPelvisZ + deathPelvisVz * deathPelvisVz / (2f * 800f);
+                    float extraRise = maxPelvisZ - ballisticPeak;
+                    string line = $"{script.Name}: total={most:0.00}u (worstStep={worstStepLift:0.00}u at age={worstAge:0.00}s touching={worstTouch}, extraRise={extraRise:0.00}u)";
+                    all.Add((most, line));
+                    if (most >= 4.0 || extraRise > 6.0f) failures++;
+                }
+            }
+        }
+        all.Sort((a, b) => b.Most.CompareTo(a.Most));
+        string top = string.Join("\n", all.Take(15).Select(x => x.Line));
+        Assert.True(total >= 250, $"only tested {total} combinations");
+        Assert.True(failures == 0, $"{failures}/{total} mid-jump deaths spiked energy or rose unexpectedly. Top 15:\n{top}");
+    }
 }

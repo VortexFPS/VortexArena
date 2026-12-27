@@ -221,6 +221,7 @@ public sealed partial class GodotLegacyPresentation
         _polygonVertices = 0;
         _lights.Clear();
         _deferredViewModels.Clear();
+        _submittedWarpzones.Clear();
         _oneOffsOfModel.Clear();
         BeginQuakeFrame();
         CollectDeferredModels();
@@ -439,6 +440,7 @@ public sealed partial class GodotLegacyPresentation
         if (!Collecting) return;
         _lights.Clear();
         _deferredViewModels.Clear();
+        _submittedWarpzones.Clear();
     }
 
     /// <summary>
@@ -737,7 +739,11 @@ public sealed partial class GodotLegacyPresentation
         _submittedThisFrame++;
         string model = entity.Model;
         if (profile is not null) s_lapModel = model;
-        if (model[0] == '*') SubmodelSubmissions++;
+        if (model[0] == '*')
+        {
+            SubmodelSubmissions++;
+            if (entity.CameraTransform != 0) RecordWarpzoneSubmission(in entity);
+        }
         if (model == "null") return false;
 
         int key;

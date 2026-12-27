@@ -819,7 +819,8 @@ public static class MapLoader
         IReadOnlySet<int>? droppedSubmodels = null, IReadOnlySet<int>? separateSubmodels = null,
         bool includeEmbeddedMonitors = false, VortexArena.Formats.Bsp.BspPvs? prebuiltPvs = null,
         PreparedLightmapPages? preloadedLightmaps = null, Action? beforeMaterialResolve = null,
-        PreparedWorldGeometry? preparedGeometry = null)
+        PreparedWorldGeometry? preparedGeometry = null,
+        Action<IReadOnlySet<ulong>>? onMegaBatchAbsorbed = null)
     {
         var root = new Node3D { Name = "Map" };
 
@@ -1085,6 +1086,8 @@ public static class MapLoader
         }
         finally
         {
+            if (megaPlan is { AbsorbedTextureIds.Count: > 0 })
+                onMegaBatchAbsorbed?.Invoke(megaPlan.AbsorbedTextureIds);
             // Release transient CPU Image copies cached for WorldMegaBatch immediately after Texture2DArray upload.
             if (!PieceBuild)
                 assets.EndWorldTextureImageCache();

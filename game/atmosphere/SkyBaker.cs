@@ -117,6 +117,18 @@ public sealed class SkyBaker : IDisposable
 
     // ---- the steps ---------------------------------------------------------------------------------------------
 
+    /// <summary>Free per-sky intermediate textures (_height, _kind, _forest, _air — up to ~272 MB at High)
+    /// immediately after a non-interactive final bake so they do not sit in VRAM for the idle timeout.</summary>
+    public void ReleaseScope()
+    {
+        foreach (Rid r in _scope)
+            _rd.FreeRid(r);
+        _scope.Clear();
+        _air = _height = _kind = _forest = default;
+        _current = null;
+        _currentLand = 0;
+    }
+
     private SkyLight Prepare(AtmoValues sky, int landWidth, CancellationToken cancel)
     {
         if (_current is null || !_current.Equals(sky) || _currentLand != landWidth)
@@ -134,11 +146,21 @@ public sealed class SkyBaker : IDisposable
             {
                 int w = landWidth, h = landWidth / 2;
                 _height = Texture(w, h, 1, RenderingDevice.DataFormat.R32Sfloat);
-                Rid rough = Texture(w, h, 1, RenderingDevice.DataFormat.R8G8B8A8Unorm);
                 _kind = Texture(w, h, 1, RenderingDevice.DataFormat.R8G8B8A8Unorm);
-                _scope.AddRange([_height, rough, _kind]);
-                Run("HEIGHT", [Storage(0, _height), Storage(1, rough)], w, h, 1024, 1, default, cancel);
-                Run("OCCLUDE", [Sampled(0, _heightSampler, _height), Sampled(1, _heightSampler, rough), Storage(2, _kind)], w, h, 2048, 1, default, cancel);
+                _scope.AddRange([_height, _kind]);
+                // `rough` (72-128 MB at Medium/High) is only consumed by OCCLUDE — free it immediately
+                // afterwards instead of holding it across FOREST, AMBIENT, 12 cube faces, and the idle window.
+                Rid rough = Texture(w, h, 1, RenderingDevice.DataFormat.R8G8B8A8Unorm);
+                try
+                {
+                    Run("HEIGHT", [Storage(0, _height), Storage(1, rough)], w, h, 1024, 1, default, cancel);
+                    Run("OCCLUDE", [Sampled(0, _heightSampler, _height), Sampled(1, _heightSampler, rough), Storage(2, _kind)], w, h, 2048, 1, default, cancel);
+                }
+                finally
+                {
+                    if (rough.IsValid)
+                        _rd.FreeRid(rough);
+                }
                 if (SkyKey.HasForest(sky))
                 {
                     // Four independently scattered trees per 12 m search cell. Only needed while baking.

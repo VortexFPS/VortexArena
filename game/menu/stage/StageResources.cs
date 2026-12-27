@@ -156,6 +156,14 @@ public sealed partial class MenuStage
         _owned.AddRange(all);
         _work = null;
         ClearCachedStageWorld();
+        // Evict standalone world textures already packed into WorldMegaBatch Texture2DArrays that have no
+        // remaining fallback/prop material references (cuts MenuStage VRAM while menu_stage_keep_warm=1).
+        if (_assets is not null && set.StageWorld?.MegaPlan is { AbsorbedTextureIds.Count: > 0 } plan)
+        {
+            (int count, long bytes) = _assets.Assets.ForgetUnreferencedAbsorbedTextures(plan.AbsorbedTextureIds);
+            if (count > 0)
+                GD.Print($"[MenuStage] evicted {count} megabatch-absorbed standalone textures (~{bytes / 1048576.0:0.0} MB VRAM)");
+        }
     }
 
     private static void CollectPrepared(Prepared set, HashSet<Resource> all)

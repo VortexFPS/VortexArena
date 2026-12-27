@@ -1715,6 +1715,7 @@ public sealed partial class DecorRenderer : Node3D
         bool directSun = Enhanced && config.HasSun && !config.PreserveOriginalMapLights && _mapLighting.Shadows > 0;
         if (directSun)
         {
+            Client.ShadowSettings.EnsureDirectionalShadowAtlas();
             var sun = new DirectionalLight3D
             {
                 Name = "DecorSun",

@@ -161,6 +161,17 @@ public sealed class WorldResourceScope
         }
     }
 
+    /// <summary>Remove <paramref name="vpath"/> from both world and active-level tracking (used when a
+    /// standalone world texture has been absorbed into <c>WorldMegaBatch</c> and deterministically evicted).</summary>
+    public void UntagTexture(string vpath)
+    {
+        lock (_gate)
+        {
+            _worldTextures.Remove(vpath);
+            _levelTextures?.Remove(vpath);
+        }
+    }
+
     /// <summary>True if <paramref name="name"/> is actively referenced by the current level.</summary>
     public bool IsActiveLevelCube(string name)
     {

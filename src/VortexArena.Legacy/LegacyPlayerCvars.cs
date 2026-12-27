@@ -25,7 +25,7 @@ public static class LegacyPlayerCvars
         "con_closeontoggleconsole",
         "cl_movement_track_canjump", "cl_movement_errorcompensation", "cl_physics",
         "cl_allow_uidtracking", "cl_allow_uid2name", "cl_allow_uidranking",
-        "r_drawviewmodel", "r_bloom", "r_coronas", "r_coronas_occlusionquery", "r_motionblur", "r_damageblur",
+        "r_drawviewmodel", "r_drawexteriormodel", "r_bloom", "r_coronas", "r_coronas_occlusionquery", "r_motionblur", "r_damageblur",
         "r_drawparticles", "r_drawparticles_drawdistance", "r_drawdecals", "r_drawdecals_drawdistance", "r_textshadow",
         "r_sky", "r_water", "r_water_resolutionmultiplier",
     };

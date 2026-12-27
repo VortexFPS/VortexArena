@@ -13,6 +13,7 @@ using VortexArena.Common.Physics;
 using VortexArena.Common.Services;
 using VortexArena.Engine.Collision;
 using VortexArena.Engine.Console;
+using VortexArena.Engine.Simulation;
 using VortexArena.Game.Loaders;
 using VortexArena.Game.Client;
 using VortexArena.Game.Console;
@@ -3964,7 +3965,8 @@ public sealed partial class NetGame : Node3D
         // camera position for the eye + draws only when a porto is held in the non-default combined-shot mode.
         if (_render.PortoPreview is not null)
         {
-            _render.PortoPreview.ViewAnglesProvider = () => _viewAngles;
+            _render.PortoPreview.ViewAnglesProvider = () => _chaseAim is { } aim
+                ? _viewAngles + new NVec3(aim.PitchOffset, aim.YawOffset, 0f) : _viewAngles;
             _render.PortoPreview.ActiveWeaponProvider = () => _client?.ActiveWeaponId ?? -1;
             _render.PortoPreview.SuppressedProvider = () =>
                 _client is not { Accepted: true } || _client.Health <= 0
@@ -9114,6 +9116,10 @@ public sealed partial class NetGame : Node3D
     private float _cvChaseFront;
     private float _cvCrosshairChase = 1f;
     private float _cvCrosshairChaseAlpha = 0.25f;
+    private float _cvChaseConverge = 1f;
+    private float _cvChaseMuzzleIndicator = 1f;
+    private float _cvChaseSmartFade = 1f;
+    private int _cvExteriorModel;
     private bool _lastCrosshairVisible = true;
     private bool _lastChaseProjectionActive;
     private bool _editorWasActive;
@@ -9130,6 +9136,83 @@ public sealed partial class NetGame : Node3D
         _cvChaseFront = CvarOr(cv, "chase_front", 0f);
         _cvCrosshairChase = CvarOr(cv, "crosshair_chase", 1f);
         _cvCrosshairChaseAlpha = Mathf.Clamp(CvarOr(cv, "crosshair_chase_playeralpha", 0.25f), 0.001f, 1f);
+        _cvChaseConverge = CvarOr(cv, "chase_aim_converge", 1f);
+        _cvChaseMuzzleIndicator = CvarOr(cv, "chase_muzzle_indicator", 1f);
+        _cvChaseSmartFade = CvarOr(cv, "chase_smart_fade", 1f);
+        _cvExteriorModel = (int)CvarOr(cv, "r_drawexteriormodel", 0f);
+    }
+
+    /// <summary>
+    /// Where the player's shots go while the shoulder camera is up: from the eye to the point under the crosshair.
+    /// <see cref="PitchOffset"/> and <see cref="YawOffset"/> are how far that direction is from the camera's. Only
+    /// outgoing commands get them; <see cref="_viewAngles"/>, which the mouse turns and the camera is placed from,
+    /// never does, so the aim cannot feed back into the view.
+    /// </summary>
+    private readonly record struct ChaseAimState(NVec3 Eye, NVec3 Forward, float PitchOffset, float YawOffset);
+
+    private ChaseAimState? _chaseAim;
+    private ulong _chaseAimUntil;             // milliseconds; commands sent before then carry the converged aim
+    private NVec3? _muzzleBlockedAt;          // where the level stops the shot short of the crosshair's target
+    private float _muzzleCheckedAt = -1f;
+    private const float MuzzleCheckInterval = 1f / 40f; // a trace of its own, so not on every frame of a fast display
+    private readonly List<AimHull> _aimHulls = new();
+
+    /// <summary>Collect the boxes of everything <paramref name="shooterId"/> could hit, where this frame draws it:
+    /// living players, monsters, turrets and vehicles, without its own body and (in team games) its team.</summary>
+    private ReadOnlySpan<AimHull> GatherAimHulls(int shooterId, int team)
+    {
+        _aimHulls.Clear();
+        if (_client is null) return default;
+        bool teamplay = VortexArena.Common.Gameplay.Scoring.GameScores.Teamplay && team != Teams.None;
+        float time = _client.PlayerRenderTime;
+        foreach (int id in _client.RemoteIdKeys)
+        {
+            if (id == shooterId || id == _client.LocalNetId || !_client.TryGetRemoteState(id, out NetEntityState state)
+                || (state.Flags & NetEntityFlags.Dead) != 0 || teamplay && state.Colormap == team)
+                continue;
+            NVec3 mins, maxs;
+            if (state.Kind == NetEntityKind.Player)
+                (mins, maxs) = (HullMins, (state.Flags & NetEntityFlags.Crouched) != 0 ? ObserverHullMaxs : HullMaxs);
+            else if (state.Kind != NetEntityKind.Generic || state.Health <= 0 || (state.TurFlags & 2) != 0
+                || !AimHulls.TryModelHull(state.Model, out mins, out maxs))
+                continue;
+            if (!_client.SampleRemote(id, time, out NVec3 origin, out _)) origin = state.Origin;
+            _aimHulls.Add(new AimHull(origin + mins, origin + maxs));
+        }
+        return System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_aimHulls);
+    }
+
+    /// <summary>
+    /// After the camera is placed: find what the crosshair at the centre of the screen is on, and from it the
+    /// direction the next commands are sent with. Once per frame, whatever the command rate.
+    /// </summary>
+    private void UpdateChaseAim(NVec3 eye, bool playing)
+    {
+        _chaseAim = null;
+        RefreshClientViewCvars();
+        if (!playing || _cvChaseConverge == 0f || _cvLockView != 0f || _client is null || Api.Services is null
+            || _view.ShoulderPose is not { } pose)
+        {
+            _muzzleBlockedAt = null;
+            return;
+        }
+
+        using var scope = VortexArena.Game.Client.FrameProfiler.Scope("ng.chaseaim");
+        NVec3 forward = QMath.Forward(_viewAngles);
+        NVec3 seen = CrosshairTrace.AimRay(ChaseAim.RayStart(pose.Position, forward, eye), forward,
+            GatherAimHulls(_client.LocalNetId, LocalShownamesTeam()));
+        NVec3 target = ChaseAim.Target(pose.Position, forward, eye, seen);
+        NVec3 aim = ChaseAim.Angles(eye, target, _viewAngles);
+        _chaseAim = new ChaseAimState(eye, QMath.Forward(aim), aim.X - _viewAngles.X, aim.Y - _viewAngles.Y);
+
+        if (_cvChaseMuzzleIndicator == 0f)
+            _muzzleBlockedAt = null;
+        else if (MathF.Abs(_renderClock - _muzzleCheckedAt) >= MuzzleCheckInterval)
+        {
+            _muzzleCheckedAt = _renderClock;
+            NVec3 shot = Api.Trace.Trace(eye, NVec3.Zero, NVec3.Zero, target, MoveFilter.NoMonsters, LocalServerPlayer).EndPos;
+            _muzzleBlockedAt = ChaseAim.MuzzleBlocked(eye, forward, shot, seen) ? shot : null;
+        }
     }
 
     private void UpdateCrosshairGate()
@@ -9157,17 +9240,25 @@ public sealed partial class NetGame : Node3D
             _lastCrosshairVisible = show;
             crosshair.Visible = show;
         }
-        crosshair.ClassicChase = classicChase;
-        crosshair.AimOrigin = _view.RenderedEyeQuake;
-        crosshair.AimForward = _view.RenderedForwardQuake;
+        // With the aim converged the crosshair stays at the centre and means what it does in first person, so the
+        // true-aim test runs on the ray the shot will take.
+        bool converged = _chaseAim is not null;
+        crosshair.ClassicChase = classicChase && !converged;
+        crosshair.AimOrigin = _chaseAim?.Eye ?? _view.RenderedEyeQuake;
+        crosshair.AimForward = _chaseAim?.Forward ?? _view.RenderedForwardQuake;
+        crosshair.SetMuzzleBlockedPoint(show && converged && _muzzleBlockedAt is { } wall
+            && CrosshairTrace.ProjectToScreen(_camera, wall, out Vector2 mark) ? mark : null);
 
-        bool projectChase = show && classicChase && _view.ChaseActive && crosshair.NormalCrosshairEnabled()
-            && _cvCrosshairChase != 0f;
+        bool drawn = show && crosshair.NormalCrosshairEnabled();
+        bool projectChase = drawn && !converged && classicChase && _view.ChaseActive && _cvCrosshairChase != 0f;
+        // chase_smart_fade also clears the body when a wall has pushed the camera against it, crosshair or not.
+        ChaseCameraPose? pose = _cvChaseSmartFade != 0f && _view.ChaseActive ? _view.ShoulderPose : null;
+        bool clearAim = projectChase || drawn && converged && _view.ChaseActive;
         int followId = _client.SpectatingNetId;
         NVec3 body = _client.PredictedOrigin;
         // A followed player owns the chase aim and fade. The predicted spectator pose can drive
         // the camera when no followed pose is available, but cannot supply either of those effects.
-        if (!projectChase || (followId != 0
+        if (!(clearAim || pose is not null) || (followId != 0
             && !_client.TryGetFollowedPose(out body, out _)))
         {
             if (_lastChaseProjectionActive)
@@ -9184,24 +9275,34 @@ public sealed partial class NetGame : Node3D
         NVec3 mins = _carrier?.Mins ?? HullMins;
         NVec3 maxs = _carrier?.Maxs ?? HullMaxs;
         float viewHeight = _carrier is { IsDucked: true } ? 20f : EyeHeight;
+        int team = Teams.None;
         if (followId != 0)
         {
             viewedId = followId;
-            bool crouched = _client.TryGetViewedState(followId, out var followed)
-                && followed.Flags.HasFlag(NetEntityFlags.Crouched);
+            bool known = _client.TryGetViewedState(followId, out var followed);
+            bool crouched = known && followed.Flags.HasFlag(NetEntityFlags.Crouched);
+            team = known ? followed.Colormap : Teams.None;
             mins = HullMins;
             maxs = crouched ? ObserverHullMaxs : HullMaxs;
             viewHeight = crouched ? 20f : EyeHeight;
         }
 
         NVec3 forward = _view.RenderedForwardQuake;
-        NVec3 impact = CrosshairTrace.ChaseImpact(body, viewHeight, forward);
-        crosshair.SetChaseScreenPoint(CrosshairTrace.ProjectToScreen(_camera, impact, out Vector2 point) ? point : null);
+        Vector2? aimPoint = null;
+        if (projectChase)
+        {
+            NVec3 impact = CrosshairTrace.ChaseImpact(body, viewHeight, forward,
+                GatherAimHulls(viewedId, followId != 0 ? team : LocalShownamesTeam()));
+            if (CrosshairTrace.ProjectToScreen(_camera, impact, out Vector2 point)) aimPoint = point;
+        }
+        crosshair.SetChaseScreenPoint(aimPoint);
 
         float alpha = _cvCrosshairChaseAlpha;
-        bool obstructs = alpha < 1f && CrosshairTrace.ChaseBodyObstructs(
+        bool obstructs = clearAim && alpha < 1f && CrosshairTrace.ChaseBodyObstructs(
             _view.RenderedEyeQuake, forward, body + mins, body + maxs, viewedId == _client.LocalNetId ? LocalServerPlayer : null);
-        _render?.SetChaseBodyAlpha(viewedId, obstructs ? alpha : 1f);
+        float shown = obstructs ? alpha : 1f;
+        if (pose is { } near) shown = MathF.Min(shown, ChaseCameraRig.ProximityAlpha(near, alpha));
+        _render?.SetChaseBodyAlpha(viewedId, shown);
     }
 
     /// <summary>
@@ -17737,10 +17838,24 @@ public sealed partial class NetGame : Node3D
             ActiveViewLocation: { SideScroll: true, FreeAim: false } region } && !ObserverCamera.Active)
             _viewAngles = region.AvatarAngles(_viewAngles, forward, side);
 
+        // The shoulder camera's shots converge on the crosshair: the command carries the aim, the view does not.
+        // Movement is relative to the command's angles, so it is turned back to stay relative to the camera. Air
+        // control depends on the exact mix of keys, which that turn alters slightly, so only commands that can
+        // shoot are converged; the time after them is for weapons that fire on release.
+        if (impulse != 0 || (buttons & (InputButtons.Attack | InputButtons.Attack2 | InputButtons.Hook)) != 0)
+            _chaseAimUntil = Time.GetTicksMsec() + 500;
+        NVec3 aimAngles = _viewAngles;
+        if (_chaseAim is { } chase && Time.GetTicksMsec() < _chaseAimUntil)
+        {
+            aimAngles.X = Mathf.Clamp(aimAngles.X + chase.PitchOffset, -90f, 90f);
+            aimAngles.Y += chase.YawOffset;
+            (forward, side) = ChaseAim.RotateMove(forward, side, _viewAngles.Y, aimAngles.Y);
+        }
+
         // Seq is stamped by the prediction ring buffer (PredictionBuffer.Push), so we leave it 0 here.
         return new InputCommand
         {
-            ViewAngles = _viewAngles,
+            ViewAngles = aimAngles,
             Forward = forward,
             Side = side,
             Up = up,
@@ -17821,6 +17936,7 @@ public sealed partial class NetGame : Node3D
     {
         if (_client is null || _camera is null)
             return;
+        _chaseAim = null; // set again below, and only by the player's own shoulder camera
 
         // Dev/CI --observe: pin the camera at the fixed Quake-space point/angles (ObserverCamera), ignoring
         // the local player/prediction entirely. Velocity 0 → no bob; not dead → no event-chase.
@@ -17878,7 +17994,7 @@ public sealed partial class NetGame : Node3D
             // own (which never even reaches the client's entity stream; the spectatee does). Chase shows it.
             _render?.SetViewedFirstPerson(
                 _client.ActiveViewLocation is null && _view.CameraMode == Client.FirstPersonView.ChaseMode.None
-                    ? _client.SpectatingNetId : 0);
+                    ? _client.SpectatingNetId : 0, _cvExteriorModel);
             if (_client.NoLerp)
                 _specAngForId = 0; // Re-seed the angle smoother when interpolation is re-enabled.
             NVec3 viewAngles = _client.NoLerp ? specAng : SmoothSpectateAngles(specAng, dt);
@@ -18077,14 +18193,19 @@ public sealed partial class NetGame : Node3D
                 _viewAngles = ViewLocationState.FreeAimAngles(predicted, _carrier?.ViewOfs ?? new NVec3(0, 0, EyeHeight), hit);
             }
         }
+        UpdateChaseAim(predicted + new NVec3(0f, 0f, eyeOfsZ), playing: _everAlive && !localDead && !IsLocalObserving
+            && _client.SpectatingNetId == 0 && !_client.MatchIntermission && !_view.InVehicle
+            && _client.ActiveViewLocation is null);
         bool showLocalBody = !IsLocalObserving && (_view.ChaseActive || _client.ActiveViewLocation is not null);
         if (_entityView is not null)
         {
-            _entityView.ShowLocalBody = showLocalBody;
-            _entityView.LocalBodyOrigin = !localDead && showLocalBody ? predicted : null;
+            // r_drawexteriormodel keeps the body in first person too, for its shadow (or, at 2, all of it).
+            bool posed = showLocalBody || (!IsLocalObserving && _cvExteriorModel > 0);
+            _entityView.ShowLocalBody = posed;
+            _entityView.LocalBodyOrigin = !localDead && posed ? predicted : null;
             _entityView.LocalBodyAngles = _viewAngles;
         }
-        _render?.SetViewedFirstPerson(!IsLocalObserving && !showLocalBody ? _client.LocalNetId : 0);
+        _render?.SetViewedFirstPerson(!IsLocalObserving && !showLocalBody ? _client.LocalNetId : 0, _cvExteriorModel);
     }
 
     /// <summary>Read a float cvar, falling back to <paramref name="fallback"/> only when it is UNSET (empty string),

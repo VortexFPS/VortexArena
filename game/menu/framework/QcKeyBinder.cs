@@ -147,6 +147,7 @@ public partial class QcKeyBinder : MenuListBox
         Def("screenshot", "screenshot");
         Def("+hud_panel_radar_maximized", "maximize radar");
         Def("toggle chase_active", "3rd person view");
+        Def("chase_shoulder_swap", "swap camera shoulder");
         Def("spec", "enter spectator mode");
         Empty();
         Header("Communication");

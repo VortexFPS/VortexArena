@@ -91,7 +91,7 @@ public sealed partial class GodotLegacyPresentation
         public List<(MeshInstance3D Mesh, int Surface, Material? Original)>? Surfaces;
         public float Alpha = 1;
         public int Bits;
-        public bool CastsShadow = true;
+        public bool CastsShadow = true, ShadowOnly;
         public List<MeshInstance3D>? Meshes;
         public bool DepthHack, IsSubmodel;
         public NVec3 SubmodelMins, SubmodelMaxs;
@@ -1248,12 +1248,15 @@ public sealed partial class GodotLegacyPresentation
             new Vector3(m.Origin.X, m.Origin.Y, m.Origin.Z));
 
     // The flags of CSQC_AddRenderEdict that change how an entity is drawn. RF_EXTERNALMODEL is "in mirrors
-    // but not in the normal view": with one view and no mirrors, hidden. RF_VIEWMODEL's depth-range hack
+    // but not in the normal view": r_drawexteriormodel 0 hides it, 1 leaves its shadow, 2 draws it. RF_VIEWMODEL's depth-range hack
     // and RF_DEPTHHACK are not reproduced (a view model can poke into a wall it is pressed against).
     private void ApplyRenderState(Proxy proxy, float alpha, int effects, int renderFlags)
     {
         if (proxy.Node is not { } node) return;
-        bool hidden = (renderFlags & RfExternalModel) != 0 || (effects & EfNoDraw) != 0 || !(alpha > 0);
+        bool castsShadow = (renderFlags & (RfViewModel | RfNoShadow)) == 0 && (effects & (EfNoShadow | EfAdditive | EfNoDepthTest)) == 0 && alpha >= 1;
+        int exterior = (renderFlags & RfExternalModel) == 0 ? 2 : (int)_cvars.GetFloat("r_drawexteriormodel");
+        bool shadowOnly = exterior == 1;
+        bool hidden = exterior <= 0 || (shadowOnly && !castsShadow) || (effects & EfNoDraw) != 0 || !(alpha > 0);
         long step = SceneProfile is null ? 0 : System.Diagnostics.Stopwatch.GetTimestamp();
         if (proxy.Shown == hidden)
         {
@@ -1271,12 +1274,13 @@ public sealed partial class GodotLegacyPresentation
         }
         step = Step("render state: alpha", step);
 
-        bool castsShadow = (renderFlags & (RfViewModel | RfNoShadow)) == 0 && (effects & (EfNoShadow | EfAdditive | EfNoDepthTest)) == 0 && alpha >= 1;
-        if (castsShadow != proxy.CastsShadow)
+        if (castsShadow != proxy.CastsShadow || shadowOnly != proxy.ShadowOnly)
         {
             proxy.CastsShadow = castsShadow;
+            proxy.ShadowOnly = shadowOnly;
             foreach (GeometryInstance3D geometry in proxy.Geometry)
-                geometry.CastShadow = castsShadow ? GeometryInstance3D.ShadowCastingSetting.On : GeometryInstance3D.ShadowCastingSetting.Off;
+                geometry.CastShadow = shadowOnly ? GeometryInstance3D.ShadowCastingSetting.ShadowsOnly
+                    : castsShadow ? GeometryInstance3D.ShadowCastingSetting.On : GeometryInstance3D.ShadowCastingSetting.Off;
         }
 
         int bits = 0;

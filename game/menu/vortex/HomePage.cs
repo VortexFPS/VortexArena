@@ -204,7 +204,7 @@ public sealed partial class HomePage : VxPage
         _left.AddChild(panel);
     }
 
-    private static Texture2D? NewsArt() => MenuSkin.Image("menu/stage/media") ?? MenuSkin.Image("maps/stormkeep");
+    private static Texture2D? NewsArt() => MenuSkin.Image("menu/stage/media") ?? Vx.MapPicture("stormkeep");
 
     // ------------------------------------------------------------------------------------------------ servers
 

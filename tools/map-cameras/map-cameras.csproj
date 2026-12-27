@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    map-cameras: finds the lobby and preview cameras of maps from their compiled geometry and writes
+    maps/cameras/<map>.json, without starting Godot. "tools/capture-map-media.py" with its cameras-only option
+    runs it. Standalone like tools/dp-probe: NOT in VortexArena.sln.
+  -->
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>$(VortexArenaTfm)</TargetFramework>
+    <RootNamespace>VortexArena.Tools.MapCameras</RootNamespace>
+    <AssemblyName>map-cameras</AssemblyName>
+    <!-- Run on whatever .NET the machine has; see tools/vx/Vx.csproj for why this matters. -->
+    <RollForward>LatestMajor</RollForward>
+    <InvariantGlobalization>true</InvariantGlobalization>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\VortexArena.Engine\VortexArena.Engine.csproj" />
+  </ItemGroup>
+
+</Project>

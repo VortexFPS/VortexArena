@@ -996,6 +996,7 @@ public sealed partial class Commands
         //      common/gametypes/gametype/onslaught/sv_onslaught.qc:1937). `cmd ons_spawn [x y z]` picks a control
         //      point from the radar — teleport (alive) or respawn-at (dead). A no-op outside Onslaught. ----
         Register("ons_spawn", "ons_spawn [x y z] — teleport to / respawn at the clicked control point (Onslaught)", CmdOnsSpawn);
+        Register("flyto", "flyto <x y z> — as a free-flying observer, go to a point", CmdFlyTo);
 
         // ---- minigames (QC server/command/cmd.qc ClientCommands "minigame" → ClientCommand_minigame) ----
         Register("minigame", "minigame <create|join|list|list-sessions|part|end|invite> [args] — play a minigame", CmdMinigame);
@@ -2567,6 +2568,23 @@ public sealed partial class Commands
         if (ctx.ArgCount > 3) pos.Z = ctx.ArgFloat(3);
         string? msg = ons.HandleOnsSpawnCommand(p, pos);
         if (msg is not null) ctx.Print(msg); // QC sprint(player, …) — the failure/info reply
+        return true;
+    }
+
+    /// <summary>Put a free-flying observer at a point: the client sends it when the player leaves a fixed camera. An
+    /// observer can fly anywhere anyway, so this only saves the way; a player, or somebody who follows one, stays.</summary>
+    private bool CmdFlyTo(CommandContext ctx)
+    {
+        if (ctx.Caller is not { } p) { ctx.Print("flyto is a client command"); return true; }
+        if (!p.IsObserver || p.Spectatee is not null || p.MoveType is not (MoveType.Noclip or MoveType.FlyWorldOnly)
+            || ctx.ArgCount < 4 || _world.GameStopped)
+            return true;
+        var to = new Vector3(ctx.ArgFloat(1), ctx.ArgFloat(2), ctx.ArgFloat(3));
+        if (!(MathF.Abs(to.X) <= 65536f && MathF.Abs(to.Y) <= 65536f && MathF.Abs(to.Z) <= 65536f)) return true;
+        TraceResult at = Api.Trace.Trace(to, p.Mins, p.Maxs, to, MoveFilter.WorldOnly, p);
+        if (at.StartSolid) return true;
+        Api.Entities.SetOrigin(p, to);
+        p.Velocity = Vector3.Zero;
         return true;
     }
 

@@ -257,19 +257,35 @@ public partial class MapVotePanel : HudPanel
 
     private void DrawPicture(Look look, Rect2 r, float alpha)
     {
-        Texture2D? tex = look.Picture.Length > 0 ? TextureCache.Get(look.Picture) : null;
+        var tint = new Color(1f, 1f, 1f, alpha);
         if (_ballot.Gametype)
         {
+            Texture2D? gtex = look.Picture.Length > 0 ? TextureCache.Get(look.Picture) : null;
             DrawRect(r, new Color(Vx.Side, alpha));
-            Texture2D? icon = look.ModeIcon ?? tex;
+            Texture2D? icon = look.ModeIcon ?? gtex;
             if (icon is null || icon.GetWidth() == 0) return;
             float k = r.Size.Y * 0.62f / Mathf.Max(icon.GetWidth(), icon.GetHeight());
             var size = new Vector2(icon.GetWidth() * k, icon.GetHeight() * k);
             DrawTextureRect(icon, new Rect2((r.Position + (r.Size - size) * 0.5f).Round(), size), false,
-                look.ModeIcon is null ? new Color(1f, 1f, 1f, alpha) : Vx.A(Vx.Blue, alpha));
+                look.ModeIcon is null ? tint : Vx.A(Vx.Blue, alpha));
             return;
         }
-        VxPaint.Cover(this, tex ?? MenuSkin.SkinImage("nopreview_map"), r, new Color(1f, 1f, 1f, alpha));
+        if (look.Picture.Length > 0 && Common.Menu.MapPreviewPaths.IsWide(look.Picture))
+        {
+            // A ballot of 1080p pictures decoded in one frame would freeze it, so these come in from other threads.
+            Texture2D? wide = Menu.Vortex.Vx.LaterSmall(look.Picture);
+            if (wide is null)
+            {
+                Menu.Vortex.Vx.LoadNextPictureKey();
+                DrawRect(r, new Color(Vx.Side, alpha));
+                QueueRedraw();
+                return;
+            }
+            VxPaint.Cover(this, wide, r, tint);
+            return;
+        }
+        Texture2D? tex = look.Picture.Length > 0 ? TextureCache.Get(look.Picture) : null;
+        VxPaint.Cover(this, tex ?? MenuSkin.SkinImage("nopreview_map"), r, tint);
     }
 
     private void DrawBar(int i, Rect2 r, string title, float alpha, float cut, float size)

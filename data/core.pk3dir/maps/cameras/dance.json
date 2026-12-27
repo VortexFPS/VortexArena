@@ -1,0 +1,61 @@
+{
+  "version": 1,
+  "map": "dance",
+  "generated": true,
+  "cameras": [
+    {
+      "id": "blue-flag",
+      "label": "Blue flag",
+      "origin": [-2208, 1854, -108],
+      "angles": [12, -10, 0],
+      "action_weight": 1.97,
+      "hero_preview": true,
+      "tags": ["flag", "jumppad", "weapon"]
+    },
+    {
+      "id": "red-flag",
+      "label": "Red flag",
+      "origin": [2171, -1568, 91],
+      "angles": [28, -163, 0],
+      "action_weight": 2,
+      "hero_preview": false,
+      "tags": ["flag", "weapon", "spawn"]
+    },
+    {
+      "id": "blue-flag-2",
+      "label": "Blue flag 2",
+      "origin": [-631, 2686, 592],
+      "angles": [54, -74, 0],
+      "action_weight": 1.58,
+      "hero_preview": false,
+      "tags": ["flag", "powerup", "weapon", "overview"]
+    },
+    {
+      "id": "red-flag-2",
+      "label": "Red flag 2",
+      "origin": [631, -2686, 592],
+      "angles": [54, 106, 0],
+      "action_weight": 1.58,
+      "hero_preview": false,
+      "tags": ["flag", "powerup", "weapon", "overview"]
+    },
+    {
+      "id": "red-flag-3",
+      "label": "Red flag 3",
+      "origin": [1458, -2605, 95],
+      "angles": [24, 92, 0],
+      "action_weight": 1.57,
+      "hero_preview": false,
+      "tags": ["flag", "jumppad", "weapon"]
+    },
+    {
+      "id": "blue-flag-3",
+      "label": "Blue flag 3",
+      "origin": [-1458, 2605, 95],
+      "angles": [24, -88, 0],
+      "action_weight": 1.57,
+      "hero_preview": false,
+      "tags": ["flag", "jumppad", "weapon"]
+    }
+  ]
+}

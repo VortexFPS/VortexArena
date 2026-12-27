@@ -154,7 +154,7 @@ public sealed partial class InstantActionPage : VxPage
         {
             string capMap = map, capTitle = title;
             var tile = new VxItem(w, Mathf.Round(w * 0.56f) + CaptionH, x => PaintMap(x, capMap, capTitle), () => Play(capMap));
-            _mapTiles["maps/" + capMap] = tile;
+            _mapTiles[Vx.ThumbKey(capMap)] = tile;
             _grid.AddChild(tile);
         }
 

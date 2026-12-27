@@ -180,6 +180,7 @@ Prebuilt releases cover Windows x86_64, Linux x86_64, and macOS universal. `ppc6
 | `+<command> [args]` | Execute a console command at boot (runs last; e.g. `+toggleconsole`, `+exec test.cfg`) |
 | `--fx-demo shockwave_attack` | Preview the native Compression pulse along the aim line on a local map. The separate Shockwave weapon is reserved for future use. |
 | `--screenshot <path>` | Capture a windowed frame PNG after settling (`--screenshot-frames N`, default 90) and quit |
+| `--capture-map-media <map> --capture-out <dir>` | Take the map's 1080p preview and its minimap, then quit; `--capture-preview` or `--capture-minimap` takes only one. For many maps use `tools/capture-map-media.py` (see [MAP-MEDIA-PIPELINE.md](MAP-MEDIA-PIPELINE.md)) |
 | `--observe "<x y z> [yaw pitch]"` | Pin an observer camera in Quake coordinates (optionally pair with `--look-at "<x y z>"`) |
 | `--check-models` | Build every shipped `.md3`, list any that would draw nothing, and exit (0 = all fine). Works headless; `ci/ci.sh` runs it |
 | `--model <name>` | Open the player-model viewer on `models/player/<name>.iqm` |

@@ -425,13 +425,16 @@ public sealed class MapInfoBackend
 
     /// <summary>
     /// The preview-image fallback chain for map <paramref name="bspName"/> — QC loadMapInfo
-    /// (dialog_multiplayer_create_mapinfo.qc:19-30): <c>/maps/&lt;bsp&gt;</c>, then the Quake 3
+    /// (dialog_multiplayer_create_mapinfo.qc:19-30) behind the wide previews of <see cref="MapPreviewPaths"/>: <c>/maps/&lt;bsp&gt;</c>, then the Quake 3
     /// <c>/levelshots/&lt;bsp&gt;</c>, then <c>nopreview_map</c>. Returns the first that exists (probed via the
     /// injected image-exists seam); always returns a non-null value (the last is the always-available
     /// placeholder).
     /// </summary>
     public string PreviewImage(string bspName)
     {
+        foreach (string wide in MapPreviewPaths.Wide(bspName))   // captured by tools/capture-map-media.py
+            if (_imageExists("/" + wide))
+                return "/" + wide;
         string primary = "/maps/" + bspName;
         if (_imageExists(primary))
             return primary;

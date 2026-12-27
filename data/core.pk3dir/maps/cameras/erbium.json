@@ -1,0 +1,61 @@
+{
+  "version": 1,
+  "map": "erbium",
+  "generated": true,
+  "cameras": [
+    {
+      "id": "mega-health",
+      "label": "Mega health",
+      "origin": [-7, -1343, 475],
+      "angles": [40, 119, 0],
+      "action_weight": 2,
+      "hero_preview": true,
+      "tags": ["mega", "jumppad", "teleporter"]
+    },
+    {
+      "id": "control-point",
+      "label": "Control point",
+      "origin": [1256, -746, 607],
+      "angles": [40, -13, 0],
+      "action_weight": 1.57,
+      "hero_preview": false,
+      "tags": ["control-point", "weapon", "spawn"]
+    },
+    {
+      "id": "control-point-2",
+      "label": "Control point 2",
+      "origin": [412, 588, 335],
+      "angles": [24, -133, 0],
+      "action_weight": 1.5,
+      "hero_preview": false,
+      "tags": ["control-point", "teleporter", "weapon"]
+    },
+    {
+      "id": "control-point-3",
+      "label": "Control point 3",
+      "origin": [-145, -387, 658],
+      "angles": [18, -2, 0],
+      "action_weight": 1.33,
+      "hero_preview": false,
+      "tags": ["control-point", "weapon", "item"]
+    },
+    {
+      "id": "control-point-4",
+      "label": "Control point 4",
+      "origin": [-307, 52, 737],
+      "angles": [46, 13, 0],
+      "action_weight": 1.44,
+      "hero_preview": false,
+      "tags": ["control-point", "weapon", "spawn"]
+    },
+    {
+      "id": "control-point-5",
+      "label": "Control point 5",
+      "origin": [151, -217, 703],
+      "angles": [28, -85, 0],
+      "action_weight": 1.68,
+      "hero_preview": false,
+      "tags": ["mega", "control-point", "spawn", "overview"]
+    }
+  ]
+}

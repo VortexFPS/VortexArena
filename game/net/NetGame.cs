@@ -4750,6 +4750,7 @@ public sealed partial class NetGame : Node3D
         Api.Cvars.Register("cl_deathscoreboard", "1");
         Api.Cvars.Register("cl_deathscoreboard_delay", "1");
         ClientSettings.RegisterKillCamDefaults(Api.Cvars);
+        ClientSettings.RegisterLobbyCamDefaults(Api.Cvars);
     }
 
     /// <summary>
@@ -6381,6 +6382,7 @@ public sealed partial class NetGame : Node3D
         ConsoleState.Opened -= CancelWeaponWheel;
         BindTable.OffhandHookEnabled = null;
         PadInput.WantsKeys = null;
+        StopMapCameras();
         CancelBackgroundWorldBuild();
         ResetMapLighting();
         CaptureGate.DecorPending = false;
@@ -18411,6 +18413,8 @@ public sealed partial class NetGame : Node3D
         if (_killerCam.Active && (_client.Health > 0 || _client.MatchIntermission || IsLocalObserving
             || _client.SpectatingNetId != 0 || ObserverCamera.Active))
             EndKillerCam();
+        if (!WantsLobbyCam)
+            EndLobbyCam();
 
         // Dev/CI --observe: pin the camera at the fixed Quake-space point/angles (ObserverCamera), ignoring
         // the local player/prediction entirely. Velocity 0 → no bob; not dead → no event-chase.
@@ -18504,6 +18508,7 @@ public sealed partial class NetGame : Node3D
                     PlayerPhysics.ViewOfsFor(FollowedPlayerCrouched).Z, dt),
             };
             _view.UpdateView(_camera, sst, dt);
+            _viewSeen = true;
             return;
         }
         if (_spectateViewSmoother.Active)
@@ -18514,6 +18519,10 @@ public sealed partial class NetGame : Node3D
         }
         _view.Spectating = false;
         _specAngForId = 0;                  // and the spectate-angle smoother re-seeds on the next follow
+
+        if (UpdateLobbyCam(dt))
+            return;
+        _viewSeen = true;
 
         float now = _renderClock; // the clock the reconciler armed the prediction-error decay with (see _Process)
         NVec3 predicted = _client.PredictedOrigin + _client.PredictionErrorOffset(now);
@@ -19799,6 +19808,21 @@ public sealed partial class NetGame : Node3D
     }
 
     private void ConfigureRadarMap(RadarPanel radar, VortexArena.Formats.Bsp.BspData? bsp)
+    {
+        ConfigureShippedRadar(radar, bsp);
+        // A minimap captured by tools/capture-map-media.py takes its place, given both the picture and the numbers.
+        foreach (string path in MapPreviewPaths.Minimaps(_map))
+        {
+            if (VortexArena.Common.MapCameras.MinimapProjection.Parse(ReadMountedMapText(path + ".json")) is not { } projection
+                || TextureCache.Get(path) is not { } picture)
+                continue;
+            radar.SetCaptured(projection, picture);
+            return;
+        }
+        radar.SetCaptured(null, null);
+    }
+
+    private void ConfigureShippedRadar(RadarPanel radar, VortexArena.Formats.Bsp.BspData? bsp)
     {
         radar.MapName = _map;
         radar.MapMinXY = radar.MapMaxXY = Vector2.Zero;

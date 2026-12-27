@@ -465,7 +465,7 @@ public sealed class LegacyConsole
             string name = cvar;
             Interpreter.RegisterCommand(name, argv =>
             {
-                if (argv.Count >= 2) Cvars.Set(name, argv[1]);
+                if (argv.Count >= 2) Cvars.Set(name, name == "name" ? string.Join(' ', argv.Skip(1)) : argv[1]);
                 else _print($"\"{name}\" is \"{Cvars.GetString(name)}\"\n");
             }, "engine cvar");
         }
@@ -482,18 +482,9 @@ public sealed class LegacyConsole
             if (SessionOrigin) return;   // a server's text does not size the player's next local game
             MaxPlayers = Math.Clamp((int)QcNumber(argv[1]), 1, 255);
         }, "sets limit on how many players (or bots) may be connected to the server at once");
-        // cl_cmd.c CL_Color_f: "color <shirt> [pants]" (one number is both); stored as shirt * 16 + pants.
-        Interpreter.RegisterCommand("color", argv =>
-        {
-            if (argv.Count < 2)
-            {
-                int current = (int)Cvars.GetFloat("_cl_color");
-                _print($"\"color\" is \"{current >> 4} {current & 15}\"\ncolor <0-15> [0-15]\n");
-                return;
-            }
-            int top = (int)QcNumber(argv[1]), bottom = argv.Count >= 3 ? (int)QcNumber(argv[2]) : top;
-            Cvars.Set("_cl_color", (((top & 15) << 4) | (bottom & 15)).ToString(CultureInfo.InvariantCulture));
-        }, "change your player shirt and pants colors");
+        // cl_cmd.c CL_Color_f: "color <shirt> [pants]" (one number is both; negative keeps the current nibble);
+        // stored as shirt * 16 + pants.
+        Interpreter.RegisterCommand("color", argv => ApplyColorCommand(Cvars, argv, _print), "change your player shirt and pants colors");
 
         RegisterPlayerCommand("saveconfig", argv => SaveConfig(argv.Count > 1 ? argv[1] : ConfigFileName),
             "save settings to config.cfg (or a specified filename) immediately (also automatic when quitting)");
@@ -502,6 +493,70 @@ public sealed class LegacyConsole
         Interpreter.RegisterCommand("cvar_resettodefaults_all", _ => ResetToDefaults(_ => true), "sets all cvars to their locked default values");
         Interpreter.RegisterCommand("cvar_resettodefaults_nosaveonly", _ => ResetToDefaults(name => !Cvars.IsArchived(name)), "sets all non-saved cvars to their locked default values (variables that will not be saved to config.cfg)");
         Interpreter.RegisterCommand("cvar_resettodefaults_saveonly", _ => ResetToDefaults(Cvars.IsArchived), "sets all saved cvars to their locked default values (variables that will be saved to config.cfg)");
+    }
+
+    /// <summary>
+    /// Registers DarkPlaces' virtual cvar aliases (<see cref="VirtualCvars"/>) on a standalone
+    /// <see cref="CvarService"/> (such as a private <c>LegacyGame</c> session without <see cref="LegacyConsole"/>)
+    /// and keeps each alias and its real cvar mirrored live.
+    /// </summary>
+    public static IDisposable BindVirtualCvars(CvarService cvars)
+    {
+        ArgumentNullException.ThrowIfNull(cvars);
+        Dictionary<string, string> aliasOf = new(StringComparer.Ordinal);
+        Dictionary<string, List<string>> aliasesFor = new(StringComparer.Ordinal);
+        foreach ((string alias, string cvar) in VirtualCvars)
+        {
+            if (!cvars.Has(cvar)) continue;
+            if (!cvars.Has(alias))
+            {
+                cvars.Register(alias, cvars.GetString(cvar));
+                string description = cvars.GetDescription(cvar);
+                if (description.Length != 0) cvars.SetDescription(alias, description);
+            }
+            aliasOf[alias] = cvar;
+            if (!aliasesFor.TryGetValue(cvar, out List<string>? list)) aliasesFor[cvar] = list = new List<string>();
+            list.Add(alias);
+        }
+        Action<string> handler = name =>
+        {
+            if (aliasOf.TryGetValue(name, out string? real)) cvars.Set(real, cvars.GetString(name));
+            else if (aliasesFor.TryGetValue(name, out List<string>? aliases))
+                foreach (string alias in aliases) cvars.Set(alias, cvars.GetString(name));
+        };
+        cvars.Changed += handler;
+        return new Unbinder(cvars, handler);
+    }
+
+    private sealed class Unbinder(CvarService cvars, Action<string> handler) : IDisposable
+    {
+        private bool _disposed;
+        public void Dispose()
+        {
+            if (_disposed) return;
+            _disposed = true;
+            cvars.Changed -= handler;
+        }
+    }
+
+    /// <summary>
+    /// cl_cmd.c <c>CL_Color_f</c>: <c>color &lt;shirt&gt; [pants]</c> (one number sets both; negative preserves
+    /// the current nibble, so <c>color -1 -1</c> leaves <c>_cl_color</c> intact instead of setting 255).
+    /// </summary>
+    public static void ApplyColorCommand(CvarService cvars, IReadOnlyList<string> argv, Action<string> print)
+    {
+        int current = (int)cvars.GetFloat("_cl_color");
+        int curTop = (current >> 4) & 15, curBottom = current & 15;
+        if (argv.Count < 2)
+        {
+            print($"\"color\" is \"{curTop} {curBottom}\"\ncolor <0-15> [0-15]\n");
+            return;
+        }
+        int topArg = (int)QcNumber(argv[1]);
+        int bottomArg = argv.Count >= 3 ? (int)QcNumber(argv[2]) : topArg;
+        int top = topArg < 0 ? curTop : topArg & 15;
+        int bottom = bottomArg < 0 ? curBottom : bottomArg & 15;
+        cvars.Set("_cl_color", ((top << 4) | bottom).ToString(CultureInfo.InvariantCulture));
     }
 
     private void ResetToDefaults(Func<string, bool> which)

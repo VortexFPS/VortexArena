@@ -76,6 +76,12 @@ public struct LegacyRenderEntity
     /// <summary>Entity number, or 0 for a one-off submitted with addentity (R_AddEntity), which has no
     /// persistent render state.</summary>
     public int Edict;
+    /// <summary>
+    /// The CSQC edict whose fields were read (always populated, including for one-offs submitted via
+    /// <c>#302 addentity(ent)</c> where <see cref="Edict"/> is 0), so attachment chains and
+    /// <c>RF_VIEWMODEL</c> transforms can still resolve <c>TagMatrix</c> against the VM edict.
+    /// </summary>
+    public int SourceEdict;
     public string Model;
     public QcVector Origin, Angles;
     /// <summary>v_forward, v_right and v_up as the entity's predraw left them; they replace

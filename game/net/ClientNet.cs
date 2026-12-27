@@ -1984,21 +1984,41 @@ public sealed class ClientNet : IDisposable
     /// snapshots, matching <see cref="ClientEntityView"/>), falling back to the latest snapshot when interpolation
     /// is disabled or unavailable.</summary>
     internal bool TryGetFollowedPose(out NVec3 origin, out NVec3 angles)
+        => TryGetFollowedPose(out origin, out angles, out _, out _, out _);
+
+    /// <summary>
+    /// Resolve the followed player's interpolated pose, interpolated velocity, ground flag, and teleport flag
+    /// on <see cref="PlayerRenderTime"/> so the first-person spectate <c>ViewModel</c> can sway smoothly
+    /// without reading discrete snapshot velocities or the local <c>MOVETYPE_NONE</c> spectator carrier.
+    /// </summary>
+    internal bool TryGetFollowedPose(out NVec3 origin, out NVec3 angles, out NVec3 velocity, out bool onGround, out bool teleported)
     {
         int followId = SpectatingNetId;
         if (followId != 0)
         {
-            if (SampleRemote(followId, PlayerRenderTime, out origin, out angles))
+            bool hasState = TryGetViewedState(followId, out var state);
+            onGround = hasState && (state.Flags & NetEntityFlags.OnGround) != 0;
+            teleported = hasState && (state.Flags & NetEntityFlags.Teleported) != 0;
+
+            if (!NoLerp && _remotes.TryGetValue(followId, out RemoteEntity? re) && re.Interp.HasData)
+            {
+                Snapshot s = re.Interp.Sample(PlayerRenderTime);
+                origin = s.Origin;
+                angles = s.Angles;
+                velocity = s.Velocity;
                 return true;
-            if (TryGetViewedState(followId, out var state))
+            }
+            if (hasState)
             {
                 origin = state.Origin;
                 angles = state.Angles;
+                velocity = state.Velocity;
                 return true;
             }
         }
 
-        origin = angles = default;
+        origin = angles = velocity = default;
+        onGround = teleported = false;
         return false;
     }
 

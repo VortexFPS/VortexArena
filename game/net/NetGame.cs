@@ -4324,13 +4324,25 @@ public sealed partial class NetGame : Node3D
     private CanvasLayer? _netHudLayer;
 
     /// <summary>The view state the first-person <see cref="ViewModel"/> sway reads (QC viewmodel_animate inputs):
-    /// the predicted local velocity + the live view angles + the predicted onground flag.</summary>
-    private ViewModel.ViewState BuildViewState() => new()
+    /// smoothed spectated pose/velocity/onground while following another player, or the predicted local state.</summary>
+    private ViewModel.ViewState BuildViewState()
     {
-        VelocityQuake = _client?.PredictedVelocity ?? default,
-        ViewAnglesQuake = _viewAngles,
-        OnGround = _carrier?.OnGround ?? false,
-    };
+        if (_client is { SpectatingNetId: > 0 } && _spectateViewSmoother.Active)
+        {
+            return new ViewModel.ViewState
+            {
+                VelocityQuake = _spectateViewSmoother.VelocityQuake,
+                ViewAnglesQuake = _spectateViewSmoother.ViewAnglesQuake,
+                OnGround = _spectateViewSmoother.OnGround,
+            };
+        }
+        return new ViewModel.ViewState
+        {
+            VelocityQuake = _client?.PredictedVelocity ?? default,
+            ViewAnglesQuake = _viewAngles,
+            OnGround = _carrier?.OnGround ?? false,
+        };
+    }
 
     /// <summary>Seed the zoom / spawn-zoom / eventchase cvars (xonotic-client.cfg defaults) so the shared
     /// <see cref="Client.FirstPersonView"/> reads authentic values even when a boot path didn't load the full
@@ -17723,6 +17735,7 @@ public sealed partial class NetGame : Node3D
     // (0 = unseeded; a target change re-seeds so a spectatee switch snaps instead of slewing).
     private NVec3 _specAngSmoothed;
     private int _specAngForId;
+    private readonly SpectateViewStateSmoother _spectateViewSmoother = new();
 
     /// <summary>
     /// Exponential shortest-arc smoothing over the followed player's view angles
@@ -17825,7 +17838,7 @@ public sealed partial class NetGame : Node3D
         // would still replay our inputs and walk the camera off them; sourcing the followed entity's snapshot pose
         // directly (and slaving the view angles, QC SpectateCopy fixangle) is the robust fix. Falls through to the
         // predicted path if neither an interpolated nor a raw pose is available.
-        if (_client.TryGetFollowedPose(out NVec3 specOrg, out NVec3 specAng))
+        if (_client.TryGetFollowedPose(out NVec3 specOrg, out NVec3 specAng, out NVec3 specVel, out bool specOnGround, out bool specTeleported))
         {
             // QC View_SpectatorCamera (view.qc:655): while following a player (spectatee_status > 0), the user
             // chase_active cvar drives a THIRD-PERSON spectator camera that pulls back from the spectated player
@@ -17844,6 +17857,18 @@ public sealed partial class NetGame : Node3D
                     ? _client.SpectatingNetId : 0);
             if (_client.NoLerp)
                 _specAngForId = 0; // Re-seed the angle smoother when interpolation is re-enabled.
+            NVec3 viewAngles = _client.NoLerp ? specAng : SmoothSpectateAngles(specAng, dt);
+            if (_spectateViewSmoother.Update(
+                    _client.SpectatingNetId,
+                    specOrg,
+                    viewAngles,
+                    specVel,
+                    specOnGround,
+                    specTeleported,
+                    dt))
+            {
+                _viewModel?.NotifyTeleported();
+            }
             var sst = new Client.FirstPersonView.ViewState
             {
                 OriginQuake = specOrg,
@@ -17851,12 +17876,17 @@ public sealed partial class NetGame : Node3D
                 VelocityQuake = NVec3.Zero,
                 // See what the spectated player sees — through a smoother: a bot only re-aims every AI think
                 // and a human's angles arrive at the tick rate, so the raw follow angles pan in visible steps.
-                ViewAnglesQuake = _client.NoLerp ? specAng : SmoothSpectateAngles(specAng, dt),
+                ViewAnglesQuake = viewAngles,
                 IsDead = false,              // following a live player — no death-cam pullback
                 EyeHeightZ = EyeHeight,
             };
             _view.UpdateView(_camera, sst, dt);
             return;
+        }
+        if (_spectateViewSmoother.Active)
+        {
+            _spectateViewSmoother.Reset();
+            _viewModel?.NotifyTeleported();
         }
         _view.Spectating = false;
         _specAngForId = 0;                  // and the spectate-angle smoother re-seeds on the next follow

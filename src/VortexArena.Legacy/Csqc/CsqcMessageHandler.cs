@@ -152,7 +152,7 @@ public sealed class CsqcMessageHandler : IDpClientHandler
         // "first update is the final signon stage"
         if (State.Signon == DpProtocol.Signons - 1) State.Signon = DpProtocol.Signons;
         State.NetworkEntities = entities;
-        entities.MoveLerpStates(frame, State.ServerTime, State.ServerPrevTime, State.FixAngle0 && !State.FixAngle1);
+        entities.MoveLerpStates(frame, State.ServerTime, State.ServerPrevTime, State.IsTeleportFixAngle, State.ViewEntity);
         if (State.ViewEntity > 0 && State.ViewEntity < entities.Count)
         {
             Vector3 origin = entities.Current(State.ViewEntity).Origin;

@@ -134,80 +134,102 @@ public static class VmapMapChecker
             totalCandidateFaces += b.Faces.Count;
         }
 
-        var flatFaces = new VmapMapCheckJob.FaceSnap[totalCandidateFaces];
-        var faceStarts = new int[candidates.Count];
-        int fi = 0;
-        for (int i = 0; i < candidates.Count; i++)
+        long poolGen = VmapMapCheckJob.CurrentPoolGeneration();
+        int estFaceChunks = (totalCandidateFaces + VmapMapCheckJob.ChunkSize - 1) >> VmapMapCheckJob.ChunkShift;
+        var faceChunkList = totalCandidateFaces > 0 ? new List<VmapMapCheckJob.FaceSnap[]>(estFaceChunks) : null;
+        VmapMapCheckJob.FaceSnap[][]? faceChunks = null;
+        try
         {
-            VmapBrush b = candidates[i];
-            faceStarts[i] = fi;
-            for (int f = 0; f < b.Faces.Count; f++)
+            var faceStarts = new int[candidates.Count];
+            int fi = 0;
+            for (int i = 0; i < candidates.Count; i++)
             {
-                VmapFace face = b.Faces[f];
-                flatFaces[fi++] = new VmapMapCheckJob.FaceSnap(face.Plane, face.Material, face.SurfaceFlags);
-            }
-        }
-
-        // Building windings for every solid brush is independent per brush and dominates the check on large maps.
-        var built = new (bool Ok, SolidBrushInfo Info, ulong DrawMask, bool[]? DrawOverflow)[candidates.Count];
-        var parallelOpts = new ParallelOptions
-        {
-            CancellationToken = cancellationToken,
-            MaxDegreeOfParallelism = Math.Max(1, Math.Min(Environment.ProcessorCount - 1, 4)),
-        };
-        Parallel.For(0, candidates.Count, parallelOpts, i =>
-        {
-            VmapBrush b = candidates[i];
-            Vector3[][] windings = VmapWinding.GetOrBuildBrushWindings(b, out bool hasBounds, out Vector3 lo, out Vector3 hi);
-            if (!hasBounds)
-                return;
-
-            int fc = b.Faces.Count;
-            int fStart = faceStarts[i];
-            var planes = new VmapPlane[fc];
-            ulong drawMask = 0UL;
-            bool[]? drawOverflow = fc > 64 ? new bool[fc - 64] : null;
-            for (int f = 0; f < fc; f++)
-            {
-                VmapMapCheckJob.FaceSnap fs = flatFaces[fStart + f];
-                planes[f] = fs.Plane;
-                bool draws = !VmapBrush.IsToolMaterial(fs.Material)
-                    && (fs.SurfaceFlags & VmapGeometryBuilder.SurfaceNoDraw) == 0;
-                if (draws)
+                VmapBrush b = candidates[i];
+                faceStarts[i] = fi;
+                for (int f = 0; f < b.Faces.Count; f++)
                 {
-                    if (f < 64) drawMask |= 1UL << f;
-                    else drawOverflow![f - 64] = true;
+                    int fIdx = fi++;
+                    int fChunkIdx = fIdx >> VmapMapCheckJob.ChunkShift;
+                    int fOffset = fIdx & VmapMapCheckJob.ChunkMask;
+                    while (faceChunkList!.Count <= fChunkIdx)
+                        VmapMapCheckJob.RentChunk(faceChunkList, poolGen);
+                    VmapFace face = b.Faces[f];
+                    faceChunkList[fChunkIdx][fOffset] = new VmapMapCheckJob.FaceSnap(face.Plane, face.Material, face.SurfaceFlags);
                 }
             }
+            faceChunks = faceChunkList is { Count: > 0 } ? faceChunkList.ToArray() : null;
+            faceChunkList = null;
+            var flatFaces = new VmapMapCheckJob.ChunkedSnap<VmapMapCheckJob.FaceSnap>(faceChunks, fi);
 
-            bool isOpaque = !b.IsToolBrush && (b.ContentFlags & ContentsTranslucent) == 0;
-            built[i] = (true, new SolidBrushInfo(b.Id, b.IsDetail, b.IsToolBrush, isOpaque, fStart, fc, planes, windings, lo, hi), drawMask, drawOverflow);
-        });
+            // Building windings for every solid brush is independent per brush and dominates the check on large maps.
+            var built = new (bool Ok, SolidBrushInfo Info, ulong DrawMask, bool[]? DrawOverflow)[candidates.Count];
+            var parallelOpts = new ParallelOptions
+            {
+                CancellationToken = cancellationToken,
+                MaxDegreeOfParallelism = Math.Max(1, Math.Min(Environment.ProcessorCount - 1, 4)),
+            };
+            Parallel.For(0, candidates.Count, parallelOpts, i =>
+            {
+                VmapBrush b = candidates[i];
+                Vector3[][] windings = VmapWinding.GetOrBuildBrushWindings(b, out bool hasBounds, out Vector3 lo, out Vector3 hi);
+                if (!hasBounds)
+                    return;
 
-        return RunAllChecks(doc, doc.Entities, flatFaces, built, brushEntityCenters: null, defs, cap, cancellationToken);
+                int fc = b.Faces.Count;
+                int fStart = faceStarts[i];
+                var planes = new VmapPlane[fc];
+                ulong drawMask = 0UL;
+                bool[]? drawOverflow = fc > 64 ? new bool[fc - 64] : null;
+                for (int f = 0; f < fc; f++)
+                {
+                    VmapMapCheckJob.FaceSnap fs = flatFaces[fStart + f];
+                    planes[f] = fs.Plane;
+                    bool draws = !VmapBrush.IsToolMaterial(fs.Material)
+                        && (fs.SurfaceFlags & VmapGeometryBuilder.SurfaceNoDraw) == 0;
+                    if (draws)
+                    {
+                        if (f < 64) drawMask |= 1UL << f;
+                        else drawOverflow![f - 64] = true;
+                    }
+                }
+
+                bool isOpaque = !b.IsToolBrush && (b.ContentFlags & ContentsTranslucent) == 0;
+                built[i] = (true, new SolidBrushInfo(b.Id, b.IsDetail, b.IsToolBrush, isOpaque, fStart, fc, planes, windings, lo, hi), drawMask, drawOverflow);
+            });
+
+            return RunAllChecks(doc, doc.Entities, flatFaces, built, brushEntityCenters: null, defs, cap, cancellationToken);
+        }
+        finally
+        {
+            VmapMapCheckJob.ReturnChunkList(ref faceChunkList, clear: true, poolGen);
+            VmapMapCheckJob.ReturnChunks(ref faceChunks, clear: true, poolGen);
+        }
     }
 
     /// <summary>
-    /// Zero-hydration worker path used by <see cref="VmapMapCheckJob"/>: validates flat <see cref="VmapMapCheckJob.BrushSnap"/>
-    /// and <see cref="VmapMapCheckJob.FaceSnap"/> arrays directly while reusing plane-hash-validated brush windings.
+    /// Zero-hydration worker path used by <see cref="VmapMapCheckJob"/>: validates SOH-chunked
+    /// <see cref="VmapMapCheckJob.BrushSnap"/> and <see cref="VmapMapCheckJob.FaceSnap"/> snapshots directly
+    /// while reusing plane-hash-validated brush windings.
     /// Produces identical <see cref="MapCheckIssue"/> results to <see cref="Check(VmapDocument, EntityDefs?, int, CancellationToken)"/>.
     /// </summary>
     internal static IReadOnlyList<MapCheckIssue> CheckFlat(
-        VmapMapCheckJob.BrushSnap[] brushes,
-        VmapMapCheckJob.FaceSnap[] faces,
+        VmapMapCheckJob.ChunkedSnap<VmapMapCheckJob.BrushSnap> brushes,
+        VmapMapCheckJob.ChunkedSnap<VmapMapCheckJob.FaceSnap> faces,
         VmapEntity[] entities,
         Dictionary<int, Vector3>? brushEntityCenters,
         EntityDefs? defs,
         int maxIssuesPerCategory,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        out (int BrushIndex, VmapBrush.WindingsCacheEntry Windings, VmapBrush.BoundsCacheEntry Bounds)[]? newCaches)
     {
         int cap = Math.Max(1, maxIssuesPerCategory);
         cancellationToken.ThrowIfCancellationRequested();
 
         var nonSolidBrushIds = CollectNonSolidEntityBrushIds(entities);
 
-        var candidateIndices = new List<int>(brushes.Length);
-        for (int i = 0; i < brushes.Length; i++)
+        int brushCount = brushes.Count;
+        var candidateIndices = new List<int>(brushCount);
+        for (int i = 0; i < brushCount; i++)
         {
             VmapMapCheckJob.BrushSnap b = brushes[i];
             if ((b.ContentFlags & ContentsSolid) == 0 || b.FaceCount < 4)
@@ -218,38 +240,18 @@ public static class VmapMapChecker
         }
 
         var built = new (bool Ok, SolidBrushInfo Info, ulong DrawMask, bool[]? DrawOverflow)[candidateIndices.Count];
+        System.Collections.Concurrent.ConcurrentBag<(int BrushIndex, VmapBrush.WindingsCacheEntry Windings, VmapBrush.BoundsCacheEntry Bounds)>? cacheUpdates = null;
+        // Leave headroom for Godot main/render threads and any concurrent background light bake.
+        int maxDop = Math.Max(1, Math.Min(Environment.ProcessorCount >= 6 ? Environment.ProcessorCount - 3 : Environment.ProcessorCount - 1, 2));
         var parallelOpts = new ParallelOptions
         {
             CancellationToken = cancellationToken,
-            MaxDegreeOfParallelism = Math.Max(1, Math.Min(Environment.ProcessorCount - 1, 4)),
+            MaxDegreeOfParallelism = maxDop,
         };
         Parallel.For(0, candidateIndices.Count, parallelOpts, ci =>
         {
-            VmapMapCheckJob.BrushSnap b = brushes[candidateIndices[ci]];
-            Vector3[][] windings;
-            Vector3 lo, hi;
-            if (b.CachedWindings is { } cw && cw.PlaneHash == b.PlaneHash)
-            {
-                if (!cw.HasBounds)
-                    return;
-                windings = cw.Windings;
-                lo = cw.Mins;
-                hi = cw.Maxs;
-            }
-            else
-            {
-                var tmp = new VmapBrush { Id = b.Id, ContentFlags = b.ContentFlags, IsDetail = b.IsDetail, IsToolBrush = b.IsToolBrush };
-                tmp.Faces.Capacity = b.FaceCount;
-                for (int f = 0; f < b.FaceCount; f++)
-                {
-                    VmapMapCheckJob.FaceSnap fs = faces[b.FaceStart + f];
-                    tmp.Faces.Add(new VmapFace { Plane = fs.Plane, Material = fs.Material, SurfaceFlags = fs.SurfaceFlags });
-                }
-                windings = VmapWinding.BuildBrushWindings(tmp);
-                if (!TryComputeBoundsFromWindings(windings, out lo, out hi))
-                    return;
-            }
-
+            int brushIdx = candidateIndices[ci];
+            VmapMapCheckJob.BrushSnap b = brushes[brushIdx];
             int fc = b.FaceCount;
             int fStart = b.FaceStart;
             var planes = new VmapPlane[fc];
@@ -268,9 +270,35 @@ public static class VmapMapChecker
                 }
             }
 
+            Vector3[][] windings;
+            Vector3 lo, hi;
+            if (b.CachedWindings is { } cw && cw.PlaneHash == b.PlaneHash)
+            {
+                if (!cw.HasBounds)
+                    return;
+                windings = cw.Windings;
+                lo = cw.Mins;
+                hi = cw.Maxs;
+            }
+            else
+            {
+                windings = VmapWinding.BuildWindingsFromPlanes(planes);
+                bool hasBounds = TryComputeBoundsFromWindings(windings, out lo, out hi);
+                var wEntry = new VmapBrush.WindingsCacheEntry(b.PlaneHash, windings, hasBounds, lo, hi);
+                var bEntry = new VmapBrush.BoundsCacheEntry(b.PlaneHash, hasBounds, lo, hi);
+                var bag = Volatile.Read(ref cacheUpdates)
+                    ?? Interlocked.CompareExchange(ref cacheUpdates, new(), null)
+                    ?? Volatile.Read(ref cacheUpdates)!;
+                bag.Add((brushIdx, wEntry, bEntry));
+                if (!hasBounds)
+                    return;
+            }
+
             bool isOpaque = !b.IsToolBrush && (b.ContentFlags & ContentsTranslucent) == 0;
             built[ci] = (true, new SolidBrushInfo(b.Id, b.IsDetail, b.IsToolBrush, isOpaque, fStart, fc, planes, windings, lo, hi), drawMask, drawOverflow);
         });
+
+        newCaches = cacheUpdates is { IsEmpty: false } ? cacheUpdates.ToArray() : null;
 
         return RunAllChecks(doc: null, entities, faces, built, brushEntityCenters, defs, cap, cancellationToken);
     }
@@ -278,7 +306,7 @@ public static class VmapMapChecker
     private static IReadOnlyList<MapCheckIssue> RunAllChecks(
         VmapDocument? doc,
         IReadOnlyList<VmapEntity> entities,
-        VmapMapCheckJob.FaceSnap[] faces,
+        VmapMapCheckJob.ChunkedSnap<VmapMapCheckJob.FaceSnap> faces,
         (bool Ok, SolidBrushInfo Info, ulong DrawMask, bool[]? DrawOverflow)[] built,
         Dictionary<int, Vector3>? brushEntityCenters,
         EntityDefs? defs,
@@ -552,7 +580,7 @@ public static class VmapMapChecker
     // =========================================================================
 
     private static void CheckTallSteps(
-        VmapMapCheckJob.FaceSnap[] faces,
+        VmapMapCheckJob.ChunkedSnap<VmapMapCheckJob.FaceSnap> faces,
         List<SolidBrushInfo> solids,
         SpatialGrid3D solidGrid,
         VmapFaceCulling culler,
@@ -840,7 +868,7 @@ public static class VmapMapChecker
     // =========================================================================
 
     private static void CheckNarrowDoorways(
-        VmapMapCheckJob.FaceSnap[] faces,
+        VmapMapCheckJob.ChunkedSnap<VmapMapCheckJob.FaceSnap> faces,
         List<SolidBrushInfo> solids,
         SpatialGrid3D solidGrid,
         VmapFaceCulling culler,
@@ -1368,7 +1396,7 @@ public static class VmapMapChecker
     // =========================================================================
 
     private static void CheckBuriedTexturedFaces(
-        VmapMapCheckJob.FaceSnap[] faces,
+        VmapMapCheckJob.ChunkedSnap<VmapMapCheckJob.FaceSnap> faces,
         List<SolidBrushInfo> solids,
         VmapFaceCulling culler,
         int cap,

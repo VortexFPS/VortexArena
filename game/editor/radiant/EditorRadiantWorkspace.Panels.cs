@@ -32,6 +32,9 @@ public sealed partial class EditorRadiantWorkspace
     private EditorThumbnailCache? _thumbnails;
     private bool _materialsPopulated;
     private string _activeRightDockTab = DockTabSurface;
+    private int _lastStatusSelCount = -1;
+    private VmapSelectionKind _lastStatusSelKind = VmapSelectionKind.None;
+    private string _lastStatusSelSummary = "No selection";
 
     /// <summary>R4 top menu bar and icon toolbar mounted in Radiant workspace.</summary>
     public EditorRadiantChrome Chrome => _radiantChrome;
@@ -227,8 +230,10 @@ public sealed partial class EditorRadiantWorkspace
         ToolMode activeMode = controller?.Mode ?? ToolMode.Object;
         _radiantChrome.Sync(activeTool, activeMode);
 
-        // Populate material browser catalog lazily from current document if asset catalog wasn't pushed yet
-        if (!_materialsPopulated && doc is not null && doc.Brushes.Count > 0)
+        // Populate material browser catalog lazily ONLY when the user opens the Textures tab so opening
+        // Radiant on 75k-brush maps never stalls scanning 450k faces and building 160 hidden thumbnail tiles.
+        if (!_materialsPopulated && _surfacePanel.Visible && _surfacePanel.IsTexturesTabActive
+            && doc is not null && doc.Brushes.Count > 0)
         {
             var seen = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
             for (int b = 0; b < doc.Brushes.Count; b++)
@@ -245,18 +250,28 @@ public sealed partial class EditorRadiantWorkspace
             _materialsPopulated = true;
         }
 
-        EditorEntityLabelStyle labelStyle = ParseEntityLabelStyle(
-            cvars?.GetString(EditorCvarRegistry.CvarEntityLabels));
-        _entityPanel.Sync(doc, selection, defs: null, geometryVersion: geomVer, labelStyle: labelStyle);
-        _surfacePanel.Sync(doc, selection, geometryVersion: geomVer, textureLock: controller?.TextureLock ?? true);
+        if (_entityPanel is { Visible: true })
+        {
+            EditorEntityLabelStyle labelStyle = ParseEntityLabelStyle(
+                cvars?.GetString(EditorCvarRegistry.CvarEntityLabels));
+            _entityPanel.Sync(doc, selection, defs: null, geometryVersion: geomVer, labelStyle: labelStyle);
+        }
+        if (_surfacePanel.Visible)
+            _surfacePanel.Sync(doc, selection, geometryVersion: geomVer, textureLock: controller?.TextureLock ?? true);
 
         int selCount = selection?.Count ?? 0;
         VmapSelectionKind selKind = selCount > 0 ? selection![0].Kind : VmapSelectionKind.None;
-        string selSummary = selCount == 0
-            ? "No selection"
-            : selCount == 1
-                ? $"1 {selKind.ToString().ToLowerInvariant()}"
-                : $"{selCount} items";
+        if (selCount != _lastStatusSelCount || selKind != _lastStatusSelKind)
+        {
+            _lastStatusSelCount = selCount;
+            _lastStatusSelKind = selKind;
+            _lastStatusSelSummary = selCount == 0
+                ? "No selection"
+                : selCount == 1
+                    ? $"1 {selKind.ToString().ToLowerInvariant()}"
+                    : $"{selCount} items";
+        }
+        string selSummary = _lastStatusSelSummary;
 
         RadiantActionStatus lastStatus = Interaction.LastStatus;
         var statusState = new EditorRadiantStatusState

@@ -1,0 +1,33 @@
+Vortex Arena Player Forge
+=========================
+
+The human base topology, skinning weights and shape targets in the generated
+data/core.pk3dir/forge assets come from MakeHuman Community's MPFB data.
+https://github.com/makehumancommunity/mpfb2/blob/master/LICENSE.md
+Source tree revision 30c159e4632ce72a6c0c6ec9650987cf432608cc
+
+Skin and eye materials and fitted meshes come from the MakeHuman Community
+system assets and CC0 collections. Source asset IDs, creator names and packs
+for fitted items are listed in data/core.pk3dir/forge/credits.json.
+https://static.makehumancommunity.org/assets/assetpacks/makehuman_system_assets.html
+https://files.makehumancommunity.org/asset_packs/
+https://creativecommons.org/publicdomain/zero/1.0/
+
+MakeHuman system asset credits include Data Collection AB, Joel Palmius,
+Jonas Hauquier and the MakeHuman Community. Derived separates use the
+original garment's source ID before the double underscore. The build inputs,
+pack checksums and generation steps are recorded in tools/playerforge.
+
+The bodies under the armour kits and the faces of the human characters are
+sculpted from the Human Base Meshes of the Blender Studio (bundle 1.4.1),
+which are dedicated to the public domain under CC0 1.0.
+https://www.blender.org/download/demo-files/#assets
+https://creativecommons.org/publicdomain/zero/1.0/
+
+The armour, garments, hair and textures of the kits (*.vfk) are original work
+for Vortex Arena, made by the sculpting tools in tools/playerforge/kit after
+the character turnarounds in tools/playerforge/references.
+
+Every character uses the stock Erebus skeleton and motion data from the game's
+Xonotic content. Player packs include this data. See COPYING.xonotic and GPL-3
+here for those terms. The CC0 dedications apply to their source assets only.

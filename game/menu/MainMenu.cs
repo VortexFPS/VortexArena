@@ -191,6 +191,8 @@ public partial class MainMenu : MenuScreen, INexposeeDialog
         catcher.AddThemeStyleboxOverride("hover", empty);
         catcher.AddThemeStyleboxOverride("focus", empty);
         catcher.Pressed += () => OpenPanel(t);
+        catcher.MouseEntered += Wake;
+        catcher.MouseExited += Wake;
         slot.AddChild(catcher);
 
         t.Slot = slot; t.Frame = frame; t.TitleLabel = titleLabel; t.Close = close; t.ContentHolder = holder; t.Catcher = catcher;
@@ -248,28 +250,32 @@ public partial class MainMenu : MenuScreen, INexposeeDialog
         return false;
     }
 
+    private void Wake()
+    {
+        if (IsVisibleInTree())
+            SetProcess(true);
+    }
+
     public override void _Notification(int what)
     {
         if (what == (int)NotificationVisibilityChanged)
             SetProcess(IsVisibleInTree());
+        else if (what == (int)NotificationResized)
+            Wake();
     }
 
     public override void _Process(double delta)
     {
-        // (perf 2026-08-03) The menu tree stays INSTANTIATED during a match — Shell only sets
-        // _menu.Visible = false — and Shell runs ProcessModeEnum.Always, so this kept running the full
-        // LayoutFrame() every frame while completely invisible: ~40 marshalled property writes (per-tile
-        // Lerp + Scale/Position/Modulate/Visible/MouseFilter, plus the brand modulate) for pixels nobody
-        // renders. Nothing here has an effect while hidden, and the layout is recomputed on the frame it
-        // reappears anyway (the animation restarts from _factor).
         if (!IsVisibleInTree())
             return;
         _delta = (float)delta;
+        bool animating = false;
         if (_active != null)
         {
             float dir = _opening ? 1f : -1f;
             float before = _factor;
             _factor = Mathf.Clamp(_factor + dir * AnimSpeed * (float)delta, 0f, 1f);
+            animating = _opening ? _factor < 1f : _factor > 0f;
             // Nexposee_draw: the dialog gets the focus (focusEnter) when the opening animation ends.
             if (_opening && before < 1f && _factor >= 1f)
                 foreach (Node n in _active.ContentHolder.GetChildren())
@@ -277,14 +283,16 @@ public partial class MainMenu : MenuScreen, INexposeeDialog
             if (!_opening && _factor <= 0f)
                 _active = null;
         }
-        LayoutFrame();
+        bool settled = LayoutFrame();
+        if (!animating && settled)
+            SetProcess(false);
     }
 
-    private void LayoutFrame()
+    private bool LayoutFrame()
     {
         Vector2 vp = Size;
         if (vp.X <= 0 || vp.Y <= 0)
-            return;
+            return false;
 
         float fit = MenuMetrics.FitScale(vp.Y);
         float canvasW = MenuMetrics.ConWidth * fit;
@@ -308,6 +316,7 @@ public partial class MainMenu : MenuScreen, INexposeeDialog
             if (_logo != null) _logo.CustomMinimumSize = logo.Size * k;
         }
 
+        bool allSettled = true;
         foreach (Tile t in _tiles)
         {
             Vector2 openSize = new(t.SizeNorm.X * canvasW, t.SizeNorm.Y * canvasH);
@@ -337,7 +346,10 @@ public partial class MainMenu : MenuScreen, INexposeeDialog
             }
             // "setAlphaOf(e, e.Container_alpha * (1 - f) + a * f)" with f = min(1, frametime * 10).
             float ease = Mathf.Min(1f, _delta * 10f);
-            float alpha = t.Alpha = _delta <= 0f ? target : t.Alpha * (1f - ease) + target * ease;
+            float alpha = _delta <= 0f ? target : t.Alpha * (1f - ease) + target * ease;
+            if (Mathf.Abs(alpha - target) < 0.001f) alpha = target;
+            else allSettled = false;
+            t.Alpha = alpha;
             t.Slot.Visible = isActive || alpha > 0.02f;
 
             t.Slot.Scale = new Vector2(scale, scale);
@@ -357,6 +369,7 @@ public partial class MainMenu : MenuScreen, INexposeeDialog
         // The logo stays put when a dialog opens: in menu.qc it is a layer of the background (background_l2,
         // drawBackground), drawn whenever the menu is up, and an open dialog shows it through its translucent body.
         MouseFilter = (_active != null && _factor > 0.5f) ? MouseFilterEnum.Stop : MouseFilterEnum.Pass;
+        return allSettled;
     }
 
     /// <summary>Lay out each slot's children at the open size (screen px). Called on first frame + viewport resize.</summary>
@@ -393,6 +406,7 @@ public partial class MainMenu : MenuScreen, INexposeeDialog
         _opening = true;
         MoveChild(t.Slot, GetChildCount() - 1); // above the rest, with its title over it
         MoveChild(t.TitleLabel, GetChildCount() - 1);
+        Wake();
     }
 
     /// <summary>Begin collapsing the open dialog back to its fan slot. Safe when nothing is open.</summary>
@@ -401,6 +415,7 @@ public partial class MainMenu : MenuScreen, INexposeeDialog
         if (_active != null)
         {
             _opening = false;
+            Wake();
             // Persist archived cvars when a panel collapses — the nexposee panels never leave the tree, so a
             // settings/profile edit would otherwise only be written at shutdown (DP saves config on menu exit).
             MenuState.SaveUserConfig();

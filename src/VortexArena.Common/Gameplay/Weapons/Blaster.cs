@@ -137,6 +137,10 @@ public sealed class Blaster : Weapon
     /// </summary>
     public void FirePrimaryDirect(Entity actor, WeaponSlot slot) => Attack(actor, slot);
 
+    private EntityTouch? _onTouchDel;
+    private EntityThink? _onThinkDel;
+    private static readonly EntityThink s_removeEntity = static s => Api.Entities.Remove(s);
+
     // W_Blaster_Attack — common/weapons/weapon/blaster.qc
     private void Attack(Entity actor, WeaponSlot slot)
     {
@@ -171,10 +175,10 @@ public sealed class Blaster : Weapon
         missile.BotDodgeRating = Primary.Damage;
 
         // settouch(missile, W_Blaster_Touch); — detonate + radius damage on contact.
-        missile.Touch = (self, other) => OnTouch(self, other);
+        missile.Touch = _onTouchDel ??= OnTouch;
 
         // setthink(missile, W_Blaster_Think) at +delay; the think arms MOVETYPE_FLY then SUB_Remove at +lifetime.
-        missile.Think = self => OnThink(self);
+        missile.Think = _onThinkDel ??= OnThink;
         missile.NextThink = Api.Clock.Time + Primary.Delay;
 
         // MUTATOR_CALLHOOK(EditProjectile, actor, missile) — lets mutators edit the just-spawned bolt
@@ -196,7 +200,7 @@ public sealed class Blaster : Weapon
     private void OnThink(Entity self)
     {
         self.MoveType = MoveType.Fly;
-        self.Think = s => Api.Entities.Remove(s); // SUB_Remove
+        self.Think = s_removeEntity; // SUB_Remove
         self.NextThink = Api.Clock.Time + Primary.Lifetime;
     }
 

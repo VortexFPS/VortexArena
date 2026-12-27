@@ -381,6 +381,8 @@ public static class DecorRuntimePolicy
                 if (populateCache && bakedCache is not null)
                 {
                     UpdateMemoryCache(bakedCache, diskHit, mapHash, cacheRecipeHash);
+                    if (diskBaked.TryGetBlob(DecorRadiance.Blob, out byte[]? diskRad))
+                        bakedCache.SetBlob(DecorRadiance.Blob, diskRad, diskBaked.GetBlobVersion(DecorRadiance.Blob));
                     mirrored = true;
                 }
 
@@ -418,11 +420,27 @@ public static class DecorRuntimePolicy
         bool populated = false;
         if (populateCache)
         {
+            var lighting = MapLighting.Read(doc);
+            bool bakeRadiance = lighting.Path == LightingPath.Enhanced
+                && lighting.Quality > 0
+                && !doc.Decor.Recipe.KeepCustomLights;
+            byte[]? bakedRadianceBytes = null;
+            int bakedRadianceVersion = 0;
+
             if (bakedCache is not null)
             {
                 try
                 {
                     UpdateMemoryCache(bakedCache, solved, mapHash, cacheRecipeHash);
+                    if (bakeRadiance)
+                    {
+                        DecorRadiance.Bake(bakedCache, DecorSkinBatcher.Build(doc, solved.Surfaces).ToArray(), solved, lighting.Quality);
+                        if (bakedCache.TryGetBlob(DecorRadiance.Blob, out byte[]? radBytes))
+                        {
+                            bakedRadianceBytes = radBytes;
+                            bakedRadianceVersion = bakedCache.GetBlobVersion(DecorRadiance.Blob);
+                        }
+                    }
                     populated = true;
                 }
                 catch (IOException ex)
@@ -439,6 +457,13 @@ public static class DecorRuntimePolicy
                 try
                 {
                     VmapBakedCache toSave = BuildUpdatedBakedCache(diskBaked, mapHash, cacheRecipeHash, solved);
+                    if (bakeRadiance)
+                    {
+                        if (bakedRadianceBytes is not null)
+                            toSave.SetBlob(DecorRadiance.Blob, bakedRadianceBytes, bakedRadianceVersion);
+                        else
+                            DecorRadiance.Bake(toSave, DecorSkinBatcher.Build(doc, solved.Surfaces).ToArray(), solved, lighting.Quality);
+                    }
                     VmapBuildCache.SaveBaked(cacheDir, mapHash, toSave);
                     populated = true;
                 }
@@ -511,6 +536,71 @@ public static class DecorRuntimePolicy
 
         DecorCacheCodec.WriteToBakedCache(baked, solution);
         return baked;
+    }
+
+    /// <summary>
+    /// Store <paramref name="solution"/> (and <see cref="DecorRadiance.Blob"/> when Enhanced reflections apply)
+    /// into <paramref name="cache"/> under the canonical document and recipe-theme keys so runtime
+    /// <see cref="ResolveForRuntime"/> hits both blobs immediately. Preserves unrelated same-document blobs
+    /// such as lightmaps and occluders.
+    /// </summary>
+    public static bool TryPopulateBakedCache(
+        VmapBakedCache cache,
+        VmapDocument doc,
+        DecorThemeCatalog catalog,
+        DecorSolution solution,
+        string documentHash,
+        DecorRadiance? precomputedRadiance = null,
+        IReadOnlyList<DecorSkinBatch>? skins = null,
+        Action<string>? warn = null)
+    {
+        ArgumentNullException.ThrowIfNull(cache);
+        ArgumentNullException.ThrowIfNull(doc);
+        ArgumentNullException.ThrowIfNull(catalog);
+        ArgumentNullException.ThrowIfNull(solution);
+        ArgumentException.ThrowIfNullOrEmpty(documentHash);
+
+        var lighting = MapLighting.Read(doc);
+        if (lighting.Path == LightingPath.Q3Map2 || !ShouldRenderDecoration(doc))
+            return false;
+
+        DecorRecipeState recipe = doc.Decor.Recipe;
+        string requestedThemeId = recipe.ThemeId.Trim();
+        if (!catalog.TryGetById(requestedThemeId, out DecorThemePack theme))
+            return false;
+
+        DecorVariantSpec? resolvedVariantSpec = theme.FindVariant(recipe.VariantId?.Trim() ?? string.Empty) ?? theme.DefaultVariant;
+        string expectedVariantId = resolvedVariantSpec?.Id ?? string.Empty;
+        string themeHash = theme.ComputeContentHash();
+
+        if (!string.Equals(solution.ThemeId, theme.Id, StringComparison.OrdinalIgnoreCase)
+            || !string.Equals(solution.VariantId, expectedVariantId, StringComparison.OrdinalIgnoreCase)
+            || solution.Seed != recipe.Seed
+            || !string.Equals(solution.ThemeContentHash, themeHash, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        string recipeFp = ComputeRecipeFingerprint(doc.Decor);
+        string cacheRecipeHash = ComputeRecipeThemeHash(doc.Decor, theme, catalog, recipeFp, themeHash, lighting.Path);
+        try
+        {
+            UpdateMemoryCache(cache, solution, documentHash, cacheRecipeHash);
+        }
+        catch (IOException ex)
+        {
+            EmitWarning($"[DecorRuntimePolicy] Could not encode decoration cache: {ex.Message}", warn);
+            return false;
+        }
+
+        if (lighting.Path == LightingPath.Enhanced && lighting.Quality > 0 && !recipe.KeepCustomLights)
+        {
+            if (precomputedRadiance is not null)
+                DecorRadiance.Write(cache, precomputedRadiance, solution, lighting.Quality);
+            else
+                DecorRadiance.Bake(cache, skins ?? DecorSkinBatcher.Build(doc, solution.Surfaces).ToArray(), solution, lighting.Quality);
+        }
+        return true;
     }
 
     private static bool TryReadValidatedCachedSolution(

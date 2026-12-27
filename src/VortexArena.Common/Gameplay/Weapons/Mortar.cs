@@ -127,14 +127,31 @@ public sealed class Mortar : Weapon
                 // Flag every live primary grenade this actor owns to detonate (W_Mortar_Grenade_Think1
                 // explodes it once it has bounced remote_minbouncecnt times).
                 bool found = false;
-                foreach (Entity g in Api.Entities.FindByClass("grenade"))
+                if (Api.Entities.All is { } allEnts)
                 {
-                    if (!ReferenceEquals(g.Owner, actor) || g.IsFreed) continue;
-                    if (g.NetName != NetName) continue;
-                    if (g.DeadState != DeadFlag.Dying) // reuse DeadState as the gl_detonate_later latch
+                    for (int i = 0, n = allEnts.Count; i < n; i++)
                     {
-                        g.DeadState = DeadFlag.Dying;
-                        found = true;
+                        Entity g = allEnts[i];
+                        if (g.IsFreed || !ReferenceEquals(g.Owner, actor) || g.ClassName != "grenade" || g.NetName != NetName)
+                            continue;
+                        if (g.DeadState != DeadFlag.Dying) // reuse DeadState as the gl_detonate_later latch
+                        {
+                            g.DeadState = DeadFlag.Dying;
+                            found = true;
+                        }
+                    }
+                }
+                else
+                {
+                    foreach (Entity g in Api.Entities.FindByClass("grenade"))
+                    {
+                        if (!ReferenceEquals(g.Owner, actor) || g.IsFreed) continue;
+                        if (g.NetName != NetName) continue;
+                        if (g.DeadState != DeadFlag.Dying) // reuse DeadState as the gl_detonate_later latch
+                        {
+                            g.DeadState = DeadFlag.Dying;
+                            found = true;
+                        }
                     }
                 }
                 if (found) Api.Sound.Play(actor, SoundChannel.Body, "weapons/grenade_det.wav");

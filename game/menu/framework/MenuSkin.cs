@@ -577,6 +577,49 @@ public static class MenuSkin
         return tex;
     }
 
+    internal static bool TryGetCachedImage(string baseNameNoExt, out Texture2D? tex)
+    {
+        if (string.IsNullOrEmpty(baseNameNoExt)) { tex = null; return true; }
+        return _texCache.TryGetValue("img:" + baseNameNoExt, out tex);
+    }
+
+    /// <summary>OFF-THREAD-SAFE: read and decode an image from VFS into a CPU <see cref="Godot.Image"/> without touching RenderingServer.</summary>
+    internal static Godot.Image? DecodeImageOffThread(string baseNameNoExt)
+    {
+        if (string.IsNullOrEmpty(baseNameNoExt)) return null;
+        return DecodeImageRaw(baseNameNoExt.TrimStart('/'));
+    }
+
+    /// <summary>MAIN-THREAD ONLY: upload a pre-decoded <see cref="Godot.Image"/> and store it in the MenuSkin image cache.</summary>
+    internal static Texture2D? CacheDecodedImage(string baseNameNoExt, Godot.Image? img)
+    {
+        if (string.IsNullOrEmpty(baseNameNoExt)) { img?.Dispose(); return null; }
+        string key = "img:" + baseNameNoExt;
+        if (_texCache.TryGetValue(key, out Texture2D? existing))
+        {
+            img?.Dispose();
+            return existing;
+        }
+        // Do not synchronously Dispose() img right after CreateFromImage under thread_model=2:
+        // RenderingServer queues Ref<Image> asynchronously on the render thread.
+        Texture2D? tex = img is not null ? UploadImageSafe(baseNameNoExt, img) : null;
+        _texCache[key] = tex;
+        return tex;
+    }
+
+    private static Texture2D? UploadImageSafe(string baseNameNoExt, Godot.Image img)
+    {
+        try
+        {
+            return ImageTexture.CreateFromImage(img);
+        }
+        catch (Exception ex)
+        {
+            GD.PrintErr($"[MenuSkin] failed to load '{baseNameNoExt}': {ex.Message}");
+            return null;
+        }
+    }
+
     /// <summary>
     /// Load a skin graphic by its bare skin name (e.g. <c>"colorpicker"</c>, <c>"colorpicker_selected"</c>) from
     /// <c>gfx/menu/&lt;skin&gt;/</c> with the luma fallback — the public accessor for skin gfx the QC widgets
@@ -729,8 +772,12 @@ public static class MenuSkin
     /// <c>m_init_delayed</c> (re-applies the skin). Called by the menu host on a skin change so the live front-end
     /// restyles. (The Theme object is process-wide; callers must re-read <see cref="Theme"/> after a reload.)
     /// </summary>
+    /// <summary>Monotonically incremented whenever the cached game images are invalidated or reloaded.</summary>
+    internal static int ImageGeneration { get; private set; }
+
     public static void Reload()
     {
+        ImageGeneration++;
         _theme = null;
         _skin = null;
         _valuesLoaded = false;
@@ -750,6 +797,7 @@ public static class MenuSkin
     /// </summary>
     public static void InvalidateImageCache()
     {
+        ImageGeneration++;
         // The one cache is shared by three keyspaces; Image() is the only one prefixed, which is what makes
         // this separable at all. Collected first — the dictionary cannot be mutated while enumerating it.
         var imageKeys = new List<string>();
@@ -803,6 +851,12 @@ public static class MenuSkin
     /// <summary>Resolve a texture base name through the VFS and decode it (TGA via our decoder, else Godot).</summary>
     private static Texture2D? LoadTexture(string baseNameNoExt)
     {
+        Godot.Image? img = DecodeImageRaw(baseNameNoExt);
+        return img is not null ? UploadImageSafe(baseNameNoExt, img) : null;
+    }
+
+    private static Godot.Image? DecodeImageRaw(string baseNameNoExt)
+    {
         VirtualFileSystem? vfs = MenuState.Vfs;
         if (vfs == null)
             return null;
@@ -815,12 +869,12 @@ public static class MenuSkin
             string ext = System.IO.Path.GetExtension(vpath).TrimStart('.').ToLowerInvariant();
             // A map that has been played has its picture in the texture cache too (dds/ and dds1/), and that copy is found
             // first; without this its preview went blank from then on.
-            Image? img = ext == "tga" ? TgaDecoder.Decode(bytes) : ext == "dds" ? DdsDecoder.Decode(bytes) : null;
+            Godot.Image? img = ext == "tga" ? TgaDecoder.Decode(bytes) : ext == "dds" ? DdsDecoder.Decode(bytes) : null;
             if (img == null && ext == "dds")
                 return null;
             if (img == null)
             {
-                img = new Image();
+                img = new Godot.Image();
                 Error err = ext switch
                 {
                     "png" => img.LoadPngFromBuffer(bytes),
@@ -830,7 +884,7 @@ public static class MenuSkin
                 if (err != Error.Ok)
                     return null;
             }
-            return ImageTexture.CreateFromImage(img);
+            return img;
         }
         catch (Exception ex)
         {

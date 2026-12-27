@@ -112,6 +112,22 @@ public sealed partial class EditorDecorateWorkspace : Control
         _interpreting != null ? "Finding rooms" : _preview?.Stage;
 
     internal bool LightingPending => _interpreting != null || _interpretCapture != null || _preview?.Pending == true || _hiddenRefreshAt != 0 || _relightAt != 0;
+
+    /// <summary>
+    /// Return the live solved <see cref="DecorSolution"/> only when it matches <paramref name="doc"/> at
+    /// <paramref name="controller"/>'s exact geometry, block, decor, and sky revision with no solve pending.
+    /// </summary>
+    internal DecorSolution? CurrentSolutionForSave(EditorController controller, VmapDocument doc)
+    {
+        if (LightingPending || _shown is null || !ReferenceEquals(doc, _solvedDoc))
+            return null;
+        if (controller.GeometryVersion != _interpretedGeomVer
+            || doc.Blocks.BlockVersion != _interpretedBlockVer
+            || doc.Decor.DecorVersion != _solvedDecorVer
+            || SkyBake.Signature(doc) != _solvedSky)
+            return null;
+        return _shown;
+    }
     private ulong _hiddenRefreshAt;
     private uint _submittedDecorVer;
     private (int Geometry, uint Blocks, uint Decor, string Sky) _hiddenRequest;

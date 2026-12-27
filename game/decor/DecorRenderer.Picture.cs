@@ -227,7 +227,7 @@ public sealed partial class DecorRenderer
 
     private void Replace(Picture next)
     {
-        Discard(_picture);
+        Discard(_picture, keep: next);
         _picture = next;
         EnsureContainerNodes();
         ClearChildren(_solidDiagnosticRoot!);
@@ -243,12 +243,36 @@ public sealed partial class DecorRenderer
         if (_building is not { } build) return;
         _building = null;
         build.Steps.Dispose();
-        Discard(build.Picture);
+        Discard(build.Picture, keep: _picture);
     }
 
-    private void Discard(Picture picture)
+    private void Discard(Picture picture, Picture? keep = null)
     {
         picture.Shading?.Cancel();
+        var dead = new HashSet<Resource>();
+        if (picture.ContactLight is { } contact && GodotObject.IsInstanceValid(contact))
+            dead.Add(contact);
+        if (picture.Surroundings is { Texture: { } surr } && GodotObject.IsInstanceValid(surr))
+            dead.Add(surr);
+        foreach (Resource r in picture.Uploaded.Keys)
+            if ((keep is null || !keep.Uploaded.ContainsKey(r)) && GodotObject.IsInstanceValid(r))
+                dead.Add(r);
+        foreach (ShaderMaterial m in picture.ActiveMaterials)
+            if (GodotObject.IsInstanceValid(m))
+                dead.Add(m);
+        foreach (ShaderMaterial m in picture.CutoutShadowMaterials.Values)
+            if (GodotObject.IsInstanceValid(m))
+                dead.Add(m);
+        picture.ContactLight = null;
+        picture.Surroundings = null;
+        picture.Uploaded.Clear();
+        picture.ActiveMaterials.Clear();
+        picture.SurfaceMaterials.Clear();
+        picture.KitMaterials.Clear();
+        picture.CutoutShadowMaterials.Clear();
+        picture.ResolvedSurfaces.Clear();
+        picture.ResolvedFaces.Clear();
+
         foreach (var root in (ReadOnlySpan<Node3D?>)[picture.PiecesRoot, picture.SurfacesRoot, picture.LightsRoot, picture.Scatter?.Node])
         {
             if (root is null || !GodotObject.IsInstanceValid(root)) continue;
@@ -256,5 +280,7 @@ public sealed partial class DecorRenderer
             else if (root.GetParent() is not null) continue;
             root.QueueFree();
         }
+        if (dead.Count > 0)
+            _ = ResourceDisposer.DisposeAllAsync(Godot.Engine.GetMainLoop() as SceneTree, dead);
     }
 }

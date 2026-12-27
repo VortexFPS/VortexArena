@@ -167,7 +167,7 @@ public sealed partial class MusicPage : VxPage
             {
                 x.RowBack();
                 float cy = x.Size.Y * 0.5f;
-                if (playing) Triangle(x, Vx.F(17), cy, x.Text == Vx.Ink ? Vx.Ink : Vx.Cyan);
+                if (playing) Triangle(x, Vx.F(17), cy, Vx.Cyan);
                 else x.Put(0f, cy, (at + 1).ToString(), Vx.Face.Semi, 19f, x.Dim, Vx.F(34), 0);
                 x.Put(Vx.F(44), cy, title, playing ? Vx.Face.Bold : Vx.Face.Semi, 20f, null, x.Size.X - Vx.F(124));
                 x.Put(0f, cy, length, Vx.Face.Semi, 19f, x.Dim, x.Size.X - Vx.F(10), 1);
@@ -210,16 +210,16 @@ public sealed partial class MusicPage : VxPage
         Vx.Text(_now, 0f, Vx.F(46), by.Length > 0 && from.Length > 0 ? $"{by}, {from}" : by + from, Vx.Face.Medium, 19f, Vx.Muted, w);
     }
 
-    private void PaintCell(VxTable t, int row, int col, Rect2 r, bool sel)
+    private void PaintCell(VxTable t, int row, int col, Rect2 r)
     {
         if (row >= VxTracks.All.Count) return;
         VxTracks.Entry e = VxTracks.All[row];
         float cy = r.Position.Y + r.Size.Y * 0.5f, x = r.Position.X + Vx.F(10), w = r.Size.X - Vx.F(20);
-        Color ink = sel ? Vx.Ink : Vx.Frost, dim = sel ? Vx.MutedInk : Vx.Muted;
+        Color ink = Vx.Frost, dim = Vx.Muted;
         switch (col)
         {
             case 0:
-                if (VxMusic.Instance is { Paused: false } m && m.Track == e.Name) Triangle(t, r.GetCenter().X, cy, sel ? Vx.Ink : Vx.Cyan);
+                if (VxMusic.Instance is { Paused: false } m && m.Track == e.Name) Triangle(t, r.GetCenter().X, cy, Vx.Cyan);
                 else Vx.Text(t, x, cy, (row + 1).ToString(), Vx.Face.Semi, 19f, dim, w, 0);
                 break;
             case 1:
@@ -227,13 +227,13 @@ public sealed partial class MusicPage : VxPage
                 string tag = Localization.Tr("Menu music");
                 float chip = menu ? VxPaint.ChipWidth(tag) + Vx.F(14) : 0f;
                 float used = Vx.Text(t, x, cy, e.Title, Vx.Face.Bold, 21f, ink, w - chip);
-                if (menu) VxPaint.Chip(t, x + used + Vx.F(14), cy, tag, VxPaint.Tone.Cyan, sel);
+                if (menu) VxPaint.Chip(t, x + used + Vx.F(14), cy, tag, VxPaint.Tone.Cyan);
                 break;
             case 2: Vx.Text(t, x, cy, e.Artist, Vx.Face.Semi, 20f, dim, w); break;
             case 3: if (e.Seconds > 0.0) Vx.Text(t, x, cy, VxTracks.Clock(e.Seconds), Vx.Face.Semi, 20f, dim, w, 1); break;
             case 4:
                 bool listed = VxMusic.List().Contains(e.Name);
-                Vx.Text(t, x, cy, Localization.Tr(listed ? "In playlist" : "Add"), Vx.Face.Semi, 20f, listed ? dim : sel ? Vx.Ink : Vx.ChipText, w - Vx.F(8), 1);
+                Vx.Text(t, x, cy, Localization.Tr(listed ? "In playlist" : "Add"), Vx.Face.Semi, 20f, listed ? dim : Vx.ChipText, w - Vx.F(8), 1);
                 break;
         }
     }

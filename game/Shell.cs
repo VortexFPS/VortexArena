@@ -805,6 +805,9 @@ public partial class Shell : Node
         };
         // QC gamestatus & (GAME_ISSERVER|GAME_CONNECTED): drives the Leave-match button's disabled state.
         MenuCommand.InMatch = () => MatchRunning;
+        MenuCommand.TeamsAvailable = () => _legacyGame is { } legacy
+            ? legacy.TeamsAvailableMask
+            : (int)MenuState.Cvars.GetFloat("_teams_available");
         MenuCommand.IsSpectating = () => _netGame?.IsSpectating ?? _legacyGame?.IsSpectating ?? false;
         MenuCommand.IsTeamplay = () => _netGame?.IsTeamplay ?? _legacyGame?.IsTeamplay ?? false;
         MenuCommand.IsWarmup = () => _netGame?.IsWarmup ?? _legacyGame?.IsWarmup ?? false;
@@ -947,6 +950,7 @@ public partial class Shell : Node
         MultiplayerScreen.LegacyConnectRequested = null;
         MenuCommand.BotStatus = null;
         MenuCommand.RefreshBotPolicy = null;
+        MenuCommand.TeamsAvailable = null;
         MenuCommand.IsSpectating = MenuCommand.IsTeamplay = MenuCommand.IsWarmup = MenuCommand.IsRecording = null;
         MenuCommand.MatchInfo = null;
         Menu.Vortex.ProfilePage.OnLegacyServer = null;
@@ -1539,9 +1543,10 @@ public partial class Shell : Node
             ProcessMode = ProcessModeEnum.Always, // the hosted replay server keeps ticking under the pause menu
         };
         // ConfigureReplay reads the demo header (map/gametype) up front and refuses an unreadable file —
-        // return to the menu instead of booting a broken session.
+        // return to the menu instead of booting a broken session. Reuse MenuState.SharedAssets so replays
+        // never duplicate ~1.8 GB of weapon/player/map textures into a throwaway AssetLoader.
         if (!net.ConfigureReplay(VortexArena.Game.Net.NetGame.ResolveDemoPath(demoPath),
-                ResolvePlayerName(), MenuState.Vfs, MenuState.Cvars))
+                ResolvePlayerName(), MenuState.Vfs, MenuState.Cvars, MenuState.SharedAssets))
         {
             net.QueueFree();
             ReturnToMainMenu();
@@ -1698,6 +1703,16 @@ public partial class Shell : Node
             MapCommand = HandleLegacyMapCommand,
             // A level change (match end, vote, changelevel) puts the loading screen back up.
             ShowLoadingScreen = map => { ShowLoadingScreen(map, cancel: "Leave the match"); return _loadingScreen; },
+        };
+        // The standalone Xonotic client has no menu.dat. Route its CSQC Welcome (Join!/Spectate)
+        // and TeamSelect requests to the native dialogs; the original Uid2Name vote stays on the HUD.
+        legacy.NativeMenuCommand = (verb, name, args) =>
+        {
+            if (_legacyGame != legacy) return; // a disconnected session cannot open a late dialog
+            if (verb == "directmenu")
+                OpenMenuDialog(name, args, resumeOnClose: true);
+            else if (verb == "closemenu")
+                CloseMenuDialog(name, args);
         };
         legacy.ConnectionFailed = reason => HandleLegacyConnectionFailed(legacy, reason, address);
         legacy.Disconnected = () =>

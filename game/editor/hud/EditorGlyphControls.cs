@@ -19,6 +19,8 @@ public sealed partial class EditorKeyCap : PanelContainer
     private string _rawKey = EditorGlyphParser.UnboundLabel;
     private string? _boundCommand;
     private float _hudScale = 1f;
+    private bool _compact;
+    private bool _accent;
     private bool _subscribed;
 
     public EditorKeyCap()
@@ -50,6 +52,30 @@ public sealed partial class EditorKeyCap : PanelContainer
 
     /// <summary>Live <see cref="EditorBinds"/> command bound to this badge, or null for static keys.</summary>
     public string? BoundCommand => _boundCommand;
+
+    /// <summary>When true, uses <c>.kbd.sm</c> proportions (16×16px, 9.5px bold font).</summary>
+    public bool Compact
+    {
+        get => _compact;
+        set
+        {
+            if (_compact == value) return;
+            _compact = value;
+            ApplyVisuals();
+        }
+    }
+
+    /// <summary>When true, uses <c>.kbd.acc</c> orange accent tint (active tool badge).</summary>
+    public bool Accent
+    {
+        get => _accent;
+        set
+        {
+            if (_accent == value) return;
+            _accent = value;
+            ApplyVisuals();
+        }
+    }
 
     public float HudScale
     {
@@ -112,15 +138,18 @@ public sealed partial class EditorKeyCap : PanelContainer
 
     private void ApplyVisuals()
     {
-        AddThemeStyleboxOverride(EditorHudStyle.PropPanel, EditorHudStyle.MakeKeyCapBox(_hudScale, IsUnbound));
+        AddThemeStyleboxOverride(EditorHudStyle.PropPanel, EditorHudStyle.MakeKeyCapBox(_hudScale, IsUnbound, _compact, _accent));
         _label.Text = KeyText;
-        _label.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, EditorHudStyle.Px(EditorHudStyle.BaseKeyFontSize, _hudScale));
-        _label.AddThemeColorOverride(EditorHudStyle.PropFontColor, IsUnbound ? EditorHudPalette.FaintText : EditorHudPalette.Bright);
+        int fontPx = EditorHudStyle.Px(_compact ? EditorHudStyle.BaseSmallKeyFontSize : EditorHudStyle.BaseKeyFontSize, _hudScale);
+        _label.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, fontPx);
+        _label.AddThemeColorOverride(
+            EditorHudStyle.PropFontColor,
+            _accent ? EditorHudPalette.Bright : (IsUnbound ? EditorHudPalette.FaintText : EditorHudPalette.Text));
         if (EditorHudStyle.BoldFont is { } bold)
             _label.AddThemeFontOverride(EditorHudStyle.PropFont, bold);
 
-        int minW = EditorHudStyle.Px(18, _hudScale);
-        int minH = EditorHudStyle.Px(18, _hudScale);
+        int minW = EditorHudStyle.Px(_compact ? 16 : 20, _hudScale);
+        int minH = EditorHudStyle.Px(_compact ? 16 : 20, _hudScale);
         CustomMinimumSize = new Vector2(minW, minH);
     }
 
@@ -148,7 +177,7 @@ public sealed partial class EditorMouseGlyph : Control
 {
     private MouseGlyphKind _button = MouseGlyphKind.Left;
     private Color _highlightColor = EditorHudPalette.Accent;
-    private Color _outlineColor = EditorHudPalette.BorderBright;
+    private Color _outlineColor = new(234f / 255f, 242f / 255f, 251f / 255f, 0.80f);
     private float _hudScale = 1f;
 
     public EditorMouseGlyph()
@@ -212,7 +241,7 @@ public sealed partial class EditorMouseGlyph : Control
 
     private void UpdateMetrics()
     {
-        CustomMinimumSize = new Vector2(EditorHudStyle.Px(14, _hudScale), EditorHudStyle.Px(18, _hudScale));
+        CustomMinimumSize = new Vector2(EditorHudStyle.Px(15, _hudScale), EditorHudStyle.Px(21, _hudScale));
         QueueRedraw();
     }
 
@@ -222,19 +251,19 @@ public sealed partial class EditorMouseGlyph : Control
             return;
 
         float w = MathF.Max(1f, 1.25f * _hudScale);
-        float padX = Size.X * 0.12f;
-        float padY = Size.Y * 0.08f;
+        float padX = Size.X * 0.10f;
+        float padY = Size.Y * 0.06f;
         float bodyW = Size.X - padX * 2f;
         float bodyH = Size.Y - padY * 2f;
         float cx = Size.X * 0.5f;
-        float splitY = padY + bodyH * 0.44f;
-        float r = bodyW * 0.46f;
+        float splitY = padY + bodyH * 0.48f;
+        float r = bodyW * 0.49f;
         float topArcCy = padY + r;
         float botArcCy = padY + bodyH - r;
 
         // Mouse body silhouette polygon (capsule)
         Vector2[] body = BuildCapsule(cx, topArcCy, botArcCy, r);
-        DrawColoredPolygon(body, EditorHudPalette.KeyBg);
+        DrawColoredPolygon(body, EditorHudPalette.SurfaceSolid);
 
         // Highlight active button quadrant
         if (_button == MouseGlyphKind.Left)
@@ -253,13 +282,16 @@ public sealed partial class EditorMouseGlyph : Control
         DrawLine(new Vector2(cx - r, splitY), new Vector2(cx + r, splitY), _outlineColor, w * 0.85f, antialiased: true);
         DrawLine(new Vector2(cx, padY + 1f), new Vector2(cx, splitY), _outlineColor, w * 0.85f, antialiased: true);
 
-        // Center scroll wheel pill
+        // Center scroll wheel pill (.mouse.w uses --info blue)
         float wheelW = MathF.Max(2f, bodyW * 0.24f);
         float wheelH = MathF.Max(3f, bodyH * 0.22f);
         var wheelRect = new Rect2(cx - wheelW * 0.5f, padY + bodyH * 0.14f, wheelW, wheelH);
         bool wheelHot = _button is MouseGlyphKind.Middle or MouseGlyphKind.Wheel
             or MouseGlyphKind.WheelUp or MouseGlyphKind.WheelDown;
-        DrawRect(wheelRect, wheelHot ? _highlightColor : EditorHudPalette.DimText, filled: true);
+        Color wheelColor = _button is MouseGlyphKind.Wheel or MouseGlyphKind.WheelUp or MouseGlyphKind.WheelDown
+            ? EditorHudPalette.Info
+            : _highlightColor;
+        DrawRect(wheelRect, wheelHot ? wheelColor : EditorHudPalette.DimText, filled: true);
 
         // Directional hints for wheel up/down or pointer move
         if (_button is MouseGlyphKind.Wheel or MouseGlyphKind.WheelUp)

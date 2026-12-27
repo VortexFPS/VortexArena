@@ -196,6 +196,14 @@ public sealed partial class DecorRenderer : Node3D
         CancelBuild();
         _picture.Shading?.Cancel();
         RestoreAtmosphere();
+        Sky? preservedSky = _savedEnv?.Sky;
+        Sky? liveSky = _targetEnv is not null && GodotObject.IsInstanceValid(_targetEnv) ? _targetEnv.Sky : null;
+        foreach (Sky? sky in _skyCache.Values)
+            if (sky is not null && !ReferenceEquals(sky, preservedSky) && !ReferenceEquals(sky, liveSky))
+                SkyboxLoader.DisposeSky(sky);
+        _skyCache.Clear();
+        Discard(_picture, keep: null);
+        _picture = new Picture();
         VmapMapBuilder.ShowCoveredFaces(true);
     }
 

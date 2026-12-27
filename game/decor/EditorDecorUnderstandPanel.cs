@@ -334,7 +334,7 @@ public sealed partial class EditorDecorUnderstandPanel : EditorHudPanel
         _proceedBtn = new EditorHudButton("‹ Done, back to decorating", icon: null, compact: false, scale: HudScale)
         {
             Name = "ProceedToStyleButton",
-            IsActive = true,
+            Role = EditorButtonRole.Primary,
             SizeFlagsHorizontal = SizeFlags.ExpandFill,
             TooltipText = "Advance to Step 2 — Choose a style",
         };

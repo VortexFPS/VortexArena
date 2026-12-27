@@ -97,7 +97,10 @@ public sealed partial class EditorBlocksHud : Control
         _facingTopChip = new EditorHudChip("Facing N", EditorTone.Neutral);
         _topLeftPills.AddChild(_facingTopChip);
 
-        _flyTopChip = new EditorHudChip("Flying [F]", EditorTone.Accent, EditorIconId.WorkspaceFly, onClick: () => CommandSink?.Invoke("editor_block_fly"), filled: true);
+        _flyTopChip = new EditorHudChip("Flying [F]", EditorTone.Accent, icon: null, onClick: () => CommandSink?.Invoke("editor_block_fly"), filled: true)
+        {
+            ShowDot = true,
+        };
         _topLeftPills.AddChild(_flyTopChip);
 
         _reachTopChip = new EditorHudChip("Reach 16 blocks", EditorTone.Neutral);
@@ -130,7 +133,8 @@ public sealed partial class EditorBlocksHud : Control
         _onwardSubLabel = new Label
         {
             Name = "OnwardSub",
-            Text = "Block meanings feed Decorate automatically.",
+            Text = "Grey blocks are a sketch. Decorate turns the sketch into a finished map in any style.",
+            AutowrapMode = TextServer.AutowrapMode.WordSmart,
             MouseFilter = MouseFilterEnum.Ignore,
         };
         onwardCol.AddChild(_onwardSubLabel);
@@ -139,7 +143,11 @@ public sealed partial class EditorBlocksHud : Control
         onwardBtns.AddThemeConstantOverride(EditorHudStyle.PropSeparation, 6);
         onwardCol.AddChild(onwardBtns);
 
-        _decorateBtn = new EditorHudButton("Decorate", EditorIconId.WorkspaceDecorate, "F8", compact: true) { IsActive = true };
+        _decorateBtn = new EditorHudButton("Decorate this", EditorIconId.WorkspaceDecorate, "F8", compact: true)
+        {
+            Role = EditorButtonRole.Primary,
+            SizeFlagsHorizontal = SizeFlags.ExpandFill,
+        };
         _decorateBtn.Pressed += () => CommandSink?.Invoke("editor_workspace decorate");
         onwardBtns.AddChild(_decorateBtn);
 
@@ -275,7 +283,10 @@ public sealed partial class EditorBlocksHud : Control
         for (int i = 0; i < BlockBuildToolState.Shapes.Count; i++)
         {
             BlockShape shape = BlockBuildToolState.Shapes[i];
-            var btn = new EditorHudButton(shape.ToString(), compact: true);
+            var btn = new EditorHudButton(shape.ToString(), compact: true)
+            {
+                Role = EditorButtonRole.Flat,
+            };
             btn.Pressed += () => CommandSink?.Invoke($"editor_block_shape {shape.ToString().ToLowerInvariant()}");
             _shapeButtons[i] = btn;
             _shapeStripRow.AddChild(btn);
@@ -319,7 +330,7 @@ public sealed partial class EditorBlocksHud : Control
             _hotbarRow.AddChild(view);
         }
 
-        // ---- 5. Bottom-left compact Key Hint Bar ----
+        // ---- 5. Bottom-left compact Controls Legend Card (Mockup 05) ----
         _hintBarPanel = new PanelContainer
         {
             Name = "BlocksKeyHintBar",
@@ -331,13 +342,55 @@ public sealed partial class EditorBlocksHud : Control
         };
         AddChild(_hintBarPanel);
 
+        var hintCardCol = new VBoxContainer { Name = "HintCardCol", MouseFilter = MouseFilterEnum.Ignore };
+        hintCardCol.AddThemeConstantOverride(EditorHudStyle.PropSeparation, 5);
+        _hintBarPanel.AddChild(hintCardCol);
+
+        var keyGrid = new GridContainer { Name = "KeysGrid", Columns = 2, MouseFilter = MouseFilterEnum.Ignore };
+        keyGrid.AddThemeConstantOverride(new StringName("h_separation"), 8);
+        keyGrid.AddThemeConstantOverride(new StringName("v_separation"), 4);
+        hintCardCol.AddChild(keyGrid);
+
+        (string Spec, string Action)[] legendRows =
+        {
+            ("RMB", "Place a block"),
+            ("Hold RMB", "Fill a wall, floor or box"),
+            ("LMB", "Break"),
+            ("MMB", "Copy the block you look at"),
+            ("Wheel", "Choose a slot (1–9)"),
+            ("R", "Turn the piece"),
+            ("E", "All blocks and pieces"),
+            ("Z", "Undo"),
+        };
+        for (int i = 0; i < legendRows.Length; i++)
+        {
+            var comboWrap = new HBoxContainer
+            {
+                Alignment = BoxContainer.AlignmentMode.End,
+                MouseFilter = MouseFilterEnum.Ignore,
+            };
+            comboWrap.AddChild(new EditorInputCombo(legendRows[i].Spec, _hudScale));
+            keyGrid.AddChild(comboWrap);
+
+            var actLbl = new Label
+            {
+                Text = legendRows[i].Action,
+                VerticalAlignment = VerticalAlignment.Center,
+                MouseFilter = MouseFilterEnum.Ignore,
+            };
+            actLbl.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, EditorHudStyle.Px(11.5f, _hudScale));
+            actLbl.AddThemeColorOverride(EditorHudStyle.PropFontColor, EditorHudPalette.Text);
+            keyGrid.AddChild(actLbl);
+        }
+
         _hintBarLabel = new Label
         {
             Name = "HintText",
-            Text = "LMB Break · RMB Place · Hold RMB Fill · Wheel Fill Mode · R Turn · E Palette · F Fly · Z Undo",
+            Text = "Scroll while holding RMB to change Solid / Hollow / Frame.",
+            AutowrapMode = TextServer.AutowrapMode.WordSmart,
             MouseFilter = MouseFilterEnum.Ignore,
         };
-        _hintBarPanel.AddChild(_hintBarLabel);
+        hintCardCol.AddChild(_hintBarLabel);
 
         ApplyScaleAndChrome();
     }
@@ -531,12 +584,13 @@ public sealed partial class EditorBlocksHud : Control
 
         _onwardCard.OffsetRight = -sidePad;
         _onwardCard.OffsetTop = topPad;
-        _onwardCard.AddThemeStyleboxOverride(EditorHudStyle.PropPanel, EditorHudStyle.MakePanelBox(_hudScale, raised: false, padH: 10f, padV: 7f));
-        _blockCountLabel.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, EditorHudStyle.Px(14f, _hudScale));
+        _onwardCard.CustomMinimumSize = new Vector2(EditorHudStyle.Px(280f, _hudScale), 0f);
+        _onwardCard.AddThemeStyleboxOverride(EditorHudStyle.PropPanel, EditorHudStyle.MakePanelBox(_hudScale, raised: false, padH: 12f, padV: 10f));
+        _blockCountLabel.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, EditorHudStyle.Px(13.5f, _hudScale));
         _blockCountLabel.AddThemeColorOverride(EditorHudStyle.PropFontColor, EditorHudPalette.Bright);
         if (EditorHudStyle.BoldFont is { } bold)
             _blockCountLabel.AddThemeFontOverride(EditorHudStyle.PropFont, bold);
-        _onwardSubLabel.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, keyPx);
+        _onwardSubLabel.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, EditorHudStyle.Px(11.5f, _hudScale));
         _onwardSubLabel.AddThemeColorOverride(EditorHudStyle.PropFontColor, EditorHudPalette.DimText);
         _decorateBtn.HudScale = _hudScale;
         _playBtn.HudScale = _hudScale;
@@ -556,14 +610,26 @@ public sealed partial class EditorBlocksHud : Control
         _crosshairHint.AddThemeColorOverride(EditorHudStyle.PropFontColor, EditorHudPalette.DimText);
         _refusalLabel.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, capPx);
 
-        // Bottom dock raised cleanly above EditorStatusBar + compact hint line
-        int bottomOffset = EditorHudStyle.Px(EditorStatusBar.BaseHeight + 34f, _hudScale);
+        // Bottom dock raised cleanly above EditorStatusBar (Mockup 05: bottom: 44px)
+        int bottomOffset = EditorHudStyle.Px(EditorStatusBar.BaseHeight + 12f, _hudScale);
         _bottomDockAnchor.OffsetTop = -bottomOffset;
         _bottomDockAnchor.OffsetBottom = -bottomOffset;
-        _bottomDockStack.AddThemeConstantOverride(EditorHudStyle.PropSeparation, EditorHudStyle.Px(5f, _hudScale));
+        _bottomDockStack.AddThemeConstantOverride(EditorHudStyle.PropSeparation, EditorHudStyle.Px(8f, _hudScale));
 
-        _shapeStripPanel.AddThemeStyleboxOverride(EditorHudStyle.PropPanel, EditorHudStyle.MakePanelBox(_hudScale, raised: false, padH: 8f, padV: 4f));
-        _shapeStripRow.AddThemeConstantOverride(EditorHudStyle.PropSeparation, EditorHudStyle.Px(5f, _hudScale));
+        var shapePill = new StyleBoxFlat
+        {
+            BgColor = new Color(5f / 255f, 10f / 255f, 20f / 255f, 0.78f),
+            BorderColor = EditorHudPalette.BorderSoft,
+            ContentMarginLeft = EditorHudStyle.Px(10f, _hudScale),
+            ContentMarginRight = EditorHudStyle.Px(10f, _hudScale),
+            ContentMarginTop = EditorHudStyle.Px(4f, _hudScale),
+            ContentMarginBottom = EditorHudStyle.Px(4f, _hudScale),
+            AntiAliasing = true,
+        };
+        shapePill.SetBorderWidthAll(1);
+        shapePill.SetCornerRadiusAll(EditorHudStyle.Px(16f, _hudScale));
+        _shapeStripPanel.AddThemeStyleboxOverride(EditorHudStyle.PropPanel, shapePill);
+        _shapeStripRow.AddThemeConstantOverride(EditorHudStyle.PropSeparation, EditorHudStyle.Px(6f, _hudScale));
         _activeItemLabel.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, capPx);
         _activeItemLabel.AddThemeColorOverride(EditorHudStyle.PropFontColor, EditorHudPalette.Bright);
         if (EditorHudStyle.BoldFont is { } b3)
@@ -575,17 +641,21 @@ public sealed partial class EditorBlocksHud : Control
         _blockSizeChip.HudScale = _hudScale;
         _convertBtn.HudScale = _hudScale;
 
-        _hotbarPanel.AddThemeStyleboxOverride(EditorHudStyle.PropPanel, EditorHudStyle.MakePanelBox(_hudScale, raised: true, padH: 6f, padV: 6f));
-        _hotbarRow.AddThemeConstantOverride(EditorHudStyle.PropSeparation, EditorHudStyle.Px(5f, _hudScale));
+        var hotbarBox = EditorHudStyle.MakePanelBox(_hudScale, raised: false, padH: 5f, padV: 5f);
+        hotbarBox.BgColor = new Color(5f / 255f, 10f / 255f, 20f / 255f, 0.84f);
+        hotbarBox.SetCornerRadiusAll(EditorHudStyle.Px(5f, _hudScale));
+        _hotbarPanel.AddThemeStyleboxOverride(EditorHudStyle.PropPanel, hotbarBox);
+        _hotbarRow.AddThemeConstantOverride(EditorHudStyle.PropSeparation, EditorHudStyle.Px(4f, _hudScale));
         for (int i = 0; i < _slotViews.Length; i++)
             _slotViews[i].ApplyHudScale(_hudScale);
 
-        int hintBottom = EditorHudStyle.Px(EditorStatusBar.BaseHeight + 6f, _hudScale);
+        int hintBottom = EditorHudStyle.Px(EditorStatusBar.BaseHeight + 12f, _hudScale);
         _hintBarPanel.OffsetLeft = sidePad;
         _hintBarPanel.OffsetTop = -hintBottom;
         _hintBarPanel.OffsetBottom = -hintBottom;
-        _hintBarPanel.AddThemeStyleboxOverride(EditorHudStyle.PropPanel, EditorHudStyle.MakePanelBox(_hudScale, raised: false, padH: 8f, padV: 3f));
-        _hintBarLabel.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, keyPx);
+        _hintBarPanel.CustomMinimumSize = new Vector2(EditorHudStyle.Px(224f, _hudScale), 0f);
+        _hintBarPanel.AddThemeStyleboxOverride(EditorHudStyle.PropPanel, EditorHudStyle.MakePanelBox(_hudScale, raised: false, padH: 10f, padV: 9f));
+        _hintBarLabel.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, EditorHudStyle.Px(10.5f, _hudScale));
         _hintBarLabel.AddThemeColorOverride(EditorHudStyle.PropFontColor, EditorHudPalette.DimText);
     }
 
@@ -608,36 +678,34 @@ public sealed partial class EditorBlocksHud : Control
             MouseFilter = MouseFilterEnum.Ignore;
             MouseDefaultCursorShape = CursorShape.PointingHand;
 
-            var col = new VBoxContainer
-            {
-                Alignment = BoxContainer.AlignmentMode.Center,
-                MouseFilter = MouseFilterEnum.Ignore,
-            };
-            col.AddThemeConstantOverride(EditorHudStyle.PropSeparation, 1);
-            AddChild(col);
+            // Clean mockup 05 hotbar slot: full-size centered isometric icon with subtle top-left slot number (no clipped footer text).
+            var overlay = new Control { MouseFilter = MouseFilterEnum.Ignore };
+            overlay.SetAnchorsAndOffsetsPreset(LayoutPreset.FullRect);
+            AddChild(overlay);
+
+            var center = new CenterContainer { MouseFilter = MouseFilterEnum.Ignore };
+            center.SetAnchorsAndOffsetsPreset(LayoutPreset.FullRect);
+            overlay.AddChild(center);
+
+            _icon = new EditorBlockIconTile { TileSize = 40f };
+            center.AddChild(_icon);
 
             _keyLabel = new Label
             {
                 Text = slotNumber.ToString(CultureInfo.InvariantCulture),
                 HorizontalAlignment = HorizontalAlignment.Left,
                 MouseFilter = MouseFilterEnum.Ignore,
+                Position = new Vector2(4f, 1f),
             };
-            col.AddChild(_keyLabel);
-
-            var center = new CenterContainer { MouseFilter = MouseFilterEnum.Ignore };
-            col.AddChild(center);
-
-            _icon = new EditorBlockIconTile { TileSize = 32f };
-            center.AddChild(_icon);
+            overlay.AddChild(_keyLabel);
 
             _tagLabel = new Label
             {
-                Text = "WALL",
-                HorizontalAlignment = HorizontalAlignment.Center,
-                ClipText = true,
+                Text = string.Empty,
+                Visible = false,
                 MouseFilter = MouseFilterEnum.Ignore,
             };
-            col.AddChild(_tagLabel);
+            overlay.AddChild(_tagLabel);
 
             ApplyChrome();
         }
@@ -684,31 +752,31 @@ public sealed partial class EditorBlocksHud : Control
 
         private void ApplyChrome()
         {
-            int sz = EditorHudStyle.Px(54f, _scale);
+            int sz = EditorHudStyle.Px(58f, _scale);
             CustomMinimumSize = new Vector2(sz, sz);
-            _icon.TileSize = EditorHudStyle.Px(28f, _scale);
+            _icon.TileSize = EditorHudStyle.Px(40f, _scale);
 
             var box = new StyleBoxFlat
             {
-                BgColor = _active ? EditorHudPalette.AccentSoft : EditorHudPalette.KeyBg,
-                BorderColor = _active ? EditorHudPalette.Accent : EditorHudPalette.BorderBright,
+                BgColor = _active ? EditorHudPalette.AccentSoft : new Color(147f / 255f, 166f / 255f, 192f / 255f, 0.08f),
+                BorderColor = _active ? EditorHudPalette.Accent : new Color(147f / 255f, 166f / 255f, 192f / 255f, 0.28f),
                 AntiAliasing = true,
-                ContentMarginLeft = EditorHudStyle.Px(4f, _scale),
-                ContentMarginRight = EditorHudStyle.Px(4f, _scale),
-                ContentMarginTop = EditorHudStyle.Px(2f, _scale),
-                ContentMarginBottom = EditorHudStyle.Px(2f, _scale),
+                ContentMarginLeft = 0,
+                ContentMarginRight = 0,
+                ContentMarginTop = 0,
+                ContentMarginBottom = 0,
+                ShadowColor = _active ? new Color(240f / 255f, 115f / 255f, 28f / 255f, 0.45f) : Colors.Transparent,
+                ShadowSize = _active ? EditorHudStyle.Px(8f, _scale) : 0,
             };
-            box.SetBorderWidthAll(_active ? 2 : 1);
-            box.SetCornerRadiusAll(EditorHudStyle.Px(5f, _scale));
+            box.SetBorderWidthAll(2);
+            box.SetCornerRadiusAll(EditorHudStyle.Px(4f, _scale));
             AddThemeStyleboxOverride(EditorHudStyle.PropPanel, box);
 
             int keyPx = Math.Max(9, EditorHudStyle.Px(10f, _scale));
             _keyLabel.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, keyPx);
-            _keyLabel.AddThemeColorOverride(EditorHudStyle.PropFontColor, _active ? EditorHudPalette.Accent : EditorHudPalette.DimText);
-
-            int tagPx = Math.Max(8, EditorHudStyle.Px(9f, _scale));
-            _tagLabel.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, tagPx);
-            _tagLabel.AddThemeColorOverride(EditorHudStyle.PropFontColor, _active ? EditorHudPalette.Bright : EditorHudPalette.DimText);
+            _keyLabel.AddThemeColorOverride(EditorHudStyle.PropFontColor, _active ? EditorHudPalette.Bright : EditorHudPalette.DimText);
+            if (EditorHudStyle.BoldFont is { } bold)
+                _keyLabel.AddThemeFontOverride(EditorHudStyle.PropFont, bold);
         }
 
         private static string ShortGameplayTag(string id) => id switch

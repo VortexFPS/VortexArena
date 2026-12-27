@@ -88,7 +88,7 @@ internal static class CvarUi
     private static Dictionary<string, string>? s_engineDefaults;
 
     /// <summary>
-    /// A menu widget bound to one of DarkPlaces' own cvars that this client never declared (v_contrast, r_viewscale,
+    /// A menu widget bound to one of DarkPlaces' own cvars that this client never declared (v_contrast,
     /// snd_channel3volume...) would read 0 where Xonotic's menu reads the engine's default, and show an empty slider
     /// or a wrong checkbox. Declare it here with DarkPlaces' compiled-in default (<c>CsqcEngineCvars</c>) and its
     /// archive flag, the way the engine has it before any config runs. Only for cvars the menu binds, so nothing else

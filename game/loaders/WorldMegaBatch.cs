@@ -1367,6 +1367,14 @@ public static class WorldMegaBatch
     private static Shader? s_unshadedOpaque;
     private static Shader? s_unshadedMasked;
 
+    internal static bool IsDummyArray(Resource? r)
+    {
+        if (r is null)
+            return false;
+        lock (s_gate)
+            return ReferenceEquals(r, s_dummyBlackArr) || ReferenceEquals(r, s_dummyNormalArr);
+    }
+
     private static Texture2DArray DummyBlackArray
     {
         get

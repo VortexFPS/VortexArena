@@ -434,7 +434,7 @@ public sealed partial class ServersPage : VxPage
         }
     }
 
-    private void PaintCell(VxTable t, int row, int col, Rect2 r, bool onLight)
+    private void PaintCell(VxTable t, int row, int col, Rect2 r)
     {
         if (row >= _lines.Count || _lines[row] is not { } s) return;
         bool big = Lively(s);

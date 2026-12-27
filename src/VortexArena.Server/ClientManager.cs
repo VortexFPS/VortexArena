@@ -576,6 +576,14 @@ public sealed class ClientManager
             p.AutoJoinChecked = 1; // QC CS(this).autojoin_checked = 1
             if (JoinAllowed(p, now))
             {
+                if (_teamplay.IsTeamGame && (int)p.Team == Teams.None
+                    && !_teamplay.HasRealForcedTeam(p)
+                    && _teamplay.QueueNeeded(p, p.WantsJoin, _players,
+                        IsWarmup?.Invoke() ?? false, Api.Cvars.GetFloat("g_campaign") != 0f))
+                {
+                    _teamplay.EnqueueJoin(p, p.WantsJoin);
+                    return;
+                }
                 Join(p);
                 // Join can still fail (e.g. no usable spawn point yet) and re-set IsObserver — keep retrying
                 // rather than latching off permanently with AutoJoinChecked == 1.
@@ -719,8 +727,8 @@ public sealed class ClientManager
         p.SetResourceExplicit(ResourceType.Armor, Cvars.FloatOr("g_balance_armor_start", 0f));
         p.OwnedWeapons.Clear();
         p.OwnedWeaponSet.Clear();
-        p.ActiveWeaponId = -1;
-        p.SwitchWeaponId = -1;
+        // QC PutObserverInServer removes its weapon entities, not just the inventory bits.
+        p.ResetWeaponSlots();
 
         // QC: setmodel(MDL_Null) — hide the body. Observers are also excluded from the entity stream
         // (ServerNet skips IsObserver), so no client sees a phantom at the observer's origin.

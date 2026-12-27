@@ -240,6 +240,43 @@ public class LogTests : IDisposable
         Assert.Equal("a^b ^z", Log.ToBBCode(LogLevel.Info, "a^^b ^z"));
     }
 
+    [Fact]
+    public void ToBBCode_ClosesAndReopensColorTagsAcrossNewlines()
+    {
+        // Multi-line messages must close open [color] tags before '\n' and reopen them on the next line so
+        // no RichTextLabel ItemColor spans across paragraphs (which leaks Item RIDs under RemoveParagraph(0)).
+        Assert.Equal(
+            "[color=#ffcc33]first[/color]\n[color=#ffcc33]second[/color]",
+            Log.ToBBCode(LogLevel.Warn, "first\nsecond"));
+        Assert.Equal(
+            "[color=#ffcc33]a[color=#ff0000]red[/color][/color]\n[color=#ffcc33][color=#ff0000]still[/color]back[/color]",
+            Log.ToBBCode(LogLevel.Warn, "a^1red\r\nstill^7back"));
+        Assert.Equal(
+            "[color=#00ff00]line1[/color]\n[color=#00ff00]line2[/color]",
+            Log.ToBBCode(LogLevel.Info, "^2line1\nline2"));
+    }
+
+    [Fact]
+    public void BalanceColorTagsPerLine_ClosesUnclosedTagsAndSplitsCrossLineSpans()
+    {
+        // Plain text without color tags returns the original string unchanged.
+        const string plain = "[lb]hitch] 14.2ms";
+        Assert.Same(plain, Log.BalanceColorTagsPerLine(plain));
+
+        // Unclosed [color] tag (like the former console banner bug) is closed at end-of-line.
+        Assert.Equal(
+            "[color=#cccccc]0[color=#888888].[/color][/color]",
+            Log.BalanceColorTagsPerLine("[color=#cccccc]0[color=#888888].[/color]"));
+
+        // Multi-line color spans are closed before '\n' and reopened after '\n' in order.
+        Assert.Equal(
+            "[color=#ffcc33]outer[color=#ff0000]inner[/color][/color]\n[color=#ffcc33][color=#ff0000]next[/color]tail[/color]",
+            Log.BalanceColorTagsPerLine("[color=#ffcc33]outer[color=#ff0000]inner\r\nnext[/color]tail[/color]"));
+
+        // Stray closing [/color] tags without a matching opener are dropped.
+        Assert.Equal("hello world", Log.BalanceColorTagsPerLine("hello[/color] world[/color]"));
+    }
+
     // ================================================================================== ring buffer
 
     [Fact]

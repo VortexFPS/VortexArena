@@ -151,4 +151,36 @@ internal sealed partial class FootprintLayer : Node3D
         _image.SetData(Capacity, Rows, false, Image.Format.Rgbaf, _data);
         _texture.Update(_image);
     }
+
+    public override void _ExitTree()
+    {
+        Active = false;
+        _pending = false;
+        _host = null;
+        _shelter = default;
+        _steps.Clear();
+        _soles.Clear();
+        if (_node is not null && GodotObject.IsInstanceValid(_node))
+        {
+            _node.Multimesh = null;
+            _node.MaterialOverride = null;
+        }
+        if (_mesh is not null && GodotObject.IsInstanceValid(_mesh))
+        {
+            Mesh? box = _mesh.Mesh;
+            _mesh.Mesh = null;
+            _mesh.Dispose();
+            if (box is not null && GodotObject.IsInstanceValid(box)) box.Dispose();
+        }
+        _mesh = null;
+        if (GodotObject.IsInstanceValid(_m.Material) && _m.Material.Shader is not null)
+            _m.Material.SetShaderParameter(PrintsName, default);
+        _m.Dispose();
+        if (_texture is not null && GodotObject.IsInstanceValid(_texture))
+            _texture.Dispose();
+        _texture = null;
+        if (_image is not null && GodotObject.IsInstanceValid(_image))
+            _image.Dispose();
+        _image = null;
+    }
 }

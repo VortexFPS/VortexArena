@@ -389,7 +389,7 @@ public sealed partial class ServersPage : VxPage
         var join = new VxButton("Join", VxButton.Kind.Primary, 1, () => VxServers.Join(Host, at)) { SizeFlagsHorizontal = SizeFlags.ExpandFill };
         HBoxContainer buttons = Vx.Row(9f, join,
             Tall(new VxButton(s.Favorite ? "Unfavorite" : "Favorite", VxButton.Kind.Plain, 2, () => { if (VxServers.Browser.FindByAddress(at) is { } e) Favorite(e); })),
-            Tall(new VxButton("Info", VxButton.Kind.Plain, 2, () => Host.Menu?.Push(new DialogServerInfo(at)))));
+            Tall(new VxButton("Info", VxButton.Kind.Plain, 2, () => VxServerInfoOverlay.Open(Host, at, () => { _shownDetail = ""; Refill(); }))));
         _detail.AddChild(buttons.At(pad, null, pad, 26f, h: 54f));
 
         static VxButton Tall(VxButton b) { b.CustomMinimumSize = new Vector2(b.CustomMinimumSize.X, Vx.F(54)); return b; }

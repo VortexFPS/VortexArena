@@ -31,7 +31,7 @@ public sealed partial class MenuStage
     private Task<Prepared>? _work;
     private CancellationTokenSource? _prepareCts;
 
-    private Task<Prepared>? StartPrepare()
+    private Task<Prepared>? StartPrepare(long buildEpoch)
     {
         CancellationTokenSource cts;
         Task<Prepared> work;
@@ -44,7 +44,7 @@ public sealed partial class MenuStage
             CancellationToken ct = cts.Token;
             work = Task.Run(() =>
             {
-                try { return Prepare(ct); }
+                try { return Prepare(buildEpoch, ct); }
                 finally
                 {
                     lock (s_prepareGate)
@@ -108,13 +108,15 @@ public sealed partial class MenuStage
     /// <summary>Collect what the scene uses while its nodes still exist, and free it once they are gone.</summary>
     private void FreeResources()
     {
+        // Clear any cached PackedStageWorld before queuing its textures for disposal so no future MenuStage
+        // can borrow a Texture2DArray or LightmapAtlas that FreeLater() is about to dispose.
+        ClearCachedStageWorld();
         if (_prepareCts is { } cts)
         {
             try { cts.Cancel(); } catch (ObjectDisposedException) { }
         }
         if (_assets is null) return;
         var all = new HashSet<Resource>(_owned);
-        foreach ((_, Mesh mesh) in _held) AddMesh(all, mesh);
         foreach (MeshInstance3D mi in Meshes(this))
         {
             AddMesh(all, mi.Mesh);
@@ -122,7 +124,6 @@ public sealed partial class MenuStage
             for (int s = 0; s < mi.GetSurfaceOverrideMaterialCount(); s++) Add(all, mi.GetSurfaceOverrideMaterial(s));
         }
         _owned.Clear();
-        _held.Clear();
         FreeLater(GetTree(), all, _work, _assets);
     }
 
@@ -146,7 +147,24 @@ public sealed partial class MenuStage
         {
             Prepared set = work.Result;
             MapLoader.CollectResources(set.Bsp, set.Light, set.World, all);
-            foreach (Image slice in set.Noise) all.Add(slice);
+            if (set.StageWorld is { } sw)
+            {
+                Add(all, sw.LightmapAtlas);
+                Add(all, sw.Atlas?.Lightmap);
+                Add(all, sw.Atlas?.Deluxe);
+                if (sw.MegaPlan is { } plan)
+                {
+                    foreach (WorldMegaBatch.StageBucket bk in plan.Buckets)
+                    {
+                        Add(all, bk.AlbedoArr);
+                        Add(all, bk.NormalArr);
+                        Add(all, bk.GlossArr);
+                        Add(all, bk.GlowArr);
+                    }
+                }
+            }
+            if (set.Noise is not null)
+                foreach (Image slice in set.Noise) all.Add(slice);
         }
         assets.ReleaseResources(all);
 

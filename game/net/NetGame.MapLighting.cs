@@ -188,6 +188,36 @@ public partial class NetGame
             _lightingRevision = revision;
             return;
         }
+        // Already displaying the live unbaked editable world for this exact authored lighting mode while
+        // waiting on a debounced preview/compile: reschedule the background job without bumping
+        // _lightingGeneration so small geometry edits take the incremental dirty-cell path instead of
+        // tearing down and rebuilding all brushes on every edit.
+        if (sameMap && settings.Path != LightingPath.Legacy && settings.Equals(_lighting)
+            && themeLit == _themeLit && !_ignoreLightCache && _mapAtlas is null && _editorCompiler is null)
+        {
+            _cancelLighting?.Cancel();
+            _cancelLighting?.Dispose();
+            _cancelLighting = null;
+            _lightingCapture = null;
+            _lightingJob = null;
+            _snapshotAt = 0;
+            _lightingDoc = doc;
+            _lightingRevision = revision;
+            _decorEditedSincePreview = false;
+            if (settings.Path == LightingPath.Q3Map2)
+            {
+                _editorDecorRenderer?.Clear();
+                if (DecorRuntimePolicy.ShouldRenderDecoration(doc))
+                {
+                    _editorHudShell?.ShowStatusToast("Generated decoration requires Enhanced or Original lighting.",
+                        Editor.Hud.EditorTone.Warn, 7);
+                    return;
+                }
+            }
+            if (!themeLit)
+                _snapshotAt = Godot.Time.GetTicksMsec() + 240;
+            return;
+        }
         ResetMapLighting();
         _themeLit = themeLit;
         _lightingDoc = doc;

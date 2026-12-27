@@ -160,7 +160,7 @@ public sealed partial class HostPage : VxPage
             flow.AddChild(chip);
         }
         _match.AddChild(flow);
-        _match.AddChild(Vx.Pad(Vx.Row(0f, new VxButton("Every rule and weapon arena", VxButton.Kind.Plain, 3, () => Host.Menu?.Push(new DialogMutators()))), 0f, 14f, 0f, 20f));
+        _match.AddChild(Vx.Pad(Vx.Row(0f, new VxButton("Every rule and weapon arena", VxButton.Kind.Plain, 3, () => VxMutatorsOverlay.Open(Host, () => { ShowRules(); Fill(); }))), 0f, 14f, 0f, 20f));
         ShowRules();
     }
 

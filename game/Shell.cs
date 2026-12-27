@@ -1748,7 +1748,7 @@ public partial class Shell : Node
             }
             ReturnToMainMenu();
         };
-        legacy.ConsolePrint += _console.Print;
+        legacy.ConsolePrint += line => _console.Print(VortexArena.Engine.Console.ChatFormatting.ToConsoleLine(line));
         _legacyGame = legacy;
 
         await WaitForFramePainted();

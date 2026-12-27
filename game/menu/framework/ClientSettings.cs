@@ -294,6 +294,8 @@ public static class ClientSettings
             "opacity of console background gfx/conback3 relative to scr_conalpha; when 0, gfx/conback3 is not drawn");
         c.Register("scr_conbrightness", "1", save,
             "brightness of console background (0 = black, 1 = image)");
+        c.Register("scr_conlogo_alpha", "0.12", save,
+            "opacity of the Vortex Arena emblem behind the console text, relative to scr_conalpha; when 0, it is not drawn");
         c.Register("scr_conscroll_x", "0", save, "scroll speed of gfx/conback in x direction");
         c.Register("scr_conscroll_y", "0", save, "scroll speed of gfx/conback in y direction");
         c.Register("scr_conscroll2_x", "0", save, "scroll speed of gfx/conback2 in x direction");

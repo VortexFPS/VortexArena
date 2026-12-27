@@ -147,6 +147,30 @@ public static class ChatFormatting
         return true;
     }
 
+    /// <summary>
+    /// A raw server print as the console shows it: control bytes removed and, when it is chat, its plain white
+    /// text (<c>^7</c>) turned cyan so that conversation stands out from the log around it. Colours the player
+    /// chose are left alone.
+    /// </summary>
+    public static string ToConsoleLine(string? raw)
+    {
+        ParsedChatMessage message = ParseMessage(raw);
+        if (!message.IsChatMask || message.Text.Length == 0)
+            return message.Text;
+
+        var sb = new StringBuilder("^5", message.Text.Length + 2);
+        for (int i = 0; i < message.Text.Length; i++)
+        {
+            char c = message.Text[i];
+            sb.Append(c);
+            if (c != '^' || i + 1 >= message.Text.Length)
+                continue;
+            char code = message.Text[++i];      // taken together, so the second ^ of an escaped "^^" starts nothing
+            sb.Append(code == '7' ? '5' : code);
+        }
+        return sb.ToString();
+    }
+
     /// <summary>Strip Xonotic / DarkPlaces color tags (<c>^0..^9</c>, <c>^xRGB</c>, <c>^F1..^F4</c>, <c>^K1..^K3</c>,
     /// <c>^BG</c>, <c>^N</c>, <c>^BOLD</c>, and <c>^^</c> -> <c>^</c>) for measuring or prefix matching.</summary>
     public static string StripColorCodes(string? text)

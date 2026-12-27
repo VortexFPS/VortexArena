@@ -29,6 +29,7 @@ public sealed partial class MenuStage
 
     private sealed class Hero
     {
+        public required HeroKey Key;
         public required PlayerModel Model;
         public required AssetLoader Loader;
         public required float TauntSeconds;
@@ -154,7 +155,7 @@ public sealed partial class MenuStage
             }
             else if (_heroWorkKey == _heroWanted && work.Result is { Stopped: false } load)
             {
-                if (load.Parse is { } parse && BuildHero(load, parse) is { } hero)
+                if (load.Parse is { } parse && BuildHero(_heroWanted, load, parse) is { } hero)
                 {
                     ShowHero(hero);
                     (_heroes ??= new(HeroesKept, (_, old) => DropHero(old))).Put(_heroWanted, hero);
@@ -210,7 +211,7 @@ public sealed partial class MenuStage
         return new HeroLoad(loader, parse, info);
     }
 
-    private Hero? BuildHero(HeroLoad load, AssetLoader.SkeletalModelParse parse)
+    private Hero? BuildHero(HeroKey key, HeroLoad load, AssetLoader.SkeletalModelParse parse)
     {
         if (load.Loader.BuildSkeletalModel(parse) is not { } parts) return null;
         StageDef.Figure f = _def.Hero;
@@ -219,6 +220,7 @@ public sealed partial class MenuStage
         pm.Setup(parts.Iqm, parts.Root, parts.Groups, load.Info);
         var hero = new Hero
         {
+            Key = key,
             Model = pm,
             Loader = load.Loader,
             TauntSeconds = parts.Groups is { } g && g.Count > TauntGroup && g[TauntGroup].Fps > 0f ? g[TauntGroup].FrameCount / g[TauntGroup].Fps : _stance.TauntSeconds,
@@ -299,6 +301,19 @@ public sealed partial class MenuStage
         Recycle(hero.Loader, hero.Materials);
     }
 
+    /// <summary>Evict every cached preview hero except the one currently on screen (called when the stage is
+    /// paused for a match or Player Forge so up to 5 extra private hero loaders / ~400 MB of VRAM are reclaimed
+    /// while returning to the menu stays instant for the active hero).</summary>
+    private void TrimInactiveHeroes()
+    {
+        if (_heroes is null || _heroes.Count <= (_hero is not null ? 1 : 0))
+            return;
+        if (_hero is { } active)
+            _heroes.TrimKeeping(active.Key);
+        else
+            _heroes.Clear();
+    }
+
     /// <summary>Empty a loader and keep it for the next model. Reading the game's material scripts again would cost more
     /// than the model.</summary>
     private async void Recycle(AssetLoader loader, IEnumerable<Resource>? more = null)
@@ -307,11 +322,21 @@ public sealed partial class MenuStage
         _recycling.Add(loader);
         // The nodes that use them go at the end of this frame.
         for (int i = 0; i < 2; i++) await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
+        if (_released)
+        {
+            // ReleaseHeroes() already took ownership of `loader` from `_recycling`; dispose only any extra
+            // dress materials owned exclusively by this eviction.
+            _recycling.Remove(loader);
+            if (more is not null)
+                await DisposeAll(tree, new HashSet<Resource>(more));
+            return;
+        }
         var all = more is null ? new HashSet<Resource>() : new HashSet<Resource>(more);
         loader.ReleaseResources(all);
         await DisposeAll(tree, all);
         _recycling.Remove(loader);
-        if (!_released) _heroLoaders.Push(loader);
+        if (!_released && StageCachePolicy.ShouldKeepPooledLoader(_heroLoaders.Count))
+            _heroLoaders.Push(loader);
     }
 
     /// <summary>Everything of the kept models that has to be freed with the scene. Their nodes go with it.</summary>

@@ -64,8 +64,14 @@ public static class PictureSettings
     /// <summary>Keep a further view of the world (a portal, a reflection) at the player's settings while it lives.</summary>
     public static void Follow(Viewport view, bool samples)
     {
-        Views.RemoveAll(v => !GodotObject.IsInstanceValid(v.View));
+        Views.RemoveAll(v => !GodotObject.IsInstanceValid(v.View) || v.View.IsQueuedForDeletion());
         Views.Add((view, samples));
+    }
+
+    /// <summary>Stop tracking a secondary viewport (called on teardown before freeing its <c>SubViewport</c>).</summary>
+    public static void Unfollow(Viewport? view)
+    {
+        Views.RemoveAll(v => ReferenceEquals(v.View, view) || !GodotObject.IsInstanceValid(v.View) || v.View.IsQueuedForDeletion());
     }
 
     /// <summary>The multisampling level for a <c>vid_samples</c> value: the highest one that does not exceed it.</summary>

@@ -742,7 +742,8 @@ public sealed partial class NetGame : Node3D
     /// file is unreadable, so the caller can stay on the menu instead of booting a broken session.
     /// </summary>
     public bool ConfigureReplay(string demoPath, string playerName = "player",
-        VirtualFileSystem? vfs = null, VortexArena.Engine.Simulation.CvarService? cvars = null)
+        VirtualFileSystem? vfs = null, VortexArena.Engine.Simulation.CvarService? cvars = null,
+        AssetLoader? sharedAssets = null)
     {
         VortexArena.Net.Demo.DemoHeaderInfo header;
         try
@@ -755,7 +756,7 @@ public sealed partial class NetGame : Node3D
             return false;
         }
         ConfigureListenServer(header.MapName, header.Gametype, botCount: 0, playerName: playerName,
-            serverName: "VortexArena Replay", vfs: vfs, cvars: cvars);
+            serverName: "VortexArena Replay", vfs: vfs, cvars: cvars, sharedAssets: sharedAssets);
         _replayDemoPath = demoPath;
         return true;
     }
@@ -3476,6 +3477,12 @@ public sealed partial class NetGame : Node3D
         // ClientWorld._Ready (which built _render.Projectiles) ran synchronously on it.
         if (_assets is not null && !_dedicatedSlim)
         {
+            // When running on a private AssetLoader (cl_persist_asset_cache 0 / standalone / tests), scope
+            // SharedMeshCache to this loader so its extracted casing/gib/projectile meshes & materials are
+            // cleared and disposed on Shutdown rather than pinned process-wide.
+            object? privateScope = ReferenceEquals(_assets, _injectedAssets) ? null : _assets;
+            _render.Projectiles.MeshCacheScope = privateScope;
+            _render.Effects.MeshCacheScope = privateScope;
             _render.Projectiles.ModelFactory = m => _assets.LoadModel(m);
             _render.Effects.ImageLoader = _assets.Assets.LoadImage;
             // (engine-perf 2026-06-16) Wire the SAME loader into the gib + casing systems so they render their
@@ -3821,7 +3828,9 @@ public sealed partial class NetGame : Node3D
     /// </summary>
     private void AttachVmapWorldRender(CollisionWorld? sharedEffectsWorld)
     {
-        AssetSystem.WorldScope = !IsEditorGametype;
+        // Tag .vmap world textures/materials in WorldScope for both play and editor modes so switching away
+        // from an edited map forgets its unreferenced wall textures on the next map load.
+        AssetSystem.WorldScope = true;
         try { BuildVmapWorldRender(sharedEffectsWorld); }
         finally { AssetSystem.WorldScope = false; }
     }
@@ -6328,6 +6337,33 @@ public sealed partial class NetGame : Node3D
         DetachAtmosphere();
         if (_worldEnv is not null)
             Client.SceneLightingSettings.Detach(_worldEnv);
+
+        // Deterministically collect map-exclusive GPU resources (standalone 6-face skybox, lightmap/deluxemap
+        // atlases, WorldMegaBatch Texture2DArrays, cell ArrayMeshes) — plus the entire private AssetLoader if
+        // this session did not share MenuState.SharedAssets — and dispose them owner-first once QueueFree settles.
+        var releasedResources = new HashSet<Resource>();
+        if (_worldEnv is not null && GodotObject.IsInstanceValid(_worldEnv))
+        {
+            VortexArena.Game.Loaders.SkyboxLoader.CollectSkyResources(_worldEnv.Sky, releasedResources);
+            VortexArena.Game.Loaders.ResourceDisposer.Add(releasedResources, _worldEnv);
+        }
+        VortexArena.Game.Loaders.ResourceDisposer.CollectMapOwnedResources(_mapRoot, _assets?.Assets, releasedResources);
+        if (_editorMapRoot is not null && !ReferenceEquals(_editorMapRoot, _mapRoot))
+            VortexArena.Game.Loaders.ResourceDisposer.CollectMapOwnedResources(_editorMapRoot, _assets?.Assets, releasedResources);
+        if (_bsp is not null)
+            MapLoader.CollectResources(_bsp, null, null, releasedResources);
+        if (_runtimeCompilerWorld is not null)
+            MapLoader.CollectResources(_runtimeCompilerWorld, null, null, releasedResources);
+        if (_assets is not null && !ReferenceEquals(_assets, _injectedAssets))
+        {
+            VortexArena.Game.Loaders.ResourceDisposer.CollectSceneResources(this, releasedResources);
+            Client.SharedMeshCache.ClearScope(_assets, releasedResources);
+            _assets.ReleaseResources(releasedResources);
+        }
+        Client.DpDynamicLightBuffer.ClearWorldCells();
+        Client.ShadowSettings.PruneWorldCells();
+        if (releasedResources.Count > 0)
+            _ = VortexArena.Game.Loaders.ResourceDisposer.DisposeAllAsync(Godot.Engine.GetMainLoop() as SceneTree, releasedResources, waitFrames: 2);
 
         // Free the detached per-weapon equip nodes (the installed one dies with the ViewModel tree).
         FreeViewEquipCache();
@@ -19395,7 +19431,12 @@ public sealed partial class NetGame : Node3D
             ? VortexArena.Game.Loaders.SkyboxLoader.TryBuild(LightingBsp, _assets?.Assets)
             : VortexArena.Game.Loaders.SkyboxLoader.TryBuild(_vmapDoc, _assets?.Assets);
         if (sky is not null)
+        {
+            Sky? prevSky = _worldEnv.Sky;
             _worldEnv.Sky = sky;
+            if (prevSky is not null && !ReferenceEquals(prevSky, sky))
+                VortexArena.Game.Loaders.SkyboxLoader.DisposeSky(prevSky);
+        }
         // r_sky: the late sky swap must re-register with the poller, or an active r_sky 0 would be undone
         // here (and a later r_sky 1 would restore the boot-time procedural sky instead of the map one).
         Client.SceneLightingSettings.NoteSkyChanged(_worldEnv.Sky);

@@ -36,31 +36,34 @@ public static class SharedMeshCache
     private readonly record struct Prop(
         Mesh? Mesh, Transform3D Xform, Material? Override, Material?[]? SurfaceOverrides);
 
-    private static readonly Dictionary<string, Prop> _cache = new();
+    private static readonly Dictionary<(object? Scope, string Key), Prop> _cache = new();
 
     // Consecutive failed builds per key — a permanent negative entry only lands after MaxBuildAttempts,
     // so one transient early-session failure can't condemn a model to the placeholder for the whole process.
-    private static readonly Dictionary<string, int> _failures = new();
+    private static readonly Dictionary<(object? Scope, string Key), int> _failures = new();
     private const int MaxBuildAttempts = 8;
 
     /// <summary>A fresh MeshInstance3D sharing the cached mesh + materials for <paramref name="key"/>, or null
-    /// when the builder produced no usable mesh (caller falls back to its generated prop).</summary>
-    public static MeshInstance3D? Instantiate(string key, Func<Node3D?> build)
+    /// when the builder produced no usable mesh (caller falls back to its generated prop). Pass a non-null
+    /// <paramref name="scope"/> (e.g. a private <c>AssetLoader</c>) for sessions whose resources must be
+    /// reclaimed via <see cref="ClearScope"/> at teardown instead of staying pinned process-wide.</summary>
+    public static MeshInstance3D? Instantiate(string key, Func<Node3D?> build, object? scope = null)
     {
-        if (!_cache.TryGetValue(key, out Prop v))
+        var cacheKey = (scope, key);
+        if (!_cache.TryGetValue(cacheKey, out Prop v) || (v.Mesh is not null && !GodotObject.IsInstanceValid(v.Mesh)))
         {
             v = Extract(build);
             if (v.Mesh is not null)
             {
-                _cache[key] = v;
-                _failures.Remove(key);
+                _cache[cacheKey] = v;
+                _failures.Remove(cacheKey);
             }
             else
             {
-                int n = _failures.GetValueOrDefault(key) + 1;
-                _failures[key] = n;
+                int n = _failures.GetValueOrDefault(cacheKey) + 1;
+                _failures[cacheKey] = n;
                 if (n >= MaxBuildAttempts)
-                    _cache[key] = v; // stubbornly missing — negative-cache so it never re-parses per spawn
+                    _cache[cacheKey] = v; // stubbornly missing — negative-cache so it never re-parses per spawn
                 return null;
             }
         }
@@ -76,6 +79,50 @@ public static class SharedMeshCache
                     inst.SetSurfaceOverrideMaterial(s, v.SurfaceOverrides[s]);
         }
         return inst;
+    }
+
+    /// <summary>Remove every cached prop belonging to <paramref name="scope"/> (private loader teardown),
+    /// adding its extracted meshes/materials to <paramref name="into"/> when supplied.</summary>
+    public static int ClearScope(object scope, ICollection<Resource>? into = null)
+    {
+        if (scope is null)
+            return 0;
+        List<(object? Scope, string Key)>? drop = null;
+        foreach (var kv in _cache)
+        {
+            if (!ReferenceEquals(kv.Key.Scope, scope))
+                continue;
+            (drop ??= new()).Add(kv.Key);
+            if (into is not null)
+            {
+                if (kv.Value.Mesh is { } mesh && GodotObject.IsInstanceValid(mesh))
+                {
+                    into.Add(mesh);
+                    int surfaces = mesh.GetSurfaceCount();
+                    for (int s = 0; s < surfaces; s++)
+                        if (mesh.SurfaceGetMaterial(s) is { } sm && GodotObject.IsInstanceValid(sm))
+                            into.Add(sm);
+                }
+                if (kv.Value.Override is { } ov && GodotObject.IsInstanceValid(ov))
+                    into.Add(ov);
+                if (kv.Value.SurfaceOverrides is { } sovs)
+                    for (int s = 0; s < sovs.Length; s++)
+                        if (sovs[s] is { } sov && GodotObject.IsInstanceValid(sov))
+                            into.Add(sov);
+            }
+        }
+        if (drop is not null)
+            for (int i = 0; i < drop.Count; i++)
+                _cache.Remove(drop[i]);
+
+        List<(object? Scope, string Key)>? dropFail = null;
+        foreach (var k in _failures.Keys)
+            if (ReferenceEquals(k.Scope, scope))
+                (dropFail ??= new()).Add(k);
+        if (dropFail is not null)
+            for (int i = 0; i < dropFail.Count; i++)
+                _failures.Remove(dropFail[i]);
+        return drop?.Count ?? 0;
     }
 
     private static Prop Extract(Func<Node3D?> build)

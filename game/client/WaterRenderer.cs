@@ -157,6 +157,38 @@ public sealed partial class WaterRenderer : Node
         ActiveWaterViewsQuake.Clear();
         if (ReferenceEquals(ActiveWarmRenderer, this))
             ActiveWarmRenderer = null;
+
+        // Unbind SubViewport reflection textures from plane materials and shrink/disable pooled SubViewports so
+        // their render targets release immediately on match exit rather than waiting for GC finalizers.
+        for (int pi = 0; pi < _planes.Count; pi++)
+        {
+            Plane plane = _planes[pi];
+            plane.LastBoundTex = null;
+            for (int mi = 0; mi < plane.Materials.Count; mi++)
+            {
+                ShaderMaterial mat = plane.Materials[mi].Material;
+                if (GodotObject.IsInstanceValid(mat))
+                    mat.SetShaderParameter(ParamReflectionTex, default);
+            }
+            plane.Materials.Clear();
+        }
+        _planes.Clear();
+        _applied = false;
+        for (int i = 0; i < _slots.Length; i++)
+        {
+            if (_slots[i] is not { } slot)
+                continue;
+            _slots[i] = null;
+            slot.Rendering = false;
+            if (GodotObject.IsInstanceValid(slot.Viewport))
+            {
+                PictureSettings.Unfollow(slot.Viewport);
+                slot.Viewport.RenderTargetUpdateMode = SubViewport.UpdateMode.Disabled;
+                slot.Viewport.Size = Vector2I.Zero;
+            }
+        }
+        lock (s_materials)
+            s_materials.RemoveAll(m => !m.Material.TryGetTarget(out ShaderMaterial? sm) || !GodotObject.IsInstanceValid(sm));
     }
 
     /// <summary>Run the world-cell water scan, swap <c>dp_water</c> shaders, pre-create the pooled reflection

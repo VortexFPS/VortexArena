@@ -246,10 +246,59 @@ public static class DpDynamicLightBuffer
         {
             for (int i = s_worldCells.Count - 1; i >= 0; i--)
             {
-                if (!s_worldCells[i].Node.TryGetTarget(out MeshInstance3D? existing) || !GodotObject.IsInstanceValid(existing))
+                if (!s_worldCells[i].Node.TryGetTarget(out MeshInstance3D? existing)
+                    || !GodotObject.IsInstanceValid(existing)
+                    || existing.IsQueuedForDeletion())
+                {
+                    if (s_worldCells[i].Overridden)
+                        s_overriddenCellCount = Math.Max(0, s_overriddenCellCount - 1);
                     s_worldCells.RemoveAt(i);
+                }
             }
             s_worldCells.Add(new TrackedWorldCell(cellNode, bounds, surfaces));
+        }
+    }
+
+    /// <summary>Drop dead or queued-for-deletion world cells so their <c>ShaderMaterial</c> arrays (which hold
+    /// <c>WorldMegaBatch</c> <c>Texture2DArray</c>s and <c>LightmapAtlas</c>es) are never pinned across matches
+    /// when <c>UseTierSplit</c> is false.</summary>
+    public static void PruneWorldCells()
+    {
+        lock (s_gate)
+        {
+            for (int i = s_worldCells.Count - 1; i >= 0; i--)
+            {
+                if (!s_worldCells[i].Node.TryGetTarget(out MeshInstance3D? existing)
+                    || !GodotObject.IsInstanceValid(existing)
+                    || existing.IsQueuedForDeletion()
+                    || !existing.IsInsideTree())
+                {
+                    if (s_worldCells[i].Overridden)
+                        s_overriddenCellCount = Math.Max(0, s_overriddenCellCount - 1);
+                    s_worldCells.RemoveAt(i);
+                }
+            }
+            for (int i = s_tracked.Count - 1; i >= 0; i--)
+            {
+                if (!s_tracked[i].Material.TryGetTarget(out ShaderMaterial? mat) || !GodotObject.IsInstanceValid(mat))
+                    s_tracked.RemoveAt(i);
+            }
+        }
+    }
+
+    /// <summary>Clear every tracked world cell on match/level teardown so no strong reference to any
+    /// <c>WorldMegaBatch</c> or <c>LightmapAtlas</c> material survives the exiting map.</summary>
+    public static void ClearWorldCells()
+    {
+        lock (s_gate)
+        {
+            s_worldCells.Clear();
+            s_overriddenCellCount = 0;
+            for (int i = s_tracked.Count - 1; i >= 0; i--)
+            {
+                if (!s_tracked[i].Material.TryGetTarget(out ShaderMaterial? mat) || !GodotObject.IsInstanceValid(mat))
+                    s_tracked.RemoveAt(i);
+            }
         }
     }
 

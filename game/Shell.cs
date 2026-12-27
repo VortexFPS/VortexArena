@@ -1539,9 +1539,10 @@ public partial class Shell : Node
             ProcessMode = ProcessModeEnum.Always, // the hosted replay server keeps ticking under the pause menu
         };
         // ConfigureReplay reads the demo header (map/gametype) up front and refuses an unreadable file —
-        // return to the menu instead of booting a broken session.
+        // return to the menu instead of booting a broken session. Reuse MenuState.SharedAssets so replays
+        // never duplicate ~1.8 GB of weapon/player/map textures into a throwaway AssetLoader.
         if (!net.ConfigureReplay(VortexArena.Game.Net.NetGame.ResolveDemoPath(demoPath),
-                ResolvePlayerName(), MenuState.Vfs, MenuState.Cvars))
+                ResolvePlayerName(), MenuState.Vfs, MenuState.Cvars, MenuState.SharedAssets))
         {
             net.QueueFree();
             ReturnToMainMenu();

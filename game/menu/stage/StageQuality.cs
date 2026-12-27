@@ -154,6 +154,7 @@ public sealed partial class MenuStage
         Visible = false;
         SetProcess(false);
         DropStills();
+        TrimInactiveHeroes();
         if (_cover is not null) _cover.Visible = false;
         // It looks into the world the match is about to fill.
         if (_shotWarmer is not null && IsInstanceValid(_shotWarmer)) _shotWarmer.QueueFree();

@@ -623,6 +623,9 @@ public partial class ProjectileRenderer : Node3D
     /// loader's per-vertex <c>Coords.ToGodot</c> their nose points Godot <b>+X</b>. <see cref="OrientToVelocity"/>
     /// therefore aims the root's +X down the velocity, and <see cref="ApplySpin"/> rolls about +X (the nose).
     /// </summary>
+    /// <summary>Optional <see cref="SharedMeshCache"/> ownership scope (non-null for private loaders).</summary>
+    internal object? MeshCacheScope { get; set; }
+
     private Node3D? BuildModelBody(ProjectileCatalog.Desc desc)
     {
         if (string.IsNullOrEmpty(desc.ModelPath) || ModelFactory is null)
@@ -630,7 +633,7 @@ public partial class ProjectileRenderer : Node3D
         // [crash fix 2026-07-26] one built tree per projectile model EVER; every projectile shares its
         // mesh (SharedMeshCache) — the per-spawn MD3 ArrayMesh was residual finalizer churn (#3). The
         // procedural bodies below already share via _bodyResCache; this brings the MD3 family in line.
-        MeshInstance3D? model = SharedMeshCache.Instantiate(desc.ModelPath!, () => ModelFactory(desc.ModelPath!));
+        MeshInstance3D? model = SharedMeshCache.Instantiate(desc.ModelPath!, () => ModelFactory(desc.ModelPath!), MeshCacheScope);
         if (model is null)
             return null;
         model.Name = "Body";

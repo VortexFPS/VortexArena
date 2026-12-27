@@ -2448,10 +2448,19 @@ public partial class LegacyGame : Node
             }
             _transport?.Dispose();
             _transport = null;
-            _presentation?.Shutdown();
+            // Stop background texture compression/replacement BEFORE collecting and disposing the session's
+            // private AssetLoader caches so no worker can replace a texture RID mid-teardown.
             if (_assetLoader is { } loader) loader.Assets.DeferCompression = null;
             _textureBank?.Dispose();
             _textureBank = null;
+
+            var releasedResources = new HashSet<Resource>();
+            _presentation?.Shutdown(releasedResources);
+            _presentation = null;
+            _assetLoader?.ReleaseResources(releasedResources);
+            _assetLoader = null;
+            _sceneRoot = null;
+            _drawLayer = null;
             if (_menuWarmer is { } warmer && GodotObject.IsInstanceValid(warmer)) warmer.SetProcess(true);
             _menuWarmer = null;
             _session = null;
@@ -2472,7 +2481,19 @@ public partial class LegacyGame : Node
             else _vfs?.Dispose();
             _vfs = null;
             if (!Headless) MouseCapture.SetWantCapture(false);
-            ReleaseLevelMemory(Godot.Engine.GetMainLoop() as SceneTree);
+            SceneTree? tree = Godot.Engine.GetMainLoop() as SceneTree;
+            if (releasedResources.Count > 0)
+            {
+                _ = ResourceDisposer.DisposeAllAsync(tree, releasedResources, waitFrames: 2, onDone: count =>
+                {
+                    Log($"released {count} GPU resources; {LegacyData.MemoryReport()}");
+                    ReleaseLevelMemory(tree);
+                });
+            }
+            else
+            {
+                ReleaseLevelMemory(tree);
+            }
             LegacyPerfLog.Mark("session over");
             LegacyPerfLog.Flush();
             LegacyLog.Flush();

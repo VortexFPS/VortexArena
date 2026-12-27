@@ -33,6 +33,14 @@ internal readonly record struct ShelterTextures(ImageTexture? Top, ImageTexture?
             ImageTexture.CreateFromImage(ground),
             new Vector4(map.Origin.X, map.Origin.Y, map.Cell, 1f));
     }
+
+    public void Dispose()
+    {
+        if (Top is not null && GodotObject.IsInstanceValid(Top)) Top.Dispose();
+        if (Low is not null && GodotObject.IsInstanceValid(Low)) Low.Dispose();
+        if (Gap is not null && GodotObject.IsInstanceValid(Gap)) Gap.Dispose();
+        if (Ground is not null && GodotObject.IsInstanceValid(Ground)) Ground.Dispose();
+    }
 }
 
 /// <summary>A material that only sends the values that changed.</summary>
@@ -97,6 +105,21 @@ internal sealed class AtmoMaterial
     /// <summary>All values were sent once.</summary>
     public void Sent() => _all = false;
 
+    public void Dispose()
+    {
+        _shelter = default;
+        if (!GodotObject.IsInstanceValid(Material))
+            return;
+        if (Material.Shader is not null)
+        {
+            Material.SetShaderParameter(TopName, default);
+            Material.SetShaderParameter(LowName, default);
+            Material.SetShaderParameter(GapName, default);
+            Material.SetShaderParameter(GroundName, default);
+        }
+        Material.Dispose();
+    }
+
     public static GeometryInstance3D Prepare(GeometryInstance3D node, string name, Material material)
     {
         node.Name = name;
@@ -152,6 +175,21 @@ internal sealed class GroundPass
         _m.Set(7, f.Ground.TideVector);
         _m.Sent();
     }
+
+    public void Dispose()
+    {
+        _mirror = null;
+        if (GodotObject.IsInstanceValid(_m.Material) && _m.Material.Shader is not null)
+            _m.Material.SetShaderParameter(MirrorName, default);
+        if (GodotObject.IsInstanceValid(Node))
+        {
+            Mesh? mesh = Node.Mesh;
+            Node.Mesh = null;
+            Node.MaterialOverride = null;
+            if (mesh is not null && GodotObject.IsInstanceValid(mesh)) mesh.Dispose();
+        }
+        _m.Dispose();
+    }
 }
 
 /// <summary>Fog that lies on the floor of the map.</summary>
@@ -176,6 +214,18 @@ internal sealed class FogPass
         float drift = f.Quality >= 2 ? f.Values.Get(WeatherView.FogDrift) : 0f;
         _m.Set(0, new Vector4(f.FogLow, f.Values.Get(WeatherView.FogHeight), floor, drift));
         _m.Sent();
+    }
+
+    public void Dispose()
+    {
+        if (GodotObject.IsInstanceValid(Node))
+        {
+            Mesh? mesh = Node.Mesh;
+            Node.Mesh = null;
+            Node.MaterialOverride = null;
+            if (mesh is not null && GodotObject.IsInstanceValid(mesh)) mesh.Dispose();
+        }
+        _m.Dispose();
     }
 }
 
@@ -262,6 +312,23 @@ internal sealed class FallLayer
         _m.Set(3, new Vector4(second.X, second.Y, second.Z, v.Get(WeatherView.Mix)));
         _m.Sent();
     }
+
+    public void Dispose()
+    {
+        if (GodotObject.IsInstanceValid(Node))
+        {
+            Node.Multimesh = null;
+            Node.MaterialOverride = null;
+        }
+        if (GodotObject.IsInstanceValid(_mesh))
+        {
+            Mesh? q = _mesh.Mesh;
+            _mesh.Mesh = null;
+            _mesh.Dispose();
+            if (q is not null && GodotObject.IsInstanceValid(q)) q.Dispose();
+        }
+        _m.Dispose();
+    }
 }
 
 /// <summary>Splashes where drops land.</summary>
@@ -296,5 +363,22 @@ internal sealed class SplashLayer
         _m.Set(1, new Vector3(900f, MathF.Min(f.Values.Get(WeatherView.Size), 1.8f), f.ReachSteps));
         _m.Set(2, f.Ground.Slant);
         _m.Sent();
+    }
+
+    public void Dispose()
+    {
+        if (GodotObject.IsInstanceValid(Node))
+        {
+            Node.Multimesh = null;
+            Node.MaterialOverride = null;
+        }
+        if (GodotObject.IsInstanceValid(_mesh))
+        {
+            Mesh? q = _mesh.Mesh;
+            _mesh.Mesh = null;
+            _mesh.Dispose();
+            if (q is not null && GodotObject.IsInstanceValid(q)) q.Dispose();
+        }
+        _m.Dispose();
     }
 }

@@ -225,7 +225,8 @@ internal sealed partial class ForgeStage : SubViewportContainer
             Material = null;
             if (IsInstanceValid(canvasMat)) canvasMat.Dispose();
         }
-        // Disable Stretch before shrinking the child SubViewport so Godot accepts Size = Zero without warning.
+        // Disable Stretch before shrinking the child SubViewport so Godot accepts Size = Zero
+        // and frees its 1.5x 4x-MSAA render target without a Stretch-enabled resize error.
         Stretch = false;
         if (IsInstanceValid(View))
         {

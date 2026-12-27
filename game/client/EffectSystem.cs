@@ -418,15 +418,29 @@ public partial class EffectSystem : Node3D
         return (model, material);
     }
 
+    /// <summary>Optional <see cref="SharedMeshCache"/> ownership scope (non-null for private loaders such as
+    /// legacy sessions so cached casing/gib meshes and materials are released on teardown).</summary>
+    internal object? MeshCacheScope
+    {
+        get => _meshCacheScope;
+        set
+        {
+            _meshCacheScope = value;
+            if (Casings is not null) Casings.MeshCacheScope = value;
+            if (Gibs is not null) Gibs.MeshCacheScope = value;
+        }
+    }
+    private object? _meshCacheScope;
+
     public override void _Ready()
     {
         // Sub-systems live as children so they share this node's tree lifetime and transform.
         Decals = new Decals { Name = "Decals" };
         AddChild(Decals);
         ICvarService clientCvars = VortexArena.Game.Menu.MenuState.Cvars;
-        Casings = new ShellCasings { Name = "Casings", ModelLoader = _modelLoader, Cvars = clientCvars };
+        Casings = new ShellCasings { Name = "Casings", ModelLoader = _modelLoader, Cvars = clientCvars, MeshCacheScope = _meshCacheScope };
         AddChild(Casings);
-        Gibs = new ModelGibs { Name = "Gibs", ModelLoader = _modelLoader, Cvars = clientCvars };
+        Gibs = new ModelGibs { Name = "Gibs", ModelLoader = _modelLoader, Cvars = clientCvars, MeshCacheScope = _meshCacheScope };
         AddChild(Gibs);
 
         // Dual particle backends + SDF service live as children (shared transform/lifetime). Font/Decals and

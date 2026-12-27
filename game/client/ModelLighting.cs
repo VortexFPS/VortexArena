@@ -91,6 +91,7 @@ public static class ModelLighting
     {
         EnsureRegistered();
         _pending = grid;
+        LightGridTexture? previous = _current;
         // r_model_lightgrid is the port name for DP mod_q3bsp_lightgrid_texture (whose default is also 1):
         // 0 forces every model back onto the per-entity CPU sample. That is the A/B lever for judging what
         // the per-pixel path actually buys, and the escape hatch if a driver dislikes the 3-D texture.
@@ -102,6 +103,7 @@ public static class ModelLighting
             RenderingServer.GlobalShaderParameterSet(PlayerSkinShader.LightGridMatrixUniform, Projection.Identity);
             RenderingServer.GlobalShaderParameterSet(
                 PlayerSkinShader.LightGridParamsUniform, new Vector4(0f, 0f, 1f, 0f));
+            DisposePrevious(previous, _current);
             Log.Info(grid is null
                 ? "[LightGrid] this map ships no light grid (BSP lump 15) — models use the PBR + sun fallback."
                 : "[LightGrid] GPU grid unavailable for this map — models fall back to per-entity sampling.");
@@ -112,9 +114,16 @@ public static class ModelLighting
         RenderingServer.GlobalShaderParameterSet(
             PlayerSkinShader.LightGridMatrixUniform, _current.WorldToTexture);
         PushParams();
+        DisposePrevious(previous, _current);
 
         Log.Info($"[LightGrid] GPU lightgrid {_current.Width}x{_current.Height}x{_current.Depth} " +
                  $"({_current.Bytes / 1024} KB) bound — per-pixel model lighting active.");
+    }
+
+    private static void DisposePrevious(LightGridTexture? previous, LightGridTexture? current)
+    {
+        if (previous is not null && !ReferenceEquals(previous, current) && GodotObject.IsInstanceValid(previous.Texture))
+            previous.Texture.Dispose();
     }
 
     /// <summary>Unbind (map teardown). Models return to the per-entity path until the next map binds a grid.</summary>

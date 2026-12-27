@@ -2154,7 +2154,10 @@ public static partial class VmapMapBuilder
                 ImageTexture tex = ImageTexture.CreateFromImage(img);
                 if (p < dstPages.Count)
                 {
+                    ImageTexture old = dstPages[p];
                     dstPages[p] = tex;
+                    if (GodotObject.IsInstanceValid(old))
+                        old.Dispose();
                     invalidated = true;
                 }
                 else
@@ -2166,6 +2169,9 @@ public static partial class VmapMapBuilder
 
         if (dstPages.Count > srcPages.Count)
         {
+            for (int p = srcPages.Count; p < dstPages.Count; p++)
+                if (GodotObject.IsInstanceValid(dstPages[p]))
+                    dstPages[p].Dispose();
             dstPages.RemoveRange(srcPages.Count, dstPages.Count - srcPages.Count);
             invalidated = true;
         }
@@ -2187,8 +2193,8 @@ public static partial class VmapMapBuilder
             _blendAtlas = null;
             if (_blendPages.Count > 0)
             {
-                _blendPages.Clear();
                 EditorMaterials.Clear();
+                DisposeTextures(_blendPages);
             }
             return null;
         }
@@ -3332,17 +3338,27 @@ public static partial class VmapMapBuilder
         return list;
     }
 
+    private static void DisposeTextures(List<ImageTexture> list)
+    {
+        for (int i = 0; i < list.Count; i++)
+            if (GodotObject.IsInstanceValid(list[i]))
+                list[i].Dispose();
+        list.Clear();
+    }
+
     /// <summary>Drop cached materials and live blend/lightmap atlas textures (called when a session closes so textures are not pinned forever).</summary>
     public static void ClearMaterialCache()
     {
         EditorMaterials.Clear();
+        BareMetal.Clear();
+        VmapLiquids.ClearSurfaceMaterials();
         EditorWorldMegaBatch.ClearPlanCache();
-        _blendPages.Clear();
         _blendAtlas = null;
         _blendScratch = null;
         ClearLiveWorld();
-        _lightmapPages.Clear();
-        _deluxemapPages.Clear();
+        DisposeTextures(_blendPages);
+        DisposeTextures(_lightmapPages);
+        DisposeTextures(_deluxemapPages);
         _activeLightmapAtlas = null;
         _lightmapAtlasEncodeRange = EditorWorldShader.BakedColorRange;
         _lightmapAtlasGeneration++;

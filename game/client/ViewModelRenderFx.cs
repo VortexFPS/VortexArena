@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using Godot;
 using VortexArena.Game.Loaders;
 
@@ -57,6 +58,33 @@ internal static class ViewModelRenderFx
         ConvertedSkin.Clear();
     }
 
+    /// <summary>Remove any viewmodel duplicate/conversion cached for <paramref name="source"/>. When
+    /// <paramref name="into"/> is supplied (private loader teardown), appends the owned copies for deferred
+    /// owner-first disposal; otherwise disposes unreferenced copies immediately.</summary>
+    internal static void ForgetMaterial(Material source, ICollection<Resource>? into = null)
+    {
+        if (DepthDuplicates.TryGetValue(source, out ShaderMaterial? dup))
+        {
+            DepthDuplicates.Remove(source);
+            TakeOrDispose(dup, into);
+        }
+        if (ConvertedSkin.TryGetValue(source, out ShaderMaterial? conv))
+        {
+            ConvertedSkin.Remove(source);
+            TakeOrDispose(conv, into);
+        }
+    }
+
+    private static void TakeOrDispose(ShaderMaterial mat, ICollection<Resource>? into)
+    {
+        if (!GodotObject.IsInstanceValid(mat))
+            return;
+        if (into is not null)
+            into.Add(mat);
+        else if (mat.GetReferenceCount() <= 1)
+            mat.Dispose();
+    }
+
     internal static Material ScreenMaterial(Material? source, Texture2D texture)
     {
         if (source is ShaderMaterial shader &&
@@ -78,13 +106,11 @@ internal static class ViewModelRenderFx
     /// change-gated re-walks recognize an already-correct override without re-building it.</summary>
     private static readonly StringName DepthMaterialMeta = "vm_depth_material";
 
-    // Gun-owned material caches keyed by the SOURCE material's instance id (never reused within a process):
-    // weapon surface materials come from AssetSystem's shared cache, so every equip of e.g. the shotgun reuses
-    // the SAME duplicate/conversion. The produced materials share the source's Shader object (duplicates) or
-    // PlayerSkinShader (conversions), so no new pipelines are introduced; per-entity tint still rides the
-    // UNCHANGED instance uniforms (colormod/glowmod/shirt/pants/grid_*). Bounded by the weapon-material count.
-    private static readonly Dictionary<ulong, ShaderMaterial> DepthDuplicates = new();
-    private static readonly Dictionary<ulong, ShaderMaterial> ConvertedSkin = new();
+    // Gun-owned material caches weakly keyed by the SOURCE Material object so shared weapon materials keep
+    // O(1) duplicate reuse for the life of their AssetSystem, while private AssetSystems (legacy matches,
+    // MenuStage, private replays) never have their weapon materials + textures pinned across sessions.
+    private static readonly ConditionalWeakTable<Material, ShaderMaterial> DepthDuplicates = new();
+    private static readonly ConditionalWeakTable<Material, ShaderMaterial> ConvertedSkin = new();
 
     /// <summary>
     /// Apply the viewmodel render state to every <see cref="MeshInstance3D"/> at or under <paramref name="root"/>:
@@ -178,8 +204,7 @@ internal static class ViewModelRenderFx
                 // gun-owned duplicate with the depth uniform. Same Shader object — no pipeline change; a
                 // shader without the uniform ignores the parameter (that surface keeps normal depth, the
                 // best available for foreign stages).
-                ulong key = sm.GetInstanceId();
-                if (!DepthDuplicates.TryGetValue(key, out ShaderMaterial? dup))
+                if (!DepthDuplicates.TryGetValue(sm, out ShaderMaterial? dup) || !GodotObject.IsInstanceValid(dup))
                 {
                     dup = (ShaderMaterial)sm.Duplicate();
                     dup.ResourceName = sm.ResourceName + "/vm-depth";
@@ -187,7 +212,7 @@ internal static class ViewModelRenderFx
                     dup.SetMeta(DepthMaterialMeta, true);
                     if (PlayerSkinShader.IsPlayerSkinShader(dup.Shader))
                         PlayerSkinShader.RegisterDynamicLightSwap(dup);
-                    DepthDuplicates[key] = dup;
+                    DepthDuplicates.AddOrUpdate(sm, dup);
                 }
                 mi.SetSurfaceOverrideMaterial(surface, dup);
                 return true;
@@ -229,8 +254,7 @@ internal static class ViewModelRenderFx
         if (source.AlbedoColor != Colors.White)
             return null;    // the skin shader has no albedo-color slot (colormod is per-instance, tint-owned)
 
-        ulong key = source.GetInstanceId();
-        if (ConvertedSkin.TryGetValue(key, out ShaderMaterial? cached))
+        if (ConvertedSkin.TryGetValue(source, out ShaderMaterial? cached) && GodotObject.IsInstanceValid(cached))
             return cached;
 
         var mat = PlayerSkinShader.CreateMaterial(source.ResourceName + "/vm-skin");
@@ -266,7 +290,7 @@ internal static class ViewModelRenderFx
 
         mat.SetMeta(DepthMaterialMeta, true);
         PlayerSkinShader.FinalizeMaterial(mat);
-        ConvertedSkin[key] = mat;
+        ConvertedSkin.AddOrUpdate(source, mat);
         return mat;
     }
 }

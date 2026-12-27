@@ -41,6 +41,8 @@ public sealed partial class ModelGibs : Node3D
     /// <summary>Host model loader (e.g. <c>AssetLoader.LoadModel</c>); null =&gt; generated placeholder chunks.</summary>
     public Func<string, Node3D?>? ModelLoader { get; set; }
     internal Func<string, int, Node3D?>? SkinnedModelLoader { get; set; }
+    /// <summary>Optional <see cref="SharedMeshCache"/> ownership scope (non-null for private loaders).</summary>
+    internal object? MeshCacheScope { get; set; }
 
     // The MD3 limb models a normal (type 0x01) gib splash tosses (gibs.qc). The fast chunk.mdl is a Quake1 MDL.
     private static readonly (string Path, float Height, float BaseSpeed)[] LimbModels =
@@ -359,7 +361,7 @@ public sealed partial class ModelGibs : Node3D
     {
         string key = skin == 0 ? modelPath : $"{modelPath}#skin{skin}";
         if (SharedMeshCache.Instantiate(key,
-                () => SkinnedModelLoader?.Invoke(modelPath, skin) ?? ModelLoader?.Invoke(modelPath)) is { } mi)
+                () => SkinnedModelLoader?.Invoke(modelPath, skin) ?? ModelLoader?.Invoke(modelPath), MeshCacheScope) is { } mi)
         {
             Material? mat = mi.MaterialOverride;
             if (mat is null && mi.GetSurfaceOverrideMaterialCount() > 0)

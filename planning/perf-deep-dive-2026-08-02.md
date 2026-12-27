@@ -547,8 +547,11 @@ than the cvar names suggest: `f = (dist * viewzoom + 100) * detailreduction`, `/
 full detail everywhere. Wiring the swap is a real, unexploited win (fewer verts, and fewer bones to pose
 if the LOD rigs are reduced — verify before claiming the bone half).
 *2026-12-26:* done for Player Forge characters (`PlayerModel.SetDetail`, `AssetLoader.PrepareCoarser`): with
-eight of them on Stormkeep it closed about 60 % of the graphics-card gap to stock models. Stock models still
-draw in full.
+eight of them on Stormkeep it closed about 60 % of the graphics-card gap to stock models.
+*2026-12-27:* done for stock models too, except Mega Erebus (its simpler files mix two materials up). Nothing to gain
+from it on an RTX 3080: eight stock bots on Stormkeep at 1080p, two alternating pairs of runs, 0.588 and 0.631 million
+graphics clocks per frame in full against 0.567 and 0.652 with the simpler versions, the same average. A stock model
+has only some 6,800 triangles to begin with (Seraphina masked: 6,831, then 1,010 and 600). Not measured on a weak card.
 
 **3. Adaptive quality feedback — the single most applicable design for a 2.0 ms target.**
 `CL_UpdateScreen` (`cl_screen.c:2130-2213`) EMA-filters measured render time, computes an adjustment

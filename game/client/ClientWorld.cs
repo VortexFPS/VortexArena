@@ -471,6 +471,8 @@ public partial class ClientWorld : Node3D
     public Action<Entity>? EntityUpdateHook;
     public Action<Entity>? EntityRemoveHook;
     public Action<string, NVec3>? SoundHook;
+    /// <summary>A boot of an animated player came down. Used for footprints.</summary>
+    public Action<Entity, VortexArena.Engine.Simulation.Footfall>? FootfallHook;
 
     // =================================================================================================
     //  Setup
@@ -3116,9 +3118,16 @@ public partial class ClientWorld : Node3D
             pm.RebindDirectSkinning();
             pm.Bound = entity;
             _playerModels[entity.Index] = pm;
+            pm.SteppedDown = OnFootfall;
         }
         CsqcStateFor(entity).IsPlayerModel = true;
         ModelTint.ApplyAppearance(node, ResolveForcedColormap(entity), isDead: false, deathTime: 0f, isRespawnGhost: false);
+    }
+
+    private void OnFootfall(PlayerModel model, VortexArena.Engine.Simulation.Footfall step)
+    {
+        if (model.Bound is { IsFreed: false } player)
+            FootfallHook?.Invoke(player, step);
     }
 
     private void TryAttachModel(Entity entity, EntityNode node)
@@ -3151,6 +3160,7 @@ public partial class ClientWorld : Node3D
             node.AddChild(playerModel);
             playerModel.RebindDirectSkinning();
             _playerModels[entity.Index] = playerModel;
+            playerModel.SteppedDown = OnFootfall;
             // Mark this entity for the per-frame CSQC appearance/deathglow pass (DriveCsqcModelHooks). The
             // networked colormap rides on Entity.Team (ClientEntityView); FFA/unknown stays untinted, native glow.
             CsqcStateFor(entity).IsPlayerModel = true;

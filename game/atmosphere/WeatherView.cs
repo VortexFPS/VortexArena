@@ -8,11 +8,23 @@ namespace VortexArena.Game.Atmosphere;
 
 /// <summary>One frame's weather.</summary>
 internal readonly record struct WeatherFrame(AtmoValues Values, bool On, int Quality, double Server, float Seconds, float Delta,
-    Vector3 Wind, float Level, SkyLook? Look, Lightning Strike, float Volume, float FogLow);
+    Vector3 Wind, float Level, SkyLook? Look, Lightning Strike, float Volume, float FogLow, GroundState Ground)
+{
+    /// <summary>Places each falling piece looks at on its way back to the sky.</summary>
+    public int ReachSteps => Quality switch { <= 1 => 6, 2 => 8, _ => 10 };
+}
+
+/// <summary>What the ground of the whole map has in common at a moment: the mean slant of what falls (sideways units in
+/// Quake x and y for each unit down), and how high the puddles stand.</summary>
+internal readonly record struct GroundState(System.Numerics.Vector2 Rain, PuddleTide Tide)
+{
+    public Vector3 Slant => new(Rain.X, -Rain.Y, 0f);
+    public Vector4 TideVector => new(Tide.Slow, Tide.Quick, Tide.Swell, Tide.Reach);
+}
 
 internal sealed partial class WeatherView : Node3D
 {
-    public const float UnitsPerMetre = 40f;
+    public const float UnitsPerMetre = WeatherMotion.UnitsPerMetre;
 
     /// <summary>The wind's shift restarts after this many units. Every box and picture moved by it must fit in evenly.</summary>
     public const double WindRepeat = 250000.0;
@@ -36,11 +48,24 @@ internal sealed partial class WeatherView : Node3D
     private int _ready, _readyFrames;
     private bool _wasPreparing;
     private SkyExposure? _map;
+
+    /// <summary>What lies open to the sky, or null while that is not known.</summary>
+    public SkyExposure? Exposure => _map;
+
+    /// <summary>The same on the graphics card.</summary>
+    public ShelterTextures Shelter => _shelter;
+
+    /// <summary>Daylight on the ground, as of the last frame.</summary>
+    public Vector3 Daylight { get; private set; } = Vector3.One * 0.5f;
+
     private ShelterTextures _shelter;
 
     /// <summary>True while the load-time weather shader warmup frames (or the cleanup frame that hides
     /// prepared layers when weather is off) are still pending.</summary>
     public bool Preparing => _readyFrames > 0 || _wasPreparing;
+
+    /// <summary>True when the last frame drew every part for the sake of its shader.</summary>
+    public bool Prepared => _wasPreparing;
 
     public override void _Ready()
     {
@@ -84,6 +109,7 @@ internal sealed partial class WeatherView : Node3D
         Vector3 hue = Vector3.One.Lerp(sky / bright, 0.35f * (1f - f.Values.Get(Overcast)));
         Vector3 light = hue * (0.80f * MathF.Pow(f.Level, 0.62f) * (1f - 0.45f * dim));
 
+        Daylight = light;
         _ground.Show(f, light, prepare);
         _fog.Show(f, _map?.Floor ?? 0f, prepare);
 

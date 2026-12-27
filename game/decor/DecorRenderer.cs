@@ -381,18 +381,134 @@ public sealed partial class DecorRenderer : Node3D
         foreach (var mat in _surfaceMaterials) LightSurface(mat);
         if (skins.Length > 0) BuildContactShadows();
         // Every switch of a material is set now, so it can get the shader for exactly those.
+        List<(ShaderMaterial Mat, bool IsSurface)>? newExactShaders = null;
         if (_compareState.ActiveMode == DecorCompareMode.Decorated)
             using (LoadTimeline.Phase("decor.shaders"))
                 for (int i = 0; i < _activeMaterials.Count; i++)
                 {
                     int known = EditorDecorShader.ExactCount;
-                    EditorDecorShader.ApplyDiagnosticOverlay(_activeMaterials[i], EditorDecorOverlayMode.None, Colors.White,
+                    ShaderMaterial mat = _activeMaterials[i];
+                    EditorDecorShader.ApplyDiagnosticOverlay(mat, EditorDecorOverlayMode.None, Colors.White,
                         _cutawayEnabled, _cutawayYMax);
-                    if (EditorDecorShader.ExactCount != known) yield return true;
+                    if (EditorDecorShader.ExactCount != known)
+                    {
+                        if (overFrames && DisplayServer.GetName() != "headless")
+                            (newExactShaders ??= new()).Add((mat, _surfaceMaterials.Contains(mat)));
+                        yield return true;
+                    }
                 }
         GD.Print($"[Decor] {_activeMaterials.Count} materials, {EditorDecorShader.ExactCount} shaders");
+        if (newExactShaders is { Count: > 0 } && IsInsideTree())
+        {
+            // Specialized ExactShaders were just created while _piecesRoot/_surfacesRoot are hidden, so Godot
+            // would otherwise compile all of them synchronously on the single ShowBuilt() frame (>=4 s stall).
+            // Warm them 1 per frame through an offscreen shared-World3D GpuWarmPass before unhiding the picture.
+            var warmExact = BuildExactShaderWarmupNodes(newExactShaders);
+            if (warmExact.Count > 0)
+            {
+                bool warmDone = false;
+                if (Enhanced)
+                    Client.GpuWarmPass.TagEditorPostFxWarmNodes(warmExact);
+                Client.GpuWarmPass pass = Client.GpuWarmPass.WarmNodes(
+                    this,
+                    warmExact,
+                    () =>
+                    {
+                        if (warmDone) return;
+                        warmDone = true;
+                        FreeExactWarmupNodes(warmExact);
+                    },
+                    warmEditorPostProcess: false,
+                    allowLiveSceneMutation: false,
+                    maxNodesPerFrame: 1);
+                try
+                {
+                    while (!warmDone && GodotObject.IsInstanceValid(pass))
+                        yield return false;
+                }
+                finally
+                {
+                    if (!warmDone)
+                    {
+                        warmDone = true;
+                        if (GodotObject.IsInstanceValid(pass))
+                            pass.QueueFree();
+                        FreeExactWarmupNodes(warmExact);
+                    }
+                }
+            }
+        }
         if (_compareState.UsesThemeAtmosphere) SkyOf(_lightingConfig);
         yield return true;
+    }
+
+    private static readonly StringName ParamFloorPlan = "floor_plan";
+    private static readonly StringName ParamSurfaceLevels = "surface_levels";
+    private static readonly StringName ParamSurfaceAttributes = "surface_attributes";
+
+    private static List<Node3D> BuildExactShaderWarmupNodes(List<(ShaderMaterial Mat, bool IsSurface)> entries)
+    {
+        var nodes = new List<Node3D>(entries.Count);
+        ArrayMesh? kitTri = null;
+        ArrayMesh? skinTri = null;
+        ArrayMesh? skinPlanTri = null;
+        ArrayMesh? skinAttrPlanTri = null;
+        for (int i = 0; i < entries.Count; i++)
+        {
+            var (mat, isSurface) = entries[i];
+            if (!GodotObject.IsInstanceValid(mat))
+                continue;
+            ArrayMesh mesh;
+            if (!isSurface)
+            {
+                mesh = kitTri ??= BuildWarmupTriangle(withNormal: true, withUv: true, withUv2: true, withColor: true, withPlan: false);
+            }
+            else
+            {
+                bool hasPlan = mat.GetShaderParameter(ParamFloorPlan).AsBool()
+                    || mat.GetShaderParameter(ParamSurfaceLevels).AsBool();
+                bool hasAttr = mat.GetShaderParameter(ParamSurfaceAttributes).AsBool();
+                mesh = (hasPlan, hasAttr) switch
+                {
+                    (true, true) => skinAttrPlanTri ??= BuildWarmupTriangle(withNormal: true, withUv: true, withUv2: true, withColor: true, withPlan: true),
+                    (true, false) => skinPlanTri ??= BuildWarmupTriangle(withNormal: true, withUv: true, withUv2: true, withColor: false, withPlan: true),
+                    (false, true) => kitTri ??= BuildWarmupTriangle(withNormal: true, withUv: true, withUv2: true, withColor: true, withPlan: false),
+                    _ => skinTri ??= BuildWarmupTriangle(withNormal: true, withUv: true, withUv2: true, withColor: false, withPlan: false),
+                };
+            }
+            nodes.Add(new MeshInstance3D
+            {
+                Name = $"WarmExactDecor_{i}",
+                Mesh = mesh,
+                MaterialOverride = mat,
+                CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,
+                GIMode = GeometryInstance3D.GIModeEnum.Disabled,
+                Layers = EditorLighting.WorldLayerMask,
+            });
+        }
+        return nodes;
+    }
+
+    private static void FreeExactWarmupNodes(List<Node3D> nodes)
+    {
+        var meshes = new HashSet<Mesh>();
+        for (int i = 0; i < nodes.Count; i++)
+        {
+            if (!GodotObject.IsInstanceValid(nodes[i]))
+                continue;
+            if (nodes[i].GetParent() is { } parent)
+                parent.RemoveChild(nodes[i]);
+            if (nodes[i] is MeshInstance3D mi)
+            {
+                if (mi.Mesh is { } m) meshes.Add(m);
+                mi.Mesh = null;
+                mi.MaterialOverride = null;
+            }
+            nodes[i].QueueFree();
+        }
+        foreach (Mesh m in meshes)
+            if (GodotObject.IsInstanceValid(m))
+                m.Dispose();
     }
 
     /// <summary>Whether a map with these settings mirrors its rooms in what shines. Fast does not.</summary>

@@ -219,10 +219,28 @@ internal sealed class ForgePaint(VirtualFileSystem files) : IDisposable
     {
         Interrupt();
         Release(true);
+        foreach (var coat in _coats.Values)
+        {
+            if (coat.Material is { } mat && GodotObject.IsInstanceValid(mat))
+                mat.Dispose();
+            coat.Material = null;
+            if (coat.Images is { } imgs)
+            {
+                foreach (var (_, image) in imgs)
+                    if (GodotObject.IsInstanceValid(image))
+                        image.Dispose();
+                coat.Images = null;
+            }
+        }
+        _coats.Clear();
+        _plates.Coat = _cloth.Coat = _gear.Coat = null;
+        _plates.Ground = _cloth.Ground = _gear.Ground = null;
         foreach (var material in _preview.Values)
-            material.Dispose();
+            if (GodotObject.IsInstanceValid(material))
+                material.Dispose();
         foreach (var image in Imported.Values)
-            image.Dispose();
+            if (GodotObject.IsInstanceValid(image))
+                image.Dispose();
         _preview = [];
         Imported = [];
     }

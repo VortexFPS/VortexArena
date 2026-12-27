@@ -128,7 +128,11 @@ internal sealed class LoadPrewarmer : IDisposable
         // Start with up to 4 base workers (ProcessorCount - 2 on 6-core hosts) so map/weapon/player/item
         // warm loads finish with zero main-thread wait stalls while leaving headroom for the main thread
         // and Godot's render thread; BoostForWait() scales up to ProcessorCount when main blocks on cold loads.
-        int count = workerCount ?? (_slowEncoder ? 1 : Math.Clamp(System.Environment.ProcessorCount - 2, 2, 4));
+        // Under slow BC7 encoding, keep up to 2 workers so one can run serialized BC7 player-model encodes
+        // (gated 1-wide inside AssetSystem) without stalling fast boot/map/sound prewarm jobs.
+        int count = workerCount ?? (_slowEncoder
+            ? Math.Clamp(System.Environment.ProcessorCount - 2, 1, 2)
+            : Math.Clamp(System.Environment.ProcessorCount - 2, 2, 4));
         for (int i = 0; i < count; i++)
             SpawnWorker(i);
     }
@@ -215,11 +219,12 @@ internal sealed class LoadPrewarmer : IDisposable
         }
     }
 
-    private void QueueTexture(string baseName, PhaseLatch latch, int lane, bool stashForMegaBatch = false)
+    private void QueueTexture(string baseName, PhaseLatch latch, int lane, bool stashForMegaBatch = false,
+        bool allowSlowEncoder = false)
     {
         if (string.IsNullOrEmpty(baseName) || baseName[0] == '$')
             return;
-        if (_slowEncoder)
+        if (_slowEncoder && !allowSlowEncoder)
             return; // never oversubscribe BC7/CVTT with speculative worker jobs
 
         // Dedup, while allowing a higher-priority lane (smaller int) to promote an earlier lower-priority entry.
@@ -238,8 +243,8 @@ internal sealed class LoadPrewarmer : IDisposable
             }
         }
 
-        // Fast skip if the image does not even exist in the VFS (avoids queueing ~70% absent companions).
-        if (_assets.Vfs.ResolveImage(baseName) is null)
+        // Fast skip if already GPU-cached or absent from VFS (avoids queueing ~70% absent companions).
+        if (_assets.IsTextureCached(baseName))
             return;
 
         latch.Add();
@@ -751,12 +756,22 @@ internal sealed class LoadPrewarmer : IDisposable
                     }
                     AssetLoader.SkeletalModelParse? parse = _loader.ParseSkeletalModel(modelPath, 0);
                     if (parse is null) return;
+                    bool forgePrepared = false;
                     foreach (string mat in AssetLoader.EffectiveMaterials(parse))
                     {
+                        if (!forgePrepared && ForgeSkinShader.Owns(mat))
+                        {
+                            forgePrepared = true;
+                            ForgeSkinShader.Prepare(_assets.Vfs);
+                        }
                         if (useSubLatch && _queuedModelMaterials.TryAdd(mat, 0))
                             _playerMaterials.Add(mat);
+                        // Roster player models (especially newly forged Player Forge models) are loaded
+                        // unconditionally right after sounds+models.wait — never speculative — so compress
+                        // them off the main frame thread even under gl_texturecompression 2 (BC7), serialized
+                        // 1-at-a-time by AssetSystem's BC7 gate.
                         foreach (string tex in _assets.EnumerateMaterialTextureNames(mat))
-                            QueueTexture(tex, latch, PrioPlayers);
+                            QueueTexture(tex, latch, PrioPlayers, allowSlowEncoder: true);
                         if (_assets.DarkPlacesRules && _assets.GetShader(mat)?.Dp.ReflectCube is { Length: > 0 } cube)
                             QueueReflectCube(cube, latch, PrioPlayers);
                     }

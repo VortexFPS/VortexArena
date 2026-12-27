@@ -1761,7 +1761,10 @@ public sealed class AssetSystem
             if (!mine)
                 return;                             // another worker has this file in hand
 
-            // Decode + mipmap + S3TC-compress directly on this worker without touching _predecodedImages
+            if (ForgeSkinShader.Owns(baseNameNoExt) && !VortexArena.Common.Diagnostics.Prof.IsMainThread)
+                ForgeSkinShader.Prepare(_vfs);
+
+            // Decode + mipmap + block-compress directly on this worker without touching _predecodedImages
             // (avoids back-pressure sleeps and ConcurrentDictionary churn during multi-worker load bursts).
             Image? image = _predecodedImages.TryRemove(vpath, out Parked parked) ? parked.Image : null;
             bool alreadyPrepared = image is not null && parked.Prepared;
@@ -1769,6 +1772,8 @@ public sealed class AssetSystem
                 image = LoadImageFromVpath(vpath, allowPremip: true);
             if (image is null)
                 return;
+            if (!alreadyPrepared)
+                InspectCompanionContent(vpath, image, generation);
             bool shouldSaveDds = !alreadyPrepared && PrepareDecoded(vpath, image, DdsCacheRoot, deferDdsSave: true);
 
             // Throttle concurrent GPU texture uploads to 2 during load so workers don't flood
@@ -2257,7 +2262,7 @@ public sealed class AssetSystem
             return _textureCache.ContainsKey(vpath);
     }
 
-    public void PredecodeTexture(string baseNameNoExt)
+    public void PredecodeTexture(string baseNameNoExt, bool allowSlowEncoder = false)
     {
         int generation = _assetGeneration;
         if (string.IsNullOrEmpty(baseNameNoExt) || baseNameNoExt[0] == '$')
@@ -2303,11 +2308,98 @@ public sealed class AssetSystem
         // when the image is already block-compressed or compression is disabled.
         bool prepared = img.IsCompressed() || TextureCompression <= 0 || EncodeOffThread;
         if (prepared)
+        {
+            InspectCompanionContent(vpath, img, generation);
             PrepareDecoded(vpath, img, DdsCacheRoot);  // picmip + mips + block compress, all on the WORKER
+        }
+        else if (allowSlowEncoder && CompressOffThread && !VortexArena.Common.Diagnostics.Prof.IsMainThread)
+        {
+            // Mid-match / live-streamed player models under gl_texturecompression 2 (BC7): encode with the
+            // pure-managed Bc7Mode6Encoder on this BelowNormal worker instead of deferring to the frame thread
+            // (which froze live gameplay for 8-17 s) or calling Godot's CVTT (which saturates WorkerThreadPool
+            // and stalls rendered frames by 0.6-2.1 s each).
+            InspectCompanionContent(vpath, img, generation);
+            MaybePicmip(vpath, img);
+            EnsureMipmaps(vpath, img);
+            if (TryCompressManagedBc7(vpath, img, DdsCacheRoot) is { } compressed)
+            {
+                img.Dispose();
+                img = compressed;
+                prepared = true;
+            }
+            else if (img.IsCompressed() || img.IsEmpty() || !img.HasMipmaps()
+                || !TextureCategories.Enabled(TextureCompressionCategories, TextureCategories.Classify(vpath)))
+            {
+                prepared = true;
+            }
+        }
         else
+        {
             EnsureMipmaps(vpath, img);   // on the WORKER — the main-thread upload then includes mips for free
+        }
+        bool added;
         lock (_textureCacheGate)
-            if (generation == _assetGeneration) _predecodedImages.TryAdd(vpath, new Parked(img, prepared));
+            added = generation == _assetGeneration && _predecodedImages.TryAdd(vpath, new Parked(img, prepared));
+        if (!added)
+            img.Dispose();
+    }
+
+    /// <summary>
+    /// Block-compress an already-picmipped, mipmapped image to BC7 on the calling worker thread using
+    /// <see cref="Bc7Mode6Encoder"/> (no Godot <c>WorkerThreadPool</c> contention), bank it in the DDS cache,
+    /// and record the timing in the session compression counters. Returns null when the image is ineligible.
+    /// </summary>
+    private Image? TryCompressManagedBc7(string vpath, Image source, string? cacheRoot)
+    {
+        if (TextureCompression <= 0 || source.IsCompressed() || source.IsEmpty() || !source.HasMipmaps())
+            return null;
+        if (!TextureCategories.Enabled(TextureCompressionCategories, TextureCategories.Classify(vpath)))
+            return null;
+        if (VortexArena.Game.Client.BackgroundAssetStreamer.IsShuttingDown)
+            return null;
+
+        long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+        try
+        {
+            using var _ = VortexArena.Common.Diagnostics.Prof.Sample("tex.compress");
+            if (source.GetFormat() != Image.Format.Rgba8)
+                source.Convert(Image.Format.Rgba8);
+            int width = source.GetWidth();
+            int height = source.GetHeight();
+            int levels = source.GetMipmapCount() + 1;
+            byte[] rgba = source.GetData();
+            if (rgba.Length < Bc7Mode6Encoder.ChainRgbaBytes(width, height, levels))
+                return null;
+            byte[]? blocks = Bc7Mode6Encoder.EncodeChain(rgba, width, height, levels,
+                () => VortexArena.Game.Client.BackgroundAssetStreamer.IsShuttingDown);
+            if (blocks is null)
+                return null;
+            Image compressed = Image.CreateFromData(width, height, true, Image.Format.BptcRgba, blocks);
+            if (compressed.IsEmpty())
+            {
+                compressed.Dispose();
+                return null;
+            }
+            System.Threading.Interlocked.Increment(ref _compressOk);
+            long t1 = System.Diagnostics.Stopwatch.GetTimestamp();
+            long micros = (t1 - t0) * 1_000_000L / System.Diagnostics.Stopwatch.Frequency;
+            System.Threading.Interlocked.Add(ref _compressMicros, micros);
+            if (VortexArena.Common.Diagnostics.Prof.IsMainThread)
+                System.Threading.Interlocked.Add(ref _compressMicrosMain, micros);
+            lock (_compressWallGate)
+            {
+                if (_compressWallFirst == 0 || t0 < _compressWallFirst) _compressWallFirst = t0;
+                if (t1 > _compressWallLast) _compressWallLast = t1;
+            }
+            if (DdsSave)
+                SaveDdsCache(vpath, compressed, cacheRoot);
+            return compressed;
+        }
+        catch (Exception ex)
+        {
+            GD.Print($"[AssetSystem] managed BC7 compression skipped for '{vpath}': {ex.Message}");
+            return null;
+        }
     }
 
     /// <summary>
@@ -2538,6 +2630,9 @@ public sealed class AssetSystem
     /// the thread that is holding the decoded image.
     /// </summary>
     private static System.Threading.SemaphoreSlim? _compressGate;
+    // BC7/CVTT internally fans out across Godot's WorkerThreadPool (~13 cores); admitting >1 concurrent
+    // CVTT call oversubscribes the machine and slows wall-clock encodes down. Serialize BC7 encodes strictly.
+    private static readonly System.Threading.SemaphoreSlim _bptcCompressGate = new(1, 1);
 
     /// <summary>
     /// True when this texture will be encoded as <b>BPTC/BC7</b> rather than S3TC: either BC7 was asked for, or
@@ -2632,13 +2727,19 @@ public sealed class AssetSystem
         // All S3TC formats (DXT1, DXT5, and BC5 normals) encode via CPU etcpak (_compress_bc). Cap concurrent
         // AVX2 etcpak encodes to physical core count (~half logical CPUs on SMT, 3 on 6 vCPUs) so two AVX2
         // encodes never contend on a shared FPU while remaining workers decode PNGs/mipmaps/DDS concurrently.
+        // BC7/CVTT already saturates Godot's WorkerThreadPool internally, so admit strictly one encode at a time.
         System.Threading.SemaphoreSlim gate;
-        if (System.Threading.Volatile.Read(ref _loadFullBurstDepth) > 0 && !UsesBptcEncoder())
+        bool bptc = UsesBptcEncoder();
+        if (bptc)
+        {
+            gate = _bptcCompressGate;
+        }
+        else if (System.Threading.Volatile.Read(ref _loadFullBurstDepth) > 0)
         {
             int burstWidth = Math.Clamp((System.Environment.ProcessorCount + 1) / 2, 2, 4);
             gate = _loadCompressFullGate ??= new System.Threading.SemaphoreSlim(burstWidth, burstWidth);
         }
-        else if (System.Threading.Volatile.Read(ref _loadBurstDepth) > 0 && !UsesBptcEncoder())
+        else if (System.Threading.Volatile.Read(ref _loadBurstDepth) > 0)
         {
             int setupWidth = Math.Clamp(System.Environment.ProcessorCount / 2, 2, 3);
             gate = _loadCompressGate ??= new System.Threading.SemaphoreSlim(setupWidth, setupWidth);

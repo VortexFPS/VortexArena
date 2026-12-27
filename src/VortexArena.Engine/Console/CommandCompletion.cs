@@ -47,7 +47,7 @@ public readonly record struct CompletionOutcome(string Line, int Caret, IReadOnl
 /// <para>Godot-free: the filesystem and map catalog arrive as delegates, so this is unit-testable headlessly and
 /// the overlay only has to render <see cref="CompletionOutcome.Output"/>.</para>
 /// </summary>
-public sealed class CommandCompletion
+public sealed partial class CommandCompletion
 {
     /// <summary>Above this many matches in one group, print packed name-only columns instead of described lines.</summary>
     public const int CompactThreshold = 12;
@@ -89,6 +89,10 @@ public sealed class CommandCompletion
     /// <summary>Host hook: gametype short names, for <c>gametype</c>/<c>lsmaps</c>. Null → those fall back to
     /// generic name completion.</summary>
     public Func<IReadOnlyList<string>>? GametypeNames { get; set; }
+
+    /// <summary>The names the first argument of a command takes, for commands with a list of their own
+    /// (<c>unpin</c>: what is pinned).</summary>
+    public Dictionary<string, Func<IReadOnlyList<string>>> ArgumentNames { get; } = new(StringComparer.OrdinalIgnoreCase);
 
     /// <param name="interp">The command buffer whose commands + aliases are completed.</param>
     /// <param name="cvars">The cvar store whose names are completed (and whose values/help are printed).</param>
@@ -389,124 +393,116 @@ public sealed class CommandCompletion
     /// <summary>The prefixes that carry another command as their first argument (<c>vcall gotomap …</c>).</summary>
     private static readonly string[] VoteCommands = { "vcall", "vdo", "rcon" };
 
-    private bool TryCompleteArgument(string command, string token, string head, string tail,
-        out CompletionOutcome result)
-    {
-        result = default;
+    /// <summary>
+    /// What one argument position takes: the names to choose from and how to list them. The one description of a
+    /// command's arguments that both Tab (<see cref="Complete"/>) and the drawer (<see cref="Suggest"/>) read.
+    /// </summary>
+    /// <param name="Patterns">File patterns to search for instead of <paramref name="Names"/>.</param>
+    /// <param name="Describe">The listing line of one name, null for names alone.</param>
+    /// <param name="Meaning">What one name means, for the drawer; null when it has nothing to add.</param>
+    private sealed record ArgumentRule(CompletionKind Kind, IEnumerable<string> Names, string Noun, string? Plural = null,
+        Func<string, string>? Describe = null, bool Sort = true, string? Patterns = null, Func<string, string>? Meaning = null);
 
-        if (command.Equals("maplist", StringComparison.OrdinalIgnoreCase))
+    private static ArgumentRule Maps(IEnumerable<string> names) => new(CompletionKind.Map, names, "map");
+
+    private static ArgumentRule Modes(IEnumerable<string> names) => new(CompletionKind.Mode, names, "gametype");
+
+    private bool TryCompleteArgument(string command, string token, string head, string tail, out CompletionOutcome result)
+        => Apply(FirstArgument(command, head), token, head, tail, out result);
+
+    private bool TryCompleteSecondArgument(string command, string firstArg, string token, string head, string tail,
+        out CompletionOutcome result)
+        => Apply(SecondArgument(command, firstArg, head), token, head, tail, out result);
+
+    private bool Apply(ArgumentRule? rule, string token, string head, string tail, out CompletionOutcome result)
+    {
+        result = rule switch
         {
-            result = CompleteFromList(MaplistSubcommands, token, head, tail, "subcommand");
-            return true;
-        }
+            null => default,
+            { Patterns: { } patterns } => CompleteFiles(patterns, token, head, tail),
+            _ => CompleteFromList(rule.Names, token, head, tail, rule.Noun, rule.Plural, rule.Describe, rule.Sort),
+        };
+        return rule is not null;
+    }
+
+    /// <summary>What the first argument of <paramref name="command"/> takes, null when nothing is known about it.</summary>
+    private ArgumentRule? FirstArgument(string command, string head)
+    {
+        if (command.Equals("maplist", StringComparison.OrdinalIgnoreCase))
+            return new ArgumentRule(CompletionKind.Value, MaplistSubcommands, "subcommand");
 
         if (command.Equals("team", StringComparison.OrdinalIgnoreCase)
             || command.Equals("selectteam", StringComparison.OrdinalIgnoreCase))
-        {
-            result = CompleteFromList(TeamTargets, token, head, tail, "team");
-            return true;
-        }
+            return new ArgumentRule(CompletionKind.Value, TeamTargets, "team");
+
+        if (ArgumentNames.TryGetValue(command, out Func<IReadOnlyList<string>>? named))
+            return new ArgumentRule(CompletionKind.Value, named(), "name");
 
         // DP: `set con_completion_<command> "<patterns>"`; the literal "map" means map names.
         string patterns = _cvars.GetString("con_completion_" + command);
 
         if (AlwaysMapCommands.Contains(command, StringComparer.OrdinalIgnoreCase) || patterns == "map")
-        {
-            if (MapNames is null)
-                return false;
-            result = CompleteFromList(MapNames(), token, head, tail, "map");
-            return true;
-        }
+            return MapNames is null ? null : Maps(MapNames());
 
         if (KeyCommands.Contains(command, StringComparer.OrdinalIgnoreCase) && KeyNames is not null)
-        {
-            result = CompleteFromList(KeyNames(), token, head, tail, "key");
-            return true;
-        }
+            return new ArgumentRule(CompletionKind.Key, KeyNames(), "key");
 
         if (patterns.Length > 0 && FileSearch is not null)
-        {
-            result = CompleteFiles(patterns, token, head, tail);
-            return true;
-        }
+            return new ArgumentRule(CompletionKind.File, Array.Empty<string>(), "filename", Patterns: patterns);
 
         if (GametypeCommands.Contains(command, StringComparer.OrdinalIgnoreCase) && GametypeNames is not null)
-        {
-            result = CompleteFromList(GametypeNames(), token, head, tail, "gametype");
-            return true;
-        }
+            return Modes(GametypeNames());
 
         if (command.Equals("unalias", StringComparison.OrdinalIgnoreCase)
             || command.Equals("aliaslist", StringComparison.OrdinalIgnoreCase))
-        {
-            result = CompleteFromList(_interp.Aliases.Keys.ToList(), token, head, tail, "alias", "aliases");
-            return true;
-        }
+            return new ArgumentRule(CompletionKind.Alias, _interp.Aliases.Keys.ToList(), "alias", "aliases");
 
         if (CvarCommands.Contains(command, StringComparer.OrdinalIgnoreCase))
-        {
-            result = CompleteFromList(_cvars.Names, token, head, tail, "variable",
-                describe: n => "  " + CvarFormatter.Format(_cvars, n));
-            return true;
-        }
+            return new ArgumentRule(CompletionKind.Cvar, _cvars.Names, "variable",
+                Describe: n => "  " + CvarFormatter.Format(_cvars, n));
 
-        return TryCompleteCvarValue(command, token, head, tail, out result);   // no argument rule — fall through to generic name completion
+        return CvarValue(command, head);   // no argument rule — fall through to generic name completion
     }
 
-    private bool TryCompleteSecondArgument(string command, string firstArg, string token, string head, string tail,
-        out CompletionOutcome result)
+    private ArgumentRule? SecondArgument(string command, string firstArg, string head)
     {
-        result = default;
         if (command.Equals("maplist", StringComparison.OrdinalIgnoreCase)
             && (firstArg.Equals("add", StringComparison.OrdinalIgnoreCase)
                 || firstArg.Equals("remove", StringComparison.OrdinalIgnoreCase))
             && MapNames is not null)
-        {
-            result = CompleteFromList(MapNames(), token, head, tail, "map");
-            return true;
-        }
+            return Maps(MapNames());
+
         if (VoteCommands.Contains(command, StringComparer.OrdinalIgnoreCase) && !firstArg.Contains(' '))
         {
             if (MapNames is not null
                 && (firstArg.Equals("gotomap", StringComparison.OrdinalIgnoreCase)
                     || firstArg.Equals("nextmap", StringComparison.OrdinalIgnoreCase)
                     || AlwaysMapCommands.Contains(firstArg, StringComparer.OrdinalIgnoreCase)))
-            {
-                result = CompleteFromList(MapNames(), token, head, tail, "map");
-                return true;
-            }
+                return Maps(MapNames());
             if (GametypeNames is not null && firstArg.Equals("gametype", StringComparison.OrdinalIgnoreCase))
-            {
-                result = CompleteFromList(GametypeNames(), token, head, tail, "gametype");
-                return true;
-            }
+                return Modes(GametypeNames());
         }
         return CvarCommands.Contains(command, StringComparer.OrdinalIgnoreCase)
                && !CvarNameOnlyCommands.Contains(command, StringComparer.OrdinalIgnoreCase)
-               && TryCompleteCvarValue(firstArg, token, head, tail, out result);
+            ? CvarValue(firstArg, head)
+            : null;
     }
 
     /// <summary>
-    /// Complete the value after a cvar's name to the values it takes, each listed with its meaning when the help
-    /// string gives one. A private cvar offers nothing: its value must not be put on screen.
+    /// The values a cvar takes, each listed with its meaning when the help string gives one. A private cvar offers
+    /// nothing: its value must not be put on screen.
     /// </summary>
-    private bool TryCompleteCvarValue(string cvar, string token, string head, string tail, out CompletionOutcome result)
+    private ArgumentRule? CvarValue(string cvar, string head)
     {
-        result = default;
         if (!_cvars.Has(cvar) || head.EndsWith('"') || head.EndsWith('\''))
-            return false;
+            return null;
         if (_cvars.IsPrivate(cvar))
-        {
-            result = new CompletionOutcome(head + token + tail, head.Length + token.Length, Array.Empty<string>());
-            return true;
-        }
+            return new ArgumentRule(CompletionKind.Value, Array.Empty<string>(), "value");
         if (GametypeCommands.Contains(cvar, StringComparer.OrdinalIgnoreCase) && GametypeNames is not null)
-        {
-            result = CompleteFromList(GametypeNames(), token, head, tail, "gametype");
-            return true;
-        }
+            return Modes(GametypeNames());
 
         string current = _cvars.GetString(cvar), initial = _cvars.GetDefault(cvar);
+        var listed = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         var meanings = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         var values = new List<string>();
         foreach (CvarValueHint hint in CvarValueHints.For(current, initial, _cvars.GetDescription(cvar)))
@@ -520,10 +516,11 @@ public sealed class CommandCompletion
                 notes.Add("^8default^7");
             string typed = hint.Value.IndexOfAny(new[] { ' ', ';' }) >= 0 ? $"\"{hint.Value}\"" : hint.Value;
             values.Add(typed);
-            meanings[typed] = $"  ^3{typed}^7  {string.Join(", ", notes)}";
+            meanings[typed] = StripColors(string.Join(", ", notes));
+            listed[typed] = $"  ^3{typed}^7  {string.Join(", ", notes)}";
         }
-        result = CompleteFromList(values, token, head, tail, "value", describe: v => meanings[v], sort: false);
-        return true;
+        return new ArgumentRule(CompletionKind.Value, values, "value", Describe: v => listed[v], Sort: false,
+            Meaning: v => meanings.GetValueOrDefault(v, ""));
     }
 
     /// <summary>Complete a token against a flat candidate list (map names, key names): the same

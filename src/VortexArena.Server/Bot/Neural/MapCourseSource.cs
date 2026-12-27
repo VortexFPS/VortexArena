@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 using System.Numerics;
+using System.Security.Cryptography;
+using System.Text;
 using VortexArena.Common.Config;
 using VortexArena.Common.Gameplay;
 using VortexArena.Engine.Collision;
@@ -38,6 +40,7 @@ public sealed class MapCourseSource
     public sealed class PreparedMap
     {
         public string Name = "";
+        public string BspSha256 = "";
         public BspData Bsp = null!;
         public CollisionWorld World = null!;
         public IReadOnlyList<BspCollisionBuilder.Submodel> Submodels = Array.Empty<BspCollisionBuilder.Submodel>();
@@ -146,6 +149,82 @@ public sealed class MapCourseSource
     private readonly string _dataRoot;
     private string[]? _ctfMapsCache;
     private readonly HashSet<string> _quarantinedCtfMaps = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _heldOutBspDigests = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, string> _mapBspDigests = new(StringComparer.OrdinalIgnoreCase);
+    private string? _poolManifestSha256;
+
+    /// <summary>SHA-256 digests (64 lowercase hex) of any held-out map BSPs mounted in the VFS (renamed-alias guard).</summary>
+    public IReadOnlySet<string> HeldOutBspDigests => _heldOutBspDigests;
+
+    /// <summary>True when <paramref name="bspSha256"/> matches a held-out map's BSP digest (catches renamed aliases).</summary>
+    public bool IsHeldOutBspDigest(string? bspSha256)
+        => !string.IsNullOrEmpty(bspSha256) && _heldOutBspDigests.Contains(bspSha256);
+
+    /// <summary>Compute or return the cached lowercase 64-char SHA-256 of <c>maps/&lt;name&gt;.bsp</c>, or null if absent.</summary>
+    public string? GetBspSha256(string mapName)
+    {
+        if (!IsValidMapBasename(mapName)) return null;
+        if (_mapBspDigests.TryGetValue(mapName, out string? cached))
+            return cached;
+        string bspPath = $"maps/{mapName}.bsp";
+        if (!_vfs.Exists(bspPath)) return null;
+        byte[] bytes = _vfs.ReadBytes(bspPath);
+        string hex = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
+        _mapBspDigests[mapName] = hex;
+        return hex;
+    }
+
+    /// <summary>Deterministic SHA-256 manifest digest of all maps in <see cref="Pool"/> and their BSP digests.</summary>
+    public string ComputePoolManifestSha256()
+    {
+        if (_poolManifestSha256 is not null)
+            return _poolManifestSha256;
+        var sorted = new List<string>(_pool);
+        sorted.Sort(StringComparer.OrdinalIgnoreCase);
+        var sb = new StringBuilder(sorted.Count * 80);
+        for (int i = 0; i < sorted.Count; i++)
+        {
+            string name = sorted[i];
+            string sha = GetBspSha256(name) ?? "";
+            sb.Append(name.ToLowerInvariant()).Append(':').Append(sha).Append('\n');
+        }
+        _poolManifestSha256 = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(sb.ToString()))).ToLowerInvariant();
+        return _poolManifestSha256;
+    }
+
+    /// <summary>Validate an entity ordinal against <see cref="PreparedMap.Entities"/> (class and origin tolerance).</summary>
+    public static bool ValidateMapEntityOrdinal(PreparedMap map, int ordinal, string? expectedClass,
+        Vector3 expectedOrigin, float tolerance = 32f)
+    {
+        if ((uint)ordinal >= (uint)map.Entities.Count)
+            return false;
+        EntityDict ent = map.Entities[ordinal];
+        if (!string.IsNullOrEmpty(expectedClass)
+            && !ent.ClassName.Equals(expectedClass, StringComparison.OrdinalIgnoreCase))
+            return false;
+        return (ent.Origin - expectedOrigin).LengthSquared() <= tolerance * tolerance;
+    }
+
+    /// <summary>Find the stable entity ordinal in <see cref="PreparedMap.Entities"/> nearest <paramref name="origin"/>.</summary>
+    public static int FindMapEntityOrdinal(PreparedMap map, string? className, Vector3 origin, float tolerance = 32f)
+    {
+        float bestSq = tolerance * tolerance;
+        int best = -1;
+        for (int i = 0; i < map.Entities.Count; i++)
+        {
+            EntityDict ent = map.Entities[i];
+            if (!string.IsNullOrEmpty(className)
+                && !ent.ClassName.Equals(className, StringComparison.OrdinalIgnoreCase))
+                continue;
+            float dSq = (ent.Origin - origin).LengthSquared();
+            if (dSq <= bestSq)
+            {
+                bestSq = dSq;
+                best = i;
+            }
+        }
+        return best;
+    }
 
     /// <summary>CTF maps quarantined from automatic Stage 10 rotation after failing 3D reachability preflight.</summary>
     public IReadOnlyCollection<string> QuarantinedCtfMaps => _quarantinedCtfMaps;
@@ -295,6 +374,8 @@ public sealed class MapCourseSource
     /// <see cref="HeldOut"/> unseen maps while keeping all training runs strictly barred from them.
     /// </param>
     /// <summary>True when <paramref name="name"/> is a plain single-segment map stem (no path separators or traversal).</summary>
+    public static bool IsValidMapName(string name) => IsValidMapBasename(name);
+
     private static bool IsValidMapBasename(string name)
     {
         if (string.IsNullOrWhiteSpace(name)) return false;
@@ -316,6 +397,28 @@ public sealed class MapCourseSource
             _maxResidentMaps = Math.Max(1, maxResidentMaps.Value);
         if (!_vfs.MountContentRoot(dataRoot))
             throw new InvalidOperationException($"no content at {dataRoot}");
+
+        // Wave 15 R4.2: index SHA-256 digests of every mounted held-out IBSP so renamed aliases
+        // (e.g. a copy of catharsis.bsp under a different name) are rejected in training mode.
+        // Require the 4-byte IBSP magic so synthetic discovery tests that write identical 1-byte
+        // dummy stubs for every pack are not falsely treated as renamed copies of a real BSP
+        // (non-IBSP files cannot be parsed by BspReader anyway).
+        if (!allowHeldOutForEvalOnly)
+        {
+            foreach (string held in HeldOut)
+            {
+                string heldBspPath = $"maps/{held}.bsp";
+                if (!_vfs.Exists(heldBspPath)) continue;
+                byte[] heldBytes = _vfs.ReadBytes(heldBspPath);
+                if (heldBytes.Length < 4
+                    || heldBytes[0] != (byte)'I' || heldBytes[1] != (byte)'B'
+                    || heldBytes[2] != (byte)'S' || heldBytes[3] != (byte)'P')
+                    continue;
+                string sha = Convert.ToHexString(SHA256.HashData(heldBytes)).ToLowerInvariant();
+                _mapBspDigests[held] = sha;
+                _heldOutBspDigests.Add(sha);
+            }
+        }
 
         bool explicitMapList = !string.IsNullOrWhiteSpace(mapList);
         IEnumerable<string> candidates = explicitMapList
@@ -358,6 +461,15 @@ public sealed class MapCourseSource
             {
                 Log?.Invoke($"[maps] {m} is not installed — skipping");
                 continue;
+            }
+            if (!allowHeldOutForEvalOnly && _heldOutBspDigests.Count > 0)
+            {
+                string? bspSha = GetBspSha256(m);
+                if (!string.IsNullOrEmpty(bspSha) && _heldOutBspDigests.Contains(bspSha))
+                {
+                    Log?.Invoke($"[maps] rejecting '{m}': BSP SHA-256 {bspSha[..12]} matches a held-out eval map (renamed alias)");
+                    continue;
+                }
             }
             _pool.Add(m);
         }
@@ -450,7 +562,13 @@ public sealed class MapCourseSource
         // prepare" and knowing which map.
         Log?.Invoke($"[maps] preparing {name}...");
         var sw = System.Diagnostics.Stopwatch.StartNew();
-        BspData bsp = BspReader.Read(_vfs.ReadBytes(bspPath));
+        byte[] bspBytes = _vfs.ReadBytes(bspPath);
+        string bspSha256 = Convert.ToHexString(SHA256.HashData(bspBytes)).ToLowerInvariant();
+        _mapBspDigests[name] = bspSha256;
+        if (!IncludesHeldOutForEval && _heldOutBspDigests.Contains(bspSha256))
+            throw new InvalidOperationException(
+                $"map '{name}' matches held-out BSP digest {bspSha256} and cannot be prepared in training mode");
+        BspData bsp = BspReader.Read(bspBytes);
         BspCollisionBuilder.Result built = BspCollisionBuilder.Build(bsp);
 
         // Anchors come from the waypoint graph. It is training SCAFFOLDING and never a policy input: it
@@ -526,6 +644,7 @@ public sealed class MapCourseSource
         var prepared = new PreparedMap
         {
             Name = name,
+            BspSha256 = bspSha256,
             Bsp = bsp,
             World = built.World,
             Submodels = built.Submodels,

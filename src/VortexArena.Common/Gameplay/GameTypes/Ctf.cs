@@ -491,6 +491,12 @@ public sealed class Ctf : GameType
             WarpzoneManager.OnPortalTeleport -= _portalTeleportHandler;
             _portalTeleportHandler = null;
         }
+        // The gametype registry reuses this singleton Ctf instance across maps/worlds: clear all
+        // world-scoped delegates, roster snapshots, and flag entity references so retired worlds can be collected.
+        ChoiceStateProvider = null;
+        UidConsentProvider = null;
+        _lastRoster = null;
+        ClearMapFlags();
     }
 
     public int AssignTeam(Player joiner, IReadOnlyList<Player> roster)

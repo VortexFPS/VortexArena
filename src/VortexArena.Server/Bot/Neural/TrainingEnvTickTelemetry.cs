@@ -4,13 +4,14 @@ using System.Numerics;
 using VortexArena.Common.Framework;
 using VortexArena.Common.Gameplay;
 using VortexArena.Common.Math;
+using VortexArena.Common.Physics;
 
 namespace VortexArena.Server.Bot.Neural;
 
 public sealed partial class TrainingEnv
 {
     /// <summary>
-    /// Exclusive camera-ownership class recorded passively on every physics tick (Wave 11 F1).
+    /// Exclusive camera-ownership class recorded passively on every physics tick (Wave 11 F1 + Wave 15 F5).
     /// Strictly observational — never alters camera behavior, observations, actions, or rewards.
     /// </summary>
     public enum CameraOwnership : byte
@@ -20,14 +21,15 @@ public sealed partial class TrainingEnv
         MovementWeapon = 2,
         Braking = 3,
         SettledHold = 4,
+        HandoffRecovery = 5,
     }
 
-    public const int CameraOwnershipCount = 5;
+    public const int CameraOwnershipCount = 6;
 
     /// <summary>Maximum intervening grounded movement ticks allowed between chained ordinary jumps (Wave 11 F1).</summary>
     public const int HopChainMaxGroundedTicks = 8;
 
-    /// <summary>Per-ownership tick-level camera telemetry summary (Wave 11 F1).</summary>
+    /// <summary>Per-ownership tick-level camera telemetry summary (Wave 11 F1 + Wave 15 F5).</summary>
     public readonly record struct CameraOwnershipMetrics(
         CameraOwnership Owner,
         long Ticks,
@@ -39,9 +41,62 @@ public sealed partial class TrainingEnv
         double GazeSlipP50,
         double GazeSlipP90,
         double Spin360PerMin,
-        double YawRateP95);
+        double YawRateP95,
+        double PctPitchExtreme = double.NaN,
+        double YawJerkDegS2 = double.NaN,
+        double YawJerkDegS3 = double.NaN,
+        double YawAccelP99 = double.NaN);
 
-    /// <summary>Structured per-episode diagnostic record written by <c>--episode-json</c> (Wave 11 F1).</summary>
+    /// <summary>
+    /// Raw integer counts, sums, and histogram bins exported for exact cross-shard pooling in Python (Wave 15 F5).
+    /// Allocated ONLY on cold-path export (<c>--episode-json</c>), never on the tick path.
+    /// </summary>
+    public sealed record RawCameraHistogram(
+        string Owner,
+        long Ticks,
+        long PitchUp60Ticks,
+        long PitchDown60Ticks,
+        long GazeTicks,
+        long YawRateTicks,
+        long YawAccelTicks,
+        double YawAccelSqSum,
+        long YawJerkTicks,
+        double YawJerkSqSum,
+        long Spin360Count,
+        double EligibleSeconds,
+        long[] GazeBins,
+        long[] YawRateBins,
+        long[] YawAccelBins);
+
+    public sealed record RawTelemetryExport(
+        RawCameraHistogram CameraAll,
+        RawCameraHistogram[] CameraByOwner,
+        long XySpeedTicks,
+        double XySpeedSum,
+        long[] XySpeedBins,
+        long OrdSpeedTicks,
+        double OrdSpeedSum,
+        long[] OrdSpeedBins,
+        long HopCount,
+        long HopFrictionTicksSum,
+        long ZeroLossHops,
+        long StrafeEffTicks,
+        double StrafeGainSum,
+        double StrafeRefGainSum,
+        long RecoveryEvents,
+        double RecoveryDurationSum,
+        double RecoveryMaxDuration,
+        long RecoveryExceeded075,
+        long DrillLaunchCount,
+        double DrillLaunchSum,
+        long DrillFirstLandCount,
+        double DrillFirstLandSum,
+        long Drill3sCount,
+        double Drill3sSum,
+        long Drill5sCount,
+        double Drill5sSum);
+
+    /// <summary>Structured per-episode diagnostic record written by <c>--episode-json</c> (Wave 11 F1 + Wave 15 D1/F5).</summary>
     public readonly record struct EpisodeTelemetryRecord(
         int EpisodeId,
         int AgentId,
@@ -73,7 +128,9 @@ public sealed partial class TrainingEnv
         int DwellTakeoffs,
         int DwellCommandedJumps,
         int DwellContactLosses,
-        int EarlyBrakes);
+        int EarlyBrakes,
+        string ScenarioId = "",
+        string OpeningObsSha256 = "");
 
     // Preallocated O(1)-amortized 2.0-second sliding-window unwrapped-yaw min/max tracker for spin360_per_min.
     // Zero per-tick heap allocations after Agent construction.
@@ -182,17 +239,26 @@ public sealed partial class TrainingEnv
         private const int YawRateFineBins = 1000;
         private const int YawRateCoarseBins = 200;
         private const int YawRateTotalBins = YawRateFineBins + YawRateCoarseBins + 1;
+        // Yaw accel: [0, 6000) deg/s^2 in 300 bins (20 deg/s^2) + [6000, 30000) in 240 bins (100 deg/s^2) + 1 overflow bin.
+        private const int YawAccelFineBins = 300;
+        private const int YawAccelCoarseBins = 240;
+        private const int YawAccelTotalBins = YawAccelFineBins + YawAccelCoarseBins + 1;
 
         public long Ticks;
         public long PitchUp60Ticks;
         public long PitchDown60Ticks;
         public long GazeTicks;
         public long YawRateTicks;
+        public long YawAccelTicks;
+        public double YawAccelSqSum;
+        public long YawJerkTicks;
+        public double YawJerkSqSum;
         public long Spin360Count;
         public double EligibleSeconds;
 
         private readonly long[] _gazeHist = new long[GazeBins];
         private readonly long[] _yawRateHist = new long[YawRateTotalBins];
+        private readonly long[] _yawAccelHist = new long[YawAccelTotalBins];
 
         public void Clear()
         {
@@ -201,10 +267,15 @@ public sealed partial class TrainingEnv
             PitchDown60Ticks = 0;
             GazeTicks = 0;
             YawRateTicks = 0;
+            YawAccelTicks = 0;
+            YawAccelSqSum = 0.0;
+            YawJerkTicks = 0;
+            YawJerkSqSum = 0.0;
             Spin360Count = 0;
             EligibleSeconds = 0.0;
             Array.Clear(_gazeHist);
             Array.Clear(_yawRateHist);
+            Array.Clear(_yawAccelHist);
         }
 
         public void RecordGazeSlip(float slipDeg)
@@ -227,9 +298,32 @@ public sealed partial class TrainingEnv
             YawRateTicks++;
         }
 
+        public void RecordYawAccel(float absDegPerSec2)
+        {
+            int bin;
+            if (absDegPerSec2 < 6000f)
+                bin = Math.Clamp((int)(absDegPerSec2 * 0.05f), 0, YawAccelFineBins - 1);
+            else if (absDegPerSec2 < 30000f)
+                bin = YawAccelFineBins + Math.Clamp((int)((absDegPerSec2 - 6000f) * 0.01f), 0, YawAccelCoarseBins - 1);
+            else
+                bin = YawAccelTotalBins - 1;
+            _yawAccelHist[bin]++;
+            YawAccelTicks++;
+            YawAccelSqSum += (double)absDegPerSec2 * absDegPerSec2;
+        }
+
+        public void RecordYawJerk(float absDegPerSec3)
+        {
+            YawJerkTicks++;
+            YawJerkSqSum += (double)absDegPerSec3 * absDegPerSec3;
+        }
+
         public double PitchUp60Pct => Ticks > 0 ? 100.0 * PitchUp60Ticks / Ticks : double.NaN;
         public double PitchDown60Pct => Ticks > 0 ? 100.0 * PitchDown60Ticks / Ticks : double.NaN;
+        public double PctPitchExtreme => Ticks > 0 ? 100.0 * (PitchUp60Ticks + PitchDown60Ticks) / Ticks : double.NaN;
         public double Spin360PerMin => EligibleSeconds > 1e-6 ? Spin360Count / (EligibleSeconds / 60.0) : double.NaN;
+        public double YawJerkDegS2 => YawAccelTicks > 0 ? Math.Sqrt(YawAccelSqSum / YawAccelTicks) : double.NaN;
+        public double YawJerkDegS3 => YawJerkTicks > 0 ? Math.Sqrt(YawJerkSqSum / YawJerkTicks) : double.NaN;
 
         public double GazeSlipPercentile(double p)
         {
@@ -271,6 +365,28 @@ public sealed partial class TrainingEnv
             return 12000.0;
         }
 
+        public double YawAccelPercentile(double p)
+        {
+            if (YawAccelTicks == 0) return double.NaN;
+            double target = p * YawAccelTicks;
+            long cum = 0;
+            for (int b = 0; b < YawAccelTotalBins; b++)
+            {
+                long cnt = _yawAccelHist[b];
+                if (cum + cnt >= target)
+                {
+                    double frac = cnt > 0 ? Math.Clamp((target - cum) / cnt, 0.0, 1.0) : 0.5;
+                    if (b < YawAccelFineBins)
+                        return (b + frac) * 20.0;
+                    if (b < YawAccelFineBins + YawAccelCoarseBins)
+                        return 6000.0 + ((b - YawAccelFineBins) + frac) * 100.0;
+                    return 30000.0;
+                }
+                cum += cnt;
+            }
+            return 30000.0;
+        }
+
         public CameraOwnershipMetrics Snapshot(CameraOwnership owner) => new(
             Owner: owner,
             Ticks: Ticks,
@@ -282,10 +398,31 @@ public sealed partial class TrainingEnv
             GazeSlipP50: GazeSlipPercentile(0.50),
             GazeSlipP90: GazeSlipPercentile(0.90),
             Spin360PerMin: Spin360PerMin,
-            YawRateP95: YawRatePercentile(0.95));
+            YawRateP95: YawRatePercentile(0.95),
+            PctPitchExtreme: PctPitchExtreme,
+            YawJerkDegS2: YawJerkDegS2,
+            YawJerkDegS3: YawJerkDegS3,
+            YawAccelP99: YawAccelPercentile(0.99));
+
+        public RawCameraHistogram ExportRaw(string ownerName) => new(
+            Owner: ownerName,
+            Ticks: Ticks,
+            PitchUp60Ticks: PitchUp60Ticks,
+            PitchDown60Ticks: PitchDown60Ticks,
+            GazeTicks: GazeTicks,
+            YawRateTicks: YawRateTicks,
+            YawAccelTicks: YawAccelTicks,
+            YawAccelSqSum: YawAccelSqSum,
+            YawJerkTicks: YawJerkTicks,
+            YawJerkSqSum: YawJerkSqSum,
+            Spin360Count: Spin360Count,
+            EligibleSeconds: EligibleSeconds,
+            GazeBins: (long[])_gazeHist.Clone(),
+            YawRateBins: (long[])_yawRateHist.Clone(),
+            YawAccelBins: (long[])_yawAccelHist.Clone());
     }
 
-    // ---- Wave 11 F1 tick-level accumulators (preallocated, zero per-tick allocs) ----
+    // ---- Wave 11 F1 + Wave 15 F5 tick-level accumulators (preallocated, zero per-tick allocs) ----
     private const int SpeedFineBins = 1000;   // [0, 2000) qu/s @ 2 qu/s
     private const int SpeedCoarseBins = 200;  // [2000, 6000) qu/s @ 20 qu/s
     private const int SpeedTotalBins = SpeedFineBins + SpeedCoarseBins + 1;
@@ -293,11 +430,38 @@ public sealed partial class TrainingEnv
     private readonly CameraAccumulator _cameraAll = new();
     private readonly CameraAccumulator[] _cameraByOwner =
     {
-        new(), new(), new(), new(), new(),
+        new(), new(), new(), new(), new(), new(),
     };
     private readonly long[] _xySpeedHist = new long[SpeedTotalBins];
     private double _xySpeedSum;
     private long _xySpeedTicks;
+
+    // F5 ordinary-locomotion speed (excludes weapon boosts, pads, teleports, swimming, ladders, jetpack).
+    private readonly long[] _ordSpeedHist = new long[SpeedTotalBins];
+    private double _ordSpeedSum;
+    private long _ordSpeedTicks;
+
+    // F5 strafe acceleration efficiency (actual clipped air gain / attainable reference air gain).
+    private double _strafeGainSum;
+    private double _strafeRefGainSum;
+    private long _strafeEffTicks;
+
+    // F5 handoff recovery bounds (recovery from ±90° to within ±25° in <= 0.75 s).
+    private long _recoveryEvents;
+    private double _recoveryDurationSum;
+    private double _recoveryMaxDuration;
+    private long _recoveryExceeded075;
+
+    // F5 dedicated speed fixture checkpoints (launch, first landing, 3s, 5s).
+    private long _drillLaunchCount;
+    private double _drillLaunchSum;
+    private long _drillFirstLandCount;
+    private double _drillFirstLandSum;
+    private long _drill3sCount;
+    private double _drill3sSum;
+    private long _drill5sCount;
+    private double _drill5sSum;
+
     private long _hopCount;
     private long _hopFrictionTicksSum;
     private long _zeroLossHops;
@@ -314,17 +478,57 @@ public sealed partial class TrainingEnv
     /// <summary>Completed structured episode records collected since construction or last <see cref="ClearTelemetry"/>.</summary>
     public IReadOnlyList<EpisodeTelemetryRecord> CompletedEpisodes => _completedEpisodeRecords;
 
-    /// <summary>Per-ownership tick-level camera telemetry summary (Wave 11 F1).</summary>
+    /// <summary>Per-ownership tick-level camera telemetry summary (Wave 11 F1 + Wave 15 F5).</summary>
     public CameraOwnershipMetrics GetCameraOwnershipTelemetry(CameraOwnership owner)
         => _cameraByOwner[(int)owner].Snapshot(owner);
 
+    /// <summary>Export raw integer counts, sums, and histogram bins for exact cross-shard pooling (Wave 15 F5).</summary>
+    public RawTelemetryExport GetRawTelemetry()
+    {
+        var byOwner = new RawCameraHistogram[CameraOwnershipCount];
+        for (int i = 0; i < CameraOwnershipCount; i++)
+            byOwner[i] = _cameraByOwner[i].ExportRaw(((CameraOwnership)i).ToString());
+
+        return new RawTelemetryExport(
+            CameraAll: _cameraAll.ExportRaw("All"),
+            CameraByOwner: byOwner,
+            XySpeedTicks: _xySpeedTicks,
+            XySpeedSum: _xySpeedSum,
+            XySpeedBins: (long[])_xySpeedHist.Clone(),
+            OrdSpeedTicks: _ordSpeedTicks,
+            OrdSpeedSum: _ordSpeedSum,
+            OrdSpeedBins: (long[])_ordSpeedHist.Clone(),
+            HopCount: _hopCount,
+            HopFrictionTicksSum: _hopFrictionTicksSum,
+            ZeroLossHops: _zeroLossHops,
+            StrafeEffTicks: _strafeEffTicks,
+            StrafeGainSum: _strafeGainSum,
+            StrafeRefGainSum: _strafeRefGainSum,
+            RecoveryEvents: _recoveryEvents,
+            RecoveryDurationSum: _recoveryDurationSum,
+            RecoveryMaxDuration: _recoveryMaxDuration,
+            RecoveryExceeded075: _recoveryExceeded075,
+            DrillLaunchCount: _drillLaunchCount,
+            DrillLaunchSum: _drillLaunchSum,
+            DrillFirstLandCount: _drillFirstLandCount,
+            DrillFirstLandSum: _drillFirstLandSum,
+            Drill3sCount: _drill3sCount,
+            Drill3sSum: _drill3sSum,
+            Drill5sCount: _drill5sCount,
+            Drill5sSum: _drill5sSum);
+    }
+
     private sealed partial class Agent
     {
-        // Wave 11 F1 per-agent tick telemetry state (preallocated once per agent; zero per-tick allocs).
+        // Wave 11 F1 + Wave 15 F5 per-agent tick telemetry state (preallocated once per agent; zero per-tick allocs).
         public bool TickTelPrimed;
         public bool TickTelHasPrevYaw;
         public Vector3 TickTelPrevOrigin;
         public float TickTelPrevYaw;
+        public float TickTelPrevSignedYawRate;
+        public bool TickTelHasPrevYawRate;
+        public float TickTelPrevYawAccel;
+        public bool TickTelHasPrevYawAccel;
         public float TickTelPrevLastTeleportTime;
         public int TickTelPrevJumpPadCount;
         public long TickTelPrevGroundMoveTicks;
@@ -339,6 +543,29 @@ public sealed partial class TrainingEnv
         public int TickTelGroundTicksSinceLand;
         public readonly SpinWindow TickTelSpinAll = new();
         public readonly SpinWindow TickTelSpinOwner = new();
+
+        // Pre-tick velocity/ground snapshot for exact F4/F5 air acceleration efficiency.
+        public Vector3 TickTelPreTickVel;
+        public bool TickTelPreTickOnGround;
+        public float TickTelPreTickPotential;
+
+        // Per-episode F4 speed/efficiency reward accumulators (all value types, 0 allocs).
+        public double EpEffWeightSum;
+        public double EpEffWeightedSum;
+        public long EpOrdHops;
+        public long EpZeroLossHops;
+        public double EpYawAccelNormSum;
+        public long EpYawAccelNormCount;
+
+        // Per-episode handoff recovery tracking.
+        public bool EpRecoveryActive;
+        public float EpRecoveryStartTime;
+
+        // Per-episode dedicated speed drill checkpoint flags.
+        public bool EpDrillLaunchRecorded;
+        public bool EpDrillFirstLandRecorded;
+        public bool EpDrill3sRecorded;
+        public bool EpDrill5sRecorded;
 
         // Episode-level diagnostic fields (for --episode-json; strings only populated when RecordEpisodes is true).
         public string? LastDeathType;
@@ -359,6 +586,24 @@ public sealed partial class TrainingEnv
         Array.Clear(_xySpeedHist);
         _xySpeedSum = 0.0;
         _xySpeedTicks = 0;
+        Array.Clear(_ordSpeedHist);
+        _ordSpeedSum = 0.0;
+        _ordSpeedTicks = 0;
+        _strafeGainSum = 0.0;
+        _strafeRefGainSum = 0.0;
+        _strafeEffTicks = 0;
+        _recoveryEvents = 0;
+        _recoveryDurationSum = 0.0;
+        _recoveryMaxDuration = 0.0;
+        _recoveryExceeded075 = 0;
+        _drillLaunchCount = 0;
+        _drillLaunchSum = 0.0;
+        _drillFirstLandCount = 0;
+        _drillFirstLandSum = 0.0;
+        _drill3sCount = 0;
+        _drill3sSum = 0.0;
+        _drill5sCount = 0;
+        _drill5sSum = 0.0;
         _hopCount = 0;
         _hopFrictionTicksSum = 0;
         _zeroLossHops = 0;
@@ -385,6 +630,10 @@ public sealed partial class TrainingEnv
         a.TickTelHasPrevYaw = true;
         a.TickTelPrevOrigin = p.Origin;
         a.TickTelPrevYaw = p.ViewAngles.Y;
+        a.TickTelPrevSignedYawRate = 0f;
+        a.TickTelHasPrevYawRate = false;
+        a.TickTelPrevYawAccel = 0f;
+        a.TickTelHasPrevYawAccel = false;
         a.TickTelPrevLastTeleportTime = p.LastTeleportTime;
         a.TickTelPrevJumpPadCount = p.JumpPadCount;
         a.TickTelPrevGroundMoveTicks = p.PhysicsGroundMoveTicks;
@@ -399,6 +648,18 @@ public sealed partial class TrainingEnv
         a.TickTelGroundTicksSinceLand = 0;
         a.TickTelSpinAll.SeedAtZero();
         a.TickTelSpinOwner.Reset();
+        a.EpEffWeightSum = 0.0;
+        a.EpEffWeightedSum = 0.0;
+        a.EpOrdHops = 0;
+        a.EpZeroLossHops = 0;
+        a.EpYawAccelNormSum = 0.0;
+        a.EpYawAccelNormCount = 0;
+        a.EpRecoveryActive = false;
+        a.EpRecoveryStartTime = 0f;
+        a.EpDrillLaunchRecorded = false;
+        a.EpDrillFirstLandRecorded = false;
+        a.EpDrill3sRecorded = false;
+        a.EpDrill5sRecorded = false;
     }
 
     private CameraOwnership ResolveCameraOwnership(Agent a)
@@ -414,36 +675,42 @@ public sealed partial class TrainingEnv
         {
             return CameraOwnership.Braking;
         }
+        if (TraversalController.GazeEnabled)
+        {
+            TraversalOwnerMode mode = a.Loco.Traversal.OwnerMode;
+            if (mode == TraversalOwnerMode.MovementWeapon)
+                return CameraOwnership.MovementWeapon;
+            if (a.Loco.Traversal.InRecovery || a.EpRecoveryActive)
+                return CameraOwnership.HandoffRecovery;
+            return CameraOwnership.FreeTraversal;
+        }
         NeuralAction last = a.Loco.LastAction;
         if (a.Brain.IsWeaponCommitActive(_world.Time) || last.Attack1 || last.Attack2 || last.WeaponSelect >= 0)
             return CameraOwnership.MovementWeapon;
+        if (a.Loco.Traversal.InRecovery || a.EpRecoveryActive)
+            return CameraOwnership.HandoffRecovery;
         return CameraOwnership.FreeTraversal;
     }
 
     private static bool IsAgentEarlyBraking(Agent a) => a.Loco.LastEarlyBrakeActive;
 
-    private void RecordXySpeed(float xySpeed)
+    private static int SpeedBinOf(float xySpeed)
     {
-        int bin;
         if (xySpeed < 2000f)
-            bin = Math.Clamp((int)(xySpeed * 0.5f), 0, SpeedFineBins - 1);
-        else if (xySpeed < 6000f)
-            bin = SpeedFineBins + Math.Clamp((int)((xySpeed - 2000f) * 0.05f), 0, SpeedCoarseBins - 1);
-        else
-            bin = SpeedTotalBins - 1;
-        _xySpeedHist[bin]++;
-        _xySpeedSum += xySpeed;
-        _xySpeedTicks++;
+            return Math.Clamp((int)(xySpeed * 0.5f), 0, SpeedFineBins - 1);
+        if (xySpeed < 6000f)
+            return SpeedFineBins + Math.Clamp((int)((xySpeed - 2000f) * 0.05f), 0, SpeedCoarseBins - 1);
+        return SpeedTotalBins - 1;
     }
 
-    private double XySpeedPercentile(double p)
+    private static double SpeedPercentileFromHist(long[] hist, long totalTicks, double p)
     {
-        if (_xySpeedTicks == 0) return double.NaN;
-        double target = p * _xySpeedTicks;
+        if (totalTicks == 0) return double.NaN;
+        double target = p * totalTicks;
         long cum = 0;
         for (int b = 0; b < SpeedTotalBins; b++)
         {
-            long cnt = _xySpeedHist[b];
+            long cnt = hist[b];
             if (cum + cnt >= target)
             {
                 double frac = cnt > 0 ? Math.Clamp((target - cum) / cnt, 0.0, 1.0) : 0.5;
@@ -458,8 +725,25 @@ public sealed partial class TrainingEnv
         return 6000.0;
     }
 
+    private void RecordXySpeed(float xySpeed)
+    {
+        _xySpeedHist[SpeedBinOf(xySpeed)]++;
+        _xySpeedSum += xySpeed;
+        _xySpeedTicks++;
+    }
+
+    private void RecordOrdSpeed(float xySpeed)
+    {
+        _ordSpeedHist[SpeedBinOf(xySpeed)]++;
+        _ordSpeedSum += xySpeed;
+        _ordSpeedTicks++;
+    }
+
+    private double XySpeedPercentile(double p) => SpeedPercentileFromHist(_xySpeedHist, _xySpeedTicks, p);
+    private double OrdSpeedPercentile(double p) => SpeedPercentileFromHist(_ordSpeedHist, _ordSpeedTicks, p);
+
     /// <summary>
-    /// Wave 11 F1 passive per-tick telemetry sampler invoked immediately after <c>_world.Frame(tickSec)</c>
+    /// Wave 11 F1 + Wave 15 F5 passive per-tick telemetry sampler invoked immediately after <c>_world.Frame(tickSec)</c>
     /// using the player's resolved view and velocity. Strictly observational with zero per-tick allocations.
     /// </summary>
     private void SampleTickTelemetry(Agent a, float tickSec)
@@ -468,12 +752,15 @@ public sealed partial class TrainingEnv
         if (p.IsDead || p.Health <= 0f || p.DeadState != DeadFlag.No || p.IsObserver)
         {
             a.TickTelHasPrevYaw = false;
+            a.TickTelHasPrevYawRate = false;
+            a.TickTelHasPrevYawAccel = false;
             a.TickTelHasPrevOwner = false;
             a.TickTelHopActive = false;
             a.TickTelHopWasAirborne = false;
             a.TickTelHopLanded = false;
             a.TickTelInAssistedAir = false;
             a.TickTelGroundTicksSinceLand = 0;
+            a.EpRecoveryActive = false;
             a.TickTelSpinAll.Reset();
             a.TickTelSpinOwner.Reset();
             a.TickTelPrevOrigin = p.Origin;
@@ -500,12 +787,44 @@ public sealed partial class TrainingEnv
         bool largeWarp = (p.Origin - a.TickTelPrevOrigin).LengthSquared() > 256f * 256f;
         bool discontinuity = padLaunch || teleported || largeWarp;
 
-        CameraOwnership owner = ResolveCameraOwnership(a);
-        CameraAccumulator ownerBucket = _cameraByOwner[(int)owner];
-
         float signedPitch = QMath.NormalizeSignedAngle(p.ViewAngles.X);
         float yaw = p.ViewAngles.Y;
         float xySpeed = MathF.Sqrt(p.Velocity.X * p.Velocity.X + p.Velocity.Y * p.Velocity.Y);
+
+        // Track handoff recovery lifecycle when transitioning out of ExpertCombat or MovementWeapon.
+        CameraOwnership rawOwner = ResolveCameraOwnership(a);
+        if (!a.EpRecoveryActive
+            && a.TickTelHasPrevOwner
+            && (a.TickTelPrevOwner == CameraOwnership.ExpertCombat || a.TickTelPrevOwner == CameraOwnership.MovementWeapon)
+            && (rawOwner == CameraOwnership.FreeTraversal || rawOwner == CameraOwnership.HandoffRecovery)
+            && MathF.Abs(signedPitch) > TraversalController.HandoffRecoveryPitchBandDeg)
+        {
+            a.EpRecoveryActive = true;
+            a.EpRecoveryStartTime = _world.Time;
+            _recoveryEvents++;
+            rawOwner = CameraOwnership.HandoffRecovery;
+        }
+        else if (a.EpRecoveryActive)
+        {
+            float recElapsed = MathF.Max(0f, _world.Time - a.EpRecoveryStartTime);
+            if (MathF.Abs(signedPitch) <= TraversalController.HandoffRecoveryPitchBandDeg
+                || rawOwner is CameraOwnership.ExpertCombat or CameraOwnership.MovementWeapon or CameraOwnership.SettledHold)
+            {
+                _recoveryDurationSum += recElapsed;
+                if (recElapsed > _recoveryMaxDuration)
+                    _recoveryMaxDuration = recElapsed;
+                if (recElapsed > TraversalController.HandoffRecoveryMaxSeconds)
+                    _recoveryExceeded075++;
+                a.EpRecoveryActive = false;
+            }
+            else if (rawOwner == CameraOwnership.FreeTraversal)
+            {
+                rawOwner = CameraOwnership.HandoffRecovery;
+            }
+        }
+
+        CameraOwnership owner = rawOwner;
+        CameraAccumulator ownerBucket = _cameraByOwner[(int)owner];
 
         _cameraAll.Ticks++;
         _cameraAll.EligibleSeconds += tickSec;
@@ -537,6 +856,8 @@ public sealed partial class TrainingEnv
         {
             a.TickTelHasPrevYaw = true;
             a.TickTelPrevYaw = yaw;
+            a.TickTelHasPrevYawRate = false;
+            a.TickTelHasPrevYawAccel = false;
             a.TickTelSpinAll.SeedAtZero();
             a.TickTelSpinOwner.SeedAtZero();
             a.TickTelPrevOwner = owner;
@@ -545,14 +866,46 @@ public sealed partial class TrainingEnv
         else
         {
             float dyaw = WrapAngleDelta(yaw - a.TickTelPrevYaw);
-            float yawRate = tickSec > 1e-6f ? MathF.Abs(dyaw) / tickSec : 0f;
+            float signedYawRate = tickSec > 1e-6f ? dyaw / tickSec : 0f;
+            float yawRate = MathF.Abs(signedYawRate);
             _cameraAll.RecordYawRate(yawRate);
             ownerBucket.RecordYawRate(yawRate);
+
+            bool ownerChanged = !a.TickTelHasPrevOwner || owner != a.TickTelPrevOwner;
+            if (ownerChanged)
+            {
+                a.TickTelHasPrevYawRate = false;
+                a.TickTelHasPrevYawAccel = false;
+            }
+            else if (a.TickTelHasPrevYawRate && tickSec > 1e-6f)
+            {
+                float signedAccel = (signedYawRate - a.TickTelPrevSignedYawRate) / tickSec;
+                float absAccel = MathF.Abs(signedAccel);
+                _cameraAll.RecordYawAccel(absAccel);
+                ownerBucket.RecordYawAccel(absAccel);
+
+                if (owner == CameraOwnership.FreeTraversal)
+                {
+                    a.EpYawAccelNormSum += Math.Clamp(absAccel / TraversalController.MaxYawAccel, 0f, 1f);
+                    a.EpYawAccelNormCount++;
+                }
+
+                if (a.TickTelHasPrevYawAccel)
+                {
+                    float absJerk = MathF.Abs((signedAccel - a.TickTelPrevYawAccel) / tickSec);
+                    _cameraAll.RecordYawJerk(absJerk);
+                    ownerBucket.RecordYawJerk(absJerk);
+                }
+                a.TickTelPrevYawAccel = signedAccel;
+                a.TickTelHasPrevYawAccel = true;
+            }
+            a.TickTelPrevSignedYawRate = signedYawRate;
+            a.TickTelHasPrevYawRate = true;
 
             if (a.TickTelSpinAll.AddDelta(tickSec, dyaw))
                 _cameraAll.Spin360Count++;
 
-            if (!a.TickTelHasPrevOwner || owner != a.TickTelPrevOwner)
+            if (ownerChanged)
             {
                 a.TickTelSpinOwner.SeedAtZero();
                 a.TickTelPrevOwner = owner;
@@ -566,7 +919,7 @@ public sealed partial class TrainingEnv
             a.TickTelPrevYaw = yaw;
         }
 
-        // Ordinary bunnyhop chain tracking using passive PlayerPhysics counters (chaining window = 8 grounded ticks).
+        // Ordinary bunnyhop chain tracking & F5 ordinary-locomotion speed / strafe-efficiency sampling.
         bool inWater = p.WaterLevel > 0 || (p.Flags & EntFlags.WaterJump) != 0;
         bool onLadder = p.LadderEntity is not null;
         bool assisted = discontinuity || p.UsingJetpack || dKb > 0;
@@ -586,6 +939,72 @@ public sealed partial class TrainingEnv
 
             if (!a.TickTelInAssistedAir)
             {
+                // F5: Ordinary locomotion speed excludes weapon boosts, pads, external impulses, teleports, swim/ladder/jetpack.
+                RecordOrdSpeed(xySpeed);
+
+                // F5 / F4: Air strafe acceleration efficiency on eligible ordinary airborne ticks.
+                bool measureStrafeEff = !a.TickTelPreTickOnGround && !p.OnGround && tickSec > 1e-6f
+                    && (TraversalController.ProStrafeEnabled || TraversalController.GazeEnabled
+                        || TraversalController.ShadowEnabled || _cfg.BenchMode || _cfg.RecordEpisodes);
+                if (measureStrafeEff)
+                {
+                    float prevSpd = MathF.Sqrt(a.TickTelPreTickVel.X * a.TickTelPreTickVel.X
+                                             + a.TickTelPreTickVel.Y * a.TickTelPreTickVel.Y);
+                    if (prevSpd > 100f)
+                    {
+                        MovementParameters mp = MovementParameters.FromCvars();
+                        float refGain = TraversalController.ComputeReferenceMaxAirGain(
+                            a.TickTelPreTickVel, in mp, p.IsDucked, p.ViewAngles, mp.MaxSpeed, tickSec);
+                        if (refGain >= 0.1f)
+                        {
+                            float actualGain = MathF.Max(0f, xySpeed - prevSpd);
+                            float clippedGain = MathF.Min(actualGain, refGain);
+                            _strafeGainSum += clippedGain;
+                            _strafeRefGainSum += refGain;
+                            _strafeEffTicks++;
+
+                            float curPot = Potential(a, p.Origin);
+                            float posProg = MathF.Max(0f, a.TickTelPreTickPotential - curPot);
+                            if (posProg > 0f)
+                            {
+                                float eff = Math.Clamp(actualGain / refGain, 0f, 1f);
+                                a.EpEffWeightSum += posProg;
+                                a.EpEffWeightedSum += posProg * eff;
+                            }
+                        }
+                    }
+                }
+
+                // F5: Dedicated speed fixture checkpoints (launch, first landing, 3s, 5s).
+                if (a.EpisodeSpeedDrill)
+                {
+                    float elapsed = _world.Time - a.EpisodeStartTime;
+                    if (!a.EpDrillLaunchRecorded && dJump > 0)
+                    {
+                        a.EpDrillLaunchRecorded = true;
+                        _drillLaunchCount++;
+                        _drillLaunchSum += xySpeed;
+                    }
+                    else if (a.EpDrillLaunchRecorded && !a.EpDrillFirstLandRecorded && !a.TickTelPreTickOnGround && p.OnGround)
+                    {
+                        a.EpDrillFirstLandRecorded = true;
+                        _drillFirstLandCount++;
+                        _drillFirstLandSum += xySpeed;
+                    }
+                    if (!a.EpDrill3sRecorded && elapsed >= 3.0f)
+                    {
+                        a.EpDrill3sRecorded = true;
+                        _drill3sCount++;
+                        _drill3sSum += xySpeed;
+                    }
+                    if (!a.EpDrill5sRecorded && elapsed >= 5.0f)
+                    {
+                        a.EpDrill5sRecorded = true;
+                        _drill5sCount++;
+                        _drill5sSum += xySpeed;
+                    }
+                }
+
                 if (dJump > 0)
                 {
                     if (a.TickTelHopActive && (a.TickTelHopLanded || a.TickTelHopWasAirborne)
@@ -593,8 +1012,12 @@ public sealed partial class TrainingEnv
                     {
                         _hopCount++;
                         _hopFrictionTicksSum += a.TickTelGroundTicksSinceLand;
+                        a.EpOrdHops++;
                         if (a.TickTelGroundTicksSinceLand == 0)
+                        {
                             _zeroLossHops++;
+                            a.EpZeroLossHops++;
+                        }
                     }
                     a.TickTelHopActive = true;
                     a.TickTelHopWasAirborne = !p.OnGround;
@@ -656,7 +1079,7 @@ public sealed partial class TrainingEnv
 
     private void AttachDeathTelemetry()
     {
-        if (!_cfg.RecordEpisodes || _deathTelemetryAttached) return;
+        if ((!_cfg.RecordEpisodes && !_replayOutcomeRingActive) || _deathTelemetryAttached) return;
         _onPlayerDies ??= OnLearnerPlayerDies;
         MutatorHooks.PlayerDies.Add(_onPlayerDies, HookOrder.Last);
         _deathTelemetryAttached = true;
@@ -676,13 +1099,20 @@ public sealed partial class TrainingEnv
         {
             Agent a = _agents[i];
             if (!ReferenceEquals(a.Player, args.Target)) continue;
-            a.LastDeathType = string.IsNullOrEmpty(args.DeathType) ? "unknown" : args.DeathType;
-            a.LastDeathInflictor = args.Inflictor is not null
-                ? $"{args.Inflictor.ClassName}#{args.Inflictor.Index}"
-                : null;
-            a.LastDeathAttacker = args.Attacker is not null
-                ? $"{args.Attacker.ClassName}#{args.Attacker.Index}"
-                : null;
+            // Compact zero-alloc death cause classification for R4 hot-path ring.
+            a.LastDeathCause = FailureReplayJson.ClassifyDeathCause(
+                2, args.DeathType, args.Inflictor?.ClassName);
+            // Diagnostic string interpolation ONLY when RecordEpisodes is enabled (cold bench diagnostics, never R4 training hot path!).
+            if (_cfg.RecordEpisodes)
+            {
+                a.LastDeathType = string.IsNullOrEmpty(args.DeathType) ? "unknown" : args.DeathType;
+                a.LastDeathInflictor = args.Inflictor is not null
+                    ? $"{args.Inflictor.ClassName}#{args.Inflictor.Index}"
+                    : null;
+                a.LastDeathAttacker = args.Attacker is not null
+                    ? $"{args.Attacker.ClassName}#{args.Attacker.Index}"
+                    : null;
+            }
             break;
         }
         return false;
@@ -779,6 +1209,8 @@ public sealed partial class TrainingEnv
             DwellTakeoffs: a.EpisodeDwellTakeoffs,
             DwellCommandedJumps: a.EpisodeDwellCommandedJumps,
             DwellContactLosses: a.EpisodeDwellContactLosses,
-            EarlyBrakes: earlyBrakes));
+            EarlyBrakes: earlyBrakes,
+            ScenarioId: a.LastScenarioKey,
+            OpeningObsSha256: a.LastOpeningObsSha256));
     }
 }

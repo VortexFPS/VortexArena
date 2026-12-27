@@ -6,6 +6,7 @@ using VortexArena.Common.Gameplay;
 using VortexArena.Common.Math;
 using VortexArena.Common.Physics;
 using VortexArena.Common.Services;
+using VortexArena.Server.Bot.Neural;
 
 namespace VortexArena.Server.Bot;
 
@@ -530,6 +531,21 @@ public sealed partial class BotBrain
                     if (!_settleGuardEngaged && Locomotor is not null)
                         repeat.MoveValues = Locomotor.ProjectLastActionMove(bot.ViewAngles.Y, Nav.MaxSpeed);
                     LastInput = repeat;
+                }
+                if (Locomotor is not null && TraversalController.AnyEnabled)
+                {
+                    bool preserveMasked = _settleGuardEngaged
+                        || _settleRecenterActive
+                        || Locomotor.LastEarlyBrakeActive
+                        || LastControlMode is NeuralControlMode.SettledHold or NeuralControlMode.CombatTracking;
+                    Locomotor.AdvanceRepeatTick(bot, Neural?.Field, dt, now, Nav.MaxSpeed, preserveMasked, ref repeat);
+                    if (TraversalController.GazeEnabled || TraversalController.ProStrafeEnabled)
+                    {
+                        Aim.ViewAngles = repeat.ViewAngles;
+                        bot.Angles = repeat.ViewAngles;
+                        bot.ViewAngles = repeat.ViewAngles;
+                        LastInput = repeat;
+                    }
                 }
                 return repeat;
             }

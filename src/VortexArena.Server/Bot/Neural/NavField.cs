@@ -125,10 +125,12 @@ public sealed class NavField
     internal bool MatchesCollisionWorld(CollisionWorld world)
     {
         long ownerId = OwnerCollisionWorldId;
-        if (ownerId != 0 && world.IdentityId == ownerId)
-            return true;
-        ulong hash = GeometryHash;
-        return hash != 0 && world.GetGeometryHash() == hash;
+        if (ownerId == 0)
+            return false;
+
+        // The sampled bake hash cannot prove live ownership.
+        // Collision-world clones preserve the identity token.
+        return world.IdentityId == ownerId;
     }
 
     // Column c = y * Width + x indexes into _spans at _columnStart[c], for _columnCount[c] entries.

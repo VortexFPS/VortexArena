@@ -717,6 +717,17 @@ public sealed class PlayerPhysics : IPlayerPhysics
     // ===============================================================================================
     private static void AirBranch(Entity player, in MovementParameters mp, float dt, Vector3 viewAngles, Vector3 move)
     {
+        player.Velocity = EvaluateAirAcceleration(player.Velocity, in mp, player.IsDucked, viewAngles, move, dt);
+    }
+
+    /// <summary>
+    /// Shared pure air-acceleration evaluator (Wave 15 F4): executes the exact stock <c>com_phys_air</c>
+    /// operations by value with zero heap allocations and bit-exact parity with <see cref="AirBranch"/>.
+    /// </summary>
+    public static Vector3 EvaluateAirAcceleration(
+        Vector3 velocity, in MovementParameters mp, bool isDucked,
+        Vector3 viewAngles, Vector3 move, float dt)
+    {
         (Vector3 wishdir, float wishspeed) = WishDir2D(viewAngles, move);
 
         float maxairspd = mp.MaxAirSpeed;          // com_phys_vel_max
@@ -724,18 +735,18 @@ public sealed class PlayerPhysics : IPlayerPhysics
 
         float airaccelqw = mp.AirAccelQW;
         float wishspeed0 = wishspeed;
-        if (player.IsDucked)
+        if (isDucked)
             wishspeed *= 0.5f;
 
         float airaccel = mp.AirAccelerate;          // com_phys_acc_rate_air
 
-        bool accelerating = QMath.Dot(player.Velocity, wishdir) > 0f;
+        bool accelerating = QMath.Dot(velocity, wishdir) > 0f;
         float wishspeed2 = wishspeed;
 
         // CPM: airstopaccelerate (slow down when pushing against current horizontal velocity)
         if (mp.AirStopAccelerate != 0f)
         {
-            float dot = QMath.Dot(QMath.Normalize(PMAccelerate.Vec2(player.Velocity)), wishdir);
+            float dot = QMath.Dot(QMath.Normalize(PMAccelerate.Vec2(velocity)), wishdir);
             if (dot < 0f)
             {
                 if (mp.AirStopAccelerateFull)
@@ -763,7 +774,7 @@ public sealed class PlayerPhysics : IPlayerPhysics
 
         if (mp.WarsowBunnyTurnAccel != 0f && accelerating && move.Y == 0f && move.X != 0f)
         {
-            PMAccelerate.AirAccelerate(player, mp, dt, wishdir, wishspeed2);
+            velocity = PMAccelerate.AirAcceleratePure(velocity, in mp, dt, wishdir, wishspeed2);
         }
         else
         {
@@ -772,12 +783,14 @@ public sealed class PlayerPhysics : IPlayerPhysics
             // duck-halved wishspeed instead of wishspeed0 — the limiter on mid-air strafe acceleration. The air
             // branch is the only Accelerate call site where wishspeed != wishspeed0, so the flag is passed here
             // only (the water/ladder/fly calls pass wishspeed twice — the fix is a no-op there by construction).
-            PMAccelerate.Accelerate(player, dt, wishdir, wishspeed, wishspeed0, airaccel, airaccelqw,
+            velocity = PMAccelerate.AcceleratePure(velocity, dt, wishdir, wishspeed, wishspeed0, airaccel, airaccelqw,
                 mp.AirAccelQWStretchFactor, sidefric, mp.AirSpeedLimitNonQW, mp.GameplayFixQ2AirAccelerate);
         }
 
         if (mp.AirControl != 0f)
-            PMAccelerate.Aircontrol(player, mp, dt, move, wishdir, wishspeed2);
+            velocity = PMAccelerate.AircontrolPure(velocity, in mp, dt, move, wishdir, wishspeed2);
+
+        return velocity;
     }
 
     // ===============================================================================================

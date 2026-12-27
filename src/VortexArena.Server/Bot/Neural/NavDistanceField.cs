@@ -682,21 +682,12 @@ public sealed class NavDistanceField
     private bool TryGetMatchingTraceService(out ITraceService trace)
     {
         IEngineServices? services = Api.Services;
-        if (services is null)
+        if (services is null || services.Trace is not TraceService ts || !_field.MatchesCollisionWorld(ts.World))
         {
             trace = null!;
             return false;
         }
-        ITraceService candidate = services.Trace;
-        if (candidate is TraceService ts)
-        {
-            if (!_field.MatchesCollisionWorld(ts.World))
-            {
-                trace = null!;
-                return false;
-            }
-        }
-        trace = candidate;
+        trace = ts;
         return true;
     }
 

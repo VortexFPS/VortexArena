@@ -22,6 +22,29 @@ public sealed class NeuralLocomotor
     private readonly bool[] _weaponReady = new bool[NeuralObservation.MovementWeapons.Length];
     private PolicyNetwork.Scratch _scratch;
     private PolicyNetwork _net;
+    private TraversalState _traversal;
+
+    /// <summary>Read-only view of the Wave 15 per-locomotor value-type traversal controller state.</summary>
+    public ref readonly TraversalState Traversal => ref _traversal;
+
+    /// <summary>When true, excludes F4 pro-strafe wish refinement for this agent (e.g. Stage 12 ArrivalHold).</summary>
+    public bool ExcludeProStrafe;
+
+    /// <summary>Mean normalized tick yaw acceleration across the ticks of the most recent decision (for F4 gaze reward).</summary>
+    public float TraversalDecisionMeanYawAccelNorm =>
+        _traversal.DecisionYawAccelNormCount > 0
+            ? _traversal.DecisionYawAccelNormSum / _traversal.DecisionYawAccelNormCount
+            : 0f;
+
+    /// <summary>Mark that a guarded recenter overrode the tick-0 movement command so repeat ticks preserve it.</summary>
+    internal void MarkRecenterOverride()
+    {
+        _traversal.AllowRepeatProjection = false;
+        _traversal.ProStrafeDecisionEligible = false;
+        _traversal.StrafeOffset = 0f;
+        _traversal.StrafeSide = 0;
+        _traversal.SideTicks = 0;
+    }
 
     /// <summary>The slewed goal position the policy actually sees. See <see cref="SlewGoal"/>.</summary>
     private Vector3 _smoothedGoal;
@@ -164,6 +187,7 @@ public sealed class NeuralLocomotor
         RawRequestedAction = NeuralAction.Neutral;
         LastEarlyBrakeActive = false;
         LastEarlyBrakeSuppressed = false;
+        TraversalController.Reset(ref _traversal, bot);
     }
 
     /// <summary>Adopt an externally replaced destination immediately instead of slewing from the stale one.</summary>
@@ -206,7 +230,8 @@ public sealed class NeuralLocomotor
     /// </summary>
     public MovementInput Think(Player bot, in MoveIntent intent, NavField? field, MapFeatures? features,
         Vector3 currentView, float now, float dt, float maxSpeed, bool traceFan = true,
-        Vector3? finalViewOverride = null)
+        Vector3? finalViewOverride = null, float tickDt = 0f,
+        bool isCombatTracking = false, bool isSettledHold = false, bool recenterActive = false)
     {
         if (DeferObservationBuild && _hasDeferredFrame)
         {
@@ -323,6 +348,59 @@ public sealed class NeuralLocomotor
 
         Vector3 move = ActionSpace.ToMoveValues(action, _lastFrame, view.Y, maxSpeed);
 
+        // Wave 15 F3/F4: shared tick-rate traversal gaze & bounded pro-strafejump execution.
+        // Strictly inert (0 overhead, 100% bit-identical legacy output) when all three cvars are 0.
+        bool gazeOn = TraversalController.GazeEnabled;
+        bool strafeOn = TraversalController.ProStrafeEnabled;
+        bool shadowOn = TraversalController.ShadowEnabled;
+        if (gazeOn || strafeOn || shadowOn)
+        {
+            TraversalController.BeginDecision(
+                ref _traversal,
+                bot,
+                in intent,
+                in action,
+                _lastFrame,
+                currentView,
+                field,
+                now,
+                maxSpeed,
+                hasFinalViewOverride: finalViewOverride.HasValue,
+                isCombatTracking: isCombatTracking,
+                isSettledHold: isSettledHold,
+                earlyBrakeActive: earlyBrakeActive,
+                recenterActive: recenterActive,
+                excludeProStrafe: ExcludeProStrafe);
+
+            float effTickDt = tickDt > 0f ? tickDt : dt;
+            bool traversalOwnsView = _traversal.OwnerMode is TraversalOwnerMode.OrdinaryTraversal
+                or TraversalOwnerMode.BrakingOrRecenter;
+            bool preserveMasked = finalViewOverride.HasValue || earlyBrakeActive || recenterActive;
+
+            if (gazeOn && traversalOwnsView)
+            {
+                // Integrate from currentView (never adding legacy raw YawDelta/PitchDelta on top).
+                view = new Vector3(
+                    Math.Clamp(commonSignedPitch(currentView.X), -90f, 90f),
+                    TraversalController.WrapAngle360(currentView.Y),
+                    0f);
+            }
+
+            TraversalController.AdvanceTick(
+                ref _traversal,
+                bot,
+                field,
+                effTickDt,
+                now,
+                maxSpeed,
+                gazeEnabled: gazeOn,
+                proStrafeEnabled: strafeOn,
+                shadowEnabled: shadowOn,
+                preserveMaskedMove: preserveMasked,
+                ref view,
+                ref move);
+        }
+
         return new MovementInput
         {
             ViewAngles = view,
@@ -333,6 +411,34 @@ public sealed class NeuralLocomotor
             ButtonAttack1 = action.Attack1,
             ButtonAttack2 = action.Attack2,
         };
+    }
+
+    private static float commonSignedPitch(float pitch) => QMath.NormalizeSignedAngle(pitch);
+
+    /// <summary>
+    /// Wave 15 F3/F4 repeat-tick update (ticks 1..3 of a 4-tick neural step): integrates camera motion
+    /// and projects authorized/refined wishmove on every simulation tick without re-running the neural network.
+    /// </summary>
+    public void AdvanceRepeatTick(Player bot, NavField? field, float tickDt, float now, float maxSpeed,
+        bool preserveMaskedMove, ref MovementInput repeat)
+    {
+        Vector3 view = repeat.ViewAngles;
+        Vector3 move = repeat.MoveValues;
+        TraversalController.AdvanceTick(
+            ref _traversal,
+            bot,
+            field,
+            tickDt,
+            now,
+            maxSpeed,
+            gazeEnabled: TraversalController.GazeEnabled,
+            proStrafeEnabled: TraversalController.ProStrafeEnabled,
+            shadowEnabled: TraversalController.ShadowEnabled,
+            preserveMaskedMove: preserveMaskedMove,
+            ref view,
+            ref move);
+        repeat.ViewAngles = view;
+        repeat.MoveValues = move;
     }
 
     /// <summary>

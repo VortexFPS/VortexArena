@@ -1005,6 +1005,7 @@ public sealed class CollisionWorld
         _gridBuilt = false;
         _boundsComputed = false;
         _flagsComputed = false;
+        _identityId = System.Threading.Interlocked.Increment(ref s_nextIdentityId);
         _geometryHashComputed = false;
         _bih = null;
         _packedBih = null;
@@ -1017,6 +1018,7 @@ public sealed class CollisionWorld
         _gridBuilt = false;
         _boundsComputed = false;
         _flagsComputed = false;
+        _identityId = System.Threading.Interlocked.Increment(ref s_nextIdentityId);
         _geometryHashComputed = false;
         _bih = null;
         _packedBih = null;

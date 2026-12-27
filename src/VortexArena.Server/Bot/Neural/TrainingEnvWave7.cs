@@ -98,7 +98,24 @@ public sealed partial class TrainingEnv
         long MovementWeaponCameraTicks,
         long BrakingCameraTicks,
         long SettledHoldCameraTicks,
-        double CheckpointSpeedRetentionSum = 0.0)
+        double CheckpointSpeedRetentionSum = 0.0,
+        double PctPitchExtreme = double.NaN,
+        double YawJerkDegS2 = double.NaN,
+        double YawJerkDegS3 = double.NaN,
+        double YawAccelP99 = double.NaN,
+        double OrdSpeedMean = double.NaN,
+        double OrdSpeedP90 = double.NaN,
+        long OrdSpeedTicks = 0,
+        double StrafeAccelEff = double.NaN,
+        long StrafeEffTicks = 0,
+        long RecoveryEvents = 0,
+        double RecoveryMaxSeconds = 0.0,
+        long RecoveryExceeded075 = 0,
+        long HandoffRecoveryCameraTicks = 0,
+        double DrillLaunchSpeedMean = double.NaN,
+        double DrillFirstLandSpeedMean = double.NaN,
+        double Drill3sSpeedMean = double.NaN,
+        double Drill5sSpeedMean = double.NaN)
     {
         /// <summary>Backward-compatible alias for <see cref="GuardSuppressedCount"/>.</summary>
         public long GuardInterventions => GuardSuppressedCount;
@@ -373,7 +390,28 @@ public sealed partial class TrainingEnv
             MovementWeaponCameraTicks: _cameraByOwner[(int)CameraOwnership.MovementWeapon].Ticks,
             BrakingCameraTicks: _cameraByOwner[(int)CameraOwnership.Braking].Ticks,
             SettledHoldCameraTicks: _cameraByOwner[(int)CameraOwnership.SettledHold].Ticks,
-            CheckpointSpeedRetentionSum: _ckptSpeedRetentionSum);
+            CheckpointSpeedRetentionSum: _ckptSpeedRetentionSum,
+            PctPitchExtreme: (_cameraByOwner[(int)CameraOwnership.FreeTraversal].Ticks > 0
+                ? _cameraByOwner[(int)CameraOwnership.FreeTraversal] : _cameraAll).PctPitchExtreme,
+            YawJerkDegS2: (_cameraByOwner[(int)CameraOwnership.FreeTraversal].Ticks > 0
+                ? _cameraByOwner[(int)CameraOwnership.FreeTraversal] : _cameraAll).YawJerkDegS2,
+            YawJerkDegS3: (_cameraByOwner[(int)CameraOwnership.FreeTraversal].Ticks > 0
+                ? _cameraByOwner[(int)CameraOwnership.FreeTraversal] : _cameraAll).YawJerkDegS3,
+            YawAccelP99: (_cameraByOwner[(int)CameraOwnership.FreeTraversal].Ticks > 0
+                ? _cameraByOwner[(int)CameraOwnership.FreeTraversal] : _cameraAll).YawAccelPercentile(0.99),
+            OrdSpeedMean: _ordSpeedTicks > 0 ? _ordSpeedSum / _ordSpeedTicks : double.NaN,
+            OrdSpeedP90: OrdSpeedPercentile(0.90),
+            OrdSpeedTicks: _ordSpeedTicks,
+            StrafeAccelEff: _strafeRefGainSum > 1e-6 ? _strafeGainSum / _strafeRefGainSum : double.NaN,
+            StrafeEffTicks: _strafeEffTicks,
+            RecoveryEvents: _recoveryEvents,
+            RecoveryMaxSeconds: _recoveryMaxDuration,
+            RecoveryExceeded075: _recoveryExceeded075,
+            HandoffRecoveryCameraTicks: _cameraByOwner[(int)CameraOwnership.HandoffRecovery].Ticks,
+            DrillLaunchSpeedMean: _drillLaunchCount > 0 ? _drillLaunchSum / _drillLaunchCount : double.NaN,
+            DrillFirstLandSpeedMean: _drillFirstLandCount > 0 ? _drillFirstLandSum / _drillFirstLandCount : double.NaN,
+            Drill3sSpeedMean: _drill3sCount > 0 ? _drill3sSum / _drill3sCount : double.NaN,
+            Drill5sSpeedMean: _drill5sCount > 0 ? _drill5sSum / _drill5sCount : double.NaN);
     }
 
     /// <summary>True when Stage 12's training-only progressive calm ramp is enabled.</summary>
@@ -689,6 +727,7 @@ public sealed partial class TrainingEnv
 
     private void SetupStage9CombatAgent(Agent a, bool useSharedEpisodeRoute)
     {
+        Random rng = ActiveScenarioRng;
         a.S9HardRoute = false;
         Vector3 spawn, target;
         NavDistanceField dist;
@@ -696,7 +735,11 @@ public sealed partial class TrainingEnv
         // Wave 11 R7 (training-only, strictly OFF in BenchMode & eval): allocate 25% of S9 training draws
         // to combat encounters on vertically separated (>= 144 qu) or sightline-obstructed routes while
         // keeping expert aim ownership, current damage credit, and route progress primary.
-        if (IsTrainingCurriculumActive && _currentMap is not null && _rng.NextDouble() < 0.25
+        bool wantHardS9 = _replayForcedHardSubtype.HasValue
+            ? _replayForcedHardSubtype.Value == ReplayHardSubtype.S9VerticalOrObstructed
+            : (IsTrainingCurriculumActive && rng.NextDouble() < 0.25);
+
+        if (IsTrainingCurriculumActive && _currentMap is not null && wantHardS9
             && TryDrawVerticallySeparatedOrObstructedS9Route(_currentMap, a.DistBuffer, a.NextBuffer,
                 out spawn, out target, out dist))
         {
@@ -720,12 +763,12 @@ public sealed partial class TrainingEnv
 
         a.WeaponPermit = true;
         a.PermitFlipStep = -1;
-        a.Urgency = _evalPolicy is null ? 0.65f + (float)_rng.NextDouble() * 0.35f : 1f;
+        a.Urgency = _evalPolicy is null ? 0.65f + (float)rng.NextDouble() * 0.35f : 1f;
         a.ArrivalMode = ArrivalSemantic.PassThrough;
         a.StopAtGoal = false;
 
         // Weighted draw matching Astra S9 shares: 25%, 25%, 15%, 15%, 10%, 10%.
-        double roll = _rng.NextDouble();
+        double roll = rng.NextDouble();
         a.CombatKind = roll < 0.25 ? CombatScenarioKind.Stationary
             : roll < 0.50 ? CombatScenarioKind.Crossing
             : roll < 0.65 ? CombatScenarioKind.ChaseRetreat
@@ -748,14 +791,14 @@ public sealed partial class TrainingEnv
         Vector3 eyeOffset = new(0f, 0f, 24f);
         for (int attempt = 0; attempt < 16; attempt++)
         {
-            Vector3 tCand = map.Anchors[_rng.Next(n)];
+            Vector3 tCand = map.Anchors[ActiveScenarioRng.Next(n)];
             if (!MapCourseSource.TargetIsTouchable(map.Field, tCand)) continue;
             NavDistanceField df = _mapSource.GetOrBuildCachedDistanceField(map.Field, tCand);
             if (df.ReachedSpans < 32) continue;
 
             for (int pick = 0; pick < 20; pick++)
             {
-                Vector3 sCand = map.Anchors[_rng.Next(n)];
+                Vector3 sCand = map.Anchors[ActiveScenarioRng.Next(n)];
                 float d = df.DistanceAt(sCand);
                 if (d >= NavDistanceField.Unreachable || d < 700f || d > 3000f) continue;
 
@@ -1170,7 +1213,8 @@ public sealed partial class TrainingEnv
                 $"CTF map '{_world.MapName}' has no valid team-side reachable spawn for team {learnerTeam}");
         }
 
-        Vector3 spawn = validSpawns[_rng.Next(validSpawns.Count)];
+        Random rng = ActiveScenarioRng;
+        Vector3 spawn = validSpawns[rng.Next(validSpawns.Count)];
         a.CtfStartCarrying = false;
         a.CtfStart = CtfStartKind.Ordinary;
 
@@ -1180,29 +1224,55 @@ public sealed partial class TrainingEnv
         // (320-700 qu upstream of void/lava/hostile-turret route segments; real flag state & capture rules).
         if (IsTrainingCurriculumActive)
         {
-            float returnStartChance = Math.Clamp(ReadTrainingCvar("bot_neural_ctf_return_start_chance", 0f), 0f, 1f);
-            float hazardStartChance = Math.Clamp(
-                ReadTrainingCvar("bot_neural_ctf_hazard_start_chance", 0.25f), 0f, 1f - returnStartChance);
-            double startRoll = _rng.NextDouble();
-            if (startRoll < returnStartChance)
+            if (_replayForcedHardSubtype.HasValue)
             {
-                if (TryFindCtfReturnApproachSpawn(_currentMap!, enemyFlag.HomeOrigin, enemyNavPos, homeFlag.HomeOrigin,
-                        enemyField, homeField, out Vector3 nearEnemy))
+                if (_replayForcedHardSubtype.Value == ReplayHardSubtype.S10ReturnLeg)
                 {
-                    spawn = nearEnemy;
-                    a.CtfStartCarrying = true;
-                    a.CtfStart = CtfStartKind.ReturnLeg;
+                    if (TryFindCtfReturnApproachSpawn(_currentMap!, enemyFlag.HomeOrigin, enemyNavPos, homeFlag.HomeOrigin,
+                            enemyField, homeField, out Vector3 nearEnemy))
+                    {
+                        spawn = nearEnemy;
+                        a.CtfStartCarrying = true;
+                        a.CtfStart = CtfStartKind.ReturnLeg;
+                    }
+                }
+                else if (_replayForcedHardSubtype.Value == ReplayHardSubtype.S10HazardApproach)
+                {
+                    if (TryFindCtfHazardApproachSpawn(_currentMap!, learnerTeam, homeFlag.HomeOrigin, enemyFlag.HomeOrigin,
+                            enemyField, homeField, true, out Vector3 hazardSpawn, out bool carryOnReturn))
+                    {
+                        spawn = hazardSpawn;
+                        a.CtfStartCarrying = carryOnReturn;
+                        a.CtfStart = CtfStartKind.HazardApproach;
+                    }
                 }
             }
-            else if (startRoll < returnStartChance + hazardStartChance)
+            else
             {
-                bool allowCarryHazard = returnStartChance > 0f;
-                if (TryFindCtfHazardApproachSpawn(_currentMap!, learnerTeam, homeFlag.HomeOrigin, enemyFlag.HomeOrigin,
-                        enemyField, homeField, allowCarryHazard, out Vector3 hazardSpawn, out bool carryOnReturn))
+                float returnStartChance = Math.Clamp(ReadTrainingCvar("bot_neural_ctf_return_start_chance", 0f), 0f, 1f);
+                float hazardStartChance = Math.Clamp(
+                    ReadTrainingCvar("bot_neural_ctf_hazard_start_chance", 0.25f), 0f, 1f - returnStartChance);
+                double startRoll = rng.NextDouble();
+                if (startRoll < returnStartChance)
                 {
-                    spawn = hazardSpawn;
-                    a.CtfStartCarrying = carryOnReturn;
-                    a.CtfStart = CtfStartKind.HazardApproach;
+                    if (TryFindCtfReturnApproachSpawn(_currentMap!, enemyFlag.HomeOrigin, enemyNavPos, homeFlag.HomeOrigin,
+                            enemyField, homeField, out Vector3 nearEnemy))
+                    {
+                        spawn = nearEnemy;
+                        a.CtfStartCarrying = true;
+                        a.CtfStart = CtfStartKind.ReturnLeg;
+                    }
+                }
+                else if (startRoll < returnStartChance + hazardStartChance)
+                {
+                    bool allowCarryHazard = returnStartChance > 0f;
+                    if (TryFindCtfHazardApproachSpawn(_currentMap!, learnerTeam, homeFlag.HomeOrigin, enemyFlag.HomeOrigin,
+                            enemyField, homeField, allowCarryHazard, out Vector3 hazardSpawn, out bool carryOnReturn))
+                    {
+                        spawn = hazardSpawn;
+                        a.CtfStartCarrying = carryOnReturn;
+                        a.CtfStart = CtfStartKind.HazardApproach;
+                    }
                 }
             }
         }
@@ -1211,9 +1281,9 @@ public sealed partial class TrainingEnv
         a.Target = a.CtfStartCarrying ? homeFlag.HomeOrigin : enemyFlag.HomeOrigin;
         a.Distance = a.CtfStartCarrying ? a.CtfHomeField : a.CtfEnemyField;
         a.NextDistance = a.CtfStartCarrying ? null : a.CtfHomeField; // Composite cross-leg lookahead on outbound leg
-        a.WeaponPermit = _rng.NextDouble() < _cfg.WeaponChance;
+        a.WeaponPermit = rng.NextDouble() < _cfg.WeaponChance;
         a.PermitFlipStep = -1;
-        a.Urgency = _evalPolicy is null ? 0.85f + (float)_rng.NextDouble() * 0.15f : 1f;
+        a.Urgency = _evalPolicy is null ? 0.85f + (float)rng.NextDouble() * 0.15f : 1f;
         a.ArrivalMode = ArrivalSemantic.PassThrough;
         a.StopAtGoal = false;
     }
@@ -1293,7 +1363,7 @@ public sealed partial class TrainingEnv
         int n = map.Anchors.Count;
         if (n > 0)
         {
-            int off = _rng.Next(n);
+            int off = ActiveScenarioRng.Next(n);
             for (int i = 0; i < n; i++)
             {
                 Vector3 raw = map.Anchors[(off + i) % n];
@@ -1307,7 +1377,7 @@ public sealed partial class TrainingEnv
         // 2. Radial ring around enemyNavPos ([96..224 qu]) if no anchor fell near the enemy base.
         ReadOnlySpan<float> ringRadii = stackalloc float[] { 96f, 160f, 224f };
         const int bearings = 12;
-        int startB = _rng.Next(bearings);
+        int startB = ActiveScenarioRng.Next(bearings);
         for (int ri = 0; ri < ringRadii.Length; ri++)
         {
             float rad = ringRadii[ri];
@@ -1483,14 +1553,14 @@ public sealed partial class TrainingEnv
         }
 
         // Choose whether to test carrying or outbound first (carrying only permitted when returnStartChance > 0).
-        bool preferCarry = allowCarryHazard && _rng.NextDouble() < 0.30;
+        bool preferCarry = allowCarryHazard && ActiveScenarioRng.NextDouble() < 0.30;
         for (int legPass = 0; legPass < (allowCarryHazard ? 2 : 1); legPass++)
         {
             bool carrying = legPass == 0 ? preferCarry : !preferCarry;
             int n = map.Anchors.Count;
             if (n > 0)
             {
-                int off = _rng.Next(n);
+                int off = ActiveScenarioRng.Next(n);
                 for (int i = 0; i < n; i++)
                 {
                     if (TryValidateCandidate(map.Anchors[(off + i) % n], carrying, out settled))
@@ -1506,7 +1576,7 @@ public sealed partial class TrainingEnv
             List<Vector3> spans = activeField.SpansInRange(450f, 2400f, limit: 256);
             if (spans.Count > 0)
             {
-                int off = _rng.Next(spans.Count);
+                int off = ActiveScenarioRng.Next(spans.Count);
                 int maxChecks = Math.Min(spans.Count, 64);
                 for (int i = 0; i < maxChecks; i++)
                 {
@@ -1643,16 +1713,26 @@ public sealed partial class TrainingEnv
         Vector3 spawn = _course.Spawn;
         a.CircuitIsHardDraw = false;
 
+        Random rng = ActiveScenarioRng;
         // Wave 11 R3 (training-only, strictly OFF in BenchMode & eval): allocate 30% of training circuits
         // to validated routes containing >= 160 qu elevation changes, water exits, or tight constrained turns,
         // including approach and departure legs while keeping the 96-qu swept checkpoint gate unchanged.
         bool built = false;
         if (IsTrainingCurriculumActive)
         {
-            float hardCircuitChance = Math.Clamp(ReadTrainingCvar("bot_neural_s11_hard_circuit_chance", 0.30f), 0f, 1f);
-            if (hardCircuitChance > 0f && _rng.NextDouble() < hardCircuitChance)
+            bool wantHardCircuit;
+            if (_replayForcedHardSubtype.HasValue)
             {
-                int hardLegs = 3 + _rng.Next(3);
+                wantHardCircuit = _replayForcedHardSubtype.Value == ReplayHardSubtype.S11HardCircuit;
+            }
+            else
+            {
+                float hardCircuitChance = Math.Clamp(ReadTrainingCvar("bot_neural_s11_hard_circuit_chance", 0.30f), 0f, 1f);
+                wantHardCircuit = hardCircuitChance > 0f && rng.NextDouble() < hardCircuitChance;
+            }
+            if (wantHardCircuit)
+            {
+                int hardLegs = 3 + rng.Next(3);
                 if (BuildDifficultCircuit(map, hardLegs, plan, out spawn))
                 {
                     built = true;
@@ -1669,7 +1749,7 @@ public sealed partial class TrainingEnv
 
         if (!built)
         {
-            int legs = 3 + _rng.Next(3); // 3..5 ordered legs
+            int legs = 3 + rng.Next(3); // 3..5 ordered legs
             if (!BuildRandomCircuit(map, legs, useSharedEpisodeRoute, plan, out spawn))
                 throw new InvalidOperationException(
                     $"Stage 11 failed to construct a verified >=3-leg circuit on map '{map.Name}'");
@@ -1680,9 +1760,9 @@ public sealed partial class TrainingEnv
         a.Target = plan.Current.GoalPos;
         a.Distance = plan.CurrentField!;
         a.NextDistance = plan.LookaheadNextField;
-        a.WeaponPermit = _rng.NextDouble() < _cfg.WeaponChance;
+        a.WeaponPermit = rng.NextDouble() < _cfg.WeaponChance;
         a.PermitFlipStep = -1;
-        a.Urgency = _evalPolicy is null ? 0.7f + (float)_rng.NextDouble() * 0.3f : 1f;
+        a.Urgency = _evalPolicy is null ? 0.7f + (float)rng.NextDouble() * 0.3f : 1f;
         a.ArrivalMode = ArrivalSemantic.PassThrough;
         a.StopAtGoal = false;
     }
@@ -1763,7 +1843,7 @@ public sealed partial class TrainingEnv
         if (anchorCount < 4)
             return false;
 
-        int bOff = _rng.Next(anchorCount);
+        int bOff = ActiveScenarioRng.Next(anchorCount);
         int maxCoreChecks = Math.Min(anchorCount, 32);
 
         for (int bi = 0; bi < maxCoreChecks; bi++)
@@ -1773,7 +1853,7 @@ public sealed partial class TrainingEnv
             NavDistanceField dfB = GetCircuitDistanceField(map.Field, coreB);
             if (dfB.ReachedSpans < 32) continue;
 
-            int aOff = _rng.Next(anchorCount);
+            int aOff = ActiveScenarioRng.Next(anchorCount);
             int maxAChecks = Math.Min(anchorCount, 24);
             for (int ai = 0; ai < maxAChecks; ai++)
             {
@@ -1790,7 +1870,7 @@ public sealed partial class TrainingEnv
                 // Find validated approach spawn -> coreA (leg 0 = approach leg).
                 Vector3 approachSpawn = Vector3.Zero;
                 bool foundSpawn = false;
-                int sOff = _rng.Next(anchorCount);
+                int sOff = ActiveScenarioRng.Next(anchorCount);
                 for (int si = 0; si < anchorCount; si++)
                 {
                     Vector3 rawS = map.Anchors[(sOff + si) % anchorCount];
@@ -1815,7 +1895,7 @@ public sealed partial class TrainingEnv
                 for (int leg = 2; leg < targetLegs; leg++)
                 {
                     bool foundNext = false;
-                    int cOff = _rng.Next(anchorCount);
+                    int cOff = ActiveScenarioRng.Next(anchorCount);
                     for (int ci = 0; ci < anchorCount; ci++)
                     {
                         Vector3 rawC = map.Anchors[(cOff + ci) % anchorCount];
@@ -1875,7 +1955,7 @@ public sealed partial class TrainingEnv
         // Pick a hull/floor-validated reachable spawn anchor ~450..1600 qu from P1 (scan all anchors if needed).
         bool foundSpawn = false;
         int n = map.Anchors.Count;
-        int startOff = n > 0 ? _rng.Next(n) : 0;
+        int startOff = n > 0 ? ActiveScenarioRng.Next(n) : 0;
         for (int pass = 0; pass < 2 && !foundSpawn; pass++)
         {
             float minD = pass == 0 ? 450f : 250f;
@@ -1938,13 +2018,13 @@ public sealed partial class TrainingEnv
 
             if (firstField is null)
             {
-                int seedOff = _rng.Next(anchorCount);
+                int seedOff = ActiveScenarioRng.Next(anchorCount);
                 for (int i = 0; i < anchorCount && firstField is null; i++)
                 {
                     Vector3 rawS = map.Anchors[(seedOff + i) % anchorCount];
                     if (!TryValidateCircuitPoint(map.Field, rawS, out Vector3 sCand)) continue;
 
-                    int tOff = _rng.Next(anchorCount);
+                    int tOff = ActiveScenarioRng.Next(anchorCount);
                     for (int j = 0; j < Math.Min(anchorCount, 32); j++)
                     {
                         Vector3 rawT = map.Anchors[(tOff + j) % anchorCount];
@@ -1972,7 +2052,7 @@ public sealed partial class TrainingEnv
             for (int leg = 1; leg < targetLegs; leg++)
             {
                 bool found = false;
-                int scanOff = _rng.Next(anchorCount);
+                int scanOff = ActiveScenarioRng.Next(anchorCount);
 
                 // Pass 0: preferred medium leg length [500..2600 qu]; Pass 1: wider valid leg [250..4500 qu].
                 for (int pass = 0; pass < 2 && !found; pass++)
@@ -2059,7 +2139,7 @@ public sealed partial class TrainingEnv
         // 1. Preferred randomized release target in [500..1800 qu] from settledStop.
         for (int attempt = 0; attempt < 24 && anchorCount > 0; attempt++)
         {
-            Vector3 rawCand = map.Anchors[_rng.Next(anchorCount)];
+            Vector3 rawCand = map.Anchors[ActiveScenarioRng.Next(anchorCount)];
             if (!TryValidateS12Anchor(map.Field, rawCand, out Vector3 cand)) continue;
             if (!MapCourseSource.TargetIsTouchable(map.Field, cand)) continue;
             NavDistanceField df = _mapSource!.GetOrBuildCachedDistanceField(map.Field, cand);
@@ -2142,7 +2222,7 @@ public sealed partial class TrainingEnv
         if ((bestStopDist is null || bestReleaseDist is null) && map.Anchors.Count >= 2)
         {
             int n = map.Anchors.Count;
-            int offset = _rng.Next(n);
+            int offset = ActiveScenarioRng.Next(n);
             for (int si = 0; si < n && bestStopDist is null; si++)
             {
                 if (!TryValidateS12Anchor(map.Field, map.Anchors[(offset + si) % n], out Vector3 settledStop))
@@ -2192,8 +2272,9 @@ public sealed partial class TrainingEnv
         a.Distance = bestStopDist;
         a.NextDistance = null; // Stop objective never looks past the stop post.
 
+        Random rng = ActiveScenarioRng;
         a.Phase = HoldPhase.Approach;
-        a.ApproachUrgency = _evalPolicy is null ? 0.7f + (float)_rng.NextDouble() * 0.3f : 0.85f;
+        a.ApproachUrgency = _evalPolicy is null ? 0.7f + (float)rng.NextDouble() * 0.3f : 0.85f;
         a.Urgency = a.ApproachUrgency;
         a.StopAtGoal = true;
         a.ArrivalMode = ArrivalSemantic.Stop;
@@ -2209,8 +2290,26 @@ public sealed partial class TrainingEnv
         a.S12InitialLiftZ = 0f;
         if (IsTrainingCurriculumActive)
         {
-            double s12Roll = _rng.NextDouble();
-            if (s12Roll < 0.25)
+            S12StartKind requestedS12 = S12StartKind.Ordinary;
+            if (_replayForcedHardSubtype.HasValue)
+            {
+                requestedS12 = _replayForcedHardSubtype.Value switch
+                {
+                    ReplayHardSubtype.S12RingBrake => S12StartKind.RingBrake,
+                    ReplayHardSubtype.S12HighSpeedGrounded => S12StartKind.HighSpeedGrounded,
+                    ReplayHardSubtype.S12HighSpeedAirborne => S12StartKind.HighSpeedAirborne,
+                    _ => S12StartKind.Ordinary,
+                };
+            }
+            else
+            {
+                double s12Roll = rng.NextDouble();
+                if (s12Roll < 0.25) requestedS12 = S12StartKind.RingBrake;
+                else if (s12Roll < 0.45) requestedS12 = S12StartKind.HighSpeedGrounded;
+                else if (s12Roll < 0.60) requestedS12 = S12StartKind.HighSpeedAirborne;
+            }
+
+            if (requestedS12 == S12StartKind.RingBrake)
             {
                 if (TryFindValidatedS12RingSpawn(map.Field, bestStop, bestStopDist, out Vector3 ringSpawn))
                 {
@@ -2224,7 +2323,7 @@ public sealed partial class TrainingEnv
                         a.ApproachUrgency, onGround: true, horizSpeed: 0f);
                 }
             }
-            else if (s12Roll < 0.45)
+            else if (requestedS12 == S12StartKind.HighSpeedGrounded)
             {
                 if (TryFindValidatedS12HighSpeedApproachSpawn(map.Field, bestStop, bestStopDist, airborne: false,
                         out Vector3 fastSpawn, out Vector3 initVel, out float liftZ))
@@ -2236,7 +2335,7 @@ public sealed partial class TrainingEnv
                     a.Phase = HoldPhase.Approach;
                 }
             }
-            else if (s12Roll < 0.60)
+            else if (requestedS12 == S12StartKind.HighSpeedAirborne)
             {
                 if (TryFindValidatedS12HighSpeedApproachSpawn(map.Field, bestStop, bestStopDist, airborne: true,
                         out Vector3 fastSpawn, out Vector3 initVel, out float liftZ))
@@ -2261,9 +2360,9 @@ public sealed partial class TrainingEnv
         a.HadMeasuredDwellTickThisStep = false;
         a.DwellCompleted = false;
         a.DisplacementApplied = false;
-        a.DisplacementStep = !_cfg.BenchMode && _evalPolicy is null && tier == 2 && _rng.NextDouble() < 0.25 ? 1 : -1;
+        a.DisplacementStep = !_cfg.BenchMode && _evalPolicy is null && tier == 2 && rng.NextDouble() < 0.25 ? 1 : -1;
 
-        a.WeaponPermit = _rng.NextDouble() < 0.5;
+        a.WeaponPermit = rng.NextDouble() < 0.5;
         a.PermitFlipStep = -1;
     }
 
@@ -2272,12 +2371,12 @@ public sealed partial class TrainingEnv
     {
         ringSpawn = Vector3.Zero;
         const int bearings = 16;
-        int startOff = _rng.Next(bearings);
+        int startOff = ActiveScenarioRng.Next(bearings);
         for (int i = 0; i < bearings; i++)
         {
             float ang = ((startOff + i) % bearings) * (MathF.Tau / bearings)
-                + (float)(_rng.NextDouble() * 0.25 - 0.125);
-            float rad = 38f + (float)_rng.NextDouble() * 98f; // (34, 140] qu
+                + (float)(ActiveScenarioRng.NextDouble() * 0.25 - 0.125);
+            float rad = 38f + (float)ActiveScenarioRng.NextDouble() * 98f; // (34, 140] qu
             Vector3 cand = settledStop + new Vector3(MathF.Cos(ang) * rad, MathF.Sin(ang) * rad, 0f);
             if (!TryValidateS12Anchor(field, cand, out Vector3 settled))
                 continue;
@@ -2306,15 +2405,15 @@ public sealed partial class TrainingEnv
         Vector3 mins = SpawnSystem.PlayerMins;
         Vector3 maxs = SpawnSystem.PlayerMaxs;
         const int bearings = 16;
-        int startOff = _rng.Next(bearings);
+        int startOff = ActiveScenarioRng.Next(bearings);
 
         for (int i = 0; i < bearings; i++)
         {
             float ang = ((startOff + i) % bearings) * (MathF.Tau / bearings)
-                + (float)(_rng.NextDouble() * 0.2 - 0.1);
+                + (float)(ActiveScenarioRng.NextDouble() * 0.2 - 0.1);
             float rad = airborne
-                ? 140f + (float)_rng.NextDouble() * 220f   // 140..360 qu
-                : 160f + (float)_rng.NextDouble() * 260f;  // 160..420 qu
+                ? 140f + (float)ActiveScenarioRng.NextDouble() * 220f   // 140..360 qu
+                : 160f + (float)ActiveScenarioRng.NextDouble() * 260f;  // 160..420 qu
             Vector3 cand = settledStop + new Vector3(MathF.Cos(ang) * rad, MathF.Sin(ang) * rad, 0f);
             if (!TryValidateS12Anchor(field, cand, out Vector3 settled))
                 continue;
@@ -2329,7 +2428,7 @@ public sealed partial class TrainingEnv
             if (!HasLocalStopLos(settled, settledStop, field))
                 continue;
             float candLift = airborne
-                ? 24f + (float)_rng.NextDouble() * 24f // 24..48 qu above settled floor
+                ? 24f + (float)ActiveScenarioRng.NextDouble() * 24f // 24..48 qu above settled floor
                 : 0f;
 
             // Verify unobstructed hull sweep, dense continuous standable floor support, and hurt-free
@@ -2339,9 +2438,9 @@ public sealed partial class TrainingEnv
 
             Vector3 dirXY = new(toStop.X / hDist, toStop.Y / hDist, 0f);
             float speedXY = airborne
-                ? 320f + (float)_rng.NextDouble() * 200f   // 320..520 qu/s
-                : 380f + (float)_rng.NextDouble() * 240f;  // 380..620 qu/s
-            float velZ = airborne ? -40f + (float)_rng.NextDouble() * 180f : 0f;
+                ? 320f + (float)ActiveScenarioRng.NextDouble() * 200f   // 320..520 qu/s
+                : 380f + (float)ActiveScenarioRng.NextDouble() * 240f;  // 380..620 qu/s
+            float velZ = airborne ? -40f + (float)ActiveScenarioRng.NextDouble() * 180f : 0f;
 
             approachSpawn = settled;
             initialVelocity = new Vector3(dirXY.X * speedXY, dirXY.Y * speedXY, velZ);
@@ -2697,7 +2796,7 @@ public sealed partial class TrainingEnv
                 ct.LateralAxis = new Vector3(-fwd.Y, fwd.X, 0f);
                 ct.OccludedOffset = ct.LateralAxis * 220f;
                 ct.Speed = ct.Kind == CombatScenarioKind.Crossing
-                    ? 180f + (float)_rng.NextDouble() * 200f
+                    ? 180f + (float)ActiveScenarioRng.NextDouble() * 200f
                     : 240f;
             }
         }
@@ -2793,15 +2892,15 @@ public sealed partial class TrainingEnv
 
         // Tier 1: 12 bearings around `near` at randomized radii in [minDist, maxDist].
         const int tier1Bearings = 12;
-        int start = _rng.Next(tier1Bearings);
+        int start = ActiveScenarioRng.Next(tier1Bearings);
         for (int pass = 0; pass < 2; pass++)
         {
             for (int b = 0; b < tier1Bearings; b++)
             {
                 float ang = baseYaw + ((start + b) % tier1Bearings) * (MathF.Tau / tier1Bearings);
                 float rad = pass == 0
-                    ? minDist + (float)_rng.NextDouble() * MathF.Max(1f, maxDist - minDist)
-                    : minDist * 0.65f + (float)_rng.NextDouble() * MathF.Max(1f, minDist * 0.6f);
+                    ? minDist + (float)ActiveScenarioRng.NextDouble() * MathF.Max(1f, maxDist - minDist)
+                    : minDist * 0.65f + (float)ActiveScenarioRng.NextDouble() * MathF.Max(1f, minDist * 0.6f);
                 Vector3 probe = near + new Vector3(MathF.Cos(ang) * rad, MathF.Sin(ang) * rad, 32f);
                 if (!_field.TrySampleBelow(probe, out FloorSpan span)) continue;
                 Vector3 cand = new(probe.X, probe.Y, span.FloorZ + NavDistanceField.OriginAboveFloor);
@@ -2831,7 +2930,7 @@ public sealed partial class TrainingEnv
         // Tier 3: radial ring directly around the learner's settled origin.
         ReadOnlySpan<float> ringRadii = stackalloc float[] { 192f, 288f, 384f, 144f, 512f };
         const int ringAngles = 16;
-        int ringStart = _rng.Next(ringAngles);
+        int ringStart = ActiveScenarioRng.Next(ringAngles);
         for (int ri = 0; ri < ringRadii.Length; ri++)
         {
             float rad = ringRadii[ri];
@@ -2850,7 +2949,7 @@ public sealed partial class TrainingEnv
         if (_currentMap is not null && _currentMap.Anchors.Count > 0)
         {
             int n = _currentMap.Anchors.Count;
-            int offset = _rng.Next(n);
+            int offset = ActiveScenarioRng.Next(n);
             for (int i = 0; i < n; i++)
             {
                 Vector3 anchor = _currentMap.Anchors[(offset + i) % n];
@@ -3297,22 +3396,30 @@ public sealed partial class TrainingEnv
 
         if (neuralOwnsCamera)
         {
-            r -= turnNorm * 0.0015f * dtScale;
-            if (a.HasPrevAction)
+            if (TraversalController.GazeEnabled && a.Loco.Traversal.OwnerMode == TraversalOwnerMode.OrdinaryTraversal)
             {
-                float yawAccel = (act.YawDelta - a.PrevYawDelta) / NeuralAction.MaxYawRate;
-                float pitchAccel = (act.PitchDelta - a.PrevPitchDelta) / NeuralAction.MaxPitchRate;
-                r -= (MathF.Abs(yawAccel) + MathF.Abs(pitchAccel)) * 0.003f * dtScale;
-
-                if (a.HasPrevNeuralAccel)
+                r -= 0.002f * a.Loco.TraversalDecisionMeanYawAccelNorm;
+                a.HasPrevNeuralAccel = false;
+            }
+            else
+            {
+                r -= turnNorm * 0.0015f * dtScale;
+                if (a.HasPrevAction)
                 {
-                    float yawJerk = MathF.Abs(yawAccel - a.PrevNeuralYawAccel);
-                    float pitchJerk = MathF.Abs(pitchAccel - a.PrevNeuralPitchAccel);
-                    r -= (yawJerk + pitchJerk) * 0.002f * dtScale;
+                    float yawAccel = (act.YawDelta - a.PrevYawDelta) / NeuralAction.MaxYawRate;
+                    float pitchAccel = (act.PitchDelta - a.PrevPitchDelta) / NeuralAction.MaxPitchRate;
+                    r -= (MathF.Abs(yawAccel) + MathF.Abs(pitchAccel)) * 0.003f * dtScale;
+
+                    if (a.HasPrevNeuralAccel)
+                    {
+                        float yawJerk = MathF.Abs(yawAccel - a.PrevNeuralYawAccel);
+                        float pitchJerk = MathF.Abs(pitchAccel - a.PrevNeuralPitchAccel);
+                        r -= (yawJerk + pitchJerk) * 0.002f * dtScale;
+                    }
+                    a.PrevNeuralYawAccel = yawAccel;
+                    a.PrevNeuralPitchAccel = pitchAccel;
+                    a.HasPrevNeuralAccel = true;
                 }
-                a.PrevNeuralYawAccel = yawAccel;
-                a.PrevNeuralPitchAccel = pitchAccel;
-                a.HasPrevNeuralAccel = true;
             }
         }
         else
@@ -3986,7 +4093,10 @@ public sealed partial class TrainingEnv
                     && validLos)
                 {
                     a.DisplacementApplied = true;
-                    if (TryFindSafeDisplacementDirection(p, _field, (float)(_rng.NextDouble() * Math.Tau), out Vector3 safeDir))
+                    float dispAngle = float.IsFinite(a.DisplacementBearing)
+                        ? a.DisplacementBearing
+                        : (float)(ActiveScenarioRng.NextDouble() * Math.Tau);
+                    if (TryFindSafeDisplacementDirection(p, _field, dispAngle, out Vector3 safeDir))
                         p.Velocity += safeDir * 200f;
                 }
 

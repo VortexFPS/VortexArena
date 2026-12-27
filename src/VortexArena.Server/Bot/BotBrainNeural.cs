@@ -699,7 +699,10 @@ public sealed partial class BotBrain
         // movement maneuver (never blindly refresh the commit deadline while switching or when already held).
         Weapon? invWeapon = Inventory.CurrentWeapon(bot);
         bool genuineSwitch = !ReferenceEquals(wanted, invWeapon);
-        bool newManeuver = !IsWeaponCommitActive(now) && (input.ButtonAttack1 || input.ButtonAttack2);
+        bool effectiveAttack = TraversalController.GazeEnabled
+            ? (input.ButtonAttack1 || (input.ButtonAttack2 && TraversalController.IsEffectiveMovementSecondary(bot, wanted)))
+            : (input.ButtonAttack1 || input.ButtonAttack2);
+        bool newManeuver = !IsWeaponCommitActive(now) && effectiveAttack;
 
         if (genuineSwitch)
         {
@@ -1217,7 +1220,8 @@ public sealed partial class BotBrain
 
             MovementInput ovInput = loco.Think(bot, ovIntent, svc.Field, svc.Features,
                 ovPreTurnView, now, thinkDt, Nav.MaxSpeed, traceFan: Cvars.Bool("bot_neural_tracefan"),
-                finalViewOverride: ovViewOverride);
+                finalViewOverride: ovViewOverride, tickDt: dt,
+                isCombatTracking: ovExpertAim, isSettledHold: ovSettled, recenterActive: _settleRecenterActive);
 
             Aim.ViewAngles = ovInput.ViewAngles;
 
@@ -1239,6 +1243,7 @@ public sealed partial class BotBrain
             if (!ovSettled && !ovExpertAim
                 && TryComputeGuardedRecenterMove(bot, in ovIntent, svc.Field, svc.Features, Aim.ViewAngles.Y, now, out Vector3 ovRecenterMove))
             {
+                loco.MarkRecenterOverride();
                 SettleGuardEngagedThinks++;
                 SettleGuardInterventions++;
                 _jumpTime = float.NegativeInfinity;
@@ -1332,7 +1337,8 @@ public sealed partial class BotBrain
         // ---- 4. run the policy (ToMoveValues projects into finalViewOverride when expert/guard owns view) ----
         MovementInput input = loco.Think(bot, intent, svc.Field, svc.Features,
             preTurnView, now, thinkDt, Nav.MaxSpeed, traceFan: Cvars.Bool("bot_neural_tracefan"),
-            finalViewOverride: finalViewOverride);
+            finalViewOverride: finalViewOverride, tickDt: dt,
+            isCombatTracking: combatTracking, isSettledHold: settled, recenterActive: _settleRecenterActive);
 
         if (_liveLegChangeCountdown > 0)
             _liveLegChangeCountdown--;
@@ -1418,6 +1424,7 @@ public sealed partial class BotBrain
         else if (!combatTracking
                  && TryComputeGuardedRecenterMove(bot, in intent, svc.Field, svc.Features, Aim.ViewAngles.Y, now, out Vector3 recenterMove))
         {
+            loco.MarkRecenterOverride();
             SettleGuardEngagedThinks++;
             SettleGuardInterventions++;
             finalMove = recenterMove;

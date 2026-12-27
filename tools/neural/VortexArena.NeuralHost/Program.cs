@@ -27,7 +27,7 @@ public static class Program
 
     /// <summary>Validate CLI flag combinations (exposed for unit tests of safety guards such as <c>--eval-held-out</c>).</summary>
     public static bool ValidateCliArgs(string[] args, out string? error)
-        => Options.Parse(args).Validate(out error);
+        => Options.Parse(args, applyExtraCvars: false).Validate(out error);
 
     private sealed class NoopNotificationSink : INotificationSink
     {
@@ -623,6 +623,11 @@ public static class Program
                             SendError(frames, TrainingEnv.SingleLearnerObjectiveStageError);
                             return 2;
                         }
+                        if (!string.IsNullOrWhiteSpace(opts.FailureReplayDir))
+                        {
+                            cfg.FailureReplayDir = opts.FailureReplayDir;
+                            cfg.FailureReplayHostId = opts.FailureReplayHost >= 0 ? opts.FailureReplayHost : 0;
+                        }
 
                         env = new TrainingEnv(cfg) { Log = m => Console.Error.WriteLine(m) };
                         agents = cfg.Agents;
@@ -772,6 +777,7 @@ public static class Program
                     }
 
                     case OpCode.Close:
+                        env?.Shutdown();
                         Console.Error.WriteLine("[neural-host] trainer closed");
                         return 0;
 
@@ -798,6 +804,10 @@ public static class Program
             try { frames.Write(OpCode.Error, Encoding.UTF8.GetBytes($"{e.GetType().Name}: {e.Message}")); }
             catch (IOException) { }
             return 3;
+        }
+        finally
+        {
+            env?.Shutdown();
         }
 
         return 0;
@@ -843,7 +853,7 @@ public static class Program
             PermitFlipChance = opts.Stage <= 3 || focusedMovement || opts.Stage >= 9 ? 0f : 0.35f,
             AimConstraintChance = opts.Stage <= 2 || focusedMovement || opts.Stage >= 9 ? 0f : 0.4f,
         };
-        var env = new TrainingEnv(cfg) { Log = m => Console.Error.WriteLine(m) };
+        PolicyNetwork? loadedPolicy = null;
         PolicyNetwork? benchPolicy = null;
         PolicyNetwork.Scratch[]? benchScratches = null;
         float[]? benchLogits = null;
@@ -862,6 +872,7 @@ public static class Program
                                         $"this build supports {NeuralObservation.Size}x{ActionSpace.Size} or legacy {NeuralObservation.LegacySize}x{ActionSpace.Size}");
                 return 1;
             }
+            loadedPolicy = net;
             if (opts.PolicyExternal)
             {
                 benchPolicy = net;
@@ -869,10 +880,6 @@ public static class Program
                 for (int i = 0; i < cfg.Agents; i++)
                     benchScratches[i] = new PolicyNetwork.Scratch(net);
                 benchLogits = new float[ActionSpace.Size];
-            }
-            else
-            {
-                env.SetEvalPolicy(net);
             }
             Console.Error.WriteLine($"[bench] policy '{net.Label}' ({net.ParameterCount:N0} parameters)" +
                                     (net.IsRecurrent ? $" v2 GRU({net.GruHiddenSize})" : "") +
@@ -885,7 +892,6 @@ public static class Program
         var dones = new byte[cfg.Agents];
         var truncated = new byte[cfg.Agents];
         var actions = new float[cfg.Agents * ActionEncoding.Size];
-        var rng = new Random(opts.Seed);
 
         Console.Error.WriteLine($"[bench] stage {cfg.Stage}, {cfg.Agents} agents, {cfg.TicksPerStep} ticks/step, " +
                                 $"trace fan {(cfg.TraceFan ? "on" : "off")}, obs {obsSize}, " +
@@ -893,30 +899,59 @@ public static class Program
                                 $"frame {(NeuralLocomotor.UseCorridorFrame ? "CORRIDOR" : "target")}" +
                                 (opts.EvalHeldOut ? ", HELD-OUT EVAL MAPS" : ""));
 
-        env.Reset(observations);
-        if (benchScratches is not null) ResetAllScratches(benchScratches);
-
-        // Warm-up so JIT and first-touch allocations stay outside measurement.
-        for (int i = 0; i < 60; i++)
+        // Wave 15 §3 Paired benchmark correction: perform JIT/first-touch warm-up inside a DISPOSABLE
+        // environment so policy-dependent warm-up completions can never advance the measured env's RNG
+        // or map deck. Reset SpawnSystem and recreate the measured TrainingEnv with the exact original seed.
         {
-            if (benchPolicy is not null) PolicyActions(benchPolicy, benchScratches!, benchLogits!, observations, actions, env, cfg.Agents);
-            else if (opts.Scripted) ForwardActions(actions, cfg.Agents, i);
-            else RandomActions(rng, actions, cfg.Agents);
-            env.Step(actions, observations, rewards, dones, truncated);
-            if (benchScratches is not null) ResetDoneScratches(benchScratches, dones, truncated);
-            if (env.AllDone())
+            var warmupCfg = new TrainingEnv.Config
             {
-                env.Reset(observations);
-                if (benchScratches is not null) ResetAllScratches(benchScratches);
+                Agents = cfg.Agents,
+                TicksPerStep = cfg.TicksPerStep,
+                MaxSteps = cfg.MaxSteps,
+                StuckReport = false,
+                CourseFilters = cfg.CourseFilters,
+                Stage = cfg.Stage,
+                Seed = cfg.Seed,
+                TraceFan = cfg.TraceFan,
+                DataRoot = cfg.DataRoot,
+                MapList = cfg.MapList,
+                AllowHeldOutForEvalOnly = cfg.AllowHeldOutForEvalOnly,
+                BenchMode = true,
+                RecordEpisodes = false,
+                WeaponChance = cfg.WeaponChance,
+                PermitFlipChance = cfg.PermitFlipChance,
+                AimConstraintChance = cfg.AimConstraintChance,
+            };
+            var warmupEnv = new TrainingEnv(warmupCfg) { Log = m => Console.Error.WriteLine(m) };
+            if (loadedPolicy is not null && !opts.PolicyExternal)
+                warmupEnv.SetEvalPolicy(loadedPolicy);
+            var warmupRng = new Random(opts.Seed);
+            warmupEnv.Reset(observations);
+            if (benchScratches is not null) ResetAllScratches(benchScratches);
+            for (int i = 0; i < 60; i++)
+            {
+                if (benchPolicy is not null) PolicyActions(benchPolicy, benchScratches!, benchLogits!, observations, actions, warmupEnv, cfg.Agents);
+                else if (opts.Scripted) ForwardActions(actions, cfg.Agents, i);
+                else RandomActions(warmupRng, actions, cfg.Agents);
+                warmupEnv.Step(actions, observations, rewards, dones, truncated);
+                if (benchScratches is not null) ResetDoneScratches(benchScratches, dones, truncated);
+                if (warmupEnv.AllDone())
+                {
+                    warmupEnv.Reset(observations);
+                    if (benchScratches is not null) ResetAllScratches(benchScratches);
+                }
             }
+            warmupEnv.Shutdown();
         }
 
-        // Reset environment + recurrent state after warm-up BEFORE clearing telemetry so timed
-        // measurement always begins at step 0 of a fresh episode and never clears counters mid-episode.
+        // Fresh deterministic streams + clean measured TrainingEnv starting at episode 0.
+        SpawnSystem.Reseed(0x5EED);
+        var rng = new Random(opts.Seed);
+        var env = new TrainingEnv(cfg) { Log = m => Console.Error.WriteLine(m) };
+        if (loadedPolicy is not null && !opts.PolicyExternal)
+            env.SetEvalPolicy(loadedPolicy);
         env.Reset(observations);
         if (benchScratches is not null) ResetAllScratches(benchScratches);
-
-        // Clear warm-up telemetry before timed measurement starts.
         env.ClearTelemetry();
 
         var sw = Stopwatch.StartNew();
@@ -1094,6 +1129,16 @@ public static class Program
                           $"friction_ticks_per_hop={FmtOrNa(tel.FrictionTicksPerHop, "F2")} " +
                           $"zero_loss_hop_pct={FmtOrNa(tel.ZeroLossHopPct, "F1")} " +
                           $"hops={tel.HopCount}");
+        Console.WriteLine($"[bench] traversal: pct_pitch_extreme={FmtOrNa(tel.PctPitchExtreme, "F2")} " +
+                          $"yaw_jerk_deg_s2={FmtOrNa(tel.YawJerkDegS2, "F1")} " +
+                          $"yaw_jerk_deg_s3={FmtOrNa(tel.YawJerkDegS3, "F1")} " +
+                          $"yaw_accel_p99={FmtOrNa(tel.YawAccelP99, "F1")} " +
+                          $"ord_speed_mean={FmtOrNa(tel.OrdSpeedMean, "F1")} " +
+                          $"ord_speed_p90={FmtOrNa(tel.OrdSpeedP90, "F1")} " +
+                          $"strafe_accel_eff={FmtOrNa(tel.StrafeAccelEff, "F3")} " +
+                          $"recovery_events={tel.RecoveryEvents} " +
+                          $"recovery_max_s={tel.RecoveryMaxSeconds:F3} " +
+                          $"recovery_exceeded_075={tel.RecoveryExceeded075}");
         if (opts.Stage == 9 || tel.CombatShotsFired > 0)
             Console.WriteLine($"[bench] combat: shots={tel.CombatShotsFired} hits={tel.CombatHits} dmg={tel.CombatDamageDealt:F1}");
         if (opts.Stage == 10)
@@ -1133,6 +1178,8 @@ public static class Program
             {
                 episode_id = r.EpisodeId,
                 agent_id = r.AgentId,
+                scenario_id = r.ScenarioId,
+                opening_obs_sha256 = r.OpeningObsSha256,
                 map = r.Map,
                 stage = r.Stage,
                 outcome = r.Outcome,
@@ -1164,6 +1211,7 @@ public static class Program
             };
         }
 
+        TrainingEnv.RawTelemetryExport rawTel = env.GetRawTelemetry();
         var payload = new
         {
             stage = ((CourseGenerator.Stage)opts.Stage).ToString(),
@@ -1176,6 +1224,7 @@ public static class Program
             checkpoint_speed_retention = tel.CheckpointSpeedRetention,
             checkpoint_speed_retention_samples = tel.CheckpointSpeedRetentionSamples,
             checkpoint_speed_retention_sum = tel.CheckpointSpeedRetentionSum,
+            telemetry_raw = rawTel,
             episodes,
         };
 
@@ -1345,6 +1394,9 @@ public static class Program
         public string? EpisodeJsonPath;
         public string DataRoot = "";
         public string MapList = "";
+        public string FailureReplayDir = "";
+        public int FailureReplayHost = -1;
+        public bool ReplayCvarRequested;
         public bool ShowHelp;
 
         public bool Validate(out string? error)
@@ -1354,6 +1406,35 @@ public static class Program
             {
                 error = TrainingEnv.SingleLearnerObjectiveStageError;
                 return false;
+            }
+            bool replayFlagged = !string.IsNullOrWhiteSpace(FailureReplayDir)
+                || FailureReplayHost >= 0
+                || ReplayCvarRequested
+                || (TrainingEnv.ExtraCvars.TryGetValue("bot_neural_failure_replay", out string? rVal)
+                    && float.TryParse(rVal, NumberStyles.Float, CultureInfo.InvariantCulture, out float rf)
+                    && rf != 0f);
+            if (BenchSteps > 0 && replayFlagged)
+            {
+                error = "--bench cannot be combined with failure replay (--failure-replay-dir, --failure-replay-host, or bot_neural_failure_replay!=0)";
+                return false;
+            }
+            if (EvalHeldOut && replayFlagged)
+            {
+                error = "--eval-held-out cannot be combined with failure replay";
+                return false;
+            }
+            if (replayFlagged && BenchSteps <= 0)
+            {
+                if (Agents != 1)
+                {
+                    error = "failure replay requires --agents 1 (single learner per host)";
+                    return false;
+                }
+                if (FailureReplayHost >= 0 && string.IsNullOrWhiteSpace(FailureReplayDir))
+                {
+                    error = "--failure-replay-host requires --failure-replay-dir PATH";
+                    return false;
+                }
             }
             if (EvalHeldOut)
             {
@@ -1421,12 +1502,16 @@ public static class Program
                               the same locomotor the live server uses
               --episode-json PATH
                               write per-episode structured JSON diagnostics after --bench finishes
+              --failure-replay-dir PATH
+                              training-only R4 per-host atomic mailbox directory (rejected with --bench)
+              --failure-replay-host N
+                              host index (0..N-1) for R4 mailbox directory (rejected with --bench)
               --help
 
             The trainer normally launches these; it lives in github.com/VortexFPS/NeuralBotLab.
             """;
 
-        public static Options Parse(string[] args)
+        public static Options Parse(string[] args, bool applyExtraCvars = true)
         {
             var o = new Options();
             for (int i = 0; i < args.Length; i++)
@@ -1463,9 +1548,23 @@ public static class Program
                     {
                         string kv = Next() ?? "";
                         int eq = kv.IndexOf('=');
-                        if (eq > 0) TrainingEnv.ExtraCvars[kv[..eq]] = kv[(eq + 1)..];
+                        if (eq > 0)
+                        {
+                            string key = kv[..eq];
+                            string val = kv[(eq + 1)..];
+                            if (applyExtraCvars)
+                                TrainingEnv.ExtraCvars[key] = val;
+                            if (string.Equals(key, "bot_neural_failure_replay", StringComparison.OrdinalIgnoreCase)
+                                && float.TryParse(val, NumberStyles.Float, CultureInfo.InvariantCulture, out float fv)
+                                && fv != 0f)
+                            {
+                                o.ReplayCvarRequested = true;
+                            }
+                        }
                         break;
                     }
+                    case "--failure-replay-dir": o.FailureReplayDir = Next() ?? ""; break;
+                    case "--failure-replay-host": o.FailureReplayHost = ParseInt(Next(), -1); break;
                     case "--debug": o.Debug = true; break;
                     case "--policy": o.PolicyPath = Next(); break;
                     case "--policy-external": o.PolicyExternal = true; break;

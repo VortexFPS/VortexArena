@@ -4893,7 +4893,7 @@ public sealed partial class NetGame : Node3D
         string model = ForgeTrialModel.Length > 0 ? ForgeTrialModel : MenuState.Cvars.GetString("_cl_playermodel");
         if (!SpawnSystem.IsForgeModel(model)) model = "";
         if (model == _lastForgeModel) return;
-        string command = "forge_model " + (model == "" ? "off" : model[SpawnSystem.ForgePrefix.Length..^4]);
+        string command = "forge_model " + (ForgeModels.IdOf(model) ?? "off");
         if (_serverWorld is not null)
         {
             if (LocalServerPlayer is null) return;
@@ -18349,11 +18349,15 @@ public sealed partial class NetGame : Node3D
         if (_assets is null || string.IsNullOrEmpty(e.Model)
             || e.Model.IndexOf("player", StringComparison.OrdinalIgnoreCase) < 0)
             return null;
-        // A Forge character whose pack is not installed here appears as the default player.
+        // A Forge character whose pack is not installed here appears as the default player, or as Xonotic's when
+        // that one cannot be made either (no Forge data).
         if (SpawnSystem.IsForgeModel(e.Model) && (_vfs?.Exists(e.Model) != true || _nonSkeletalPlayerModels.Contains(e.Model)))
-            return _unresolvableForcedModels.Contains(ForcedKey(SpawnSystem.DefaultPlayerModel, 0))
-                ? null
-                : StreamSkeletalInto(e, SpawnSystem.DefaultPlayerModel, 0, $"player#{e.Index}", forced: true);
+        {
+            foreach (string stand in new[] { SpawnSystem.DefaultPlayerModel, "models/player/erebus.iqm" })
+                if (stand != e.Model && _vfs?.Exists(stand) == true && !_unresolvableForcedModels.Contains(ForcedKey(stand, 0)))
+                    return StreamSkeletalInto(e, stand, 0, $"player#{e.Index}", forced: true);
+            return null;
+        }
         // A model the async resolve already settled as non-skeletal: behave like the old sync path's null
         // return so ClientWorld falls through to the MD3/static-prop attach.
         if (_nonSkeletalPlayerModels.Contains(e.Model))

@@ -2846,10 +2846,11 @@ public partial class ClientWorld : Node3D
 
     private ICvarService? _fcCvars;
     private int _fcCvarVer = int.MinValue;
-    private int _cvForcePlayerColors;
-    private int _cvForceMyColors;
-    private int _cvClColor;
-    private bool _cvForceUniqueColors;
+    private OtherPlayerSettings _others = new();
+    private static readonly OtherPlayerSettings NoForce = new();
+    // The forced model each player was last built with (null: their own), to tell when it is time to build again.
+    private readonly Dictionary<int, (string? Model, int Skin)> _builtForced = new();
+    private readonly List<Entity> _reforce = new();
 
     private void RefreshForceColorCvars()
     {
@@ -2857,10 +2858,7 @@ public partial class ClientWorld : Node3D
         if (cv is null)
         {
             _fcCvars = null;
-            _cvForcePlayerColors = 0;
-            _cvForceMyColors = 0;
-            _cvClColor = 0;
-            _cvForceUniqueColors = false;
+            _others = NoForce;
             return;
         }
         int ver = cv.ChangeVersion;
@@ -2868,10 +2866,29 @@ public partial class ClientWorld : Node3D
             return;
         _fcCvars = cv;
         _fcCvarVer = ver;
-        _cvForcePlayerColors = (int)CvarF("cl_forceplayercolors", 0f);
-        _cvForceMyColors = (int)CvarF("cl_forcemyplayercolors", 0f);
-        _cvClColor = (int)CvarF("_cl_color", 0f);
-        _cvForceUniqueColors = CvarF("cl_forceuniqueplayercolors", 0f) != 0f;
+        _others = OtherPlayerSettings.Read(cv.GetString);
+    }
+
+    /// <summary>The match as the forced-model and forced-colour rules see it. A client of somebody else's server is
+    /// not told its own team by the host, so it is read from the player's own entity.</summary>
+    private OtherPlayerMatch MatchOf(AppearanceContext ctx)
+    {
+        int team = ctx.MyTeam;
+        if (team == 0 && ctx.Teamplay && _entityNodes.TryGetValue(ctx.LocalNetId, out EntityNode? me) && me.Entity is { IsFreed: false } self)
+            team = (int)self.Team;
+        return new(ctx.Teamplay, ctx.Is1v1, ctx.TeamCount, team);
+    }
+
+    private static OtherPlayerState StateOf(Entity e, AppearanceContext ctx, int own) =>
+        new(e.Index, e.Index == ctx.LocalNetId, (int)e.Team, e.Model ?? "", (int)e.Skin, own);
+
+    /// <summary>Builds the players again whose forced model is another one now: a setting changed, or a team did.
+    /// Runs between frames, since the pass that notices is walking the players.</summary>
+    private void RebuildReforced()
+    {
+        foreach (Entity e in _reforce)
+            RebuildEntityModel(e);
+        _reforce.Clear();
     }
 
     private int ResolveForcedColormap(Entity e)
@@ -2885,6 +2902,9 @@ public partial class ClientWorld : Node3D
         if (ctx is null || e.ClassName == PlayerBody.ClassName)
             return packed != 0 ? packed : NormalizeTeamColormap(own);
 
+        RefreshForceColorCvars();
+        WatchForcedModel(e, ctx);
+
         // QC cl_survival.qc NET_HANDLE colormap override + ForcePlayercolors_Skip (CBC_ORDER_LAST): once a Survival
         // round is live/resolved, every known player wears the hardcoded survival palette — red if the client knows
         // them to be a hunter (own side mid-round; everyone at round end), green otherwise. This runs LAST in QC so
@@ -2895,20 +2915,33 @@ public partial class ClientWorld : Node3D
             return 1024 + (hunter ? SurvColorHunter : SurvColorPrey);
         }
 
-        RefreshForceColorCvars();
-        bool enabled = CsqcModelAppearance.ForcePlayerColorsEnabled(_cvForcePlayerColors, ctx.Is1v1, ctx.Teamplay, ctx.TeamCount, ctx.MyTeam);
-        bool isLocal = e.Index == ctx.LocalNetId;
-        // QC works in 1024+17*team colormap units; the port networks a team id, so map both sides to that form so
-        // the friend test (cm == 1024+17*myteam) reduces to (e.Team == myteam).
-        int cm = 1024 + 17 * own;
-        int forced = CsqcModelAppearance.ResolveForcedColormap(
-            enabled, _cvForceMyColors, _cvClColor, _cvForceUniqueColors, isLocal, ctx.Is1v1, ctx.Teamplay, ctx.MyTeam,
-            cm, ctx.PlayerLocalNum, e.Index, ctx.TeamCount);
         // playtest-bugs #8: `own` is Entity.Team = the NUM_TEAM_* color CODE (4/13/12/9), but ModelTint wants the
         // colormap nibble — normalize it (team codes → 1..4) so team PLAYERS tint the right color, not pink. A
         // forced (packed >=1024) colormap is already in colormap form, so it flows through untouched. Unforced,
         // the networked clientcolors (packed) win over the plain team nibble (#43 — FFA profile colors paint).
-        return forced != 0 ? forced : (packed != 0 ? packed : NormalizeTeamColormap(own));
+        OtherPlayerMatch match = MatchOf(ctx);
+        OtherPlayerState who = StateOf(e, ctx, packed != 0 ? packed : NormalizeTeamColormap(own));
+        (int colormap, ForcedRgbColor? color) = CsqcModelAppearance.ResolveOtherPlayerColor(_others, match, who);
+        // The outline and the brighter lights of an enemy, but not of one who paid for being unseen or is dead.
+        float glow = _others.EnemyGlow > 0f && CsqcModelAppearance.RelationOf(match, who) == PlayerRelation.Enemy
+            && !IsDeadModel(e) && !(e.StatusEffects.Count > 0 && HasStatusEffect(e, StatusEffectsCatalog.ByName("invisibility")))
+                ? _others.EnemyGlow : 0f;
+        return CsqcModelAppearance.Pack(colormap, color, glow);
+    }
+
+    /// <summary>Has a player built again when the model forced on them is no longer the one they were built with.</summary>
+    private void WatchForcedModel(Entity e, AppearanceContext ctx)
+    {
+        if (ForcedModelResolver is null || !e.ClassName.Equals("player", StringComparison.OrdinalIgnoreCase))
+            return;
+        (string? Model, int Skin) built = _builtForced.GetValueOrDefault(e.Index);
+        if (built.Model is null && !_others.ForcesModels)
+            return;
+        if (CsqcModelAppearance.ResolveOtherPlayerModel(_others, MatchOf(ctx), StateOf(e, ctx, 0)) == built || _reforce.Contains(e))
+            return;
+        if (_reforce.Count == 0)
+            Callable.From(RebuildReforced).CallDeferred();
+        _reforce.Add(e);
     }
 
     private static float Now() => Api.Services?.Clock?.Time ?? 0f;
@@ -3044,7 +3077,8 @@ public partial class ClientWorld : Node3D
     }
 
     /// <summary>
-    /// QC FORCEMODEL (csqcmodel_hooks.qc:204-235): when <c>cl_forcemyplayermodel</c> (for a friend) or
+    /// QC FORCEMODEL (csqcmodel_hooks.qc:204-235), with the "Other players" settings before it: when
+    /// <c>cl_forceenemy_model</c>, <c>cl_forceteam_model</c>, <c>cl_forcemyplayermodel</c> (for a friend) or
     /// <c>cl_forceplayermodels</c> is set and the forced model resolves, build THAT model+skin for the player
     /// entity and attach it, returning true. Returns false (the caller renders the entity's own model) when no
     /// force applies, the entity isn't a player, no <see cref="AppearanceProvider"/>/<see cref="ForcedModelResolver"/>
@@ -3061,15 +3095,16 @@ public partial class ClientWorld : Node3D
         if (ctx is null)
             return false;
 
-        string forceMyModel = Api.Services is null ? "" : Api.Cvars.GetString("cl_forcemyplayermodel");
-        bool hasForceMy = !string.IsNullOrEmpty(forceMyModel);
-        bool forceAll = CvarF("cl_forceplayermodels", 0f) != 0f;
+        RefreshForceColorCvars();
+        OtherPlayerMatch match = MatchOf(ctx);
+        OtherPlayerState who = StateOf(entity, ctx, 0);
+        (string? Model, int Skin) want = CsqcModelAppearance.ResolveOtherPlayerModel(_others, match, who);
+        _builtForced[entity.Index] = want;
         // The native server can still assign a stock model. Resolve a locally installed Forge
         // look for our own third-person body only, behind explicit friend and global overrides.
-        if (!forceAll && !hasForceMy && entity.Index == ctx.LocalNetId && Api.Services is not null
-            && CvarF("sv_defaultcharacter", 0f) == 0f)
+        if (want.Model is null && who.IsLocal && CvarF("sv_defaultcharacter", 0f) == 0f)
         {
-            string custom = Api.Cvars.GetString("_cl_playermodel");
+            string custom = _others.MyModel;
             if (SpawnSystem.IsForgeModel(custom) && !SpawnSystem.IsForgeModel(entity.Model)
                 && ForcedModelResolver(entity, custom, 0) is { } own)
             {
@@ -3077,32 +3112,18 @@ public partial class ClientWorld : Node3D
                 return true;
             }
         }
-        if (!hasForceMy && !forceAll)
-            return false; // no force-model cvar set → keep own (the common case)
 
-        // isfriend = teamplay ? (this entity's team == myteam) : islocalplayer (csqcmodel_hooks.qc:205-210).
-        bool isFriend = ctx.Teamplay ? ((int)entity.Team == ctx.MyTeam) : (entity.Index == ctx.LocalNetId);
-
-        // Try cl_forcemyplayermodel first (friend only), then cl_forceplayermodels (everyone) — mirroring the QC
-        // cascade. "good" = the forced resolver actually builds a node (the port's fexists analog).
-        if (hasForceMy && isFriend)
+        // A model that cannot be built gives way to the next in line (the port's fexists analog), down to their own.
+        List<string>? missing = null;
+        while (want.Model is { } model)
         {
-            int skin = (int)CvarF("cl_forcemyplayerskin", 0f);
-            if (ForcedModelResolver(entity, forceMyModel, skin) is { } myNode)
+            if (ForcedModelResolver(entity, model, want.Skin) is { } forced)
             {
-                AttachForcedNode(entity, node, myNode);
+                AttachForcedNode(entity, node, forced);
                 return true;
             }
-        }
-        if (forceAll)
-        {
-            string allModel = Api.Services is null ? "" : Api.Cvars.GetString("_cl_playermodel");
-            int allSkin = (int)CvarF("_cl_playerskin", 0f);
-            if (!string.IsNullOrEmpty(allModel) && ForcedModelResolver(entity, allModel, allSkin) is { } allNode)
-            {
-                AttachForcedNode(entity, node, allNode);
-                return true;
-            }
+            (missing ??= new()).Add(model);
+            want = CsqcModelAppearance.ResolveOtherPlayerModel(_others, match, who, m => !missing.Contains(m));
         }
         return false; // forced model(s) didn't resolve → fall through to the entity's own model
     }

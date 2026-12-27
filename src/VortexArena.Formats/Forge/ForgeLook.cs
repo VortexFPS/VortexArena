@@ -385,6 +385,48 @@ public static class ForgeLook
         return inks;
     }
 
+    /// <summary>The palettes of one sheet (<see cref="ForgeMesh.Armor"/>, <see cref="ForgeMesh.Garment"/> or
+    /// <see cref="ForgeMesh.Gear"/>), one for each of its slots.</summary>
+    public static ForgeInk[][] Inks(
+        string sheet,
+        ForgeOutfit? outfit,
+        ForgeSheet gear,
+        IReadOnlyDictionary<string, ForgeKitInfo> kits,
+        ForgeDesign d
+    )
+    {
+        if (sheet == ForgeMesh.Garment)
+            return [Inks(kits[outfit!.SuitId], d, "Undersuit")];
+        ForgeInk[][] Of(ForgeSheet s, string? all) =>
+            s.Ids.Select((id, slot) =>
+                    Inks(
+                        kits[all ?? (id.Length > 0 ? id : outfit?.SuitId ?? s.Ids.First(x => x.Length > 0))],
+                        d,
+                        s.Slots[slot]
+                    )
+                )
+                .ToArray();
+        return sheet == ForgeMesh.Gear ? Of(gear, GearLook(outfit)) : Of(outfit!.Plates, null);
+    }
+
+    /// <summary>Gear takes after the outfit it is worn with: the paint of its chest plate, or of the garment.</summary>
+    public static string? GearLook(ForgeOutfit? outfit) =>
+        outfit == null ? null
+        : outfit.Ids[1].Length > 0 ? outfit.Ids[1]
+        : outfit.SuitId;
+
+    /// <summary>The two masks of a picture as one: red always takes the player's colour, green only when it is a
+    /// team's (see ForgeSkinShader). Null when the picture has neither.</summary>
+    public static byte[]? PantsAndMarks(ForgePicture p)
+    {
+        if (p.Pants == null && p.Marks == null)
+            return null;
+        var both = new byte[p.Size * p.Size * 3];
+        for (int i = 0; i < p.Size * p.Size; i++)
+            (both[3 * i], both[3 * i + 1]) = (p.Pants?[i] ?? 0, p.Marks?[i] ?? 0);
+        return both;
+    }
+
     private static Vector3 Darker(Vector3 chosen, Vector3 dark, Vector3 main)
     {
         float Light(Vector3 c) => .2126f * c.X + .7152f * c.Y + .0722f * c.Z;

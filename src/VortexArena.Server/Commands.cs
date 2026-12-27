@@ -979,7 +979,7 @@ public sealed partial class Commands
         // QC the engine `color` command → SV_ChangeTeam (server/teamplay.qc:1340): in DP `color`/`topcolor`/
         // `bottomcolor` are engine-handled (host_cmd.c) and call SV_ChangeTeam, which only re-colors in a NON-team
         // game. The port routes it through the command bus so the clientcolors recolor is reachable.
-        Register("forge_model", "forge_model <pack id|off> — wear an installed character", CmdForgeModel);
+        Register("forge_model", "forge_model <character|pack id|off> — wear a Player Forge character: a built-in one by name, or an installed pack", CmdForgeModel);
         Register("name", "name <newname> — change your live player name", CmdName);
         Register("color", "color <pants> [shirt] — set your player color (FFA only)", CmdColor);
         Register("playermodel", "playermodel <model> — set your player model", CmdPlayermodel);
@@ -2276,7 +2276,8 @@ public sealed partial class Commands
 
         if (SpawnSystem.IsForgeModel(model))
         {
-            if (_world.PlayerAssetExists is { } exists
+            // Everybody can make the built-in characters, also when this server has no files for them.
+            if (!ForgeModels.IsBuiltin(model) && _world.PlayerAssetExists is { } exists
                 && (!exists(model) || !exists(model + "_0.txt") || !exists(model + ".framegroups")))
             {
                 ctx.Print("Player model unavailable on this server.");
@@ -2332,13 +2333,12 @@ public sealed partial class Commands
     {
         if (ctx.Caller is not { } player || ctx.ArgCount != 2)
         {
-            ctx.Print("usage: forge_model <pack id|off>");
+            ctx.Print("usage: forge_model <character|pack id|off>");
             return true;
         }
         string id = ctx.Arg(1);
-        string model = id == "off" ? "" : SpawnSystem.ForgePrefix + id + ".iqm";
-        if (model.Length > 0 && (!SpawnSystem.IsForgeModel(model)
-            || _world.PlayerAssetExists is not { } exists || !exists(model)
+        string? model = id == "off" ? "" : ForgeModels.FromId(id);
+        if (model is null || ForgeModels.IsPack(model) && (_world.PlayerAssetExists is not { } exists || !exists(model)
             || !exists(model + "_0.txt") || !exists(model + ".framegroups")))
         {
             ctx.Print("Player Forge pack unavailable on this server.");

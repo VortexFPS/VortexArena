@@ -598,7 +598,11 @@ void vertex() {
 
     /// <summary>Whether any player could wear a character made in the Player Forge.</summary>
     public static bool Installed() =>
-        Menu.MenuState.Vfs?.Find("models/player/forge_", "iqm").Any() == true;
+        Menu.MenuState.Vfs is { } files
+        && (
+            files.Find(Common.Gameplay.ForgeModels.BuiltinPrefix, "iqm").Any()
+            || files.Find(Common.Gameplay.ForgeModels.PackPrefix, "iqm").Any()
+        );
 
     /// <summary>The in-game shaders, unshaded and lit; <paramref name="clip"/> asks for the warpzone halves and
     /// <paramref name="cover"/> for the ones of <see cref="Clothes"/>.</summary>

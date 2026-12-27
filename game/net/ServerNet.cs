@@ -2833,13 +2833,19 @@ public sealed class ServerNet : IDisposable
             return;
         }
 
+        // Validate/sanitize the requested client name (strip emojis/PUA/controls and require minimum readable length).
+        string rawRequestedName = st.PendingName;
+        PlayerNameValidationResult nameCheck = PlayerNamePolicy.Validate(rawRequestedName);
+        string acceptedName = PlayerNamePolicy.EnsureValid(rawRequestedName, fallback: $"Player{peerId}");
+        bool nameWasAdjusted = !string.IsNullOrEmpty(rawRequestedName) && (!nameCheck.IsValid || !string.Equals(rawRequestedName, acceptedName, StringComparison.Ordinal));
+
         // admit: create the player on the world's client roster (spawns it via PutClientInServer).
         ClientManager.ClientInfo info;
         _peerInTransition = peerId;
         try
         {
             info = _world.Clients.ClientConnect(isBot: false,
-                netName: string.IsNullOrEmpty(st.PendingName) ? null : st.PendingName,
+                netName: acceptedName,
                 netAddress: st.IsLocalHost ? "local" : st.Address,
                 persistentId: st.IdentityFingerprint);
         }
@@ -2900,6 +2906,9 @@ public sealed class ServerNet : IDisposable
 
         // Offer this server's mod, if it has one. The offer itself goes out on the next PumpMods.
         _mods?.PeerAccepted(peerId, WallSeconds);
+
+        if (nameWasAdjusted)
+            SendPrint(peerId, $"^3Your name was adjusted to \"{info.Player.NetName}\" ({nameCheck.ErrorReason ?? "invalid player name"}).");
 
         GD.Print($"[ServerNet] peer {peerId} accepted as '{info.Player.NetName}' (netId {peerId}, id {st.IdentityFingerprint[..8]}).");
     }

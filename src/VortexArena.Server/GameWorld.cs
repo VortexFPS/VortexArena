@@ -1825,6 +1825,8 @@ public sealed class GameWorld
         PlayerStats.AccuracyProvider = CollectPlayerAccuracyStats;
         PlayerStats.ScoreColumnsProvider = CollectPlayerScoreColumns;
         PlayerStats.TeamScoreColumnsProvider = CollectTeamScoreColumns;
+        if (!TrainingMode && PlayerStats.ReportUploader is null)
+            PlayerStats.ReportUploader = PlayerStatsUploader.Create();
         PlayerStats.Init();
         Cvars.Set("serverflags", ServerFlags.Value);
         if (Teamplay.IsTeamGame)

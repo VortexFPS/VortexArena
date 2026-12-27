@@ -2343,16 +2343,21 @@ public sealed partial class Commands
         if (ctx.Caller is null) { ctx.Print("name is a client command"); return true; }
         if (ctx.ArgCount < 2) { ctx.Print($"name is \"{ctx.Caller.NetName}\""); return true; }
 
-        string raw = ctx.ArgTail(1).Replace("\r", "").Replace("\n", "").Trim();
-        if (raw.Length == 0) { ctx.Print("usage: name <newname>"); return true; }
-        if (raw.Length > 64) raw = raw[..64];
-
-        string oldName = ctx.Caller.NetName;
-        if (!string.Equals(oldName, raw, StringComparison.Ordinal))
+        string raw = ctx.ArgTail(1);
+        PlayerNameValidationResult check = PlayerNamePolicy.Validate(raw);
+        if (!check.IsValid)
         {
-            ctx.Caller.NetName = raw;
+            ctx.Print($"name rejected: {check.ErrorReason}");
+            return true;
+        }
+
+        string clean = check.Sanitized;
+        string oldName = ctx.Caller.NetName;
+        if (!string.Equals(oldName, clean, StringComparison.Ordinal))
+        {
+            ctx.Caller.NetName = clean;
             VortexArena.Common.Gameplay.Scoring.GameScores.MarkDirty();
-            ChatBroadcast?.Invoke($"^7{oldName}^7 is now known as {raw}^7");
+            ChatBroadcast?.Invoke($"^7{oldName}^7 is now known as {clean}^7");
         }
         return true;
     }

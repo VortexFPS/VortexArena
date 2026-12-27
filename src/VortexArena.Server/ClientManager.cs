@@ -215,7 +215,10 @@ public sealed class ClientManager
         // Build the player edict through the engine entity table so it gets a slot/index, then re-tag it as
         // a Player (the table's Spawn() yields a bare Entity; in this port a client IS a Player subclass, so
         // we construct the Player and register it into the same dense list the table manages).
-        Player p = new() { NetName = netName ?? (isBot ? "bot" : "player"), PersistentId = persistentId };
+        string resolvedName = isBot
+            ? (string.IsNullOrWhiteSpace(netName) ? "bot" : netName)
+            : PlayerNamePolicy.EnsureValid(netName, fallback: PlayerNamePolicy.DefaultFallbackName);
+        Player p = new() { NetName = resolvedName, PersistentId = persistentId };
         p.PlayerId = _nextPlayerId++;        // QC .playerid: a per-match unique id for the event log / stats
         p.NetAddress = isBot ? "bot" : netAddress ?? "";
         RegisterEntity(p);

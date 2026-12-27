@@ -39,6 +39,7 @@ public sealed partial class ProfilePage : VxPage
 
     // The character tab.
     private CvarLineEdit _name = null!;
+    private Label _nameError = null!;
     private VxItem _preview = null!;
     private VxButton _symbolButton = null!;
     private Control _symbols = null!;
@@ -88,6 +89,7 @@ public sealed partial class ProfilePage : VxPage
         if (_tab < 0) _tab = _legacyServer ? LegacyTab : CharacterTab;
         BuildTabBar();
         Open(_tab);
+        if (_tab == LegacyTab) _stats?.RefreshData();
     }
 
     private void BuildTabBar()
@@ -177,9 +179,21 @@ public sealed partial class ProfilePage : VxPage
     private void BuildName(VBoxContainer col)
     {
         col.AddChild(_preview = new VxItem(0f, 62f, PaintName) { FocusMode = FocusModeEnum.None, MouseFilter = MouseFilterEnum.Ignore });
-        _name = new CvarLineEdit("_cl_name") { PlaceholderText = Localization.Tr("Player"), MaxLength = MaxName, CustomMinimumSize = new Vector2(0f, Vx.F(44)), CaretBlink = true };
+        _name = new CvarLineEdit("_cl_name")
+        {
+            PlaceholderText = Localization.Tr("Player"),
+            MaxLength = MaxName,
+            CustomMinimumSize = new Vector2(0f, Vx.F(44)),
+            CaretBlink = true,
+            ShouldCommit = text => PlayerNamePolicy.Validate(text).IsValid,
+        };
+        _name.TextChanged += OnNameTextChanged;
         _name.TextSubmitted += _ => _name.ReleaseFocus();
+        _name.TreeEntered += () => UpdateNameValidation(_name.Text);
         col.AddChild(_name);
+        _nameError = Vx.Data("", Vx.Face.Body, 16f, Vx.Red, wrap: true);
+        _nameError.Visible = false;
+        col.AddChild(_nameError);
         col.AddChild(Vx.Gap(h: 10f));
 
         HBoxContainer inks = Vx.Row(5f);
@@ -216,6 +230,20 @@ public sealed partial class ProfilePage : VxPage
     /// <summary>What the game draws after this code.</summary>
     private static Color InkOf(string code) => MenuColorCodes.Segments(code + "x", Vx.White)[0].Color;
 
+    private void OnNameTextChanged(string text)
+    {
+        UpdateNameValidation(text);
+        _preview.QueueRedraw();
+    }
+
+    private void UpdateNameValidation(string text)
+    {
+        if (_nameError is null) return;
+        PlayerNameValidationResult check = PlayerNamePolicy.Validate(text);
+        _nameError.Visible = !check.IsValid;
+        _nameError.Text = check.IsValid ? "" : Localization.Tr(check.ErrorReason ?? "Invalid player name.");
+    }
+
     private void InkName(string code)
     {
         if (_fromCursor)
@@ -224,7 +252,18 @@ public sealed partial class ProfilePage : VxPage
             _name.Deselect();       // a selection would be replaced by the code
             _name.ApplyColorAtCaret(code);
         }
-        else VxServers.Save("_cl_name", NameColorCodes.Paint(_name.Text, code, MaxName));
+        else
+        {
+            string painted = NameColorCodes.Paint(_name.Text, code, MaxName);
+            if (PlayerNamePolicy.Validate(painted).IsValid)
+                VxServers.Save("_cl_name", painted);
+            else
+            {
+                _name.Text = painted;
+                UpdateNameValidation(painted);
+                _preview.QueueRedraw();
+            }
+        }
     }
 
     /// <summary>Every hue in a few shades, each as the code that comes nearest to it.</summary>
@@ -279,11 +318,13 @@ public sealed partial class ProfilePage : VxPage
         grid.AddThemeConstantOverride("h_separation", Vx.P(4));
         grid.AddThemeConstantOverride("v_separation", Vx.P(4));
         (_, int from, int to) = SymbolGroups[_symbolGroup];
+        int added = 0;
         for (int y = from; y <= to; y++)
             for (int c = 0; c < MenuPickerMath.CharmapColumns; c++)
             {
                 string ch = MenuPickerMath.CharmapCellToChar(new PickerCell(c, y));
-                if (ch.Length == 0) continue;
+                if (ch.Length == 0 || !PlayerNamePolicy.Validate("abc" + ch).IsValid) continue;
+                added++;
                 grid.AddChild(new VxItem(36f, 36f, x =>
                 {
                     x.DrawRect(x.Box, Vx.Light(x.Hot ? 0.28f : 0.08f));
@@ -292,7 +333,10 @@ public sealed partial class ProfilePage : VxPage
             }
         _symbols.AddChild(Vx.Pad(new VxSegment(Array.ConvertAll(SymbolGroups, g => g.Name), _symbolGroup,
             i => { _symbolGroup = i; Callable.From(FillSymbols).CallDeferred(); }, stretch: true, size: 17f, pad: 8f), 0f, 12f, 0f, 0f));
-        _symbols.AddChild(grid);
+        if (added == 0)
+            _symbols.AddChild(Vx.T("Special icon symbols and emojis are disabled in player names.", Vx.Face.Body, 16f, Vx.Muted, wrap: true));
+        else
+            _symbols.AddChild(grid);
     }
 
     private void BuildColors(VBoxContainer col)
@@ -733,6 +777,7 @@ public sealed partial class ProfilePage : VxPage
     private void Apply()
     {
         if (!_changed) return;
+        if (_name is not null && !PlayerNamePolicy.Validate(_name.Text).IsValid) return;
         _changed = false;
         _applied = Identity();
         if (VortexMenu.InMatch) MenuCommand.Run(DialogMultiplayerProfile.ApplyCommand);
@@ -754,7 +799,7 @@ public sealed partial class ProfilePage : VxPage
 
     private void PaintName(VxItem x)
     {
-        string name = MenuState.Cvars.GetString("_cl_name");
+        string name = _name is not null && _name.Text.Length > 0 ? _name.Text : MenuState.Cvars.GetString("_cl_name");
         float at = Vx.F(14), cy = x.Size.Y * 0.5f;
         x.DrawRect(x.Box, Vx.A(Vx.Ink, 0.55f));
         if (MenuColorCodes.Strip(name).Trim().Length == 0) name = Localization.Tr("Player");

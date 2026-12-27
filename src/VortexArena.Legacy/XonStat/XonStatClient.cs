@@ -115,14 +115,15 @@ public sealed class XonStatClient : IDisposable
                 bodyBytes,
                 "text/plain",
                 sig,
-                ct).ConfigureAwait(false);
+                ct,
+                accept: "text/plain, application/json;q=0.8").ConfigureAwait(false);
 
             if (postResult.IsSuccess && postResult.Value is { } rawReply)
             {
                 XonStatPlayerProfile? parsed = ParsePlayerMeResponse(rawReply, identity.Fingerprint);
                 if (parsed is not null)
                 {
-                    // If /player/me returned a player_id without full JSON weapons/recent games, enrich from /player/{id}.json.
+                    // If /player/me returned a player_id without full JSON weapons/recent games, enrich from /player/{id}.
                     if (parsed.PlayerId > 0 && parsed.Weapons.Count == 0 && parsed.RecentGames.Count == 0)
                     {
                         var full = await GetPlayerAsync(parsed.PlayerId, ct).ConfigureAwait(false);
@@ -140,7 +141,7 @@ public sealed class XonStatClient : IDisposable
             }
         }
 
-        // 2) Fallback: resolve player_id by crypto_idfp via /skill or /players.json?hashkey=...
+        // 2) Fallback: resolve player_id by crypto_idfp via /skill or /players?hashkey=...
         if (resolvedIdfp is null)
             return XonStatResult<XonStatPlayerProfile>.Fail("No player identity fingerprint (crypto_idfp) or local d0_blind_id key is available.");
 
@@ -159,15 +160,28 @@ public sealed class XonStatClient : IDisposable
 
         if (!resolvedPlayerId.HasValue)
         {
-            string lookupUrl = $"{BaseUrl}/players.json?hashkey={Uri.EscapeDataString(resolvedIdfp)}";
-            var lookup = await SendJsonAsync(lookupUrl, ct).ConfigureAwait(false);
-            if (lookup.IsSuccess && lookup.Value is { } doc)
+            var anySkill = await GetPlayerSkillAsync("", resolvedIdfp, ct).ConfigureAwait(false);
+            if (anySkill.IsSuccess && anySkill.Value is { Count: > 0 } anyEntries)
+                resolvedPlayerId = anyEntries.FirstOrDefault(e => e.PlayerId > 0)?.PlayerId;
+        }
+
+        if (!resolvedPlayerId.HasValue)
+        {
+            string escaped = Uri.EscapeDataString(resolvedIdfp);
+            foreach (string lookupUrl in new[] { $"{BaseUrl}/players?hashkey={escaped}", $"{BaseUrl}/players.json?hashkey={escaped}" })
             {
-                using (doc)
+                var lookup = await SendJsonAsync(lookupUrl, ct).ConfigureAwait(false);
+                if (lookup.IsSuccess && lookup.Value is { } doc)
                 {
-                    var players = ParsePlayerList(doc.RootElement);
-                    if (players.Count > 0 && players[0].PlayerId > 0)
-                        resolvedPlayerId = players[0].PlayerId;
+                    using (doc)
+                    {
+                        var players = ParsePlayerList(doc.RootElement);
+                        if (players.Count > 0 && players[0].PlayerId > 0)
+                        {
+                            resolvedPlayerId = players[0].PlayerId;
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -184,32 +198,158 @@ public sealed class XonStatClient : IDisposable
         return XonStatResult<XonStatPlayerProfile>.Ok(finalProfile);
     }
 
-    /// <summary>Fetches a player profile from <c>GET /player/{playerId}.json</c>.</summary>
+    /// <summary>Fetches a player profile from <c>GET /player/{playerId}</c> (with legacy <c>.json</c> fallback)
+    /// and enriches ratings, weapons, and recent games from the xonstat-go sub-endpoints when omitted.</summary>
     public async Task<XonStatResult<XonStatPlayerProfile>> GetPlayerAsync(int playerId, CancellationToken ct = default)
     {
         if (playerId <= 0)
             return XonStatResult<XonStatPlayerProfile>.Fail("Player ID must be positive.", 400);
 
-        string url = $"{BaseUrl}/player/{playerId.ToString(CultureInfo.InvariantCulture)}.json";
-        return await GetJsonCachedAsync(url, doc => ParsePlayerProfile(doc.RootElement, playerId), ct).ConfigureAwait(false);
+        string idStr = playerId.ToString(CultureInfo.InvariantCulture);
+        string cacheKey = $"player:{idStr}";
+        if (TryGetCached<XonStatPlayerProfile>(cacheKey, out var cached))
+            return XonStatResult<XonStatPlayerProfile>.Ok(cached!, fromCache: true);
+
+        string primaryUrl = $"{BaseUrl}/player/{idStr}";
+        string legacyUrl = $"{BaseUrl}/player/{idStr}.json";
+
+        var fetched = await SendJsonWithFallbackAsync(new[] { primaryUrl, legacyUrl }, ct).ConfigureAwait(false);
+        if (!fetched.IsSuccess || fetched.Value.Doc is null)
+            return XonStatResult<XonStatPlayerProfile>.Fail(fetched.ErrorMessage ?? "Request failed.", fetched.HttpStatusCode);
+
+        XonStatPlayerProfile profile;
+        using (fetched.Value.Doc)
+        {
+            try
+            {
+                profile = ParsePlayerProfile(fetched.Value.Doc.RootElement, playerId);
+            }
+            catch (Exception e) when (e is JsonException or FormatException or InvalidOperationException)
+            {
+                return XonStatResult<XonStatPlayerProfile>.Fail($"Failed to parse XonStat response: {e.Message}", fetched.HttpStatusCode);
+            }
+        }
+
+        // Live xonstat-go splits skill ratings, weapons, and recent games onto sub-endpoints rather than inlining them.
+        bool fromModernRoute = string.Equals(fetched.Value.Url, primaryUrl, StringComparison.Ordinal);
+        if (fromModernRoute)
+            profile = await EnrichModernPlayerProfileAsync(profile, idStr, ct).ConfigureAwait(false);
+
+        SetCached(cacheKey, profile);
+        return XonStatResult<XonStatPlayerProfile>.Ok(profile, fromCache: false, httpStatusCode: fetched.HttpStatusCode);
     }
 
-    /// <summary>Searches players by nickname via <c>GET /players.json?nick=...&amp;page=...</c>.</summary>
+    private async Task<XonStatPlayerProfile> EnrichModernPlayerProfileAsync(
+        XonStatPlayerProfile profile,
+        string idStr,
+        CancellationToken ct)
+    {
+        IReadOnlyList<XonStatGametypeStats> gametypes = profile.Gametypes;
+        IReadOnlyList<XonStatWeaponStats> weapons = profile.Weapons;
+        IReadOnlyList<XonStatGameSummary> recentGames = profile.RecentGames;
+
+        bool needsSkills = gametypes.All(g => g.Elo is null && g.Glicko is null && g.SkillMu is null);
+        Task<XonStatResult<JsonDocument>>? skillTask = needsSkills
+            ? SendJsonAsync($"{BaseUrl}/player/{idStr}/skill", ct)
+            : null;
+        Task<XonStatResult<JsonDocument>>? weaponsTask = weapons.Count == 0
+            ? SendJsonAsync($"{BaseUrl}/player/{idStr}/weapons", ct)
+            : null;
+        Task<XonStatResult<JsonDocument>>? gamesTask = recentGames.Count == 0
+            ? SendJsonAsync($"{BaseUrl}/games?player_id={idStr}", ct)
+            : null;
+
+        if (skillTask is not null)
+        {
+            var skillRes = await skillTask.ConfigureAwait(false);
+            if (skillRes.IsSuccess && skillRes.Value is { } sdoc)
+            {
+                using (sdoc)
+                {
+                    var skills = ParseSkillList(sdoc.RootElement, "overall");
+                    if (skills.Count > 0)
+                        gametypes = MergeSkillsIntoGametypes(gametypes, skills);
+                }
+            }
+        }
+
+        if (weaponsTask is not null)
+        {
+            var weapRes = await weaponsTask.ConfigureAwait(false);
+            if (weapRes.IsSuccess && weapRes.Value is { } wdoc)
+            {
+                using (wdoc)
+                {
+                    var parsedWeapons = ParsePlayerWeaponsEndpoint(wdoc.RootElement);
+                    if (parsedWeapons.Count > 0)
+                        weapons = parsedWeapons;
+                }
+            }
+        }
+
+        if (gamesTask is not null)
+        {
+            var gamesRes = await gamesTask.ConfigureAwait(false);
+            if (gamesRes.IsSuccess && gamesRes.Value is { } gdoc)
+            {
+                using (gdoc)
+                {
+                    var parsedGames = ParseGameList(gdoc.RootElement);
+                    if (parsedGames.Count > 0)
+                        recentGames = parsedGames;
+                }
+            }
+        }
+
+        if (ReferenceEquals(gametypes, profile.Gametypes)
+            && ReferenceEquals(weapons, profile.Weapons)
+            && ReferenceEquals(recentGames, profile.RecentGames))
+        {
+            return profile;
+        }
+
+        return new XonStatPlayerProfile
+        {
+            PlayerId = profile.PlayerId,
+            Nick = profile.Nick,
+            StrippedNick = profile.StrippedNick,
+            CryptoIdFp = profile.CryptoIdFp,
+            JoinedDate = profile.JoinedDate,
+            ActiveInd = profile.ActiveInd,
+            Overall = profile.Overall,
+            Gametypes = gametypes,
+            Weapons = weapons,
+            RecentGames = recentGames,
+            TopMaps = profile.TopMaps,
+        };
+    }
+
+    /// <summary>Searches players by nickname via <c>GET /players?nick=...</c> (with legacy <c>/players.json</c> fallback).</summary>
     public async Task<XonStatResult<IReadOnlyList<XonStatPlayerSummary>>> SearchPlayersAsync(
         string query,
         int page = 1,
         CancellationToken ct = default)
     {
         int safePage = Math.Max(1, page);
+        string pageStr = safePage.ToString(CultureInfo.InvariantCulture);
         string trimmed = (query ?? "").Trim();
-        string url = trimmed.Length == 0
-            ? $"{BaseUrl}/players.json?page={safePage.ToString(CultureInfo.InvariantCulture)}"
-            : $"{BaseUrl}/players.json?nick={Uri.EscapeDataString(trimmed)}&page={safePage.ToString(CultureInfo.InvariantCulture)}";
+        string modernUrl = trimmed.Length == 0
+            ? (safePage == 1 ? $"{BaseUrl}/players" : $"{BaseUrl}/players?page={pageStr}")
+            : (safePage == 1
+                ? $"{BaseUrl}/players?nick={Uri.EscapeDataString(trimmed)}"
+                : $"{BaseUrl}/players?nick={Uri.EscapeDataString(trimmed)}&page={pageStr}");
+        string legacyUrl = trimmed.Length == 0
+            ? $"{BaseUrl}/players.json?page={pageStr}"
+            : $"{BaseUrl}/players.json?nick={Uri.EscapeDataString(trimmed)}&page={pageStr}";
 
-        return await GetJsonCachedAsync(url, doc => ParsePlayerList(doc.RootElement), ct).ConfigureAwait(false);
+        return await GetJsonCachedWithFallbackAsync(
+            $"players:{trimmed}:{pageStr}",
+            new[] { modernUrl, legacyUrl },
+            doc => ParsePlayerList(doc.RootElement),
+            ct).ConfigureAwait(false);
     }
 
-    /// <summary>Fetches recent games from <c>GET /games.json</c> or <c>GET /player/{playerId}/games.json</c>.</summary>
+    /// <summary>Fetches recent games from <c>GET /games</c> (xonstat-go) with legacy <c>.json</c> fallback.</summary>
     public async Task<XonStatResult<IReadOnlyList<XonStatGameSummary>>> GetGamesAsync(
         string? gametype = null,
         int? playerId = null,
@@ -219,33 +359,98 @@ public sealed class XonStatClient : IDisposable
         CancellationToken ct = default)
     {
         int safePage = Math.Max(1, page);
-        var queryParams = new List<string> { $"page={safePage.ToString(CultureInfo.InvariantCulture)}" };
-        if (!string.IsNullOrWhiteSpace(gametype))
-            queryParams.Add($"type={Uri.EscapeDataString(gametype.Trim().ToLowerInvariant())}");
-        if (mapId is > 0)
-            queryParams.Add($"map_id={mapId.Value.ToString(CultureInfo.InvariantCulture)}");
-        if (serverId is > 0)
-            queryParams.Add($"server_id={serverId.Value.ToString(CultureInfo.InvariantCulture)}");
+        string pageStr = safePage.ToString(CultureInfo.InvariantCulture);
 
-        string path = playerId is > 0
+        var modernParams = new List<string>();
+        if (!string.IsNullOrWhiteSpace(gametype))
+            modernParams.Add($"game_type_cd={Uri.EscapeDataString(gametype.Trim().ToLowerInvariant())}");
+        if (playerId is > 0)
+            modernParams.Add($"player_id={playerId.Value.ToString(CultureInfo.InvariantCulture)}");
+        if (mapId is > 0)
+            modernParams.Add($"map_id={mapId.Value.ToString(CultureInfo.InvariantCulture)}");
+        if (serverId is > 0)
+            modernParams.Add($"server_id={serverId.Value.ToString(CultureInfo.InvariantCulture)}");
+        if (safePage > 1)
+            modernParams.Add($"page={pageStr}");
+        string modernUrl = modernParams.Count > 0
+            ? $"{BaseUrl}/games?{string.Join("&", modernParams)}"
+            : $"{BaseUrl}/games";
+
+        var legacyParams = new List<string> { $"page={pageStr}" };
+        if (!string.IsNullOrWhiteSpace(gametype))
+            legacyParams.Add($"type={Uri.EscapeDataString(gametype.Trim().ToLowerInvariant())}");
+        if (mapId is > 0)
+            legacyParams.Add($"map_id={mapId.Value.ToString(CultureInfo.InvariantCulture)}");
+        if (serverId is > 0)
+            legacyParams.Add($"server_id={serverId.Value.ToString(CultureInfo.InvariantCulture)}");
+        string legacyPath = playerId is > 0
             ? $"/player/{playerId.Value.ToString(CultureInfo.InvariantCulture)}/games.json"
             : "/games.json";
-        string url = $"{BaseUrl}{path}?{string.Join("&", queryParams)}";
+        string legacyUrl = $"{BaseUrl}{legacyPath}?{string.Join("&", legacyParams)}";
 
-        return await GetJsonCachedAsync(url, doc => ParseGameList(doc.RootElement), ct).ConfigureAwait(false);
+        string cacheKey = $"games:{gametype ?? ""}:{playerId}:{mapId}:{serverId}:{pageStr}";
+        return await GetJsonCachedWithFallbackAsync(
+            cacheKey,
+            new[] { modernUrl, legacyUrl },
+            doc => ParseGameList(doc.RootElement),
+            ct).ConfigureAwait(false);
     }
 
-    /// <summary>Fetches full match metadata, team scores, and scoreboard from <c>GET /game/{gameId}.json</c>.</summary>
+    /// <summary>Fetches full match metadata, team scores, and scoreboard from <c>GET /game/{gameId}</c>
+    /// (with legacy <c>.json</c> fallback and <c>/game/{gameId}/weapons</c> enrichment).</summary>
     public async Task<XonStatResult<XonStatGameDetail>> GetGameDetailAsync(int gameId, CancellationToken ct = default)
     {
         if (gameId <= 0)
             return XonStatResult<XonStatGameDetail>.Fail("Game ID must be positive.", 400);
 
-        string url = $"{BaseUrl}/game/{gameId.ToString(CultureInfo.InvariantCulture)}.json";
-        return await GetJsonCachedAsync(url, doc => ParseGameDetail(doc.RootElement, gameId), ct).ConfigureAwait(false);
+        string idStr = gameId.ToString(CultureInfo.InvariantCulture);
+        string cacheKey = $"game:{idStr}";
+        if (TryGetCached<XonStatGameDetail>(cacheKey, out var cached))
+            return XonStatResult<XonStatGameDetail>.Ok(cached!, fromCache: true);
+
+        string primaryUrl = $"{BaseUrl}/game/{idStr}";
+        string legacyUrl = $"{BaseUrl}/game/{idStr}.json";
+
+        var fetched = await SendJsonWithFallbackAsync(new[] { primaryUrl, legacyUrl }, ct).ConfigureAwait(false);
+        if (!fetched.IsSuccess || fetched.Value.Doc is null)
+            return XonStatResult<XonStatGameDetail>.Fail(fetched.ErrorMessage ?? "Request failed.", fetched.HttpStatusCode);
+
+        XonStatGameDetail detail;
+        using (fetched.Value.Doc)
+        {
+            try
+            {
+                detail = ParseGameDetail(fetched.Value.Doc.RootElement, gameId);
+            }
+            catch (Exception e) when (e is JsonException or FormatException or InvalidOperationException)
+            {
+                return XonStatResult<XonStatGameDetail>.Fail($"Failed to parse XonStat response: {e.Message}", fetched.HttpStatusCode);
+            }
+        }
+
+        // Enrich per-player weapon stats from /game/{id}/weapons when modern /game/{id} omitted them.
+        if (string.Equals(fetched.Value.Url, primaryUrl, StringComparison.Ordinal)
+            && detail.Players.Count > 0
+            && detail.Players.All(p => p.Weapons.Count == 0))
+        {
+            var weapRes = await SendJsonAsync($"{BaseUrl}/game/{idStr}/weapons", ct).ConfigureAwait(false);
+            if (weapRes.IsSuccess && weapRes.Value is { } wdoc)
+            {
+                using (wdoc)
+                {
+                    var byPlayer = ParseGameWeaponsEndpoint(wdoc.RootElement);
+                    if (byPlayer.Count > 0)
+                        detail = AttachGameWeapons(detail, byPlayer);
+                }
+            }
+        }
+
+        SetCached(cacheKey, detail);
+        return XonStatResult<XonStatGameDetail>.Ok(detail, fromCache: false, httpStatusCode: fetched.HttpStatusCode);
     }
 
-    /// <summary>Fetches gametype rankings from <c>GET /ranks/{gametype}.json?page=...</c>.</summary>
+    /// <summary>Fetches rankings via <c>/ranks/{gametype}</c> / <c>/ranks/{gametype}.json</c>, falling back to
+    /// <c>GET /topactive</c> on live xonstat-go instances where per-gametype rank endpoints were removed.</summary>
     public async Task<XonStatResult<IReadOnlyList<XonStatPlayerSummary>>> GetLeaderboardAsync(
         string gametype,
         int page = 1,
@@ -255,30 +460,52 @@ public sealed class XonStatClient : IDisposable
             return XonStatResult<IReadOnlyList<XonStatPlayerSummary>>.Fail("Gametype must not be empty.", 400);
 
         int safePage = Math.Max(1, page);
+        string pageStr = safePage.ToString(CultureInfo.InvariantCulture);
         string gt = gametype.Trim().ToLowerInvariant();
-        string url = $"{BaseUrl}/ranks/{Uri.EscapeDataString(gt)}.json?page={safePage.ToString(CultureInfo.InvariantCulture)}";
+        string startQuery = safePage > 1 ? $"?start={((safePage - 1) * 20).ToString(CultureInfo.InvariantCulture)}" : "";
 
-        return await GetJsonCachedAsync(url, doc => ParseLeaderboard(doc.RootElement), ct).ConfigureAwait(false);
+        return await GetJsonCachedWithFallbackAsync(
+            $"ranks:{gt}:{pageStr}",
+            new[]
+            {
+                $"{BaseUrl}/ranks/{Uri.EscapeDataString(gt)}?page={pageStr}",
+                $"{BaseUrl}/ranks/{Uri.EscapeDataString(gt)}.json?page={pageStr}",
+                $"{BaseUrl}/topactive{startQuery}",
+            },
+            doc => ParseLeaderboard(doc.RootElement),
+            ct).ConfigureAwait(false);
     }
 
-    /// <summary>Fetches tracked servers from <c>GET /servers.json?page=...</c>.</summary>
+    /// <summary>Fetches tracked servers from <c>GET /topservers</c> (xonstat-go) with legacy <c>/servers.json</c> fallback.</summary>
     public async Task<XonStatResult<IReadOnlyList<XonStatServerSummary>>> GetServersAsync(
         int page = 1,
         CancellationToken ct = default)
     {
         int safePage = Math.Max(1, page);
-        string url = $"{BaseUrl}/servers.json?page={safePage.ToString(CultureInfo.InvariantCulture)}";
-        return await GetJsonCachedAsync(url, doc => ParseServerList(doc.RootElement), ct).ConfigureAwait(false);
+        string pageStr = safePage.ToString(CultureInfo.InvariantCulture);
+        string startQuery = safePage > 1 ? $"?start={((safePage - 1) * 20).ToString(CultureInfo.InvariantCulture)}" : "";
+
+        return await GetJsonCachedWithFallbackAsync(
+            $"servers:{pageStr}",
+            new[] { $"{BaseUrl}/topservers{startQuery}", $"{BaseUrl}/servers.json?page={pageStr}" },
+            doc => ParseServerList(doc.RootElement),
+            ct).ConfigureAwait(false);
     }
 
-    /// <summary>Fetches tracked maps from <c>GET /maps.json?page=...</c>.</summary>
+    /// <summary>Fetches tracked maps from <c>GET /topmaps</c> (xonstat-go) with legacy <c>/maps.json</c> fallback.</summary>
     public async Task<XonStatResult<IReadOnlyList<XonStatMapSummary>>> GetMapsAsync(
         int page = 1,
         CancellationToken ct = default)
     {
         int safePage = Math.Max(1, page);
-        string url = $"{BaseUrl}/maps.json?page={safePage.ToString(CultureInfo.InvariantCulture)}";
-        return await GetJsonCachedAsync(url, doc => ParseMapList(doc.RootElement), ct).ConfigureAwait(false);
+        string pageStr = safePage.ToString(CultureInfo.InvariantCulture);
+        string startQuery = safePage > 1 ? $"?start={((safePage - 1) * 20).ToString(CultureInfo.InvariantCulture)}" : "";
+
+        return await GetJsonCachedWithFallbackAsync(
+            $"maps:{pageStr}",
+            new[] { $"{BaseUrl}/topmaps{startQuery}", $"{BaseUrl}/maps.json?page={pageStr}" },
+            doc => ParseMapList(doc.RootElement),
+            ct).ConfigureAwait(false);
     }
 
     /// <summary>Fetches player skill ratings from <c>GET /skill?game_type_cd=...&amp;hashkey=...</c>.</summary>
@@ -290,14 +517,65 @@ public sealed class XonStatClient : IDisposable
         if (string.IsNullOrWhiteSpace(cryptoIdfp))
             return XonStatResult<IReadOnlyList<XonStatSkillEntry>>.Fail("Player identity fingerprint (cryptoIdfp) must not be empty.", 400);
 
-        string gt = string.IsNullOrWhiteSpace(gametype) ? "dm" : gametype.Trim().ToLowerInvariant();
-        string url = $"{BaseUrl}/skill?game_type_cd={Uri.EscapeDataString(gt)}&hashkey={Uri.EscapeDataString(cryptoIdfp.Trim())}";
-        return await GetJsonCachedAsync(url, doc => ParseSkillList(doc.RootElement, gt), ct).ConfigureAwait(false);
+        string gt = (gametype ?? "").Trim().ToLowerInvariant();
+        string escapedIdfp = Uri.EscapeDataString(cryptoIdfp.Trim());
+        string url = gt.Length > 0
+            ? $"{BaseUrl}/skill?game_type_cd={Uri.EscapeDataString(gt)}&hashkey={escapedIdfp}"
+            : $"{BaseUrl}/skill?hashkey={escapedIdfp}";
+        return await GetJsonCachedAsync(url, doc => ParseSkillList(doc.RootElement, gt.Length > 0 ? gt : "overall"), ct).ConfigureAwait(false);
     }
 
     // ============================================================================================
     //  HTTP & Cache Plumbing
     // ============================================================================================
+
+    private async Task<XonStatResult<T>> GetJsonCachedWithFallbackAsync<T>(
+        string cacheKey,
+        string[] candidateUrls,
+        Func<JsonDocument, T> parser,
+        CancellationToken ct)
+    {
+        if (TryGetCached<T>(cacheKey, out T? cached))
+            return XonStatResult<T>.Ok(cached!, fromCache: true);
+
+        var fetched = await SendJsonWithFallbackAsync(candidateUrls, ct).ConfigureAwait(false);
+        if (!fetched.IsSuccess || fetched.Value.Doc is null)
+            return XonStatResult<T>.Fail(fetched.ErrorMessage ?? "Request failed.", fetched.HttpStatusCode);
+
+        using JsonDocument doc = fetched.Value.Doc;
+        try
+        {
+            T parsed = parser(doc);
+            SetCached(cacheKey, parsed!);
+            return XonStatResult<T>.Ok(parsed, fromCache: false, httpStatusCode: fetched.HttpStatusCode);
+        }
+        catch (Exception e) when (e is JsonException or FormatException or InvalidOperationException)
+        {
+            return XonStatResult<T>.Fail($"Failed to parse XonStat response: {e.Message}", fetched.HttpStatusCode);
+        }
+    }
+
+    private async Task<XonStatResult<(JsonDocument? Doc, string Url)>> SendJsonWithFallbackAsync(
+        string[] candidateUrls,
+        CancellationToken ct)
+    {
+        XonStatResult<JsonDocument>? lastFailure = null;
+        for (int i = 0; i < candidateUrls.Length; i++)
+        {
+            string url = candidateUrls[i];
+            var res = await SendJsonAsync(url, ct).ConfigureAwait(false);
+            if (res.IsSuccess && res.Value is not null)
+                return XonStatResult<(JsonDocument? Doc, string Url)>.Ok((res.Value, url), fromCache: false, httpStatusCode: res.HttpStatusCode);
+
+            lastFailure = res;
+            // Only fall back to legacy/alternate routes on HTTP 404 (route moved/renamed).
+            if (res.HttpStatusCode != 404)
+                break;
+        }
+        return XonStatResult<(JsonDocument? Doc, string Url)>.Fail(
+            lastFailure?.ErrorMessage ?? "XonStat request failed.",
+            lastFailure?.HttpStatusCode);
+    }
 
     private async Task<XonStatResult<T>> GetJsonCachedAsync<T>(
         string url,
@@ -326,12 +604,15 @@ public sealed class XonStatClient : IDisposable
 
     private async Task<XonStatResult<JsonDocument>> SendJsonAsync(string url, CancellationToken ct)
     {
-        var textResult = await SendTextAsync(HttpMethod.Get, url, null, null, null, ct).ConfigureAwait(false);
+        var textResult = await SendTextAsync(HttpMethod.Get, url, null, null, null, ct, accept: "application/json").ConfigureAwait(false);
         if (!textResult.IsSuccess || textResult.Value is null)
             return XonStatResult<JsonDocument>.Fail(textResult.ErrorMessage ?? "HTTP request failed.", textResult.HttpStatusCode);
 
-        if (string.IsNullOrWhiteSpace(textResult.Value))
+        string trimmed = textResult.Value.TrimStart();
+        if (trimmed.Length == 0)
             return XonStatResult<JsonDocument>.Fail("XonStat returned an empty response body.", textResult.HttpStatusCode);
+        if (trimmed[0] == '<')
+            return XonStatResult<JsonDocument>.Fail("XonStat returned HTML instead of JSON.", textResult.HttpStatusCode);
 
         try
         {
@@ -350,13 +631,16 @@ public sealed class XonStatClient : IDisposable
         byte[]? body,
         string? contentType,
         string? detachedSignature,
-        CancellationToken ct)
+        CancellationToken ct,
+        string? accept = null)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
 
         try
         {
             using var req = new HttpRequestMessage(method, url);
+            if (!string.IsNullOrEmpty(accept))
+                req.Headers.TryAddWithoutValidation("Accept", accept);
             if (!string.IsNullOrEmpty(detachedSignature))
                 req.Headers.TryAddWithoutValidation(D0BlindId.DetachedSignatureHeaderName, detachedSignature);
             if (body is not null)
@@ -430,7 +714,7 @@ public sealed class XonStatClient : IDisposable
     private static XonStatPlayerProfile? ParsePlayerMeResponse(string raw, string idfp)
     {
         string trimmed = raw.Trim();
-        if (trimmed.Length == 0)
+        if (trimmed.Length == 0 || trimmed[0] == '<')
             return null;
 
         if (trimmed[0] == '{')
@@ -583,14 +867,23 @@ public sealed class XonStatClient : IDisposable
             return acc;
         }
 
-        XonStatOverallStats? overall = null;
+        GametypeAccumulator? overallAcc = null;
+        GametypeAccumulator GetOverallAcc() => overallAcc ??= new GametypeAccumulator("overall");
+        long? overallDmgDealt = null, overallDmgTaken = null;
+
+        void MergeOverallObj(JsonElement el)
+        {
+            GetOverallAcc().MergeStats(el);
+            overallDmgDealt ??= GetLong(el, "damage_given", "dmg_given", "dmg");
+            overallDmgTaken ??= GetLong(el, "damage_received", "dmg_taken", "dmgtaken");
+        }
 
         // Parse overall_stats (may be dict keyed by "overall"/"dm"/... OR flat object).
         if (TryProp(root, out var overallEl, "overall_stats") && overallEl.ValueKind == JsonValueKind.Object)
         {
             if (HasAnyProp(overallEl, "games", "wins", "kills", "deaths", "frags", "alivetime", "total_playing_time"))
             {
-                overall = ParseOverallStatsObject(overallEl);
+                MergeOverallObj(overallEl);
             }
             else
             {
@@ -598,21 +891,21 @@ public sealed class XonStatClient : IDisposable
                 {
                     if (prop.Value.ValueKind != JsonValueKind.Object) continue;
                     if (prop.Name.Equals("overall", StringComparison.OrdinalIgnoreCase))
-                        overall = ParseOverallStatsObject(prop.Value);
+                        MergeOverallObj(prop.Value);
                     else
                         GetOrAddGt(prop.Name).MergeStats(prop.Value);
                 }
             }
         }
 
-        // Parse games_played map if present (classic XonStat: {"overall": {...}, "dm": {...}}).
+        // Parse games_played map if present (xonstat-go puts games/wins/losses here and kills/deaths/time in overall_stats).
         if (TryProp(root, out var gpEl, "games_played") && gpEl.ValueKind == JsonValueKind.Object)
         {
             foreach (JsonProperty prop in gpEl.EnumerateObject())
             {
                 if (prop.Value.ValueKind != JsonValueKind.Object) continue;
                 if (prop.Name.Equals("overall", StringComparison.OrdinalIgnoreCase))
-                    overall ??= ParseOverallStatsObject(prop.Value);
+                    MergeOverallObj(prop.Value);
                 else
                     GetOrAddGt(prop.Name).MergeStats(prop.Value);
             }
@@ -672,8 +965,27 @@ public sealed class XonStatClient : IDisposable
                 recentGames.Add(ParseGameSummary(g));
         }
 
-        // Synthesize overall if omitted by endpoint.
-        if (overall is null)
+        // Build overall stats from merged overall_stats + games_played, or synthesize from per-gametype sums.
+        XonStatOverallStats overall;
+        if (overallAcc is not null)
+        {
+            XonStatGametypeStats built = overallAcc.Build();
+            overall = new XonStatOverallStats
+            {
+                Games = built.Games,
+                Wins = built.Wins,
+                Losses = built.Losses,
+                WinPct = built.WinPct,
+                Kills = built.Kills,
+                Deaths = built.Deaths,
+                Kdr = built.Kdr,
+                AliveTimeSeconds = built.AliveTimeSeconds,
+                FavoriteMap = built.FavoriteMap ?? (topMaps.Count > 0 ? topMaps[0].Name : null),
+                DamageDealt = overallDmgDealt,
+                DamageTaken = overallDmgTaken,
+            };
+        }
+        else
         {
             int g = GetInt(playerObj, "games_played", "games") ?? gtBuilders.Values.Sum(x => x.Games);
             int w = gtBuilders.Values.Sum(x => x.Wins);
@@ -883,7 +1195,7 @@ public sealed class XonStatClient : IDisposable
     private static XonStatWeaponStats ParseWeaponEntry(JsonElement el, string? fallbackCode)
     {
         string code = GetString(el, "weapon_cd", "weapon", "code") ?? fallbackCode ?? "";
-        string name = GetString(el, "weapon_name", "name", "desc") ?? XonStatText.WeaponDisplayName(code);
+        string name = GetString(el, "weapon_name", "weapon_cd_init_caps", "name", "desc") ?? XonStatText.WeaponDisplayName(code);
         long actual = GetLong(el, "actual", "acc_actual", "damage_actual") ?? 0;
         long max = GetLong(el, "max", "acc_max", "damage_max") ?? 0;
         long hit = GetLong(el, "hit", "cnt_hit", "hits") ?? 0;
@@ -891,7 +1203,7 @@ public sealed class XonStatClient : IDisposable
         int frags = GetInt(el, "frags", "kills") ?? 0;
         int games = GetInt(el, "games") ?? 0;
 
-        double? accPct = GetDouble(el, "accuracy_pct", "accuracy", "acc");
+        double? accPct = GetDouble(el, "accuracy_pct", "pct_accuracy", "accuracy", "acc");
         if (!accPct.HasValue)
         {
             if (max > 0) accPct = Math.Round(100.0 * actual / max, 1);
@@ -910,6 +1222,196 @@ public sealed class XonStatClient : IDisposable
             AccuracyPct = accPct.Value,
             Frags = frags,
             Games = games,
+        };
+    }
+
+    private static IReadOnlyList<XonStatGametypeStats> MergeSkillsIntoGametypes(
+        IReadOnlyList<XonStatGametypeStats> existing,
+        IReadOnlyList<XonStatSkillEntry> skills)
+    {
+        var byGt = existing.ToDictionary(g => g.Gametype, StringComparer.OrdinalIgnoreCase);
+        foreach (XonStatSkillEntry sk in skills)
+        {
+            if (string.IsNullOrWhiteSpace(sk.Gametype) || sk.Gametype.Equals("overall", StringComparison.OrdinalIgnoreCase))
+                continue;
+            string gt = sk.Gametype.Trim().ToLowerInvariant();
+            if (byGt.TryGetValue(gt, out XonStatGametypeStats? cur))
+            {
+                byGt[gt] = new XonStatGametypeStats
+                {
+                    Gametype = cur.Gametype,
+                    GametypeName = cur.GametypeName,
+                    Elo = cur.Elo ?? sk.Elo,
+                    Glicko = cur.Glicko,
+                    GlickoRd = cur.GlickoRd,
+                    SkillMu = cur.SkillMu ?? (sk.Mu > 0 ? sk.Mu : null),
+                    SkillSigma = cur.SkillSigma ?? (sk.Sigma > 0 ? sk.Sigma : null),
+                    Rank = cur.Rank ?? sk.Rank,
+                    RankMax = cur.RankMax,
+                    Percentile = cur.Percentile,
+                    Games = cur.Games,
+                    Wins = cur.Wins,
+                    Losses = cur.Losses,
+                    WinPct = cur.WinPct,
+                    Kills = cur.Kills,
+                    Deaths = cur.Deaths,
+                    Kdr = cur.Kdr,
+                    AliveTimeSeconds = cur.AliveTimeSeconds,
+                    FavoriteMap = cur.FavoriteMap,
+                };
+            }
+            else
+            {
+                byGt[gt] = new XonStatGametypeStats
+                {
+                    Gametype = gt,
+                    GametypeName = XonStatText.GametypeDisplayName(gt),
+                    Elo = sk.Elo,
+                    SkillMu = sk.Mu > 0 ? sk.Mu : null,
+                    SkillSigma = sk.Sigma > 0 ? sk.Sigma : null,
+                    Rank = sk.Rank,
+                };
+            }
+        }
+        return byGt.Values
+            .OrderByDescending(g => g.Games)
+            .ThenByDescending(g => g.Elo ?? g.Glicko ?? g.SkillMu ?? 0.0)
+            .ThenBy(g => g.Gametype, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+    }
+
+    /// <summary>Parses xonstat-go <c>GET /player/{id}/weapons</c> Chart.js payloads (<c>accuracy[].summary</c>
+    /// and <c>damage[].summary</c>) into per-weapon stats.</summary>
+    private static IReadOnlyList<XonStatWeaponStats> ParsePlayerWeaponsEndpoint(JsonElement root)
+    {
+        var accByCode = new Dictionary<string, (string Name, long Hit, long Fired, double? Acc, long Actual, long Max, int Frags)>(StringComparer.OrdinalIgnoreCase);
+
+        if (TryProp(root, out var accArr, "accuracy") && accArr.ValueKind == JsonValueKind.Array)
+        {
+            foreach (JsonElement item in accArr.EnumerateArray())
+            {
+                JsonElement src = TryProp(item, out var sum, "summary") && sum.ValueKind == JsonValueKind.Object ? sum : item;
+                string code = GetString(src, "weapon_cd", "weapon", "code") ?? GetString(item, "label") ?? "";
+                if (string.IsNullOrWhiteSpace(code)) continue;
+                string name = GetString(src, "weapon_cd_init_caps", "weapon_name", "name") ?? XonStatText.WeaponDisplayName(code);
+                long hit = GetLong(src, "hit", "cnt_hit") ?? 0;
+                long fired = GetLong(src, "fired", "cnt_fired") ?? 0;
+                double? pct = GetDouble(src, "pct_accuracy", "accuracy_pct", "accuracy");
+                accByCode.TryGetValue(code, out var cur);
+                accByCode[code] = (name, hit, fired, pct ?? cur.Acc, cur.Actual, cur.Max, cur.Frags);
+            }
+        }
+
+        if (TryProp(root, out var dmgArr, "damage") && dmgArr.ValueKind == JsonValueKind.Array)
+        {
+            foreach (JsonElement item in dmgArr.EnumerateArray())
+            {
+                JsonElement src = TryProp(item, out var sum, "summary") && sum.ValueKind == JsonValueKind.Object ? sum : item;
+                string code = GetString(src, "weapon_cd", "weapon", "code") ?? GetString(item, "label") ?? "";
+                if (string.IsNullOrWhiteSpace(code)) continue;
+                string name = GetString(src, "weapon_cd_init_caps", "weapon_name", "name") ?? XonStatText.WeaponDisplayName(code);
+                long actual = GetLong(src, "actual", "damage_actual") ?? 0;
+                long max = GetLong(src, "max", "damage_max") ?? 0;
+                int frags = GetInt(src, "frags", "kills") ?? 0;
+                accByCode.TryGetValue(code, out var cur);
+                accByCode[code] = (string.IsNullOrEmpty(cur.Name) ? name : cur.Name, cur.Hit, cur.Fired, cur.Acc, actual, max, frags);
+            }
+        }
+
+        var result = new List<XonStatWeaponStats>(accByCode.Count);
+        foreach (var (code, v) in accByCode)
+        {
+            double acc = v.Acc ?? (v.Max > 0 ? Math.Round(100.0 * v.Actual / v.Max, 1)
+                : v.Fired > 0 ? Math.Round(100.0 * v.Hit / v.Fired, 1) : 0.0);
+            result.Add(new XonStatWeaponStats
+            {
+                WeaponCode = code,
+                WeaponName = v.Name,
+                Actual = v.Actual,
+                Max = v.Max,
+                Hit = v.Hit,
+                Fired = v.Fired,
+                AccuracyPct = Math.Round(acc, 1),
+                Frags = v.Frags,
+            });
+        }
+        return result;
+    }
+
+    /// <summary>Parses xonstat-go <c>GET /game/{id}/weapons</c> Chart.js <c>damage_data[].richData[]</c> grouped by player_id.</summary>
+    private static Dictionary<int, List<XonStatWeaponStats>> ParseGameWeaponsEndpoint(JsonElement root)
+    {
+        var byPlayer = new Dictionary<int, List<XonStatWeaponStats>>();
+        if (!TryProp(root, out var dmgArr, "damage_data") || dmgArr.ValueKind != JsonValueKind.Array)
+            return byPlayer;
+
+        foreach (JsonElement series in dmgArr.EnumerateArray())
+        {
+            string? fallbackCode = GetString(series, "label");
+            if (!TryProp(series, out var rich, "richData") || rich.ValueKind != JsonValueKind.Array)
+                continue;
+            foreach (JsonElement entry in rich.EnumerateArray())
+            {
+                if (entry.ValueKind != JsonValueKind.Object) continue;
+                int pid = GetInt(entry, "player_id") ?? 0;
+                if (pid <= 0) continue;
+                XonStatWeaponStats w = ParseWeaponEntry(entry, fallbackCode);
+                if (w.Actual == 0 && w.Max == 0 && w.Frags == 0 && w.Fired == 0) continue;
+                if (!byPlayer.TryGetValue(pid, out var list))
+                    byPlayer[pid] = list = new List<XonStatWeaponStats>();
+                list.Add(w);
+            }
+        }
+        return byPlayer;
+    }
+
+    private static XonStatGameDetail AttachGameWeapons(
+        XonStatGameDetail detail,
+        Dictionary<int, List<XonStatWeaponStats>> byPlayer)
+    {
+        var updatedPlayers = new List<XonStatGamePlayerRow>(detail.Players.Count);
+        foreach (XonStatGamePlayerRow row in detail.Players)
+        {
+            if (row.Weapons.Count == 0 && row.PlayerId is { } pid && byPlayer.TryGetValue(pid, out var weapons))
+            {
+                updatedPlayers.Add(new XonStatGamePlayerRow
+                {
+                    PlayerId = row.PlayerId,
+                    Nick = row.Nick,
+                    StrippedNick = row.StrippedNick,
+                    Team = row.Team,
+                    Score = row.Score,
+                    Kills = row.Kills,
+                    Deaths = row.Deaths,
+                    Suicides = row.Suicides,
+                    AliveTimeSeconds = row.AliveTimeSeconds,
+                    AccuracyPct = row.AccuracyPct,
+                    EloBefore = row.EloBefore,
+                    EloDelta = row.EloDelta,
+                    Rank = row.Rank,
+                    Weapons = weapons,
+                });
+            }
+            else
+            {
+                updatedPlayers.Add(row);
+            }
+        }
+        return new XonStatGameDetail
+        {
+            GameId = detail.GameId,
+            Gametype = detail.Gametype,
+            GametypeName = detail.GametypeName,
+            MapName = detail.MapName,
+            MapId = detail.MapId,
+            ServerName = detail.ServerName,
+            ServerId = detail.ServerId,
+            StartDt = detail.StartDt,
+            DurationSeconds = detail.DurationSeconds,
+            PlayerCount = detail.PlayerCount,
+            Winner = detail.Winner,
+            TeamScores = detail.TeamScores,
+            Players = updatedPlayers,
         };
     }
 
@@ -1020,6 +1522,17 @@ public sealed class XonStatClient : IDisposable
             serverId ??= GetInt(srvObj, "server_id", "id");
         }
 
+        int? winnerTeam = GetInt(el, "winner_team", "winning_team");
+        if (winnerTeam is <= 0)
+            winnerTeam = null;
+
+        string? winner = GetString(el, "winner", "winner_nick");
+        // xonstat-go /game/{id} sets "winner": 0 (numeric 0) for FFA/unset; /games puts winning player's nick in "nick".
+        if (winner == "0")
+            winner = null;
+        if (string.IsNullOrEmpty(winner) && winnerTeam is null)
+            winner = GetString(el, "nick");
+
         return new XonStatGameSummary
         {
             GameId = GetInt(el, "game_id", "id") ?? 0,
@@ -1030,10 +1543,10 @@ public sealed class XonStatClient : IDisposable
             ServerName = serverName,
             ServerId = serverId,
             StartDt = GetDate(el, "start_dt", "create_dt", "create_date", "epoch"),
-            DurationSeconds = GetInt(el, "duration", "duration_sec") ?? 0,
+            DurationSeconds = GetInt(el, "duration_secs", "duration", "duration_sec") ?? 0,
             PlayerCount = GetInt(el, "player_count", "players", "num_players") ?? 0,
-            Winner = GetString(el, "winner", "winner_nick"),
-            WinnerTeam = GetInt(el, "winner_team", "winning_team"),
+            Winner = winner,
+            WinnerTeam = winnerTeam,
         };
     }
 
@@ -1072,25 +1585,45 @@ public sealed class XonStatClient : IDisposable
         }
 
         var teamScores = new List<XonStatGameTeamScore>();
-        if (TryProp(root, out var tsEl, "tstats", "team_scores", "teams") && tsEl.ValueKind == JsonValueKind.Array)
+        if (TryProp(root, out var tsEl, "tstats", "team_game_stats", "team_scores", "teams"))
         {
-            foreach (JsonElement t in tsEl.EnumerateArray())
+            if (tsEl.ValueKind == JsonValueKind.Array)
             {
-                if (t.ValueKind != JsonValueKind.Object) continue;
-                int teamNum = GetInt(t, "team", "team_id") ?? 0;
-                teamScores.Add(new XonStatGameTeamScore
+                foreach (JsonElement t in tsEl.EnumerateArray())
                 {
-                    Team = teamNum,
-                    TeamName = GetString(t, "team_name", "name") ?? XonStatText.TeamDisplayName(teamNum),
-                    Score = GetInt(t, "score", "total_score") ?? 0,
-                    Caps = GetInt(t, "caps"),
-                    Rounds = GetInt(t, "rounds"),
-                });
+                    if (t.ValueKind != JsonValueKind.Object) continue;
+                    int teamNum = GetInt(t, "team", "team_id") ?? 0;
+                    teamScores.Add(new XonStatGameTeamScore
+                    {
+                        Team = teamNum,
+                        TeamName = GetString(t, "team_name", "name") ?? XonStatText.TeamDisplayName(teamNum),
+                        Score = GetInt(t, "score", "total_score") ?? 0,
+                        Caps = GetInt(t, "caps"),
+                        Rounds = GetInt(t, "rounds"),
+                    });
+                }
+            }
+            else if (tsEl.ValueKind == JsonValueKind.Object)
+            {
+                foreach (JsonProperty prop in tsEl.EnumerateObject())
+                {
+                    if (prop.Value.ValueKind != JsonValueKind.Object) continue;
+                    int teamNum = GetInt(prop.Value, "team", "team_id")
+                        ?? (int.TryParse(prop.Name, NumberStyles.Integer, CultureInfo.InvariantCulture, out int k) ? k : 0);
+                    teamScores.Add(new XonStatGameTeamScore
+                    {
+                        Team = teamNum,
+                        TeamName = GetString(prop.Value, "team_name", "name") ?? XonStatText.TeamDisplayName(teamNum),
+                        Score = GetInt(prop.Value, "score", "total_score") ?? 0,
+                        Caps = GetInt(prop.Value, "caps"),
+                        Rounds = GetInt(prop.Value, "rounds"),
+                    });
+                }
             }
         }
 
         var players = new List<XonStatGamePlayerRow>();
-        if (TryProp(root, out var pgEl, "pgstats", "game_stats", "players") && pgEl.ValueKind == JsonValueKind.Array)
+        if (TryProp(root, out var pgEl, "player_game_stats", "pgstats", "game_stats", "players") && pgEl.ValueKind == JsonValueKind.Array)
         {
             foreach (JsonElement row in pgEl.EnumerateArray())
             {
@@ -1105,6 +1638,10 @@ public sealed class XonStatClient : IDisposable
                 else if (pid.HasValue && weaponsByPlayerId.TryGetValue(pid.Value, out var mapped))
                     rowWeapons = mapped;
 
+                long aliveSec = GetLong(row, "alivetime_ms") is { } ms
+                    ? ms / 1000L
+                    : (GetLong(row, "alivetime", "alive_time") ?? 0);
+
                 players.Add(new XonStatGamePlayerRow
                 {
                     PlayerId = pid,
@@ -1115,11 +1652,11 @@ public sealed class XonStatClient : IDisposable
                     Kills = GetInt(row, "kills") ?? 0,
                     Deaths = GetInt(row, "deaths") ?? 0,
                     Suicides = GetInt(row, "suicides") ?? 0,
-                    AliveTimeSeconds = GetLong(row, "alivetime", "alive_time") ?? 0,
+                    AliveTimeSeconds = aliveSec,
                     AccuracyPct = GetDouble(row, "accuracy_pct", "accuracy", "avg_acc"),
                     EloBefore = GetDouble(row, "elo_before", "prev_elo", "elo"),
                     EloDelta = GetDouble(row, "elo_delta", "elo_change"),
-                    Rank = GetInt(row, "rank", "scoreboardpos"),
+                    Rank = GetInt(row, "scoreboard_pos", "rank", "scoreboardpos"),
                     Weapons = rowWeapons,
                 });
             }

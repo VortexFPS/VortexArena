@@ -614,9 +614,15 @@ public partial class CvarLineEdit : LineEdit
         _updating = false;
     }
 
+    /// <summary>Optional gate invoked before writing edits to the cvar. Returning false keeps the draft in
+    /// the box so the user can finish editing while preventing invalid values from being saved.</summary>
+    public Func<string, bool>? ShouldCommit { get; set; }
+
     private void OnTextChanged(string newText)
     {
         if (_updating) return;
+        if (ShouldCommit is not null && !ShouldCommit(newText))
+            return;
         CvarUi.Cvars.Set(_cvar, newText);
         CvarUi.Cvars.MarkArchived(_cvar);
     }
@@ -634,8 +640,7 @@ public partial class CvarLineEdit : LineEdit
         string text = Text;
         Text = text[..caret] + s + text[caret..];   // setting Text doesn't raise TextChanged → write the cvar below
         CaretColumn = caret + s.Length;
-        CvarUi.Cvars.Set(_cvar, Text);
-        CvarUi.Cvars.MarkArchived(_cvar);
+        EmitSignal(SignalName.TextChanged, Text);
     }
 
     /// <summary>Apply a picker color using XonoticColorpicker_mouseDrag's caret rules.</summary>

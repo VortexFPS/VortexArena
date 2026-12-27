@@ -906,6 +906,9 @@ public sealed partial class Commands
         Register("allready", "allready — end warmup and start the match now", CmdAllReady);
         Register("resetmatch", "resetmatch — soft restart back to warmup, keeping teams", CmdResetMatch);
         Register("gametype", "gametype <mode> — change the active gametype", CmdGameType);
+        Register("votemode", "votemode <mode> [map] — end the match and play another mode, on this map or a given one", CmdVoteMode);
+        Register("sv_vote_menu_reload", "sv_vote_menu_reload — read the vote menu file again and send players the new menu",
+            ctx => { _world.VoteMenu.Reload(); ctx.Print(_world.VoteMenu.Menu is { } m ? $"vote menu: {m.AllTiles.Count()} votes in {m.Sections.Count} sections" : "vote menu: off (sv_vote_menu 0)"); return true; });
         Register("cointoss", "cointoss [a] [b] — broadcast a random coin flip", CmdCoinToss);
 
         // ---- teamplay admin (QC lockteams/unlockteams/shuffleteams/moveplayer/allspec/nospectators) ----
@@ -1267,13 +1270,13 @@ public sealed partial class Commands
             ctx.Print("usage: kick <player> [reason]");
             return true;
         }
-        Player? target = FindPlayerByName(ctx.Arg(1));
+        Player? target = FindKickTarget(ctx, out int next);
         if (target is null)
         {
-            ctx.Print($"no player matching \"{ctx.Arg(1)}\"");
+            ctx.Print($"no player matching \"{ctx.Arg(next - 1)}\"");
             return true;
         }
-        string reason = ctx.ArgTail(2);
+        string reason = ctx.ArgTail(next);
         if (KickHandler is not null)
         {
             KickHandler(target, reason);
@@ -1697,6 +1700,15 @@ public sealed partial class Commands
         Cvars.Set("gametype", ctx.Arg(1));
         _world.QueuedNextMap = string.IsNullOrEmpty(_world.MapName) ? _world.QueuedNextMap : _world.MapName;
         ctx.Print($"gametype will change to {ctx.Arg(1)} on the next map");
+        return true;
+    }
+
+    private bool CmdVoteMode(CommandContext ctx)
+    {
+        if (ctx.ArgCount < 2) { ctx.Print("usage: votemode <mode> [map]"); return true; }
+        string mode = ctx.Arg(1), map = ctx.Arg(2);
+        if (_world.ValidateVotedMode(mode, map, listedOnly: false) is { } refused) { ctx.Print(refused); return true; }
+        if (_world.PlayMode(mode, map) is { } next) ctx.Print($"next: {mode} on {next}");
         return true;
     }
 
@@ -3080,11 +3092,11 @@ public sealed partial class Commands
     private bool CmdKickBan(CommandContext ctx)
     {
         if (ctx.ArgCount < 2) { ctx.Print("usage: kickban <player> [bantime] [masksize] [reason]"); return true; }
-        Player? target = FindPlayerByName(ctx.Arg(1));
-        if (target is null) { ctx.Print($"no player matching \"{ctx.Arg(1)}\""); return true; }
-        float bantime = ctx.ArgCount >= 3 && ctx.ArgFloat(2) > 0f ? ctx.ArgFloat(2) : Cvars.FloatOr("g_ban_default_bantime", 5400f);
-        int masksize = ctx.ArgCount >= 4 ? (int)ctx.ArgFloat(3) : Cvars.Int("g_ban_default_masksize");
-        string reason = ctx.ArgCount >= 5 ? ctx.ArgTail(4) : "No reason provided";
+        Player? target = FindKickTarget(ctx, out int next);
+        if (target is null) { ctx.Print($"no player matching \"{ctx.Arg(next - 1)}\""); return true; }
+        float bantime = ctx.ArgCount > next && ctx.ArgFloat(next) > 0f ? ctx.ArgFloat(next) : Cvars.FloatOr("g_ban_default_bantime", 5400f);
+        int masksize = ctx.ArgCount > next + 1 ? (int)ctx.ArgFloat(next + 1) : Cvars.Int("g_ban_default_masksize");
+        string reason = ctx.ArgCount > next + 2 ? ctx.ArgTail(next + 2) : "No reason provided";
         _world.Bans.KickBanClient(target, bantime, masksize, reason);
         ctx.Print($"kickbanned {target.NetName}");
         return true;
@@ -4494,6 +4506,15 @@ public sealed partial class Commands
         Teams.Pink => "PINK",
         _ => "",
     };
+
+    /// <summary>Who a kick is for: a name, "#3", or "# 3", which is how a passed vote writes it (QC GetIndexedEntity).
+    /// <paramref name="next"/> is the first argument after it.</summary>
+    private Player? FindKickTarget(CommandContext ctx, out int next)
+    {
+        bool apart = ctx.Arg(1) == "#" && ctx.ArgCount > 2;
+        next = apart ? 3 : 2;
+        return FindPlayerByNameOrId(apart ? "#" + ctx.Arg(2) : ctx.Arg(1));
+    }
 
     private Player? FindPlayerByName(string name)
     {

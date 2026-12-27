@@ -1,975 +1,470 @@
+using System;
 using System.Collections.Generic;
 using Godot;
-using VortexArena.Common.Services;
+using VortexArena.Common.Gameplay;
+using VortexArena.Common.Voting;
+using VortexArena.Engine.Simulation;
+using VortexArena.Game.Menu;
+using VortexArena.Game.Menu.Vortex;
+using Face = VortexArena.Game.Menu.Vortex.Vx.Face;
 
 namespace VortexArena.Game.Hud;
 
 /// <summary>
-/// Map-vote panel — port of Base/.../qcsrc/client/mapvoting.qc <c>MapVote_Draw</c> (HUD panel #MAPVOTE,
-/// registered in hud.qh to <c>MapVote_Draw</c>). At the end of a match (intermission) the server offers a set
-/// of candidate maps (or gametypes) and the clients draw a grid of cells — one per candidate, each with its
-/// map name, current vote count and a thumbnail (the real Xonotic level-shot) — plus a big bold title
-/// ("Vote for a map") and a green seconds-remaining countdown (<c>mv_timeout - time</c>). Your own vote
-/// (<c>mv_ownvote</c>) is highlighted with a colored border (<c>hud_panel_mapvote_highlight_border</c>), the
-/// currently-selected cell pulses, and when voting ends the winner (<c>mv_winner</c>) is revealed (the winning
-/// thumbnail grows to the center) while the rest fade out (<c>mv_winner_alpha</c>).
-///
-/// The whole vote state is server-driven (the <c>mapvote</c> net entity), so the net/match layer pushes it
-/// here via <see cref="SetVote"/> and updates the live bits (<see cref="OwnVote"/>, <see cref="Selection"/>,
-/// <see cref="Winner"/>, <see cref="SetVotes"/>) — the same injection model as the other match panels. The
-/// panel computes the grid (best item aspect ratio, like QC <c>HUD_GetTableSize_BestItemAR</c>), draws each
-/// cell with its level-shot + name + count + highlight (QC <c>MapVote_DrawMapItem</c> /
-/// <c>GameTypeVote_DrawGameTypeItem</c>), the optional abstain "Don't care" line (QC
-/// <c>MapVote_DrawAbstain</c>), and the countdown.
-///
-/// Thumbnails are loaded by map pic name through <see cref="TextureCache"/> (the host's VfsResolver does the
-/// extension search + decode, exactly like the menu's map previews); a missing level-shot falls back to the
-/// shipped <c>nopreview_map</c> art, and finally to a colored placeholder swatch so a cell is never blank.
+/// The vote for the next map (or mode) after a match, HUD panel <c>mapvote</c>: a card with a picture for each map, and
+/// buttons for "again", "random" and "don't care". It takes the place of QC's <c>MapVote_Draw</c> and answers the same
+/// keys. The server decides everything on it (<see cref="MapVoteBallot"/>); where things stand and what the words say
+/// comes from <see cref="MapVoteBoard"/> and <see cref="MapVoteText"/>.
 /// </summary>
 public partial class MapVotePanel : HudPanel
 {
-    /// <summary>One vote candidate (QC <c>mv_entries[id]</c> / <c>mv_votes[id]</c> entry).</summary>
-    public readonly struct Candidate
-    {
-        /// <summary>Display name (QC <c>mv_entries[id]</c> — the map filename or the gametype name).</summary>
-        public readonly string Name;
-        /// <summary>Vote count (QC <c>mv_votes[id]</c>; -1 means "not available / hidden").</summary>
-        public readonly int Votes;
-        /// <summary>Map pic base name (QC <c>mv_pics[id]</c>, e.g. <c>maps/stormkeep</c>) for the level-shot,
-        /// or the gametype icon pic (<c>gfx/menu/&lt;skin&gt;/gametype_*</c>). "" → placeholder swatch.</summary>
-        public readonly string Pic;
-        /// <summary>Human-readable name shown in the label (QC <c>mv_data[id]</c>: the map's title / the
-        /// gametype's pretty name). Falls back to <see cref="Name"/> when unset.</summary>
-        public readonly string Data;
-        /// <summary>Multi-line description (QC <c>mv_desc[id]</c>) — gametype votes only; "" otherwise.</summary>
-        public readonly string Description;
-        /// <summary>QC <c>mv_flags[id] &amp; GTV_AVAILABLE</c>: the option is selectable. Unavailable
-        /// gametype-vote options are dimmed and never highlighted/voted.</summary>
-        public readonly bool Available;
-        /// <summary>QC <c>mv_suggester[id]</c>: who suggested this map ("" = nobody).</summary>
-        public readonly string Suggester;
+    /// <summary>How one choice is shown: its name, a line about it, its picture, and the mode's name and icon.</summary>
+    public readonly record struct Look(string Title, string Text = "", string Picture = "", string Mode = "", Texture2D? ModeIcon = null);
 
-        public Candidate(string name, int votes)
-            : this(name, votes, "", "", "", true, "") { }
+    private MapVoteBallot _ballot = MapVoteBallot.None;
+    private IReadOnlyList<Look> _looks = [];
+    private MapVoteBoard? _board;
+    private Vector2 _boardFor;
+    private int _boardChoices = -1;
 
-        public Candidate(string name, int votes, string pic, string data = "", string description = "",
-            bool available = true, string suggester = "")
-        {
-            Name = name;
-            Votes = votes;
-            Pic = pic ?? "";
-            Data = string.IsNullOrEmpty(data) ? (name ?? "") : data;
-            Description = description ?? "";
-            Available = available;
-            Suggester = suggester ?? "";
-        }
+    /// <summary>The server's clock, which the ballot's times are on.</summary>
+    public double Now { get; set; }
 
-        /// <summary>Copy with a new vote count (QC incremental <c>mv_votes</c> update).</summary>
-        public Candidate WithVotes(int votes) =>
-            new(Name, votes, Pic, Data, Description, Available, Suggester);
+    /// <summary>The choice under the pointer or the arrow keys, or -1.</summary>
+    public int Selection { get; private set; } = -1;
 
-        /// <summary>Copy with a new availability flag (QC <c>MapVote_UpdateMask</c> top-2 reveal).</summary>
-        public Candidate WithAvailable(bool available) =>
-            new(Name, Votes, Pic, Data, Description, available, Suggester);
-    }
+    /// <summary>What just ended, for the line under the title.</summary>
+    public string Result { get; set; } = "";
 
-    private readonly List<Candidate> _candidates = new();
+    /// <summary>The name of a player by network id, for the voters on a card.</summary>
+    public Func<int, string>? NameOf { get; set; }
 
-    /// <summary>QC <c>MAPVOTE_COUNT</c>: the hard cap on candidates the server may offer. Extra entries from an
-    /// (adversarial/buggy) feed are dropped so the grid + per-frame draw loop stay bounded.</summary>
-    private const int MaxCandidates = 30;
+    /// <summary>Sends a choice (by its place on the ballot) to the server.</summary>
+    public Action<int>? CastChoice { get; set; }
 
-    /// <summary>QC <c>mv_active</c>: a map vote is in progress (the panel only draws while true).</summary>
-    public bool Active { get; set; }
-
-    /// <summary>QC <c>gametypevote</c>: this is a gametype vote (title becomes "Decide the gametype").</summary>
-    public bool GametypeVote { get; set; }
-
-    /// <summary>QC <c>mv_timeout</c>: absolute time the vote closes; the countdown is <c>mv_timeout - now</c>.</summary>
-    public double Timeout { get; set; }
-
-    /// <summary>QC <c>mv_ownvote</c>: 0-based choice, including the last abstain row (-1 = none).</summary>
-    public int OwnVote { get; set; } = -1;
-
-    /// <summary>QC <c>mv_selection</c>: index of the cell currently under the cursor/keyboard (-1 = none).</summary>
-    public int Selection { get; set; } = -1;
-
-    /// <summary>QC <c>mv_num_maps</c>: the number of map cells on the grid (excludes the abstain row). Stamped
-    /// each frame by <see cref="DrawPanel"/> so the input handler (QC <c>MapVote_Move*</c>) can navigate.</summary>
-    public int MapCount => _candidates.Count;
-    private int ChoiceCount => MapCount + (Abstain ? 1 : 0);
-
-    /// <summary>QC <c>mv_columns</c>: the grid column count chosen by the best-aspect layout, stamped each frame
-    /// by <see cref="DrawPanel"/> so the keyboard up/down navigation matches what's drawn.</summary>
-    public int Columns { get; private set; } = 1;
-
-    /// <summary>QC <c>mv_winner</c>: 1-based index of the winning candidate once decided (0 = not yet).</summary>
-    public int Winner { get; set; }
-
-    /// <summary>QC <c>mv_abstain</c>: an extra "Don't care" option is offered.</summary>
-    public bool Abstain { get; set; }
-
-    /// <summary>QC <c>mv_detail</c>: the server reveals per-option vote counts (the " (N votes)" suffix). When
-    /// false the panel shows names only, like a blind vote.</summary>
-    public bool Detail { get; set; } = true;
-
-    /// <summary>QC <c>mv_tie_winner</c>: index of the (potential) winner to tint <c>^5</c> in the label;
-    /// -2 = "tint whichever option(s) currently lead" (highest vote count). -1 = none.</summary>
-    public int TieWinner { get; set; } = -1;
-
-    /// <summary>QC <c>mapvote_chosenmap</c>: in a gametype vote that has already picked a map, the chosen map
-    /// name shown as a subtitle under the title. "" = none.</summary>
-    public string ChosenMap { get; set; } = "";
-
-    /// <summary>QC <c>mv_winner_time</c>: the sim time the winner was revealed (drives the grow/fade reveal).
-    /// 0 = not set; <see cref="Winner"/> being &gt; 0 still triggers the reveal even without a stamped time.</summary>
-    public double WinnerTime { get; set; }
-
-    /// <summary>Slave the countdown to this clock; &lt; 0 uses the sim clock (else its own ticker).</summary>
-    public double Now { get; set; } = -1.0;
-
-    /// <summary>QC <c>MV_FADETIME</c> (0.2s): the selection-highlight / post-select color ease duration.</summary>
-    private const float FadeTime = 0.2f;
-
-    /// <summary>QC <c>mv_select_lasttime[id]</c>: the sim time each cell was last the selection, driving the
-    /// <c>(time - lasttime) / MV_FADETIME</c> fade of its highlight fill + its settle from yellow to base.</summary>
-    private readonly double[] _selectLastTime = new double[MaxCandidates];
-
-    /// <summary>QC <c>mv_top2_time</c>: when the ballot was reduced to the top 2 (the unavailable options start
-    /// fading then). 0 = no reduce has happened.</summary>
-    private double _top2Time;
-
-    /// <summary>QC <c>mv_top2_alpha = max(0.2, 1 - (time - mv_top2_time)^2)</c>: the fading alpha for options
-    /// that just lost availability in the mid-vote reduce. 0 ⇔ no reduce in effect (full dim 0.2 fallback).</summary>
-    private float Top2Alpha(double now)
-    {
-        if (_top2Time <= 0.0 || !double.IsFinite(_top2Time)) return 0f;
-        float dt = (float)(now - _top2Time);
-        if (!float.IsFinite(dt) || dt < 0f) dt = 0f;
-        return Mathf.Max(0.2f, 1f - dt * dt);
-    }
-
-    /// <summary>QC <c>mv_suggester_cache</c>: the last non-empty suggester name shown, kept so the
-    /// "Suggested by: …" line fades out (over <see cref="FadeTime"/>) instead of vanishing on deselect.</summary>
-    private string _suggesterCache = "";
-
-    /// <summary>QC <c>mv_suggester_cachetime</c>: sim time the suggester cache was last refreshed.</summary>
-    private double _suggesterCacheTime;
+    private double _clock, _decidedAt, _shownAt;
+    private float _longest;
+    private int _second = -1, _runoff = -1, _firstDigit;
+    private bool _moving;
+    private float[] _fill = [];
+    private float _u = 1f;
 
     public override bool IsDynamic => true;
     public override bool HasVisibleContent => Visible;
-    public override bool NeedsRedraw() => Visible;
+    public override bool NeedsRedraw() => false;        // DriveFrame asks when something on it changed
 
-    private double _localClock;
-    private int _lastStampedSelection = -1;
-    public override void DriveFrame(double delta)
-    {
-        _localClock += delta;
-        if (!Visible) return;
+    /// <summary>QC <c>MapVote_Draw_Export</c>: how thick the border around the own vote and the selected card is.</summary>
+    public static void RegisterDefaults(CvarService c) =>
+        c.Register("hud_panel_mapvote_highlight_border", "1", VortexArena.Common.Services.CvarFlags.Save);
 
-        // QC MapVote_Selection stamps mv_select_lasttime[mv_selection] = time while a cell is selected, so the
-        // moment it stops being the selection its highlight + color fade out over MV_FADETIME. Selection is fed
-        // externally here, so detect the change and keep stamping the current selection each frame.
-        int sel = Selection;
-        if (sel != _lastStampedSelection)
-            _lastStampedSelection = sel;
-        if (sel >= 0 && sel < _selectLastTime.Length)
-            _selectLastTime[sel] = CurrentTime();
-
-        QueueRedraw();
-    }
-
-    private double CurrentTime()
-    {
-        // Prefer an explicit external clock, then the sim clock, then the local accumulator — but never let a
-        // NaN/Inf value (Now is a public setter; the clock may be half-initialised) leak into the per-frame
-        // draw math, where it would propagate to alpha/countdown and corrupt the whole panel.
-        if (Now >= 0.0 && double.IsFinite(Now)) return Now;
-        if (Api.Services is not null)
-        {
-            try
-            {
-                float t = Api.Clock.Time;
-                if (float.IsFinite(t)) return t;
-            }
-            catch { /* services container present but clock not yet ready */ }
-        }
-        return _localClock;
-    }
-
-    // -------------------------------------------------------------------------------------------------
-    //  Behavior cvars (defaults registered into the shared store; HudConfig invokes this by reflection).
-    // -------------------------------------------------------------------------------------------------
-
-    /// <summary>QC <c>MapVote_Draw_Export</c> exports <c>hud_panel_mapvote_highlight_border</c> — the pixel
-    /// thickness of the colored border drawn around the own-vote / selected cell. Registered into the SHARED
-    /// store so console/menu edits change it live.</summary>
-    public static void RegisterDefaults(VortexArena.Engine.Simulation.CvarService c)
-    {
-        const VortexArena.Common.Services.CvarFlags save = VortexArena.Common.Services.CvarFlags.Save;
-        // Base ships hud_panel_mapvote_highlight_border "1" in every HUD skin (hud_luma.cfg etc.);
-        // _hud_descriptions.cfg ships it empty (""). Match the shipped skin default of 1.
-        c.Register("hud_panel_mapvote_highlight_border", "1", save);
-    }
-
-    /// <summary>QC <c>autocvar_hud_panel_mapvote_highlight_border</c> (live; clamped non-negative).</summary>
-    private float HighlightBorder()
+    private float Border()
     {
         float b = GlobalF("hud_panel_mapvote_highlight_border", 1f);
-        // A garbage cvar value (NaN/Inf, or an absurd width) would feed DrawRect/DrawBorderLines bad geometry
-        // every frame; clamp to a sane, finite, non-negative pixel range.
-        if (!float.IsFinite(b) || b < 0f) return 0f;
-        return b > 64f ? 64f : b;
+        return float.IsFinite(b) && b > 0f ? Mathf.Clamp(Mathf.Round(b * _u * 1.6f), 1f, 32f) : 0f;
     }
 
-    // -------------------------------------------------------------------------------------------------
-    //  Data feed (QC: the mapvote net entity populating mv_entries/mv_votes/mv_pics/...).
-    // -------------------------------------------------------------------------------------------------
-
-    /// <summary>
-    /// Replace the candidate set (QC: the <c>mapvote</c> net entity populating the <c>mv_*</c> arrays).
-    /// </summary>
-    public void SetVote(IEnumerable<Candidate>? candidates, double timeout, bool gametypeVote = false, bool abstain = false)
+    /// <summary>Put a ballot on the panel. <paramref name="looks"/> has one entry for each of its choices.</summary>
+    public void Show(MapVoteBallot ballot, IReadOnlyList<Look> looks)
     {
-        _candidates.Clear();
-        if (candidates is not null)
-            foreach (Candidate cand in candidates)
+        if (!ReferenceEquals(ballot, _ballot))
+        {
+            bool fresh = !_ballot.Showing || !SameChoices(_ballot, ballot);
+            if (fresh)
             {
-                if (_candidates.Count >= MaxCandidates) break;
-                _candidates.Add(cand);
+                Selection = -1;
+                _firstDigit = 0;
+                _fill = new float[ballot.Choices.Count];
+                _shownAt = _clock;
             }
-        Timeout = timeout;
-        GametypeVote = gametypeVote;
-        Abstain = abstain;
-        Winner = 0;
-        WinnerTime = 0.0;
-        OwnVote = -1;
+            if (fresh || ballot.EndTime != _ballot.EndTime || ballot.Phase != _ballot.Phase) _longest = 0f;
+            if (ballot.Phase == MapVotePhase.Decided && (fresh || _ballot.Phase != MapVotePhase.Decided)) _decidedAt = _clock;
+            _ballot = ballot;
+            if (!MapVoteBoard.Open(ballot, Selection)) Selection = -1;
+            QueueRedraw();
+        }
+        if (!ReferenceEquals(looks, _looks)) { _looks = looks; QueueRedraw(); }
+        if (!Visible) { Visible = true; QueueRedraw(); }
+    }
+
+    public void Clear()
+    {
+        Visible = false;
+        _ballot = MapVoteBallot.None;
+        _looks = [];
+        _board = null;
         Selection = -1;
-        _firstDigit = 0;
-        _cellSize = Vector2.Zero;
-        _abstainRect = default;
-        // Reset the per-cell fade state for the new ballot (QC zeroes mv_select_lasttime / the reduce + suggester
-        // caches when a fresh mapvote entity arrives).
-        System.Array.Clear(_selectLastTime, 0, _selectLastTime.Length);
-        _top2Time = 0.0;
-        _suggesterCache = "";
-        _suggesterCacheTime = 0.0;
-        _lastStampedSelection = -1;
-        Active = _candidates.Count > 0;
-        QueueRedraw();
     }
 
-    /// <summary>QC <c>MapVote_TouchMask</c> reduce: mark the mid-vote moment the ballot was cut to the top
-    /// options so the now-unavailable candidates fade away (QC <c>mv_top2_time</c> / <c>mv_top2_alpha</c>)
-    /// instead of snapping to the flat 0.2 dim. Pass the per-option availability for the reduced ballot.</summary>
-    public void SetReduce(IReadOnlyList<bool> available)
+    private static bool SameChoices(MapVoteBallot a, MapVoteBallot b)
     {
-        if (available is null) return;
-        for (int i = 0; i < _candidates.Count && i < available.Count; i++)
-            _candidates[i] = _candidates[i].WithAvailable(available[i]);
-        _top2Time = CurrentTime();
-        QueueRedraw();
-    }
-
-    /// <summary>Update the live vote counts in place (QC <c>MapVote_UpdateVotes</c>: incremental
-    /// <c>mv_votes</c> updates; a count of -1 marks the option unavailable).</summary>
-    public void SetVotes(IReadOnlyList<int> votes)
-    {
-        if (votes is null) return;
-        for (int i = 0; i < _candidates.Count && i < votes.Count; i++)
+        if (a.Gametype != b.Gametype || a.Choices.Count != b.Choices.Count) return false;
+        for (int i = 0; i < a.Choices.Count; i++)
         {
-            int v = votes[i];
-            // QC MapVote_UpdateVotes: mv_votes[i] == -1 ⇔ !(mv_flags[i] & GTV_AVAILABLE); >= 0 ⇔ available.
-            _candidates[i] = _candidates[i].WithVotes(v).WithAvailable(v >= 0);
+            MapVoteChoice x = a.Choices[i], y = b.Choices[i];
+            // The name of "random" is filled in when it is drawn.
+            if (x.Kind != y.Kind || (x.Kind != MapVoteKind.Random && x.Name != y.Name)) return false;
         }
-        QueueRedraw();
+        return true;
     }
 
-    /// <summary>Update the per-option availability mask (QC <c>MapVote_UpdateMask</c> / the top-2 reveal). If any
-    /// option newly loses availability this stamps the reduce clock so it fades (QC <c>mv_top2_alpha</c>).</summary>
-    public void SetAvailability(IReadOnlyList<bool> available)
+    public override void DriveFrame(double delta)
     {
-        if (available is null) return;
-        bool newlyRemoved = false;
-        for (int i = 0; i < _candidates.Count && i < available.Count; i++)
+        if (double.IsFinite(delta) && delta > 0.0) _clock += delta;
+        if (!Visible || !_ballot.Showing) return;
+
+        float left = Left();
+        _longest = Mathf.Max(_longest, left);
+        bool moving = _clock - _decidedAt < 0.8 && _ballot.Phase == MapVotePhase.Decided || _clock - _shownAt < 0.3;
+        for (int i = 0; i < _fill.Length && i < _ballot.Choices.Count; i++)
         {
-            if (_candidates[i].Available && !available[i]) newlyRemoved = true;
-            _candidates[i] = _candidates[i].WithAvailable(available[i]);
+            float to = MapVoteBoard.Fill(_ballot, i);
+            if (Mathf.Abs(_fill[i] - to) < 0.002f) { _fill[i] = to; continue; }
+            _fill[i] = Mathf.Lerp(_fill[i], to, 1f - Mathf.Exp(-10f * (float)Math.Clamp(delta, 0.0, 0.1)));
+            moving = true;
         }
-        if (newlyRemoved && _top2Time <= 0.0) _top2Time = CurrentTime();
-        QueueRedraw();
+        // The ring moves in steps too small to see, eight in a second; the rest changes with the seconds.
+        int second = (int)(left * 8f), runoff = VoteBoard.Seconds(_ballot.ReduceTime, (float)Now);
+        if (moving || _moving || second != _second || runoff != _runoff) QueueRedraw();
+        (_moving, _second, _runoff) = (moving, second, runoff);
     }
 
-    /// <summary>Reveal the winner (QC <c>sf &amp; BIT(3)</c>: <c>mv_winner = ReadByte(); mv_winner_time = time</c>).
-    /// <paramref name="winner1Based"/> is 1-based (0 = clear).</summary>
-    public void SetWinner(int winner1Based)
+    private float Left() => _ballot.EndTime > 0f && double.IsFinite(Now) ? Mathf.Max(0f, _ballot.EndTime - (float)Now) : 0f;
+
+    private MapVoteBoard Board()
     {
-        Winner = winner1Based;
-        WinnerTime = winner1Based > 0 ? CurrentTime() : 0.0;
-        QueueRedraw();
+        if (_board is null || _boardFor != Size2 || _boardChoices != _ballot.Choices.Count)
+        {
+            _board = new MapVoteBoard(_ballot.Choices, Size2.X, Size2.Y);
+            _boardFor = Size2;
+            _boardChoices = _ballot.Choices.Count;
+        }
+        return _board;
     }
 
-    // -------------------------------------------------------------------------------------------------
-    //  Draw (QC MapVote_Draw)
-    // -------------------------------------------------------------------------------------------------
+    // ---------------------------------------------------------------------------------------------- drawing
+
+    private float Px(float units) => Mathf.Round(units * _u);
+    // The kit sizes text in the menu's units; this screen has a scale of its own.
+    private float Wide(string text, Face face, float units) => Vx.Width(text, face, units * _u / Vx.S);
+    private float Put(float x, float cy, string text, Face face, float units, Color color, float room = -1f, int align = -1) =>
+        Vx.Text(this, x, cy, text, face, units * _u / Vx.S, color, room, align);
+
+    private static Rect2 R(BoardRect r) => new(Mathf.Round(r.X), Mathf.Round(r.Y), Mathf.Round(r.W), Mathf.Round(r.H));
 
     protected override void DrawPanel()
     {
-        _abstainRect = default;
-        if (!Active || _candidates.Count == 0) return;
+        if (!_ballot.Showing || _ballot.Choices.Count == 0) return;
+        MapVoteBoard board = Board();
+        _u = board.Unit;
+        bool decided = _ballot.Phase == MapVotePhase.Decided && _ballot.Winner >= 0;
+        float reveal = decided ? Mathf.SmoothStep(0f, 1f, Mathf.Clamp((float)(_clock - _decidedAt) / 0.6f, 0f, 1f)) : 0f;
 
-        DrawBackground();
-
-        double now = CurrentTime();
-        float pad = Cfg.Padding;
-        float w = Size2.X - pad * 2f;
-        if (w <= 0f) return;
-
-        // --- title (QC: bold, hud_fontsize*2, hidden once a winner is shown) ---
-        float y = pad;
-        int titleSize = (int)Mathf.Clamp(Size2.Y * 0.06f, 16f, 34f);
-        if (Winner == 0)
+        DrawRect(new Rect2(Vector2.Zero, Size2), Vx.A(Vx.Ink, 0.62f));
+        DrawRect(R(board.Sheet), Vx.A(Vx.Solid, 0.82f));
+        DrawHeading(R(board.Heading));
+        for (int i = 0; i < _ballot.Choices.Count; i++)
         {
-            string title = GametypeVote ? "Decide the gametype" : "Vote for a map";
-            BeginBoldFont();   // QC cl_mapvoting.qc:419 draw_beginBoldFont() (title and chosen map)
-            DrawTextCentered(new Vector2(0f, y), Size2.X, title, FgColor, titleSize);
-            EndBoldFont();
-            y += titleSize + Size2.Y * 0.012f;
-
-            // QC: in a gametype vote that already chose a map, show it as a subtitle (hud_fontsize*1.5).
-            if (!string.IsNullOrEmpty(ChosenMap))
-            {
-                int chosenSize = (int)Mathf.Clamp(titleSize * 0.75f, 12f, 26f);
-                BeginBoldFont();
-                DrawTextCentered(new Vector2(0f, y), Size2.X, ChosenMap, FgColor, chosenSize);
-                EndBoldFont();
-                y += chosenSize + Size2.Y * 0.008f;
-            }
+            if (decided && i == _ballot.Winner && reveal >= 1f) continue;
+            float alpha = decided && i != _ballot.Winner ? 1f - 0.8f * reveal : 1f;
+            Rect2 place = R(board.Place(i));
+            if (_ballot.Choices[i].Kind == MapVoteKind.Map) DrawCard(i, place, alpha); else DrawButton(i, place, alpha);
         }
-
-        // --- countdown / winner line (QC: green '0 1 0', hud_fontsize*1.5) ---
-        int subSize = (int)Mathf.Clamp(Size2.Y * 0.045f, 14f, 26f);
-        string sub;
-        if (Winner > 0 && Winner <= _candidates.Count)
-            sub = StripName(_candidates[Winner - 1].Name);
-        else
-        {
-            // QC: i = ceil(max(1, mv_timeout - time)); never shows 0 even for a frame. Timeout is a public
-            // setter, so guard against a NaN/Inf remaining-time producing a garbage CeilToInt; clamp to a sane
-            // upper bound so the readout can't show an absurd value.
-            float remaining = (float)(Timeout - now);
-            if (!float.IsFinite(remaining)) remaining = 1f;
-            remaining = Mathf.Clamp(remaining, 1f, 359999f); // up to ~99h59m59s
-            int secs = Mathf.CeilToInt(remaining);
-            sub = CountSeconds(secs);
-        }
-        DrawTextCentered(new Vector2(0f, y), Size2.X, sub, new Color(0.3f, 1f, 0.3f, LiveFgAlpha), subSize);
-        y += subSize + Size2.Y * 0.02f;
-
-        // --- the candidate grid (QC HUD_GetTableSize_BestItemAR: pick the column count that best fits) ---
-        int n = _candidates.Count;
-        float gridTop = y;
-        // Reserve a row at the bottom for the abstain "Don't care" line (QC abstain_spacing).
-        int abstainSize = (int)Mathf.Clamp(Size2.Y * 0.04f, 12f, 22f);
-        float abstainReserve = Abstain ? abstainSize + Size2.Y * 0.02f : 0f;
-        float gridH = Size2.Y - pad - gridTop - abstainReserve;
-        if (gridH <= 0f) return;
-
-        // QC item_aspect: gametype items are wider (3:1) than map items (5:3) to fit the description text.
-        float itemAspect = GametypeVote ? 3f / 1f : 5f / 3f;
-        int columns = BestColumns(n, w, gridH, itemAspect);
-        Columns = columns; // QC mv_columns: expose the live layout to the input handler's up/down navigation.
-        int rows = Mathf.CeilToInt(n / (float)columns);
-
-        float cellW = w / columns;
-        float cellH = gridH / rows;
-
-        // Cache the grid geometry so a mouse click can hit-test the drawn cells (QC mv_mouse_selection).
-        _gridOrigin = new Vector2(pad, gridTop);
-        _cellSize = new Vector2(cellW, cellH);
-        _gridColumns = columns;
-
-        // QC mv_winner_alpha = max(0.2, 1 - sqrt(max(0, time - mv_winner_time))): losers fade back on reveal.
-        float winnerAlpha = 1f;
-        if (Winner > 0)
-        {
-            double since = WinnerTime > 0.0 && double.IsFinite(WinnerTime) ? now - WinnerTime : 0.0;
-            float sinceF = (float)since;
-            if (!float.IsFinite(sinceF) || sinceF < 0f) sinceF = 0f;
-            winnerAlpha = Mathf.Max(0.2f, 1f - Mathf.Sqrt(sinceF));
-        }
-
-        // QC most_votes: when tie_winner == -2 the leader(s) get the ^5 tint.
-        int mostVotes = -1;
-        if (TieWinner == -2)
-            for (int i = 0; i < n; i++)
-                if (_candidates[i].Votes > mostVotes) mostVotes = _candidates[i].Votes;
-
-        for (int i = 0; i < n; i++)
-        {
-            int col = i % columns;
-            int row = i / columns;
-            var cellPos = new Vector2(pad + col * cellW, gridTop + row * cellH);
-            DrawCandidate(cellPos, new Vector2(cellW, cellH), i, winnerAlpha, mostVotes);
-        }
-
-        // --- abstain "Don't care" line (QC MapVote_DrawAbstain), centered below the grid ---
-        if (Abstain)
-        {
-            int abstainId = n; // QC: abstain is the (mv_num_maps)th option.
-            int abstainVotes = -1; // The abstain count isn't part of the candidate list; show name only.
-            float abstainAlpha = (Winner > 0 ? winnerAlpha : 1f) * LiveFgAlpha;
-            Color rgb = AbstainColor(abstainId, abstainAlpha);
-            string label = FormatMapItem(abstainId, "Don't care", abstainVotes, false, -1);
-            _abstainRect = new Rect2(pad, Size2.Y - pad - abstainSize, w, abstainSize);
-            DrawTextCentered(_abstainRect.Position, w, label, rgb, abstainSize);
-        }
-
-        // --- "Suggested by: <name>" line (QC MapVote_DrawSuggester), centered at the very bottom ---
-        DrawSuggester(pad, w, abstainSize);
+        if (decided) DrawWinner(board, reveal);
     }
 
-    /// <summary>
-    /// QC <c>MapVote_DrawSuggester</c>: show who suggested the winning (or currently-selected) map, with a
-    /// cache that fades the line out over <see cref="FadeTime"/> when the selection leaves a suggested map
-    /// (so it eases away instead of snapping). Drawn only when <see cref="Detail"/> reveals suggesters and a
-    /// suggester string is available.
-    /// </summary>
-    private void DrawSuggester(float pad, float w, int size)
+    private void DrawHeading(Rect2 r)
     {
-        // QC: id = mv_winner ? mv_winner - 1 : mv_selection.
-        int id = Winner > 0 ? Winner - 1 : Selection;
-
-        float theAlpha = 0f;
-        if (id >= 0 && id < _candidates.Count && _candidates[id].Available)
+        Tr(MapVoteText.Title(_ballot, _ballot.Turn > 0 ? Localization.Tr(Teams.Name(_ballot.Turn)) : ""), out string title);
+        Tr(MapVoteText.Rule(_ballot), out string rule);
+        Tr(MapVoteText.Turnout(_ballot), out string turnout);
+        Tr(MapVoteText.Runoff(_ballot, (float)Now), out string runoff);
+        float cy = r.Position.Y + r.Size.Y * 0.40f, right = r.End.X;
+        float left = Left();
+        if (_ballot.EndTime > 0f && _ballot.Phase != MapVotePhase.Decided)
         {
-            string sug = _candidates[id].Suggester;
-            if (string.IsNullOrEmpty(_suggesterCache) && string.IsNullOrEmpty(sug))
-                return; // nothing to show and nothing cached
-            if (!string.IsNullOrEmpty(sug)) // refresh the cache to the current suggester, full alpha
-            {
-                _suggesterCache = sug;
-                _suggesterCacheTime = CurrentTime();
-                theAlpha = 1f;
-            }
+            float d = Px(58);
+            DrawRing(new Vector2(right - d * 0.5f, cy), d * 0.5f, left);
+            right -= d + Px(14);
         }
-
-        // QC: a cached-but-no-longer-current suggester fades out over MV_FADETIME, then clears.
-        if (!string.IsNullOrEmpty(_suggesterCache) && theAlpha != 1f)
+        float notes = Mathf.Max(Wide(turnout, Face.Bold, 16f), Wide(runoff, Face.Medium, 16f));
+        if (notes > 0f)
         {
-            float frac = (float)((CurrentTime() - _suggesterCacheTime) / FadeTime);
-            if (!float.IsFinite(frac) || frac >= 1f) { _suggesterCache = ""; return; }
-            theAlpha = 1f - Mathf.Sqrt(frac < 0f ? 0f : frac);
+            bool both = turnout.Length > 0 && runoff.Length > 0;
+            if (turnout.Length > 0) Put(right - notes, cy - (both ? Px(10) : 0f), turnout, Face.Bold, 16f, Vx.White, notes + 1f, 1);
+            if (runoff.Length > 0) Put(right - notes, cy + (both ? Px(10) : 0f), runoff, Face.Medium, 16f, Vx.Amber, notes + 1f, 1);
+            right -= notes + Px(18);
         }
-
-        if (theAlpha <= 0f || string.IsNullOrEmpty(_suggesterCache)) return;
-
-        string label = $"Suggested by: {StripName(_suggesterCache)}";
-        var color = new Color(1f, 1f, 1f, theAlpha * LiveFgAlpha);
-        // Sit just above the bottom padding (below the abstain row when present).
-        float yBottom = Size2.Y - pad - (Abstain ? size + Size2.Y * 0.02f + size : 0f) - size;
-        if (yBottom < 0f) yBottom = Size2.Y - pad - size;
-        DrawColorCoded(new Vector2(pad, yBottom), w, label, color, size);
+        string below = rule.Length > 0 ? rule : Result;
+        float room = Mathf.Max(0f, right - r.Position.X);
+        Color accent = _ballot.Phase == MapVotePhase.Ban ? TeamInk(_ballot.Turn) : Vx.Blue;
+        Put(r.Position.X, cy - (below.Length > 0 ? Px(14) : 0f), title, Face.Display, 27f, Vx.White, room);
+        if (below.Length == 0) return;
+        float s = Px(8);
+        DrawRect(new Rect2(r.Position.X, Mathf.Round(cy + Px(18) - s * 0.5f), s, s), accent);
+        Put(r.Position.X + s + Px(9), cy + Px(18), below, Face.Semi, 17f, Vx.ChipText, room - s - Px(9));
     }
 
-    /// <summary>
-    /// Draw one candidate cell: the level-shot (QC <c>MapVote_DrawMapPicture</c>), the formatted label
-    /// (QC <c>MapVote_FormatMapItem</c>), and the own-vote / selection highlight (QC borderlines + fill). For a
-    /// gametype vote it also draws the multi-line description.
-    /// </summary>
-    private void DrawCandidate(Vector2 pos, Vector2 size, int id, float winnerAlpha, int mostVotes)
+    private static void Tr(MapVoteLine line, out string text) => text = line.Text.Length == 0 ? "" : line.Fill(Localization.Tr);
+
+    private void DrawRing(Vector2 centre, float radius, float left)
     {
-        Candidate c = _candidates[id];
-
-        // QC rect_margin = hud_fontsize.y * 0.5, then inset by the highlight border on every side.
-        float rectMargin = Mathf.Clamp(size.Y * 0.06f, 2f, 8f);
-        float hb = HighlightBorder();
-        float inset = rectMargin + hb;
-        var inner = new Rect2(pos.X + inset, pos.Y + inset,
-            Mathf.Max(1f, size.X - inset * 2f), Mathf.Max(1f, size.Y - inset * 2f));
-
-        // QC alpha: dim unavailable options (top-2 reveal), dim losers on winner reveal.
-        float a;
-        if (!c.Available)
-        {
-            // QC: !(mv_flags[id] & GTV_AVAILABLE) && mv_top2_alpha ⇒ fade with mv_top2_alpha; else flat 0.2.
-            float top2 = Top2Alpha(CurrentTime());
-            a = top2 > 0f ? top2 : 0.2f;
-        }
-        else if (Winner > 0)
-            a = (Winner - 1 == id) ? 1f : winnerAlpha;
-        else
-            a = 1f;
-        a *= LiveFgAlpha;
-
-        Color rgb = CandidateColor(id, a);
-
-        // QC highlight: own vote => filled tint + colored borderlines; selected/recently-selected => soft fill.
-        var rectFill = new Rect2(pos.X + rectMargin, pos.Y + rectMargin,
-            Mathf.Max(1f, size.X - rectMargin * 2f), Mathf.Max(1f, size.Y - rectMargin * 2f));
-        if (Winner == 0 && c.Available)
-        {
-            if (id == OwnVote)
-            {
-                DrawRect(rectFill, new Color(rgb.R, rgb.G, rgb.B, 0.1f * a));
-                DrawBorderLines(rectFill, new Color(rgb.R, rgb.G, rgb.B, a), hb);
-            }
-            else
-            {
-                // QC: drawfill('1 1 1', 0.1 * (1 - sqrt(time_frac)) * panel_fg_alpha) — the selection-highlight
-                // box stays solid for the selected cell (time_frac = 0) and fades out over MV_FADETIME after.
-                float frac = id == Selection ? 0f : SelectFraction(id);
-                if (frac < 1f)
-                    DrawRect(rectFill, new Color(1f, 1f, 1f, 0.1f * (1f - Mathf.Sqrt(frac)) * LiveFgAlpha));
-            }
-        }
-        else if (Winner > 0 && Winner - 1 == id)
-        {
-            // Frame the winning cell so the reveal is obvious.
-            DrawRect(rectFill, new Color(rgb.R, rgb.G, rgb.B, 0.18f * a));
-            DrawBorderLines(rectFill, new Color(rgb.R, rgb.G, rgb.B, a), Mathf.Max(hb, 2f));
-        }
-
-        // QC label: "N. <name> (M votes)" colored by the candidate rgb; reserve its row at the cell bottom.
-        int labelSize = (int)Mathf.Clamp(inner.Size.Y * 0.16f, 9f, 20f);
-        float labelH = labelSize + 2f;
-
-        // Description (gametype votes only) sits between the image and the label; reserve its band.
-        bool hasDesc = GametypeVote && !string.IsNullOrEmpty(c.Description);
-        int descSize = (int)Mathf.Clamp(labelSize * 0.82f, 8f, 16f);
-
-        // Level-shot / gametype icon. QC fits the image to the cell minus the label row; keep its aspect.
-        float imgAreaH = inner.Size.Y - labelH;
-        if (imgAreaH > 4f)
-        {
-            // QC: map items use img_ar = 4/3 (MapVote_DrawMapItem); gametype icons are square
-            // ('3 3 0' * gtv_text_size.x, clamped to '1 1 0' * maxh in GameTypeVote_DrawGameTypeItem).
-            float imgAspect = GametypeVote ? 1f : 4f / 3f;
-            Rect2 imgBox = FitAspect(new Rect2(inner.Position, new Vector2(inner.Size.X, imgAreaH)), imgAspect);
-            DrawMapPicture(c.Pic, imgBox, a);
-
-            // Gametype description: a couple of centered lines under the icon (QC getWrappedLine layout).
-            if (hasDesc)
-                DrawDescription(c.Description, new Rect2(inner.Position.X, imgBox.Position.Y + imgBox.Size.Y,
-                    inner.Size.X, Mathf.Max(0f, inner.Position.Y + imgAreaH - (imgBox.Position.Y + imgBox.Size.Y))),
-                    descSize, a);
-        }
-
-        // QC cl_mapvoting.qc:164 / :248: the leading candidate's label is bold -
-        // "is_bold = (mv_flags[id] & GTV_AVAILABLE) && (mv_tie_winner == id || (mv_tie_winner == -2 && _count == most_votes))".
-        bool labelBold = c.Available && (TieWinner == id || (TieWinner == -2 && c.Votes == mostVotes));
-        if (labelBold) BeginBoldFont();
-        string label = FormatMapItem(id, c.Data, c.Votes, c.Available, mostVotes);
-        Color labelColor = new(rgb.R, rgb.G, rgb.B, a);
-        DrawColorCoded(new Vector2(inner.Position.X, inner.Position.Y + inner.Size.Y - labelH),
-            inner.Size.X, label, labelColor, labelSize);
-        if (labelBold) EndBoldFont();
+        float w = Mathf.Max(2f, Px(4));
+        Color c = left <= 5f ? Vx.Red : Vx.Blue;
+        DrawArc(centre, radius - w * 0.5f, 0f, Mathf.Tau, 48, Vx.Light(0.2f), w, true);
+        float part = MapVoteBoard.Ring(left, _longest);
+        if (part > 0.001f) DrawArc(centre, radius - w * 0.5f, -Mathf.Pi * 0.5f, -Mathf.Pi * 0.5f + Mathf.Tau * part, 48, c, w, true);
+        Put(centre.X - radius, centre.Y, Mathf.CeilToInt(left).ToString(System.Globalization.CultureInfo.InvariantCulture), Face.Display, 19f, Vx.White, radius * 2f, 0);
     }
 
-    // -------------------------------------------------------------------------------------------------
-    //  QC MapVote_DrawMapPicture: the level-shot with the nopreview_map → swatch fallback.
-    // -------------------------------------------------------------------------------------------------
-
-    /// <summary>QC <c>MapVote_DrawMapPicture</c>: draw the candidate's level-shot. Empty pic → a grey fill
-    /// (QC <c>drawfill('0.5 0.5 0.5')</c>); a pic that fails to resolve → the shipped <c>nopreview_map</c>
-    /// art; finally a colored swatch so the cell is never blank.</summary>
-    private void DrawMapPicture(string pic, Rect2 box, float alpha)
+    private static Color TeamInk(int team) => team switch
     {
-        var white = new Color(1f, 1f, 1f, alpha);
+        Teams.Red => Vx.Red,
+        Teams.Blue => Vx.BlueTeam,
+        Teams.Yellow => Vx.Amber,
+        Teams.Pink => new Color("ff7ac8"),
+        _ => Vx.Blue,
+    };
 
-        if (!string.IsNullOrEmpty(pic))
-        {
-            // Level-shot by map pic name (e.g. "maps/stormkeep") or gametype icon — host VfsResolver decodes it.
-            Texture2D? tex = TextureCache.Get(pic);
-            if (tex is not null) { DrawTextureRect(tex, box, false, white); return; }
+    private Look LookOf(int i) => i < _looks.Count ? _looks[i] : new Look(_ballot.Choices[i].Name);
 
-            // QC: a known-but-not-yet-downloaded preview draws the "nopreview_map" placeholder art.
-            Texture2D? placeholder = VortexArena.Game.Menu.MenuSkin.SkinImage("nopreview_map");
-            if (placeholder is not null)
-            {
-                DrawTextureRect(placeholder, box, false, white);
-                return;
-            }
-        }
+    private void DrawCard(int i, Rect2 r, float alpha)
+    {
+        MapVoteChoice c = _ballot.Choices[i];
+        Look look = LookOf(i);
+        bool gone = c.State != MapVoteChoiceState.Open, own = _ballot.Own == i, hot = Selection == i;
+        if (gone) alpha *= 0.32f;
+        float bar = Mathf.Min(Px(46), Mathf.Round(r.Size.Y * 0.36f)), cut = Px(12);
+        var picture = new Rect2(r.Position, new Vector2(r.Size.X, r.Size.Y - bar));
+        var name = new Rect2(r.Position.X, r.End.Y - bar, r.Size.X, bar);
+        DrawPicture(look, picture, alpha);
 
-        // Empty pic or no art at all: the stock gray fill.
-        DrawRect(box, new Color(0.5f, 0.5f, 0.5f, 0.7f * alpha));
+        float top = r.Position.Y + Px(23);
+        KeyCap(r.Position.X + Px(9), top, MapVoteBoard.KeyOf(i), alpha);
+        float right = r.End.X - Px(8);
+        if (gone) right -= Chip(right, top, Localization.Tr(c.State == MapVoteChoiceState.Banned ? "Banned" : "Out"), null, Vx.Red, 1f) + Px(5);
+        // In a mode vote the card itself is the mode.
+        if (look.Mode.Length > 0 && !_ballot.Gametype) right -= Chip(right, top, look.Mode, look.ModeIcon, Vx.Frost, alpha) + Px(5);
+        if (c.Suggester.Length > 0 && right - r.Position.X > Px(170))
+            Chip(right, top, string.Format(Localization.Tr("Suggested by {0}"), HudText.Strip(c.Suggester)), null, Vx.ChipText, alpha, right - r.Position.X - Px(50));
+
+        string voters = Voters(c);
+        if (voters.Length > 0 && picture.Size.Y > Px(76)) ChipLeft(r.Position.X + Px(8), picture.End.Y - Px(16), voters, alpha, r.Size.X - Px(16));
+        else if (look.Text.Length > 0 && _ballot.Detail && picture.Size.Y > Px(70)) ChipLeft(r.Position.X + Px(8), picture.End.Y - Px(16), look.Text, alpha, r.Size.X - Px(16));
+
+        DrawBar(i, name, look.Title, alpha, cut, 23f);
+        DrawFrame(r, own, hot, alpha);
     }
 
-    // -------------------------------------------------------------------------------------------------
-    //  QC MapVote_FormatMapItem + count_seconds (label formatting)
-    // -------------------------------------------------------------------------------------------------
-
-    /// <summary>QC <c>MapVote_FormatMapItem</c>: <c>"N. " + name</c> plus, when <see cref="Detail"/> and the
-    /// option is available, the <c>" (M vote[s])"</c> suffix — <c>^5</c>-tinted when this option is the
-    /// (potential) tie winner. The leading number is 1-based.</summary>
-    private string FormatMapItem(int id, string name, int count, bool available, int mostVotes)
+    private void DrawPicture(Look look, Rect2 r, float alpha)
     {
-        string pre = $"{id + 1}. ";
-        string post = "";
-        if (Detail)
+        Texture2D? tex = look.Picture.Length > 0 ? TextureCache.Get(look.Picture) : null;
+        if (_ballot.Gametype)
         {
-            if (count == 1)
-                post = " (1 vote)";
-            else if (count >= 0 && available)
-                post = $" ({count} votes)";
-
-            if (post != "" && available &&
-                (TieWinner == id || (TieWinner == -2 && count == mostVotes)))
-                post = "^5" + post; // QC: tint the leader's count cyan.
-        }
-        return pre + StripName(name) + post;
-    }
-
-    /// <summary>Strip any inline color codes from a map/gametype name for the title/label (QC names are plain,
-    /// but a server could embed codes; the label colors the whole run by the candidate rgb).</summary>
-    private static string StripName(string s) => HudText.Strip(s);
-
-    /// <summary>QC <c>count_seconds</c>: a localized "N second(s)" string (singular at 1).</summary>
-    private static string CountSeconds(int seconds)
-        => seconds == 1 ? "1 second" : $"{seconds} seconds";
-
-    // -------------------------------------------------------------------------------------------------
-    //  Description wrapping (gametype votes) — a compact stand-in for QC getWrappedLine.
-    // -------------------------------------------------------------------------------------------------
-
-    /// <summary>Draw up to a few centered, wrapped description lines inside <paramref name="area"/>
-    /// (QC <c>getWrappedLine</c> loop in <c>GameTypeVote_DrawGameTypeItem</c>).</summary>
-    private void DrawDescription(string desc, Rect2 area, int size, float alpha)
-    {
-        if (string.IsNullOrEmpty(desc) || area.Size.Y < size || area.Size.X < 4f) return;
-        var color = new Color(1f, 1f, 1f, alpha);
-        float lineH = size + 1f;
-        int maxLines = Mathf.Max(1, (int)(area.Size.Y / lineH));
-
-        // Only ever process a bounded prefix: the description is server-controlled, and we draw at most a few
-        // lines anyway, so a pathologically long string (e.g. megabytes of newlines) can't make the per-frame
-        // split + wrap loop expensive.
-        if (desc.Length > 1024) desc = desc.Substring(0, 1024);
-
-        // Split on explicit newlines first (QC tokenizebyseparator(thelabel, "\n")), then word-wrap each.
-        var lines = new List<string>();
-        foreach (string raw in desc.Replace("\r", "").Split('\n'))
-        {
-            WrapInto(raw.Trim(), area.Size.X, size, lines, maxLines);
-            if (lines.Count >= maxLines) break;
-        }
-
-        for (int i = 0; i < lines.Count && i < maxLines; i++)
-            DrawTextCentered(new Vector2(area.Position.X, area.Position.Y + i * lineH),
-                area.Size.X, lines[i], color, size);
-    }
-
-    /// <summary>Greedy word-wrap (QC getWrappedLine stand-in): pack words up to <paramref name="maxWidth"/>.</summary>
-    private static void WrapInto(string text, float maxWidth, int size, List<string> into, int maxLines)
-    {
-        if (string.IsNullOrEmpty(text)) return;
-        string[] words = text.Split(' ', System.StringSplitOptions.RemoveEmptyEntries);
-        string cur = "";
-        foreach (string word in words)
-        {
-            string trial = cur.Length == 0 ? word : cur + " " + word;
-            if (cur.Length > 0 && MeasureText(trial, size) > maxWidth)
-            {
-                into.Add(cur);
-                if (into.Count >= maxLines) return;
-                cur = word;
-            }
-            else cur = trial;
-        }
-        if (cur.Length > 0 && into.Count < maxLines) into.Add(cur);
-    }
-
-    // -------------------------------------------------------------------------------------------------
-    //  Geometry + color helpers
-    // -------------------------------------------------------------------------------------------------
-
-    /// <summary>Aspect-fit-center a content box inside <paramref name="cell"/> at <paramref name="aspect"/>
-    /// (width/height) — the QC image-fit math in <c>MapVote_DrawMapItem</c>.</summary>
-    private static Rect2 FitAspect(Rect2 cell, float aspect)
-    {
-        Vector2 pos = cell.Position, size = cell.Size;
-        if (size.X / Mathf.Max(1f, size.Y) > aspect)
-        {
-            float ww = aspect * size.Y;
-            pos.X += (size.X - ww) * 0.5f;
-            size.X = ww;
-        }
-        else
-        {
-            float hh = size.X / Mathf.Max(0.0001f, aspect);
-            pos.Y += (size.Y - hh) * 0.5f;
-            size.Y = hh;
-        }
-        return new Rect2(pos, size);
-    }
-
-    /// <summary>QC <c>drawborderlines</c>: draw a hollow rectangle frame <paramref name="thickness"/> px wide
-    /// around <paramref name="rect"/> (four filled edge quads, like the engine's border draw).</summary>
-    private void DrawBorderLines(Rect2 rect, Color color, float thickness)
-    {
-        if (thickness <= 0f)
-        {
-            DrawRect(rect, color, filled: false, width: 1f);
+            DrawRect(r, new Color(Vx.Side, alpha));
+            Texture2D? icon = look.ModeIcon ?? tex;
+            if (icon is null || icon.GetWidth() == 0) return;
+            float k = r.Size.Y * 0.62f / Mathf.Max(icon.GetWidth(), icon.GetHeight());
+            var size = new Vector2(icon.GetWidth() * k, icon.GetHeight() * k);
+            DrawTextureRect(icon, new Rect2((r.Position + (r.Size - size) * 0.5f).Round(), size), false,
+                look.ModeIcon is null ? new Color(1f, 1f, 1f, alpha) : Vx.A(Vx.Blue, alpha));
             return;
         }
-        float t = thickness;
-        // top, bottom, left, right (corners doubled, matching the engine's 4-quad border).
-        DrawRect(new Rect2(rect.Position.X - t, rect.Position.Y - t, rect.Size.X + 2f * t, t), color);
-        DrawRect(new Rect2(rect.Position.X - t, rect.Position.Y + rect.Size.Y, rect.Size.X + 2f * t, t), color);
-        DrawRect(new Rect2(rect.Position.X - t, rect.Position.Y, t, rect.Size.Y), color);
-        DrawRect(new Rect2(rect.Position.X + rect.Size.X, rect.Position.Y, t, rect.Size.Y), color);
+        VxPaint.Cover(this, tex ?? MenuSkin.SkinImage("nopreview_map"), r, new Color(1f, 1f, 1f, alpha));
     }
 
-    /// <summary>Draw a label with inline <c>^N</c>/<c>^x</c> color codes, centered within <paramref name="width"/>
-    /// (QC <c>drawcolorcodedstring</c>); the base color tints the uncoded leading run + supplies the alpha.</summary>
-    private void DrawColorCoded(Vector2 pos, float width, string text, Color baseColor, int size)
+    private void DrawBar(int i, Rect2 r, string title, float alpha, float cut, float size)
     {
-        List<HudText.Run> runs = HudText.Parse(text, baseColor);
-        if (runs.Count == 0) return;
-
-        // If there are no embedded codes, a single centered draw keeps the label crisp.
-        if (runs.Count == 1)
+        MapVoteChoice c = _ballot.Choices[i];
+        bool own = _ballot.Own == i, leads = MapVoteBoard.Leads(_ballot, i);
+        Vx.Cut(GetCanvasItem(), r, own ? Vx.A(Vx.White, alpha) : Vx.A(new Color(Vx.Side, 0.96f), alpha), cut);
+        float fill = i < _fill.Length ? Mathf.Round(r.Size.X * _fill[i]) : 0f;
+        if (fill >= 1f)
         {
-            DrawTextCentered(pos, width, runs[0].Text, baseColor, size);
-            return;
+            Color ink = own ? Vx.Blue.Lerp(Vx.White, 0.4f) : Vx.A(Vx.Blue, 0.42f);
+            // A full bar has the card's cut corner too.
+            if (fill > r.Size.X - cut) Vx.Cut(GetCanvasItem(), r, Vx.A(ink, alpha), cut);
+            else DrawRect(new Rect2(r.Position, new Vector2(fill, r.Size.Y)), Vx.A(ink, alpha));
         }
-
-        // Multiple runs: lay them out left-to-right, centered as a block.
-        float total = 0f;
-        foreach (HudText.Run r in runs) total += MeasureText(r.Text, size);
-        float x = pos.X + (width - total) * 0.5f;
-        foreach (HudText.Run r in runs)
+        float cy = r.Position.Y + r.Size.Y * 0.5f, x = r.Position.X + Px(12), right = r.End.X - Px(16);
+        Color text = Vx.A(own ? Vx.Ink : Vx.White, alpha);
+        if (_ballot.Detail || c.Votes > 0)
         {
-            DrawText(new Vector2(x, pos.Y), r.Text, r.Color, size);
-            x += MeasureText(r.Text, size);
+            string count = Count(c);
+            float w = Wide(count, Face.Display, size + 2f);
+            Put(right - w, cy, count, Face.Display, size + 2f, leads && !own ? Vx.A(Vx.Cyan, alpha) : text);
+            right -= w + Px(10);
         }
+        string mine = own ? "✓ " + Localization.Tr(_ballot.Phase == MapVotePhase.Ban ? "Your ban" : "Your vote") : "";
+        float room = Mathf.Max(0f, right - x), mineW = mine.Length > 0 ? Wide(mine, Face.Bold, 16f) + Px(12) : 0f;
+        if (mineW > room * 0.6f) mineW = 0f;
+        float drawn = Put(x, cy, title, Face.Display, size, text, room - mineW);
+        if (mineW > 0f) Put(x + drawn + Px(12), cy, mine, Face.Bold, 16f, text);
+    }
+
+    // With weighted votes the total is what decides, so that is what the card shows.
+    private string Count(MapVoteChoice c) => _ballot.Style == MapVoteStyle.Weighted && _ballot.Phase != MapVotePhase.Ban && c.Kind != MapVoteKind.Abstain
+        ? c.Weight.ToString("0.#", System.Globalization.CultureInfo.InvariantCulture)
+        : c.Votes.ToString(System.Globalization.CultureInfo.InvariantCulture);
+
+    private void DrawFrame(Rect2 r, bool own, bool hot, float alpha)
+    {
+        float b = Border();
+        if (b <= 0f || (!own && !hot)) return;
+        DrawRect(r.Grow(b * 0.5f), Vx.A(hot ? Vx.White : Vx.Blue, alpha), false, b);
+    }
+
+    private void DrawButton(int i, Rect2 r, float alpha)
+    {
+        MapVoteChoice c = _ballot.Choices[i];
+        bool own = _ballot.Own == i, hot = Selection == i, open = MapVoteBoard.Open(_ballot, i) || own || _ballot.Phase == MapVotePhase.Decided;
+        if (!open) alpha *= 0.4f;
+        Vx.Cut(GetCanvasItem(), r, Vx.A(own ? Vx.White : Vx.Light(hot ? 0.26f : 0.15f), alpha), Px(10));
+        float fill = i < _fill.Length ? Mathf.Round((r.Size.X - Px(10)) * _fill[i]) : 0f;
+        if (fill >= 1f) DrawRect(new Rect2(r.Position, new Vector2(fill, r.Size.Y)), Vx.A(own ? Vx.Blue.Lerp(Vx.White, 0.4f) : Vx.A(Vx.Blue, 0.42f), alpha));
+        string label = (own ? "✓ " : "") + LookOf(i).Title, count = _ballot.Detail ? Count(c) : "";
+        float cap = CapWidth(MapVoteBoard.KeyOf(i)), countW = Wide(count, Face.Bold, 17f), gaps = Px(9) * (count.Length > 0 ? 2f : 1f);
+        float room = r.Size.X - Px(24) - cap - countW - gaps, labelW = Mathf.Min(room, Wide(label, Face.Semi, 17f));
+        float x = r.Position.X + (r.Size.X - cap - labelW - countW - gaps) * 0.5f, cy = r.Position.Y + r.Size.Y * 0.5f;
+        Color text = Vx.A(own ? Vx.Ink : Vx.White, alpha);
+        KeyCap(x, cy, MapVoteBoard.KeyOf(i), alpha, own);
+        Put(x + cap + Px(9), cy, label, Face.Semi, 17f, text, labelW + 1f);
+        if (count.Length > 0) Put(x + cap + Px(9) + labelW + Px(9), cy, count, Face.Bold, 17f, text);
+        DrawFrame(r, own, hot, alpha);
+    }
+
+    /// <summary>The winner grows from its place to the middle, picture and all.</summary>
+    private void DrawWinner(MapVoteBoard board, float reveal)
+    {
+        int i = _ballot.Winner;
+        Look look = LookOf(i);
+        Rect2 from = R(board.Place(i)), sheet = R(board.Sheet);
+        float w = sheet.Size.X * 0.78f, h = Mathf.Min(w * 0.62f, sheet.Size.Y * 0.62f);
+        var to = new Rect2(sheet.Position + (sheet.Size - new Vector2(w, h)) * 0.5f, new Vector2(w, h));
+        var r = new Rect2(from.Position.Lerp(to.Position, reveal).Round(), from.Size.Lerp(to.Size, reveal).Round());
+        float bar = Mathf.Min(Px(62), r.Size.Y * 0.5f);
+        DrawPicture(look, new Rect2(r.Position, new Vector2(r.Size.X, r.Size.Y - bar)), 1f);
+        if (look.Mode.Length > 0 && !_ballot.Gametype) Chip(r.End.X - Px(10), r.Position.Y + Px(24), look.Mode, look.ModeIcon, Vx.Frost, 1f);
+        var name = new Rect2(r.Position.X, r.End.Y - bar, r.Size.X, bar);
+        Vx.Cut(GetCanvasItem(), name, Vx.Blue, Px(14));
+        Put(name.Position.X + Px(18), name.GetCenter().Y, look.Title, Face.Display, 29f, Vx.OnBlue, name.Size.X - Px(36));
+        DrawRect(r.Grow(1f), Vx.Blue, false, Mathf.Max(1f, Px(2)));
+    }
+
+    private string Voters(MapVoteChoice c)
+    {
+        if (c.Voters.Count == 0 || NameOf is null) return "";
+        const int most = 3;
+        var names = new List<string>();
+        foreach (int id in c.Voters)
+        {
+            string name = HudText.Strip(NameOf(id)).Trim();
+            if (name.Length > 0 && names.Count < most) names.Add(name);
+        }
+        int more = c.Voters.Count - names.Count;
+        string list = string.Join(", ", names);
+        return more <= 0 || names.Count == 0 ? list : $"{list} +{more}";
+    }
+
+    private float CapWidth(string key) => Mathf.Max(Px(27), Wide(key, Face.Semi, 17f) + Px(14));
+
+    private void KeyCap(float x, float cy, string key, float alpha, bool onLight = false)
+    {
+        float w = CapWidth(key), h = Px(27);
+        var r = new Rect2(Mathf.Round(x), Mathf.Round(cy - h * 0.5f), w, h);
+        if (!onLight) DrawRect(r, Vx.A(new Color(Vx.Ink, 0.72f), alpha));
+        DrawRect(r.Grow(-0.5f), Vx.A(onLight ? Vx.MutedInk : Vx.White, alpha * 0.85f), false, Mathf.Max(1f, Px(1.4f)));
+        Put(r.Position.X, cy, key, Face.Semi, 17f, Vx.A(onLight ? Vx.Ink : Vx.White, alpha), w, 0);
+    }
+
+    /// <summary>A small dark tag that ends at <paramref name="right"/>. Returns its width.</summary>
+    private float Chip(float right, float cy, string text, Texture2D? icon, Color ink, float alpha, float most = float.MaxValue)
+    {
+        float pad = Px(8), s = icon is null ? 0f : Px(18), between = icon is null ? 0f : Px(6), h = Px(27);
+        float textW = Mathf.Min(Wide(text, Face.Semi, 15.5f), most - pad * 2f - s - between);
+        if (textW <= 0f) return 0f;
+        float w = textW + pad * 2f + s + between, x = Mathf.Round(right - w);
+        DrawRect(new Rect2(x, Mathf.Round(cy - h * 0.5f), w, h), Vx.A(new Color(Vx.Ink, 0.78f), alpha));
+        if (icon is not null && icon.GetWidth() > 0)
+        {
+            float k = s / Mathf.Max(icon.GetWidth(), icon.GetHeight());
+            var size = new Vector2(icon.GetWidth() * k, icon.GetHeight() * k);
+            DrawTextureRect(icon, new Rect2(new Vector2(x + pad + (s - size.X) * 0.5f, cy - size.Y * 0.5f).Round(), size), false, Vx.A(ink, alpha));
+        }
+        Put(x + pad + s + between, cy, text, Face.Semi, 15.5f, Vx.A(ink, alpha), textW + 1f);
+        return w;
+    }
+
+    private void ChipLeft(float x, float cy, string text, float alpha, float most)
+    {
+        float w = Mathf.Min(Wide(text, Face.Semi, 14.5f) + Px(14), most), h = Px(22);
+        DrawRect(new Rect2(x, Mathf.Round(cy - h * 0.5f), w, h), Vx.A(new Color(Vx.Ink, 0.72f), alpha));
+        Put(x + Px(7), cy, text, Face.Semi, 14.5f, Vx.A(Vx.ChipText, alpha), w - Px(14) + 1f);
+    }
+
+    // ------------------------------------------------------------------------------------------------ input
+
+    private void Choose(int choice)
+    {
+        if (MapVoteBoard.Open(_ballot, choice)) CastChoice?.Invoke(choice);
+    }
+
+    private void Select(int choice)
+    {
+        if (choice == Selection) return;
+        Selection = choice;
+        QueueRedraw();
     }
 
     /// <summary>
-    /// Pick the column count that best fills the area at the target item aspect ratio — a compact stand-in for
-    /// QC <c>HUD_GetTableSize_BestItemAR</c>: try every column count and keep the one whose resulting cell
-    /// aspect is closest to <paramref name="itemAspect"/>.
-    /// </summary>
-    private static int BestColumns(int count, float areaW, float areaH, float itemAspect)
-    {
-        int best = 1;
-        float bestErr = float.MaxValue;
-        for (int cols = 1; cols <= count; cols++)
-        {
-            int rows = Mathf.CeilToInt(count / (float)cols);
-            float cellAr = (areaW / cols) / (areaH / rows);
-            float err = Mathf.Abs(cellAr - itemAspect);
-            if (err < bestErr) { bestErr = err; best = cols; }
-        }
-        return best;
-    }
-
-    /// <summary>QC <c>MapVote_RGB</c>: white for unavailable options, green for the own vote, yellow for the
-    /// selection, else a fading-to-yellow base. The alpha is supplied by the caller.</summary>
-    private Color CandidateColor(int id, float alpha)
-    {
-        if (!_candidates[id].Available)
-            return new Color(1f, 1f, 1f, alpha);      // QC '1 1 1'
-        if (id == OwnVote)
-            return new Color(0f, 1f, 0f, alpha);       // QC '0 1 0'
-        if (id == Selection)
-            return new Color(1f, 1f, 0f, alpha);       // QC '1 1 0'
-        // QC: '1 1 0' + eZ * (time_frac >= 1 ? 1 : sqrt(time_frac)) — the blue channel ramps in as the cell
-        // settles from a recent selection (yellow) back to the resting cream over MV_FADETIME.
-        float blue = SelectFraction(id) >= 1f ? 1f : Mathf.Sqrt(SelectFraction(id));
-        return new Color(1f, 1f, blue, alpha);
-    }
-
-    /// <summary>QC <c>(time - mv_select_lasttime[id]) / MV_FADETIME</c>, clamped to [0,1] (1 = fully settled).</summary>
-    private float SelectFraction(int id)
-    {
-        if (id < 0 || id >= _selectLastTime.Length) return 1f;
-        double last = _selectLastTime[id];
-        if (last <= 0.0) return 1f;
-        float frac = (float)((CurrentTime() - last) / FadeTime);
-        if (!float.IsFinite(frac) || frac >= 1f) return 1f;
-        return frac < 0f ? 0f : frac;
-    }
-
-    /// <summary>QC <c>MapVote_RGB</c> for the abstain option id (no availability flag, so it reads as own/sel).</summary>
-    private Color AbstainColor(int abstainId, float alpha)
-    {
-        if (abstainId == OwnVote) return new Color(0f, 1f, 0f, alpha);
-        if (abstainId == Selection) return new Color(1f, 1f, 0f, alpha);
-        return new Color(1f, 1f, 0.55f, alpha);
-    }
-
-    // =====================================================================================
-    //  Input (QC client/mapvoting.qc MapVote_InputEvent + MapVote_Move* + MapVote_SendChoice)
-    // =====================================================================================
-
-    /// <summary>Set by the host (NetGame) to forward a chosen 0-based ballot index to the server as
-    /// <c>impulse N+1</c> — the port's <c>MapVote_SendChoice</c> (QC <c>localcmd("impulse ", index+1)</c>).</summary>
-    public System.Action<int>? CastChoice { get; set; }
-
-    /// <summary>True when this option index is available (QC <c>mv_flags[i] &amp; GTV_AVAILABLE</c>).</summary>
-    private bool IsAvailable(int i) => i >= 0 && i < ChoiceCount
-        && (i == MapCount || _candidates[i].Available);
-
-    // QC MapVote_MoveLeft/Right: the abstain row is the last choice.
-    private int MoveHorizontal(int pos, int step)
-    {
-        int count = ChoiceCount;
-        if (pos < 0 || pos >= count)
-            pos = step > 0 ? count - 1 : 0;
-
-        for (int i = 0; i < count; i++)
-        {
-            pos = (pos + step + count) % count;
-            if (IsAvailable(pos) || pos == OwnVote)
-                return pos;
-        }
-        return -1;
-    }
-
-    private int MoveUp(int pos, int visited = 0)
-    {
-        int n = MapCount;
-        if (n == 0 || visited >= n) return -1;
-        if (pos < 0 && Abstain) return n;
-        if (pos == n) return MoveHorizontal(pos, -1);
-
-        int cols = System.Math.Max(1, Columns);
-        int imp = n - 1;
-        if (pos >= 0)
-        {
-            imp = pos - cols;
-            if (imp < 0)
-            {
-                int rows = Mathf.CeilToInt(n / (float)cols);
-                imp = imp == -cols ? cols * rows - 1 : imp + cols * rows - 1;
-            }
-        }
-        if (imp >= n) imp = n - 1;
-        return IsAvailable(imp) || imp == OwnVote ? imp : MoveUp(imp, visited + 1);
-    }
-
-    private int MoveDown(int pos, int visited = 0)
-    {
-        int n = MapCount;
-        if (n == 0 || visited >= n) return -1;
-        if (pos == n) return MoveHorizontal(pos, 1);
-
-        int cols = System.Math.Max(1, Columns);
-        int imp = pos < 0 ? 0 : pos + cols;
-        if (imp >= n)
-        {
-            if (Abstain) return n;
-            int col = imp % cols;
-            imp = col == cols - 1 ? 0 : col + 1;
-        }
-        if (imp >= n) imp = 0;
-        return IsAvailable(imp) || imp == OwnVote ? imp : MoveDown(imp, visited + 1);
-    }
-
-    /// <summary>QC <c>MapVote_SendChoice(index)</c>: cast the 0-based ballot option (forwarded as impulse N+1).</summary>
-    private void SendChoice(int index)
-    {
-        if (!IsAvailable(index)) return;
-        CastChoice?.Invoke(index);
-    }
-
-    private int _firstDigit;
-
-    /// <summary>
-    /// QC <c>MapVote_InputEvent</c> (client/mapvoting.qc:930): move the selection (arrows), cast the selection
-    /// (enter/space), cast by number (digits, Ctrl+digit for two-digit indices), or cast/select by mouse click.
-    /// Returns true if the event was consumed (so the host can mark it handled). No-op once a winner is shown or
-    /// while the panel isn't active (QC <c>!mv_active</c>).
+    /// QC <c>MapVote_InputEvent</c>: arrows move the selection, Enter and Space vote for it, a number votes at once, and
+    /// Ctrl with two digits reaches the choices after the tenth. True when the key was for the vote.
     /// </summary>
     public bool HandleVoteKey(Key key, bool ctrl)
     {
-        if (!Active || MapCount <= 0) return false;
-        if (Winner > 0) return true; // a winner is being revealed — swallow but do nothing (QC `if (mv_winner) return true`).
-
+        if (!Visible || !_ballot.Showing) return false;
+        if (_ballot.Phase == MapVotePhase.Decided) return true;     // nothing more to choose, but the keys stay ours
         switch (key)
         {
-            case Key.Right: Selection = MoveHorizontal(Selection, 1); return true;
-            case Key.Left:  Selection = MoveHorizontal(Selection, -1);  return true;
-            case Key.Down:  Selection = MoveDown(Selection);  return true;
-            case Key.Up:    Selection = MoveUp(Selection);    return true;
-            case Key.Enter:
-            case Key.KpEnter:
-            case Key.Space:
-                if (Selection >= 0) SendChoice(Selection);
-                return true;
+            case Key.Right: Select(Board().Move(_ballot, Selection, 1, 0)); return true;
+            case Key.Left: Select(Board().Move(_ballot, Selection, -1, 0)); return true;
+            case Key.Down: Select(Board().Move(_ballot, Selection, 0, 1)); return true;
+            case Key.Up: Select(Board().Move(_ballot, Selection, 0, -1)); return true;
+            case Key.Enter or Key.KpEnter or Key.Space: Choose(Selection); return true;
         }
-
-        // QC digit cast: '1'..'9' → 1..9, '0' → 10. Keypad digits map the same.
-        int imp = DigitImpulse(key);
-        if (imp == 0) return false;
-
-        // QC Ctrl+digit two-digit entry: first digit is buffered, second completes the index.
+        int digit = key switch
+        {
+            >= Key.Key0 and <= Key.Key9 => (int)(key - Key.Key0),
+            >= Key.Kp0 and <= Key.Kp9 => (int)(key - Key.Kp0),
+            _ => -1,
+        };
+        if (digit < 0) return false;
+        int number = digit == 0 ? 10 : digit;
         if (ctrl)
         {
-            if (_firstDigit == 0) { _firstDigit = imp % 10; return true; }
-            imp = _firstDigit * 10 + (imp % 10);
+            if (_firstDigit == 0) { _firstDigit = digit; return true; }
+            number = _firstDigit * 10 + digit;
             _firstDigit = 0;
         }
-
-        if (imp <= ChoiceCount)
-            SendChoice(imp - 1); // QC localcmd impulse imp (1-based) → 0-based choice
+        Choose(number - 1);
         return true;
     }
 
-    /// <summary>QC the mouse path in <c>MapVote_InputEvent</c>: a left-click on the hovered cell casts it.</summary>
-    public bool HandleVoteClick(Vector2 localPos)
+    /// <summary>A left click in panel coordinates: votes for what is under it.</summary>
+    public bool HandleVoteClick(Vector2 at)
     {
-        if (!Active || MapCount <= 0 || Winner > 0) return false;
-        int hit = CellAt(localPos);
-        if (hit < 0) return false;
-        Selection = hit;
-        SendChoice(hit);
+        if (!Visible || !_ballot.Showing || _ballot.Phase == MapVotePhase.Decided) return false;
+        int hit = Board().At(at.X, at.Y);
+        if (!MapVoteBoard.Open(_ballot, hit)) return false;
+        Select(hit);
+        Choose(hit);
         return true;
     }
 
-    /// <summary>QC <c>mv_mouse_selection</c>: mouse hover moves the selection (highlight) without casting.</summary>
-    public void HandleVoteHover(Vector2 localPos)
+    /// <summary>The pointer moves the selection without voting.</summary>
+    public void HandleVoteHover(Vector2 at)
     {
-        if (!Active || MapCount <= 0 || Winner > 0) return;
-        Selection = CellAt(localPos);
-    }
-
-    /// <summary>Map a digit/keypad key to its 1-based ballot impulse (QC the '1'..'0' / K_KP_* cases).</summary>
-    private static int DigitImpulse(Key key) => key switch
-    {
-        Key.Key1 or Key.Kp1 => 1,
-        Key.Key2 or Key.Kp2 => 2,
-        Key.Key3 or Key.Kp3 => 3,
-        Key.Key4 or Key.Kp4 => 4,
-        Key.Key5 or Key.Kp5 => 5,
-        Key.Key6 or Key.Kp6 => 6,
-        Key.Key7 or Key.Kp7 => 7,
-        Key.Key8 or Key.Kp8 => 8,
-        Key.Key9 or Key.Kp9 => 9,
-        Key.Key0 or Key.Kp0 => 10,
-        _ => 0,
-    };
-
-    // Cached grid geometry from the last DrawPanel so a click can be hit-tested against the drawn cells.
-    private Vector2 _gridOrigin;
-    private Vector2 _cellSize;
-    private Rect2 _abstainRect;
-    private int _gridColumns = 1;
-
-    /// <summary>Hit-test the candidate grid and abstain row using their drawn panel-local bounds.</summary>
-    private int CellAt(Vector2 localPos)
-    {
-        if (Abstain && _abstainRect.HasPoint(localPos)) return MapCount;
-        if (_cellSize.X <= 0f || _cellSize.Y <= 0f) return -1;
-        float rx = localPos.X - _gridOrigin.X;
-        float ry = localPos.Y - _gridOrigin.Y;
-        if (rx < 0f || ry < 0f) return -1;
-        int col = (int)(rx / _cellSize.X);
-        int row = (int)(ry / _cellSize.Y);
-        if (col < 0 || col >= _gridColumns) return -1;
-        int idx = row * _gridColumns + col;
-        return idx >= 0 && idx < MapCount ? idx : -1;
+        if (!Visible || !_ballot.Showing || _ballot.Phase == MapVotePhase.Decided) return;
+        int hit = Board().At(at.X, at.Y);
+        Select(MapVoteBoard.Open(_ballot, hit) ? hit : -1);
     }
 }

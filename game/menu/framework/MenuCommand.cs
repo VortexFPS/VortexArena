@@ -144,6 +144,9 @@ public static class MenuCommand
     /// Null without a match.</summary>
     public static Func<VortexArena.Common.Menu.MatchSnapshot?>? Match;
 
+    /// <summary>The running match's voting; null at the menu, in a recording and before the server has let the player in.</summary>
+    public static Func<IVoteSource?>? Votes;
+
     // Only local hosts have a policy service. Never send local model paths to a remote server.
     public static Func<string?>? BotStatus;
     public static Action? RefreshBotPolicy;

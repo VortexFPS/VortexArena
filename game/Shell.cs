@@ -826,6 +826,7 @@ public partial class Shell : Node
         MenuCommand.IsWarmup = () => _netGame?.IsWarmup ?? _legacyGame?.IsWarmup ?? false;
         MenuCommand.IsRecording = () => _netGame?.IsRecording ?? _legacyGame?.DemoPath is { Length: > 0 };
         MenuCommand.MatchInfo = () => _netGame?.MatchInfo ?? _legacyGame?.MatchInfo ?? ("", "", "");
+        MenuCommand.Votes = () => _netGame is { } native ? native.Votes : _legacyGame?.Votes;
         MenuCommand.BotStatus = () => _netGame?.ServerWorld?.NeuralStatus;
         MenuCommand.RefreshBotPolicy = () => _netGame?.ServerWorld?.RequestPolicyRefresh();
         MenuCommand._reaches = () => _legacyGame is { } stock ? stock.SettingReaches : null;
@@ -967,6 +968,7 @@ public partial class Shell : Node
         MenuCommand.IsSpectating = MenuCommand.IsTeamplay = MenuCommand.IsWarmup = MenuCommand.IsRecording = null;
         MenuCommand.MatchInfo = null;
         MenuCommand.Match = null;
+        MenuCommand.Votes = null;
         Menu.Vortex.ProfilePage.OnLegacyServer = null;
         Menu.Vortex.ProfilePage.LegacyIdentity = null;
         Menu.Stage.MenuStageHost.Shutdown();

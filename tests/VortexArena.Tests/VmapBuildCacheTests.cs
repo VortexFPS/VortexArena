@@ -868,4 +868,79 @@ public sealed class VmapBuildCacheTests : IDisposable
             Assert.Equal(4 * 6, seen.Count);
         }
     }
+
+    [Fact]
+    public void VmapOccluderBuilder_IncludesStaticOpaqueWorldBrushes_ExcludesMovingLiquidsTransparentAndSmallDetail()
+    {
+        var doc = new VmapDocument();
+        doc.Entities.Add(new VmapEntity { Id = 1, ClassName = "worldspawn" });
+
+        // 1. Large static opaque solid wall (256x32x256 -> face area 65,536 qu^2 >= 512) -> INCLUDED.
+        VmapBrush staticWall = MakeBox(1, new Vector3(0, 0, 0), new Vector3(256, 32, 256), "textures/stone/wall01");
+        staticWall.ContentFlags = 0x1; // CONTENTS_SOLID
+        doc.Brushes.Add(staticWall);
+
+        // 2. Editor-authored solid wall with ContentFlags == 0 (unset -> solid by default) -> INCLUDED.
+        VmapBrush editorWall = MakeBox(2, new Vector3(512, 0, 0), new Vector3(768, 32, 256), "textures/concrete/wall02");
+        editorWall.ContentFlags = 0;
+        doc.Brushes.Add(editorWall);
+
+        // 3. Moving door submodel (SubmodelIndex > 0) -> EXCLUDED (never occlude behind moving doors).
+        VmapBrush door = MakeBox(3, new Vector3(1024, 0, 0), new Vector3(1280, 32, 256), "textures/metal/door01");
+        door.SubmodelIndex = 1;
+        door.ContentFlags = 0x1;
+        doc.Brushes.Add(door);
+
+        // 4. Non-worldspawn entity brush (SubmodelIndex == 0, owned by func_wall) -> EXCLUDED.
+        VmapBrush funcWall = MakeBox(4, new Vector3(1536, 0, 0), new Vector3(1792, 32, 256), "textures/stone/wall01");
+        funcWall.ContentFlags = 0x1;
+        doc.Brushes.Add(funcWall);
+        doc.Entities.Add(new VmapEntity { Id = 2, ClassName = "func_wall", BrushIds = { 4 } });
+
+        // 5. Water volume (CONTENTS_WATER) -> EXCLUDED.
+        VmapBrush water = MakeBox(5, new Vector3(2048, 0, 0), new Vector3(2304, 256, 64), "textures/liquids_water/pool");
+        water.ContentFlags = 0x20;
+        doc.Brushes.Add(water);
+
+        // 6. Warpzone window brush -> EXCLUDED.
+        VmapBrush warp = MakeBox(6, new Vector3(2560, 0, 0), new Vector3(2816, 32, 256), "textures/common/warpzone");
+        warp.ContentFlags = 0x1;
+        doc.Brushes.Add(warp);
+
+        // 7. Glass/grate transparent wall -> EXCLUDED by headless conservative filter.
+        VmapBrush glass = MakeBox(7, new Vector3(3072, 0, 0), new Vector3(3328, 32, 256), "textures/facility/glass_window");
+        glass.ContentFlags = 0x1;
+        doc.Brushes.Add(glass);
+
+        // 8. Tiny detail brush (16x16x16 -> face area 256 qu^2 < 512 threshold) -> EXCLUDED.
+        VmapBrush tiny = MakeBox(8, new Vector3(3584, 0, 0), new Vector3(3600, 16, 16), "textures/stone/wall01");
+        tiny.ContentFlags = 0x1;
+        doc.Brushes.Add(tiny);
+
+        var cache1 = new VmapBakedCache { DocumentHash = "occ_hash" };
+        var cache2 = new VmapBakedCache { DocumentHash = "occ_hash" };
+        Assert.True(VmapOccluderBuilder.TryBakeToCache(doc, cache1));
+        Assert.True(VmapOccluderBuilder.TryBakeToCache(doc, cache2));
+
+        Assert.True(cache1.TryGetBlob(VmapBakedCache.OccludersBlob, out byte[]? blob1));
+        Assert.True(cache2.TryGetBlob(VmapBakedCache.OccludersBlob, out byte[]? blob2));
+        Assert.Equal(blob1, blob2); // Deterministic encoding.
+
+        Assert.True(VmapBuildCache.TryDecodeOccluderBlob(blob1!, out Vector3[] verts, out int[] indices));
+        Assert.True(indices.Length > 0 && indices.Length % 3 == 0);
+
+        // Every emitted vertex must come ONLY from brush 1 (x in [0, 256]) or brush 2 (x in [512, 768]).
+        Assert.All(verts, v => Assert.True(
+            (v.X >= -0.01f && v.X <= 256.01f) || (v.X >= 512f - 0.01f && v.X <= 768.01f),
+            $"Unexpected occluder vertex from excluded brush at X={v.X}"));
+        Assert.Contains(verts, v => v.X <= 256.01f);
+        Assert.Contains(verts, v => v.X >= 511.99f && v.X <= 768.01f);
+
+        // Explicit shader predicate overrides name heuristic cleanly.
+        var customCache = new VmapBakedCache { DocumentHash = "occ_hash" };
+        Assert.True(VmapOccluderBuilder.TryBakeToCache(doc, customCache, mat => mat.Contains("wall01", StringComparison.Ordinal)));
+        Assert.True(customCache.TryGetBlob(VmapBakedCache.OccludersBlob, out byte[]? customBlob));
+        Assert.True(VmapBuildCache.TryDecodeOccluderBlob(customBlob!, out Vector3[] customVerts, out _));
+        Assert.All(customVerts, v => Assert.InRange(v.X, -0.01f, 256.01f));
+    }
 }

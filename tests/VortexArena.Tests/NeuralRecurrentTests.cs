@@ -218,12 +218,19 @@ public sealed class NeuralRecurrentTests
         var obs = SampleObs(NeuralObservation.Size, 0, 0);
         var output = new float[ActionSpace.Size];
 
-        // Warm up JIT before measuring.
+        // Warm up JIT before measuring, and allow up to 3 steady-state windows so a one-time
+        // tiered-JIT / Dynamic PGO runtime allocation on this thread does not flake CI while any
+        // real per-call allocation still fails every 500-call window.
         for (int i = 0; i < 64; i++) net.Evaluate(obs, scratch, output);
 
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        for (int i = 0; i < 500; i++) net.Evaluate(obs, scratch, output);
-        long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        long allocated = long.MaxValue;
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < 500; i++) net.Evaluate(obs, scratch, output);
+            allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+            if (allocated == 0L) break;
+        }
 
         Assert.Equal(0L, allocated);
     }

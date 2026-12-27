@@ -63,8 +63,16 @@ public sealed class ClientNet : IDisposable
     // remote entities, keyed by their server net id.
     private readonly Dictionary<int, RemoteEntity> _remotes = new();
     private readonly Dictionary<int, NetEntityState> _brushModels = new();
+    private readonly Dictionary<int, BrushTrack> _brushTracks = new();
     internal IReadOnlyDictionary<int, NetEntityState> BrushModels => _brushModels;
     internal event Action<IReadOnlyDictionary<int, NetEntityState>>? BrushesChanged;
+
+    internal sealed class BrushTrack
+    {
+        public readonly InterpolationBuffer Interp = new();
+        public float LastServerTime;
+        public NetEntityState State;
+    }
 
     internal sealed class RemoteEntity
     {
@@ -189,6 +197,16 @@ public sealed class ClientNet : IDisposable
     /// mirrors this onto the prediction carrier each frame so client prediction scales speed like authority.</summary>
     public float LocalSpeedMultiplier { get; private set; } = 1f;
 
+    /// <summary>Server-replicated per-owner gravity multiplier (0 = 1.0x default, e.g. 0.375 inside Xoylent's
+    /// <c>trigger_gravity</c>), active conveyor velocity, and ground brush mover carry state.</summary>
+    public OwnerMoveCarry LocalMoveCarry { get; private set; } = OwnerMoveCarry.None;
+    public float LocalGravity => LocalMoveCarry.Gravity;
+    public NVec3 LocalConveyorMoveDir => LocalMoveCarry.ConveyorMoveDir;
+    public int LocalGroundBrushNetId => LocalMoveCarry.GroundBrushNetId;
+    public NVec3 LocalGroundVelocity => LocalMoveCarry.GroundVelocity;
+    public bool PredictedOnGroundMover => _reconciler.Predicted.OnGroundMover;
+    public NVec3 PredictedMoverCarryOffset => _reconciler.Predicted.MoverCarryOffset;
+
     /// <summary>True when the local client is observing (free-fly) and not following any specific player.</summary>
     public bool IsObserving => SpectateeStatus != 0 && SpectateeStatus == LocalNetId;
 
@@ -246,7 +264,8 @@ public sealed class ClientNet : IDisposable
     /// <summary>The stair-smoothing Z offset to subtract from <see cref="PredictedOrigin"/> Z when placing the
     /// camera (so it glides over steps). Advanced by the REAL frame delta <paramref name="frameDt"/> (clamped),
     /// NOT the server-synced render clock — the rebasing clock's quantized jumps made the view jitter up/down.</summary>
-    public float PredictedStairOffset(float frameDt) => _reconciler.GetStairSmoothOffset(frameDt);
+    public float PredictedStairOffset(float frameDt, bool groundNetworkEntity = false)
+        => _reconciler.GetStairSmoothOffset(frameDt, groundNetworkEntity);
 
     /// <summary>
     /// Push the live stair-smoothing tunables into the reconciler before reading <see cref="PredictedStairOffset"/>.
@@ -527,6 +546,9 @@ public sealed class ClientNet : IDisposable
         HasEntitySnapshot = false;
         SnapshotRevision++;
         _brushModels.Clear();
+        _brushTracks.Clear();
+        LocalMoveCarry = OwnerMoveCarry.None;
+        _entityMovement?.SetMoveCarry(OwnerMoveCarry.None, default, hasGroundSnapOrigin: false);
         BrushesChanged?.Invoke(_brushModels);
         LocalState = null; // drop the captured local entcs slice across reconnect/map change
         // session-scoped replication state: a fresh session re-sends all cvars and starts override-free.
@@ -1726,6 +1748,7 @@ public sealed class ClientNet : IDisposable
 
         var localWeaponRings = VortexArena.Net.OwnerWeaponRings.Read(ref r);
         var localInventory = VortexArena.Net.OwnerInventory.Read(ref r);
+        var localMoveCarry = VortexArena.Net.OwnerMoveCarry.Read(ref r);
 
         if (!r.BadRead && !stale)
         {
@@ -1744,6 +1767,11 @@ public sealed class ClientNet : IDisposable
             LocalSpeedMultiplier = localSpeedMultiplier;
             LocalWeaponRings = localWeaponRings;
             LocalInventory = localInventory;
+            if (localMoveCarry != LocalMoveCarry)
+            {
+                LocalMoveCarry = localMoveCarry;
+                _reconciler.InvalidatePrediction();
+            }
         }
 
         // movevars: when the server's physics changed, stamp the replicated values into our cvar store.
@@ -1843,11 +1871,47 @@ public sealed class ClientNet : IDisposable
             bool hadBrushes = _brushModels.Count > 0;
             _brushModels.Clear();
             foreach (var (id, state) in entities)
-                if (state.Kind == NetEntityKind.BrushCollider)
-                    _brushModels.Add(id, state);
+            {
+                if (state.Kind != NetEntityKind.BrushCollider)
+                    continue;
+                _brushModels.Add(id, state);
+                if (!_brushTracks.TryGetValue(id, out BrushTrack? track))
+                {
+                    track = new BrushTrack();
+                    _brushTracks[id] = track;
+                }
+                track.State = state;
+                bool brushTeleported = (state.Flags & NetEntityFlags.Teleported) != 0;
+                var bsnap = new Snapshot
+                {
+                    Time = serverTime,
+                    Origin = state.Origin,
+                    Angles = state.Angles,
+                    Velocity = state.Velocity,
+                };
+                track.Interp.AutoVelocity = state.Velocity == NVec3.Zero;
+                track.Interp.Note(bsnap, brushTeleported, track.LastServerTime);
+                track.LastServerTime = serverTime;
+            }
+            if (_brushTracks.Count > _brushModels.Count)
+            {
+                _staleScratch.Clear();
+                foreach (int id in _brushTracks.Keys)
+                    if (!_brushModels.ContainsKey(id))
+                        _staleScratch.Add(id);
+                for (int i = 0; i < _staleScratch.Count; i++)
+                    _brushTracks.Remove(_staleScratch[i]);
+            }
             if (hadBrushes || _brushModels.Count > 0)
                 BrushesChanged?.Invoke(_brushModels);
         }
+
+        // Feed the fresh owner physics carry (gravity, conveyor, ground brush mover) and the ground brush's
+        // snapshot origin into EntityMovementStep BEFORE Reconcile replays unacked inputs.
+        NetEntityState groundBrushState = default;
+        bool hasGroundBrushSnap = localMoveCarry.GroundBrushNetId != 0
+            && _brushModels.TryGetValue(localMoveCarry.GroundBrushNetId, out groundBrushState);
+        _entityMovement?.SetMoveCarry(localMoveCarry, hasGroundBrushSnap ? groundBrushState.Origin : default, hasGroundBrushSnap);
 
         // Fix B — POST-HITCH STALL HOLD (defense-in-depth for the spawn-rubberband; Fix A removes the pre-match-freeze
         // case, this covers any other shared-thread stall: mid-match GC, a heavier map). After a frame hitch the
@@ -1874,7 +1938,15 @@ public sealed class ClientNet : IDisposable
             // Stash the previous prediction at the (newly) acked frame for the error measurement, then update the
             // authoritative state the reconciler replays from.
             _previousPredictionAtAck = _reconciler.Predicted;
-            _serverState = new PredictedState { WarpFrame = warpFrame, Origin = origin, Velocity = velocity, OnGround = onGround };
+            _serverState = new PredictedState
+            {
+                WarpFrame = warpFrame,
+                Origin = origin,
+                Velocity = velocity,
+                OnGround = onGround,
+                OnGroundMover = onGround && localMoveCarry.GroundBrushNetId != 0 && localMoveCarry.GroundVelocity != NVec3.Zero,
+                MoverCarryOffset = NVec3.Zero,
+            };
             _serverAckedSeq = ackedSeq;
 
             // Reconcile immediately so prediction error is measured + smoothing armed the moment the ack lands.
@@ -1968,6 +2040,37 @@ public sealed class ClientNet : IDisposable
 
     /// <summary>The net ids of all known remote entities (the renderer iterates these to place nodes).</summary>
     public IReadOnlyCollection<int> RemoteIds => _remotes.Keys;
+
+    /// <summary>
+    /// Resolve the smoothed visual pose of an inline brush mover for this render frame. Non-ridden movers
+    /// smoothly interpolate between snapshots at <see cref="PlayerRenderTime"/> (matching remote players).
+    /// When the local player is actively riding a moving brush with client prediction enabled, its visual
+    /// origin rides in lockstep with <see cref="PredictedMoverCarryOffset"/> (plus any sub-tic lead) so the
+    /// elevator floor never lags behind or clips through the player's feet.
+    /// </summary>
+    internal bool TrySampleBrushPose(int id, float subticLead, out NVec3 origin, out NVec3 angles)
+    {
+        if (!_brushTracks.TryGetValue(id, out BrushTrack? track) || !track.Interp.HasData)
+        {
+            origin = default;
+            angles = default;
+            return false;
+        }
+        Snapshot s = track.Interp.Sample(PlayerRenderTime);
+        origin = s.Origin;
+        angles = s.Angles;
+
+        if (UseClientMovement
+            && id == LocalGroundBrushNetId
+            && _reconciler.Predicted.OnGroundMover)
+        {
+            // Keep the ridden platform floor in exact phase with the predicted rider (LatestServerTime +
+            // MoverCarryOffset + optional Path-B sub-tic lead). Clamp subticLead so a hitch cannot overshoot.
+            float clampedLead = Math.Clamp(subticLead, 0f, 0.05f);
+            origin = track.State.Origin + _reconciler.Predicted.MoverCarryOffset + track.State.Velocity * clampedLead;
+        }
+        return true;
+    }
 
     /// <summary>Concrete non-boxing key collection for hot-path snapshot iteration.</summary>
     internal Dictionary<int, RemoteEntity>.KeyCollection RemoteIdKeys => _remotes.Keys;

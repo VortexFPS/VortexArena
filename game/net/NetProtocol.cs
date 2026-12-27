@@ -168,7 +168,9 @@ public static class NetProtocol
     /// v40: snapshots append the ragdolls of dead players under delta bit 30.
     /// v41: server → victim directional damage indicator (<see cref="NetControl.DamageIndicator"/>).
     /// v42: 16-bit entity angles (<see cref="NetPrecision.High"/>) for smooth slow rotation / ascending ghosts,
-    ///      plus replicated server <c>slowmo</c> time scale in <see cref="NetControl.MatchState"/>.
+    ///      replicated server <c>slowmo</c> time scale in <see cref="NetControl.MatchState"/>, and
+    ///      <see cref="VortexArena.Net.OwnerMoveCarry"/> appended to the owner block (per-player gravity multiplier,
+    ///      active conveyor velocity, and ground brush mover id/velocity/yaw-rate for lockstep riding prediction).
     public const uint ProtocolVersion = 42;
 
     /// <summary>Ordered, reliable ENet channel — handshake, spawns/removes, notifications, scores.</summary>

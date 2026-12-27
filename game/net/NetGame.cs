@@ -3128,7 +3128,13 @@ public sealed partial class NetGame : Node3D
         // proper hull + client flags to slide-and-step.
         _carrier = SpawnCarrier();
 
-        _movementStep = _carrier is not null ? new EntityMovementStep(_carrier) { MapWarpzones = _serverWorld?.Warpzones } : null;
+        _movementStep = _carrier is not null
+            ? new EntityMovementStep(_carrier)
+            {
+                MapWarpzones = _serverWorld?.Warpzones,
+                BrushLiveOriginLookup = _isListenServer ? LookupListenServerBrushOrigin : null,
+            }
+            : null;
         IMovementStep step = (IMovementStep?)_movementStep ?? new NullMovementStep();
 
         ClientNet? client = (_isListenServer && _server is not null)
@@ -6355,7 +6361,11 @@ public sealed partial class NetGame : Node3D
         _entityView?.TickFrame(delta);
         _render?.TickFrame(delta);
         if (_brushModels is { } brushes && GodotObject.IsInstanceValid(brushes))
+        {
+            float subticLead = CvarOr(Api.Cvars, "cl_movement_subtic_extrapolate", 1f) != 0f ? _inputAccum : 0f;
+            brushes.UpdateAnimatedPoses(_client, subticLead);
             brushes.CullFrame();
+        }
         _streamer?.TickFrame(delta);
         _musicPlayer?.TickFrame(delta);
         _viewModel?.TickFrame(delta);
@@ -7213,9 +7223,10 @@ public sealed partial class NetGame : Node3D
                 }
 
                 // Mirror the server-resolved per-player speed multiplier (Speed powerup / speed·disability buffs /
-                // entrap nade) onto the prediction carrier so PlayerPhysics' predicted leg scales the top speed like
-                // authority (the carrier has none of those status effects to recompute it). 1 while none active.
+                // entrap nade) and per-player gravity multiplier (trigger_gravity) onto the prediction carrier.
                 _carrier.SpeedMultiplierPredicted = _client.LocalSpeedMultiplier;
+                _carrier.Gravity = _client.LocalGravity;
+                _carrier.ConveyorMoveDir = _client.LocalConveyorMoveDir;
 
                 // PRE-MATCH FREEZE mirror (the real spawn-rubberband fix): the server pins the player at spawn while
                 // `time < game_starttime` (GameWorld.preMatchFreeze, canMove=false). Mirror that onto the PREDICTOR so
@@ -18545,7 +18556,12 @@ public sealed partial class NetGame : Node3D
         // Set 0 to render the eye at the last simulated tic (no extrapolation) — an A/B isolation switch for the
         // bhop-timing jitter; the proper fix (a gravity-correct partial-tic sub-step, like DP) supersedes it.
         if (CvarOr(Api.Cvars, "cl_movement_subtic_extrapolate", 1f) != 0f)
-            predicted += viewVelocity * _inputAccum;
+        {
+            NVec3 extrapVel = viewVelocity;
+            if (!localDead && !_client.MatchIntermission && _client.PredictedOnGroundMover)
+                extrapVel += _client.LocalGroundVelocity;
+            predicted += extrapVel * _inputAccum;
+        }
 
         // The camera follows the body of the dead player, which tumbles and slides in the server's steps.
         if (!localDead) _deadView = null;
@@ -18578,6 +18594,8 @@ public sealed partial class NetGame : Node3D
             _faithfulSmoothing.StairSmoothSpeed = CvarOr(cv, "cl_stairsmoothspeed", 200f);
             _faithfulSmoothing.StepHeight = CvarOr(cv, "sv_stepheight", 31f);
             bool onground = _carrier?.OnGround ?? true;
+            bool groundNetworkEntity = _client.LocalGroundBrushNetId != 0
+                || (onground && _carrier?.GroundEntity is { Solid: Solid.Bsp });
             // ApplyWarpFrame resets the smoother directly for map crossings.
             bool teleported = _carrier?.FixAngle ?? false;
             if (_carrier is not null && _carrier.LastTeleportTime != _lastSmoothedTeleportTime)
@@ -18587,7 +18605,7 @@ public sealed partial class NetGame : Node3D
                     teleported = true;
             }
             VortexArena.Net.FaithfulViewSmoothing.Result r =
-                _faithfulSmoothing.Apply(predicted.Z, dtSim, onground, eyeOfsZ, teleported);
+                _faithfulSmoothing.Apply(predicted.Z, dtSim, onground, eyeOfsZ, teleported, groundNetworkEntity);
             predicted.Z = r.StairZ;
         }
         else
@@ -18599,7 +18617,9 @@ public sealed partial class NetGame : Node3D
                 stepHeight:  CvarOr(cv, "sv_stepheight", 31f),
                 snapSpeed:   CvarOr(cv, "cl_stairsmooth_snapspeed", 30f),
                 catchupTime: CvarOr(cv, "cl_stairsmooth_catchuptime", 0.1f));
-            predicted.Z -= _client.PredictedStairOffset(dtSim);
+            bool groundNetworkEntity = _client.LocalGroundBrushNetId != 0
+                || ((_carrier?.OnGround ?? false) && _carrier?.GroundEntity is { Solid: Solid.Bsp });
+            predicted.Z -= _client.PredictedStairOffset(dtSim, groundNetworkEntity);
         }
         // The crouch blend is a spring of our own in both paths: Base's average starts with a jerk, and how long
         // it takes depends on the frame rate. An observer's eye is its origin, and there is nothing to glide.
@@ -19458,6 +19478,20 @@ public sealed partial class NetGame : Node3D
             _client.BrushesChanged += collision.Sync;
             collision.Sync(_client.BrushModels);
         }
+    }
+
+    /// <summary>Resolve a moving brush's live server origin on a listen server so client prediction accounts
+    /// for any 1-tick advance between the last snapshot pose and the live shared entity table.</summary>
+    private NVec3? LookupListenServerBrushOrigin(int brushNetId)
+    {
+        if (_serverWorld is null)
+            return null;
+        int idx = brushNetId - ServerNet.EntityNetBase;
+        var all = _serverWorld.Services.EntityTable.All;
+        if ((uint)idx >= (uint)all.Count)
+            return null;
+        Entity e = all[idx];
+        return e is { IsFreed: false, Solid: Solid.Bsp } ? e.Origin : null;
     }
 
     /// <summary>The VFS vpaths a configured map name is probed at (bare → maps/, +.bsp) — mirrors GameDemo.</summary>

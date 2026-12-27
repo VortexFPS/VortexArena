@@ -60,7 +60,7 @@ public static class MapVolumes
             this_.Speed = 200f;
         this_.MoveDir *= this_.Speed;     // QC: movedir *= speed (the cached per-tick conveyor velocity)
         this_.Think = ConveyorThink;
-        this_.NextThink = MapMover.Now();
+        this_.NextThink = MathF.Max(MapMover.Now(), float.Epsilon); // Zero means no scheduled think.
         if (!string.IsNullOrEmpty(this_.TargetName))
             this_.Use = ConveyorLegacyUse; // QC generic_netlinked_legacy_use: a targeted conveyor toggles
         // QC: this.reset = generic_netlinked_reset; this.reset(this) — a TARGETED conveyor starts OFF unless
@@ -110,7 +110,7 @@ public static class MapVolumes
     /// </summary>
     private static void ConveyorThink(Entity self)
     {
-        self.NextThink = MapMover.Now();
+        self.NextThink = MathF.Max(MapMover.Now(), float.Epsilon);
         if (Api.Services is null)
             return;
 
@@ -132,7 +132,9 @@ public static class MapVolumes
         // list so appending to it mid-loop doesn't disturb _volumeScratch. FindInBox queries the volume's exact
         // AABB (the precise overlap test lives inside it) — replaces the old bounding-SPHERE FindInRadius whose
         // half-diagonal radius over-scanned, then a per-entity BoxesOverlap trimmed (upstream b6e02fe3 pattern).
-        Api.Entities.FindInBox(self.AbsMin, self.AbsMax, _volumeScratch);
+        // Expand by DP's 1-unit areagrid margin so a player standing ON TOP of a SOLID_BSP func_conveyor
+        // (separated from AbsMax.Z by the 1/32u collision impact nudge) is still claimed.
+        Api.Entities.FindInBox(self.AbsMin - Vector3.One, self.AbsMax + Vector3.One, _volumeScratch);
         for (int i = 0; i < _volumeScratch.Count; i++)
         {
             Entity it = _volumeScratch[i];
@@ -227,7 +229,7 @@ public static class MapVolumes
     /// </summary>
     private static void LadderThink(Entity self)
     {
-        self.NextThink = MapMover.Now();
+        self.NextThink = MathF.Max(MapMover.Now(), float.Epsilon);
         if (Api.Services is null)
             return;
 
@@ -241,7 +243,9 @@ public static class MapVolumes
         // Snapshot the box scan into the reused buffer (alloc-free); `held` above is a distinct list, so
         // appending to it mid-loop doesn't disturb _volumeScratch (the conveyor think drained it first).
         // FindInBox queries the volume's exact AABB (precise overlap inside) — no follow-up BoxesOverlap needed.
-        Api.Entities.FindInBox(self.AbsMin, self.AbsMax, _volumeScratch);
+        // Expand by DP's 1-unit areagrid margin so a player standing ON TOP of a SOLID_BSP func_conveyor
+        // (separated from AbsMax.Z by the 1/32u collision impact nudge) is still claimed.
+        Api.Entities.FindInBox(self.AbsMin - Vector3.One, self.AbsMax + Vector3.One, _volumeScratch);
         for (int i = 0; i < _volumeScratch.Count; i++)
         {
             Entity it = _volumeScratch[i];

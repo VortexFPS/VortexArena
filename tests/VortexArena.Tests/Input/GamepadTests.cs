@@ -205,7 +205,8 @@ public sealed class GamepadTests : IDisposable
         string root = AppContext.BaseDirectory;
         while (!File.Exists(Path.Combine(root, "VortexArena.csproj"))) root = Path.GetDirectoryName(root)!;
         string[] keys = File.ReadLines(Path.Combine(root, "data", "core.pk3dir", "vortex-binds.cfg"))
-            .Where(l => l.StartsWith("bind ", StringComparison.Ordinal)).Select(l => l.Split(' ')[1]).ToArray();
+            .Where(l => l.StartsWith("bind ", StringComparison.Ordinal)).Select(l => l.Split(' ')[1])
+            .Where(k => GamepadKeys.Canonical(k) is not null).ToArray(); // the file binds keyboard keys too
         Assert.Equal(16, keys.Length);
         Assert.Equal(16, keys.Distinct().Count());
         Assert.All(keys, k => Assert.Equal(k, GamepadKeys.Canonical(k)));

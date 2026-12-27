@@ -112,4 +112,50 @@ public sealed class LegacySceneLedger
         released.AddRange(_slots.Keys);
         _slots.Clear();
     }
+
+    /// <summary>
+    /// True when <paramref name="a"/> and <paramref name="b"/> name the same model or two LOD levels of
+    /// the same model (e.g. <c>models/player/erebus.iqm</c> and <c>models/player/erebus_lod1.iqm</c>).
+    /// Used by the deferred model-swap path so an entity only keeps showing its old node while a new LOD
+    /// or skin of the same model loads, never an unrelated entity's model.
+    /// </summary>
+    public static bool IsSameModelLodVariant(string a, string b)
+    {
+        if (string.IsNullOrEmpty(a) || string.IsNullOrEmpty(b)) return false;
+        if (string.Equals(a, b, StringComparison.OrdinalIgnoreCase)) return true;
+        SplitBaseModel(a.AsSpan(), out ReadOnlySpan<char> stemA, out ReadOnlySpan<char> extA);
+        SplitBaseModel(b.AsSpan(), out ReadOnlySpan<char> stemB, out ReadOnlySpan<char> extB);
+        if (!extA.Equals(extB, StringComparison.OrdinalIgnoreCase)) return false;
+        if (stemA.Length != stemB.Length) return false;
+        for (int i = 0; i < stemA.Length; i++)
+        {
+            char ca = stemA[i] == '\\' ? '/' : char.ToLowerInvariant(stemA[i]);
+            char cb = stemB[i] == '\\' ? '/' : char.ToLowerInvariant(stemB[i]);
+            if (ca != cb) return false;
+        }
+        return true;
+
+        static void SplitBaseModel(ReadOnlySpan<char> path, out ReadOnlySpan<char> stem, out ReadOnlySpan<char> ext)
+        {
+            int dot = path.LastIndexOf('.');
+            int slash = Math.Max(path.LastIndexOf('/'), path.LastIndexOf('\\'));
+            if (dot > slash)
+            {
+                stem = path[..dot];
+                ext = path[dot..];
+            }
+            else
+            {
+                stem = path;
+                ext = ReadOnlySpan<char>.Empty;
+            }
+            // Strip trailing "_lod<digit>" (e.g. _lod0, _lod1, _lod2, _lod3).
+            if (stem.Length > 5
+                && char.IsAsciiDigit(stem[^1])
+                && stem[^5..^1].Equals("_lod", StringComparison.OrdinalIgnoreCase))
+            {
+                stem = stem[..^5];
+            }
+        }
+    }
 }

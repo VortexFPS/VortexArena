@@ -153,11 +153,11 @@ public partial class DialogSettingsGameView : QcTab
         TR();
             TDempty(0.2f);
             TD(1, 1, Qc.Label("Back distance")).Dep("chase_active", 1, 1);
-            TD(1, 1.8f, Qc.Slider(10, 100, 1, "chase_back", "", "%s qu")).Dep("chase_active", 1, 1);
+            TD(1, 1.8f, Qc.Slider(20, 160, 1, "chase_back", "", "%s qu")).Dep("chase_active", 1, 1);
         TR();
             TDempty(0.2f);
             TD(1, 1, Qc.Label("Up distance")).Dep("chase_active", 1, 1);
-            TD(1, 1.8f, Qc.Slider(10, 50, 1, "chase_up", "", "%s qu")).Dep("chase_active", 1, 1);
+            TD(1, 1.8f, Qc.Slider(-10, 80, 1, "chase_up", "", "%s qu")).Dep("chase_active", 1, 1);
         TR();
         TR();
             TD(1, 3, Qc.Check(1, "cl_clippedspectating", "Allow passing through walls while spectating"));

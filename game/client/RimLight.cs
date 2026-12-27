@@ -24,7 +24,8 @@ namespace VortexArena.Game.Client;
 ///
 /// <para><b>Cvars</b>: <c>cl_rimlight</c> (master, default 0), <c>cl_rimlight_strength</c>,
 /// <c>cl_rimlight_teams</c> (colour teammates/enemies by team), <c>cl_rimlight_powerup</c> (pulse on a
-/// powerup carrier), <c>cl_rimlight_power</c> (falloff exponent — higher is a thinner band).</para>
+/// powerup carrier), <c>cl_rimlight_power</c> (falloff exponent — higher is a thinner band). Apart from those,
+/// <c>cl_forceenemy_glow</c> outlines enemies, also with the master off.</para>
 /// </summary>
 public static class RimLight
 {
@@ -80,14 +81,14 @@ public static class RimLight
     }
 
     private static int s_rimCvarVer = int.MinValue;
-    private static bool s_cvEnabled, s_cvPowerup, s_cvTeams;
+    private static bool s_cvEnabled, s_cvPowerup, s_cvTeams, s_cvEnemyGlow;
     private static float s_cvPower = 2.5f, s_cvStrength = 0.6f;
 
     /// <summary>True when <c>cl_rimlight</c> is enabled (cached on cvar version so callers can skip powerup
     /// probes on steady frames when rim light is off and already cleared).</summary>
     internal static bool IsEnabled
     {
-        get { RefreshCvars(); return s_cvEnabled; }
+        get { RefreshCvars(); return s_cvEnabled || s_cvEnemyGlow; }
     }
 
     private static void RefreshCvars()
@@ -98,6 +99,7 @@ public static class RimLight
         s_rimCvarVer = ver;
         s_cvPower = MathF.Max(0.5f, Cvar("cl_rimlight_power", 2.5f));
         s_cvEnabled = Cvar("cl_rimlight", 0f) != 0f;
+        s_cvEnemyGlow = Cvar("cl_forceenemy_glow", 0f) > 0f;
         s_cvStrength = MathF.Max(0f, Cvar("cl_rimlight_strength", 0.6f));
         s_cvPowerup = Cvar("cl_rimlight_powerup", 1f) != 0f;
         s_cvTeams = Cvar("cl_rimlight_teams", 1f) != 0f;
@@ -108,12 +110,13 @@ public static class RimLight
     {
         RefreshCvars();
         power = s_cvPower;
+        Color enemy = EnemyGlow(colormap);
         if (!s_cvEnabled)
-            return ModelTint.Black;
+            return enemy;
 
         float strength = s_cvStrength;
         if (strength <= 0f)
-            return ModelTint.Black;
+            return enemy;
 
         // A powerup carrier outranks the team rim: it is the more urgent fact, and stacking the two would
         // just produce a muddy colour that says neither.
@@ -125,6 +128,9 @@ public static class RimLight
             return new Color(s, s * 0.85f, s * 0.25f);   // warm gold
         }
 
+        if (enemy != ModelTint.Black)
+            return enemy;
+
         if (s_cvTeams)
         {
             Color team = ModelTint.TeamColor(colormap, out bool hasTeam);
@@ -133,6 +139,17 @@ public static class RimLight
         }
 
         return ModelTint.Black;
+    }
+
+    /// <summary>The outline of an enemy (<c>cl_forceenemy_glow</c>, packed into the colormap for enemies only), in
+    /// the colour they are painted with, or white.</summary>
+    private static Color EnemyGlow(int colormap)
+    {
+        float glow = VortexArena.Engine.Simulation.CsqcModelAppearance.UnpackGlow(colormap);
+        if (glow <= 0f)
+            return ModelTint.Black;
+        ModelTint.ColormapColors(colormap, out _, out Color c, out _);
+        return new Color(c.R * glow, c.G * glow, c.B * glow);
     }
 
     private static float Cvar(string name, float fallback)

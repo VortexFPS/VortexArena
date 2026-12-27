@@ -25,6 +25,7 @@ public sealed class ChatLineEditor
     private string _tabPrefix = "";
     private readonly List<string> _tabMatches = new();
     private int _tabIndex = -1;
+    private bool _tabMention;   // the cycle is through @names
 
     public int MaxLength { get; }
 
@@ -268,9 +269,38 @@ public sealed class ChatLineEditor
         return true;
     }
 
+    /// <summary>
+    /// Replace the <c>@query</c> at the caret by the picked player's <c>@name</c> and a space, with the caret behind it.
+    /// The whole word goes, also when the caret stands inside it, and a space that already follows is not doubled. Tab
+    /// right afterwards goes on to the next candidate. False, and nothing changed, without a query or when the name
+    /// does not fit into the line.
+    /// </summary>
+    public bool SelectMentionCandidate(IReadOnlyList<ChatMentionCandidate>? candidates, int index)
+    {
+        if (candidates is null || (uint)index >= (uint)candidates.Count
+            || !ChatMentions.TryGetQuery(_text, _caret, out int start, out _))
+            return false;
+        int end = _caret;
+        while (end < _text.Length && !char.IsWhiteSpace(_text[end])) end++;
+        if (end < _text.Length && _text[end] == ' ') end++;
+        string handle = ChatMentions.Handle(candidates[index].RawName);
+        if (_text.Length - (end - start) + handle.Length > MaxLength)
+            return false;
+
+        ResetTabState();
+        for (int i = 0; i < candidates.Count; i++)
+            _tabMatches.Add(ChatMentions.Handle(candidates[i].RawName));
+        _tabTokenStart = start;
+        _tabIndex = index;
+        _tabMention = true;
+        _caret = end;
+        ApplyTabReplacement(handle);
+        return true;
+    }
+
     private void ApplyTabReplacement(string match)
     {
-        string suffix = _tabTokenStart == 0 ? ": " : " ";
+        string suffix = _tabTokenStart == 0 && !_tabMention ? ": " : " ";
         string replacement = match + suffix;
         int replaceLen = _caret - _tabTokenStart;
         int newTotal = _text.Length - replaceLen + replacement.Length;
@@ -291,6 +321,7 @@ public sealed class ChatLineEditor
         _tabPrefix = "";
         _tabMatches.Clear();
         _tabIndex = -1;
+        _tabMention = false;
     }
 
     private static int PrevWordStart(string s, int caret)

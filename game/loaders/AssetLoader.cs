@@ -906,6 +906,14 @@ public sealed class AssetLoader
 
     /// <summary>Debug: identify this loader instance + the skeletal parse cache's current contents, for the
     /// cold-cache forensics print (a mid-match parse MISS names the loader and what it believed was cached).</summary>
+    public bool HasSkeletalParse(string vpath)
+    {
+        if (string.IsNullOrEmpty(vpath)) return false;
+        string key = AssetPaths.Normalize(vpath);
+        lock (_skeletalCacheGate)
+            return _skeletalParseCache.ContainsKey(key);
+    }
+
     public string DescribeSkeletalParseCache()
     {
         lock (_skeletalCacheGate)

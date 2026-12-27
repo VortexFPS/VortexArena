@@ -13,6 +13,7 @@ using VortexArena.Formats.Md3;
 using VortexArena.Formats.Mdl;
 using VortexArena.Formats.Sidecars;
 using VortexArena.Formats.Sprites;
+using VortexArena.Formats.Wavefront;
 
 namespace VortexArena.Legacy.Csqc;
 
@@ -156,7 +157,8 @@ public static class LegacyModelLoader
             else if (data.StartsWith("IBSP"u8)) model = FromBsp(name, BspReader.Read(data));
             // Quake's ammunition and health boxes are small maps ("maps/b_bh25.bsp")
             else if (name.EndsWith(".bsp", StringComparison.OrdinalIgnoreCase) && Q1BspReader.IsQ1Format(data)) model = FromQ1Bsp(name, Q1BspReader.Read(data));
-            // A format DarkPlaces loads and this does not (ZYM, PSK, OBJ, MD2): it exists, its size is unknown.
+            else if (name.EndsWith(".obj", StringComparison.OrdinalIgnoreCase)) model = FromObj(name, ObjReader.Read(data));
+            // A format DarkPlaces loads and this does not (ZYM, PSK, MD2): it exists, its size is unknown.
             else model = new LegacyModel { Name = name, Kind = LegacyModelKind.Alias };
             return model is not null && frameGroups is not null ? FrameGroupify(model, frameGroups) : model;
         }
@@ -215,6 +217,40 @@ public static class LegacyModelLoader
             Mins = Vector3.Min(Mins, v);
             Maxs = Vector3.Max(Maxs, v);
         }
+    }
+
+    // Mod_OBJ_Load (with Xonotic's mod_obj_orientation 0): static alias model whose bounds come from its vertices.
+    private static LegacyModel FromObj(string name, Md3Data obj)
+    {
+        Box box = default;
+        float yawRadiusSq = 0f, radiusSq = 0f;
+        foreach (Md3Surface surface in obj.Surfaces)
+        {
+            foreach (Md3Vertex[] frame in surface.FrameVertices)
+            {
+                foreach (Md3Vertex vertex in frame)
+                {
+                    Vector3 p = vertex.Position;
+                    box.Add(p);
+                    float xySq = p.X * p.X + p.Y * p.Y;
+                    if (xySq > yawRadiusSq) yawRadiusSq = xySq;
+                    float rSq = xySq + p.Z * p.Z;
+                    if (rSq > radiusSq) radiusSq = rSq;
+                }
+            }
+        }
+        return new LegacyModel
+        {
+            Name = name,
+            Kind = LegacyModelKind.Alias,
+            Format = "obj",
+            NormalMins = box.Mins,
+            NormalMaxs = box.Maxs,
+            YawRadius = MathF.Sqrt(yawRadiusSq),
+            Radius = MathF.Sqrt(radiusSq),
+            NumPoses = 1,
+            Scenes = new[] { new LegacyAnimScene("static", 0, 1, 10, true) },
+        };
     }
 
     // Mod_IDP3_Load. The box is Mod_Alias_CalculateBoundingBox: every vertex of every frame.

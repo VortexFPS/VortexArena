@@ -331,8 +331,39 @@ public sealed partial class GodotLegacyPresentation
     }
 
     private PrecacheRun? _deferred;
-    // Main thread only: what has been asked for, and what has come back.
-    private readonly HashSet<string> _deferredAsked = new(StringComparer.Ordinal), _deferredReady = new(StringComparer.Ordinal);
+    // Main thread only: what has been asked for, what has come back, and what missed in the VFS.
+    private readonly HashSet<string> _deferredAsked = new(StringComparer.Ordinal), _deferredReady = new(StringComparer.Ordinal),
+        _deferredMissing = new(StringComparer.Ordinal);
+    private int _lastVfsMountVersion = -1;
+
+    private void SyncVfsNegativeCaches()
+    {
+        int current = _vfs.MountVersion;
+        if (_lastVfsMountVersion == current) return;
+        bool hadPrevious = _lastVfsMountVersion >= 0;
+        _lastVfsMountVersion = current;
+        if (!hadPrevious) return;
+
+        ModelData.InvalidateNegativeCache();
+        if (_deferredMissing.Count > 0)
+        {
+            foreach (string name in _deferredMissing)
+            {
+                _deferredAsked.Remove(name);
+                _deferredReady.Remove(name);
+            }
+            _deferredMissing.Clear();
+        }
+        // Retry any proxy that previously failed because its model was not yet mounted in the VFS.
+        for (int i = 0; i < _edictProxies.Length; i++)
+            if (_edictProxies[i] is { Failed: true }) FreeProxy(i);
+        List<int>? failedKeys = null;
+        foreach (KeyValuePair<int, Proxy> kv in _proxies)
+            if (kv.Value.Failed) (failedKeys ??= new()).Add(kv.Key);
+        if (failedKeys is not null)
+            foreach (int key in failedKeys) FreeProxy(key);
+        InvalidateIneligibleStaticBatches();
+    }
 
     /// <summary>Models being read on demand right now (asked for and not yet back).</summary>
     public int DeferredPending => _deferredAsked.Count - _deferredReady.Count;
@@ -395,6 +426,7 @@ public sealed partial class GodotLegacyPresentation
         if (!LegacyQcHost.IsSafePath(model) || !_vfs.Exists(model))
         {
             _deferredReady.Add(model);   // nothing to read: the build will fail as it would have
+            _deferredMissing.Add(model);
             return;
         }
         if (_deferred is not { } run)
@@ -417,6 +449,7 @@ public sealed partial class GodotLegacyPresentation
                 if (!_vfs.Exists(sibling))
                 {
                     _deferredReady.Add(sibling);
+                    _deferredMissing.Add(sibling);
                     continue;
                 }
                 Interlocked.Increment(ref run.PendingModels);

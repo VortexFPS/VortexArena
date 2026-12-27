@@ -99,7 +99,7 @@ public sealed class ViewEntityRenderer
     /// <summary>Use the actual attack. A late packet must never flash the replacement gun.</summary>
     public void Flash(in MuzzleFlashSource source)
     {
-        if (source.ShooterId <= 0 || (uint)source.WeaponId >= Weapons.Count
+        if (source.ShooterId <= 0 || _render.IsShadowOnly(source.ShooterId) || (uint)source.WeaponId >= Weapons.Count
             || !_held.TryGetValue(source.ShooterId, out Held? held) || held.WeaponId != source.WeaponId
             || held.Muzzle is not { } socket || !GodotObject.IsInstanceValid(socket) || !socket.IsVisibleInTree())
             return;
@@ -153,6 +153,8 @@ public sealed class ViewEntityRenderer
                 h.Holder.Visible = true;
         }
 
+        bool playerHeld = s.Kind == NetEntityKind.Player;
+
         // [#34] Attach a player's held weapon to the owner's HAND marker when available (QC setattachment to
         // tag_weapon / "bip01 r hand"); fall back to the origin+yaw fixed-offset pose while the skeletal model
         // is still streaming. Fast-path when already attached to the exact same marker (0 StringName allocs,
@@ -201,6 +203,8 @@ public sealed class ViewEntityRenderer
                         h.HasLastModelPos = false;
                         _render.InvalidateEntityMeshCache(e.Index);
                     }
+                    // Without a hand yet it hangs in the open, which must not show in that player's own view.
+                    if (playerHeld) h.Holder.Visible = !_render.IsShadowOnly(e.Index);
                     // Pose the holder to the player's interpolated frame (same Quake→Godot mapping as EntityNode).
                     h.Holder.Position = Coords.ToGodot(e.Origin);
                     h.Holder.Basis = Coords.YawBasis(e.Angles.Y); // +θ about Godot +Y (playtest-bugs #76)
@@ -212,7 +216,6 @@ public sealed class ViewEntityRenderer
         // (phase 2) lowers the OLD weapon out of the hand, then at the bottom the model swaps and WS_RAISE
         // (phase 1) raises the NEW weapon (.m_switchingweapon) into place. Outside a transition (phase 0) show the
         // settled active weapon. Standalone ViewModel entities ignore the wepent block (model index only).
-        bool playerHeld = s.Kind == NetEntityKind.Player;
         int displayWeaponId = playerHeld ? e.DisplayWeaponId : weaponId;
 
         // Swap visible cached weapon model on weapon change (builds each weapon once per player and hides

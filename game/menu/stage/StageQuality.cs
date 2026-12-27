@@ -42,8 +42,7 @@ public sealed partial class MenuStage
         if (q == _quality)
             return;
         Viewport vp = GetViewport();
-        // The match draws into this same viewport, so what it was set to is put back when the scene goes away.
-        s_before ??= (vp.Msaa3D, vp.UseTaa, vp.ScreenSpaceAA, vp.PositionalShadowAtlasSize, vp.Scaling3DScale, vp.Scaling3DMode, vp.Disable3D);
+        RememberViewport(vp);
         if (q != Still && !_built)
         {
             BuildScene();
@@ -63,6 +62,29 @@ public sealed partial class MenuStage
         foreach (ShaderMaterial m in _blasts)
             m.SetShaderParameter("steps", q == High ? 56 : q == Medium ? 36 : 22);
         GD.Print($"[MenuStage] quality {q}");
+    }
+
+    /// <summary>The match draws into this same viewport, so what it was set to is put back when the scene goes away.</summary>
+    private static void RememberViewport(Viewport vp) =>
+        s_before ??= (vp.Msaa3D, vp.UseTaa, vp.ScreenSpaceAA, vp.PositionalShadowAtlasSize, vp.Scaling3DScale, vp.Scaling3DMode, vp.Disable3D);
+
+    private void RestoreViewport()
+    {
+        if (s_before is not { } b) return;
+        Viewport vp = GetViewport();
+        (vp.Msaa3D, vp.UseTaa, vp.ScreenSpaceAA, vp.PositionalShadowAtlasSize, vp.Scaling3DScale, vp.Scaling3DMode, vp.Disable3D)
+            = (b.Msaa, b.Taa, b.Fxaa, b.Atlas, b.Scale, b.Mode, b.Disable3D);
+        s_before = null;
+    }
+
+    /// <summary>Draw what there is of the scene, behind the cover: what is added is made ready for the graphics card as it
+    /// comes.</summary>
+    private void BeginDrawing()
+    {
+        Viewport vp = GetViewport();
+        RememberViewport(vp);
+        SetEffects(vp, _env!, Math.Max(Low, WantedQuality));
+        vp.Disable3D = false;
     }
 
     private void SetEffects(Viewport vp, Godot.Environment env, int q)
@@ -96,33 +118,129 @@ public sealed partial class MenuStage
     private static Viewport.Msaa SceneSamples(int quality, Viewport.Msaa chosen) =>
         quality == High || chosen < Viewport.Msaa.Msaa2X ? chosen : Viewport.Msaa.Msaa2X;
 
-    public override void _ExitTree() => Release();
+    // The menu's scene is always let go of before its node is (MenuStageHost), unless the game quits: then no further frame
+    // comes in which it could be freed bit by bit.
+    public override void _ExitTree() => Release(now: Background);
+
+    // ------------------------------------------------------------------------------------------------ pausing
+
+    private bool _paused;
+    private System.Threading.Tasks.TaskCompletionSource? _resumed;
+    private WorldEnvironment? _world;
+    private CanvasLayer? _cover;
+
+    /// <summary>
+    /// Something else has the screen. The scene stays in memory, but nothing of it is drawn, lit or moved, and the
+    /// viewport, which is the match's too, gets its own settings back. A scene that is still being made waits.
+    /// </summary>
+    public void Pause()
+    {
+        if (_paused || _released) return;
+        _paused = true;
+        _resumed = new();
+        SetWarmPause(false);
+        SetLive3D(false);
+        Visible = false;
+        SetProcess(false);
+        DropStills();
+        if (_cover is not null) _cover.Visible = false;
+        // It looks into the world the match is about to fill.
+        if (_shotWarmer is not null && IsInstanceValid(_shotWarmer)) _shotWarmer.QueueFree();
+        // The viewport takes the first environment in the tree, and the match's would not be it.
+        if (_world is not null) _world.Environment = null;
+        if (_camera is not null) _camera.Current = false;
+        ClientSettings.SetMenuScene(MenuState.Cvars, false);
+        RestoreViewport();
+    }
+
+    /// <summary>The menu is back: the scene is drawn from this frame on, with the camera already in place.</summary>
+    public void Resume(string shot)
+    {
+        if (!_paused || _released) return;
+        _paused = false;
+        Visible = true;
+        SetProcess(true);
+        ClientSettings.SetMenuScene(MenuState.Cvars, true);
+        if (_world is not null) _world.Environment = _env;
+        _camera?.MakeCurrent();
+        ShowShot(shot, instant: true);
+        if (_building && !_built)
+        {
+            if (_cover is not null) _cover.Visible = true;
+            SetWarmPause(true);
+            if (_env is not null) BeginDrawing();
+        }
+        else
+        {
+            _wanted = WantedQuality;
+            _quality = -1;
+            if (_wanted != Still && !_built)
+            {
+                // It could not be drawn before, or pictures were chosen until now.
+                _quality = Still;
+                if (_failed) FallBackToPicture(); else { ShowCover(true); BuildLater(); }
+            }
+            else
+                SetQuality(_wanted);
+        }
+        _heroCvars = int.MinValue;
+        FollowSettings();
+        AdvanceHeroLoad();
+        _Process(0);
+        System.Threading.Tasks.TaskCompletionSource? waiting = _resumed;
+        _resumed = null;
+        waiting?.TrySetResult();
+    }
+
+    /// <summary>The dark ground the menu stands on for the moments until the scene is there.</summary>
+    private void ShowCover(bool on)
+    {
+        if (!on)
+        {
+            _cover?.QueueFree();
+            _cover = null;
+            return;
+        }
+        if (_cover is not null || _stills is not null) return;
+        AddChild(_cover = new CanvasLayer { Name = "Cover", Layer = -10 });
+        var ground = new ColorRect { Color = new Color("0a0e14"), MouseFilter = Control.MouseFilterEnum.Ignore };
+        ground.SetAnchorsPreset(Control.LayoutPreset.FullRect);
+        _cover.AddChild(ground);
+    }
+
+    private bool _failed;
+
+    private void FallBackToPicture()
+    {
+        _failed = _wanted != Still && !_built;
+        _quality = -1;
+        SetQuality(Still);
+        ShowCover(false);
+    }
 
     /// <summary>Stop drawing and give the viewport its own settings back, now rather than when the node is freed: a
     /// match that starts loading this frame reads them.</summary>
-    public void Release()
+    /// <param name="now">Free everything before this returns, and wait for the other threads. Only when the game quits.</param>
+    public void Release(bool now = false)
     {
         if (_released)
             return;
         _released = true;
+        _resumed?.TrySetResult();
         SetWarmPause(false);
         SetLive3D(false);
         Visible = false;
         DropStills();
         SetProcess(false);
-        FreeResources();
+        FreeResources(now);
         if (_counted) s_alive--;
         if (s_alive <= 0)
         {
             ClearCachedStageWorld();
             ClientSettings.SetMenuScene(MenuState.Cvars, false);
         }
-        if (s_alive > 0 || s_before is not { } b)
-            return;
-        Viewport vp = GetViewport();
-        (vp.Msaa3D, vp.UseTaa, vp.ScreenSpaceAA, vp.PositionalShadowAtlasSize, vp.Scaling3DScale, vp.Scaling3DMode, vp.Disable3D)
-            = (b.Msaa, b.Taa, b.Fxaa, b.Atlas, b.Scale, b.Mode, b.Disable3D);
-        s_before = null;
+        // While it was paused the viewport was somebody else's already.
+        if (s_alive <= 0) RestoreViewport();
     }
 
     // --------------------------------------------------------------------------------------- still pictures
@@ -181,6 +299,8 @@ public sealed partial class MenuStage
             if (System.IO.File.Exists(near)) bytes = System.IO.File.ReadAllBytes(near);
         }
         string path = $"menu/stage/{name}.jpg";
+        // Not every shot has a picture: the profile page's shows the player's own model, which no picture could.
+        if (bytes is null && !SharedVfs!.Exists(path)) path = "menu/stage/home.jpg";
         if (bytes is null && SharedVfs!.Exists(path)) bytes = SharedVfs.ReadBytes(path);
         var img = new Image();
         if (bytes is null || img.LoadJpgFromBuffer(bytes) != Error.Ok)

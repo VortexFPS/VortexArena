@@ -101,6 +101,9 @@ public sealed class PlayerGait
 
     internal PlayerLegRig Rig => _rig;
 
+    /// <summary>Called each time a boot comes down, from inside <see cref="Advance"/>.</summary>
+    public Action<Footfall>? Touchdown { get; set; }
+
     /// <summary>0 at the left boot's touchdown, 0.5 at the right one's.</summary>
     public float Phase => _phase;
     /// <summary>Cycles of two steps per second at the present speed.</summary>
@@ -418,7 +421,7 @@ public sealed class PlayerGait
                 if (c < before || left <= 1e-4f) f.Swing = 1f;
                 else f.Swing += (1f - f.Swing) * MathF.Min(1f, (c - before) / left);
                 f.Rate = (f.Swing - was) / dt; // to go on with when the rhythm ends
-                if (f.Swing >= 0.9999f) Plant(ref f, 0f);
+                if (f.Swing >= 0.9999f) Plant(i, 0f);
             }
         }
     }
@@ -469,7 +472,7 @@ public sealed class PlayerGait
             {
                 f.Rate += (Math.Clamp(f.Rate, 2.9f, 4.6f) - f.Rate) * (1f - MathF.Exp(-12f * dt));
                 f.Swing += f.Rate * dt;
-                if (f.Swing >= 1f) { Plant(ref f, 0.35f); _still = 0f; }
+                if (f.Swing >= 1f) { Plant(i, 0.35f); _still = 0f; }
             }
         }
         if (_feet[0].Mode != Mode.Planted || _feet[1].Mode != Mode.Planted || _still < 0.05f) return;
@@ -548,8 +551,9 @@ public sealed class PlayerGait
         f.Changed = true;
     }
 
-    private static void Plant(ref Foot f, float stance)
+    private void Plant(int leg, float stance)
     {
+        ref Foot f = ref _feet[leg];
         f.Mode = Mode.Planted;
         f.At = f.Goal;
         f.Normal = f.GoalNormal;
@@ -557,7 +561,11 @@ public sealed class PlayerGait
         f.Stance = stance;
         f.Push = f.Tip = 0f;
         f.Changed = true;
+        Report(leg, _running ? 0.5f + 0.4f * Math.Clamp(_run.Value, 0f, 1f) : 0.4f);
     }
+
+    private void Report(int leg, float strength)
+        => Touchdown?.Invoke(new Footfall(leg == 0, _feet[leg].At, _feet[leg].Heading, _feet[leg].Normal, strength));
 
     // Start from the pose on screen and let the difference to the new plan fade, keeping its speed.
     private static void Blend(ref Foot f, in Boot plan)
@@ -976,6 +984,7 @@ public sealed class PlayerGait
             f.HasGoal = false;
             f.Tip = 0f;
             f.Changed = true;
+            Report(i, Footfall.OfLanding(impact));
         }
         if (rolling)
         {

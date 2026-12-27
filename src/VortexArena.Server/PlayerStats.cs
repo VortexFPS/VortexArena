@@ -1,27 +1,21 @@
+using System.Globalization;
 using System.Text;
+using VortexArena.Common;
 using VortexArena.Common.Gameplay;
 
 namespace VortexArena.Server;
 
 /// <summary>
-/// The server player-stats game report — the Godot-free essence of common/playerstats.qc's GameReport
-/// pipeline (Init / AddPlayer / AddTeam / AddEvent / Event accumulator / FinalizePlayer / GameReport). It
-/// accumulates per-player and per-team event tallies over a match (alivetime, wins, matches, joins, per-weapon
-/// accuracy, anticheat, the score columns) keyed by the exact XonStat event-id strings, and serializes them
-/// into the "format version 9" report (<see cref="BuildReport"/>). The actual HTTP upload is an engine concern
-/// and is intentionally outside this Godot-free core — <see cref="GameReport"/> builds the report and clears
-/// <see cref="DelayMapVote"/> synchronously (in QC the async upload callback clears it), so map voting is never
-/// blocked.
-///
-/// Faithful to QC: the DB exists only when <c>g_playerstats_gamereport_uri</c> is non-empty (else the whole
-/// pipeline is a no-op — stats off); accumulation is suppressed during warmup; per-player identity is the
-/// crypto fingerprint, else <c>bot#&lt;skill&gt;#&lt;name&gt;</c>, with a per-match unique fallback on collision;
-/// the <c>joins</c> event only counts players who actually played; event values are floats keyed by
-/// <c>&lt;prefix&gt;:&lt;eventid&gt;</c> with a missing key reading 0.
+/// The server player-stats game report — complete Godot-free parity with Xonotic's
+/// <c>common/playerstats.qc</c> GameReport V9 pipeline (Init / AddPlayer / AddTeam / AddEvent /
+/// Event accumulator / FinalizePlayer / GameReport / V9 serializer / consent gates / async upload).
 /// </summary>
 public sealed class PlayerStats
 {
-    // ---- the canonical event-id strings (QC the PLAYERSTATS_* constants) ----
+    /// <summary>Official XonStat game-report submission endpoint (used to distinguish SERVERFLAG_PLAYERSTATS_CUSTOM).</summary>
+    public const string DefaultGameReportUri = "https://stats.xonotic.org/stats/submit";
+
+    // ---- canonical event-id strings (QC PLAYERSTATS_* constants) ----
     public const string Alivetime = "alivetime";
     public const string AvgLatency = "avglatency";
     public const string Wins = "wins";
@@ -30,12 +24,14 @@ public sealed class PlayerStats
     public const string ScoreboardValid = "scoreboardvalid";
     public const string ScoreboardPos = "scoreboardpos";
     public const string Rank = "rank";
-    public const string TotalPrefix = "total-";       // total-<scorelabel>
+    public const string TotalPrefix = "total-";           // total-<scorelabel>
     public const string ScoreboardPrefix = "scoreboard-"; // scoreboard-<scorelabel>
 
+    private static readonly int[] KillSpreeMilestones = { 3, 5, 10, 15, 20, 25, 30 };
+
     private readonly Dictionary<string, float> _events = new(StringComparer.Ordinal);   // "<prefix>:<eventid>" -> value
-    private readonly Dictionary<string, string> _meta = new(StringComparer.Ordinal);     // "<id>:_playerid" etc.
-    private readonly List<string> _players = new();     // ordered player ids
+    private readonly Dictionary<string, string> _meta = new(StringComparer.Ordinal);    // "<id>:_playerid" etc.
+    private readonly List<string> _players = new();     // ordered player stats ids
     private readonly HashSet<string> _playerSet = new(StringComparer.Ordinal);
     private readonly List<int> _teams = new();          // ordered team numbers
     private readonly List<string> _eventIds = new();    // ordered registered event ids
@@ -44,14 +40,81 @@ public sealed class PlayerStats
     private readonly Dictionary<Player, string> _statsId = new();
     private readonly Dictionary<Player, float> _alivetimeStart = new();
 
+    private bool _firstBloodAwarded;
+    private string _configuredUri = "";
+    private bool _lastTeamplay;
+    private int _lastActivePlayers;
+
     /// <summary>QC <c>PS_GR_OUT_DB &gt;= 0</c>: whether the report DB is live (g_playerstats_gamereport_uri set).</summary>
     public bool Enabled { get; private set; }
 
-    /// <summary>QC <c>PlayerStats_GameReport_DelayMapVote</c>: blocks the map vote until the report is built/sent.</summary>
+    /// <summary>QC <c>PlayerStats_GameReport_DelayMapVote</c>: blocks the map vote until the report is built/uploaded.</summary>
     public bool DelayMapVote { get; private set; }
+
+    /// <summary>In-flight async report upload task when <see cref="ReportUploader"/> is configured, else null.</summary>
+    public Task? PendingUpload { get; private set; }
+
+    /// <summary>The most recently built V9 report payload (empty when disabled or discarded during warmup).</summary>
+    public string LastReport { get; private set; } = "";
 
     /// <summary>True once a match is in warmup (suppresses accumulation + discards the report). Host-wired.</summary>
     public Func<bool> IsWarmup { get; set; } = static () => false;
+
+    // ---- consent providers (QC replicated cl_allow_uid* cvars) ----
+
+    /// <summary>
+    /// QC <c>cvar_cl_allow_uidtracking</c>: persistent ID (<see cref="Player.PersistentId"/>) is only used
+    /// when this returns <c>1</c>; otherwise falls back to per-match <c>player#&lt;id&gt;</c>.
+    /// </summary>
+    public Func<Player, int> AllowUidTrackingProvider { get; set; } = static _ => 1;
+
+    /// <summary>
+    /// QC <c>cvar_cl_allow_uid2name</c>: player netname (<c>n</c> line) is only written when this returns
+    /// <c>1</c> (or for bots).
+    /// </summary>
+    public Func<Player, int> AllowUid2NameProvider { get; set; } = static _ => 1;
+
+    /// <summary>
+    /// QC <c>cvar_cl_allow_uidranking</c>: value for the per-player <c>r &lt;0|1&gt;</c> ranked line (real clients).
+    /// </summary>
+    public Func<Player, int> AllowUidRankingProvider { get; set; } = static _ => 1;
+
+    // ---- match metadata providers (V9 headers) ----
+
+    /// <summary>Watermark for the V9 <c>R</c> line (defaults to g_xonoticversion / g_vortexversion / BuildInfo.Version).</summary>
+    public Func<string>? WatermarkProvider { get; set; }
+
+    /// <summary>Active gametype netname (e.g. "dm", "ctf") for the V9 <c>G</c> line (subject to duel hack).</summary>
+    public Func<string>? GametypeProvider { get; set; }
+
+    /// <summary>Active map name for the V9 <c>M</c> line (falls back to <c>mapname</c> cvar).</summary>
+    public Func<string>? MapNameProvider { get; set; }
+
+    /// <summary>Match correlation ID for the V9 <c>I</c> line (QC <c>matchid</c>).</summary>
+    public Func<string>? MatchIdProvider { get; set; }
+
+    /// <summary>Count of non-default gameplay cvars for the V9 <c>C</c> line (<c>cvar_purechanges_count</c>).</summary>
+    public Func<int>? PurechangesCountProvider { get; set; }
+
+    /// <summary>Server listen port for the V9 <c>U</c> line (falls back to <c>port</c> cvar).</summary>
+    public Func<int>? PortProvider { get; set; }
+
+    /// <summary>Match start time (<c>game_starttime</c>) subtracted from <c>now</c> for the V9 <c>D</c> line.</summary>
+    public Func<float> GameStartTimeProvider { get; set; } = static () => 0f;
+
+    /// <summary>Rounds played in round-based modes for the optional V9 <c>RP</c> line (emitted when &gt; 0).</summary>
+    public Func<int>? RoundsPlayedProvider { get; set; }
+
+    /// <summary>Optional ladder tag for the V9 <c>L</c> line (falls back to <c>g_playerstats_gamereport_ladder</c>).</summary>
+    public Func<string>? LadderProvider { get; set; }
+
+    /// <summary>Configured max-players cap for the Xonotic duel hack (DM + maxplayers==2 + &lt;=2 players -&gt; "duel").</summary>
+    public Func<int>? MaxPlayersProvider { get; set; }
+
+    /// <summary>Active non-observer player count for the duel hack (falls back to tracked player count).</summary>
+    public Func<int>? ActivePlayerCountProvider { get; set; }
+
+    // ---- per-player / per-team feed providers ----
 
     /// <summary>Per-player ping (ms) provider for the latency stat (host-wired; default 0).</summary>
     public Func<Player, float> PingProvider { get; set; } = static _ => 0f;
@@ -70,8 +133,7 @@ public sealed class PlayerStats
 
     /// <summary>
     /// QC the damage-weighted handicap averages for the report (common/playerstats.qc:264-265): yields the
-    /// already-divided <c>handicapgiven</c> / <c>handicaptaken</c> values (<c>given&lt;=0 ? 1 : avg_given_sum/given</c>).
-    /// Host-wired to <see cref="Scores"/>; default null → events stay 0 (suppressed by the != 0 report filter).
+    /// already-divided <c>handicapgiven</c> / <c>handicaptaken</c> values.
     /// </summary>
     public Func<Player, (float given, float taken)>? HandicapReportProvider { get; set; }
 
@@ -79,6 +141,19 @@ public sealed class PlayerStats
     public Func<Player, int>? ScoreboardPosProvider { get; set; }
     public Func<Player, int>? RankProvider { get; set; }
     public Func<Player, IEnumerable<(string label, int value)>>? ScoreColumnsProvider { get; set; }
+
+    /// <summary>Per-team score columns at finalize for <c>Q team#N</c> lines (QC <c>PlayerScore_TeamStats</c>).</summary>
+    public Func<int, IEnumerable<(string label, int value)>>? TeamScoreColumnsProvider { get; set; }
+
+    /// <summary>Whether the player won the match (host-wired via <see cref="WinnerPredicate"/>; default false).</summary>
+    public Func<Player, bool> WinnerPredicate { get; set; } = static _ => false;
+
+    /// <summary>
+    /// Optional async HTTP report uploader: <c>(uri, v9ReportBody) =&gt; Task&lt;bool&gt;</c> (returns true when
+    /// accepted). Supports space-separated failover URIs like QC <c>url_multi_fopen</c>. While uploading,
+    /// <see cref="DelayMapVote"/> remains true and is cleared automatically on completion or failure.
+    /// </summary>
+    public Func<string, string, Task<bool>>? ReportUploader { get; set; }
 
     private static float Skill => Cvars.FloatOr("skill", 5f);
 
@@ -88,7 +163,8 @@ public sealed class PlayerStats
 
     /// <summary>
     /// QC <c>PlayerStats_GameReport_Init</c>: enable the report DB when <c>g_playerstats_gamereport_uri</c> is
-    /// set, clear the tallies, arm <see cref="DelayMapVote"/>, and pre-register the global event keys.
+    /// set, update <see cref="ServerFlags"/> bits, clear the tallies, arm <see cref="DelayMapVote"/>, and
+    /// pre-register the global event keys.
     /// </summary>
     public void Init()
     {
@@ -96,10 +172,32 @@ public sealed class PlayerStats
         _players.Clear(); _playerSet.Clear();
         _teams.Clear();
         _eventIds.Clear(); _eventSet.Clear();
+        _statsId.Clear();
         _alivetimeStart.Clear();
+        _firstBloodAwarded = false;
+        _lastTeamplay = false;
+        _lastActivePlayers = 0;
+        LastReport = "";
+        PendingUpload = null;
 
-        Enabled = !string.IsNullOrEmpty(Cvars.String("g_playerstats_gamereport_uri"));
-        if (!Enabled) { DelayMapVote = false; return; }
+        _configuredUri = Cvars.String("g_playerstats_gamereport_uri").Trim();
+        Enabled = !string.IsNullOrEmpty(_configuredUri);
+
+        // QC common/playerstats.qc:298-308: maintain SERVERFLAG_PLAYERSTATS and SERVERFLAG_PLAYERSTATS_CUSTOM.
+        int sf = ServerFlags.Value & ~(ServerFlags.PlayerStats | ServerFlags.PlayerStatsCustom);
+        if (Enabled)
+        {
+            sf |= ServerFlags.PlayerStats;
+            if (!string.Equals(_configuredUri, DefaultGameReportUri, StringComparison.Ordinal))
+                sf |= ServerFlags.PlayerStatsCustom;
+        }
+        ServerFlags.Value = sf;
+
+        if (!Enabled)
+        {
+            DelayMapVote = false;
+            return;
+        }
 
         DelayMapVote = true;
         AddEvent(Alivetime); AddEvent(AvgLatency); AddEvent(Wins); AddEvent(Matches); AddEvent(Joins);
@@ -120,11 +218,6 @@ public sealed class PlayerStats
                      "kill-spree-20", "kill-spree-25", "kill-spree-30", "botlike", "firstblood", "firstvictim" })
             AddEvent("achievement-" + a);
 
-        // QC anticheat_register_to_playerstats() (playerstats.qc:339): pre-register the anticheat event slots
-        // (anticheat-_time + one per detector) so the per-player anticheat feed at FinalizePlayer lands in the
-        // game report. Base's PlayerStats_GameReport_Event DROPS unregistered events, so registration is the
-        // register-then-emit contract; the port's AddEvent already dedupes/orders, and ReportToPlayerStats emits
-        // these exact ids.
         AntiCheat.RegisterPlayerStats(AddEvent);
     }
 
@@ -135,7 +228,14 @@ public sealed class PlayerStats
         if (!Enabled) return;
         if (teams is not null) foreach (int t in teams) AddTeam(t);
         if (clients is not null)
-            foreach (Player p in clients) { _statsId.Remove(p); AddEvent($"kills-{p.PlayerId}"); AddPlayer(p); }
+        {
+            foreach (Player p in clients)
+            {
+                _statsId.Remove(p);
+                AddEvent($"kills-{p.PlayerId}");
+                AddPlayer(p);
+            }
+        }
     }
 
     // =============================================================================================
@@ -151,40 +251,77 @@ public sealed class PlayerStats
     }
 
     /// <summary>
-    /// QC <c>PlayerStats_GameReport_AddPlayer</c>: assign + register the player's stats id (crypto fingerprint,
-    /// else <c>bot#&lt;skill&gt;#&lt;name&gt;</c>, with a per-match-unique fallback on collision). Idempotent.
+    /// QC <c>PlayerStats_GameReport_AddPlayer</c>: assign + register the player's stats id (persistent ID
+    /// ONLY when <c>cl_allow_uidtracking == 1</c>; bots use <c>bot#&lt;skill&gt;#&lt;name&gt;</c>; empty or
+    /// colliding IDs fall back to <c>player#&lt;id&gt;</c> / <c>bot#&lt;id&gt;</c>). Idempotent.
     /// </summary>
     public void AddPlayer(Player p)
     {
         if (!Enabled || _statsId.ContainsKey(p)) return;
-        string s;
-        if (!string.IsNullOrEmpty(p.PersistentId))
-            s = p.PersistentId;
-        else if (p.IsBot)
-            s = $"bot#{Skill:0.######}#{p.NetName}";
-        else
-            s = "";
-
-        if (s == "" || _playerSet.Contains(s))
-            s = p.IsBot ? $"bot#{p.PlayerId}" : $"player#{p.PlayerId}";
+        string s = ComputeStatsId(p);
 
         _statsId[p] = s;
         if (_playerSet.Add(s))
             _players.Add(s);
     }
 
+    /// <summary>
+    /// QC <c>REPLICATE_APPLYCHANGE("cl_allow_uidtracking", ...)</c>: re-evaluates a connected player's
+    /// stats ID when their consent cvar changes mid-match.
+    /// </summary>
+    public void UpdatePlayerConsent(Player p)
+    {
+        if (!Enabled || p.IsBot || !_statsId.TryGetValue(p, out string? oldId))
+            return;
+
+        string desired = AllowUidTrackingProvider(p) == 1 && !string.IsNullOrEmpty(p.PersistentId)
+            ? p.PersistentId
+            : $"player#{p.PlayerId}";
+
+        if (string.Equals(oldId, desired, StringComparison.Ordinal))
+            return;
+
+        // Avoid colliding with another distinct player's ID.
+        if (_playerSet.Contains(desired))
+            desired = $"player#{p.PlayerId}";
+        if (string.Equals(oldId, desired, StringComparison.Ordinal))
+            return;
+
+        _statsId[p] = desired;
+        if (_playerSet.Add(desired))
+            _players.Add(desired);
+    }
+
+    private string ComputeStatsId(Player p)
+    {
+        string s;
+        if (p.IsBot)
+            s = $"bot#{Skill:0.######}#{p.NetName}";
+        else if (AllowUidTrackingProvider(p) == 1 && !string.IsNullOrEmpty(p.PersistentId))
+            s = p.PersistentId;
+        else
+            s = "";
+
+        if (s == "" || _playerSet.Contains(s))
+            s = p.IsBot ? $"bot#{p.PlayerId}" : $"player#{p.PlayerId}";
+        return s;
+    }
+
     /// <summary>QC <c>PlayerStats_GameReport_AddTeam</c>: register a team number (deduped, ordered).</summary>
     public void AddTeam(int t)
     {
-        if (!Enabled) return;
+        if (!Enabled || t <= 0) return;
         if (!_teams.Contains(t))
             _teams.Add(t);
     }
 
+    /// <summary>Returns the assigned stats ID for <paramref name="p"/> (or empty string if unregistered).</summary>
+    public string StatsIdOf(Player p) => IdOf(p);
+
     private string IdOf(Player p) => _statsId.TryGetValue(p, out var s) ? s : "";
 
     // =============================================================================================
-    // accumulation (QC PlayerStats_GameReport_Event)
+    // accumulation (QC PlayerStats_GameReport_Event & live match feeds)
     // =============================================================================================
 
     /// <summary>QC <c>PlayerStats_GameReport_Event(prefix, eventid, value)</c>: read-add-write; returns the new total.</summary>
@@ -207,16 +344,90 @@ public sealed class PlayerStats
     public float GetPlayer(Player p, string eventId)
         => _events.TryGetValue(IdOf(p) + ":" + eventId, out float v) ? v : 0f;
 
-    /// <summary>QC the alivetime start stamp (PutPlayerInServer): begin counting this player's alive time.</summary>
-    public void BeginAlivetime(Player p, float now) { if (Enabled) _alivetimeStart[p] = now; }
+    /// <summary>Read a team's accumulated event total (0 if absent).</summary>
+    public float GetTeam(int team, string eventId)
+        => _events.TryGetValue($"team#{team}:{eventId}", out float v) ? v : 0f;
 
     /// <summary>
-    /// QC <c>PlayerFrame</c> alivetime AFK-gate (server/client.qc:2858):
-    /// <code>if (this.alivetime_start &amp;&amp; time - CS(this).parm_idlesince &gt;= 30) this.alivetime_start += frametime;</code>
-    /// In QC <c>alivetime_start</c> is a running ACCUMULATOR (frametime is added when idle); the port tracks a
-    /// start TIMESTAMP instead. The same effect — idle time is excluded from the reported alivetime — is achieved by
-    /// advancing the start stamp forward by <paramref name="frameTime"/> whenever the player has been idle for at
-    /// least 30 seconds. Call once per server frame per live, spawned player.
+    /// QC <c>server/scores.qc:375</c>: record <c>total-&lt;label&gt; += delta</c> on every <c>PlayerScore_Add</c>
+    /// outside warmup.
+    /// </summary>
+    public void RecordScoreDelta(Player p, string label, int delta)
+    {
+        if (!Enabled || delta == 0 || string.IsNullOrEmpty(label) || IsWarmup())
+            return;
+        string eventId = TotalPrefix + label;
+        AddEvent(eventId);
+        EventPlayer(p, eventId, delta);
+    }
+
+    /// <summary>
+    /// Live per-death feed (QC <c>server/player.qc:456</c> &amp; <c>server/damage.qc:66,343-359,475</c>):
+    /// flushes the victim's alivetime, tallies <c>kills-&lt;victim.PlayerId&gt;</c>, firstblood/firstvictim,
+    /// kill-spree milestones (3/5/10/15/20/25/30), and the <c>achievement-botlike</c> accident medal.
+    /// </summary>
+    public void RecordDeath(
+        Player? attacker,
+        Player victim,
+        float now,
+        bool teamplay,
+        int attackerKillStreak,
+        int victimScoreAfterDeath)
+    {
+        if (!Enabled)
+            return;
+
+        // Always flush victim's alive time on death (fixes the last-life-only undercount!).
+        FlushAlivetime(victim, now);
+
+        if (IsWarmup())
+            return;
+
+        // Accident / trap death (no player attacker): check achievement-botlike at score -5.
+        if (attacker is null)
+        {
+            if (victimScoreAfterDeath == -5)
+                EventPlayer(victim, "achievement-botlike", 1);
+            return;
+        }
+
+        // Self-kill or teamkill: no enemy murder credit.
+        if (ReferenceEquals(attacker, victim))
+            return;
+        if (teamplay && Teams.SameTeam(attacker, victim))
+            return;
+
+        // Enemy murder: kills-<victim.PlayerId> += 1.
+        string killKey = $"kills-{victim.PlayerId}";
+        AddEvent(killKey);
+        EventPlayer(attacker, killKey, 1);
+
+        // First blood / first victim once per match outside warmup.
+        if (!_firstBloodAwarded)
+        {
+            _firstBloodAwarded = true;
+            EventPlayer(attacker, "achievement-firstblood", 1);
+            EventPlayer(victim, "achievement-firstvictim", 1);
+        }
+
+        // Kill-spree milestones (3/5/10/15/20/25/30).
+        if (Array.IndexOf(KillSpreeMilestones, attackerKillStreak) >= 0)
+            EventPlayer(attacker, $"achievement-kill-spree-{attackerKillStreak}", 1);
+    }
+
+    /// <summary>QC the alivetime start stamp (PutPlayerInServer): begin counting this player's alive time.</summary>
+    public void BeginAlivetime(Player p, float now)
+    {
+        if (!Enabled) return;
+        // Defensive flush if a respawn occurs without an intervening death/observer flush.
+        if (_alivetimeStart.TryGetValue(p, out float prev) && prev > 0f && now > prev)
+            EventPlayer(p, Alivetime, now - prev);
+        _alivetimeStart[p] = now > 0f ? now : float.Epsilon;
+    }
+
+    /// <summary>
+    /// QC <c>PlayerFrame</c> alivetime AFK-gate (server/client.qc:2858): advances the start stamp forward
+    /// by <paramref name="frameTime"/> whenever the player has been idle for at least 30 seconds.
     /// </summary>
     public void AdvanceAliveStart(Player p, float frameTime)
     {
@@ -231,19 +442,20 @@ public sealed class PlayerStats
         if (!Enabled) return;
         if (_alivetimeStart.TryGetValue(p, out float start) && start > 0f)
         {
-            EventPlayer(p, Alivetime, System.Math.Max(0f, now - start));
+            EventPlayer(p, Alivetime, Math.Max(0f, now - start));
             _alivetimeStart[p] = 0f;
         }
     }
 
     // =============================================================================================
-    // finalize + report (QC FinalizePlayer / GameReport / the V9 serializer)
+    // finalize + report (QC FinalizePlayer / GameReport / V9 serializer / async upload)
     // =============================================================================================
 
     /// <summary>
-    /// QC <c>PlayerStats_GameReport_FinalizePlayer</c>: flush alivetime, write the player metadata
-    /// (playerid/netname/team/ranked), the joins event, the accuracy + anticheat tallies, and the average
-    /// latency. Clears the player's stats id so they aren't double-finalized.
+    /// QC <c>PlayerStats_GameReport_FinalizePlayer</c>: flush alivetime, write player metadata
+    /// (playerid, consent-gated netname, team, real-client ranked flag), joins event, handicap,
+    /// accuracy + anticheat tallies, and average latency. Clears the player's stats id so they aren't
+    /// double-finalized.
     /// </summary>
     public void FinalizePlayer(Player p, float now, bool teamplay)
     {
@@ -252,16 +464,24 @@ public sealed class PlayerStats
         if (string.IsNullOrEmpty(id)) return;
 
         FlushAlivetime(p, now);
-        _meta[$"{id}:_playerid"] = p.PlayerId.ToString(System.Globalization.CultureInfo.InvariantCulture);
-        _meta[$"{id}:_netname"] = p.NetName;
+        _meta[$"{id}:_playerid"] = p.PlayerId.ToString(CultureInfo.InvariantCulture);
+
+        // Consent gate: cl_allow_uid2name == 1 (or bot) required to publish netname.
+        if (p.IsBot || AllowUid2NameProvider(p) == 1)
+            _meta[$"{id}:_netname"] = p.NetName;
+        else
+            _meta.Remove($"{id}:_netname");
+
         if (teamplay)
-            _meta[$"{id}:_team"] = ((int)p.Team).ToString(System.Globalization.CultureInfo.InvariantCulture);
+            _meta[$"{id}:_team"] = ((int)p.Team).ToString(CultureInfo.InvariantCulture);
+
+        // Real clients write the `r <0|1>` ranked line from cl_allow_uidranking.
+        if (!p.IsBot)
+            _meta[$"{id}:_ranked"] = AllowUidRankingProvider(p) != 0 ? "1" : "0";
 
         if (GetPlayer(p, Alivetime) > 0f)
             EventPlayer(p, Joins, 1);
 
-        // QC common/playerstats.qc:264-265: the damage-weighted handicap averages (already divided by the
-        // total DMG/DMGTAKEN by the provider; 1 when no damage was dealt/taken).
         if (HandicapReportProvider is not null)
         {
             var (hGiven, hTaken) = HandicapReportProvider(p);
@@ -270,15 +490,21 @@ public sealed class PlayerStats
         }
 
         if (AccuracyProvider is not null)
+        {
             foreach (var (eventId, value) in AccuracyProvider(p))
+            {
+                if (value == 0f || string.IsNullOrEmpty(eventId)) continue;
+                AddEvent(eventId);
                 EventPlayer(p, eventId, value);
+            }
+        }
 
         AnticheatReporter?.Invoke(p, (eventId, value) => EventPlayer(p, eventId, (float)value));
 
         float pingMs = PingProvider(p);
         if (pingMs > 0f)
         {
-            float prev = EventPlayer(p, AvgLatency, 0); // read current
+            float prev = EventPlayer(p, AvgLatency, 0);
             float updated = prev <= 0f ? pingMs : (prev + pingMs) / 2f;
             EventPlayer(p, AvgLatency, -prev + updated);
         }
@@ -287,16 +513,37 @@ public sealed class PlayerStats
     }
 
     /// <summary>
-    /// QC <c>PlayerStats_GameReport(finished)</c>: record each client's rank/scoreboard position + score
-    /// columns, finalize them, then (since the HTTP upload is deferred) clear <see cref="DelayMapVote"/> so map
-    /// voting may proceed. During warmup or with no URI the report is discarded. Returns the built report
-    /// string (the V9 wire form) so a host that DOES implement upload can send it.
+    /// QC <c>PlayerStats_GameReport(finished)</c>: record each team's and client's rank/scoreboard
+    /// columns, finalize players, discard if warmup, serialize the V9 payload, and dispatch async HTTP
+    /// upload when <see cref="ReportUploader"/> is configured.
     /// </summary>
     public string GameReport(bool finished, IEnumerable<Player> clients, float now, bool teamplay)
     {
-        if (!Enabled) { DelayMapVote = false; return ""; }
+        if (!Enabled)
+        {
+            DelayMapVote = false;
+            return "";
+        }
 
-        foreach (Player p in clients)
+        _lastTeamplay = teamplay;
+        var clientList = clients as IList<Player> ?? clients.ToList();
+        _lastActivePlayers = clientList.Count(c => !c.IsObserver);
+
+        if (teamplay && TeamScoreColumnsProvider is not null)
+        {
+            foreach (int team in _teams)
+            {
+                foreach (var (label, value) in TeamScoreColumnsProvider(team))
+                {
+                    if (string.IsNullOrEmpty(label) || value == 0) continue;
+                    string evId = ScoreboardPrefix + label;
+                    AddEvent(evId);
+                    EventTeam(team, evId, value);
+                }
+            }
+        }
+
+        foreach (Player p in clientList)
         {
             if (RankProvider is not null)
                 EventPlayer(p, Rank, RankProvider(p));
@@ -306,9 +553,15 @@ public sealed class PlayerStats
                 EventPlayer(p, ScoreboardValid, 1);
                 EventPlayer(p, ScoreboardPos, pos);
                 if (ScoreColumnsProvider is not null)
+                {
                     foreach (var (label, value) in ScoreColumnsProvider(p))
-                        if (!string.IsNullOrEmpty(label))
-                            EventPlayer(p, ScoreboardPrefix + label, value);
+                    {
+                        if (string.IsNullOrEmpty(label)) continue;
+                        string evId = ScoreboardPrefix + label;
+                        AddEvent(evId);
+                        EventPlayer(p, evId, value);
+                    }
+                }
                 if (finished)
                 {
                     if (IsWinner(p)) EventPlayer(p, Wins, 1);
@@ -323,44 +576,133 @@ public sealed class PlayerStats
         {
             DelayMapVote = false;
             Enabled = false;
+            LastReport = "";
             return "";
         }
 
-        string report = BuildReport(now);
-        // The async HTTP upload is deferred (engine concern); we finish synchronously so the map vote runs.
-        DelayMapVote = false;
+        string report = BuildReport(now, teamplayOverride: teamplay);
+        LastReport = report;
+        Enabled = false; // DB closed after building report (prevents double-report on Shutdown).
+
+        if (ReportUploader is { } uploader && !string.IsNullOrEmpty(_configuredUri))
+        {
+            DelayMapVote = true;
+            PendingUpload = UploadWithFailoverAsync(_configuredUri, report, uploader);
+        }
+        else
+        {
+            DelayMapVote = false;
+        }
+
         return report;
     }
 
-    /// <summary>Whether the player won the match (host-wired via <see cref="WinnerPredicate"/>; default false).</summary>
-    public Func<Player, bool> WinnerPredicate { get; set; } = static _ => false;
+    private async Task UploadWithFailoverAsync(string uriList, string report, Func<string, string, Task<bool>> uploader)
+    {
+        try
+        {
+            string[] uris = uriList.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            foreach (string uri in uris)
+            {
+                try
+                {
+                    if (await uploader(uri, report).ConfigureAwait(false))
+                        break;
+                }
+                catch
+                {
+                    // Try next failover URI if any.
+                }
+            }
+        }
+        finally
+        {
+            DelayMapVote = false;
+        }
+    }
+
     private bool IsWinner(Player p) => WinnerPredicate(p);
 
     /// <summary>
-    /// QC the URL_READY_CANWRITE serializer: build the "format version 9" report string. The exact line keys
-    /// (V/G/O/M/I/S/D/Q/P/i/n/t/e) match XonStat so a host that uploads it is wire-compatible.
+    /// Resolves the V9 <c>G</c> gametype line (QC <c>PlayerStats_GetGametype</c>), applying Xonotic's
+    /// duel hack: Deathmatch with <c>maxplayers == 2</c> and at most 2 active players reports as <c>"duel"</c>.
     /// </summary>
-    public string BuildReport(float now)
+    public string ResolveGametype()
+    {
+        string explicitOverride = Cvars.String("g_playerstats_gametype").Trim();
+        string baseGt = !string.IsNullOrEmpty(explicitOverride)
+            ? explicitOverride
+            : (GametypeProvider?.Invoke() ?? "").Trim();
+
+        if (string.IsNullOrEmpty(baseGt))
+            baseGt = Common.Gameplay.Scoring.GameScores.Gametype;
+
+        if (string.Equals(baseGt, "dm", StringComparison.OrdinalIgnoreCase))
+        {
+            int maxPlayers = MaxPlayersProvider?.Invoke() ?? Cvars.Int("g_maxplayers");
+            int activePlayers = ActivePlayerCountProvider?.Invoke()
+                ?? (_lastActivePlayers > 0 ? _lastActivePlayers : _players.Count);
+            if (maxPlayers == 2 && activePlayers <= 2)
+                return "duel";
+        }
+
+        return baseGt;
+    }
+
+    /// <summary>
+    /// QC <c>URL_READY_CANWRITE</c> serializer: builds the complete "format version 9" XonStat report string
+    /// (<c>V 9</c>, <c>R</c>, <c>G</c>, <c>O</c>, <c>M</c>, <c>I</c>, <c>S</c>, <c>C</c>, <c>U</c>,
+    /// <c>D</c>, optional <c>RP</c>, optional <c>L</c>, team <c>Q</c> blocks, player <c>P/i/n/t/r/e</c> blocks).
+    /// </summary>
+    public string BuildReport(float now, bool? teamplayOverride = null)
     {
         var sb = new StringBuilder();
         sb.Append("V 9\n");
-        sb.Append("G ").Append(Cvars.String("g_playerstats_gametype")).Append('\n');
-        sb.Append("O ").Append(Cvars.String("modname")).Append('\n');
-        sb.Append("M ").Append(Cvars.String("mapname")).Append('\n');
-        sb.Append("S ").Append(Cvars.String("hostname")).Append('\n');
-        sb.Append("D ").Append(System.Math.Max(0f, now).ToString("0.######", System.Globalization.CultureInfo.InvariantCulture)).Append('\n');
 
-        bool teamplay = Cvars.Bool("teamplay");
+        string watermark = ResolveWatermark();
+        sb.Append("R ").Append(watermark).Append('\n');
+        sb.Append("G ").Append(ResolveGametype()).Append('\n');
+        sb.Append("O ").Append(Cvars.String("modname")).Append('\n');
+
+        string mapName = MapNameProvider?.Invoke() ?? "";
+        if (string.IsNullOrEmpty(mapName))
+            mapName = Cvars.String("mapname");
+        sb.Append("M ").Append(mapName).Append('\n');
+
+        string matchId = MatchIdProvider?.Invoke() ?? "";
+        sb.Append("I ").Append(matchId).Append('\n');
+        sb.Append("S ").Append(Cvars.String("hostname")).Append('\n');
+
+        int pureChanges = PurechangesCountProvider?.Invoke() ?? 0;
+        sb.Append("C ").Append(pureChanges.ToString(CultureInfo.InvariantCulture)).Append('\n');
+
+        int port = PortProvider?.Invoke() ?? Cvars.Int("port");
+        sb.Append("U ").Append(port.ToString(CultureInfo.InvariantCulture)).Append('\n');
+
+        float duration = Math.Max(0f, now - GameStartTimeProvider());
+        sb.Append("D ").Append(Fmt(duration)).Append('\n');
+
+        int roundsPlayed = RoundsPlayedProvider?.Invoke() ?? 0;
+        if (roundsPlayed > 0)
+            sb.Append("RP ").Append(roundsPlayed.ToString(CultureInfo.InvariantCulture)).Append('\n');
+
+        string ladder = (LadderProvider?.Invoke() ?? Cvars.String("g_playerstats_gamereport_ladder")).Trim();
+        if (!string.IsNullOrEmpty(ladder))
+            sb.Append("L ").Append(ladder).Append('\n');
+
+        bool teamplay = teamplayOverride ?? (_lastTeamplay || Cvars.Bool("teamplay"));
         if (teamplay)
+        {
             foreach (int t in _teams)
             {
-                sb.Append("Q team#").Append(t).Append('\n');
+                sb.Append("Q team#").Append(t.ToString(CultureInfo.InvariantCulture)).Append('\n');
                 foreach (string e in _eventIds)
                 {
                     if (_events.TryGetValue($"team#{t}:{e}", out float v) && v != 0f)
                         sb.Append("e ").Append(e).Append(' ').Append(Fmt(v)).Append('\n');
                 }
             }
+        }
 
         foreach (string p in _players)
         {
@@ -371,21 +713,42 @@ public sealed class PlayerStats
                 sb.Append("n ").Append(nn).Append('\n');
             if (teamplay && _meta.TryGetValue($"{p}:_team", out string? tm) && !string.IsNullOrEmpty(tm))
                 sb.Append("t ").Append(tm).Append('\n');
+            if (_meta.TryGetValue($"{p}:_ranked", out string? ranked) && !string.IsNullOrEmpty(ranked))
+                sb.Append("r ").Append(ranked).Append('\n');
             foreach (string e in _eventIds)
             {
                 if (_events.TryGetValue($"{p}:{e}", out float v) && v != 0f)
                     sb.Append("e ").Append(e).Append(' ').Append(Fmt(v)).Append('\n');
             }
         }
+
         sb.Append('\n');
         return sb.ToString();
     }
 
-    private static string Fmt(float v) => v.ToString("0.######", System.Globalization.CultureInfo.InvariantCulture);
+    private string ResolveWatermark()
+    {
+        if (WatermarkProvider is not null)
+        {
+            string w = WatermarkProvider();
+            if (!string.IsNullOrEmpty(w))
+                return w;
+        }
+        string xon = Cvars.String("g_xonoticversion");
+        if (!string.IsNullOrEmpty(xon)) return xon;
+        string vtx = Cvars.String("g_vortexversion");
+        if (!string.IsNullOrEmpty(vtx)) return vtx;
+        return string.IsNullOrEmpty(BuildInfo.Version) ? "VortexArena" : BuildInfo.Version;
+    }
+
+    private static string Fmt(float v) => v.ToString("0.######", CultureInfo.InvariantCulture);
 
     /// <summary>Snapshot of all accumulated (key, value) tallies — for tests/inspection.</summary>
     public IReadOnlyDictionary<string, float> Events => _events;
 
     /// <summary>The registered player stats ids (ordered) — for tests/inspection.</summary>
     public IReadOnlyList<string> Players => _players;
+
+    /// <summary>The registered team numbers (ordered) — for tests/inspection.</summary>
+    public IReadOnlyList<int> TeamsList => _teams;
 }

@@ -207,9 +207,14 @@ public sealed class DpEntityTable
     /// EntityFrame5_CL_ReadFrame + CL_MoveLerpEntityStates (cl_ents5.c:331-337, cl_parse.c:1991-2075):
     /// stamp every entity touched by <paramref name="frame"/> with <paramref name="serverTime"/> and
     /// advance its interpolation endpoints (snapping on spawn, model change, teleport bit, &gt;1000-unit
-    /// jump, one-frame <c>fixangle</c>, or attachment change; monster-step smoothing on RENDER_STEP).
+    /// jump, one-frame <c>fixangle</c> on <paramref name="fixAngleEntity"/>, or attachment change;
+    /// monster-step smoothing on RENDER_STEP).
     /// </summary>
-    public void MoveLerpStates(in DpEntityFrame frame, double serverTime, double serverPrevTime, bool teleportFixAngle)
+    /// <param name="fixAngleEntity">
+    /// The entity that received a one-frame <c>fixangle</c> (typically <c>cl.viewentity</c>), or
+    /// <c>-1</c> to apply <paramref name="teleportFixAngle"/> to every entity in the frame.
+    /// </param>
+    public void MoveLerpStates(in DpEntityFrame frame, double serverTime, double serverPrevTime, bool teleportFixAngle, int fixAngleEntity = -1)
     {
         IReadOnlyList<int> changed = frame.Changed;
         for (int i = 0; i < changed.Count; i++)
@@ -230,10 +235,11 @@ public sealed class DpEntityTable
 
             Vector3 odelta = cur.Origin - lerp.NewOrigin;
             Vector3 adelta = cur.Angles - lerp.NewAngles;
+            bool snapForFixAngle = teleportFixAngle && (fixAngleEntity < 0 || number == fixAngleEntity);
             if (!lerp.Initialized || !prev.IsActive || prev.ModelIndex != cur.ModelIndex
                 || ((prev.Effects ^ cur.Effects) & DpProtocol.EfTeleportBit) != 0
                 || Vector3.Dot(odelta, odelta) > 1000f * 1000f
-                || teleportFixAngle
+                || snapForFixAngle
                 || prev.TagIndex != cur.TagIndex
                 || prev.TagEntity != cur.TagEntity)
             {
@@ -304,15 +310,18 @@ public sealed class DpEntityTable
         if (!noLerp && state.LerpDeltaTime > 0)
         {
             double frac = (clientTime - state.LerpStartTime) / state.LerpDeltaTime;
-            if (frac < 1.0 + excess)
+            float t = (float)Math.Clamp(frac, 0.0, 1.0 + excess);
+            if (t == 1f)
             {
-                float t = (float)Math.Max(0.0, frac);
-                origin = state.OldOrigin + (state.NewOrigin - state.OldOrigin) * t;
-                angles = state.OldAngles == state.NewAngles
-                    ? state.NewAngles
-                    : InterpolateAngles(state.OldAngles, state.NewAngles, t);
+                origin = state.NewOrigin;
+                angles = state.NewAngles;
                 return;
             }
+            origin = state.OldOrigin + (state.NewOrigin - state.OldOrigin) * t;
+            angles = state.OldAngles == state.NewAngles
+                ? state.NewAngles
+                : InterpolateAngles(state.OldAngles, state.NewAngles, t);
+            return;
         }
         origin = state.NewOrigin;
         angles = state.NewAngles;

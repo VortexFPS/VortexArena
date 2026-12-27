@@ -103,6 +103,8 @@ public static class MapLoader
     /// <c>r_world_cell_min</c>/<c>_max</c> clamp it. Read once at map load (a build-time mesh parameter — changing
     /// it needs a map reload). Falls back to the default if the cvar store isn't up (e.g. a non-client build).
     /// </summary>
+    internal static float ResolveStageCellSize(BspData bsp) => ResolveCellSize(bsp);
+
     private static float ResolveCellSize(BspData bsp)
     {
         var cv = VortexArena.Game.Menu.MenuState.Cvars;
@@ -433,7 +435,7 @@ public static class MapLoader
         BspData bsp, AssetSystem assets, string mapName, IReadOnlySet<int>? droppedSubmodels,
         bool includeEmbeddedMonitors, float tessTol, float cellSize,
         Func<PreparedLightmapPages?>? getPreloadedLightmaps, VortexArena.Formats.Bsp.BspPvs? prebuiltPvs = null,
-        int maxDop = 2, int mergeBelow = -1)
+        int maxDop = 2, int mergeBelow = -1, bool skipOccluder = false, bool skipPvs = false)
     {
         var surfaces = new Dictionary<SurfaceKey, SurfaceBuilder>();
         var portalFaces = new List<int>();
@@ -521,9 +523,9 @@ public static class MapLoader
             }
         }
 
-        (Vector3[]? occVerts, int[]? occIndices) = BuildWorldOccluderArrays(bsp, assets, surfaces);
-        VortexArena.Formats.Bsp.BspPvs pvs = prebuiltPvs ?? new VortexArena.Formats.Bsp.BspPvs(bsp);
-        int[][]? faceClusters = pvs.HasVis ? pvs.BuildFaceClusterSets() : null;
+        (Vector3[]? occVerts, int[]? occIndices) = skipOccluder ? (null, null) : BuildWorldOccluderArrays(bsp, assets, surfaces);
+        VortexArena.Formats.Bsp.BspPvs pvs = prebuiltPvs ?? (skipPvs ? new VortexArena.Formats.Bsp.BspPvs(new BspData()) : new VortexArena.Formats.Bsp.BspPvs(bsp));
+        int[][]? faceClusters = !skipPvs && pvs.HasVis ? pvs.BuildFaceClusterSets() : null;
         PreparedLightmapPages? preloadedLightmaps = getPreloadedLightmaps?.Invoke();
         LightmapAtlas? atlas = BuildLightmapAtlas(bsp, assets, mapName, deluxe, surfaces.Keys, preloadedLightmaps, useSharedAtlases: false);
         Dictionary<CellKey, Dictionary<SurfaceKey, SurfaceBuilder>> cells =
@@ -531,7 +533,7 @@ public static class MapLoader
 
         // Coalesce small opaque cell surfaces + pack vertex/normal/tangent/index arrays off-thread ONLY when
         // neither WorldMegaBatch nor BspPvsIndexWorld will transform/extract the opaque cells in BuildMap.
-        bool willMegaOrPvsIndex = (atlas is not null && WorldMegaBatch.Enabled())
+        bool willMegaOrPvsIndex = skipPvs || (atlas is not null && WorldMegaBatch.Enabled())
             || (pvs.HasVis && ResolveBspPvsIndexEnabled()
                 && bsp.Nodes.Length > 0 && bsp.Leafs.Length > 0 && bsp.LeafFaces.Length > 0);
         bool precoalesced = false;
@@ -681,11 +683,15 @@ public static class MapLoader
     /// unique surfaces without constructing Godot <see cref="Material"/> / <see cref="Shader"/> resources off-thread
     /// (which races on Godot 4.6's global MaterialStorage state under <c>thread_model=2</c>).
     /// </summary>
-    internal static void WarmWorldSurfaceTexturesOffThread(BspData bsp, AssetSystem assets, PreparedWorldGeometry geom,
+    internal static void WarmWorldSurfaceTexturesOffThread(
+        BspData bsp,
+        AssetSystem assets,
+        PreparedWorldGeometry geom,
+        bool skipReflectCubes = false,
         System.Threading.CancellationToken ct = default)
     {
         var textures = new HashSet<string>(System.StringComparer.OrdinalIgnoreCase);
-        var cubes = new HashSet<string>(System.StringComparer.OrdinalIgnoreCase);
+        var cubes = skipReflectCubes ? null : new HashSet<string>(System.StringComparer.OrdinalIgnoreCase);
         foreach (SurfaceKey key in CollectUniqueWorldMaterialKeys(bsp, assets, geom))
         {
             if (ct.IsCancellationRequested)
@@ -695,7 +701,8 @@ public static class MapLoader
             string shaderName = bsp.Textures[key.TextureIndex].ShaderName ?? string.Empty;
             bool lit = key.LightmapIndex >= 0 || key.LightmapIndex == AtlasLitKey;
             assets.CollectWorldSurfaceTextures(shaderName, lit, textures);
-            assets.CollectWorldSurfaceReflectCube(shaderName, cubes);
+            if (cubes is not null)
+                assets.CollectWorldSurfaceReflectCube(shaderName, cubes);
         }
         foreach (string tex in textures)
         {
@@ -703,11 +710,14 @@ public static class MapLoader
                 return;
             assets.WarmTextureOffThread(tex);
         }
-        foreach (string cube in cubes)
+        if (cubes is not null)
         {
-            if (ct.IsCancellationRequested)
-                return;
-            assets.LoadReflectCubemap(cube);
+            foreach (string cube in cubes)
+            {
+                if (ct.IsCancellationRequested)
+                    return;
+                assets.LoadReflectCubemap(cube);
+            }
         }
     }
 
@@ -717,6 +727,27 @@ public static class MapLoader
     /// <see cref="Menu.Stage.MenuStage"/> can spread world material/shader construction across frames without ever
     /// constructing Godot materials off-thread.
     /// </summary>
+    internal static int AtlasLitKeyValue => AtlasLitKey;
+    internal static int VertexLitKeyValue => VertexLitKey;
+
+    internal static PackedSurfaceData PrepareStageFallbackSurface(SurfaceBuilder sb, bool lightmapped, bool withTangents, bool withColor)
+        => PreparePackedSurface(sb, lightmapped, withTangents, withColor);
+
+    internal static void AddStageFallbackSurface(ArrayMesh mesh, in PackedSurfaceData data)
+        => AddPackedSurface(mesh, in data);
+
+    internal static bool IsStageDepthOrdered(Material mat) => DepthOrdered(mat);
+
+    internal static void BuildStagePortals(Node3D root, BspData bsp, AssetSystem assets, string mapName, bool deluxe,
+        LightmapAtlas? atlas, List<int> portalFaces, List<int> decorFaces, Dictionary<int, List<int>> cameraFaces)
+        => BuildPortalSurfaces(root, bsp, assets, mapName, deluxe, atlas, portalFaces, decorFaces, cameraFaces,
+            null, new List<(MeshInstance3D, int[])>());
+
+    internal static Material ResolveStageFallbackMaterial(BspData bsp, AssetSystem assets, SurfaceKey key, string mapName, bool deluxe, LightmapAtlas? atlas)
+        => key.LightmapIndex == AtlasLitKey && atlas is not null
+            ? ResolveAtlasSurfaceMaterial(bsp, assets, key.TextureIndex, atlas)
+            : ResolveSurfaceMaterial(bsp, assets, key, mapName, deluxe);
+
     internal static void PrebuildWorldMaterialOnMainThread(BspData bsp, AssetSystem assets, string mapName,
         PreparedWorldGeometry geom, SurfaceKey key)
     {
@@ -2991,7 +3022,10 @@ public static class MapLoader
                 if (kv.Value.Indices.Count == 0 || kv.Value.Positions.Count == 0)
                     continue;
                 if (!depthOrderedCache.TryGetValue(kv.Key, out bool ok))
-                    depthOrderedCache[kv.Key] = ok = DepthOrdered(materialFor(kv.Key));
+                {
+                    ok = DepthOrdered(materialFor(kv.Key));
+                    depthOrderedCache[kv.Key] = ok;
+                }
                 if (!ok)
                     continue;
                 if (!grouped.TryGetValue(kv.Key, out List<SurfaceBuilder>? list))
@@ -3196,9 +3230,9 @@ public static class MapLoader
 
             // Build tight capacity tiers (< 75% of full) initialized with zero indices so GPU vertex
             // processing never pays for tens of thousands of trailing degenerate triangles on large streams.
-            ReadOnlySpan<int> tierTriCaps = [256, 2048, 8192];
+            ReadOnlySpan<int> tierTriCaps = [256, 2048, 8192, 16384, 32768];
             int totalTris = flatArr.Length / 3;
-            var tiers = new List<BspPvsIndexWorld.Tier>(5);
+            var tiers = new List<BspPvsIndexWorld.Tier>(7);
             for (int tc = 0; tc < tierTriCaps.Length; tc++)
             {
                 int capTris = tierTriCaps[tc];

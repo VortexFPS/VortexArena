@@ -162,6 +162,36 @@ public class PlayerGaitTests
                 Assert.NotEqual(steps[i - 1], steps[i]);
     }
 
+    [Theory]
+    [InlineData("run")]
+    [InlineData("jump")]
+    public void EachTouchdownIsReportedOnce(string routine)
+    {
+        if (Load("erebus") is not { } rig) return;
+        var steps = new List<Footfall>();
+        rig.Animation.Touchdown = steps.Add;
+        int seen = 0, planted = 0;
+        bool left = true, right = true;
+        Play(rig, PlayerMotionScript.Named(routine), _ =>
+        {
+            if (rig.Gait.LeftBoot.Planted && !left) planted++;
+            if (rig.Gait.RightBoot.Planted && !right) planted++;
+            (left, right) = (rig.Gait.LeftBoot.Planted, rig.Gait.RightBoot.Planted);
+            for (; seen < steps.Count; seen++)
+            {
+                Footfall s = steps[seen];
+                Assert.InRange(s.Strength, 0.3f, 1.35f);
+                Assert.True(s.Normal.Z > 0.5f);
+                var away = new Vector2(s.Position.X - rig.Player.Origin.X, s.Position.Y - rig.Player.Origin.Y);
+                Assert.True(away.Length() < 70f, $"a step {away.Length()} units from the player");
+            }
+        });
+        Assert.True(steps.Count > 4, $"{steps.Count} steps");
+        Assert.InRange(steps.Count, planted, planted + 4);
+        Assert.Contains(steps, s => s.Left);
+        Assert.Contains(steps, s => !s.Left);
+    }
+
     [Fact]
     public void ARowOfHopsIsRunFromOneLegToTheOther()
     {

@@ -17,7 +17,7 @@ public sealed record DecorRadiance(IReadOnlyList<DecorRoomLight.Capture> Sites, 
 
     // An optional bake of just the HDR texels. Derive sites and dimensions from the
     // loaded floor mesh, so even a malformed blob cannot choose sizes or probe positions.
-    internal const string Blob = "decor.radiance";
+    public const string Blob = "decor.radiance";
     private const int Version = 2;
     private const int DigestBytes = 32;
     private static int WidthFor(int quality) => quality > 1 ? 128 : 96;
@@ -34,7 +34,15 @@ public sealed record DecorRadiance(IReadOnlyList<DecorRoomLight.Capture> Sites, 
     {
         cache.Blobs.Remove(Blob);
         cache.BlobVersions.Remove(Blob);
-        if (Build(skins, solution, quality) is not { } capture) return;
+        if (Build(skins, solution, quality) is { } capture)
+            Write(cache, capture, solution, quality);
+    }
+
+    public static void Write(VmapBakedCache cache, DecorRadiance capture, DecorSolution solution, int quality)
+    {
+        cache.Blobs.Remove(Blob);
+        cache.BlobVersions.Remove(Blob);
+        if (quality <= 0 || capture.Rgba.Length == 0 || capture.Width != WidthFor(quality)) return;
         byte[] bytes = new byte[DigestBytes + capture.Rgba.Length * sizeof(float)];
         for (int i = 0; i < capture.Rgba.Length; i++)
             BinaryPrimitives.WriteSingleLittleEndian(bytes.AsSpan(DigestBytes + i * sizeof(float)), capture.Rgba[i]);

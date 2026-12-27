@@ -16,7 +16,7 @@ public sealed partial class QuickPlayPage : VxPage
     public override string Shot => "play";
     private List<ServerEntry> _fit = new();
     private readonly Dictionary<string, int> _playing = new(StringComparer.OrdinalIgnoreCase);
-    private readonly List<VxItem> _rows = new();
+    private VxServerRows _rows = null!;
     private HashSet<string> _modes = new(StringComparer.OrdinalIgnoreCase);
     private Control _hero = null!;
     private VxButton _go = null!;
@@ -64,15 +64,9 @@ public sealed partial class QuickPlayPage : VxPage
         filters.AddChild(choices);
 
         var servers = Vx.Col(0f, VxPanel.Heading("Matching servers", "", out _open, 25f));
-        _rows.Clear();
+        _rows = new VxServerRows(() => _fit, a => VxServers.Join(Host, a), Host.RefreshHints);
         int most = Mathf.Clamp((int)((available - hero - 154f) / 64f), 3, 10);
-        for (int i = 0; i < most; i++)
-        {
-            int at = i;
-            var row = new VxItem(0f, 64f, x => PaintServer(x, at), () => { if (at < _fit.Count) VxServers.Join(Host, _fit[at].Address); });
-            _rows.Add(row);
-            servers.AddChild(row);
-        }
+        for (int i = 0; i < most; i++) servers.AddChild(_rows.Add(64f, PaintServer));
         servers.AddChild(Vx.Pad(_hint = Vx.Data("", Vx.Face.Body, 18f, Vx.Muted, wrap: true), 0f, 18f, 0f, 18f));
         col.AddChild(Vx.Pad(servers, 32f, 28f, 32f, 0f));
         Area(Vx.Scroll(col), left, Top, null, Bottom, w: results);
@@ -111,7 +105,7 @@ public sealed partial class QuickPlayPage : VxPage
         if (_servers != VxServers.Revision) Update();
     }
 
-    public override void PictureLoaded() { foreach (VxItem r in _rows) r.QueueRedraw(); }
+    public override void PictureLoaded() { foreach (VxItem r in _rows.Items) r.QueueRedraw(); }
 
     private void Update()
     {
@@ -125,10 +119,10 @@ public sealed partial class QuickPlayPage : VxPage
         }
         _picked.Text = _modes.Count == 0 ? Localization.Tr("None picked") : $"{_modes.Count} {Localization.Tr("picked")}";
         _open.Text = $"{_fit.Count} {Localization.Tr("open now")}";
-        for (int i = 0; i < _rows.Count; i++) { _rows[i].Visible = i < _fit.Count; _rows[i].QueueRedraw(); }
+        _rows.Sync();
         _hint.Text = Localization.Tr(_modes.Count == 0 ? "Pick at least one mode."
             : _fit.Count == 0 ? "Nobody is playing those modes within your limits right now. Pick more modes, or play the same ones against bots."
-            : "Find match joins the first server. More players and lower ping move a server up the list.");
+            : "Find match joins the first server. Double-click a server to join that one instead.");
         _go.Caption = Localization.Tr(_fit.Count > 0 ? "Find match" : "Play with bots");
         _go.Disabled = _modes.Count == 0;
         _go.QueueRedraw();
@@ -196,22 +190,17 @@ public sealed partial class QuickPlayPage : VxPage
         }
     }
 
-    private void PaintServer(VxItem x, int i)
+    private void PaintServer(VxItem x, ServerEntry s)
     {
-        if (i >= _fit.Count) return;
-        ServerEntry s = _fit[i];
-        x.RowBack();
-        if (i == 0) x.DrawRect(x.Box, Vx.A(Vx.Blue, 0.12f));
+        if (!x.Selected && ReferenceEquals(s, _fit[0])) x.DrawRect(x.Box, Vx.A(Vx.Blue, 0.12f));
         float cy = x.Size.Y * 0.5f, end = x.Size.X, map = end - Vx.F(620);
-        x.Icon(Vx.ModeIcon(s.Gametype), Vx.F(4), cy, 26f);
-        x.Put(Vx.F(48), cy, VxServers.Name(s), Vx.Face.Bold, 20f, null, map - Vx.F(62));
+        x.Icon(Vx.ModeIcon(s.Gametype), Vx.F(12), cy, 26f, Vx.Frost);
+        x.Put(Vx.F(54), cy, VxServers.Name(s), Vx.Face.Bold, 20f, Vx.Frost, map - Vx.F(68));
         if (Vx.MapThumb(s.Map) is { } shot) x.Cover(shot, new Rect2(map, Mathf.Round(cy - Vx.F(16)), Vx.F(52), Vx.F(32)));
-        x.Put(map + Vx.F(64), cy, VxServers.MapTitle(s.Map), Vx.Face.Semi, 20f, null, Vx.F(215));
+        x.Put(map + Vx.F(64), cy, VxServers.MapTitle(s.Map), Vx.Face.Semi, 20f, Vx.Frost, Vx.F(215));
         VxPaint.Players(x, end - Vx.F(325), cy, s, Vx.Frost);
         x.Put(end - Vx.F(170), cy, $"{s.PingText} ms", Vx.Face.Semi, 20f, VxServers.PingColor(s.Ping));
-        var b = new Rect2(end - Vx.F(74), Mathf.Round(cy - Vx.F(15)), Vx.F(70), Vx.F(30));
-        Vx.Cut(x.GetCanvasItem(), b, x.Hot ? Vx.Blue : Vx.Button, Vx.F(8));
-        x.Put(b.Position.X, cy, Localization.Tr("Join"), Vx.Face.Display, 17f, x.Hot ? Vx.OnBlue : Vx.Frost, b.Size.X, 0);
+        if (x.Selected) VxServerRows.PaintJoin(x, end - Vx.F(8));
     }
 
     protected override bool Shortcut(Key key)
@@ -221,6 +210,6 @@ public sealed partial class QuickPlayPage : VxPage
         return true;
     }
 
-    public override IReadOnlyList<(string Key, string Text)> Hints() => new[] { ("Enter", "Select"), ("F5", "Refresh"), ("Q", "Previous tab"), ("E", "Next tab"), ("Esc", "Home") };
+    public override IReadOnlyList<(string Key, string Text)> Hints() => new[] { ("Enter", _rows?.Any == true ? "Join" : "Select"), ("F5", "Refresh"), ("Q", "Previous tab"), ("E", "Next tab"), ("Esc", "Home") };
     public override string Status() => VxServers.TotalsText();
 }

@@ -136,16 +136,29 @@ public static class SoundVariantGroups
     /// <summary>The numbered-variant count for a GlobalSound base name, or 0 if it isn't a counted group.</summary>
     public static int GlobalCount(string name) => GlobalCounts.TryGetValue(name, out int n) ? n : 0;
 
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<(string Sample, int Count), string[]> GlobalSampleCache = new();
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> SingleSampleCache = new(StringComparer.Ordinal);
+
     /// <summary>
     /// Resolve the actual sample file for a counted GlobalSound (QC GlobalSound_sample): when the sound has
     /// a variant count, "&lt;base&gt;&lt;floor(prandom()*count)+1&gt;.wav"; otherwise "&lt;base&gt;.wav".
+    /// Cached per (sample, count) so footsteps and landings allocate zero strings per server tick.
     /// </summary>
     public static string ResolveGlobalSample(GameSound sound)
     {
         int count = GlobalCount(sound.NetName);
         if (count > 0)
-            return $"{sound.Sample}{Prandom.RangeInt(0, count) + 1}.wav";
-        return $"{sound.Sample}.wav";
+        {
+            string[] variants = GlobalSampleCache.GetOrAdd((sound.Sample, count), static key =>
+            {
+                var arr = new string[key.Count];
+                for (int i = 0; i < key.Count; i++)
+                    arr[i] = $"{key.Sample}{i + 1}.wav";
+                return arr;
+            });
+            return variants[Prandom.RangeInt(0, count)];
+        }
+        return SingleSampleCache.GetOrAdd(sound.Sample, static s => $"{s}.wav");
     }
 }
 

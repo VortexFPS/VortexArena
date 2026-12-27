@@ -16,7 +16,7 @@
  "fog": 0.012,
  "exposure": 1.0,
  "hero": {
-  "model": "erebus",
+  "model": "forge/meridian",
   "weapon": "v_nex",
   "yaw": 8,
   "shirt": [
@@ -31,7 +31,7 @@
   ],
   "glow": 2.2,
   "time": 0.4,
-  "skin": 1,
+  "skin": 0,
   "glowColor": [
    0.05,
    0.55,
@@ -434,6 +434,21 @@
    "fov": 46,
    "focus": 8,
    "blur": 0.03
+  },
+  "profile": {
+   "pos": [
+    0.35,
+    1.05,
+    4.2
+   ],
+   "look": [
+    0,
+    0.92,
+    0
+   ],
+   "fov": 36,
+   "focus": 5.5,
+   "blur": 0.05
   }
  }
 }

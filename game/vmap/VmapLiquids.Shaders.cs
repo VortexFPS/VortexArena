@@ -53,6 +53,9 @@ public static partial class VmapLiquids
             vec4 v = inv*vec4(uv*2.-1.,d,1.);
             return v.xyz/max(v.w,.0000001);
         }
+        float depth_z(float d, mat4 inv) {
+            return (inv[2].z*d+inv[3].z)/max(inv[2].w*d+inv[3].w,.0000001);
+        }
         vec2 screen_of(vec3 view, mat4 proj) {
             vec4 c = proj*vec4(view,1.);
             return c.xy/max(c.w,.0001)*.5+.5;
@@ -144,8 +147,9 @@ public static partial class VmapLiquids
                     vec2 q = ground.xz+sun_way.xz*deep;
                     float focus = smoothstep(0.,14.,deep)*exp(-deep/640.)*exp(-dist/4200.);
                     float lod = clamp(log2(max(dist,1.)/520.),0.,5.);
-                    seen *= max(vec3(.42),1.+focus*(web(q,lod)-.42)*2.3);
-                    seen += air*max(web(q,lod)-.62,vec3(0.))*focus*.055;
+                    vec3 caust = web(q,lod);
+                    seen *= max(vec3(.42),1.+focus*(caust-.42)*2.3);
+                    seen += air*max(caust-.62,vec3(0.))*focus*.055;
                 }
                 vec3 through = exp(-absorb*murk*(path+.55*deep));
                 float veil = 1.-exp(-dot(absorb,vec3(.12,.44,.44))*murk*path*1.7);
@@ -177,19 +181,19 @@ public static partial class VmapLiquids
                         if (at_view.z > -4.) break;
                         vec2 s = screen_of(at_view,proj);
                         if (min(s.x,s.y)<0. || max(s.x,s.y)>1.) break;
-                        float gap = -at_view.z+unproject(s,textureLod(scene_depth,s,0.).r,inv).z;
+                        float gap = -at_view.z+depth_z(textureLod(scene_depth,s,0.).r,inv);
                         if (gap > 0. && gap < span*2.4+6.) {
                             vec3 lo = at_view-go*span, hi = at_view;
-                            for (int k=0;k<4;k++) {
+                            for (int k=0;k<3;k++) {
                                 vec3 mid = (lo+hi)*.5;
                                 vec2 m = screen_of(mid,proj);
-                                if (-mid.z+unproject(m,textureLod(scene_depth,m,0.).r,inv).z > 0.) hi = mid; else lo = mid;
+                                if (-mid.z+depth_z(textureLod(scene_depth,m,0.).r,inv) > 0.) hi = mid; else lo = mid;
                             }
                             hit_uv = screen_of(hi,proj);
                             hit = inside(hit_uv);
                             break;
                         }
-                        span *= 1.19;
+                        span *= 1.31;
                     }
                     vec2 far_uv = screen_of(VERTEX+go*30000.,proj);
                     bool ahead = go.z < -.02;

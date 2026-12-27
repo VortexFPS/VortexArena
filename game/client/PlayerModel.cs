@@ -108,6 +108,49 @@ public partial class PlayerModel : Node3D
         }
     }
 
+    // The meshes of the full model and its simpler versions, finest first; null when there is only the one.
+    private Mesh[]? _details;
+    private MeshInstance3D? _detailed;
+
+    /// <summary>Which version is drawn: 0 is the full model.</summary>
+    internal int Detail { get; private set; }
+
+    internal bool HasDetails => _details is not null;
+
+    /// <summary>
+    /// Draw a simpler version of the model, or the full one again. Every visible player's vertices are moved with
+    /// the skeleton each frame, so far away this saves most of a character's cost. The versions share materials,
+    /// surfaces and bones: tints, light and pose carry on as they were.
+    /// </summary>
+    internal void SetDetail(int level)
+    {
+        if (_details is not { } all || !GodotObject.IsInstanceValid(_detailed))
+            return;
+        level = Math.Clamp(level, 0, all.Length - 1);
+        if (level == Detail || !GodotObject.IsInstanceValid(all[level]))
+            return;
+        Detail = level;
+        _detailed!.Mesh = all[level];
+        if (_directSkinningActive && _rsSkelRid.IsValid)
+            RenderingServer.InstanceAttachSkeleton(_detailed.GetInstance(), _rsSkelRid);
+    }
+
+    private void FindDetails(Node3D body)
+    {
+        _details = null;
+        _detailed = null;
+        Detail = 0;
+        if (IqmBuilder.FindSkeleton(body) is not { } skeleton)
+            return;
+        foreach (Node child in skeleton.GetChildren())
+            if (child is MeshInstance3D { Mesh: { } full } mi && IqmBuilder.Coarser(full) is { } coarser)
+            {
+                _detailed = mi;
+                _details = [full, .. coarser];
+                return;
+            }
+    }
+
     internal void PrepareForPool(Node3D detachTarget)
     {
         // Detach any third-person held weapon still hanging off tag_weapon so it neither leaks into
@@ -206,6 +249,13 @@ public partial class PlayerModel : Node3D
     /// </summary>
     public bool FrozenHold { get; set; }
 
+    /// <summary>Pose the visible Skeleton3D rather than the renderer's own copy, for an owner that edits the
+    /// pose afterwards (the Forge studio). Set before <see cref="Setup"/>.</summary>
+    public bool KeepSkeleton { get; init; }
+
+    /// <summary>Go to a moment of the current movement clip; the next pose shows it.</summary>
+    public void Seek(float time) => _animation.Seek(time);
+
     // --- streaming placeholder (perf §9.4 Wave 1) ---------------------------------------------------------
     // While the skeletal model parses on the thread pool, the player renders as this shared gray box (the
     // same one ClientWorld drops for an unresolvable model). Shared mesh+material: a per-shell
@@ -274,6 +324,7 @@ public partial class PlayerModel : Node3D
         _bodyRoot = iqmRoot;
         _alphaMeshesDirty = true;
         RecordBaselineMeshShadows(iqmRoot);
+        FindDetails(iqmRoot);
         Skeleton3D? skel = IqmBuilder.FindSkeleton(iqmRoot);
         if (skel is null || iqm.Joints.Length == 0)
         {
@@ -308,7 +359,7 @@ public partial class PlayerModel : Node3D
             : new PlayerSkeletonConfig();
         _player = new PlayerSkeleton(_mgr, model, cfg);
 
-        _animation = new PlayerAnimation(iqm, groups, cfg.BoneUpperBody > 0);
+        _animation = new PlayerAnimation(iqm, groups, cfg.BoneUpperBody > 0) { Touchdown = step => SteppedDown?.Invoke(this, step) };
         _corpse = new PlayerCorpse(_animation);
 
         // QW1: wire the weapon-tag marker once the poser knows the resolved weapon bone. BoneWeapon is a 1-based
@@ -803,6 +854,9 @@ public partial class PlayerModel : Node3D
     private static readonly bool s_disableDirectSkinning =
         System.Environment.GetEnvironmentVariable("VORTEX_NO_DIRECT_SKINNING") == "1";
 
+    /// <summary>Called each time a boot of the procedural legs comes down.</summary>
+    internal Action<PlayerModel, Footfall>? SteppedDown { get; set; }
+
     /// <summary>Whether the legs were placed by the procedural gait on the last pose, not by a clip.</summary>
     internal bool LegsAreProcedural => _animation?.Gait is not null;
 
@@ -821,7 +875,7 @@ public partial class PlayerModel : Node3D
 
     private void SetupDirectSkinning(Node3D iqmRoot, Skeleton3D skel)
     {
-        if (s_disableDirectSkinning || DisplayServer.GetName() == "headless")
+        if (KeepSkeleton || s_disableDirectSkinning || DisplayServer.GetName() == "headless")
             return;
 
         Skin? firstSkin = null;
@@ -906,9 +960,16 @@ public partial class PlayerModel : Node3D
     private static int[]? BuildActiveBindSlots(List<MeshInstance3D> meshes, int bindCount)
     {
         bool[]? combined = null;
-        for (int i = 0; i < meshes.Count; i++)
+        var all = new List<Mesh>(3);
+        foreach (MeshInstance3D mi in meshes)
         {
-            bool[]? used = IqmBuilder.GetUsedBindSlots(meshes[i].Mesh);
+            all.Add(mi.Mesh);
+            if (IqmBuilder.Coarser(mi.Mesh) is { } coarser)
+                all.AddRange(coarser);
+        }
+        for (int i = 0; i < all.Count; i++)
+        {
+            bool[]? used = IqmBuilder.GetUsedBindSlots(all[i]);
             if (used is null || used.Length < bindCount)
                 return null;
             if (combined is null)
@@ -1034,6 +1095,8 @@ public partial class PlayerModel : Node3D
             first = _bonePushed is null || _bonePushed.Length != n;
             if (first)
                 _bonePushed = new Transform3D[n];
+            // A kept skeleton belongs to an owner that may pose it further, so the last pushed pose proves nothing.
+            first |= KeepSkeleton;
             Transform3D[] pushed = _bonePushed!;
             Span<Transform3D> worldInv = n <= 256 ? stackalloc Transform3D[n] : new Transform3D[n];
             Span<bool> hasInv = n <= 256 ? stackalloc bool[n] : new bool[n];

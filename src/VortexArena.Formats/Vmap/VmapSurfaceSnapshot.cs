@@ -147,11 +147,15 @@ public sealed class VmapSurfaceSnapshot
         }
 
         var selected = new List<VmapBrush>(256);
-        var selectedMask = doc.Brushes.Count > 0 ? new bool[doc.Brushes.Count] : Array.Empty<bool>();
+        int brushCount = doc.Brushes.Count;
+        bool[] selectedMask = brushCount > 0 ? System.Buffers.ArrayPool<bool>.Shared.Rent(brushCount) : Array.Empty<bool>();
+        if (brushCount > 0) Array.Clear(selectedMask, 0, brushCount);
         var occlRegions = options.CullOccludedFaces ? new List<VmapDirtyRegion>(8) : null;
         const float largeBrushSpanSq = 1536f * 1536f;
 
-        for (int i = 0; i < doc.Brushes.Count; i++)
+        try
+        {
+        for (int i = 0; i < brushCount; i++)
         {
             VmapBrush b = doc.Brushes[i];
             if (!options.IsBrushVisible(b))
@@ -332,6 +336,12 @@ public sealed class VmapSurfaceSnapshot
                 selected.Add(b);
             }
         }
+        }
+        finally
+        {
+            if (selectedMask.Length > 0)
+                System.Buffers.ArrayPool<bool>.Shared.Return(selectedMask);
+        }
 
         var visPatches = new List<VmapPatch>(Math.Min(doc.Patches.Count, 32));
         for (int i = 0; i < doc.Patches.Count; i++)
@@ -380,9 +390,14 @@ public sealed class VmapSurfaceSnapshot
         private readonly System.Numerics.Vector3 _unionExtent;
         private readonly (System.Numerics.Vector3 Center, System.Numerics.Vector3 Extent)[]? _cellBoxes;
         private readonly List<VmapBrush> _selected = new(256);
-        private readonly bool[] _selectedMask;
+        private readonly Func<int>? _revisionProvider;
+        private bool[] _selectedMask;
         private readonly List<VmapDirtyRegion>? _occlRegions;
-        private readonly int _initialBrushCount;
+        private int _initialBrushCount;
+        private int _initialPatchCount;
+        private int _initialMeshCount;
+        private int _initialBlendCount;
+        private int _initialRevision;
 
         private int _phase; // 0 = pass 1, 1 = pass 2, 2 = build snapshot, 3 = done
         private int _cursor;
@@ -427,7 +442,8 @@ public sealed class VmapSurfaceSnapshot
             VmapDocument doc,
             VmapSurfaceOptions options,
             IReadOnlySet<(int X, int Y, int Z)> targetCells,
-            float cellSize)
+            float cellSize,
+            Func<int>? revisionProvider = null)
         {
             ArgumentNullException.ThrowIfNull(doc);
             ArgumentNullException.ThrowIfNull(options);
@@ -436,7 +452,12 @@ public sealed class VmapSurfaceSnapshot
             _options = options;
             _targetCells = targetCells;
             _cellSize = cellSize;
+            _revisionProvider = revisionProvider;
             _initialBrushCount = doc.Brushes.Count;
+            _initialPatchCount = doc.Patches.Count;
+            _initialMeshCount = doc.Meshes.Count;
+            _initialBlendCount = doc.BlendMaps.Count;
+            _initialRevision = revisionProvider?.Invoke() ?? 0;
             _selectedMask = _initialBrushCount > 0 ? new bool[_initialBrushCount] : Array.Empty<bool>();
             _occlRegions = options.CullOccludedFaces ? new List<VmapDirtyRegion>(8) : null;
 
@@ -478,27 +499,74 @@ public sealed class VmapSurfaceSnapshot
             }
         }
 
+        private bool HasDocumentMutated()
+            => _doc.Brushes.Count != _initialBrushCount
+               || _doc.Patches.Count != _initialPatchCount
+               || _doc.Meshes.Count != _initialMeshCount
+               || _doc.BlendMaps.Count != _initialBlendCount
+               || (_revisionProvider is not null && _revisionProvider() != _initialRevision);
+
+        private void ResetState()
+        {
+            _initialBrushCount = _doc.Brushes.Count;
+            _initialPatchCount = _doc.Patches.Count;
+            _initialMeshCount = _doc.Meshes.Count;
+            _initialBlendCount = _doc.BlendMaps.Count;
+            _initialRevision = _revisionProvider?.Invoke() ?? 0;
+            _selectedMask = _initialBrushCount > 0 ? new bool[_initialBrushCount] : Array.Empty<bool>();
+            _occlRegions?.Clear();
+            _selected.Clear();
+            _phase = 0;
+            _cursor = 0;
+            _selectedFaceCount = 0;
+            _selectedExtraCount = 0;
+            _snapBrushes = null;
+            _snapFaces = null;
+            _snapExtras = null;
+            _snapFaceIdx = 0;
+            _snapExtraIdx = 0;
+            _expanded = null;
+            _centers = null;
+            _extents = null;
+            _visPatches = null;
+            _patchCursor = 0;
+            _visMeshes = null;
+            _meshCursor = 0;
+            _blendMaps = null;
+            _blendCursor = 0;
+        }
+
         public bool IsCompleted => _result is not null;
         public VmapSurfaceSnapshot? Result => _result;
 
-        public bool Step(int brushBudget = 8192)
+        public bool Step(int brushBudget = 8192, double maxMillis = 1.5)
         {
             if (_result is not null)
                 return true;
 
-            if (_doc.Brushes.Count != _initialBrushCount)
+            if (HasDocumentMutated())
             {
-                _result = CaptureForCells(_doc, _options, _targetCells, _cellSize);
-                _phase = 2;
-                return true;
+                ResetState();
+                return false;
             }
 
+            long startTicks = maxMillis > 0.0 ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
+            long budgetTicks = maxMillis > 0.0
+                ? (long)(maxMillis * System.Diagnostics.Stopwatch.Frequency / 1000.0)
+                : long.MaxValue;
             int remaining = Math.Max(16, brushBudget);
             if (_phase == 0)
             {
                 int end = Math.Min(_initialBrushCount, _cursor + remaining);
+                int processed = 0;
+                int actualEnd = _cursor;
                 for (int i = _cursor; i < end; i++)
                 {
+                    if ((processed & 255) == 0 && processed >= 256
+                        && System.Diagnostics.Stopwatch.GetTimestamp() - startTicks >= budgetTicks)
+                        break;
+                    actualEnd = i + 1;
+                    processed++;
                     VmapBrush b = _doc.Brushes[i];
                     if (!_options.IsBrushVisible(b))
                         continue;
@@ -596,8 +664,8 @@ public sealed class VmapSurfaceSnapshot
                     }
                 }
 
-                remaining -= (end - _cursor);
-                _cursor = end;
+                remaining -= (actualEnd - _cursor);
+                _cursor = actualEnd;
                 if (_cursor < _initialBrushCount)
                     return false;
 
@@ -622,7 +690,7 @@ public sealed class VmapSurfaceSnapshot
                     _allExtent = (_allMax - _allMin) * 0.5f;
                     _phase = 1;
                     _cursor = 0;
-                    if (remaining <= 0)
+                    if (remaining <= 0 || System.Diagnostics.Stopwatch.GetTimestamp() - startTicks >= budgetTicks)
                         return false;
                 }
                 else
@@ -639,8 +707,15 @@ public sealed class VmapSurfaceSnapshot
                 System.Numerics.Vector3[] centers = _centers!;
                 System.Numerics.Vector3[] extents = _extents!;
                 int regCount = expanded.Length;
+                int processed = 0;
+                int actualEnd = _cursor;
                 for (int i = _cursor; i < end; i++)
                 {
+                    if ((processed & 255) == 0 && processed >= 256
+                        && System.Diagnostics.Stopwatch.GetTimestamp() - startTicks >= budgetTicks)
+                        break;
+                    actualEnd = i + 1;
+                    processed++;
                     if (_selectedMask[i]) continue;
                     VmapBrush b = _doc.Brushes[i];
                     if (b.IsToolBrush)
@@ -693,13 +768,13 @@ public sealed class VmapSurfaceSnapshot
                     AddSelectedBrush(b);
                 }
 
-                remaining -= (end - _cursor);
-                _cursor = end;
+                remaining -= (actualEnd - _cursor);
+                _cursor = actualEnd;
                 if (_cursor < _initialBrushCount)
                     return false;
 
                 BeginBuildSnapshot();
-                if (_result is not null || remaining <= 0)
+                if (_result is not null || remaining <= 0 || System.Diagnostics.Stopwatch.GetTimestamp() - startTicks >= budgetTicks)
                     return _result is not null;
             }
 
@@ -712,14 +787,21 @@ public sealed class VmapSurfaceSnapshot
                 VmapFaceLayer[] extraLayers = _snapExtras!;
                 int fi = _snapFaceIdx;
                 int ei = _snapExtraIdx;
+                int actualEnd = _cursor;
+                int processed = 0;
                 for (int i = _cursor; i < end; i++)
                 {
+                    if ((processed & 127) == 0 && processed >= 128
+                        && System.Diagnostics.Stopwatch.GetTimestamp() - startTicks >= budgetTicks)
+                        break;
+                    actualEnd = i + 1;
+                    processed++;
                     VmapBrush b = _selected[i];
                     int fc = b.Faces.Count;
                     if (fi + fc > faces.Length)
                     {
                         _result = CaptureForCells(_doc, _options, _targetCells, _cellSize);
-                        _phase = 3;
+                        _phase = 4;
                         return true;
                     }
                     brushes[i] = new BrushSnap(
@@ -734,7 +816,7 @@ public sealed class VmapSurfaceSnapshot
                         if (ei + extraCount > extraLayers.Length)
                         {
                             _result = CaptureForCells(_doc, _options, _targetCells, _cellSize);
-                            _phase = 3;
+                            _phase = 4;
                             return true;
                         }
                         int extraStart = ei;
@@ -747,8 +829,8 @@ public sealed class VmapSurfaceSnapshot
                 }
                 _snapFaceIdx = fi;
                 _snapExtraIdx = ei;
-                remaining -= (end - _cursor);
-                _cursor = end;
+                remaining -= (actualEnd - _cursor);
+                _cursor = actualEnd;
                 if (_cursor < count)
                     return false;
 
@@ -771,8 +853,15 @@ public sealed class VmapSurfaceSnapshot
                 {
                     int end = Math.Min(patchCount, _patchCursor + remaining);
                     var visPatches = _visPatches!;
+                    int actualEnd = _patchCursor;
+                    int processed = 0;
                     for (int i = _patchCursor; i < end; i++)
                     {
+                        if (processed > 0 && (processed & 31) == 0
+                            && System.Diagnostics.Stopwatch.GetTimestamp() - startTicks >= budgetTicks)
+                            break;
+                        actualEnd = i + 1;
+                        processed++;
                         VmapPatch p = _doc.Patches[i];
                         if (!_options.IsPatchVisible(p))
                             continue;
@@ -783,9 +872,10 @@ public sealed class VmapSurfaceSnapshot
                             continue;
                         visPatches.Add(p.Clone());
                     }
-                    remaining -= (end - _patchCursor);
-                    _patchCursor = end;
-                    if (_patchCursor < patchCount || remaining <= 0)
+                    remaining -= (actualEnd - _patchCursor);
+                    _patchCursor = actualEnd;
+                    if (_patchCursor < patchCount || remaining <= 0
+                        || (budgetTicks < long.MaxValue && System.Diagnostics.Stopwatch.GetTimestamp() - startTicks >= budgetTicks))
                         return false;
                 }
 
@@ -794,15 +884,23 @@ public sealed class VmapSurfaceSnapshot
                 {
                     int end = Math.Min(meshCount, _meshCursor + remaining);
                     var visMeshes = _visMeshes!;
+                    int actualEnd = _meshCursor;
+                    int processed = 0;
                     for (int i = _meshCursor; i < end; i++)
                     {
+                        if (processed > 0 && (processed & 15) == 0
+                            && System.Diagnostics.Stopwatch.GetTimestamp() - startTicks >= budgetTicks)
+                            break;
+                        actualEnd = i + 1;
+                        processed++;
                         VmapMesh m = _doc.Meshes[i];
                         if (_options.IsMeshVisible(m))
                             visMeshes.Add(m.Clone());
                     }
-                    remaining -= (end - _meshCursor);
-                    _meshCursor = end;
-                    if (_meshCursor < meshCount || remaining <= 0)
+                    remaining -= (actualEnd - _meshCursor);
+                    _meshCursor = actualEnd;
+                    if (_meshCursor < meshCount || remaining <= 0
+                        || (budgetTicks < long.MaxValue && System.Diagnostics.Stopwatch.GetTimestamp() - startTicks >= budgetTicks))
                         return false;
                 }
 
@@ -812,20 +910,30 @@ public sealed class VmapSurfaceSnapshot
                     _blendMaps = Array.Empty<VmapBlendMap>();
                     _blendCursor = 0;
                 }
-                else if (_blendCursor < blendCount)
+                else
                 {
                     if (_blendMaps is null || _blendMaps.Length != blendCount)
                     {
                         _blendMaps = new VmapBlendMap[blendCount];
                         _blendCursor = 0;
                     }
-                    int blendBudget = Math.Max(1, remaining / 16);
-                    int end = Math.Min(blendCount, _blendCursor + blendBudget);
-                    for (int i = _blendCursor; i < end; i++)
-                        _blendMaps[i] = _doc.BlendMaps[i].Clone();
-                    _blendCursor = end;
                     if (_blendCursor < blendCount)
-                        return false;
+                    {
+                        int blendBudget = Math.Max(1, remaining / 16);
+                        int end = Math.Min(blendCount, _blendCursor + blendBudget);
+                        int actualEnd = _blendCursor;
+                        for (int i = _blendCursor; i < end; i++)
+                        {
+                            if (i > _blendCursor && budgetTicks < long.MaxValue
+                                && System.Diagnostics.Stopwatch.GetTimestamp() - startTicks >= budgetTicks)
+                                break;
+                            _blendMaps[i] = _doc.BlendMaps[i].Clone();
+                            actualEnd = i + 1;
+                        }
+                        _blendCursor = actualEnd;
+                        if (_blendCursor < blendCount)
+                            return false;
+                    }
                 }
 
                 _result = new VmapSurfaceSnapshot(
@@ -877,6 +985,340 @@ public sealed class VmapSurfaceSnapshot
             _blendMaps = _doc.BlendMaps.Count > 0 ? new VmapBlendMap[_doc.BlendMaps.Count] : Array.Empty<VmapBlendMap>();
             _blendCursor = 0;
             _phase = 3;
+        }
+    }
+
+    /// <summary>
+    /// Time-sliced main-thread equivalent of <see cref="Capture"/> for huge maps (8,192+ brushes):
+    /// steps brush visibility filtering, flat face/layer copying, and patch/mesh/blend cloning within a bounded
+    /// per-frame budget (~1.5 ms) so full background editor world rebuilds never stall the main thread for
+    /// 250–800 ms on 75,000-brush maps like Catharsis.
+    /// </summary>
+    public sealed class IncrementalFullCapture
+    {
+        private readonly VmapDocument _doc;
+        private readonly VmapSurfaceOptions _options;
+        private readonly Func<int>? _revisionProvider;
+        private readonly List<VmapBrush> _visible;
+
+        private int _capturedRevision;
+        private int _initialBrushCount;
+        private int _initialPatchCount;
+        private int _initialMeshCount;
+        private int _initialBlendCount;
+        private int _phase; // 0 = filter brushes, 1 = copy brushes/faces/layers, 2 = patches/meshes/blends, 3 = done
+        private int _cursor;
+        private int _totalFaces;
+        private int _totalExtras;
+        private BrushSnap[]? _snapBrushes;
+        private FaceSnap[]? _snapFaces;
+        private VmapFaceLayer[]? _snapExtras;
+        private int _snapFaceIdx;
+        private int _snapExtraIdx;
+        private List<VmapPatch>? _visPatches;
+        private int _patchCursor;
+        private List<VmapMesh>? _visMeshes;
+        private int _meshCursor;
+        private VmapBlendMap[]? _blendMaps;
+        private int _blendCursor;
+        private VmapSurfaceSnapshot? _result;
+
+        public IncrementalFullCapture(VmapDocument doc, VmapSurfaceOptions options, Func<int>? revisionProvider = null)
+        {
+            ArgumentNullException.ThrowIfNull(doc);
+            ArgumentNullException.ThrowIfNull(options);
+            _doc = doc;
+            _options = options;
+            _revisionProvider = revisionProvider;
+            _visible = new List<VmapBrush>(doc.Brushes.Count);
+            ResetState();
+        }
+
+        private void ResetState()
+        {
+            _capturedRevision = _revisionProvider?.Invoke() ?? 0;
+            _initialBrushCount = _doc.Brushes.Count;
+            _initialPatchCount = _doc.Patches.Count;
+            _initialMeshCount = _doc.Meshes.Count;
+            _initialBlendCount = _doc.BlendMaps.Count;
+            _visible.Clear();
+            _phase = 0;
+            _cursor = 0;
+            _totalFaces = 0;
+            _totalExtras = 0;
+            _snapBrushes = null;
+            _snapFaces = null;
+            _snapExtras = null;
+            _snapFaceIdx = 0;
+            _snapExtraIdx = 0;
+            _visPatches = null;
+            _patchCursor = 0;
+            _visMeshes = null;
+            _meshCursor = 0;
+            _blendMaps = null;
+            _blendCursor = 0;
+        }
+
+        private bool DocumentMutated()
+        {
+            if (_revisionProvider is not null && _revisionProvider() != _capturedRevision)
+                return true;
+            return _doc.Brushes.Count != _initialBrushCount
+                || _doc.Patches.Count != _initialPatchCount
+                || _doc.Meshes.Count != _initialMeshCount
+                || _doc.BlendMaps.Count != _initialBlendCount;
+        }
+
+        public bool IsCompleted => _result is not null;
+        public VmapSurfaceSnapshot? Result => _result;
+
+        public bool Step(int brushBudget = 8192, double maxMillis = 1.5)
+        {
+            if (_result is not null)
+                return true;
+
+            if (DocumentMutated())
+            {
+                // Restart incrementally from phase 0 on mutation (count change, shrink, or same-count revision bump)
+                // so large documents never stall synchronously or publish stale/null entries.
+                ResetState();
+            }
+
+            long startTicks = maxMillis > 0.0 ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
+            long budgetTicks = maxMillis > 0.0
+                ? (long)(maxMillis * System.Diagnostics.Stopwatch.Frequency / 1000.0)
+                : long.MaxValue;
+            int remaining = Math.Max(16, brushBudget);
+
+            if (_phase == 0)
+            {
+                int end = Math.Min(_initialBrushCount, _cursor + remaining);
+                int processed = 0;
+                int actualEnd = _cursor;
+                for (int i = _cursor; i < end; i++)
+                {
+                    if ((processed & 255) == 0 && processed >= 256
+                        && System.Diagnostics.Stopwatch.GetTimestamp() - startTicks >= budgetTicks)
+                        break;
+                    actualEnd = i + 1;
+                    processed++;
+                    VmapBrush b = _doc.Brushes[i];
+                    if (!_options.IsBrushVisible(b))
+                        continue;
+                    _visible.Add(b);
+                    int fc = b.Faces.Count;
+                    _totalFaces += fc;
+                    for (int f = 0; f < fc; f++)
+                    {
+                        int lc = b.Faces[f].Layers.Count;
+                        if (lc > 1)
+                            _totalExtras += lc - 1;
+                    }
+                }
+
+                remaining -= (actualEnd - _cursor);
+                _cursor = actualEnd;
+                if (_cursor < _initialBrushCount)
+                    return false;
+
+                int count = _visible.Count;
+                if (count == 0)
+                {
+                    _snapBrushes = Array.Empty<BrushSnap>();
+                    _snapFaces = Array.Empty<FaceSnap>();
+                    _snapExtras = Array.Empty<VmapFaceLayer>();
+                    BeginPatchAndBlendPhase();
+                    return _result is not null;
+                }
+                _snapBrushes = new BrushSnap[count];
+                _snapFaces = _totalFaces > 0 ? new FaceSnap[_totalFaces] : Array.Empty<FaceSnap>();
+                _snapExtras = _totalExtras > 0 ? new VmapFaceLayer[_totalExtras] : Array.Empty<VmapFaceLayer>();
+                _snapFaceIdx = 0;
+                _snapExtraIdx = 0;
+                _cursor = 0;
+                _phase = 1;
+                if (remaining <= 0 || System.Diagnostics.Stopwatch.GetTimestamp() - startTicks >= budgetTicks)
+                    return false;
+            }
+
+            if (_phase == 1)
+            {
+                int count = _visible.Count;
+                int end = Math.Min(count, _cursor + remaining);
+                BrushSnap[] brushes = _snapBrushes!;
+                FaceSnap[] faces = _snapFaces!;
+                VmapFaceLayer[] extraLayers = _snapExtras!;
+                int fi = _snapFaceIdx;
+                int ei = _snapExtraIdx;
+                int actualEnd = _cursor;
+                int processed = 0;
+                for (int i = _cursor; i < end; i++)
+                {
+                    if ((processed & 127) == 0 && processed >= 128
+                        && System.Diagnostics.Stopwatch.GetTimestamp() - startTicks >= budgetTicks)
+                        break;
+                    actualEnd = i + 1;
+                    processed++;
+                    VmapBrush b = _visible[i];
+                    int fc = b.Faces.Count;
+                    if (fi + fc > faces.Length)
+                    {
+                        ResetState();
+                        return false;
+                    }
+                    brushes[i] = new BrushSnap(
+                        b.Id, b.ContentFlags, b.SubmodelIndex, b.IsDetail, b.IsToolBrush, b.GroupId,
+                        Volatile.Read(ref b.CachedBounds), fi, fc);
+                    for (int f = 0; f < fc; f++)
+                    {
+                        VmapFace face = b.Faces[f];
+                        VmapFaceLayer baseLayer = face.Base;
+                        int lc = face.Layers.Count;
+                        int extraCount = lc > 1 ? lc - 1 : 0;
+                        if (ei + extraCount > extraLayers.Length)
+                        {
+                            ResetState();
+                            return false;
+                        }
+                        int extraStart = ei;
+                        for (int l = 1; l < lc; l++)
+                            extraLayers[ei++] = face.Layers[l].Clone();
+                        faces[fi++] = new FaceSnap(
+                            face.Plane, baseLayer.Material, baseLayer.Projection, baseLayer.Blend, baseLayer.WeightChannel,
+                            face.SurfaceFlags, face.ContentFlags, face.BlendMapId, extraStart, extraCount);
+                    }
+                }
+                _snapFaceIdx = fi;
+                _snapExtraIdx = ei;
+                remaining -= (actualEnd - _cursor);
+                _cursor = actualEnd;
+                if (_cursor < count)
+                    return false;
+
+                if (fi != faces.Length || ei != extraLayers.Length)
+                {
+                    ResetState();
+                    return false;
+                }
+
+                BeginPatchAndBlendPhase();
+                if (_result is not null || remaining <= 0 || System.Diagnostics.Stopwatch.GetTimestamp() - startTicks >= budgetTicks)
+                    return _result is not null;
+            }
+
+            if (_phase == 2)
+            {
+                int patchCount = _doc.Patches.Count;
+                if (_patchCursor < patchCount)
+                {
+                    int end = Math.Min(patchCount, _patchCursor + remaining);
+                    var visPatches = _visPatches!;
+                    int actualEnd = _patchCursor;
+                    int processed = 0;
+                    for (int i = _patchCursor; i < end; i++)
+                    {
+                        if (processed > 0 && (processed & 31) == 0
+                            && System.Diagnostics.Stopwatch.GetTimestamp() - startTicks >= budgetTicks)
+                            break;
+                        actualEnd = i + 1;
+                        processed++;
+                        VmapPatch p = _doc.Patches[i];
+                        if (_options.IsPatchVisible(p))
+                            visPatches.Add(p.Clone());
+                    }
+                    remaining -= (actualEnd - _patchCursor);
+                    _patchCursor = actualEnd;
+                    if (_patchCursor < patchCount || remaining <= 0
+                        || (budgetTicks < long.MaxValue && System.Diagnostics.Stopwatch.GetTimestamp() - startTicks >= budgetTicks))
+                        return false;
+                }
+
+                int meshCount = _doc.Meshes.Count;
+                if (_meshCursor < meshCount)
+                {
+                    int end = Math.Min(meshCount, _meshCursor + remaining);
+                    var visMeshes = _visMeshes!;
+                    int actualEnd = _meshCursor;
+                    int processed = 0;
+                    for (int i = _meshCursor; i < end; i++)
+                    {
+                        if (processed > 0 && (processed & 15) == 0
+                            && System.Diagnostics.Stopwatch.GetTimestamp() - startTicks >= budgetTicks)
+                            break;
+                        actualEnd = i + 1;
+                        processed++;
+                        VmapMesh m = _doc.Meshes[i];
+                        if (_options.IsMeshVisible(m))
+                            visMeshes.Add(m.Clone());
+                    }
+                    remaining -= (actualEnd - _meshCursor);
+                    _meshCursor = actualEnd;
+                    if (_meshCursor < meshCount || remaining <= 0
+                        || (budgetTicks < long.MaxValue && System.Diagnostics.Stopwatch.GetTimestamp() - startTicks >= budgetTicks))
+                        return false;
+                }
+
+                int blendCount = _doc.BlendMaps.Count;
+                if (blendCount == 0)
+                {
+                    _blendMaps = Array.Empty<VmapBlendMap>();
+                    _blendCursor = 0;
+                }
+                else
+                {
+                    if (_blendMaps is null || _blendMaps.Length != blendCount)
+                    {
+                        _blendMaps = new VmapBlendMap[blendCount];
+                        _blendCursor = 0;
+                    }
+                    if (_blendCursor < blendCount)
+                    {
+                        int blendBudget = Math.Max(1, remaining / 16);
+                        int end = Math.Min(blendCount, _blendCursor + blendBudget);
+                        int actualEnd = _blendCursor;
+                        for (int i = _blendCursor; i < end; i++)
+                        {
+                            if (i > _blendCursor && budgetTicks < long.MaxValue
+                                && System.Diagnostics.Stopwatch.GetTimestamp() - startTicks >= budgetTicks)
+                                break;
+                            _blendMaps[i] = _doc.BlendMaps[i].Clone();
+                            actualEnd = i + 1;
+                        }
+                        _blendCursor = actualEnd;
+                        if (_blendCursor < blendCount)
+                            return false;
+                    }
+                }
+
+                _result = new VmapSurfaceSnapshot(
+                    _snapBrushes!, _snapFaces!, _snapExtras!,
+                    _visPatches!.ToArray(),
+                    _visMeshes!.ToArray(),
+                    _blendMaps ?? Array.Empty<VmapBlendMap>());
+                _phase = 3;
+                return true;
+            }
+
+            return true;
+        }
+
+        private void BeginPatchAndBlendPhase()
+        {
+            if (_doc.Patches.Count == 0 && _doc.Meshes.Count == 0 && _doc.BlendMaps.Count == 0)
+            {
+                _result = new VmapSurfaceSnapshot(
+                    _snapBrushes!, _snapFaces!, _snapExtras!,
+                    Array.Empty<VmapPatch>(), Array.Empty<VmapMesh>(), Array.Empty<VmapBlendMap>());
+                _phase = 3;
+                return;
+            }
+            _visPatches = new List<VmapPatch>(Math.Min(_doc.Patches.Count, 32));
+            _patchCursor = 0;
+            _visMeshes = new List<VmapMesh>(Math.Min(_doc.Meshes.Count, 16));
+            _meshCursor = 0;
+            _blendMaps = _doc.BlendMaps.Count > 0 ? new VmapBlendMap[_doc.BlendMaps.Count] : Array.Empty<VmapBlendMap>();
+            _blendCursor = 0;
+            _phase = 2;
         }
     }
 

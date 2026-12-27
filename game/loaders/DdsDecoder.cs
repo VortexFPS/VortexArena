@@ -155,7 +155,10 @@ internal static class DdsDecoder
                 int remaining = (int)readBytes - preRead;
                 if (remaining > 0)
                     fs.ReadExactly(slice, preRead, remaining);
-                return Image.CreateFromData(width, height, useMips, gpuFormat, slice);
+                Image img = Image.CreateFromData(width, height, useMips, gpuFormat, slice);
+                if (img is not null && AssetSystem.TryDecodeBc1Mip0Average(slice, 0, (int)readBytes, width, height, gpuFormat, out Color avg))
+                    AssetSystem.RecordKnownAverageColor(img, avg);
+                return img;
             }
             finally
             {
@@ -253,7 +256,10 @@ internal static class DdsDecoder
                     try
                     {
                         System.Array.Copy(data, dataOffset, slice, 0, (int)chainBytes);
-                        return Image.CreateFromData(width, height, true, gpuFormat, slice);
+                        Image img = Image.CreateFromData(width, height, true, gpuFormat, slice);
+                        if (img is not null && AssetSystem.TryDecodeBc1Mip0Average(slice, 0, (int)chainBytes, width, height, gpuFormat, out Color avg))
+                            AssetSystem.RecordKnownAverageColor(img, avg);
+                        return img;
                     }
                     catch (System.Exception)
                     {

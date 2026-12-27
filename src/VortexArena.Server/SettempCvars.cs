@@ -49,9 +49,13 @@ public static class SettempCvars
     /// QC <c>cvar_settemp_restore()</c>: write every saved original back to its cvar and clear the table.
     /// Returns the number of cvars restored. Safe to call when nothing is overridden (returns 0).
     /// </summary>
-    public static int Restore()
+    public static int Restore() => Restore(Api.Services?.Cvars);
+
+    /// <summary>Restore saved <c>settemp</c> originals into an explicit cvar store (e.g. during world teardown
+    /// when <see cref="Api.Services"/> may already point elsewhere).</summary>
+    public static int Restore(ICvarService? cvars)
     {
-        if (Api.Services is null)
+        if (cvars is null)
         {
             int n0 = _saved.Count;
             _saved.Clear();
@@ -60,7 +64,7 @@ public static class SettempCvars
         int n = 0;
         foreach (var kv in _saved)
         {
-            Api.Cvars.Set(kv.Key, kv.Value);
+            cvars.Set(kv.Key, kv.Value);
             n++;
         }
         _saved.Clear();

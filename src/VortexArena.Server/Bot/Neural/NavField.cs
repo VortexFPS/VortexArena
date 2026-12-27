@@ -138,9 +138,18 @@ public sealed class NavField
     }
 
     // Bound static collision geometry (worldspawn brushes/BIH only; zero GameWorld/Entity references)
-    // used once per map load to geometry-validate static NavDistanceField graph edges (Wave 17 G1).
+    // used once per map load to geometry-validate static NavDistanceField graph edges (Wave 17 G1)
+    // and as an allocation-free overhead ceiling probe when a deep pit exceeds MaxClearance (Wave 18).
     private CollisionWorld? _boundWorld;
     private long _boundWorldResetEpoch;
+
+    // Lazy in-memory cache of true overhead ceiling Z for deep-pit spans whose baked Clearance hit
+    // MaxClearance beneath an overhead span (short.MinValue = uncached, short.MaxValue = none).
+    // Never serialized; NavFieldIo.Version remains 4.
+    private short[]? _overheadCeilZ;
+
+    [ThreadStatic]
+    private static TraceService? t_ceilingTrace;
 
     // Primitive AABBs of active lethal trigger_hurt volumes bound to this map (zero Entity references).
     private LethalHurtBox[] _lethalHurtBoxes = Array.Empty<LethalHurtBox>();
@@ -170,6 +179,7 @@ public sealed class NavField
         OwnerCollisionWorldId = world.IdentityId;
         _boundWorld = world;
         _boundWorldResetEpoch = world.ResetEpoch;
+        _overheadCeilZ = null;
     }
 
     internal void BindLethalHurtBoxes(IReadOnlyList<Entity>? entities)
@@ -1212,7 +1222,16 @@ public sealed class NavField
             }
         }
         if (hit < 0)
+        {
+            // No floor span at or below refZ + StepHeight: distinguish open air above pure void
+            // beneath an overhead ceiling/bridge (unsafe!) from a solid vertical wall (safe).
+            if (_boundWorld is not null
+                && TryProbeOpenAirAndCeiling(wx, wy, refZ, refZ, hullH, out _, out bool hitBody))
+            {
+                return !hitBody;
+            }
             return false;
+        }
         ref readonly FloorSpan sp = ref spans[hit];
         if (sp.Has(UnsafeLandingMask) || !sp.Has(NavContent.Standable) || sp.Clearance < MinStandClearance)
             return true;
@@ -1383,8 +1402,38 @@ public sealed class NavField
 
                     if (hit < 0)
                     {
-                        // Falling into a vertical cliff face over void/hazard drops straight into the pit (-1.0);
-                        // hitting a solid wall over safe floor is a normal obstruction (-0.5).
+                        bool openAirUnderCeiling = false;
+                        float overheadCeilZ = float.PositiveInfinity;
+                        if (_boundWorld is not null
+                            && TryProbeOpenAirAndCeiling(px, py, prevZ, pz, hullH, out overheadCeilZ, out bool hitBody))
+                        {
+                            openAirUnderCeiling = !hitBody;
+                        }
+
+                        if (!openAirUnderCeiling || pz + hullH > overheadCeilZ)
+                        {
+                            // Falling into a vertical cliff face over void/hazard drops straight into the pit (-1.0);
+                            // hitting a solid wall over safe floor is a normal obstruction (-0.5).
+                            bool pitDrop = IsColumnUnsafeUnderDrop(
+                                prevX, prevY, prevZ, hullH, hasHurt, checkLiquid,
+                                originX, originY, width, height, colStarts, colCounts, spans);
+                            dest[0] = pitDrop ? -1f : -0.5f;
+                            dest[1] = t;
+                            dest[2] = Clamp((pz - feetZ) * inv512, -1f, 1f);
+                            dest[3] = 0f;
+                            return;
+                        }
+
+                        prevX = px;
+                        prevY = py;
+                        prevZ = pz;
+                        prevT = t;
+                        continue;
+                    }
+
+                    ref readonly FloorSpan sp = ref spans[hit];
+                    if (sp.Clearance < MaxClearance && prevZ + hullH > sp.CeilZ + 2f)
+                    {
                         bool pitDrop = IsColumnUnsafeUnderDrop(
                             prevX, prevY, prevZ, hullH, hasHurt, checkLiquid,
                             originX, originY, width, height, colStarts, colCounts, spans);
@@ -1394,8 +1443,6 @@ public sealed class NavField
                         dest[3] = 0f;
                         return;
                     }
-
-                    ref readonly FloorSpan sp = ref spans[hit];
                     if (sp.Clearance < MinStandClearance)
                     {
                         dest[0] = -0.5f; dest[1] = t; dest[2] = Clamp((sp.FloorZ - feetZ) * inv512, -1f, 1f); dest[3] = 0f;
@@ -1444,13 +1491,107 @@ public sealed class NavField
         FinalizeAirborneArcEnd(prevX, prevY, prevZ, feetZ, hx, hy, hullH, hasHurt, checkLiquid, dest);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void ApplyCeilingBonk(
+        float prevZ, ref float pz, ref float vzNow, float ceilZ, float hullH, float gravity, float dt)
+    {
+        float maxFeetZ = ceilZ - hullH;
+        float dz = pz - prevZ;
+        float frac = dz > 1e-4f ? Clamp((maxFeetZ - prevZ) / dz, 0f, 1f) : 0f;
+        float rem = (1f - frac) * dt;
+        pz = maxFeetZ - 0.5f * gravity * rem * rem;
+        float bonkedVz = -gravity * rem;
+        if (vzNow > bonkedVz)
+            vzNow = bonkedVz;
+    }
+
+    private float ResolveDeepOverheadCeilZ(
+        int cell, int hitIdx, int aboveIdx, float originX, float originY, int width, FloorSpan[] spans)
+    {
+        short[]? cache = _overheadCeilZ;
+        if (cache is not null)
+        {
+            short cached = cache[hitIdx];
+            if (cached != short.MinValue)
+                return cached == short.MaxValue ? float.PositiveInfinity : cached;
+        }
+
+        CollisionWorld? world = _boundWorld;
+        if (world is null)
+            return spans[aboveIdx].FloorZ;
+
+        if (cache is null)
+        {
+            var fresh = new short[spans.Length];
+            Array.Fill(fresh, short.MinValue);
+            cache = System.Threading.Interlocked.CompareExchange(ref _overheadCeilZ, fresh, null) ?? fresh;
+        }
+
+        int cy = cell / width;
+        int cx = cell - cy * width;
+        float wx = originX + cx * CellSize;
+        float wy = originY + cy * CellSize;
+        float zStart = spans[hitIdx].FloorZ + 2f;
+        float zEnd = spans[aboveIdx].FloorZ;
+
+        TraceService trace = t_ceilingTrace ??= new TraceService(world);
+        if (!ReferenceEquals(trace.World, world))
+            trace.SetCollisionWorld(world);
+
+        short resolved = short.MaxValue;
+        if (zEnd > zStart + 1f)
+        {
+            TraceResult tr = trace.Trace(
+                new Vector3(wx, wy, zStart), Vector3.Zero, Vector3.Zero,
+                new Vector3(wx, wy, zEnd), MoveFilter.WorldOnly, null);
+            if (!tr.StartSolid && tr.Fraction < 1f)
+                resolved = (short)Math.Clamp((int)MathF.Round(tr.EndPos.Z), short.MinValue + 1, short.MaxValue - 1);
+            else if (tr.StartSolid)
+                resolved = (short)Math.Clamp((int)MathF.Round(zStart), short.MinValue + 1, short.MaxValue - 1);
+        }
+
+        cache[hitIdx] = resolved;
+        return resolved == short.MaxValue ? float.PositiveInfinity : resolved;
+    }
+
+    private bool TryProbeOpenAirAndCeiling(
+        float wx, float wy, float prevZ, float pz, float hullH, out float ceilZ, out bool hitBody)
+    {
+        CollisionWorld? world = _boundWorld;
+        if (world is null)
+        {
+            ceilZ = float.PositiveInfinity;
+            hitBody = true;
+            return false;
+        }
+        TraceService trace = t_ceilingTrace ??= new TraceService(world);
+        if (!ReferenceEquals(trace.World, world))
+            trace.SetCollisionWorld(world);
+
+        float baseZ = (prevZ < pz ? prevZ : pz) + 4f;
+        float topZ = (prevZ > pz ? prevZ : pz) + hullH;
+        if (topZ < baseZ + 1f) topZ = baseZ + 1f;
+        TraceResult tr = trace.Trace(
+            new Vector3(wx, wy, baseZ), Vector3.Zero, Vector3.Zero,
+            new Vector3(wx, wy, topZ), MoveFilter.WorldOnly, null);
+        if (tr.StartSolid || tr.AllSolid)
+        {
+            hitBody = true;
+            ceilZ = baseZ;
+            return true;
+        }
+        hitBody = false;
+        ceilZ = tr.Fraction < 1f ? tr.EndPos.Z : float.PositiveInfinity;
+        return true;
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void EvaluateBallisticArc(
         float ox, float oy, float feetZ,
         float hx, float hy, float xySpeed, float vz0, float gravity, float hullH, bool checkLiquid,
         Span<float> dest)
     {
-        const float inv16 = 1f / 16f;
+        const float dt = 1f / 16f;
         const float inv512 = 1f / 512f;
         const float stepHeight = BotNavigation.StepHeight;
         bool hasHurt = _lethalHurtBoxes.Length > 0;
@@ -1460,25 +1601,73 @@ public sealed class NavField
         byte[] colCounts = _columnCount;
         FloorSpan[] spans = _spans;
 
-        float stepDist = xySpeed * inv16;
+        float stepDist = xySpeed * dt;
         float stepX = hx * stepDist;
         float stepY = hy * stepDist;
-        float halfG = 0.5f * gravity;
+        float halfGDt2 = 0.5f * gravity * dt * dt;
+        float gDt = gravity * dt;
+
+        // Probe takeoff column ceiling once so low ceilings directly overhead bonk during step 1
+        // even if horizontal velocity carries the arc into an adjacent gap/pit cell before dt elapses.
+        float startCeilZ = float.PositiveInfinity;
+        if (vz0 > 0f && TryGridCell(ox, oy, originX, originY, width, height, out int startCell))
+        {
+            int sc = colCounts[startCell];
+            if (sc > 0)
+            {
+                int ss = colStarts[startCell];
+                float probeZ = feetZ + stepHeight;
+                int sHit = -1;
+                for (int s = 0; s < sc; s++)
+                {
+                    if (spans[ss + s].FloorZ <= probeZ)
+                    {
+                        sHit = ss + s;
+                        break;
+                    }
+                }
+                if (sHit >= 0)
+                {
+                    ref readonly FloorSpan sSp = ref spans[sHit];
+                    if (sSp.Clearance < MaxClearance)
+                    {
+                        if (feetZ + hullH <= sSp.CeilZ + 2f)
+                            startCeilZ = sSp.CeilZ;
+                    }
+                    else if (sHit > ss)
+                    {
+                        float deepCeil = ResolveDeepOverheadCeilZ(startCell, sHit, sHit - 1, originX, originY, width, spans);
+                        if (feetZ + hullH <= deepCeil + 2f)
+                            startCeilZ = deepCeil;
+                    }
+                }
+            }
+        }
 
         float prevX = ox, prevY = oy, prevZ = feetZ, prevT = 0f;
         float px = ox, py = oy;
+        float vz = vz0;
         int lastCell = -1;
         int lastCount = 0;
         float lastFloorZ = 0f;
+        float lastCeilZ = float.PositiveInfinity;
         bool canSkipSameCell = !hasHurt && !checkLiquid;
 
         for (int i = 1; i <= 16; i++)
         {
-            float t = i * inv16;
+            float t = i * dt;
             px += stepX;
             py += stepY;
-            float pz = feetZ + (vz0 - halfG * t) * t;
-            float vzNow = vz0 - gravity * t;
+
+            // Incremental trajectory step (matches closed-form parabola when unclipped and accurately
+            // continues the deflected downward trajectory after any ceiling bonk).
+            float pz = prevZ + vz * dt - halfGDt2;
+            float vzNow = vz - gDt;
+
+            if (i == 1 && pz + hullH > startCeilZ)
+            {
+                ApplyCeilingBonk(prevZ, ref pz, ref vzNow, startCeilZ, hullH, gravity, dt);
+            }
 
             if (hasHurt && SweptHullOverlapsLethalHurtBox(new Vector3(prevX, prevY, prevZ), new Vector3(px, py, pz), 16f, hullH))
             {
@@ -1493,12 +1682,14 @@ public sealed class NavField
 
             if (TryGridCell(px, py, originX, originY, width, height, out int cell))
             {
-                if (canSkipSameCell && cell == lastCell && lastCount == 1 && pz > lastFloorZ + 2f)
+                if (canSkipSameCell && cell == lastCell && lastCount == 1
+                    && pz > lastFloorZ + 2f && pz + hullH <= lastCeilZ)
                 {
                     prevX = px;
                     prevY = py;
                     prevZ = pz;
                     prevT = t;
+                    vz = vzNow;
                     continue;
                 }
 
@@ -1519,17 +1710,84 @@ public sealed class NavField
 
                     if (hit < 0)
                     {
-                        bool pitDrop = IsColumnUnsafeUnderDrop(
-                            prevX, prevY, prevZ, hullH, hasHurt, checkLiquid,
-                            originX, originY, width, height, colStarts, colCounts, spans);
-                        dest[0] = pitDrop ? -1f : -0.5f;
-                        dest[1] = t;
-                        dest[2] = Clamp((pz - feetZ) * inv512, -1f, 1f);
-                        dest[3] = 0f;
-                        return;
+                        bool openAirUnderCeiling = false;
+                        float overheadCeilZ = float.PositiveInfinity;
+                        if (_boundWorld is not null
+                            && TryProbeOpenAirAndCeiling(px, py, prevZ, pz, hullH, out overheadCeilZ, out bool hitBody))
+                        {
+                            openAirUnderCeiling = !hitBody;
+                        }
+
+                        if (!openAirUnderCeiling)
+                        {
+                            bool pitDrop = IsColumnUnsafeUnderDrop(
+                                prevX, prevY, prevZ, hullH, hasHurt, checkLiquid,
+                                originX, originY, width, height, colStarts, colCounts, spans);
+                            dest[0] = pitDrop ? -1f : -0.5f;
+                            dest[1] = t;
+                            dest[2] = Clamp((pz - feetZ) * inv512, -1f, 1f);
+                            dest[3] = 0f;
+                            return;
+                        }
+
+                        if (pz + hullH > overheadCeilZ)
+                        {
+                            if (prevZ + hullH <= overheadCeilZ + 2f)
+                            {
+                                ApplyCeilingBonk(prevZ, ref pz, ref vzNow, overheadCeilZ, hullH, gravity, dt);
+                            }
+                            else
+                            {
+                                bool pitDrop = IsColumnUnsafeUnderDrop(
+                                    prevX, prevY, prevZ, hullH, hasHurt, checkLiquid,
+                                    originX, originY, width, height, colStarts, colCounts, spans);
+                                dest[0] = pitDrop ? -1f : -0.5f;
+                                dest[1] = t;
+                                dest[2] = Clamp((pz - feetZ) * inv512, -1f, 1f);
+                                dest[3] = 0f;
+                                return;
+                            }
+                        }
+
+                        lastCell = -1;
+                        prevX = px;
+                        prevY = py;
+                        prevZ = pz;
+                        prevT = t;
+                        vz = vzNow;
+                        continue;
                     }
 
                     ref readonly FloorSpan sp = ref spans[hit];
+
+                    // Check actual hull headroom against ceiling geometry along the arc.
+                    // Fast path (O(1) array read): sp.CeilZ is exact whenever Clearance < MaxClearance.
+                    // Deep pit beneath overhead span (Clearance >= MaxClearance && hit > start): O(1) cached lookup.
+                    float colCeilZ = sp.Clearance < MaxClearance
+                        ? sp.CeilZ
+                        : (hit > start
+                            ? ResolveDeepOverheadCeilZ(cell, hit, hit - 1, originX, originY, width, spans)
+                            : float.PositiveInfinity);
+
+                    if (pz + hullH > colCeilZ)
+                    {
+                        if (prevZ + hullH <= colCeilZ + 2f)
+                        {
+                            ApplyCeilingBonk(prevZ, ref pz, ref vzNow, colCeilZ, hullH, gravity, dt);
+                        }
+                        else
+                        {
+                            bool pitDrop = IsColumnUnsafeUnderDrop(
+                                prevX, prevY, prevZ, hullH, hasHurt, checkLiquid,
+                                originX, originY, width, height, colStarts, colCounts, spans);
+                            dest[0] = pitDrop ? -1f : -0.5f;
+                            dest[1] = t;
+                            dest[2] = Clamp((pz - feetZ) * inv512, -1f, 1f);
+                            dest[3] = 0f;
+                            return;
+                        }
+                    }
+
                     if (sp.Clearance < MinStandClearance)
                     {
                         dest[0] = -0.5f; dest[1] = t; dest[2] = Clamp((sp.FloorZ - feetZ) * inv512, -1f, 1f); dest[3] = 0f;
@@ -1562,6 +1820,7 @@ public sealed class NavField
                     lastCell = cell;
                     lastCount = count;
                     lastFloorZ = sp.FloorZ;
+                    lastCeilZ = colCeilZ;
                 }
                 else
                 {
@@ -1577,6 +1836,7 @@ public sealed class NavField
             prevY = py;
             prevZ = pz;
             prevT = t;
+            vz = vzNow;
         }
 
         FinalizeAirborneArcEnd(prevX, prevY, prevZ, feetZ, hx, hy, hullH, hasHurt, checkLiquid, dest);

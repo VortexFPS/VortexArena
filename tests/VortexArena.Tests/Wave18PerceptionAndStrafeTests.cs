@@ -1489,4 +1489,426 @@ public sealed class Wave18PerceptionAndStrafeTests
             ResetWave18Cvars();
         }
     }
+
+    // =============================================================================================
+    // Astra Audit Finding #5: Required-jump takeoff preservation across overhanging precision-gap rim
+    // =============================================================================================
+
+    [Fact]
+    public void W18_C_PrecisionGapRimTakeoff_PreservesRequiredJump_WithoutWeakeningCliffSafety()
+    {
+        ResetWave18Cvars();
+        try
+        {
+            // Precision-landing gap geometry matching CourseGenerator TrickJumps variant 2:
+            // launch slab X=[-1100..0], Y=[-176..176], top=0; 256-qu gap; narrow far pad X=[256..900], Y=[-76..76], top=16;
+            // lethal trigger_hurt pit at Z=-320.
+            var col = new CollisionWorld();
+            col.AddBrush(Brush.FromBox(new Vector3(-1100f, -176f, -64f), new Vector3(0f, 176f, 0f), SuperContents.Solid));
+            col.AddBrush(Brush.FromBox(new Vector3(256f, -76f, -48f), new Vector3(900f, 76f, 16f), SuperContents.Solid));
+            col.BuildGrid();
+
+            var hurtEnts = new List<Entity>
+            {
+                new()
+                {
+                    ClassName = "trigger_hurt",
+                    Dmg = 1000f,
+                    AbsMin = new Vector3(-1300f, -1500f, -448f),
+                    AbsMax = new Vector3(1200f, 1500f, -256f),
+                },
+            };
+
+            var gw = new GameWorld(col, new List<EntityDict>
+            {
+                new("worldspawn"),
+                new("info_player_deathmatch") { Origin = new Vector3(-820f, 0f, 26f) },
+            });
+            gw.Boot("dm");
+            try
+            {
+                Cvars.Set("bot_neural_traversal_gaze", "1");
+                Cvars.Set("bot_neural_pro_strafe", "1");
+
+                NavField field = NavFieldBaker.Bake(col, "w18_prec_gap", NavFieldIo.GeometryHash(col), hurtEnts);
+                Vector3 goal = new(720f, 0f, 42f);
+                NavDistanceField route = NavDistanceField.Build(field, goal);
+
+                var ribPts = new Vector3[NeuralObservation.RouteSamples];
+                var ribHaz = new float[NeuralObservation.RouteSamples];
+                var ribExtra = new float[NeuralObservation.RibbonExtraFloats];
+
+                // 1. Approach 31 qu before the lip (reachable cell with Jump=0.50 on seg 0), then step onto the
+                //    overhanging rim lip (grounded on brush edge while center sits over empty gap cell -> dHere=1e9,
+                //    ribbon=(-1,-1), reachable neighbor 64 qu behind on launch slab!).
+                var bot = new Player
+                {
+                    Origin = new Vector3(-31f, 0f, 24.03125f),
+                    OldOrigin = new Vector3(-31f, 0f, 24.03125f),
+                    Velocity = new Vector3(540f, 0f, 0f),
+                    ViewAngles = Vector3.Zero,
+                    Angles = Vector3.Zero,
+                    Health = 100f,
+                    Mins = SpawnSystem.PlayerMins,
+                    Maxs = SpawnSystem.PlayerMaxs,
+                    MoveType = MoveType.Walk,
+                    Solid = Solid.SlideBox,
+                    Flags = EntFlags.OnGround | EntFlags.JumpReleased,
+                };
+                var state = default(TraversalState);
+                TraversalController.Reset(ref state, bot);
+                var actJump = new NeuralAction { MoveForward = 1f, Jump = true, WeaponSelect = -1 };
+                float dt = 1f / 64f;
+
+                // Decision 0 on last reachable cell before rim: must arm required gap-jump latch.
+                route.SampleCompositeCorridorAndRibbon(
+                    bot.Origin, null, 320f, NeuralObservation.RouteSpacing,
+                    ribPts, ribHaz, ribExtra, out Vector3 near0, out Vector3 far0, out float dHere0, isAirborne: false);
+                var intent0 = MoveIntent.Idle(goal);
+                intent0.Route = route;
+                intent0.CorridorA = near0;
+                intent0.CorridorB = far0;
+                intent0.Urgency = 1f;
+                intent0 = WithPrecomputedRibbon(intent0, ribPts, ribHaz, ribExtra, dHere0, hasDHere: true);
+
+                TraversalController.BeginDecision(
+                    ref state, bot, in intent0, in actJump, Vector3.UnitX, Vector3.Zero, field,
+                    1.0f, 360f, false, false, false, false, false, false);
+                Assert.True(state.RouteRequiresGapJump || state.RouteRequiresJumpOrTransit,
+                    $"expected required jump/transit 31 qu before precision gap (dHere={dHere0:F1}, cat0={ribExtra[2]:F2})");
+
+                // Now advance onto the overhanging rim lip (X=+8: 32x32 hull [-8..+24] is still grounded on slab X<=0,
+                // while center cell X=0/32 reports dHere=Unreachable and ribbon=(-1,-1), with reachable neighbor at X=-56!).
+                bot.Origin = new Vector3(8f, 0f, 24.03125f);
+                bot.OldOrigin = bot.Origin;
+                bot.Flags = EntFlags.OnGround | EntFlags.JumpReleased;
+                var unknownExtra = new float[NeuralObservation.RibbonExtraFloats];
+                for (int i = 0; i < NeuralObservation.RouteSamples; i++)
+                {
+                    unknownExtra[i * 4 + 2] = NeuralObservation.RibbonTransition.Unknown;
+                    unknownExtra[i * 4 + 3] = 0f;
+                }
+                var rimIntent = MoveIntent.Idle(goal);
+                rimIntent.Route = route;
+                rimIntent.CorridorA = bot.Origin;
+                rimIntent.CorridorB = bot.Origin;
+                rimIntent.Urgency = 1f;
+                rimIntent = WithPrecomputedRibbon(rimIntent, ribPts, ribHaz, unknownExtra, NavDistanceField.Unreachable, hasDHere: true);
+
+                // Verify neighbor behind on launch slab IS reachable (matching Astra's exact non-exempt rim condition).
+                Assert.True(route.DistanceAt(bot.Origin - Vector3.UnitX * 64f) < NavDistanceField.Unreachable,
+                    "expected neighbor 64 qu behind precision gap rim to be reachable");
+
+                TraversalController.BeginDecision(
+                    ref state, bot, in rimIntent, in actJump, Vector3.UnitX, Vector3.Zero, field,
+                    1.0625f, 360f, false, false, false, false, false, false);
+
+                Vector3 view = Vector3.Zero;
+                Vector3 move = new(360f, 0f, 0f);
+                bool jmp = true;
+                TraversalController.AdvanceTick(
+                    ref state, bot, field, dt, 1.0625f, 360f,
+                    gazeEnabled: true, proStrafeEnabled: true, shadowEnabled: false, preserveMaskedMove: false,
+                    ref view, ref move, ref jmp, features: null);
+
+                Assert.True(jmp, "required precision-gap rim takeoff MUST NOT be vetoed!");
+                Assert.False(state.UnsafeHopCancelled);
+
+                // 2. Even WITHOUT prior grace latch (cold start right on the unreachable precision-gap rim overhang),
+                //    direct far-side gap-rim detection must preserve the required takeoff jump AND physics must clear the gap!
+                var coldState = default(TraversalState);
+                TraversalController.Reset(ref coldState, bot);
+                TraversalController.BeginDecision(
+                    ref coldState, bot, in rimIntent, in actJump, Vector3.UnitX, Vector3.Zero, field,
+                    2.0f, 360f, false, false, false, false, false, false);
+                Assert.True(coldState.RouteRequiresGapJump, "cold start on precision-gap rim toward reachable far side must set RouteRequiresGapJump");
+
+                var physics = new PlayerPhysics();
+                bool clearedAndLanded = false;
+                for (int t = 0; t < 64; t++)
+                {
+                    float now = 2.0f + t * dt;
+                    if ((t & 3) == 0 && t > 0)
+                    {
+                        route.SampleCompositeCorridorAndRibbon(
+                            bot.Origin, null, 320f, NeuralObservation.RouteSpacing,
+                            ribPts, ribHaz, ribExtra, out Vector3 nr, out Vector3 fr, out float dH, isAirborne: !bot.OnGround);
+                        var stepIntent = MoveIntent.Idle(goal);
+                        stepIntent.Route = route;
+                        stepIntent.CorridorA = nr;
+                        stepIntent.CorridorB = fr;
+                        stepIntent.Urgency = 1f;
+                        stepIntent = WithPrecomputedRibbon(stepIntent, ribPts, ribHaz, ribExtra, dH, hasDHere: true);
+                        TraversalController.BeginDecision(
+                            ref coldState, bot, in stepIntent, in actJump, Vector3.UnitX, view, field,
+                            now, 360f, false, false, false, false, false, false);
+                    }
+
+                    bool j = t == 0; // single rim takeoff jump!
+                    TraversalController.AdvanceTick(
+                        ref coldState, bot, field, dt, now, 360f,
+                        gazeEnabled: true, proStrafeEnabled: true, shadowEnabled: false, preserveMaskedMove: false,
+                        ref view, ref move, ref j, features: null);
+                    if (t == 0)
+                    {
+                        Assert.True(j, "tick 0 precision-gap rim takeoff must remain uncancelled");
+                        Assert.False(coldState.UnsafeHopCancelled);
+                    }
+                    physics.Move(bot, new MovementInput { ViewAngles = view, MoveValues = move, FrameTime = dt, ButtonJump = j });
+                    if (t > 10 && bot.OnGround && bot.Origin.X >= 256f && bot.Origin.Z >= 36f)
+                    {
+                        clearedAndLanded = true;
+                        break;
+                    }
+                }
+                Assert.True(clearedAndLanded, $"expected precision-gap rim takeoff to clear 256-qu gap and land on far pad (end pos={bot.Origin}, onGround={bot.OnGround})");
+
+                // 3. After landing on reachable FlatWalk ground on the far pad, the rim grace latch must expire cleanly
+                //    so subsequent cliff-edge optional speed hops are NOT weakened!
+                route.SampleCompositeCorridorAndRibbon(
+                    bot.Origin, null, 320f, NeuralObservation.RouteSpacing,
+                    ribPts, ribHaz, ribExtra, out Vector3 nearFar, out Vector3 farFar, out float dFar, isAirborne: false);
+                var landedIntent = MoveIntent.Idle(goal);
+                landedIntent.Route = route;
+                landedIntent.CorridorA = nearFar;
+                landedIntent.CorridorB = farFar;
+                landedIntent.Urgency = 1f;
+                landedIntent = WithPrecomputedRibbon(landedIntent, ribPts, ribHaz, ribExtra, dFar, hasDHere: true);
+                TraversalController.BeginDecision(
+                    ref coldState, bot, in landedIntent, in actJump, Vector3.UnitX, view, field,
+                    4.0f, 360f, false, false, false, false, false, false);
+                Assert.Equal(0, coldState.RequiredGapJumpGraceTicks);
+
+                // 4. Negative control: grazing an unreachable sheer cliff rim with NO far side across the void and
+                //    NO prior required jump MUST still cancel the unsafe optional speed hop!
+                var cliffBot = new Player
+                {
+                    Origin = new Vector3(904f, 0f, 40.03125f), // sheer back cliff of far pad, void for X > 900
+                    Velocity = new Vector3(450f, 0f, 0f),
+                    ViewAngles = Vector3.Zero,
+                    Health = 100f,
+                    Mins = SpawnSystem.PlayerMins,
+                    Maxs = SpawnSystem.PlayerMaxs,
+                    Flags = EntFlags.OnGround | EntFlags.JumpReleased,
+                };
+                var cliffState = default(TraversalState);
+                TraversalController.Reset(ref cliffState, cliffBot);
+                var cliffIntent = MoveIntent.Idle(new Vector3(1400f, 0f, 40f)); // pointing off sheer void cliff
+                cliffIntent.Route = route;
+                cliffIntent.CorridorA = cliffBot.Origin;
+                cliffIntent.CorridorB = cliffBot.Origin;
+                cliffIntent.Urgency = 1f;
+                cliffIntent = WithPrecomputedRibbon(cliffIntent, ribPts, ribHaz, unknownExtra, NavDistanceField.Unreachable, hasDHere: true);
+                TraversalController.BeginDecision(
+                    ref cliffState, cliffBot, in cliffIntent, in actJump, Vector3.UnitX, Vector3.Zero, field,
+                    5.0f, 360f, false, false, false, false, false, false);
+                Assert.False(cliffState.RouteRequiresGapJump, "sheer cliff with no reachable far side must not claim required gap jump");
+                Vector3 cv = Vector3.Zero, cm = new(360f, 0f, 0f);
+                bool cjmp = true;
+                TraversalController.AdvanceTick(
+                    ref cliffState, cliffBot, field, dt, 5.0f, 360f,
+                    gazeEnabled: true, proStrafeEnabled: true, shadowEnabled: false, preserveMaskedMove: false,
+                    ref cv, ref cm, ref cjmp, features: null);
+                Assert.False(cjmp, "sheer cliff rim hop with no far platform MUST still be cancelled!");
+                Assert.True(cliffState.UnsafeHopCancelled);
+                _out.WriteLine($"W18-C Finding #5 precision-gap rim verified: cleared to {bot.Origin}, sheer cliff still cancelled");
+            }
+            finally
+            {
+                gw.Shutdown();
+            }
+        }
+        finally
+        {
+            ResetWave18Cvars();
+        }
+    }
+
+    // =============================================================================================
+    // Astra Audit Finding #6: Low-ceiling hull headroom along jump/airborne arcs (channels 576..599)
+    // =============================================================================================
+
+    [Fact]
+    public void W18_B_LowCeilingJumpArc_RejectsFalseSafeLanding_MatchesPhysics_ZeroAllocsAndLatency()
+    {
+        static CollisionWorld BuildCeilingGapWorld(float ceilingZ, bool includePitFloor, bool ceilingOverStartLedge)
+        {
+            var col = new CollisionWorld();
+            // 144-unit gap (x = 64..208)
+            col.AddBrush(Brush.FromBox(new Vector3(-256f, -256f, -64f), new Vector3(64f, 256f, 0f), SuperContents.Solid));
+            col.AddBrush(Brush.FromBox(new Vector3(208f, -256f, -64f), new Vector3(640f, 256f, 0f), SuperContents.Solid));
+            if (includePitFloor)
+                col.AddBrush(Brush.FromBox(new Vector3(-256f, -256f, -576f), new Vector3(640f, 256f, -512f), SuperContents.Solid));
+            float ceilMinX = ceilingOverStartLedge ? -256f : 64f;
+            col.AddBrush(Brush.FromBox(new Vector3(ceilMinX, -256f, ceilingZ), new Vector3(640f, 256f, ceilingZ + 32f), SuperContents.Solid));
+            col.BuildGrid();
+            return col;
+        }
+
+        Vector3 startOrigin = new(32f, 0f, 24.03125f);
+        Vector3 startVel = new(400f, 0f, 0f);
+        const float gravity = 800f;
+        const float jumpVel = 260f;
+        const float maxSpeed = 360f;
+
+        // 1. Verify ground-truth PlayerPhysics.Move at 64 Hz for BOTH ceiling z=76 (falls into pit) and z=128 (lands safely).
+        foreach ((float ceilZ, bool expectSafeLand) in new[] { (76f, false), (128f, true) })
+        {
+            CollisionWorld col = BuildCeilingGapWorld(ceilZ, includePitFloor: true, ceilingOverStartLedge: true);
+            var gw = new GameWorld(col, new List<EntityDict>
+            {
+                new("worldspawn"),
+                new("info_player_deathmatch") { Origin = startOrigin },
+            });
+            gw.Boot("dm");
+            try
+            {
+                var p = new Player
+                {
+                    Origin = startOrigin,
+                    OldOrigin = startOrigin,
+                    Velocity = startVel,
+                    ViewAngles = Vector3.Zero,
+                    Angles = Vector3.Zero,
+                    Mins = SpawnSystem.PlayerMins,
+                    Maxs = SpawnSystem.PlayerMaxs,
+                    MoveType = MoveType.Walk,
+                    Solid = Solid.SlideBox,
+                    Health = 100f,
+                    Flags = EntFlags.OnGround | EntFlags.JumpReleased,
+                };
+                var phys = new PlayerPhysics();
+                const float dt = 1f / 64f;
+                for (int t = 0; t < 64; t++)
+                {
+                    phys.Move(p, new MovementInput
+                    {
+                        ViewAngles = Vector3.Zero,
+                        MoveValues = new Vector3(maxSpeed, 0f, 0f),
+                        FrameTime = dt,
+                        ButtonJump = t == 0,
+                    });
+                    if (t > 8 && p.OnGround)
+                        break;
+                }
+
+                if (expectSafeLand)
+                {
+                    Assert.True(p.OnGround && p.Origin.X >= 208f && MathF.Abs(p.Origin.Z - 24.03125f) < 1f,
+                        $"PlayerPhysics control ceiling z={ceilZ} should land safely on far ledge, got pos={p.Origin}, og={p.OnGround}");
+                }
+                else
+                {
+                    Assert.True(p.Origin.Z < -128f,
+                        $"PlayerPhysics low ceiling z={ceilZ} should bonk and drop into pit, got pos={p.Origin}, og={p.OnGround}");
+                }
+                _out.WriteLine($"Finding #6 PlayerPhysics 64Hz ceiling z={ceilZ}: endPos={p.Origin}, onGround={p.OnGround}");
+            }
+            finally
+            {
+                gw.Shutdown();
+            }
+        }
+
+        // 2. Verify NavField.SampleLandingAndClearance channel 588 (dest[12..15]) across:
+        //    (a) Astra's exact full-ceiling + pit-floor (-512) repro: z=76 vs z=128
+        //    (b) Gap-only overhead lintel (open sky over start ledge, ceiling over x=64..640) + pit-floor (-512): z=76 vs z=128
+        //    (c) Pure void under ceiling (no pit floor): z=76 vs z=128
+        var landing76 = new float[NeuralObservation.LandingFloats];
+        var landing128 = new float[NeuralObservation.LandingFloats];
+        foreach ((string label, bool includePit, bool overStart) in new[]
+        {
+            ("exact-full-ceiling-pit512", true, true),
+            ("gap-lintel-pit512", true, false),
+            ("full-ceiling-pure-void", false, true),
+        })
+        {
+            CollisionWorld col76 = BuildCeilingGapWorld(76f, includePit, overStart);
+            NavField field76 = NavFieldBaker.Bake(col76, $"w18_ceil76_{label}", NavFieldIo.GeometryHash(col76));
+            field76.SampleLandingAndClearance(
+                startOrigin, startVel, onGround: true, isDucked: false,
+                gravity, jumpVel, maxSpeed, Vector3.UnitX, landing76);
+
+            CollisionWorld col128 = BuildCeilingGapWorld(128f, includePit, overStart);
+            NavField field128 = NavFieldBaker.Bake(col128, $"w18_ceil128_{label}", NavFieldIo.GeometryHash(col128));
+            field128.SampleLandingAndClearance(
+                startOrigin, startVel, onGround: true, isDucked: false,
+                gravity, jumpVel, maxSpeed, Vector3.UnitX, landing128);
+
+            _out.WriteLine(
+                $"Finding #6 [{label}] ch588: z=76 -> ({landing76[12]:F2}, t={landing76[13]:F4}, relZ={landing76[14]:F3}, lat={landing76[15]:F2}) | " +
+                $"z=128 -> ({landing128[12]:F2}, t={landing128[13]:F4}, relZ={landing128[14]:F3}, lat={landing128[15]:F2})");
+
+            Assert.True(landing76[12] <= -0.5f,
+                $"{label}: ceiling z=76 MUST report hazardous/blocked (<= -0.5f), NOT false-safe (+1.0f); got {landing76[12]}");
+            Assert.Equal(1f, landing128[12]);
+            Assert.InRange(landing128[13], 0.55f, 0.75f);
+            Assert.InRange(landing128[14], -0.05f, 0.05f);
+            Assert.Equal(1f, landing128[15]);
+        }
+
+        // 3. Flat low-ceiling hallway (no gap, ceiling z=76): ceiling bonk lands safely back on the flat floor quickly!
+        {
+            var flatLowCol = new CollisionWorld();
+            flatLowCol.AddBrush(Brush.FromBox(new Vector3(-256f, -256f, -64f), new Vector3(640f, 256f, 0f), SuperContents.Solid));
+            flatLowCol.AddBrush(Brush.FromBox(new Vector3(-256f, -256f, 76f), new Vector3(640f, 256f, 108f), SuperContents.Solid));
+            flatLowCol.BuildGrid();
+            NavField flatLowField = NavFieldBaker.Bake(flatLowCol, "w18_flat_low76", NavFieldIo.GeometryHash(flatLowCol));
+            var flatBuf = new float[NeuralObservation.LandingFloats];
+            flatLowField.SampleLandingAndClearance(
+                startOrigin, startVel, onGround: true, isDucked: false,
+                gravity, jumpVel, maxSpeed, Vector3.UnitX, flatBuf);
+            Assert.Equal(1f, flatBuf[12]);
+            Assert.True(flatBuf[13] < 0.35f, $"low-ceiling flat hallway bonk should land back early (<0.35s), got {flatBuf[13]:F4}s");
+        }
+
+        // 4. Verify 0 B allocations and <= 3.0 us build latency for all 32 landing channels on the ceiling-gap fields!
+        {
+            CollisionWorld col76 = BuildCeilingGapWorld(76f, includePitFloor: true, ceilingOverStartLedge: true);
+            NavField field76 = NavFieldBaker.Bake(col76, "w18_perf_ceil76", NavFieldIo.GeometryHash(col76));
+            CollisionWorld col128 = BuildCeilingGapWorld(128f, includePitFloor: true, ceilingOverStartLedge: true);
+            NavField field128 = NavFieldBaker.Bake(col128, "w18_perf_ceil128", NavFieldIo.GeometryHash(col128));
+            var perfBuf = new float[NeuralObservation.LandingFloats];
+
+            for (int i = 0; i < 4_000; i++)
+            {
+                field76.SampleLandingAndClearance(startOrigin, startVel, true, false, gravity, jumpVel, maxSpeed, Vector3.UnitX, perfBuf);
+                field128.SampleLandingAndClearance(startOrigin, startVel, true, false, gravity, jumpVel, maxSpeed, Vector3.UnitX, perfBuf);
+            }
+            System.Threading.Thread.Sleep(120);
+            for (int i = 0; i < 4_000; i++)
+            {
+                field76.SampleLandingAndClearance(startOrigin, startVel, true, false, gravity, jumpVel, maxSpeed, Vector3.UnitX, perfBuf);
+                field128.SampleLandingAndClearance(startOrigin, startVel, true, false, gravity, jumpVel, maxSpeed, Vector3.UnitX, perfBuf);
+            }
+
+            long allocBefore = GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < 2_000; i++)
+            {
+                field76.SampleLandingAndClearance(startOrigin, startVel, true, false, gravity, jumpVel, maxSpeed, Vector3.UnitX, perfBuf);
+                field128.SampleLandingAndClearance(startOrigin, startVel, true, false, gravity, jumpVel, maxSpeed, Vector3.UnitX, perfBuf);
+            }
+            long allocBytes = GC.GetAllocatedBytesForCurrentThread() - allocBefore;
+            Assert.Equal(0, allocBytes);
+
+            const int iters = 10_000;
+            var sw76 = Stopwatch.StartNew();
+            for (int i = 0; i < iters; i++)
+                field76.SampleLandingAndClearance(startOrigin, startVel, true, false, gravity, jumpVel, maxSpeed, Vector3.UnitX, perfBuf);
+            sw76.Stop();
+            double us76 = sw76.Elapsed.TotalMilliseconds * 1000.0 / iters;
+
+            var sw128 = Stopwatch.StartNew();
+            for (int i = 0; i < iters; i++)
+                field128.SampleLandingAndClearance(startOrigin, startVel, true, false, gravity, jumpVel, maxSpeed, Vector3.UnitX, perfBuf);
+            sw128.Stop();
+            double us128 = sw128.Elapsed.TotalMilliseconds * 1000.0 / iters;
+
+            _out.WriteLine($"Finding #6 landing(32) perf: z=76 {us76:F3} us/call, z=128 {us128:F3} us/call, {allocBytes} B allocs");
+#if !DEBUG
+            Assert.True(us76 <= 3.0, $"expected z=76 landing build <= 3.0 us, got {us76:F3} us");
+            Assert.True(us128 <= 3.0, $"expected z=128 landing build <= 3.0 us, got {us128:F3} us");
+#endif
+        }
+    }
 }

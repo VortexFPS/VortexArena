@@ -83,7 +83,9 @@ public static class Teleporters
     /// <summary><c>spawnfunc(info_teleport_destination)</c> / <c>misc_teleporter_dest</c> — a teleport endpoint.</summary>
     public static void TeleportDestSetup(Entity this_)
     {
-        this_.MAngle = this_.Angles; // destinations store their facing in mangle (angles cleared)
+        // Preserve explicit "mangle" (including explicit "0 0 0") if authored; otherwise copy from angles.
+        if (!this_.HasExplicitMAngle && this_.MAngle == Vector3.Zero)
+            this_.MAngle = this_.Angles; // destinations store their facing in mangle (angles cleared)
         this_.Angles = Vector3.Zero;
         this_.ClassName = "info_teleport_destination";
         MapMover.SetOrigin(this_, this_.Origin);
@@ -111,6 +113,13 @@ public static class Teleporters
     /// <summary>INITPRIO_FINDTARGET queue for <c>teleport_findtarget</c> — every <c>trigger_teleport</c> with a
     /// target (QC teleport.qc:131). Drained by <see cref="RunDeferredInit"/>.</summary>
     private static readonly List<Entity> _pendingFindTarget = new();
+
+    /// <summary>Drop any queued deferred-init entities (call before respawning or changing maps).</summary>
+    public static void ClearPending()
+    {
+        _pendingTargetTeleporter.Clear();
+        _pendingFindTarget.Clear();
+    }
 
     /// <summary>
     /// Drain the queued INITPRIO_FINDTARGET work — <c>teleport_findtarget</c> for every <c>trigger_teleport</c>
@@ -172,7 +181,8 @@ public static class Teleporters
 
             // Not targeted by any teleporter — set up as a self-target teleporter (you teleport onto yourself).
             this_.Enemy = this_;
-            this_.MAngle = this_.Angles;
+            if (!this_.HasExplicitMAngle && this_.MAngle == Vector3.Zero)
+                this_.MAngle = this_.Angles;
             this_.Angles = Vector3.Zero;
         }
 
@@ -370,7 +380,7 @@ public static class Teleporters
             // QC STAT(TELEPORT_TELEFRAG_AVOID): prefer a destination that won't telefrag the teleportee.
             if (telefragAvoid && (player.Flags & EntFlags.Client) != 0)
             {
-                Vector3 locout = e.Origin + new Vector3(0f, 0f, DestZNudge);
+                Vector3 locout = e.Origin + new Vector3(0f, 0f, 1f - player.Mins.Z - 24f);
                 if (CheckTdeath(player, locout))
                     priority = 0f;
             }

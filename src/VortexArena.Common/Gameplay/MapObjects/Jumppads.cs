@@ -64,8 +64,10 @@ public static class Jumppads
 
         MapMover.IndexRegister(this_);
 
-        // Resolve the destination (if exactly one) like trigger_push_findtarget.
+        // Resolve immediately when the target already exists (standalone/test spawns) AND queue for
+        // INITPRIO_FINDTARGET so targets appearing later in the BSP lump (e.g. graphite_b2) still cache .Enemy.
         FindTarget(this_);
+        QueueFindTarget(this_);
     }
 
     /// <summary>
@@ -87,12 +89,14 @@ public static class Jumppads
 
         MapMover.IndexRegister(this_);
         FindTarget(this_);
+        QueueFindTarget(this_);
     }
 
     /// <summary>Passive destination shared by jump pads and fixed cameras. Preserve its authored angles.</summary>
     public static void TargetPositionSetup(Entity this_)
     {
-        this_.MAngle = this_.Angles;
+        if (!this_.HasExplicitMAngle && this_.MAngle == Vector3.Zero)
+            this_.MAngle = this_.Angles;
         MapMover.SetOrigin(this_, this_.Origin);
         MapMover.IndexRegister(this_);
     }
@@ -116,6 +120,33 @@ public static class Jumppads
         if (string.IsNullOrEmpty(this_.Noise))
             this_.Noise = "misc/jumppad.wav";
     }
+
+    /// <summary>INITPRIO_FINDTARGET queue for <c>trigger_push_findtarget</c> (drained by <see cref="RunDeferredInit"/>).</summary>
+    private static readonly List<Entity> _pendingFindTarget = new();
+
+    private static void QueueFindTarget(Entity this_)
+    {
+        if (!string.IsNullOrEmpty(this_.Target) && !_pendingFindTarget.Contains(this_))
+            _pendingFindTarget.Add(this_);
+    }
+
+    /// <summary>
+    /// Drain queued <c>trigger_push</c>/<c>trigger_push_velocity</c> target lookups once the full entity lump has
+    /// spawned (QC INITPRIO_FINDTARGET), so jumppads that precede their <c>target_position</c> still cache <c>.Enemy</c>.
+    /// </summary>
+    public static void RunDeferredInit()
+    {
+        if (_pendingFindTarget.Count == 0)
+            return;
+        Entity[] batch = _pendingFindTarget.ToArray();
+        _pendingFindTarget.Clear();
+        foreach (Entity e in batch)
+            if (!e.IsFreed)
+                FindTarget(e);
+    }
+
+    /// <summary>Drop any queued deferred-init jumppads (call before respawning or changing maps).</summary>
+    public static void ClearPending() => _pendingFindTarget.Clear();
 
     /// <summary>QC <c>trigger_push_findtarget</c> (headless core): cache the single destination if there is one.</summary>
     private static void FindTarget(Entity this_)

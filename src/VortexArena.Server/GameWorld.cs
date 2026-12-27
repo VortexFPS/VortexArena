@@ -969,7 +969,10 @@ public sealed class GameWorld
         // QC the global `q3compat` int (server/compat/quake3.qh:3), set during worldspawn from
         // _MapInfo_FindArenaFile scans scripts/ and the BSP's own pack (world.qc:964-965).
         bool q3compat = HasQ3MapCompanion ?? (ConfigReader is not null && !string.IsNullOrEmpty(MapName)
-            && (ConfigReader($"maps/{MapName}.arena") is not null || ConfigReader($"maps/{MapName}.defi") is not null));
+            && (ConfigReader($"maps/{MapName}.arena") is not null
+                || ConfigReader($"maps/{MapName}.defi") is not null
+                || ConfigReader($"scripts/{MapName}.arena") is not null
+                || ConfigReader($"scripts/{MapName}.defi") is not null));
         CompatRemaps.Q3CompatProvider = () => q3compat;
         // The items layer reads the same global q3compat flag (item-origin sits mid-bbox on Q3 maps, items.qc:1133).
         VortexArena.Common.Gameplay.StartItem.Q3CompatProvider = () => q3compat;
@@ -1226,6 +1229,7 @@ public sealed class GameWorld
         // training run regardless of host count -- 16 GB, 24 GB, 14 hosts through 24.
         VortexArena.Common.Gameplay.MapMover.ClearIndex();
         VortexArena.Common.Gameplay.MapObjectsState.Reset();
+        VortexArena.Common.Gameplay.MapObjectsRegistry.ClearPending();
         // QC sv_monsters.qc:846/1165 `(autocvar_g_campaign && !campaign_bots_may_start)`: in a campaign, monsters
         // freeze (like bots) until the human spawns. Wired here every Boot so it never goes stale; previously the
         // monster move/think gate ignored Campaign.BotsMayStart entirely.
@@ -3381,6 +3385,19 @@ public sealed class GameWorld
                     float ft = batch[i].FrameTime > 0f ? batch[i].FrameTime : Simulation.FrameTime;
                     acc += ft;
                     AntiCheat.Physics(p, command, Time - total + acc, ft, ft, Simulation.TimeScale);
+                    // Mirror DP's per-command SV_LinkEdict(ent, true) and the client predictor's per-step
+                    // PredictTeleportsAmbient/PredictJumppadsAmbient: fire triggers between batched sub-steps
+                    // so a player entering a trigger_teleport or trigger_push on cmd[0] relocates/launches
+                    // immediately instead of colliding with geometry behind the trigger on cmd[1..N-1].
+                    // The final sub-step (i == batch.Count - 1) is linked and touched by SimulationLoop.Tick.
+                    if (i + 1 < batch.Count && !p.IsFreed)
+                    {
+                        MoveTypePhysics.CheckVelocity(p);
+                        Services.EntityTable.LinkEdict(p);
+                        Simulation.Physics.TouchAreaGrid(p);
+                        if (p.IsFreed || p.IsDead)
+                            break;
+                    }
                 }
             }
             else
@@ -5695,8 +5712,12 @@ public sealed class GameWorld
 
         foreach (Entity e in _spawnedMapEntities)
             if (e is not null && !e.IsFreed)
+            {
+                MapMover.IndexRemoveEntity(e);
                 Api.Entities.Remove(e);
+            }
         _spawnedMapEntities.Clear();
+        MapObjectsRegistry.ClearPending();
 
         // Everything alive before the spawn. Nothing else runs in between (this is one synchronous call under
         // the sim gate), so anything present afterwards that is not in here came from the map spawn.
@@ -5709,7 +5730,8 @@ public sealed class GameWorld
 
         _mapEntities = entities;
         (GameType as Ctf)?.ClearMapFlags();
-        SpawnMapEntities();
+        MapObjectsRegistry.SpawnMapLump(SpawnMapEntities);
+        MapObjectsRegistry.RunPostSpawn();
         if (GameType is Race raceMap)
             raceMap.ValidateMapSpawns(MapName);
 

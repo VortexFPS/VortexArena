@@ -86,7 +86,7 @@ public sealed class EntityRenderAxesTests
     [InlineData("models/monsters/golem.dpm", true)]
     [InlineData("progs/player.mdl", true)]
     [InlineData("models/containers/crate01.MD3", true)]
-    [InlineData("models/props/cog.obj", false)]       // DP mod_obj
+    [InlineData("models/props/cog.obj", true)]        // DP Mod_OBJ_Load sets mod_alias (reverses pitch like MD3/IQM)
     [InlineData("models/sprites/glow.spr32", false)]  // DP mod_sprite
     [InlineData("*12", false)]                         // brush submodel
     [InlineData("maps/stormkeep.bsp", false)]

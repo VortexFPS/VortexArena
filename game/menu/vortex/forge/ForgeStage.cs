@@ -66,6 +66,13 @@ internal sealed partial class ForgeStage : SubViewportContainer
         set => _frame = Mathf.Clamp(value, 0, Frames - 1);
     }
 
+    private static Shader? _floorShader;
+    private MeshInstance3D? _floor;
+    private Environment? _env;
+    private Sky? _sky;
+    private PanoramaSkyMaterial? _skyMat;
+    private bool _released;
+
     public ForgeStage()
     {
         Stretch = true;
@@ -74,14 +81,16 @@ internal sealed partial class ForgeStage : SubViewportContainer
         Material = new CanvasItemMaterial { BlendMode = CanvasItemMaterial.BlendModeEnum.PremultAlpha };
         View.AddChild(_camera);
         View.AddChild(_turntable);
-        _camera.Environment = new Environment
+        _skyMat = new PanoramaSkyMaterial { Panorama = ForgeSkinShader.Studio };
+        _sky = new Sky
+        {
+            SkyMaterial = _skyMat,
+            RadianceSize = Sky.RadianceSizeEnum.Size256,
+        };
+        _env = new Environment
         {
             BackgroundMode = Environment.BGMode.ClearColor,
-            Sky = new Sky
-            {
-                SkyMaterial = new PanoramaSkyMaterial { Panorama = ForgeSkinShader.Studio },
-                RadianceSize = Sky.RadianceSizeEnum.Size256,
-            },
+            Sky = _sky,
             AmbientLightSource = Environment.AmbientSource.Sky,
             AmbientLightEnergy = 1.15f,
             ReflectedLightSource = Environment.ReflectionSource.Sky,
@@ -102,6 +111,7 @@ internal sealed partial class ForgeStage : SubViewportContainer
             GlowHdrThreshold = 1.6f,
             GlowHdrLuminanceCap = 6,
         };
+        _camera.Environment = _env;
         void Light(float x, float y, string hex, float power, bool shadow = false, float gloss = 1) =>
             View.AddChild(
                 new DirectionalLight3D
@@ -122,15 +132,14 @@ internal sealed partial class ForgeStage : SubViewportContainer
         Light(-8, -52, "c6d3e8", .85f, gloss: .3f); // fill
         Light(-35, 150, "cfe4ff", 2.2f, true, .5f); // rims
         Light(-14, -138, "dfe8f6", 1.35f, gloss: .5f); // the shadow side's edge, down to the boots
-        View.AddChild(
-            new MeshInstance3D
-            {
-                Mesh = new PlaneMesh { Size = new(150, 150) },
-                Position = new(0, Floor, 0),
-                CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,
-                MaterialOverride = new ShaderMaterial { Shader = new Shader { Code = FloorCode } },
-            }
-        );
+        _floor = new MeshInstance3D
+        {
+            Mesh = new PlaneMesh { Size = new(150, 150) },
+            Position = new(0, Floor, 0),
+            CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,
+            MaterialOverride = new ShaderMaterial { Shader = _floorShader ??= new Shader { Code = FloorCode } },
+        };
+        View.AddChild(_floor);
         Frame3D();
     }
 
@@ -158,6 +167,104 @@ internal sealed partial class ForgeStage : SubViewportContainer
             Shadows(IsVisibleInTree());
         else if (what == NotificationExitTree)
             Shadows(false);
+        else if (what == NotificationPredelete)
+            ReleaseResources();
+    }
+
+    /// <summary>
+    /// Deterministically release the studio's skinned <see cref="ArrayMesh"/>es, <see cref="SubViewport"/>
+    /// render targets, environment, and temporary materials on leaving Player Forge so uncollected C# mesh
+    /// wrappers never keep ~500 MB of 4K ForgePaint textures pinned in VRAM across visits.
+    /// </summary>
+    public void ReleaseResources()
+    {
+        if (_released)
+            return;
+        _released = true;
+        Shadows(false);
+        DisposeBodyMeshes(_body);
+        DisposeGunOverrides(_gun);
+        if (_player is not null && IsInstanceValid(_player))
+            _player.Free();
+        _player = null;
+        _body = null;
+        _gun = null;
+        _mesh = null;
+        _skeleton = null;
+        if (_floor is not null && IsInstanceValid(_floor))
+        {
+            Mesh? floorMesh = _floor.Mesh;
+            Material? floorMat = _floor.MaterialOverride;
+            _floor.Mesh = null;
+            _floor.MaterialOverride = null;
+            if (floorMesh is not null && IsInstanceValid(floorMesh)) floorMesh.Dispose();
+            if (floorMat is not null && IsInstanceValid(floorMat)) floorMat.Dispose();
+        }
+        if (IsInstanceValid(_camera))
+            _camera.Environment = null;
+        if (_env is not null && IsInstanceValid(_env))
+        {
+            _env.Sky = null;
+            _env.Dispose();
+        }
+        if (_sky is not null && IsInstanceValid(_sky))
+        {
+            _sky.SkyMaterial = null;
+            _sky.Dispose();
+        }
+        if (_skyMat is not null && IsInstanceValid(_skyMat))
+        {
+            // Never dispose ForgeSkinShader.Studio (shared process-lifetime studio reflection texture).
+            _skyMat.Panorama = null;
+            _skyMat.Dispose();
+        }
+        (_env, _sky, _skyMat) = (null, null, null);
+        if (Material is { } canvasMat)
+        {
+            Material = null;
+            if (IsInstanceValid(canvasMat)) canvasMat.Dispose();
+        }
+        if (IsInstanceValid(View))
+        {
+            View.RenderTargetUpdateMode = SubViewport.UpdateMode.Disabled;
+            View.Size = Vector2I.Zero;
+        }
+    }
+
+    private static void DisposeBodyMeshes(Node3D? body)
+    {
+        if (body is null || !IsInstanceValid(body))
+            return;
+        foreach (Node node in body.FindChildren("*", nameof(MeshInstance3D), true, false))
+        {
+            var mi = (MeshInstance3D)node;
+            Mesh? m = mi.Mesh;
+            Skin? skin = mi.Skin;
+            mi.Mesh = null;
+            mi.Skin = null;
+            if (m is not null && IsInstanceValid(m)) m.Dispose();
+            if (skin is not null && IsInstanceValid(skin)) skin.Dispose();
+        }
+    }
+
+    private static void DisposeGunOverrides(Node3D? gun)
+    {
+        if (gun is null || !IsInstanceValid(gun))
+            return;
+        foreach (Node node in gun.FindChildren("*", nameof(MeshInstance3D), true, false))
+        {
+            var mi = (MeshInstance3D)node;
+            int count = mi.GetSurfaceOverrideMaterialCount();
+            for (int i = 0; i < count; i++)
+            {
+                Material? ov = mi.GetSurfaceOverrideMaterial(i);
+                if (ov is not null)
+                {
+                    mi.SetSurfaceOverrideMaterial(i, null);
+                    if (IsInstanceValid(ov)) ov.Dispose();
+                }
+            }
+        }
     }
 
     // Where the soles rest in the animations.
@@ -248,9 +355,8 @@ internal sealed partial class ForgeStage : SubViewportContainer
             previewMaterial: id => materials[id]
         );
         // Each change makes a new mesh of some twenty megabytes: let the old one go now, not when memory is next swept.
-        if (_body != null)
-            foreach (Node node in _body.FindChildren("*", "MeshInstance3D", true, false))
-                ((MeshInstance3D)node).Mesh?.Dispose();
+        DisposeBodyMeshes(_body);
+        DisposeGunOverrides(_gun);
         _player?.Free();
         _gun = null;
         _mesh = mesh;
@@ -308,6 +414,7 @@ internal sealed partial class ForgeStage : SubViewportContainer
 
     public void Arm(string weapon)
     {
+        DisposeGunOverrides(_gun);
         _gun?.Free();
         Weapon = weapon;
         _gun =

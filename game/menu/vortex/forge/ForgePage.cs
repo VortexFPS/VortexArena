@@ -365,6 +365,10 @@ internal sealed partial class ForgePage : VxPage
         Quiet(_saving?.Task);
         Finish();
         _paint.Interrupt();
+        // Release the stage's ArrayMeshes and SubViewport resources BEFORE disposing ForgePaint materials
+        // so the meshes no longer hold native Ref<ShaderMaterial> keeping ~500 MB of 4K Forge textures pinned in VRAM.
+        if (IsInstanceValid(_stage))
+            _stage.ReleaseResources();
         var paint = _paint;
         if (_work is { IsCompleted: false } work)
             work.ContinueWith(_ => Callable.From(paint.Dispose).CallDeferred());

@@ -3914,6 +3914,8 @@ public sealed class NeuralRecurrentTests
             NavField field = NavFieldBaker.Bake(col, "w10_f1b_hazard", 1UL, world.Services.EntityTable.All);
             var features = new MapFeatures();
             features.Build(world.Services.EntityTable.All, world.Warpzones.Zones);
+            (int padDests, int padSources) = NavDistanceField.RegisterWarps(field, features, col);
+            Assert.True(padDests >= 1 && padSources >= 1);
 
             Player bot = world.Clients.ClientConnect(isBot: true, netName: "f1b_bot").Player;
             bot.Mins = SpawnSystem.PlayerMins;

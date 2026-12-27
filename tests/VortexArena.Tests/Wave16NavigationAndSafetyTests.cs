@@ -1403,4 +1403,144 @@ public sealed class Wave16NavigationAndSafetyTests
         }
         finally { gwLoop.Shutdown(); }
     }
+
+    [Fact]
+    public void Wave16_AuditF2_IsInSafeJumpPadFlight_ReturnsFalseOnBlockedPadBeforeAndAfterRegisterWarps()
+    {
+        // Arena: lower launch deck X in [-256, 64], Z = 0, upper target deck X in [440, 760], Z = 200.
+        // Blocked jump pad at (0, 0, 16) has a low solid ceiling at Z in [96, 128] blocking launch,
+        // even though its target deck at (600, 0, 224) is clean standable floor!
+        var col = new CollisionWorld();
+        col.AddBrush(Brush.FromBox(new Vector3(-256f, -192f, -32f), new Vector3(64f, 192f, 0f), SuperContents.Solid));
+        col.AddBrush(Brush.FromBox(new Vector3(440f, -192f, 168f), new Vector3(760f, 192f, 200f), SuperContents.Solid));
+        col.AddBrush(Brush.FromBox(new Vector3(-80f, -96f, 96f), new Vector3(80f, 96f, 128f), SuperContents.Solid));
+        // Second unobstructed deck at Y = -320 for positive control after RegisterWarps.
+        col.AddBrush(Brush.FromBox(new Vector3(-256f, -448f, -32f), new Vector3(64f, -224f, 0f), SuperContents.Solid));
+        col.AddBrush(Brush.FromBox(new Vector3(440f, -448f, 168f), new Vector3(760f, -224f, 200f), SuperContents.Solid));
+        col.BuildGrid();
+
+        // Part 1: Blocked pad only -> BEFORE RegisterWarps (default args AND strict) AND AFTER 0/0 registration.
+        var gwBlocked = new GameWorld(col, new List<EntityDict>
+        {
+            new("worldspawn"),
+            new("info_player_deathmatch", new Vector3(-128f, 0f, 24f)),
+            new("trigger_push", new Vector3(0f, 0f, 16f))
+            {
+                Fields = { ["mins"] = "-48 -48 -16", ["maxs"] = "48 48 32", ["target"] = "blk_tgt", ["height"] = "128" },
+            },
+            new("target_position", new Vector3(600f, 0f, 224f))
+            {
+                Fields = { ["targetname"] = "blk_tgt" },
+            },
+        });
+        gwBlocked.Boot("dm");
+        try
+        {
+            NavField field = NavFieldBaker.Bake(col, "w16_audit_f2_blocked_pre_post", col.GetGeometryHash(), gwBlocked.Services.EntityTable.All);
+            var features = new MapFeatures();
+            features.Build(gwBlocked.Services.EntityTable.All, gwBlocked.Warpzones.Zones);
+
+            Entity? blockedPadEnt = null;
+            foreach (Entity e in gwBlocked.Services.EntityTable.All)
+                if (e.ClassName == "trigger_push") { blockedPadEnt = e; break; }
+            Assert.NotNull(blockedPadEnt);
+
+            Player bot = gwBlocked.Clients.ClientConnect(isBot: true, netName: "f2blk").Player;
+            bot.Mins = SpawnSystem.PlayerMins;
+            bot.Maxs = SpawnSystem.PlayerMaxs;
+            bot.Origin = new Vector3(24f, 0f, 24f); // inside blocked pad trigger
+            bot.Velocity = new Vector3(360f, 0f, 0f);
+            bot.Flags |= EntFlags.OnGround | EntFlags.JumpReleased;
+
+            // BEFORE RegisterWarps: standing inside blocked pad MUST return false (default args, strict, and null field).
+            Assert.False(BotBrain.IsInSafeJumpPadFlight(bot, field, features, gwBlocked.Time),
+                "blocked pad BEFORE RegisterWarps MUST return false under default args");
+            Assert.False(BotBrain.IsInSafeJumpPadFlight(bot, field, features, gwBlocked.Time, requireRegisteredWarp: true),
+                "blocked pad BEFORE RegisterWarps MUST return false under strict requireRegisteredWarp=true");
+            Assert.False(BotBrain.IsInSafeJumpPadFlight(bot, field, features, gwBlocked.Time, requireRegisteredWarp: false),
+                "blocked pad BEFORE RegisterWarps MUST return false even if requireRegisteredWarp=false is passed");
+            Assert.False(BotBrain.IsInSafeJumpPadFlight(bot, field: null, features, gwBlocked.Time),
+                "null NavField MUST return false");
+
+            // BEFORE RegisterWarps: airborne off blocked pad MUST also return false (default args AND strict).
+            float launchTime = gwBlocked.Time + 1.0f;
+            float flightNow = launchTime + 0.25f;
+            bot.Flags &= ~EntFlags.OnGround;
+            bot.JumpPadCount = 1;
+            bot.JumpPadsUsed = new Entity?[] { blockedPadEnt, null, null, null };
+            bot.LastTeleportTime = launchTime;
+            bot.LastTeleportOrigin = new Vector3(0f, 0f, 16f);
+            bot.LastGroundTime = launchTime - 0.05f;
+            bot.Origin = new Vector3(200f, 0f, 140f);
+            bot.Velocity = new Vector3(420f, 0f, 80f);
+
+            Assert.False(BotBrain.IsInSafeJumpPadFlight(bot, field, features, flightNow),
+                "airborne from blocked pad BEFORE RegisterWarps MUST return false under default args");
+            Assert.False(BotBrain.IsInSafeJumpPadFlight(bot, field, features, flightNow, requireRegisteredWarp: true),
+                "airborne from blocked pad BEFORE RegisterWarps MUST return false under strict args");
+
+            // Now run RegisterWarps -> blocked pad yields 0/0 links.
+            (int dests, int sources) = NavDistanceField.RegisterWarps(field, features, col);
+            Assert.Equal(0, dests);
+            Assert.Equal(0, sources);
+
+            // AFTER 0/0 registration: standing inside blocked pad MUST return false (default args AND strict).
+            bot.Origin = new Vector3(24f, 0f, 24f);
+            bot.Flags |= EntFlags.OnGround;
+            Assert.False(BotBrain.IsInSafeJumpPadFlight(bot, field, features, gwBlocked.Time),
+                "blocked pad AFTER 0/0 RegisterWarps MUST return false under default args");
+            Assert.False(BotBrain.IsInSafeJumpPadFlight(bot, field, features, gwBlocked.Time, requireRegisteredWarp: true),
+                "blocked pad AFTER 0/0 RegisterWarps MUST return false under strict args");
+
+            // AFTER 0/0 registration: airborne off blocked pad MUST return false (default args AND strict).
+            bot.Flags &= ~EntFlags.OnGround;
+            bot.Origin = new Vector3(200f, 0f, 140f);
+            Assert.False(BotBrain.IsInSafeJumpPadFlight(bot, field, features, flightNow),
+                "airborne from blocked pad AFTER 0/0 RegisterWarps MUST return false under default args");
+            Assert.False(BotBrain.IsInSafeJumpPadFlight(bot, field, features, flightNow, requireRegisteredWarp: true),
+                "airborne from blocked pad AFTER 0/0 RegisterWarps MUST return false under strict args");
+        }
+        finally { gwBlocked.Shutdown(); }
+
+        // Part 2: Positive control — valid unobstructed pad returns false BEFORE RegisterWarps, true AFTER RegisterWarps.
+        var gwValid = new GameWorld(col, new List<EntityDict>
+        {
+            new("worldspawn"),
+            new("info_player_deathmatch", new Vector3(-128f, -320f, 24f)),
+            new("trigger_push", new Vector3(0f, -320f, 16f))
+            {
+                Fields = { ["mins"] = "-48 -48 -16", ["maxs"] = "48 48 32", ["target"] = "ok_tgt", ["height"] = "128" },
+            },
+            new("target_position", new Vector3(600f, -320f, 224f))
+            {
+                Fields = { ["targetname"] = "ok_tgt" },
+            },
+        });
+        gwValid.Boot("dm");
+        try
+        {
+            NavField field = NavFieldBaker.Bake(col, "w16_audit_f2_valid_pre_post", col.GetGeometryHash(), gwValid.Services.EntityTable.All);
+            var features = new MapFeatures();
+            features.Build(gwValid.Services.EntityTable.All, gwValid.Warpzones.Zones);
+
+            Player bot = gwValid.Clients.ClientConnect(isBot: true, netName: "f2ok").Player;
+            bot.Mins = SpawnSystem.PlayerMins;
+            bot.Maxs = SpawnSystem.PlayerMaxs;
+            bot.Origin = new Vector3(24f, -320f, 24f);
+            bot.Flags |= EntFlags.OnGround;
+
+            Assert.False(BotBrain.IsInSafeJumpPadFlight(bot, field, features, gwValid.Time),
+                "even a valid pad MUST return false before RegisterWarps has validated it");
+
+            (int dests, int sources) = NavDistanceField.RegisterWarps(field, features, col);
+            Assert.Equal(1, dests);
+            Assert.True(sources >= 1);
+
+            Assert.True(BotBrain.IsInSafeJumpPadFlight(bot, field, features, gwValid.Time),
+                "validated pad MUST return true after RegisterWarps under default args");
+            Assert.True(BotBrain.IsInSafeJumpPadFlight(bot, field, features, gwValid.Time, requireRegisteredWarp: true),
+                "validated pad MUST return true after RegisterWarps under strict args");
+        }
+        finally { gwValid.Shutdown(); }
+    }
 }

@@ -1042,31 +1042,25 @@ public sealed partial class BotBrain
     }
 
     /// <summary>
-    /// Wave 10 F1b: true when <paramref name="bot"/> is actively launching from or flying along a
-    /// <see cref="MapFeatureKind.JumpPad"/> trajectory toward its baked safe <see cref="MapFeature.Exit"/>
-    /// landing (so intermediate void/lava underneath the jump-pad arc does not trigger a false landing hazard).
+    /// Wave 10 F1b / Wave 16: true when <paramref name="bot"/> is actively launching from or flying along a
+    /// validated <see cref="MapFeatureKind.JumpPad"/> trajectory registered in <see cref="NavDistanceField.RegisterWarps"/>
+    /// toward its baked safe <see cref="MapFeature.Exit"/> landing (so intermediate void/lava underneath the
+    /// jump-pad arc does not trigger a false landing hazard).
+    /// Always requires validated warp registration on <paramref name="field"/> (returns false when
+    /// <paramref name="field"/> is null or has not registered validated warps for that pad).
     /// Returns false once grounded off a pad trigger, or after landing and later jumping off another ledge
     /// (<c>LastGroundTime &gt; LastTeleportTime</c>), or if the bot air-strafed away from the pad's exit arc.
     /// </summary>
     public static bool IsInSafeJumpPadFlight(Player bot, NavField? field, MapFeatures? features, float now,
-        bool requireRegisteredWarp = false)
+        bool requireRegisteredWarp = true)
     {
-        Vector3 origin = bot.Origin;
-        if (features is not null && features.TryFind(origin, MapFeatureKind.JumpPad, out MapFeature standingPad))
-        {
-            if (requireRegisteredWarp || (field is not null && NavDistanceField.HasWarpCacheEntry(field)))
-                return NavDistanceField.IsInsideValidatedTransit(field, origin, features, MapFeatureKind.JumpPad);
+        _ = requireRegisteredWarp;
+        if (field is null || features is null)
+            return false;
 
-            if (standingPad.Exit == Vector3.Zero || standingPad.Exit == standingPad.Centre)
-                return false;
-            if (features.TryFind(standingPad.Exit, MapFeatureKind.Hurt, out _)
-                || features.OverlapsHurtBox(standingPad.Exit + SpawnSystem.PlayerMins, standingPad.Exit + SpawnSystem.PlayerMaxs))
-                return false;
-            return field is not null
-                && field.TrySampleBelow(standingPad.Exit + new Vector3(0f, 0f, 32f), out FloorSpan padExitSpan)
-                && padExitSpan.Has(NavContent.Standable)
-                && !padExitSpan.Has(NavContent.Harmful | NavContent.Lethal | NavContent.Void);
-        }
+        Vector3 origin = bot.Origin;
+        if (features.TryFind(origin, MapFeatureKind.JumpPad, out _))
+            return NavDistanceField.IsInsideValidatedTransit(field, origin, features, MapFeatureKind.JumpPad);
 
         if (bot.OnGround)
             return false;
@@ -1084,81 +1078,75 @@ public sealed partial class BotBrain
 
         float elapsed = MathF.Max(0f, now - bot.LastTeleportTime);
 
-        if (features is not null)
+        Entity?[]? usedPads = bot.JumpPadsUsed;
+        IReadOnlyList<MapFeature> all = features.All;
+        bool matchedAnyPad = false;
+
+        for (int i = 0; i < all.Count; i++)
         {
-            Entity?[]? usedPads = bot.JumpPadsUsed;
-            IReadOnlyList<MapFeature> all = features.All;
-            bool matchedAnyPad = false;
+            MapFeature f = all[i];
+            if (f.Kind != MapFeatureKind.JumpPad) continue;
 
-            for (int i = 0; i < all.Count; i++)
+            bool sourceMatch = false;
+            if (usedPads is not null && f.Source is not null)
             {
-                MapFeature f = all[i];
-                if (f.Kind != MapFeatureKind.JumpPad) continue;
-
-                bool sourceMatch = false;
-                if (usedPads is not null && f.Source is not null)
+                int usedCount = Math.Min(bot.JumpPadCount, usedPads.Length);
+                for (int u = 0; u < usedCount; u++)
                 {
-                    int usedCount = Math.Min(bot.JumpPadCount, usedPads.Length);
-                    for (int u = 0; u < usedCount; u++)
+                    if (ReferenceEquals(usedPads[u], f.Source))
                     {
-                        if (ReferenceEquals(usedPads[u], f.Source))
-                        {
-                            sourceMatch = true;
-                            break;
-                        }
+                        sourceMatch = true;
+                        break;
                     }
                 }
-
-                bool originMatch = !sourceMatch
-                    && bot.LastTeleportOrigin != Vector3.Zero
-                    && f.DistanceSquared(bot.LastTeleportOrigin) <= 96f * 96f;
-
-                if (!sourceMatch && !originMatch)
-                    continue;
-
-                matchedAnyPad = true;
-                if (requireRegisteredWarp || (field is not null && NavDistanceField.HasWarpCacheEntry(field)))
-                {
-                    if (field is null || !NavDistanceField.HasValidatedTransitFeature(field, in f))
-                        continue;
-                }
-                float maxFlight = MathF.Max(f.TransitTime + 0.75f, 2.0f);
-                if (elapsed > maxFlight)
-                    continue;
-
-                if (f.Exit == Vector3.Zero || f.Exit == f.Centre)
-                    continue;
-                if (features.TryFind(f.Exit, MapFeatureKind.Hurt, out _)
-                    || features.OverlapsHurtBox(f.Exit + SpawnSystem.PlayerMins, f.Exit + SpawnSystem.PlayerMaxs))
-                    continue;
-                if (field is null
-                    || !field.TrySampleBelow(f.Exit + new Vector3(0f, 0f, 32f), out FloorSpan exitSpan)
-                    || !exitSpan.Has(NavContent.Standable)
-                    || exitSpan.Has(NavContent.Harmful | NavContent.Lethal | NavContent.Void))
-                    continue;
-
-                Vector3 toExitXY = new(f.Exit.X - origin.X, f.Exit.Y - origin.Y, 0f);
-                float exitDistSq = toExitXY.LengthSquared();
-                float vXY = MathF.Sqrt(bot.Velocity.X * bot.Velocity.X + bot.Velocity.Y * bot.Velocity.Y);
-                if (vXY < 60f)
-                {
-                    if (exitDistSq <= 160f * 160f)
-                        return true;
-                    continue;
-                }
-
-                if (exitDistSq <= 1f)
-                    continue;
-
-                float exitDist = MathF.Sqrt(exitDistSq);
-                float align = (bot.Velocity.X * toExitXY.X + bot.Velocity.Y * toExitXY.Y) / (vXY * exitDist);
-                if (align >= 0.35f)
-                    return true;
             }
 
-            if (matchedAnyPad)
-                return false;
+            bool originMatch = !sourceMatch
+                && bot.LastTeleportOrigin != Vector3.Zero
+                && f.DistanceSquared(bot.LastTeleportOrigin) <= 96f * 96f;
+
+            if (!sourceMatch && !originMatch)
+                continue;
+
+            matchedAnyPad = true;
+            if (!NavDistanceField.HasValidatedTransitFeature(field, in f))
+                continue;
+
+            float maxFlight = MathF.Max(f.TransitTime + 0.75f, 2.0f);
+            if (elapsed > maxFlight)
+                continue;
+
+            if (f.Exit == Vector3.Zero || f.Exit == f.Centre)
+                continue;
+            if (features.TryFind(f.Exit, MapFeatureKind.Hurt, out _)
+                || features.OverlapsHurtBox(f.Exit + SpawnSystem.PlayerMins, f.Exit + SpawnSystem.PlayerMaxs))
+                continue;
+            if (!field.TrySampleBelow(f.Exit + new Vector3(0f, 0f, 32f), out FloorSpan exitSpan)
+                || !exitSpan.Has(NavContent.Standable)
+                || exitSpan.Has(NavContent.Harmful | NavContent.Lethal | NavContent.Void))
+                continue;
+
+            Vector3 toExitXY = new(f.Exit.X - origin.X, f.Exit.Y - origin.Y, 0f);
+            float exitDistSq = toExitXY.LengthSquared();
+            float vXY = MathF.Sqrt(bot.Velocity.X * bot.Velocity.X + bot.Velocity.Y * bot.Velocity.Y);
+            if (vXY < 60f)
+            {
+                if (exitDistSq <= 160f * 160f)
+                    return true;
+                continue;
+            }
+
+            if (exitDistSq <= 1f)
+                continue;
+
+            float exitDist = MathF.Sqrt(exitDistSq);
+            float align = (bot.Velocity.X * toExitXY.X + bot.Velocity.Y * toExitXY.Y) / (vXY * exitDist);
+            if (align >= 0.35f)
+                return true;
         }
+
+        if (matchedAnyPad)
+            return false;
 
         return false;
     }

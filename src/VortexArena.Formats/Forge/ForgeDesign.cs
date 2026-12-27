@@ -135,6 +135,10 @@ public sealed class ForgeCatalog
     /// <summary>The characters offered to choose from: the group they are shown in and what they are.</summary>
     public readonly Dictionary<string, (string Group, string Role)> Roster = [];
 
+    /// <summary>The preset made to be seen: pale plates that take a forced colour nearly everywhere. A choice for how
+    /// other players are drawn, so it is a preset but not on the roster.</summary>
+    public const string HighVis = "High-Vis";
+
     /// <summary>Where the wardrobe of everyday clothes starts.</summary>
     public const string Civilian = "Civilian";
     public static readonly string[] Categories =
@@ -471,6 +475,7 @@ public sealed class ForgeCatalog
             [("Helmet", "wisp"), ("Back", "back_radio")],
             [("Coat", "7a3a22"), ("Trim", "2b2a28"), ("coat3", "c2b89f"), ("Accent", "2f8f8a"), ("Undersuit", "3b3a34")]
         );
+        Visible();
         Add("Moves", "Quick", "Heavy", "Loose");
         Add("Stance", Stances);
         // The stencilled serial belongs to the outfit's own character; these two carry a number instead.
@@ -561,6 +566,24 @@ public sealed class ForgeCatalog
             foreach (var (key, color) in paint)
                 d.Colors[key] = color;
             Offer(d, "Outfits", role);
+        }
+        // Clean, pale and broad: the player's or a forced colour covers the plates, the lights take the other one.
+        void Visible()
+        {
+            if (!Presets.TryGetValue("Meridian", out var source))
+                return;
+            var d = source.Copy();
+            d.Name = HighVis;
+            foreach (var (key, color) in new[]
+            {
+                ("Coat", "f0f2f4"), ("Trim", "d4d8dc"), ("Accent", "ffffff"), ("coat3", "c4c9ce"), ("Undersuit", "8d9399"),
+                ("Webbing", "6d737a"), ("Visor", "ffffff"), ("Lights", "ffffff"),
+            })
+                d.Colors[key] = color;
+            (d.Shape["Wear"], d.Shape["Bulk"], d.Shape["Width"]) = (0, 25, 15);
+            d.Parts["Finish"] = "Matte";
+            d.Team.Add("Whole outfit");
+            Presets.Add(d.Name, d);
         }
         void Offer(ForgeDesign d, string group, string role)
         {

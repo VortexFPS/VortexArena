@@ -150,6 +150,9 @@ public partial class Shell : Node
     // A session on a stock Xonotic server (legacy compatibility mode): the sibling of _netGame. At most one
     // of the two exists at a time; TeardownGame clears both.
     private VortexArena.Game.Legacy.LegacyGame? _legacyGame;
+    // Last connected remote server (Native or Legacy), for DP `reconnect`.
+    private string? _lastConnectAddress;
+    private bool _lastConnectWasLegacy;
     // Xonotic's own menu program (menu.dat), when --legacy-menu or the legacy_menu command started it. While
     // it exists the native menu stays hidden, a legacy session runs on ITS console, and Escape is its key.
     private VortexArena.Game.Legacy.LegacyMenu? _legacyMenu;
@@ -271,11 +274,13 @@ public partial class Shell : Node
         string fileName = (sc >= 0 && sc + 1 < args.Length && !args[sc + 1].StartsWith("--"))
             ? args[sc + 1]
             : "server.cfg";
-        MenuState.Interp!.RegisterCommand("maplist", args =>
-            VortexArena.Engine.Console.ConsoleCommands.EditMaplist(args, MenuState.Cvars, text => GD.Print(text),
-                map => VortexArena.Formats.Vmap.VmapMapSource.MapExists(map, MenuState.Vfs, Vmap.VmapService.FindPackage),
-                map => MapInfoCache.Supports(MapInfoCache.Get(map),
-                    GameTypes.ByName(BootGametype)?.NetName ?? "dm", MenuState.Cvars), Random.Shared));
+        VortexArena.Engine.Console.ConsoleCommands.RegisterMaplistCommand(
+            MenuState.Interp!, MenuState.Cvars, text => GD.Print(text),
+            map => VortexArena.Formats.Vmap.VmapMapSource.MapExists(map, MenuState.Vfs, Vmap.VmapService.FindPackage),
+            map => MapInfoCache.Supports(MapInfoCache.Get(map),
+                GameTypes.ByName(BootGametype)?.NetName ?? "dm", MenuState.Cvars),
+            Random.Shared,
+            () => MapList.OfflineMaplistReply(MenuState.Cvars));
         MenuState.ExecServerConfig(fileName);
     }
 
@@ -307,6 +312,10 @@ public partial class Shell : Node
         // the configuration and the --cvar pins and before anything of a level is loaded.
         Game.Client.NativeColour.ApplyAtBoot(MenuState.SharedAssets?.Assets);
 
+        // The scene behind the menu loads on another thread from here on, while everything below starts.
+        Menu.Stage.MenuStageHost.Attach(this);
+        Menu.Stage.MenuStageHost.PrepareEarly(BootsIntoMenu);
+
         WireCommandHooks();
 
         // Let the 2D overlays resolve content textures from the SHARED (session-lifetime) asset loader. NetGame
@@ -331,6 +340,9 @@ public partial class Shell : Node
         {
             Name = "Console",
             ClientEntities = () => _netGame?.ConsoleClientEntities,
+            IsHosting = () => _netGame?.ServerWorld is not null || _legacyGame is { IsLocal: true, Ended: false },
+            RconTargetResolver = ResolveRconTarget,
+            IsPlayingLegacyDemo = () => _legacyGame?.DemoPath is { Length: > 0 },
             AnswerNamePrompt = allow =>
             {
                 if (_menu?.Current is not DialogUid2Name prompt || !prompt.IsVisibleInTree())
@@ -409,18 +421,22 @@ public partial class Shell : Node
         VortexArena.Game.Client.CanvasLayerDetach.SetActive(chatLayer, false);
         _chatPrompt = new Game.Hud.ChatPrompt { Name = "ChatPrompt" };
         _chatPrompt.AnchorProvider = vp => _netGame?.GetChatPromptAnchor(vp) ?? Game.Hud.ChatPanel.ComputeFallbackPromptRect(vp);
-        _chatPrompt.PlayerNamesProvider = () => _netGame?.GetChatPlayerNames() ?? Array.Empty<string>();
+        _chatPrompt.PlayerNamesProvider = () => _netGame?.GetChatPlayerNames() ?? _legacyGame?.GetChatPlayerNames() ?? Array.Empty<string>();
+        _chatPrompt.LocalNameProvider = () => _netGame?.ChatLocalName ?? _legacyGame?.ChatLocalName ?? ResolvePlayerName();
         _chatPrompt.Submit = line =>
         {
             if (LocalRouteCommand(line) is null)
                 RouteRemoteCommand(line);
         };
         chatLayer.AddChild(_chatPrompt);
-        MenuState.Interp!.RegisterCommand("messagemode", _ => OpenChatPrompt(team: false));
-        MenuState.Interp!.RegisterCommand("messagemode2", _ => OpenChatPrompt(team: true));
+        MenuState.Interp!.RegisterCommand("messagemode", _ => OpenChatPrompt(team: false),
+            "open the in-game global chat input prompt");
+        MenuState.Interp!.RegisterCommand("messagemode2", _ => OpenChatPrompt(team: true),
+            "open the in-game team chat input prompt");
         // DP commandmode [prefill…]: the raw-command variant of messagemode (see OpenCommandPrompt).
         MenuState.Interp!.RegisterCommand("commandmode",
-            a => OpenCommandPrompt(a.Count >= 2 ? string.Join(' ', a.Skip(1)) : ""));
+            a => OpenCommandPrompt(a.Count >= 2 ? string.Join(' ', a.Skip(1)) : ""),
+            "open the in-game single-line command prompt, optionally prefilled");
         // Direct hook for callers that must preserve exact quoting in the prefill (the scoreboard's Ctrl+T tell).
         Menu.MenuCommand.OpenCommandPrompt = OpenCommandPrompt;
 
@@ -461,10 +477,11 @@ public partial class Shell : Node
         {
             Loaders.AssetSystem? sys = _netGame?.LiveAssets ?? MenuState.SharedAssets?.Assets;
             if (sys is null) { Log.Info("[vram census] no asset system yet"); return; }
-            int top = args.Count > 0 && int.TryParse(args[0], out int n) ? n : 25;
+            int top = args.Count >= 2 && int.TryParse(args[1], System.Globalization.NumberStyles.Integer,
+                System.Globalization.CultureInfo.InvariantCulture, out int n) && n > 0 ? n : 25;
             foreach (string line in sys.VramCensus(top).TrimEnd().Split('\n'))
                 Log.Info(line);
-        });
+        }, "inventory resident texture VRAM by category and top N textures: r_vram_census [N]");
         // ...and the same census, once, in every profiler session summary — so a capture's "vram NMB" monitor
         // line names its own composition without anyone having to remember the console command.
         Client.FrameProfiler.VramCensusProvider =
@@ -586,6 +603,14 @@ public partial class Shell : Node
         // console command is the final word (and can act on the boot path chosen just now).
         RunBootCommands();
     }
+
+    /// <summary>Nothing on the command line opens a match, a tool or a window of its own: what comes up is the main menu.</summary>
+    private bool BootsIntoMenu =>
+        !IsUnattended && !BootHost && !BootLegacyMenu && !CheckModels
+        && (string.IsNullOrWhiteSpace(DebugScreen) || DebugScreen.StartsWith("vortex:") && !DebugScreen.StartsWith("vortex:forge"))
+        && string.IsNullOrWhiteSpace(PlayDemoPath) && string.IsNullOrWhiteSpace(ConnectAddress) && string.IsNullOrWhiteSpace(LegacyConnectAddress)
+        && string.IsNullOrWhiteSpace(BootLegacyDemo) && string.IsNullOrWhiteSpace(BootLegacyMap) && string.IsNullOrWhiteSpace(BootMap)
+        && string.IsNullOrWhiteSpace(BootAnimLab) && string.IsNullOrWhiteSpace(BootModel) && string.IsNullOrWhiteSpace(BootMenuStage);
 
     // Set by `--menu-screen vortex:...`: a capture run must not have a notice over the page it asked for.
     private bool BootQuietMenu;
@@ -735,11 +760,32 @@ public partial class Shell : Node
         };
         MenuCommand.StartEditor = EditorMap;
         MenuCommand.Connect = OnConnect;
+        MenuCommand.Reconnect = ReconnectToLastServer;
         MenuCommand.PlayDemo = (path, timedemo) =>
         {
-            if (path.EndsWith(Net.DemoFiles.Extension, StringComparison.OrdinalIgnoreCase)) { StartReplay(path); return; }
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                _console.Print(timedemo ? "usage: timedemo <filename>" : "usage: playdemo <filename>");
+                return;
+            }
+            string nativePath = Net.NetGame.ResolveDemoPath(path);
+            if (path.EndsWith(Net.DemoFiles.Extension, StringComparison.OrdinalIgnoreCase)
+                || System.IO.File.Exists(nativePath))
+            {
+                StartReplay(path);
+                return;
+            }
             if (MenuState.Vfs is { } files)
-                StartLegacySession(path, null, path, files, timedemo);
+            {
+                string demCandidate = path.EndsWith(".dem", StringComparison.OrdinalIgnoreCase) ? path : path + ".dem";
+                if (files.Exists(path) || files.Exists(demCandidate) || files.Exists("demos/" + path)
+                    || files.Exists("demos/" + demCandidate) || System.IO.File.Exists(path))
+                {
+                    StartLegacySession(path, null, path, files, timedemo);
+                    return;
+                }
+            }
+            _console.Print($"{(timedemo ? "timedemo" : "playdemo")}: demo \"{path}\" not found (looked for {nativePath}).");
         };
 
         // --- T50: the menu nav verbs + the live-match gameplay-command channel ---
@@ -762,9 +808,16 @@ public partial class Shell : Node
         MenuCommand.TeamsAvailable = () => _legacyGame is { } legacy
             ? legacy.TeamsAvailableMask
             : (int)MenuState.Cvars.GetFloat("_teams_available");
+        MenuCommand.IsSpectating = () => _netGame?.IsSpectating ?? _legacyGame?.IsSpectating ?? false;
+        MenuCommand.IsTeamplay = () => _netGame?.IsTeamplay ?? _legacyGame?.IsTeamplay ?? false;
+        MenuCommand.IsWarmup = () => _netGame?.IsWarmup ?? _legacyGame?.IsWarmup ?? false;
+        MenuCommand.IsRecording = () => _netGame?.IsRecording ?? _legacyGame?.DemoPath is { Length: > 0 };
+        MenuCommand.MatchInfo = () => _netGame?.MatchInfo ?? _legacyGame?.MatchInfo ?? ("", "", "");
         MenuCommand.BotStatus = () => _netGame?.ServerWorld?.NeuralStatus;
         MenuCommand.RefreshBotPolicy = () => _netGame?.ServerWorld?.RequestPolicyRefresh();
         MenuCommand._reaches = () => _legacyGame is { } stock ? stock.SettingReaches : null;
+        Menu.Vortex.ProfilePage.OnLegacyServer = () => _legacyGame is { DemoPath: null or "" };
+        Menu.Vortex.ProfilePage.LegacyIdentity = () => _legacyMenu?.IdentityStore;
 
         // QC m_goto(name, false): open OVER the menu, keep the menu open on close (nexposee/servers/profile/…).
         MenuCommand.OpenDialogOverlay = name => OpenMenuDialog(name, [], resumeOnClose: false);
@@ -898,6 +951,11 @@ public partial class Shell : Node
         MenuCommand.BotStatus = null;
         MenuCommand.RefreshBotPolicy = null;
         MenuCommand.TeamsAvailable = null;
+        MenuCommand.IsSpectating = MenuCommand.IsTeamplay = MenuCommand.IsWarmup = MenuCommand.IsRecording = null;
+        MenuCommand.MatchInfo = null;
+        Menu.Vortex.ProfilePage.OnLegacyServer = null;
+        Menu.Vortex.ProfilePage.LegacyIdentity = null;
+        Menu.Stage.MenuStageHost.Shutdown();
 
         // Release static GPU caches cleanly before Godot's ObjectDB exit audit.
         Client.DpDynamicLightBuffer.ReleaseStaticResources();
@@ -979,6 +1037,10 @@ public partial class Shell : Node
             _chatPrompt.Close();
             return;
         }
+        // While a match loads Escape is the loading screen's: it stops the load (LoadingScreen._Input has it first).
+        // Whatever still gets here must not open the pause menu behind that screen.
+        if (_loadingScreen is not null)
+            return;
         // With Xonotic's own menu running, Escape is that menu's (LegacyMenu._Input has it first); the native
         // pause menu is never opened over it.
         if (_legacyMenu is not null)
@@ -1012,7 +1074,7 @@ public partial class Shell : Node
         }
         else
         {
-            OpenPauseMenu();
+            OpenEscapeMenu();
         }
     }
 
@@ -1022,6 +1084,8 @@ public partial class Shell : Node
     /// path is only reached by an explicit <c>togglemenu</c> command, never by the Escape bind.</summary>
     private void HandleToggleMenu(int mode)
     {
+        if (_loadingScreen is not null)
+            return;   // it would open behind the loading screen
         if (_legacyMenu is not null)
         {
             _legacyMenu.ToggleMenu(mode);   // MR_ToggleMenu: Xonotic's menu opens over the game, as in DarkPlaces
@@ -1041,7 +1105,7 @@ public partial class Shell : Node
         }
         else
         {
-            OpenPauseMenu();
+            OpenEscapeMenu();
         }
     }
 
@@ -1106,6 +1170,7 @@ public partial class Shell : Node
     public void StartMenuStage(string shot)
     {
         TeardownGame();
+        Menu.Stage.MenuStageHost.Drop();
         _menuStage = new Menu.Stage.MenuStage
         {
             Name = "MenuStage",
@@ -1126,6 +1191,19 @@ public partial class Shell : Node
     private void OpenPauseMenu()
     {
         _menu.ShowScreen(Menu.Vortex.VxPauseMenu.Create());
+        ShowInteractiveMenu();
+    }
+
+    /// <summary>What Escape opens over a match, as the player set it: the quick menu, or the main menu at once. Either
+    /// is the only screen there is, so Escape again at its root resumes the match.</summary>
+    private void OpenEscapeMenu()
+    {
+        if (!Common.Menu.EscapeInMatch.OpensMainMenu(MenuState.Cvars.GetFloat(Common.Menu.EscapeInMatch.Cvar)))
+        {
+            OpenPauseMenu();
+            return;
+        }
+        _menu.ShowScreen(Menu.Vortex.VortexMenu.CreateMain());
         ShowInteractiveMenu();
     }
 
@@ -1295,9 +1373,21 @@ public partial class Shell : Node
     }
 
     /// <summary>Disconnect: tear the match down, persist preferences, and show the main menu again.</summary>
-    private void ReturnToMainMenu()
+    private void ReturnToMainMenu() => LeaveToMainMenu(detach: false);
+
+    /// <summary>The player stopped the load. Runs deferred, outside any callback of the match node, so the node can
+    /// leave the tree at once and none of its remaining load steps run.</summary>
+    private void CancelLoading()
     {
-        TeardownGame();
+        if (_loadingScreen is null || !MatchRunning)
+            return;     // it finished, or failed, in the same frame
+        Log.Info("[Shell] loading cancelled by the player.");
+        LeaveToMainMenu(detach: true);
+    }
+
+    private void LeaveToMainMenu(bool detach)
+    {
+        TeardownGame(detach);
         DismissLoadingScreen();
         if (_legacyMenu is not null)
         {
@@ -1322,9 +1412,12 @@ public partial class Shell : Node
         MouseCapture.SetWantCapture(false);
     }
 
-    private void TeardownGame()
+    /// <param name="detach">Take the match node out of the tree now instead of at the end of the frame. Only for
+    /// callers that are not running inside that node: the rest of its callback would find itself without a tree.</param>
+    private void TeardownGame(bool detach = false)
     {
         _welcome = default;
+        _console?.RestoreSettemp();
         // Close the messagemode prompt if the match ends while it's open — otherwise the Shell-lifetime overlay
         // (CanvasLayer 90, above the menu) keeps drawing over the main menu and its _Input eats every keystroke,
         // and the static IsOpen leaks into the next match (movement/fire suppressed + BUTTON_CHAT forced).
@@ -1345,7 +1438,7 @@ public partial class Shell : Node
             // Dispose the transports synchronously (releases the listen server's UDP port now) BEFORE the
             // deferred free, so an immediate re-host can bind the same port this frame.
             _netGame.Shutdown();
-            _netGame.QueueFree();
+            Discard(_netGame, detach);
             _netGame = null;
 
             // --observe is a one-session boot capture: disarm when that session ENDS (not on the boot-path
@@ -1358,9 +1451,17 @@ public partial class Shell : Node
             // Says goodbye to the server and closes the socket now, before the deferred free (the same
             // order as the NetGame branch above, for the same reason).
             _legacyGame.Shutdown();
-            _legacyGame.QueueFree();
+            Discard(_legacyGame, detach);
             _legacyGame = null;
         }
+    }
+
+    private void Discard(Node match, bool detach)
+    {
+        // A match cancelled before its loading screen was painted has not been added yet.
+        if (detach && match.GetParent() == this)
+            RemoveChild(match);
+        match.QueueFree();
     }
 
     // -------------------------------------------------------------------------------------------------
@@ -1384,6 +1485,8 @@ public partial class Shell : Node
             Log.Warn("[Shell] connect: empty address.");
             return;
         }
+        _lastConnectAddress = address.Trim();
+        _lastConnectWasLegacy = false;
         Log.Info($"[Shell] connecting to {address}.");
         Game.Menu.Vortex.VxServers.Remember(address);
         TeardownGame();
@@ -1473,8 +1576,45 @@ public partial class Shell : Node
     /// </summary>
     public void ConnectToLegacyServer(string address)
     {
+        if (!string.IsNullOrWhiteSpace(address))
+        {
+            _lastConnectAddress = address.Trim();
+            _lastConnectWasLegacy = true;
+        }
         Game.Menu.Vortex.VxServers.Remember(address);
         StartLegacySession(address, null);
+    }
+
+    private void ReconnectToLastServer()
+    {
+        if (string.IsNullOrWhiteSpace(_lastConnectAddress))
+        {
+            _console.Print("reconnect: no previous server to reconnect to.");
+            return;
+        }
+        if (_lastConnectWasLegacy)
+            ConnectToLegacyServer(_lastConnectAddress);
+        else
+            ConnectToServer(_lastConnectAddress);
+    }
+
+    private (string Host, int Port, int? FallbackPort)? ResolveRconTarget()
+    {
+        if (_netGame is not null)
+        {
+            if (_netGame.LocalRconPort is int localPort)
+                return ("127.0.0.1", localPort, null);
+            string host = string.IsNullOrWhiteSpace(_netGame.ConnectedHost) ? "127.0.0.1" : _netGame.ConnectedHost;
+            int gamePort = _netGame.ConnectedPort > 0 ? _netGame.ConnectedPort : Net.NetGame.DefaultPort;
+            return (host, gamePort + 1, gamePort);
+        }
+        if (_legacyGame is { IsLocal: false } legacy && !string.IsNullOrWhiteSpace(legacy.Address))
+        {
+            if (Game.Legacy.LegacyGame.TryParseAddress(legacy.Address, out string host, out int port))
+                return (host, port, null);
+            return (legacy.Address, 26000, null);
+        }
+        return null;
     }
 
     /// <summary>
@@ -1561,7 +1701,7 @@ public partial class Shell : Node
             Timedemo = timedemo,
             MapCommand = HandleLegacyMapCommand,
             // A level change (match end, vote, changelevel) puts the loading screen back up.
-            ShowLoadingScreen = map => { ShowLoadingScreen(map); return _loadingScreen; },
+            ShowLoadingScreen = map => { ShowLoadingScreen(map, cancel: "Leave the match"); return _loadingScreen; },
         };
         // The standalone Xonotic client has no menu.dat. Route its CSQC Welcome (Join!/Spectate)
         // and TeamSelect requests to the native dialogs; the original Uid2Name vote stays on the HUD.
@@ -1888,16 +2028,18 @@ public partial class Shell : Node
     private void ShowLoadingScreenFor(string address)
     {
         ServerEntry? s = Game.Menu.Vortex.VxServers.Known().FirstOrDefault(e => e.Address == address && e.Queried);
-        if (s is null) ShowLoadingScreen("", "", address);
-        else ShowLoadingScreen(s.Map, s.Gametype, Game.Menu.Vortex.VxServers.Name(s));
+        if (s is null) ShowLoadingScreen("", "", address, cancel: "Cancel join");
+        else ShowLoadingScreen(s.Map, s.Gametype, Game.Menu.Vortex.VxServers.Name(s), cancel: "Cancel join");
     }
 
     /// <summary>Show the loading screen on a high CanvasLayer above the HUD, before a match enters the tree.</summary>
-    private void ShowLoadingScreen(string map, string gametype = "", string server = "")
+    private void ShowLoadingScreen(string map, string gametype = "", string server = "", string cancel = "Cancel")
     {
         DismissLoadingScreen();
 
-        _loadingScreen = new LoadingScreen();
+        LoadingScreen screen = _loadingScreen = new LoadingScreen { CancelLabel = cancel };
+        if (!IsUnattended)
+            screen.CancelRequested = () => Callable.From(() => { if (_loadingScreen == screen) CancelLoading(); }).CallDeferred();
         _loadingScreen.UpdateProgress(0f, "Loading");
         _loadingScreen.Describe(map, gametype, server);
 

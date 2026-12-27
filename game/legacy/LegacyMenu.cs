@@ -13,7 +13,9 @@ using VortexArena.Formats.Vfs;
 using VortexArena.Game.Client;
 using VortexArena.Game.Console;
 using VortexArena.Game.Loaders;
+using VortexArena.Legacy.Crypto;
 using VortexArena.Legacy.Csqc;
+using VortexArena.Legacy.Downloads;
 using VortexArena.Legacy.Menu;
 using VortexArena.Legacy.Presentation;
 using VortexArena.QuakeC;
@@ -79,6 +81,8 @@ public partial class LegacyMenu : Node
     private LegacyDrawLayer? _drawLayer;
     private CanvasLayer? _canvasLayer;
     private MenuHost? _host;
+    private LegacyIdentityStore? _identityStore;
+    private LegacyUriRequests? _uriRequests;
     private MenuHostCache? _serverList;
     private LegacyServerListLink? _serverLink;
     private LegacyMenuSound? _sound;
@@ -105,6 +109,8 @@ public partial class LegacyMenu : Node
     public VirtualFileSystem? Files => _vfs;
     public AssetLoader? Assets => _assets;
     public MenuHost? Host => _host;
+    /// <summary>Loaded d0_blind_id identity store for the legacy user folder.</summary>
+    public LegacyIdentityStore? IdentityStore => _identityStore;
     /// <summary>True while the menu has the keyboard (key_dest is key_menu or key_menu_grabbed): the game has neither keys nor mouse.</summary>
     public bool HasKeys => _host is { } host && host.KeyDest is MenuKeyDest.Menu or MenuKeyDest.MenuGrabbed;
     /// <summary>The session running on this menu's console, if any.</summary>
@@ -153,6 +159,15 @@ public partial class LegacyMenu : Node
 
         // --- the console: DarkPlaces' engine cvars, Xonotic's defaults, then the player's own config.cfg ---
         _console = new LegacyConsole(_vfs, LegacyData.WriteRoot, OnPrint);
+        _identityStore = new LegacyIdentityStore(LegacyData.UserRoot) { Log = text => Log("crypto: " + text) };
+        _identityStore.Load();
+        _identityStore.LoadAuthorityKeysFromVfs(path => _vfs.Exists(path) ? _vfs.ReadBytes(path) : null);
+        _console.IdentityStore = _identityStore;
+        _uriRequests = new LegacyUriRequests(LegacyData.UriLimits(null))
+        {
+            IdentityStore = _identityStore,
+            Print = text => Log(Printable(text.TrimEnd(), 300)),
+        };
         _sound = new LegacyMenuSound(this, _vfs, _assets, _console.Cvars, Log);
         RegisterEngineCommands(_console);
         _console.Interpreter.UnknownCommandHandler = OnUnknownCommand;
@@ -239,6 +254,8 @@ public partial class LegacyMenu : Node
             DesktopMode = DesktopMode,
             Sound = _sound,
             ServerList = _serverList,
+            IdentityStore = _identityStore,
+            UriRequests = _uriRequests,
             CenterPrint = text => ConsolePrint?.Invoke(text),
             QcCommand = line => _session?.ProgramConsoleCommand(line) ?? false,
             GameDirs = new[] { ("data", "Xonotic") },
@@ -402,8 +419,8 @@ public partial class LegacyMenu : Node
         // The renderer, the sound system and the window are Godot's: a restart of any of them has nothing
         // to do, and saying nothing is what success looks like for these commands.
         foreach (string name in new[] { "vid_restart", "r_restart", "snd_restart", "fs_rescan", "r_editlights_reload", "in_releaseall", "stopsound",
-                     "stopvideo", "screenshot", "envmap", "sv_startdownload", "cl_particles_reload", "r_glsl_restart", "curl", "prvm_edictset",
-                     "sendcvar", "scoreboard_columns_set", "crypto_keygen", "crypto_reload", "locs_reload" })
+                     "stopvideo", "screenshot", "envmap", "sv_startdownload", "cl_particles_reload", "r_glsl_restart", "curl", "sendcvar", "prvm_edictset",
+                     "scoreboard_columns_set", "locs_reload" })
             interpreter.RegisterCommand(name, _ => { }, "accepted and ignored: this client has no such engine subsystem to restart");
         interpreter.RegisterCommand("toggleconsole", _ => Callable.From(() => ToggleConsole?.Invoke()).CallDeferred(), "opens or closes the console");
 
@@ -435,7 +452,15 @@ public partial class LegacyMenu : Node
         for (int i = 0; i < argv.Count; i++)
         {
             if (i > 0) text.Append(' ');
-            text.Append(argv[i].Contains(' ') || argv[i].Length == 0 ? "\"" + argv[i] + "\"" : argv[i]);
+            string arg = argv[i];
+            bool quote = arg.Length == 0;
+            if (!quote)
+            {
+                foreach (char c in arg)
+                    if (c <= ' ' || c is '"' or ';') { quote = true; break; }
+            }
+            if (quote) text.Append('"').Append(arg.Replace("\\", "\\\\").Replace("\"", "\\\"")).Append('"');
+            else text.Append(arg);
         }
         return text.ToString();
     }
@@ -555,6 +580,7 @@ public partial class LegacyMenu : Node
         // Cbuf_Frame: what the menu queued last frame, the binds pressed since, deferred commands.
         console.Execute(now - _startedAt);
         if (_host is not { } host) return;
+        host.DeliverUriReplies();
 
         // The server list: replies first, then this frame's share of queries.
         if (_serverList is { } list)
@@ -1015,6 +1041,8 @@ public partial class LegacyMenu : Node
         finally
         {
             _host = null;
+            _uriRequests?.Dispose();
+            _uriRequests = null;
             _serverLink?.Dispose();
             _serverLink = null;
             _sound?.Shutdown();

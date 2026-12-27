@@ -66,16 +66,19 @@ public sealed class ConfigInterpreter
     private static readonly HashSet<string> NonCvarCommands = new(StringComparer.OrdinalIgnoreCase)
     {
         "bind", "unbind", "unbindall", "in_bind", "in_bindmap", "in_releaseall", "bindlist",
-        "sv_cmd", "cl_cmd", "menu_cmd", "cmd", "rcon", "rcon_secure",
-        "map", "changelevel", "gotomap", "gametype", "kill", "give", "god", "noclip",
+        "sv_cmd", "cl_cmd", "menu_cmd", "cmd", "rcon",
+        "map", "devmap", "changelevel", "chmap", "gotomap", "gametype", "endmatch",
+        "kill", "give", "god", "noclip", "team", "selectteam",
         "say", "say_team", "tell", "name", "color", "playermodel", "playerskin",
-        "kick", "ban", "banlist", "status", "quit", "disconnect", "connect", "reconnect",
+        "kick", "ban", "banlist", "bans", "status", "quit", "disconnect", "connect", "reconnect",
+        "playdemo", "timedemo", "stopdemo", "record", "stop",
+        "saveconfig", "writeconfig", "ls", "dir", "which", "aliaslist",
         // `maxplayers <n>` (DP host_cmd.c:2517) is a COMMAND, not a cvar — xonotic-server.cfg:31 ships one and
         // without this entry the bare-assignment path below would mint a phantom `maxplayers` cvar that nothing
         // reads. ConfigLoader registers the real handler (ServerSlots.RegisterCommand) before any exec, which
         // pre-empts this list anyway; the entry is what protects a bare interpreter that skipped that wiring.
         "maxplayers",
-        "defer", "wait", "echo", "toggle", "cycle", "inc", "dec", "play", "play2", "playall",
+        "defer", "defer_clear", "defer_clear_all", "wait", "echo", "toggle", "cycle", "inc", "dec", "play", "play2", "playall",
         "cd", "sv_startdownload", "prvm_language", "fpredict", "fdisconnect", "togglemenu",
         "alias", "unalias", "exec", "set", "seta", // builtins (already handled; listed for completeness)
     };
@@ -713,7 +716,10 @@ public sealed class ConfigInterpreter
                     i++;
                 continue;
             }
-            if (c == '/' && i + 1 < n && text[i + 1] == '*')
+            // Only start a /* ... */ block comment at a token boundary (start of command or after whitespace),
+            // never mid-token — otherwise path globs like `ls maps/*.bsp` (commands.cfg's `bsp` alias) get truncated.
+            if (c == '/' && i + 1 < n && text[i + 1] == '*'
+                && (sb.Length == 0 || char.IsWhiteSpace(sb[^1])))
             {
                 i += 2;
                 while (i + 1 < n && !(text[i] == '*' && text[i + 1] == '/'))

@@ -7,6 +7,7 @@
 // gfx/colormap_palette.pl; the team-color subset already lived in ModelTint.TeamColor.
 
 using System;
+using VortexArena.Common.Gameplay;
 
 namespace VortexArena.Engine.Simulation;
 
@@ -15,7 +16,7 @@ namespace VortexArena.Engine.Simulation;
 /// gametype, the deterministic per-enemy unique-color combo, the friend/enemy forced colormaps, the
 /// <c>colormapPaletteColor</c> palette, and the death-fade glow factor.
 /// </summary>
-public static class CsqcModelAppearance
+public static partial class CsqcModelAppearance
 {
     /// <summary>QC NUM_SPECTATOR (common/teams.qh:10) — the team value that means "spectating".</summary>
     public const int NumSpectator = 5;
@@ -23,7 +24,7 @@ public static class CsqcModelAppearance
     /// <summary>QC <c>_cl_playermodel</c> default (xonotic-client.cfg) — the guaranteed-good fallback model the
     /// FORCEMODEL cascade resolves to when the entity's own networked model is missing
     /// (<see cref="ForcedModelSource.GuaranteedGood"/>) and the <c>cl_forceplayermodels</c> target.</summary>
-    public const string DefaultPlayerModel = "models/player/erebus.iqm";
+    public const string DefaultPlayerModel = SpawnSystem.DefaultPlayerModel;
 
     /// <summary>QC <c>_cl_playerskin</c> default (xonotic-client.cfg).</summary>
     public const int DefaultPlayerSkin = 0;
@@ -83,7 +84,6 @@ public static class CsqcModelAppearance
     /// <param name="teamplay">QC <c>teamplay</c>.</param>
     /// <param name="myTeam">QC <c>myteam</c>.</param>
     /// <param name="cm">QC <c>cm</c> — this entity's resolved colormap (&gt;=1024).</param>
-    /// <param name="playerLocalNum">QC <c>player_localnum</c>.</param>
     /// <param name="entityNum">QC <c>entnum</c> (or <c>sv_entnum</c>) for the unique-color combo.</param>
     /// <param name="teamCount">QC active-team count — a friend-only force is suppressed if it equals ANY active
     /// team's colormap (<c>1024 + 17*t</c> for <c>t</c> in <c>1..teamCount</c>), per csqcmodel_hooks.qc:281-292.
@@ -91,7 +91,7 @@ public static class CsqcModelAppearance
     /// <returns>The forced colormap (&gt;=1024), or 0 to keep the entity's own colormap.</returns>
     public static int ResolveForcedColormap(
         bool forcePlayerColorsEnabled, int forceMyColors, int clColor, bool forceUnique,
-        bool isLocalPlayer, bool is1v1, bool teamplay, int myTeam, int cm, int playerLocalNum, int entityNum,
+        bool isLocalPlayer, bool is1v1, bool teamplay, int myTeam, int cm, int entityNum,
         int teamCount)
     {
         if (teamplay)
@@ -141,13 +141,10 @@ public static class CsqcModelAppearance
             if (forceUnique && !isLocalPlayer && !is1v1)
                 return UniqueColormap(entityNum - 1);
             if (forcePlayerColorsEnabled)
-                // NOTE: Base (csqcmodel_hooks.qc:322) assigns the bare `player_localnum + 1` here — a player
-                // SLOT index, NOT the 1024+ explicit-RGB colormap form the other branches use; downstream it
-                // is resolved through entcs_GetClientColors. The port resolves the colormap directly and its
-                // consumer (ModelTint) expects the >=1024 explicit form, so we bias it into that form for
-                // contract-safety. Bit-exact slot semantics would need ModelTint to accept a <1024 index too
-                // (cross-file — see todos); kept as 1024+ to match the row's `values: faithful` status.
-                return 1024 + playerLocalNum + 1;
+                // Base (csqcmodel_hooks.qc:322) assigns `player_localnum + 1`: the slot of the local player, which
+                // the engine looks up as that player's colors. ModelTint takes only the 1024+ form, so the colors
+                // themselves go here.
+                return 1024 + clColor;
             return 0;
         }
     }

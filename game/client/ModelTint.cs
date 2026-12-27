@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using Godot;
 using VortexArena.Common.Services;
@@ -292,11 +293,14 @@ public static class ModelTint
         // cl_forceplayercolors / cl_forcemyplayercolors / cl_forceuniqueplayercolors paint correctly.
         ColormapColors(colormap, out Color shirt, out Color pants, out bool hasColor);
 
+        float boost = CsqcModelAppearance.UnpackGlow(colormap);
         // GLOWMOD base (csqcmodel_hooks.qc:340-342): colormapPaletteColor(colormap & 0x0F /* pants */, true) when
         // colormap>0, else '1 1 1'. The pants color we just resolved IS colormapPaletteColor(lo, isPants:true), so
         // feed the shared BaseGlowmod helper its low nibble for the colored case and let it return white otherwise.
         (float gr, float gg, float gb) = CsqcModelAppearance.BaseGlowmod(hasColor, colormap & 0x0F, Now());
         glow = hasColor ? pants : new Color(gr, gg, gb);
+        if (boost > 0f) // cl_forceenemy_glow
+            glow = new Color(glow.R * (1f + boost), glow.G * (1f + boost), glow.B * (1f + boost));
 
         // DEATH FADING: scale glowmod by the death-fade factor while dead (cl_deathglow drives the rate).
         float deathglow = s_cvDeathGlow;
@@ -331,6 +335,7 @@ public static class ModelTint
     /// </summary>
     public static Color TeamColor(int colormap, out bool hasTeam)
     {
+        colormap = CsqcModelAppearance.UnpackColormap(colormap);
         int team = colormap & 0x0F;
         hasTeam = team is >= 1 and <= 4;
         return team switch
@@ -350,10 +355,21 @@ public static class ModelTint
     /// so team rendering is unchanged. A packed/forced colormap (any non-zero high nibble, e.g. the FORCECOLORS /
     /// unique-color combos which are <c>1024 + (shirt&lt;&lt;4) + pants</c>) is decoded through the full 0..15
     /// <c>colormapPaletteColor</c> palette so forced colors paint their real shirt/pants. <paramref name="hasColor"/>
-    /// is false only for a truly colorless map (both nibbles 0 → FFA/untinted).
+    /// is false only for a truly colorless map (both nibbles 0 → FFA/untinted). An exact colour packed in by
+    /// <see cref="CsqcModelAppearance.Pack"/> comes back as both.
     /// </summary>
-    private static void ColormapColors(int colormap, out Color shirt, out Color pants, out bool hasColor)
+    internal static void ColormapColors(int colormap, out Color shirt, out Color pants, out bool hasColor)
     {
+        if (CsqcModelAppearance.TryUnpackColor(colormap, out ForcedRgbColor exact))
+        {
+            // Both player colours alike: the shaders then paint the whole armour, as for a team. Black would read as
+            // "no colour" there, so it is a very dark grey.
+            float R(byte v) => Math.Max(v, (byte)12) / 255f;
+            shirt = pants = new Color(R(exact.R), R(exact.G), R(exact.B));
+            hasColor = true;
+            return;
+        }
+        colormap = CsqcModelAppearance.UnpackColormap(colormap);
         int lo = colormap & 0x0F;
         int hi = (colormap >> 4) & 0x0F;
         if (hi == 0 && lo is >= 1 and <= 4)

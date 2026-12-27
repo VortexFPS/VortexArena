@@ -35,6 +35,7 @@ public partial class HslColorPicker : Control, IQcDisableable
 
     private PickerMode _mode;
     private string _cvar = "";            // StringCvar: the controlled cvar
+    private bool _hex;                    // StringCvar: it holds "#rrggbb"
     private CvarLineEdit? _nameBox;       // NameBox: the input box to insert a ^xRGB code into
     private (float X, float Y) _cursor = (0.5f, 0.5f);
     private Texture2D? _img;
@@ -51,6 +52,10 @@ public partial class HslColorPicker : Control, IQcDisableable
     /// <summary>colorpicker_string.qc: build a picker bound to a "r g b" (or "_" → red/green/blue) string cvar.</summary>
     public static HslColorPicker ForStringCvar(string cvar)
         => new() { _mode = PickerMode.StringCvar, _cvar = cvar };
+
+    /// <summary>A picker bound to a cvar that holds its colour as "#rrggbb".</summary>
+    public static HslColorPicker ForHexCvar(string cvar)
+        => new() { _mode = PickerMode.StringCvar, _cvar = cvar, _hex = true };
 
     /// <summary>colorpicker.qc: build a picker that applies a ^xRGB code to the given name box.</summary>
     public static HslColorPicker ForNameBox(CvarLineEdit nameBox)
@@ -130,7 +135,9 @@ public partial class HslColorPicker : Control, IQcDisableable
         }
         else
         {
-            Cvars.Set(_cvar, $"{Fmt(rgb.R)} {Fmt(rgb.G)} {Fmt(rgb.B)}"); // QC sprintf("%v", ...)
+            Cvars.Set(_cvar, _hex
+                ? "#" + new Color(rgb.R, rgb.G, rgb.B).Clamp().ToHtml(false)
+                : $"{Fmt(rgb.R)} {Fmt(rgb.G)} {Fmt(rgb.B)}"); // QC sprintf("%v", ...)
             Cvars.MarkArchived(_cvar);
         }
     }
@@ -206,6 +213,8 @@ public partial class HslColorPicker : Control, IQcDisableable
 
     private static (float, float, float) ParseRgb(string s)
     {
+        if (VortexArena.Engine.Simulation.ForcedRgbColor.TryParse(s, out var hex))
+            return (hex.R / 255f, hex.G / 255f, hex.B / 255f);
         string[] p = s.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
         if (p.Length >= 3
             && float.TryParse(p[0], NumberStyles.Float, CultureInfo.InvariantCulture, out float r)

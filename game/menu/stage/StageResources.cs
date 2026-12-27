@@ -13,7 +13,8 @@ namespace VortexArena.Game.Menu.Stage;
 /// Gives back the scene's video memory when it goes away, instead of leaving it to the garbage collector.
 /// </summary>
 /// <remarks>
-/// A scene is 450-560 MB and a new one is built on every return to the menu. Its textures hang off materials that hang
+/// A scene is 450-560 MB. It is kept for the session, unless the player wants the memory back in matches
+/// (<c>menu_stage_keep_warm 0</c>): then a new one is built on every return to the menu. Its textures hang off materials that hang
 /// off meshes, and C# only lets go of one link of such a chain per full collection, which the game does its best to
 /// avoid. Measured before this: 1.2, 1.8, 2.0, 2.2 GB over three returns. The scene has a loader of its own, so
 /// everything in that loader's caches is the scene's alone. What is shared stays: shaders, which are kept for the life
@@ -31,20 +32,23 @@ public sealed partial class MenuStage
     private Task<Prepared>? _work;
     private CancellationTokenSource? _prepareCts;
 
-    private Task<Prepared>? StartPrepare(long buildEpoch)
+    private Task<Prepared>? StartPrepare(long buildEpoch) => _work = Track(ct => Prepare(buildEpoch, ct), cts => _prepareCts = cts);
+
+    /// <summary>Run something on another thread that has to be over before the game quits. Null when it already does.</summary>
+    private Task<T>? Track<T>(Func<CancellationToken, T> run, Action<CancellationTokenSource>? started = null)
     {
         CancellationTokenSource cts;
-        Task<Prepared> work;
+        Task<T> work;
         lock (s_prepareGate)
         {
             if (s_shuttingDown || _released)
                 return null;
             cts = new CancellationTokenSource();
-            _prepareCts = cts;
+            started?.Invoke(cts);
             CancellationToken ct = cts.Token;
             work = Task.Run(() =>
             {
-                try { return Prepare(buildEpoch, ct); }
+                try { return run(ct); }
                 finally
                 {
                     lock (s_prepareGate)
@@ -57,10 +61,20 @@ public sealed partial class MenuStage
                     }
                 }
             });
-            _work = work;
             s_activePrepares.Add((work, cts));
         }
         return work;
+    }
+
+    /// <summary>Wait for another thread's work on the main thread, keeping the renderer's queue moving: with
+    /// <c>--render-thread safe</c> the other thread waits for it.</summary>
+    private static void Join(Task work)
+    {
+        try
+        {
+            while (!work.Wait(1)) RenderingServer.ForceSync();
+        }
+        catch (AggregateException) { }              // whoever reads the result finds out
     }
 
     /// <summary>
@@ -85,15 +99,8 @@ public sealed partial class MenuStage
         int joined = 0;
         foreach ((Task work, _) in active)
         {
-            // Keep Godot's RenderingServer queue moving under thread_model=1 (--render-thread safe),
-            // matching BackgroundAssetStreamer.BeginShutdown().
-            try
-            {
-                while (!work.Wait(1))
-                    RenderingServer.ForceSync();
-                joined++;
-            }
-            catch (AggregateException) { joined++; }
+            Join(work);
+            joined++;
         }
         if (joined > 0)
             GD.Print($"[MenuStage] joined {joined} background prepare task(s) at shutdown");
@@ -106,7 +113,7 @@ public sealed partial class MenuStage
     }
 
     /// <summary>Collect what the scene uses while its nodes still exist, and free it once they are gone.</summary>
-    private void FreeResources()
+    private void FreeResources(bool now)
     {
         // Clear any cached PackedStageWorld before queuing its textures for disposal so no future MenuStage
         // can borrow a Texture2DArray or LightmapAtlas that FreeLater() is about to dispose.
@@ -124,7 +131,61 @@ public sealed partial class MenuStage
             for (int s = 0; s < mi.GetSurfaceOverrideMaterialCount(); s++) Add(all, mi.GetSurfaceOverrideMaterial(s));
         }
         _owned.Clear();
-        FreeLater(GetTree(), all, _work, _assets);
+        List<AssetLoader> loaders = ReleaseHeroes(all);
+        loaders.Add(_assets);
+        if (now)
+        {
+            if (_work is not null) Join(_work);
+            if (_heroWork is not null) Join(_heroWork);
+            CollectLoaded(all, _work, _heroWork, loaders);
+            // The nodes hold on to what they use until they go, in a moment.
+            foreach (Resource r in all)
+                if (IsInstanceValid(r)) r.Dispose();
+            GD.Print($"[MenuStage] released {all.Count} resources at shutdown");
+        }
+        else
+            FreeLater(GetTree(), all, _work, _heroWork, loaders);
+        (_work, _heroWork) = (null, null);
+    }
+
+    /// <summary>The scene stands. Let go of the files and the geometry it was made from, and remember only the resources.</summary>
+    private void KeepForRelease(Prepared set)
+    {
+        var all = new HashSet<Resource>();
+        CollectPrepared(set, all);
+        _owned.AddRange(all);
+        _work = null;
+        ClearCachedStageWorld();
+    }
+
+    private static void CollectPrepared(Prepared set, HashSet<Resource> all)
+    {
+        MapLoader.CollectResources(set.Bsp, set.Light, set.World, all);
+        if (set.StageWorld is { } sw)
+        {
+            Add(all, sw.LightmapAtlas);
+            Add(all, sw.Atlas?.Lightmap);
+            Add(all, sw.Atlas?.Deluxe);
+            if (sw.MegaPlan is { } plan)
+            {
+                foreach (WorldMegaBatch.StageBucket bk in plan.Buckets)
+                {
+                    Add(all, bk.AlbedoArr);
+                    Add(all, bk.NormalArr);
+                    Add(all, bk.GlossArr);
+                    Add(all, bk.GlowArr);
+                }
+            }
+        }
+        if (set.Noise is not null)
+            foreach (Image slice in set.Noise) all.Add(slice);
+    }
+
+    private static void CollectLoaded(HashSet<Resource> all, Task<Prepared>? work, Task<HeroLoad>? hero, List<AssetLoader> loaders)
+    {
+        if (work is { IsCompletedSuccessfully: true }) CollectPrepared(work.Result, all);
+        if (hero is { IsCompletedSuccessfully: true }) loaders.Add(hero.Result.Loader);
+        foreach (AssetLoader loader in loaders) loader.ReleaseResources(all);
     }
 
     private static void AddMesh(HashSet<Resource> all, Mesh? mesh)
@@ -138,36 +199,19 @@ public sealed partial class MenuStage
         if (r is not null && !PlayerModel.IsPlaceholder(r)) all.Add(r);
     }
 
-    private static async void FreeLater(SceneTree tree, HashSet<Resource> all, Task<Prepared>? work, AssetLoader assets)
+    private static async void FreeLater(SceneTree tree, HashSet<Resource> all, Task<Prepared>? work, Task<HeroLoad>? hero, List<AssetLoader> loaders)
     {
-        // The nodes go at the end of this frame. The other thread may still be filling the loader's caches.
-        for (int i = 0; i < 2 || work is { IsCompleted: false }; i++)
+        // The nodes go at the end of this frame. The other thread may still be filling the loaders' caches.
+        for (int i = 0; i < 2 || work is { IsCompleted: false } || hero is { IsCompleted: false }; i++)
             await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
-        if (work is { IsCompletedSuccessfully: true })
-        {
-            Prepared set = work.Result;
-            MapLoader.CollectResources(set.Bsp, set.Light, set.World, all);
-            if (set.StageWorld is { } sw)
-            {
-                Add(all, sw.LightmapAtlas);
-                Add(all, sw.Atlas?.Lightmap);
-                Add(all, sw.Atlas?.Deluxe);
-                if (sw.MegaPlan is { } plan)
-                {
-                    foreach (WorldMegaBatch.StageBucket bk in plan.Buckets)
-                    {
-                        Add(all, bk.AlbedoArr);
-                        Add(all, bk.NormalArr);
-                        Add(all, bk.GlossArr);
-                        Add(all, bk.GlowArr);
-                    }
-                }
-            }
-            if (set.Noise is not null)
-                foreach (Image slice in set.Noise) all.Add(slice);
-        }
-        assets.ReleaseResources(all);
+        CollectLoaded(all, work, hero, loaders);
+        int count = await DisposeAll(tree, all);
+        GD.Print($"[MenuStage] released {count} resources; {RenderingServer.GetRenderingInfo(RenderingServer.RenderingInfo.VideoMemUsed) / 1048576} MB of video memory in use");
+    }
 
+    /// <summary>Free resources a few at a time, so that no frame is late for it.</summary>
+    private static async Task<int> DisposeAll(SceneTree tree, HashSet<Resource> all)
+    {
         // Dispose owners before the textures they reference (meshes/multimeshes -> materials/env -> textures/other)
         // so native RefCounted drops hit 0 deterministically without depending on HashSet iteration order.
         var ordered = new List<Resource>(all.Count);
@@ -177,7 +221,6 @@ public sealed partial class MenuStage
             if (r is Material or Godot.Environment or Sky) ordered.Add(r);
         foreach (Resource r in all)
             if (r is not (Mesh or MultiMesh or Material or Godot.Environment or Sky)) ordered.Add(r);
-
         int count = 0;
         ulong deadline = Time.GetTicksMsec() + 4;
         foreach (Resource r in ordered)
@@ -190,6 +233,6 @@ public sealed partial class MenuStage
             await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
             deadline = Time.GetTicksMsec() + 4;
         }
-        GD.Print($"[MenuStage] released {count} resources; {RenderingServer.GetRenderingInfo(RenderingServer.RenderingInfo.VideoMemUsed) / 1048576} MB of video memory in use");
+        return count;
     }
 }

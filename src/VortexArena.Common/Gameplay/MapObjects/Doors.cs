@@ -220,6 +220,12 @@ public static class Doors
 
     private static readonly List<Entity> _pendingStartOpen = new();
 
+    internal static void ClearPending()
+    {
+        _pendingStartOpen.Clear();
+        _pendingLink.Clear();
+    }
+
     private static void ScheduleStartOpen(Entity door)
     {
         if ((door.SpawnFlags & StartOpen) == 0)

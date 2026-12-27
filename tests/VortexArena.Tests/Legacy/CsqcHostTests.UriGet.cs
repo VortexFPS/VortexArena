@@ -600,28 +600,29 @@ public partial class CsqcHostTests
                 Exec(rig, check);
                 Assert.Equal(1, rig.Global("result"));
             }
-            // d0_blind_id is not here, with HTTP or without: no player identity, no SHA-256 digest.
+            // Pure-C# d0_blind_id and SHA-256 digest support are now built in and advertised.
             foreach (string check in new[] { "ext_crypto", "ext_sha256" })
             {
                 Exec(rig, check);
-                Assert.Equal(0, rig.Global("result"));
+                Assert.Equal(1, rig.Global("result"));
             }
             Assert.True(rig.Host!.Vm.HasBuiltin(510) && rig.Host.Vm.HasBuiltin(511) && rig.Host.Vm.HasBuiltin(513));
-            // DarkPlaces' client builtin table has no crypto_* builtins either (#633 to #637 and #641 are empty
-            // there; they are the menu's): a program that calls one is counted, not faulted.
-            foreach (int number in new[] { 633, 634, 635, 636, 637, 641 }) Assert.False(rig.Host.Vm.HasBuiltin(number), "#" + number);
-            Assert.Equal(new[] { "DP_CRYPTO", "DP_QC_DIGEST_SHA256" }, rig.Host.ExtensionChecks.Where(kv => !kv.Value).Select(kv => kv.Key).OrderBy(n => n, StringComparer.Ordinal));
+            foreach (int number in new[] { 633, 634, 635, 636, 637, 641, 643 }) Assert.True(rig.Host.Vm.HasBuiltin(number), "#" + number);
+            Assert.DoesNotContain(rig.Host.ExtensionChecks, kv => !kv.Value);
         }
 
-        // No HTTP client at all (a host that was given none): as DarkPlaces without libcurl.
+        // No HTTP client at all (a host that was given none): as DarkPlaces without libcurl,
+        // while pure-C# DP_CRYPTO remains advertised independently of HTTP.
         using (Rig rig = new())
         {
             rig.Load(UriProgram());
-            foreach (string check in new[] { "ext_get", "ext_post", "ext_crypto" })
+            foreach (string check in new[] { "ext_get", "ext_post" })
             {
                 Exec(rig, check);
                 Assert.Equal(0, rig.Global("result"));
             }
+            Exec(rig, "ext_crypto");
+            Assert.Equal(1, rig.Global("result"));
             Assert.False(Get(rig, "http://127.0.0.1/x", 1));
             Assert.Equal(0, rig.Host!.DeliverUriReplies());
         }

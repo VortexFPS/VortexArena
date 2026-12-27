@@ -209,6 +209,13 @@ public sealed class GameWorld
     /// <summary>The round flow state machine (round-based modes); spawned lazily via <see cref="EnableRounds"/>.</summary>
     public RoundHandler? Rounds { get; private set; }
 
+    /// <summary>Lead-change announcer tracker (UW-0094: FFA &amp; teamplay lead taken/lost/tied centerprints).</summary>
+    public LeadTracker LeadTracker { get; } = new();
+    private long _lastLeadSignature = long.MinValue;
+    private readonly List<(Player Player, int Score)> _leadFfaScratch = new(16);
+    private readonly List<(int Team, int Score)> _leadTeamScratch = new(4);
+    private readonly List<LeadAnnouncement> _leadOutScratch = new(8);
+
     /// <summary>
     /// QC <c>shuffleteams_on_reset_map</c> (server/command/sv_cmd.qh:7): a <c>shuffleteams</c> command issued
     /// while a round is live (CA <c>SV_ParseServerCommand</c> sets it to <c>!allowed_to_spawn</c>,
@@ -307,6 +314,11 @@ public sealed class GameWorld
 
     /// <summary>The player-stats game report accumulator (QC common/playerstats.qc).</summary>
     public PlayerStats PlayerStats { get; } = new();
+
+    private HookHandler<DeathEvent>? _playerStatsDeathHandler;
+    private HookHandler<MutatorHooks.MakePlayerObserverArgs>? _playerStatsObserverHandler;
+    private Action<Entity, Common.Gameplay.Scoring.ScoreField, int>? _playerStatsScorePrevHook;
+    private Action<Entity, Common.Gameplay.Scoring.ScoreField, int>? _playerStatsScoreHook;
 
     /// <summary>The single-player campaign core (QC server/campaign.qc); active only when <c>g_campaign</c>.</summary>
     public Campaign Campaign { get; } = new();
@@ -898,10 +910,10 @@ public sealed class GameWorld
         // 1d′) precache the default player model so a player/bot's setmodel resolves a stable, deterministic
         //      modelindex (QC server/player.qc precache_playermodels). Players network their model by NAME, so
         //      this is mainly belt-and-suspenders for any index-based read; the configured default
-        //      (sv_defaultplayermodel → "models/player/erebus.iqm") is registered once here at boot.
+        //      (sv_defaultplayermodel, else SpawnSystem.DefaultPlayerModel) is registered once here at boot.
         string defaultPlayerModel = Api.Cvars.GetString("sv_defaultplayermodel");
         if (string.IsNullOrEmpty(defaultPlayerModel))
-            defaultPlayerModel = "models/player/erebus.iqm";
+            defaultPlayerModel = SpawnSystem.DefaultPlayerModel;
         Services.ModelsImpl.Register(defaultPlayerModel);
 
         // 1e) campaign: when in a campaign, configure the current level (gametype/bots/skill/limits/mutators)
@@ -969,7 +981,10 @@ public sealed class GameWorld
         // QC the global `q3compat` int (server/compat/quake3.qh:3), set during worldspawn from
         // _MapInfo_FindArenaFile scans scripts/ and the BSP's own pack (world.qc:964-965).
         bool q3compat = HasQ3MapCompanion ?? (ConfigReader is not null && !string.IsNullOrEmpty(MapName)
-            && (ConfigReader($"maps/{MapName}.arena") is not null || ConfigReader($"maps/{MapName}.defi") is not null));
+            && (ConfigReader($"maps/{MapName}.arena") is not null
+                || ConfigReader($"maps/{MapName}.defi") is not null
+                || ConfigReader($"scripts/{MapName}.arena") is not null
+                || ConfigReader($"scripts/{MapName}.defi") is not null));
         CompatRemaps.Q3CompatProvider = () => q3compat;
         // The items layer reads the same global q3compat flag (item-origin sits mid-bbox on Q3 maps, items.qc:1133).
         VortexArena.Common.Gameplay.StartItem.Q3CompatProvider = () => q3compat;
@@ -1226,6 +1241,7 @@ public sealed class GameWorld
         // training run regardless of host count -- 16 GB, 24 GB, 14 hosts through 24.
         VortexArena.Common.Gameplay.MapMover.ClearIndex();
         VortexArena.Common.Gameplay.MapObjectsState.Reset();
+        VortexArena.Common.Gameplay.MapObjectsRegistry.ClearPending();
         // QC sv_monsters.qc:846/1165 `(autocvar_g_campaign && !campaign_bots_may_start)`: in a campaign, monsters
         // freeze (like bots) until the human spawns. Wired here every Boot so it never goes stale; previously the
         // monster move/think gate ignored Campaign.BotsMayStart entirely.
@@ -1781,14 +1797,40 @@ public sealed class GameWorld
             Cvars.Set("modifications", pretty);
         }
 
-        // Player stats: warmup gate + the score/anticheat/winner feeds.
+        // Player stats: full V9 parity wiring (consent gates, V9 metadata headers, per-weapon accuracy,
+        // score columns, team Q feeds, per-death alivetime flush, kills/achievements, and total-* deltas).
         PlayerStats.IsWarmup = () => Warmup.WarmupStage;
+        PlayerStats.AllowUidTrackingProvider = p => (int)Commands.GetClientCvarFloat(p, "cl_allow_uidtracking", 1f);
+        PlayerStats.AllowUid2NameProvider = p => (int)Commands.GetClientCvarFloat(p, "cl_allow_uid2name", -1f);
+        PlayerStats.AllowUidRankingProvider = p => (int)Commands.GetClientCvarFloat(p, "cl_allow_uidranking", 1f);
+        PlayerStats.WatermarkProvider = () =>
+        {
+            string v = Cvars.String("g_vortexversion");
+            return !string.IsNullOrEmpty(v) ? v : VortexArena.Common.BuildInfo.Version;
+        };
+        PlayerStats.GametypeProvider = () => GameType?.NetName ?? DefaultGameType;
+        PlayerStats.MapNameProvider = () => MapName;
+        PlayerStats.MatchIdProvider = () => GameLog.MatchId;
+        PlayerStats.PurechangesCountProvider = () => Commands.Replies.CvarPurechangesCount;
+        PlayerStats.PortProvider = () => Cvars.Int("port");
+        PlayerStats.GameStartTimeProvider = () => GameStartTime;
+        PlayerStats.RoundsPlayedProvider = () => Rounds?.RoundsPlayed ?? 0;
+        PlayerStats.MaxPlayersProvider = () => Cvars.Int("g_maxplayers");
+        PlayerStats.ActivePlayerCountProvider = () => Clients.Players.Count(c => !c.IsObserver);
         PlayerStats.AnticheatReporter = (p, add) => AntiCheat.ReportToPlayerStats(p, Time, add);
         PlayerStats.RankProvider = p => RankOf(p);
         PlayerStats.ScoreboardPosProvider = p => ScoreboardPosOf(p);
         PlayerStats.WinnerPredicate = p => p.Winning;
         PlayerStats.HandicapReportProvider = p => Scores.HandicapReportAverages(p);
+        PlayerStats.AccuracyProvider = CollectPlayerAccuracyStats;
+        PlayerStats.ScoreColumnsProvider = CollectPlayerScoreColumns;
+        PlayerStats.TeamScoreColumnsProvider = CollectTeamScoreColumns;
         PlayerStats.Init();
+        Cvars.Set("serverflags", ServerFlags.Value);
+        if (Teamplay.IsTeamGame)
+            foreach (int t in Teamplay.ActiveTeams)
+                PlayerStats.AddTeam(t);
+        SubscribePlayerStatsHooks();
 
         // Campaign: file reader from the config reader; transition through the change-level pipeline.
         if (ConfigReader is not null)
@@ -2436,6 +2478,9 @@ public sealed class GameWorld
         flags &= ~ServerFlags.OffhandHook;
         if (HookMutator.IsHookEnabled(Services.Cvars))
             flags |= ServerFlags.OffhandHook;
+        flags &= ~ServerFlags.OffhandNades;
+        if (Cvars.Bool("g_nades"))
+            flags |= ServerFlags.OffhandNades;
 
         ServerFlags.Value = flags;
         // Mirror onto the cvar so the (shared-store) client reads the engine-networked QC `serverflags` global.
@@ -2482,6 +2527,8 @@ public sealed class GameWorld
             PlayerStats.GameReport(finished: false, Clients.Players, Time, Teamplay.IsTeamGame);
 
         Services.CvarsImpl.Changed -= OnServerCvarChanged;
+        // QC SV_Shutdown (server/world.qc): restore settemp overrides so per-map temporary cvars don't leak.
+        SettempCvars.Restore(Services.Cvars);
         foreach (var (name, value) in _originalMapMatchCvars)
             Services.Cvars.Set(name, value);
         _originalMapMatchCvars.Clear();
@@ -2506,11 +2553,110 @@ public sealed class GameWorld
         // builds a world per EPISODE: about 1.6 MB retained each time, a managed heap climbing through
         // gen2, and an out-of-memory kill on every training run at every host count tried.
         Scores.UnsubscribeFromDeaths();
+        UnsubscribePlayerStatsHooks();
         if (GameType is Race or KeyHunt or Ctf)
             GameType.Deactivate();
 
         // Pending network updates hold entities and their mod callbacks past the final match tick.
         StatusEffectsCatalog.ResetNetworkState();
+    }
+
+    private void SubscribePlayerStatsHooks()
+    {
+        UnsubscribePlayerStatsHooks();
+
+        // HookOrder.Last so Scores.Obituary and the active gametype have already updated KillStreak & ScoreFrags.
+        _playerStatsDeathHandler = (ref DeathEvent ev) =>
+        {
+            if (ev.Victim is not Player victim)
+                return false;
+            Player? attacker = ev.Attacker as Player;
+            int streak = attacker is not null ? Scores.Row(attacker).KillStreak : 0;
+            PlayerStats.RecordDeath(attacker, victim, Time, Teamplay.IsTeamGame, streak, victim.ScoreFrags);
+            return false;
+        };
+        Combat.Death.Add(_playerStatsDeathHandler, HookOrder.Last);
+
+        _playerStatsObserverHandler = (ref MutatorHooks.MakePlayerObserverArgs args) =>
+        {
+            if (args.Player is Player observer)
+                PlayerStats.FlushAlivetime(observer, Time);
+            return false;
+        };
+        MutatorHooks.MakePlayerObserver.Add(_playerStatsObserverHandler, HookOrder.Last);
+
+        _playerStatsScorePrevHook = GameScores.AddedPlayerScoreHook;
+        _playerStatsScoreHook = (entity, field, delta) =>
+        {
+            _playerStatsScorePrevHook?.Invoke(entity, field, delta);
+            if (entity is Player p && !string.IsNullOrEmpty(field.Label))
+                PlayerStats.RecordScoreDelta(p, field.Label, delta);
+        };
+        GameScores.AddedPlayerScoreHook = _playerStatsScoreHook;
+    }
+
+    private void UnsubscribePlayerStatsHooks()
+    {
+        if (_playerStatsDeathHandler is not null)
+        {
+            Combat.Death.Remove(_playerStatsDeathHandler);
+            _playerStatsDeathHandler = null;
+        }
+        if (_playerStatsObserverHandler is not null)
+        {
+            MutatorHooks.MakePlayerObserver.Remove(_playerStatsObserverHandler);
+            _playerStatsObserverHandler = null;
+        }
+        if (_playerStatsScoreHook is not null)
+        {
+            if (ReferenceEquals(GameScores.AddedPlayerScoreHook, _playerStatsScoreHook))
+                GameScores.AddedPlayerScoreHook = _playerStatsScorePrevHook;
+            _playerStatsScoreHook = null;
+            _playerStatsScorePrevHook = null;
+        }
+    }
+
+    private IEnumerable<(string eventId, float value)> CollectPlayerAccuracyStats(Player p)
+    {
+        WeaponAccuracy acc = Scores.Row(p).Accuracy;
+        foreach (string w in acc.Weapons())
+        {
+            float real = acc.RealDamage(w);
+            if (real != 0f) yield return ($"acc-{w}-real", real);
+            float hit = acc.HitDamage(w);
+            if (hit != 0f) yield return ($"acc-{w}-hit", hit);
+            float fired = acc.FiredDamage(w);
+            if (fired != 0f) yield return ($"acc-{w}-fired", fired);
+            int cntHit = acc.CntHit(w);
+            if (cntHit != 0) yield return ($"acc-{w}-cnt-hit", cntHit);
+            int cntFired = acc.CntFired(w);
+            if (cntFired != 0) yield return ($"acc-{w}-cnt-fired", cntFired);
+            int frags = acc.Frags(w);
+            if (frags != 0) yield return ($"acc-{w}-frags", frags);
+        }
+    }
+
+    private static IEnumerable<(string label, int value)> CollectPlayerScoreColumns(Player p)
+    {
+        foreach (Common.Gameplay.Scoring.ScoreField f in GameScores.Fields)
+        {
+            if (f.ClientOnly || string.IsNullOrEmpty(f.Label)) continue;
+            int val = GameScores.Get(p, f);
+            if (val != 0)
+                yield return (f.Label, val);
+        }
+    }
+
+    private static IEnumerable<(string label, int value)> CollectTeamScoreColumns(int team)
+    {
+        for (int slot = 0; slot < GameScores.MaxTeamScore; slot++)
+        {
+            string label = GameScores.TeamLabel(slot);
+            if (string.IsNullOrEmpty(label)) continue;
+            int val = GameScores.TeamScore(team, slot);
+            if (val != 0)
+                yield return (label, val);
+        }
     }
 
     private void UnloadServerMods()
@@ -3379,6 +3525,19 @@ public sealed class GameWorld
                     float ft = batch[i].FrameTime > 0f ? batch[i].FrameTime : Simulation.FrameTime;
                     acc += ft;
                     AntiCheat.Physics(p, command, Time - total + acc, ft, ft, Simulation.TimeScale);
+                    // Mirror DP's per-command SV_LinkEdict(ent, true) and the client predictor's per-step
+                    // PredictTeleportsAmbient/PredictJumppadsAmbient: fire triggers between batched sub-steps
+                    // so a player entering a trigger_teleport or trigger_push on cmd[0] relocates/launches
+                    // immediately instead of colliding with geometry behind the trigger on cmd[1..N-1].
+                    // The final sub-step (i == batch.Count - 1) is linked and touched by SimulationLoop.Tick.
+                    if (i + 1 < batch.Count && !p.IsFreed)
+                    {
+                        MoveTypePhysics.CheckVelocity(p);
+                        Services.EntityTable.LinkEdict(p);
+                        Simulation.Physics.TouchAreaGrid(p);
+                        if (p.IsFreed || p.IsDead)
+                            break;
+                    }
                 }
             }
             else
@@ -3584,6 +3743,10 @@ public sealed class GameWorld
             //    respawns due players (off Player.RespawnTime, set by the gametype's obituary handler) and keeps
             //    the leader/limit authoritative. We respawn through ClientManager so PlayerSpawn fires.
             DriveGametypeFrame();
+
+            // 1.5) Lead-change & match-score announcements (UW-0094): skip warmup, pre-match countdown, and
+            // intermission; emit FFA taken/lost/tied or teamplay takes-the-lead/tied centerprints with cooldown.
+            UpdateLeadAnnouncements();
 
             // 2) round flow (QC round_handler think) — only for round-based modes that called EnableRounds.
             if (Rounds is not null)
@@ -4899,6 +5062,12 @@ public sealed class GameWorld
 
         // QC: endmatch / negative timelimit ends the match immediately (handled by EndMatch elsewhere); a
         // positive timelimit is offset by game_starttime so it counts from the real match start.
+        if (Cvars.Bool("_endmatch"))
+        {
+            Cvars.Set("_endmatch", "0");
+            EndMatch();
+            return;
+        }
         if (timelimit > 0f)
             timelimit += GameStartTime;
 
@@ -5415,11 +5584,12 @@ public sealed class GameWorld
         ApplyMapChange(string.IsNullOrEmpty(next) ? MapName : next);
     }
 
-    /// <summary>Apply the chosen next map (QC Map_Goto): mark it recent + route it to the host's changelevel.</summary>
+    /// <summary>Apply the chosen next map (QC Map_Goto): restore settemp cvars, mark recent, and route to changelevel.</summary>
     private void ApplyMapChange(string map)
     {
         _mapChangeApplied = true;
         SelectedNextMap = map;
+        SettempCvars.Restore(Services.Cvars);
         if (!string.IsNullOrEmpty(map))
         {
             Rotation.MarkAsRecent(map);
@@ -5686,8 +5856,12 @@ public sealed class GameWorld
 
         foreach (Entity e in _spawnedMapEntities)
             if (e is not null && !e.IsFreed)
+            {
+                MapMover.IndexRemoveEntity(e);
                 Api.Entities.Remove(e);
+            }
         _spawnedMapEntities.Clear();
+        MapObjectsRegistry.ClearPending();
 
         // Everything alive before the spawn. Nothing else runs in between (this is one synchronous call under
         // the sim gate), so anything present afterwards that is not in here came from the map spawn.
@@ -5700,7 +5874,8 @@ public sealed class GameWorld
 
         _mapEntities = entities;
         (GameType as Ctf)?.ClearMapFlags();
-        SpawnMapEntities();
+        MapObjectsRegistry.SpawnMapLump(SpawnMapEntities);
+        MapObjectsRegistry.RunPostSpawn();
         if (GameType is Race raceMap)
             raceMap.ValidateMapSpawns(MapName);
 
@@ -6029,6 +6204,8 @@ public sealed class GameWorld
             Commands?.ShuffleTeamsNow();
             ShuffleTeamsOnResetMap = false;
         }
+        LeadTracker.Reset();
+        _lastLeadSignature = long.MinValue;
 
         // QC: run each (non-client) map entity's .reset callback, then re-spawn the players.
         ResetMapObjects();
@@ -6106,6 +6283,73 @@ public sealed class GameWorld
             or "ballstealer" or "tuba_note" => true,
         _ => className.StartsWith("weapon_proj", System.StringComparison.Ordinal),
     };
+
+    /// <summary>
+    /// Poll authoritative standings when scores change during an active match and dispatch classic Xonotic
+    /// lead-change centerprints via <see cref="LeadTracker"/> (UW-0094).
+    /// </summary>
+    private void UpdateLeadAnnouncements()
+    {
+        bool matchActive = !Warmup.WarmupStage && !Intermission.Running && !MatchEnded && Time >= GameStartTime;
+        if (!matchActive)
+        {
+            if (Warmup.WarmupStage)
+            {
+                LeadTracker.Reset();
+                _lastLeadSignature = long.MinValue;
+            }
+            return;
+        }
+
+        if (Teamplay is { IsTeamGame: true })
+        {
+            long sig = 17;
+            _leadTeamScratch.Clear();
+            foreach (int team in Teamplay.ActiveTeams)
+            {
+                int sc = Scores.TeamScore(team);
+                _leadTeamScratch.Add((team, sc));
+                sig = unchecked(sig * 31 + team * 131 + sc);
+            }
+            if (sig == _lastLeadSignature)
+                return;
+            _lastLeadSignature = sig;
+
+            LeadTracker.EvaluateTeamplay(_leadTeamScratch, Time, isMatchActive: true, _leadOutScratch);
+            for (int i = 0; i < _leadOutScratch.Count; i++)
+                NotificationSystem.SendCenterRaw(NotifBroadcast.All, null, _leadOutScratch[i].Text);
+        }
+        else
+        {
+            // Fast version check for FFA — GameScores.Version bumps on every player score change.
+            int ver = GameScores.Version;
+            if (ver == _lastLeadSignature)
+                return;
+            _lastLeadSignature = ver;
+
+            _leadFfaScratch.Clear();
+            VortexArena.Common.Gameplay.Scoring.ScoreField? primary = GameScores.Primary;
+            if (primary is null)
+                return;
+            IReadOnlyList<Player> players = Clients.Players;
+            for (int i = 0; i < players.Count; i++)
+            {
+                Player p = players[i];
+                if (p.IsObserver || p.FragsStatus == Player.FragsSpectator)
+                    continue;
+                int score = GameScores.Get(p, primary);
+                _leadFfaScratch.Add((p, score));
+            }
+
+            LeadTracker.EvaluateFfa(_leadFfaScratch, Time, isMatchActive: true, _leadOutScratch);
+            for (int i = 0; i < _leadOutScratch.Count; i++)
+            {
+                LeadAnnouncement a = _leadOutScratch[i];
+                if (a.TargetPlayer is not null)
+                    NotificationSystem.SendCenterRaw(NotifBroadcast.One, a.TargetPlayer, a.Text);
+            }
+        }
+    }
 
     private void ResetMapObjects()
     {

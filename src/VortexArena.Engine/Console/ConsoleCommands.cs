@@ -125,6 +125,16 @@ public sealed class ConsoleCommands
             "list every cvar, optionally filtered by a substring: cvarlist [filter]");
         _interp.RegisterCommand("cvar_orphans", CmdCvarOrphans,
             "list cvars some code read while they were absent from the store (they silently returned 0/\"\")");
+        _interp.RegisterCommand("cvar_resettodefaults_all", _ => CmdResetCvars(null, "all"),
+            "reset every cvar to its default value");
+        _interp.RegisterCommand("cvar_resettodefaults_saveonly", _ => CmdResetCvars(true, "saved"),
+            "reset only archived (saved) cvars to their default values");
+        _interp.RegisterCommand("cvar_resettodefaults_saved", _ => CmdResetCvars(true, "saved"),
+            "reset only archived (saved) cvars to their default values (alias of cvar_resettodefaults_saveonly)");
+        _interp.RegisterCommand("cvar_resettodefaults_nosaveonly", _ => CmdResetCvars(false, "unsaved"),
+            "reset only non-archived (session) cvars to their default values");
+        _interp.RegisterCommand("cvar_resettodefaults_nosave", _ => CmdResetCvars(false, "unsaved"),
+            "reset only non-archived (session) cvars to their default values (alias of cvar_resettodefaults_nosaveonly)");
         _interp.RegisterCommand("cvar_changes", CmdCvarChanges,
             "list every cvar whose value differs from the shipped default — what your setup actually changes: "
             + "cvar_changes [filter]");
@@ -132,6 +142,8 @@ public sealed class ConsoleCommands
             "list every cvar whose value differs from the shipped default: diff [filter]");
         _interp.RegisterCommand("cmdlist", CmdCmdList,
             "list every console command, optionally filtered by a substring: cmdlist [filter]");
+        _interp.RegisterCommand("aliaslist", CmdAliasList,
+            "list defined console aliases, optionally filtered by prefix: aliaslist [prefix]");
         _interp.RegisterCommand("apropos", CmdApropos,
             "find cvars and commands by keyword, searching names AND descriptions; best match printed last");
         _interp.RegisterCommand("search", CmdApropos, // friendlier name for apropos
@@ -170,7 +182,13 @@ public sealed class ConsoleCommands
         VortexArena.Common.Config.ServerSlots.RegisterCommand(_interp, _print);
 
         _interp.RegisterCommand("name", CmdName,
-            "set your player name: name <newname>");
+            "set your player name (updates live match if connected): name <newname>");
+        _interp.RegisterCommand("color", CmdColor,
+            "set your player color (updates live match if connected): color <pants> [shirt] | color <packed>");
+        _interp.RegisterCommand("playermodel", CmdPlayerModel,
+            "set your player model (updates live match if connected): playermodel <model>");
+        _interp.RegisterCommand("playerskin", CmdPlayerSkin,
+            "set your player skin index (updates live match if connected): playerskin <skin>");
         _interp.RegisterCommand("developer", CmdDeveloper,
             "set the developer log level (0 = normal, 1+ reveals buffered debug/trace lines in the console)");
 
@@ -190,8 +208,9 @@ public sealed class ConsoleCommands
             "append a value to a space-separated list cvar if not already present: addtolist <cvar> <value>");
         _interp.RegisterCommand("removefromlist", CmdRemoveFromList,
             "remove a value from a space-separated list cvar: removefromlist <cvar> <value>");
-        _interp.RegisterCommand("maplist", CmdMaplist,
-            "edit the g_maplist rotation: maplist add|remove|shuffle|cleanup [map]");
+        _interp.RegisterCommand("maplist", CmdMaplist, MaplistHelp);
+        _interp.RegisterCommand("printmaplist", CmdPrintMaplist,
+            "print the current map rotation (from the live server, or locally when offline)");
         _interp.RegisterCommand("nextframe", CmdNextFrame,
             "run a command on the next server frame: nextframe <command>");
         _interp.RegisterCommand("settemp", CmdSettemp,
@@ -199,9 +218,20 @@ public sealed class ConsoleCommands
         _interp.RegisterCommand("settemp_restore", CmdSettempRestore,
             "restore every cvar changed by settemp to the value it had before");
 
-        // ---- console-surface commands (DP console.c): dump the scrollback, list/replay the input history.
+        // ---- console-surface commands (DP console.c): dump the scrollback, list/replay the input history,
+        //      save user configuration, and inspect the mounted virtual filesystem.
         _interp.RegisterCommand("condump", CmdCondump,
             "write the console scrollback to a file: condump [filename] (default condump.txt)");
+        _interp.RegisterCommand("saveconfig", CmdSaveConfig,
+            "save archived cvars and keybinds to config.cfg or a named file: saveconfig [filename]");
+        _interp.RegisterCommand("writeconfig", CmdSaveConfig,
+            "write archived cvars and keybinds to a config file (alias of saveconfig): writeconfig [filename]");
+        _interp.RegisterCommand("ls", CmdListFiles,
+            "list files in the mounted virtual filesystem: ls [pattern]");
+        _interp.RegisterCommand("dir", CmdListFiles,
+            "list files in the mounted virtual filesystem (alias of ls): dir [pattern]");
+        _interp.RegisterCommand("which", CmdWhich,
+            "show which mounted pack or directory provides a virtual path: which <path>");
         _interp.RegisterCommand("history", CmdHistory,
             "list the console input history; `history -c` clears it, `history <n>` shows the last n lines");
 
@@ -241,6 +271,32 @@ public sealed class ConsoleCommands
         string name = a[1];
         float step = a.Count >= 3 && TryFloat(a[2], out float s) ? s : 1f;
         _cvars.Set(name, (_cvars.GetFloat(name) + sign * step).ToString(CultureInfo.InvariantCulture));
+    }
+
+    /// <summary>
+    /// Reset cvars in <paramref name="cvars"/> back to their default values.
+    /// <paramref name="archivedOnly"/>: <c>null</c> resets all cvars, <c>true</c> resets only archived
+    /// (<c>seta</c>/<see cref="CvarFlags.Save"/>) cvars, <c>false</c> resets only non-archived cvars.
+    /// Returns how many modified cvars were restored.
+    /// </summary>
+    public static int ResetCvarsToDefaults(CvarService cvars, bool? archivedOnly)
+    {
+        int restored = 0;
+        foreach (string name in new List<string>(cvars.Names))
+        {
+            if (archivedOnly.HasValue && cvars.IsArchived(name) != archivedOnly.Value)
+                continue;
+            if (cvars.IsModified(name))
+                restored++;
+            cvars.ResetToDefault(name);
+        }
+        return restored;
+    }
+
+    private void CmdResetCvars(bool? archivedOnly, string scopeLabel)
+    {
+        int restored = ResetCvarsToDefaults(_cvars, archivedOnly);
+        _print($"Reset {restored} modified {scopeLabel} cvar(s) to default.");
     }
 
     private void CmdCvar(IReadOnlyList<string> a)
@@ -505,11 +561,13 @@ public sealed class ConsoleCommands
         Row("search <words>", "find a cvar or command by keyword — searches descriptions too, best match last");
         Row("help <name>", "what one cvar or command does, with its current value and default");
         Row("cvarlist [filter]", "list cvars", "cmdlist [filter]", "list commands");
-        Row("cvar_changes", "what YOUR setup changes from the shipped defaults");
+        Row("aliaslist [prefix]", "list aliases", "cvar_changes", "what differs from stock");
         Row("bind <key> <cmd>", "bind a key", "bindlist", "list every bind");
         Row("toggle <cvar>", "flip a setting", "exec <file.cfg>", "run a script");
-        Row("connect <addr>", "join a server", "disconnect", "leave the match");
-        Row("map <name>", "host a match", "condump [file]", "save this scrollback");
+        Row("saveconfig [file]", "save cvars & binds", "ls / which", "inspect VFS files/packs");
+        Row("connect <addr>", "join a server", "reconnect", "rejoin last server");
+        Row("map / changelevel", "load a map", "lsmaps / maplist", "list or edit maps");
+        Row("rcon <cmd>", "remote server admin", "condump [file]", "save this scrollback");
         _print("Keys: ^3Tab^7 complete · ^3Up^7/^3Down^7 history · ^3Ctrl+R^7 search history · " +
                "^3PgUp^7/^3PgDn^7 scroll · ^3Ctrl+L^7 clear · ^3Ctrl+-^7/^3Ctrl+=^7 text size");
     }
@@ -529,6 +587,113 @@ public sealed class ConsoleCommands
 
     /// <summary>The input history the <c>history</c> command lists. Wired by the overlay, which owns it.</summary>
     public ConsoleHistory? History { get; set; }
+
+    /// <summary>
+    /// Host hook for <c>saveconfig</c>/<c>writeconfig</c>: receives the optional filename (null for default
+    /// <c>config.cfg</c>) and returns <c>(ok, message)</c>. When unwired, falls back to writing archived cvars +
+    /// binds via <see cref="FileWriter"/> if wired.
+    /// </summary>
+    public Func<string?, (bool Ok, string Message)>? SaveConfigHandler { get; set; }
+
+    /// <summary>
+    /// Host hook for <c>ls</c>/<c>dir</c>: returns matching virtual paths from the mounted VFS for a glob pattern.
+    /// </summary>
+    public Func<string, IReadOnlyList<string>>? FileListProvider { get; set; }
+
+    /// <summary>
+    /// Host hook for <c>which &lt;path&gt;</c>: returns the source pack or directory path providing the file, or
+    /// null when not found in the mounted VFS.
+    /// </summary>
+    public Func<string, string?>? FileLocateProvider { get; set; }
+
+    private void CmdAliasList(IReadOnlyList<string> a)
+    {
+        string? prefix = a.Count >= 2 && !string.IsNullOrWhiteSpace(a[1]) ? a[1].Trim() : null;
+        int n = 0;
+        foreach (var kv in _interp.Aliases.OrderBy(x => x.Key, StringComparer.OrdinalIgnoreCase))
+        {
+            if (prefix is not null && !kv.Key.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                continue;
+            _print($"^5{kv.Key}^7 = \"{kv.Value}\"");
+            n++;
+        }
+        _print(prefix is null
+            ? $"{n} alias(es)"
+            : $"{n} alias(es) matching prefix \"{prefix}\"");
+    }
+
+    private void CmdSaveConfig(IReadOnlyList<string> a)
+    {
+        string? filename = a.Count >= 2 && !string.IsNullOrWhiteSpace(a[1]) ? a[1].Trim() : null;
+        if (filename is not null && (filename.Contains("..", StringComparison.Ordinal)
+            || filename.Contains('\\') || filename.StartsWith('/') || filename.EndsWith('/') || filename.Contains(':')))
+        {
+            _print($"{a[0]}: invalid filename \"{filename}\".");
+            return;
+        }
+        if (SaveConfigHandler is not null)
+        {
+            var (_, message) = SaveConfigHandler(filename);
+            if (!string.IsNullOrEmpty(message))
+                _print(message);
+            return;
+        }
+        if (FileWriter is not null)
+        {
+            string target = filename ?? "config.cfg";
+            var sb = new StringBuilder();
+            sb.AppendLine("// Saved by Vortex Arena saveconfig");
+            foreach (var kv in BindTable.List())
+                sb.Append("bind ").Append(kv.Key).Append(' ').Append(QuoteArg(kv.Value)).AppendLine();
+            foreach (string name in _cvars.ArchivedNamesToPersist)
+                sb.Append("seta ").Append(name).Append(' ').Append(QuoteArg(_cvars.GetString(name))).AppendLine();
+            string? written = FileWriter(target, sb.ToString());
+            _print(written is null
+                ? $"{a[0]}: could not write \"{target}\"."
+                : $"Saved config to {written}.");
+            return;
+        }
+        _print($"{a[0]}: unavailable (no config writer is wired).");
+    }
+
+    private void CmdListFiles(IReadOnlyList<string> a)
+    {
+        if (FileListProvider is null)
+        {
+            _print($"{a[0]}: unavailable (no virtual filesystem is mounted).");
+            return;
+        }
+        string pattern = a.Count >= 2 && !string.IsNullOrWhiteSpace(a[1]) ? a[1].Trim() : "*";
+        var matches = FileListProvider(pattern)
+            .OrderBy(p => p, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        const int MaxDisplay = 200;
+        int shown = Math.Min(matches.Count, MaxDisplay);
+        for (int i = 0; i < shown; i++)
+            _print(matches[i]);
+        if (matches.Count > MaxDisplay)
+            _print($"... ({matches.Count - MaxDisplay} more; narrow the pattern)");
+        _print($"{matches.Count} file(s) matching \"{pattern}\"");
+    }
+
+    private void CmdWhich(IReadOnlyList<string> a)
+    {
+        if (a.Count < 2 || string.IsNullOrWhiteSpace(a[1]))
+        {
+            _print("usage: which <path>");
+            return;
+        }
+        if (FileLocateProvider is null)
+        {
+            _print("which: unavailable (no virtual filesystem is mounted).");
+            return;
+        }
+        string path = a[1].Trim();
+        string? source = FileLocateProvider(path);
+        _print(source is not null
+            ? $"{path} -> {source}"
+            : $"which: \"{path}\" not found in the mounted search path.");
+    }
 
     /// <summary>
     /// DP <c>Con_ConDump_f</c> (console.c:802): write the console scrollback to a file. DP defaults the name to
@@ -636,7 +801,98 @@ public sealed class ConsoleCommands
             _cvars.MarkArchived(cv);
         }
         _print($"name set to \"{newName}\"");
+        ForwardPlayerCommand($"name {QuoteArg(newName)}");
     }
+
+    private void CmdColor(IReadOnlyList<string> a)
+    {
+        if (a.Count < 2)
+        {
+            int cur = (int)_cvars.GetFloat("_cl_color") & 0xFF;
+            _print($"_cl_color is \"{cur}\" (pants={cur & 0x0F}, shirt={(cur >> 4) & 0x0F})");
+            return;
+        }
+        int packed;
+        if (a.Count >= 3 && int.TryParse(a[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out int p)
+            && int.TryParse(a[2], NumberStyles.Integer, CultureInfo.InvariantCulture, out int s))
+        {
+            int cur = (int)_cvars.GetFloat("_cl_color") & 0xFF;
+            if (p < 0 && s < 0)
+            {
+                packed = cur;
+            }
+            else
+            {
+                int newPants = p < 0 ? (cur & 0x0F) : (p & 0x0F);
+                int newShirt = s < 0 ? ((cur >> 4) & 0x0F) : (s & 0x0F);
+                packed = (newShirt << 4) | newPants;
+                _cvars.Set("_cl_color", packed.ToString(CultureInfo.InvariantCulture));
+                _cvars.MarkArchived("_cl_color");
+            }
+        }
+        else if (int.TryParse(a[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out int combined))
+        {
+            if (combined < 0)
+            {
+                packed = (int)_cvars.GetFloat("_cl_color") & 0xFF;
+            }
+            else
+            {
+                packed = combined & 0xFF;
+                _cvars.Set("_cl_color", packed.ToString(CultureInfo.InvariantCulture));
+                _cvars.MarkArchived("_cl_color");
+            }
+        }
+        else
+        {
+            _print("usage: color <pants> [shirt] | color <packed>");
+            return;
+        }
+
+        ForwardPlayerCommand($"color {packed}");
+    }
+
+    private void CmdPlayerModel(IReadOnlyList<string> a)
+    {
+        if (a.Count < 2) { _print($"playermodel is \"{_cvars.GetString("_cl_playermodel")}\""); return; }
+        string model = a[1].Trim();
+        if (model.Length == 0) { _print("usage: playermodel <model>"); return; }
+        _cvars.Set("_cl_playermodel", model);
+        _cvars.MarkArchived("_cl_playermodel");
+        _print($"playermodel set to \"{model}\"");
+        ForwardPlayerCommand($"playermodel {QuoteArg(model)}");
+    }
+
+    private void CmdPlayerSkin(IReadOnlyList<string> a)
+    {
+        if (a.Count < 2) { _print($"playerskin is \"{_cvars.GetString("_cl_playerskin")}\""); return; }
+        if (!int.TryParse(a[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out int skin) || skin < 0)
+        {
+            _print("usage: playerskin <skin>");
+            return;
+        }
+        string value = skin.ToString(CultureInfo.InvariantCulture);
+        _cvars.Set("_cl_playerskin", value);
+        _cvars.MarkArchived("_cl_playerskin");
+        _print($"playerskin set to \"{value}\"");
+        ForwardPlayerCommand($"playerskin {value}");
+    }
+
+    private void ForwardPlayerCommand(string line)
+    {
+        if (_localRouter?.Invoke(line) is string localOut)
+        {
+            string trimmed = localOut.TrimEnd('\n', '\r', ' ', '\t');
+            if (trimmed.Length > 0)
+                _print(trimmed);
+            return;
+        }
+        if (HasRemoteConnection)
+            _remoteSender?.Invoke(line);
+    }
+
+    private static string QuoteArg(string s)
+        => string.Concat('"', s.Replace("\\", "\\\\").Replace("\"", "\\\""), '"');
 
     private void CmdDeveloper(IReadOnlyList<string> a)
     {
@@ -703,11 +959,51 @@ public sealed class ConsoleCommands
         _cvars.Set(cvar, rebuilt);
     }
 
+    /// <summary>Canonical help string for the <c>maplist</c> command across all host registration paths.</summary>
+    public const string MaplistHelp =
+        "show or edit the g_maplist rotation: maplist [list|show|add <map>|remove <map>|shuffle|cleanup]";
+
     /// <summary>
-    /// QC <c>GenericCommand_maplist</c>: <c>add</c> (PREPEND to g_maplist after a bsp-existence check),
-    /// <c>remove</c> (drop a map), <c>shuffle</c> (Fisher–Yates), <c>cleanup</c> (keep only usable maps —
-    /// best-effort: identity unless a <see cref="MapExists"/> catalog is wired). NOTE: <c>add</c> PREPENDS,
-    /// unlike <see cref="CmdAddToList"/> which appends.
+    /// Optional host hook: is the client currently connected to a match (listen or remote)? When wired by the
+    /// client overlay (where <c>remoteSender</c> is always non-null because it prints an offline hint at the menu),
+    /// this distinguishes a pure remote client (<c>true</c>) from an offline menu console (<c>false</c>). When null
+    /// (headless tests), falls back to <c>_remoteSender is not null</c>.
+    /// </summary>
+    public Func<bool>? IsConnectedRemote { get; set; }
+
+    private bool HasRemoteConnection => IsConnectedRemote?.Invoke() ?? (_remoteSender is not null);
+
+    /// <summary>
+    /// Optional host hook: format the offline map rotation for bare <c>maplist</c> / <c>printmaplist</c> when
+    /// <c>g_maplist</c> is unset or offline. Null falls back to <see cref="FormatMaplistCvar"/>.
+    /// </summary>
+    public Func<string>? OfflineMaplistProvider { get; set; }
+
+    /// <summary>
+    /// Single authoritative registration helper for the <c>maplist</c> command on auxiliary interpreters
+    /// (e.g. boot-time <c>server.cfg</c> and per-world vote-hook interpreters), so every host shares the same
+    /// command name, help text, and edit/listing behavior.
+    /// </summary>
+    public static void RegisterMaplistCommand(
+        ConfigInterpreter interp,
+        ICvarService cvars,
+        Action<string> print,
+        Func<string, bool>? mapExists,
+        Func<string, bool>? mapSupportsGametype,
+        Random? shuffleRng = null,
+        Func<string>? listProvider = null)
+    {
+        Random rng = shuffleRng ?? Random.Shared;
+        interp.RegisterCommand("maplist",
+            args => EditMaplist(args, cvars, print, mapExists, mapSupportsGametype, rng, listProvider),
+            MaplistHelp);
+    }
+
+    /// <summary>
+    /// QC <c>GenericCommand_maplist</c>: bare / <c>list</c> / <c>show</c> (display the rotation), <c>add</c>
+    /// (PREPEND to g_maplist after a bsp-existence check), <c>remove</c> (drop a map), <c>shuffle</c>
+    /// (Fisher–Yates), <c>cleanup</c> (keep only usable maps). NOTE: <c>add</c> PREPENDS, unlike
+    /// <see cref="CmdAddToList"/> which appends.
     /// </summary>
     private void CmdMaplist(IReadOnlyList<string> a)
     {
@@ -718,22 +1014,74 @@ public sealed class ConsoleCommands
                 ? string.Concat('"', arg.Replace("\\", "\\\\").Replace("\"", "\\\""), '"') : arg));
             if (_localRouter(line) is string output)
             {
-                if (output.Length > 0)
-                    _print(output.TrimEnd('\n', '\r'));
+                string trimmed = output.TrimEnd('\n', '\r');
+                if (trimmed.Length > 0)
+                    _print(trimmed);
                 return;
             }
         }
 
-        EditMaplist(a, _cvars, _print, MapExists, MapSupportsGametype, ShuffleRng);
+        if (HasRemoteConnection)
+        {
+            string action = a.Count >= 2 ? a[1].ToLowerInvariant() : "";
+            if (action is "" or "list" or "show")
+            {
+                _remoteSender?.Invoke("printmaplist");
+                return;
+            }
+            _print("maplist: connected to a remote server — local g_maplist was not modified. "
+                + "Use 'maplist' or 'printmaplist' to view the server's rotation, or 'rcon maplist ...' as admin.");
+            return;
+        }
+
+        EditMaplist(a, _cvars, _print, MapExists, MapSupportsGametype, ShuffleRng, OfflineMaplistProvider);
     }
 
-    /// <summary>Apply a maplist edit to the calling console's cvar store.</summary>
-    public static void EditMaplist(IReadOnlyList<string> a, ICvarService cvars, Action<string> print,
-        Func<string, bool>? exists, Func<string, bool>? supports, Random shuffleRng)
+    private void CmdPrintMaplist(IReadOnlyList<string> _)
     {
-        string action = a.Count >= 2 ? a[1] : "";
+        if (_localRouter?.Invoke("printmaplist") is string local)
+        {
+            string trimmed = local.TrimEnd('\n', '\r');
+            if (trimmed.Length > 0)
+                _print(trimmed);
+            return;
+        }
+        if (HasRemoteConnection)
+        {
+            _remoteSender?.Invoke("printmaplist");
+            return;
+        }
+        _print(OfflineMaplistProvider?.Invoke() ?? FormatMaplistCvar(_cvars));
+    }
+
+    /// <summary>Format <c>g_maplist</c> directly in QC <c>getmaplist()</c> style.</summary>
+    public static string FormatMaplistCvar(ICvarService cvars)
+    {
+        List<string> words = WordList.Words(cvars.GetString("g_maplist"));
+        if (words.Count == 0)
+            return "^7Map list is empty (g_maplist is unset — all installed maps for the active gametype will rotate)";
+        var sb = new StringBuilder();
+        for (int i = 0; i < words.Count; i++)
+        {
+            if (i > 0) sb.Append(' ');
+            sb.Append((i % 2) == 0 ? "^3" : "^2").Append(words[i]);
+        }
+        return $"^7Maps in list ({words.Count}): {sb}";
+    }
+
+    /// <summary>Apply a maplist view or edit to the calling console's cvar store.</summary>
+    public static void EditMaplist(IReadOnlyList<string> a, ICvarService cvars, Action<string> print,
+        Func<string, bool>? exists, Func<string, bool>? supports, Random shuffleRng,
+        Func<string>? listProvider = null)
+    {
+        string action = a.Count >= 2 ? a[1].ToLowerInvariant() : "";
         switch (action)
         {
+            case "":
+            case "list":
+            case "show":
+                print(listProvider?.Invoke() ?? FormatMaplistCvar(cvars));
+                return;
             case "add":
                 if (a.Count == 3)
                 {
@@ -745,7 +1093,10 @@ public sealed class ConsoleCommands
                     }
                     string cur = cvars.GetString("g_maplist");
                     // QC: if empty set to map, else PREPEND "map existing".
-                    cvars.Set("g_maplist", cur == "" ? map : map + " " + cur);
+                    string updated = cur == "" ? map : map + " " + cur;
+                    cvars.Set("g_maplist", updated);
+                    int total = WordList.Words(updated).Count;
+                    print($"maplist: added \"{map}\" ({total} map(s) in g_maplist).");
                     return;
                 }
                 break;
@@ -753,24 +1104,52 @@ public sealed class ConsoleCommands
                 if (a.Count == 3)
                 {
                     string del = a[2];
+                    int removed = 0;
+                    int kept = 0;
                     string rebuilt = "";
                     foreach (string w in WordList.Words(cvars.GetString("g_maplist")))
-                        if (w != del)
-                            rebuilt = WordList.Cons(rebuilt, w);
+                    {
+                        if (w == del) removed++;
+                        else { rebuilt = WordList.Cons(rebuilt, w); kept++; }
+                    }
                     cvars.Set("g_maplist", rebuilt);
+                    print(removed > 0
+                        ? $"maplist: removed \"{del}\" ({kept} map(s) remaining in g_maplist)."
+                        : $"maplist: \"{del}\" was not in g_maplist.");
                     return;
                 }
                 break;
             case "shuffle":
-                cvars.Set("g_maplist", WordList.Shuffle(cvars.GetString("g_maplist"), shuffleRng));
+            {
+                string cur = cvars.GetString("g_maplist");
+                int count = WordList.Words(cur).Count;
+                if (count == 0)
+                {
+                    print("maplist: g_maplist is empty (nothing to shuffle).");
+                    return;
+                }
+                cvars.Set("g_maplist", WordList.Shuffle(cur, shuffleRng));
+                print($"maplist: shuffled {count} map(s) in g_maplist.");
                 return;
+            }
             case "cleanup":
-                if (exists is not null || supports is not null)
-                    cvars.Set("g_maplist", string.Join(' ', WordList.Words(cvars.GetString("g_maplist"))
-                        .Where(map => exists?.Invoke(map) != false && supports?.Invoke(map) != false)));
+            {
+                List<string> before = WordList.Words(cvars.GetString("g_maplist"));
+                if (exists is null && supports is null)
+                {
+                    print($"maplist: cleanup skipped (no map catalog available; {before.Count} map(s) in g_maplist).");
+                    return;
+                }
+                List<string> after = before
+                    .Where(map => exists?.Invoke(map) != false && supports?.Invoke(map) != false)
+                    .ToList();
+                cvars.Set("g_maplist", string.Join(' ', after));
+                int dropped = before.Count - after.Count;
+                print($"maplist: cleanup removed {dropped} map(s) ({after.Count} remaining in g_maplist).");
                 return;
+            }
         }
-        print("Usage: maplist <action> [<map>] — actions: add, cleanup, remove, shuffle");
+        print("Usage: maplist [list|show|add <map>|remove <map>|shuffle|cleanup]");
     }
 
     /// <summary>
@@ -806,17 +1185,42 @@ public sealed class ConsoleCommands
             return;
         }
         string name = a[1];
+        string value = a[2];
+        if (_localRouter?.Invoke($"settemp {QuoteArg(name)} {QuoteArg(value)}") is string localOut)
+        {
+            string trimmed = localOut.TrimEnd('\n', '\r', ' ', '\t');
+            if (trimmed.Length > 0)
+                _print(trimmed);
+            return;
+        }
         if (!_settemp.ContainsKey(name))
             _settemp[name] = _cvars.GetString(name); // capture the original exactly once
-        _cvars.Set(name, a[2]);
+        _cvars.Set(name, value);
     }
 
     /// <summary>QC <c>GenericCommand_settemp_restore</c> / <c>cvar_settemp_restore</c>: write every saved original back.</summary>
     private void CmdSettempRestore(IReadOnlyList<string> _)
     {
+        if (_localRouter?.Invoke("settemp_restore") is string localOut)
+        {
+            string trimmed = localOut.TrimEnd('\n', '\r', ' ', '\t');
+            if (trimmed.Length > 0)
+                _print(trimmed);
+        }
+        RestoreSettemp();
+    }
+
+    /// <summary>Restore any console-side <c>settemp</c> overrides (called on map teardown / disconnect).</summary>
+    public int RestoreSettemp()
+    {
+        int restored = 0;
         foreach (var kv in _settemp)
+        {
             _cvars.Set(kv.Key, kv.Value);
+            restored++;
+        }
         _settemp.Clear();
+        return restored;
     }
 
     // =============================================================================================

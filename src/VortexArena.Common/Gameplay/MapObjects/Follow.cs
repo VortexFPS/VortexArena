@@ -47,6 +47,8 @@ namespace VortexArena.Common.Gameplay
         // The INITPRIO_FINDTARGET deferred-resolve queue (drained by MapObjectsRegistry.RunPostSpawn).
         private static readonly List<Entity> _pendingInit = new();
 
+        internal static void ClearPending() => _pendingInit.Clear();
+
         /// <summary><c>spawnfunc(misc_follow)</c> (follow.qc:66-69): defer the attach to INITPRIO_FINDTARGET.</summary>
         public static void FollowSetup(Entity this_)
         {
@@ -98,11 +100,11 @@ namespace VortexArena.Common.Gameplay
             if ((this_.SpawnFlags & Attach) != 0)
             {
                 string tag = this_.Message ?? "";
-                var local = ModelMatrix(dst);
+                var local = WorldMatrix(dst);
                 if ((this_.SpawnFlags & Local) == 0)
                 {
                     // attach_sameorigin preserves the authored WORLD pose at bind time.
-                    var parent = ParentMatrix(src, tag);
+                    var parent = ParentMatrix(src, tag, 0, null);
                     local = BoneMatrix.Concat(parent.InverseOrthonormal(), local);
                 }
                 dst.MapAttachment = new Entity.Attachment(tag, local);
@@ -145,27 +147,63 @@ namespace VortexArena.Common.Gameplay
             e.VAngle = e.Angles - to.Angles;     // QC: e.v_angle = e.angles - to.angles;
         }
 
+        private const int MaxAttachmentDepth = 16;
+
         private static BoneMatrix ModelMatrix(Entity e)
         {
             EntityRenderAxes.Axes(e.Angles, EntityRenderAxes.ReversesPitch(e.Model), out var f, out var l, out var u);
             return new BoneMatrix(f, l, u, e.Origin);
         }
 
-        private static BoneMatrix ParentMatrix(Entity parent, string tag)
-        {
-            if (tag.Length != 0 && Api.Services is not null
-                && Api.Models.TryGetTag(parent, tag, out var origin, out var f, out var r, out var u))
-                return new BoneMatrix(f, -r, u, origin);
-            return ModelMatrix(parent);
-        }
-
-        /// <summary>Sample attachments after all movers advance, including parents later in the BSP lump.
-        /// Compose axes before converting back to wire angles. Darkzone mounts a yawed gear on a pitch axis.</summary>
-        public static (Vector3 Origin, Vector3 Angles) RenderPose(Entity e)
+        private static BoneMatrix WorldMatrix(Entity e, int depth = 0, HashSet<Entity>? visited = null)
         {
             if (e.MapAttachment is not { } attachment || e.Aiment is not { IsFreed: false } parent)
+                return ModelMatrix(e);
+            if (depth >= MaxAttachmentDepth)
+                return ModelMatrix(e);
+            if (depth == 0)
+            {
+                // Zero-alloc fast path for single-level attachments (common case): only track cycles when nested.
+                if (parent.MapAttachment is null || parent.Aiment is not { IsFreed: false })
+                    return BoneMatrix.Concat(ParentMatrix(parent, attachment.Tag, 1, null), attachment.Local);
+                if (ReferenceEquals(parent, e))
+                    return ModelMatrix(e);
+                visited = new HashSet<Entity>(ReferenceEqualityComparer.Instance) { e };
+            }
+            else
+            {
+                visited ??= new HashSet<Entity>(ReferenceEqualityComparer.Instance);
+                if (!visited.Add(e))
+                    return ModelMatrix(e);
+            }
+            return BoneMatrix.Concat(ParentMatrix(parent, attachment.Tag, depth + 1, visited), attachment.Local);
+        }
+
+        private static BoneMatrix ParentMatrix(Entity parent, string tag, int depth, HashSet<Entity>? visited)
+        {
+            BoneMatrix parentWorld = WorldMatrix(parent, depth, visited);
+            if (tag.Length != 0 && Api.Services is not null
+                && Api.Models.TryGetTag(parent, tag, out var origin, out var f, out var r, out var u))
+            {
+                var tagWorld = new BoneMatrix(f, -r, u, origin);
+                if (parent.MapAttachment is null)
+                    return tagWorld;
+                // TryGetTag computes the tag relative to parent's own Origin/Angles; lift it onto parentWorld
+                // when the parent itself rides a FOLLOW_ATTACH ancestor.
+                var tagLocal = BoneMatrix.Concat(ModelMatrix(parent).InverseOrthonormal(), tagWorld);
+                return BoneMatrix.Concat(parentWorld, tagLocal);
+            }
+            return parentWorld;
+        }
+
+        /// <summary>Sample attachments after all movers advance, including parents later in the BSP lump and
+        /// nested FOLLOW_ATTACH chains. Compose axes before converting back to wire angles. Darkzone mounts a
+        /// yawed gear on a pitch axis.</summary>
+        public static (Vector3 Origin, Vector3 Angles) RenderPose(Entity e)
+        {
+            if (e.MapAttachment is null || e.Aiment is not { IsFreed: false })
                 return (e.Origin, e.Angles);
-            var world = BoneMatrix.Concat(ParentMatrix(parent, attachment.Tag), attachment.Local);
+            var world = WorldMatrix(e);
             var angles = world.ToAngles();
             if (EntityRenderAxes.ReversesPitch(e.Model))
                 angles.X = -angles.X;

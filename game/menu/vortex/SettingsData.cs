@@ -236,7 +236,7 @@ public sealed partial class SettingsPage
             S.Slide("Shoulder offset", "chase_right", 0f, 48f, 2f, "How far to the side the camera is. At 0 it is straight behind you.", Units).If("chase_active"),
             S.Choice("Shoulder", "chase_shoulder", "The side the camera looks past. There is a key to swap it during a match.", ("Left", "-1"), ("Right", "1")).If(() => !Eyes() && S.Num("chase_right") != 0f),
             S.Toggle("Shots go to the crosshair", "chase_aim_converge", "The crosshair stays in the middle and your shots meet it. Off moves the crosshair to where the shot goes.").If("chase_active"),
-            S.Toggle("Mark blocked shots", "chase_muzzle_indicator", "Shows where a corner next to you would stop a shot that the camera can see past.").If(() => !Eyes() && S.Num("chase_aim_converge") != 0f),
+            S.Toggle("Move crosshair when blocked", "chase_muzzle_indicator", "Moves the crosshair to where a corner next to you would stop a shot that the camera can see past.").If(() => !Eyes() && S.Num("chase_aim_converge") != 0f),
             S.Toggle("Smooth camera", "chase_smooth", "Eases out again after a wall pushed the camera in. Turning is never slowed.").If("chase_active"),
             S.Toggle("Moves with speed", "chase_dynamic_fov", "The camera falls back and widens a little when you go fast.").If("chase_active"),
             S.Toggle("See through yourself", "chase_smart_fade", "Fades your character when a wall pushes the camera against it.").If("chase_active"),

@@ -9345,15 +9345,15 @@ public sealed partial class NetGame : Node3D
         m.AmmoCells = inv.Cells;
         m.AmmoFuel = inv.Fuel;
         m.OwnedWeaponSet = new WepSet { Bits = inv.WeaponBits };
-        m.UnlimitedAmmo = inv.UnlimitedAmmo;
-        m.Items = inv.ItemFlags; // STAT_ITEMS: the powerups panel's jetpack / fuel-regen / superweapon rows
+        m.Items = inv.ItemFlags; // STAT_ITEMS: IT_UNLIMITED_AMMO + powerups item rows (jetpack / fuel-regen / superweapon)
+        if (inv.UnlimitedAmmo)
+            m.UnlimitedAmmo = true;
         m.ActiveWeaponId = _client.ActiveWeaponId;
         m.SwitchWeaponId = _client.ActiveWeaponId;
 
         // Team + packed clientcolors for the team/shirt/pants-colored HUD elements (dock tint, panel bg_color_team):
-        // the team from the networked scoreboard row, the colors from our own entity slice (now that the server
-        // sends it). Without these the dock/shirt/pants resolve palette-0 white instead of the profile/team color.
-        m.Team = LocalShownamesTeam();
+        // the viewed player's team (self, or followed spectatee; Teams.None while free-fly observing) and own colors.
+        m.Team = LocalHudTeam();
         m.ClientColors = _client.LocalState?.Colors ?? m.ClientColors;
 
         // Predicted pose for the physics/strafe panels + the crosshair's Player.Origin/Angles reads.
@@ -9465,8 +9465,6 @@ public sealed partial class NetGame : Node3D
     private ChaseAimState? _chaseAim;
     private ulong _chaseAimUntil;             // milliseconds; commands sent before then carry the converged aim
     private NVec3? _muzzleBlockedAt;          // where the level stops the shot short of the crosshair's target
-    private float _muzzleCheckedAt = -1f;
-    private const float MuzzleCheckInterval = 1f / 40f; // a trace of its own, so not on every frame of a fast display
     private readonly List<AimHull> _aimHulls = new();
 
     /// <summary>Collect the boxes of everything <paramref name="shooterId"/> could hit, where this frame draws it:
@@ -9520,9 +9518,8 @@ public sealed partial class NetGame : Node3D
 
         if (_cvChaseMuzzleIndicator == 0f)
             _muzzleBlockedAt = null;
-        else if (MathF.Abs(_renderClock - _muzzleCheckedAt) >= MuzzleCheckInterval)
+        else
         {
-            _muzzleCheckedAt = _renderClock;
             NVec3 shot = CrosshairTrace.TraceSegmentInViewerFrame(eye, target, MoveFilter.NoMonsters, LocalServerPlayer, warpzones);
             _muzzleBlockedAt = ChaseAim.MuzzleBlocked(eye, forward, shot, seen) ? shot : null;
         }
@@ -9554,13 +9551,12 @@ public sealed partial class NetGame : Node3D
             crosshair.Visible = show;
         }
         // With the aim converged the crosshair stays at the centre and means what it does in first person, so the
-        // true-aim test runs on the ray the shot will take.
+        // true-aim test runs on the ray the shot will take. When a near wall blocks the shot, the primary crosshair
+        // moves smoothly to that wall hit instead of adding a second crosshair.
         bool converged = _chaseAim is not null;
         crosshair.ClassicChase = classicChase && !converged;
         crosshair.AimOrigin = _chaseAim?.Eye ?? _view.RenderedEyeQuake;
         crosshair.AimForward = _chaseAim?.Forward ?? _view.RenderedForwardQuake;
-        crosshair.SetMuzzleBlockedPoint(show && converged && _muzzleBlockedAt is { } wall
-            && CrosshairTrace.ProjectToScreen(_camera, wall, out Vector2 mark) ? mark : null);
 
         bool drawn = show && crosshair.NormalCrosshairEnabled();
         bool projectChase = drawn && !converged && classicChase && _view.ChaseActive && _cvCrosshairChase != 0f;
@@ -9601,14 +9597,17 @@ public sealed partial class NetGame : Node3D
         }
 
         NVec3 forward = _view.RenderedForwardQuake;
-        Vector2? aimPoint = null;
-        if (projectChase)
-        {
-            NVec3 impact = CrosshairTrace.ChaseImpact(body, viewHeight, forward,
+        NVec3? classicImpact = projectChase
+            ? CrosshairTrace.ChaseImpact(body, viewHeight, forward,
                 GatherAimHulls(viewedId, followId != 0 ? team : LocalShownamesTeam()),
-                _view.MapWarpzones ?? WarpzoneTrace.AmbientManager);
-            if (CrosshairTrace.ProjectToScreen(_camera, impact, out Vector2 point)) aimPoint = point;
-        }
+                _view.MapWarpzones ?? WarpzoneTrace.AmbientManager)
+            : null;
+        NVec3? crosshairWorld = drawn
+            ? ChaseAim.ResolveCrosshairWorldPoint(converged, projectChase, classicImpact, _muzzleBlockedAt)
+            : null;
+        Vector2? aimPoint = crosshairWorld is { } worldPt && CrosshairTrace.ProjectToScreen(_camera, worldPt, out Vector2 point)
+            ? point
+            : null;
         crosshair.SetChaseScreenPoint(aimPoint);
 
         float alpha = _cvCrosshairChaseAlpha;
@@ -10383,6 +10382,27 @@ public sealed partial class NetGame : Node3D
             foreach (VortexArena.Net.ScoreRowWire row in sb.Rows)
                 if (row.NetId == localId)
                     return row.Team;
+        return Teams.None;
+    }
+
+    private int LocalHudTeam()
+    {
+        if (_client is null)
+            return Teams.None;
+        if (_client.IsObserving && _client.SpectatingNetId == 0)
+            return Teams.None;
+
+        int targetId = _client.SpectatingNetId > 0 ? _client.SpectatingNetId : _client.LocalNetId;
+        if (_client.LatestScoreboard is { } sb)
+        {
+            foreach (VortexArena.Net.ScoreRowWire row in sb.Rows)
+                if (row.NetId == targetId)
+                    return row.Team;
+        }
+        if (_client.SpectatingNetId > 0 && _client.TryGetViewedState(_client.SpectatingNetId, out var followed))
+            return followed.Colormap;
+        if (_client.LocalState is { } own)
+            return own.Colormap;
         return Teams.None;
     }
 
@@ -11346,16 +11366,8 @@ public sealed partial class NetGame : Node3D
             var inv = _client.LocalInventory;
             owned = w.RegistryId >= 0 && w.RegistryId < 64 && (inv.WeaponBits & (1UL << w.RegistryId)) != 0;
             equipped = _client.ActiveWeaponId == w.RegistryId;
-            unlimited = inv.UnlimitedAmmo;
-            ammo = ammoType switch
-            {
-                ResourceType.Shells => inv.Shells,
-                ResourceType.Bullets => inv.Bullets,
-                ResourceType.Rockets => inv.Rockets,
-                ResourceType.Cells => inv.Cells,
-                ResourceType.Fuel => inv.Fuel,
-                _ => 0f,
-            };
+            unlimited = inv.HasUnlimitedAmmo;
+            ammo = inv.GetReserve(ammoType);
         }
         else if (_fullHud?.Weapons.Player is { } p)
         {
@@ -11371,7 +11383,6 @@ public sealed partial class NetGame : Node3D
             unlimited = false;
         }
 
-        bool showAmmo = ammoType != ResourceType.None;
         float full = _sharedCvars is not null
             ? ammoType switch
             {
@@ -11390,10 +11401,11 @@ public sealed partial class NetGame : Node3D
                 ResourceType.Fuel => 100f,
                 _ => 60f,
             };
-        if (full <= 0f) full = 60f;
-        bool hasAmmo = !showAmmo || unlimited || ammo > 0f;
-        float frac = !showAmmo || unlimited ? 1f : Mathf.Clamp(ammo / full, 0f, 1f);
-        return new VortexArena.Game.Hud.WheelSlotState(owned, equipped, hasAmmo, frac, Mathf.FloorToInt(ammo), showAmmo, unlimited);
+        VortexArena.Engine.Hud.WeaponWheelAmmoStatus ammoState =
+            VortexArena.Engine.Hud.AmmoWeaponsHudHelper.ResolveWeaponWheelAmmo(ammoType, ammo, full, unlimited);
+        return new VortexArena.Game.Hud.WheelSlotState(
+            owned, equipped, ammoState.HasAmmo, ammoState.AmmoFraction,
+            ammoState.AmmoCount, ammoState.ShowAmmo, ammoState.UnlimitedAmmo);
     }
 
     public bool HandleHudOverlayEscape()

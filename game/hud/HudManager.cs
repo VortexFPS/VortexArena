@@ -419,21 +419,10 @@ public partial class Hud : CanvasLayer
             Notify.SetIntermission(Intermission);
         }
 
-        // Drive the HUD dock background (QC HUD_Main dock block): it draws at hud_dock_alpha * hud_fade_alpha,
-        // tinted by the local team color when hud_dock_color_team + teamplay. Self-blanks while hud_dock is off.
-        if (Dock is not null)
-        {
-            Dock.HudFadeAlpha = fade;
-            Dock.TeamColor = Player is { } dp && VortexArena.Common.Gameplay.Scoring.GameScores.Teamplay
-                ? HudDock.TeamRgb((int)dp.Team)
-                : (Color?)null;
-            Dock.TickFrame(delta);
-        }
-
         // Resolve the local player's colormap shirt/pants + team colors once per frame (QC HUD_Panel_GetColor's
-        // "shirt"/"pants"/"team" literals read _cl_color = clientcolors = 16*shirt+pants). Fed to the static so any
-        // panel's hud_panel_<id>_bg_color and the dock's hud_dock_color can tint to the player's own colors. Null
-        // when there is no local player (pre-spawn / pure --connect) — the literals then fall back to inherit.
+        // "shirt"/"pants"/"team" literals + hud_panel_bg_color_team). In teamplay, free-fly observers reset to
+        // neutral (null), while players and spectators following a player inherit that player's team color.
+        Color? localTeamColor = null;
         if (Player is { } cp)
         {
             int cm = cp.ClientColors;
@@ -443,12 +432,24 @@ public partial class Hud : CanvasLayer
                 cm & 0x0F, isPants: true, (float)_shakeClock);
             HudPanel.LocalShirtColor = new Color(sh.r, sh.g, sh.b);
             HudPanel.LocalPantsColor = new Color(pa.r, pa.g, pa.b);
-            HudPanel.LocalTeamColor = VortexArena.Common.Gameplay.Scoring.GameScores.Teamplay
-                ? HudDock.TeamRgb((int)cp.Team) : (Color?)null;
+            int hudTeam = VortexArena.Common.Gameplay.Scoring.GameScores.Teamplay && !Observing
+                ? (int)(cp.Spectatee?.Team ?? cp.Team)
+                : Teams.None;
+            localTeamColor = HudDock.TryTeamRgb(hudTeam, out Color tc) ? tc : (Color?)null;
+            HudPanel.LocalTeamColor = localTeamColor;
         }
         else
         {
             HudPanel.LocalShirtColor = HudPanel.LocalPantsColor = HudPanel.LocalTeamColor = null;
+        }
+
+        // Drive the HUD dock background (QC HUD_Main dock block): it draws at hud_dock_alpha * hud_fade_alpha,
+        // tinted by the local team color when hud_dock_color_team + teamplay. Self-blanks while hud_dock is off.
+        if (Dock is not null)
+        {
+            Dock.HudFadeAlpha = fade;
+            Dock.TeamColor = localTeamColor;
+            Dock.TickFrame(delta);
         }
 
         // Damage-keyed whole-HUD shake (QC Hud_Dynamic_Frame): nudge the HUD root by the per-frame shake offset.

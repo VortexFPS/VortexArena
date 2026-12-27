@@ -192,7 +192,7 @@ public sealed class OkHmg : Weapon
             // QC W_OverkillHeavyMachineGun_Attack_Auto: re-fire only while ATCK is held (else w_ready) and ammo
             // remains; the superweapon gate is enforced at AttackAuto's entry (it switches away in QC), so route
             // the re-fire through AttackAuto rather than duplicating the gate here.
-            if (s2.ButtonAttack && pl.GetResource(AmmoType) >= Cvars.Ammo)
+            if (s2.ButtonAttack && (HasUnlimitedAmmo(pl) || pl.GetResource(AmmoType) >= Cvars.Ammo))
                 AttackAuto(pl, sl, s2);
             else
                 s2.State = WeaponFireState.Ready;

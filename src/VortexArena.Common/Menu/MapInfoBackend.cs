@@ -98,7 +98,7 @@ public sealed class MapInfo
         if (cvars.GetFloat("g_melee_only") == 0 || cvars.GetFloat("g_pickup_items") == 0 ||
             mode is "rc" or "cts" or "nb" or "ca" or "freezetag" or "lms" ||
             cvars.GetFloat("g_instagib") != 0 || cvars.GetFloat("g_overkill") != 0 ||
-            cvars.GetFloat("g_nix") != 0 || cvars.GetFloat("g_weaponarena") != 0)
+            cvars.GetFloat("g_nix") != 0 || Gameplay.SpawnSystem.IsWeaponArena(cvars.GetString("g_weaponarena")))
             return MapFeatures.None;
         return MapFeatures.Weapons;
     }

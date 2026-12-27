@@ -71,7 +71,7 @@ public static class ClientSettings
         c.Register("chase_zoom_pullin", "1", save, "zooming moves the third-person camera closer over the shoulder");
         c.Register("chase_zoom_firstperson", "0", save, "zooming switches from third to first person for as long as it lasts");
         c.Register("chase_aim_converge", "1", save, "in third person, shots go to the point under the crosshair in the middle of the screen; 0 moves the crosshair to where the shot goes instead, as in Xonotic");
-        c.Register("chase_muzzle_indicator", "1", save, "in third person, mark the place where a wall you can see past would stop your shot (needs chase_aim_converge)");
+        c.Register("chase_muzzle_indicator", "1", save, "in third person, move the crosshair to where a wall you can see past would stop your shot (needs chase_aim_converge)");
         c.Register("chase_smart_fade", "1", save, "in third person, fade your character to crosshair_chase_playeralpha when a wall pushes the camera against it");
         c.Register("r_drawexteriormodel", "0", save, "your own body in first person: 0 is not there, 1 throws a shadow, 2 is drawn in full (it will cover part of the view)");
     }

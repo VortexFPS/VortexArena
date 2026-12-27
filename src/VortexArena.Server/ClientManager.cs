@@ -822,6 +822,7 @@ public sealed class ClientManager
         spectator.SetResourceExplicit(ResourceType.Rockets, target.GetResource(ResourceType.Rockets));
         spectator.SetResourceExplicit(ResourceType.Cells, target.GetResource(ResourceType.Cells));
         spectator.SetResourceExplicit(ResourceType.Fuel, target.GetResource(ResourceType.Fuel));
+        spectator.Items = target.Items; // QC client.qc:1800 this.items = spectatee.items (IT_UNLIMITED_AMMO, jetpack, etc.)
         spectator.ActiveWeaponId = target.ActiveWeaponId;
         spectator.SwitchWeaponId = target.SwitchWeaponId;
         spectator.OwnedWeaponSet = target.OwnedWeaponSet;   // WepSet is a bit-struct — plain value copy

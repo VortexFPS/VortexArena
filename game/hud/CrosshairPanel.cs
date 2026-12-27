@@ -4,7 +4,9 @@ using VortexArena.Common.Framework;
 using VortexArena.Common.Gameplay;
 using VortexArena.Common.Math;
 using VortexArena.Common.Services;
+using VortexArena.Engine.Simulation;
 using VortexArena.Game.Client;
+using NVec2 = System.Numerics.Vector2;
 using NVec3 = System.Numerics.Vector3;
 
 namespace VortexArena.Game.Hud;
@@ -274,8 +276,9 @@ public partial class CrosshairPanel : HudPanel
         AddChild(layer);
     }
 
-    // The net view projects the chase impact in viewport coordinates.
+    // The net view projects the chase impact (or 3P obstructed-shot wall hit) in viewport coordinates.
     private Vector2? _chaseScreenPoint;
+    private Vector2 _chaseScreenOffset;
     internal bool ClassicChase { get; set; }
 
     internal void SetChaseScreenPoint(Vector2? point)
@@ -286,30 +289,6 @@ public partial class CrosshairPanel : HudPanel
         QueueRedraw();
     }
 
-    // The wall the player's own shot stops at, when the shoulder camera's crosshair is on something past it.
-    private Vector2? _muzzleBlockedPoint;
-
-    /// <summary>Where on screen (viewport coordinates) the shot is blocked, or null when it reaches the crosshair.</summary>
-    internal void SetMuzzleBlockedPoint(Vector2? point)
-    {
-        if (_muzzleBlockedPoint == point)
-            return;
-        _muzzleBlockedPoint = point;
-        QueueRedraw();
-    }
-
-    private void DrawMuzzleBlocked(Vector2 point, float alpha)
-    {
-        Vector2 at = GetGlobalTransformWithCanvas().AffineInverse() * point;
-        var tint = new Color(1f, 0.45f, 0.2f, 0.75f * Mathf.Clamp(alpha, 0f, 1f));
-        var edge = new Color(0f, 0f, 0f, tint.A * 0.5f);
-        const float radius = 8f, arm = 3.5f;
-        DrawArc(at, radius, 0f, Mathf.Tau, 32, edge, 3.5f, true);
-        DrawArc(at, radius, 0f, Mathf.Tau, 32, tint, 1.5f, true);
-        DrawLine(at + new Vector2(-arm, -arm), at + new Vector2(arm, arm), tint, 1.5f, true);
-        DrawLine(at + new Vector2(-arm, arm), at + new Vector2(arm, -arm), tint, 1.5f, true);
-    }
-
     internal void ResetCrosshairTransition()
     {
         _crossPrev = _lastResolved = null;
@@ -317,6 +296,8 @@ public partial class CrosshairPanel : HudPanel
         _smoothSeeded = _ringPrev = _trueAimHaveCache = false;
         _resolvedCrosshairValid = false;
         _resolvedCrosshairTex = null;
+        _chaseScreenPoint = null;
+        _chaseScreenOffset = Vector2.Zero;
     }
 
     // ---- T21: weapon-switch cross-fade (QC wcross_name_changestarttime / changedonetime) ----
@@ -578,6 +559,23 @@ public partial class CrosshairPanel : HudPanel
             dirty = true;
         }
 
+        // Smoothly glide the primary crosshair between viewport center and the projected 3P impact /
+        // obstruction point (never drawing a secondary crosshair). Snaps cleanly at < 0.25 px so idle
+        // 1P and unobstructed 3P crosshairs do zero extra redraws.
+        Vector2 targetOffset = Vector2.Zero;
+        if (_chaseScreenPoint is { } chasePoint)
+            targetOffset = (GetGlobalTransformWithCanvas().AffineInverse() * chasePoint) - (Size2 * 0.5f);
+        NVec2 nextOffset = ChaseAim.SmoothCrosshairOffset(
+            new NVec2(_chaseScreenOffset.X, _chaseScreenOffset.Y),
+            new NVec2(targetOffset.X, targetOffset.Y),
+            dt);
+        var smoothed = new Vector2(nextOffset.X, nextOffset.Y);
+        if (smoothed != _chaseScreenOffset)
+        {
+            _chaseScreenOffset = smoothed;
+            dirty = true;
+        }
+
         // QC runs the true-aim classifier after the normal crosshair draw guards.
         ShotType newShot = ComputeShotType();
         if (newShot != ShotResult)
@@ -716,10 +714,7 @@ public partial class CrosshairPanel : HudPanel
         if (!NormalCrosshairEnabled())
             return;
 
-        if (_muzzleBlockedPoint is { } blocked)
-            DrawMuzzleBlocked(blocked, GlobalF("crosshair_alpha", Color.A));
-        if (_chaseScreenPoint is { } point)
-            center = GetGlobalTransformWithCanvas().AffineInverse() * point;
+        center += _chaseScreenOffset;
 
         Weapon? weapon = ActiveWeapon();
         float baseAlpha = GlobalF("crosshair_alpha", Color.A);

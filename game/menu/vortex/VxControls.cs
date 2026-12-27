@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using Godot;
+using VortexArena.Common.Gameplay;
 using VortexArena.Common.Menu;
 
 namespace VortexArena.Game.Menu.Vortex;
@@ -275,6 +276,26 @@ public static class VxPaint
         on.DrawRect(box, new Color(Vx.Solid, 1f).Lerp(new Color(Vx.Blue, 1f), SelectedTint));
         on.DrawRect(box.Grow(-0.5f), Vx.A(Vx.Blue, 0.7f), false, 1f);
         on.DrawRect(new Rect2(box.Position, new Vector2(Vx.L(5), box.Size.Y)), Vx.Blue);
+    }
+
+    private static readonly Color TeamPink = new("ff7ad1");
+
+    /// <summary>A team's colour on the scoreboard and in the menus.</summary>
+    public static Color TeamTone(int team) => team switch
+    {
+        Teams.Red => Vx.Red, Teams.Blue => Vx.BlueTeam, Teams.Yellow => Vx.Amber, Teams.Pink => TeamPink, _ => Vx.Muted,
+    };
+
+    /// <summary>A team's mark. Each has a shape as well as a colour: a diamond, a circle, a triangle, a square.</summary>
+    public static void TeamMark(CanvasItem on, int team, Vector2 c, float r, Color tone)
+    {
+        switch (team)
+        {
+            case Teams.Red: on.DrawColoredPolygon(new[] { c + new Vector2(0f, -r), c + new Vector2(r, 0f), c + new Vector2(0f, r), c + new Vector2(-r, 0f) }, tone); break;
+            case Teams.Blue: on.DrawCircle(c, r * 0.86f, tone, true, -1f, true); break;
+            case Teams.Yellow: on.DrawColoredPolygon(new[] { c + new Vector2(0f, -r), c + new Vector2(r, r * 0.8f), c + new Vector2(-r, r * 0.8f) }, tone); break;
+            case Teams.Pink: on.DrawRect(new Rect2(c - new Vector2(r, r) * 0.8f, new Vector2(r, r) * 1.6f), tone); break;
+        }
     }
 
     /// <summary>A picture cropped to fill a box.</summary>

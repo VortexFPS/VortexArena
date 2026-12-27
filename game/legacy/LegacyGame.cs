@@ -224,6 +224,53 @@ public partial class LegacyGame : Node
     public (string Map, string Gametype, string Server) MatchInfo =>
         (_session?.State.WorldBaseName ?? "", ProgramGametype(), IsLocal || DemoPath is { Length: > 0 } ? "" : Address);
 
+    /// <summary>The match as the menus over it show it: the engine's own scoreboard, and what the server's client program
+    /// says about the teams and the clock. A legacy server names no team scores here, so those stay unknown.</summary>
+    public VortexArena.Common.Menu.MatchSnapshot MatchSnapshot()
+    {
+        const int spectatorFrags = -666;
+        (string map, string gametype, string server) = MatchInfo;
+        bool teamplay = IsTeamplay, watchingOnly = IsSpectating, warmup = IsWarmup;
+        var players = new List<VortexArena.Common.Menu.MatchPlayer>();
+        int localTeam = 0, watchers = 0;
+        string watching = "";
+        float clock = -1f;
+        if (_session?.State is { } state)
+        {
+            int followed = watchingOnly && ProgramGlobal("spectatee_status") is > 0f and var status ? (int)status : 0;
+            for (int i = 0; i < state.MaxClients && i < state.Scores.Length; i++)
+            {
+                if (string.IsNullOrWhiteSpace(state.Scores[i].Name)) continue;
+                string name = VortexArena.Engine.Console.ChatMentions.Plain(state.Scores[i].Name);
+                // With teams the server gives everyone the colours of theirs: the lower half is the team's number.
+                int team = teamplay ? state.Scores[i].Colors & 15 : 0;
+                bool own = i + 1 == state.PlayerEntity, watcher = state.Scores[i].Frags == spectatorFrags;
+                if (watcher) watchers++;
+                else if (own && !watchingOnly) localTeam = team;
+                if (i + 1 == followed && !own) watching = name;
+                // The engine's ping of a bot is 0.
+                players.Add(new(name, team, watcher, state.Scores[i].Frags, state.Scores[i].Ping > 0 ? state.Scores[i].Ping : -1, own));
+            }
+            clock = ProgramClock((float)state.Time, warmup);
+        }
+        return new VortexArena.Common.Menu.MatchSnapshot
+        {
+            Map = map, Gametype = gametype, Server = server, ClockSeconds = clock,
+            Teamplay = teamplay, Warmup = warmup, Spectating = watchingOnly, Recording = DemoPath is { Length: > 0 },
+            Teams = teamplay ? VortexArena.Common.Menu.MatchSnapshot.CountTeams([], players, TeamsAvailableMask) : [],
+            Players = players.Count - watchers, Watchers = watchers, LocalTeam = localTeam, Watching = watching,
+        };
+    }
+
+    // common/stats.qh: each stat is a global g_stat_NAME of the client program. Without them there is no clock to show.
+    private float ProgramClock(float now, bool warmup)
+    {
+        if (ProgramGlobal("g_stat_GAMESTARTTIME") is not { } start) return -1f;
+        float limit = warmup ? ProgramGlobal("g_stat_WARMUP_TIMELIMIT") ?? 0f : (ProgramGlobal("g_stat_TIMELIMIT") ?? 0f) * 60f;
+        float shown = limit > 0f ? Math.Clamp(MathF.Ceiling(start + limit - now), 0f, limit) : MathF.Floor(now - start);
+        return float.IsFinite(shown) ? Math.Max(0f, shown) : -1f;
+    }
+
     // main.qh "entity gametype": the registered mode the server told the program; its .mdl is the short name ("ctf").
     private string ProgramGametype()
     {

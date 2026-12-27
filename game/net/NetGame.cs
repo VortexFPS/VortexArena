@@ -540,6 +540,47 @@ public sealed partial class NetGame : Node3D
         ? (c.ServerMapName, c.ServerGametype, _isListenServer ? "" : ChatFormatting.StripColorCodes(c.ServerName))
         : (_map, _gametype, "");
 
+    /// <summary>The match as the menus over it show it. Everything here comes from what every client is sent, except the
+    /// team lock, the balance rule and the player limit, which only the client of the host itself can look up.</summary>
+    public VortexArena.Common.Menu.MatchSnapshot MatchSnapshot()
+    {
+        (string map, string gametype, string server) = MatchInfo;
+        var players = new System.Collections.Generic.List<VortexArena.Common.Menu.MatchPlayer>();
+        var teams = new System.Collections.Generic.List<(int, int?)>();
+        int local = _client?.LocalNetId ?? 0, followed = _client?.SpectatingNetId ?? 0, localTeam = 0, watchers = 0;
+        string watching = "";
+        if (_client?.LatestScoreboard is { } board)
+        {
+            var fields = VortexArena.Common.Gameplay.Scoring.GameScores.NetworkedFields;
+            int primary = 0;
+            for (int i = 0; i < fields.Count; i++)
+                if (ReferenceEquals(fields[i], VortexArena.Common.Gameplay.Scoring.GameScores.Primary)) { primary = i; break; }
+            foreach (ScoreRowWire row in board.Rows)
+            {
+                string name = VortexArena.Engine.Console.ChatMentions.Plain(row.Name);
+                bool own = row.NetId == local;
+                if (row.IsSpectator) watchers++;
+                else if (own && !IsSpectating) localTeam = row.Team;
+                if (followed != 0 && row.NetId == followed) watching = name;
+                players.Add(new(name, row.Team, row.IsSpectator, row.Columns is { } c && primary < c.Length ? c[primary] : 0, row.PingMs, own));
+            }
+            foreach ((int team, int score) in board.Teams) teams.Add((team, score));
+        }
+        bool remaining = false;
+        int clock = _fullHud?.Timer?.ClockSeconds(out remaining, out _) ?? -1;
+        return new VortexArena.Common.Menu.MatchSnapshot
+        {
+            Map = map, Gametype = gametype, Server = server, ClockSeconds = clock,
+            Teamplay = IsTeamplay, Warmup = IsWarmup, Spectating = IsSpectating, Recording = IsRecording,
+            Teams = IsTeamplay ? VortexArena.Common.Menu.MatchSnapshot.CountTeams(teams, players) : [],
+            Players = players.Count - watchers, Watchers = watchers,
+            LocalTeam = IsTeamplay ? localTeam : 0, Watching = watching,
+            TeamsLocked = _serverWorld?.TeamsLocked ?? false,
+            KeepsBalance = _serverWorld is { } world ? world.Services.Cvars.GetFloat("g_balance_teams_prevent_imbalance") != 0f : null,
+            PlayerLimit = _serverWorld?.GetPlayerLimit() ?? 0,
+        };
+    }
+
     /// <summary>The match has reached intermission (the networked flag). QC never auto-pauses then
     /// (<c>sv_autopause &amp;&amp; !intermission_running</c>), so the scoreboard runs on to the next map.</summary>
     public bool InIntermission => _client?.MatchIntermission ?? false;

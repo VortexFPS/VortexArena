@@ -600,6 +600,7 @@ public sealed partial class SettingsPage
                 Host.Ask("Reset all settings?", "Every setting returns to how it came. Your current config is saved to backup.cfg first.",
                     ("Reset everything", () => MenuState.FactoryReset()),
                     ("Keep mine", () => { }))),
+            S.Button("Import from Xonotic…", "Brings over your settings, keys, favorite servers and identity key.", () => Host.Go("migrate")),
         };
     }
 }

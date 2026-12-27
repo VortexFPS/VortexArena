@@ -4214,7 +4214,7 @@ public sealed partial class NetGame : Node3D
         _viewModel.FireOutside = FireOutside;
         _render.OwnShotStart = StartShotAtGun;
         _render.Projectiles.ShotMuzzle = projectile => OutsideShooterId() is var id and > 0
-            && _client.TryGetRemoteState(projectile.Index, out NetEntityState shot) && shot.Owner == id
+            && _client is not null && _client.TryGetRemoteState(projectile.Index, out NetEntityState shot) && shot.Owner == id
             && TryGetOutsideGun(out NVec3 muzzle, out _) ? muzzle : null;
         _camera.AddChild(_viewModel);
         _render.ViewModel = _viewModel;

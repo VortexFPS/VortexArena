@@ -59,15 +59,14 @@ internal sealed partial class HeroPreview : Node, IPosableHero
     private Hero? _hero;
     private MenuStage.HeroKey _wanted, _loading;
     private Task<MenuStage.HeroLoad>? _work;
-    private int _color;
-    private byte _hat, _cape;
+    private int _color, _hat, _cape;
     private bool _pending, _released;
 
     /// <summary>Whether there is a renderer to draw with, and game data to draw.</summary>
     public static bool Possible => MenuState.Vfs is not null && DisplayServer.GetName() != "headless";
 
     public HeroStance Stance => _stance.Stance;
-    public bool HeroHasOwnHat => _hero is { Model.HasOwnHat: true };
+    public bool HeroHasOwnHat => _hero is { Model.TakesHat: false };
 
     /// <summary>The player is there to be seen. Until then the page shows the model's still picture.</summary>
     public bool Live => !_released && _hero is not null && _policy.Shown;
@@ -185,7 +184,7 @@ internal sealed partial class HeroPreview : Node, IPosableHero
     }
 
     /// <summary>Another color, hat or cape alone changes the model that is there; nothing is loaded for it.</summary>
-    public void SetHeroPreview(string model, int skin, int color, byte hat = 0, byte cape = 0)
+    public void SetHeroPreview(string model, int skin, int color, int hat = 0, int cape = 0)
     {
         if (_released) return;
         _color = color;

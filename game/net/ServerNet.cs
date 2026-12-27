@@ -3782,8 +3782,9 @@ public sealed class ServerNet : IDisposable
                     _entityScratch[brushId] = brush;
                 continue;
             }
-            // Keep the model name for respawn, but remove the broken prop from client snapshots.
-            if (e.ClassName is "misc_breakablemodel" or "func_breakable" && e.MoverState == Breakable.StateBroken)
+            // Keep the model name for respawn; only drop broken breakables when they have no valid mdl_dead wreck model.
+            if (e.ClassName is "misc_breakablemodel" or "func_breakable" && e.MoverState == Breakable.StateBroken
+                && !(Breakable.HasDeadModel(e.MdlDead) && e.Model == e.MdlDead))
                 continue;
             if (e.PhysNetSuppressed)
                 continue;                          // QC setSendEntity(func_null): physical_items hid this item
@@ -3911,7 +3912,10 @@ public sealed class ServerNet : IDisposable
                 s.OrbRadius = (int)(e.Maxs.X * 2f);
             }
             _entityScratch[netId] = s;
-            _entityBounds[netId] = RelevanceBounds(modelOrigin, e.Mins, e.Maxs);
+            (NVec3 relMins, NVec3 relMaxs) = modelAngles != NVec3.Zero && (e.Mins != NVec3.Zero || e.Maxs != NVec3.Zero)
+                ? VortexArena.Common.Gameplay.MapMover.RotationBounds(e.Mins, e.Maxs, modelAngles, default)
+                : (e.Mins, e.Maxs);
+            _entityBounds[netId] = RelevanceBounds(modelOrigin, relMins, relMaxs);
         }
 
         // Prune antilag rings for monsters/nades/vehicles that died/expired since last frame (recording was

@@ -178,26 +178,42 @@ public sealed class EntityService : IEntityService, TraceService.IEntityProvider
         e.Model = model;
         e.ModelIndex = Models?.IndexOf(model) ?? 0;
 
-        if (e.Solid == Solid.Bsp && Models is not null && MeshModels?.Get(model) is { } mesh)
+        if ((e.Solid == Solid.Bsp || e.Solid == Solid.Not) && Models is not null && MeshModels?.Get(model) is { } mesh)
         {
             e.ModelIndex = Models.Register(model, mesh.Mins, mesh.Maxs);
             if (Models.TryGetModel(model, out var external))
                 external.Mesh = mesh;
 
-            // DarkPlaces uses a conservative box for grid queries, then tests the actual triangles.
-            Vector3 extent = Vector3.Max(Vector3.Abs(mesh.Mins), Vector3.Abs(mesh.Maxs));
-            if (e.Angles.X != 0 || e.Angles.Z != 0)
+            float scale = e.ScaleFactor > 0f ? e.ScaleFactor : 1f;
+            Vector3 mins = mesh.Mins * scale;
+            Vector3 maxs = mesh.Maxs * scale;
+
+            if (e.Solid == Solid.Bsp)
             {
-                Vector3 radius = new(extent.Length());
-                SetSize(e, -radius, radius);
+                // DarkPlaces uses a conservative box for grid queries, then tests the actual triangles.
+                Vector3 extent = Vector3.Max(Vector3.Abs(mins), Vector3.Abs(maxs));
+                if (e.Angles.X != 0 || e.Angles.Z != 0)
+                {
+                    Vector3 radius = new(extent.Length());
+                    SetSize(e, -radius, radius);
+                }
+                else if (e.Angles.Y != 0)
+                {
+                    float r = MathF.Sqrt(extent.X * extent.X + extent.Y * extent.Y);
+                    SetSize(e, new(-r, -r, mins.Z), new(r, r, maxs.Z));
+                }
+                else
+                    SetSize(e, mins, maxs);
+                return;
             }
-            else if (e.Angles.Y != 0)
-            {
-                float r = MathF.Sqrt(extent.X * extent.X + extent.Y * extent.Y);
-                SetSize(e, new(-r, -r, mesh.Mins.Z), new(r, r, mesh.Maxs.Z));
-            }
+
+            // Non-solid external model props (e.g. misc_gamemodel / misc_clientmodel / misc_model): populate
+            // scaled model bounds without forcing Solid.Bsp so DropBySpawnflags (ALIGN_BOTTOM / ALIGN_ORIGIN)
+            // and PVS RelevanceBounds see the real prop size instead of zero bounds. Keep explicit mapper mins/maxs.
+            if (e.Mins == Vector3.Zero && e.Maxs == Vector3.Zero)
+                SetSize(e, mins, maxs);
             else
-                SetSize(e, mesh.Mins, mesh.Maxs);
+                LinkEdict(e);
             return;
         }
 
@@ -209,6 +225,14 @@ public sealed class EntityService : IEntityService, TraceService.IEntityProvider
                 e.Mins = def.Mins;
                 e.Maxs = def.Maxs;
                 e.Size = def.Maxs - def.Mins;
+            }
+            else if (e.Solid == Solid.Not && e.Mins == Vector3.Zero && e.Maxs == Vector3.Zero
+                     && (def.Mins != Vector3.Zero || def.Maxs != Vector3.Zero))
+            {
+                float scale = e.ScaleFactor > 0f ? e.ScaleFactor : 1f;
+                e.Mins = def.Mins * scale;
+                e.Maxs = def.Maxs * scale;
+                e.Size = e.Maxs - e.Mins;
             }
         }
         LinkEdict(e);

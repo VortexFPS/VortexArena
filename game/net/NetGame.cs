@@ -244,6 +244,7 @@ public sealed partial class NetGame : Node3D
     private string? _lastServerFog;
     private MapClientVisualSettings _lastServerMapVisualSuggestions;
     private bool _clientMapLoaded;                                         // a pure --connect client has loaded the server's map (render + prediction collision) — one-shot
+    private System.Collections.Generic.List<Entity>? _clientMapTriggers;   // ambient client-prediction teleporters/jumppads spawned on pure remote clients
     private VortexArena.Game.Client.PortalRenderer? _portalRenderer;      // see-through warpzone portal render (listen host)
     private VortexArena.Game.Client.NadeOrbRenderer? _orbRenderer;        // 3D nade orb effect models (heal/ammo/entrap/veil/darkness) — fed by the entity stream, read for the in-orb color flash
     private VortexArena.Game.Client.ShowNamesLayer? _shownamesLayer; // [T68] floating player name + health/armor tags
@@ -3510,12 +3511,24 @@ public sealed partial class NetGame : Node3D
         }
         var brushes = new MapBrushModels();
         using (LoadTimeline.Phase("map.brushes"))
-        foreach (int index in separate)
         {
-            if (_droppedSubmodels?.Contains(index) == true || scriptedSubmodels?.Contains(index) == true)
-                continue;
-            if (MapLoader.BuildInlineMapModel(world, _assets.Assets, _map, index) is { } mesh)
-                brushes.Add(index, mesh);
+            foreach (int index in separate)
+            {
+                if (_droppedSubmodels?.Contains(index) == true || scriptedSubmodels?.Contains(index) == true)
+                    continue;
+                if (MapLoader.BuildInlineMapModel(world, _assets.Assets, _map, index) is { } mesh)
+                    brushes.Add(index, mesh);
+            }
+            foreach (var ent in world.Entities)
+            {
+                if (!ent.TryGetValue("classname", out string? cn)
+                    || cn is not ("func_clientwall" or "func_clientillusionary"))
+                    continue;
+                if (MapEntityFilter.TryGetSubmodelIndex(ent, out int idx) && separate.Contains(idx)
+                    && _droppedSubmodels?.Contains(idx) != true
+                    && VortexArena.Common.Gameplay.WallDistanceFade.TryParse(ent, out var fade))
+                    brushes.AddFade(idx, fade);
+            }
         }
         AddChild(_mapRoot);
         AttachBrushModels(brushes);
@@ -3675,9 +3688,20 @@ public sealed partial class NetGame : Node3D
                     : GeometryInstance3D.ShadowCastingSetting.Off,
             };
             using (LoadTimeline.Phase("map.brushes"))
+            {
                 foreach (var (index, mesh) in Vmap.VmapMapBuilder.BuildSubmodels(_vmapDoc, _assets.Assets, separate,
                     surfaceOptions with { LightmapAtlas = atlas }))
                     brushes.Add(index, mesh);
+                foreach (var ent in _vmapDoc.Entities)
+                {
+                    if (ent.ClassName is not ("func_clientwall" or "func_clientillusionary"))
+                        continue;
+                    if (MapEntityFilter.TryGetSubmodelIndex(ent.Fields, out int idx) && separate.Contains(idx)
+                        && dropped?.Contains(idx) != true
+                        && VortexArena.Common.Gameplay.WallDistanceFade.TryParse(ent.Fields, out var fade))
+                        brushes.AddFade(idx, fade);
+                }
+            }
             AttachBrushModels(brushes);
         }
         AddLiveLights(_mapRoot, _vmapDoc, settings);
@@ -19144,6 +19168,12 @@ public sealed partial class NetGame : Node3D
             es.Pvs = _sharedBspPvs;
             BspCollisionBuilder.RegisterSubmodels(built.Submodels, es.ModelsImpl);
             AttachRemoteBrushCollision(es, built);
+            bool q3compat = _vfs is not null && !string.IsNullOrEmpty(bspPath)
+                && VortexArena.Formats.Bsp.MapInfoCatalog.HasQ3Companion(_vfs, bspPath);
+            VortexArena.Common.Gameplay.CompatRemaps.Q3CompatProvider = () => q3compat;
+            VortexArena.Engine.Simulation.ClientMapTriggers.Remove(_clientMapTriggers);
+            _clientMapTriggers = VortexArena.Engine.Simulation.ClientMapTriggers.Spawn(
+                bsp.Entities, GameMapView.GametypeContext(bsp, _gametype));
         }
 
         // (2) Render the worldmodel + PVS entity-cull + particle/decal collision (the same path the listen server
@@ -19308,6 +19338,10 @@ public sealed partial class NetGame : Node3D
             es.Pvs = SourceVisibility;
             BspCollisionBuilder.RegisterSubmodels(built.Submodels, es.ModelsImpl);
             AttachRemoteBrushCollision(es, built);
+            VortexArena.Common.Gameplay.CompatRemaps.Q3CompatProvider = () => false;
+            VortexArena.Engine.Simulation.ClientMapTriggers.Remove(_clientMapTriggers);
+            _clientMapTriggers = VortexArena.Engine.Simulation.ClientMapTriggers.Spawn(
+                doc, GameMapView.GametypeContext(doc, _gametype));
         }
 
         // (2) Render worldmodel backed by VmapBuildCache (Tier 1 derived + Tier 2 baked check).

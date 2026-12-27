@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using Godot;
+using VortexArena.Common.Gameplay;
 using VortexArena.Net;
 using NVec3 = System.Numerics.Vector3;
 
@@ -19,12 +20,17 @@ internal sealed partial class MapBrushModels : Node3D
         public Aabb WorldAabb = localAabb;
         public bool WorldAabbValid;
         public bool CulledHidden;
+        public bool FadedHidden;
+        public float SnapshotAlpha = 1f;
+        public float LastEffectiveAlpha = 1f;
+        public WallDistanceFade? DistanceFade;
         public NVec3 Origin, Angles;
         public byte Scale;
         public MapBgmModels.ModelFade? Fade;
     }
 
     private readonly Dictionary<string, (ArrayMesh Mesh, Aabb LocalAabb)> _meshes = new();
+    private readonly Dictionary<string, WallDistanceFade> _fades = new();
     private readonly Dictionary<int, Instance> _instances = new();
     private readonly Dictionary<Shader, Shader?> _fadeShaders = new();
     private readonly List<int> _removed = new();
@@ -36,6 +42,14 @@ internal sealed partial class MapBrushModels : Node3D
     internal GeometryInstance3D.ShadowCastingSetting CastShadow { get; init; } = GeometryInstance3D.ShadowCastingSetting.Off;
 
     internal void Add(int index, ArrayMesh mesh) => _meshes.Add($"*{index}", (mesh, mesh.GetAabb()));
+
+    /// <summary>Register authored <c>func_clientwall</c>/<c>func_clientillusionary</c> distance-fade settings
+    /// for inline submodel <c>*index</c>.</summary>
+    internal void AddFade(int index, WallDistanceFade fade)
+    {
+        if (fade.IsActive)
+            _fades[$"*{index}"] = fade;
+    }
 
     /// <summary>Append 1-triangle GPU warmup meshes for every unique surface material used by inline brush
     /// submodels (<c>*1..*N</c> doors, lifts, grates, glass) so their Vulkan pipelines compile during map load
@@ -116,6 +130,8 @@ internal sealed partial class MapBrushModels : Node3D
             instance.Node.Name = $"Brush_{id}";
             instance.Node.Layers = Layers;
             instance.Node.CastShadow = CastShadow;
+            if (_fades.TryGetValue(state.Model, out WallDistanceFade fade))
+                instance.DistanceFade = fade;
             _instances.Add(id, instance);
             AddChild(instance.Node);
             _transformGen++;
@@ -136,9 +152,33 @@ internal sealed partial class MapBrushModels : Node3D
             _transformGen++;
         }
 
-        if (state.Alpha != 0)
+        instance.SnapshotAlpha = state.Alpha == 0 ? 1f : state.Alpha / 255f;
+        ApplyEffectiveAlpha(instance);
+    }
+
+    private void ApplyEffectiveAlpha(Instance instance)
+    {
+        float alpha = instance.SnapshotAlpha;
+        if (instance.DistanceFade is { } df && instance.WorldAabbValid && CameraFrustumCache.Valid)
+        {
+            NVec3 camQ = Coords.ToQuake(CameraFrustumCache.CameraTransform.Origin);
+            NVec3 centerQ = Coords.ToQuake(instance.WorldAabb.GetCenter());
+            alpha *= df.Evaluate(camQ, centerQ);
+        }
+
+        bool fadedHidden = alpha <= 0.003f;
+        instance.FadedHidden = fadedHidden;
+        instance.Node.Visible = !instance.CulledHidden && !fadedHidden;
+        if (!fadedHidden && (alpha < 0.999f || instance.Fade is not null))
+        {
             instance.Fade ??= new MapBgmModels.ModelFade(instance.Node, _fadeShaders);
-        instance.Fade?.SetAlpha(state.Alpha == 0 ? 1f : state.Alpha / 255f);
+            if (MathF.Abs(alpha - instance.LastEffectiveAlpha) > 0.002f
+                || (instance.LastEffectiveAlpha >= 0.999f) != (alpha >= 0.999f))
+            {
+                instance.Fade.SetAlpha(alpha);
+                instance.LastEffectiveAlpha = alpha;
+            }
+        }
     }
 
     private ulong _transformGen = 1;
@@ -197,8 +237,10 @@ internal sealed partial class MapBrushModels : Node3D
             if (hidden != inst.CulledHidden)
             {
                 inst.CulledHidden = hidden;
-                inst.Node.Visible = !hidden;
+                inst.Node.Visible = !hidden && !inst.FadedHidden;
             }
+            if (inst.DistanceFade is not null)
+                ApplyEffectiveAlpha(inst);
         }
     }
 

@@ -69,13 +69,11 @@ namespace VortexArena.Game.Client;
 public partial class MenuAssetWarmer : Node
 {
     /// <summary>The stock player models to warm — the roster a bot or a joining human picks from (the local
-    /// player's own <c>_cl_playermodel</c> is added on top when set). Mirrors NetGame's eager roster + idle-warm
-    /// list so the menu warm covers the same set the per-map precache would.</summary>
+    /// player's own <c>_cl_playermodel</c> is added on top when set). They are Player Forge characters, whose
+    /// textures are painted the first time and then kept on disk: doing that here spares the first match the wait.</summary>
     private static readonly string[] StockPlayerModels =
-    {
-        "models/player/erebus.iqm", "models/player/megaerebus.iqm", "models/player/nyx.iqm",
-        "models/player/pyria.iqm", "models/player/seraphina.iqm", "models/player/umbra.iqm",
-    };
+        System.Linq.Enumerable.ToArray(System.Linq.Enumerable.Select(
+            VortexArena.Common.Gameplay.ForgeModels.BotSlugs, VortexArena.Common.Gameplay.ForgeModels.PathOf));
 
     /// <summary>
     /// How many warm units — one model, one loose texture, or one sound — may be in flight at once. The warm

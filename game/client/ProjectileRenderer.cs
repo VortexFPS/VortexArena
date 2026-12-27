@@ -52,6 +52,7 @@ public partial class ProjectileRenderer : Node3D
         internal string? CachedModel;
         internal string? CachedNetName;
         internal int CachedEffects;
+        internal int CachedTeam;
         internal bool CachedBouncing;
     }
 
@@ -151,6 +152,7 @@ public partial class ProjectileRenderer : Node3D
                 recycled.CachedModel = entity.Model;
                 recycled.CachedNetName = entity.NetName;
                 recycled.CachedEffects = entity.Effects;
+                recycled.CachedTeam = (int)entity.Team;
                 recycled.CachedBouncing = entity.CsqcProjectileBouncing;
                 recycled.SpinDegPerSec = desc.SpinDegPerSec;
                 recycled.LastPos = startPos;
@@ -172,7 +174,8 @@ public partial class ProjectileRenderer : Node3D
                     recycled.DpLoop.StartLoop();
                 _visuals[entity.Index] = recycled;
                 recycled.Presence ??= new ProjectilePresence(recycled.Root);
-                entity.Presence ??= recycled.Presence;
+                if (entity.Presence is null or ProjectilePresence)
+                    entity.Presence = recycled.Presence;
                 return recycled;
             }
         }
@@ -260,6 +263,7 @@ public partial class ProjectileRenderer : Node3D
             CachedModel = entity.Model,
             CachedNetName = entity.NetName,
             CachedEffects = entity.Effects,
+            CachedTeam = (int)entity.Team,
             CachedBouncing = entity.CsqcProjectileBouncing,
         };
         _visuals[entity.Index] = visual;
@@ -267,7 +271,8 @@ public partial class ProjectileRenderer : Node3D
         // Bind as the entity's presence link so the sim can find its node (mirrors EntityNode.Bind).
         var presence = new ProjectilePresence(visual.Root);
         visual.Presence = presence;
-        entity.Presence ??= presence;
+        if (entity.Presence is null or ProjectilePresence)
+            entity.Presence = presence;
         return visual;
     }
 
@@ -278,14 +283,14 @@ public partial class ProjectileRenderer : Node3D
             return;
         v.Entity = entity; // _Process does the actual transform follow (smooth interpolation)
 
-        // CSQCProjectile(..., true) "change type" — the porto flips its networked type from PORTO_RED to
-        // PORTO_BLUE mid-flight when a combined shot lays its in-portal and continues as the out-portal
-        // (porto.qc:251). Skip reclassification completely when none of the classifier's inputs changed.
+        // Skip reclassification completely when none of the classifier's inputs (or RocketMinsta team tint) changed.
+        bool modelChanged = !string.Equals(v.CachedModel, entity.Model, StringComparison.Ordinal);
         if (string.Equals(v.CachedClassName, entity.ClassName, StringComparison.Ordinal)
-            && string.Equals(v.CachedModel, entity.Model, StringComparison.Ordinal)
+            && !modelChanged
             && string.Equals(v.CachedNetName, entity.NetName, StringComparison.Ordinal)
             && v.CachedBouncing == entity.CsqcProjectileBouncing
-            && (v.Type is not (PType.PortoRed or PType.PortoBlue) || v.CachedEffects == entity.Effects))
+            && (v.Type is not (PType.PortoRed or PType.PortoBlue) || v.CachedEffects == entity.Effects)
+            && (v.Type != PType.RocketMinstaLaser || v.CachedTeam == (int)entity.Team))
         {
             return;
         }
@@ -293,12 +298,34 @@ public partial class ProjectileRenderer : Node3D
         v.CachedModel = entity.Model;
         v.CachedNetName = entity.NetName;
         v.CachedEffects = entity.Effects;
+        v.CachedTeam = (int)entity.Team;
         v.CachedBouncing = entity.CsqcProjectileBouncing;
         PType reclass = ProjectileCatalog.Classify(entity);
         if (reclass != v.Type)
         {
-            v.Type = reclass;
-            ApplyTypeGlow(v, ProjectileCatalog.DescOf(reclass));
+            // CSQCProjectile(..., true) porto red<->blue mid-flight portal flip keeps the same flight
+            // predictor and only recolors the glow/light. Any other type change (e.g. a recycled slot
+            // reused by a different weapon projectile mid-flight) tears down the old Body/scale/spin/
+            // trail/sound/light/predictor and spawns a fresh visual for the new type.
+            bool isPortoFlip = (v.Type == PType.PortoRed && reclass == PType.PortoBlue)
+                            || (v.Type == PType.PortoBlue && reclass == PType.PortoRed);
+            if (isPortoFlip)
+            {
+                v.Type = reclass;
+                ApplyTypeGlow(v, ProjectileCatalog.DescOf(reclass));
+            }
+            else
+            {
+                OnRemove(entity.Index, entity.Origin, impactEffect: null);
+                OnSpawn(entity);
+            }
+        }
+        else if (modelChanged || v.Type == PType.RocketMinstaLaser)
+        {
+            // Model string or team tint changed on a reused projectile slot of the same catalog type:
+            // rebuild cleanly so body mesh, tint, trails, sound, and predictor reset for the new tenant.
+            OnRemove(entity.Index, entity.Origin, impactEffect: null);
+            OnSpawn(entity);
         }
     }
 

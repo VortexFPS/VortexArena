@@ -148,9 +148,11 @@ public partial class HudConfigEditor : Control
     {
         var interp = MenuState.Interp;
         if (interp is null) return; // headless/tool contexts without the shared interpreter
-        interp.RegisterCommand("menu_showhudexit", _ => Menu.MenuCommand.Run("menu_showhudexit"));
+        interp.RegisterCommand("menu_showhudexit", _ => Menu.MenuCommand.Run("menu_showhudexit"),
+            "open the HUD editor exit dialog");
         interp.RegisterCommand("menu_showhudoptions", a => Menu.MenuCommand.Run(
-            a.Count > 1 ? "menu_showhudoptions " + a[1] : "menu_showhudoptions"));
+            a.Count > 1 ? "menu_showhudoptions " + a[1] : "menu_showhudoptions"),
+            "open the HUD options dialog, optionally for a specific panel");
         // The shared console survives map changes. Resolve the editor at invocation so a menu command
         // after disconnect cannot enable the editor for the next match or keep the old HUD alive.
         ulong editorId = GetInstanceId();
@@ -160,16 +162,23 @@ public partial class HudConfigEditor : Control
             {
                 if (GodotObject.InstanceFromId(editorId) is HudConfigEditor editor && editor.IsInsideTree())
                     MenuState.Cvars.Set("_hud_configure", editor.Configuring ? "0" : "1");
+                else
+                    VortexArena.Common.Diagnostics.Log.Help("hud: start or join a match first to configure the HUD.");
             }
             else if (a.Count >= 3 && a[1] == "save" && a[2].Length != 0)
-                ExportCfg(a[2]);
+            {
+                if (GodotObject.InstanceFromId(editorId) is HudConfigEditor editor && editor.IsInsideTree())
+                    ExportCfg(a[2]);
+                else
+                    VortexArena.Common.Diagnostics.Log.Help("hud: start or join a match first to save a HUD layout.");
+            }
             else if (GodotObject.InstanceFromId(editorId) is HudConfigEditor current
                  && current.IsInsideTree() && current.HandleGameplayHudCommand?.Invoke(a) == true)
                 return;
             else
                 VortexArena.Common.Diagnostics.Log.Info(
                     "Usage: hud configure | hud save <configname> | hud quickmenu [mode [submenu [filename]]] | hud radar [on/off] | hud clickradar");
-        });
+        }, "HUD controls: hud configure | hud save <name> | hud radar [on|off] | hud quickmenu | hud clickradar");
     }
 
     internal Func<IReadOnlyList<string>, bool>? HandleGameplayHudCommand { get; set; }

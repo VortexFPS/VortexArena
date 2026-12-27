@@ -30,12 +30,13 @@ public static class FfmpegCommand
         if (string.IsNullOrEmpty(pathEnv))
             return null;
         char sep = isWindows ? ';' : ':';
+        char dirSep = isWindows ? '\\' : '/';
         foreach (string raw in pathEnv.Split(sep, StringSplitOptions.RemoveEmptyEntries))
         {
             string dir = raw.Trim().Trim('"');
             if (dir.Length == 0)
                 continue;
-            string candidate = Path.Combine(dir, name);
+            string candidate = dir.EndsWith('/') || dir.EndsWith('\\') ? dir + name : dir + dirSep + name;
             if (isWindows && !name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
             {
                 if (fileExists(candidate + ".exe"))

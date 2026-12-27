@@ -93,6 +93,7 @@ public sealed partial class CsqcBuiltins
         LegacyRenderEntity entity = new()
         {
             Edict = renderNumber,
+            SourceEdict = edict,
             Model = model,
             Origin = vm.PeekFieldVector(edict, _f.Origin),
             Angles = vm.PeekFieldVector(edict, _f.Angles),

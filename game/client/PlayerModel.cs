@@ -359,7 +359,7 @@ public partial class PlayerModel : Node3D
             : new PlayerSkeletonConfig();
         _player = new PlayerSkeleton(_mgr, model, cfg);
 
-        _animation = new PlayerAnimation(iqm, groups, cfg.BoneUpperBody > 0);
+        _animation = new PlayerAnimation(iqm, groups, cfg.BoneUpperBody > 0) { Touchdown = step => SteppedDown?.Invoke(this, step) };
         _corpse = new PlayerCorpse(_animation);
 
         // QW1: wire the weapon-tag marker once the poser knows the resolved weapon bone. BoneWeapon is a 1-based
@@ -853,6 +853,9 @@ public partial class PlayerModel : Node3D
 
     private static readonly bool s_disableDirectSkinning =
         System.Environment.GetEnvironmentVariable("VORTEX_NO_DIRECT_SKINNING") == "1";
+
+    /// <summary>Called each time a boot of the procedural legs comes down.</summary>
+    internal Action<PlayerModel, Footfall>? SteppedDown { get; set; }
 
     /// <summary>Whether the legs were placed by the procedural gait on the last pose, not by a clip.</summary>
     internal bool LegsAreProcedural => _animation?.Gait is not null;

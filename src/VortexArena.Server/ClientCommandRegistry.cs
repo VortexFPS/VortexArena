@@ -53,6 +53,10 @@ public static class ClientCommandRegistry
         "say",          // CLIENT_COMMAND(say)
         "say_team",     // CLIENT_COMMAND(say_team)
         "selectteam",   // CLIENT_COMMAND(selectteam)
+        "team",         // alias of selectteam (also handles spec/spectator)
+        "name",         // engine `name` command — update player display name live
+        "playermodel",  // engine `playermodel` command — validated against installed models
+        "playerskin",   // engine `playerskin` command — select player skin index
         "forge_model",  // installed player packs only, validated in CmdForgeModel
         "color",        // engine `color` command (host_cmd.c) → SV_ChangeTeam; FFA-only recolor (teamplay.qc:1340)
         "sentcvar",     // CLIENT_COMMAND(sentcvar) — internal, a client pushing a replicated cl_* cvar
@@ -85,9 +89,12 @@ public static class ClientCommandRegistry
         "info",           // CommonCommand_info
         "ladder",         // CommonCommand_ladder
         "lsmaps",         // CommonCommand_lsmaps
+        "maps",           // server alias of lsmaps
+        "listmaps",       // server alias of lsmaps
         "printmaplist",   // CommonCommand_printmaplist
         "rankings",       // CommonCommand_rankings
         "records",        // CommonCommand_records
+        "status",         // engine status — match/roster summary (no IPs/secrets)
         "teamstatus",     // CommonCommand_teamstatus
         "time",           // CommonCommand_time
         "timein",         // CommonCommand_timein

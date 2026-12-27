@@ -63,6 +63,13 @@ public sealed class MenuHostOptions
     /// <summary>The uri_get builtin: (url, id) to "request started". Null: no HTTP, as when DarkPlaces
     /// runs without libcurl. The result is delivered with <see cref="MenuHost.UriGetCallback"/>.</summary>
     public Func<string, int, bool>? UriGet { get; init; }
+    /// <summary>
+    /// Full HTTP + signed POST (<c>crypto_uri_postbuf</c>) client for menu.dat (e.g. XonStat
+    /// <c>PlayerStats_PlayerDetail</c>). Takes precedence over <see cref="UriGet"/> when set.
+    /// </summary>
+    public VortexArena.Legacy.Downloads.LegacyUriRequests? UriRequests { get; init; }
+    /// <summary>Local d0_blind_id identity store and peer host-key cache for <c>crypto_get*</c> builtins.</summary>
+    public VortexArena.Legacy.Crypto.LegacyIdentityStore? IdentityStore { get; init; }
     /// <summary>SCR_CenterPrint.</summary>
     public Action<string>? CenterPrint { get; init; }
     /// <summary>A command the program created with registercommand was typed: the whole line. DarkPlaces
@@ -305,6 +312,7 @@ public sealed partial class MenuHost : IDisposable
         _disposed = true;
         Services.CvarChanged -= OnCvarChanged;
         if (ReferenceEquals(ServerList.Category?.Target, this)) ServerList.Category = null;
+        _options.UriRequests?.CancelAll();
         _core.Dispose();
     }
 
@@ -377,7 +385,10 @@ public sealed partial class MenuHost : IDisposable
     /// data) with the status DarkPlaces passes: 0 for success with the body, otherwise an error code
     /// (the HTTP status, or a negative curl error) and no body.
     /// </summary>
-    public void UriGetCallback(int id, float status, string data)
+    public void UriGetCallback(int id, float status, string data) => UriGetCallback((float)id, status, data);
+
+    /// <summary>Float-id overload of <see cref="UriGetCallback(int, float, string)"/> for <see cref="DeliverUriReplies"/>.</summary>
+    public void UriGetCallback(float id, float status, string data)
     {
         if (_fnUriGetCallback == 0 || !CanRun) return;
         // The body came from a web server: cut to what a tempstring holds.
@@ -393,6 +404,12 @@ public sealed partial class MenuHost : IDisposable
         catch (QcRuntimeException e) { RecordFault("URI_Get_Callback", e.Message); }
         Vm.ReleaseTempStrings(mark);
     }
+
+    /// <summary>Delivers finished HTTP replies from <see cref="MenuHostOptions.UriRequests"/> to <c>URI_Get_Callback</c>.</summary>
+    public int DeliverUriReplies() =>
+        _options.UriRequests is { } requests && CanRun
+            ? requests.Deliver((id, status, data) => UriGetCallback(id, status, data))
+            : 0;
 
     // MP_GetServerListEntryCategory: m_gethostcachecategory(-1). The entry is the server list's
     // CallbackEntry for the length of the call, and getserverliststring(field, -1) reads it.

@@ -100,6 +100,60 @@ public sealed partial class LoadingScreen : Control
         return s;
     }
 
+    /// <summary>Called once, when the player asks to stop loading. Null when nobody may (an unattended run):
+    /// the button is then not shown and Escape is left alone.</summary>
+    public Action? CancelRequested { get; set; }
+
+    /// <summary>What the button says; it depends on what would be stopped.</summary>
+    public string CancelLabel { get; set; } = "Cancel";
+
+    private bool _escapeDown, _cancelled;
+
+    /// <summary>Stop loading and go back to the menu. Only the first call counts.</summary>
+    public void Cancel()
+    {
+        if (_cancelled || CancelRequested is null) return;
+        _cancelled = true;
+        UpdateProgress(_progress, "Cancelling");
+        CancelRequested();
+    }
+
+    /// <summary>
+    /// Escape and the gamepad's B stop loading. Both halves of Escape are taken here and the release acts, as in the
+    /// shell: a press alone would leave its release to whatever is on screen next. A release without its press counts
+    /// only while the mouse is captured, when the system keeps the press to itself; otherwise it belongs to a press
+    /// made before this screen came up.
+    /// </summary>
+    public override void _Input(InputEvent e)
+    {
+        if (CancelRequested is null || !IsVisibleInTree()
+            || VortexArena.Game.Console.ConsoleState.IsOpen || Hud.ChatPrompt.IsOpen) return;
+        if (e is InputEventJoypadButton { Pressed: true, ButtonIndex: JoyButton.B })
+        {
+            GetViewport().SetInputAsHandled();
+            Cancel();
+        }
+        else if (e is InputEventKey { Keycode: Key.Escape } esc)
+        {
+            GetViewport().SetInputAsHandled();
+            if (esc.Pressed) { _escapeDown = true; return; }
+            bool ours = _escapeDown || Input.MouseMode == Input.MouseModeEnum.Captured;
+            _escapeDown = false;
+            if (ours) Cancel();
+        }
+    }
+
+    private Control? CancelRow()
+    {
+        if (CancelRequested is null) return null;
+        // Neither takes the focus: a stray Enter or Space while waiting must not throw the match away.
+        var button = new VxButton(CancelLabel, VxButton.Kind.Plain, 1, Cancel, w: 240f) { FocusMode = FocusModeEnum.None };
+        string esc = Localization.Tr("Esc");
+        var key = new VxItem(Vx.Width(esc, Vx.Face.Semi, 19f) / Vx.S + 14f, 54f, x => VxPaint.KeyCap(x, 0f, x.Size.Y * 0.5f, esc))
+            { FocusMode = FocusModeEnum.None, MouseFilter = MouseFilterEnum.Ignore };
+        return Vx.Pad(Vx.Row(16f, Vx.Spring(), key, button), 0f, 22f, 0f, 0f);
+    }
+
     public override void _Ready()
     {
         // The parent is a CanvasLayer without a size: only the variant that also sets the offsets fills the window.
@@ -171,8 +225,9 @@ public sealed partial class LoadingScreen : Control
 
         string goal = Goals.GetValueOrDefault(_gametype == "freezetag" ? "ft" : _gametype, "");
         Control words = Vx.Row(64f, goal.Length > 0 ? Words("How to win", Localization.Tr(goal)) : null, Words("Tip", FillTip(_tip)), goal.Length > 0 ? null : Vx.Spring());
-        VBoxContainer col = Vx.Col(0f, _band, words);
-        MarginContainer pad = Vx.Pad(col, side, 0f, side, 52f);
+        Control? cancel = CancelRow();
+        VBoxContainer col = Vx.Col(0f, _band, words, cancel);
+        MarginContainer pad = Vx.Pad(col, side, 0f, side, cancel is null ? 52f : 34f);
 
         var back = new PanelContainer { MouseFilter = MouseFilterEnum.Ignore };
         back.AddThemeStyleboxOverride("panel", new StyleBoxEmpty());

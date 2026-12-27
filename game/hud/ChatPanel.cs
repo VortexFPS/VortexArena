@@ -85,6 +85,12 @@ public partial class ChatPanel : HudPanel
     /// <summary>QC <c>con_chatsound</c>: whether incoming chat messages play the talk/talk2 sound.</summary>
     public static bool ChatSoundEnabled => GlobalF("con_chatsound", 1f) != 0f;
 
+    /// <summary>Whether the chime plays when another player writes <c>@you</c> (<c>con_chatsound 0</c> silences it too).</summary>
+    public static bool MentionSoundEnabled => ChatSoundEnabled && GlobalF("con_chatsound_mention", 1f) != 0f;
+
+    /// <summary>The chime of a mention, when <c>con_chatsound_mention_file</c> names none.</summary>
+    public const string DefaultMentionSound = "misc/increasevalue.wav";
+
     /// <summary>Current font height in device pixels (shared with <see cref="ChatPrompt"/> for visual parity).</summary>
     public int CurrentFontPx => ResolveFontPx();
 
@@ -101,8 +107,9 @@ public partial class ChatPanel : HudPanel
     /// the <c>chat</c> notification path). The text may carry Xonotic <c>^N</c> color codes (e.g. a
     /// team-colored sender name, the spectator channel prefix). Empty input is ignored. The line fades out
     /// after <c>con_chattime</c> and is dropped; the panel self-blanks once the ring is empty.
+    /// <paramref name="mentionsMe"/>: the line calls for the local player and gets a tinted band.
     /// </summary>
-    public void AddLine(string text) => AddLine(text, 0.0, recorded: false);
+    public void AddLine(string text, bool mentionsMe = false) => AddLine(text, 0.0, recorded: false, mentionsMe: mentionsMe);
 
     /// <summary>
     /// [T78] Push a line that was said <paramref name="ageSeconds"/> ago (a demo seek's rebuild window re-adds the
@@ -110,7 +117,7 @@ public partial class ChatPanel : HudPanel
     /// tagged as <paramref name="recorded"/> demo chat so <see cref="ClearRecorded"/> can drop exactly those.
     /// Lines stay in arrival order; a rebuild arrives oldest first, after the seek cleared the recorded ones.
     /// </summary>
-    public void AddLine(string text, double ageSeconds, bool recorded)
+    public void AddLine(string text, double ageSeconds, bool recorded, bool mentionsMe = false)
     {
         if (string.IsNullOrEmpty(text)) return;
         _addAge = double.IsFinite(ageSeconds) ? System.Math.Max(0.0, ageSeconds) : 0.0;
@@ -119,14 +126,14 @@ public partial class ChatPanel : HudPanel
         bool added = false;
         if (text.IndexOf('\n') < 0)
         {
-            added |= TryAddRow(text);
+            added |= TryAddRow(text, mentionsMe);
         }
         else
         {
             string[] rows = text.Split('\n', MaxLinesPerAdd + 1);
             int count = Mathf.Min(rows.Length, MaxLinesPerAdd);
             for (int i = 0; i < count; i++)
-                added |= TryAddRow(rows[i]);
+                added |= TryAddRow(rows[i], mentionsMe);
         }
 
         if (!added) return;
@@ -136,7 +143,7 @@ public partial class ChatPanel : HudPanel
         QueueRedraw();
     }
 
-    private bool TryAddRow(string raw)
+    private bool TryAddRow(string raw, bool mentionsMe)
     {
         if (string.IsNullOrEmpty(raw)) return false;
         string cleaned = ChatFormatting.ParseMessage(raw).Text;
@@ -145,7 +152,7 @@ public partial class ChatPanel : HudPanel
             cleaned = cleaned.Substring(0, MaxLineChars);
         // Kept time-ordered by the log: a backdated rebuild line goes in after
         // the last line that is not newer than it, which for an ordinary line (age 0) is the end.
-        _lines.Add(cleaned, _addAge, _addRecorded);
+        _lines.Add(cleaned, _addAge, _addRecorded, mentionsMe);
         return true;
     }
 
@@ -430,7 +437,7 @@ public partial class ChatPanel : HudPanel
 
         // Build wrapped visual rows (oldest -> newest) for visible lines.
         float life = maximized ? 0f : ChatTime;
-        var visualRows = new List<(string Text, float Alpha)>(Math.Min(MaxStored * 2, 256));
+        var visualRows = new List<(string Text, float Alpha, bool MentionsMe)>(Math.Min(MaxStored * 2, 256));
         for (int i = 0; i < _lines.Count; i++)
         {
             ChatLineLog.Line ln = _lines[i];
@@ -439,7 +446,7 @@ public partial class ChatPanel : HudPanel
 
             List<string> wrapped = ChatFormatting.WrapColorCodedLines(ln.Text, innerW, s => MeasureText(s, fontPx));
             for (int w = 0; w < wrapped.Count; w++)
-                visualRows.Add((wrapped[w], a));
+                visualRows.Add((wrapped[w], a, ln.MentionsMe));
         }
 
         if (visualRows.Count == 0)
@@ -459,7 +466,13 @@ public partial class ChatPanel : HudPanel
             float y = bottomY - rowH * (drawn + 1);
             if (y < topY - 0.5f) break;
 
-            var (rowText, alpha) = visualRows[idx];
+            var (rowText, alpha, mentionsMe) = visualRows[idx];
+            if (mentionsMe)
+            {
+                Color gold = HudText.ResolveColorTag(ChatMentions.LocalColor, Colors.White);
+                DrawRect(new Rect2(padding - 3f, y, innerW + 6f, rowH), new Color(gold, 0.15f * alpha));
+                DrawRect(new Rect2(padding - 3f, y, 2f, rowH), new Color(gold, 0.9f * alpha));
+            }
             DrawChatRow(rowText, new Vector2(padding, y), innerW, fontPx, alpha);
             drawn++;
         }
@@ -540,6 +553,8 @@ public partial class ChatPanel : HudPanel
         c.Register("con_chatsound_file", "misc/talk.wav", save);
         c.Register("con_chatsound_team_file", "misc/talk2.wav", save);
         c.Register("con_chatsound_team_mask", "40", save);
+        c.Register("con_chatsound_mention", "1", save, "play a chime when another player writes @ and your name in chat (needs con_chatsound)");
+        c.Register("con_chatsound_mention_file", DefaultMentionSound, save, "the sound to play when another player mentions you in chat");
         c.Register("_con_chat_maximized", "0", CvarFlags.None);
     }
 }

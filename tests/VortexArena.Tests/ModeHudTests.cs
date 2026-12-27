@@ -43,45 +43,52 @@ public class ModeHudSourceTests
         var race = new Race();
         race.OnInit();
         race.Activate();
-        race.SpawnCheckpoint(Vector3.Zero, 0);
-        race.SpawnCheckpoint(new Vector3(500, 0, 0), 1);
-        Player ann = Racer("ann"), bob = Racer("bob");
-        race.AddPlayer(ann);
-        race.AddPlayer(bob);
-        var source = new ModeHudSource();
+        try
+        {
+            race.SpawnCheckpoint(Vector3.Zero, 0);
+            race.SpawnCheckpoint(new Vector3(500, 0, 0), 1);
+            Player ann = Racer("ann"), bob = Racer("bob");
+            race.AddPlayer(ann);
+            race.AddPlayer(bob);
+            var source = new ModeHudSource();
 
-        SetTime(es, 10f);
-        race.CrossCheckpoint(ann, 0, isFinishLine: true);
-        ModeHud hud = source.Capture(race, ann)!;
-        Assert.Equal((ModeHudKind.Race, 10f, 1), (hud.Kind, hud.LapStart, hud.NextCheckpoint));
-        Assert.Equal(ModeHud.NoCheckpoint, hud.LastCheckpoint);
-        Assert.Empty(hud.Splits);
-        Assert.Equal(-1, hud.MedalStatus);
+            SetTime(es, 10f);
+            race.CrossCheckpoint(ann, 0, isFinishLine: true);
+            ModeHud hud = source.Capture(race, ann)!;
+            Assert.Equal((ModeHudKind.Race, 10f, 1), (hud.Kind, hud.LapStart, hud.NextCheckpoint));
+            Assert.Equal(ModeHud.NoCheckpoint, hud.LastCheckpoint);
+            Assert.Empty(hud.Splits);
+            Assert.Equal(-1, hud.MedalStatus);
 
-        SetTime(es, 14f);
-        ann.Velocity = new Vector3(300, 400, 99);
-        race.CrossCheckpoint(ann, 1, isFinishLine: false);
-        SetTime(es, 20f);
-        race.CrossCheckpoint(ann, 0, isFinishLine: true);
-        race.CrossCheckpoint(bob, 0, isFinishLine: true);
-        SetTime(es, 26f);
-        race.CrossCheckpoint(bob, 1, isFinishLine: false);
+            SetTime(es, 14f);
+            ann.Velocity = new Vector3(300, 400, 99);
+            race.CrossCheckpoint(ann, 1, isFinishLine: false);
+            SetTime(es, 20f);
+            race.CrossCheckpoint(ann, 0, isFinishLine: true);
+            race.CrossCheckpoint(bob, 0, isFinishLine: true);
+            SetTime(es, 26f);
+            race.CrossCheckpoint(bob, 1, isFinishLine: false);
 
-        hud = source.Capture(race, ann)!;
-        Assert.Equal((0, 20f, 10f), (hud.LastCheckpoint, hud.LastCheckpointTime, hud.LastSplit));
-        Assert.Equal(new[] { 0, 1 }, hud.Splits.Select(s => s.Checkpoint));
-        Assert.Equal((3, 1, 20f, "ann"), (hud.MedalStatus, hud.MedalRank, hud.MedalTime, hud.MedalName));
-        Assert.Equal((10f, 10f), (hud.PersonalBest, hud.ServerRecord));
-        Assert.Equal((4f, "ann"), (hud.NextBestTime, hud.NextBestName));
+            hud = source.Capture(race, ann)!;
+            Assert.Equal((0, 20f, 10f), (hud.LastCheckpoint, hud.LastCheckpointTime, hud.LastSplit));
+            Assert.Equal(new[] { 0, 1 }, hud.Splits.Select(s => s.Checkpoint));
+            Assert.Equal((3, 1, 20f, "ann"), (hud.MedalStatus, hud.MedalRank, hud.MedalTime, hud.MedalName));
+            Assert.Equal((10f, 10f), (hud.PersonalBest, hud.ServerRecord));
+            Assert.Equal((4f, "ann"), (hud.NextBestTime, hud.NextBestName));
 
-        hud = source.Capture(race, bob)!;
-        Assert.Equal((1, 6f, 4f, "ann", 500f), (hud.LastCheckpoint, hud.LastSplit, hud.LastBestTime, hud.LastBestName, hud.LastBestSpeed));
-        Assert.Equal((1, 2f), hud.Splits.Single());          // two seconds behind ann
-        Assert.Equal((0f, 10f), (hud.PersonalBest, hud.ServerRecord));
-        Assert.Equal(-1, hud.MedalStatus);                   // ann's medal is hers
+            hud = source.Capture(race, bob)!;
+            Assert.Equal((1, 6f, 4f, "ann", 500f), (hud.LastCheckpoint, hud.LastSplit, hud.LastBestTime, hud.LastBestName, hud.LastBestSpeed));
+            Assert.Equal((1, 2f), hud.Splits.Single());          // two seconds behind ann
+            Assert.Equal((0f, 10f), (hud.PersonalBest, hud.ServerRecord));
+            Assert.Equal(-1, hud.MedalStatus);                   // ann's medal is hers
 
-        bob.IsObserver = true;
-        Assert.Null(source.Capture(race, bob));
+            bob.IsObserver = true;
+            Assert.Null(source.Capture(race, bob));
+        }
+        finally
+        {
+            race.Deactivate();
+        }
     }
 
     [Fact]

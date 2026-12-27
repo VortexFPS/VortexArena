@@ -670,6 +670,14 @@ public sealed class VoteController
                 parsedDisplay = $"^1{first} #{victim.Index} ^7{victim.NetName}";
                 return 1;
             }
+            case "rebalanceplayer":
+            {
+                Player? victim = FindPlayer?.Invoke(ctx.Arg(startpos + 1));
+                if (victim is null) { parseError = $"vcall: no player matching \"{ctx.Arg(startpos + 1)}\"."; return 0; }
+                parsedCommand = $"rebalanceplayer #{victim.Index}";
+                parsedDisplay = $"^1rebalanceplayer #{victim.Index} ^7{victim.NetName}";
+                return 1;
+            }
             case "kick":
             case "kickban":
             {

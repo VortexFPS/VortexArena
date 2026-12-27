@@ -2,6 +2,7 @@ using Godot;
 using VortexArena.Common.Framework;   // MoveFilter
 using VortexArena.Common.Math;        // QMath, Coords
 using VortexArena.Common.Services;    // Api, TraceResult, PointContents
+using VortexArena.Engine.Simulation;  // ChaseCameraRig
 using NVec3 = System.Numerics.Vector3;
 using GVec3 = Godot.Vector3;
 
@@ -195,6 +196,14 @@ public sealed class FirstPersonView
     // The smoothed pull-back distance + the run latch now live in a ChaseCamera.EventState that ApplyEvent
     // owns and mutates (replacing the old _eventChaseDistance/_eventChaseRunning fields).
     private ChaseCamera.EventState _eventChase;
+
+    // The player's own third-person camera: its settings, its motion, and where it stood this frame.
+    private readonly ChaseCamera.SettingsCache _chaseSettings = new();
+    private readonly ChaseCameraRig _chaseRig = new();
+
+    /// <summary>This frame's shoulder camera, or null when another view (first person, death, vehicle, overhead, the
+    /// front view of a followed player) had the frame. Set while gliding in and out too.</summary>
+    public ChaseCameraPose? ShoulderPose { get; private set; }
     private ChaseCamera.EventState _generatorChase;
     private string? _generatorViewOffsetSetting;
     private NVec3 _generatorViewOffset = new(0, 0, 80);
@@ -419,7 +428,9 @@ public sealed class FirstPersonView
         // first-person + punch/bob branch, BUT the death/frozen event-chase cam (engaged via st.IsDead/IsFrozen)
         // owns those special cases — so only run the classic chase when the host requested it AND no event-chase.
         bool eventChaseWanted = WantEventChase(st);
-        bool classicChase = CameraMode == ChaseMode.Chase && !eventChaseWanted;
+        // The rig keeps the view a little longer than chase_active does: it glides back into the eye.
+        ShoulderPose = null;
+        float chaseFrustum = 1f;
 
         // QC: while seated in a vehicle (hud != HUD_NORMAL) the vehicle chase/cockpit cam owns the frame
         // (cl_eventchase_vehicle). It runs BEFORE the classic/event split — and like them sets ChaseActive so the
@@ -441,6 +452,7 @@ public sealed class FirstPersonView
         if (st.GeneratorCamera is { } generator)
         {
             ChaseActive = true;
+            _chaseRig.Reset(CameraMode == ChaseMode.Chase);
             viewAngles = new NVec3(0, generator.Yaw, 0);
             QMath.AngleVectors(viewAngles, out NVec3 forward, out _, out _);
             string? offsetSetting = Api.Services is not null ? Api.Cvars.GetString("cl_eventchase_generator_viewoffset") : null;
@@ -451,24 +463,25 @@ public sealed class FirstPersonView
                     ? new NVec3(values[0], values[1], values[2]) : new NVec3(0, 0, 80);
             }
             camQuake = ChaseCamera.ApplyEvent(generator.Origin, forward, _lastDt, ref _generatorChase,
-                _generatorViewOffset, Cvar("cl_eventchase_generator_distance", 400f));
+                _generatorViewOffset, Cvar("cl_eventchase_generator_distance", 400f), ClientCvars);
         }
         else if (vehicleChase)
         {
             ChaseActive = true;
+            _chaseRig.Reset(CameraMode == ChaseMode.Chase);
             // Pull the camera back from the seated pivot along the view forward; ApplyVehicle owns the pivot lift +
             // smoothed distance + world box-trace (port of View_EventChase's vehicle branch) and mutates _eventChase.
             QMath.AngleVectors(viewAngles, out NVec3 forward, out _, out _);
-            camQuake = ChaseCamera.ApplyVehicle(st.OriginQuake, forward, _lastDt, ref _eventChase);
+            camQuake = ChaseCamera.ApplyVehicle(st.OriginQuake, forward, _lastDt, ref _eventChase, ClientCvars);
         }
-        else if (classicChase)
+        else if (!eventChaseWanted && ApplyPlayerChase(st, eyeQuake, ref viewAngles, out camQuake, out chaseFrustum))
         {
-            ChaseActive = true;
             _eventChase = default;   // QC eventchase reset: clear distance + run latch while the classic cam owns the frame
-            camQuake = ApplyClassicChase(eyeQuake, ref viewAngles);
         }
         else
         {
+            if (eventChaseWanted)
+                _chaseRig.Reset(CameraMode == ChaseMode.Chase);
             // QC cl_player.qc CalcRefdef non-chase branch (lines 564-571), in order:
             //   CSQCPlayer_ApplyDeathTilt  -> view_angles.z += deathtilt roll while dead
             //   view_angles += view_punchangle (already folded into st.ViewAnglesQuake by the host)
@@ -541,7 +554,7 @@ public sealed class FirstPersonView
         float baseFov = Cvar("fov", BaseFov);
         if (baseFov < 1f) baseFov = BaseFov;
         float velocityZoom = ComputeVelocityZoom(st, dtFor: _lastDt);
-        camera.Fov = ComputeVerticalFov(baseFov, _currentViewZoom * velocityZoom);
+        camera.Fov = ComputeVerticalFov(baseFov, _currentViewZoom * velocityZoom * chaseFrustum);
 
         if (zones is not null)
         {
@@ -819,20 +832,67 @@ public sealed class FirstPersonView
         // It reads the RAW player origin (lifts it by cl_eventchase_viewoffset itself — NOT the eye) and mutates the
         // run-latch / smoothed distance in _eventChase. dt comes from the latest UpdateView step.
         float dt = _lastDt > 0f ? _lastDt : 0.0166667f;
-        return ChaseCamera.ApplyEvent(st.OriginQuake, forwardQuake, dt, ref _eventChase);
+        return ChaseCamera.ApplyEvent(st.OriginQuake, forwardQuake, dt, ref _eventChase, clientCvars: ClientCvars);
     }
 
     /// <summary>
-    /// The classic user third-person camera — port of <c>CSQCPlayer_ApplyChase</c> (cl_player.qc:453), engaged when
-    /// <c>chase_active</c> is set and the host requested <see cref="ChaseMode.Chase"/>. Pulls the camera back along
-    /// the view by <c>chase_back</c> and up by <c>chase_up</c> (the default branch), or — when
-    /// <c>chase_overhead</c> is set — flattens the pitch and drops an overhead cam sampling the lowest of a 5×5
-    /// trace grid. <c>chase_front</c> flips it to a frontal selfie view (only while spectating). Traces the world so
-    /// the camera stops short of geometry. Mutates <paramref name="viewAngles"/> for the overhead/front variants so
-    /// the caller's basis matches. Operates on the eye position <paramref name="v"/> (= QC vieworg post-smoothing).
+    /// The player's own third-person camera (<c>chase_active</c>; QC <c>CSQCPlayer_ApplyChase</c>), including the
+    /// glide into and out of it. Returns false when the view belongs in the eye, which leaves the frame to the
+    /// first-person branch. The overhead and front variants also change <paramref name="viewAngles"/>.
     /// </summary>
-    private NVec3 ApplyClassicChase(NVec3 v, ref NVec3 viewAngles)
-        => ChaseCamera.ApplyClassic(v, ref viewAngles, Spectating, ClientCvars);
+    private bool ApplyPlayerChase(in ViewState st, NVec3 eyeQuake, ref NVec3 viewAngles, out NVec3 camQuake,
+        out float frustumScale)
+    {
+        camQuake = eyeQuake;
+        frustumScale = 1f;
+        ChaseActive = false;
+        bool wanted = CameraMode == ChaseMode.Chase;
+        if (!_chaseRig.Engaged(wanted)) return false;
+
+        _chaseSettings.Refresh(ClientCvars);
+        if (_chaseSettings.Overhead)
+        {
+            _chaseRig.Reset(wanted);
+            if (!wanted) return false;
+            ChaseActive = true;
+            camQuake = ChaseCamera.ApplyOverhead(eyeQuake, ref viewAngles,
+                _chaseSettings.Rig.Back, _chaseSettings.Rig.Up, ClientCvars);
+            return true;
+        }
+
+        bool front = _chaseSettings.Front && Spectating;
+        NVec3 eyeAngles = viewAngles;
+        ChaseCameraPose pose = ChaseCamera.UpdateShoulder(_chaseRig, _chaseSettings.Rig, new ChaseCameraFrame
+        {
+            Eye = eyeQuake,
+            Velocity = st.VelocityQuake,
+            ZoomFraction = ZoomFraction,
+            ThirdPerson = wanted && !(ZoomHeld && _chaseSettings.ZoomFirstPerson),
+            DeltaTime = _lastDt,
+        }, front, ref viewAngles);
+        if (pose.Blend <= 0f)
+        {
+            viewAngles = eyeAngles;
+            return false;
+        }
+
+        // Near the eye the view still has first person's roll, kick and bob, fading as the camera leaves it, so
+        // neither end of the glide shows a seam.
+        float inEye = 1f - pose.Blend;
+        camQuake = pose.Position;
+        if (inEye > 0f && !front)
+        {
+            NVec3 tilted = eyeAngles;
+            ApplyDeathTilt(st, ref tilted);
+            viewAngles.Z += (tilted.Z - eyeAngles.Z + CalcRoll(st)) * inEye;
+            NVec3 eyeMotion = st.PunchOriginQuake + ApplyBobbing(st, eyeQuake, eyeAngles) - eyeQuake;
+            camQuake += eyeMotion * inEye;
+        }
+        frustumScale = pose.FrustumScale;
+        ChaseActive = pose.Blend >= ChaseCameraRig.BodyBlend;
+        if (!front) ShoulderPose = pose with { Position = camQuake };
+        return true;
+    }
 
     // The dt of the latest UpdateView, so ApplyEventChase advances the smoothed distance against the same step.
     private float _lastDt;

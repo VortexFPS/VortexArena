@@ -77,6 +77,9 @@ public partial class ViewModel : Node3D
     /// </summary>
     public Vector3 MuzzleMovedir { get; set; } = new Vector3(12f, 0f, -8f);
 
+    /// <summary>Live <c>r_drawviewmodel</c> mode (0 = hide, 1 = first-person, 2 = show even in chase).</summary>
+    public int DrawViewModelMode { get; private set; } = 1;
+
     /// <summary>
     /// <c>cl_viewmodel_scale</c> — uniform scale DarkPlaces applies to the viewmodel matrix. Xonotic's default
     /// is 1: the <c>v_*</c> models are authored at the right size in view space, so we do NOT shrink them.
@@ -660,7 +663,7 @@ public partial class ViewModel : Node3D
         // lights entirely (EMISSION output), so leaving the omni on would only spill onto nearby world
         // geometry through the camera.
         if (_fillLight is not null && GodotObject.IsInstanceValid(_fillLight))
-            _fillLight.Visible = !on;
+            _fillLight.Visible = DrawViewModelMode != 0 && !on;
         PushGridLight();
     }
 
@@ -1126,6 +1129,21 @@ public partial class ViewModel : Node3D
             return;
         _vmCvarVer = ver;
 
+        // r_drawviewmodel: 0 hides the first-person weapon model immediately, 1 shows in 1st-person, 2 also in chase.
+        int drawVm = (int)CvarFloat(cv, "r_drawviewmodel", 1f);
+        if (drawVm != DrawViewModelMode)
+        {
+            DrawViewModelMode = drawVm;
+            if (_modelRoot is not null && GodotObject.IsInstanceValid(_modelRoot))
+                _modelRoot.Visible = drawVm != 0;
+            if (_fillLight is not null && GodotObject.IsInstanceValid(_fillLight))
+                _fillLight.Visible = drawVm != 0 && !_gridOn;
+        }
+
+        // cl_viewmodel_scale: uniform scale on the viewmodel root (clamped sensibly to 0.25..2.0, default 1.0).
+        float vmScale = VortexArena.Engine.Rendering.PostProcessFxMath.ClampViewModelScale(
+            CvarFloat(cv, "cl_viewmodel_scale", 1f));
+
         // cl_gunalign: 3 = right (default), 4 = left, 1/2 = center. Rebuild the rest placement when it changes.
         int align = (int)CvarFloat(cv, "cl_gunalign", GunAlign);
         // (perf 2026-08-03) cl_gunoffset is a STRING cvar and this ran ParseVec — a char[] + string[] + up to
@@ -1139,10 +1157,11 @@ public partial class ViewModel : Node3D
             _gunOffsetParsed = ParseVec(offsetRaw, GunOffset);
         }
         Vector3 offset = _gunOffsetParsed;
-        if (align != GunAlign || offset != GunOffset)
+        if (align != GunAlign || offset != GunOffset || Mathf.Abs(vmScale - ViewModelScale) > 1e-4f)
         {
             GunAlign = align;
             GunOffset = offset;
+            ViewModelScale = vmScale;
             ApplyRestPlacement();
         }
 

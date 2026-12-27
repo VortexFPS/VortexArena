@@ -90,6 +90,9 @@ public sealed class CsqcHostOptions
     /// </summary>
     public VortexArena.Legacy.Downloads.LegacyUriRequests? UriRequests { get; init; }
 
+    /// <summary>Local d0_blind_id identity store and peer host-key cache for crypto_get* builtins.</summary>
+    public VortexArena.Legacy.Crypto.LegacyIdentityStore? IdentityStore { get; init; }
+
     /// <summary>Seed for the program's random() and randomvec(). Null (the default): unseeded, as in play.
     /// A measuring or comparing run sets it so that two runs of one build do the same thing.</summary>
     public int? RandomSeed { get; init; }
@@ -130,7 +133,12 @@ public sealed partial class CsqcHost : IDisposable
     private readonly List<CsqcFault> _faults = new();
     private readonly List<CsqcDesync> _desyncs = new();
     private readonly int[] _serverToCsqc = new int[DpProtocol.MaxEdicts];
+    private int[] _csqcToServer = new int[512];
     private readonly Dictionary<string, (bool Exists, QcVector Mins, QcVector Maxs)> _modelBounds = new(StringComparer.Ordinal);
+    private int _modelBoundsMountVersion;
+    // Edicts whose setmodelindex received a positive server precache index before svc_precache arrived:
+    // edict -> expected positive modelindex, resolved as soon as OnModelPrecached delivers the model name.
+    private Dictionary<int, int>? _pendingModelIndex;
 
     private readonly int _fnInit, _fnShutdown, _fnUpdateView, _fnInputEvent, _fnConsoleCommand, _fnParseStuffCmd,
         _fnParsePrint, _fnParseCenterPrint, _fnParseTempEntity, _fnEntUpdate, _fnEntRemove, _fnEntSpawn, _fnGameCommand, _fnUriGetCallback;
@@ -232,6 +240,7 @@ public sealed partial class CsqcHost : IDisposable
         Presentation = presentation ?? throw new ArgumentNullException(nameof(presentation));
         State = state ?? throw new ArgumentNullException(nameof(state));
         _options = options ?? new CsqcHostOptions();
+        _modelBoundsMountVersion = Services.Files.MountVersion;
 
         ProgramSize = program.Length;
         ProgramCrc = Crc16.Block(program);
@@ -359,7 +368,7 @@ public sealed partial class CsqcHost : IDisposable
     internal QcVector GetVector(int offset) => offset >= 0 ? Vm.GlobalVector(offset) : default;
 
     /// <summary>The program's entity for the local player, or 0: what <c>self</c> is on entry.</summary>
-    private int PlayerEdict => _serverToCsqc[State.PlayerEntity & (DpProtocol.MaxEdicts - 1)];
+    private int PlayerEdict => EdictForServerEntity(State.PlayerEntity & (DpProtocol.MaxEdicts - 1));
 
     private void EnterAsPlayer()
     {
@@ -710,11 +719,12 @@ public sealed partial class CsqcHost : IDisposable
     internal bool HasKeyBindings => _options.KeyBinding is not null;
     internal CsqcFindKeys? FindKeysForCommand => _options.FindKeysForCommand;
     internal int UriGetCallbackFunction => _fnUriGetCallback;
+    internal VortexArena.Legacy.Crypto.LegacyIdentityStore? IdentityStore => _options.IdentityStore;
 
     // Curl_Begin_ToMemory_POST: true if the request was taken and URI_Get_Callback will hear of it.
-    internal bool UriBegin(string url, float id, string? postContentType, byte[]? postBody)
+    internal bool UriBegin(string url, float id, string? postContentType, byte[]? postBody, int keyId = -1)
     {
-        if (_options.UriRequests is { } requests) return requests.Begin(url, id, postContentType, postBody);
+        if (_options.UriRequests is { } requests) return requests.Begin(url, id, postContentType, postBody, keyId);
         return postContentType is null && (_options.UriGet?.Invoke(url, QcVm.FloatToInt(id)) ?? false);
     }
 
@@ -852,6 +862,11 @@ public sealed partial class CsqcHost : IDisposable
         BeginPayload("CSQC_Ent_Update", serverEntity);
         bool ok;
         int edict = _serverToCsqc[serverEntity];
+        if (edict != 0 && !IsValidServerMapping(serverEntity, edict))
+        {
+            ClearServerMapping(serverEntity, edict);
+            edict = 0;
+        }
         SetInt(Globals.Self, edict);
         if (edict == 0)
         {
@@ -905,7 +920,7 @@ public sealed partial class CsqcHost : IDisposable
                 return false;
             }
         }
-        _serverToCsqc[serverEntity] = edict;
+        SetServerMapping(serverEntity, edict);
         return true;
     }
 
@@ -916,18 +931,54 @@ public sealed partial class CsqcHost : IDisposable
         if ((uint)serverEntity >= DpProtocol.MaxEdicts || _disposed) return;
         int edict = _serverToCsqc[serverEntity];
         if (edict == 0) return;
+        if (!IsValidServerMapping(serverEntity, edict))
+        {
+            ClearServerMapping(serverEntity, edict);
+            return;
+        }
         int oldSelf = GetInt(Globals.Self);
         SetFloat(Globals.Time, (float)State.Time);
         SetInt(Globals.Self, edict);
         Run(_fnEntRemove, 0, "CSQC_Ent_Remove");
-        _serverToCsqc[serverEntity] = 0;
+        ClearServerMapping(serverEntity, edict);
         SetInt(Globals.Self, oldSelf);
         EntityRemoves++;
     }
 
     /// <summary>cl.csqc_server2csqcentitynumber: the program's entity for a server entity, or 0.</summary>
-    public int EdictForServerEntity(int serverEntity) =>
-        (uint)serverEntity < DpProtocol.MaxEdicts ? _serverToCsqc[serverEntity] : 0;
+    public int EdictForServerEntity(int serverEntity)
+    {
+        if ((uint)serverEntity >= DpProtocol.MaxEdicts) return 0;
+        int edict = _serverToCsqc[serverEntity];
+        return edict != 0 && IsValidServerMapping(serverEntity, edict) ? edict : 0;
+    }
+
+    private bool IsValidServerMapping(int serverEntity, int edict)
+    {
+        if (edict <= 0 || edict >= Vm.NumEdicts || Vm.IsFree(edict)) return false;
+        if (Fields.EntNum < 0) return true;
+        int curEntNum = QcVm.FloatToInt(Vm.PeekFieldFloat(edict, Fields.EntNum));
+        // Without CSQC_Ent_Spawn the engine stamps .entnum = serverEntity on spawn; with CSQC_Ent_Spawn the
+        // program may leave .entnum at 0, but a nonzero .entnum pointing elsewhere means the slot was reassigned.
+        return _fnEntSpawn == 0 ? curEntNum == serverEntity : (curEntNum == 0 || curEntNum == serverEntity);
+    }
+
+    private void SetServerMapping(int serverEntity, int edict)
+    {
+        _serverToCsqc[serverEntity] = edict;
+        if (edict <= 0) return;
+        if (edict >= _csqcToServer.Length)
+            Array.Resize(ref _csqcToServer, Math.Max(edict + 1, _csqcToServer.Length * 2));
+        _csqcToServer[edict] = serverEntity;
+    }
+
+    private void ClearServerMapping(int serverEntity, int edict)
+    {
+        if ((uint)serverEntity < DpProtocol.MaxEdicts && _serverToCsqc[serverEntity] == edict)
+            _serverToCsqc[serverEntity] = 0;
+        if ((uint)edict < (uint)_csqcToServer.Length && _csqcToServer[edict] == serverEntity)
+            _csqcToServer[edict] = 0;
+    }
 
     // ---- entities ----------------------------------------------------------------------------------
 
@@ -966,6 +1017,19 @@ public sealed partial class CsqcHost : IDisposable
     /// <summary>A model's existence and normal bounds, asked of the presentation once per name.</summary>
     internal bool ModelBounds(string name, out QcVector mins, out QcVector maxs)
     {
+        int mountVersion = Services.Files.MountVersion;
+        if (mountVersion != _modelBoundsMountVersion)
+        {
+            _modelBoundsMountVersion = mountVersion;
+            if (_modelBounds.Count > 0)
+            {
+                List<string>? stale = null;
+                foreach (KeyValuePair<string, (bool Exists, QcVector Mins, QcVector Maxs)> kv in _modelBounds)
+                    if (!kv.Value.Exists) (stale ??= new()).Add(kv.Key);
+                if (stale is not null)
+                    foreach (string key in stale) _modelBounds.Remove(key);
+            }
+        }
         if (!_modelBounds.TryGetValue(name, out (bool Exists, QcVector Mins, QcVector Maxs) entry))
         {
             // "null" is a model the engine makes up (model_shared.c Mod_LoadModel): nothing to draw,
@@ -977,6 +1041,46 @@ public sealed partial class CsqcHost : IDisposable
         mins = entry.Mins;
         maxs = entry.Maxs;
         return entry.Exists;
+    }
+
+    internal void TrackPendingModelIndex(int edict, int modelIndex)
+    {
+        if (edict <= 0 || modelIndex <= 0) return;
+        (_pendingModelIndex ??= new())[edict] = modelIndex;
+    }
+
+    internal void ClearPendingModelIndex(int edict) => _pendingModelIndex?.Remove(edict);
+
+    /// <summary>
+    /// Called when a late <c>svc_precache</c> defines server model slot <paramref name="index"/>:
+    /// finishes binding any live edict whose <c>setmodelindex</c> arrived before the precache did.
+    /// </summary>
+    public void OnModelPrecached(int index, string name)
+    {
+        if (_disposed || index <= 0 || string.IsNullOrEmpty(name) || _pendingModelIndex is not { Count: > 0 } pending)
+            return;
+        List<int>? resolved = null;
+        foreach (KeyValuePair<int, int> kv in pending)
+        {
+            int edict = kv.Key;
+            if (kv.Value != index) continue;
+            (resolved ??= new()).Add(edict);
+            if (edict <= 0 || edict >= Vm.NumEdicts || Vm.IsFree(edict)) continue;
+            if (QcVm.FloatToInt(Vm.PeekFieldFloat(edict, Fields.ModelIndex)) != index) continue;
+            Vm.FieldInt(edict, Fields.Model) = Vm.EngineString(name);
+            QcVector curMins = Vm.PeekFieldVector(edict, Fields.Mins), curMaxs = Vm.PeekFieldVector(edict, Fields.Maxs);
+            if (curMins.X == 0 && curMins.Y == 0 && curMins.Z == 0
+                && curMaxs.X == 0 && curMaxs.Y == 0 && curMaxs.Z == 0
+                && ModelBounds(name, out QcVector mins, out QcVector maxs))
+            {
+                Vm.FieldVector(edict, Fields.Mins) = mins;
+                Vm.FieldVector(edict, Fields.Maxs) = maxs;
+                Vm.FieldVector(edict, Fields.Size) = new QcVector(maxs.X - mins.X, maxs.Y - mins.Y, maxs.Z - mins.Z);
+                LinkEdict(edict);
+            }
+        }
+        if (resolved is not null)
+            foreach (int edict in resolved) pending.Remove(edict);
     }
 
     /// <summary>
@@ -1047,9 +1151,29 @@ public sealed partial class CsqcHost : IDisposable
         Presentation.World.LinkEdict(edict, absMin, absMax);
     }
 
-    // CLVM_free_edict (World_UnlinkEdict).
+    // CLVM_free_edict (World_UnlinkEdict + cl.csqc_server2csqcentitynumber cleanup + scene proxy release).
     private void UnlinkEdict(int edict)
     {
+        if (edict > 0)
+        {
+            // DarkPlaces CLVM_free_edict zeroes cl.csqc_server2csqcentitynumber[entnum] when CSQC calls
+            // remove(e) locally, preventing recycled edict slots from being targeted by later updates.
+            if (Fields.EntNum >= 0 && edict < Vm.NumEdicts)
+            {
+                int entnum = QcVm.FloatToInt(Vm.PeekFieldFloat(edict, Fields.EntNum));
+                if (entnum > 0 && entnum < DpProtocol.MaxEdicts && _serverToCsqc[entnum] == edict)
+                    _serverToCsqc[entnum] = 0;
+            }
+            if ((uint)edict < (uint)_csqcToServer.Length)
+            {
+                int mappedServer = _csqcToServer[edict];
+                _csqcToServer[edict] = 0;
+                if (mappedServer > 0 && mappedServer < DpProtocol.MaxEdicts && _serverToCsqc[mappedServer] == edict)
+                    _serverToCsqc[mappedServer] = 0;
+            }
+            _pendingModelIndex?.Remove(edict);
+            Presentation.Scene.ReleaseEdict(edict);
+        }
         if ((uint)edict < (uint)_linked.Length && _linked[edict])
         {
             _linked[edict] = false;

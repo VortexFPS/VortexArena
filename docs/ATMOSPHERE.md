@@ -86,8 +86,8 @@ plain fog, also with `r_weather 0` or `r_weather_force`. It is off by default an
 | `r_weather` | What is drawn |
 |---|---|
 | 0 | Nothing, except plain fog on a server that requires it. The sky stays. |
-| 1 | Clouds, plain fog and up to 3,000 pieces of rain or snow. No puddles, no snow on the ground. |
-| 2 | Adds wet ground, puddles that mirror the sky and the outlines of walls, ripples, snow cover, splashes and up to 13,000 pieces. |
+| 1 | Clouds, plain fog and up to 3,000 pieces of rain or snow, which slant with the wind and stop at walls. No puddles, no snow on the ground, no footprints. |
+| 2 | Adds wet ground, puddles that mirror the sky and the outlines of walls, ripples, snow cover, footprints, dry ground behind walls in wind, splashes and up to 13,000 pieces. |
 | 3 | Puddles mirror everything in view. Ground fog drifts in banks. Up to 30,000 pieces. |
 
 What the weather adds to the graphics card's time for one frame, measured on an RTX 3080 at 2560×1440 in one outdoor
@@ -98,6 +98,10 @@ spot of the map `trident`:
 | Downpour | under 0.05 ms | 0.4 ms | 1.0 ms |
 | Snow | under 0.05 ms | 0.2 ms | 0.5 ms |
 | Blizzard with fog | 0.2 ms | 0.3 ms | 1.2 ms |
+
+The table is from before slanted rain and footprints. Drawn alone at 1920×1080 on the same card, outside the game, the
+ground takes about 0.1 ms more than before in calm weather and 0.3 to 0.5 ms more in strong wind, because each pixel
+looks back along the path of the rain. A thousand footprints take about 0.04 ms.
 
 A slower card takes longer in proportion. To measure on another computer, use `r_frametimes 5 <file>` with the frame
 limit and vsync off.
@@ -145,7 +149,12 @@ Finished detailed skies are stored losslessly in the user's `skycache/` folder. 
 24 recent `.sky` files within a 1 GiB budget. Changing the generator version invalidates previous pictures.
 
 **Shelter.** `SkyExposure` looks down on the map's collision brushes and stores the height of the topmost surface for
-each place. Everything asks that picture whether it is outdoors. This is why rain stops at a roof.
+each place. Everything asks that picture whether it is outdoors. This is why rain stops at a roof. A second picture
+holds the underside of the roof and the floor below it, and marks open water, slime and lava, where no puddle or snow lies.
+
+**Wind and walls.** Rain that slants is followed back towards the wind (`RainReach`): a wall or roof on that path keeps
+the place dry, with a soft edge, and rain reaches a little way in under an eave or through a door. Drops, splashes and
+wet ground all use it. Without wind only the place's own column counts.
 
 **Light.** `SkyLighting` works out the lamps and the sky dome from the sky's settings alone, without its pictures, so a
 server or a build machine without a graphics card gets the same result. `SkyBake` hands them to the bakes.
@@ -154,10 +163,18 @@ server or a build machine without a graphics card gets the same result. `SkyBake
 simulated and nothing is sent to the graphics card per frame.
 
 **Ground.** One pass over the screen finds where each pixel lies in the map and adds water or snow. No map material has
-to know about it.
+to know about it. Several layers of noise and the hollows of the map decide where puddles lie, so their shores are
+irregular, with damp ground around them and a shallow rim. In rain they swell and shrink slowly, and not all at the same
+time, and gusts ruffle them. They never leave their hollows.
+
+**Footprints.** Players leave prints where a boot comes down: soles pressed into snow, dark ones in ash and on wet
+ground, rings in a puddle. The next few steps out of a puddle are wet, also indoors. Falling snow fills prints, rain
+washes them away, and the oldest go first when there are too many. Doors and lifts take no prints. Players who are nearly
+invisible leave none, and neither do others whose model has no procedural legs. `WeatherGround.At` tells the game what
+lies on the ground at a place. It uses the shaders' formulas, so change both together.
 
 **Code.** Data and presets: `src/VortexArena.Common/Atmosphere/`. Drawing and the editor panel: `game/atmosphere/`.
-Tests: `AtmosphereTests`.
+Tests: `AtmosphereTests`, `WeatherGroundTests` and `FootprintTests`.
 
 ## Add or change a preset
 

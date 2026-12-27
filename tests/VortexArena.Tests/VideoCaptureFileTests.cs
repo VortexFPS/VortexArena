@@ -305,7 +305,7 @@ public class VideoCaptureFileTests : IDisposable
         Assert.Null(FfmpegCommand.Locate("/nope/ffmpeg", "/usr/local/bin", false, exists));
         Assert.Null(FfmpegCommand.Locate("ffmpeg", "/usr/bin", false, exists));
         Assert.Null(FfmpegCommand.Locate("ffmpeg", null, false, exists));
-        Assert.Equal(Path.Combine(@"C:\tools", "ffmpeg") + ".exe", FfmpegCommand.Locate("ffmpeg", @"C:\Windows;C:\tools", true, p => exists(p.Replace('/', '\\'))));
+        Assert.Equal(@"C:\tools\ffmpeg.exe", FfmpegCommand.Locate("ffmpeg", @"C:\Windows;C:\tools", true, exists));
     }
 
     [Fact]
@@ -445,11 +445,12 @@ public class VideoCaptureFileTests : IDisposable
               ]
             }
             """;
-        Assert.True(CaptureJobFile.TryParse(json, "/batch", new CaptureSettings(), ResolveDemo, out var jobs, out var errors),
+        string batchDir = Path.Combine(_dir, "batch");
+        Assert.True(CaptureJobFile.TryParse(json, batchDir, new CaptureSettings(), ResolveDemo, out var jobs, out var errors),
             string.Join("; ", errors));
         Assert.Equal(4, jobs.Count);
         Assert.Equal("/demos/match.xgd", jobs[0].Demo);
-        Assert.Equal("/batch/frag1.mp4", jobs[0].Output);
+        Assert.Equal(Path.Combine(batchDir, "frag1.mp4"), jobs[0].Output);
         Assert.Equal(new CaptureTimeRange(412, 427), jobs[0].Range);
         Assert.Equal(new CaptureSize(1920, 1080), jobs[0].Settings.Size);
         Assert.True(jobs[0].Settings.Hashes);
@@ -459,7 +460,7 @@ public class VideoCaptureFileTests : IDisposable
         Assert.Equal("/demos/other.xgd", jobs[2].Demo);
         Assert.Equal(CaptureFormat.Avi, jobs[2].Format);
         Assert.Equal(new CaptureTimeRange(10, 25.5), jobs[3].Range);
-        Assert.Equal(new CaptureView(CaptureViewKind.Script, "/batch/shots/a.xgcs"), jobs[3].Settings.View);
+        Assert.Equal(new CaptureView(CaptureViewKind.Script, Path.Combine(batchDir, "shots", "a.xgcs")), jobs[3].Settings.View);
     }
 
     [Theory]
@@ -486,19 +487,25 @@ public class VideoCaptureFileTests : IDisposable
     [Fact]
     public void JobFile_Write_Round_Trips()
     {
+        string demoM = Path.Combine(_dir, "d", "m.xgd");
+        string demoN = Path.Combine(_dir, "d", "n.xgd");
+        string outA = Path.Combine(_dir, "v", "a.mp4");
+        string outB = Path.Combine(_dir, "v", "b.avi");
+        string ffmpegPath = Path.Combine(_dir, "x", "ffmpeg");
+        string scriptC = Path.Combine(_dir, "s", "c.xgcs");
         var original = new List<CaptureJob>
         {
             new()
             {
-                Demo = "/d/m.xgd", Output = "/v/a.mp4", Range = new CaptureTimeRange(1.25, 9),
+                Demo = demoM, Output = outA, Range = new CaptureTimeRange(1.25, 9),
                 Settings = new CaptureSettings { Fps = 30, Size = new CaptureSize(800, 600), Quality = 0.5f, Hashes = true, KeepAvi = true,
                     View = new CaptureView(CaptureViewKind.Follow, "3"), Format = CaptureFormat.Mp4, BookmarkPre = 7, BookmarkPost = 2,
-                    WarmupFrames = 33, PrerollSeconds = 0.25, Ffmpeg = "/x/ffmpeg" },
+                    WarmupFrames = 33, PrerollSeconds = 0.25, Ffmpeg = ffmpegPath },
             },
-            new() { Demo = "/d/n.xgd", Output = "/v/b.avi", Bookmark = "#2",
-                Settings = new CaptureSettings { View = new CaptureView(CaptureViewKind.Script, "/s/c.xgcs") } },
+            new() { Demo = demoN, Output = outB, Bookmark = "#2",
+                Settings = new CaptureSettings { View = new CaptureView(CaptureViewKind.Script, scriptC) } },
         };
-        Assert.True(CaptureJobFile.TryParse(CaptureJobFile.Write(original), "/elsewhere", new CaptureSettings { Fps = 99 }, d => d,
+        Assert.True(CaptureJobFile.TryParse(CaptureJobFile.Write(original), Path.Combine(_dir, "elsewhere"), new CaptureSettings { Fps = 99 }, d => d,
             out var back, out var errors), string.Join("; ", errors));
         Assert.Equal(original, back);
     }

@@ -9,7 +9,26 @@ public class LegacyPlayerCvarsTests
     [Theory]
     [InlineData("fov")]
     [InlineData("sensitivity")]
+    [InlineData("_cl_name")]
+    [InlineData("name")]
     [InlineData("_cl_color")]
+    [InlineData("_cl_playermodel")]
+    [InlineData("playermodel")]
+    [InlineData("_cl_playerskin")]
+    [InlineData("playerskin")]
+    [InlineData("_cl_rate")]
+    [InlineData("rate")]
+    [InlineData("m_filter")]
+    [InlineData("m_accelerate")]
+    [InlineData("m_accelerate_power")]
+    [InlineData("m_accelerate_natural_strength")]
+    [InlineData("in_pitch_min")]
+    [InlineData("in_pitch_max")]
+    [InlineData("showfps")]
+    [InlineData("cl_movement_track_canjump")]
+    [InlineData("cl_physics")]
+    [InlineData("cl_allow_uidtracking")]
+    [InlineData("cl_allow_uid2name")]
     [InlineData("cl_zoomfactor")]
     [InlineData("cl_weaponpriority")]
     [InlineData("cl_hitsound")]
@@ -33,17 +52,44 @@ public class LegacyPlayerCvarsTests
     [InlineData("r_viewscale")]        // already applied to the whole window
     [InlineData("v_brightness")]       // the same
     [InlineData("cl_movement")]
-    [InlineData("cl_movement_track_canjump")]
     [InlineData("cl_netfps")]
     [InlineData("cl_maxfps")]
     [InlineData("cl_autodemo")]
     [InlineData("cl_forwardspeed")]
-    [InlineData("cl_allow_uidtracking")]
     [InlineData("cl_startcount")]
     [InlineData("rcon_password")]
     [InlineData("con_logfile")]
     [InlineData("legacy_data")]
     public void EverythingElseStays(string name) => Assert.False(LegacyPlayerCvars.IsPlayerSetting(name));
+
+    [Theory]
+    [InlineData("cl_weaponpriority", true)]
+    [InlineData("cl_weaponpriority0", true)]
+    [InlineData("cl_autoswitch", true)]
+    [InlineData("cl_autoswitch_blacklist", true)]
+    [InlineData("cl_gunalign", true)]
+    [InlineData("cl_allow_uid2name", true)]
+    [InlineData("cl_allow_uidtracking", true)]
+    [InlineData("cl_noantilag", true)]
+    [InlineData("cl_physics", true)]
+    [InlineData("cl_movement_track_canjump", true)]
+    [InlineData("sensitivity", false)]
+    [InlineData("fov", false)]
+    [InlineData("rcon_password", false)]
+    public void IdentifiesReplicatedGameplayCvars(string name, bool expected) =>
+        Assert.Equal(expected, LegacyPlayerCvars.IsReplicatedGameplayCvar(name));
+
+    [Fact]
+    public void StringIdentityCvarsCanChangeFromNumericToText()
+    {
+        var player = new CvarService();
+        var session = new CvarService();
+        player.Register("_cl_name", "Alice");
+        session.Register("_cl_name", "123");
+
+        Assert.True(LegacyPlayerCvars.Copy(player, session, "_cl_name"));
+        Assert.Equal("Alice", session.GetString("_cl_name"));
+    }
 
     [Theory]
     [InlineData("crosshair_size", "0.4", "0.6", true)]

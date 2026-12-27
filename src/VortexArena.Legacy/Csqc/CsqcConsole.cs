@@ -70,16 +70,10 @@ public sealed class CsqcConsole
 
         _commands.Register(interpreter, "sendcvar", argv =>
         {
-            // Xonotic's setreport reports the consent choice in the sentcvar format. Only expose that
-            // known, numeric setting: a request for an arbitrary local setting must not disclose it.
-            if (argv.Count != 2 || !argv[1].Equals(consent, StringComparison.OrdinalIgnoreCase))
+            if (argv.Count != 2)
                 return;
-            string value = _services.CvarString(consent);
-            if (value is not ("0" or "1"))
-                return;
-            ForwardedToServer++;
-            SendToServer?.Invoke($"sentcvar {consent} \"{value}\"");
-        }, "report the legacy player-name consent choice to the server");
+            SendCvar(argv[1]);
+        }, "report a replicated client cvar to the server");
 
         _commands.Register(interpreter, "cmd", argv =>
         {
@@ -102,6 +96,82 @@ public sealed class CsqcConsole
     }
 
     public ConfigInterpreter Interpreter { get; }
+
+    /// <summary>
+    /// Whether <paramref name="name"/> is a non-private client cvar that may be reported to a legacy
+    /// server via <c>sendcvar</c> / <c>sentcvar</c>. Rejects private engine secrets (such as
+    /// <c>rcon_password</c>, <c>crypto_*</c>, <c>sv_*</c>, <c>net_*</c>, <c>log_*</c>,
+    /// <c>con_logfile</c>, <c>sessionid</c>) and malformed names.
+    /// </summary>
+    public static bool IsSendableCvar(string name)
+    {
+        if (string.IsNullOrEmpty(name) || name.Length > 128) return false;
+        foreach (char c in name)
+            if (!(char.IsAsciiLetterOrDigit(c) || c == '_')) return false;
+        if ((Menu.MenuEngineCvarInfo.Flags(name) & Menu.MenuEngineCvarInfo.Private) != 0)
+            return false;
+
+        string lower = name.ToLowerInvariant();
+        if (lower.StartsWith("rcon_", StringComparison.Ordinal)
+            || lower.StartsWith("crypto_", StringComparison.Ordinal)
+            || lower.StartsWith("sv_", StringComparison.Ordinal)
+            || lower.StartsWith("net_", StringComparison.Ordinal)
+            || lower.StartsWith("log_", StringComparison.Ordinal)
+            || lower.StartsWith("curl_", StringComparison.Ordinal)
+            || lower.StartsWith("fs_", StringComparison.Ordinal)
+            || lower.StartsWith("legacy_", StringComparison.Ordinal)
+            || lower.StartsWith("cl_curl", StringComparison.Ordinal)
+            || lower.StartsWith("cl_iplog", StringComparison.Ordinal)
+            || lower.StartsWith("cl_db_", StringComparison.Ordinal)
+            || lower is "con_logfile" or "sessionid" or "password" or "hostname")
+            return false;
+
+        return lower.StartsWith("cl_", StringComparison.Ordinal)
+            || lower.StartsWith("_cl_", StringComparison.Ordinal)
+            || lower.StartsWith("hud_", StringComparison.Ordinal)
+            || lower.StartsWith("crosshair", StringComparison.Ordinal)
+            || lower.StartsWith("chase_", StringComparison.Ordinal)
+            || lower.StartsWith("g_waypointsprite_", StringComparison.Ordinal)
+            || lower.StartsWith("notification_", StringComparison.Ordinal)
+            || lower.StartsWith("sbar_", StringComparison.Ordinal)
+            || lower.StartsWith("con_chat", StringComparison.Ordinal)
+            || lower.StartsWith("con_notify", StringComparison.Ordinal)
+            || lower.StartsWith("vid_con", StringComparison.Ordinal)
+            || lower is "fov" or "prvm_language" or "v_idlescale" or "r_drawviewmodel" or "menu_cl_gunalign"
+            || LegacyPlayerCvars.IsPlayerSetting(lower);
+    }
+
+    /// <summary>
+    /// Reports a valid, non-private replicated client cvar to the server as
+    /// <c>sentcvar &lt;name&gt; "&lt;value&gt;"</c>, sanitizing quotes and newlines so the wire command
+    /// cannot break framing. Undecided <c>cl_allow_uid2name</c> values (not <c>"0"</c> or <c>"1"</c>)
+    /// remain local.
+    /// </summary>
+    public bool SendCvar(string name)
+    {
+        if (!IsSendableCvar(name) || !_services.CvarExists(name))
+            return false;
+        string raw = _services.CvarString(name);
+        if (name.Equals("cl_allow_uid2name", StringComparison.OrdinalIgnoreCase) && raw is not ("0" or "1"))
+            return false;
+        string sanitized = SanitizeCvarValue(raw);
+        ForwardedToServer++;
+        SendToServer?.Invoke($"sentcvar {name} \"{sanitized}\"");
+        return true;
+    }
+
+    private static string SanitizeCvarValue(string raw)
+    {
+        if (string.IsNullOrEmpty(raw)) return "";
+        StringBuilder sb = new(Math.Min(raw.Length, 512));
+        for (int i = 0; i < raw.Length && sb.Length < 512; i++)
+        {
+            char c = raw[i];
+            if (c < ' ' || c is '"' or '\r' or '\n') continue;
+            sb.Append(c);
+        }
+        return sb.ToString();
+    }
 
     private void RunGameCommand(IReadOnlyList<string> argv)
     {

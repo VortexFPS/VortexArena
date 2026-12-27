@@ -748,6 +748,9 @@ public sealed partial class NetGame : Node3D
         if (_demoRecorder is not { } recorder)
             return;
         _demoRecorder = null;
+        if (_client is not null)
+            _client.DemoTap = null;
+        _clientDemoTap = null;
         RefreshDemoSink(); // [T80] the relay uplink (if any) keeps streaming
         recorder.Stop();
         if (recorder.Fault is null)

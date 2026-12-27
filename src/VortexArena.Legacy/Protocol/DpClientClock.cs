@@ -22,11 +22,23 @@ public sealed class DpClientClock
     private const int TimeSyncErrors = 32; // NUM_TS_ERRORS
     private readonly float[] _errors = new float[TimeSyncErrors];
     private int _errorIndex;
+    // Pending drift (target - Time) applied smoothly across Advance() frames instead of stepping
+    // Time backwards on a single packet frame (which at high FPS collapses frametime to 0 and beats
+    // CSQC weapon-sway exponential filters).
+    private double _drift;
 
     /// <summary>cl.time.</summary>
     public double Time { get; private set; }
     /// <summary>cl.oldtime: <see cref="Time"/> before the last <see cref="Advance"/>.</summary>
     public double OldTime { get; private set; }
+    /// <summary>The monotonic clock delta applied by the last <see cref="Advance"/> (in server-time seconds).</summary>
+    public double FrameDelta { get; private set; }
+    /// <summary>
+    /// Smooth, non-collapsing frame delta to pass to <c>CSQC_UpdateView</c> (<c>frametime</c>). Uses
+    /// <see cref="FrameDelta"/> during live play and normal demos (so packet-time resets never collapse
+    /// or spike <c>frametime</c>), and <c>max(0, Time - OldTime)</c> in <see cref="TimeDemo"/> mode.
+    /// </summary>
+    public double RenderFrameTime => Demo && TimeDemo ? Math.Max(0.0, Time - OldTime) : FrameDelta;
     /// <summary>cl.mtime[0]: the newest stamp.</summary>
     public double ServerTime { get; private set; }
     /// <summary>cl.mtime[1]: the one before, never more than 0.1 s older.</summary>
@@ -60,13 +72,17 @@ public sealed class DpClientClock
 
     public void Reset()
     {
-        Time = OldTime = ServerTime = ServerPrevTime = 0;
+        Time = OldTime = ServerTime = ServerPrevTime = FrameDelta = _drift = 0;
         Array.Clear(_errors);
         _errorIndex = 0;
     }
 
     /// <summary>The clock put on the newest server stamp, with nothing left to interpolate (a paused recording).</summary>
-    public void HoldAtServerTime() => Time = OldTime = ServerTime;
+    public void HoldAtServerTime()
+    {
+        Time = OldTime = ServerTime;
+        FrameDelta = _drift = 0;
+    }
 
     /// <summary>
     /// [T81] Put the clock on <paramref name="time"/> at once, as a demo seek does: the recording is then read up to
@@ -79,12 +95,36 @@ public sealed class DpClientClock
     }
 
     /// <summary>CL_Frame: the clock runs on by one frame. <paramref name="frameTime"/> is wall time,
-    /// which the C limits to 0.1 s ("networking assumes at least 10fps") and scales by slowmo.</summary>
+    /// which the C limits to 0.1 s ("networking assumes at least 10fps") and scales by slowmo.
+    /// Pending drift from bounded network sync is slewed smoothly proportional to <paramref name="frameTime"/>
+    /// so <see cref="Time"/> never reverses and <see cref="FrameDelta"/> never collapses to 0 on high-FPS
+    /// packet frames.</summary>
     public void Advance(double frameTime, bool paused = false)
     {
         OldTime = Time;
-        if (!paused)
-            Time += Math.Clamp(frameTime, 0, 0.1) * TimeScale * (double.IsFinite(ClientTimeScale) && ClientTimeScale > 0 ? ClientTimeScale : 1);
+        if (paused)
+        {
+            FrameDelta = 0;
+            return;
+        }
+        double speedScale = double.IsFinite(ClientTimeScale) && ClientTimeScale > 0 ? ClientTimeScale : 1;
+        double baseDelta = Math.Clamp(frameTime, 0, 0.1) * TimeScale * speedScale;
+        double delta = baseDelta;
+        if (baseDelta > 0 && _drift != 0 && !Demo)
+        {
+            bool fast = Math.Abs(_drift) > 0.1;
+            double maxSlow = (fast ? 0.5 : 0.15) * baseDelta;
+            double maxFast = (fast ? 0.5 : 0.10) * baseDelta;
+            double want = _drift * Math.Min(1.0, baseDelta * 10.0);
+            double step = Bound(-maxSlow, want, maxFast);
+            if (_drift > 0 && step > _drift) step = _drift;
+            else if (_drift < 0 && step < _drift) step = _drift;
+            delta = baseDelta + step;
+            _drift -= step;
+            if (Math.Abs(_drift) < 1e-9) _drift = 0;
+        }
+        Time += delta;
+        FrameDelta = delta;
     }
 
     /// <summary>
@@ -98,6 +138,7 @@ public sealed class DpClientClock
         if (ServerPrevTime == ServerTime || !signedOn || (Demo && TimeDemo))
         {
             Time = ServerPrevTime = newTime;
+            _drift = 0;
             return;
         }
         if (Demo)
@@ -105,6 +146,7 @@ public sealed class DpClientClock
             // "when time falls behind during demo playback it means the cl.mtime[1] was altered due to a
             // large time gap, so treat it as an instant change in time"
             if (Time < newTime - 0.1) ServerPrevTime = Time = newTime;
+            _drift = 0;
             return;
         }
 
@@ -114,10 +156,14 @@ public sealed class DpClientClock
         int mode = BoundMode is >= 0 and <= 7 ? BoundMode : 6;
         switch (mode)
         {
+            case 0:
+                _drift = 0;
+                break;
             case 1:
             case 2:
             case 3:
             {
+                _drift = 0;
                 Time += (m1 - Time) * Math.Clamp(SyncFactor, 0, 1);
                 double timeHigh = m1 + (m0 - m1) * BoundTolerance;
                 if (mode == 1)
@@ -131,19 +177,20 @@ public sealed class DpClientClock
                 break;
             }
             case 4:
-                if (Math.Abs(Time - m1) > 0.5) Time = m1;                       // reset
-                else if (Math.Abs(Time - m1) > 0.1) Time += 0.5 * (m1 - Time);  // fast
-                else if (Time > m1) Time -= 0.002 * TimeScale;                  // fall into the past by 2ms
-                else Time += 0.001 * TimeScale;                                 // creep forward 1ms
-                break;
             case 5:
-                if (Math.Abs(Time - m1) > 0.5) Time = m1;
-                else if (Math.Abs(Time - m1) > 0.1) Time += 0.5 * (m1 - Time);
-                else Time = Bound(Time - 0.002 * TimeScale, m1, Time + 0.001 * TimeScale);
-                break;
             case 6:
-                Time = Bound(m1, Time, m0);
-                Time = Bound(Time - 0.002 * TimeScale, m1, Time + 0.001 * TimeScale);
+                // Smooth bounded sync: only snap on explicit large jumps (>0.5 s); otherwise record
+                // residual drift and slew it continuously inside Advance() so Time never moves backwards
+                // on a single packet frame at high FPS.
+                if (Math.Abs(Time - m1) > 0.5)
+                {
+                    Time = m1;
+                    _drift = 0;
+                }
+                else
+                {
+                    _drift = m1 - Time;
+                }
                 break;
             case 7:
             {
@@ -151,12 +198,19 @@ public sealed class DpClientClock
                 // correction rate is dynamic and gradual (max 10% of mean error per tic)"
                 // in event of packet loss, cl.mtime[1] could be very old, so avoid if possible
                 double target = TicRate > 0 ? m0 - TicRate : m1;
+                if (Math.Abs(Time - target) > 0.5)
+                {
+                    Time = target;
+                    _drift = 0;
+                    break;
+                }
                 _errors[_errorIndex] = 1.0f / Math.Max((float)Math.Abs(Time - target), 1.17549435e-38f); // FLT_MIN
                 _errorIndex = (_errorIndex + 1) % TimeSyncErrors;
                 float error = 0;
                 for (int i = 0; i < TimeSyncErrors; i++) error += _errors[i];
                 error = 0.1f / (error / TimeSyncErrors);
-                Time = Bound(Time - error, target, Time + error);
+                double limit = error * 6.0;
+                _drift = Bound(-limit, target - Time, limit);
                 break;
             }
         }
@@ -166,7 +220,7 @@ public sealed class DpClientClock
     /// CL_LerpPoint (cl_main.c:763-779): fraction between <see cref="ServerPrevTime"/> and
     /// <see cref="ServerTime"/> at which interpolated client state is evaluated for the current frame.
     /// </summary>
-    public float LerpPoint()
+    public float LerpPoint(float? excessOverride = null)
     {
         if (BoundMode == 1)
             Time = Bound(ServerPrevTime, Time, ServerTime);
@@ -178,7 +232,8 @@ public sealed class DpClientClock
             return 1f;
         }
 
-        double excess = float.IsFinite(LerpExcess) ? Math.Max(0.0, LerpExcess) : 0.0;
+        float rawExcess = excessOverride ?? LerpExcess;
+        double excess = float.IsFinite(rawExcess) ? Math.Max(0.0, rawExcess) : 0.0;
         double f = (Time - ServerPrevTime) / (ServerTime - ServerPrevTime);
         return (float)Bound(0.0, f, 1.0 + excess);
     }

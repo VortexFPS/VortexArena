@@ -74,8 +74,19 @@ public partial class ConsoleOverlay : CanvasLayer
     private Action<string>? _remoteSender;
 
     internal Func<IEnumerable<VortexArena.Common.Framework.Entity>?>? ClientEntities { get; init; }
+    internal Func<bool>? IsHosting { get; init; }
+    internal Func<(string Host, int Port, int? FallbackPort)?>? RconTargetResolver { get; init; }
+    internal Func<bool>? IsPlayingLegacyDemo { get; init; }
     internal Func<bool, bool>? AnswerNamePrompt { get; init; }
     internal Func<string, bool>? LegacyDiagnostic { get; init; }
+
+    private sealed class ClientDeferEntry
+    {
+        public ulong FireAtMsec;
+        public string Command = "";
+        public bool Cancelled;
+    }
+    private readonly List<ClientDeferEntry> _clientDefers = new();
 
     /// <summary>The input history (DP's <c>Key_History_*</c> ring), loaded at Initialize and saved on teardown.</summary>
     private readonly ConsoleHistory _history = new();
@@ -92,6 +103,9 @@ public partial class ConsoleOverlay : CanvasLayer
 
     /// <summary>True while the drop-down is showing (mirrors <see cref="ConsoleState.IsOpen"/>).</summary>
     public bool IsOpen => _panel.Visible;
+
+    /// <summary>Restore any client-side <c>settemp</c> overrides (called on match teardown/map transition).</summary>
+    public void RestoreSettemp() => _commands?.RestoreSettemp();
 
     public override void _Ready()
     {
@@ -149,6 +163,8 @@ public partial class ConsoleOverlay : CanvasLayer
         _remoteSender = remoteSender;
         _commands = new ConsoleCommands(interp, cvars, Print, Clear, localRouter, remoteSender);
         _commands.BindKeyName = BindInput.TranslateEngineKey;
+        _commands.IsConnectedRemote = () => MenuCommand.InMatch?.Invoke() == true;
+        _commands.OfflineMaplistProvider = () => MapList.OfflineMaplistReply(cvars);
         _commands.MapExists = map => VortexArena.Formats.Vmap.VmapMapSource.MapExists(
             map, MenuState.Vfs, VortexArena.Game.Vmap.VmapService.FindPackage);
         _commands.MapSupportsGametype = map =>
@@ -168,6 +184,14 @@ public partial class ConsoleOverlay : CanvasLayer
         _commands.ScrollbackProvider = BuildScrollbackText;
         _commands.FileWriter = WriteUserFile;
         _commands.History = _history;
+        _commands.SaveConfigHandler = SaveConsoleConfig;
+        _commands.FileListProvider = pattern =>
+        {
+            VortexArena.Formats.Vfs.VirtualFileSystem? vfs = MenuState.Vfs;
+            return vfs is null ? Array.Empty<string>() : SearchContent(vfs, pattern);
+        };
+        _commands.FileLocateProvider = path =>
+            MenuState.Vfs is { } vfs && vfs.TryLocate(path, out string source) ? source : null;
 
         LoadHistory();
 
@@ -315,40 +339,170 @@ public partial class ConsoleOverlay : CanvasLayer
             if (a.Count >= 2) MenuCommand.Connect?.Invoke(a[1]);
             else Print("usage: connect <address>");
         }, "join a server: connect <address>");
+        interp.RegisterCommand("reconnect", _ => MenuCommand.Reconnect?.Invoke(),
+            "reconnect to the last connected server");
+        interp.RegisterCommand("rcon", RunRconCommand,
+            "send a remote-console admin command to a server using rcon_password: rcon <command>");
         interp.RegisterCommand("map", a =>
         {
             if (a.Count >= 2) MenuCommand.StartMap?.Invoke(a[1]);
             else Print("usage: map <name>");
         }, "host a match on a map: map <name>");
-        interp.RegisterCommand("devmap", a => { if (a.Count >= 2) MenuCommand.StartMap?.Invoke(a[1]); },
-            "host a match on a map with cheats available: devmap <name>");
+        interp.RegisterCommand("changelevel", a =>
+        {
+            if (a.Count < 2) { Print("usage: changelevel <name>"); return; }
+            if (MenuCommand.InMatch?.Invoke() == true && IsHosting?.Invoke() != true)
+            {
+                Print($"changelevel: connected to a remote server — use 'vcall gotomap {a[1]}' to vote or 'rcon changelevel {a[1]}' as admin.");
+                return;
+            }
+            MenuCommand.StartMap?.Invoke(a[1]);
+        }, "switch the map while preserving the current server session: changelevel <name>");
+        if (!interp.Aliases.ContainsKey("chmap"))
+            interp.DefineAlias("chmap", "changelevel ${* ?}");
+        interp.RegisterCommand("devmap", a =>
+        {
+            if (a.Count < 2) { Print("usage: devmap <name>"); return; }
+            _cvars?.Set("sv_cheats", "1");
+            _localRouter?.Invoke("set sv_cheats 1");
+            MenuCommand.StartMap?.Invoke(a[1]);
+        }, "host a match on a map with cheats enabled (sv_cheats 1): devmap <name>");
+        interp.RegisterCommand("endmatch", _ =>
+        {
+            if (_localRouter?.Invoke("endmatch") is string outp)
+            {
+                string trimmed = outp.TrimEnd('\n', '\r', ' ', '\t');
+                if (trimmed.Length > 0)
+                    Print(trimmed);
+                return;
+            }
+            Print(MenuCommand.InMatch?.Invoke() == true
+                ? "endmatch: requires a server you are hosting (use 'vcall endmatch' to vote or 'rcon endmatch' as admin)."
+                : "endmatch: no match running.");
+        }, "end the current match immediately on the server you are hosting");
         // `editor [map]` sits beside map/devmap because it IS a map command — same changelevel path, only
         // the gametype differs. No argument re-hosts whatever is running, which is the whole point.
         interp.RegisterCommand("editor", a => MenuCommand.StartEditor?.Invoke(a.Count >= 2 ? a[1] : string.Empty),
             "open the in-game map editor, optionally on a named map: editor [name]");
 
-        // DP Cbuf_Defer_f (cmd.c): "defer <seconds> <command>" runs a command after a delay. The cfg tree and
-        // Xonotic's own aliases use it, and it is what lets a scripted run (`+"defer 20 screenshot"`) act on a
-        // match that is already up. A deferred +button / -button (DP's "+forward", "-showscores") latches or
+        interp.RegisterCommand("playdemo", a =>
+        {
+            if (a.Count < 2) { Print("usage: playdemo <filename>"); return; }
+            MenuCommand.PlayDemo?.Invoke(a[1], false);
+        }, "play back a recorded demo (.xgd or legacy .dem): playdemo <filename>");
+        interp.RegisterCommand("timedemo", a =>
+        {
+            if (a.Count < 2) { Print("usage: timedemo <filename>"); return; }
+            MenuCommand.PlayDemo?.Invoke(a[1], true);
+        }, "benchmark playback of a recorded demo: timedemo <filename>");
+        interp.RegisterCommand("stopdemo", _ =>
+        {
+            if (_localRouter?.Invoke("stopdemo") is string localOut)
+            {
+                string trimmed = localOut.TrimEnd('\n', '\r', ' ', '\t');
+                if (trimmed.Length > 0) Print(trimmed);
+                return;
+            }
+            if (IsPlayingLegacyDemo?.Invoke() == true)
+            {
+                Print("stopping demo playback");
+                MenuCommand.Disconnect?.Invoke();
+                return;
+            }
+            Print("stopdemo: not recording or playing a demo.");
+        }, "stop active demo recording or playback");
+        interp.RegisterCommand("record", a =>
+        {
+            if (a.Count < 2) { Print("usage: record <filename>"); return; }
+            if (_localRouter?.Invoke("record " + JoinTail(a)) is string localOut)
+            {
+                string trimmed = localOut.TrimEnd('\n', '\r', ' ', '\t');
+                if (trimmed.Length > 0) Print(trimmed);
+                return;
+            }
+            Print("record: recording requires a match you are hosting (start a match with `map <name>` first).");
+        }, "record a server-side demo to demos/<filename>.xgd: record <filename>");
+        interp.RegisterCommand("stop", _ =>
+        {
+            if (_localRouter?.Invoke("stop") is string localOut)
+            {
+                string trimmed = localOut.TrimEnd('\n', '\r', ' ', '\t');
+                if (trimmed.Length > 0) Print(trimmed);
+                return;
+            }
+            Print("stop: not recording a demo.");
+        }, "stop and save the demo currently being recorded");
+
+        interp.RegisterCommand("team", a =>
+        {
+            if (a.Count < 2) { Print("usage: team <red|blue|yellow|pink|auto|spec>"); return; }
+            string sel = a[1].Trim().ToLowerInvariant();
+            if (sel is "spec" or "spectator" or "spectate")
+                ForwardToGame("spectate", "team");
+            else
+                ForwardToGame("selectteam " + JoinTail(a), "team");
+        }, "join a team or spectate: team <red|blue|yellow|pink|auto|spec>");
+
+        // DP Cbuf_Defer_f (cmd.c): "defer" lists pending commands, "defer clear" cancels all pending commands,
+        // and "defer <seconds> <command>" runs a command after a delay. A deferred +button / -button latches or
         // releases that button exactly as its key would.
         interp.RegisterCommand("defer", a =>
         {
+            if (a.Count == 1)
+            {
+                ListDeferredCommands();
+                return;
+            }
+            if (a.Count == 2 && a[1].Equals("clear", StringComparison.OrdinalIgnoreCase))
+            {
+                ClearDeferredCommands(includeServer: true);
+                return;
+            }
             if (a.Count < 3 || !float.TryParse(a[1], System.Globalization.NumberStyles.Float,
                     System.Globalization.CultureInfo.InvariantCulture, out float seconds) || !(seconds >= 0f))
             {
-                Print("usage: defer <seconds> <command>");
+                Print("usage: defer <seconds> <command> | defer clear");
                 return;
             }
             string line = string.Join(' ', a.Skip(2));
+            var entry = new ClientDeferEntry
+            {
+                FireAtMsec = Time.GetTicksMsec() + (ulong)Math.Round(seconds * 1000.0), // capture-audit: interactive console defer command timer; never runs during video capture
+                Command = line,
+            };
+            _clientDefers.Add(entry);
             SceneTreeTimer timer = GetTree().CreateTimer(seconds, processAlways: true, processInPhysics: false, ignoreTimeScale: true);
             timer.Timeout += () =>
             {
+                _clientDefers.Remove(entry);
+                if (entry.Cancelled)
+                    return;
                 // As typed, with no key: a deferred "-forward" lets go however many keys hold the button (DP KeyUp).
                 if (!(line.Length > 1 && line[0] is '+' or '-' && !line.Contains(' ')
                       && VortexArena.Engine.Console.BindTable.ButtonCommand(line, key: null)))
                     interp.ExecuteLine(line);
             };
-        }, "run a command after a delay: defer <seconds> <command>");
+        }, "run a command after a delay, list pending defers, or clear them: defer [<seconds> <command>|clear]");
+        interp.RegisterCommand("defer_clear", _ => ClearDeferredCommands(includeServer: true),
+            "clear all queued deferred commands on the client (and hosted server)");
+        interp.RegisterCommand("defer_clear_all", _ => ClearDeferredCommands(includeServer: true),
+            "clear all queued deferred commands on the client and hosted server");
+
+        // Fallback HUD handler before a match's HudConfigEditor installs the live one (which replaces this entry).
+        interp.RegisterCommand("hud", a =>
+        {
+            if (a.Count >= 2 && a[1].Equals("scoreboard_columns_set", StringComparison.OrdinalIgnoreCase))
+            {
+                RunScoreboardColumns(a, 2);
+                return;
+            }
+            if (a.Count >= 2 && a[1].Equals("scoreboard_columns_help", StringComparison.OrdinalIgnoreCase))
+            {
+                PrintScoreboardColumnsHelp();
+                return;
+            }
+            Print("hud: start or join a match first to configure or control the HUD.");
+        }, "HUD controls: hud configure | hud save <name> | hud radar [on|off] | hud quickmenu | hud clickradar");
 
         // DP Con_ToggleConsole_f — the command the `toggleconsole` bind (and the stock ESCAPE handling) calls.
         // It existed as a key but not as a command, so `bind F1 toggleconsole` reached the router as an unknown
@@ -552,7 +706,9 @@ public partial class ConsoleOverlay : CanvasLayer
         // is the question worth asking, since `vcall gotomap` can only pick from that.
         interp.RegisterCommand("lsmaps", a =>
         {
-            if (_localRouter?.Invoke("lsmaps") is string local)
+            string? filter = a.Count >= 2 && !string.IsNullOrWhiteSpace(a[1]) ? a[1].Trim() : null;
+            string line = filter is null ? "lsmaps" : $"lsmaps {filter}";
+            if (_localRouter?.Invoke(line) is string local)
             {
                 string trimmed = local.TrimEnd('\n', '\r', ' ', '\t');
                 if (trimmed.Length > 0)
@@ -561,14 +717,16 @@ public partial class ConsoleOverlay : CanvasLayer
             }
             if (MenuCommand.InMatch?.Invoke() == true)
             {
-                _remoteSender?.Invoke("lsmaps"); // reply arrives async via the server print channel
+                _remoteSender?.Invoke(line); // reply arrives async via the server print channel
                 return;
             }
             // No server anywhere: report what THIS install has. The optional argument is the gametype filter
             // (QC MapInfo_CheckMap); with no live gametype to inherit, the unfiltered catalog is the honest
             // default rather than a guess at what the player will end up hosting.
-            Print(MapList.LsmapsReply(a.Count >= 2 ? a[1] : null));
+            Print(MapList.LsmapsReply(filter, _cvars));
         }, "list the installed maps, optionally for one gametype: lsmaps [gametype]");
+        if (!interp.Aliases.ContainsKey("maps")) interp.DefineAlias("maps", "lsmaps ${* ?}");
+        if (!interp.Aliases.ContainsKey("listmaps")) interp.DefineAlias("listmaps", "lsmaps ${* ?}");
 
         interp.RegisterCommand("vid_restart", _ =>
         {
@@ -602,6 +760,142 @@ public partial class ConsoleOverlay : CanvasLayer
             int mode = (a.Count >= 2 && a[1] == "0") ? 0 : -1;
             MenuCommand.ToggleMenu?.Invoke(mode);
         }, "show or hide the menu");
+    }
+
+    private static (bool Ok, string Message) SaveConsoleConfig(string? filename)
+    {
+        if (!MenuState.CanSaveConfig())
+            return (false, $"saveconfig: config saving is suppressed for this run ({MenuState.ConfigSaveSuppressedBy ?? "not booted"}).");
+        if (string.IsNullOrWhiteSpace(filename) || filename.Equals("config.cfg", StringComparison.OrdinalIgnoreCase))
+        {
+            MenuState.SaveUserConfig();
+            return (true, $"Saved config to {UserPaths.Resolve("config.cfg")}.");
+        }
+        bool ok = MenuState.SaveNamedConfig(filename);
+        return ok
+            ? (true, $"Saved config to {UserPaths.Resolve($"{UserPaths.GameDirFolderName}/{filename}")}.")
+            : (false, $"saveconfig: could not write \"{filename}\" (invalid filename or I/O error).");
+    }
+
+    private void ListDeferredCommands()
+    {
+        ulong nowMsec = Time.GetTicksMsec(); // capture-audit: interactive console defer command listing; never runs during video capture
+        bool any = false;
+        foreach (ClientDeferEntry entry in _clientDefers)
+        {
+            if (entry.Cancelled) continue;
+            double rem = entry.FireAtMsec > nowMsec ? (entry.FireAtMsec - nowMsec) / 1000.0 : 0.0;
+            Print(FormattableString.Invariant($"-> In {rem,9:0.00}: {entry.Command}"));
+            any = true;
+        }
+        if (_localRouter?.Invoke("defer") is string serverOut)
+        {
+            string trimmed = serverOut.TrimEnd('\r', '\n');
+            if (trimmed.Length > 0 && !trimmed.Equals("No commands are pending.", StringComparison.Ordinal))
+            {
+                Print(trimmed);
+                any = true;
+            }
+        }
+        if (!any)
+            Print("No commands are pending.");
+    }
+
+    private void ClearDeferredCommands(bool includeServer)
+    {
+        int clientCleared = 0;
+        foreach (ClientDeferEntry entry in _clientDefers)
+        {
+            if (!entry.Cancelled)
+            {
+                entry.Cancelled = true;
+                clientCleared++;
+            }
+        }
+        _clientDefers.Clear();
+
+        string? serverMsg = includeServer ? _localRouter?.Invoke("defer_clear_all")?.TrimEnd('\r', '\n') : null;
+        if (clientCleared > 0)
+            Print($"Cleared {clientCleared} client deferred command(s).");
+        if (!string.IsNullOrWhiteSpace(serverMsg))
+            Print(serverMsg);
+        else if (clientCleared == 0)
+            Print("No deferred commands pending.");
+    }
+
+    private void RunRconCommand(IReadOnlyList<string> args)
+    {
+        string cmdLine = JoinTail(args);
+        if (string.IsNullOrWhiteSpace(cmdLine))
+        {
+            Print("usage: rcon <command>");
+            return;
+        }
+        string password = _cvars?.GetString("rcon_password") ?? "";
+        if (string.IsNullOrEmpty(password))
+        {
+            Print("rcon: rcon_password is not set (set `rcon_password <password>` first).");
+            return;
+        }
+        int secureLevel = (int)MathF.Round(_cvars?.GetFloat("rcon_secure") ?? 1f);
+        string explicitAddress = _cvars?.GetString("rcon_address")?.Trim() ?? "";
+
+        System.Net.IPEndPoint? primary;
+        System.Net.IPEndPoint? fallback = null;
+        if (!string.IsNullOrEmpty(explicitAddress))
+        {
+            if (!VortexArena.Net.RconClient.TryResolveEndpoint(
+                    explicitAddress, VortexArena.Net.RconClient.DefaultRconPort, out primary, out string? err) || primary is null)
+            {
+                Print(err ?? "rcon: invalid rcon_address.");
+                return;
+            }
+            bool hasExplicitPort = explicitAddress.StartsWith('[')
+                ? explicitAddress.Contains("]:", StringComparison.Ordinal)
+                : explicitAddress.IndexOf(':') > 0 && explicitAddress.IndexOf(':') == explicitAddress.LastIndexOf(':');
+            if (!hasExplicitPort && primary.Port == VortexArena.Net.RconClient.DefaultRconPort)
+                fallback = new System.Net.IPEndPoint(primary.Address, 26000);
+        }
+        else if (RconTargetResolver?.Invoke() is { } resolved)
+        {
+            if (!VortexArena.Net.RconClient.TryResolveEndpoint(
+                    resolved.Host, resolved.Port, out primary, out string? err) || primary is null)
+            {
+                Print(err ?? "rcon: could not resolve server address.");
+                return;
+            }
+            if (resolved.FallbackPort is int fbPort && fbPort != primary.Port)
+                fallback = new System.Net.IPEndPoint(primary.Address, fbPort);
+        }
+        else
+        {
+            Print("rcon: not connected to a server and rcon_address is empty.");
+            return;
+        }
+
+        System.Net.IPEndPoint target = primary;
+        System.Net.IPEndPoint? secondary = fallback;
+        _ = System.Threading.Tasks.Task.Run(async () =>
+        {
+            VortexArena.Net.RconSendResult res = await VortexArena.Net.RconClient.SendAsync(
+                target, password, secureLevel, cmdLine).ConfigureAwait(false);
+            if (!res.Ok && secondary is not null && res.Error is not null
+                && res.Error.Contains("timed out", StringComparison.OrdinalIgnoreCase))
+            {
+                res = await VortexArena.Net.RconClient.SendAsync(
+                    secondary, password, secureLevel, cmdLine).ConfigureAwait(false);
+            }
+            string reply = res.Ok
+                ? res.Output.TrimEnd('\r', '\n')
+                : (res.Error ?? "rcon: request failed.");
+            Callable.From(() =>
+            {
+                if (!GodotObject.IsInstanceValid(this))
+                    return;
+                if (reply.Length > 0)
+                    Print(reply);
+            }).CallDeferred();
+        });
     }
 
     private static bool IsServerDiagnostic(IReadOnlyList<string> args, int index) =>

@@ -35,7 +35,7 @@ public static class ReplayDiscontinuityWire
     /// <summary>Mirror of <c>game/net/NetProtocol.cs NetControl.ReplayDiscontinuity</c> (that enum lives in the Godot
     /// assembly). <c>NetGame.Replay</c> checks it against the real enum when a replay opens, like
     /// <c>DemoEventIndex</c>'s mirrors.</summary>
-    public const byte ControlReplayDiscontinuity = 43;
+    public const byte ControlReplayDiscontinuity = 44;
 
     /// <summary>Total rebuild payload cap. Reliable packets fragment fine, but a minute-long rebuild window on a
     /// spammy server should not turn every scrub-bar drag into a multi-hundred-kilobyte burst.</summary>

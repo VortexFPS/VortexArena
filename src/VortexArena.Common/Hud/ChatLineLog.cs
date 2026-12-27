@@ -24,12 +24,15 @@ public sealed class ChatLineLog
         public readonly double Time;
         /// <summary>[T78] A demo's recorded chat (cleared and rebuilt by a replay seek).</summary>
         public readonly bool Recorded;
+        /// <summary>True when the line calls for the local player and gets a tinted band.</summary>
+        public readonly bool MentionsMe;
 
-        public Line(string text, double time, bool recorded)
+        public Line(string text, double time, bool recorded, bool mentionsMe = false)
         {
             Text = text;
             Time = time;
             Recorded = recorded;
+            MentionsMe = mentionsMe;
         }
     }
 
@@ -56,10 +59,10 @@ public sealed class ChatLineLog
 
     /// <summary>Store one already-normalized row said <paramref name="ageSeconds"/> ago (0 for a live line). Dropping
     /// the oldest beyond capacity is left to <see cref="Trim"/>, so a multi-row add trims once.</summary>
-    public void Add(string row, double ageSeconds, bool recorded)
+    public void Add(string row, double ageSeconds, bool recorded, bool mentionsMe = false)
     {
         double age = double.IsFinite(ageSeconds) ? System.Math.Max(0.0, ageSeconds) : 0.0;
-        var line = new Line(row, Now - age, recorded);
+        var line = new Line(row, Now - age, recorded, mentionsMe);
         int at = _lines.Count;
         while (at > 0 && _lines[at - 1].Time > line.Time)
             at--;

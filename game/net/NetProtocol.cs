@@ -169,7 +169,8 @@ public static class NetProtocol
     /// v38: player snapshots append the render-only lean offset under delta bit 29.
     /// v39: the weather order.
     /// v40: snapshots append the ragdolls of dead players under delta bit 30.
-    public const uint ProtocolVersion = 40;
+    /// v41: server → victim directional damage indicator (<see cref="NetControl.DamageIndicator"/>).
+    public const uint ProtocolVersion = 41;
 
     /// <summary>Ordered, reliable ENet channel — handshake, spawns/removes, notifications, scores.</summary>
     public const int ReliableChannel = 0;
@@ -395,6 +396,10 @@ public enum NetControl : byte
     /// <summary>Server → one co-editor guest (reliable): that guest's personal server-side undo/redo stack state
     /// (canUndo, canRedo, undoLabel, redoLabel) so the guest HUD mirrors its own undo history.</summary>
     EditorUndoState = 42,
+
+    /// <summary>Server → damaged victim (unreliable): attacker/inflictor world origin + dealt damage amount
+    /// driving the client-side 2D directional damage indicator (UW-0056 / UW-0063).</summary>
+    DamageIndicator = 43,
 
     /// <summary>[T76] Replay host → viewer (reliable): the demo playhead jumped (seek, backward step, smooth rewind
     /// start/settle). Clear transients, maybe cut the camera, then silently re-apply the notification packets it

@@ -7,6 +7,7 @@
 using System;
 using System.Collections.Generic;
 using Godot;
+using VortexArena.Legacy;
 using VortexArena.Legacy.Csqc;
 using VortexArena.Legacy.Protocol;
 using VortexArena.QuakeC;
@@ -292,7 +293,7 @@ public sealed partial class GodotLegacyPresentation
         return owner >= ProgramEntityBase && _host is { } host && host.EdictForServerEntity(state.ViewEntity) is > 0 and var edict && owner == ProgramEntityBase + edict;
     }
 
-    private float SoundCvar(string name, float fallback) => _cvars.Has(name) && float.IsFinite(_cvars.GetFloat(name)) && _cvars.GetString(name).Length > 0 ? _cvars.GetFloat(name) : fallback;
+    private float SoundCvar(string name, float fallback) => LegacySoundGain.Cvar(_cvars, name, fallback);
 
     // SND_Spatialize_WithSfx. The channel's volume is its own times the per-channel cvar (snd_staticvolume for a
     // static sound, snd_channelNvolume otherwise), "volume" and "mastervolume". "anything coming from the view
@@ -303,15 +304,7 @@ public sealed partial class GodotLegacyPresentation
     private void ApplyFalloff(Voice voice)
     {
         Vector3 ear = _listenerTransform.Origin;
-        float gain = voice.Volume;
-        if (voice.Static) gain *= SoundCvar("snd_staticvolume", 1);
-        else if (voice.Channel is >= 0 and <= 9) gain *= SoundCvar(voice.Channel switch
-        {
-            0 => "snd_channel0volume", 1 => "snd_channel1volume", 2 => "snd_channel2volume", 3 => "snd_channel3volume", 4 => "snd_channel4volume",
-            5 => "snd_channel5volume", 6 => "snd_channel6volume", 7 => "snd_channel7volume", 8 => "snd_channel8volume", _ => "snd_channel9volume",
-        }, 1);
-        gain *= SoundCvar("volume", 1) * SoundCvar("mastervolume", 1);
-        gain = MathF.Max(0, gain);
+        float gain = LegacySoundGain.Linear(_cvars, voice.Volume, voice.Channel, voice.Static);
         if (voice.DistanceFade > 0 && !IsViewEntity(voice.Owner))
         {
             float f = voice.Origin.DistanceTo(ear) * voice.DistanceFade;
@@ -321,10 +314,10 @@ public sealed partial class GodotLegacyPresentation
             voice.Player.Position = voice.Origin;
         }
         else voice.Player.Position = ear;
-        voice.Player.VolumeDb = gain > 0.0001f ? Mathf.LinearToDb(MathF.Min(gain, 4f)) : -80f;
+        voice.Player.VolumeDb = LegacySoundGain.Decibels(gain);
     }
 
-    /// <summary>#177 localsound: not positioned, not tied to an entity.</summary>
+    /// <summary>#177 localsound: not positioned, not tied to an entity; as loud as the volume cvars say, like any other sound.</summary>
     bool ILegacySound.Local(string sample, int channel, float volume)
     {
         if (_dpSound) return DpLocal(sample, channel, volume);
@@ -344,7 +337,7 @@ public sealed partial class GodotLegacyPresentation
             }
         }
         free.Stream = stream;
-        free.VolumeDb = Mathf.LinearToDb(Math.Clamp(volume, 0.0001f, 1f));
+        free.VolumeDb = LegacySoundGain.Decibels(LegacySoundGain.Linear(_cvars, volume, channel));
         free.Play();
         SoundsStarted++;
         return true;

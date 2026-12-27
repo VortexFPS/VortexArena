@@ -175,14 +175,9 @@ public sealed class TraceService : ITraceService
     /// <summary>
     /// How <see cref="MoveFilter.Missile"/> grows the moving box. DarkPlaces grows it by 15 units a side
     /// ("size when clipping against monsters", sv_phys.c SV_TraceBox: clipmins2 / clipmaxs2) and uses the
-    /// grown box only against entities with FL_MONSTER - against everything else, players included, a
-    /// MOVE_MISSILE trace is a MOVE_NORMAL one. This port has always grown it against <em>every</em> entity,
-    /// which is the default (false) and what the native game runs. True is DarkPlaces' rule, with the
-    /// candidates gathered over the grown box as DarkPlaces gathers them.
-    ///
-    /// For trying DarkPlaces' rule on the whole native game without a code change, a process started with
-    /// the environment variable <see cref="MissileTrialVariable"/> set to <c>monsters</c> has it on in
-    /// every service it creates.
+    /// grown box ONLY against entities with FL_MONSTER — against everything else, players included, a
+    /// MOVE_MISSILE trace uses the exact projectile bounds (DarkPlaces / Xonotic parity, default <c>true</c>).
+    /// Set <see cref="MissileTrialVariable"/> to <c>all</c> to opt back into the legacy all-entity expansion.
     /// </summary>
     public bool MissileGrowsOnlyAgainstMonsters { get; set; } = MissileTrial;
 
@@ -193,8 +188,8 @@ public sealed class TraceService : ITraceService
 
     private static bool ReadMissileTrial()
     {
-        try { return string.Equals(Environment.GetEnvironmentVariable(MissileTrialVariable)?.Trim(), "monsters", StringComparison.OrdinalIgnoreCase); }
-        catch (System.Security.SecurityException) { return false; }
+        try { return !string.Equals(Environment.GetEnvironmentVariable(MissileTrialVariable)?.Trim(), "all", StringComparison.OrdinalIgnoreCase); }
+        catch (System.Security.SecurityException) { return true; }
     }
 
     /// <summary>

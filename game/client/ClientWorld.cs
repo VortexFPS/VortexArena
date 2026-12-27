@@ -207,6 +207,8 @@ public partial class ClientWorld : Node3D
         public bool KindItemClass;    // classname is item / item_* / weapon_* / ammo_*
         public bool KindWeaponClass;  // classname starts with weapon_
         public bool KindCtfFlag;      // model path contains ctf/flag
+        public NVec3 FlagTrailPos;    // last world position emitted for g_ctf_flag_glowtrails
+        public bool HasFlagTrailPos;  // false until first frame so spawn/return never streaks across map
         // Static MultiMesh batch cache (ClientWorld.Batch.cs)
         public bool StaticBatchChecked;
         public bool StaticBatchEligible;
@@ -430,7 +432,6 @@ public partial class ClientWorld : Node3D
         public bool Teamplay;        // QC teamplay
         public bool Is1v1;           // QC gametype.m_1v1 (Duel)
         public int TeamCount;        // QC team_count (2 for the 2-team force-color gate)
-        public int PlayerLocalNum;   // QC player_localnum (the FFA forced colormap = player_localnum+1)
 
         // QC cl_survival.qc NET_HANDLE(ENT_CLIENT_SURVIVALSTATUSES) + MUTATOR_HOOKFUNCTION(cl_surv,
         // ForcePlayercolors_Skip, CBC_ORDER_LAST): in Survival, once the client has received a status block (round
@@ -471,6 +472,8 @@ public partial class ClientWorld : Node3D
     public Action<Entity>? EntityUpdateHook;
     public Action<Entity>? EntityRemoveHook;
     public Action<string, NVec3>? SoundHook;
+    /// <summary>A boot of an animated player came down. Used for footprints.</summary>
+    public Action<Entity, VortexArena.Engine.Simulation.Footfall>? FootfallHook;
 
     // =================================================================================================
     //  Setup
@@ -763,6 +766,7 @@ public partial class ClientWorld : Node3D
     // like the vehicle kind, can only change when one of those two strings does.
     private struct VehicleKindCacheEntry { public string? Cls; public string? Model; public VehicleCatalog.VehicleKind Kind; public bool Projectile; }
     private readonly System.Collections.Generic.Dictionary<int, VehicleKindCacheEntry> _vehicleKindCache = new();
+    private readonly System.Collections.Generic.Dictionary<int, VehicleCatalog.VehicleKind> _vehicleBuiltKind = new();
 
     private VehicleKindCacheEntry ClassifyCached(Entity e)
     {
@@ -798,6 +802,13 @@ public partial class ClientWorld : Node3D
         VehicleKindCacheEntry kindOf = ClassifyCached(entity);
         if (kindOf.Projectile)
         {
+            // If this net index previously held an EntityNode or VehicleVisuals, tear it down cleanly
+            // before routing to ProjectileRenderer so stale visuals cannot linger alongside the projectile.
+            if (_entityNodes.ContainsKey(entity.Index) || _vehicles.ContainsKey(entity.Index)
+                || _animators.ContainsKey(entity.Index) || _playerModels.ContainsKey(entity.Index))
+            {
+                RemoveNonProjectileVisuals(entity.Index);
+            }
             if (Projectiles.IsTracking(entity.Index)) Projectiles.OnUpdate(entity);
             else Projectiles.OnSpawn(entity);
             return;
@@ -805,15 +816,25 @@ public partial class ClientWorld : Node3D
 
         // Vehicles get the dedicated visual driver (rotors/barrels/engine/gibs/heal-beam) instead of a plain
         // model node (Racer/Raptor/Spiderbot/Bumblebee — the bulk of the client vehicle TODOs).
-        // (GC audit 2026-08-03) CACHED: the old inline `Classify(ClassName + " " + Model)` built a fresh
-        // concat string PER ENTITY PER FRAME — the single largest steady allocator in the game (~3 MB/s of
-        // the ~15 MB/s ambient churn at 88 entities; the cev.drive line of the new allocator census). The
-        // verdict only changes when the identity strings change, so it is cached per entity index and
-        // re-derived on an (alloc-free) value mismatch.
         if (kindOf.Kind != VehicleCatalog.VehicleKind.None)
         {
-            UpdateVehicle(entity);
+            if (Projectiles.IsTracking(entity.Index))
+                Projectiles.OnRemove(entity.Index, entity.Origin, null);
+            if (_entityNodes.ContainsKey(entity.Index) || _animators.ContainsKey(entity.Index) || _playerModels.ContainsKey(entity.Index))
+                RemoveEntityNodeVisuals(entity.Index);
+            UpdateVehicle(entity, kindOf.Kind);
             return;
+        }
+
+        // Non-projectile, non-vehicle: cleanly drop any prior ProjectileRenderer or VehicleVisuals tenant
+        // on this index before updating/creating the EntityNode.
+        if (Projectiles.IsTracking(entity.Index))
+            Projectiles.OnRemove(entity.Index, entity.Origin, null);
+        if (_vehicles.Remove(entity.Index, out VehicleVisuals? staleVeh))
+        {
+            _vehicleBuiltKind.Remove(entity.Index);
+            if (GodotObject.IsInstanceValid(staleVeh))
+                staleVeh.QueueFree();
         }
 
         // Non-projectile: ensure an EntityNode exists and is bound; it syncs origin/yaw each frame itself.
@@ -830,10 +851,53 @@ public partial class ClientWorld : Node3D
         else
         {
             node.Entity = entity;
+            // If an existing EntityNode sees its entity's Model (or Skin) differ from what was built,
+            // trigger a clean rebuild so reused slots or in-place swaps never keep a stale mesh.
+            string curModel = entity.Model ?? "";
+            int curSkin = (int)entity.Skin;
+            if (!string.Equals(node.BuiltModel, curModel, StringComparison.Ordinal) || node.BuiltSkin != curSkin)
+                RebuildEntityModel(entity);
         }
 
         // Drive animation from the entity's frame/movement if it has an animator.
         UpdateAnimatorState(entity);
+    }
+
+    private void RemoveEntityNodeVisuals(int index)
+    {
+        if (_csqc.Remove(index, out CsqcState? cs))
+        {
+            ReleaseStaticBatchParts(cs);
+            Entity? stopEntity = cs.Effects.LoopChannel != 0 && Api.Services?.Sound is not null
+                ? new Entity { Index = index }
+                : null;
+            CsqcModelEffects.Release(stopEntity!, cs.Effects, Api.Services?.Sound);
+            ReleaseItemFlat(cs);
+        }
+        _cosmetics?.Remove(index);
+        if (_animators.Remove(index, out ModelAnimator? anim) && GodotObject.IsInstanceValid(anim))
+            anim.QueueFree();
+        if (_playerModels.Remove(index, out PlayerModel? pm) && GodotObject.IsInstanceValid(pm))
+        {
+            if (!TryReturnPlayerModelToPool(pm))
+            {
+                pm.ReleaseSkeleton();
+                pm.QueueFree();
+            }
+        }
+        if (_entityNodes.Remove(index, out EntityNode? node) && GodotObject.IsInstanceValid(node))
+            node.QueueFree();
+    }
+
+    private void RemoveNonProjectileVisuals(int index)
+    {
+        RemoveEntityNodeVisuals(index);
+        if (_vehicles.Remove(index, out VehicleVisuals? veh))
+        {
+            _vehicleBuiltKind.Remove(index);
+            if (GodotObject.IsInstanceValid(veh))
+                veh.QueueFree();
+        }
     }
 
     /// <summary>An entity left the snapshot / was freed. Tears down its visual(s).</summary>
@@ -850,11 +914,14 @@ public partial class ClientWorld : Node3D
         _attachedDamage.Remove(index);
         _frameDriven.Remove(index);
         _graceHidden.Remove(index); // a net id is reusable — a stale grace mark would start the next tenant hidden
+        _vehicleKindCache.Remove(index);
+        _vehicleBuiltKind.Remove(index);
         StopLoopsForEntity(index); // end any looping sounds this entity emitted (Arc beam, vehicle engine)
 
         // Tear down the CSQC-model effect state (stop the jetpack loop, free the dynamic light).
         if (_csqc.Remove(index, out CsqcState? cs))
         {
+            ReleaseStaticBatchParts(cs);
             // Only construct the throwaway sound-stop entity when a looping channel is actually active;
             // non-looping entities still free their lights without allocating a fresh Entity per removal.
             Entity? stopEntity = cs.Effects.LoopChannel != 0 && Api.Services?.Sound is not null
@@ -915,7 +982,7 @@ public partial class ClientWorld : Node3D
         if (_playerModels.TryGetValue(index, out PlayerModel? pm) && GodotObject.IsInstanceValid(pm))
             pm.Visible = !hidden;
         if (_entityNodes.TryGetValue(index, out EntityNode? node) && GodotObject.IsInstanceValid(node))
-            node.Visible = !hidden;
+            node.SetGameplayVisible(!hidden);
     }
 
     // Ids currently parked hidden by the PVS-flicker grace window (see SetEntityHidden).
@@ -1000,11 +1067,14 @@ public partial class ClientWorld : Node3D
             return;
 
         // Release the per-entity render state exactly like OnEntityRemove, but keep the node.
+        _vehicleKindCache.Remove(entity.Index);
         if (_csqc.Remove(entity.Index, out CsqcState? cs))
         {
+            ReleaseStaticBatchParts(cs);
             CsqcModelEffects.Release(entity, cs.Effects, Api.Services?.Sound);
             ReleaseItemFlat(cs);
         }
+        _cosmetics?.Remove(entity.Index);
         _animators.Remove(entity.Index);
         if (_playerModels.Remove(entity.Index, out PlayerModel? pm) && GodotObject.IsInstanceValid(pm))
         {
@@ -1018,6 +1088,7 @@ public partial class ClientWorld : Node3D
             child.QueueFree();
         }
 
+        node.ForceSync();
         TryAttachModel(entity, node);
     }
 
@@ -1471,7 +1542,19 @@ public partial class ClientWorld : Node3D
     private int _viewedFirstPersonNetId;
 
     /// <inheritdoc cref="_viewedFirstPersonNetId"/>
-    public void SetViewedFirstPerson(int netId) => _viewedFirstPersonNetId = netId;
+    /// <param name="netId">The player, or 0 for none.</param>
+    /// <param name="exterior"><c>r_drawexteriormodel</c>: 0 hides the body, 1 leaves only its shadow, 2 draws all of it.</param>
+    public void SetViewedFirstPerson(int netId, int exterior = 0)
+    {
+        _viewedFirstPersonNetId = netId;
+        _viewedExterior = exterior;
+    }
+
+    private int _viewedExterior;
+    private readonly ShadowOnlyBody _shadowOnly = new();
+
+    /// <summary>Whether this player is drawn as a shadow only, because the camera is behind their eyes.</summary>
+    internal bool IsShadowOnly(int netId) => netId != 0 && netId == _viewedFirstPersonNetId && _viewedExterior == 1;
 
     // =================================================================================================
     //  Per-frame drive
@@ -1670,7 +1753,7 @@ public partial class ClientWorld : Node3D
                 if (e is not null && !e.IsFreed && GodotObject.IsInstanceValid(pm))
                 {
                     bool isLocal = e.Index == localId;
-                    bool viewedFp = e.Index == _viewedFirstPersonNetId;
+                    bool viewedFp = e.Index == _viewedFirstPersonNetId && _viewedExterior <= 0;
                     bool wantVisible = !viewedFp && !_graceHidden.Contains(e.Index);
                     if (pm.Visible != wantVisible)
                         pm.Visible = wantVisible;
@@ -1749,6 +1832,10 @@ public partial class ClientWorld : Node3D
         }
         using (FrameProfiler.Scope("cw.vehicles")) DriveVehicles(dtAnim);
         _attachedDamage.Advance(this, dtAnim, serverNow, localId, _viewedFirstPersonNetId);
+        using (FrameProfiler.Scope("cw.selfshadow"))
+            _shadowOnly.Drive(IsShadowOnly(_viewedFirstPersonNetId)
+                && _entityNodes.TryGetValue(_viewedFirstPersonNetId, out EntityNode? viewed)
+                && GodotObject.IsInstanceValid(viewed) ? viewed : null);
         WorldTint.PollCvars();
         NativeColour.Frame(dtAnim, this);   // dp_time, the clock of the DarkPlaces-rule surface shaders
         ModelLighting.PollCvars();
@@ -1921,7 +2008,7 @@ public partial class ClientWorld : Node3D
                 && (MapWarpzones ?? WarpzoneTrace.AmbientManager) is { } zones
                 && WarpzoneView.Straddling(zones, e.Origin + new NVec3(0, 0, 12), PlayerReach(e)) != null)
                 pvsVis = true;
-            node.SetPvsVisible(pvsVis && !firstPerson);
+            node.SetPvsVisible(pvsVis && !(firstPerson && _viewedExterior <= 0));
 
             // R1/R2: only an effectively-visible node pays the transform sync; a hidden one re-syncs on regain.
             if (node.EffectiveVisible || firstPerson && _attachedDamage.HasTarget(e.Index))
@@ -2002,6 +2089,11 @@ public partial class ClientWorld : Node3D
             CsqcState st = CsqcStateFor(e);
             RefreshKind(e, st);
 
+            // A grace-hidden entity is parked invisible awaiting departure or return: never let item/effect
+            // passes overwrite SetGameplayVisible(true) or emit trails/particles while hidden.
+            if (_graceHidden.Contains(e.Index))
+                continue;
+
             // Promote a lazily-static multi-frame MD3 prop to a full ModelAnimator the first time its networked
             // frame actually moves (100% animation fidelity while keeping frozen map props MultiMesh-batched).
             if (st.DeferredMorphMd3 is not null && e.Frame != st.DeferredMorphFrame)
@@ -2068,6 +2160,7 @@ public partial class ClientWorld : Node3D
                 // do zero tree walks and zero shader-parameter allocations.
                 List<MeshInstance3D> flagMeshes = CsqcModelEffects.GetCachedMeshes(st.Effects, node);
                 ModelTint.ApplyColormap(flagMeshes, NormalizeTeamColormap((int)e.Team), ref st.Effects.Tint);
+                DriveCtfFlagGlowTrail(e, st);
             }
 
             // Cosmetic add-on layer (csqcmodel_hooks.qc add-ons): the Frozen ice block, the held buff_* glow, and
@@ -2807,10 +2900,11 @@ public partial class ClientWorld : Node3D
 
     private ICvarService? _fcCvars;
     private int _fcCvarVer = int.MinValue;
-    private int _cvForcePlayerColors;
-    private int _cvForceMyColors;
-    private int _cvClColor;
-    private bool _cvForceUniqueColors;
+    private OtherPlayerSettings _others = new();
+    private static readonly OtherPlayerSettings NoForce = new();
+    // The forced model each player was last built with (null: their own), to tell when it is time to build again.
+    private readonly Dictionary<int, (string? Model, int Skin)> _builtForced = new();
+    private readonly List<Entity> _reforce = new();
 
     private void RefreshForceColorCvars()
     {
@@ -2818,10 +2912,7 @@ public partial class ClientWorld : Node3D
         if (cv is null)
         {
             _fcCvars = null;
-            _cvForcePlayerColors = 0;
-            _cvForceMyColors = 0;
-            _cvClColor = 0;
-            _cvForceUniqueColors = false;
+            _others = NoForce;
             return;
         }
         int ver = cv.ChangeVersion;
@@ -2829,10 +2920,29 @@ public partial class ClientWorld : Node3D
             return;
         _fcCvars = cv;
         _fcCvarVer = ver;
-        _cvForcePlayerColors = (int)CvarF("cl_forceplayercolors", 0f);
-        _cvForceMyColors = (int)CvarF("cl_forcemyplayercolors", 0f);
-        _cvClColor = (int)CvarF("_cl_color", 0f);
-        _cvForceUniqueColors = CvarF("cl_forceuniqueplayercolors", 0f) != 0f;
+        _others = OtherPlayerSettings.Read(cv.GetString);
+    }
+
+    /// <summary>The match as the forced-model and forced-colour rules see it. A client of somebody else's server is
+    /// not told its own team by the host, so it is read from the player's own entity.</summary>
+    private OtherPlayerMatch MatchOf(AppearanceContext ctx)
+    {
+        int team = ctx.MyTeam;
+        if (team == 0 && ctx.Teamplay && _entityNodes.TryGetValue(ctx.LocalNetId, out EntityNode? me) && me.Entity is { IsFreed: false } self)
+            team = (int)self.Team;
+        return new(ctx.Teamplay, ctx.Is1v1, ctx.TeamCount, team);
+    }
+
+    private static OtherPlayerState StateOf(Entity e, AppearanceContext ctx, int own) =>
+        new(e.Index, e.Index == ctx.LocalNetId, (int)e.Team, e.Model ?? "", (int)e.Skin, own);
+
+    /// <summary>Builds the players again whose forced model is another one now: a setting changed, or a team did.
+    /// Runs between frames, since the pass that notices is walking the players.</summary>
+    private void RebuildReforced()
+    {
+        foreach (Entity e in _reforce)
+            RebuildEntityModel(e);
+        _reforce.Clear();
     }
 
     private int ResolveForcedColormap(Entity e)
@@ -2846,6 +2956,9 @@ public partial class ClientWorld : Node3D
         if (ctx is null || e.ClassName == PlayerBody.ClassName)
             return packed != 0 ? packed : NormalizeTeamColormap(own);
 
+        RefreshForceColorCvars();
+        WatchForcedModel(e, ctx);
+
         // QC cl_survival.qc NET_HANDLE colormap override + ForcePlayercolors_Skip (CBC_ORDER_LAST): once a Survival
         // round is live/resolved, every known player wears the hardcoded survival palette — red if the client knows
         // them to be a hunter (own side mid-round; everyone at round end), green otherwise. This runs LAST in QC so
@@ -2856,20 +2969,33 @@ public partial class ClientWorld : Node3D
             return 1024 + (hunter ? SurvColorHunter : SurvColorPrey);
         }
 
-        RefreshForceColorCvars();
-        bool enabled = CsqcModelAppearance.ForcePlayerColorsEnabled(_cvForcePlayerColors, ctx.Is1v1, ctx.Teamplay, ctx.TeamCount, ctx.MyTeam);
-        bool isLocal = e.Index == ctx.LocalNetId;
-        // QC works in 1024+17*team colormap units; the port networks a team id, so map both sides to that form so
-        // the friend test (cm == 1024+17*myteam) reduces to (e.Team == myteam).
-        int cm = 1024 + 17 * own;
-        int forced = CsqcModelAppearance.ResolveForcedColormap(
-            enabled, _cvForceMyColors, _cvClColor, _cvForceUniqueColors, isLocal, ctx.Is1v1, ctx.Teamplay, ctx.MyTeam,
-            cm, ctx.PlayerLocalNum, e.Index, ctx.TeamCount);
         // playtest-bugs #8: `own` is Entity.Team = the NUM_TEAM_* color CODE (4/13/12/9), but ModelTint wants the
         // colormap nibble — normalize it (team codes → 1..4) so team PLAYERS tint the right color, not pink. A
         // forced (packed >=1024) colormap is already in colormap form, so it flows through untouched. Unforced,
         // the networked clientcolors (packed) win over the plain team nibble (#43 — FFA profile colors paint).
-        return forced != 0 ? forced : (packed != 0 ? packed : NormalizeTeamColormap(own));
+        OtherPlayerMatch match = MatchOf(ctx);
+        OtherPlayerState who = StateOf(e, ctx, packed != 0 ? packed : NormalizeTeamColormap(own));
+        (int colormap, ForcedRgbColor? color) = CsqcModelAppearance.ResolveOtherPlayerColor(_others, match, who);
+        // The outline and the brighter lights of an enemy, but not of one who paid for being unseen or is dead.
+        float glow = _others.EnemyGlow > 0f && CsqcModelAppearance.RelationOf(match, who) == PlayerRelation.Enemy
+            && !IsDeadModel(e) && !(e.StatusEffects.Count > 0 && HasStatusEffect(e, StatusEffectsCatalog.ByName("invisibility")))
+                ? _others.EnemyGlow : 0f;
+        return CsqcModelAppearance.Pack(colormap, color, glow);
+    }
+
+    /// <summary>Has a player built again when the model forced on them is no longer the one they were built with.</summary>
+    private void WatchForcedModel(Entity e, AppearanceContext ctx)
+    {
+        if (ForcedModelResolver is null || !e.ClassName.Equals("player", StringComparison.OrdinalIgnoreCase))
+            return;
+        (string? Model, int Skin) built = _builtForced.GetValueOrDefault(e.Index);
+        if (built.Model is null && !_others.ForcesModels)
+            return;
+        if (CsqcModelAppearance.ResolveOtherPlayerModel(_others, MatchOf(ctx), StateOf(e, ctx, 0)) == built || _reforce.Contains(e))
+            return;
+        if (_reforce.Count == 0)
+            Callable.From(RebuildReforced).CallDeferred();
+        _reforce.Add(e);
     }
 
     private static float Now() => Api.Services?.Clock?.Time ?? 0f;
@@ -2951,38 +3077,7 @@ public partial class ClientWorld : Node3D
     // =================================================================================================
 
     private static bool IsProjectile(Entity e)
-    {
-        // Compare classname/model case-insensitively WITHOUT allocating a lowercased+concatenated scratch string
-        // every frame — this runs per-entity per-frame in the CSQC render pass.
-        string cn = e.ClassName;
-        // A pickup (item/weapon/ammo box, or dropped-loot "item") is NEVER a projectile — even though its MODEL
-        // name carries a weapon stem (a_rockets.md3, g_crylink.md3, g_rl.md3, …) that the substring test below
-        // would otherwise match, routing the pickup to the ProjectileRenderer instead of showing its model. The
-        // server's NetEntityKind already separated them; this keeps the client render routing consistent.
-        if (cn.Equals("item", System.StringComparison.OrdinalIgnoreCase)
-            || cn.StartsWith("item_", System.StringComparison.OrdinalIgnoreCase)
-            || cn.StartsWith("weapon_", System.StringComparison.OrdinalIgnoreCase)
-            || cn.StartsWith("ammo_", System.StringComparison.OrdinalIgnoreCase))
-            return false;
-        // QC projectiles share these classname/model stems (the server also sends a projectile's classname+netname
-        // as its "model" so the catalog can type it). The old code concatenated classname+" "+model and substring-
-        // tested; a per-field scan is equivalent (the space separator never let a stem match across the seam) and
-        // allocation-free. (movetype FLY/TOSS/BOUNCE w/ owner is the deeper server test.)
-        return HasProjectileStem(cn) || HasProjectileStem(e.Model);
-    }
-
-    private static readonly string[] ProjectileStems =
-        { "projectile", "rocket", "grenade", "nade", "plasma", "electro", "crylink", "hagar", "seeker", "fireball",
-          "blaster", "spike", "mine", "hook", "mortar", "devastator", "arc", "porto", "vaporizer" };
-
-    private static bool HasProjectileStem(string s)
-    {
-        foreach (string stem in ProjectileStems)
-            if (s.Contains(stem, System.StringComparison.OrdinalIgnoreCase))
-                return true;
-        return false;
-    }
-
+        => VortexArena.Net.NetEntityRouting.IsProjectileClass(e.ClassName);
 
     // =================================================================================================
     //  Vehicles (dedicated visual driver)
@@ -2993,18 +3088,26 @@ public partial class ClientWorld : Node3D
     /// owns the body/rotors/barrels/engine-sound/heal-beam; <see cref="DriveVehicles"/> feeds it the live
     /// state and positions it each frame. Dependencies (effects/beams/model/sound) are wired from this client.
     /// </summary>
-    private void UpdateVehicle(Entity entity)
+    private void UpdateVehicle(Entity entity, VehicleCatalog.VehicleKind kind)
     {
-        if (!_vehicles.TryGetValue(entity.Index, out VehicleVisuals? vis))
+        if (_vehicles.TryGetValue(entity.Index, out VehicleVisuals? vis))
         {
-            vis = NewVehicleVisuals($"vehicle#{entity.Index}", entity.ClassName + " " + entity.Model);
-            vis.Bound = entity;
-            _vehicles[entity.Index] = vis;
+            if (_vehicleBuiltKind.TryGetValue(entity.Index, out VehicleCatalog.VehicleKind built) && built == kind
+                && GodotObject.IsInstanceValid(vis))
+            {
+                vis.Bound = entity;
+                return;
+            }
+            _vehicles.Remove(entity.Index);
+            _vehicleBuiltKind.Remove(entity.Index);
+            if (GodotObject.IsInstanceValid(vis))
+                vis.QueueFree();
         }
-        else
-        {
-            vis.Bound = entity;
-        }
+
+        vis = NewVehicleVisuals($"vehicle#{entity.Index}", entity.ClassName + " " + entity.Model);
+        vis.Bound = entity;
+        _vehicles[entity.Index] = vis;
+        _vehicleBuiltKind[entity.Index] = kind;
     }
 
     // A vehicle's client-side driver with this client's effects, beams, models and sounds wired in.
@@ -3028,7 +3131,8 @@ public partial class ClientWorld : Node3D
     }
 
     /// <summary>
-    /// QC FORCEMODEL (csqcmodel_hooks.qc:204-235): when <c>cl_forcemyplayermodel</c> (for a friend) or
+    /// QC FORCEMODEL (csqcmodel_hooks.qc:204-235), with the "Other players" settings before it: when
+    /// <c>cl_forceenemy_model</c>, <c>cl_forceteam_model</c>, <c>cl_forcemyplayermodel</c> (for a friend) or
     /// <c>cl_forceplayermodels</c> is set and the forced model resolves, build THAT model+skin for the player
     /// entity and attach it, returning true. Returns false (the caller renders the entity's own model) when no
     /// force applies, the entity isn't a player, no <see cref="AppearanceProvider"/>/<see cref="ForcedModelResolver"/>
@@ -3045,15 +3149,16 @@ public partial class ClientWorld : Node3D
         if (ctx is null)
             return false;
 
-        string forceMyModel = Api.Services is null ? "" : Api.Cvars.GetString("cl_forcemyplayermodel");
-        bool hasForceMy = !string.IsNullOrEmpty(forceMyModel);
-        bool forceAll = CvarF("cl_forceplayermodels", 0f) != 0f;
+        RefreshForceColorCvars();
+        OtherPlayerMatch match = MatchOf(ctx);
+        OtherPlayerState who = StateOf(entity, ctx, 0);
+        (string? Model, int Skin) want = CsqcModelAppearance.ResolveOtherPlayerModel(_others, match, who);
+        _builtForced[entity.Index] = want;
         // The native server can still assign a stock model. Resolve a locally installed Forge
         // look for our own third-person body only, behind explicit friend and global overrides.
-        if (!forceAll && !hasForceMy && entity.Index == ctx.LocalNetId && Api.Services is not null
-            && CvarF("sv_defaultcharacter", 0f) == 0f)
+        if (want.Model is null && who.IsLocal && CvarF("sv_defaultcharacter", 0f) == 0f)
         {
-            string custom = Api.Cvars.GetString("_cl_playermodel");
+            string custom = _others.MyModel;
             if (SpawnSystem.IsForgeModel(custom) && !SpawnSystem.IsForgeModel(entity.Model)
                 && ForcedModelResolver(entity, custom, 0) is { } own)
             {
@@ -3061,32 +3166,18 @@ public partial class ClientWorld : Node3D
                 return true;
             }
         }
-        if (!hasForceMy && !forceAll)
-            return false; // no force-model cvar set → keep own (the common case)
 
-        // isfriend = teamplay ? (this entity's team == myteam) : islocalplayer (csqcmodel_hooks.qc:205-210).
-        bool isFriend = ctx.Teamplay ? ((int)entity.Team == ctx.MyTeam) : (entity.Index == ctx.LocalNetId);
-
-        // Try cl_forcemyplayermodel first (friend only), then cl_forceplayermodels (everyone) — mirroring the QC
-        // cascade. "good" = the forced resolver actually builds a node (the port's fexists analog).
-        if (hasForceMy && isFriend)
+        // A model that cannot be built gives way to the next in line (the port's fexists analog), down to their own.
+        List<string>? missing = null;
+        while (want.Model is { } model)
         {
-            int skin = (int)CvarF("cl_forcemyplayerskin", 0f);
-            if (ForcedModelResolver(entity, forceMyModel, skin) is { } myNode)
+            if (ForcedModelResolver(entity, model, want.Skin) is { } forced)
             {
-                AttachForcedNode(entity, node, myNode);
+                AttachForcedNode(entity, node, forced);
                 return true;
             }
-        }
-        if (forceAll)
-        {
-            string allModel = Api.Services is null ? "" : Api.Cvars.GetString("_cl_playermodel");
-            int allSkin = (int)CvarF("_cl_playerskin", 0f);
-            if (!string.IsNullOrEmpty(allModel) && ForcedModelResolver(entity, allModel, allSkin) is { } allNode)
-            {
-                AttachForcedNode(entity, node, allNode);
-                return true;
-            }
+            (missing ??= new()).Add(model);
+            want = CsqcModelAppearance.ResolveOtherPlayerModel(_others, match, who, m => !missing.Contains(m));
         }
         return false; // forced model(s) didn't resolve → fall through to the entity's own model
     }
@@ -3102,13 +3193,22 @@ public partial class ClientWorld : Node3D
             pm.RebindDirectSkinning();
             pm.Bound = entity;
             _playerModels[entity.Index] = pm;
+            pm.SteppedDown = OnFootfall;
         }
         CsqcStateFor(entity).IsPlayerModel = true;
         ModelTint.ApplyAppearance(node, ResolveForcedColormap(entity), isDead: false, deathTime: 0f, isRespawnGhost: false);
     }
 
+    private void OnFootfall(PlayerModel model, VortexArena.Engine.Simulation.Footfall step)
+    {
+        if (model.Bound is { IsFreed: false } player)
+            FootfallHook?.Invoke(player, step);
+    }
+
     private void TryAttachModel(Entity entity, EntityNode node)
     {
+        node.BuiltModel = entity.Model ?? "";
+        node.BuiltSkin = (int)entity.Skin;
         TryAttachModelCore(entity, node);
         node.BumpModelGeneration();
         // F1-B: every model this port draws is lit from the map's baked light grid, the way DarkPlaces lights
@@ -3135,6 +3235,7 @@ public partial class ClientWorld : Node3D
             node.AddChild(playerModel);
             playerModel.RebindDirectSkinning();
             _playerModels[entity.Index] = playerModel;
+            playerModel.SteppedDown = OnFootfall;
             // Mark this entity for the per-frame CSQC appearance/deathglow pass (DriveCsqcModelHooks). The
             // networked colormap rides on Entity.Team (ClientEntityView); FFA/unknown stays untinted, native glow.
             CsqcStateFor(entity).IsPlayerModel = true;
@@ -3418,6 +3519,24 @@ public partial class ClientWorld : Node3D
         string Name, NVec3 Origin, NVec3 Velocity, int Count, Color? Tint, ArcPath? Path);
 
     private readonly System.Collections.Concurrent.ConcurrentQueue<DeferredEffect> _deferredEffects = new();
+
+    /// <summary>
+    /// Honor <c>g_ctf_flag_glowtrails</c> (default 1): emit continuous team-colored glow/trail particles on
+    /// moving carried, dropped, or passed CTF flags while leaving stationary base flags silent.
+    /// </summary>
+    private void DriveCtfFlagGlowTrail(Entity e, CsqcState st)
+    {
+        var cvars = VortexArena.Game.Menu.MenuState.Cvars;
+        bool enabled = !cvars.Has(Ctf.CvarFlagGlowTrails) || cvars.GetFloat(Ctf.CvarFlagGlowTrails) != 0f;
+        NVec3 cur = e.Origin;
+        if (CtfFlagAttachment.ShouldEmitGlowTrail(enabled, st.FlagTrailPos, cur, st.HasFlagTrailPos))
+        {
+            string trailEffect = CtfFlagAttachment.TrailEffectName((int)e.Team);
+            Effects.SpawnTrailSegment(trailEffect, st.FlagTrailPos, cur, e.Velocity);
+        }
+        st.FlagTrailPos = cur;
+        st.HasFlagTrailPos = true;
+    }
 
     private void DrainDeferredEffects()
     {

@@ -501,6 +501,11 @@ public sealed partial class ClientNet : IDisposable
     private int _hitchSkips;
     private const int MaxHitchSkips = 8; // bound: a real desync still corrects after this many held snapshots
 
+    /// <summary>Optional client-side demo recorder tap (T62b). When attached on a pure remote client,
+    /// <see cref="ClientNet"/> streams every decoded snapshot, scoreboard roster update, and event/sound/chat
+    /// packet into it so <c>record</c>/<c>stop</c> and <c>cl_autodemo 1</c> work on any dedicated server.</summary>
+    public VortexArena.Net.Demo.ClientDemoTap? DemoTap { get; set; }
+
     /// <summary>True when the link was established and has since dropped — the host can prompt/auto <see cref="Reconnect"/>.</summary>
     public bool ConnectionLost => _wasConnected && !_transport.IsActive;
     public ulong MapTransitionReceivedAt { get; private set; }
@@ -547,6 +552,7 @@ public sealed partial class ClientNet : IDisposable
         RejectReason = null; // fresh session: clear any prior reject so a reconnect isn't born "failed"
         RedirectAddress = null;
         MapTransitionReceivedAt = 0;
+        _fixAngle.Reset();
         _remotes.Clear();
         HasEntitySnapshot = false;
         SnapshotRevision++;
@@ -845,9 +851,11 @@ public sealed partial class ClientNet : IDisposable
             // handlers (a slaughter is a burst of effect + sound messages, each spawning into the particle
             // sim / audio) run inside the transport dispatch. Scoped so the next capture names the half.
             case NetControl.EventBundle:
+                if (Accepted) DemoTap?.RecordPacket(data, reliable: false);
                 using (VortexArena.Common.Diagnostics.Prof.Sample("cn.events")) HandleEventBundle(ref r);
                 break;
             case NetControl.SoundBundle:
+                if (Accepted) DemoTap?.RecordPacket(data, reliable: false);
                 using (VortexArena.Common.Diagnostics.Prof.Sample("cn.sounds")) HandleSoundBundle(ref r);
                 break;
             case NetControl.SoundPrecache:
@@ -858,7 +866,10 @@ public sealed partial class ClientNet : IDisposable
                         SoundPrecacheReceived?.Invoke(sample);
                 }
                 break;
-            case NetControl.ReliableBundle: HandleReliableBundle(ref r); break;
+            case NetControl.ReliableBundle:
+                if (Accepted) DemoTap?.RecordPacket(data, reliable: true);
+                HandleReliableBundle(ref r);
+                break;
             case NetControl.ReplayDiscontinuity:
                 if (Accepted
                     && VortexArena.Net.Replay.ReplayDiscontinuityPolicy.ViewerAcceptsMarkers(HostsReplay?.Invoke() == true,
@@ -866,7 +877,10 @@ public sealed partial class ClientNet : IDisposable
                     && VortexArena.Net.Replay.ReplayDiscontinuityWire.Decode(data) is { } marker)
                     ReplayDiscontinuityReceived?.Invoke(marker);
                 break;
-            case NetControl.ServerPrint: HandleServerPrint(ref r); break;
+            case NetControl.ServerPrint:
+                if (Accepted) DemoTap?.RecordPacket(data, reliable: true);
+                HandleServerPrint(ref r);
+                break;
             case NetControl.RelayTimeline: HandleRelayTimeline(data); break; // [T80] ClientNet.Access.cs
             case NetControl.ReplayChat: HandleReplayChat(ref r, ageSeconds: 0f, rebuild: false); break;
             case NetControl.MapTransition:
@@ -939,9 +953,18 @@ public sealed partial class ClientNet : IDisposable
                 if (Accepted && FireballBlastWire.Read(ref r) is { } blast)
                     FireballBlastReceived?.Invoke(blast);
                 break;
+            case NetControl.DamageIndicator:
+                if (Accepted && r.Remaining == 4 * sizeof(float))
+                {
+                    var src = new NVec3(r.ReadFloat(), r.ReadFloat(), r.ReadFloat());
+                    float dmg = r.ReadFloat();
+                    if (!r.BadRead && float.IsFinite(src.X) && float.IsFinite(src.Y) && float.IsFinite(src.Z)
+                        && float.IsFinite(dmg) && dmg > 0f)
+                        DamageIndicatorReceived?.Invoke(src, dmg);
+                }
+                break;
             case NetControl.FixAngle:
-                if (LocalNetId != 0 && r.Remaining == 2 * sizeof(float))
-                    _pendingFixAngle = new NVec3(r.ReadFloat(), r.ReadFloat(), 0f);
+                _fixAngle.Receive(ref r, Accepted);
                 break;
             default: break;
         }
@@ -949,18 +972,17 @@ public sealed partial class ClientNet : IDisposable
 
     public event Action<JoinNotice>? JoinNoticeReceived;
 
+    /// <summary>Raised when the server reports non-self damage to the local player (or followed spectatee),
+    /// carrying the attacker/inflictor world origin and total health+armor damage dealt.</summary>
+    public event Action<NVec3, float>? DamageIndicatorReceived;
+
     private readonly EntityMovementStep? _entityMovement;
     public ViewLocationState? ActiveViewLocation { get; private set; }
 
-    private NVec3? _pendingFixAngle;
+    private readonly FixAngleInbox _fixAngle = new();
 
     /// <summary>Consume the most recent authoritative view snap before sampling new input.</summary>
-    public NVec3? ConsumeFixAngle()
-    {
-        NVec3? angles = _pendingFixAngle;
-        _pendingFixAngle = null;
-        return angles;
-    }
+    public NVec3? ConsumeFixAngle() => _fixAngle.Consume();
 
     /// <summary>Raised with a decoded minigame-session envelope (the S2C <see cref="NetControl.MinigameState"/>
     /// push) — the host drives the minigame board overlay + menu from it. A null
@@ -1821,6 +1843,7 @@ public sealed partial class ClientNet : IDisposable
             {
                 _lastScoreboardTime = serverTime;
                 LatestScoreboard = sb;
+                DemoTap?.UpdateRoster(sb);
             }
         }
 
@@ -1858,6 +1881,7 @@ public sealed partial class ClientNet : IDisposable
         Dictionary<int, NetEntityState>? entities = _snapHistory.DecodeSnapshot(ref r);
         if (entities is not null)
         {
+            DemoTap?.RecordSnapshot(serverTime, entities);
             bool hadBrushes = _brushModels.Count > 0;
             _brushModels.Clear();
             foreach (var (id, state) in entities)
@@ -2042,21 +2066,41 @@ public sealed partial class ClientNet : IDisposable
     /// snapshots, matching <see cref="ClientEntityView"/>), falling back to the latest snapshot when interpolation
     /// is disabled or unavailable.</summary>
     internal bool TryGetFollowedPose(out NVec3 origin, out NVec3 angles)
+        => TryGetFollowedPose(out origin, out angles, out _, out _, out _);
+
+    /// <summary>
+    /// Resolve the followed player's interpolated pose, interpolated velocity, ground flag, and teleport flag
+    /// on <see cref="PlayerRenderTime"/> so the first-person spectate <c>ViewModel</c> can sway smoothly
+    /// without reading discrete snapshot velocities or the local <c>MOVETYPE_NONE</c> spectator carrier.
+    /// </summary>
+    internal bool TryGetFollowedPose(out NVec3 origin, out NVec3 angles, out NVec3 velocity, out bool onGround, out bool teleported)
     {
         int followId = SpectatingNetId;
         if (followId != 0)
         {
-            if (SampleRemote(followId, PlayerRenderTime, out origin, out angles))
+            bool hasState = TryGetViewedState(followId, out var state);
+            onGround = hasState && (state.Flags & NetEntityFlags.OnGround) != 0;
+            teleported = hasState && (state.Flags & NetEntityFlags.Teleported) != 0;
+
+            if (!NoLerp && _remotes.TryGetValue(followId, out RemoteEntity? re) && re.Interp.HasData)
+            {
+                Snapshot s = re.Interp.Sample(PlayerRenderTime);
+                origin = s.Origin;
+                angles = s.Angles;
+                velocity = s.Velocity;
                 return true;
-            if (TryGetViewedState(followId, out var state))
+            }
+            if (hasState)
             {
                 origin = state.Origin;
                 angles = state.Angles;
+                velocity = state.Velocity;
                 return true;
             }
         }
 
-        origin = angles = default;
+        origin = angles = velocity = default;
+        onGround = teleported = false;
         return false;
     }
 

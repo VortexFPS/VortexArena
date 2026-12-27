@@ -218,6 +218,7 @@ public sealed partial class ClientEntityView : Node
                 if (s.Kind == NetEntityKind.Nameplate)
                     continue;
                 _seen.Add(id);
+                ApplyLocalCarriedFlagAttachment(in s, ref origin, ref angles);
                 if (!TrySkipUnchangedStaticItem(id, in s, origin, angles))
                 {
                     _dynamicIds.Add(id);
@@ -254,6 +255,7 @@ public sealed partial class ClientEntityView : Node
                     angles = s.Angles;
                     lean = s.Lean;
                 }
+                ApplyLocalCarriedFlagAttachment(in s, ref origin, ref angles);
                 DriveEntity(id, s, origin, angles, lean, animationDelta);
             }
 
@@ -269,8 +271,34 @@ public sealed partial class ClientEntityView : Node
     }
 
     private static bool IsStaticCacheEligible(in NetEntityState s)
-        => (s.Kind == NetEntityKind.Item && s.ObjState == 0)
+        => (s.Kind == NetEntityKind.Item && s.ObjState == 0 && s.Owner == 0)
         || (s.Kind == NetEntityKind.Generic && s.ObjState == 0 && s.Velocity == NVec3.Zero && s.Frame == 0);
+
+    /// <summary>
+    /// Smoothly attach a CTF flag carried by the local player onto the local predicted player pose
+    /// (instead of lagging behind on the interpolated server snapshot, eliminating 3rd-person &amp; reflection jitter).
+    /// Leaves vehicle-mounted flags on their server cockpit pose.
+    /// </summary>
+    private void ApplyLocalCarriedFlagAttachment(in NetEntityState s, ref NVec3 origin, ref NVec3 angles)
+    {
+        if (s.Kind != NetEntityKind.Item || s.Owner == 0 || s.Owner != _net.LocalNetId)
+            return;
+        if (_net.IsObserving || _net.SpectatingNetId != 0 || _net.Health <= 0)
+            return;
+        if (_net.LocalState is not { Kind: NetEntityKind.Player } local || local.VehicleView.VehKind != 0)
+            return;
+
+        string modelPath = s.Model;
+        if (string.IsNullOrEmpty(modelPath) && s.ModelIndex != 0 && ResolveModelIndex is not null)
+            modelPath = ResolveModelIndex(s.ModelIndex).Model;
+        if (!CtfFlagAttachment.IsCtfFlagModel(modelPath))
+            return;
+
+        NVec3 carrierOrigin = LocalBodyOrigin ?? _net.PredictedOrigin;
+        float carrierYaw = LocalBodyOrigin.HasValue ? LocalBodyAngles.Y : local.Angles.Y;
+        CtfFlagAttachment.ComputeCarriedPose(
+            carrierOrigin, carrierYaw, CtfFlagAttachment.DefaultCarryOffset, out origin, out angles);
+    }
 
     private static bool MatchesStaticCache(in StaticItemCache c, in NetEntityState s, NVec3 origin, NVec3 angles)
         => c.Kind == s.Kind
@@ -336,7 +364,7 @@ public sealed partial class ClientEntityView : Node
             _staticItemCache.Remove(id);
         }
 
-        Entity e = GetOrCreateProxy(id, s.Kind);
+        Entity e = GetOrCreateProxy(id, s.Kind, out bool newlyCreated);
 
         // Fill the proxy from the decoded state + interpolated pose (the CSQCModel property copy).
         e.Origin = origin;
@@ -471,7 +499,6 @@ public sealed partial class ClientEntityView : Node
             e.ClassName = "";
         ApplyIdentity(e, s);
 
-        bool onslaughtModel = e.Model.StartsWith("models/onslaught/", StringComparison.Ordinal);
         // The snapshot precaches a model name, not a classname. Identify the icon independently
         // of which damage mesh is currently selected so a swap preserves the animation state.
         if (s.ObjState is 1 or 2 && e.Model.StartsWith("models/onslaught/controlpoint_icon", StringComparison.Ordinal))
@@ -491,12 +518,15 @@ public sealed partial class ClientEntityView : Node
             _playerLooks[id] = e.Model;
         }
 
-        // OnEntityUpdate reuses the existing mesh. Rebind it when the server changes the
-        // objective model (pad capture/reset, damage/healing, or generator destruction).
-        if (newLook
-            || (oldModel != e.Model && (onslaughtModel || oldModel.StartsWith("models/onslaught/", StringComparison.Ordinal)))
-            || (CosmeticModelLayer.IsBuffRelic(e.Model) && (oldModel != e.Model || oldSkin != e.Skin)))
+        // Rebuild the 3D visual whenever an existing non-projectile proxy swaps model or skin in place
+        // (same-kind slot reuse, item/pickup change, onslaught stage change, player look swap, buff relic swap, etc.).
+        bool modelOrSkinChanged = !string.Equals(oldModel, e.Model, StringComparison.Ordinal) || oldSkin != e.Skin;
+        if (!newlyCreated
+            && s.Kind is not (NetEntityKind.Projectile or NetEntityKind.ViewModel or NetEntityKind.Nameplate or NetEntityKind.NadeOrb)
+            && (newLook || modelOrSkinChanged))
+        {
             _render.RebuildEntityModel(e);
+        }
 
         switch (s.Kind)
         {
@@ -605,41 +635,12 @@ public sealed partial class ClientEntityView : Node
         return VisualRandom.EntityView.Next(2) == 0 ? angle : -angle;
     }
 
-    /// <summary>Set the proxy's classname/model from the precache resolver, or a kind-derived default.</summary>
+    /// <summary>Set the proxy's classname/model from the snapshot + precache resolver, clearing stale strings.</summary>
     private void ApplyIdentity(Entity e, in NetEntityState s)
     {
-        // Prefer the networked model NAME (QC .model): players/bots carry their playermodel path so the client
-        // loads the skeletal IQM directly, without a shared precache-index table (which wouldn't survive a real
-        // client/server split). ModelIndex stays available as the fallback below.
-        if (!string.IsNullOrEmpty(s.Model))
-            e.Model = s.Model;
-        if (s.Kind == NetEntityKind.Body)
-        {
-            e.ClassName = PlayerBody.ClassName;
-            if (!string.IsNullOrEmpty(e.Model))
-                return;
-        }
-
-        if (ResolveModelIndex is not null && s.ModelIndex > 0)
-        {
-            (string className, string model) = ResolveModelIndex(s.ModelIndex);
-            if (!string.IsNullOrEmpty(className)) e.ClassName = className;
-            if (!string.IsNullOrEmpty(model)) e.Model = model;
-            if (!string.IsNullOrEmpty(e.ClassName)) return;
-        }
-
-        // Kind-derived fallback (enough for ClientWorld.IsProjectile routing + a placeholder model).
-        e.ClassName = s.Kind switch
-        {
-            NetEntityKind.Projectile => "projectile",
-            NetEntityKind.Player => "player",
-            NetEntityKind.Body => PlayerBody.ClassName,
-            NetEntityKind.Item => "item",
-            NetEntityKind.Gib => "gib",
-            NetEntityKind.ViewModel => "weaponentity",
-            NetEntityKind.Nameplate => "nameplate",
-            _ => e.ClassName,
-        };
+        NetEntityRouting.ResolveIdentity(s.Kind, s.Model, s.ModelIndex, ResolveModelIndex, out string className, out string model);
+        e.ClassName = className;
+        e.Model = model;
     }
 
     /// <summary>
@@ -668,12 +669,15 @@ public sealed partial class ClientEntityView : Node
         StatusEffectsCatalog.ReadInto(blob, list);
     }
 
-    private Entity GetOrCreateProxy(int id, NetEntityKind kind)
+    private Entity GetOrCreateProxy(int id, NetEntityKind kind, out bool newlyCreated)
     {
         if (_proxies.TryGetValue(id, out Entity? e))
         {
             if (_proxyKinds.TryGetValue(id, out NetEntityKind prevKind) && prevKind == kind)
+            {
+                newlyCreated = false;
                 return e;
+            }
             // Same net ID transitioned to a different NetEntityKind without an intervening CullDeparted:
             // tear down the previous entity's visual/cache state cleanly so stale identity cannot leak.
             _unseenSince.Remove(id);
@@ -706,6 +710,7 @@ public sealed partial class ClientEntityView : Node
         }
         _proxies[id] = e;
         _proxyKinds[id] = kind;
+        newlyCreated = true;
         return e;
     }
 

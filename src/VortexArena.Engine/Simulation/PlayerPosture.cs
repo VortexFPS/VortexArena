@@ -15,9 +15,9 @@ internal sealed class PlayerPosture
 {
     /// <summary>What the legs are doing. Speeds and accelerations are along the body's own axes, in units of a
     /// stock-sized player. Beat is the cycle of a running player: X the forward reach of the right hip, Y the side
-    /// the weight is on (left positive), Z the depth of the stance.</summary>
+    /// the weight is on (left positive), Z the depth of the stance. Hips is how far they are turned from the aim.</summary>
     internal readonly record struct Drive(Vector2 Velocity, Vector2 Push, float YawRate, float Run, float Move,
-        float Duck, bool Air, float Rise, float Sag, float Height, Vector3 Beat);
+        float Duck, bool Air, float Rise, float Sag, float Height, Vector3 Beat, float Hips = 0f);
 
     // A spring that overshoots, exact for any step.
     internal struct Swing
@@ -45,8 +45,10 @@ internal sealed class PlayerPosture
     }
 
     private const float Deg = MathF.PI / 180f;
+    private const float AsideRate = 7f;
 
-    private Swing _ahead, _aside, _curl, _turn, _arms, _hang;
+    private Swing _ahead, _curl, _turn, _arms, _hang;
+    private PlayerGait.Spring _aside;
     private float _height, _clock;
     private bool _started;
 
@@ -66,7 +68,8 @@ internal sealed class PlayerPosture
         if (!_started)
         {
             _started = true;
-            _ahead = _aside = _curl = _turn = _arms = _hang = default;
+            _ahead = _curl = _turn = _arms = _hang = default;
+            _aside = default;
             _height = d.Height;
             (_ahead.Value, _aside.Value) = Aim(d);
         }
@@ -74,16 +77,18 @@ internal sealed class PlayerPosture
 
         var (ahead, aside) = Aim(d);
         _ahead.Step(ahead, 11f, 0.7f, dt);
-        _aside.Step(aside, 11f, 0.7f, dt);
+        // Sideways the whole body has to be tipped over the feet, which takes a moment and never overshoots. Quick
+        // changes from side to side are over before it gets far.
+        _aside.Step(aside, AsideRate, dt);
 
         // Folding over the knees on a landing; opening up on the way into a jump and closing around the top.
         float top = 1f - MathF.Min(1f, MathF.Abs(d.Rise) / 260f);
-        float curl = d.Air ? float.Lerp(d.Rise > 0f ? -4f : 2f, 7f, top * top * (3f - 2f * top)) * Deg : 0f;
+        float curl = d.Air ? float.Lerp(d.Rise > 0f ? -9f : 1f, 8f, top * top * (3f - 2f * top)) * Deg : 0f;
         curl += Math.Clamp(-d.Sag * 1.5f, -4f, 19f) * Deg;
         _curl.Step(curl, 15f, 0.65f, dt);
 
-        // The chest comes round a moment after the head.
-        _turn.Step(-0.26f * MathF.Tanh(d.YawRate * 0.055f / 0.26f), 18f, 0.7f, dt);
+        // The chest comes round a moment after the head, and gives way a little to hips that run another way.
+        _turn.Step(-0.26f * MathF.Tanh(d.YawRate * 0.055f / 0.26f) + 0.24f * d.Hips, 18f, 0.7f, dt);
 
         // The arms and the gun hang on the chest by a spring of their own. They keep their speed when the trunk
         // changes its own, so they float up when it drops away and sink when it is caught.
@@ -116,6 +121,6 @@ internal sealed class PlayerPosture
         if (hard > 1e-4f) push *= MathF.Tanh(hard) / hard;
         float ahead = go.X > 0f ? 8f * go.X : 2.5f * go.X, aside = 5f * go.Y;
         if (d.Air) return ((ahead - 4.8f * push.X) * Deg, (aside + 9f * MathF.Tanh(d.Push.Y / 700f)) * Deg);
-        return ((ahead + 8f * push.X) * Deg, (aside + 6f * push.Y) * Deg);
+        return ((ahead + 8f * push.X) * Deg, (aside + 2.5f * push.Y) * Deg);
     }
 }

@@ -102,7 +102,11 @@ public sealed class PlayerPhysics : IPlayerPhysics
     /// (ViewOfs 0) until the first crouch-leave edge — firing the shot ~35u too LOW (the "shot low until I crouch
     /// once" bug). Public so <see cref="VortexArena.Common.Gameplay.Player.SpawnSystem"/> seeds the same value.</summary>
     public static readonly Vector3 StandViewOfs = new(0f, 0f, 35f);
-    private static readonly Vector3 CrouchViewOfs = new(0f, 0f, 20f);
+    /// <summary>The crouched eye offset (QC <c>STAT(PL_CROUCH_VIEW_OFS)</c>).</summary>
+    public static readonly Vector3 CrouchViewOfs = new(0f, 0f, 20f);
+
+    /// <summary>The eye offset of a living player, from whether they are crouched.</summary>
+    public static Vector3 ViewOfsFor(bool ducked) => ducked ? CrouchViewOfs : StandViewOfs;
 
     // --- spectator free-flight speed ladder (ecs/systems/sv_physics.qc:3-5) ---
     // sv_spectator_speed_multiplier has NO inline default in QC (autocvar float → 0 when the cvar is unset;

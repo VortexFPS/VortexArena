@@ -3,6 +3,7 @@ using Godot;
 using VortexArena.Game.Modding;
 using VortexArena.Formats.Md3;
 using VortexArena.Game.Loaders;
+using VortexArena.Engine.Simulation;  // WeaponSway
 using NVec3 = System.Numerics.Vector3;
 
 namespace VortexArena.Game.Client;
@@ -20,9 +21,10 @@ namespace VortexArena.Game.Client;
 /// basis (the model is NOT scaled). We add <c>cl_gunoffset</c> (default 0) and the right/center/left
 /// <c>cl_gunalign</c> nudge, matching <c>CL_WeaponEntity_SetModel</c> + <c>viewmodel_draw</c>.</para>
 ///
-/// <para><b>Sway (cl_followmodel / cl_leanmodel / cl_bobmodel).</b> Ported from <c>viewmodel_animate</c> in
-/// view.qc: the gun lags/pulls when accelerating (follow), tilts when turning (lean), and bobs while running
-/// on the ground (bob). These produce a view-space <c>gunorg</c> offset and <c>gunangles</c> rotation applied
+/// <para><b>Sway (cl_followmodel / cl_leanmodel / cl_bobmodel).</b> The three parts of
+/// <c>viewmodel_animate</c> in view.qc, on the damped springs of <see cref="WeaponSway"/>: the gun lags/pulls when
+/// accelerating, jumping or landing (follow), trails the view when turning (lean), and swings with the steps
+/// (bob). These produce a view-space <c>gunorg</c> offset and <c>gunangles</c> rotation applied
 /// each frame on top of the rest placement. State is read from the player each frame via
 /// <see cref="ViewStateProvider"/>.</para>
 ///
@@ -41,6 +43,8 @@ public partial class ViewModel : Node3D
         public NVec3 ViewAnglesQuake { get; init; }
         /// <summary>Whether the player is standing on the ground (gates the run-bob).</summary>
         public bool OnGround { get; init; }
+        /// <summary>Whether the player is crouched (the gun is held closer and tilted).</summary>
+        public bool Crouched { get; init; }
     }
 
     /// <summary>
@@ -118,42 +122,16 @@ public partial class ViewModel : Node3D
     [Export] public float RaiseTime { get; set; } = 0.15f;
 
     /// <summary>
-    /// The most recent <c>calc_followmodel_ofs</c> result (view-space fwd/right/up, QC <c>cl_followmodel_ofs</c>),
+    /// The most recent inertia offset (view-space fwd/right/up, QC <c>cl_followmodel_ofs</c>),
     /// published each frame so the HUD's <c>hud_dynamic_follow</c> effect (QC <c>Hud_Dynamic_Frame</c>) can sway
-    /// the whole HUD with the viewmodel. Zero when <see cref="FollowModel"/> is off (the gun isn't swaying). QC
+    /// the whole HUD with the viewmodel. Zero when <c>cl_followmodel</c> is off (the gun isn't swaying). QC
     /// recomputes the offset independently in the HUD; here we share the viewmodel's already-computed value,
     /// matching the cvar's "effect shared with cl_followmodel" semantics.
     /// </summary>
     public Vector3 LastFollowOffset { get; private set; } = Vector3.Zero;
 
-    // --- gun sway cvars (Xonotic xonotic-client.cfg + DP defaults; see qcsrc/client/view.qc) ---------------
-    [Export] public bool FollowModel { get; set; } = true;
-    [Export] public float FollowSpeed { get; set; } = 0.3f;
-    [Export] public float FollowLimit { get; set; } = 135f;
-    [Export] public float FollowVelocityLowpass { get; set; } = 0.05f;
-    [Export] public float FollowHighpass { get; set; } = 0.05f;
-    [Export] public float FollowLowpass { get; set; } = 0.03f;
-
-    /// <summary>
-    /// <c>cl_followmodel_velocity_absolute</c> (default 0). When 0 (Base default) the follow sway uses the
-    /// <i>view-relative</i> velocity (forward/right/up projection) so the gun lags the direction you actually move.
-    /// When 1 it uses the raw world velocity components directly — Base's "ignore velocity direction changes" mode
-    /// (xonotic-client.cfg:162: "SIDE-EFFECT: causes a glitch when teleporting / passing through a warpzone").
-    /// Read live from the cvar in <see cref="RefreshCvars"/> and branched in <see cref="FollowModelOffset"/>.
-    /// </summary>
-    [Export] public bool FollowVelocityAbsolute { get; set; } = false;
-
-    [Export] public bool LeanModel { get; set; } = true;
-    [Export] public float LeanSpeed { get; set; } = 0.3f;
-    [Export] public float LeanLimit { get; set; } = 30f;
-    [Export] public float LeanHighpass1 { get; set; } = 0.2f;
-    [Export] public float LeanHighpass { get; set; } = 0.2f;
-    [Export] public float LeanLowpass { get; set; } = 0.05f;
-
-    [Export] public bool BobModel { get; set; } = true;
-    [Export] public float BobModelSide { get; set; } = 0.2f;
-    [Export] public float BobModelUp { get; set; } = 0.1f;
-    [Export] public float BobModelSpeed { get; set; } = 10f;
+    // How the gun swings, from the cl_followmodel / cl_leanmodel / cl_bobmodel cvars (see RefreshCvars).
+    private WeaponSway.Settings _swaySettings = WeaponSway.Settings.Default;
 
     // The fixed model → camera-local basis. The model builders (IqmBuilder/Md3Builder/DpmBuilder/ModelLoader)
     // already convert vertices Quake->Godot WORLD via Coords.ToGodot, so a built gun points Godot +X (= Quake
@@ -216,12 +194,7 @@ public partial class ViewModel : Node3D
     // on placeholder/early frames. Captured per model swap so cl_gunalign moves each gun by its OWN Base amount.
     private float? _authoredShotSideY;
 
-    // Sway running state (the QC static locals: follow/lean low/high-pass accumulators + bob phase).
-    private SwayState _sway;
-
-    // One-shot teleport flag (Base csqcmodel_teleported): set by NotifyTeleported() on the predicted teleport tick,
-    // consumed in LeanModelOffset to re-seed the lean prev-angle so the gun doesn't snap-lean across a warpzone.
-    private bool _leanTeleported;
+    private readonly WeaponSway _sway = new();
 
     // =================================================================================================
     //  Construction / weapon swap
@@ -733,7 +706,7 @@ public partial class ViewModel : Node3D
         // of the camera at identity, so its GlobalPosition IS the render eye.
         if (ViewStateProvider is not null)
         {
-            AngleVectorsQuake(ViewStateProvider().ViewAnglesQuake, out NVec3 fwd, out NVec3 right, out NVec3 up);
+            VortexArena.Common.Math.QMath.AngleVectors(ViewStateProvider().ViewAnglesQuake, out NVec3 fwd, out NVec3 right, out NVec3 up);
             Vector3 md = MovedirAligned();
             NVec3 eye = Coords.ToQuake(GlobalPosition);
             NVec3 org = eye + fwd * md.X + right * -md.Y + up * md.Z; // QC right*-vecs.y: model Y is +left
@@ -999,17 +972,13 @@ public partial class ViewModel : Node3D
     }
 
     /// <summary>
-    /// Reset the lean-sway accumulator to the current view angles so the gun does NOT snap-lean after a teleport /
+    /// Take the next frame's view angles and velocity as they are, so the gun does NOT snap-lean after a teleport /
     /// warpzone view-angle jump — port of Base <c>viewmodel_animate</c>'s <c>csqcmodel_teleported</c> guard
-    /// (<c>gunangles_prev = view_angles</c> when the entity teleported this frame). Without this, the highpass in
-    /// <see cref="LeanModelOffset"/> sees the destination facing as one enormous angular delta and flings the gun.
-    /// Called from the host on the predicted teleport tick (NetGame.ConsumePredictedFixAngle). One-shot: the flag
-    /// is consumed on the next <see cref="LeanModelOffset"/> so the reset uses that frame's actual view angles.
+    /// (<c>gunangles_prev = view_angles</c> when the entity teleported this frame). Without this, the sway
+    /// sees the destination facing as one enormous turn and flings the gun.
+    /// Called from the host on the predicted teleport tick (NetGame.ConsumePredictedFixAngle).
     /// </summary>
-    public void NotifyTeleported()
-    {
-        _leanTeleported = true;
-    }
+    public void NotifyTeleported() => _sway.Teleported();
 
     /// <summary>Advance the switch raise/lower animation one frame and recover a never-confirmed holster.</summary>
     private void UpdateSwitch(float dt)
@@ -1164,11 +1133,19 @@ public partial class ViewModel : Node3D
             ApplyRestPlacement();
         }
 
-        // Sway toggles (cl_followmodel / cl_leanmodel / cl_bobmodel — default 1).
-        FollowModel = CvarFloat(cv, "cl_followmodel", FollowModel ? 1f : 0f) != 0f;
-        FollowVelocityAbsolute = CvarFloat(cv, "cl_followmodel_velocity_absolute", FollowVelocityAbsolute ? 1f : 0f) != 0f;
-        LeanModel = CvarFloat(cv, "cl_leanmodel", LeanModel ? 1f : 0f) != 0f;
-        BobModel = CvarFloat(cv, "cl_bobmodel", BobModel ? 1f : 0f) != 0f;
+        // Sway: the toggles (cl_followmodel / cl_leanmodel / cl_bobmodel, default 1) and the amounts, each against
+        // its default in xonotic-client.cfg.
+        bool bob = CvarFloat(cv, "cl_bobmodel", 1f) != 0f;
+        _swaySettings = new WeaponSway.Settings
+        {
+            Follow = CvarFloat(cv, "cl_followmodel", 1f) != 0f ? SwayAmount(cv, "cl_followmodel_speed", 0.3f) : 0f,
+            FollowWorld = CvarFloat(cv, "cl_followmodel_velocity_absolute", 0f) != 0f,
+            Lean = CvarFloat(cv, "cl_leanmodel", 1f) != 0f ? SwayAmount(cv, "cl_leanmodel_speed", 0.3f) : 0f,
+            BobSide = bob ? SwayAmount(cv, "cl_bobmodel_side", 0.2f) : 0f,
+            BobUp = bob ? SwayAmount(cv, "cl_bobmodel_up", 0.1f) : 0f,
+            BobSpeed = SwayAmount(cv, "cl_bobmodel_speed", 10f),
+            Hand = align switch { 4 => -1f, 1 or 2 => 0f, _ => 1f },
+        };
 
         // cl_viewmodel_alpha (max opacity, default 1) / cl_viewmodel_alpha_min (default 0). Base:
         //   amax = (alpha != 0) ? alpha : 1;   amin = (alpha_min != 0) ? alpha_min : -1;
@@ -1182,6 +1159,9 @@ public partial class ViewModel : Node3D
         float a = (amin >= amax) ? amax : Mathf.Clamp(1f, amin, amax);
         ApplyModelAlpha(Mathf.Clamp(a, 0f, 1f));
     }
+
+    private static float SwayAmount(VortexArena.Common.Services.ICvarService cv, string name, float shipped)
+        => Mathf.Clamp(CvarFloat(cv, name, shipped) / shipped, 0f, 3f);
 
     private static float CvarFloat(VortexArena.Common.Services.ICvarService cv, string name, float fallback)
     {
@@ -1359,30 +1339,15 @@ public partial class ViewModel : Node3D
         Vector3 gunangles = Vector3.Zero;
 
         ViewState vs = ViewStateProvider is not null ? ViewStateProvider() : default;
-        // Guard against a zero/oversized dt (paused frame, first frame); the QC avg_factor needs frametime>0.
-        float frametime = Mathf.Clamp(dt, 0f, 0.1f);
-
-        if (frametime > 0f)
-        {
-            if (FollowModel)
-            {
-                Vector3 follow = FollowModelOffset(vs, frametime);
-                LastFollowOffset = follow; // expose for hud_dynamic_follow (HUD sway with the viewmodel)
-                gunorg += follow;
-            }
-            else
-            {
-                LastFollowOffset = Vector3.Zero;
-            }
-            if (LeanModel)
-                gunangles += LeanModelOffset(vs, frametime);
-            if (BobModel)
-                gunorg += BobModelOffset(vs, frametime);
-        }
+        // A paused frame (dt 0) leaves the gun where it hangs.
+        _sway.Step(new(vs.VelocityQuake, vs.ViewAnglesQuake, vs.OnGround, vs.Crouched), _swaySettings, dt);
+        gunorg += new Vector3(_sway.Offset.X, _sway.Offset.Y, _sway.Offset.Z);
+        gunangles += new Vector3(_sway.Angles.X, _sway.Angles.Y, _sway.Angles.Z);
+        LastFollowOffset = new Vector3(_sway.Inertia.X, _sway.Inertia.Y, _sway.Inertia.Z); // for hud_dynamic_follow
 
         // Weapon-switch raise/lower: drop the gun straight down by the lowered fraction (and tuck it back a
         // little along -forward so it reads as stowed rather than sinking through the floor). Z is up in this
-        // view-space gunorg, so lowering = negative Z. Independent of the frametime>0 sway guard above.
+        // view-space gunorg, so lowering = negative Z. Independent of the sway above.
         if (_switchOffset > 0f)
         {
             gunorg.Z -= _switchOffset * SwitchLowerDistance;
@@ -1403,151 +1368,6 @@ public partial class ViewModel : Node3D
             rot = LeanRotation(gunangles);
 
         Transform = new Transform3D(rot, localOfs);
-    }
-
-    /// <summary>
-    /// Port of <c>calc_followmodel_ofs</c> (view.qc): turns the player's view-relative velocity into a lagging
-    /// origin offset via a velocity-lowpass then a highpass→lowpass (velocity→acceleration) chain, so the gun
-    /// pulls back when you accelerate and settles when you cruise. Returns a view-space (fwd,right,up) offset.
-    /// </summary>
-    private Vector3 FollowModelOffset(ViewState vs, float frametime)
-    {
-        // velocity for the follow lag. Base calc_followmodel_ofs:
-        //   if (cl_followmodel_velocity_absolute)  vel = view_velocity;        // raw world velocity, no projection
-        //   else { vel.x = view_velocity*v_forward; vel.y = -view_velocity*v_right; vel.z = view_velocity*v_up; }
-        // Absolute mode ignores look direction (the documented teleport/warpzone-glitch mode); the default 0
-        // path projects the world velocity into view space so the gun lags the way you actually move.
-        Vector3 vel;
-        if (FollowVelocityAbsolute)
-        {
-            // raw world velocity components used directly (Quake X fwd, Y left, Z up).
-            vel = new Vector3(vs.VelocityQuake.X, vs.VelocityQuake.Y, vs.VelocityQuake.Z);
-        }
-        else
-        {
-            // view-relative velocity: x = along forward, y = along right*-1, z = along up (QC convention).
-            AngleVectorsQuake(vs.ViewAnglesQuake, out NVec3 f, out NVec3 r, out NVec3 u);
-            vel = new Vector3(
-                Dot(vs.VelocityQuake, f),
-                -Dot(vs.VelocityQuake, r),
-                Dot(vs.VelocityQuake, u));
-        }
-
-        // bound around the running average so a spike can't yank the gun across the screen.
-        vel.X = Bound(_sway.FollowVelAvg.X - FollowLimit, vel.X, _sway.FollowVelAvg.X + FollowLimit);
-        vel.Y = Bound(_sway.FollowVelAvg.Y - FollowLimit, vel.Y, _sway.FollowVelAvg.Y + FollowLimit);
-        vel.Z = Bound(_sway.FollowVelAvg.Z - FollowLimit, vel.Z, _sway.FollowVelAvg.Z + FollowLimit);
-
-        float frac = AvgFactor(FollowVelocityLowpass, frametime);
-        Vector3 gunorg = Lowpass3(vel, frac, ref _sway.FollowVelAvg);
-
-        gunorg *= -FollowSpeed * 0.042f;
-
-        // highpass THEN lowpass (the QC trick: lowpass last so the stored vector IS the result).
-        frac = AvgFactor(FollowHighpass, frametime);
-        gunorg = Highpass3(gunorg, frac, ref _sway.FollowAdjHighpass);
-        frac = AvgFactor(FollowLowpass, frametime);
-        gunorg = Lowpass3(gunorg, frac, ref _sway.FollowAdjLowpass);
-
-        return gunorg;
-    }
-
-    /// <summary>
-    /// Port of <c>leanmodel_ofs</c> (view.qc): a highpass on the view angles (the difference between the actual
-    /// and a smoothed angle) tilts the gun when you turn, scaled by <c>cl_leanmodel_speed</c> and run through a
-    /// further high/low-pass for smoothness. Returns view-space (pitch, yaw, roll) degrees.
-    /// </summary>
-    private Vector3 LeanModelOffset(ViewState vs, float frametime)
-    {
-        Vector3 view = new(vs.ViewAnglesQuake.X, vs.ViewAnglesQuake.Y, vs.ViewAnglesQuake.Z);
-
-        // Teleport reset (Base csqcmodel_teleported -> gunangles_prev = view_angles): on the frame we teleported,
-        // re-seed the lean prev-angle + highpass store to THIS view so the angular delta below is zero and the gun
-        // doesn't fling toward the destination facing. Consume the one-shot.
-        if (_leanTeleported)
-        {
-            _leanTeleported = false;
-            _sway.LeanPrev = view;
-            _sway.LeanHighpass = Vector3.Zero;
-            _sway.LeanAdjHighpass = Vector3.Zero;
-            _sway.LeanAdjLowpass = Vector3.Zero;
-        }
-
-        // store the DIFFERENCE to the actual view angles, unwrapped across the 360° seam (pitch+yaw).
-        _sway.LeanHighpass += _sway.LeanPrev;
-        _sway.LeanHighpass.X += 360f * Mathf.Floor((view.X - _sway.LeanHighpass.X) / 360f + 0.5f);
-        _sway.LeanHighpass.Y += 360f * Mathf.Floor((view.Y - _sway.LeanHighpass.Y) / 360f + 0.5f);
-        float frac = AvgFactor(LeanHighpass1, frametime);
-        Vector3 gunangles = Vector3.Zero;
-        gunangles.X = Highpass1Limited(view.X, frac, LeanLimit, ref _sway.LeanHighpass.X);
-        gunangles.Y = Highpass1Limited(view.Y, frac, LeanLimit, ref _sway.LeanHighpass.Y);
-        _sway.LeanPrev = view;
-        _sway.LeanHighpass -= _sway.LeanPrev;
-
-        gunangles.X *= -LeanSpeed; // pitch
-        gunangles.Y *= -LeanSpeed; // yaw
-
-        // PITCH = x, YAW = y: highpass then lowpass.
-        frac = AvgFactor(LeanHighpass, frametime);
-        gunangles.X = Highpass1(gunangles.X, frac, ref _sway.LeanAdjHighpass.X);
-        gunangles.Y = Highpass1(gunangles.Y, frac, ref _sway.LeanAdjHighpass.Y);
-        frac = AvgFactor(LeanLowpass, frametime);
-        gunangles.X = Lowpass1(gunangles.X, frac, ref _sway.LeanAdjLowpass.X);
-        gunangles.Y = Lowpass1(gunangles.Y, frac, ref _sway.LeanAdjLowpass.Y);
-
-        gunangles.X = -gunangles.X; // pitch was inverted; matches the QC final negate.
-        return gunangles;
-    }
-
-    /// <summary>
-    /// Port of <c>bobmodel_ofs</c> (view.qc): a sinusoidal side/up sway scaled by horizontal speed, ramped in
-    /// while running on the ground and out while airborne. Returns a view-space (fwd,right,up) offset (only the
-    /// right + up components move).
-    /// </summary>
-    private Vector3 BobModelOffset(ViewState vs, float frametime)
-    {
-        bool onground = vs.OnGround;
-        if (onground)
-        {
-            if (!_sway.BobOldOnGround)
-                _sway.BobHitGroundTime = _sway.BobTime;
-        }
-        _sway.BobOldOnGround = onground;
-        // advance the bob clock (QC uses global 'time'; we keep our own monotonic accumulator).
-        _sway.BobTime += frametime;
-
-        if (onground)
-        {
-            if (_sway.BobTime - _sway.BobHitGroundTime > 0.05f)
-                _sway.BobScale = Mathf.Min(1f, _sway.BobScale + frametime * 5f);
-        }
-        else
-            _sway.BobScale = Mathf.Max(0f, _sway.BobScale - frametime * 5f);
-
-        Vector3 gunorg = Vector3.Zero;
-        if (_sway.BobScale > 0f)
-        {
-            float xyspeed = Bound(0f, Length2(vs.VelocityQuake), 400f);
-            const float avgTime = 0.1f;
-            float frac = 1f - Mathf.Exp(-frametime / Mathf.Max(0.001f, avgTime));
-            _sway.BobAvgXySpeed = frac * xyspeed + (1f - frac) * _sway.BobAvgXySpeed;
-            if (_sway.BobAvgXySpeed < 1f)
-                _sway.BobTimeOfs = _sway.BobTime;
-            else
-            {
-                if (_sway.BobAvgXySpeed < 400f) // reduce bob frequency when crouch-walking / slow
-                    _sway.BobTimeOfs += frametime * MapBoundRanges(_sway.BobAvgXySpeed, 150f, 400f, 0.08f, 0f);
-
-                float bspeed = _sway.BobAvgXySpeed * 0.01f * _sway.BobScale;
-                float s = (_sway.BobTime - _sway.BobTimeOfs) * BobModelSpeed;
-                gunorg.Y = bspeed * BobModelSide * Mathf.Sin(s);       // right
-                gunorg.Z = bspeed * BobModelUp * Mathf.Cos(s * 2f);    // up
-            }
-        }
-        else
-            _sway.BobTimeOfs = _sway.BobTime;
-
-        return gunorg;
     }
 
     /// <summary>Build a small camera-local rotation from view-space (pitch,yaw,roll) degrees: pitch about the
@@ -1635,102 +1455,5 @@ public partial class ViewModel : Node3D
         if (_authoredShotSideY is { } y && MathF.Abs(y) > 0.05f)
             return Mathf.Clamp(y, -16f, 16f);
         return -3.5f;
-    }
-
-    // =================================================================================================
-    //  Sway state + math helpers (ports of the view.qc macros)
-    // =================================================================================================
-
-    /// <summary>The running accumulators the QC keeps as function-static locals (one set per local player).</summary>
-    private struct SwayState
-    {
-        // follow
-        public Vector3 FollowVelAvg;
-        public Vector3 FollowAdjHighpass;
-        public Vector3 FollowAdjLowpass;
-        // lean
-        public Vector3 LeanPrev;
-        public Vector3 LeanHighpass;
-        public Vector3 LeanAdjHighpass;
-        public Vector3 LeanAdjLowpass;
-        // bob
-        public bool BobOldOnGround;
-        public float BobHitGroundTime;
-        public float BobScale;
-        public float BobTimeOfs;
-        public float BobAvgXySpeed;
-        public float BobTime;
-    }
-
-    /// <summary><c>avg_factor</c>: 1 - exp(-frametime / max(0.001, avg_time)).</summary>
-    private static float AvgFactor(float avgTime, float frametime)
-        => 1f - Mathf.Exp(-frametime / Mathf.Max(0.001f, avgTime));
-
-    // lowpass(value, frac, ref store) { store = store*(1-frac) + value*frac; return store; }
-    private static float Lowpass1(float value, float frac, ref float store)
-    {
-        store = store * (1f - frac) + value * frac;
-        return store;
-    }
-
-    private static Vector3 Lowpass3(Vector3 v, float frac, ref Vector3 store)
-        => new(Lowpass1(v.X, frac, ref store.X), Lowpass1(v.Y, frac, ref store.Y), Lowpass1(v.Z, frac, ref store.Z));
-
-    // highpass(value, frac, ref store) { float f = lowpass(value,frac,store); return value - f; }
-    private static float Highpass1(float value, float frac, ref float store)
-    {
-        float f = Lowpass1(value, frac, ref store);
-        return value - f;
-    }
-
-    private static Vector3 Highpass3(Vector3 v, float frac, ref Vector3 store)
-        => new(Highpass1(v.X, frac, ref store.X), Highpass1(v.Y, frac, ref store.Y), Highpass1(v.Z, frac, ref store.Z));
-
-    // highpass_limited: lowpass into store, clamp store to value±limit, return value - store.
-    private static float Highpass1Limited(float value, float frac, float limit, ref float store)
-    {
-        Lowpass1(value, frac, ref store);
-        store = Bound(value - limit, store, value + limit);
-        return value - store;
-    }
-
-    private static float Bound(float lo, float v, float hi) => Mathf.Max(lo, Mathf.Min(v, hi));
-
-    /// <summary>Length of the horizontal (X,Y) velocity components in Quake space.</summary>
-    private static float Length2(NVec3 v) => Mathf.Sqrt(v.X * v.X + v.Y * v.Y);
-
-    private static float Dot(NVec3 a, NVec3 b) => a.X * b.X + a.Y * b.Y + a.Z * b.Z;
-
-    /// <summary>QC <c>map_bound_ranges</c>: remap <paramref name="v"/> from [a0,a1] into [b0,b1], clamped.</summary>
-    private static float MapBoundRanges(float v, float a0, float a1, float b0, float b1)
-    {
-        if (a1 == a0) return b0;
-        float t = Mathf.Clamp((v - a0) / (a1 - a0), 0f, 1f);
-        return b0 + (b1 - b0) * t;
-    }
-
-    /// <summary>
-    /// Quake AngleVectors for the follow-model velocity projection (forward/right/up unit vectors from
-    /// pitch/yaw/roll degrees). Standard Quake handedness (yaw CCW, pitch down-positive) — matching the sim's
-    /// QMath so the projected velocity agrees with the camera the player actually sees.
-    /// </summary>
-    private static void AngleVectorsQuake(NVec3 anglesDeg, out NVec3 forward, out NVec3 right, out NVec3 up)
-    {
-        float pitch = Mathf.DegToRad(anglesDeg.X);
-        float yaw = Mathf.DegToRad(anglesDeg.Y);
-        float roll = Mathf.DegToRad(anglesDeg.Z);
-        float sp = Mathf.Sin(pitch), cp = Mathf.Cos(pitch);
-        float sy = Mathf.Sin(yaw), cy = Mathf.Cos(yaw);
-        float sr = Mathf.Sin(roll), cr = Mathf.Cos(roll);
-
-        forward = new NVec3(cp * cy, cp * sy, -sp);
-        right = new NVec3(
-            -sr * sp * cy + cr * sy,
-            -sr * sp * sy - cr * cy,
-            -sr * cp);
-        up = new NVec3(
-            cr * sp * cy + sr * sy,
-            cr * sp * sy - sr * cy,
-            cr * cp);
     }
 }

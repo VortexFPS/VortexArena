@@ -260,6 +260,13 @@ public static class WeaponFiring
         // which matches Base's `antilag` flag (false for non-clients, takeback only at mode 2). On a client,
         // in a test, or a bot-only server it stays null and these traces use present positions, exactly as
         // before.
+        // QC W_SetupShot (tracing.qc:41-50): override actor.dphitcontentsmask to SOLID|BODY|CORPSE so trueaim
+        // and muzzle-offset traces are transparent to DPCONTENTS_PLAYERCLIP (railings, doorway clips, spawn
+        // bevels) instead of clipping the player's shot origin or aim point against playerclip brushes.
+        int savedHitContentsMask = actor.DpHitContentsMask;
+        if ((actor.Flags & EntFlags.Client) != 0)
+            actor.DpHitContentsMask = Projectiles.WeaponShotHitContentsMask;
+
         LagComp.Begin(actor);
         try
         {
@@ -307,16 +314,19 @@ public static class WeaponFiring
             QMath.AngleVectors(actor.Angles, out _, out Vector3 right, out Vector3 up);
             Vector3 dv = right * -muzzle.Y + up * muzzle.Z;                         // sideways + vertical
             Vector3 dvTarget = ClampBeforeWarpzone(shotOrg, shotOrg + dv);
-            shotOrg = Api.Trace.Trace(shotOrg, mins, maxs, dvTarget, MoveFilter.Normal, actor).EndPos;
+            TraceResult dvTr = Api.Trace.Trace(shotOrg, mins, maxs, dvTarget, MoveFilter.Normal, actor);
+            shotOrg = BackOffFromHit(shotOrg, dvTr);
             Vector3 fwd = QMath.Normalize(forward) * muzzle.X;                      // forward
             Vector3 fwdTarget = ClampBeforeWarpzone(shotOrg, shotOrg + fwd);
-            shotOrg = Api.Trace.Trace(shotOrg, mins, maxs, fwdTarget, MoveFilter.Normal, actor).EndPos;
+            TraceResult fwdTr = Api.Trace.Trace(shotOrg, mins, maxs, fwdTarget, MoveFilter.Normal, actor);
+            shotOrg = BackOffFromHit(shotOrg, fwdTr);
         }
 
         }
         finally
         {
             LagComp.End();
+            actor.DpHitContentsMask = savedHitContentsMask;
         }
 
         // QC W_SetupShot (tracing.qc:60-62): un-adjust trueaim if w_shotend is too close — if the centered shot
@@ -331,6 +341,24 @@ public static class WeaponFiring
         if (shotDir == Vector3.Zero) shotDir = QMath.Normalize(forward);
 
         return new ShotInfo(shotOrg, shotDir, shotEnd);
+    }
+
+    /// <summary>
+    /// If a muzzle-offset trace struck a solid surface, pull the spawn origin slightly back toward
+    /// <paramref name="from"/> (by up to 1 qu) so point-blank projectiles never spawn flush inside a brush plane.
+    /// </summary>
+    private static Vector3 BackOffFromHit(Vector3 from, in TraceResult tr)
+    {
+        if (tr.Fraction >= 1f)
+            return tr.EndPos;
+        if (tr.StartSolid)
+            return from;
+        Vector3 back = from - tr.EndPos;
+        float dist = back.Length();
+        if (dist <= 1e-4f)
+            return from;
+        float step = MathF.Min(1f, dist * 0.5f);
+        return tr.EndPos + back * (step / dist);
     }
 
     /// <summary>

@@ -19,6 +19,10 @@ public static class Projectiles
     private const int SuperContentsBody   = 0x02000000;
     private const int SuperContentsCorpse = 0x20000000;
 
+    /// <summary>QC <c>W_SetupShot</c> / projectile hit mask: <c>DPCONTENTS_SOLID|BODY|CORPSE</c> (transparent to
+    /// <c>DPCONTENTS_PLAYERCLIP</c> so weapon shots and projectiles never clip invisible playerclip brushes).</summary>
+    internal const int WeaponShotHitContentsMask = SuperContentsSolid | SuperContentsBody | SuperContentsCorpse;
+
     /// <summary>
     /// Port of <c>PROJECTILE_MAKETRIGGER</c> (server/weapons/common.qh:33): make <paramref name="e"/> a
     /// projectile that is TRANSPARENT to player movement but still collides with the world, player/monster

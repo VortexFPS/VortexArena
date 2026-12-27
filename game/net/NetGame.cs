@@ -3123,7 +3123,7 @@ public sealed partial class NetGame : Node3D
                 if (_view is not null) _view.MapWarpzones = manager;
             };
         }
-        _client.LocalPlayerName = _playerName;
+        _client.LocalPlayerName = PlayerNamePolicy.EnsureValid(_playerName);
         if (_sharedCvars is { } clientCvars)
             _client.ReplicatedCvarSource = clientCvars.GetString;
         // Relay server console output (clc_stringcmd replies / notices) to the in-game console via the Shell.
@@ -17713,10 +17713,14 @@ public sealed partial class NetGame : Node3D
             _switchRaiseLeft -= dt; // the incoming weapon's raise window decays here (set at install)
 
         // A staged weapon swap is holstering or raising (EquipNetworkedWeapon holds the old model for
-        // switchdelay_drop, then the new gun raises for switchdelay_raise): the server slot is in the Drop/Raise
-        // state and cannot fire, so don't predict flash/sound through it. Both press edges still latch for the
-        // server, so the input stream is unaffected — only the local FX skip.
-        if (_switchDropLeft >= 0f || _switchRaiseLeft >= 0f)
+        // switchdelay_drop, then the new gun raises for switchdelay_raise), or the server still reports
+        // WepPhase Raise/Drop (1/2) or pre-match countdown freeze: the server slot cannot fire yet, so
+        // don't predict flash/sound or advance the client refire clock (which otherwise makes the first
+        // blaster/weapon shot appear to fire and vanish). Press edges still latch for the server.
+        bool serverWeaponBusy = _client?.LocalState is { WepPhase: 1 or 2 };
+        bool preMatchFrozen = _client is { HasMatchState: true, MatchWarmup: false }
+            && _client.LatestServerTime < _client.MatchStartTime;
+        if (_switchDropLeft >= 0f || _switchRaiseLeft >= 0f || serverWeaponBusy || preMatchFrozen)
         {
             _orbFlashes.Cancel();
             bool a2Drop = BindTable.Attack2Held;
@@ -18245,13 +18249,15 @@ public sealed partial class NetGame : Node3D
             buttons &= ~(InputButtons.Jump | InputButtons.Crouch);
         }
 
-        // PHYS_INPUT_BUTTON_CHAT: tag the command as "typing" whenever the player has a text prompt open (the
-        // in-game console, where say / messagemode chat is entered). Set OUTSIDE the `active` gate above: opening
-        // the console makes input inactive (movement keys are released + zeroed), but the typing FLAG itself must
-        // still ride the command so the server can exempt the typist (camp-check g_campcheck_typecheck gate,
-        // type-frag classification, etc.). Mirrors QC PHYS_INPUT_BUTTON_CHAT being live while the chat box is up.
-        if (ConsoleState.IsOpen || VortexArena.Game.Hud.ChatPrompt.IsOpen)
-            buttons |= InputButtons.Chat; // messagemode prompt ALSO raises BUTTON_CHAT (the DP key_dest != game rule) -> server chat bubble
+        // PHYS_INPUT_BUTTON_CHAT: tag the command as "typing" whenever the player has a text prompt, console,
+        // pause/in-game menu, or modal UI open (DP `key_dest != key_game`). Set OUTSIDE the `active` gate above:
+        // opening chat/console/menu makes gameplay input inactive (movement keys are released + zeroed), while
+        // the typing flag rides the command so the server displays the chat bubble and bots/camp-check spare the
+        // player (bot_typefrag 0, g_campcheck_typecheck, type-frag classification).
+        if (ConsoleState.IsOpen || VortexArena.Game.Hud.ChatPrompt.IsOpen
+            || GetTree().Paused || MouseCapture.MenuWantsCursor
+            || UiOwnsInput || _scoreboard is { UiInputActive: true })
+            buttons |= InputButtons.Chat;
 
         // C2S impulse (QC usercmd.impulse): consume the one-shot weapon-switch/reload number a bind set this
         // frame (RunBoundCommand stamped it into _pendingImpulse, edge-triggered). Stamp it onto THIS command and

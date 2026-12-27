@@ -121,7 +121,7 @@ public sealed class XonStatClientTests
     {
         var handler = new MockHttpHandler((req, _) =>
         {
-            Assert.Equal("/player/4242.json", req.RequestUri!.AbsolutePath);
+            Assert.Equal("/player/4242", req.RequestUri!.AbsolutePath);
             return JsonResponse(SamplePlayerJson);
         });
 
@@ -461,5 +461,239 @@ public sealed class XonStatClientTests
         Assert.Equal("HexColor", XonStatText.StripColors("^xF80Hex^7Color"));
         Assert.Equal("Capture the Flag", XonStatText.GametypeDisplayName("ctf"));
         Assert.Equal("Vortex", XonStatText.WeaponDisplayName("nex"));
+    }
+
+    [Fact]
+    public async Task ModernXonStatGo_PlayerProfile_MergesGamesPlayedAndOverallStats_AndEnrichesSubEndpoints()
+    {
+        var handler = new MockHttpHandler((req, _) =>
+        {
+            string path = req.RequestUri!.AbsolutePath;
+            string query = req.RequestUri.Query;
+            return path switch
+            {
+                "/player/264034" => JsonResponse("""
+                    {
+                      "player": {
+                        "player_id": 264034,
+                        "nick": "^xF16awu^7",
+                        "stripped_nick": "awu",
+                        "active_ind": true,
+                        "joined": "2021-12-11T07:05:43Z"
+                      },
+                      "games_played": {
+                        "dm": { "game_type_cd": "dm", "games": 9803, "wins": 100, "losses": 50, "win_pct": 66.7 },
+                        "overall": { "game_type_cd": "overall", "games": 10077, "wins": 113, "losses": 159, "win_pct": 41.5 }
+                      },
+                      "overall_stats": {
+                        "dm": { "game_type_cd": "dm", "total_kills": 146709, "total_deaths": 191411, "k_d_ratio": 0.77, "total_playing_time": 500000 },
+                        "overall": { "game_type_cd": "overall", "total_kills": 147000, "total_deaths": 192000, "k_d_ratio": 0.77, "total_playing_time": 510000 }
+                      }
+                    }
+                    """),
+                "/player/264034/skill" => JsonResponse("""
+                    [{ "player_id": 264034, "game_type_cd": "dm", "mu": 1479.18, "sigma": 15.56 }]
+                    """),
+                "/player/264034/weapons" => JsonResponse("""
+                    {
+                      "player_id": 264034,
+                      "accuracy": [
+                        { "label": "shotgun", "summary": { "weapon_cd": "shotgun", "weapon_cd_init_caps": "Shotgun", "hit": 363, "fired": 931, "pct_accuracy": 38.99 } }
+                      ],
+                      "damage": [
+                        { "label": "shotgun", "summary": { "weapon_cd": "shotgun", "actual": 12000, "max": 30000, "frags": 88 } }
+                      ]
+                    }
+                    """),
+                "/games" when query.Contains("player_id=264034") => JsonResponse("""
+                    [{
+                      "game_id": 2889149,
+                      "game_type_cd": "dm",
+                      "server_id": 21010,
+                      "server_name": "Resurrection Server",
+                      "map_id": 11609,
+                      "map_name": "revrem",
+                      "winning_team": -1,
+                      "nick": "awu",
+                      "duration": "5m",
+                      "duration_secs": 332,
+                      "create_dt": "2026-12-27T09:08:16Z"
+                    }]
+                    """),
+                _ => new HttpResponseMessage(HttpStatusCode.NotFound),
+            };
+        });
+
+        using var client = new XonStatClient(handler: handler);
+        XonStatResult<XonStatPlayerProfile> res = await client.GetPlayerAsync(264034);
+
+        Assert.True(res.IsSuccess, res.ErrorMessage);
+        XonStatPlayerProfile p = res.Value!;
+        // Merged games_played.overall + overall_stats.overall!
+        Assert.Equal(10077, p.Overall.Games);
+        Assert.Equal(113, p.Overall.Wins);
+        Assert.Equal(159, p.Overall.Losses);
+        Assert.Equal(147000, p.Overall.Kills);
+        Assert.Equal(510000, p.Overall.AliveTimeSeconds);
+
+        // Enriched from /player/264034/skill
+        XonStatGametypeStats dm = Assert.Single(p.Gametypes, g => g.Gametype == "dm");
+        Assert.Equal(1479.18, dm.SkillMu!.Value, precision: 2);
+        Assert.Equal(15.56, dm.SkillSigma!.Value, precision: 2);
+
+        // Enriched from /player/264034/weapons
+        XonStatWeaponStats sg = Assert.Single(p.Weapons);
+        Assert.Equal("shotgun", sg.WeaponCode);
+        Assert.Equal("Shotgun", sg.WeaponName);
+        Assert.Equal(363, sg.Hit);
+        Assert.Equal(931, sg.Fired);
+        Assert.Equal(88, sg.Frags);
+
+        // Enriched from /games?player_id=264034
+        XonStatGameSummary g = Assert.Single(p.RecentGames);
+        Assert.Equal(2889149, g.GameId);
+        Assert.Equal(332, g.DurationSeconds);
+        Assert.Null(g.WinnerTeam);
+        Assert.Equal("awu", g.Winner);
+
+        // Tiles helper should pick SkillMu when Elo/Glicko are absent.
+        var tiles = XonStatFormat.Tiles(p);
+        Assert.Contains(tiles, t => t.Label == "Best rating" && t.Value == "1479");
+    }
+
+    [Fact]
+    public async Task ModernXonStatGo_GameDetail_TopServers_TopMaps_TopActive_AndHtmlMeFallback()
+    {
+        var handler = new MockHttpHandler((req, _) =>
+        {
+            string path = req.RequestUri!.AbsolutePath;
+            return path switch
+            {
+                "/game/2889149" => JsonResponse("""
+                    {
+                      "game_id": 2889149,
+                      "game_type_cd": "dm",
+                      "duration": "5m",
+                      "duration_secs": 332,
+                      "winner": 0,
+                      "server_id": 21010,
+                      "map_id": 11609,
+                      "team_game_stats": {},
+                      "player_game_stats": [
+                        {
+                          "player_id": 264034,
+                          "nick": "awu",
+                          "team": 0,
+                          "alivetime": "5m",
+                          "alivetime_ms": 300372,
+                          "kills": 20,
+                          "deaths": 16,
+                          "suicides": 4,
+                          "score": 16,
+                          "scoreboard_pos": 1
+                        }
+                      ]
+                    }
+                    """),
+                "/game/2889149/weapons" => JsonResponse("""
+                    {
+                      "game_id": 2889149,
+                      "damage_data": [
+                        {
+                          "label": "devastator",
+                          "richData": [
+                            { "player_id": 264034, "weapon_cd": "devastator", "weapon_cd_init_caps": "Devastator", "actual": 1602, "max": 4050, "frags": 6 }
+                          ]
+                        }
+                      ]
+                    }
+                    """),
+                "/topservers" => JsonResponse("""
+                    [{ "rank": 1, "server_id": 21010, "server_name": "Resurrection Server", "playtime": "19d 14h" }]
+                    """),
+                "/topmaps" => JsonResponse("""
+                    [{ "rank": 1, "map_id": 519, "map_name": "afterslime", "games": 119 }]
+                    """),
+                "/topactive" => JsonResponse("""
+                    [{ "rank": 1, "player_id": 300383, "nick": "Tu.", "alivetime": "1d 11h" }]
+                    """),
+                _ => new HttpResponseMessage(HttpStatusCode.NotFound),
+            };
+        });
+
+        using var client = new XonStatClient(handler: handler);
+
+        var detail = await client.GetGameDetailAsync(2889149);
+        Assert.True(detail.IsSuccess, detail.ErrorMessage);
+        Assert.Equal(332, detail.Value!.DurationSeconds);
+        XonStatGamePlayerRow row = Assert.Single(detail.Value.Players);
+        Assert.Equal("awu", row.Nick);
+        Assert.Equal(300, row.AliveTimeSeconds);
+        Assert.Equal(1, row.Rank);
+        XonStatWeaponStats w = Assert.Single(row.Weapons);
+        Assert.Equal("devastator", w.WeaponCode);
+        Assert.Equal(6, w.Frags);
+
+        var servers = await client.GetServersAsync();
+        Assert.True(servers.IsSuccess, servers.ErrorMessage);
+        Assert.Equal("Resurrection Server", Assert.Single(servers.Value!).StrippedName);
+
+        var maps = await client.GetMapsAsync();
+        Assert.True(maps.IsSuccess, maps.ErrorMessage);
+        Assert.Equal(119, Assert.Single(maps.Value!).GameCount);
+
+        // /ranks/dm and /ranks/dm.json 404 -> falls back cleanly to /topactive!
+        var lb = await client.GetLeaderboardAsync("dm");
+        Assert.True(lb.IsSuccess, lb.ErrorMessage);
+        Assert.Equal("Tu.", Assert.Single(lb.Value!).StrippedNick);
+    }
+
+    [Fact]
+    public async Task PlayerStatsUploader_PostsV9Payload_WithDetachedSignature_Failover_AndConsoleMode()
+    {
+        D0AuthorityKeyPair ca = D0BlindId.GenerateAuthority();
+        D0Identity id = ca.SignIdentity(D0BlindId.GenerateIdentity(ca.PublicKey));
+
+        var logs = new List<string>();
+        var captured = new List<(Uri Uri, string? ContentType, string? Sig, string Body)>();
+        var handler = new MockHttpHandler((req, body) =>
+        {
+            string? ct = req.Content?.Headers.ContentType?.ToString();
+            string? sig = req.Headers.TryGetValues(D0BlindId.DetachedSignatureHeaderName, out var vs) ? vs.FirstOrDefault() : null;
+            captured.Add((req.RequestUri!, ct, sig, body is null ? "" : Encoding.UTF8.GetString(body)));
+            // First endpoint fails with 503; failover endpoint succeeds with 200.
+            return req.RequestUri!.Host == "primary.xonstat.invalid"
+                ? new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)
+                : new HttpResponseMessage(HttpStatusCode.OK);
+        });
+
+        var uploader = VortexArena.Server.PlayerStatsUploader.Create(
+            handler: handler,
+            signDetached: bytes => D0BlindId.SignDetached(id, bytes),
+            log: logs.Add);
+
+        // Console mode "-" succeeds without touching HTTP.
+        Assert.True(await uploader("-", "V 9\nG dm\n"));
+        Assert.Empty(captured);
+        Assert.Contains(logs, l => l.Contains("GameReport V9"));
+
+        // HTTP upload with failover + signature verification.
+        bool firstOk = await uploader("https://primary.xonstat.invalid/stats/submit", "V 9\nG dm\nM dance\n");
+        Assert.False(firstOk);
+        bool secondOk = await uploader("https://backup.xonstat.invalid/stats/submit", "V 9\nG dm\nM dance\n");
+        Assert.True(secondOk);
+
+        Assert.Equal(2, captured.Count);
+        Assert.Contains("text/plain", captured[1].ContentType!, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal("V 9\nG dm\nM dance\n", captured[1].Body);
+        Assert.NotNull(captured[1].Sig);
+        Assert.True(D0BlindId.VerifyDetached(
+            Encoding.UTF8.GetBytes(captured[1].Body),
+            captured[1].Sig!,
+            ca.PublicKey,
+            out string fp,
+            out D0KeyStatus status));
+        Assert.Equal(id.Fingerprint, fp);
+        Assert.Equal(D0KeyStatus.Signed, status);
     }
 }

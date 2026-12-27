@@ -102,6 +102,9 @@ public sealed class NavDistanceField
         public readonly byte[] Count;
         public readonly int[] FlatToCell;
         public readonly short[] FlatFloorZ;
+        // Hull-settled effective floor Z per span (equals raw FlatFloorZ for normal floors, and the
+        // player-hull-settled grate top height for slatted/open grates). Built once per graph, 0 B query allocs.
+        public readonly float[] SettledFloorZ;
         public readonly float[] FlatWorldX;
         public readonly float[] FlatWorldY;
         public readonly int Total;
@@ -116,8 +119,12 @@ public sealed class NavDistanceField
         public readonly int[] EdgePred;
         public readonly float[] EdgeCost;
 
-        // Wave 17 G1 graph-validation metadata (primitive values only; zero world/entity references).
-        public readonly long ValidatedWorldId;
+        // Wave 17 G1 graph-validation metadata & cache identity key (zero GameWorld/Entity references;
+        // ValidatedWorld only references field.BoundWorld when cached so it adds zero extra retention).
+        public readonly bool IsValidated;
+        public readonly CollisionWorld? ValidatedWorld;
+        public readonly long ValidatedGeometryVersion;
+        public readonly ulong ValidatedHurtHash;
         public readonly double BuildMilliseconds;
         public readonly int AdmittedEdges;
         public readonly int RejectedEdges;
@@ -127,6 +134,23 @@ public sealed class NavDistanceField
         private const float JumpApexHeight = 42.25f; // sv_jumpvelocity=260, sv_gravity=800 -> 260^2 / 1600
         private static readonly float HullHeight = SpawnSystem.PlayerMaxs.Z - SpawnSystem.PlayerMins.Z;
 
+        // Immutable read-only mover sentinels for MoveFilter.WorldOnly static BSP model 0 traces (thread-safe, 0 B alloc).
+        // StaticPlayerTraceMover matches PlayerPhysics player-world collision (Solid | PlayerClip) while leaving
+        // moving doors/lifts (submodels outside CollisionWorld) 100% passable.
+        private static readonly Entity StaticPlayerTraceMover = new()
+        {
+            Solid = Solid.SlideBox,
+            DpHitContentsMask = SuperContents.Solid | SuperContents.PlayerClip,
+        };
+
+        // Static edge-sweep mover: rejects solid walls, PlayerClip walls, and mid-shaft Lava/Slime volumes
+        // across the entire swept player hull in a single static world-only trace.
+        private static readonly Entity StaticPlayerSafeEdgeMover = new()
+        {
+            Solid = Solid.SlideBox,
+            DpHitContentsMask = SuperContents.Solid | SuperContents.PlayerClip | SuperContents.Lava | SuperContents.Slime,
+        };
+
         private static readonly (float X, float Y)[] AnchorNudges =
         {
             ( 8f,  0f), (-8f,  0f), ( 0f,  8f), ( 0f, -8f),
@@ -135,7 +159,8 @@ public sealed class NavDistanceField
             (10f, 10f), (-10f, 10f), (10f, -10f), (-10f, -10f),
         };
 
-        public SpanIndex(NavField field, CollisionWorld? world = null)
+        public SpanIndex(NavField field, CollisionWorld? traceWorld = null, CollisionWorld? cacheWorld = null,
+            long geoVersion = 0L, ulong hurtHash = 0UL)
         {
             var buildSw = System.Diagnostics.Stopwatch.StartNew();
             int w = field.Width, h = field.Height;
@@ -160,6 +185,7 @@ public sealed class NavDistanceField
 
             FlatToCell = new int[total];
             FlatFloorZ = new short[total];
+            SettledFloorZ = new float[total];
             FlatWorldX = new float[total];
             FlatWorldY = new float[total];
             bool hasWater = false;
@@ -176,6 +202,7 @@ public sealed class NavDistanceField
                     {
                         FlatToCell[s + t] = c;
                         FlatFloorZ[s + t] = col[t].FloorZ;
+                        SettledFloorZ[s + t] = col[t].FloorZ;
                         FlatWorldX[s + t] = centre.X;
                         FlatWorldY[s + t] = centre.Y;
                         if (!hasWater
@@ -195,7 +222,10 @@ public sealed class NavDistanceField
                 Array.Fill(_waterSurfaceZ, float.NaN);
             }
 
-            ValidatedWorldId = world?.IdentityId ?? 0L;
+            IsValidated = traceWorld is not null;
+            ValidatedWorld = cacheWorld;
+            ValidatedGeometryVersion = geoVersion;
+            ValidatedHurtHash = hurtHash;
             EdgeOffset = new int[total + 1];
             if (total == 0)
             {
@@ -206,7 +236,7 @@ public sealed class NavDistanceField
                 return;
             }
 
-            if (world is null)
+            if (traceWorld is null)
             {
                 BuildUnvalidatedGraph(field, w, h, total, out EdgePred, out EdgeCost, out AdmittedEdges);
                 buildSw.Stop();
@@ -214,17 +244,22 @@ public sealed class NavDistanceField
                 return;
             }
 
-            // Prepare immutable broadphase structures (Grid or BIH + PackedBih) on the calling thread
-            // before spawning concurrent world-only readers. CollisionWorld contains ONLY static worldspawn
+            // Prepare immutable broadphase structures (Grid or BIH + PackedBih) and brush flags on the calling
+            // thread before spawning concurrent world-only readers. CollisionWorld contains ONLY static worldspawn
             // (BSP model 0), so func_door / func_plat / mover submodels are never treated as permanent walls.
-            world.BuildBroadphase();
-            var primeTrace = new TraceService(world);
+            traceWorld.BuildBroadphase();
+            _ = traceWorld.HasLiquidBrushes;
+            var primeTrace = new TraceService(traceWorld);
             _ = primeTrace.TestBoxStartSolid(
                 new Vector3(FlatWorldX[0], FlatWorldY[0], FlatFloorZ[0] + OriginAboveFloor + 2f),
-                SpawnSystem.PlayerMins, SpawnSystem.PlayerMaxs, MoveFilter.WorldOnly, null);
+                SpawnSystem.PlayerMins, SpawnSystem.PlayerMaxs, MoveFilter.WorldOnly, StaticPlayerTraceMover);
+
+            NavField.LethalHurtBox[] hurtBoxes = field.LethalHurtBoxes.Length > 0
+                ? field.LethalHurtBoxes.ToArray()
+                : Array.Empty<NavField.LethalHurtBox>();
 
             var anchors = new Vector3[total];
-            var effFloorZ = new float[total];
+            var effFloorZ = SettledFloorZ;
             var anchorValid = new bool[total];
             int workerCount = total >= 512 ? Math.Clamp(Environment.ProcessorCount, 1, 8) : 1;
 
@@ -242,9 +277,12 @@ public sealed class NavDistanceField
                     if (TryResolveSpanAnchor(trace, FlatWorldX[i], FlatWorldY[i], sp.FloorZ, sp.CeilZ,
                             allowFallbacks: isStandable, out Vector3 anchor, out float resolvedFloorZ))
                     {
-                        anchors[i] = anchor;
                         effFloorZ[i] = resolvedFloorZ;
-                        anchorValid[i] = true;
+                        if (!SweptHullOverlapsLethalHurt(anchor, anchor, hurtBoxes))
+                        {
+                            anchors[i] = anchor;
+                            anchorValid[i] = true;
+                        }
                     }
                 }
             }
@@ -255,7 +293,7 @@ public sealed class NavDistanceField
             }
             else
             {
-                RunChunkedWorkers(total, workerCount, (s, e) => ResolveAnchorRange(s, e, new TraceService(world)));
+                RunChunkedWorkers(total, workerCount, (s, e) => ResolveAnchorRange(s, e, new TraceService(traceWorld)));
             }
 
             // Pass 2: Build physics-validated reverse-adjacency CSR edges (chunked in exact span order
@@ -353,11 +391,12 @@ public sealed class NavDistanceField
                                         }
                                         int midCx = (cx + nx) >> 1;
                                         int midCy = (cy + ny) >> 1;
+                                        int midStart = Start[midCy * w + midCx];
                                         ReadOnlySpan<FloorSpan> midCol = field.Column(midCx, midCy);
                                         bool midBlocked = false;
                                         for (int m = 0; m < midCol.Length; m++)
                                         {
-                                            if (midCol[m].FloorZ <= curFloorZ + BotNavigation.StepHeight)
+                                            if (effFloorZ[midStart + m] <= curFloorZ + BotNavigation.StepHeight)
                                             {
                                                 if (midCol[m].CeilZ < predFloorZ
                                                     && midCol[m].CeilZ < midCol[m].FloorZ + NavField.MaxClearance - 1)
@@ -375,7 +414,7 @@ public sealed class NavDistanceField
                                     }
                                 }
 
-                                if (!ValidateDirectedEdge(trace, anchors[predIdx], curAnchor,
+                                if (!ValidateDirectedEdge(trace, hurtBoxes, anchors[predIdx], curAnchor,
                                         predFloorZ, curFloorZ, step, curCeilingBlocksDrop, out bool neededJumpOver))
                                 {
                                     localRejected++;
@@ -416,7 +455,7 @@ public sealed class NavDistanceField
             else
             {
                 RunChunkedWorkersWithIndex(total, workerCount,
-                    (workerIdx, s, e) => BuildValidatedRange(workerIdx, s, e, new TraceService(world)));
+                    (workerIdx, s, e) => BuildValidatedRange(workerIdx, s, e, new TraceService(traceWorld)));
             }
 
             // Pass 3: Deterministic CSR assembly.
@@ -553,7 +592,7 @@ public sealed class NavDistanceField
 
             // 1. Standard resting standing position (resolves ~90%+ of open-floor spans in 1 call).
             var p0 = new Vector3(wx, wy, baseZ + lift0);
-            if (!trace.TestBoxStartSolid(p0, mins, maxs, MoveFilter.WorldOnly, null))
+            if (!trace.TestBoxStartSolid(p0, mins, maxs, MoveFilter.WorldOnly, StaticPlayerTraceMover))
             {
                 anchor = p0;
                 resolvedFloorZ = floorZ;
@@ -579,7 +618,7 @@ public sealed class NavDistanceField
                     if (lift > maxLift)
                     {
                         var pMax = new Vector3(wx, wy, baseZ + maxLift);
-                        if (!trace.TestBoxStartSolid(pMax, mins, maxs, MoveFilter.WorldOnly, null))
+                        if (!trace.TestBoxStartSolid(pMax, mins, maxs, MoveFilter.WorldOnly, StaticPlayerTraceMover))
                         {
                             anchor = pMax;
                             resolvedFloorZ = floorZ;
@@ -588,7 +627,7 @@ public sealed class NavDistanceField
                         break;
                     }
                     var pl = new Vector3(wx, wy, baseZ + lift);
-                    if (!trace.TestBoxStartSolid(pl, mins, maxs, MoveFilter.WorldOnly, null))
+                    if (!trace.TestBoxStartSolid(pl, mins, maxs, MoveFilter.WorldOnly, StaticPlayerTraceMover))
                     {
                         anchor = pl;
                         resolvedFloorZ = floorZ;
@@ -607,7 +646,7 @@ public sealed class NavDistanceField
                 for (float startZ = grateTopZ; startZ > baseZ + BotNavigation.StepHeight + 4f; startZ -= 24f)
                 {
                     var topPos = new Vector3(wx, wy, startZ);
-                    TraceResult settle = trace.Trace(topPos, mins, maxs, botPos, MoveFilter.WorldOnly, null);
+                    TraceResult settle = trace.Trace(topPos, mins, maxs, botPos, MoveFilter.WorldOnly, StaticPlayerTraceMover);
                     if (settle.StartSolid || settle.AllSolid)
                         continue;
                     if (settle.Fraction < 1f && settle.PlaneNormal.Z >= NavField.MinWalkableSlope)
@@ -616,7 +655,7 @@ public sealed class NavDistanceField
                         if (settledFloor > floorZ && settledFloor - floorZ <= 104f)
                         {
                             var grateAnchor = new Vector3(wx, wy, settle.EndPos.Z + 1f);
-                            if (!trace.TestBoxStartSolid(grateAnchor, mins, maxs, MoveFilter.WorldOnly, null))
+                            if (!trace.TestBoxStartSolid(grateAnchor, mins, maxs, MoveFilter.WorldOnly, StaticPlayerTraceMover))
                             {
                                 anchor = grateAnchor;
                                 resolvedFloorZ = settledFloor;
@@ -629,7 +668,7 @@ public sealed class NavDistanceField
             }
 
             // 4. Wall-hugging cell center (e.g. 48-qu doorway misaligned with the 32-qu lattice):
-            //    nudge strictly inside the cell footprint (<= 12 qu) ONLY along a clear point trace.
+            //    nudge strictly inside the cell footprint (<= 14 qu) ONLY along a clear point trace.
             var centerPt = new Vector3(wx, wy, baseZ + lift0);
             float rampLift = MathF.Min(18f, maxLift);
             bool tryRampLift = rampLift >= 10f;
@@ -637,10 +676,10 @@ public sealed class NavDistanceField
             {
                 (float nx, float ny) = AnchorNudges[i];
                 var cand = new Vector3(wx + nx, wy + ny, baseZ + lift0);
-                TraceResult pt = trace.Trace(centerPt, Vector3.Zero, Vector3.Zero, cand, MoveFilter.WorldOnly, null);
+                TraceResult pt = trace.Trace(centerPt, Vector3.Zero, Vector3.Zero, cand, MoveFilter.WorldOnly, StaticPlayerTraceMover);
                 if (pt.StartSolid || pt.AllSolid || pt.Fraction < 0.999f)
                     continue;
-                if (!trace.TestBoxStartSolid(cand, mins, maxs, MoveFilter.WorldOnly, null))
+                if (!trace.TestBoxStartSolid(cand, mins, maxs, MoveFilter.WorldOnly, StaticPlayerTraceMover))
                 {
                     anchor = cand;
                     resolvedFloorZ = floorZ;
@@ -649,7 +688,7 @@ public sealed class NavDistanceField
                 if (tryRampLift)
                 {
                     var candLifted = new Vector3(wx + nx, wy + ny, baseZ + rampLift);
-                    if (!trace.TestBoxStartSolid(candLifted, mins, maxs, MoveFilter.WorldOnly, null))
+                    if (!trace.TestBoxStartSolid(candLifted, mins, maxs, MoveFilter.WorldOnly, StaticPlayerTraceMover))
                     {
                         anchor = candLifted;
                         resolvedFloorZ = floorZ;
@@ -663,29 +702,129 @@ public sealed class NavDistanceField
             return false;
         }
 
-        private static bool IsHullSweepClear(TraceService trace, Vector3 from, Vector3 to)
+        private static bool TraceHitsBox(Vector3 start, Vector3 end, Vector3 thmi, Vector3 thma)
         {
-            TraceResult tr = trace.Trace(from, SpawnSystem.PlayerMins, SpawnSystem.PlayerMaxs, to, MoveFilter.WorldOnly, null);
-            return !tr.StartSolid && !tr.AllSolid && tr.Fraction >= 0.999f;
+            Vector3 d = end - start;
+            Vector3 lo = thmi - start;
+            Vector3 hi = thma - start;
+            float a0 = 0f, a1 = 1f;
+            if (!HitsBox1D(d.X, lo.X, hi.X, ref a0, ref a1)) return false;
+            if (!HitsBox1D(d.Y, lo.Y, hi.Y, ref a0, ref a1)) return false;
+            if (!HitsBox1D(d.Z, lo.Z, hi.Z, ref a0, ref a1)) return false;
+            return a0 <= a1;
         }
 
-        private static float TraceUpToZ(TraceService trace, Vector3 start, float targetZ)
+        private static bool HitsBox1D(float d, float lo, float hi, ref float a0, ref float a1)
+        {
+            if (d == 0f)
+                return lo <= 0f && hi >= 0f;
+            float inv = 1f / d;
+            float t0 = lo * inv;
+            float t1 = hi * inv;
+            if (t0 > t1) (t0, t1) = (t1, t0);
+            if (t0 > a0) a0 = t0;
+            if (t1 < a1) a1 = t1;
+            return a0 <= a1;
+        }
+
+        private static bool SweptHullOverlapsLethalHurt(Vector3 from, Vector3 to, ReadOnlySpan<NavField.LethalHurtBox> hurtBoxes)
+        {
+            if (hurtBoxes.IsEmpty)
+                return false;
+            Vector3 mins = SpawnSystem.PlayerMins;
+            Vector3 maxs = SpawnSystem.PlayerMaxs;
+            for (int i = 0; i < hurtBoxes.Length; i++)
+            {
+                ref readonly NavField.LethalHurtBox hb = ref hurtBoxes[i];
+                if (TraceHitsBox(from, to, hb.Mins - maxs, hb.Maxs - mins))
+                    return true;
+            }
+            return false;
+        }
+
+        private static bool SegmentTouchesQ1HazardLiquid(TraceService trace, Vector3 from, Vector3 to)
+        {
+            const int hazardLiquid = SuperContents.Lava | SuperContents.Slime;
+            float len = (to - from).Length();
+            int steps = Math.Max(1, (int)MathF.Ceiling(len / 24f));
+            float feetOff = SpawnSystem.PlayerMins.Z + 4f;
+            float headOff = SpawnSystem.PlayerMaxs.Z - 4f;
+            for (int k = 0; k <= steps; k++)
+            {
+                Vector3 p = k == 0 ? from : (k == steps ? to : Vector3.Lerp(from, to, k / (float)steps));
+                int pc = trace.PointLiquidContents(p)
+                    | trace.PointLiquidContents(new Vector3(p.X, p.Y, p.Z + feetOff))
+                    | trace.PointLiquidContents(new Vector3(p.X, p.Y, p.Z + headOff));
+                if ((pc & hazardLiquid) != 0)
+                    return true;
+            }
+            return false;
+        }
+
+        private static bool IsHullSweepClear(TraceService trace, ReadOnlySpan<NavField.LethalHurtBox> hurtBoxes,
+            Vector3 from, Vector3 to)
+        {
+            if (SweptHullOverlapsLethalHurt(from, to, hurtBoxes))
+                return false;
+            TraceResult tr = trace.Trace(from, SpawnSystem.PlayerMins, SpawnSystem.PlayerMaxs, to,
+                MoveFilter.WorldOnly, StaticPlayerSafeEdgeMover);
+            if (tr.StartSolid || tr.AllSolid || tr.Fraction < 0.999f)
+                return false;
+            if (trace.World.Hulls is not null && SegmentTouchesQ1HazardLiquid(trace, from, to))
+                return false;
+            return true;
+        }
+
+        private static float TraceUpToZ(TraceService trace, ReadOnlySpan<NavField.LethalHurtBox> hurtBoxes,
+            Vector3 start, float targetZ)
         {
             if (targetZ <= start.Z) return start.Z;
             var top = new Vector3(start.X, start.Y, targetZ);
-            TraceResult tr = trace.Trace(start, SpawnSystem.PlayerMins, SpawnSystem.PlayerMaxs, top, MoveFilter.WorldOnly, null);
+            TraceResult tr = trace.Trace(start, SpawnSystem.PlayerMins, SpawnSystem.PlayerMaxs, top,
+                MoveFilter.WorldOnly, StaticPlayerSafeEdgeMover);
             if (tr.StartSolid || tr.AllSolid) return start.Z;
-            return tr.EndPos.Z;
+            float endZ = tr.EndPos.Z;
+            if (!hurtBoxes.IsEmpty)
+            {
+                Vector3 mins = SpawnSystem.PlayerMins;
+                Vector3 maxs = SpawnSystem.PlayerMaxs;
+                for (int i = 0; i < hurtBoxes.Length; i++)
+                {
+                    ref readonly NavField.LethalHurtBox hb = ref hurtBoxes[i];
+                    if (start.X + maxs.X < hb.Mins.X || start.X + mins.X > hb.Maxs.X
+                        || start.Y + maxs.Y < hb.Mins.Y || start.Y + mins.Y > hb.Maxs.Y)
+                    {
+                        continue;
+                    }
+                    if (start.Z + mins.Z <= hb.Maxs.Z && endZ + maxs.Z >= hb.Mins.Z)
+                    {
+                        float maxSafeZ = hb.Mins.Z - maxs.Z - 0.5f;
+                        if (maxSafeZ < start.Z)
+                            return start.Z;
+                        if (maxSafeZ < endZ)
+                            endZ = maxSafeZ;
+                    }
+                }
+            }
+            if (trace.World.Hulls is not null && endZ > start.Z
+                && SegmentTouchesQ1HazardLiquid(trace, start, new Vector3(start.X, start.Y, endZ)))
+            {
+                return start.Z;
+            }
+            return endZ;
         }
 
         /// <summary>
-        /// Wave 17 G1: Verify a physically continuous, unobstructed standing-player-hull polyline exists
-        /// through static world geometry (<see cref="MoveFilter.WorldOnly"/>) from <paramref name="predAnchor"/>
-        /// to <paramref name="curAnchor"/>. Rejects through-floor drops, through-wall edges, blocked gaps,
-        /// and ceiling-blocked climbs while keeping doors/lifts (submodels outside CollisionWorld) 100% passable.
+        /// Wave 17 G1: Verify a physically continuous, unobstructed, hazard-free standing-player-hull polyline
+        /// exists through static world geometry (<see cref="MoveFilter.WorldOnly"/>, <c>Solid | PlayerClip |
+        /// Lava | Slime</c>) and active lethal <c>trigger_hurt</c> volumes from <paramref name="predAnchor"/> to
+        /// <paramref name="curAnchor"/>. Rejects through-floor drops, through-wall / through-PlayerClip edges,
+        /// blocked gaps, ceiling-blocked climbs, and mid-shaft lethal triggers/liquids while keeping doors/lifts
+        /// (submodels outside CollisionWorld) 100% passable.
         /// </summary>
         private static bool ValidateDirectedEdge(
             TraceService trace,
+            ReadOnlySpan<NavField.LethalHurtBox> hurtBoxes,
             Vector3 predAnchor,
             Vector3 curAnchor,
             float predFloorZ,
@@ -699,22 +838,22 @@ public sealed class NavDistanceField
 
             // Case C — Drop (forwardDz < -StepHeight, down to -400 qu):
             // Must walk off the upper ledge without hitting a wall AND descend through an open vertical shaft
-            // with zero solid floor slabs or ceilings in the way.
+            // with zero solid floor slabs, ceilings, PlayerClip walls, lethal triggers, or lava/slime in the way.
             if (forwardDz < -BotNavigation.StepHeight)
-                return TryValidateDrop(trace, predAnchor, curAnchor, predFloorZ, step, curCeilingBlocksDrop);
+                return TryValidateDrop(trace, hurtBoxes, predAnchor, curAnchor, predFloorZ, step, curCeilingBlocksDrop);
 
             // Case A — Adjacent Walk / Step-Up / Shallow Drop (step == 1, |forwardDz| <= StepHeight):
             if (step == 1 && forwardDz <= BotNavigation.StepHeight)
             {
                 // Fast path (1 trace): handles flat floors, doorways, smooth slopes, and diagonal stairs.
-                if (IsHullSweepClear(trace, predAnchor, curAnchor))
+                if (IsHullSweepClear(trace, hurtBoxes, predAnchor, curAnchor))
                     return true;
 
                 // Single ceiling-capped lift covering both step-up and low jump-over railings/curbs.
                 float predBaseZ = predFloorZ + OriginAboveFloor;
                 float stepTarget = MathF.Max(MathF.Max(predAnchor.Z, curAnchor.Z) + 2f, predBaseZ + BotNavigation.StepHeight);
                 float apexTarget = MathF.Max(predBaseZ + JumpApexHeight, curAnchor.Z + 2f);
-                float maxTopZ = TraceUpToZ(trace, predAnchor, MathF.Max(stepTarget, apexTarget));
+                float maxTopZ = TraceUpToZ(trace, hurtBoxes, predAnchor, MathF.Max(stepTarget, apexTarget));
                 if (maxTopZ <= predAnchor.Z + 0.5f)
                     return false;
 
@@ -723,26 +862,33 @@ public sealed class NavDistanceField
                 if (stepTopZ >= curAnchor.Z - 0.5f)
                 {
                     var qStep = new Vector3(curAnchor.X, curAnchor.Y, stepTopZ);
-                    TraceResult trStep = trace.Trace(pStep, SpawnSystem.PlayerMins, SpawnSystem.PlayerMaxs, qStep, MoveFilter.WorldOnly, null);
-                    if (!trStep.StartSolid && !trStep.AllSolid && trStep.Fraction >= 0.999f)
+                    bool stepHurt = SweptHullOverlapsLethalHurt(pStep, qStep, hurtBoxes);
+                    TraceResult trStep = stepHurt
+                        ? default
+                        : trace.Trace(pStep, SpawnSystem.PlayerMins, SpawnSystem.PlayerMaxs, qStep,
+                            MoveFilter.WorldOnly, StaticPlayerSafeEdgeMover);
+                    bool stepClear = !stepHurt
+                        && !trStep.StartSolid && !trStep.AllSolid && trStep.Fraction >= 0.999f
+                        && (trace.World.Hulls is null || !SegmentTouchesQ1HazardLiquid(trace, pStep, qStep));
+                    if (stepClear)
                     {
-                        if (stepTopZ <= curAnchor.Z + 0.5f || IsHullSweepClear(trace, qStep, curAnchor))
+                        if (stepTopZ <= curAnchor.Z + 0.5f || IsHullSweepClear(trace, hurtBoxes, qStep, curAnchor))
                             return true;
                     }
-                    // If blocked by a low 35..42 qu railing/curb (not a ceiling), try full jump apex.
-                    if (maxTopZ > stepTopZ + 1f && trStep.PlaneNormal.Z > -0.5f)
+                    // If blocked by a low 35..42 qu railing/curb or low hazard (not a ceiling), try full jump apex.
+                    if (maxTopZ > stepTopZ + 1f && (stepHurt || trStep.PlaneNormal.Z > -0.5f))
                     {
                         var pApex = new Vector3(predAnchor.X, predAnchor.Y, maxTopZ);
                         var qApex = new Vector3(curAnchor.X, curAnchor.Y, maxTopZ);
-                        if (IsHullSweepClear(trace, pApex, qApex)
-                            && (maxTopZ <= curAnchor.Z + 0.5f || IsHullSweepClear(trace, qApex, curAnchor)))
+                        if (IsHullSweepClear(trace, hurtBoxes, pApex, qApex)
+                            && (maxTopZ <= curAnchor.Z + 0.5f || IsHullSweepClear(trace, hurtBoxes, qApex, curAnchor)))
                         {
                             neededJumpOver = true;
                             return true;
                         }
                     }
                 }
-                else if (IsHullSweepClear(trace, pStep, curAnchor))
+                else if (IsHullSweepClear(trace, hurtBoxes, pStep, curAnchor))
                 {
                     return true;
                 }
@@ -750,11 +896,12 @@ public sealed class NavDistanceField
             }
 
             // Case B — Jump / Climb (forwardDz > StepHeight up to rise) OR Gap Jump (step > 1):
-            return TryValidateJumpArc(trace, predAnchor, curAnchor, predFloorZ, curFloorZ, step, checkDirectFirst: true);
+            return TryValidateJumpArc(trace, hurtBoxes, predAnchor, curAnchor, predFloorZ, curFloorZ, step, checkDirectFirst: true);
         }
 
         private static bool TryValidateJumpArc(
             TraceService trace,
+            ReadOnlySpan<NavField.LethalHurtBox> hurtBoxes,
             Vector3 predAnchor,
             Vector3 curAnchor,
             float predFloorZ,
@@ -767,14 +914,14 @@ public sealed class NavDistanceField
             // Short flat/downhill gaps (<= 3 cells = 96 qu) can be crossed cleanly even under a low ceiling
             // if the direct full-hull sweep is completely clear.
             if (checkDirectFirst && step <= 3 && forwardDz <= BotNavigation.StepHeight
-                && IsHullSweepClear(trace, predAnchor, curAnchor))
+                && IsHullSweepClear(trace, hurtBoxes, predAnchor, curAnchor))
             {
                 return true;
             }
 
             float predBaseZ = predFloorZ + OriginAboveFloor;
             float desiredApexZ = MathF.Max(predBaseZ + JumpApexHeight, curAnchor.Z + 2f);
-            float topZ = TraceUpToZ(trace, predAnchor, desiredApexZ);
+            float topZ = TraceUpToZ(trace, hurtBoxes, predAnchor, desiredApexZ);
 
             // Wide chasms (>= 4 cells = 128 qu) require genuine jump headroom above takeoff.
             if (step >= 4 && topZ < predAnchor.Z + 12f)
@@ -784,22 +931,30 @@ public sealed class NavDistanceField
             {
                 var pTop = new Vector3(predAnchor.X, predAnchor.Y, topZ);
                 var qTop = new Vector3(curAnchor.X, curAnchor.Y, topZ);
-                TraceResult trAcross = trace.Trace(pTop, SpawnSystem.PlayerMins, SpawnSystem.PlayerMaxs, qTop, MoveFilter.WorldOnly, null);
-                if (!trAcross.StartSolid && !trAcross.AllSolid && trAcross.Fraction >= 0.999f)
+                bool acrossHurt = SweptHullOverlapsLethalHurt(pTop, qTop, hurtBoxes);
+                TraceResult trAcross = acrossHurt
+                    ? default
+                    : trace.Trace(pTop, SpawnSystem.PlayerMins, SpawnSystem.PlayerMaxs, qTop,
+                        MoveFilter.WorldOnly, StaticPlayerSafeEdgeMover);
+                bool acrossClear = !acrossHurt
+                    && !trAcross.StartSolid && !trAcross.AllSolid && trAcross.Fraction >= 0.999f
+                    && (trace.World.Hulls is null || !SegmentTouchesQ1HazardLiquid(trace, pTop, qTop));
+                if (acrossClear)
                 {
-                    if (topZ <= curAnchor.Z + 0.5f || IsHullSweepClear(trace, qTop, curAnchor))
+                    if (topZ <= curAnchor.Z + 0.5f || IsHullSweepClear(trace, hurtBoxes, qTop, curAnchor))
                         return true;
                 }
                 else if (forwardDz <= BotNavigation.StepHeight
-                         && (trAcross.StartSolid || trAcross.PlaneNormal.Z < -0.5f))
+                         && (acrossHurt || trAcross.StartSolid || trAcross.PlaneNormal.Z < -0.5f))
                 {
-                    // Full apex clipped a mid-gap ceiling/arch/beam: retry a lower jump arc.
+                    // Full apex clipped a mid-gap ceiling/arch/beam/overhead trigger: retry a lower jump arc.
                     float lowArcZ = MathF.Max(predAnchor.Z, curAnchor.Z) + 12f;
                     if (lowArcZ < topZ - 4f && lowArcZ >= curAnchor.Z - 0.5f)
                     {
                         var pMid = new Vector3(predAnchor.X, predAnchor.Y, lowArcZ);
                         var qMid = new Vector3(curAnchor.X, curAnchor.Y, lowArcZ);
-                        if (IsHullSweepClear(trace, pMid, qMid) && IsHullSweepClear(trace, qMid, curAnchor))
+                        if (IsHullSweepClear(trace, hurtBoxes, pMid, qMid)
+                            && IsHullSweepClear(trace, hurtBoxes, qMid, curAnchor))
                             return true;
                     }
                 }
@@ -809,7 +964,7 @@ public sealed class NavDistanceField
                 // Low overhang above pred: allow jump+step ONLY if the diagonal hull sweep from the
                 // ceiling-capped apex directly onto curAnchor is completely unobstructed.
                 var pTop = new Vector3(predAnchor.X, predAnchor.Y, topZ);
-                if (IsHullSweepClear(trace, pTop, curAnchor))
+                if (IsHullSweepClear(trace, hurtBoxes, pTop, curAnchor))
                     return true;
             }
 
@@ -818,6 +973,7 @@ public sealed class NavDistanceField
 
         private static bool TryValidateDrop(
             TraceService trace,
+            ReadOnlySpan<NavField.LethalHurtBox> hurtBoxes,
             Vector3 predAnchor,
             Vector3 curAnchor,
             float predFloorZ,
@@ -831,16 +987,27 @@ public sealed class NavDistanceField
             if (!curCeilingBlocksDrop)
             {
                 var overCur = new Vector3(curAnchor.X, curAnchor.Y, predAnchor.Z);
-                TraceResult trH = trace.Trace(predAnchor, mins, maxs, overCur, MoveFilter.WorldOnly, null);
-                if (!trH.StartSolid && !trH.AllSolid && trH.Fraction >= 0.999f)
+                bool horizClear = IsHullSweepClear(trace, hurtBoxes, predAnchor, overCur);
+                if (horizClear)
                 {
-                    TraceResult trV = trace.Trace(overCur, mins, maxs, curAnchor, MoveFilter.WorldOnly, null);
-                    if (!trV.StartSolid && !trV.AllSolid && trV.Fraction >= 0.999f)
+                    bool dropHurt = SweptHullOverlapsLethalHurt(overCur, curAnchor, hurtBoxes);
+                    TraceResult trV = dropHurt
+                        ? default
+                        : trace.Trace(overCur, mins, maxs, curAnchor, MoveFilter.WorldOnly, StaticPlayerSafeEdgeMover);
+                    if (!dropHurt
+                        && !trV.StartSolid && !trV.AllSolid && trV.Fraction >= 0.999f
+                        && (trace.World.Hulls is null || !SegmentTouchesQ1HazardLiquid(trace, overCur, curAnchor)))
+                    {
                         return true;
+                    }
 
-                    // Grid-aligned ledge lip graze (|normal.Z| < 0.5 = vertical ledge face, NEVER a horizontal floor slab):
-                    // shift the drop column 8 qu outward along the ledge normal and verify all 3 hull segments.
-                    if (!trV.StartSolid && !trV.AllSolid && MathF.Abs(trV.PlaneNormal.Z) < 0.5f)
+                    // Grid-aligned ledge lip graze (|normal.Z| < 0.5 = vertical solid/clip ledge face, NEVER a
+                    // horizontal floor slab or liquid/hurt hazard): shift the drop column 8 qu outward along the
+                    // ledge normal and verify all 3 hull segments.
+                    if (!dropHurt
+                        && !trV.StartSolid && !trV.AllSolid
+                        && (trV.DpHitContents & (SuperContents.Lava | SuperContents.Slime)) == 0
+                        && MathF.Abs(trV.PlaneNormal.Z) < 0.5f)
                     {
                         float nx = trV.PlaneNormal.X, ny = trV.PlaneNormal.Y;
                         float nLenSq = nx * nx + ny * ny;
@@ -849,9 +1016,9 @@ public sealed class NavDistanceField
                             float invLen = 8f / MathF.Sqrt(nLenSq);
                             var nudgedTop = new Vector3(curAnchor.X + nx * invLen, curAnchor.Y + ny * invLen, predAnchor.Z);
                             var nudgedBot = new Vector3(nudgedTop.X, nudgedTop.Y, curAnchor.Z);
-                            if (IsHullSweepClear(trace, predAnchor, nudgedTop)
-                                && IsHullSweepClear(trace, nudgedTop, nudgedBot)
-                                && IsHullSweepClear(trace, nudgedBot, curAnchor))
+                            if (IsHullSweepClear(trace, hurtBoxes, predAnchor, nudgedTop)
+                                && IsHullSweepClear(trace, hurtBoxes, nudgedTop, nudgedBot)
+                                && IsHullSweepClear(trace, hurtBoxes, nudgedBot, curAnchor))
                             {
                                 return true;
                             }
@@ -862,12 +1029,13 @@ public sealed class NavDistanceField
                 {
                     // Low balcony railing / curb at ledge: allow hopping over (up to jump apex) ONLY if the
                     // elevated horizontal sweep AND full vertical drop shaft down to curAnchor are completely clear.
-                    float topZ = TraceUpToZ(trace, predAnchor, predFloorZ + OriginAboveFloor + JumpApexHeight);
+                    float topZ = TraceUpToZ(trace, hurtBoxes, predAnchor, predFloorZ + OriginAboveFloor + JumpApexHeight);
                     if (topZ > predAnchor.Z + 4f)
                     {
                         var pTop = new Vector3(predAnchor.X, predAnchor.Y, topZ);
                         var overCurTop = new Vector3(curAnchor.X, curAnchor.Y, topZ);
-                        if (IsHullSweepClear(trace, pTop, overCurTop) && IsHullSweepClear(trace, overCurTop, curAnchor))
+                        if (IsHullSweepClear(trace, hurtBoxes, pTop, overCurTop)
+                            && IsHullSweepClear(trace, hurtBoxes, overCurTop, curAnchor))
                             return true;
                     }
                 }
@@ -880,9 +1048,9 @@ public sealed class NavDistanceField
                 float midY = 0.5f * (predAnchor.Y + curAnchor.Y);
                 var midTop = new Vector3(midX, midY, predAnchor.Z);
                 var midBot = new Vector3(midX, midY, curAnchor.Z);
-                if (IsHullSweepClear(trace, predAnchor, midTop)
-                    && IsHullSweepClear(trace, midTop, midBot)
-                    && IsHullSweepClear(trace, midBot, curAnchor))
+                if (IsHullSweepClear(trace, hurtBoxes, predAnchor, midTop)
+                    && IsHullSweepClear(trace, hurtBoxes, midTop, midBot)
+                    && IsHullSweepClear(trace, hurtBoxes, midBot, curAnchor))
                 {
                     return true;
                 }
@@ -980,28 +1148,64 @@ public sealed class NavDistanceField
 
     private static SpanIndex GetOrBuildSpanIndex(NavField field, CollisionWorld? explicitWorld = null)
     {
-        CollisionWorld? world = explicitWorld ?? field.BoundWorld;
-        if (_indexCache.TryGetValue(field, out SpanIndex? existing))
+        CollisionWorld? boundWorld = field.BoundWorld;
+        ulong hurtHash = field.LethalHurtBoxesHash;
+
+        if (explicitWorld is not null)
         {
-            if (world is null || existing.ValidatedWorldId != 0)
-                return existing;
+            bool isBound = boundWorld is not null && ReferenceEquals(explicitWorld, boundWorld);
+            bool isBoundThreadView = !isBound
+                && boundWorld is not null
+                && field.MatchesCollisionWorld(explicitWorld)
+                && explicitWorld.StaticGeometryVersion == boundWorld.StaticGeometryVersion;
+
+            if (!isBound && !isBoundThreadView)
+            {
+                // Explicit CollisionWorld differs from field.BoundWorld: NEVER poison field's cached graph.
+                return new SpanIndex(field, traceWorld: explicitWorld, cacheWorld: null,
+                    geoVersion: explicitWorld.StaticGeometryVersion, hurtHash: hurtHash);
+            }
+
+            CollisionWorld cacheWorld = boundWorld!;
+            long geoVersion = cacheWorld.StaticGeometryVersion;
+            if (_indexCache.TryGetValue(field, out SpanIndex? existingExp)
+                && ReferenceEquals(existingExp.ValidatedWorld, cacheWorld)
+                && existingExp.ValidatedGeometryVersion == geoVersion
+                && existingExp.ValidatedHurtHash == hurtHash)
+            {
+                return existingExp;
+            }
+
+            var rebuiltExp = new SpanIndex(field, traceWorld: explicitWorld, cacheWorld: cacheWorld,
+                geoVersion: geoVersion, hurtHash: hurtHash);
+            _indexCache.AddOrUpdate(field, rebuiltExp);
+            return rebuiltExp;
         }
-        return BuildAndCacheSpanIndex(field, world);
-    }
 
-    private static SpanIndex BuildAndCacheSpanIndex(NavField field, CollisionWorld? world)
-    {
-        if (world is null)
-            return _indexCache.GetValue(field, static f => new SpanIndex(f, world: null));
+        if (boundWorld is null)
+        {
+            if (_indexCache.TryGetValue(field, out SpanIndex? existingUnval)
+                && existingUnval.ValidatedWorld is null
+                && existingUnval.ValidatedHurtHash == hurtHash)
+            {
+                return existingUnval;
+            }
+            var unvalidated = new SpanIndex(field, traceWorld: null, cacheWorld: null, geoVersion: 0L, hurtHash: hurtHash);
+            _indexCache.AddOrUpdate(field, unvalidated);
+            return unvalidated;
+        }
 
-        if (!_indexCache.TryGetValue(field, out SpanIndex? existing))
-            return _indexCache.GetValue(field, f => new SpanIndex(f, world));
-
-        if (existing.ValidatedWorldId != 0)
+        long curVersion = boundWorld.StaticGeometryVersion;
+        if (_indexCache.TryGetValue(field, out SpanIndex? existing)
+            && ReferenceEquals(existing.ValidatedWorld, boundWorld)
+            && existing.ValidatedGeometryVersion == curVersion
+            && existing.ValidatedHurtHash == hurtHash)
+        {
             return existing;
+        }
 
-        // Upgrade an earlier geometry-less index once a matching CollisionWorld is bound.
-        var validated = new SpanIndex(field, world);
+        var validated = new SpanIndex(field, traceWorld: boundWorld, cacheWorld: boundWorld,
+            geoVersion: curVersion, hurtHash: hurtHash);
         _indexCache.AddOrUpdate(field, validated);
         return validated;
     }
@@ -1014,7 +1218,7 @@ public sealed class NavDistanceField
         GetOrBuildGraphStats(NavField field, CollisionWorld? world = null)
     {
         SpanIndex idx = GetOrBuildSpanIndex(field, world);
-        return (idx.ValidatedWorldId != 0, idx.BuildMilliseconds, idx.Total, idx.AdmittedEdges, idx.RejectedEdges);
+        return (idx.IsValidated, idx.BuildMilliseconds, idx.Total, idx.AdmittedEdges, idx.RejectedEdges);
     }
 
     // Per-thread specialized 4-ary min-heap matching PriorityQueue<int, float> exact sift order
@@ -1282,13 +1486,19 @@ public sealed class NavDistanceField
         if (world is not null)
         {
             trace = new TraceService(world);
-            worldHash = world.GetGeometryHash();
+            worldHash = MixU64(world.GetGeometryHash(), (ulong)world.StaticGeometryVersion);
         }
         else if (Api.Services is not null && Api.Services.Trace is TraceService ts && field.MatchesCollisionWorld(ts.World))
         {
             trace = ts;
-            worldHash = ts.World.GetGeometryHash();
+            worldHash = MixU64(ts.World.GetGeometryHash(), (ulong)ts.World.StaticGeometryVersion);
         }
+
+        CollisionWorld? boundWorld = field.BoundWorld;
+        bool worldMatchesField = world is null
+            || (boundWorld is not null && (ReferenceEquals(world, boundWorld) || field.MatchesCollisionWorld(world)));
+        if (worldMatchesField && features.Count > 0)
+            field.BindLethalHurtBoxesIfPresent(features);
 
         float gravity = Api.Services is not null && Api.Cvars.GetFloat("sv_gravity") is > 0f and float svG
             ? svG
@@ -1361,13 +1571,15 @@ public sealed class NavDistanceField
                     if (cc.Y + pMaxs.Y + touchTol < f.Mins.Y || cc.Y + pMins.Y - touchTol > f.Maxs.Y) continue;
 
                     ReadOnlySpan<FloorSpan> col = field.Column(cx, cy);
+                    int colStart = index.Start[cy * field.Width + cx];
                     for (int t = 0; t < col.Length; t++)
                     {
                         NavContent c = (NavContent)col[t].Content;
                         if ((c & NavContent.Standable) == 0) continue;
                         if ((c & (NavContent.Lethal | NavContent.Void)) != 0) continue;
-                        if (col[t].FloorZ < minTriggerZ || col[t].FloorZ > maxTriggerZ) continue;
-                        int src = index.Start[cy * field.Width + cx] + t;
+                        int src = colStart + t;
+                        float srcFloorZ = index.SettledFloorZ[src];
+                        if (srcFloorZ < minTriggerZ || srcFloorZ > maxTriggerZ) continue;
                         if (src == dest) continue;
                         long edgeKey = ((long)src << 32) | (uint)dest;
                         if (!links.EdgeKinds.ContainsKey(edgeKey))
@@ -1389,12 +1601,14 @@ public sealed class NavDistanceField
             {
                 // Fallback for thin/wall-flush triggers smaller than one nav cell: bind the closest center span.
                 ReadOnlySpan<FloorSpan> col = field.Column(fcx, fcy);
+                int fColStart = index.Start[fcy * field.Width + fcx];
                 for (int t = 0; t < col.Length; t++)
                 {
                     NavContent c = (NavContent)col[t].Content;
                     if ((c & NavContent.Standable) == 0 || (c & (NavContent.Lethal | NavContent.Void)) != 0) continue;
-                    if (col[t].FloorZ < f.Mins.Z - WarpVolumeSlack || col[t].FloorZ > f.Maxs.Z + WarpVolumeSlack) continue;
-                    int src = index.Start[fcy * field.Width + fcx] + t;
+                    int src = fColStart + t;
+                    float srcFloorZ = index.SettledFloorZ[src];
+                    if (srcFloorZ < f.Mins.Z - WarpVolumeSlack || srcFloorZ > f.Maxs.Z + WarpVolumeSlack) continue;
                     if (src == dest) continue;
                     long edgeKey = ((long)src << 32) | (uint)dest;
                     if (!links.EdgeKinds.ContainsKey(edgeKey))
@@ -1439,7 +1653,7 @@ public sealed class NavDistanceField
 
         Vector3 mins = SpawnSystem.PlayerMins;
         Vector3 maxs = SpawnSystem.PlayerMaxs;
-        Vector3 pos = new(index.FlatWorldX[spanIdx], index.FlatWorldY[spanIdx], sp.FloorZ + OriginAboveFloor);
+        Vector3 pos = new(index.FlatWorldX[spanIdx], index.FlatWorldY[spanIdx], index.SettledFloorZ[spanIdx] + OriginAboveFloor);
         if (features.OverlapsHurtBox(pos + mins, pos + maxs)) return false;
 
         if (trace is not null)
@@ -1460,7 +1674,7 @@ public sealed class NavDistanceField
 
         int direct = SpanUnderStatic(field, index, cx, cy, pos.Z);
         if (direct >= 0
-            && MathF.Abs(index.FlatFloorZ[direct] + OriginAboveFloor - pos.Z) <= BotNavigation.JumpStepHeight
+            && MathF.Abs(index.SettledFloorZ[direct] + OriginAboveFloor - pos.Z) <= BotNavigation.JumpStepHeight
             && IsValidWarpDestinationSpan(field, index, direct, features, trace))
         {
             return direct;
@@ -1485,7 +1699,7 @@ public sealed class NavDistanceField
                 for (int i = 0; i < col.Length; i++)
                 {
                     int idx = colStart + i;
-                    float sz = col[i].FloorZ + OriginAboveFloor;
+                    float sz = index.SettledFloorZ[idx] + OriginAboveFloor;
                     if (MathF.Abs(sz - pos.Z) > BotNavigation.JumpStepHeight) continue;
                     if (!IsValidWarpDestinationSpan(field, index, idx, features, trace)) continue;
                     float ox = index.FlatWorldX[idx] - pos.X;
@@ -1547,7 +1761,7 @@ public sealed class NavDistanceField
                 for (int i = 0; i < col.Length; i++)
                 {
                     int idx = colStart + i;
-                    float sz = col[i].FloorZ + OriginAboveFloor;
+                    float sz = index.SettledFloorZ[idx] + OriginAboveFloor;
                     if (sz < minUpperZ) continue;
                     if (sz < exitPos.Z - 128f || sz > exitPos.Z + 32f) continue;
                     if (!IsValidWarpDestinationSpan(field, index, idx, features, trace)) continue;
@@ -1711,19 +1925,21 @@ public sealed class NavDistanceField
             {
                 if (!field.TryCell(new Vector3(wx, wy, f.Centre.Z), out int cx, out int cy)) continue;
                 ReadOnlySpan<FloorSpan> col = field.Column(cx, cy);
+                int colStart = index.Start[cy * field.Width + cx];
                 Vector3 cc = field.CellCentre(cx, cy);
                 for (int t = 0; t < col.Length; t++)
                 {
                     NavContent c = (NavContent)col[t].Content;
                     if ((c & NavContent.Standable) == 0 || (c & (NavContent.Lethal | NavContent.Void)) != 0) continue;
-                    if (col[t].FloorZ < f.Mins.Z - WarpVolumeSlack || col[t].FloorZ > f.Maxs.Z + WarpVolumeSlack) continue;
+                    float sfz = index.SettledFloorZ[colStart + t];
+                    if (sfz < f.Mins.Z - WarpVolumeSlack || sfz > f.Maxs.Z + WarpVolumeSlack) continue;
                     float dx = cc.X - f.Centre.X;
                     float dy = cc.Y - f.Centre.Y;
                     float dSq = dx * dx + dy * dy;
                     if (dSq < bestSrcDistSq)
                     {
                         bestSrcDistSq = dSq;
-                        bestSrcPos = new Vector3(cc.X, cc.Y, col[t].FloorZ + OriginAboveFloor + 1f);
+                        bestSrcPos = new Vector3(cc.X, cc.Y, sfz + OriginAboveFloor + 1f);
                         foundSrcSpan = true;
                     }
                 }
@@ -2061,17 +2277,21 @@ public sealed class NavDistanceField
         spanIdx = -1;
         if (!field.TryCell(world, out int cx, out int cy))
             return false;
-        ReadOnlySpan<FloorSpan> col = field.Column(cx, cy);
+        int c = cy * field.Width + cx;
+        int colStart = index.Start[c];
+        int colCount = index.Count[c];
+        float[] effFloorZ = index.SettledFloorZ;
         float feet = FeetResolution ? world.Z - OriginAboveFloor : world.Z;
         float probe = feet + BotNavigation.StepHeight;
         float originOffset = FeetResolution ? OriginAboveFloor : 0f;
-        for (int i = 0; i < col.Length; i++)
+        for (int i = 0; i < colCount; i++)
         {
-            if (col[i].FloorZ <= probe)
+            float fz = effFloorZ[colStart + i];
+            if (fz <= probe)
             {
-                if (MathF.Abs(col[i].FloorZ + originOffset - world.Z) <= BotNavigation.JumpStepHeight)
+                if (MathF.Abs(fz + originOffset - world.Z) <= BotNavigation.JumpStepHeight)
                 {
-                    spanIdx = index.Start[cy * field.Width + cx] + i;
+                    spanIdx = colStart + i;
                     return true;
                 }
                 return false;
@@ -2161,7 +2381,7 @@ public sealed class NavDistanceField
 
         float[] flatWorldX = _index.FlatWorldX;
         float[] flatWorldY = _index.FlatWorldY;
-        short[] flatFloorZ = _index.FlatFloorZ;
+        float[] settledFloorZ = _index.SettledFloorZ;
         int[] nextSpan = _nextSpan;
         float travelled = 0f;
         float budget = lookahead - initTravel;
@@ -2173,7 +2393,7 @@ public sealed class NavDistanceField
             int nxt = nextSpan[curIdx];
             if (nxt < 0) break;
 
-            var next = new Vector3(flatWorldX[nxt], flatWorldY[nxt], flatFloorZ[nxt] + OriginAboveFloor);
+            var next = new Vector3(flatWorldX[nxt], flatWorldY[nxt], settledFloorZ[nxt] + OriginAboveFloor);
             float stepSq = (next - cur).LengthSquared();
             if (travelled > 0f && stepSq > TransitHopDistSq) break;
 
@@ -2247,7 +2467,7 @@ public sealed class NavDistanceField
         if (nxt < 0)
             return false;
         toSpanIdx = nxt;
-        toPos = new Vector3(_index.FlatWorldX[nxt], _index.FlatWorldY[nxt], _index.FlatFloorZ[nxt] + OriginAboveFloor);
+        toPos = new Vector3(_index.FlatWorldX[nxt], _index.FlatWorldY[nxt], _index.SettledFloorZ[nxt] + OriginAboveFloor);
         return true;
     }
 
@@ -2264,8 +2484,9 @@ public sealed class NavDistanceField
             floorZ = 0;
             return false;
         }
-        floorZ = _index.FlatFloorZ[spanIdx];
-        position = new Vector3(_index.FlatWorldX[spanIdx], _index.FlatWorldY[spanIdx], floorZ + OriginAboveFloor);
+        float sfz = _index.SettledFloorZ[spanIdx];
+        floorZ = (short)Math.Clamp((int)MathF.Round(sfz), short.MinValue, short.MaxValue);
+        position = new Vector3(_index.FlatWorldX[spanIdx], _index.FlatWorldY[spanIdx], sfz + OriginAboveFloor);
         return true;
     }
 
@@ -2304,7 +2525,7 @@ public sealed class NavDistanceField
         int fcy = fromCell / w;
         float fromX = _index.FlatWorldX[fromSpanIdx];
         float fromY = _index.FlatWorldY[fromSpanIdx];
-        float fromZ = _index.FlatFloorZ[fromSpanIdx] + OriginAboveFloor;
+        float fromZ = _index.SettledFloorZ[fromSpanIdx] + OriginAboveFloor;
         float fromDist = _dist[fromSpanIdx];
 
         Vector3 exclDir = Vector3.Zero;
@@ -2347,7 +2568,7 @@ public sealed class NavDistanceField
                         float candDist = _dist[candIdx];
                         if (candDist >= Unreachable) continue;
 
-                        float candZ = sp.FloorZ + OriginAboveFloor;
+                        float candZ = _index.SettledFloorZ[candIdx] + OriginAboveFloor;
                         if (MathF.Abs(candZ - fromZ) > BotNavigation.JumpStepHeight) continue;
 
                         if (IsSpanPairInList(fromSpanIdx, candIdx, bannedFromSpans, bannedToSpans))
@@ -2420,11 +2641,14 @@ public sealed class NavDistanceField
 
     private static int SpanUnderStatic(NavField field, SpanIndex index, int cx, int cy, float z)
     {
-        ReadOnlySpan<FloorSpan> col = field.Column(cx, cy);
+        int c = cy * field.Width + cx;
+        int colStart = index.Start[c];
+        int colCount = index.Count[c];
+        float[] effFloorZ = index.SettledFloorZ;
         float feet = FeetResolution ? z - OriginAboveFloor : z;
         float probe = feet + BotNavigation.StepHeight;
-        for (int i = 0; i < col.Length; i++)
-            if (col[i].FloorZ <= probe) return index.Start[cy * field.Width + cx] + i;
+        for (int i = 0; i < colCount; i++)
+            if (effFloorZ[colStart + i] <= probe) return colStart + i;
         return -1;
     }
 
@@ -2539,16 +2763,19 @@ public sealed class NavDistanceField
     public float DistanceAtCell(int cx, int cy, ReadOnlySpan<FloorSpan> col, float z)
     {
         int c = cy * _field.Width + cx;
+        int colStart = _index.Start[c];
+        float[] effFloorZ = _index.SettledFloorZ;
         float feet = FeetResolution ? z - OriginAboveFloor : z;
         float probe = feet + BotNavigation.StepHeight;
         float originOffset = FeetResolution ? OriginAboveFloor : 0f;
         for (int i = 0; i < col.Length; i++)
         {
-            if (col[i].FloorZ <= probe)
+            int spanIdx = colStart + i;
+            float fz = effFloorZ[spanIdx];
+            if (fz <= probe)
             {
-                if (MathF.Abs(col[i].FloorZ + originOffset - z) <= BotNavigation.JumpStepHeight)
-                    return _dist[_index.Start[c] + i];
-                int spanIdx = _index.Start[c] + i;
+                if (MathF.Abs(fz + originOffset - z) <= BotNavigation.JumpStepHeight)
+                    return _dist[spanIdx];
                 if (TryResolveWaterSpanInColumn(c, col, i, _index.FlatWorldX[spanIdx], _index.FlatWorldY[spanIdx], z, feet, out int waterIdx))
                     return _dist[waterIdx];
                 return Unreachable;
@@ -2663,22 +2890,49 @@ public sealed class NavDistanceField
         bool enforceSameLayer = true, bool allowWaterResolve = true)
     {
         int c = cy * _field.Width + cx;
+        int colStart = _index.Start[c];
+        float[] effFloorZ = _index.SettledFloorZ;
         ReadOnlySpan<FloorSpan> col = _field.Column(cx, cy);
         float feet = FeetResolution ? z - OriginAboveFloor : z;
         float probe = feet + BotNavigation.StepHeight;
         float originOffset = FeetResolution ? OriginAboveFloor : 0f;
         for (int i = 0; i < col.Length; i++)
         {
-            if (col[i].FloorZ <= probe)
+            int spanIdx = colStart + i;
+            float fz = effFloorZ[spanIdx];
+            if (fz <= probe)
             {
-                if (!enforceSameLayer || MathF.Abs(col[i].FloorZ + originOffset - z) <= BotNavigation.JumpStepHeight)
-                    return _index.Start[c] + i;
+                if (!enforceSameLayer || MathF.Abs(fz + originOffset - z) <= BotNavigation.JumpStepHeight)
+                    return spanIdx;
                 if (allowWaterResolve && TryResolveWaterSpanInColumn(c, col, i, wx, wy, z, feet, out int waterIdx))
                     return waterIdx;
                 return -1;
             }
         }
         return -1;
+    }
+
+    private bool TrySampleBelowSettled(Vector3 world, out FloorSpan span, out float settledFloorZ)
+    {
+        span = default;
+        settledFloorZ = 0f;
+        if (!_field.TryCell(world, out int cx, out int cy)) return false;
+        int c = cy * _field.Width + cx;
+        int colStart = _index.Start[c];
+        ReadOnlySpan<FloorSpan> col = _field.Column(cx, cy);
+        float[] effFloorZ = _index.SettledFloorZ;
+        float probe = world.Z + BotNavigation.StepHeight;
+        for (int i = 0; i < col.Length; i++)
+        {
+            float fz = effFloorZ[colStart + i];
+            if (fz <= probe)
+            {
+                span = col[i];
+                settledFloorZ = fz;
+                return true;
+            }
+        }
+        return false;
     }
 
     // Distance threshold above which a parent hop is a warp/pad transit rather than a foot/jump step.
@@ -2723,8 +2977,8 @@ public sealed class NavDistanceField
             return !vHull.StartSolid && !vHull.AllSolid && vHull.Fraction >= 0.999f;
         }
 
-        bool hasSameLayerOrig = _field.TrySampleBelow(origin, out FloorSpan origSpan)
-            && MathF.Abs(origSpan.FloorZ + OriginAboveFloor - origin.Z) <= BotNavigation.JumpStepHeight;
+        bool hasSameLayerOrig = TrySampleBelowSettled(origin, out FloorSpan origSpan, out float origFloorZ)
+            && MathF.Abs(origFloorZ + OriginAboveFloor - origin.Z) <= BotNavigation.JumpStepHeight;
         if (hasSameLayerOrig && origSpan.Has(NavContent.Lethal | NavContent.Void))
             return false;
         bool originAlreadyHarmful = hasSameLayerOrig && origSpan.Has(NavContent.Harmful);
@@ -2736,11 +2990,11 @@ public sealed class NavDistanceField
         {
             float t = s / (float)(floorSamples + 1);
             Vector3 mid = Vector3.Lerp(origin, candPos, t);
-            if (!_field.TrySampleBelow(new Vector3(mid.X, mid.Y, maxZ), out FloorSpan midSpan)
+            if (!TrySampleBelowSettled(new Vector3(mid.X, mid.Y, maxZ), out FloorSpan midSpan, out float midFloorZ)
                 || !midSpan.Has(NavContent.Standable)
                 || midSpan.Has(NavContent.Lethal | NavContent.Void)
                 || (!originAlreadyHarmful && midSpan.Has(NavContent.Harmful))
-                || MathF.Abs(midSpan.FloorZ + OriginAboveFloor - origin.Z) > BotNavigation.JumpStepHeight)
+                || MathF.Abs(midFloorZ + OriginAboveFloor - origin.Z) > BotNavigation.JumpStepHeight)
             {
                 return false;
             }
@@ -2846,7 +3100,7 @@ public sealed class NavDistanceField
                     int idx = colStart + i;
                     float d = _dist[idx];
                     if (d >= Unreachable) continue;
-                    float posZ = col[i].FloorZ + OriginAboveFloor;
+                    float posZ = _index.SettledFloorZ[idx] + OriginAboveFloor;
                     float dz = MathF.Abs(posZ - origin.Z);
                     if (dz > BotNavigation.JumpStepHeight) continue;
                     float ox = _index.FlatWorldX[idx] - origin.X;
@@ -2999,8 +3253,8 @@ public sealed class NavDistanceField
             return false;
 
         // If the NavField already has a same-layer span here and stamped it Lethal/Void/Harmful, never bypass it.
-        if (_field.TrySampleBelow(down.EndPos, out FloorSpan colSpan)
-            && MathF.Abs(colSpan.FloorZ + OriginAboveFloor - supportOriginZ) <= BotNavigation.JumpStepHeight
+        if (TrySampleBelowSettled(down.EndPos, out FloorSpan colSpan, out float colFloorZ)
+            && MathF.Abs(colFloorZ + OriginAboveFloor - supportOriginZ) <= BotNavigation.JumpStepHeight
             && colSpan.Has(NavContent.Lethal | NavContent.Void | NavContent.Harmful))
         {
             return false;
@@ -3100,8 +3354,8 @@ public sealed class NavDistanceField
                 || SweptHullOverlapsHurtVolume(c, floorTr.EndPos, mins, maxs, features))
                 return false;
 
-            if (_field.TrySampleBelow(floorTr.EndPos, out FloorSpan under)
-                && MathF.Abs(under.FloorZ + OriginAboveFloor - sampleZ) <= BotNavigation.JumpStepHeight
+            if (TrySampleBelowSettled(floorTr.EndPos, out FloorSpan under, out float underFloorZ)
+                && MathF.Abs(underFloorZ + OriginAboveFloor - sampleZ) <= BotNavigation.JumpStepHeight
                 && (!under.Has(NavContent.Standable)
                     || under.Has(NavContent.Lethal | NavContent.Void | NavContent.Harmful)))
             {
@@ -3176,7 +3430,7 @@ public sealed class NavDistanceField
                         float d = _dist[idx];
                         if (d >= Unreachable) continue;
 
-                        float posZ = sp.FloorZ + OriginAboveFloor;
+                        float posZ = _index.SettledFloorZ[idx] + OriginAboveFloor;
                         float dz = MathF.Abs(posZ - supportOriginZ);
                         if (dz > BotNavigation.JumpStepHeight) continue;
 
@@ -3292,7 +3546,7 @@ public sealed class NavDistanceField
             {
                 startIdx = nearIdx;
                 startPos = new Vector3(_index.FlatWorldX[nearIdx], _index.FlatWorldY[nearIdx],
-                    _index.FlatFloorZ[nearIdx] + OriginAboveFloor);
+                    _index.SettledFloorZ[nearIdx] + OriginAboveFloor);
                 distHere = _dist[nearIdx];
                 return true;
             }
@@ -3316,7 +3570,7 @@ public sealed class NavDistanceField
         if (!topSpan.Has(NavContent.Standable) || topSpan.Has(NavContent.Harmful | NavContent.Lethal | NavContent.Void))
             return false;
 
-        Vector3 topPos = new(origin.X, origin.Y, _index.FlatFloorZ[topIdx] + OriginAboveFloor);
+        Vector3 topPos = new(origin.X, origin.Y, _index.SettledFloorZ[topIdx] + OriginAboveFloor);
         if (SweptHullOverlapsHurtVolume(origin, topPos, mins, maxs, features)
             || OverlapsHurtVolume(topPos + mins, topPos + maxs, features))
             return false;
@@ -3331,7 +3585,7 @@ public sealed class NavDistanceField
         {
             startIdx = fallbackNearIdx;
             startPos = new Vector3(_index.FlatWorldX[fallbackNearIdx], _index.FlatWorldY[fallbackNearIdx],
-                _index.FlatFloorZ[fallbackNearIdx] + OriginAboveFloor);
+                _index.SettledFloorZ[fallbackNearIdx] + OriginAboveFloor);
             distHere = _dist[fallbackNearIdx];
             return true;
         }
@@ -3358,7 +3612,7 @@ public sealed class NavDistanceField
         {
             startIdx = nearIdx;
             startPos = new Vector3(_index.FlatWorldX[nearIdx], _index.FlatWorldY[nearIdx],
-                _index.FlatFloorZ[nearIdx] + OriginAboveFloor);
+                _index.SettledFloorZ[nearIdx] + OriginAboveFloor);
             return true;
         }
 
@@ -3470,7 +3724,7 @@ public sealed class NavDistanceField
 
         ref readonly FloorSpan spA = ref _field.SpanAt(fromIdx);
         ref readonly FloorSpan spB = ref _field.SpanAt(toIdx);
-        float hopDz = spB.FloorZ - spA.FloorZ;
+        float hopDz = _index.SettledFloorZ[toIdx] - _index.SettledFloorZ[fromIdx];
         int w = _field.Width;
         int cellA = _index.FlatToCell[fromIdx];
         int cellB = _index.FlatToCell[toIdx];
@@ -3596,7 +3850,7 @@ public sealed class NavDistanceField
         // Shared first walk: capture Ribbon[0] at ribbonSpacing and CorridorNear at corridorDist in one pass.
         float[] flatWorldX = _index.FlatWorldX;
         float[] flatWorldY = _index.FlatWorldY;
-        short[] flatFloorZ = _index.FlatFloorZ;
+        float[] settledFloorZ = _index.SettledFloorZ;
         int[] nextSpan = _nextSpan;
 
         float maxWalk = MathF.Max(corridorDist, ribbonSpacing);
@@ -3620,7 +3874,7 @@ public sealed class NavDistanceField
             int nxt = nextSpan[curIdx];
             if (nxt < 0) break;
 
-            var next = new Vector3(flatWorldX[nxt], flatWorldY[nxt], flatFloorZ[nxt] + OriginAboveFloor);
+            var next = new Vector3(flatWorldX[nxt], flatWorldY[nxt], settledFloorZ[nxt] + OriginAboveFloor);
 
             float stepSq = (next - cur).LengthSquared();
             if (travelled > 0f && stepSq > TransitHopDistSq) break;
@@ -3837,7 +4091,7 @@ public sealed class NavDistanceField
                     int nextHop = nextRoute._nextSpan[switchedIdx];
                     if (nextHop >= 0)
                     {
-                        float nextHopZ = nextRoute._index.FlatFloorZ[nextHop] + OriginAboveFloor;
+                        float nextHopZ = nextRoute._index.SettledFloorZ[nextHop] + OriginAboveFloor;
                         if (nextHopZ - cur.Z < -128f)
                             abruptDrop = true;
                     }
@@ -3880,7 +4134,7 @@ public sealed class NavDistanceField
             var next = new Vector3(
                 active._index.FlatWorldX[nxt],
                 active._index.FlatWorldY[nxt],
-                active._index.FlatFloorZ[nxt] + OriginAboveFloor);
+                active._index.SettledFloorZ[nxt] + OriginAboveFloor);
 
             Vector3 seg = next - cur;
             float stepSq = seg.LengthSquared();
@@ -4037,7 +4291,7 @@ public sealed class NavDistanceField
             return false;
         int idx = nextField.SpanIndexUnder(ncx, ncy, at.Z);
         if (idx >= 0 && nextField._dist[idx] < Unreachable
-            && MathF.Abs(nextField._index.FlatFloorZ[idx] + OriginAboveFloor - at.Z) <= BotNavigation.JumpStepHeight)
+            && MathF.Abs(nextField._index.SettledFloorZ[idx] + OriginAboveFloor - at.Z) <= BotNavigation.JumpStepHeight)
         {
             switchedIdx = idx;
             return true;
@@ -4136,7 +4390,7 @@ public sealed class NavDistanceField
     {
         float[] flatWorldX = _index.FlatWorldX;
         float[] flatWorldY = _index.FlatWorldY;
-        short[] flatFloorZ = _index.FlatFloorZ;
+        float[] settledFloorZ = _index.SettledFloorZ;
         int[] nextSpan = _nextSpan;
 
         meta = SegmentMeta.Empty;
@@ -4151,7 +4405,7 @@ public sealed class NavDistanceField
             int nxt = nextSpan[curIdx];
             if (nxt < 0) break;
 
-            var next = new Vector3(flatWorldX[nxt], flatWorldY[nxt], flatFloorZ[nxt] + OriginAboveFloor);
+            var next = new Vector3(flatWorldX[nxt], flatWorldY[nxt], settledFloorZ[nxt] + OriginAboveFloor);
 
             float stepSq = (next - cur).LengthSquared();
             if (travelled > 0f && stepSq > TransitHopDistSq) break;
@@ -4196,7 +4450,7 @@ public sealed class NavDistanceField
                     var exitPos = new Vector3(
                         route._index.FlatWorldX[nxt],
                         route._index.FlatWorldY[nxt],
-                        route._index.FlatFloorZ[nxt] + OriginAboveFloor);
+                        route._index.SettledFloorZ[nxt] + OriginAboveFloor);
                     Vector3 d = exitPos - origin;
                     float lenSq = d.LengthSquared();
                     if (lenSq > 1e-4f)
@@ -4243,13 +4497,15 @@ public sealed class NavDistanceField
                 var probe = new Vector3(origin.X + dxs[d] * r, origin.Y + dys[d] * r, origin.Z + BotNavigation.JumpStepHeight);
                 if (!field.TryCell(probe, out int pcx, out int pcy)) continue;
                 ReadOnlySpan<FloorSpan> col = field.Column(pcx, pcy);
+                int pColStart = route is not null ? route._index.Start[pcy * field.Width + pcx] : 0;
                 for (int si = 0; si < col.Length; si++)
                 {
                     FloorSpan sp = col[si];
                     if (!sp.Has(NavContent.Standable)
                         || sp.Has(NavContent.Water | NavContent.Lethal | NavContent.Void | NavContent.Harmful))
                         continue;
-                    float shoreZ = sp.FloorZ + OriginAboveFloor;
+                    float shoreFloorZ = route is not null ? route._index.SettledFloorZ[pColStart + si] : sp.FloorZ;
+                    float shoreZ = shoreFloorZ + OriginAboveFloor;
                     if (shoreZ > origin.Z + 96f || shoreZ < origin.Z - 96f) continue;
                     Vector3 centre = field.CellCentre(pcx, pcy);
                     var cand = new Vector3(centre.X, centre.Y, shoreZ);
@@ -4277,7 +4533,7 @@ public sealed class NavDistanceField
     {
         float[] flatWorldX = _index.FlatWorldX;
         float[] flatWorldY = _index.FlatWorldY;
-        short[] flatFloorZ = _index.FlatFloorZ;
+        float[] settledFloorZ = _index.SettledFloorZ;
         int[] nextSpan = _nextSpan;
 
         float travelled = 0f;
@@ -4289,7 +4545,7 @@ public sealed class NavDistanceField
             int nxt = nextSpan[curIdx];
             if (nxt < 0) break;
 
-            var next = new Vector3(flatWorldX[nxt], flatWorldY[nxt], flatFloorZ[nxt] + OriginAboveFloor);
+            var next = new Vector3(flatWorldX[nxt], flatWorldY[nxt], settledFloorZ[nxt] + OriginAboveFloor);
 
             float stepSq = (next - cur).LengthSquared();
             // When we have already walked up to a warp/pad entrance, pause at the entrance on this sample so
@@ -4311,7 +4567,7 @@ public sealed class NavDistanceField
         int colStart = _index.Start[cell];
         float feet = FeetResolution ? pos.Z - OriginAboveFloor : pos.Z;
         float probe = feet + BotNavigation.StepHeight;
-        short[] floorZ = _index.FlatFloorZ;
+        float[] floorZ = _index.SettledFloorZ;
         if (idx == colStart)
             return floorZ[idx] <= probe ? idx : -1;
         if (floorZ[idx - 1] > probe && floorZ[idx] <= probe)
@@ -4326,7 +4582,7 @@ public sealed class NavDistanceField
     private float HazardAtSample(Vector3 p, int spanIdx)
     {
         int cell = _index.FlatToCell[spanIdx];
-        if (spanIdx == _index.Start[cell] && _index.FlatFloorZ[spanIdx] <= p.Z + BotNavigation.StepHeight)
+        if (spanIdx == _index.Start[cell] && _index.SettledFloorZ[spanIdx] <= p.Z + BotNavigation.StepHeight)
             return NavField.HazardScore(_field.SpanAt(spanIdx));
         return _field.TrySampleBelow(p, out FloorSpan s) ? NavField.HazardScore(s) : 0f;
     }
@@ -4343,14 +4599,16 @@ public sealed class NavDistanceField
             for (int x = 0; x < _field.Width && result.Count < limit; x++)
             {
                 int c = y * _field.Width + x;
+                int colStart = _index.Start[c];
                 ReadOnlySpan<FloorSpan> col = _field.Column(x, y);
                 for (int i = 0; i < col.Length; i++)
                 {
-                    float d = _dist[_index.Start[c] + i];
+                    int idx = colStart + i;
+                    float d = _dist[idx];
                     if (d < min || d > max) continue;
                     if (((NavContent)col[i].Content & NavContent.Standable) == 0) continue;
                     Vector3 centre = _field.CellCentre(x, y);
-                    result.Add(new Vector3(centre.X, centre.Y, col[i].FloorZ + 26f));
+                    result.Add(new Vector3(centre.X, centre.Y, _index.SettledFloorZ[idx] + 26f));
                     break;
                 }
             }

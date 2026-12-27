@@ -639,6 +639,7 @@ public sealed class CollisionWorld
     private Vector3 _liquidMaxs;
     private static long s_nextIdentityId;
     private long _identityId;
+    private long _staticGeometryVersion;
     private ulong _geometryHash;
     private volatile bool _geometryHashComputed;
     [ThreadStatic] private static CollisionBih.Walker? t_bihWalker;
@@ -681,6 +682,16 @@ public sealed class CollisionWorld
     /// <see cref="ShareForThread()"/> views, refreshed on <see cref="Clear"/> or <see cref="LoadPrebuilt"/>).
     /// </summary>
     public long IdentityId => _identityId;
+
+    /// <summary>
+    /// Monotonic version counter bumped on every static brush or chunk geometry mutation
+    /// (<see cref="AddBrush"/>, <see cref="AddBrushes"/>, <see cref="Clear"/>, <see cref="LoadPrebuilt"/>,
+    /// <see cref="SetChunkBrushes"/>, <see cref="ClearChunkBrushes"/>). Preserved across
+    /// <see cref="ShareForThread()"/> snapshots.
+    /// </summary>
+    public long StaticGeometryVersion => _chunkSource is { } owner
+        ? System.Threading.Volatile.Read(ref owner._staticGeometryVersion)
+        : System.Threading.Volatile.Read(ref _staticGeometryVersion);
 
     /// <summary>
     /// Order-stable FNV-1a 64-bit fingerprint of this collision world's static brushes and world bounds,
@@ -736,6 +747,7 @@ public sealed class CollisionWorld
     private CollisionWorld(CollisionWorld source, bool followChunkUpdates)
     {
         _identityId = source._identityId;
+        _staticGeometryVersion = source.StaticGeometryVersion;
         _geometryHash = source._geometryHash;
         _geometryHashComputed = source._geometryHashComputed;
         _brushes = new List<Brush>(source._brushes);
@@ -807,6 +819,7 @@ public sealed class CollisionWorld
         _flagsComputed = false;
         _gridBuilt = false;
         _identityId = System.Threading.Interlocked.Increment(ref s_nextIdentityId);
+        System.Threading.Interlocked.Increment(ref _staticGeometryVersion);
         _geometryHashComputed = false;
         _bih = bih;
         _packedBih = null;
@@ -1006,6 +1019,7 @@ public sealed class CollisionWorld
         _boundsComputed = false;
         _flagsComputed = false;
         _identityId = System.Threading.Interlocked.Increment(ref s_nextIdentityId);
+        System.Threading.Interlocked.Increment(ref _staticGeometryVersion);
         _geometryHashComputed = false;
         _bih = null;
         _packedBih = null;
@@ -1019,6 +1033,7 @@ public sealed class CollisionWorld
         _boundsComputed = false;
         _flagsComputed = false;
         _identityId = System.Threading.Interlocked.Increment(ref s_nextIdentityId);
+        System.Threading.Interlocked.Increment(ref _staticGeometryVersion);
         _geometryHashComputed = false;
         _bih = null;
         _packedBih = null;
@@ -1034,6 +1049,7 @@ public sealed class CollisionWorld
         _boundsComputed = false;
         _flagsComputed = false;
         _identityId = System.Threading.Interlocked.Increment(ref s_nextIdentityId);
+        System.Threading.Interlocked.Increment(ref _staticGeometryVersion);
         _geometryHashComputed = false;
         _bih = null;
         _packedBih = null;
@@ -1058,6 +1074,7 @@ public sealed class CollisionWorld
             removed.Remove(key);
             _chunkBrushes = removed.Count > 0 ? removed : null;
             _flagsComputed = false;
+            System.Threading.Interlocked.Increment(ref _staticGeometryVersion);
             return;
         }
 
@@ -1088,6 +1105,7 @@ public sealed class CollisionWorld
             _worldMaxs = Vector3.Max(_worldMaxs, hi);
         }
         _geometryHashComputed = false;
+        System.Threading.Interlocked.Increment(ref _staticGeometryVersion);
     }
 
     /// <summary>Remove all per-chunk block collision brushes without disturbing static world brushes.</summary>
@@ -1096,6 +1114,7 @@ public sealed class CollisionWorld
         _chunkBrushes = null;
         _chunkWorldSize = 0f;
         _flagsComputed = false;
+        System.Threading.Interlocked.Increment(ref _staticGeometryVersion);
     }
 
     private void QueryChunkBrushes(Vector3 mins, Vector3 maxs, List<Brush> result)

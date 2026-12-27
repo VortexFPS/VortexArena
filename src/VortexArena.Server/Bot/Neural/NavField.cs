@@ -1,5 +1,8 @@
 using System;
+using System.Collections.Generic;
 using System.Numerics;
+using VortexArena.Common.Framework;
+using VortexArena.Common.Gameplay;
 using VortexArena.Engine.Collision;
 
 namespace VortexArena.Server.Bot.Neural;
@@ -116,20 +119,134 @@ public sealed class NavField
     /// </summary>
     internal long OwnerCollisionWorldId { get; private set; }
 
+    /// <summary>
+    /// Primitive world-space AABB of an active lethal <c>trigger_hurt</c> volume (zero entity references).
+    /// Stored in memory on <see cref="NavField"/> only; never written to <c>.navfield</c> v4 files.
+    /// </summary>
+    internal readonly struct LethalHurtBox
+    {
+        public readonly Vector3 Mins;
+        public readonly Vector3 Maxs;
+
+        public LethalHurtBox(Vector3 mins, Vector3 maxs)
+        {
+            Mins = mins;
+            Maxs = maxs;
+        }
+    }
+
     // Bound static collision geometry (worldspawn brushes/BIH only; zero GameWorld/Entity references)
     // used once per map load to geometry-validate static NavDistanceField graph edges (Wave 17 G1).
     private CollisionWorld? _boundWorld;
 
+    // Primitive AABBs of active lethal trigger_hurt volumes bound to this map (zero Entity references).
+    private LethalHurtBox[] _lethalHurtBoxes = Array.Empty<LethalHurtBox>();
+    private ulong _lethalHurtBoxesHash;
+
     /// <summary>
-    /// The bound static <see cref="CollisionWorld"/> when it still matches <see cref="OwnerCollisionWorldId"/>,
-    /// or null when deserialized standalone or invalidated by static geometry mutation.
+    /// The bound static <see cref="CollisionWorld"/> instance (or null when deserialized standalone).
+    /// Graph cache invalidation keys strictly on <c>(ReferenceEquals(world, cachedWorld), world.StaticGeometryVersion)</c>,
+    /// while <see cref="MatchesCollisionWorld"/> remains strictly <see cref="OwnerCollisionWorldId"/>-authoritative.
     /// </summary>
-    internal CollisionWorld? BoundWorld => _boundWorld is { } w && MatchesCollisionWorld(w) ? w : null;
+    internal CollisionWorld? BoundWorld => _boundWorld;
+
+    /// <summary>Primitive AABBs of active lethal <c>trigger_hurt</c> volumes for static graph validation.</summary>
+    internal ReadOnlySpan<LethalHurtBox> LethalHurtBoxes => _lethalHurtBoxes;
+
+    /// <summary>Deterministic 64-bit fingerprint of <see cref="LethalHurtBoxes"/> for graph cache invalidation.</summary>
+    internal ulong LethalHurtBoxesHash => _lethalHurtBoxesHash;
+
+    internal static bool IsLethalHurtDamage(float dmg) => dmg >= 1000f || dmg < 0f;
 
     internal void BindCollisionWorld(CollisionWorld world)
     {
         OwnerCollisionWorldId = world.IdentityId;
         _boundWorld = world;
+    }
+
+    internal void BindLethalHurtBoxes(IReadOnlyList<Entity>? entities)
+    {
+        if (entities is null || entities.Count == 0)
+        {
+            _lethalHurtBoxes = Array.Empty<LethalHurtBox>();
+            _lethalHurtBoxesHash = 0UL;
+            return;
+        }
+
+        List<LethalHurtBox>? list = null;
+        for (int i = 0; i < entities.Count; i++)
+        {
+            Entity e = entities[i];
+            if (e.IsFreed || e.Active == MapMover.ActiveNot) continue;
+            if (!e.ClassName.StartsWith("trigger_hurt", StringComparison.Ordinal)) continue;
+            if (!IsLethalHurtDamage(e.Dmg)) continue;
+            Vector3 mins = e.AbsMin, maxs = e.AbsMax;
+            if (mins == maxs) { mins = e.Origin + e.Mins; maxs = e.Origin + e.Maxs; }
+            if (mins == maxs) continue;
+            (list ??= new List<LethalHurtBox>(4)).Add(new LethalHurtBox(mins, maxs));
+        }
+
+        SetLethalHurtBoxes(list is not null ? list.ToArray() : Array.Empty<LethalHurtBox>());
+    }
+
+    internal void BindLethalHurtBoxesIfPresent(MapFeatures features)
+    {
+        ReadOnlySpan<MapFeature> span = features.AsSpan();
+        List<LethalHurtBox>? list = null;
+        for (int i = 0; i < span.Length; i++)
+        {
+            ref readonly MapFeature f = ref span[i];
+            if (f.Kind != MapFeatureKind.Hurt) continue;
+            if (!IsLethalHurtDamage(f.Damage)) continue;
+            if (f.Source is { } src && (src.IsFreed || src.Active == MapMover.ActiveNot)) continue;
+            if (f.Mins == f.Maxs) continue;
+            (list ??= new List<LethalHurtBox>(4)).Add(new LethalHurtBox(f.Mins, f.Maxs));
+        }
+        if (list is not null && list.Count > 0)
+            SetLethalHurtBoxes(list.ToArray());
+    }
+
+    private void SetLethalHurtBoxes(LethalHurtBox[] boxes)
+    {
+        if (boxes.Length == 0)
+        {
+            _lethalHurtBoxes = Array.Empty<LethalHurtBox>();
+            _lethalHurtBoxesHash = 0UL;
+            return;
+        }
+        if (boxes.Length > 1)
+        {
+            Array.Sort(boxes, static (a, b) =>
+            {
+                int c = a.Mins.X.CompareTo(b.Mins.X);
+                if (c != 0) return c;
+                c = a.Mins.Y.CompareTo(b.Mins.Y);
+                if (c != 0) return c;
+                c = a.Mins.Z.CompareTo(b.Mins.Z);
+                if (c != 0) return c;
+                c = a.Maxs.X.CompareTo(b.Maxs.X);
+                if (c != 0) return c;
+                c = a.Maxs.Y.CompareTo(b.Maxs.Y);
+                if (c != 0) return c;
+                return a.Maxs.Z.CompareTo(b.Maxs.Z);
+            });
+        }
+        ulong h = 14695981039346656037UL;
+        const ulong prime = 1099511628211UL;
+        static ulong MixF(ulong acc, float v)
+            => (acc ^ (uint)BitConverter.SingleToInt32Bits(v)) * prime;
+        h = (h ^ (ulong)(uint)boxes.Length) * prime;
+        for (int i = 0; i < boxes.Length; i++)
+        {
+            ref readonly LethalHurtBox b = ref boxes[i];
+            h = MixF(h, b.Mins.X); h = MixF(h, b.Mins.Y); h = MixF(h, b.Mins.Z);
+            h = MixF(h, b.Maxs.X); h = MixF(h, b.Maxs.Y); h = MixF(h, b.Maxs.Z);
+        }
+        ulong finalHash = h == 0UL ? 1UL : h;
+        if (finalHash == _lethalHurtBoxesHash && _lethalHurtBoxes.Length == boxes.Length)
+            return;
+        _lethalHurtBoxes = boxes;
+        _lethalHurtBoxesHash = finalHash;
     }
 
     internal bool MatchesCollisionWorld(CollisionWorld world)

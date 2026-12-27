@@ -74,6 +74,7 @@ public static class NavFieldBaker
         {
             NavField empty = Empty(mapName, geometryHash, origin, Math.Clamp(width, 1, 4096), Math.Clamp(height, 1, 4096));
             empty.BindCollisionWorld(world);
+            empty.BindLethalHurtBoxes(mapEntities);
             return empty;
         }
 
@@ -178,6 +179,7 @@ public static class NavFieldBaker
 
         var field = new NavField(mapName, geometryHash, origin, width, height, columnStart, columnCount, spans);
         field.BindCollisionWorld(world);
+        field.BindLethalHurtBoxes(mapEntities);
         LinkNeighbours(field, spans, columnStart, columnCount, width, height);
         return field;
     }

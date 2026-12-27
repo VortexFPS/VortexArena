@@ -120,6 +120,7 @@ public sealed class NeuralBotService
         if (cached is not null && cached.GeometryHash == hash)
         {
             cached.BindCollisionWorld(world);
+            cached.BindLethalHurtBoxes(entities);
             NavDistanceField.RegisterWarps(cached, _features, world);
             _field = cached;
             UpdateStatus();

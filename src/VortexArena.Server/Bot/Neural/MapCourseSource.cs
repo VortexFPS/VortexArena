@@ -645,6 +645,7 @@ public sealed class MapCourseSource
         if (field is null)
             field = ReadOrBakeField(name, hash, built.World, bakeEntities);
         field.BindCollisionWorld(built.World);
+        field.BindLethalHurtBoxes(bakeEntities);
 
         var surfaces = BspSurfaceBuilder.BuildAll(bsp, maxDop: BakeThreads);
 

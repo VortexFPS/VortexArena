@@ -300,6 +300,320 @@ public sealed class Wave17ValidatedNavEdgesTests
     }
 
     [Fact]
+    public void Wave17_G1_PlayerClipWall_ZeroEdgesCrossStaticPlayerClipBarrier()
+    {
+        // Case 1: Thin 8-qu SuperContents.PlayerClip wall between adjacent step=1 spans (X=0 and X=32).
+        var colThin = new CollisionWorld();
+        colThin.AddBrush(Brush.FromBox(new Vector3(-192f, -192f, -32f), new Vector3(192f, 192f, 0f), SuperContents.Solid));
+        colThin.AddBrush(Brush.FromBox(new Vector3(12f, -192f, 0f), new Vector3(20f, 192f, 256f), SuperContents.PlayerClip));
+        colThin.BuildGrid();
+
+        // Sanity check: a real walking player (Solid.SlideBox) trace is blocked by the PlayerClip wall.
+        var playerMover = new Entity { Solid = Solid.SlideBox };
+        var tsThin = new TraceService(colThin);
+        TraceResult walkTrThin = tsThin.Trace(
+            new Vector3(-32f, 0f, NavDistanceField.OriginAboveFloor),
+            SpawnSystem.PlayerMins, SpawnSystem.PlayerMaxs,
+            new Vector3(32f, 0f, NavDistanceField.OriginAboveFloor),
+            MoveFilter.WorldOnly, playerMover);
+        Assert.True(walkTrThin.Fraction < 0.9f, $"expected walking player trace to stop at PlayerClip wall, got frac={walkTrThin.Fraction}");
+
+        NavField fieldThin = NavFieldBaker.Bake(colThin, "w17_playerclip_step1", colThin.GetGeometryHash());
+        NavDistanceField distThin = NavDistanceField.Build(fieldThin, new Vector3(64f, 0f, NavDistanceField.OriginAboveFloor));
+
+        // Same side is reachable; opposite side across the PlayerClip wall MUST have 0 crossing edges (Unreachable).
+        Assert.True(distThin.DistanceAt(new Vector3(32f, 0f, NavDistanceField.OriginAboveFloor)) < NavDistanceField.Unreachable);
+        Assert.Equal(NavDistanceField.Unreachable, distThin.DistanceAt(new Vector3(0f, 0f, NavDistanceField.OriginAboveFloor)));
+        Assert.Equal(NavDistanceField.Unreachable, distThin.DistanceAt(new Vector3(-32f, 0f, NavDistanceField.OriginAboveFloor)));
+        Assert.Equal(NavDistanceField.Unreachable, distThin.DistanceAt(new Vector3(-64f, 0f, NavDistanceField.OriginAboveFloor)));
+
+        // Case 2: 32-qu PlayerClip barrier occupying X in [-8, +8] between X=-32 and X=+32 (64u step=2 edge).
+        var colWide = new CollisionWorld();
+        colWide.AddBrush(Brush.FromBox(new Vector3(-192f, -192f, -32f), new Vector3(192f, 192f, 0f), SuperContents.Solid));
+        colWide.AddBrush(Brush.FromBox(new Vector3(-8f, -192f, 0f), new Vector3(8f, 192f, 256f), SuperContents.PlayerClip));
+        colWide.BuildGrid();
+
+        var tsWide = new TraceService(colWide);
+        TraceResult walkTrWide = tsWide.Trace(
+            new Vector3(-32f, 0f, NavDistanceField.OriginAboveFloor),
+            SpawnSystem.PlayerMins, SpawnSystem.PlayerMaxs,
+            new Vector3(32f, 0f, NavDistanceField.OriginAboveFloor),
+            MoveFilter.WorldOnly, playerMover);
+        Assert.True(walkTrWide.Fraction < 0.25f, $"expected walking player trace to stop at PlayerClip wall (~0.125), got {walkTrWide.Fraction:F5}");
+
+        NavField fieldWide = NavFieldBaker.Bake(colWide, "w17_playerclip_step2", colWide.GetGeometryHash());
+        NavDistanceField distWide = NavDistanceField.Build(fieldWide, new Vector3(96f, 0f, NavDistanceField.OriginAboveFloor));
+        Assert.True(distWide.DistanceAt(new Vector3(32f, 0f, NavDistanceField.OriginAboveFloor)) < NavDistanceField.Unreachable);
+        Assert.Equal(NavDistanceField.Unreachable, distWide.DistanceAt(new Vector3(-32f, 0f, NavDistanceField.OriginAboveFloor)));
+        Assert.Equal(NavDistanceField.Unreachable, distWide.DistanceAt(new Vector3(-96f, 0f, NavDistanceField.OriginAboveFloor)));
+
+        // Case 3: PlayerClip barrier with a doorway gap at Y in [96, 192] routes cleanly around through the gap.
+        var colDoor = new CollisionWorld();
+        colDoor.AddBrush(Brush.FromBox(new Vector3(-192f, -192f, -32f), new Vector3(192f, 192f, 0f), SuperContents.Solid));
+        colDoor.AddBrush(Brush.FromBox(new Vector3(12f, -192f, 0f), new Vector3(20f, 96f, 256f), SuperContents.PlayerClip));
+        colDoor.BuildGrid();
+
+        NavField fieldDoor = NavFieldBaker.Bake(colDoor, "w17_playerclip_doorway", colDoor.GetGeometryHash());
+        NavDistanceField distDoor = NavDistanceField.Build(fieldDoor, new Vector3(64f, -64f, NavDistanceField.OriginAboveFloor));
+        float dDetour = distDoor.DistanceAt(new Vector3(-32f, -64f, NavDistanceField.OriginAboveFloor));
+        Assert.True(dDetour < NavDistanceField.Unreachable && dDetour > 350f,
+            $"expected route to detour around PlayerClip wall through Y>=96 gap (> 350 qu), got {dDetour:F1}");
+    }
+
+    [Fact]
+    public void Wave17_G1_MidShaftLethalTriggerHurtAndHazardLiquids_ZeroEdgesAdmitted()
+    {
+        // Reproduce Astra's exact 300-unit vertical drop shaft with a mid-shaft lethal trigger_hurt (Dmg=1000
+        // at Z in [125, 150]), verifying BOTH step=1 direct drop AND step=2 drop after a step=1 same-level match
+        // admit 0 edges through the lethal trigger, and likewise for mid-shaft Lava and Slime layers!
+        static CollisionWorld BuildDropShaftWorld(float upperMaxX, int midLiquidContents = 0)
+        {
+            var col = new CollisionWorld();
+            col.AddBrush(Brush.FromBox(new Vector3(-256f, -192f, 268f), new Vector3(upperMaxX, 192f, 300f), SuperContents.Solid));
+            col.AddBrush(Brush.FromBox(new Vector3(-256f, -192f, -32f), new Vector3(384f, 192f, 0f), SuperContents.Solid));
+            if (midLiquidContents != 0)
+                col.AddBrush(Brush.FromBox(new Vector3(-256f, -192f, 125f), new Vector3(384f, 192f, 150f), midLiquidContents));
+            col.BuildGrid();
+            return col;
+        }
+
+        static List<Entity> MakeMidShaftLethalHurt()
+            => new()
+            {
+                new Entity
+                {
+                    ClassName = "trigger_hurt",
+                    AbsMin = new Vector3(-256f, -192f, 125f),
+                    AbsMax = new Vector3(384f, 192f, 150f),
+                    Dmg = 1000f,
+                    Active = MapMover.ActiveActive,
+                },
+            };
+
+        Vector3 lowerGoal = new(96f, 0f, NavDistanceField.OriginAboveFloor);
+        Vector3 upperLedge = new(-32f, 0f, 300f + NavDistanceField.OriginAboveFloor);
+
+        // Control: WITHOUT the mid-shaft trigger_hurt, both step=1 (upperMaxX=0) and step=2 (upperMaxX=-16) drops ARE admitted.
+        {
+            CollisionWorld ctrl1 = BuildDropShaftWorld(upperMaxX: 0f);
+            NavField fCtrl1 = NavFieldBaker.Bake(ctrl1, "w17_shaft_ctrl1", ctrl1.GetGeometryHash());
+            Assert.True(NavDistanceField.Build(fCtrl1, lowerGoal).DistanceAt(upperLedge) < NavDistanceField.Unreachable,
+                "control sanity: open step=1 300u drop must be admitted");
+
+            CollisionWorld ctrl2 = BuildDropShaftWorld(upperMaxX: -16f);
+            NavField fCtrl2 = NavFieldBaker.Bake(ctrl2, "w17_shaft_ctrl2", ctrl2.GetGeometryHash());
+            Assert.True(NavDistanceField.Build(fCtrl2, lowerGoal).DistanceAt(upperLedge) < NavDistanceField.Unreachable,
+                "control sanity: open step=2 300u drop must be admitted");
+        }
+
+        // Case 1 (step=1 drop AND step=2 drop with upperMaxX=0): mid-shaft Dmg=1000 trigger_hurt at Z=125..150 -> 0 drop edges!
+        {
+            CollisionWorld col1 = BuildDropShaftWorld(upperMaxX: 0f);
+            NavField f1 = NavFieldBaker.Bake(col1, "w17_shaft_hurt_step1", col1.GetGeometryHash(), MakeMidShaftLethalHurt());
+            NavDistanceField d1 = NavDistanceField.Build(f1, lowerGoal);
+            for (float ux = -192f; ux <= 0f; ux += 32f)
+            {
+                Assert.Equal(NavDistanceField.Unreachable,
+                    d1.DistanceAt(new Vector3(ux, 0f, 300f + NavDistanceField.OriginAboveFloor)));
+            }
+            // Lower floor spans themselves (strictly below z=125) remain cleanly connected to lowerGoal.
+            Assert.True(d1.DistanceAt(new Vector3(32f, 0f, NavDistanceField.OriginAboveFloor)) < NavDistanceField.Unreachable);
+        }
+
+        // Case 2 (step=2 after a step=1 same-level match, upperMaxX=-16): at lower cur X=32, step=1 X=0 has ONLY Z=0
+        // (same-level match -> foundSameLevel=true), and step=2 X=-32 has Z=300! MUST still reject 100% of drop edges!
+        {
+            CollisionWorld col2 = BuildDropShaftWorld(upperMaxX: -16f);
+            NavField f2 = NavFieldBaker.Bake(col2, "w17_shaft_hurt_step2", col2.GetGeometryHash(), MakeMidShaftLethalHurt());
+            NavDistanceField d2 = NavDistanceField.Build(f2, lowerGoal);
+            for (float ux = -192f; ux <= -32f; ux += 32f)
+            {
+                Assert.Equal(NavDistanceField.Unreachable,
+                    d2.DistanceAt(new Vector3(ux, 0f, 300f + NavDistanceField.OriginAboveFloor)));
+            }
+        }
+
+        // Case 3: Mid-shaft SuperContents.Lava layer at Z=125..150 -> 0 drop edges admitted!
+        {
+            CollisionWorld colLava = BuildDropShaftWorld(upperMaxX: -16f, midLiquidContents: SuperContents.Lava);
+            NavField fLava = NavFieldBaker.Bake(colLava, "w17_shaft_lava", colLava.GetGeometryHash());
+            NavDistanceField dLava = NavDistanceField.Build(fLava, lowerGoal);
+            Assert.Equal(NavDistanceField.Unreachable, dLava.DistanceAt(upperLedge));
+            Assert.Equal(NavDistanceField.Unreachable, dLava.DistanceAt(new Vector3(-64f, 0f, 300f + NavDistanceField.OriginAboveFloor)));
+        }
+
+        // Case 4: Mid-shaft SuperContents.Slime layer at Z=125..150 -> 0 drop edges admitted!
+        {
+            CollisionWorld colSlime = BuildDropShaftWorld(upperMaxX: -16f, midLiquidContents: SuperContents.Slime);
+            NavField fSlime = NavFieldBaker.Bake(colSlime, "w17_shaft_slime", colSlime.GetGeometryHash());
+            NavDistanceField dSlime = NavDistanceField.Build(fSlime, lowerGoal);
+            Assert.Equal(NavDistanceField.Unreachable, dSlime.DistanceAt(upperLedge));
+            Assert.Equal(NavDistanceField.Unreachable, dSlime.DistanceAt(new Vector3(-64f, 0f, 300f + NavDistanceField.OriginAboveFloor)));
+        }
+
+        // Case 5: Horizontal walk/jump across a floor bisected by a vertical curtain lethal trigger_hurt -> 0 crossing edges!
+        {
+            var colWalk = new CollisionWorld();
+            colWalk.AddBrush(Brush.FromBox(new Vector3(-192f, -192f, -32f), new Vector3(192f, 192f, 0f), SuperContents.Solid));
+            colWalk.BuildGrid();
+            var curtainHurt = new List<Entity>
+            {
+                new()
+                {
+                    ClassName = "trigger_hurt",
+                    AbsMin = new Vector3(8f, -192f, 40f),
+                    AbsMax = new Vector3(24f, 192f, 256f),
+                    Dmg = 1000f,
+                    Active = MapMover.ActiveActive,
+                },
+            };
+            NavField fWalk = NavFieldBaker.Bake(colWalk, "w17_walk_hurt", colWalk.GetGeometryHash(), curtainHurt);
+            NavDistanceField dWalk = NavDistanceField.Build(fWalk, new Vector3(96f, 0f, NavDistanceField.OriginAboveFloor));
+            Assert.Equal(NavDistanceField.Unreachable, dWalk.DistanceAt(new Vector3(-64f, 0f, NavDistanceField.OriginAboveFloor)));
+        }
+    }
+
+    [Fact]
+    public void Wave17_G1_SettledGrateFloorLookupParity_SyntheticAndXoylent()
+    {
+        // Part A — Synthetic slatted-grate fixture matching xoylent's exact dimensions:
+        // Solid sub-floor at Z=586, slatted metal grate bars at Z=636..640 with gaps directly at the 32-qu
+        // column centers (X = -32, 0, +32) so the 0-width point bake probe slips between bars to FloorZ=586
+        // while the 32x32 player hull settles cleanly onto the grate at floor Z=640 (standing origin Z=664).
+        var col = new CollisionWorld();
+        col.AddBrush(Brush.FromBox(new Vector3(-160f, -128f, 554f), new Vector3(160f, 128f, 586f), SuperContents.Solid));
+        // Grate slats placed 8..12 qu off each 32-qu cell center along X so every cell center X = 32*k is open
+        // to a 0-width point trace, while every 32x32 player hull [X-16, X+16] rests squarely on the slats at Z=640!
+        for (int cx = -128; cx <= 128; cx += 32)
+        {
+            col.AddBrush(Brush.FromBox(new Vector3(cx + 8f, -128f, 636f), new Vector3(cx + 12f, 128f, 640f), SuperContents.Solid));
+            col.AddBrush(Brush.FromBox(new Vector3(cx - 12f, -128f, 636f), new Vector3(cx - 8f, 128f, 640f), SuperContents.Solid));
+        }
+        col.BuildGrid();
+
+        NavField synthField = NavFieldBaker.Bake(col, "w17_slatted_grate", col.GetGeometryHash());
+        Assert.True(synthField.TrySampleBelow(new Vector3(-32f, 0f, 664f), out FloorSpan rawSpan));
+        Assert.Equal(586, rawSpan.FloorZ); // Confirms 0-width point bake hit sub-floor 586
+
+        Vector3 synthStart = new(-32f, 0f, 664f);
+        Vector3 synthGoal = new(0f, 0f, 664f);
+        NavDistanceField synthDist = NavDistanceField.Build(synthField, synthGoal);
+
+        float dSynth = synthDist.DistanceAt(synthStart);
+        Assert.InRange(dSynth, 31.9f, 32.1f);
+        Assert.True(synthDist.IsReachable(synthStart));
+        Assert.True(synthDist.TryGetPlannedEdge(synthStart, out _, out _, out Vector3 synthNext));
+        Assert.InRange(synthNext.Z, 663.5f, 664.5f);
+        // Embedded sub-grate query at Z=604 must NOT falsely match the grate top settled at Z=640 (origin 664).
+        Assert.Equal(NavDistanceField.Unreachable, synthDist.DistanceAt(new Vector3(-32f, 0f, 604f)));
+
+        // Part B — Real training-pool map `xoylent` metal grate (-32,-1152,664) -> (0,-1152,664):
+        string? evalData = ResolveEvalDataRoot();
+        if (evalData is null) return;
+
+        string tmpCache = Path.Combine(Path.GetTempPath(), $"va_w17_g1_grate_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmpCache);
+        try
+        {
+            string existingXoylent = "/home/tasual/projects/VortexArena/_scratch/navfields/xoylent.navfield";
+            if (File.Exists(existingXoylent))
+                File.Copy(existingXoylent, Path.Combine(tmpCache, "xoylent.navfield"), overwrite: true);
+
+            var src = new MapCourseSource(evalData, "xoylent", allowHeldOutForEvalOnly: false)
+            {
+                CacheDir = tmpCache,
+            };
+            MapCourseSource.PreparedMap? pm = src.Prepare("xoylent");
+            Assert.NotNull(pm);
+
+            Vector3 grateStart = new(-32f, -1152f, 664f);
+            Vector3 grateGoal = new(0f, -1152f, 664f);
+            NavDistanceField xoyDist = NavDistanceField.Build(pm!.Field, grateGoal);
+            float dGrate = xoyDist.DistanceAt(grateStart);
+            Assert.InRange(dGrate, 31.5f, 32.5f);
+            Assert.True(xoyDist.TryResolveSpanIndex(grateStart, out _));
+            Assert.True(xoyDist.TryGetPlannedEdge(grateStart, out _, out _, out Vector3 xoyNext));
+            Assert.InRange(xoyNext.Z, 660f, 668f);
+        }
+        finally
+        {
+            if (Directory.Exists(tmpCache)) Directory.Delete(tmpCache, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void Wave17_G1_GraphCacheInvalidation_AddBrushInvalidatesAndForeignWorldNeverPoisons()
+    {
+        Vector3 start = new(-192f, 0f, NavDistanceField.OriginAboveFloor);
+        Vector3 goal = new(192f, 0f, NavDistanceField.OriginAboveFloor);
+
+        // (a) world.AddBrush(...) MUST immediately invalidate the cached validated graph!
+        var world = new CollisionWorld();
+        world.AddBrush(Brush.FromBox(new Vector3(-256f, -192f, -32f), new Vector3(256f, 192f, 0f), SuperContents.Solid));
+        world.BuildGrid();
+
+        NavField field = NavFieldBaker.Bake(world, "w17_cache_inval", world.GetGeometryHash());
+        NavDistanceField distBefore = NavDistanceField.Build(field, goal);
+        Assert.InRange(distBefore.DistanceAt(start), 383.5f, 384.5f);
+
+        long verBefore = world.StaticGeometryVersion;
+        world.AddBrush(Brush.FromBox(new Vector3(-16f, -192f, 0f), new Vector3(16f, 192f, 256f), SuperContents.Solid));
+        Assert.NotEqual(verBefore, world.StaticGeometryVersion);
+
+        // Immediately after AddBrush (even without re-baking field), the blocked route MUST become Unreachable!
+        NavDistanceField distAfter = NavDistanceField.Build(field, goal);
+        Assert.Equal(NavDistanceField.Unreachable, distAfter.DistanceAt(start));
+
+        // (b) Passing a different explicit CollisionWorld MUST NEVER poison field's cached graph
+        //     (tested both before AND after field's own cached graph has been populated).
+        var openWorldA = new CollisionWorld();
+        openWorldA.AddBrush(Brush.FromBox(new Vector3(-256f, -192f, -32f), new Vector3(256f, 192f, 0f), SuperContents.Solid));
+        openWorldA.BuildGrid();
+
+        var walledWorldB = new CollisionWorld();
+        walledWorldB.AddBrush(Brush.FromBox(new Vector3(-256f, -192f, -32f), new Vector3(256f, 192f, 0f), SuperContents.Solid));
+        walledWorldB.AddBrush(Brush.FromBox(new Vector3(-16f, -192f, 0f), new Vector3(16f, 192f, 256f), SuperContents.Solid));
+        walledWorldB.BuildGrid();
+
+        // Sub-case b1: field1 already has a cached graph for openWorldA; query with foreign walledWorldB.
+        NavField field1 = NavFieldBaker.Bake(openWorldA, "w17_no_poison_1", openWorldA.GetGeometryHash());
+        var statsOpen1 = NavDistanceField.GetOrBuildGraphStats(field1);
+        var statsForeign1 = NavDistanceField.GetOrBuildGraphStats(field1, walledWorldB);
+        Assert.True(statsForeign1.Validated && statsForeign1.RejectedEdges > statsOpen1.RejectedEdges);
+        // field1's cached graph MUST still reflect openWorldA!
+        Assert.InRange(NavDistanceField.Build(field1, goal).DistanceAt(start), 383.5f, 384.5f);
+
+        // Sub-case b2: field2 has NO cached graph yet; first call passes foreign walledWorldB (both GetOrBuildGraphStats & RegisterWarps).
+        NavField field2 = NavFieldBaker.Bake(openWorldA, "w17_no_poison_2", openWorldA.GetGeometryHash());
+        var statsForeign2 = NavDistanceField.GetOrBuildGraphStats(field2, walledWorldB);
+        Assert.True(statsForeign2.Validated && statsForeign2.RejectedEdges > 0);
+        var emptyFeatures = new MapFeatures();
+        NavDistanceField.RegisterWarps(field2, emptyFeatures, walledWorldB);
+        // Subsequent Build(field2, goal) MUST build against openWorldA, NOT the foreign walledWorldB!
+        Assert.InRange(NavDistanceField.Build(field2, goal).DistanceAt(start), 383.5f, 384.5f);
+
+        // Multi-core determinism check (>= 512 spans triggers Parallel.For chunked workers):
+        // building two independent NavFields over the same large geometry must yield bit-identical edge counts & distances.
+        var bigCol = new CollisionWorld();
+        bigCol.AddBrush(Brush.FromBox(new Vector3(-512f, -512f, -32f), new Vector3(512f, 512f, 0f), SuperContents.Solid));
+        bigCol.AddBrush(Brush.FromBox(new Vector3(-16f, -320f, 0f), new Vector3(16f, 320f, 192f), SuperContents.PlayerClip));
+        bigCol.BuildGrid();
+        NavField bigA = NavFieldBaker.Bake(bigCol, "w17_det_a", bigCol.GetGeometryHash());
+        NavField bigB = NavFieldBaker.Bake(bigCol, "w17_det_b", bigCol.GetGeometryHash());
+        Assert.True(bigA.SpanCount >= 512, "determinism test must exercise multi-core worker path (>= 512 spans)");
+        var sA = NavDistanceField.GetOrBuildGraphStats(bigA);
+        var sB = NavDistanceField.GetOrBuildGraphStats(bigB);
+        Assert.Equal(sA.TotalSpans, sB.TotalSpans);
+        Assert.Equal(sA.AdmittedEdges, sB.AdmittedEdges);
+        Assert.Equal(sA.RejectedEdges, sB.RejectedEdges);
+        NavDistanceField dfA = NavDistanceField.Build(bigA, new Vector3(320f, 0f, NavDistanceField.OriginAboveFloor));
+        NavDistanceField dfB = NavDistanceField.Build(bigB, new Vector3(320f, 0f, NavDistanceField.OriginAboveFloor));
+        Assert.Equal(dfA.ReachedSpans, dfB.ReachedSpans);
+        Assert.Equal(dfA.Buffer, dfB.Buffer);
+        Assert.Equal(dfA.NextBuffer, dfB.NextBuffer);
+    }
+
+    [Fact]
     public void Wave17_G1_RealMaps_GraphBuildLatencyAndConnectivitySmoke()
     {
         string? evalData = ResolveEvalDataRoot();
@@ -308,8 +622,7 @@ public sealed class Wave17ValidatedNavEdgesTests
         string tmpCache = Path.Combine(Path.GetTempPath(), $"va_w17_g1_bench_{Guid.NewGuid():N}");
         Directory.CreateDirectory(tmpCache);
         string existingCache = "/home/tasual/projects/VortexArena/_scratch/navfields";
-        string[] heldOutMaps = { "dreamscape_r1", "fuse", "cupolaarena1", "revving", "Lumia2", "monstrosity_a6", "afterslime", "catharsis" };
-        string[] trainMaps = { "stormkeep", "xoylent" };
+        string[] trainMaps = { "stormkeep", "xoylent", "solarium", "runningman", "vorix", "courtfun" };
 
         void CopyCachedNavField(string map)
         {
@@ -320,7 +633,6 @@ public sealed class Wave17ValidatedNavEdgesTests
 
         try
         {
-            foreach (string map in heldOutMaps) CopyCachedNavField(map);
             foreach (string map in trainMaps) CopyCachedNavField(map);
 
             void CheckMap(MapCourseSource source, string mapName)
@@ -363,12 +675,6 @@ public sealed class Wave17ValidatedNavEdgesTests
                 Assert.True(goodAnchors == probed || goodAnchors >= probed - 2,
                     $"{mapName}: too few connected anchors ({goodAnchors}/{probed})");
             }
-
-            var hoSrc = new MapCourseSource(evalData, string.Join(",", heldOutMaps), allowHeldOutForEvalOnly: true)
-            {
-                CacheDir = tmpCache,
-            };
-            foreach (string map in heldOutMaps) CheckMap(hoSrc, map);
 
             var trSrc = new MapCourseSource(evalData, string.Join(",", trainMaps), allowHeldOutForEvalOnly: false)
             {

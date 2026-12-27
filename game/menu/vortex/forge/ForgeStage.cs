@@ -182,13 +182,14 @@ internal sealed partial class ForgeStage : SubViewportContainer
             return;
         _released = true;
         Shadows(false);
+        // Release the attached weapon (and its per-instance Relight overrides) BEFORE tearing down _body,
+        // because _gun is parented under _player.TagWeaponMarker inside _body's Skeleton3D subtree.
+        ReleaseGun();
         DisposeBodyMeshes(_body);
-        DisposeGunOverrides(_gun);
         if (_player is not null && IsInstanceValid(_player))
             _player.Free();
         _player = null;
         _body = null;
-        _gun = null;
         _mesh = null;
         _skeleton = null;
         if (_floor is not null && IsInstanceValid(_floor))
@@ -224,11 +225,24 @@ internal sealed partial class ForgeStage : SubViewportContainer
             Material = null;
             if (IsInstanceValid(canvasMat)) canvasMat.Dispose();
         }
+        // Disable Stretch before shrinking the child SubViewport so Godot accepts Size = Zero without warning.
+        Stretch = false;
         if (IsInstanceValid(View))
         {
             View.RenderTargetUpdateMode = SubViewport.UpdateMode.Disabled;
             View.Size = Vector2I.Zero;
         }
+    }
+
+    private void ReleaseGun()
+    {
+        DisposeGunOverrides(_gun);
+        if (_gun is not null && IsInstanceValid(_gun))
+        {
+            _gun.GetParent()?.RemoveChild(_gun);
+            _gun.Free();
+        }
+        _gun = null;
     }
 
     private static void DisposeBodyMeshes(Node3D? body)
@@ -238,12 +252,14 @@ internal sealed partial class ForgeStage : SubViewportContainer
         foreach (Node node in body.FindChildren("*", nameof(MeshInstance3D), true, false))
         {
             var mi = (MeshInstance3D)node;
+            if (!IsInstanceValid(mi))
+                continue;
             Mesh? m = mi.Mesh;
             Skin? skin = mi.Skin;
             mi.Mesh = null;
             mi.Skin = null;
-            if (m is not null && IsInstanceValid(m)) m.Dispose();
-            if (skin is not null && IsInstanceValid(skin)) skin.Dispose();
+            if (m is not null && IsInstanceValid(m) && !IqmBuilder.IsShared(m)) m.Dispose();
+            if (skin is not null && IsInstanceValid(skin) && !IqmBuilder.IsShared(skin)) skin.Dispose();
         }
     }
 
@@ -254,13 +270,17 @@ internal sealed partial class ForgeStage : SubViewportContainer
         foreach (Node node in gun.FindChildren("*", nameof(MeshInstance3D), true, false))
         {
             var mi = (MeshInstance3D)node;
+            if (!IsInstanceValid(mi))
+                continue;
             int count = mi.GetSurfaceOverrideMaterialCount();
+            int meshSurfaces = mi.Mesh is { } mesh && IsInstanceValid(mesh) ? mesh.GetSurfaceCount() : 0;
             for (int i = 0; i < count; i++)
             {
                 Material? ov = mi.GetSurfaceOverrideMaterial(i);
                 if (ov is not null)
                 {
-                    mi.SetSurfaceOverrideMaterial(i, null);
+                    if (i < meshSurfaces)
+                        mi.SetSurfaceOverrideMaterial(i, null);
                     if (IsInstanceValid(ov)) ov.Dispose();
                 }
             }
@@ -355,10 +375,14 @@ internal sealed partial class ForgeStage : SubViewportContainer
             previewMaterial: id => materials[id]
         );
         // Each change makes a new mesh of some twenty megabytes: let the old one go now, not when memory is next swept.
+        // Release _gun BEFORE DisposeBodyMeshes(_body) because _gun is a descendant of _body (under TagWeaponMarker);
+        // clearing _body's meshes first would strip _gun's Mesh and dispose the shared MD3 ArrayMesh, causing
+        // DisposeGunOverrides to call SetSurfaceOverrideMaterial on a 0-surface instance.
+        ReleaseGun();
         DisposeBodyMeshes(_body);
-        DisposeGunOverrides(_gun);
-        _player?.Free();
-        _gun = null;
+        if (_player is not null && IsInstanceValid(_player))
+            _player.Free();
+        _player = null;
         _mesh = mesh;
         _body = body;
         _reach = Math.Clamp(6 + mesh.Positions.Max(p => new System.Numerics.Vector2(p.X, p.Y).Length()), 34, 50);
@@ -414,8 +438,7 @@ internal sealed partial class ForgeStage : SubViewportContainer
 
     public void Arm(string weapon)
     {
-        DisposeGunOverrides(_gun);
-        _gun?.Free();
+        ReleaseGun();
         Weapon = weapon;
         _gun =
             weapon == ""
@@ -442,7 +465,9 @@ internal sealed partial class ForgeStage : SubViewportContainer
         foreach (var node in gun.FindChildren("*", nameof(MeshInstance3D), true, false))
         {
             var mesh = (MeshInstance3D)node;
-            for (int i = 0; i < mesh.Mesh.GetSurfaceCount(); i++)
+            if (mesh.Mesh is not { } m)
+                continue;
+            for (int i = 0; i < m.GetSurfaceCount(); i++)
             {
                 if (mesh.GetActiveMaterial(i) is not ShaderMaterial old)
                     continue;

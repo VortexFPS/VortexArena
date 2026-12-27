@@ -95,6 +95,7 @@ public partial class ConsoleOverlay : CanvasLayer
     private Action<string>? _cvarChangedSub;     // CvarService.Changed handler watching `developer`
     private int _renderedDeveloper = -1;         // dev level the scrollback was last rendered at
     private bool _eatEscapeRelease;              // true between the Escape press we consumed and its matching release
+    private bool _exiting;                       // suppresses deferred log appends once tree teardown begins
 
     // Last applied style, so the per-frame refresh only touches the theme when something actually changed.
     private int _styledFontPx = -1;
@@ -127,8 +128,14 @@ public partial class ConsoleOverlay : CanvasLayer
         RebuildScrollback();
     }
 
+    public override void _EnterTree()
+    {
+        _exiting = false;
+    }
+
     public override void _ExitTree()
     {
+        _exiting = true;
         if (_logSubscription != null)
         {
             Log.EntryRecorded -= _logSubscription;
@@ -139,6 +146,8 @@ public partial class ConsoleOverlay : CanvasLayer
             _cvars.Changed -= _cvarChangedSub;
             _cvarChangedSub = null;
         }
+        if (_output != null && GodotObject.IsInstanceValid(_output))
+            _output.Clear();
         SaveHistory();
     }
 
@@ -1386,8 +1395,12 @@ public partial class ConsoleOverlay : CanvasLayer
     /// level if it would be visible. Deferred because logs may be emitted off the main thread / mid-frame.</summary>
     private void OnLogEntry(LogEntry entry)
     {
+        if (_exiting)
+            return;
         Callable.From(() =>
         {
+            if (_exiting)
+                return;
             int dev = CurrentDeveloper();
             if (!Log.IsVisibleAt(entry.Level, dev))
                 return;
@@ -1403,7 +1416,7 @@ public partial class ConsoleOverlay : CanvasLayer
     /// switching from 0 → 1 reveals previously buffered Trace lines; switching back hides them.</summary>
     private void RebuildScrollback()
     {
-        if (_output == null || !GodotObject.IsInstanceValid(_output))
+        if (_exiting || _output == null || !GodotObject.IsInstanceValid(_output))
             return;
         int dev = CurrentDeveloper();
         if (dev == _renderedDeveloper && _output.GetParagraphCount() > 0)
@@ -1413,7 +1426,7 @@ public partial class ConsoleOverlay : CanvasLayer
                      "[color=#888888] for a hint, [/color][color=#cccccc]search <words>[/color]" +
                      "[color=#888888] to find a setting, [/color][color=#cccccc]`[/color]" +
                      "[color=#888888] to close. developer = [/color][color=#cccccc]" + dev.ToString() +
-                     "[color=#888888].[/color]");
+                     "[/color][color=#888888].[/color]");
         foreach (LogEntry e in Log.BufferSnapshot())
         {
             if (!Log.IsVisibleAt(e.Level, dev))
@@ -1484,9 +1497,13 @@ public partial class ConsoleOverlay : CanvasLayer
 
     private void AppendBuffer(string bbcode)
     {
-        if (_output == null || !GodotObject.IsInstanceValid(_output))
+        if (_exiting || _output == null || !GodotObject.IsInstanceValid(_output))
             return; // a deferred log line raced node teardown
-        _output.AppendText(LiftColors(bbcode) + "\n");
+        // Balance every [color] tag within its own paragraph before appending so Godot 4.6.x's
+        // RemoveParagraph(0) never has to reparent nested items out of an open cross-paragraph ItemColor
+        // (which strands siblings via subitems.clear() and leaks RichTextLabel::Item RIDs at exit).
+        string balanced = Log.BalanceColorTagsPerLine(LiftColors(bbcode));
+        _output.AppendText(balanced + "\n");
         while (_output.GetParagraphCount() > MaxParagraphs)
             _output.RemoveParagraph(0);
     }

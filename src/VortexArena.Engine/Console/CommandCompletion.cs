@@ -34,6 +34,10 @@ public readonly record struct CompletionOutcome(string Line, int Caret, IReadOnl
 ///     retyping it (<see cref="AppendCvarValue"/>).</item>
 /// </list>
 ///
+/// <para>Beyond DP: <see cref="Cycle"/> steps through an ambiguous result on repeated Tab / Shift+Tab, a cvar's
+/// argument completes to the values it takes (<see cref="CvarValueHints"/>), and <see cref="Ghost"/> supplies the
+/// faint suggestion drawn after the caret.</para>
+///
 /// <para>Two deliberate departures from DP. First, <c>bind</c>/<c>unbind</c> complete key names — DP has no such
 /// rule and falls through to matching key names against cvars, which finds nothing; this is a port addition, not
 /// parity. Second, a group with more than <see cref="CompactThreshold"/> matches is printed in DP's packed
@@ -82,6 +86,10 @@ public sealed class CommandCompletion
     /// <c>cl.scores[].name</c>). Null / empty at the menu, where there is nobody to complete.</summary>
     public Func<IReadOnlyList<string>>? NickNames { get; set; }
 
+    /// <summary>Host hook: gametype short names, for <c>gametype</c>/<c>lsmaps</c>. Null → those fall back to
+    /// generic name completion.</summary>
+    public Func<IReadOnlyList<string>>? GametypeNames { get; set; }
+
     /// <param name="interp">The command buffer whose commands + aliases are completed.</param>
     /// <param name="cvars">The cvar store whose names are completed (and whose values/help are printed).</param>
     /// <param name="builtins">Interpreter builtins (<c>set</c>, <c>exec</c>, …) — handled inside the dispatch
@@ -105,6 +113,7 @@ public sealed class CommandCompletion
     {
         line ??= "";
         caret = Math.Clamp(caret, 0, line.Length);
+        _matches = Array.Empty<string>();
 
         // DP: walk back to the nearest delimiter; everything from there to the caret is the token to complete.
         int pos = caret;
@@ -116,16 +125,18 @@ public sealed class CommandCompletion
         string tail = line[caret..];        // chars after the cursor, restored onto the end (DP's s2)
 
         // ---- argument completion: first or second argument of commands with known argument catalogs ----
-        int space = line.IndexOf(' ', StringComparison.Ordinal);
+        // The command is the first word of the `;`-separated part the caret is in, not of the whole line.
+        int segment = SegmentStart(line, caret);
+        int space = line.IndexOf(' ', segment);
         if (space >= 0 && pos == space + 1)
         {
-            string command = line[..space];
+            string command = line[segment..space];
             if (TryCompleteArgument(command, token, head, tail, out CompletionOutcome argResult))
                 return argResult;
         }
         else if (space >= 0 && pos > space + 1)
         {
-            string command = line[..space];
+            string command = line[segment..space];
             if (TryCompleteSecondArgument(command, line[(space + 1)..pos].Trim(), token, head, tail, out CompletionOutcome secondResult))
                 return secondResult;
         }
@@ -151,20 +162,134 @@ public sealed class CommandCompletion
             EmitGroup(output, commands, token, "command", 's',
                 n => FormatCommand(n));
             EmitGroup(output, variables, token, "variable", 's',
-                n => "  " + FormatCvar(n));
+                n => "  " + CvarFormatter.Format(_cvars, n));
             EmitGroup(output, aliases, token, "alias", 'e',    // DP: "aliases", so the plural suffix is "es"
                 n => $"  ^5{n}^7: {Ellipsis(_interp.Aliases[n], 100)}");
             EmitGroup(output, nicks, token, "nick", 's', n => "  " + n);
         }
 
         // The line advances to the longest prefix shared by EVERY match, across all four kinds.
-        string common = LongestCommonPrefix(commands.Concat(variables).Concat(aliases).Concat(nicks).ToList());
+        List<string> all = commands.Concat(variables).Concat(aliases).Concat(nicks).ToList();
+        Remember(all, head, tail);
+        string common = LongestCommonPrefix(all);
         string completed = common.Length >= token.Length ? common : token;
         if (total == 1)
             completed += ' ';                                   // DP appends a space after a unique completion
 
         string newLine = head + completed + tail;
         return new CompletionOutcome(newLine, head.Length + completed.Length, output);
+    }
+
+    // =============================================================================================
+    //  repeated Tab / Shift+Tab (a port addition — DP reprints the list)
+    // =============================================================================================
+
+    // What the last Complete call matched, so Cycle can step through it.
+    private IReadOnlyList<string> _matches = Array.Empty<string>();
+    private string _matchHead = "", _matchTail = "";
+
+    // The cycle in progress: the line and caret it last produced, and which match that was (-1 = none yet).
+    private string? _cycleLine;
+    private int _cycleCaret, _cycleIndex;
+
+    private void Remember(IReadOnlyList<string> matches, string head, string tail)
+    {
+        _matches = matches;
+        _matchHead = head;
+        _matchTail = tail;
+    }
+
+    /// <summary>
+    /// The Tab key. The first press is <see cref="Complete"/>: advance to the common prefix and list what
+    /// matched. Pressing again with the line untouched steps through those matches, backwards when
+    /// <paramref name="reverse"/> (Shift+Tab). Shift+Tab as the first press lists them and takes the last one.
+    /// Editing the line, or moving the caret, starts over.
+    /// </summary>
+    public CompletionOutcome Cycle(string line, int caret, bool reverse)
+    {
+        line ??= "";
+        IReadOnlyList<string> output = Array.Empty<string>();
+        if (_cycleLine != line || _cycleCaret != caret || _matches.Count < 2)
+        {
+            CompletionOutcome first = Complete(line, caret);
+            _cycleIndex = -1;
+            _cycleLine = first.Line;
+            _cycleCaret = first.Caret;
+            if (!reverse || _matches.Count < 2)
+                return first;
+            output = first.Output;
+        }
+
+        int count = _matches.Count;
+        _cycleIndex = reverse
+            ? (_cycleIndex <= 0 ? count - 1 : _cycleIndex - 1)
+            : (_cycleIndex + 1) % count;
+        string match = _matches[_cycleIndex];
+        _cycleLine = _matchHead + match + _matchTail;
+        _cycleCaret = _matchHead.Length + match.Length;
+        return new CompletionOutcome(_cycleLine, _cycleCaret, output);
+    }
+
+    // =============================================================================================
+    //  the faint suggestion after the caret (a port addition)
+    // =============================================================================================
+
+    /// <summary>
+    /// The rest of the line the user is probably typing, or "" for none. The newest history line that starts
+    /// with what is typed wins; otherwise the shortest command, cvar or alias name (or cvar name after
+    /// <c>set</c> and friends) that does. Only offered with the caret at the end of the line, because that is
+    /// the only place it could be drawn and accepted.
+    /// </summary>
+    public string Ghost(string line, int caret, IReadOnlyList<string>? history)
+    {
+        if (string.IsNullOrWhiteSpace(line) || caret != line.Length)
+            return "";
+
+        if (history is not null)
+            for (int i = history.Count - 1; i >= 0; i--)
+                if (history[i].Length > line.Length && Prefix(history[i], line))
+                    return history[i][line.Length..];
+
+        int segment = SegmentStart(line, caret);
+        string text = line[segment..];
+        int space = text.IndexOf(' ');
+        IEnumerable<string> names;
+        if (space < 0)
+            names = _interp.CommandNames.Concat(_builtins).Concat(_cvars.Names).Concat(_interp.Aliases.Keys);
+        else if (CvarCommands.Contains(text[..space], StringComparer.OrdinalIgnoreCase)
+                 && text.IndexOf(' ', space + 1) < 0)
+            names = _cvars.Names;
+        else
+            return "";
+
+        string token = text[(space + 1)..];
+        if (token.Length < 2)
+            return "";              // one letter matches hundreds of names; a guess would only flicker
+        string? best = null;
+        foreach (string name in names)
+            if (name.Length > token.Length && Prefix(name, token)
+                && (best is null || name.Length < best.Length
+                    || (name.Length == best.Length && string.CompareOrdinal(name, best) < 0)))
+                best = name;
+        return best is null ? "" : best[token.Length..];
+    }
+
+    /// <summary>Where the command containing <paramref name="caret"/> starts: after the last <c>;</c> outside
+    /// quotes, and any spaces that follow it.</summary>
+    private static int SegmentStart(string line, int caret)
+    {
+        int start = 0;
+        bool quoted = false;
+        for (int i = 0; i < caret; i++)
+        {
+            if (line[i] == '"')
+                quoted = !quoted;
+            else if (line[i] == ';' && !quoted)
+                start = i + 1;
+        }
+        while (start < caret && line[start] == ' ')
+            start++;
+        return start;
     }
 
     /// <summary>
@@ -233,14 +358,6 @@ public sealed class CommandCompletion
         return help.Length > 0 ? $"  ^2{name}^7: {help}" : $"  ^2{name}^7";
     }
 
-    /// <summary>DP <c>Cvar_PrintHelp</c>'s line: <c>^3name^7 is "value" ["default"] description</c>.</summary>
-    private string FormatCvar(string name)
-    {
-        string desc = _cvars.GetDescription(name);
-        string line = $"^3{name}^7 is \"{_cvars.GetString(name)}^7\" [\"{_cvars.GetDefault(name)}^7\"]";
-        return desc.Length > 0 ? line + " " + desc : line;
-    }
-
     // =============================================================================================
     //  argument completion (DP's con_completion_<command> block)
     // =============================================================================================
@@ -257,6 +374,20 @@ public sealed class CommandCompletion
     /// <summary>Commands whose first argument is a key name. A port addition: DP has no key completion, and its
     /// generic fallback matches <c>MOUSE1</c> against cvar names, which never hits.</summary>
     private static readonly string[] KeyCommands = { "bind", "unbind" };
+
+    /// <summary>Commands whose first argument is a cvar name, and whose second is a value for it.</summary>
+    private static readonly string[] CvarCommands =
+        { "set", "seta", "setp", "set_temp", "seta_temp", "cvar", "cvar_reset", "unset", "toggle", "cycle",
+          "inc", "dec", "settemp", "sendcvar", "addtolist", "removefromlist" };
+
+    /// <summary>Those of <see cref="CvarCommands"/> that take no value after the name.</summary>
+    private static readonly string[] CvarNameOnlyCommands = { "cvar_reset", "unset", "sendcvar" };
+
+    /// <summary>Commands and cvars whose value is a gametype's short name.</summary>
+    private static readonly string[] GametypeCommands = { "gametype", "g_gametype", "lsmaps", "maps", "listmaps" };
+
+    /// <summary>The prefixes that carry another command as their first argument (<c>vcall gotomap …</c>).</summary>
+    private static readonly string[] VoteCommands = { "vcall", "vdo", "rcon" };
 
     private bool TryCompleteArgument(string command, string token, string head, string tail,
         out CompletionOutcome result)
@@ -299,7 +430,27 @@ public sealed class CommandCompletion
             return true;
         }
 
-        return false;   // no argument rule — fall through to generic name completion
+        if (GametypeCommands.Contains(command, StringComparer.OrdinalIgnoreCase) && GametypeNames is not null)
+        {
+            result = CompleteFromList(GametypeNames(), token, head, tail, "gametype");
+            return true;
+        }
+
+        if (command.Equals("unalias", StringComparison.OrdinalIgnoreCase)
+            || command.Equals("aliaslist", StringComparison.OrdinalIgnoreCase))
+        {
+            result = CompleteFromList(_interp.Aliases.Keys.ToList(), token, head, tail, "alias", "aliases");
+            return true;
+        }
+
+        if (CvarCommands.Contains(command, StringComparer.OrdinalIgnoreCase))
+        {
+            result = CompleteFromList(_cvars.Names, token, head, tail, "variable",
+                describe: n => "  " + CvarFormatter.Format(_cvars, n));
+            return true;
+        }
+
+        return TryCompleteCvarValue(command, token, head, tail, out result);   // no argument rule — fall through to generic name completion
     }
 
     private bool TryCompleteSecondArgument(string command, string firstArg, string token, string head, string tail,
@@ -314,19 +465,78 @@ public sealed class CommandCompletion
             result = CompleteFromList(MapNames(), token, head, tail, "map");
             return true;
         }
-        return false;
+        if (VoteCommands.Contains(command, StringComparer.OrdinalIgnoreCase) && !firstArg.Contains(' '))
+        {
+            if (MapNames is not null
+                && (firstArg.Equals("gotomap", StringComparison.OrdinalIgnoreCase)
+                    || firstArg.Equals("nextmap", StringComparison.OrdinalIgnoreCase)
+                    || AlwaysMapCommands.Contains(firstArg, StringComparer.OrdinalIgnoreCase)))
+            {
+                result = CompleteFromList(MapNames(), token, head, tail, "map");
+                return true;
+            }
+            if (GametypeNames is not null && firstArg.Equals("gametype", StringComparison.OrdinalIgnoreCase))
+            {
+                result = CompleteFromList(GametypeNames(), token, head, tail, "gametype");
+                return true;
+            }
+        }
+        return CvarCommands.Contains(command, StringComparer.OrdinalIgnoreCase)
+               && !CvarNameOnlyCommands.Contains(command, StringComparer.OrdinalIgnoreCase)
+               && TryCompleteCvarValue(firstArg, token, head, tail, out result);
+    }
+
+    /// <summary>
+    /// Complete the value after a cvar's name to the values it takes, each listed with its meaning when the help
+    /// string gives one. A private cvar offers nothing: its value must not be put on screen.
+    /// </summary>
+    private bool TryCompleteCvarValue(string cvar, string token, string head, string tail, out CompletionOutcome result)
+    {
+        result = default;
+        if (!_cvars.Has(cvar) || head.EndsWith('"') || head.EndsWith('\''))
+            return false;
+        if (_cvars.IsPrivate(cvar))
+        {
+            result = new CompletionOutcome(head + token + tail, head.Length + token.Length, Array.Empty<string>());
+            return true;
+        }
+        if (GametypeCommands.Contains(cvar, StringComparer.OrdinalIgnoreCase) && GametypeNames is not null)
+        {
+            result = CompleteFromList(GametypeNames(), token, head, tail, "gametype");
+            return true;
+        }
+
+        string current = _cvars.GetString(cvar), initial = _cvars.GetDefault(cvar);
+        var meanings = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var values = new List<string>();
+        foreach (CvarValueHint hint in CvarValueHints.For(current, initial, _cvars.GetDescription(cvar)))
+        {
+            var notes = new List<string>();
+            if (hint.Meaning.Length > 0)
+                notes.Add(hint.Meaning);
+            if (hint.Value == current)
+                notes.Add("^2current^7");
+            if (hint.Value == initial)
+                notes.Add("^8default^7");
+            string typed = hint.Value.IndexOfAny(new[] { ' ', ';' }) >= 0 ? $"\"{hint.Value}\"" : hint.Value;
+            values.Add(typed);
+            meanings[typed] = $"  ^3{typed}^7  {string.Join(", ", notes)}";
+        }
+        result = CompleteFromList(values, token, head, tail, "value", describe: v => meanings[v], sort: false);
+        return true;
     }
 
     /// <summary>Complete a token against a flat candidate list (map names, key names): the same
     /// common-prefix + list-on-ambiguity behaviour the generic path has.</summary>
-    private CompletionOutcome CompleteFromList(IReadOnlyList<string> candidates, string token,
-        string head, string tail, string noun)
+    private CompletionOutcome CompleteFromList(IEnumerable<string> candidates, string token,
+        string head, string tail, string noun, string? plural = null, Func<string, string>? describe = null,
+        bool sort = true)
     {
         var output = new List<string>();
-        List<string> matches = candidates.Where(n => Prefix(n, token))
-                                         .Distinct(StringComparer.OrdinalIgnoreCase)
-                                         .OrderBy(n => n, StringComparer.OrdinalIgnoreCase)
-                                         .ToList();
+        IEnumerable<string> found = candidates.Where(n => Prefix(n, token))
+                                              .Distinct(StringComparer.OrdinalIgnoreCase);
+        List<string> matches = (sort ? found.OrderBy(n => n, StringComparer.OrdinalIgnoreCase) : found).ToList();
+        Remember(matches, head, tail);
         if (matches.Count == 0)
             return new CompletionOutcome(head + token + tail, head.Length + token.Length, output);
 
@@ -337,9 +547,11 @@ public sealed class CommandCompletion
         }
         else
         {
-            output.Add($"^5{matches.Count}^7 possible {noun}{(matches.Count > 1 ? "s" : "")}:");
-            foreach (string row in Columns(matches.Take(MaxListed).ToList(), LineWidth))
-                output.Add(row);
+            output.Add($"^5{matches.Count}^7 possible {plural ?? noun + "s"}:");
+            if (describe is not null && matches.Count <= CompactThreshold)
+                output.AddRange(matches.Select(describe));
+            else
+                output.AddRange(Columns(matches.Take(MaxListed).ToList(), LineWidth));
             if (matches.Count > MaxListed)
                 output.Add($"^8…and {matches.Count - MaxListed} more^7");
             string common = LongestCommonPrefix(matches);
@@ -405,6 +617,7 @@ public sealed class CommandCompletion
             var all = new List<string>(dirs.Count + files.Count);
             all.AddRange(dirs);
             all.AddRange(files);
+            Remember(all, head, tail);
             string common = LongestCommonPrefix(all);
             completed = common.Length >= token.Length ? common : token;
         }
@@ -434,7 +647,7 @@ public sealed class CommandCompletion
             end++;
 
         string name = line[start..end];
-        if (name.Length == 0 || !_cvars.Has(name))
+        if (name.Length == 0 || !_cvars.Has(name) || _cvars.IsPrivate(name))
             return new CompletionOutcome(line, caret, Array.Empty<string>());
 
         string value = _cvars.GetString(name);

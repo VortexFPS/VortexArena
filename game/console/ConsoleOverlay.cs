@@ -63,6 +63,23 @@ public partial class ConsoleOverlay : CanvasLayer
     private Label _prompt = null!;
     private ConsoleLineEdit _input = null!;
     private Label _version = null!;
+    private Button _jumpButton = null!;
+    private Button _copyButton = null!;
+    private readonly List<Button> _buttons = new();
+
+    /// <summary>Whether the view follows new output or is frozen where the user scrolled to.</summary>
+    private readonly ConsoleScrollState _scroll = new(MaxParagraphs);
+    private bool _movingScroll;                  // true while WE move the scrollbar, so it is not taken for the user
+    private double _jumpProgress = -1;           // 0..1 during the smooth jump to the bottom, otherwise negative
+    private double _jumpFrom;
+    private double _copiedLeft;                  // seconds "Copied!" stays on the copy button
+    private const double JumpSeconds = 0.18;
+    private const double CopiedSeconds = 1.5;
+    private const string CopyCaption = "Copy Log";
+
+    // What the ghost suggestion was last worked out for, so it is only looked up when the line changes.
+    private string _ghostLine = "";
+    private int _ghostCaret = -1;
 
     private ConfigInterpreter? _interp;
     private CvarService? _cvars;
@@ -227,6 +244,7 @@ public partial class ConsoleOverlay : CanvasLayer
     {
         completion.MapNames = () => MapList.Available();
         completion.KeyNames = () => BindInput.CompletionKeyNames;
+        completion.GametypeNames = () => VortexArena.Common.Gameplay.GameTypes.MenuVisible.Select(g => g.NetName).ToList();
         completion.NickNames = () => MenuCommand.PlayerNames?.Invoke() ?? Array.Empty<string>();
         completion.FileSearch = glob =>
         {
@@ -1088,9 +1106,25 @@ public partial class ConsoleOverlay : CanvasLayer
             ScrollFollowing = true,
             SelectionEnabled = true,
             FocusMode = Control.FocusModeEnum.None,    // never steal focus from the input line
-            SizeFlagsVertical = Control.SizeFlags.ExpandFill,
         };
-        vbox.AddChild(_output);
+        _output.SetAnchorsPreset(Control.LayoutPreset.FullRect);
+        _output.GetVScrollBar().ValueChanged += OnScrollbarMoved;
+
+        // The scrollback and the jump button floating over its bottom-right corner share one cell of the column.
+        var outputArea = new Control { Name = "ConsoleOutputArea", SizeFlagsVertical = Control.SizeFlags.ExpandFill };
+        outputArea.MouseFilter = Control.MouseFilterEnum.Pass;
+        vbox.AddChild(outputArea);
+        outputArea.AddChild(_output);
+
+        _jumpButton = MakeButton("ConsoleJump", _scroll.BadgeText, "Go to the newest line and follow new output (Ctrl+End)",
+            JumpToBottom, prominent: true);
+        _jumpButton.Visible = false;
+        _jumpButton.SetAnchorsPreset(Control.LayoutPreset.BottomRight);
+        _jumpButton.GrowHorizontal = Control.GrowDirection.Begin;
+        _jumpButton.GrowVertical = Control.GrowDirection.Begin;
+        _jumpButton.OffsetRight = -20f;            // clear of the scrollbar
+        _jumpButton.OffsetBottom = -6f;
+        outputArea.AddChild(_jumpButton);
 
         // DP draws the `]` as part of the edit line itself (key_line[0]); here it is its own label so the
         // LineEdit's own editing (caret motion, select-all, clipboard) never has to step around it.
@@ -1127,12 +1161,74 @@ public partial class ConsoleOverlay : CanvasLayer
         };
         inputRow.AddChild(_input);
 
-        // DP draws `engineversion` in red on the console's LAST line, below the input (Con_DrawConsole).
+        // DP draws `engineversion` in red on the console's LAST line, below the input (Con_DrawConsole). The
+        // action buttons use the empty left end of that line.
+        var footer = new HBoxContainer { Name = "ConsoleFooter" };
+        footer.AddThemeConstantOverride("separation", 6);
+        vbox.AddChild(footer);
+        _copyButton = MakeButton("ConsoleCopyLog", CopyCaption, "Copy the whole console log, without colour codes", CopyLog);
+        footer.AddChild(_copyButton);
+        footer.AddChild(MakeButton("ConsoleOpenData", "Open Data Dir",
+            "Open the folder holding your config, logs, screenshots and demos", OpenDataDir));
+        footer.AddChild(MakeButton("ConsoleClear", "Clear", "Clear the console (Ctrl+L)", Clear));
+
         _version = new Label { Name = "ConsoleVersion", Text = "VortexArena " + VortexArena.Common.BuildInfo.Version };
         _version.HorizontalAlignment = HorizontalAlignment.Right;
         _version.AddThemeColorOverride("font_color", new Color(1f, 0.25f, 0.25f, 0.85f));
         _version.MouseFilter = Control.MouseFilterEnum.Ignore;
-        vbox.AddChild(_version);
+        _version.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
+        _version.ClipText = true;
+        footer.AddChild(_version);
+    }
+
+    /// <summary>A small flat console button. It never takes keyboard focus, so the input line keeps it.</summary>
+    private Button MakeButton(string name, string text, string tooltip, Action pressed, bool prominent = false)
+    {
+        var button = new Button
+        {
+            Name = name,
+            Text = text,
+            TooltipText = tooltip,
+            FocusMode = Control.FocusModeEnum.None,
+        };
+        var accent = new Color(0.36f, 0.78f, 1f);
+        StyleBoxFlat Box(float fill)
+        {
+            var box = new StyleBoxFlat
+            {
+                BgColor = prominent ? new Color(0.05f, 0.12f + fill * 0.3f, 0.22f + fill * 0.4f, 0.94f) : new Color(accent, fill),
+                BorderColor = new Color(accent, prominent ? 0.8f : 0.25f),
+            };
+            box.SetBorderWidthAll(1);
+            box.SetCornerRadiusAll(3);
+            box.ContentMarginLeft = box.ContentMarginRight = prominent ? 10f : 7f;
+            box.ContentMarginTop = box.ContentMarginBottom = prominent ? 4f : 0f;
+            return box;
+        }
+        button.AddThemeStyleboxOverride("normal", Box(0.06f));
+        button.AddThemeStyleboxOverride("hover", Box(0.22f));
+        button.AddThemeStyleboxOverride("pressed", Box(0.36f));
+        foreach (string state in new[] { "font_color", "font_hover_color", "font_pressed_color" })
+            button.AddThemeColorOverride(state, prominent ? new Color(0.75f, 0.93f, 1f) : new Color(0.68f, 0.8f, 0.92f));
+        button.Pressed += pressed;
+        _buttons.Add(button);
+        return button;
+    }
+
+    /// <summary>Put the whole log on the clipboard as plain text, and say so on the button for a moment.</summary>
+    private void CopyLog()
+    {
+        DisplayServer.ClipboardSet(Log.StripColors(BuildScrollbackText()));
+        _copyButton.Text = "Copied!";
+        _copiedLeft = CopiedSeconds;
+    }
+
+    private void OpenDataDir()
+    {
+        string dir = UserPaths.BaseDir;
+        Error result = OS.ShellShowInFileManager(dir, openFolder: true);
+        if (result != Error.Ok)
+            Print($"could not open a file browser ({result}); your data directory is {dir}");
     }
 
     public override void _Process(double delta)
@@ -1146,6 +1242,33 @@ public partial class ConsoleOverlay : CanvasLayer
         // The conback layers scroll (scr_conscroll*), so while the console is up the background repaints every
         // frame. Closed, nothing here runs at all.
         _background.Advance(delta);
+        AdvanceJump(delta);
+        UpdateJumpButton();
+        RefreshGhost();
+        if (_copiedLeft > 0 && (_copiedLeft -= delta) <= 0)
+            _copyButton.Text = CopyCaption;
+    }
+
+    /// <summary>Look up the suggestion drawn after the caret, when the line or the caret has changed.</summary>
+    private void RefreshGhost()
+    {
+        string line = _input.Text;
+        int caret = _input.CaretColumn;
+        if (caret == _ghostCaret && line == _ghostLine)
+            return;
+        _ghostLine = line;
+        _ghostCaret = caret;
+        _input.SetGhost(_commands?.Completion.Ghost(line, caret, _history.Lines) ?? "");
+    }
+
+    /// <summary>Take the suggestion into the line. False when there is none, so the key does its usual job.</summary>
+    private bool AcceptGhost()
+    {
+        RefreshGhost();
+        if (_input.Ghost.Length == 0)
+            return false;
+        SetInputText(_input.Text + _input.Ghost);
+        return true;
     }
 
     /// <summary>
@@ -1186,6 +1309,8 @@ public partial class ConsoleOverlay : CanvasLayer
         // The version line is deliberately smaller — it is a watermark, not content.
         // (DP draws engineversion with the console's own font and size: DrawQ_String(..., con_textsize, FONT_CONSOLE).)
         ApplyFont(_version, "font", "font_size", mono, fontPx);
+        foreach (Button button in _buttons)
+            ApplyFont(button, "font", "font_size", mono, fontPx);
 
         // Tell the completion engine how wide the console is in characters, so its packed columns (DP
         // Con_DisplayList) wrap where the text actually wraps.
@@ -1356,7 +1481,8 @@ public partial class ConsoleOverlay : CanvasLayer
         MouseCapture.SetWantCapture(false);        // free the cursor for typing (focus-gated in MouseCapture)
         _input.Clear();
         RefreshStyle(force: true);
-        _output.ScrollToLine(Math.Max(0, _output.GetLineCount() - 1));
+        FollowOutput();
+        UpdateJumpButton();
         _input.GrabFocus();
     }
 
@@ -1370,6 +1496,7 @@ public partial class ConsoleOverlay : CanvasLayer
         ConsoleState.IsOpen = false;
         _output.Deselect();
         _input.ReleaseFocus();
+        SaveHistory();        // here as well as at exit, so a crash does not lose the session's commands
         // Want the cursor recaptured only if a match is live and not paused; otherwise leave it free (menu).
         // MouseCapture only actually grabs while the window is focused.
         MouseCapture.SetWantCapture(_shouldCaptureOnClose?.Invoke() ?? false);
@@ -1389,7 +1516,13 @@ public partial class ConsoleOverlay : CanvasLayer
     /// <summary>Clear the visible scrollback (the <c>clear</c> command). The Log buffer is preserved so
     /// reopening the console after `clear` still shows the history — matches DP's <c>con_clear</c> which
     /// scrolls past, not erases the journal.</summary>
-    public void Clear() => _output.Clear();
+    public void Clear()
+    {
+        _movingScroll = true;
+        _output.Clear();
+        _movingScroll = false;
+        FollowOutput();
+    }
 
     /// <summary>Live handler installed on <see cref="Log.EntryRecorded"/>: render the entry at the current dev
     /// level if it would be visible. Deferred because logs may be emitted off the main thread / mid-frame.</summary>
@@ -1421,7 +1554,7 @@ public partial class ConsoleOverlay : CanvasLayer
         int dev = CurrentDeveloper();
         if (dev == _renderedDeveloper && _output.GetParagraphCount() > 0)
             return; // nothing to do — already at this level and scrollback isn't empty
-        _output.Clear();
+        Clear();
         AppendBuffer("[color=#888888]VortexArena console. [/color][color=#cccccc]help[/color]" +
                      "[color=#888888] for a hint, [/color][color=#cccccc]search <words>[/color]" +
                      "[color=#888888] to find a setting, [/color][color=#cccccc]`[/color]" +
@@ -1459,7 +1592,6 @@ public partial class ConsoleOverlay : CanvasLayer
         return sb.ToString();
     }
 
-    /// <summary>Append one already-BBCode-formatted line, trimming the oldest paragraphs past the cap.</summary>
     /// <summary>
     /// gl_draw.c DrawQ_GetTextColor: every text colour is "colour * r_textcontrast + r_textbrightness" (0.8 and
     /// 0.2 in Xonotic), so ^0 black reads as a fifth grey and ^4 blue is not lost on the dark console. The
@@ -1495,6 +1627,7 @@ public partial class ConsoleOverlay : CanvasLayer
         return sb.ToString();
     }
 
+    /// <summary>Append one already-BBCode-formatted line, trimming the oldest paragraphs past the cap.</summary>
     private void AppendBuffer(string bbcode)
     {
         if (_exiting || _output == null || !GodotObject.IsInstanceValid(_output))
@@ -1504,8 +1637,38 @@ public partial class ConsoleOverlay : CanvasLayer
         // (which strands siblings via subitems.clear() and leaks RichTextLabel::Item RIDs at exit).
         string balanced = Log.BalanceColorTagsPerLine(LiftColors(bbcode));
         _output.AppendText(balanced + "\n");
-        while (_output.GetParagraphCount() > MaxParagraphs)
+        _scroll.OnAppended(balanced.AsSpan().Count('\n') + 1);
+        TrimScrollback();
+    }
+
+    /// <summary>
+    /// Drop the oldest lines past the cap. When the view is frozen the text being read must not move: lines are
+    /// only taken from above it, and the scroll offset is reduced by exactly their height.
+    /// </summary>
+    private void TrimScrollback()
+    {
+        int count = _output.GetParagraphCount();
+        if (!_scroll.TrimDue(count))
+            return;
+        VScrollBar bar = _output.GetVScrollBar();
+        double offset = bar.Value;
+        int firstVisible = _scroll.IsFrozen
+            ? ConsoleScrollState.FirstVisibleLine(count, offset, line => _output.GetParagraphOffset(line))
+            : 0;
+        int remove = _scroll.LinesToTrim(count, firstVisible);
+        if (remove <= 0)
+            return;
+
+        double removedHeight = _scroll.IsFrozen ? _output.GetParagraphOffset(remove) - _output.GetParagraphOffset(0) : 0;
+        _movingScroll = true;
+        for (int i = 0; i < remove; i++)
             _output.RemoveParagraph(0);
+        if (_scroll.IsFrozen)
+        {
+            _output.GetContentHeight();        // lays the text out again now, so the scrollbar has its new range
+            bar.Value = ConsoleScrollState.OffsetAfterTrim(offset, removedHeight);
+        }
+        _movingScroll = false;
     }
 
     // =============================================================================================
@@ -1525,32 +1688,80 @@ public partial class ConsoleOverlay : CanvasLayer
     /// <summary>Scroll the scrollback by <paramref name="lines"/> (negative = toward older text).</summary>
     private void ScrollLines(int lines)
     {
-        VScrollBar? bar = _output.GetVScrollBar();
-        if (bar is null)
+        _output.GetVScrollBar().Value += lines * LineHeight;      // OnScrollbarMoved freezes or resumes
+    }
+
+    /// <summary>One scrollback line's height in pixels, near enough for scroll steps.</summary>
+    private double LineHeight => Math.Max(1, _styledFontPx + 2);
+
+    /// <summary>
+    /// The scrollbar moved and it was the user's doing (wheel, drag, a paging key). Away from the bottom the view
+    /// freezes there; back at the bottom it follows again. Half a line of tolerance: the smallest step a user can
+    /// take is one line.
+    /// </summary>
+    private void OnScrollbarMoved(double value)
+    {
+        if (_movingScroll)
             return;
-        // Scrolling away from the bottom must stop the auto-follow, or the next printed line yanks the view back.
-        _output.ScrollFollowing = false;
-        bar.Value += lines * (_styledFontPx + 2);
-        if (bar.Value >= bar.MaxValue - bar.Page - 1.0)
-            _output.ScrollFollowing = true;    // back at the bottom: resume following new output
+        _jumpProgress = -1;
+        VScrollBar bar = _output.GetVScrollBar();
+        _scroll.OnScrolled(value, bar.MaxValue, bar.Page, LineHeight * 0.5);
+        if (_output.ScrollFollowing == _scroll.IsFrozen)
+            _output.ScrollFollowing = !_scroll.IsFrozen;
+    }
+
+    /// <summary>Go to the newest line at once and follow new output.</summary>
+    private void FollowOutput()
+    {
+        _jumpProgress = -1;
+        _scroll.Resume();
+        _movingScroll = true;
+        _output.ScrollFollowing = true;
+        _output.ScrollToLine(Math.Max(0, _output.GetLineCount() - 1));
+        VScrollBar bar = _output.GetVScrollBar();
+        bar.Value = bar.MaxValue;
+        _movingScroll = false;
+    }
+
+    /// <summary>The jump button: the same, but gliding there.</summary>
+    private void JumpToBottom()
+    {
+        _scroll.Resume();
+        _jumpFrom = _output.GetVScrollBar().Value;
+        _jumpProgress = 0;
+    }
+
+    private void AdvanceJump(double delta)
+    {
+        if (_jumpProgress < 0)
+            return;
+        _jumpProgress += delta / JumpSeconds;
+        if (_jumpProgress >= 1)
+        {
+            FollowOutput();
+            return;
+        }
+        VScrollBar bar = _output.GetVScrollBar();
+        _movingScroll = true;
+        bar.Value = ConsoleScrollState.JumpOffset(_jumpFrom, bar.MaxValue - bar.Page, _jumpProgress);
+        _movingScroll = false;
+    }
+
+    private void UpdateJumpButton()
+    {
+        if (_jumpButton.Visible != _scroll.IsFrozen)
+            _jumpButton.Visible = _scroll.IsFrozen;
+        if (_scroll.IsFrozen && _jumpButton.Text != _scroll.BadgeText)
+            _jumpButton.Text = _scroll.BadgeText;
     }
 
     /// <summary>DP Ctrl+Home / Ctrl+End: jump to the oldest / newest console text.</summary>
     private void ScrollToEnd(bool top)
     {
-        VScrollBar? bar = _output.GetVScrollBar();
-        if (bar is null)
-            return;
         if (top)
-        {
-            _output.ScrollFollowing = false;
-            bar.Value = bar.MinValue;
-        }
+            _output.GetVScrollBar().Value = 0;
         else
-        {
-            bar.Value = bar.MaxValue;
-            _output.ScrollFollowing = true;
-        }
+            FollowOutput();
     }
 
     // =============================================================================================
@@ -1562,7 +1773,7 @@ public partial class ConsoleOverlay : CanvasLayer
     /// was consumed (so Godot's <see cref="LineEdit"/> never also sees it).
     ///
     /// <para>Only the keys DP has AND Godot's LineEdit does not already implement are handled here. Word-wise
-    /// caret motion (Ctrl+Left/Right), Home/End, Ctrl+Backspace/Delete, select-all, copy/cut and undo are
+    /// caret motion (Ctrl+Left/Right), Home/End, Ctrl+Backspace/Delete, copy/cut and undo are
     /// native LineEdit behaviour that matches <c>Key_Parse_CommonKeys</c> closely enough to leave alone.
     /// DP's Insert-key overwrite mode has no LineEdit equivalent and is not reproduced.</para>
     /// </summary>
@@ -1574,6 +1785,10 @@ public partial class ConsoleOverlay : CanvasLayer
         if (ctrl && alt)
             return false;
         bool plain = !ctrl && !shift && !alt;
+
+        // At the end of the line, the keys that would move the caret right take the suggestion drawn there.
+        if ((plain && k.Keycode is Key.Right or Key.End || ctrl && !shift && k.Keycode == Key.E) && AcceptGhost())
+            return true;
 
         switch (k.Keycode)
         {
@@ -1616,15 +1831,34 @@ public partial class ConsoleOverlay : CanvasLayer
                 Apply(_commands?.Completion.AppendCvarValue(_input.Text, _input.CaretColumn));
                 return true;
             case Key.Tab when !alt:
-                Apply(_commands?.Completion.Complete(_input.Text, _input.CaretColumn));
+            case Key.Backtab when !alt:                 // what X11 sends for Shift+Tab
+                Apply(_commands?.Completion.Cycle(_input.Text, _input.CaretColumn,
+                    reverse: shift || k.Keycode == Key.Backtab));
                 return true;
 
             // ---- line editing DP has and LineEdit does not ----
             case Key.U when ctrl:                       // vi/readline ^u: discard the line
                 SetInputText("");
                 return true;
+            case Key.A when ctrl && shift:              // the native Ctrl+A, moved to make room for readline's
+                _input.SelectAll();
+                return true;
+            case Key.A when ctrl:                       // readline ^a: start of line
+                _input.Deselect();
+                _input.CaretColumn = 0;
+                return true;
+            case Key.E when ctrl:                       // readline ^e: end of line
+                _input.Deselect();
+                _input.CaretColumn = _input.Text.Length;
+                return true;
+            case Key.W when ctrl:                       // readline ^w: delete the word before the caret
+                SetInput(ConsoleLineEditing.DeleteWordBack(_input.Text, _input.CaretColumn));
+                return true;
+            case Key.K when ctrl:                       // readline ^k: delete to the end of the line
+                SetInput(ConsoleLineEditing.KillToEnd(_input.Text, _input.CaretColumn));
+                return true;
             case Key.Q when ctrl:                       // zsh ^q: park the line in history without running it
-                _history.Push(_input.Text);
+                Remember(_input.Text);
                 SetInputText("");
                 return true;
             case Key.L when ctrl:                       // readline ^l: clear the screen
@@ -1680,8 +1914,10 @@ public partial class ConsoleOverlay : CanvasLayer
 
         // DP Key_History_Push echoes the submitted line into the console buffer, so it survives a scrollback
         // rebuild and shows up in `condump` — hence Print (the Log buffer) rather than a direct append.
-        Print("^5]" + text);
-        _history.Push(text);
+        // Dim, so that what was typed does not compete with what came back.
+        FollowOutput();
+        Print("^5]^8" + Redact(text));
+        Remember(text);
 
         if (_interp == null)
         {
@@ -1697,6 +1933,13 @@ public partial class ConsoleOverlay : CanvasLayer
             Log.Severe($"error: {ex.Message}");
         }
     }
+
+    /// <summary>The line with the value of any private cvar (<c>rcon_password</c>) masked.</summary>
+    private string Redact(string line)
+        => _cvars is null ? line : ConsoleRedaction.Redact(line, _cvars.IsPrivate);
+
+    /// <summary>Add a line to the history, unless it carries a password: the history is saved to a file.</summary>
+    private void Remember(string line) => _history.Push(Redact(line) == line ? line : "");
 
     /// <summary>Put a history line into the input (null = the history had nothing to move to).</summary>
     private void Fetch(string? line)
@@ -1728,6 +1971,8 @@ public partial class ConsoleOverlay : CanvasLayer
     {
         if (outcome is not { } o)
             return;
+        if (o.Output.Count > 0)
+            FollowOutput();            // the list is the answer to a key just pressed; do not print it out of sight
         foreach (string line in o.Output)
             Print(line);
         _input.Text = o.Line;
@@ -1785,6 +2030,12 @@ public partial class ConsoleOverlay : CanvasLayer
         RefreshStyle(force: true);
     }
 
+    private void SetInput((string Text, int Caret) edit)
+    {
+        _input.Text = edit.Text;
+        _input.CaretColumn = edit.Caret;
+    }
+
     private void SetInputText(string s)
     {
         _input.Text = s;
@@ -1813,10 +2064,11 @@ public partial class ConsoleOverlay : CanvasLayer
 
     private void SaveHistory()
     {
-        if (_history.Count == 0)
-            return;
         try
         {
+            // With nothing to save, still empty an existing file: `history -c` has to stick.
+            if (_history.Count == 0 && !Godot.FileAccess.FileExists(HistoryPath))
+                return;
             using Godot.FileAccess f = Godot.FileAccess.Open(HistoryPath, Godot.FileAccess.ModeFlags.Write);
             f?.StoreString(_history.Save());
         }
@@ -1910,9 +2162,27 @@ public partial class ConsoleBackground : Control
         if (alpha3 > 0f && VortexArena.Game.Hud.TextureCache.Get("gfx/conback3") is { } back3)
             DrawLayer(back3, size, brightness, alpha3, Cvar("scr_conscroll3_x", 0f), Cvar("scr_conscroll3_y", 0f));
 
+        DrawEmblem(size, brightness, baseAlpha * Cvar("scr_conlogo_alpha", 0.12f));
+
         // A hairline at the bottom edge separates the drop-down from the game behind it. DP gets this for free
         // from the conback artwork's own border; ours has to survive the missing-art fallback too.
         DrawRect(new Rect2(0f, size.Y - 1f, size.X, 1f), new Color(0.5f, 0.6f, 0.75f, 0.55f));
+    }
+
+    /// <summary>
+    /// The Vortex Arena emblem as a faint watermark. Drawn on its own rather than baked into a conback layer,
+    /// because those are stretched to the window's shape (as in DP) and a logo inside one is distorted with it.
+    /// </summary>
+    private void DrawEmblem(Vector2 size, float brightness, float alpha)
+    {
+        if (alpha <= 0f || VortexArena.Game.Hud.TextureCache.GetFirst(
+                "res://branding/vortex-arena-emblem.svg", "res://branding/vortex-arena-1024.png") is not { } emblem)
+            return;
+        Vector2 tex = emblem.GetSize();
+        ConsoleRect at = ConsoleLogoLayout.Fit(size.X, size.Y, tex.X, tex.Y);
+        float b = Mathf.Clamp(brightness, 0f, 1f);
+        DrawTextureRect(emblem, new Rect2(at.X, at.Y, at.Width, at.Height), tile: false,
+            new Color(b, b, b, Mathf.Clamp(alpha, 0f, 1f)));
     }
 
     /// <summary>
@@ -1966,6 +2236,32 @@ public partial class ConsoleLineEdit : LineEdit
 {
     /// <summary>The console's key map. Returns true to consume the key.</summary>
     public Func<InputEventKey, bool>? HandleKey;
+
+    /// <summary>The suggested rest of the line, drawn faintly after the text ("" = none).</summary>
+    public string Ghost { get; private set; } = "";
+
+    private static readonly StringName FontName = "font";
+    private static readonly StringName FontSizeName = "font_size";
+
+    public void SetGhost(string ghost)
+    {
+        if (ghost == Ghost)
+            return;
+        Ghost = ghost;
+        QueueRedraw();
+    }
+
+    public override void _Draw()
+    {
+        // Once the text is wider than the box it scrolls, and its end is no longer where it is measured to be.
+        if (Ghost.Length == 0 || GetScrollOffset() != 0f)
+            return;
+        Font font = GetThemeFont(FontName);
+        int px = GetThemeFontSize(FontSizeName);
+        float x = font.GetStringSize(Text, HorizontalAlignment.Left, -1, px).X;
+        float baseline = (Size.Y - font.GetHeight(px)) * 0.5f + font.GetAscent(px);
+        DrawString(font, new Vector2(x, baseline), Ghost, HorizontalAlignment.Left, -1, px, new Color(1f, 1f, 1f, 0.3f));
+    }
 
     public override void _GuiInput(InputEvent @event)
     {

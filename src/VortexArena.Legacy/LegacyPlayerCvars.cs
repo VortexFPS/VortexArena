@@ -15,7 +15,7 @@ namespace VortexArena.Legacy;
 public static class LegacyPlayerCvars
 {
     private static readonly string[] Families =
-        { "cl_", "crosshair", "hud_", "chase_", "con_chat", "con_notify", "notification_", "g_waypointsprite_", "m_accelerate" };
+        { "cl_", "crosshair", "hud_", "con_chat", "con_notify", "notification_", "g_waypointsprite_", "m_accelerate" };
 
     private static readonly HashSet<string> Single = new(StringComparer.Ordinal)
     {
@@ -26,6 +26,7 @@ public static class LegacyPlayerCvars
         "con_closeontoggleconsole",
         "cl_movement_track_canjump", "cl_movement_errorcompensation", "cl_physics",
         "cl_allow_uidtracking", "cl_allow_uid2name", "cl_allow_uidranking",
+        "chase_back", "chase_up", "chase_overhead", "chase_pitchangle",
         "r_drawviewmodel", "r_drawexteriormodel", "r_bloom", "r_coronas", "r_coronas_occlusionquery", "r_motionblur", "r_damageblur",
         "r_drawparticles", "r_drawparticles_drawdistance", "r_drawdecals", "r_drawdecals_drawdistance", "r_textshadow",
         "r_sky", "r_water", "r_water_resolutionmultiplier",
@@ -65,6 +66,39 @@ public static class LegacyPlayerCvars
     /// <summary>What the player wears on a stock server while their own model is one that such a server lacks.</summary>
     public const string LegacyModel = "_cl_legacy_playermodel";
     public const string LegacySkin = "_cl_legacy_playerskin";
+
+    /// <summary>
+    /// Separate third-person toggle for stock Xonotic servers, decoupled from Vortex Arena's native
+    /// over-the-shoulder <c>chase_active</c> so enabling native third-person never breaks the view on a
+    /// legacy server, while still allowing legacy third-person to be configured in the menu and persisted.
+    /// </summary>
+    public const string LegacyChaseActive = "legacy_chase_active";
+
+    /// <summary>Whether <paramref name="name"/> is the player's legacy third-person toggle.</summary>
+    public static bool IsLegacyChase(string name) =>
+        name.Equals(LegacyChaseActive, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>Whether <paramref name="name"/> is the legacy session's <c>chase_active</c> cvar.</summary>
+    public static bool IsSessionChaseActive(string name) =>
+        name.Equals("chase_active", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>Copies the player's <see cref="LegacyChaseActive"/> into the session's <c>chase_active</c> (never native <c>chase_active</c>).</summary>
+    public static bool CopyChase(ICvarService player, ICvarService session)
+    {
+        if (!player.Has(LegacyChaseActive) || !session.Has("chase_active")) return false;
+        return Put(session, "chase_active", player.GetString(LegacyChaseActive));
+    }
+
+    /// <summary>
+    /// Copies a legacy session's <c>chase_active</c> change (e.g. pressing the third-person toggle bind or
+    /// running <c>chase_active 1</c> in the legacy console) back to <see cref="LegacyChaseActive"/> without
+    /// altering native <c>chase_active</c>.
+    /// </summary>
+    public static bool ReturnChase(ICvarService session, ICvarService player, string name)
+    {
+        if (!IsSessionChaseActive(name) || !session.Has(name) || !player.Has(LegacyChaseActive)) return false;
+        return Put(player, LegacyChaseActive, session.GetString(name));
+    }
 
     /// <summary>
     /// The model and skin to show on a stock server: the player's own pick, or, when that is a Player Forge

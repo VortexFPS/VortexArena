@@ -63,6 +63,7 @@ public static class ClientSettings
     {
         const CvarFlags save = CvarFlags.Save;
         c.Register("chase_active", "0", save, "third-person view: 0 looks through your character's eyes, 1 shows your character from behind");
+        c.Register(VortexArena.Legacy.LegacyPlayerCvars.LegacyChaseActive, "0", save, "third-person view on legacy Xonotic servers: 0 looks through your character's eyes, 1 shows your character from behind");
         c.Register("chase_back", "48", save, "how far behind you the third-person camera is, in game units (20 to 160 is useful)");
         c.Register("chase_up", "24", save, "how far above your eyes the third-person camera is, in game units (-10 to 80 is useful)");
         c.Register("chase_right", "18", save, "how far to the side of you the third-person camera is, in game units; 0 is straight behind, as in Xonotic");

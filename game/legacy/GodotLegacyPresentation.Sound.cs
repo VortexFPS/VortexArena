@@ -116,6 +116,7 @@ public sealed partial class GodotLegacyPresentation
     private bool StartVoice(int owner, int channel, string sample, QcVector origin, float volume, float attenuation, float startPosition, bool loop, float speed, bool isStatic)
     {
         if (_soundsThisFrame >= MaxSoundsPerFrame || !Finite(origin)) return false;
+        if (!isStatic && _audioFocusGuard.ShouldSuppress(sample, _audioWallTime, loop)) return false;
         long t0 = LegacyPerfLog.Stamp();
         if (!(volume > 0) || LoadSample(sample) is not { } stream) return false;
         stream = Decoded(stream, loop);
@@ -321,6 +322,7 @@ public sealed partial class GodotLegacyPresentation
     bool ILegacySound.Local(string sample, int channel, float volume)
     {
         if (_dpSound) return DpLocal(sample, channel, volume);
+        if (_audioFocusGuard.ShouldSuppress(sample, _audioWallTime, isLooping: false)) return false;
         if (_soundsThisFrame >= MaxSoundsPerFrame || LoadSample(sample) is not { } stream) return false;
         _soundsThisFrame++;
         AudioStreamPlayer? free = null;
@@ -341,6 +343,20 @@ public sealed partial class GodotLegacyPresentation
         free.Play();
         SoundsStarted++;
         return true;
+    }
+
+    private void StopNonLoopingEngineVoices()
+    {
+        foreach (Voice voice in _voices)
+        {
+            if (voice.InUse && !voice.Loop && !voice.Static)
+            {
+                voice.Player.Stop();
+                voice.InUse = false;
+            }
+        }
+        foreach (AudioStreamPlayer local in _localVoices)
+            if (GodotObject.IsInstanceValid(local)) local.Stop();
     }
 
     /// <summary>#351 SetListener: for this frame the ears are here, not at the view.</summary>

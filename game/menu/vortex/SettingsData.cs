@@ -235,8 +235,9 @@ public sealed partial class SettingsPage
 
             S.Group("Third-person camera"),
             S.Toggle("Third person", "chase_active", "See your own character from behind instead of looking through their eyes. There is a key for this too."),
-            S.Slide("Camera distance", "chase_back", 20f, 160f, 4f, "How far behind you the camera is.", Units).If("chase_active"),
-            S.Slide("Camera height", "chase_up", -10f, 80f, 2f, "How far above your eyes the camera is.", Units).If("chase_active"),
+            S.Toggle("Third person (legacy servers)", "legacy_chase_active", "Third-person view when playing on legacy Xonotic servers. Kept separate so native third person does not break legacy servers."),
+            S.Slide("Camera distance", "chase_back", 20f, 160f, 4f, "How far behind you the camera is.", Units).If(() => S.Num("chase_active") != 0f || S.Num("legacy_chase_active") != 0f),
+            S.Slide("Camera height", "chase_up", -10f, 80f, 2f, "How far above your eyes the camera is.", Units).If(() => S.Num("chase_active") != 0f || S.Num("legacy_chase_active") != 0f),
             S.Slide("Shoulder offset", "chase_right", 0f, 48f, 2f, "How far to the side the camera is. At 0 it is straight behind you.", Units).If("chase_active"),
             S.Choice("Shoulder", "chase_shoulder", "The side the camera looks past. There is a key to swap it during a match.", ("Left", "-1"), ("Right", "1")).If(() => !Eyes() && S.Num("chase_right") != 0f),
             S.Toggle("Shots go to the crosshair", "chase_aim_converge", "The crosshair stays in the middle and your shots meet it. Off moves the crosshair to where the shot goes.").If("chase_active"),

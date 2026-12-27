@@ -136,6 +136,8 @@ public partial class LegacyGame : Node
     private GodotLegacyPresentation? _presentation;
     private Node3D? _sceneRoot;
     private LegacyDrawLayer? _drawLayer;
+    private bool _windowFocused = true;
+    private bool _windowMinimized;
     // The menu's console when the session runs on it (Menu is set); null for a private session.
     private VortexArena.Legacy.Menu.LegacyConsole? _shared;
     private IDisposable? _virtualCvars;
@@ -919,13 +921,14 @@ public partial class LegacyGame : Node
             session.Set("cl_allow_uid2name", nameConsent);
         // These always cross, changed or not.
         LegacyPlayerCvars.CopyAppearance(player, session);
+        LegacyPlayerCvars.CopyChase(player, session);
         foreach (string cvar in new[] { "_cl_color", "_cl_rate", "sensitivity", "m_pitch", "m_yaw", "m_filter", "fov", "r_drawexteriormodel" })
             LegacyPlayerCvars.Copy(player, session, cvar);
         int copied = 0;
         foreach (string cvar in player.Names)
         {
             LegacyAudioCvars.Copy(player, session, cvar);
-            if (player.IsModified(cvar) && !LegacyPlayerCvars.IsAppearance(cvar) && LegacyPlayerCvars.Copy(player, session, cvar)) copied++;
+            if (player.IsModified(cvar) && !LegacyPlayerCvars.IsAppearance(cvar) && !LegacyPlayerCvars.IsLegacyChase(cvar) && LegacyPlayerCvars.Copy(player, session, cvar)) copied++;
         }
         Log($"{copied} of the player's own settings copied into the session");
     }
@@ -937,6 +940,10 @@ public partial class LegacyGame : Node
         if (_cvars is not { } session) return true;
         if (LegacyAudioCvars.IsAudioSetting(name))
             return session.Has(name);
+        if (LegacyPlayerCvars.IsLegacyChase(name))
+            return session.Has("chase_active");
+        if (name.StartsWith("chase_", StringComparison.Ordinal) && !LegacyPlayerCvars.IsPlayerSetting(name))
+            return false;
         if (_shared is not null) return true;
         bool theirs = name.StartsWith("hud_", StringComparison.Ordinal) || name.StartsWith("crosshair", StringComparison.Ordinal)
             || name.StartsWith("notification_", StringComparison.Ordinal) || name.StartsWith("g_waypointsprite_", StringComparison.Ordinal)
@@ -1400,10 +1407,48 @@ public partial class LegacyGame : Node
     private int _statusBusy;
     private Meter _frameMeter, _clientMeter;
 
+    public override void _Notification(int what)
+    {
+        if (what == NotificationWMWindowFocusOut || what == NotificationApplicationFocusOut)
+        {
+            _windowFocused = false;
+            _presentation?.SetWindowFocus(_windowFocused, _windowMinimized, Now);
+        }
+        else if (what == NotificationWMWindowFocusIn || what == NotificationApplicationFocusIn)
+        {
+            _windowFocused = true;
+            _windowMinimized = false;
+            _presentation?.SetWindowFocus(_windowFocused, _windowMinimized, Now);
+        }
+        else if (what == NotificationWMSizeChanged)
+        {
+            if (GetWindow() is { } w)
+            {
+                _windowMinimized = w.Mode == Window.ModeEnum.Minimized;
+                _presentation?.SetWindowFocus(_windowFocused, _windowMinimized, Now);
+            }
+        }
+    }
+
+    /// <summary>Screen-space anchor rectangle for <see cref="Game.Hud.ChatPrompt"/> aligned to this session's
+    /// legacy <c>con_chat*</c> area so the input box sits cleanly below chat lines without overlapping them.</summary>
+    public Rect2? GetChatPromptAnchor(Vector2 viewport)
+        => _presentation?.GetChatPromptAnchor(viewport, ResolveChatPromptFontPx());
+
+    private float ResolveChatPromptFontPx()
+    {
+        float chatSize = (PlayerCvars ?? VortexArena.Game.Menu.MenuState.Cvars).GetFloat("con_chatsize");
+        if (!(chatSize > 0f)) chatSize = Game.Hud.ChatPanel.DefaultChatSize;
+        return Mathf.Clamp(Mathf.RoundToInt(chatSize * Game.Text.DpText.PixelsPerUnit), 8, 64);
+    }
+
     private void Frame(LegacyClientSession session, ILegacyTransport transport, GodotLegacyPresentation presentation, double delta)
     {
         double now = Now;
         double frameStartedAt = now;
+        // Guard audio BEFORE draining buffered datagrams so a refocus / minimize catch-up frame drops
+        // backlogged one-shot and announcer sounds instead of bursting them all in one millisecond.
+        presentation.BeginAudioFrame(now, delta);
         // --- the clock runs on, then the network is read (and may correct the clock) ---
         session.BeginFrame(now);
         if (LegacyPerfLog.Enabled && !_traceInstalled)
@@ -1462,7 +1507,7 @@ public partial class LegacyGame : Node
         LegacyPerfLog.Part(LegacyPerfLog.Program);
         presentation.AdvanceParticles(delta);
         // SCR_DrawScreen: the engine's own 2D goes on after the program's (Con_DrawNotify after CL_VM_UpdateView).
-        if (_inGame) presentation.DrawChatArea(_chatLines, now);
+        if (_inGame) presentation.DrawChatArea(_chatLines, now, Game.Hud.ChatPrompt.IsOpen, _viewSize, ResolveChatPromptFontPx());
         if (_inGame && session.State.Paused) presentation.DrawPause();
         presentation.EndFrame();
         if (_timedemoStartedAt >= 0)
@@ -2332,7 +2377,12 @@ public partial class LegacyGame : Node
             if (line.Length > 1 && line[0] is '\u0001' or '\u0002' or '\u0003')
             {
                 string sent = line;
-                line = line[1..];
+                int teamMask = _cvars is not null && _cvars.Has("con_chatsound_team_mask")
+                    ? (int)_cvars.GetFloat("con_chatsound_team_mask")
+                    : PlayerCvars is not null && PlayerCvars.Has("con_chatsound_team_mask")
+                        ? (int)PlayerCvars.GetFloat("con_chatsound_team_mask")
+                        : ChatFormatting.DefaultTeamMaskChar;
+                line = ChatFormatting.ParseMessage(sent, teamMask).Text;
                 var read = new VortexArena.Engine.Console.ChatMentionLine(line, false, false);
                 if (line.Contains('@')) read = VortexArena.Engine.Console.ChatMentions.Read(line, ChatLocalName, GetChatPlayerNames());
                 if (_chatLines.Count >= 64) _chatLines.RemoveAt(0);

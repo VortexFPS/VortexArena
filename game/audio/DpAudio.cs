@@ -96,10 +96,25 @@ public sealed partial class DpAudio : Node
     /// <summary>The audio server's rate: what the mixer paints at ("snd_speed").</summary>
     public int MixRate { get; private set; } = 48000;
     /// <summary>
-    /// snd_blocked: the window is inactive and snd_mutewhenidle says to be silent. Nothing is mixed and
-    /// nothing advances, as in DarkPlaces (its callback writes silence without calling the mixer).
+    /// snd_blocked: the window is inactive and snd_mutewhenidle says to be silent. Output is cleared while
+    /// active channels advance silently (retiring finished one-shots) and non-looping one-shots are dropped so
+    /// sounds from a minimized period never burst all at once when focus returns.
     /// </summary>
     public volatile bool Blocked;
+
+    /// <summary>
+    /// Update <see cref="Blocked"/> and <see cref="DpSoundSystem.Blocked"/> together. When transitioning out
+    /// of blocked state (focus regained / window unminimized), flushes any remaining stale non-looping dynamic
+    /// channels while keeping looping ambient sounds and music intact.
+    /// </summary>
+    public void SetBlocked(bool blocked)
+    {
+        bool wasBlocked = Blocked;
+        Blocked = blocked;
+        Sound.Blocked = blocked;
+        if (wasBlocked && !blocked)
+            Sound.StopNonLoopingDynamicSounds();
+    }
     /// <summary>The process frame on which a game (legacy session or native client) last ran the per-frame update; a menu behind it leaves the listener alone.</summary>
     public ulong GameFrame { get; set; } = ulong.MaxValue;
     public bool GameIsUpdating => GameFrame != ulong.MaxValue && Godot.Engine.GetProcessFrames() - GameFrame <= 2;
@@ -437,6 +452,7 @@ public sealed partial class DpAudio : Node
     {
         if (Blocked)
         {
+            Sound.AdvanceSilent(frames, MixRate);
             output.Clear();
             return;
         }

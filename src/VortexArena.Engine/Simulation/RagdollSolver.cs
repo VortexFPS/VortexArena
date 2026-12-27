@@ -233,12 +233,12 @@ internal sealed class RagdollSolver
                 float reach = ball.Radius + Skin, far = going.Length();
                 bool inside = false;
                 if (far > 0.25f)
-                    inside = Probe(trace, at, at + going * ((far + reach) / far), planes, ref count);
+                    inside = Probe(trace, at, at + going * ((far + reach) / far), planes, ref count, ball.Radius);
                 if (!inside)
-                    inside = Probe(trace, at, at - new Vector3(0, 0, reach + MathF.Max(0f, -going.Z)), planes, ref count);
+                    inside = Probe(trace, at, at - new Vector3(0, 0, reach + MathF.Max(0f, -going.Z)), planes, ref count, ball.Radius);
                 for (int k = 0; k < had && !inside && count < PlanesPerBall; k++)
                     if (held[k].Z < 0.99f)
-                        Probe(trace, at, at - held[k] * (reach + 1f), planes, ref count);
+                        Probe(trace, at, at - held[k] * (reach + 1f), planes, ref count, ball.Radius);
                 if (inside)
                 {
                     // Pushed into something. Whatever stands between it and the middle of its body is what it went through.
@@ -256,12 +256,33 @@ internal sealed class RagdollSolver
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private bool Probe(RagdollTrace trace, Vector3 from, Vector3 to, Span<Plane> planes, ref int count)
+    private bool Probe(RagdollTrace trace, Vector3 from, Vector3 to, Span<Plane> planes, ref int count, float radius = 0f)
     {
         RagdollHit hit = trace(from + Offset, to + Offset, out Vector3 point, out Vector3 normal);
         if (hit == RagdollHit.Inside) return true;
         if (hit == RagdollHit.Clear || count >= PlanesPerBall || normal.LengthSquared() < 0.5f) return false;
-        var plane = new Plane { Normal = normal, Distance = Vector3.Dot(point - Offset, normal) };
+        Vector3 hitAt = point - Offset;
+        if (radius > 0f)
+        {
+            Vector3 away = from - hitAt;
+            float along = Vector3.Dot(away, normal);
+            // An oblique hit near a stair step or ledge corner can put the infinite plane extension inside the
+            // ball even though the face ends at the edge. Confirm that the same face exists directly along
+            // -normal from the ball center; otherwise keep the sphere-to-corner contact normal.
+            if (along < radius && (away - normal * along).LengthSquared() > 1e-3f)
+            {
+                RagdollHit perp = trace(from + Offset, from - normal * (radius + Skin) + Offset, out Vector3 p2, out Vector3 n2);
+                bool sameFace = perp == RagdollHit.Surface && Vector3.Dot(n2, normal) > 0.98f
+                    && MathF.Abs(Vector3.Dot(p2 - point, normal)) <= 0.1f;
+                if (!sameFace)
+                {
+                    float dist = away.Length();
+                    if (dist < 1e-4f) return false;
+                    normal = away / dist;
+                }
+            }
+        }
+        var plane = new Plane { Normal = normal, Distance = Vector3.Dot(hitAt, normal) };
         for (int k = 0; k < count; k++)
             if (Vector3.Dot(planes[k].Normal, normal) > 0.98f)
             {

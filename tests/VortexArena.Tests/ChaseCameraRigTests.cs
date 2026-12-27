@@ -482,6 +482,222 @@ public class ChaseCameraRigTests
         Vector3 at = FollowCameraCollision.Step(Level(WallBehind(-60f)), Eye, outside, outside, 0.01f);
         Assert.True(at.X >= -52.1f, $"still behind the wall: {at}");
     }
+
+    // ----------------------------------------------------------------------------- warpzone aim convergence
+
+    private static TraceService WorldTraces(params (Vector3 Mins, Vector3 Maxs)[] boxes)
+    {
+        var world = new CollisionWorld();
+        foreach ((Vector3 mins, Vector3 maxs) in boxes)
+            world.AddBrush(Brush.FromBox(mins, maxs, SuperContents.Solid));
+        world.BuildGrid();
+        return new TraceService(world);
+    }
+
+    private static WarpzoneManager RotatedPortalPair()
+    {
+        // Portal A at (200, 0, 60) facing -X (yaw 180): rays moving +X enter its front face.
+        // Portal B at (1000, 500, 60) facing +Y (yaw 90): rays entering A along +X emerge out of B along +Y.
+        var zones = new WarpzoneManager();
+        zones.Spawn(new Vector3(200f, 0f, 60f), new Vector3(0f, 180f, 0f), "wzA", "wzB",
+            new Vector3(-8f, -128f, -128f), new Vector3(8f, 128f, 128f));
+        zones.Spawn(new Vector3(1000f, 500f, 60f), new Vector3(0f, 90f, 0f), "wzB", "wzA",
+            new Vector3(-128f, -8f, -128f), new Vector3(128f, 8f, 128f));
+        zones.Link();
+        return zones;
+    }
+
+    [Fact]
+    public void AimRayConvergesThroughRotatedWarpzoneOntoFarWall()
+    {
+        // A wall in Room B at Y = 900 (400 units past Portal B). Total optical depth from RayStart X = 0
+        // is 200 (to Portal A) + 400 (Portal B to Room B wall) = 600.
+        TraceService traces = WorldTraces((new Vector3(800f, 900f, -200f), new Vector3(1200f, 940f, 300f)));
+        WarpzoneManager zones = RotatedPortalPair();
+
+        Vector3 forward = Vector3.UnitX;
+        Vector3 rayStart = ChaseAim.RayStart(Camera, forward, Eye);
+        Vector3 seen = ChaseAim.TraceRay(rayStart, forward, WeaponFiring.MaxShotDistance,
+            traces, MoveFilter.NoMonsters, null, ReadOnlySpan<AimHull>.Empty, zones);
+
+        // Mapped back into Room A, the hit lies directly on the camera ray at X = 600.
+        Near(new Vector3(600f, Camera.Y, Camera.Z), seen, 0.25f);
+
+        // Converged shot fired from the player's eye traverses Portal A -> Portal B and strikes the exact
+        // same point on the Room B wall that the shoulder camera saw under the crosshair.
+        Vector3 target = ChaseAim.Target(Camera, forward, Eye, seen);
+        Vector3 aim = ChaseAim.Angles(Eye, target, Vector3.Zero);
+        Vector3 shotDir = QMath.Forward(aim);
+
+        WarpzoneTraceResult shot = WarpzoneTrace.TraceWarpzone(
+            traces, zones, Eye, Vector3.Zero, Vector3.Zero, Eye + shotDir * 4096f, MoveFilter.NoMonsters, null);
+        Assert.Equal(1, shot.ZonesCrossed);
+        Vector3 expectedRoomBHit = zones.Zones[0].Transform.TransformOrigin(seen);
+        Near(new Vector3(1018f, 900f, 84f), expectedRoomBHit, 0.25f);
+        Near(expectedRoomBHit, shot.Trace.EndPos, 0.25f);
+    }
+
+    [Fact]
+    public void AimRayConvergesThroughWarpzoneOntoFarSideEnemyHull()
+    {
+        // Room B has a far back wall at Y = 1200 and an enemy standing closer at (1018, 800, 60).
+        TraceService traces = WorldTraces((new Vector3(800f, 1200f, -200f), new Vector3(1200f, 1240f, 300f)));
+        WarpzoneManager zones = RotatedPortalPair();
+        AimHull farEnemy = new(new Vector3(1002f, 784f, 36f), new Vector3(1034f, 816f, 105f));
+
+        Vector3 forward = Vector3.UnitX;
+        Vector3 rayStart = ChaseAim.RayStart(Camera, forward, Eye);
+        Vector3 seen = ChaseAim.TraceRay(rayStart, forward, WeaponFiring.MaxShotDistance,
+            traces, MoveFilter.NoMonsters, null, new[] { farEnemy }, zones);
+
+        // Enemy front face is at Y = 784 (284 units past Portal B at Y = 500) -> virtual X = 200 + 284 = 484.
+        Near(new Vector3(484f, Camera.Y, Camera.Z), seen, 0.25f);
+
+        // Fire from Eye along the converged angles and verify the warped shot hits that exact point on the enemy.
+        Vector3 target = ChaseAim.Target(Camera, forward, Eye, seen);
+        Vector3 shotDir = QMath.Forward(ChaseAim.Angles(Eye, target, Vector3.Zero));
+        WarpzoneTraceResult shot = WarpzoneTrace.TraceWarpzone(
+            traces, zones, Eye, Vector3.Zero, Vector3.Zero, Eye + shotDir * 4096f, MoveFilter.NoMonsters, null);
+        Assert.Equal(1, shot.ZonesCrossed);
+
+        Vector3 shotExitDir = shot.Transform.TransformDirection(shotDir);
+        Vector3 segEnd = shot.FirstExitPoint + shotExitDir * 1000f;
+        Assert.True(WeaponFiring.TraceHitsBox(shot.FirstExitPoint, segEnd, farEnemy.Mins, farEnemy.Maxs, out float entry));
+        Vector3 actualEnemyHit = shot.FirstExitPoint + (segEnd - shot.FirstExitPoint) * entry;
+        Near(new Vector3(1018f, 784f, 84f), actualEnemyHit, 0.25f);
+    }
+
+    [Fact]
+    public void NearSideWallOrEnemyBeforePortalStopsRayBeforeEnteringWarpzone()
+    {
+        WarpzoneManager zones = RotatedPortalPair();
+
+        // Near-side enemy at X = 100 in Room A blocks the camera ray before Portal A (X = 200).
+        TraceService openTraces = WorldTraces((new Vector3(800f, 900f, -200f), new Vector3(1200f, 940f, 300f)));
+        AimHull nearEnemy = new(new Vector3(100f, -40f, 0f), new Vector3(132f, 40f, 120f));
+        AimHull farEnemy = new(new Vector3(1002f, 784f, 36f), new Vector3(1034f, 816f, 105f));
+
+        Vector3 rayStart = ChaseAim.RayStart(Camera, Vector3.UnitX, Eye);
+        Vector3 hitEnemy = ChaseAim.TraceRay(rayStart, Vector3.UnitX, WeaponFiring.MaxShotDistance,
+            openTraces, MoveFilter.NoMonsters, null, new[] { nearEnemy, farEnemy }, zones);
+        Near(new Vector3(100f, Camera.Y, Camera.Z), hitEnemy, 0.25f);
+
+        // Near-side wall at X = 120 in Room A blocks the ray before Portal A.
+        TraceService blockedTraces = WorldTraces(
+            (new Vector3(120f, -200f, -200f), new Vector3(140f, 200f, 300f)),
+            (new Vector3(800f, 900f, -200f), new Vector3(1200f, 940f, 300f)));
+        Vector3 hitWall = ChaseAim.TraceRay(rayStart, Vector3.UnitX, WeaponFiring.MaxShotDistance,
+            blockedTraces, MoveFilter.NoMonsters, null, new[] { farEnemy }, zones);
+        Near(new Vector3(120f, Camera.Y, Camera.Z), hitWall, 0.25f);
+    }
+
+    [Fact]
+    public void AimRayTraversesChainedPortalsAndRespectsMaxDepthLoopGuard()
+    {
+        // Two chained portals: A (X=100, -X) -> B (X=1000, +X) -> C (X=1200, -X) -> D (X=2000, +X) -> wall at X=2300.
+        // Total optical depth from X=0: 100 + 200 + 300 = 600.
+        var chained = new WarpzoneManager();
+        chained.Spawn(new Vector3(100f, 0f, 60f), new Vector3(0f, 180f, 0f), "a", "b",
+            new Vector3(-8f, -128f, -128f), new Vector3(8f, 128f, 128f));
+        chained.Spawn(new Vector3(1000f, 0f, 60f), new Vector3(0f, 0f, 0f), "b", "a",
+            new Vector3(-8f, -128f, -128f), new Vector3(8f, 128f, 128f));
+        chained.Spawn(new Vector3(1200f, 0f, 60f), new Vector3(0f, 180f, 0f), "c", "d",
+            new Vector3(-8f, -128f, -128f), new Vector3(8f, 128f, 128f));
+        chained.Spawn(new Vector3(2000f, 0f, 60f), new Vector3(0f, 0f, 0f), "d", "c",
+            new Vector3(-8f, -128f, -128f), new Vector3(8f, 128f, 128f));
+        chained.Link();
+
+        TraceService traces = WorldTraces((new Vector3(2300f, -200f, -200f), new Vector3(2340f, 200f, 300f)));
+        Vector3 rayStart = ChaseAim.RayStart(Camera, Vector3.UnitX, Eye);
+        Vector3 seen = ChaseAim.TraceRay(rayStart, Vector3.UnitX, WeaponFiring.MaxShotDistance,
+            traces, MoveFilter.NoMonsters, null, ReadOnlySpan<AimHull>.Empty, chained);
+        Near(new Vector3(600f, Camera.Y, Camera.Z), seen, 0.25f);
+
+        // Infinite loop guard: two pairs forming a genuine hall-of-mirrors cycle (in2@50 -> out2@60 -> in1@100 -> out1@0 -> in2@50 ...).
+        var loop = new WarpzoneManager();
+        loop.Spawn(new Vector3(100f, 0f, 60f), new Vector3(0f, 180f, 0f), "in1", "out1",
+            new Vector3(-8f, -128f, -128f), new Vector3(8f, 128f, 128f));
+        loop.Spawn(new Vector3(0f, 0f, 60f), new Vector3(0f, 0f, 0f), "out1", "in1",
+            new Vector3(-8f, -128f, -128f), new Vector3(8f, 128f, 128f));
+        loop.Spawn(new Vector3(50f, 0f, 60f), new Vector3(0f, 180f, 0f), "in2", "out2",
+            new Vector3(-8f, -128f, -128f), new Vector3(8f, 128f, 128f));
+        loop.Spawn(new Vector3(60f, 0f, 60f), new Vector3(0f, 0f, 0f), "out2", "in2",
+            new Vector3(-8f, -128f, -128f), new Vector3(8f, 128f, 128f));
+        loop.Link();
+
+        var countingTrace = new CountingMissTrace();
+        Vector3 loopEnd = ChaseAim.TraceRay(rayStart, Vector3.UnitX, 10000f,
+            countingTrace, MoveFilter.NoMonsters, null, ReadOnlySpan<AimHull>.Empty, loop);
+        Assert.Equal(WarpzoneTrace.MaxZoneDepth + 1, countingTrace.Calls);
+        Assert.True(float.IsFinite(loopEnd.LengthSquared()));
+        // The returned virtual point still lies on the viewer's forward ray at full range.
+        Near(rayStart + Vector3.UnitX * 10000f, loopEnd, 1f);
+    }
+
+    private sealed class CountingMissTrace : ITraceService
+    {
+        public int Calls;
+        public TraceResult Trace(Vector3 start, Vector3 mins, Vector3 maxs, Vector3 end, MoveFilter filter, Entity? ignore)
+        {
+            Calls++;
+            return TraceResult.Miss(end);
+        }
+        public int PointContents(Vector3 point) => 0;
+        public bool CheckPvs(Vector3 viewpoint, Vector3 target) => true;
+    }
+
+    [Fact]
+    public void EnemyStandingRightInPortalExitDoorwayIsHit()
+    {
+        WarpzoneManager zones = RotatedPortalPair();
+        TraceService empty = WorldTraces();
+        // Enemy hull straddles the exit plane (Y = 500) at X = 1018, Z = 84.
+        AimHull doorwayEnemy = new(new Vector3(1002f, 490f, 36f), new Vector3(1034f, 522f, 105f));
+
+        Vector3 rayStart = ChaseAim.RayStart(Camera, Vector3.UnitX, Eye);
+        Vector3 seen = ChaseAim.TraceRay(rayStart, Vector3.UnitX, WeaponFiring.MaxShotDistance,
+            empty, MoveFilter.NoMonsters, null, new[] { doorwayEnemy }, zones);
+        // Stopped right at the portal mouth (X ≈ 200) instead of passing through to MaxShotDistance.
+        Assert.InRange(seen.X, 199.5f, 201f);
+        Assert.Equal(Camera.Y, seen.Y, 2);
+        Assert.Equal(Camera.Z, seen.Z, 2);
+    }
+
+    [Fact]
+    public void MuzzleObstructionAndChaseProjectionWorkThroughWarpzones()
+    {
+        // Portal A at X = 200 backed by a solid wall at X = 204 (e.g. a portal mounted on a wall) and a
+        // Room B far wall at Y = 900. Without warpzone traversal the muzzle trace would falsely hit X = 204.
+        TraceService traces = WorldTraces(
+            (new Vector3(204f, -200f, -200f), new Vector3(220f, 200f, 300f)),
+            (new Vector3(800f, 900f, -200f), new Vector3(1200f, 940f, 300f)));
+        WarpzoneManager zones = RotatedPortalPair();
+
+        Vector3 rayStart = ChaseAim.RayStart(Camera, Vector3.UnitX, Eye);
+        Vector3 seen = ChaseAim.TraceRay(rayStart, Vector3.UnitX, WeaponFiring.MaxShotDistance,
+            traces, MoveFilter.NoMonsters, null, ReadOnlySpan<AimHull>.Empty, zones);
+        Vector3 target = ChaseAim.Target(Camera, Vector3.UnitX, Eye, seen);
+
+        Vector3 shot = ChaseAim.TraceSegmentInViewerFrame(Eye, target, traces, MoveFilter.NoMonsters, null, zones);
+        Assert.False(ChaseAim.MuzzleBlocked(Eye, Vector3.UnitX, shot, seen));
+
+        // Projected chase crosshair (straight ray from Eye along +X through the portal) also maps back along Eye + X*600.
+        Vector3 chaseImpact = ChaseAim.TraceRay(Eye, Vector3.UnitX, WeaponFiring.MaxShotDistance,
+            traces, MoveFilter.NoMonsters, null, ReadOnlySpan<AimHull>.Empty, zones);
+        Near(new Vector3(600f, Eye.Y, Eye.Z), chaseImpact, 0.25f);
+
+        // A pillar inside Room B that blocks the player's muzzle (near X=1000, Y=580) while the right-shoulder
+        // camera (at X=1018 in Room B) sees past it to the far wall at Y=900 must report MuzzleBlocked.
+        TraceService roomBPillar = WorldTraces(
+            (new Vector3(990f, 580f, -200f), new Vector3(1010f, 600f, 300f)),
+            (new Vector3(800f, 900f, -200f), new Vector3(1200f, 940f, 300f)));
+        Vector3 seenPastPillar = ChaseAim.TraceRay(rayStart, Vector3.UnitX, WeaponFiring.MaxShotDistance,
+            roomBPillar, MoveFilter.NoMonsters, null, ReadOnlySpan<AimHull>.Empty, zones);
+        Near(new Vector3(600f, Camera.Y, Camera.Z), seenPastPillar, 0.25f);
+        Vector3 targetPastPillar = ChaseAim.Target(Camera, Vector3.UnitX, Eye, seenPastPillar);
+        Vector3 blockedShot = ChaseAim.TraceSegmentInViewerFrame(Eye, targetPastPillar, roomBPillar, MoveFilter.NoMonsters, null, zones);
+        Assert.True(ChaseAim.MuzzleBlocked(Eye, Vector3.UnitX, blockedShot, seenPastPillar));
+    }
 }
 
 /// <summary>The hulls the client aims at cover everything the game can put in front of the crosshair.</summary>

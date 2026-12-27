@@ -3,6 +3,7 @@ using System.Numerics;
 using VortexArena.Common.Framework;
 using VortexArena.Common.Gameplay;
 using VortexArena.Common.Math;
+using VortexArena.Common.Services;
 
 namespace VortexArena.Engine.Simulation;
 
@@ -366,6 +367,107 @@ public static class ChaseAim
         float seen = Vector3.Dot(cameraHit - eye, forward);
         return seen - shot > MathF.Max(24f, seen * 0.1f);
     }
+
+    /// <summary>
+    /// Trace an aim ray from <paramref name="start"/> along <paramref name="forward"/> for up to
+    /// <paramref name="range"/> units against world geometry (<paramref name="trace"/>) and
+    /// <paramref name="enemies"/>, traversing linked warpzones in <paramref name="warpzones"/> up to
+    /// <see cref="WarpzoneTrace.MaxZoneDepth"/>. When the ray crosses one or more portals, the final hit point
+    /// (world or enemy hull) is mapped back into the starting frame via the inverse of the accumulated portal
+    /// transform chain, so <see cref="Target"/>, <see cref="Angles"/>, and projected chase crosshairs converge
+    /// accurately through see-through portals.
+    /// </summary>
+    public static Vector3 TraceRay(
+        Vector3 start,
+        Vector3 forward,
+        float range,
+        ITraceService? trace,
+        MoveFilter filter,
+        Entity? ignore,
+        ReadOnlySpan<AimHull> enemies,
+        WarpzoneManager? warpzones)
+    {
+        float fwdLen = forward.Length();
+        if (!(fwdLen > 1e-6f) || !float.IsFinite(fwdLen) || !(range > 0f) || !float.IsFinite(range))
+            return start;
+        Vector3 dir = forward / fwdLen;
+
+        // Fast path: no warpzones in the world — a single trace + enemy hull check.
+        if (warpzones is null || warpzones.Zones.Count == 0)
+        {
+            Vector3 end = start + dir * range;
+            Vector3 worldEnd = trace is not null
+                ? trace.Trace(start, Vector3.Zero, Vector3.Zero, end, filter, ignore).EndPos
+                : end;
+            return AimHulls.Nearest(start, worldEnd, enemies);
+        }
+
+        const float exitNudge = 0.03125f;
+        WarpzoneTransformChain chain = WarpzoneTransformChain.Identity;
+        Vector3 segStart = start;
+        Vector3 segDir = dir;
+        float remaining = range;
+        Warpzone? lastZone = null;
+
+        for (int depth = 0; ; depth++)
+        {
+            Vector3 segEnd = segStart + segDir * remaining;
+            Vector3 worldEnd = trace is not null
+                ? trace.Trace(segStart, Vector3.Zero, Vector3.Zero, segEnd, filter, ignore).EndPos
+                : segEnd;
+
+            Vector3 crossPoint = worldEnd;
+            Warpzone? crossedZone = depth < WarpzoneTrace.MaxZoneDepth
+                ? WarpzoneTrace.FindCrossedZone(warpzones, segStart, worldEnd, lastZone, out crossPoint)
+                : null;
+
+            Vector3 segmentLimit = crossedZone is not null ? crossPoint : worldEnd;
+
+            // Check enemy hulls along this segment before crossing the portal. On segment 0 a hull around the
+            // ray origin is passed over; past a portal (depth > 0), an enemy standing right in the exit doorway
+            // (entry == 0) is a valid target.
+            if (AimHulls.TryNearest(segStart, segmentLimit, enemies, allowZeroEntry: depth > 0, out Vector3 hullHit))
+                return chain.HasTransform ? chain.InverseTransformPoint(hullHit) : hullHit;
+
+            if (crossedZone is null)
+                return chain.HasTransform ? chain.InverseTransformPoint(worldEnd) : worldEnd;
+
+            float traveled = Vector3.Distance(segStart, crossPoint);
+            remaining -= traveled;
+            chain = chain.Append(crossedZone.Transform);
+            lastZone = crossedZone;
+
+            Vector3 exitPoint = PortalAperture.Exit(crossedZone, crossPoint, Vector3.Zero, Vector3.Zero);
+            segDir = crossedZone.Transform.Rotate(segDir);
+            float dirLen = segDir.Length();
+            if (!(dirLen > 1e-6f) || remaining <= exitNudge)
+                return chain.InverseTransformPoint(exitPoint);
+            segDir /= dirLen;
+
+            segStart = exitPoint + segDir * exitNudge;
+            remaining -= exitNudge;
+        }
+    }
+
+    /// <summary>
+    /// Trace a line segment from <paramref name="start"/> to <paramref name="end"/> through any linked
+    /// warpzones in <paramref name="warpzones"/> and map the stopping point back into the starting frame.
+    /// </summary>
+    public static Vector3 TraceSegmentInViewerFrame(
+        Vector3 start,
+        Vector3 end,
+        ITraceService? trace,
+        MoveFilter filter,
+        Entity? ignore,
+        WarpzoneManager? warpzones)
+    {
+        if (trace is null) return end;
+        WarpzoneTraceResult wzr = WarpzoneTrace.TraceWarpzone(
+            trace, warpzones, start, Vector3.Zero, Vector3.Zero, end, filter, ignore);
+        return wzr.Transform.HasTransform
+            ? wzr.Transform.InverseTransformPoint(wzr.Trace.EndPos)
+            : wzr.Trace.EndPos;
+    }
 }
 
 /// <summary>The box, in world coordinates, of something the crosshair can be on.</summary>
@@ -408,12 +510,27 @@ public static class AimHulls
     /// around the start itself is passed over, since the ray cannot be aimed at what it begins inside.
     /// </summary>
     public static Vector3 Nearest(Vector3 start, Vector3 end, ReadOnlySpan<AimHull> hulls)
+        => TryNearest(start, end, hulls, allowZeroEntry: false, out Vector3 hit) ? hit : end;
+
+    /// <summary>
+    /// Find the nearest hull entered along <paramref name="start"/>→<paramref name="end"/>. Returns true when
+    /// a hull stops the segment before <paramref name="end"/>; <paramref name="allowZeroEntry"/> admits a hull
+    /// enclosing <paramref name="start"/> (used past a warpzone exit where a target can stand in the doorway).
+    /// </summary>
+    public static bool TryNearest(Vector3 start, Vector3 end, ReadOnlySpan<AimHull> hulls,
+        bool allowZeroEntry, out Vector3 hit)
     {
         float best = 1f;
+        bool found = false;
         foreach (AimHull hull in hulls)
-            if (WeaponFiring.TraceHitsBox(start, end, hull.Mins, hull.Maxs, out float entry) && entry > 0f && entry < best)
+            if (WeaponFiring.TraceHitsBox(start, end, hull.Mins, hull.Maxs, out float entry)
+                && (allowZeroEntry ? entry >= 0f : entry > 0f) && entry < best)
+            {
                 best = entry;
-        return best < 1f ? start + (end - start) * best : end;
+                found = true;
+            }
+        hit = found ? start + (end - start) * best : end;
+        return found;
     }
 }
 

@@ -695,7 +695,7 @@ public partial class Shell : Node
             "incompatible" => new DialogIncompatibleServer("^3Example ^7Xonotic Server", "192.0.2.10:26000"),
             // Reached at runtime only on a failed connect (reject/drop/timeout), so it needs its own id to inspect.
             "connfailed" => new DialogConnectionFailed("192.0.2.10:26000", "Couldn't connect to the server."),
-            "teamselect" => new DialogTeamSelect(),
+            "teamselect" => Menu.Vortex.VxTeamSelect.Create(),
             "firstrun" => new DialogFirstRun(),
             "tos" => new DialogTermsOfService(),
             "welcome" => new DialogWelcome(),
@@ -816,9 +816,11 @@ public partial class Shell : Node
         };
         // QC gamestatus & (GAME_ISSERVER|GAME_CONNECTED): drives the Leave-match button's disabled state.
         MenuCommand.InMatch = () => MatchRunning;
+        // A legacy server's program sets _teams_available; a native match has it from the networked scoreboard.
         MenuCommand.TeamsAvailable = () => _legacyGame is { } legacy
             ? legacy.TeamsAvailableMask
-            : (int)MenuState.Cvars.GetFloat("_teams_available");
+            : _netGame?.MatchSnapshot().TeamMask ?? 0;
+        MenuCommand.Match = () => _netGame?.MatchSnapshot() ?? _legacyGame?.MatchSnapshot();
         MenuCommand.IsSpectating = () => _netGame?.IsSpectating ?? _legacyGame?.IsSpectating ?? false;
         MenuCommand.IsTeamplay = () => _netGame?.IsTeamplay ?? _legacyGame?.IsTeamplay ?? false;
         MenuCommand.IsWarmup = () => _netGame?.IsWarmup ?? _legacyGame?.IsWarmup ?? false;
@@ -964,6 +966,7 @@ public partial class Shell : Node
         MenuCommand.TeamsAvailable = null;
         MenuCommand.IsSpectating = MenuCommand.IsTeamplay = MenuCommand.IsWarmup = MenuCommand.IsRecording = null;
         MenuCommand.MatchInfo = null;
+        MenuCommand.Match = null;
         Menu.Vortex.ProfilePage.OnLegacyServer = null;
         Menu.Vortex.ProfilePage.LegacyIdentity = null;
         Menu.Stage.MenuStageHost.Shutdown();

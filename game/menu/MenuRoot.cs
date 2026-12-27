@@ -104,7 +104,7 @@ public partial class MenuRoot : Control
 
     private void SyncSnapping()
     {
-        if (IsInsideTree()) GetViewport().GuiSnapControlsToPixels = !IsVisibleInTree() || Current is Vortex.VortexMenu or Vortex.VxPauseMenu;
+        if (IsInsideTree()) GetViewport().GuiSnapControlsToPixels = !IsVisibleInTree() || Current is Vortex.VortexMenu or Vortex.VxPauseMenu or Vortex.VxTeamSelect;
     }
 
     // Whether keyboard focus lights a widget depends on whether the keyboard is what is moving it (QcLook).

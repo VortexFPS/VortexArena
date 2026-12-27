@@ -140,6 +140,10 @@ public static class MenuCommand
     /// <summary>The map's file name, the mode's short name and the server's name; each empty when not known.</summary>
     public static Func<(string Map, string Gametype, string Server)>? MatchInfo;
 
+    /// <summary>The running match with its clock, teams and players, for the match bar and the team selection screen.
+    /// Null without a match.</summary>
+    public static Func<VortexArena.Common.Menu.MatchSnapshot?>? Match;
+
     // Only local hosts have a policy service. Never send local model paths to a remote server.
     public static Func<string?>? BotStatus;
     public static Action? RefreshBotPolicy;

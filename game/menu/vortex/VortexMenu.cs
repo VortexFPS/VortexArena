@@ -205,6 +205,9 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
         _root.AddChild(_pageHost);
         _chrome = new Control { Name = "Bars", MouseFilter = MouseFilterEnum.Ignore }.At(0f, 0f, 0f, 0f);
         _root.AddChild(_chrome);
+        _match = NowMatch();
+        _pageHost.OffsetTop = Vx.F(MatchBarFor(_page));
+        BuildMatchBar();                    // under the active tab, which hangs over it
 
         // ---- the top bar
         var top = new Panel { MouseFilter = MouseFilterEnum.Stop }.At(0f, 0f, 0f, null, h: TopBar);
@@ -250,6 +253,112 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
         bottom.AddChild(_hints = new VxHints(this).At(48f, 0f, 48f, 0f));
         BuildSubTabs();
         _chrome.Visible = !Alone(_page);
+    }
+
+    // ---- the match bar: what runs behind the menu, and the way back or out
+
+    private MatchBarState _match = MatchBarState.Hidden;
+    private VxItem? _matchText;
+    private double _matchLook;
+
+    /// <summary>How many design units lower this page begins because of the match bar. 0 without a match.</summary>
+    public float MatchBarFor(VxPage? page) => MatchBarState.HeightFor(_match.Visible, Alone(page));
+
+    private static MatchBarState NowMatch()
+    {
+        if (!InMatch) return MatchBarState.Hidden;
+        MatchSnapshot? match = MenuCommand.Match?.Invoke();
+        return MatchBarState.For(true, false, match, VxServers.ModeShort(match?.Gametype ?? ""), VxServers.MapTitle(match?.Map ?? ""), Localization.Tr);
+    }
+
+    /// <summary>The match goes on behind the menu: its clock and scores move, and it can begin or end.</summary>
+    private void WatchMatch(double delta)
+    {
+        if (!IsVisibleInTree() || ((_matchLook += delta) < 0.25 && _match.Visible == InMatch)) return;
+        _matchLook = 0;
+        MatchBarState now = NowMatch();
+        if (now.Visible != _match.Visible) { Rebuild(); return; }
+        _match = now;
+        _matchText?.QueueRedraw();
+    }
+
+    private void BuildMatchBar()
+    {
+        _matchText = null;
+        if (!_match.Visible) return;
+        const float high = MatchBarState.BarHeight;
+        var bar = new Panel { Name = "MatchBar", MouseFilter = MouseFilterEnum.Stop }.At(0f, TopBar, 0f, null, h: high);
+        bar.AddThemeStyleboxOverride("panel", new CutBox { Fill = Vx.A(Vx.Ink.Lerp(Vx.Blue, 0.2f), 0.8f), Under = Vx.A(Vx.Blue, 0.6f) });
+        _chrome.AddChild(bar);
+        _matchText = new VxItem(0f, high, PaintMatch) { FocusMode = FocusModeEnum.None, MouseFilter = MouseFilterEnum.Ignore, SizeFlagsHorizontal = SizeFlags.ExpandFill };
+        bar.AddChild(Vx.Row(12f, _matchText,
+            MatchPill("Resume", () => Menu?.RequestResume(), leave: false),
+            // The same way out as in the quick menu, at once and for either kind of match.
+            MatchPill("Leave match", () => Menu?.RequestDisconnect(), leave: true)).At(48f, 0f, 48f, null, h: high));
+    }
+
+    private void PaintMatch(VxItem x)
+    {
+        MatchBarState at = _match;
+        float left = Vx.F(8), cy = Mathf.Round(x.Size.Y * 0.5f), end = x.Size.X - Vx.F(16);
+        x.DrawCircle(new Vector2(left, cy), Vx.F(6), at.Tone switch { MatchBarTone.Recording => Vx.Cyan, MatchBarTone.Watching => Vx.Amber, _ => Vx.Green }, true, -1f, true);
+        left += Vx.F(24);
+        if (MenuCommand.MatchInfo?.Invoke().Gametype is { Length: > 0 } mode && Vx.ModeIcon(mode) is { } icon)
+        {
+            x.Icon(icon, left, cy, 32f, Vx.Frost);
+            left += Vx.F(32 + 14);
+        }
+        // The teams keep their place on the right of the text; what is long is shortened before them.
+        float teams = 0f;
+        foreach (MatchBarTeam t in at.Teams) teams += Vx.Width(t.Text, Vx.Face.Bold, 21f) + Vx.F(20);
+        if (teams > 0f) teams += Vx.F(22);
+        float room = Mathf.Max(0f, end - teams - left);
+        void Word(string text, Vx.Face face, float size, Color color, float gap)
+        {
+            if (text.Length == 0 || room <= Vx.F(24)) return;
+            float w = Mathf.Min(Vx.Width(text, face, size), room);
+            x.Put(left, cy, text, face, size, color, w + 1f);
+            left += w + Vx.F(gap);
+            room -= w + Vx.F(gap);
+        }
+        Word(at.Lead, Vx.Face.Semi, 21f, Vx.ChipText, 9f);
+        Word(at.Title, Vx.Face.Bold, 23f, Vx.White, 12f);
+        Word(at.Details, Vx.Face.Semi, 20f, Vx.ChipText, 0f);
+        if (teams <= 0f || left + teams > end + Vx.F(24)) return;
+        left += Vx.F(20);
+        x.DrawRect(new Rect2(Mathf.Round(left), cy - Vx.F(14), Vx.L(1), Vx.F(28)), Vx.Light(0.3f));
+        left += Vx.F(20);
+        foreach (MatchBarTeam t in at.Teams)
+            left += x.Put(left, cy, t.Text, Vx.Face.Bold, 21f, VxPaint.TeamTone(t.Id)) + Vx.F(20);
+    }
+
+    /// <summary>A button of the match bar. Leaving is dark red with a light edge, so that it is never taken for the way back.</summary>
+    private static VxItem MatchPill(string text, Action press, bool leave)
+    {
+        string label = Localization.Tr(text);
+        float arrow = leave ? 0f : 24f;
+        return new VxItem(0f, 46f, x =>
+        {
+            float cut = Vx.F(11), cy = x.Size.Y * 0.5f;
+            Rid rid = x.GetCanvasItem();
+            if (leave)
+            {
+                Vx.Cut(rid, x.Box, Vx.Red, cut);
+                Color fill = new Color(Vx.Ink, 1f).Lerp(Vx.Red, x.Down ? 0.55f : x.Hot ? 0.42f : 0.2f);
+                Vx.Cut(rid, x.Box.Grow(-Vx.L(2)), fill, cut);
+                x.Put(0f, cy, label, Vx.Face.Display, 19f, x.Hot ? Vx.White : Vx.Red.Lightened(0.25f), x.Size.X, 0);
+                return;
+            }
+            Color blue = x.Hot ? Vx.Blue.Lightened(0.18f) : Vx.Blue;
+            Vx.Cut(rid, x.Box, x.Down ? blue.Darkened(0.15f) : blue, cut);
+            float left = (x.Size.X - Vx.Width(label, Vx.Face.Display, 19f) - Vx.F(arrow)) * 0.5f, r = Vx.F(8);
+            x.DrawColoredPolygon(new[] { new Vector2(left, cy - r), new Vector2(left + r * 1.6f, cy), new Vector2(left, cy + r) }, Vx.OnBlue);
+            x.Put(left + Vx.F(arrow), cy, label, Vx.Face.Display, 19f, Vx.OnBlue);
+        }, press)
+        {
+            CustomMinimumSize = new Vector2(Vx.Width(label, Vx.Face.Display, 19f) + Vx.F(arrow + 48f), Vx.F(46)),
+            SizeFlagsVertical = SizeFlags.ShrinkCenter,
+        };
     }
 
     private Control _profile = null!;
@@ -314,6 +423,9 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
         if (_tab < 0 || _page is SettingsPage || Tabs[_tab].Pages.Length < 2)
             return;
         var bar = new Panel { Name = "SubBar", MouseFilter = MouseFilterEnum.Stop }.At(0f, TopBar, 0f, null, h: SubBar);
+        // Moved by the rounded height, as the page is, so that no line of the match shows between them.
+        bar.OffsetTop += Vx.F(MatchBarFor(_page));
+        bar.OffsetBottom += Vx.F(MatchBarFor(_page));
         bar.AddThemeStyleboxOverride("panel", new CutBox { Fill = Vx.Side });
         _chrome.AddChild(bar);
         _chrome.MoveChild(bar, 0);          // under the active tab, which hangs over it
@@ -506,6 +618,7 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
         _page = page;
         SyncStage();
         page.Host = this;
+        _pageHost.OffsetTop = Vx.F(MatchBarFor(page));
         page.At(0f, 0f, 0f, 0f);
         _pageHost.AddChild(page);
         page.EnsureBuilt();
@@ -925,6 +1038,7 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
             if (System.Diagnostics.Stopwatch.GetTimestamp() >= picDeadline)
                 break;
         }
+        WatchMatch(delta);
         _page?.Tick(delta);
         _hints.Tick();
     }
@@ -1012,6 +1126,14 @@ public sealed partial class VxHints : Control
             foreach ((string key, string text) in _keys)
                 if ((PadName(key) ?? (key == _menu.CurrentPage?.PadKey(0) ? BindHints.Label("X360_X") : key == _menu.CurrentPage?.PadKey(1) ? BindHints.Label("X360_Y") : null)) is { } name) pad.Add((name, text));
             _keys = pad;
+        }
+        else if (MenuCommand.InMatch?.Invoke() == true)
+        {
+            // In a match the shell has Escape, and it leads back there from every page.
+            var keys = new List<(string, string)>(_keys);
+            for (int i = 0; i < keys.Count; i++)
+                if (keys[i] is ("Esc", "Home" or "Quit")) keys[i] = ("Esc", "Back to the match");
+            _keys = keys;
         }
         QueueRedraw();
     }
@@ -1118,7 +1240,8 @@ public abstract partial class VxPage : Control
     protected static float Bottom => VortexMenu.BottomBar + Inset;
     /// <summary>The page's width in design units.</summary>
     protected float Wide => Host.Window.X / Vx.S;
-    protected float High => Host.Window.Y / Vx.S;
+    /// <summary>The page's height, without the match bar when there is one: the page begins below it.</summary>
+    protected float High => Host.Window.Y / Vx.S - Host.MatchBarFor(this);
 
     /// <summary>Where something this wide starts when it stands in the middle of the page.</summary>
     protected float Mid(float w) => Mathf.Max(0f, Mathf.Round((Wide - w) * 0.5f));

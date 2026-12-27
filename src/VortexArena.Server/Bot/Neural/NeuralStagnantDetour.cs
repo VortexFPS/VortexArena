@@ -1575,9 +1575,12 @@ public sealed class NeuralStagnantDetour
         // Keep the full 128-decision window so a first Tier-2 escape has time to route around obstacles before
         // escalating to a 2nd repeated loop detection without 96u net progress.
         float dropAboveGoal = origin.Z - realGoal.Z;
+        float dropCostAllowance = dropAboveGoal > BotNavigation.StepHeight
+            ? NavDistanceField.DropEdgeCost(dropAboveGoal)
+            : 0f;
         bool verticalStopDrop = stopAtGoal && hasFiniteGeo
             && dropAboveGoal > BotNavigation.JumpStepHeight * 2f
-            && rawDist < dropAboveGoal;
+            && rawDist < dropAboveGoal + dropCostAllowance;
         bool nearStopGoal = stopAtGoal && hasFiniteGeo && rawDist <= 144f;
         bool spanLoopTriggered = !verticalStopDrop && (!stopAtGoal || bot.OnGround) && _spanLoopRevisits >= SpanLoopRevisitThreshold;
         bool tier2Due = _cooldown <= 0

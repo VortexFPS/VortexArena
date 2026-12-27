@@ -2928,13 +2928,15 @@ public sealed class NeuralRecurrentTests
                 var rib = new Vector3[NeuralObservation.RouteSamples];
                 var haz = new float[NeuralObservation.RouteSamples];
 
-                // Bot at X=340, Y=0 is 76 qu (< 96 qu) from cp1, but behind solid wall X=372..388:
-                // MUST NOT switch immediately into leg2 at X=340; first leg walk must reach cp1's side (X >= 400)!
+                // Bot at X=340, Y=0 is 76 qu (< 96 qu) from cp1, but behind solid wall X=372..388 (Y in [-128..256]):
+                // MUST NOT switch immediately into leg2 (+Y toward cp2=(340,512)); Wave 17 G1 validated leg1 routes
+                // around the -Y end of the wall (Y < -32) toward cp1 instead of piercing the wall or jumping into +Y leg2!
                 leg1.SampleCompositeCorridorAndRibbon(new Vector3(340f, 0f, 24f), leg2, 96f, 96f,
                     rib, haz, out Vector3 nearBlocked, out _, out float dBlocked);
                 Assert.True(dBlocked < NavDistanceField.Unreachable);
-                Assert.True(nearBlocked.X >= 396f || rib[0].X >= 396f,
-                    $"blocked by wall: must walk onto cp1's side first instead of switching at X=340 (near={nearBlocked}, rib0={rib[0]})");
+                Assert.True(dBlocked > 200f, $"expected geometry-validated detour around wall (> 200 qu), got {dBlocked:F1}");
+                Assert.True(nearBlocked.Y < -32f && rib[0].Y < -32f,
+                    $"blocked by wall: must route -Y around wall toward cp1 instead of switching +Y into leg2 (near={nearBlocked}, rib0={rib[0]})");
 
                 // Unobstructed position on cp1's side (X=416, Y=-64, 64 qu from cp1 with clear LOS to cp1):
                 // composite lookahead switches smoothly into leg2 (+Y)!
@@ -3982,11 +3984,11 @@ public sealed class NeuralRecurrentTests
         //             with blocked-heading memory and overhead OverlapsHurtBox safety.
         {
             var col = new CollisionWorld();
-            // Open room behind (-384..64, -192..192) + narrow dead-end alcove pointing +X (64..144, -64..64)
-            // sealed by a wall at X in [144, 168], with a reachable room beyond X > 168 so goal sits +X.
-            col.AddBrush(Brush.FromBox(new Vector3(-384f, -192f, -64f), new Vector3(144f, 192f, 0f), SuperContents.Solid));
-            col.AddBrush(Brush.FromBox(new Vector3(144f, -192f, 0f), new Vector3(168f, 192f, 160f), SuperContents.Solid));
-            col.AddBrush(Brush.FromBox(new Vector3(168f, -192f, -64f), new Vector3(384f, 192f, 0f), SuperContents.Solid));
+            // Open room behind (-384..64, -256..256) + narrow dead-end alcove pointing +X (64..144, -48..48)
+            // sealed by a wall at X in [144, 168], with a real doorway around Y in [-256, -160] into the
+            // reachable room beyond X > 168 so goal at (300, 0) is genuinely reachable under Wave 17 G1 validation.
+            col.AddBrush(Brush.FromBox(new Vector3(-384f, -256f, -64f), new Vector3(384f, 256f, 0f), SuperContents.Solid));
+            col.AddBrush(Brush.FromBox(new Vector3(144f, -160f, 0f), new Vector3(168f, 256f, 160f), SuperContents.Solid));
             col.BuildGrid();
 
             var world = new GameWorld(col, new List<EntityDict>

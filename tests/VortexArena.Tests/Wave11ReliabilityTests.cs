@@ -1015,8 +1015,10 @@ public sealed class Wave11ReliabilityTests
                 try
                 {
                     Vector3 upperNearDrop = new(-32f, 0f, 88f);
-                    Assert.True(vRoute.DistanceAt(upperNearDrop) < upperNearDrop.Z - lowerGoal.Z,
-                        "expected vertical drop-down navfield distance smaller than vertical delta");
+                    float verticalDelta = upperNearDrop.Z - lowerGoal.Z;
+                    float dropAllowance = NavDistanceField.DropEdgeCost(verticalDelta);
+                    Assert.True(vRoute.DistanceAt(upperNearDrop) < verticalDelta + dropAllowance,
+                        "expected vertical drop-down navfield distance within vertical delta + realistic drop cost");
 
                     var vDetour = new NeuralStagnantDetour();
                     vDetour.Reset(upperNearDrop, vRoute.DistanceAt(upperNearDrop));

@@ -112,14 +112,24 @@ public sealed class NavField
 
     /// <summary>
     /// Primitive identity token of the <see cref="CollisionWorld"/> this field was baked or loaded for
-    /// (0 when deserialized standalone without explicit binding). Stores ONLY a primitive <c>long</c>
-    /// (zero world/entity references so retired worlds are never retained).
+    /// (0 when deserialized standalone without explicit binding).
     /// </summary>
     internal long OwnerCollisionWorldId { get; private set; }
+
+    // Bound static collision geometry (worldspawn brushes/BIH only; zero GameWorld/Entity references)
+    // used once per map load to geometry-validate static NavDistanceField graph edges (Wave 17 G1).
+    private CollisionWorld? _boundWorld;
+
+    /// <summary>
+    /// The bound static <see cref="CollisionWorld"/> when it still matches <see cref="OwnerCollisionWorldId"/>,
+    /// or null when deserialized standalone or invalidated by static geometry mutation.
+    /// </summary>
+    internal CollisionWorld? BoundWorld => _boundWorld is { } w && MatchesCollisionWorld(w) ? w : null;
 
     internal void BindCollisionWorld(CollisionWorld world)
     {
         OwnerCollisionWorldId = world.IdentityId;
+        _boundWorld = world;
     }
 
     internal bool MatchesCollisionWorld(CollisionWorld world)

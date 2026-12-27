@@ -116,8 +116,28 @@ public sealed class NavDistanceField
         public readonly int[] EdgePred;
         public readonly float[] EdgeCost;
 
-        public SpanIndex(NavField field)
+        // Wave 17 G1 graph-validation metadata (primitive values only; zero world/entity references).
+        public readonly long ValidatedWorldId;
+        public readonly double BuildMilliseconds;
+        public readonly int AdmittedEdges;
+        public readonly int RejectedEdges;
+
+        private const float MaxJumpClimb = 72f;
+        private const float FarJumpClimb = 32f;
+        private const float JumpApexHeight = 42.25f; // sv_jumpvelocity=260, sv_gravity=800 -> 260^2 / 1600
+        private static readonly float HullHeight = SpawnSystem.PlayerMaxs.Z - SpawnSystem.PlayerMins.Z;
+
+        private static readonly (float X, float Y)[] AnchorNudges =
         {
+            ( 8f,  0f), (-8f,  0f), ( 0f,  8f), ( 0f, -8f),
+            ( 6f,  6f), (-6f,  6f), ( 6f, -6f), (-6f, -6f),
+            (14f,  0f), (-14f, 0f), ( 0f, 14f), ( 0f, -14f),
+            (10f, 10f), (-10f, 10f), (10f, -10f), (-10f, -10f),
+        };
+
+        public SpanIndex(NavField field, CollisionWorld? world = null)
+        {
+            var buildSw = System.Diagnostics.Stopwatch.StartNew();
             int w = field.Width, h = field.Height;
             int cells = w * h;
             Start = new int[cells];
@@ -175,14 +195,262 @@ public sealed class NavDistanceField
                 Array.Fill(_waterSurfaceZ, float.NaN);
             }
 
+            ValidatedWorldId = world?.IdentityId ?? 0L;
             EdgeOffset = new int[total + 1];
             if (total == 0)
             {
                 EdgePred = Array.Empty<int>();
                 EdgeCost = Array.Empty<float>();
+                buildSw.Stop();
+                BuildMilliseconds = buildSw.Elapsed.TotalMilliseconds;
                 return;
             }
 
+            if (world is null)
+            {
+                BuildUnvalidatedGraph(field, w, h, total, out EdgePred, out EdgeCost, out AdmittedEdges);
+                buildSw.Stop();
+                BuildMilliseconds = buildSw.Elapsed.TotalMilliseconds;
+                return;
+            }
+
+            // Prepare immutable broadphase structures (Grid or BIH + PackedBih) on the calling thread
+            // before spawning concurrent world-only readers. CollisionWorld contains ONLY static worldspawn
+            // (BSP model 0), so func_door / func_plat / mover submodels are never treated as permanent walls.
+            world.BuildBroadphase();
+            var primeTrace = new TraceService(world);
+            _ = primeTrace.TestBoxStartSolid(
+                new Vector3(FlatWorldX[0], FlatWorldY[0], FlatFloorZ[0] + OriginAboveFloor + 2f),
+                SpawnSystem.PlayerMins, SpawnSystem.PlayerMaxs, MoveFilter.WorldOnly, null);
+
+            var anchors = new Vector3[total];
+            var effFloorZ = new float[total];
+            var anchorValid = new bool[total];
+            int workerCount = total >= 512 ? Math.Clamp(Environment.ProcessorCount, 1, 8) : 1;
+
+            // Pass 1: Resolve a clear standing player-hull anchor once per non-lethal/non-void span.
+            void ResolveAnchorRange(int startIdx, int endIdx, TraceService trace)
+            {
+                for (int i = startIdx; i < endIdx; i++)
+                {
+                    ref readonly FloorSpan sp = ref field.SpanAt(i);
+                    if (sp.Has(NavContent.Lethal | NavContent.Void))
+                        continue;
+                    if (sp.Clearance < HullHeight)
+                        continue;
+                    bool isStandable = sp.Has(NavContent.Standable);
+                    if (TryResolveSpanAnchor(trace, FlatWorldX[i], FlatWorldY[i], sp.FloorZ, sp.CeilZ,
+                            allowFallbacks: isStandable, out Vector3 anchor, out float resolvedFloorZ))
+                    {
+                        anchors[i] = anchor;
+                        effFloorZ[i] = resolvedFloorZ;
+                        anchorValid[i] = true;
+                    }
+                }
+            }
+
+            if (workerCount <= 1)
+            {
+                ResolveAnchorRange(0, total, primeTrace);
+            }
+            else
+            {
+                RunChunkedWorkers(total, workerCount, (s, e) => ResolveAnchorRange(s, e, new TraceService(world)));
+            }
+
+            // Pass 2: Build physics-validated reverse-adjacency CSR edges (chunked in exact span order
+            // so multi-threaded builds are 100% bit-identical to single-threaded builds).
+            var edgeCounts = new int[total];
+            var chunkPreds = new List<int>[workerCount];
+            var chunkCosts = new List<float>[workerCount];
+            var chunkRejected = new int[workerCount];
+
+            void BuildValidatedRange(int workerIdx, int startIdx, int endIdx, TraceService trace)
+            {
+                int chunkSpanCount = endIdx - startIdx;
+                var localPreds = new List<int>(chunkSpanCount * 8);
+                var localCosts = new List<float>(chunkSpanCount * 8);
+                int localRejected = 0;
+
+                ReadOnlySpan<int> dxs = stackalloc int[] { 1, 1, 0, -1, -1, -1, 0, 1 };
+                ReadOnlySpan<int> dys = stackalloc int[] { 0, 1, 1, 1, 0, -1, -1, -1 };
+
+                for (int cur = startIdx; cur < endIdx; cur++)
+                {
+                    int before = localPreds.Count;
+                    if (!anchorValid[cur])
+                    {
+                        edgeCounts[cur] = 0;
+                        continue;
+                    }
+
+                    Vector3 curAnchor = anchors[cur];
+                    int cell = FlatToCell[cur];
+                    int cx = cell % w;
+                    int cy = cell / w;
+                    float curFloorZ = effFloorZ[cur];
+                    short curRawFloorZ = FlatFloorZ[cur];
+                    short curCeilZ = field.SpanAt(cur).CeilZ;
+                    bool curCentered = curAnchor.X == FlatWorldX[cur] && curAnchor.Y == FlatWorldY[cur];
+                    bool curHasRealCeil = curCeilZ < curRawFloorZ + NavField.MaxClearance - 1;
+
+                    for (int dir = 0; dir < 8; dir++)
+                    {
+                        float diag = (dir % 2 == 1) ? 1.41421f : 1f;
+                        int dx = dxs[dir], dy = dys[dir];
+                        bool foundSameLevel = false;
+                        bool addedDrop = false;
+
+                        for (int step = 1; step <= MaxJumpCells; step++)
+                        {
+                            // Once a same-level neighbor is connected, stop scanning further same-level jumps,
+                            // while still allowing up to 4 cells (128 qu) to discover a valid upper-floor
+                            // drop ledge past an overhang.
+                            if (foundSameLevel && (addedDrop || step > 4)) break;
+
+                            int nx = cx + dx * step, ny = cy + dy * step;
+                            if (nx < 0 || ny < 0 || nx >= w || ny >= h) break;
+
+                            ReadOnlySpan<FloorSpan> col = field.Column(nx, ny);
+                            if (col.Length == 0) continue;
+
+                            float rise = MaxJumpClimb - ((step - 1) / (float)(MaxJumpCells - 1)) * (MaxJumpClimb - FarJumpClimb);
+
+                            int nStart = Start[ny * w + nx];
+                            bool foundSameLevelInCol = false;
+                            bool foundDropInCol = false;
+
+                            for (int t = 0; t < col.Length; t++)
+                            {
+                                if (((NavContent)col[t].Content & NavContent.Standable) == 0) continue;
+
+                                int predIdx = nStart + t;
+                                if (!anchorValid[predIdx]) continue;
+
+                                // Reverse flood expands backward from destination `cur` to predecessor `col[t]`.
+                                // Forward movement goes from `col[t]` -> `cur`, so vertical rise is cur - pred.
+                                float predFloorZ = effFloorZ[predIdx];
+                                float forwardDz = curFloorZ - predFloorZ;
+                                if (forwardDz > rise || forwardDz < -400f) continue;
+
+                                bool isSameLevel = MathF.Abs(forwardDz) <= MaxJumpClimb;
+                                if (isSameLevel && foundSameLevel) continue;
+                                if (!isSameLevel && addedDrop) continue;
+
+                                // Fast 0-trace ceiling occlusion pre-filter for through-floor drops:
+                                // if cur's center sits under a solid ceiling strictly below predFloorZ,
+                                // a vertical drop straight down onto cur cannot clear the ceiling slab.
+                                bool curCeilingBlocksDrop = false;
+                                if (forwardDz < -BotNavigation.StepHeight)
+                                {
+                                    if (curCentered && curHasRealCeil && curCeilZ < predFloorZ)
+                                    {
+                                        curCeilingBlocksDrop = true;
+                                        if (step == 1)
+                                        {
+                                            localRejected++;
+                                            continue;
+                                        }
+                                        int midCx = (cx + nx) >> 1;
+                                        int midCy = (cy + ny) >> 1;
+                                        ReadOnlySpan<FloorSpan> midCol = field.Column(midCx, midCy);
+                                        bool midBlocked = false;
+                                        for (int m = 0; m < midCol.Length; m++)
+                                        {
+                                            if (midCol[m].FloorZ <= curFloorZ + BotNavigation.StepHeight)
+                                            {
+                                                if (midCol[m].CeilZ < predFloorZ
+                                                    && midCol[m].CeilZ < midCol[m].FloorZ + NavField.MaxClearance - 1)
+                                                {
+                                                    midBlocked = true;
+                                                }
+                                                break;
+                                            }
+                                        }
+                                        if (midBlocked)
+                                        {
+                                            localRejected++;
+                                            continue;
+                                        }
+                                    }
+                                }
+
+                                if (!ValidateDirectedEdge(trace, anchors[predIdx], curAnchor,
+                                        predFloorZ, curFloorZ, step, curCeilingBlocksDrop, out bool neededJumpOver))
+                                {
+                                    localRejected++;
+                                    continue;
+                                }
+
+                                float horiz = NavField.CellSize * diag * step;
+                                float climb = forwardDz > BotNavigation.StepHeight ? forwardDz * 2.5f : 0f;
+                                float drop = forwardDz < -BotNavigation.StepHeight ? DropEdgeCost(-forwardDz) : 0f;
+                                float gap = step > 1 ? (step - 1) * NavField.CellSize * 1.5f : 0f;
+                                float jumpOver = neededJumpOver ? 64f : 0f;
+                                float hazard = ((NavContent)col[t].Content & NavContent.Harmful) != 0 ? 600f : 0f;
+
+                                localPreds.Add(predIdx);
+                                localCosts.Add(horiz + climb + drop + gap + jumpOver + hazard);
+
+                                if (isSameLevel) foundSameLevelInCol = true;
+                                else foundDropInCol = true;
+                            }
+
+                            if (foundSameLevelInCol) foundSameLevel = true;
+                            if (foundDropInCol) addedDrop = true;
+                        }
+                    }
+
+                    edgeCounts[cur] = localPreds.Count - before;
+                }
+
+                chunkPreds[workerIdx] = localPreds;
+                chunkCosts[workerIdx] = localCosts;
+                chunkRejected[workerIdx] = localRejected;
+            }
+
+            if (workerCount <= 1)
+            {
+                BuildValidatedRange(0, 0, total, primeTrace);
+            }
+            else
+            {
+                RunChunkedWorkersWithIndex(total, workerCount,
+                    (workerIdx, s, e) => BuildValidatedRange(workerIdx, s, e, new TraceService(world)));
+            }
+
+            // Pass 3: Deterministic CSR assembly.
+            int totalEdges = 0;
+            for (int i = 0; i < total; i++)
+            {
+                EdgeOffset[i] = totalEdges;
+                totalEdges += edgeCounts[i];
+            }
+            EdgeOffset[total] = totalEdges;
+
+            EdgePred = new int[totalEdges];
+            EdgeCost = new float[totalEdges];
+            int writePos = 0;
+            int rejectedSum = 0;
+            for (int k = 0; k < workerCount; k++)
+            {
+                rejectedSum += chunkRejected[k];
+                List<int>? lp = chunkPreds[k];
+                if (lp is null || lp.Count == 0) continue;
+                lp.CopyTo(EdgePred, writePos);
+                chunkCosts[k].CopyTo(EdgeCost, writePos);
+                writePos += lp.Count;
+            }
+
+            AdmittedEdges = totalEdges;
+            RejectedEdges = rejectedSum;
+            buildSw.Stop();
+            BuildMilliseconds = buildSw.Elapsed.TotalMilliseconds;
+        }
+
+        private void BuildUnvalidatedGraph(NavField field, int w, int h, int total,
+            out int[] edgePred, out float[] edgeCost, out int admitted)
+        {
             ReadOnlySpan<int> dxs = stackalloc int[] { 1, 1, 0, -1, -1, -1, 0, 1 };
             ReadOnlySpan<int> dys = stackalloc int[] { 0, 1, 1, 1, 0, -1, -1, -1 };
 
@@ -211,12 +479,7 @@ public sealed class NavDistanceField
                         ReadOnlySpan<FloorSpan> col = field.Column(nx, ny);
                         if (col.Length == 0) continue;
 
-                        // Real Xonotic jump+step vertical reach: sv_jumpvelocity=260, sv_gravity=800 gives
-                        // ~42 qu apex plus sv_stepheight=31 (~73 qu close, tapering to ~32 qu at max running
-                        // jump distance where step-up still clears the landing lip).
-                        const float maxJumpClimb = 72f;
-                        const float farJumpClimb = 32f;
-                        float rise = maxJumpClimb - ((step - 1) / (float)(MaxJumpCells - 1)) * (maxJumpClimb - farJumpClimb);
+                        float rise = MaxJumpClimb - ((step - 1) / (float)(MaxJumpCells - 1)) * (MaxJumpClimb - FarJumpClimb);
 
                         int nStart = Start[ny * w + nx];
                         bool foundSameLevel = false;
@@ -226,21 +489,20 @@ public sealed class NavDistanceField
                         {
                             if (((NavContent)col[t].Content & NavContent.Standable) == 0) continue;
 
-                            // Reverse flood expands backward from destination `cur` to predecessor `col[t]`.
-                            // Forward movement goes from `col[t]` -> `cur`, so vertical rise is cur - pred.
                             float forwardDz = curFloorZ - col[t].FloorZ;
                             if (forwardDz > rise || forwardDz < -400f) continue;
 
-                            bool isSameLevel = MathF.Abs(forwardDz) <= maxJumpClimb;
+                            bool isSameLevel = MathF.Abs(forwardDz) <= MaxJumpClimb;
                             if (!isSameLevel && addedDrop) continue;
 
                             float horiz = NavField.CellSize * diag * step;
                             float climb = forwardDz > BotNavigation.StepHeight ? forwardDz * 2.5f : 0f;
+                            float drop = forwardDz < -BotNavigation.StepHeight ? DropEdgeCost(-forwardDz) : 0f;
                             float gap = step > 1 ? (step - 1) * NavField.CellSize * 1.5f : 0f;
                             float hazard = ((NavContent)col[t].Content & NavContent.Harmful) != 0 ? 600f : 0f;
 
                             preds.Add(nStart + t);
-                            costs.Add(horiz + climb + gap + hazard);
+                            costs.Add(horiz + climb + drop + gap + hazard);
 
                             if (isSameLevel) foundSameLevel = true;
                             else foundDropInCol = true;
@@ -252,8 +514,381 @@ public sealed class NavDistanceField
                 }
             }
             EdgeOffset[total] = preds.Count;
-            EdgePred = preds.ToArray();
-            EdgeCost = costs.ToArray();
+            edgePred = preds.ToArray();
+            edgeCost = costs.ToArray();
+            admitted = preds.Count;
+        }
+
+        private static void RunChunkedWorkers(int total, int workers, Action<int, int> body)
+            => RunChunkedWorkersWithIndex(total, workers, (_, s, e) => body(s, e));
+
+        private static void RunChunkedWorkersWithIndex(int total, int workers, Action<int, int, int> body)
+        {
+            int perWorker = (total + workers - 1) / workers;
+            System.Threading.Tasks.Parallel.For(0, workers, wIdx =>
+            {
+                int s = wIdx * perWorker;
+                int e = Math.Min(total, s + perWorker);
+                if (s < e)
+                    body(wIdx, s, e);
+            });
+        }
+
+        /// <summary>
+        /// Resolve an unobstructed standing player-hull origin for a span on the 32-qu lattice:
+        /// 1) standard resting clearance (+2 qu),
+        /// 2) ramp/stair lifts up to StepHeight strictly within baked ceiling clearance,
+        /// 3) slatted/open-grate floor settle (where the 0-width bake probe slipped between grate bars
+        ///    to a sub-floor below while a 32x32 player hull stands cleanly on top of the grate), and
+        /// 4) wall-safe sub-cell nudges (&lt;= 12 qu, line-trace verified so the anchor never crosses a wall).
+        /// </summary>
+        private static bool TryResolveSpanAnchor(TraceService trace, float wx, float wy, short floorZ, short ceilZ,
+            bool allowFallbacks, out Vector3 anchor, out float resolvedFloorZ)
+        {
+            Vector3 mins = SpawnSystem.PlayerMins;
+            Vector3 maxs = SpawnSystem.PlayerMaxs;
+            float baseZ = floorZ + OriginAboveFloor;
+            float availLift = (ceilZ - floorZ) - HullHeight - 0.5f;
+            float lift0 = MathF.Min(2f, MathF.Max(0.5f, availLift));
+
+            // 1. Standard resting standing position (resolves ~90%+ of open-floor spans in 1 call).
+            var p0 = new Vector3(wx, wy, baseZ + lift0);
+            if (!trace.TestBoxStartSolid(p0, mins, maxs, MoveFilter.WorldOnly, null))
+            {
+                anchor = p0;
+                resolvedFloorZ = floorZ;
+                return true;
+            }
+
+            if (!allowFallbacks)
+            {
+                anchor = default;
+                resolvedFloorZ = floorZ;
+                return false;
+            }
+
+            // 2. Steep ramp / stair tread lift (32x32 box uphill edge can embed up to ~24 qu into a 45 deg ramp).
+            float maxLift = MathF.Min(BotNavigation.StepHeight, availLift);
+            if (maxLift > lift0 + 0.5f)
+            {
+                ReadOnlySpan<float> lifts = stackalloc float[] { 12f, 22f, 34f };
+                for (int i = 0; i < lifts.Length; i++)
+                {
+                    float lift = lifts[i];
+                    if (lift <= lift0 + 0.5f) continue;
+                    if (lift > maxLift)
+                    {
+                        var pMax = new Vector3(wx, wy, baseZ + maxLift);
+                        if (!trace.TestBoxStartSolid(pMax, mins, maxs, MoveFilter.WorldOnly, null))
+                        {
+                            anchor = pMax;
+                            resolvedFloorZ = floorZ;
+                            return true;
+                        }
+                        break;
+                    }
+                    var pl = new Vector3(wx, wy, baseZ + lift);
+                    if (!trace.TestBoxStartSolid(pl, mins, maxs, MoveFilter.WorldOnly, null))
+                    {
+                        anchor = pl;
+                        resolvedFloorZ = floorZ;
+                        return true;
+                    }
+                }
+            }
+
+            // 3. Open-grate / slatted catwalk settle (e.g. xoylent metal grate floors where a 0-width point trace
+            //    slips between bars to a sub-floor 40..96 qu below while the 32x32 player hull stands on top of the
+            //    walkable grate). Strictly bounded below ceilZ so it can never jump onto an upper storey.
+            float grateTopZ = MathF.Min(ceilZ - maxs.Z - 1f, baseZ + 112f);
+            if (grateTopZ > baseZ + BotNavigation.StepHeight + 4f)
+            {
+                var botPos = new Vector3(wx, wy, baseZ + 1f);
+                for (float startZ = grateTopZ; startZ > baseZ + BotNavigation.StepHeight + 4f; startZ -= 24f)
+                {
+                    var topPos = new Vector3(wx, wy, startZ);
+                    TraceResult settle = trace.Trace(topPos, mins, maxs, botPos, MoveFilter.WorldOnly, null);
+                    if (settle.StartSolid || settle.AllSolid)
+                        continue;
+                    if (settle.Fraction < 1f && settle.PlaneNormal.Z >= NavField.MinWalkableSlope)
+                    {
+                        float settledFloor = settle.EndPos.Z - OriginAboveFloor;
+                        if (settledFloor > floorZ && settledFloor - floorZ <= 104f)
+                        {
+                            var grateAnchor = new Vector3(wx, wy, settle.EndPos.Z + 1f);
+                            if (!trace.TestBoxStartSolid(grateAnchor, mins, maxs, MoveFilter.WorldOnly, null))
+                            {
+                                anchor = grateAnchor;
+                                resolvedFloorZ = settledFloor;
+                                return true;
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+
+            // 4. Wall-hugging cell center (e.g. 48-qu doorway misaligned with the 32-qu lattice):
+            //    nudge strictly inside the cell footprint (<= 12 qu) ONLY along a clear point trace.
+            var centerPt = new Vector3(wx, wy, baseZ + lift0);
+            float rampLift = MathF.Min(18f, maxLift);
+            bool tryRampLift = rampLift >= 10f;
+            for (int i = 0; i < AnchorNudges.Length; i++)
+            {
+                (float nx, float ny) = AnchorNudges[i];
+                var cand = new Vector3(wx + nx, wy + ny, baseZ + lift0);
+                TraceResult pt = trace.Trace(centerPt, Vector3.Zero, Vector3.Zero, cand, MoveFilter.WorldOnly, null);
+                if (pt.StartSolid || pt.AllSolid || pt.Fraction < 0.999f)
+                    continue;
+                if (!trace.TestBoxStartSolid(cand, mins, maxs, MoveFilter.WorldOnly, null))
+                {
+                    anchor = cand;
+                    resolvedFloorZ = floorZ;
+                    return true;
+                }
+                if (tryRampLift)
+                {
+                    var candLifted = new Vector3(wx + nx, wy + ny, baseZ + rampLift);
+                    if (!trace.TestBoxStartSolid(candLifted, mins, maxs, MoveFilter.WorldOnly, null))
+                    {
+                        anchor = candLifted;
+                        resolvedFloorZ = floorZ;
+                        return true;
+                    }
+                }
+            }
+
+            anchor = default;
+            resolvedFloorZ = floorZ;
+            return false;
+        }
+
+        private static bool IsHullSweepClear(TraceService trace, Vector3 from, Vector3 to)
+        {
+            TraceResult tr = trace.Trace(from, SpawnSystem.PlayerMins, SpawnSystem.PlayerMaxs, to, MoveFilter.WorldOnly, null);
+            return !tr.StartSolid && !tr.AllSolid && tr.Fraction >= 0.999f;
+        }
+
+        private static float TraceUpToZ(TraceService trace, Vector3 start, float targetZ)
+        {
+            if (targetZ <= start.Z) return start.Z;
+            var top = new Vector3(start.X, start.Y, targetZ);
+            TraceResult tr = trace.Trace(start, SpawnSystem.PlayerMins, SpawnSystem.PlayerMaxs, top, MoveFilter.WorldOnly, null);
+            if (tr.StartSolid || tr.AllSolid) return start.Z;
+            return tr.EndPos.Z;
+        }
+
+        /// <summary>
+        /// Wave 17 G1: Verify a physically continuous, unobstructed standing-player-hull polyline exists
+        /// through static world geometry (<see cref="MoveFilter.WorldOnly"/>) from <paramref name="predAnchor"/>
+        /// to <paramref name="curAnchor"/>. Rejects through-floor drops, through-wall edges, blocked gaps,
+        /// and ceiling-blocked climbs while keeping doors/lifts (submodels outside CollisionWorld) 100% passable.
+        /// </summary>
+        private static bool ValidateDirectedEdge(
+            TraceService trace,
+            Vector3 predAnchor,
+            Vector3 curAnchor,
+            float predFloorZ,
+            float curFloorZ,
+            int step,
+            bool curCeilingBlocksDrop,
+            out bool neededJumpOver)
+        {
+            neededJumpOver = false;
+            float forwardDz = curFloorZ - predFloorZ;
+
+            // Case C — Drop (forwardDz < -StepHeight, down to -400 qu):
+            // Must walk off the upper ledge without hitting a wall AND descend through an open vertical shaft
+            // with zero solid floor slabs or ceilings in the way.
+            if (forwardDz < -BotNavigation.StepHeight)
+                return TryValidateDrop(trace, predAnchor, curAnchor, predFloorZ, step, curCeilingBlocksDrop);
+
+            // Case A — Adjacent Walk / Step-Up / Shallow Drop (step == 1, |forwardDz| <= StepHeight):
+            if (step == 1 && forwardDz <= BotNavigation.StepHeight)
+            {
+                // Fast path (1 trace): handles flat floors, doorways, smooth slopes, and diagonal stairs.
+                if (IsHullSweepClear(trace, predAnchor, curAnchor))
+                    return true;
+
+                // Single ceiling-capped lift covering both step-up and low jump-over railings/curbs.
+                float predBaseZ = predFloorZ + OriginAboveFloor;
+                float stepTarget = MathF.Max(MathF.Max(predAnchor.Z, curAnchor.Z) + 2f, predBaseZ + BotNavigation.StepHeight);
+                float apexTarget = MathF.Max(predBaseZ + JumpApexHeight, curAnchor.Z + 2f);
+                float maxTopZ = TraceUpToZ(trace, predAnchor, MathF.Max(stepTarget, apexTarget));
+                if (maxTopZ <= predAnchor.Z + 0.5f)
+                    return false;
+
+                float stepTopZ = MathF.Min(maxTopZ, stepTarget);
+                var pStep = new Vector3(predAnchor.X, predAnchor.Y, stepTopZ);
+                if (stepTopZ >= curAnchor.Z - 0.5f)
+                {
+                    var qStep = new Vector3(curAnchor.X, curAnchor.Y, stepTopZ);
+                    TraceResult trStep = trace.Trace(pStep, SpawnSystem.PlayerMins, SpawnSystem.PlayerMaxs, qStep, MoveFilter.WorldOnly, null);
+                    if (!trStep.StartSolid && !trStep.AllSolid && trStep.Fraction >= 0.999f)
+                    {
+                        if (stepTopZ <= curAnchor.Z + 0.5f || IsHullSweepClear(trace, qStep, curAnchor))
+                            return true;
+                    }
+                    // If blocked by a low 35..42 qu railing/curb (not a ceiling), try full jump apex.
+                    if (maxTopZ > stepTopZ + 1f && trStep.PlaneNormal.Z > -0.5f)
+                    {
+                        var pApex = new Vector3(predAnchor.X, predAnchor.Y, maxTopZ);
+                        var qApex = new Vector3(curAnchor.X, curAnchor.Y, maxTopZ);
+                        if (IsHullSweepClear(trace, pApex, qApex)
+                            && (maxTopZ <= curAnchor.Z + 0.5f || IsHullSweepClear(trace, qApex, curAnchor)))
+                        {
+                            neededJumpOver = true;
+                            return true;
+                        }
+                    }
+                }
+                else if (IsHullSweepClear(trace, pStep, curAnchor))
+                {
+                    return true;
+                }
+                return false;
+            }
+
+            // Case B — Jump / Climb (forwardDz > StepHeight up to rise) OR Gap Jump (step > 1):
+            return TryValidateJumpArc(trace, predAnchor, curAnchor, predFloorZ, curFloorZ, step, checkDirectFirst: true);
+        }
+
+        private static bool TryValidateJumpArc(
+            TraceService trace,
+            Vector3 predAnchor,
+            Vector3 curAnchor,
+            float predFloorZ,
+            float curFloorZ,
+            int step,
+            bool checkDirectFirst)
+        {
+            float forwardDz = curFloorZ - predFloorZ;
+
+            // Short flat/downhill gaps (<= 3 cells = 96 qu) can be crossed cleanly even under a low ceiling
+            // if the direct full-hull sweep is completely clear.
+            if (checkDirectFirst && step <= 3 && forwardDz <= BotNavigation.StepHeight
+                && IsHullSweepClear(trace, predAnchor, curAnchor))
+            {
+                return true;
+            }
+
+            float predBaseZ = predFloorZ + OriginAboveFloor;
+            float desiredApexZ = MathF.Max(predBaseZ + JumpApexHeight, curAnchor.Z + 2f);
+            float topZ = TraceUpToZ(trace, predAnchor, desiredApexZ);
+
+            // Wide chasms (>= 4 cells = 128 qu) require genuine jump headroom above takeoff.
+            if (step >= 4 && topZ < predAnchor.Z + 12f)
+                return false;
+
+            if (topZ >= curAnchor.Z - 0.5f)
+            {
+                var pTop = new Vector3(predAnchor.X, predAnchor.Y, topZ);
+                var qTop = new Vector3(curAnchor.X, curAnchor.Y, topZ);
+                TraceResult trAcross = trace.Trace(pTop, SpawnSystem.PlayerMins, SpawnSystem.PlayerMaxs, qTop, MoveFilter.WorldOnly, null);
+                if (!trAcross.StartSolid && !trAcross.AllSolid && trAcross.Fraction >= 0.999f)
+                {
+                    if (topZ <= curAnchor.Z + 0.5f || IsHullSweepClear(trace, qTop, curAnchor))
+                        return true;
+                }
+                else if (forwardDz <= BotNavigation.StepHeight
+                         && (trAcross.StartSolid || trAcross.PlaneNormal.Z < -0.5f))
+                {
+                    // Full apex clipped a mid-gap ceiling/arch/beam: retry a lower jump arc.
+                    float lowArcZ = MathF.Max(predAnchor.Z, curAnchor.Z) + 12f;
+                    if (lowArcZ < topZ - 4f && lowArcZ >= curAnchor.Z - 0.5f)
+                    {
+                        var pMid = new Vector3(predAnchor.X, predAnchor.Y, lowArcZ);
+                        var qMid = new Vector3(curAnchor.X, curAnchor.Y, lowArcZ);
+                        if (IsHullSweepClear(trace, pMid, qMid) && IsHullSweepClear(trace, qMid, curAnchor))
+                            return true;
+                    }
+                }
+            }
+            else if (topZ >= curAnchor.Z - BotNavigation.StepHeight)
+            {
+                // Low overhang above pred: allow jump+step ONLY if the diagonal hull sweep from the
+                // ceiling-capped apex directly onto curAnchor is completely unobstructed.
+                var pTop = new Vector3(predAnchor.X, predAnchor.Y, topZ);
+                if (IsHullSweepClear(trace, pTop, curAnchor))
+                    return true;
+            }
+
+            return false;
+        }
+
+        private static bool TryValidateDrop(
+            TraceService trace,
+            Vector3 predAnchor,
+            Vector3 curAnchor,
+            float predFloorZ,
+            int step,
+            bool curCeilingBlocksDrop)
+        {
+            Vector3 mins = SpawnSystem.PlayerMins;
+            Vector3 maxs = SpawnSystem.PlayerMaxs;
+
+            // 1. Primary L-shaped drop: walk horizontally off pred to directly above cur, then drop straight down.
+            if (!curCeilingBlocksDrop)
+            {
+                var overCur = new Vector3(curAnchor.X, curAnchor.Y, predAnchor.Z);
+                TraceResult trH = trace.Trace(predAnchor, mins, maxs, overCur, MoveFilter.WorldOnly, null);
+                if (!trH.StartSolid && !trH.AllSolid && trH.Fraction >= 0.999f)
+                {
+                    TraceResult trV = trace.Trace(overCur, mins, maxs, curAnchor, MoveFilter.WorldOnly, null);
+                    if (!trV.StartSolid && !trV.AllSolid && trV.Fraction >= 0.999f)
+                        return true;
+
+                    // Grid-aligned ledge lip graze (|normal.Z| < 0.5 = vertical ledge face, NEVER a horizontal floor slab):
+                    // shift the drop column 8 qu outward along the ledge normal and verify all 3 hull segments.
+                    if (!trV.StartSolid && !trV.AllSolid && MathF.Abs(trV.PlaneNormal.Z) < 0.5f)
+                    {
+                        float nx = trV.PlaneNormal.X, ny = trV.PlaneNormal.Y;
+                        float nLenSq = nx * nx + ny * ny;
+                        if (nLenSq > 0.25f)
+                        {
+                            float invLen = 8f / MathF.Sqrt(nLenSq);
+                            var nudgedTop = new Vector3(curAnchor.X + nx * invLen, curAnchor.Y + ny * invLen, predAnchor.Z);
+                            var nudgedBot = new Vector3(nudgedTop.X, nudgedTop.Y, curAnchor.Z);
+                            if (IsHullSweepClear(trace, predAnchor, nudgedTop)
+                                && IsHullSweepClear(trace, nudgedTop, nudgedBot)
+                                && IsHullSweepClear(trace, nudgedBot, curAnchor))
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                else
+                {
+                    // Low balcony railing / curb at ledge: allow hopping over (up to jump apex) ONLY if the
+                    // elevated horizontal sweep AND full vertical drop shaft down to curAnchor are completely clear.
+                    float topZ = TraceUpToZ(trace, predAnchor, predFloorZ + OriginAboveFloor + JumpApexHeight);
+                    if (topZ > predAnchor.Z + 4f)
+                    {
+                        var pTop = new Vector3(predAnchor.X, predAnchor.Y, topZ);
+                        var overCurTop = new Vector3(curAnchor.X, curAnchor.Y, topZ);
+                        if (IsHullSweepClear(trace, pTop, overCurTop) && IsHullSweepClear(trace, overCurTop, curAnchor))
+                            return true;
+                    }
+                }
+            }
+
+            // 2. Multi-cell drop past an overhead beam/arch over cur: verify midpoint shaft polyline.
+            if (step >= 2)
+            {
+                float midX = 0.5f * (predAnchor.X + curAnchor.X);
+                float midY = 0.5f * (predAnchor.Y + curAnchor.Y);
+                var midTop = new Vector3(midX, midY, predAnchor.Z);
+                var midBot = new Vector3(midX, midY, curAnchor.Z);
+                if (IsHullSweepClear(trace, predAnchor, midTop)
+                    && IsHullSweepClear(trace, midTop, midBot)
+                    && IsHullSweepClear(trace, midBot, curAnchor))
+                {
+                    return true;
+                }
+            }
+
+            return false;
         }
 
         /// <summary>
@@ -329,6 +964,58 @@ public sealed class NavDistanceField
 
     // Keyed weakly so a field that falls out of the map cache does not pin its index here.
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<NavField, SpanIndex> _indexCache = new();
+
+    /// <summary>
+    /// Realistic vertical drop cost beyond <see cref="BotNavigation.StepHeight"/>: physics fall time at
+    /// stock gravity (<c>sv_gravity=800</c>) scaled by run speed (<c>sv_maxspeed=320</c>), plus a landing /
+    /// commitment margin so Dijkstra prefers smooth ramps/stairs over reckless cliff dives while still taking
+    /// genuine open vertical drop shortcuts when significantly faster.
+    /// </summary>
+    public static float DropEdgeCost(float dropHeight)
+    {
+        float excess = dropHeight - BotNavigation.StepHeight;
+        if (excess <= 0f) return 0f;
+        return MathF.Sqrt(2f * excess / 800f) * 320f + excess * 0.25f;
+    }
+
+    private static SpanIndex GetOrBuildSpanIndex(NavField field, CollisionWorld? explicitWorld = null)
+    {
+        CollisionWorld? world = explicitWorld ?? field.BoundWorld;
+        if (_indexCache.TryGetValue(field, out SpanIndex? existing))
+        {
+            if (world is null || existing.ValidatedWorldId != 0)
+                return existing;
+        }
+        return BuildAndCacheSpanIndex(field, world);
+    }
+
+    private static SpanIndex BuildAndCacheSpanIndex(NavField field, CollisionWorld? world)
+    {
+        if (world is null)
+            return _indexCache.GetValue(field, static f => new SpanIndex(f, world: null));
+
+        if (!_indexCache.TryGetValue(field, out SpanIndex? existing))
+            return _indexCache.GetValue(field, f => new SpanIndex(f, world));
+
+        if (existing.ValidatedWorldId != 0)
+            return existing;
+
+        // Upgrade an earlier geometry-less index once a matching CollisionWorld is bound.
+        var validated = new SpanIndex(field, world);
+        _indexCache.AddOrUpdate(field, validated);
+        return validated;
+    }
+
+    /// <summary>
+    /// Diagnostic stats for the cached static <see cref="NavField"/> routing graph (Wave 17 G1).
+    /// Triggers one-time construction if the graph has not been built yet.
+    /// </summary>
+    public static (bool Validated, double BuildMs, int TotalSpans, int AdmittedEdges, int RejectedEdges)
+        GetOrBuildGraphStats(NavField field, CollisionWorld? world = null)
+    {
+        SpanIndex idx = GetOrBuildSpanIndex(field, world);
+        return (idx.ValidatedWorldId != 0, idx.BuildMilliseconds, idx.Total, idx.AdmittedEdges, idx.RejectedEdges);
+    }
 
     // Per-thread specialized 4-ary min-heap matching PriorityQueue<int, float> exact sift order
     // without generic comparer indirection or per-build heap allocations.
@@ -624,7 +1311,10 @@ public sealed class NavDistanceField
         if (_warpCache.TryGetValue(field, out WarpLinks? existing) && existing.Key == key)
             return (existing.IntoDest.Count, existing.TotalSourceCount);
 
-        SpanIndex index = _indexCache.GetValue(field, static f => new SpanIndex(f));
+        CollisionWorld? validationWorld = world
+            ?? (trace is TraceService tsWorld ? tsWorld.World : null)
+            ?? field.BoundWorld;
+        SpanIndex index = GetOrBuildSpanIndex(field, validationWorld);
         var links = new WarpLinks(key);
 
         ReadOnlySpan<MapFeature> allFeatures = features.AsSpan();
@@ -1406,7 +2096,7 @@ public sealed class NavDistanceField
             return false;
         }
 
-        SpanIndex index = _indexCache.GetValue(field, static f => new SpanIndex(f));
+        SpanIndex index = GetOrBuildSpanIndex(field);
         bool hasSpan = TryResolveSameLayerSpanStatic(field, index, origin, out int srcSpan);
 
         ReadOnlySpan<MapFeature> all = features.AsSpan();
@@ -1745,7 +2435,7 @@ public sealed class NavDistanceField
     /// </summary>
     internal static bool TryResolveCacheKey(NavField field, Vector3 goal, out int seedSpan, out object? warpToken, out int totalSpans)
     {
-        SpanIndex index = _indexCache.GetValue(field, static f => new SpanIndex(f));
+        SpanIndex index = GetOrBuildSpanIndex(field);
         totalSpans = index.Total;
         _warpCache.TryGetValue(field, out WarpLinks? warps);
         warpToken = warps is not null && warps.IntoDest.Count > 0 ? warps : null;
@@ -1764,7 +2454,7 @@ public sealed class NavDistanceField
     /// </summary>
     public static NavDistanceField Build(NavField field, Vector3 goal, float[]? reuse = null, int[]? reuseNext = null)
     {
-        SpanIndex index = _indexCache.GetValue(field, static f => new SpanIndex(f));
+        SpanIndex index = GetOrBuildSpanIndex(field);
         int total = index.Total;
 
         float[] dist = reuse is not null && reuse.Length >= total ? reuse : new float[total];

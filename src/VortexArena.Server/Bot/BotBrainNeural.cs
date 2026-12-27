@@ -1048,11 +1048,25 @@ public sealed partial class BotBrain
     /// Returns false once grounded off a pad trigger, or after landing and later jumping off another ledge
     /// (<c>LastGroundTime &gt; LastTeleportTime</c>), or if the bot air-strafed away from the pad's exit arc.
     /// </summary>
-    public static bool IsInSafeJumpPadFlight(Player bot, NavField? field, MapFeatures? features, float now)
+    public static bool IsInSafeJumpPadFlight(Player bot, NavField? field, MapFeatures? features, float now,
+        bool requireRegisteredWarp = false)
     {
         Vector3 origin = bot.Origin;
-        if (features is not null && features.TryFind(origin, MapFeatureKind.JumpPad, out _))
-            return true;
+        if (features is not null && features.TryFind(origin, MapFeatureKind.JumpPad, out MapFeature standingPad))
+        {
+            if (requireRegisteredWarp || (field is not null && NavDistanceField.HasWarpCacheEntry(field)))
+                return NavDistanceField.IsInsideValidatedTransit(field, origin, features, MapFeatureKind.JumpPad);
+
+            if (standingPad.Exit == Vector3.Zero || standingPad.Exit == standingPad.Centre)
+                return false;
+            if (features.TryFind(standingPad.Exit, MapFeatureKind.Hurt, out _)
+                || features.OverlapsHurtBox(standingPad.Exit + SpawnSystem.PlayerMins, standingPad.Exit + SpawnSystem.PlayerMaxs))
+                return false;
+            return field is not null
+                && field.TrySampleBelow(standingPad.Exit + new Vector3(0f, 0f, 32f), out FloorSpan padExitSpan)
+                && padExitSpan.Has(NavContent.Standable)
+                && !padExitSpan.Has(NavContent.Harmful | NavContent.Lethal | NavContent.Void);
+        }
 
         if (bot.OnGround)
             return false;
@@ -1103,6 +1117,11 @@ public sealed partial class BotBrain
                     continue;
 
                 matchedAnyPad = true;
+                if (requireRegisteredWarp || (field is not null && NavDistanceField.HasWarpCacheEntry(field)))
+                {
+                    if (field is null || !NavDistanceField.HasValidatedTransitFeature(field, in f))
+                        continue;
+                }
                 float maxFlight = MathF.Max(f.TransitTime + 0.75f, 2.0f);
                 if (elapsed > maxFlight)
                     continue;

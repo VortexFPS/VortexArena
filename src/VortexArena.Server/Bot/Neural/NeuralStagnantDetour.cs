@@ -1191,6 +1191,7 @@ public sealed class NeuralStagnantDetour
                     _loopDetectionsWithoutNetProgress = 0;
                     _waitingForForcedSuccessorProgress = false;
                     _stalledAfterForcedSuccessor = 0;
+                    _prevDetourDistSq = float.MaxValue;
                     _lastForcedSuccessorSpanIdx = -1;
                 }
                 else if (rawDist < _escalationBestDist)
@@ -1237,6 +1238,7 @@ public sealed class NeuralStagnantDetour
                 _loopDetectionsWithoutNetProgress = 0;
                 _waitingForForcedSuccessorProgress = false;
                 _stalledAfterForcedSuccessor = 0;
+                _prevDetourDistSq = float.MaxValue;
                 _lastForcedSuccessorSpanIdx = -1;
             }
 
@@ -1343,6 +1345,9 @@ public sealed class NeuralStagnantDetour
                     route.TryResolveSpanIndex(escBcPos, out _detourTargetSpanIdx);
                     _pendingBreadcrumbOnward = escOnwardPos;
                     _hasPendingBreadcrumbOnward = true;
+                    _waitingForForcedSuccessorProgress = true;
+                    _stalledAfterForcedSuccessor = 0;
+                    _prevDetourDistSq = (origin - escBcPos).LengthSquared();
                     _stepsRemaining = BacktrackDetourMaxSteps;
                     _detourStartDist = hasFiniteGeo ? rawDist : curDist;
                     _stagnantCount = 0;
@@ -1361,7 +1366,8 @@ public sealed class NeuralStagnantDetour
                     return true;
                 }
 
-                // If no safe breadcrumb is reachable with an alternate onward route, force a fresh non-banned escape.
+                // If no safe breadcrumb is reachable with an alternate onward route, force a fresh non-banned escape
+                // AND rearm the stationary-stall fallback identically to lines 1596-1598 so subsequent stalls fire cleanly.
                 _active = false;
                 _activeIsBacktrack = false;
                 _activeIsBreadcrumbBacktrack = false;
@@ -1380,13 +1386,30 @@ public sealed class NeuralStagnantDetour
                     route.TryResolveSpanIndex(origin, out _detourStartSpanIdx);
                     _detourTargetSpanIdx = altEscSpan;
                     _lastForcedSuccessorSpanIdx = altEscSpan;
+                    _waitingForForcedSuccessorProgress = true;
+                    _stalledAfterForcedSuccessor = 0;
+                    _prevDetourDistSq = (origin - altEscPos).LengthSquared();
                     _stepsRemaining = BacktrackDetourMaxSteps;
                     _detourStartDist = hasFiniteGeo ? rawDist : curDist;
+                    _stagnantCount = 0;
+                    _loopSteps = 0;
+                    _loopAnchor = origin;
+                    _noProgressCount = 0;
+                    _spanLoopRevisits = 0;
+                    _spanHistoryCount = 0;
+                    _spanHistoryWriteIdx = 0;
+                    _anchor = origin;
                     _forcedSuccessorTriggers++;
                     _tier2Triggers++;
                     detourPoint = altEscPos;
                     return true;
                 }
+
+                // Neither breadcrumb nor forced distinct successor was currently selectable: keep stall fallback
+                // armed so a subsequent stall window retries once bans expire or position shifts.
+                _waitingForForcedSuccessorProgress = true;
+                _stalledAfterForcedSuccessor = 0;
+                _prevDetourDistSq = float.MaxValue;
             }
         }
 
@@ -1418,6 +1441,8 @@ public sealed class NeuralStagnantDetour
                     _detourStartOrigin = origin;
                     route.TryResolveSpanIndex(origin, out _detourStartSpanIdx);
                     route.TryResolveSpanIndex(onward, out _detourTargetSpanIdx);
+                    if (_waitingForForcedSuccessorProgress)
+                        _prevDetourDistSq = (origin - onward).LengthSquared();
                     _stepsRemaining = DetourMaxSteps;
                     _detourStartDist = hasFiniteGeo ? rawDist : curDist;
                     detourPoint = onward;
@@ -1630,6 +1655,9 @@ public sealed class NeuralStagnantDetour
                 route.TryResolveSpanIndex(bcPos, out _detourTargetSpanIdx);
                 _pendingBreadcrumbOnward = onwardPos;
                 _hasPendingBreadcrumbOnward = true;
+                _waitingForForcedSuccessorProgress = true;
+                _stalledAfterForcedSuccessor = 0;
+                _prevDetourDistSq = (origin - bcPos).LengthSquared();
                 _stepsRemaining = BacktrackDetourMaxSteps;
                 _detourStartDist = hasFiniteGeo ? rawDist : curDist;
                 _stagnantCount = 0;
@@ -1662,6 +1690,12 @@ public sealed class NeuralStagnantDetour
                 _detourStartOrigin = origin;
                 route.TryResolveSpanIndex(origin, out _detourStartSpanIdx);
                 route.TryResolveSpanIndex(backSelected, out _detourTargetSpanIdx);
+                if (_loopDetectionsWithoutNetProgress >= LoopDetectionsBeforeForcedSuccessor)
+                {
+                    _waitingForForcedSuccessorProgress = true;
+                    _stalledAfterForcedSuccessor = 0;
+                    _prevDetourDistSq = (origin - backSelected).LengthSquared();
+                }
                 _stepsRemaining = BacktrackDetourMaxSteps;
                 _detourStartDist = hasFiniteGeo ? rawDist : curDist;
                 _stagnantCount = 0;

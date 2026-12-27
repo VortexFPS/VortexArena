@@ -30,6 +30,7 @@ public readonly struct SafetyVerificationResult
     public readonly bool SafeAlternativeFound;
     public readonly SafetyAlternativeKind BestAlternative;
     public readonly float Penalty;
+    public readonly bool Uncertain;
 
     public SafetyVerificationResult(
         bool evaluated,
@@ -37,7 +38,8 @@ public readonly struct SafetyVerificationResult
         bool suppressedBySafeTransit,
         bool safeAlternativeFound,
         SafetyAlternativeKind bestAlternative,
-        float penalty)
+        float penalty,
+        bool uncertain = false)
     {
         Evaluated = evaluated;
         ChosenUnsafe = chosenUnsafe;
@@ -45,6 +47,7 @@ public readonly struct SafetyVerificationResult
         SafeAlternativeFound = safeAlternativeFound;
         BestAlternative = bestAlternative;
         Penalty = penalty;
+        Uncertain = uncertain;
     }
 
     public static SafetyVerificationResult Skipped => default;
@@ -70,8 +73,11 @@ public sealed class NeuralSafetyVerifier
     /// <summary>Short forecast horizon (ticks) when the candidate remains grounded.</summary>
     public const int ShortForecastTicks = 32;
 
-    /// <summary>Extended forecast horizon (ticks) when the candidate enters airborne flight.</summary>
-    public const int ExtendedForecastTicks = 64;
+    /// <summary>Extended forecast horizon (ticks) when the candidate enters airborne flight (2.0 s at 64 Hz).</summary>
+    public const int ExtendedForecastTicks = 128;
+
+    /// <summary>Hard cap allowing a full landing support confirmation window after airborne arrival.</summary>
+    private const int MaxLandingConfirmTicks = ExtendedForecastTicks + MinSafeSupportedTicks;
 
     /// <summary>Maximum plausible physical alternatives evaluated when the chosen action is unsafe.</summary>
     public const int MaxAlternatives = 6;
@@ -109,6 +115,7 @@ public sealed class NeuralSafetyVerifier
         Safe = 0,
         SafeTransit = 1,
         UnsafeLethal = 2,
+        Uncertain = 3,
     }
 
     private readonly PlayerPhysics _physics = new();
@@ -156,8 +163,9 @@ public sealed class NeuralSafetyVerifier
         if (Api.Services is null || (field is null && features is null))
             return SafetyVerificationResult.Skipped;
 
-        // Suppress immediately when standing inside or actively riding a validated jump pad / teleporter / warpzone.
-        if (BotBrain.IsInSafeJumpPadFlight(bot, field, features, now))
+        // Suppress immediately ONLY when standing inside or actively riding a validated warp/pad/teleporter
+        // with an actual registered link in NavDistanceField (never an unvalidated or blocked pad).
+        if (BotBrain.IsInSafeJumpPadFlight(bot, field, features, now, requireRegisteredWarp: true))
             return new SafetyVerificationResult(false, false, suppressedBySafeTransit: true, false, SafetyAlternativeKind.None, 0f);
         if (features is not null && IsInsideValidatedTransit(bot.Origin, field, features))
             return new SafetyVerificationResult(false, false, suppressedBySafeTransit: true, false, SafetyAlternativeKind.None, 0f);
@@ -194,6 +202,9 @@ public sealed class NeuralSafetyVerifier
 
         if (chosenOutcome == RolloutOutcome.Safe)
             return new SafetyVerificationResult(true, false, suppressedBySafeTransit: false, false, SafetyAlternativeKind.None, 0f);
+
+        if (chosenOutcome == RolloutOutcome.Uncertain)
+            return new SafetyVerificationResult(true, false, suppressedBySafeTransit: false, false, SafetyAlternativeKind.None, 0f, uncertain: true);
 
         UnsafeChosenCount++;
 
@@ -277,7 +288,7 @@ public sealed class NeuralSafetyVerifier
                 worldMinsZ,
                 out Vector3 altEndPos);
 
-            if (altOutcome == RolloutOutcome.UnsafeLethal)
+            if (altOutcome is RolloutOutcome.UnsafeLethal or RolloutOutcome.Uncertain)
                 continue;
 
             // Verify alternative preserves meaningful route progress (never reward fleeing into an unreachable spot).
@@ -412,7 +423,6 @@ public sealed class NeuralSafetyVerifier
         SeedScratchEntity(bot);
         try
         {
-            float startOriginZ = bot.Origin.Z;
             Vector3 mins = _scratch.Mins;
             Vector3 maxs = _scratch.Maxs;
             int horizon = ShortForecastTicks;
@@ -504,14 +514,16 @@ public sealed class NeuralSafetyVerifier
                     if (safeFloor)
                     {
                         safeSupportedTicks++;
+                        // When an airborne trajectory lands near the end of ExtendedForecastTicks, allow a full
+                        // MinSafeSupportedTicks confirmation window before concluding.
+                        if (wentAirborne && safeSupportedTicks == 1 && t + MinSafeSupportedTicks > horizon)
+                            horizon = Math.Min(MaxLandingConfirmTicks, t + MinSafeSupportedTicks);
+
                         // Early-exit SAFE once >= 8 consecutive safe supported ticks occur after landing (or after short horizon).
                         if (safeSupportedTicks >= MinSafeSupportedTicks && (wentAirborne || t >= ShortForecastTicks - 1))
                         {
-                            if (route is null || route.DistanceAt(curOrg) < NavDistanceField.Unreachable)
-                            {
-                                endOrigin = curOrg;
-                                return RolloutOutcome.Safe;
-                            }
+                            endOrigin = curOrg;
+                            return RolloutOutcome.Safe;
                         }
                     }
                     else
@@ -527,34 +539,17 @@ public sealed class NeuralSafetyVerifier
                         wentAirborne = true;
                         horizon = ExtendedForecastTicks;
                     }
-
-                    // Deep unrecoverable-fall early exit (only after dropping > 384 qu below takeoff so downward
-                    // gap jumps onto lower safe platforms are never falsely aborted mid-flight).
-                    if (curOrg.Z < startOriginZ - 384f && _scratch.Velocity.Z < -320f && (t & 3) == 0)
-                    {
-                        if (IsAirborneDropUnrecoverable(curOrg, mins, maxs, field, features, worldMinsZ))
-                        {
-                            endOrigin = curOrg;
-                            return RolloutOutcome.UnsafeLethal;
-                        }
-                    }
                 }
             }
 
             endOrigin = _scratch.Origin;
             if (safeSupportedTicks >= MinSafeSupportedTicks)
-            {
-                if (route is null || route.DistanceAt(endOrigin) < NavDistanceField.Unreachable)
-                    return RolloutOutcome.Safe;
-            }
-
-            // Still airborne at end of 64-tick forecast -> check whether landing directly beneath is unrecoverable.
-            if (!_scratch.OnGround)
-            {
-                if (IsAirborneDropUnrecoverable(endOrigin, mins, maxs, field, features, worldMinsZ))
-                    return RolloutOutcome.UnsafeLethal;
                 return RolloutOutcome.Safe;
-            }
+
+            // Still cleanly airborne at cap with no confirmed lethal hazard/void hit -> abstain (Uncertain, 0 penalty)
+            // rather than projecting vertically downward and falsely penalizing long valid gap jumps.
+            if (!_scratch.OnGround)
+                return RolloutOutcome.Uncertain;
 
             return safeSupportedTicks > 0 ? RolloutOutcome.Safe : RolloutOutcome.UnsafeLethal;
         }
@@ -566,59 +561,8 @@ public sealed class NeuralSafetyVerifier
         }
     }
 
-    private static bool IsAirborneDropUnrecoverable(Vector3 origin, Vector3 mins, Vector3 maxs,
-        NavField? field, MapFeatures? features, float worldMinsZ)
-    {
-        Vector3 downEnd = new(origin.X, origin.Y, MathF.Max(worldMinsZ - 128f, origin.Z - 1024f));
-        TraceResult tr = Api.Trace.Trace(origin, mins, maxs, downEnd, MoveFilter.NoMonsters, null);
-        if (tr.StartSolid || tr.AllSolid)
-            return false;
-        if (tr.Fraction >= 1f || tr.EndPos.Z < worldMinsZ - 64f)
-            return true;
-        if ((tr.DpHitContents & (SuperContents.Lava | SuperContents.Sky)) != 0
-            || (tr.DpHitQ3SurfaceFlags & Q3SurfaceFlags.Sky) != 0)
-            return true;
-        if (features is not null
-            && (features.SweptHullOverlapsHurt(origin, tr.EndPos, mins, maxs)
-                || features.OverlapsHurtBox(tr.EndPos + mins, tr.EndPos + maxs)))
-            return true;
-        int pc = Api.Trace.PointContents(tr.EndPos)
-            | Api.Trace.PointContents(new Vector3(tr.EndPos.X, tr.EndPos.Y, tr.EndPos.Z + mins.Z + 4f));
-        if ((pc & (SuperContents.Lava | SuperContents.Sky)) != 0)
-            return true;
-        if (field is not null && field.TrySampleBelow(tr.EndPos, out FloorSpan sp)
-            && sp.Has(NavContent.Lethal | NavContent.Void))
-            return true;
-        return false;
-    }
-
     private static bool IsInsideValidatedTransit(Vector3 origin, NavField? field, MapFeatures features)
-    {
-        Vector3 mins = SpawnSystem.PlayerMins;
-        Vector3 maxs = SpawnSystem.PlayerMaxs;
-        if (features.TryFind(origin, MapFeatureKind.JumpPad, out MapFeature pad))
-            return IsTransitExitSafe(in pad, field, features, mins, maxs);
-        if (features.TryFind(origin, MapFeatureKind.Teleporter, out MapFeature tele))
-            return IsTransitExitSafe(in tele, field, features, mins, maxs);
-        if (features.TryFind(origin, MapFeatureKind.Warpzone, out MapFeature wz))
-            return IsTransitExitSafe(in wz, field, features, mins, maxs);
-        return false;
-    }
-
-    private static bool IsTransitExitSafe(in MapFeature f, NavField? field, MapFeatures features,
-        Vector3 mins, Vector3 maxs)
-    {
-        if (f.Exit == Vector3.Zero || f.Exit == f.Centre)
-            return false;
-        if (features.OverlapsHurtBox(f.Exit + mins, f.Exit + maxs))
-            return false;
-        if (field is not null
-            && (!field.TrySampleBelow(f.Exit + new Vector3(0f, 0f, 32f), out FloorSpan sp)
-                || !sp.Has(NavContent.Standable)
-                || sp.Has(NavContent.Lethal | NavContent.Void | NavContent.Harmful)))
-            return false;
-        return true;
-    }
+        => NavDistanceField.IsInsideValidatedTransit(field, origin, features);
 
     private void SeedScratchEntity(Player bot)
     {

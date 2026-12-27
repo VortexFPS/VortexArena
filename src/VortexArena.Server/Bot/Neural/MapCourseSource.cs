@@ -804,20 +804,24 @@ public sealed class MapCourseSource
 
     /// <summary>
     /// True when the walked route from <paramref name="spawn"/> fails the lateral exposure filter
-    /// (treating open missing lateral floors as exposed unless a solid wall guards the edge or a verified
-    /// warp/transit crosses it — Wave 16 F2).
+    /// (flagging lethal/void/harmful/lava/slime/hurt hazards before the <see cref="UnrecoverableDrop"/> threshold,
+    /// treating open missing lateral floors as exposed unless a solid wall guards the edge, and exempting
+    /// transit crossings strictly when THIS route traverses a verified warp edge — Wave 16 F2).
     /// </summary>
     public static bool IsRouteExposed(NavField field, NavDistanceField dist, Vector3 spawn,
-        CollisionWorld? world = null)
+        CollisionWorld? world = null, MapFeatures? features = null)
         => EvaluateRouteShape(field, dist, spawn, float.PositiveInfinity, testExposure: true,
-               world is not null ? new TraceService(world) : null) == RouteShapeResult.Exposed;
+               world is not null ? new TraceService(world) : null, features) == RouteShapeResult.Exposed;
+
+    private const NavContent LateralHazardMask =
+        NavContent.Lethal | NavContent.Void | NavContent.Harmful | NavContent.Lava | NavContent.Slime;
 
     /// <summary>
-    /// Single-pass route shape check fusing step-up bounding and unrecoverable-drop / missing-floor exposure
+    /// Single-pass route shape check fusing step-up bounding and hazard / unrecoverable-drop / missing-floor exposure
     /// along the geodesic descent, avoiding walking <see cref="NavDistanceField.PointAlongRoute"/> twice per candidate.
     /// </summary>
     private static RouteShapeResult EvaluateRouteShape(NavField field, NavDistanceField dist, Vector3 spawn,
-        float maxStepUp, bool testExposure, TraceService? worldTrace = null)
+        float maxStepUp, bool testExposure, TraceService? worldTrace = null, MapFeatures? features = null)
     {
         bool checkStep = !float.IsPositiveInfinity(maxStepUp);
         if (!checkStep && !testExposure) return RouteShapeResult.Ok;
@@ -833,39 +837,65 @@ public sealed class MapCourseSource
         {
             Vector3 next = dist.PointAlongRoute(cur, RouteSampleSpacing);
             bool hasNext = (next - cur).LengthSquared() >= 1f;
-            bool transitCrossing = dist.HasVerifiedTransitFrom(cur)
-                || (hasNext && (next - cur).LengthSquared() > NavDistanceField.TransitHopDistSq);
+            // Exempt transit crossings strictly when THIS route step traverses a verified registered warp edge.
+            bool transitCrossing = dist.RouteStepUsesVerifiedTransit(cur, RouteSampleSpacing);
 
             if (testExposure)
             {
                 samples++;
                 if (!transitCrossing)
                 {
+                    Vector3 mins = SpawnSystem.PlayerMins;
+                    Vector3 maxs = SpawnSystem.PlayerMaxs;
                     for (int d = 0; d < 8; d++)
                     {
                         var probe = new Vector3(cur.X + dxs[d] * LedgeProbe, cur.Y + dys[d] * LedgeProbe, cur.Z);
                         if (!field.TrySampleBelow(probe, out FloorSpan span))
                         {
-                            // Wave 16 F2: missing lateral floor counts as exposure unless a verified
-                            // warp/transit crosses it, a solid wall guards it, or physical downward trace
-                            // confirms a survivable non-lethal floor within UnrecoverableDrop.
-                            if (IsMissingLateralFloorExposed(field, dist, worldTrace, cur, probe, prevFloor))
+                            // Wave 16 F2: missing lateral floor counts as exposure unless a solid wall guards it
+                            // or physical downward trace confirms a survivable non-lethal floor within UnrecoverableDrop.
+                            if (IsMissingLateralFloorExposed(field, worldTrace, features, cur, probe, prevFloor))
                             {
                                 exposed++;
                                 break;
                             }
                             continue;
                         }
-                        if (span.Has(NavContent.Void))
+
+                        // Check lethal/harmful/void/lava/slime flags and hurt-box overlap BEFORE UnrecoverableDrop
+                        // so any shallow drop (e.g. -48 qu) into lava, slime, or trigger_hurt is always flagged exposed.
+                        bool lateralHazard = span.Has(LateralHazardMask);
+                        Vector3 probeLanding = new(probe.X, probe.Y, span.FloorZ + NavDistanceField.OriginAboveFloor);
+                        if (!lateralHazard)
                         {
-                            if (!dist.HasVerifiedTransitAt(probe))
+                            Vector3 probeAtCurZ = new(probe.X, probe.Y, prevFloor + NavDistanceField.OriginAboveFloor);
+                            if (NavDistanceField.OverlapsHurtVolume(probeLanding + mins, probeLanding + maxs, features)
+                                || NavDistanceField.SweptHullOverlapsHurtVolume(probeAtCurZ, probeLanding, mins, maxs, features))
+                            {
+                                lateralHazard = true;
+                            }
+                            else if (worldTrace is not null)
+                            {
+                                int pc = worldTrace.PointContents(probeLanding)
+                                    | worldTrace.PointContents(new Vector3(probe.X, probe.Y, span.FloorZ + 4f));
+                                if ((pc & (SuperContents.Lava | SuperContents.Slime | SuperContents.Sky)) != 0)
+                                    lateralHazard = true;
+                            }
+                        }
+
+                        if (lateralHazard)
+                        {
+                            if (worldTrace is null || !IsLateralEdgeBlockedBySolidWall(worldTrace, cur, probe, prevFloor))
                             {
                                 exposed++;
                                 break;
                             }
                             continue;
                         }
+
                         if (prevFloor - span.FloorZ < UnrecoverableDrop) continue;
+                        if (worldTrace is not null && IsLateralEdgeBlockedBySolidWall(worldTrace, cur, probe, prevFloor))
+                            continue;
                         var landing = new Vector3(probe.X, probe.Y, span.FloorZ + 1f);
                         if (dist.DistanceAt(landing) >= NavDistanceField.Unreachable) { exposed++; break; }
                     }
@@ -888,11 +918,11 @@ public sealed class MapCourseSource
         return RouteShapeResult.Ok;
     }
 
-    private static bool IsMissingLateralFloorExposed(NavField field, NavDistanceField dist,
-        TraceService? worldTrace, Vector3 cur, Vector3 probe, float prevFloor)
+    private static bool IsMissingLateralFloorExposed(NavField field,
+        TraceService? worldTrace, MapFeatures? features, Vector3 cur, Vector3 probe, float prevFloor)
     {
-        if (dist.HasVerifiedTransitAt(probe))
-            return false;
+        Vector3 mins = SpawnSystem.PlayerMins;
+        Vector3 maxs = SpawnSystem.PlayerMaxs;
 
         if (worldTrace is not null)
         {
@@ -916,10 +946,18 @@ public sealed class MapCourseSource
                 int pc = worldTrace.PointContents(down.EndPos + new Vector3(0f, 0f, 4f));
                 if ((pc & (SuperContents.Sky | SuperContents.Lava | SuperContents.Slime)) != 0)
                     return true;
+                Vector3 settled = new(probe.X, probe.Y, down.EndPos.Z + NavDistanceField.OriginAboveFloor);
+                if (NavDistanceField.SweptHullOverlapsHurtVolume(top, settled, mins, maxs, features)
+                    || NavDistanceField.OverlapsHurtVolume(settled + mins, settled + maxs, features))
+                    return true;
                 return false;
             }
             return true;
         }
+
+        Vector3 probeOrg = new(probe.X, probe.Y, prevFloor + NavDistanceField.OriginAboveFloor);
+        if (NavDistanceField.OverlapsHurtVolume(probeOrg + mins, probeOrg + maxs, features))
+            return true;
 
         // Geometry-less fallback: a non-empty column whose spans are all above probe.Z + StepHeight
         // represents an upper platform/wall, whereas an empty column is an open missing floor.

@@ -10,6 +10,7 @@ using VortexArena.Common.Services;
 using VortexArena.Engine.Collision;
 using VortexArena.Engine.Simulation;
 using VortexArena.Server;
+using VortexArena.Server.Bot;
 using VortexArena.Server.Bot.Neural;
 using Xunit;
 
@@ -779,5 +780,627 @@ public sealed class Wave16NavigationAndSafetyTests
         {
             ResetWave16Cvars();
         }
+    }
+
+    // =============================================================================================
+    // Wave 16 Pre-Launch Audit Probes — Findings #1, #2, #3
+    // =============================================================================================
+
+    [Fact]
+    public void Wave16_AuditF1_SafetyVerifier_Tick69LowerDeckLandingZeroPenalty_AndAbstainWhenAirborneAtCap()
+    {
+        // Probe 1a: Astra synthetic gap from (-24, 0, 24) at +360 onto lower deck starting at x=430, z=-176.
+        // PlayerPhysics.Move lands safely at tick ~69 and stays supported >= 32 ticks -> MUST receive 0.0 penalty!
+        var lowerDeckCol = new CollisionWorld();
+        lowerDeckCol.AddBrush(Brush.FromBox(new Vector3(-256f, -192f, -32f), new Vector3(0f, 192f, 0f), SuperContents.Solid));
+        lowerDeckCol.AddBrush(Brush.FromBox(new Vector3(430f, -192f, -208f), new Vector3(960f, 192f, -176f), SuperContents.Solid));
+        lowerDeckCol.BuildGrid();
+
+        var gw = new GameWorld(lowerDeckCol, new List<EntityDict>
+        {
+            new("worldspawn"),
+            new("info_player_deathmatch", new Vector3(-128f, 0f, 24f)),
+        });
+        gw.Boot("dm");
+        try
+        {
+            NavField field = NavFieldBaker.Bake(lowerDeckCol, "w16_audit_f1_lowerdeck", lowerDeckCol.GetGeometryHash(), gw.Services.EntityTable.All);
+            var features = new MapFeatures();
+            features.Build(gw.Services.EntityTable.All, gw.Warpzones.Zones);
+            NavDistanceField route = NavDistanceField.Build(field, new Vector3(800f, 0f, -152f));
+
+            Player bot = gw.Clients.ClientConnect(isBot: true, netName: "f1lower").Player;
+            bot.Mins = SpawnSystem.PlayerMins;
+            bot.Maxs = SpawnSystem.PlayerMaxs;
+            bot.Origin = new Vector3(-24f, 0f, 24f);
+            bot.Velocity = new Vector3(360f, 0f, 0f);
+            bot.Angles = Vector3.Zero;
+            bot.ViewAngles = Vector3.Zero;
+            bot.Flags |= EntFlags.OnGround | EntFlags.JumpReleased;
+            gw.ServerServices.ServerEntities.LinkPlayer(bot);
+
+            var obs = new float[NeuralObservation.Size];
+            obs[NeuralObservation.OffContext + 28] = 1f;
+            var gapJump = new NeuralAction { MoveForward = 1f, MoveRight = 0f, Jump = true };
+
+            var verifier = new NeuralSafetyVerifier();
+            SafetyVerificationResult res = verifier.Evaluate(
+                bot, in gapJump, Vector3.UnitX, obs, field, route, features,
+                gw.Time, maxSpeed: 360f, worldMinsZ: lowerDeckCol.WorldMins.Z, isStage12: false);
+
+            Assert.True(res.Evaluated);
+            Assert.False(res.ChosenUnsafe, "lower-deck gap landing safely at tick 69 MUST NOT be flagged unsafe");
+            Assert.False(res.Uncertain);
+            Assert.Equal(0f, res.Penalty);
+
+            // Verify 0 B heap allocations on warmed extended airborne rollout.
+            long allocBefore = GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < 8; i++)
+            {
+                _ = verifier.Evaluate(
+                    bot, in gapJump, Vector3.UnitX, obs, field, route, features,
+                    gw.Time, maxSpeed: 360f, worldMinsZ: lowerDeckCol.WorldMins.Z, isStage12: false);
+            }
+            Assert.Equal(0L, GC.GetAllocatedBytesForCurrentThread() - allocBefore);
+        }
+        finally
+        {
+            gw.Shutdown();
+        }
+
+        // Probe 1b: Still cleanly airborne at ExtendedForecastTicks cap with no lethal hazard/void hit
+        // -> MUST abstain (Uncertain = true, ChosenUnsafe = false, Penalty = 0.0f) rather than assuming lethal!
+        var highCol = new CollisionWorld();
+        highCol.AddBrush(Brush.FromBox(new Vector3(-256f, -192f, -32f), new Vector3(0f, 192f, 0f), SuperContents.Solid));
+        highCol.BuildGrid();
+
+        var gwHigh = new GameWorld(highCol, new List<EntityDict>
+        {
+            new("worldspawn"),
+            new("info_player_deathmatch", new Vector3(-128f, 0f, 24f)),
+        });
+        gwHigh.Boot("dm");
+        try
+        {
+            NavField field = NavFieldBaker.Bake(highCol, "w16_audit_f1_abstain", highCol.GetGeometryHash(), gwHigh.Services.EntityTable.All);
+            var features = new MapFeatures();
+            features.Build(gwHigh.Services.EntityTable.All, gwHigh.Warpzones.Zones);
+            NavDistanceField route = NavDistanceField.Build(field, new Vector3(-192f, 0f, 24f));
+
+            Player bot = gwHigh.Clients.ClientConnect(isBot: true, netName: "f1abstain").Player;
+            bot.Mins = SpawnSystem.PlayerMins;
+            bot.Maxs = SpawnSystem.PlayerMaxs;
+            bot.Origin = new Vector3(-24f, 0f, 24f);
+            bot.Velocity = new Vector3(360f, 0f, 0f);
+            bot.Angles = Vector3.Zero;
+            bot.ViewAngles = Vector3.Zero;
+            bot.Flags |= EntFlags.OnGround | EntFlags.JumpReleased;
+            gwHigh.ServerServices.ServerEntities.LinkPlayer(bot);
+
+            var obs = new float[NeuralObservation.Size];
+            obs[NeuralObservation.OffContext + 28] = 1f;
+            var leap = new NeuralAction { MoveForward = 1f, MoveRight = 0f, Jump = true };
+
+            var verifier = new NeuralSafetyVerifier();
+            // Deep worldMinsZ (-4096) with no hurt box / sky / lava hit inside 128 ticks -> cleanly airborne at cap.
+            SafetyVerificationResult res = verifier.Evaluate(
+                bot, in leap, Vector3.UnitX, obs, field, route, features,
+                gwHigh.Time, maxSpeed: 360f, worldMinsZ: -4096f, isStage12: false);
+
+            Assert.True(res.Evaluated);
+            Assert.True(res.Uncertain, "cleanly airborne trajectory at cap with no confirmed hazard MUST abstain as Uncertain");
+            Assert.False(res.ChosenUnsafe);
+            Assert.Equal(0f, res.Penalty);
+        }
+        finally
+        {
+            gwHigh.Shutdown();
+        }
+    }
+
+    [Fact]
+    public void Wave16_AuditF1_SafetyVerifier_BlockedPadZeroRegisteredLinks_DoesNotSuppressVerification()
+    {
+        // Arena: platform X in [-256, 64], Y in [-192, 192], Z = 0, lethal trigger_hurt pit past X > 64.
+        // Blocked jump pad at (0, 0, 16) has a low solid ceiling at Z in [96, 128] so RegisterWarps registers 0 links!
+        // Upper target deck at X in [440, 760], Z = 200 IS standable so old exit-only checks falsely passed!
+        var col = new CollisionWorld();
+        col.AddBrush(Brush.FromBox(new Vector3(-256f, -192f, -32f), new Vector3(64f, 192f, 0f), SuperContents.Solid));
+        col.AddBrush(Brush.FromBox(new Vector3(440f, -192f, 168f), new Vector3(760f, 192f, 200f), SuperContents.Solid));
+        // Blocking ceiling ONLY over the blocked pad at Y in [-96, 96], Z in [96, 128].
+        col.AddBrush(Brush.FromBox(new Vector3(-80f, -96f, 96f), new Vector3(80f, 96f, 128f), SuperContents.Solid));
+        // A second VALID pad at Y = -320 (separate clean deck, unobstructed) to prove exact per-pad identity!
+        col.AddBrush(Brush.FromBox(new Vector3(-256f, -448f, -32f), new Vector3(64f, -224f, 0f), SuperContents.Solid));
+        col.AddBrush(Brush.FromBox(new Vector3(440f, -448f, 168f), new Vector3(760f, -224f, 200f), SuperContents.Solid));
+        col.BuildGrid();
+
+        // Case A: ONLY the blocked pad exists -> RegisterWarps returns (0, 0).
+        var gwBlockedOnly = new GameWorld(col, new List<EntityDict>
+        {
+            new("worldspawn"),
+            new("info_player_deathmatch", new Vector3(-128f, 0f, 24f)),
+            new("trigger_push", new Vector3(0f, 0f, 16f))
+            {
+                Fields = { ["mins"] = "-48 -48 -16", ["maxs"] = "48 48 32", ["target"] = "blocked_tgt", ["height"] = "128" },
+            },
+            new("target_position", new Vector3(600f, 0f, 224f))
+            {
+                Fields = { ["targetname"] = "blocked_tgt" },
+            },
+            new("trigger_hurt", new Vector3(256f, 0f, -176f))
+            {
+                Fields = { ["mins"] = "-192 -512 -80", ["maxs"] = "192 512 80", ["dmg"] = "10000" },
+            },
+        });
+        gwBlockedOnly.Boot("dm");
+        try
+        {
+            NavField field = NavFieldBaker.Bake(col, "w16_audit_f1_blockedpad", col.GetGeometryHash(), gwBlockedOnly.Services.EntityTable.All);
+            var features = new MapFeatures();
+            features.Build(gwBlockedOnly.Services.EntityTable.All, gwBlockedOnly.Warpzones.Zones);
+            (int dests, int sources) = NavDistanceField.RegisterWarps(field, features, col);
+            Assert.Equal(0, dests);
+            Assert.Equal(0, sources);
+
+            NavDistanceField route = NavDistanceField.Build(field, new Vector3(-192f, 0f, 24f));
+            Player bot = gwBlockedOnly.Clients.ClientConnect(isBot: true, netName: "f1blk").Player;
+            bot.Mins = SpawnSystem.PlayerMins;
+            bot.Maxs = SpawnSystem.PlayerMaxs;
+            bot.Origin = new Vector3(24f, 0f, 24f); // inside blocked pad trigger [-48..48], near cliff X=64!
+            bot.Velocity = new Vector3(360f, 0f, 0f);
+            bot.Angles = Vector3.Zero;
+            bot.ViewAngles = Vector3.Zero;
+            bot.Flags |= EntFlags.OnGround | EntFlags.JumpReleased;
+            gwBlockedOnly.ServerServices.ServerEntities.LinkPlayer(bot);
+
+            Assert.False(BotBrain.IsInSafeJumpPadFlight(bot, field, features, gwBlockedOnly.Time),
+                "blocked pad with 0 registered links MUST NOT report IsInSafeJumpPadFlight == true");
+
+            var obs = new float[NeuralObservation.Size];
+            obs[NeuralObservation.OffContext + 28] = 1f;
+            var fatalJump = new NeuralAction { MoveForward = 1f, MoveRight = 0f, Jump = true };
+
+            var verifier = new NeuralSafetyVerifier();
+            SafetyVerificationResult res = verifier.Evaluate(
+                bot, in fatalJump, Vector3.UnitX, obs, field, route, features,
+                gwBlockedOnly.Time, maxSpeed: 360f, worldMinsZ: col.WorldMins.Z, isStage12: false);
+
+            Assert.False(res.SuppressedBySafeTransit, "blocked pad with 0 registered links MUST NOT suppress safety verification");
+            Assert.True(res.Evaluated);
+            Assert.True(res.ChosenUnsafe);
+            Assert.InRange(res.Penalty, 0.001f, NeuralSafetyVerifier.MaxHazardPenalty);
+        }
+        finally
+        {
+            gwBlockedOnly.Shutdown();
+        }
+
+        // Case B: BOTH the blocked pad AND a separate valid pad exist on the same map.
+        // Blocked pad MUST STILL NOT suppress, while the valid pad MUST suppress!
+        var gwMixed = new GameWorld(col, new List<EntityDict>
+        {
+            new("worldspawn"),
+            new("info_player_deathmatch", new Vector3(-128f, 0f, 24f)),
+            new("trigger_push", new Vector3(0f, 0f, 16f))
+            {
+                Fields = { ["mins"] = "-48 -48 -16", ["maxs"] = "48 48 32", ["target"] = "blocked_tgt2", ["height"] = "128" },
+            },
+            new("target_position", new Vector3(600f, 0f, 224f))
+            {
+                Fields = { ["targetname"] = "blocked_tgt2" },
+            },
+            new("trigger_push", new Vector3(0f, -320f, 16f))
+            {
+                Fields = { ["mins"] = "-48 -48 -16", ["maxs"] = "48 48 32", ["target"] = "valid_tgt2", ["height"] = "128" },
+            },
+            new("target_position", new Vector3(600f, -320f, 224f))
+            {
+                Fields = { ["targetname"] = "valid_tgt2" },
+            },
+            new("trigger_hurt", new Vector3(256f, 0f, -176f))
+            {
+                Fields = { ["mins"] = "-192 -512 -80", ["maxs"] = "192 512 80", ["dmg"] = "10000" },
+            },
+        });
+        gwMixed.Boot("dm");
+        try
+        {
+            NavField field = NavFieldBaker.Bake(col, "w16_audit_f1_mixedpad", col.GetGeometryHash(), gwMixed.Services.EntityTable.All);
+            var features = new MapFeatures();
+            features.Build(gwMixed.Services.EntityTable.All, gwMixed.Warpzones.Zones);
+            (int dests, int sources) = NavDistanceField.RegisterWarps(field, features, col);
+            Assert.Equal(1, dests);
+            Assert.True(sources >= 1);
+
+            NavDistanceField route = NavDistanceField.Build(field, new Vector3(-192f, 0f, 24f));
+            Player bot = gwMixed.Clients.ClientConnect(isBot: true, netName: "f1mix").Player;
+            bot.Mins = SpawnSystem.PlayerMins;
+            bot.Maxs = SpawnSystem.PlayerMaxs;
+            bot.Velocity = new Vector3(360f, 0f, 0f);
+            bot.Angles = Vector3.Zero;
+            bot.ViewAngles = Vector3.Zero;
+            bot.Flags |= EntFlags.OnGround | EntFlags.JumpReleased;
+            gwMixed.ServerServices.ServerEntities.LinkPlayer(bot);
+
+            var obs = new float[NeuralObservation.Size];
+            obs[NeuralObservation.OffContext + 28] = 1f;
+            var fatalJump = new NeuralAction { MoveForward = 1f, MoveRight = 0f, Jump = true };
+            var verifier = new NeuralSafetyVerifier();
+
+            // Standing on blocked pad -> NOT suppressed!
+            bot.Origin = new Vector3(24f, 0f, 24f);
+            SafetyVerificationResult resBlocked = verifier.Evaluate(
+                bot, in fatalJump, Vector3.UnitX, obs, field, route, features,
+                gwMixed.Time, maxSpeed: 360f, worldMinsZ: col.WorldMins.Z, isStage12: false);
+            Assert.False(resBlocked.SuppressedBySafeTransit);
+            Assert.True(resBlocked.ChosenUnsafe);
+
+            // Standing on valid registered pad -> suppressed!
+            bot.Origin = new Vector3(24f, -320f, 24f);
+            SafetyVerificationResult resValid = verifier.Evaluate(
+                bot, in fatalJump, Vector3.UnitX, obs, field, route, features,
+                gwMixed.Time, maxSpeed: 360f, worldMinsZ: col.WorldMins.Z, isStage12: false);
+            Assert.True(resValid.SuppressedBySafeTransit);
+            Assert.Equal(0f, resValid.Penalty);
+        }
+        finally
+        {
+            gwMixed.Shutdown();
+        }
+    }
+
+    [Fact]
+    public void Wave16_AuditF2_RegisterWarps_ExactJumppadHeight0StaticParity_TeleporterUsability_AndCacheInvalidation()
+    {
+        // Probe 2a: Static height=0 jump-pad from (0, 0, 24) to (600, 0, 87).
+        // Actual Jumppads.CalculateVelocity yields (0, 0, ~317.49) (zero horizontal speed due to float32 quadratic
+        // discriminant roundoff) -> CANNOT reach (600, 0, 87) -> MUST register 0 links!
+        Vector3 exactVel = Jumppads.CalculateVelocity(new Vector3(0f, 0f, 24f), new Vector3(600f, 0f, 87f), ht: 0f, entityGravity: 0f, gravityOverride: 800f);
+        Assert.Equal(0f, exactVel.X, 4);
+        Assert.Equal(0f, exactVel.Y, 4);
+        Assert.InRange(exactVel.Z, 317.4f, 317.6f);
+
+        var padCol = new CollisionWorld();
+        padCol.AddBrush(Brush.FromBox(new Vector3(-160f, -160f, -32f), new Vector3(160f, 160f, 0f), SuperContents.Solid));
+        padCol.AddBrush(Brush.FromBox(new Vector3(440f, -160f, 31f), new Vector3(760f, 160f, 63f), SuperContents.Solid));
+        padCol.BuildGrid();
+
+        var gwStaticPad = new GameWorld(padCol, new List<EntityDict>
+        {
+            new("worldspawn"),
+            new("info_player_deathmatch", new Vector3(0f, 0f, 24f)),
+            new("trigger_push", new Vector3(0f, 0f, 16f))
+            {
+                Fields =
+                {
+                    ["mins"] = "-48 -48 -16",
+                    ["maxs"] = "48 48 32",
+                    ["target"] = "static_ht0_tgt",
+                    ["height"] = "0",
+                    ["spawnflags"] = Jumppads.PushStatic.ToString(),
+                },
+            },
+            new("target_position", new Vector3(600f, 0f, 87f))
+            {
+                Fields = { ["targetname"] = "static_ht0_tgt" },
+            },
+        });
+        gwStaticPad.Boot("dm");
+        try
+        {
+            NavField field = NavFieldBaker.Bake(padCol, "w16_audit_f2_ht0_static", padCol.GetGeometryHash(), gwStaticPad.Services.EntityTable.All);
+            var feats = new MapFeatures();
+            feats.Build(gwStaticPad.Services.EntityTable.All, gwStaticPad.Warpzones.Zones);
+
+            // Both with CollisionWorld trace AND geometry-only fallback MUST reject with (0, 0).
+            (int dWithWorld, int sWithWorld) = NavDistanceField.RegisterWarps(field, feats, padCol);
+            Assert.Equal(0, dWithWorld);
+            Assert.Equal(0, sWithWorld);
+
+            NavField fieldNoWorld = NavFieldBaker.Bake(padCol, "w16_audit_f2_ht0_noworld", padCol.GetGeometryHash(), gwStaticPad.Services.EntityTable.All);
+            (int dNoWorld, int sNoWorld) = NavDistanceField.RegisterWarps(fieldNoWorld, feats, world: null);
+            Assert.Equal(0, dNoWorld);
+            Assert.Equal(0, sNoWorld);
+        }
+        finally
+        {
+            gwStaticPad.Shutdown();
+        }
+
+        // Probe 2b: Missing teleporter target, ObserversOnly teleporter, and info_player_observer destination -> ALL 0 links!
+        // Separate rooms by a 680-qu chasm so ONLY a registered teleporter can connect them!
+        var teleCol = new CollisionWorld();
+        teleCol.AddBrush(Brush.FromBox(new Vector3(-160f, -160f, -32f), new Vector3(160f, 160f, 0f), SuperContents.Solid));
+        teleCol.AddBrush(Brush.FromBox(new Vector3(840f, -160f, -32f), new Vector3(1160f, 160f, 0f), SuperContents.Solid));
+        teleCol.BuildGrid();
+
+        // Missing target -> 0 links (never falls back to Exit = Centre = 1/24!).
+        var gwMissing = new GameWorld(teleCol, new List<EntityDict>
+        {
+            new("worldspawn"),
+            new("info_player_deathmatch", new Vector3(0f, 0f, 24f)),
+            new("trigger_teleport", new Vector3(0f, 0f, 16f))
+            {
+                Fields = { ["mins"] = "-64 -64 -16", ["maxs"] = "64 64 48", ["target"] = "does_not_exist" },
+            },
+        });
+        gwMissing.Boot("dm");
+        try
+        {
+            NavField field = NavFieldBaker.Bake(teleCol, "w16_audit_f2_tele_missing", teleCol.GetGeometryHash(), gwMissing.Services.EntityTable.All);
+            var feats = new MapFeatures();
+            feats.Build(gwMissing.Services.EntityTable.All, gwMissing.Warpzones.Zones);
+            (int dests, int sources) = NavDistanceField.RegisterWarps(field, feats, teleCol);
+            Assert.Equal(0, dests);
+            Assert.Equal(0, sources);
+        }
+        finally { gwMissing.Shutdown(); }
+
+        // TELEPORT_OBSERVERS_ONLY spawnflag -> 0 links (matches Teleporters.cs:261).
+        var gwObsFlag = new GameWorld(teleCol, new List<EntityDict>
+        {
+            new("worldspawn"),
+            new("info_player_deathmatch", new Vector3(0f, 0f, 24f)),
+            new("trigger_teleport", new Vector3(0f, 0f, 16f))
+            {
+                Fields =
+                {
+                    ["mins"] = "-64 -64 -16",
+                    ["maxs"] = "64 64 48",
+                    ["target"] = "obs_flag_dest",
+                    ["spawnflags"] = Teleporters.ObserversOnly.ToString(),
+                },
+            },
+            new("info_teleport_destination", new Vector3(1000f, 0f, 24f))
+            {
+                Fields = { ["targetname"] = "obs_flag_dest" },
+            },
+        });
+        gwObsFlag.Boot("dm");
+        try
+        {
+            NavField field = NavFieldBaker.Bake(teleCol, "w16_audit_f2_tele_obsflag", teleCol.GetGeometryHash(), gwObsFlag.Services.EntityTable.All);
+            var feats = new MapFeatures();
+            feats.Build(gwObsFlag.Services.EntityTable.All, gwObsFlag.Warpzones.Zones);
+            (int dests, int sources) = NavDistanceField.RegisterWarps(field, feats, teleCol);
+            Assert.Equal(0, dests);
+            Assert.Equal(0, sources);
+        }
+        finally { gwObsFlag.Shutdown(); }
+
+        // Observer destination entity (info_player_observer) -> 0 links!
+        var gwObsDest = new GameWorld(teleCol, new List<EntityDict>
+        {
+            new("worldspawn"),
+            new("info_player_deathmatch", new Vector3(0f, 0f, 24f)),
+            new("trigger_teleport", new Vector3(0f, 0f, 16f))
+            {
+                Fields = { ["mins"] = "-64 -64 -16", ["maxs"] = "64 64 48", ["target"] = "obs_dest" },
+            },
+        });
+        gwObsDest.Boot("dm");
+        try
+        {
+            Entity obsEnt = gwObsDest.Services.EntityTable.Spawn();
+            obsEnt.ClassName = "info_player_observer";
+            obsEnt.TargetName = "obs_dest";
+            obsEnt.Origin = new Vector3(1000f, 0f, 24f);
+            MapMover.IndexRegister(obsEnt);
+            foreach (Entity e in gwObsDest.Services.EntityTable.All)
+                if (e.ClassName == "trigger_teleport")
+                    e.Enemy = obsEnt;
+
+            NavField field = NavFieldBaker.Bake(teleCol, "w16_audit_f2_tele_obsdest", teleCol.GetGeometryHash(), gwObsDest.Services.EntityTable.All);
+            var feats = new MapFeatures();
+            feats.Build(gwObsDest.Services.EntityTable.All, gwObsDest.Warpzones.Zones);
+            (int dests, int sources) = NavDistanceField.RegisterWarps(field, feats, teleCol);
+            Assert.Equal(0, dests);
+            Assert.Equal(0, sources);
+        }
+        finally { gwObsDest.Shutdown(); }
+
+        // Probe 2c: Register valid teleporter -> (1, >=1), then re-register EMPTY features on the SAME NavField
+        // -> MUST clear stale links immediately to (0, 0) and break stale distance-field routing!
+        var gwValid = new GameWorld(teleCol, new List<EntityDict>
+        {
+            new("worldspawn"),
+            new("info_player_deathmatch", new Vector3(0f, 0f, 24f)),
+            new("trigger_teleport", new Vector3(0f, 0f, 16f))
+            {
+                Fields = { ["mins"] = "-64 -64 -16", ["maxs"] = "64 64 48", ["target"] = "valid_dest" },
+            },
+            new("info_teleport_destination", new Vector3(1000f, 0f, 24f))
+            {
+                Fields = { ["targetname"] = "valid_dest" },
+            },
+        });
+        gwValid.Boot("dm");
+        try
+        {
+            NavField field = NavFieldBaker.Bake(teleCol, "w16_audit_f2_cache_clear", teleCol.GetGeometryHash(), gwValid.Services.EntityTable.All);
+            var feats = new MapFeatures();
+            feats.Build(gwValid.Services.EntityTable.All, gwValid.Warpzones.Zones);
+
+            (int dests1, int sources1) = NavDistanceField.RegisterWarps(field, feats, teleCol);
+            Assert.Equal(1, dests1);
+            Assert.True(sources1 >= 1);
+            NavDistanceField route1 = NavDistanceField.Build(field, new Vector3(1000f, 0f, 24f));
+            Assert.True(route1.DistanceAt(new Vector3(0f, 0f, 24f)) < NavDistanceField.Unreachable);
+
+            var emptyFeats = new MapFeatures();
+            (int dests2, int sources2) = NavDistanceField.RegisterWarps(field, emptyFeats, teleCol);
+            Assert.Equal(0, dests2);
+            Assert.Equal(0, sources2);
+
+            NavDistanceField route2 = NavDistanceField.Build(field, new Vector3(1000f, 0f, 24f));
+            Assert.Equal(NavDistanceField.Unreachable, route2.DistanceAt(new Vector3(0f, 0f, 24f)));
+            Assert.False(route2.HasVerifiedTransitFrom(new Vector3(0f, 0f, 24f)));
+        }
+        finally { gwValid.Shutdown(); }
+    }
+
+    [Fact]
+    public void Wave16_AuditF3_ShallowLavaHurtExposureBeforeDrop_UnusedWarpNotExempt_And32x32LoopStationaryStallRearm()
+    {
+        // Probe 3a: Narrow bridge at Z = 0 over shallow -48 qu lava (drop = 48 < UnrecoverableDrop = 128).
+        // MUST return IsRouteExposed == true both with and without CollisionWorld!
+        var lavaCol = new CollisionWorld();
+        // Solid bridge X in [-16, 656], Y in [-16, 16], Z in [-16, 0].
+        lavaCol.AddBrush(Brush.FromBox(new Vector3(-16f, -16f, -16f), new Vector3(656f, 16f, 0f), SuperContents.Solid));
+        // Solid basin floor at Z = -48 underneath and beside the bridge.
+        lavaCol.AddBrush(Brush.FromBox(new Vector3(-64f, -160f, -80f), new Vector3(704f, 160f, -48f), SuperContents.Solid));
+        // Shallow lava layer filling Z in [-48, -24] above the -48 floor.
+        lavaCol.AddBrush(Brush.FromBox(new Vector3(-64f, -160f, -48f), new Vector3(704f, 160f, -24f), SuperContents.Lava));
+        lavaCol.BuildGrid();
+
+        NavField lavaField = NavFieldBaker.Bake(lavaCol, "w16_audit_f3_shallow_lava", lavaCol.GetGeometryHash());
+        Vector3 spawn = new(32f, 0f, 24f);
+        Vector3 goal = new(608f, 0f, 24f);
+        NavDistanceField lavaDist = NavDistanceField.Build(lavaField, goal);
+        Assert.True(lavaDist.DistanceAt(spawn) < NavDistanceField.Unreachable);
+
+        Assert.True(MapCourseSource.IsRouteExposed(lavaField, lavaDist, spawn, world: null),
+            "bridge over shallow -48 qu lava MUST be flagged exposed (no CollisionWorld)");
+        Assert.True(MapCourseSource.IsRouteExposed(lavaField, lavaDist, spawn, world: lavaCol),
+            "bridge over shallow -48 qu lava MUST be flagged exposed (with CollisionWorld)");
+
+        // Control: identical bridge over shallow -48 qu SAFE solid floor (no lava/slime/hurt) -> NOT exposed!
+        var safeCol = new CollisionWorld();
+        safeCol.AddBrush(Brush.FromBox(new Vector3(-16f, -16f, -16f), new Vector3(656f, 16f, 0f), SuperContents.Solid));
+        safeCol.AddBrush(Brush.FromBox(new Vector3(-64f, -160f, -80f), new Vector3(704f, 160f, -48f), SuperContents.Solid));
+        safeCol.BuildGrid();
+        NavField safeField = NavFieldBaker.Bake(safeCol, "w16_audit_f3_shallow_safe", safeCol.GetGeometryHash());
+        NavDistanceField safeDist = NavDistanceField.Build(safeField, goal);
+        Assert.False(MapCourseSource.IsRouteExposed(safeField, safeDist, spawn, world: safeCol),
+            "bridge over shallow -48 qu safe solid floor must NOT be falsely flagged exposed");
+
+        // Probe 3a-ii: Shallow -48 qu trigger_hurt below bridge (even without lava) MUST be flagged exposed,
+        // and an UNUSED verified warp sitting on the bridge must NOT exempt the route!
+        var gwHurt = new GameWorld(safeCol, new List<EntityDict>
+        {
+            new("worldspawn"),
+            new("info_player_deathmatch", spawn),
+            new("trigger_hurt", new Vector3(320f, 0f, -32f))
+            {
+                Fields = { ["mins"] = "-384 -160 -16", ["maxs"] = "384 160 8", ["dmg"] = "10000" },
+            },
+            // Valid teleporter sitting at the start of the bridge going BACKWARDS (unused by route to goal!).
+            new("trigger_teleport", new Vector3(128f, 0f, 16f))
+            {
+                Fields = { ["mins"] = "-64 -16 -16", ["maxs"] = "64 16 48", ["target"] = "unused_tele_dest" },
+            },
+            new("info_teleport_destination", new Vector3(0f, 0f, 24f))
+            {
+                Fields = { ["targetname"] = "unused_tele_dest" },
+            },
+        });
+        gwHurt.Boot("dm");
+        try
+        {
+            NavField hurtField = NavFieldBaker.Bake(safeCol, "w16_audit_f3_shallow_hurt", safeCol.GetGeometryHash(), gwHurt.Services.EntityTable.All);
+            var hurtFeats = new MapFeatures();
+            hurtFeats.Build(gwHurt.Services.EntityTable.All, gwHurt.Warpzones.Zones);
+            NavDistanceField.RegisterWarps(hurtField, hurtFeats, safeCol);
+            NavDistanceField hurtDist = NavDistanceField.Build(hurtField, goal);
+
+            Assert.True(MapCourseSource.IsRouteExposed(hurtField, hurtDist, spawn, world: safeCol, features: hurtFeats),
+                "bridge over shallow -48 qu trigger_hurt MUST be flagged exposed even with an unused teleporter on the bridge");
+        }
+        finally { gwHurt.Shutdown(); }
+
+        // Probe 3b: Astra 32x32 loop followed by 32 stationary steps MUST rearm stall fallback and trigger cleanly!
+        var loopCol = new CollisionWorld();
+        loopCol.AddBrush(Brush.FromBox(new Vector3(-512f, -512f, -32f), new Vector3(512f, 512f, 0f), SuperContents.Solid));
+        loopCol.BuildGrid();
+
+        var gwLoop = new GameWorld(loopCol, new List<EntityDict>
+        {
+            new("worldspawn"),
+            new("info_player_deathmatch", new Vector3(0f, 0f, 24f)),
+        });
+        gwLoop.Boot("dm");
+        try
+        {
+            NavField field = NavFieldBaker.Bake(loopCol, "w16_audit_f3_32x32_rearm", loopCol.GetGeometryHash(), gwLoop.Services.EntityTable.All);
+            var features = new MapFeatures();
+            features.Build(gwLoop.Services.EntityTable.All, gwLoop.Warpzones.Zones);
+            Vector3 realGoal = new(448f, 0f, 24f);
+            NavDistanceField route = NavDistanceField.Build(field, realGoal);
+
+            Player bot = gwLoop.Clients.ClientConnect(isBot: true, netName: "f3rearm").Player;
+            bot.Mins = SpawnSystem.PlayerMins;
+            bot.Maxs = SpawnSystem.PlayerMaxs;
+            bot.Flags |= EntFlags.OnGround;
+
+            var detour = new NeuralStagnantDetour();
+            detour.Reset(new Vector3(0f, 0f, 24f), initialDist: 50f);
+
+            // Tiny 32x32 loop (diagonal 45.25 qu < 48 qu breadcrumb min dist -> forces fallback at lines 1371-1388!).
+            Vector3[] tightLoop =
+            {
+                new(0f, 0f, 24f),
+                new(32f, 0f, 24f),
+                new(32f, 32f, 24f),
+                new(0f, 32f, 24f),
+            };
+
+            // Run tight 32x32 loop until forced successor fires AND then its first 32-step stall fallback fires.
+            bool hitFirstFallback = false;
+            int triggersAfterFallback = 0;
+            for (int step = 0; step < 420; step++)
+            {
+                bot.Origin = tightLoop[step % tightLoop.Length];
+                bot.Flags |= EntFlags.OnGround;
+                detour.Update(bot, field, route, realGoal, enabled: true, out _, features);
+                if (detour.ForcedSuccessorTriggers >= 2)
+                {
+                    hitFirstFallback = true;
+                    triggersAfterFallback = detour.ForcedSuccessorTriggers + detour.BreadcrumbBacktrackTriggers;
+                    break;
+                }
+            }
+            Assert.True(hitFirstFallback, "expected 32x32 loop to trigger forced successor AND its first 32-step stall fallback");
+
+            // Now stay completely stationary for 32 steps: stall counter MUST advance (never stay 0) and fire cleanly!
+            Vector3 stationaryPos = bot.Origin;
+            int maxObservedStallCounter = 0;
+            bool retriggeredAfterStationary = false;
+            for (int s = 0; s < NeuralStagnantDetour.StalledDecisionsBeforeBreadcrumbBacktrack; s++)
+            {
+                bot.Origin = stationaryPos;
+                bot.Flags |= EntFlags.OnGround;
+                detour.Update(bot, field, route, realGoal, enabled: true, out _, features);
+                if (detour.StalledAfterForcedSuccessorDecisions > maxObservedStallCounter)
+                    maxObservedStallCounter = detour.StalledAfterForcedSuccessorDecisions;
+                if (detour.ForcedSuccessorTriggers + detour.BreadcrumbBacktrackTriggers > triggersAfterFallback)
+                    retriggeredAfterStationary = true;
+            }
+
+            Assert.True(maxObservedStallCounter >= NeuralStagnantDetour.StalledDecisionsBeforeBreadcrumbBacktrack - 1,
+                $"expected stationary stall counter to climb after rearm, max observed was {maxObservedStallCounter}");
+            Assert.True(retriggeredAfterStationary,
+                "after 32 stationary steps following 32x32 stall fallback, rearmed stall recovery MUST fire cleanly");
+
+            // Verify 0 B allocations across the rearmed stationary stall recovery path.
+            var allocDetour = new NeuralStagnantDetour();
+            allocDetour.Reset(new Vector3(0f, 0f, 24f), initialDist: 50f);
+            long allocBefore = GC.GetAllocatedBytesForCurrentThread();
+            for (int step = 0; step < 420; step++)
+            {
+                bot.Origin = tightLoop[step % tightLoop.Length];
+                bot.Flags |= EntFlags.OnGround;
+                allocDetour.Update(bot, field, route, realGoal, enabled: true, out _, features);
+                if (allocDetour.ForcedSuccessorTriggers >= 2)
+                    break;
+            }
+            for (int s = 0; s < NeuralStagnantDetour.StalledDecisionsBeforeBreadcrumbBacktrack; s++)
+            {
+                bot.Origin = stationaryPos;
+                bot.Flags |= EntFlags.OnGround;
+                allocDetour.Update(bot, field, route, realGoal, enabled: true, out _, features);
+            }
+            Assert.Equal(0L, GC.GetAllocatedBytesForCurrentThread() - allocBefore);
+        }
+        finally { gwLoop.Shutdown(); }
     }
 }

@@ -10,6 +10,7 @@ using VortexArena.Common.Config;
 using VortexArena.Common.Services;
 using VortexArena.Engine.Simulation;
 using VortexArena.Formats.Vfs;
+using VortexArena.Legacy.Crypto;
 using VortexArena.Legacy.Csqc;
 using VortexArena.Legacy.Protocol;
 using VortexArena.QuakeC;
@@ -147,6 +148,9 @@ public sealed class LegacyConsole
     /// <summary>Offered each command before the interpreter sees it; true means "done". For an owner's
     /// own commands that need the whole line rather than its arguments.</summary>
     public Func<string, bool>? CommandFilter { get; set; }
+
+    /// <summary>Local <c>d0_blind_id</c> identity store backing <c>crypto_keygen</c>, <c>crypto_keys</c>, and <c>crypto_reload</c>.</summary>
+    public LegacyIdentityStore? IdentityStore { get; set; }
 
     // ---- whose text is running ---------------------------------------------------------------------
 
@@ -493,6 +497,80 @@ public sealed class LegacyConsole
         Interpreter.RegisterCommand("cvar_resettodefaults_all", _ => ResetToDefaults(_ => true), "sets all cvars to their locked default values");
         Interpreter.RegisterCommand("cvar_resettodefaults_nosaveonly", _ => ResetToDefaults(name => !Cvars.IsArchived(name)), "sets all non-saved cvars to their locked default values (variables that will not be saved to config.cfg)");
         Interpreter.RegisterCommand("cvar_resettodefaults_saveonly", _ => ResetToDefaults(Cvars.IsArchived), "sets all saved cvars to their locked default values (variables that will be saved to config.cfg)");
+
+        // DarkPlaces crypto.c player-only identity commands (never print or log private material).
+        RegisterPlayerCommand("crypto_keygen", CryptoKeygenCommand, "generate or inspect a local d0_blind_id identity key (usage: crypto_keygen [slot] [force])");
+        RegisterPlayerCommand("crypto_keys", CryptoKeysCommand, "list loaded d0_blind_id authority and identity key fingerprints");
+        RegisterPlayerCommand("crypto_reload", CryptoReloadCommand, "reload d0_blind_id keys from the legacy user directory");
+    }
+
+    private void CryptoKeygenCommand(IReadOnlyList<string> argv)
+    {
+        if (IdentityStore is not { } store)
+        {
+            _print("crypto_keygen: no identity store is configured.\n");
+            return;
+        }
+        int slot = 0;
+        bool force = false;
+        for (int i = 1; i < argv.Count; i++)
+        {
+            if (argv[i].Equals("force", StringComparison.OrdinalIgnoreCase) || argv[i].Equals("--force", StringComparison.OrdinalIgnoreCase))
+                force = true;
+            else if (int.TryParse(argv[i], NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsed))
+                slot = parsed;
+        }
+        if (slot is < 0 or >= LegacyIdentityStore.MaxSlots)
+        {
+            _print($"crypto_keygen: slot {slot} out of range (0..{LegacyIdentityStore.MaxSlots - 1}).\n");
+            return;
+        }
+        D0IdentitySlotInfo before = store.GetSlotInfo(slot);
+        if (before.HasIdentity && !force)
+        {
+            _print($"crypto_keygen: slot {slot} already has an identity (idfp={before.IdentityFp}, status={before.Status}). Pass 'force' to replace.\n");
+            return;
+        }
+        try
+        {
+            D0Identity generated = store.GenerateIdentity(slot, overwrite: force);
+            _print($"crypto_keygen: generated identity in slot {slot} (idfp={generated.Fingerprint}, status={generated.Status}).\n");
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            _print($"crypto_keygen: failed to save identity for slot {slot}: {e.Message}\n");
+        }
+    }
+
+    private void CryptoKeysCommand(IReadOnlyList<string> argv)
+    {
+        if (IdentityStore is not { } store)
+        {
+            _print("crypto_keys: no identity store is configured.\n");
+            return;
+        }
+        bool any = false;
+        for (int slot = 0; slot < LegacyIdentityStore.MaxSlots; slot++)
+        {
+            D0IdentitySlotInfo info = store.GetSlotInfo(slot);
+            if (!info.HasAuthorityKey && !info.HasIdentity) continue;
+            any = true;
+            _print($"slot {slot}: keyfp={(info.HasAuthorityKey ? info.AuthorityKeyFp : "(none)")} idfp={(info.HasIdentity ? info.IdentityFp : "(none)")} status={info.Status}\n");
+        }
+        if (!any)
+            _print("crypto_keys: no d0_blind_id keys loaded. Run 'crypto_keygen' to generate a local identity.\n");
+    }
+
+    private void CryptoReloadCommand(IReadOnlyList<string> argv)
+    {
+        if (IdentityStore is not { } store)
+        {
+            _print("crypto_reload: no identity store is configured.\n");
+            return;
+        }
+        store.Load();
+        store.LoadAuthorityKeysFromVfs(path => _vfs.Exists(path) ? _vfs.ReadBytes(path) : null);
+        _print($"crypto_reload: reloaded keys (slot 0 idfp={(store.PrimaryIdFp.Length > 0 ? store.PrimaryIdFp : "(none)")}, status={store.PrimaryStatus}).\n");
     }
 
     /// <summary>

@@ -6,6 +6,7 @@ using System.Globalization;
 using System.Numerics;
 using System.Text;
 using VortexArena.Common.Config;
+using VortexArena.Legacy.Crypto;
 using VortexArena.Legacy.Csqc;
 using VortexArena.Legacy.Protocol;
 using VortexArena.QuakeC;
@@ -124,6 +125,7 @@ public sealed class LegacyClientSession : IDisposable
         UpdateEngineCvar("cl_movement_replay");
         UpdateEngineCvar("cl_movement_minping");
         UpdateEngineCvar("cl_movement_track_canjump");
+        UpdateEngineCvar("crypto_aeslevel");
         services.CvarChanged += UpdateEngineCvar;
         Client.MessageStarting += Handler.BeginMessage;
         Client.MessageFinished += OnMessageFinished;
@@ -207,6 +209,8 @@ public sealed class LegacyClientSession : IDisposable
         _lastFrame = now;
         _clockStarted = false;
         Clock.Reset();
+        State.PeerAddress = _options.Client.Crypto.PeerAddress;
+        State.ActivePeerCrypto = null;
         Client.Connect(now);
     }
 
@@ -311,7 +315,26 @@ public sealed class LegacyClientSession : IDisposable
     public void Receive(ReadOnlySpan<byte> datagram, double now)
     {
         _worldUpdated = false;
+        DpClientState before = Client.State;
         Client.Receive(datagram, now);
+        if (before != DpClientState.Connected && Client.State == DpClientState.Connected)
+            SyncConnectedCryptoState();
+    }
+
+    private void SyncConnectedCryptoState()
+    {
+        if (Client.CryptoAuthenticated || Client.EncryptLevel > 0 || !string.IsNullOrEmpty(Client.PeerIdFp))
+        {
+            PeerCryptoInfo info = new(
+                Client.PeerKeyFp,
+                Client.PeerIdFp,
+                Client.PeerIdStatus,
+                Client.EncryptLevel,
+                Client.CryptoAuthenticated);
+            State.ActivePeerCrypto = info;
+            if (!string.IsNullOrEmpty(_options.Client.Crypto.PeerAddress))
+                _options.Client.Crypto.IdentityStore?.RecordPeerCrypto(_options.Client.Crypto.PeerAddress, info);
+        }
     }
 
     /// <summary>
@@ -431,6 +454,7 @@ public sealed class LegacyClientSession : IDisposable
     public IReadOnlyList<byte[]> Disconnect(double now)
     {
         Client.Disconnect(now);
+        State.ActivePeerCrypto = null;
         IReadOnlyList<byte[]> outgoing = Client.Update(now);
         UnloadProgram();
         return outgoing;
@@ -551,6 +575,8 @@ public sealed class LegacyClientSession : IDisposable
             State.MovementMinPing = Math.Max(0f, value);
         else if (name.Equals("cl_movement_track_canjump", StringComparison.OrdinalIgnoreCase))
             State.MovementTrackCanJump = value != 0;
+        else if (name.Equals("crypto_aeslevel", StringComparison.OrdinalIgnoreCase))
+            _options.Client.Crypto.AesLevel = Math.Clamp((int)value, 0, 3);
     }
 
     private static string SanitizeUserinfoValue(string raw, bool allowSemicolon = true)

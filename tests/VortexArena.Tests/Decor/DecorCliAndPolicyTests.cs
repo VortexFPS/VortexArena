@@ -1140,7 +1140,7 @@ public sealed class DecorCliAndPolicyTests
 
             // Preserve sibling blobs (e.g. occluders) when persisting editor solution + precomputed radiance.
             var cache = new VmapBakedCache { DocumentHash = docHash };
-            Assert.True(VmapOccluderBuilder.TryBakeToCache(doc, cache));
+            Assert.True(VmapOccluderBaker.TryBakeToCache(doc, cache));
             Assert.True(DecorRuntimePolicy.TryPopulateBakedCache(
                 cache, doc, catalog, solved, docHash, precomputedRadiance: precomputed, skins: skins));
 

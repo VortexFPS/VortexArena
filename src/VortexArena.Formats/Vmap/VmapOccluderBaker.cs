@@ -140,11 +140,15 @@ public static class VmapOccluderBaker
         | ContentsBotClip | ContentsTranslucent | ContentsTrigger;
 
     // Q3 surface flags (mirrors Q3SurfaceFlags).
-    private const int SurfaceSky      = VmapGeometryBuilder.SurfaceSky;
-    private const int SurfaceNoDraw   = VmapGeometryBuilder.SurfaceNoDraw;
-    private const int SurfaceNonSolid = 0x4000;
+    private const int SurfaceSky         = VmapGeometryBuilder.SurfaceSky;
+    private const int SurfaceNoDraw      = VmapGeometryBuilder.SurfaceNoDraw;
+    private const int SurfaceHint        = 0x0100;
+    private const int SurfaceSkip        = 0x0200;
+    private const int SurfaceNonSolid    = 0x4000;
+    private const int SurfaceAlphaShadow = 0x10000;
 
-    private const int NonOccluderSurfaceMask = SurfaceSky | SurfaceNoDraw | SurfaceNonSolid;
+    private const int NonOccluderSurfaceMask =
+        SurfaceSky | SurfaceNoDraw | SurfaceHint | SurfaceSkip | SurfaceNonSolid | SurfaceAlphaShadow;
 
     // Conservative headless shader/material substrings that indicate non-opaque, cutout, liquid, sky, or portal surfaces.
     private static readonly string[] NonOpaqueMaterialTokens =
@@ -162,6 +166,8 @@ public static class VmapOccluderBaker
         "mesh",
         "chainlink",
         "lattice",
+        "railing",
+        "ladder",
         "alpha",
         "trans",
         "translucent",
@@ -172,6 +178,7 @@ public static class VmapOccluderBaker
         "spark",
         "rail",
         "laser",
+        "forcefield",
         "shield",
         "energy",
         "holo",
@@ -191,7 +198,12 @@ public static class VmapOccluderBaker
         "ivy",
         "plant",
         "bush",
+        "web",
+        "smoke",
+        "steam",
+        "flame",
         "portal",
+        "warp",
         "warpzone",
         "mirror",
         "camera",
@@ -232,13 +244,30 @@ public static class VmapOccluderBaker
                 return false;
             if (entityBrushes.Contains(brush.Id))
                 return false;
-            if (brush.IsToolBrush)
+            if (brush.IsToolBrush || brush.IsFromDecoration)
                 return false;
             if (!options.IncludeDetailBrushes && brush.IsDetail)
                 return false;
-            if ((brush.ContentFlags & ContentsSolid) == 0)
-                return false;
-            if ((brush.ContentFlags & NonOccluderContentsMask) != 0)
+            // Zero ContentFlags means "unset" (solid by default for editor-authored brushes) unless
+            // a face is passable or carries liquid/translucent/non-occluder contents.
+            if (brush.ContentFlags != 0)
+            {
+                if ((brush.ContentFlags & ContentsSolid) == 0)
+                    return false;
+                if ((brush.ContentFlags & NonOccluderContentsMask) != 0)
+                    return false;
+            }
+            else
+            {
+                for (int i = 0; i < brush.Faces.Count; i++)
+                {
+                    VmapFace f = brush.Faces[i];
+                    if (VmapBrush.IsPassable(f.SurfaceFlags, f.ContentFlags)
+                        || (f.ContentFlags & NonOccluderContentsMask) != 0)
+                        return false;
+                }
+            }
+            if (brush.HasWarpzoneWindow())
                 return false;
             return true;
         }
@@ -397,6 +426,32 @@ public static class VmapOccluderBaker
             skippedSurfaceCount: skippedSurfaces,
             droppedSliverCount: welder.DroppedSliverCount,
             rawVertexCount: welder.RawVertexCount);
+    }
+
+    /// <summary>
+    /// Bake conservative static occluder geometry into <paramref name="cache"/> under
+    /// <see cref="VmapBakedCache.OccludersBlob"/>. If no occluder triangles are emitted,
+    /// any stale <see cref="VmapBakedCache.OccludersBlob"/> entry on <paramref name="cache"/>
+    /// is removed. Returns <c>true</c> if <paramref name="cache"/> was modified.
+    /// </summary>
+    public static bool TryBakeToCache(
+        VmapDocument doc,
+        VmapBakedCache cache,
+        VmapOccluderBakeOptions? options = null)
+    {
+        ArgumentNullException.ThrowIfNull(doc);
+        ArgumentNullException.ThrowIfNull(cache);
+
+        VmapOccluderBakeResult result = Bake(doc, options);
+        if (result.IsEmpty)
+        {
+            bool removed = cache.Blobs.Remove(VmapBakedCache.OccludersBlob);
+            cache.BlobVersions.Remove(VmapBakedCache.OccludersBlob);
+            return removed;
+        }
+
+        cache.SetBlob(VmapBakedCache.OccludersBlob, result.EncodeBlob(), VmapBuildCache.OccluderBlobVersion);
+        return true;
     }
 
     /// <summary>
@@ -561,7 +616,7 @@ public static class VmapOccluderBaker
             return false;
         if ((face.ContentFlags & NonOccluderContentsMask) != 0)
             return false;
-        if (VmapBrush.IsToolMaterial(face.Material))
+        if (VmapBrush.IsToolMaterial(face.Material) || VmapBrush.IsWarpzoneWindow(face.Material))
             return false;
         return IsMaterialOpaque(face.Material, isOpaqueMaterial);
     }

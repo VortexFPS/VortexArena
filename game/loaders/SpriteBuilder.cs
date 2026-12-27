@@ -31,9 +31,10 @@ namespace VortexArena.Game.Loaders;
 ///         <c>palette_bgra_transparent</c>).</item>
 /// </list></para>
 ///
-/// <para><see cref="Build"/> is the native game's sprite: a billboard the engine turns, animating by itself.
-/// A legacy session draws sprites as DarkPlaces does instead - every type's own orientation, the frame the
-/// entity names - through <see cref="BuildModel"/> / <see cref="SpriteModel"/>.</para>
+/// <para><see cref="Build"/> is the sprite of the earlier native look (<c>r_darkplaces_colour 0</c>): a
+/// billboard the engine turns, animating by itself. Otherwise, and in a legacy session, a sprite is drawn as
+/// DarkPlaces does - every type's own orientation, the frame the entity names - through
+/// <see cref="BuildModel"/> / <see cref="SpriteModel"/>.</para>
 ///
 /// <para>Multi-frame sprites get a <see cref="SpriteFramePlayer"/> child that swaps the quad texture over
 /// time using the parsed group intervals (or a default rate when the sprite is a flat frame list), and also
@@ -79,7 +80,10 @@ public static class SpriteBuilder
 
         var quad = new QuadMesh { Size = new Vector2(w, h) };
 
-        StandardMaterial3D material = BuildMaterial(spr);
+        bool anyAlpha = false;
+        foreach (ImageTexture? t in textures)
+            anyAlpha |= t is not null && AssetSystem.MayHaveAlpha(t);
+        StandardMaterial3D material = BuildMaterial(spr, anyAlpha);
         material.AlbedoTexture = textures.Length > 0 ? VortexArena.Game.Client.DisplayFramebuffer.ForEngine(textures[0]) : null;   // stored values on a display-value buffer
 
         var mi = new MeshInstance3D
@@ -123,14 +127,12 @@ public static class SpriteBuilder
     //  Material / billboard
     // ---------------------------------------------------------------------------------------------
 
-    private static StandardMaterial3D BuildMaterial(SpriteData spr)
+    private static StandardMaterial3D BuildMaterial(SpriteData spr, bool hasAlpha)
     {
         var mat = new StandardMaterial3D
         {
             ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded, // sprites are fullbright
             CullMode = BaseMaterial3D.CullModeEnum.Disabled,        // visible from both sides
-            // Alpha: additive sprites blend add; everything else uses alpha-scissor + transparency so the
-            // sprite's transparent border doesn't write depth / occlude.
             TextureFilter = BaseMaterial3D.TextureFilterEnum.Linear,
             BillboardMode = BillboardFor(spr.SpriteType),
         };
@@ -139,16 +141,13 @@ public static class SpriteBuilder
         // set via SetFlag rather than a direct property).
         mat.SetFlag(BaseMaterial3D.Flags.BillboardKeepScale, true);
 
-        if (spr.Additive)
+        // One material for every frame, so one frame with alpha makes them all blended.
+        SpriteBlend blend = SpriteBlendRules.Classify(spr.Additive, entityAdditive: false, entityTranslucent: false, hasAlpha);
+        if (blend != SpriteBlend.Opaque)
         {
             mat.Transparency = BaseMaterial3D.TransparencyEnum.Alpha;
-            mat.BlendMode = BaseMaterial3D.BlendModeEnum.Add;
-        }
-        else
-        {
-            // Alpha scissor keeps hard sprite edges crisp; full alpha transparency handles soft edges.
-            mat.Transparency = BaseMaterial3D.TransparencyEnum.AlphaScissor;
-            mat.AlphaScissorThreshold = 0.5f;
+            mat.DepthDrawMode = BaseMaterial3D.DepthDrawModeEnum.Disabled;
+            mat.BlendMode = blend == SpriteBlend.Add ? BaseMaterial3D.BlendModeEnum.Add : BaseMaterial3D.BlendModeEnum.Mix;
         }
 
         return mat;

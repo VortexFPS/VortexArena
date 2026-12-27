@@ -356,8 +356,9 @@ public static class CsqcModelEffects
 
     private static void SetCastShadow(List<MeshInstance3D> meshes, bool cast)
     {
+        // A sprite never casts one (MATERIALFLAG_NOSHADOW).
         foreach (MeshInstance3D mi in meshes)
-            mi.CastShadow = cast ? GeometryInstance3D.ShadowCastingSetting.On : GeometryInstance3D.ShadowCastingSetting.Off;
+            mi.CastShadow = cast && mi.GetParent() is not VortexArena.Game.Loaders.SpriteModel ? GeometryInstance3D.ShadowCastingSetting.On : GeometryInstance3D.ShadowCastingSetting.Off;
     }
 
     /// <summary>

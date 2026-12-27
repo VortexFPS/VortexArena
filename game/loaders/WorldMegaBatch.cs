@@ -178,6 +178,12 @@ public static class WorldMegaBatch
                         skipped?.Add($"tex#{texIdx} '{shaderName}' -> PolygonOffset");
                         continue;
                     }
+                    // The batches cull back faces; a two-sided grate keeps its own (cull_disabled) material.
+                    if (def.Cull == CullMode.None)
+                    {
+                        skipped?.Add($"tex#{texIdx} '{shaderName}' -> TwoSided");
+                        continue;
+                    }
                     if (assets.DarkPlacesRules && DpSurfaceShader.UsesLightmappedDpShader(def))
                     {
                         skipped?.Add($"tex#{texIdx} '{shaderName}' -> DpSurfaceShader");

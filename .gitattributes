@@ -38,3 +38,6 @@ tests/fixtures/record-migration/*.db text eol=lf
 
 # A minisign public key, read by minisign on Linux.
 *.pub   text eol=lf
+
+# Lightmap repairs (tools/data/make-lightmap-repair.py): binary, and each one starts with a page's hash.
+*.lmrepair binary

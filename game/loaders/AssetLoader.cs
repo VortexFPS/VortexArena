@@ -1116,9 +1116,9 @@ public sealed class AssetLoader
             GD.PrintErr($"[AssetLoader] sprite '{key}' read/parse failed: {ex.Message}");
             return null;
         }
-        // A legacy session draws a sprite as DarkPlaces does: turned to the view by its own type, showing the
-        // frame its entity names (GodotLegacyPresentation drives the SpriteModel). The native game keeps the
-        // self-animating billboard.
+        // DarkPlaces' sprite: turned to the view by its own type, blended by its picture's alpha. It turns
+        // itself in the native game; a legacy session places it and picks the frame (GodotLegacyPresentation).
+        // The earlier native look (r_darkplaces_colour 0) keeps the self-animating billboard.
         if (_assets.DarkPlacesRules)
         {
             SpriteShared? shared = null;

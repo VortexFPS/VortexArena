@@ -38,7 +38,6 @@ public static class DpSurfaceShaderGen
 
     private static string GenerateCore(ShaderDef def, in DpMaterialPlan plan, ShaderStage stage, ShaderStage? background, bool forModel, bool glow, int frames, bool lightmapped, bool reflect, DpWater? water, List<ShaderUniformParam>? uniforms)
     {
-        reflect &= !forModel;
         if (forModel || !plan.Blended) water = null;   // gl_rmain.c: a water shader must be a blended texture
         lightmapped &= !plan.FullBright && !forModel;
         StringBuilder sb = new(4096);
@@ -275,7 +274,11 @@ public static class DpSurfaceShaderGen
             body.Append("    {\n        vec3 rw = (INV_VIEW_MATRIX * vec4(reflect(-VIEW, ").Append(normal).Append("), 0.0)).xyz;\n");
             body.Append("        rgb += texture(reflect_mask, uv).rgb * texture(reflect_cube, vec3(rw.x, -rw.z, rw.y)).rgb;   // USEREFLECTCUBE\n    }\n");
         }
-        if (forModel)
+        if (forModel && plan.Blend == DpBlend.Custom && !DpMaterialRules.AllowsColormod(plan.CustomSrc, plan.CustomDst))
+        {
+            body.Append("    // R_BlendFuncFlags: this blend multiplies the scene, so the entity's colormod is not applied\n");
+        }
+        else if (forModel)
         {
             body.Append("    vec3 d_mod = dp_display(colormod);\n");
             if (plan.FullBright)
@@ -408,6 +411,7 @@ public static class DpSurfaceShaderGen
         (BlendFactor.DstColor, BlendFactor.SrcColor) => "blend_mul",
         (BlendFactor.Zero, BlendFactor.OneMinusSrcColor) => "blend_mul",
         (BlendFactor.One, BlendFactor.OneMinusSrcAlpha) => "blend_premul_alpha",
+        (BlendFactor.One, BlendFactor.OneMinusSrcColor) => "blend_premul_alpha",
         (BlendFactor.DstColor, BlendFactor.One) or (BlendFactor.One, BlendFactor.SrcColor) => "blend_add",
         (_, BlendFactor.One) => "blend_add",
         _ => "blend_mix",
@@ -429,6 +433,12 @@ public static class DpSurfaceShaderGen
                 break;
             case (BlendFactor.One, BlendFactor.OneMinusSrcAlpha):
                 sb.Append("    ALBEDO = dp_fb(rgb);                  // src + dst * (1 - alpha)\n    ALPHA = c.a;\n");
+                break;
+            case (BlendFactor.One, BlendFactor.OneMinusSrcColor):
+                // The "screen" pair of the lens-flare shaders (map_implosion/flare_blue): black texels leave the
+                // scene alone. Godot has no per-channel destination factor; the smallest channel is exact for a
+                // grey texel and never darkens the scene more than the real pair would.
+                sb.Append("    ALBEDO = dp_fb(rgb);                  // screen: src + dst * (1 - src)\n    ALPHA = min(rgb.r, min(rgb.g, rgb.b));\n");
                 break;
             case (BlendFactor.DstColor, BlendFactor.One):
                 sb.Append("    ALBEDO = dp_fb(rgb);                  // brighten (dst * src + dst), taken as an add\n    ALPHA = 1.0;\n");

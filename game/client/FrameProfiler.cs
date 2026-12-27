@@ -100,6 +100,9 @@ public partial class FrameProfiler : CanvasLayer
           // (F9) r_motionblur: the per-frame camera-delta measure that drives the smear shader. Inert
           // while the cvar is 0 (it early-outs and hides the overlay).
           "motionblur",
+          // hud_postprocessing_maxbluralpha / r_damageblur / hud_powerup: damage/underwater blur and powerup
+          // screen-edge vignette overlay. Inert while all driving cvars are 0.
+          "postprocessfx",
           // (F4) r_shadow_realtime_world: the per-frame gate + light-style animation over world lights.
           "worldlights",
           // The frozen battle behind the main menu (menu only; never alive during a match).

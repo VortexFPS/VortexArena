@@ -174,10 +174,16 @@ public sealed class Ctf : GameType
     private float _captureShieldMaxRatio    = DefaultShieldMaxRatio;
     private float _captureShieldForce       = DefaultShieldForce;
 
+    /// <summary>QC autocvar_g_ctf_flag_glowtrails (default 1): emit team-colored glow trails on moving flags.</summary>
+    public const string CvarFlagGlowTrails = "g_ctf_flag_glowtrails";
+
+    /// <summary>True when moving CTF flag glow trails are enabled (<c>g_ctf_flag_glowtrails</c>, default 1).</summary>
+    public bool FlagGlowTrailsEnabled => Cvar(CvarFlagGlowTrails, 1f) != 0f;
+
     /// <summary>Per-flag drop offset for the dropped flag body (QC FLAG_DROP_OFFSET).</summary>
     private static readonly Vector3 FlagDropOffset = new(0f, 0f, 32f);
     /// <summary>Carry offset of a flag riding its carrier (QC FLAG_CARRY_OFFSET).</summary>
-    private static readonly Vector3 FlagCarryOffset = new(-16f, 0f, 8f);
+    private static readonly Vector3 FlagCarryOffset = CtfFlagAttachment.DefaultCarryOffset;
 
     // QC VEHICLE_FLAG_OFFSET (sv_ctf.qh:64) = '0 0 96': a boarding flag-carrier's flag is parked directly above
     // the craft's origin (the VehicleEnter / ctf_Handle_Pickup vehicle branches setorigin(flag, VEHICLE_FLAG_OFFSET)).
@@ -2343,14 +2349,13 @@ public sealed class Ctf : GameType
                 Vector3 off = carrier.Vehicle is not null
                     ? (carrier.Vehicle.VehicleDef?.FlagCarryOffset ?? FlagVehicleCarryOffset)
                     : FlagCarryOffset;
-                QMath.AngleVectors(new Vector3(0f, anchor.Angles.Y, 0f), out Vector3 cf, out Vector3 cr, out Vector3 cu);
-                Vector3 pos = anchor.Origin + cf * off.X + cr * off.Y + cu * off.Z;
+                CtfFlagAttachment.ComputeCarriedPose(anchor.Origin, anchor.Angles.Y, off, out Vector3 pos, out Vector3 ang);
                 GametypeEntities.SetOrigin(cfe, pos);
                 // QC setattachment(flag, player, ""): the carried flag takes the carrier's yaw, so it faces the
                 // way the carrier does and its Quake-space carry offset above orbits with it. (playtest-bugs #7 once
                 // pre-negated this yaw to cancel a mirrored yaw-only render path on the client; #76 fixed that path
                 // in EntityNode, so the true yaw is sent again.)
-                cfe.Angles = new Vector3(0f, anchor.Angles.Y, 0f);
+                cfe.Angles = ang;
                 // QC VEHICLE_FLAG_SCALE while riding a vehicle (ctf_Handle_Pickup / VehicleEnter), FLAG_SCALE back
                 // on foot (VehicleExit, sv_ctf.qc:2568).
                 cfe.ScaleFactor = carrier.Vehicle is not null ? FlagVehicleScale : flag.HomeScale;

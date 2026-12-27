@@ -207,6 +207,8 @@ public partial class ClientWorld : Node3D
         public bool KindItemClass;    // classname is item / item_* / weapon_* / ammo_*
         public bool KindWeaponClass;  // classname starts with weapon_
         public bool KindCtfFlag;      // model path contains ctf/flag
+        public NVec3 FlagTrailPos;    // last world position emitted for g_ctf_flag_glowtrails
+        public bool HasFlagTrailPos;  // false until first frame so spawn/return never streaks across map
         // Static MultiMesh batch cache (ClientWorld.Batch.cs)
         public bool StaticBatchChecked;
         public bool StaticBatchEligible;
@@ -2123,6 +2125,7 @@ public partial class ClientWorld : Node3D
                 // do zero tree walks and zero shader-parameter allocations.
                 List<MeshInstance3D> flagMeshes = CsqcModelEffects.GetCachedMeshes(st.Effects, node);
                 ModelTint.ApplyColormap(flagMeshes, NormalizeTeamColormap((int)e.Team), ref st.Effects.Tint);
+                DriveCtfFlagGlowTrail(e, st);
             }
 
             // Cosmetic add-on layer (csqcmodel_hooks.qc add-ons): the Frozen ice block, the held buff_* glow, and
@@ -3460,6 +3463,24 @@ public partial class ClientWorld : Node3D
         string Name, NVec3 Origin, NVec3 Velocity, int Count, Color? Tint, ArcPath? Path);
 
     private readonly System.Collections.Concurrent.ConcurrentQueue<DeferredEffect> _deferredEffects = new();
+
+    /// <summary>
+    /// Honor <c>g_ctf_flag_glowtrails</c> (default 1): emit continuous team-colored glow/trail particles on
+    /// moving carried, dropped, or passed CTF flags while leaving stationary base flags silent.
+    /// </summary>
+    private void DriveCtfFlagGlowTrail(Entity e, CsqcState st)
+    {
+        var cvars = VortexArena.Game.Menu.MenuState.Cvars;
+        bool enabled = !cvars.Has(Ctf.CvarFlagGlowTrails) || cvars.GetFloat(Ctf.CvarFlagGlowTrails) != 0f;
+        NVec3 cur = e.Origin;
+        if (CtfFlagAttachment.ShouldEmitGlowTrail(enabled, st.FlagTrailPos, cur, st.HasFlagTrailPos))
+        {
+            string trailEffect = CtfFlagAttachment.TrailEffectName((int)e.Team);
+            Effects.SpawnTrailSegment(trailEffect, st.FlagTrailPos, cur, e.Velocity);
+        }
+        st.FlagTrailPos = cur;
+        st.HasFlagTrailPos = true;
+    }
 
     private void DrainDeferredEffects()
     {

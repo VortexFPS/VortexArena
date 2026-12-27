@@ -44,6 +44,10 @@ public static class ServerFlags
     /// <c>+hook</c> and <c>weapon_last</c> on both listen and remote servers.</summary>
     public const int OffhandHook = 1 << 17;
 
+    /// <summary>Not in QC: offhand nades mutator (<c>g_nades</c>) is active on this match.
+    /// Replicated via ClientInit so pure remote clients can display offhand nade indicators in the HUD.</summary>
+    public const int OffhandNades = 1 << 18;
+
     /// <summary>
     /// The live server-flags bitfield (QC <c>serverflags</c>). Published by the world-rules layer at map init
     /// (and re-published on a level-cvar change). ServerNet sends it to native clients in ClientInit.

@@ -913,6 +913,7 @@ public sealed partial class Commands
         Register("unlockteams", "unlockteams — allow team joins/switches", CmdUnlockTeams);
         Register("shuffleteams", "shuffleteams — randomly redistribute players across teams", CmdShuffleTeams);
         Register("moveplayer", "moveplayer <player> <team|spec> — move a player to a team or spectate", CmdMovePlayer);
+        Register("rebalanceplayer", "rebalanceplayer <player> — move an eligible player to balance uneven teams", CmdRebalancePlayer);
         Register("allspec", "allspec [reason] — force all players to spectate", CmdAllSpec);
         Register("nospectators", "nospectators — temporarily disallow spectating", CmdNoSpectators);
 
@@ -958,7 +959,7 @@ public sealed partial class Commands
 
         // ---- per-player commands (QC ClientCommand ready/join/spectate/selectteam/kill) ----
         Register("ready", "ready — toggle your ready state during warmup", CmdReady);
-        Register("join", "join — join the game as a player", CmdJoin);
+        Register("join", "join [red|blue|yellow|pink|auto] — join the game (optionally choosing a team)", CmdJoin);
         Register("spectate", "spectate — become a spectator", CmdSpectate);
         Register("editor_playtest", "editor_playtest — toggle between EDIT free-fly and PLAYTEST (editor gametype)",
             CmdEditorPlaytest);
@@ -1823,6 +1824,85 @@ public sealed partial class Commands
         return true;
     }
 
+    /// <summary>
+    /// Votable/admin <c>rebalanceplayer &lt;player&gt;</c> (UW-0075): move an eligible active player from a
+    /// larger team to the smallest (lowest-scoring) active team to balance uneven teams (matching Xonotic's
+    /// team-balance rules). Rejects non-team games, spectators, forced-team players, and moves that would not
+    /// improve team balance.
+    /// </summary>
+    private bool CmdRebalancePlayer(CommandContext ctx)
+    {
+        if (ctx.ArgCount < 2) { ctx.Print("usage: rebalanceplayer <player>"); return true; }
+        if (!_world.Teamplay.IsTeamGame) { ctx.Print("not a team game"); return true; }
+        Player? target = FindPlayerByNameOrId(ctx.Arg(1));
+        if (target is null) { ctx.Print($"no player matching \"{ctx.Arg(1)}\""); return true; }
+        int targetTeam = (int)target.Team;
+        if (target.IsObserver || targetTeam == Teams.None)
+        {
+            ctx.Print($"{target.NetName} is not on a team");
+            return true;
+        }
+        if (_world.Teamplay.HasRealForcedTeam(target))
+        {
+            ctx.Print($"{target.NetName}'s team is forced and cannot be rebalanced");
+            return true;
+        }
+
+        IReadOnlyList<int> activeTeams = _world.Teamplay.ActiveTeams;
+        if (activeTeams.Count < 2) { ctx.Print("not enough active teams to rebalance"); return true; }
+
+        var counts = new Dictionary<int, int>(activeTeams.Count);
+        for (int i = 0; i < activeTeams.Count; i++)
+            counts[activeTeams[i]] = 0;
+        IReadOnlyList<Player> roster = _world.Clients.Players;
+        for (int i = 0; i < roster.Count; i++)
+        {
+            Player pl = roster[i];
+            if (pl.IsObserver || pl.FragsStatus == Player.FragsSpectator) continue;
+            int tm = (int)pl.Team;
+            if (counts.ContainsKey(tm))
+                counts[tm]++;
+        }
+
+        if (!counts.TryGetValue(targetTeam, out int targetCount))
+        {
+            ctx.Print($"{target.NetName} is not on an active team");
+            return true;
+        }
+
+        int bestTeam = Teams.None;
+        int bestCount = int.MaxValue;
+        int bestScore = int.MaxValue;
+        for (int i = 0; i < activeTeams.Count; i++)
+        {
+            int tm = activeTeams[i];
+            if (tm == targetTeam) continue;
+            int c = counts[tm];
+            int sc = _world.Scores.TeamScore(tm);
+            if (c < bestCount || (c == bestCount && sc < bestScore))
+            {
+                bestTeam = tm;
+                bestCount = c;
+                bestScore = sc;
+            }
+        }
+
+        int gap = targetCount - bestCount;
+        int targetScore = _world.Scores.TeamScore(targetTeam);
+        bool improvesBalance = bestTeam != Teams.None
+            && (gap >= 2 || (gap == 1 && targetScore > bestScore));
+        if (!improvesBalance)
+        {
+            ctx.Print($"teams are already balanced or {target.NetName} is not on a larger team");
+            return true;
+        }
+
+        _world.Teamplay.MoveToTeam(target, bestTeam);
+        ChatBroadcast?.Invoke($"^2* {target.NetName} was moved to {Teams.Name(bestTeam)} team to balance teams.");
+        ctx.Print($"rebalanced {target.NetName} to {Teams.Name(bestTeam)}");
+        return true;
+    }
+
     private bool CmdAllSpec(CommandContext ctx)
     {
         string reason = ctx.ArgTail(1);
@@ -1862,6 +1942,66 @@ public sealed partial class Commands
         if (ctx.Caller is null) { ctx.Print("join is a client command"); return true; }
         Player p = ctx.Caller;
 
+        // Unified `join [red|blue|yellow|pink|auto]` (UW-0009): optional team argument.
+        string requestedTeamArg = ctx.ArgCount >= 2 ? ctx.Arg(1).ToLowerInvariant() : "";
+        int explicitTeam = Teams.None;
+        if (requestedTeamArg.Length > 0)
+        {
+            if (requestedTeamArg != "auto")
+            {
+                explicitTeam = TeamFromName(requestedTeamArg);
+                if (explicitTeam == Teams.None)
+                {
+                    ctx.Print("usage: join [red|blue|yellow|pink|auto]");
+                    return true;
+                }
+                if (!_world.Teamplay.IsTeamGame)
+                {
+                    ctx.Print("Not a team game.");
+                    return true;
+                }
+                if (!_world.Teamplay.ActiveTeams.Contains(explicitTeam))
+                {
+                    ctx.Print("That team is not available.");
+                    return true;
+                }
+                if (_world.TeamsLocked)
+                {
+                    ctx.Print("Teams are locked.");
+                    return true;
+                }
+                if (_world.Teamplay.HasRealForcedTeam(p))
+                {
+                    ctx.Print("join <team> can not be used as your team is forced");
+                    return true;
+                }
+            }
+
+            // Already an active player: `join <team|auto>` switches team via selectteam semantics.
+            if (!p.IsObserver && _world.Teamplay.IsTeamGame)
+            {
+                if (explicitTeam != Teams.None && (int)p.Team == explicitTeam)
+                {
+                    if (p.IsDead && !_world.Clients.ClanArenaRoundInProgress)
+                    {
+                        _world.Clients.Spawn(p);
+                        ctx.Print("joined the game");
+                    }
+                    else
+                    {
+                        ctx.Print("already on that team");
+                    }
+                    return true;
+                }
+                var teamCtx = new CommandContext(new[] { "selectteam", requestedTeamArg }, ctx.IsServerConsole, p);
+                CmdSelectTeam(teamCtx);
+                string teamOut = teamCtx.Output.TrimEnd('\r', '\n');
+                if (teamOut.Length > 0)
+                    ctx.Print(teamOut);
+                return true;
+            }
+        }
+
         // QC ClientCommand_join (server/command/cmd.qc:665): the join command is gated on joinAllowed(), the
         // SAME predicate the delayed auto-join uses. The port was calling ClientManager.Join directly, so a
         // `join` bypassed every gametype join rule — Duel's 2-player cap, LMS's round lockout, the team lock,
@@ -1881,6 +2021,26 @@ public sealed partial class Commands
         {
             if (!p.IsBot)
                 NotificationSystem.Send(NotifBroadcast.OneOnly, p, MsgType.Center, "JOIN_PLAYBAN");
+            return true;
+        }
+        // Explicit team selection while joining from observer/spectator: enforce imbalance prevention.
+        if (explicitTeam != Teams.None && _world.Teamplay.IsTeamGame)
+        {
+            if (!_world.Teamplay.IsTeamAllowedForSwitch(p, explicitTeam, _world.Clients.Players, _world.Warmup.WarmupStage))
+            {
+                ctx.Print("You cannot change to a larger team.");
+                NotificationSystem.Send(NotifBroadcast.OneOnly, p, MsgType.Info, "TEAMCHANGE_STRONGERTEAM");
+                NotificationSystem.Send(NotifBroadcast.OneOnly, p, MsgType.Center, "TEAMCHANGE_STRONGERTEAM");
+                return true;
+            }
+            if (p.FragsStatus == Player.FragsSpectator)
+                p.FragsStatus = Player.FragsPlayer;
+            p.Team = explicitTeam;
+            if (p.IsObserver)
+                _world.Clients.Join(p);
+            else
+                _world.Clients.Spawn(p);
+            ctx.Print($"joined {Teams.Name(explicitTeam)} team");
             return true;
         }
         // QC Join_Try -> QueueNeeded (server/teamplay.qc): during a live match (g_balance_teams_queue) a joiner who

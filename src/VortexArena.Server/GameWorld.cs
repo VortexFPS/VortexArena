@@ -209,6 +209,13 @@ public sealed class GameWorld
     /// <summary>The round flow state machine (round-based modes); spawned lazily via <see cref="EnableRounds"/>.</summary>
     public RoundHandler? Rounds { get; private set; }
 
+    /// <summary>Lead-change announcer tracker (UW-0094: FFA &amp; teamplay lead taken/lost/tied centerprints).</summary>
+    public LeadTracker LeadTracker { get; } = new();
+    private long _lastLeadSignature = long.MinValue;
+    private readonly List<(Player Player, int Score)> _leadFfaScratch = new(16);
+    private readonly List<(int Team, int Score)> _leadTeamScratch = new(4);
+    private readonly List<LeadAnnouncement> _leadOutScratch = new(8);
+
     /// <summary>
     /// QC <c>shuffleteams_on_reset_map</c> (server/command/sv_cmd.qh:7): a <c>shuffleteams</c> command issued
     /// while a round is live (CA <c>SV_ParseServerCommand</c> sets it to <c>!allowed_to_spawn</c>,
@@ -2471,6 +2478,9 @@ public sealed class GameWorld
         flags &= ~ServerFlags.OffhandHook;
         if (HookMutator.IsHookEnabled(Services.Cvars))
             flags |= ServerFlags.OffhandHook;
+        flags &= ~ServerFlags.OffhandNades;
+        if (Cvars.Bool("g_nades"))
+            flags |= ServerFlags.OffhandNades;
 
         ServerFlags.Value = flags;
         // Mirror onto the cvar so the (shared-store) client reads the engine-networked QC `serverflags` global.
@@ -3733,6 +3743,10 @@ public sealed class GameWorld
             //    respawns due players (off Player.RespawnTime, set by the gametype's obituary handler) and keeps
             //    the leader/limit authoritative. We respawn through ClientManager so PlayerSpawn fires.
             DriveGametypeFrame();
+
+            // 1.5) Lead-change & match-score announcements (UW-0094): skip warmup, pre-match countdown, and
+            // intermission; emit FFA taken/lost/tied or teamplay takes-the-lead/tied centerprints with cooldown.
+            UpdateLeadAnnouncements();
 
             // 2) round flow (QC round_handler think) — only for round-based modes that called EnableRounds.
             if (Rounds is not null)
@@ -6190,6 +6204,8 @@ public sealed class GameWorld
             Commands?.ShuffleTeamsNow();
             ShuffleTeamsOnResetMap = false;
         }
+        LeadTracker.Reset();
+        _lastLeadSignature = long.MinValue;
 
         // QC: run each (non-client) map entity's .reset callback, then re-spawn the players.
         ResetMapObjects();
@@ -6267,6 +6283,73 @@ public sealed class GameWorld
             or "ballstealer" or "tuba_note" => true,
         _ => className.StartsWith("weapon_proj", System.StringComparison.Ordinal),
     };
+
+    /// <summary>
+    /// Poll authoritative standings when scores change during an active match and dispatch classic Xonotic
+    /// lead-change centerprints via <see cref="LeadTracker"/> (UW-0094).
+    /// </summary>
+    private void UpdateLeadAnnouncements()
+    {
+        bool matchActive = !Warmup.WarmupStage && !Intermission.Running && !MatchEnded && Time >= GameStartTime;
+        if (!matchActive)
+        {
+            if (Warmup.WarmupStage)
+            {
+                LeadTracker.Reset();
+                _lastLeadSignature = long.MinValue;
+            }
+            return;
+        }
+
+        if (Teamplay is { IsTeamGame: true })
+        {
+            long sig = 17;
+            _leadTeamScratch.Clear();
+            foreach (int team in Teamplay.ActiveTeams)
+            {
+                int sc = Scores.TeamScore(team);
+                _leadTeamScratch.Add((team, sc));
+                sig = unchecked(sig * 31 + team * 131 + sc);
+            }
+            if (sig == _lastLeadSignature)
+                return;
+            _lastLeadSignature = sig;
+
+            LeadTracker.EvaluateTeamplay(_leadTeamScratch, Time, isMatchActive: true, _leadOutScratch);
+            for (int i = 0; i < _leadOutScratch.Count; i++)
+                NotificationSystem.SendCenterRaw(NotifBroadcast.All, null, _leadOutScratch[i].Text);
+        }
+        else
+        {
+            // Fast version check for FFA — GameScores.Version bumps on every player score change.
+            int ver = GameScores.Version;
+            if (ver == _lastLeadSignature)
+                return;
+            _lastLeadSignature = ver;
+
+            _leadFfaScratch.Clear();
+            VortexArena.Common.Gameplay.Scoring.ScoreField? primary = GameScores.Primary;
+            if (primary is null)
+                return;
+            IReadOnlyList<Player> players = Clients.Players;
+            for (int i = 0; i < players.Count; i++)
+            {
+                Player p = players[i];
+                if (p.IsObserver || p.FragsStatus == Player.FragsSpectator)
+                    continue;
+                int score = GameScores.Get(p, primary);
+                _leadFfaScratch.Add((p, score));
+            }
+
+            LeadTracker.EvaluateFfa(_leadFfaScratch, Time, isMatchActive: true, _leadOutScratch);
+            for (int i = 0; i < _leadOutScratch.Count; i++)
+            {
+                LeadAnnouncement a = _leadOutScratch[i];
+                if (a.TargetPlayer is not null)
+                    NotificationSystem.SendCenterRaw(NotifBroadcast.One, a.TargetPlayer, a.Text);
+            }
+        }
+    }
 
     private void ResetMapObjects()
     {

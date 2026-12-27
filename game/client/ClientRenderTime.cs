@@ -24,6 +24,25 @@ public static class ClientRenderTime
     /// Written once per frame by <c>NetGame._Process</c>; read by the client animation drivers.</summary>
     public static float Scale = 1f;
 
+    /// <summary>Smooth continuous render-rate animation clock (DP's <c>cl.time</c>), advanced once per frame by
+    /// <c>rawDt * Scale</c> so bobbing/spinning items, shaders, and visual pulses animate at full display framerate
+    /// and slow/freeze in lockstep with <c>slowmo</c> (instead of stepping at 72 Hz × slowmo on <c>Api.Clock.Time</c>).</summary>
+    public static float Clock;
+
     /// <summary>Scale a per-frame delta by the current factor — the one-liner consumers use.</summary>
     public static float ScaleDelta(float dt) => dt * Scale;
+
+    /// <summary>Advance <see cref="Clock"/> by one render frame's raw delta scaled by <see cref="Scale"/>.</summary>
+    public static void Advance(float rawDt)
+    {
+        if (rawDt > 0f && Scale > 0f)
+            Clock += rawDt * Scale;
+    }
+
+    /// <summary>Reset to real-time defaults on match teardown so the menu / next match never inherit a stale scale.</summary>
+    public static void Reset()
+    {
+        Scale = 1f;
+        Clock = 0f;
+    }
 }

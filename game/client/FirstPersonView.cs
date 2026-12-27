@@ -252,7 +252,8 @@ public sealed class FirstPersonView
             return;
 
         _lastDt = dt;
-        _viewTime += dt;
+        _lastSimDt = ClientRenderTime.ScaleDelta(dt);
+        _viewTime += _lastSimDt;
         UpdateZoom(dt);
         UpdateJumpLand(st, dt);
         UpdateCamera(camera, st);
@@ -476,7 +477,7 @@ public sealed class FirstPersonView
                 _generatorViewOffset = VortexArena.Common.Framework.VecParse.TryParseFloats(offsetSetting, 3, out float[] values)
                     ? new NVec3(values[0], values[1], values[2]) : new NVec3(0, 0, 80);
             }
-            camQuake = ChaseCamera.ApplyEvent(generator.Origin, forward, _lastDt, ref _generatorChase,
+            camQuake = ChaseCamera.ApplyEvent(generator.Origin, forward, _lastSimDt, ref _generatorChase,
                 _generatorViewOffset, Cvar("cl_eventchase_generator_distance", 400f), ClientCvars);
         }
         else if (vehicleChase)
@@ -486,7 +487,7 @@ public sealed class FirstPersonView
             // Pull the camera back from the seated pivot along the view forward; ApplyVehicle owns the pivot lift +
             // smoothed distance + world box-trace (port of View_EventChase's vehicle branch) and mutates _eventChase.
             QMath.AngleVectors(viewAngles, out NVec3 forward, out _, out _);
-            camQuake = ChaseCamera.ApplyVehicle(st.OriginQuake, forward, _lastDt, ref _eventChase, ClientCvars);
+            camQuake = ChaseCamera.ApplyVehicle(st.OriginQuake, forward, _lastSimDt, ref _eventChase, ClientCvars);
         }
         else if (!eventChaseWanted && ApplyPlayerChase(st, eyeQuake, ref viewAngles, out camQuake, out chaseFrustum))
         {
@@ -786,7 +787,7 @@ public sealed class FirstPersonView
             v.Y += side * fwd.Y + front * right.Y;
         }
 
-        // The jump and landing motion (cl_bobfall): a spring advanced once a frame in UpdateJumpLand.
+        // The jump and landing motion (cl_bobfall): a spring advanced once a frame in UpdateJumpLand (already scaled by ClientRenderTime).
         v.Z += _jumpLand.Offset;
 
         return v;
@@ -835,7 +836,7 @@ public sealed class FirstPersonView
         // Delegate the pivot lift + smoothed pull-back box-trace to ChaseCamera.ApplyEvent (port of View_EventChase).
         // It reads the RAW player origin (lifts it by cl_eventchase_viewoffset itself — NOT the eye) and mutates the
         // run-latch / smoothed distance in _eventChase. dt comes from the latest UpdateView step.
-        float dt = _lastDt > 0f ? _lastDt : 0.0166667f;
+        float dt = _lastSimDt > 0f ? _lastSimDt : (_lastDt > 0f ? 0f : 0.0166667f * ClientRenderTime.Scale);
         return ChaseCamera.ApplyEvent(st.OriginQuake, forwardQuake, dt, ref _eventChase, clientCvars: ClientCvars);
     }
 
@@ -901,6 +902,7 @@ public sealed class FirstPersonView
 
     // The dt of the latest UpdateView, so ApplyEventChase advances the smoothed distance against the same step.
     private float _lastDt;
+    private float _lastSimDt;
 
     // QC View_Lock freeze_org / freeze_ang (view.qc:641): the captured render origin/angles cl_lockview pins the
     // view to. Continuously refreshed while the lock is off so it engages from the live view; held while on.

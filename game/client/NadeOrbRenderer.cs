@@ -165,7 +165,7 @@ public partial class NadeOrbRenderer : Node3D
 
     public void TickFrame(double delta)
     {
-        Process((float)delta);
+        Process(ClientRenderTime.ScaleDelta((float)delta));
     }
 
     /// <summary>Advance every orb's position follow, scale-up, fade and spin (call once per frame).</summary>

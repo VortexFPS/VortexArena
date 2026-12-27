@@ -1036,22 +1036,22 @@ public partial class ViewModel : Node3D
 
     public void TickFrame(double delta)
     {
+        float scale = VortexArena.Game.Client.ClientRenderTime.Scale;
+        float dt = VortexArena.Game.Client.ClientRenderTime.ScaleDelta((float)delta);
         if (!Visible)
         {
             if (_internalProcessActive)
                 SyncRigInternalProcess(false);
-            _flash.Tick((float)delta);
+            _flash.Tick(dt);
             return;
         }
         if (!_internalProcessActive)
             SyncRigInternalProcess(true);
         using var _vmScope = VortexArena.Game.Client.FrameProfiler.Scope("viewmodel"); // [profiling] viewmodel sway/anim
-        _flash.Tick((float)delta);
+        _flash.Tick(dt);
         // #30 slowmo/pause: the whole viewmodel animation set (recoil recovery, switch slide, sway,
         // fire/reload clips) advances on the slowmo-scaled delta — Base's viewmodel_draw runs on CSQC frametime,
         // which freezes/slows with the sim. The two self-advancing clip drivers are speed-scaled the same way.
-        float scale = VortexArena.Game.Client.ClientRenderTime.Scale;
-        float dt = VortexArena.Game.Client.ClientRenderTime.ScaleDelta((float)delta);
         if (scale != _lastAnimTimeScale)
         {
             _lastAnimTimeScale = scale;

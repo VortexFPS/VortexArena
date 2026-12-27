@@ -178,8 +178,9 @@ public sealed partial class HookRopeRenderer : Node3D
             _ => "particles/hook_white",
         };
         int colors = owner is Player p ? p.ClientColors : owner.Colors;
+        float colorTime = ClientRenderTime.Clock > 0f ? ClientRenderTime.Clock : Api.Clock.Time;
         (float cr, float cg, float cb) = CsqcModelAppearance.ColormapPaletteColor(colors & 0x0F, isPants: true,
-            Api.Clock.Time);
+            colorTime);
 
         // QC draws from the hook end (hit) back to the gun (start), U starting at 0 at the hook end.
         r.Seg.UpdateFacing(hook.Origin, gun, RopeWidth, viewOrg, Texture(tex), RopeAspect, 0f,

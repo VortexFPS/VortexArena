@@ -469,7 +469,7 @@ public partial class PlayerModel : Node3D
         else if (!cullEnabled || isLocal) doPush = true;
         else if (_forcePush) doPush = true;
         else if (_visNotifier is not null && !_onScreen) doPush = false;
-        else if (cullDistSq > 0f && distSqToView > cullDistSq) doPush = ((_frameTick & 1) == _farPhase);
+        else if (cullDistSq > 0f && distSqToView > cullDistSq && !(limp && !_corpse.Still(e))) doPush = ((_frameTick & 1) == _farPhase);
         else doPush = true;
         _frameTick++;
         if (!doPush && !last || limp && _corpse.Still(e) && !_forcePush)

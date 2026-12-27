@@ -2961,7 +2961,14 @@ public partial class ClientWorld : Node3D
         _reforce.Add(e);
     }
 
-    private static float Now() => Api.Services?.Clock?.Time ?? 0f;
+    private float Now()
+    {
+        if (ServerTimeProvider is not null)
+            return ServerTimeProvider();
+        if (ClientRenderTime.Clock > 0f)
+            return ClientRenderTime.Clock;
+        return Api.Services?.Clock?.Time ?? 0f;
+    }
 
     /// <summary>Icy-blue colormod for the frozen overlay (QC ENT_CLIENT_STATUSEFFECTS frozen tint): tilts the whole
     /// model toward cold blue (blue &gt; 1 so it reads bright/frosted, red+green pulled down).</summary>

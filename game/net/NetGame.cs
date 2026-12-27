@@ -227,8 +227,7 @@ public sealed partial class NetGame : Node3D
     private bool _radarBindHeld;
     private VortexArena.Game.Hud.WeaponWheelOverlay? _weaponWheel;
     private AudioStreamPlayer? _chatSoundPlayer;
-    private AudioStream? _chatSoundPublic, _chatSoundTeam;
-    private string _chatSoundPublicFile = "", _chatSoundTeamFile = "";
+    private readonly System.Collections.Generic.Dictionary<string, AudioStream?> _chatSounds = new(StringComparer.Ordinal);
     private NetHud _hud = null!;                 // crosshair + health/armor readout (the always-on lightweight HUD)
     private VortexArena.Game.Hud.ReplayControlBar? _replayBar; // [T63·P2] demo replay: scrub/pause/speed bar (replay only)
     // The full CSQC HUD panel set (weapon bar / ammo / kill-feed / centerprint / timer) on the net play path —
@@ -18258,16 +18257,24 @@ public sealed partial class NetGame : Node3D
         if (string.IsNullOrWhiteSpace(parsed.Text))
             return;
 
-        _fullHud?.GetPanel<VortexArena.Game.Hud.ChatPanel>()?.AddLine(parsed.Text);
+        // Only chat has mentions; the names are looked up only for a line that could hold one.
+        var read = parsed.IsChatMask && !_dedicatedSlim && parsed.Text.Contains('@')
+            ? VortexArena.Engine.Console.ChatMentions.Read(parsed.Text, ChatLocalName, GetChatPlayerNames())
+            : new VortexArena.Engine.Console.ChatMentionLine(parsed.Text, false, false);
+        _fullHud?.GetPanel<VortexArena.Game.Hud.ChatPanel>()?.AddLine(read.Text, read.MentionsLocal);
 
-        if (parsed.PlaySound && VortexArena.Game.Hud.ChatPanel.ChatSoundEnabled && !_dedicatedSlim)
-            PlayChatSound(parsed.IsTeamChat);
+        if (!parsed.PlaySound || _dedicatedSlim || !VortexArena.Game.Hud.ChatPanel.ChatSoundEnabled)
+            return;
+        if (read.Alerts && VortexArena.Game.Hud.ChatPanel.MentionSoundEnabled)   // instead of the beep, not on top of it
+            PlayChatSound("con_chatsound_mention_file", VortexArena.Game.Hud.ChatPanel.DefaultMentionSound);
+        else if (parsed.IsTeamChat)
+            PlayChatSound("con_chatsound_team_file", "misc/talk2.wav");
+        else
+            PlayChatSound("con_chatsound_file", "misc/talk.wav");
     }
 
-    private void PlayChatSound(bool teamChat)
+    private void PlayChatSound(string cvar, string fallback)
     {
-        string cvar = teamChat ? "con_chatsound_team_file" : "con_chatsound_file";
-        string fallback = teamChat ? "misc/talk2.wav" : "misc/talk.wav";
         string sample = _sharedCvars?.GetString(cvar) ?? "";
         if (string.IsNullOrWhiteSpace(sample)) sample = fallback;
         // Strip optional leading "sound/" and extension for AssetLoader.LoadSound / DpNative.
@@ -18282,14 +18289,8 @@ public sealed partial class NetGame : Node3D
             && VortexArena.Game.Audio.DpNative.Local(_assets.LoadSound, bare, 0, 0.7f, 1f) >= 0)
             return;
 
-        AudioStream? stream = teamChat ? _chatSoundTeam : _chatSoundPublic;
-        string prevFile = teamChat ? _chatSoundTeamFile : _chatSoundPublicFile;
-        if (stream is null || !string.Equals(prevFile, bare, StringComparison.Ordinal))
-        {
-            stream = _assets?.LoadSound(bare);
-            if (teamChat) { _chatSoundTeam = stream; _chatSoundTeamFile = bare; }
-            else { _chatSoundPublic = stream; _chatSoundPublicFile = bare; }
-        }
+        if (!_chatSounds.TryGetValue(bare, out AudioStream? stream) || stream is null)
+            _chatSounds[bare] = stream = _assets?.LoadSound(bare);
         if (stream is null)
             return;
 
@@ -18307,6 +18308,20 @@ public sealed partial class NetGame : Node3D
         _fullHud?.Chat is { } chat
             ? chat.GetPromptAnchorRect(viewport)
             : VortexArena.Game.Hud.ChatPanel.ComputeFallbackPromptRect(viewport);
+
+    /// <summary>The local player's name as the others see it: the server's, which may have changed the one asked for.</summary>
+    public string ChatLocalName
+    {
+        get
+        {
+            if (_client?.LatestScoreboard?.Rows is { } rows)
+                for (int i = 0; i < rows.Count; i++)
+                    if (rows[i].NetId == _client.LocalNetId && !string.IsNullOrWhiteSpace(rows[i].Name))
+                        return rows[i].Name;
+            string? name = _sharedCvars?.GetString("_cl_name");
+            return string.IsNullOrWhiteSpace(name) ? _playerName : name;
+        }
+    }
 
     /// <summary>Live player display names for <see cref="ChatPrompt"/> Tab completion.</summary>
     public System.Collections.Generic.IReadOnlyList<string> GetChatPlayerNames()

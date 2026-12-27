@@ -147,7 +147,7 @@ public partial class LegacyGame : Node
     private int _lastStage = -1, _printsLogged;
     private DpClientState _lastState = DpClientState.Disconnected;
     private readonly StringBuilder _printLine = new();
-    private readonly List<(double Time, string Text)> _chatLines = new();
+    private readonly List<(double Time, string Text, bool MentionsMe)> _chatLines = new();
     private long _keepAlives;
 
     // Input.
@@ -186,6 +186,28 @@ public partial class LegacyGame : Node
         ? status != 0f
         : _session?.State is { } state && (state.IsSpectating
             || (state.PlayerEntity is var own and >= 1 && own <= state.MaxClients && state.Scores[own - 1].Frags == -666));
+
+    /// <summary>The names of the players on the server, for the chat line's name completion.</summary>
+    public IReadOnlyList<string> GetChatPlayerNames()
+    {
+        var names = new List<string>();
+        if (_session?.State is not { } state) return names;
+        for (int i = 0; i < state.MaxClients && i < state.Scores.Length; i++)
+            if (state.Scores[i].Name is { } name && !string.IsNullOrWhiteSpace(name)) names.Add(name);
+        return names;
+    }
+
+    /// <summary>The local player's name: as the server has it, else the one it will be asked for.</summary>
+    public string ChatLocalName
+    {
+        get
+        {
+            if (_session?.State is { } state && state.PlayerEntity is var own and >= 1 && own <= state.MaxClients && own <= state.Scores.Length
+                && state.Scores[own - 1].Name is { } name && !string.IsNullOrWhiteSpace(name))
+                return name;
+            return (PlayerCvars ?? _cvars)?.GetString("_cl_name") ?? "";
+        }
+    }
 
     public bool IsTeamplay => ProgramGlobal("teamplay") is { } teams && teams != 0f;
     public bool IsWarmup => ProgramGlobal("warmup_stage") is { } warmup && warmup != 0f;
@@ -2240,14 +2262,29 @@ public partial class LegacyGame : Node
             // Con_MaskPrint: a line that begins with byte 1, 2 or 3 is chat (1 also plays the talk sound).
             if (line.Length > 1 && line[0] is '\u0001' or '\u0002' or '\u0003')
             {
-                if (_chatLines.Count >= 64) _chatLines.RemoveAt(0);
-                _chatLines.Add((Now, line[1..]));
+                bool sounds = line[0] != '\u0003';
                 line = line[1..];
+                var read = new VortexArena.Engine.Console.ChatMentionLine(line, false, false);
+                if (line.Contains('@')) read = VortexArena.Engine.Console.ChatMentions.Read(line, ChatLocalName, GetChatPlayerNames());
+                if (_chatLines.Count >= 64) _chatLines.RemoveAt(0);
+                _chatLines.Add((Now, read.Text, read.MentionsLocal));   // the console and the log keep the line as it came
+                if (sounds && read.Alerts) PlayMentionSound();
             }
             PostConsoleLine(ConsolePrint, line);
             if (Headless && _printsLogged++ < MaxLoggedPrints) Log("print: " + Printable(line, 300));
             else LegacyLog.Write("print: " + Printable(line, 300));
         }
+    }
+
+    // Another player wrote "@you". The switches are the player's own; the volume is the session's (ApplyFalloff).
+    private void PlayMentionSound()
+    {
+        static bool Off(CvarService? cvars, string name) => cvars is not null && cvars.Has(name) && cvars.GetFloat(name) == 0;
+        if (Headless || Off(_cvars, "con_chatsound") || Off(PlayerCvars, "con_chatsound") || Off(PlayerCvars, "con_chatsound_mention")) return;
+        string sample = PlayerCvars?.GetString("con_chatsound_mention_file") is { } file && !string.IsNullOrWhiteSpace(file)
+            ? file.Trim() : Game.Hud.ChatPanel.DefaultMentionSound;
+        if (sample.StartsWith("sound/", StringComparison.OrdinalIgnoreCase)) sample = sample["sound/".Length..];
+        if (_presentation is VortexArena.Legacy.Csqc.ILegacySound sound) sound.Local(sample, 0, 1f);
     }
 
     private static string Printable(string text, int limit = 200)

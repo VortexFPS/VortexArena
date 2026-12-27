@@ -417,7 +417,8 @@ public partial class Shell : Node
         VortexArena.Game.Client.CanvasLayerDetach.SetActive(chatLayer, false);
         _chatPrompt = new Game.Hud.ChatPrompt { Name = "ChatPrompt" };
         _chatPrompt.AnchorProvider = vp => _netGame?.GetChatPromptAnchor(vp) ?? Game.Hud.ChatPanel.ComputeFallbackPromptRect(vp);
-        _chatPrompt.PlayerNamesProvider = () => _netGame?.GetChatPlayerNames() ?? Array.Empty<string>();
+        _chatPrompt.PlayerNamesProvider = () => _netGame?.GetChatPlayerNames() ?? _legacyGame?.GetChatPlayerNames() ?? Array.Empty<string>();
+        _chatPrompt.LocalNameProvider = () => _netGame?.ChatLocalName ?? _legacyGame?.ChatLocalName ?? ResolvePlayerName();
         _chatPrompt.Submit = line =>
         {
             if (LocalRouteCommand(line) is null)

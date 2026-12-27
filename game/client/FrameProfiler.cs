@@ -78,7 +78,7 @@ public partial class FrameProfiler : CanvasLayer
     // The §18 effect nodes (music/weather/decals/vehicles/damagetext) are included so they leave proc:other.
     private static readonly string[] TopLevelNodeScopes =
         { "ng.process", "cw.process", "md3.morph", "entitynode", "hud.mgr", "proj", "viewmodel", "nethud",
-          "stream.build", "particles.cpu", "particles.join", "casings", "gibs", "music", "dpaudio", "weather", "atmosphere", "decals.splat", "vehicle.vis", "damagetext",
+          "stream.build", "particles.cpu", "particles.join", "casings", "gibs", "music", "dpaudio", "weather", "atmosphere", "footprints", "decals.splat", "vehicle.vis", "damagetext",
           // (perf-investigation 2026-06-14) the previously-unscoped client _Process nodes that leaked into
           // proc:other on big/populated maps — now attributed so the residual is provably Godot-internal.
           "cev.process", "world.pvscull", "emitters", "clientmisc", "shownames", "hud.radar", "hud.waypoints",
@@ -100,10 +100,15 @@ public partial class FrameProfiler : CanvasLayer
           // (F9) r_motionblur: the per-frame camera-delta measure that drives the smear shader. Inert
           // while the cvar is 0 (it early-outs and hides the overlay).
           "motionblur",
+          // hud_postprocessing_maxbluralpha / r_damageblur / hud_powerup: damage/underwater blur and powerup
+          // screen-edge vignette overlay. Inert while all driving cvars are 0.
+          "postprocessfx",
           // (F4) r_shadow_realtime_world: the per-frame gate + light-style animation over world lights.
           "worldlights",
           // The frozen battle behind the main menu (menu only; never alive during a match).
           "menustage",
+          // The demo replay's own camera: free flight, or a followed player with the traces that keep it out of walls.
+          "spectatorcam",
           // The Vortex menu's own frame: page polling (servers, music) and the hint bar. Menu only as well.
           "vortexmenu", "menumusic", "replaybar",
           // The gamepad: the movement stick into the bind table, once a frame, menu or match.

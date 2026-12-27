@@ -353,6 +353,8 @@ public static class MovingBrushes
 
     private static readonly List<Entity> PendingTrains = new();
 
+    internal static void ClearPending() => PendingTrains.Clear();
+
     internal static void PlaceTrains()
     {
         foreach (Entity train in PendingTrains)

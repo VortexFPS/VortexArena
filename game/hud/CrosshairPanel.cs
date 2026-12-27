@@ -286,6 +286,30 @@ public partial class CrosshairPanel : HudPanel
         QueueRedraw();
     }
 
+    // The wall the player's own shot stops at, when the shoulder camera's crosshair is on something past it.
+    private Vector2? _muzzleBlockedPoint;
+
+    /// <summary>Where on screen (viewport coordinates) the shot is blocked, or null when it reaches the crosshair.</summary>
+    internal void SetMuzzleBlockedPoint(Vector2? point)
+    {
+        if (_muzzleBlockedPoint == point)
+            return;
+        _muzzleBlockedPoint = point;
+        QueueRedraw();
+    }
+
+    private void DrawMuzzleBlocked(Vector2 point, float alpha)
+    {
+        Vector2 at = GetGlobalTransformWithCanvas().AffineInverse() * point;
+        var tint = new Color(1f, 0.45f, 0.2f, 0.75f * Mathf.Clamp(alpha, 0f, 1f));
+        var edge = new Color(0f, 0f, 0f, tint.A * 0.5f);
+        const float radius = 8f, arm = 3.5f;
+        DrawArc(at, radius, 0f, Mathf.Tau, 32, edge, 3.5f, true);
+        DrawArc(at, radius, 0f, Mathf.Tau, 32, tint, 1.5f, true);
+        DrawLine(at + new Vector2(-arm, -arm), at + new Vector2(arm, arm), tint, 1.5f, true);
+        DrawLine(at + new Vector2(-arm, arm), at + new Vector2(arm, -arm), tint, 1.5f, true);
+    }
+
     internal void ResetCrosshairTransition()
     {
         _crossPrev = _lastResolved = null;
@@ -692,6 +716,8 @@ public partial class CrosshairPanel : HudPanel
         if (!NormalCrosshairEnabled())
             return;
 
+        if (_muzzleBlockedPoint is { } blocked)
+            DrawMuzzleBlocked(blocked, GlobalF("crosshair_alpha", Color.A));
         if (_chaseScreenPoint is { } point)
             center = GetGlobalTransformWithCanvas().AffineInverse() * point;
 

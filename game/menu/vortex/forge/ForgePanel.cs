@@ -639,6 +639,7 @@ internal sealed partial class ForgePage
                 var source = _catalog
                     .Presets.Values.Where(p =>
                         p.Human == _d.Human
+                        && p.Name != ForgeCatalog.HighVis // made to be seen, not to be dressed up
                         && (p.Human || style == "Any build" || style == "" || p.Pick("Body") == (style == "Feminine" ? "female" : "male"))
                     )
                     .ToArray();

@@ -83,4 +83,25 @@ public class LegacyAudioCvarsTests
         Assert.False(LegacyAudioCvars.Copy(player, session, "snd_channel8volume"));
         Assert.False(session.Has("snd_channel8volume"));
     }
+
+    [Theory]
+    [InlineData("snd_soundradius", "1200", "2400")]
+    [InlineData("snd_attenuation_exponent", "1", "1.5")]
+    [InlineData("snd_attenuation_decibel", "0", "3")]
+    [InlineData("snd_waterfx", "1", "0")]
+    [InlineData("snd_softclip", "0", "1")]
+    [InlineData("snd_mutewhenidle", "1", "2")]
+    [InlineData("snd_swapstereo", "0", "1")]
+    [InlineData("snd_spatialization_occlusion", "1", "0")]
+    public void AttenuationAndDspAudioCvarsCross(string name, string before, string after)
+    {
+        Assert.True(LegacyAudioCvars.IsAudioSetting(name));
+        var player = new CvarService();
+        var session = new CvarService();
+        player.Register(name, after);
+        session.Register(name, before);
+
+        Assert.True(LegacyAudioCvars.Copy(player, session, name));
+        Assert.Equal(after, session.GetString(name));
+    }
 }

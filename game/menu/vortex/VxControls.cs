@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using Godot;
+using VortexArena.Common.Menu;
 
 namespace VortexArena.Game.Menu.Vortex;
 
@@ -15,7 +16,11 @@ public partial class VxItem : Control
     public bool Disabled;
     /// <summary>Draws no frame of its own while it has the keyboard: the whole page is this one control.</summary>
     public bool Frameless;
-    private bool _over, _down, _selected;
+    /// <summary>A button the painter drew inside the item, and what it does. It answers only when the press began and
+    /// ended on it, so a click that made it appear never presses it.</summary>
+    public Rect2 ChipBox;
+    public Action? OnChip;
+    private bool _over, _down, _selected, _onChip;
 
     public VxItem()
     {
@@ -72,12 +77,14 @@ public partial class VxItem : Control
             if (mb.Pressed)
             {
                 _down = true;
+                _onChip = OnChip is not null && ChipBox.HasPoint(mb.Position);
                 if (mb.DoubleClick && OnDouble is not null) { _down = false; OnDouble(); return; }
             }
             else if (_down)
             {
                 _down = false;
-                if (Box.HasPoint(mb.Position)) Press();
+                if (_onChip) { if (ChipBox.HasPoint(mb.Position)) OnChip?.Invoke(); }
+                else if (Box.HasPoint(mb.Position)) Press();
             }
             QueueRedraw();
         }
@@ -144,6 +151,91 @@ public partial class VxItem : Control
             Vx.Outline(this, r, Vx.Blue, Vx.L(1.5f));
         }
         else Vx.Outline(this, r, edge, Vx.L(1.5f));
+    }
+}
+
+/// <summary>
+/// A short list of servers: a click picks a row, and a double click, Enter or the Join button on the picked row joins.
+/// The page supplies the servers and the painting, and calls <see cref="Sync"/> when the list changed.
+/// </summary>
+public sealed class VxServerRows
+{
+    public readonly List<VxItem> Items = new();
+    private readonly ServerRowSelection _pick = new();
+    private readonly Func<IReadOnlyList<ServerEntry>> _servers;
+    private readonly Action<string> _join;
+    private readonly Action _picked;
+
+    public VxServerRows(Func<IReadOnlyList<ServerEntry>> servers, Action<string> join, Action picked)
+    {
+        _servers = servers;
+        _join = join;
+        _picked = picked;
+    }
+
+    public bool Any => _pick.Address.Length > 0;
+
+    private string? At(int row) => row < _servers().Count ? _servers()[row].Address : null;
+
+    public VxItem Add(float height, Action<VxItem, ServerEntry> paint)
+    {
+        int row = Items.Count;
+        var item = new VxItem(0f, height, x =>
+        {
+            x.ChipBox = default;
+            if (row >= _servers().Count) return;
+            Back(x);
+            paint(x, _servers()[row]);
+        }, () => Do(_pick.Click(At(row)))) { TooltipText = Localization.Tr("Double-click to join") };
+        item.OnDouble = item.OnChip = () => Do(_pick.Activate(At(row)));
+        // The arrow keys pick as they go, as they do in the full server list; the mouse picks when the click is done.
+        item.OnFocus = () => { if (Vx.KeyNav) Do(_pick.Click(At(row))); };
+        Items.Add(item);
+        return item;
+    }
+
+    private void Do(ServerRowSelection.Answer answer)
+    {
+        if (answer == ServerRowSelection.Answer.Nothing) return;
+        Mark();
+        if (answer == ServerRowSelection.Answer.Join) _join(_pick.Address);
+        else _picked();
+    }
+
+    private void Mark()
+    {
+        for (int i = 0; i < Items.Count; i++) Items[i].Selected = _pick.Has(At(i));
+    }
+
+    /// <summary>Show as many rows as there are servers, with the picked one still marked wherever it moved to.</summary>
+    public void Sync()
+    {
+        var shown = new List<string>();
+        for (int i = 0; i < Items.Count && At(i) is { } address; i++) shown.Add(address);
+        _pick.Keep(shown);
+        Mark();
+        for (int i = 0; i < Items.Count; i++) { Items[i].Visible = i < shown.Count; Items[i].QueueRedraw(); }
+    }
+
+    // Dark, unlike the frost of other rows: server names bring outlined Quake letters that only read on a dark ground.
+    private static void Back(VxItem x)
+    {
+        if (!x.Selected) { x.RowBack(); return; }
+        x.DrawRect(x.Box, Vx.A(Vx.Blue, x.Hot ? 0.34f : 0.26f));
+        x.DrawRect(new Rect2(0f, 0f, Vx.L(4), x.Size.Y), Vx.Blue);
+        Vx.Outline(x, x.Box, Vx.A(Vx.Blue, 0.75f), Vx.L(1.5f));
+    }
+
+    public static float JoinWidth => Vx.Width(Localization.Tr("Join"), Vx.Face.Display, 17f) + Vx.F(30);
+
+    /// <summary>The Join button of the picked row, with its right edge at <paramref name="end"/>.</summary>
+    public static void PaintJoin(VxItem x, float end)
+    {
+        float w = JoinWidth, cy = x.Size.Y * 0.5f;
+        var b = new Rect2(end - w, Mathf.Round(cy - Vx.F(17)), w, Vx.F(34));
+        x.ChipBox = b.Grow(Vx.F(4));
+        Vx.Cut(x.GetCanvasItem(), b, x.Hot ? Vx.Blue.Lightened(0.18f) : Vx.Blue, Vx.F(9));
+        Vx.Text(x, b.Position.X, cy, Localization.Tr("Join"), Vx.Face.Display, 17f, Vx.OnBlue, w, 0);
     }
 }
 
@@ -385,7 +477,12 @@ public partial class VxTable : Control
     /// <param name="Width">Design units, or 0 to share what is left over.</param>
     public readonly record struct Column(string Title, float Width, int Align = -1, int SortKey = 0);
 
-    public delegate void CellPainter(VxTable t, int row, int col, Rect2 cell, bool selected);
+    /// <summary>How much of the finish's accent is in the picked row's ground.</summary>
+    private const float SelectedTint = 0.24f;
+
+    /// <param name="onLight">The cell lies on a light ground and wants dark ink. No row does: the picked one is dark too,
+    /// so every cell keeps its bright inks. A page that wants to mark the picked row's text asks <see cref="Selected"/>.</param>
+    public delegate void CellPainter(VxTable t, int row, int col, Rect2 cell, bool onLight);
 
     public Column[] Columns = Array.Empty<Column>();
     public CellPainter? Cell;
@@ -574,7 +671,7 @@ public partial class VxTable : Control
     public override void _Draw()
     {
         float headH = HeadH;
-        // With the keyboard somewhere else on the page the row stays marked, but quietly: only one white bar is "here".
+        // With the keyboard somewhere else on the page the row stays marked, but quietly: only one framed row is "here".
         bool here = !Vx.KeyNav || HasFocus();
         int first = RowOf(_scroll), last = _count == 0 ? -1 : RowOf(_scroll + ViewH);
         for (int r = first; r <= last; r++)
@@ -583,7 +680,14 @@ public partial class VxTable : Control
             var box = new Rect2(0f, y, Size.X - (MaxScroll > 0f ? BarW * 1.5f : 0f), rowH);
             if (!Picks(r)) { Heading?.Invoke(this, r, box); continue; }
             bool sel = r == _selected && here;
-            if (sel) DrawRect(box, Vx.Frost);
+            if (sel)
+            {
+                // A dark ground tinted with the accent, never a bright one: names with Quake letters are drawn by the
+                // game's own text, which outlines every letter in black, and dark ink inside that outline is a smudge.
+                DrawRect(box, new Color(Vx.Solid, 1f).Lerp(new Color(Vx.Blue, 1f), SelectedTint));
+                DrawRect(box.Grow(-0.5f), Vx.A(Vx.Blue, 0.7f), false, 1f);
+                DrawRect(new Rect2(box.Position, new Vector2(Vx.L(5), box.Size.Y)), Vx.Blue);
+            }
             else if (r == _selected)
             {
                 DrawRect(box, Vx.Light(0.14f));
@@ -592,7 +696,7 @@ public partial class VxTable : Control
             else if (r == _over) DrawRect(box, Vx.Light(0.10f));
             if (!sel) DrawRect(new Rect2(box.Position.X, box.End.Y - 1f, box.Size.X, 1f), Vx.Light(0.09f));
             for (int c = 0; c < Columns.Length; c++)
-                Cell?.Invoke(this, r, c, ColumnBox(c, y, rowH), sel);
+                Cell?.Invoke(this, r, c, ColumnBox(c, y, rowH), false);
         }
         if (_count == 0 && Empty.Length > 0)
             Vx.Text(this, 0f, headH + Vx.F(70), Empty, Vx.Face.Medium, 21f, Vx.Muted, Size.X, 0);

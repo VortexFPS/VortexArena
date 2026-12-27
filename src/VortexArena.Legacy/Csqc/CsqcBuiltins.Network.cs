@@ -291,6 +291,7 @@ public sealed partial class CsqcBuiltins
         string? postType = vm.ArgCount >= 3 ? vm.ArgString(2) : null;
         string? postSeparator = vm.ArgCount >= 4 ? vm.ArgString(3) : null;
         int postBuffer = vm.ArgCount >= 5 ? ArgInt(4) : -1;
+        int keyId = vm.ArgCount >= 6 ? ArgInt(5) : -1;
 
         byte[]? body = null;
         if (postSeparator is not null && !string.IsNullOrEmpty(postType))
@@ -319,7 +320,7 @@ public sealed partial class CsqcBuiltins
         else postType = null;
         // "PRVM_G_INT(OFS_RETURN) = 1": the integer, which as a float is a denormal - not zero, and
         // "if (uri_get(...))" is a bit test.
-        vm.ReturnInt(_host.UriBegin(url, id, postType, body) ? 1 : 0);
+        vm.ReturnInt(_host.UriBegin(url, id, postType, body, keyId) ? 1 : 0);
     }
 
     // #504 getentity(float entitynum, float fldnum): a property of one of the engine's own network

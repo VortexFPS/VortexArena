@@ -31,7 +31,7 @@ public sealed class VxSetting
     public Action? Do;
     /// <summary>What Enter or a click opens in place of the plain list of options.</summary>
     public Action<VxSettingRow>? Open;
-    /// <summary>The options are colours ("1 0.5 0"): show the one that is set.</summary>
+    /// <summary>The options are colours ("1 0.5 0" or "#ff8000"): show the one that is set.</summary>
     public bool Swatch;
     internal QcKeyBinder.Entry? Bind;
     /// <summary>Something to look at in the help panel while this row is current.</summary>
@@ -359,7 +359,8 @@ public partial class VxSettingRow : VxItem
                     float[] c = It.Value.SplitFloats(" ", false);
                     float tw = Mathf.Min(Vx.Width(shown, Vx.Face.Semi, 21f), end - x - Vx.F(100)), s = Vx.F(20);
                     var sw = new Rect2(Mathf.Round((x + end - tw) * 0.5f - s - Vx.F(12)), Mathf.Round(cy - s * 0.5f), s, s);
-                    if (c.Length == 3) DrawRect(sw, new Color(c[0], c[1], c[2]).Clamp());
+                    if (It.Value.StartsWith('#') && Color.HtmlIsValid(It.Value)) DrawRect(sw, new Color(It.Value));
+                    else if (c.Length == 3) DrawRect(sw, new Color(c[0], c[1], c[2]).Clamp());
                     Vx.Outline(this, sw, Vx.A(Text, 0.6f), Vx.L(1f));
                 }
                 break;

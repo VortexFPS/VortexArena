@@ -304,7 +304,7 @@ public sealed class BrushMoverTests
                 if (prop.Model.EndsWith("cogwheel1.obj"))
                 {
                     // The axle is world Y, even though the owner's Euler component is pitch.
-                    EntityRenderAxes.Axes(angles, false, out var axle, out _, out _);
+                    EntityRenderAxes.Axes(angles, EntityRenderAxes.ReversesPitch(prop.Model), out var axle, out _, out _);
                     Assert.Equal(1f, MathF.Abs(axle.Y), 4);
                 }
             }

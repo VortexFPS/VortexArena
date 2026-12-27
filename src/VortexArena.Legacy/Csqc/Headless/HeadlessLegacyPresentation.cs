@@ -131,6 +131,7 @@ public sealed class HeadlessLegacyPresentation : ILegacyPresentation, ILegacyCal
 
     void ILegacyScene.AddEngineEntities(int drawMask) => _null.Scene.AddEngineEntities(drawMask);
     bool ILegacyScene.AddEntity(in LegacyRenderEntity entity) => _null.Scene.AddEntity(entity);
+    void ILegacyScene.ReleaseEdict(int edict) => _null.Scene.ReleaseEdict(edict);
     bool ILegacyScene.GetProperty(int property, out QcVector value) => _null.Scene.GetProperty(property, out value);
     void ILegacyScene.RenderScene() => _null.Scene.RenderScene();
     void ILegacyScene.AddDynamicLight(in LegacyDynamicLight light) => _null.Scene.AddDynamicLight(light);

@@ -167,6 +167,21 @@ public sealed class Hagar : Weapon
     public override float RefireFor(FireMode fire) => fire == FireMode.Secondary ? Secondary.Refire : Primary.Refire;
     public override float AnimtimeFor(FireMode fire) => fire == FireMode.Secondary ? Secondary.Refire : 0f;
 
+    private EntityTouch? _priExplodeTouch, _bounceTouch, _secSalvoExplodeTouch;
+    private EntityThink? _priExplodeThink, _secBounceExplodeThink, _secSalvoExplodeThink;
+    private System.Action<Entity, Entity?>? _priExplodeDamage, _secBounceExplodeDamage, _secSalvoExplodeDamage;
+    private string? _secDeathTag;
+    private string SecDeathTag => _secDeathTag ??= Damage.DeathTypes.WithHitType(Damage.DeathTypes.FromWeapon(NetName), Damage.DeathTypes.Secondary);
+
+    private void ExplodePrimaryTouch(Entity self, Entity other) => Explode(self, Primary.Damage, Primary.EdgeDamage, Primary.Radius, Primary.Force);
+    private void ExplodePrimaryThink(Entity self) => Explode(self, Primary.Damage, Primary.EdgeDamage, Primary.Radius, Primary.Force);
+    private void ExplodePrimaryDamage(Entity self, Entity? attacker) => Explode(self, Primary.Damage, Primary.EdgeDamage, Primary.Radius, Primary.Force);
+    private void ExplodeSecondaryBounceThink(Entity self) => Explode(self, Secondary.Damage, Secondary.EdgeDamage, Secondary.Radius, Secondary.Force, BounceDeath(self, SecDeathTag));
+    private void ExplodeSecondaryBounceDamage(Entity self, Entity? attacker) => Explode(self, Secondary.Damage, Secondary.EdgeDamage, Secondary.Radius, Secondary.Force, BounceDeath(self, SecDeathTag));
+    private void ExplodeSecondarySalvoTouch(Entity self, Entity other) => Explode(self, Secondary.Damage, Secondary.EdgeDamage, Secondary.Radius, Secondary.Force, SecDeathTag);
+    private void ExplodeSecondarySalvoThink(Entity self) => Explode(self, Secondary.Damage, Secondary.EdgeDamage, Secondary.Radius, Secondary.Force, SecDeathTag);
+    private void ExplodeSecondarySalvoDamage(Entity self, Entity? attacker) => Explode(self, Secondary.Damage, Secondary.EdgeDamage, Secondary.Radius, Secondary.Force, SecDeathTag);
+
     // W_Hagar_Attack — a single straight rapid rocket that bursts on impact. hagar.qc
     private void Attack(Entity actor, WeaponSlot slot)
     {
@@ -184,14 +199,14 @@ public sealed class Hagar : Weapon
         missile.BotDodgeRating = Primary.Damage;
 
         float deathTime = Api.Clock.Time + Primary.Lifetime;
-        missile.Touch = (self, other) => Explode(self, Primary.Damage, Primary.EdgeDamage, Primary.Radius, Primary.Force);
-        missile.Think = self => Explode(self, Primary.Damage, Primary.EdgeDamage, Primary.Radius, Primary.Force);
+        missile.Touch = _priExplodeTouch ??= ExplodePrimaryTouch;
+        missile.Think = _priExplodeThink ??= ExplodePrimaryThink;
         missile.NextThink = deathTime;
         // W_Hagar_Damage: shot down -> burst. Projectiles.MakeShootable installs the QC W_CheckProjectileDamage
         // gate + RES_HEALTH subtraction and only invokes this callback once hp hits 0 (W_PrepareExplosionByDamage),
         // so a non-lethal graze no longer detonates the rocket. exception=1: the Hagar is combo-able regardless of
         // g_projectiles_damage (the rocket can be shot down even under the stock -2 ladder).
-        missile.ProjectileDamage = (self, attacker) => Explode(self, Primary.Damage, Primary.EdgeDamage, Primary.Radius, Primary.Force);
+        missile.ProjectileDamage = _priExplodeDamage ??= ExplodePrimaryDamage;
         Projectiles.MakeShootable(missile, exception: 1f);
 
         // MUTATOR_CALLHOOK(EditProjectile, actor, missile) (hagar.qc).
@@ -219,15 +234,12 @@ public sealed class Hagar : Weapon
         missile.BotDodge = true;
         missile.BotDodgeRating = Secondary.Damage;
 
-        // QC missile.projectiledeathtype = m_id | HITTYPE_SECONDARY (a bounced rocket later ORs HITTYPE_BOUNCE).
-        string secDeath = Damage.DeathTypes.WithHitType(Damage.DeathTypes.FromWeapon(NetName), Damage.DeathTypes.Secondary);
-
         float deathTime = Api.Clock.Time + Secondary.LifetimeMin + Prandom.Float() * Secondary.LifetimeRand;
-        missile.Touch = (self, other) => BounceTouch(self, other);
-        missile.Think = self => Explode(self, Secondary.Damage, Secondary.EdgeDamage, Secondary.Radius, Secondary.Force, BounceDeath(self, secDeath));
+        missile.Touch = _bounceTouch ??= BounceTouch;
+        missile.Think = _secBounceExplodeThink ??= ExplodeSecondaryBounceThink;
         missile.NextThink = deathTime;
         // W_Hagar_Damage shoot-down (same gate as the primary). exception=1: combo-able under g_projectiles_damage.
-        missile.ProjectileDamage = (self, attacker) => Explode(self, Secondary.Damage, Secondary.EdgeDamage, Secondary.Radius, Secondary.Force, BounceDeath(self, secDeath));
+        missile.ProjectileDamage = _secBounceExplodeDamage ??= ExplodeSecondaryBounceDamage;
         Projectiles.MakeShootable(missile, exception: 1f);
 
         // MUTATOR_CALLHOOK(EditProjectile, actor, missile) (hagar.qc W_Hagar_Attack2).
@@ -380,9 +392,6 @@ public sealed class Hagar : Weapon
         QMath.AngleVectors(actor.Angles, out Vector3 forward, out Vector3 right, out Vector3 up);
         ShotInfo shot = WeaponFiring.SetupShot(actor, forward, recoil: 2f);
 
-        // QC missile.projectiledeathtype = m_id | HITTYPE_SECONDARY (a burst kill reads WEAPON_HAGAR_MURDER_BURST).
-        string secDeath = Damage.DeathTypes.WithHitType(Damage.DeathTypes.FromWeapon(NetName), Damage.DeathTypes.Secondary);
-
         // per-shot base spread: more shots -> less spread, biased by load_spread_bias.
         float perShot = (Secondary.LoadMax > 1f) ? (shots - 1) / (Secondary.LoadMax - 1f) : 0f;
         perShot = 1f - perShot * Secondary.LoadSpreadBias;
@@ -406,11 +415,11 @@ public sealed class Hagar : Weapon
             float deathTime = Api.Clock.Time + Secondary.LifetimeMin + Prandom.Float() * Secondary.LifetimeRand;
             // QC settouch(missile, W_Hagar_Touch) — "not bouncy": the loaded salvo flies straight and bursts on
             // contact (no bounce), so the deathtype stays HITTYPE_SECONDARY without HITTYPE_BOUNCE.
-            missile.Touch = (self, other) => Explode(self, Secondary.Damage, Secondary.EdgeDamage, Secondary.Radius, Secondary.Force, secDeath);
-            missile.Think = self => Explode(self, Secondary.Damage, Secondary.EdgeDamage, Secondary.Radius, Secondary.Force, secDeath);
+            missile.Touch = _secSalvoExplodeTouch ??= ExplodeSecondarySalvoTouch;
+            missile.Think = _secSalvoExplodeThink ??= ExplodeSecondarySalvoThink;
             missile.NextThink = deathTime;
             // W_Hagar_Damage shoot-down per loaded rocket. exception=1: combo-able under g_projectiles_damage.
-            missile.ProjectileDamage = (self, attacker) => Explode(self, Secondary.Damage, Secondary.EdgeDamage, Secondary.Radius, Secondary.Force, secDeath);
+            missile.ProjectileDamage = _secSalvoExplodeDamage ??= ExplodeSecondarySalvoDamage;
             Projectiles.MakeShootable(missile, exception: 1f);
 
             // MUTATOR_CALLHOOK(EditProjectile, actor, missile) — fired per loaded rocket (hagar.qc load-release loop).

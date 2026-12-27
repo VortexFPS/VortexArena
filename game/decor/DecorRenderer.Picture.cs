@@ -32,6 +32,7 @@ public sealed partial class DecorRenderer
         public IReadOnlyList<DecorSolvedPiece> Former = [];
         public (Vector3[] Points, int[] Indices)? Skylights;
         public (Texture2D Texture, Vector4[] Sites, int Count)? Surroundings;
+        public DecorRadiance? RadianceCapture;
 
         public Node3D? PiecesRoot, ShadowsRoot, SurfacesRoot, LightsRoot;
         public MeshInstance3D? ContactShadows;
@@ -47,6 +48,7 @@ public sealed partial class DecorRenderer
         public readonly Dictionary<Resource, Func<UInt128?>> Uploaded = new(ReferenceEqualityComparer.Instance);
         public readonly List<ShaderMaterial> ActiveMaterials = new();
         public readonly List<ShaderMaterial> SurfaceMaterials = new();
+        public readonly Dictionary<ShaderMaterial, (System.Numerics.Vector3 Min, System.Numerics.Vector3 Max)> MaterialBounds = new(ReferenceEqualityComparer.Instance);
         public readonly Dictionary<int, ShaderMaterial> ResolvedSurfaces = new();
         public readonly Dictionary<(int BrushId, int FaceIndex), ShaderMaterial> ResolvedFaces = new();
         public readonly Dictionary<string, DecorSolvedPiece> PiecesById = new(StringComparer.OrdinalIgnoreCase);
@@ -76,6 +78,10 @@ public sealed partial class DecorRenderer
     private IReadOnlyList<DecorSolvedPiece> _former { get => _picture.Former; set => _picture.Former = value; }
     private (Vector3[] Points, int[] Indices)? _skylights { get => _picture.Skylights; set => _picture.Skylights = value; }
     private (Texture2D Texture, Vector4[] Sites, int Count)? _surroundings { get => _picture.Surroundings; set => _picture.Surroundings = value; }
+    private DecorRadiance? _radianceCapture { get => _picture.RadianceCapture; set => _picture.RadianceCapture = value; }
+    internal MapLighting CurrentMapLighting => _picture.MapLighting;
+    internal IReadOnlyList<DecorSkinBatch> CurrentSkins => _picture.Skins;
+    internal DecorRadiance? CurrentRadianceCapture => _picture.RadianceCapture;
     private Node3D? _piecesRoot { get => _picture.PiecesRoot; set => _picture.PiecesRoot = value; }
     private Node3D? _shadowsRoot { get => _picture.ShadowsRoot; set => _picture.ShadowsRoot = value; }
     private Node3D? _surfacesRoot { get => _picture.SurfacesRoot; set => _picture.SurfacesRoot = value; }
@@ -93,6 +99,7 @@ public sealed partial class DecorRenderer
     private Dictionary<Resource, Func<UInt128?>> _uploaded => _picture.Uploaded;
     private List<ShaderMaterial> _activeMaterials => _picture.ActiveMaterials;
     private List<ShaderMaterial> _surfaceMaterials => _picture.SurfaceMaterials;
+    private Dictionary<ShaderMaterial, (System.Numerics.Vector3 Min, System.Numerics.Vector3 Max)> _materialBounds => _picture.MaterialBounds;
     private Dictionary<int, ShaderMaterial> _resolvedSurfaceMaterials => _picture.ResolvedSurfaces;
     private Dictionary<(int BrushId, int FaceIndex), ShaderMaterial> _resolvedFaceMaterials => _picture.ResolvedFaces;
     private Dictionary<string, DecorSolvedPiece> _piecesById => _picture.PiecesById;

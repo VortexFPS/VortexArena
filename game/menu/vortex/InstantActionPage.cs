@@ -20,7 +20,9 @@ public sealed partial class InstantActionPage : VxPage
     private HashSet<string> _modes = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<(string Map, string Title)> _maps = new();
     private readonly List<VxItem> _modeTiles = new();
+    private readonly Dictionary<string, VxItem> _mapTiles = new(StringComparer.OrdinalIgnoreCase);
     private GridContainer _grid = null!;
+    private ScrollContainer _scroll = null!;
     private Label _picked = null!, _mapNote = null!, _what = null!;
     private VxButton _go = null!;
     private VxSettingRow _skill = null!, _brain = null!, _model = null!;
@@ -68,10 +70,20 @@ public sealed partial class InstantActionPage : VxPage
         _grid = new GridContainer { Columns = 6, MouseFilter = MouseFilterEnum.Ignore };
         _grid.AddThemeConstantOverride("h_separation", Vx.P(Gap));
         _grid.AddThemeConstantOverride("v_separation", Vx.P(Gap));
-        ScrollContainer scroll = Vx.Scroll(Vx.Pad(_grid, 0f, 0f, 0f, 20f));
-        col.AddChild(scroll);
+        _scroll = Vx.Scroll(Vx.Pad(_grid, 0f, 0f, 0f, 20f));
+        _scroll.GetVScrollBar().ValueChanged += _ => RedrawMapTiles();
+        _scroll.Resized += RedrawMapTiles;
+        col.AddChild(_scroll);
         Area(Vx.Pad(col, 48f, 24f, 48f, 0f), Mid(AreaW), Top, null, Bottom, w: AreaW);
         Fill();
+    }
+
+    private void RedrawMapTiles()
+    {
+        if (!IsInstanceValid(_grid)) return;
+        foreach (VxItem tile in _mapTiles.Values)
+            if (IsInstanceValid(tile))
+                tile.QueueRedraw();
     }
 
     public override void Enter()
@@ -132,9 +144,15 @@ public sealed partial class InstantActionPage : VxPage
             _maps.Sort((a, b) => string.Compare(a.Title, b.Title, StringComparison.CurrentCultureIgnoreCase));
         }
         foreach (Node n in _grid.GetChildren()) { _grid.RemoveChild(n); n.QueueFree(); }
+        _mapTiles.Clear();
         float w = (AreaW - 96f - 5f * Gap - 10f) / 6f;
         foreach ((string map, string title) in _maps)
-            _grid.AddChild(new VxItem(w, Mathf.Round(w * 0.56f) + CaptionH, x => PaintMap(x, map, title), () => Play(map)));
+        {
+            string capMap = map, capTitle = title;
+            var tile = new VxItem(w, Mathf.Round(w * 0.56f) + CaptionH, x => PaintMap(x, capMap, capTitle), () => Play(capMap));
+            _mapTiles["maps/" + capMap] = tile;
+            _grid.AddChild(tile);
+        }
 
         _picked.Text = _modes.Count == 0 ? Localization.Tr("Any of them") : $"{_modes.Count} {Localization.Tr("picked")}";
         _mapNote.Text = _reading ? Localization.Tr("Reading the maps") : $"{_maps.Count} {Localization.Tr(_maps.Count == 1 ? "map" : "maps")}";
@@ -146,6 +164,11 @@ public sealed partial class InstantActionPage : VxPage
     }
 
     public override void PictureLoaded() { foreach (Node n in _grid.GetChildren()) (n as Control)?.QueueRedraw(); }
+    public override void PictureLoaded(string image)
+    {
+        if (_mapTiles.TryGetValue(image, out VxItem? tile) && IsInstanceValid(tile))
+            tile.QueueRedraw();
+    }
 
     private void PaintMode(VxItem x, string mode, string name)
     {
@@ -156,8 +179,20 @@ public sealed partial class InstantActionPage : VxPage
         x.Tick(x.Size.X - Vx.F(26), cy, x.Selected);
     }
 
-    private static void PaintMap(VxItem x, string map, string title)
+    private void PaintMap(VxItem x, string map, string title)
     {
+        // Skip drawing and off-thread screenshot decoding for tiles strictly outside the scroll viewport
+        // (+ 1.5 tile rows prefetch buffer so scrolling stays instantaneous with zero visual change).
+        if (IsInstanceValid(_scroll) && _scroll.Size.Y > 1f)
+        {
+            float viewTop = _scroll.ScrollVertical;
+            float viewBot = viewTop + _scroll.Size.Y;
+            float tileTop = x.Position.Y;
+            float tileBot = tileTop + x.Size.Y;
+            float prefetch = MathF.Max(x.Size.Y * 1.5f, 160f);
+            if (tileBot < viewTop - prefetch || tileTop > viewBot + prefetch)
+                return;
+        }
         float cap = Vx.F(CaptionH), top = x.Size.Y - cap;
         x.Cover(Vx.MapThumb(map), new Rect2(0f, 0f, x.Size.X, top), x.Hot ? Colors.White : new Color(0.86f, 0.86f, 0.86f));
         Vx.Cut(x.GetCanvasItem(), new Rect2(0f, top, x.Size.X, cap), x.Hot ? Vx.Blue : new Color("1b212a"), Vx.F(11));

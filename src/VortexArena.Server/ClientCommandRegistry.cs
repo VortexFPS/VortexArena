@@ -53,6 +53,7 @@ public static class ClientCommandRegistry
         "say",          // CLIENT_COMMAND(say)
         "say_team",     // CLIENT_COMMAND(say_team)
         "selectteam",   // CLIENT_COMMAND(selectteam)
+        "forge_model",  // installed player packs only, validated in CmdForgeModel
         "color",        // engine `color` command (host_cmd.c) → SV_ChangeTeam; FFA-only recolor (teamplay.qc:1340)
         "sentcvar",     // CLIENT_COMMAND(sentcvar) — internal, a client pushing a replicated cl_* cvar
         "spectate",     // CLIENT_COMMAND(spectate)

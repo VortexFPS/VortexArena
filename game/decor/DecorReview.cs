@@ -90,6 +90,8 @@ public partial class DecorReview : Node3D
                 Godot.Engine.MaxFps = 0;
                 RenderingServer.ViewportSetMeasureRenderTime(GetViewport().GetViewportRid(), true);
             }
+            if (args.FirstOrDefault(a => a.StartsWith("scale=")) is { } scaleArg)
+                GetViewport().Scaling3DScale = float.Parse(scaleArg["scale=".Length..], System.Globalization.CultureInfo.InvariantCulture);
             if (args.Length == 0) throw new ArgumentException("Expected maps [themes] [spawn index] [panel|survey|platform]");
             string data = DataPaths.Resolve("res://data");
             files.MountContentRoot(data);
@@ -577,7 +579,7 @@ public partial class DecorReview : Node3D
             Array.Sort(times);
             GD.Print(FormattableString.Invariant($"[Review] {name} frames={times.Length} gpuMedian={times[59]:F3} gpuP95={times[113]:F3} intervalMean={mean:F3} {Load(viewport)}"));
         }
-        if (OS.GetCmdlineUserArgs().Contains("cost") && !name.EndsWith("-original")) await Ablate(name);
+        if (OS.GetCmdlineUserArgs().Contains("cost") && !name.EndsWith("-original") && !name.EndsWith("-labels")) await Ablate(name);
         // Stands still for the engine's own pass timer (--gpu-profile), which reports once a second.
         if (OS.GetCmdlineUserArgs().Contains("hold"))
         {

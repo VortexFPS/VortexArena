@@ -186,6 +186,23 @@ public class CsqcModelHooksTests
         Assert.Equal(2, CsqcModelLod.SelectLodIndex(4, 200f, 4f, 1f, 1024f, 3072f));
     }
 
+    [Fact]
+    public void Lod_Goes_Back_Only_When_Clearly_Nearer()
+    {
+        // The border to level 1 is at 156 units with the shipped settings, the one to level 2 at 668.
+        static int Next(int now, float distance, int reduction = 4) => CsqcModelLod.NextLodIndex(now, reduction, distance, 1024f, 3072f);
+        Assert.Equal(0, Next(0, 155f));
+        Assert.Equal(1, Next(0, 157f));
+        Assert.Equal(1, Next(1, 145f));   // a step back over the border changes nothing yet
+        Assert.Equal(0, Next(1, 138f));
+        Assert.Equal(2, Next(0, 700f));   // appears far away
+        Assert.Equal(2, Next(2, 600f));
+        Assert.Equal(1, Next(2, 590f));
+        Assert.Equal(0, Next(2, 50f));    // a teleport skips a level
+        Assert.Equal(0, Next(2, 5000f, reduction: 0)); // the setting was changed to always full
+        Assert.Equal(2, Next(0, 0f, reduction: -2));
+    }
+
     [Theory]
     [InlineData("models/player/erebus.iqm", 1, "models/player/erebus_lod1.iqm")]
     [InlineData("models/player/erebus.iqm", 2, "models/player/erebus_lod2.iqm")]

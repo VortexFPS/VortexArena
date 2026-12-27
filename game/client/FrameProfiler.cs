@@ -513,15 +513,15 @@ public partial class FrameProfiler : CanvasLayer
                 string name = rd.GetCapturedTimestampName(i);
                 ulong g = rd.GetCapturedTimestampGpuTime(i);
                 ulong c = rd.GetCapturedTimestampCpuTime(i);
-                double dg = (g >= prevGpu ? g - prevGpu : 0) / 1000.0;
-                double dc = (c >= prevCpu ? c - prevCpu : 0) / 1000.0;
+                double dg = (g >= prevGpu ? g - prevGpu : 0) / 1_000_000.0; // GPU timestamps are ns
+                double dc = (c >= prevCpu ? c - prevCpu : 0) / 1000.0; // CPU timestamps are µs
                 prevGpu = g; prevCpu = c;
                 if (dg >= 0.01 || dc >= 0.01)
                     sb.Append($"\n  {name,-48} gpu={dg,7:F3}ms cpu={dc,7:F3}ms");
             }
             ulong endGpu = rd.GetCapturedTimestampGpuTime(count - 1);
             ulong endCpu = rd.GetCapturedTimestampCpuTime(count - 1);
-            sb.Append($"\n  TOTAL                                            gpu={(endGpu - baseGpu) / 1000.0,7:F3}ms cpu={(endCpu - baseCpu) / 1000.0,7:F3}ms");
+            sb.Append($"\n  TOTAL                                            gpu={(endGpu - baseGpu) / 1_000_000.0,7:F3}ms cpu={(endCpu - baseCpu) / 1000.0,7:F3}ms");
             GD.Print(sb.ToString());
         }));
     }

@@ -1186,20 +1186,23 @@ public static class EditorLightBake
 
     private static float _cpuBudget = 0.75f;
 
-    /// <summary>Worker count for the current budget: at least one, never more than the machine has.</summary>
+    /// <summary>Worker count for the current budget: at least one, leaving headroom for Godot main/render/Vulkan
+    /// threads whenever <see cref="CpuBudget"/> is below 100% so background bakes never hitch live frames.</summary>
     private static int BudgetThreads
     {
         get
         {
             int cores = System.Environment.ProcessorCount;
-            int cap = _cpuBudget < 1f && cores >= 6 ? cores - 2 : cores;
+            int cap = _cpuBudget < 1f
+                ? (cores >= 6 ? cores - 3 : (cores >= 4 ? cores - 2 : 1))
+                : cores;
             return Math.Clamp((int)MathF.Round(cores * _cpuBudget), 1, Math.Max(1, cap));
         }
     }
 
-    /// <summary>Priority for the current budget — see <see cref="CpuBudget"/>.</summary>
+    /// <summary>Priority for the current budget — Lowest whenever below 100% so background bakes yield cleanly to live rendering.</summary>
     private static ThreadPriority BudgetPriority =>
-        _cpuBudget < 0.5f ? ThreadPriority.Lowest : ThreadPriority.BelowNormal;
+        _cpuBudget < 1f ? ThreadPriority.Lowest : ThreadPriority.BelowNormal;
 
     /// <summary>
     /// Run <paramref name="body"/> over <c>[0, count)</c> on DEDICATED threads, honouring the CPU budget in

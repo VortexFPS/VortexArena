@@ -151,7 +151,7 @@ if $do_smoke; then
             step "headless host smoke (--host stormkeep --bots 2, 20s)"
             log="$(mktemp)"
             run_with_timeout 240 "$GODOT" --headless --path "$ROOT" --host stormkeep --gametype dm --bots 2 \
-                --cvar _ci_run "$smoke_mark" --quit-after-seconds 20 > "$log" 2>&1 || true
+                --cvar _ci_run "$smoke_mark" --quit-after-seconds 20 < /dev/null > "$log" 2>&1 || true
             # Windows `timeout` can't kill the Godot child, and a hung host would hold UDP 26000. The marker
             # limits this to the game started here: other sessions and the developer may have one open.
             stop_marked_game "$smoke_mark"

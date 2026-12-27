@@ -12,9 +12,10 @@ public static partial class EditorDecorShader
     // those switches as constants and the compiler drops what this material does not use.
     private static readonly Regex Switch = new(@"^uniform (bool|int) (\w+)(?: = (\w+))?;[^\n]*$", RegexOptions.Multiline | RegexOptions.CultureInvariant);
 
-    // Every shader costs a map about 0.14 s to load. One for each pattern of a floor and each mix of coats draws no faster
-    // (measured on Solarium), so of these switches only their absence is worth a shader.
-    private static readonly HashSet<string> Counts = ["jamb_count", "capture_count", "paving", "natural"];
+    // Every shader costs a map about 0.14 s to load. Keep per-count uniforms dynamic when non-zero;
+    // paving is specialised per active pattern (~1-2 per map) so floor/ceiling shaders drop the 13 unused
+    // paving branches (including the 9-tap Voronoi loop) and lower 4K fragment register pressure.
+    private static readonly HashSet<string> Counts = ["jamb_count", "capture_count", "natural"];
 
     private static readonly Dictionary<string, Shader> ExactShaders = new();
 
@@ -47,10 +48,29 @@ public static partial class EditorDecorShader
                 : flag ? (set.AsBool() ? "true" : "false") : set.AsInt32().ToString(System.Globalization.CultureInfo.InvariantCulture);
         }
         string Value(string name, string preset) => values.TryGetValue(name, out string? value) ? value : preset;
+        float FloatParam(StringName param, float fallback)
+        {
+            Variant v = mat.GetShaderParameter(param);
+            return v.VariantType == Variant.Type.Nil ? fallback : (float)v.AsDouble();
+        }
+        // Derive compile-time dead-fetch guards for fully covered procedural skins (zero pixel change).
+        float finishDetail = FloatParam(FinishDetailParam, 0f);
+        float alphaCutoff = FloatParam(AlphaCutoffParam, 0f);
+        float normalStrength = FloatParam(NormalStrengthParam, 0f);
+        float glowEnergy = FloatParam(GlowEnergyParam, 0f);
+        bool fullCover = Value("vertex_tint", "false") == "false"
+            && Value("has_material_set", "false") == "true"
+            && Value("overlay_mode", "0") == "0"
+            && alphaCutoff <= 0f
+            && Value("use_triplanar_overlays", "false") == "true"
+            && Value("use_world_mask", "false") == "false"
+            && (Value("natural", "0") != "0" || (Value("finish_family", "0") != "0" && finishDetail >= 0.55f));
+        values["full_material_cover"] = fullCover ? "true" : "false";
+        values["has_normal_map"] = (!fullCover && normalStrength > 1e-4f) ? "true" : "false";
+        values["has_glow_map"] = (!fullCover && glowEnergy > 1e-4f) ? "true" : "false";
+
         bool coated = Value("layer0_enabled", "false") == "true" || Value("layer1_enabled", "false") == "true" || Value("layer2_enabled", "false") == "true";
-        bool paved = Value("paving", "0") != "0";
         bool Open(string name, string value) => Counts.Contains(name) ? value != "0"
-            : name == "floor_plan" ? paved
             : coated && name.StartsWith("layer", System.StringComparison.Ordinal) && (name.EndsWith("_enabled", System.StringComparison.Ordinal) || name.EndsWith("_blend_mode", System.StringComparison.Ordinal));
         var key = new StringBuilder(whole == FixedLitInstance ? "f" : whole == LitInstance ? "l" : "d");
         foreach (var (_, name, _, _) in text.Switches)

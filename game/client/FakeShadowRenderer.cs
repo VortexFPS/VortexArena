@@ -329,11 +329,13 @@ public sealed partial class FakeShadowRenderer : Node3D
     private void CollectCasters(NVec3 eye, NVec3 fwd, float throwDist)
     {
         _casters.Clear();
+        if (Api.Entities is null)
+            return;
         float radius = MathF.Max(1024f, throwDist * 4f);
         Api.Entities.FindInRadius(eye, radius, _scratch);
         foreach (Entity e in _scratch)
         {
-            if (e.IsFreed || !IsCaster(e.ClassName))
+            if (e is null || e.IsFreed || !IsCaster(e.ClassName))
                 continue;
             NVec3 size = e.Maxs - e.Mins;
             if (size.X <= 0f || size.Z <= 0f)
@@ -367,9 +369,9 @@ public sealed partial class FakeShadowRenderer : Node3D
     private readonly List<Entity> _scratch = new();
 
     /// <summary>Players and pickups ground; everything else does not (see CollectCasters).</summary>
-    private static bool IsCaster(string cn)
+    internal static bool IsCaster(string? cn)
     {
-        if (cn.Length < 5) return false;
+        if (string.IsNullOrEmpty(cn) || cn.Length < 5) return false;
         return (cn[0] | 0x20) switch
         {
             'p' => cn.StartsWith("player", StringComparison.OrdinalIgnoreCase),

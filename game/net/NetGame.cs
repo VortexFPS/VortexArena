@@ -3265,6 +3265,10 @@ public sealed partial class NetGame : Node3D
         }
         using (LoadTimeline.Phase("render.clientworld"))
             AddChild(_render);
+        // SetupRender runs after StartListenServer on initial boot, so wire the server simulation gate
+        // onto FakeShadows here as well (StartListenServer only saw _render == null).
+        if (_simGate is not null && _render.FakeShadows is not null)
+            _render.FakeShadows.EntityReadGate = _simGate;
 
         // The background asset streamer (S1) — created unconditionally (not just for the idle warm) because the
         // LIVE player-model resolve streams through it: parse on the thread pool, Godot build under the per-frame
@@ -3830,6 +3834,8 @@ public sealed partial class NetGame : Node3D
         if (_serverWorld is not null)
         {
             _musicPlayer.EntityList = _serverWorld.Services.EntityTable.All;
+            if (_simGate is not null)
+                _musicPlayer.SimGate = _simGate;
             // The server time is needed for trigger_music touch freshness.
             // Updated each frame in _Process via the music player's ServerTime property.
         }
@@ -5221,14 +5227,17 @@ public sealed partial class NetGame : Node3D
         if (_assets is null)
             return;
 
-        // Wait for LoadPrewarmer's parallel OGG sound decodes + skeletal player-model parses/textures,
-        // yielding cleanly so the loading screen stays responsive while workers finish.
+        // Ensure every model in PrecachePlayerModelSet() (including pure --connect clients and newly
+        // forged Player Forge models) is queued on LoadPrewarmer workers before waiting so BC7/S3TC
+        // compression runs off the main frame thread while the loading screen keeps yielding smoothly.
         if (_loadPrewarmer is not null)
         {
+            _loadPrewarmer.QueuePlayerModels(PrecachePlayerModelSet(), InitialPlayerSkinPrewarmSet());
             LoadTimeline.Handle waitPhase = LoadTimeline.Open("sounds+models.wait");
             if (!_loadPrewarmer.IsSoundsAndPlayersReady)
                 _loadPrewarmer.BoostForWait();
-            while (!_loadPrewarmer.WaitSoundsAndPlayers(300))
+            int waitSliceMs = VortexArena.Game.Loaders.AssetSystem.SlowEncoder ? 50 : 300;
+            while (!_loadPrewarmer.WaitSoundsAndPlayers(waitSliceMs))
             {
                 await YieldForLoadingFrame();
                 if (!IsInsideTree()) { waitPhase.Close(); return; }
@@ -12867,12 +12876,14 @@ public sealed partial class NetGame : Node3D
                 }
             }
             VortexArena.Game.Client.GpuWarmPass.TagEditorPostFxWarmNodes(lazyEnh);
+            // Pace live-editor lazy Decor/Enhanced shader compiles (2 per frame) so entering Decorate
+            // never compiles 40+ heavy shaders in one frame and stalls the editor/ServerNet outbox.
             VortexArena.Game.Client.GpuWarmPass.WarmNodes(_render, lazyWarm, () =>
             {
                 for (int i = 0; i < lazyWarm.Count; i++)
                     if (GodotObject.IsInstanceValid(lazyWarm[i]))
                         lazyWarm[i].QueueFree();
-            }, warmEditorPostProcess: true, allowLiveSceneMutation: false);
+            }, warmEditorPostProcess: true, allowLiveSceneMutation: false, maxNodesPerFrame: 2);
         }
         int modeKey = HashCode.Combine(
             _editor.GametypeFilter, _editor.IncludeToolBrushes,
@@ -18409,7 +18420,7 @@ public sealed partial class NetGame : Node3D
         {
             string t = tex;
             _streamer.Request(
-                () => { loader.Assets.PredecodeTexture(t); return t; },     // worker: VFS read + decode
+                () => { loader.Assets.PredecodeTexture(t, allowSlowEncoder: true); return t; }, // worker: VFS read + decode + managed BC7 if needed
                 _ =>
                 {
                     using (VortexArena.Game.Client.FrameProfiler.Scope("iqm.materials"))

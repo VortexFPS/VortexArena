@@ -35,8 +35,10 @@ public static class ClientSettings
         Hud.DamageIndicatorPanel.RegisterDefaults(MenuState.Cvars);  // hud_damage_indicator, hud_damage_indicator_alpha
         Client.ReticleOverlay.RegisterDefaults(MenuState.Cvars); // zoom scope reticle (cl_reticle*)
         Client.FrameProfiler.RegisterDefaults(MenuState.Cvars);
+        VortexArena.Net.NetLagCvars.RegisterDefaults(MenuState.Cvars);
         Net.DemoFiles.RegisterDefaults(MenuState.Cvars);            // cl_autodemo, cl_autodemo_keep
-        Client.ScreenshotService.RegisterDefaults(MenuState.Cvars); // scr_screenshot_* (the F12 screenshot command)
+        Client.ScreenshotService.RegisterDefaults(MenuState.Cvars); // scr_screenshot_*, screenshotcomments
+        WireNetLagAliasSync(MenuState.Cvars);
 
         // HUD skin + per-panel layout/behaviour cvar defaults (luma), so the menu HUD dialogs and the console
         // can see/drive them and panels read the luma defaults until a config overrides them.
@@ -626,6 +628,40 @@ public static class ClientSettings
         // throttle/loss/rtt → predicted-vs-authoritative origin → reconcile error. The end-to-end view for diagnosing
         // movement/networking issues (it found the ENet packet-throttle spawn-stutter). See docs/NET-DEBUGGING.md.
         c.Register("net_input_trace", "0");
+        // Motion-timeline CSV diagnostic (default-off; NOT archived). Registered at boot so Developer Settings and
+        // console search can inspect/toggle it before a match starts.
+        c.Register("cl_motion_trace", "0", CvarFlags.None,
+            "write a per-frame motion-timeline CSV for smoothness/wobble diagnostics");
+        c.Register("shownetgraph", "0", save,
+            "show a graph of packet sizes and network timing");
+    }
+
+    private static bool s_netLagAliasHooked;
+    private static bool s_syncingNetLagAlias;
+
+    /// <summary>Keep <c>net_fakelag</c> and its DarkPlaces alias <c>cl_netlocalping</c> mirrored both ways.</summary>
+    private static void WireNetLagAliasSync(CvarService cvars)
+    {
+        if (s_netLagAliasHooked || cvars is null)
+            return;
+        s_netLagAliasHooked = true;
+        cvars.Changed += name =>
+        {
+            if (s_syncingNetLagAlias)
+                return;
+            if (name.Equals(VortexArena.Net.NetLagCvars.FakeLag, System.StringComparison.OrdinalIgnoreCase))
+            {
+                s_syncingNetLagAlias = true;
+                try { cvars.Set(VortexArena.Net.NetLagCvars.LocalPingAlias, cvars.GetString(VortexArena.Net.NetLagCvars.FakeLag)); }
+                finally { s_syncingNetLagAlias = false; }
+            }
+            else if (name.Equals(VortexArena.Net.NetLagCvars.LocalPingAlias, System.StringComparison.OrdinalIgnoreCase))
+            {
+                s_syncingNetLagAlias = true;
+                try { cvars.Set(VortexArena.Net.NetLagCvars.FakeLag, cvars.GetString(VortexArena.Net.NetLagCvars.LocalPingAlias)); }
+                finally { s_syncingNetLagAlias = false; }
+            }
+        };
     }
 
     /// <summary>

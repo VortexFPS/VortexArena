@@ -166,6 +166,8 @@ public interface ICvarService
     string GetString(string name);
     void Set(string name, string value);
     void Register(string name, string defaultValue, CvarFlags flags = CvarFlags.None);
+    void Register(string name, string defaultValue, CvarFlags flags, string? description)
+        => Register(name, defaultValue, flags);
     void MarkPrivate(string name) { }
 
     /// <summary>Whether this cvar exists (is registered) in the store — the QC engine's command-vs-cvar dispatch

@@ -3,11 +3,14 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 using Godot;
+using VortexArena.Common.Diagnostics;
 using VortexArena.Common.Gameplay;
 using VortexArena.Common.Input;
 using VortexArena.Common.Localization;
 using VortexArena.Common.Menu;
+using VortexArena.Engine.Console;
 using VortexArena.Engine.Simulation;
+using VortexArena.Net;
 using S = VortexArena.Game.Menu.Vortex.VxSetting;
 
 namespace VortexArena.Game.Menu.Vortex;
@@ -22,6 +25,7 @@ public sealed partial class SettingsPage
     {
         ("Video", p => p.Video()), ("Effects", _ => Effects()), ("Audio", _ => Audio()), ("Game", p => p.Game()), ("Weapons", p => p.Weapons()),
         ("Crosshair", p => p.Crosshair()), ("HUD", p => p.Hud()), ("Controls", _ => Mouse()), ("Keys", p => p.Keys()), ("Other", p => p.Other()),
+        ("Developer", p => p.Developer()),
     };
 
     private static string Times(float v) => v.ToString("0.##", CultureInfo.InvariantCulture) + "x";
@@ -653,6 +657,140 @@ public sealed partial class SettingsPage
                     ("Reset everything", () => MenuState.FactoryReset()),
                     ("Keep mine", () => { }))),
             S.Button("Import from Xonotic…", "Brings over your settings, keys, favorite servers and identity key.", () => Host.Go("migrate")),
+        };
+    }
+
+    // --------------------------------------------------------------------------------------------- developer
+
+    private List<S> Developer()
+    {
+        static string MsOrOff(float v) => v <= 0.01f ? Localization.Tr("Off") : $"{v:0} ms";
+        static string JitterOrOff(float v) => v <= 0.01f ? Localization.Tr("Off") : $"±{v:0} ms";
+        static string PctOrOff(float v) => v <= 0.01f ? Localization.Tr("Off") : $"{v:0}%";
+        static string Ms(float v) => $"{v:0} ms";
+
+        bool ProfilerOn() => S.Num(HitchProfilerCvars.FrameProfiler) > 0f;
+        bool HitchOn() => S.Num(HitchProfilerCvars.HitchDetect) != 0f;
+
+        static void OpenUserSubfolder(string subfolder)
+        {
+            string sentinel = UserPaths.Resolve($"{subfolder}/.open");
+            string dir = System.IO.Path.GetDirectoryName(sentinel) ?? UserPaths.BaseDir;
+            System.IO.Directory.CreateDirectory(dir);
+            OS.ShellOpen(dir);
+        }
+
+        return new List<S>
+        {
+            S.Group(DeveloperSettingsCatalog.SectionFrameProfiler),
+            S.Choice("Frame profiler overlay", HitchProfilerCvars.FrameProfiler,
+                "Shows the live frame-time graph, GC/alloc rate, and records per-frame CSV + session logs to ~/XonData/logs/. Verbose also records streaming asset build events.",
+                ("Off", "0"), ("Overlay & log", "1"), ("Verbose (+stream)", "2")),
+            S.Toggle("Expanded live scope tree", HitchProfilerCvars.Expanded,
+                "Shows the top live per-scope timings and rolling baselines beneath the profiler graph (also toggled anywhere with Ctrl+F11).").If(ProfilerOn),
+            S.Toggle("Show FPS counter", "showfps", "Displays rendered frames per second in the lower right corner during a match.").Also("cl_showfps"),
+            S.Toggle("Show ping readout", "showping", "Displays live round-trip ping (including simulated fake lag) above the frame rate.").Also("cl_showping"),
+            S.Toggle("Show world position", "showposition", "Displays your current Quake-unit map coordinates (x y z) on screen.").Also("cl_showposition"),
+            S.Toggle("Show netgraph", "shownetgraph", "Shows a live graph of packet sizes and network timing."),
+            S.Toggle("Render CPU / GPU timing", HitchProfilerCvars.RenderTime,
+                "Measures render-thread CPU and GPU timings per frame. Synchronizes the main and render threads twice per frame — keep off for raw FPS numbers, turn on to attribute GPU vs. present hitches."),
+            S.Toggle("Sampling watchdog thread", HitchProfilerCvars.Watchdog,
+                "Runs a low-overhead background thread that samples the active scope during over-budget frames to catch stalls in unscoped code."),
+            S.Button("Capture profiler snapshot",
+                "Immediately emits a steady-state frame-time and per-scope snapshot into ~/XonData/logs/session-*.log and flushes to disk.",
+                () => Client.FrameProfiler.Instance?.CaptureSnapshotNow()),
+            S.Button("Dump forensic ring buffer",
+                "Writes the last 240 frames (with top scopes, GC, draw calls, and pipeline compiles) to ~/XonData/frameprofile_ring.csv.",
+                () => Client.FrameProfiler.Instance?.RequestRingDump()),
+
+            S.Group(DeveloperSettingsCatalog.SectionHitchDetection),
+            S.Toggle("Hitch detection", HitchProfilerCvars.HitchDetect,
+                "Detects frame spikes exceeding both the millisecond floor and the rolling median multiplier. Works passively with near-zero overhead even while the profiler overlay is off."),
+            S.Toggle("Quiet hitch file logging", HitchProfilerCvars.HitchLog,
+                "Silently records structured JSONL hitch events to ~/XonData/logs/hitches-latest.jsonl and hitches-latest-summary.json so debugging agents can inspect hitches without console spam.").If(HitchOn),
+            S.Toggle("Print hitches to console", HitchProfilerCvars.HitchConsole,
+                "Also prints [hitch ...] lines to the in-game console. Off by default so the console stays clean while quiet file logging remains active.").If(HitchOn),
+            S.Toggle("On-screen hitch alert flash", HitchProfilerCvars.Alert,
+                "Briefly flashes HITCH <ms> <class> over the profiler graph whenever a severe hitch (>= 2x threshold) occurs.").If(HitchOn),
+            S.Slide("Hitch threshold (ms)", HitchProfilerCvars.HitchMs, 4f, 100f, 1f,
+                "Minimum frame duration in milliseconds before a frame can be flagged as a hitch. Default 12 ms.", Ms).If(HitchOn),
+            S.Slide("Hitch spike multiplier", HitchProfilerCvars.HitchFactor, 1.2f, 5.0f, 0.1f,
+                "A frame must also exceed this multiple of the rolling median frame time to count as a hitch. Default 1.8x.", Times).If(HitchOn),
+            S.Slide("Hitch collapse window", HitchProfilerCvars.HitchWindow, 0.2f, 5.0f, 0.2f,
+                "Consecutive hitches of the same class within this window collapse into a single summary run in the session log. Default 1.0 s.", Secs).If(HitchOn),
+            S.Toggle("Post-hitch movement hold", "cl_movement_hitch_hold",
+                "Holds client reconciliation briefly after a local frame hitch to prevent harsh camera snapping on single-frame stalls."),
+            S.Button("Flush hitch logs now",
+                "Flushes ~/XonData/logs/hitches-latest.jsonl, hitches-latest-summary.json, and active session logs to disk immediately.",
+                () => Client.FrameProfiler.Instance?.FlushLogsNow()),
+            S.Button("Open logs folder",
+                "Opens ~/XonData/logs/ (quiet hitch JSONL files and FrameProfiler session logs) in your system file manager.",
+                () => OpenUserSubfolder("logs")),
+
+            S.Group(DeveloperSettingsCatalog.SectionNetworkSim),
+            new()
+            {
+                Type = S.Kind.Choice,
+                Label = "Fake lag preset",
+                Help = "Quick presets for local ping, jitter, and packet loss testing. Applies immediately to local listen-server loopback and remote client connections.",
+                Options = new()
+                {
+                    ("Off (0 ms)", NetLagCvars.PresetOff),
+                    ("40 ms (broadband)", NetLagCvars.Preset40Ms),
+                    ("80 ms (typical online)", NetLagCvars.Preset80Ms),
+                    ("150 ms (high ping)", NetLagCvars.Preset150Ms),
+                    ("Poor Wi-Fi (120 ms + jitter + loss)", NetLagCvars.PresetPoorWifi),
+                },
+                Get = () => NetLagCvars.DetectPreset(NetLagCvars.ReadConfig(MenuState.Cvars)),
+                Set = v => { NetLagCvars.ApplyPreset(MenuState.Cvars, v); Changed(); },
+            },
+            S.Slide("Simulated ping (RTT)", NetLagCvars.FakeLag, 0f, 500f, 5f,
+                "Adds synthetic round-trip latency in milliseconds (split evenly across outgoing and incoming packets). Also controllable via net_fakelag or cl_netlocalping. Zero overhead when Off.", MsOrOff),
+            S.Slide("Latency jitter", NetLagCvars.FakeLagJitter, 0f, 150f, 5f,
+                "Random +/- latency variation added to simulated ping (net_fakelag_jitter). Useful for testing interpolation and prediction stability on unstable connections.", JitterOrOff),
+            S.Slide("Packet loss (both ways)", NetLagCvars.FakeLoss, 0f, 50f, 1f,
+                "Drops this percentage of unreliable packets in both directions (net_fakeloss). Reliable control/handshake packets are delayed instead of dropped so connections stay alive.", PctOrOff),
+            S.Slide("Outgoing packet loss", NetLagCvars.FakeLossSend, 0f, 50f, 1f,
+                "Drops this percentage of outgoing unreliable client packets (net_fakeloss_send) to test input redundancy and prediction.", PctOrOff),
+            S.Slide("Incoming packet loss", NetLagCvars.FakeLossReceive, 0f, 50f, 1f,
+                "Drops this percentage of incoming unreliable server snapshots (net_fakeloss_receive) to test interpolation under loss.", PctOrOff),
+            S.Slide("Duplicate packets", NetLagCvars.FakeDuplicate, 0f, 25f, 1f,
+                "Duplicates this percentage of unreliable packets with a small extra delay (net_fakeduplicate) to test sequence deduplication.", PctOrOff),
+            S.Toggle("Net input pipeline trace", "net_input_trace",
+                "Logs periodic [nettrace] diagnostics covering client push/send, server recv/enq/batch, ENet throttle/loss/RTT, and reconciliation error."),
+            S.Choice("Client send rate", "cl_netfps",
+                "Rate at which the client transmits input datagrams to the server. 64 Hz matches the standard server tick rate.",
+                ("32 Hz", "32"), ("64 Hz", "64"), ("72 Hz", "72"), ("128 Hz", "128")),
+            S.Toggle("Motion trace CSV", "cl_motion_trace",
+                "Writes a per-frame motion-timeline CSV for smoothness and wobble analysis."),
+
+            S.Group(DeveloperSettingsCatalog.SectionScreenshotsAndDev),
+            S.Toggle("Screenshot comments prompt", ScreenshotComments.CvarName,
+                "After taking a screenshot (F12 or `screenshot`), opens a lightweight overlay to type a developer note saved to a paired <basename>.txt file next to the image in ~/XonData/screenshots/."),
+            new()
+            {
+                Type = S.Kind.Choice,
+                Label = "Screenshot format",
+                Help = "Image format written by F12 / `screenshot` (scr_screenshot_jpeg and scr_screenshot_png).",
+                Options = new() { ("JPEG", "jpg"), ("PNG", "png"), ("TGA", "tga") },
+                Get = () => S.Num("scr_screenshot_jpeg") != 0f ? "jpg" : S.Num("scr_screenshot_png") != 0f ? "png" : "tga",
+                Set = v =>
+                {
+                    VxServers.Save("scr_screenshot_jpeg", v == "jpg" ? "1" : "0");
+                    VxServers.Save("scr_screenshot_png", v == "png" ? "1" : "0");
+                },
+            },
+            S.Button("Open screenshots folder",
+                "Opens ~/XonData/screenshots/ (captured screenshots and their paired .txt comment files) in your system file manager.",
+                () => OpenUserSubfolder("screenshots")),
+            S.Choice("Developer log verbosity", "developer",
+                "Controls verbose diagnostic logging in the console (0 = standard, 1 = developer, 2 = verbose).",
+                ("Off (0)", "0"), ("Standard (1)", "1"), ("Verbose (2)", "2")),
+            S.Toggle("Camera frustum error probe", "r_debug_frustum_probe",
+                "Checks every current camera frustum per frame to diagnose Godot light-culler prepare_camera errors."),
+            S.Button("Look up any cvar",
+                "Opens the full searchable console variable browser.",
+                () => VxCvarListOverlay.Open(Host)),
         };
     }
 }

@@ -45,7 +45,19 @@ smoke: **docs/RUNNING.md**.
 - **Dedicated server hosting** → **docs/DEDICATED-SERVER.md** (`--dedicated`, `server.cfg`, stdin console, `rcon`, bans).
 - **Performance / hitching** → **docs/PERF-DEBUGGING.md** (profiler, hitch classes, `tools/perf-run.ps1`,
   `tools/perf-report.py`). Measure before theorizing; capture on the release export, not Debug.
-- **Movement / netcode** → **docs/TROUBLESHOOTING.md** + **docs/NET-DEBUGGING.md** (`net_input_trace`).
+  - **Quiet hitch logs (agent-first):** Hitch detection records quietly with **no console spam** by default
+    (`prof_hitch_console 0`, `prof_hitch_log 1`, `prof_hitch_detect 1`) to
+    `~/XonData/logs/hitches-latest.jsonl` (per-hitch JSONL records with frame ms, class, reason, top scopes,
+    map/mode/players), `~/XonData/logs/hitches-latest-summary.json` (one-read session rollup), and
+    per-session `~/XonData/logs/hitches-session-*.jsonl` (override dir via `VORTEX_USERDIR`).
+- **Movement / netcode** → **docs/TROUBLESHOOTING.md** + **docs/NET-DEBUGGING.md** (`net_input_trace`,
+  plus synthetic latency/loss testing via `net_fakelag`, `net_fakelag_jitter`, `net_fakeloss*`,
+  `net_fakeduplicate`, and **Settings → Developer**).
+- **Screenshots & screenshot comments** → In-game screenshots (`F12` / `screenshot`) land in
+  `~/XonData/screenshots/` (or `$VORTEX_USERDIR/screenshots/`). When the user mentions **screenshot comments**
+  (`screenshotcomments 1` or **Settings → Developer → Screenshot comments prompt**), check the paired
+  `<screenshot_basename>.txt` files beside each image in `~/XonData/screenshots/` (each contains capture
+  timestamp, map/gametype, coordinates/angles, and the user's note). See **docs/RUNNING.md**.
 - **Cvars** → **docs/reference/CVARS.md** (regen: `python tools/find-cvars.py`). Prefix = authority, not reader.
   Cvar/command **help strings** back `search`/`apropos` and Tab completion; the engine half is generated
   (`python tools/extract-engine-cvar-help.py` → `data/core.pk3dir/engine-cvar-help.txt`, needs `../Base`).

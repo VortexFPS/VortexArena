@@ -1056,11 +1056,10 @@ public sealed partial class MenuStage : Node3D
                         if (relit is not null)
                         {
                             // ResolveStageFallbackMaterial constructs uncached LightmapShader/DpSurfaceShader
-                            // materials holding native Ref<Texture2D> to the lightmap/deluxe atlases and diffuse
-                            // companions; track replaced originals so StageResources.FreeLater disposes them
-                            // instead of leaving them in Gen-2 pinning VRAM after MenuStage exits.
-                            if (!ReferenceEquals(relit, src))
-                                Own(src);
+                            // materials that are never attached to any mesh once replaced by Relight; dispose
+                            // them immediately so their native Ref<Texture2D> holds drop before post-build eviction.
+                            if (!ReferenceEquals(relit, src) && IsInstanceValid(src))
+                                src.Dispose();
                             if (opaqueSurfIdx >= RenderingServer.MaxMeshSurfaces)
                                 FlushOpaqueFallback();
                             opaqueFbMesh ??= Own(new ArrayMesh());

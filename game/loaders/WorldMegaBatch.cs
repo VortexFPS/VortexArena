@@ -36,6 +36,9 @@ public static class WorldMegaBatch
     {
         public readonly Dictionary<int, Slot> Slots = new();
         public readonly List<ShaderMaterial> BucketMaterials = new();
+        /// <summary>Standalone <see cref="Texture2D"/> instance IDs whose pixels were copied into
+        /// <see cref="Texture2DArray"/> buckets; callers may evict any that remain unreferenced after build.</summary>
+        public readonly HashSet<ulong> AbsorbedTextureIds = new();
         public int BatchedMaterials;
         public int BatchedGlow;
         public int BatchedNormal;
@@ -63,6 +66,9 @@ public static class WorldMegaBatch
     {
         public readonly Dictionary<int, StageSlot> Slots = new();
         public readonly List<StageBucket> Buckets = new();
+        /// <summary>Standalone <see cref="Texture2D"/> instance IDs copied into <see cref="StageBucket"/>
+        /// texture arrays; <c>MenuStage</c> evicts unreferenced ones after build to reclaim duplicate VRAM.</summary>
+        public readonly HashSet<ulong> AbsorbedTextureIds = new();
         public int BatchedMaterials;
     }
 
@@ -495,6 +501,11 @@ public static class WorldMegaBatch
                     plan.Slots[c.TextureIndex] = new Slot(
                         bucketId, aIdx, nIdx, gIdx, gwIdx, rmIdx,
                         c.UvScale, c.DpGlossExpMod, c.DpGlossIntMod, c.GlowScale, c.AlphaCutoff);
+                    plan.AbsorbedTextureIds.Add(c.AlbedoTex.GetInstanceId());
+                    if (c.NormalTex is not null) plan.AbsorbedTextureIds.Add(c.NormalTex.GetInstanceId());
+                    if (c.GlossTex is not null) plan.AbsorbedTextureIds.Add(c.GlossTex.GetInstanceId());
+                    if (c.GlowTex is not null) plan.AbsorbedTextureIds.Add(c.GlowTex.GetInstanceId());
+                    if (c.ReflectMaskTex is not null) plan.AbsorbedTextureIds.Add(c.ReflectMaskTex.GetInstanceId());
                     plan.BatchedMaterials++;
                     if (nIdx >= 0) plan.BatchedNormal++;
                     if (gwIdx >= 0) plan.BatchedGlow++;
@@ -748,6 +759,10 @@ public static class WorldMegaBatch
                 foreach (var (c, aIdx, nIdx, gIdx, gwIdx) in memberSlots)
                 {
                     plan.Slots[c.TextureIndex] = new StageSlot(bucketId, aIdx, nIdx, gIdx, gwIdx, c.UvScale, c.TileScale);
+                    plan.AbsorbedTextureIds.Add(c.AlbedoTex.GetInstanceId());
+                    if (c.NormalTex is not null) plan.AbsorbedTextureIds.Add(c.NormalTex.GetInstanceId());
+                    if (c.GlossTex is not null) plan.AbsorbedTextureIds.Add(c.GlossTex.GetInstanceId());
+                    if (c.GlowTex is not null) plan.AbsorbedTextureIds.Add(c.GlowTex.GetInstanceId());
                     plan.BatchedMaterials++;
                 }
             }

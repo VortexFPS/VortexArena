@@ -1158,7 +1158,37 @@ public partial class GpuWarmPass : Node
                 layer2d.AddChild(titlePlainLabel);
             }
 
-            // HUD PremultAlpha & Additive CanvasItemMaterials + RadarPanel minimap Mul/Add shaders.
+            // HUD default-material TextureRect (used by ReticleOverlay for Vortex/generic zoom scopes and
+            // ViewEffects for gfx/blood) + PremultAlpha/Additive CanvasItemMaterials + RadarPanel Mul/Add shaders.
+            // Also bind each preloaded zoom reticle texture onto a 2x2 zero-RGB ghost TextureRect so its
+            // swapchain 2D textured-quad PSO and sampler descriptor set are hot before the first zoom click.
+            layer2d.AddChild(new TextureRect
+            {
+                Size = new Vector2(2, 2),
+                Texture = tinyTex,
+                ExpandMode = TextureRect.ExpandModeEnum.IgnoreSize,
+                StretchMode = TextureRect.StretchModeEnum.Scale,
+                Modulate = zeroRgbGhost,
+                MouseFilter = Control.MouseFilterEnum.Ignore,
+            });
+            if (Hud.TextureCache.VfsResolver is not null)
+            {
+                foreach (string reticlePath in Common.Gameplay.ReticleCatalog.CollectReticleTexturePaths())
+                {
+                    if (Hud.TextureCache.Get(reticlePath) is { } rTex)
+                    {
+                        layer2d.AddChild(new TextureRect
+                        {
+                            Size = new Vector2(2, 2),
+                            Texture = rTex,
+                            ExpandMode = TextureRect.ExpandModeEnum.IgnoreSize,
+                            StretchMode = TextureRect.StretchModeEnum.Scale,
+                            Modulate = zeroRgbGhost,
+                            MouseFilter = Control.MouseFilterEnum.Ignore,
+                        });
+                    }
+                }
+            }
             var premultMat = new CanvasItemMaterial { BlendMode = CanvasItemMaterial.BlendModeEnum.PremultAlpha };
             var addMat = new CanvasItemMaterial { BlendMode = CanvasItemMaterial.BlendModeEnum.Add };
             layer2d.AddChild(new TextureRect { Size = new Vector2(2, 2), Texture = tinyTex, Modulate = zeroRgbGhost, Material = premultMat, MouseFilter = Control.MouseFilterEnum.Ignore });

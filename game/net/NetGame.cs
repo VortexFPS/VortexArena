@@ -1031,6 +1031,10 @@ public sealed partial class NetGame : Node3D
                                 if (!IsMatchAlive()) return;
                             }
                         }
+                        // Populate TextureCache for full-screen zoom reticles (2048x2048 gfx/reticle_nex +
+                        // gfx/reticle_normal) and gfx/blood before GpuWarmPass so first-zoom never hits I/O or upload.
+                        _reticle?.Prewarm();
+                        _viewEffects?.Prewarm();
                     }
                     using (LoadTimeline.Phase("warm.effects"))
                         _deferredGpuWarmNodes.AddRange(_render.Effects.BuildWarmupInstances());
@@ -3741,6 +3745,7 @@ public sealed partial class NetGame : Node3D
         // has different faces and leaves, so it must build everything from its own data.
         bool shipped = ReferenceEquals(world, _bsp);
         LoadPrewarmer? prewarmer = shipped ? _loadPrewarmer : null;
+        IReadOnlySet<ulong>? absorbedMegaTextures = null;
         using (LoadTimeline.Phase("map.build"))
         {
             MapLoader.PreparedWorldGeometry? preparedGeom = null;
@@ -3759,7 +3764,8 @@ public sealed partial class NetGame : Node3D
                 prebuiltPvs: shipped ? _sharedBspPvs : null,
                 preloadedLightmaps: prewarmer?.PreloadedLightmaps,
                 beforeMaterialResolve: prewarmer is not null ? () => prewarmer.WaitMapTextures() : null,
-                preparedGeometry: preparedGeom);
+                preparedGeometry: preparedGeom,
+                onMegaBatchAbsorbed: ids => absorbedMegaTextures = ids);
         }
         var brushes = new MapBrushModels();
         using (LoadTimeline.Phase("map.brushes"))
@@ -3786,6 +3792,15 @@ public sealed partial class NetGame : Node3D
         AttachBrushModels(brushes);
         if (_bgmModels is not null)
             _mapRoot.AddChild(_bgmModels);
+
+        // Evict standalone world textures already copied into WorldMegaBatch Texture2DArrays that have zero
+        // live material references after both static world cells and inline brush submodels are built.
+        if (absorbedMegaTextures is { Count: > 0 } && _assets is not null)
+        {
+            (int evicted, long evictedBytes) = _assets.Assets.ForgetUnreferencedAbsorbedTextures(absorbedMegaTextures);
+            if (evicted > 0)
+                GD.Print($"[NetGame] megabatch evicted {evicted} duplicate standalone world textures (~{evictedBytes / 1048576.0:0.0} MB VRAM)");
+        }
 
         // (§12.8) The render world's PVS so it DP-faithfully culls remote entities behind walls (r_pvs_cull_entities).
         // NOTE (O5): this is the map's THIRD BspPvs construction on a listen server — StartListenServer builds one
@@ -19528,6 +19543,9 @@ public sealed partial class NetGame : Node3D
         // that never read the result. `r_sun_shadow 1` restores it for A/B or a future consumer.
         bool sunShadow = (_sharedCvars?.GetFloat("r_sun_shadow") ?? 0f) != 0f;
         AddChild(new DirectionalLight3D { Name = "Sun", RotationDegrees = new GVec3(-50f, -30f, 0f), ShadowEnabled = sunShadow });
+        // Shrink the global directional shadow atlas from 4096^2 (32-64 MB) to 256^2 (128 KB) when no
+        // directional light casts shadows; editor/enhanced/sun/model-shadow paths restore 4096/1024 on demand.
+        Client.ShadowSettings.ConfigureDirectionalShadowAtlas(sunShadow, IsEditorGametype);
 
         // The map's real Xonotic skybox (DP R_LoadSkyBox semantics), falling back to the procedural sky when
         // the map declares none. Uses the off-thread decoded/muxed 6 faces when LoadPrewarmer prepared them, which

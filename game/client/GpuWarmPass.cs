@@ -1222,6 +1222,9 @@ public partial class GpuWarmPass : Node
             // directly on the swapchain render pass so the first weapon stat ring never triggers canvas+1 mid-match.
             layer2d.AddChild(new CanvasWarmPrimitives(tinyTex, zeroRgbGhost) { Size = new Vector2(4, 4), MouseFilter = Control.MouseFilterEnum.Ignore });
             layer2d.AddChild(new CanvasWarmPrimitives(tinyTex, zeroRgbGhost) { Size = new Vector2(4, 4), Material = addMat, MouseFilter = Control.MouseFilterEnum.Ignore });
+            // The damage edge effect, with the screen copy it samples, so the first hit of a match compiles nothing.
+            if (DamageEdgeOverlay.WarmupMaterial() is { } edgeMat)
+                layer2d.AddChild(new ColorRect { Size = new Vector2(2, 2), Material = edgeMat, MouseFilter = Control.MouseFilterEnum.Ignore });
         }
 
         // In editor sessions, switching to Enhanced lighting / Decorate themes toggles TonemapMode=Filmic,

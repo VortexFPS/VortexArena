@@ -9,6 +9,7 @@ using VortexArena.Common.Input;
 using VortexArena.Common.Localization;
 using VortexArena.Common.Menu;
 using VortexArena.Engine.Console;
+using VortexArena.Engine.Rendering;
 using VortexArena.Engine.Simulation;
 using VortexArena.Legacy.Presentation;
 using VortexArena.Net;
@@ -477,6 +478,7 @@ public sealed partial class SettingsPage
         bool Numbers() => S.Num("cl_damagetext") != 0f;
         bool Marks() => S.Num("cl_hidewaypoints") == 0f;
         bool Sprees() => S.Num("notification_show_sprees") != 0f;
+        bool Edges() => S.Num(DamageEdgeSettings.StyleCvar) is 1f or 2f;
         return new List<S>
         {
             S.Group("Layout"),
@@ -490,6 +492,12 @@ public sealed partial class SettingsPage
             S.Toggle("Sways as you move", "hud_dynamic_follow", "The panels lag behind the view a little."),
             S.Toggle("Shakes when you are hit", "hud_dynamic_shake", "Harder hits shake more."),
             S.Slide("Red edges when hurt", "hud_damage", 0f, 1f, 0.05f, "How strongly the edges of the screen turn red.", Share),
+            S.Choice("Edge effect when hurt", DamageEdgeSettings.StyleCvar, "What the edges of the screen do for a moment when you are hit. The middle, where you aim, always stays sharp. Chromatic edge pulse is a light blur with the colors drawn slightly apart. Radial peripheral blur is a softer blur under a dark red edge.",
+                ("Off", "0"), ("Chromatic edge pulse", "1"), ("Radial peripheral blur", "2")),
+            S.Slide("Edge effect strength", DamageEdgeSettings.StrengthCvar, 0f, 1f, 0.05f, "How far the edges blur and redden, and how clear the hit direction arc is.", Share).OnlyIf(Edges),
+            S.Slide("Edge effect color split", DamageEdgeSettings.ChromaticCvar, 0f, 1f, 0.05f, "How far red and blue drift apart in the corners. 0% leaves only the blur.", Share).OnlyIf(() => S.Num(DamageEdgeSettings.StyleCvar) == 1f),
+            S.Slide("Edge effect clear middle", DamageEdgeSettings.RadiusCvar, DamageEdgeSettings.MinRadius, DamageEdgeSettings.MaxRadius, 0.01f, "How much of the screen the effect never touches, from the middle towards the edges.", Share).OnlyIf(Edges),
+            S.Toggle("Edge effect hit direction", DamageEdgeSettings.CrescentCvar, "An arc near the edge, on the side the hit came from. Lava, falling and drowning have none.").OnlyIf(Edges),
             DamageBlur(),
             S.Choice("Speed shown in", "hud_speed_unit", "For the speed meter.", ("Game units", "1"), ("m/s", "2"), ("km/h", "3"), ("mph", "4"), ("Knots", "5")),
 

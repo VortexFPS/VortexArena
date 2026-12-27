@@ -192,6 +192,9 @@ public partial class Hud : CanvasLayer
     /// <summary>Full-screen damage/underwater blur and powerup screen-edge vignette overlay (Layer 1, below HUD).</summary>
     public VortexArena.Game.Client.PostProcessOverlay? PostProcess { get; private set; }
 
+    /// <summary>The screen edges when hurt (Layer 2, below the HUD). Fed by <c>NetGame</c>.</summary>
+    public VortexArena.Game.Client.DamageEdgeOverlay? DamageEdge { get; private set; }
+
     public override void _Ready()
     {
         // Build the dirty-driven transparent SubViewport cache for pure blend_mix HUD panels ONLY when enabled
@@ -318,6 +321,8 @@ public partial class Hud : CanvasLayer
             SuppressProvider = () => Observing || Intermission,
         };
         AddChild(PostProcess);
+        DamageEdge = new VortexArena.Game.Client.DamageEdgeOverlay { Name = "DamageEdgeOverlay" };
+        AddChild(DamageEdge);
 
         ApplyPlayer();
 

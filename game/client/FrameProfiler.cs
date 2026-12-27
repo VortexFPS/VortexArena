@@ -102,6 +102,8 @@ public partial class FrameProfiler : CanvasLayer
           // hud_postprocessing_maxbluralpha / hud_powerup: underwater blur and powerup
           // screen-edge vignette overlay. Inert while all driving cvars are 0.
           "postprocessfx",
+          // hud_damage_edge_*: the blurred and tinted screen edges when hurt. Draws only while a pulse lasts.
+          "damageedge",
           // (F4) r_shadow_realtime_world: the per-frame gate + light-style animation over world lights.
           "worldlights",
           // The frozen battle behind the main menu (menu only; never alive during a match).

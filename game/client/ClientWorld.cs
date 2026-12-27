@@ -191,6 +191,7 @@ public partial class ClientWorld : Node3D
         /// CsqcModelEffects' render-flag setters mutate any BaseMaterial3D MaterialOverride in place (additive/
         /// fullbright/nodepthtest), so a shared cached flat would be corrupted for every ghost at once.</summary>
         public StandardMaterial3D? ItemFlatMat;
+        public int ItemFlatResetVer;
         // Resolved resting-paint cache: TryGetItemDuotone's output keyed on its raw inputs, so the per-frame
         // resting pass costs two compares instead of a cvar read + registry probe + palette/HSV math per item.
         public bool PaintKeyValid;
@@ -854,8 +855,12 @@ public partial class ClientWorld : Node3D
         // Tear down the CSQC-model effect state (stop the jetpack loop, free the dynamic light).
         if (_csqc.Remove(index, out CsqcState? cs))
         {
-            // Build a throwaway entity carrying the id so the sound service can key the (e, channel) stop.
-            CsqcModelEffects.Release(new Entity { Index = index }, cs.Effects, Api.Services?.Sound);
+            // Only construct the throwaway sound-stop entity when a looping channel is actually active;
+            // non-looping entities still free their lights without allocating a fresh Entity per removal.
+            Entity? stopEntity = cs.Effects.LoopChannel != 0 && Api.Services?.Sound is not null
+                ? new Entity { Index = index }
+                : null;
+            CsqcModelEffects.Release(stopEntity!, cs.Effects, Api.Services?.Sound);
             ReleaseItemFlat(cs);
         }
 
@@ -1519,6 +1524,10 @@ public partial class ClientWorld : Node3D
         return null;
     }
 
+    private int _cvItemsAnimate = 7;
+    private int _cvPlayerDetail = 4;
+    private float _cvLodDistance1 = 1024f, _cvLodDistance2 = 3072f;
+
     private void RefreshCwCvars()
     {
         int ver = VortexArena.Game.Menu.MenuState.Cvars.ChangeVersion;
@@ -1527,6 +1536,9 @@ public partial class ClientWorld : Node3D
         _cwCvarVer = ver;
         _cvPoseCull = CvarF("cl_pose_cull", 0f) != 0f;
         _cvPoseCullDist = CvarF("cl_pose_cull_distance", 1500f);
+        _cvPlayerDetail = (int)CvarF("cl_playerdetailreduction", 4f);
+        _cvLodDistance1 = CvarF("cl_loddistance1", 1024f);
+        _cvLodDistance2 = CvarF("cl_loddistance2", 3072f);
         _cvPvsCullEntities = CvarF("r_pvs_cull_entities", 1f) != 0f;
         _cvPvsMargin = Mathf.Max(CvarF("r_pvs_cull_entities_margin", 64f), 0f);
         _cvWeaponItemColors = CvarF("cl_weapon_item_colors", 1f) != 0f;
@@ -1543,6 +1555,7 @@ public partial class ClientWorld : Node3D
         _stayAlphaThisFrame = Mathf.Clamp(CvarF("cl_weapon_stay_alpha", 0.75f), 0f, 1f);
         _itemsMaxDistThisFrame = CvarF("g_items_maxdist", 4500f);
         _itemsFadeDistThisFrame = CvarF("cl_items_fadedist", 500f);
+        _cvItemsAnimate = (int)CvarF("cl_items_animate", 7f);
         _sndRadius = CvarF("snd_soundradius", 2400f);
         _sndExponent = CvarF("snd_attenuation_exponent", 4f);
         _sndDecibel = CvarF("snd_attenuation_decibel", 0f);
@@ -1611,6 +1624,7 @@ public partial class ClientWorld : Node3D
         _ragdolls.ServerTime = serverNow;
         _ragdolls.NextFrame(dtAnim);
         Godot.Vector3 viewG = ListenerPos();
+        float viewScale = DetailScale();
         using (FrameProfiler.Scope("cw.players"))
         {
             _poseBatch.Clear();
@@ -1631,6 +1645,8 @@ public partial class ClientWorld : Node3D
                     float distSq = poseCull ? ((en is not null ? en.CachedTransform.Origin : pm.GlobalPosition) - viewG).LengthSquared() : 0f;
                     pm.FrozenHold = HasStatusEffect(e, StatusEffectsCatalog.Frozen);
                     bool hidden = !wantVisible || !pvsVisible || frustumHidden;
+                    if (!hidden && pm.HasDetails)
+                        pm.SetDetail(PlayerDetail(pm.Detail, (en?.CachedTransform.Origin ?? pm.GlobalPosition) - viewG, viewScale));
                     if (pm.PreparePose(e, dtAnim, poseCull, isLocal, distSq, cullDistSq, serverNow, hidden, blendTime, moveBlend,
                         proceduralLegs, _playerGround.Probe, proceduralLegs && !hidden && _playerGround.Rides(e), _ragdolls))
                     {
@@ -1993,7 +2009,8 @@ public partial class ClientWorld : Node3D
 
                 // (N8) Gameplay rim light: team identity, or a pulse on a powerup carrier. Off by default -
                 // it makes a player easier to see, which is a balance decision rather than a look one.
-                RimLight.Apply(meshes, colormap, CarriesPowerup(e), Now(), ref st.Rim);
+                if (RimLight.IsEnabled || !st.Rim.Valid || st.Rim.Color != ModelTint.Black)
+                    RimLight.Apply(meshes, colormap, CarriesPowerup(e), Now(), ref st.Rim);
 
                 // QC ENT_CLIENT_STATUSEFFECTS frozen overlay: a frozen player renders icy-blue (the remote analogue
                 // of the freeze tint). Multiply the model's colormod toward ice ON TOP of the team appearance just
@@ -2023,9 +2040,7 @@ public partial class ClientWorld : Node3D
             if (!st.IsPlayerModel || !_playerModels.ContainsKey(e.Index))
                 _cosmetics.Drive(e, node);
 
-            // (2) LOD: QC picks a level of detail here. The port has no alternate models to swap to, so the
-            //     pick was computed (a distance and a few branches per entity per frame) and discarded; it is
-            //     not computed until there is something to do with it. ApplyLod is where that goes.
+            // (2) LOD: see PlayerDetail, called where the player models are posed.
 
             // (3) EFFECTS: EF_* lights/particles/render-flags from the networked Effects bitfield. MF_* model
             //     flags aren't networked, so 0 here for remote entities (EF_BRIGHTFIELD trail still applies) —
@@ -2178,7 +2193,7 @@ public partial class ClientWorld : Node3D
     private void DriveItemDespawnFx(Entity e, EntityNode node, CsqcState st, float distAlpha = 1f)
     {
         ItemDespawnFx fx = st.Despawn ??= new ItemDespawnFx();
-        int animate = (int)CvarF("cl_items_animate", 7f); // xonotic-client.cfg default 7 (bob+fade+particles)
+        int animate = _cvItemsAnimate; // xonotic-client.cfg default 7 (bob+fade+particles)
         fx.Tick(Now(), animate, out float despawnAlpha, out bool emitPuff);
 
         // QC: alpha = distFade (base); then alpha *= (wait - time)/IT_DESPAWNFX_TIME — apply as a per-instance
@@ -2299,33 +2314,34 @@ public partial class ClientWorld : Node3D
     /// </summary>
     private static void ApplyItemTint(EntityNode node, CsqcState st, in ItemTintSpec spec)
     {
-        // Fast pure-C# path for unchanged resting items (0 Godot interop calls): when the entity's model
-        // generation and desired tint spec match and no dark-flat override needs shading re-assertion, return
-        // immediately without touching GetCachedMeshes or Godot objects.
+        // Fast pure-C# path for unchanged resting and ghosted items (0 Godot interop calls): when the entity's
+        // model generation, desired tint spec, and render-flag reset counter match, return immediately without
+        // touching GetCachedMeshes or Godot objects.
         if (st.ItemTintSpecValid && st.ItemTintModelGen == node.ModelGeneration
-            && st.ItemTintSpecApplied == spec && st.ItemFlatMat is null)
+            && st.ItemTintSpecApplied == spec
+            && (st.ItemFlatMat is null || st.ItemFlatResetVer == st.Effects.RenderFlagsResetVersion))
             return;
 
         List<MeshInstance3D> meshes = CsqcModelEffects.GetCachedMeshes(st.Effects, node);
 
-        // The flat's SHADING must be re-asserted on EVERY push, before the change gate — not just when the spec
-        // changes. CsqcModelEffects.ResetRenderFlags runs each frame while e.Effects != 0 and mutates any
-        // BaseMaterial3D MaterialOverride in place, including this one; with g_nodepthtestitems 1 a ghosted item
-        // carries EF_NODEPTHTEST forever, so once the gate closed the silhouette was permanently re-lit
-        // (SetFullbright(false) → PerPixel) with no path back. Two property writes on one material; the gate
-        // below still guards all the per-surface work. NoDepthTest is deliberately NOT re-asserted: that channel
-        // reflects the server's g_nodepthtestitems and belongs to CsqcModelEffects, not to the tint.
+        // The flat's SHADING must be re-asserted whenever CsqcModelEffects.ResetRenderFlags has run since our
+        // last check — ResetRenderFlags mutates any BaseMaterial3D MaterialOverride in place (SetFullbright(false)
+        // → PerPixel). Keying on RenderFlagsResetVersion preserves that heal without per-frame interop.
         if (st.ItemFlatMat is { } liveFlat && st.ItemTintSpecApplied.Kind == ItemTintKind.Colormod)
         {
             if (liveFlat.ShadingMode != BaseMaterial3D.ShadingModeEnum.Unshaded)
                 liveFlat.ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded;
             if (liveFlat.BlendMode != BaseMaterial3D.BlendModeEnum.Mix)
                 liveFlat.BlendMode = BaseMaterial3D.BlendModeEnum.Mix;
+            st.ItemFlatResetVer = st.Effects.RenderFlagsResetVersion;
         }
 
         if (st.ItemTintSpecValid && st.ItemTintSpecMeshCount == meshes.Count
             && ReferenceEquals(st.ItemTintSpecFirstMesh, FirstMesh(meshes)) && st.ItemTintSpecApplied == spec)
+        {
+            st.ItemTintModelGen = node.ModelGeneration;
             return;
+        }
 
         // Channel 1 — instance uniforms. ONLY touched when a Duotone is being painted or was the previously
         // applied spec (the identity reset that un-paints it). Never write identity onto uniforms we never
@@ -2382,6 +2398,7 @@ public partial class ClientWorld : Node3D
         st.ItemTintSpecMeshCount = meshes.Count;
         st.ItemTintModelGen = node.ModelGeneration;
         st.ItemTintSpecFirstMesh = FirstMesh(meshes);
+        st.ItemFlatResetVer = st.Effects.RenderFlagsResetVersion;
         st.StaticBatchMatVersion++;
     }
 
@@ -2653,23 +2670,23 @@ public partial class ClientWorld : Node3D
     }
 
     /// <summary>
-    /// QC <c>CSQCModel_LOD_Apply</c> index pick for an entity. The port renders a single resolved model node
-    /// (not an engine modelindex it can swap by integer), and stock Xonotic ships <c>_lodN</c> variants for only
-    /// some models; faithfully resolving + hot-swapping the alternate model file mid-render is out of this task's
-    /// in-scope wire/render budget. So this computes the faithful LOD INDEX (so the decision is correct and
-    /// testable) but, lacking a resolved alternate model, keeps lod0 — mirroring the QC fexists guard that keeps
-    /// the base model when no <c>_lodN</c> file exists. Documented as a known parity gap in the T58 report.
+    /// QC <c>CSQCModel_LOD_Apply</c> for a player whose model has simpler versions: which one to draw at this distance.
+    /// Stock models stay at full detail.
     /// </summary>
-    private void ApplyLod(Entity e, CsqcState st, NVec3? viewOrigin, int playerDetailReduction,
-        int modelDetailReduction, float dist1, float dist2)
+    private int PlayerDetail(int now, Godot.Vector3 away, float scale)
+        => CsqcModelLod.NextLodIndex(now, _cvPlayerDetail, away.Length() * scale, _cvLodDistance1, _cvLodDistance2);
+
+    /// <summary>How much smaller than on a 1080-line screen without zoom a distant player appears: the other half of
+    /// <see cref="PlayerDetail"/>. QC knows the zoom alone; a 4K screen shows twice the detail. An open portal may
+    /// show a player from close by, so everybody is drawn in full while one is in view.</summary>
+    private float DetailScale()
     {
-        if (viewOrigin is not { } vo)
-            return;
-        int detailReduction = st.IsPlayerModel ? playerDetailReduction : modelDetailReduction;
-        float distance = (e.Origin - vo).Length();
-        // view_quality has no port equivalent (renderer LOD-quality global) → 1; current_viewzoom → 1 here.
-        _ = CsqcModelLod.SelectLodIndex(detailReduction, distance, viewZoom: 1f, viewQuality: 1f, dist1, dist2);
-        // No alternate LOD model resolved → keep lod0 (the QC fexists-miss path). See doc comment.
+        if (PortalRenderer.ActiveExitViewsQuake.Count > 0)
+            return 0f;
+        if (FrameCamera() is not { } camera)
+            return 1f;
+        float lines = camera.GetViewport().GetVisibleRect().Size.Y;
+        return lines <= 0f ? 1f : camera.GetCameraProjection().Y.Y is > 0f and var close ? 1.333f / close * 1080f / lines : 1f;
     }
 
     /// <summary>
@@ -2752,6 +2769,36 @@ public partial class ClientWorld : Node3D
     /// </summary>
     public int PlayerColormap(Entity e) => ResolveForcedColormap(e);
 
+    private ICvarService? _fcCvars;
+    private int _fcCvarVer = int.MinValue;
+    private int _cvForcePlayerColors;
+    private int _cvForceMyColors;
+    private int _cvClColor;
+    private bool _cvForceUniqueColors;
+
+    private void RefreshForceColorCvars()
+    {
+        ICvarService? cv = Api.Services?.Cvars;
+        if (cv is null)
+        {
+            _fcCvars = null;
+            _cvForcePlayerColors = 0;
+            _cvForceMyColors = 0;
+            _cvClColor = 0;
+            _cvForceUniqueColors = false;
+            return;
+        }
+        int ver = cv.ChangeVersion;
+        if (ReferenceEquals(cv, _fcCvars) && ver != 0 && ver == _fcCvarVer)
+            return;
+        _fcCvars = cv;
+        _fcCvarVer = ver;
+        _cvForcePlayerColors = (int)CvarF("cl_forceplayercolors", 0f);
+        _cvForceMyColors = (int)CvarF("cl_forcemyplayercolors", 0f);
+        _cvClColor = (int)CvarF("_cl_color", 0f);
+        _cvForceUniqueColors = CvarF("cl_forceuniqueplayercolors", 0f) != 0f;
+    }
+
     private int ResolveForcedColormap(Entity e)
     {
         int own = (int)e.Team;
@@ -2773,17 +2820,14 @@ public partial class ClientWorld : Node3D
             return 1024 + (hunter ? SurvColorHunter : SurvColorPrey);
         }
 
-        int fpc = (int)CvarF("cl_forceplayercolors", 0f);
-        bool enabled = CsqcModelAppearance.ForcePlayerColorsEnabled(fpc, ctx.Is1v1, ctx.Teamplay, ctx.TeamCount, ctx.MyTeam);
-        int forceMyColors = (int)CvarF("cl_forcemyplayercolors", 0f);
-        int clColor = (int)CvarF("_cl_color", 0f);
-        bool forceUnique = CvarF("cl_forceuniqueplayercolors", 0f) != 0f;
+        RefreshForceColorCvars();
+        bool enabled = CsqcModelAppearance.ForcePlayerColorsEnabled(_cvForcePlayerColors, ctx.Is1v1, ctx.Teamplay, ctx.TeamCount, ctx.MyTeam);
         bool isLocal = e.Index == ctx.LocalNetId;
         // QC works in 1024+17*team colormap units; the port networks a team id, so map both sides to that form so
         // the friend test (cm == 1024+17*myteam) reduces to (e.Team == myteam).
         int cm = 1024 + 17 * own;
         int forced = CsqcModelAppearance.ResolveForcedColormap(
-            enabled, forceMyColors, clColor, forceUnique, isLocal, ctx.Is1v1, ctx.Teamplay, ctx.MyTeam,
+            enabled, _cvForceMyColors, _cvClColor, _cvForceUniqueColors, isLocal, ctx.Is1v1, ctx.Teamplay, ctx.MyTeam,
             cm, ctx.PlayerLocalNum, e.Index, ctx.TeamCount);
         // playtest-bugs #8: `own` is Entity.Team = the NUM_TEAM_* color CODE (4/13/12/9), but ModelTint wants the
         // colormap nibble — normalize it (team codes → 1..4) so team PLAYERS tint the right color, not pink. A
@@ -2804,10 +2848,11 @@ public partial class ClientWorld : Node3D
     /// speed / invisibility). Buffs deliberately do not count - there are a dozen of them and a rim that
     /// lights up for every one says nothing.</summary>
     private static bool CarriesPowerup(Entity e) =>
-        HasStatusEffect(e, StatusEffectsCatalog.ByName("strength"))
-        || HasStatusEffect(e, StatusEffectsCatalog.ByName("shield"))
-        || HasStatusEffect(e, StatusEffectsCatalog.ByName("speed"))
-        || HasStatusEffect(e, StatusEffectsCatalog.ByName("invisibility"));
+        e.StatusEffects.Count > 0 && (
+            HasStatusEffect(e, StatusEffectsCatalog.ByName("strength"))
+            || HasStatusEffect(e, StatusEffectsCatalog.ByName("shield"))
+            || HasStatusEffect(e, StatusEffectsCatalog.ByName("speed"))
+            || HasStatusEffect(e, StatusEffectsCatalog.ByName("invisibility")));
 
     private static bool HasStatusEffect(Entity e, StatusEffectDef? def)
         => def is not null && StatusEffectsCatalog.Has(e, def);
@@ -2967,6 +3012,19 @@ public partial class ClientWorld : Node3D
         string forceMyModel = Api.Services is null ? "" : Api.Cvars.GetString("cl_forcemyplayermodel");
         bool hasForceMy = !string.IsNullOrEmpty(forceMyModel);
         bool forceAll = CvarF("cl_forceplayermodels", 0f) != 0f;
+        // The native server can still assign a stock model. Resolve a locally installed Forge
+        // look for our own third-person body only, behind explicit friend and global overrides.
+        if (!forceAll && !hasForceMy && entity.Index == ctx.LocalNetId && Api.Services is not null
+            && CvarF("sv_defaultcharacter", 0f) == 0f)
+        {
+            string custom = Api.Cvars.GetString("_cl_playermodel");
+            if (SpawnSystem.IsForgeModel(custom) && !SpawnSystem.IsForgeModel(entity.Model)
+                && ForcedModelResolver(entity, custom, 0) is { } own)
+            {
+                AttachForcedNode(entity, node, own);
+                return true;
+            }
+        }
         if (!hasForceMy && !forceAll)
             return false; // no force-model cvar set → keep own (the common case)
 

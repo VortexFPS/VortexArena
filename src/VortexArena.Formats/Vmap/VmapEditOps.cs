@@ -282,8 +282,9 @@ public static class VmapEdit
         center = Vector3.Zero;
         Vector3 mins = new(float.MaxValue), maxs = new(float.MinValue);
         bool any = false;
-        foreach (int id in ids)
+        for (int i = 0; i < ids.Count; i++)
         {
+            int id = ids[i];
             if (doc.FindBrush(id) is not { } b || !VmapWinding.TryGetBounds(b, out Vector3 lo, out Vector3 hi))
                 continue;
             mins = Vector3.Min(mins, lo);

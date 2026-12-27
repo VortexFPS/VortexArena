@@ -146,6 +146,7 @@ public sealed partial class DecorRenderer : Node3D
     private SavedSunState? _savedSun;
     private uint? _sceneSunLayers;
     private bool _atmosphereApplied;
+    private bool _atmosphereDeferred;
     public bool ControlsSceneLighting => _atmosphereApplied && !_lightingConfig.PreserveOriginalMapLights;
     private bool _solidDiagnosticBuilt;
 
@@ -208,6 +209,7 @@ public sealed partial class DecorRenderer : Node3D
     /// </summary>
     public void BindSceneAtmosphere(Godot.Environment? worldEnvironment, DirectionalLight3D? sceneSun = null)
     {
+        _atmosphereDeferred = false;
         if (!ReferenceEquals(_targetEnv, worldEnvironment) || !ReferenceEquals(_targetSun, sceneSun))
             RestoreAtmosphere();
 
@@ -253,13 +255,15 @@ public sealed partial class DecorRenderer : Node3D
         float previewBrightnessScale = 1f,
         VmapBakedCache? baked = null,
         bool overFrames = false,
-        bool editable = false)
+        bool editable = false,
+        bool deferAtmosphere = false)
     {
         EnsureContainerNodes();
 
+        _atmosphereDeferred = deferAtmosphere && worldEnvironment is null && sceneSun is null;
         if (worldEnvironment is not null || sceneSun is not null)
             BindSceneAtmosphere(worldEnvironment ?? _targetEnv, sceneSun ?? _targetSun);
-        else
+        else if (!_atmosphereDeferred)
             TryAutoDiscoverAtmosphere();
 
         var lighting = MapLighting.Read(doc);
@@ -456,6 +460,11 @@ public sealed partial class DecorRenderer : Node3D
         var litMat = new ShaderMaterial { Shader = EditorDecorShader.LitInstance };
         var doubleLitMat = new ShaderMaterial { Shader = EditorDecorShader.DoubleSidedLitInstance };
         var glassMat = new ShaderMaterial { Shader = EditorDecorShader.TranslucentGlassInstance };
+        var noiseVol = EditorDecorShader.NoiseVolume;
+        fixedLitMat.SetShaderParameter(EditorDecorShader.NoiseVolParam, noiseVol);
+        litMat.SetShaderParameter(EditorDecorShader.NoiseVolParam, noiseVol);
+        doubleLitMat.SetShaderParameter(EditorDecorShader.NoiseVolParam, noiseVol);
+        glassMat.SetShaderParameter(EditorDecorShader.NoiseVolParam, noiseVol);
         var cutoutShadowMat = new ShaderMaterial { Shader = EditorDecorShader.CutoutShadowInstance };
         var contactMat = new ShaderMaterial { Shader = ContactShadowShader, RenderPriority = -127 };
         var scatterMat = new ShaderMaterial { Shader = ScatterShadowShader };
@@ -526,6 +535,7 @@ public sealed partial class DecorRenderer : Node3D
     public void Clear()
     {
         CancelBuild();
+        _atmosphereDeferred = false;
         RestoreAtmosphere();
         Vmap.VmapLiquids.Style(null, Vector3.Zero, Vector3.Zero);
         VmapMapBuilder.StyleMetal(Vector3.Zero);
@@ -891,6 +901,11 @@ public sealed partial class DecorRenderer : Node3D
                     _kitMaterials[first.MaterialKey] = material;
                     _activeMaterials.Add(material);
                     if (!first.Batch.IsGlass) _surfaceMaterials.Add(material);
+                }
+                if (!first.Batch.IsGlass)
+                {
+                    for (int k = 0; k < count; k++)
+                        RecordMaterialBounds(material, items[offset + k].Batch.BoundsMinQuake, items[offset + k].Batch.BoundsMaxQuake);
                 }
                 if (_editable && !kit.Materials.Contains(material))
                     kit.Materials.Add(material);
@@ -1329,6 +1344,7 @@ public sealed partial class DecorRenderer : Node3D
                 mat.SetShaderParameter(EditorDecorShader.LightingTexParam, lighting);
             RegisterMaterial(batch.Runs, mat);
             _surfaceMaterials.Add(mat);
+            RecordMaterialBounds(mat, batch.Skin.VerticesQuake);
             if (batch.Skin.SurfaceAttributes.Count != 0) mat.SetShaderParameter("surface_attributes",true);
             if (returns.Length != 0 && surface.Finish.Material != DecorMaterialSet.None)
                 BindPortalPaint(mat, batch.Skin, returns);
@@ -1358,6 +1374,27 @@ public sealed partial class DecorRenderer : Node3D
             }
             _surfacesRoot!.AddChild(inst);
         }
+    }
+
+    private void RecordMaterialBounds(ShaderMaterial mat, NVec3 lo, NVec3 hi)
+    {
+        if (_materialBounds.TryGetValue(mat, out var bounds))
+            _materialBounds[mat] = (NVec3.Min(bounds.Min, lo), NVec3.Max(bounds.Max, hi));
+        else
+            _materialBounds[mat] = (lo, hi);
+    }
+
+    private void RecordMaterialBounds(ShaderMaterial mat, IReadOnlyList<NVec3> quakeVerts)
+    {
+        if (quakeVerts.Count == 0) return;
+        NVec3 lo = new(float.MaxValue), hi = new(float.MinValue);
+        for (int i = 0; i < quakeVerts.Count; i++)
+        {
+            NVec3 v = quakeVerts[i];
+            lo = NVec3.Min(lo, v);
+            hi = NVec3.Max(hi, v);
+        }
+        RecordMaterialBounds(mat, lo, hi);
     }
 
     private void RegisterMaterial(DecorSolvedSurface[] runs, ShaderMaterial mat)
@@ -1744,7 +1781,10 @@ public sealed partial class DecorRenderer : Node3D
         }
 
         if (_compareState.UsesThemeAtmosphere && _solution is not null)
-            ApplyAtmosphere(_lightingConfig);
+        {
+            if (!_atmosphereDeferred)
+                ApplyAtmosphere(_lightingConfig);
+        }
         else
             RestoreAtmosphere();
     }

@@ -61,6 +61,7 @@ internal sealed class LoadPrewarmer : IDisposable
     private readonly ConcurrentDictionary<string, int> _queuedTextures = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, byte> _queuedModels = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, byte> _queuedPlayerModels = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, byte> _queuedSounds = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, byte> _queuedReflectCubes = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, byte> _queuedModelMaterials = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, byte> _queuedWorldMaterials = new(StringComparer.OrdinalIgnoreCase);
@@ -101,6 +102,8 @@ internal sealed class LoadPrewarmer : IDisposable
     public ulong PreloadedBspFingerprint { get; private set; }
     public bool HasCollisionPreloadInFlight { get; private set; }
     public List<VortexArena.Engine.Simulation.ModelSurface>[]? PreloadedBspSurfaces { get; private set; }
+    private static readonly string[] s_mapEntitySoundKeys = { "noise", "noise1", "noise2", "sound" };
+
     public ParticleFont? PreloadedOriginalFont { get; private set; }
     public ParticleFont? PreloadedAuthoredFont { get; private set; }
     public MapLoader.PreparedLightmapPages? PreloadedLightmaps { get; private set; }
@@ -444,10 +447,15 @@ internal sealed class LoadPrewarmer : IDisposable
     /// weapons (Lane 1), combat sounds &amp; players (Lane 2), and projectile/gib/casing/item models (Lane 3).
     /// Enumeration runs off-thread so calling this returns immediately on the main thread.
     /// </summary>
-    public void StartMatchModelsAndSounds(bool warmAllWeapons, IEnumerable<string> initialPlayerModels)
+    public void StartMatchModelsAndSounds(
+        bool warmAllWeapons,
+        IEnumerable<string> initialPlayerModels,
+        IEnumerable<(string Model, int Skin)>? initialPlayerSkins = null)
     {
         if (_stopping) return;
         var playerList = new List<string>(initialPlayerModels);
+        var playerSkinList = initialPlayerSkins is not null ? new List<(string Model, int Skin)>(initialPlayerSkins) : null;
+        var hudTextures = new List<string>(MenuAssetWarmer.CollectHudTextures());
 
         // Increment outer + texture sub-latches synchronously BEFORE enqueueing so no waiter can observe 0
         // before child jobs enqueue. Each sub-latch triggers off-thread material warming when its textures finish.
@@ -465,8 +473,9 @@ internal sealed class LoadPrewarmer : IDisposable
 
         // Queue initial player models synchronously BEFORE enqueueing the async lane closure so
         // NetGame's post-world.boot QueuePlayerModels call never races ahead with useSubLatch:false
-        // and skips off-thread player material warming.
-        QueuePlayerModelsInternal(playerList, useSubLatch: true);
+        // and skips off-thread player material warming. Voice sounds for the initial batch are fanned out
+        // once in Lane 2 below (avoiding duplicate voice jobs per player worker).
+        QueuePlayerModelsInternal(playerList, useSubLatch: true, queueVoiceSounds: false);
 
         Enqueue(() =>
         {
@@ -474,37 +483,175 @@ internal sealed class LoadPrewarmer : IDisposable
             {
                 if (_stopping) return;
 
-                // Lane 1: Weapon models (v_ + h_ + muzzle flashes) + textures (consumed FIRST after camera.hud).
+                // Lane 1: Weapon models (v_ + h_ + droppable g_ pickups + muzzle flashes) + textures (consumed FIRST after camera.hud).
                 if (warmAllWeapons)
                 {
                     foreach (Weapon w in Weapons.All)
                     {
                         string vModel = Net.NetGame.WeaponVModelPath(w);
-                        if (string.IsNullOrEmpty(vModel))
-                            continue;
-                        string hModel = vModel.Replace("/v_", "/h_").Replace(".md3", ".iqm");
-                        QueueModelAndTextures(vModel, _weaponTexSubLatch, _weaponMaterials, PrioWeapons);
-                        if (hModel != vModel)
-                            QueueModelAndTextures(hModel, _weaponTexSubLatch, _weaponMaterials, PrioWeapons);
+                        if (!string.IsNullOrEmpty(vModel))
+                        {
+                            string hModel = vModel.Replace("/v_", "/h_").Replace(".md3", ".iqm");
+                            QueueModelAndTextures(vModel, _weaponTexSubLatch, _weaponMaterials, PrioWeapons);
+                            if (hModel != vModel)
+                                QueueModelAndTextures(hModel, _weaponTexSubLatch, _weaponMaterials, PrioWeapons);
+                        }
+                        if (!string.IsNullOrEmpty(w.ItemModel))
+                        {
+                            string gModel = w.ItemModel.Contains('/') ? w.ItemModel : "models/weapons/" + w.ItemModel;
+                            QueueModelAndTextures(gModel, _weaponTexSubLatch, _weaponMaterials, PrioWeapons);
+                        }
                     }
                     QueueModelAndTextures("models/flash.md3", _weaponTexSubLatch, _weaponMaterials, PrioWeapons);
                     QueueModelAndTextures("models/uziflash.md3", _weaponTexSubLatch, _weaponMaterials, PrioWeapons);
                 }
 
-                // Lane 2: Combat sounds (weapons/*) (consumed SECOND alongside player models).
+                // Lane 2: Combat & player-voice sounds (consumed SECOND alongside player models).
+                // When DpNative is active, warm DpSampleBank directly (including misc/*, player/*, items/*,
+                // announcer/*, ctf/*, and active player .sounds voice manifests) off-thread in parallel instead
+                // of warming Godot's unused AudioStream cache — eliminates 257-443 KB/s main-thread cn.sounds
+                // PK3 reads and first-combat sound hitches.
+                VortexArena.Game.Audio.DpSampleBank? dpBank = VortexArena.Game.Audio.DpNative.Active
+                    ? VortexArena.Game.Audio.DpNative.Bank((Func<string, AudioStream?>)_loader.LoadSound)
+                    : null;
+                var matchSamples = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 foreach (GameSound s in Sounds.All)
                 {
-                    if (string.IsNullOrEmpty(s.Sample)
-                        || !s.Sample.StartsWith("weapons/", StringComparison.OrdinalIgnoreCase))
+                    if (string.IsNullOrEmpty(s.Sample))
                         continue;
-                    string sample = s.Sample;
+                    if (dpBank is not null)
+                    {
+                        bool wanted = s.Sample.StartsWith("weapons/", StringComparison.OrdinalIgnoreCase)
+                            || s.Sample.StartsWith("misc/", StringComparison.OrdinalIgnoreCase)
+                            || s.Sample.StartsWith("player/", StringComparison.OrdinalIgnoreCase)
+                            || s.Sample.StartsWith("items/", StringComparison.OrdinalIgnoreCase)
+                            || s.Sample.StartsWith("announcer/", StringComparison.OrdinalIgnoreCase)
+                            || s.Sample.StartsWith("ctf/", StringComparison.OrdinalIgnoreCase);
+                        if (!wanted)
+                            continue;
+                        int globalCount = SoundVariantGroups.GlobalCount(s.NetName);
+                        if (globalCount > 0)
+                        {
+                            for (int gi = 1; gi <= globalCount; gi++)
+                                matchSamples.Add($"{s.Sample}{gi}.wav");
+                        }
+                        else
+                        {
+                            matchSamples.Add(s.Sample);
+                        }
+                    }
+                    else if (s.Sample.StartsWith("weapons/", StringComparison.OrdinalIgnoreCase))
+                    {
+                        matchSamples.Add(s.Sample);
+                    }
+                }
+                if (dpBank is not null)
+                {
+                    // Client debris & literal weapon/movement sounds not expanded from Sounds.All.
+                    matchSamples.Add("weapons/casings1.wav");
+                    matchSamples.Add("weapons/casings2.wav");
+                    matchSamples.Add("weapons/casings3.wav");
+                    matchSamples.Add("weapons/brass1.wav");
+                    matchSamples.Add("weapons/brass2.wav");
+                    matchSamples.Add("weapons/brass3.wav");
+                    matchSamples.Add("weapons/rocket_fly");
+                    matchSamples.Add("weapons/electro_fly");
+                    matchSamples.Add("weapons/fireball_fly");
+                    matchSamples.Add("weapons/fireball_fly2");
+                    matchSamples.Add("weapons/seeker_fly");
+                    matchSamples.Add("weapons/tag_rocket_fly");
+                    matchSamples.Add("weapons/lasergun_fire.wav");
+                    matchSamples.Add("weapons/shotgun_fire.wav");
+                    matchSamples.Add("weapons/shotgun_melee.wav");
+                    matchSamples.Add("weapons/uzi_fire.wav");
+                    matchSamples.Add("weapons/grenade_fire.wav");
+                    matchSamples.Add("weapons/grenade_impact.wav");
+                    matchSamples.Add("weapons/grenade_det.wav");
+                    matchSamples.Add("weapons/electro_fire.wav");
+                    matchSamples.Add("weapons/electro_fire2.wav");
+                    matchSamples.Add("weapons/electro_bounce.wav");
+                    matchSamples.Add("weapons/electro_impact.wav");
+                    matchSamples.Add("weapons/electro_impact_combo.wav");
+                    matchSamples.Add("weapons/crylink_fire.wav");
+                    matchSamples.Add("weapons/crylink_fire2.wav");
+                    matchSamples.Add("weapons/crylink_impact.wav");
+                    matchSamples.Add("weapons/crylink_impact2.wav");
+                    matchSamples.Add("weapons/nexfire.wav");
+                    matchSamples.Add("weapons/neximpact.wav");
+                    matchSamples.Add("weapons/nexcharge.wav");
+                    matchSamples.Add("weapons/minstanexfire.wav");
+                    matchSamples.Add("weapons/hagar_fire.wav");
+                    matchSamples.Add("weapons/hagar_beep.wav");
+                    matchSamples.Add("weapons/hagar_load.wav");
+                    matchSamples.Add("weapons/rocket_fire.wav");
+                    matchSamples.Add("weapons/rocket_det.wav");
+                    matchSamples.Add("weapons/rocket_impact.wav");
+                    matchSamples.Add("weapons/rocket_mode.wav");
+                    matchSamples.Add("weapons/fireball_fire.wav");
+                    matchSamples.Add("weapons/fireball_fire2.wav");
+                    matchSamples.Add("weapons/fireball_impact2.wav");
+                    matchSamples.Add("weapons/fireball_prefire2.wav");
+                    matchSamples.Add("weapons/flac_fire.wav");
+                    matchSamples.Add("weapons/flacexp3.wav");
+                    matchSamples.Add("weapons/campingrifle_fire.wav");
+                    matchSamples.Add("weapons/campingrifle_fire2.wav");
+                    matchSamples.Add("weapons/mine_fire.wav");
+                    matchSamples.Add("weapons/mine_det.wav");
+                    matchSamples.Add("weapons/mine_exp.wav");
+                    matchSamples.Add("weapons/mine_stick.wav");
+                    matchSamples.Add("weapons/mine_trigger.wav");
+                    matchSamples.Add("weapons/mortar_stick.wav");
+                    matchSamples.Add("weapons/hook_fire.wav");
+                    matchSamples.Add("weapons/hook_impact.wav");
+                    matchSamples.Add("weapons/hookbomb_fire.wav");
+                    matchSamples.Add("weapons/seeker_fire.wav");
+                    matchSamples.Add("weapons/seekerexp1.wav");
+                    matchSamples.Add("weapons/seekerexp2.wav");
+                    matchSamples.Add("weapons/seekerexp3.wav");
+                    matchSamples.Add("weapons/strength_fire.wav");
+                    matchSamples.Add("weapons/dryfire.wav");
+                    matchSamples.Add("weapons/reload.wav");
+                    matchSamples.Add("weapons/arc_loop.wav");
+                    matchSamples.Add("weapons/arc_loop_overheat.wav");
+                    matchSamples.Add("weapons/arc_stop.wav");
+                    matchSamples.Add("porto/create.wav");
+                    matchSamples.Add("porto/fire.wav");
+                    matchSamples.Add("porto/unsupported.wav");
+                    matchSamples.Add("misc/jumppad.wav");
+                    matchSamples.Add("misc/teleport.wav");
+                    matchSamples.Add("misc/trigger1.wav");
+                    matchSamples.Add("misc/secret.wav");
+                    matchSamples.Add("misc/mediumhealth.wav");
+                    matchSamples.Add("misc/decreasevalue.wav");
+                    matchSamples.Add("misc/poweroff.wav");
+                    matchSamples.Add("misc/shield_respawn.wav");
+                    matchSamples.Add("player/jump.wav");
+
+                    if (playerSkinList is { Count: > 0 })
+                        PlayerSoundResolver.CollectVoiceSamples(playerSkinList, matchSamples, includeDefault: true);
+                    else
+                        PlayerSoundResolver.CollectVoiceSamples(playerList, matchSamples, includeDefault: true);
+                }
+
+                foreach (string sample in matchSamples)
+                {
+                    if (!_queuedSounds.TryAdd(sample, 0))
+                        continue;
+                    if (dpBank is not null && dpBank.IsCached(sample))
+                        continue;
+                    string sPath = sample;
                     _soundsAndPlayersTexSubLatch.Add();
                     Enqueue(() =>
                     {
                         try
                         {
                             if (!_stopping)
-                                _loader.WarmSoundOffThread(sample);
+                            {
+                                if (dpBank is not null)
+                                    dpBank.Get(sPath, forPlay: false);
+                                else
+                                    _loader.WarmSoundOffThread(sPath);
+                            }
                         }
                         finally { _soundsAndPlayersTexSubLatch.Done(); }
                     }, PrioPlayers);
@@ -532,6 +679,8 @@ internal sealed class LoadPrewarmer : IDisposable
                 }
                 foreach (string m in renderModels)
                     QueueModelAndTextures(m, _renderTexSubLatch, _itemMaterials, PrioItems);
+                for (int i = 0; i < hudTextures.Count; i++)
+                    QueueTexture(hudTextures[i], _renderTexSubLatch, PrioItems);
             }
             finally
             {
@@ -543,12 +692,42 @@ internal sealed class LoadPrewarmer : IDisposable
     }
 
     /// <summary>Queue additional player models (skeletal parse + textures) onto Lane 2.</summary>
-    public void QueuePlayerModels(IEnumerable<string> playerModels)
-        => QueuePlayerModelsInternal(playerModels, useSubLatch: false);
+    public void QueuePlayerModels(IEnumerable<string> playerModels, IEnumerable<(string Model, int Skin)>? playerSkins = null)
+        => QueuePlayerModelsInternal(playerModels, useSubLatch: false, queueVoiceSounds: true, playerSkins: playerSkins);
 
-    private void QueuePlayerModelsInternal(IEnumerable<string> playerModels, bool useSubLatch)
+    private void QueuePlayerModelsInternal(
+        IEnumerable<string> playerModels,
+        bool useSubLatch,
+        bool queueVoiceSounds,
+        IEnumerable<(string Model, int Skin)>? playerSkins = null)
     {
         PhaseLatch latch = useSubLatch ? _soundsAndPlayersTexSubLatch : _soundsAndPlayersLatch;
+        VortexArena.Game.Audio.DpSampleBank? dpBank = VortexArena.Game.Audio.DpNative.Active
+            ? VortexArena.Game.Audio.DpNative.Bank((Func<string, AudioStream?>)_loader.LoadSound)
+            : null;
+        if (queueVoiceSounds && dpBank is not null && playerSkins is not null)
+        {
+            var extraSkins = new List<(string Model, int Skin)>(playerSkins);
+            if (extraSkins.Count > 0)
+            {
+                latch.Add();
+                Enqueue(() =>
+                {
+                    try
+                    {
+                        if (_stopping) return;
+                        var voiceSamples = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        PlayerSoundResolver.CollectVoiceSamples(extraSkins, voiceSamples, includeDefault: false);
+                        foreach (string vs in voiceSamples)
+                        {
+                            if (!_stopping && _queuedSounds.TryAdd(vs, 0) && !dpBank.IsCached(vs))
+                                dpBank.Get(vs, forPlay: false);
+                        }
+                    }
+                    finally { latch.Done(); }
+                }, PrioPlayers);
+            }
+        }
         foreach (string m in playerModels)
         {
             if (string.IsNullOrEmpty(m) || !_queuedPlayerModels.TryAdd(m, 0))
@@ -560,6 +739,16 @@ internal sealed class LoadPrewarmer : IDisposable
                 try
                 {
                     if (_stopping) return;
+                    if (queueVoiceSounds && dpBank is not null && playerSkins is null)
+                    {
+                        var voiceSamples = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        PlayerSoundResolver.CollectVoiceSamples(new[] { modelPath }, voiceSamples, includeDefault: false);
+                        foreach (string vs in voiceSamples)
+                        {
+                            if (!_stopping && _queuedSounds.TryAdd(vs, 0) && !dpBank.IsCached(vs))
+                                dpBank.Get(vs, forPlay: false);
+                        }
+                    }
                     AssetLoader.SkeletalModelParse? parse = _loader.ParseSkeletalModel(modelPath, 0);
                     if (parse is null) return;
                     foreach (string mat in AssetLoader.EffectiveMaterials(parse))
@@ -718,10 +907,13 @@ internal sealed class LoadPrewarmer : IDisposable
                         QueueReflectCube(cubeName, _mapTexSubLatch, PrioMap);
 
                     // Prewarm static map entity models (misc_gamemodel props, misc_breakablemodel + debris gibs,
-                    // etc.) in parallel so BuildItemWarmupInstances and mid-match barrel breaks never stall
-                    // decoding/compressing textures synchronously on the main thread.
+                    // etc.) and map entity ambient sounds (target_speaker / misc_sound / door / jumppad noise)
+                    // in parallel so first sight / first trigger never stalls decoding synchronously on main.
                     if (bsp.Entities is { Count: > 0 })
                     {
+                        VortexArena.Game.Audio.DpSampleBank? mapDpBank = VortexArena.Game.Audio.DpNative.Active
+                            ? VortexArena.Game.Audio.DpNative.Bank((Func<string, AudioStream?>)_loader.LoadSound)
+                            : null;
                         for (int ei = 0; ei < bsp.Entities.Count; ei++)
                         {
                             if (_stopping) break;
@@ -740,6 +932,31 @@ internal sealed class LoadPrewarmer : IDisposable
                                     if (_stopping) break;
                                     if (tok[0] != '*' && tok.IndexOf("player", StringComparison.OrdinalIgnoreCase) < 0)
                                         QueueModelAndTextures(tok, _renderAssetsLatch, _itemMaterials, PrioItems);
+                                }
+                            }
+                            if (mapDpBank is not null)
+                            {
+                                foreach (string skey in s_mapEntitySoundKeys)
+                                {
+                                    if (!ent.TryGetValue(skey, out string? rawSnd) || string.IsNullOrWhiteSpace(rawSnd))
+                                        continue;
+                                    string snd = rawSnd.Trim();
+                                    if (snd.Length == 0 || snd[0] == '*'
+                                        || snd.IndexOf("cdtracks", StringComparison.OrdinalIgnoreCase) >= 0)
+                                        continue;
+                                    if (!_queuedSounds.TryAdd(snd, 0) || mapDpBank.IsCached(snd))
+                                        continue;
+                                    string capturedSnd = snd;
+                                    _mapTexSubLatch.Add();
+                                    Enqueue(() =>
+                                    {
+                                        try
+                                        {
+                                            if (!_stopping)
+                                                mapDpBank.Get(capturedSnd, forPlay: false);
+                                        }
+                                        finally { _mapTexSubLatch.Done(); }
+                                    }, PrioMap);
                                 }
                             }
                         }

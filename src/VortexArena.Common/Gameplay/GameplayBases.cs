@@ -227,6 +227,10 @@ public abstract partial class Weapon : IRegistered
     /// </summary>
     public virtual bool? BotAimAccurate() => true;
 
+    /// <summary>True for weapons that override <see cref="BotWantsDetonate"/> (Devastator, MineLayer) so
+    /// <c>BotBrain</c> skips enumerating all players every bot tick for the other ~20 weapons.</summary>
+    public virtual bool SupportsBotDetonate => false;
+
     /// <summary>
     /// QC <c>wr_aim</c>'s auto-detonation decision (the skill ≥ 2 block of devastator.qc:360-450): decide whether
     /// the bot should press SECONDARY this frame to remote-detonate its in-flight projectiles, by predicting the

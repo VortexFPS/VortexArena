@@ -207,12 +207,32 @@ foreach ($c in ($presetCvars + $Cvar)) {
     if ($parts.Count -eq 2) { $exeArgs += @("--cvar", $parts[0], $parts[1]) }
 }
 Write-Host ">>> [$Label] $exe $($exeArgs -join ' ')"
-$proc = Start-Process -FilePath $exe -ArgumentList $exeArgs -WorkingDirectory $workDir `
-    -RedirectStandardOutput $stdout -PassThru
-$null = $proc | Wait-Process -Timeout ($Secs + 90) -ErrorAction SilentlyContinue
-if (-not $proc.HasExited) {
-    Write-Warning "self-quit did not fire - killing the process"
-    Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+$gpuLog = Join-Path $outDir "perf_${Label}_gpu.csv"
+Remove-Item -LiteralPath $gpuLog -Force -ErrorAction SilentlyContinue
+$gpuProc = $null
+$nvsmi = Get-Command "nvidia-smi" -ErrorAction SilentlyContinue
+if ($null -ne $nvsmi -and $env:PERF_GPU_TELEMETRY -ne "0") {
+    $gpuIdx = if ($env:PERF_GPU_INDEX) { $env:PERF_GPU_INDEX } else { "0" }
+    try {
+        $gpuProc = Start-Process -FilePath $nvsmi.Source `
+            -ArgumentList "-i $gpuIdx --query-gpu=clocks.current.graphics,clocks.max.graphics,pstate,utilization.gpu --format=csv,noheader,nounits -l 1" `
+            -RedirectStandardOutput $gpuLog -WindowStyle Hidden -PassThru
+    } catch {
+        $gpuProc = $null
+    }
+}
+try {
+    $proc = Start-Process -FilePath $exe -ArgumentList $exeArgs -WorkingDirectory $workDir `
+        -RedirectStandardOutput $stdout -PassThru
+    $null = $proc | Wait-Process -Timeout ($Secs + 90) -ErrorAction SilentlyContinue
+    if (-not $proc.HasExited) {
+        Write-Warning "self-quit did not fire - killing the process"
+        Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+    }
+} finally {
+    if ($null -ne $gpuProc -and -not $gpuProc.HasExited) {
+        Stop-Process -Id $gpuProc.Id -Force -ErrorAction SilentlyContinue
+    }
 }
 Start-Sleep -Seconds 2   # let the session-log writer thread flush + close
 
@@ -262,5 +282,8 @@ if ($null -eq $py) { Write-Warning "python not found - session files: $($new.Ful
 
 $reportArgs = @((Join-Path $root "tools\perf-report.py"), $new.FullName,
                 "--json", (Join-Path $outDir "perf_$Label.json"))
+if ((Test-Path -LiteralPath $gpuLog) -and ((Get-Item -LiteralPath $gpuLog).Length -gt 0)) {
+    $reportArgs += @("--gpu-telemetry", $gpuLog)
+}
 if ($Baseline -ne "") { $reportArgs += @("--diff", $Baseline) }
 & $py.Source @reportArgs

@@ -405,6 +405,9 @@ public sealed class GameWorld
     /// </summary>
     public Func<string, string?>? ConfigReader { get; set; }
 
+    /// <summary>Look up an installed character without opening or parsing its binary data on the sim thread.</summary>
+    public Func<string, bool>? PlayerAssetExists { get; set; }
+
     /// <summary>
     /// Optional reader for any game file, called from background threads. With it the server simulates the ragdolls of dead
     /// players (<see cref="PlayerRagdolls"/>), for which it needs their models.
@@ -3625,14 +3628,17 @@ public sealed class GameWorld
         // follow-spectator inherits the feedback of the player they are watching. Pass 2 clears every client's
         // accumulators. Fusing them would let whichever player is iterated first consume the banked damage —
         // a spectator would silently steal their spectatee's own hit sound.
-        foreach (Player p in Clients.Players)
+        IReadOnlyList<Player> endPlayers = Clients.Players;
+        for (int i = 0, n = endPlayers.Count; i < n; i++)
         {
+            Player p = endPlayers[i];
             Player source = p.Spectatee ?? p;
             VortexArena.Common.Gameplay.Damage.DamageSystem.StampHitSoundStats(p, source, Time);
         }
         if (_ragdolls is not null) _ragdolls.Most = (int)Cvars.Float("g_ragdolls");
-        foreach (Player p in Clients.Players)
+        for (int i = 0, n = endPlayers.Count; i < n; i++)
         {
+            Player p = endPlayers[i];
             VortexArena.Common.Gameplay.Damage.DamageSystem.ClearHitSoundAccumulators(p);
             PlayerBody.FinishDeathFrame(p);
             _ragdolls?.EndTick(p);

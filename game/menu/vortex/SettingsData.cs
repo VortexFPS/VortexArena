@@ -63,6 +63,7 @@ public sealed partial class SettingsPage
         S.Group("Menu"),
         S.Choice("Menu background", Stage.MenuStage.QualityCvar, "The battle behind this menu. Still pictures cost nothing. The others draw it live, with more light and shadow the higher they are.",
             ("Still pictures", "0"), ("Low", "1"), ("Medium", "2"), ("High", "3")),
+        S.Toggle("Keep 3D menu loaded in matches", "menu_stage_keep_warm", "The menu is there at once when a match ends, for about 500 MB of video memory during it. Off frees that memory and loads the menu again afterwards.").If(Stage.MenuStage.QualityCvar),
     };
 
     private static Control Greys() => Strip(8, i => { float v = i * 0.035f + (i > 4 ? (i - 4) * 0.25f : 0f); return new Color(v, v, v); });
@@ -192,6 +193,7 @@ public sealed partial class SettingsPage
             S.Group("In a match"),
             S.Choice("Hit sound", "cl_hitsound", "A click when your shot lands. Its pitch can follow how much damage you did.", ("Off", "0"), ("Always the same", "1"), ("Lower for more", "2"), ("Higher for more", "3")),
             S.Toggle("Chat sound", "con_chatsound", "A beep when somebody writes."),
+            S.Toggle("Chat mention chime", "con_chatsound_mention", "A chime of its own when somebody writes @ and your name.").If("con_chatsound"),
             S.Choice("Time warnings", "cl_announcer_maptime", "The announcer says how long is left.", ("Off", "0"), ("One minute", "1"), ("Five minutes", "2"), ("Both", "3")),
         };
     }

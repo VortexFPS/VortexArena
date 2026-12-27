@@ -115,6 +115,11 @@ public sealed partial class ShellCasings : Node3D
         FadeShaderBySource.AddOrUpdate(source, new FadeShaderEntry(entry));
     }
 
+    /// <summary>Return the cached alpha-fade shader variant for <paramref name="source"/> so
+    /// <see cref="GpuWarmPass"/> can compile its <c>MultiMesh(UseColors=true)</c> pipeline during map load.</summary>
+    internal static Shader? GetWarmupFadeShader(Shader source)
+        => source is not null ? ResolveFadeShader(source)?.Variant : null;
+
     /// <summary>One simulated casing (pure data — no node, no allocation).</summary>
     private struct Casing
     {
@@ -262,10 +267,13 @@ public sealed partial class ShellCasings : Node3D
             SoundHook?.Invoke(RandomImpactSound(c.Kind), impact.Origin);
     }
 
+    private static readonly string[] ShellSounds = { "weapons/casings1.wav", "weapons/casings2.wav", "weapons/casings3.wav" };
+    private static readonly string[] BrassSounds = { "weapons/brass1.wav", "weapons/brass2.wav", "weapons/brass3.wav" };
+
     private static string RandomImpactSound(CasingKind kind)
     {
-        int n = GD.RandRange(1, 3);
-        return kind == CasingKind.Shell ? $"weapons/casings{n}.wav" : $"weapons/brass{n}.wav";
+        int i = GD.RandRange(0, 2);
+        return kind == CasingKind.Shell ? ShellSounds[i] : BrassSounds[i];
     }
 
     // ------------------------------------------------------------------------------------------------

@@ -83,6 +83,13 @@ share one machine, so run only one such job at a time.
 - **Within your own job,** start at most the clients the scenario needs (a server and two clients), and
   stop every process you started, Xvfb included, when the job ends or fails.
 - Builds, unit tests and headless scripts that start no game client may run alongside.
+- **Interactive Windows launches from agent sessions:** never launch `VortexArena.exe` with fire-and-forget
+  `Start-Process` or a bare GUI `.exe` invocation inside a normal (non-daemon) shell call — when that shell
+  exits, Windows's Job Object (`KILL_ON_JOB_CLOSE`) silently kills the game seconds later with no crash log.
+  Use a persistent daemon command (`IsDaemon: true` running `.\vx.cmd run --no-build-check` or
+  `Start-Process -Wait`), or launch detached outside the shell's job/timeout limit on harnesses without daemon
+  mode. Always verify in a separate follow-up `Get-Process VortexArena` check that the PID is still alive,
+  `Responding: True`, and showing a window before reporting it as launched.
 
 Why: on 2026-11-19 several sessions ran parity probes at once on a 15 GB Linux host. The kernel killed
 game clients for memory 14 times, and each kill took down the Tasual host and every agent session on it.

@@ -46,6 +46,19 @@ public static class CsqcModelLod
     }
 
     /// <summary>
+    /// <see cref="SelectLodIndex"/> for a model that is drawn at level <paramref name="now"/>: it goes back to a finer
+    /// one only once it is an eighth nearer, or somebody strafing along the border would switch every few frames.
+    /// <paramref name="distance"/> already holds the zoom.
+    /// </summary>
+    public static int NextLodIndex(int now, int detailReduction, float distance, float dist1, float dist2)
+    {
+        int level = SelectLodIndex(detailReduction, distance, viewZoom: 1f, viewQuality: 1f, dist1, dist2);
+        return level < now
+            ? Math.Min(now, SelectLodIndex(detailReduction, distance * 1.125f, viewZoom: 1f, viewQuality: 1f, dist1, dist2))
+            : level;
+    }
+
+    /// <summary>
     /// QC strcat-based <c>_lodN</c> name derivation (csqcmodel_hooks.qc:46/55):
     /// <c>strcat(substring(model, 0, strlen-4), "_lodN", substring(model, -4, 4))</c>. Inserts <c>_lodN</c>
     /// before the (3-letter, dot-prefixed) extension: <c>models/player/erebus.iqm</c> → <c>models/player/erebus_lod1.iqm</c>.

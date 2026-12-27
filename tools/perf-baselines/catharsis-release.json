@@ -1,1924 +1,265 @@
 {
- "session": "session-20260706-200744",
- "log": "C:\\Users\\Bryan\\Projects\\Xonotic\\VortexArena\\.claude\\worktrees\\sweet-chaum-b1d580\\_scratch\\perf-userdir\\logs\\session-20260706-200744.log",
- "frames": 15152,
- "duration_s": 172.031,
- "avg_fps": 168.53090259687968,
- "p50_ms": 5.36,
- "p95_ms": 8.33,
- "p99_ms": 12.5,
- "p999_ms": 100.0,
- "low1_fps": 80.0,
- "low01_fps": 10.0,
- "max_ms": 190.06,
- "hitch_time_ms": 4806.91,
- "slow_frames": 184,
+ "session": "session-20261226-100815-p81860",
+ "log": "C:\\Users\\Bryan\\.tasual\\worktrees\\vortexarena\\perf-windows-perf-baselines\\_scratch\\perf-userdir\\logs\\session-20261226-100815-p81860.log",
+ "frames": 99716,
+ "duration_s": 89.145,
+ "avg_fps": 1118.4129653174887,
+ "p50_ms": 0.79,
+ "p95_ms": 1.35,
+ "p99_ms": 1.8,
+ "p999_ms": 3.39,
+ "low1_fps": 555.5555555555555,
+ "low01_fps": 294.9852507374631,
+ "max_ms": 790.65,
+ "hitch_time_ms": 2396.41,
+ "slow_frames": 15,
  "slow_cut_ms": 12.0,
+ "util_proc": 0.42028161538868763,
+ "util_rcpu": 0.3119234423915706,
+ "util_rest": 0.27745863321133335,
+ "util_gpu_busy": 0.40390706526176756,
  "old_schema": false,
+ "first_bot_spawn": {
+  "frame": 618,
+  "ms": 13.81,
+  "stream_build_ms": 0.0
+ },
  "top_offenders": [
   [
+   "stream.upload",
+   1294.51
+  ],
+  [
    "iqm.mesh",
-   1527.7899999999997
-  ],
-  [
-   "ng.process",
-   1473.3600000000006
-  ],
-  [
-   "particles.cpu",
-   960.5500000000002
+   786.5400000000001
   ],
   [
    "proc:other",
-   442.59
+   147.48
   ],
   [
-   "stream.predecode",
-   148.73000000000002
+   "ng.process",
+   80.11000000000001
   ],
   [
-   "iqm.anims",
-   120.18
+   "net.send",
+   35.32
   ],
   [
    "cev.process",
-   88.14
+   23.76
+  ],
+  [
+   "sim.start",
+   14.84
   ],
   [
    "stream.build",
-   19.36
+   13.850000000000001
   ]
  ],
- "alloc_total_mb": 2109.6240234375,
+ "alloc_total_mb": 1908.4931640625,
  "alloc_storms": [
   {
-   "t": 11.708,
-   "mb": 403.8603515625,
-   "top1": "iqm.mesh",
-   "gc2": 2
+   "t": 2.413,
+   "mb": 833.958984375,
+   "top1": "stream.upload",
+   "gc2": 3
   },
   {
-   "t": 5.523,
-   "mb": 277.2587890625,
-   "top1": "proc:other",
-   "gc2": 2
+   "t": 3.297,
+   "mb": 402.7216796875,
+   "top1": "stream.upload",
+   "gc2": 1
   },
   {
-   "t": 1.43,
-   "mb": 104.05078125,
-   "top1": "proc:other",
-   "gc2": 2
-  },
-  {
-   "t": 23.685,
-   "mb": 48.462890625,
-   "top1": "ng.process",
-   "gc2": 0
-  },
-  {
-   "t": 23.634,
-   "mb": 41.294921875,
-   "top1": "ng.process",
-   "gc2": 0
-  },
-  {
-   "t": 15.073,
-   "mb": 33.9970703125,
-   "top1": "iqm.mesh",
-   "gc2": 0
-  },
-  {
-   "t": 16.494,
-   "mb": 17.376953125,
-   "top1": "iqm.mesh",
-   "gc2": 0
-  },
-  {
-   "t": 28.107,
-   "mb": 16.2666015625,
-   "top1": "stream.predecode",
-   "gc2": 0
-  },
-  {
-   "t": 24.18,
-   "mb": 16.0703125,
-   "top1": "stream.predecode",
-   "gc2": 0
-  },
-  {
-   "t": 15.892,
-   "mb": 12.060546875,
+   "t": 3.346,
+   "mb": 169.0830078125,
    "top1": "iqm.mesh",
    "gc2": 0
   }
  ],
  "gc": {
-  "gc0": 205,
-  "gc1": 61,
-  "gc2": 7
+  "gc0": 120,
+  "gc1": 44,
+  "gc2": 5
  },
- "gc_pause_ms": 838.38,
- "pipe_total": 127,
+ "gc_pause_ms": 350.12,
+ "pipe_total": 364,
  "pipe_sync": [
   {
-   "t": 11.708,
-   "n": 41,
-   "ms": 151.74
+   "t": 3.297,
+   "n": 37,
+   "ms": 790.65
   },
   {
-   "t": 15.892,
-   "n": 5,
-   "ms": 40.11
+   "t": 3.346,
+   "n": 156,
+   "ms": 787.33
   },
   {
-   "t": 16.123,
-   "n": 2,
-   "ms": 69.83
-  },
-  {
-   "t": 17.408,
-   "n": 1,
-   "ms": 154.28
-  },
-  {
-   "t": 20.976,
-   "n": 4,
-   "ms": 104.34
-  },
-  {
-   "t": 21.169,
-   "n": 4,
-   "ms": 70.3
-  },
-  {
-   "t": 21.184,
+   "t": 3.497,
    "n": 3,
-   "ms": 33.33
+   "ms": 24.55
   },
   {
-   "t": 23.6,
-   "n": 1,
-   "ms": 43.97
+   "t": 19.075,
+   "n": 2,
+   "ms": 11.1
   },
   {
-   "t": 45.432,
-   "n": 1,
-   "ms": 8.33
-  },
-  {
-   "t": 46.16,
-   "n": 1,
-   "ms": 18.31
-  },
-  {
-   "t": 46.529,
-   "n": 1,
-   "ms": 6.04
-  },
-  {
-   "t": 50.242,
-   "n": 1,
-   "ms": 8.33
+   "t": 23.21,
+   "n": 2,
+   "ms": 0.71
   }
  ],
- "draws_p50": 433.0,
+ "draws_p50": 47.0,
  "postload_secs": 20.0,
  "postload": {
-  "frames": 15132,
-  "duration_s": 153.226,
-  "avg_fps": 171.55227486456474,
-  "p50_ms": 5.36,
-  "p95_ms": 8.33,
-  "p99_ms": 12.5,
-  "p999_ms": 45.8,
-  "low1_fps": 80.0,
-  "low01_fps": 21.83406113537118,
-  "max_ms": 181.99,
-  "hitch_time_ms": 3211.92,
-  "slow_frames": 167,
+  "frames": 82252,
+  "duration_s": 70.258,
+  "avg_fps": 1170.0155562054695,
+  "p50_ms": 0.78,
+  "p95_ms": 1.32,
+  "p99_ms": 1.73,
+  "p999_ms": 2.67,
+  "low1_fps": 578.0346820809249,
+  "low01_fps": 374.53183520599254,
+  "max_ms": 19.3,
+  "hitch_time_ms": 44.1,
+  "slow_frames": 3,
   "slow_cut_ms": 12.0,
-  "draws_p50": 433.0,
+  "util_proc": 0.40895153223502956,
+  "util_rcpu": 0.32263265733446067,
+  "util_rest": 0.2771492485339955,
+  "util_gpu_busy": 0.4267558199212745,
+  "draws_p50": 50.0,
   "census": {
-   "PIPELINE-COMPILE": 3,
-   "CPU-LOGIC": 125,
-   "MIXED": 105,
-   "ASSET-BUILD": 2,
-   "GC-PAUSE": 2,
-   "EXTERNAL": 3,
-   "VSYNC/PRESENT": 4,
-   "GPU-BOUND": 25
+   "CPU-LOGIC": 3,
+   "VSYNC/PRESENT": 2
   },
-  "recovery": 43
+  "recovery": 0
  },
  "logdata": {
   "events": [
    {
-    "t": 23.6,
-    "cls": "PIPELINE-COMPILE",
-    "ms": 44.0,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 23.6,
+    "t": 4.2,
     "cls": "CPU-LOGIC",
-    "ms": 13.6,
+    "ms": 13.8,
     "n": 1,
     "rec": false
    },
    {
-    "t": 23.7,
-    "cls": "MIXED",
-    "ms": 42.1,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 23.7,
+    "t": 4.5,
     "cls": "CPU-LOGIC",
-    "ms": 41.1,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 23.7,
-    "cls": "MIXED",
-    "ms": 20.0,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 23.7,
-    "cls": "VSYNC/PRESENT",
-    "ms": 20.0,
-    "n": 1,
-    "rec": true
-   },
-   {
-    "t": 23.8,
-    "cls": "VSYNC/PRESENT",
-    "ms": 20.0,
-    "n": 1,
-    "rec": true
-   },
-   {
-    "t": 23.8,
-    "cls": "MIXED",
-    "ms": 20.0,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 23.8,
-    "cls": "VSYNC/PRESENT",
-    "ms": 20.0,
-    "n": 1,
-    "rec": true
-   },
-   {
-    "t": 23.8,
-    "cls": "VSYNC/PRESENT",
-    "ms": 20.0,
-    "n": 3,
-    "rec": true
-   },
-   {
-    "t": 23.8,
-    "cls": "MIXED",
-    "ms": 20.0,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 23.8,
-    "cls": "MIXED",
-    "ms": 20.0,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 23.8,
-    "cls": "VSYNC/PRESENT",
-    "ms": 20.0,
-    "n": 1,
-    "rec": true
-   },
-   {
-    "t": 23.9,
-    "cls": "VSYNC/PRESENT",
-    "ms": 20.0,
-    "n": 1,
-    "rec": true
-   },
-   {
-    "t": 23.9,
-    "cls": "MIXED",
-    "ms": 14.0,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 23.9,
-    "cls": "CPU-LOGIC",
-    "ms": 14.5,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 23.9,
-    "cls": "CPU-LOGIC",
-    "ms": 14.5,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 23.9,
-    "cls": "VSYNC/PRESENT",
-    "ms": 11.1,
-    "n": 1,
-    "rec": true
-   },
-   {
-    "t": 23.9,
-    "cls": "CPU-LOGIC",
-    "ms": 11.1,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 24.0,
-    "cls": "MIXED",
-    "ms": 11.1,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 24.0,
-    "cls": "MIXED",
-    "ms": 11.1,
+    "ms": 26.3,
     "n": 2,
     "rec": false
    },
    {
-    "t": 24.0,
-    "cls": "VSYNC/PRESENT",
-    "ms": 11.1,
-    "n": 1,
-    "rec": true
-   },
-   {
-    "t": 24.0,
-    "cls": "MIXED",
-    "ms": 11.1,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 24.0,
-    "cls": "VSYNC/PRESENT",
-    "ms": 11.1,
-    "n": 1,
-    "rec": true
-   },
-   {
-    "t": 24.0,
-    "cls": "VSYNC/PRESENT",
-    "ms": 11.1,
-    "n": 1,
-    "rec": true
-   },
-   {
-    "t": 24.0,
-    "cls": "CPU-LOGIC",
-    "ms": 11.1,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 24.0,
-    "cls": "CPU-LOGIC",
-    "ms": 11.1,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 24.0,
-    "cls": "MIXED",
-    "ms": 11.1,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 24.1,
-    "cls": "VSYNC/PRESENT",
-    "ms": 11.1,
-    "n": 1,
-    "rec": true
-   },
-   {
-    "t": 24.1,
-    "cls": "MIXED",
-    "ms": 11.1,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 24.1,
-    "cls": "MIXED",
-    "ms": 11.1,
-    "n": 3,
-    "rec": false
-   },
-   {
-    "t": 24.1,
-    "cls": "CPU-LOGIC",
-    "ms": 10.0,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 24.1,
-    "cls": "CPU-LOGIC",
-    "ms": 10.0,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 24.1,
-    "cls": "MIXED",
-    "ms": 9.1,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 24.1,
-    "cls": "CPU-LOGIC",
-    "ms": 8.4,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 24.2,
-    "cls": "CPU-LOGIC",
-    "ms": 10.0,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 24.2,
-    "cls": "ASSET-BUILD",
-    "ms": 10.0,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 24.2,
-    "cls": "MIXED",
-    "ms": 10.0,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 24.2,
-    "cls": "CPU-LOGIC",
-    "ms": 10.0,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 24.2,
-    "cls": "MIXED",
-    "ms": 10.0,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 24.2,
-    "cls": "MIXED",
-    "ms": 10.0,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 24.2,
-    "cls": "CPU-LOGIC",
-    "ms": 9.1,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 24.2,
-    "cls": "MIXED",
-    "ms": 9.1,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 24.2,
-    "cls": "MIXED",
-    "ms": 9.1,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 24.2,
-    "cls": "GC-PAUSE",
-    "ms": 9.1,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 24.3,
-    "cls": "CPU-LOGIC",
-    "ms": 9.1,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 24.3,
-    "cls": "MIXED",
-    "ms": 9.1,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 24.3,
-    "cls": "MIXED",
-    "ms": 9.1,
-    "n": 2,
-    "rec": false
-   },
-   {
-    "t": 24.3,
-    "cls": "VSYNC/PRESENT",
-    "ms": 9.1,
-    "n": 1,
-    "rec": true
-   },
-   {
-    "t": 24.3,
-    "cls": "MIXED",
-    "ms": 9.1,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 24.5,
-    "cls": "MIXED",
-    "ms": 9.1,
-    "n": 3,
-    "rec": false
-   },
-   {
-    "t": 24.5,
-    "cls": "CPU-LOGIC",
-    "ms": 8.3,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 24.5,
-    "cls": "MIXED",
-    "ms": 8.3,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 24.5,
-    "cls": "MIXED",
-    "ms": 8.3,
-    "n": 2,
-    "rec": false
-   },
-   {
-    "t": 24.5,
-    "cls": "CPU-LOGIC",
-    "ms": 8.3,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 24.6,
-    "cls": "CPU-LOGIC",
-    "ms": 8.3,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 24.6,
-    "cls": "MIXED",
-    "ms": 8.3,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 26.0,
-    "cls": "CPU-LOGIC",
-    "ms": 8.3,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 27.7,
-    "cls": "CPU-LOGIC",
-    "ms": 8.3,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 27.8,
-    "cls": "CPU-LOGIC",
-    "ms": 8.3,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 27.8,
-    "cls": "VSYNC/PRESENT",
-    "ms": 8.3,
-    "n": 1,
-    "rec": true
-   },
-   {
-    "t": 27.8,
-    "cls": "MIXED",
-    "ms": 8.3,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 27.9,
-    "cls": "VSYNC/PRESENT",
-    "ms": 8.3,
-    "n": 1,
-    "rec": true
-   },
-   {
-    "t": 27.9,
-    "cls": "MIXED",
-    "ms": 8.2,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 28.1,
-    "cls": "MIXED",
-    "ms": 8.3,
-    "n": 4,
-    "rec": false
-   },
-   {
-    "t": 28.1,
-    "cls": "CPU-LOGIC",
-    "ms": 12.1,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 28.1,
-    "cls": "CPU-LOGIC",
-    "ms": 12.1,
-    "n": 6,
-    "rec": false
-   },
-   {
-    "t": 28.1,
-    "cls": "MIXED",
-    "ms": 8.3,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 28.2,
-    "cls": "CPU-LOGIC",
-    "ms": 8.3,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 28.2,
-    "cls": "ASSET-BUILD",
-    "ms": 8.3,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 28.2,
-    "cls": "CPU-LOGIC",
-    "ms": 8.3,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 28.2,
-    "cls": "CPU-LOGIC",
-    "ms": 8.3,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 28.2,
-    "cls": "MIXED",
-    "ms": 8.3,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 28.2,
-    "cls": "CPU-LOGIC",
-    "ms": 8.3,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 28.2,
-    "cls": "CPU-LOGIC",
-    "ms": 8.3,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 28.2,
-    "cls": "MIXED",
-    "ms": 8.3,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 28.2,
-    "cls": "CPU-LOGIC",
-    "ms": 9.3,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 28.4,
-    "cls": "CPU-LOGIC",
-    "ms": 17.0,
-    "n": 9,
-    "rec": false
-   },
-   {
-    "t": 28.4,
-    "cls": "MIXED",
-    "ms": 10.0,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 28.4,
-    "cls": "MIXED",
-    "ms": 10.0,
-    "n": 5,
-    "rec": false
-   },
-   {
-    "t": 28.4,
-    "cls": "EXTERNAL",
-    "ms": 89.2,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 28.4,
-    "cls": "CPU-LOGIC",
-    "ms": 9.1,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 28.4,
-    "cls": "CPU-LOGIC",
-    "ms": 9.1,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 28.4,
-    "cls": "MIXED",
-    "ms": 9.1,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 28.4,
-    "cls": "CPU-LOGIC",
-    "ms": 9.1,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 28.5,
-    "cls": "MIXED",
-    "ms": 9.1,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 28.5,
-    "cls": "CPU-LOGIC",
-    "ms": 9.1,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 28.5,
-    "cls": "CPU-LOGIC",
-    "ms": 9.1,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 28.5,
-    "cls": "MIXED",
-    "ms": 9.1,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 28.5,
-    "cls": "CPU-LOGIC",
-    "ms": 9.1,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 28.5,
-    "cls": "MIXED",
-    "ms": 9.1,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 28.5,
-    "cls": "CPU-LOGIC",
-    "ms": 9.1,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 29.4,
-    "cls": "CPU-LOGIC",
-    "ms": 9.1,
-    "n": 4,
-    "rec": false
-   },
-   {
-    "t": 29.4,
-    "cls": "VSYNC/PRESENT",
-    "ms": 8.3,
-    "n": 1,
-    "rec": true
-   },
-   {
-    "t": 29.6,
-    "cls": "VSYNC/PRESENT",
-    "ms": 8.3,
-    "n": 1,
-    "rec": true
-   },
-   {
-    "t": 29.6,
-    "cls": "CPU-LOGIC",
-    "ms": 8.3,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 29.7,
-    "cls": "CPU-LOGIC",
-    "ms": 8.3,
-    "n": 2,
-    "rec": false
-   },
-   {
-    "t": 29.7,
+    "t": 4.5,
     "cls": "VSYNC/PRESENT",
     "ms": 8.1,
     "n": 1,
     "rec": true
    },
    {
-    "t": 29.7,
-    "cls": "MIXED",
-    "ms": 8.0,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 30.1,
-    "cls": "MIXED",
-    "ms": 8.1,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 30.1,
-    "cls": "PIPELINE-COMPILE",
-    "ms": 8.3,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 30.9,
-    "cls": "VSYNC/PRESENT",
-    "ms": 8.3,
-    "n": 1,
-    "rec": true
-   },
-   {
-    "t": 30.9,
-    "cls": "CPU-LOGIC",
-    "ms": 8.3,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 30.9,
-    "cls": "VSYNC/PRESENT",
-    "ms": 8.3,
-    "n": 1,
-    "rec": true
-   },
-   {
-    "t": 31.0,
-    "cls": "VSYNC/PRESENT",
-    "ms": 8.3,
-    "n": 1,
-    "rec": true
-   },
-   {
-    "t": 31.0,
-    "cls": "MIXED",
-    "ms": 8.1,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 31.5,
-    "cls": "MIXED",
-    "ms": 8.3,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 31.5,
-    "cls": "CPU-LOGIC",
-    "ms": 8.3,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 31.5,
-    "cls": "CPU-LOGIC",
-    "ms": 8.3,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 31.5,
-    "cls": "MIXED",
-    "ms": 8.3,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 31.5,
-    "cls": "CPU-LOGIC",
-    "ms": 8.3,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 31.5,
-    "cls": "VSYNC/PRESENT",
-    "ms": 8.3,
-    "n": 1,
-    "rec": true
-   },
-   {
-    "t": 33.0,
-    "cls": "CPU-LOGIC",
-    "ms": 8.3,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 33.0,
-    "cls": "MIXED",
-    "ms": 8.3,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 33.1,
-    "cls": "CPU-LOGIC",
-    "ms": 8.3,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 33.2,
-    "cls": "VSYNC/PRESENT",
-    "ms": 8.3,
-    "n": 1,
-    "rec": true
-   },
-   {
-    "t": 33.3,
-    "cls": "GC-PAUSE",
-    "ms": 8.3,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 33.4,
+    "t": 6.5,
     "cls": "CPU-LOGIC",
     "ms": 9.8,
     "n": 1,
     "rec": false
    },
    {
-    "t": 33.4,
-    "cls": "VSYNC/PRESENT",
-    "ms": 8.3,
-    "n": 1,
-    "rec": true
-   },
-   {
-    "t": 37.5,
-    "cls": "CPU-LOGIC",
-    "ms": 10.1,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 38.7,
-    "cls": "CPU-LOGIC",
-    "ms": 8.3,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 39.4,
-    "cls": "CPU-LOGIC",
-    "ms": 8.3,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 39.4,
-    "cls": "VSYNC/PRESENT",
-    "ms": 8.3,
-    "n": 1,
-    "rec": true
-   },
-   {
-    "t": 39.4,
-    "cls": "MIXED",
-    "ms": 8.3,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 39.4,
-    "cls": "VSYNC/PRESENT",
-    "ms": 8.3,
-    "n": 1,
-    "rec": true
-   },
-   {
-    "t": 41.0,
-    "cls": "CPU-LOGIC",
-    "ms": 8.3,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 41.1,
-    "cls": "MIXED",
-    "ms": 8.4,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 42.2,
-    "cls": "MIXED",
-    "ms": 8.4,
-    "n": 2,
-    "rec": false
-   },
-   {
-    "t": 43.6,
-    "cls": "MIXED",
-    "ms": 13.4,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 45.5,
-    "cls": "VSYNC/PRESENT",
-    "ms": 16.9,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 46.2,
+    "t": 19.1,
     "cls": "PIPELINE-COMPILE",
-    "ms": 18.3,
+    "ms": 11.1,
     "n": 1,
     "rec": false
    },
    {
-    "t": 50.3,
+    "t": 29.0,
+    "cls": "CPU-LOGIC",
+    "ms": 9.1,
+    "n": 1,
+    "rec": false
+   },
+   {
+    "t": 31.4,
     "cls": "VSYNC/PRESENT",
-    "ms": 15.1,
+    "ms": 14.6,
     "n": 1,
     "rec": false
    },
    {
-    "t": 66.6,
-    "cls": "MIXED",
-    "ms": 12.9,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 67.7,
-    "cls": "MIXED",
-    "ms": 15.4,
-    "n": 4,
-    "rec": false
-   },
-   {
-    "t": 70.5,
-    "cls": "MIXED",
-    "ms": 17.9,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 70.6,
-    "cls": "CPU-LOGIC",
-    "ms": 15.6,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 70.6,
-    "cls": "CPU-LOGIC",
-    "ms": 16.3,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 70.6,
-    "cls": "MIXED",
-    "ms": 16.1,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 71.6,
-    "cls": "CPU-LOGIC",
-    "ms": 30.2,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 72.7,
-    "cls": "CPU-LOGIC",
-    "ms": 166.3,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 75.0,
-    "cls": "CPU-LOGIC",
-    "ms": 124.9,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 79.5,
-    "cls": "CPU-LOGIC",
-    "ms": 77.6,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 89.1,
-    "cls": "CPU-LOGIC",
-    "ms": 117.5,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 106.3,
-    "cls": "CPU-LOGIC",
-    "ms": 105.6,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 132.3,
-    "cls": "EXTERNAL",
-    "ms": 30.7,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 132.3,
-    "cls": "CPU-LOGIC",
-    "ms": 69.3,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 132.3,
+    "t": 35.2,
     "cls": "VSYNC/PRESENT",
-    "ms": 45.8,
-    "n": 1,
-    "rec": true
-   },
-   {
-    "t": 132.3,
-    "cls": "GPU-BOUND",
-    "ms": 23.1,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 132.6,
-    "cls": "GPU-BOUND",
-    "ms": 25.0,
-    "n": 11,
-    "rec": false
-   },
-   {
-    "t": 132.6,
-    "cls": "VSYNC/PRESENT",
-    "ms": 18.4,
-    "n": 1,
-    "rec": true
-   },
-   {
-    "t": 133.5,
-    "cls": "CPU-LOGIC",
-    "ms": 8.3,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 134.4,
-    "cls": "CPU-LOGIC",
-    "ms": 8.3,
-    "n": 3,
-    "rec": false
-   },
-   {
-    "t": 134.4,
-    "cls": "VSYNC/PRESENT",
-    "ms": 8.3,
-    "n": 1,
-    "rec": true
-   },
-   {
-    "t": 134.4,
-    "cls": "CPU-LOGIC",
-    "ms": 8.3,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 134.4,
-    "cls": "MIXED",
     "ms": 8.1,
     "n": 1,
     "rec": false
    },
    {
-    "t": 134.4,
+    "t": 35.8,
     "cls": "CPU-LOGIC",
-    "ms": 8.3,
+    "ms": 19.3,
     "n": 1,
     "rec": false
    },
    {
-    "t": 134.4,
-    "cls": "MIXED",
-    "ms": 8.0,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 134.4,
-    "cls": "CPU-LOGIC",
-    "ms": 8.3,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 134.5,
-    "cls": "VSYNC/PRESENT",
-    "ms": 8.3,
-    "n": 1,
-    "rec": true
-   },
-   {
-    "t": 134.5,
-    "cls": "MIXED",
-    "ms": 8.3,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 134.6,
-    "cls": "CPU-LOGIC",
-    "ms": 8.3,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 135.8,
-    "cls": "CPU-LOGIC",
-    "ms": 8.3,
-    "n": 5,
-    "rec": false
-   },
-   {
-    "t": 136.7,
-    "cls": "CPU-LOGIC",
-    "ms": 12.4,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 137.7,
-    "cls": "CPU-LOGIC",
-    "ms": 14.1,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 140.2,
-    "cls": "CPU-LOGIC",
-    "ms": 8.3,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 140.4,
-    "cls": "CPU-LOGIC",
-    "ms": 8.3,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 140.4,
-    "cls": "MIXED",
-    "ms": 8.3,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 140.4,
-    "cls": "CPU-LOGIC",
-    "ms": 8.3,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 142.5,
-    "cls": "CPU-LOGIC",
-    "ms": 15.3,
-    "n": 3,
-    "rec": false
-   },
-   {
-    "t": 143.5,
-    "cls": "VSYNC/PRESENT",
-    "ms": 12.4,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 146.1,
-    "cls": "CPU-LOGIC",
-    "ms": 11.2,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 147.6,
-    "cls": "MIXED",
-    "ms": 11.3,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 149.0,
-    "cls": "VSYNC/PRESENT",
-    "ms": 11.3,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 150.2,
+    "t": 63.8,
     "cls": "CPU-LOGIC",
     "ms": 12.5,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 154.8,
-    "cls": "MIXED",
-    "ms": 11.9,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 154.8,
-    "cls": "MIXED",
-    "ms": 12.5,
-    "n": 2,
-    "rec": false
-   },
-   {
-    "t": 154.8,
-    "cls": "VSYNC/PRESENT",
-    "ms": 11.4,
-    "n": 1,
-    "rec": true
-   },
-   {
-    "t": 154.9,
-    "cls": "MIXED",
-    "ms": 14.8,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 155.3,
-    "cls": "MIXED",
-    "ms": 14.8,
-    "n": 7,
-    "rec": false
-   },
-   {
-    "t": 155.3,
-    "cls": "CPU-LOGIC",
-    "ms": 24.2,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 158.6,
-    "cls": "CPU-LOGIC",
-    "ms": 70.2,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 159.6,
-    "cls": "CPU-LOGIC",
-    "ms": 18.4,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 159.6,
-    "cls": "CPU-LOGIC",
-    "ms": 147.8,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 159.6,
-    "cls": "EXTERNAL",
-    "ms": 52.2,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 159.7,
-    "cls": "GPU-BOUND",
-    "ms": 25.0,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 159.7,
-    "cls": "GPU-BOUND",
-    "ms": 25.0,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 159.7,
-    "cls": "VSYNC/PRESENT",
-    "ms": 51.1,
-    "n": 1,
-    "rec": true
-   },
-   {
-    "t": 159.7,
-    "cls": "GPU-BOUND",
-    "ms": 20.0,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 160.0,
-    "cls": "GPU-BOUND",
-    "ms": 25.0,
-    "n": 10,
-    "rec": false
-   },
-   {
-    "t": 160.0,
-    "cls": "VSYNC/PRESENT",
-    "ms": 20.0,
-    "n": 1,
-    "rec": true
-   },
-   {
-    "t": 162.1,
-    "cls": "CPU-LOGIC",
-    "ms": 8.3,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 164.2,
-    "cls": "MIXED",
-    "ms": 8.3,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 164.5,
-    "cls": "MIXED",
-    "ms": 8.3,
-    "n": 4,
-    "rec": false
-   },
-   {
-    "t": 164.5,
-    "cls": "CPU-LOGIC",
-    "ms": 8.3,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 164.5,
-    "cls": "MIXED",
-    "ms": 8.3,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 164.5,
-    "cls": "CPU-LOGIC",
-    "ms": 8.3,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 164.5,
-    "cls": "MIXED",
-    "ms": 8.3,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 164.6,
-    "cls": "MIXED",
-    "ms": 8.3,
-    "n": 2,
-    "rec": false
-   },
-   {
-    "t": 164.6,
-    "cls": "CPU-LOGIC",
-    "ms": 8.3,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 164.6,
-    "cls": "MIXED",
-    "ms": 8.3,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 164.6,
-    "cls": "MIXED",
-    "ms": 8.3,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 164.6,
-    "cls": "VSYNC/PRESENT",
-    "ms": 8.3,
-    "n": 1,
-    "rec": true
-   },
-   {
-    "t": 164.6,
-    "cls": "MIXED",
-    "ms": 8.3,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 164.6,
-    "cls": "CPU-LOGIC",
-    "ms": 8.3,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 164.6,
-    "cls": "MIXED",
-    "ms": 8.3,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 165.6,
-    "cls": "MIXED",
-    "ms": 8.3,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 167.0,
-    "cls": "MIXED",
-    "ms": 8.1,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 167.0,
-    "cls": "CPU-LOGIC",
-    "ms": 8.3,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 167.0,
-    "cls": "VSYNC/PRESENT",
-    "ms": 8.3,
-    "n": 1,
-    "rec": true
-   },
-   {
-    "t": 167.1,
-    "cls": "CPU-LOGIC",
-    "ms": 8.3,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 167.6,
-    "cls": "CPU-LOGIC",
-    "ms": 8.3,
-    "n": 5,
-    "rec": false
-   },
-   {
-    "t": 167.6,
-    "cls": "VSYNC/PRESENT",
-    "ms": 8.3,
-    "n": 1,
-    "rec": true
-   },
-   {
-    "t": 167.6,
-    "cls": "CPU-LOGIC",
-    "ms": 8.3,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 167.6,
-    "cls": "MIXED",
-    "ms": 8.3,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 168.0,
-    "cls": "CPU-LOGIC",
-    "ms": 8.3,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 168.5,
-    "cls": "CPU-LOGIC",
-    "ms": 8.3,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 168.5,
-    "cls": "VSYNC/PRESENT",
-    "ms": 8.3,
-    "n": 1,
-    "rec": true
-   },
-   {
-    "t": 168.5,
-    "cls": "MIXED",
-    "ms": 8.3,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 168.5,
-    "cls": "CPU-LOGIC",
-    "ms": 8.3,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 168.6,
-    "cls": "VSYNC/PRESENT",
-    "ms": 8.3,
-    "n": 1,
-    "rec": true
-   },
-   {
-    "t": 168.8,
-    "cls": "CPU-LOGIC",
-    "ms": 8.3,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 168.8,
-    "cls": "VSYNC/PRESENT",
-    "ms": 8.3,
-    "n": 1,
-    "rec": true
-   },
-   {
-    "t": 168.8,
-    "cls": "MIXED",
-    "ms": 8.3,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 169.0,
-    "cls": "CPU-LOGIC",
-    "ms": 8.3,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 169.0,
-    "cls": "VSYNC/PRESENT",
-    "ms": 8.4,
-    "n": 1,
-    "rec": true
-   },
-   {
-    "t": 169.0,
-    "cls": "MIXED",
-    "ms": 8.1,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 169.0,
-    "cls": "CPU-LOGIC",
-    "ms": 8.3,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 169.2,
-    "cls": "CPU-LOGIC",
-    "ms": 8.9,
-    "n": 2,
-    "rec": false
-   },
-   {
-    "t": 169.2,
-    "cls": "VSYNC/PRESENT",
-    "ms": 8.3,
-    "n": 1,
-    "rec": true
-   },
-   {
-    "t": 169.3,
-    "cls": "CPU-LOGIC",
-    "ms": 8.3,
-    "n": 1,
-    "rec": false
-   },
-   {
-    "t": 169.3,
-    "cls": "VSYNC/PRESENT",
-    "ms": 8.2,
-    "n": 1,
-    "rec": true
-   },
-   {
-    "t": 169.3,
-    "cls": "MIXED",
-    "ms": 8.3,
     "n": 1,
     "rec": false
    }
   ],
   "census": {
-   "PIPELINE-COMPILE": 3,
-   "CPU-LOGIC": 125,
-   "MIXED": 105,
-   "ASSET-BUILD": 2,
-   "GC-PAUSE": 2,
-   "EXTERNAL": 3,
-   "VSYNC/PRESENT": 4,
-   "GPU-BOUND": 25
+   "CPU-LOGIC": 7,
+   "PIPELINE-COMPILE": 1,
+   "VSYNC/PRESENT": 2
   },
-  "recovery": 43,
-  "env": "managed-debugger=False godot-context=release csharp=Release(optimized) vsync=Enabled maxfps=0 refresh=60Hz cpu=24c gpu=NVIDIA GeForce RTX 3080",
+  "recovery": 1,
+  "env": "managed-debugger=False godot-context=release csharp=Release(optimized) vsync=Enabled maxfps=0 refresh=60Hz cpu=24c gpu=NVIDIA GeForce RTX 3080 rendertime=1",
+  "spawn_builds": [],
   "debug_build": false,
   "summary": [
-   "=== frame profiler session summary (173s, 15152 frames) ===",
-   "  fps: avg 168.5  1%low 79  0.1%low 11  (median 5.4ms, worst 190.1ms)",
-   "  hitches: 312 total \u2014 269 primaries: 3 EXTERNAL, 2 ASSET-BUILD, 3 PIPELINE-COMPILE, 2 GC-PAUSE, 4 VSYNC/PRESENT, 25 GPU-BOUND, 125 CPU-LOGIC, 105 MIXED; +43 VSYNC/PRESENT recovery tails",
-   "    worst[1]: 166.3ms CPU-LOGIC (ng.process) @ t=72.7s",
-   "    worst[2]: 147.8ms CPU-LOGIC (ng.process) @ t=159.6s",
-   "    worst[3]: 124.9ms CPU-LOGIC (ng.process) @ t=75.0s",
-   "    worst[4]: 117.5ms CPU-LOGIC (ng.process) @ t=89.1s",
-   "    worst[5]: 105.6ms CPU-LOGIC (ng.process) @ t=106.3s",
-   "  gc: g0+205 g1+61 g2+7, total pause 838ms",
-   "  alloc: 2.1GB total, 10MB/s recent, peak 403.9MB in one frame @ t=11.7s, heap 492.1MB",
-   "  scope coverage debt: proc:other dominated 23 hitch(es), watchdog '(unscoped)' won 2 \u2014 add Prof scopes there"
+   "=== frame profiler session summary (90s, 99716 frames) ===",
+   "  fps: avg 1119.0  1%low 533  0.1%low 296  (median 0.9ms, worst 790.6ms)",
+   "  hitches: 11 total \u2014 10 primaries: 1 PIPELINE-COMPILE, 2 VSYNC/PRESENT, 7 CPU-LOGIC; +1 VSYNC/PRESENT recovery tails",
+   "    worst[1]: 26.3ms CPU-LOGIC (ng.process) @ t=4.2s",
+   "    worst[2]: 19.3ms CPU-LOGIC (ng.process) @ t=35.8s",
+   "    worst[3]: 14.6ms VSYNC/PRESENT (stream.build) @ t=31.4s",
+   "    worst[4]: 13.8ms CPU-LOGIC (ng.process) @ t=4.2s",
+   "    worst[5]: 12.5ms CPU-LOGIC (ng.process) @ t=63.8s",
+   "  gc: g0+132 g1+53 g2+11, total pause 424ms",
+   "  alloc: 1.9GB total, 6MB/s recent, peak 834.0MB in one frame @ t=2.4s, heap 665.9MB",
+   "  [vram census] 669 resident textures, est 511 MB (textures only; Godot's vram monitor adds mesh/render-target buffers)",
+   "",
+   "    engine: textures 896 MB, buffers 80 MB, all 1139 MB; 112 resources, 3 nodes",
+   ""
   ]
+ },
+ "gpu_telemetry": {
+  "samples": 91,
+  "avg_clk_mhz": 1918.3516483516485,
+  "p50_clk_mhz": 1950.0,
+  "min_clk_mhz": 210.0,
+  "max_clk_mhz": 1980.0,
+  "hw_max_clk_mhz": 2100.0,
+  "avg_util_pct": 72.93406593406593,
+  "pstates": {
+   "P0": 89,
+   "P8": 1,
+   "P5": 1
+  }
  },
  "clusters": [
   {
-   "start": 23.6,
-   "end": 33.4,
-   "count": 127,
-   "ms": 1493.9999999999977,
+   "start": 4.2,
+   "end": 6.5,
+   "count": 4,
+   "ms": 76.2,
    "classes": {
-    "PIPELINE-COMPILE": 2,
-    "CPU-LOGIC": 63,
-    "MIXED": 57,
-    "ASSET-BUILD": 2,
-    "GC-PAUSE": 2,
-    "EXTERNAL": 1
-   }
-  },
-  {
-   "start": 158.6,
-   "end": 160.0,
-   "count": 17,
-   "ms": 608.6,
-   "classes": {
-    "CPU-LOGIC": 3,
-    "EXTERNAL": 1,
-    "GPU-BOUND": 13
-   }
-  },
-  {
-   "start": 132.3,
-   "end": 137.7,
-   "count": 32,
-   "ms": 556.9000000000001,
-   "classes": {
-    "EXTERNAL": 1,
-    "CPU-LOGIC": 16,
-    "GPU-BOUND": 12,
-    "MIXED": 3
-   }
-  },
-  {
-   "start": 164.2,
-   "end": 169.3,
-   "count": 41,
-   "ms": 341.1000000000002,
-   "classes": {
-    "MIXED": 20,
-    "CPU-LOGIC": 21
-   }
-  },
-  {
-   "start": 70.5,
-   "end": 72.7,
-   "count": 6,
-   "ms": 262.40000000000003,
-   "classes": {
-    "MIXED": 2,
     "CPU-LOGIC": 4
    }
   }

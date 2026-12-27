@@ -342,7 +342,7 @@ public static partial class VmapLiquids
             shader = new Shader
             {
                 Code = code.Replace("#include_common", Client.DisplayFramebuffer.ShaderFunctions + "\n" + Common)
-                    .Replace("STEPS", "18"),
+                    .Replace("STEPS", "12"),
             };
             Shaders[key] = shader;
         }

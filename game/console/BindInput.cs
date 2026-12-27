@@ -1,10 +1,8 @@
 using System;
 using System.Collections.Generic;
-using System.Linq;
 using System.Text;
 using Godot;
 using VortexArena.Common.Config;
-using VortexArena.Common.Input;
 using VortexArena.Engine.Console;
 using VortexArena.Game.Menu;
 
@@ -294,19 +292,12 @@ public static class BindInput
     };
 
     /// <summary>
-    /// The DarkPlaces name of a bind-table key (keys.c keynames: <c>w</c>, <c>UPARROW</c>, <c>MOUSE1</c>), the
-    /// reverse of <see cref="TranslateEngineKey"/> — what the key binder shows, as Xonotic's menu does with
-    /// keynumtostring. A letter is lower case there, as its key number is the lower-case character.
+    /// The DarkPlaces name of a bind-table key (keys.c keynames: <c>w</c>, <c>,</c>, <c>SEMICOLON</c>,
+    /// <c>UPARROW</c>, <c>MOUSE1</c>), the reverse of <see cref="TranslateEngineKey"/> — what the key binder
+    /// shows, as Xonotic's menu does with keynumtostring. A letter is lower case there, as its key number is the
+    /// lower-case character.
     /// </summary>
-    public static string EngineKeyName(string key)
-    {
-        if (key.Length == 1)
-            return char.IsLetter(key[0]) ? char.ToLowerInvariant(key[0]).ToString() : key;
-        foreach (KeyValuePair<string, Key> kv in EngineNameToGodotKey)
-            if (string.Equals(OS.GetKeycodeString(kv.Value), key, StringComparison.OrdinalIgnoreCase))
-                return kv.Key;
-        return key;
-    }
+    public static string EngineKeyName(string key) => BindKeyNames.EngineKeyName(key);
 
     // ---- key encoding (canonical strings shared with KeyBindings; edge-independent) ----------------------
 
@@ -350,141 +341,39 @@ public static class BindInput
 
     /// <summary>
     /// Every key string the console can meaningfully complete for <c>bind</c>/<c>unbind</c>: the canonical mouse
-    /// names, A–Z and 0–9, and each named key from the engine table in the spelling
+    /// names, A–Z and 0–9, gamepad keys, punctuation keys, and each named key in the spelling
     /// <see cref="TranslateEngineKey"/> produces (which is what <see cref="BindTable"/> is keyed by, so a
     /// completed name binds rather than silently doing nothing).
     ///
     /// <para>A port addition — DP does not complete key names at all; its Tab falls through to matching
     /// <c>MOUSE1</c> against cvar names and finds nothing. Built once and cached.</para>
     /// </summary>
-    public static IReadOnlyList<string> CompletionKeyNames => _completionKeyNames ??= BuildKeyNames();
-
-    private static IReadOnlyList<string>? _completionKeyNames;
-
-    private static IReadOnlyList<string> BuildKeyNames()
-    {
-        var names = new SortedSet<string>(StringComparer.OrdinalIgnoreCase)
-        {
-            "MOUSE1", "MOUSE2", "MOUSE3", "MOUSE4", "MOUSE5", "MWHEELUP", "MWHEELDOWN",
-        };
-        for (char c = 'A'; c <= 'Z'; c++)
-            names.Add(c.ToString());
-        for (char c = '0'; c <= '9'; c++)
-            names.Add(c.ToString());
-        foreach (string pad in GamepadKeys.Names)
-            names.Add(pad);
-        foreach (Key godot in EngineNameToGodotKey.Values)
-        {
-            string s = OS.GetKeycodeString(godot);
-            if (!string.IsNullOrEmpty(s))
-                names.Add(s);
-        }
-        return names.ToList();
-    }
+    public static IReadOnlyList<string> CompletionKeyNames => BindKeyNames.CompletionKeyNames;
 
     // =====================================================================================================
     //  engine key name → canonical key string (keys.c key name table → what a live event encodes to)
     // =====================================================================================================
 
     /// <summary>
-    /// Translate a <c>binds-xonotic.cfg</c> key token (the engine names from keys.c) into the canonical string
-    /// a live <see cref="InputEvent"/> encodes to (so the cfg bind matches a real press). Letters/digits and
-    /// already-canonical mouse names (<c>MOUSE1</c>..<c>MOUSE5</c>, <c>MWHEELUP/DOWN</c>) pass through; named
-    /// keys map to Godot's <see cref="OS.GetKeycodeString"/> spelling; gamepad buttons keep their DarkPlaces names
-    /// (<c>X360_A</c>); <c>JOY1</c>..<c>JOY12</c> and other keys the client can't produce return null (skipped). Case-insensitive on the engine name.
+    /// Translate a <c>binds-xonotic.cfg</c> / <c>vortex-binds.cfg</c> / <c>config.cfg</c> key token (the engine
+    /// names from keys.c, literal punctuation characters, or saved canonical Godot names) into the canonical
+    /// string a live <see cref="InputEvent"/> encodes to (so the cfg bind matches a real press). Letters/digits
+    /// and already-canonical mouse names (<c>MOUSE1</c>..<c>MOUSE5</c>, <c>MWHEELUP/DOWN</c>) pass through;
+    /// punctuation and named keys map to Godot's <see cref="OS.GetKeycodeString"/> spelling; gamepad buttons keep
+    /// their DarkPlaces names (<c>X360_A</c>); <c>JOY1</c>..<c>JOY12</c> and other keys the client can't produce
+    /// return null (skipped). Case-insensitive on the engine name.
     /// </summary>
     public static string? TranslateEngineKey(string engineName)
+        => BindKeyNames.TranslateEngineKey(engineName, ResolveGodotKeyName);
+
+    private static string? ResolveGodotKeyName(string name)
     {
-        if (string.IsNullOrEmpty(engineName))
+        Key code = OS.FindKeycodeFromString(name);
+        if (code == Key.None)
             return null;
-        string n = engineName.Trim();
-
-        // Already-canonical mouse names from the cfg (engine semantics) — pass straight through.
-        switch (n.ToUpperInvariant())
-        {
-            case "MOUSE1": return "MOUSE1";
-            case "MOUSE2": return "MOUSE2";
-            case "MOUSE3": return "MOUSE3";
-            case "MOUSE4": return "MOUSE4";
-            case "MOUSE5": return "MOUSE5";
-            case "MWHEELUP": return "MWHEELUP";
-            case "MWHEELDOWN": return "MWHEELDOWN";
-        }
-
-        // A single printable character: a letter (canonical upper-cased like the live encoder) or a digit/symbol.
-        if (n.Length == 1)
-        {
-            char c = n[0];
-            if (char.IsLetter(c)) return char.ToUpperInvariant(c).ToString();
-            return n; // digits "0".."9" and symbols ("`", "~") encode to themselves
-        }
-
-        if (GamepadKeys.Canonical(n) is { } pad)
-            return pad;
-
-        // Named keys (keys.c) → the Godot keycode name (what OS.GetKeycodeString returns for that Key).
-        if (EngineNameToGodotKey.TryGetValue(n, out Key godot))
-            return OS.GetKeycodeString(godot);
-
-        // Already a canonical Godot key name (e.g. "Up"/"Shift"/"Kp1"/"Pageup" — what we persist via
-        // WriteBindings, and what a live event encodes to): pass it through so saved binds round-trip on reload.
-        if (OS.FindKeycodeFromString(n) != Key.None)
-            return n;
-
-        // JOY1..JOY12 (DarkPlaces' numbered buttons of a pad it does not know; ours all have names) and anything
-        // unknown: skip.
-        return null;
+        string canonical = OS.GetKeycodeString(code);
+        return canonical.Length == 1 ? canonical.ToUpperInvariant() : canonical;
     }
-
-    /// <summary>Engine key name (keys.c) → the Godot <see cref="Key"/> it corresponds to. Names whose Godot
-    /// keycode string round-trips through <see cref="KeyString"/> become the canonical bind key.</summary>
-    private static readonly Dictionary<string, Key> EngineNameToGodotKey = new(StringComparer.OrdinalIgnoreCase)
-    {
-        // modifiers / whitespace / control
-        ["SHIFT"] = Key.Shift,
-        ["CTRL"] = Key.Ctrl,
-        ["ALT"] = Key.Alt,
-        ["SPACE"] = Key.Space,
-        ["ENTER"] = Key.Enter,
-        ["ESCAPE"] = Key.Escape,
-        ["BACKSPACE"] = Key.Backspace,
-        ["TAB"] = Key.Tab,
-        ["PAUSE"] = Key.Pause,
-        ["CAPSLOCK"] = Key.Capslock,
-        // arrows
-        ["UPARROW"] = Key.Up,
-        ["DOWNARROW"] = Key.Down,
-        ["LEFTARROW"] = Key.Left,
-        ["RIGHTARROW"] = Key.Right,
-        // navigation cluster
-        ["INS"] = Key.Insert,
-        ["DEL"] = Key.Delete,
-        ["HOME"] = Key.Home,
-        ["END"] = Key.End,
-        ["PGUP"] = Key.Pageup,
-        ["PGDN"] = Key.Pagedown,
-        // function keys
-        ["F1"] = Key.F1, ["F2"] = Key.F2, ["F3"] = Key.F3, ["F4"] = Key.F4,
-        ["F5"] = Key.F5, ["F6"] = Key.F6, ["F7"] = Key.F7, ["F8"] = Key.F8,
-        ["F9"] = Key.F9, ["F10"] = Key.F10, ["F11"] = Key.F11, ["F12"] = Key.F12,
-        // keypad (keys.c KP_*) → Godot KP_* keys
-        ["KP_INS"] = Key.Kp0,
-        ["KP_END"] = Key.Kp1,
-        ["KP_DOWNARROW"] = Key.Kp2,
-        ["KP_PGDN"] = Key.Kp3,
-        ["KP_LEFTARROW"] = Key.Kp4,
-        ["KP_5"] = Key.Kp5,
-        ["KP_RIGHTARROW"] = Key.Kp6,
-        ["KP_HOME"] = Key.Kp7,
-        ["KP_UPARROW"] = Key.Kp8,
-        ["KP_PGUP"] = Key.Kp9,
-        ["KP_DEL"] = Key.KpPeriod,
-        ["KP_SLASH"] = Key.KpDivide,
-        ["KP_MULTIPLY"] = Key.KpMultiply,
-        ["KP_MINUS"] = Key.KpSubtract,
-        ["KP_PLUS"] = Key.KpAdd,
-        ["KP_ENTER"] = Key.KpEnter,
-    };
 
     private static string JoinTail(IReadOnlyList<string> argv, int first)
     {

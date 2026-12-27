@@ -360,4 +360,82 @@ public partial class PlayerRagdollTests
         float after = solver.Energy();
         Assert.True(after <= before + 1f, $"gained phantom energy past step corner: {before:0} -> {after:0}");
     }
+
+    [Fact]
+    public void Oblique_stair_corner_contact_does_not_inject_phantom_plane_energy()
+    {
+        // A single step riser at X = 0 from Z = 0 up to Z = 12. A sphere hovering just above and left of the
+        // corner (actual corner distance ~4.05 vs radius 4.4 -> ~0.35 overlap) moving diagonally toward the
+        // riser must not receive an infinite X <= 0 wall plane (which would claim ~2.55 penetration and
+        // catapult the body sideways).
+        static RagdollHit Step(Vector3 from, Vector3 to, out Vector3 point, out Vector3 normal)
+        {
+            (point, normal) = (to, Vector3.UnitZ);
+            float Height(float x) => x >= 0f ? 12f : 0f;
+            if (from.Z < Height(from.X)) return RagdollHit.Inside;
+            Vector3 d = to - from;
+            // Test crossing of vertical riser X = 0 (from X < 0 into X >= 0) while Z < 12.
+            if (from.X < 0f && to.X >= 0f && d.X > 1e-6f)
+            {
+                float t = -from.X / d.X;
+                float z = from.Z + d.Z * t;
+                if (z < 12f)
+                {
+                    point = from + d * t;
+                    normal = -Vector3.UnitX;
+                    return RagdollHit.Surface;
+                }
+            }
+            // Test crossing of upper tread Z = 12 (X >= 0) or lower floor Z = 0 (X < 0).
+            if (d.Z < -1e-6f)
+            {
+                if (from.Z >= 12f && to.Z <= 12f)
+                {
+                    float t = (12f - from.Z) / d.Z;
+                    float x = from.X + d.X * t;
+                    if (x >= 0f)
+                    {
+                        point = from + d * t;
+                        normal = Vector3.UnitZ;
+                        return RagdollHit.Surface;
+                    }
+                }
+                if (to.Z <= 0f)
+                {
+                    float t = -from.Z / d.Z;
+                    point = from + d * t;
+                    normal = Vector3.UnitZ;
+                    return RagdollHit.Surface;
+                }
+            }
+            return RagdollHit.Clear;
+        }
+
+        const float mass = 18f, radius = 4.4f;
+        var bodies = new[]
+        {
+            new RagdollSolver.Body
+            {
+                At = new Vector3(-2.0f, 0f, 15.6f), // distance to corner (0,0,12) = sqrt(4 + 12.96) = 4.118 < 4.4
+                Velocity = new Vector3(30f, 0f, -60f),
+                Turn = Quaternion.Identity,
+                InvMass = 1f / mass,
+                InvInertia = Vector3.One / (mass * 20f),
+            },
+        };
+        var balls = new[] { new RagdollSolver.Ball { Body = 0, Offset = Vector3.Zero, Radius = radius, Friction = 0.6f } };
+        var solver = new RagdollSolver(bodies, Array.Empty<RagdollSolver.Joint>(), balls, Array.Empty<RagdollSolver.Pair>());
+
+        double prev = solver.Energy(), gained = 0;
+        for (int i = 0; i < 30; i++)
+        {
+            solver.Advance(Step);
+            double now = solver.Energy();
+            gained += Math.Max(0, now - prev);
+            prev = now;
+        }
+        double lift = gained / (800.0 * mass);
+        Assert.True(lift < 1.0, $"stair corner injected {lift:0.00} lift units of energy");
+        Assert.True(solver.Bodies[0].Velocity.X > -60f, $"catapulted backward: vel={solver.Bodies[0].Velocity}");
+    }
 }

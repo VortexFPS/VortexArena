@@ -93,15 +93,29 @@ public static class CrosshairTrace
     /// <summary>
     /// The <c>crosshair_chase</c> impact point (QC crosshair.qc:259-301): from the player origin lifted by
     /// <paramref name="viewHeight"/>, trace forward along <paramref name="forwardQuake"/> and return where the shot
-    /// lands. Base traces the world only, which puts the crosshair behind an enemy standing in the way; here
-    /// <paramref name="enemies"/> stop it too.
+    /// lands (mapped back into the viewer's frame if it crossed any warpzones). Base traces the world only, which
+    /// puts the crosshair behind an enemy standing in the way; here <paramref name="enemies"/> stop it too.
     /// </summary>
     public static NVec3 ChaseImpact(NVec3 playerOriginQuake, float viewHeight, NVec3 forwardQuake,
-        ReadOnlySpan<AimHull> enemies)
-        => AimRay(playerOriginQuake + new NVec3(0f, 0f, viewHeight), forwardQuake, enemies);
+        ReadOnlySpan<AimHull> enemies, WarpzoneManager? warpzones = null)
+        => AimRay(playerOriginQuake + new NVec3(0f, 0f, viewHeight), forwardQuake, enemies, warpzones);
 
-    /// <summary>The first thing along a ray: the level (with its moving parts) or one of <paramref name="enemies"/>.</summary>
-    public static NVec3 AimRay(NVec3 start, NVec3 forward, ReadOnlySpan<AimHull> enemies)
-        => AimHulls.Nearest(start,
-            TraceForward(start, forward, MaxShotDistance, MoveFilter.NoMonsters, null).PointQuake, enemies);
+    /// <summary>
+    /// The first thing along a ray: the level (with its moving parts) or one of <paramref name="enemies"/>,
+    /// traversing linked warpzones (mapping a far-side hit cleanly back into the viewer's coordinate frame).
+    /// </summary>
+    public static NVec3 AimRay(NVec3 start, NVec3 forward, ReadOnlySpan<AimHull> enemies,
+        WarpzoneManager? warpzones = null)
+        => ChaseAim.TraceRay(start, forward, MaxShotDistance,
+            Api.Services?.Trace, MoveFilter.NoMonsters, null,
+            enemies, warpzones ?? WarpzoneTrace.AmbientManager);
+
+    /// <summary>
+    /// Trace a line segment from <paramref name="start"/> to <paramref name="end"/> through linked warpzones and
+    /// map the stopping point back into the viewer's coordinate frame (for muzzle-obstruction checks through portals).
+    /// </summary>
+    public static NVec3 TraceSegmentInViewerFrame(NVec3 start, NVec3 end, MoveFilter filter, Entity? ignore,
+        WarpzoneManager? warpzones = null)
+        => ChaseAim.TraceSegmentInViewerFrame(start, end, Api.Services?.Trace, filter, ignore,
+            warpzones ?? WarpzoneTrace.AmbientManager);
 }

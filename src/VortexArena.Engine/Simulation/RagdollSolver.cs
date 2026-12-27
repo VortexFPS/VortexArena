@@ -235,7 +235,7 @@ internal sealed class RagdollSolver
                 if (far > 0.25f)
                     inside = Probe(trace, at, at + going * ((far + reach) / far), planes, ref count, reach);
                 if (!inside)
-                    inside = Probe(trace, at, at - new Vector3(0, 0, reach + MathF.Max(0f, -going.Z)), planes, ref count);
+                    inside = Probe(trace, at, at - new Vector3(0, 0, reach + MathF.Max(0f, -going.Z)), planes, ref count, reach);
                 for (int k = 0; k < had && !inside && count < PlanesPerBall; k++)
                     if (held[k].Z < 0.99f)
                         Probe(trace, at, at - held[k] * (reach + 1f), planes, ref count, reach);

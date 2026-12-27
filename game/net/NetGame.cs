@@ -9417,8 +9417,9 @@ public sealed partial class NetGame : Node3D
 
         using var scope = VortexArena.Game.Client.FrameProfiler.Scope("ng.chaseaim");
         NVec3 forward = QMath.Forward(_viewAngles);
+        WarpzoneManager? warpzones = _view.MapWarpzones ?? WarpzoneTrace.AmbientManager;
         NVec3 seen = CrosshairTrace.AimRay(ChaseAim.RayStart(pose.Position, forward, eye), forward,
-            GatherAimHulls(_client.LocalNetId, LocalShownamesTeam()));
+            GatherAimHulls(_client.LocalNetId, LocalShownamesTeam()), warpzones);
         NVec3 target = ChaseAim.Target(pose.Position, forward, eye, seen);
         NVec3 aim = ChaseAim.Angles(eye, target, _viewAngles);
         _chaseAim = new ChaseAimState(eye, QMath.Forward(aim), aim.X - _viewAngles.X, aim.Y - _viewAngles.Y);
@@ -9428,7 +9429,7 @@ public sealed partial class NetGame : Node3D
         else if (MathF.Abs(_renderClock - _muzzleCheckedAt) >= MuzzleCheckInterval)
         {
             _muzzleCheckedAt = _renderClock;
-            NVec3 shot = Api.Trace.Trace(eye, NVec3.Zero, NVec3.Zero, target, MoveFilter.NoMonsters, LocalServerPlayer).EndPos;
+            NVec3 shot = CrosshairTrace.TraceSegmentInViewerFrame(eye, target, MoveFilter.NoMonsters, LocalServerPlayer, warpzones);
             _muzzleBlockedAt = ChaseAim.MuzzleBlocked(eye, forward, shot, seen) ? shot : null;
         }
     }
@@ -9510,7 +9511,8 @@ public sealed partial class NetGame : Node3D
         if (projectChase)
         {
             NVec3 impact = CrosshairTrace.ChaseImpact(body, viewHeight, forward,
-                GatherAimHulls(viewedId, followId != 0 ? team : LocalShownamesTeam()));
+                GatherAimHulls(viewedId, followId != 0 ? team : LocalShownamesTeam()),
+                _view.MapWarpzones ?? WarpzoneTrace.AmbientManager);
             if (CrosshairTrace.ProjectToScreen(_camera, impact, out Vector2 point)) aimPoint = point;
         }
         crosshair.SetChaseScreenPoint(aimPoint);

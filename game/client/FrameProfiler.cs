@@ -108,6 +108,8 @@ public partial class FrameProfiler : CanvasLayer
           "spectatorcam",
           // The Vortex menu's own frame: page polling (servers, music) and the hint bar. Menu only as well.
           "vortexmenu", "menumusic", "replaybar",
+          // The player on the profile page during a match. Its node only processes while that page is on screen.
+          "heropreview",
           // The gamepad: the movement stick into the bind table, once a frame, menu or match.
           "gamepad",
           // The Vortex scoreboard: measuring its sheet when something on it changes, and drawing it.

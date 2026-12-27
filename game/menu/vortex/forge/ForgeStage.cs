@@ -137,7 +137,7 @@ internal sealed partial class ForgeStage : SubViewportContainer
             Mesh = new PlaneMesh { Size = new(150, 150) },
             Position = new(0, Floor, 0),
             CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,
-            MaterialOverride = new ShaderMaterial { Shader = _floorShader ??= new Shader { Code = FloorCode } },
+            MaterialOverride = FloorMaterial(),
         };
         View.AddChild(_floor);
         Frame3D();
@@ -290,6 +290,9 @@ internal sealed partial class ForgeStage : SubViewportContainer
 
     // Where the soles rest in the animations.
     private const float Floor = -24.6f;
+
+    /// <summary>The dark disc a figure stands on, which fades out to nothing.</summary>
+    internal static ShaderMaterial FloorMaterial() => new() { Shader = _floorShader ??= new Shader { Code = FloorCode } };
 
     private const string FloorCode =
         """

@@ -35,13 +35,17 @@ public sealed partial class MenuStage
     private Task<Prepared>? StartPrepare(long buildEpoch) => _work = Track(ct => Prepare(buildEpoch, ct), cts => _prepareCts = cts);
 
     /// <summary>Run something on another thread that has to be over before the game quits. Null when it already does.</summary>
-    private Task<T>? Track<T>(Func<CancellationToken, T> run, Action<CancellationTokenSource>? started = null)
+    private Task<T>? Track<T>(Func<CancellationToken, T> run, Action<CancellationTokenSource>? started = null) =>
+        _released ? null : TrackWork(run, started);
+
+    /// <summary>The same for work that belongs to no scene.</summary>
+    internal static Task<T>? TrackWork<T>(Func<CancellationToken, T> run, Action<CancellationTokenSource>? started = null)
     {
         CancellationTokenSource cts;
         Task<T> work;
         lock (s_prepareGate)
         {
-            if (s_shuttingDown || _released)
+            if (s_shuttingDown)
                 return null;
             cts = new CancellationTokenSource();
             started?.Invoke(cts);
@@ -196,7 +200,7 @@ public sealed partial class MenuStage
         foreach (AssetLoader loader in loaders) loader.ReleaseResources(all);
     }
 
-    private static void AddMesh(HashSet<Resource> all, Mesh? mesh)
+    internal static void AddMesh(HashSet<Resource> all, Mesh? mesh)
     {
         if (mesh is null || PlayerModel.IsPlaceholder(mesh) || !all.Add(mesh)) return;
         for (int s = 0; s < mesh.GetSurfaceCount(); s++) Add(all, mesh.SurfaceGetMaterial(s));
@@ -218,7 +222,7 @@ public sealed partial class MenuStage
     }
 
     /// <summary>Free resources a few at a time, so that no frame is late for it.</summary>
-    private static async Task<int> DisposeAll(SceneTree tree, HashSet<Resource> all)
+    internal static async Task<int> DisposeAll(SceneTree tree, HashSet<Resource> all)
     {
         // Dispose owners before the textures they reference (meshes/multimeshes -> materials/env -> textures/other)
         // so native RefCounted drops hit 0 deterministically without depending on HashSet iteration order.

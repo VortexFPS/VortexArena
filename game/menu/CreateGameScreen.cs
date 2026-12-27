@@ -310,7 +310,7 @@ public partial class CreateGameScreen : MenuScreen, INexposeeDialog
         _refreshing = true;
         _gametypeList.SetEntries(_shownGametypes.ConvertAll(gt => new QcGametypeList.Entry(gt.NetName,
             string.IsNullOrEmpty(gt.DisplayName) ? gt.NetName : gt.DisplayName,
-            "gametype_" + GametypeIconName(gt.NetName), gt.TeamGame, gt.MenuSummary)));
+            "gametype_" + GametypeIconName(gt.NetName), gt.TeamGame, gt.MenuSummary ?? GametypeCatalog.For(gt.NetName)?.Summary)));
         int index = _shownGametypes.FindIndex(gt => gt.NetName == keep);
         _gametypeList.SelectedItem = Math.Max(0, index);
         _refreshing = false;

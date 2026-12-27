@@ -5068,22 +5068,20 @@ public sealed partial class NetGame : Node3D
     }
 
     public string ForgeTrialModel { get; init; } = "";
-    private string _lastForgeModel = "";
+    private (string Model, int Skin) _lastPlayerModel = ("", 0);
 
-    private void PushForgeModel()
+    /// <summary>Tells the server which character this player chose, a generated or a stock one, once it can listen.</summary>
+    private void PushPlayerModel()
     {
         string model = ForgeTrialModel.Length > 0 ? ForgeTrialModel : MenuState.Cvars.GetString("_cl_playermodel");
-        if (!SpawnSystem.IsForgeModel(model)) model = "";
-        if (model == _lastForgeModel) return;
-        string command = "forge_model " + (ForgeModels.IdOf(model) ?? "off");
-        if (_serverWorld is not null)
-        {
-            if (LocalServerPlayer is null) return;
-            ExecuteHostConsoleCommand(command);
-        }
-        else if (_client is { Accepted: true } client) client.SendStringCommand(command);
-        else return;
-        _lastForgeModel = model;
+        int skin = (int)MenuState.Cvars.GetFloat("_cl_playerskin");
+        if ((model, skin) == _lastPlayerModel) return;
+        bool host = _serverWorld is not null;
+        if (host ? LocalServerPlayer is null : _client is not { Accepted: true }) return;
+        foreach (string command in ForgeModels.ChoiceCommands(model, skin))
+            if (host) ExecuteHostConsoleCommand(command);
+            else _client!.SendStringCommand(command);
+        _lastPlayerModel = (model, skin);
     }
 
     private int _lastPushedClColor = int.MinValue;
@@ -7007,7 +7005,7 @@ public sealed partial class NetGame : Node3D
 
             // Send the chosen character as soon as the host has a caller, even in third person
             // when a view weapon may never be equipped.
-            PushForgeModel();
+            PushPlayerModel();
             ApplyServerMapVisualSuggestions();
             ApplyServerMapFog();
 

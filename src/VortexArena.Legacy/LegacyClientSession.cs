@@ -2,7 +2,9 @@
 // in, network out, draw), cl_parse.c CL_BeginDownloads and CL_ParseServerInfo (when the old client
 // program is unloaded and the new one loaded), cl_input.c CL_Input / CL_SendMove (the cl.movecmd
 // history the program predicts from) and CL_UpdateMoveVars (tick rate and time scale from the stats).
+using System.Globalization;
 using System.Numerics;
+using System.Text;
 using VortexArena.Common.Config;
 using VortexArena.Legacy.Csqc;
 using VortexArena.Legacy.Protocol;
@@ -85,6 +87,10 @@ public sealed class LegacyClientSession : IDisposable
     private float _lastSentMoveTime;
     private byte _pendingImpulse;
     private bool _disposed;
+    private string _sentName;
+    private int _sentTopColor, _sentBottomColor;
+    private string _sentPlayerModel, _sentPlayerSkin;
+    private int _sentRate, _sentRateBurstSize;
 
     public LegacyClientSession(LegacyQcHost services, ConfigInterpreter interpreter, ILegacyPresentation presentation, LegacyClientOptions? options = null)
     {
@@ -93,6 +99,13 @@ public sealed class LegacyClientSession : IDisposable
         Presentation = presentation ?? throw new ArgumentNullException(nameof(presentation));
         _options = options ?? new LegacyClientOptions();
         _sink = new Sink(this);
+        _sentName = _options.Client.Signon.Name;
+        _sentTopColor = _options.Client.Signon.TopColor;
+        _sentBottomColor = _options.Client.Signon.BottomColor;
+        _sentPlayerModel = _options.Client.Signon.PlayerModel;
+        _sentPlayerSkin = _options.Client.Signon.PlayerSkin;
+        _sentRate = _options.Client.Signon.Rate;
+        _sentRateBurstSize = _options.Client.Signon.RateBurstSize;
 
         Console = new CsqcConsole(interpreter, services) { SendToServer = text => Client!.SendStringCommand(text) };
         Handler = new CsqcMessageHandler(State, Console, presentation) { Next = _sink, Clock = Clock };
@@ -312,7 +325,8 @@ public sealed class LegacyClientSession : IDisposable
     {
         _worldUpdated = true;
         if (Client.State != DpClientState.Connected || State.Signon < DpProtocol.Signons) return;
-        float frac = Clock.LerpPoint();
+        float? excessOverride = Clock.BoundMode == 1 ? null : State.EffectiveLerpExcess;
+        float frac = Clock.LerpPoint(excessOverride);
         State.Time = Clock.Time;
         State.LerpPlayer(frac);
         UpdateMoveVars();
@@ -422,8 +436,98 @@ public sealed class LegacyClientSession : IDisposable
         return outgoing;
     }
 
+    private bool CanSendUserinfo => Client.State == DpClientState.Connected && !Client.DemoPlayback && Client.Signon.Stage >= 1;
+
+    private void SyncSentUserinfoFromSignon()
+    {
+        DpSignonConfig signon = _options.Client.Signon;
+        _sentName = signon.Name;
+        _sentTopColor = signon.TopColor;
+        _sentBottomColor = signon.BottomColor;
+        _sentPlayerModel = signon.PlayerModel;
+        _sentPlayerSkin = signon.PlayerSkin;
+        _sentRate = signon.Rate;
+        _sentRateBurstSize = signon.RateBurstSize;
+    }
+
     private void UpdateEngineCvar(string name)
     {
+        // Live userinfo cvars (DarkPlaces cl_main.c / cl_cmd.c): keep DpSignonConfig current for future
+        // level signons and immediately transmit matching clc_stringcmd updates while connected.
+        if (name.Equals("_cl_name", StringComparison.OrdinalIgnoreCase) || name.Equals("name", StringComparison.OrdinalIgnoreCase))
+        {
+            string clean = SanitizeUserinfoValue(_services.CvarString(name));
+            if (string.IsNullOrWhiteSpace(clean)) return;
+            _options.Client.Signon.Name = clean;
+            if (CanSendUserinfo && !string.Equals(clean, _sentName, StringComparison.Ordinal))
+            {
+                _sentName = clean;
+                Client.SendStringCommand($"name \"{clean}\"");
+            }
+            return;
+        }
+        if (name.Equals("_cl_color", StringComparison.OrdinalIgnoreCase))
+        {
+            if (!_services.TryCvarFloat(name, out float colorFloat) || !float.IsFinite(colorFloat)) return;
+            int packed = (int)colorFloat;
+            int top = (packed >> 4) & 15, bottom = packed & 15;
+            _options.Client.Signon.TopColor = top;
+            _options.Client.Signon.BottomColor = bottom;
+            if (CanSendUserinfo && (top != _sentTopColor || bottom != _sentBottomColor))
+            {
+                _sentTopColor = top;
+                _sentBottomColor = bottom;
+                Client.SendStringCommand(string.Create(CultureInfo.InvariantCulture, $"color {top} {bottom}"));
+            }
+            return;
+        }
+        if (name.Equals("_cl_playermodel", StringComparison.OrdinalIgnoreCase) || name.Equals("playermodel", StringComparison.OrdinalIgnoreCase))
+        {
+            string clean = SanitizeUserinfoValue(_services.CvarString(name), allowSemicolon: false);
+            _options.Client.Signon.PlayerModel = clean;
+            if (CanSendUserinfo && clean.Length > 0 && !string.Equals(clean, _sentPlayerModel, StringComparison.Ordinal))
+            {
+                _sentPlayerModel = clean;
+                Client.SendStringCommand(clean.Contains(' ') ? $"playermodel \"{clean}\"" : $"playermodel {clean}");
+            }
+            return;
+        }
+        if (name.Equals("_cl_playerskin", StringComparison.OrdinalIgnoreCase) || name.Equals("playerskin", StringComparison.OrdinalIgnoreCase))
+        {
+            string clean = SanitizeUserinfoValue(_services.CvarString(name), allowSemicolon: false);
+            _options.Client.Signon.PlayerSkin = clean;
+            if (CanSendUserinfo && clean.Length > 0 && !string.Equals(clean, _sentPlayerSkin, StringComparison.Ordinal))
+            {
+                _sentPlayerSkin = clean;
+                Client.SendStringCommand(clean.Contains(' ') ? $"playerskin \"{clean}\"" : $"playerskin {clean}");
+            }
+            return;
+        }
+        if (name.Equals("_cl_rate", StringComparison.OrdinalIgnoreCase) || name.Equals("rate", StringComparison.OrdinalIgnoreCase))
+        {
+            if (!_services.TryCvarFloat(name, out float rateFloat) || !float.IsFinite(rateFloat) || rateFloat <= 0) return;
+            int rate = Math.Clamp((int)rateFloat, 1000, 10_000_000);
+            _options.Client.Signon.Rate = rate;
+            if (CanSendUserinfo && rate != _sentRate)
+            {
+                _sentRate = rate;
+                Client.SendStringCommand(string.Create(CultureInfo.InvariantCulture, $"rate {rate}"));
+            }
+            return;
+        }
+        if (name.Equals("_cl_rate_burstsize", StringComparison.OrdinalIgnoreCase) || name.Equals("rate_burstsize", StringComparison.OrdinalIgnoreCase))
+        {
+            if (!_services.TryCvarFloat(name, out float burstFloat) || !float.IsFinite(burstFloat) || burstFloat < 0) return;
+            int burst = Math.Clamp((int)burstFloat, 0, 1_000_000);
+            _options.Client.Signon.RateBurstSize = burst;
+            if (CanSendUserinfo && burst != _sentRateBurstSize)
+            {
+                _sentRateBurstSize = burst;
+                Client.SendStringCommand(string.Create(CultureInfo.InvariantCulture, $"rate_burstsize {burst}"));
+            }
+            return;
+        }
+
         if (!_services.TryCvarFloat(name, out float value) || !float.IsFinite(value)) return;
         if (name.Equals("net_connecttimeout", StringComparison.OrdinalIgnoreCase))
             _options.Client.ConnectTimeout = value;
@@ -447,6 +551,20 @@ public sealed class LegacyClientSession : IDisposable
             State.MovementMinPing = Math.Max(0f, value);
         else if (name.Equals("cl_movement_track_canjump", StringComparison.OrdinalIgnoreCase))
             State.MovementTrackCanJump = value != 0;
+    }
+
+    private static string SanitizeUserinfoValue(string raw, bool allowSemicolon = true)
+    {
+        if (string.IsNullOrEmpty(raw)) return "";
+        StringBuilder sb = new(Math.Min(raw.Length, 128));
+        for (int i = 0; i < raw.Length && sb.Length < 128; i++)
+        {
+            char c = raw[i];
+            if (c < ' ' || c is '"' or '\r' or '\n') continue;
+            if (!allowSemicolon && c == ';') continue;
+            sb.Append(c);
+        }
+        return sb.ToString();
     }
 
     public void Dispose()
@@ -629,6 +747,12 @@ public sealed class LegacyClientSession : IDisposable
         // CL_NetworkTimeReceived is run directly by CsqcMessageHandler via Handler.Clock so
         // CSQC_UpdateNetworkTimes and svc_csqcentities see the exact clamped timestamps immediately.
         public void OnTime(float time) { }
+
+        public void OnSignonNum(int stage)
+        {
+            if (stage == 1) _s.SyncSentUserinfoFromSignon();
+            _s.EngineMessages?.OnSignonNum(stage);
+        }
 
         public void OnEntityFrame(in DpEntityFrame frame, DpEntityTable entities)
         {

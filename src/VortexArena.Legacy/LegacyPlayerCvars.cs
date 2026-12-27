@@ -18,10 +18,34 @@ public static class LegacyPlayerCvars
 
     private static readonly HashSet<string> Single = new(StringComparer.Ordinal)
     {
-        "sensitivity", "m_pitch", "m_yaw", "m_filter", "fov", "v_idlescale", "_cl_color", "_cl_playermodel", "_cl_playerskin",
+        "sensitivity", "m_pitch", "m_yaw", "m_filter", "in_pitch_min", "in_pitch_max", "fov", "v_idlescale",
+        "_cl_name", "name", "_cl_color", "_cl_playermodel", "playermodel", "_cl_playerskin", "playerskin",
+        "_cl_rate", "rate", "_cl_rate_burstsize", "rate_burstsize",
+        "showfps", "showtime", "showdate", "showspeed", "showtopspeed", "showsound", "showblur", "showtex", "shownetgraph",
+        "con_closeontoggleconsole",
+        "cl_movement_track_canjump", "cl_movement_errorcompensation", "cl_physics",
+        "cl_allow_uidtracking", "cl_allow_uid2name", "cl_allow_uidranking",
         "r_drawviewmodel", "r_bloom", "r_coronas", "r_coronas_occlusionquery", "r_motionblur", "r_damageblur",
         "r_drawparticles", "r_drawparticles_drawdistance", "r_drawdecals", "r_drawdecals_drawdistance", "r_textshadow",
         "r_sky", "r_water", "r_water_resolutionmultiplier",
+    };
+
+    // String-typed identity cvars whose values may legitimately transition between numeric and non-numeric text
+    // (for example, renaming from "123" to "Alice").
+    private static readonly HashSet<string> StringTyped = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "_cl_name", "name", "_cl_playermodel", "playermodel",
+    };
+
+    // Key client gameplay cvars replicated to a Xonotic server via `sendcvar` / `sentcvar`.
+    private static readonly string[] ReplicatedGameplay =
+    {
+        "cl_weaponpriority*", "cl_autoswitch*", "cl_gunalign", "cl_allow_uid*", "cl_noantilag", "cl_physics",
+        "cl_movement_track_canjump", "cl_weaponimpulsemode", "cl_unpress_attack_on_weapon_switch",
+        "cl_unpress_zoom_on_death", "cl_unpress_zoom_on_spawn", "cl_unpress_zoom_on_weapon_switch",
+        "cl_clippedspectating", "cl_jetpack_jump", "cl_dodging*", "cl_buffs_autoreplace",
+        "cl_handicap*", "cl_gentle*", "cl_simple_items", "cl_autoscreenshot", "cl_autotaunt",
+        "cl_damagetext*", "cl_nade_type", "cl_pokenade_type", "cl_vaporizerbeam",
     };
 
     // Inside the cl_ family: network, prediction, engine, file and bookkeeping settings, whose values here are
@@ -49,19 +73,43 @@ public static class LegacyPlayerCvars
         return false;
     }
 
+    /// <summary>
+    /// Whether <paramref name="name"/> is a replicated gameplay cvar that should be pushed to a connected
+    /// legacy server via <c>sendcvar</c> whenever the player changes it in the settings menu.
+    /// </summary>
+    public static bool IsReplicatedGameplayCvar(string name)
+    {
+        if (string.IsNullOrEmpty(name)) return false;
+        string lower = name.ToLowerInvariant();
+        foreach (string entry in ReplicatedGameplay)
+            if (entry[^1] == '*' ? lower.StartsWith(entry[..^1], StringComparison.Ordinal) : lower == entry)
+                return true;
+        return false;
+    }
+
     /// <summary>Copies one setting into the session, if it is the player's, the session knows it and it is plain text.</summary>
     /// <returns>True if the session's value was changed.</returns>
-    public static bool Copy(ICvarService player, ICvarService session, string name)
+    public static bool Copy(ICvarService player, ICvarService session, string name) =>
+        CopyAs(player, session, name, name);
+
+    /// <summary>
+    /// Copies one setting from <paramref name="sourceName"/> in <paramref name="source"/> to
+    /// <paramref name="targetName"/> in <paramref name="target"/> (used for virtual aliases like
+    /// <c>name</c> &lt;-&gt; <c>_cl_name</c> and <c>showfps</c> &lt;-&gt; <c>cl_showfps</c>).
+    /// </summary>
+    public static bool CopyAs(ICvarService source, ICvarService target, string sourceName, string targetName)
     {
-        if (!IsPlayerSetting(name) || !player.Has(name) || !session.Has(name)) return false;
-        string value = player.GetString(name), old = session.GetString(name);
+        if ((!IsPlayerSetting(sourceName) && !IsPlayerSetting(targetName)) || !source.Has(sourceName) || !target.Has(targetName))
+            return false;
+        string value = source.GetString(sourceName), old = target.GetString(targetName);
         if (value == old || value.Length > 512) return false;
         // The server's program may paste a value into a console line, so nothing that could end or expand one.
         foreach (char c in value)
             if (c < ' ' || c is '"' or ';' or '$' or '\\') return false;
-        // A number stays a number: a slip in the console must not turn the view or the mouse to 0.
-        if (IsNumber(old) && !IsNumber(value)) return false;
-        session.Set(name, value);
+        // A number stays a number (except string-typed identity cvars like player name / model):
+        // a slip in the console must not turn the view or the mouse to 0.
+        if (!StringTyped.Contains(targetName) && IsNumber(old) && !IsNumber(value)) return false;
+        target.Set(targetName, value);
         return true;
     }
 

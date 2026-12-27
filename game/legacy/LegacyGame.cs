@@ -133,6 +133,8 @@ public partial class LegacyGame : Node
     private LegacyDrawLayer? _drawLayer;
     // The menu's console when the session runs on it (Menu is set); null for a private session.
     private VortexArena.Legacy.Menu.LegacyConsole? _shared;
+    private IDisposable? _virtualCvars;
+    private LegacyCvarSync? _cvarSync;
     private LegacyQcHost? _services;
     // The engine commands of this session ("+attack", "impulse", "+showscores", ...). Through a relay: on the
     // Xonotic menu's console the interpreter outlives the session and must not hold it (LegacySessionCommands).
@@ -156,6 +158,7 @@ public partial class LegacyGame : Node
     private readonly BindTable.TapLatch _tapLatch = new();
     private byte _pendingImpulse;
     private Vector2 _mouseDelta, _mousePosition, _reportedMousePosition = new(-1, -1);
+    private readonly VortexArena.Common.Input.MouseAccel _mouseAccel = new();
     private bool _showScores;
     private double _enteredAt;
     private const double MaxSettleSeconds = 3;
@@ -245,6 +248,7 @@ public partial class LegacyGame : Node
             _cvars.Register("pr_checkextension", "1");
             _cvars.Register("utf8_enable", "1");
             _cvars.Register("developer", "0");
+            _virtualCvars = VortexArena.Legacy.Menu.LegacyConsole.BindVirtualCvars(_cvars);
         }
 
         // --- the scene: its nodes have to exist before the configuration runs, because loadfont is a command ---
@@ -292,8 +296,6 @@ public partial class LegacyGame : Node
                 return;
             }
             SeedFromPlayer();
-            if (PlayerCvars is { } playerSettings)
-                playerSettings.Changed += OnPlayerSettingChanged;
             Log($"data {DataDirectory}: {_vfs.MountedPaths.Count} packages mounted, {engineCvars} engine cvars, default.cfg executed ({_interpreter.FilesExecuted} files, {_interpreter.AliasesDefined} aliases)");
         }
         else
@@ -303,6 +305,8 @@ public partial class LegacyGame : Node
             Menu!.AttachSession(this, _presentation.Canvas);
             Log($"data {DataDirectory}: on the Xonotic menu's console ({engineCvars} engine cvars, {_cvars.Names.Count} cvars in all)");
         }
+        if (PlayerCvars is { } playerSettings)
+            _cvarSync = new LegacyCvarSync(playerSettings, _cvars, OnPlayerSettingSyncedToLegacy);
 
         // --- the client ---
         LegacyQcHost services = new(_cvars, _vfs)
@@ -744,6 +748,7 @@ public partial class LegacyGame : Node
     {
         if (_shutDown || _failed || !_inGame) return;
         _levelChangePending = true;
+        _mouseAccel.Reset();
         Log($"server: leaving level {Printable(from)}; the loading screen is up until the next one is entered");
         RaiseLoadingScreen(from);
     }
@@ -764,7 +769,7 @@ public partial class LegacyGame : Node
     {
         if (!ConsoleState.IsOpen || _server is null || _shutDown || _failed || _session is null) return;
         if (PlayerCvars is not { } player || _cvars is not { } cvars || !cvars.Has(name) || name.StartsWith("legacy_", StringComparison.Ordinal)) return;
-        if (_shared is null && (LegacyAudioCvars.IsVolumeSetting(name) || LegacyPlayerCvars.IsPlayerSetting(name))) return; // OnPlayerSettingChanged has it
+        if (LegacyAudioCvars.IsAudioSetting(name) || LegacyPlayerCvars.IsPlayerSetting(name)) return; // _cvarSync already synced it
         string value = player.GetString(name);
         if (value.Length > 512) return;
         foreach (char c in value)
@@ -827,7 +832,7 @@ public partial class LegacyGame : Node
             session.Set("name", name);
         }
         // These always cross, changed or not.
-        foreach (string cvar in new[] { "_cl_color", "sensitivity", "m_pitch", "m_yaw", "fov" })
+        foreach (string cvar in new[] { "_cl_color", "_cl_playermodel", "_cl_playerskin", "_cl_rate", "sensitivity", "m_pitch", "m_yaw", "m_filter", "fov" })
             LegacyPlayerCvars.Copy(player, session, cvar);
         int copied = 0;
         foreach (string cvar in player.Names)
@@ -842,18 +847,25 @@ public partial class LegacyGame : Node
     /// the server's own program plays (its HUD, crosshair, messages and view) can fail to.</summary>
     public bool SettingReaches(string name)
     {
-        if (_shared is not null || _cvars is not { } session) return true;
+        if (_cvars is not { } session) return true;
+        if (LegacyAudioCvars.IsAudioSetting(name))
+            return session.Has(name);
+        if (_shared is not null) return true;
         bool theirs = name.StartsWith("hud_", StringComparison.Ordinal) || name.StartsWith("crosshair", StringComparison.Ordinal)
             || name.StartsWith("notification_", StringComparison.Ordinal) || name.StartsWith("g_waypointsprite_", StringComparison.Ordinal)
             || LegacyPlayerCvars.IsPlayerSetting(name) || name.StartsWith("cl_movement_", StringComparison.Ordinal);
-        return !theirs || LegacyPlayerCvars.IsPlayerSetting(name) && session.Has(name);
+        return !theirs || (LegacyPlayerCvars.IsPlayerSetting(name) && LegacyCvarSync.HasTarget(session, name));
     }
 
-    private void OnPlayerSettingChanged(string name)
+    private void OnPlayerSettingSyncedToLegacy(string name)
     {
-        if (_shutDown || _failed || _shared is not null || PlayerCvars is not { } player || _cvars is not { } session)
+        if (_shutDown || _failed || _session is not { } session)
             return;
-        if (!LegacyAudioCvars.Copy(player, session, name)) LegacyPlayerCvars.Copy(player, session, name);
+        if (session.Client.State != DpClientState.Connected || session.Client.DemoPlayback || session.Client.Signon.Stage < 1)
+            return;
+        string canonical = LegacyCvarSync.CanonicalName(name);
+        if (LegacyPlayerCvars.IsReplicatedGameplayCvar(canonical))
+            session.Console.SendCvar(canonical);
     }
 
     /// <summary>"host" or "host:port" (the last colon, when a port number follows it).</summary>
@@ -917,6 +929,23 @@ public partial class LegacyGame : Node
                 ToggleMenu?.Invoke(mode);
             }, "open or close the menu");
             _commands.Register(interpreter, "loadfont", argv => _presentation?.LoadFontCommand(argv), "loadfont slot face[,fallback...] [sizes...]");
+            if (_cvars is { } sessionCvars)
+            {
+                foreach (string cvar in new[] { "name", "playermodel", "playerskin" })
+                {
+                    string cvarName = cvar;
+                    _commands.Register(interpreter, cvarName, argv =>
+                    {
+                        if (argv.Count >= 2)
+                            sessionCvars.Set(cvarName, cvarName == "name" ? string.Join(' ', System.Linq.Enumerable.Skip(argv, 1)) : argv[1]);
+                        else
+                            OnPrint($"\"{cvarName}\" is \"{sessionCvars.GetString(cvarName)}\"\n");
+                    }, "engine cvar");
+                }
+                _commands.Register(interpreter, "color",
+                    argv => VortexArena.Legacy.Menu.LegacyConsole.ApplyColorCommand(sessionCvars, argv, OnPrint),
+                    "change your player shirt and pants colors");
+            }
         }
         if (_shared is null && LocalGame is not null)
         {
@@ -1290,7 +1319,7 @@ public partial class LegacyGame : Node
         // --- input, the command, the send ---
         UpdateViewSize();
         // A recording has its own view angles and takes no input.
-        LegacyInput input = session.State.IsDemo ? default : SampleInput(session);
+        LegacyInput input = session.State.IsDemo ? default : SampleInput(session, (float)delta);
         foreach (byte[] datagram in session.Frame(now, input))
             transport.Send(datagram);
 
@@ -1311,8 +1340,8 @@ public partial class LegacyGame : Node
             builtinsBefore = frameProfile.BuiltinTicks;
             drawBegan = System.Diagnostics.Stopwatch.GetTimestamp();
         }
-        // cl_screen.c SCR_DrawScreen: CL_VM_UpdateView receives max(0.0, cl.time - cl.oldtime).
-        session.Draw(Math.Max(0.0, session.Clock.Time - session.Clock.OldTime));
+        // cl_screen.c SCR_DrawScreen: CL_VM_UpdateView receives the smooth monotonic render frame delta.
+        session.Draw(session.Clock.RenderFrameTime);
         if (frameProfile is not null && System.Diagnostics.Stopwatch.GetElapsedTime(drawBegan).TotalMilliseconds >= 8) NoteSlowProgramFrame(session, frameProfile, drawBegan, builtinsBefore, profiled);
         LegacyPerfLog.Part(LegacyPerfLog.Program);
         presentation.AdvanceParticles(delta);
@@ -1996,7 +2025,7 @@ public partial class LegacyGame : Node
 
     private double _padLookAt;
 
-    private LegacyInput SampleInput(LegacyClientSession session)
+    private LegacyInput SampleInput(LegacyClientSession session, float frameDelta)
     {
         CsqcClientState state = session.State;
         bool focus = GameHasKeyFocus;
@@ -2045,6 +2074,7 @@ public partial class LegacyGame : Node
         {
             if (state.WantsMouseMove)
             {
+                _mouseAccel.Reset();
                 if (_mousePosition != _reportedMousePosition && _viewSize.X > 0 && _viewSize.Y > 0)
                 {
                     _reportedMousePosition = _mousePosition;
@@ -2053,14 +2083,26 @@ public partial class LegacyGame : Node
                     host.InputEvent(3, x, y);
                 }
             }
-            else if (focus && delta != Vector2.Zero)
+            else if (focus)
             {
-                host.InputEvent(2, delta.X, delta.Y);
+                if (delta != Vector2.Zero)
+                    host.InputEvent(2, delta.X, delta.Y);
                 float zoom = state.ViewZoom > 0 ? state.ViewZoom : 1f;
-                state.ViewAngles = LegacyInputMath.MouseLook(state.ViewAngles, delta.X, delta.Y,
-                    Positive(cvars, "sensitivity", 3), float.IsFinite(state.SensitivityScale) ? state.SensitivityScale : 1, zoom,
+                float sens = Positive(cvars, "sensitivity", 3);
+                VortexArena.Common.Input.MouseAccelParams accelParams = LegacyInputMath.ReadMouseAccelParams(cvars);
+                state.ViewAngles = LegacyInputMath.MouseLook(state.ViewAngles, delta.X, delta.Y, frameDelta,
+                    _mouseAccel, in accelParams, sens,
+                    float.IsFinite(state.SensitivityScale) ? state.SensitivityScale : 1, zoom,
                     Number(cvars, "m_yaw", 0.022f), Number(cvars, "m_pitch", 0.022f), Number(cvars, "in_pitch_min", -90), Number(cvars, "in_pitch_max", 90));
             }
+            else
+            {
+                _mouseAccel.Reset();
+            }
+        }
+        else
+        {
+            _mouseAccel.Reset();
         }
 
         double now = Now;
@@ -2302,12 +2344,13 @@ public partial class LegacyGame : Node
         }
         finally
         {
+            _cvarSync?.Dispose();
+            _cvarSync = null;
+            _virtualCvars?.Dispose();
+            _virtualCvars = null;
             if (_shared is not null) _shared.Cvars.Changed -= OnSharedCvarChanged;
             if (PlayerCvars is { } nativeCvars)
-            {
                 nativeCvars.Changed -= OnNativeCvarTyped;
-                nativeCvars.Changed -= OnPlayerSettingChanged;
-            }
             if (_server is { } server)
             {
                 // SV_Shutdown: every other client is told, the program's shutdown hook runs, a UDP socket is

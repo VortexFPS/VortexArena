@@ -435,7 +435,15 @@ public partial class LegacyMenu : Node
         for (int i = 0; i < argv.Count; i++)
         {
             if (i > 0) text.Append(' ');
-            text.Append(argv[i].Contains(' ') || argv[i].Length == 0 ? "\"" + argv[i] + "\"" : argv[i]);
+            string arg = argv[i];
+            bool quote = arg.Length == 0;
+            if (!quote)
+            {
+                foreach (char c in arg)
+                    if (c <= ' ' || c is '"' or ';') { quote = true; break; }
+            }
+            if (quote) text.Append('"').Append(arg.Replace("\\", "\\\\").Replace("\"", "\\\"")).Append('"');
+            else text.Append(arg);
         }
         return text.ToString();
     }

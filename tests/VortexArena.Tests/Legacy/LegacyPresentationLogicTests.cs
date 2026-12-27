@@ -444,6 +444,50 @@ public class LegacyPresentationLogicTests
         Near(new QcVector(1, 2, 3), LegacyInputMath.MouseLook(new QcVector(1, 2, 3), float.NaN, 5, 3, 1, 1));
     }
 
+    [Fact]
+    public void MouseLook_AppliesFilterAndAccelerationCvars()
+    {
+        var cvars = new VortexArena.Engine.Simulation.CvarService();
+        CsqcEngineCvars.Register(cvars);
+
+        // At stock DP defaults (m_filter 0, m_accelerate 1, power/natural off), accel overload matches raw MouseLook.
+        var defaults = LegacyInputMath.ReadMouseAccelParams(cvars);
+        var accel = new VortexArena.Common.Input.MouseAccel();
+        QcVector raw = LegacyInputMath.MouseLook(new QcVector(0, 90, 0), 40, 20, 3, 1, 1);
+        QcVector withDefaults = LegacyInputMath.MouseLook(new QcVector(0, 90, 0), 40, 20, 1f / 120f, accel, in defaults, 3, 1, 1);
+        Near(raw, withDefaults, 1e-4f);
+
+        // m_filter 1 averages current and previous frame deltas, and drains the remaining half on a zero-delta frame.
+        cvars.Set("m_filter", "1");
+        var filterParams = LegacyInputMath.ReadMouseAccelParams(cvars);
+        Assert.True(filterParams.MFilter);
+        accel.Reset();
+        QcVector f1 = LegacyInputMath.MouseLook(default, 100, 0, 1f / 120f, accel, in filterParams, 3, 1, 1);
+        Near(-3.3f, f1.Y, 1e-3f); // half of 6.6 deg
+        QcVector f2 = LegacyInputMath.MouseLook(f1, 0, 0, 1f / 120f, accel, in filterParams, 3, 1, 1);
+        Near(-6.6f, f2.Y, 1e-3f); // drains the second half cleanly
+
+        // Linear m_accelerate > 1 scales up fast flicks above minspeed.
+        cvars.Set("m_filter", "0");
+        cvars.Set("m_accelerate", "2");
+        cvars.Set("m_accelerate_minspeed", "100");
+        cvars.Set("m_accelerate_maxspeed", "1000");
+        var linearParams = LegacyInputMath.ReadMouseAccelParams(cvars);
+        accel.Reset();
+        // 50 counts in 10ms = 5000 px/s >= maxspeed (1000) -> full 2x linear acceleration.
+        QcVector fastLinear = LegacyInputMath.MouseLook(default, 50, 0, 0.01f, accel, in linearParams, 3, 1, 1);
+        Near(-6.6f, fastLinear.Y, 1e-3f); // 2x of 3.3 deg
+
+        // Natural acceleration eases sensitivity up toward natural_accelsenscap.
+        cvars.Set("m_accelerate", "1");
+        cvars.Set("m_accelerate_natural_strength", "1");
+        cvars.Set("m_accelerate_natural_accelsenscap", "2");
+        var naturalParams = LegacyInputMath.ReadMouseAccelParams(cvars);
+        accel.Reset();
+        QcVector fastNatural = LegacyInputMath.MouseLook(default, 50, 0, 0.01f, accel, in naturalParams, 3, 1, 1);
+        Assert.True(fastNatural.Y < -5.5f && fastNatural.Y >= -6.601f, $"expected natural accel between -5.5 and -6.6 deg, got {fastNatural.Y}");
+    }
+
     // ---- mark and sweep --------------------------------------------------------------------------------
 
     [Fact]

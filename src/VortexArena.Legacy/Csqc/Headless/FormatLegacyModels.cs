@@ -278,7 +278,7 @@ public sealed class FormatLegacyModels : ILegacyModels
         LegacyModel? rootModel = LoadFor(host, edict);
         if (rootModel is null) { FillIdentityTagInfo(out info); return 3; }
 
-        int code = TagMatrixWithModel(host, edict, tagIndex, rootModel, out BoneMatrix matrix, out BoneMatrix local, out int localParent, out string? localName);
+        int code = TagMatrixWithModel(host, edict, tagIndex, rootModel, out BoneMatrix matrix, out BoneMatrix local, out int localParent, out string? localName, out _, applyViewTransform: true);
         info.Origin = Q(matrix.Origin);
         info.Forward = Q(matrix.Fwd);
         info.Right = Q(-matrix.Left);
@@ -303,31 +303,47 @@ public sealed class FormatLegacyModels : ILegacyModels
         info.LocalUp = new QcVector(0, 0, 1);
     }
 
+    /// <summary>Builds the world-space view matrix for an <c>RF_VIEWMODEL</c> chain from the final camera origin and angles.</summary>
+    public static BoneMatrix ViewMatrix(QcVector origin, QcVector angles) => FromQuakeEntity(V(origin), V(angles), 1);
+
     /// <summary>
     /// CL_GetTagMatrix: where a tag of an entity is in the world, following the chain of
     /// .tag_entity / .tag_index attachments up to an unattached entity. Returns the C's code:
     /// 0 ok, 1 world entity, 2 free entity, 3 no model, 4 no such tag, 5 attachment loop.
     /// "warnings and errors return identical matrix".
     /// </summary>
-    public int TagMatrix(int edict, int tagIndex, out BoneMatrix matrix)
+    public int TagMatrix(int edict, int tagIndex, out BoneMatrix matrix) =>
+        TagMatrix(edict, tagIndex, out matrix, out _, applyViewTransform: true);
+
+    /// <summary>
+    /// CL_GetTagMatrix with optional deferral of the <c>RF_VIEWMODEL</c> view transform: when
+    /// <paramref name="applyViewTransform"/> is false and the attachment chain is rooted in an
+    /// <c>RF_VIEWMODEL</c> entity, <paramref name="matrix"/> is returned in view-local space and
+    /// <paramref name="isViewModel"/> is set true so the renderer can compose it against the final
+    /// committed camera transform in <c>RenderScene</c>.
+    /// </summary>
+    public int TagMatrix(int edict, int tagIndex, out BoneMatrix matrix, out bool isViewModel, bool applyViewTransform = true)
     {
         matrix = BoneMatrix.Identity;
+        isViewModel = false;
         if (_host is not { } host) return 3;
         QcVm vm = host.Vm;
         if (edict == 0) return 1;
         if ((uint)edict >= (uint)vm.NumEdicts || vm.IsFree(edict)) return 2;
         LegacyModel? rootModel = LoadFor(host, edict);
         if (rootModel is null) return 3;
-        return TagMatrixWithModel(host, edict, tagIndex, rootModel, out matrix, out _, out _, out _);
+        return TagMatrixWithModel(host, edict, tagIndex, rootModel, out matrix, out _, out _, out _, out isViewModel, applyViewTransform);
     }
 
     private int TagMatrixWithModel(CsqcHost host, int edict, int tagIndex, LegacyModel? firstModel,
-        out BoneMatrix matrix, out BoneMatrix firstLocal, out int firstParent, out string? firstName)
+        out BoneMatrix matrix, out BoneMatrix firstLocal, out int firstParent, out string? firstName,
+        out bool isViewModel, bool applyViewTransform)
     {
         matrix = BoneMatrix.Identity;
         firstLocal = BoneMatrix.Identity;
         firstParent = 0;
         firstName = null;
+        isViewModel = false;
         QcVm vm = host.Vm;
         CsqcFieldOffsets f = host.Fields;
 
@@ -359,7 +375,8 @@ public sealed class FormatLegacyModels : ILegacyModels
         }
 
         // "RENDER_VIEWMODEL magic": the root of the chain is drawn relative to the view.
-        if ((QcVm.FloatToInt(vm.PeekFieldFloat(edict, f.RenderFlags)) & RfViewModel) != 0)
+        isViewModel = (QcVm.FloatToInt(vm.PeekFieldFloat(edict, f.RenderFlags)) & RfViewModel) != 0;
+        if (isViewModel && applyViewTransform)
         {
             (QcVector origin, QcVector angles) = View?.Invoke() ?? default;
             result = BoneMatrix.Concat(FromQuakeEntity(V(origin), V(angles), 1), result);

@@ -262,7 +262,7 @@ public static class BindTable
             return;
 
         // Context-aware bind: acts as held +hook while offhand grappling hook is enabled, otherwise switches to
-        // last weapon on press (Vortex Default's E bind).
+        // last weapon on press (Vortex Default's Q bind).
         if (command.Equals("+weapon_last_or_hook", StringComparison.OrdinalIgnoreCase))
         {
             if (pressed)

@@ -188,9 +188,12 @@ public partial class SingleplayerScreen : MenuScreen, INexposeeDialog
     internal static bool StartInstantAction(IReadOnlyCollection<string>? only, string? onMap = null)
     {
         var rng = new Random();
+        string[] visibleDefaults = new[] { "dm", "ctf", "tdm", "ca", "freezetag", "kh", "lms", "dom", "ons", "as" }
+            .Where(GameTypes.IsVisibleInMenu)
+            .ToArray();
         if (onMap is not null)
         {
-            only = (only is { Count: > 0 } ? only : new[] { "dm", "ctf", "tdm", "ca", "freezetag", "kh", "lms", "dom", "ons", "as" })
+            only = (only is { Count: > 0 } ? only : visibleDefaults)
                 .Where(m => InstantMaps(m).Contains(onMap)).ToList();
             if (only.Count == 0)
                 return false;
@@ -216,6 +219,11 @@ public partial class SingleplayerScreen : MenuScreen, INexposeeDialog
         if (only is { Count: > 0 } && !only.Contains(gt))
         {
             gt = only.ElementAt(rng.Next(only.Count));
+            (pmin, pmax, pstep) = InstantRange(gt);
+        }
+        else if ((only is null || only.Count == 0) && !GameTypes.IsVisibleInMenu(gt) && visibleDefaults.Length > 0)
+        {
+            gt = visibleDefaults[rng.Next(visibleDefaults.Length)];
             (pmin, pmax, pstep) = InstantRange(gt);
         }
         if (GameTypes.ByName(gt) is null)

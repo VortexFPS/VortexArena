@@ -51,7 +51,7 @@ public sealed partial class HostPage : VxPage
 
     protected override void Build()
     {
-        if (MenuState.Cvars.GetString(ModeCvar) is { Length: > 0 } mode && GameTypes.ByName(mode) is not null) _mode = mode;
+        if (MenuState.Cvars.GetString(ModeCvar) is { Length: > 0 } mode && GameTypes.IsVisibleInMenu(mode)) _mode = mode;
         if (_map.Length == 0) _map = MenuState.Cvars.GetString(MapCvar);
         _list = CreateGameScreen.MaplistSet();
 
@@ -100,7 +100,7 @@ public sealed partial class HostPage : VxPage
     {
         string[] first = CreateGameScreen.DefaultGametypeOrder;
         int Rank(GameType g) { int i = Array.FindIndex(first, n => n.Equals(g.NetName, StringComparison.OrdinalIgnoreCase)); return i < 0 ? int.MaxValue : i; }
-        return GameTypes.All.OrderBy(Rank).ThenBy(g => g.DisplayName, StringComparer.OrdinalIgnoreCase);
+        return GameTypes.MenuVisible.OrderBy(Rank).ThenBy(g => g.DisplayName, StringComparer.OrdinalIgnoreCase);
     }
 
     public override Control BarTools() => VxControl.Search(_search, "Find a map", 260f, t => { _search = t; Fill(); });

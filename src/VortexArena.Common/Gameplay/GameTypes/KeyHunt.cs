@@ -209,6 +209,8 @@ public sealed class KeyHunt : GameType
         TeamGame = true;
     }
 
+    public override bool IsHiddenInMenu => true;
+
     public override string MenuSummary => "Gather all the keys to win the round";
 
     public override void OnInit()

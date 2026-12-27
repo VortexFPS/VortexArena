@@ -14,7 +14,8 @@ public sealed partial class InstantActionPage : VxPage
 {
     private const string ModesCvar = "menu_instant_modes";
     private const float AreaW = 1340f, Gap = 12f, CaptionH = 38f;
-    private static readonly string[] Modes = { "dm", "ctf", "tdm", "ca", "freezetag", "kh", "lms", "dom", "ons", "as" };
+    private static readonly string[] CandidateModes = { "dm", "ctf", "tdm", "ca", "freezetag", "kh", "lms", "dom", "ons", "as" };
+    private static string[] VisibleModes() => CandidateModes.Where(GameTypes.IsVisibleInMenu).ToArray();
 
     public override string Shot => "single";
     private HashSet<string> _modes = new(StringComparer.OrdinalIgnoreCase);
@@ -32,17 +33,19 @@ public sealed partial class InstantActionPage : VxPage
 
     protected override void Build()
     {
-        _modes = new(MenuState.Cvars.GetString(ModesCvar).Split(' ', StringSplitOptions.RemoveEmptyEntries).Where(m => Modes.Contains(m)), StringComparer.OrdinalIgnoreCase);
+        string[] visibleModes = VisibleModes();
+        _modes = new(MenuState.Cvars.GetString(ModesCvar).Split(' ', StringSplitOptions.RemoveEmptyEntries).Where(m => visibleModes.Contains(m, StringComparer.OrdinalIgnoreCase)), StringComparer.OrdinalIgnoreCase);
         float inner = AreaW - 96f;
         VBoxContainer col = Vx.Col(0f, VxPanel.Heading("Modes", "", out _picked));
-        var modes = new GridContainer { Columns = 5, MouseFilter = MouseFilterEnum.Ignore };
+        int cols = Math.Min(5, Math.Max(1, visibleModes.Length));
+        var modes = new GridContainer { Columns = cols, MouseFilter = MouseFilterEnum.Ignore };
         modes.AddThemeConstantOverride("h_separation", Vx.P(9));
         modes.AddThemeConstantOverride("v_separation", Vx.P(9));
         _modeTiles.Clear();
-        foreach (string m in Modes)
+        foreach (string m in visibleModes)
         {
             string mode = m, name = VxServers.ModeName(m);
-            var t = new VxItem((inner - 36f) / 5f, 58f, x => PaintMode(x, mode, name)) { Selected = _modes.Contains(m), TooltipText = GameTypes.ByName(m)?.MenuSummary ?? "" };
+            var t = new VxItem((inner - 9f * (cols - 1)) / cols, 58f, x => PaintMode(x, mode, name)) { Selected = _modes.Contains(m), TooltipText = GameTypes.ByName(m)?.MenuSummary ?? "" };
             t.OnPress = () => Toggle(t, mode);
             _modeTiles.Add(t);
             modes.AddChild(t);
@@ -122,7 +125,7 @@ public sealed partial class InstantActionPage : VxPage
         Fill();
     }
 
-    private IReadOnlyCollection<string> Playing => _modes.Count > 0 ? _modes : Modes;
+    private IReadOnlyCollection<string> Playing => _modes.Count > 0 ? _modes : VisibleModes();
 
     private void Play(string? map)
     {

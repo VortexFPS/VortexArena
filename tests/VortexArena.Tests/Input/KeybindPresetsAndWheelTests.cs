@@ -35,8 +35,8 @@ public sealed class KeybindPresetsAndWheelTests
             (k, cmd) => binds[k] = cmd,
             k => binds.Remove(k));
 
-        Assert.Equal("+weapon_last_or_hook", binds["E"]);
-        Assert.Equal("+weapon_wheel", binds["Q"]);
+        Assert.Equal("+weapon_wheel", binds["E"]);
+        Assert.Equal("+weapon_last_or_hook", binds["Q"]);
         Assert.Equal("+crouch", binds["CTRL"]);
         Assert.Equal("+crouch", binds["SHIFT"]);
         Assert.Equal("weapon_best", binds["X"]);
@@ -75,25 +75,25 @@ public sealed class KeybindPresetsAndWheelTests
         try
         {
             BindTable.OffhandHookEnabled = () => hookEnabled;
-            BindTable.Bind("e", "+weapon_last_or_hook");
+            BindTable.Bind("q", "+weapon_last_or_hook");
 
-            // Offhand hook OFF -> E triggers weapon_last, never holds Hook button.
-            BindTable.HandleBind("e", true, cmd => fired.Add(cmd));
+            // Offhand hook OFF -> Q triggers weapon_last, never holds Hook button.
+            BindTable.HandleBind("q", true, cmd => fired.Add(cmd));
             Assert.Single(fired, "weapon_last");
             Assert.False(BindTable.HookHeld);
-            BindTable.HandleBind("e", false, cmd => fired.Add(cmd));
+            BindTable.HandleBind("q", false, cmd => fired.Add(cmd));
             Assert.Single(fired);
 
-            // Offhand hook ON -> E acts as held +hook, never triggers weapon_last.
+            // Offhand hook ON -> Q acts as held +hook, never triggers weapon_last.
             fired.Clear();
             hookEnabled = true;
-            BindTable.HandleBind("e", true, cmd => fired.Add(cmd));
+            BindTable.HandleBind("q", true, cmd => fired.Add(cmd));
             Assert.Empty(fired);
             Assert.True(BindTable.HookHeld);
 
-            // Even if offhand hook is toggled off mid-hold, releasing E still cleanly releases Hook.
+            // Even if offhand hook is toggled off mid-hold, releasing Q still cleanly releases Hook.
             hookEnabled = false;
-            BindTable.HandleBind("e", false, cmd => fired.Add(cmd));
+            BindTable.HandleBind("q", false, cmd => fired.Add(cmd));
             Assert.False(BindTable.HookHeld);
             Assert.Empty(fired);
         }
@@ -198,8 +198,8 @@ public sealed class KeybindPresetsAndWheelTests
         {
             var binds = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
             {
-                ["Q"] = "+weapon_wheel",
-                ["E"] = "+weapon_last_or_hook",
+                ["E"] = "+weapon_wheel",
+                ["Q"] = "+weapon_last_or_hook",
                 ["F"] = "+use",
                 ["T"] = "messagemode",
                 ["Y"] = "messagemode2",

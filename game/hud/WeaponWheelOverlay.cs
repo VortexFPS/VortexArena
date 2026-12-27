@@ -8,7 +8,7 @@ using VortexArena.Game.Menu;
 namespace VortexArena.Game.Hud;
 
 /// <summary>
-/// Live in-match radial weapon wheel overlay (bound to <c>+weapon_wheel</c> / <c>Q</c> in Vortex Default).
+/// Live in-match radial weapon wheel overlay (bound to <c>+weapon_wheel</c> / <c>E</c> in Vortex Default).
 /// Keeps the FPS mouse captured while open — accumulating mouse deltas into a bounded virtual pointer so fast
 /// flicks feel instant and movement (WASD / Jump / Crouch / Hook) stays 100% responsive underneath.
 /// Supports Hold, Toggle, and Smart (tap-to-toggle / hold-to-flick) modes plus multi-layer switching.

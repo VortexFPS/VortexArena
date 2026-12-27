@@ -104,7 +104,7 @@ public static class VxServers
 
     private static readonly Dictionary<string, string> ModNames = new(StringComparer.OrdinalIgnoreCase)
     {
-        ["instagib"] = "InstaGib", ["minstagib"] = "InstaGib", ["overkill"] = "Overkill", ["ok"] = "Overkill", ["cts"] = "Race CTS", ["xdf"] = "Defrag",
+        ["instagib"] = "InstaGib", ["minstagib"] = "InstaGib", ["overkill"] = "Overkill", ["ok"] = "Overkill", ["cts"] = "Race", ["xdf"] = "Defrag",
         ["defrag"] = "Defrag", ["xpm"] = "XPM", ["nix"] = "NIX", ["nexball"] = "Nexball", ["dodging"] = "Dodging", ["smb"] = "SMB",
     };
 
@@ -164,7 +164,8 @@ public static class VxServers
     public static HashSet<string> QuickModes()
     {
         var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (string m in MenuState.Cvars.GetString(ModesCvar).Split(' ', StringSplitOptions.RemoveEmptyEntries)) set.Add(m);
+        foreach (string m in MenuState.Cvars.GetString(ModesCvar).Split(' ', StringSplitOptions.RemoveEmptyEntries))
+            if (!GameTypes.IsHidden(m)) set.Add(m);
         return set;
     }
 

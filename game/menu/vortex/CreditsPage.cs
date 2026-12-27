@@ -114,7 +114,7 @@ public sealed partial class CreditsPage : VxPage
             panel.Body.AddChild(l);
         }
         var ok = new VxButton("Close", VxButton.Kind.Primary, 2, Host.CloseOverlay, 160f);
-        panel.Body.AddChild(Vx.Pad(Vx.Row(12f, ok, new VxButton("Read the full license", VxButton.Kind.Plain, 2, () => OS.ShellOpen("https://www.gnu.org/licenses/gpl-3.0.html"))
+        panel.Body.AddChild(Vx.Pad(Vx.Row(12f, ok, new VxButton("Read the full license", VxButton.Kind.Plain, 2, () => Host.ConfirmExternalLink("https://www.gnu.org/licenses/gpl-3.0.html"))
             { TooltipText = Localization.Tr("Opens in your web browser") }), 0f, 8f, 0f, 0f));
         Host.Overlay(panel, ok);
     }

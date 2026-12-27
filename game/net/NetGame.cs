@@ -403,6 +403,9 @@ public sealed partial class NetGame : Node3D
     /// <summary>The in-process listen-server world (host mode), or null on a pure <c>--connect</c> client. The
     /// console routes gameplay commands here directly when present (else over the remote string-command channel).</summary>
     public GameWorld? ServerWorld => _serverWorld;
+    public string ConnectedHost => _host;
+    public int ConnectedPort => _port;
+    public int? LocalRconPort => _server?.RconPort;
 
     /// <summary>The local human <see cref="Player"/> on the listen-server world (the <c>caller</c> for console
     /// client-commands), resolved from the local client's current sign-on. While disconnected or signing on
@@ -2147,9 +2150,10 @@ public sealed partial class NetGame : Node3D
             foreach (var (name, body) in bootConfig.Aliases)
                 if (name.StartsWith("sv_vote_gametype_hook_", StringComparison.OrdinalIgnoreCase))
                     voteConfig.DefineAlias(name, body);
-            voteConfig.RegisterCommand("maplist", args =>
-                VortexArena.Engine.Console.ConsoleCommands.EditMaplist(args, world.Services.Cvars,
-                    text => GD.Print(text), world.Rotation.MapExists, world.Rotation.MapSupportsGametype, Random.Shared));
+            VortexArena.Engine.Console.ConsoleCommands.RegisterMaplistCommand(
+                voteConfig, world.Services.Cvars, text => GD.Print(text),
+                world.Rotation.MapExists, world.Rotation.MapSupportsGametype,
+                Random.Shared, cmd.Replies.GetMaplist);
         }
         cmd.GameTypeVoteHookHandler = name => voteConfig?.ExecuteLine($"sv_vote_gametype_hook_{name}");
 
@@ -2340,6 +2344,26 @@ public sealed partial class NetGame : Node3D
             float duration = _demoRecorder.DurationSeconds;
             StopDemoRecording();
             ctx.Print($"completed demo: {path} ({duration:0.0}s)");
+            return true;
+        });
+
+        cmd.Register("stopdemo", "stopdemo — stop demo recording or active demo playback", ctx =>
+        {
+            if (_demoRecorder is not null)
+            {
+                string path = _demoRecorder.Path;
+                float duration = _demoRecorder.DurationSeconds;
+                StopDemoRecording();
+                ctx.Print($"completed demo: {path} ({duration:0.0}s)");
+                return true;
+            }
+            if (_demoPlayback is not null)
+            {
+                ctx.Print("stopping demo playback");
+                Callable.From(() => Menu.MenuCommand.Disconnect?.Invoke()).CallDeferred();
+                return true;
+            }
+            ctx.Print("not recording or playing a demo");
             return true;
         });
 

@@ -115,12 +115,26 @@ public static class SpawnSystem
     /// <summary>Only a validated model name crosses the wire. ServerEntities.SetModel keeps the player hull.</summary>
     public static void ApplyPlayerModel(Player p)
     {
-        bool custom = IsForgeModel(p.ForgeModel) && !CvarBool("sv_defaultcharacter", false);
-        string model = custom ? p.ForgeModel : CvarStr(CvarDefaultPlayerModel);
+        bool forceDefault = CvarBool("sv_defaultcharacter", false);
+        bool customForge = !forceDefault && IsForgeModel(p.ForgeModel);
+        string model;
+        if (customForge)
+            model = p.ForgeModel;
+        else if (!forceDefault && !string.IsNullOrEmpty(p.DesiredPlayerModel))
+            model = p.DesiredPlayerModel;
+        else
+            model = CvarStr(CvarDefaultPlayerModel);
+
         if (string.IsNullOrEmpty(model)) model = DefaultPlayerModel;
         if (Api.Services is not null) Api.Entities.SetModel(p, model);
         else p.Model = model;
-        p.Skin = custom ? 0 : Cvar(CvarDefaultPlayerSkin, 0f);
+
+        if (customForge)
+            p.Skin = 0;
+        else if (!forceDefault && p.DesiredPlayerSkin >= 0)
+            p.Skin = p.DesiredPlayerSkin;
+        else
+            p.Skin = Cvar(CvarDefaultPlayerSkin, 0f);
     }
 
     private const string CvarDefaultPlayerModel = "sv_defaultplayermodel";

@@ -150,6 +150,9 @@ public partial class Shell : Node
     // A session on a stock Xonotic server (legacy compatibility mode): the sibling of _netGame. At most one
     // of the two exists at a time; TeardownGame clears both.
     private VortexArena.Game.Legacy.LegacyGame? _legacyGame;
+    // Last connected remote server (Native or Legacy), for DP `reconnect`.
+    private string? _lastConnectAddress;
+    private bool _lastConnectWasLegacy;
     // Xonotic's own menu program (menu.dat), when --legacy-menu or the legacy_menu command started it. While
     // it exists the native menu stays hidden, a legacy session runs on ITS console, and Escape is its key.
     private VortexArena.Game.Legacy.LegacyMenu? _legacyMenu;
@@ -271,11 +274,13 @@ public partial class Shell : Node
         string fileName = (sc >= 0 && sc + 1 < args.Length && !args[sc + 1].StartsWith("--"))
             ? args[sc + 1]
             : "server.cfg";
-        MenuState.Interp!.RegisterCommand("maplist", args =>
-            VortexArena.Engine.Console.ConsoleCommands.EditMaplist(args, MenuState.Cvars, text => GD.Print(text),
-                map => VortexArena.Formats.Vmap.VmapMapSource.MapExists(map, MenuState.Vfs, Vmap.VmapService.FindPackage),
-                map => MapInfoCache.Supports(MapInfoCache.Get(map),
-                    GameTypes.ByName(BootGametype)?.NetName ?? "dm", MenuState.Cvars), Random.Shared));
+        VortexArena.Engine.Console.ConsoleCommands.RegisterMaplistCommand(
+            MenuState.Interp!, MenuState.Cvars, text => GD.Print(text),
+            map => VortexArena.Formats.Vmap.VmapMapSource.MapExists(map, MenuState.Vfs, Vmap.VmapService.FindPackage),
+            map => MapInfoCache.Supports(MapInfoCache.Get(map),
+                GameTypes.ByName(BootGametype)?.NetName ?? "dm", MenuState.Cvars),
+            Random.Shared,
+            () => MapList.OfflineMaplistReply(MenuState.Cvars));
         MenuState.ExecServerConfig(fileName);
     }
 
@@ -331,6 +336,9 @@ public partial class Shell : Node
         {
             Name = "Console",
             ClientEntities = () => _netGame?.ConsoleClientEntities,
+            IsHosting = () => _netGame?.ServerWorld is not null || _legacyGame is { IsLocal: true, Ended: false },
+            RconTargetResolver = ResolveRconTarget,
+            IsPlayingLegacyDemo = () => _legacyGame?.DemoPath is { Length: > 0 },
             AnswerNamePrompt = allow =>
             {
                 if (_menu?.Current is not DialogUid2Name prompt || !prompt.IsVisibleInTree())
@@ -416,11 +424,14 @@ public partial class Shell : Node
                 RouteRemoteCommand(line);
         };
         chatLayer.AddChild(_chatPrompt);
-        MenuState.Interp!.RegisterCommand("messagemode", _ => OpenChatPrompt(team: false));
-        MenuState.Interp!.RegisterCommand("messagemode2", _ => OpenChatPrompt(team: true));
+        MenuState.Interp!.RegisterCommand("messagemode", _ => OpenChatPrompt(team: false),
+            "open the in-game global chat input prompt");
+        MenuState.Interp!.RegisterCommand("messagemode2", _ => OpenChatPrompt(team: true),
+            "open the in-game team chat input prompt");
         // DP commandmode [prefill…]: the raw-command variant of messagemode (see OpenCommandPrompt).
         MenuState.Interp!.RegisterCommand("commandmode",
-            a => OpenCommandPrompt(a.Count >= 2 ? string.Join(' ', a.Skip(1)) : ""));
+            a => OpenCommandPrompt(a.Count >= 2 ? string.Join(' ', a.Skip(1)) : ""),
+            "open the in-game single-line command prompt, optionally prefilled");
         // Direct hook for callers that must preserve exact quoting in the prefill (the scoreboard's Ctrl+T tell).
         Menu.MenuCommand.OpenCommandPrompt = OpenCommandPrompt;
 
@@ -461,10 +472,11 @@ public partial class Shell : Node
         {
             Loaders.AssetSystem? sys = _netGame?.LiveAssets ?? MenuState.SharedAssets?.Assets;
             if (sys is null) { Log.Info("[vram census] no asset system yet"); return; }
-            int top = args.Count > 0 && int.TryParse(args[0], out int n) ? n : 25;
+            int top = args.Count >= 2 && int.TryParse(args[1], System.Globalization.NumberStyles.Integer,
+                System.Globalization.CultureInfo.InvariantCulture, out int n) && n > 0 ? n : 25;
             foreach (string line in sys.VramCensus(top).TrimEnd().Split('\n'))
                 Log.Info(line);
-        });
+        }, "inventory resident texture VRAM by category and top N textures: r_vram_census [N]");
         // ...and the same census, once, in every profiler session summary — so a capture's "vram NMB" monitor
         // line names its own composition without anyone having to remember the console command.
         Client.FrameProfiler.VramCensusProvider =
@@ -735,11 +747,32 @@ public partial class Shell : Node
         };
         MenuCommand.StartEditor = EditorMap;
         MenuCommand.Connect = OnConnect;
+        MenuCommand.Reconnect = ReconnectToLastServer;
         MenuCommand.PlayDemo = (path, timedemo) =>
         {
-            if (path.EndsWith(Net.DemoFiles.Extension, StringComparison.OrdinalIgnoreCase)) { StartReplay(path); return; }
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                _console.Print(timedemo ? "usage: timedemo <filename>" : "usage: playdemo <filename>");
+                return;
+            }
+            string nativePath = Net.NetGame.ResolveDemoPath(path);
+            if (path.EndsWith(Net.DemoFiles.Extension, StringComparison.OrdinalIgnoreCase)
+                || System.IO.File.Exists(nativePath))
+            {
+                StartReplay(path);
+                return;
+            }
             if (MenuState.Vfs is { } files)
-                StartLegacySession(path, null, path, files, timedemo);
+            {
+                string demCandidate = path.EndsWith(".dem", StringComparison.OrdinalIgnoreCase) ? path : path + ".dem";
+                if (files.Exists(path) || files.Exists(demCandidate) || files.Exists("demos/" + path)
+                    || files.Exists("demos/" + demCandidate) || System.IO.File.Exists(path))
+                {
+                    StartLegacySession(path, null, path, files, timedemo);
+                    return;
+                }
+            }
+            _console.Print($"{(timedemo ? "timedemo" : "playdemo")}: demo \"{path}\" not found (looked for {nativePath}).");
         };
 
         // --- T50: the menu nav verbs + the live-match gameplay-command channel ---
@@ -1321,6 +1354,7 @@ public partial class Shell : Node
     private void TeardownGame()
     {
         _welcome = default;
+        _console?.RestoreSettemp();
         // Close the messagemode prompt if the match ends while it's open — otherwise the Shell-lifetime overlay
         // (CanvasLayer 90, above the menu) keeps drawing over the main menu and its _Input eats every keystroke,
         // and the static IsOpen leaks into the next match (movement/fire suppressed + BUTTON_CHAT forced).
@@ -1380,6 +1414,8 @@ public partial class Shell : Node
             Log.Warn("[Shell] connect: empty address.");
             return;
         }
+        _lastConnectAddress = address.Trim();
+        _lastConnectWasLegacy = false;
         Log.Info($"[Shell] connecting to {address}.");
         Game.Menu.Vortex.VxServers.Remember(address);
         TeardownGame();
@@ -1469,8 +1505,45 @@ public partial class Shell : Node
     /// </summary>
     public void ConnectToLegacyServer(string address)
     {
+        if (!string.IsNullOrWhiteSpace(address))
+        {
+            _lastConnectAddress = address.Trim();
+            _lastConnectWasLegacy = true;
+        }
         Game.Menu.Vortex.VxServers.Remember(address);
         StartLegacySession(address, null);
+    }
+
+    private void ReconnectToLastServer()
+    {
+        if (string.IsNullOrWhiteSpace(_lastConnectAddress))
+        {
+            _console.Print("reconnect: no previous server to reconnect to.");
+            return;
+        }
+        if (_lastConnectWasLegacy)
+            ConnectToLegacyServer(_lastConnectAddress);
+        else
+            ConnectToServer(_lastConnectAddress);
+    }
+
+    private (string Host, int Port, int? FallbackPort)? ResolveRconTarget()
+    {
+        if (_netGame is not null)
+        {
+            if (_netGame.LocalRconPort is int localPort)
+                return ("127.0.0.1", localPort, null);
+            string host = string.IsNullOrWhiteSpace(_netGame.ConnectedHost) ? "127.0.0.1" : _netGame.ConnectedHost;
+            int gamePort = _netGame.ConnectedPort > 0 ? _netGame.ConnectedPort : Net.NetGame.DefaultPort;
+            return (host, gamePort + 1, gamePort);
+        }
+        if (_legacyGame is { IsLocal: false } legacy && !string.IsNullOrWhiteSpace(legacy.Address))
+        {
+            if (Game.Legacy.LegacyGame.TryParseAddress(legacy.Address, out string host, out int port))
+                return (host, port, null);
+            return (legacy.Address, 26000, null);
+        }
+        return null;
     }
 
     /// <summary>

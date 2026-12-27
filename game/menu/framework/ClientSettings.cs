@@ -259,6 +259,9 @@ public static class ClientSettings
             "allows toggleconsole binds to close the console as well; when set to 2, this even works when not " +
             "at the start of the line in console input");
         c.Register("condump_stripcolors", "0", save, "strip color codes from console dumps");
+        c.Register("rcon_password", "", CvarFlags.Private, "password sent by the client `rcon` command (never saved or printed)");
+        c.Register("rcon_address", "", CvarFlags.None, "explicit host[:port] target for `rcon` (empty = currently connected server)");
+        c.Register("rcon_secure", "1", CvarFlags.None, "rcon authentication mode: 0 = plaintext (localhost), 1 = time HMAC-MD4, 2 = challenge HMAC-MD4");
         // The virtual 2D canvas DP measures con_textsize against (Xonotic ships 800x600). The console scales its
         // font by viewportHeight / vid_conheight, so a 10px con_textsize reads the same at every resolution.
         c.Register("vid_conwidth", "800", save, "virtual width of 2D graphics system");

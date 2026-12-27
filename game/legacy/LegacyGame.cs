@@ -902,13 +902,14 @@ public partial class LegacyGame : Node
             session.Set("name", name);
         }
         // These always cross, changed or not.
-        foreach (string cvar in new[] { "_cl_color", "_cl_playermodel", "_cl_playerskin", "_cl_rate", "sensitivity", "m_pitch", "m_yaw", "m_filter", "fov", "r_drawexteriormodel" })
+        LegacyPlayerCvars.CopyAppearance(player, session);
+        foreach (string cvar in new[] { "_cl_color", "_cl_rate", "sensitivity", "m_pitch", "m_yaw", "m_filter", "fov", "r_drawexteriormodel" })
             LegacyPlayerCvars.Copy(player, session, cvar);
         int copied = 0;
         foreach (string cvar in player.Names)
         {
             LegacyAudioCvars.Copy(player, session, cvar);
-            if (player.IsModified(cvar) && LegacyPlayerCvars.Copy(player, session, cvar)) copied++;
+            if (player.IsModified(cvar) && !LegacyPlayerCvars.IsAppearance(cvar) && LegacyPlayerCvars.Copy(player, session, cvar)) copied++;
         }
         Log($"{copied} of the player's own settings copied into the session");
     }

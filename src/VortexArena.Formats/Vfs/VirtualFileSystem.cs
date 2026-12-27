@@ -242,6 +242,36 @@ public sealed class VirtualFileSystem : IDisposable
         return true;
     }
 
+    // ---------------------------------------------------------------------------------------------
+    // Generated files
+    // ---------------------------------------------------------------------------------------------
+
+    /// <summary>
+    /// Adds files that are made when they are read instead of coming from disk. They rank below every real file of
+    /// the game, whenever that was mounted, and above a mod's packs. <see cref="Rescan"/> keeps them.
+    /// </summary>
+    public void MountGenerated(IGeneratedFiles files)
+    {
+        ArgumentNullException.ThrowIfNull(files);
+        lock (_mountLock)
+        {
+            var next = new List<IMount>(_mounts);
+            int at = next.FindIndex(m => m is ModPackMount);
+            next.Insert(at < 0 ? next.Count : at, new GeneratedMount(files));
+            _mounts = next;
+            ClearLookupCaches();
+        }
+    }
+
+    /// <summary>The first source of generated files of this type, or null when none was mounted.</summary>
+    public T? Generated<T>() where T : class, IGeneratedFiles
+    {
+        foreach (IMount mount in _mounts)
+            if (mount is GeneratedMount { Files: T files })
+                return files;
+        return null;
+    }
+
     private int ReplaceModPacksLocked(IEnumerable<ModPackMount> packs)
     {
         List<ModPackMount> old = _mounts.OfType<ModPackMount>().ToList();
@@ -511,6 +541,8 @@ public sealed class VirtualFileSystem : IDisposable
                         break;
                 }
             }
+
+            next.AddRange(old.OfType<GeneratedMount>()); // made by the program: nothing on disk to look at again
 
             // Mod packs are not recorded as sources: they belong to the running mod, not to the installation.
             // They stay as they are, still below everything, until UnmountModPacks.
@@ -1173,6 +1205,26 @@ public sealed class VirtualFileSystem : IDisposable
         public void Dispose() { /* nothing to release */ }
     }
 
+    /// <summary>A source of <see cref="IGeneratedFiles"/>.</summary>
+    private sealed class GeneratedMount(IGeneratedFiles files) : IMount
+    {
+        public IGeneratedFiles Files => files;
+        public string SourcePath => files.Name;
+        public IEnumerable<string> Keys => files.Keys;
+        public bool Contains(string key) => files.Contains(key);
+        public byte[] ReadBytes(string key) => files.Read(key);
+
+        public int ReadBytesInto(string key, ref byte[]? buffer)
+        {
+            byte[] bytes = files.Read(key);
+            EnsureCapacity(ref buffer, bytes.Length);
+            bytes.CopyTo(buffer!, 0);
+            return bytes.Length;
+        }
+
+        public void Dispose() => (files as IDisposable)?.Dispose();
+    }
+
     /// <summary>
     /// One asset pack of a server's mod, always at the end of the search path. Reads go through
     /// <see cref="ModPackArchive"/>, which enforces the limits the pack was opened under. It answers neither
@@ -1803,4 +1855,23 @@ public sealed class VirtualFileSystem : IDisposable
             }
         }
     }
+}
+
+/// <summary>
+/// Files a <see cref="VirtualFileSystem"/> offers without having them on disk (<see cref="VirtualFileSystem.MountGenerated"/>).
+/// Paths are normalized: lower case, forward slashes. All members are called from any thread, several at a time.
+/// </summary>
+public interface IGeneratedFiles
+{
+    /// <summary>What <c>which</c> and the list of mounts call this source.</summary>
+    string Name { get; }
+
+    /// <summary>The paths a search lists. May leave out files that <see cref="Contains"/> knows.</summary>
+    IEnumerable<string> Keys { get; }
+
+    /// <summary>Asked for every file that no real mount has, so it must be cheap for a path that is not one of these.</summary>
+    bool Contains(string path);
+
+    /// <summary>Makes the file. The array belongs to the source: do not write to it.</summary>
+    byte[] Read(string path);
 }

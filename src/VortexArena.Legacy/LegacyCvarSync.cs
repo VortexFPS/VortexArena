@@ -14,7 +14,8 @@ namespace VortexArena.Legacy;
 /// Only player preferences (<see cref="LegacyPlayerCvars"/> and <see cref="LegacyAudioCvars"/>) cross,
 /// with virtual-alias resolution (<c>name</c> &lt;-&gt; <c>_cl_name</c>, <c>showfps</c> &lt;-&gt;
 /// <c>cl_showfps</c>, <c>_cl_rate</c> &lt;-&gt; <c>rate</c>, etc.) and a re-entrancy guard to prevent
-/// feedback loops.
+/// feedback loops. The player's model is the one setting that is not copied as it is: see
+/// <see cref="LegacyPlayerCvars.Appearance"/>.
 /// </summary>
 public sealed class LegacyCvarSync : IDisposable
 {
@@ -64,7 +65,9 @@ public sealed class LegacyCvarSync : IDisposable
         string syncedName = name;
         try
         {
-            changed = SyncAcross(_player, _legacy, name, out syncedName);
+            changed = LegacyPlayerCvars.IsAppearance(name)
+                ? LegacyPlayerCvars.CopyAppearance(_player, _legacy)
+                : SyncAcross(_player, _legacy, name, out syncedName);
         }
         finally
         {
@@ -80,7 +83,10 @@ public sealed class LegacyCvarSync : IDisposable
         _syncing = true;
         try
         {
-            SyncAcross(_legacy, _player, name, out _);
+            if (LegacyPlayerCvars.IsAppearance(name))
+                LegacyPlayerCvars.ReturnAppearance(_legacy, _player, name);
+            else
+                SyncAcross(_legacy, _player, name, out _);
         }
         finally
         {

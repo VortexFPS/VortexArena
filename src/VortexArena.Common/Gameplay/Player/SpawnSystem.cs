@@ -104,13 +104,15 @@ public static class SpawnSystem
 
     // player model (QC FixPlayermodel → setplayermodel; server/client.qc). sv_defaultplayermodel is the universal
     // default; sv_defaultplayerskin the skin. DefaultPlayerModel is the hardcoded fallback (xonotic-server.cfg:105).
-    public const string ForgePrefix = "models/player/forge_";
 
-    public static bool IsForgeModel(string? model)
-        => model is not null && model.Length == ForgePrefix.Length + 18
-            && model.StartsWith(ForgePrefix, StringComparison.Ordinal)
-            && model.EndsWith(".iqm", StringComparison.Ordinal)
-            && !model.AsSpan(ForgePrefix.Length, 14).ContainsAnyExcept("0123456789abcdef");
+    /// <summary>Start of the path of an exported Forge pack. Built-in characters: <see cref="ForgeModels"/>.</summary>
+    public const string ForgePrefix = ForgeModels.PackPrefix;
+
+    /// <summary>Whether this is a Player Forge model: a built-in character or an exported pack.</summary>
+    public static bool IsForgeModel(string? model) => ForgeModels.IsBuiltin(model) || ForgeModels.IsPack(model);
+
+    /// <summary>Whether this is a Player Forge character that every copy of the game has.</summary>
+    public static bool IsBuiltinForgeModel(string? model) => ForgeModels.IsBuiltin(model);
 
     /// <summary>Only a validated model name crosses the wire. ServerEntities.SetModel keeps the player hull.</summary>
     public static void ApplyPlayerModel(Player p)
@@ -129,8 +131,8 @@ public static class SpawnSystem
         if (Api.Services is not null) Api.Entities.SetModel(p, model);
         else p.Model = model;
 
-        if (customForge)
-            p.Skin = 0;
+        if (IsForgeModel(model))
+            p.Skin = 0; // they have only one
         else if (!forceDefault && p.DesiredPlayerSkin >= 0)
             p.Skin = p.DesiredPlayerSkin;
         else
@@ -139,7 +141,7 @@ public static class SpawnSystem
 
     private const string CvarDefaultPlayerModel = "sv_defaultplayermodel";
     private const string CvarDefaultPlayerSkin  = "sv_defaultplayerskin";
-    public  const string DefaultPlayerModel     = "models/player/erebus.iqm";
+    public  const string DefaultPlayerModel     = ForgeModels.Default;
 
     // random-start-weapons + start_items (QC server/world.qc; defaults make these no-ops in stock DM).
     private const string CvarRandomStartCount    = "g_random_start_weapons_count"; // 0

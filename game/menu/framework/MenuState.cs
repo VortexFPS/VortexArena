@@ -175,6 +175,8 @@ public static class MenuState
                 string userGameDir = UserPaths.GameDir;
                 Loaders.AssetSystem.DropOpaqueJpegAlphaCacheEntries(vfs, userGameDir);
                 vfs.MountContentRoot(userGameDir);
+                // The Player Forge characters every install can play as, made in memory as they are first read.
+                VortexArena.Formats.Forge.ForgeBuiltins.Attach(vfs, Vortex.ForgePaint.Decode, WebpToPng);
                 _vfs = vfs;
                 MapInfoCache.Invalidate();
                 VortexArena.Common.Diagnostics.Log.Info(
@@ -862,6 +864,13 @@ public static class MenuState
             v = v[1..^1].Replace("\\\"", "\"").Replace("\\\\", "\\");
         value = v;
         return name.Length > 0;
+    }
+
+    // For the pictures of the built-in characters: the engine reads WebP, the picture lookup asks for PNG.
+    private static byte[] WebpToPng(byte[] webp)
+    {
+        using var img = new Godot.Image();
+        return img.LoadWebpFromBuffer(webp) == Error.Ok ? img.SavePngToBuffer() : [];
     }
 
     private static string Escape(string s) => s.Replace("\\", "\\\\").Replace("\"", "\\\"");

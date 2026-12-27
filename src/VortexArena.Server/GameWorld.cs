@@ -910,10 +910,10 @@ public sealed class GameWorld
         // 1d′) precache the default player model so a player/bot's setmodel resolves a stable, deterministic
         //      modelindex (QC server/player.qc precache_playermodels). Players network their model by NAME, so
         //      this is mainly belt-and-suspenders for any index-based read; the configured default
-        //      (sv_defaultplayermodel → "models/player/erebus.iqm") is registered once here at boot.
+        //      (sv_defaultplayermodel, else SpawnSystem.DefaultPlayerModel) is registered once here at boot.
         string defaultPlayerModel = Api.Cvars.GetString("sv_defaultplayermodel");
         if (string.IsNullOrEmpty(defaultPlayerModel))
-            defaultPlayerModel = "models/player/erebus.iqm";
+            defaultPlayerModel = SpawnSystem.DefaultPlayerModel;
         Services.ModelsImpl.Register(defaultPlayerModel);
 
         // 1e) campaign: when in a campaign, configure the current level (gametype/bots/skill/limits/mutators)

@@ -244,7 +244,27 @@ public static class ClientSettings
         c.Register("showping", "0", save);
         c.Register("showposition", "0", save);
         // An engine cvar in DarkPlaces, so the shipped config only assigns it, which does not create one here.
-        c.Register("_cl_playermodel", "models/player/erebus.iqm", save);
+        c.Register("_cl_playermodel", VortexArena.Common.Gameplay.ForgeModels.Default, save);
+        c.Register(VortexArena.Legacy.LegacyPlayerCvars.LegacyModel, "models/player/erebus.iqm", save,
+            "player model on servers running the original Xonotic, used there while your own model is a Player Forge character");
+        c.Register(VortexArena.Legacy.LegacyPlayerCvars.LegacySkin, "0", save,
+            "skin of _cl_legacy_playermodel");
+        // Other players. Unset, these leave the older cl_forceplayermodels, cl_forceplayercolors and
+        // cl_forceuniqueplayercolors in charge.
+        c.Register("cl_forceenemy_model", "", save,
+            "model all enemies are drawn with; \"\" = their own, \"highvis\" = the high-visibility character, \"mine\" = your model, or a path such as \"models/player/forge/vesper.iqm\"");
+        c.Register("cl_forceteam_model", "", save,
+            "model all teammates are drawn with; the same values as cl_forceenemy_model");
+        c.Register("cl_forceenemy_color_mode", "0", save,
+            "colors of enemies; \"0\" = their team's or their own, \"1\" = always their team's, \"2\" = cl_forceenemy_color, also in team games, \"3\" = a different one for each enemy");
+        c.Register("cl_forceenemy_color", "#39ff14", save,
+            "color of enemies while cl_forceenemy_color_mode is 2, as #rrggbb");
+        c.Register("cl_forceteam_color_mode", "0", save,
+            "colors of teammates; \"0\" = the team's, \"1\" = those of each player's character, \"2\" = cl_forceteam_color");
+        c.Register("cl_forceteam_color", "#39bcff", save,
+            "color of teammates while cl_forceteam_color_mode is 2, as #rrggbb");
+        c.Register("cl_forceenemy_glow", "0", save,
+            "makes enemies glow and gives them a bright outline, from 0 (as they are) to 1");
         c.Register("cl_showfps", "0", save);
         c.Register("cl_showping", "0", save);
         c.Register("cl_showposition", "0", save);
@@ -380,9 +400,6 @@ public static class ClientSettings
         // survives a restart the same way every other menu preference does.
         c.Register("net_slist_favorites", "", save);
         c.Register(VortexArena.Game.Menu.Vortex.MigrationWizardPage.CheckedCvar, "0", save, "1 once the import from Xonotic has been offered at the first start, or there was no Xonotic to offer it for");
-        // The player model somebody had in Xonotic, brought over by that import. _cl_playermodel stays as it is here.
-        c.Register("_cl_legacy_playermodel", "", save, "the player model to wear on Legacy Xonotic servers, as set in Xonotic");
-        c.Register("_cl_legacy_playerskin", "", save, "the player model skin to wear on Legacy Xonotic servers, as set in Xonotic");
         // Listbox scroll easing (menu/item/listbox.qc AUTOCVARs — declared in QC, not in any shipped .cfg,
         // so they have to be registered here for the port's SmoothScroll/MenuListBox to read them).
         c.Register("menu_scroll_averaging_time", "0.16", save);

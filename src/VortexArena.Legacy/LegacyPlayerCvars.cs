@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using VortexArena.Common.Gameplay;
 using VortexArena.Common.Services;
 
 namespace VortexArena.Legacy;
@@ -61,6 +62,61 @@ public static class LegacyPlayerCvars
         "cl_allow_mods", "cl_menu*",
     };
 
+    /// <summary>What the player wears on a stock server while their own model is one that such a server lacks.</summary>
+    public const string LegacyModel = "_cl_legacy_playermodel";
+    public const string LegacySkin = "_cl_legacy_playerskin";
+
+    /// <summary>
+    /// The model and skin to show on a stock server: the player's own pick, or, when that is a Player Forge
+    /// character (nobody there has it), <see cref="LegacyModel"/> and <see cref="LegacySkin"/>.
+    /// </summary>
+    public static (string Model, string Skin) Appearance(ICvarService player)
+    {
+        bool own = !UsesLegacyModel(player);
+        string model = player.GetString(own ? "_cl_playermodel" : LegacyModel);
+        string skin = player.GetString(own ? "_cl_playerskin" : LegacySkin);
+        // A console slip must not bring the character back that this is here to replace.
+        if (model.Length == 0 || SpawnSystem.IsForgeModel(model)) model = "models/player/erebus.iqm";
+        return (model, skin.Length == 0 ? "0" : skin);
+    }
+
+    /// <summary>Whether the player's own model is one that a stock server does not have.</summary>
+    public static bool UsesLegacyModel(ICvarService player) =>
+        player.GetString("_cl_playermodel") is var model && (model.Length == 0 || SpawnSystem.IsForgeModel(model));
+
+    /// <summary>Whether this setting decides what <see cref="Appearance"/> gives (or is another name of one that does).</summary>
+    public static bool IsAppearance(string name) =>
+        name.ToLowerInvariant() is "_cl_playermodel" or "playermodel" or "_cl_playerskin" or "playerskin" or LegacyModel or LegacySkin;
+
+    /// <summary>Puts <see cref="Appearance"/> into a session, under every name it has there.</summary>
+    /// <returns>True if one of the session's values was changed.</returns>
+    public static bool CopyAppearance(ICvarService player, ICvarService session)
+    {
+        (string model, string skin) = Appearance(player);
+        bool changed = false;
+        foreach ((string name, string value) in new[]
+                 { ("_cl_playermodel", model), ("playermodel", model), ("_cl_playerskin", skin), ("playerskin", skin) })
+            changed |= Put(session, name, value);
+        return changed;
+    }
+
+    /// <summary>
+    /// A model or skin chosen inside the session goes back to the setting it stands for, so the choice of a Forge
+    /// character survives a visit to a stock server.
+    /// </summary>
+    public static bool ReturnAppearance(ICvarService session, ICvarService player, string name)
+    {
+        string own = name.ToLowerInvariant() switch
+        {
+            "_cl_playermodel" or "playermodel" => "_cl_playermodel",
+            "_cl_playerskin" or "playerskin" => "_cl_playerskin",
+            _ => "",
+        };
+        if (own.Length == 0 || !session.Has(name)) return false;
+        string target = !UsesLegacyModel(player) ? own : own == "_cl_playermodel" ? LegacyModel : LegacySkin;
+        return Put(player, target, session.GetString(name));
+    }
+
     public static bool IsPlayerSetting(string name)
     {
         name = name.ToLowerInvariant();
@@ -99,9 +155,15 @@ public static class LegacyPlayerCvars
     /// </summary>
     public static bool CopyAs(ICvarService source, ICvarService target, string sourceName, string targetName)
     {
-        if ((!IsPlayerSetting(sourceName) && !IsPlayerSetting(targetName)) || !source.Has(sourceName) || !target.Has(targetName))
+        if ((!IsPlayerSetting(sourceName) && !IsPlayerSetting(targetName)) || !source.Has(sourceName))
             return false;
-        string value = source.GetString(sourceName), old = target.GetString(targetName);
+        return Put(target, targetName, source.GetString(sourceName));
+    }
+
+    private static bool Put(ICvarService target, string targetName, string value)
+    {
+        if (!target.Has(targetName)) return false;
+        string old = target.GetString(targetName);
         if (value == old || value.Length > 512) return false;
         // The server's program may paste a value into a console line, so nothing that could end or expand one.
         foreach (char c in value)

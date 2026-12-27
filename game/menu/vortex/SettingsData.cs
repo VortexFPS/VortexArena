@@ -3,9 +3,11 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 using Godot;
+using VortexArena.Common.Gameplay;
 using VortexArena.Common.Input;
 using VortexArena.Common.Localization;
 using VortexArena.Common.Menu;
+using VortexArena.Engine.Simulation;
 using S = VortexArena.Game.Menu.Vortex.VxSetting;
 
 namespace VortexArena.Game.Menu.Vortex;
@@ -249,11 +251,20 @@ public sealed partial class SettingsPage
             S.Slide("How much", "cl_velocityzoom_factor", -1f, 1f, 0.1f, "Below zero the view widens with speed. Above zero it closes in.").If("cl_velocityzoom_enabled"),
 
             S.Group("Players"),
-            S.Toggle("Everyone looks like you", "cl_forceplayermodels", "Other players are drawn with your model, so all are equally easy to see."),
-            S.Choice("Same colors for enemies", "cl_forceplayercolors", "Draws every enemy in one bright color.", ("Never", "0"), ("Except in team games", "1"), ("Only in duels", "3"), ("Only in team games", "4"), ("Team games and duels", "5"), ("Always", "2")),
+            S.Toggle("Everyone looks like you", "cl_forceplayermodels", "Other players are drawn with your model, so all are equally easy to see. A model chosen below counts first.").If(() => Unset("cl_forceenemy_model") || Unset("cl_forceteam_model")),
+            S.Choice("Same colors for enemies", "cl_forceplayercolors", "Draws every enemy in your own colors. To choose the color, use the enemy colors below.", ("Never", "0"), ("Except in team games", "1"), ("Only in duels", "3"), ("Only in team games", "4"), ("Team games and duels", "5"), ("Always", "2")).If(() => S.Num("cl_forceenemy_color_mode") == 0f),
             S.Slide("Bodies fade over", "cl_deathglow", 0f, 2f, 0.2f, "Players lose their glow when they die, so you can tell they are dead.", Secs),
             S.Choice("Body parts", "cl_nogibs", "What is left after a rocket.", ("None", "1"), ("Few", "0.75"), ("Many", "0.5"), ("All of them", "0")).If(() => S.Num("cl_gentle") == 0f),
             S.Toggle("No blood", "cl_gentle", "No blood or body parts, and calmer messages.").Also("cl_gentle_gibs cl_gentle_damage cl_gentle_messages"),
+
+            S.Group("Other players"),
+            Others("Enemies look like", "cl_forceenemy_model", "Draws all enemies as the same character. High-visibility was made to be seen. Only you see it.", true),
+            S.Choice("Enemy colors", "cl_forceenemy_color_mode", "One color of your choice works in every kind of game, team games too.", ("Default", "0"), ("Team colors", "1"), ("One color", "2"), ("Different for each", "3")),
+            Paint("Enemy color", "cl_forceenemy_color", "The color all enemies are painted with.").If(() => S.Num("cl_forceenemy_color_mode") == 2f),
+            S.Slide("Enemy glow", "cl_forceenemy_glow", 0f, 1f, 0.05f, "Brightens the lights of enemies and draws a glowing outline around them, so they stand out in dark places.", Share),
+            Others("Teammates look like", "cl_forceteam_model", "Draws all your teammates as the same character. Only you see it.", false),
+            S.Choice("Teammate colors", "cl_forceteam_color_mode", "In team games.", ("Team colors", "0"), ("Their own", "1"), ("One color", "2")),
+            Paint("Teammate color", "cl_forceteam_color", "The color all your teammates are painted with.").If(() => S.Num("cl_forceteam_color_mode") == 2f),
 
             S.Group("Items"),
             S.Toggle("Flat icons", "cl_simple_items", "Pickups are drawn as plain signs that always face you. Some servers do not allow it."),
@@ -273,6 +284,42 @@ public sealed partial class SettingsPage
             S.Group("After a match"),
             S.Choice("Picture of the scoreboard", "cl_autoscreenshot", "Saves a screenshot when a match ends. It appears under Media.", ("Never", "0"), ("If the server asks", "1"), ("Always", "2")),
         };
+    }
+
+    private static bool Unset(string cvar) => string.IsNullOrEmpty(MenuState.Cvars.GetString(cvar));
+
+    /// <summary>The character that other players are drawn as.</summary>
+    private static S Others(string label, string cvar, string help, bool visible)
+    {
+        S s = S.Choice(label, cvar, help, ("Themselves", ""), ("Your own model", "mine"));
+        if (visible) s.Options.Insert(1, ("High-visibility", ForgeModels.HighVis));
+        s.Options.AddRange(PlayerModelSelector.FindForgeModels().Where(m => !m.IsHighVis).Select(m => (m.Title, m.Model)));
+        // Its slug is another way to write a built-in character.
+        s.Read = v => ForgeModels.SlugOf(v) == ForgeModels.HighVis ? ForgeModels.HighVis
+            : v != ForgeModels.HighVis && ForgeModels.FromId(v) is { } path ? path : v;
+        return s;
+    }
+
+    private static readonly (string, string)[] Vivid =
+    {
+        ("Neon green", "#39ff14"), ("Hot magenta", "#ff2bd6"), ("Electric cyan", "#00f0ff"), ("Solar yellow", "#ffe600"),
+        ("Bright red", "#ff3333"), ("Bright orange", "#ff7a00"), ("Sky blue", "#39bcff"), ("White", "#ffffff"),
+    };
+
+    /// <summary>A colour other players are painted with ("#rrggbb").</summary>
+    private S Paint(string label, string cvar, string help)
+    {
+        S s = S.Choice(label, cvar, help, Vivid);
+        s.Swatch = true;
+        s.Read = v => ForcedRgbColor.TryParse(v, out ForcedRgbColor c) ? c.ToString() : v;
+        s.Open = row => Host.Pick(row, Vivid.Select(h => Localization.Tr(h.Item1)).Append(Localization.Tr("Another color...")).ToArray(), s.Index, i =>
+        {
+            if (i < Vivid.Length) { s.Write(Vivid[i].Item2); row.Changed(); return; }
+            var pick = HslColorPicker.ForHexCvar(cvar);
+            pick.CustomMinimumSize = new Vector2(Vx.F(560), Vx.F(300));
+            Dialog(label, pick, row);
+        });
+        return s;
     }
 
     // ----------------------------------------------------------------------------------------------- weapons

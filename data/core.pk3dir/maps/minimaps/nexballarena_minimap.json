@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "map": "nexballarena",
+  "image_size": 1024,
+  "world_mins": [-320, -1056, 0.03125],
+  "world_maxs": [320, 1056, 160.03125],
+  "center": [0, 0, 80.03125],
+  "ortho_size": 2248,
+  "tilt_degrees": 15,
+  "floor_z": 0.03125,
+  "ceiling_z": 160.03125,
+  "reference_z": 0.03125,
+  "u_from_xyz1": [0.00044483985, 0, 0, 0.5],
+  "v_from_xyz1": [0, -0.0004296823, -0.00011513303, 0.5092142]
+}

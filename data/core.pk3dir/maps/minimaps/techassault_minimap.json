@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "map": "techassault",
+  "image_size": 1024,
+  "world_mins": [-5232, -3008, -143.96875],
+  "world_maxs": [5824, 3000, 478.04425],
+  "center": [296, -4, 167.03775],
+  "ortho_size": 11941,
+  "tilt_degrees": 15,
+  "floor_z": -143.96875,
+  "ceiling_z": 478.04425,
+  "reference_z": 0.03125,
+  "u_from_xyz1": [8.374508E-05, 0, 0, 0.47521144],
+  "v_from_xyz1": [0, -8.0891536E-05, -2.1674821E-05, 0.503297]
+}

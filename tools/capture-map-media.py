@@ -108,7 +108,13 @@ def display(native):
 
 
 def solver(*args, **options):
-    return subprocess.run(["dotnet", "run", "--project", str(SOLVER), "-c", "Release", "-v", "q", "--",
+    # Build first with ErrorsOnly so MSBuild warnings never mix into `--list` stdout.
+    build = subprocess.run(
+        ["dotnet", "build", str(SOLVER), "-c", "Release", "-v", "q", "-nologo", "/clp:ErrorsOnly"],
+        cwd=ROOT, stdout=subprocess.DEVNULL)
+    if build.returncode:
+        return build
+    return subprocess.run(["dotnet", "run", "--no-build", "--project", str(SOLVER), "-c", "Release", "--",
                            "--data", str(DATA), *args], cwd=ROOT, **options)
 
 
@@ -191,7 +197,8 @@ def main():
     names = args.map
     if args.all:
         listing = solver("--list", stdout=subprocess.PIPE, text=True)
-        names = listing.stdout.split()
+        names = [line.strip() for line in listing.stdout.splitlines()
+                 if re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.+-]*", line.strip())]
         if listing.returncode or not names:
             sys.exit(f"No maps found in {DATA / 'maps'}: './vx setup' installs them.")
     both = args.previews == args.minimaps

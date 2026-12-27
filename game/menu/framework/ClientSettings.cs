@@ -33,6 +33,7 @@ public static class ClientSettings
         Client.VignetteOverlay.RegisterDefaults(MenuState.Cvars);
         Client.PostProcessOverlay.RegisterDefaults(MenuState.Cvars); // hud_postprocessing*, hud_powerup, r_drawviewmodel, cl_viewmodel_scale
         Hud.DamageIndicatorPanel.RegisterDefaults(MenuState.Cvars);  // hud_damage_indicator, hud_damage_indicator_alpha
+        VortexArena.Engine.Rendering.DamageEdgeSettings.RegisterDefaults(MenuState.Cvars); // hud_damage_edge_*
         Client.ReticleOverlay.RegisterDefaults(MenuState.Cvars); // zoom scope reticle (cl_reticle*)
         Client.FrameProfiler.RegisterDefaults(MenuState.Cvars);
         VortexArena.Net.NetLagCvars.RegisterDefaults(MenuState.Cvars);

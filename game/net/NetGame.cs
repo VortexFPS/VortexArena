@@ -374,6 +374,7 @@ public sealed partial class NetGame : Node3D
     private bool _hostJoinDone;                  // [#44] the listen host's early_join_requested `join` actually spawned it
     private float _hostJoinNextRetryMsec;        // [#44] next allowed `join` attempt (bounded retry — a blocked spawn no-ops)
     private bool _cameraReady;                   // C5: false until the first snapshot seeds the predicted eye
+    private int _damageEdgeFollowed;             // whom the damage edges were last fed for (0 = this player)
     private int _prevHealth = -1;               // previous networked local health, for the damage red-flash edge
     private bool _inputActive;                   // tracks the active→inactive edge to release held buttons (pause/console)
     private bool _nadeDarknessActive;            // tracks the 0→positive darkness-remaining edge so SND_BLIND plays once per blind onset
@@ -7671,9 +7672,14 @@ public sealed partial class NetGame : Node3D
                 _viewEffects.UpdateNightVision(_renderClock, dt * slowmo, _client.ServerFlags);
 
             int health = _client.Health;
+            // Following somebody else now: their health is not what the last one lost.
+            bool otherPlayer = _damageEdgeFollowed != _client.SpectatingNetId;
+            _damageEdgeFollowed = _client.SpectatingNetId;
+            if (otherPlayer) _fullHud?.DamageEdge?.Reset();
             if (_prevHealth >= 0 && health < _prevHealth)
             {
                 _viewEffects.ReportDamage(_prevHealth - health);
+                if (!otherPlayer) _fullHud?.DamageEdge?.AddHealthLoss(_prevHealth - health, health);
                 if (_client.SpectateeStatus == 0) PadInput.Hurt(_prevHealth - health);
             }
             _prevHealth = health;
@@ -8209,6 +8215,12 @@ public sealed partial class NetGame : Node3D
             dmgInd.Suppressed = deadOrObs;
             if (deadOrObs)
                 dmgInd.Clear();
+            if (_fullHud.DamageEdge is { } edge)
+            {
+                edge.ViewerOrigin = dmgInd.ViewerOrigin;
+                edge.ViewerYawDeg = dmgInd.ViewerYawDeg;
+                edge.Suppressed = deadOrObs || (!watchingSpec && IsLocalFrozen());
+            }
         }
 
         // QC have_arc (view.qc:918-925): a viewmodel slot holding the Arc bypasses the beep antispam window
@@ -18794,6 +18806,7 @@ public sealed partial class NetGame : Node3D
     {
         if (_fullHud?.DamageIndicator is { } dmgInd)
             dmgInd.AddHit(sourceOrigin, damage);
+        _fullHud?.DamageEdge?.AddHit(sourceOrigin, damage);
     }
 
     // ---- shots of the player on screen, seen from outside ----

@@ -448,10 +448,38 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
         _titleSeen = true;
         if (tab == _tab && sub == _sub && _page is not null)
             return;
+        // Every settings category is the same page: from one to the next nothing leaves or arrives, so nothing moves.
+        bool settings = tab == SettingsTab, within = settings && _page is SettingsPage;
         (_tab, _sub, _lastSub[tab]) = (tab, sub, sub);
-        if (!_pages.TryGetValue((tab, sub), out VxPage? page))
-            _pages[(tab, sub)] = page = Tabs[tab].Pages[sub].Make();
+        (int, int) key = (tab, settings ? 0 : sub);
+        if (!_pages.TryGetValue(key, out VxPage? page))
+            _pages[key] = page = Tabs[tab].Pages[sub].Make();
+        if (within && ReferenceEquals(page, _page))
+        {
+            NoteInteraction();
+            CloseOverlay();
+            EndSlide(page);
+            ((SettingsPage)page).SwitchTo(sub);
+            _hints.Refresh();
+            if (Vx.KeyNav) Callable.From(FocusPage).CallDeferred();
+            return;
+        }
+        (page as SettingsPage)?.SwitchTo(sub);
         Show(page, instant);
+    }
+
+    private static readonly int SettingsTab = Array.FindIndex(Tabs, t => t.Title == "Settings");
+
+    /// <summary>Put a page that is still sliding in where it ends up.</summary>
+    private void EndSlide(VxPage page)
+    {
+        _slide?.Kill();
+        _slide = null;
+        page.Modulate = Colors.White;
+        page.Position = Vector2.Zero;
+        if (!s_transitioning) return;
+        s_transitioning = false;
+        VortexArena.Game.Client.MenuAssetWarmer.NotifyResume();
     }
 
     private void Show(VxPage page, bool instant)

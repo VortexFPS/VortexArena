@@ -228,8 +228,7 @@ public sealed partial class NetGame : Node3D
     private bool _radarBindHeld;
     private VortexArena.Game.Hud.WeaponWheelOverlay? _weaponWheel;
     private AudioStreamPlayer? _chatSoundPlayer;
-    private AudioStream? _chatSoundPublic, _chatSoundTeam;
-    private string _chatSoundPublicFile = "", _chatSoundTeamFile = "";
+    private readonly System.Collections.Generic.Dictionary<string, AudioStream?> _chatSounds = new(StringComparer.Ordinal);
     private NetHud _hud = null!;                 // crosshair + health/armor readout (the always-on lightweight HUD)
     private VortexArena.Game.Hud.ReplayControlBar? _replayBar; // [T63·P2] demo replay: scrub/pause/speed bar (replay only)
     // The full CSQC HUD panel set (weapon bar / ammo / kill-feed / centerprint / timer) on the net play path —
@@ -486,6 +485,17 @@ public sealed partial class NetGame : Node3D
     /// menu/console/focus-loss, but a server with remote players must keep running. False for a remote client
     /// (no server) and for a listen host that is alone (with or without bots — bots aren't peers).</summary>
     public bool HasRemoteClients => _isListenServer && (_server?.ConnectedPeerCount ?? 0) > 1;
+
+    /// <summary>The local player only watches: following somebody, or flying freely.</summary>
+    public bool IsSpectating => _client is { SpectateeStatus: not 0 };
+    public bool IsTeamplay => VortexArena.Common.Gameplay.Scoring.GameScores.Teamplay;
+    public bool IsWarmup => _client is { HasMatchState: true, MatchWarmup: true };
+    public bool IsRecording => IsReplay;
+
+    /// <summary>What the quick menu says about this match. A game hosted here has no server name worth telling.</summary>
+    public (string Map, string Gametype, string Server) MatchInfo => _client is { ServerMapName.Length: > 0 } c
+        ? (c.ServerMapName, c.ServerGametype, _isListenServer ? "" : ChatFormatting.StripColorCodes(c.ServerName))
+        : (_map, _gametype, "");
 
     /// <summary>The match has reached intermission (the networked flag). QC never auto-pauses then
     /// (<c>sv_autopause &amp;&amp; !intermission_running</c>), so the scoreboard runs on to the next map.</summary>
@@ -814,7 +824,7 @@ public sealed partial class NetGame : Node3D
         {
             LoadingScreen?.BeginStage("Loading the map", 0.30f, 4.0f);
             await YieldForLoadingFrame();
-            if (!IsInsideTree()) return;
+            if (!IsMatchAlive()) return;
 
             using (LoadTimeline.Phase("server.start"))
                 StartListenServer();
@@ -822,20 +832,20 @@ public sealed partial class NetGame : Node3D
 
             LoadingScreen?.BeginStage("Starting the match", 0.42f, 0.5f);
             await YieldIfDueAsync();
-            if (!IsInsideTree()) return;
+            if (!IsMatchAlive()) return;
         }
         else
         {
             LoadingScreen?.BeginStage("Getting ready", 0.30f, 0.5f);
             await YieldForLoadingFrame();
-            if (!IsInsideTree()) return;
+            if (!IsMatchAlive()) return;
 
             using (LoadTimeline.Phase("client.boot"))
                 BootClientFacade();
 
             LoadingScreen?.BeginStage("Finding the server", 0.42f, 0.5f);
             await YieldIfDueAsync();
-            if (!IsInsideTree()) return;
+            if (!IsMatchAlive()) return;
         }
 
         // The client connects to the chosen endpoint (a listen server is on 127.0.0.1; a pure client on _host).
@@ -846,7 +856,7 @@ public sealed partial class NetGame : Node3D
 
         LoadingScreen?.BeginStage("Building the map", 0.55f, 1.0f);
         await YieldIfDueAsync();
-        if (!IsInsideTree()) return;
+        if (!IsMatchAlive()) return;
 
         // Render layer + the net→render bridge + a basic HUD/camera. Built regardless of mode so a connect that
         // hasn't completed yet still has somewhere to draw once snapshots flow.
@@ -895,7 +905,7 @@ public sealed partial class NetGame : Node3D
         }
 
         LoadingScreen?.BeginStage("Starting the music", 0.62f, 0.3f);
-        if (!IsInsideTree()) return;
+        if (!IsMatchAlive()) return;
 
         // Map music: read the cdtrack from the mapinfo file (VFS) and wire a MusicPlayer into the render tree.
         // Dedicated-slim: skipped — music playback is pure client presentation (a decoded music track alone is
@@ -911,7 +921,7 @@ public sealed partial class NetGame : Node3D
         // precache.weapons, precache.sounds+models, and warm.wait instead of stalling serially in gpu.pso-warm.
         if (!_dedicatedNoClient)
             await YieldForLoadingFrame();
-        if (!IsInsideTree()) return;
+        if (!IsMatchAlive()) return;
 
         // Warm every weapon's view model + hand rig into the asset caches now, under the loading screen, so the
         // first switch/pickup of a weapon in combat doesn't hitch reading+decoding the model and its textures on
@@ -919,7 +929,7 @@ public sealed partial class NetGame : Node3D
         LoadTimeline.Handle weaponPhase = LoadTimeline.Open("precache.weapons");
         await PrecacheWeaponModelsAsync();
         weaponPhase.Close();
-        if (!IsInsideTree()) return;
+        if (!IsMatchAlive()) return;
 
         // Warm the combat-sound decode cache + common player models (A3) so the first shot/explosion and the
         // first player render don't stall on an OGG decode / skeletal-model texture build mid-combat.
@@ -927,11 +937,11 @@ public sealed partial class NetGame : Node3D
         if (!_dedicatedSlim)
         {
             LoadingScreen?.BeginStage("Loading players and sounds", 0.87f, 1.5f);
-            if (!IsInsideTree()) return;
+            if (!IsMatchAlive()) return;
             LoadTimeline.Handle soundPhase = LoadTimeline.Open("precache.sounds+models");
             await PrecacheCombatSoundsAndModelsAsync();
             soundPhase.Close();
-            if (!IsInsideTree()) return;
+            if (!IsMatchAlive()) return;
 
             // Unified GPU PSO warm pass: gather effects + projectiles + pickup items (whose models/textures were
             // prewarmed in parallel on workers) alongside all weapon + muzzle-flash + player-roster warm roots
@@ -952,7 +962,7 @@ public sealed partial class NetGame : Node3D
                             while (!_loadPrewarmer.WaitRenderAssets(300))
                             {
                                 await YieldForLoadingFrame();
-                                if (!IsInsideTree()) return;
+                                if (!IsMatchAlive()) return;
                             }
                         }
                     }
@@ -1027,7 +1037,7 @@ public sealed partial class NetGame : Node3D
                     LoadTimeline.Handle psoPhase = LoadTimeline.Open("gpu.pso-warm");
                     await RunUnifiedGpuWarmAsync();
                     psoPhase.Close();
-                    if (!IsInsideTree()) return;
+                    if (!IsMatchAlive()) return;
                 }
             }
         }
@@ -1076,7 +1086,7 @@ public sealed partial class NetGame : Node3D
         {
             await System.Threading.Tasks.Task.WhenAll(_loadWarmTasks);
             _loadWarmTasks.Clear();
-            if (!IsInsideTree()) return;
+            if (!IsMatchAlive()) return;
         }
 
         // Reclaim dead load-time allocations (plus Stormkeep's cached menu stage BSP/packed world) behind the
@@ -1088,7 +1098,7 @@ public sealed partial class NetGame : Node3D
             using (LoadTimeline.Phase("gc.cleanup"))
                 GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: false);
             await ForgetEarlierLevelAsync();
-            if (!IsInsideTree()) return;
+            if (!IsMatchAlive()) return;
         }
 
         // Engage SustainedLowLatency GC mode for live client gameplay so blocking Gen-2 stop-the-world sweeps
@@ -1109,7 +1119,7 @@ public sealed partial class NetGame : Node3D
         }
         finally
         {
-            if (!_readyComplete || !IsEditorGametype || !IsInsideTree() || _compilerRejected)
+            if (!_readyComplete || !IsEditorGametype || !IsMatchAlive() || _compilerRejected)
             {
                 _editorWorldImageCacheLease?.Dispose();
                 _editorWorldImageCacheLease = null;
@@ -1216,7 +1226,7 @@ public sealed partial class NetGame : Node3D
     /// guards against ToSignal throwing on a torn-down NetGame mid-load.</summary>
     private async System.Threading.Tasks.Task YieldForLoadingFrame()
     {
-        if (!IsInsideTree()) return;
+        if (!IsMatchAlive()) return;
         await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
         _lastLoadYieldTicks = System.Diagnostics.Stopwatch.GetTimestamp();
     }
@@ -1253,18 +1263,18 @@ public sealed partial class NetGame : Node3D
         var drain = System.Threading.Tasks.Task.Run(GC.WaitForPendingFinalizers);
         while (!drain.IsCompleted)
         {
-            if (!IsInsideTree() || System.Diagnostics.Stopwatch.GetElapsedTime(began).TotalSeconds > 2)
+            if (!IsMatchAlive() || System.Diagnostics.Stopwatch.GetElapsedTime(began).TotalSeconds > 2)
                 return false;
             await YieldForLoadingFrame();
         }
-        return IsInsideTree();
+        return IsMatchAlive();
     }
 
     /// <summary>Time-sliced loading yield: repaints the loading bar at ~4 Hz without burning extra full-3D
     /// render frames between fast cache-hit stages.</summary>
     private async System.Threading.Tasks.Task YieldIfDueAsync(int minIntervalMs = 250)
     {
-        if (!IsInsideTree()) return;
+        if (!IsMatchAlive()) return;
         long now = System.Diagnostics.Stopwatch.GetTimestamp();
         if ((now - _lastLoadYieldTicks) * 1000L < minIntervalMs * System.Diagnostics.Stopwatch.Frequency)
             return;
@@ -1383,7 +1393,7 @@ public sealed partial class NetGame : Node3D
     /// weapons, muzzle flashes, player roster) and await completion before ready finishes.</summary>
     private async System.Threading.Tasks.Task RunUnifiedGpuWarmAsync()
     {
-        if (_render is null || _deferredGpuWarmNodes.Count == 0 || !IsInsideTree())
+        if (_render is null || _deferredGpuWarmNodes.Count == 0 || !IsMatchAlive())
             return;
         if (_brushModels is not null && GodotObject.IsInstanceValid(_brushModels))
             _brushModels.AppendWarmupNodes(_deferredGpuWarmNodes);
@@ -5191,7 +5201,7 @@ public sealed partial class NetGame : Node3D
             while (!_loadPrewarmer.WaitWeapons(300))
             {
                 await YieldForLoadingFrame();
-                if (!IsInsideTree()) { waitPhase.Close(); return; }
+                if (!IsMatchAlive()) { waitPhase.Close(); return; }
             }
             waitPhase.Close();
         }
@@ -5246,7 +5256,7 @@ public sealed partial class NetGame : Node3D
             }
 
             await YieldIfDueAsync(600);
-            if (!IsInsideTree()) return;
+            if (!IsMatchAlive()) return;
         }
 
         if (!_dedicatedSlim)
@@ -5301,7 +5311,7 @@ public sealed partial class NetGame : Node3D
             while (!_loadPrewarmer.WaitSoundsAndPlayers(300))
             {
                 await YieldForLoadingFrame();
-                if (!IsInsideTree()) { waitPhase.Close(); return; }
+                if (!IsMatchAlive()) { waitPhase.Close(); return; }
             }
             waitPhase.Close();
         }
@@ -5382,7 +5392,7 @@ public sealed partial class NetGame : Node3D
                 }
             }
             await YieldIfDueAsync(600);
-            if (!IsInsideTree()) return;
+            if (!IsMatchAlive()) return;
         }
         GD.Print($"[NetGame] precached {sounds} combat sounds, {_warmedPlayerModels.Count} player models (rendered for pipeline warm).");
         GD.Print($"[NetGame] roster warm set: [{string.Join(", ", models)}] → {_assets.DescribeSkeletalParseCache()}");
@@ -18392,16 +18402,24 @@ public sealed partial class NetGame : Node3D
         if (string.IsNullOrWhiteSpace(parsed.Text))
             return;
 
-        _fullHud?.GetPanel<VortexArena.Game.Hud.ChatPanel>()?.AddLine(parsed.Text);
+        // Only chat has mentions; the names are looked up only for a line that could hold one.
+        var read = parsed.IsChatMask && !_dedicatedSlim && parsed.Text.Contains('@')
+            ? VortexArena.Engine.Console.ChatMentions.Read(parsed.Text, ChatLocalName, GetChatPlayerNames())
+            : new VortexArena.Engine.Console.ChatMentionLine(parsed.Text, false, false);
+        _fullHud?.GetPanel<VortexArena.Game.Hud.ChatPanel>()?.AddLine(read.Text, read.MentionsLocal);
 
-        if (parsed.PlaySound && VortexArena.Game.Hud.ChatPanel.ChatSoundEnabled && !_dedicatedSlim)
-            PlayChatSound(parsed.IsTeamChat);
+        if (!parsed.PlaySound || _dedicatedSlim || !VortexArena.Game.Hud.ChatPanel.ChatSoundEnabled)
+            return;
+        if (read.Alerts && VortexArena.Game.Hud.ChatPanel.MentionSoundEnabled)   // instead of the beep, not on top of it
+            PlayChatSound("con_chatsound_mention_file", VortexArena.Game.Hud.ChatPanel.DefaultMentionSound);
+        else if (parsed.IsTeamChat)
+            PlayChatSound("con_chatsound_team_file", "misc/talk2.wav");
+        else
+            PlayChatSound("con_chatsound_file", "misc/talk.wav");
     }
 
-    private void PlayChatSound(bool teamChat)
+    private void PlayChatSound(string cvar, string fallback)
     {
-        string cvar = teamChat ? "con_chatsound_team_file" : "con_chatsound_file";
-        string fallback = teamChat ? "misc/talk2.wav" : "misc/talk.wav";
         string sample = _sharedCvars?.GetString(cvar) ?? "";
         if (string.IsNullOrWhiteSpace(sample)) sample = fallback;
         // Strip optional leading "sound/" and extension for AssetLoader.LoadSound / DpNative.
@@ -18416,14 +18434,8 @@ public sealed partial class NetGame : Node3D
             && VortexArena.Game.Audio.DpNative.Local(_assets.LoadSound, bare, 0, 0.7f, 1f) >= 0)
             return;
 
-        AudioStream? stream = teamChat ? _chatSoundTeam : _chatSoundPublic;
-        string prevFile = teamChat ? _chatSoundTeamFile : _chatSoundPublicFile;
-        if (stream is null || !string.Equals(prevFile, bare, StringComparison.Ordinal))
-        {
-            stream = _assets?.LoadSound(bare);
-            if (teamChat) { _chatSoundTeam = stream; _chatSoundTeamFile = bare; }
-            else { _chatSoundPublic = stream; _chatSoundPublicFile = bare; }
-        }
+        if (!_chatSounds.TryGetValue(bare, out AudioStream? stream) || stream is null)
+            _chatSounds[bare] = stream = _assets?.LoadSound(bare);
         if (stream is null)
             return;
 
@@ -18441,6 +18453,20 @@ public sealed partial class NetGame : Node3D
         _fullHud?.Chat is { } chat
             ? chat.GetPromptAnchorRect(viewport)
             : VortexArena.Game.Hud.ChatPanel.ComputeFallbackPromptRect(viewport);
+
+    /// <summary>The local player's name as the others see it: the server's, which may have changed the one asked for.</summary>
+    public string ChatLocalName
+    {
+        get
+        {
+            if (_client?.LatestScoreboard?.Rows is { } rows)
+                for (int i = 0; i < rows.Count; i++)
+                    if (rows[i].NetId == _client.LocalNetId && !string.IsNullOrWhiteSpace(rows[i].Name))
+                        return rows[i].Name;
+            string? name = _sharedCvars?.GetString("_cl_name");
+            return string.IsNullOrWhiteSpace(name) ? _playerName : name;
+        }
+    }
 
     /// <summary>Live player display names for <see cref="ChatPrompt"/> Tab completion.</summary>
     public System.Collections.Generic.IReadOnlyList<string> GetChatPlayerNames()

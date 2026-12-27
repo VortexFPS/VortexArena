@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using Godot;
+using VortexArena.Common.Menu;
 
 namespace VortexArena.Game.Menu.Vortex;
 
@@ -15,7 +16,11 @@ public partial class VxItem : Control
     public bool Disabled;
     /// <summary>Draws no frame of its own while it has the keyboard: the whole page is this one control.</summary>
     public bool Frameless;
-    private bool _over, _down, _selected;
+    /// <summary>A button the painter drew inside the item, and what it does. It answers only when the press began and
+    /// ended on it, so a click that made it appear never presses it.</summary>
+    public Rect2 ChipBox;
+    public Action? OnChip;
+    private bool _over, _down, _selected, _onChip;
 
     public VxItem()
     {
@@ -72,12 +77,14 @@ public partial class VxItem : Control
             if (mb.Pressed)
             {
                 _down = true;
+                _onChip = OnChip is not null && ChipBox.HasPoint(mb.Position);
                 if (mb.DoubleClick && OnDouble is not null) { _down = false; OnDouble(); return; }
             }
             else if (_down)
             {
                 _down = false;
-                if (Box.HasPoint(mb.Position)) Press();
+                if (_onChip) { if (ChipBox.HasPoint(mb.Position)) OnChip?.Invoke(); }
+                else if (Box.HasPoint(mb.Position)) Press();
             }
             QueueRedraw();
         }
@@ -144,6 +151,91 @@ public partial class VxItem : Control
             Vx.Outline(this, r, Vx.Blue, Vx.L(1.5f));
         }
         else Vx.Outline(this, r, edge, Vx.L(1.5f));
+    }
+}
+
+/// <summary>
+/// A short list of servers: a click picks a row, and a double click, Enter or the Join button on the picked row joins.
+/// The page supplies the servers and the painting, and calls <see cref="Sync"/> when the list changed.
+/// </summary>
+public sealed class VxServerRows
+{
+    public readonly List<VxItem> Items = new();
+    private readonly ServerRowSelection _pick = new();
+    private readonly Func<IReadOnlyList<ServerEntry>> _servers;
+    private readonly Action<string> _join;
+    private readonly Action _picked;
+
+    public VxServerRows(Func<IReadOnlyList<ServerEntry>> servers, Action<string> join, Action picked)
+    {
+        _servers = servers;
+        _join = join;
+        _picked = picked;
+    }
+
+    public bool Any => _pick.Address.Length > 0;
+
+    private string? At(int row) => row < _servers().Count ? _servers()[row].Address : null;
+
+    public VxItem Add(float height, Action<VxItem, ServerEntry> paint)
+    {
+        int row = Items.Count;
+        var item = new VxItem(0f, height, x =>
+        {
+            x.ChipBox = default;
+            if (row >= _servers().Count) return;
+            Back(x);
+            paint(x, _servers()[row]);
+        }, () => Do(_pick.Click(At(row)))) { TooltipText = Localization.Tr("Double-click to join") };
+        item.OnDouble = item.OnChip = () => Do(_pick.Activate(At(row)));
+        // The arrow keys pick as they go, as they do in the full server list; the mouse picks when the click is done.
+        item.OnFocus = () => { if (Vx.KeyNav) Do(_pick.Click(At(row))); };
+        Items.Add(item);
+        return item;
+    }
+
+    private void Do(ServerRowSelection.Answer answer)
+    {
+        if (answer == ServerRowSelection.Answer.Nothing) return;
+        Mark();
+        if (answer == ServerRowSelection.Answer.Join) _join(_pick.Address);
+        else _picked();
+    }
+
+    private void Mark()
+    {
+        for (int i = 0; i < Items.Count; i++) Items[i].Selected = _pick.Has(At(i));
+    }
+
+    /// <summary>Show as many rows as there are servers, with the picked one still marked wherever it moved to.</summary>
+    public void Sync()
+    {
+        var shown = new List<string>();
+        for (int i = 0; i < Items.Count && At(i) is { } address; i++) shown.Add(address);
+        _pick.Keep(shown);
+        Mark();
+        for (int i = 0; i < Items.Count; i++) { Items[i].Visible = i < shown.Count; Items[i].QueueRedraw(); }
+    }
+
+    // Dark, unlike the frost of other rows: server names bring outlined Quake letters that only read on a dark ground.
+    private static void Back(VxItem x)
+    {
+        if (!x.Selected) { x.RowBack(); return; }
+        x.DrawRect(x.Box, Vx.A(Vx.Blue, x.Hot ? 0.34f : 0.26f));
+        x.DrawRect(new Rect2(0f, 0f, Vx.L(4), x.Size.Y), Vx.Blue);
+        Vx.Outline(x, x.Box, Vx.A(Vx.Blue, 0.75f), Vx.L(1.5f));
+    }
+
+    public static float JoinWidth => Vx.Width(Localization.Tr("Join"), Vx.Face.Display, 17f) + Vx.F(30);
+
+    /// <summary>The Join button of the picked row, with its right edge at <paramref name="end"/>.</summary>
+    public static void PaintJoin(VxItem x, float end)
+    {
+        float w = JoinWidth, cy = x.Size.Y * 0.5f;
+        var b = new Rect2(end - w, Mathf.Round(cy - Vx.F(17)), w, Vx.F(34));
+        x.ChipBox = b.Grow(Vx.F(4));
+        Vx.Cut(x.GetCanvasItem(), b, x.Hot ? Vx.Blue.Lightened(0.18f) : Vx.Blue, Vx.F(9));
+        Vx.Text(x, b.Position.X, cy, Localization.Tr("Join"), Vx.Face.Display, 17f, Vx.OnBlue, w, 0);
     }
 }
 

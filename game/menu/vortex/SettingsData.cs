@@ -510,6 +510,10 @@ public sealed partial class SettingsPage
             S.Slide("Still zone for moving", "cl_gamepad_deadzone_move", 0f, 0.5f, 0.02f, "The same for the other stick. Raise it if you walk by yourself.", Share).If(Pad),
             S.Slide("Vibration", "cl_gamepad_vibration", 0f, 1f, 0.1f, "When you are hit.", Share).If(Pad),
 
+            S.Group("Menu"),
+            S.Choice("Escape in match", VortexArena.Common.Menu.EscapeInMatch.Cvar, "What Escape opens while you play. Press it again to go back to the match.",
+                ("Quick menu", VortexArena.Common.Menu.EscapeInMatch.QuickMenu), ("Main menu", VortexArena.Common.Menu.EscapeInMatch.MainMenu)),
+
             S.Group("Button hints"),
             S.Choice("Show keys for", VortexArena.Engine.Console.BindHints.ModeCvar, "The small keys at the bottom of the menus and in messages. Automatic follows what you used last.", ("What I use", "auto"), ("Keyboard", "keyboard"), ("Gamepad", "gamepad"), ("Nothing: no hints", "none")),
         };

@@ -1,22 +1,31 @@
 using System;
+using System.Collections.Generic;
+using System.Linq;
 using Godot;
 using VortexArena.Common.Diagnostics;
+using VortexArena.Common.Menu;
 
 namespace VortexArena.Game.Menu.Vortex;
 
 /// <summary>
-/// The menu over a running match (Escape): one dark column on the left, so the match stays visible beside it. It offers
-/// what the classic <see cref="PauseMenu"/> offers, through the same commands; Join, Spectate, Quick menu and Leave
-/// close the menu, the others open over it.
+/// The quick menu over a running match (Escape): one panel in the middle of the window, with the match dimmed around it.
+/// On top is where you are (map, mode, playing or watching), below it what can be done about it. Which entries there are
+/// is decided by <see cref="PauseMenuItems"/>; they run the same commands as the classic <see cref="PauseMenu"/>.
 /// </summary>
 public sealed partial class VxPauseMenu : MenuScreen, IPauseMenu
 {
+    private const float Wide = 680f, Head = 132f;
+
     private Control _root = null!;
     private Vector2 _window;
     private float _sizeSetting;
-    private bool _campaign;
-    private Control? _first, _overlay;
+    private Shown _shown;
+    private double _look;
+    private Control? _first, _overlay, _before;
     private bool _swallowEscape;
+
+    /// <summary>Everything on the menu that can change while it is open.</summary>
+    private readonly record struct Shown(PauseMenuState State, string Map, string Gametype, string Server);
 
     /// <summary>The in-match menu in the style the player picked.</summary>
     public static MenuScreen Create() => Vx.Enabled ? new VxPauseMenu() : new PauseMenu();
@@ -32,88 +41,158 @@ public sealed partial class VxPauseMenu : MenuScreen, IPauseMenu
         if (Vx.KeyNav) Callable.From(FocusFirst).CallDeferred();
     }
 
-    private static bool Campaign => MenuState.Cvars.GetFloat("g_campaign") != 0f;
+    private static Shown Now()
+    {
+        (string map, string gametype, string server) = MenuCommand.MatchInfo?.Invoke() ?? ("", "", "");
+        return new Shown(new PauseMenuState(
+            Campaign: MenuState.Cvars.GetFloat("g_campaign") != 0f,
+            Spectating: MenuCommand.IsSpectating?.Invoke() == true,
+            Teamplay: MenuCommand.IsTeamplay?.Invoke() == true,
+            Warmup: MenuCommand.IsWarmup?.Invoke() == true,
+            Recording: MenuCommand.IsRecording?.Invoke() == true), map, gametype, server);
+    }
 
     private void Build()
     {
         _window = VortexMenu.FitPixels(this, _root);
         _sizeSetting = MenuState.Cvars.GetFloat(Vx.SizeCvar);
-        _campaign = Campaign;
-        _overlay = null;
+        _shown = Now();
+        _overlay = _before = null;
         foreach (Node n in _root.GetChildren()) { _root.RemoveChild(n); n.QueueFree(); }
         _root.Theme = Vx.Theme;
+        _root.AddChild(new ColorRect { Color = Vx.A(Vx.Ink, 0.45f), MouseFilter = MouseFilterEnum.Ignore }.At(0f, 0f, 0f, 0f));
 
-        var shade = new ColorRect { Color = Vx.A(Vx.Ink, 0.35f), MouseFilter = MouseFilterEnum.Ignore }.At(0f, 0f, 0f, 0f);
-        _root.AddChild(shade);
-        var side = new PanelContainer { MouseFilter = MouseFilterEnum.Stop }.At(0f, 0f, null, 0f, w: 470f);
-        side.AddThemeStyleboxOverride("panel", new CutBox { Fill = Vx.Side });
-        _root.AddChild(side);
+        var panel = new PanelContainer { MouseFilter = MouseFilterEnum.Stop, CustomMinimumSize = new Vector2(Mathf.Min(Vx.F(Wide), _window.X), 0f) };
+        panel.AddThemeStyleboxOverride("panel", new CutBox { Fill = Vx.Solid, Corner = 18f, Edge = Vx.Light(0.16f) });
 
         VBoxContainer col = Vx.Col(0f);
-        side.AddChild(Vx.Scroll(Vx.Pad(col, 48f, 44f, 40f, 40f)));
-
-        Texture2D? emblem = Vx.Svg("emblem", 40f), word = Vx.Svg("wordmark", 34f);
-        var brand = new VxItem(0f, 48f, x =>
+        IReadOnlyList<PauseMenuItem> items = PauseMenuItems.For(_shown.State);
+        bool begun = false;
+        foreach (PauseMenuGroup group in Enum.GetValues<PauseMenuGroup>())
         {
-            float ew = emblem?.GetWidth() ?? 0f;
-            if (emblem is not null) x.DrawTexture(emblem, new Vector2(0f, Mathf.Round((x.Size.Y - emblem.GetHeight()) * 0.5f)));
-            if (word is not null) x.DrawTexture(word, new Vector2(ew + Vx.F(12), Mathf.Round((x.Size.Y - word.GetHeight()) * 0.5f)));
-        }) { FocusMode = FocusModeEnum.None, MouseFilter = MouseFilterEnum.Ignore };
-        col.AddChild(brand);
-        col.AddChild(Vx.Gap(h: 34f));
+            List<PauseMenuItem> own = items.Where(i => i.Group == group).ToList();
+            if (own.Count == 0) continue;
+            if (begun) Rule(col);
+            begun = true;
+            if (own[0].Action == PauseMenuAction.Resume)
+            {
+                _first = Line(own[0].Label, () => Menu?.RequestResume(), main: true);
+                col.AddChild(_first);
+                if (own.Count > 1) col.AddChild(Vx.Gap(h: 10f));
+                own.RemoveAt(0);
+            }
+            // Two beside each other; one left over takes the whole width.
+            for (int i = 0; i < own.Count; i += 2)
+            {
+                if (i > 0) col.AddChild(Vx.Gap(h: 8f));
+                col.AddChild(Vx.Row(8f, Line(own[i].Label, Doing(own[i])), i + 1 < own.Count ? Line(own[i + 1].Label, Doing(own[i + 1])) : null));
+            }
+        }
+        panel.AddChild(Vx.Col(0f, Header(), Vx.Pad(col, 28f, 24f, 28f, 28f)));
 
-        _first = Line(col, "Resume", () => Menu?.RequestResume(), main: true);
-        if (_campaign) Line(col, "Restart level", Closing("resetmatch"));
-        else Line(col, "Join the match", Closing("join"));
-        Line(col, "Spectate", Closing("spec"));
-        Line(col, "Quick menu", Closing("quickmenu"));
-        Rule(col);
-        Line(col, "Settings", () => MenuCommand.Run("menu_cmd directmenu settings"));
-        Line(col, "Controls", () => MenuCommand.Run("menu_cmd directmenu inputsettings"));
-        Line(col, "Player profile", () => MenuCommand.Run("menu_cmd directmenu profile"));
-        Line(col, "Servers", () => MenuCommand.Run("menu_cmd directmenu servers"));
-        Line(col, "Bot brain", () => MenuCommand.Run("menu_cmd directmenu BotPolicies"));
-        Line(col, "Guide", () => MenuCommand.Run("menu_cmd directmenu guide"));
-        Line(col, "Main menu", () => MenuCommand.Run("menu_cmd nexposee"));
-        Rule(col);
-        Line(col, _campaign ? "Leave the campaign" : "Leave the match", () => Menu?.RequestDisconnect());
-        Line(col, "Quit the game", AskQuit);
+        // In the middle; in a window too low for it, it scrolls.
+        var centre = new CenterContainer { MouseFilter = MouseFilterEnum.Ignore, SizeFlagsVertical = SizeFlags.ExpandFill };
+        centre.AddChild(panel);
+        _root.AddChild(Vx.Scroll(centre).At(0f, 0f, 0f, 0f));
     }
 
-    private Action Closing(string command) => () => { MenuCommand.Run(command); Menu?.RequestResume(); };
+    private Control Header()
+    {
+        Shown at = _shown;
+        Texture2D? picture = Vx.MapPicture(at.Map), icon = at.Gametype.Length > 0 ? Vx.ModeIcon(at.Gametype) : null;
+        string mode = VxServers.ModeName(at.Gametype), title = VxServers.MapTitle(at.Map);
+        if (title.Length == 0) (title, mode) = (mode.Length > 0 ? mode : Localization.Tr("In a match"), "");
+        string below = string.Join(", ", new[] { mode, at.Server }.Where(x => x.Length > 0)), badge = Localization.Tr(at.State.Badge);
+        VxPaint.Tone tone = at.State.Recording || at.State.Campaign ? VxPaint.Tone.Cyan : at.State.Spectating ? VxPaint.Tone.Amber : VxPaint.Tone.Green;
+        return new VxItem(0f, Head, x =>
+        {
+            float end = x.Size.X - Vx.F(28), left = Vx.F(28), cy = x.Size.Y * 0.5f;
+            if (picture is not null)
+            {
+                VxPaint.Cover(x, picture, x.Box);
+                Vx.GradientFill(x, x.Box, Vx.A(Vx.Ink, 0.94f), Vx.A(Vx.Ink, 0.55f));
+            }
+            else x.DrawRect(x.Box, Vx.Light(0.05f));
+            x.DrawRect(new Rect2(0f, 0f, x.Size.X, Vx.L(4)), Vx.Blue);
+            x.DrawRect(new Rect2(0f, x.Size.Y - 1f, x.Size.X, 1f), Vx.Line);
+            if (icon is not null)
+            {
+                x.Icon(icon, left, cy, 56f, Vx.Frost);
+                left += Vx.F(56 + 20);
+            }
+            float chip = VxPaint.ChipWidth(badge, 18f);
+            VxPaint.Chip(x, end - chip, cy, badge, tone, size: 18f);
+            float room = end - chip - Vx.F(20) - left;
+            x.Put(left, below.Length > 0 ? cy - Vx.F(16) : cy, title, Vx.Face.Display, 34f, Vx.White, room);
+            if (below.Length > 0) x.Put(left, cy + Vx.F(21), below, Vx.Face.Semi, 20f, Vx.ChipText, room);
+        }) { FocusMode = FocusModeEnum.None, MouseFilter = MouseFilterEnum.Ignore, SizeFlagsHorizontal = SizeFlags.ExpandFill };
+    }
 
-    private static VxItem Line(Container col, string text, Action press, bool main = false)
+    private Action Doing(PauseMenuItem item) => item.Action switch
+    {
+        PauseMenuAction.CallVote => AskVote,
+        PauseMenuAction.Leave => () => Menu?.RequestDisconnect(),
+        PauseMenuAction.Quit => AskQuit,
+        _ => () => { MenuCommand.Run(item.Command); if (item.Closes) Menu?.RequestResume(); },
+    };
+
+    private static VxItem Line(string text, Action press, bool main = false)
     {
         string label = Localization.Tr(text);
-        var it = new VxItem(0f, main ? 54f : 44f, x =>
+        return new VxItem(0f, main ? 56f : 48f, x =>
         {
+            float cy = x.Size.Y * 0.5f;
             if (main)
             {
                 Vx.Cut(x.GetCanvasItem(), x.Box, x.Hot ? Vx.Blue.Lightened(0.18f) : Vx.Blue, Vx.F(13));
-                x.Put(Vx.F(20), x.Size.Y * 0.5f, label, Vx.Face.Display, 21f, Vx.OnBlue);
+                x.Put(0f, cy, label, Vx.Face.Display, 23f, Vx.OnBlue, x.Size.X, 0);
                 return;
             }
-            if (x.Hot)
-            {
-                x.DrawRect(x.Box, Vx.Light(0.12f));
-                x.DrawRect(new Rect2(0f, 0f, Vx.L(4), x.Size.Y), Vx.Blue);
-            }
-            x.Put(Vx.F(20), x.Size.Y * 0.5f, label, Vx.Face.Semi, 24f, x.Hot ? Vx.White : Vx.ChipText);
+            x.DrawRect(x.Box, Vx.Light(x.Down ? 0.2f : x.Hot ? 0.15f : 0.07f));
+            if (x.Hot) x.DrawRect(new Rect2(0f, 0f, Vx.L(4), x.Size.Y), Vx.Blue);
+            x.Put(Vx.F(20), cy, label, Vx.Face.Semi, 21f, x.Hot ? Vx.White : Vx.ChipText, x.Size.X - Vx.F(30));
         }, press) { SizeFlagsHorizontal = SizeFlags.ExpandFill };
-        col.AddChild(it);
-        if (main) col.AddChild(Vx.Gap(h: 12f));
-        return it;
     }
 
     private static void Rule(Container col) =>
-        col.AddChild(Vx.Pad(new ColorRect { Color = Vx.Line, CustomMinimumSize = new Vector2(0f, 1f), MouseFilter = MouseFilterEnum.Ignore }, 0f, 14f, 0f, 14f));
+        col.AddChild(Vx.Pad(new ColorRect { Color = Vx.Line, CustomMinimumSize = new Vector2(0f, 1f), MouseFilter = MouseFilterEnum.Ignore }, 0f, 16f, 0f, 16f));
+
+    // --------------------------------------------------------------------------------- questions over the menu
 
     public void AskQuit()
     {
-        CloseOverlay();
         (VxPanel panel, Control calm) = VortexMenu.Question(VortexMenu.QuitTitle, null, CloseOverlay, VortexMenu.QuitAnswers);
+        Overlay(panel, calm);
+    }
+
+    private void AskVote()
+    {
+        var panel = new VxPanel("Call a vote", gap: 0f, fill: Vx.Solid) { CustomMinimumSize = new Vector2(Vx.F(460), 0f) };
+        Control? first = null;
+        foreach ((string label, string command, bool finish) in PauseMenuItems.Votes(_shown.State.Teamplay))
+        {
+            VxItem line = Line(label, () =>
+            {
+                CloseOverlay();
+                Menu?.RequestResume();
+                // Deferred: the prompt must not hear the key that chose the vote.
+                if (finish) Callable.From(() => MenuCommand.OpenCommandPrompt?.Invoke(command)).CallDeferred();
+                else MenuCommand.SendGameCommand?.Invoke(command);
+            });
+            if (first is not null) panel.Body.AddChild(Vx.Gap(h: 6f));
+            first ??= line;
+            panel.Body.AddChild(line);
+        }
+        panel.Body.AddChild(Vx.Pad(Vx.Row(0f, Vx.Spring(), new VxButton("Cancel", VxButton.Kind.Plain, 2, CloseOverlay, 160f)), 0f, 18f, 0f, 0f));
+        Overlay(panel, first!);
+    }
+
+    private void Overlay(VxPanel panel, Control focus)
+    {
+        CloseOverlay();
+        _before = GetViewport().GuiGetFocusOwner();
         _root.AddChild(_overlay = VortexMenu.Veil(panel));
-        Callable.From(() => { if (IsInstanceValid(calm)) calm.GrabFocus(); }).CallDeferred();
+        Callable.From(() => { if (IsInstanceValid(focus) && focus.IsInsideTree()) focus.GrabFocus(); }).CallDeferred();
     }
 
     private void CloseOverlay()
@@ -121,7 +200,9 @@ public sealed partial class VxPauseMenu : MenuScreen, IPauseMenu
         if (_overlay is null) return;
         _overlay.QueueFree();
         _overlay = null;
-        if (Vx.KeyNav) FocusFirst();
+        if (!Vx.KeyNav) return;
+        if (_before is not null && IsInstanceValid(_before) && _before.IsVisibleInTree()) _before.GrabFocus();
+        else FocusFirst();
     }
 
     private void FocusFirst()
@@ -133,9 +214,18 @@ public sealed partial class VxPauseMenu : MenuScreen, IPauseMenu
     {
         if (!IsVisibleInTree()) return;
         using var _ = Prof.Sample("vortexmenu");
-        // The settings page opened from here can change the menu size; a map change can end a campaign.
-        if (_sizeSetting != MenuState.Cvars.GetFloat(Vx.SizeCvar) || _campaign != Campaign)
-            Build();
+        // The settings page opened from here can change the menu size.
+        if (_sizeSetting != MenuState.Cvars.GetFloat(Vx.SizeCvar)) { Again(); return; }
+        // The match goes on: it can begin, change its map, or take the player in. An open question is left alone.
+        if ((_look += delta) < 0.25 || _overlay is not null) return;
+        _look = 0;
+        if (_shown != Now()) Again();
+    }
+
+    private void Again()
+    {
+        Build();
+        if (Vx.KeyNav && OnTop) Callable.From(FocusFirst).CallDeferred();
     }
 
     private bool OnTop => Menu is null || ReferenceEquals(Menu.Current, this);

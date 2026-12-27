@@ -80,6 +80,8 @@ namespace VortexArena.Common.Gameplay
                 _pendingInit.Add(e);
         }
 
+        internal static void ClearPending() => _pendingInit.Clear();
+
         /// <summary>
         /// Resolve every queued trigger's start/end anchors — the headless analogue of QC's INITPRIO_FINDTARGET
         /// pass (run by <see cref="MapObjectsRegistry.RunPostSpawn"/>). Safe to call repeatedly.

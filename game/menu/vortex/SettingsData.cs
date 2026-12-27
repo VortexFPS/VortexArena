@@ -3,9 +3,11 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 using Godot;
+using VortexArena.Common.Gameplay;
 using VortexArena.Common.Input;
 using VortexArena.Common.Localization;
 using VortexArena.Common.Menu;
+using VortexArena.Engine.Simulation;
 using S = VortexArena.Game.Menu.Vortex.VxSetting;
 
 namespace VortexArena.Game.Menu.Vortex;
@@ -61,6 +63,7 @@ public sealed partial class SettingsPage
         S.Group("Menu"),
         S.Choice("Menu background", Stage.MenuStage.QualityCvar, "The battle behind this menu. Still pictures cost nothing. The others draw it live, with more light and shadow the higher they are.",
             ("Still pictures", "0"), ("Low", "1"), ("Medium", "2"), ("High", "3")),
+        S.Toggle("Keep 3D menu loaded in matches", "menu_stage_keep_warm", "The menu is there at once when a match ends, for about 500 MB of video memory during it. Off frees that memory and loads the menu again afterwards.").If(Stage.MenuStage.QualityCvar),
     };
 
     private static Control Greys() => Strip(8, i => { float v = i * 0.035f + (i > 4 ? (i - 4) * 0.25f : 0f); return new Color(v, v, v); });
@@ -190,6 +193,7 @@ public sealed partial class SettingsPage
             S.Group("In a match"),
             S.Choice("Hit sound", "cl_hitsound", "A click when your shot lands. Its pitch can follow how much damage you did.", ("Off", "0"), ("Always the same", "1"), ("Lower for more", "2"), ("Higher for more", "3")),
             S.Toggle("Chat sound", "con_chatsound", "A beep when somebody writes."),
+            S.Toggle("Chat mention chime", "con_chatsound_mention", "A chime of its own when somebody writes @ and your name.").If("con_chatsound"),
             S.Choice("Time warnings", "cl_announcer_maptime", "The announcer says how long is left.", ("Off", "0"), ("One minute", "1"), ("Five minutes", "2"), ("Both", "3")),
         };
     }
@@ -199,20 +203,43 @@ public sealed partial class SettingsPage
     private List<S> Game()
     {
         bool Eyes() => S.Num("chase_active") == 0f;
+        S zooming = new()
+        {
+            Type = S.Kind.Choice, Label = "When zooming", Help = "What the camera behind you does while you hold the zoom key.",
+            Options = new() { ("Moves closer", "closer"), ("Goes to first person", "eyes"), ("Stays", "stay") },
+            Get = () => S.Num("chase_zoom_firstperson") != 0f ? "eyes" : S.Num("chase_zoom_pullin") != 0f ? "closer" : "stay",
+            Set = v =>
+            {
+                MenuState.Cvars.Set("chase_zoom_firstperson", v == "eyes" ? "1" : "0");
+                MenuState.Cvars.Set("chase_zoom_pullin", v == "stay" ? "0" : "1");
+            },
+        };
         BotBrainPage.EnsureCatalogLoaded();
         return new List<S>
         {
             S.Group("View"),
             S.Slide("Field of view", "fov", 60f, 130f, 5f, "How much you see to the sides. Wider shows more and makes everything smaller. Most players use 90 to 120.", v => $"{v:0}°"),
-            S.Toggle("From behind", "chase_active", "See your own character instead of looking through their eyes."),
-            S.Slide("Camera distance", "chase_back", 10f, 100f, 5f, "How far behind the camera is.", Units).If("chase_active"),
-            S.Slide("Camera height", "chase_up", 10f, 50f, 5f, "How far above you the camera is.", Units).If("chase_active"),
-            S.Toggle("From behind when dead", "cl_eventchase_death", "The camera steps back when you die.", "2", "0"),
+            S.Toggle("Shadow of your own body", "r_drawexteriormodel", "In first person you still throw a shadow. Needs shadows to be on."),
             S.Toggle("Dip on landing", "cl_bobfall", "The view drops a little when you land.", "0.05", "0").If(Eyes),
             S.Toggle("Smooth crouching and steps", "cl_smoothviewheight", "The view glides up and down instead of jumping.", "0.05", "0").If(Eyes),
             S.Toggle("Sway while running", "cl_bob", "The view swings with each step.", "0.01", "0").Also("cl_bob2").If(Eyes),
             S.Toggle("Sway standing still", "v_idlescale", "The view drifts slightly when you do nothing.").If(Eyes),
             S.Toggle("Fly through walls when watching", "cl_clippedspectating", "As a spectator nothing stops you.", "0", "1"),
+
+            S.Group("Third-person camera"),
+            S.Toggle("Third person", "chase_active", "See your own character from behind instead of looking through their eyes. There is a key for this too."),
+            S.Slide("Camera distance", "chase_back", 20f, 160f, 4f, "How far behind you the camera is.", Units).If("chase_active"),
+            S.Slide("Camera height", "chase_up", -10f, 80f, 2f, "How far above your eyes the camera is.", Units).If("chase_active"),
+            S.Slide("Shoulder offset", "chase_right", 0f, 48f, 2f, "How far to the side the camera is. At 0 it is straight behind you.", Units).If("chase_active"),
+            S.Choice("Shoulder", "chase_shoulder", "The side the camera looks past. There is a key to swap it during a match.", ("Left", "-1"), ("Right", "1")).If(() => !Eyes() && S.Num("chase_right") != 0f),
+            S.Toggle("Shots go to the crosshair", "chase_aim_converge", "The crosshair stays in the middle and your shots meet it. Off moves the crosshair to where the shot goes.").If("chase_active"),
+            S.Toggle("Mark blocked shots", "chase_muzzle_indicator", "Shows where a corner next to you would stop a shot that the camera can see past.").If(() => !Eyes() && S.Num("chase_aim_converge") != 0f),
+            S.Toggle("Smooth camera", "chase_smooth", "Eases out again after a wall pushed the camera in. Turning is never slowed.").If("chase_active"),
+            S.Toggle("Moves with speed", "chase_dynamic_fov", "The camera falls back and widens a little when you go fast.").If("chase_active"),
+            S.Toggle("See through yourself", "chase_smart_fade", "Fades your character when a wall pushes the camera against it.").If("chase_active"),
+            zooming.If("chase_active"),
+            S.Choice("Switching", "chase_transition_speed", "How the view changes between first and third person.", ("Instant", "0"), ("Slow", "5"), ("Normal", "10"), ("Fast", "18")),
+            S.Toggle("From behind when dead", "cl_eventchase_death", "The camera steps back when you die.", "2", "0"),
 
             S.Group("Zoom"),
             S.Slide("Strength", "cl_zoomfactor", 2f, 30f, 1f, "How much closer the zoom key brings things.", Times),
@@ -226,11 +253,20 @@ public sealed partial class SettingsPage
             S.Slide("How much", "cl_velocityzoom_factor", -1f, 1f, 0.1f, "Below zero the view widens with speed. Above zero it closes in.").If("cl_velocityzoom_enabled"),
 
             S.Group("Players"),
-            S.Toggle("Everyone looks like you", "cl_forceplayermodels", "Other players are drawn with your model, so all are equally easy to see."),
-            S.Choice("Same colors for enemies", "cl_forceplayercolors", "Draws every enemy in one bright color.", ("Never", "0"), ("Except in team games", "1"), ("Only in duels", "3"), ("Only in team games", "4"), ("Team games and duels", "5"), ("Always", "2")),
+            S.Toggle("Everyone looks like you", "cl_forceplayermodels", "Other players are drawn with your model, so all are equally easy to see. A model chosen below counts first.").If(() => Unset("cl_forceenemy_model") || Unset("cl_forceteam_model")),
+            S.Choice("Same colors for enemies", "cl_forceplayercolors", "Draws every enemy in your own colors. To choose the color, use the enemy colors below.", ("Never", "0"), ("Except in team games", "1"), ("Only in duels", "3"), ("Only in team games", "4"), ("Team games and duels", "5"), ("Always", "2")).If(() => S.Num("cl_forceenemy_color_mode") == 0f),
             S.Slide("Bodies fade over", "cl_deathglow", 0f, 2f, 0.2f, "Players lose their glow when they die, so you can tell they are dead.", Secs),
             S.Choice("Body parts", "cl_nogibs", "What is left after a rocket.", ("None", "1"), ("Few", "0.75"), ("Many", "0.5"), ("All of them", "0")).If(() => S.Num("cl_gentle") == 0f),
             S.Toggle("No blood", "cl_gentle", "No blood or body parts, and calmer messages.").Also("cl_gentle_gibs cl_gentle_damage cl_gentle_messages"),
+
+            S.Group("Other players"),
+            Others("Enemies look like", "cl_forceenemy_model", "Draws all enemies as the same character. High-visibility was made to be seen. Only you see it.", true),
+            S.Choice("Enemy colors", "cl_forceenemy_color_mode", "One color of your choice works in every kind of game, team games too.", ("Default", "0"), ("Team colors", "1"), ("One color", "2"), ("Different for each", "3")),
+            Paint("Enemy color", "cl_forceenemy_color", "The color all enemies are painted with.").If(() => S.Num("cl_forceenemy_color_mode") == 2f),
+            S.Slide("Enemy glow", "cl_forceenemy_glow", 0f, 1f, 0.05f, "Brightens the lights of enemies and draws a glowing outline around them, so they stand out in dark places.", Share),
+            Others("Teammates look like", "cl_forceteam_model", "Draws all your teammates as the same character. Only you see it.", false),
+            S.Choice("Teammate colors", "cl_forceteam_color_mode", "In team games.", ("Team colors", "0"), ("Their own", "1"), ("One color", "2")),
+            Paint("Teammate color", "cl_forceteam_color", "The color all your teammates are painted with.").If(() => S.Num("cl_forceteam_color_mode") == 2f),
 
             S.Group("Items"),
             S.Toggle("Flat icons", "cl_simple_items", "Pickups are drawn as plain signs that always face you. Some servers do not allow it."),
@@ -250,6 +286,42 @@ public sealed partial class SettingsPage
             S.Group("After a match"),
             S.Choice("Picture of the scoreboard", "cl_autoscreenshot", "Saves a screenshot when a match ends. It appears under Media.", ("Never", "0"), ("If the server asks", "1"), ("Always", "2")),
         };
+    }
+
+    private static bool Unset(string cvar) => string.IsNullOrEmpty(MenuState.Cvars.GetString(cvar));
+
+    /// <summary>The character that other players are drawn as.</summary>
+    private static S Others(string label, string cvar, string help, bool visible)
+    {
+        S s = S.Choice(label, cvar, help, ("Themselves", ""), ("Your own model", "mine"));
+        if (visible) s.Options.Insert(1, ("High-visibility", ForgeModels.HighVis));
+        s.Options.AddRange(PlayerModelSelector.FindForgeModels().Where(m => !m.IsHighVis).Select(m => (m.Title, m.Model)));
+        // Its slug is another way to write a built-in character.
+        s.Read = v => ForgeModels.SlugOf(v) == ForgeModels.HighVis ? ForgeModels.HighVis
+            : v != ForgeModels.HighVis && ForgeModels.FromId(v) is { } path ? path : v;
+        return s;
+    }
+
+    private static readonly (string, string)[] Vivid =
+    {
+        ("Neon green", "#39ff14"), ("Hot magenta", "#ff2bd6"), ("Electric cyan", "#00f0ff"), ("Solar yellow", "#ffe600"),
+        ("Bright red", "#ff3333"), ("Bright orange", "#ff7a00"), ("Sky blue", "#39bcff"), ("White", "#ffffff"),
+    };
+
+    /// <summary>A colour other players are painted with ("#rrggbb").</summary>
+    private S Paint(string label, string cvar, string help)
+    {
+        S s = S.Choice(label, cvar, help, Vivid);
+        s.Swatch = true;
+        s.Read = v => ForcedRgbColor.TryParse(v, out ForcedRgbColor c) ? c.ToString() : v;
+        s.Open = row => Host.Pick(row, Vivid.Select(h => Localization.Tr(h.Item1)).Append(Localization.Tr("Another color...")).ToArray(), s.Index, i =>
+        {
+            if (i < Vivid.Length) { s.Write(Vivid[i].Item2); row.Changed(); return; }
+            var pick = HslColorPicker.ForHexCvar(cvar);
+            pick.CustomMinimumSize = new Vector2(Vx.F(560), Vx.F(300));
+            Dialog(label, pick, row);
+        });
+        return s;
     }
 
     // ----------------------------------------------------------------------------------------------- weapons
@@ -487,6 +559,10 @@ public sealed partial class SettingsPage
             S.Slide("Still zone for moving", "cl_gamepad_deadzone_move", 0f, 0.5f, 0.02f, "The same for the other stick. Raise it if you walk by yourself.", Share).If(Pad),
             S.Slide("Vibration", "cl_gamepad_vibration", 0f, 1f, 0.1f, "When you are hit.", Share).If(Pad),
 
+            S.Group("Menu"),
+            S.Choice("Escape in match", VortexArena.Common.Menu.EscapeInMatch.Cvar, "What Escape opens while you play. Press it again to go back to the match.",
+                ("Quick menu", VortexArena.Common.Menu.EscapeInMatch.QuickMenu), ("Main menu", VortexArena.Common.Menu.EscapeInMatch.MainMenu)),
+
             S.Group("Button hints"),
             S.Choice("Show keys for", VortexArena.Engine.Console.BindHints.ModeCvar, "The small keys at the bottom of the menus and in messages. Automatic follows what you used last.", ("What I use", "auto"), ("Keyboard", "keyboard"), ("Gamepad", "gamepad"), ("Nothing: no hints", "none")),
         };
@@ -547,6 +623,7 @@ public sealed partial class SettingsPage
         {
             S.Group("You"),
             S.Button("Name, model and colors", "How other players see you.", () => Host.Go("profile")),
+            S.Button("Player Forge", "Design your own character.", () => Host.Go("forge")),
             new() { Type = S.Kind.Do, Label = "Language", Help = "The menu closes for a moment to change it.", Get = () => Now() is >= 0 and var at ? spoken[at].Localized : "English",
                 Open = row => Host.Pick(row, spoken.Select(x => x.Percentage is "100%" or "" or null ? x.Localized : $"{x.Localized}  {x.Percentage}").ToArray(), Now(), i =>
                 {
@@ -572,6 +649,7 @@ public sealed partial class SettingsPage
                 Host.Ask("Reset all settings?", "Every setting returns to how it came. Your current config is saved to backup.cfg first.",
                     ("Reset everything", () => MenuState.FactoryReset()),
                     ("Keep mine", () => { }))),
+            S.Button("Import from Xonotic…", "Brings over your settings, keys, favorite servers and identity key.", () => Host.Go("migrate")),
         };
     }
 }

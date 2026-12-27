@@ -41,6 +41,7 @@ public partial class Hud : CanvasLayer
     public ChatPanel Chat { get; private set; } = null!;
     public NotifyPanel Notify { get; private set; } = null!;
     public CrosshairPanel Crosshair { get; private set; } = null!;
+    public DamageIndicatorPanel DamageIndicator { get; private set; } = null!;
     public TimerPanel Timer { get; private set; } = null!;
     public InfoMessagesPanel InfoMessages { get; private set; } = null!;
     public VehicleHud Vehicle { get; private set; } = null!;
@@ -134,7 +135,7 @@ public partial class Hud : CanvasLayer
     // Panels that use special blend modes (Add or hint_screen_texture), redraw every frame, or draw nothing
     // live directly on the Hud CanvasLayer; pure blend_mix panels live inside _hudCacheVp and composite with PremultAlpha.
     private static bool ShouldBypassHudCache(HudPanel panel)
-        => panel is CrosshairPanel or RadarPanel or VehicleHud or ShownamesPanel;
+        => panel is CrosshairPanel or DamageIndicatorPanel or RadarPanel or VehicleHud or ShownamesPanel;
 
     private sealed partial class HudCacheBlit : Control
     {
@@ -186,6 +187,9 @@ public partial class Hud : CanvasLayer
     /// <summary>The full-screen HUD dock background (QC HUD_Main dock-draw block). Added first so it composites
     /// behind every panel; self-blanks unless <c>hud_dock</c> is enabled. Driven each frame from the HUD fade.</summary>
     public HudDock Dock { get; private set; } = null!;
+
+    /// <summary>Full-screen damage/underwater blur and powerup screen-edge vignette overlay (Layer 1, below HUD).</summary>
+    public VortexArena.Game.Client.PostProcessOverlay? PostProcess { get; private set; }
 
     public override void _Ready()
     {
@@ -262,10 +266,11 @@ public partial class Hud : CanvasLayer
             else if (GodotObject.InstanceFromId(centerPrintId) is CenterPrintPanel panel && panel.IsInsideTree())
                 panel.Add(args[1]);
         }, "show a center-screen message on this client");
-        Chat         = Get<ChatPanel>();
-        Notify       = Get<NotifyPanel>();
-        Crosshair    = Get<CrosshairPanel>();
-        Timer        = Get<TimerPanel>();
+        Chat            = Get<ChatPanel>();
+        Notify          = Get<NotifyPanel>();
+        Crosshair       = Get<CrosshairPanel>();
+        DamageIndicator = Get<DamageIndicatorPanel>();
+        Timer           = Get<TimerPanel>();
         InfoMessages = Get<InfoMessagesPanel>();
         Vehicle      = Get<VehicleHud>();
         Vehicle.CrosshairColors = Crosshair;
@@ -297,6 +302,20 @@ public partial class Hud : CanvasLayer
         // (QC HUD_Configure_PostDraw runs after the panel draws). Input is routed in from NetGame._UnhandledInput.
         ConfigEditor = new HudConfigEditor(this) { ZIndex = 2 };
         AddChild(ConfigEditor);
+
+        // Fullscreen post-processing blur (hud_postprocessing_maxbluralpha / r_damageblur) and powerup edge
+        // vignette (hud_powerup). Own CanvasLayer at Layer = 1 sits above the 3D view and below the HUD (Layer 4);
+        // zero GPU/shader cost while disabled or idle.
+        PostProcess = new VortexArena.Game.Client.PostProcessOverlay
+        {
+            Name = "PostProcessOverlay",
+            PlayerProvider = () => Player,
+            TimeProvider = () => VortexArena.Common.Services.Api.Services is not null
+                ? VortexArena.Common.Services.Api.Clock.Time
+                : (float)_shakeClock,
+            SuppressProvider = () => Observing || Intermission,
+        };
+        AddChild(PostProcess);
 
         ApplyPlayer();
 

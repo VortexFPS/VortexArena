@@ -24,5 +24,14 @@ tools\perf-run.ps1 -Label sol -Preset solarium       -Secs 45
 Copy-Item _scratch\perf_sol.json tools\perf-baselines\solarium-release.json
 ```
 
-Naming: `<map>-release.json`. Commit updates deliberately (a baseline change is a claim that the
-new numbers are the accepted normal), and note the reason in the commit message.
+Naming: `<map>-release.json` for the reference Windows/RTX 3080 desktop baselines, and
+`linux/<map>-release.json` for Linux RTX 3080 (`xvfb-run`) baselines consumed automatically by
+`tools/perf-smoke.sh` on Linux.
+
+Both `tools/perf-run.sh` and `tools/perf-run.ps1` sample GPU graphics clocks and P-states at 1 Hz
+via `nvidia-smi` (when present) and store `gpu_telemetry` in the summary JSON. `tools/perf-report.py
+--diff` warns when two compared runs differ by >20% in average GPU clock so dynamic P-state
+downclocking on lighter workloads is never misread as a GPU regression.
+
+Commit updates deliberately (a baseline change is a claim that the new numbers are the accepted
+normal), and note the reason in the commit message.

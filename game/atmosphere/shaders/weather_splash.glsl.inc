@@ -4,7 +4,8 @@ render_mode unshaded, cull_disabled, depth_draw_never, shadows_disabled, skip_ve
 //@SHARED@
 //@MAP@
 uniform vec4 tint = vec4(1.0);
-uniform vec3 shape = vec3(900.0, 1.0, 0.0);   // side of the box, size
+uniform vec3 shape = vec3(900.0, 1.0, 8.0);   // side of the box, size, places looked at on the way back to the sky
+uniform vec3 slant = vec3(0.0);               // sideways motion of the drops in x and z for each unit fallen
 
 varying flat vec3 life;     // age, seed, opacity
 
@@ -19,6 +20,7 @@ void vertex() {
     vec3 at = vec3(cam.x + q.x, 0.0, cam.z + q.y);
     float top = top_at(at), dist = length(vec3(q.x, top - cam.y, q.y));
     float fade = (1.0 - age) * (1.0 - smoothstep(0.32, 0.5, dist / box));
+    if (top > -60000.0 && fade >= 0.01) fade *= rain_reach(vec3(at.x, top + 1.0, at.z), slant.xy, int(shape.z), 2.0);
     life = vec3(age, g.z, fade * tint.a);
     UV = VERTEX.xy;
     if (top < -60000.0 || fade < 0.01) {

@@ -429,15 +429,17 @@ public static class DpText
         GlyphAtlas.Flush();
     }
 
-    /// <summary>Pre-rasterize common ASCII HUD glyphs for the active window resolution behind the loading screen
-    /// and upload the glyph atlas page once, eliminating first-HUD-frame FreeType/postprocess stalls and 4 MB
-    /// page-duplicate hitches during gameplay.</summary>
-    public static void PrewarmHudGlyphs()
+    /// <summary>Pre-rasterize common ASCII HUD (and optionally Menu/Welcome) glyphs for the active window
+    /// resolution behind the loading screen and upload the glyph atlas page once, eliminating first-HUD-frame
+    /// and first-Welcome-dialog FreeType/postprocess stalls and 4 MB page-duplicate hitches during gameplay.</summary>
+    public static void PrewarmHudGlyphs(bool includeMenu = false)
     {
         if (DisplayServer.GetName() == "headless")
             return;
         Ensure();
-        ReadOnlySpan<int> slots = [Hud, HudBold];
+        ReadOnlySpan<int> slots = includeMenu
+            ? [Hud, HudBold, Menu, MenuBold]
+            : [Hud, HudBold];
         ReadOnlySpan<float> virtualSizes = [10f, 12f, 14f, 16f, 20f, 24f];
         float ppu = MathF.Max(0.25f, PixelsPerUnit);
         var warmedPairs = new HashSet<(int Slot, int PixelSize)>();

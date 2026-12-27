@@ -1,4 +1,7 @@
+using System;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 
 namespace VortexArena.Net;
 
@@ -23,14 +26,97 @@ public sealed class ServerSnapshotHistory
     /// <summary>How many recent snapshots to retain as possible baselines (~0.9s at 72 Hz).</summary>
     public const int Capacity = 64;
 
-    private readonly (ushort Seq, Dictionary<int, NetEntityState> Map)[] _ring;
+    private const int DirectIndexLimit = 4096;
+
+    private struct Entry
+    {
+        public int Key;
+        public NetEntityState State;
+    }
+
+    private sealed class SnapshotSlot
+    {
+        public ushort Seq;
+        public Entry[] Entries = Array.Empty<Entry>();
+        public int Count;
+        public int[]? DirectIndex; // lazy-allocated on first use for 0 <= entnum < DirectIndexLimit
+        public Dictionary<int, int>? Overflow;
+
+        public void EnsureDirectIndex()
+        {
+            if (DirectIndex is not null)
+                return;
+            DirectIndex = new int[DirectIndexLimit];
+            Array.Fill(DirectIndex, -1);
+        }
+
+        public void Clear()
+        {
+            int[]? idx = DirectIndex;
+            Entry[] entries = Entries;
+            int n = Count;
+            if (idx is not null)
+            {
+                for (int i = 0; i < n; i++)
+                {
+                    int k = entries[i].Key;
+                    if ((uint)k < (uint)idx.Length)
+                        idx[k] = -1;
+                }
+            }
+            if (n > 0)
+                Array.Clear(entries, 0, n);
+            Overflow?.Clear();
+            Count = 0;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public int IndexOf(int key)
+        {
+            int[]? idx = DirectIndex;
+            if (idx is not null && (uint)key < (uint)idx.Length)
+                return idx[key];
+            if (Overflow is not null && Overflow.TryGetValue(key, out int oi))
+                return oi;
+            return -1;
+        }
+
+        public void EnsureEntryCapacity(int needed)
+        {
+            if (Entries.Length < needed)
+            {
+                int cap = Entries.Length == 0 ? 64 : Entries.Length;
+                while (cap < needed) cap *= 2;
+                Array.Resize(ref Entries, cap);
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void Add(int key, in NetEntityState state)
+        {
+            int pos = Count;
+            if (pos >= Entries.Length)
+                EnsureEntryCapacity(pos + 1);
+            Entries[pos].Key = key;
+            Entries[pos].State = state;
+            Count = pos + 1;
+            int[] idx = DirectIndex!;
+            if ((uint)key < (uint)idx.Length)
+                idx[key] = pos;
+            else
+                (Overflow ??= new Dictionary<int, int>())[key] = pos;
+        }
+    }
+
+    private readonly SnapshotSlot[] _ring;
     private ushort _ackedSeq; // the newest snapshot this client confirmed receiving (0 = none yet)
+    private static readonly NetEntityState s_emptyTemplate = NetEntityState.Empty(0);
 
     public ServerSnapshotHistory()
     {
-        _ring = new (ushort, Dictionary<int, NetEntityState>)[Capacity];
+        _ring = new SnapshotSlot[Capacity];
         for (int i = 0; i < Capacity; i++)
-            _ring[i] = (0, new Dictionary<int, NetEntityState>());
+            _ring[i] = new SnapshotSlot();
     }
 
     /// <summary>The newest snapshot sequence this client has acked (0 = none — next encode is a full snapshot).</summary>
@@ -43,11 +129,11 @@ public sealed class ServerSnapshotHistory
             _ackedSeq = seq;
     }
 
-    private Dictionary<int, NetEntityState>? Lookup(ushort seq)
+    private SnapshotSlot? Lookup(ushort seq)
     {
         if (seq == 0) return null;
-        ref var slot = ref _ring[seq % Capacity];
-        return slot.Seq == seq ? slot.Map : null;
+        SnapshotSlot slot = _ring[seq % Capacity];
+        return slot.Seq == seq ? slot : null;
     }
 
     /// <summary>
@@ -58,8 +144,10 @@ public sealed class ServerSnapshotHistory
     /// <summary>Zero-boxing fast overload for concrete <see cref="Dictionary{TKey, TValue}"/> entity sets.</summary>
     public void EncodeSnapshot(BitWriter w, Dictionary<int, NetEntityState> current, ushort snapshotSeq, int excludeEntNum = -1)
     {
-        Dictionary<int, NetEntityState>? baseline = Lookup(_ackedSeq);
+        SnapshotSlot? baseline = Lookup(_ackedSeq);
         ushort baselineSeq = baseline is null ? (ushort)0 : _ackedSeq;
+        SnapshotSlot store = _ring[snapshotSeq % Capacity];
+        bool singlePassStore = !ReferenceEquals(store, baseline);
 
         w.WriteUShort(snapshotSeq);
         w.WriteUShort(baselineSeq);
@@ -69,39 +157,86 @@ public sealed class ServerSnapshotHistory
         int removed = 0;
         if (baseline is not null)
         {
-            foreach (KeyValuePair<int, NetEntityState> kv in baseline)
-                if (kv.Key != excludeEntNum && !current.ContainsKey(kv.Key))
+            Entry[] bEntries = baseline.Entries;
+            int bCount = baseline.Count;
+            for (int i = 0; i < bCount; i++)
+            {
+                int k = bEntries[i].Key;
+                if (k != excludeEntNum && !current.ContainsKey(k))
                 {
-                    w.WriteUShort(kv.Key);
+                    w.WriteUShort(k);
                     removed++;
                 }
+            }
         }
         w.PatchUShortAt(removedAt, removed);
+
+        if (singlePassStore)
+        {
+            store.Seq = snapshotSeq;
+            store.EnsureDirectIndex();
+            store.Clear();
+            store.EnsureEntryCapacity(current.Count);
+        }
 
         int changedAt = w.Length;
         w.WriteUShort(0);
         int changed = 0;
-        foreach (KeyValuePair<int, NetEntityState> kv in current)
+        if (baseline is not null)
         {
-            if (kv.Key == excludeEntNum)
-                continue;
-            NetEntityState bstate = baseline is not null && baseline.TryGetValue(kv.Key, out NetEntityState b)
-                ? b : NetEntityState.Empty(kv.Key);
-            EntityField mask = NetEntityState.Diff(bstate, kv.Value);
-            if (mask == EntityField.None)
-                continue;
-            w.WriteUShort(kv.Key);
-            EntityStateCodec.WriteDelta(w, bstate, kv.Value);
-            changed++;
+            Entry[] bEntries = baseline.Entries;
+            foreach (KeyValuePair<int, NetEntityState> kv in current)
+            {
+                int key = kv.Key;
+                if (key == excludeEntNum)
+                    continue;
+                NetEntityState cur = kv.Value;
+                if (singlePassStore)
+                    store.Add(key, in cur);
+                int bIdx = baseline.IndexOf(key);
+                EntityField mask = bIdx >= 0
+                    ? NetEntityState.Diff(in bEntries[bIdx].State, in cur)
+                    : NetEntityState.Diff(in s_emptyTemplate, in cur);
+                if (mask == EntityField.None)
+                    continue;
+                w.WriteUShort(key);
+                EntityStateCodec.WriteDelta(w, in cur, mask);
+                changed++;
+            }
+        }
+        else
+        {
+            foreach (KeyValuePair<int, NetEntityState> kv in current)
+            {
+                int key = kv.Key;
+                if (key == excludeEntNum)
+                    continue;
+                NetEntityState cur = kv.Value;
+                if (singlePassStore)
+                    store.Add(key, in cur);
+                EntityField mask = NetEntityState.Diff(in s_emptyTemplate, in cur);
+                if (mask == EntityField.None)
+                    continue;
+                w.WriteUShort(key);
+                EntityStateCodec.WriteDelta(w, in cur, mask);
+                changed++;
+            }
         }
         w.PatchUShortAt(changedAt, changed);
 
-        ref var store = ref _ring[snapshotSeq % Capacity];
-        store.Seq = snapshotSeq;
-        store.Map.Clear();
-        foreach (KeyValuePair<int, NetEntityState> kv in current)
-            if (kv.Key != excludeEntNum)
-                store.Map[kv.Key] = kv.Value;
+        if (!singlePassStore)
+        {
+            store.Seq = snapshotSeq;
+            store.EnsureDirectIndex();
+            store.Clear();
+            store.EnsureEntryCapacity(current.Count);
+            foreach (KeyValuePair<int, NetEntityState> kv in current)
+            {
+                if (kv.Key == excludeEntNum) continue;
+                NetEntityState cur = kv.Value;
+                store.Add(kv.Key, in cur);
+            }
+        }
     }
 
     public void EncodeSnapshot(BitWriter w, IReadOnlyDictionary<int, NetEntityState> current, ushort snapshotSeq, int excludeEntNum = -1)
@@ -111,8 +246,10 @@ public sealed class ServerSnapshotHistory
             EncodeSnapshot(w, concrete, snapshotSeq, excludeEntNum);
             return;
         }
-        Dictionary<int, NetEntityState>? baseline = Lookup(_ackedSeq);
+        SnapshotSlot? baseline = Lookup(_ackedSeq);
         ushort baselineSeq = baseline is null ? (ushort)0 : _ackedSeq;
+        SnapshotSlot store = _ring[snapshotSeq % Capacity];
+        bool singlePassStore = !ReferenceEquals(store, baseline);
 
         w.WriteUShort(snapshotSeq);
         w.WriteUShort(baselineSeq);
@@ -123,14 +260,27 @@ public sealed class ServerSnapshotHistory
         int removed = 0;
         if (baseline is not null)
         {
-            foreach (KeyValuePair<int, NetEntityState> kv in baseline)
-                if (kv.Key != excludeEntNum && !current.ContainsKey(kv.Key))
+            Entry[] bEntries = baseline.Entries;
+            int bCount = baseline.Count;
+            for (int i = 0; i < bCount; i++)
+            {
+                int k = bEntries[i].Key;
+                if (k != excludeEntNum && !current.ContainsKey(k))
                 {
-                    w.WriteUShort(kv.Key);
+                    w.WriteUShort(k);
                     removed++;
                 }
+            }
         }
         w.PatchUShortAt(removedAt, removed);
+
+        if (singlePassStore)
+        {
+            store.Seq = snapshotSeq;
+            store.EnsureDirectIndex();
+            store.Clear();
+            store.EnsureEntryCapacity(current.Count);
+        }
 
         // changed: spawned (absent in baseline) or any field differs.
         int changedAt = w.Length;
@@ -138,26 +288,38 @@ public sealed class ServerSnapshotHistory
         int changed = 0;
         foreach (KeyValuePair<int, NetEntityState> kv in current)
         {
-            if (kv.Key == excludeEntNum)
+            int key = kv.Key;
+            if (key == excludeEntNum)
                 continue; // the recipient's own entity — it predicts that locally, never interpolated
-            NetEntityState bstate = baseline is not null && baseline.TryGetValue(kv.Key, out NetEntityState b)
-                ? b : NetEntityState.Empty(kv.Key);
-            EntityField mask = NetEntityState.Diff(bstate, kv.Value);
+            NetEntityState cur = kv.Value;
+            if (singlePassStore)
+                store.Add(key, in cur);
+            int bIdx = baseline is not null ? baseline.IndexOf(key) : -1;
+            EntityField mask = bIdx >= 0
+                ? NetEntityState.Diff(in baseline!.Entries[bIdx].State, in cur)
+                : NetEntityState.Diff(in s_emptyTemplate, in cur);
             if (mask == EntityField.None)
                 continue; // unchanged — costs nothing
-            w.WriteUShort(kv.Key);
-            EntityStateCodec.WriteDelta(w, bstate, kv.Value);
+            w.WriteUShort(key);
+            EntityStateCodec.WriteDelta(w, in cur, mask);
             changed++;
         }
         w.PatchUShortAt(changedAt, changed);
 
-        // retain this snapshot as a future baseline (reuse the ring slot's dict — no per-tick allocation).
-        ref var store = ref _ring[snapshotSeq % Capacity];
-        store.Seq = snapshotSeq;
-        store.Map.Clear();
-        foreach (KeyValuePair<int, NetEntityState> kv in current)
-            if (kv.Key != excludeEntNum)
-                store.Map[kv.Key] = kv.Value;
+        // retain this snapshot as a future baseline (reuse the ring slot's flat arrays — no per-tick allocation).
+        if (!singlePassStore)
+        {
+            store.Seq = snapshotSeq;
+            store.EnsureDirectIndex();
+            store.Clear();
+            store.EnsureEntryCapacity(current.Count);
+            foreach (KeyValuePair<int, NetEntityState> kv in current)
+            {
+                if (kv.Key == excludeEntNum) continue;
+                NetEntityState cur = kv.Value;
+                store.Add(kv.Key, in cur);
+            }
+        }
     }
 
     /// <summary>Sequence comparison that tolerates 16-bit wraparound (a is newer than b).</summary>
@@ -174,6 +336,7 @@ public sealed class ClientSnapshotHistory
 {
     private readonly (ushort Seq, Dictionary<int, NetEntityState> Map)[] _ring;
     private Dictionary<int, NetEntityState> _decodeScratch = new();
+    private static readonly NetEntityState s_emptyTemplate = NetEntityState.Empty(0);
 
     public ClientSnapshotHistory()
     {
@@ -232,10 +395,14 @@ public sealed class ClientSnapshotHistory
         Dictionary<int, NetEntityState> result = _decodeScratch;
         result.Clear();
         if (baseline is not null)
+        {
+            result.EnsureCapacity(baseline.Count);
             foreach (KeyValuePair<int, NetEntityState> kv in baseline)
                 result[kv.Key] = kv.Value;
+        }
 
         int removed = r.ReadUShort();
+        if (r.BadRead) return null;
         for (int i = 0; i < removed; i++)
         {
             int entnum = r.ReadUShort();
@@ -244,17 +411,29 @@ public sealed class ClientSnapshotHistory
         }
 
         int changed = r.ReadUShort();
+        if (r.BadRead) return null;
         for (int i = 0; i < changed; i++)
         {
             int entnum = r.ReadUShort();
-            NetEntityState bstate = baseline is not null && baseline.TryGetValue(entnum, out NetEntityState b)
-                ? b : NetEntityState.Empty(entnum);
-            NetEntityState s = EntityStateCodec.ReadDelta(ref r, bstate);
-            s.EntNum = entnum;
             if (r.BadRead) return null;
-            result[entnum] = s;
+            ref NetEntityState dst = ref CollectionsMarshal.GetValueRefOrAddDefault(result, entnum, out _);
+            if (baseline is not null)
+            {
+                ref NetEntityState bRef = ref CollectionsMarshal.GetValueRefOrNullRef(baseline, entnum);
+                if (!Unsafe.IsNullRef(ref bRef))
+                    EntityStateCodec.ReadDeltaInto(ref r, in bRef, out dst);
+                else
+                    EntityStateCodec.ReadDeltaInto(ref r, in s_emptyTemplate, out dst);
+            }
+            else
+            {
+                EntityStateCodec.ReadDeltaInto(ref r, in s_emptyTemplate, out dst);
+            }
+            dst.EntNum = entnum;
+            if (r.BadRead) return null;
         }
 
+        if (r.BadRead) return null;
         ref var slot = ref _ring[snapshotSeq % _ring.Length];
         _decodeScratch = slot.Map;
         slot = (snapshotSeq, result);

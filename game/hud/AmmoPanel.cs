@@ -1,8 +1,10 @@
+using System;
 using Godot;
 using VortexArena.Common.Framework;
 using VortexArena.Common.Gameplay;
 using VortexArena.Common.Gameplay.Nades;
 using VortexArena.Common.Services;
+using VortexArena.Engine.Hud;
 using VortexArena.Engine.Simulation;
 
 namespace VortexArena.Game.Hud;
@@ -124,7 +126,11 @@ public partial class AmmoPanel : HudPanel
     // infinite-ammo flag, onlycurrent, the alive (hide_ondeath) state, the scoreboard fade alpha, and the panel
     // size. Snapshot those (all cheap, no canvas work) and skip the per-frame DrawPanel re-record when unchanged.
     private int _lShells = -1, _lBullets = -1, _lRockets = -1, _lCells = -1, _lFuel = -1, _lCurrent = -2, _lAlpha = -1, _lW = -1, _lH = -1;
-    private bool _lInfinite, _lOnlyCurrent, _lAlive;
+    private int _lNadeCount = -1, _lNadeType = -1, _lNadeFrac = -1;
+    private bool _lInfinite, _lOnlyCurrent, _lHideUnavailable, _lFuelItem, _lAlive;
+
+    private bool HasFuelItem()
+        => Player is not null && (Player.Items & (int)(ItemFlag.Jetpack | ItemFlag.FuelRegen)) != 0;
 
     public override bool NeedsRedraw()
     {
@@ -142,16 +148,23 @@ public partial class AmmoPanel : HudPanel
         int current = (int)ActiveAmmoType();
         bool infinite = Player.UnlimitedAmmo;
         bool onlyCurrent = OnlyCurrent || CvarBool("onlycurrent");
+        bool hideUnavailable = CvarBool("hide_unavailable");
+        bool fuelItem = HasFuelItem();
+        int nadeFrac = Mathf.RoundToInt(Mathf.Clamp(NadeBonusScoreFrac, 0f, 1f) * 100f);
         int alpha = (int)(LiveFgAlpha * 255f);
         int w = (int)Size2.X, h = (int)Size2.Y;
 
         if (alive == _lAlive && shells == _lShells && bullets == _lBullets && rockets == _lRockets
             && cells == _lCells && fuel == _lFuel && current == _lCurrent && infinite == _lInfinite
-            && onlyCurrent == _lOnlyCurrent && alpha == _lAlpha && w == _lW && h == _lH)
+            && onlyCurrent == _lOnlyCurrent && hideUnavailable == _lHideUnavailable && fuelItem == _lFuelItem
+            && NadeBonusCount == _lNadeCount && NadeBonusTypeId == _lNadeType && nadeFrac == _lNadeFrac
+            && alpha == _lAlpha && w == _lW && h == _lH)
             return false;
 
         _lAlive = alive; _lShells = shells; _lBullets = bullets; _lRockets = rockets; _lCells = cells; _lFuel = fuel;
-        _lCurrent = current; _lInfinite = infinite; _lOnlyCurrent = onlyCurrent; _lAlpha = alpha; _lW = w; _lH = h;
+        _lCurrent = current; _lInfinite = infinite; _lOnlyCurrent = onlyCurrent; _lHideUnavailable = hideUnavailable;
+        _lFuelItem = fuelItem; _lNadeCount = NadeBonusCount; _lNadeType = NadeBonusTypeId; _lNadeFrac = nadeFrac;
+        _lAlpha = alpha; _lW = w; _lH = h;
         return true;
     }
 
@@ -169,11 +182,36 @@ public partial class AmmoPanel : HudPanel
         if (Player is null) return;
         if (Player.GetResource(ResourceType.Health) <= 0f) return; // QC hide_ondeath
 
-        DrawBackground();
-
         ResourceType current = ActiveAmmoType();
         bool infinite = Player.UnlimitedAmmo; // QC STAT(ITEMS) & IT_UNLIMITED_AMMO
         bool onlyCurrent = OnlyCurrent || CvarBool("onlycurrent");
+        bool hideUnavailable = CvarBool("hide_unavailable");
+
+        // Resolve visible ammo pools (including Fuel when jetpack/fuel is present, and filtering zero pools
+        // when hud_panel_ammo_hide_unavailable is enabled).
+        Span<ResourceType> visiblePools = stackalloc ResourceType[AmmoWeaponsHudHelper.MaxAmmoPools];
+        int poolCount = AmmoWeaponsHudHelper.SelectAmmoPools(
+            AmmoInt(ResourceType.Shells),
+            AmmoInt(ResourceType.Bullets),
+            AmmoInt(ResourceType.Rockets),
+            AmmoInt(ResourceType.Cells),
+            AmmoInt(ResourceType.Fuel),
+            current,
+            HasFuelItem(),
+            infinite,
+            onlyCurrent,
+            hideUnavailable,
+            visiblePools);
+
+        // QC HUD_Ammo: when the nades mutator is active and the player has banked bonus nades (or progress
+        // toward one), a dedicated bonus-nade cell is added to the grid alongside the ammo pools
+        // (cl_nades.qc DrawAmmoNades). Mirror that here: reserve ONE extra cell when nades are active.
+        bool showNades = NadeBonusCount > 0 || NadeBonusScoreFrac > 0f;
+
+        int count = poolCount + (!onlyCurrent && showNades ? 1 : 0);
+        if (count <= 0) return; // all pools hidden via hide_unavailable (e.g. Blaster with zero ammo)
+
+        DrawBackground();
 
         // QC HUD_Ammo: pos/mySize are inset by panel_bg_padding (the RESOLVED per-panel padding, Cfg.Padding —
         // already clamped >= 0 in HudPanel.Resolve), NOT the legacy compile-time const. Reading the const left
@@ -184,16 +222,6 @@ public partial class AmmoPanel : HudPanel
         // Self-blank: a degenerate (too-small or zero) content rect would make the cell math produce NaN/garbage
         // (and divide-by-zero in the aspect clamp via cell.Y). Draw nothing rather than off-panel junk.
         if (size.X <= 0f || size.Y <= 0f) return;
-
-        // QC HUD_Ammo: when the nades mutator is active and the player has banked bonus nades (or progress
-        // toward one), a dedicated bonus-nade cell is added to the grid alongside the ammo pools
-        // (cl_nades.qc DrawAmmoNades). Mirror that here: reserve ONE extra cell when nades are active.
-        bool showNades = NadeBonusCount > 0 || NadeBonusScoreFrac > 0f;
-
-        // QC: onlycurrent → 1 cell; else AMMO_COUNT (== 4: the non-hidden pools — Fuel is hidden here),
-        // plus one bonus-nade cell when active.
-        int count = onlyCurrent ? 1 : VisiblePoolCount();
-        if (!onlyCurrent && showNades) count++;
 
         // QC HUD_GetRowCount(count, size, 3): pick the row count whose resulting cells stay closest to the
         // ideal 1:3 (width:height treated as 3:1) aspect, then derive columns.
@@ -232,10 +260,9 @@ public partial class AmmoPanel : HudPanel
         // Pass 1: all panel art (current highlights, progress bars, pool icons, bonus-nade art) on HudIconAtlas.
         // Pass 2: all count texts on LegacyGlyphAtlas (avoids alternating textures between every ammo pool).
         int row = 0, column = 0;
-        for (int i = 0; i < Pools.Length; i++)
+        for (int i = 0; i < poolCount; i++)
         {
-            (ResourceType res, _, _, bool hidden) = Pools[i];
-            if (hidden) continue; // Fuel — shown in a separate panel (QC m_hidden)
+            ResourceType res = visiblePools[i];
 
             var cellPos = new Vector2(
                 pos.X + column * (cell.X + offset.X),
@@ -593,6 +620,7 @@ public partial class AmmoPanel : HudPanel
     public static void RegisterDefaults(CvarService c)
     {
         c.Register("hud_panel_ammo_onlycurrent", "0", CvarFlags.Save);
+        c.Register("hud_panel_ammo_hide_unavailable", "0", CvarFlags.Save);
         c.Register("hud_panel_ammo_noncurrent_alpha", "0.6", CvarFlags.Save);
         c.Register("hud_panel_ammo_noncurrent_scale", "0.4", CvarFlags.Save);
         c.Register("hud_panel_ammo_iconalign", "0", CvarFlags.Save);

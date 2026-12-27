@@ -2,6 +2,8 @@
 // cl_forwardspeed * CL_KeyState(&in_forward)" and its siblings), the mouse-look block ("cl.viewangles[YAW]
 // -= m_yaw * in_mouse_x * modulatedsensitivity * cl.viewzoom") with the pitch clamp of CL_AdjustAngles,
 // and the button bit layout that follows it ("if (in_attack.state & 3) bits |= 1" ...).
+using VortexArena.Common.Input;
+using VortexArena.Common.Services;
 using VortexArena.QuakeC;
 
 namespace VortexArena.Legacy.Presentation;
@@ -76,6 +78,64 @@ public static class LegacyInputMath
     }
 
     /// <summary>
+    /// Reads DarkPlaces' <c>m_filter</c> and <c>m_accelerate*</c> cvar family from <paramref name="cvars"/>,
+    /// falling back to <see cref="MouseAccelParams.DpDefaults"/> for missing or non-finite entries.
+    /// </summary>
+    public static MouseAccelParams ReadMouseAccelParams(ICvarService cvars)
+    {
+        ArgumentNullException.ThrowIfNull(cvars);
+        MouseAccelParams p = MouseAccelParams.DpDefaults;
+        p.MFilter = Number(cvars, "m_filter", 0f) != 0f;
+        p.Accelerate = Number(cvars, "m_accelerate", p.Accelerate);
+        p.AccelerateMinSpeed = Number(cvars, "m_accelerate_minspeed", p.AccelerateMinSpeed);
+        p.AccelerateMaxSpeed = Number(cvars, "m_accelerate_maxspeed", p.AccelerateMaxSpeed);
+        p.AccelerateFilter = Number(cvars, "m_accelerate_filter", p.AccelerateFilter);
+        p.PowerOffset = Number(cvars, "m_accelerate_power_offset", p.PowerOffset);
+        p.Power = Number(cvars, "m_accelerate_power", p.Power);
+        p.PowerSensCap = Number(cvars, "m_accelerate_power_senscap", p.PowerSensCap);
+        p.PowerStrength = Number(cvars, "m_accelerate_power_strength", p.PowerStrength);
+        p.NaturalStrength = Number(cvars, "m_accelerate_natural_strength", p.NaturalStrength);
+        p.NaturalAccelSensCap = Number(cvars, "m_accelerate_natural_accelsenscap", p.NaturalAccelSensCap);
+        p.NaturalOffset = Number(cvars, "m_accelerate_natural_offset", p.NaturalOffset);
+        return p;
+
+        static float Number(ICvarService c, string name, float fallback)
+        {
+            if (!c.Has(name)) return fallback;
+            float v = c.GetFloat(name);
+            return float.IsFinite(v) ? v : fallback;
+        }
+    }
+
+    /// <summary>
+    /// Mouse look with DarkPlaces' <c>m_accelerate*</c> and <c>m_filter</c> pipeline applied before
+    /// scaling by sensitivity and zoom. Call once per focused frame (including zero-delta frames) so
+    /// <see cref="MouseAccel"/> decays its average speed and drains the <c>m_filter</c> tail.
+    /// </summary>
+    public static QcVector MouseLook(
+        QcVector angles,
+        float dx,
+        float dy,
+        float realFrameTime,
+        MouseAccel accel,
+        in MouseAccelParams accelParams,
+        float sensitivity,
+        float sensitivityScale,
+        float viewZoom,
+        float yawPerCount = 0.022f,
+        float pitchPerCount = 0.022f,
+        float pitchMin = -90,
+        float pitchMax = 90)
+    {
+        ArgumentNullException.ThrowIfNull(accel);
+        if (!float.IsFinite(dx) || !float.IsFinite(dy)) return angles;
+        (float mx, float my) = accel.Apply(dx, dy, realFrameTime, in accelParams, sensitivity);
+        if (mx == 0f && my == 0f) return angles;
+        return MouseLook(angles, mx, my, sensitivity, sensitivityScale, viewZoom,
+            yawPerCount, pitchPerCount, pitchMin, pitchMax);
+    }
+
+    /// <summary>
     /// Mouse look: yaw turns against the mouse's X, pitch with its Y, both scaled by the sensitivity,
     /// the program's setsensitivityscale and the zoom; then pitch is held to in_pitch_min..in_pitch_max.
     /// </summary>
@@ -92,6 +152,26 @@ public static class LegacyInputMath
         // unwrapped, as in the C, where the wire encoding takes it modulo 360.
         angles.X = angles.X >= pitchMin ? (angles.X < pitchMax ? angles.X : pitchMax) : pitchMin;
         return angles;
+    }
+
+    /// <summary>
+    /// Apply relative mouse look (with DarkPlaces <c>m_accelerate*</c> / <c>m_filter</c>) when CSQC did not consume
+    /// the motion event and the server has not locked the camera with <c>svc_setangle</c> (<paramref name="fixAngle"/>).
+    /// </summary>
+    public static QcVector ApplyMouseLook(
+        QcVector angles, bool consumed, bool fixAngle,
+        float dx, float dy, float realFrameTime, MouseAccel accel, in MouseAccelParams accelParams,
+        float sensitivity, float sensitivityScale, float viewZoom,
+        float yawPerCount = 0.022f, float pitchPerCount = 0.022f, float pitchMin = -90, float pitchMax = 90)
+    {
+        ArgumentNullException.ThrowIfNull(accel);
+        if (consumed || fixAngle)
+        {
+            accel.Reset();
+            return angles;
+        }
+        return MouseLook(angles, dx, dy, realFrameTime, accel, in accelParams,
+            sensitivity, sensitivityScale, viewZoom, yawPerCount, pitchPerCount, pitchMin, pitchMax);
     }
 
     /// <summary>

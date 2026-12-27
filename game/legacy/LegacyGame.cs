@@ -20,6 +20,7 @@ using VortexArena.Game.Client;
 using VortexArena.Game.Console;
 using VortexArena.Game.Loaders;
 using VortexArena.Legacy;
+using VortexArena.Legacy.Crypto;
 using VortexArena.Legacy.Csqc;
 using VortexArena.Legacy.Local;
 using VortexArena.Legacy.Presentation;
@@ -115,6 +116,7 @@ public partial class LegacyGame : Node
     private ConfigInterpreter? _interpreter;
     private LegacyCommandLog? _commandLog;
     private LegacyClientOptions? _options;
+    private LegacyIdentityStore? _identityStore;
     private VortexArena.Legacy.Downloads.LegacyUriRequests? _uriRequests;
     private LegacyClientSession? _session;
     private ILegacyTransport? _transport;
@@ -133,6 +135,8 @@ public partial class LegacyGame : Node
     private LegacyDrawLayer? _drawLayer;
     // The menu's console when the session runs on it (Menu is set); null for a private session.
     private VortexArena.Legacy.Menu.LegacyConsole? _shared;
+    private IDisposable? _virtualCvars;
+    private LegacyCvarSync? _cvarSync;
     private LegacyQcHost? _services;
     // The engine commands of this session ("+attack", "impulse", "+showscores", ...). Through a relay: on the
     // Xonotic menu's console the interpreter outlives the session and must not hold it (LegacySessionCommands).
@@ -145,7 +149,7 @@ public partial class LegacyGame : Node
     private int _lastStage = -1, _printsLogged;
     private DpClientState _lastState = DpClientState.Disconnected;
     private readonly StringBuilder _printLine = new();
-    private readonly List<(double Time, string Text)> _chatLines = new();
+    private readonly List<(double Time, string Text, bool MentionsMe)> _chatLines = new();
     private long _keepAlives;
 
     // Input.
@@ -156,6 +160,7 @@ public partial class LegacyGame : Node
     private readonly BindTable.TapLatch _tapLatch = new();
     private byte _pendingImpulse;
     private Vector2 _mouseDelta, _mousePosition, _reportedMousePosition = new(-1, -1);
+    private readonly VortexArena.Common.Input.MouseAccel _mouseAccel = new();
     private bool _showScores;
     private double _enteredAt;
     private const double MaxSettleSeconds = 3;
@@ -170,6 +175,59 @@ public partial class LegacyGame : Node
     /// <summary>The session, for the shell's console wiring and for tests of the node.</summary>
     public LegacyClientSession? Session => _session;
     public GodotLegacyPresentation? Presentation => _presentation;
+
+    // What the server's own client program knows about the match, read from its globals by name: main.qh
+    // spectatee_status and warmup_stage, teams.qh teamplay. A program without them (another mod) gives null.
+    private float? ProgramGlobal(string name) =>
+        !Ended && _session?.Host is { Initialized: true } host && host.Vm.FindGlobal(name) is { Type: VortexArena.QuakeC.QcType.Float } def
+            ? host.Vm.GlobalFloat(def.Offset) : null;
+
+    /// <summary>The local player only watches. The program says 0 while playing, and -1 until the server has told it;
+    /// then, or without such a global, the scoreboard does: -666 frags mark a spectator.</summary>
+    public bool IsSpectating => ProgramGlobal("spectatee_status") is { } status && status >= 0f
+        ? status != 0f
+        : _session?.State is { } state && (state.IsSpectating
+            || (state.PlayerEntity is var own and >= 1 && own <= state.MaxClients && state.Scores[own - 1].Frags == -666));
+
+    /// <summary>The names of the players on the server, for the chat line's name completion.</summary>
+    public IReadOnlyList<string> GetChatPlayerNames()
+    {
+        var names = new List<string>();
+        if (_session?.State is not { } state) return names;
+        for (int i = 0; i < state.MaxClients && i < state.Scores.Length; i++)
+            if (state.Scores[i].Name is { } name && !string.IsNullOrWhiteSpace(name)) names.Add(name);
+        return names;
+    }
+
+    /// <summary>The local player's name: as the server has it, else the one it will be asked for.</summary>
+    public string ChatLocalName
+    {
+        get
+        {
+            if (_session?.State is { } state && state.PlayerEntity is var own and >= 1 && own <= state.MaxClients && own <= state.Scores.Length
+                && state.Scores[own - 1].Name is { } name && !string.IsNullOrWhiteSpace(name))
+                return name;
+            return (PlayerCvars ?? _cvars)?.GetString("_cl_name") ?? "";
+        }
+    }
+
+    public bool IsTeamplay => ProgramGlobal("teamplay") is { } teams && teams != 0f;
+    public bool IsWarmup => ProgramGlobal("warmup_stage") is { } warmup && warmup != 0f;
+
+    /// <summary>What the quick menu says about this match: the map, the mode's short name, the server.</summary>
+    public (string Map, string Gametype, string Server) MatchInfo =>
+        (_session?.State.WorldBaseName ?? "", ProgramGametype(), IsLocal || DemoPath is { Length: > 0 } ? "" : Address);
+
+    // main.qh "entity gametype": the registered mode the server told the program; its .mdl is the short name ("ctf").
+    private string ProgramGametype()
+    {
+        if (Ended || _session?.Host is not { Initialized: true } host) return LocalGame?.GameType ?? "";
+        VortexArena.QuakeC.QcVm vm = host.Vm;
+        if (vm.FindGlobal("gametype") is not { Type: VortexArena.QuakeC.QcType.Entity } def
+            || vm.FindField("mdl") is not { Type: VortexArena.QuakeC.QcType.String } name) return LocalGame?.GameType ?? "";
+        int mode = vm.GlobalInt(def.Offset);
+        return mode <= 0 ? "" : vm.GetString(vm.PeekFieldInt(mode, name.Offset));
+    }
     /// <summary>True for a local game: this session owns the server it is connected to.</summary>
     public bool IsLocal => LocalGame is not null;
     /// <summary>The local game's server, for a status line. Null on a remote session.</summary>
@@ -245,6 +303,7 @@ public partial class LegacyGame : Node
             _cvars.Register("pr_checkextension", "1");
             _cvars.Register("utf8_enable", "1");
             _cvars.Register("developer", "0");
+            _virtualCvars = VortexArena.Legacy.Menu.LegacyConsole.BindVirtualCvars(_cvars);
         }
 
         // --- the scene: its nodes have to exist before the configuration runs, because loadfont is a command ---
@@ -292,8 +351,6 @@ public partial class LegacyGame : Node
                 return;
             }
             SeedFromPlayer();
-            if (PlayerCvars is { } playerSettings)
-                playerSettings.Changed += OnPlayerSettingChanged;
             Log($"data {DataDirectory}: {_vfs.MountedPaths.Count} packages mounted, {engineCvars} engine cvars, default.cfg executed ({_interpreter.FilesExecuted} files, {_interpreter.AliasesDefined} aliases)");
         }
         else
@@ -302,6 +359,20 @@ public partial class LegacyGame : Node
             // is given the same font slots, and the player's name and settings are the ones set in that menu.
             Menu!.AttachSession(this, _presentation.Canvas);
             Log($"data {DataDirectory}: on the Xonotic menu's console ({engineCvars} engine cvars, {_cvars.Names.Count} cvars in all)");
+        }
+        if (PlayerCvars is { } playerSettings)
+            _cvarSync = new LegacyCvarSync(playerSettings, _cvars, OnPlayerSettingSyncedToLegacy);
+
+        // --- d0_blind_id identity store (reuses menu's store when launched from LegacyMenu) ---
+        if (Menu?.IdentityStore is { } menuIdentity)
+        {
+            _identityStore = menuIdentity;
+        }
+        else
+        {
+            _identityStore = new LegacyIdentityStore(LegacyData.UserRoot) { Log = text => Log("crypto: " + text) };
+            _identityStore.Load();
+            _identityStore.LoadAuthorityKeysFromVfs(path => _vfs.Exists(path) ? _vfs.ReadBytes(path) : null);
         }
 
         // --- the client ---
@@ -316,15 +387,17 @@ public partial class LegacyGame : Node
         // HTTP for the client program (uri_get), for a server somebody else runs and for a local game; a
         // recording has no use for it. Every limit comes from the player's own settings, and the session owns it.
         _uriRequests = string.IsNullOrEmpty(DemoPath)
-            ? new VortexArena.Legacy.Downloads.LegacyUriRequests(LegacyData.UriLimits(PlayerCvars)) { Print = text => Log(Printable(text.TrimEnd(), 300)) }
+            ? new VortexArena.Legacy.Downloads.LegacyUriRequests(LegacyData.UriLimits(PlayerCvars)) { IdentityStore = _identityStore, Print = text => Log(Printable(text.TrimEnd(), 300)) }
             : null;
         _options = new LegacyClientOptions
         {
             AlwaysDownloadProgram = forceDownload,
-            Host = new CsqcHostOptions { KeyBinding = KeyBinding, FindKeysForCommand = FindKeysForCommand, CenterPrint = text => ConsolePrint?.Invoke(text), UriRequests = _uriRequests },
+            Host = new CsqcHostOptions { KeyBinding = KeyBinding, FindKeysForCommand = FindKeysForCommand, CenterPrint = text => ConsolePrint?.Invoke(text), UriRequests = _uriRequests, IdentityStore = _identityStore },
             ProgramCache = (name, size, crc) => LegacyData.ReadCachedProgram(dataDirectory, name, size, crc),
             ProgramDownloaded = LegacyData.WriteCachedProgram,
         };
+        _options.Client.Crypto.IdentityStore = _identityStore;
+        _options.Client.Crypto.AesLevel = _cvars.Has("crypto_aeslevel") ? Math.Clamp((int)_cvars.GetFloat("crypto_aeslevel"), 0, 3) : 1;
         DpSignonConfig signon = _options.Client.Signon;
         _assetLoader = assets;
         if (LocalGame is null && string.IsNullOrEmpty(DemoPath))
@@ -445,6 +518,7 @@ public partial class LegacyGame : Node
             }
         }
         _transport = new DpUdpTransport(new IPEndPoint(ip, port));
+        _options.Client.Crypto.PeerAddress = ip.AddressFamily == AddressFamily.InterNetworkV6 ? $"[{ip}]:{port}" : $"{ip}:{port}";
         if (_uriRequests is { } uri)
         {
             // As for package downloads: "http:///x" means the game server, and a request may go to this
@@ -744,6 +818,7 @@ public partial class LegacyGame : Node
     {
         if (_shutDown || _failed || !_inGame) return;
         _levelChangePending = true;
+        _mouseAccel.Reset();
         Log($"server: leaving level {Printable(from)}; the loading screen is up until the next one is entered");
         RaiseLoadingScreen(from);
     }
@@ -764,7 +839,7 @@ public partial class LegacyGame : Node
     {
         if (!ConsoleState.IsOpen || _server is null || _shutDown || _failed || _session is null) return;
         if (PlayerCvars is not { } player || _cvars is not { } cvars || !cvars.Has(name) || name.StartsWith("legacy_", StringComparison.Ordinal)) return;
-        if (_shared is null && (LegacyAudioCvars.IsVolumeSetting(name) || LegacyPlayerCvars.IsPlayerSetting(name))) return; // OnPlayerSettingChanged has it
+        if (LegacyAudioCvars.IsAudioSetting(name) || LegacyPlayerCvars.IsPlayerSetting(name)) return; // _cvarSync already synced it
         string value = player.GetString(name);
         if (value.Length > 512) return;
         foreach (char c in value)
@@ -827,13 +902,14 @@ public partial class LegacyGame : Node
             session.Set("name", name);
         }
         // These always cross, changed or not.
-        foreach (string cvar in new[] { "_cl_color", "sensitivity", "m_pitch", "m_yaw", "fov" })
+        LegacyPlayerCvars.CopyAppearance(player, session);
+        foreach (string cvar in new[] { "_cl_color", "_cl_rate", "sensitivity", "m_pitch", "m_yaw", "m_filter", "fov", "r_drawexteriormodel" })
             LegacyPlayerCvars.Copy(player, session, cvar);
         int copied = 0;
         foreach (string cvar in player.Names)
         {
             LegacyAudioCvars.Copy(player, session, cvar);
-            if (player.IsModified(cvar) && LegacyPlayerCvars.Copy(player, session, cvar)) copied++;
+            if (player.IsModified(cvar) && !LegacyPlayerCvars.IsAppearance(cvar) && LegacyPlayerCvars.Copy(player, session, cvar)) copied++;
         }
         Log($"{copied} of the player's own settings copied into the session");
     }
@@ -842,18 +918,25 @@ public partial class LegacyGame : Node
     /// the server's own program plays (its HUD, crosshair, messages and view) can fail to.</summary>
     public bool SettingReaches(string name)
     {
-        if (_shared is not null || _cvars is not { } session) return true;
+        if (_cvars is not { } session) return true;
+        if (LegacyAudioCvars.IsAudioSetting(name))
+            return session.Has(name);
+        if (_shared is not null) return true;
         bool theirs = name.StartsWith("hud_", StringComparison.Ordinal) || name.StartsWith("crosshair", StringComparison.Ordinal)
             || name.StartsWith("notification_", StringComparison.Ordinal) || name.StartsWith("g_waypointsprite_", StringComparison.Ordinal)
             || LegacyPlayerCvars.IsPlayerSetting(name) || name.StartsWith("cl_movement_", StringComparison.Ordinal);
-        return !theirs || LegacyPlayerCvars.IsPlayerSetting(name) && session.Has(name);
+        return !theirs || (LegacyPlayerCvars.IsPlayerSetting(name) && LegacyCvarSync.HasTarget(session, name));
     }
 
-    private void OnPlayerSettingChanged(string name)
+    private void OnPlayerSettingSyncedToLegacy(string name)
     {
-        if (_shutDown || _failed || _shared is not null || PlayerCvars is not { } player || _cvars is not { } session)
+        if (_shutDown || _failed || _session is not { } session)
             return;
-        if (!LegacyAudioCvars.Copy(player, session, name)) LegacyPlayerCvars.Copy(player, session, name);
+        if (session.Client.State != DpClientState.Connected || session.Client.DemoPlayback || session.Client.Signon.Stage < 1)
+            return;
+        string canonical = LegacyCvarSync.CanonicalName(name);
+        if (LegacyPlayerCvars.IsReplicatedGameplayCvar(canonical))
+            session.Console.SendCvar(canonical);
     }
 
     /// <summary>"host" or "host:port" (the last colon, when a port number follows it).</summary>
@@ -917,6 +1000,23 @@ public partial class LegacyGame : Node
                 ToggleMenu?.Invoke(mode);
             }, "open or close the menu");
             _commands.Register(interpreter, "loadfont", argv => _presentation?.LoadFontCommand(argv), "loadfont slot face[,fallback...] [sizes...]");
+            if (_cvars is { } sessionCvars)
+            {
+                foreach (string cvar in new[] { "name", "playermodel", "playerskin" })
+                {
+                    string cvarName = cvar;
+                    _commands.Register(interpreter, cvarName, argv =>
+                    {
+                        if (argv.Count >= 2)
+                            sessionCvars.Set(cvarName, cvarName == "name" ? string.Join(' ', System.Linq.Enumerable.Skip(argv, 1)) : argv[1]);
+                        else
+                            OnPrint($"\"{cvarName}\" is \"{sessionCvars.GetString(cvarName)}\"\n");
+                    }, "engine cvar");
+                }
+                _commands.Register(interpreter, "color",
+                    argv => VortexArena.Legacy.Menu.LegacyConsole.ApplyColorCommand(sessionCvars, argv, OnPrint),
+                    "change your player shirt and pants colors");
+            }
         }
         if (_shared is null && LocalGame is not null)
         {
@@ -1290,7 +1390,7 @@ public partial class LegacyGame : Node
         // --- input, the command, the send ---
         UpdateViewSize();
         // A recording has its own view angles and takes no input.
-        LegacyInput input = session.State.IsDemo ? default : SampleInput(session);
+        LegacyInput input = session.State.IsDemo ? default : SampleInput(session, (float)delta);
         foreach (byte[] datagram in session.Frame(now, input))
             transport.Send(datagram);
 
@@ -1311,8 +1411,8 @@ public partial class LegacyGame : Node
             builtinsBefore = frameProfile.BuiltinTicks;
             drawBegan = System.Diagnostics.Stopwatch.GetTimestamp();
         }
-        // cl_screen.c SCR_DrawScreen: CL_VM_UpdateView receives max(0.0, cl.time - cl.oldtime).
-        session.Draw(Math.Max(0.0, session.Clock.Time - session.Clock.OldTime));
+        // cl_screen.c SCR_DrawScreen: CL_VM_UpdateView receives the smooth monotonic render frame delta.
+        session.Draw(session.Clock.RenderFrameTime);
         if (frameProfile is not null && System.Diagnostics.Stopwatch.GetElapsedTime(drawBegan).TotalMilliseconds >= 8) NoteSlowProgramFrame(session, frameProfile, drawBegan, builtinsBefore, profiled);
         LegacyPerfLog.Part(LegacyPerfLog.Program);
         presentation.AdvanceParticles(delta);
@@ -1996,7 +2096,7 @@ public partial class LegacyGame : Node
 
     private double _padLookAt;
 
-    private LegacyInput SampleInput(LegacyClientSession session)
+    private LegacyInput SampleInput(LegacyClientSession session, float frameDelta)
     {
         CsqcClientState state = session.State;
         bool focus = GameHasKeyFocus;
@@ -2045,6 +2145,7 @@ public partial class LegacyGame : Node
         {
             if (state.WantsMouseMove)
             {
+                _mouseAccel.Reset();
                 if (_mousePosition != _reportedMousePosition && _viewSize.X > 0 && _viewSize.Y > 0)
                 {
                     _reportedMousePosition = _mousePosition;
@@ -2053,15 +2154,26 @@ public partial class LegacyGame : Node
                     host.InputEvent(3, x, y);
                 }
             }
-            else if (focus && delta != Vector2.Zero)
+            else if (focus)
             {
-                bool consumed = host.InputEvent(2, delta.X, delta.Y);
+                bool consumed = delta != Vector2.Zero && host.InputEvent(2, delta.X, delta.Y);
                 float zoom = state.ViewZoom > 0 ? state.ViewZoom : 1f;
+                float sens = Positive(cvars, "sensitivity", 3);
+                VortexArena.Common.Input.MouseAccelParams accelParams = LegacyInputMath.ReadMouseAccelParams(cvars);
                 state.ViewAngles = LegacyInputMath.ApplyMouseLook(
-                    state.ViewAngles, consumed, state.FixAngle0, delta.X, delta.Y,
-                    Positive(cvars, "sensitivity", 3), float.IsFinite(state.SensitivityScale) ? state.SensitivityScale : 1, zoom,
+                    state.ViewAngles, consumed, state.FixAngle0, delta.X, delta.Y, frameDelta,
+                    _mouseAccel, in accelParams, sens,
+                    float.IsFinite(state.SensitivityScale) ? state.SensitivityScale : 1, zoom,
                     Number(cvars, "m_yaw", 0.022f), Number(cvars, "m_pitch", 0.022f), Number(cvars, "in_pitch_min", -90), Number(cvars, "in_pitch_max", 90));
             }
+            else
+            {
+                _mouseAccel.Reset();
+            }
+        }
+        else
+        {
+            _mouseAccel.Reset();
         }
 
         double now = Now;
@@ -2163,14 +2275,27 @@ public partial class LegacyGame : Node
             // Con_MaskPrint: a line that begins with byte 1, 2 or 3 is chat (1 also plays the talk sound).
             if (line.Length > 1 && line[0] is '\u0001' or '\u0002' or '\u0003')
             {
-                if (_chatLines.Count >= 64) _chatLines.RemoveAt(0);
-                _chatLines.Add((Now, line[1..]));
+                string sent = line;
                 line = line[1..];
+                var read = new VortexArena.Engine.Console.ChatMentionLine(line, false, false);
+                if (line.Contains('@')) read = VortexArena.Engine.Console.ChatMentions.Read(line, ChatLocalName, GetChatPlayerNames());
+                if (_chatLines.Count >= 64) _chatLines.RemoveAt(0);
+                _chatLines.Add((Now, read.Text, read.MentionsLocal));   // the console and the log keep the line as it came
+                PlayChatSound(sent, read.Alerts);
             }
             PostConsoleLine(ConsolePrint, line);
             if (Headless && _printsLogged++ < MaxLoggedPrints) Log("print: " + Printable(line, 300));
             else LegacyLog.Write("print: " + Printable(line, 300));
         }
+    }
+
+    // The beep of a chat line, or the chime when another player wrote "@you". Which one is LegacyChatSound's
+    // decision; the volume is the session's (S_LocalSound: channel 0, full volume, then the volume cvars).
+    private void PlayChatSound(string line, bool mentioned)
+    {
+        if (Headless || _presentation is not VortexArena.Legacy.Csqc.ILegacySound sound) return;
+        if (LegacyChatSound.Pick(_cvars, PlayerCvars, line, mentioned, Game.Hud.ChatPanel.DefaultMentionSound, sound.Precache) is { } sample)
+            sound.Local(sample, 0, 1f);
     }
 
     private static string Printable(string text, int limit = 200)
@@ -2298,12 +2423,13 @@ public partial class LegacyGame : Node
         }
         finally
         {
+            _cvarSync?.Dispose();
+            _cvarSync = null;
+            _virtualCvars?.Dispose();
+            _virtualCvars = null;
             if (_shared is not null) _shared.Cvars.Changed -= OnSharedCvarChanged;
             if (PlayerCvars is { } nativeCvars)
-            {
                 nativeCvars.Changed -= OnNativeCvarTyped;
-                nativeCvars.Changed -= OnPlayerSettingChanged;
-            }
             if (_server is { } server)
             {
                 // SV_Shutdown: every other client is told, the program's shutdown hook runs, a UDP socket is

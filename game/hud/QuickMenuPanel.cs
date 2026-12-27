@@ -341,6 +341,7 @@ public partial class QuickMenuPanel : HudPanel
         SMenu("Settings");
             SMenu("View/HUD settings");
                 Entry("3rd person view", "toggle chase_active");
+                Entry("Swap camera shoulder", "chase_shoulder_swap");
                 Entry("Player models like mine", "toggle cl_forceplayermodels");
                 Entry("Names above players", "toggle hud_shownames");
                 Entry("Crosshair per weapon", "toggle crosshair_per_weapon");

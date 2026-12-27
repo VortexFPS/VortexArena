@@ -56,19 +56,38 @@ public static class VxServers
             if (s.Queried || s.Favorite) yield return s;
     }
 
+    private static int s_totalsRev = int.MinValue;
+    private static (int Servers, int Players) s_totals;
+    private static int s_totalsTextRev = int.MinValue;
+    private static int s_totalsTextLangVer = int.MinValue;
+    private static bool s_totalsTextLooking;
+    private static string s_totalsText = "";
+
     public static (int Servers, int Players) Totals()
     {
+        int rev = Browser.Revision;
+        if (rev == s_totalsRev) return s_totals;
         int n = 0, p = 0;
         foreach (ServerEntry s in Browser.Servers)
             if (s.Queried) { n++; p += s.Humans; }
-        return (n, p);
+        s_totalsRev = rev;
+        return s_totals = (n, p);
     }
 
     public static string TotalsText()
     {
+        int rev = Browser.Revision;
+        int langVer = Localization.Version;
         (int n, int p) = Totals();
-        if (n == 0) return Time.GetTicksMsec() - AskedAt < 4000 ? Localization.Tr("Looking for servers") : Localization.Tr("No servers found");
-        return $"{n} {Localization.Tr(n == 1 ? "server" : "servers")}, {p} {Localization.Tr(p == 1 ? "player online" : "players online")}";
+        bool looking = n == 0 && Time.GetTicksMsec() - AskedAt < 4000;
+        if (rev == s_totalsTextRev && langVer == s_totalsTextLangVer && looking == s_totalsTextLooking)
+            return s_totalsText;
+        s_totalsTextRev = rev;
+        s_totalsTextLangVer = langVer;
+        s_totalsTextLooking = looking;
+        if (n == 0)
+            return s_totalsText = looking ? Localization.Tr("Looking for servers") : Localization.Tr("No servers found");
+        return s_totalsText = $"{n} {Localization.Tr(n == 1 ? "server" : "servers")}, {p} {Localization.Tr(p == 1 ? "player online" : "players online")}";
     }
 
     // ---------------------------------------------------------------------------------------------- describing

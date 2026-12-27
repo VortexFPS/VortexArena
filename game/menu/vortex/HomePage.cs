@@ -12,6 +12,7 @@ public sealed partial class TitlePage : VxPage
     private Control _prompt = null!;
     private ColorRect? _black;
     private Label _online = null!;
+    private string _lastOnline = "";
     private double _time;
 
     /// <summary>"0.2.0 alpha", or "Development build 1a2b3c4d" for one made from source.</summary>
@@ -39,7 +40,8 @@ public sealed partial class TitlePage : VxPage
             Vx.T("Press any button", Vx.Face.Display, 31f * u));
         AddChild(_prompt = row.At(120f * u, 730f * u, null, null, 600f * u, 44f * u));
 
-        _online = Vx.Data("", Vx.Face.Medium, 21f * u, Vx.Muted);
+        _lastOnline = VxServers.TotalsText();
+        _online = Vx.Data(_lastOnline, Vx.Face.Medium, 21f * u, Vx.Muted);
         AddChild(Vx.Row(34f * u, Vx.Data(VersionText(), Vx.Face.Semi, 21f * u), _online).At(120f * u, null, 120f * u, 0f, h: 64f * u));
         if (_time <= 0.0)
             AddChild(_black = new ColorRect { Color = Colors.Black, MouseFilter = MouseFilterEnum.Ignore }.At(0f, 0f, 0f, 0f));
@@ -55,7 +57,12 @@ public sealed partial class TitlePage : VxPage
     {
         _time += Math.Min(delta, 0.05);
         VxServers.Poll();
-        _online.Text = VxServers.TotalsText();
+        string online = VxServers.TotalsText();
+        if (!ReferenceEquals(online, _lastOnline) && online != _lastOnline)
+        {
+            _lastOnline = online;
+            _online.Text = online;
+        }
         _prompt.Modulate = new Color(1f, 1f, 1f, _time < 1.2 ? 0f : 0.72f + 0.28f * Mathf.Sin((float)(_time - 1.2) * 2.4f));
         if (_black is null) return;
         float a = 1f - Mathf.SmoothStep(0.15f, 1.1f, (float)_time);
@@ -79,12 +86,20 @@ public sealed partial class Shade : Control
         Span(0.70f, 1f, 0f, Right, c);
     }
 
+    private static readonly Vector2[] s_spanPts = new Vector2[4];
+    private static readonly Color[] s_spanCols = new Color[4];
+
     private void Span(float x0, float x1, float a0, float a1, Color c)
     {
         if (a0 <= 0f && a1 <= 0f) return;
         Vector2 s = Size;
-        DrawPolygon(new Vector2[] { new(s.X * x0, 0f), new(s.X * x1, 0f), new(s.X * x1, s.Y), new(s.X * x0, s.Y) },
-            new[] { Vx.A(c, a0), Vx.A(c, a1), Vx.A(c, a1), Vx.A(c, a0) });
+        s_spanPts[0] = new Vector2(s.X * x0, 0f);
+        s_spanPts[1] = new Vector2(s.X * x1, 0f);
+        s_spanPts[2] = new Vector2(s.X * x1, s.Y);
+        s_spanPts[3] = new Vector2(s.X * x0, s.Y);
+        Color c0 = Vx.A(c, a0), c1 = Vx.A(c, a1);
+        s_spanCols[0] = c0; s_spanCols[1] = c1; s_spanCols[2] = c1; s_spanCols[3] = c0;
+        DrawPolygon(s_spanPts, s_spanCols);
     }
 }
 
@@ -94,7 +109,7 @@ public sealed partial class HomePage : VxPage
 {
     public override string Shot => "home";
     private readonly List<ServerEntry> _busy = new();
-    private readonly List<VxItem> _rows = new();
+    private VxServerRows _rows = null!;
     private VBoxContainer _left = null!;
     private VxPanel _playing = null!;
     private Control _slot = null!, _play = null!;
@@ -119,15 +134,9 @@ public sealed partial class HomePage : VxPage
         AddChild(right);
         _playing = new VxPanel("Playing now", "");
         right.AddChild(_playing);
-        _rows.Clear();
+        _rows = new VxServerRows(() => _busy, a => VxServers.Join(Host, a), Host.RefreshHints);
         int most = Math.Clamp((int)((High - 760f) / 60f), 3, 7);
-        for (int i = 0; i < most; i++)
-        {
-            int at = i;
-            var it = new VxItem(0f, 60f, x => PaintServer(x, at), () => { if (at < _busy.Count) VxServers.Join(Host, _busy[at].Address); }) { Visible = false };
-            _rows.Add(it);
-            _playing.Body.AddChild(it);
-        }
+        for (int i = 0; i < most; i++) _playing.Body.AddChild(_rows.Add(60f, PaintServer));
         _playing.Body.AddChild(_none = Vx.Data("", Vx.Face.Body, 18f, Vx.Muted, wrap: true));
         var all = new VxButton("All servers", VxButton.Kind.Plain, 3, () => Host.Go("multiplayer/servers")) { SizeFlagsHorizontal = SizeFlags.ShrinkBegin };
         _playing.Body.AddChild(Vx.Pad(all, 0f, 14f, 0f, 0f));
@@ -230,7 +239,7 @@ public sealed partial class HomePage : VxPage
         foreach (ServerEntry s in VxServers.Known())
             if (s.Queried && (s.Humans > 0 || s.Favorite) && s != _live) _busy.Add(s);
         _busy.Sort((a, b) => a.Favorite != b.Favorite && (a.Humans > 0) == (b.Humans > 0) ? (a.Favorite ? -1 : 1) : a.Humans != b.Humans ? b.Humans - a.Humans : a.Ping - b.Ping);
-        for (int i = 0; i < _rows.Count; i++) { _rows[i].Visible = i < _busy.Count; _rows[i].QueueRedraw(); }
+        _rows.Sync();
         (int n, int players) = VxServers.Totals();
         _playing.Note = n > 0 ? $"{players} {Localization.Tr(players == 1 ? "player" : "players")}" : "";
         _none.Visible = _busy.Count == 0;
@@ -271,37 +280,42 @@ public sealed partial class HomePage : VxPage
         _slot.AddChild(p);
     }
 
-    private void PaintServer(VxItem x, int i)
+    private static void PaintServer(VxItem x, ServerEntry s)
     {
-        if (i >= _busy.Count) return;
-        ServerEntry s = _busy[i];
-        x.RowBack();
-        float cy = x.Size.Y * 0.5f, left = Vx.F(44);
-        x.Icon(Vx.ModeIcon(s.Gametype), Vx.F(2), cy, 30f, Vx.ChipText);
+        float cy = x.Size.Y * 0.5f, left = Vx.F(50), end = x.Size.X - Vx.F(8);
+        x.Icon(Vx.ModeIcon(s.Gametype), Vx.F(10), cy, 30f, x.Selected ? Vx.Frost : Vx.ChipText);
         string count = $"{s.Humans}/{s.MaxPlayers}";
-        float cw = x.Hot ? Vx.Width(Localization.Tr("Join"), Vx.Face.Display, 17f) + Vx.F(26) : Vx.Width(count, Vx.Face.Semi, 20f);
-        float w = x.Size.X - left - cw - Vx.F(12);
-        float name = x.Put(left, cy - Vx.F(12), VxServers.Name(s), Vx.Face.Bold, 21f, null, w - (s.Favorite ? Vx.F(24) : 0f));
+        float cw = x.Selected ? VxServerRows.JoinWidth : Vx.Width(count, Vx.Face.Semi, 20f);
+        float w = end - left - cw - Vx.F(12);
+        float name = x.Put(left, cy - Vx.F(12), VxServers.Name(s), Vx.Face.Bold, 21f, Vx.Frost, w - (s.Favorite ? Vx.F(24) : 0f));
         if (s.Favorite) Vx.Star(x, new Vector2(left + name + Vx.F(14), cy - Vx.F(12)), 15f, true, Vx.Amber);
-        x.Put(left, cy + Vx.F(13), $"{VxServers.MapTitle(s.Map)}, {s.PingText} ms", Vx.Face.Body, 17f, x.Dim, w);
-        if (x.Hot)
-        {
-            var b = new Rect2(x.Size.X - cw, Mathf.Round(cy - Vx.F(16)), cw, Vx.F(32));
-            Vx.Cut(x.GetCanvasItem(), b, Vx.Blue, Vx.F(9));
-            Vx.Text(x, b.Position.X, cy, Localization.Tr("Join"), Vx.Face.Display, 17f, Vx.OnBlue, b.Size.X, 0);
-        }
-        else x.Put(x.Size.X - cw, cy, count, Vx.Face.Semi, 20f);
+        string line = $"{VxServers.MapTitle(s.Map)}, {s.PingText} ms";
+        x.Put(left, cy + Vx.F(13), x.Selected ? $"{count}, {line}" : line, Vx.Face.Body, 17f, x.Selected ? Vx.ChipText : Vx.Muted, w);
+        if (x.Selected) VxServerRows.PaintJoin(x, end);
+        else x.Put(end - cw, cy, count, Vx.Face.Semi, 20f, Vx.Frost);
     }
 
     private void PaintRejoin(VxItem x)
     {
         if (_last is not { } s) return;
-        Vx.Cut(x.GetCanvasItem(), x.Box, x.Hot ? Vx.Blue.Lightened(0.18f) : Vx.Blue, Vx.F(14));
-        float cy = x.Size.Y * 0.5f, left = Vx.F(24 + 46 + 20);
-        x.Icon(Vx.ModeIcon(s.Gametype), Vx.F(24), cy, 46f, Vx.OnBlue);
-        x.Put(left, cy - Vx.F(15), Localization.Tr("Rejoin match"), Vx.Face.Display, 24f, Vx.OnBlue);
-        x.Put(left, cy + Vx.F(17), $"{VxServers.Name(s)}, {VxServers.MapTitle(s.Map)}, {s.Humans} {Localization.Tr("of")} {s.MaxPlayers}", Vx.Face.Semi, 19f, Vx.OnBlue, x.Size.X - left - Vx.F(16));
+        // A dark ground tinted with the finish's accent, never the accent itself: names with Quake letters are drawn by
+        // the game's own text, which outlines every letter in black, and dark ink inside a black outline is a smudge.
+        s_card.Fill = new Color(Vx.Solid, 1f).Lerp(new Color(Vx.Blue, 1f), x.Hot ? 0.24f : 0.13f);
+        s_card.Edge = Vx.A(Vx.Blue, x.Hot ? 1f : 0.7f);
+        s_card.Bar = Vx.Blue;
+        x.DrawStyleBox(s_card, x.Box);
+        float cy = x.Size.Y * 0.5f, left = Vx.F(26 + 46 + 20), chevron = Vx.F(34);
+        x.Icon(Vx.ModeIcon(s.Gametype), Vx.F(26), cy, 46f, Vx.Blue);
+        x.Put(left, cy - Vx.F(15), Localization.Tr("Rejoin match"), Vx.Face.Display, 24f, Vx.Frost);
+        float room = x.Size.X - left - chevron - Vx.F(10);
+        string rest = $"{VxServers.MapTitle(s.Map)}, {s.Humans} {Localization.Tr("of")} {s.MaxPlayers}";
+        float restW = Mathf.Min(Vx.Width(rest, Vx.Face.Body, 18f), room * 0.5f), gap = Vx.F(12);
+        float name = x.Put(left, cy + Vx.F(17), VxServers.Name(s), Vx.Face.Bold, 20f, Vx.White, room - restW - gap);
+        x.Put(left + name + gap, cy + Vx.F(17), rest, Vx.Face.Body, 18f, Vx.ChipText, room - name - gap);
+        Vx.Chevron(x, new Vector2(x.Size.X - chevron, cy), 18f, 1, Vx.Blue);
     }
+
+    private static readonly CutBox s_card = new() { Corner = 14f };
 
     private void PaintQuick(VxItem x)
     {
@@ -315,6 +329,6 @@ public sealed partial class HomePage : VxPage
         x.Put(left, cy + Vx.F(16), text, Vx.Face.Body, 18f, main ? Vx.OnBlue : Vx.Muted, x.Size.X - left - Vx.F(14));
     }
 
-    public override IReadOnlyList<(string Key, string Text)> Hints() => new[] { ("Enter", "Select"), ("Q", "Previous tab"), ("E", "Next tab"), ("~", "Console"), ("Esc", "Quit") };
+    public override IReadOnlyList<(string Key, string Text)> Hints() => new[] { ("Enter", _rows?.Any == true ? "Join" : "Select"), ("Q", "Previous tab"), ("E", "Next tab"), ("~", "Console"), ("Esc", "Quit") };
     public override string Status() => VxServers.TotalsText();
 }

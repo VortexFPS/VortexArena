@@ -2280,13 +2280,13 @@ public partial class LegacyGame : Node
             // Con_MaskPrint: a line that begins with byte 1, 2 or 3 is chat (1 also plays the talk sound).
             if (line.Length > 1 && line[0] is '\u0001' or '\u0002' or '\u0003')
             {
-                bool sounds = line[0] != '\u0003';
+                string sent = line;
                 line = line[1..];
                 var read = new VortexArena.Engine.Console.ChatMentionLine(line, false, false);
                 if (line.Contains('@')) read = VortexArena.Engine.Console.ChatMentions.Read(line, ChatLocalName, GetChatPlayerNames());
                 if (_chatLines.Count >= 64) _chatLines.RemoveAt(0);
                 _chatLines.Add((Now, read.Text, read.MentionsLocal));   // the console and the log keep the line as it came
-                if (sounds && read.Alerts) PlayMentionSound();
+                PlayChatSound(sent, read.Alerts);
             }
             PostConsoleLine(ConsolePrint, line);
             if (Headless && _printsLogged++ < MaxLoggedPrints) Log("print: " + Printable(line, 300));
@@ -2294,15 +2294,13 @@ public partial class LegacyGame : Node
         }
     }
 
-    // Another player wrote "@you". The switches are the player's own; the volume is the session's (ApplyFalloff).
-    private void PlayMentionSound()
+    // The beep of a chat line, or the chime when another player wrote "@you". Which one is LegacyChatSound's
+    // decision; the volume is the session's (S_LocalSound: channel 0, full volume, then the volume cvars).
+    private void PlayChatSound(string line, bool mentioned)
     {
-        static bool Off(CvarService? cvars, string name) => cvars is not null && cvars.Has(name) && cvars.GetFloat(name) == 0;
-        if (Headless || Off(_cvars, "con_chatsound") || Off(PlayerCvars, "con_chatsound") || Off(PlayerCvars, "con_chatsound_mention")) return;
-        string sample = PlayerCvars?.GetString("con_chatsound_mention_file") is { } file && !string.IsNullOrWhiteSpace(file)
-            ? file.Trim() : Game.Hud.ChatPanel.DefaultMentionSound;
-        if (sample.StartsWith("sound/", StringComparison.OrdinalIgnoreCase)) sample = sample["sound/".Length..];
-        if (_presentation is VortexArena.Legacy.Csqc.ILegacySound sound) sound.Local(sample, 0, 1f);
+        if (Headless || _presentation is not VortexArena.Legacy.Csqc.ILegacySound sound) return;
+        if (LegacyChatSound.Pick(_cvars, PlayerCvars, line, mentioned, Game.Hud.ChatPanel.DefaultMentionSound, sound.Precache) is { } sample)
+            sound.Local(sample, 0, 1f);
     }
 
     private static string Printable(string text, int limit = 200)

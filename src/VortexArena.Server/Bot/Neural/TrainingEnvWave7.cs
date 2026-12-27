@@ -1052,7 +1052,7 @@ public sealed partial class TrainingEnv
                 break;
             _mapSource.Only = eligible as string[] ?? new List<string>(eligible).ToArray();
 
-            string? ctfMapName = _mapSource.PickScheduledMap(_rng);
+            string? ctfMapName = _mapSource.PickScheduledMap(EpisodeDrawRng);
             if (ctfMapName is null)
                 break;
 
@@ -2988,6 +2988,8 @@ public sealed partial class TrainingEnv
 
             // WeaponHandoff scenario: reveal the enemy into verified hull+floor+LOS after 20 steps so
             // an active movement-weapon commit gets preempted cleanly mid-route.
+            // In BenchMode, ActiveScenarioRng routes to the per-episode _benchStepRng inside Step() so
+            // policy-dependent reveal searches never advance EpisodeDrawRng for subsequent episodes.
             if (ct.Kind == CombatScenarioKind.WeaponHandoff && !ct.Revealed && ct.AssignedLearner.Step >= 20)
             {
                 Vector3 learnerPos = ct.AssignedLearner.Player.Origin;

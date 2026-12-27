@@ -121,6 +121,17 @@ public sealed partial class TrainingEnv
 
     private readonly Config _cfg;
     private readonly Random _rng;
+    private readonly Random? _benchDrawRng;
+    private Random? _benchStepRng;
+    private bool _inBenchStep;
+
+    /// <summary>
+    /// Episode-draw RNG for <see cref="Reset"/> scenario selection. In <see cref="Config.BenchMode"/>,
+    /// this stream is strictly isolated from <see cref="_benchStepRng"/> so no policy action, step count,
+    /// or mid-episode event (such as Stage 9 <c>WeaponHandoff</c> enemy reveal) in episode <c>k</c>
+    /// can ever advance or perturb episode <c>k+1</c>'s drawn scenario.
+    /// </summary>
+    private Random EpisodeDrawRng => _cfg.BenchMode ? _benchDrawRng! : _rng;
 
     private GameWorld _world = null!;
     private NavField _field = null!;
@@ -319,6 +330,8 @@ public sealed partial class TrainingEnv
             throw new InvalidOperationException("failure replay requires single learner (agents=1)");
         _cfg = cfg;
         _rng = new Random(cfg.Seed);
+        if (cfg.BenchMode)
+            _benchDrawRng = new Random(cfg.Seed);
     }
 
     /// <summary>Observation length, sent to the trainer at handshake.</summary>
@@ -468,7 +481,12 @@ public sealed partial class TrainingEnv
         _episodeIndex++;
         ClearCycleStats();
         if (_cfg.BenchMode)
-            SpawnSystem.Reseed(unchecked(_cfg.Seed * 7919 + _episodeIndex * 97 + 0x5EED));
+        {
+            int benchEpisodeSeed = unchecked(_cfg.Seed * 7919 + _episodeIndex * 97 + 0x5EED);
+            SpawnSystem.Reseed(benchEpisodeSeed);
+            Prandom.Seed(unchecked((uint)benchEpisodeSeed));
+            _benchStepRng = new Random(unchecked(_cfg.Seed * 31337 + _episodeIndex * 7919 + 0x57E9));
+        }
 
         // Wave 15 §2: Dedicated generated speed exercises for explicitly designated S1/S2 hosts only.
         bool speedDrills = ReadTrainingCvar("bot_neural_speed_drills", 0f) != 0f
@@ -772,10 +790,11 @@ public sealed partial class TrainingEnv
             // training-map routes (strictly preserving held-out map exclusion).
             float effMin = minRoute;
             float effMax = maxRoute;
+            Random drawRng = EpisodeDrawRng;
             _episodeS6Mix = S6RouteMixKind.Ordinary;
             if (_cfg.Stage == CourseGenerator.Stage.RealMaps && IsTrainingCurriculumActive)
             {
-                double s6Roll = _rng.NextDouble();
+                double s6Roll = drawRng.NextDouble();
                 if (s6Roll >= 0.75)
                     _episodeS6Mix = S6RouteMixKind.HazardOrMultiLevel;
                 else if (s6Roll >= 0.50)
@@ -785,33 +804,33 @@ public sealed partial class TrainingEnv
             (MapCourseSource.PreparedMap Map, Vector3 Spawn, Vector3 Target, NavDistanceField Distance)? draw = null;
             if (_cfg.Stage == CourseGenerator.Stage.ArrivalHold)
             {
-                bool shortApproach = _rng.NextDouble() < 0.35;
+                bool shortApproach = drawRng.NextDouble() < 0.35;
                 effMin = shortApproach ? 250f : 700f;
                 effMax = shortApproach ? 700f : 2200f;
-                draw = _mapSource.NextEpisode(_rng, effMin, effMax, maxStepUp);
+                draw = _mapSource.NextEpisode(drawRng, effMin, effMax, maxStepUp);
             }
             else if (_episodeS6Mix == S6RouteMixKind.HazardOrMultiLevel)
             {
-                draw = _mapSource.NextHazardOrMultiLevelEpisode(_rng, minRoute, maxRoute, maxStepUp);
+                draw = _mapSource.NextHazardOrMultiLevelEpisode(drawRng, minRoute, maxRoute, maxStepUp);
                 if (draw is null)
                 {
                     _episodeS6Mix = S6RouteMixKind.Ordinary;
-                    draw = _mapSource.NextEpisode(_rng, minRoute, maxRoute, maxStepUp);
+                    draw = _mapSource.NextEpisode(drawRng, minRoute, maxRoute, maxStepUp);
                 }
             }
             else if (_episodeS6Mix == S6RouteMixKind.LongRoute)
             {
-                draw = _mapSource.NextEpisode(_rng, MathF.Max(minRoute, 4000f), maxRoute, maxStepUp);
-                draw ??= _mapSource.NextEpisode(_rng, MathF.Max(minRoute, 2500f), maxRoute, maxStepUp);
+                draw = _mapSource.NextEpisode(drawRng, MathF.Max(minRoute, 4000f), maxRoute, maxStepUp);
+                draw ??= _mapSource.NextEpisode(drawRng, MathF.Max(minRoute, 2500f), maxRoute, maxStepUp);
                 if (draw is null)
                 {
                     _episodeS6Mix = S6RouteMixKind.Ordinary;
-                    draw = _mapSource.NextEpisode(_rng, minRoute, maxRoute, maxStepUp);
+                    draw = _mapSource.NextEpisode(drawRng, minRoute, maxRoute, maxStepUp);
                 }
             }
             else
             {
-                draw = _mapSource.NextEpisode(_rng, effMin, effMax, maxStepUp);
+                draw = _mapSource.NextEpisode(drawRng, effMin, effMax, maxStepUp);
             }
             if (draw is null)
                 throw new InvalidOperationException(
@@ -1734,6 +1753,22 @@ public sealed partial class TrainingEnv
     /// world's actual <see cref="TickSeconds"/>, and report observation, reward, done, and truncated flags.
     /// </summary>
     public void Step(ReadOnlySpan<float> actions, Span<float> observations, Span<float> rewards,
+        Span<byte> dones, Span<byte> truncated)
+    {
+        bool prevInBenchStep = _inBenchStep;
+        if (_cfg.BenchMode)
+            _inBenchStep = true;
+        try
+        {
+            StepCore(actions, observations, rewards, dones, truncated);
+        }
+        finally
+        {
+            _inBenchStep = prevInBenchStep;
+        }
+    }
+
+    private void StepCore(ReadOnlySpan<float> actions, Span<float> observations, Span<float> rewards,
         Span<byte> dones, Span<byte> truncated)
     {
         _worldStep++;

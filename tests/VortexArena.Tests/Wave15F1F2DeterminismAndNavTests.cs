@@ -982,6 +982,133 @@ public sealed class Wave15F1F2DeterminismAndNavTests
         _out.WriteLine($"Paired bench {mapName}: {recsA.Count}/{recsA.Count} identical opening_obs_sha256, {pairKeys.Count}/{recsA.Count} unique pair_keys");
     }
 
+    private static string? FindRepoRoot()
+    {
+        for (DirectoryInfo? dir = new(AppContext.BaseDirectory); dir is not null; dir = dir.Parent)
+            if (File.Exists(Path.Combine(dir.FullName, "data", "neural", "policy.vxpw")))
+                return dir.FullName;
+        return null;
+    }
+
+    [Fact]
+    public void F1_PairedBench_Stage9RealCombat_Seed1777_40Episodes_NoStepRngBleed()
+    {
+        string? evalData = ResolveEvalDataRoot();
+        if (evalData is null)
+            return;
+
+        // Use two genuinely divergent policies (bundled trained policy.vxpw vs untrained recurrent network)
+        // so Stage 9 WeaponHandoff episodes (including ep 13 on seed 1777) reach step >= 20 at different
+        // world positions and/or finish in different step counts, exercising PreStepWave7's TryFindValidDummySpot
+        // reveal path. BenchMode MUST strictly isolate in-episode step RNG from episode-draw RNG so all
+        // 40/40 episodes produce bit-identical scenario_id, pair_key, and opening_obs_sha256.
+        string? repoRoot = FindRepoRoot();
+        PolicyNetwork? bundled = repoRoot is not null
+            ? PolicyNetwork.Load(Path.Combine(repoRoot, "data", "neural", "policy.vxpw"), out _)
+            : null;
+        PolicyNetwork netA = bundled ?? PolicyNetwork.CreateUntrainedRecurrent(
+            NeuralObservation.Size, ActionSpace.Size, trunkWidth: 32, trunkLayers: 1, gruHidden: 16, skipConcat: true, seed: 101);
+        PolicyNetwork netB = PolicyNetwork.CreateUntrainedRecurrent(
+            NeuralObservation.Size, ActionSpace.Size, trunkWidth: 32, trunkLayers: 1, gruHidden: 16, skipConcat: true, seed: 909);
+
+        const int totalEpisodes = 40;
+        const int maxSteps = 90; // > 20 so WeaponHandoff reveals execute while staying fast in CI.
+
+        List<TrainingEnv.EpisodeTelemetryRecord> RunStage9Bench(PolicyNetwork net)
+        {
+            SpawnSystem.Reseed(0x5EED);
+            var env = new TrainingEnv(new TrainingEnv.Config
+            {
+                Agents = 1,
+                TicksPerStep = 4,
+                MaxSteps = maxSteps,
+                Stage = CourseGenerator.Stage.CombatTraversal,
+                Seed = 1777,
+                DataRoot = evalData,
+                BenchMode = true,
+                RecordEpisodes = true,
+                TraceFan = true,
+                WeaponChance = 1f,
+                PermitFlipChance = 0f,
+                AimConstraintChance = 0f,
+            });
+            env.SetEvalPolicy(net);
+            try
+            {
+                var obs = new float[TrainingEnv.ObservationSize];
+                var act = new float[ActionEncoding.Size];
+                var rew = new float[1];
+                var done = new byte[1];
+                var trunc = new byte[1];
+
+                env.Reset(obs);
+                env.ClearTelemetry();
+                int completed = 0;
+                while (completed < totalEpisodes)
+                {
+                    env.Step(act, obs, rew, done, trunc);
+                    if (env.AllDone())
+                    {
+                        completed++;
+                        if (completed < totalEpisodes)
+                            env.Reset(obs);
+                    }
+                }
+                return new List<TrainingEnv.EpisodeTelemetryRecord>(env.CompletedEpisodes);
+            }
+            finally
+            {
+                env.Shutdown();
+            }
+        }
+
+        List<TrainingEnv.EpisodeTelemetryRecord> recsA = RunStage9Bench(netA);
+        List<TrainingEnv.EpisodeTelemetryRecord> recsB = RunStage9Bench(netB);
+
+        Assert.Equal(totalEpisodes, recsA.Count);
+        Assert.Equal(totalEpisodes, recsB.Count);
+
+        var pairKeys = new HashSet<string>(StringComparer.Ordinal);
+        int weaponHandoffCount = 0;
+        int divergentWeaponHandoffCount = 0;
+        for (int i = 0; i < totalEpisodes; i++)
+        {
+            TrainingEnv.EpisodeTelemetryRecord a = recsA[i];
+            TrainingEnv.EpisodeTelemetryRecord b = recsB[i];
+
+            Assert.Equal(i, a.EpisodeIndex);
+            Assert.Equal(a.EpisodeIndex, b.EpisodeIndex);
+            Assert.Equal(a.Map, b.Map);
+            Assert.Equal(a.Phase, b.Phase);
+            Assert.Equal(64, a.ScenarioId.Length);
+            Assert.Equal(64, a.OpeningObsSha256.Length);
+            Assert.Equal(a.ScenarioId, b.ScenarioId);
+            Assert.Equal(a.OccurrenceIndex, b.OccurrenceIndex);
+            Assert.Equal(a.PairKey, b.PairKey);
+            Assert.Equal(a.OpeningObsSha256, b.OpeningObsSha256);
+            Assert.True(pairKeys.Add(a.PairKey), $"duplicate pair_key '{a.PairKey}' at episode {i}");
+
+            if (string.Equals(a.Phase, "WeaponHandoff", StringComparison.Ordinal))
+            {
+                weaponHandoffCount++;
+                bool diverged = a.Decisions != b.Decisions
+                    || a.OutcomeCode != b.OutcomeCode
+                    || MathF.Abs(a.FinalPosX - b.FinalPosX) > 1f
+                    || MathF.Abs(a.FinalPosY - b.FinalPosY) > 1f;
+                if (diverged)
+                    divergentWeaponHandoffCount++;
+            }
+        }
+
+        Assert.True(weaponHandoffCount > 0, "expected Stage 9 seed 1777 to draw at least one WeaponHandoff episode");
+        Assert.True(divergentWeaponHandoffCount > 0,
+            "expected the two policies to diverge during at least one WeaponHandoff episode to exercise step-RNG isolation");
+
+        _out.WriteLine(
+            $"Stage 9 seed 1777 paired bench: {totalEpisodes}/{totalEpisodes} bit-identical scenario_id/pair_key/opening_obs_sha256 " +
+            $"(WeaponHandoff episodes={weaponHandoffCount}, divergent={divergentWeaponHandoffCount}, unique pair_keys={pairKeys.Count})");
+    }
+
     [Fact]
     public void F1_WorldReuse_CtfCapturesAndScoresDoNotLeakAcrossEpisodes()
     {

@@ -763,8 +763,16 @@ public sealed partial class TrainingEnv
     private Random? _replayScenarioRngOverride;
     private ReplayHardSubtype? _replayForcedHardSubtype;
 
-    /// <summary>Active scenario RNG: per-scenario isolated stream during replay, or stock <c>_rng</c> when replay is disabled.</summary>
-    private Random ActiveScenarioRng => _replayScenarioRngOverride ?? _rng;
+    /// <summary>
+    /// Active scenario RNG: per-scenario isolated stream during failure replay; in <see cref="Config.BenchMode"/>,
+    /// strictly separated between <see cref="_benchDrawRng"/> (reset-time scenario draw) and per-episode
+    /// <see cref="_benchStepRng"/> (in-episode stepping); stock <see cref="_rng"/> in standard training.
+    /// </summary>
+    private Random ActiveScenarioRng =>
+        _replayScenarioRngOverride
+        ?? (_cfg.BenchMode
+            ? (_inBenchStep && _benchStepRng is not null ? _benchStepRng : _benchDrawRng!)
+            : _rng);
 
     private ReplayHardSubtype DetermineRealizedSubtype(Agent a) => _cfg.Stage switch
     {
@@ -1137,6 +1145,8 @@ public sealed partial class TrainingEnv
 
         _episodeIndex++;
         ClearCycleStats();
+        if (_cfg.BenchMode)
+            _benchStepRng = new Random(unchecked(_cfg.Seed * 31337 + _episodeIndex * 7919 + 0x57E9));
         return TryReconstructScenarioInternal(scenario, observations, allowEvalManifest,
             ticketId: $"replay-{_episodeIndex}",
             sourceKind: (byte)ReplaySource.PrioritizedFailure,

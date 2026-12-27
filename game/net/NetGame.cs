@@ -582,6 +582,29 @@ public sealed partial class NetGame : Node3D
     /// <summary>The map currently being served, for commands that re-host it.</summary>
     public string CurrentMap => _map;
 
+    /// <summary>Live match context for quiet hitch JSONL logs (map, gametype, player count).</summary>
+    public VortexArena.Common.Diagnostics.HitchMatchContext GetHitchMatchContext()
+    {
+        int players = _client?.LatestScoreboard?.Rows.Count ?? 0;
+        return new VortexArena.Common.Diagnostics.HitchMatchContext(_map ?? "", CurrentGametype() ?? "", players);
+    }
+
+    /// <summary>Live match + player coordinates metadata for paired <c>screenshotcomments</c> files.</summary>
+    public VortexArena.Engine.Console.ScreenshotCommentMetadata GetScreenshotCommentMetadata()
+    {
+        string pos = _client is { LocalNetId: not 0 } c
+            ? $"{c.PredictedOrigin.X:0.0} {c.PredictedOrigin.Y:0.0} {c.PredictedOrigin.Z:0.0}"
+            : "";
+        string ang = $"{_viewAngles.X:0.0} {_viewAngles.Y:0.0}";
+        return new VortexArena.Engine.Console.ScreenshotCommentMetadata(
+            ScreenshotFileName: "",
+            TimestampUtc: DateTime.UtcNow,
+            Map: _map ?? "",
+            Gametype: CurrentGametype() ?? "",
+            Position: pos,
+            Angles: ang);
+    }
+
     /// <summary>This match's live texture/material facade, for diagnostics that inventory the ACTIVE caches
     /// (`r_vram_census`) — with cl_persist_asset_cache this is the shared menu instance, else the match-local
     /// one; either way it is the set actually resident. Null until Boot wired the loaders.</summary>
@@ -17582,7 +17605,8 @@ public sealed partial class NetGame : Node3D
                                  || MinigameMenuOpen || QuickMenuOpen || _radar is { Clickable: true }
                                  || (_editorOrtho?.IsOpen ?? false) || EditorMenuOpen || EditorDialogOpen
                                  || EditorSettingsOpen
-                                 || (_editorHudShell?.IsAnyOverlayOpen ?? false);
+                                 || (_editorHudShell?.IsAnyOverlayOpen ?? false)
+                                 || VortexArena.Game.Client.ScreenshotCommentPrompt.IsOpen;
 
     /// <summary>True while the unified Map Editor Settings dialog is open (backlog S1).</summary>
     private bool EditorSettingsOpen
@@ -17602,6 +17626,7 @@ public sealed partial class NetGame : Node3D
     /// single source of truth for the input-active gate (SampleInput + the fire-feedback edge).</summary>
     private bool GameplayInputActive =>
         !GetTree().Paused && !ConsoleState.IsOpen && !VortexArena.Game.Hud.ChatPrompt.IsOpen
+        && !VortexArena.Game.Client.ScreenshotCommentPrompt.IsOpen
         && !UiOwnsInput && (_editorHudShell is not { PointerVisible: true } || FliesWithPointer)
         && _scoreboard is not { UiInputActive: true };
 

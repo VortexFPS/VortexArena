@@ -162,6 +162,7 @@ public partial class Shell : Node
     private CanvasLayer? _loadingLayer;
     private LoadingScreen? _loadingScreen;
     private Game.Hud.ChatPrompt _chatPrompt = null!;   // [#46] the messagemode chat input line
+    private Client.ScreenshotService? _screenshots;
 
     /// <summary>[#46] <c>messagemode</c>/<c>messagemode2</c>: open the chat prompt (in a match only — at the
     /// menu there is nobody to talk to; print the standard hint instead, like other match-only commands).</summary>
@@ -446,8 +447,18 @@ public partial class Shell : Node
         // reach it — and, being a registered command, it's caught client-side before the server router (never
         // forwarded, like DP). The cvar defaults were seeded above by ClientSettings.ApplyAll.
         var screenshots = new Client.ScreenshotService { Name = "ScreenshotService" };
+        screenshots.MetadataProvider = () => _netGame?.GetScreenshotCommentMetadata()
+            ?? new VortexArena.Engine.Console.ScreenshotCommentMetadata("", DateTime.UtcNow);
+        _screenshots = screenshots;
         AddChild(screenshots);
         screenshots.RegisterCommand(MenuState.Interp!, MenuState.Cvars);
+
+        // Live match context + console helpers for quiet hitch logging & profiler snapshots.
+        Client.FrameProfiler.MatchContextProvider = () => _netGame?.GetHitchMatchContext() ?? default;
+        MenuState.Interp!.RegisterCommand("prof_hitch_flush", _ => Client.FrameProfiler.Instance?.FlushLogsNow(),
+            "flush the quiet hitch JSONL logs and session profiler files to disk immediately");
+        MenuState.Interp!.RegisterCommand("prof_snapshot", _ => Client.FrameProfiler.Instance?.CaptureSnapshotNow(),
+            "capture an immediate frame profiler snapshot into the session log");
 
         // Editable-map-format commands (vmap_import/_info/_list): local authoring actions, so they register
         // client-side on the shared interpreter and never route to the server. The asset system is passed so a
@@ -1031,6 +1042,12 @@ public partial class Shell : Node
         // In-match Escape ownership, highest priority first — each acts on the RELEASE edge (the only edge that
         // reliably arrives while the mouse is captured, per the note above). Without these, cancelling the chat
         // prompt or pressing Escape in the HUD editor leaked to the generic pause menu instead:
+        //   0. the screenshot comment prompt cancels cleanly without opening the pause menu;
+        if (Client.ScreenshotCommentPrompt.IsOpen)
+        {
+            _screenshots?.CancelCommentPrompt();
+            return;
+        }
         //   1. the chat prompt cancels (it deliberately does NOT consume Escape, so both edges reach here);
         if (Game.Hud.ChatPrompt.IsOpen)
         {
@@ -1269,7 +1286,8 @@ public partial class Shell : Node
 
     private void SyncAutoPause()
     {
-        bool cantAct = _paused || ConsoleState.IsOpen || Game.Hud.ChatPrompt.IsOpen || !_windowFocused;
+        bool cantAct = _paused || ConsoleState.IsOpen || Game.Hud.ChatPrompt.IsOpen
+            || Client.ScreenshotCommentPrompt.IsOpen || !_windowFocused;
         if (!cantAct && !s_treePaused)
             return;
         bool eligible = MatchRunning
@@ -1689,7 +1707,8 @@ public partial class Shell : Node
             PlayerCvars = MenuState.Cvars,
             LoadingScreen = _loadingScreen,
             DismissLoadingScreen = DismissLoadingScreen,
-            UiHasFocus = () => _paused || _menu.IsOpen || Game.Hud.ChatPrompt.IsOpen || _legacyMenu is { HasKeys: true },
+            UiHasFocus = () => _paused || _menu.IsOpen || Game.Hud.ChatPrompt.IsOpen
+                || Client.ScreenshotCommentPrompt.IsOpen || _legacyMenu is { HasKeys: true },
             ToggleMenu = HandleToggleMenu,
             // Started from Xonotic's own menu: the session runs on that menu's console (null otherwise).
             Menu = _legacyMenu,

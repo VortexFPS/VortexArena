@@ -167,6 +167,16 @@ public sealed class VramOptimizationTests
             128, 128, 0, 0, 0, 0, 0, 0,
         };
         Assert.False(CompanionContentCheck.IsFlatNormalBc5(tiltedBc5, 4, 4));
+
+        // 1x1 sentinel blocks banked to dds cache for inert companions still classify as inert on reload.
+        byte[] black1x1Dxt1 = new byte[8];
+        Assert.True(CompanionContentCheck.IsAllBlackBc1OrBc3(black1x1Dxt1, 1, 1, isDxt5: false));
+        byte[] flat1x1Bc5 =
+        {
+            128, 128, 0, 0, 0, 0, 0, 0,
+            128, 128, 0, 0, 0, 0, 0, 0,
+        };
+        Assert.True(CompanionContentCheck.IsFlatNormalBc5(flat1x1Bc5, 1, 1));
     }
 
     [Theory]

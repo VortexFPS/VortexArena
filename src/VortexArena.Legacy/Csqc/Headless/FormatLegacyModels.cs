@@ -37,6 +37,7 @@ public sealed class FormatLegacyModels : ILegacyModels
     private readonly BspLegacyWorld? _world;
     private readonly Dictionary<string, long>? _calls;
     private readonly Dictionary<string, CacheEntry> _cache = new(StringComparer.Ordinal);
+    private int _lastMountVersion;
     private long _useCounter;
     private CsqcHost? _host;
     private Skeleton?[] _skeletons = new Skeleton?[64];
@@ -91,6 +92,7 @@ public sealed class FormatLegacyModels : ILegacyModels
         _files = files ?? throw new ArgumentNullException(nameof(files));
         _world = world;
         _calls = calls;
+        _lastMountVersion = _files.MountVersion;
     }
 
     /// <summary>
@@ -134,6 +136,7 @@ public sealed class FormatLegacyModels : ILegacyModels
     public LegacyModel? Load(string name)
     {
         if (string.IsNullOrEmpty(name)) return null;
+        SyncMountVersion();
         if (_cache.TryGetValue(name, out CacheEntry? entry))
         {
             entry.LastUse = ++_useCounter;
@@ -147,6 +150,8 @@ public sealed class FormatLegacyModels : ILegacyModels
         {
             if (_world is not null && _world.TryGetSubmodel(name, out Vector3 mins, out Vector3 maxs, out _))
                 model = LegacyModelLoader.Submodel(name, mins, maxs);
+            else
+                return null; // never negative-cache an inline submodel before its map loads
         }
         else if (_preparsed is { } preparsed && preparsed.TryRemove(name, out Lazy<Parsed>? ahead))
         {
@@ -177,6 +182,33 @@ public sealed class FormatLegacyModels : ILegacyModels
         if (_cache.Count >= MaxCachedModels) Evict();
         _cache[name] = new CacheEntry { Model = model, LastUse = ++_useCounter };
         return model;
+    }
+
+    private void SyncMountVersion()
+    {
+        int current = _files.MountVersion;
+        if (current == _lastMountVersion) return;
+        _lastMountVersion = current;
+        InvalidateNegativeCache();
+    }
+
+    /// <summary>Drops cached missing-model misses so models from newly mounted packages are retried.</summary>
+    public void InvalidateNegativeCache()
+    {
+        if (_cache.Count > 0)
+        {
+            List<string>? missing = null;
+            foreach (KeyValuePair<string, CacheEntry> kv in _cache)
+                if (kv.Value.Model is null) (missing ??= new()).Add(kv.Key);
+            if (missing is not null)
+                foreach (string key in missing) _cache.Remove(key);
+        }
+        if (_preparsed is { } preparsed)
+        {
+            foreach (KeyValuePair<string, Lazy<Parsed>> kv in preparsed)
+                if (!kv.Value.IsValueCreated || kv.Value.Value.Model is null)
+                    preparsed.TryRemove(kv.Key, out _);
+        }
     }
 
     // One model file read and parsed: the model (null if it is missing or malformed), the bytes read and the
@@ -216,6 +248,7 @@ public sealed class FormatLegacyModels : ILegacyModels
     /// <param name="workers">How many threads may parse at once.</param>
     public void Preparse(IEnumerable<string?> names, int workers)
     {
+        SyncMountVersion();
         System.Collections.Concurrent.ConcurrentDictionary<string, Lazy<Parsed>> table = _preparsed ??= new(StringComparer.Ordinal);
         List<Lazy<Parsed>> work = new();
         VirtualFileSystem files = _files;
@@ -246,6 +279,7 @@ public sealed class FormatLegacyModels : ILegacyModels
     {
         _cache.Clear();
         _preparsed = null;
+        _lastMountVersion = _files.MountVersion;
     }
 
     public bool TryGetBounds(string model, out QcVector mins, out QcVector maxs)

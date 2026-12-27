@@ -133,6 +133,9 @@ public interface ILegacyScene
     /// <summary>#301 addentities (once per drawn entity, after its think and predraw ran) and #302
     /// addentity. False if the entity has no drawable model or the scene is full.</summary>
     bool AddEntity(in LegacyRenderEntity entity);
+    /// <summary>CLVM_free_edict: a client program edict is being freed; drop any retained render proxy
+    /// or cached per-edict state so a recycled edict slot cannot inherit stale visuals.</summary>
+    void ReleaseEdict(int edict) { }
     /// <summary>#303 setproperty. <paramref name="property"/> is a VF_* number (csprogs.h); a float
     /// property is in <c>a.X</c>, VF_VIEWPORT takes both vectors. False for a property it does not know.</summary>
     bool SetProperty(int property, QcVector a, QcVector b);

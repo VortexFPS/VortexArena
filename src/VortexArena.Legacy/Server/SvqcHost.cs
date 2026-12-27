@@ -159,6 +159,8 @@ public sealed partial class SvqcHost : IDisposable
     private readonly bool[] _modelIsBrush = new bool[DpProtocol.MaxModels];
     private readonly Dictionary<string, int> _modelIndex = new(StringComparer.Ordinal), _soundIndex = new(StringComparer.Ordinal);
     private int _modelCount = 1, _soundCount = 1;
+    // Earliest model index added via late svc_precache since ReliableDatagram was last flushed to clients (0 = none).
+    private int _lateModelPrecacheFirst;
     private CsqcEffectInfo? _effects;
 
     /// <summary>sv.lightstyles.</summary>
@@ -745,8 +747,20 @@ public sealed partial class SvqcHost : IDisposable
             ReliableDatagram.WriteByte((int)Svc.Precache);
             ReliableDatagram.WriteShort(index);
             ReliableDatagram.WriteString(name);
+            if (_lateModelPrecacheFirst == 0 || index < _lateModelPrecacheFirst)
+                _lateModelPrecacheFirst = index;
         }
         return index;
+    }
+
+    /// <summary>Returns true if any model was precached after <see cref="SvState.Loading"/> since the last call,
+    /// reporting the first new index and the current <see cref="ModelCount"/>.</summary>
+    public bool ConsumeLateModelPrecache(out int firstIndex, out int modelCount)
+    {
+        firstIndex = _lateModelPrecacheFirst;
+        modelCount = _modelCount;
+        _lateModelPrecacheFirst = 0;
+        return firstIndex > 0;
     }
 
     /// <summary>SV_SoundIndex; see <see cref="ModelIndex"/>.</summary>

@@ -199,6 +199,7 @@ public sealed partial class GodotLegacyPresentation
 
     private void BeginSceneFrame()
     {
+        SyncVfsNegativeCaches();
         _debugEntities.Clear();
         // "Settled" is a run of frames in which every entity submitted already had its model - or was waiting
         // for one that is still being read and has been for longer than the screen is held for that.
@@ -377,6 +378,9 @@ public sealed partial class GodotLegacyPresentation
         }
         proxy.Stale = false;
         proxy.HasRawPose = false;
+        proxy.HasPlacement = false;
+        proxy.CullStamp = -1;
+        proxy.Q1LightStamp = -1;
         stack.Push(proxy);
         _pooled++;
     }
@@ -551,6 +555,14 @@ public sealed partial class GodotLegacyPresentation
     {
         if (SceneProfile is not { } profile) return AddEntityCore(entity, null);
         return AddEntityCore(entity, profile);
+    }
+
+    void ILegacyScene.ReleaseEdict(int edict)
+    {
+        if (edict <= 0 || edict >= DpProtocol.MaxEdicts) return;
+        _ledger.Release(edict);
+        RetireProxy(edict);
+        ReleaseEdictBatchCache(edict);
     }
 
     private static string s_lapModel = "";
@@ -889,11 +901,12 @@ public sealed partial class GodotLegacyPresentation
                         : _buildsThisFrame < MaxModelBuildsPerFrame && (_buildsThisFrame == 0 || _buildSecondsThisFrame < ModelBuildBudgetSeconds));
         if (proxy.Built && (proxy.Skin != skin || !string.Equals(proxy.Model, model, StringComparison.Ordinal)))
         {
-            // The entity shows another model now. Between two models that are read on demand (a player
-            // changing level of detail, or model) the new one may not be in memory yet, or not affordable in
-            // this frame: the old node stays - a player drawn at the wrong level of detail for a moment rather
-            // than not drawn - until the new one can be built. Anything else is replaced at once, as before.
-            if (proxy.Node is not null && IsDeferredModel(model) && IsDeferredModel(proxy.Model))
+            // The entity shows another model now. Only keep the old node on screen while loading if the new
+            // path is the same model (skin change) or another LOD of the same model — never keep showing an
+            // unrelated entity's model across an edict swap or model replacement.
+            if (proxy.Node is not null
+                && IsDeferredModel(model) && IsDeferredModel(proxy.Model)
+                && LegacySceneLedger.IsSameModelLodVariant(proxy.Model, model))
             {
                 if (!ModelAvailable(model))
                 {

@@ -3340,6 +3340,14 @@ public sealed partial class NetGame : Node3D
         if (_client is not null && !_dedicatedSlim)
         {
             _entityView = new ClientEntityView(_client, _render);
+            // Resolve precache model indices (when a networked entity carries ModelIndex without a Model string).
+            _entityView.ResolveModelIndex = index =>
+            {
+                VortexArena.Engine.Simulation.ModelService? models =
+                    _serverWorld?.Services.ModelsImpl
+                    ?? (Api.Services as VortexArena.Engine.Simulation.EngineServices)?.ModelsImpl;
+                return ("", models?.NameForIndex(index) ?? "");
+            };
             // Third-person carried weapons: build each remote player's held weapon from the asset pipeline
             // (RC6) instead of the gray placeholder box — same v_ model the first-person viewmodel uses.
             _entityView.WeaponModelFactory = BuildWeaponWorldModel;

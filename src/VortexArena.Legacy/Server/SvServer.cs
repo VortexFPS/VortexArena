@@ -31,6 +31,10 @@ public sealed class SvNetConnection : SvConnection
     internal SvDownload? Download;
     internal int LatestFrameNum, NumSkippedEntityFrames;
     internal uint LastMoveSequence;
+    // Late svc_precache delivery tracking: ConfirmedModelCount is int.MaxValue when no late precache is
+    // awaiting acknowledgement, or the first unacknowledged model index while a late svc_precache is queued
+    // or in flight. Entities referencing a model index >= ConfirmedModelCount wait until the reliable ACK.
+    internal int ConfirmedModelCount = int.MaxValue, InFlightModelCount, QueuedModelCount;
     /// <summary>client->visibletime[]: until when an entity last seen by a line-of-sight test stays sent.</summary>
     internal double[]? VisibleTime;
     internal int DatagramsThisFrame;

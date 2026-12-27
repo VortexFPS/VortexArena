@@ -90,7 +90,7 @@ public sealed partial class FakeShadowRenderer : Node3D
 
     private int _fsCvarVer = int.MinValue;
     private int _cvMode;
-    private float _cvThrowDist = 500f, _cvDarken = 0.5f, _cvSize = 1f;
+    private float _cvThrowDist = 500f, _cvDarken = 0.5f, _cvSize = 1f, _cvGhostItems = 0.45f;
     private bool _anyVisible;
     private float _lastSimTime = float.NaN;
     private NVec3 _lastEye;
@@ -115,6 +115,7 @@ public sealed partial class FakeShadowRenderer : Node3D
             _cvThrowDist = MathF.Max(1f, Cvar("r_fakeshadows_throwdistance", 500f));
             _cvDarken = Math.Clamp(Cvar("r_fakeshadows_darken", 0.5f), 0f, 1f);
             _cvSize = MathF.Max(0.05f, Cvar("r_fakeshadows_size", 1f));
+            _cvGhostItems = Math.Clamp(Cvar("cl_ghost_items", 0.45f), 0f, 1f);
             _lastSimTime = float.NaN;
         }
 
@@ -173,6 +174,7 @@ public sealed partial class FakeShadowRenderer : Node3D
         // gate is acquired.
         bool frustumChanged = frustumReady != _lastFrustumReady || frustumSig != _lastFrustumSig;
         bool refreshedCasters = true;
+        bool holdsGate = false;
         object? gate = EntityReadGate;
         if (gate is not null)
         {
@@ -186,68 +188,83 @@ public sealed partial class FakeShadowRenderer : Node3D
             }
             else
             {
-                try { CollectCasters(eye, fwd, throwDist); }
-                finally { System.Threading.Monitor.Exit(gate); }
+                holdsGate = true;
             }
-        }
-        else
-        {
-            CollectCasters(eye, fwd, throwDist);
-        }
-        if (refreshedCasters)
-        {
-            _pendingEntityRefresh = false;
-            _lastSimTime = simTime;
-            _lastEye = eye;
-            _lastFwd = fwd;
-            _nextRevalidateAt = now + (DropLifetime / 16);
-        }
-        _lastFrustumReady = frustumReady;
-        _lastFrustumSig = frustumSig;
-        float darken = _cvDarken;
-        float sizeScale = _cvSize;
-
-        if (!ReferenceEquals(_lastGrid, Grid))
-        {
-            _lastGrid = Grid;
-            _drops.Clear();
         }
 
         int used = 0;
         ulong hash = 14695981039346656037UL;
-        for (int ci = 0; ci < _casters.Count; ci++)
+        try
         {
-            if (used >= MaxShadows)
-                break;
-            Caster c = _casters[ci];
+            if (refreshedCasters)
+                CollectCasters(eye, fwd, throwDist);
 
-            // Trace from just inside the caster's feet so a model standing ON the floor still hits it.
-            // Cached by (caster index, origin, start, mode, throwDist) so stationary pickups skip BOTH the
-            // BSP lightgrid sample (ThrowDirection) AND the ground trace on every 64 Hz tick.
-            NVec3 start = c.Origin + new NVec3(0f, 0f, MathF.Max(2f, c.Height * 0.25f));
+            if (refreshedCasters)
+            {
+                _pendingEntityRefresh = false;
+                _lastSimTime = simTime;
+                _lastEye = eye;
+                _lastFwd = fwd;
+                _nextRevalidateAt = now + (DropLifetime / 16);
+            }
+            _lastFrustumReady = frustumReady;
+            _lastFrustumSig = frustumSig;
+            float darken = _cvDarken;
+            float sizeScale = _cvSize;
 
-            // Skip casters whose conservative shadow bounding sphere (trace start + max throw + surface
-            // offset + max quad half-diagonal sqrt(2) * 1.6 * RadiusScale * sizeScale * Radius) lies strictly
-            // outside every active camera frustum (main + portals + water reflections) so off-screen pickups
-            // pay zero lightgrid samples or ground traces without ever clipping visible edge shadows.
-            float maxQuadCornerDist = (1.4142136f * 1.6f * RadiusScale) * sizeScale * c.Radius;
-            if (frustumReady && CameraFrustumCache.SphereOutsideAllActiveGodot(
-                Coords.ToGodot(start), throwDist + SurfaceOffset + maxQuadCornerDist))
-                continue;
-            Drop drop = DropFor(c.Index, mode, c.Origin, start, throwDist, now);
-            if (drop.Fraction >= 1f)
-                continue;   // nothing under it within throw distance — no shadow, which is correct over a pit
+            if (!ReferenceEquals(_lastGrid, Grid))
+            {
+                _lastGrid = Grid;
+                _drops.Clear();
+            }
 
-            // Fade with throw distance, the way a real penumbra washes out: a player mid-jump casts a
-            // fainter, larger blob than one standing on the floor.
-            float travelled = throwDist * drop.Fraction;
-            float fade = 1f - Math.Clamp(travelled / throwDist, 0f, 1f);
-            float alpha = darken * fade;
-            if (alpha <= 0.01f)
-                continue;
+            // Use Api.Trace (which includes Solid.Bsp moving brushes like func_plat/func_door/func_train)
+            // whenever we hold the sim gate or no gate is needed; fall back to gate-free WorldTrace only
+            // on a contended frustum-change frame so we never stall the render thread.
+            bool canTraceMovingBrushes = holdsGate || gate is null;
+            ITraceService? tracer = canTraceMovingBrushes ? (Api.Services?.Trace ?? WorldTrace) : (WorldTrace ?? Api.Services?.Trace);
+            if (tracer is not null)
+            {
+                for (int ci = 0; ci < _casters.Count; ci++)
+                {
+                    if (used >= MaxShadows)
+                        break;
+                    Caster c = _casters[ci];
 
-            PlaceOnSurface(used++, drop.End, drop.Normal,
-                c.Radius * RadiusScale * sizeScale * (1f + (1f - fade) * 0.6f), alpha, ref hash);
+                    // Trace from just inside the caster's feet so a model standing ON the floor still hits it.
+                    // Cached by (caster index, origin, start, mode, throwDist) so stationary pickups skip BOTH the
+                    // BSP lightgrid sample (ThrowDirection) AND the ground trace on every 64 Hz tick.
+                    NVec3 start = c.Origin + new NVec3(0f, 0f, MathF.Max(2f, c.Height * 0.25f));
+
+                    // Skip casters whose conservative shadow bounding sphere (trace start + max throw + surface
+                    // offset + max quad half-diagonal sqrt(2) * 1.6 * RadiusScale * sizeScale * Radius) lies strictly
+                    // outside every active camera frustum (main + portals + water reflections) so off-screen pickups
+                    // pay zero lightgrid samples or ground traces without ever clipping visible edge shadows.
+                    float maxQuadCornerDist = (1.4142136f * 1.6f * RadiusScale) * sizeScale * c.Radius;
+                    if (frustumReady && CameraFrustumCache.SphereOutsideAllActiveGodot(
+                        Coords.ToGodot(start), throwDist + SurfaceOffset + maxQuadCornerDist))
+                        continue;
+                    Drop drop = DropFor(tracer, canTraceMovingBrushes, c.Index, mode, c.Origin, start, throwDist, simTime, now);
+                    if (!drop.Valid || drop.Fraction >= 1f)
+                        continue;   // nothing valid under it within throw distance — no shadow over void/sky/pits
+
+                    // Fade with throw distance, the way a real penumbra washes out: a player mid-jump casts a
+                    // fainter, larger blob than one standing on the floor.
+                    float travelled = throwDist * drop.Fraction;
+                    float fade = 1f - Math.Clamp(travelled / throwDist, 0f, 1f);
+                    float alpha = darken * fade;
+                    if (alpha <= 0.01f)
+                        continue;
+
+                    PlaceOnSurface(used++, drop.End, drop.Normal,
+                        c.Radius * RadiusScale * sizeScale * (1f + (1f - fade) * 0.6f), alpha, ref hash);
+                }
+            }
+        }
+        finally
+        {
+            if (holdsGate)
+                System.Threading.Monitor.Exit(gate!);
         }
 
         FlushMultiMesh(used, hash);
@@ -266,7 +283,8 @@ public sealed partial class FakeShadowRenderer : Node3D
     {
         public int Mode;
         public NVec3 CasterOrigin, Start, Dir, End, Normal;
-        public float ThrowDist, Fraction;
+        public float ThrowDist, Fraction, SimTime;
+        public bool Valid, HitEntity;
         public long At;
     }
 
@@ -296,21 +314,39 @@ public sealed partial class FakeShadowRenderer : Node3D
         _nextRevalidateAt = 0;
     }
 
-    private Drop DropFor(int index, int mode, NVec3 casterOrigin, NVec3 start, float throwDist, long now)
+    private Drop DropFor(
+        ITraceService tracer, bool cacheable, int index, int mode, NVec3 casterOrigin, NVec3 start,
+        float throwDist, float simTime, long now)
     {
         if (_drops.TryGetValue(index, out Drop d) && d.Mode == mode && d.CasterOrigin == casterOrigin
-            && d.Start == start && d.ThrowDist == throwDist && now - d.At < DropLifetime)
+            && d.Start == start && d.ThrowDist == throwDist
+            && (d.HitEntity ? d.SimTime == simTime : now - d.At < DropLifetime))
             return d;
         NVec3 dir = ThrowDirection(mode, casterOrigin);
-        ITraceService tracer = WorldTrace ?? Api.Trace;
-        TraceResult tr = tracer.Trace(start, NVec3.Zero, NVec3.Zero,
-            start + dir * throwDist, MoveFilter.WorldOnly, null);
+        VortexArena.Engine.Collision.FakeShadowTrace.DropResult hit =
+            VortexArena.Engine.Collision.FakeShadowTrace.TraceDrop(tracer, start, dir, throwDist);
         // Spread the re-checks out: without the offset every pickup on the map would re-trace on one frame.
         long jitter = (index & 15) * (DropLifetime / 16);
-        d = new Drop { Mode = mode, CasterOrigin = casterOrigin, Start = start, Dir = dir, ThrowDist = throwDist,
-                       Fraction = tr.Fraction, End = tr.EndPos, Normal = tr.PlaneNormal, At = now - jitter };
-        if (_drops.Count > 1024) _drops.Clear();   // entity numbers come and go; never grow without bound
-        _drops[index] = d;
+        d = new Drop
+        {
+            Mode = mode,
+            CasterOrigin = casterOrigin,
+            Start = start,
+            Dir = dir,
+            ThrowDist = throwDist,
+            Valid = hit.Valid,
+            Fraction = hit.Valid ? hit.Fraction : 1f,
+            End = hit.EndPos,
+            Normal = hit.PlaneNormal,
+            HitEntity = hit.HitEntity,
+            SimTime = simTime,
+            At = now - jitter,
+        };
+        if (cacheable)
+        {
+            if (_drops.Count > 1024) _drops.Clear();   // entity numbers come and go; never grow without bound
+            _drops[index] = d;
+        }
         return d;
     }
 
@@ -329,15 +365,14 @@ public sealed partial class FakeShadowRenderer : Node3D
     private void CollectCasters(NVec3 eye, NVec3 fwd, float throwDist)
     {
         _casters.Clear();
+        bool drawUnavailableAsGhost = _cvGhostItems > 0.001f;
         float radius = MathF.Max(1024f, throwDist * 4f);
         Api.Entities.FindInRadius(eye, radius, _scratch);
         foreach (Entity e in _scratch)
         {
-            if (e.IsFreed || !IsCaster(e.ClassName))
+            if (!VortexArena.Engine.Collision.FakeShadowTrace.IsValidCaster(e, drawUnavailableAsGhost))
                 continue;
             NVec3 size = e.Maxs - e.Mins;
-            if (size.X <= 0f || size.Z <= 0f)
-                continue;
             _casters.Add(new Caster
             {
                 Index = e.Index,
@@ -368,16 +403,7 @@ public sealed partial class FakeShadowRenderer : Node3D
 
     /// <summary>Players and pickups ground; everything else does not (see CollectCasters).</summary>
     private static bool IsCaster(string cn)
-    {
-        if (cn.Length < 5) return false;
-        return (cn[0] | 0x20) switch
-        {
-            'p' => cn.StartsWith("player", StringComparison.OrdinalIgnoreCase),
-            'i' => cn.StartsWith("item_", StringComparison.OrdinalIgnoreCase),
-            'w' => cn.StartsWith("weapon_", StringComparison.OrdinalIgnoreCase),
-            _ => false,
-        };
-    }
+        => VortexArena.Engine.Collision.FakeShadowTrace.IsCasterClass(cn);
 
     /// <summary>
     /// The throw direction for a caster, in Quake axes. Mode 2 is straight down (DP

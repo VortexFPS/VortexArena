@@ -49,7 +49,12 @@ public sealed class VirtualFileSystem : IDisposable
     // Replaced wholesale on every mount; never mutated in place. Readers grab the reference once.
     private volatile IReadOnlyList<IMount> _mounts = Array.Empty<IMount>();
     private readonly object _mountLock = new();
+    private int _mountVersion;
     private bool _disposed;
+
+    /// <summary>Monotonically incremented whenever mounts or lookup caches change, so downstream
+    /// caches (model/asset negative caches) can invalidate stale misses without holding callbacks.</summary>
+    public int MountVersion => Volatile.Read(ref _mountVersion);
 
     public VirtualFileSystem() => ResolveCachesDirty += OnResolveCachesDirty;
 
@@ -568,6 +573,7 @@ public sealed class VirtualFileSystem : IDisposable
     /// whenever the mount set changes, so a new mount can satisfy a previously-cached miss.</summary>
     private void ClearLookupCaches()
     {
+        Interlocked.Increment(ref _mountVersion);
         _existsCache.Clear();
         _resolveImageCache.Clear();
     }

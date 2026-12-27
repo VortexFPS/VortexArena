@@ -763,6 +763,7 @@ public partial class ClientWorld : Node3D
     // like the vehicle kind, can only change when one of those two strings does.
     private struct VehicleKindCacheEntry { public string? Cls; public string? Model; public VehicleCatalog.VehicleKind Kind; public bool Projectile; }
     private readonly System.Collections.Generic.Dictionary<int, VehicleKindCacheEntry> _vehicleKindCache = new();
+    private readonly System.Collections.Generic.Dictionary<int, VehicleCatalog.VehicleKind> _vehicleBuiltKind = new();
 
     private VehicleKindCacheEntry ClassifyCached(Entity e)
     {
@@ -798,6 +799,13 @@ public partial class ClientWorld : Node3D
         VehicleKindCacheEntry kindOf = ClassifyCached(entity);
         if (kindOf.Projectile)
         {
+            // If this net index previously held an EntityNode or VehicleVisuals, tear it down cleanly
+            // before routing to ProjectileRenderer so stale visuals cannot linger alongside the projectile.
+            if (_entityNodes.ContainsKey(entity.Index) || _vehicles.ContainsKey(entity.Index)
+                || _animators.ContainsKey(entity.Index) || _playerModels.ContainsKey(entity.Index))
+            {
+                RemoveNonProjectileVisuals(entity.Index);
+            }
             if (Projectiles.IsTracking(entity.Index)) Projectiles.OnUpdate(entity);
             else Projectiles.OnSpawn(entity);
             return;
@@ -805,15 +813,25 @@ public partial class ClientWorld : Node3D
 
         // Vehicles get the dedicated visual driver (rotors/barrels/engine/gibs/heal-beam) instead of a plain
         // model node (Racer/Raptor/Spiderbot/Bumblebee — the bulk of the client vehicle TODOs).
-        // (GC audit 2026-08-03) CACHED: the old inline `Classify(ClassName + " " + Model)` built a fresh
-        // concat string PER ENTITY PER FRAME — the single largest steady allocator in the game (~3 MB/s of
-        // the ~15 MB/s ambient churn at 88 entities; the cev.drive line of the new allocator census). The
-        // verdict only changes when the identity strings change, so it is cached per entity index and
-        // re-derived on an (alloc-free) value mismatch.
         if (kindOf.Kind != VehicleCatalog.VehicleKind.None)
         {
-            UpdateVehicle(entity);
+            if (Projectiles.IsTracking(entity.Index))
+                Projectiles.OnRemove(entity.Index, entity.Origin, null);
+            if (_entityNodes.ContainsKey(entity.Index) || _animators.ContainsKey(entity.Index) || _playerModels.ContainsKey(entity.Index))
+                RemoveEntityNodeVisuals(entity.Index);
+            UpdateVehicle(entity, kindOf.Kind);
             return;
+        }
+
+        // Non-projectile, non-vehicle: cleanly drop any prior ProjectileRenderer or VehicleVisuals tenant
+        // on this index before updating/creating the EntityNode.
+        if (Projectiles.IsTracking(entity.Index))
+            Projectiles.OnRemove(entity.Index, entity.Origin, null);
+        if (_vehicles.Remove(entity.Index, out VehicleVisuals? staleVeh))
+        {
+            _vehicleBuiltKind.Remove(entity.Index);
+            if (GodotObject.IsInstanceValid(staleVeh))
+                staleVeh.QueueFree();
         }
 
         // Non-projectile: ensure an EntityNode exists and is bound; it syncs origin/yaw each frame itself.
@@ -830,10 +848,53 @@ public partial class ClientWorld : Node3D
         else
         {
             node.Entity = entity;
+            // If an existing EntityNode sees its entity's Model (or Skin) differ from what was built,
+            // trigger a clean rebuild so reused slots or in-place swaps never keep a stale mesh.
+            string curModel = entity.Model ?? "";
+            int curSkin = (int)entity.Skin;
+            if (!string.Equals(node.BuiltModel, curModel, StringComparison.Ordinal) || node.BuiltSkin != curSkin)
+                RebuildEntityModel(entity);
         }
 
         // Drive animation from the entity's frame/movement if it has an animator.
         UpdateAnimatorState(entity);
+    }
+
+    private void RemoveEntityNodeVisuals(int index)
+    {
+        if (_csqc.Remove(index, out CsqcState? cs))
+        {
+            ReleaseStaticBatchParts(cs);
+            Entity? stopEntity = cs.Effects.LoopChannel != 0 && Api.Services?.Sound is not null
+                ? new Entity { Index = index }
+                : null;
+            CsqcModelEffects.Release(stopEntity!, cs.Effects, Api.Services?.Sound);
+            ReleaseItemFlat(cs);
+        }
+        _cosmetics?.Remove(index);
+        if (_animators.Remove(index, out ModelAnimator? anim) && GodotObject.IsInstanceValid(anim))
+            anim.QueueFree();
+        if (_playerModels.Remove(index, out PlayerModel? pm) && GodotObject.IsInstanceValid(pm))
+        {
+            if (!TryReturnPlayerModelToPool(pm))
+            {
+                pm.ReleaseSkeleton();
+                pm.QueueFree();
+            }
+        }
+        if (_entityNodes.Remove(index, out EntityNode? node) && GodotObject.IsInstanceValid(node))
+            node.QueueFree();
+    }
+
+    private void RemoveNonProjectileVisuals(int index)
+    {
+        RemoveEntityNodeVisuals(index);
+        if (_vehicles.Remove(index, out VehicleVisuals? veh))
+        {
+            _vehicleBuiltKind.Remove(index);
+            if (GodotObject.IsInstanceValid(veh))
+                veh.QueueFree();
+        }
     }
 
     /// <summary>An entity left the snapshot / was freed. Tears down its visual(s).</summary>
@@ -850,11 +911,14 @@ public partial class ClientWorld : Node3D
         _attachedDamage.Remove(index);
         _frameDriven.Remove(index);
         _graceHidden.Remove(index); // a net id is reusable — a stale grace mark would start the next tenant hidden
+        _vehicleKindCache.Remove(index);
+        _vehicleBuiltKind.Remove(index);
         StopLoopsForEntity(index); // end any looping sounds this entity emitted (Arc beam, vehicle engine)
 
         // Tear down the CSQC-model effect state (stop the jetpack loop, free the dynamic light).
         if (_csqc.Remove(index, out CsqcState? cs))
         {
+            ReleaseStaticBatchParts(cs);
             // Only construct the throwaway sound-stop entity when a looping channel is actually active;
             // non-looping entities still free their lights without allocating a fresh Entity per removal.
             Entity? stopEntity = cs.Effects.LoopChannel != 0 && Api.Services?.Sound is not null
@@ -915,7 +979,7 @@ public partial class ClientWorld : Node3D
         if (_playerModels.TryGetValue(index, out PlayerModel? pm) && GodotObject.IsInstanceValid(pm))
             pm.Visible = !hidden;
         if (_entityNodes.TryGetValue(index, out EntityNode? node) && GodotObject.IsInstanceValid(node))
-            node.Visible = !hidden;
+            node.SetGameplayVisible(!hidden);
     }
 
     // Ids currently parked hidden by the PVS-flicker grace window (see SetEntityHidden).
@@ -1000,11 +1064,14 @@ public partial class ClientWorld : Node3D
             return;
 
         // Release the per-entity render state exactly like OnEntityRemove, but keep the node.
+        _vehicleKindCache.Remove(entity.Index);
         if (_csqc.Remove(entity.Index, out CsqcState? cs))
         {
+            ReleaseStaticBatchParts(cs);
             CsqcModelEffects.Release(entity, cs.Effects, Api.Services?.Sound);
             ReleaseItemFlat(cs);
         }
+        _cosmetics?.Remove(entity.Index);
         _animators.Remove(entity.Index);
         if (_playerModels.Remove(entity.Index, out PlayerModel? pm) && GodotObject.IsInstanceValid(pm))
         {
@@ -1018,6 +1085,7 @@ public partial class ClientWorld : Node3D
             child.QueueFree();
         }
 
+        node.ForceSync();
         TryAttachModel(entity, node);
     }
 
@@ -1965,6 +2033,11 @@ public partial class ClientWorld : Node3D
         {
             CsqcState st = CsqcStateFor(e);
             RefreshKind(e, st);
+
+            // A grace-hidden entity is parked invisible awaiting departure or return: never let item/effect
+            // passes overwrite SetGameplayVisible(true) or emit trails/particles while hidden.
+            if (_graceHidden.Contains(e.Index))
+                continue;
 
             // Promote a lazily-static multi-frame MD3 prop to a full ModelAnimator the first time its networked
             // frame actually moves (100% animation fidelity while keeping frozen map props MultiMesh-batched).
@@ -2915,38 +2988,7 @@ public partial class ClientWorld : Node3D
     // =================================================================================================
 
     private static bool IsProjectile(Entity e)
-    {
-        // Compare classname/model case-insensitively WITHOUT allocating a lowercased+concatenated scratch string
-        // every frame — this runs per-entity per-frame in the CSQC render pass.
-        string cn = e.ClassName;
-        // A pickup (item/weapon/ammo box, or dropped-loot "item") is NEVER a projectile — even though its MODEL
-        // name carries a weapon stem (a_rockets.md3, g_crylink.md3, g_rl.md3, …) that the substring test below
-        // would otherwise match, routing the pickup to the ProjectileRenderer instead of showing its model. The
-        // server's NetEntityKind already separated them; this keeps the client render routing consistent.
-        if (cn.Equals("item", System.StringComparison.OrdinalIgnoreCase)
-            || cn.StartsWith("item_", System.StringComparison.OrdinalIgnoreCase)
-            || cn.StartsWith("weapon_", System.StringComparison.OrdinalIgnoreCase)
-            || cn.StartsWith("ammo_", System.StringComparison.OrdinalIgnoreCase))
-            return false;
-        // QC projectiles share these classname/model stems (the server also sends a projectile's classname+netname
-        // as its "model" so the catalog can type it). The old code concatenated classname+" "+model and substring-
-        // tested; a per-field scan is equivalent (the space separator never let a stem match across the seam) and
-        // allocation-free. (movetype FLY/TOSS/BOUNCE w/ owner is the deeper server test.)
-        return HasProjectileStem(cn) || HasProjectileStem(e.Model);
-    }
-
-    private static readonly string[] ProjectileStems =
-        { "projectile", "rocket", "grenade", "nade", "plasma", "electro", "crylink", "hagar", "seeker", "fireball",
-          "blaster", "spike", "mine", "hook", "mortar", "devastator", "arc", "porto", "vaporizer" };
-
-    private static bool HasProjectileStem(string s)
-    {
-        foreach (string stem in ProjectileStems)
-            if (s.Contains(stem, System.StringComparison.OrdinalIgnoreCase))
-                return true;
-        return false;
-    }
-
+        => VortexArena.Net.NetEntityRouting.IsProjectileClass(e.ClassName);
 
     // =================================================================================================
     //  Vehicles (dedicated visual driver)
@@ -2957,18 +2999,26 @@ public partial class ClientWorld : Node3D
     /// owns the body/rotors/barrels/engine-sound/heal-beam; <see cref="DriveVehicles"/> feeds it the live
     /// state and positions it each frame. Dependencies (effects/beams/model/sound) are wired from this client.
     /// </summary>
-    private void UpdateVehicle(Entity entity)
+    private void UpdateVehicle(Entity entity, VehicleCatalog.VehicleKind kind)
     {
-        if (!_vehicles.TryGetValue(entity.Index, out VehicleVisuals? vis))
+        if (_vehicles.TryGetValue(entity.Index, out VehicleVisuals? vis))
         {
-            vis = NewVehicleVisuals($"vehicle#{entity.Index}", entity.ClassName + " " + entity.Model);
-            vis.Bound = entity;
-            _vehicles[entity.Index] = vis;
+            if (_vehicleBuiltKind.TryGetValue(entity.Index, out VehicleCatalog.VehicleKind built) && built == kind
+                && GodotObject.IsInstanceValid(vis))
+            {
+                vis.Bound = entity;
+                return;
+            }
+            _vehicles.Remove(entity.Index);
+            _vehicleBuiltKind.Remove(entity.Index);
+            if (GodotObject.IsInstanceValid(vis))
+                vis.QueueFree();
         }
-        else
-        {
-            vis.Bound = entity;
-        }
+
+        vis = NewVehicleVisuals($"vehicle#{entity.Index}", entity.ClassName + " " + entity.Model);
+        vis.Bound = entity;
+        _vehicles[entity.Index] = vis;
+        _vehicleBuiltKind[entity.Index] = kind;
     }
 
     // A vehicle's client-side driver with this client's effects, beams, models and sounds wired in.
@@ -3073,6 +3123,8 @@ public partial class ClientWorld : Node3D
 
     private void TryAttachModel(Entity entity, EntityNode node)
     {
+        node.BuiltModel = entity.Model ?? "";
+        node.BuiltSkin = (int)entity.Skin;
         TryAttachModelCore(entity, node);
         node.BumpModelGeneration();
         // F1-B: every model this port draws is lit from the map's baked light grid, the way DarkPlaces lights

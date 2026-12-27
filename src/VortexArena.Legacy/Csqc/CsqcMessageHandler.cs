@@ -130,6 +130,7 @@ public sealed class CsqcMessageHandler : IDpClientHandler
     {
         State.ApplyPrecache(index, isSound, name);
         if (isSound) Presentation.Sound.Precache(name);
+        else Host?.OnModelPrecached(index, name);
         Next?.OnPrecache(index, isSound, name);
     }
 

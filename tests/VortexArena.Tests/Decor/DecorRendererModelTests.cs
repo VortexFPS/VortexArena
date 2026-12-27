@@ -1129,7 +1129,7 @@ public sealed class DecorRendererModelTests
         Assert.Contains("Register(\"r_vmap_unlit_ambient\"", netGameSrc, StringComparison.Ordinal);
         Assert.Contains("unlitAmbientFloor: useUnbakedFallback ? unlitAmbient * 0.80f : 0f", netGameSrc, StringComparison.Ordinal);
         Assert.Contains("unlitAmbientFloor: unlitAmbientFloor", netDecorSrc, StringComparison.Ordinal);
-        Assert.Contains("if (MapLighting.Read(_vmapDoc).Path == LightingPath.Legacy)", netLightingSrc, StringComparison.Ordinal);
+        Assert.Contains("decor.BindSceneAtmosphere(_worldEnv, sun);", netLightingSrc, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -1145,5 +1145,58 @@ public sealed class DecorRendererModelTests
         Assert.True(VmapLightmapAtlas.TryDeserialize(emptyBytes, out VmapLightmapAtlas? parsedEmpty));
         Assert.NotNull(parsedEmpty);
         Assert.False(parsedEmpty!.IsUsable);
+    }
+
+    [Fact]
+    public void RuntimeLighting_BindsDecorAtmosphereOnLegacyAndDefersUntilSkyIsReady()
+    {
+        string repoRoot = TestPaths.RepoRoot;
+        string lightingSrc = File.ReadAllText(Path.Combine(repoRoot, "game", "net", "NetGame.MapLighting.cs"));
+        string decorNetSrc = File.ReadAllText(Path.Combine(repoRoot, "game", "net", "NetGame.Decor.cs"));
+        string rendererSrc = File.ReadAllText(Path.Combine(repoRoot, "game", "decor", "DecorRenderer.cs"));
+
+        // S19-A: BindRuntimeLighting must not early-return on LightingPath.Legacy before binding VmapRuntimeDecorRenderer.
+        int bindStart = lightingSrc.IndexOf("private void BindRuntimeLighting()", StringComparison.Ordinal);
+        int bindEnd = lightingSrc.IndexOf("private static void AddLiveLights(", bindStart, StringComparison.Ordinal);
+        string bindBody = lightingSrc[bindStart..bindEnd];
+        Assert.DoesNotContain("MapLighting.Read(_vmapDoc).Path == LightingPath.Legacy) return;", bindBody, StringComparison.Ordinal);
+        Assert.Contains("decor.BindSceneAtmosphere(_worldEnv, sun);", bindBody, StringComparison.Ordinal);
+        Assert.Contains("SceneLightingSettings.NoteSkyChanged(_worldEnv.Sky);", bindBody, StringComparison.Ordinal);
+        Assert.Contains("SceneLightingSettings.NoteMapFogChanged();", bindBody, StringComparison.Ordinal);
+
+        // AttachVmapRuntimeDecoration defers atmosphere binding until BindRuntimeLighting runs after AddLight/ApplyMapSky.
+        int attachStart = decorNetSrc.IndexOf("private void AttachVmapRuntimeDecoration(", StringComparison.Ordinal);
+        string attachBody = decorNetSrc[attachStart..];
+        Assert.Contains("deferAtmosphere: true", attachBody, StringComparison.Ordinal);
+        Assert.Contains("worldEnvironment: null", attachBody, StringComparison.Ordinal);
+
+        // DecorRenderer respects _atmosphereDeferred until BindSceneAtmosphere is called.
+        Assert.Contains("_atmosphereDeferred", rendererSrc, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void FourKShaderAndLiquidOptimizations_RemainWired()
+    {
+        string repoRoot = TestPaths.RepoRoot;
+        string shaderSrc = File.ReadAllText(Path.Combine(repoRoot, "game", "decor", "EditorDecorShader.cs"));
+        string exactSrc = File.ReadAllText(Path.Combine(repoRoot, "game", "decor", "EditorDecorShader.Exact.cs"));
+        string liquidShaderSrc = File.ReadAllText(Path.Combine(repoRoot, "game", "vmap", "VmapLiquids.Shaders.cs"));
+
+        // S22-A: 3D noise volume, dead-fetch guards, flat paved lattice, and per-batch radiance probe rows.
+        Assert.Contains("uniform sampler3D noise_vol", shaderSrc, StringComparison.Ordinal);
+        Assert.Contains("uniform bool full_material_cover = false;", shaderSrc, StringComparison.Ordinal);
+        Assert.Contains("uniform bool has_normal_map = true;", shaderSrc, StringComparison.Ordinal);
+        Assert.Contains("uniform bool has_glow_map = true;", shaderSrc, StringComparison.Ordinal);
+        Assert.Contains("void decor_material_flat(", shaderSrc, StringComparison.Ordinal);
+        Assert.Contains("uniform float capture_rows[16];", shaderSrc, StringComparison.Ordinal);
+
+        // Paving must be specialised per active value (removed from Counts).
+        int countsStart = exactSrc.IndexOf("Counts = [", StringComparison.Ordinal);
+        string countsLine = exactSrc[countsStart..exactSrc.IndexOf(';', countsStart)];
+        Assert.DoesNotContain("\"paving\"", countsLine, StringComparison.Ordinal);
+
+        // Liquid shader caches web(q, lod) once per pixel and uses scalar depth_z in reflection raymarch.
+        Assert.Contains("vec3 caust = web(q,lod);", liquidShaderSrc, StringComparison.Ordinal);
+        Assert.Contains("float depth_z(float d, mat4 inv)", liquidShaderSrc, StringComparison.Ordinal);
     }
 }

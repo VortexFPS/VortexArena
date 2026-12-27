@@ -28,6 +28,7 @@ public sealed partial class DecorRenderer
             sites[i] = new Vector4(v.X,v.Y,v.Z,site.Extents.X);
         }
         _surroundings = (texture,sites,n);
+        if (_editable) _radianceCapture = surroundings;
         GD.Print($"[MapLighting] {n} radiance strips, {surroundings.Width} texels wide, {(prepared.SurroundingsBaked ? "baked" : "traced")}");
     }
 
@@ -65,9 +66,43 @@ public sealed partial class DecorRenderer
     private void ReflectSurroundings(ShaderMaterial mat)
     {
         if (_surroundings is not { } around) return;
-        mat.SetShaderParameter("surroundings",around.Texture);
-        mat.SetShaderParameter("capture_centres",around.Sites);
-        mat.SetShaderParameter("capture_count",around.Count);
+        mat.SetShaderParameter("surroundings", around.Texture);
+        mat.SetShaderParameter("capture_inv_rows", 1f / Math.Max(1, around.Count));
+
+        // Filter reflection probes to only those whose influence sphere overlaps this material's AABB,
+        // cutting per-pixel loop iterations 3-4x (and folding capture_count=0 when out of range) with
+        // identical visual results. Skip culling in editor mode where pieces can be dragged across rooms.
+        if (!_editable && _materialBounds.TryGetValue(mat, out var bounds))
+        {
+            var localSites = new Vector4[DecorRoomLight.MaxCaptures];
+            var localRows = new float[DecorRoomLight.MaxCaptures];
+            int localCount = 0;
+            for (int i = 0; i < around.Count; i++)
+            {
+                Vector4 site = around.Sites[i];
+                float reach = site.W * 1.25f;
+                float cx = Math.Clamp(site.X, bounds.Min.X, bounds.Max.X);
+                float cy = Math.Clamp(site.Y, bounds.Min.Y, bounds.Max.Y);
+                float cz = Math.Clamp(site.Z, bounds.Min.Z, bounds.Max.Z);
+                float dx = site.X - cx, dy = site.Y - cy, dz = site.Z - cz;
+                if (dx * dx + dy * dy + dz * dz <= reach * reach)
+                {
+                    localSites[localCount] = site;
+                    localRows[localCount] = i;
+                    localCount++;
+                }
+            }
+            mat.SetShaderParameter("capture_centres", localSites);
+            mat.SetShaderParameter("capture_rows", localRows);
+            mat.SetShaderParameter("capture_count", localCount);
+            return;
+        }
+
+        var allRows = new float[DecorRoomLight.MaxCaptures];
+        for (int i = 0; i < around.Count; i++) allRows[i] = i;
+        mat.SetShaderParameter("capture_centres", around.Sites);
+        mat.SetShaderParameter("capture_rows", allRows);
+        mat.SetShaderParameter("capture_count", around.Count);
     }
 
     // Look for a clear route to an actual floor across the room. A steep fixed

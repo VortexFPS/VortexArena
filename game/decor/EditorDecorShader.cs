@@ -2,6 +2,7 @@ using System.Threading;
 using Godot;
 using VortexArena.Decor;
 using VortexArena.Formats.Vmap;
+using VortexArena.Game.Loaders;
 
 namespace VortexArena.Game.Decor;
 
@@ -83,6 +84,7 @@ public static partial class EditorDecorShader
     public static readonly StringName FinishAccentParam = "finish_accent";
     public static readonly StringName BounceParam = "decor_bounce";
     public static readonly StringName WeatherSeedParam = "weather_seed";
+    public static readonly StringName NoiseVolParam = "noise_vol";
     public static readonly StringName VertexTintParam = "vertex_tint";
     public static readonly StringName AlbedoTexParam = "albedo_tex";
     public static readonly StringName UvScaleParam = "uv_scale";
@@ -178,6 +180,43 @@ public static partial class EditorDecorShader
     private static Shader? _flatShader;
     private static Shader? _doubleSidedLitShader;
     private static Shader? _translucentGlassShader;
+    private static ImageTexture3D? _noiseVolume;
+
+    /// <summary>
+    /// 64×64×64 tileable 3D value-noise volume matching the original <c>decor_noise</c> lattice hash.
+    /// Replaces 8-corner ALU hashing and 7 manual lerps per call with a single L1-cached hardware trilinear fetch.
+    /// </summary>
+    internal static ImageTexture3D NoiseVolume
+    {
+        get
+        {
+            if (_noiseVolume is not null && GodotObject.IsInstanceValid(_noiseVolume))
+                return _noiseVolume;
+            const int N = 64;
+            var slices = new Godot.Collections.Array<Image>();
+            for (int z = 0; z < N; z++)
+            {
+                var buf = new byte[N * N];
+                uint hz = unchecked((uint)z * 0xC2B2AE3Du);
+                for (int y = 0; y < N; y++)
+                {
+                    uint hyz = unchecked((uint)y * 0x85EBCA77u) ^ hz;
+                    int row = y * N;
+                    for (int x = 0; x < N; x++)
+                    {
+                        uint h = unchecked((uint)x * 0x9E3779B1u) ^ hyz;
+                        h = unchecked((h ^ (h >> 15)) * 0x27D4EB2Fu);
+                        buf[row + x] = (byte)(h >> 24);
+                    }
+                }
+                slices.Add(Image.CreateFromData(N, N, false, Image.Format.R8, buf));
+            }
+            var tex = new ImageTexture3D();
+            tex.CreateKept(Image.Format.R8, N, N, N, false, slices);
+            foreach (Image slice in slices) slice.Dispose();
+            return _noiseVolume = tex;
+        }
+    }
 
     // A theme's worker can ask for a shader at the same time as the main thread. Both must get the same one:
     // materials are told apart by it.
@@ -200,6 +239,8 @@ public static partial class EditorDecorShader
         _translucentGlassShader?.Dispose();
         foreach (var shader in ExactShaders.Values) shader.Dispose();
         ExactShaders.Clear();
+        _noiseVolume?.Dispose();
+        _noiseVolume = null;
         _litShader = _fixedLitShader = _cutoutShadowShader = _atlasShader = _flatShader = _doubleSidedLitShader = _translucentGlassShader = null;
     }
 #endif
@@ -299,6 +340,7 @@ public static partial class EditorDecorShader
         {
             Shader = mode == EditorDecorShaderMode.Lit && alphaCutoff <= 0f ? FixedLitInstance : GetShader(mode),
         };
+        mat.SetShaderParameter(NoiseVolParam, NoiseVolume);
 
         if (baseTex is not null)
             mat.SetShaderParameter(AlbedoTexParam, baseTex);
@@ -563,7 +605,9 @@ public static partial class EditorDecorShader
         vec3 nearby = min(irradiance,vec3(2.2))*.41+decor_bounce*(decor_map_lighting ? .9 : .5);
         vec3 room = mix(nearby,incoming,around.a)*mix(.45,1.,occlusion);
         mirrored = decor_map_lighting && dp_framebuffer>.5 && !OUTPUT_IS_SRGB ? dp_display(room) : room;
+#ifndef DECOR_OWN_AMBIENT
         RADIANCE = vec4(mirrored,mix(.86,.97,around.a));
+#endif
         if (around.a>0. && wn.y>.59) {
             float grazing = pow(1.-clamp(dot(NORMAL,VIEW),.0,1.),4.);
             float coat = (.018+.17*grazing+.071*wet+.012*METALLIC)*(1.-.83*ROUGHNESS);
@@ -655,7 +699,7 @@ void fragment() {
         + StandardVertexStage
         + "\nvoid fragment() {\n"
         + CutawayAndCompositeBlock("UV2")
-        + @"    float gloss = surface_relief ? 0.0 : texture(gloss_tex, base_uv).r * (1.0 - coverage);
+        + @"    float gloss = (surface_relief || full_material_cover) ? 0.0 : texture(gloss_tex, base_uv).r * (1.0 - coverage);
     ALBEDO = final_albedo * (1.0 - 0.46 * wet);
     float finish_rough = mix(roughness_value - gloss * 0.47, material_rough, material_weight);
     ROUGHNESS = mix(clamp(finish_rough - alloy * 0.39 + (grain - 0.5) * 0.17, 0.18, 0.96), 0.127, wet);
@@ -683,15 +727,18 @@ void fragment() {
                 ROUGHNESS = max(ROUGHNESS, (.24+.29*footprint)*polished);
             }
         }
-        if (!baked_light) NORMAL = decor_bump(VERTEX, NORMAL, base_uv, mix(texture(normal_tex, base_uv).rgb, vec3(0.5,0.5,1.0), coverage), material_normal * (1.0 - wet*.86),
-            (dot(final_albedo, DECOR_LUMA_WEIGHTS) * 0.46 + grain * (has_material_set ? 0.036 : 0.19) + relief) * (1.0 - wet));
+        if (!baked_light) {
+            vec3 base_n = has_normal_map ? mix(texture(normal_tex, base_uv).rgb, vec3(0.5,0.5,1.0), coverage) : vec3(0.5,0.5,1.0);
+            NORMAL = decor_bump(VERTEX, NORMAL, base_uv, base_n, material_normal * (1.0 - wet*.86),
+                (dot(final_albedo, DECOR_LUMA_WEIGHTS) * 0.46 + grain * (has_material_set ? 0.036 : 0.19) + relief) * (1.0 - wet));
+        }
         if (natural > 0) {
             NORMAL = normalize((VIEW_MATRIX * vec4(ground_normal, 0.0)).xyz);
             ROUGHNESS = max(material_rough, .5) - .3*wet;
             SPECULAR = .3;
         }
     }
-    vec3 glow = overlay_mode == 0 ? texture(glow_tex, base_uv).rgb * glow_energy * (1.0-coverage) : vec3(0.0);
+    vec3 glow = (overlay_mode == 0 && has_glow_map) ? texture(glow_tex, base_uv).rgb * glow_energy * (1.0-coverage) : vec3(0.0);
     if (overlay_mode == 0) {
         vec3 sky_fill = mix(vec3(1.08,0.9,0.76),vec3(0.85,0.96,1.12),wn.y * 0.5 + 0.5);
         float indirect = mix(0.48,1.0,occlusion);
@@ -716,7 +763,7 @@ void fragment() {
         + StandardVertexStage
         + "\nvoid fragment() {\n"
         + CutawayAndCompositeBlock("UV2")
-        + @"    float gloss = surface_relief ? 0.0 : texture(gloss_tex, base_uv).r * (1.0 - coverage);
+        + @"    float gloss = (surface_relief || full_material_cover) ? 0.0 : texture(gloss_tex, base_uv).r * (1.0 - coverage);
     ALBEDO = final_albedo * (1.0 - 0.46 * wet);
     float finish_rough = mix(roughness_value - gloss * 0.47, material_rough, material_weight);
     ROUGHNESS = mix(clamp(finish_rough - alloy * 0.39 + (grain - 0.5) * 0.17, 0.18, 0.96), 0.127, wet);
@@ -726,10 +773,13 @@ void fragment() {
     AO = decor_map_lighting && !OUTPUT_IS_SRGB ? occlusion*(.14+.27*occlusion) : occlusion;
     AO_LIGHT_AFFECT = decor_map_lighting ? 0.08 : 0.48;
     if (overlay_mode == 0) {
-        if (!baked_light) NORMAL = decor_bump(VERTEX, NORMAL, base_uv, mix(texture(normal_tex, base_uv).rgb, vec3(0.5,0.5,1.0), coverage), material_normal * (1.0 - wet*.86),
-            (dot(final_albedo, DECOR_LUMA_WEIGHTS) * 0.46 + grain * (has_material_set ? 0.036 : 0.19) + relief) * (1.0 - wet));
+        if (!baked_light) {
+            vec3 base_n = has_normal_map ? mix(texture(normal_tex, base_uv).rgb, vec3(0.5,0.5,1.0), coverage) : vec3(0.5,0.5,1.0);
+            NORMAL = decor_bump(VERTEX, NORMAL, base_uv, base_n, material_normal * (1.0 - wet*.86),
+                (dot(final_albedo, DECOR_LUMA_WEIGHTS) * 0.46 + grain * (has_material_set ? 0.036 : 0.19) + relief) * (1.0 - wet));
+        }
     }
-    vec3 glow = overlay_mode == 0 ? texture(glow_tex, base_uv).rgb * glow_energy * (1.0-coverage) : vec3(0.0);
+    vec3 glow = (overlay_mode == 0 && has_glow_map) ? texture(glow_tex, base_uv).rgb * glow_energy * (1.0-coverage) : vec3(0.0);
     if (vertex_tint && UV2.y > 0.75 && overlay_mode == 0) {
         if (dot(NORMAL,VIEW)<0.) NORMAL = -NORMAL;
         float rim = pow(1.0 - abs(clamp(dot(NORMAL, VIEW), -1.0, 1.0)), 2.5);
@@ -888,7 +938,10 @@ uniform vec4 jamb_centres[12];
 uniform vec4 jamb_axes[12];
 varying flat int pipe_axis;
 uniform sampler2D surroundings : filter_linear_mipmap, repeat_enable;
+uniform sampler3D noise_vol : filter_linear, repeat_enable;
 uniform vec4 capture_centres[16];
+uniform float capture_rows[16];
+uniform float capture_inv_rows = 1.0;
 uniform bool baked_light = false;
 uniform bool own_ambient = false;
 uniform vec3 own_ambient_light = vec3(0.0);
@@ -904,6 +957,9 @@ uniform vec3 wall_pigment = vec3(0.0);
 uniform vec3 paint_levels = vec3(-1000000.);
 uniform vec3 landing_z = vec3(0.0);
 uniform bool surface_levels = false;
+uniform bool full_material_cover = false;
+uniform bool has_normal_map = true;
+uniform bool has_glow_map = true;
 // 1 for rock, 2 for loose soil, 0 for anything built. How far up a slope soil lies, and how coarse it is.
 uniform int natural = 0;
 uniform vec2 ground_lay = vec2(0.0);
@@ -1112,17 +1168,8 @@ float decor_noise(vec3 p) {
     vec3 i = floor(p);
     vec3 f = p - i;
     f = f * f * (3.0 - 2.0 * f);
-    // The eight corners of a cell are drawn together, in whole numbers. Hashing them one by one took
-    // three times the work, and a pixel asks for half a dozen of these.
-    uvec3 a = uvec3(ivec3(i)) * uvec3(0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
-    uvec3 b = a + uvec3(0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
-    uvec4 q = uvec4(a.x, b.x, a.x, b.x) ^ uvec4(a.y, a.y, b.y, b.y);
-    uvec4 lo = q ^ uvec4(a.z), hi = q ^ uvec4(b.z);
-    lo = (lo ^ (lo >> 15u)) * 0x27D4EB2Fu;
-    hi = (hi ^ (hi >> 15u)) * 0x27D4EB2Fu;
-    vec4 c = mix(uintBitsToFloat((lo >> 9u) | uvec4(0x3F800000u)), uintBitsToFloat((hi >> 9u) | uvec4(0x3F800000u)), f.z);
-    vec2 r = mix(c.xz, c.yw, f.x);
-    return mix(r.x, r.y, f.y) - 1.0;
+    // Hardware trilinear on a 64^3 tileable R8 volume (fits in L1 cache) replaces 8 integer hashes and 7 lerps.
+    return textureLod(noise_vol, (i + f + 0.5) * 0.015625, 0.0).r;
 }
 
 // The grate casts its own shadows. The fuel bed has a fixed crust and
@@ -1434,6 +1481,7 @@ vec3 decor_floor(vec4 survey, vec2 q, bool top, float macro, float joint, float 
 // Two unequal projections break repetition. Keep vertical tails gravity-aligned.
 // A paved floor passes the share of its stones that are broken, any other surface a negative number.
 void decor_weather(vec3 p, vec3 n, vec3 eye, float radius, vec4 masks, float macro, float grain, float broken,
+        int sk, int pa,
         inout vec3 field, inout float rough, inout float metallic,
         inout float relief, inout float water, inout vec3 emitted) {
     vec2 st = decor_box_uv(p,n,1.0);
@@ -1462,18 +1510,20 @@ void decor_weather(vec3 p, vec3 n, vec3 eye, float radius, vec4 masks, float mac
     water = 0.;
     if (n.y > .82) {
         float up = smoothstep(.82,.998,n.y);
-        float bowl = decor_noise(p/42.+vec3(.86*macro));
-        float level = macro*.38 + bowl*.26 + w.a*.22 + damp*.37 + fine.a*.14;
-        float pooling = smoothstep(.595,.669,level);
-        // An exposed patch has a thin meniscus and a polished centre. Runoff stays
-        // on near-horizontal stone and collects in the low-frequency depressions.
-        water = smoothstep(.963,.999,n.y) * min(1.0,weather_amount.z*1.72) * pooling;
         rough -= .046 * up * (.38+macro);
-        // Lift a dark meniscus and deposit a narrow tide mark above the water.
-        float tide = up*weather_amount.z*(1.-smoothstep(.003,.031,abs(level-.594)));
-        field *= 1.+.22*tide-.26*water;
-        relief += .083*tide;
-        relief -= .07 * water*(1.0-water);
+        if (weather_amount.z > .001) {
+            float bowl = decor_noise(p/42.+vec3(.86*macro));
+            float level = macro*.38 + bowl*.26 + w.a*.22 + damp*.37 + fine.a*.14;
+            float pooling = smoothstep(.595,.669,level);
+            // An exposed patch has a thin meniscus and a polished centre. Runoff stays
+            // on near-horizontal stone and collects in the low-frequency depressions.
+            water = smoothstep(.963,.999,n.y) * min(1.0,weather_amount.z*1.72) * pooling;
+            // Lift a dark meniscus and deposit a narrow tide mark above the water.
+            float tide = up*weather_amount.z*(1.-smoothstep(.003,.031,abs(level-.594)));
+            field *= 1.+.22*tide-.26*water;
+            relief += .083*tide;
+            relief -= .07 * water*(1.0-water);
+        }
     }
     float vertical = 1.0-smoothstep(.32,.65,abs(n.y));
     float runoff = max(w.b, fine.b*.56)*vertical;
@@ -1481,8 +1531,8 @@ void decor_weather(vec3 p, vec3 n, vec3 eye, float radius, vec4 masks, float mac
     float cold = smoothstep(.15,.6,(inlay_pigment.b-inlay_pigment.r)/max(max(inlay_pigment.b,inlay_pigment.g),.01));
     vec3 rust = mix(vec3(.241,.054,.009),vec3(.052,.056,.066),cold);
     vec3 metal = vec3(.38,.336,.28);
-    if (support_kind == 1 || support_kind == 5) {
-        float axis = pipe_axis == 1 ? p.x : (pipe_axis == 2 ? -p.z : p.y);
+    if (sk == 1 || sk == 5) {
+        float axis = pa == 1 ? p.x : (pa == 2 ? -p.z : p.y);
         float d = abs(mod(axis + 11.0, 139.0)-69.5);
         float aa = min(2.0,max(0.17,fwidth(axis)));
         float collar = 1.0-smoothstep(7.0-aa,7.0+aa,d);
@@ -1493,9 +1543,9 @@ void decor_weather(vec3 p, vec3 n, vec3 eye, float radius, vec4 masks, float mac
             : (paint_style == 6 ? apron_pigment : edge_pigment);
         // Turn the normal about the long axis. Every quarter patch sees
         // the same angle, so the rib winds through seams and has no UV cut.
-        vec2 radial = pipe_axis == 1 ? n.zy : (pipe_axis == 2 ? n.xy : n.xz);
+        vec2 radial = pa == 1 ? n.zy : (pa == 2 ? n.xy : n.xz);
         float turn = atan(radial.y,radial.x+1e-6);
-        if (paint_style == 5 && pipe_axis != 0) {
+        if (paint_style == 5 && pa != 0) {
             float thread = axis * .041 + turn + .86*macro;
             float ridge = cos(thread);
             float flare = smoothstep(.19,.83,sin(turn*3.0-.017*axis));
@@ -1508,7 +1558,7 @@ void decor_weather(vec3 p, vec3 n, vec3 eye, float radius, vec4 masks, float mac
             relief += .96*spine + .39*edge;
             emitted += vec3(.48,.061,.014)*edge*max(0.0,w.g-.27);
         }
-        if (paint_style == 8 && support_kind == 1 && pipe_axis == 3) {
+        if (paint_style == 8 && sk == 1 && pa == 3) {
             // Intersect the transmitted ray with the opposite cylinder
             // wall. The interpolated outward normal gives the offset from
             // its axis, so even separately batched quarters agree.
@@ -1548,11 +1598,11 @@ void decor_weather(vec3 p, vec3 n, vec3 eye, float radius, vec4 masks, float mac
             wear *= .05;
             crack *= .05;
         }
-        if (support_kind == 5) {
+        if (sk == 5) {
             field = mix(deck_pigment*.36,edge_pigment,paint_style == 6 ? .33 : .72);
         } else {
             float stud = 0.0;
-            if (pipe_axis != 0 && paint_style != 5) {
+            if (pa != 0 && paint_style != 5) {
                 // Rounded stud at the centre of a collar with a dark socket.
                 float across = (fract(turn * 2.546479 + .5)-.5)*21.0;
                 float r = length(vec2(across,d));
@@ -1567,7 +1617,7 @@ void decor_weather(vec3 p, vec3 n, vec3 eye, float radius, vec4 masks, float mac
             relief += .37*collar-.54*groove;
             // A drawn seam below the flange and drips that share its angle
             // give the casting a rounded shoulder even on unadorned runs.
-            if (pipe_axis != 0 && paint_style == 4) {
+            if (pa != 0 && paint_style == 4) {
                 float shade = smoothstep(7.,11.,d)*(1.0-smoothstep(11.,20.,d));
                 float runoff_seam = pow(max(0.,cos(16.*turn)),3.) * shade;
                 float lip = 1.-smoothstep(.27,1.21+aa,abs(d-5.98));
@@ -1577,13 +1627,13 @@ void decor_weather(vec3 p, vec3 n, vec3 eye, float radius, vec4 masks, float mac
             }
             wear *= .48+1.83*collar+.96*groove;
         }
-        metallic = support_kind == 5 ? .57 : (paint_style == 5 ? .03 : .37);
+        metallic = sk == 5 ? .57 : (paint_style == 5 ? .03 : .37);
         rough = .36 + grain_mix;
-        if (paint_style == 8 && support_kind == 1 && pipe_axis == 3) {
+        if (paint_style == 8 && sk == 1 && pa == 3) {
             rough = mix(.155+.12*grain_mix,rough,collar);
             metallic = mix(.025,.68,collar);
         }
-    } else if (support_kind == 4) {
+    } else if (sk == 4) {
         float edge = abs(mod(p.y,14.0)-7.0);
         float louvre = smoothstep(1.5,3.6,edge);
         float visible = 1.0-smoothstep(3.0,7.0,fwidth(p.y));
@@ -1592,7 +1642,7 @@ void decor_weather(vec3 p, vec3 n, vec3 eye, float radius, vec4 masks, float mac
         rough = .59;
         relief += visible*louvre*.64;
     }
-    if (support_kind == 0 && order_rail == 0. && vertical > .0 && (paint_style == 4 || paint_style == 6)) {
+    if (sk == 0 && order_rail == 0. && vertical > .0 && (paint_style == 4 || paint_style == 6)) {
         // One painted course per major landing, independent of brush cuts,
         // including the smooth return around columns. Use distance to the
         // nearest course so a mezzanine never doubles up the paint.
@@ -1612,7 +1662,7 @@ void decor_weather(vec3 p, vec3 n, vec3 eye, float radius, vec4 masks, float mac
         rough -= .17*vertical*band;
         relief += .054*vertical*band;
     }
-    if (paint_style == 8 && order_rail == 0. && support_kind == 0 && vertical > 0.) {
+    if (paint_style == 8 && order_rail == 0. && sk == 0 && vertical > 0.) {
         // A cool lower course contrasts with the iron-rich limestone.
         // Adjacent wall pieces use the same floor datum.
         vec3 dy = abs(vec3(p.y-weather_seed.y-26.)-paint_levels);
@@ -1630,7 +1680,7 @@ void decor_weather(vec3 p, vec3 n, vec3 eye, float radius, vec4 masks, float mac
         field = mix(field,vec3(.068,.135,.018)*(1.0+grain_mix),moss*weather_amount.z);
         rust = vec3(.073,.088,.014);
     }
-    if (paint_style == 7 && vertical > 0.0 && support_kind == 0) {
+    if (paint_style == 7 && vertical > 0.0 && sk == 0) {
         // Furnace soot accumulates upward at the lip of a split in the wall.
         float charred = smoothstep(.42,.73,w.a*.56+fine.a*.34+.42*macro-.31*runoff);
         field *= mix(vec3(1.),vec3(.31,.34,.39),charred*.63*vertical);
@@ -1642,7 +1692,7 @@ void decor_weather(vec3 p, vec3 n, vec3 eye, float radius, vec4 masks, float mac
     }
     float corrosion = weather_amount.y*(.94*runoff + .25*exposed*w.g + .79*runoff*masks.r);
     float chip = min(1.0, wear*(.08+.9*exposed));
-    if (paint_style == 4 && n.y > .68 && support_kind == 0 && broken < 0.) {
+    if (paint_style == 4 && n.y > .68 && sk == 0 && broken < 0.) {
         // Pressed plate with alternating shoulders and narrow lands. Keep the
         // recess visible through the specular lobe and stop before aliasing.
         vec2 q = st / vec2(28., 5.45);
@@ -1673,7 +1723,7 @@ void decor_weather(vec3 p, vec3 n, vec3 eye, float radius, vec4 masks, float mac
 
 // Keep stochastic variation below the contrast of a real joint or a gameplay object.
 void decor_finish(vec2 world, float ny, float slabs, vec3 seed, float macro, float grain, float splash,
-        vec3 field, inout float coverage, inout vec3 base, inout float relief, inout float alloy) {
+        int sk, vec3 field, inout float coverage, inout vec3 base, inout float relief, inout float alloy) {
     bool metal = finish_family == 1;
     bool wood = finish_family == 3;
     float pitch = clamp(finish_pitch, 80.0, 212.0) * (ny > .65 ? .70 : 1.0);
@@ -1687,7 +1737,7 @@ void decor_finish(vec2 world, float ny, float slabs, vec3 seed, float macro, flo
     float aa = max(0.12, 0.56 * length(fwidth(world)));
     float reveal = smoothstep(0.0, 0.55, finish_detail);
     float amount = reveal * (1.0 - smoothstep(1.1, 5.5, aa));
-    if (support_kind != 0) amount = 0.0;
+    if (sk != 0) amount = 0.0;
     amount *= slabs;
     if (finish_family == 5 && ny < .65) amount *= 0.17;
     float id = decor_hash(vec3(cell, 3.84) + seed * 0.03);
@@ -1721,41 +1771,58 @@ void decor_finish(vec2 world, float ny, float slabs, vec3 seed, float macro, flo
 // A continuous triangular lattice. Adjacent triangles share both random phases
 // along their common edge. Keep grain direction and use the original UV gradients
 // for every tap so the phase jumps never select a blurry mip.
-void decor_material(vec2 uv, vec2 dx, vec2 dy, vec2 parallax, out vec4 pigment, out vec4 relief_data, out vec4 detail) {
+// Tap 0 runs branchlessly; taps 1 & 2 are unrolled behind warp-coherent weight gates.
+void decor_material_tap(vec2 uv, vec2 dx, vec2 dy, vec2 parallax, bool use_parallax, vec2 vertex, float wt,
+        inout vec4 pigment, inout vec4 relief_data, inout vec4 detail) {
+    vec2 phase = vec2(decor_hash(vec3(vertex, 1.7)), decor_hash(vec3(vertex, 8.2)));
+    vec2 coord = uv + phase;
+    vec4 tap = textureGrad(relief_map, coord, dx, dy);
+    vec2 pcoord = use_parallax ? coord + parallax * (tap.b - 0.5) : coord;
+    relief_data += tap * wt;
+    pigment += textureGrad(color_metal, pcoord, dx, dy) * wt;
+    if (surface_relief) {
+        vec2 origin = vec2(vertex.x+.5*vertex.y, .8660254*vertex.y);
+        vec2 st = .5 + (phase-.5)*.24 + .345*(pcoord-phase-origin);
+        detail += (textureGrad(gloss_tex, st, dx*.345, dy*.345)-vec4(.502))*wt;
+    }
+}
+
+void decor_material_core(vec2 uv, vec2 dx, vec2 dy, vec2 parallax, bool use_parallax, out vec4 pigment, out vec4 relief_data, out vec4 detail) {
     vec2 q = vec2(uv.x - uv.y * 0.57735, uv.y * 1.1547);
     vec2 cell = floor(q);
     vec2 f = fract(q);
     float half_id = step(1.0, f.x + f.y);
     vec2 t = mix(f, 1.0 - f, half_id);
     vec3 w = max(vec3(1.0 - t.x - t.y, t), vec3(0.0));
-    // Steep weights keep the contrast of the stone, and leave most pixels with two of the three taps.
-    w = w * w * w;
-    w = max(w - .045 * dot(w, vec3(1.0)), vec3(0.0));
+    // Quartic weights keep stone contrast and let ~70% of pixels finish on tap 0 and ~97% skip tap 2.
+    w *= w;
+    w *= w;
+    w = max(w - .12 * dot(w, vec3(1.0)), vec3(0.0));
     w /= max(0.00001, dot(w, vec3(1.0)));
+
+    float dir = 1.0 - 2.0 * half_id;
+    vec2 v0 = cell + vec2(half_id);
+    vec2 v1 = v0 + vec2(dir, 0.0);
+    vec2 v2 = v0 + vec2(0.0, dir);
+    float w0 = w.x, w1 = w.y, w2 = w.z;
+    if (w1 > w0) { float tw = w0; w0 = w1; w1 = tw; vec2 tv = v0; v0 = v1; v1 = tv; }
+    if (w2 > w1) { float tw = w1; w1 = w2; w2 = tw; vec2 tv = v1; v1 = v2; v2 = tv; }
+    if (w1 > w0) { float tw = w0; w0 = w1; w1 = tw; vec2 tv = v0; v0 = v1; v1 = tv; }
+
     pigment = vec4(0.0);
     relief_data = vec4(0.0);
     detail = vec4(0.0);
-    for (int i = 0; i < 3; i++) {
-        if (w[i] <= 0.0) continue;
-        vec2 vertex = cell + vec2(half_id) + (1.0 - 2.0*half_id) *
-            (i == 0 ? vec2(0.0) : (i == 1 ? vec2(1.0,0.0) : vec2(0.0,1.0)));
-        vec2 phase = vec2(decor_hash(vec3(vertex, 1.7)), decor_hash(vec3(vertex, 8.2)));
-        vec2 coord = uv + phase;
-        vec4 tap = textureGrad(relief_map, coord, dx, dy);
-        if (dot(parallax, parallax) > 1e-10) {
-            coord += parallax * (tap.b - 0.5);
-            tap = textureGrad(relief_map, coord, dx, dy);
-        }
-        relief_data += tap * w[i];
-        pigment += textureGrad(color_metal, coord, dx, dy) * w[i];
-        if (surface_relief) {
-            // Each lattice vertex samples only the interior of one source. All
-            // neighbours agree at a shared edge and keep the original gradients.
-            vec2 origin = vec2(vertex.x+.5*vertex.y, .8660254*vertex.y);
-            vec2 st = .5 + (phase-.5)*.24 + .345*(coord-phase-origin);
-            detail += (textureGrad(gloss_tex, st, dx*.345, dy*.345)-vec4(.502))*w[i];
-        }
-    }
+    decor_material_tap(uv, dx, dy, parallax, use_parallax, v0, w0, pigment, relief_data, detail);
+    if (w1 > 0.0) decor_material_tap(uv, dx, dy, parallax, use_parallax, v1, w1, pigment, relief_data, detail);
+    if (w2 > 0.0) decor_material_tap(uv, dx, dy, parallax, use_parallax, v2, w2, pigment, relief_data, detail);
+}
+
+void decor_material(vec2 uv, vec2 dx, vec2 dy, vec2 parallax, out vec4 pigment, out vec4 relief_data, out vec4 detail) {
+    decor_material_core(uv, dx, dy, parallax, dot(parallax, parallax) > 1e-7, pigment, relief_data, detail);
+}
+
+void decor_material_flat(vec2 uv, vec2 dx, vec2 dy, out vec4 pigment, out vec4 relief_data, out vec4 detail) {
+    decor_material_core(uv, dx, dy, vec2(0.0), false, pigment, relief_data, detail);
 }
 
 // Project the reflected ray against the nearest room-sized volumes. Clamp to
@@ -1764,25 +1831,43 @@ void decor_material(vec2 uv, vec2 dx, vec2 dy, vec2 parallax, out vec4 pigment, 
 vec4 decor_radiance(vec3 world, vec3 ray, float rough) {
     vec3 q = vec3(world.x,-world.z,world.y);
     vec3 d = vec3(ray.x,-ray.z,ray.y);
-    vec3 sum = vec3(0);
-    float total = .0001;
-    float lod = clamp(rough*5.4-.68,.55,3.5);
-    float border = exp2(ceil(lod))*.008;
-    for (int i=0; i<16; i++) {
-        if (i>=capture_count) break;
+    int i0 = -1, i1 = -1;
+    float w0 = 0.0, w1 = 0.0;
+    for (int i = 0; i < 16; i++) {
+        if (i >= capture_count) break;
         vec4 site = capture_centres[i];
-        vec3 offset = q-site.xyz;
-        float weight = max(.0,1.0-dot(offset,offset)/(site.w*site.w*1.54));
-        if (weight < .024) continue;
-        vec3 extent = vec3(site.w,site.w,site.w*.67);
-        vec3 t = (extent-sign(d)*offset)/max(vec3(.0001),abs(d));
-        vec3 local = normalize(offset+d*max(80.0,min(t.x,min(t.y,t.z))));
-        vec2 st = vec2(atan(local.y,local.x+.00001)/6.283185,asin(clamp(local.z,-1.,1.))/3.141593)+.5;
-        st.y = (float(i)+clamp(st.y,border,1.-border))/float(capture_count);
-        sum += textureLod(surroundings,st,lod).rgb * weight*weight;
-        total += weight*weight;
+        vec3 offset = q - site.xyz;
+        float w = 1.0 - dot(offset, offset) / (site.w * site.w * 1.54);
+        if (w >= .024) {
+            float ww = w * w;
+            if (ww > w0) { w1 = w0; i1 = i0; w0 = ww; i0 = i; }
+            else if (ww > w1) { w1 = ww; i1 = i; }
+        }
     }
-    return vec4(sum/total,smoothstep(.0,.16,total));
+    if (i0 < 0) return vec4(0.0);
+    float lod = clamp(rough * 5.4 - .68, .55, 3.5);
+    float border = exp2(ceil(lod)) * .008;
+    vec3 sgn_d = sign(d);
+    vec3 inv_abs_d = 1.0 / max(vec3(.0001), abs(d));
+    vec4 s0 = capture_centres[i0];
+    vec3 o0 = q - s0.xyz;
+    vec3 t0 = (vec3(s0.w, s0.w, s0.w * .67) - sgn_d * o0) * inv_abs_d;
+    vec3 l0 = normalize(o0 + d * max(80.0, min(t0.x, min(t0.y, t0.z))));
+    vec2 st0 = vec2(atan(l0.y, l0.x + .00001) * .15915494 + .5,
+        (capture_rows[i0] + clamp(asin(clamp(l0.z, -1., 1.)) * .31830989 + .5, border, 1. - border)) * capture_inv_rows);
+    vec3 sum = textureLod(surroundings, st0, lod).rgb * w0;
+    float total = w0 + .0001;
+    if (i1 >= 0 && w1 > w0 * .04) {
+        vec4 s1 = capture_centres[i1];
+        vec3 o1 = q - s1.xyz;
+        vec3 t1 = (vec3(s1.w, s1.w, s1.w * .67) - sgn_d * o1) * inv_abs_d;
+        vec3 l1 = normalize(o1 + d * max(80.0, min(t1.x, min(t1.y, t1.z))));
+        vec2 st1 = vec2(atan(l1.y, l1.x + .00001) * .15915494 + .5,
+            (capture_rows[i1] + clamp(asin(clamp(l1.z, -1., 1.)) * .31830989 + .5, border, 1. - border)) * capture_inv_rows);
+        sum += textureLod(surroundings, st1, lod).rgb * w1;
+        total += w1;
+    }
+    return vec4(sum / total, smoothstep(.0, .16, total));
 }
 
 // One relief map on three planes, with the slope it adds to the surface in world space.
@@ -1963,6 +2048,8 @@ void vertex() {
     }}
 #endif
 
+    int sk = surface_attributes ? support_kind : 0;
+    int pa = surface_attributes ? pipe_axis : 0;
     vec3 wn = normalize(v_world_normal);
     vec2 base_uv = use_triplanar_overlays ? decor_box_uv(v_world_pos, wn, uv_scale.x / 160.0) : UV * uv_scale;
     if (has_material_set && vertex_tint && abs(UV2.y) < 0.375) {{
@@ -1972,16 +2059,20 @@ void vertex() {
         vec3 eye = (INV_VIEW_MATRIX * vec4(VIEW, 0.0)).xyz;
         base_uv = decor_relief(base_uv, eye, wn, length(VERTEX));
     }}
-    vec4 base_sample = texture(albedo_tex, base_uv);
+    vec4 base_sample = vec4(1.0);
+    vec3 composite = vec3(0.0);
+    float base_luma = 0.0;
+    if (!full_material_cover) {{
+        base_sample = texture(albedo_tex, base_uv);
 #ifndef DECOR_FIXED
-    if (alpha_cutoff > 0.0 && base_sample.a < alpha_cutoff) {{
-        discard;
-    }}
+        if (alpha_cutoff > 0.0 && base_sample.a < alpha_cutoff) {{
+            discard;
+        }}
 #endif
-
-    vec3 composite = decor_apply_color_grade(
-        base_sample.rgb, tint_rgb, hue_shift_deg, saturation, contrast, brightness);
-    float base_luma = clamp(dot(composite, DECOR_LUMA_WEIGHTS), 0.0, 1.0);
+        composite = decor_apply_color_grade(
+            base_sample.rgb, tint_rgb, hue_shift_deg, saturation, contrast, brightness);
+        base_luma = clamp(dot(composite, DECOR_LUMA_WEIGHTS), 0.0, 1.0);
+    }}
 
     vec2 mask_uv = use_world_mask
         ? fract(decor_box_uv(v_world_pos, v_world_normal, world_mask_scale))
@@ -2174,7 +2265,7 @@ void vertex() {
                 // frames. Keep fibre and polished fittings off the glass insert.
                 if (surface_relief && !(COLOR.a >= .38 && COLOR.a < .68 && abs(UV2.y) < .01)) {{
                     vec4 stock, tooling, grain_map;
-                    decor_material(uv*vec2(.46,.79),dFdx(uv)*vec2(.46,.79),dFdy(uv)*vec2(.46,.79),vec2(0.0),stock,tooling,grain_map);
+                    decor_material_flat(uv*vec2(.46,.79),dFdx(uv)*vec2(.46,.79),dFdy(uv)*vec2(.46,.79),stock,tooling,grain_map);
                     float depth = paint_style == 1 ? 1.34 : .93;
                     if (paint_style == 1) {{
                         // Separate polished brass, dark cedar, and the red
@@ -2306,7 +2397,7 @@ void vertex() {
         float footprint = length(fwidth(v_world_pos));
         float macro = decor_noise(p / 86.0);
         float streak = decor_noise(p * vec3(0.13, 0.022, 0.13));
-        grain = mix(decor_noise(p * 0.65), 0.5, smoothstep(0.6, 3.0, footprint));
+        grain = footprint < 3.0 ? mix(decor_noise(p * 0.65), 0.5, smoothstep(0.6, 3.0, footprint)) : 0.5;
         float splash = smoothstep(0.68, 0.82, grain) * smoothstep(0.35, 0.72, macro);
         // Fire or current runs where the work is open: along the joints of a floor and in the clefts of rock.
         bool lit = layer0_emissive || layer1_emissive || layer2_emissive;
@@ -2336,7 +2427,8 @@ void vertex() {
         }} else if (has_material_set && overlay_mode == 0) {{
             vec3 view_world = (INV_VIEW_MATRIX * vec4(VIEW, 0.0)).xyz;
             float facing = abs(dot(wn, view_world));
-            float fade = smoothstep(0.18, 0.48, facing) * (1.0 - smoothstep(0.45, 2.0, footprint));
+            float eff_foot = max(footprint, length(VERTEX) * 0.0055);
+            float fade = smoothstep(0.18, 0.48, facing) * (1.0 - smoothstep(0.45, 2.0, eff_foot));
             float scale = 0.009 * fade / max(facing, 0.25);
             vec4 cm, nr, detail;
             float joint = 100., stone_id = .5, second = 0., face = 0.;
@@ -2356,8 +2448,10 @@ void vertex() {
                     // Every stone and board is cut from another part of the block, along its own grain.
                     decor_paving(v_plan.zw,joint,stone_id,second,along,face);
                     stock = (paving == 1 || paving > 11 || paving == 7 ? v_plan.zw : along)/132.0+vec2(stone_id*17.3,stone_id*5.9);
+                    decor_material_flat(stock,dx,dy,cm,nr,detail);
+                }} else {{
+                    decor_material(stock,dx,dy,decor_box_uv(view_world,wn,scale),cm,nr,detail);
                 }}
-                decor_material(stock,dx,dy,paved ? vec2(0.) : decor_box_uv(view_world,wn,scale),cm,nr,detail);
             }}
             material_weight = smoothstep(0.0, 0.82, finish_detail);
             material_normal = (nr.rg * 2.0 - 1.0) * material_weight * 1.32;
@@ -2393,12 +2487,12 @@ void vertex() {
                     vec3 wall = field_color;
                     if (finish_family == 2) wall = mix(wall,vec3(.87,.81,.65),0.44);
                     field_color = mix(wall,shade,foot * 0.42);
-                    if (support_kind > 0) {{
-                        vec3 paint = support_kind == 1 ? mix(apron_pigment,edge_pigment,0.09)
-                            : (support_kind == 2 ? (order_rail > 0. ? apron_pigment*.86 : deck_pigment*0.56) : apron_pigment*0.71);
+                    if (sk > 0) {{
+                        vec3 paint = sk == 1 ? mix(apron_pigment,edge_pigment,0.09)
+                            : (sk == 2 ? (order_rail > 0. ? apron_pigment*.86 : deck_pigment*0.56) : apron_pigment*0.71);
                         field_color = paint*painted;
                         material_rough = 0.39 + 0.19*macro;
-                        material_metal = support_kind == 1 ? 0.26 : 0.09;
+                        material_metal = sk == 1 ? 0.26 : 0.09;
                     }}
                     if (plaster) material_normal *= 0.33;
                 }} else if (turned < -0.65) {{
@@ -2428,14 +2522,14 @@ void vertex() {
                 mask_val.rg *= 1.-.8*open*(1.-smoothstep(.4,.7,mask_val.rg));
                 standing = mix(1.,.4,open);
             }}
-            if (wall_pigment.r + wall_pigment.g > .0 && abs(turned) < .58 && support_kind == 0) {{
+            if (wall_pigment.r + wall_pigment.g > .0 && abs(turned) < .58 && sk == 0) {{
                 float depth = dot(cm.rgb,DECOR_LUMA_WEIGHTS);
                 float variance = .78+.34*depth + .29*(macro-.5);
                 field_color = mix(field_color,wall_pigment*variance,.84);
                 material_metal *= .18;
                 material_rough = .54 + .27*nr.a;
             }}
-            decor_weather(p,wn,view_world,COLOR.b*128.,mask_val,macro,grain,paved ? smoothstep(.84,.9,stone_id) : -1.,field_color,material_rough,material_metal,relief,wet,layer_glow);
+            decor_weather(p,wn,view_world,COLOR.b*128.,mask_val,macro,grain,paved ? smoothstep(.84,.9,stone_id) : -1.,sk,pa,field_color,material_rough,material_metal,relief,wet,layer_glow);
             wet *= standing;
             if (surface_relief) {{
                 float variation = paint_style == 6 ? .51 : (paint_style == 1 && wn.y < .58 ? .65 : 1.0);
@@ -2447,7 +2541,7 @@ void vertex() {
                 occlusion *= clamp(1.0-.44*max(0.0,detail.a-.07),.74,1.0);
                 wet *= clamp(1.0+.64*detail.a,.0,1.0);
             }}
-            if (surface_attributes && COLOR.a > .5 && support_kind == 0) {{
+            if (surface_attributes && COLOR.a > .5 && sk == 0) {{
                 float x = COLOR.r * COLOR.b * 1024.0;
                 float y = COLOR.g;
                 float aa = clamp(fwidth(x)*.68,.18,2.0);
@@ -2480,17 +2574,17 @@ void vertex() {
             vec3 alt = composite;
             float alt_depth = relief, alt_alloy = alloy;
             vec2 course = bend ? vec2(v_world_pos.x,-v_world_pos.y) : decor_box_uv(v_world_pos, wn, 1.0);
-            decor_finish(course,wn.y,slabs,weather_seed,macro,grain,splash,
+            decor_finish(course,wn.y,slabs,weather_seed,macro,grain,splash,sk,
                 field_color,coverage,composite,relief,alloy);
             if (bend) {{
-                decor_finish(vec2(v_world_pos.z,-v_world_pos.y),wn.y,slabs,weather_seed,macro,grain,splash,
+                decor_finish(vec2(v_world_pos.z,-v_world_pos.y),wn.y,slabs,weather_seed,macro,grain,splash,sk,
                     field_color,coverage,alt,alt_depth,alt_alloy);
                 composite = mix(composite,alt,side_weight);
                 relief = mix(relief,alt_depth,side_weight);
                 alloy = mix(alloy,alt_alloy,side_weight);
             }}
         }}
-        if (has_material_set && (support_kind == 6 || support_kind == 7)) {{
+        if (has_material_set && (sk == 6 || sk == 7)) {{
             // Inset light, bronze lip and through screws on the original
             // low wedge brush. Keep the guide far dimmer than a pickup.
             vec2 local = COLOR.gb;
@@ -2503,7 +2597,7 @@ void vertex() {
             float bezel = 0.;
             float inset = 0.;
             float studs = 0.;
-            if (support_kind == 7) {{
+            if (sk == 7) {{
                 vec2 led = abs(local-.5)-vec2(.34,.106);
                 float d = length(max(led,vec2(0.)))+min(max(led.x,led.y),0.);
                 bezel = 1.-smoothstep(.063-aa,.076+aa,d);
@@ -2514,7 +2608,7 @@ void vertex() {
             }} else if (wn.y>.48 && wn.y<.98) {{
                 bezel = 1.-smoothstep(.061-aa,.102+aa,abs(local.y-.66));
             }}
-            if ((abs(wn.y)<.1 && COLOR.a<.35) || support_kind == 7) {{
+            if ((abs(wn.y)<.1 && COLOR.a<.35) || sk == 7) {{
                 float r = length((edge-vec2(.143,.182))*vec2(COLOR.a/.12,1.));
                 studs = 1.-smoothstep(.041-aa,.054+aa,r);
                 studs *= .33+.67*smoothstep(.01-aa,.031+aa,r);
@@ -2533,24 +2627,26 @@ void vertex() {
         }}
         // Paint the complete return on the underlying host, across adjoining
         // pieces of the wall and the sloping underside of the arch.
-        for (int j=0; j<jamb_count; ++j) {{
-            vec3 rel = v_world_pos-jamb_centres[j].xyz;
-            vec2 axis = jamb_axes[j].xy;
-            float d = -dot(rel.xz,axis);
-            float edge = abs(dot(rel.xz,vec2(-axis.y,axis.x)));
-            float aa = clamp(fwidth(d)*.6,.12,1.5);
-            if (d<-.14 || d>jamb_axes[j].w || edge>jamb_centres[j].w+.5 ||
-                rel.y>.5 || rel.y < -jamb_axes[j].z || wn.y>.1 || abs(dot(wn.xz,axis))>.08) continue;
-            float band = abs(d-jamb_axes[j].w*.66);
-            float line = 1.-smoothstep(1.28-aa,1.28+aa,band);
-            float groove = 1.-smoothstep(2.12-aa,2.12+aa,band);
-            vec3 lining = paint_style==1 ? vec3(.23,.051,.018) :
-                (paint_style==3 ? vec3(.082,.061,.12) : vec3(.72,.57,.36));
-            vec3 pigment = mix(lining*(1.-.77*groove),edge_pigment,line);
-            composite = mix(composite,OUTPUT_IS_SRGB?sqrt(pigment):pigment,.91);
-            material_metal = .07+.61*line;
-            material_rough = .48-.21*line;
-            relief += .28*line-.17*groove;
+        if (jamb_count > 0 && wn.y <= .1) {{
+            float jamb_aa = clamp(length(fwidth(v_world_pos.xz))*.6,.12,1.5);
+            for (int j=0; j<jamb_count; ++j) {{
+                vec3 rel = v_world_pos-jamb_centres[j].xyz;
+                vec2 axis = jamb_axes[j].xy;
+                float d = -dot(rel.xz,axis);
+                float edge = abs(dot(rel.xz,vec2(-axis.y,axis.x)));
+                if (d<-.14 || d>jamb_axes[j].w || edge>jamb_centres[j].w+.5 ||
+                    rel.y>.5 || rel.y < -jamb_axes[j].z || abs(dot(wn.xz,axis))>.08) continue;
+                float band = abs(d-jamb_axes[j].w*.66);
+                float line = 1.-smoothstep(1.28-jamb_aa,1.28+jamb_aa,band);
+                float groove = 1.-smoothstep(2.12-jamb_aa,2.12+jamb_aa,band);
+                vec3 lining = paint_style==1 ? vec3(.23,.051,.018) :
+                    (paint_style==3 ? vec3(.082,.061,.12) : vec3(.72,.57,.36));
+                vec3 pigment = mix(lining*(1.-.77*groove),edge_pigment,line);
+                composite = mix(composite,OUTPUT_IS_SRGB?sqrt(pigment):pigment,.91);
+                material_metal = .07+.61*line;
+                material_rough = .48-.21*line;
+                relief += .28*line-.17*groove;
+            }}
         }}
         float breakup = macro * 0.55 + streak * 0.25 + grain * 0.2;
         mask_val = clamp(mask_val * (0.52 + 0.93 * smoothstep(0.38, 0.79, breakup) + 0.5*splash), 0.0, 1.0);

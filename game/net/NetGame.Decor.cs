@@ -30,8 +30,6 @@ public partial class NetGame
     private DecorThemeCatalog? _runtimeDecorCatalog;
     private (VmapDocument Doc, Task<(VmapBakedCache? Cache, string? Dir)> Baked, Task<DecorAhead>? Decor)? _ahead;
 
-    private sealed record DecorAhead(DecorSolution? Solution, DecorRuntimeResolveInfo Info, DecorRenderer.Prepared? Prepared);
-
     /// <summary>
     /// Read what is stored with a map, and get its decoration ready to upload, while the server and the player's
     /// collision start. <paramref name="collision"/> ends when nothing writes to the document any more.
@@ -51,15 +49,45 @@ public partial class NetGame
             {
                 var (cache, dir) = await baked;
                 // The map is built from the same cache meanwhile, and a fresh solution is stored in it.
-                var solution = ResolveDecoration(doc, cache?.Copy(), dir, hash, out var info, () => collision.Wait());
-                if (solution is null) return new DecorAhead(null, info, null);
+                var decorCache = cache?.Copy() ?? new VmapBakedCache { DocumentHash = hash };
+                var solution = ResolveDecoration(doc, decorCache, dir, hash, out var info, () => collision.Wait());
+                if (solution is null) return new DecorAhead(null, info, null, null);
                 collision.Wait();
                 var lighting = MapLighting.Read(doc);
                 bool reflections = DecorRenderer.MirrorsRooms(lighting) && !doc.Decor.Recipe.KeepCustomLights;
-                return new DecorAhead(solution, info, DecorRenderer.Prepared.Build(solution, doc, lighting, reflections,
-                    info.CacheHit ? cache : null, background: true));
+                var prepared = DecorRenderer.Prepared.Build(solution, doc, lighting, reflections,
+                    (info.CacheHit || info.CachePopulated) ? decorCache : null, background: true);
+                if (reflections && prepared.Surroundings is { } cap && !prepared.SurroundingsBaked
+                    && !string.IsNullOrWhiteSpace(dir))
+                {
+                    PersistRuntimeRadiance(dir, hash, decorCache, solution, cap, lighting.Quality);
+                }
+                return new DecorAhead(solution, info, prepared, (info.CacheHit || info.CachePopulated) ? decorCache : null);
             })
             : null);
+    }
+
+    private sealed record DecorAhead(DecorSolution? Solution, DecorRuntimeResolveInfo Info, DecorRenderer.Prepared? Prepared, VmapBakedCache? Baked);
+
+    private static void PersistRuntimeRadiance(
+        string cacheDir, string hash, VmapBakedCache decorCache, DecorSolution solution, DecorRadiance capture, int quality)
+    {
+        try
+        {
+            VmapBuildCache.TryLoadBaked(cacheDir, hash, out VmapBakedCache? existing, out _);
+            VmapBakedCache toSave = existing is not null && string.Equals(existing.DocumentHash, hash, StringComparison.Ordinal)
+                ? existing
+                : decorCache.Copy();
+            toSave.DocumentHash = hash;
+            if (string.IsNullOrEmpty(toSave.RecipeHash))
+                toSave.RecipeHash = decorCache.RecipeHash;
+            DecorRadiance.Write(toSave, capture, solution, quality);
+            VmapBuildCache.SaveBaked(cacheDir, hash, toSave);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Log.Warn($"[DecorRuntime] Could not save radiance cache to '{cacheDir}': {ex.Message}");
+        }
     }
 
     private DecorSolution? ResolveDecoration(VmapDocument doc, VmapBakedCache? baked, string? cacheDir, string hash,
@@ -392,9 +420,13 @@ public partial class NetGame
                 read = ahead.GetAwaiter().GetResult();
         else
             using (LoadTimeline.Phase("decor.resolve"))
-                read = new(ResolveDecoration(doc, baked, cacheDir, documentHash, out var resolved), resolved, null);
+            {
+                var decorCache = baked?.Copy() ?? new VmapBakedCache { DocumentHash = documentHash };
+                var resolvedSol = ResolveDecoration(doc, decorCache, cacheDir, documentHash, out var resolved);
+                read = new(resolvedSol, resolved, null, (resolved.CacheHit || resolved.CachePopulated) ? decorCache : null);
+            }
         _ahead = null;
-        var (solution, info, prepared) = read;
+        var (solution, info, prepared, decorBaked) = read;
 
         if (solution is null)
             return;
@@ -411,15 +443,19 @@ public partial class NetGame
         using var upload = LoadTimeline.Phase("decor.upload");
         var renderer = new DecorRenderer { Name = "VmapRuntimeDecorRenderer" };
         _mapRoot.AddChild(renderer);
+        // Defer scene sky/fog/sun binding until BindRuntimeLighting() runs after AddLight()
+        // (listen host) or ApplyMapSky() (--connect client), so the real map environment is
+        // captured cleanly and never overwritten by a later sky swap.
         renderer.ApplySolution(
             solution,
             prepared,
             doc: doc,
             assets: _assets.Assets,
-            worldEnvironment: _worldEnv,
+            worldEnvironment: null,
             sceneSun: null,
             keepCustomLights: doc.Decor.Recipe.KeepCustomLights,
-            baked: info.CacheHit ? baked : null,
+            baked: decorBaked,
+            deferAtmosphere: true,
             unlitAmbientFloor: unlitAmbientFloor);
 
         Log.Info($"[DecorRuntime] '{_map}' decorated with '{solution.ThemeId}/{solution.VariantId}' " +

@@ -37,6 +37,46 @@ internal sealed partial class MapBrushModels : Node3D
 
     internal void Add(int index, ArrayMesh mesh) => _meshes.Add($"*{index}", (mesh, mesh.GetAabb()));
 
+    /// <summary>Append 1-triangle GPU warmup meshes for every unique surface material used by inline brush
+    /// submodels (<c>*1..*N</c> doors, lifts, grates, glass) so their Vulkan pipelines compile during map load
+    /// instead of causing mid-match <c>SYNC[surface]</c> hitches when a door/brush first enters view.</summary>
+    internal void AppendWarmupNodes(List<Node3D> dst)
+    {
+        if (_meshes.Count == 0)
+            return;
+        var seenShaders = new HashSet<Shader>();
+        var seenMats = new HashSet<ulong>();
+        ArrayMesh? tri = null;
+        int idx = 0;
+        foreach ((ArrayMesh mesh, Aabb _) in _meshes.Values)
+        {
+            int sc = mesh.GetSurfaceCount();
+            for (int s = 0; s < sc; s++)
+            {
+                Material? mat = mesh.SurfaceGetMaterial(s);
+                if (mat is null) continue;
+                if (mat is ShaderMaterial sm)
+                {
+                    if (sm.Shader is null || !seenShaders.Add(sm.Shader))
+                        continue;
+                }
+                else if (!seenMats.Add(mat.GetInstanceId()))
+                {
+                    continue;
+                }
+                tri ??= GpuWarmPass.BuildWorldTriangleForWarmup();
+                dst.Add(new MeshInstance3D
+                {
+                    Name = $"WarmBrushMat_{idx++}",
+                    Mesh = tri,
+                    MaterialOverride = mat,
+                    Layers = Layers,
+                    CastShadow = CastShadow,
+                });
+            }
+        }
+    }
+
     internal void Sync(IReadOnlyDictionary<int, NetEntityState> states)
     {
         using var scope = FrameProfiler.Scope("map.brush-sync");

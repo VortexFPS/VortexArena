@@ -108,7 +108,76 @@ public sealed class PlayerSkeleton
             _left = PlayerLegIk.Resolve(_mgr, _skel, _model, _pelvis, "_L");
             _right = PlayerLegIk.Resolve(_mgr, _skel, _model, _pelvis, "_R");
         }
+        FindMounts();
     }
+
+    private PlayerMounts _mounts = PlayerMounts.None;
+
+    private void FindMounts()
+    {
+        _mounts = PlayerMounts.Of(_model);
+        if (_mounts == PlayerMounts.None) return;
+        var wrists = new List<Wrist>();
+        foreach (string side in new[] { "_L", "_R" })
+        {
+            int fore = _mgr.FindBone(_skel, "forearm" + side), hand = _mgr.FindBone(_skel, "hand" + side);
+            if (fore == 0 || hand == 0 || _model.BoneParent(hand - 1) != fore - 1) continue;
+            var others = new List<int>();
+            for (int i = 0; i < _numBones; i++)
+                if (_model.BoneParent(i) == fore - 1 && i != hand - 1)
+                    others.Add(i + 1);
+            wrists.Add(new(fore, hand, Rotation(_model.BindRelative(hand - 1)), side == "_L" ? -1 : 1, others.ToArray()));
+        }
+        _wrists = wrists.ToArray();
+    }
+
+    // The clips turn the hands about the forearm by up to 155 degrees and leave the forearm where it was, which
+    // wrings the cuff like a cloth. A real forearm takes part in that turn.
+    private readonly record struct Wrist(int Forearm, int Hand, Quaternion Straight, float Side, int[] Others);
+    private Wrist[] _wrists = Array.Empty<Wrist>();
+    private const float ForearmShare = 0.3f;
+
+    private void TurnForearms()
+    {
+        foreach (var wrist in _wrists)
+        {
+            var hand = GetBoneRel(wrist.Hand);
+            var axis = Vector3.Normalize(hand.Origin);
+            var turn = Rotation(hand) * Quaternion.Inverse(wrist.Straight);
+            float twist = 2f * MathF.Atan2(turn.X * axis.X + turn.Y * axis.Y + turn.Z * axis.Z, turn.W);
+            // Inward the hands reach 155 degrees and outward hardly any, so a full turn is cut at 100 outward.
+            float inward = wrist.Side * 80f * MathF.PI / 180f;
+            twist = inward + MathF.IEEERemainder(twist - inward, MathF.Tau);
+            var roll = Quaternion.CreateFromAxisAngle(axis, twist * ForearmShare);
+            var back = BoneMatrix.FromTRS(Vector3.Zero, Quaternion.Inverse(roll), Vector3.One);
+            _mgr.SetBone(_skel, wrist.Forearm, BoneMatrix.Concat(GetBoneRel(wrist.Forearm),
+                BoneMatrix.FromTRS(Vector3.Zero, roll, Vector3.One)));
+            _mgr.SetBone(_skel, wrist.Hand, BoneMatrix.Concat(back, hand));
+            foreach (int bone in wrist.Others)
+                _mgr.SetBone(_skel, bone, BoneMatrix.Concat(back, GetBoneRel(bone)));
+        }
+    }
+
+    private void FollowMounts()
+    {
+        foreach (var mount in _mounts.Hinges)
+        {
+            var local = GetBoneRel(mount.After + 1);
+            for (int b = _model.BoneParent(mount.After); b != mount.Before; b = _model.BoneParent(b))
+                local = BoneMatrix.Concat(GetBoneRel(b + 1), local);
+            _mgr.SetBone(_skel, mount.Bone + 1,
+                BoneMatrix.FromTRS(local.Origin, mount.Turn(Rotation(local)), Vector3.One));
+        }
+        foreach (var strut in _mounts.Struts)
+        {
+            var up = GetBoneAbs(_model.BoneParent(strut.Bone) + 1).ToRigid();
+            var at = strut.Between(GetBoneAbs(strut.Low + 1), GetBoneAbs(strut.High + 1));
+            _mgr.SetBone(_skel, strut.Bone + 1, BoneMatrix.Concat(up.InverseOrthonormal(), at));
+        }
+        TurnForearms();
+    }
+
+    private static Quaternion Rotation(BoneMatrix m) => PlayerMounts.Rotation(m);
 
     /// <summary>QC <c>skeleton_markbones</c>: a bone is UPPER iff it is (a descendant of) the split bone.</summary>
     private void MarkBones()
@@ -254,6 +323,7 @@ public sealed class PlayerSkeleton
                     Swivel(_arms.Upper, _arms.Wrist, motion.Carriage.SupportElbow);
             }
         }
+        FollowMounts();
     }
 
     private void SeatWeapon(PlayerFingers grip)
@@ -495,6 +565,8 @@ public sealed class PlayerSkeleton
     }
 
     private readonly BoneMatrix[] _trunk = new BoneMatrix[7];
+    // The joints between pelvis and chest, and how the bind pose turns them, seen from these two.
+    private (int Bone, Quaternion Below, Quaternion Above)[]? _spine;
     private float _clearance; // how far the head stands above the elbow of the gun arm in the clip
 
     private void SaveTrunk()
@@ -509,6 +581,15 @@ public sealed class PlayerSkeleton
         _clearance = _head != 0 ? _trunk[6].Origin.Z - GetBoneAbs(_arms.GunElbow).Origin.Z : 0f;
     }
 
+    private (int, Quaternion, Quaternion)[] FindSpine(int pelvis)
+    {
+        var spine = new List<(int, Quaternion, Quaternion)>();
+        for (int bone = _mgr.GetBoneParent(_skel, _chest); bone > 0 && bone != pelvis; bone = _mgr.GetBoneParent(_skel, bone))
+            if (PlayerMounts.Straight(_model, pelvis - 1, bone - 1) is { } below && PlayerMounts.Straight(_model, bone - 1, _chest - 1) is { } above)
+                spine.Insert(0, (bone, below, Quaternion.Inverse(above)));
+        return spine.ToArray();
+    }
+
     // Bend the spine more with every joint on the way up, then give most of it back at the neck and the arms:
     // eyes and gun stay on the target while the body works under them.
     private void CarryTrunk(PlayerGait gait, in BoneMatrix waist)
@@ -521,6 +602,20 @@ public sealed class PlayerSkeleton
         Vector3 swing = PlayerLegRig.Yaw(gait.HipYaw).Rotate(new(gait.Roll, gait.Tilt, gait.Twist));
         Set(_cfg.BoneUpperBody, waist, 0.65f * lean + 0.2f * posture.Stride + 0.45f * swing);
         Set(_chest, _trunk[0], whole);
+        // The clips turn the waist with their own hips. Under hips that run another way it would wring one joint by up
+        // to 120 degrees, so every joint of the spine takes the same part of the turn.
+        _spine ??= FindSpine(gait.Rig.Pelvis);
+        var chest = GetBoneAbs(_chest);
+        Quaternion low = Turn(GetBoneAbs(gait.Rig.Pelvis)), high = Turn(chest);
+        for (int i = 0; i < _spine.Length; i++)
+        {
+            var (bone, below, above) = _spine[i];
+            Quaternion now = Turn(GetBoneAbs(bone));
+            var off = Quaternion.Slerp(low * below, high * above, (i + 1f) / (_spine.Length + 1)) * Quaternion.Inverse(now);
+            float yaw = PlayerGait.Wrap(2f * MathF.Atan2(off.Z, off.W)); // only this; how far they bend is up to the clip
+            SetJointOrientation(bone, Turn(Quaternion.CreateFromAxisAngle(Vector3.UnitZ, yaw) * now));
+        }
+        SetJointOrientation(_chest, chest);
         Set(_arms.LeftShoulder, _trunk[1], 0.55f * whole);
         Set(_arms.RightShoulder, _trunk[2], 0.55f * whole);
         if (_neck != 0) Set(_neck, _trunk[5], 0.45f * whole);

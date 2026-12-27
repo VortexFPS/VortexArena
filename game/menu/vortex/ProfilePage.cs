@@ -92,7 +92,11 @@ public sealed partial class ProfilePage : VxPage
             _looks.Add(tile);
             grid.AddChild(tile);
         }
-        var side = Vx.Col(0f, VxPanel.Heading("Player model", $"{models.Count} {Localization.Tr("models")}", out _), Vx.Scroll(Vx.Pad(grid, 0f, 0f, 0f, 24f)));
+        var forge = new VxButton("Player Forge", VxButton.Kind.Primary, 2, () => Host.Go("forge"))
+        {
+            TooltipText = Localization.Tr("Design, preview and wear a custom character")
+        };
+        var side = Vx.Col(12f, forge, VxPanel.Heading("Player model", $"{models.Count} {Localization.Tr("models")}", out _), Vx.Scroll(Vx.Pad(grid, 0f, 0f, 0f, 24f)));
         Area(Vx.Pad(side, 36f, 30f, 36f, 0f), left + SideW, SingleTop, null, Bottom, w: gridW);
     }
 

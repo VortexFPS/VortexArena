@@ -65,9 +65,30 @@ public static class RimLight
         cache = new RimCache { Color = rim, Power = power, Valid = true };
     }
 
+    /// <summary>Reset rim instance uniforms on <paramref name="meshes"/> back to defaults (e.g. before
+    /// reusing a pooled weapon model on a new owner that may attach outside the entity hierarchy).</summary>
+    public static void Reset(IReadOnlyList<MeshInstance3D> meshes)
+    {
+        for (int i = 0; i < meshes.Count; i++)
+        {
+            MeshInstance3D mi = meshes[i];
+            if (!GodotObject.IsInstanceValid(mi))
+                continue;
+            mi.SetInstanceShaderParameter(RimColorUniform, Vector3.Zero);
+            mi.SetInstanceShaderParameter(RimPowerUniform, 2.5f);
+        }
+    }
+
     private static int s_rimCvarVer = int.MinValue;
     private static bool s_cvEnabled, s_cvPowerup, s_cvTeams;
     private static float s_cvPower = 2.5f, s_cvStrength = 0.6f;
+
+    /// <summary>True when <c>cl_rimlight</c> is enabled (cached on cvar version so callers can skip powerup
+    /// probes on steady frames when rim light is off and already cleared).</summary>
+    internal static bool IsEnabled
+    {
+        get { RefreshCvars(); return s_cvEnabled; }
+    }
 
     private static void RefreshCvars()
     {

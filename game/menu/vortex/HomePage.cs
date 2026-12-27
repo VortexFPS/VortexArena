@@ -12,6 +12,7 @@ public sealed partial class TitlePage : VxPage
     private Control _prompt = null!;
     private ColorRect? _black;
     private Label _online = null!;
+    private string _lastOnline = "";
     private double _time;
 
     /// <summary>"0.2.0 alpha", or "Development build 1a2b3c4d" for one made from source.</summary>
@@ -39,7 +40,8 @@ public sealed partial class TitlePage : VxPage
             Vx.T("Press any button", Vx.Face.Display, 31f * u));
         AddChild(_prompt = row.At(120f * u, 730f * u, null, null, 600f * u, 44f * u));
 
-        _online = Vx.Data("", Vx.Face.Medium, 21f * u, Vx.Muted);
+        _lastOnline = VxServers.TotalsText();
+        _online = Vx.Data(_lastOnline, Vx.Face.Medium, 21f * u, Vx.Muted);
         AddChild(Vx.Row(34f * u, Vx.Data(VersionText(), Vx.Face.Semi, 21f * u), _online).At(120f * u, null, 120f * u, 0f, h: 64f * u));
         if (_time <= 0.0)
             AddChild(_black = new ColorRect { Color = Colors.Black, MouseFilter = MouseFilterEnum.Ignore }.At(0f, 0f, 0f, 0f));
@@ -55,7 +57,12 @@ public sealed partial class TitlePage : VxPage
     {
         _time += Math.Min(delta, 0.05);
         VxServers.Poll();
-        _online.Text = VxServers.TotalsText();
+        string online = VxServers.TotalsText();
+        if (!ReferenceEquals(online, _lastOnline) && online != _lastOnline)
+        {
+            _lastOnline = online;
+            _online.Text = online;
+        }
         _prompt.Modulate = new Color(1f, 1f, 1f, _time < 1.2 ? 0f : 0.72f + 0.28f * Mathf.Sin((float)(_time - 1.2) * 2.4f));
         if (_black is null) return;
         float a = 1f - Mathf.SmoothStep(0.15f, 1.1f, (float)_time);
@@ -79,12 +86,20 @@ public sealed partial class Shade : Control
         Span(0.70f, 1f, 0f, Right, c);
     }
 
+    private static readonly Vector2[] s_spanPts = new Vector2[4];
+    private static readonly Color[] s_spanCols = new Color[4];
+
     private void Span(float x0, float x1, float a0, float a1, Color c)
     {
         if (a0 <= 0f && a1 <= 0f) return;
         Vector2 s = Size;
-        DrawPolygon(new Vector2[] { new(s.X * x0, 0f), new(s.X * x1, 0f), new(s.X * x1, s.Y), new(s.X * x0, s.Y) },
-            new[] { Vx.A(c, a0), Vx.A(c, a1), Vx.A(c, a1), Vx.A(c, a0) });
+        s_spanPts[0] = new Vector2(s.X * x0, 0f);
+        s_spanPts[1] = new Vector2(s.X * x1, 0f);
+        s_spanPts[2] = new Vector2(s.X * x1, s.Y);
+        s_spanPts[3] = new Vector2(s.X * x0, s.Y);
+        Color c0 = Vx.A(c, a0), c1 = Vx.A(c, a1);
+        s_spanCols[0] = c0; s_spanCols[1] = c1; s_spanCols[2] = c1; s_spanCols[3] = c0;
+        DrawPolygon(s_spanPts, s_spanCols);
     }
 }
 

@@ -100,6 +100,8 @@ public sealed class ForgeMesh
         Garment = "garment",
         Gear = "gear";
     public const string Signature = "Vortex Arena Player Forge";
+    /// <summary>What a character with a hat of its own adds to <see cref="Signature"/>.</summary>
+    public const string Hatted = ", hatted";
     /// <summary>Live counterparts of kit/torso.py hinges. The parent carries the
     /// pivot and the plate takes a fraction of the next spine joint's rotation.</summary>
     public static (string Next, float Share)? PlateHinge(string name) => name switch
@@ -808,7 +810,7 @@ public sealed class ForgeMesh
         return new IqmData
         {
             Version = 2,
-            Comment = Signature,
+            Comment = layers.Exists(l => l.Slot == "Hat") ? Signature + Hatted : Signature,
             Joints = Rig.Joints,
             Poses = Rig.Poses,
             Frames = frames,

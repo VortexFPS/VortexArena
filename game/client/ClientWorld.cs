@@ -1576,6 +1576,7 @@ public partial class ClientWorld : Node3D
     private bool _cvPlayerProcedural = true;
     private float _cvPlayerWeaponScale = 0.75f;
     private int _cvRagdolls = 8;
+    private bool _cvPlayerCosmetics = true;
 
     // cl_simple_items: items as flat icons. The icon set is the file-name ending in cl_simpleitems_postfix.
     private bool _cvSimpleItems;
@@ -1630,6 +1631,7 @@ public partial class ClientWorld : Node3D
         _cvPlayerMoveBlend = Mathf.Clamp(CvarF("cl_player_locomotion_blend", 0.11f), 0f, 0.3f);
         _cvPlayerProcedural = CvarF("cl_player_procedural_motion", 1f) != 0f;
         _cvPlayerWeaponScale = Mathf.Clamp(CvarF("cl_player_weapon_scale", 0.75f), 0.4f, 1.5f);
+        _cvPlayerCosmetics = CvarF(PlayerCosmetics.ShowCvar, 1f) != 0f;
         _cvRagdolls = CvarF("cl_ragdoll", 1f) != 0f ? Mathf.Clamp((int)CvarF("cl_ragdoll_max", 8f), 0, 32) : 0;
         RefreshSimpleItems();
         _ghostColorThisFrame = CvarColormodCached("cl_ghost_items_color", new Godot.Vector3(-1f, -1f, -1f), ref _ghostColorRaw, ref _ghostColorCached);
@@ -1708,6 +1710,8 @@ public partial class ClientWorld : Node3D
         _ragdolls.NextFrame(dtAnim);
         Godot.Vector3 viewG = ListenerPos();
         float viewScale = DetailScale();
+        _capeClock += dtAnim;
+        _capes.Clear();
         using (FrameProfiler.Scope("cw.players"))
         {
             _poseBatch.Clear();
@@ -1725,7 +1729,7 @@ public partial class ClientWorld : Node3D
                     bool pvsVisible = isLocal || !_entityNodes.TryGetValue(e.Index, out en) || en.EffectiveVisible;
                     bool frustumHidden = !isLocal && playerFrustumCull && en is not null
                         && CameraFrustumCache.SphereOutsideAllActiveGodot(en.CachedTransform.Origin + new Godot.Vector3(0f, 24f, 0f), pm.Limp ? 144f : 96f);
-                    float distSq = poseCull ? ((en is not null ? en.CachedTransform.Origin : pm.GlobalPosition) - viewG).LengthSquared() : 0f;
+                    float distSq = poseCull || pm.HasCape ? ((en is not null ? en.CachedTransform.Origin : pm.GlobalPosition) - viewG).LengthSquared() : 0f;
                     pm.FrozenHold = HasStatusEffect(e, StatusEffectsCatalog.Frozen);
                     bool hidden = !wantVisible || !pvsVisible || frustumHidden;
                     if (!hidden && pm.HasDetails)
@@ -1736,6 +1740,13 @@ public partial class ClientWorld : Node3D
                         _poseBatch.Add(pm);
                     }
                     _cosmetics.Drive(e, pm);
+                    if (pm.Wear(_cvPlayerCosmetics ? e.CosmeticHat : 0, _cvPlayerCosmetics ? e.CosmeticCape : 0))
+                    {
+                        if (pm.WornRoot is { } worn) ModelTint.EnableGridLight(worn, true);
+                        InvalidateEntityMeshCache(e.Index);
+                    }
+                    if (!hidden && pm.HasCape)
+                        _capes.Add((pm, distSq));
                 }
             }
 
@@ -1816,6 +1827,7 @@ public partial class ClientWorld : Node3D
 
         // Pump DpFrame + ClientWorld's 17 child renderers + EffectSystem's 4 sub-renderers OUTSIDE cw.process so
         // FrameProfiler.TopLevelNodeScopes never double-counts them, in exact scene-tree order.
+        DriveCapes();
         DrainDeferredEffects();
         if (VortexArena.Game.Audio.DpNative.Active) DpFrame((float)delta);
         Effects.TickFrame(delta);
@@ -1835,6 +1847,29 @@ public partial class ClientWorld : Node3D
         PortoPreview.TickFrame(delta);
         HookRope.TickFrame(delta);
         _frustumProbe.TickFrame(delta);
+    }
+
+    // The capes in view this frame, with the square of their distance. One that is out of view hangs still, and is hung
+    // anew if that took long.
+    private readonly List<(PlayerModel Model, float DistSq)> _capes = new();
+    private double _capeClock;
+    private Action<int>? _capeWorker;
+    private const float CoarseCape = 700f;
+
+    private void DriveCapes()
+    {
+        if (_capes.Count == 0) return;
+        using var scope = FrameProfiler.Scope("capes");
+        for (int i = _capes.Count - 1; i >= 0; i--)
+            if (!GodotObject.IsInstanceValid(_capes[i].Model) || !_capes[i].Model.PrepareCape(_capeClock, _capes[i].DistSq > CoarseCape * CoarseCape))
+                _capes.RemoveAt(i);
+        _capeWorker ??= i => _capes[i].Model.MoveCape();
+        if (s_parallelPoseEnabled && _capes.Count >= 3)
+            System.Threading.Tasks.Parallel.For(0, _capes.Count, s_poseParallelOptions, _capeWorker);
+        else
+            for (int i = 0; i < _capes.Count; i++) _capeWorker(i);
+        foreach ((PlayerModel model, _) in _capes) model.ShowCape();
+        _capes.Clear();
     }
 
     // Head, stretched limbs and the held gun included. A ragdoll may lie some way from where the player died.

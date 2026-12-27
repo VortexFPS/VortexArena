@@ -190,13 +190,13 @@ public sealed partial class MenuStage
 
     private static void AddMesh(HashSet<Resource> all, Mesh? mesh)
     {
-        if (mesh is null || PlayerModel.IsPlaceholder(mesh) || !all.Add(mesh)) return;
+        if (mesh is null || PlayerModel.IsPlaceholder(mesh) || WearCache.Owns(mesh) || !all.Add(mesh)) return;
         for (int s = 0; s < mesh.GetSurfaceCount(); s++) Add(all, mesh.SurfaceGetMaterial(s));
     }
 
     private static void Add(HashSet<Resource> all, Resource? r)
     {
-        if (r is not null && !PlayerModel.IsPlaceholder(r)) all.Add(r);
+        if (r is not null && !PlayerModel.IsPlaceholder(r) && !WearCache.Owns(r)) all.Add(r);
     }
 
     private static async void FreeLater(SceneTree tree, HashSet<Resource> all, Task<Prepared>? work, Task<HeroLoad>? hero, List<AssetLoader> loaders)

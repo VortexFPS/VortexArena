@@ -249,6 +249,12 @@ public static class ClientSettings
             "player model on servers running the original Xonotic, used there while your own model is a Player Forge character");
         c.Register(VortexArena.Legacy.LegacyPlayerCvars.LegacySkin, "0", save,
             "skin of _cl_legacy_playermodel");
+        c.Register(VortexArena.Common.Gameplay.PlayerCosmetics.HatCvar, VortexArena.Common.Gameplay.PlayerCosmetics.None, save,
+            "hat worn over your player model, by name; \"none\" = bare head");
+        c.Register(VortexArena.Common.Gameplay.PlayerCosmetics.CapeCvar, VortexArena.Common.Gameplay.PlayerCosmetics.None, save,
+            "cape worn over your player model, by name; \"none\" = no cape");
+        c.Register(VortexArena.Common.Gameplay.PlayerCosmetics.ShowCvar, "1", save,
+            "draw the hats and capes players wear; 0 = hide everybody's, yours included");
         // Other players. Unset, these leave the older cl_forceplayermodels, cl_forceplayercolors and
         // cl_forceuniqueplayercolors in charge.
         c.Register("cl_forceenemy_model", "", save,

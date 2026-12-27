@@ -532,7 +532,7 @@ public static class IqmBuilder
 
     private static float[]? ForgeTangents(IqmData iqm, int first, int count)
     {
-        if (iqm.Comment != Formats.Forge.ForgeMesh.Signature || iqm.Tangents is not { } source)
+        if (!iqm.Comment.StartsWith(Formats.Forge.ForgeMesh.Signature, StringComparison.Ordinal) || iqm.Tangents is not { } source)
             return null;
         var values = new float[count * 4];
         for (int i = 0; i < count; i++)

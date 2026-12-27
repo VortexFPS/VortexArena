@@ -1435,7 +1435,7 @@ public sealed partial class MenuStage : Node3D
     }
 
     /// <summary>Give a figure and its weapon materials that the scene's lamps can light. The caller colors them.</summary>
-    private List<ShaderMaterial> DressFigure(PlayerModel pm)
+    private List<ShaderMaterial> DressFigure(Node3D pm)
     {
         var made = new List<ShaderMaterial>();
         foreach (MeshInstance3D mi in Meshes(pm))

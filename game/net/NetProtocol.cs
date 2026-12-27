@@ -167,7 +167,8 @@ public static class NetProtocol
     /// v39: the weather order.
     /// v40: snapshots append the ragdolls of dead players under delta bit 30.
     /// v41: server → victim directional damage indicator (<see cref="NetControl.DamageIndicator"/>).
-    public const uint ProtocolVersion = 41;
+    /// v42: snapshots append a player's hat and cape under delta bit 31.
+    public const uint ProtocolVersion = 42;
 
     /// <summary>Ordered, reliable ENet channel — handshake, spawns/removes, notifications, scores.</summary>
     public const int ReliableChannel = 0;

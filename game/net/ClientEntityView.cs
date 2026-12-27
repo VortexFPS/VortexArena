@@ -377,6 +377,7 @@ public sealed partial class ClientEntityView : Node
         }
         e.LeanAngles = lean;
         e.RagdollPose = s.Ragdoll;
+        (e.CosmeticHat, e.CosmeticCape) = (s.Hat, s.Cape);
         e.Velocity = id == _net.LocalNetId && LocalBodyOrigin.HasValue ? _net.PredictedVelocity : s.Velocity;
         e.Frame = s.Frame;
         float oldSkin = e.Skin;

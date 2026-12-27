@@ -1016,6 +1016,7 @@ public sealed partial class NetGame : Node3D
                     using (LoadTimeline.Phase("warm.items"))
                     {
                         var itemWarms = BuildItemWarmupInstances();
+                        _deferredGpuWarmNodes.AddRange(VortexArena.Game.Client.WearCache.BuildWarmupInstances());
                         _deferredGpuWarmNodes.AddRange(itemWarms);
                         _render.Water.PrepareForGpuWarm(GetViewport(), _deferredGpuWarmNodes);
                         VortexArena.Game.Client.GpuWarmPass.AppendExtraMultiMeshAndTier1Warmups(
@@ -5138,6 +5139,22 @@ public sealed partial class NetGame : Node3D
         _lastPlayerModel = (model, skin);
     }
 
+    // A server starts everybody bare, so nothing has to be sent until something is worn.
+    private string _lastCosmetics = PlayerCosmetics.ChoiceCommand(null, null);
+
+    /// <summary>Tells the server which hat and cape this player chose, once it can listen.</summary>
+    private void PushPlayerCosmetics()
+    {
+        string command = PlayerCosmetics.ChoiceCommand(MenuState.Cvars.GetString(PlayerCosmetics.HatCvar),
+            MenuState.Cvars.GetString(PlayerCosmetics.CapeCvar));
+        if (command == _lastCosmetics) return;
+        bool host = _serverWorld is not null;
+        if (host ? LocalServerPlayer is null : _client is not { Accepted: true }) return;
+        if (host) ExecuteHostConsoleCommand(command);
+        else _client!.SendStringCommand(command);
+        _lastCosmetics = command;
+    }
+
     private int _lastPushedClColor = int.MinValue;
 
     /// <summary>
@@ -7102,6 +7119,7 @@ public sealed partial class NetGame : Node3D
             // Send the chosen character as soon as the host has a caller, even in third person
             // when a view weapon may never be equipped.
             PushPlayerModel();
+            PushPlayerCosmetics();
             ApplyServerMapVisualSuggestions();
             ApplyServerMapFog();
 

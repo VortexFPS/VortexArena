@@ -960,6 +960,7 @@ public partial class Shell : Node
         // Release static GPU caches cleanly before Godot's ObjectDB exit audit.
         Client.DpDynamicLightBuffer.ReleaseStaticResources();
         Client.PlayerModel.DrainSkeletonPool();
+        Client.WearCache.ReleaseStaticResources();
         Loaders.WorldMegaBatch.ReleaseStaticResources();
         Vmap.EditorWorldMegaBatch.ReleaseStaticResources();
         Client.DisplayFramebuffer.ReleaseStaticResources();

@@ -258,6 +258,7 @@ public sealed partial class SettingsPage
             S.Group("Players"),
             S.Toggle("Everyone looks like you", "cl_forceplayermodels", "Other players are drawn with your model, so all are equally easy to see. A model chosen below counts first.").If(() => Unset("cl_forceenemy_model") || Unset("cl_forceteam_model")),
             S.Choice("Same colors for enemies", "cl_forceplayercolors", "Draws every enemy in your own colors. To choose the color, use the enemy colors below.", ("Never", "0"), ("Except in team games", "1"), ("Only in duels", "3"), ("Only in team games", "4"), ("Team games and duels", "5"), ("Always", "2")).If(() => S.Num("cl_forceenemy_color_mode") == 0f),
+            S.Toggle("Hats and capes", PlayerCosmetics.ShowCvar, "Draws the hats and capes players wear over their characters. Turned off, yours is hidden too, but others still see it."),
             S.Slide("Bodies fade over", "cl_deathglow", 0f, 2f, 0.2f, "Players lose their glow when they die, so you can tell they are dead.", Secs),
             S.Choice("Body parts", "cl_nogibs", "What is left after a rocket.", ("None", "1"), ("Few", "0.75"), ("Many", "0.5"), ("All of them", "0")).If(() => S.Num("cl_gentle") == 0f),
             S.Toggle("No blood", "cl_gentle", "No blood or body parts, and calmer messages.").Also("cl_gentle_gibs cl_gentle_damage cl_gentle_messages"),

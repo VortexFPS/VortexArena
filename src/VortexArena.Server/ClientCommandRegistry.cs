@@ -58,6 +58,7 @@ public static class ClientCommandRegistry
         "playermodel",  // engine `playermodel` command — validated against installed models
         "playerskin",   // engine `playerskin` command — select player skin index
         "forge_model",  // installed player packs only, validated in CmdForgeModel
+        VortexArena.Common.Gameplay.PlayerCosmetics.Command, // a hat and a cape by name, validated in CmdPlayerCosmetics
         "color",        // engine `color` command (host_cmd.c) → SV_ChangeTeam; FFA-only recolor (teamplay.qc:1340)
         "sentcvar",     // CLIENT_COMMAND(sentcvar) — internal, a client pushing a replicated cl_* cvar
         "spectate",     // CLIENT_COMMAND(spectate)

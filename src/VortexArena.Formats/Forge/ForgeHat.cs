@@ -125,8 +125,7 @@ public static class ForgeHat
                     c = points[faces[i * 3 + 2]] - center;
                 Farthest = MathF.Max(Farthest, MathF.Max(a.Length(), MathF.Max(b.Length(), c.Length())));
                 // The cone around a face lets nearly every ray skip it with one product.
-                Vector3 na = Vector3.Normalize(a), nb = Vector3.Normalize(b), nc = Vector3.Normalize(c);
-                Vector3 axis = Vector3.Normalize(na + nb + nc);
+                Vector3 na = Unit(a), nb = Unit(b), nc = Unit(c), axis = Unit(na + nb + nc);
                 float cos = MathF.Min(Vector3.Dot(axis, na), MathF.Min(Vector3.Dot(axis, nb), Vector3.Dot(axis, nc)));
                 _faces[i] = (a, b - a, c - a, axis, cos - 1e-4f);
             }
@@ -155,6 +154,8 @@ public static class ForgeHat
             }
         }
 
+        private static Vector3 Unit(Vector3 v) => v / MathF.Max(v.Length(), 1e-6f);
+
         private static int Cell(Vector3 d)
         {
             Vector3 a = Vector3.Abs(d);
@@ -166,9 +167,14 @@ public static class ForgeHat
         }
 
         /// <summary>Distance to the lining in a direction; infinite where the hat does not cover the head.</summary>
-        public float Inside(Vector3 dir)
+        public float Inside(Vector3 dir) => Meet(dir).Near;
+
+        /// <summary>Distance to the hat's outermost surface in a direction; zero where there is none.</summary>
+        public float Outside(Vector3 dir) => Meet(dir).Far;
+
+        private (float Near, float Far) Meet(Vector3 dir)
         {
-            float nearest = float.PositiveInfinity;
+            float nearest = float.PositiveInfinity, farthest = 0;
             foreach (int i in _cells[Cell(dir)])
             {
                 ref readonly var f = ref _faces[i];
@@ -186,10 +192,12 @@ public static class ForgeHat
                 if (v < -1e-4f || u + v > 1.0001f)
                     continue;
                 float t = Vector3.Dot(f.E2, q) / det;
-                if (t > 0 && t < nearest)
-                    nearest = t;
+                if (t <= 0)
+                    continue;
+                nearest = MathF.Min(nearest, t);
+                farthest = MathF.Max(farthest, t);
             }
-            return nearest;
+            return (nearest, farthest);
         }
     }
 }

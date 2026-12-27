@@ -251,6 +251,7 @@ public sealed partial class SettingsPage
             S.Choice("Switching", "chase_transition_speed", "How the view changes between first and third person.", ("Instant", "0"), ("Slow", "5"), ("Normal", "10"), ("Fast", "18")),
             S.Toggle("From behind when dead", "cl_eventchase_death", "The camera steps back when you die.", "2", "0"),
             S.Toggle("Show who killed you", "cl_killcam", "The view turns to the player who killed you, with their name and an outline you can see through walls."),
+            S.Slide("Change lobby view after", "cl_lobby_cam_interval", 0f, 60f, 1f, "How long each view of the map lasts while you have not joined and watch nobody. At 0 it does not change.", v => v == 0f ? "Never" : $"{v:0} s"),
 
             S.Group("Zoom"),
             S.Slide("Strength", "cl_zoomfactor", 2f, 30f, 1f, "How much closer the zoom key brings things.", Times),

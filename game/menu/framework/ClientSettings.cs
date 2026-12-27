@@ -54,6 +54,7 @@ public static class ClientSettings
         RegisterGamepadDefaults(MenuState.Cvars);
         RegisterChaseCameraDefaults(MenuState.Cvars);
         RegisterKillCamDefaults(MenuState.Cvars);
+        RegisterLobbyCamDefaults(MenuState.Cvars);
         MenuState.Cvars.Register(VortexArena.Legacy.Presentation.LegacyPostProcess.DamageBlurCvar, "0", CvarFlags.Save,
             "blur the screen when hurt, on stock Xonotic servers only: the radius in pixels of a full hit (0 = off; also needs hud_postprocessing_maxbluralpha above 0)");
         KeybindPresets.RegisterDefaults(MenuState.Cvars);
@@ -89,6 +90,10 @@ public static class ClientSettings
         c.Register("cl_killcam", "1", CvarFlags.Save, "after another player kills you, turn the view to them, light their outline through walls and show their name");
         c.Register("cl_killcam_highlight", "4", CvarFlags.Save, "how many seconds the outline of the player who killed you can be seen at most; 0 is no outline");
     }
+
+    /// <summary>The scenic view of a player who has not joined (read by <c>NetGame.LobbyCam</c>).</summary>
+    internal static void RegisterLobbyCamDefaults(ICvarService c) =>
+        c.Register("cl_lobby_cam_interval", "14", CvarFlags.Save, "while you have not joined and watch nobody, seconds until the view changes to another of the map's cameras; 0 stays on one");
 
     /// <summary>The gamepad (read by <see cref="GamepadSettings"/>) and which key hints to show.</summary>
     private static void RegisterGamepadDefaults(CvarService c)

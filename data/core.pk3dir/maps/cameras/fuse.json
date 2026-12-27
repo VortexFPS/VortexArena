@@ -1,0 +1,61 @@
+{
+  "version": 1,
+  "map": "fuse",
+  "generated": true,
+  "cameras": [
+    {
+      "id": "mega-health",
+      "label": "Mega health",
+      "origin": [-436, 86, 361],
+      "angles": [54, -59, 0],
+      "action_weight": 2,
+      "hero_preview": true,
+      "tags": ["mega", "item", "teleporter", "overview"]
+    },
+    {
+      "id": "powerup",
+      "label": "Powerup",
+      "origin": [-509, -1060, -122],
+      "angles": [20, -40, 0],
+      "action_weight": 1.82,
+      "hero_preview": false,
+      "tags": ["powerup", "jumppad", "weapon"]
+    },
+    {
+      "id": "big-item",
+      "label": "Big item",
+      "origin": [-1120, -456, 290],
+      "angles": [38, 166, 0],
+      "action_weight": 1.35,
+      "hero_preview": false,
+      "tags": ["item", "weapon", "spawn"]
+    },
+    {
+      "id": "big-item-2",
+      "label": "Big item 2",
+      "origin": [445, 145, -145],
+      "angles": [40, -58, 0],
+      "action_weight": 1.19,
+      "hero_preview": false,
+      "tags": ["item", "teleporter", "spawn"]
+    },
+    {
+      "id": "big-item-3",
+      "label": "Big item 3",
+      "origin": [-1707, -79, 47],
+      "angles": [24, -40, 0],
+      "action_weight": 1.33,
+      "hero_preview": false,
+      "tags": ["item", "weapon", "spawn"]
+    },
+    {
+      "id": "teleporter",
+      "label": "Teleporter",
+      "origin": [86, -226, 146],
+      "angles": [28, -148, 0],
+      "action_weight": 1.18,
+      "hero_preview": false,
+      "tags": ["teleporter", "weapon", "spawn", "overview"]
+    }
+  ]
+}

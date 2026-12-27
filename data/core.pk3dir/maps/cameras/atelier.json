@@ -1,0 +1,61 @@
+{
+  "version": 1,
+  "map": "atelier",
+  "generated": true,
+  "cameras": [
+    {
+      "id": "powerup",
+      "label": "Powerup",
+      "origin": [1438, 303, 580],
+      "angles": [38, 121, 0],
+      "action_weight": 2,
+      "hero_preview": true,
+      "tags": ["powerup", "control-point", "jumppad", "overview"]
+    },
+    {
+      "id": "control-point",
+      "label": "Control point",
+      "origin": [-1046, -75, 584],
+      "angles": [28, 20, 0],
+      "action_weight": 1.68,
+      "hero_preview": false,
+      "tags": ["control-point", "item", "jumppad", "overview"]
+    },
+    {
+      "id": "mega-armor",
+      "label": "Mega armor",
+      "origin": [-1655, 862, 500],
+      "angles": [38, -74, 0],
+      "action_weight": 1.75,
+      "hero_preview": false,
+      "tags": ["mega", "control-point", "weapon"]
+    },
+    {
+      "id": "mega-health",
+      "label": "Mega health",
+      "origin": [-320, -1168, 750],
+      "angles": [24, 20, 0],
+      "action_weight": 1.62,
+      "hero_preview": false,
+      "tags": ["mega", "control-point", "item"]
+    },
+    {
+      "id": "control-point-2",
+      "label": "Control point 2",
+      "origin": [-263, 652, 617],
+      "angles": [40, -163, 0],
+      "action_weight": 1.45,
+      "hero_preview": false,
+      "tags": ["control-point", "teleporter", "weapon", "overview"]
+    },
+    {
+      "id": "powerup-2",
+      "label": "Powerup 2",
+      "origin": [1425, 1049, 580],
+      "angles": [38, -101, 0],
+      "action_weight": 1.89,
+      "hero_preview": false,
+      "tags": ["powerup", "control-point", "jumppad", "overview"]
+    }
+  ]
+}

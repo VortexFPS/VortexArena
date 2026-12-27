@@ -145,6 +145,21 @@ public partial class RadarPanel : HudPanel
     public Vector2 MapMinXY { get; set; }
     public Vector2 MapMaxXY { get; set; }
 
+    /// <summary>How the captured minimap was taken, and the picture itself; null to draw the map's own
+    /// <c>gfx/&lt;map&gt;_radar</c>. It is an ordinary picture with a transparent surround, not one to be added to the
+    /// screen, and its camera may lean, which the markers follow.</summary>
+    public Common.MapCameras.MinimapProjection? Captured { get; private set; }
+    private Texture2D? _capturedTex;
+
+    public void SetCaptured(Common.MapCameras.MinimapProjection? projection, Texture2D? picture)
+    {
+        Captured = picture is null ? null : projection;
+        _capturedTex = Captured is null ? null : picture;
+        if (Captured is not { } p) return;
+        MapMinXY = new Vector2(p.WorldMins.X, p.WorldMins.Y);
+        MapMaxXY = new Vector2(p.WorldMaxs.X, p.WorldMaxs.Y);
+    }
+
     private bool HasMapBounds => MapMaxXY.X > MapMinXY.X && MapMaxXY.Y > MapMinXY.Y;
 
     // DRAWFLAG_SCREEN uses (ONE_MINUS_DST_COLOR, ONE): out = dst + src * (1 - dst) = src + (1 - src) * dst.
@@ -399,8 +414,11 @@ public partial class RadarPanel : HudPanel
                 _minimapBackdrop.QueueRedraw();
             }
         }
-        if (_minimapMulLayer.Visible != _hasMinimapDraw)
-            _minimapMulLayer.Visible = _hasMinimapDraw;
+        bool plain = Captured is not null && ReferenceEquals(_minimapTex, _capturedTex);
+        if (_minimapMulLayer.Visible != (_hasMinimapDraw && !plain))
+            _minimapMulLayer.Visible = _hasMinimapDraw && !plain;
+        if (_minimapLayer.Material is null != plain)
+            _minimapLayer.Material = plain ? null : SharedMinimapAddMaterial();
         if (_minimapLayer.Visible != _hasMinimapDraw)
             _minimapLayer.Visible = _hasMinimapDraw;
         if (_hasMinimapDraw)
@@ -425,7 +443,10 @@ public partial class RadarPanel : HudPanel
 
         // Missing art suppresses the whole panel in play. The editor still shows its frame.
         Texture2D? mini = null;
-        if (!string.IsNullOrEmpty(MapName))
+        bool captured = Captured is not null && _capturedTex is not null && GodotObject.IsInstanceValid(_capturedTex);
+        if (captured)
+            mini = _capturedTex;
+        else if (!string.IsNullOrEmpty(MapName))
         {
             if (!string.Equals(_cachedMiniMapName, MapName, System.StringComparison.Ordinal)
                 || (_cachedMiniTex is not null && !GodotObject.IsInstanceValid(_cachedMiniTex)))
@@ -504,12 +525,13 @@ public partial class RadarPanel : HudPanel
         // QC HUD_Radar: the radar center blends between the player origin (normal) and the MAP center (big zoom)
         // by the zoom factor. Retain camera height for the Onslaught click coordinates.
         NVec3 selfOrigin = viewOrigin;
+        selfOrigin.Y += Lean(viewOrigin.Z);
         if (HasMapBounds && zoomFactor > 0f)
         {
             float cx = (MapMinXY.X + MapMaxXY.X) * 0.5f;
             float cy = (MapMinXY.Y + MapMaxXY.Y) * 0.5f;
             selfOrigin.X = zoomFactor * cx + (1f - zoomFactor) * viewOrigin.X;
-            selfOrigin.Y = zoomFactor * cy + (1f - zoomFactor) * viewOrigin.Y;
+            selfOrigin.Y = zoomFactor * cy + (1f - zoomFactor) * selfOrigin.Y;
         }
         // A non-finite radar center would poison the map and marker transforms.
         bool selfFinite = float.IsFinite(selfOrigin.X) && float.IsFinite(selfOrigin.Y);
@@ -528,7 +550,28 @@ public partial class RadarPanel : HudPanel
             return center + new Vector2(rrx * flipX, -rry) * worldToPixels;
         }
 
-        if (selfFinite && HasMapBounds && mini is not null)
+        // A leaning camera shows high things further north than the ground below them.
+        float Lean(float z) => captured && float.IsFinite(z) ? Captured!.NorthShift(z) : 0f;
+        Vector2 Mark(NVec3 at) => WorldToScreen(at.X, at.Y + Lean(at.Z));
+
+        if (selfFinite && captured)
+        {
+            for (int i = 0; i < 4; i++)
+            {
+                // Same order as below: south west, south east, north east, north west.
+                var uv = new System.Numerics.Vector2(i is 1 or 2 ? 1f : 0f, i < 2 ? 1f : 0f);
+                NVec3 corner = Captured!.UvToWorld(uv, Captured.ReferenceZ);
+                _miniPts[i] = WorldToScreen(corner.X, corner.Y);
+                _miniUvs[i] = new Vector2(uv.X, uv.Y);
+            }
+            if (AllFinite(_miniPts))
+            {
+                _minimapTex = mini;
+                _minimapShade = fgAlpha;
+                _hasMinimapDraw = true;
+            }
+        }
+        else if (selfFinite && HasMapBounds && mini is not null)
         {
             // Draw just the raw map rectangle using its cropped UVs in the padded square image.
             Vector2 margin = (Vector2.One - mapSpan / pictureSpan) * 0.5f;
@@ -573,8 +616,8 @@ public partial class RadarPanel : HudPanel
                 if (!float.IsFinite(link.A.X) || !float.IsFinite(link.A.Y) ||
                     !float.IsFinite(link.B.X) || !float.IsFinite(link.B.Y))
                     continue;
-                Vector2 a = WorldToScreen(link.A.X, link.A.Y);
-                Vector2 b = WorldToScreen(link.B.X, link.B.Y);
+                Vector2 a = Mark(link.A);
+                Vector2 b = Mark(link.B);
                 if (!float.IsFinite(a.X) || !float.IsFinite(a.Y) || !float.IsFinite(b.X) || !float.IsFinite(b.Y))
                     continue;
                 NVec3 start = Teams.ColormapPaletteColor(link.TeamA, now);
@@ -613,7 +656,7 @@ public partial class RadarPanel : HudPanel
                     continue; // not a radar waypoint (some pings are 3D-only)
                 if (!float.IsFinite(wp.Origin.X) || !float.IsFinite(wp.Origin.Y))
                     continue;
-                Vector2 op = WorldToScreen(wp.Origin.X, wp.Origin.Y);
+                Vector2 op = Mark(wp.Origin);
                 if (!float.IsFinite(op.X) || !float.IsFinite(op.Y))
                     continue;
                 // Only live, selectable team objectives glow. Radar icons ignore the 3D lifetime fade.
@@ -659,7 +702,7 @@ public partial class RadarPanel : HudPanel
                     origin = state.Origin;
                     angles = state.Angles;
                 }
-                AppendPlayerArrow(WorldToScreen(origin.X, origin.Y), angles.Y, radarYawDeg,
+                AppendPlayerArrow(Mark(origin), angles.Y, radarYawDeg,
                     TeamColor(state.Colormap), panelAlpha, unit, flipX);
             }
         }
@@ -687,7 +730,7 @@ public partial class RadarPanel : HudPanel
         Vector2 localPos = center;
         if (selfFinite && float.IsFinite(playerOrigin.X) && float.IsFinite(playerOrigin.Y))
         {
-            Vector2 lp = WorldToScreen(playerOrigin.X, playerOrigin.Y);
+            Vector2 lp = Mark(playerOrigin);
             if (float.IsFinite(lp.X) && float.IsFinite(lp.Y))
                 localPos = lp;
         }
@@ -719,7 +762,7 @@ public partial class RadarPanel : HudPanel
     {
         if (!_hasMinimapDraw || _minimapTex is null)
             return;
-        Color shade = new(_minimapShade, _minimapShade, _minimapShade, 1f);
+        Color shade = _minimapLayer.Material is null ? new(1f, 1f, 1f, _minimapShade) : new(_minimapShade, _minimapShade, _minimapShade, 1f);
         _miniCols[0] = _miniCols[1] = _miniCols[2] = _miniCols[3] = shade;
         _minimapLayer.DrawPolygon(_miniPts, _miniCols, _miniUvs, _minimapTex);
     }

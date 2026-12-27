@@ -57,6 +57,9 @@ public partial class Shell : Node
     public string? MenuStageCaptureDir { get; set; }
     public string? MenuStageDefFile { get; set; }
 
+    /// <summary>CLI <c>--capture-map-media</c>: take a map's pictures and quit.</summary>
+    public MapMediaCapturer? BootMapMedia { get; set; }
+
     /// <summary>The gametype short code to boot <see cref="BootMap"/> with (drives the per-gametype map-entity
     /// filter — which conditional walls appear). Defaults to Deathmatch.</summary>
     public string BootGametype { get; set; } = "dm";
@@ -460,6 +463,13 @@ public partial class Shell : Node
         MenuState.Interp!.RegisterCommand("prof_snapshot", _ => Client.FrameProfiler.Instance?.CaptureSnapshotNow(),
             "capture an immediate frame profiler snapshot into the session log");
 
+        MenuState.Interp!.RegisterCommand("map_camera_save", a => MapCameraReply(_netGame?.SaveMapCamera(a)),
+            "map_camera_save [label] [hero] - save this view as one of the map's cameras in your own maps/cameras/<map>.json; the same label again moves it, 'hero' makes it the preview shot");
+        MenuState.Interp!.RegisterCommand("map_camera_next", a => MapCameraReply(_netGame?.NextMapCamera(a)),
+            "map_camera_next [id] - while spectating nobody, go to the next of the map's cameras or to a named one");
+        MenuState.Interp!.RegisterCommand("map_camera_list", _ => MapCameraReply(_netGame?.ListMapCameras()),
+            "list the map's cameras");
+
         // Editable-map-format commands (vmap_import/_info/_list): local authoring actions, so they register
         // client-side on the shared interpreter and never route to the server. The asset system is passed so a
         // .map import can resolve real texture sizes for its texel-based texdefs.
@@ -593,6 +603,11 @@ public partial class Shell : Node
             StartModelViewer(BootModel!);                   // --model: no-net player-model viewer (visual QA)
         else if (CheckModels)
             GetTree().Quit(Loaders.Models.ModelMeshCheck.Run(MenuState.Vfs));
+        else if (BootMapMedia is not null)
+        {
+            _menu.Visible = false;
+            AddChild(BootMapMedia);
+        }
         else if (!string.IsNullOrWhiteSpace(BootMenuStage))
             StartMenuStage(BootMenuStage!);                 // --menu-stage: the menu's frozen battle scene (prototype)
         else if (!string.IsNullOrWhiteSpace(DebugScreen))
@@ -617,7 +632,7 @@ public partial class Shell : Node
 
     /// <summary>Nothing on the command line opens a match, a tool or a window of its own: what comes up is the main menu.</summary>
     private bool BootsIntoMenu =>
-        !IsUnattended && !BootHost && !BootLegacyMenu && !CheckModels
+        !IsUnattended && !BootHost && !BootLegacyMenu && !CheckModels && BootMapMedia is null
         && (string.IsNullOrWhiteSpace(DebugScreen) || DebugScreen.StartsWith("vortex:") && !DebugScreen.StartsWith("vortex:forge"))
         && string.IsNullOrWhiteSpace(PlayDemoPath) && string.IsNullOrWhiteSpace(ConnectAddress) && string.IsNullOrWhiteSpace(LegacyConnectAddress)
         && string.IsNullOrWhiteSpace(BootLegacyDemo) && string.IsNullOrWhiteSpace(BootLegacyMap) && string.IsNullOrWhiteSpace(BootMap)
@@ -1341,6 +1356,13 @@ public partial class Shell : Node
         // picked up even without a discrete edge — e.g. a remote joins while the host sits in the menu → release
         // the pause so they aren't frozen. Shell is ProcessModeEnum.Always, so this runs even while paused.
         SyncAutoPause();
+    }
+
+    private void MapCameraReply(string? text)
+    {
+        text ??= "no match is running";
+        if (_console is { } console) console.Print(text);
+        else GD.Print(text);
     }
 
     /// <summary>True while a networked match (<see cref="VortexArena.Game.Net.NetGame"/> — listen server or

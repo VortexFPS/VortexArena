@@ -363,7 +363,7 @@ public partial class QcCampaignList : MenuListBox
         float alpha = MenuSkin.SkinNumber("ALPHA_CAMPAIGN_" + which, a);
         Color color = MenuSkin.SkinColor("COLOR_CAMPAIGN_" + which, c.R, c.G, c.B);
 
-        Texture2D? shot = MenuSkin.Image("maps/" + level.MapName) ?? MenuSkin.SkinImage("nopreview_map");
+        Texture2D? shot = MenuSkin.Image("maps/" + level.MapName) ?? Vortex.Vx.MapPicture(level.MapName) ?? MenuSkin.SkinImage("nopreview_map");
         if (shot is not null)
             DrawTextureRect(shot, new Rect2(rect.Position, new Vector2(pw, h)), false, MenuSkin.Fade(Colors.White, alpha));
 

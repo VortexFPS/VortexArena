@@ -1,0 +1,61 @@
+{
+  "version": 1,
+  "map": "geoplanetary",
+  "generated": true,
+  "cameras": [
+    {
+      "id": "powerup",
+      "label": "Powerup",
+      "origin": [1390, 2139, 1188],
+      "angles": [40, -145, 0],
+      "action_weight": 2,
+      "hero_preview": true,
+      "tags": ["powerup", "control-point", "jumppad", "overview"]
+    },
+    {
+      "id": "red-flag",
+      "label": "Red flag",
+      "origin": [2007, 6045, 751],
+      "angles": [24, -136, 0],
+      "action_weight": 1.96,
+      "hero_preview": false,
+      "tags": ["mega", "flag", "control-point", "overview"]
+    },
+    {
+      "id": "blue-flag",
+      "label": "Blue flag",
+      "origin": [-1495, -2461, 751],
+      "angles": [24, 44, 0],
+      "action_weight": 1.96,
+      "hero_preview": false,
+      "tags": ["flag", "mega", "control-point", "overview"]
+    },
+    {
+      "id": "powerup-2",
+      "label": "Powerup 2",
+      "origin": [494, 434, 689],
+      "angles": [18, 118, 0],
+      "action_weight": 1.94,
+      "hero_preview": false,
+      "tags": ["powerup", "control-point", "weapon", "overview"]
+    },
+    {
+      "id": "powerup-3",
+      "label": "Powerup 3",
+      "origin": [-880, 1445, 1188],
+      "angles": [40, 35, 0],
+      "action_weight": 2,
+      "hero_preview": false,
+      "tags": ["powerup", "control-point", "jumppad", "overview"]
+    },
+    {
+      "id": "control-point",
+      "label": "Control point",
+      "origin": [-195, 3028, 925],
+      "angles": [28, -70, 0],
+      "action_weight": 1.6,
+      "hero_preview": false,
+      "tags": ["control-point", "weapon", "spawn", "overview"]
+    }
+  ]
+}

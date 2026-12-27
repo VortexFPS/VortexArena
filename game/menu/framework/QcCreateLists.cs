@@ -117,7 +117,7 @@ public partial class QcMapList : MenuListBox
             : MenuSkin.SkinNumber("ALPHA_MAPLIST_NOTINCLUDEDFG", 0.25f);
         float h = rect.Size.Y, ch = MenuMetrics.FontNormalU, pw = PreviewWidth;
 
-        Texture2D? shot = MenuSkin.Image("maps/" + e.Map) ?? MenuSkin.Image("levelshots/" + e.Map) ?? MenuSkin.SkinImage("nopreview_map");
+        Texture2D? shot = MenuSkin.Image("maps/" + e.Map) ?? MenuSkin.Image("levelshots/" + e.Map) ?? Vortex.Vx.MapPicture(e.Map) ?? MenuSkin.SkinImage("nopreview_map");
         if (shot is not null)
             DrawTextureRect(shot, new Rect2(rect.Position, new Vector2(pw, h)), false, MenuSkin.Fade(Colors.White, alpha));
         if (included && MenuSkin.SkinImage("checkmark") is { } check)

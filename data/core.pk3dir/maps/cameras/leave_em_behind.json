@@ -1,0 +1,61 @@
+{
+  "version": 1,
+  "map": "leave_em_behind",
+  "generated": true,
+  "cameras": [
+    {
+      "id": "jump-pad",
+      "label": "Jump pad",
+      "origin": [-1059, -835, 304],
+      "angles": [20, 140, 0],
+      "action_weight": 2,
+      "hero_preview": true,
+      "tags": ["jumppad", "checkpoint", "teleporter"]
+    },
+    {
+      "id": "jump-pad-2",
+      "label": "Jump pad 2",
+      "origin": [1117, 743, 196],
+      "angles": [2, -53, 0],
+      "action_weight": 1.61,
+      "hero_preview": false,
+      "tags": ["jumppad", "checkpoint", "teleporter"]
+    },
+    {
+      "id": "checkpoint",
+      "label": "Checkpoint",
+      "origin": [-1278, 132, 575],
+      "angles": [24, -55, 0],
+      "action_weight": 1.57,
+      "hero_preview": false,
+      "tags": ["checkpoint", "spawn", "overview"]
+    },
+    {
+      "id": "checkpoint-2",
+      "label": "Checkpoint 2",
+      "origin": [-1330, 1173, 703],
+      "angles": [24, -16, 0],
+      "action_weight": 0.8,
+      "hero_preview": false,
+      "tags": ["checkpoint", "spawn", "overview"]
+    },
+    {
+      "id": "checkpoint-3",
+      "label": "Checkpoint 3",
+      "origin": [183, -114, 775],
+      "angles": [38, -152, 0],
+      "action_weight": 0.91,
+      "hero_preview": false,
+      "tags": ["checkpoint", "spawn", "overview"]
+    },
+    {
+      "id": "jump-pad-3",
+      "label": "Jump pad 3",
+      "origin": [-1055, -306, 576],
+      "angles": [46, -167, 0],
+      "action_weight": 1.88,
+      "hero_preview": false,
+      "tags": ["jumppad", "checkpoint", "teleporter"]
+    }
+  ]
+}

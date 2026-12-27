@@ -82,6 +82,8 @@ public partial class FrameProfiler : CanvasLayer
           // (P4 2026-07-03) the warpzone portal pass — the _Process side of the per-portal SubViewport drive
           // (the actual exit-view render lands in rcpu/gpu, but the gate/frustum/resize work is process CPU).
           "portal.render", "cw.warpmodels", "cw.silhouette", "cw.killer", "ng.killcam",
+          // The scenic view of an observer: the choice of camera with its sight lines, and the drift.
+          "lobby.cam",
           // Moving the capes players wear (the cloth, and handing its shape to the renderer).
           "capes",
           // (M2/M3) the newer client render nodes: nade-orb followers + dynamic-light spawns — scoped so their

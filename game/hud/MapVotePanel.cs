@@ -579,6 +579,15 @@ public partial class MapVotePanel : HudPanel
 
         if (!string.IsNullOrEmpty(pic))
         {
+            if (Common.Menu.MapPreviewPaths.IsWide(pic))
+            {
+                // A ballot of 1080p pictures decoded in one frame would freeze it, so these come in from other threads.
+                Texture2D? wide = Menu.Vortex.Vx.LaterSmall(pic);
+                if (wide is null) Menu.Vortex.Vx.LoadNextPictureKey();
+                if (wide is not null) Menu.Vortex.VxPaint.Cover(this, wide, box, white);
+                else DrawRect(box, new Color(0.5f, 0.5f, 0.5f, 0.7f * alpha));
+                return;
+            }
             // Level-shot by map pic name (e.g. "maps/stormkeep") or gametype icon — host VfsResolver decodes it.
             Texture2D? tex = TextureCache.Get(pic);
             if (tex is not null) { DrawTextureRect(tex, box, false, white); return; }

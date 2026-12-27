@@ -67,7 +67,7 @@ public partial class DialogCreateGameMapInfo : MenuScreen, IQcDialog
         float alpha = MenuSkin.Text.A;
         me.TR();
             me.TDempty(0.2f);
-            me.TD(me.Rows - 2, 3, new QcImage(ResolvePreview(previewBase), 4f / 3f));
+            me.TD(me.Rows - 2, 3, new QcImage(ResolvePreview(previewBase), MapPreviewPaths.IsWide(previewBase) ? 16f / 9f : 4f / 3f));
         me.GotoRC(0, 3.5f); me.SetFirstColumn(me.CurrentColumn);
         float w = me.Columns - me.CurrentColumn;
             me.TD(1, 1, Qc.Label("Title:"));

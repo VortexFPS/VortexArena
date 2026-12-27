@@ -1,0 +1,61 @@
+{
+  "version": 1,
+  "map": "boil",
+  "generated": true,
+  "cameras": [
+    {
+      "id": "mega-health",
+      "label": "Mega health",
+      "origin": [-67, 85, -272],
+      "angles": [38, 91, 0],
+      "action_weight": 2,
+      "hero_preview": true,
+      "tags": ["mega", "weapon", "spawn"]
+    },
+    {
+      "id": "powerup",
+      "label": "Powerup",
+      "origin": [1052, 25, -133],
+      "angles": [18, 148, 0],
+      "action_weight": 1.98,
+      "hero_preview": false,
+      "tags": ["powerup", "teleporter", "weapon"]
+    },
+    {
+      "id": "mega-armor",
+      "label": "Mega armor",
+      "origin": [927, -606, 444],
+      "angles": [54, -29, 0],
+      "action_weight": 1.87,
+      "hero_preview": false,
+      "tags": ["mega", "spawn", "item"]
+    },
+    {
+      "id": "weapon",
+      "label": "Weapon",
+      "origin": [-102, -634, 344],
+      "angles": [40, 65, 0],
+      "action_weight": 1.37,
+      "hero_preview": false,
+      "tags": ["weapon", "spawn", "item"]
+    },
+    {
+      "id": "powerup-2",
+      "label": "Powerup 2",
+      "origin": [942, 577, 1143],
+      "angles": [54, -92, 0],
+      "action_weight": 1.29,
+      "hero_preview": false,
+      "tags": ["powerup", "spawn", "item", "overview"]
+    },
+    {
+      "id": "powerup-3",
+      "label": "Powerup 3",
+      "origin": [182, -195, 74],
+      "angles": [32, 35, 0],
+      "action_weight": 1.76,
+      "hero_preview": false,
+      "tags": ["powerup", "weapon", "spawn"]
+    }
+  ]
+}

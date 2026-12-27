@@ -1324,13 +1324,13 @@ public sealed partial class NetGame : Node3D
         _lastLoadYieldTicks = System.Diagnostics.Stopwatch.GetTimestamp();
     }
 
-    /// <summary>Player models known at t=0 (stock default + local pick + bots.txt roster) so
+    /// <summary>Player models known at t=0 (Forge default + local pick + bots.txt roster) so
     /// <see cref="LoadPrewarmer"/> can parse &amp; warm them during map boot.</summary>
     private System.Collections.Generic.HashSet<string> InitialPlayerModelPrewarmSet()
     {
         var models = new System.Collections.Generic.HashSet<string>(System.StringComparer.OrdinalIgnoreCase)
         {
-            "models/player/erebus.iqm",
+            ForgeModels.Default,
         };
         string local = _sharedCvars?.GetString("_cl_playermodel") ?? string.Empty;
         if (!string.IsNullOrEmpty(local))
@@ -1366,7 +1366,7 @@ public sealed partial class NetGame : Node3D
     {
         var skins = new System.Collections.Generic.HashSet<(string Model, int Skin)>
         {
-            ("models/player/erebus.iqm", 0),
+            (ForgeModels.Default, 0),
         };
         string local = _sharedCvars?.GetString("_cl_playermodel") ?? string.Empty;
         int localSkin = _sharedCvars is not null ? Math.Clamp((int)_sharedCvars.GetFloat("_cl_playerskin"), 0, 255) : 0;
@@ -1666,7 +1666,7 @@ public sealed partial class NetGame : Node3D
                 // prewarming all 27 weapons and 10 bot player models would waste ~1.5s of GPU uploads and ~400MB RAM.
                 var editorPlayers = new System.Collections.Generic.HashSet<string>(System.StringComparer.OrdinalIgnoreCase);
                 string localModel = _sharedCvars?.GetString("_cl_playermodel") ?? string.Empty;
-                editorPlayers.Add(!string.IsNullOrEmpty(localModel) ? localModel : "models/player/erebus.iqm");
+                editorPlayers.Add(!string.IsNullOrEmpty(localModel) ? localModel : ForgeModels.Default);
                 _loadPrewarmer.StartMatchModelsAndSounds(warmAllWeapons: false, editorPlayers);
             }
         }
@@ -5262,9 +5262,10 @@ public sealed partial class NetGame : Node3D
                    + $"(r_streamer_prepass {Loaders.AssetSystem.PredecodeParkCap}).");
     }
 
-    /// <summary>The player models this match will warm — the local pick, the stock default, and (hosting) the
-    /// bot roster. Hoisted out of <see cref="PrecacheCombatSoundsAndModelsAsync"/> so the load pre-pass can
-    /// queue them at the START of the weapon phase, giving the workers that whole phase as runway.</summary>
+    /// <summary>The player models this match will warm — the local pick, the Forge default, the characters bots
+    /// wear, and (hosting) the bot roster. Hoisted out of <see cref="PrecacheCombatSoundsAndModelsAsync"/> so the
+    /// load pre-pass can queue them at the START of the weapon phase, giving the workers that whole phase as
+    /// runway.</summary>
     private System.Collections.Generic.HashSet<string> PrecachePlayerModelSet()
     {
         if (IsEditorGametype)
@@ -5273,12 +5274,12 @@ public sealed partial class NetGame : Node3D
             string editorLocal = _sharedCvars?.GetString("_cl_playermodel") ?? string.Empty;
             return new System.Collections.Generic.HashSet<string>(System.StringComparer.OrdinalIgnoreCase)
             {
-                string.IsNullOrEmpty(editorLocal) ? "models/player/erebus.iqm" : editorLocal,
+                string.IsNullOrEmpty(editorLocal) ? ForgeModels.Default : editorLocal,
             };
         }
         var models = new System.Collections.Generic.HashSet<string>(System.StringComparer.OrdinalIgnoreCase)
         {
-            "models/player/erebus.iqm",
+            ForgeModels.Default,
         };
         foreach (string idle in IdleWarmPlayerModels)
             models.Add(idle);
@@ -5524,21 +5525,18 @@ public sealed partial class NetGame : Node3D
     // must still get their idle warm and live player resolution is independent.
     private readonly HashSet<string> _warmedPlayerModels = new(StringComparer.OrdinalIgnoreCase);
 
-    /// <summary>The stock player models the idle warmer warms after load (the local + erebus default are already
-    /// eagerly precached by A3). Warming these in the background means the first sight of another player's chosen
-    /// model doesn't stall building its skeletal IQM + textures.</summary>
+    /// <summary>The built-in Forge characters that bots wear. The load precaches them with the local pick and the
+    /// default (A3); the idle warmer takes any that did not get built then. Warming these in the background means
+    /// the first sight of another player's chosen model doesn't stall building its skeletal IQM + textures.</summary>
     private static readonly string[] IdleWarmPlayerModels =
-    {
-        "models/player/megaerebus.iqm", "models/player/nyx.iqm",
-        "models/player/pyria.iqm", "models/player/seraphina.iqm", "models/player/umbra.iqm",
-    };
+        ForgeModels.BotSlugs.Select(ForgeModels.PathOf).ToArray();
 
     /// <summary>True while this match node has not been shut down or freed and is still in the scene tree.
     /// Checking <see cref="GodotObject.IsInstanceValid"/> first prevents <see cref="ObjectDisposedException"/>
     /// when a <see cref="SceneTreeTimer"/> or background callback fires after the match closes.</summary>
     private bool IsMatchAlive() => !_shutDown && GodotObject.IsInstanceValid(this) && IsInsideTree();
 
-    /// <summary>Spin up the idle-time asset warmer (S3): warm the long tail of sounds + the other stock player
+    /// <summary>Spin up the idle-time asset warmer (S3): warm the long tail of sounds + the other Forge player
     /// models STRICTLY OFF-THREAD and serially (1 unit in flight at a time, matching MenuAssetWarmer's zero-hitch
     /// discipline) so neither OGG container decodes nor skeletal builds / SubViewport PSO passes ever touch or
     /// stall a live gameplay frame (the 114 ms mid-match megaerebus hitch).</summary>
@@ -5661,7 +5659,7 @@ public sealed partial class NetGame : Node3D
                     System.Collections.Generic.Queue<string> texQueue = parsed.Item2;
 
                     // Pace individual 2048^2 texture uploads (1 every 350 ms) instead of blasting all textures
-                    // of 5 unused stock player models back-to-back during active combat (eliminates 800-1560 ms
+                    // of unused player models back-to-back during active combat (eliminates 800-1560 ms
                     // mid-match stream.upload bursts while still warming late-join models seamlessly).
                     void PumpNextTexture()
                     {

@@ -70,10 +70,27 @@ public class ForgeBuiltinsTests
             Assert.False(string.IsNullOrWhiteSpace(c.Name));
             Assert.False(string.IsNullOrWhiteSpace(c.Category));
             Assert.False(string.IsNullOrWhiteSpace(c.Summary));
-            if (!c.IsHighVis)
-                Assert.True(files.Exists(c.Portrait!), c.Slug);
         }
         Assert.Equal(ForgeModels.HighVis, Assert.Single(builtins.All, c => c.IsHighVis).Slug);
+    }
+
+    [Fact]
+    public void EveryCharacterHasAPortraitOfTheSameKind()
+    {
+        using var files = Files();
+        var builtins = ForgeBuiltins.Attach(files)!;
+        Assert.Contains(builtins.All, c => c.IsHighVis);
+        foreach (var c in builtins.All)
+        {
+            Assert.Equal("forge/portraits/" + c.Slug + ".webp", c.Portrait);
+            Assert.True(File.Exists(Path.Combine(TestPaths.CorePk3Dir, c.Portrait!)), c.Slug);
+            byte[] webp = files.ReadBytes(c.Portrait!);
+            Assert.Equal("RIFF", Encoding.ASCII.GetString(webp, 0, 4));
+            // The extended header: the only one that can say a lossy picture has a clear background.
+            Assert.Equal("WEBPVP8X", Encoding.ASCII.GetString(webp, 8, 8));
+            Assert.True((webp[20] & 0x10) != 0, c.Slug + " has no transparency");
+            Assert.Equal((288, 288 * 288), (Flat(webp).Size, Flat(webp).Grey.Length));
+        }
     }
 
     [Theory]

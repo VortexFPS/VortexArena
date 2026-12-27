@@ -221,6 +221,27 @@ public sealed class VirtualFileSystem : IDisposable
     /// </summary>
     public bool IsModPackFile(string vpath) => FindMount(AssetPaths.Normalize(vpath)) is ModPackMount;
 
+    /// <summary>
+    /// Locate the highest-priority mounted pack or directory that provides <paramref name="vpath"/>
+    /// (DP <c>which &lt;filename&gt;</c>). Returns false when the file is not present in the search path.
+    /// </summary>
+    public bool TryLocate(string vpath, out string sourcePath)
+    {
+        if (string.IsNullOrWhiteSpace(vpath))
+        {
+            sourcePath = string.Empty;
+            return false;
+        }
+        IMount? mount = FindMount(AssetPaths.Normalize(vpath));
+        if (mount is null)
+        {
+            sourcePath = string.Empty;
+            return false;
+        }
+        sourcePath = mount.SourcePath;
+        return true;
+    }
+
     private int ReplaceModPacksLocked(IEnumerable<ModPackMount> packs)
     {
         List<ModPackMount> old = _mounts.OfType<ModPackMount>().ToList();

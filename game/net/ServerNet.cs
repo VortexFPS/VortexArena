@@ -204,6 +204,9 @@ public sealed class ServerNet : IDisposable
 
     // --- master-server registration (server browser): periodic heartbeat + answer getinfo probes ---
     private MasterServerLink? _master;
+
+    /// <summary>UDP port bound for out-of-band queries and rcon, or null if no OOB listener is active.</summary>
+    public int? RconPort => _master?.LocalEndPoint.Port;
     // DS-7: the modern announce lane (HTTPS to Conductor), running alongside the dpmaster heartbeat above.
     // Null until EnableMasterAnnounce. Its Tick only compares a clock and hands a value snapshot to a worker,
     // so it is safe on the pump thread; nothing here ever waits on the network.

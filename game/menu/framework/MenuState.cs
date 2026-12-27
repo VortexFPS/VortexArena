@@ -256,11 +256,14 @@ public static class MenuState
         // because this is where the VFS lives and the command needs nothing from the Godot front-end — so the
         // one registration serves a console line, a bind, and a server.cfg alike.
         _interp.RegisterCommand("fs_rescan",
-            _ => VortexArena.Common.Diagnostics.Log.Help(RescanContent()));
+            _ => VortexArena.Common.Diagnostics.Log.Help(RescanContent()),
+            "rescan mounted .pk3/.pk3dir content directories without restarting");
 
         // The default F11 bind reaches the shared console interpreter directly. This is a Vortex menu command.
-        _interp.RegisterCommand("menu_showbotpolicies", _ => MenuCommand.Run("menu_showbotpolicies"));
-        _interp.RegisterCommand("menu_showplayerforge", _ => MenuCommand.Run("menu_showplayerforge"));
+        _interp.RegisterCommand("menu_showbotpolicies", _ => MenuCommand.Run("menu_showbotpolicies"),
+            "open the Bot Policies dialog");
+        _interp.RegisterCommand("menu_showplayerforge", _ => MenuCommand.Run("menu_showplayerforge"),
+            "open the Player Forge character dialog");
         _interp.RegisterCommand("keybind_preset", argv =>
         {
             if (argv.Count < 2)
@@ -787,7 +790,7 @@ public static class MenuState
     }
 
     // DP Host_SaveConfig guards: skip automated runs and sessions that never booted the config chain.
-    private static bool CanSaveConfig() => _booted && _cvars is not null && ConfigSaveSuppressedBy is null;
+    internal static bool CanSaveConfig() => _booted && _cvars is not null && ConfigSaveSuppressedBy is null;
 
     private static string SerializeConfig(bool forExec)
     {

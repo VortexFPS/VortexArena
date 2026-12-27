@@ -244,6 +244,44 @@ public static class RconProtocol
     /// <summary>Client: build a <c>getchallenge</c> request.</summary>
     public static byte[] BuildGetChallenge() => Concat(Oob, Encoding.UTF8.GetBytes("getchallenge"));
 
+    /// <summary>
+    /// Client: parse a server rcon reply datagram (<c>\xFF\xFF\xFF\xFFn&lt;output&gt;</c>). Returns false for
+    /// non-rcon OOB packets or short/non-OOB datagrams.
+    /// </summary>
+    public static bool TryParseResponse(ReadOnlySpan<byte> datagram, out string text)
+    {
+        text = string.Empty;
+        if (datagram.Length < 5
+            || datagram[0] != 0xFF || datagram[1] != 0xFF || datagram[2] != 0xFF || datagram[3] != 0xFF
+            || datagram[4] != (byte)'n')
+            return false;
+        text = Encoding.UTF8.GetString(datagram.Slice(5));
+        return true;
+    }
+
+    /// <summary>
+    /// Client: parse a server challenge reply (<c>\xFF\xFF\xFF\xFFchallenge &lt;token&gt;</c>). Returns false if
+    /// the datagram is not a challenge reply or carries an empty token.
+    /// </summary>
+    public static bool TryParseChallengeReply(ReadOnlySpan<byte> datagram, out string challenge)
+    {
+        challenge = string.Empty;
+        if (datagram.Length < 4
+            || datagram[0] != 0xFF || datagram[1] != 0xFF || datagram[2] != 0xFF || datagram[3] != 0xFF)
+            return false;
+        ReadOnlySpan<byte> payload = datagram.Slice(4);
+        const string prefix = "challenge ";
+        if (!StartsWithAscii(payload, prefix))
+            return false;
+        string rest = Encoding.UTF8.GetString(payload.Slice(prefix.Length)).TrimEnd('\0', '\r', '\n', ' ', '\t');
+        int sp = rest.IndexOfAny(new[] { ' ', '\t', '\r', '\n', '\0' });
+        string token = sp < 0 ? rest : rest.Substring(0, sp);
+        if (token.Length == 0)
+            return false;
+        challenge = token;
+        return true;
+    }
+
     // ---- helpers ----
 
     private static bool StartsWithAscii(ReadOnlySpan<byte> payload, string ascii)

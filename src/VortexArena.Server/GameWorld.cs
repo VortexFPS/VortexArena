@@ -2482,6 +2482,8 @@ public sealed class GameWorld
             PlayerStats.GameReport(finished: false, Clients.Players, Time, Teamplay.IsTeamGame);
 
         Services.CvarsImpl.Changed -= OnServerCvarChanged;
+        // QC SV_Shutdown (server/world.qc): restore settemp overrides so per-map temporary cvars don't leak.
+        SettempCvars.Restore(Services.Cvars);
         foreach (var (name, value) in _originalMapMatchCvars)
             Services.Cvars.Set(name, value);
         _originalMapMatchCvars.Clear();
@@ -4899,6 +4901,12 @@ public sealed class GameWorld
 
         // QC: endmatch / negative timelimit ends the match immediately (handled by EndMatch elsewhere); a
         // positive timelimit is offset by game_starttime so it counts from the real match start.
+        if (Cvars.Bool("_endmatch"))
+        {
+            Cvars.Set("_endmatch", "0");
+            EndMatch();
+            return;
+        }
         if (timelimit > 0f)
             timelimit += GameStartTime;
 
@@ -5415,11 +5423,12 @@ public sealed class GameWorld
         ApplyMapChange(string.IsNullOrEmpty(next) ? MapName : next);
     }
 
-    /// <summary>Apply the chosen next map (QC Map_Goto): mark it recent + route it to the host's changelevel.</summary>
+    /// <summary>Apply the chosen next map (QC Map_Goto): restore settemp cvars, mark recent, and route to changelevel.</summary>
     private void ApplyMapChange(string map)
     {
         _mapChangeApplied = true;
         SelectedNextMap = map;
+        SettempCvars.Restore(Services.Cvars);
         if (!string.IsNullOrEmpty(map))
         {
             Rotation.MarkAsRecent(map);

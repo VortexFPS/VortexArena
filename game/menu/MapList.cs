@@ -59,10 +59,23 @@ public static class MapList
     /// <summary>
     /// The installed maps that support <paramref name="gametype"/> — QC <c>MapInfo_CheckMap</c>'s filter, the
     /// one <c>getlsmaps()</c> applies. Native maps without sidecars derive support from their entities.
-    /// Empty/blank <paramref name="gametype"/> means "no filter".
+    /// Empty/blank, <c>all</c>, or <c>*</c> <paramref name="gametype"/> means "no filter".
     /// </summary>
     public static IReadOnlyList<string> ForGametype(string? gametype, ICvarService? cvars = null, bool inMenu = false)
-        => MapInfoCache.Catalog.ForGametype(Installed(MenuState.Vfs), gametype, cvars ?? MenuState.Cvars, inMenu);
+    {
+        string? normalized = NormalizeGametypeFilter(gametype);
+        return MapInfoCache.Catalog.ForGametype(Installed(MenuState.Vfs), normalized, cvars ?? MenuState.Cvars, inMenu);
+    }
+
+    private static string? NormalizeGametypeFilter(string? gametype)
+    {
+        if (string.IsNullOrWhiteSpace(gametype))
+            return null;
+        string trimmed = gametype.Trim();
+        if (trimmed == "*" || trimmed.Equals("all", StringComparison.OrdinalIgnoreCase))
+            return null;
+        return VortexArena.Common.Gameplay.GameTypes.ByName(trimmed)?.NetName ?? trimmed.ToLowerInvariant();
+    }
 
     /// <summary>
     /// QC <c>getlsmaps()</c>'s reply line for the maps installed HERE: <c>^7Maps available (N): </c> followed by
@@ -73,6 +86,31 @@ public static class MapList
     public static string LsmapsReply(string? gametype, ICvarService? cvars = null)
     {
         return Server.CommandReplies.FormatMapCatalog(ForGametype(gametype, cvars));
+    }
+
+    /// <summary>
+    /// Offline counterpart of <see cref="Server.CommandReplies.GetMaplist"/>: format <c>g_maplist</c> when set,
+    /// or every installed map supporting the configured gametype when <c>g_maplist</c> is empty.
+    /// </summary>
+    public static string OfflineMaplistReply(ICvarService? cvars = null)
+    {
+        ICvarService store = cvars ?? MenuState.Cvars;
+        string raw = store.GetString("g_maplist");
+        if (!string.IsNullOrWhiteSpace(raw))
+            return VortexArena.Engine.Console.ConsoleCommands.FormatMaplistCvar(store);
+
+        string mode = MapInfoBackend.ConfiguredGametype(store);
+        IReadOnlyList<string> maps = ForGametype(mode, store);
+        if (maps.Count == 0)
+            return "^7Map list is empty";
+
+        var sb = new System.Text.StringBuilder();
+        for (int i = 0; i < maps.Count; i++)
+        {
+            if (i > 0) sb.Append(' ');
+            sb.Append((i % 2) == 0 ? "^3" : "^2").Append(maps[i]);
+        }
+        return $"^7Maps in list ({maps.Count}, all {mode} maps — g_maplist is unset): {sb}";
     }
 
     /// <summary>QC <c>LSMAPS_MAX</c> (server/command/getreplies.qc): the cap on how many maps one reply lists,

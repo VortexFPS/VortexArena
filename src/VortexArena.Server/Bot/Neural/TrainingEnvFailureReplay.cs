@@ -26,6 +26,8 @@ public sealed partial class TrainingEnv
     private readonly string[] _replayRingOpeningObs = new string[FailureReplayRingCapacity];
     private readonly string[] _replayRingMaps = new string[FailureReplayRingCapacity];
     private readonly ReplayScenario?[] _replayRingScenarios = new ReplayScenario?[FailureReplayRingCapacity];
+    private readonly string?[] _replayRingParentKeys = new string?[FailureReplayRingCapacity];
+    private readonly string?[] _replayRingPerturbations = new string?[FailureReplayRingCapacity];
     private int _replayRingHead;
     private int _replayRingCount;
     private long _replayEventSequence;
@@ -72,6 +74,8 @@ public sealed partial class TrainingEnv
         public string LastOpeningObsSha256 = "";
         public ReplayScenario? LastCapturedScenario;
         public string ReplayTicketId = "";
+        public string? ReplayParentKey;
+        public string? ReplayPerturbation;
         public byte ReplaySourceKind;
         public byte ReplayRequestedSubtype;
         public byte ReplayRealizedSubtype;
@@ -109,6 +113,8 @@ public sealed partial class TrainingEnv
                 int idx = (_replayRingHead + i) % FailureReplayRingCapacity;
                 _replayRing[idx].Occupied = false;
                 _replayRingScenarios[idx] = null;
+                _replayRingParentKeys[idx] = null;
+                _replayRingPerturbations[idx] = null;
             }
             _replayRingHead = 0;
             _replayRingCount = 0;
@@ -145,10 +151,14 @@ public sealed partial class TrainingEnv
                 FailureLeg: slot.FailureLeg,
                 FailurePhase: slot.FailurePhase,
                 FailedRecoveries: slot.FailedRecoveries,
-                Scenario: _replayRingScenarios[idx]));
+                Scenario: _replayRingScenarios[idx],
+                ParentKey: _replayRingParentKeys[idx],
+                Perturbation: _replayRingPerturbations[idx]));
 
             slot.Occupied = false;
             _replayRingScenarios[idx] = null;
+            _replayRingParentKeys[idx] = null;
+            _replayRingPerturbations[idx] = null;
         }
         _replayRingHead = 0;
         _replayRingCount = 0;
@@ -247,6 +257,8 @@ public sealed partial class TrainingEnv
         _replayRingScenarioKeys[slotIdx] = a.LastScenarioKey;
         _replayRingOpeningObs[slotIdx] = a.LastOpeningObsSha256;
         _replayRingMaps[slotIdx] = _currentMap?.Name ?? "";
+        _replayRingParentKeys[slotIdx] = a.ReplayParentKey;
+        _replayRingPerturbations[slotIdx] = a.ReplayPerturbation;
         // Only attach the full ReplayScenario snapshot when the episode was freshly drawn (not already known by key)
         // or failed, keeping outbox compact while guaranteeing every new failure is replayable.
         _replayRingScenarios[slotIdx] = a.ReplaySourceKind is (byte)ReplaySource.FreshOrdinary or (byte)ReplaySource.FreshHard
@@ -394,6 +406,7 @@ public sealed partial class TrainingEnv
                 ReplayTicketsAccepted++;
                 if (TryReconstructScenarioInternal(ticket.Scenario, observations, allowEvalManifest: false,
                     ticketId: ticket.TicketId, sourceKind: ticket.Source, requestedSubtype: ticket.RequestedSubtype,
+                    parentKey: ticket.ParentKey, perturbation: ticket.Perturbation,
                     out string? verifyErr))
                 {
                     ReplayTicketsReplayed++;
@@ -415,6 +428,8 @@ public sealed partial class TrainingEnv
         ReplaySource source;
         ReplayHardSubtype requestedSubtype;
         string ticketId;
+        string? parentKey = null;
+        string? perturbation = null;
         int scenarioSeed, botSeed, spawnSeed;
 
         if (ticket is not null)
@@ -423,6 +438,8 @@ public sealed partial class TrainingEnv
             source = (ReplaySource)ticket.Source;
             requestedSubtype = (ReplayHardSubtype)ticket.RequestedSubtype;
             ticketId = ticket.TicketId;
+            parentKey = ticket.ParentKey;
+            perturbation = ticket.Perturbation;
             scenarioSeed = ticket.ScenarioSeed != 0 ? ticket.ScenarioSeed : _replaySchedulerRng.Next(1, int.MaxValue);
             botSeed = ticket.BotSeed != 0 ? ticket.BotSeed : _replaySchedulerRng.Next(1, int.MaxValue);
             spawnSeed = ticket.SpawnSeed != 0 ? ticket.SpawnSeed : _replaySchedulerRng.Next(1, int.MaxValue);
@@ -440,7 +457,7 @@ public sealed partial class TrainingEnv
         }
 
         ResetFreshReplayableEpisode(observations, scenarioSeed, botSeed, spawnSeed,
-            ticketId, (byte)source, requestedSubtype);
+            ticketId, (byte)source, requestedSubtype, parentKey, perturbation);
     }
 
     private void ResetFreshReplayableEpisode(
@@ -450,7 +467,9 @@ public sealed partial class TrainingEnv
         int spawnSeed,
         string ticketId,
         byte sourceKind,
-        ReplayHardSubtype requestedSubtype)
+        ReplayHardSubtype requestedSubtype,
+        string? parentKey = null,
+        string? perturbation = null)
     {
         var scenarioRng = new Random(scenarioSeed);
         _activeScenarioSeed = scenarioSeed;
@@ -470,7 +489,8 @@ public sealed partial class TrainingEnv
         {
             BootValidatedCtfWorldDeterministic(observations, scenarioRng, botSeed, spawnSeed,
                 requestedSubtype, out realizedSubtype);
-            FinalizeCapturedReplayEpisode(observations, ticketId, sourceKind, (byte)requestedSubtype, (byte)realizedSubtype);
+            FinalizeCapturedReplayEpisode(observations, ticketId, sourceKind, (byte)requestedSubtype, (byte)realizedSubtype,
+                parentKey, perturbation);
             return;
         }
 
@@ -531,7 +551,8 @@ public sealed partial class TrainingEnv
             AttachCombatTelemetry();
 
         SpawnSingleReplayableAgentAndSettle(observations, scenarioRng, requestedSubtype, out realizedSubtype);
-        FinalizeCapturedReplayEpisode(observations, ticketId, sourceKind, (byte)requestedSubtype, (byte)realizedSubtype);
+        FinalizeCapturedReplayEpisode(observations, ticketId, sourceKind, (byte)requestedSubtype, (byte)realizedSubtype,
+            parentKey, perturbation);
     }
 
     private void BootFreshRealMapWorld(
@@ -690,7 +711,9 @@ public sealed partial class TrainingEnv
         _replayForcedHardSubtype = requestedSubtype;
         try
         {
-            _agents.Add(SpawnAgent(0));
+            Agent spawned = SpawnAgent(0);
+            spawned.Brain.NeuralSuspended = true;
+            _agents.Add(spawned);
 
             float tickSec = TickSeconds;
             for (int t = 0; t < 2; t++) _world.Frame(tickSec);
@@ -770,7 +793,9 @@ public sealed partial class TrainingEnv
         string ticketId,
         byte sourceKind,
         byte requestedSubtype,
-        byte realizedSubtype)
+        byte realizedSubtype,
+        string? parentKey = null,
+        string? perturbation = null)
     {
         Agent a = _agents[0];
         _activeRouteKind = realizedSubtype;
@@ -783,6 +808,8 @@ public sealed partial class TrainingEnv
         a.LastScenarioKey = key;
         a.LastOpeningObsSha256 = obsSha;
         a.ReplayTicketId = ticketId;
+        a.ReplayParentKey = parentKey;
+        a.ReplayPerturbation = perturbation;
         a.ReplaySourceKind = sourceKind;
         a.ReplayRequestedSubtype = requestedSubtype;
         a.ReplayRealizedSubtype = realizedSubtype;
@@ -800,8 +827,7 @@ public sealed partial class TrainingEnv
         a.LastOpeningObsSha256 = obsSha;
         if (_currentMap is not null)
         {
-            if (string.IsNullOrEmpty(_activeConfigSha256))
-                _activeConfigSha256 = ComputeActiveConfigSha256();
+            _activeConfigSha256 = ComputeActiveConfigSha256();
             _activeScenarioSeed = _cfg.Seed;
             _activeBotSeed = 1;
             _activeSpawnSeed = 0x5EED;
@@ -840,9 +866,25 @@ public sealed partial class TrainingEnv
             ammo[i] = p.GetResource(FailureReplayJson.VersionedAmmoOrder[i]);
 
         float readyIn = MathF.Max(0f, st.AttackFinished - _world.Time);
+        int switchId = p.SwitchWeaponId >= 0 ? p.SwitchWeaponId : st.SwitchWeaponId;
+        float nextThinkIn = 0f;
+        ReplayWeaponThinkKind thinkKind = ReplayWeaponThinkKind.None;
+        if (st.WeaponThink is not null)
+        {
+            nextThinkIn = MathF.Max(0f, st.WeaponNextThink - _world.Time);
+            thinkKind = st.Reloading
+                ? ReplayWeaponThinkKind.FinishReload
+                : st.State switch
+                {
+                    WeaponFireState.Raise => ReplayWeaponThinkKind.BecomeReady,
+                    WeaponFireState.Drop => ReplayWeaponThinkKind.BecomeClear,
+                    WeaponFireState.InUse => ReplayWeaponThinkKind.FinishInUse,
+                    _ => ReplayWeaponThinkKind.BecomeReady,
+                };
+        }
         return new RWeapon(
             CurrentId: st.CurrentWeaponId,
-            SwitchId: st.SwitchWeaponId,
+            SwitchId: switchId,
             OwnedIds: owned.ToArray(),
             Ammo: ammo,
             Health: p.Health,
@@ -851,7 +893,9 @@ public sealed partial class TrainingEnv
             AttackReadyIn: readyIn,
             Reloading: st.Reloading,
             Permit: permit,
-            PermitFlipStep: permitFlipStep);
+            PermitFlipStep: permitFlipStep,
+            NextThinkIn: nextThinkIn,
+            ThinkKind: (byte)thinkKind);
     }
 
     private ReplayScenario BuildScenarioSnapshot(Agent a, string openingObsSha256)
@@ -1059,6 +1103,8 @@ public sealed partial class TrainingEnv
             ticketId: $"replay-{_episodeIndex}",
             sourceKind: (byte)ReplaySource.PrioritizedFailure,
             requestedSubtype: scenario.RouteKind,
+            parentKey: null,
+            perturbation: null,
             out failureReason);
     }
 
@@ -1069,9 +1115,28 @@ public sealed partial class TrainingEnv
         string ticketId,
         byte sourceKind,
         byte requestedSubtype,
+        string? parentKey,
+        string? perturbation,
         out string? mismatchReason)
     {
         mismatchReason = null;
+
+        // R6: Strict runtime config/step/checksum integrity checks BEFORE mutating world state.
+        if (scenario.MaxSteps != _cfg.MaxSteps)
+        {
+            mismatchReason = $"maxSteps mismatch (saved={scenario.MaxSteps}, live={_cfg.MaxSteps})";
+            return false;
+        }
+        if (scenario.TicksPerStep != _cfg.TicksPerStep)
+        {
+            mismatchReason = $"ticksPerStep mismatch (saved={scenario.TicksPerStep}, live={_cfg.TicksPerStep})";
+            return false;
+        }
+        if (string.IsNullOrEmpty(scenario.OpeningObsSha256) || !FailureReplayJson.IsLowerHex(scenario.OpeningObsSha256, 64))
+        {
+            mismatchReason = "openingObsSha256 is null, empty, or invalid (must be 64 lowercase hex chars)";
+            return false;
+        }
 
         // Re-validate map name & BSP digest immediately before Prepare (R4.2).
         if (!allowEvalManifest)
@@ -1125,6 +1190,20 @@ public sealed partial class TrainingEnv
             gameType: gameType,
             botSeed: scenario.BotSeed,
             spawnSeed: scenario.SpawnSeed);
+
+        // R6: Recompute live ConfigSha256 from active runtime config (NEVER copy scenario.ConfigSha256 blindly!).
+        string liveConfigSha = ComputeActiveConfigSha256();
+        _activeConfigSha256 = liveConfigSha;
+        if (!string.Equals(liveConfigSha, scenario.ConfigSha256, StringComparison.OrdinalIgnoreCase))
+        {
+            mismatchReason = $"configSha256 mismatch (saved={scenario.ConfigSha256}, live={liveConfigSha})";
+            return false;
+        }
+        if (!string.Equals(FailureReplayJson.FloatBitsHex(TickSeconds), FailureReplayJson.FloatBitsHex(scenario.TickSeconds), StringComparison.Ordinal))
+        {
+            mismatchReason = $"tickSeconds mismatch (saved={scenario.TickSeconds:R}, live={TickSeconds:R})";
+            return false;
+        }
 
         if (_cfg.Stage is CourseGenerator.Stage.CombatTraversal or CourseGenerator.Stage.RealCtf)
             AttachCombatTelemetry();
@@ -1183,7 +1262,9 @@ public sealed partial class TrainingEnv
         if (!InstallReconstructedObjectiveState(a, scenario, out mismatchReason))
             return false;
 
-        // Warm-up 2 ticks so BotPopulation.SyncNeuralLocomotors attaches locomotors.
+        // Warm-up 2 ticks with neutral idle input so BotPopulation.SyncNeuralLocomotors attaches locomotors
+        // without evaluating any neural policy or mutating duck/weapon state.
+        a.Brain.NeuralSuspended = true;
         float tickSec = TickSeconds;
         for (int t = 0; t < 2; t++) _world.Frame(tickSec);
 
@@ -1234,6 +1315,7 @@ public sealed partial class TrainingEnv
         // Reset brain/locomotor and restore exact final view & velocity once.
         a.Brain.Aim.ViewAngles = a.Player.ViewAngles;
         a.Brain.ResetForNewEpisode(_world.Time);
+        a.Loco.ExcludeProStrafe = _cfg.Stage == CourseGenerator.Stage.ArrivalHold;
         a.Loco.Reset(a.Player, _world.Time);
         a.Loco.SnapGoal(a.Target);
 
@@ -1293,7 +1375,6 @@ public sealed partial class TrainingEnv
         _activeBotSeed = scenario.BotSeed;
         _activeSpawnSeed = scenario.SpawnSeed;
         _activeRouteKind = scenario.RouteKind;
-        _activeConfigSha256 = scenario.ConfigSha256;
 
         if (!VerifyReconstructedState(a, scenario, liveObsSha, out mismatchReason))
             return false;
@@ -1303,6 +1384,8 @@ public sealed partial class TrainingEnv
         a.LastScenarioKey = key;
         a.LastOpeningObsSha256 = liveObsSha;
         a.ReplayTicketId = ticketId;
+        a.ReplayParentKey = parentKey;
+        a.ReplayPerturbation = perturbation;
         a.ReplaySourceKind = sourceKind;
         a.ReplayRequestedSubtype = requestedSubtype;
         a.ReplayRealizedSubtype = scenario.RouteKind;
@@ -1505,8 +1588,9 @@ public sealed partial class TrainingEnv
         p.Health = w.Health;
         p.SetResource(ResourceType.Armor, w.Armor);
 
-        if ((uint)w.CurrentId < (uint)regCount)
-            Inventory.SwitchWeapon(p, Weapons.ById(w.CurrentId));
+        int targetSwitchId = w.SwitchId >= 0 ? w.SwitchId : w.CurrentId;
+        if ((uint)targetSwitchId < (uint)regCount)
+            Inventory.SwitchWeapon(p, Weapons.ById(targetSwitchId));
 
         WeaponSlotState st = p.WeaponState(new WeaponSlot(0));
         st.CurrentWeaponId = w.CurrentId;
@@ -1515,9 +1599,56 @@ public sealed partial class TrainingEnv
         st.State = (WeaponFireState)w.SlotState;
         st.AttackFinished = w.AttackReadyIn > 0f ? now + w.AttackReadyIn : 0f;
         st.Reloading = w.Reloading;
-        st.WeaponNextThink = 0f;
-        st.WeaponThink = null;
-        p.ActiveWeaponId = w.CurrentId;
+
+        if ((uint)w.CurrentId < (uint)regCount)
+        {
+            Weapon curWep = Weapons.ById(w.CurrentId);
+            if ((curWep.SpawnFlags & WeaponFlags.Reloadable) != 0 && curWep.ReloadingAmmo() != 0f)
+            {
+                curWep.SeedClipIfFresh(st, curWep.RegistryId);
+                st.ClipLoad = Weapon.GetWeaponLoad(st, curWep.RegistryId);
+                st.ClipSize = (int)curWep.ReloadingAmmo();
+            }
+            else
+            {
+                st.ClipLoad = st.ClipSize = 0;
+            }
+        }
+
+        switch ((ReplayWeaponThinkKind)w.ThinkKind)
+        {
+            case ReplayWeaponThinkKind.BecomeReady:
+                st.WeaponNextThink = now + MathF.Max(0f, w.NextThinkIn);
+                st.WeaponThink = static (pl, sl) => pl.WeaponState(sl).State = WeaponFireState.Ready;
+                break;
+            case ReplayWeaponThinkKind.BecomeClear:
+                st.WeaponNextThink = now + MathF.Max(0f, w.NextThinkIn);
+                st.WeaponThink = static (pl, sl) => pl.WeaponState(sl).State = WeaponFireState.Clear;
+                break;
+            case ReplayWeaponThinkKind.FinishInUse:
+                st.WeaponNextThink = now + MathF.Max(0f, w.NextThinkIn);
+                st.WeaponThink = static (pl, sl) =>
+                {
+                    WeaponSlotState s2 = pl.WeaponState(sl);
+                    if (s2.State == WeaponFireState.InUse)
+                        s2.State = WeaponFireState.Ready;
+                };
+                break;
+            case ReplayWeaponThinkKind.FinishReload:
+                st.WeaponNextThink = now + MathF.Max(0f, w.NextThinkIn);
+                st.WeaponThink = static (pl, sl) =>
+                {
+                    Weapon? wpn = Inventory.CurrentWeapon(pl);
+                    wpn?.WReloadedAndReady(pl, sl);
+                };
+                break;
+            default:
+                st.WeaponNextThink = 0f;
+                st.WeaponThink = null;
+                break;
+        }
+
+        p.ActiveWeaponId = targetSwitchId;
         p.SwitchWeaponId = w.SwitchId;
     }
 
@@ -1635,10 +1766,24 @@ public sealed partial class TrainingEnv
                 return false;
             }
         }
-        if (!string.IsNullOrEmpty(expected.OpeningObsSha256)
-            && !string.Equals(liveObsSha, expected.OpeningObsSha256, StringComparison.OrdinalIgnoreCase))
+        if (expected.MaxSteps != _cfg.MaxSteps)
         {
-            reason = $"openingObsSha256 mismatch (expected={expected.OpeningObsSha256[..12]}, live={liveObsSha[..12]})";
+            reason = $"maxSteps mismatch (expected={expected.MaxSteps}, live={_cfg.MaxSteps})";
+            return false;
+        }
+        if (!string.Equals(_activeConfigSha256, expected.ConfigSha256, StringComparison.OrdinalIgnoreCase))
+        {
+            reason = $"configSha256 mismatch (expected={expected.ConfigSha256}, live={_activeConfigSha256})";
+            return false;
+        }
+        if (string.IsNullOrEmpty(expected.OpeningObsSha256))
+        {
+            reason = "openingObsSha256 is null or empty";
+            return false;
+        }
+        if (!string.Equals(liveObsSha, expected.OpeningObsSha256, StringComparison.OrdinalIgnoreCase))
+        {
+            reason = $"openingObsSha256 mismatch (expected={expected.OpeningObsSha256[..Math.Min(12, expected.OpeningObsSha256.Length)]}, live={liveObsSha[..Math.Min(12, liveObsSha.Length)]})";
             return false;
         }
         return true;

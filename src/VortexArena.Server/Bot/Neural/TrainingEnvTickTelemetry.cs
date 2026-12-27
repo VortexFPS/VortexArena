@@ -94,7 +94,12 @@ public sealed partial class TrainingEnv
         long Drill3sCount,
         double Drill3sSum,
         long Drill5sCount,
-        double Drill5sSum);
+        double Drill5sSum,
+        double[] XySpeedBinEdges,
+        double[] OrdSpeedBinEdges,
+        double[] GazeBinEdges,
+        double[] YawRateBinEdges,
+        double[] YawAccelBinEdges);
 
     /// <summary>Structured per-episode diagnostic record written by <c>--episode-json</c> (Wave 11 F1 + Wave 15 D1/F5).</summary>
     public readonly record struct EpisodeTelemetryRecord(
@@ -420,6 +425,36 @@ public sealed partial class TrainingEnv
             GazeBins: (long[])_gazeHist.Clone(),
             YawRateBins: (long[])_yawRateHist.Clone(),
             YawAccelBins: (long[])_yawAccelHist.Clone());
+
+        public static double[] BuildGazeBinEdges()
+        {
+            var edges = new double[GazeBins + 1];
+            for (int i = 0; i <= GazeBins; i++)
+                edges[i] = i * 0.25;
+            return edges;
+        }
+
+        public static double[] BuildYawRateBinEdges()
+        {
+            var edges = new double[YawRateTotalBins + 1];
+            for (int i = 0; i <= YawRateFineBins; i++)
+                edges[i] = i * 2.0;
+            for (int i = 1; i <= YawRateCoarseBins; i++)
+                edges[YawRateFineBins + i] = 2000.0 + i * 50.0;
+            edges[YawRateTotalBins] = 12000.0;
+            return edges;
+        }
+
+        public static double[] BuildYawAccelBinEdges()
+        {
+            var edges = new double[YawAccelTotalBins + 1];
+            for (int i = 0; i <= YawAccelFineBins; i++)
+                edges[i] = i * 20.0;
+            for (int i = 1; i <= YawAccelCoarseBins; i++)
+                edges[YawAccelFineBins + i] = 6000.0 + i * 100.0;
+            edges[YawAccelTotalBins] = 30000.0;
+            return edges;
+        }
     }
 
     // ---- Wave 11 F1 + Wave 15 F5 tick-level accumulators (preallocated, zero per-tick allocs) ----
@@ -515,7 +550,23 @@ public sealed partial class TrainingEnv
             Drill3sCount: _drill3sCount,
             Drill3sSum: _drill3sSum,
             Drill5sCount: _drill5sCount,
-            Drill5sSum: _drill5sSum);
+            Drill5sSum: _drill5sSum,
+            XySpeedBinEdges: BuildSpeedBinEdges(),
+            OrdSpeedBinEdges: BuildSpeedBinEdges(),
+            GazeBinEdges: CameraAccumulator.BuildGazeBinEdges(),
+            YawRateBinEdges: CameraAccumulator.BuildYawRateBinEdges(),
+            YawAccelBinEdges: CameraAccumulator.BuildYawAccelBinEdges());
+    }
+
+    private static double[] BuildSpeedBinEdges()
+    {
+        var edges = new double[SpeedTotalBins + 1];
+        for (int i = 0; i <= SpeedFineBins; i++)
+            edges[i] = i * 2.0;
+        for (int i = 1; i <= SpeedCoarseBins; i++)
+            edges[SpeedFineBins + i] = 2000.0 + i * 20.0;
+        edges[SpeedTotalBins] = 6000.0;
+        return edges;
     }
 
     private sealed partial class Agent

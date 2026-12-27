@@ -313,6 +313,10 @@ public sealed partial class TrainingEnv
     public TrainingEnv(Config cfg)
     {
         ValidateStageAgentCount(cfg.Stage, cfg.Agents);
+        bool replayConfigured = !string.IsNullOrWhiteSpace(cfg.FailureReplayDir)
+            || ReadTrainingCvar("bot_neural_failure_replay", 0f) != 0f;
+        if (replayConfigured && cfg.Agents != 1)
+            throw new InvalidOperationException("failure replay requires single learner (agents=1)");
         _cfg = cfg;
         _rng = new Random(cfg.Seed);
     }
@@ -463,6 +467,8 @@ public sealed partial class TrainingEnv
 
         _episodeIndex++;
         ClearCycleStats();
+        if (_cfg.BenchMode)
+            SpawnSystem.Reseed(unchecked(_cfg.Seed * 7919 + _episodeIndex * 97 + 0x5EED));
 
         // Wave 15 §2: Dedicated generated speed exercises for explicitly designated S1/S2 hosts only.
         bool speedDrills = ReadTrainingCvar("bot_neural_speed_drills", 0f) != 0f
@@ -895,6 +901,8 @@ public sealed partial class TrainingEnv
             }
             a.Loco.UseExternalAction = _evalPolicy is null;
             a.Loco.DeferObservationBuild = _evalPolicy is null;
+            if (_cfg.BenchMode)
+                a.Brain.ReseedForEpisode(unchecked(_cfg.Seed * 7919 + _episodeIndex * 31 + a.Index + 1));
 
             ConfigureAgentForFreshEpisode(a, useSharedEpisodeRoute: false, respawnPlayer: false);
         }
@@ -1003,7 +1011,14 @@ public sealed partial class TrainingEnv
     {
         _agents.Clear();
         for (int i = 0; i < _cfg.Agents; i++)
-            _agents.Add(SpawnAgent(i));
+        {
+            Agent spawned = SpawnAgent(i);
+            // Suppress evaluated policy actions during the 2 pre-placement settle frames (feed neutral idle
+            // input only) so every policy sees the exact same deterministic opening state, scenario_id,
+            // and opening_obs_sha256 without policy-dependent ducking or weapon switches.
+            spawned.Brain.NeuralSuspended = true;
+            _agents.Add(spawned);
+        }
 
         // Two frames at the world's real tick rate so BotPopulation.SyncNeuralLocomotors attaches locomotors.
         float tickSec = TickSeconds;
@@ -1368,17 +1383,52 @@ public sealed partial class TrainingEnv
             _world.PlayerStats.BeginAlivetime(a.Player, _world.Time);
         }
 
-        // Reset weapon slot timers/state cleanly and grant stage loadout.
+        // Reset weapon slot timers, clip/reload store, and per-weapon scratch cleanly before granting stage loadout
+        // so reused worlds never leak prior-episode clip/reload state into paired openings or ChooseWeapon().
         WeaponSlotState st = a.Player.WeaponState(new WeaponSlot(0));
         st.AttackFinished = 0f;
         st.WeaponNextThink = 0f;
         st.WeaponThink = null;
         st.Reloading = false;
         st.State = WeaponFireState.Ready;
+        st.ClipLoad = 0;
+        st.ClipSize = 0;
+        st.OldClipLoad = 0;
+        if (st.WeaponLoad.Length > 0)
+            Array.Clear(st.WeaponLoad);
+        st.WeaponLoadSeeded?.Clear();
+        st.BulletCounter = 0;
+        st.MiscBulletCounter = 0;
+        st.VortexCharge = 0f;
+        st.VortexChargePoolAmmo = 1f;
+        st.VortexChargeRotTime = 0f;
+        st.HagarLoad = 0;
+        st.ElectroCount = 0;
+        st.BeamHeat = 0f;
+        st.ArcOverheat = 0f;
+        st.LastRocket = null;
+        st.RlRelease = true;
+        st.CrylinkLastGroup = null;
+        st.CrylinkWaitRelease = 0;
+        st.RifleAccumulator = 0f;
+        st.PrevWeaponId = -1;
+        st.SelectWeapon = -1;
+        a.Player.LastWeaponId = -1;
+        a.Player.VortexChargepoolPauseRegenFinished = 0f;
         GrantAgentLoadout(a);
         st.CurrentWeaponId = a.Player.ActiveWeaponId;
         st.SwitchWeaponId = a.Player.ActiveWeaponId;
         st.SwitchingWeaponId = a.Player.ActiveWeaponId;
+        if ((uint)st.CurrentWeaponId < (uint)Registry<Weapon>.Count)
+        {
+            Weapon curWep = Weapons.ById(st.CurrentWeaponId);
+            if ((curWep.SpawnFlags & WeaponFlags.Reloadable) != 0 && curWep.ReloadingAmmo() != 0f)
+            {
+                curWep.SeedClipIfFresh(st, curWep.RegistryId);
+                st.ClipLoad = Weapon.GetWeaponLoad(st, curWep.RegistryId);
+                st.ClipSize = (int)curWep.ReloadingAmmo();
+            }
+        }
 
         FinalizeAgentPlacementAndState(a);
     }
@@ -1468,6 +1518,9 @@ public sealed partial class TrainingEnv
         p.OldOrigin = spawn;
         p.Velocity = Vector3.Zero;
         p.AVelocity = Vector3.Zero;
+        p.IsDucked = false;
+        p.Mins = SpawnSystem.PlayerMins;
+        p.Maxs = SpawnSystem.PlayerMaxs;
         p.Flags &= ~EntFlags.OnGround;
         p.GroundEntity = null;
         p.GroundNormal = Vector3.Zero;

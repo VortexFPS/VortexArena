@@ -98,9 +98,11 @@ public sealed class BotAim
     /// </summary>
     private float _lastDeltaT = 1e-4f;
 
-    private readonly Random _rng;
+    private Random _rng;
 
     public BotAim(int seed = 0) => _rng = seed == 0 ? new Random() : new Random(seed);
+
+    public void Reseed(int seed) => _rng = seed == 0 ? new Random() : new Random(seed);
 
     private float Random01() => (float)_rng.NextDouble();
     private float RandomCentered() => (float)(_rng.NextDouble() * 2.0 - 1.0); // QC crandom()

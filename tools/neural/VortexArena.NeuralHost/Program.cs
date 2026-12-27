@@ -628,6 +628,21 @@ public static class Program
                             cfg.FailureReplayDir = opts.FailureReplayDir;
                             cfg.FailureReplayHostId = opts.FailureReplayHost >= 0 ? opts.FailureReplayHost : 0;
                         }
+                        if (!string.IsNullOrWhiteSpace(opts.FailureReplayRunId))
+                            cfg.FailureReplayRunId = opts.FailureReplayRunId;
+                        if (opts.FailureReplayGenerationExplicit)
+                            cfg.FailureReplayGeneration = opts.FailureReplayGeneration;
+
+                        bool replayEnabled = !string.IsNullOrWhiteSpace(cfg.FailureReplayDir)
+                            || opts.ReplayCvarRequested
+                            || (TrainingEnv.ExtraCvars.TryGetValue("bot_neural_failure_replay", out string? rVal)
+                                && float.TryParse(rVal, NumberStyles.Float, CultureInfo.InvariantCulture, out float rf)
+                                && rf != 0f);
+                        if (replayEnabled && cfg.Agents != 1)
+                        {
+                            SendError(frames, "failure replay requires agents == 1 (single learner per host)");
+                            return 2;
+                        }
 
                         env = new TrainingEnv(cfg) { Log = m => Console.Error.WriteLine(m) };
                         agents = cfg.Agents;
@@ -1373,6 +1388,7 @@ public static class Program
         public int Port;
         public string Bind = "";
         public int Agents = 8;
+        public bool AgentsExplicit;
         public int TicksPerStep = 4;
         public int Stage = 1;
         public int Seed = 1;
@@ -1396,6 +1412,9 @@ public static class Program
         public string MapList = "";
         public string FailureReplayDir = "";
         public int FailureReplayHost = -1;
+        public string FailureReplayRunId = "";
+        public int FailureReplayGeneration = 1;
+        public bool FailureReplayGenerationExplicit;
         public bool ReplayCvarRequested;
         public bool ShowHelp;
 
@@ -1409,13 +1428,15 @@ public static class Program
             }
             bool replayFlagged = !string.IsNullOrWhiteSpace(FailureReplayDir)
                 || FailureReplayHost >= 0
+                || !string.IsNullOrWhiteSpace(FailureReplayRunId)
+                || FailureReplayGenerationExplicit
                 || ReplayCvarRequested
                 || (TrainingEnv.ExtraCvars.TryGetValue("bot_neural_failure_replay", out string? rVal)
                     && float.TryParse(rVal, NumberStyles.Float, CultureInfo.InvariantCulture, out float rf)
                     && rf != 0f);
             if (BenchSteps > 0 && replayFlagged)
             {
-                error = "--bench cannot be combined with failure replay (--failure-replay-dir, --failure-replay-host, or bot_neural_failure_replay!=0)";
+                error = "--bench cannot be combined with failure replay (--failure-replay-dir, --failure-replay-host, --failure-replay-run-id, --failure-replay-generation, or bot_neural_failure_replay!=0)";
                 return false;
             }
             if (EvalHeldOut && replayFlagged)
@@ -1425,7 +1446,7 @@ public static class Program
             }
             if (replayFlagged && BenchSteps <= 0)
             {
-                if (Agents != 1)
+                if (AgentsExplicit && Agents != 1)
                 {
                     error = "failure replay requires --agents 1 (single learner per host)";
                     return false;
@@ -1506,6 +1527,10 @@ public static class Program
                               training-only R4 per-host atomic mailbox directory (rejected with --bench)
               --failure-replay-host N
                               host index (0..N-1) for R4 mailbox directory (rejected with --bench)
+              --failure-replay-run-id STRING
+                              run identifier stamped on R4 outbox events (rejected with --bench)
+              --failure-replay-generation INT
+                              monotonic host generation stamped on R4 outbox events (rejected with --bench)
               --help
 
             The trainer normally launches these; it lives in github.com/VortexFPS/NeuralBotLab.
@@ -1522,7 +1547,10 @@ public static class Program
                 {
                     case "--port": o.Port = ParseInt(Next(), 0); break;
                     case "--bind": o.Bind = Next() ?? ""; break;
-                    case "--agents": o.Agents = Math.Clamp(ParseInt(Next(), 8), 1, 64); break;
+                    case "--agents":
+                        o.Agents = Math.Clamp(ParseInt(Next(), 8), 1, 64);
+                        o.AgentsExplicit = true;
+                        break;
                     case "--ticks": o.TicksPerStep = Math.Clamp(ParseInt(Next(), 4), 1, 32); break;
                     case "--stage": o.Stage = Math.Clamp(ParseInt(Next(), 1), 1, 12); break;
                     case "--data": o.DataRoot = Next() ?? ""; break;
@@ -1565,6 +1593,11 @@ public static class Program
                     }
                     case "--failure-replay-dir": o.FailureReplayDir = Next() ?? ""; break;
                     case "--failure-replay-host": o.FailureReplayHost = ParseInt(Next(), -1); break;
+                    case "--failure-replay-run-id": o.FailureReplayRunId = Next() ?? ""; break;
+                    case "--failure-replay-generation":
+                        o.FailureReplayGeneration = Math.Max(1, ParseInt(Next(), 1));
+                        o.FailureReplayGenerationExplicit = true;
+                        break;
                     case "--debug": o.Debug = true; break;
                     case "--policy": o.PolicyPath = Next(); break;
                     case "--policy-external": o.PolicyExternal = true; break;

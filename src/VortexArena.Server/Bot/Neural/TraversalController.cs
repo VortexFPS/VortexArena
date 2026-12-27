@@ -6,6 +6,7 @@ using VortexArena.Common.Gameplay;
 using VortexArena.Common.Math;
 using VortexArena.Common.Physics;
 using VortexArena.Common.Services;
+using VortexArena.Engine.Collision;
 
 namespace VortexArena.Server.Bot.Neural;
 
@@ -64,6 +65,8 @@ public struct TraversalState
     public float DecisionYawAccelNormSum;
     public int DecisionYawAccelNormCount;
     public bool LastDecisionShadowOnly;
+    public float ImpulseVetoUntil;
+    public bool ImpulseVetoUntilLand;
 }
 
 /// <summary>
@@ -89,6 +92,8 @@ public static class TraversalController
     public const float WeaponPostFireRecoverySeconds = 0.20f;
     public const float HandoffRecoveryMaxSeconds = 0.75f;
     public const float HandoffRecoveryPitchBandDeg = 25f;
+    public const float HandoffRecoveryTargetClampDeg = 15f;
+    public const float ImpulseVetoSeconds = 0.35f;
 
     // F4 bounded wish refinement constants (astra_wave15_spec.md §F4).
     public const float ProStrafeMaxOffsetDeg = 22.5f;
@@ -199,7 +204,8 @@ public static class TraversalController
         state.CachedMaxSpeed = maxSpeed;
 
         // Detect external perturbations / discontinuities before computing targets.
-        bool discontinuity = AdoptExternalViewAndDiscontinuities(ref state, bot, currentView);
+        bool discontinuity = AdoptExternalViewAndDiscontinuities(ref state, bot, currentView, now);
+        bool impulseVeto = IsImpulseVetoActive(ref state, bot, now);
 
         // Track genuine accepted movement-weapon shot for the 0.20 s post-fire recovery window.
         Weapon? actualEquipped = BotBrain.ActualEquippedWeapon(bot);
@@ -295,18 +301,16 @@ public static class TraversalController
             ? TraversalOwnerMode.BrakingOrRecenter
             : TraversalOwnerMode.OrdinaryTraversal;
 
-        // Arm bounded handoff recovery when returning from expert combat, movement-weapon, or special-movement ownership.
+        // Arm bounded handoff recovery whenever pitch starts outside the ±25° band (returning from expert
+        // combat, movement-weapon, special-movement, inactive ownership, or external angle perturbation).
         float curPitch = Math.Clamp(QMath.NormalizeSignedAngle(currentView.X), -90f, 90f);
-        if ((prevOwner == TraversalOwnerMode.ExpertCombat
-             || prevOwner == TraversalOwnerMode.MovementWeapon
-             || prevOwner == TraversalOwnerMode.SpecialMovement)
-            && MathF.Abs(curPitch) > HandoffRecoveryPitchBandDeg)
+        if (!state.InRecovery && MathF.Abs(curPitch) > HandoffRecoveryPitchBandDeg)
         {
             state.InRecovery = true;
             state.RecoveryStartTime = now;
             state.RecoveryUntil = now + HandoffRecoveryMaxSeconds;
         }
-        else if (state.InRecovery && (MathF.Abs(curPitch) <= HandoffRecoveryPitchBandDeg || now >= state.RecoveryUntil))
+        else if (state.InRecovery && MathF.Abs(curPitch) <= HandoffRecoveryPitchBandDeg)
         {
             state.InRecovery = false;
         }
@@ -369,6 +373,8 @@ public static class TraversalController
 
             float terrainPitch = ComputeTerrainPitch(bot.Origin, in intent, !bot.OnGround);
             state.TargetPitch = Math.Clamp(terrainPitch + 15f * v, -20f, 25f);
+            if (state.InRecovery)
+                state.TargetPitch = Math.Clamp(state.TargetPitch, -HandoffRecoveryTargetClampDeg, HandoffRecoveryTargetClampDeg);
         }
 
         // Cache authorized world-space wish direction and magnitude (exact match to ActionSpace.ToMoveValues).
@@ -387,6 +393,7 @@ public static class TraversalController
 
         // Evaluate F4 safe pro-strafe eligibility at decision boundary (re-checked dynamically every tick).
         state.ProStrafeDecisionEligible = !excludeProStrafe
+            && !impulseVeto
             && newMode == TraversalOwnerMode.OrdinaryTraversal
             && !action.Crouch
             && !bot.IsDucked
@@ -426,7 +433,8 @@ public static class TraversalController
         state.LastDecisionShadowOnly = shadowEnabled && !applyGaze && !applyStrafe;
 
         // Adopt external perturbations (damage shake, teleporter, pad, knockback) first.
-        bool discontinuity = AdoptExternalViewAndDiscontinuities(ref state, bot, viewAngles);
+        bool discontinuity = AdoptExternalViewAndDiscontinuities(ref state, bot, viewAngles, now);
+        bool impulseVeto = IsImpulseVetoActive(ref state, bot, now);
         if (discontinuity || !state.Active || state.OwnerMode is not (TraversalOwnerMode.OrdinaryTraversal or TraversalOwnerMode.BrakingOrRecenter))
         {
             if (discontinuity)
@@ -453,7 +461,11 @@ public static class TraversalController
         float yawRate = state.YawRate;
         float pitchRate = state.PitchRate;
         float yawError = WrapAngle180(state.TargetYaw - curYaw);
-        float pitchError = state.TargetPitch - curPitch;
+        bool pitchRecovering = state.InRecovery || MathF.Abs(curPitch) > HandoffRecoveryPitchBandDeg;
+        float effectiveTargetPitch = pitchRecovering
+            ? Math.Clamp(state.TargetPitch, -HandoffRecoveryTargetClampDeg, HandoffRecoveryTargetClampDeg)
+            : state.TargetPitch;
+        float pitchError = effectiveTargetPitch - curPitch;
 
         float dyaw = AdvanceAxis(yawError, ref yawRate, dt, MaxYawRate, MaxYawAccel, YawGain);
         float dpitch = AdvanceAxis(pitchError, ref pitchRate, dt, MaxPitchRate, MaxPitchAccel, PitchGain);
@@ -482,7 +494,7 @@ public static class TraversalController
             state.LastTickYawRate = yawRate;
             state.HasLastTickYawRate = true;
 
-            if (state.InRecovery && (MathF.Abs(proposedPitch) <= HandoffRecoveryPitchBandDeg || now >= state.RecoveryUntil))
+            if (state.InRecovery && MathF.Abs(proposedPitch) <= HandoffRecoveryPitchBandDeg)
                 state.InRecovery = false;
         }
         else
@@ -509,6 +521,7 @@ public static class TraversalController
         Vector3 selectedWish = baseWish;
 
         bool tickStrafeEligible = (proStrafeEnabled || shadowEnabled)
+            && !impulseVeto
             && state.ProStrafeDecisionEligible
             && state.OwnerMode == TraversalOwnerMode.OrdinaryTraversal
             && !bot.OnGround
@@ -526,7 +539,7 @@ public static class TraversalController
             float xySpeed = MathF.Sqrt(bot.Velocity.X * bot.Velocity.X + bot.Velocity.Y * bot.Velocity.Y);
             if (xySpeed > 180f && IsLandingEnvelopeSafe(bot, field, xySpeed, state.RouteDirection))
             {
-                selectedWish = RefineAirWish(ref state, bot, finalView, baseWish, maxSpeed, dt, applyStrafe);
+                selectedWish = RefineAirWish(ref state, bot, field, finalView, baseWish, maxSpeed, dt, applyStrafe);
             }
             else
             {
@@ -583,6 +596,7 @@ public static class TraversalController
     private static Vector3 RefineAirWish(
         ref TraversalState state,
         Player bot,
+        NavField? field,
         Vector3 finalView,
         Vector3 baseWish,
         float maxSpeed,
@@ -592,6 +606,8 @@ public static class TraversalController
         MovementParameters mp = MovementParameters.FromCvars();
         Vector3 vel = bot.Velocity;
         float speedBefore = MathF.Sqrt(vel.X * vel.X + vel.Y * vel.Y);
+        Vector3 velDir = speedBefore > 1e-3f ? new Vector3(vel.X / speedBefore, vel.Y / speedBefore, 0f) : state.RouteDirection;
+        float baseFloorZ = field is not null ? field.GroundHeight(bot.Origin, bot.Origin.Z) : bot.Origin.Z - NavDistanceField.OriginAboveFloor;
         Vector3 routeDir = state.RouteDirection;
         float routeVelBefore = vel.X * routeDir.X + vel.Y * routeDir.Y;
 
@@ -617,6 +633,15 @@ public static class TraversalController
             Vector3 candMove = ProjectWorldWishToView(candWish, finalView.Y, maxSpeed);
             Vector3 nextVel = PlayerPhysics.EvaluateAirAcceleration(vel, in mp, bot.IsDucked, finalView, candMove, dt);
             float speedAfter = MathF.Sqrt(nextVel.X * nextVel.X + nextVel.Y * nextVel.Y);
+
+            // Zero-alloc swept hull + ledge/hazard check on every non-zero candidate redirection so
+            // pro-strafe wish refinement cannot steer the player hull into walls, ledges, or hazards.
+            if (MathF.Abs(offDeg) > 0.05f
+                && !IsCandidateHullAndFloorSafe(bot, field, velDir, candWish, offDeg, speedAfter, baseFloorZ))
+            {
+                continue;
+            }
+
             float speedGain = speedAfter - speedBefore;
             float routeGain = (nextVel.X * routeDir.X + nextVel.Y * routeDir.Y) - routeVelBefore;
             float score = speedGain + 0.20f * routeGain;
@@ -670,6 +695,15 @@ public static class TraversalController
             -ProStrafeMaxOffsetDeg,
             ProStrafeMaxOffsetDeg);
 
+        Vector3 slewedWish = RotateXY(baseWish, slewed * Deg2Rad);
+        if (MathF.Abs(slewed) > 0.05f
+            && !IsCandidateHullAndFloorSafe(bot, field, velDir, slewedWish, slewed, speedBefore, baseFloorZ))
+        {
+            slewed = 0f;
+            chosenSide = 0;
+            slewedWish = baseWish;
+        }
+
         if (commitState)
         {
             state.StrafeOffset = slewed;
@@ -683,13 +717,18 @@ public static class TraversalController
                     state.SideTicks = 1;
                 }
             }
+            else if (MathF.Abs(slewed) <= 0.05f)
+            {
+                state.StrafeSide = 0;
+                state.SideTicks = 0;
+            }
             else if (state.StrafeSide != 0)
             {
                 state.SideTicks++;
             }
         }
 
-        return RotateXY(baseWish, slewed * Deg2Rad);
+        return slewedWish;
     }
 
     private static bool EvaluateProStrafeDecisionSafety(
@@ -828,6 +867,10 @@ public static class TraversalController
         float airTime = EstimateBallisticAirTime(bot, field);
         float predictDist = MathF.Max(64f, xySpeed * MathF.Max(airTime, 0.15f));
         Vector3 velDir = new(bot.Velocity.X / xySpeed, bot.Velocity.Y / xySpeed, 0f);
+        float baseFloorZ = field.GroundHeight(bot.Origin, bot.Origin.Z);
+        if (!IsCandidateHullAndFloorSafe(bot, field, velDir, Vector3.Zero, offsetDeg: 0f, xySpeed, baseFloorZ))
+            return false;
+
         Vector3 landPos = bot.Origin + velDir * predictDist;
         if (!field.TrySampleBelow(landPos, out FloorSpan landSp)
             || !landSp.Has(NavContent.Standable)
@@ -849,6 +892,88 @@ public static class TraversalController
                 return false;
             }
         }
+        return true;
+    }
+
+    private static bool IsCandidateHullAndFloorSafe(
+        Player bot, NavField? field, Vector3 velDir, Vector3 candWish, float offsetDeg, float speed, float baseFloorZ)
+    {
+        float sweepDist = Math.Clamp(speed * 0.25f, 96f, 224f);
+        Vector3 mins = bot.Mins != Vector3.Zero ? bot.Mins : SpawnSystem.PlayerMins;
+        Vector3 maxs = bot.Maxs != Vector3.Zero ? bot.Maxs : SpawnSystem.PlayerMaxs;
+        // Include lateral safety margin (±24 qu total half-width, matching decision-boundary margin).
+        Vector3 sweepMins = new(mins.X - 8f, mins.Y - 8f, mins.Z);
+        Vector3 sweepMaxs = new(maxs.X + 8f, maxs.Y + 8f, maxs.Z);
+
+        Vector3 sweepDir = MathF.Abs(offsetDeg) > 0.05f
+            ? RotateXY(velDir, offsetDeg * Deg2Rad)
+            : velDir;
+        if (!IsSingleSweepSafe(bot, field, sweepDir, sweepDist, sweepMins, sweepMaxs, baseFloorZ))
+            return false;
+
+        // Also sweep the wish-steered blended trajectory so a candidate wish pushing laterally into
+        // a nearby wall, ledge, or hazard is vetoed even when offsetDeg points back toward velocity.
+        float wishLenSq = candWish.X * candWish.X + candWish.Y * candWish.Y;
+        if (wishLenSq > 1e-4f)
+        {
+            float inv = 1f / MathF.Sqrt(wishLenSq);
+            Vector3 blend = new(velDir.X + 0.5f * candWish.X * inv, velDir.Y + 0.5f * candWish.Y * inv, 0f);
+            float bLenSq = blend.LengthSquared();
+            if (bLenSq > 1e-4f)
+            {
+                Vector3 blendDir = blend * (1f / MathF.Sqrt(bLenSq));
+                if (!IsSingleSweepSafe(bot, field, blendDir, sweepDist, sweepMins, sweepMaxs, baseFloorZ))
+                    return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool IsSingleSweepSafe(
+        Player bot, NavField? field, Vector3 sweepDir, float sweepDist,
+        Vector3 sweepMins, Vector3 sweepMaxs, float baseFloorZ)
+    {
+        Vector3 start = bot.Origin;
+        Vector3 mid = new(start.X + sweepDir.X * (sweepDist * 0.5f), start.Y + sweepDir.Y * (sweepDist * 0.5f), start.Z);
+        Vector3 end = new(start.X + sweepDir.X * sweepDist, start.Y + sweepDir.Y * sweepDist, start.Z);
+
+        if (Api.Services is not null)
+        {
+            TraceResult tr = Api.Trace.Trace(start, sweepMins, sweepMaxs, end, MoveFilter.NoMonsters, bot);
+            if (tr.StartSolid || tr.AllSolid || (tr.Fraction < 1f && tr.PlaneNormal.Z < 0.7f))
+                return false;
+
+            const int HazardLiquids = SuperContents.Lava | SuperContents.Slime | SuperContents.Water;
+            if ((Api.Trace.PointContents(mid) & HazardLiquids) != 0
+                || (Api.Trace.PointContents(end) & HazardLiquids) != 0)
+                return false;
+            if ((Api.Trace.PointContents(new Vector3(mid.X, mid.Y, mid.Z - 48f)) & HazardLiquids) != 0
+                || (Api.Trace.PointContents(new Vector3(end.X, end.Y, end.Z - 48f)) & HazardLiquids) != 0)
+                return false;
+        }
+
+        if (field is not null)
+        {
+            if (!IsSafeFloorSpan(field, mid, baseFloorZ) || !IsSafeFloorSpan(field, end, baseFloorZ))
+                return false;
+        }
+
+        return true;
+    }
+
+    private static bool IsSafeFloorSpan(NavField field, Vector3 probe, float baseFloorZ)
+    {
+        if (!field.TrySampleBelow(probe, out FloorSpan sp))
+            return false;
+        if (!sp.Has(NavContent.Standable))
+            return false;
+        if (sp.Has(NavContent.Lethal | NavContent.Harmful | NavContent.Void | NavContent.Water))
+            return false;
+        if (sp.Clearance < NavField.MinStandClearance)
+            return false;
+        if (MathF.Abs(sp.FloorZ - baseFloorZ) > BotNavigation.JumpStepHeight)
+            return false;
         return true;
     }
 
@@ -936,7 +1061,14 @@ public static class TraversalController
         return false;
     }
 
-    private static bool AdoptExternalViewAndDiscontinuities(ref TraversalState state, Player bot, Vector3 currentView)
+    private static bool IsImpulseVetoActive(ref TraversalState state, Player bot, float now)
+    {
+        if (bot.OnGround && now >= state.ImpulseVetoUntil)
+            state.ImpulseVetoUntilLand = false;
+        return now < state.ImpulseVetoUntil || (!bot.OnGround && state.ImpulseVetoUntilLand);
+    }
+
+    private static bool AdoptExternalViewAndDiscontinuities(ref TraversalState state, Player bot, Vector3 currentView, float now)
     {
         float curYaw = WrapAngle360(currentView.Y);
         float curPitch = Math.Clamp(QMath.NormalizeSignedAngle(currentView.X), -90f, 90f);
@@ -952,6 +1084,12 @@ public static class TraversalController
         state.LastTeleportTime = bot.LastTeleportTime;
         state.LastJumpPadCount = bot.JumpPadCount;
         state.LastKnockbackCount = bot.PhysicsKnockbackCount;
+
+        if (teleported || padLaunched || knockedBack)
+        {
+            state.ImpulseVetoUntil = MathF.Max(state.ImpulseVetoUntil, now + ImpulseVetoSeconds);
+            state.ImpulseVetoUntilLand = true;
+        }
 
         if (!state.HasView || teleported || padLaunched || knockedBack || externalAngleChange)
         {

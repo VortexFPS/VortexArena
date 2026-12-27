@@ -23,6 +23,7 @@ public readonly record struct RVec(float X, float Y, float Z)
 {
     public static RVec From(Vector3 v) => new(v.X, v.Y, v.Z);
     public Vector3 ToVector3() => new(X, Y, Z);
+    [JsonIgnore]
     public bool IsFinite => float.IsFinite(X) && float.IsFinite(Y) && float.IsFinite(Z);
 }
 
@@ -30,11 +31,22 @@ public readonly record struct RLeg(
     RVec Goal, byte Arrival, float DwellSeconds,
     float AcceptRadius, bool RequirePickup, int EntityOrdinal);
 
+/// <summary>Scheduled weapon-slot transition think kind persisted for exact replay timing (R4.1).</summary>
+public enum ReplayWeaponThinkKind : byte
+{
+    None = 0,
+    BecomeReady = 1,
+    BecomeClear = 2,
+    FinishInUse = 3,
+    FinishReload = 4,
+}
+
 public readonly record struct RWeapon(
     int CurrentId, int SwitchId, int[] OwnedIds,
     float[] Ammo, float Health, float Armor,
     byte SlotState, float AttackReadyIn, bool Reloading,
-    bool Permit, int PermitFlipStep);
+    bool Permit, int PermitFlipStep,
+    float NextThinkIn = 0f, byte ThinkKind = 0);
 
 public readonly record struct RTactics(
     float Urgency, bool AimRequired, RVec AimAngles,
@@ -137,7 +149,12 @@ public sealed record ReplayTicket(
     ReplayScenario? Scenario,
     int ScenarioSeed = 0,
     int BotSeed = 0,
-    int SpawnSeed = 0);
+    int SpawnSeed = 0,
+    string? RunId = null,
+    int HostId = 0,
+    int Generation = 1,
+    string? ParentKey = null,
+    string? Perturbation = null);
 
 /// <summary>Atomic JSONL outbox event emitted by a C# host during reset or clean shutdown (R4.4).</summary>
 public sealed record ReplayOutcomeEvent(
@@ -163,7 +180,9 @@ public sealed record ReplayOutcomeEvent(
     int FailureLeg,
     byte FailurePhase,
     int FailedRecoveries,
-    ReplayScenario? Scenario);
+    ReplayScenario? Scenario,
+    string? ParentKey = null,
+    string? Perturbation = null);
 
 /// <summary>
 /// Preallocated zero-allocation hot-path outcome slot recorded inside <c>Step()</c> and drained to JSONL
@@ -267,6 +286,16 @@ public static class FailureReplayJson
             if (parsed is null || string.IsNullOrWhiteSpace(parsed.TicketId))
             {
                 error = "null ticket or missing ticketId";
+                return false;
+            }
+            if (parsed.Source > (byte)ReplaySource.SolvedSentinel)
+            {
+                error = $"ticket source out of range: {parsed.Source}";
+                return false;
+            }
+            if (parsed.RequestedSubtype > (byte)ReplayHardSubtype.S12HighSpeedAirborne)
+            {
+                error = $"ticket requestedSubtype out of range: {parsed.RequestedSubtype}";
                 return false;
             }
             if (parsed.Scenario is not null && !ValidateScenarioSchema(parsed.Scenario, out error))
@@ -433,9 +462,15 @@ public static class FailureReplayJson
             error = "null weapon arrays";
             return false;
         }
-        if (!float.IsFinite(w.Health) || !float.IsFinite(w.Armor) || !float.IsFinite(w.AttackReadyIn))
+        if (!float.IsFinite(w.Health) || !float.IsFinite(w.Armor)
+            || !float.IsFinite(w.AttackReadyIn) || !float.IsFinite(w.NextThinkIn) || w.NextThinkIn < 0f)
         {
-            error = "non-finite weapon scalar";
+            error = "non-finite or invalid weapon scalar";
+            return false;
+        }
+        if (w.ThinkKind > (byte)ReplayWeaponThinkKind.FinishReload)
+        {
+            error = $"invalid weapon thinkKind {w.ThinkKind}";
             return false;
         }
         for (int i = 0; i < w.Ammo.Length; i++)
@@ -658,7 +693,7 @@ public static class FailureReplayJson
 
     private static void WriteCanonicalWeapon(Utf8JsonWriter w, RWeapon wp)
     {
-        // ammo, armor, attackReadyIn, currentId, health, ownedIds, permit, permitFlipStep, reloading, slotState, switchId
+        // ammo, armor, attackReadyIn, currentId, health, nextThinkIn, ownedIds, permit, permitFlipStep, reloading, slotState, switchId, thinkKind
         w.WriteStartObject();
         w.WritePropertyName("ammo");
         w.WriteStartArray();
@@ -668,6 +703,7 @@ public static class FailureReplayJson
         w.WriteString("attackReadyIn", FloatBitsHex(wp.AttackReadyIn));
         w.WriteNumber("currentId", wp.CurrentId);
         w.WriteString("health", FloatBitsHex(wp.Health));
+        w.WriteString("nextThinkIn", FloatBitsHex(wp.NextThinkIn));
         w.WritePropertyName("ownedIds");
         w.WriteStartArray();
         for (int i = 0; i < wp.OwnedIds.Length; i++) w.WriteNumberValue(wp.OwnedIds[i]);
@@ -677,6 +713,7 @@ public static class FailureReplayJson
         w.WriteBoolean("reloading", wp.Reloading);
         w.WriteNumber("slotState", wp.SlotState);
         w.WriteNumber("switchId", wp.SwitchId);
+        w.WriteNumber("thinkKind", wp.ThinkKind);
         w.WriteEndObject();
     }
 

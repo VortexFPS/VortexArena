@@ -415,8 +415,10 @@ public sealed class Wave15ReplayAndPhaseBTests
                 Assert.Equal(64, captured.ConfigSha256.Length);
                 Assert.Equal(64, captured.OpeningObsSha256.Length);
 
-                // Round-trip through strict JSON + verify canonical key excludes OpeningObsSha256.
+                // Round-trip through strict JSON + verify canonical key excludes OpeningObsSha256
+                // and RVec.IsFinite is NEVER serialized in JSON.
                 string json = FailureReplayJson.SerializeScenario(captured);
+                Assert.DoesNotContain("isFinite", json, StringComparison.OrdinalIgnoreCase);
                 Assert.True(FailureReplayJson.TryDeserializeScenario(json, out ReplayScenario? roundTripped, out string? jsonErr), jsonErr);
                 Assert.NotNull(roundTripped);
                 string key1 = FailureReplayJson.ComputeScenarioKey(captured);
@@ -427,16 +429,25 @@ public sealed class Wave15ReplayAndPhaseBTests
                 string badJson = json.TrimEnd('}') + ",\"unexpectedExtraField\":123}";
                 Assert.False(FailureReplayJson.TryDeserializeScenario(badJson, out _, out _));
 
-                // Step hostA with fixed actions and record trajectory.
+                // Step hostA with fixed actions and record ALL 576 observation floats + trajectory across 12 decisions.
+                var obsOpenA = (float[])obsA.Clone();
+                var trajObsA = new float[fixedActions.Length][];
                 var trajOriginA = new Vector3[fixedActions.Length];
                 var trajVelA = new Vector3[fixedActions.Length];
                 var trajRewA = new float[fixedActions.Length];
+                bool sawWeaponTransition = false;
+                float openFireReady = obsOpenA[NeuralObservation.OffPhysExtra + 3];
+                float openSwitchPending = obsOpenA[NeuralObservation.OffPhysExtra + 4];
                 for (int s = 0; s < fixedActions.Length; s++)
                 {
                     hostA.Step(fixedActions[s], obsA, rewA, doneA, truncA);
+                    trajObsA[s] = (float[])obsA.Clone();
                     trajOriginA[s] = hostA.AgentOrigin(0);
                     trajVelA[s] = hostA.AgentPlayer(0).Velocity;
                     trajRewA[s] = rewA[0];
+                    if (obsA[NeuralObservation.OffPhysExtra + 3] != openFireReady
+                        || obsA[NeuralObservation.OffPhysExtra + 4] != openSwitchPending)
+                        sawWeaponTransition = true;
                 }
                 hostA.Shutdown();
 
@@ -457,18 +468,53 @@ public sealed class Wave15ReplayAndPhaseBTests
                     $"stage {stage} reconstruction failed: {recErr}");
                 Assert.Equal(captured.OpeningObsSha256, hostB.LastOpeningObsSha256);
 
+                // R6: Verify ExcludeProStrafe matches live TrainingEnv (true on S12 ArrivalHold, false otherwise).
+                Assert.Equal(stage == CourseGenerator.Stage.ArrivalHold, hostB.AgentBrain(0).Locomotor!.ExcludeProStrafe);
+
+                // Verify ALL 576 opening obs floats bit-for-bit!
+                for (int f = 0; f < TrainingEnv.ObservationSize; f++)
+                {
+                    Assert.True(
+                        BitConverter.SingleToInt32Bits(obsOpenA[f]) == BitConverter.SingleToInt32Bits(obsB[f]),
+                        $"stage {stage} opening obs[{f}] mismatch: A={obsOpenA[f]:R}, B={obsB[f]:R}");
+                }
+
+                // Verify ALL 576 observation floats (including offsets 310-311!), origins, velocities, and rewards across all 12 decisions!
                 for (int s = 0; s < fixedActions.Length; s++)
                 {
                     hostB.Step(fixedActions[s], obsB, rewB, doneB, truncB);
                     Assert.Equal(trajOriginA[s], hostB.AgentOrigin(0));
                     Assert.Equal(trajVelA[s], hostB.AgentPlayer(0).Velocity);
                     Assert.Equal(BitConverter.SingleToInt32Bits(trajRewA[s]), BitConverter.SingleToInt32Bits(rewB[0]));
+                    for (int f = 0; f < TrainingEnv.ObservationSize; f++)
+                    {
+                        Assert.True(
+                            BitConverter.SingleToInt32Bits(trajObsA[s][f]) == BitConverter.SingleToInt32Bits(obsB[f]),
+                            $"stage {stage} decision {s + 1} obs[{f}] mismatch: A={trajObsA[s][f]:R}, B={obsB[f]:R} (weaponReady={obsB[310]}, switchPending={obsB[311]})");
+                    }
                 }
+                _out.WriteLine($"T2 stage {stage}: 576/576 obs floats matched bit-identically across 12 decisions (weaponTransition={sawWeaponTransition})");
 
-                // Tampering OpeningObsSha256 MUST fail verification before returning to learner!
-                ReplayScenario tampered = roundTripped! with { OpeningObsSha256 = new string('a', 64) };
-                Assert.False(hostB.ResetToScenario(tampered, obsB, allowEvalManifest: false, out string? mismatchReason));
-                Assert.Contains("openingObsSha256", mismatchReason ?? "", StringComparison.OrdinalIgnoreCase);
+                // R6: Tampering OpeningObsSha256 (wrong hash, empty, null), ConfigSha256, or MaxSteps MUST fail verification!
+                ReplayScenario badObsHash = roundTripped! with { OpeningObsSha256 = new string('a', 64) };
+                Assert.False(hostB.ResetToScenario(badObsHash, obsB, allowEvalManifest: false, out string? obsReason));
+                Assert.Contains("openingObsSha256", obsReason ?? "", StringComparison.OrdinalIgnoreCase);
+
+                ReplayScenario emptyObsHash = roundTripped! with { OpeningObsSha256 = "" };
+                Assert.False(hostB.ResetToScenario(emptyObsHash, obsB, allowEvalManifest: false, out string? emptyObsReason));
+                Assert.Contains("openingObsSha256", emptyObsReason ?? "", StringComparison.OrdinalIgnoreCase);
+
+                ReplayScenario nullObsHash = roundTripped! with { OpeningObsSha256 = null! };
+                Assert.False(hostB.ResetToScenario(nullObsHash, obsB, allowEvalManifest: false, out string? nullObsReason));
+                Assert.Contains("openingObsSha256", nullObsReason ?? "", StringComparison.OrdinalIgnoreCase);
+
+                ReplayScenario badConfigHash = roundTripped! with { ConfigSha256 = new string('b', 64) };
+                Assert.False(hostB.ResetToScenario(badConfigHash, obsB, allowEvalManifest: false, out string? cfgReason));
+                Assert.Contains("configSha256", cfgReason ?? "", StringComparison.OrdinalIgnoreCase);
+
+                ReplayScenario badMaxSteps = roundTripped! with { MaxSteps = roundTripped.MaxSteps + 10 };
+                Assert.False(hostB.ResetToScenario(badMaxSteps, obsB, allowEvalManifest: false, out string? msReason));
+                Assert.Contains("maxSteps", msReason ?? "", StringComparison.OrdinalIgnoreCase);
 
                 hostB.Shutdown();
             }
@@ -559,13 +605,26 @@ public sealed class Wave15ReplayAndPhaseBTests
             if (Directory.Exists(tmpData)) Directory.Delete(tmpData, recursive: true);
         }
 
-        // 4. Program CLI guard: --bench combined with replay flags or cvar MUST be rejected (including --policy-external)
+        // 4. Program CLI guard: --bench combined with replay flags or cvar MUST be rejected (including --policy-external).
+        //    In server mode, omitting --agents is allowed until HELLO supplies agents=1, while explicit --agents != 1 is rejected immediately.
         Assert.False(Program.ValidateCliArgs(new[] { "--bench", "100", "--failure-replay-dir", "/tmp/r" }, out _));
         Assert.False(Program.ValidateCliArgs(new[] { "--bench", "100", "--failure-replay-host", "0" }, out _));
+        Assert.False(Program.ValidateCliArgs(new[] { "--bench", "100", "--failure-replay-run-id", "run-1" }, out _));
+        Assert.False(Program.ValidateCliArgs(new[] { "--bench", "100", "--failure-replay-generation", "2" }, out _));
         Assert.False(Program.ValidateCliArgs(new[] { "--bench", "100", "--cvar", "bot_neural_failure_replay=1" }, out _));
         Assert.False(Program.ValidateCliArgs(new[] { "--bench", "100", "--policy", "p.vxpw", "--policy-external", "--cvar", "bot_neural_failure_replay=1" }, out _));
         Assert.False(Program.ValidateCliArgs(new[] { "--port", "0", "--agents", "4", "--stage", "6", "--failure-replay-dir", "/tmp/r" }, out _));
+        Assert.True(Program.ValidateCliArgs(new[] { "--port", "0", "--failure-replay-dir", "/tmp/r", "--failure-replay-host", "3" }, out _));
+        Assert.True(Program.ValidateCliArgs(new[] { "--port", "0", "--failure-replay-dir", "/tmp/r", "--failure-replay-host", "3", "--failure-replay-run-id", "w15-run", "--failure-replay-generation", "2" }, out _));
         Assert.True(Program.ValidateCliArgs(new[] { "--port", "0", "--agents", "1", "--stage", "6", "--failure-replay-dir", "/tmp/r", "--failure-replay-host", "3" }, out _));
+
+        // TrainingEnv constructor rejects agents != 1 when replay is configured.
+        Assert.Throws<InvalidOperationException>(() => new TrainingEnv(new TrainingEnv.Config
+        {
+            Agents = 2,
+            Stage = CourseGenerator.Stage.RealMaps,
+            FailureReplayDir = "/tmp/r",
+        }));
     }
 
     // =============================================================================================
@@ -1051,10 +1110,128 @@ public sealed class Wave15ReplayAndPhaseBTests
                     }
                 }
             }
+
+            // Actual 4-phase landing-phase stock physics parity test: drop onto real Z=0 floor on exact
+            // tick k in {0, 1, 2, 3} of a 4-tick decision step, testing BOTH zero-loss hop (ButtonJump=true)
+            // and grounded friction touchdown (ButtonJump=false) across all 4 touchdown phases!
+            NavField landField = NavFieldBaker.Bake(col, "w15_t9_land", NavFieldIo.GeometryHash(col));
+            NavDistanceField landRoute = NavDistanceField.Build(landField, new Vector3(2048f, 0f, 24f));
+            var ribPts = new Vector3[NeuralObservation.RouteSamples];
+            var ribHaz = new float[NeuralObservation.RouteSamples];
+            var ribExtra = new float[NeuralObservation.RibbonExtraFloats];
+            Cvars.Set("bot_neural_traversal_gaze", "1");
+            Cvars.Set("bot_neural_pro_strafe", "1");
+
+            for (int landingPhase = 0; landingPhase < 4; landingPhase++)
+            {
+                foreach (bool holdJump in new[] { false, true })
+                {
+                    // Solve exact height above Z=24 (standing feet at origin.Z - 24 == 0) so falling at
+                    // vz0 = -160 qu/s with gravity 800 qu/s^2 touches down on exact tick `landingPhase`!
+                    float tBefore = landingPhase * dt;
+                    float tTouch = (landingPhase + 0.5f) * dt;
+                    float dropZ = 160f * tTouch + 0.5f * mp.Gravity * tTouch * tTouch;
+                    float startZ = 24f + dropZ;
+                    Assert.True(startZ - (160f * tBefore + 0.5f * mp.Gravity * tBefore * tBefore) > 24.1f || landingPhase == 0);
+
+                    var p = new Player
+                    {
+                        Origin = new Vector3(0f, 0f, startZ),
+                        Velocity = new Vector3(440f, 20f, -160f),
+                        Angles = new Vector3(0f, 0f, 0f),
+                        ViewAngles = new Vector3(0f, 0f, 0f),
+                        Mins = SpawnSystem.PlayerMins,
+                        Maxs = SpawnSystem.PlayerMaxs,
+                        MoveType = MoveType.Walk,
+                        Solid = Solid.SlideBox,
+                        Health = 100f,
+                        Flags = EntFlags.JumpReleased,
+                    };
+
+                    var state = default(TraversalState);
+                    TraversalController.Reset(ref state, p);
+                    landRoute.SampleCompositeCorridorAndRibbon(p.Origin, null, 320f, NeuralObservation.RouteSpacing,
+                        ribPts, ribHaz, ribExtra, out Vector3 near, out Vector3 far, out float dHere, isAirborne: true);
+                    var intent = MoveIntent.Idle(new Vector3(2048f, 0f, 24f));
+                    intent.Route = landRoute;
+                    intent.CorridorA = near;
+                    intent.CorridorB = far;
+                    intent.Urgency = 1f;
+                    object boxedIntent = intent;
+                    typeof(MoveIntent).GetField("PrecomputedRibbonPoints", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(boxedIntent, ribPts);
+                    typeof(MoveIntent).GetField("PrecomputedRibbonHazards", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(boxedIntent, ribHaz);
+                    typeof(MoveIntent).GetField("PrecomputedRibbonExtra", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(boxedIntent, ribExtra);
+                    typeof(MoveIntent).GetField("PrecomputedDistanceHere", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(boxedIntent, dHere);
+                    typeof(MoveIntent).GetField("HasPrecomputedDistanceHere", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(boxedIntent, true);
+                    intent = (MoveIntent)boxedIntent;
+
+                    var act = new NeuralAction { MoveForward = 1f, Jump = holdJump, WeaponSelect = -1 };
+                    Vector3 view = p.ViewAngles;
+                    Vector3 move = new(360f, 0f, 0f);
+                    TraversalController.BeginDecision(ref state, p, in intent, in act, Vector3.UnitX, view, landField,
+                        now: 1f, maxSpeed: 360f, false, false, false, false, false, false);
+
+                    int actualTouchTick = -1;
+                    for (int t = 0; t < 6; t++)
+                    {
+                        float now = 1f + t * dt;
+                        TraversalController.AdvanceTick(ref state, p, landField, dt, now, 360f,
+                            gazeEnabled: true, proStrafeEnabled: true, shadowEnabled: false, preserveMaskedMove: false,
+                            ref view, ref move);
+                        p.ViewAngles = view;
+                        p.Angles = view;
+
+                        bool preGround = p.OnGround;
+                        long preJumps = p.PhysicsOrdinaryJumpCount;
+                        long preGroundMoves = p.PhysicsGroundMoveTicks;
+                        Vector3 preVel = p.Velocity;
+
+                        if (preGround)
+                            Assert.Equal(0f, state.StrafeOffset);
+
+                        Vector3 expectedAirVel = PlayerPhysics.EvaluateAirAcceleration(
+                            preVel, in mp, p.IsDucked, view, move, dt);
+
+                        var input = new MovementInput
+                        {
+                            ViewAngles = view,
+                            MoveValues = move,
+                            FrameTime = dt,
+                            ButtonJump = holdJump,
+                        };
+                        physics.Move(p, input);
+
+                        bool touchedNow = actualTouchTick < 0
+                            && (p.OnGround || p.PhysicsOrdinaryJumpCount > preJumps || p.PhysicsGroundMoveTicks > preGroundMoves);
+                        if (touchedNow)
+                            actualTouchTick = t;
+
+                        // Every purely airborne tick (before touchdown or after zero-loss re-launch) MUST match
+                        // EvaluateAirAcceleration bit-identically!
+                        if (!preGround && !p.OnGround && p.PhysicsOrdinaryJumpCount == preJumps && p.PhysicsGroundMoveTicks == preGroundMoves)
+                        {
+                            Assert.Equal(BitConverter.SingleToInt32Bits(expectedAirVel.X), BitConverter.SingleToInt32Bits(p.Velocity.X));
+                            Assert.Equal(BitConverter.SingleToInt32Bits(expectedAirVel.Y), BitConverter.SingleToInt32Bits(p.Velocity.Y));
+                        }
+                    }
+
+                    Assert.Equal(landingPhase, actualTouchTick);
+                    if (holdJump)
+                    {
+                        Assert.True(p.PhysicsOrdinaryJumpCount >= 1, $"phase {landingPhase} holdJump=true must trigger jump on landing");
+                    }
+                    else
+                    {
+                        Assert.True(p.OnGround, $"phase {landingPhase} holdJump=false must stay grounded after landing");
+                        Assert.True(p.PhysicsGroundMoveTicks >= 1);
+                    }
+                }
+            }
         }
         finally
         {
             gw.Shutdown();
+            ResetWave15Cvars();
         }
     }
 
@@ -1129,11 +1306,61 @@ public sealed class Wave15ReplayAndPhaseBTests
             Assert.True(incl.ContainsKey(TraversalController.ProfScopeName),
                 $"expected Prof.Sample scope '{TraversalController.ProfScopeName}' to be recorded");
 
-            // 3. F5 raw telemetry bins export cleanly for cross-shard pooling.
+            // 3. F5 raw telemetry bins + exact bin-edge arrays export cleanly for zero-drift cross-shard pooling.
             TrainingEnv.RawTelemetryExport raw = env.GetRawTelemetry();
+            TrainingEnv.TelemetrySnapshot snap = env.GetTelemetry();
             Assert.Equal(TrainingEnv.CameraOwnershipCount, raw.CameraByOwner.Length);
             Assert.True(raw.CameraAll.Ticks > 0);
             Assert.True(raw.OrdSpeedTicks > 0);
+            Assert.Equal(raw.XySpeedBins.Length + 1, raw.XySpeedBinEdges.Length);
+            Assert.Equal(raw.OrdSpeedBins.Length + 1, raw.OrdSpeedBinEdges.Length);
+            Assert.Equal(raw.CameraAll.GazeBins.Length + 1, raw.GazeBinEdges.Length);
+            Assert.Equal(raw.CameraAll.YawRateBins.Length + 1, raw.YawRateBinEdges.Length);
+            Assert.Equal(raw.CameraAll.YawAccelBins.Length + 1, raw.YawAccelBinEdges.Length);
+
+            static void AssertValidEdges(double[] edges)
+            {
+                for (int i = 0; i < edges.Length; i++)
+                {
+                    Assert.True(double.IsFinite(edges[i]));
+                    if (i > 0) Assert.True(edges[i] >= edges[i - 1]);
+                }
+            }
+            AssertValidEdges(raw.XySpeedBinEdges);
+            AssertValidEdges(raw.OrdSpeedBinEdges);
+            AssertValidEdges(raw.GazeBinEdges);
+            AssertValidEdges(raw.YawRateBinEdges);
+            AssertValidEdges(raw.YawAccelBinEdges);
+
+            static double PoolPercentile(long[] bins, double[] edges, double p)
+            {
+                long total = 0;
+                for (int i = 0; i < bins.Length; i++) total += bins[i];
+                if (total == 0) return double.NaN;
+                double target = p * total;
+                long cum = 0;
+                for (int b = 0; b < bins.Length; b++)
+                {
+                    long cnt = bins[b];
+                    if (cum + cnt >= target)
+                    {
+                        double frac = cnt > 0 ? Math.Clamp((target - cum) / cnt, 0.0, 1.0) : 0.5;
+                        return edges[b] + frac * (edges[b + 1] - edges[b]);
+                    }
+                    cum += cnt;
+                }
+                return edges[^1];
+            }
+
+            if (double.IsFinite(snap.XySpeedP90))
+                Assert.Equal(snap.XySpeedP90, PoolPercentile(raw.XySpeedBins, raw.XySpeedBinEdges, 0.90), 9);
+            if (double.IsFinite(snap.OrdSpeedP90))
+                Assert.Equal(snap.OrdSpeedP90, PoolPercentile(raw.OrdSpeedBins, raw.OrdSpeedBinEdges, 0.90), 9);
+            if (double.IsFinite(snap.GazeSlipP50))
+                Assert.Equal(snap.GazeSlipP50, PoolPercentile(raw.CameraAll.GazeBins, raw.GazeBinEdges, 0.50), 9);
+            if (double.IsFinite(snap.YawRateP95))
+                Assert.Equal(snap.YawRateP95, PoolPercentile(raw.CameraAll.YawRateBins, raw.YawRateBinEdges, 0.95), 9);
+
             long sumSpeedBins = 0;
             foreach (long c in raw.OrdSpeedBins) sumSpeedBins += c;
             Assert.Equal(raw.OrdSpeedTicks, sumSpeedBins);
@@ -1364,15 +1591,642 @@ public sealed class Wave15ReplayAndPhaseBTests
                 Assert.Equal(obsA, obsB);
             }
 
-            // Confirm telemetry_raw is emitted cleanly with integer counts & histogram bins.
+            // Confirm telemetry_raw is emitted cleanly with integer counts, histogram bins, and exact bin-edge arrays.
             var rawA = docA.RootElement.GetProperty("telemetry_raw");
             Assert.True(rawA.GetProperty("CameraAll").GetProperty("Ticks").GetInt64() > 0);
             Assert.True(rawA.GetProperty("OrdSpeedBins").GetArrayLength() > 0);
+            Assert.Equal(rawA.GetProperty("XySpeedBins").GetArrayLength() + 1, rawA.GetProperty("XySpeedBinEdges").GetArrayLength());
+            Assert.Equal(rawA.GetProperty("OrdSpeedBins").GetArrayLength() + 1, rawA.GetProperty("OrdSpeedBinEdges").GetArrayLength());
+            Assert.Equal(rawA.GetProperty("CameraAll").GetProperty("GazeBins").GetArrayLength() + 1, rawA.GetProperty("GazeBinEdges").GetArrayLength());
+            Assert.Equal(rawA.GetProperty("CameraAll").GetProperty("YawRateBins").GetArrayLength() + 1, rawA.GetProperty("YawRateBinEdges").GetArrayLength());
+            Assert.Equal(rawA.GetProperty("CameraAll").GetProperty("YawAccelBins").GetArrayLength() + 1, rawA.GetProperty("YawAccelBinEdges").GetArrayLength());
         }
         finally
         {
             if (Directory.Exists(tmpDir)) Directory.Delete(tmpDir, recursive: true);
             ResetWave15Cvars();
+        }
+    }
+
+    // =============================================================================================
+    // Audit Regressions: Golden Cross-Language Scenario + SHA-256, Python Ticket Metadata & RunId/Gen,
+    //                    0/30 Paired Benchmark Openings Across Two 576-Input Policies (S5/S6/S9/S10/S11/S12),
+    //                    Handoff Pitch +90°->+25° <= 0.75s, Sustained Knockback/Teleport Veto, Swept Wall/Hazard Veto
+    // =============================================================================================
+
+    private static ReplayScenario BuildGoldenCrossLanguageScenario()
+    {
+        return new ReplayScenario(
+            Version: ReplayScenario.CurrentVersion,
+            Map: "stormkeep",
+            GeometryHash: "0123456789abcdef",
+            BspSha256: "1111111111111111111111111111111111111111111111111111111111111111",
+            ConfigSha256: "2222222222222222222222222222222222222222222222222222222222222222",
+            Stage: 12,
+            ScenarioSeed: 15777,
+            BotSeed: 42,
+            SpawnSeed: 24301,
+            MaxSteps: 900,
+            TicksPerStep: 4,
+            TickSeconds: 0.015625f,
+            RouteKind: (byte)ReplayHardSubtype.S12HighSpeedAirborne,
+            CourseSpawn: new RVec(-128.5f, 256.25f, 32f),
+            CourseTarget: new RVec(1024f, -512.75f, 64f),
+            Spawn: new RVec(-128.5f, 256.25f, 32f),
+            Origin: new RVec(-120.25f, 260.5f, 48.125f),
+            Velocity: new RVec(412.5f, -0.0f, 120.25f),
+            View: new RVec(-4.5f, 135.75f, 0f),
+            OnGround: false,
+            Ducked: false,
+            Legs: new[]
+            {
+                new RLeg(new RVec(512f, -256f, 48f), (byte)ArrivalSemantic.Hold, 3f, 64f, false, -1),
+                new RLeg(new RVec(1024f, -512.75f, 64f), (byte)ArrivalSemantic.PassThrough, 0f, 80f, true, 17),
+            },
+            Weapon: new RWeapon(
+                CurrentId: 1,
+                SwitchId: 3,
+                OwnedIds: new[] { 1, 2, 3 },
+                Ammo: new[] { 0f, 200f, 50f, 200f, 0f },
+                Health: 100f,
+                Armor: 50f,
+                SlotState: (byte)WeaponFireState.Raise,
+                AttackReadyIn: 0.125f,
+                Reloading: false,
+                Permit: true,
+                PermitFlipStep: 320,
+                NextThinkIn: 0.1875f,
+                ThinkKind: (byte)ReplayWeaponThinkKind.BecomeReady),
+            Tactics: new RTactics(
+                Urgency: 0.85f,
+                AimRequired: true,
+                AimAngles: new RVec(-2.25f, 140f, 0f),
+                AimWeight: 0.75f,
+                GoalVelocity: new RVec(100f, -50f, 0f),
+                DangerStart: 25,
+                DangerDuration: 30,
+                DangerDir: new RVec(0f, 1f, 0f),
+                DangerUrgency: 0.6f),
+            Combat: new RCombat(
+                Kind: 1, // Crossing
+                Hard: true,
+                Origin: new RVec(300f, 100f, 32f),
+                Velocity: new RVec(0f, 220f, 0f),
+                View: new RVec(0f, 180f, 0f),
+                Anchor: new RVec(300f, 0f, 32f),
+                LateralAxis: new RVec(0f, 1f, 0f),
+                LateralSign: -1f,
+                OccludedOffset: new RVec(64f, 0f, 0f),
+                Speed: 220f,
+                Revealed: true,
+                Team: 2,
+                Loadout: new RWeapon(
+                    CurrentId: 1,
+                    SwitchId: 1,
+                    OwnedIds: new[] { 1 },
+                    Ammo: new[] { 0f, 0f, 0f, 0f, 0f },
+                    Health: 500f,
+                    Armor: 0f,
+                    SlotState: (byte)WeaponFireState.Ready,
+                    AttackReadyIn: 0f,
+                    Reloading: false,
+                    Permit: false,
+                    PermitFlipStep: -1,
+                    NextThinkIn: 0f,
+                    ThinkKind: (byte)ReplayWeaponThinkKind.None)),
+            Ctf: new RCtf(
+                Team: 1,
+                EnemyTeam: 2,
+                StartKind: (byte)TrainingEnv.CtfStartKind.ReturnLeg,
+                HomeFlag: new RVec(-600f, 0f, 32f),
+                EnemyFlag: new RVec(600f, 0f, 32f),
+                HomeNav: new RVec(-580f, 0f, 32f),
+                EnemyNav: new RVec(580f, 0f, 32f),
+                Carrying: true,
+                PickupAwarded: true,
+                TeamCaps: 1,
+                PlayerCaps: 1,
+                Defender: true,
+                LiveRole: false),
+            Hold: new RHold(
+                StartKind: (byte)TrainingEnv.S12StartKind.HighSpeedAirborne,
+                Phase: (byte)TrainingEnv.HoldPhase.Approach,
+                Tier: 2,
+                Stop: new RVec(512f, -256f, 48f),
+                Release: new RVec(1024f, -512.75f, 64f),
+                ApproachUrgency: 0.9f,
+                DwellSeconds: 3f,
+                CalmSpeed: 12f,
+                GraceSeconds: 0.35f,
+                InitialLift: 16f,
+                DisplacementStep: 120,
+                DisplacementBearing: 1.5f),
+            OpeningObsSha256: "3333333333333333333333333333333333333333333333333333333333333333");
+    }
+
+    [Fact]
+    public void Wave15_R1_GoldenCrossLanguageReplayScenario_CanonicalHashAndStrictJson()
+    {
+        ReplayScenario golden = BuildGoldenCrossLanguageScenario();
+        string scenarioJson = FailureReplayJson.SerializeScenario(golden);
+        string canonicalUtf8 = Encoding.UTF8.GetString(FailureReplayJson.CanonicalScenarioUtf8(golden));
+        string keySha256 = FailureReplayJson.ComputeScenarioKey(golden);
+
+        Assert.DoesNotContain("isFinite", scenarioJson, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("openingObsSha256", canonicalUtf8, StringComparison.Ordinal);
+
+        // Canonicalization: -0.0f equals +0.0f and OpeningObsSha256 is excluded from the scenario key.
+        ReplayScenario posZeroAndAltObs = golden with
+        {
+            Velocity = new RVec(412.5f, 0.0f, 120.25f),
+            OpeningObsSha256 = "4444444444444444444444444444444444444444444444444444444444444444",
+        };
+        Assert.Equal(keySha256, FailureReplayJson.ComputeScenarioKey(posZeroAndAltObs));
+
+        // Round-trip strict JSON deserialization preserves every field including RWeapon timing fields.
+        Assert.True(FailureReplayJson.TryDeserializeScenario(scenarioJson, out ReplayScenario? parsed, out string? err), err);
+        Assert.NotNull(parsed);
+        Assert.Equal(keySha256, FailureReplayJson.ComputeScenarioKey(parsed!));
+        Assert.Equal(0.1875f, parsed.Weapon.NextThinkIn);
+        Assert.Equal((byte)ReplayWeaponThinkKind.BecomeReady, parsed.Weapon.ThinkKind);
+
+        string? root = FindRepoRoot();
+        Assert.NotNull(root);
+        string fixturePath = Path.Combine(root!, "tests", "fixtures", "wave15_replay_golden.json");
+        Assert.True(File.Exists(fixturePath), $"missing cross-language golden fixture at {fixturePath}");
+
+        using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(fixturePath, Encoding.UTF8));
+        string expectedKey = doc.RootElement.GetProperty("scenario_key_sha256").GetString()!;
+        string expectedCanonical = doc.RootElement.GetProperty("canonical_utf8").GetString()!;
+        string fixtureScenarioRaw = doc.RootElement.GetProperty("scenario").GetRawText();
+
+        Assert.Equal(expectedCanonical, canonicalUtf8);
+        Assert.Equal(expectedKey, keySha256);
+        Assert.True(FailureReplayJson.TryDeserializeScenario(fixtureScenarioRaw, out ReplayScenario? fromFixture, out string? fErr), fErr);
+        Assert.Equal(expectedKey, FailureReplayJson.ComputeScenarioKey(fromFixture!));
+
+        _out.WriteLine($"GOLDEN_SCENARIO_KEY_SHA256={keySha256}");
+        _out.WriteLine($"GOLDEN_SCENARIO_JSON={scenarioJson}");
+    }
+
+    [Fact]
+    public void Wave15_R1R2R5_PythonTicketMetadata_RunIdGeneration_AndOutcomeParentPerturbationCorrelation()
+    {
+        // 1. Strict deserialization of Python-authored ReplayTicket with all optional metadata fields.
+        string pyTicketJson = """
+            {
+              "ticketId": "py-t-0001",
+              "source": 2,
+              "requestedSubtype": 1,
+              "stage": 6,
+              "scenarioKey": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "scenario": null,
+              "scenarioSeed": 7711,
+              "botSeed": 8822,
+              "spawnSeed": 9933,
+              "runId": "wave15-pilot-run01",
+              "hostId": 4,
+              "generation": 3,
+              "parentKey": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "perturbation": "yaw+8deg"
+            }
+            """;
+        Assert.True(FailureReplayJson.TryDeserializeTicket(pyTicketJson, out ReplayTicket? ticket, out string? tErr), tErr);
+        Assert.NotNull(ticket);
+        Assert.Equal("wave15-pilot-run01", ticket!.RunId);
+        Assert.Equal(4, ticket.HostId);
+        Assert.Equal(3, ticket.Generation);
+        Assert.Equal("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", ticket.ParentKey);
+        Assert.Equal("yaw+8deg", ticket.Perturbation);
+
+        // Minimal ticket omitting optional fields defaults cleanly under UnmappedMemberHandling.Disallow.
+        string minTicketJson = """{"ticketId":"min-1","source":0,"requestedSubtype":0,"stage":6,"scenarioKey":null,"scenario":null}""";
+        Assert.True(FailureReplayJson.TryDeserializeTicket(minTicketJson, out ReplayTicket? minTicket, out string? mErr), mErr);
+        Assert.NotNull(minTicket);
+        Assert.Null(minTicket!.RunId);
+        Assert.Equal(0, minTicket.HostId);
+        Assert.Equal(1, minTicket.Generation);
+        Assert.Null(minTicket.ParentKey);
+        Assert.Null(minTicket.Perturbation);
+
+        // Unknown field and out-of-range source/subtype still strictly rejected!
+        Assert.False(FailureReplayJson.TryDeserializeTicket(
+            """{"ticketId":"bad","source":0,"requestedSubtype":0,"stage":6,"scenarioKey":null,"scenario":null,"bogusField":1}""", out _, out _));
+        Assert.False(FailureReplayJson.TryDeserializeTicket(
+            """{"ticketId":"bad-src","source":4,"requestedSubtype":0,"stage":6,"scenarioKey":null,"scenario":null}""", out _, out _));
+        Assert.False(FailureReplayJson.TryDeserializeTicket(
+            """{"ticketId":"bad-sub","source":1,"requestedSubtype":10,"stage":6,"scenarioKey":null,"scenario":null}""", out _, out _));
+
+        // 2. End-to-end mailbox run: RunId, Generation, ParentKey, Perturbation flow into outbox JSONL!
+        string? dataRoot = ResolveRealMapDataRoot();
+        if (dataRoot is null) return;
+
+        ResetWave15Cvars();
+        string tmpDir = Path.Combine(Path.GetTempPath(), "va_w15_r5_" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var mb = new FailureReplayMailbox(tmpDir, hostId: 5, runId: "wave15-pilot-run01", generation: 3);
+            var siblingTicket = new ReplayTicket(
+                TicketId: "pert-001",
+                Source: (byte)ReplaySource.FreshHard,
+                RequestedSubtype: (byte)ReplayHardSubtype.S6LongRoute,
+                Stage: 6,
+                ScenarioKey: null,
+                Scenario: null,
+                ScenarioSeed: 15501,
+                BotSeed: 15502,
+                SpawnSeed: 15503,
+                RunId: "wave15-pilot-run01",
+                HostId: 5,
+                Generation: 3,
+                ParentKey: "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                Perturbation: "yaw-8deg");
+            FailureReplayMailbox.PublishTicketAtomic(mb.InboxDir, 1, siblingTicket);
+
+            var env = new TrainingEnv(new TrainingEnv.Config
+            {
+                Agents = 1,
+                TicksPerStep = 4,
+                MaxSteps = 10,
+                Stage = CourseGenerator.Stage.RealMaps,
+                Seed = 15500,
+                DataRoot = dataRoot,
+                MapList = "stormkeep",
+                TraceFan = false,
+                FailureReplayDir = tmpDir,
+                FailureReplayHostId = 5,
+                FailureReplayRunId = "wave15-pilot-run01",
+                FailureReplayGeneration = 3,
+            });
+            var obs = new float[TrainingEnv.ObservationSize];
+            var rew = new float[1];
+            var dones = new byte[1];
+            var trunc = new byte[1];
+            var act = new float[] { 1f, 0f, 0f, 0f, 0f, 0f, 0f, 0f };
+
+            env.Reset(obs);
+            for (int s = 0; s < 10 && !env.AllDone(); s++)
+                env.Step(act, obs, rew, dones, trunc);
+            env.Shutdown();
+
+            string[] outFiles = Directory.GetFiles(mb.OutboxDir, "*.jsonl");
+            Assert.NotEmpty(outFiles);
+            string rawJsonl = File.ReadAllText(outFiles[0], Encoding.UTF8);
+            Assert.DoesNotContain("isFinite", rawJsonl, StringComparison.OrdinalIgnoreCase);
+
+            var seen = new HashSet<(string, int, int, long)>();
+            var events = new List<ReplayOutcomeEvent>();
+            int added = FailureReplayMailbox.IngestOutboxDirectory(mb.OutboxDir, seen, events, out _, out int malformed);
+            Assert.Equal(0, malformed);
+            Assert.Equal(1, added);
+            ReplayOutcomeEvent ev = events[0];
+            Assert.Equal("wave15-pilot-run01", ev.RunId);
+            Assert.Equal(5, ev.HostId);
+            Assert.Equal(3, ev.Generation);
+            Assert.Equal("pert-001", ev.TicketId);
+            Assert.Equal("cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", ev.ParentKey);
+            Assert.Equal("yaw-8deg", ev.Perturbation);
+            Assert.NotNull(ev.Scenario);
+        }
+        finally
+        {
+            if (Directory.Exists(tmpDir)) Directory.Delete(tmpDir, recursive: true);
+            ResetWave15Cvars();
+        }
+    }
+
+    [Fact]
+    public void Wave15_D1_PairedBenchmark_TwoDistinct576Policies_ZeroOfThirtyOpeningMismatches()
+    {
+        string? dataRoot = ResolveRealMapDataRoot();
+        if (dataRoot is null) return;
+
+        ResetWave15Cvars();
+        string tmpDir = Path.Combine(Path.GetTempPath(), "va_w15_paired30_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmpDir);
+        try
+        {
+            // Two distinct 576-input recurrent policies with different seeds & non-zero biases so they
+            // emit divergent crouch/weapon/fire actions (previously triggering 19/30 opening mismatches!).
+            string polAPath = Path.Combine(tmpDir, "policy_a_576.vxpw");
+            string polBPath = Path.Combine(tmpDir, "policy_b_576.vxpw");
+            PolicyNetwork.CreateUntrainedRecurrent(
+                NeuralObservation.Size, ActionSpace.Size, trunkWidth: 64, trunkLayers: 1, gruHidden: 32,
+                seed: 15701, label: "paired-a", nonZeroBiases: true).SaveV2(polAPath);
+            PolicyNetwork.CreateUntrainedRecurrent(
+                NeuralObservation.Size, ActionSpace.Size, trunkWidth: 64, trunkLayers: 1, gruHidden: 32,
+                seed: 15799, label: "paired-b", nonZeroBiases: true).SaveV2(polBPath);
+
+            int[] stages = { 5, 6, 9, 10, 11, 12 };
+            const int epsPerStage = 5;
+            int totalChecked = 0;
+            int totalMismatches = 0;
+
+            foreach (int stage in stages)
+            {
+                string jsonA = Path.Combine(tmpDir, $"s{stage}_a.json");
+                string jsonB = Path.Combine(tmpDir, $"s{stage}_b.json");
+
+                string[] MakeArgs(string polPath, string outJson) => new[]
+                {
+                    "--bench", "3000",
+                    "--bench-episodes", epsPerStage.ToString(),
+                    "--max-steps", "40",
+                    "--stage", stage.ToString(),
+                    "--agents", "1",
+                    "--seed", "15777",
+                    "--data", dataRoot,
+                    "--no-tracefan",
+                    "--policy", polPath,
+                    "--episode-json", outJson,
+                };
+
+                Assert.Equal(0, Program.Main(MakeArgs(polAPath, jsonA)));
+                Assert.Equal(0, Program.Main(MakeArgs(polBPath, jsonB)));
+
+                using var docA = System.Text.Json.JsonDocument.Parse(File.ReadAllText(jsonA));
+                using var docB = System.Text.Json.JsonDocument.Parse(File.ReadAllText(jsonB));
+                var epsA = docA.RootElement.GetProperty("episodes");
+                var epsB = docB.RootElement.GetProperty("episodes");
+                Assert.Equal(epsPerStage, epsA.GetArrayLength());
+                Assert.Equal(epsPerStage, epsB.GetArrayLength());
+
+                for (int e = 0; e < epsPerStage; e++)
+                {
+                    totalChecked++;
+                    string idA = epsA[e].GetProperty("scenario_id").GetString()!;
+                    string idB = epsB[e].GetProperty("scenario_id").GetString()!;
+                    string obsA = epsA[e].GetProperty("opening_obs_sha256").GetString()!;
+                    string obsB = epsB[e].GetProperty("opening_obs_sha256").GetString()!;
+                    if (!string.Equals(idA, idB, StringComparison.Ordinal)
+                        || !string.Equals(obsA, obsB, StringComparison.Ordinal))
+                    {
+                        totalMismatches++;
+                        _out.WriteLine($"MISMATCH S{stage} ep={e}: idA={idA[..12]} idB={idB[..12]} obsA={obsA[..12]} obsB={obsB[..12]}");
+                    }
+                }
+            }
+
+            _out.WriteLine($"Paired 576-policy openings across S5/S6/S9/S10/S11/S12: {totalMismatches}/{totalChecked} mismatches");
+            Assert.Equal(30, totalChecked);
+            Assert.Equal(0, totalMismatches);
+        }
+        finally
+        {
+            if (Directory.Exists(tmpDir)) Directory.Delete(tmpDir, recursive: true);
+            ResetWave15Cvars();
+        }
+    }
+
+    [Fact]
+    public void Wave15_MovementSafety_HandoffPitch90To25_SustainedImpulseVeto_AndSweptCollisionVeto()
+    {
+        static CollisionWorld BuildArena(bool leftWall, bool rightWall, bool leftLava)
+        {
+            var col = new CollisionWorld();
+            // Wide flat floor spanning X=[-512..2048], Y=[-512..512], Z=[-64..0]
+            col.AddBrush(Brush.FromBox(new Vector3(-512f, -512f, -64f), new Vector3(2048f, 512f, 0f), SuperContents.Solid));
+            if (leftWall)
+                col.AddBrush(Brush.FromBox(new Vector3(-256f, 44f, 0f), new Vector3(1536f, 128f, 256f), SuperContents.Solid));
+            if (rightWall)
+                col.AddBrush(Brush.FromBox(new Vector3(-256f, -128f, 0f), new Vector3(1536f, -44f, 256f), SuperContents.Solid));
+            if (leftLava)
+                col.AddBrush(Brush.FromBox(new Vector3(-256f, 36f, -32f), new Vector3(1536f, 256f, 64f), SuperContents.Lava));
+            col.BuildGrid();
+            return col;
+        }
+
+        static MoveIntent MakeEligibleIntent(NavField field, NavDistanceField route, Vector3 origin, Vector3 goal)
+        {
+            var ribPts = new Vector3[NeuralObservation.RouteSamples];
+            var ribHaz = new float[NeuralObservation.RouteSamples];
+            var ribExtra = new float[NeuralObservation.RibbonExtraFloats];
+            route.SampleCompositeCorridorAndRibbon(origin, null, 320f, NeuralObservation.RouteSpacing,
+                ribPts, ribHaz, ribExtra, out Vector3 near, out Vector3 far, out float dHere, isAirborne: true);
+            var intent = MoveIntent.Idle(goal);
+            intent.Route = route;
+            intent.CorridorA = near;
+            intent.CorridorB = far;
+            intent.Urgency = 1f;
+            object boxed = intent;
+            typeof(MoveIntent).GetField("PrecomputedRibbonPoints", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(boxed, ribPts);
+            typeof(MoveIntent).GetField("PrecomputedRibbonHazards", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(boxed, ribHaz);
+            typeof(MoveIntent).GetField("PrecomputedRibbonExtra", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(boxed, ribExtra);
+            typeof(MoveIntent).GetField("PrecomputedDistanceHere", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(boxed, dHere);
+            typeof(MoveIntent).GetField("HasPrecomputedDistanceHere", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(boxed, true);
+            return (MoveIntent)boxed;
+        }
+
+        // ---- 1. Pitch +90° -> adversarial +25° target AND -90° -> -20° target BOTH recover within ±25.0° in <= 0.75s! ----
+        {
+            CollisionWorld col = BuildArena(leftWall: false, rightWall: false, leftLava: false);
+            var gw = new GameWorld(col, new List<EntityDict>
+            {
+                new("worldspawn"),
+                new("info_player_deathmatch") { Origin = new Vector3(0f, 0f, 24f) },
+            });
+            gw.Boot("dm");
+            NavField field = NavFieldBaker.Bake(col, "w15_safe_open", NavFieldIo.GeometryHash(col));
+            NavDistanceField route = NavDistanceField.Build(field, new Vector3(1600f, 0f, 24f));
+
+            try
+            {
+                Cvars.Set("bot_neural_traversal_gaze", "1");
+                Cvars.Set("bot_neural_pro_strafe", "1");
+                float dt = 1f / 64f;
+
+                foreach ((float startPitch, float pitchReq) in new[] { (90f, 12f), (-90f, -12f) })
+                {
+                    var bot = new Player
+                    {
+                        Origin = new Vector3(0f, 0f, 48f),
+                        Velocity = new Vector3(460f, 0f, 40f),
+                        ViewAngles = new Vector3(startPitch, 0f, 0f),
+                        Health = 100f,
+                        Mins = SpawnSystem.PlayerMins,
+                        Maxs = SpawnSystem.PlayerMaxs,
+                    };
+                    MoveIntent intent = MakeEligibleIntent(field, route, bot.Origin, new Vector3(1600f, 0f, 24f));
+                    // Downward terrain slope on +90° test forces raw terrainPitch + 15*v right up against +25°!
+                    if (startPitch > 0f)
+                        intent.CorridorB = new Vector3(640f, 0f, -200f);
+
+                    var state = default(TraversalState);
+                    TraversalController.Reset(ref state, bot);
+                    // Simulate coming directly out of ExpertCombat at ±90°.
+                    var act = new NeuralAction { MoveForward = 1f, PitchDelta = pitchReq, WeaponSelect = -1 };
+                    TraversalController.BeginDecision(ref state, bot, in intent, in act, Vector3.UnitX,
+                        new Vector3(startPitch, 0f, 0f), field, now: 1.0f, maxSpeed: 360f,
+                        hasFinalViewOverride: true, isCombatTracking: true, isSettledHold: false,
+                        earlyBrakeActive: false, recenterActive: false, excludeProStrafe: false);
+                    Assert.Equal(TraversalOwnerMode.ExpertCombat, state.OwnerMode);
+
+                    Vector3 view = new(startPitch, 0f, 0f);
+                    Vector3 move = new(360f, 0f, 0f);
+                    float t0 = 1.0625f;
+                    float pitchAt075 = startPitch;
+                    float maxAfter075 = 0f;
+
+                    for (int t = 0; t < 80; t++) // 1.25 s total (tick 47 = 0.75 s elapsed after 48 ticks)
+                    {
+                        float now = t0 + t * dt;
+                        if ((t & 3) == 0)
+                        {
+                            TraversalController.BeginDecision(ref state, bot, in intent, in act, Vector3.UnitX,
+                                view, field, now: now, maxSpeed: 360f,
+                                hasFinalViewOverride: false, isCombatTracking: false, isSettledHold: false,
+                                earlyBrakeActive: false, recenterActive: false, excludeProStrafe: false);
+                        }
+                        TraversalController.AdvanceTick(ref state, bot, field, dt, now, 360f,
+                            gazeEnabled: true, proStrafeEnabled: false, shadowEnabled: false, preserveMaskedMove: false,
+                            ref view, ref move);
+                        if (t == 47) pitchAt075 = view.X;
+                        if (t >= 47) maxAfter075 = MathF.Max(maxAfter075, MathF.Abs(view.X));
+                    }
+
+                    _out.WriteLine($"Handoff recovery startPitch={startPitch:+0;-0}° -> at 0.75s: {pitchAt075:F3}°, maxAbsAfter075={maxAfter075:F3}°");
+                    Assert.True(MathF.Abs(pitchAt075) <= 25.0f, $"startPitch={startPitch}° lingered outside ±25° at 0.75s: {pitchAt075:F3}°");
+                    Assert.True(maxAfter075 <= 25.0f + 1e-3f, $"startPitch={startPitch}° exceeded ±25° after 0.75s: {maxAfter075:F3}°");
+                }
+
+                // ---- 2. Sustained 700 qu/s airborne knockback AND teleport veto pro-strafe for the FULL veto window (>= 0.25s)! ----
+                foreach (bool isTeleport in new[] { false, true })
+                {
+                    var bot = new Player
+                    {
+                        Origin = new Vector3(0f, 0f, 56f),
+                        Velocity = new Vector3(650f, 0f, 60f),
+                        ViewAngles = new Vector3(0f, 0f, 0f),
+                        Health = 100f,
+                        Mins = SpawnSystem.PlayerMins,
+                        Maxs = SpawnSystem.PlayerMaxs,
+                    };
+                    MoveIntent intent = MakeEligibleIntent(field, route, bot.Origin, new Vector3(1600f, 0f, 24f));
+                    // Diagonal strafe wish (45° forward-right) at 650 qu/s: 0° offset lies outside acos(360/650)=56.4°
+                    // (zero accel), while -15°/-22.5° enters the optimal Xonotic strafe-accel cone!
+                    var act = new NeuralAction { MoveForward = 0.70710677f, MoveRight = 0.70710677f, WeaponSelect = -1 };
+                    var state = default(TraversalState);
+                    TraversalController.Reset(ref state, bot);
+
+                    Vector3 view = bot.ViewAngles;
+                    Vector3 move = new(360f, 0f, 0f);
+                    float now = 2.0f;
+
+                    // Confirm pro-strafe IS active cleanly before the impulse!
+                    for (int t = 0; t < 8; t++)
+                    {
+                        if ((t & 3) == 0)
+                            TraversalController.BeginDecision(ref state, bot, in intent, in act, Vector3.UnitX,
+                                view, field, now, 360f, false, false, false, false, false, false);
+                        TraversalController.AdvanceTick(ref state, bot, field, dt, now, 360f,
+                            gazeEnabled: true, proStrafeEnabled: true, shadowEnabled: false, preserveMaskedMove: false,
+                            ref view, ref move);
+                        now += dt;
+                    }
+                    Assert.True(MathF.Abs(state.StrafeOffset) > 0.1f,
+                        $"pro-strafe should engage on open airborne flight before impulse " +
+                        $"(owner={state.OwnerMode} active={state.Active} eligible={state.ProStrafeDecisionEligible} " +
+                        $"allowRepeat={state.AllowRepeatProjection} offset={state.StrafeOffset} " +
+                        $"impUntil={state.ImpulseVetoUntil} impLand={state.ImpulseVetoUntilLand} now={now})");
+
+                    // Apply 700 qu/s airborne knockback OR mid-air teleport!
+                    if (isTeleport)
+                    {
+                        bot.LastTeleportTime = now;
+                    }
+                    else
+                    {
+                        bot.Velocity += new Vector3(0f, 700f, 120f);
+                        bot.PhysicsKnockbackCount++;
+                    }
+
+                    // Over the next 24 ticks (0.375s > 0.25s) while airborne, pro-strafe MUST stay strictly suppressed on EVERY tick!
+                    for (int t = 0; t < 24; t++)
+                    {
+                        if ((t & 3) == 0)
+                            TraversalController.BeginDecision(ref state, bot, in intent, in act, Vector3.UnitX,
+                                view, field, now, 360f, false, false, false, false, false, false);
+                        TraversalController.AdvanceTick(ref state, bot, field, dt, now, 360f,
+                            gazeEnabled: true, proStrafeEnabled: true, shadowEnabled: false, preserveMaskedMove: false,
+                            ref view, ref move);
+                        Assert.True(state.StrafeOffset == 0f,
+                            $"{(isTeleport ? "teleport" : "700qu/s knockback")} failed sustained veto at tick {t} ({t * dt:F3}s): StrafeOffset={state.StrafeOffset}");
+                        now += dt;
+                    }
+                }
+            }
+            finally
+            {
+                gw.Shutdown();
+                ResetWave15Cvars();
+            }
+        }
+
+        // ---- 3. Swept collision veto blocks wall & lava-hazard pro-strafe wish nudges! ----
+        foreach ((string label, bool leftWall, bool rightWall, bool leftLava) in new[]
+        {
+            ("both-walls-narrow-corridor", true, true, false),
+            ("left-wall-only", true, false, false),
+            ("left-lava-hazard", false, false, true),
+        })
+        {
+            CollisionWorld col = BuildArena(leftWall, rightWall, leftLava);
+            var gw = new GameWorld(col, new List<EntityDict>
+            {
+                new("worldspawn"),
+                new("info_player_deathmatch") { Origin = new Vector3(0f, 0f, 24f) },
+            });
+            gw.Boot("dm");
+            // Bake a wide-open navfield so the swept collision/PointContents veto (not just static ribbon clearance!) is proven directly!
+            CollisionWorld wideFloor = BuildArena(leftWall: false, rightWall: false, leftLava: false);
+            NavField wideField = NavFieldBaker.Bake(wideFloor, "w15_swept_open", NavFieldIo.GeometryHash(wideFloor));
+            NavDistanceField route = NavDistanceField.Build(wideField, new Vector3(1600f, 0f, 24f));
+
+            try
+            {
+                Cvars.Set("bot_neural_traversal_gaze", "1");
+                Cvars.Set("bot_neural_pro_strafe", "1");
+                float dt = 1f / 64f;
+
+                var bot = new Player
+                {
+                    Origin = new Vector3(0f, 0f, 48f),
+                    Velocity = new Vector3(650f, 0f, 40f),
+                    ViewAngles = new Vector3(0f, 0f, 0f),
+                    Health = 100f,
+                    Mins = SpawnSystem.PlayerMins,
+                    Maxs = SpawnSystem.PlayerMaxs,
+                };
+                MoveIntent intent = MakeEligibleIntent(wideField, route, bot.Origin, new Vector3(1600f, 0f, 24f));
+                // Forward-left diagonal strafe wish (MoveRight < 0 -> +Y left in Quake/Xonotic frame) tests that
+                // swept wall/lava checks on the +Y left side actively veto steering into the left obstacle!
+                var act = new NeuralAction { MoveForward = 0.70710677f, MoveRight = -0.70710677f, WeaponSelect = -1 };
+                var state = default(TraversalState);
+                TraversalController.Reset(ref state, bot);
+                Vector3 view = bot.ViewAngles;
+                Vector3 move = new(360f, 0f, 0f);
+
+                for (int t = 0; t < 24; t++)
+                {
+                    float now = 1f + t * dt;
+                    if ((t & 3) == 0)
+                        TraversalController.BeginDecision(ref state, bot, in intent, in act, Vector3.UnitX,
+                            view, wideField, now, 360f, false, false, false, false, false, false);
+                    TraversalController.AdvanceTick(ref state, bot, wideField, dt, now, 360f,
+                        gazeEnabled: true, proStrafeEnabled: true, shadowEnabled: false, preserveMaskedMove: false,
+                        ref view, ref move);
+
+                    if (leftWall && rightWall)
+                        Assert.Equal(0f, state.StrafeOffset);
+                    else
+                        Assert.True(state.StrafeOffset <= 0.01f, $"{label} tick {t}: swept collision veto allowed steering into left obstacle (StrafeOffset={state.StrafeOffset:F2}°)");
+                }
+            }
+            finally
+            {
+                gw.Shutdown();
+                ResetWave15Cvars();
+            }
         }
     }
 }

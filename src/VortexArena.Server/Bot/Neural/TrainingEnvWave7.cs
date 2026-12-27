@@ -2713,23 +2713,28 @@ public sealed partial class TrainingEnv
 
             ct.Player.Health = 500f;
             ct.Player.MaxHealth = 500f;
+            ct.Player.SetResource(ResourceType.Armor, 0f);
             ct.Player.DeadState = DeadFlag.No;
+            ct.Player.IsDucked = false;
+            ct.Player.Mins = SpawnSystem.PlayerMins;
+            ct.Player.Maxs = SpawnSystem.PlayerMaxs;
             ct.Player.Flags &= ~EntFlags.NoTarget;
-            if (ct.Player.Mins == Vector3.Zero && ct.Player.Maxs == Vector3.Zero)
-            {
-                ct.Player.Mins = SpawnSystem.PlayerMins;
-                ct.Player.Maxs = SpawnSystem.PlayerMaxs;
-            }
             if (ct.Player.ViewOfs == Vector3.Zero)
                 ct.Player.ViewOfs = new Vector3(0f, 0f, 24f);
 
             if (Weapons.ByName("blaster") is { } blaster)
             {
+                ct.Player.OwnedWeaponSet.Clear();
                 ct.Player.OwnedWeaponSet.Add(blaster);
                 Inventory.SwitchWeapon(ct.Player, blaster);
                 WeaponSlotState st = ct.Player.WeaponState(new WeaponSlot(0));
                 st.CurrentWeaponId = blaster.RegistryId;
                 st.SwitchWeaponId = blaster.RegistryId;
+                st.SwitchingWeaponId = blaster.RegistryId;
+                st.AttackFinished = 0f;
+                st.WeaponNextThink = 0f;
+                st.WeaponThink = null;
+                st.Reloading = false;
                 st.State = WeaponFireState.Ready;
             }
 

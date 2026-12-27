@@ -88,7 +88,7 @@ public sealed partial class BotBrain
     public readonly BotAim Aim;
 
     private readonly GoalRater _rater = new();
-    private readonly Random _rng;
+    private Random _rng;
 
     // Per-bot wr_aim scratch (QC the actor fields a weapon's wr_aim stamps, e.g. rifle .bot_secondary_riflemooth).
     private BotAimState _botAimState;
@@ -447,6 +447,13 @@ public sealed partial class BotBrain
     {
         _neuralTicksUntilThink = 0;
         _nextThink = 0f;
+    }
+
+    internal void ReseedForEpisode(int seed)
+    {
+        int s = seed == 0 ? 1 : seed;
+        _rng = new Random(s);
+        Aim.Reseed(s);
     }
 
     /// <summary>Reset per-life / per-episode brain and neural locomotor state (including GRU hidden state).</summary>

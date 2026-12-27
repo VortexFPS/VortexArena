@@ -31,6 +31,8 @@ public static class ClientSettings
         // store at boot, so they're visible/bindable in the menu and console before a match's overlay registers
         // them. Idempotent — keeps any value the user's config already set.
         Client.VignetteOverlay.RegisterDefaults(MenuState.Cvars);
+        Client.PostProcessOverlay.RegisterDefaults(MenuState.Cvars); // hud_postprocessing*, hud_powerup, r_damageblur, r_drawviewmodel, cl_viewmodel_scale
+        Hud.DamageIndicatorPanel.RegisterDefaults(MenuState.Cvars);  // hud_damage_indicator, hud_damage_indicator_alpha
         Client.ReticleOverlay.RegisterDefaults(MenuState.Cvars); // zoom scope reticle (cl_reticle*)
         Client.FrameProfiler.RegisterDefaults(MenuState.Cvars);
         Net.DemoFiles.RegisterDefaults(MenuState.Cvars);            // cl_autodemo, cl_autodemo_keep

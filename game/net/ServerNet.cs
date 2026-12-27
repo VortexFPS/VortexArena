@@ -249,6 +249,9 @@ public sealed class ServerNet : IDisposable
     /// <summary>Per-frame captured positional sounds (broadcast unreliable in the sound bundle, DP SV_StartSound).</summary>
     private readonly List<CapturedSound> _soundQueue = new();
 
+    /// <summary>Per-frame captured directional player damage hits (sent to the victim + their follow-spectators).</summary>
+    private readonly List<(Player Victim, NVec3 SourceOrigin, float Damage)> _damageIndicatorQueue = new();
+
     /// <summary>One connected client: its peer id, its player, the input ring + ack cursor.</summary>
     private readonly record struct CasingDelivery(int QueueIndex, bool FirstPerson);
 
@@ -416,6 +419,7 @@ public sealed class ServerNet : IDisposable
         // method (not a lambda) so Dispose() can unsubscribe and a re-host on a reused world won't double-subscribe.
         _world.Services.SoundImpl.Broadcast += OnSoundEmitted;
         _world.Services.SoundImpl.SamplePrecached += OnSoundPrecached;
+        VortexArena.Common.Gameplay.Damage.DamageSystem.PlayerDamaged += OnPlayerDamaged;
 
         // Install the lag-compensation hook so hitscan weapon traces rewind other players to the shooter's view
         // time (antilag.qc). Weapons call LagComp.Begin/End ambiently; this routes it to our rewind/restore.
@@ -3342,12 +3346,11 @@ public sealed class ServerNet : IDisposable
                     SendPacket(st.PeerId, _scratchWriter.WrittenSpan, reliable: true);
                 }
             }
-            if (!st.IsLocalHost && owner.FixAngle)
+            if (owner.FixAngle)
             {
                 _scratchWriter.Reset();
                 _scratchWriter.WriteByte((byte)NetControl.FixAngle);
-                _scratchWriter.WriteFloat(owner.FixAngleAngles.X);
-                _scratchWriter.WriteFloat(owner.FixAngleAngles.Y);
+                FixAngleWire.Write(_scratchWriter, owner.FixAngleAngles);
                 SendPacket(st.PeerId, _scratchWriter.WrittenSpan, reliable: true);
                 owner.FixAngle = false;
             }
@@ -3861,7 +3864,9 @@ public sealed class ServerNet : IDisposable
                 Alpha = QuantizeAlpha(kind == NetEntityKind.Projectile
                     ? Crylink.ProjectileRenderAlpha(e, _world.Time, _world.Simulation.TickSeconds)
                     : e.Alpha),
-                Owner = (e.Owner is Player op && _byPlayer.TryGetValue(op, out PeerState? ops)) ? ops.PeerId : 0,
+                Owner = e.GtCarrier is Player carrier
+                    ? NetIdFor(carrier)
+                    : (e.Owner is Player op ? NetIdFor(op) : 0),
                 // QC ItemStatus bits (items.qc). ITS_EXPIRING: a loot item in its despawn-fx window — set the
                 // frame it flips so the client starts the despawn animation. ITS_ANIMATE1/2: the item's static
                 // bob+spin class (set once at spawn from the def) so the client renders the float/rotation and
@@ -4919,6 +4924,53 @@ public sealed class ServerNet : IDisposable
         FlushFireballBlasts();
         FlushSounds();
         FlushNotifications();
+        FlushDamageIndicators();
+    }
+
+    private void OnPlayerDamaged(Player victim, NVec3 sourceOrigin, float damage)
+    {
+        if (damage <= 0f)
+            return;
+        if (_byPlayer.ContainsKey(victim))
+        {
+            _damageIndicatorQueue.Add((victim, sourceOrigin, damage));
+            return;
+        }
+        foreach (PeerState st in _peers.Values)
+        {
+            if (st.Accepted && st.Player is { IsObserver: true } obs && ReferenceEquals(obs.Spectatee, victim))
+            {
+                _damageIndicatorQueue.Add((victim, sourceOrigin, damage));
+                return;
+            }
+        }
+    }
+
+    private void FlushDamageIndicators()
+    {
+        if (_damageIndicatorQueue.Count == 0)
+            return;
+        for (int i = 0; i < _damageIndicatorQueue.Count; i++)
+        {
+            var (victim, sourceOrigin, damage) = _damageIndicatorQueue[i];
+            foreach (PeerState st in _peers.Values)
+            {
+                if (!st.Accepted || st.Player is null)
+                    continue;
+                bool match = ReferenceEquals(st.Player, victim)
+                    || (st.Player.IsObserver && ReferenceEquals(st.Player.Spectatee, victim));
+                if (!match)
+                    continue;
+                _scratchWriter.Reset();
+                _scratchWriter.WriteByte((byte)NetControl.DamageIndicator);
+                _scratchWriter.WriteFloat(sourceOrigin.X);
+                _scratchWriter.WriteFloat(sourceOrigin.Y);
+                _scratchWriter.WriteFloat(sourceOrigin.Z);
+                _scratchWriter.WriteFloat(damage);
+                SendPacket(st.PeerId, _scratchWriter.WrittenSpan, reliable: false);
+            }
+        }
+        _damageIndicatorQueue.Clear();
     }
 
     private void CaptureFireballBlast(FireballBlastEffect effect)
@@ -5340,6 +5392,8 @@ public sealed class ServerNet : IDisposable
         if (NotificationSystem.Sink is NotificationNetSink) NotificationSystem.Sink = NotificationSystem.Recorder;
         _world.Services.SoundImpl.Broadcast -= OnSoundEmitted; // drop the sound capture (avoid a re-host double-subscribe)
         _world.Services.SoundImpl.SamplePrecached -= OnSoundPrecached;
+        VortexArena.Common.Gameplay.Damage.DamageSystem.PlayerDamaged -= OnPlayerDamaged;
+        _damageIndicatorQueue.Clear();
         if (LagComp.Provider is LagCompProvider) LagComp.Provider = null;
         // drop the per-player physics resolver only if it is still OURS (a re-host may have installed a new one).
         if (ReferenceEquals(MovementParameters.PresetProvider, _presetProvider))

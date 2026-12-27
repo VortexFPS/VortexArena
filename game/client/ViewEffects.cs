@@ -34,6 +34,10 @@ namespace VortexArena.Game.Client;
 /// </summary>
 public partial class ViewEffects : CanvasLayer
 {
+    /// <summary>Live match instance (set on _Ready, cleared on _ExitTree) so sibling post-process overlays can read
+    /// <see cref="DamageFlash"/> and <see cref="UnderwaterFraction"/> without coupling into NetGame.</summary>
+    public static ViewEffects? ActiveInstance { get; private set; }
+
     // ColorRects stretched across the whole viewport; their alpha is what we animate (the RGB is the tint).
     private NightVisionOverlay _nightVision = null!;
     private ColorRect _damage = null!;        // gentle-mode solid flash (cl_gentle / cl_gentle_damage) + texture fallback
@@ -99,6 +103,7 @@ public partial class ViewEffects : CanvasLayer
 
     public override void _Ready()
     {
+        ActiveInstance = this;
         // Sit above the 3D view but below the HUD if the HUD's CanvasLayer has a higher layer (HUD defaults to 0;
         // we use a negative layer so health/ammo/crosshair composite ON TOP of the tint, matching CSQC draw order
         // where HUD_Damage/HUD_Contents run before the HUD panels but the crosshair draws last).
@@ -130,6 +135,12 @@ public partial class ViewEffects : CanvasLayer
             Api.Cvars.Register("hud_colorflash_alpha", "0.5");
 
         _myHealthPrev = 0f;
+    }
+
+    public override void _ExitTree()
+    {
+        if (ReferenceEquals(ActiveInstance, this))
+            ActiveInstance = null;
     }
 
     /// <summary>The centred <c>gfx/blood</c> splatter (QC HUD_Damage <c>drawpic(splash_pos, "gfx/blood", splash_size,

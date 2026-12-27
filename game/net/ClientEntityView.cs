@@ -205,6 +205,7 @@ public sealed partial class ClientEntityView : Node
                 if (s.Kind == NetEntityKind.Nameplate)
                     continue;
                 _seen.Add(id);
+                ApplyLocalCarriedFlagAttachment(in s, ref origin, ref angles);
                 if (!TrySkipUnchangedStaticItem(id, in s, origin, angles))
                 {
                     _dynamicIds.Add(id);
@@ -241,6 +242,7 @@ public sealed partial class ClientEntityView : Node
                     angles = s.Angles;
                     lean = s.Lean;
                 }
+                ApplyLocalCarriedFlagAttachment(in s, ref origin, ref angles);
                 DriveEntity(id, s, origin, angles, lean, animationDelta);
             }
 
@@ -256,8 +258,34 @@ public sealed partial class ClientEntityView : Node
     }
 
     private static bool IsStaticCacheEligible(in NetEntityState s)
-        => (s.Kind == NetEntityKind.Item && s.ObjState == 0)
+        => (s.Kind == NetEntityKind.Item && s.ObjState == 0 && s.Owner == 0)
         || (s.Kind == NetEntityKind.Generic && s.ObjState == 0 && s.Velocity == NVec3.Zero && s.Frame == 0);
+
+    /// <summary>
+    /// Smoothly attach a CTF flag carried by the local player onto the local predicted player pose
+    /// (instead of lagging behind on the interpolated server snapshot, eliminating 3rd-person &amp; reflection jitter).
+    /// Leaves vehicle-mounted flags on their server cockpit pose.
+    /// </summary>
+    private void ApplyLocalCarriedFlagAttachment(in NetEntityState s, ref NVec3 origin, ref NVec3 angles)
+    {
+        if (s.Kind != NetEntityKind.Item || s.Owner == 0 || s.Owner != _net.LocalNetId)
+            return;
+        if (_net.IsObserving || _net.SpectatingNetId != 0 || _net.Health <= 0)
+            return;
+        if (_net.LocalState is not { Kind: NetEntityKind.Player } local || local.VehicleView.VehKind != 0)
+            return;
+
+        string modelPath = s.Model;
+        if (string.IsNullOrEmpty(modelPath) && s.ModelIndex != 0 && ResolveModelIndex is not null)
+            modelPath = ResolveModelIndex(s.ModelIndex).Model;
+        if (!CtfFlagAttachment.IsCtfFlagModel(modelPath))
+            return;
+
+        NVec3 carrierOrigin = LocalBodyOrigin ?? _net.PredictedOrigin;
+        float carrierYaw = LocalBodyOrigin.HasValue ? LocalBodyAngles.Y : local.Angles.Y;
+        CtfFlagAttachment.ComputeCarriedPose(
+            carrierOrigin, carrierYaw, CtfFlagAttachment.DefaultCarryOffset, out origin, out angles);
+    }
 
     private static bool MatchesStaticCache(in StaticItemCache c, in NetEntityState s, NVec3 origin, NVec3 angles)
         => c.Kind == s.Kind

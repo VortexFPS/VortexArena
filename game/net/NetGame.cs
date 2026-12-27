@@ -433,12 +433,54 @@ public sealed partial class NetGame : Node3D
     {
         GameWorld? world = _serverWorld;
         if (world is null)
-            return null;
+            return TryExecuteClientDemoCommand(line);
         object? gate = _server?.SimGate;
         if (gate is null)
             return world.Commands.Execute(line, isServerConsole: true, caller: LocalServerPlayer).Output;
         lock (gate)
             return world.Commands.Execute(line, isServerConsole: true, caller: LocalServerPlayer).Output;
+    }
+
+    /// <summary>
+    /// Handle client-local demo recording commands (<c>record [name]</c>, <c>stop</c>, <c>stopdemo</c>) when
+    /// connected as a pure remote client (T62b). Returns null for all other commands so the console forwards
+    /// them to the remote server via <c>SendStringCommand</c>.
+    /// </summary>
+    private string? TryExecuteClientDemoCommand(string line)
+    {
+        if (_client is null || string.IsNullOrWhiteSpace(line))
+            return null;
+        string trimmed = line.Trim();
+        int space = trimmed.IndexOfAny(new[] { ' ', '\t' });
+        string verb = (space < 0 ? trimmed : trimmed[..space]).ToLowerInvariant();
+        if (verb == "record")
+        {
+            if (!_client.Accepted)
+                return "Cannot record: not connected to a server.";
+            if (IsReplay)
+                return "Cannot record during demo playback.";
+            if (_demoRecorder is not null)
+                return $"Already recording '{_demoRecorder.Path}' — run 'stop' first.";
+            string arg = space < 0 ? "" : trimmed[(space + 1)..].Trim().Trim('"');
+            string mapName = string.IsNullOrWhiteSpace(_client.ServerMapName) ? _map : _client.ServerMapName;
+            string name = string.IsNullOrWhiteSpace(arg)
+                ? DemoFiles.ServerName(mapName, System.DateTime.Now)
+                : arg;
+            return StartClientDemoRecording(name)
+                ? $"Recording client demo to {_demoRecorder!.Path}"
+                : $"Could not start client demo recording '{name}'.";
+        }
+        if (verb is "stop" or "stopdemo")
+        {
+            if (_demoRecorder is null)
+                return "Not currently recording a demo.";
+            string path = _demoRecorder.Path;
+            float dur = _demoRecorder.DurationSeconds;
+            uint frames = _demoRecorder.FrameCount;
+            StopDemoRecording();
+            return $"Stopped client demo recording: {path} ({dur:0.0}s, {frames} frames)";
+        }
+        return null;
     }
 
     public System.Collections.Generic.IEnumerable<Entity> ConsoleClientEntities =>
@@ -2462,6 +2504,78 @@ public sealed partial class NetGame : Node3D
     private VortexArena.Net.Demo.DemoRosterEntry RosterEntryFor(Player p)
         => new(_server!.NetIdForPlayer(p), p.NetName, (int)p.Team, p.Model, (int)p.Team);
 
+    private VortexArena.Net.Demo.ClientDemoTap? _clientDemoTap;
+    private bool _clientAutoDemoStarted;
+
+    /// <summary>Start client-side demo recording for a pure remote (<c>--connect</c>) client (T62b):
+    /// taps <see cref="ClientNet"/> snapshots, scoreboard roster, and event/sound/chat packets into a standard
+    /// <c>.xgd</c> demo file playable by <see cref="VortexArena.Net.Demo.DemoPlayback"/>.</summary>
+    private bool StartClientDemoRecording(string name)
+    {
+        if (_client is null || !_client.Accepted || _demoRecorder is not null || _demoPlayback is not null)
+            return false;
+        try
+        {
+            string path = ResolveDemoPath(name);
+            string mapName = string.IsNullOrWhiteSpace(_client.ServerMapName) ? _map : _client.ServerMapName;
+            string gametype = string.IsNullOrWhiteSpace(_client.ServerGametype) ? _gametype : _client.ServerGametype;
+            float tickRate = _client.ServerTickRate > 0f
+                ? _client.ServerTickRate
+                : (1f / VortexArena.Engine.Simulation.SimulationLoop.TicRate);
+            var header = new VortexArena.Net.Demo.DemoHeaderInfo
+            {
+                BuildParity = NetProtocol.BuildParity(),
+                TickRate = tickRate,
+                MapName = mapName,
+                Gametype = gametype,
+                StartWallclockUnixMs = System.DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+            };
+            if (_client.LatestScoreboard is { } sb)
+            {
+                for (int i = 0; i < sb.Rows.Count; i++)
+                {
+                    var row = sb.Rows[i];
+                    if (row.NetId <= 0 || row.IsSpectator) continue;
+                    string rname = string.IsNullOrWhiteSpace(row.Name) ? $"Player {row.NetId}" : row.Name;
+                    header.Roster.Add(new VortexArena.Net.Demo.DemoRosterEntry(row.NetId, rname, row.Team, "", row.Team));
+                }
+            }
+            float intervalTicks = _sharedCvars?.GetFloat("demo_keyframe_interval") ?? 0f;
+            float intervalSeconds = intervalTicks > 0f
+                ? intervalTicks / tickRate
+                : VortexArena.Net.Demo.DemoRecorder.DefaultKeyframeIntervalSeconds;
+            _demoRecorder = VortexArena.Net.Demo.DemoRecorder.CreateFile(path, header, intervalSeconds);
+            _clientDemoTap = new VortexArena.Net.Demo.ClientDemoTap(_demoRecorder);
+            _client.DemoTap = _clientDemoTap;
+            GD.Print($"[NetGame] client demo recording started: {path}");
+            return true;
+        }
+        catch (System.Exception ex)
+        {
+            GD.PrintErr($"[NetGame] could not start client demo recording '{name}': {ex.Message}");
+            _clientDemoTap = null;
+            _demoRecorder?.Dispose();
+            _demoRecorder = null;
+            return false;
+        }
+    }
+
+    /// <summary>Honor <c>cl_autodemo 1</c> on pure remote clients once the server's map name is known.</summary>
+    private void MaybeStartClientAutoDemo()
+    {
+        if (_clientAutoDemoStarted || _serverWorld is not null || _isListenServer || IsReplay
+            || _client is null || !_client.Accepted || _demoRecorder is not null)
+            return;
+        string mapName = _client.ServerMapName;
+        if (string.IsNullOrWhiteSpace(mapName))
+            return;
+        _clientAutoDemoStarted = true;
+        if (_sharedCvars is null || _sharedCvars.GetFloat(DemoFiles.AutoCvar) == 0f)
+            return;
+        DemoFiles.Prune((int)_sharedCvars.GetFloat(DemoFiles.KeepCvar) - 1);
+        StartClientDemoRecording(DemoFiles.AutoName(mapName, System.DateTime.Now));
+    }
+
     /// <summary>Detach + finalize the active demo recording (writes the seek index and patches the header
     /// duration — the file is now self-contained and playable). Also the <see cref="DemoControl.StopRecording"/>
     /// action and part of <see cref="Shutdown"/>, so a quit mid-match still saves the demo.</summary>
@@ -2471,6 +2585,9 @@ public sealed partial class NetGame : Node3D
             return;
         if (_server is not null)
             _server.DemoSink = null;
+        if (_client is not null)
+            _client.DemoTap = null;
+        _clientDemoTap = null;
         GD.Print($"[NetGame] demo recording finished: {_demoRecorder.Path} "
                  + $"({_demoRecorder.DurationSeconds:0.0}s, {_demoRecorder.FrameCount} frames)");
         _demoRecorder.Stop();
@@ -3389,6 +3506,7 @@ public sealed partial class NetGame : Node3D
             // SetupCameraAndHud (they need a HUD host); other notification text still goes to the console.
             _client.EffectReceived += OnEffectReceived;
             _client.FireballBlastReceived += OnFireballBlastReceived;
+            _client.DamageIndicatorReceived += OnDamageIndicatorReceived;
             _client.AttachedDamageReceived += _render.OnAttachedDamage;
             _render.DamageSpawnParity = id => _client.TryGetViewedState(id, out NetEntityState state)
                 && state.Alpha != 255 && (state.ModelIndex != 0 || !string.IsNullOrEmpty(state.Model))
@@ -4388,6 +4506,8 @@ public sealed partial class NetGame : Node3D
         Api.Cvars.Register("cl_eventchase_death", "2");
         Api.Cvars.Register("cl_eventchase_distance", "140");
         Api.Cvars.Register("cl_eventchase_speed", "1.3");
+        Api.Cvars.Register("r_drawviewmodel", "1");
+        Api.Cvars.Register("cl_viewmodel_scale", "1");
 
         // Port benchmark/demo knob (NOT a Base cvar; never archived): 1 = on a listen host, stay an observer
         // and follow a living bot (BenchSpectateThink) so a capture camera experiences real gameplay. The
@@ -4446,8 +4566,10 @@ public sealed partial class NetGame : Node3D
         // ChaseActive after UpdateCamera ran this frame), so the third-person death-cam doesn't show a floating gun.
         // ALSO hidden at intermission: QC FixIntermissionClient sets each weapon entity's effects = EF_NODRAW so the
         // viewmodel disappears once the match ends and the scoreboard takes over.
-        bool hidden = id < 0 || id >= VortexArena.Common.Gameplay.Weapons.Count
-            || _client.Health <= 0 || _view.ChaseActive || _client.MatchIntermission;
+        int drawViewModel = (int)CvarOr(ClientViewCvars ?? MenuState.Cvars, "r_drawviewmodel", 1f);
+        bool hidden = !VortexArena.Engine.Rendering.PostProcessFxMath.ShouldDrawViewModel(drawViewModel, _view.ChaseActive)
+            || id < 0 || id >= VortexArena.Common.Gameplay.Weapons.Count
+            || _client.Health <= 0 || _client.MatchIntermission;
 
         // [#43] Push the local profile color (_cl_color) to the server: listen host applies it directly
         // (QC SV_ChangeTeam — FFA-only recolor), a pure client sends the `color` command. Change-gated.
@@ -6201,6 +6323,7 @@ public sealed partial class NetGame : Node3D
         {
             _client.EffectReceived -= OnEffectReceived;
             _client.FireballBlastReceived -= OnFireballBlastReceived;
+            _client.DamageIndicatorReceived -= OnDamageIndicatorReceived;
             if (_render is not null)
                 _client.AttachedDamageReceived -= _render.OnAttachedDamage;
             _client.OnslaughtDestructionChanged -= OnOnslaughtDestructionChanged;
@@ -6820,6 +6943,10 @@ public sealed partial class NetGame : Node3D
                     LoadClientMapFromServer(_client.ServerMapName, _client.ServerGametype);
             }
 
+            MaybeStartClientAutoDemo();
+            if (_clientDemoTap is not null && (_client.ConnectionLost || _client.MapTransitionReceivedAt != 0))
+                StopDemoRecording();
+
             // Send the chosen character as soon as the host has a caller, even in third person
             // when a view weapon may never be equipped.
             PushForgeModel();
@@ -6977,30 +7104,26 @@ public sealed partial class NetGame : Node3D
                 _levelPortalRoll = _viewAngles.Z != 0f;
             }
             NVec3? fixAngle = _client.ConsumeFixAngle();
-            if (LocalServerPlayer is { FixAngle: true } fixSelf)
+            if (fixAngle is null && LocalServerPlayer is { FixAngle: true } fixSelf)
             {
                 fixAngle = fixSelf.FixAngleAngles;
                 fixSelf.FixAngle = false;
             }
             if (fixAngle is { } fa)
             {
-                // A predicted ordinary teleporter may already have applied this absolute facing.
-                float yawDiff = Mathf.Abs(Mathf.RadToDeg(Mathf.AngleDifference(
-                    Mathf.DegToRad(fa.Y), Mathf.DegToRad(_lastPredictedFixAngles.Y))));
-                bool predictedSame = Time.GetTicksMsec() * 0.001f - _lastPredictedFixTime < 1f
-                    && yawDiff < 2f
-                    && Mathf.Abs(Mathf.Clamp(fa.X, _pitchMinCv, _pitchMaxCv) - _lastPredictedFixAngles.X) < 2f;
-                if (!predictedSame)
+                float nowSec = Time.GetTicksMsec() * 0.001f;
+                NVec3 curView = new(_viewAngles.X, _viewAngles.Y, _viewAngles.Z);
+                bool applied = FixAngleWire.ApplyAuthoritative(
+                    ref curView, fa, _pitchMinCv, _pitchMaxCv, nowSec, _lastPredictedFixTime, _lastPredictedFixAngles);
+                if (applied)
                 {
-                    _viewAngles.X = Mathf.Clamp(fa.X, _pitchMinCv, _pitchMaxCv);
-                    _viewAngles.Y = fa.Y;
-                    _viewAngles.Z = 0f;
-                    _lastFixApplyTime = Time.GetTicksMsec() * 0.001f; // arm the predicted replay-echo discard window
+                    _viewAngles = curView;
+                    _lastFixApplyTime = nowSec; // arm the predicted replay-echo discard window
                     if (_viewModel is not null && GodotObject.IsInstanceValid(_viewModel))
                         _viewModel.NotifyTeleported();
                 }
                 if (MenuState.Cvars.GetFloat("sv_warpzone_trace") != 0f)
-                    GD.Print($"[wzview] authoritative {(predictedSame ? "skip (predicted already applied)" : "snap")} -> {fa}");
+                    GD.Print($"[wzview] authoritative {(applied ? "snap" : "skip (predicted already applied)")} -> {fa}");
             }
 
             // Local fire feedback runs EVERY render frame (before the input drain below), so the muzzle flash,
@@ -7859,6 +7982,30 @@ public sealed partial class NetGame : Node3D
             return;
         CrosshairPanel x = _fullHud.Crosshair;
 
+        // 2D directional damage indicator viewer pose + suppression (UW-0056 / UW-0063).
+        if (_fullHud.DamageIndicator is { } dmgInd)
+        {
+            int specId = _client?.SpectatingNetId ?? 0;
+            bool watchingSpec = specId != 0 && _client is not null
+                && _client.TryGetRemoteState(specId, out NetEntityState sp);
+            if (watchingSpec)
+            {
+                _client!.TryGetRemoteState(specId, out NetEntityState specState);
+                dmgInd.ViewerOrigin = specState.Origin;
+                dmgInd.ViewerYawDeg = specState.Angles.Y;
+            }
+            else
+            {
+                dmgInd.ViewerOrigin = _client is not null ? _client.PredictedOrigin : (LocalServerPlayer?.Origin ?? default);
+                dmgInd.ViewerYawDeg = _viewAngles.Y;
+            }
+            bool deadOrObs = _fullHud.Observing || _fullHud.Intermission
+                || (!watchingSpec && (_client is not null ? _client.Health <= 0 : (LocalServerPlayer?.Health ?? 0f) <= 0f));
+            dmgInd.Suppressed = deadOrObs;
+            if (deadOrObs)
+                dmgInd.Clear();
+        }
+
         // QC have_arc (view.qc:918-925): a viewmodel slot holding the Arc bypasses the beep antispam window
         // at cl_hitsound >= 2 (the beam's pitch shift must sound continuous). _equippedWeaponId mirrors
         // viewmodels[slot].activeweapon.
@@ -7879,6 +8026,11 @@ public sealed partial class NetGame : Node3D
             _fullHud.Ammo.NadeBonusCount = host.NadeBonus;
             _fullHud.Ammo.NadeBonusTypeId = host.NadeBonusType;
             _fullHud.Ammo.NadeBonusScoreFrac = host.NadeBonusScore;
+            _fullHud.Weapons.OffhandHookAvailable = IsOffhandHookEnabled;
+            _fullHud.Weapons.OffhandNadeAvailable = IsOffhandNadesEnabled;
+            _fullHud.Weapons.OffhandNadeCount = host.NadeBonus;
+            _fullHud.Weapons.OffhandNadeTypeId = host.NadeBonusType;
+            _fullHud.Weapons.OffhandNadeCharge = host.NadeBonusScore;
 
             // QC UpdateDamage/HitSound off the live stats. The host CAN follow-spectate (cl_bench_spectate, the
             // `spectate` command), and the server-side EndFrame stamp already mirrors the spectatee's feedback
@@ -7897,6 +8049,9 @@ public sealed partial class NetGame : Node3D
         {
             x.NadeTimer = 0f; x.CaptureProgress = 0f; x.ReviveProgress = 0f;
             _fullHud.Ammo.NadeBonusCount = 0; _fullHud.Ammo.NadeBonusTypeId = 0; _fullHud.Ammo.NadeBonusScoreFrac = 0f;
+            _fullHud.Weapons.OffhandHookAvailable = IsOffhandHookEnabled;
+            _fullHud.Weapons.OffhandNadeAvailable = IsOffhandNadesEnabled;
+            _fullHud.Weapons.OffhandNadeCount = 0; _fullHud.Weapons.OffhandNadeTypeId = 0; _fullHud.Weapons.OffhandNadeCharge = 0f;
 
             // FOLLOW-SPECTATOR: QC stamps the spectator's own feedback stats from their spectatee
             // (world.qc:2508 `IS_SPEC(it) ? it.enemy : it`), so watching someone frag sounds like playing.
@@ -7924,6 +8079,11 @@ public sealed partial class NetGame : Node3D
         _fullHud.Ammo.NadeBonusCount = ls.NadeBonus;
         _fullHud.Ammo.NadeBonusTypeId = ls.NadeBonusType;
         _fullHud.Ammo.NadeBonusScoreFrac = ls.NadeBonusScore;
+        _fullHud.Weapons.OffhandHookAvailable = IsOffhandHookEnabled;
+        _fullHud.Weapons.OffhandNadeAvailable = IsOffhandNadesEnabled;
+        _fullHud.Weapons.OffhandNadeCount = ls.NadeBonus;
+        _fullHud.Weapons.OffhandNadeTypeId = ls.NadeBonusType;
+        _fullHud.Weapons.OffhandNadeCharge = ls.NadeBonusScore;
 
         // QC UpdateDamage/HitSound off the networked stats; the spectatee id drops accumulated damage on a
         // spectatee switch (view.qc:907). The first slice seeds baselines silently (mid-match join).
@@ -11002,6 +11162,9 @@ public sealed partial class NetGame : Node3D
 
     private bool IsOffhandHookEnabled =>
         (((_client?.ServerFlags ?? Common.Gameplay.ServerFlags.Value) & Common.Gameplay.ServerFlags.OffhandHook) != 0);
+
+    private bool IsOffhandNadesEnabled =>
+        (((_client?.ServerFlags ?? Common.Gameplay.ServerFlags.Value) & Common.Gameplay.ServerFlags.OffhandNades) != 0);
 
     private VortexArena.Game.Hud.WheelSlotState ResolveWheelSlotState(VortexArena.Common.Input.WheelSlot slot)
     {
@@ -17226,7 +17389,7 @@ public sealed partial class NetGame : Node3D
     // The last PREDICTED fixangle apply (angles + wall-clock seconds), so the authoritative consume can
     // recognise the same crossing's server stamp and skip the double-apply. -1 = none yet.
     private NVec3 _lastPredictedFixAngles;
-    private float _lastPredictedFixTime = -1f;
+    private float _lastPredictedFixTime = float.NegativeInfinity;
 
     // The last APPLIED fixangle of either kind (wall-clock seconds) — the replay-echo discard window's anchor.
     private float _lastFixApplyTime = -1f;
@@ -18241,6 +18404,12 @@ public sealed partial class NetGame : Node3D
     {
         if (_render is not null && GodotObject.IsInstanceValid(_render))
             _render.Effects.Spawn(effect);
+    }
+
+    private void OnDamageIndicatorReceived(NVec3 sourceOrigin, float damage)
+    {
+        if (_fullHud?.DamageIndicator is { } dmgInd)
+            dmgInd.AddHit(sourceOrigin, damage);
     }
 
     private void OnEffectReceived(ClientNet.EffectEvent e)

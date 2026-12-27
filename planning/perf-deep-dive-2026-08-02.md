@@ -546,6 +546,9 @@ than the cvar names suggest: `f = (dist * viewzoom + 100) * detailreduction`, `/
 (`effects-normal.cfg:8`) — so **LOD1 lands at ~156 qu and LOD2 at ~668 qu**, not 1024/3072. We render
 full detail everywhere. Wiring the swap is a real, unexploited win (fewer verts, and fewer bones to pose
 if the LOD rigs are reduced — verify before claiming the bone half).
+*2026-12-26:* done for Player Forge characters (`PlayerModel.SetDetail`, `AssetLoader.PrepareCoarser`): with
+eight of them on Stormkeep it closed about 60 % of the graphics-card gap to stock models. Stock models still
+draw in full.
 
 **3. Adaptive quality feedback — the single most applicable design for a 2.0 ms target.**
 `CL_UpdateScreen` (`cl_screen.c:2130-2213`) EMA-filters measured render time, computes an adjustment

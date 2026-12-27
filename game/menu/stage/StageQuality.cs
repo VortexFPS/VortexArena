@@ -52,6 +52,7 @@ public sealed partial class MenuStage
         }
         bool reveal = Background && _quality == Still && q != Still && _stills is not null;
         _quality = q;
+        SetLive3D(q != Still);
         vp.Disable3D = q == Still;
         if (reveal) _reveal = 1f; else ShowStill(q == Still);
         if (q == Still || _env is null)
@@ -115,12 +116,18 @@ public sealed partial class MenuStage
         if (_released)
             return;
         _released = true;
+        SetWarmPause(false);
+        SetLive3D(false);
         Visible = false;
         DropStills();
         SetProcess(false);
         FreeResources();
         if (_counted) s_alive--;
-        if (s_alive == 0) ClientSettings.SetMenuScene(MenuState.Cvars, false);
+        if (s_alive <= 0)
+        {
+            ClearCachedStageWorld();
+            ClientSettings.SetMenuScene(MenuState.Cvars, false);
+        }
         if (s_alive > 0 || s_before is not { } b)
             return;
         Viewport vp = GetViewport();

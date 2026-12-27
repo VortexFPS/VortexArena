@@ -115,8 +115,63 @@ public partial class MenuAssetWarmer : Node
         _localModel = localModel ?? "";
     }
 
+    private static MenuAssetWarmer? s_active;
+    private bool _waitingForResume;
+
+    /// <summary>Wake a paused warmer once <see cref="Menu.Stage.MenuStage"/> finishes building or a menu transition ends.</summary>
+    public static void NotifyResume()
+    {
+        MenuAssetWarmer? w = s_active;
+        if (w is not null && GodotObject.IsInstanceValid(w) && w.IsInsideTree())
+            w.CallDeferred(MethodName.TryResumePending);
+    }
+
+    private const ulong IdleResumeDelayMs = 4000;
+    private const double LiveStageUnitPaceSec = 0.50;
+
+    private void TryResumePending()
+    {
+        if (!GodotObject.IsInstanceValid(this) || !IsInsideTree())
+            return;
+        if (Menu.Stage.MenuStage.IsBuildingOrPending || Menu.Vortex.VortexMenu.IsTransitioning)
+            return;
+        ulong now = Time.GetTicksMsec();
+        ulong lastNav = Menu.Vortex.VortexMenu.LastInteractionMsec;
+        if (lastNav > 0 && now >= lastNav && (now - lastNav) < IdleResumeDelayMs)
+        {
+            ScheduleResumeCheck((IdleResumeDelayMs - (now - lastNav) + 50.0) / 1000.0);
+            return;
+        }
+        _waitingForResume = false;
+        StartPendingUnits();
+    }
+
+    private void ScheduleResumeCheck(double seconds)
+    {
+        if (_waitingForResume || !GodotObject.IsInstanceValid(this) || !IsInsideTree())
+            return;
+        SceneTree? tree = GetTree();
+        if (tree is null)
+            return;
+        _waitingForResume = true;
+        tree.CreateTimer(Math.Max(0.05, seconds)).Timeout += () =>
+        {
+            if (!GodotObject.IsInstanceValid(this) || !IsInsideTree())
+                return;
+            _waitingForResume = false;
+            TryResumePending();
+        };
+    }
+
+    public override void _ExitTree()
+    {
+        if (ReferenceEquals(s_active, this))
+            s_active = null;
+    }
+
     public override void _Ready()
     {
+        s_active = this;
         // A gentler budget than the in-match default (2.0): a single GPU texture upload is indivisible and
         // costs 25-45 ms for a big player-model diffuse even on release, so the budget can only control HOW
         // OFTEN one lands, not how big it is. Halving it roughly halves the hitch rate, at the cost of the warm
@@ -203,19 +258,9 @@ public partial class MenuAssetWarmer : Node
             { string v = m; _pending.Enqueue(done => WarmModel(assets, v, skeletal: true, done)); }
         int weapons = weaponModels.Count, players = playerModels.Count, world = worldModels.Count;
 
-        // --- loose textures with no model to hang off: the particle atlas and the HUD art. Both are
-        //     map-independent and were paid at map load / first draw. They need no parse, so each is a single
-        //     texture job (worker: read + decode + upload). ---
-        int textures = 0;
-        foreach (string t in MapIndependentTextures())
-        {
-            string name = t;
-            _pending.Enqueue(done => _streamer.Request(
-                () => { assets.Assets.WarmTextureOffThread(name); return name; },
-                _ => done(),
-                BackgroundAssetStreamer.Priority.Low, $"menu-warm tex {name}"));
-            textures++;
-        }
+        // Loose HUD/particle GPU textures are NOT uploaded during the live menu: ImageTexture.CreateFromImage
+        // contends with Vulkan present (43-110 ms ASSET-BUILD hitches during menu navigation). LoadPrewarmer
+        // preloads ParticleFont in Wave 0 and streams CollectHudTextures() in parallel behind the loading screen.
 
         // --- sounds: the WHOLE registered set (announcer, pickup, voices, combat), not just sound/weapons/*.
         //     All of it is map-independent, and it used to be left to the IN-MATCH idle warmer. Decoded on the
@@ -236,24 +281,23 @@ public partial class MenuAssetWarmer : Node
 
         _unitsQueued = _pending.Count;
         _startedMsec = Time.GetTicksMsec();
-        StartPendingUnits();
+        // Defer starting prefetch units until MenuStage finishes building (if active) so startup never contends
+        // on CPU, GC, or GPU uploads during the opening seconds of the menu.
+        Callable.From(TryResumePending).CallDeferred();
 
         Log.Info($"[MenuWarmer] warming {weapons} weapon models + {players} player models + {world} world " +
-                 $"models + {textures} textures + {sounds} sounds + the effect catalogs into the shared " +
-                 "cache (background, menu-time).");
+                 $"models + {sounds} sounds + the effect catalogs into the shared " +
+                 "cache (background, menu-idle).");
     }
 
     /// <summary>
-    /// The map-independent loose textures worth holding before the first match: the DP particle atlas (every
-    /// explosion/impact/decal samples it) and the HUD art the in-match overlay draws on its first frame —
-    /// per-weapon icons, the configured crosshair plus its ring, the ammo icon, the nametag bar and the
-    /// progress bar. All are extension-agnostic base names resolved through the same
-    /// <see cref="AssetSystem.LoadTexture"/> path the HUD's <see cref="Hud.TextureCache"/> uses, so warming
-    /// them here makes that first draw a cache hit. A name that does not resolve is a cheap no-op.
+    /// The map-independent loose HUD textures worth holding before the first match frame — per-weapon icons,
+    /// the configured crosshair plus its ring, the ammo icon, the nametag bar and the progress bar. Consumed by
+    /// <see cref="LoadPrewarmer"/> behind the match loading screen so live menu navigation pays zero GPU upload stalls.
     /// </summary>
-    private IEnumerable<string> MapIndependentTextures()
+    internal static IEnumerable<string> CollectHudTextures()
     {
-        var names = new List<string> { ParticleFont.AtlasVPath };
+        var names = new List<string>(32);
 
         foreach (VortexArena.Common.Gameplay.Weapon w in VortexArena.Common.Gameplay.Weapons.All)
             foreach (string p in Hud.WeaponHud.IconPaths(w.NetName))
@@ -282,153 +326,30 @@ public partial class MenuAssetWarmer : Node
     }
 
     /// <summary>
-    /// Warm one WEAPON view-model / hand rig. Weapons render through <see cref="AssetLoader.LoadModel"/>, whose
-    /// parse cache <see cref="AssetLoader.PrepareModel"/> fills — off-thread — while handing back the material
-    /// names the eventual build will resolve.
+    /// Warm one model's pure-CPU parse/animation/sidecar caches completely off the main thread.
+    ///
+    /// <para>Deliberately does NOT push 2048² weapon/player GPU textures or compile custom Q3 <c>Shader</c>
+    /// resources during the live menu: profiling showed single <c>ImageTexture.CreateFromImage</c> uploads
+    /// stalling present for 40–60 ms and <c>ShaderCompiler</c>/<c>ShaderRD::version_set_code</c> stalling
+    /// Godot's render thread for 150–346 ms per material while the menu was active. All CPU parses, IQM
+    /// prepared surfaces, effect catalogs, and 223 sounds stay 100% hot in the process-lifetime cache with
+    /// zero GPU/render-thread contention, while <see cref="LoadPrewarmer"/> streams the match's needed GPU
+    /// textures in parallel behind the loading screen.</para>
     /// </summary>
     private void WarmModel(AssetLoader assets, string model, bool skeletal, Action done)
     {
         if (skeletal)
         {
-            // Players render through ParseSkeletalModel — a DIFFERENT cache from the weapon/world path (it holds
-            // the parsed IQM plus the pre-built AnimationLibrary, the 100-360 ms burst behind the bot-spawn hitch
-            // storm), so that is the one warmed for them.
-            // No box: the streamer calls back exactly once now, null included, so a failed parse advances
-            // the chain instead of stranding every unit behind it.
             _streamer.Request(
-                () => assets.ParseSkeletalModel(model, 0),                        // worker: IQM + sidecars + anims
-                parse => WarmMaterials(assets, model,
-                    parse is null ? Array.Empty<string>() : AssetLoader.EffectiveMaterials(parse), done),
+                () => assets.ParseSkeletalModel(model, 0),
+                _ => done(),
                 BackgroundAssetStreamer.Priority.Low, $"menu-warm {model}");
             return;
         }
-        // Worker: read + parse + sidecars. An empty list (a miss, or a main-thread-only MDL) still reaches
-        // the main phase and is still counted.
         _streamer.Request(
             () => assets.PrepareModel(model, 0),
-            mats => WarmMaterials(assets, model, mats ?? Array.Empty<string>(), done),
+            _ => done(),
             BackgroundAssetStreamer.Priority.Low, $"menu-warm {model}");
-    }
-
-    /// <summary>
-    /// The shared tail of both warms, in two waves. First one streamer job PER TEXTURE, entirely off the main
-    /// thread (read + decode + GPU upload — see <see cref="AssetSystem.WarmTextureOffThread"/>). Then, once
-    /// every texture has landed, one job PER MATERIAL whose main phase resolves exactly one material.
-    ///
-    /// <para>The per-material second wave is not cosmetic granularity. Resolving a material is Godot resource
-    /// construction — a <c>ShaderMaterial</c> plus, for a Q3 shader stage, a generated <c>Shader</c> whose code
-    /// Godot compiles — and it is the one step still on the main thread. Resolving a model's whole material set
-    /// in a single callback cost up to 20 ms in one frame; one per job puts each under the streamer's budget,
-    /// where the debt pacing can spread them.</para>
-    /// </summary>
-    private void WarmMaterials(AssetLoader assets, string model, IReadOnlyList<string> materials, Action done)
-    {
-        var textures = new List<string>();
-        foreach (string m in materials)
-            foreach (string t in assets.Assets.EnumerateMaterialTextureNames(m))
-                if (!textures.Contains(t))
-                    textures.Add(t);
-
-        if (textures.Count == 0)
-        {
-            WarmMaterialsWave(assets, model, materials, done);
-            return;
-        }
-
-        // ONE AT A TIME, chained: each job's main phase starts the next. Issuing a model's whole texture set at
-        // once put all four workers on a decode simultaneously, and a GC has to suspend every one of them — a
-        // gen0+gen1 collection measured 17.4 ms that way, which is a dropped frame even though the main thread
-        // did nothing. Serialising costs the warm wall-clock time it does not need, and nothing waits on it.
-        Chain(textures, t => () => assets.Assets.WarmTextureOffThread(t),
-              $"menu-warm {model} tex", () => WarmMaterialsWave(assets, model, materials, done));
-    }
-
-    /// <summary>
-    /// Second wave: one streamer job per material, each resolving exactly ONE material on the main thread (the
-    /// textures it samples are already uploaded by now, so the work is material/shader construction only). The
-    /// last one to land counts the model warmed.
-    /// </summary>
-    private void WarmMaterialsWave(AssetLoader assets, string model, IReadOnlyList<string> materials, Action done)
-    {
-        if (materials.Count == 0)
-        {
-            done();
-            return;
-        }
-
-        // Main thread: build each material one streamer tick at a time. Its textures were already decoded and
-        // uploaded off-thread by the wave above, so ResolveMaterial here is pure Godot Material/Shader
-        // construction on the main thread — never on a worker thread, because creating BaseMaterial3D /
-        // ShaderMaterial off-thread races on Godot 4.6's global MaterialStorage / BaseMaterial3D::dirty_materials
-        // state under thread_model=2. Chained through the streamer so BudgetMs spreads construction across frames.
-        ChainMain(materials, m => assets.Assets.ResolveMaterial(m),
-            $"menu-warm {model} mat", done);
-    }
-
-    /// <summary>
-    /// Run one streamer job per item, STRICTLY ONE AT A TIME, executing <paramref name="onMain"/> on the main
-    /// thread under the streamer's per-frame budget so Godot Material/Shader construction never runs off-thread.
-    /// </summary>
-    private void ChainMain(IReadOnlyList<string> items, Action<string> onMain, string label, Action done)
-    {
-        if (items.Count == 0)
-        {
-            done();
-            return;
-        }
-        void Step(int i)
-        {
-            if (i >= items.Count)
-            {
-                done();
-                return;
-            }
-            string item = items[i];
-            _streamer.Request(
-                () => item,
-                resolved =>
-                {
-                    if (resolved is not null)
-                        onMain(resolved);
-                    Step(i + 1);
-                },
-                BackgroundAssetStreamer.Priority.Low, $"{label} {item}");
-        }
-        Step(0);
-    }
-
-    /// <summary>
-    /// Run one streamer job per item, STRICTLY ONE AT A TIME: each job's main phase issues the next, and
-    /// <paramref name="done"/> fires after the last. <paramref name="makeWork"/> returns the worker-phase body
-    /// for an item.
-    ///
-    /// <para>The point is to bound how many workers are allocating at once. The main thread never runs any of
-    /// this, but a GC must suspend every thread that is, so N parallel decoders turn into an N-scaled pause on
-    /// the frame — measured at 17.4 ms for a gen0+gen1 collection with four workers busy. A background prefetch
-    /// with no deadline has no reason to buy parallelism at that price.</para>
-    /// </summary>
-    private void Chain(IReadOnlyList<string> items, Func<string, Action> makeWork, string label, Action done)
-    {
-        if (items.Count == 0)
-        {
-            done();
-            return;
-        }
-        void Step(int i)
-        {
-            if (i >= items.Count)
-            {
-                done();
-                return;
-            }
-            string item = items[i];
-            Action work = makeWork(item);
-            _streamer.Request(
-                () => { work(); return item; },
-                _ => Step(i + 1),
-                BackgroundAssetStreamer.Priority.Low, $"{label} {item}");
-        }
-        Step(0);
     }
 
     // (2026-08-01) MaterialList and SkeletalParseBox lived here only to smuggle a null past the streamer,
@@ -442,6 +363,20 @@ public partial class MenuAssetWarmer : Node
     /// exactly once when it finishes, which both frees its slot and pulls the next one in.</summary>
     private void StartPendingUnits()
     {
+        if (!GodotObject.IsInstanceValid(this) || !IsInsideTree())
+            return;
+        if (Menu.Stage.MenuStage.IsBuildingOrPending || Menu.Vortex.VortexMenu.IsTransitioning)
+        {
+            ScheduleResumeCheck(0.25);
+            return;
+        }
+        ulong now = Time.GetTicksMsec();
+        ulong lastNav = Menu.Vortex.VortexMenu.LastInteractionMsec;
+        if (lastNav > 0 && now >= lastNav && (now - lastNav) < IdleResumeDelayMs)
+        {
+            ScheduleResumeCheck((IdleResumeDelayMs - (now - lastNav) + 50.0) / 1000.0);
+            return;
+        }
         while (_unitsInFlight < MaxUnitsInFlight && _pending.Count > 0)
         {
             Action<Action> start = _pending.Dequeue();
@@ -455,12 +390,22 @@ public partial class MenuAssetWarmer : Node
     {
         _unitsInFlight--;
         _unitsWarmed++;
-        StartPendingUnits();
-        if (_unitsWarmed < _unitsQueued || _warmDoneLogged)
+        if (_unitsWarmed >= _unitsQueued)
+        {
+            if (!_warmDoneLogged)
+            {
+                _warmDoneLogged = true;
+                Log.Info($"[MenuWarmer] warm done ({_unitsWarmed} units in " +
+                         $"{(Time.GetTicksMsec() - _startedMsec) / 1000.0:0.0}s).");
+            }
             return;
-        _warmDoneLogged = true;
-        Log.Info($"[MenuWarmer] warm done ({_unitsWarmed} units in " +
-                 $"{(Time.GetTicksMsec() - _startedMsec) / 1000.0:0.0}s).");
+        }
+        // Pace background CPU decodes gently while the live 3D menu stage is rendering so OGG/IQM decode
+        // allocations never burst GC pauses across interactive menu frames.
+        if (Menu.Stage.MenuStage.IsLive3D)
+            ScheduleResumeCheck(LiveStageUnitPaceSec);
+        else
+            StartPendingUnits();
     }
 
 }

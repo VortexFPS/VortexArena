@@ -498,6 +498,10 @@ public partial class PortalRenderer : Node3D
             // room whenever a config enables it (the camera is inside the wall volume). The frustum clip
             // does the real work.
             UseOcclusionCulling = false,
+            GuiDisableInput = true,
+            AudioListenerEnable2D = false,
+            AudioListenerEnable3D = false,
+            PhysicsObjectPicking = false,
         };
         if (mainVp is not null)
         {

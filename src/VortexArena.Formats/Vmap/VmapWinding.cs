@@ -46,6 +46,121 @@ public static class VmapWinding
     }
 
     /// <summary>
+    /// Fast, zero-wrapper winding builder directly from a flat span of face planes (used by background workers
+    /// like <see cref="VmapMapChecker"/>, Radiant render cache, and wireframe builders so they never allocate
+    /// temporary <see cref="VmapBrush"/>, <see cref="VmapFace"/>, or <see cref="BrushOutline"/> wrappers).
+    /// </summary>
+    public static Vector3[][] BuildWindingsFromPlanes(ReadOnlySpan<VmapPlane> planes)
+    {
+        int n = planes.Length;
+        if (n == 0)
+            return Array.Empty<Vector3[]>();
+        if (n < 4)
+        {
+            var empty = new Vector3[n][];
+            Array.Fill(empty, Array.Empty<Vector3>());
+            return empty;
+        }
+
+        if (n == 6 && TryGetExactAxialBoxBoundsFromPlanes(planes, out Vector3 lo, out Vector3 hi))
+            return BuildExactAxialBoxWindingsFromPlanes(planes, lo, hi);
+
+        var windings = new Vector3[n][];
+        for (int i = 0; i < n; i++)
+            windings[i] = ClipFaceFromPlanes(planes, i);
+        return windings;
+    }
+
+    private static bool TryGetExactAxialBoxBoundsFromPlanes(ReadOnlySpan<VmapPlane> planes, out Vector3 mins, out Vector3 maxs)
+    {
+        mins = maxs = Vector3.Zero;
+        if (planes.Length != 6)
+            return false;
+
+        int mask = 0;
+        float minX = 0f, maxX = 0f, minY = 0f, maxY = 0f, minZ = 0f, maxZ = 0f;
+        for (int i = 0; i < 6; i++)
+        {
+            VmapPlane p = planes[i];
+            Vector3 n = p.Normal;
+            if (n.X == 1f && n.Y == 0f && n.Z == 0f)       { mask |= 1;  maxX = p.Dist; }
+            else if (n.X == -1f && n.Y == 0f && n.Z == 0f) { mask |= 2;  minX = -p.Dist; }
+            else if (n.X == 0f && n.Y == 1f && n.Z == 0f)  { mask |= 4;  maxY = p.Dist; }
+            else if (n.X == 0f && n.Y == -1f && n.Z == 0f) { mask |= 8;  minY = -p.Dist; }
+            else if (n.X == 0f && n.Y == 0f && n.Z == 1f)  { mask |= 16; maxZ = p.Dist; }
+            else if (n.X == 0f && n.Y == 0f && n.Z == -1f) { mask |= 32; minZ = -p.Dist; }
+            else return false;
+        }
+        if (mask != 63)
+            return false;
+        if (minX >= maxX - OnEpsilon || minY >= maxY - OnEpsilon || minZ >= maxZ - OnEpsilon)
+            return false;
+
+        mins = new Vector3(minX, minY, minZ);
+        maxs = new Vector3(maxX, maxY, maxZ);
+        return true;
+    }
+
+    private static Vector3[][] BuildExactAxialBoxWindingsFromPlanes(ReadOnlySpan<VmapPlane> planes, Vector3 lo, Vector3 hi)
+    {
+        var windings = new Vector3[6][];
+        for (int i = 0; i < 6; i++)
+        {
+            Vector3 n = planes[i].Normal;
+            if (n.X == 1f)
+                windings[i] = new[] { new Vector3(hi.X, lo.Y, lo.Z), new Vector3(hi.X, hi.Y, lo.Z), new Vector3(hi.X, hi.Y, hi.Z), new Vector3(hi.X, lo.Y, hi.Z) };
+            else if (n.X == -1f)
+                windings[i] = new[] { new Vector3(lo.X, hi.Y, lo.Z), new Vector3(lo.X, lo.Y, lo.Z), new Vector3(lo.X, lo.Y, hi.Z), new Vector3(lo.X, hi.Y, hi.Z) };
+            else if (n.Y == 1f)
+                windings[i] = new[] { new Vector3(hi.X, hi.Y, lo.Z), new Vector3(lo.X, hi.Y, lo.Z), new Vector3(lo.X, hi.Y, hi.Z), new Vector3(hi.X, hi.Y, hi.Z) };
+            else if (n.Y == -1f)
+                windings[i] = new[] { new Vector3(lo.X, lo.Y, lo.Z), new Vector3(hi.X, lo.Y, lo.Z), new Vector3(hi.X, lo.Y, hi.Z), new Vector3(lo.X, lo.Y, hi.Z) };
+            else if (n.Z == 1f)
+                windings[i] = new[] { new Vector3(lo.X, lo.Y, hi.Z), new Vector3(hi.X, lo.Y, hi.Z), new Vector3(hi.X, hi.Y, hi.Z), new Vector3(lo.X, hi.Y, hi.Z) };
+            else
+                windings[i] = new[] { new Vector3(lo.X, hi.Y, lo.Z), new Vector3(hi.X, hi.Y, lo.Z), new Vector3(hi.X, lo.Y, lo.Z), new Vector3(lo.X, lo.Y, lo.Z) };
+        }
+        return windings;
+    }
+
+    [SkipLocalsInit]
+    private static Vector3[] ClipFaceFromPlanes(ReadOnlySpan<VmapPlane> planes, int faceIndex)
+    {
+        const int Room = 96;
+        Span<Vector3> points = stackalloc Vector3[Room], next = stackalloc Vector3[Room];
+        if (!BaseQuad(planes[faceIndex], points))
+            return Array.Empty<Vector3>();
+
+        int count = 4;
+        for (int i = 0; i < planes.Length; i++)
+        {
+            if (i == faceIndex)
+                continue;
+            VmapPlane clip = planes[i];
+            if (count * 2 > points.Length)
+            {
+                var (wider, spare) = (new Vector3[count * 4], new Vector3[count * 4]);
+                points[..count].CopyTo(wider);
+                points = wider;
+                next = spare;
+            }
+
+            int left = Chop(points[..count], new VmapPlane(-clip.Normal, -clip.Dist), next);
+            if (left == Unchanged)
+                continue;
+            if (left < 3)
+                return Array.Empty<Vector3>();
+            count = left;
+            var swap = points;
+            points = next;
+            next = swap;
+        }
+
+        count = RemoveDuplicatePoints(points[..count]);
+        return count < 3 ? Array.Empty<Vector3>() : points[..count].ToArray();
+    }
+
+    /// <summary>
     /// Return cached immutable face windings for <paramref name="brush"/> when its face-plane hash already
     /// matches, without building windings on a miss. Callers must treat the returned polygons as read-only.
     /// </summary>

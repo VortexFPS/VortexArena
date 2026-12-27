@@ -209,8 +209,7 @@ public sealed class AssetSystem
     // The materials and textures asked for on a thread while its WorldScope was set: what a level's walls are
     // made of, as against what its models wear.
     [ThreadStatic] private static bool t_worldScope;
-    private readonly HashSet<string> _worldTextures = new(StringComparer.Ordinal);
-    private readonly HashSet<string> _worldMaterials = new(StringComparer.OrdinalIgnoreCase);
+    private readonly VortexArena.Common.Diagnostics.WorldResourceScope _worldScope = new();
 
     /// <summary>Set by an owner, on its own thread, around the building of a level's own geometry (the world
     /// and its doors): the materials and textures asked for meanwhile are the ones the Forget methods may
@@ -221,32 +220,16 @@ public sealed class AssetSystem
         set => t_worldScope = value;
     }
 
-    // Native game only (null until BeginLevel is first called): what the level now being loaded, or last
-    // loaded, asked for. This asset system outlives the match, so a level's textures stay behind in the menu;
-    // that is what makes playing the same map again quick, and the Forget methods never take these.
-    private HashSet<string>? _levelTextures, _levelMaterials, _levelCubes;
-    private string? _levelName;
-
     /// <summary>True once a level other than the last one has begun loading, until <see cref="EndLevelTrim"/>:
     /// the caches then hold walls that only an earlier level used.</summary>
-    public bool LevelTrimDue { get; private set; }
+    public bool LevelTrimDue => _worldScope.LevelTrimDue;
 
     /// <summary>Call as a level starts loading, before anything asks for its textures. Everything asked for by its
     /// geometry from here on belongs to it and is kept by the Forget methods. Frame thread.</summary>
-    public void BeginLevel(string name)
-    {
-        lock (_worldTextures)
-        {
-            LevelTrimDue |= _levelName is not null && !string.Equals(_levelName, name, StringComparison.OrdinalIgnoreCase);
-            _levelName = name;
-            _levelTextures = new HashSet<string>(StringComparer.Ordinal);
-            _levelMaterials = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            _levelCubes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        }
-    }
+    public void BeginLevel(string name) => _worldScope.BeginLevel(name);
 
     /// <summary>Call after the Forget methods have run for the level begun last.</summary>
-    public void EndLevelTrim() => LevelTrimDue = false;
+    public void EndLevelTrim() => _worldScope.EndLevelTrim();
 
     /// <summary>Marks textures as asked for by a level's own geometry, for a caller that loads them on worker
     /// threads, where <see cref="WorldScope"/> is not set. Any thread.</summary>
@@ -257,69 +240,77 @@ public sealed class AssetSystem
                 TagWorldTexture(vpath);
     }
 
-    private void TagWorldTexture(string vpath)
-    {
-        lock (_worldTextures)
-        {
-            _worldTextures.Add(vpath);
-            _levelTextures?.Add(vpath);
-        }
-    }
+    private void TagWorldTexture(string vpath) => _worldScope.TagTexture(vpath);
 
     /// <summary>
     /// Forgets every cached material of a level's own geometry (<see cref="WorldScope"/>) that nothing but
     /// this cache still refers to - no mesh surface, no instance override. After a level change that is the
     /// last level's walls (the meshes that used them are freed) and nothing the new level has built. Model
     /// materials are left alone: a weapon nobody holds at this moment is unreferenced too, and forgetting it
-    /// would mean decoding its textures again on the frame it is next seen. Forgetting is all this does: the object goes when the collector finalises it,
-    /// and a later request for the name builds it again as a first request would. Returns how many were
-    /// forgotten. Frame thread.
+    /// would mean decoding its textures again on the frame it is next seen. Unreferenced world materials are
+    /// disposed immediately so their texture references drop before <see cref="ForgetUnreferencedTextures"/>.
+    /// Returns how many were forgotten. Frame thread.
     /// </summary>
     public int ForgetUnreferencedMaterials()
     {
         int forgotten = 0;
         var names = new List<string>();
+        var dropped = new List<Material>();
         lock (_materialCacheGate)
         {
-            lock (_worldTextures)
-                foreach (var kv in _materialCache)
-                    if (_worldMaterials.Contains(kv.Key) && _levelMaterials?.Contains(kv.Key) != true
-                        && (!GodotObject.IsInstanceValid(kv.Value) || kv.Value.GetReferenceCount() <= 1))
-                        names.Add(kv.Key);
+            foreach (var kv in _materialCache)
+                if (_worldScope.IsStaleWorldMaterial(kv.Key)
+                    && (!GodotObject.IsInstanceValid(kv.Value) || kv.Value.GetReferenceCount() <= 1))
+                    names.Add(kv.Key);
             foreach (string name in names)
-                _materialCache.Remove(name);
-            lock (_worldTextures)
-                foreach (string name in names)
-                    _worldMaterials.Remove(name);
+                if (_materialCache.Remove(name, out Material? mat))
+                    dropped.Add(mat);
+            _worldScope.ForgetMaterials(names);
             forgotten += names.Count;
         }
         // Autosprite materials are only worn by models. The native game keeps those (see above).
-        if (_levelMaterials is not null)
-            return forgotten;
-        names.Clear();
-        lock (_autospriteCacheGate)
+        if (!_worldScope.HasLevelScope)
         {
-            foreach (var kv in _autospriteCache)
-                if (kv.Value is { } material && (!GodotObject.IsInstanceValid(material) || material.GetReferenceCount() <= 1))
-                    names.Add(kv.Key);
-            foreach (string name in names)
-                _autospriteCache.Remove(name);
-            forgotten += names.Count;
+            names.Clear();
+            lock (_autospriteCacheGate)
+            {
+                foreach (var kv in _autospriteCache)
+                    if (kv.Value is { } material && (!GodotObject.IsInstanceValid(material) || material.GetReferenceCount() <= 1))
+                        names.Add(kv.Key);
+                foreach (string name in names)
+                    if (_autospriteCache.Remove(name, out ShaderMaterial? mat) && mat is not null)
+                        dropped.Add(mat);
+                forgotten += names.Count;
+            }
+        }
+        // Dispose unreferenced world materials deterministically now so their native Ref<Texture2D> holds drop
+        // immediately before ForgetUnreferencedTextures() runs (rather than waiting for finalizers under
+        // SustainedLowLatency GC).
+        for (int i = 0; i < dropped.Count; i++)
+        {
+            Material mat = dropped[i];
+            if (!GodotObject.IsInstanceValid(mat))
+                continue;
+            VortexArena.Game.Client.ViewModelRenderFx.ForgetMaterial(mat);
+            VortexArena.Game.Client.MuzzleFlashModel.ForgetMaterial(mat);
+            if (mat.GetReferenceCount() <= 1)
+                mat.Dispose();
         }
         return forgotten;
     }
 
     /// <summary>
     /// The same for the textures a level's own geometry asked for, and reflection cube maps: forgets each one that
-    /// only this cache refers to (no material holds it). Call it after the materials forgotten by
-    /// <see cref="ForgetUnreferencedMaterials"/> have been finalised, or the textures they held still count
-    /// as in use. Returns how many, and the estimated video memory they held. Frame thread.
+    /// only this cache refers to (no material holds it) and disposes its unreferenced GPU resource immediately.
+    /// Call it after <see cref="ForgetUnreferencedMaterials"/>. Returns how many, and the estimated video memory
+    /// they held. Frame thread.
     /// </summary>
     public (int Count, long Bytes) ForgetUnreferencedTextures()
     {
         int forgotten = 0;
         long bytes = 0;
         var names = new List<string>();
+        var dropped = new List<Resource>();
         lock (_textureCacheGate)
         {
             foreach (var kv in _textureCache)
@@ -333,16 +324,16 @@ public sealed class AssetSystem
                 }
                 if (texture.GetReferenceCount() > 1)
                     continue;
-                lock (_worldTextures)
-                    if (_levelTextures?.Contains(kv.Key) == true || !_worldTextures.Remove(kv.Key))
-                        continue;   // the current level's, a model's, or the HUD's: kept
+                if (!_worldScope.TryTakeStaleWorldTexture(kv.Key))
+                    continue;   // the current level's, a model's, or the HUD's: kept
                 bytes += EstimateTextureBytes(texture, out _);
                 lock (_texMetaGate)
                     _texMeta.Remove(texture.GetInstanceId());
                 names.Add(kv.Key);
             }
             foreach (string name in names)
-                _textureCache.Remove(name);
+                if (_textureCache.Remove(name, out Texture2D? tex) && tex is not null)
+                    dropped.Add(tex);
             forgotten += names.Count;
         }
         names.Clear();
@@ -353,17 +344,20 @@ public sealed class AssetSystem
                     && (!GodotObject.IsInstanceValid(cube) || cube.GetReferenceCount() <= 1))
                     names.Add(kv.Key);
             foreach (string name in names)
-                _reflectCubes.Remove(name);
+                if (_reflectCubes.Remove(name, out Cubemap? cube) && cube is not null)
+                    dropped.Add(cube);
             forgotten += names.Count;
+        }
+        for (int i = 0; i < dropped.Count; i++)
+        {
+            Resource r = dropped[i];
+            if (GodotObject.IsInstanceValid(r) && r.GetReferenceCount() <= 1)
+                r.Dispose();
         }
         return (forgotten, bytes);
     }
 
-    private bool IsLevelCube(string name)
-    {
-        lock (_worldTextures)
-            return _levelCubes?.Contains(name) == true;
-    }
+    private bool IsLevelCube(string name) => _worldScope.IsActiveLevelCube(name);
 
     /// <summary>
     /// Empties every cache and adds what was in them to <paramref name="into"/>, for the owner of a private asset
@@ -376,12 +370,25 @@ public sealed class AssetSystem
         void Take(Resource? r) { if (r is not null) into.Add(r); }
         lock (_materialCacheGate)
         {
-            foreach (Material m in _materialCache.Values) Take(m);
+            foreach (Material m in _materialCache.Values)
+            {
+                VortexArena.Game.Client.ViewModelRenderFx.ForgetMaterial(m, into);
+                VortexArena.Game.Client.MuzzleFlashModel.ForgetMaterial(m, into);
+                Take(m);
+            }
             _materialCache.Clear();
         }
         lock (_autospriteCacheGate)
         {
-            foreach (ShaderMaterial? m in _autospriteCache.Values) Take(m);
+            foreach (ShaderMaterial? m in _autospriteCache.Values)
+            {
+                if (m is not null)
+                {
+                    VortexArena.Game.Client.ViewModelRenderFx.ForgetMaterial(m, into);
+                    VortexArena.Game.Client.MuzzleFlashModel.ForgetMaterial(m, into);
+                }
+                Take(m);
+            }
             _autospriteCache.Clear();
         }
         lock (_staticMd3MeshGate)
@@ -409,6 +416,7 @@ public sealed class AssetSystem
             foreach (Cubemap? c in _reflectCubes.Values) Take(c);
             _reflectCubes.Clear();
         }
+        _worldScope.Clear();
         Take(_defaultReflectCube);
         Take(_whiteCube);
         Take(_fallbackMaterial);
@@ -736,11 +744,7 @@ public sealed class AssetSystem
         string cacheKey = forModel ? key + " model" : key;
         // A material the level's own geometry asked for (see ForgetUnreferencedMaterials).
         if (t_worldScope)
-            lock (_worldTextures)
-            {
-                _worldMaterials.Add(cacheKey);
-                _levelMaterials?.Add(cacheKey);
-            }
+            _worldScope.TagMaterial(cacheKey);
         lock (_materialCacheGate)
             if (_materialCache.TryGetValue(cacheKey, out Material? cached))
                 return cached;
@@ -1121,8 +1125,7 @@ public sealed class AssetSystem
     public Cubemap? LoadReflectCubemap(string? name)
     {
         if (string.IsNullOrWhiteSpace(name)) return null;
-        lock (_worldTextures)
-            _levelCubes?.Add(name);
+        _worldScope.TagCube(name);
         lock (_reflectCubes)
         {
             if (_reflectCubes.TryGetValue(name, out Cubemap? cached)) return cached;
@@ -1898,11 +1901,13 @@ public sealed class AssetSystem
     }
 
     /// <summary>OFF-THREAD-SAFE: pre-resolve a non-lightmapped world material into <c>_materialCache</c>
-    /// after its textures are warm.</summary>
+    /// after its textures are warm, tagged under <see cref="WorldScope"/> so a later map change can forget it.</summary>
     public void WarmWorldMaterialOffThread(string shaderName)
     {
         if (string.IsNullOrEmpty(shaderName))
             return;
+        bool prevScope = t_worldScope;
+        t_worldScope = true;
         try
         {
             Material mat = ResolveMaterial(shaderName);
@@ -1912,6 +1917,10 @@ public sealed class AssetSystem
         catch (Exception ex)
         {
             GD.Print($"[AssetSystem] off-thread world material warm '{shaderName}' failed ({ex.Message}); will resolve on demand.");
+        }
+        finally
+        {
+            t_worldScope = prevScope;
         }
     }
 
@@ -3892,6 +3901,14 @@ public sealed class AssetSystem
     // -------------------------------------------------------------------------------------------------
     //  Fallbacks / engine images
     // -------------------------------------------------------------------------------------------------
+
+    /// <summary>True when <paramref name="r"/> is one of this <see cref="AssetSystem"/>'s process/instance-shared
+    /// 1×1 fallback singletons (white/black/checkerboard/white-cube/fallback-material) and must not be disposed by
+    /// per-map teardown.</summary>
+    internal bool IsSharedSingleton(Resource? r) =>
+        r is not null && (ReferenceEquals(r, _whiteTexture) || ReferenceEquals(r, _blackTexture)
+            || ReferenceEquals(r, _fallbackTexture) || ReferenceEquals(r, _whiteCube)
+            || ReferenceEquals(r, _defaultReflectCube) || ReferenceEquals(r, _fallbackMaterial));
 
     /// <summary>A shared 1×1 white texture for <c>$whiteimage</c> stages and missing-albedo lightmaps.</summary>
     internal Texture2D WhiteTexture()

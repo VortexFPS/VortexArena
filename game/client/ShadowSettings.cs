@@ -35,8 +35,23 @@ public static class ShadowSettings
         var live = new System.Collections.Generic.List<GeometryInstance3D>();
         lock (s_cells)
             foreach (GeometryInstance3D cell in s_cells)
-                if (GodotObject.IsInstanceValid(cell)) live.Add(cell);
+                if (GodotObject.IsInstanceValid(cell) && !cell.IsQueuedForDeletion()) live.Add(cell);
         return live;
+    }
+
+    /// <summary>Drop freed or queued-for-deletion world cells immediately on match teardown so their meshes and
+    /// materials are not pinned until the next <see cref="Poll"/>.</summary>
+    public static void PruneWorldCells()
+    {
+        lock (s_cells)
+        {
+            for (int i = s_cells.Count - 1; i >= 0; i--)
+            {
+                GeometryInstance3D cell = s_cells[i];
+                if (!GodotObject.IsInstanceValid(cell) || cell.IsQueuedForDeletion() || !cell.IsInsideTree())
+                    s_cells.RemoveAt(i);
+            }
+        }
     }
 
     /// <summary>How many cell meshes have ever been registered: changes when a level is built.</summary>
@@ -138,6 +153,7 @@ public static class ShadowSettings
     /// <summary>Forget the previous level's sun (called when a level's environment is attached).</summary>
     public static void ResetLevel()
     {
+        PruneWorldCells();
         s_sun = null;
         s_modelShadowsOn = false;
         s_modelShadowSeeded = false;

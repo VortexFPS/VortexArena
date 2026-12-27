@@ -206,8 +206,35 @@ public sealed class AssetLoader
                 if (parse.Anims is not null) into.Add(parse.Anims);
             _skeletalParseCache.Clear();
         }
-        _assetGeneration.Skins.Clear();
-        lock (_modelCacheGate) _modelCache.Clear();
+        if (_noAnimations is not null)
+        {
+            into.Add(_noAnimations);
+            _noAnimations = null;
+        }
+        lock (_soundCacheGate)
+        {
+            foreach (AudioStream? s in _soundCache.Values)
+                if (s is not null && GodotObject.IsInstanceValid(s))
+                    into.Add(s);
+            _soundCache.Clear();
+        }
+        ModelCaches generation = _assetGeneration;
+        lock (_modelCacheGate)
+        {
+            foreach (MdlShared shared in generation.MdlSharedModels.Values)
+                shared.ReleaseResources(into);
+            generation.MdlSharedModels.Clear();
+            _modelCache.Clear();
+        }
+        generation.Skins.Clear();
+        generation.Md3.Clear();
+        generation.MuzzleModels.Clear();
+        generation.MuzzleOffsets.Clear();
+        generation.RigBuckets.Clear();
+        _spriteCache.Clear();
+        _muzzleOffsetCache.Clear();
+        _exteriorMuzzleCache.Clear();
+        _rigBucketCache.Clear();
         _assets.ReleaseResources(into);
     }
 

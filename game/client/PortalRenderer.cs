@@ -329,8 +329,7 @@ public partial class PortalRenderer : Node3D
                 p.Surface.MaterialOverride = null;
                 p.Surface.Layers = p.OriginalLayers;
             }
-            if (GodotObject.IsInstanceValid(p.Viewport))
-                p.Viewport.QueueFree();
+            ReleasePortalResources(p, queueFreeViewport: true);
         }
         _portals.Clear();
         foreach (var disc in _discs.Values) disc.QueueFree();
@@ -663,7 +662,7 @@ public partial class PortalRenderer : Node3D
                 continue;
             }
             p.Surface.MaterialOverride = null;
-            p.Viewport.QueueFree();
+            ReleasePortalResources(p, queueFreeViewport: true);
             _portals.RemoveAt(i);
         }
         foreach (var (_, zone) in _candidates)
@@ -713,10 +712,32 @@ public partial class PortalRenderer : Node3D
         portal.Material.SetShaderParameter(ParamPortalTex, portal.Viewport.GetTexture());
     }
 
+    private static void ReleasePortalResources(Portal p, bool queueFreeViewport)
+    {
+        if (GodotObject.IsInstanceValid(p.Material))
+            p.Material.SetShaderParameter(ParamPortalTex, default);
+        if (GodotObject.IsInstanceValid(p.Viewport))
+        {
+            PictureSettings.Unfollow(p.Viewport);
+            p.Viewport.RenderTargetUpdateMode = SubViewport.UpdateMode.Disabled;
+            p.Viewport.Size = Vector2I.Zero;
+            if (queueFreeViewport)
+                p.Viewport.QueueFree();
+        }
+    }
+
     public override void _ExitTree()
     {
         // Drop the published exit viewpoints with the renderer (a stale entry would feed the NEXT map's PVS
-        // cullers clusters from the WRONG tree).
+        // cullers clusters from the WRONG tree), and disable/shrink every portal SubViewport render target.
+        for (int i = 0; i < _portals.Count; i++)
+            ReleasePortalResources(_portals[i], queueFreeViewport: false);
+        _portals.Clear();
+        _brushSurfaces.Clear();
+        _discs.Clear();
+        _candidates.Clear();
+        _gunManager = null;
+        _mainCamera = null;
         ActiveExitViewsQuake.Clear();
         ActivePortalViewsQuake.Clear();
         ActiveMapHasPortals = false;

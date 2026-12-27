@@ -79,6 +79,7 @@ internal sealed partial class WeatherView : Node3D
 
     public void SetExposure(SkyExposure? map)
     {
+        ShelterTextures previous = _shelter;
         _map = map;
         _shelter = map is null ? default : ShelterTextures.From(map);
         _ground.SetShelter(_shelter);
@@ -86,6 +87,7 @@ internal sealed partial class WeatherView : Node3D
         foreach (FallLayer layer in _fall)
             layer.SetShelter(_shelter);
         _splash.SetShelter(_shelter);
+        previous.Dispose();
     }
 
     public void Show(WeatherFrame f)
@@ -147,5 +149,21 @@ internal sealed partial class WeatherView : Node3D
         _sound.Show(f, wet ? amount : 0f, main == FallKind.Hail, _map, GetViewport()?.GetCamera3D());
     }
 
-    public override void _ExitTree() => _shelter = default;
+    public override void _ExitTree()
+    {
+        ShelterTextures previous = _shelter;
+        _shelter = default;
+        _map = null;
+        _ground.SetShelter(default);
+        _fog.SetShelter(default);
+        foreach (FallLayer layer in _fall)
+            layer.SetShelter(default);
+        _splash.SetShelter(default);
+        _ground.Dispose();
+        _fog.Dispose();
+        foreach (FallLayer layer in _fall)
+            layer.Dispose();
+        _splash.Dispose();
+        previous.Dispose();
+    }
 }

@@ -226,6 +226,9 @@ internal sealed partial class ForgeStage : SubViewportContainer
         }
         if (IsInstanceValid(View))
         {
+            // Disable Stretch first so Godot allows shrinking the SubViewport to (0,0) and freeing its
+            // 1.5x 4x-MSAA render target instead of rejecting the resize with a Stretch-enabled error.
+            Stretch = false;
             View.RenderTargetUpdateMode = SubViewport.UpdateMode.Disabled;
             View.Size = Vector2I.Zero;
         }

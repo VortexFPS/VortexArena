@@ -7,6 +7,7 @@ using VortexArena.Common.Atmosphere;
 using VortexArena.Common.Diagnostics;
 using VortexArena.Common.Framework;
 using VortexArena.Common.Gameplay;
+using VortexArena.Common.Voting;
 using VortexArena.Common.Physics;
 using VortexArena.Common.Services;
 using VortexArena.Formats.Vfs;
@@ -269,6 +270,9 @@ public sealed class ServerNet : IDisposable
         public List<CasingDelivery>? CasingDeliveries;
         public int LastServerFlags;
         public WeatherOrder? LastWeather;
+        public VoteStatus? LastVoteStatus = VoteStatus.None;
+        public int VoteMenuRevision = -1;
+        public VoteMenuState? LastVoteMenuState;
         public bool AcceptsMapVisualSuggestions;
         public float? JoinNoticeAt;
         public OnslaughtDestruction? LastOnslaughtDestruction;
@@ -985,6 +989,7 @@ public sealed class ServerNet : IDisposable
         SendScoreboardIgnores();
         SendMinigameState(); // [T38] push per-peer minigame session snapshots (reliable channel)
         SendMatchState();    // global match clock (GAMESTARTTIME/TIMELIMIT/warmup) → TIMER panel
+        SendVotes();         // the running vote and the vote menu
         SendMapVote();       // per-peer end-of-match map/gametype ballot (QC ENT_CLIENT_MAPVOTE) → MapVotePanel
         SendWaypoints(); // per-peer waypoint sprites (CTF flags + player pings…) → 3D markers + radar icons
         SendOnslaughtDestruction();
@@ -1574,6 +1579,10 @@ public sealed class ServerNet : IDisposable
                 if (channel == NetProtocol.ReliableChannel)
                     HandleMapVisualSubscription(from, ref r);
                 break;
+            case NetControl.VoteMenuCall:
+                if (channel == NetProtocol.ReliableChannel)
+                    HandleVoteMenuCall(from, ref r);
+                break;
             default:
                 // unknown / not-server-bound control byte — ignore (a malformed or out-of-phase packet).
                 break;
@@ -2125,89 +2134,116 @@ public sealed class ServerNet : IDisposable
 
     private float _nextMapVoteSend;
     private bool _lastMapVoteShowing;
+    private int _lastMapVoteRevision;
 
-    /// <summary>QC the <c>mapvote</c> net entity (server/mapvoting.qc) sent to every client: push the live
-    /// end-of-match ballot so a pure remote client's <c>MapVotePanel</c> (QC client/mapvoting.qc MapVote_Draw)
-    /// lights up. Sent PER-PEER because the own-vote field (QC <c>mv_ownvote</c>) differs per client — the rest of
-    /// the ballot is identical, but stamping each peer's <see cref="MapVoting.SelectionOf"/> is cheap. Throttled to
-    /// ~2×/s while the vote runs (live counts), plus an immediate edge send on the running→idle transition so the
-    /// panel hides promptly. Field order mirrors <c>ClientNet.HandleMapVote</c>. Reliable channel.</summary>
+    /// <summary>QC the <c>mapvote</c> net entity (server/mapvoting.qc) sent to every client: the live end-of-match
+    /// ballot. Sent per peer because each one's own vote differs. Twice a second while the vote runs, at once when
+    /// something is banned, drops out or wins, and once more when the vote is gone so the screen closes. Reliable.</summary>
     private void SendMapVote()
     {
         MapVoting vote = _world.MapVote;
         // QC mv_active: the panel draws while the vote runs or while the finished winner is being revealed.
         bool showing = vote.Running || (vote.Finished && !string.IsNullOrEmpty(vote.WinningMap));
-        if (!showing)
-        {
-            // Edge: send one final "not showing" frame so a remote panel clears, then go quiet.
-            if (!_lastMapVoteShowing)
-                return;
-            _lastMapVoteShowing = false;
-        }
-        else
-        {
-            // Throttle live updates to ~2×/s except on the first showing frame (push the ballot identity at once).
-            if (_lastMapVoteShowing && _world.Time < _nextMapVoteSend)
-                return;
-            _lastMapVoteShowing = true;
-            _nextMapVoteSend = _world.Time + 0.5f;
-        }
-
-        IReadOnlyList<MapVoteCandidate> cands = vote.Candidates;
-        // The reliable ballot can arrive independently of the unreliable movement snapshot.
-        // Send its server-time sample and absolute timeout on the same simulation clock.
-        float serverTime = _world.Time;
-        float deadline = vote.Timeout > 0f ? vote.Timeout : -1f;
-        // QC mv_winner (1-based, 0 = not yet): the ballot index of the chosen map among the non-abstain options.
-        int winner1Based = 0;
-        if (vote.Finished && !string.IsNullOrEmpty(vote.WinningMap))
-        {
-            int slot = 0;
-            foreach (MapVoteCandidate c in cands)
-            {
-                if (c.IsAbstain) continue;
-                slot++;
-                if (string.Equals(c.MapName, vote.WinningMap, System.StringComparison.OrdinalIgnoreCase)) { winner1Based = slot; break; }
-            }
-        }
+        if (!showing && !_lastMapVoteShowing)
+            return;
+        if (showing && _lastMapVoteShowing && vote.Revision == _lastMapVoteRevision && _world.Time < _nextMapVoteSend)
+            return;
+        _lastMapVoteShowing = showing;
+        _lastMapVoteRevision = vote.Revision;
+        _nextMapVoteSend = _world.Time + 0.5f;
 
         foreach (PeerState st in _peers.Values)   // real network peers (matches SendMatchState; excludes bots)
         {
             if (!st.Accepted || st.Player is null)
                 continue;
-
             _scratchWriter.Reset();
             _scratchWriter.WriteByte((byte)NetControl.MapVote);
-            _scratchWriter.WriteBool(showing);
-            _scratchWriter.WriteBool(vote.Finished);
-            _scratchWriter.WriteBool(vote.IsGametypeVote);
-            _scratchWriter.WriteBool(_world.Services.Cvars.GetFloat("sv_vote_gametype_detail") != 0f); // QC mv_detail
-            _scratchWriter.WriteFloat(serverTime);
-            _scratchWriter.WriteFloat(deadline);
-            _scratchWriter.WriteShort(winner1Based);
-            // QC mv_ownvote: this peer's choice, including the appended abstain row (-1 = none).
-            _scratchWriter.WriteShort(vote.BallotSelectionOf(st.Player));
-            // QC mv_abstain: the appended "Don't care" slot is present on the ballot.
-            bool abstain = false;
-            foreach (MapVoteCandidate c in cands) if (c.IsAbstain) { abstain = true; break; }
-            _scratchWriter.WriteBool(abstain);
-            // Candidate list (excluding the abstain slot — the client renders it from the abstain flag). The
-            // client computes the pic/pretty-name/description from the name itself (GameTypes registry / map pic),
-            // exactly like the listen-server feed in NetGame.UpdateMapVotePanel, so only the raw fields ride here.
-            int n = 0;
-            foreach (MapVoteCandidate c in cands) if (!c.IsAbstain) n++;
-            _scratchWriter.WriteByte((byte)n);
-            foreach (MapVoteCandidate c in cands)
-            {
-                if (c.IsAbstain) continue;
-                _scratchWriter.WriteString(c.MapName);
-                _scratchWriter.WriteShort(c.Available ? c.Votes : -1); // QC mv_votes: -1 = unavailable/hidden
-                _scratchWriter.WriteBool(c.Available);
-                _scratchWriter.WriteString(c.Suggester ?? "");
-            }
-
+            MapVoteWire.Write(_scratchWriter, _world.MapVoteFor(st.Player, NetIdForPlayer));
             SendPacket(st.PeerId, _scratchWriter.WrittenSpan, reliable: true);
         }
+    }
+
+    private float _nextVoteStatusCheck, _nextVoteMenuCheck;
+
+    /// <summary>The running vote, the vote menu, and what of it each player can call. Each goes to a peer only when it
+    /// differs from what that peer was sent last.</summary>
+    private void SendVotes()
+    {
+        float now = _world.Time;
+        bool status = now >= _nextVoteStatusCheck || _nextVoteStatusCheck - now > 1f;
+        bool menu = now >= _nextVoteMenuCheck || _nextVoteMenuCheck - now > 1f;
+        if (status) _nextVoteStatusCheck = now + 0.1f;
+        if (menu) _nextVoteMenuCheck = now + 0.5f;
+        if (!status && !menu)
+            return;
+        foreach (PeerState st in _peers.Values)
+        {
+            if (!st.Accepted || st.Player is null)
+                continue;
+            if (status) SendVoteStatus(st);
+            if (menu) SendVoteMenu(st);
+        }
+    }
+
+    private void SendVoteStatus(PeerState st)
+    {
+        VoteStatus status = _world.Voting.StatusFor(st.Player!, NetIdForPlayer);
+        if (status.SameAs(st.LastVoteStatus))
+            return;
+        st.LastVoteStatus = status;
+        _scratchWriter.Reset();
+        _scratchWriter.WriteByte((byte)NetControl.VoteStatus);
+        VoteStatusWire.Write(_scratchWriter, status);
+        SendPacket(st.PeerId, _scratchWriter.WrittenSpan, reliable: true);
+    }
+
+    private void SendVoteMenu(PeerState st)
+    {
+        VoteMenu? menu = _world.VoteMenu.Menu;
+        int revision = menu?.Revision ?? 0;
+        if (st.VoteMenuRevision != revision)
+        {
+            st.VoteMenuRevision = revision;
+            st.LastVoteMenuState = null;
+            _scratchWriter.Reset();
+            _scratchWriter.WriteByte((byte)NetControl.VoteMenu);
+            VoteMenuWire.Write(_scratchWriter, menu);
+            SendPacket(st.PeerId, _scratchWriter.WrittenSpan, reliable: true);
+        }
+        if (_world.VoteMenu.StateFor(st.Player!) is not { } state || state.SameAs(st.LastVoteMenuState))
+            return;
+        st.LastVoteMenuState = state;
+        _scratchWriter.Reset();
+        _scratchWriter.WriteByte((byte)NetControl.VoteMenuState);
+        VoteMenuStateWire.Write(_scratchWriter, state);
+        SendPacket(st.PeerId, _scratchWriter.WrittenSpan, reliable: true);
+    }
+
+    /// <summary>A player picked a tile of the vote menu. It passes the same gates as a typed command: bans, and the
+    /// limit on how fast a client may send them.</summary>
+    private void HandleVoteMenuCall(int peerId, ref BitReader r)
+    {
+        if (VoteMenuCallWire.Read(ref r) is not { } call
+            || !_peers.TryGetValue(peerId, out PeerState? st) || !st.Accepted || st.Player is null)
+            return;
+        if (!st.BanChecked)
+        {
+            st.BanChecked = true;
+            if (_world.Bans.MaybeEnforceBan(st.Player))
+                return;
+        }
+        if (!ClientCommandRegistry.TryPassFlood(ref st.CmdFloodTime, _world.Time,
+                Cvars.FloatOr("sv_clientcommand_antispam_count", 8f), Cvars.FloatOr("sv_clientcommand_antispam_time", 1f)))
+        {
+            SendPrint(peerId, "^3CMD FLOOD CONTROL: wait a moment before calling a vote.");
+            return;
+        }
+        if (_world.VoteMenu.Call(st.Player, call, out bool menuChanged) is { } refusal)
+            SendPrint(peerId, refusal);
+        if (menuChanged)
+            st.VoteMenuRevision = -1;   // send it again even if it is the one they were sent before
+        SendVoteMenu(st);
+        SendVoteStatus(st);
     }
 
     private void HandleMapVisualSubscription(int peerId, ref BitReader reader)

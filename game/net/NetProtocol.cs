@@ -172,7 +172,11 @@ public static class NetProtocol
     ///      <see cref="VortexArena.Net.OwnerMoveCarry"/> appended to the owner block (per-player gravity multiplier,
     ///      active conveyor velocity, and ground brush mover id/velocity/yaw-rate for lockstep riding prediction),
     ///      and player hat and cape cosmetics appended under delta bit 31.
-    public const uint ProtocolVersion = 42;
+    /// v43: voting for remote clients: <see cref="NetControl.VoteStatus"/> (the running vote), the server's vote menu
+    ///      (<see cref="NetControl.VoteMenu"/>, <see cref="NetControl.VoteMenuState"/>, <see cref="NetControl.VoteMenuCall"/>),
+    ///      and a new body for <see cref="NetControl.MapVote"/> with styles, modes, kinds and voters
+    ///      (<see cref="VortexArena.Net.MapVoteWire"/>).
+    public const uint ProtocolVersion = 43;
 
     /// <summary>Ordered, reliable ENet channel — handshake, spawns/removes, notifications, scores.</summary>
     public const int ReliableChannel = 0;
@@ -403,4 +407,17 @@ public enum NetControl : byte
     /// (<see cref="VortexArena.Net.KilledByWire"/>), for the death camera. Additive within v41: a client that does
     /// not know the id ignores it, and without it the death camera stays where it was.</summary>
     KilledBy = 44,
+
+    /// <summary>Server → client (reliable): the vote that is running, or none (<see cref="VortexArena.Net.VoteStatusWire"/>).</summary>
+    VoteStatus = 45,
+
+    /// <summary>Server → client (reliable): what can be voted for (<see cref="VortexArena.Net.VoteMenuWire"/>).</summary>
+    VoteMenu = 46,
+
+    /// <summary>Server → client (reliable): which of it this player can call now (<see cref="VortexArena.Net.VoteMenuStateWire"/>).</summary>
+    VoteMenuState = 47,
+
+    /// <summary>Client → server (reliable): call the vote of a tile (<see cref="VortexArena.Net.VoteMenuCallWire"/>). It
+    /// names the tile and what was picked; the server alone knows the command.</summary>
+    VoteMenuCall = 48,
 }

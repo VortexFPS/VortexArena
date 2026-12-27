@@ -2241,7 +2241,12 @@ public sealed partial class NetGame : Node3D
         // restart. Wired outside the threaded/non-threaded split because it needs neither wrapper:
         // MenuState.RescanContent is safe to call from the sim thread (the VFS and asset caches are
         // internally synchronized, and the menu image cache is invalidated through CallDeferred).
-        cmd.ContentRescanHandler = Menu.MenuState.RescanContent;
+        cmd.ContentRescanHandler = () =>
+        {
+            string report = Menu.MenuState.RescanContent();
+            _serverWorld?.VoteMenu.Reload();   // it lists the maps
+            return report;
+        };
 
         // Resolve map commands and rotation against the host's mounted content and cvars.
         GameWorld world = _serverWorld;
@@ -2261,6 +2266,10 @@ public sealed partial class NetGame : Node3D
         world.Rotation.CanListMap = m => Catalog().Get(m).CanList(world.Services.Cvars, inMenu: false);
         world.Rotation.AvoidInRotation = m => Catalog().Get(m).AvoidInRotation(world.Services.Cvars);
         world.Rotation.AllowedMaps = () => MapsForMode(world.CatalogGametype);
+        world.MapSupportsMode = (map, mode) =>
+            Menu.MapInfoCache.Supports(Catalog().Get(map), mode, world.Services.Cvars);
+        world.VoteMenu.PlayerById = id => _server?.PlayerByNetId(id);
+        world.VoteMenu.ReadFile = ReadVoteMenuFile;
 
         // The map list file tier (QC common/maplist.qc MAPLIST_FILE): a selection too long for the cvar
         // lives here instead. In the user gamedir, beside the configs, so an admin can edit it by hand.
@@ -2270,18 +2279,21 @@ public sealed partial class NetGame : Node3D
             System.IO.Path.Combine(UserPaths.GameDir, VortexArena.Server.MapListStore.FileName);
 
         // Use the interpreter that owns the world's cvars. A private world keeps a startup snapshot of the
-        // operator's vote-hook aliases so the sim thread never reads the menu's mutable alias table.
+        // operator's aliases (the gametype vote hooks, and what a passed vote may run) so the sim thread never reads the menu's mutable alias table.
         var voteConfig = unifyStore ? Menu.MenuState.Interp : world.LoadedConfig;
         if (!unifyStore && voteConfig is not null && Menu.MenuState.Interp is { } bootConfig)
         {
+            // Not qc_cmd_*: those say whether the console is a client's or a server's, and this one is a server's.
             foreach (var (name, body) in bootConfig.Aliases)
-                if (name.StartsWith("sv_vote_gametype_hook_", StringComparison.OrdinalIgnoreCase))
+                if (!name.StartsWith("qc_cmd_", StringComparison.OrdinalIgnoreCase))
                     voteConfig.DefineAlias(name, body);
             VortexArena.Engine.Console.ConsoleCommands.RegisterMaplistCommand(
                 voteConfig, world.Services.Cvars, text => GD.Print(text),
                 world.Rotation.MapExists, world.Rotation.MapSupportsGametype,
                 Random.Shared, cmd.Replies.GetMaplist);
         }
+        cmd.VoteInterpreter = voteConfig;
+        world.VoteMenu.Refresh();   // now, while the map loads: it looks through every map there is
         cmd.GameTypeVoteHookHandler = name => voteConfig?.ExecuteLine($"sv_vote_gametype_hook_{name}");
 
         // QC localcmd("\nsv_hook_gameend\n") (NextLevel): the once-per-match end-of-match admin-script alias. Same
@@ -8915,20 +8927,29 @@ public sealed partial class NetGame : Node3D
         _fullHud.FollowModelOffset = new System.Numerics.Vector3(ofs.X, ofs.Y, ofs.Z);
     }
 
+    /// <summary>The operator's vote menu file from the user gamedir, beside the configs; null when there is none. Reads a
+    /// little more than the most it may hold, so the parser can say that it is too large.</summary>
+    private static string? ReadVoteMenuFile(string name)
+    {
+        string path = System.IO.Path.Combine(UserPaths.GameDir, name);
+        if (!System.IO.File.Exists(path)) return null;
+        using System.IO.FileStream file = System.IO.File.OpenRead(path);
+        var bytes = new byte[VortexArena.Common.Voting.VoteMenuLimits.MaxBytes + 1];
+        int read = file.ReadAtLeast(bytes, bytes.Length, throwOnEndOfStream: false);
+        int skip = read >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF ? 3 : 0;   // Notepad's mark
+        return System.Text.Encoding.UTF8.GetString(bytes, skip, read - skip);
+    }
+
     /// <summary>
-    /// Feed the VOTE panel (QC HUD_Vote) the live call-vote state each frame. On a listen server the in-process
-    /// <see cref="VoteController"/> (GameWorld.Voting) carries it directly — Active / Display / yes-no tallies /
-    /// the threshold / the local player's own ballot (the already-voted dim + side highlight) / the timeout. The
-    /// panel self-blanks when no vote is active, so this is safe to call every frame. On a pure remote client
-    /// there is no in-process world (no vote net channel yet) → the panel stays blank (an honest gap).
+    /// Feed the vote panel (QC HUD_Vote) the running vote each frame. The host's own client hears about it over the
+    /// connection like everyone else.
     /// </summary>
     private void UpdateVotePanel()
     {
         if (_fullHud is null)
             return;
         VortexArena.Game.Hud.VotePanel v = _fullHud.Vote;
-        VoteController? vote = _serverWorld?.Voting;
-        if (vote is null || !vote.Active)
+        if (_client is not { Vote: { Active: true } vote })
         {
             if (v.Active) v.Active = false;        // arm the fade-out when the vote just ended
             // Hold the panel Visible for one fade window (0.5s) after the vote clears so the 0.5s fade-out plays,
@@ -8943,232 +8964,82 @@ public sealed partial class NetGame : Node3D
         }
         _voteHideAt = -1.0; // a live vote cancels any pending hide
 
-        v.CalledVote = vote.Display;
-        v.YesCount = vote.YesCount;
-        v.NoCount = vote.NoCount;
-        v.Needed = vote.NeededOverall;
+        v.CalledVote = vote.Label;
+        v.YesCount = vote.Yes;
+        v.NoCount = vote.No;
+        v.Needed = vote.Needed;
         v.EndTime = vote.EndTime;
-        // QC vote_highlighted: the local player's ballot (+1 yes / -1 no / 0 not-voted; abstain reads as not-voted
-        // for the yes/no highlight). Drives the already-voted dim + the chosen-side highlight.
-        Player? me = LocalServerPlayer;
-        int sel = me is not null ? vote.SelectionOf(me) : VoteController.SelectNull;
-        v.Highlighted = sel == VoteController.SelectAccept ? 1 : sel == VoteController.SelectReject ? -1 : 0;
+        // QC vote_highlighted: abstaining reads as not voted.
+        v.Highlighted = vote.Own is 1 or -1 ? vote.Own : 0;
         v.Active = true; // set last so the fade-in only arms on the true→false→true transition
         if (!v.Visible) v.Visible = true;
     }
 
-    /// <summary>
-    /// Feed the MAP-VOTE panel (QC mapvoting.qc MapVote_Draw) the end-of-match map ballot each frame. On a listen
-    /// server the in-process <see cref="MapVoting"/> (GameWorld.MapVote) drives it: the candidate maps + live
-    /// vote counts + the local player's own vote + the running countdown, and the winner reveal once decided. The
-    /// panel is in <c>StartHiddenIds</c>, so its Visible is owned here (shown while the vote runs/reveals).
-    /// </summary>
-    private readonly System.Collections.Generic.List<MvCand> _mapVoteCandScratch = new();
+    private IReadOnlyList<VortexArena.Game.Hud.MapVotePanel.Look> _mapVoteLooks = [];
+    private VortexArena.Common.Voting.MapVoteBallot? _mapVoteLooksFor;
 
+    /// <summary>Feed the end-of-match vote (QC mapvoting.qc) the ballot each frame. The panel starts hidden, so it is shown
+    /// and hidden here.</summary>
     private void UpdateMapVotePanel()
     {
         if (_fullHud is null)
             return;
-        VortexArena.Game.Hud.MapVotePanel mv = _fullHud.MapVote;
-        // Normalize the ballot source so the SAME render runs for a listen host and a remote client. Listen host:
-        // the in-process MapVoting. Remote client (no server world): the networked ballot decoded by
-        // ClientNet.HandleMapVote — without this a --connect client saw no ballot at all (the panel was fed only
-        // from _serverWorld.MapVote, which is null remotely).
-        MapVoting? vote = _serverWorld?.MapVote;
-        NetMapVote? net = vote is null && _client is { Accepted: true } client ? client.MapVote : null;
-        if (vote is null && net is null)
+        VortexArena.Game.Hud.MapVotePanel panel = _fullHud.MapVote;
+        if (_client is not { Accepted: true, MapVote: { Showing: true } ballot } client)
         {
-            if (mv.Visible || mv.Active || _mapVoteCandidates is not null) HideMapVotePanel(mv);
+            if (panel.Visible) panel.Clear();
+            _mapVoteLooksFor = null;
             return;
         }
-        if (vote is not null && !vote.Running && (!vote.Finished || string.IsNullOrEmpty(vote.WinningMap)))
+        // Names and pictures stay the same while only the counts change.
+        if (!ReferenceEquals(_mapVoteLooksFor, ballot))
         {
-            if (mv.Visible || mv.Active || _mapVoteCandidates is not null) HideMapVotePanel(mv);
-            return;
+            var looks = ballot.Choices.Select(c => MapVoteLook(c, ballot.Gametype)).ToList();
+            if (!looks.SequenceEqual(_mapVoteLooks)) _mapVoteLooks = looks;
+            _mapVoteLooksFor = ballot;
         }
-        if (vote is null && net is not null && !net.Showing)
-        {
-            if (mv.Visible || mv.Active || _mapVoteCandidates is not null) HideMapVotePanel(mv);
-            return;
-        }
-
-        _mapVoteCandScratch.Clear();
-        var cands = _mapVoteCandScratch;
-        bool showing, finished, isGametypeVote, detail, abstainPresent;
-        double now, timeout;
-        int ownVote, winnerSlot;                    // winnerSlot: 1-based winning cell (abstain-stripped), 0 = none
-
-        if (vote is not null)
-        {
-            finished = vote.Finished;
-            showing = vote.Running || (finished && !string.IsNullOrEmpty(vote.WinningMap));
-            now = _serverWorld!.Time;
-            isGametypeVote = vote.IsGametypeVote;
-            detail = Cvars.Bool("sv_vote_gametype_detail");
-            timeout = vote.Timeout;
-            abstainPresent = false;
-            foreach (MapVoteCandidate c in vote.Candidates)
-            {
-                if (c.IsAbstain) abstainPresent = true;
-                cands.Add(new MvCand(c.MapName, c.IsAbstain, c.Votes, c.Available, c.Suggester));
-            }
-            ownVote = vote.BallotSelectionOf(LocalServerPlayer);
-            winnerSlot = 0;
-            if (vote.Finished && !string.IsNullOrEmpty(vote.WinningMap))
-            {
-                int slot = 0;
-                foreach (MapVoteCandidate c in vote.Candidates)
-                {
-                    if (c.IsAbstain) continue;
-                    slot++;
-                    if (string.Equals(c.MapName, vote.WinningMap, System.StringComparison.OrdinalIgnoreCase)) { winnerSlot = slot; break; }
-                }
-            }
-        }
-        else if (net is not null)
-        {
-            showing = net.Showing;
-            finished = net.Finished;
-            now = Math.Max(_client!.LatestServerTime, net.ServerTime);
-            isGametypeVote = net.IsGametypeVote;
-            detail = net.Detail;
-            timeout = net.Deadline;
-            abstainPresent = net.AbstainPresent;
-            foreach (NetMapVote.Cand c in net.Candidates)
-                cands.Add(new MvCand(c.MapName, false, c.Votes, c.Available, c.Suggester));
-            ownVote = net.Own;                       // abstain follows the candidate grid, -1 = none
-            winnerSlot = net.Finished ? net.Winner1Based : 0;
-        }
-        else
-        {
-            HideMapVotePanel(mv);
-            return;
-        }
-
-        if (!showing)
-        {
-            HideMapVotePanel(mv);
-            return;
-        }
-
-        // Countdown, winner, and top-two/selection fades share the clock for this ballot source.
-        mv.Now = now;
-        mv.Timeout = timeout;
-        mv.Detail = !isGametypeVote || detail;
-
-        // Counts, time, and availability can change on the same ballot. Rebuild only for a new
-        // ballot or on a change to its ordered candidates, keeping the current selection and fades otherwise.
-        if (MapVoteBallotChanged(cands, isGametypeVote, abstainPresent, finished))
-        {
-            _mapVoteCandidates = cands.ToArray();
-            _mapVoteIsGametype = isGametypeVote;
-            _mapVoteHasAbstain = abstainPresent;
-            var list = new System.Collections.Generic.List<VortexArena.Game.Hud.MapVotePanel.Candidate>(cands.Count);
-            for (int i = 0; i < cands.Count; i++)
-            {
-                MvCand c = cands[i];
-                if (c.IsAbstain) continue; // abstain is rendered as its own row, not a cell
-                bool ImageExists(string path) => _vfs?.ResolveImage(path) is not null;
-                string pic = isGametypeVote
-                    ? VortexArena.Common.Menu.MapVotePictures.Gametype(c.MapName,
-                        Cvars.String($"sv_vote_gametype_{c.MapName}_type"), MenuState.Cvars.GetString("menu_skin"), ImageExists)
-                    : VortexArena.Common.Menu.MapVotePictures.Map(c.MapName,
-                        Cvars.String("g_maplist_votable_screenshot_dir"), ImageExists);
-                // QC ReadGameTypeVote (client/mapvoting.qc:762-780): the gametype-vote title + description split
-                // on the GTV_CUSTOM flag. A REAL (built-in) gametype shows MapInfo_Type_ToText (the gametype's
-                // pretty .message, e.g. "Deathmatch") + MapInfo_Type_Description (its built-in description); only a
-                // CUSTOM gametype (an alias that doesn't resolve to a built-in type) reads the per-name
-                // sv_vote_gametype_<name>_name / _description cvars (falling back to the ballot entry name when the
-                // name cvar is empty, exactly like Base). The previous port read the _name/_description cvars for
-                // EVERY option, so stock ballots (dm/tdm/ca/ctf — which set neither cvar) showed the raw "dm"
-                // entry name and an empty description instead of "Deathmatch" + its blurb.
-                string data;
-                string desc;
-                if (isGametypeVote)
-                {
-                    VortexArena.Common.Gameplay.GameType? gt =
-                        VortexArena.Common.Gameplay.GameTypes.ByName(c.MapName);
-                    if (gt is not null)
-                    {
-                        // QC MapInfo_Type_Description uses the registration summary for the vote.
-                        data = string.IsNullOrEmpty(gt.DisplayName) ? c.MapName : gt.DisplayName;
-                        desc = gt.MenuSummary is { } summary ? Localization.Tr(summary) : gt.MenuDescription ?? "";
-                    }
-                    else
-                    {
-                        // Custom alias: per-name cvars, name falling back to the ballot entry (QC custom branch).
-                        string gtName = Cvars.String($"sv_vote_gametype_{c.MapName}_name");
-                        data = string.IsNullOrEmpty(gtName) ? c.MapName : gtName;
-                        desc = Cvars.String($"sv_vote_gametype_{c.MapName}_description");
-                    }
-                }
-                else
-                {
-                    data = c.MapName;
-                    desc = "";
-                }
-                list.Add(new VortexArena.Game.Hud.MapVotePanel.Candidate(
-                    c.MapName, c.Votes, pic, data, desc, c.Available, c.Suggester));
-            }
-            mv.SetVote(list, timeout, gametypeVote: isGametypeVote, abstain: abstainPresent);
-        }
-        _mapVoteFinished = finished;
-
-        // Live counts + availability each frame (QC MapVote_UpdateVotes), excluding the abstain slot.
-        // Build the availability list FIRST then call SetAvailability before SetVotes, so the panel's
-        // _top2Time reduce-fade clock is stamped when an option first becomes unavailable (QC mv_top2_alpha).
-        var avail = new System.Collections.Generic.List<bool>(cands.Count);
-        var counts = new System.Collections.Generic.List<int>(cands.Count);
-        foreach (MvCand c in cands)
-        {
-            if (!c.IsAbstain)
-            {
-                avail.Add(c.Available);
-                counts.Add(c.Available ? c.Votes : -1);
-            }
-        }
-        mv.SetAvailability(avail); // stamps _top2Time on first reduce (before SetVotes overwrites availability)
-        mv.SetVotes(counts);
-
-        // The local player's own vote (QC mv_ownvote) + the decided winner slot — both normalized above from the
-        // listen host or networked ballot. The own choice can be the appended abstain row.
-        mv.OwnVote = ownVote;
-        if (mv.Winner != winnerSlot) mv.SetWinner(winnerSlot);
-
-        mv.Active = true;
-        if (!mv.Visible) mv.Visible = true;
+        panel.Now = Math.Max(client.LatestServerTime, ballot.ServerTime);
+        panel.NameOf ??= ResolveScoreboardName;
+        string result = _scoreboard?.ResultText ?? "", map = Menu.Vortex.VxServers.MapTitle(client.ServerMapName);
+        panel.Result = result.Length > 0 && map.Length > 0 ? $"{result}   ·   {map}" : result + map;
+        panel.Show(ballot, _mapVoteLooks);
     }
-    /// <summary>A normalized map/gametype-vote ballot cell — the shared shape the map-vote panel renders, built
-    /// from either the listen host's <see cref="MapVoteCandidate"/> or a remote client's <see cref="NetMapVote.Cand"/>.
-    /// Member names match <see cref="MapVoteCandidate"/> so the render body reads identically for both sources.</summary>
-    private readonly record struct MvCand(string MapName, bool IsAbstain, int Votes, bool Available, string Suggester);
-    private MvCand[]? _mapVoteCandidates;
-    private bool _mapVoteIsGametype;
-    private bool _mapVoteHasAbstain;
-    private bool _mapVoteFinished;
 
-    private void HideMapVotePanel(MapVotePanel panel)
+    private VortexArena.Game.Hud.MapVotePanel.Look MapVoteLook(VortexArena.Common.Voting.MapVoteChoice c, bool gametypeVote)
     {
-        panel.Visible = false;
-        panel.Active = false;
-        _mapVoteCandidates = null;
-    }
-
-    private bool MapVoteBallotChanged(IReadOnlyList<MvCand> candidates, bool gametype, bool abstain, bool finished)
-    {
-        if (_mapVoteCandidates is not { } previous || previous.Length != candidates.Count
-            || gametype != _mapVoteIsGametype || abstain != _mapVoteHasAbstain || (_mapVoteFinished && !finished))
-            return true;
-
-        for (int i = 0; i < previous.Length; i++)
+        bool ImageExists(string path) => _vfs?.ResolveImage(path) is not null;
+        (string Name, string Text) Mode(string id)
         {
-            MvCand left = previous[i];
-            MvCand right = candidates[i];
-            if (left.MapName != right.MapName || left.IsAbstain != right.IsAbstain || left.Suggester != right.Suggester)
-                return true;
+            // QC ReadGameTypeVote: a real mode has its own name and description; a custom one has them in cvars.
+            if (VortexArena.Common.Gameplay.GameTypes.ByName(id) is { } type)
+                return (Localization.Tr(string.IsNullOrEmpty(type.DisplayName) ? id : type.DisplayName),
+                    type.MenuSummary is { } summary ? Localization.Tr(summary) : type.MenuDescription ?? "");
+            string name = VortexArena.Common.Voting.VoteMenuLimits.Plain(Cvars.String($"sv_vote_gametype_{id}_name"), 48);
+            return (name.Length > 0 ? name : id, VortexArena.Common.Voting.VoteMenuLimits.Plain(Cvars.String($"sv_vote_gametype_{id}_description"), 120));
         }
-        return false;
+
+        if (c.Kind == VortexArena.Common.Voting.MapVoteKind.Abstain) return new(Localization.Tr("Don't care"));
+        if (gametypeVote)
+        {
+            var (name, text) = Mode(c.Name);
+            string picture = VortexArena.Common.Menu.MapVotePictures.Gametype(c.Name, Cvars.String($"sv_vote_gametype_{c.Name}_type"),
+                MenuState.Cvars.GetString("menu_skin"), ImageExists);
+            return new(name, text, picture, "", Menu.Vortex.Vx.ModeIcon(c.Name));
+        }
+        string screenshot = c.Name.Length > 0
+            ? VortexArena.Common.Menu.MapVotePictures.Map(c.Name, Cvars.String("g_maplist_votable_screenshot_dir"), ImageExists) : "";
+        string mode = c.Mode.Length > 0 ? Mode(c.Mode).Name : "";
+        Texture2D? icon = c.Mode.Length > 0 ? Menu.Vortex.Vx.ModeIcon(c.Mode) : null;
+        bool decided = _client?.MapVote is { Phase: VortexArena.Common.Voting.MapVotePhase.Decided };
+        string title = c.Kind switch
+        {
+            VortexArena.Common.Voting.MapVoteKind.Again when !decided => Localization.Tr("Play this map again"),
+            VortexArena.Common.Voting.MapVoteKind.Random when c.Name.Length == 0 => Localization.Tr("Random map"),
+            _ => Menu.Vortex.VxServers.MapTitle(c.Name),
+        };
+        return new(title, "", screenshot, mode, icon);
     }
+
     private double _voteHideAt = -1.0;
 
     /// <summary>
@@ -11130,9 +11001,7 @@ public sealed partial class NetGame : Node3D
     /// <summary>
     /// QC client/mapvoting.qc <c>MapVote_InputEvent</c>: feed a keyboard/mouse event to the showing map-vote
     /// panel. Arrows move the selection; enter/space/digits/left-click cast a vote, which the panel forwards
-    /// (via <see cref="MapVotePanel.CastChoice"/>) to <see cref="CastMapVote"/>. Returns true when the panel
-    /// consumed the event. The <see cref="MapVotePanel.CastChoice"/> hook is wired lazily here so it always
-    /// targets the current local server player.
+    /// to <see cref="CastMapVote"/>. Returns true when the panel consumed the event.
     /// </summary>
     private bool HandleMapVoteInput(VortexArena.Game.Hud.MapVotePanel panel, InputEvent @event)
     {

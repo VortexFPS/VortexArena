@@ -22,6 +22,7 @@ public sealed partial class VxPauseMenu : MenuScreen, IPauseMenu
     private Shown _shown;
     private double _look;
     private Control? _first, _overlay, _before;
+    private VxVoteBoard? _board;
     private bool _swallowEscape;
 
     /// <summary>Everything on the menu that can change while it is open.</summary>
@@ -58,6 +59,7 @@ public sealed partial class VxPauseMenu : MenuScreen, IPauseMenu
         _sizeSetting = MenuState.Cvars.GetFloat(Vx.SizeCvar);
         _shown = Now();
         _overlay = _before = null;
+        _board = null;
         foreach (Node n in _root.GetChildren()) { _root.RemoveChild(n); n.QueueFree(); }
         _root.Theme = Vx.Theme;
         _root.AddChild(new ColorRect { Color = Vx.A(Vx.Ink, 0.45f), MouseFilter = MouseFilterEnum.Ignore }.At(0f, 0f, 0f, 0f));
@@ -167,32 +169,22 @@ public sealed partial class VxPauseMenu : MenuScreen, IPauseMenu
 
     private void AskVote()
     {
-        var panel = new VxPanel("Call a vote", gap: 0f, fill: Vx.Solid) { CustomMinimumSize = new Vector2(Vx.F(460), 0f) };
-        Control? first = null;
-        foreach ((string label, string command, bool finish) in PauseMenuItems.Votes(_shown.State.Teamplay))
+        if (MenuCommand.Votes?.Invoke() is not { } votes) return;
+        var board = new VxVoteBoard(votes, _window, CloseOverlay, () =>
         {
-            VxItem line = Line(label, () =>
-            {
-                CloseOverlay();
-                Menu?.RequestResume();
-                // Deferred: the prompt must not hear the key that chose the vote.
-                if (finish) Callable.From(() => MenuCommand.OpenCommandPrompt?.Invoke(command)).CallDeferred();
-                else MenuCommand.SendGameCommand?.Invoke(command);
-            });
-            if (first is not null) panel.Body.AddChild(Vx.Gap(h: 6f));
-            first ??= line;
-            panel.Body.AddChild(line);
-        }
-        panel.Body.AddChild(Vx.Pad(Vx.Row(0f, Vx.Spring(), new VxButton("Cancel", VxButton.Kind.Plain, 2, CloseOverlay, 160f)), 0f, 18f, 0f, 0f));
-        Overlay(panel, first!);
+            CloseOverlay();
+            Menu?.RequestResume();
+        });
+        Overlay(board, null);
+        _board = board;
     }
 
-    private void Overlay(VxPanel panel, Control focus)
+    private void Overlay(VxPanel panel, Control? focus)
     {
         CloseOverlay();
         _before = GetViewport().GuiGetFocusOwner();
         _root.AddChild(_overlay = VortexMenu.Veil(panel));
-        Callable.From(() => { if (IsInstanceValid(focus) && focus.IsInsideTree()) focus.GrabFocus(); }).CallDeferred();
+        if (focus is not null) Callable.From(() => { if (IsInstanceValid(focus) && focus.IsInsideTree()) focus.GrabFocus(); }).CallDeferred();
     }
 
     private void CloseOverlay()
@@ -200,6 +192,7 @@ public sealed partial class VxPauseMenu : MenuScreen, IPauseMenu
         if (_overlay is null) return;
         _overlay.QueueFree();
         _overlay = null;
+        _board = null;
         if (!Vx.KeyNav) return;
         if (_before is not null && IsInstanceValid(_before) && _before.IsVisibleInTree()) _before.GrabFocus();
         else FocusFirst();
@@ -236,13 +229,13 @@ public sealed partial class VxPauseMenu : MenuScreen, IPauseMenu
         if (e is InputEventJoypadButton { Pressed: true, ButtonIndex: JoyButton.B })
         {
             GetViewport().SetInputAsHandled();
-            if (_overlay is not null) CloseOverlay(); else Menu?.RequestResume();
+            if (_overlay is null) Menu?.RequestResume(); else if (_board?.Back() != true) CloseOverlay();
             return;
         }
         // The question owns Escape, both halves of it: the shell closes the menu on the release.
         if (e is InputEventKey { Keycode: Godot.Key.Escape, Echo: false } esc)
         {
-            if (esc.Pressed && _overlay is not null) { CloseOverlay(); _swallowEscape = true; GetViewport().SetInputAsHandled(); }
+            if (esc.Pressed && _overlay is not null) { if (_board?.Back() != true) CloseOverlay(); _swallowEscape = true; GetViewport().SetInputAsHandled(); }
             else if (!esc.Pressed && _swallowEscape) { _swallowEscape = false; GetViewport().SetInputAsHandled(); }
         }
         if (Vx.NavFrom(e, GetViewport()) is not { } now || now == Vx.KeyNav) return;

@@ -146,7 +146,7 @@ public sealed class EntityDict
 ///
 /// Deferred: cheat/anticheat/playerstats plumbing, redirection, campaign, and the network entity broadcast.
 /// </summary>
-public sealed class GameWorld
+public sealed partial class GameWorld
 {
     /// <summary>The default gametype NetName when none is requested (QC fallback to deathmatch).</summary>
     public const string DefaultGameType = "dm";
@@ -296,6 +296,10 @@ public sealed class GameWorld
 
     /// <summary>The in-match call-vote system (QC server/command/vote.qc). Wired to <see cref="Commands"/>.</summary>
     public VoteController Voting { get; } = new();
+
+    /// <summary>What players can vote for, and what they may vote for now.</summary>
+    public VoteMenuController VoteMenu => _voteMenu ??= new VoteMenuController(this);
+    private VoteMenuController? _voteMenu;
 
     /// <summary>The timeout / timein pause system (QC the timeout slice of server/command/common.qc).</summary>
     public TimeoutController Timeout { get; } = new();
@@ -1647,7 +1651,11 @@ public sealed class GameWorld
 
         // Voting: a passed vote runs its command back through the command bus; voter count = connected humans.
         Voting.SetVoterCountSource(() => Clients.HumanCount);
-        Voting.VotePassed = cmd => Commands.Execute(cmd, isServerConsole: true);
+        Voting.VotePassed = cmd =>
+        {
+            string output = Commands.ExecuteVoted(cmd).Output;
+            if (output.Length > 0) VortexArena.Common.Diagnostics.Log.Info($"[vote] {cmd}: {output.TrimEnd()}");
+        };
         Voting.Roster = () => Clients.Players;
         Voting.FindPlayer = FindPlayerByNameOrIndex;
         Voting.Broadcast = line => Commands.ChatBroadcast?.Invoke(line);
@@ -1691,6 +1699,7 @@ public sealed class GameWorld
             { error = $"^1Invalid mapname, \"^3{map}^1\" does not support the current gametype."; return null; }
             return map;
         };
+        Voting.ValidateMode = ValidateVotedMode;
 
         WireServerInfrastructure();
     }
@@ -2822,7 +2831,10 @@ public sealed class GameWorld
 
         // QC the in-match vote bus think (server/command/vote.qc VoteThink).
         using (Prof.Sample("start.vote"))
+        {
             Voting.Think();
+            VoteMenu.Think();
+        }
 
         // [T56] DP Cbuf_Execute_Deferred: fire any `defer`-queued commands whose delay has elapsed (a passed
         // `restart` vote enqueues `defer 1 restart`). Pumped on the sim clock — without this it silently no-ops.
@@ -5458,7 +5470,8 @@ public sealed class GameWorld
             // QC MapVote_Think → GameTypeVote_Start: when sv_vote_gametype is set, run a pre-map gametype
             // ballot before starting the map vote. (sv_vote_gametype defaults to 0, so this is opt-in.)
             // Only real (non-bot) clients can vote (QC FOREACH_CLIENT(IS_REAL_CLIENT(it))).
-            if (Cvars.Bool("sv_vote_gametype") && Clients.HumanCount > 0 && !_gametypeVoteApplied)
+            // A ballot of map:mode pairs settles the mode by itself.
+            if (Cvars.Bool("sv_vote_gametype") && Clients.HumanCount > 0 && !_gametypeVoteApplied && MapVotePairs().Count == 0)
             {
                 string currentGt = GameType?.NetName ?? DefaultGameType;
                 MapVote.StartGametype(Clients.HumanCount, currentGt);
@@ -5494,7 +5507,11 @@ public sealed class GameWorld
             }
             // QC MapVote_Think: hold the result for the 1 s winner-reveal delay before the level actually changes.
             if (!MapVote.IsGametypeVote && MapVote.ReadyToChangeLevel)
+            {
+                if (MapVote.WinningMode.Length > 0)
+                    SwitchGametype(MapVote.WinningMode);
                 ApplyMapChange(string.IsNullOrEmpty(MapVote.WinningMap) ? MapName : MapVote.WinningMap);
+            }
         }
     }
 
@@ -5513,21 +5530,21 @@ public sealed class GameWorld
         _gametypeVoteApplied = true;
         // QC voted_gametype_string: the winning BALLOT name (which may be a custom alias). Used for the hooks +
         // the per-gametype maplist lookup, exactly as Base keys them off voted_gametype_string.
-        string gt = MapVote.VotedGametype;
-        if (string.IsNullOrEmpty(gt))
-            return; // no gametype won (degenerate ballot with 0 available options): keep current gametype.
+        if (!string.IsNullOrEmpty(MapVote.VotedGametype))
+            SwitchGametype(MapVote.VotedGametype);
+        // else no gametype won (degenerate ballot with 0 available options): keep current gametype.
+    }
+
+    /// <summary>Make the next map start in another mode. <paramref name="gt"/> is a mode, or the operator's own name for
+    /// a changed one (<c>sv_vote_gametype_&lt;name&gt;_type</c>). False when no map has the mode.</summary>
+    internal bool SwitchGametype(string gt)
+    {
 
         // QC voted_gametype = GameTypeVote_Type_FromString(...): resolve the ballot name to the REAL gametype
         // (a custom alias maps through sv_vote_gametype_<name>_type). MapInfo_SwitchGameType switches to that
         // resolved type — so the `gametype` cvar (which ResolveGameType reads at boot) must hold the real name,
         // not the alias, or the next level would fall back to DM.
-        string realType = gt;
-        if (GameTypes.ByName(gt) is null)
-        {
-            string aliasType = Cvars.String($"sv_vote_gametype_{gt}_type");
-            if (GameTypes.ByName(aliasType) is not null)
-                realType = aliasType;
-        }
+        string realType = VotedModeType(gt) ?? gt;
 
         bool available = string.Equals(realType, CatalogGametype, StringComparison.OrdinalIgnoreCase)
             || HasMapsForGametype?.Invoke(realType) != false;
@@ -5544,7 +5561,7 @@ public sealed class GameWorld
         if (!available)
         {
             Commands.ChatBroadcast?.Invoke("Cannot use this gametype: no map for it found");
-            return;
+            return false;
         }
 
         // QC sv_vote_gametype_maplist_reset: optionally rewrite g_maplist for the new gametype.
@@ -5561,6 +5578,7 @@ public sealed class GameWorld
             // regenerated here, minus the round trip through a cvar it no longer fits in (xonotic-data#3002).
             Cvars.Set("g_maplist", "");
         }
+        return true;
     }
 
     /// <summary>
@@ -5574,7 +5592,8 @@ public sealed class GameWorld
         {
             Rotation.Init(MapName);
             var ballot = Rotation.BuildBallot(MapVoting.MapSlotLimit(requestedMaps, Cvars.Bool("g_maplist_votable_abstain")));
-            if (ballot.Count > 1)
+            var pairs = MapVotePairs();
+            if (ballot.Count > 1 || pairs.Count > 1)
             {
                 // QC MapVote_AddVotableMaps seeds player suggestions ahead of the rotation maps; each carries
                 // the suggester's netname (QC mapvote_maps_suggesters) so the panel's "Suggested by:" line and
@@ -5582,7 +5601,8 @@ public sealed class GameWorld
                 var suggestions = Commands.MapSuggestions
                     .Select(s => (s.Map, s.Suggester))
                     .ToList();
-                MapVote.Start(ballot, Clients.HumanCount, Cvars.FloatOr("g_maplist_votable_timeout", 30f), suggestions);
+                MapVote.Start(ballot, Clients.HumanCount, Cvars.FloatOr("g_maplist_votable_timeout", 30f), suggestions,
+                    MapVoteSettings(pairs));
                 return; // the vote runs; Tick resolves it on the next frame
             }
             // a degenerate ballot (0/1 candidate) — fall through to the rotation pick.

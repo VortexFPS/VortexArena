@@ -470,9 +470,13 @@ public partial class ScoreboardPanel
 
     // ------------------------------------------------------------------------------------------------- header
 
+    /// <summary>Who won, once the match is over and this look has been drawn; otherwise empty.</summary>
+    public string ResultText { get; private set; } = "";
+
     private void BuildHeader()
     {
         _won = false;
+        ResultText = "";
         _standing = _standingNote = "";
         string mode = GametypeName.Length > 0 ? GametypeName : Title;
         _title = _sheetKey.Ui == 2 ? Localization.Tr("Choose a team") : Localization.Tr(mode);
@@ -507,7 +511,7 @@ public partial class ScoreboardPanel
                     if (t.Team == order[0]) t.Players += "   ·   " + string.Format(Localization.Tr(MatchIntermission ? "won by {0}" : "leads by {0}"), ahead);
             if (!MatchIntermission) return;
             _won = order.Count < 2 || _teamScores.GetValueOrDefault(order[0]) != _teamScores.GetValueOrDefault(order[1]);
-            _title = _won ? string.Format(Localization.Tr("{0} team wins"), Localization.Tr(Teams.Name(order[0]))) : Localization.Tr("Draw");
+            _title = ResultText = _won ? string.Format(Localization.Tr("{0} team wins"), Localization.Tr(Teams.Name(order[0]))) : Localization.Tr("Draw");
             return;
         }
 
@@ -518,7 +522,7 @@ public partial class ScoreboardPanel
         if (MatchIntermission)
         {
             _won = !counts || best != second;
-            _title = !_won ? Localization.Tr("Draw") : me == 0 ? Localization.Tr("You win") : string.Format(Localization.Tr("{0} wins"), HudText.Strip(_rows[0].Name));
+            _title = ResultText = !_won ? Localization.Tr("Draw") : me == 0 ? Localization.Tr("You win") : string.Format(Localization.Tr("{0} wins"), HudText.Strip(_rows[0].Name));
         }
         if (me < 0 || best == 0) return;
         _standing = string.Format(Localization.Tr("You are {0} of {1}"), Ordinal(me + 1), _rows.Count);

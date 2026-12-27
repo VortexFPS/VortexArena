@@ -4,6 +4,7 @@ using Godot;
 using VortexArena.Common.Atmosphere;
 using VortexArena.Common.Framework;
 using VortexArena.Common.Gameplay;
+using VortexArena.Common.Voting;
 using VortexArena.Common.Menu;
 using VortexArena.Common.Physics;
 using VortexArena.Common.Services;
@@ -873,7 +874,18 @@ public sealed class ClientNet : IDisposable
             case NetControl.ItemsTime: HandleItemsTime(ref r); break;
             case NetControl.RadarLinks: HandleRadarLinks(ref r); break;
             case NetControl.ClientInit: HandleClientInit(ref r); break;
-            case NetControl.MapVote: HandleMapVote(ref r); break;
+            case NetControl.MapVote:
+                if (Accepted && MapVoteWire.Read(ref r) is { } ballot) MapVote = ballot;
+                break;
+            case NetControl.VoteStatus:
+                if (Accepted && VoteStatusWire.Read(ref r) is { } vote) Vote = vote;
+                break;
+            case NetControl.VoteMenu:
+                if (Accepted) HandleVoteMenu(ref r);
+                break;
+            case NetControl.VoteMenuState:
+                if (Accepted && VoteMenuStateWire.Read(ref r) is { } menuState) VoteMenuState = menuState;
+                break;
             case NetControl.Weather:
                 if (Accepted && WeatherWire.Read(ref r) is { } weather)
                     Weather = weather;
@@ -1152,60 +1164,33 @@ public sealed class ClientNet : IDisposable
 
     // ---- end-of-match map / gametype vote ballot (S2C NetControl.MapVote) ----
 
-    /// <summary>The networked map/gametype-vote ballot for this client (QC the ReadMapVote net feed), or null when
-    /// no ballot is live. The client-side stand-in for the listen host's in-process <c>MapVoting</c>: on a pure
-    /// remote (--connect) client there is no server world, so NetGame.UpdateMapVotePanel renders the ballot from
-    /// this instead. Replaced wholesale each <see cref="NetControl.MapVote"/> message.</summary>
-    public NetMapVote? MapVote { get; private set; }
+    /// <summary>The end-of-match ballot (QC the ReadMapVote net feed), or null when none has been sent.</summary>
+    public MapVoteBallot? MapVote { get; private set; }
 
-    /// <summary>
-    /// Decode the end-of-match map/gametype-vote ballot (S2C <see cref="NetControl.MapVote"/>). Field order mirrors
-    /// the server writer (ServerNet map-vote send) exactly. Populates <see cref="MapVote"/>. Each control message is
-    /// its own datagram, so a short/bad read just drops this ballot (no stream desync).
-    /// </summary>
-    private void HandleMapVote(ref BitReader r)
+    /// <summary>The vote that is running; <see cref="VoteStatus.None"/> when there is none.</summary>
+    public VoteStatus Vote { get; private set; } = VoteStatus.None;
+
+    /// <summary>What this server lets players vote for, or null when it offers no menu.</summary>
+    public VoteMenu? VoteMenu { get; private set; }
+
+    /// <summary>What of <see cref="VoteMenu"/> this player can call now.</summary>
+    public VoteMenuState? VoteMenuState { get; private set; }
+
+    private void HandleVoteMenu(ref BitReader r)
     {
-        bool showing = r.ReadBool();
-        bool finished = r.ReadBool();
-        bool isGametypeVote = r.ReadBool();
-        bool detail = r.ReadBool();
-        float serverTime = r.ReadFloat();
-        float deadline = r.ReadFloat();
-        int winner1Based = r.ReadShort();
-        int own = r.ReadShort();
-        bool abstain = r.ReadBool();
-        int n = r.ReadByte();
-        var cands = new List<NetMapVote.Cand>(n);
-        for (int i = 0; i < n; i++)
-        {
-            string mapName = r.ReadString();
-            int votes = r.ReadShort();
-            bool available = r.ReadBool();
-            string suggester = r.ReadString();
-            cands.Add(new NetMapVote.Cand
-            {
-                MapName = mapName ?? "",
-                Votes = votes,
-                Available = available,
-                Suggester = suggester ?? "",
-            });
-        }
-        if (r.BadRead)
-            return;
-        var ballot = new NetMapVote
-        {
-            Showing = showing,
-            Finished = finished,
-            IsGametypeVote = isGametypeVote,
-            Detail = detail,
-            ServerTime = serverTime,
-            Deadline = deadline,
-            Winner1Based = winner1Based,
-            Own = own,
-            AbstainPresent = abstain,
-        };
-        ballot.Candidates.AddRange(cands);
-        MapVote = ballot;
+        if (!VoteMenuWire.TryRead(ref r, out VoteMenu? menu)) return;
+        VoteMenu = menu;
+        VoteMenuState = null;
+    }
+
+    /// <summary>Call the vote of a tile. The server answers with a vote, or with a line saying why not.</summary>
+    public void SendVoteMenuCall(VoteMenuCall call)
+    {
+        if (!Accepted) return;
+        _writer.Reset();
+        _writer.WriteByte((byte)NetControl.VoteMenuCall);
+        VoteMenuCallWire.Write(_writer, call);
+        _transport.SendToServer(_writer.WrittenSpan, reliable: true);
     }
 
     // ---- waypoint sprites (S2C NetControl.Waypoints; QC the networked ENT_CLIENT_WAYPOINT entities) ----
@@ -2390,44 +2375,5 @@ public sealed class ClientNet : IDisposable
         _modSession = false;
         _transport.Dispose();
         Identity.Dispose();
-    }
-}
-
-/// <summary>
-/// The end-of-match map/gametype-vote ballot as decoded on a remote client (<see cref="ClientNet.HandleMapVote"/>)
-/// — the client-side stand-in for the listen host's in-process <c>MapVoting</c>. NetGame.UpdateMapVotePanel renders
-/// the vote panel from this when there is no server world (a pure --connect client). All indices are the same
-/// candidate indices the server computed; the own choice can also be the appended abstain row.
-/// </summary>
-public sealed class NetMapVote
-{
-    /// <summary>Whether the ballot should be shown (QC the server's showing gate: vote running, or finished with a winner).</summary>
-    public bool Showing;
-    /// <summary>The vote has ended (a winner is latched).</summary>
-    public bool Finished;
-    /// <summary>This is a gametype vote (cells are gametypes, not maps) rather than a map vote.</summary>
-    public bool IsGametypeVote;
-    /// <summary>QC mv_detail (sv_vote_gametype_detail): show the extended per-gametype description panel.</summary>
-    public bool Detail;
-    /// <summary>QC mv_abstain: the appended "Don't care" abstain slot is present on the ballot.</summary>
-    public bool AbstainPresent;
-    /// <summary>Server simulation time when the ballot was sent, on the movement snapshot clock.</summary>
-    public float ServerTime;
-    /// <summary>Absolute server simulation deadline, or -1 for an untimed ballot.</summary>
-    public float Deadline;
-    /// <summary>1-based winning cell (abstain-stripped), 0 = none decided yet.</summary>
-    public int Winner1Based;
-    /// <summary>This client's 0-based choice, including the appended abstain row, or -1 for none.</summary>
-    public int Own;
-    /// <summary>The ballot cells (abstain excluded — see <see cref="AbstainPresent"/>).</summary>
-    public readonly List<Cand> Candidates = new();
-
-    /// <summary>One ballot cell as it rides the wire.</summary>
-    public struct Cand
-    {
-        public string MapName;
-        public int Votes;
-        public bool Available;
-        public string Suggester;
     }
 }

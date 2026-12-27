@@ -1781,6 +1781,7 @@ public partial class ClientWorld : Node3D
         }
 
         DriveChaseBodyAlpha(dtAnim);
+        DriveKillerHighlight();
 
         using (FrameProfiler.Scope("cw.csqc")) DriveCsqcModelHooks(dtAnim);
         using (FrameProfiler.Scope("cw.batch")) DriveStaticEntityBatches();
@@ -1868,17 +1869,48 @@ public partial class ClientWorld : Node3D
         return hit.StartSolid ? RagdollHit.Inside : hit.Fraction < 1f ? RagdollHit.Surface : RagdollHit.Clear;
     }
 
+    private readonly KillerHighlight _killerHighlight = new();
+    private int _killerId;
+    private float _killerLight;
+
+    /// <summary>The player who just killed the local one: kept drawn behind walls for as long as
+    /// <paramref name="netId"/> is set, and lit by <paramref name="strength"/> (0 to 1). 0, 0 ends it.</summary>
+    public void SetKiller(int netId, float strength)
+    {
+        _killerId = netId;
+        _killerLight = strength;
+    }
+
+    private void DriveKillerHighlight()
+    {
+        if (_killerId == 0 && !_killerHighlight.Active) return;
+        using var scope = FrameProfiler.Scope("cw.killer");
+        Node3D? body = _killerId != 0 && _entityNodes.TryGetValue(_killerId, out EntityNode? node)
+            && GodotObject.IsInstanceValid(node) && node.EffectiveVisible ? node : null;
+        _killerHighlight.Drive(body, _killerLight);
+    }
+
+    private readonly SilhouetteFade _silhouette = new();
+
     private void DriveChaseBodyAlpha(float delta)
     {
+        using var scope = FrameProfiler.Scope("cw.silhouette");
         if (_chaseBodyId <= 0 || !_playerModels.TryGetValue(_chaseBodyId, out PlayerModel? model)
             || !GodotObject.IsInstanceValid(model) || model.Bound is not { IsFreed: false } body)
+        {
+            _silhouette.Drive(null, null, 1f);
             return;
+        }
 
         // Pose applied the body's network alpha already. Chase must never brighten a transparent body.
         float bodyAlpha = Mathf.Clamp(body.Alpha, 0f, 1f);
         float target = Mathf.Min(bodyAlpha, _chaseBodyTargetAlpha);
         _chaseBodyAlpha = Mathf.MoveToward(Mathf.Min(_chaseBodyAlpha, bodyAlpha), target, delta * 5f);
         model.ApplyAlpha(_chaseBodyAlpha);
+        // The whole figure, gun and attachments included, fades as one flat shape.
+        Node3D whole = _entityNodes.TryGetValue(_chaseBodyId, out EntityNode? node) && GodotObject.IsInstanceValid(node)
+            ? node : model;
+        _silhouette.Drive(whole, model, _chaseBodyAlpha);
     }
 
     /// <summary>
@@ -1961,7 +1993,7 @@ public partial class ClientWorld : Node3D
             // (wrongly culling a visible entity is far worse than under-culling one behind a wall).
             bool pvsVis = true;
             bool isSubmodel = !string.IsNullOrEmpty(e.Model) && e.Model[0] == '*';
-            if (pvsEnabled && !showAll && e.Index != localId && !isSubmodel)
+            if (pvsEnabled && !showAll && e.Index != localId && e.Index != _killerId && !isSubmodel)
             {
                 float scale = e.ScaleFactor > 1f ? e.ScaleFactor : 1f;
                 float half = MathF.Max(baseMargin, node.GetPvsMeshRadius()) * scale;
@@ -3566,7 +3598,7 @@ public partial class ClientWorld : Node3D
     /// in via <see cref="OnEffect(in EffectRequest)"/> instead.
     /// </summary>
     private readonly record struct DeferredEffect(
-        string Name, NVec3 Origin, NVec3 Velocity, int Count, Color? Tint, ArcPath? Path);
+        string Name, NVec3 Origin, NVec3 Velocity, int Count, Color? Tint, ArcPath? Path, bool OwnShot);
 
     private readonly System.Collections.Concurrent.ConcurrentQueue<DeferredEffect> _deferredEffects = new();
 
@@ -3588,10 +3620,20 @@ public partial class ClientWorld : Node3D
         st.HasFlagTrailPos = true;
     }
 
+    internal delegate void ShotStart(ref NVec3 origin, NVec3 end, ref ArcPath? path);
+
+    /// <summary>Moves the start of the local player's beam to the gun they are seen holding (third person).</summary>
+    internal ShotStart? OwnShotStart { get; set; }
+
     private void DrainDeferredEffects()
     {
         while (_deferredEffects.TryDequeue(out DeferredEffect ef))
-            Effects.Spawn(ef.Name, ef.Origin, ef.Velocity, ef.Count, ef.Tint, ef.Path);
+        {
+            NVec3 origin = ef.Origin;
+            ArcPath? path = ef.Path;
+            if (ef.OwnShot) OwnShotStart?.Invoke(ref origin, ef.Velocity, ref path);
+            Effects.Spawn(ef.Name, origin, ef.Velocity, ef.Count, ef.Tint, path);
+        }
     }
 
     private sealed class RenderSink : IEffectSink
@@ -3643,7 +3685,8 @@ public partial class ClientWorld : Node3D
             }
 
             // Enqueue onto lock-free struct queue drained on the main thread each frame (0 closure/Callable allocs).
-            _world._deferredEffects.Enqueue(new DeferredEffect(name, origin, velocity, count, tint, path));
+            _world._deferredEffects.Enqueue(new DeferredEffect(name, origin, velocity, count, tint, path,
+                request.ShotOwner is not null && ReferenceEquals(request.ShotOwner, _world.LocalHostPlayer)));
         }
     }
 }

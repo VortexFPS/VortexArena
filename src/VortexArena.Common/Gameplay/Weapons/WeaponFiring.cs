@@ -471,6 +471,7 @@ public static class WeaponFiring
             // target. On a non-warpzone map this is exactly the plain trace. After a crossing, the running aim
             // direction and the segment end are rotated into the far-side frame so the penetration loop continues
             // straight on the far side (the accumulated transform is the C# WarpZone_trace_transform).
+            bool fromGun = guard == 0;
             Vector3 segStart = cur; // this segment's start, for the tracer trail (QC fireBullet_trace_callback)
             WarpzoneTraceResult wzr = Api.Trace.TraceLineWarpzone(cur, end, MoveFilter.Normal, actor);
             TraceResult tr = wzr.Trace;
@@ -494,14 +495,20 @@ public static class WeaponFiring
                 if (wzr.ZonesCrossed > 0)
                 {
                     if ((wzr.FirstCrossPoint - segStart).Length() > 16f)
-                        EffectEmitter.EmitTrail(tracer, segStart, wzr.FirstCrossPoint);
+                        EmitTracer(wzr.FirstCrossPoint);
                     if ((cur - wzr.FirstExitPoint).Length() > 16f)
                         EffectEmitter.EmitTrail(tracer, wzr.FirstExitPoint, cur);
                 }
                 else if ((cur - segStart).Length() > 16f)
                 {
-                    EffectEmitter.EmitTrail(tracer, segStart, cur);
+                    EmitTracer(cur);
                 }
+            }
+
+            void EmitTracer(Vector3 to)
+            {
+                if (fromGun) EffectEmitter.EmitShot(tracer, actor, segStart, to);
+                else EffectEmitter.EmitTrail(tracer, segStart, to);
             }
 
             if (tr.Fraction >= 1f) break;                          // hit nothing -> done

@@ -688,7 +688,8 @@ public sealed partial class GodotLegacyPresentation
                 boxMax = origin + box;
             }
             hidden = !pvs.BoxAnyClusterVisibleFrom(_cullNowCluster, boxMin, boxMax)
-                && (_cullPrevCluster == _cullNowCluster || !pvs.BoxAnyClusterVisibleFrom(_cullPrevCluster, boxMin, boxMax));
+                && (_cullPrevCluster == _cullNowCluster || !pvs.BoxAnyClusterVisibleFrom(_cullPrevCluster, boxMin, boxMax))
+                && !_exitClusters.Sees(pvs, boxMin, boxMax);
             proxy.CullStamp = _cullStamp;
             proxy.CullOrigin = origin;
             proxy.CullHidden = hidden;
@@ -1109,8 +1110,9 @@ public sealed partial class GodotLegacyPresentation
             return;
         }
         long started = System.Diagnostics.Stopwatch.GetTimestamp();
-        // Built behind the loading screen (PrebuildSubmodels): taken as it is.
-        if (!_prebuiltSubmodels.Remove(index, out Node3D? node) || !GodotObject.IsInstanceValid(node)) node = CreateSubmodelNode(bsp, index);
+        // Built behind the loading screen (PrebuildSubmodels): taken as it is. A warpzone's window is in the level already.
+        if (!_prebuiltSubmodels.Remove(index, out Node3D? node) || !GodotObject.IsInstanceValid(node))
+            node = IsWarpzoneWindow(index) ? new Node3D { Name = "Window" + index } : CreateSubmodelNode(bsp, index);
         if (node is null)
         {
             proxy.Failed = true;
@@ -1143,7 +1145,7 @@ public sealed partial class GodotLegacyPresentation
         int built = 0;
         for (int index = 1; index < bsp.Models.Length; index++)
         {
-            if (_prebuiltSubmodels.ContainsKey(index)) continue;
+            if (_prebuiltSubmodels.ContainsKey(index) || IsWarpzoneWindow(index)) continue;
             if (CreateSubmodelNode(bsp, index) is not { } node) continue;
             _prebuiltSubmodels[index] = node;
             built++;

@@ -1,3 +1,4 @@
+using VortexArena.Formats.Materials;
 using System;
 using System.Collections.Generic;
 using Godot;
@@ -315,6 +316,28 @@ public partial class GpuWarmPass : Node
         }
         if (portalGunExpected)
             list.AddRange(BuildPortalGunWarmupInstances());
+
+        // The depth pass under a fading third-person body (SilhouetteFade): one per culling mode and vertex layout.
+        foreach (VortexArena.Formats.Materials.SilhouetteFadeShaderGen.Cull cull in new[] { VortexArena.Formats.Materials.SilhouetteFadeShaderGen.Cull.Back, VortexArena.Formats.Materials.SilhouetteFadeShaderGen.Cull.Disabled })
+            foreach (bool cutout in new[] { false, true })
+            {
+                ShaderMaterial depth = SilhouetteFade.DepthPass(cull, cutout);
+                string name = $"WarmSilhouette{cull}{(cutout ? "Cut" : "")}";
+                list.Add(new MeshInstance3D { Name = name + "Tan", Mesh = tangentTri, MaterialOverride = depth, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
+                list.Add(new MeshInstance3D { Name = name + "NoTan", Mesh = noTangentTri, MaterialOverride = depth, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
+                list.Add(new MeshInstance3D { Name = name + "Morph", Mesh = md3MorphTri, MaterialOverride = depth, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
+            }
+
+        // The light on the player who killed you (KillerHighlight).
+        foreach (bool line in new[] { false, true })
+        {
+            ShaderMaterial pass = KillerHighlight.Pass(line);
+            pass.SetShaderParameter(KillerHighlight.Strength, 0.01f);
+            string name = line ? "WarmKillerLine" : "WarmKillerWash";
+            list.Add(new MeshInstance3D { Name = name + "Tan", Mesh = tangentTri, MaterialOverride = pass, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
+            list.Add(new MeshInstance3D { Name = name + "NoTan", Mesh = noTangentTri, MaterialOverride = pass, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
+            list.Add(new MeshInstance3D { Name = name + "Morph", Mesh = md3MorphTri, MaterialOverride = pass, CastShadow = GeometryInstance3D.ShadowCastingSetting.Off });
+        }
 
         // 1b. CsqcModelEffects + ghost-item flat material variants (including CastShadow=On and GPU Md3Morph
         //     layout used by 30-frame Strength/Invincible respawn ghosts) + ClientWorld.DuotoneVariant /

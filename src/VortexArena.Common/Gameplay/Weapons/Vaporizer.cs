@@ -255,12 +255,12 @@ public sealed class Vaporizer : Weapon
         if (impW.ZonesCrossed > 0)
         {
             // Two beam segments through the portal (Base WarpZone_TrailParticles semantics).
-            EffectEmitter.Emit(beam, shot.Origin, impW.FirstCrossPoint, 0, beamRgb, beamRgb, except: null);
+            EffectEmitter.EmitShot(beam, actor, shot.Origin, impW.FirstCrossPoint, beamRgb);
             EffectEmitter.Emit(beam, impW.FirstExitPoint, endpos, 0, beamRgb, beamRgb, except: null);
         }
         else
         {
-            EffectEmitter.Emit(beam, shot.Origin, endpos, 0, beamRgb, beamRgb, except: null);
+            EffectEmitter.EmitShot(beam, actor, shot.Origin, endpos, beamRgb);
         }
         EffectEmitter.Emit("VORTEX_MUZZLEFLASH", shot.Origin, shot.Dir * 1000f, 1, except: actor);
 

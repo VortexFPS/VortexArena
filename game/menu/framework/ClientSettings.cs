@@ -52,6 +52,7 @@ public static class ClientSettings
         RegisterParticleDefaults(MenuState.Cvars);
         RegisterGamepadDefaults(MenuState.Cvars);
         RegisterChaseCameraDefaults(MenuState.Cvars);
+        RegisterKillCamDefaults(MenuState.Cvars);
         KeybindPresets.RegisterDefaults(MenuState.Cvars);
         WeaponWheelCvars.RegisterDefaults(MenuState.Cvars);
         Client.AdaptiveQuality.RegisterDefaults(MenuState.Cvars);
@@ -77,6 +78,13 @@ public static class ClientSettings
         c.Register("chase_muzzle_indicator", "1", save, "in third person, move the crosshair to where a wall you can see past would stop your shot (needs chase_aim_converge)");
         c.Register("chase_smart_fade", "1", save, "in third person, fade your character to crosshair_chase_playeralpha when a wall pushes the camera against it");
         c.Register("r_drawexteriormodel", "0", save, "your own body in first person: 0 is not there, 1 throws a shadow, 2 is drawn in full (it will cover part of the view)");
+    }
+
+    /// <summary>The camera of a player who was just killed (read by <c>NetGame.KillerCam</c>).</summary>
+    internal static void RegisterKillCamDefaults(ICvarService c)
+    {
+        c.Register("cl_killcam", "1", CvarFlags.Save, "after another player kills you, turn the view to them, light their outline through walls and show their name");
+        c.Register("cl_killcam_highlight", "4", CvarFlags.Save, "how many seconds the outline of the player who killed you can be seen at most; 0 is no outline");
     }
 
     /// <summary>The gamepad (read by <see cref="GamepadSettings"/>) and which key hints to show.</summary>

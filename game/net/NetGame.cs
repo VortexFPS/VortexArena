@@ -3620,6 +3620,7 @@ public sealed partial class NetGame : Node3D
             _client.EffectReceived += OnEffectReceived;
             _client.FireballBlastReceived += OnFireballBlastReceived;
             _client.DamageIndicatorReceived += OnDamageIndicatorReceived;
+            _client.KilledByReceived += OnKilledBy;
             _client.AttachedDamageReceived += _render.OnAttachedDamage;
             _render.DamageSpawnParity = id => _client.TryGetViewedState(id, out NetEntityState state)
                 && state.Alpha != 255 && (state.ModelIndex != 0 || !string.IsNullOrEmpty(state.Model))
@@ -4209,6 +4210,11 @@ public sealed partial class NetGame : Node3D
         _viewModel.ViewStateProvider = BuildViewState;
         _viewModel.FlashModelFactory = BuildFlashModel;
         _viewModel.FlashFramesFactory = GetFlashFrameMeshes;
+        _viewModel.FireOutside = FireOutside;
+        _render.OwnShotStart = StartShotAtGun;
+        _render.Projectiles.ShotMuzzle = projectile => OutsideShooterId() is var id and > 0
+            && _client.TryGetRemoteState(projectile.Index, out NetEntityState shot) && shot.Owner == id
+            && TryGetOutsideGun(out NVec3 muzzle, out _) ? muzzle : null;
         _camera.AddChild(_viewModel);
         _render.ViewModel = _viewModel;
 
@@ -4231,6 +4237,8 @@ public sealed partial class NetGame : Node3D
         {
             _render.HookRope.LocalPlayerProvider = () => LocalServerPlayer;
             _render.HookRope.ChaseActiveProvider = () => _view.ChaseActive;
+            _render.HookRope.HeldMuzzleProvider = owner =>
+                ReferenceEquals(owner, LocalServerPlayer) && TryGetOutsideGun(out NVec3 muzzle, out _) ? muzzle : null;
         }
 
         // Bridge the HUD's texture cache to the mounted game data so weapon icons / crosshairs / kill-notify
@@ -4664,6 +4672,7 @@ public sealed partial class NetGame : Node3D
         // a short delay after the local player dies, even without holding +showscores.
         Api.Cvars.Register("cl_deathscoreboard", "1");
         Api.Cvars.Register("cl_deathscoreboard_delay", "1");
+        ClientSettings.RegisterKillCamDefaults(Api.Cvars);
     }
 
     /// <summary>
@@ -6084,7 +6093,8 @@ public sealed partial class NetGame : Node3D
         VortexArena.Common.Gameplay.Weapon w = VortexArena.Common.Gameplay.Weapons.ById(weaponId);
         string vModel = WeaponVModelPath(w);
         Node3D? model = string.IsNullOrEmpty(vModel) ? null : _assets.LoadModel(vModel);
-        if (model is not null && WeaponFlash.For(w, FireMode.Primary).Model.Length != 0)
+        // Also for weapons without a flash model: beams, trails and smoke start here in third person.
+        if (model is not null)
         {
             string rig = vModel.Replace("/v_", "/h_").Replace(".md3", ".iqm");
             if (_assets.LoadExteriorMuzzle(vModel, rig) is { } origin)
@@ -6536,6 +6546,8 @@ public sealed partial class NetGame : Node3D
             _client.EffectReceived -= OnEffectReceived;
             _client.FireballBlastReceived -= OnFireballBlastReceived;
             _client.DamageIndicatorReceived -= OnDamageIndicatorReceived;
+            _client.KilledByReceived -= OnKilledBy;
+            EndKillerCam();
             if (_render is not null)
                 _client.AttachedDamageReceived -= _render.OnAttachedDamage;
             _client.OnslaughtDestructionChanged -= OnOnslaughtDestructionChanged;
@@ -10236,7 +10248,8 @@ public sealed partial class NetGame : Node3D
             || VortexArena.Common.Gameplay.Scoring.GameScores.Gametype == "cts";
         bool deathScoreboard = deadNow && _localDeathStamp >= 0f && !ctsGame
             && (cv is null || cv.GetFloat("cl_deathscoreboard") != 0f)
-            && _client.LatestServerTime - _localDeathStamp >= (cv is null ? 1f : cv.GetFloat("cl_deathscoreboard_delay"));
+            && _client.LatestServerTime - _localDeathStamp >= (cv is null ? 1f : cv.GetFloat("cl_deathscoreboard_delay"))
+            && !_killerCam.Highlighting; // the board would cover the killer the camera is showing
         // QC client/view.qc:1865 — the server asks for a team pick by setting `_scoreboard_team_selection`;
         // the client opens the interactive picker and clears the flag.
         if (_scoreboard.MatchIntermission != _client.MatchIntermission)
@@ -18426,6 +18439,9 @@ public sealed partial class NetGame : Node3D
             return;
         float dtSim = dt * slowmo;
         _chaseAim = null; // set again below, and only by the player's own shoulder camera
+        if (_killerCam.Active && (_client.Health > 0 || _client.MatchIntermission || IsLocalObserving
+            || _client.SpectatingNetId != 0 || ObserverCamera.Active))
+            EndKillerCam();
 
         // Dev/CI --observe: pin the camera at the fixed Quake-space point/angles (ObserverCamera), ignoring
         // the local player/prediction entirely. Velocity 0 → no bob; not dead → no event-chase.
@@ -18638,13 +18654,16 @@ public sealed partial class NetGame : Node3D
         else
             eyeOfsZ = SmoothEyeHeight(0, eyeOfsZ, dt);
 
+        UpdateKillerCam(dt, localDead && !IsLocalObserving, predicted, eyeOfsZ);
+
         var st = new Client.FirstPersonView.ViewState
         {
             OriginQuake = predicted,
             VelocityQuake = viewVelocity, // zeroed while dead (see localDead above) so a corpse has no bob/sway
             // QC `view_angles += view_punchangle` (cl_player.qc): the recoil kick is added to the rendered VIEW
             // only — _viewAngles (the aim sent to the server) stays unpunched so shots still land on the crosshair.
-            ViewAnglesQuake = _viewAngles + _client.PunchAngle,
+            // Dead, the view turns to the killer instead (_viewAngles stays: the server sets it anew at respawn).
+            ViewAnglesQuake = (_killerCam.Active ? _killerCam.Angles : _viewAngles) + _client.PunchAngle,
             // QC `vieworg += view_punchvector` (cl_player.qc:570): the origin recoil kick added to the rendered eye
             // (first-person only — FirstPersonView suppresses it while chase/death-cam is active).
             PunchOriginQuake = _client.PunchVector,
@@ -18759,6 +18778,44 @@ public sealed partial class NetGame : Node3D
             dmgInd.AddHit(sourceOrigin, damage);
     }
 
+    // ---- shots of the player on screen, seen from outside ----
+
+    /// <summary>The player this client plays or follows while the camera is outside them, else 0.</summary>
+    private int OutsideShooterId()
+        => _client is null || !_view.ChaseActive ? 0
+            : _client.SpectatingNetId != 0 ? _client.SpectatingNetId : _client.LocalNetId;
+
+    /// <summary>Barrel and hand of the gun that player is drawn with, Quake space.</summary>
+    private bool TryGetOutsideGun(out NVec3 muzzle, out NVec3 hand)
+    {
+        muzzle = hand = default;
+        return OutsideShooterId() is var id and > 0 && _entityView is not null && _entityView.TryGetGun(id, out muzzle, out hand);
+    }
+
+    private void StartShotAtGun(ref NVec3 origin, NVec3 end, ref ArcPath? path)
+    {
+        if (!TryGetOutsideGun(out NVec3 muzzle, out _)) return;
+        if (path is not null) path = path with { Points = ThirdPersonMuzzle.BeamPath(muzzle, path.Points) };
+        origin = ThirdPersonMuzzle.BeamStart(muzzle, origin, end);
+    }
+
+    /// <summary>The view model's shots go to the gun in the hand while the player is seen from outside: the view model
+    /// hangs in front of the camera, which is then behind their back.</summary>
+    private bool FireOutside(string effect, string model, NVec3 offset)
+    {
+        int id = OutsideShooterId();
+        if (id == 0 || _client is null || _render is null) return false;
+        if (id != _client.LocalNetId) return true; // a followed player's shots arrive with their own flash
+        NVec3 aim = _viewAngles + (_chaseAim is { } chase ? new NVec3(chase.PitchOffset, chase.YawOffset, 0f) : NVec3.Zero);
+        QMath.AngleVectors(aim, out NVec3 forward, out NVec3 right, out NVec3 up);
+        if (!TryGetOutsideGun(out NVec3 muzzle, out _))
+            muzzle = _client.PredictedOrigin + new NVec3(0f, 0f, LocalEyeHeight)
+                + forward * offset.X - right * offset.Y + up * offset.Z;
+        if (effect.Length != 0) _render.Effects.MuzzleFlash(effect, muzzle, forward * 1000f);
+        _entityView?.FlashPredicted(model);
+        return true;
+    }
+
     private void OnEffectReceived(ClientNet.EffectEvent e)
     {
         if (_render is null || !GodotObject.IsInstanceValid(_render))
@@ -18778,9 +18835,15 @@ public sealed partial class NetGame : Node3D
             Basis basis = _camera.GlobalBasis;
             origin += Coords.ToQuake(-basis.Z * offset.X - basis.X * offset.Y + basis.Y * offset.Z);
         }
+        ArcPath? path = e.ArcPath;
+        if (e.OwnShot)
+            StartShotAtGun(ref origin, e.Velocity, ref path);
+        else if ((e.FirstPersonCasing || e.Flash.ShooterId > 0 && e.Flash.ShooterId == OutsideShooterId())
+            && TryGetOutsideGun(out NVec3 muzzle, out NVec3 hand))
+            origin = ThirdPersonMuzzle.BurstOrigin(e.FirstPersonCasing ? NVec3.Lerp(hand, muzzle, 0.3f) : muzzle, origin);
         if (e.Flash.ShooterId > 0)
             _entityView?.Flash(e.Flash);
-        _render.OnEffect(name, origin, e.Velocity, Math.Max(1, e.Count), tint, e.ArcPath);
+        _render.OnEffect(name, origin, e.Velocity, Math.Max(1, e.Count), tint, path);
     }
 
     /// <summary>A decoded positional sound (DP SV_StartSound) → play it on the renderer. Routes by the wire flags:

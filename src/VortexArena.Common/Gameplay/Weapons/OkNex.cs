@@ -224,12 +224,12 @@ public sealed class OkNex : Weapon
         string okBeam = oldBeam ? "VORTEX_BEAM_OLD" : "VORTEX_BEAM";
         if (impW.ZonesCrossed > 0)
         {
-            EffectEmitter.Emit(okBeam, shot.Origin, impW.FirstCrossPoint, 0);   // muzzle -> the portal window
+            EffectEmitter.EmitShot(Effects.ByName(okBeam), actor, shot.Origin, impW.FirstCrossPoint);   // muzzle -> the portal window
             EffectEmitter.Emit(okBeam, impW.FirstExitPoint, impTr.EndPos, 0);   // exit window -> the far impact
         }
         else
         {
-            EffectEmitter.Emit(okBeam, shot.Origin, impTr.EndPos, 0);
+            EffectEmitter.EmitShot(Effects.ByName(okBeam), actor, shot.Origin, impTr.EndPos);
         }
 
         // W_DecreaseAmmo(thiswep, actor, ammo) — clip-aware (WEP_FLAG_RELOADABLE): drains the magazine so the

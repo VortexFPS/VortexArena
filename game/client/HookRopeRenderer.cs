@@ -62,6 +62,9 @@ public sealed partial class HookRopeRenderer : Node3D
     /// player's eye (csqcplayer.origin + view_ofs), as Base does.</summary>
     public Func<bool>? ChaseActiveProvider { get; set; }
 
+    /// <summary>The barrel of the gun this player is drawn holding, null when none is.</summary>
+    public Func<Entity, NVec3?>? HeldMuzzleProvider { get; set; }
+
     // One persistent cylindric-line segment per live hook chain (keyed by the chain entity), updated in place.
     private sealed class Rope
     {
@@ -146,7 +149,8 @@ public sealed partial class HookRopeRenderer : Node3D
         {
             if (ChaseActiveProvider?.Invoke() == true)
             {
-                gun = owner.Origin + owner.ViewOfs; // QC: csqcplayer.origin + csqcplayer.view_ofs
+                // QC: csqcplayer.origin + csqcplayer.view_ofs, when no gun is drawn to start it from.
+                gun = HeldMuzzleProvider?.Invoke(owner) ?? owner.Origin + owner.ViewOfs;
             }
             else
             {

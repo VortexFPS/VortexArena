@@ -123,6 +123,11 @@ public sealed partial class ClientEntityView : Node
             _viewEntities.Flash(source);
     }
 
+    /// <summary>The local player's own shot, predicted, on the third-person gun.</summary>
+    internal void FlashPredicted(string model) => _viewEntities.Flash(_net.LocalNetId, model);
+
+    internal bool TryGetGun(int netId, out NVec3 muzzle, out NVec3 hand) => _viewEntities.TryGetGun(netId, out muzzle, out hand);
+
     internal Func<int, bool>? LocalBgmModel { get; set; }
     internal bool ShowLocalBody { get; set; }
     internal NVec3? LocalBodyOrigin { get; set; }

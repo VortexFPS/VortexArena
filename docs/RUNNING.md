@@ -199,6 +199,12 @@ Prebuilt releases cover Windows x86_64, Linux x86_64, and macOS universal. `ppc6
 | `menu_stage_keep_warm` | `1` (default) keeps that scene in memory during a match, paused, so the menu is there at once when the match ends. `0` frees its video memory (about half a gigabyte at medium quality) and loads it again afterwards |
 | `cl_menu_maxfps` | The highest frame rate while that scene is up: `120` by default, `0` for no limit of its own. `cl_maxfps` applies as well, and a match is not affected |
 
+### The loading screen
+
+`cl_loading_style` (**Settings → HUD → While a match loads**) picks how it looks: `0` a banner with the match over a darkened picture of the map (the default), `1` the clear picture with the match in the corners and a thin bar on the bottom edge.
+
+The picture is the first of these that exists (jpg, png, tga or dds): `maps/previews/<map>`, `maps/<map>_preview`, `maps/<map>`, `levelshots/<map>`. The first two are for large 16:9 pictures. A square one is taken for a squeezed wide screenshot, as Xonotic ships them, and stretched back to 16:9. The list is in `src/VortexArena.Common/Loading/MapPreview.cs`.
+
 ### Gamepad
 
 The left stick moves, the right stick aims, and every button and trigger is a key like any other: `bind X360_A "+jump"`

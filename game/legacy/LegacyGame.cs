@@ -13,6 +13,7 @@ using System.Text;
 using System.Threading;
 using Godot;
 using VortexArena.Common.Config;
+using VortexArena.Common.Loading;
 using VortexArena.Engine.Console;
 using VortexArena.Engine.Simulation;
 using VortexArena.Formats.Vfs;
@@ -359,6 +360,8 @@ public partial class LegacyGame : Node
             _virtualCvars = VortexArena.Legacy.Menu.LegacyConsole.BindVirtualCvars(_cvars);
         }
 
+        PrepareLoadingScreen();
+
         // --- the scene: its nodes have to exist before the configuration runs, because loadfont is a command ---
         _sceneRoot = new Node3D { Name = "LegacyScene" };
         AddChild(_sceneRoot);
@@ -553,7 +556,7 @@ public partial class LegacyGame : Node
             // CheckConnection must observe a transition even if the demo ends during its first frame.
             _lastState = DpClientState.Connecting;
             _session.PlayDemo(demo, Now, timeDemo);
-            LoadingScreen?.UpdateProgress(0.05f, "Reading the demo...");
+            LoadingScreen?.UpdateProgress(0.05f, "Reading the demo...", LoadingStage.Map);
             _presentation.BeginPreload(null);
             _shared?.LeaveSession();
             return;
@@ -610,7 +613,7 @@ public partial class LegacyGame : Node
         Log($"connecting to {ip}:{port} as \"{Printable(signon.Name)}\" (rate {signon.Rate}, cl_netfps {_options.Client.NetFps.ToString(CultureInfo.InvariantCulture)}, " +
             $"client program {(forceDownload ? "always downloaded" : "from the game data or the download cache if it matches")}); writes go to {LegacyData.UserRoot}");
         _session.Connect(Now);
-        LoadingScreen?.UpdateProgress(0.05f, "Connecting...");
+        LoadingScreen?.UpdateProgress(0.05f, "Connecting...", LoadingStage.Connect);
         // While the server answers: the files of the last level's precache lists, on the worker threads.
         _presentation.BeginPreload(null);
         _shared?.LeaveSession();
@@ -650,6 +653,7 @@ public partial class LegacyGame : Node
             return "it could not be mounted (" + e.Message + ")";
         }
         _presentation?.GameDataChanged();
+        LoadingScreen?.LookForPictureIn(vfs);   // the package with the level usually brings its picture
         long length = 0;
         try { if (System.IO.File.Exists(path)) length = new System.IO.FileInfo(path).Length; }
         catch (System.IO.IOException) { }
@@ -675,6 +679,7 @@ public partial class LegacyGame : Node
 
     private void UpdateDownloadDisplay(LegacyClientSession session, double now)
     {
+        LoadingDownloadState? file = null;
         DpDownload download = session.Client.Download;
         StringBuilder? text = null;
         float fraction = 0.2f;
@@ -702,6 +707,17 @@ public partial class LegacyGame : Node
                 $"Downloading {Printable(download.Name, 80)} {percent,3}% ({download.ReceivedSize}/{download.ExpectedSize}) at {_downloadRate} bytes/s"));
             fraction = 0.2f + 0.1f * percent / 100f;
             _downloadLast = now;
+            file = new LoadingDownloadState
+            {
+                FileName = Printable(download.Name, 80),
+                Kind = LoadingDownloadKinds.Classify(download.Name, map: session.State.WorldBaseName),
+                BytesReceived = download.ReceivedSize,
+                TotalBytes = download.ExpectedSize,
+                BytesPerSecond = _downloadRate,
+                CurrentFileIndex = 1,
+                TotalFiles = 1,
+                SourceUrlOrServer = Address,
+            };
         }
         else if (_downloadName.Length > 0)
         {
@@ -714,13 +730,35 @@ public partial class LegacyGame : Node
         }
         if (session.Packages is { Running: true } packages)
         {
+            VortexArena.Legacy.Downloads.LegacyDownloadInfo? main = null;
+            int running = 0;
             foreach (VortexArena.Legacy.Downloads.LegacyDownloadInfo info in packages.Snapshot())
             {
+                if (!info.Queued) running++;
+                // The one the display is about: a running one before a waiting one, and the level before the rest.
+                if (main is not { } best || (!info.Queued, info.ForThisMap).CompareTo((!best.Queued, best.ForThisMap)) > 0) main = info;
                 if (text is null) text = new StringBuilder();
                 else text.Append('\n');
                 text.Append(Printable(info.Text, 160));
                 if (info.Total > 0) text.Append(CultureInfo.InvariantCulture, $"  ({info.Received}/{info.Total})");
-                if (info.Fraction > 0) fraction = 0.1f + 0.1f * (float)info.Fraction;
+            }
+            if (main is { } shownFile)
+            {
+                // Over all of them, so that the bar does not go back when the next one begins.
+                fraction = 0.1f + 0.1f * (float)((shownFile.Number - 1 + Math.Clamp(shownFile.Fraction, 0.0, 1.0)) / Math.Max(1, shownFile.Count));
+                file ??= new LoadingDownloadState
+                {
+                    FileName = Printable(shownFile.FileName[(shownFile.FileName.LastIndexOf('/') + 1)..], 80),
+                    Kind = LoadingDownloadKinds.Classify(shownFile.FileName, shownFile.For, session.State.WorldBaseName),
+                    BytesReceived = shownFile.Received,
+                    TotalBytes = shownFile.Total,
+                    BytesPerSecond = shownFile.Queued ? 0 : shownFile.BytesPerSecond,
+                    CurrentFileIndex = shownFile.Number,
+                    TotalFiles = shownFile.Count,
+                    SourceUrlOrServer = Printable(shownFile.Host, 80),
+                    StatusText = shownFile.Queued ? VortexArena.Game.Menu.Localization.Tr("Waiting in the queue")
+                        : running > 1 ? VortexArena.Game.Menu.Localization.Tr("{0} more at the same time").Replace("{0}", (running - 1).ToString(CultureInfo.InvariantCulture)) : "",
+                };
             }
             if (packages.AdditionalInfo is { } more) text?.Append('\n').Append(more);
         }
@@ -729,13 +767,18 @@ public partial class LegacyGame : Node
             if (_downloadShown)
             {
                 _downloadShown = false;
-                if (!_inGame) LoadingScreen?.UpdateProgress(0.35f, "Loading the level...");
+                LoadingScreen?.ClearDownloadProgress();
+                if (!_inGame) LoadingScreen?.UpdateProgress(0.35f, "Loading the level...", LoadingStage.Map);
             }
             return;
         }
         _downloadShown = true;
         string shown = text.ToString();
-        if (!_inGame) LoadingScreen?.UpdateProgress(fraction, shown);
+        if (!_inGame && LoadingScreen is { } screen)
+        {
+            screen.UpdateProgress(fraction, "Downloading from the server");
+            if (file is not null) screen.SetDownloadProgress(file);
+        }
         if (now >= _downloadLogAt)
         {
             _downloadLogAt = now + 1;
@@ -814,7 +857,7 @@ public partial class LegacyGame : Node
                 if (names.Length < 1500) names.Append(name).Append('=').Append(Printable(value, 24)).Append(' ');
             Log("local game: cvars for the server: " + names.ToString().TrimEnd());
         }
-        LoadingScreen?.UpdateProgress(0.05f, "Starting the server...");
+        LoadingScreen?.UpdateProgress(0.05f, "Starting the server...", LoadingStage.Map);
         // The server is loading the level on its own thread. This thread would only wait for it: it loads its
         // own copy of the map now instead, and the worker threads start on the files of the last level's lists.
         _presentation?.BeginPreload(LegacyLocalCommands.IsMapName(request.Map) ? "maps/" + request.Map + ".bsp" : null);
@@ -834,7 +877,7 @@ public partial class LegacyGame : Node
                 _shared?.EnterSession();
                 try { session.Connect(Now); }
                 finally { _shared?.LeaveSession(); }
-                LoadingScreen?.UpdateProgress(0.1f, "Connecting...");
+                LoadingScreen?.UpdateProgress(0.1f, "Connecting...", LoadingStage.Connect);
                 break;
             case LegacyLocalServerState.Running when _session is { } dropped && _reconnect.TakeConnect():
                 // "connect local": the new game's level is up and the old game's goodbye has been read.
@@ -842,7 +885,7 @@ public partial class LegacyGame : Node
                 _shared?.EnterSession();
                 try { dropped.Connect(Now); }
                 finally { _shared?.LeaveSession(); }
-                LoadingScreen?.UpdateProgress(0.1f, "Connecting...");
+                LoadingScreen?.UpdateProgress(0.1f, "Connecting...", LoadingStage.Connect);
                 break;
             case LegacyLocalServerState.Failed:
                 _reconnect.Cancel();
@@ -894,6 +937,19 @@ public partial class LegacyGame : Node
         _loadingDismissed = false;
         LoadingScreen = ShowLoadingScreen?.Invoke(map);
         LoadingScreen?.UpdateProgress(0.05f, "Changing level...");
+        PrepareLoadingScreen(connected: true);
+    }
+
+    // What this session's loading screen has to know before anything is reported to it: the steps there are (the native
+    // game's shader step is not one of them, and only a remote server has to be connected to, once), and where Xonotic's
+    // pictures of the maps are.
+    private void PrepareLoadingScreen(bool connected = false)
+    {
+        if (LoadingScreen is not { } screen) return;
+        if (connected) screen.Connected = true;
+        if (connected || IsLocal || DemoPath is { Length: > 0 }) screen.PlanStages(LoadingStage.Map, LoadingStage.Assets, LoadingStage.Ready);
+        else screen.PlanStages(LoadingStage.Connect, LoadingStage.Map, LoadingStage.Assets, LoadingStage.Ready);
+        if (_vfs is { } files) screen.LookForPictureIn(files);
     }
 
     // The developer console belongs to the native game first: a line it understands never reaches the Xonotic
@@ -2038,7 +2094,14 @@ public partial class LegacyGame : Node
             });
             if (!string.IsNullOrEmpty(s_shotDirectory) && stage is >= 1 and <= 3 && !Headless) SaveShot($"loading-stage{stage}");
             LoadingScreen?.UpdateProgress(stage switch { 0 => 0.1f, 1 => 0.35f, 2 => 0.8f, 3 => 0.9f, _ => 1f },
-                stage switch { 0 => "Connecting...", 1 => "Loading the game code...", 2 => "Spawning...", 3 => "Entering the game...", _ => "" });
+                stage switch { 0 => "Connecting...", 1 => "Loading the game code...", 2 => "Spawning...", 3 => "Entering the game...", _ => "" },
+                stage switch { 0 => LoadingStage.Connect, 1 => LoadingStage.Map, 2 => LoadingStage.Assets, _ => LoadingStage.Ready });
+            if (stage >= 1 && LoadingScreen is { } screen)
+            {
+                screen.Connected = true;
+                (string map, string gametype, string server) = MatchInfo;
+                screen.Found(map, gametype, server);
+            }
         }
         UpdateDownloadDisplay(session, now);
 
@@ -2065,7 +2128,7 @@ public partial class LegacyGame : Node
             }
             if (_textureBank is { } resting) resting.Playing = false;
             Log($"level change: now loading {session.State.WorldModel}");
-            RaiseLoadingScreen(session.State.WorldNameNoExtension);
+            RaiseLoadingScreen(session.State.WorldBaseName);
         }
         if (!_inGame && session.State.Signon >= DpProtocol.Signons)
         {

@@ -6,6 +6,7 @@ using Godot;
 using VortexArena.Common.Diagnostics;
 using VortexArena.Common.Gameplay;
 using VortexArena.Common.Input;
+using VortexArena.Common.Loading;
 using VortexArena.Common.Localization;
 using VortexArena.Common.Menu;
 using VortexArena.Engine.Console;
@@ -500,6 +501,9 @@ public sealed partial class SettingsPage
             S.Toggle("Edge effect hit direction", DamageEdgeSettings.CrescentCvar, "An arc near the edge, on the side the hit came from. Lava, falling and drowning have none.").OnlyIf(Edges),
             DamageBlur(),
             S.Choice("Speed shown in", "hud_speed_unit", "For the speed meter.", ("Game units", "1"), ("m/s", "2"), ("km/h", "3"), ("mph", "4"), ("Knots", "5")),
+
+            S.Group("While a match loads"),
+            S.Choice(LoadingStyles.SettingLabel, LoadingStyles.Cvar, LoadingStyles.SettingHelp, LoadingStyles.Options.ToArray()),
 
             S.Group("Scoreboard"),
             S.Choice("Look", Board + "style", "The new one covers less of the match. Classic is the one from Xonotic.", ("New", "vortex"), ("Classic", "classic")),

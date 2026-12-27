@@ -377,6 +377,10 @@ public static class ClientSettings
         // why the browser keeps its favourites here rather than in a file of its own. Archived, so a bookmark
         // survives a restart the same way every other menu preference does.
         c.Register("net_slist_favorites", "", save);
+        c.Register(VortexArena.Game.Menu.Vortex.MigrationWizardPage.CheckedCvar, "0", save, "1 once the import from Xonotic has been offered at the first start, or there was no Xonotic to offer it for");
+        // The player model somebody had in Xonotic, brought over by that import. _cl_playermodel stays as it is here.
+        c.Register("_cl_legacy_playermodel", "", save, "the player model to wear on Legacy Xonotic servers, as set in Xonotic");
+        c.Register("_cl_legacy_playerskin", "", save, "the player model skin to wear on Legacy Xonotic servers, as set in Xonotic");
         // Listbox scroll easing (menu/item/listbox.qc AUTOCVARs — declared in QC, not in any shipped .cfg,
         // so they have to be registered here for the port's SmoothScroll/MenuListBox to read them).
         c.Register("menu_scroll_averaging_time", "0.16", save);

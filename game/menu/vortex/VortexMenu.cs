@@ -107,7 +107,7 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
     public Vector2 Window => _window;
     public bool OnTitle => _page is TitlePage;
     /// <summary>The page has the screen to itself, without the bars and their shortcuts.</summary>
-    private static bool Alone(VxPage? page) => page is TitlePage or WelcomePage or ForgePage;
+    private static bool Alone(VxPage? page) => page is TitlePage or WelcomePage or MigrationWizardPage or ForgePage;
     public VxPage? CurrentPage => _page;
 
     protected override void BuildUi()
@@ -391,6 +391,13 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
             Show(new WelcomePage(), instant);
             return;
         }
+        if (part[0].Equals("migrate", StringComparison.OrdinalIgnoreCase))
+        {
+            if (_page is MigrationWizardPage) return;
+            (_titleSeen, _tab, _sub) = (true, -1, 0);
+            Show(new MigrationWizardPage(), instant);
+            return;
+        }
         if (part[0].ToLowerInvariant() is "signin" or "account" && PlayerAccount.Entry.Length > 0)
         {
             // One of the two fits, whichever was asked for.
@@ -602,7 +609,7 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
             if (VortexArena.Game.Console.ConsoleState.IsOpen) return;
             if (e is InputEventKey { Keycode: Key.Escape or Key.Quoteleft or Key.Print or Key.Alt or Key.Meta or Key.F12 }) return;
             GetViewport().SetInputAsHandled();
-            Go(WelcomePage.Due ? "welcome" : "home");
+            Go(MigrationWizardPage.OfferAtStart() ? "migrate" : WelcomePage.Due ? "welcome" : "home");
         }
     }
 

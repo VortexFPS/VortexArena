@@ -4604,6 +4604,7 @@ public sealed partial class NetGame : Node3D
                 VelocityQuake = _spectateViewSmoother.VelocityQuake,
                 ViewAnglesQuake = _spectateViewSmoother.ViewAnglesQuake,
                 OnGround = _spectateViewSmoother.OnGround,
+                Crouched = FollowedPlayerCrouched,
             };
         }
         return new ViewModel.ViewState
@@ -4611,8 +4612,13 @@ public sealed partial class NetGame : Node3D
             VelocityQuake = _client?.PredictedVelocity ?? default,
             ViewAnglesQuake = _viewAngles,
             OnGround = _carrier?.OnGround ?? false,
+            Crouched = _carrier?.IsDucked ?? false,
         };
     }
+
+    private bool FollowedPlayerCrouched => _client is not null
+        && _client.TryGetViewedState(_client.SpectatingNetId, out var followed)
+        && (followed.Flags & NetEntityFlags.Crouched) != 0;
 
     /// <summary>Seed the zoom / spawn-zoom / eventchase cvars (xonotic-client.cfg defaults) so the shared
     /// <see cref="Client.FirstPersonView"/> reads authentic values even when a boot path didn't load the full
@@ -7309,6 +7315,7 @@ public sealed partial class NetGame : Node3D
                 {
                     _viewAngles = curView;
                     _lastFixApplyTime = nowSec; // arm the predicted replay-echo discard window
+                    _view.NotifyTeleported();
                     if (_viewModel is not null && GodotObject.IsInstanceValid(_viewModel))
                         _viewModel.NotifyTeleported();
                 }
@@ -7546,10 +7553,12 @@ public sealed partial class NetGame : Node3D
             : Client.FirstPersonView.ChaseMode.None;
 
         // Eye height follows the observer/player state rather than the constant, so the free-fly camera sits at
-        // the entity origin and the client's prediction agrees with the server's observer hull.
+        // the entity origin and the client's prediction agrees with the server's observer hull. PlayerPhysics only
+        // sets the offset on the tick a crouch begins or ends, so it must be kept for a crouched player here:
+        // writing the standing height each frame held the view up through every crouch.
         _view.EyeHeight = LocalEyeHeight;
         if (_carrier is not null)
-            _carrier.ViewOfs = new NVec3(0f, 0f, LocalEyeHeight);
+            _carrier.ViewOfs = IsLocalObserving ? NVec3.Zero : PlayerPhysics.ViewOfsFor(_carrier.IsDucked);
 
         // Place the first-person camera at the predicted eye each frame (smooth even between snapshots, since
         // SendInput re-predicts every tick). C5: held until the first snapshot seeds the carrier — before that
@@ -17684,6 +17693,7 @@ public sealed partial class NetGame : Node3D
             _lastPredictedFixAngles = _viewAngles;
             _lastPredictedFixTime = now;
             _lastFixApplyTime = now;
+            _view.NotifyTeleported();
             if (MenuState.Cvars.GetFloat("sv_warpzone_trace") != 0f)
                 GD.Print($"[wzview] predicted snap -> {_viewAngles}");
             // Tell the view-model we teleported so its lean sway re-seeds to the destination facing instead of
@@ -17720,6 +17730,7 @@ public sealed partial class NetGame : Node3D
             && z.Linked && NVec3.DistanceSquared(z.InOrigin, _client.PredictedOrigin) < 128f * 128f);
         _client.ResetSmoothing();
         _faithfulSmoothing.CrossWarp();
+        _view.NotifyTeleported();
         if (_viewModel is not null && GodotObject.IsInstanceValid(_viewModel))
             _viewModel.NotifyTeleported();
     }
@@ -18355,6 +18366,22 @@ public sealed partial class NetGame : Node3D
     private int _specAngForId;
     private readonly SpectateViewStateSmoother _spectateViewSmoother = new();
 
+    // The eye's glide between standing and crouched, and whose eye it is (0 = the local player's).
+    private readonly EyeHeightSmoother _eyeHeight = new();
+    private int _eyeHeightOf;
+
+    /// <summary>The smoothed eye height (<c>cl_smoothviewheight</c>) of the player looked through.</summary>
+    private float SmoothEyeHeight(int netId, float target, float dt)
+    {
+        if (_eyeHeightOf != netId)
+        {
+            _eyeHeightOf = netId;
+            _eyeHeight.Reset();
+        }
+        return _eyeHeight.Step(target, CvarOr(Api.Cvars, "cl_smoothviewheight", 0.05f),
+            VortexArena.Game.Client.ClientRenderTime.ScaleDelta(dt));
+    }
+
     /// <summary>
     /// Exponential shortest-arc smoothing over the followed player's view angles
     /// (<c>cl_spectate_smoothangles</c> = half-life in seconds, 0 = raw). The spectatee's angles arrive in
@@ -18487,6 +18514,7 @@ public sealed partial class NetGame : Node3D
                     dt))
             {
                 _viewModel?.NotifyTeleported();
+                _view.NotifyTeleported();
             }
             var sst = new Client.FirstPersonView.ViewState
             {
@@ -18497,7 +18525,8 @@ public sealed partial class NetGame : Node3D
                 // and a human's angles arrive at the tick rate, so the raw follow angles pan in visible steps.
                 ViewAnglesQuake = viewAngles,
                 IsDead = false,              // following a live player — no death-cam pullback
-                EyeHeightZ = EyeHeight,
+                EyeHeightZ = SmoothEyeHeight(_client.SpectatingNetId,
+                    PlayerPhysics.ViewOfsFor(FollowedPlayerCrouched).Z, dt),
             };
             _view.UpdateView(_camera, sst, dt);
             return;
@@ -18506,6 +18535,7 @@ public sealed partial class NetGame : Node3D
         {
             _spectateViewSmoother.Reset();
             _viewModel?.NotifyTeleported();
+            _view.NotifyTeleported();
         }
         _view.Spectating = false;
         _specAngForId = 0;                  // and the spectate-angle smoother re-seeds on the next follow
@@ -18581,11 +18611,9 @@ public sealed partial class NetGame : Node3D
         float eyeOfsZ = _carrier?.ViewOfs.Z ?? EyeHeight;
         if (faithfulSmoothing)
         {
-            // Faithful stair + eye-height smoothing on the predicted origin (driven by the real frame dt). The
-            // smoothed origin Z feeds OriginQuake.Z and the blended view height feeds EyeHeightZ — the same shape
-            // FirstPersonView consumes. The PredictionErrorOffset above is 0 here (errorcomp forced off).
+            // Faithful stair smoothing on the predicted origin (driven by the real frame dt). The smoothed origin Z
+            // feeds OriginQuake.Z. The PredictionErrorOffset above is 0 here (errorcomp forced off).
             _faithfulSmoothing.StairSmoothSpeed = CvarOr(cv, "cl_stairsmoothspeed", 200f);
-            _faithfulSmoothing.SmoothViewHeight = CvarOr(cv, "cl_smoothviewheight", 0.05f);
             _faithfulSmoothing.StepHeight = CvarOr(cv, "sv_stepheight", 31f);
             bool onground = _carrier?.OnGround ?? true;
             // ApplyWarpFrame resets the smoother directly for map crossings.
@@ -18599,7 +18627,6 @@ public sealed partial class NetGame : Node3D
             VortexArena.Net.FaithfulViewSmoothing.Result r =
                 _faithfulSmoothing.Apply(predicted.Z, dt, onground, eyeOfsZ, teleported);
             predicted.Z = r.StairZ;
-            eyeOfsZ = r.ViewHeightZ;
         }
         else
         {
@@ -18612,6 +18639,12 @@ public sealed partial class NetGame : Node3D
                 catchupTime: CvarOr(cv, "cl_stairsmooth_catchuptime", 0.1f));
             predicted.Z -= _client.PredictedStairOffset(dt);
         }
+        // The crouch blend is a spring of our own in both paths: Base's average starts with a jerk, and how long
+        // it takes depends on the frame rate. An observer's eye is its origin, and there is nothing to glide.
+        if (IsLocalObserving || localDead)
+            _eyeHeight.Reset();
+        else
+            eyeOfsZ = SmoothEyeHeight(0, eyeOfsZ, dt);
 
         var st = new Client.FirstPersonView.ViewState
         {
@@ -18636,7 +18669,7 @@ public sealed partial class NetGame : Node3D
                 && !_fullHud.ModIcons.NexBallCarrying,
             // Eye drops while crouched: the predicted carrier carries the live view offset (PlayerPhysics.UpdateCrouch
             // sets ViewOfs to the crouch/standing value each predicted tick, QC STAT(PL_CROUCH_VIEW_OFS)/PL_VIEW_OFS).
-            // In faithful mode this is the viewheightavg-blended height (smooth crouch); else the raw live offset.
+            // Smoothed above (EyeHeightSmoother).
             EyeHeightZ = eyeOfsZ,
             // QC IS_ONGROUND / (input_buttons & BIT(1)): drive the horizontal view-bob smooth ramp (cl_bob2, off
             // by default) and the fall-bob swing trigger (cl_bobfall 0.05 — ON in stock Xonotic: the landing dip).

@@ -68,25 +68,30 @@ public sealed class Wave14PerceptionAndWaterTests
     [Fact]
     public void Wave14_DualFingerprintContracts_AcceptOnlyValidatedPairs_AndRejectAllOthers()
     {
-        Assert.Equal(576, NeuralObservation.Size);
+        Assert.Equal(608, NeuralObservation.Size);
+        Assert.Equal(576, NeuralObservation.V2Size);
         Assert.Equal(322, NeuralObservation.LegacySize);
         Assert.Equal(322, NeuralObservation.OffPatch);
         Assert.Equal(522, NeuralObservation.OffRibbonExtra);
         Assert.Equal(546, NeuralObservation.OffContext);
+        Assert.Equal(576, NeuralObservation.OffLanding);
         Assert.Equal(23, ActionSpace.Size);
         Assert.Equal(8, ActionEncoding.Size);
 
-        string desc576 = NeuralLayoutDescriptor.Build();
+        string desc608 = NeuralLayoutDescriptor.Build();
+        string desc576 = NeuralLayoutDescriptor.BuildV2();
         string desc322 = NeuralLayoutDescriptor.BuildLegacy();
+        Assert.Equal(0xc3e0b62f77802cc3UL, NeuralLayoutDescriptor.Fingerprint(desc608));
+        Assert.Equal("c3e0b62f77802cc3", NeuralLayoutDescriptor.ShortForm);
         Assert.Equal(0xc3ef4af651a12912UL, NeuralLayoutDescriptor.Fingerprint(desc576));
-        Assert.Equal("c3ef4af651a12912", NeuralLayoutDescriptor.ShortForm);
         Assert.Equal(0x0a87e28dc85c9e5eUL, NeuralLayoutDescriptor.Fingerprint(desc322));
         Assert.Contains(",patch=200,ribbon_extra=24,context=30|act:", desc576);
+        Assert.Contains(",patch=200,ribbon_extra=24,context=30,landing=32|act:", desc608);
         Assert.DoesNotContain("patch=", desc322);
 
         // Valid 576-float v2 round-trip.
         PolicyNetwork net576 = PolicyNetwork.CreateUntrainedRecurrent(
-            NeuralObservation.Size, ActionSpace.Size, trunkWidth: 32, trunkLayers: 1, gruHidden: 16, seed: 141);
+            NeuralObservation.V2Size, ActionSpace.Size, trunkWidth: 32, trunkLayers: 1, gruHidden: 16, seed: 141);
         Assert.Equal(0xc3ef4af651a12912UL, net576.LayoutFingerprint);
         byte[] valid576Bytes;
         using (var ms = new MemoryStream())
@@ -134,7 +139,7 @@ public sealed class Wave14PerceptionAndWaterTests
                 net576.SaveV2(ms, layoutFingerprintOverride: NeuralLayoutDescriptor.LegacyFingerprint));
         using (var ms = new MemoryStream())
             Assert.Throws<InvalidOperationException>(() =>
-                net322.SaveV2(ms, layoutFingerprintOverride: NeuralLayoutDescriptor.CurrentFingerprint));
+                net322.SaveV2(ms, layoutFingerprintOverride: NeuralLayoutDescriptor.V2Fingerprint));
         using (var ms = new MemoryStream())
             Assert.Throws<InvalidOperationException>(() =>
                 net576.SaveV2(ms, layoutFingerprintOverride: 0x1122334455667788UL));
@@ -146,7 +151,7 @@ public sealed class Wave14PerceptionAndWaterTests
         TargetInvocationException ctorTie = Assert.Throws<TargetInvocationException>(() =>
             v2Ctor!.Invoke(new object?[]
             {
-                577, ActionSpace.Size, NeuralLayoutDescriptor.CurrentFingerprint,
+                577, ActionSpace.Size, NeuralLayoutDescriptor.V2Fingerprint,
                 null, 0, null, null, null, 8, true,
                 new float[577], new float[577], new float[577], "bad577",
             }));
@@ -181,16 +186,16 @@ public sealed class Wave14PerceptionAndWaterTests
             Assert.NotNull(err);
             Assert.Contains("input_size", err!, StringComparison.OrdinalIgnoreCase);
         }
-        // (322 with current 576 fingerprint)
-        using (var ms = new MemoryStream(PatchV2Header(valid322Bytes, NeuralLayoutDescriptor.CurrentFingerprint)))
+        // (322 with v2 576 fingerprint)
+        using (var ms = new MemoryStream(PatchV2Header(valid322Bytes, NeuralLayoutDescriptor.V2Fingerprint)))
         {
             PolicyNetwork? bad = PolicyNetwork.Read(ms, out string? err);
             Assert.Null(bad);
             Assert.NotNull(err);
             Assert.Contains("input_size", err!, StringComparison.OrdinalIgnoreCase);
         }
-        // (unsupported width 577 with current fingerprint)
-        using (var ms = new MemoryStream(PatchV2Header(valid576Bytes, NeuralLayoutDescriptor.CurrentFingerprint, newInputSize: 577)))
+        // (unsupported width 577 with v2 fingerprint)
+        using (var ms = new MemoryStream(PatchV2Header(valid576Bytes, NeuralLayoutDescriptor.V2Fingerprint, newInputSize: 577)))
         {
             PolicyNetwork? bad = PolicyNetwork.Read(ms, out string? err);
             Assert.Null(bad);
@@ -576,7 +581,7 @@ public sealed class Wave14PerceptionAndWaterTests
         var sc576 = new PolicyNetwork.Scratch(padded576);
         var out322 = new float[ActionSpace.Size];
         var out576 = new float[ActionSpace.Size];
-        var obs576 = new float[NeuralObservation.Size];
+        var obs576 = new float[NeuralObservation.V2Size];
         var rng = new Random(14001);
 
         for (int step = 0; step < 64; step++)
@@ -664,7 +669,7 @@ public sealed class Wave14PerceptionAndWaterTests
         w.Write(magic);
         w.Write(version);
         w.Write(label + "-pad576");
-        w.Write(NeuralLayoutDescriptor.CurrentFingerprint);
+        w.Write(NeuralLayoutDescriptor.V2Fingerprint);
         w.Write(newIn);
         w.Write(outSize);
         w.Write(trunkLayers);

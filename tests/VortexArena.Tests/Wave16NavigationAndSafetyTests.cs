@@ -52,9 +52,11 @@ public sealed class Wave16NavigationAndSafetyTests
         Assert.Equal(0f, store.GetFloat("bot_neural_safety_verifier"));
 
         Assert.Equal(4, NavFieldIo.Version);
-        Assert.Equal(576, NeuralObservation.Size);
+        Assert.Equal(608, NeuralObservation.Size);
+        Assert.Equal(576, NeuralObservation.V2Size);
         Assert.Equal(322, NeuralObservation.LegacySize);
-        Assert.Equal(0xc3ef4af651a12912UL, NeuralLayoutDescriptor.CurrentFingerprint);
+        Assert.Equal(0xc3e0b62f77802cc3UL, NeuralLayoutDescriptor.CurrentFingerprint);
+        Assert.Equal(0xc3ef4af651a12912UL, NeuralLayoutDescriptor.V2Fingerprint);
         Assert.Equal(0x0a87e28dc85c9e5eUL, NeuralLayoutDescriptor.LegacyFingerprint);
         Assert.Equal(23, ActionSpace.Size);
         Assert.Equal(8, ActionEncoding.Size);

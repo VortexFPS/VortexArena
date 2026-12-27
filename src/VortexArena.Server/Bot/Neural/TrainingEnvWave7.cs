@@ -1120,7 +1120,7 @@ public sealed partial class TrainingEnv
                 Target = _ctfBlueNavPos,
             };
 
-            _dummyNet ??= PolicyNetwork.CreateUntrained(NeuralObservation.Size, ActionSpace.Size);
+            _dummyNet ??= PolicyNetwork.CreateUntrained(_obsSize, ActionSpace.Size);
             _service = NeuralBotService.ForPreparedMap(_evalPolicy ?? _dummyNet, _field, _features, map.Name);
             _world.Bots.TrainingMode = true;
             _world.Bots.ObjectiveStrategyTokens = ReadTrainingCvar("bot_neural_ctf_live_role", 0f) != 0f;
@@ -3405,6 +3405,10 @@ public sealed partial class TrainingEnv
         // --- bounded training-only trajectory safety verifier penalty (Wave 16 F3, <= 0.10/decision; 0 on S12) ---
         if (a.SafetyVerifierPenalty > 0f)
             r -= a.SafetyVerifierPenalty;
+
+        // --- W18-C safe-runway-gated optional speed shaping (S10/S11 only; off on S9/S12 and when pro_strafe=0) ---
+        if (!inDwell)
+            r += ComputeSafeOptionalSpeedStepBonus(a, progressQu, dtScale);
 
         // --- calibrated Wave 7 smoothness penalties (Astra §5 table) ---
         NeuralAction act = a.Loco.LastAction;

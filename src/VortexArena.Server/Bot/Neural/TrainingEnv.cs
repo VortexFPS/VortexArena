@@ -113,6 +113,11 @@ public sealed partial class TrainingEnv
         public int FailureReplayGeneration = 1;
 
         /// <summary>
+        /// Active observation width for this environment (322, 576, or 608; 0 defaults to <see cref="NeuralObservation.Size"/> = 608).
+        /// </summary>
+        public int ObsSize;
+
+        /// <summary>
         /// EVAL ONLY: read-only immutable qualification scenario manifest for paired <c>--bench</c> evaluation
         /// (no write access to any training failure-replay store).
         /// </summary>
@@ -120,6 +125,7 @@ public sealed partial class TrainingEnv
     }
 
     private readonly Config _cfg;
+    private readonly int _obsSize;
     private readonly Random _rng;
     private readonly Random? _benchDrawRng;
     private Random? _benchStepRng;
@@ -197,7 +203,14 @@ public sealed partial class TrainingEnv
     /// Run <paramref name="policy"/> inside the environment rather than accepting external actions. Pass
     /// null to go back to external actions. Takes effect at the next <see cref="Reset"/>.
     /// </summary>
-    public void SetEvalPolicy(PolicyNetwork? policy) => _evalPolicy = policy;
+    public void SetEvalPolicy(PolicyNetwork? policy)
+    {
+        if (policy is not null && policy.InputSize > _obsSize)
+            throw new ArgumentException(
+                $"Policy input size {policy.InputSize} exceeds configured environment observation size {_obsSize}.",
+                nameof(policy));
+        _evalPolicy = policy;
+    }
 
     /// <summary>Switch curriculum stage (takes effect at the next <see cref="Reset"/>).</summary>
     public void SetStage(CourseGenerator.Stage stage)
@@ -344,13 +357,22 @@ public sealed partial class TrainingEnv
         if (replayConfigured && cfg.Agents != 1)
             throw new InvalidOperationException("failure replay requires single learner (agents=1)");
         _cfg = cfg;
+        int requestedObs = cfg.ObsSize == 0 ? NeuralObservation.Size : cfg.ObsSize;
+        if (!NeuralLayoutDescriptor.IsSupportedInputSize(requestedObs))
+            throw new ArgumentOutOfRangeException(
+                nameof(cfg), requestedObs,
+                $"Unsupported observation size {requestedObs}; expected {NeuralObservation.LegacySize}, {NeuralObservation.V2Size}, or {NeuralObservation.Size}.");
+        _obsSize = requestedObs;
         _rng = new Random(cfg.Seed);
         if (cfg.BenchMode)
             _benchDrawRng = new Random(cfg.Seed);
     }
 
-    /// <summary>Observation length, sent to the trainer at handshake.</summary>
+    /// <summary>Default observation length (608).</summary>
     public static int ObservationSize => NeuralObservation.Size;
+
+    /// <summary>Active observation length configured for this environment instance (322, 576, or 608).</summary>
+    public int ActiveObservationSize => _obsSize;
 
     /// <summary>Agents in this env.</summary>
     public int AgentCount => _cfg.Agents;
@@ -561,7 +583,7 @@ public sealed partial class TrainingEnv
         NavDistanceField.RegisterWarps(_field, _features);
         _distance = NavDistanceField.Build(_field, _course.Target);
 
-        _dummyNet ??= PolicyNetwork.CreateUntrained(NeuralObservation.Size, ActionSpace.Size);
+        _dummyNet ??= PolicyNetwork.CreateUntrained(_obsSize, ActionSpace.Size);
         _service = NeuralBotService.ForPreparedMap(_evalPolicy ?? _dummyNet, _field, _features, _world.MapName!);
 
         _world.Bots.TrainingMode = true;
@@ -894,7 +916,7 @@ public sealed partial class TrainingEnv
 
         _course = new CourseGenerator.Course { World = map.World, Spawn = spawn, Target = target };
 
-        _dummyNet ??= PolicyNetwork.CreateUntrained(NeuralObservation.Size, ActionSpace.Size);
+        _dummyNet ??= PolicyNetwork.CreateUntrained(_obsSize, ActionSpace.Size);
         _service = NeuralBotService.ForPreparedMap(_evalPolicy ?? _dummyNet, _field, _features, map.Name);
         _world.Bots.TrainingMode = true;
         _world.Bots.ObjectiveStrategyTokens = false;
@@ -946,6 +968,7 @@ public sealed partial class TrainingEnv
                 a.Brain.Neural = _service;
                 a.Loco.SetNetwork(desiredNet);
             }
+            a.Loco.SetObservationSize(_obsSize);
             a.Loco.UseExternalAction = _evalPolicy is null;
             a.Loco.DeferObservationBuild = _evalPolicy is null;
             if (_cfg.BenchMode)
@@ -963,7 +986,7 @@ public sealed partial class TrainingEnv
             if (IsObjectiveStage(_cfg.Stage))
                 PrepareWave7Decision(a);
             RunLocomotor(a);
-            Span<float> obsSlice = observations.Slice(i * ObservationSize, ObservationSize);
+            Span<float> obsSlice = observations.Slice(i * _obsSize, _obsSize);
             a.Loco.LastObservation.CopyTo(obsSlice);
             if (_cfg.RecordEpisodes)
                 CapturePassiveEpisodeIdentity(a, obsSlice);
@@ -1082,6 +1105,7 @@ public sealed partial class TrainingEnv
             a.Loco = a.Brain.Locomotor
                      ?? throw new InvalidOperationException(
                          "the bot population did not attach a locomotor — bot_neural or the service is unset");
+            a.Loco.SetObservationSize(_obsSize);
             a.Loco.UseExternalAction = _evalPolicy is null;
             a.Loco.DeferObservationBuild = _evalPolicy is null;
 
@@ -1099,7 +1123,7 @@ public sealed partial class TrainingEnv
             if (IsObjectiveStage(_cfg.Stage))
                 PrepareWave7Decision(a);
             RunLocomotor(a);
-            Span<float> obsSlice = observations.Slice(i * ObservationSize, ObservationSize);
+            Span<float> obsSlice = observations.Slice(i * _obsSize, _obsSize);
             a.Loco.LastObservation.CopyTo(obsSlice);
             if (_cfg.RecordEpisodes)
                 CapturePassiveEpisodeIdentity(a, obsSlice);
@@ -1916,7 +1940,7 @@ public sealed partial class TrainingEnv
                 rewards[i] = 0f;
                 dones[i] = 1;
                 truncated[i] = 0;
-                observations.Slice(i * ObservationSize, ObservationSize).Clear();
+                observations.Slice(i * _obsSize, _obsSize).Clear();
                 emitObs[i] = false;
                 continue;
             }
@@ -2039,7 +2063,7 @@ public sealed partial class TrainingEnv
             Agent a = _agents[i];
             if (_evalPolicy is null)
                 RunLocomotor(a, advanceSlew: !freshlyReset[i]);
-            a.Loco.LastObservation.CopyTo(observations.Slice(i * ObservationSize, ObservationSize));
+            a.Loco.LastObservation.CopyTo(observations.Slice(i * _obsSize, _obsSize));
         }
     }
 
@@ -2264,7 +2288,10 @@ public sealed partial class TrainingEnv
             scale = 4.0f;
             refTime = _course?.ValidatedReferenceTime ?? 0f;
         }
-        else if (_cfg.Stage is CourseGenerator.Stage.RealMaps or CourseGenerator.Stage.WaypointCircuits)
+        else if (_cfg.Stage is CourseGenerator.Stage.RealMaps
+                 or CourseGenerator.Stage.TrickJumps
+                 or CourseGenerator.Stage.RealCtf
+                 or CourseGenerator.Stage.WaypointCircuits)
         {
             scale = 1.0f;
             if (a.StartPotential >= 700f && float.IsFinite(a.StartPotential))
@@ -2291,6 +2318,65 @@ public sealed partial class TrainingEnv
         return scale * Math.Clamp(0.45f * e + 0.25f * h + 0.30f * t - 0.10f * j, 0f, 1f);
     }
 
+    /// <summary>
+    /// Wave 18 W18-C verified-landing-gated optional speed shaping: awards a small bounded step bonus for
+    /// high-speed strafejump chains ONLY when <c>bot_neural_pro_strafe=1</c>, ordinary traversal owns the
+    /// agent, geodesic progress is positive, and both the runway envelope and 608-float landing/clearance
+    /// channels confirm safe support ahead (never encouraging jumping off edges or into hazards).
+    /// </summary>
+    private float ComputeSafeOptionalSpeedStepBonus(Agent a, float progressQu, float dtScale = 1f)
+    {
+        if (!TraversalController.ProStrafeEnabled || progressQu <= 4f)
+            return 0f;
+
+        bool isSpeedDrill = a.EpisodeSpeedDrill
+            && _cfg.Stage is CourseGenerator.Stage.Flat or CourseGenerator.Stage.Corridor;
+        bool isSpeedStage = _cfg.Stage is CourseGenerator.Stage.RealMaps
+            or CourseGenerator.Stage.TrickJumps
+            or CourseGenerator.Stage.RealCtf
+            or CourseGenerator.Stage.WaypointCircuits;
+        if (!isSpeedDrill && !isSpeedStage)
+            return 0f;
+
+        Player p = a.Player;
+        if (p.IsDead || p.Health <= 0f || p.WaterLevel > 0 || a.StopAtGoal
+            || a.InHostileTurretLos || a.Brain.InHostileTurretLos
+            || a.SafetyVerifierPenalty > 0f)
+            return 0f;
+
+        if (a.Brain.LastControlMode != NeuralControlMode.FreeTraversal)
+            return 0f;
+
+        ref readonly TraversalState ts = ref a.Loco.Traversal;
+        if (ts.OwnerMode != TraversalOwnerMode.OrdinaryTraversal
+            || !ts.ProStrafeDecisionEligible
+            || !ts.LastRunwaySafe
+            || ts.UnsafeHopCancelled)
+            return 0f;
+
+        // When 608-float landing perception is active, additionally require straight-continue support (+1)
+        // and high forward safe clearance (>= 96 qu = 0.75) before granting any optional speed shaping.
+        ReadOnlySpan<float> obs = a.Loco.LastObservation;
+        if (obs.Length >= NeuralObservation.Size)
+        {
+            if (obs[NeuralObservation.OffLanding + 0] <= 0.5f
+                || obs[NeuralObservation.OffLanding + 26] < 0.75f)
+                return 0f;
+        }
+
+        float xySpeed = MathF.Sqrt(p.Velocity.X * p.Velocity.X + p.Velocity.Y * p.Velocity.Y);
+        if (isSpeedDrill)
+        {
+            if (xySpeed <= 360f) return 0f;
+            float excess = Math.Clamp((xySpeed - 360f) / 490f, 0f, 1f);
+            return 0.03f * excess * dtScale;
+        }
+
+        if (xySpeed <= 380f) return 0f;
+        float stageExcess = Math.Clamp((xySpeed - 380f) / 470f, 0f, 1f);
+        return 0.008f * stageExcess * dtScale;
+    }
+
     private float EvaluateRewardCore(Agent a, out bool terminal, out bool truncatedOut)
     {
         RecordStepSmoothness(a);
@@ -2305,7 +2391,8 @@ public sealed partial class TrainingEnv
 
         // --- progress along the geodesic ---
         float potential = Potential(a, p.Origin);
-        r += (a.PrevPotential - potential) * ProgressScale;
+        float progressQu = a.PrevPotential - potential;
+        r += progressQu * ProgressScale;
         a.PrevPotential = potential;
         if (potential < a.BestPotential) { a.BestPotential = potential; a.BestStep = a.Step; }
         if (a.Step <= 1 || a.Step - a.RecentAnchorStep >= StuckAnchorPeriod)
@@ -2313,6 +2400,9 @@ public sealed partial class TrainingEnv
             a.RecentAnchor = p.Origin;
             a.RecentAnchorStep = a.Step;
         }
+
+        // --- W18-C safe-runway-gated optional speed shaping (S1/S2 speed drills, S6, S8; off when pro_strafe=0) ---
+        r += ComputeSafeOptionalSpeedStepBonus(a, progressQu);
 
         // O6: Gate diagnostic route-stability & pocket-tolerant reachability probes behind StuckReport.
         if (_cfg.StuckReport)

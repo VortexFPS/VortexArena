@@ -352,10 +352,23 @@ public sealed class NeuralSafetyVerifier
         }
 
         // 2. Check projected landing warning channel (offset 574 = OffContext + 28).
-        if (observation.Length >= NeuralObservation.Size
+        if (observation.Length >= NeuralObservation.V2Size
             && observation[NeuralObservation.OffContext + 28] > 0.5f)
         {
             return true;
+        }
+
+        // 2b. Wave 18 W18-B: also trigger on 608-float straight-continue arc (576), straight-jump arc (588)
+        //     reporting blocked/hazardous (<= -0.5f), or low forward safe clearance (602 <= 0.25f = <= 32 qu).
+        if (observation.Length >= NeuralObservation.Size)
+        {
+            int landingBase = NeuralObservation.OffLanding;
+            if (observation[landingBase + 0] <= -0.5f
+                || observation[landingBase + 12] <= -0.5f
+                || observation[landingBase + 26] <= 0.25f)
+            {
+                return true;
+            }
         }
 
         // 3. Check missing floor / sheer drop / lethal floor ahead along velocity or chosen movement direction.

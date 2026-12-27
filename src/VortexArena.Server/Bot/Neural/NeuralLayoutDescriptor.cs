@@ -1,3 +1,4 @@
+using System;
 using System.Text;
 
 namespace VortexArena.Server.Bot.Neural;
@@ -26,24 +27,52 @@ namespace VortexArena.Server.Bot.Neural;
 /// </remarks>
 public static class NeuralLayoutDescriptor
 {
-    /// <summary>FNV-1a fingerprint of the legacy 322-float observation contract (W10_BASE / W12_u3000).</summary>
+    /// <summary>FNV-1a fingerprint of the legacy v1 322-float observation contract (W10_BASE / W12_u3000).</summary>
     public const ulong LegacyFingerprint = 0x0a87e28dc85c9e5eUL;
 
-    /// <summary>FNV-1a fingerprint of the Wave 14 576-float observation contract.</summary>
-    public const ulong CurrentFingerprint = 0xc3ef4af651a12912UL;
+    /// <summary>FNV-1a fingerprint of the Wave 14-17 v2 576-float observation contract.</summary>
+    public const ulong V2Fingerprint = 0xc3ef4af651a12912UL;
+
+    /// <summary>FNV-1a fingerprint of the Wave 18 v3 608-float observation contract.</summary>
+    public const ulong CurrentFingerprint = 0xc3e0b62f77802cc3UL;
 
     /// <summary>
-    /// Build the descriptor from the live constants. Deriving it rather than restating it is the point: a
-    /// section that changes width cannot change it here and stay silent there.
+    /// Build the current (608-float) descriptor from the live constants. Deriving it rather than restating
+    /// it is the point: a section that changes width cannot change it here and stay silent there.
     /// </summary>
-    public static string Build() => BuildCore(includeWave14Sections: true);
+    public static string Build() => BuildCore(includeWave14Sections: true, includeWave18Sections: true);
 
-    /// <summary>Build the exact legacy 322-float layout descriptor for dual-fingerprint backward compatibility.</summary>
-    public static string BuildLegacy() => BuildCore(includeWave14Sections: false);
+    /// <summary>Build the exact Wave 14-17 v2 576-float layout descriptor.</summary>
+    public static string BuildV2() => BuildCore(includeWave14Sections: true, includeWave18Sections: false);
 
-    private static string BuildCore(bool includeWave14Sections)
+    /// <summary>Build the exact legacy v1 322-float layout descriptor.</summary>
+    public static string BuildLegacy() => BuildCore(includeWave14Sections: false, includeWave18Sections: false);
+
+    /// <summary>Build the canonical layout descriptor for a supported observation width (322, 576, or 608).</summary>
+    public static string BuildForSize(int obsSize) => obsSize switch
     {
-        var sb = new StringBuilder(320);
+        NeuralObservation.LegacySize => BuildLegacy(),
+        NeuralObservation.V2Size => BuildV2(),
+        var s when s == NeuralObservation.Size => Build(),
+        _ => throw new ArgumentOutOfRangeException(
+            nameof(obsSize), obsSize,
+            $"Unsupported observation size {obsSize}; expected {NeuralObservation.LegacySize}, {NeuralObservation.V2Size}, or {NeuralObservation.Size}."),
+    };
+
+    /// <summary>Return the validated 64-bit FNV-1a layout fingerprint for a supported observation width (322, 576, or 608).</summary>
+    public static ulong FingerprintForSize(int obsSize) => obsSize switch
+    {
+        NeuralObservation.LegacySize => LegacyFingerprint,
+        NeuralObservation.V2Size => V2Fingerprint,
+        var s when s == NeuralObservation.Size => Fingerprint(Build()),
+        _ => throw new ArgumentOutOfRangeException(
+            nameof(obsSize), obsSize,
+            $"Unsupported observation size {obsSize}; expected {NeuralObservation.LegacySize}, {NeuralObservation.V2Size}, or {NeuralObservation.Size}."),
+    };
+
+    private static string BuildCore(bool includeWave14Sections, bool includeWave18Sections)
+    {
+        var sb = new StringBuilder(340);
 
         sb.Append("obs:");
         Section(sb, "proprio", NeuralObservation.ProprioFloats, first: true);
@@ -66,6 +95,10 @@ public static class NeuralLayoutDescriptor
             Section(sb, "ribbon_extra", NeuralObservation.RibbonExtraFloats);
             Section(sb, "context", NeuralObservation.ContextFloats);
         }
+        if (includeWave18Sections)
+        {
+            Section(sb, "landing", NeuralObservation.LandingFloats);
+        }
 
         sb.Append("|act:");
         Section(sb, "move", ActionSpace.MoveCount, first: true);
@@ -87,16 +120,20 @@ public static class NeuralLayoutDescriptor
     }
 
     /// <summary>
-    /// True ONLY for the two validated <c>.vxpw</c> v2 contracts: current 576-float (<c>0xc3ef4af651a12912</c>)
-    /// and legacy 322-float (<c>0x0a87e28dc85c9e5e</c>). Every other <c>(inputSize, fingerprint)</c> pair is rejected.
+    /// True ONLY for the three validated <c>.vxpw</c> v2 contracts: current 608-float (<c>0xc3e0b62f77802cc3</c>),
+    /// v2 576-float (<c>0xc3ef4af651a12912</c>), and legacy v1 322-float (<c>0x0a87e28dc85c9e5e</c>).
+    /// Every other <c>(inputSize, fingerprint)</c> pair is rejected.
     /// </summary>
     public static bool IsSupportedV2Contract(int inputSize, ulong fingerprint)
         => (inputSize == NeuralObservation.Size && fingerprint == Fingerprint(Build()))
+           || (inputSize == NeuralObservation.V2Size && fingerprint == V2Fingerprint)
            || (inputSize == NeuralObservation.LegacySize && fingerprint == LegacyFingerprint);
 
-    /// <summary>True when <paramref name="inputSize"/> matches either the current 576-float or legacy 322-float layout.</summary>
+    /// <summary>True when <paramref name="inputSize"/> matches a supported layout (608, 576, or 322).</summary>
     public static bool IsSupportedInputSize(int inputSize)
-        => inputSize == NeuralObservation.Size || inputSize == NeuralObservation.LegacySize;
+        => inputSize == NeuralObservation.Size
+           || inputSize == NeuralObservation.V2Size
+           || inputSize == NeuralObservation.LegacySize;
 
     /// <summary>True when <paramref name="net"/> matches a validated input/output contract supported by this build.</summary>
     public static bool IsSupportedPolicyShape(PolicyNetwork net)

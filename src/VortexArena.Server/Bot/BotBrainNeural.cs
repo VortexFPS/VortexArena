@@ -1250,7 +1250,8 @@ public sealed partial class BotBrain
             MovementInput ovInput = loco.Think(bot, ovIntent, svc.Field, svc.Features,
                 ovPreTurnView, now, thinkDt, Nav.MaxSpeed, traceFan: Cvars.Bool("bot_neural_tracefan"),
                 finalViewOverride: ovViewOverride, tickDt: dt,
-                isCombatTracking: ovExpertAim, isSettledHold: ovSettled, recenterActive: _settleRecenterActive);
+                isCombatTracking: ovExpertAim, isSettledHold: ovSettled, recenterActive: _settleRecenterActive,
+                jumpHeld: jumpHeld);
 
             Aim.ViewAngles = ovInput.ViewAngles;
 
@@ -1299,6 +1300,11 @@ public sealed partial class BotBrain
             if (loco.LastEarlyBrakeActive)
             {
                 SettleGuardEarlyBrakes++;
+                _jumpTime = float.NegativeInfinity;
+                ovJump = false;
+            }
+            else if (loco.LastUnsafeHopCancelled)
+            {
                 _jumpTime = float.NegativeInfinity;
                 ovJump = false;
             }
@@ -1367,7 +1373,8 @@ public sealed partial class BotBrain
         MovementInput input = loco.Think(bot, intent, svc.Field, svc.Features,
             preTurnView, now, thinkDt, Nav.MaxSpeed, traceFan: Cvars.Bool("bot_neural_tracefan"),
             finalViewOverride: finalViewOverride, tickDt: dt,
-            isCombatTracking: combatTracking, isSettledHold: settled, recenterActive: _settleRecenterActive);
+            isCombatTracking: combatTracking, isSettledHold: settled, recenterActive: _settleRecenterActive,
+            jumpHeld: jumpHeld);
 
         if (_liveLegChangeCountdown > 0)
             _liveLegChangeCountdown--;
@@ -1466,6 +1473,12 @@ public sealed partial class BotBrain
         else if (loco.LastEarlyBrakeActive)
         {
             SettleGuardEarlyBrakes++;
+            _jumpTime = float.NegativeInfinity;
+            finalJump = false;
+            finalCrouch = input.ButtonCrouch;
+        }
+        else if (loco.LastUnsafeHopCancelled)
+        {
             _jumpTime = float.NegativeInfinity;
             finalJump = false;
             finalCrouch = input.ButtonCrouch;

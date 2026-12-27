@@ -439,7 +439,7 @@ public static class Program
                               : "(feed-forward MLP)"));
         if (net.IsRecurrent)
             Console.WriteLine($"fingerprint    0x{net.LayoutFingerprint:x16}");
-        Console.WriteLine($"input          {net.InputSize} (this build supports {NeuralObservation.Size} or legacy {NeuralObservation.LegacySize})");
+        Console.WriteLine($"input          {net.InputSize} (this build supports {NeuralObservation.Size}, {NeuralObservation.V2Size}, or legacy {NeuralObservation.LegacySize})");
         Console.WriteLine($"output         {net.OutputSize} (this build expects {ActionSpace.Size})");
         Console.WriteLine($"parameters     {net.ParameterCount:N0}");
         Console.WriteLine($"widest layer   {net.MaxLayerWidth}");
@@ -644,16 +644,36 @@ public static class Program
                             return 2;
                         }
 
+                        // Wave 18 W18-B: negotiate observation width (322, 576, or 608) via optional HELLO field or --obs-size.
+                        if (opts.ObsSizeExplicit && cfg.ObsSize > 0 && opts.ObsSize != cfg.ObsSize)
+                        {
+                            SendError(frames,
+                                $"observation size conflict: --obs-size {opts.ObsSize} vs HELLO requested {cfg.ObsSize}");
+                            return 2;
+                        }
+                        int negotiatedObsSize = cfg.ObsSize > 0
+                            ? cfg.ObsSize
+                            : (opts.ObsSizeExplicit ? opts.ObsSize : NeuralObservation.Size);
+                        if (!NeuralLayoutDescriptor.IsSupportedInputSize(negotiatedObsSize))
+                        {
+                            SendError(frames,
+                                $"unsupported observation size {negotiatedObsSize}; expected {NeuralObservation.LegacySize}, {NeuralObservation.V2Size}, or {NeuralObservation.Size}");
+                            return 2;
+                        }
+                        cfg.ObsSize = negotiatedObsSize;
+
                         env = new TrainingEnv(cfg) { Log = m => Console.Error.WriteLine(m) };
                         agents = cfg.Agents;
-                        obsSize = TrainingEnv.ObservationSize;
+                        obsSize = env.ActiveObservationSize;
                         observations = new float[agents * obsSize];
                         rewards = new float[agents];
                         dones = new byte[agents];
                         truncated = new byte[agents];
                         actions = new float[agents * ActionEncoding.Size];
 
-                        byte[] descUtf8 = Encoding.UTF8.GetBytes(NeuralLayoutDescriptor.Build());
+                        string descriptor = NeuralLayoutDescriptor.BuildForSize(obsSize);
+                        ulong layoutFp = NeuralLayoutDescriptor.Fingerprint(descriptor);
+                        byte[] descUtf8 = Encoding.UTF8.GetBytes(descriptor);
                         int ackLen = 16 + 2 + descUtf8.Length;
                         Span<byte> dst = frames.ReserveSendPayload(ackLen);
                         BinaryPrimitives.WriteInt32LittleEndian(dst[0..4], obsSize);
@@ -667,7 +687,7 @@ public static class Program
                         Console.Error.WriteLine(
                             $"[neural-host] {agents} agents, obs {obsSize}, action {ActionEncoding.Size}, " +
                             $"stage {cfg.Stage}, {cfg.TicksPerStep} ticks/step, " +
-                            $"layout {NeuralLayoutDescriptor.ShortForm}");
+                            $"layout {layoutFp:x16}");
                         break;
                     }
 
@@ -884,7 +904,7 @@ public static class Program
             if (!NeuralLayoutDescriptor.IsSupportedPolicyShape(net))
             {
                 Console.Error.WriteLine($"[bench] {opts.PolicyPath} is {net.InputSize}x{net.OutputSize} (fp 0x{net.LayoutFingerprint:x16}), " +
-                                        $"this build supports {NeuralObservation.Size}x{ActionSpace.Size} or legacy {NeuralObservation.LegacySize}x{ActionSpace.Size}");
+                                        $"this build supports {NeuralObservation.Size}x{ActionSpace.Size}, {NeuralObservation.V2Size}x{ActionSpace.Size}, or legacy {NeuralObservation.LegacySize}x{ActionSpace.Size}");
                 return 1;
             }
             loadedPolicy = net;
@@ -901,7 +921,17 @@ public static class Program
                                     (opts.PolicyExternal ? " via the EXTERNAL action path" : " in-locomotor"));
         }
 
-        int obsSize = TrainingEnv.ObservationSize;
+        // Default bench obs width to the loaded policy's exact InputSize (322, 576, or 608) unless
+        // --obs-size was explicitly specified (in which case it must cover loadedPolicy.InputSize).
+        int obsSize = opts.ObsSizeExplicit
+            ? opts.ObsSize
+            : (loadedPolicy is not null ? loadedPolicy.InputSize : NeuralObservation.Size);
+        if (loadedPolicy is not null && obsSize < loadedPolicy.InputSize)
+        {
+            Console.Error.WriteLine($"[bench] ERROR: --obs-size {obsSize} is smaller than policy input size {loadedPolicy.InputSize}");
+            return 2;
+        }
+        cfg.ObsSize = obsSize;
         var observations = new float[cfg.Agents * obsSize];
         var rewards = new float[cfg.Agents];
         var dones = new byte[cfg.Agents];
@@ -936,6 +966,7 @@ public static class Program
                 WeaponChance = cfg.WeaponChance,
                 PermitFlipChance = cfg.PermitFlipChance,
                 AimConstraintChance = cfg.AimConstraintChance,
+                ObsSize = cfg.ObsSize,
             };
             var warmupEnv = new TrainingEnv(warmupCfg) { Log = m => Console.Error.WriteLine(m) };
             if (loadedPolicy is not null && !opts.PolicyExternal)
@@ -1066,9 +1097,11 @@ public static class Program
             ("patch",     NeuralObservation.OffPatch,       NeuralObservation.PatchFloats),
             ("ribExtra",  NeuralObservation.OffRibbonExtra, NeuralObservation.RibbonExtraFloats),
             ("context",   NeuralObservation.OffContext,     NeuralObservation.ContextFloats),
+            ("landing",   NeuralObservation.OffLanding,     NeuralObservation.LandingFloats),
         };
         foreach ((string name, int off, int len) in sections)
         {
+            if (off >= obsSize) continue;
             double sum = 0, sumSq = 0, zeros = 0;
             long n = 0;
             for (int s = 0; s < obsSamples.Count; s++)
@@ -1268,7 +1301,7 @@ public static class Program
     private static void PolicyActions(PolicyNetwork net, PolicyNetwork.Scratch[] scratches, float[] logits,
         float[] observations, float[] actions, TrainingEnv env, int agents)
     {
-        int obsSize = TrainingEnv.ObservationSize;
+        int obsSize = env.ActiveObservationSize;
         Span<bool> weaponReady = stackalloc bool[NeuralObservation.MovementWeapons.Length];
         for (int i = 0; i < agents; i++)
         {
@@ -1345,6 +1378,11 @@ public static class Program
     private static TrainingEnv.Config ReadHello(ReadOnlySpan<byte> body, out int version)
     {
         version = BinaryPrimitives.ReadInt32LittleEndian(body);
+        string dataRoot = ReadPrefixedString(body, 40, out int after);
+        string mapList = ReadPrefixedString(body, after, out int afterMapList);
+        int requestedObsSize = afterMapList + 4 <= body.Length
+            ? BinaryPrimitives.ReadInt32LittleEndian(body[afterMapList..])
+            : 0;
         return new TrainingEnv.Config
         {
             Agents = BinaryPrimitives.ReadInt32LittleEndian(body[4..]),
@@ -1356,8 +1394,9 @@ public static class Program
             PermitFlipChance = BinaryPrimitives.ReadSingleLittleEndian(body[28..]),
             AimConstraintChance = BinaryPrimitives.ReadSingleLittleEndian(body[32..]),
             TraceFan = BinaryPrimitives.ReadInt32LittleEndian(body[36..]) != 0,
-            DataRoot = ReadPrefixedString(body, 40, out int after),
-            MapList = ReadPrefixedString(body, after, out _),
+            DataRoot = dataRoot,
+            MapList = mapList,
+            ObsSize = requestedObsSize,
         };
     }
 
@@ -1420,11 +1459,18 @@ public static class Program
         public int FailureReplayGeneration = 1;
         public bool FailureReplayGenerationExplicit;
         public bool ReplayCvarRequested;
+        public int ObsSize;
+        public bool ObsSizeExplicit;
         public bool ShowHelp;
 
         public bool Validate(out string? error)
         {
             error = null;
+            if (ObsSizeExplicit && !NeuralLayoutDescriptor.IsSupportedInputSize(ObsSize))
+            {
+                error = $"unsupported --obs-size {ObsSize}; expected {NeuralObservation.LegacySize}, {NeuralObservation.V2Size}, or {NeuralObservation.Size}";
+                return false;
+            }
             if (TrainingEnv.IsObjectiveStage((CourseGenerator.Stage)Stage) && Agents != 1)
             {
                 error = TrainingEnv.SingleLearnerObjectiveStageError;
@@ -1512,6 +1558,8 @@ public static class Program
               --strict-maps   fail loudly in --bench if a real-map stage has empty --data (always
                               enforced in server mode)
               --seed N        base RNG seed (default 1)
+              --obs-size N    observation contract width: 322, 576, or 608 (default: 608 in server
+                              mode, or the loaded --policy's exact InputSize in --bench)
               --bench N       no trainer: run N steps with random actions and report throughput
               --bench-episodes N
                               stop after N episodes instead of N steps (--bench then caps the run)
@@ -1560,6 +1608,10 @@ public static class Program
                     case "--data": o.DataRoot = Next() ?? ""; break;
                     case "--maps": o.MapList = Next() ?? ""; break;
                     case "--seed": o.Seed = ParseInt(Next(), 1); break;
+                    case "--obs-size":
+                        o.ObsSize = ParseInt(Next(), -1);
+                        o.ObsSizeExplicit = true;
+                        break;
                     case "--bench": o.BenchSteps = ParseInt(Next(), 1000); break;
                     case "--bench-episodes": o.BenchEpisodes = ParseInt(Next(), 0); break;
                     case "--max-steps":

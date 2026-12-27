@@ -22,10 +22,15 @@ public sealed class NeuralLocomotor
     private readonly bool[] _weaponReady = new bool[NeuralObservation.MovementWeapons.Length];
     private PolicyNetwork.Scratch _scratch;
     private PolicyNetwork _net;
+    private int _observationSize;
+    private bool _observationSizeExplicit;
     private TraversalState _traversal;
 
     /// <summary>Read-only view of the Wave 15 per-locomotor value-type traversal controller state.</summary>
     public ref readonly TraversalState Traversal => ref _traversal;
+
+    /// <summary>True when W18-C effective jump cancellation vetoed a high-confidence unsafe optional speed hop.</summary>
+    public bool LastUnsafeHopCancelled => _traversal.UnsafeHopCancelled;
 
     /// <summary>When true, excludes F4 pro-strafe wish refinement for this agent (e.g. Stage 12 ArrivalHold).</summary>
     public bool ExcludeProStrafe;
@@ -117,10 +122,13 @@ public sealed class NeuralLocomotor
     public bool DeferObservationBuild;
 
     /// <summary>
-    /// The observation built by the most recent <see cref="Think"/>. The trainer reads it straight out of
-    /// here, so what the policy is scored on is byte-for-byte what the live server would have fed it.
+    /// The observation built by the most recent <see cref="Think"/> or <see cref="BuildObservationOnly"/>
+    /// (sliced to <see cref="ObservationSize"/>: 322, 576, or 608).
     /// </summary>
-    public ReadOnlySpan<float> LastObservation => _observation;
+    public ReadOnlySpan<float> LastObservation => _observation.AsSpan(0, _observationSize);
+
+    /// <summary>Active observation width built by this locomotor (322, 576, or 608).</summary>
+    public int ObservationSize => _observationSize;
 
     /// <summary>Live GRU hidden state for recurrent v2 policies (empty for v1 feed-forward policies).</summary>
     public ReadOnlySpan<float> HiddenState => _scratch.HiddenState;
@@ -131,6 +139,23 @@ public sealed class NeuralLocomotor
         _observation = new float[NeuralObservation.Size];
         _output = new float[ActionSpace.Size];
         _scratch = new PolicyNetwork.Scratch(net);
+        _observationSize = NeuralLayoutDescriptor.IsSupportedInputSize(net.InputSize)
+            ? net.InputSize
+            : NeuralObservation.Size;
+    }
+
+    /// <summary>
+    /// Explicitly configure the active observation width built by this locomotor (322, 576, or 608).
+    /// Must be at least <c>_net.InputSize</c> when running in-locomotor inference.
+    /// </summary>
+    public void SetObservationSize(int obsSize)
+    {
+        if (!NeuralLayoutDescriptor.IsSupportedInputSize(obsSize))
+            throw new ArgumentOutOfRangeException(
+                nameof(obsSize), obsSize,
+                $"Unsupported observation size {obsSize}; expected {NeuralObservation.LegacySize}, {NeuralObservation.V2Size}, or {NeuralObservation.Size}.");
+        _observationSize = obsSize;
+        _observationSizeExplicit = true;
     }
 
     /// <summary>Swap in a newly loaded network (a <c>bot_neural_weights</c> change mid-match).</summary>
@@ -138,6 +163,16 @@ public sealed class NeuralLocomotor
     {
         _net = net;
         _scratch = new PolicyNetwork.Scratch(net);
+        if (!_observationSizeExplicit)
+        {
+            _observationSize = NeuralLayoutDescriptor.IsSupportedInputSize(net.InputSize)
+                ? net.InputSize
+                : NeuralObservation.Size;
+        }
+        else if (net.InputSize > _observationSize && NeuralLayoutDescriptor.IsSupportedInputSize(net.InputSize))
+        {
+            _observationSize = net.InputSize;
+        }
     }
 
     /// <summary>
@@ -171,7 +206,7 @@ public sealed class NeuralLocomotor
         seen.GoalPos = goal;
         _deferredFrame = ResolveFrame(bot, goal, currentView, intent.CorridorA);
         _hasDeferredFrame = true;
-        _obs.Build(bot, seen, field, features, currentView, now, traceFan, _observation);
+        _obs.Build(bot, seen, field, features, currentView, now, traceFan, _observation.AsSpan(0, _observationSize));
     }
 
     /// <summary>Clear the per-bot observation history and recurrent GRU hidden state on spawn, death, or new episode.</summary>
@@ -231,7 +266,8 @@ public sealed class NeuralLocomotor
     public MovementInput Think(Player bot, in MoveIntent intent, NavField? field, MapFeatures? features,
         Vector3 currentView, float now, float dt, float maxSpeed, bool traceFan = true,
         Vector3? finalViewOverride = null, float tickDt = 0f,
-        bool isCombatTracking = false, bool isSettledHold = false, bool recenterActive = false)
+        bool isCombatTracking = false, bool isSettledHold = false, bool recenterActive = false,
+        bool jumpHeld = false)
     {
         if (DeferObservationBuild && _hasDeferredFrame)
         {
@@ -254,7 +290,11 @@ public sealed class NeuralLocomotor
             // The environment builds the observation itself when it is driving the step boundary; see
             // DeferObservationBuild.
             if (!DeferObservationBuild)
-                _obs.Build(bot, seen, field, features, currentView, now, traceFan, _observation);
+            {
+                int buildLen = Math.Max(_observationSize, _net.InputSize);
+                if (buildLen > _observation.Length) buildLen = _observation.Length;
+                _obs.Build(bot, seen, field, features, currentView, now, traceFan, _observation.AsSpan(0, buildLen));
+            }
         }
 
         NeuralAction rawAction;
@@ -350,6 +390,7 @@ public sealed class NeuralLocomotor
 
         // Wave 15 F3/F4: shared tick-rate traversal gaze & bounded pro-strafejump execution.
         // Strictly inert (0 overhead, 100% bit-identical legacy output) when all three cvars are 0.
+        bool buttonJump = action.Jump;
         bool gazeOn = TraversalController.GazeEnabled;
         bool strafeOn = TraversalController.ProStrafeEnabled;
         bool shadowOn = TraversalController.ShadowEnabled;
@@ -386,6 +427,7 @@ public sealed class NeuralLocomotor
                     0f);
             }
 
+            bool effectiveJump = action.Jump || jumpHeld;
             TraversalController.AdvanceTick(
                 ref _traversal,
                 bot,
@@ -398,7 +440,16 @@ public sealed class NeuralLocomotor
                 shadowEnabled: shadowOn,
                 preserveMaskedMove: preserveMasked,
                 ref view,
-                ref move);
+                ref move,
+                ref effectiveJump,
+                features: features);
+
+            if (_traversal.UnsafeHopCancelled)
+                buttonJump = false;
+        }
+        else
+        {
+            _traversal.UnsafeHopCancelled = false;
         }
 
         return new MovementInput
@@ -406,7 +457,7 @@ public sealed class NeuralLocomotor
             ViewAngles = view,
             MoveValues = move,
             FrameTime = dt,
-            ButtonJump = action.Jump,
+            ButtonJump = buttonJump,
             ButtonCrouch = action.Crouch,
             ButtonAttack1 = action.Attack1,
             ButtonAttack2 = action.Attack2,
@@ -416,14 +467,16 @@ public sealed class NeuralLocomotor
     private static float commonSignedPitch(float pitch) => QMath.NormalizeSignedAngle(pitch);
 
     /// <summary>
-    /// Wave 15 F3/F4 repeat-tick update (ticks 1..3 of a 4-tick neural step): integrates camera motion
-    /// and projects authorized/refined wishmove on every simulation tick without re-running the neural network.
+    /// Wave 15 F3/F4 + Wave 18 W18-C repeat-tick update (ticks 1..3 of a 4-tick neural step): integrates
+    /// camera motion, projects authorized/refined wishmove, and enforces unsafe optional hop cancellation
+    /// on every simulation tick without re-running the neural network.
     /// </summary>
     public void AdvanceRepeatTick(Player bot, NavField? field, float tickDt, float now, float maxSpeed,
-        bool preserveMaskedMove, ref MovementInput repeat)
+        bool preserveMaskedMove, ref MovementInput repeat, MapFeatures? features = null)
     {
         Vector3 view = repeat.ViewAngles;
         Vector3 move = repeat.MoveValues;
+        bool buttonJump = repeat.ButtonJump;
         TraversalController.AdvanceTick(
             ref _traversal,
             bot,
@@ -436,9 +489,12 @@ public sealed class NeuralLocomotor
             shadowEnabled: TraversalController.ShadowEnabled,
             preserveMaskedMove: preserveMaskedMove,
             ref view,
-            ref move);
+            ref move,
+            ref buttonJump,
+            features: features);
         repeat.ViewAngles = view;
         repeat.MoveValues = move;
+        repeat.ButtonJump = buttonJump;
     }
 
     /// <summary>

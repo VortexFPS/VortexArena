@@ -3,6 +3,7 @@ using System.Numerics;
 using VortexArena.Common.Framework;
 using VortexArena.Common.Gameplay;
 using VortexArena.Common.Math;
+using VortexArena.Common.Physics;
 using VortexArena.Common.Services;
 using VortexArena.Engine.Collision;
 
@@ -77,8 +78,14 @@ public sealed class NeuralObservation
     /// <summary>Danger evasion dir (2), urgency, time-to-impact, goal velocity (2), stop-at-goal, weapon-commit.</summary>
     public const int TacticalFloats = 8;
 
-    /// <summary>Legacy observation width preserved byte-identically at offsets 0..321 (W10_BASE / W12_u3000).</summary>
+    /// <summary>Legacy v1 observation width preserved byte-identically at offsets 0..321 (W10_BASE / W12_u3000).</summary>
     public const int LegacySize = 322;
+
+    /// <summary>Wave 14-17 v2 observation width preserved byte-identically at offsets 0..575.</summary>
+    public const int V2Size = 576;
+
+    /// <summary>Wave 18 v3 observation width (576 + 32 landing/clearance/recovery floats = 608).</summary>
+    public const int V3Size = 608;
 
     /// <summary>Wave 14 R2 5x5 egocentric local terrain patch (25 cells x 8 channels = 200 floats).</summary>
     public const int PatchFloats = NavField.PatchFloats;
@@ -91,6 +98,12 @@ public sealed class NeuralObservation
 
     /// <summary>Wave 14 R3 execution context (30 floats).</summary>
     public const int ContextFloats = 30;
+
+    /// <summary>Wave 18 W18-B forward multi-arc landing, clearance &amp; recovery perception (32 floats).</summary>
+    public const int LandingFloats = NavField.LandingFloats;
+
+    /// <summary>Alias for <see cref="LandingFloats"/> matching the Wave 18 cross-language layout contract.</summary>
+    public const int LANDING_SIZE = LandingFloats;
 
     /// <summary>Documented transition-category scalars for extended route ribbon channel 2.</summary>
     public static class RibbonTransition
@@ -106,13 +119,14 @@ public sealed class NeuralObservation
         public const float TeleporterOrWarpzone = 1.00f;
     }
 
-    /// <summary>Total observation length. The weight file carries the same number (or legacy 322) and load fails on a mismatch.</summary>
+    /// <summary>Total observation length (608). Backward-compatible with v2 (576) and legacy v1 (322).</summary>
     public static int Size =>
         ProprioFloats + WeaponFloats + GoalFloats + AimFloats + HistoryFloats + PrevActionFloats
         + NavField.ProbeFloats + NavField.UpperProbeFloats + RouteFloats
         + MapFeatures.ObservationFloats + TraceFanFloats
         + OrientationFloats + PhysExtraFloats + TacticalFloats
-        + PatchFloats + RibbonExtraFloats + ContextFloats;
+        + PatchFloats + RibbonExtraFloats + ContextFloats
+        + LandingFloats;
 
     // ---- section offsets, for the tests and the Python mirror ----
     public static int OffProprio => 0;
@@ -132,6 +146,8 @@ public sealed class NeuralObservation
     public static int OffPatch => OffTactical + TacticalFloats;
     public static int OffRibbonExtra => OffPatch + PatchFloats;
     public static int OffContext => OffRibbonExtra + RibbonExtraFloats;
+    public static int OffLanding => OffContext + ContextFloats;
+    public static int OFF_LANDING => OffLanding;
 
     /// <summary>The movement weapons the policy may select, in action-head order.</summary>
     public static readonly string[] MovementWeapons = { "blaster", "crylink", "devastator" };
@@ -204,8 +220,10 @@ public sealed class NeuralObservation
     public void Build(Player bot, in MoveIntent intent, NavField? field, MapFeatures? features,
         Vector3 viewAngles, float now, bool traceFan, Span<float> dest)
     {
-        if (dest.Length < Size) throw new ArgumentException($"need {Size} floats", nameof(dest));
-        dest[..Size].Clear();
+        if (dest.Length < LegacySize)
+            throw new ArgumentException($"need at least {LegacySize} floats (322, 576, or {Size})", nameof(dest));
+        int writeLen = dest.Length >= Size ? Size : (dest.Length >= V2Size ? V2Size : LegacySize);
+        dest[..writeLen].Clear();
 
         if (!_historyPrimed) Reset(bot.Velocity, bot.OnGround, now);
 
@@ -328,9 +346,13 @@ public sealed class NeuralObservation
         }
 
         // ---- the route ribbon (202..225) + extended ribbon (522..545) ----
+        Span<float> ribbonExtraScratch = stackalloc float[RibbonExtraFloats];
+        Span<float> ribbonExtraTarget = writeLen >= V2Size
+            ? dest.Slice(OffRibbonExtra, RibbonExtraFloats)
+            : ribbonExtraScratch;
         WriteRouteRibbonAndExtra(bot.Origin, !bot.OnGround, in intent, field, fx, fy,
             dest.Slice(OffRoute, RouteFloats),
-            dest.Slice(OffRibbonExtra, RibbonExtraFloats));
+            ribbonExtraTarget);
 
         // ---- map furniture ----
         features?.WriteObservationNormalized(bot.Origin, fx, fy,
@@ -405,67 +427,96 @@ public sealed class NeuralObservation
         dest[w++] = intent.StopAtGoal ? 1f : 0f;
         dest[w++] = intent.WeaponCommitActive ? 1f : 0f;
 
-        // ---- 5x5 egocentric local terrain patch (offsets 322..521, 200 floats) ----
-        if (field is not null)
-            field.SampleLocalPatchPreNormalized(bot.Origin, fx, fy, dest.Slice(OffPatch, PatchFloats));
-        else
-            NavField.FillUnavailableLocalPatch(dest.Slice(OffPatch, PatchFloats));
+        // ---- 5x5 egocentric local terrain patch (offsets 322..521, 200 floats) & context (546..575) ----
+        if (writeLen >= V2Size)
+        {
+            if (field is not null)
+                field.SampleLocalPatchPreNormalized(bot.Origin, fx, fy, dest.Slice(OffPatch, PatchFloats));
+            else
+                NavField.FillUnavailableLocalPatch(dest.Slice(OffPatch, PatchFloats));
 
-        // ---- execution context (offsets 546..575, 30 floats) ----
-        w = OffContext;
-        // 546..548: original objective XYZ delta (before detour substitution) / 512 clamped [-4, 4]
-        Vector3 origGoal = intent.HasOriginalGoalPos ? intent.OriginalGoalPos : intent.GoalPos;
-        WriteDir(dest, ref w, origGoal - bot.Origin, fx, fy);
+            // ---- execution context (offsets 546..575, 30 floats) ----
+            w = OffContext;
+            // 546..548: original objective XYZ delta (before detour substitution) / 512 clamped [-4, 4]
+            Vector3 origGoal = intent.HasOriginalGoalPos ? intent.OriginalGoalPos : intent.GoalPos;
+            WriteDir(dest, ref w, origGoal - bot.Origin, fx, fy);
 
-        // 549..551: detour active, backtrack active, breadcrumb active (0/1)
-        dest[w++] = intent.DetourActive ? 1f : 0f;
-        dest[w++] = intent.BacktrackActive ? 1f : 0f;
-        dest[w++] = intent.BreadcrumbActive ? 1f : 0f;
+            // 549..551: detour active, backtrack active, breadcrumb active (0/1)
+            dest[w++] = intent.DetourActive ? 1f : 0f;
+            dest[w++] = intent.BacktrackActive ? 1f : 0f;
+            dest[w++] = intent.BreadcrumbActive ? 1f : 0f;
 
-        // 552..555: stagnation / 64, no-progress / 128, unreachable / 128, loop revisits / 4 (clamped [0, 1])
-        dest[w++] = Math.Clamp(intent.StagnantDecisions / 64f, 0f, 1f);
-        dest[w++] = Math.Clamp(intent.NoProgressDecisions / 128f, 0f, 1f);
-        dest[w++] = Math.Clamp(intent.UnreachableDecisions / 128f, 0f, 1f);
-        dest[w++] = Math.Clamp(intent.SpanLoopRevisits / 4f, 0f, 1f);
+            // 552..555: stagnation / 64, no-progress / 128, unreachable / 128, loop revisits / 4 (clamped [0, 1])
+            dest[w++] = Math.Clamp(intent.StagnantDecisions / 64f, 0f, 1f);
+            dest[w++] = Math.Clamp(intent.NoProgressDecisions / 128f, 0f, 1f);
+            dest[w++] = Math.Clamp(intent.UnreachableDecisions / 128f, 0f, 1f);
+            dest[w++] = Math.Clamp(intent.SpanLoopRevisits / 4f, 0f, 1f);
 
-        // 556..557: planned edge banned (0/1), active ban count / 8 (clamped [0, 1])
-        dest[w++] = intent.PlannedEdgeBanned ? 1f : 0f;
-        dest[w++] = Math.Clamp(intent.ActiveBanCount / 8f, 0f, 1f);
+            // 556..557: planned edge banned (0/1), active ban count / 8 (clamped [0, 1])
+            dest[w++] = intent.PlannedEdgeBanned ? 1f : 0f;
+            dest[w++] = Math.Clamp(intent.ActiveBanCount / 8f, 0f, 1f);
 
-        // 558..560: pass-through, stop, hold semantics (0/1)
-        ArrivalSemantic arrival = intent.ArrivalMode == ArrivalSemantic.PassThrough && intent.StopAtGoal
-            ? ArrivalSemantic.Stop
-            : intent.ArrivalMode;
-        dest[w++] = arrival == ArrivalSemantic.PassThrough ? 1f : 0f;
-        dest[w++] = arrival == ArrivalSemantic.Stop ? 1f : 0f;
-        dest[w++] = arrival == ArrivalSemantic.Hold ? 1f : 0f;
+            // 558..560: pass-through, stop, hold semantics (0/1)
+            ArrivalSemantic arrival = intent.ArrivalMode == ArrivalSemantic.PassThrough && intent.StopAtGoal
+                ? ArrivalSemantic.Stop
+                : intent.ArrivalMode;
+            dest[w++] = arrival == ArrivalSemantic.PassThrough ? 1f : 0f;
+            dest[w++] = arrival == ArrivalSemantic.Stop ? 1f : 0f;
+            dest[w++] = arrival == ArrivalSemantic.Hold ? 1f : 0f;
 
-        // 561..563: recently changed leg (decaying over 8 decisions), carrying flag (0/1), known next route (0/1)
-        dest[w++] = Math.Clamp(intent.RecentLegChange, 0f, 1f);
-        dest[w++] = intent.CarryingFlag ? 1f : 0f;
-        dest[w++] = intent.NextRoute is not null ? 1f : 0f;
+            // 561..563: recently changed leg (decaying over 8 decisions), carrying flag (0/1), known next route (0/1)
+            dest[w++] = Math.Clamp(intent.RecentLegChange, 0f, 1f);
+            dest[w++] = intent.CarryingFlag ? 1f : 0f;
+            dest[w++] = intent.NextRoute is not null ? 1f : 0f;
 
-        // 564..566: validated swim-exit direction XYZ (unit vector in egocentric frame, or 0,0,0)
-        WriteUnitDir3(dest, ref w, intent.SwimExitDir, fx, fy);
+            // 564..566: validated swim-exit direction XYZ (unit vector in egocentric frame, or 0,0,0)
+            WriteUnitDir3(dest, ref w, intent.SwimExitDir, fx, fy);
 
-        // 567..570: turret exposure (0/1) + turret source direction XYZ (egocentric unit vector, or 0,0,0)
-        bool turretExposed = intent.TurretExposed;
-        dest[w++] = turretExposed ? 1f : 0f;
-        if (turretExposed)
-            WriteUnitDir3(dest, ref w, intent.TurretSourceDir, fx, fy);
-        else
-            w += 3;
+            // 567..570: turret exposure (0/1) + turret source direction XYZ (egocentric unit vector, or 0,0,0)
+            bool turretExposed = intent.TurretExposed;
+            dest[w++] = turretExposed ? 1f : 0f;
+            if (turretExposed)
+                WriteUnitDir3(dest, ref w, intent.TurretSourceDir, fx, fy);
+            else
+                w += 3;
 
-        // 571..573: incoming projectile relative velocity XYZ / 800 clamped [-2, 2]
-        const float projVelScale = 1f / 800f;
-        Vector3 projRelLocal = ToFrame(intent.IncomingProjectileRelVel, fx, fy);
-        dest[w++] = Math.Clamp(projRelLocal.X * projVelScale, -2f, 2f);
-        dest[w++] = Math.Clamp(projRelLocal.Y * projVelScale, -2f, 2f);
-        dest[w++] = Math.Clamp(projRelLocal.Z * projVelScale, -2f, 2f);
+            // 571..573: incoming projectile relative velocity XYZ / 800 clamped [-2, 2]
+            const float projVelScale = 1f / 800f;
+            Vector3 projRelLocal = ToFrame(intent.IncomingProjectileRelVel, fx, fy);
+            dest[w++] = Math.Clamp(projRelLocal.X * projVelScale, -2f, 2f);
+            dest[w++] = Math.Clamp(projRelLocal.Y * projVelScale, -2f, 2f);
+            dest[w++] = Math.Clamp(projRelLocal.Z * projVelScale, -2f, 2f);
 
-        // 574..575: projected landing danger (0/1) + time to unsafe landing / 1.0 clamped [0, 1]
-        dest[w++] = intent.ProjectedLandingDanger ? 1f : 0f;
-        dest[w++] = intent.ProjectedLandingDanger ? Math.Clamp(intent.ProjectedLandingTimeToUnsafe, 0f, 1f) : 0f;
+            // 574..575: projected landing danger (0/1) + time to unsafe landing / 1.0 clamped [0, 1]
+            dest[w++] = intent.ProjectedLandingDanger ? 1f : 0f;
+            dest[w++] = intent.ProjectedLandingDanger ? Math.Clamp(intent.ProjectedLandingTimeToUnsafe, 0f, 1f) : 0f;
+        }
+
+        // ---- Wave 18 W18-B forward multi-arc landing, clearance & recovery (offsets 576..607, 32 floats) ----
+        if (writeLen >= Size)
+        {
+            Span<float> landingDest = dest.Slice(OffLanding, LandingFloats);
+            if (field is not null)
+            {
+                MovementParameters mp = Api.Services is not null
+                    ? MovementParameters.FromCvars()
+                    : MovementParameters.Defaults;
+                float gravity = (mp.Gravity > 1f ? mp.Gravity : 800f) * (bot.Gravity > 0f ? bot.Gravity : 1f);
+                float jumpVel = bot.JumpVelocityOverride != 0f
+                    ? bot.JumpVelocityOverride
+                    : ((mp.JumpVelocityCrouch != 0f && bot.IsDucked) ? mp.JumpVelocityCrouch : mp.JumpVelocity);
+                if (jumpVel <= 0f) jumpVel = 260f;
+                float maxSpeed = mp.MaxSpeed > 1f ? mp.MaxSpeed : 360f;
+
+                field.SampleLandingAndClearancePreNormalized(
+                    bot.Origin, bot.Velocity, onGround, bot.IsDucked,
+                    gravity, jumpVel, maxSpeed, fx, fy, landingDest);
+            }
+            else
+            {
+                NavField.FillUnavailableLandingAndClearance(landingDest);
+            }
+        }
 
         // roll the history AFTER the observation is built, so this think sees the previous two ticks.
         _velPrev2 = _velPrev1; _groundPrev2 = _groundPrev1;

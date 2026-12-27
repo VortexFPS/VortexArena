@@ -2586,12 +2586,14 @@ public sealed class NeuralRecurrentTests
     [Fact]
     public void Wave9_VerifyWeights_AdditiveTolerance_And_ByteExactContractFixtures()
     {
-        // 1. Contract invariants: Wave 14 576-float contract + preserved legacy 322-float contract.
-        Assert.Equal(576, NeuralObservation.Size);
+        // 1. Contract invariants: Wave 18 608-float contract + preserved v2 576-float & legacy 322-float contracts.
+        Assert.Equal(608, NeuralObservation.Size);
+        Assert.Equal(576, NeuralObservation.V2Size);
         Assert.Equal(322, NeuralObservation.LegacySize);
         Assert.Equal(23, ActionSpace.Size);
         Assert.Equal(8, ActionEncoding.Size);
-        Assert.Equal("c3ef4af651a12912", NeuralLayoutDescriptor.ShortForm);
+        Assert.Equal("c3e0b62f77802cc3", NeuralLayoutDescriptor.ShortForm);
+        Assert.Equal(0xc3ef4af651a12912UL, NeuralLayoutDescriptor.Fingerprint(NeuralLayoutDescriptor.BuildV2()));
         Assert.Equal(0x0a87e28dc85c9e5eUL, NeuralLayoutDescriptor.Fingerprint(NeuralLayoutDescriptor.BuildLegacy()));
 
         // 2. Additive logit tolerance (1e-5 + 2e-6 * maxAbs) cleanly admits 1.05e-5 drift at maxAbs=4.56.
@@ -2633,8 +2635,8 @@ public sealed class NeuralRecurrentTests
             Assert.Equal(0, VortexArena.NeuralHost.Program.Main(new[] { "--verify-weights", Path.Combine(tmpDir, "contract_fixture.vxpw") }));
             Assert.Equal(0, VortexArena.NeuralHost.Program.Main(new[] { "--verify-weights", Path.Combine(tmpDir, "contract_recurrent.vxpw") }));
             string json = File.ReadAllText(Path.Combine(tmpDir, "contract_recurrent.json"));
-            Assert.Contains("\"layout_fingerprint\": \"c3ef4af651a12912\"", json);
-            Assert.Contains("\"obs_size\": 576", json);
+            Assert.Contains("\"layout_fingerprint\": \"c3e0b62f77802cc3\"", json);
+            Assert.Contains("\"obs_size\": 608", json);
         }
         finally
         {

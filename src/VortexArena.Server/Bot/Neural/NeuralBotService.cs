@@ -140,9 +140,12 @@ public sealed class NeuralBotService
         // parity finding D1 for why this must not block the load.
         var cts = new CancellationTokenSource();
         _bakeCancel = cts;
-        // Snapshot the entity list: the bake threads must not walk a collection the sim is mutating.
+        // Snapshot the entity list and prime the static broadphase/liquid caches on the sim thread before
+        // spawning off-thread workers so concurrent sim traces and bake workers read immutable state.
         var snapshot = new List<Entity>(entities);
         MapFeatures bakeFeatures = _features;
+        world.BuildBroadphase();
+        _ = world.HasLiquidBrushes;
         CollisionWorld warpWorldView = world.ShareForThread();
         _bakeTask = Task.Run(() =>
         {
@@ -205,7 +208,7 @@ public sealed class NeuralBotService
         if (!NeuralLayoutDescriptor.IsSupportedPolicyShape(net))
         {
             Log?.Invoke($"neural: {path} is {net.InputSize}x{net.OutputSize} (fp 0x{net.LayoutFingerprint:x16}), this build supports " +
-                        $"{NeuralObservation.Size}x{ActionSpace.Size} or legacy {NeuralObservation.LegacySize}x{ActionSpace.Size} — refusing to load");
+                        $"{NeuralObservation.Size}x{ActionSpace.Size}, {NeuralObservation.V2Size}x{ActionSpace.Size}, or legacy {NeuralObservation.LegacySize}x{ActionSpace.Size} — refusing to load");
             UpdateStatus();
             return false;
         }

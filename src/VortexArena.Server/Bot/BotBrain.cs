@@ -545,7 +545,12 @@ public sealed partial class BotBrain
                         || _settleRecenterActive
                         || Locomotor.LastEarlyBrakeActive
                         || LastControlMode is NeuralControlMode.SettledHold or NeuralControlMode.CombatTracking;
-                    Locomotor.AdvanceRepeatTick(bot, Neural?.Field, dt, now, Nav.MaxSpeed, preserveMasked, ref repeat);
+                    Locomotor.AdvanceRepeatTick(bot, Neural?.Field, dt, now, Nav.MaxSpeed, preserveMasked, ref repeat, Neural?.Features);
+                    if (Locomotor.LastUnsafeHopCancelled)
+                    {
+                        _jumpTime = float.NegativeInfinity;
+                        repeat.ButtonJump = false;
+                    }
                     if (TraversalController.GazeEnabled || TraversalController.ProStrafeEnabled)
                     {
                         Aim.ViewAngles = repeat.ViewAngles;

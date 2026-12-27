@@ -629,7 +629,7 @@ public sealed partial class TrainingEnv
 
         _course = new CourseGenerator.Course { World = map.World, Spawn = spawn, Target = target };
 
-        _dummyNet ??= PolicyNetwork.CreateUntrained(NeuralObservation.Size, ActionSpace.Size);
+        _dummyNet ??= PolicyNetwork.CreateUntrained(_obsSize, ActionSpace.Size);
         _service = NeuralBotService.ForPreparedMap(_evalPolicy ?? _dummyNet, _field, _features, map.Name);
         _world.Bots.TrainingMode = true;
         _world.Bots.ObjectiveStrategyTokens = _cfg.Stage == CourseGenerator.Stage.RealCtf
@@ -743,6 +743,7 @@ public sealed partial class TrainingEnv
                 throw new InvalidOperationException("learner disconnected during warm-up");
             a.Loco = a.Brain.Locomotor
                 ?? throw new InvalidOperationException("bot population did not attach a locomotor");
+            a.Loco.SetObservationSize(_obsSize);
             a.Loco.UseExternalAction = _evalPolicy is null;
             a.Loco.DeferObservationBuild = _evalPolicy is null;
 
@@ -760,7 +761,7 @@ public sealed partial class TrainingEnv
             if (IsObjectiveStage(_cfg.Stage))
                 PrepareWave7Decision(a);
             RunLocomotor(a);
-            a.Loco.LastObservation.CopyTo(observations.Slice(0, ObservationSize));
+            a.Loco.LastObservation.CopyTo(observations.Slice(0, _obsSize));
 
             realizedSubtype = DetermineRealizedSubtype(a);
         }
@@ -828,7 +829,7 @@ public sealed partial class TrainingEnv
         Agent a = _agents[0];
         _activeRouteKind = realizedSubtype;
         _activeConfigSha256 = ComputeActiveConfigSha256();
-        string obsSha = FailureReplayJson.ComputeOpeningObsSha256(observations.Slice(0, ObservationSize));
+        string obsSha = FailureReplayJson.ComputeOpeningObsSha256(observations.Slice(0, _obsSize));
         ReplayScenario snapshot = BuildScenarioSnapshot(a, obsSha);
         string key = FailureReplayJson.ComputeScenarioKey(snapshot);
 
@@ -1350,6 +1351,7 @@ public sealed partial class TrainingEnv
         }
         a.Loco = a.Brain.Locomotor
             ?? throw new InvalidOperationException("bot population did not attach a locomotor");
+        a.Loco.SetObservationSize(_obsSize);
         a.Loco.UseExternalAction = _evalPolicy is null;
         a.Loco.DeferObservationBuild = _evalPolicy is null;
 
@@ -1442,10 +1444,10 @@ public sealed partial class TrainingEnv
         if (IsObjectiveStage(_cfg.Stage))
             PrepareWave7Decision(a);
         RunLocomotor(a);
-        a.Loco.LastObservation.CopyTo(observations.Slice(0, ObservationSize));
+        a.Loco.LastObservation.CopyTo(observations.Slice(0, _obsSize));
 
         // Step 7: STRICT verification BEFORE returning opening observation to learner!
-        string liveObsSha = FailureReplayJson.ComputeOpeningObsSha256(observations.Slice(0, ObservationSize));
+        string liveObsSha = FailureReplayJson.ComputeOpeningObsSha256(observations.Slice(0, _obsSize));
         _activeScenarioSeed = scenario.ScenarioSeed;
         _activeBotSeed = scenario.BotSeed;
         _activeSpawnSeed = scenario.SpawnSeed;

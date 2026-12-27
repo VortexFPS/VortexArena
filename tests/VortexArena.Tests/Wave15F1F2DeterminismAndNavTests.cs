@@ -244,8 +244,14 @@ public sealed class Wave15F1F2DeterminismAndNavTests
                 Assert.True(voidCount > 100000, $"expected Lumia2 sky pit to stamp Void spans (got {voidCount})");
                 Assert.True(moverCount > 0, $"expected Lumia2 movers to stamp Mover spans (got {moverCount})");
 
-                // Specific Astra probe point: pit floor under (1647, 514, 64) at Z=-3072.
-                Vector3 probePt = new(1647f, 514f, 64f);
+                // Probe the same column's solid Z=0 floor (which canonical DP arithmetic preserves across the
+                // X=1632 brush seam instead of leaking through) and the Z=-3072 pit floor directly beneath it.
+                Vector3 walkwayPt = new(1647f, 514f, 64f);
+                Assert.True(pm.Field.TrySampleBelow(walkwayPt, out FloorSpan walkwaySpan));
+                Assert.Equal(0, walkwaySpan.FloorZ);
+                Assert.True(walkwaySpan.Has(NavContent.Standable));
+
+                Vector3 probePt = new(1647f, 514f, -64f);
                 Assert.True(pm.Field.TrySampleBelow(probePt, out FloorSpan pitSpan));
                 Assert.Equal(-3072, pitSpan.FloorZ);
                 Assert.True(pitSpan.Has(NavContent.Lethal), "Lumia2 pit floor at Z=-3072 must be Lethal");

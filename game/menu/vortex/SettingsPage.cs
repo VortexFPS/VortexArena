@@ -20,8 +20,11 @@ public sealed partial class SettingsPage : VxPage
 
     public static (string, Func<VxPage>)[] Tabs() => Pages.Select((p, i) => (p.Title, (Func<VxPage>)(() => new SettingsPage(i)))).ToArray();
 
-    private readonly int _at;
+    private int _at;
     private readonly List<VxItem> _categories = new();
+    private readonly Dictionary<int, string> _lastLabels = new();
+    private LineEdit _search = null!;
+    private ScrollContainer _categoryScroll = null!;
     private readonly List<VxSettingRow> _rows = new();
     private VxSettingRow? _cur;
     private string _curLabel = "", _find = "";
@@ -44,6 +47,25 @@ public sealed partial class SettingsPage : VxPage
     public SettingsPage(int at) => _at = at;
     public override string Shot => "settings";
 
+    /// <summary>Show another category. One page serves them all: once it is built only the options and the section list
+    /// change, and the category rail, its scroll position and the frame around them stay exactly as they are.</summary>
+    public void SwitchTo(int category)
+    {
+        if (category == _at || category < 0 || category >= Pages.Length) return;
+        _lastLabels[_at] = _curLabel;
+        bool live = !Stale && _categories.Count == Pages.Length;
+        if (live) _categories[_at].Selected = false;
+        _at = category;
+        _curLabel = _lastLabels.GetValueOrDefault(category, "");
+        if (!live) return;                  // built for this category when it is shown
+        Settle();
+        _search.Clear();
+        Fill();
+        _seen = State();
+        ShowPending();
+        _categoryScroll.EnsureControlVisible(_categories[_at]);
+    }
+
     // ------------------------------------------------------------------------------------------------ layout
 
     protected override void Build()
@@ -53,9 +75,9 @@ public sealed partial class SettingsPage : VxPage
         float help = Mathf.Min(452f, total * 0.21f), list = total - CategoryW - RailW - help - Space;
         _categories.Clear();
         var categories = Vx.Col(4f);
-        var search = VxControl.Search(_find, "Find a setting", 0f, t => { _find = t; Fill(); });
-        search.ClearButtonEnabled = true;
-        categories.AddChild(Vx.Pad(search, 16f, 20f, 16f, 18f));
+        _search = VxControl.Search(_find, "Find a setting", 0f, t => { _find = t; Fill(); });
+        _search.ClearButtonEnabled = true;
+        categories.AddChild(Vx.Pad(_search, 16f, 20f, 16f, 18f));
         for (int i = 0; i < Pages.Length; i++)
         {
             int category = i;
@@ -71,13 +93,13 @@ public sealed partial class SettingsPage : VxPage
                 x.Put(Vx.F(60), cy, name, Vx.Face.Display, 21f, ink, x.Size.X - Vx.F(74));
             }, () =>
             {
-                if (category == _at) { search.Clear(); _find = _curLabel = ""; Fill(); }
+                if (category == _at) { _search.Clear(); _find = _curLabel = ""; Fill(); }
                 else Host.Go("settings/" + Pages[category].Title);
             });
             _categories.Add(button);
             categories.AddChild(button);
         }
-        Area(Vx.Scroll(categories), left, SingleTop, null, Bottom, w: CategoryW, fill: Vx.Solid);
+        Area(_categoryScroll = Vx.Scroll(categories), left, SingleTop, null, Bottom, w: CategoryW, fill: Vx.Solid);
         left += CategoryW;
         Area(Vx.Scroll(_rail = Vx.Col(0f)), left, SingleTop, null, Bottom, w: RailW);
         left += RailW;
@@ -255,8 +277,14 @@ public sealed partial class SettingsPage : VxPage
 
     public override void Leave()
     {
-        _find = "";
         Stale = true;                       // the search is gone, and a key may have been set in a dialog
+        Settle();
+    }
+
+    /// <summary>Leaving a category: the search and a window shape nobody applied are dropped, the rest is saved.</summary>
+    private void Settle()
+    {
+        _find = "";
         s_mode = null;
         s_size = null;
         MenuState.SaveUserConfig();

@@ -545,8 +545,11 @@ public static class EntityStateCodec
         // void (invisible projectiles/trails/items on the whole blue side — r16). Velocity wraps at ±4096
         // qu/s, which blaster-class bolt speeds (6000) exceed on EVERY map, sign-flipping the client's
         // between-snapshot extrapolation. Angles stay Low — mod-360 wrapping is safe by construction.
+        // Angles use 16-bit precision (NetPrecision.High = 360/65536 ≈ 0.0055°/step) instead of 8-bit (1.406°):
+        // slowly rotating entities such as ascending respawn ghosts (~5–15°/s) otherwise froze for 10–20 ticks and
+        // jolted by 1.4° on every quantization crossing.
         if ((mask & EntityField.Origin) != 0) w.WriteVector(current.Origin, NetPrecision.Float);
-        if ((mask & EntityField.Angles) != 0) w.WriteAngles(current.Angles, NetPrecision.Low);
+        if ((mask & EntityField.Angles) != 0) w.WriteAngles(current.Angles, NetPrecision.High);
         if ((mask & EntityField.Velocity) != 0) w.WriteVector(current.Velocity, NetPrecision.Float);
         if ((mask & EntityField.Effects) != 0) w.WriteLong(current.Effects);
         if ((mask & EntityField.Colormap) != 0) w.WriteByte(current.Colormap & 0xFF);
@@ -661,7 +664,7 @@ public static class EntityStateCodec
         if ((mask & EntityField.Frame) != 0) s.Frame = r.ReadUShort();
         if ((mask & EntityField.Skin) != 0) s.Skin = r.ReadByte();
         if ((mask & EntityField.Origin) != 0) s.Origin = r.ReadVector(NetPrecision.Float);   // v15: full floats (±4096 wrap fix)
-        if ((mask & EntityField.Angles) != 0) s.Angles = r.ReadAngles(NetPrecision.Low);
+        if ((mask & EntityField.Angles) != 0) s.Angles = r.ReadAngles(NetPrecision.High);    // v42: 16-bit angles (smooth ghost/slow rotation)
         if ((mask & EntityField.Velocity) != 0) s.Velocity = r.ReadVector(NetPrecision.Float); // v15: full floats
         if ((mask & EntityField.Effects) != 0) s.Effects = r.ReadLong();
         if ((mask & EntityField.Colormap) != 0) s.Colormap = r.ReadByte();

@@ -596,7 +596,8 @@ public sealed partial class NetGame : Node3D
     // error-decay window was corrected to one tick) made the prediction-error offset read as already-expired
     // every frame, silently disabling the smoothing. Single advance point keeps the decay clock truthful.
     private float _renderClock;
-    private float _lastSeenServerTime = -1f;
+    private RenderClockSync _clockSync = RenderClockSync.Create();
+    private PerFrameInputPacer _perFramePacer;
 
     // Fixed-timestep input accumulator: real time banked toward whole 1/72 s input ticks (so prediction speed
     // is frame-rate independent). Capped so a frame hitch can't queue a huge input burst (spiral-of-death).
@@ -1987,6 +1988,7 @@ public sealed partial class NetGame : Node3D
             // Before the bridge, which forwards only names the match's store has.
             VortexArena.Engine.Simulation.CvarService.CopyMissingClientSettings(
                 _sharedCvars, _serverWorld.Services.CvarsImpl);
+            CopyCvarIfSet(_sharedCvars, _serverWorld.Services.Cvars, "slowmo");
 
             _sharedCvarBridge = name =>
             {
@@ -6463,7 +6465,7 @@ public sealed partial class NetGame : Node3D
         }
         // #30: same guard for the published client render-time scale — a teardown mid-pause/slowmo must not
         // leave the menu / the next match's visuals frozen at the old factor.
-        VortexArena.Game.Client.ClientRenderTime.Scale = 1f;
+        VortexArena.Game.Client.ClientRenderTime.Reset();
 
         // [T62/T63] Finalize any in-flight demo recording (writes the seek index + patches the duration, so a
         // quit mid-match still leaves a playable file) and release the playback reader's file handle.
@@ -6771,6 +6773,7 @@ public sealed partial class NetGame : Node3D
         // (which ALL CSQC animation reads) by movevars_timescale, so a slowmo/paused sim slows/freezes the
         // client visuals in lockstep instead of leaving them running on wall clock.
         VortexArena.Game.Client.ClientRenderTime.Scale = slowmo;
+        VortexArena.Game.Client.ClientRenderTime.Advance(dt);
 
         // [T63] Replay drive (the two-clock model, spec §3): advance the demo playhead by real time × speed
         // BEFORE the server tick so BuildEntitySet injects the fresh recorded set (the sim/snapshot clock keeps
@@ -7025,61 +7028,24 @@ public sealed partial class NetGame : Node3D
         // cl_netclock_dp5 (parity-audit A/B): 1 = Base's exact boundmode-5 STEPPED law, applied per snapshot
         // arrival below (snap >0.5s / 50% step >0.1s / ±1..2ms creep), free-running at wall rate between
         // snapshots like DP's cl.time += clframetime. 0 (default) = the r16 continuous rate slew here.
-        bool dp5 = _netClockDp5Cv && _netClockSmoothCv;
-        float slew = 0f;
-        if (_lastSeenServerTime >= 0f && _netClockSmoothCv && !dp5)
-            slew = Math.Clamp((_client.LatestServerTime - InterpCushion() - _renderClock) * ClockSlewGain,
-                -ClockSlewMax, ClockSlewMax);
-        _renderClock += dt * slowmo * (1f + slew); // slowmo: stay aligned with the (time-scaled) server clock
-        // DP cl_nettimesyncboundmode invariant (r16 trace finding): the clock must NEVER run past the newest
-        // snapshot — sampling beyond the interp window clamps the two-snapshot lerp at f=1, rendering every
-        // remote entity at its raw newest pose (uninterpolated tick-lumps: the felt combat rubberbanding; the
-        // motion trace measured the clock ~9ms PAST latest on average). Hard upper bound here; the slew/step
-        // above targets InterpCushion() behind (default: a full measured snapshot interval, DP mode-5 parity —
-        // the DP-equivalent bound, since Base's target cl.mtime[1] also sits one interval below its window edge
-        // cl.mtime[0]), so this clamp only engages a full cushion past target. Falling far behind still
-        // hard-snaps via MaxClockResync below.
-        if (_lastSeenServerTime >= 0f && _renderClock > _client.LatestServerTime)
-            _renderClock = _client.LatestServerTime;
-        if (_client.LatestServerTime != _lastSeenServerTime)
+        bool firstSnapshot = _clockSync.Step(
+            dt, slowmo, _client.LatestServerTime,
+            smooth: _netClockSmoothCv,
+            dp5: _netClockDp5Cv,
+            dynamicCushion: _interpCushionCv);
+        float slew = _clockSync.LastSlew;
+        _renderClock = _clockSync.Clock;
+        _snapInterval = _clockSync.SnapInterval;
+        _client.RenderNow = _renderClock;
+        if (firstSnapshot)
         {
-            bool firstSnapshot = _lastSeenServerTime < 0f;
-            // Measured snapshot spacing (DP cl.mtime[0] - cl.mtime[1]): feeds the cl_interp_cushion full-interval
-            // target, which is what lets the cushion GROW when the loaded listen server produces snapshots late.
-            if (!firstSnapshot)
-                _snapInterval = Math.Clamp(_client.LatestServerTime - _lastSeenServerTime, 1f / 72f, 0.1f);
-            _lastSeenServerTime = _client.LatestServerTime;
-            float err = _client.LatestServerTime - _renderClock;
-            if (firstSnapshot || !_netClockSmoothCv)
-                _renderClock = _client.LatestServerTime;
-            else if (dp5)
-            {
-                // Base cl_nettimesyncboundmode 5, verbatim (cl_parse.c:3354-3361), against the cushioned target
-                // (DP's cl.mtime[1]): snap on a discontinuity, halve big errors per snapshot, else creep at
-                // -2ms/+1ms per snapshot (asymmetric: falls behind faster than it catches up — never overshoots).
-                float target = _client.LatestServerTime - InterpCushion();
-                float terr = _renderClock - target;
-                if (MathF.Abs(terr) > 0.5f)
-                    _renderClock = target;
-                else if (MathF.Abs(terr) > 0.1f)
-                    _renderClock += 0.5f * (target - _renderClock);
-                else
-                    _renderClock = Math.Clamp(target, _renderClock - 0.002f * slowmo, _renderClock + 0.001f * slowmo);
-            }
-            else if (MathF.Abs(err) > MaxClockResync)
-                _renderClock = _client.LatestServerTime;
-            // (no per-snapshot step otherwise — the rate slew above owns convergence)
-            _client.RenderNow = _renderClock;
-            if (firstSnapshot)
-            {
-                // Seed the carrier from the server's authoritative owner state so the predictor's first replay
-                // starts at the real spawn.
-                SeedCarrierFromServer();
-                // C5: the camera now has an authoritative owner state to sit at — start placing it (the per-frame
-                // UpdateCamera below is gated on _cameraReady until this runs).
-                _cameraReady = true;
-                UpdateCamera();
-            }
+            // Seed the carrier from the server's authoritative owner state so the predictor's first replay
+            // starts at the real spawn.
+            SeedCarrierFromServer();
+            // C5: the camera now has an authoritative owner state to sit at — start placing it (the per-frame
+            // UpdateCamera below is gated on _cameraReady until this runs).
+            _cameraReady = true;
+            UpdateCamera(dt, slowmo);
         }
 
         if (_client.Accepted)
@@ -7252,7 +7218,7 @@ public sealed partial class NetGame : Node3D
             // converted back into the original frame by ClientNet before sending.
             if (_levelPortalRoll)
             {
-                _viewAngles.Z = Mathf.MoveToward(_viewAngles.Z, 0f, 360f * dt);
+                _viewAngles.Z = Mathf.MoveToward(_viewAngles.Z, 0f, 360f * dt * slowmo);
                 _levelPortalRoll = _viewAngles.Z != 0f;
             }
             NVec3? fixAngle = _client.ConsumeFixAngle();
@@ -7290,7 +7256,7 @@ public sealed partial class NetGame : Node3D
                 _render.SuppressOwnFireEffects = _predictFire;
                 _render.LocalHostPlayer = LocalServerPlayer;
             }
-            UpdateLocalFireFeedback(dt);
+            UpdateLocalFireFeedback(dt * slowmo);
 
             // Input cadence. The client tells the server which mode it's in (PerFrameInput rides the input-frame
             // header) so the two ends agree without a shared cvar store. Cached value still A/B-toggles
@@ -7315,33 +7281,22 @@ public sealed partial class NetGame : Node3D
             using (VortexArena.Game.Client.FrameProfiler.Scope("ng.input"))
             if (_perFrameInput)
             {
-                // PATH A — BASE-FAITHFUL variable-dt local prediction (Xonotic Base's default, Movetype_Physics_
-                // NoMatchTicrate): step the LOCAL player ONCE per RENDER frame at the real (clamped) frame dt, so the
-                // predicted origin lands at the EXACT render time. It then advances smoothly at ANY fps with no fixed
-                // 1/72 tick boundary to alias against the display rate — that aliasing was the bhop "lurch" the
-                // earlier fixed-tick attempt introduced (Base never had it; cf. cl_input.c CL_ClientMovement /
-                // cl.cmd.frametime, and the bhop-candidates-vs-base analysis). The physics is frametime-independent
-                // (half-step Verlet gravity → dt-invariant apex; verified by MovementTimingTests Phase1), so variable
-                // dt does not distort the arc; only the landing tick carries the tiny ±dt quantization Base accepts.
-                // A long frame is hard-capped (spiral guard) and split into <= MaxSubStepDt chunks so one huge step
-                // can't tunnel collisions (DP splits moves > 0.05 s). Transmit is rate-gated in ClientNet
-                // (InputSendInterval ~ 1/72 = DP cl_netfps) so a high-fps client predicts every frame WITHOUT
-                // flooding the server. _inputAccum is unused here (no tick draining) — zeroed so the legacy sub-tic
-                // extrapolation term is inert (the eye is already at exact render time, nothing to extrapolate).
-                _inputAccum = 0f;
-                float frameDt = dt * slowmo;
-                if (frameDt > MaxInputFrameDt) frameDt = MaxInputFrameDt; // spiral guard: cap a multi-100ms hitch
-                while (frameDt > 1e-5f)
+                // PATH A — BASE-FAITHFUL variable-dt local prediction paced via PerFrameInputPacer:
+                // accumulates dt * slowmo and emits commands only once >= PerFrameInputPacer.MinCommandDt (0.5 ms),
+                // matching ServerNet's clamp so >200 fps under slowmo never diverges from server authority or wraps
+                // PredictionBuffer. Any leftover sub-0.5 ms remainder rides _inputAccum for smooth eye extrapolation.
+                _perFramePacer.Accumulate(dt, slowmo);
+                while (_perFramePacer.TryTakeStep(out float sub))
                 {
-                    float sub = frameDt > MaxSubStepDt ? MaxSubStepDt : frameDt; // collision-stable sub-step split
                     _inputDeltaTime = sub;
                     _client.SendInput(_renderClock);
                     ConsumePredictedFixAngle();
-                    frameDt -= sub;
                 }
+                _inputAccum = _perFramePacer.Remainder;
             }
             else
             {
+                _perFramePacer.Reset();
                 // LEGACY fixed-timestep: emit exactly one InputCommand per 1/72 s of REAL time, independent of the
                 // display frame rate (DeltaTime = TicRate), so the server advances this player at true wall-clock
                 // speed. Accumulate real delta and drain it in fixed quanta; cap the backlog so a hitch can't
@@ -7529,7 +7484,7 @@ public sealed partial class NetGame : Node3D
         else if (_cameraReady && _spectatorCam is null)
         {
             using (VortexArena.Game.Client.FrameProfiler.Scope("ng.camera"))
-                UpdateCamera(dt);
+                UpdateCamera(dt, slowmo);
         }
 
         UpdateLocalDebugLabels(_renderClock, slowmo > 0f);
@@ -18359,10 +18314,11 @@ public sealed partial class NetGame : Node3D
     private (NVec3 Origin, NVec3 Angles)? MapCamera(NVec3 origin)
         => _client?.ActiveViewLocation?.ResolveCamera(origin, ref _viewLocationYaw);
 
-    private void UpdateCamera(float dt = 0f)
+    private void UpdateCamera(float dt = 0f, float slowmo = 1f)
     {
         if (_client is null || _camera is null)
             return;
+        float dtSim = dt * slowmo;
         _chaseAim = null; // set again below, and only by the player's own shoulder camera
 
         // Dev/CI --observe: pin the camera at the fixed Quake-space point/angles (ObserverCamera), ignoring
@@ -18424,7 +18380,7 @@ public sealed partial class NetGame : Node3D
                     ? _client.SpectatingNetId : 0, _cvExteriorModel);
             if (_client.NoLerp)
                 _specAngForId = 0; // Re-seed the angle smoother when interpolation is re-enabled.
-            NVec3 viewAngles = _client.NoLerp ? specAng : SmoothSpectateAngles(specAng, dt);
+            NVec3 viewAngles = _client.NoLerp ? specAng : SmoothSpectateAngles(specAng, dtSim);
             if (_spectateViewSmoother.Update(
                     _client.SpectatingNetId,
                     specOrg,
@@ -18432,7 +18388,7 @@ public sealed partial class NetGame : Node3D
                     specVel,
                     specOnGround,
                     specTeleported,
-                    dt))
+                    dtSim))
             {
                 _viewModel?.NotifyTeleported();
             }
@@ -18506,7 +18462,7 @@ public sealed partial class NetGame : Node3D
         // The camera follows the body of the dead player, which tumbles and slides in the server's steps.
         if (!localDead) _deadView = null;
         else predicted = (_deadView = _deadView is { } was && NVec3.DistanceSquared(was, predicted) < 250f * 250f
-            ? NVec3.Lerp(was, predicted, 1f - MathF.Exp(-dt / 0.07f)) : predicted).Value;
+            ? NVec3.Lerp(was, predicted, 1f - MathF.Exp(-dtSim / 0.07f)) : predicted).Value;
 
         // cl_movement_smoothing_faithful (default 1): route the view smoothing through the FAITHFUL Base algorithm
         // (CSQCPlayer_ApplySmoothing — bound()-based stairsmoothz glide + viewheightavg eye-height blend, error
@@ -18545,7 +18501,7 @@ public sealed partial class NetGame : Node3D
                     teleported = true;
             }
             VortexArena.Net.FaithfulViewSmoothing.Result r =
-                _faithfulSmoothing.Apply(predicted.Z, dt, onground, eyeOfsZ, teleported);
+                _faithfulSmoothing.Apply(predicted.Z, dtSim, onground, eyeOfsZ, teleported);
             predicted.Z = r.StairZ;
             eyeOfsZ = r.ViewHeightZ;
         }
@@ -18558,7 +18514,7 @@ public sealed partial class NetGame : Node3D
                 stepHeight:  CvarOr(cv, "sv_stepheight", 31f),
                 snapSpeed:   CvarOr(cv, "cl_stairsmooth_snapspeed", 30f),
                 catchupTime: CvarOr(cv, "cl_stairsmooth_catchuptime", 0.1f));
-            predicted.Z -= _client.PredictedStairOffset(dt);
+            predicted.Z -= _client.PredictedStairOffset(dtSim);
         }
 
         var st = new Client.FirstPersonView.ViewState
@@ -18630,7 +18586,9 @@ public sealed partial class NetGame : Node3D
             bool posed = showLocalBody || (!IsLocalObserving && _cvExteriorModel > 0);
             _entityView.ShowLocalBody = posed;
             _entityView.LocalBodyOrigin = !localDead && posed ? predicted : null;
+            _entityView.LocalCarrierOrigin = !localDead && !IsLocalObserving ? predicted : null;
             _entityView.LocalBodyAngles = _viewAngles;
+            _entityView.LocalBodyDucked = _carrier?.IsDucked ?? false;
         }
         _render?.SetViewedFirstPerson(!IsLocalObserving && !showLocalBody ? _client.LocalNetId : 0, _cvExteriorModel);
     }
@@ -18644,9 +18602,13 @@ public sealed partial class NetGame : Node3D
     }
 
     /// <summary>The active slowmo / host_timescale the client scales its time accumulators (input cadence + render
-    /// clock) by, so it stays in lockstep with the server's <c>SimulationLoop.TimeScale</c>. Listen server: the
-    /// shared <c>slowmo</c> cvar. (Remote-client replication of slowmo is a follow-up.) 1 = real time, clamped &gt;= 0.</summary>
-    private static float ResolveTimeScale() => ServerNet.ResolveSlowmo(Api.Cvars);
+    /// clock + visual drivers) by, so it stays in lockstep with the server's <c>SimulationLoop.TimeScale</c>.
+    /// Listen server: the live server store; remote client: the replicated <see cref="ClientNet.ServerTimeScale"/>.
+    /// 1 = real time, clamped &gt;= 0.</summary>
+    private float ResolveTimeScale()
+        => _serverWorld is not null
+            ? ServerNet.ResolveSlowmo(_serverWorld.Services.Cvars)
+            : (_client?.ServerTimeScale ?? ServerNet.ResolveSlowmo(Api.Cvars));
 
     /// <summary>SUPERCONTENTS at the FINAL render origin this frame — read back from the shared view after
     /// <see cref="UpdateCamera"/> ran (QC pointcontents(view_origin) at the pulled-back cam during a chase). A
@@ -18764,10 +18726,7 @@ public sealed partial class NetGame : Node3D
             return null;
         if (netId == _client.LocalNetId)
             return _client.PredictedOrigin;
-        float sampleTime = _client.TryGetRemoteState(netId, out NetEntityState s)
-            && s.Kind is NetEntityKind.Player or NetEntityKind.Body
-            ? _client.PlayerRenderTime : _client.LatestServerTime;
-        if (_client.SampleRemote(netId, sampleTime, out NVec3 origin, out _))
+        if (_client.SampleRemote(netId, _client.PlayerRenderTime, out NVec3 origin, out _))
             return origin;
         return null;
     }

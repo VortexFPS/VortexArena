@@ -226,7 +226,9 @@ public partial class EntityNode : Node3D, IEntityPresence
         // client time so a class bobs in phase, matching QC's anim_start_time == 0 path.
         if (Entity.ItemAnimate != 0 && !HoldStill)
         {
-            float time = Api.Services is not null ? Api.Clock.Time : 0f;
+            float time = VortexArena.Game.Client.ClientRenderTime.Clock > 0f
+                ? VortexArena.Game.Client.ClientRenderTime.Clock
+                : (Api.Services is not null ? Api.Clock.Time : 0f);
             (float bobHeight, float yawSpinDeg) = ItemBobAnim.Sample(Entity.ItemAnimate, time);
             position.Y += bobHeight; // Quake +Z (up) maps to Godot +Y under ToGodot=(x,z,-y)
             yawDeg += yawSpinDeg;
@@ -237,7 +239,9 @@ public partial class EntityNode : Node3D, IEntityPresence
         // a full 360°). Keys-only in all of Base; carried as a render-only bool on the shared edict.
         if (Entity.ModelSpinRotate)
         {
-            float time = Api.Services is not null ? Api.Clock.Time : 0f;
+            float time = VortexArena.Game.Client.ClientRenderTime.Clock > 0f
+                ? VortexArena.Game.Client.ClientRenderTime.Clock
+                : (Api.Services is not null ? Api.Clock.Time : 0f);
             yawDeg += 100f * (time % 3.6f);
         }
 

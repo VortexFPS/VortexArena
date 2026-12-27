@@ -666,6 +666,14 @@ public sealed class ServerNet : IDisposable
                 using (Prof.Sample("net.send")) EncodeGameState(); // → SendPacket stages (OnSimWorker)
             System.Threading.Interlocked.Exchange(ref _pendingBroadcastFlag, 1); // flush/master cadence signal
         }
+        else if (_world.Simulation.TimeScale != _lastSentTimeScale)
+        {
+            // slowmo changed while 0 ticks ran (e.g. slowmo 0 pause or between slowed ticks): push MatchState
+            // immediately so remote clients adopt the new timescale without waiting for a sim tick.
+            lock (_simGate)
+                SendMatchState();
+            System.Threading.Interlocked.Exchange(ref _pendingBroadcastFlag, 1);
+        }
     }
 
     /// <summary>MAIN thread (threaded path): pure Godot transport work, NO sim gate anywhere on the common
@@ -994,9 +1002,17 @@ public sealed class ServerNet : IDisposable
         // the world is identical to the last broadcast: re-encoding a duplicate snapshot per peer is pure waste.
         // Sending at the sim rate (DP networks at sys_ticrate, not the render rate) also lets a 0-tick frame
         // after a hitch recover a frame sooner. Events/minigame state are only produced inside a tick.
+        bool pushedSlowmo = false;
         using (Prof.Sample("net.send"))
-        if (worldAdvanced)
-            EncodeGameState();
+        {
+            if (worldAdvanced)
+                EncodeGameState();
+            else if (_world.Simulation.TimeScale != _lastSentTimeScale)
+            {
+                SendMatchState();
+                pushedSlowmo = true;
+            }
+        }
 
         // Master-server registration: answer browser probes + re-heartbeat periodically. Variance program WS4:
         // not every render frame — at 144+ fps ~2/3 of frames run 0 ticks and polling the master socket on each
@@ -1016,7 +1032,7 @@ public sealed class ServerNet : IDisposable
         // Variance program WS4: only on tick frames — snapshots/bundles are only queued when the world advanced,
         // so a 0-tick flush had nothing to push; the rare 0-tick queued reply (a handshake accept from this
         // frame's TransportReceive) departs on the NEXT frame's Poll (enet service sends too) — ≤1 render frame.
-        if (worldAdvanced)
+        if (worldAdvanced || pushedSlowmo)
             using (Prof.Sample("net.flush")) _transport.Flush();
     }
 
@@ -2010,11 +2026,13 @@ public sealed class ServerNet : IDisposable
         int MonstersKilled,
         int SecretsTotal,
         int SecretsFound,
-        ulong MapWeapons);
+        ulong MapWeapons,
+        int TimeScaleBits);
 
     private readonly record struct ItemsTimeKey(bool Valid, int Tier, bool SendFull, int Count, ulong TableHash);
 
     private float _nextMatchStateSend;
+    private float _lastSentTimeScale = float.NaN;
     private MatchStateKey _lastMatchStateKey;
     private Func<Player, int>? _countLiveMinesDelegate;
 
@@ -2053,6 +2071,7 @@ public sealed class ServerNet : IDisposable
         int secretsTotal = MapObjectsState.SecretsTotal;
         int secretsFound = MapObjectsState.SecretsFound;
         ulong mapWeapons = _world.MapWeaponBits;
+        float timeScale = ResolveSlowmo(_world.Services.Cvars);
 
         var key = new MatchStateKey(
             Valid: true,
@@ -2068,10 +2087,12 @@ public sealed class ServerNet : IDisposable
             MonstersKilled: monstersKilled,
             SecretsTotal: secretsTotal,
             SecretsFound: secretsFound,
-            MapWeapons: mapWeapons);
+            MapWeapons: mapWeapons,
+            TimeScaleBits: BitConverter.SingleToInt32Bits(timeScale));
         if (key == _lastMatchStateKey && _world.Time < _nextMatchStateSend)
             return;
         _lastMatchStateKey = key;
+        _lastSentTimeScale = timeScale;
         _nextMatchStateSend = _world.Time + 1f;
 
         _scratchWriter.Reset();
@@ -2093,6 +2114,7 @@ public sealed class ServerNet : IDisposable
         _scratchWriter.WriteLong(secretsFound);
         _scratchWriter.WriteULong((uint)mapWeapons);
         _scratchWriter.WriteULong((uint)(mapWeapons >> 32));
+        _scratchWriter.WriteFloat(timeScale);
 
         foreach (PeerState st in _peers.Values)   // real network peers (matches BroadcastSnapshots; excludes bots)
             if (st.Accepted && st.Player is not null)
@@ -3098,8 +3120,8 @@ public sealed class ServerNet : IDisposable
     // stamping it (NetGame.MinInputDt/MaxInputDt) so re-clamping here is a no-op for an honest client and keeps
     // client prediction in lockstep; it only tames a buggy/cheating client. The per-tick budget caps how much
     // simulated time one server tick may drain (drain the rest next tick) so a flooded queue can't fast-forward.
-    private const float PerFrameMinCommandDt = 0.0005f;
-    private const float PerFrameMaxCommandDt = 0.05f;
+    private const float PerFrameMinCommandDt = PerFrameInputPacer.MinCommandDt;
+    private const float PerFrameMaxCommandDt = PerFrameInputPacer.MaxSubStepDt;
     // Diagnostic counters surfaced by net_input_trace (see NetGame [nettrace]). Cumulative, all peers: DbgRecv =
     // input commands deserialized off the wire; DbgEnqueued = passed the seq-dedup into a per-peer queue; DbgBatch =
     // drained into a movement batch. recv≫enq ⇒ heavy redundancy or dup; enq≫batch ⇒ queue not draining. Single

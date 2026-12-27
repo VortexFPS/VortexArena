@@ -619,7 +619,8 @@ public sealed class ViewEntityRenderer
     /// </summary>
     public void Process()
     {
-        float dt = (float)(GodotObject.IsInstanceValid(_render) ? _render.GetProcessDeltaTime() : 0.0);
+        float dt = ClientRenderTime.ScaleDelta(
+            (float)(GodotObject.IsInstanceValid(_render) ? _render.GetProcessDeltaTime() : 0.0));
         foreach (var (owner, held) in _held)
         {
             held.Flash.Tick(dt);

@@ -83,7 +83,7 @@ public sealed partial class PostProcessOverlay : CanvasLayer
             return;
         }
 
-        _clock += (float)delta;
+        _clock += ClientRenderTime.ScaleDelta((float)delta);
 
         ViewEffects? ve = ViewEffects.ActiveInstance;
         float damageFlash = ve?.DamageFlash ?? 0f;

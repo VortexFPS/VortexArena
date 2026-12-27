@@ -517,6 +517,7 @@ public sealed class ClientNet : IDisposable
         QuickMenuFile = "";
         ScoreboardIgnores = new HashSet<int>();
         HasMatchState = false;
+        ServerTimeScale = 1f;
         MapStats = default;
         MapWeaponBits = 0;
         RejectReason = null; // fresh session: clear any prior reject so a reconnect isn't born "failed"
@@ -743,7 +744,7 @@ public sealed class ClientNet : IDisposable
         bool important = cmd.Impulse != 0 || (ImmediateButtons && cmd.Buttons != _lastSentButtons);
         // Never let more commands pile up than one datagram can carry: transmit early instead of stranding them.
         bool tailFull = _pushedSinceSend >= MaxCommandsPerDatagram - DropMargin;
-        if (important || tailFull || InputSendInterval <= 0f || now - _lastInputSend >= InputSendInterval)
+        if (important || tailFull || InputSendInterval <= 0f || now < _lastInputSend || now - _lastInputSend >= InputSendInterval)
         {
             // NO COMMAND IS EVER STRANDED. The tail must span every command pushed since the last datagram, not
             // a fixed "one tick's worth" — because each command carries its OWN DeltaTime and the server
@@ -992,6 +993,11 @@ public sealed class ClientNet : IDisposable
 
     public ulong MapWeaponBits { get; private set; }
 
+    /// <summary>Authoritative server <c>slowmo</c> / <c>host_timescale</c> factor replicated via
+    /// <see cref="NetControl.MatchState"/> so remote clients stay in lockstep on interpolation, prediction,
+    /// and visual animation speed. Defaults to 1 (real time).</summary>
+    public float ServerTimeScale { get; private set; } = 1f;
+
     private void HandleMatchState(ref BitReader r)
     {
         float gameStart = r.ReadFloat();
@@ -1013,6 +1019,12 @@ public sealed class ClientNet : IDisposable
         MapWeaponBits = r.Remaining >= 2 * sizeof(uint)
             ? r.ReadULong() | ((ulong)r.ReadULong() << 32)
             : 0;
+        if (r.Remaining >= sizeof(float))
+        {
+            float ts = r.ReadFloat();
+            if (!r.BadRead && float.IsFinite(ts) && ts >= 0f)
+                ServerTimeScale = ts;
+        }
         MatchStartTime = gameStart;
         MatchTimeLimit = timeLimit;
         MatchWarmup = warmup;
@@ -1603,7 +1615,7 @@ public sealed class ClientNet : IDisposable
     {
         if (!Accepted)
             return;
-        if (!_replicateSendAll && now < _nextReplicateTime)
+        if (!_replicateSendAll && now < _nextReplicateTime && _nextReplicateTime - now < 5f)
             return;
         bool sendAll = _replicateSendAll;
         _replicateSendAll = false;

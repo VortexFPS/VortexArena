@@ -126,7 +126,9 @@ public sealed partial class ClientEntityView : Node
     internal Func<int, bool>? LocalBgmModel { get; set; }
     internal bool ShowLocalBody { get; set; }
     internal NVec3? LocalBodyOrigin { get; set; }
+    internal NVec3? LocalCarrierOrigin { get; set; }
     internal NVec3 LocalBodyAngles { get; set; }
+    internal bool LocalBodyDucked { get; set; }
     private float? _attachedDamageMatchStart;
 
     public ClientEntityView(ClientNet net, ClientWorld render)
@@ -162,10 +164,10 @@ public sealed partial class ClientEntityView : Node
             _attachedDamageMatchStart = _net.MatchStartTime;
         }
 
-        // Player poses move between snapshots on the same clock as their action clips.
-        // Keep non-player entities on their original snapshot timing.
-        float PoseTime(NetEntityKind kind) => kind is NetEntityKind.Player or NetEntityKind.Body
-            ? _net.PlayerRenderTime : _net.LatestServerTime;
+        // Interpolate all non-projectile entities on the unified presentation clock (PlayerRenderTime) so players,
+        // ascending bodies/ghosts, dropped flags/keys/balls, movers, and gibs glide smoothly between snapshots at
+        // full render framerate (including under slowmo). Projectiles and NadeOrbs still override with raw s.Origin.
+        float renderTime = _net.PlayerRenderTime;
         float animationDelta = ClientRenderTime.ScaleDelta((float)delta);
         _iconTime += animationDelta;
 
@@ -193,7 +195,7 @@ public sealed partial class ClientEntityView : Node
                 if (LocalBgmModel?.Invoke(id) == true || !_net.TryGetRemoteState(id, out NetEntityState s))
                     continue;
 
-                if (!_net.SampleRemote(id, PoseTime(s.Kind), out NVec3 origin, out NVec3 angles, out NVec3 lean))
+                if (!_net.SampleRemote(id, renderTime, out NVec3 origin, out NVec3 angles, out NVec3 lean))
                 {
                     origin = s.Origin;
                     angles = s.Angles;
@@ -205,7 +207,7 @@ public sealed partial class ClientEntityView : Node
                 if (s.Kind == NetEntityKind.Nameplate)
                     continue;
                 _seen.Add(id);
-                ApplyLocalCarriedFlagAttachment(in s, ref origin, ref angles);
+                ApplyCarriedItemAttachment(in s, renderTime, ref origin, ref angles);
                 if (!TrySkipUnchangedStaticItem(id, in s, origin, angles))
                 {
                     _dynamicIds.Add(id);
@@ -236,13 +238,13 @@ public sealed partial class ClientEntityView : Node
                 int id = _dynamicIds[i];
                 if (!_net.TryGetRemoteState(id, out NetEntityState s))
                     continue;
-                if (!_net.SampleRemote(id, PoseTime(s.Kind), out NVec3 origin, out NVec3 angles, out NVec3 lean))
+                if (!_net.SampleRemote(id, renderTime, out NVec3 origin, out NVec3 angles, out NVec3 lean))
                 {
                     origin = s.Origin;
                     angles = s.Angles;
                     lean = s.Lean;
                 }
-                ApplyLocalCarriedFlagAttachment(in s, ref origin, ref angles);
+                ApplyCarriedItemAttachment(in s, renderTime, ref origin, ref angles);
                 DriveEntity(id, s, origin, angles, lean, animationDelta);
             }
 
@@ -262,29 +264,57 @@ public sealed partial class ClientEntityView : Node
         || (s.Kind == NetEntityKind.Generic && s.ObjState == 0 && s.Velocity == NVec3.Zero && s.Frame == 0);
 
     /// <summary>
-    /// Smoothly attach a CTF flag carried by the local player onto the local predicted player pose
-    /// (instead of lagging behind on the interpolated server snapshot, eliminating 3rd-person &amp; reflection jitter).
-    /// Leaves vehicle-mounted flags on their server cockpit pose.
+    /// Smoothly anchor any carried objective item (Key Hunt keys, CTF flags, Keepaway/TeamKeepaway balls, Nexball
+    /// basketball, or generic player-owned items) onto its carrier's live rendered transform — local predicted pose
+    /// for the local player (1P &amp; 3P), or exact interpolated pose at <paramref name="renderTime"/> for remote
+    /// carriers — eliminating snapshot lag, 20 Hz orbit jitter, and carrier/item clock skew.
     /// </summary>
-    private void ApplyLocalCarriedFlagAttachment(in NetEntityState s, ref NVec3 origin, ref NVec3 angles)
+    private void ApplyCarriedItemAttachment(in NetEntityState s, float renderTime, ref NVec3 origin, ref NVec3 angles)
     {
-        if (s.Kind != NetEntityKind.Item || s.Owner == 0 || s.Owner != _net.LocalNetId)
-            return;
-        if (_net.IsObserving || _net.SpectatingNetId != 0 || _net.Health <= 0)
-            return;
-        if (_net.LocalState is not { Kind: NetEntityKind.Player } local || local.VehicleView.VehKind != 0)
+        if (s.Kind != NetEntityKind.Item || s.Owner == 0)
             return;
 
         string modelPath = s.Model;
         if (string.IsNullOrEmpty(modelPath) && s.ModelIndex != 0 && ResolveModelIndex is not null)
             modelPath = ResolveModelIndex(s.ModelIndex).Model;
-        if (!CtfFlagAttachment.IsCtfFlagModel(modelPath))
+        CarriedItemKind kind = CarriedItemAttachment.ClassifyModel(modelPath);
+        if (kind == CarriedItemKind.None)
             return;
 
-        NVec3 carrierOrigin = LocalBodyOrigin ?? _net.PredictedOrigin;
-        float carrierYaw = LocalBodyOrigin.HasValue ? LocalBodyAngles.Y : local.Angles.Y;
-        CtfFlagAttachment.ComputeCarriedPose(
-            carrierOrigin, carrierYaw, CtfFlagAttachment.DefaultCarryOffset, out origin, out angles);
+        float dtFromSnapshot = renderTime - _net.LatestServerTime;
+
+        if (s.Owner == _net.LocalNetId)
+        {
+            if (_net.IsObserving || _net.SpectatingNetId != 0 || _net.Health <= 0)
+                return;
+            if (_net.LocalState is not { Kind: NetEntityKind.Player } local)
+                return;
+
+            NVec3 carrierOrigin = LocalCarrierOrigin ?? LocalBodyOrigin ?? _net.PredictedOrigin;
+            NVec3 carrierAngles = LocalCarrierOrigin.HasValue || LocalBodyOrigin.HasValue ? LocalBodyAngles : local.Angles;
+            bool inVehicle = local.VehicleView.VehKind != 0;
+            bool crouched = LocalBodyDucked || (local.Flags & NetEntityFlags.Crouched) != 0;
+            CarriedItemAttachment.TryComputeCarriedPose(
+                kind, s.Origin, local.Origin, carrierOrigin, carrierAngles,
+                inVehicle, crouched, dtFromSnapshot, ref origin, ref angles);
+            return;
+        }
+
+        if (!_net.TryGetRemoteState(s.Owner, out NetEntityState carrierState)
+            || carrierState.Kind != NetEntityKind.Player
+            || (carrierState.Flags & NetEntityFlags.Dead) != 0)
+            return;
+
+        if (!_net.SampleRemote(s.Owner, renderTime, out NVec3 remoteOrigin, out NVec3 remoteAngles, out _))
+        {
+            remoteOrigin = carrierState.Origin;
+            remoteAngles = carrierState.Angles;
+        }
+        bool remoteInVehicle = carrierState.VehicleView.VehKind != 0;
+        bool remoteCrouched = (carrierState.Flags & NetEntityFlags.Crouched) != 0;
+        CarriedItemAttachment.TryComputeCarriedPose(
+            kind, s.Origin, carrierState.Origin, remoteOrigin, remoteAngles,
+            remoteInVehicle, remoteCrouched, dtFromSnapshot, ref origin, ref angles);
     }
 
     private static bool MatchesStaticCache(in StaticItemCache c, in NetEntityState s, NVec3 origin, NVec3 angles)
@@ -460,8 +490,10 @@ public sealed partial class ClientEntityView : Node
         e.ItemAnimate = (s.Flags & NetEntityFlags.ItemAnimate1) != 0 ? (byte)1
                       : (s.Flags & NetEntityFlags.ItemAnimate2) != 0 ? (byte)2 : (byte)0;
         e.ItemNoSimple = (s.Flags & NetEntityFlags.NoSimpleItem) != 0;
+        bool isLocalPredicted = id == _net.LocalNetId && LocalBodyOrigin.HasValue;
         // QC FL_DUCKED: a remote player's crouch drives LocomotionBlend (duck legs) + the lowered hull/nameplate.
-        e.IsDucked = (s.Flags & NetEntityFlags.Crouched) != 0;
+        // For the local predicted 3P body, use live predicted crouch so slowmo doesn't lag 139ms behind prediction.
+        e.IsDucked = isLocalPredicted ? LocalBodyDucked : (s.Flags & NetEntityFlags.Crouched) != 0;
         // QC IT_USING_JETPACK (common/physics/player.qc:878): a firing jetpack → the client derives
         // csqcmodel_modelflags |= MF_ROCKET, which drives the looping jetpack-fly sound + rocket trail. Carried on
         // the proxy so ClientWorld's effects pass can compose the per-player MF_ROCKET forced appearance.
@@ -469,8 +501,10 @@ public sealed partial class ClientEntityView : Node
         // QC FL_ONGROUND: the skeletal PlayerModel's LocomotionBlend.SelectLegs picks the JUMP clip whenever the
         // player is airborne — so without copying the networked on-ground flag onto the proxy (Entity.OnGround is
         // derived from EntFlags.OnGround), every remote player reads as in-air and is frozen in the jump pose
-        // (the "bot doesn't animate" bug). Mirror it here so run/walk/idle/jump are selected correctly.
-        if ((s.Flags & NetEntityFlags.OnGround) != 0) e.Flags |= EntFlags.OnGround;
+        // (the "bot doesn't animate" bug). For the local predicted 3P body, mirror PredictedOnGround so jumps and
+        // landings don't contradict PredictedOrigin/PredictedVelocity for an entire server tick under slowmo.
+        bool onGround = isLocalPredicted ? _net.PredictedOnGround : (s.Flags & NetEntityFlags.OnGround) != 0;
+        if (onGround) e.Flags |= EntFlags.OnGround;
         else e.Flags &= ~EntFlags.OnGround;
         // QC csqcmodel_isdead: a corpse plays the death animation (LocomotionBlend.Dead). PlayerModel.Pose also
         // checks Health, but the proxy carries no MaxHealth, so drive the dead state straight off the networked

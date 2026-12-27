@@ -33,6 +33,10 @@ public static class Breakable
 
     private static bool _hooked;
 
+    /// <summary>True when <paramref name="mdlDead"/> names a real wreck model (non-empty and not <c>"none"</c>).</summary>
+    public static bool HasDeadModel(string? mdlDead)
+        => !string.IsNullOrEmpty(mdlDead) && !string.Equals(mdlDead, "none", System.StringComparison.OrdinalIgnoreCase);
+
     /// <summary><c>spawnfunc(func_breakable)</c> / <c>spawnfunc(misc_breakablemodel)</c>.</summary>
     public static void BreakableSetup(Entity this_)
     {
@@ -83,6 +87,9 @@ public static class Breakable
         // QC: this.reset = func_breakable_reset — re-arm on a round/match restart (fired by ResetMapObjects).
         this_.Reset = BreakableReset;
 
+        // Save the live model before BreakableReset so BehaveDestroyed/BehaveRestore can swap mdl_dead cleanly.
+        this_.BreakableLiveModel = this_.Model;
+
         // reset to the starting look/behavior.
         BreakableReset(this_);
     }
@@ -110,18 +117,27 @@ public static class Breakable
         this_.MoverState = StateAlive;
         this_.DeadState = DeadFlag.No;
         this_.Solid = Solid.Bsp;
+        if (!string.IsNullOrEmpty(this_.BreakableLiveModel) && this_.Model != this_.BreakableLiveModel)
+        {
+            this_.Model = this_.BreakableLiveModel;
+            if (Api.Services is not null)
+                Api.Entities.SetModel(this_, this_.Model);
+        }
         if ((this_.SpawnFlags & NoDamage) == 0)
             this_.TakeDamage = DamageMode.Aim;
         MapMover.SetOrigin(this_, this_.Origin); // relink
     }
 
-    /// <summary>QC <c>func_breakable_behave_destroyed</c>: mark broken, non-solid, not damageable.</summary>
+    /// <summary>QC <c>func_breakable_behave_destroyed</c>: mark broken, non-solid, not damageable, and swap to
+    /// <c>mdl_dead</c> when a valid wreck model is authored (keeping the live hull bounds intact for RestoreSelf).</summary>
     private static void BehaveDestroyed(Entity this_)
     {
         this_.Health = this_.MaxHealthMover;
         this_.TakeDamage = DamageMode.No;
         this_.MoverState = StateBroken;
         this_.Solid = Solid.Not;
+        if (HasDeadModel(this_.MdlDead))
+            this_.Model = this_.MdlDead;
         MapMover.SetOrigin(this_, this_.Origin); // unlink as a solid
     }
 

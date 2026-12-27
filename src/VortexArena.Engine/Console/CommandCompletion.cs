@@ -115,13 +115,19 @@ public sealed class CommandCompletion
         string token = line[pos..caret];
         string tail = line[caret..];        // chars after the cursor, restored onto the end (DP's s2)
 
-        // ---- argument completion: are we on the token right after the command name? ----
+        // ---- argument completion: first or second argument of commands with known argument catalogs ----
         int space = line.IndexOf(' ', StringComparison.Ordinal);
         if (space >= 0 && pos == space + 1)
         {
             string command = line[..space];
             if (TryCompleteArgument(command, token, head, tail, out CompletionOutcome argResult))
                 return argResult;
+        }
+        else if (space >= 0 && pos > space + 1)
+        {
+            string command = line[..space];
+            if (TryCompleteSecondArgument(command, line[(space + 1)..pos].Trim(), token, head, tail, out CompletionOutcome secondResult))
+                return secondResult;
         }
 
         // ---- generic: commands, then variables, then aliases (DP's three Cmd_/Cvar_Complete* passes) ----
@@ -240,7 +246,13 @@ public sealed class CommandCompletion
     // =============================================================================================
 
     /// <summary>Commands DP map-completes without needing a <c>con_completion_*</c> cvar.</summary>
-    private static readonly string[] AlwaysMapCommands = { "map", "changelevel", "devmap" };
+    private static readonly string[] AlwaysMapCommands = { "map", "changelevel", "devmap", "chmap" };
+
+    /// <summary>Subcommands of <c>maplist</c> offered on Tab completion.</summary>
+    private static readonly string[] MaplistSubcommands = { "add", "cleanup", "list", "remove", "show", "shuffle" };
+
+    /// <summary>Team targets offered on Tab completion for <c>team</c> / <c>selectteam</c>.</summary>
+    private static readonly string[] TeamTargets = { "auto", "blue", "pink", "red", "spec", "yellow" };
 
     /// <summary>Commands whose first argument is a key name. A port addition: DP has no key completion, and its
     /// generic fallback matches <c>MOUSE1</c> against cvar names, which never hits.</summary>
@@ -250,6 +262,19 @@ public sealed class CommandCompletion
         out CompletionOutcome result)
     {
         result = default;
+
+        if (command.Equals("maplist", StringComparison.OrdinalIgnoreCase))
+        {
+            result = CompleteFromList(MaplistSubcommands, token, head, tail, "subcommand");
+            return true;
+        }
+
+        if (command.Equals("team", StringComparison.OrdinalIgnoreCase)
+            || command.Equals("selectteam", StringComparison.OrdinalIgnoreCase))
+        {
+            result = CompleteFromList(TeamTargets, token, head, tail, "team");
+            return true;
+        }
 
         // DP: `set con_completion_<command> "<patterns>"`; the literal "map" means map names.
         string patterns = _cvars.GetString("con_completion_" + command);
@@ -275,6 +300,21 @@ public sealed class CommandCompletion
         }
 
         return false;   // no argument rule — fall through to generic name completion
+    }
+
+    private bool TryCompleteSecondArgument(string command, string firstArg, string token, string head, string tail,
+        out CompletionOutcome result)
+    {
+        result = default;
+        if (command.Equals("maplist", StringComparison.OrdinalIgnoreCase)
+            && (firstArg.Equals("add", StringComparison.OrdinalIgnoreCase)
+                || firstArg.Equals("remove", StringComparison.OrdinalIgnoreCase))
+            && MapNames is not null)
+        {
+            result = CompleteFromList(MapNames(), token, head, tail, "map");
+            return true;
+        }
+        return false;
     }
 
     /// <summary>Complete a token against a flat candidate list (map names, key names): the same

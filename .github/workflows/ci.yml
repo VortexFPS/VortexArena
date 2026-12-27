@@ -90,6 +90,20 @@ jobs:
           --logger "trx;LogFileName=test-results-windows.trx"
           --results-directory TestResults
 
+      # The log needs a sign-in to read; an annotation does not, and it is on the run's front page.
+      - name: Name the failed tests
+        if: failure()
+        shell: pwsh
+        run: |
+          foreach ($file in Get-ChildItem TestResults -Recurse -Filter *.trx) {
+            $run = ([xml](Get-Content $file -Raw)).TestRun
+            foreach ($r in @($run.Results.UnitTestResult | Where-Object outcome -eq 'Failed')) {
+              $text = "$($r.testName)`n$($r.Output.ErrorInfo.Message)`n$($r.Output.ErrorInfo.StackTrace)"
+              $text = $text.Substring(0, [Math]::Min(1500, $text.Length)) -replace '%', '%25' -replace "`r", '' -replace "`n", '%0A'
+              Write-Output "::error title=Failed test::$text"
+            }
+          }
+
       - name: Build the vx task runner
         run: dotnet build tools/vx/Vx.csproj -c Release
 

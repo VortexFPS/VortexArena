@@ -182,7 +182,7 @@ public sealed class OkNex : Weapon
         bool flying = IsFlying(actor);
 
         QMath.AngleVectors(actor.Angles, out Vector3 forward, out _, out _);
-        ShotInfo shot = WeaponFiring.SetupShot(actor, forward);
+        ShotInfo shot = WeaponFiring.SetupShot(actor, forward, recoil: 5f); // QC oknex.qc W_SetupShot recoil 5
 
         Api.Sound.Play(actor, SoundChannel.Weapon, "weapons/nexfire.wav");
 

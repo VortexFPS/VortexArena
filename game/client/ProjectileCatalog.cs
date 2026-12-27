@@ -308,101 +308,111 @@ public static class ProjectileCatalog
     public static ProjectileType Classify(Entity e)
     {
         if (e is null) return ProjectileType.Generic;
-        string s = (e.ClassName + " " + e.Model + " " + e.NetName).ToLowerInvariant();
+        string cn = e.ClassName ?? "";
+        string mdl = e.Model ?? "";
+        string nn = e.NetName ?? "";
 
         // Vehicle rockets first (more specific than the generic "rocket"/"missile").
-        if (Has(s, "spiderbot_rocket", "spiderrocket")) return ProjectileType.SpiderRocket;
-        if (Has(s, "wakizashi_rocket", "wakirocket", "racer_rocket")) return ProjectileType.WakiRocket;
-        if (Has(s, "raptorcannon")) return ProjectileType.RaptorCannon;
+        if (Has(cn, mdl, nn, "spiderbot_rocket", "spiderrocket")) return ProjectileType.SpiderRocket;
+        if (Has(cn, mdl, nn, "wakizashi_rocket", "wakirocket", "racer_rocket")) return ProjectileType.WakiRocket;
+        if (Has(cn, mdl, nn, "raptorcannon")) return ProjectileType.RaptorCannon;
 
         // electro_bolt is the PRIMARY (PROJECTILE_ELECTRO_BEAM: elaser model, no fly loop, electro_impact);
         // electro_orb the SECONDARY ball (PROJECTILE_ELECTRO: ebomb model, electro_fly loop, ballexplode).
-        if (Has(s, "electro_bolt", "elaser")) return ProjectileType.ElectroBeam;
-        if (Has(s, "electro_orb", "electro")) return ProjectileType.Electro;
+        if (Has(cn, mdl, nn, "electro_bolt", "elaser")) return ProjectileType.ElectroBeam;
+        if (Has(cn, mdl, nn, "electro_orb", "electro")) return ProjectileType.Electro;
         // The RocketMinsta laser bolt networks netname "rocketminsta" (Vaporizer.RocketMinstaLaserBarrage); its
         // distinct PROJECTILE_ROCKETMINSTA_LASER visual (elaser model + red ROCKETMINSTA_LASER trail + team
         // colormod) MUST be matched BEFORE the generic "rocket" check below — otherwise the "rocket" substring
         // inside "rocketminsta" misclassifies the bolt as a Devastator rocket (smoke trail + rocket-fly loop).
-        if (Has(s, "rocketminsta")) return ProjectileType.RocketMinstaLaser;
-        if (Has(s, "devastator", "rocket")) return ProjectileType.Rocket;
-        if (Has(s, "rpc")) return ProjectileType.Rpc;
+        if (Has(cn, mdl, nn, "rocketminsta")) return ProjectileType.RocketMinstaLaser;
+        if (Has(cn, mdl, nn, "devastator", "rocket")) return ProjectileType.Rocket;
+        if (Has(cn, mdl, nn, "rpc")) return ProjectileType.Rpc;
         // The mage spike sets NetName "mage_spike" (Mage.cs); the key string contains the substring "spike",
         // so check "mage" BEFORE the generic crylink "spike" branch below — otherwise the in-flight spike is
         // misclassified as a Crylink bolt (purple shards) instead of PROJECTILE_MAGE_SPIKE (TR_VORESPIKE).
-        if (Has(s, "mage")) return ProjectileType.MageSpike;
-        if (Has(s, "spike", "crylink"))
-            return e.CsqcProjectileBouncing || Has(s, "bouncing")
+        if (Has(cn, mdl, nn, "mage")) return ProjectileType.MageSpike;
+        if (Has(cn, mdl, nn, "spike", "crylink"))
+            return e.CsqcProjectileBouncing || Has(cn, mdl, nn, "bouncing")
                 ? ProjectileType.CrylinkBouncing : ProjectileType.Crylink;
-        if (Has(s, "hookbomb")) return ProjectileType.Hookbomb;
+        if (Has(cn, mdl, nn, "hookbomb")) return ProjectileType.Hookbomb;
         // The grapple chain (classname grapplinghook) is the MDL_HOOK head, not the hookbomb grenade with its
         // knight-spike trail (the hookbomb classname is matched just above).
-        if (Has(s, "grapplinghook")) return ProjectileType.GrapplingHook;
-        if (Has(s, "hook")) return ProjectileType.Hookbomb;
-        if (Has(s, "mine")) return ProjectileType.Mine;
+        if (Has(cn, mdl, nn, "grapplinghook")) return ProjectileType.GrapplingHook;
+        if (Has(cn, mdl, nn, "hook")) return ProjectileType.Hookbomb;
+        if (Has(cn, mdl, nn, "mine")) return ProjectileType.Mine;
         // Held-nade projectiles (cl_nades). The server stamps the nade entity's classname "nade" and appends the
         // per-type netname (ServerNet → key "nade <netname>"), so the key carries the Nades-registry token. This
         // MUST be matched BEFORE the mortar "grenade" branch below: the mortar's classname is "grenade" (which
         // contains the substring "nade"), so the held nade is told apart by its standalone "nade" classname (the
         // mortar's "grenade" never yields a bare "nade" token) PLUS the per-type netname. A bare "nade" with no
         // type token is the default NadeNormal.
-        if (HasNadeClass(s))
+        if (HasNadeClass(cn, mdl, nn))
         {
-            if (Has(s, "napalm")) return ProjectileType.NadeNapalm;
-            if (Has(s, "ice")) return ProjectileType.NadeIce;
-            if (Has(s, "translocate")) return ProjectileType.NadeTranslocate;
-            if (Has(s, "spawn")) return ProjectileType.NadeSpawn;
-            if (Has(s, "heal")) return ProjectileType.NadeHeal;
-            if (Has(s, "pokenade", "monster")) return ProjectileType.NadeMonster;
-            if (Has(s, "entrap")) return ProjectileType.NadeEntrap;
-            if (Has(s, "veil")) return ProjectileType.NadeVeil;
-            if (Has(s, "ammo")) return ProjectileType.NadeAmmo;
-            if (Has(s, "darkness")) return ProjectileType.NadeDarkness;
+            if (Has(cn, mdl, nn, "napalm")) return ProjectileType.NadeNapalm;
+            if (Has(cn, mdl, nn, "ice")) return ProjectileType.NadeIce;
+            if (Has(cn, mdl, nn, "translocate")) return ProjectileType.NadeTranslocate;
+            if (Has(cn, mdl, nn, "spawn")) return ProjectileType.NadeSpawn;
+            if (Has(cn, mdl, nn, "heal")) return ProjectileType.NadeHeal;
+            if (Has(cn, mdl, nn, "pokenade", "monster")) return ProjectileType.NadeMonster;
+            if (Has(cn, mdl, nn, "entrap")) return ProjectileType.NadeEntrap;
+            if (Has(cn, mdl, nn, "veil")) return ProjectileType.NadeVeil;
+            if (Has(cn, mdl, nn, "ammo")) return ProjectileType.NadeAmmo;
+            if (Has(cn, mdl, nn, "darkness")) return ProjectileType.NadeDarkness;
             return ProjectileType.NadeNormal; // bare "nade"/"normal" — the default held nade
         }
         // The bouncing mortar grenade (type 1) networks a "bouncing" token (ServerNet) so it draws the
         // sideways-tumbling PROJECTILE_GRENADE_BOUNCING model rather than the plain PROJECTILE_GRENADE.
-        if (Has(s, "grenade", "mortar"))
-            return Has(s, "bouncing") ? ProjectileType.GrenadeBouncing : ProjectileType.Grenade;
-        if (Has(s, "hagar")) return ProjectileType.Hagar;
-        if (Has(s, "seeker_tag", "tag_tracker", "tag")) return ProjectileType.Tag;
-        if (Has(s, "seeker_missile", "seeker")) return ProjectileType.Seeker;
-        if (Has(s, "flac")) return ProjectileType.Flac;
-        if (Has(s, "firemine", "firemine")) return ProjectileType.Firemine;
+        if (Has(cn, mdl, nn, "grenade", "mortar"))
+            return Has(cn, mdl, nn, "bouncing") ? ProjectileType.GrenadeBouncing : ProjectileType.Grenade;
+        if (Has(cn, mdl, nn, "hagar")) return ProjectileType.Hagar;
+        if (Has(cn, mdl, nn, "seeker_tag", "tag_tracker", "tag")) return ProjectileType.Tag;
+        if (Has(cn, mdl, nn, "seeker_missile", "seeker")) return ProjectileType.Seeker;
+        if (Has(cn, mdl, nn, "flac")) return ProjectileType.Flac;
+        if (Has(cn, mdl, nn, "firemine")) return ProjectileType.Firemine;
         // The wyvern's monster_projectile networks netname "wyvern"; QC wr_think draws it as
         // CSQCProjectile(..., PROJECTILE_FIREMINE, ...) — the spinning fire-mine visual (FireSprite body,
         // FireOrange glow + light, FIREMINE trail). Keyed before "fireball" so the netname resolves here.
-        if (Has(s, "wyvern")) return ProjectileType.Firemine;
-        if (Has(s, "fireball")) return ProjectileType.Fireball;
+        if (Has(cn, mdl, nn, "wyvern")) return ProjectileType.Firemine;
+        if (Has(cn, mdl, nn, "fireball")) return ProjectileType.Fireball;
         // The porto projectile networks its red (in-portal) / blue (out-portal) state in Entity.Effects via
         // the DP EF_RED (128) / EF_BLUE (64) bits, flipped mid-flight when a combined shot lays its in-portal
         // and continues as the out-portal (porto.qc:242-243, CSQCProjectile(...PROJECTILE_PORTO_BLUE)). The
         // server seeds type<=0 as RED and type 1 as BLUE; we key on the effect bit so the blue variant renders.
-        if (Has(s, "porto"))
+        if (Has(cn, mdl, nn, "porto"))
             return (e.Effects & EfBlue) != 0 ? ProjectileType.PortoBlue : ProjectileType.PortoRed;
-        if (Has(s, "arc")) return ProjectileType.ArcBolt;
-        if (Has(s, "hlacbolt", "hlac")) return ProjectileType.Hlac;
+        if (Has(cn, mdl, nn, "arc")) return ProjectileType.ArcBolt;
+        if (Has(cn, mdl, nn, "hlacbolt", "hlac")) return ProjectileType.Hlac;
         // (rocketminsta handled above, before the generic "rocket" check; mage handled above, before "spike")
-        if (Has(s, "golem")) return ProjectileType.GolemLightning;
-        if (Has(s, "plasma", "vaporizer", "minsta")) return ProjectileType.Plasma;
-        if (Has(s, "blaster", "laser")) return ProjectileType.Blaster;
+        if (Has(cn, mdl, nn, "golem")) return ProjectileType.GolemLightning;
+        if (Has(cn, mdl, nn, "plasma", "vaporizer", "minsta")) return ProjectileType.Plasma;
+        if (Has(cn, mdl, nn, "blaster", "laser")) return ProjectileType.Blaster;
         return ProjectileType.Generic;
     }
 
-    private static bool Has(string hay, params string[] needles)
-    {
-        foreach (string n in needles)
-            if (hay.Contains(n, StringComparison.Ordinal)) return true;
-        return false;
-    }
+    private static bool Has(string a, string b, string c, string n0)
+        => a.Contains(n0, StringComparison.OrdinalIgnoreCase)
+        || b.Contains(n0, StringComparison.OrdinalIgnoreCase)
+        || c.Contains(n0, StringComparison.OrdinalIgnoreCase);
+
+    private static bool Has(string a, string b, string c, string n0, string n1)
+        => Has(a, b, c, n0) || Has(a, b, c, n1);
+
+    private static bool Has(string a, string b, string c, string n0, string n1, string n2)
+        => Has(a, b, c, n0) || Has(a, b, c, n1) || Has(a, b, c, n2);
 
     /// <summary>
-    /// True when the key carries a held-nade classname ("nade"/"fake_nade") rather than a mortar "grenade".
-    /// The mortar grenade's classname "grenade" contains the substring "nade", so a naive Contains("nade")
-    /// would misfire — we require a standalone "nade" token (start-of-key or space-prefixed) so only the held
-    /// nade's classname matches. (The key is "classname model netname", lowercased, space-separated.)
+    /// True when any of classname/model/netname carries a standalone "nade" token (start-of-field or
+    /// space-prefixed) rather than a mortar "grenade". Equivalent to checking <c>StartsWith("nade") ||
+    /// Contains(" nade")</c> on <c>(cn + " " + mdl + " " + nn).ToLowerInvariant()</c> without allocating.
     /// </summary>
-    private static bool HasNadeClass(string s)
-        => s.StartsWith("nade", StringComparison.Ordinal) || s.Contains(" nade", StringComparison.Ordinal);
+    private static bool HasNadeClass(string cn, string mdl, string nn)
+        => HasNadeToken(cn) || HasNadeToken(mdl) || HasNadeToken(nn);
+
+    private static bool HasNadeToken(string s)
+        => s.Length >= 4
+        && (s.StartsWith("nade", StringComparison.OrdinalIgnoreCase)
+            || s.Contains(" nade", StringComparison.OrdinalIgnoreCase));
 
     // ============================================================================================
     //  Client-side collision behaviour (ProjectilePredictor world trace)

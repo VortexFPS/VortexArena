@@ -1,7 +1,8 @@
 // Port of qcsrc/menu/xonotic/playermodel.qc (XonoticPlayerModelSelector).
 using System.Collections.Generic;
 using Godot;
-using VortexArena.Formats.Vfs;
+using VortexArena.Common.Gameplay;
+using VortexArena.Formats.Forge;
 using VortexArena.Engine.Simulation;
 
 namespace VortexArena.Game.Menu;
@@ -26,10 +27,21 @@ public partial class PlayerModelSelector : Control
     internal sealed class ModelEntry
     {
         public string Title = "";
-        public string Model = "";   // _cl_playermodel value, e.g. "models/player/erebus.iqm"
+        public string Model = "";   // _cl_playermodel value, e.g. "models/player/forge/vesper.iqm"
         public string Skin = "0";   // _cl_playerskin value
         public string ImageBase = ""; // VFS base (no ext) of the preview .tga
         public string Description = ""; // what draw prints under the title (XONVOTE186: the sex)
+
+        /// <summary>A built-in character's slug ("vesper") or an exported pack's id. "" for Xonotic's models.</summary>
+        public string Slug = "";
+        /// <summary>The group a Forge character is shown in; "Custom" for exported ones, "" for Xonotic's models.</summary>
+        public string Category = "";
+        /// <summary>What it is, in a few words. "" for exported characters.</summary>
+        public string Summary = "";
+        /// <summary>VFS path of a built-in character's portrait (WebP), or null. <see cref="ImageBase"/> finds the same
+        /// picture, and those of the other models.</summary>
+        public string? Portrait;
+        public bool IsForge, IsCustom, IsHighVis;
     }
 
     private static CvarService Cvars => MenuState.Cvars;
@@ -47,41 +59,43 @@ public partial class PlayerModelSelector : Control
         LoadModels();
     }
 
-    /// <summary>QC loadModels: every player model there is a description file for, except hidden ones.</summary>
+    /// <summary>Every model there is to choose from: the Player Forge characters, then Xonotic's, then Overkill's
+    /// (QC loadModels: every player model there is a description file for, except hidden ones).</summary>
     internal static List<ModelEntry> FindModels()
     {
-        var models = new List<ModelEntry>();
-        VirtualFileSystem? vfs = MenuState.Vfs;
-        if (vfs is not null)
-        {
-            var seen = new HashSet<string>(System.StringComparer.Ordinal);
-            foreach (string prefix in new[] { "models/player/", "models/ok_player/" })
-            {
-                var files = new List<string>(vfs.Find(prefix, "txt"));
-                files.Sort(System.StringComparer.Ordinal); // QC buf_sort by name (stable, deterministic order)
-                foreach (string fn in files)
-                {
-                    // datafile: "<model>_<skin>.txt" where <model> ends in .iqm/.dpm/.md3. e.g.
-                    // "models/player/erebus.iqm_0.txt" → model "models/player/erebus.iqm", skin "0".
-                    if (!TryParseDatafile(fn, out string model, out string skin)) continue;
-                    if (!seen.Add(model + "\0" + skin)) continue;
-                    (string? name, bool hidden, string sex) = ReadModelParams(vfs, fn);
-                    if (hidden || string.IsNullOrEmpty(name)) continue;
-                    models.Add(new ModelEntry
-                    {
-                        Title = name!,
-                        Model = model,
-                        Skin = skin,
-                        ImageBase = model + "_" + skin, // sibling preview: "<model>_<skin>.tga"
-                        // XONVOTE186: "\n" then "\n<sex>", trailing newlines dropped.
-                        Description = sex.Length > 0 ? "\n\n" + sex : "",
-                    });
-                }
-            }
-        }
-
+        List<ModelEntry> models = FindForgeModels();
+        models.AddRange(FindLegacyModels());
+        if (MenuState.Vfs is { } vfs)
+            models.AddRange(PlayerModelFiles.Overkill(vfs).ConvertAll(Entry));
         return models;
     }
+
+    /// <summary>The Player Forge characters, for <c>_cl_playermodel</c>: the built-in ones in the order of the catalog
+    /// (High-Vis last), then those the player exported.</summary>
+    internal static List<ModelEntry> FindForgeModels()
+        => MenuState.Vfs is { } vfs ? PlayerModelFiles.Forge(vfs).ConvertAll(Entry) : new List<ModelEntry>();
+
+    /// <summary>Xonotic's own models, for <c>_cl_legacy_playermodel</c> and <c>_cl_legacy_playerskin</c>: what servers
+    /// running the original game can show.</summary>
+    internal static List<ModelEntry> FindLegacyModels()
+        => MenuState.Vfs is { } vfs ? PlayerModelFiles.Legacy(vfs).ConvertAll(Entry) : new List<ModelEntry>();
+
+    private static ModelEntry Entry(PlayerModelFile file) => new()
+    {
+        Title = file.Name,
+        Model = file.Model,
+        Skin = file.Skin.ToString(System.Globalization.CultureInfo.InvariantCulture),
+        ImageBase = $"{file.Model}_{file.Skin}", // sibling preview: "<model>_<skin>.tga"
+        // XONVOTE186: "\n" then "\n<sex>", trailing newlines dropped.
+        Description = file.Info.Sex.Length > 0 ? "\n\n" + file.Info.Sex : "",
+        Slug = ForgeModels.IdOf(file.Model) ?? "",
+        Category = file.Builtin?.Category ?? (file.IsCustom ? "Custom" : ""),
+        Summary = file.Builtin?.Summary ?? file.Info.Description,
+        Portrait = file.Builtin?.Portrait,
+        IsForge = file.IsForge,
+        IsCustom = file.IsCustom,
+        IsHighVis = file.Builtin?.IsHighVis == true,
+    };
 
     /// <summary>QC loadModels + loadCvars + go(0): enumerate the datafiles, match the current cvars, show it.</summary>
     private void LoadModels()
@@ -97,41 +111,6 @@ public partial class PlayerModelSelector : Control
             if (_models[i].Model == curModel && _models[i].Skin == curSkin) { _index = i; break; }
 
         QueueRedraw();
-    }
-
-    private static bool TryParseDatafile(string fn, out string model, out string skin)
-    {
-        model = ""; skin = "0";
-        if (!fn.EndsWith(".txt")) return false;
-        string body = fn[..^4]; // drop ".txt"
-        int us = body.LastIndexOf('_');
-        if (us < 0) return false;
-        string skinPart = body[(us + 1)..];
-        if (!int.TryParse(skinPart, out _)) return false; // must be "<model>_<skinNumber>"
-        model = body[..us];
-        skin = skinPart;
-        // sanity: the model base should carry a model extension
-        return model.EndsWith(".iqm") || model.EndsWith(".dpm") || model.EndsWith(".md3");
-    }
-
-    /// <summary>Read the QC model-parameter file: the <c>name</c> line + the <c>hidden</c> flag.</summary>
-    private static (string? Name, bool Hidden, string Sex) ReadModelParams(VirtualFileSystem vfs, string fn)
-    {
-        string? text = vfs.Exists(fn) ? vfs.ReadText(fn) : null;
-        if (text is null) return (null, false, "");
-        string? name = null, sex = "";
-        bool hidden = false;
-        foreach (string raw in text.Split('\n'))
-        {
-            string line = raw.Trim();
-            if (line.StartsWith("name "))
-                name = line[5..].Trim();
-            else if (line.StartsWith("sex "))
-                sex = line[4..].Trim();
-            else if (line == "hidden" || line.StartsWith("hidden "))
-                hidden = true;
-        }
-        return (name, hidden, sex);
     }
 
     public void Prev()

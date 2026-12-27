@@ -11,13 +11,59 @@ namespace VortexArena.Game.Client;
 
 internal readonly record struct DebrisTiming(float Ticrate, bool Sloppy, float Gravity)
 {
+    private struct CacheSlot
+    {
+        public ICvarService? Cvars;
+        public int Version;
+        public string? TicrateKey;
+        public string? SloppyKey;
+        public float DefaultTicrate;
+        public DebrisTiming Value;
+    }
+
+    [ThreadStatic] private static CacheSlot t_slot0;
+    [ThreadStatic] private static CacheSlot t_slot1;
+    [ThreadStatic] private static bool t_replaceSlot1;
+
     public static DebrisTiming Read(ICvarService? cvars, string ticrate, string sloppy, float defaultTicrate)
     {
+        int ver = cvars?.ChangeVersion ?? 0;
+        if (cvars is not null && ver != 0)
+        {
+            if (ReferenceEquals(t_slot0.Cvars, cvars) && t_slot0.Version == ver
+                && ReferenceEquals(t_slot0.TicrateKey, ticrate) && ReferenceEquals(t_slot0.SloppyKey, sloppy)
+                && t_slot0.DefaultTicrate == defaultTicrate)
+                return t_slot0.Value;
+            if (ReferenceEquals(t_slot1.Cvars, cvars) && t_slot1.Version == ver
+                && ReferenceEquals(t_slot1.TicrateKey, ticrate) && ReferenceEquals(t_slot1.SloppyKey, sloppy)
+                && t_slot1.DefaultTicrate == defaultTicrate)
+                return t_slot1.Value;
+        }
+
         float step = cvars?.Has(ticrate) == true ? cvars.GetFloat(ticrate) : defaultTicrate;
         float loose = cvars?.Has(sloppy) == true ? cvars.GetFloat(sloppy) : 1f;
         float gravity = cvars?.Has("sv_gravity") == true ? cvars.GetFloat("sv_gravity") : 800f;
-        return new DebrisTiming(float.IsFinite(step) ? step : defaultTicrate, loose != 0f,
+        var value = new DebrisTiming(float.IsFinite(step) ? step : defaultTicrate, loose != 0f,
             float.IsFinite(gravity) ? gravity : 800f);
+
+        if (cvars is not null && ver != 0)
+        {
+            var slot = new CacheSlot
+            {
+                Cvars = cvars,
+                Version = ver,
+                TicrateKey = ticrate,
+                SloppyKey = sloppy,
+                DefaultTicrate = defaultTicrate,
+                Value = value,
+            };
+            if (t_replaceSlot1)
+                t_slot1 = slot;
+            else
+                t_slot0 = slot;
+            t_replaceSlot1 = !t_replaceSlot1;
+        }
+        return value;
     }
 }
 

@@ -140,7 +140,6 @@ public partial class DialogSettingsEffects : QcTab
             var extraPost = TD(1, 2, Qc.CheckEx(0.5f, 0, "hud_postprocessing_maxbluralpha", "Extra postprocessing effects",
                 "Enables special postprocessing effects for when damaged or under water or using a powerup"))
                 .Multi("hud_postprocessing_maxbluralpha", "hud_powerup");
-            Dependent.Unsupported(extraPost, "the damage/underwater blur post-process is not implemented yet.");
         TR();
             var blur = Qc.Slider(0.1f, 1, 0.1f, "r_motionblur", "Motion blur strength - 0.4 recommended");
             TD(1, 1, new QcSliderCheckBox(0, true, blur, "Motion blur:", savedDefault: 0.4f));

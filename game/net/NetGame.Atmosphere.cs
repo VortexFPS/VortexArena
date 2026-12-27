@@ -5,11 +5,13 @@ using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 using VortexArena.Common.Atmosphere;
+using VortexArena.Common.Framework;
 using VortexArena.Common.Gameplay;
 using VortexArena.Common.Services;
 using VortexArena.Engine.Collision;
 using VortexArena.Engine.Simulation;
 using VortexArena.Game.Atmosphere;
+using NVec3 = System.Numerics.Vector3;
 
 namespace VortexArena.Game.Net;
 
@@ -28,7 +30,50 @@ public partial class NetGame
         _atmosphere = AtmosphereHost.Create(_worldEnv, ReadAtmosphereFile);
         _atmosphere.ServerTime = () => _renderClock;
         AddChild(_atmosphere);
+        _atmosphere.Floor = FindFloor;
+        if (_render is not null)
+            _render.FootfallHook = OnFootfall;
         ReadMapAtmosphere();
+    }
+
+    // Puts a footprint on the map. Doors and lifts move away from under their prints, so they get none.
+    private static bool FindFloor(NVec3 from, NVec3 to, out NVec3 point, out NVec3 normal)
+    {
+        point = to;
+        normal = NVec3.UnitZ;
+        if (Api.Services is null)
+            return false;
+        TraceResult hit = Api.Trace.Trace(from, NVec3.Zero, NVec3.Zero, to, MoveFilter.NoMonsters, null);
+        point = hit.EndPos;
+        normal = hit.PlaneNormal;
+        return !hit.StartSolid && hit.Fraction < 1f && hit.Ent is not { Solid: Solid.Bsp };
+    }
+
+    private StrideTracker? _stride;
+
+    private void OnFootfall(Entity player, Footfall step)
+    {
+        // Cloaked players would give themselves away.
+        if (_atmosphere is not { WantsFootfalls: true } || player.Alpha is > 0f and < 0.5f)
+            return;
+        // In first person the stride below makes the local player's steps.
+        if (player.Index == _client?.LocalNetId && _entityView is not { ShowLocalBody: true })
+            return;
+        _atmosphere.Step(player.Index, step);
+    }
+
+    // The local player has no animated legs in first person. Their steps follow from the distance they cover.
+    private void TrackOwnSteps()
+    {
+        if (_atmosphere is not { WantsFootfalls: true } || _client is not { Health: > 0, SpectatingNetId: 0 } me || IsLocalObserving
+            || _entityView is { ShowLocalBody: true } || _fullHud?.Vehicle?.InVehicle == true)
+        {
+            _stride?.Reset();
+            return;
+        }
+        _stride ??= new StrideTracker(step => _atmosphere?.Step(_client?.LocalNetId ?? 0, step));
+        _stride.Advance(me.PredictedOrigin, me.PredictedVelocity, _viewAngles.Y * (MathF.PI / 180f), me.PredictedOnGround,
+            _carrier?.IsDucked ?? false, VortexArena.Game.Client.ClientRenderTime.ScaleDelta((float)GetProcessDeltaTime()));
     }
 
     private byte[]? ReadAtmosphereFile(string path)
@@ -60,6 +105,7 @@ public partial class NetGame
     {
         if (_atmosphere is null)
             return;
+        TrackOwnSteps();
         if (_exposureTask is { IsCompleted: true } done)
         {
             _exposureTask = null;

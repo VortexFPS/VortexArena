@@ -36,6 +36,10 @@ public static class DpProtocol
     public const uint NetFlagNak = 0x00040000;
     public const uint NetFlagEom = 0x00080000;
     public const uint NetFlagUnreliable = 0x00100000;
+    public const uint NetFlagCrypto0 = 0x10000000;
+    public const uint NetFlagCrypto1 = 0x20000000;
+    public const uint NetFlagCrypto2 = 0x40000000;
+    public const uint NetFlagCryptoMask = NetFlagCrypto0 | NetFlagCrypto1 | NetFlagCrypto2;
     public const uint NetFlagCtl = 0x80000000;
 
     // svc_clientdata bits (protocol.h SU_*). Punch, velocity and punchvec are three consecutive bits each.

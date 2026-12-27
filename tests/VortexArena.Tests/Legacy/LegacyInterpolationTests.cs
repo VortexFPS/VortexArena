@@ -4,6 +4,7 @@ using System.IO;
 using System.Numerics;
 using System.Text;
 using VortexArena.Common.Config;
+using VortexArena.Common.Math;
 using VortexArena.Engine.Simulation;
 using VortexArena.Formats.Vfs;
 using VortexArena.Legacy;
@@ -593,5 +594,334 @@ public sealed class LegacyInterpolationTests
         b.Emit(QcOp.StoreV, ProgsFile.OfsReturn, seenEnt3Org);
         b.Emit(QcOp.Done);
         return b.Build();
+    }
+
+    [Theory]
+    [InlineData(4, 240, 20)]
+    [InlineData(5, 240, 20)]
+    [InlineData(5, 500, 60)]
+    [InlineData(6, 500, 60)]
+    [InlineData(7, 360, 60)]
+    public void BoundedClock_IsMonotonic_AndNeverCollapsesFrameTimeAtHighFps(int mode, int renderHz, int serverHz)
+    {
+        DpClientClock clock = new() { BoundMode = mode, TicRate = 1.0 / serverHz };
+        clock.NetworkTimeReceived(50.0, signedOn: false);
+
+        double dt = 1.0 / renderHz;
+        double tickPeriod = 1.0 / serverHz;
+        double wall = 0.0;
+        double nextPacketAt = tickPeriod;
+        int tickIndex = 0;
+        double prevTime = clock.Time;
+
+        // Deterministic packet arrival jitter (+/- 6 ms alternating).
+        double[] jitter = { -0.004, 0.006, -0.002, 0.005, -0.006, 0.003 };
+
+        for (int f = 0; f < renderHz * 6; f++)
+        {
+            wall += dt;
+            clock.Advance(dt);
+            if (wall >= nextPacketAt)
+            {
+                tickIndex++;
+                double serverStamp = 50.0 + tickIndex * tickPeriod;
+                clock.NetworkTimeReceived(serverStamp, signedOn: true);
+                nextPacketAt = (tickIndex + 1) * tickPeriod + jitter[tickIndex % jitter.Length];
+            }
+
+            // Clock.Time must NEVER move backwards during normal bounded sync, and frametime must NEVER collapse to 0!
+            Assert.True(clock.Time > prevTime,
+                $"mode {mode} at {renderHz} Hz: Clock.Time moved backwards or stalled ({prevTime:F6} -> {clock.Time:F6}) on frame {f}");
+            Assert.True(clock.RenderFrameTime >= dt * 0.49,
+                $"mode {mode} at {renderHz} Hz: RenderFrameTime collapsed ({clock.RenderFrameTime:F6} vs dt {dt:F6}) on frame {f}");
+            Assert.True(clock.Time - clock.OldTime >= dt * 0.49,
+                $"mode {mode} at {renderHz} Hz: Time - OldTime collapsed ({clock.Time - clock.OldTime:F6}) on frame {f}");
+            prevTime = clock.Time;
+        }
+
+        // Still tracks ~1 tick behind server time after convergence.
+        Assert.InRange(clock.Time, clock.ServerTime - 2.5 * tickPeriod, clock.ServerTime + 0.5 * tickPeriod);
+
+        // Explicit large jump (>0.5 s) still snaps Time to the mode's target, while RenderFrameTime stays smooth (FrameDelta).
+        clock.Advance(dt);
+        clock.NetworkTimeReceived(clock.ServerTime + 2.0, signedOn: true);
+        double expectedSnap = mode == 7 && clock.TicRate > 0 ? clock.ServerTime - clock.TicRate : clock.ServerPrevTime;
+        Assert.Equal(expectedSnap, clock.Time, 6);
+        Assert.InRange(clock.RenderFrameTime, dt * 0.49, dt * 1.51);
+    }
+
+    [Fact]
+    public void TeleportFixAngle_OnlySnapsViewEntity_AndToleratesSingleDroppedSetAngleWhileSpectating()
+    {
+        // 1. MoveLerpStates with fixAngleEntity only snaps that entity, never unrelated entities.
+        DpEntityTable table = new();
+
+        void ApplyTwo(int frameNum, double serverTime, double serverPrevTime, Vector3 org2, Vector3 org3, bool teleportFixAngle, int fixAngleEntity)
+        {
+            DpMessageWriter w = new();
+            w.WriteLong(frameNum);
+            w.WriteLong(0);
+            WriteSimple(w, 2, org2);
+            WriteSimple(w, 3, org3);
+            w.WriteShort(0x8000);
+            DpMessageReader r = new(w.ToArray());
+            Assert.True(table.ReadFrame(r, 0, out DpEntityFrame frame, out string? error), error);
+            table.MoveLerpStates(frame, serverTime, serverPrevTime, teleportFixAngle, fixAngleEntity);
+
+            static void WriteSimple(DpMessageWriter writer, int num, Vector3 pos)
+            {
+                writer.WriteShort(num);
+                uint bits = DpProtocol.E5FullUpdate | DpProtocol.E5Origin | DpProtocol.E5Origin32 | DpProtocol.E5Model | DpProtocol.E5Extend1;
+                writer.WriteByte((int)(bits & 0xFF));
+                writer.WriteByte((int)((bits >> 8) & 0xFF));
+                writer.WriteVector(pos);
+                writer.WriteByte(2);
+            }
+        }
+
+        ApplyTwo(1, 10.00, 10.00, new Vector3(0, 0, 0), new Vector3(0, 0, 0), false, 2);
+        int gen2 = table.SnapGeneration(2), gen3 = table.SnapGeneration(3);
+
+        // Teleport fixangle for entity 2 must snap entity 2 while entity 3 interpolates smoothly.
+        ApplyTwo(2, 10.05, 10.00, new Vector3(100, 0, 0), new Vector3(100, 0, 0), teleportFixAngle: true, fixAngleEntity: 2);
+        Assert.Equal(gen2 + 1, table.SnapGeneration(2));
+        Assert.Equal(gen3, table.SnapGeneration(3));
+        table.EvaluatePose(2, 10.025, noLerp: false, lerpExcess: 0f, out Vector3 org2Mid, out _);
+        table.EvaluatePose(3, 10.025, noLerp: false, lerpExcess: 0f, out Vector3 org3Mid, out _);
+        Assert.Equal(100f, org2Mid.X, 2);
+        Assert.Equal(50f, org3Mid.X, 2);
+
+        // 2. CsqcClientState: single dropped svc_setangle while spectating entity 2 does NOT snap;
+        //    switching targets (svc_setview 3) or a >90 deg teleporter cut DOES snap.
+        CsqcClientState state = new() { Signon = DpProtocol.Signons };
+        state.SetView(1); // RealPlayerEntity = 1
+        state.SetView(2); // Spectating player 2
+
+        state.SyncNetworkTime(10.00, 10.00, 10.00);
+        state.ApplySetAngle(new QcVector(0, 10, 0));
+        Assert.True(state.IsTeleportFixAngle); // first fixangle snaps
+
+        state.SyncNetworkTime(10.05, 10.00, 10.00);
+        state.ApplySetAngle(new QcVector(0, 20, 0));
+        Assert.False(state.IsTeleportFixAngle);
+
+        // Tick 3: dropped svc_setangle.
+        state.SyncNetworkTime(10.10, 10.05, 10.05);
+        Assert.False(state.FixAngle0);
+
+        // Tick 4: svc_setangle returns on the same spectated entity with a normal turn -> smooth lerp, NO snap!
+        state.SyncNetworkTime(10.15, 10.10, 10.10);
+        state.ApplySetAngle(new QcVector(0, 40, 0));
+        Assert.False(state.IsTeleportFixAngle);
+        Assert.Equal(20f, state.MViewAngles1.Y, 3);
+        Assert.Equal(40f, state.MViewAngles0.Y, 3);
+        state.LerpPlayer(0.5f);
+        Assert.Equal(30f, state.ViewAngles.Y, 3);
+
+        // Target switch (svc_setview 3) on consecutive tick MUST snap even though FixAngle1 was true!
+        state.SyncNetworkTime(10.20, 10.15, 10.15);
+        state.SetView(3);
+        state.ApplySetAngle(new QcVector(0, 160, 0));
+        Assert.True(state.IsTeleportFixAngle);
+        Assert.Equal(160f, state.MViewAngles1.Y, 3);
+        state.LerpPlayer(0.25f);
+        Assert.Equal(160f, state.ViewAngles.Y, 3);
+
+        // Large >90 deg turn after a dropped tick (teleporter) MUST snap.
+        state.SyncNetworkTime(10.25, 10.20, 10.20);
+        state.ApplySetAngle(new QcVector(0, 170, 0));
+        state.SyncNetworkTime(10.30, 10.25, 10.25); // dropped
+        state.SyncNetworkTime(10.35, 10.30, 10.30);
+        state.ApplySetAngle(new QcVector(0, 30, 0)); // 140 deg delta
+        Assert.True(state.IsTeleportFixAngle);
+        Assert.Equal(30f, state.MViewAngles1.Y, 3);
+    }
+
+    [Fact]
+    public void EvaluatePose_ClampsSmoothlyAtOnePlusExcess_AndSpectatingBridgesBriefPacketJitter()
+    {
+        DpEntityTable table = new();
+        void Push(int frameNum, double t, double prevT, Vector3 pos)
+        {
+            DpMessageWriter w = new();
+            w.WriteLong(frameNum);
+            w.WriteLong(0);
+            w.WriteShort(2);
+            uint bits = DpProtocol.E5FullUpdate | DpProtocol.E5Origin | DpProtocol.E5Origin32 | DpProtocol.E5Model | DpProtocol.E5Extend1;
+            w.WriteByte((int)(bits & 0xFF));
+            w.WriteByte((int)((bits >> 8) & 0xFF));
+            w.WriteVector(pos);
+            w.WriteByte(2);
+            w.WriteShort(0x8000);
+            Assert.True(table.ReadFrame(new DpMessageReader(w.ToArray()), 0, out DpEntityFrame f, out string? err), err);
+            table.MoveLerpStates(f, t, prevT, false, -1);
+        }
+
+        Push(1, 10.00, 10.00, new Vector3(0, 0, 0));
+        Push(2, 10.05, 10.00, new Vector3(100, 0, 0));
+
+        // Past 1.0 + excess (frac = 2.0 with excess = 0.25): holds smoothly at 1.25 (125) instead of snapping backward to 100!
+        table.EvaluatePose(2, 10.10, noLerp: false, lerpExcess: 0.25f, out Vector3 held, out _);
+        Assert.Equal(125f, held.X, 2);
+
+        // Once ClearLerpDeltaTimes runs (entity not updated on next tick), settles cleanly to NewOrigin (100).
+        table.ClearLerpDeltaTimes();
+        table.EvaluatePose(2, 10.10, noLerp: false, lerpExcess: 0.25f, out Vector3 settled, out _);
+        Assert.Equal(100f, settled.X, 2);
+
+        // CsqcClientState.EffectiveLerpExcess bridges brief packet jitter while spectating even when cl_lerpexcess == 0.
+        CsqcClientState state = new() { Signon = DpProtocol.Signons, LerpExcess = 0f, NetworkEntities = table };
+        state.SetView(1);
+        state.SetView(2);
+        state.SyncNetworkTime(10.05, 10.00, 10.06);
+        state.ApplySetAngle(new QcVector(0, 20, 0));
+        Assert.True(state.IsSpectating);
+        Assert.Equal(CsqcClientState.SpectateLerpExcess, state.EffectiveLerpExcess, 4);
+        Assert.Equal(0f, state.LerpExcess); // user's cvar value is not mutated
+    }
+
+    [Fact]
+    public void AddEntity_PreservesSourceEdict_AndDeferredViewModelMatchesFinalCameraTransform()
+    {
+        ProgsBuilder b = new();
+        b.Int(0, "self", QcType.Entity);
+        b.Float(0, "time");
+        int entVar = b.Int(0, "vm_ent", QcType.Entity);
+        int childVar = b.Int(0, "vm_child", QcType.Entity);
+        int addEntity = b.Builtin("addentity", 302);
+
+        b.Function("CSQC_UpdateView");
+        b.Emit(QcOp.StoreF, entVar, ProgsFile.OfsParm0);
+        b.EmitRaw((int)QcOp.Call1, addEntity);
+        b.Emit(QcOp.StoreF, childVar, ProgsFile.OfsParm0);
+        b.EmitRaw((int)QcOp.Call1, addEntity);
+        b.Emit(QcOp.Done);
+
+        byte[] prog = b.Build();
+        string root = Path.Combine(Path.GetTempPath(), "va-vm-tag-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            string modelRel = "models/test_vm.md3";
+            Directory.CreateDirectory(Path.Combine(root, "models"));
+            File.WriteAllBytes(Path.Combine(root, modelRel), BuildMinimalMd3());
+
+            using VirtualFileSystem vfs = new();
+            Assert.True(vfs.Mount(root));
+            CvarService cvars = new();
+            ConfigInterpreter interpreter = new(cvars, _ => null);
+            LegacyQcHost services = new(cvars, vfs);
+            CsqcConsole console = new(interpreter, services);
+            CsqcClientState state = new();
+            state.ApplyPrecache(2, isSound: false, modelRel);
+
+            RecordingScene scene = new();
+            HeadlessLegacyPresentation pres = new(vfs);
+            FormatLegacyModels models = new(vfs);
+            QcVector camOrigin = new(100, 200, 300);
+            QcVector camAngles = new(10, 90, 0);
+            models.View = () => (camOrigin, camAngles);
+            StubPresentation wrapper = new(pres, scene, models);
+
+            using CsqcHost host = new(prog, prog.Length, Crc16.Block(prog), services, console, wrapper, state);
+            Assert.True(host.Init(), host.FaultMessage);
+
+            // Spawn an RF_VIEWMODEL parent edict and an attached child edict, then submit both via #302 addentity.
+            int vmEdict = host.Vm.AllocEdict();
+            host.Vm.FieldFloat(vmEdict, host.Fields.ModelIndex) = 2;
+            host.Vm.FieldVector(vmEdict, host.Fields.Origin) = new QcVector(10, -4, -6);
+            host.Vm.FieldFloat(vmEdict, host.Fields.RenderFlags) = 1; // RF_VIEWMODEL
+
+            int childEdict = host.Vm.AllocEdict();
+            host.Vm.FieldFloat(childEdict, host.Fields.ModelIndex) = 2;
+            host.Vm.FieldVector(childEdict, host.Fields.Origin) = new QcVector(2, 0, 1);
+            host.Vm.FieldInt(childEdict, host.Fields.TagEntity) = vmEdict;
+
+            host.Vm.GlobalInt(host.Vm.FindGlobal("vm_ent")!.Offset) = vmEdict;
+            host.Vm.GlobalInt(host.Vm.FindGlobal("vm_child")!.Offset) = childEdict;
+
+            Assert.True(host.UpdateView(1024, 768, 0.01), host.FaultMessage);
+
+            // Both #302 addentity submissions must have Edict == 0 (one-off) AND SourceEdict == actual VM edict!
+            Assert.Equal(2, scene.Submitted.Count);
+            Assert.Equal(0, scene.Submitted[0].Edict);
+            Assert.Equal(vmEdict, scene.Submitted[0].SourceEdict);
+            Assert.Equal(0, scene.Submitted[1].Edict);
+            Assert.Equal(childEdict, scene.Submitted[1].SourceEdict);
+
+            // Deferred TagMatrix(..., applyViewTransform: false) returns view-local placement + isViewModel == true
+            // for BOTH the root viewmodel AND its attached child, and composing against a later-updated camera
+            // matches immediate TagMatrix evaluated at that final camera!
+            Assert.Equal(0, models.TagMatrix(childEdict, 0, out BoneMatrix viewLocal, out bool isViewModel, applyViewTransform: false));
+            Assert.True(isViewModel);
+
+            camOrigin = new QcVector(500, -120, 64);
+            camAngles = new QcVector(-15, 135, 0);
+            BoneMatrix composed = BoneMatrix.Concat(FormatLegacyModels.ViewMatrix(camOrigin, camAngles), viewLocal);
+            Assert.Equal(0, models.TagMatrix(childEdict, 0, out BoneMatrix immediateAtFinal, out bool isVmFinal, applyViewTransform: true));
+            Assert.True(isVmFinal);
+
+            Assert.Equal(immediateAtFinal.Origin.X, composed.Origin.X, 3);
+            Assert.Equal(immediateAtFinal.Origin.Y, composed.Origin.Y, 3);
+            Assert.Equal(immediateAtFinal.Origin.Z, composed.Origin.Z, 3);
+            Assert.Equal(immediateAtFinal.Fwd.X, composed.Fwd.X, 4);
+            Assert.Equal(immediateAtFinal.Fwd.Y, composed.Fwd.Y, 4);
+            Assert.Equal(immediateAtFinal.Fwd.Z, composed.Fwd.Z, 4);
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
+        }
+
+        static byte[] BuildMinimalMd3()
+        {
+            using MemoryStream ms = new();
+            using BinaryWriter bw = new(ms, Encoding.ASCII, leaveOpen: true);
+            bw.Write("IDP3"u8);
+            bw.Write(15);
+            bw.Write(new byte[64]);
+            bw.Write(0);
+            bw.Write(1);
+            bw.Write(0);
+            bw.Write(0);
+            bw.Write(0);
+            bw.Write(108);
+            bw.Write(164);
+            bw.Write(164);
+            bw.Write(164);
+            for (int i = 0; i < 10; i++) bw.Write(0f);
+            bw.Write(new byte[16]);
+            return ms.ToArray();
+        }
+    }
+
+    private sealed class RecordingScene : ILegacyScene
+    {
+        public readonly List<LegacyRenderEntity> Submitted = new();
+        public void ClearScene() => Submitted.Clear();
+        public void AddEngineEntities(int drawMask) { }
+        public bool AddEntity(in LegacyRenderEntity entity) { Submitted.Add(entity); return true; }
+        public bool SetProperty(int property, QcVector a, QcVector b) => true;
+        public bool GetProperty(int property, out QcVector value) { value = default; return true; }
+        public void RenderScene() { }
+        public void AddDynamicLight(in LegacyDynamicLight light) { }
+        public void DrawPolygon(string texture, int drawFlags, bool is2D, ReadOnlySpan<LegacyPolygonVertex> vertices) { }
+        public QcVector Unproject(QcVector screen) => default;
+        public QcVector Project(QcVector world) => default;
+        public void CalcRefdef(in LegacyRefdefInput input) { }
+        public void SetLightStyle(int style, string map) { }
+        public QcVector GetLight(QcVector point, int flags, out QcVector ambient, out QcVector diffuse, out QcVector direction)
+        { ambient = diffuse = direction = default; return default; }
+    }
+
+    private sealed class StubPresentation(HeadlessLegacyPresentation inner, ILegacyScene scene, FormatLegacyModels models) : ILegacyPresentation
+    {
+        public ILegacyScene Scene => scene;
+        public ILegacyDraw Draw => inner.Draw;
+        public ILegacySound Sound => inner.Sound;
+        public ILegacyWorld World => inner.World;
+        public ILegacyModels Models => models;
+        public ILegacyEffects Effects => inner.Effects;
+        public void Attach(CsqcHost host) { inner.Attach(host); models.Attach(host); }
     }
 }

@@ -10,6 +10,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using VortexArena.Common.Gameplay;
+using VortexArena.Common.Gameplay.Damage;
 using VortexArena.Common.Physics;
 
 namespace VortexArena.Server.Bot.Neural;
@@ -128,6 +129,23 @@ public enum ReplayDeathCause : byte
     Crush = 11,
 }
 
+/// <summary>
+/// Wave 16 F1 fine-grained physics death subtype stored zero-allocation on the hot path and
+/// exported as an additive optional <c>deathSubtype</c>/<c>death_subtype</c> metadata field.
+/// </summary>
+public enum ReplayDeathSubtype : byte
+{
+    None = 0,
+    Unknown = 1,
+    SkyDrop = 2,
+    DeepFall = 3,
+    LethalTrigger = 4,
+    DamageTrigger = 5,
+    Lava = 6,
+    Slime = 7,
+    Weapon = 8,
+}
+
 /// <summary>Lifecycle status of a scenario in the failure replay scheduler (R4.3).</summary>
 public enum ReplayEntryStatus : byte
 {
@@ -182,7 +200,8 @@ public sealed record ReplayOutcomeEvent(
     int FailedRecoveries,
     ReplayScenario? Scenario,
     string? ParentKey = null,
-    string? Perturbation = null);
+    string? Perturbation = null,
+    string? DeathSubtype = null);
 
 /// <summary>
 /// Preallocated zero-allocation hot-path outcome slot recorded inside <c>Step()</c> and drained to JSONL
@@ -198,6 +217,7 @@ internal struct ReplayOutcomeSlot
     public byte RealizedSubtype;
     public int OutcomeCode;
     public byte DeathCause;
+    public byte DeathSubtype;
     public int Steps;
     public float ArrivalTime;
     public float Progress;
@@ -598,30 +618,151 @@ public static class FailureReplayJson
         return Convert.ToHexString(SHA256.HashData(ms.ToArray())).ToLowerInvariant();
     }
 
+    /// <summary>Canonical snake_case string name for <see cref="ReplayDeathSubtype"/> (null for <see cref="ReplayDeathSubtype.None"/>).</summary>
+    public static string? DeathSubtypeName(ReplayDeathSubtype subtype) => subtype switch
+    {
+        ReplayDeathSubtype.None => null,
+        ReplayDeathSubtype.SkyDrop => "sky_drop",
+        ReplayDeathSubtype.DeepFall => "deep_fall",
+        ReplayDeathSubtype.LethalTrigger => "lethal_trigger",
+        ReplayDeathSubtype.DamageTrigger => "damage_trigger",
+        ReplayDeathSubtype.Lava => "lava",
+        ReplayDeathSubtype.Slime => "slime",
+        ReplayDeathSubtype.Weapon => "weapon",
+        _ => "unknown",
+    };
+
+    /// <summary>
+    /// Classify top-level <see cref="ReplayDeathCause"/> checking actual inflictor (<c>trigger_hurt</c>,
+    /// turret, crush movers, lava, slime) BEFORE falling back to generic <c>void</c>/<c>fall</c>, fixing the
+    /// Wave 15 misattribution where <c>trigger_hurt</c> (which deals <see cref="DeathTypes.Void"/>) was bucketed
+    /// under <see cref="ReplayDeathCause.FallVoid"/> (Wave 16 F1).
+    /// </summary>
     public static ReplayDeathCause ClassifyDeathCause(int outcomeCode, string? deathType, string? inflictor)
+        => ClassifyDeathCause(outcomeCode, deathType, inflictor, isSelfKill: false);
+
+    /// <inheritdoc cref="ClassifyDeathCause(int, string?, string?)"/>
+    public static ReplayDeathCause ClassifyDeathCause(int outcomeCode, string? deathType, string? inflictor,
+        bool isSelfKill)
     {
         if (outcomeCode == 3)
             return ReplayDeathCause.FallVoid;
         if (outcomeCode != 2)
             return ReplayDeathCause.None;
-        if (string.IsNullOrEmpty(deathType))
-            return ReplayDeathCause.Unknown;
-        if (deathType.Contains("lava", StringComparison.OrdinalIgnoreCase)) return ReplayDeathCause.Lava;
-        if (deathType.Contains("slime", StringComparison.OrdinalIgnoreCase)) return ReplayDeathCause.Slime;
-        if (deathType.Contains("fall", StringComparison.OrdinalIgnoreCase)
-            || deathType.Contains("void", StringComparison.OrdinalIgnoreCase)) return ReplayDeathCause.FallVoid;
-        if (deathType.Contains("hurt", StringComparison.OrdinalIgnoreCase)
-            || (inflictor?.Contains("trigger_hurt", StringComparison.OrdinalIgnoreCase) ?? false))
-            return ReplayDeathCause.TriggerHurt;
-        if (deathType.Contains("turret", StringComparison.OrdinalIgnoreCase)
-            || (inflictor?.Contains("turret", StringComparison.OrdinalIgnoreCase) ?? false))
+
+        string dt = deathType ?? "";
+        string inf = inflictor ?? "";
+
+        if (dt.Contains("lava", StringComparison.OrdinalIgnoreCase)) return ReplayDeathCause.Lava;
+        if (dt.Contains("slime", StringComparison.OrdinalIgnoreCase)) return ReplayDeathCause.Slime;
+        if (dt.Contains("turret", StringComparison.OrdinalIgnoreCase)
+            || inf.Contains("turret", StringComparison.OrdinalIgnoreCase))
             return ReplayDeathCause.Turret;
-        if (deathType.Contains("telefrag", StringComparison.OrdinalIgnoreCase)) return ReplayDeathCause.Telefrag;
-        if (deathType.Contains("drown", StringComparison.OrdinalIgnoreCase)) return ReplayDeathCause.Drown;
-        if (deathType.Contains("crush", StringComparison.OrdinalIgnoreCase)) return ReplayDeathCause.Crush;
-        if (deathType.Contains("suicide", StringComparison.OrdinalIgnoreCase)
-            || deathType.Contains("self", StringComparison.OrdinalIgnoreCase)) return ReplayDeathCause.WeaponSelf;
-        return ReplayDeathCause.WeaponEnemy;
+        if (dt.Contains("telefrag", StringComparison.OrdinalIgnoreCase)) return ReplayDeathCause.Telefrag;
+        if (dt.Contains("drown", StringComparison.OrdinalIgnoreCase)) return ReplayDeathCause.Drown;
+        if (dt.Contains("crush", StringComparison.OrdinalIgnoreCase)
+            || inf.StartsWith("func_door", StringComparison.OrdinalIgnoreCase)
+            || inf.StartsWith("func_plat", StringComparison.OrdinalIgnoreCase)
+            || inf.StartsWith("door", StringComparison.OrdinalIgnoreCase)
+            || inf.StartsWith("plat", StringComparison.OrdinalIgnoreCase))
+            return ReplayDeathCause.Crush;
+
+        // Check actual trigger_hurt / laser inflictors BEFORE generic "void" (Triggers.HurtTouch passes DeathTypes.Void).
+        if (inf.Contains("trigger_hurt", StringComparison.OrdinalIgnoreCase)
+            || dt.Contains("hurt", StringComparison.OrdinalIgnoreCase)
+            || inf.StartsWith("misc_laser", StringComparison.OrdinalIgnoreCase))
+            return ReplayDeathCause.TriggerHurt;
+
+        if (dt.Contains("fall", StringComparison.OrdinalIgnoreCase)
+            || dt.Contains("void", StringComparison.OrdinalIgnoreCase))
+            return ReplayDeathCause.FallVoid;
+
+        if (dt.Contains("suicide", StringComparison.OrdinalIgnoreCase)
+            || dt.Contains("self", StringComparison.OrdinalIgnoreCase))
+            return ReplayDeathCause.WeaponSelf;
+
+        if (dt.Length == 0 || dt.Equals("unknown", StringComparison.OrdinalIgnoreCase))
+            return ReplayDeathCause.Unknown;
+
+        return isSelfKill ? ReplayDeathCause.WeaponSelf : ReplayDeathCause.WeaponEnemy;
+    }
+
+    /// <summary>
+    /// Wave 16 F1 fine-grained physics death subtype classification separating <c>sky_drop</c>, <c>deep_fall</c>,
+    /// <c>lethal_trigger</c>, <c>damage_trigger</c>, <c>lava</c>, <c>slime</c>, <c>weapon</c>, and <c>unknown</c>
+    /// from inflictor identity, trigger damage magnitude, and pre-death vertical trajectory. Zero allocations.
+    /// </summary>
+    public static ReplayDeathSubtype ClassifyDeathSubtype(
+        int outcomeCode,
+        string? deathType,
+        string? inflictorClassName,
+        float inflictorDamage = 0f,
+        float fallDistance = 0f,
+        bool hitSkyOrOutOfBounds = false,
+        bool isWeaponKill = false)
+    {
+        if (outcomeCode == 3)
+            return ReplayDeathSubtype.SkyDrop;
+        if (outcomeCode != 2)
+            return ReplayDeathSubtype.None;
+
+        string dt = deathType ?? "";
+        string inf = inflictorClassName ?? "";
+
+        if (dt.Contains("lava", StringComparison.OrdinalIgnoreCase))
+            return ReplayDeathSubtype.Lava;
+        if (dt.Contains("slime", StringComparison.OrdinalIgnoreCase))
+            return ReplayDeathSubtype.Slime;
+        if (dt.Contains("turret", StringComparison.OrdinalIgnoreCase)
+            || inf.Contains("turret", StringComparison.OrdinalIgnoreCase))
+            return ReplayDeathSubtype.Weapon;
+
+        // Check actual hurt/laser triggers BEFORE generic "void" (Triggers.HurtTouch deals DeathTypes.Void).
+        bool isHurtTrigger = inf.Contains("trigger_hurt", StringComparison.OrdinalIgnoreCase)
+            || dt.Contains("hurt", StringComparison.OrdinalIgnoreCase)
+            || inf.StartsWith("misc_laser", StringComparison.OrdinalIgnoreCase);
+        if (isHurtTrigger)
+        {
+            if (hitSkyOrOutOfBounds && fallDistance >= 512f)
+                return ReplayDeathSubtype.SkyDrop;
+            if (inflictorDamage > 0f && inflictorDamage < 1000f)
+                return ReplayDeathSubtype.DamageTrigger;
+            return ReplayDeathSubtype.LethalTrigger;
+        }
+
+        if (dt.Contains("fall", StringComparison.OrdinalIgnoreCase))
+            return hitSkyOrOutOfBounds ? ReplayDeathSubtype.SkyDrop : ReplayDeathSubtype.DeepFall;
+
+        if (dt.Contains("void", StringComparison.OrdinalIgnoreCase))
+        {
+            if (hitSkyOrOutOfBounds)
+                return ReplayDeathSubtype.SkyDrop;
+            if (fallDistance >= 256f)
+                return ReplayDeathSubtype.DeepFall;
+            return ReplayDeathSubtype.LethalTrigger;
+        }
+
+        if (dt.Contains("drown", StringComparison.OrdinalIgnoreCase)
+            || dt.Contains("telefrag", StringComparison.OrdinalIgnoreCase)
+            || dt.Contains("crush", StringComparison.OrdinalIgnoreCase)
+            || inf.StartsWith("func_door", StringComparison.OrdinalIgnoreCase)
+            || inf.StartsWith("func_plat", StringComparison.OrdinalIgnoreCase))
+            return ReplayDeathSubtype.Unknown;
+
+        if (isWeaponKill
+            || dt.Contains("suicide", StringComparison.OrdinalIgnoreCase)
+            || dt.Contains("self", StringComparison.OrdinalIgnoreCase)
+            || dt.Contains("weapon", StringComparison.OrdinalIgnoreCase))
+            return ReplayDeathSubtype.Weapon;
+
+        if (dt.Length == 0 || dt.Equals("unknown", StringComparison.OrdinalIgnoreCase))
+            return ReplayDeathSubtype.Unknown;
+
+        // Remaining named weapon death tags (blaster, devastator, vortex, machinegun, etc.).
+        if (Weapons.ByName(DeathTypes.WeaponNetNameOf(dt)) is not null)
+            return ReplayDeathSubtype.Weapon;
+
+        return ReplayDeathSubtype.Unknown;
     }
 
     // ---- canonical ordinal-key writers (all keys strictly sorted in ordinal order!) ----

@@ -59,6 +59,15 @@ public sealed class NeuralStagnantDetour
     /// <summary>Minimum geodesic best-distance improvement (qu) that resets stagnation, loop, and no-progress counters.</summary>
     public const float ProgressEpsilon = 24f;
 
+    /// <summary>Wave 16 F2: net route progress (qu) required to clear loop escalation and forced-successor recovery.</summary>
+    public const float EscalationProgressThreshold = 96f;
+
+    /// <summary>Wave 16 F2: repeated loop detections without 96u net progress before forcing a genuinely distinct verified successor.</summary>
+    public const int LoopDetectionsBeforeForcedSuccessor = 2;
+
+    /// <summary>Wave 16 F2: additional stalled decisions without 96u net progress after forced successor before safe breadcrumb backtrack.</summary>
+    public const int StalledDecisionsBeforeBreadcrumbBacktrack = 32;
+
     /// <summary>Maximum decisions a Tier-1 corner escape or unreachable rescue detour remains active (~1.75 s at 16 Hz).</summary>
     public const int DetourMaxSteps = 28;
 
@@ -115,6 +124,9 @@ public sealed class NeuralStagnantDetour
         public Vector3 Origin;
         public Vector3 TargetPoint;
         public Vector3 Heading;
+        public int FromSpanIdx;
+        public int ToSpanIdx;
+        public bool HasSpanIndices;
         public int FromCellX;
         public int FromCellY;
         public short FromFloorZ;
@@ -172,6 +184,12 @@ public sealed class NeuralStagnantDetour
     private bool _jumpPadCountPrimed;
     private float _bestDist = float.MaxValue;
     private bool _hasFiniteBestDist;
+    private float _escalationBestDist = float.MaxValue;
+    private int _loopDetectionsWithoutNetProgress;
+    private bool _waitingForForcedSuccessorProgress;
+    private int _stalledAfterForcedSuccessor;
+    private int _lastForcedSuccessorSpanIdx = -1;
+    private float _prevDetourDistSq = float.MaxValue;
     private int _decisionCounter;
     private int _stagnantCount;
     private int _noProgressCount;
@@ -184,8 +202,11 @@ public sealed class NeuralStagnantDetour
     private bool _active;
     private bool _activeIsBacktrack;
     private bool _activeIsBreadcrumbBacktrack;
+    private bool _activeIsForcedSuccessor;
     private Vector3 _detourPoint;
     private Vector3 _detourStartOrigin;
+    private int _detourStartSpanIdx = -1;
+    private int _detourTargetSpanIdx = -1;
     private Vector3 _pendingBreadcrumbOnward;
     private bool _hasPendingBreadcrumbOnward;
     private int _stepsRemaining;
@@ -215,6 +236,7 @@ public sealed class NeuralStagnantDetour
     private int _edgeBanCount;
     private int _unreachableRecoveryTriggers;
     private int _banGuardRedirections;
+    private int _forcedSuccessorTriggers;
     private int _banGuardLastEntryIdx = -1;
     private Vector3 _banGuardCachedPoint;
     private int _banGuardConsecutiveSteps;
@@ -223,14 +245,26 @@ public sealed class NeuralStagnantDetour
     /// <summary>True while a temporary escape, unreachable rescue, or backtrack detour waypoint is active.</summary>
     public bool IsActive => _active;
 
-    /// <summary>True while the active detour is a Tier-2 blocked-edge or breadcrumb backtrack escape.</summary>
+    /// <summary>True while the active detour is a Tier-2 blocked-edge, forced-successor, or breadcrumb backtrack escape.</summary>
     public bool IsBacktrackActive => _active && _activeIsBacktrack;
 
     /// <summary>True while the active detour is navigating back to a safe grounded breadcrumb.</summary>
     public bool IsBreadcrumbBacktrackActive => _active && _activeIsBreadcrumbBacktrack;
 
+    /// <summary>True while the active detour is steering to a Wave 16 F2 forced distinct verified non-banned successor.</summary>
+    public bool IsForcedSuccessorActive => _active && _activeIsForcedSuccessor;
+
     /// <summary>Active temporary escape waypoint (valid when <see cref="IsActive"/> is true).</summary>
     public Vector3 DetourPoint => _detourPoint;
+
+    /// <summary>Repeated loop detections accumulated since the last 96u net route progress (Wave 16 F2).</summary>
+    public int LoopDetectionsWithoutNetProgress => _loopDetectionsWithoutNetProgress;
+
+    /// <summary>Stalled decisions elapsed after a forced distinct successor without 96u net progress (Wave 16 F2).</summary>
+    public int StalledAfterForcedSuccessorDecisions => _stalledAfterForcedSuccessor;
+
+    /// <summary>Total Wave 16 F2 forced distinct non-banned successor selections triggered in this episode.</summary>
+    public int ForcedSuccessorTriggers => _forcedSuccessorTriggers;
 
     /// <summary>Current consecutive tight-radius stagnant decision count (for tests).</summary>
     public int StagnantDecisions => _stagnantCount;
@@ -292,7 +326,11 @@ public sealed class NeuralStagnantDetour
 
     /// <summary>True when the directed edge <paramref name="fromOrigin"/> -&gt; <paramref name="toPoint"/> is currently banned.</summary>
     public bool IsEdgeBanned(Vector3 fromOrigin, Vector3 toPoint, NavField field)
-        => IsDirectedEdgeBanned(fromOrigin, toPoint, field, _blockedRing.AsSpan(0, _blockedCount), _decisionCounter);
+        => IsDirectedEdgeBanned(fromOrigin, toPoint, field, _blockedRing.AsSpan(0, _blockedCount), _decisionCounter, route: null);
+
+    /// <summary>True when the exact layer-specific transition <c>(fromSpanIdx -&gt; toSpanIdx)</c> is currently banned (Wave 16 F2).</summary>
+    public bool IsSpanEdgeBanned(int fromSpanIdx, int toSpanIdx)
+        => IsSpanEdgeBanned(fromSpanIdx, toSpanIdx, _blockedRing.AsSpan(0, _blockedCount), _decisionCounter);
 
     /// <summary>
     /// Reset all stagnation, breadcrumb, span-loop, blocked-edge memory, and active detour state on episode start
@@ -332,6 +370,12 @@ public sealed class NeuralStagnantDetour
             ? initialDist
             : float.MaxValue;
         _hasFiniteBestDist = _bestDist < NavDistanceField.Unreachable;
+        _escalationBestDist = _bestDist;
+        _loopDetectionsWithoutNetProgress = 0;
+        _waitingForForcedSuccessorProgress = false;
+        _stalledAfterForcedSuccessor = 0;
+        _lastForcedSuccessorSpanIdx = -1;
+        _prevDetourDistSq = float.MaxValue;
         _decisionCounter = 0;
         _stagnantCount = 0;
         _noProgressCount = 0;
@@ -343,8 +387,11 @@ public sealed class NeuralStagnantDetour
         _active = false;
         _activeIsBacktrack = false;
         _activeIsBreadcrumbBacktrack = false;
+        _activeIsForcedSuccessor = false;
         _detourPoint = Vector3.Zero;
         _detourStartOrigin = origin;
+        _detourStartSpanIdx = -1;
+        _detourTargetSpanIdx = -1;
         _pendingBreadcrumbOnward = Vector3.Zero;
         _hasPendingBreadcrumbOnward = false;
         _stepsRemaining = 0;
@@ -373,6 +420,7 @@ public sealed class NeuralStagnantDetour
             _edgeBanCount = 0;
             _unreachableRecoveryTriggers = 0;
             _banGuardRedirections = 0;
+            _forcedSuccessorTriggers = 0;
         }
     }
 
@@ -382,6 +430,7 @@ public sealed class NeuralStagnantDetour
         _active = false;
         _activeIsBacktrack = false;
         _activeIsBreadcrumbBacktrack = false;
+        _activeIsForcedSuccessor = false;
         _hasPendingBreadcrumbOnward = false;
         _stepsRemaining = 0;
     }
@@ -401,8 +450,15 @@ public sealed class NeuralStagnantDetour
         intent.SpanLoopRevisits = _spanLoopRevisits;
         int activeBans = ActiveBannedEdgeCount;
         intent.ActiveBanCount = activeBans;
-        intent.PlannedEdgeBanned = field is not null && activeBans > 0
-            && IsEdgeBanned(origin, plannedCorridor, field);
+        bool plannedBanned = false;
+        if (field is not null && activeBans > 0)
+        {
+            ReadOnlySpan<BlockedEntry> blocked = _blockedRing.AsSpan(0, _blockedCount);
+            plannedBanned = IsDirectedEdgeBanned(origin, plannedCorridor, field, blocked, _decisionCounter, intent.Route)
+                || (intent.Route is { } r
+                    && FindBannedNormalRouteEdgeIndex(origin, r, field, blocked, _decisionCounter, plannedCorridor) >= 0);
+        }
+        intent.PlannedEdgeBanned = plannedBanned;
     }
 
     /// <summary>
@@ -620,7 +676,41 @@ public sealed class NeuralStagnantDetour
         }
     }
 
-    private void RecordBlocked(Vector3 fromOrigin, Vector3 failedTarget, NavField field, bool enforceOnResume = false)
+    private static bool IsSpanEdgeBanned(int fromSpanIdx, int toSpanIdx,
+        ReadOnlySpan<BlockedEntry> blocked, int nowDecision, bool requireEnforceOnResume = false)
+    {
+        if (fromSpanIdx < 0 || toSpanIdx < 0 || blocked.Length == 0)
+            return false;
+        for (int i = 0; i < blocked.Length; i++)
+        {
+            ref readonly BlockedEntry b = ref blocked[i];
+            if (nowDecision >= b.ExpiresAtDecision) continue;
+            if (requireEnforceOnResume && !b.EnforceOnResume) continue;
+            if (b.HasSpanIndices && b.FromSpanIdx == fromSpanIdx && b.ToSpanIdx == toSpanIdx)
+                return true;
+        }
+        return false;
+    }
+
+    private static int FindBannedSpanEdgeIndex(int fromSpanIdx, int toSpanIdx,
+        ReadOnlySpan<BlockedEntry> blocked, int nowDecision, bool requireEnforceOnResume = true)
+    {
+        if (fromSpanIdx < 0 || toSpanIdx < 0 || blocked.Length == 0)
+            return -1;
+        for (int i = 0; i < blocked.Length; i++)
+        {
+            ref readonly BlockedEntry b = ref blocked[i];
+            if (nowDecision >= b.ExpiresAtDecision) continue;
+            if (requireEnforceOnResume && !b.EnforceOnResume) continue;
+            if (b.HasSpanIndices && b.FromSpanIdx == fromSpanIdx && b.ToSpanIdx == toSpanIdx)
+                return i;
+        }
+        return -1;
+    }
+
+    private void RecordBlocked(Vector3 fromOrigin, Vector3 failedTarget, NavField field,
+        bool enforceOnResume = false, NavDistanceField? route = null,
+        int explicitFromSpan = -1, int explicitToSpan = -1)
     {
         Vector3 delta = failedTarget - fromOrigin;
         delta.Z = 0f;
@@ -630,12 +720,31 @@ public sealed class NeuralStagnantDetour
         bool hasCell = TryResolveSpanKey(field, failedTarget, out int cx, out int cy, out short tfz);
         if (!hasCell)
             hasCell = field.TryCell(failedTarget, out cx, out cy);
+
+        int fromSpanIdx = explicitFromSpan;
+        int toSpanIdx = explicitToSpan;
+        if (route is not null)
+        {
+            if (fromSpanIdx < 0)
+                route.TryResolveSpanIndex(fromOrigin, out fromSpanIdx);
+            if (toSpanIdx < 0)
+                route.TryResolveSpanIndex(failedTarget, out toSpanIdx);
+        }
+        bool hasSpanIndices = fromSpanIdx >= 0 && toSpanIdx >= 0 && fromSpanIdx != toSpanIdx;
         int expiresAt = _decisionCounter + DirectedEdgeBanDuration;
 
-        // Refresh expiry in-place if the same directed edge is already banned so one stuck spot never floods the ring.
+        // Refresh expiry in-place if the same layer-specific span edge or area+cell/heading is already banned.
         for (int i = 0; i < _blockedCount; i++)
         {
             ref BlockedEntry prev = ref _blockedRing[i];
+            if (hasSpanIndices && prev.HasSpanIndices
+                && prev.FromSpanIdx == fromSpanIdx && prev.ToSpanIdx == toSpanIdx)
+            {
+                prev.ExpiresAtDecision = expiresAt;
+                prev.TargetPoint = failedTarget;
+                prev.EnforceOnResume |= enforceOnResume;
+                return;
+            }
             bool sameArea = (fromOrigin - prev.Origin).LengthSquared() <= 48f * 48f
                 && MathF.Abs(fromOrigin.Z - prev.Origin.Z) <= BotNavigation.JumpStepHeight;
             bool sameCell = hasCell && prev.HasCell && cx == prev.CellX && cy == prev.CellY
@@ -647,6 +756,12 @@ public sealed class NeuralStagnantDetour
                 prev.ExpiresAtDecision = expiresAt;
                 prev.TargetPoint = failedTarget;
                 prev.EnforceOnResume |= enforceOnResume;
+                if (hasSpanIndices && !prev.HasSpanIndices)
+                {
+                    prev.FromSpanIdx = fromSpanIdx;
+                    prev.ToSpanIdx = toSpanIdx;
+                    prev.HasSpanIndices = true;
+                }
                 return;
             }
         }
@@ -656,6 +771,9 @@ public sealed class NeuralStagnantDetour
             Origin = fromOrigin,
             TargetPoint = failedTarget,
             Heading = heading,
+            FromSpanIdx = hasSpanIndices ? fromSpanIdx : -1,
+            ToSpanIdx = hasSpanIndices ? toSpanIdx : -1,
+            HasSpanIndices = hasSpanIndices,
             FromCellX = fcx,
             FromCellY = fcy,
             FromFloorZ = ffz,
@@ -674,10 +792,18 @@ public sealed class NeuralStagnantDetour
     }
 
     private static bool IsDirectedEdgeBanned(Vector3 fromOrigin, Vector3 toPoint, NavField field,
-        ReadOnlySpan<BlockedEntry> blocked, int nowDecision)
+        ReadOnlySpan<BlockedEntry> blocked, int nowDecision, NavDistanceField? route = null)
     {
         if (blocked.Length == 0)
             return false;
+
+        if (route is not null
+            && route.TryResolveSpanIndex(fromOrigin, out int fSpan)
+            && route.TryResolveSpanIndex(toPoint, out int tSpan)
+            && IsSpanEdgeBanned(fSpan, tSpan, blocked, nowDecision))
+        {
+            return true;
+        }
 
         Vector3 delta = toPoint - fromOrigin;
         delta.Z = 0f;
@@ -716,10 +842,18 @@ public sealed class NeuralStagnantDetour
     }
 
     private static bool IsBreadcrumbTargetBanned(Vector3 fromOrigin, Vector3 bcPos, NavField field,
-        ReadOnlySpan<BlockedEntry> blocked, int nowDecision)
+        ReadOnlySpan<BlockedEntry> blocked, int nowDecision, NavDistanceField? route = null)
     {
         if (blocked.Length == 0)
             return false;
+
+        if (route is not null
+            && route.TryResolveSpanIndex(fromOrigin, out int fSpan)
+            && route.TryResolveSpanIndex(bcPos, out int tSpan)
+            && IsSpanEdgeBanned(fSpan, tSpan, blocked, nowDecision))
+        {
+            return true;
+        }
 
         bool hasFrom = TryResolveSpanKey(field, fromOrigin, out int fcx, out int fcy, out short ffz);
         bool hasTo = TryResolveSpanKey(field, bcPos, out int tcx, out int tcy, out short tfz);
@@ -742,13 +876,21 @@ public sealed class NeuralStagnantDetour
         return false;
     }
 
-    private const int MaxBanGuardConsecutiveSteps = 16;
+    private const int MaxBanGuardConsecutiveSteps = 24;
 
     private static int FindBannedDirectedEdgeIndex(Vector3 fromOrigin, Vector3 toPoint, NavField field,
-        ReadOnlySpan<BlockedEntry> blocked, int nowDecision)
+        ReadOnlySpan<BlockedEntry> blocked, int nowDecision, NavDistanceField? route = null)
     {
         if (blocked.Length == 0)
             return -1;
+
+        if (route is not null
+            && route.TryResolveSpanIndex(fromOrigin, out int fSpan)
+            && route.TryResolveSpanIndex(toPoint, out int tSpan))
+        {
+            int spanIdx = FindBannedSpanEdgeIndex(fSpan, tSpan, blocked, nowDecision, requireEnforceOnResume: true);
+            if (spanIdx >= 0) return spanIdx;
+        }
 
         bool hasFrom = TryResolveSpanKey(field, fromOrigin, out int fcx, out int fcy, out short ffz);
         bool hasTo = TryResolveSpanKey(field, toPoint, out int tcx, out int tcy, out short tfz);
@@ -784,11 +926,28 @@ public sealed class NeuralStagnantDetour
         if (blocked.Length == 0)
             return -1;
 
+        // Wave 16 F2: check exact layer-specific (fromSpanIdx, toSpanIdx) on the immediate planned hop
+        // (and 1 hop ahead within 64 qu) so resuming normal route following never re-enters a banned transition.
+        if (route.TryGetPlannedEdge(origin, out int curSpan, out int nxtSpan, out _))
+        {
+            int spanHit = FindBannedSpanEdgeIndex(curSpan, nxtSpan, blocked, nowDecision, requireEnforceOnResume: true);
+            if (spanHit >= 0) return spanHit;
+
+            int hopNxt = route.NextSpanOf(nxtSpan);
+            if (hopNxt >= 0
+                && route.TryGetSpanPosition(nxtSpan, out Vector3 hopPos, out _)
+                && (hopPos - origin).LengthSquared() <= 64f * 64f)
+            {
+                int hHit = FindBannedSpanEdgeIndex(nxtSpan, hopNxt, blocked, nowDecision, requireEnforceOnResume: true);
+                if (hHit >= 0) return hHit;
+            }
+        }
+
         Vector3 probe = route.PointAlongRoute(origin, 160f);
         Vector3 d = probe - origin;
         if (d.X * d.X + d.Y * d.Y >= 32f * 32f)
         {
-            int idx = FindBannedDirectedEdgeIndex(origin, probe, field, blocked, nowDecision);
+            int idx = FindBannedDirectedEdgeIndex(origin, probe, field, blocked, nowDecision, route);
             if (idx >= 0) return idx;
         }
         if (plannedCorridor is Vector3 corr)
@@ -797,7 +956,7 @@ public sealed class NeuralStagnantDetour
             float dcSq = dc.X * dc.X + dc.Y * dc.Y;
             if (dcSq >= 32f * 32f && dcSq <= 224f * 224f)
             {
-                int idx = FindBannedDirectedEdgeIndex(origin, corr, field, blocked, nowDecision);
+                int idx = FindBannedDirectedEdgeIndex(origin, corr, field, blocked, nowDecision, route);
                 if (idx >= 0) return idx;
             }
         }
@@ -817,7 +976,7 @@ public sealed class NeuralStagnantDetour
             && _banGuardCachedPoint != Vector3.Zero
             && (origin - _banGuardCachedPoint).LengthSquared() > 48f * 48f
             && route.DistanceAt(_banGuardCachedPoint) < NavDistanceField.Unreachable
-            && !IsDirectedEdgeBanned(origin, _banGuardCachedPoint, field, blocked, _decisionCounter)
+            && !IsDirectedEdgeBanned(origin, _banGuardCachedPoint, field, blocked, _decisionCounter, route)
             && IsHullAndFloorSafe(bot, origin, _banGuardCachedPoint, mins, maxs, field, features))
         {
             altSelected = _banGuardCachedPoint;
@@ -827,6 +986,8 @@ public sealed class NeuralStagnantDetour
             int offset = bannedIdx + _banGuardRedirections;
             if (!TrySelectEscapeWaypointCore(bot, field, route, realGoal, offset, blocked, _decisionCounter,
                     backtrackMode: false, out altSelected, features)
+                && !TrySelectForcedDistinctSuccessor(bot, field, route, realGoal, blocked, _decisionCounter, features,
+                    out altSelected, out _)
                 && !TrySelectEscapeWaypointCore(bot, field, route, realGoal, offset, blocked, _decisionCounter,
                     backtrackMode: true, out altSelected, features))
             {
@@ -839,6 +1000,97 @@ public sealed class NeuralStagnantDetour
         _banGuardRedirections++;
         detourPoint = altSelected;
         return true;
+    }
+
+    /// <summary>
+    /// Wave 16 F2: select a genuinely DIFFERENT verified non-banned successor span from the NavDistanceField
+    /// neighborhood (passing full <see cref="IsHullAndFloorSafe"/> hull sweep, dense floor, <c>OverlapsHurtBox</c>,
+    /// and non-lethal floor checks), strictly avoiding the planned failing transition, the last forced successor,
+    /// and all active layer-specific <c>(fromSpanIdx, toSpanIdx)</c> bans. Zero heap allocations.
+    /// </summary>
+    private bool TrySelectForcedDistinctSuccessor(Player bot, NavField field, NavDistanceField route,
+        Vector3 realGoal, ReadOnlySpan<BlockedEntry> blocked, int nowDecision, MapFeatures? features,
+        out Vector3 successorPos, out int successorSpanIdx)
+    {
+        successorPos = Vector3.Zero;
+        successorSpanIdx = -1;
+
+        Vector3 origin = bot.Origin;
+        Vector3 mins = bot.Mins != Vector3.Zero ? bot.Mins : SpawnSystem.PlayerMins;
+        Vector3 maxs = bot.Maxs != Vector3.Zero ? bot.Maxs : SpawnSystem.PlayerMaxs;
+
+        if (route.TryResolveSpanIndex(origin, out int fromSpan))
+        {
+            int plannedTo = route.NextSpanOf(fromSpan);
+            Span<int> bannedFrom = stackalloc int[BlockedRingCapacity];
+            Span<int> bannedTo = stackalloc int[BlockedRingCapacity];
+            int banCount = 0;
+            for (int i = 0; i < blocked.Length && banCount < BlockedRingCapacity; i++)
+            {
+                ref readonly BlockedEntry b = ref blocked[i];
+                if (nowDecision >= b.ExpiresAtDecision || !b.HasSpanIndices) continue;
+                bannedFrom[banCount] = b.FromSpanIdx;
+                bannedTo[banCount] = b.ToSpanIdx;
+                banCount++;
+            }
+
+            Span<int> candSpans = stackalloc int[16];
+            Span<Vector3> candPos = stackalloc Vector3[16];
+            int n = route.CollectAlternativeSuccessors(
+                fromSpan,
+                plannedTo,
+                bannedFrom[..banCount],
+                bannedTo[..banCount],
+                candSpans,
+                candPos,
+                maxCellRadius: 9);
+
+            for (int i = 0; i < n; i++)
+            {
+                int cSpan = candSpans[i];
+                Vector3 cPos = candPos[i];
+                if (cSpan == _lastForcedSuccessorSpanIdx) continue;
+                if ((cPos - origin).LengthSquared() < 96f * 96f) continue;
+                if (IsSpanEdgeBanned(fromSpan, cSpan, blocked, nowDecision)) continue;
+                if (IsDirectedEdgeBanned(origin, cPos, field, blocked, nowDecision, route)) continue;
+                if (!IsHullAndFloorSafe(bot, origin, cPos, mins, maxs, field, features)) continue;
+
+                successorPos = cPos;
+                successorSpanIdx = cSpan;
+                return true;
+            }
+        }
+
+        // Fallback to backtrack escape scan excluding any banned span edge or previously failed forced successor.
+        if (TrySelectEscapeWaypointCore(bot, field, route, realGoal, _attempts + _forcedSuccessorTriggers + 1,
+                blocked, nowDecision, backtrackMode: true, out Vector3 altPos, features)
+            || TrySelectEscapeWaypointCore(bot, field, route, realGoal, _attempts + _forcedSuccessorTriggers + 1,
+                blocked, nowDecision, backtrackMode: false, out altPos, features))
+        {
+            route.TryResolveSpanIndex(altPos, out int altSpan);
+            if (altSpan != _lastForcedSuccessorSpanIdx)
+            {
+                successorPos = altPos;
+                successorSpanIdx = altSpan;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void BanCurrentFailingRouteEdge(Vector3 origin, NavDistanceField route, NavField field,
+        Vector3 realGoal, bool enforceOnResume)
+    {
+        int fromSpan = -1;
+        int toSpan = -1;
+        route.TryGetPlannedEdge(origin, out fromSpan, out toSpan, out _);
+
+        Vector3 failingProbe = route.PointAlongRoute(origin, 160f);
+        Vector3 failingDelta = failingProbe - origin;
+        if (failingDelta.X * failingDelta.X + failingDelta.Y * failingDelta.Y < 16f * 16f)
+            failingProbe = realGoal;
+        RecordBlocked(origin, failingProbe, field, enforceOnResume: enforceOnResume, route: route,
+            explicitFromSpan: fromSpan, explicitToSpan: toSpan);
     }
 
     /// <summary>
@@ -857,6 +1109,7 @@ public sealed class NeuralStagnantDetour
             _active = false;
             _activeIsBacktrack = false;
             _activeIsBreadcrumbBacktrack = false;
+            _activeIsForcedSuccessor = false;
             _hasPendingBreadcrumbOnward = false;
             _stepsRemaining = 0;
             _hasPrevOrigin = false;
@@ -892,6 +1145,7 @@ public sealed class NeuralStagnantDetour
             _jumpPadCountPrimed = true;
             _bestDist = hasFiniteGeo ? rawDist : euclidDist;
             _hasFiniteBestDist = hasFiniteGeo;
+            _escalationBestDist = hasFiniteGeo ? rawDist : float.MaxValue;
             RecordSafeGroundedSpan(bot, field, route, features);
             return false;
         }
@@ -918,6 +1172,7 @@ public sealed class NeuralStagnantDetour
             _active = false;
             _activeIsBacktrack = false;
             _activeIsBreadcrumbBacktrack = false;
+            _activeIsForcedSuccessor = false;
             _hasPendingBreadcrumbOnward = false;
             _stepsRemaining = 0;
             _anchor = origin;
@@ -930,6 +1185,19 @@ public sealed class NeuralStagnantDetour
             if (hasFiniteGeo)
             {
                 _unreachableCount = 0;
+                if (_escalationBestDist >= NavDistanceField.Unreachable || rawDist < _escalationBestDist - EscalationProgressThreshold)
+                {
+                    _escalationBestDist = rawDist;
+                    _loopDetectionsWithoutNetProgress = 0;
+                    _waitingForForcedSuccessorProgress = false;
+                    _stalledAfterForcedSuccessor = 0;
+                    _lastForcedSuccessorSpanIdx = -1;
+                }
+                else if (rawDist < _escalationBestDist)
+                {
+                    _escalationBestDist = rawDist;
+                }
+
                 if (!_hasFiniteBestDist || rawDist < _bestDist - ProgressEpsilon)
                 {
                     _bestDist = rawDist;
@@ -954,11 +1222,24 @@ public sealed class NeuralStagnantDetour
         }
 
         // Real best-distance progress resets tight-radius stagnation, long no-progress, loop, and local-escape counters.
-        // CRITICAL: Never let a transient unreachable Euclidean fallback poison _bestDist below the real geodesic length!
+        // Wave 16 F2: loop-escalation counters ONLY clear on genuine >= 96u net geodesic progress.
         bool madeProgress = false;
         if (hasFiniteGeo)
         {
             _unreachableCount = 0;
+            if (_escalationBestDist >= NavDistanceField.Unreachable)
+            {
+                _escalationBestDist = rawDist;
+            }
+            else if (rawDist < _escalationBestDist - EscalationProgressThreshold)
+            {
+                _escalationBestDist = rawDist;
+                _loopDetectionsWithoutNetProgress = 0;
+                _waitingForForcedSuccessorProgress = false;
+                _stalledAfterForcedSuccessor = 0;
+                _lastForcedSuccessorSpanIdx = -1;
+            }
+
             if (!_hasFiniteBestDist)
             {
                 _bestDist = rawDist;
@@ -1000,6 +1281,7 @@ public sealed class NeuralStagnantDetour
                 _active = false;
                 _activeIsBacktrack = false;
                 _activeIsBreadcrumbBacktrack = false;
+                _activeIsForcedSuccessor = false;
                 _hasPendingBreadcrumbOnward = false;
                 _stepsRemaining = 0;
                 _cooldown = DetourCooldownSteps;
@@ -1010,6 +1292,103 @@ public sealed class NeuralStagnantDetour
         RecordSafeGroundedSpan(bot, field, route, features);
 
         ReadOnlySpan<BlockedEntry> blocked = _blockedRing.AsSpan(0, _blockedCount);
+
+        // Wave 16 F2: after 32 genuinely stalled decisions following a forced distinct successor without 96u
+        // net progress, ban the stalled transition and backtrack to the last confirmed safe breadcrumb span
+        // to replan. Active forward motion closing toward the forced detour waypoint or genuine route progress
+        // does not count as stalled.
+        if (_waitingForForcedSuccessorProgress)
+        {
+            bool closingOnActiveDetour = false;
+            if (_active)
+            {
+                float curDetSq = (origin - _detourPoint).LengthSquared();
+                if (_prevDetourDistSq < float.MaxValue && curDetSq < _prevDetourDistSq - 64f)
+                    closingOnActiveDetour = true;
+                _prevDetourDistSq = curDetSq;
+            }
+            else
+            {
+                _prevDetourDistSq = float.MaxValue;
+            }
+
+            if (!madeProgress && !closingOnActiveDetour)
+                _stalledAfterForcedSuccessor++;
+
+            if (_stalledAfterForcedSuccessor >= StalledDecisionsBeforeBreadcrumbBacktrack)
+            {
+                if (_active)
+                {
+                    RecordBlocked(_detourStartOrigin, _detourPoint, field, enforceOnResume: true, route: route,
+                        explicitFromSpan: _detourStartSpanIdx, explicitToSpan: _detourTargetSpanIdx);
+                }
+                BanCurrentFailingRouteEdge(origin, route, field, realGoal, enforceOnResume: true);
+                blocked = _blockedRing.AsSpan(0, _blockedCount);
+
+                _waitingForForcedSuccessorProgress = false;
+                _stalledAfterForcedSuccessor = 0;
+                _prevDetourDistSq = float.MaxValue;
+
+                if (TrySelectBreadcrumbBacktrack(bot, field, route, realGoal, blocked, _decisionCounter, features,
+                        out Vector3 escBcPos, out Vector3 escOnwardPos))
+                {
+                    _attempts++;
+                    _active = true;
+                    _activeIsBacktrack = true;
+                    _activeIsBreadcrumbBacktrack = true;
+                    _activeIsForcedSuccessor = false;
+                    _detourPoint = escBcPos;
+                    _detourStartOrigin = origin;
+                    route.TryResolveSpanIndex(origin, out _detourStartSpanIdx);
+                    route.TryResolveSpanIndex(escBcPos, out _detourTargetSpanIdx);
+                    _pendingBreadcrumbOnward = escOnwardPos;
+                    _hasPendingBreadcrumbOnward = true;
+                    _stepsRemaining = BacktrackDetourMaxSteps;
+                    _detourStartDist = hasFiniteGeo ? rawDist : curDist;
+                    _stagnantCount = 0;
+                    _loopSteps = 0;
+                    _loopAnchor = origin;
+                    _noProgressCount = 0;
+                    _failedLocalEscapes = 0;
+                    _loopDetectionsWithoutNetProgress = 0;
+                    _spanLoopRevisits = 0;
+                    _spanHistoryCount = 0;
+                    _spanHistoryWriteIdx = 0;
+                    _anchor = origin;
+                    _tier2Triggers++;
+                    _breadcrumbBacktrackTriggers++;
+                    detourPoint = escBcPos;
+                    return true;
+                }
+
+                // If no safe breadcrumb is reachable with an alternate onward route, force a fresh non-banned escape.
+                _active = false;
+                _activeIsBacktrack = false;
+                _activeIsBreadcrumbBacktrack = false;
+                _activeIsForcedSuccessor = false;
+                _hasPendingBreadcrumbOnward = false;
+                _stepsRemaining = 0;
+                if (TrySelectForcedDistinctSuccessor(bot, field, route, realGoal, blocked, _decisionCounter, features,
+                        out Vector3 altEscPos, out int altEscSpan))
+                {
+                    _attempts++;
+                    _active = true;
+                    _activeIsBacktrack = true;
+                    _activeIsForcedSuccessor = true;
+                    _detourPoint = altEscPos;
+                    _detourStartOrigin = origin;
+                    route.TryResolveSpanIndex(origin, out _detourStartSpanIdx);
+                    _detourTargetSpanIdx = altEscSpan;
+                    _lastForcedSuccessorSpanIdx = altEscSpan;
+                    _stepsRemaining = BacktrackDetourMaxSteps;
+                    _detourStartDist = hasFiniteGeo ? rawDist : curDist;
+                    _forcedSuccessorTriggers++;
+                    _tier2Triggers++;
+                    detourPoint = altEscPos;
+                    return true;
+                }
+            }
+        }
 
         if (_active)
         {
@@ -1028,13 +1407,17 @@ public sealed class NeuralStagnantDetour
                 Vector3 onward = _pendingBreadcrumbOnward;
                 _hasPendingBreadcrumbOnward = false;
                 _activeIsBreadcrumbBacktrack = false;
+                _activeIsForcedSuccessor = false;
+                _failedLocalEscapes = 0;
 
                 if (route.DistanceAt(onward) < NavDistanceField.Unreachable
-                    && !IsDirectedEdgeBanned(origin, onward, field, blocked, _decisionCounter)
+                    && !IsDirectedEdgeBanned(origin, onward, field, blocked, _decisionCounter, route)
                     && IsHullAndFloorSafe(bot, origin, onward, mins, maxs, field, features))
                 {
                     _detourPoint = onward;
                     _detourStartOrigin = origin;
+                    route.TryResolveSpanIndex(origin, out _detourStartSpanIdx);
+                    route.TryResolveSpanIndex(onward, out _detourTargetSpanIdx);
                     _stepsRemaining = DetourMaxSteps;
                     _detourStartDist = hasFiniteGeo ? rawDist : curDist;
                     detourPoint = onward;
@@ -1061,11 +1444,12 @@ public sealed class NeuralStagnantDetour
 
             if (_stepsRemaining <= 0 || reachedDetour || dzDetour > BotNavigation.JumpStepHeight * 1.5f)
             {
-                // If this detour failed to produce meaningful distance reduction, ban its directed edge for 256 decisions.
+                // If this detour failed to produce meaningful distance reduction, ban its layer-specific edge for 256 decisions.
                 bool improvedAfterDetour = hasFiniteGeo && rawDist < _detourStartDist - ProgressEpsilon;
                 if (!improvedAfterDetour)
                 {
-                    RecordBlocked(_detourStartOrigin, _detourPoint, field, enforceOnResume: true);
+                    RecordBlocked(_detourStartOrigin, _detourPoint, field, enforceOnResume: true, route: route,
+                        explicitFromSpan: _detourStartSpanIdx, explicitToSpan: _detourTargetSpanIdx);
                     blocked = _blockedRing.AsSpan(0, _blockedCount);
                     if (!_activeIsBreadcrumbBacktrack)
                         _failedLocalEscapes++;
@@ -1073,6 +1457,7 @@ public sealed class NeuralStagnantDetour
                 _active = false;
                 _activeIsBacktrack = false;
                 _activeIsBreadcrumbBacktrack = false;
+                _activeIsForcedSuccessor = false;
                 _hasPendingBreadcrumbOnward = false;
                 _stepsRemaining = 0;
                 _cooldown = DetourCooldownSteps;
@@ -1135,9 +1520,12 @@ public sealed class NeuralStagnantDetour
                 _active = true;
                 _activeIsBacktrack = false;
                 _activeIsBreadcrumbBacktrack = false;
+                _activeIsForcedSuccessor = false;
                 _hasPendingBreadcrumbOnward = false;
                 _detourPoint = rescuePt;
                 _detourStartOrigin = origin;
+                route.TryResolveSpanIndex(origin, out _detourStartSpanIdx);
+                route.TryResolveSpanIndex(rescuePt, out _detourTargetSpanIdx);
                 _stepsRemaining = DetourMaxSteps;
                 _detourStartDist = curDist;
                 _unreachableCount = 0;
@@ -1157,13 +1545,15 @@ public sealed class NeuralStagnantDetour
             && _failedLocalEscapes >= FailedLocalEscapesBeforeBreadcrumb
             && _stagnantCount >= StagnantThreshold;
 
-        // Priority 3 (Wave 10 F2 + Wave 11 R2): after 128 decisions without 24-qu genuine route improvement,
-        // trigger on EITHER local confinement (>= 64 decisions inside 224 qu) OR repeated span loops
-        // (>= SpanLoopRevisitThreshold genuine cycles, independently of the 224-qu confinement check!).
+        // Priority 3 (Wave 10 F2 + Wave 11 R2 + Wave 16 F2): after 128 decisions without 24-qu genuine route
+        // improvement, trigger on EITHER local confinement (>= 64 decisions inside 224 qu) OR repeated span loops.
+        // Keep the full 128-decision window so a first Tier-2 escape has time to route around obstacles before
+        // escalating to a 2nd repeated loop detection without 96u net progress.
         float dropAboveGoal = origin.Z - realGoal.Z;
         bool verticalStopDrop = stopAtGoal && hasFiniteGeo
             && dropAboveGoal > BotNavigation.JumpStepHeight * 2f
             && rawDist < dropAboveGoal;
+        bool nearStopGoal = stopAtGoal && hasFiniteGeo && rawDist <= 144f;
         bool spanLoopTriggered = !verticalStopDrop && (!stopAtGoal || bot.OnGround) && _spanLoopRevisits >= SpanLoopRevisitThreshold;
         bool tier2Due = _cooldown <= 0
             && _noProgressCount >= NoProgressBacktrackThreshold
@@ -1171,19 +1561,61 @@ public sealed class NeuralStagnantDetour
 
         if (breadcrumbDue || tier2Due)
         {
-            // Ban the failing corridor directed edge from origin for 256 decisions.
-            Vector3 failingProbe = route.PointAlongRoute(origin, 160f);
-            Vector3 failingDelta = failingProbe - origin;
-            if (failingDelta.X * failingDelta.X + failingDelta.Y * failingDelta.Y < 16f * 16f)
-                failingProbe = realGoal;
-            RecordBlocked(origin, failingProbe, field, enforceOnResume: _failedLocalEscapes >= FailedLocalEscapesBeforeBreadcrumb);
+            if (tier2Due && spanLoopTriggered)
+            {
+                _spanLoopDetections++;
+                _loopDetectionsWithoutNetProgress++;
+            }
+
+            // Wave 16 F2: ban the exact failing layer-specific planned edge (fromSpanIdx, toSpanIdx) AND
+            // corridor probe; activate hard resume-interception once 2 repeated loop detections (without 96u net
+            // progress) or 2 failed local escapes prove the transition is stuck.
+            bool enforceBan = (spanLoopTriggered && _loopDetectionsWithoutNetProgress >= LoopDetectionsBeforeForcedSuccessor)
+                || _failedLocalEscapes >= FailedLocalEscapesBeforeBreadcrumb;
+            BanCurrentFailingRouteEdge(origin, route, field, realGoal, enforceOnResume: enforceBan);
             blocked = _blockedRing.AsSpan(0, _blockedCount);
 
-            if (tier2Due && spanLoopTriggered)
-                _spanLoopDetections++;
+            // Wave 16 F2: after 2 repeated loop detections without 96u net progress, force selection of a
+            // genuinely DIFFERENT verified non-banned successor passing full hull/floor/hurt checks!
+            if (tier2Due && spanLoopTriggered
+                && _loopDetectionsWithoutNetProgress >= LoopDetectionsBeforeForcedSuccessor
+                && TrySelectForcedDistinctSuccessor(bot, field, route, realGoal, blocked, _decisionCounter, features,
+                    out Vector3 forcedPos, out int forcedSpanIdx))
+            {
+                _attempts++;
+                _active = true;
+                _activeIsBacktrack = true;
+                _activeIsBreadcrumbBacktrack = false;
+                _activeIsForcedSuccessor = true;
+                _hasPendingBreadcrumbOnward = false;
+                _detourPoint = forcedPos;
+                _detourStartOrigin = origin;
+                route.TryResolveSpanIndex(origin, out _detourStartSpanIdx);
+                _detourTargetSpanIdx = forcedSpanIdx;
+                _lastForcedSuccessorSpanIdx = forcedSpanIdx;
+                _waitingForForcedSuccessorProgress = true;
+                _stalledAfterForcedSuccessor = 0;
+                _prevDetourDistSq = (origin - forcedPos).LengthSquared();
+                _stepsRemaining = BacktrackDetourMaxSteps;
+                _detourStartDist = hasFiniteGeo ? rawDist : curDist;
+                _stagnantCount = 0;
+                _loopSteps = 0;
+                _loopAnchor = origin;
+                _noProgressCount = 0;
+                _spanLoopRevisits = 0;
+                _spanHistoryCount = 0;
+                _spanHistoryWriteIdx = 0;
+                _anchor = origin;
+                _tier2Triggers++;
+                _forcedSuccessorTriggers++;
+                detourPoint = forcedPos;
+                return true;
+            }
 
-            // After 2 failed local escapes, try latest reachable breadcrumb with an alternative onward route first!
-            if (_failedLocalEscapes >= FailedLocalEscapesBeforeBreadcrumb
+            // After 2 failed local escapes (or if forced distinct successor found no local non-banned alternative),
+            // backtrack to the latest confirmed safe breadcrumb with an alternative onward route!
+            if ((_failedLocalEscapes >= FailedLocalEscapesBeforeBreadcrumb
+                 || _loopDetectionsWithoutNetProgress >= LoopDetectionsBeforeForcedSuccessor)
                 && TrySelectBreadcrumbBacktrack(bot, field, route, realGoal, blocked, _decisionCounter, features,
                     out Vector3 bcPos, out Vector3 onwardPos))
             {
@@ -1191,8 +1623,11 @@ public sealed class NeuralStagnantDetour
                 _active = true;
                 _activeIsBacktrack = true;
                 _activeIsBreadcrumbBacktrack = true;
+                _activeIsForcedSuccessor = false;
                 _detourPoint = bcPos;
                 _detourStartOrigin = origin;
+                route.TryResolveSpanIndex(origin, out _detourStartSpanIdx);
+                route.TryResolveSpanIndex(bcPos, out _detourTargetSpanIdx);
                 _pendingBreadcrumbOnward = onwardPos;
                 _hasPendingBreadcrumbOnward = true;
                 _stepsRemaining = BacktrackDetourMaxSteps;
@@ -1201,6 +1636,7 @@ public sealed class NeuralStagnantDetour
                 _loopSteps = 0;
                 _loopAnchor = origin;
                 _noProgressCount = 0;
+                _loopDetectionsWithoutNetProgress = 0;
                 _spanLoopRevisits = 0;
                 _spanHistoryCount = 0;
                 _spanHistoryWriteIdx = 0;
@@ -1220,9 +1656,12 @@ public sealed class NeuralStagnantDetour
                 _active = true;
                 _activeIsBacktrack = true;
                 _activeIsBreadcrumbBacktrack = false;
+                _activeIsForcedSuccessor = false;
                 _hasPendingBreadcrumbOnward = false;
                 _detourPoint = backSelected;
                 _detourStartOrigin = origin;
+                route.TryResolveSpanIndex(origin, out _detourStartSpanIdx);
+                route.TryResolveSpanIndex(backSelected, out _detourTargetSpanIdx);
                 _stepsRemaining = BacktrackDetourMaxSteps;
                 _detourStartDist = hasFiniteGeo ? rawDist : curDist;
                 _stagnantCount = 0;
@@ -1239,10 +1678,18 @@ public sealed class NeuralStagnantDetour
             }
 
             _attempts++;
+            _cooldown = Math.Max(_cooldown, DetourCooldownSteps);
             if (tier2Due)
-                _noProgressCount = NoProgressBacktrackThreshold - 32;
+            {
+                _spanLoopRevisits = 0;
+                _noProgressCount = _loopDetectionsWithoutNetProgress >= 1
+                    ? 0
+                    : NoProgressBacktrackThreshold - 32;
+            }
             else
+            {
                 _stagnantCount = StagnantThreshold / 2;
+            }
             return false;
         }
 
@@ -1256,9 +1703,12 @@ public sealed class NeuralStagnantDetour
                 _active = true;
                 _activeIsBacktrack = false;
                 _activeIsBreadcrumbBacktrack = false;
+                _activeIsForcedSuccessor = false;
                 _hasPendingBreadcrumbOnward = false;
                 _detourPoint = selected;
                 _detourStartOrigin = origin;
+                route.TryResolveSpanIndex(origin, out _detourStartSpanIdx);
+                route.TryResolveSpanIndex(selected, out _detourTargetSpanIdx);
                 _stepsRemaining = DetourMaxSteps;
                 _detourStartDist = curDist;
                 _stagnantCount = 0;
@@ -1275,7 +1725,7 @@ public sealed class NeuralStagnantDetour
         // Directed-edge ban enforcement on normal corridor resumption (Finding #6b):
         // prevent walking back onto an active banned directed edge during the 256-decision ban window
         // without starving higher-priority Unreachable/Breadcrumb/Tier-2/Tier-1 recovery or livelocking.
-        if (bot.OnGround && !madeProgress && _banGuardCooldown <= 0 && _blockedCount > 0 && hasFiniteGeo)
+        if (!nearStopGoal && bot.OnGround && !madeProgress && _banGuardCooldown <= 0 && _blockedCount > 0 && hasFiniteGeo)
         {
             int bIdx = FindBannedNormalRouteEdgeIndex(origin, route, field, blocked, _decisionCounter, plannedCorridor);
             if (bIdx >= 0)
@@ -1330,7 +1780,7 @@ public sealed class NeuralStagnantDetour
             if (route.DistanceAt(bcPos) >= NavDistanceField.Unreachable)
                 continue;
 
-            if (IsBreadcrumbTargetBanned(origin, bcPos, field, blocked, nowDecision))
+            if (IsBreadcrumbTargetBanned(origin, bcPos, field, blocked, nowDecision, route))
                 continue;
 
             if (!IsHullAndFloorSafe(bot, origin, bcPos, mins, maxs, field, features))
@@ -1390,7 +1840,7 @@ public sealed class NeuralStagnantDetour
                 if (candDist >= NavDistanceField.Unreachable)
                     continue;
 
-                if (IsDirectedEdgeBanned(fromBc, candPos, field, blocked, nowDecision))
+                if (IsDirectedEdgeBanned(fromBc, candPos, field, blocked, nowDecision, route))
                     continue;
 
                 if (!IsHullAndFloorSafe(bot, fromBc, candPos, mins, maxs, field, features))
@@ -1412,7 +1862,48 @@ public sealed class NeuralStagnantDetour
                 }
             }
         }
-        return found;
+        if (found)
+            return true;
+
+        // Wave 16 F2: also query NavDistanceField distinct non-banned successors from the breadcrumb span
+        // so tight multi-level arenas always find a verified onward replan when available.
+        if (route.TryResolveSpanIndex(fromBc, out int bcSpan))
+        {
+            route.TryResolveSpanIndex(stalledOrigin, out int stalledSpan);
+            Span<int> bFrom = stackalloc int[BlockedRingCapacity];
+            Span<int> bTo = stackalloc int[BlockedRingCapacity];
+            int bCount = 0;
+            for (int i = 0; i < blocked.Length && bCount < BlockedRingCapacity; i++)
+            {
+                ref readonly BlockedEntry b = ref blocked[i];
+                if (nowDecision >= b.ExpiresAtDecision || !b.HasSpanIndices) continue;
+                bFrom[bCount] = b.FromSpanIdx;
+                bTo[bCount] = b.ToSpanIdx;
+                bCount++;
+            }
+
+            Span<int> candSpans = stackalloc int[12];
+            Span<Vector3> candPosArr = stackalloc Vector3[12];
+            int n = route.CollectAlternativeSuccessors(bcSpan, stalledSpan, bFrom[..bCount], bTo[..bCount],
+                candSpans, candPosArr, maxCellRadius: 7);
+            for (int i = 0; i < n; i++)
+            {
+                Vector3 cPos = candPosArr[i];
+                Vector3 cDir = new(cPos.X - fromBc.X, cPos.Y - fromBc.Y, 0f);
+                float cLenSq = cDir.LengthSquared();
+                if (cLenSq < 48f * 48f) continue;
+                if (stalledDir != Vector3.Zero)
+                {
+                    float align = (cDir.X * stalledDir.X + cDir.Y * stalledDir.Y) / MathF.Sqrt(cLenSq);
+                    if (align > 0.75f) continue;
+                }
+                if (IsDirectedEdgeBanned(fromBc, cPos, field, blocked, nowDecision, route)) continue;
+                if (!IsHullAndFloorSafe(bot, fromBc, cPos, mins, maxs, field, features)) continue;
+                bestOnward = cPos;
+                return true;
+            }
+        }
+        return false;
     }
 
     private bool TrySelectNearbyReachableSafeSpan(Player bot, NavField field, NavDistanceField route,
@@ -1430,7 +1921,7 @@ public sealed class NeuralStagnantDetour
             float horizSq = (bcPos.X - origin.X) * (bcPos.X - origin.X) + (bcPos.Y - origin.Y) * (bcPos.Y - origin.Y);
             if (horizSq < 32f * 32f || horizSq > 384f * 384f) continue;
             if (route.DistanceAt(bcPos) >= NavDistanceField.Unreachable) continue;
-            if (IsDirectedEdgeBanned(origin, bcPos, field, blocked, nowDecision)) continue;
+            if (IsDirectedEdgeBanned(origin, bcPos, field, blocked, nowDecision, route)) continue;
             if (IsHullAndFloorSafe(bot, origin, bcPos, mins, maxs, field, features))
             {
                 rescuePos = bcPos;
@@ -1441,7 +1932,7 @@ public sealed class NeuralStagnantDetour
         // 1b. Bounded physical-floor-supported fallback: when standing on a real non-lethal floor whose
         //     NavField column lacks a baked span, snap to the nearest hull-safe, hurt-free finite-route span.
         if (route.TryResolvePhysicalFloorDistance(origin, features, out Vector3 snappedPos, out _)
-            && !IsDirectedEdgeBanned(origin, snappedPos, field, blocked, nowDecision)
+            && !IsDirectedEdgeBanned(origin, snappedPos, field, blocked, nowDecision, route)
             && IsHullAndFloorSafe(bot, origin, snappedPos, mins, maxs, field, features))
         {
             rescuePos = snappedPos;
@@ -1466,7 +1957,7 @@ public sealed class NeuralStagnantDetour
                 float candDist = route.DistanceAt(candPos);
                 if (candDist >= NavDistanceField.Unreachable)
                     continue;
-                if (IsDirectedEdgeBanned(origin, candPos, field, blocked, nowDecision))
+                if (IsDirectedEdgeBanned(origin, candPos, field, blocked, nowDecision, route))
                     continue;
                 if (!IsHullAndFloorSafe(bot, origin, candPos, mins, maxs, field, features))
                     continue;
@@ -1555,8 +2046,8 @@ public sealed class NeuralStagnantDetour
                 if (candDist >= NavDistanceField.Unreachable)
                     continue;
 
-                // Wave 11 R2: reject failed directed edges for 256 decisions.
-                if (IsDirectedEdgeBanned(origin, candPos, field, blocked, nowDecision))
+                // Wave 11 R2 + Wave 16 F2: reject failed layer-specific span & directed edges for 256 decisions.
+                if (IsDirectedEdgeBanned(origin, candPos, field, blocked, nowDecision, route))
                     continue;
 
                 if (!IsHullAndFloorSafe(bot, origin, candPos, mins, maxs, field, features))

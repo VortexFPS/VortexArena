@@ -1204,6 +1204,7 @@ public static class Program
                 outcome_code = r.OutcomeCode,
                 decisions = r.Decisions,
                 death_type = r.DeathType,
+                death_subtype = r.DeathSubtype,
                 inflictor = r.Inflictor,
                 attacker = r.Attacker,
                 active_leg = r.ActiveLeg,

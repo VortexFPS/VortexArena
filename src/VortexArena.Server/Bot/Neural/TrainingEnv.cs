@@ -154,6 +154,19 @@ public sealed partial class TrainingEnv
     private PolicyNetwork _dummyNet = null!;
     private NeuralBotService _service = null!;
     private PolicyNetwork? _evalPolicy;
+    private NeuralSafetyVerifier? _safetyVerifier;
+
+    /// <summary>
+    /// True ONLY in training mode (never BenchMode, never eval policy, never Stage 12) when opt-in cvar
+    /// <c>bot_neural_safety_verifier</c> is non-zero. Strictly 0 runtime cost when false (Wave 16 F3).
+    /// </summary>
+    public bool IsSafetyVerifierActive =>
+        IsTrainingCurriculumActive
+        && _cfg.Stage != CourseGenerator.Stage.ArrivalHold
+        && ReadTrainingCvar("bot_neural_safety_verifier", 0f) != 0f;
+
+    /// <summary>Training-only safety verifier instance (null until first active check when cvar=1).</summary>
+    public NeuralSafetyVerifier? SafetyVerifier => _safetyVerifier;
 
     // O2 world reuse state (real maps): reuse the booted GameWorld via ResetMap for K consecutive episodes.
     private int _worldReuseCount;
@@ -309,6 +322,8 @@ public sealed partial class TrainingEnv
         public bool InHostileTurretLos;
         public int LegChangeCountdown;
         public S6RouteMixKind S6RouteKind;
+        public float SafetyVerifierPenalty;
+        public SafetyVerificationResult LastSafetyVerification;
     }
 
     public const string SingleLearnerObjectiveStageError =
@@ -1524,6 +1539,11 @@ public sealed partial class TrainingEnv
         a.LastDeathType = null;
         a.LastDeathInflictor = null;
         a.LastDeathAttacker = null;
+        a.LastDeathCause = ReplayDeathCause.None;
+        a.LastDeathSubtype = ReplayDeathSubtype.None;
+        a.LastGroundedZ = a.Player.Origin.Z;
+        a.SafetyVerifierPenalty = 0f;
+        a.LastSafetyVerification = SafetyVerificationResult.Skipped;
         a.ClosestTargetDist = (a.Player.Origin - a.Target).Length();
         a.EpisodeDwellTakeoffs = 0;
         a.EpisodeDwellCommandedJumps = 0;
@@ -1773,9 +1793,14 @@ public sealed partial class TrainingEnv
     {
         _worldStep++;
 
+        bool runSafetyVerifier = IsSafetyVerifierActive;
+        NeuralSafetyVerifier? verifier = runSafetyVerifier ? (_safetyVerifier ??= new NeuralSafetyVerifier()) : null;
+        float worldMinsZ = _course?.World.WorldMins.Z ?? -4096f;
+
         for (int i = 0; i < _agents.Count; i++)
         {
             Agent a = _agents[i];
+            a.SafetyVerifierPenalty = 0f;
             if (a.Done) continue;
             a.ThinksBeforeStep = a.Loco.ThinkCount;
             a.PrevOrigin = a.Player.Origin;
@@ -1786,7 +1811,26 @@ public sealed partial class TrainingEnv
             a.DwellReachedTargetInStep = false;
             a.DwellHPrev = a.DwellH;
             if (_evalPolicy is not null) continue;
-            a.Loco.PendingExternalAction = ActionEncoding.Decode(actions.Slice(i * ActionEncoding.Size, ActionEncoding.Size));
+            NeuralAction decoded = ActionEncoding.Decode(actions.Slice(i * ActionEncoding.Size, ActionEncoding.Size));
+            a.Loco.PendingExternalAction = decoded;
+
+            if (verifier is not null)
+            {
+                SafetyVerificationResult sv = verifier.Evaluate(
+                    a.Player,
+                    in decoded,
+                    a.Loco.LastObservationFrame,
+                    a.Loco.LastObservation,
+                    _field,
+                    a.Distance,
+                    _features,
+                    _world.Time,
+                    a.Brain.Nav.MaxSpeed,
+                    worldMinsZ,
+                    isStage12: _cfg.Stage == CourseGenerator.Stage.ArrivalHold);
+                a.LastSafetyVerification = sv;
+                a.SafetyVerifierPenalty = sv.Penalty;
+            }
         }
 
         // Step using the world's actual sys_ticrate (A2), guaranteeing exact 1 tick per Frame() call.
@@ -1829,6 +1873,8 @@ public sealed partial class TrainingEnv
             {
                 Agent a = _agents[i];
                 if (a.Done) continue;
+                if (a.Player.OnGround)
+                    a.LastGroundedZ = a.Player.Origin.Z;
                 if (a.TickOriginCount < a.TickOrigins.Length)
                     a.TickOrigins[a.TickOriginCount++] = a.Player.Origin;
                 float distToTarget = (a.Player.Origin - a.Target).Length();
@@ -2305,6 +2351,10 @@ public sealed partial class TrainingEnv
         // --- bounded hostile turret LOS exposure shaping (Wave 9) ---
         if (a.InHostileTurretLos)
             r -= 0.015f;
+
+        // --- bounded training-only trajectory safety verifier penalty (Wave 16 F3, <= 0.10/decision, off when cvar=0) ---
+        if (a.SafetyVerifierPenalty > 0f)
+            r -= a.SafetyVerifierPenalty;
 
         // --- aim constraint ---
         if (a.AimConstraint && !BotBrain.ExpertAimOwnershipEnabled)

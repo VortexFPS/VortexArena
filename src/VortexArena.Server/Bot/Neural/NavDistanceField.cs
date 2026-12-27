@@ -438,6 +438,9 @@ public sealed class NavDistanceField
 
         /// <summary>Directed transit edge <c>(src &lt;&lt; 32) | (uint)dest</c> -&gt; <see cref="MapFeatureKind"/> byte for extended ribbon classification.</summary>
         public readonly Dictionary<long, byte> EdgeKinds = new();
+
+        /// <summary>All validated transit source span indices (for O(1) exposure &amp; routing checks).</summary>
+        public readonly HashSet<int> SourceSpans = new();
     }
 
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<NavField, WarpLinks> _warpCache = new();
@@ -450,10 +453,16 @@ public sealed class NavDistanceField
     public static bool WarpsEnabled = true;
 
     /// <summary>
-    /// Teach every distance field over <paramref name="field"/> about the map's pads, teleporters and warpzones.
-    /// Idempotent and cheap; call once per prepared or loaded map after <see cref="MapFeatures.Build"/>.
+    /// Teach every distance field over <paramref name="field"/> about the map's validated pads, teleporters
+    /// and warpzones. Idempotent and cheap; call once per prepared or loaded map after <see cref="MapFeatures.Build"/>.
+    /// Rejects lethal/harmful/hurt-overlapping destination spans, blocked teleporter/warpzone exits, and
+    /// physically broken or lethal jump-pad launch arcs (Wave 16 F2).
     /// </summary>
     public static (int Dests, int Sources) RegisterWarps(NavField field, MapFeatures features)
+        => RegisterWarps(field, features, world: null);
+
+    /// <inheritdoc cref="RegisterWarps(NavField, MapFeatures)"/>
+    public static (int Dests, int Sources) RegisterWarps(NavField field, MapFeatures features, CollisionWorld? world)
     {
         if (_warpCache.TryGetValue(field, out WarpLinks? existing))
             return (existing.IntoDest.Count, existing.IntoDest.Sum(kv => kv.Value.Count));
@@ -464,38 +473,89 @@ public sealed class NavDistanceField
         }
 
         SpanIndex index = _indexCache.GetValue(field, static f => new SpanIndex(f));
+        ITraceService? trace = null;
+        if (world is not null)
+        {
+            trace = new TraceService(world);
+        }
+        else if (Api.Services is not null && Api.Services.Trace is TraceService ts && field.MatchesCollisionWorld(ts.World))
+        {
+            trace = ts;
+        }
+
         var links = new WarpLinks();
 
         foreach (MapFeature f in features.All)
         {
             if (f.Kind is not (MapFeatureKind.JumpPad or MapFeatureKind.Teleporter or MapFeatureKind.Warpzone)) continue;
             if (f.Exit == Vector3.Zero) continue;
-            if (!field.TryCell(f.Exit, out int ex, out int ey)) continue;
 
-            int dest = SpanUnderStatic(field, index, ex, ey, f.Exit.Z);
-            if (dest < 0) continue;
+            int dest;
+            bool usedBalconyAirStrafe = false;
+            bool valid = f.Kind == MapFeatureKind.JumpPad
+                ? ValidateJumpPadWarp(field, index, in f, features, trace, out dest, out usedBalconyAirStrafe)
+                : ValidateTeleporterOrWarpzoneExit(field, index, in f, features, trace, out dest);
+            if (!valid || dest < 0) continue;
 
-            float cost = WarpBaseCost + f.TransitTime * WarpSpeedEquivalent;
+            // Validated jump pads carry a modest execution-risk margin (+256 qu direct ballistic landing,
+            // +512 qu vertical-elevator balcony) so Dijkstra prefers adjacent walkable stairs/ramps when
+            // nearly equivalent while still routing through validated pads for real vertical/chasm shortcuts.
+            float padMargin = f.Kind == MapFeatureKind.JumpPad
+                ? (usedBalconyAirStrafe ? 512f : 256f)
+                : 0f;
+            float cost = WarpBaseCost + f.TransitTime * WarpSpeedEquivalent + padMargin;
             if (!links.IntoDest.TryGetValue(dest, out var sources))
                 links.IntoDest[dest] = sources = new List<(int, float)>();
 
-            for (float wy = f.Mins.Y; wy <= f.Maxs.Y + NavField.CellSize; wy += NavField.CellSize)
+            // Register source spans whose standing player hull overlaps the trigger volume (with modest
+            // lip/quantization tolerance so recessed floor pads always register without pulling far-off cells).
+            Vector3 pMins = SpawnSystem.PlayerMins;
+            Vector3 pMaxs = SpawnSystem.PlayerMaxs;
+            const float touchTol = 8f;
+            float minTriggerZ = f.Mins.Z - (pMaxs.Z - pMins.Z) - touchTol;
+            float maxTriggerZ = f.Maxs.Z + 24f;
+
+            for (float wy = f.Mins.Y - NavField.CellSize; wy <= f.Maxs.Y + NavField.CellSize; wy += NavField.CellSize)
             {
-                for (float wx = f.Mins.X; wx <= f.Maxs.X + NavField.CellSize; wx += NavField.CellSize)
+                for (float wx = f.Mins.X - NavField.CellSize; wx <= f.Maxs.X + NavField.CellSize; wx += NavField.CellSize)
                 {
                     if (!field.TryCell(new Vector3(wx, wy, f.Centre.Z), out int cx, out int cy)) continue;
+                    Vector3 cc = field.CellCentre(cx, cy);
+                    if (cc.X + pMaxs.X + touchTol < f.Mins.X || cc.X + pMins.X - touchTol > f.Maxs.X) continue;
+                    if (cc.Y + pMaxs.Y + touchTol < f.Mins.Y || cc.Y + pMins.Y - touchTol > f.Maxs.Y) continue;
+
                     ReadOnlySpan<FloorSpan> col = field.Column(cx, cy);
                     for (int t = 0; t < col.Length; t++)
                     {
-                        if (((NavContent)col[t].Content & NavContent.Standable) == 0) continue;
-                        if (col[t].FloorZ < f.Mins.Z - WarpVolumeSlack) continue;
-                        if (col[t].FloorZ > f.Maxs.Z + WarpVolumeSlack) continue;
+                        NavContent c = (NavContent)col[t].Content;
+                        if ((c & NavContent.Standable) == 0) continue;
+                        if ((c & (NavContent.Lethal | NavContent.Void)) != 0) continue;
+                        if (col[t].FloorZ < minTriggerZ || col[t].FloorZ > maxTriggerZ) continue;
                         int src = index.Start[cy * field.Width + cx] + t;
-                        if (src != dest)
+                        if (src != dest && !links.EdgeKinds.ContainsKey(((long)src << 32) | (uint)dest))
                         {
                             sources.Add((src, cost));
+                            links.SourceSpans.Add(src);
                             links.EdgeKinds[((long)src << 32) | (uint)dest] = (byte)f.Kind;
                         }
+                    }
+                }
+            }
+            if (sources.Count == 0 && field.TryCell(f.Centre, out int fcx, out int fcy))
+            {
+                // Fallback for thin/wall-flush triggers smaller than one nav cell: bind the closest center span.
+                ReadOnlySpan<FloorSpan> col = field.Column(fcx, fcy);
+                for (int t = 0; t < col.Length; t++)
+                {
+                    NavContent c = (NavContent)col[t].Content;
+                    if ((c & NavContent.Standable) == 0 || (c & (NavContent.Lethal | NavContent.Void)) != 0) continue;
+                    if (col[t].FloorZ < f.Mins.Z - WarpVolumeSlack || col[t].FloorZ > f.Maxs.Z + WarpVolumeSlack) continue;
+                    int src = index.Start[fcy * field.Width + fcx] + t;
+                    if (src != dest && !links.EdgeKinds.ContainsKey(((long)src << 32) | (uint)dest))
+                    {
+                        sources.Add((src, cost));
+                        links.SourceSpans.Add(src);
+                        links.EdgeKinds[((long)src << 32) | (uint)dest] = (byte)f.Kind;
                     }
                 }
             }
@@ -504,6 +564,809 @@ public sealed class NavDistanceField
 
         _warpCache.AddOrUpdate(field, links);
         return (links.IntoDest.Count, links.IntoDest.Sum(kv => kv.Value.Count));
+    }
+
+    /// <summary>
+    /// Verify a warp destination span is standable, non-lethal, non-void, non-harmful, free of hurt-box
+    /// overlap, and (when collision traces are available) clear of lava/slime/sky contents (Wave 16 F2).
+    /// </summary>
+    private static bool IsValidWarpDestinationSpan(NavField field, SpanIndex index, int spanIdx,
+        MapFeatures features, ITraceService? trace)
+    {
+        if ((uint)spanIdx >= (uint)index.Total) return false;
+        ref readonly FloorSpan sp = ref field.SpanAt(spanIdx);
+        if (!sp.Has(NavContent.Standable)) return false;
+        if (sp.Has(NavContent.Lethal | NavContent.Void | NavContent.Harmful)) return false;
+
+        Vector3 mins = SpawnSystem.PlayerMins;
+        Vector3 maxs = SpawnSystem.PlayerMaxs;
+        Vector3 pos = new(index.FlatWorldX[spanIdx], index.FlatWorldY[spanIdx], sp.FloorZ + OriginAboveFloor);
+        if (features.OverlapsHurtBox(pos + mins, pos + maxs)) return false;
+
+        if (trace is not null)
+        {
+            int pc = trace.PointContents(pos)
+                | trace.PointContents(new Vector3(pos.X, pos.Y, pos.Z + mins.Z + 4f));
+            if ((pc & (SuperContents.Lava | SuperContents.Slime | SuperContents.Sky)) != 0)
+                return false;
+        }
+        return true;
+    }
+
+    private static int FindNearestSafeSameLayerSpan(NavField field, SpanIndex index, Vector3 pos,
+        MapFeatures features, ITraceService? trace, int maxRadiusCells = 1)
+    {
+        if (!field.TryCell(pos, out int cx, out int cy))
+            return -1;
+
+        int direct = SpanUnderStatic(field, index, cx, cy, pos.Z);
+        if (direct >= 0
+            && MathF.Abs(index.FlatFloorZ[direct] + OriginAboveFloor - pos.Z) <= BotNavigation.JumpStepHeight
+            && IsValidWarpDestinationSpan(field, index, direct, features, trace))
+        {
+            return direct;
+        }
+
+        Vector3 mins = SpawnSystem.PlayerMins;
+        Vector3 maxs = SpawnSystem.PlayerMaxs;
+        int bestIdx = -1;
+        float bestDistSq = float.MaxValue;
+        int w = field.Width, h = field.Height;
+        for (int dy = -maxRadiusCells; dy <= maxRadiusCells; dy++)
+        {
+            int ny = cy + dy;
+            if ((uint)ny >= (uint)h) continue;
+            for (int dx = -maxRadiusCells; dx <= maxRadiusCells; dx++)
+            {
+                int nx = cx + dx;
+                if ((uint)nx >= (uint)w) continue;
+                int c = ny * w + nx;
+                int colStart = index.Start[c];
+                ReadOnlySpan<FloorSpan> col = field.Column(nx, ny);
+                for (int i = 0; i < col.Length; i++)
+                {
+                    int idx = colStart + i;
+                    float sz = col[i].FloorZ + OriginAboveFloor;
+                    if (MathF.Abs(sz - pos.Z) > BotNavigation.JumpStepHeight) continue;
+                    if (!IsValidWarpDestinationSpan(field, index, idx, features, trace)) continue;
+                    float ox = index.FlatWorldX[idx] - pos.X;
+                    float oy = index.FlatWorldY[idx] - pos.Y;
+                    float oz = sz - pos.Z;
+                    float dSq = ox * ox + oy * oy + oz * oz * 4f;
+                    if (dSq >= bestDistSq) continue;
+
+                    if (trace is not null && (Math.Abs(dx) > 1 || Math.Abs(dy) > 1))
+                    {
+                        Vector3 destPos = new(index.FlatWorldX[idx], index.FlatWorldY[idx], sz);
+                        if (features.SweptHullOverlapsHurt(pos, destPos, mins, maxs)) continue;
+                        Vector3 s0 = new(pos.X, pos.Y, MathF.Max(pos.Z, sz) + 4f);
+                        Vector3 s1 = new(destPos.X, destPos.Y, MathF.Max(pos.Z, sz) + 4f);
+                        TraceResult tr = trace.Trace(s0, mins, maxs, s1, MoveFilter.NoMonsters, null);
+                        if (tr.StartSolid || tr.AllSolid || tr.Fraction < 0.95f) continue;
+                    }
+                    bestDistSq = dSq;
+                    bestIdx = idx;
+                }
+            }
+        }
+        return bestIdx;
+    }
+
+    /// <summary>
+    /// For tight indoor vertical-elevator jump pads (rise &lt;= 420 qu, non-void drop) whose unobstructed upward
+    /// hull sweep cleanly reaches <paramref name="exitPos"/> before falling back down the shaft under zero
+    /// air-control input, resolve the closest hull-reachable safe non-lethal upper balcony span within 96 qu.
+    /// </summary>
+    private static int FindNearestSafeExitBalconySpan(NavField field, SpanIndex index, Vector3 exitPos,
+        Vector3 startPos, MapFeatures features, ITraceService trace)
+    {
+        if (!field.TryCell(exitPos, out int cx, out int cy))
+            return -1;
+        if (exitPos.Z - startPos.Z > 420f)
+            return -1;
+
+        Vector3 mins = SpawnSystem.PlayerMins;
+        Vector3 maxs = SpawnSystem.PlayerMaxs;
+        float minUpperZ = startPos.Z + 48f;
+        int bestIdx = -1;
+        float bestDistSq = float.MaxValue;
+        int w = field.Width, h = field.Height;
+        const int radius = 3;
+        const float maxHorizSq = 96f * 96f;
+
+        for (int dy = -radius; dy <= radius; dy++)
+        {
+            int ny = cy + dy;
+            if ((uint)ny >= (uint)h) continue;
+            for (int dx = -radius; dx <= radius; dx++)
+            {
+                int nx = cx + dx;
+                if ((uint)nx >= (uint)w) continue;
+                int c = ny * w + nx;
+                int colStart = index.Start[c];
+                ReadOnlySpan<FloorSpan> col = field.Column(nx, ny);
+                for (int i = 0; i < col.Length; i++)
+                {
+                    int idx = colStart + i;
+                    float sz = col[i].FloorZ + OriginAboveFloor;
+                    if (sz < minUpperZ) continue;
+                    if (sz < exitPos.Z - 128f || sz > exitPos.Z + 32f) continue;
+                    if (!IsValidWarpDestinationSpan(field, index, idx, features, trace)) continue;
+
+                    Vector3 destPos = new(index.FlatWorldX[idx], index.FlatWorldY[idx], sz);
+                    float ox = destPos.X - exitPos.X;
+                    float oy = destPos.Y - exitPos.Y;
+                    if (ox * ox + oy * oy > maxHorizSq) continue;
+                    float oz = destPos.Z - exitPos.Z;
+                    float dSq = ox * ox + oy * oy + oz * oz * 0.5f;
+                    if (dSq >= bestDistSq) continue;
+
+                    float stepZ = MathF.Max(exitPos.Z, destPos.Z + 4f);
+                    Vector3 apexProbe = new(exitPos.X, exitPos.Y, stepZ);
+                    Vector3 overBalcony = new(destPos.X, destPos.Y, stepZ);
+                    if (features.SweptHullOverlapsHurt(apexProbe, overBalcony, mins, maxs)
+                        || features.SweptHullOverlapsHurt(overBalcony, destPos, mins, maxs))
+                    {
+                        continue;
+                    }
+                    TraceResult hTr = trace.Trace(apexProbe, mins, maxs, overBalcony, MoveFilter.NoMonsters, null);
+                    if (hTr.StartSolid || hTr.AllSolid || hTr.Fraction < 0.95f)
+                        continue;
+                    TraceResult dTr = trace.Trace(overBalcony, mins, maxs, destPos, MoveFilter.NoMonsters, null);
+                    if (dTr.StartSolid || dTr.AllSolid)
+                        continue;
+                    if ((dTr.DpHitContents & (SuperContents.Lava | SuperContents.Slime | SuperContents.Sky)) != 0
+                        || (dTr.DpHitQ3SurfaceFlags & Q3SurfaceFlags.Sky) != 0)
+                    {
+                        continue;
+                    }
+
+                    bestDistSq = dSq;
+                    bestIdx = idx;
+                }
+            }
+        }
+        return bestIdx;
+    }
+
+    private static Vector3 ComputeStableJumpPadVelocity(Vector3 org, Vector3 torg, float ht, float gravity)
+    {
+        float grav = gravity;
+        if (CompatRemaps.IsQ3Compat)
+            grav /= 750f / 800f;
+
+        float zdist = torg.Z - org.Z;
+        Vector3 flat = new(torg.X - org.X, torg.Y - org.Y, 0f);
+        float sdist = flat.Length();
+        Vector3 sdir = sdist > 1e-4f ? flat / sdist : Vector3.Zero;
+
+        float jumpheight = MathF.Abs(ht);
+        if (zdist > 0f)
+            jumpheight += zdist;
+
+        float vz = MathF.Sqrt(MathF.Abs(2f * grav * jumpheight));
+        if (ht < 0f && zdist < 0f)
+            vz = -vz;
+
+        // Solve 0.5*grav*t^2 - vz*t + zdist = 0 with clamped discriminant so float32 ULP roundoff at ht=0
+        // (where vz^2 == 2*grav*zdist) never collapses horizontal launch velocity to zero.
+        double a = 0.5 * grav;
+        double b = -vz;
+        double c = zdist;
+        double disc = Math.Max(0.0, b * b - 4.0 * a * c);
+        double sq = Math.Sqrt(disc);
+        double r0 = (-b - sq) / (2.0 * a);
+        double r1 = (-b + sq) / (2.0 * a);
+        if (r0 > r1) (r0, r1) = (r1, r0);
+        if (MathF.Abs(zdist) < 1e-4f)
+            r0 = r1;
+
+        double flightTime = zdist < 0f ? r1 : (ht < 0f ? r0 : r1);
+        float vs = flightTime > 1e-4 ? (float)(sdist / flightTime) : 0f;
+        return sdir * vs + new Vector3(0f, 0f, vz);
+    }
+
+    /// <summary>
+    /// Validate teleporter and warpzone exits with an occupiable standing player hull, non-lethal floor
+    /// below, and zero overlap with solid geometry, lava/slime/sky, or <c>trigger_hurt</c> volumes (Wave 16 F2).
+    /// </summary>
+    private static bool ValidateTeleporterOrWarpzoneExit(NavField field, SpanIndex index, in MapFeature f,
+        MapFeatures features, ITraceService? trace, out int destSpan)
+    {
+        destSpan = -1;
+        Vector3 mins = SpawnSystem.PlayerMins;
+        Vector3 maxs = SpawnSystem.PlayerMaxs;
+        Vector3 exitOrg = f.Kind == MapFeatureKind.Teleporter
+            ? f.Exit + new Vector3(0f, 0f, Teleporters.DestZNudge)
+            : f.Exit;
+
+        if (features.OverlapsHurtBox(exitOrg + mins, exitOrg + maxs))
+            return false;
+
+        Vector3 settled = exitOrg;
+        if (trace is not null)
+        {
+            // Occupiable player hull check (allowing <= 2 qu floor-contact nudge matching PlayerPhysics).
+            TraceResult occ = trace.Trace(exitOrg, mins, maxs, exitOrg, MoveFilter.NoMonsters, null);
+            if (occ.StartSolid || occ.AllSolid)
+            {
+                Vector3 lifted = exitOrg + new Vector3(0f, 0f, 2f);
+                occ = trace.Trace(lifted, mins, maxs, lifted, MoveFilter.NoMonsters, null);
+                if (occ.StartSolid || occ.AllSolid)
+                    return false;
+                exitOrg = lifted;
+            }
+
+            int pcExit = trace.PointContents(exitOrg)
+                | trace.PointContents(new Vector3(exitOrg.X, exitOrg.Y, exitOrg.Z + mins.Z + 4f));
+            if ((pcExit & (SuperContents.Lava | SuperContents.Slime | SuperContents.Sky)) != 0)
+                return false;
+
+            // Verify a survivable non-lethal walkable floor exists underneath the exit hull.
+            TraceResult down = trace.Trace(exitOrg, mins, maxs,
+                exitOrg - new Vector3(0f, 0f, 400f), MoveFilter.NoMonsters, null);
+            if (down.StartSolid || down.AllSolid || down.Fraction >= 1f
+                || down.PlaneNormal.Z < NavField.MinWalkableSlope)
+            {
+                return false;
+            }
+            if ((down.DpHitContents & (SuperContents.Lava | SuperContents.Slime | SuperContents.Sky)) != 0
+                || (down.DpHitQ3SurfaceFlags & Q3SurfaceFlags.Sky) != 0)
+            {
+                return false;
+            }
+
+            settled = down.EndPos;
+            if (features.SweptHullOverlapsHurt(exitOrg, settled, mins, maxs)
+                || features.OverlapsHurtBox(settled + mins, settled + maxs))
+            {
+                return false;
+            }
+
+            int pcLand = trace.PointContents(settled)
+                | trace.PointContents(new Vector3(settled.X, settled.Y, settled.Z + mins.Z + 4f));
+            if ((pcLand & (SuperContents.Lava | SuperContents.Slime | SuperContents.Sky)) != 0)
+                return false;
+
+            int spanIdx = FindNearestSafeSameLayerSpan(field, index, settled, features, trace);
+            if (spanIdx < 0)
+                return false;
+            destSpan = spanIdx;
+            return true;
+        }
+
+        // Geometry-only fallback when no live CollisionWorld trace is bound.
+        if (!field.TryCell(f.Exit, out int ex, out int ey))
+            return false;
+        int fallbackDest = SpanUnderStatic(field, index, ex, ey, f.Exit.Z);
+        if (fallbackDest < 0 || !IsValidWarpDestinationSpan(field, index, fallbackDest, features, trace: null))
+            return false;
+        destSpan = fallbackDest;
+        return true;
+    }
+
+    /// <summary>
+    /// Validate jump-pad launch edges using actual launch velocity, gravity, standing player hull clearance,
+    /// hurt-box sweep safety, and non-lethal landing floor validation (Wave 16 F2).
+    /// </summary>
+    private static bool ValidateJumpPadWarp(NavField field, SpanIndex index, in MapFeature f,
+        MapFeatures features, ITraceService? trace, out int destSpan, out bool usedBalconyAirStrafe)
+    {
+        destSpan = -1;
+        usedBalconyAirStrafe = false;
+        Vector3 mins = SpawnSystem.PlayerMins;
+        Vector3 maxs = SpawnSystem.PlayerMaxs;
+
+        // Player-directional velocity pads depend on incoming player facing; validate exit occupancy & floor.
+        if (f.Source is { ClassName: "trigger_push_velocity" } pv
+            && (pv.SpawnFlags & Jumppads.PvPlayerDirXy) != 0)
+        {
+            return ValidateTeleporterOrWarpzoneExit(field, index, in f, features, trace, out destSpan);
+        }
+
+        // 1. Find a standable launch origin inside the pad trigger volume (standing player origin above pad floor).
+        bool foundSrcSpan = false;
+        float bestSrcDistSq = float.MaxValue;
+        Vector3 bestSrcPos = new(f.Centre.X, f.Centre.Y, f.Mins.Z + OriginAboveFloor + 1f);
+        for (float wy = f.Mins.Y; wy <= f.Maxs.Y + NavField.CellSize; wy += NavField.CellSize)
+        {
+            for (float wx = f.Mins.X; wx <= f.Maxs.X + NavField.CellSize; wx += NavField.CellSize)
+            {
+                if (!field.TryCell(new Vector3(wx, wy, f.Centre.Z), out int cx, out int cy)) continue;
+                ReadOnlySpan<FloorSpan> col = field.Column(cx, cy);
+                Vector3 cc = field.CellCentre(cx, cy);
+                for (int t = 0; t < col.Length; t++)
+                {
+                    NavContent c = (NavContent)col[t].Content;
+                    if ((c & NavContent.Standable) == 0 || (c & (NavContent.Lethal | NavContent.Void)) != 0) continue;
+                    if (col[t].FloorZ < f.Mins.Z - WarpVolumeSlack || col[t].FloorZ > f.Maxs.Z + WarpVolumeSlack) continue;
+                    float dx = cc.X - f.Centre.X;
+                    float dy = cc.Y - f.Centre.Y;
+                    float dSq = dx * dx + dy * dy;
+                    if (dSq < bestSrcDistSq)
+                    {
+                        bestSrcDistSq = dSq;
+                        bestSrcPos = new Vector3(cc.X, cc.Y, col[t].FloorZ + OriginAboveFloor + 1f);
+                        foundSrcSpan = true;
+                    }
+                }
+            }
+        }
+
+        Vector3 startPos = foundSrcSpan
+            ? new Vector3(f.Centre.X, f.Centre.Y, bestSrcPos.Z)
+            : bestSrcPos;
+
+        if (trace is not null)
+        {
+            // Settle startPos cleanly onto the actual pad surface (handles tilted/beveled dish jump pads whose
+            // BSP surface sits slightly above the quantized NavField FloorZ).
+            bool settledStart = false;
+            ReadOnlySpan<Vector3> candidates = stackalloc Vector3[]
+            {
+                startPos,
+                bestSrcPos,
+                new Vector3(f.Centre.X, f.Centre.Y, f.Maxs.Z + OriginAboveFloor + 2f),
+            };
+            for (int ci = 0; ci < candidates.Length; ci++)
+            {
+                Vector3 c = candidates[ci];
+                TraceResult occ = trace.Trace(c, mins, maxs, c, MoveFilter.NoMonsters, null);
+                if (!occ.StartSolid && !occ.AllSolid)
+                {
+                    startPos = c;
+                    settledStart = true;
+                    break;
+                }
+                Vector3 high = new(c.X, c.Y, MathF.Max(c.Z, f.Maxs.Z + OriginAboveFloor) + 28f);
+                TraceResult settleTr = trace.Trace(high, mins, maxs, c - new Vector3(0f, 0f, 16f), MoveFilter.NoMonsters, null);
+                if (!settleTr.StartSolid && !settleTr.AllSolid)
+                {
+                    Vector3 lifted = settleTr.EndPos + new Vector3(0f, 0f, 2f);
+                    TraceResult check = trace.Trace(lifted, mins, maxs, lifted, MoveFilter.NoMonsters, null);
+                    if (!check.StartSolid && !check.AllSolid)
+                    {
+                        startPos = lifted;
+                        settledStart = true;
+                        break;
+                    }
+                }
+            }
+            if (!settledStart)
+                return false;
+        }
+
+        // 2. Compute exact launch vector and gravity matching Jumppads.CalculateVelocity (without float32 ULP collapse).
+        float gravity = Api.Services is not null && Api.Cvars.GetFloat("sv_gravity") is > 0f and float svG
+            ? svG
+            : 800f;
+        Vector3 launchVel = Vector3.Zero;
+        bool hasLaunchVel = false;
+        if (f.Source is { } src)
+        {
+            Entity? tgt = src.Enemy;
+            if (tgt is null && !string.IsNullOrEmpty(src.Target) && Api.Services is not null)
+            {
+                foreach (Entity d in MapMover.FindByTargetName(src.Target)) { tgt = d; break; }
+            }
+            if (tgt is not null)
+            {
+                Vector3 velOrg = (src.SpawnFlags & Jumppads.PushStatic) != 0
+                    ? (src.AbsMin + src.AbsMax) * 0.5f
+                    : startPos;
+                Vector3 torg = tgt.Origin + (tgt.Mins + tgt.Maxs) * 0.5f;
+                launchVel = ComputeStableJumpPadVelocity(velOrg, torg, src.Height, gravity);
+                hasLaunchVel = true;
+            }
+            else if (src.MoveDir != Vector3.Zero)
+            {
+                launchVel = src.MoveDir;
+                hasLaunchVel = true;
+            }
+        }
+        if (!hasLaunchVel)
+        {
+            launchVel = ComputeStableJumpPadVelocity(startPos, f.Exit, ht: 0f, gravity);
+        }
+
+        if (!float.IsFinite(launchVel.X) || !float.IsFinite(launchVel.Y) || !float.IsFinite(launchVel.Z)
+            || launchVel.LengthSquared() < 1f)
+        {
+            return false;
+        }
+
+        // 3. Geometry-only fallback (unit tests without CollisionWorld): sample parabolic arc for hurt boxes + validate exit span.
+        if (trace is null)
+        {
+            float tTotal = f.TransitTime > 0.05f ? f.TransitTime : 1.0f;
+            Vector3 prevP = startPos;
+            const int arcSamples = 16;
+            for (int k = 1; k <= arcSamples; k++)
+            {
+                float t = tTotal * (k / (float)arcSamples);
+                Vector3 curP = new(
+                    startPos.X + launchVel.X * t,
+                    startPos.Y + launchVel.Y * t,
+                    startPos.Z + launchVel.Z * t - 0.5f * gravity * t * t);
+                if (features.SweptHullOverlapsHurt(prevP, curP, mins, maxs))
+                    return false;
+                prevP = curP;
+            }
+
+            if (!field.TryCell(f.Exit, out int ex, out int ey)) return false;
+            int fallbackDest = SpanUnderStatic(field, index, ex, ey, f.Exit.Z);
+            if (fallbackDest < 0 || !IsValidWarpDestinationSpan(field, index, fallbackDest, features, trace: null))
+                return false;
+            destSpan = fallbackDest;
+            return true;
+        }
+
+        // 4. Full physical ballistic player-hull sweep under actual gravity.
+        const float stepDt = 2f / 64f;
+        float maxFlightSec = Math.Clamp(MathF.Max(f.TransitTime + 1.5f, 3.0f), 2.0f, 6.0f);
+        int maxSteps = (int)MathF.Ceiling(maxFlightSec / stepDt);
+        float minAllowedZ = MathF.Min(startPos.Z, f.Exit.Z) - 1024f;
+
+        Vector3 pos = startPos;
+        Vector3 vel = launchVel;
+        bool landed = false;
+        Vector3 landPos = Vector3.Zero;
+        int wallHits = 0;
+        float minDistToExit = (startPos - f.Exit).Length();
+        float maxReachedZ = startPos.Z;
+        bool hitCeilingBeforeExit = false;
+
+        for (int step = 0; step < maxSteps; step++)
+        {
+            Vector3 nextVel = new(vel.X, vel.Y, vel.Z - gravity * stepDt);
+            Vector3 nextPos = pos + (vel + nextVel) * (0.5f * stepDt);
+
+            if (features.SweptHullOverlapsHurt(pos, nextPos, mins, maxs))
+                return false;
+
+            TraceResult tr = trace.Trace(pos, mins, maxs, nextPos, MoveFilter.NoMonsters, null);
+            if (tr.AllSolid || (tr.StartSolid && step > 0))
+                return false;
+            if (tr.StartSolid)
+            {
+                pos.Z += 4f;
+                tr = trace.Trace(pos, mins, maxs, nextPos, MoveFilter.NoMonsters, null);
+                if (tr.StartSolid || tr.AllSolid)
+                    return false;
+            }
+            if ((tr.DpHitContents & (SuperContents.Lava | SuperContents.Slime | SuperContents.Sky)) != 0
+                || (tr.DpHitQ3SurfaceFlags & Q3SurfaceFlags.Sky) != 0)
+            {
+                return false;
+            }
+
+            int pc = trace.PointContents(tr.EndPos);
+            if ((pc & (SuperContents.Lava | SuperContents.Slime | SuperContents.Sky)) != 0)
+                return false;
+
+            float dExit = (tr.EndPos - f.Exit).Length();
+            if (dExit < minDistToExit) minDistToExit = dExit;
+            if (tr.EndPos.Z > maxReachedZ) maxReachedZ = tr.EndPos.Z;
+
+            if (tr.Fraction < 1f)
+            {
+                if (tr.PlaneNormal.Z >= NavField.MinWalkableSlope)
+                {
+                    // Ignore a grazing floor contact on the launch tick while still rising off the pad.
+                    if (step < 3 && vel.Z > 0f && (tr.EndPos - startPos).LengthSquared() < 48f * 48f)
+                    {
+                        pos = tr.EndPos + new Vector3(0f, 0f, 2f);
+                        vel = nextVel;
+                        continue;
+                    }
+                    landPos = tr.EndPos;
+                    landed = true;
+                    break;
+                }
+
+                if (tr.PlaneNormal.Z < -0.5f && tr.EndPos.Z < f.Exit.Z - 32f)
+                    hitCeilingBeforeExit = true;
+
+                // Wall or ceiling collision: clip velocity along the plane (matching PlayerPhysics) and keep simulating
+                // so a blocking ceiling either drops the bot back onto the pad (rejected below) or into hazard.
+                float vn = Vector3.Dot(nextVel, tr.PlaneNormal);
+                if (vn < 0f)
+                    nextVel -= tr.PlaneNormal * vn;
+                wallHits++;
+                if (wallHits > 8)
+                    return false;
+                pos = tr.EndPos + tr.PlaneNormal * 0.25f;
+                vel = nextVel;
+                continue;
+            }
+
+            pos = nextPos;
+            vel = nextVel;
+            if (pos.Z < minAllowedZ)
+                return false;
+        }
+
+        bool reachedExitCleanly = !hitCeilingBeforeExit
+            && minDistToExit <= 96f
+            && maxReachedZ >= f.Exit.Z - 32f;
+        bool fellBackOntoPad = landed
+            && (landPos - startPos).LengthSquared() <= 64f * 64f
+            && (f.Exit - startPos).LengthSquared() > 96f * 96f;
+        bool fellFarBelowExit = !landed || (f.Exit.Z - landPos.Z > 128f);
+
+        // Tight indoor vertical-elevator jump pads (e.g. catharsis/monstrosity_a6): unobstructed ascent reaches
+        // f.Exit cleanly and lands on safe indoor floor below; resolve the hull-reachable upper balcony (<= 96 qu).
+        if (reachedExitCleanly && landed && (fellBackOntoPad || fellFarBelowExit))
+        {
+            int balconySpan = FindNearestSafeExitBalconySpan(field, index, f.Exit, startPos, features, trace);
+            if (balconySpan >= 0)
+            {
+                destSpan = balconySpan;
+                usedBalconyAirStrafe = true;
+                return true;
+            }
+        }
+
+        // Require actual physical ballistic landing on a safe non-lethal floor.
+        if (!landed || fellBackOntoPad)
+            return false;
+
+        // Reject pads whose trajectory missed the intended exit and dropped far below and away from it.
+        float horizMiss = MathF.Sqrt(
+            (landPos.X - f.Exit.X) * (landPos.X - f.Exit.X)
+            + (landPos.Y - f.Exit.Y) * (landPos.Y - f.Exit.Y));
+        if (f.Exit.Z - landPos.Z > 160f && horizMiss > 192f)
+            return false;
+
+        TraceResult landOcc = trace.Trace(landPos, mins, maxs, landPos, MoveFilter.NoMonsters, null);
+        if (landOcc.StartSolid || landOcc.AllSolid)
+            return false;
+        if (features.OverlapsHurtBox(landPos + mins, landPos + maxs))
+            return false;
+        int pcLand = trace.PointContents(landPos)
+            | trace.PointContents(new Vector3(landPos.X, landPos.Y, landPos.Z + mins.Z + 4f));
+        if ((pcLand & (SuperContents.Lava | SuperContents.Slime | SuperContents.Sky)) != 0)
+            return false;
+
+        int resolved = FindNearestSafeSameLayerSpan(field, index, landPos, features, trace);
+        if (resolved < 0 && (landPos - f.Exit).LengthSquared() <= 160f * 160f)
+            resolved = FindNearestSafeSameLayerSpan(field, index, f.Exit, features, trace);
+        if (resolved < 0)
+            return false;
+
+        destSpan = resolved;
+        return true;
+    }
+
+    /// <summary>
+    /// True when <paramref name="world"/> resolves to a span that has a validated outgoing warp, jump-pad,
+    /// or teleporter link registered on this distance field's <see cref="NavField"/> (Wave 16 F2).
+    /// </summary>
+    public bool HasVerifiedTransitFrom(Vector3 world)
+    {
+        if (!_warpCache.TryGetValue(_field, out WarpLinks? warps) || warps.SourceSpans.Count == 0)
+            return false;
+        if (!TryResolveSpanIndex(world, out int spanIdx))
+            return false;
+        return warps.SourceSpans.Contains(spanIdx);
+    }
+
+    /// <summary>
+    /// True when <paramref name="world"/> resolves to either a validated warp source or destination span,
+    /// or its immediate next Dijkstra hop is a validated warp/pad/teleporter edge (Wave 16 F2).
+    /// </summary>
+    public bool HasVerifiedTransitAt(Vector3 world)
+    {
+        if (!_warpCache.TryGetValue(_field, out WarpLinks? warps) || warps.IntoDest.Count == 0)
+            return false;
+        if (!TryResolveSpanIndex(world, out int spanIdx))
+            return false;
+        if (warps.SourceSpans.Contains(spanIdx) || warps.IntoDest.ContainsKey(spanIdx))
+            return true;
+        int nxt = _nextSpan[spanIdx];
+        return nxt >= 0 && warps.EdgeKinds.ContainsKey(((long)spanIdx << 32) | (uint)nxt);
+    }
+
+    /// <summary>
+    /// Resolve the exact layer-specific flat span index (<c>0 .. TotalSpans - 1</c>) under
+    /// <paramref name="world"/> on the same vertical layer. Zero heap allocations (Wave 16 F2).
+    /// </summary>
+    public bool TryResolveSpanIndex(Vector3 world, out int spanIdx)
+    {
+        spanIdx = -1;
+        if (!_field.TryCell(world, out int cx, out int cy))
+            return false;
+        int idx = SpanIndexUnder(cx, cy, world.X, world.Y, world.Z, enforceSameLayer: true);
+        if (idx < 0)
+            return false;
+        spanIdx = idx;
+        return true;
+    }
+
+    /// <summary>
+    /// Resolve the immediate planned directed edge <c>(fromSpanIdx -&gt; toSpanIdx)</c> along Dijkstra's
+    /// shortest-path tree from <paramref name="origin"/>. Zero heap allocations (Wave 16 F2).
+    /// </summary>
+    public bool TryGetPlannedEdge(Vector3 origin, out int fromSpanIdx, out int toSpanIdx, out Vector3 toPos)
+    {
+        fromSpanIdx = -1;
+        toSpanIdx = -1;
+        toPos = origin;
+        if (!TryResolveSpanIndex(origin, out fromSpanIdx))
+            return false;
+        int nxt = _nextSpan[fromSpanIdx];
+        if (nxt < 0)
+            return false;
+        toSpanIdx = nxt;
+        toPos = new Vector3(_index.FlatWorldX[nxt], _index.FlatWorldY[nxt], _index.FlatFloorZ[nxt] + OriginAboveFloor);
+        return true;
+    }
+
+    /// <summary>Return the immediate Dijkstra successor span index for <paramref name="spanIdx"/>, or -1.</summary>
+    public int NextSpanOf(int spanIdx)
+        => (uint)spanIdx < (uint)_nextSpan.Length ? _nextSpan[spanIdx] : -1;
+
+    /// <summary>Lookup the world origin (player center height) and floor Z of flat <paramref name="spanIdx"/>.</summary>
+    public bool TryGetSpanPosition(int spanIdx, out Vector3 position, out short floorZ)
+    {
+        if ((uint)spanIdx >= (uint)_index.Total)
+        {
+            position = Vector3.Zero;
+            floorZ = 0;
+            return false;
+        }
+        floorZ = _index.FlatFloorZ[spanIdx];
+        position = new Vector3(_index.FlatWorldX[spanIdx], _index.FlatWorldY[spanIdx], floorZ + OriginAboveFloor);
+        return true;
+    }
+
+    private static bool IsSpanPairInList(int fromSpan, int toSpan,
+        ReadOnlySpan<int> bannedFrom, ReadOnlySpan<int> bannedTo)
+    {
+        int n = Math.Min(bannedFrom.Length, bannedTo.Length);
+        for (int i = 0; i < n; i++)
+            if (bannedFrom[i] == fromSpan && bannedTo[i] == toSpan)
+                return true;
+        return false;
+    }
+
+    /// <summary>
+    /// Collect up to <paramref name="destSpanIndices"/>.Length genuinely distinct standable, non-lethal,
+    /// finite-route same-layer successor spans around <paramref name="fromSpanIdx"/> that avoid
+    /// <paramref name="excludedToSpanIdx"/> and all banned <c>(fromSpan, toSpan)</c> transitions, ranked
+    /// by onward route quality and divergence from banned edges. Zero heap allocations (Wave 16 F2).
+    /// </summary>
+    public int CollectAlternativeSuccessors(
+        int fromSpanIdx,
+        int excludedToSpanIdx,
+        ReadOnlySpan<int> bannedFromSpans,
+        ReadOnlySpan<int> bannedToSpans,
+        Span<int> destSpanIndices,
+        Span<Vector3> destPositions,
+        int maxCellRadius = 6)
+    {
+        int cap = Math.Min(destSpanIndices.Length, destPositions.Length);
+        if (cap <= 0 || (uint)fromSpanIdx >= (uint)_index.Total)
+            return 0;
+
+        int w = _field.Width, h = _field.Height;
+        int fromCell = _index.FlatToCell[fromSpanIdx];
+        int fcx = fromCell % w;
+        int fcy = fromCell / w;
+        float fromX = _index.FlatWorldX[fromSpanIdx];
+        float fromY = _index.FlatWorldY[fromSpanIdx];
+        float fromZ = _index.FlatFloorZ[fromSpanIdx] + OriginAboveFloor;
+        float fromDist = _dist[fromSpanIdx];
+
+        Vector3 exclDir = Vector3.Zero;
+        if ((uint)excludedToSpanIdx < (uint)_index.Total)
+        {
+            Vector3 ed = new(_index.FlatWorldX[excludedToSpanIdx] - fromX,
+                             _index.FlatWorldY[excludedToSpanIdx] - fromY, 0f);
+            float lenSq = ed.LengthSquared();
+            if (lenSq > 1f) exclDir = ed / MathF.Sqrt(lenSq);
+        }
+
+        Span<float> scores = cap <= 32 ? stackalloc float[cap] : new float[cap];
+        int count = 0;
+
+        int maxR = Math.Clamp(maxCellRadius, 3, 10);
+        for (int radius = 3; radius <= maxR; radius++)
+        {
+            for (int dy = -radius; dy <= radius; dy++)
+            {
+                int ny = fcy + dy;
+                if ((uint)ny >= (uint)h) continue;
+                for (int dx = -radius; dx <= radius; dx++)
+                {
+                    if (Math.Max(Math.Abs(dx), Math.Abs(dy)) != radius) continue;
+                    int nx = fcx + dx;
+                    if ((uint)nx >= (uint)w) continue;
+
+                    int cell = ny * w + nx;
+                    int colStart = _index.Start[cell];
+                    ReadOnlySpan<FloorSpan> col = _field.Column(nx, ny);
+                    for (int i = 0; i < col.Length; i++)
+                    {
+                        ref readonly FloorSpan sp = ref col[i];
+                        if (!sp.Has(NavContent.Standable)) continue;
+                        if (sp.Has(NavContent.Harmful | NavContent.Lethal | NavContent.Void)) continue;
+
+                        int candIdx = colStart + i;
+                        if (candIdx == fromSpanIdx || candIdx == excludedToSpanIdx) continue;
+
+                        float candDist = _dist[candIdx];
+                        if (candDist >= Unreachable) continue;
+
+                        float candZ = sp.FloorZ + OriginAboveFloor;
+                        if (MathF.Abs(candZ - fromZ) > BotNavigation.JumpStepHeight) continue;
+
+                        if (IsSpanPairInList(fromSpanIdx, candIdx, bannedFromSpans, bannedToSpans))
+                            continue;
+
+                        // Check whether following Dijkstra from candIdx immediately steps back into a banned edge.
+                        bool reentersBanned = false;
+                        int traceCur = candIdx;
+                        for (int hop = 0; hop < 3 && traceCur >= 0; hop++)
+                        {
+                            int traceNxt = _nextSpan[traceCur];
+                            if (traceNxt < 0) break;
+                            if (traceNxt == excludedToSpanIdx
+                                || IsSpanPairInList(traceCur, traceNxt, bannedFromSpans, bannedToSpans)
+                                || IsSpanPairInList(fromSpanIdx, traceNxt, bannedFromSpans, bannedToSpans))
+                            {
+                                reentersBanned = true;
+                                break;
+                            }
+                            traceCur = traceNxt;
+                        }
+
+                        float cx = _index.FlatWorldX[candIdx];
+                        float cy = _index.FlatWorldY[candIdx];
+                        Vector3 delta = new(cx - fromX, cy - fromY, 0f);
+                        float hDist = delta.Length();
+                        if (hDist < 96f) continue;
+
+                        float score = 500f;
+                        if (fromDist < Unreachable)
+                            score += Math.Clamp((fromDist - candDist) * 0.35f, -220f, 260f);
+                        if (reentersBanned)
+                            score -= 420f;
+                        if (exclDir != Vector3.Zero)
+                        {
+                            float align = (delta.X * exclDir.X + delta.Y * exclDir.Y) / hDist;
+                            if (align > 0.85f)
+                                score -= 240f;
+                            else if (align < 0.35f)
+                                score += 140f;
+                        }
+                        if (sp.Has(NavContent.Water))
+                            score -= 120f;
+                        score += MathF.Min(sp.Clearance, 128) * 0.25f;
+                        score += MathF.Min(hDist, 224f) * 0.30f;
+
+                        // Sorted insertion into fixed-size top-K output spans (0 allocations).
+                        int insertPos = count < cap ? count : cap - 1;
+                        if (count == cap && score <= scores[cap - 1])
+                            continue;
+                        if (count < cap)
+                            count++;
+                        while (insertPos > 0 && score > scores[insertPos - 1])
+                        {
+                            scores[insertPos] = scores[insertPos - 1];
+                            destSpanIndices[insertPos] = destSpanIndices[insertPos - 1];
+                            destPositions[insertPos] = destPositions[insertPos - 1];
+                            insertPos--;
+                        }
+                        scores[insertPos] = score;
+                        destSpanIndices[insertPos] = candIdx;
+                        destPositions[insertPos] = new Vector3(cx, cy, candZ);
+                    }
+                }
+            }
+        }
+
+        return count;
     }
 
     private static int SpanUnderStatic(NavField field, SpanIndex index, int cx, int cy, float z)
@@ -770,7 +1633,7 @@ public sealed class NavDistanceField
     }
 
     // Distance threshold above which a parent hop is a warp/pad transit rather than a foot/jump step.
-    private const float TransitHopDistSq = (MaxJumpCells * NavField.CellSize * 1.5f) * (MaxJumpCells * NavField.CellSize * 1.5f);
+    internal const float TransitHopDistSq = (MaxJumpCells * NavField.CellSize * 1.5f) * (MaxJumpCells * NavField.CellSize * 1.5f);
 
     /// <summary>
     /// Verify clear line-of-sight, full player-hull clearance, continuous walkable floor, and full hurt-box

@@ -120,7 +120,7 @@ public sealed class NeuralBotService
         if (cached is not null && cached.GeometryHash == hash)
         {
             cached.BindCollisionWorld(world);
-            NavDistanceField.RegisterWarps(cached, _features);
+            NavDistanceField.RegisterWarps(cached, _features, world);
             _field = cached;
             UpdateStatus();
             return;
@@ -142,13 +142,14 @@ public sealed class NeuralBotService
         // Snapshot the entity list: the bake threads must not walk a collection the sim is mutating.
         var snapshot = new List<Entity>(entities);
         MapFeatures bakeFeatures = _features;
+        CollisionWorld warpWorldView = world.ShareForThread();
         _bakeTask = Task.Run(() =>
         {
             var sw = System.Diagnostics.Stopwatch.StartNew();
             NavField baked = NavFieldBaker.BakeParallel(world, mapName, hash, snapshot);
             sw.Stop();
             if (cts.IsCancellationRequested) return;
-            NavDistanceField.RegisterWarps(baked, bakeFeatures);
+            NavDistanceField.RegisterWarps(baked, bakeFeatures, warpWorldView);
             BakeMilliseconds = sw.Elapsed.TotalMilliseconds;
             FieldWasBaked = true;
             _field = baked;

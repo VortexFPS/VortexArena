@@ -9,6 +9,7 @@ using VortexArena.Common.Config;
 using VortexArena.Common.Framework;
 using VortexArena.Common.Gameplay;
 using VortexArena.Common.Math;
+using VortexArena.Common.Services;
 using VortexArena.Engine.Collision;
 using VortexArena.Engine.Simulation;
 using VortexArena.Formats.Bsp;
@@ -52,6 +53,8 @@ public sealed class MapCourseSource
         public List<Vector3> Anchors = new();
         /// <summary>The map's entity lump, as spawn dictionaries.</summary>
         public List<EntityDict> Entities = new();
+        /// <summary>Cached world-only trace service for wall vs missing-floor exposure checks (Wave 16 F2).</summary>
+        internal TraceService? WorldTrace;
     }
 
     /// <summary>
@@ -800,11 +803,21 @@ public sealed class MapCourseSource
     private enum RouteShapeResult { Ok = 0, StepUp = 1, Exposed = 2 }
 
     /// <summary>
-    /// Single-pass route shape check fusing step-up bounding and unrecoverable-drop exposure along the
-    /// geodesic descent, avoiding walking <see cref="NavDistanceField.PointAlongRoute"/> twice per candidate.
+    /// True when the walked route from <paramref name="spawn"/> fails the lateral exposure filter
+    /// (treating open missing lateral floors as exposed unless a solid wall guards the edge or a verified
+    /// warp/transit crosses it — Wave 16 F2).
+    /// </summary>
+    public static bool IsRouteExposed(NavField field, NavDistanceField dist, Vector3 spawn,
+        CollisionWorld? world = null)
+        => EvaluateRouteShape(field, dist, spawn, float.PositiveInfinity, testExposure: true,
+               world is not null ? new TraceService(world) : null) == RouteShapeResult.Exposed;
+
+    /// <summary>
+    /// Single-pass route shape check fusing step-up bounding and unrecoverable-drop / missing-floor exposure
+    /// along the geodesic descent, avoiding walking <see cref="NavDistanceField.PointAlongRoute"/> twice per candidate.
     /// </summary>
     private static RouteShapeResult EvaluateRouteShape(NavField field, NavDistanceField dist, Vector3 spawn,
-        float maxStepUp, bool testExposure)
+        float maxStepUp, bool testExposure, TraceService? worldTrace = null)
     {
         bool checkStep = !float.IsPositiveInfinity(maxStepUp);
         if (!checkStep && !testExposure) return RouteShapeResult.Ok;
@@ -818,21 +831,48 @@ public sealed class MapCourseSource
 
         for (int i = 0; i < RouteSampleLimit; i++)
         {
+            Vector3 next = dist.PointAlongRoute(cur, RouteSampleSpacing);
+            bool hasNext = (next - cur).LengthSquared() >= 1f;
+            bool transitCrossing = dist.HasVerifiedTransitFrom(cur)
+                || (hasNext && (next - cur).LengthSquared() > NavDistanceField.TransitHopDistSq);
+
             if (testExposure)
             {
                 samples++;
-                for (int d = 0; d < 8; d++)
+                if (!transitCrossing)
                 {
-                    var probe = new Vector3(cur.X + dxs[d] * LedgeProbe, cur.Y + dys[d] * LedgeProbe, cur.Z);
-                    if (!field.TrySampleBelow(probe, out FloorSpan span)) continue;
-                    if (prevFloor - span.FloorZ < UnrecoverableDrop) continue;
-                    var landing = new Vector3(probe.X, probe.Y, span.FloorZ + 1f);
-                    if (dist.DistanceAt(landing) >= NavDistanceField.Unreachable) { exposed++; break; }
+                    for (int d = 0; d < 8; d++)
+                    {
+                        var probe = new Vector3(cur.X + dxs[d] * LedgeProbe, cur.Y + dys[d] * LedgeProbe, cur.Z);
+                        if (!field.TrySampleBelow(probe, out FloorSpan span))
+                        {
+                            // Wave 16 F2: missing lateral floor counts as exposure unless a verified
+                            // warp/transit crosses it, a solid wall guards it, or physical downward trace
+                            // confirms a survivable non-lethal floor within UnrecoverableDrop.
+                            if (IsMissingLateralFloorExposed(field, dist, worldTrace, cur, probe, prevFloor))
+                            {
+                                exposed++;
+                                break;
+                            }
+                            continue;
+                        }
+                        if (span.Has(NavContent.Void))
+                        {
+                            if (!dist.HasVerifiedTransitAt(probe))
+                            {
+                                exposed++;
+                                break;
+                            }
+                            continue;
+                        }
+                        if (prevFloor - span.FloorZ < UnrecoverableDrop) continue;
+                        var landing = new Vector3(probe.X, probe.Y, span.FloorZ + 1f);
+                        if (dist.DistanceAt(landing) >= NavDistanceField.Unreachable) { exposed++; break; }
+                    }
                 }
             }
 
-            Vector3 next = dist.PointAlongRoute(cur, RouteSampleSpacing);
-            if ((next - cur).LengthSquared() < 1f) break;
+            if (!hasNext) break;
 
             float nextFloor = field.GroundHeight(next, next.Z);
             if (checkStep && nextFloor - prevFloor > maxStepUp)
@@ -846,6 +886,65 @@ public sealed class MapCourseSource
             return RouteShapeResult.Exposed;
 
         return RouteShapeResult.Ok;
+    }
+
+    private static bool IsMissingLateralFloorExposed(NavField field, NavDistanceField dist,
+        TraceService? worldTrace, Vector3 cur, Vector3 probe, float prevFloor)
+    {
+        if (dist.HasVerifiedTransitAt(probe))
+            return false;
+
+        if (worldTrace is not null)
+        {
+            if (IsLateralEdgeBlockedBySolidWall(worldTrace, cur, probe, prevFloor))
+                return false;
+
+            // Physical downward check distinguishes true open void / lethal drop (>= UnrecoverableDrop)
+            // from stairs, raised curbs, or thin floor seams missed by the 32-qu NavField lattice.
+            Vector3 top = new(probe.X, probe.Y, prevFloor + 24f);
+            Vector3 bottom = new(probe.X, probe.Y, prevFloor - UnrecoverableDrop);
+            TraceResult down = worldTrace.Trace(top, Vector3.Zero, Vector3.Zero, bottom, MoveFilter.WorldOnly, null);
+            if (down.StartSolid || down.AllSolid)
+                return false;
+            if (down.Fraction < 1f)
+            {
+                if ((down.DpHitContents & (SuperContents.Sky | SuperContents.Lava | SuperContents.Slime)) != 0
+                    || (down.DpHitQ3SurfaceFlags & Q3SurfaceFlags.Sky) != 0)
+                {
+                    return true;
+                }
+                int pc = worldTrace.PointContents(down.EndPos + new Vector3(0f, 0f, 4f));
+                if ((pc & (SuperContents.Sky | SuperContents.Lava | SuperContents.Slime)) != 0)
+                    return true;
+                return false;
+            }
+            return true;
+        }
+
+        // Geometry-less fallback: a non-empty column whose spans are all above probe.Z + StepHeight
+        // represents an upper platform/wall, whereas an empty column is an open missing floor.
+        if (field.TryCell(probe, out int pcx, out int pcy) && field.Column(pcx, pcy).Length > 0)
+            return false;
+        return true;
+    }
+
+    private static bool IsLateralEdgeBlockedBySolidWall(TraceService trace, Vector3 cur, Vector3 probe, float floorZ)
+        => IsBlockedAtHeight(trace, cur, probe, floorZ + 24f)
+        || IsBlockedAtHeight(trace, cur, probe, floorZ + 48f);
+
+    private static bool IsBlockedAtHeight(TraceService trace, Vector3 cur, Vector3 probe, float z)
+    {
+        Vector3 a = new(cur.X, cur.Y, z);
+        Vector3 b = new(probe.X, probe.Y, z);
+        int pc = trace.PointContents(b);
+        if ((pc & SuperContents.Solid) != 0 && (pc & SuperContents.Sky) == 0)
+            return true;
+        TraceResult tr = trace.Trace(a, Vector3.Zero, Vector3.Zero, b, MoveFilter.WorldOnly, null);
+        if (tr.StartSolid || tr.AllSolid)
+            return true;
+        return tr.Fraction < 0.99f
+            && (tr.DpHitContents & SuperContents.Sky) == 0
+            && (tr.DpHitQ3SurfaceFlags & Q3SurfaceFlags.Sky) == 0;
     }
 
     /// <summary>
@@ -926,7 +1025,8 @@ public sealed class MapCourseSource
                 if (d >= NavDistanceField.Unreachable || d < minRouteLength || d > maxRouteLength) continue;
                 if (FiltersEnabled)
                 {
-                    RouteShapeResult shape = EvaluateRouteShape(map.Field, probe, spawn, maxStepUp, testExposure: true);
+                    TraceService wt = map.WorldTrace ??= new TraceService(map.World);
+                    RouteShapeResult shape = EvaluateRouteShape(map.Field, probe, spawn, maxStepUp, testExposure: true, wt);
                     if (shape == RouteShapeResult.StepUp) { RejectedStepUp++; continue; }
                     if (shape == RouteShapeResult.Exposed) { RejectedExposed++; continue; }
                 }
@@ -966,7 +1066,8 @@ public sealed class MapCourseSource
                 if (d >= NavDistanceField.Unreachable || d < minRouteLength || d > maxRouteLength) continue;
                 if (FiltersEnabled)
                 {
-                    RouteShapeResult shape = EvaluateRouteShape(map.Field, probe, spawn, maxStepUp, testExposure: true);
+                    TraceService wt = map.WorldTrace ??= new TraceService(map.World);
+                    RouteShapeResult shape = EvaluateRouteShape(map.Field, probe, spawn, maxStepUp, testExposure: true, wt);
                     if (shape == RouteShapeResult.StepUp) { RejectedStepUp++; continue; }
                     if (shape == RouteShapeResult.Exposed) { RejectedExposed++; continue; }
                 }
@@ -1050,7 +1151,8 @@ public sealed class MapCourseSource
                 if (d >= NavDistanceField.Unreachable || d < minRouteLength || d > maxRouteLength) continue;
                 if (FiltersEnabled)
                 {
-                    RouteShapeResult shape = EvaluateRouteShape(map.Field, probe, spawn, stepUp, testExposure);
+                    TraceService wt = map.WorldTrace ??= new TraceService(map.World);
+                    RouteShapeResult shape = EvaluateRouteShape(map.Field, probe, spawn, stepUp, testExposure, wt);
                     if (shape == RouteShapeResult.StepUp) { RejectedStepUp++; continue; }
                     if (shape == RouteShapeResult.Exposed) { RejectedExposed++; continue; }
                 }
@@ -1167,7 +1269,8 @@ public sealed class MapCourseSource
                 if (d >= NavDistanceField.Unreachable || d < minRouteLength || d > maxRouteLength) continue;
                 if (FiltersEnabled)
                 {
-                    RouteShapeResult shape = EvaluateRouteShape(map.Field, probe, spawn, maxStepUp, testExposure: true);
+                    TraceService wt = map.WorldTrace ??= new TraceService(map.World);
+                    RouteShapeResult shape = EvaluateRouteShape(map.Field, probe, spawn, maxStepUp, testExposure: true, wt);
                     if (shape == RouteShapeResult.StepUp) { RejectedStepUp++; continue; }
                     if (shape == RouteShapeResult.Exposed) { RejectedExposed++; continue; }
                 }

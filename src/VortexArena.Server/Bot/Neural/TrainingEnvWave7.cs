@@ -3402,6 +3402,10 @@ public sealed partial class TrainingEnv
         if (a.Brain.InHostileTurretLos)
             r -= 0.015f * dtScale;
 
+        // --- bounded training-only trajectory safety verifier penalty (Wave 16 F3, <= 0.10/decision; 0 on S12) ---
+        if (a.SafetyVerifierPenalty > 0f)
+            r -= a.SafetyVerifierPenalty;
+
         // --- calibrated Wave 7 smoothness penalties (Astra §5 table) ---
         NeuralAction act = a.Loco.LastAction;
         bool neuralOwnsCamera = a.Brain.LastControlMode == NeuralControlMode.FreeTraversal;

@@ -5,6 +5,8 @@ using VortexArena.Common.Framework;
 using VortexArena.Common.Gameplay;
 using VortexArena.Common.Math;
 using VortexArena.Common.Physics;
+using VortexArena.Common.Services;
+using VortexArena.Engine.Collision;
 
 namespace VortexArena.Server.Bot.Neural;
 
@@ -138,7 +140,8 @@ public sealed partial class TrainingEnv
         string OpeningObsSha256 = "",
         int EpisodeIndex = 0,
         int OccurrenceIndex = 0,
-        string PairKey = "");
+        string PairKey = "",
+        string? DeathSubtype = null);
 
     // Preallocated O(1)-amortized 2.0-second sliding-window unwrapped-yaw min/max tracker for spin360_per_min.
     // Zero per-tick heap allocations after Agent construction.
@@ -1156,9 +1159,23 @@ public sealed partial class TrainingEnv
         {
             Agent a = _agents[i];
             if (!ReferenceEquals(a.Player, args.Target)) continue;
-            // Compact zero-alloc death cause classification for R4 hot-path ring.
+
+            string? infClass = args.Inflictor?.ClassName;
+            bool isSelfKill = ReferenceEquals(args.Attacker, args.Target);
+            bool isWeaponKill = args.Attacker is Player
+                || (infClass is not null && GameWorld.IsProjectileClass(infClass));
+            float inflictorDamage = args.Inflictor is not null && args.Inflictor.Dmg != 0f
+                ? args.Inflictor.Dmg
+                : args.Damage;
+            float fallDistance = MathF.Max(0f, a.LastGroundedZ - a.Player.Origin.Z);
+            bool hitSkyOrOob = IsDeathAtSkyOrOutOfBounds(a.Player.Origin, args.DeathType, infClass);
+
+            // Compact zero-alloc death cause & Wave 16 F1 physics subtype classification for R4 hot-path ring.
             a.LastDeathCause = FailureReplayJson.ClassifyDeathCause(
-                2, args.DeathType, args.Inflictor?.ClassName);
+                2, args.DeathType, infClass, isSelfKill);
+            a.LastDeathSubtype = FailureReplayJson.ClassifyDeathSubtype(
+                2, args.DeathType, infClass, inflictorDamage, fallDistance, hitSkyOrOob, isWeaponKill);
+
             // Diagnostic string interpolation ONLY when RecordEpisodes is enabled (cold bench diagnostics, never R4 training hot path!).
             if (_cfg.RecordEpisodes)
             {
@@ -1171,6 +1188,44 @@ public sealed partial class TrainingEnv
                     : null;
             }
             break;
+        }
+        return false;
+    }
+
+    private bool IsDeathAtSkyOrOutOfBounds(Vector3 origin, string? deathType, string? inflictorClass)
+    {
+        if (_course is not null && origin.Z < _course.World.WorldMins.Z - 64f)
+            return true;
+
+        bool relevant = (deathType is not null
+                && (deathType.Contains("void", StringComparison.OrdinalIgnoreCase)
+                    || deathType.Contains("fall", StringComparison.OrdinalIgnoreCase)))
+            || (inflictorClass is not null && inflictorClass.Contains("trigger_hurt", StringComparison.OrdinalIgnoreCase));
+        if (!relevant)
+            return false;
+
+        if (_field is not null
+            && _field.TrySampleBelow(origin, out FloorSpan under)
+            && under.Has(NavContent.Void))
+        {
+            return true;
+        }
+
+        if (Api.Services is not null)
+        {
+            int pc = Api.Trace.PointContents(origin);
+            if ((pc & SuperContents.Sky) != 0)
+                return true;
+
+            TraceResult down = Api.Trace.Trace(origin, Vector3.Zero, Vector3.Zero,
+                new Vector3(origin.X, origin.Y, origin.Z - 512f), MoveFilter.WorldOnly, null);
+            if (!down.StartSolid && !down.AllSolid
+                && (down.Fraction >= 1f
+                    || (down.DpHitContents & SuperContents.Sky) != 0
+                    || (down.DpHitQ3SurfaceFlags & Q3SurfaceFlags.Sky) != 0))
+            {
+                return true;
+            }
         }
         return false;
     }
@@ -1194,6 +1249,14 @@ public sealed partial class TrainingEnv
             3 => a.LastDeathType ?? "fell",
             _ => null,
         };
+
+        ReplayDeathSubtype deathSubtypeEnum = a.Outcome switch
+        {
+            2 => a.LastDeathSubtype != ReplayDeathSubtype.None ? a.LastDeathSubtype : ReplayDeathSubtype.Unknown,
+            3 => ReplayDeathSubtype.SkyDrop,
+            _ => ReplayDeathSubtype.None,
+        };
+        string? deathSubtype = FailureReplayJson.DeathSubtypeName(deathSubtypeEnum);
 
         int activeLeg;
         int totalLegs;
@@ -1271,6 +1334,7 @@ public sealed partial class TrainingEnv
             OpeningObsSha256: a.LastOpeningObsSha256,
             EpisodeIndex: a.LastEpisodeIndex,
             OccurrenceIndex: a.LastOccurrenceIndex,
-            PairKey: a.LastPairKey));
+            PairKey: a.LastPairKey,
+            DeathSubtype: deathSubtype));
     }
 }

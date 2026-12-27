@@ -88,6 +88,8 @@ public sealed partial class TrainingEnv
         public float ReplayMaxProgress;
         public float DisplacementBearing = float.NaN;
         public ReplayDeathCause LastDeathCause;
+        public ReplayDeathSubtype LastDeathSubtype;
+        public float LastGroundedZ;
         public bool EpisodeSpeedDrill;
     }
 
@@ -159,7 +161,8 @@ public sealed partial class TrainingEnv
                 FailedRecoveries: slot.FailedRecoveries,
                 Scenario: _replayRingScenarios[idx],
                 ParentKey: _replayRingParentKeys[idx],
-                Perturbation: _replayRingPerturbations[idx]));
+                Perturbation: _replayRingPerturbations[idx],
+                DeathSubtype: FailureReplayJson.DeathSubtypeName((ReplayDeathSubtype)slot.DeathSubtype)));
 
             slot.Occupied = false;
             _replayRingScenarios[idx] = null;
@@ -240,6 +243,14 @@ public sealed partial class TrainingEnv
         else if (deathCause == 0 && a.Outcome == 2)
             deathCause = (byte)ReplayDeathCause.Unknown;
 
+        byte deathSubtype = (byte)a.LastDeathSubtype;
+        if (deathSubtype == 0 && a.Outcome == 3)
+            deathSubtype = (byte)ReplayDeathSubtype.SkyDrop;
+        else if (deathSubtype == 0 && a.Outcome == 2)
+            deathSubtype = (byte)ReplayDeathSubtype.Unknown;
+        else if (a.Outcome is not (2 or 3))
+            deathSubtype = 0;
+
         ref ReplayOutcomeSlot slot = ref _replayRing[slotIdx];
         slot.Occupied = true;
         slot.Sequence = ++_replayEventSequence;
@@ -249,6 +260,7 @@ public sealed partial class TrainingEnv
         slot.RealizedSubtype = a.ReplayRealizedSubtype;
         slot.OutcomeCode = a.Outcome;
         slot.DeathCause = deathCause;
+        slot.DeathSubtype = deathSubtype;
         slot.Steps = a.Step;
         slot.ArrivalTime = a.ArrivalTime;
         slot.Progress = progress;

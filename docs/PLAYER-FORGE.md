@@ -39,7 +39,7 @@ Drag to turn, right-drag to pan and scroll to zoom. Double-click to return to th
 
 For multiplayer, install the same PK3 on the server and the other clients before starting. The native server checks the requested pack ID and its model sidecars. Only the model name travels with the player. Clients without a matching pack fall back to Erebus. The server's forced-character rule takes precedence. A local third-person preview can still show the player's own installed character when the server has no copy.
 
-Each package holds the character at three levels of detail. In a match the game draws the simpler ones for players further away: closer in on a small screen, further out when you zoom. The Ultra and Ultimate effects presets always draw the full one; `cl_playerdetailreduction 0` does the same.
+Each package holds the character at three levels of detail. In a match the game draws the simpler ones for players further away: closer in on a small screen, further out when you zoom. The Ultra and Ultimate effects presets always draw the full one; `cl_playerdetailreduction 0` does the same. Stock characters follow the same rule with the `_lod1` and `_lod2` models that Xonotic ships beside them; only Mega Erebus always stays in full, because its simpler versions have other colours.
 
 ## Bring a model
 

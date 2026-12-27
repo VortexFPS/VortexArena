@@ -819,11 +819,7 @@ public sealed class AssetLoader
             if (_skeletalParseCache.TryGetValue(key, out var hit))
             {
                 Prof.Event($"anim cache HIT {key}");
-                var skinData = generation.Skins.GetOrAdd(geomKey, _ =>
-                {
-                    SkinFile? s = _assets.LoadModelSkin(key, skinIndex);
-                    return (s, LoadModelInfo(vpath, skinIndex), IqmBuilder.PrepareMesh(hit.Iqm, s), PrepareCoarser(key, hit.Iqm, s));
-                });
+                var skinData = generation.Skins.GetOrAdd(geomKey, _ => PrepareSkin(key, vpath, skinIndex, hit.Iqm));
                 return new SkeletalModelParse(hit.Iqm, hit.Groups, skinData.Info,
                     skinData.Skin, hit.Anims, hit.DefaultClip, geomKey, skinData.Prepared, skinData.Coarser);
             }
@@ -861,26 +857,35 @@ public sealed class AssetLoader
             // the mid-match model-build stall class (perf 2026-08-02: the deterministic ~600-860 ms t≈23 hitch).
             // Print who missed on which loader so a cold-cache anomaly names itself in the session stdout.
             GD.Print($"[AssetLoader] skeletal parse MISS '{key}' ({DescribeSkeletalParseCache()})");
-            var loadedSkinData = generation.Skins.GetOrAdd(geomKey, _ =>
-            {
-                SkinFile? s = _assets.LoadModelSkin(key, skinIndex);
-                return (s, LoadModelInfo(vpath, skinIndex), IqmBuilder.PrepareMesh(iqm, s), PrepareCoarser(key, iqm, s));
-            });
+            var loadedSkinData = generation.Skins.GetOrAdd(geomKey, _ => PrepareSkin(key, vpath, skinIndex, iqm));
             return new SkeletalModelParse(iqm, groups, loadedSkinData.Info, loadedSkinData.Skin,
                 anims, defaultClip, geomKey, loadedSkinData.Prepared, loadedSkinData.Coarser);
         }
         catch (Exception ex) { GD.PrintErr($"[AssetLoader] skeletal model '{key}' parse failed: {ex.Message}"); return null; }
     }
 
-    /// <summary>
-    /// Off-thread-safe: the simpler versions a Player Forge pack carries of its character (<c>_lod1</c>, <c>_lod2</c>),
-    /// which <see cref="PlayerModel.SetDetail"/> shows from further away. One that does not match the character's own
-    /// materials and skeleton is ignored, with everything after it. Stock models are always drawn in full, as before.
-    /// </summary>
-    private IqmBuilder.PreparedSurface[][]? PrepareCoarser(string key, IqmData full, SkinFile? skin)
+    /// <summary>Off-thread-safe: the surfaces of a model in one of its skins, those of its simpler versions included.</summary>
+    private (SkinFile? Skin, ModelInfo? Info, IqmBuilder.PreparedSurface[]? Prepared, IqmBuilder.PreparedSurface[][]? Coarser)
+        PrepareSkin(string key, string vpath, int skinIndex, IqmData iqm)
     {
-        if (!Common.Gameplay.SpawnSystem.IsForgeModel(key))
+        SkinFile? skin = _assets.LoadModelSkin(key, skinIndex);
+        IqmBuilder.PreparedSurface[] full = IqmBuilder.PrepareMesh(iqm, skin);
+        return (skin, LoadModelInfo(vpath, skinIndex), full, PrepareCoarser(key, iqm, full));
+    }
+
+    /// <summary>
+    /// The simpler versions that lie beside a player model (<c>_lod1</c>, <c>_lod2</c>), stock or Player Forge, which
+    /// <see cref="PlayerModel.SetDetail"/> shows from further away. They take the surfaces of the full model in its
+    /// order, with the materials its skin gives them. One that does not fit its skeleton or lacks a material is
+    /// ignored, with everything after it.
+    /// </summary>
+    private IqmBuilder.PreparedSurface[][]? PrepareCoarser(string key, IqmData full, IqmBuilder.PreparedSurface[] surfaces)
+    {
+        // Mega Erebus is grey on one half and white on the other, and its simpler versions mix the halves up: the
+        // belly would change colour at the switch.
+        if (!key.StartsWith("models/player/", StringComparison.Ordinal) || key == "models/player/megaerebus.iqm")
             return null;
+        string[] materials = Array.ConvertAll(surfaces, s => s.OriginalMaterial);
         var all = new List<IqmBuilder.PreparedSurface[]>(2);
         for (int lod = 1; lod <= 2; lod++)
         {
@@ -889,11 +894,16 @@ public sealed class AssetLoader
                 break;
             try
             {
-                IqmData iqm = IqmReader.Read(ReadModelBytes(name));
-                if (!iqm.Joints.Select(j => j.Name).SequenceEqual(full.Joints.Select(j => j.Name))
-                    || !iqm.Meshes.Select(m => m.Material).SequenceEqual(full.Meshes.Select(m => m.Material)))
+                IqmData iqm = IqmReader.Read(ReadModelBytes(name), frames: false);
+                if (!IqmVariant.SameSkeleton(full, iqm))
                     break;
-                all.Add(IqmBuilder.PrepareMesh(iqm, skin));
+                IqmBuilder.PreparedSurface[] own = IqmBuilder.PrepareMesh(iqm, skin: null);
+                if (IqmVariant.MatchMaterials(materials, Array.ConvertAll(own, s => s.OriginalMaterial)) is not { } order)
+                    break;
+                all.Add(surfaces.Select((s, i) => own[order[i]] with
+                {
+                    MaterialName = s.MaterialName, Remapped = s.Remapped, SurfaceName = s.SurfaceName,
+                }).ToArray());
             }
             catch (Exception ex)
             {
@@ -904,8 +914,7 @@ public sealed class AssetLoader
         return all.Count > 0 ? all.ToArray() : null;
     }
 
-    /// <summary>Debug: identify this loader instance + the skeletal parse cache's current contents, for the
-    /// cold-cache forensics print (a mid-match parse MISS names the loader and what it believed was cached).</summary>
+    /// <summary>Whether this model has been read and is ready to be built.</summary>
     public bool HasSkeletalParse(string vpath)
     {
         if (string.IsNullOrEmpty(vpath)) return false;
@@ -914,6 +923,8 @@ public sealed class AssetLoader
             return _skeletalParseCache.ContainsKey(key);
     }
 
+    /// <summary>Debug: identify this loader instance + the skeletal parse cache's current contents, for the
+    /// cold-cache forensics print (a mid-match parse MISS names the loader and what it believed was cached).</summary>
     public string DescribeSkeletalParseCache()
     {
         lock (_skeletalCacheGate)

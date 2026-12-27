@@ -2764,7 +2764,6 @@ public partial class ClientWorld : Node3D
 
     /// <summary>
     /// QC <c>CSQCModel_LOD_Apply</c> for a player whose model has simpler versions: which one to draw at this distance.
-    /// Stock models stay at full detail.
     /// </summary>
     private int PlayerDetail(int now, Godot.Vector3 away, float scale)
         => CsqcModelLod.NextLodIndex(now, _cvPlayerDetail, away.Length() * scale, _cvLodDistance1, _cvLodDistance2);

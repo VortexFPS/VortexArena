@@ -14,8 +14,9 @@ namespace VortexArena.Game.Menu.Vortex;
 
 /// <summary>
 /// The player's name, colors and characters, opened from the name at the top right. The player stands in the scene
-/// behind the page (<see cref="MenuStage"/>), in a window the panels leave open for them, and wears whatever is pointed
-/// at or picked. The second tab holds what the original game's servers and XonStat know the player by.
+/// behind the page (<see cref="MenuStage"/>), or during a match in a studio of their own (<see cref="HeroPreview"/>), in a
+/// window the panels leave open for them, and wears whatever is pointed at or picked. The second tab holds what the
+/// original game's servers and XonStat know the player by.
 /// </summary>
 /// <remarks>Everything is stored as it is changed. In a match it reaches the server a moment after the last change, and
 /// never while the name is being typed, so that nobody is renamed letter by letter.</remarks>
@@ -61,6 +62,7 @@ public sealed partial class ProfilePage : VxPage
     private readonly List<(HeroStance Stance, VxItem Pill)> _stances = new();
     private readonly Control?[] _strips = new Control?[TabNames.Length];
     private readonly float[] _windowAt = new float[TabNames.Length];
+    private readonly TextureRect?[] _screens = new TextureRect?[TabNames.Length];
     private MenuStage? _stage;
     private Control? _pointed;
     private int? _pointedColor;
@@ -82,6 +84,7 @@ public sealed partial class ProfilePage : VxPage
         _consent.Clear();
         Array.Clear(_tabs);
         Array.Clear(_strips);
+        Array.Clear(_screens);
         _stats = null;
         _stage = null;
         EndPointing();
@@ -548,7 +551,9 @@ public sealed partial class ProfilePage : VxPage
         _windowAt[tab] = (from + to) / Wide - 1f;
         var window = new HeroWindow(this).At(from, Top, null, Bottom, w: w);
         page.AddChild(window);
-        // In a match, or with still pictures, nobody stands there: a picture of the model does.
+        // In a match the scene is away, and this shows the player instead.
+        window.AddChild((_screens[tab] = HeroPreview.MakeScreen()).At(0f, 0f, 0f, 0f));
+        // With still pictures, or while a model loads, nobody stands there: a picture of the model does.
         var portrait = new VxItem(0f, 0f, x => PaintStandIn(x, tab)) { FocusMode = FocusModeEnum.None, MouseFilter = MouseFilterEnum.Ignore };
         window.AddChild(portrait.At(0f, 0f, 0f, 0f));
         _looks.Add(portrait);
@@ -558,7 +563,7 @@ public sealed partial class ProfilePage : VxPage
         Label hint = Vx.T("Drag to turn", Vx.Face.Body, 17f, Vx.ChipText);
         hint.HorizontalAlignment = HorizontalAlignment.Center;
         strip.AddChild(hint);
-        HBoxContainer turn = Vx.Row(6f, TurnButton(-1), TurnButton(1), new VxButton("Reset", VxButton.Kind.Plain, 3, () => Stage?.ResetHeroYaw()));
+        HBoxContainer turn = Vx.Row(6f, TurnButton(-1), TurnButton(1), new VxButton("Reset", VxButton.Kind.Plain, 3, () => Hero?.ResetHeroYaw()));
         turn.Alignment = BoxContainer.AlignmentMode.Center;
         strip.AddChild(turn);
         HeroStance[] all = Enum.GetValues<HeroStance>();
@@ -583,7 +588,7 @@ public sealed partial class ProfilePage : VxPage
             x.DrawRect(x.Box, x.Selected ? Vx.Look == Vx.Finish.Slipstream ? Vx.Frost : Vx.Blue : Vx.A(Vx.Solid, x.Hot ? 0.95f : 0.8f));
             if (x.Hot && !x.Selected) Vx.Outline(x, x.Box, Vx.Light(0.5f), Vx.L(1));
             x.Put(0f, x.Size.Y * 0.5f, text, Vx.Face.Semi, 18f, null, x.Size.X, 0);
-        }, () => Stage?.TriggerHeroStance(stance));
+        }, () => Hero?.TriggerHeroStance(stance));
         it.CustomMinimumSize = new Vector2(Vx.Width(text, Vx.Face.Semi, 18f) + Vx.F(30), Vx.F(34));
         _stances.Add((stance, it));
         return it;
@@ -599,27 +604,36 @@ public sealed partial class ProfilePage : VxPage
         Vector2 outward = Vector2.FromAngle(end), tip = c + outward * r, along = outward.Orthogonal() * -dir;
         float a = Vx.F(5.5f);
         x.DrawColoredPolygon(new[] { tip + along * a * 1.3f, tip + outward * a, tip - outward * a }, Vx.Frost);
-    }, () => Stage?.GlideHeroYaw(dir * HeroTurntable.Step)) { TooltipText = Localization.Tr(dir < 0 ? "Turn left" : "Turn right"), SizeFlagsVertical = SizeFlags.ShrinkCenter };
+    }, () => Hero?.GlideHeroYaw(dir * HeroTurntable.Step)) { TooltipText = Localization.Tr(dir < 0 ? "Turn left" : "Turn right"), SizeFlagsVertical = SizeFlags.ShrinkCenter };
 
     private MenuStage? Stage => Host?.Stage;
+    private HeroPreview? Preview => Stage is null ? Host?.Preview : null;
+    private IPosableHero? Hero => Stage ?? (IPosableHero?)Preview;
+    /// <summary>The player can be seen, or is about to be, and does what the buttons say.</summary>
+    private bool HeroLive => Stage is { } stage ? stage.Live : Preview is { Live: true };
 
     /// <summary>The scene as it should be behind this page.</summary>
     private void Direct()
     {
         _stage = Stage;
         foreach (VxItem x in _looks) x.QueueRedraw();
-        if (_stage is null) return;
-        _stage.FrameHero(_windowAt[_tab]);
+        if (_stage is null) Host?.OpenPreview()?.ShowOn(_screens[_tab]);
+        else
+        {
+            Host?.Preview?.Rest();
+            _stage.FrameHero(_windowAt[_tab]);
+        }
         Dress();
     }
 
     /// <summary>What the player wears in the scene: the color pointed at, on the model of this tab.</summary>
     private void Dress()
     {
-        if (Stage is not { } stage) return;
-        if (_tab == CharacterTab && _pointedColor is null) { stage.ClearHeroPreview(); return; }
+        if (Hero is not { } hero) return;
+        // The scene follows the settings by itself.
+        if (_tab == CharacterTab && _pointedColor is null && Stage is { } stage) { stage.ClearHeroPreview(); return; }
         (string model, int skin) = WornOn(_tab);
-        stage.SetHeroPreview(model, skin, _pointedColor ?? Colors_.Packed);
+        hero.SetHeroPreview(model, skin, _pointedColor ?? Colors_.Packed);
     }
 
     private static (string Model, int Skin) Worn(string modelCvar, string skinCvar) => (MenuState.Cvars.GetString(modelCvar), (int)MenuState.Cvars.GetFloat(skinCvar));
@@ -632,7 +646,7 @@ public sealed partial class ProfilePage : VxPage
 
     private void PaintStandIn(VxItem x, int tab)
     {
-        if (Stage is { Live: true }) return;
+        if (HeroLive) return;
         (string model, int skin) = WornOn(tab);
         string title = ForgeModels.IdOf(model) ?? System.IO.Path.GetFileNameWithoutExtension(model);
         PaintPortrait(x, new Rect2(0f, x.Size.Y * 0.06f, x.Size.X, x.Size.Y * 0.82f), $"{model}_{skin}", title, 1f);
@@ -670,12 +684,12 @@ public sealed partial class ProfilePage : VxPage
             {
                 AcceptEvent();
                 Hold(b.Pressed);
-                if (b is { Pressed: true, DoubleClick: true }) _page.Stage?.ResetHeroYaw();
+                if (b is { Pressed: true, DoubleClick: true }) _page.Hero?.ResetHeroYaw();
             }
             else if (e is InputEventMouseMotion m && _held)
             {
                 AcceptEvent();
-                _page.Stage?.AddHeroYaw(m.Relative.X / Vx.F(180f));
+                _page.Hero?.AddHeroYaw(m.Relative.X / Vx.F(180f));
             }
         }
 
@@ -690,7 +704,7 @@ public sealed partial class ProfilePage : VxPage
         {
             if (on == _held) return;
             _held = on;
-            _page.Stage?.HoldHero(on);
+            _page.Hero?.HoldHero(on);
         }
     }
 
@@ -714,6 +728,7 @@ public sealed partial class ProfilePage : VxPage
         EndPointing();
         // The next page finds them in the middle, facing it, at rest.
         Stage?.RestHero();
+        Host?.Preview?.Rest();
         _stage = null;
     }
 
@@ -721,13 +736,13 @@ public sealed partial class ProfilePage : VxPage
     {
         // It comes and goes with matches and the quality setting.
         if (!ReferenceEquals(Stage, _stage)) Direct();
-        if (Stage is { } stage)
+        if (Hero is { } hero)
         {
-            HeroStance now = stage.Stance;
+            HeroStance now = hero.Stance;
             foreach ((HeroStance s, VxItem pill) in _stances) pill.Selected = s == now;
-            if (Vx.OnPad && Host.Listening(this)) TurnByStick(stage, (float)delta);
+            if (Vx.OnPad && Host.Listening(this)) TurnByStick(hero, (float)delta);
         }
-        bool live = Stage is { Live: true };
+        bool live = HeroLive;
         if (live != _live)
         {
             _live = live;
@@ -743,7 +758,7 @@ public sealed partial class ProfilePage : VxPage
 
     private bool _live;
 
-    private static void TurnByStick(MenuStage stage, float dt)
+    private static void TurnByStick(IPosableHero hero, float dt)
     {
         float turn = 0f;
         foreach (int pad in Input.GetConnectedJoypads())
@@ -751,7 +766,7 @@ public sealed partial class ProfilePage : VxPage
             float x = Input.GetJoyAxis(pad, JoyAxis.RightX);
             if (Mathf.Abs(x) > Mathf.Abs(turn)) turn = x;
         }
-        if (Mathf.Abs(turn) > 0.2f) stage.AddHeroYaw(turn * 3.2f * dt);
+        if (Mathf.Abs(turn) > 0.2f) hero.AddHeroYaw(turn * 3.2f * dt);
     }
 
     private static (string, string, string, string) Identity() => (MenuState.Cvars.GetString("_cl_name"), MenuState.Cvars.GetString("_cl_color"),
@@ -768,7 +783,7 @@ public sealed partial class ProfilePage : VxPage
             _quiet = ApplyAfter;
         }
         if (Stale) return;
-        if (_tab == LegacyTab) Dress();
+        if (_tab == LegacyTab || Stage is null) Dress();
         if (_tabs[CharacterTab] is not null) _preview.QueueRedraw();
         foreach (VxItem x in _looks) x.QueueRedraw();
     }

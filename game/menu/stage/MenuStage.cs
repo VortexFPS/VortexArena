@@ -1312,12 +1312,17 @@ public sealed partial class MenuStage : Node3D
         return float.IsFinite(best) ? best : at.Y - 24f;
     }
 
-    private Material? Relight(Material src, float wetness, Vector3 bake, bool forCharacter = false)
+    private Material? Relight(Material src, float wetness, Vector3 bake, bool forCharacter = false) =>
+        Relit(src, () => NewSurface(wetness, bake), bake != Vector3.Zero, forCharacter);
+
+    /// <summary>A material of the match as one that Godot's own lights can light, or null when it is not a solid surface.</summary>
+    /// <param name="make">Makes the empty material that the textures go into.</param>
+    private static ShaderMaterial? Relit(Material src, Func<ShaderMaterial> make, bool baked, bool forCharacter)
     {
         if (src is StandardMaterial3D std)
         {
             if (std.AlbedoTexture is null || std.Transparency != BaseMaterial3D.TransparencyEnum.Disabled) return null;
-            var m = NewSurface(wetness, bake);
+            ShaderMaterial m = make();
             m.SetShaderParameter("albedo_tex", std.AlbedoTexture);
             m.SetShaderParameter("has_gloss", false);
             m.SetShaderParameter("has_glow", false);
@@ -1330,7 +1335,7 @@ public sealed partial class MenuStage : Node3D
         Texture2D? albedo = Tex(sm, "albedo_tex");
         if (albedo is null)
             return null;
-        ShaderMaterial d = NewSurface(wetness, bake);
+        ShaderMaterial d = make();
         d.SetShaderParameter("albedo_tex", albedo);
         if (Tex(sm, "normal_tex") is { } n)
         {
@@ -1347,7 +1352,7 @@ public sealed partial class MenuStage : Node3D
         if (gl is not null) d.SetShaderParameter("glow_tex", gl);
 
         Texture2D? lm = Tex(sm, "lightmap_tex");
-        d.SetShaderParameter("has_lightmap", lm is not null && bake != Vector3.Zero);
+        d.SetShaderParameter("has_lightmap", lm is not null && baked);
         if (lm is not null) d.SetShaderParameter("lightmap_tex", lm);
 
         Texture2D? sh = forCharacter ? Tex(sm, "shirt_mask") : null;
@@ -1367,7 +1372,7 @@ public sealed partial class MenuStage : Node3D
     private static Shader? _surfaceShader;
     private ShaderMaterial NewSurface(float wetness, Vector3 bake)
     {
-        ShaderMaterial m = Own(new ShaderMaterial { Shader = _surfaceShader ??= new Shader { Code = StageShaders.Surface } });
+        ShaderMaterial m = Own(PlainSurface());
         m.SetShaderParameter("noise_tex", _noise);
         m.SetShaderParameter("wetness", wetness);
         m.SetShaderParameter("bake_tint", bake);
@@ -1375,7 +1380,10 @@ public sealed partial class MenuStage : Node3D
         return m;
     }
 
-    private static IEnumerable<MeshInstance3D> Meshes(Node root)
+    /// <summary>A dry surface with no light of its own.</summary>
+    internal static ShaderMaterial PlainSurface() => new() { Shader = _surfaceShader ??= new Shader { Code = StageShaders.Surface } };
+
+    internal static IEnumerable<MeshInstance3D> Meshes(Node root)
     {
         var stack = new Stack<Node>();
         stack.Push(root);
@@ -1434,14 +1442,16 @@ public sealed partial class MenuStage : Node3D
     }
 
     /// <summary>Give a figure and its weapon materials that the scene's lamps can light. The caller colors them.</summary>
-    private List<ShaderMaterial> DressFigure(PlayerModel pm)
+    private List<ShaderMaterial> DressFigure(PlayerModel pm) => DressFigure(pm, () => NewSurface(0f, Vector3.Zero));
+
+    internal static List<ShaderMaterial> DressFigure(PlayerModel pm, Func<ShaderMaterial> make)
     {
         var made = new List<ShaderMaterial>();
         foreach (MeshInstance3D mi in Meshes(pm))
         {
             mi.CastShadow = GeometryInstance3D.ShadowCastingSetting.On;
             for (int s = 0; s < (mi.Mesh?.GetSurfaceCount() ?? 0); s++)
-                if (mi.GetActiveMaterial(s) is { } src && Relight(src, 0f, Vector3.Zero, forCharacter: true) is ShaderMaterial m)
+                if (mi.GetActiveMaterial(s) is { } src && Relit(src, make, baked: false, forCharacter: true) is { } m)
                 {
                     m.SetShaderParameter("metal", 0.65f);
                     m.SetShaderParameter("rough_dry", 0.72f);

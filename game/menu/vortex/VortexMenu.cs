@@ -941,6 +941,7 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
             return;
         }
         _stage = null;
+        if (_page is ForgePage) Preview?.Clear();
         // The Player Forge has a stage of its own, and leads straight back.
         MenuStageHost.Hide(this, shown ? StageEvent.Covered : StageEvent.Away);
     }
@@ -960,6 +961,19 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
     public bool HasScene => _stage is not null;
     /// <summary>The scene behind the page, for pages that direct the player in it. Null in a match.</summary>
     public MenuStage? Stage => IsInstanceValid(_stage) && MenuStageHost.Serves(this) ? _stage : null;
+
+    private HeroPreview? _preview;
+    /// <summary>The player in a studio of their own, if a page has asked for it while a match is on.</summary>
+    internal HeroPreview? Preview => IsInstanceValid(_preview) && _preview!.IsInsideTree() ? _preview : null;
+
+    /// <summary>The scene is put away during a match: get the studio that takes its place, which this menu then keeps, with
+    /// the models in it, until it closes. Null when the scene is there or nothing can be drawn.</summary>
+    internal HeroPreview? OpenPreview()
+    {
+        if (Stage is not null || !InMatch || !HeroPreview.Possible || !IsInsideTree()) return null;
+        if (Preview is null) AddChild(_preview = new HeroPreview());
+        return _preview;
+    }
 
     /// <summary>What lies between the scene and the page: a gentle shade, or over a match a wash dark enough to read on.</summary>
     private sealed partial class Wash : Control

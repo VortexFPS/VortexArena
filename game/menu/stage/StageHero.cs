@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Godot;
@@ -8,6 +9,7 @@ using VortexArena.Common.Gameplay;
 using VortexArena.Common.Menu;
 using VortexArena.Engine.Simulation;
 using VortexArena.Formats.Sidecars;
+using VortexArena.Formats.Vfs;
 using VortexArena.Game.Client;
 using VortexArena.Game.Loaders;
 
@@ -20,12 +22,12 @@ namespace VortexArena.Game.Menu.Stage;
 /// </summary>
 /// <remarks>Every model has a loader of its own, because that is what can be emptied: when a model falls out of the kept
 /// ones, everything its loader made is its alone and is freed with it. Emptied loaders are used again.</remarks>
-public sealed partial class MenuStage
+public sealed partial class MenuStage : IPosableHero
 {
     private const int HeroesKept = 6, TauntGroup = 12;
     private const string ModelCvar = "_cl_playermodel", SkinCvar = "_cl_playerskin", ColorCvar = "_cl_color";
 
-    private readonly record struct HeroKey(string Model, int Skin);
+    internal readonly record struct HeroKey(string Model, int Skin);
 
     private sealed class Hero
     {
@@ -39,7 +41,7 @@ public sealed partial class MenuStage
     }
 
     /// <param name="Stopped">Another model was wanted before this one was ready.</param>
-    private sealed record HeroLoad(AssetLoader Loader, AssetLoader.SkeletalModelParse? Parse, ModelInfo? Info, bool Stopped = false);
+    internal sealed record HeroLoad(AssetLoader Loader, AssetLoader.SkeletalModelParse? Parse, ModelInfo? Info, bool Stopped = false);
 
     private LruCache<HeroKey, Hero>? _heroes;
     private readonly Stack<AssetLoader> _heroLoaders = new();
@@ -179,16 +181,18 @@ public sealed partial class MenuStage
         HeroKey key = _heroWorkKey = _heroWanted;
         int ticket = _heroRequest.Begin();
         _heroWork = parallel
-            ? Track(_ => LoadHero(loader, key, ticket))
-            : Task.FromResult(LoadHero(loader, key, ticket));
+            ? Track(_ => LoadHero(SharedVfs!, loader, key, () => _heroRequest.IsCurrent(ticket)))
+            : Task.FromResult(LoadHero(SharedVfs!, loader, key, () => _heroRequest.IsCurrent(ticket)));
         if (_heroWork is null) _heroPending = false;    // the game is quitting
     }
 
     /// <summary>Another thread: read the model, or the default one when it cannot be read, and its textures.</summary>
-    private HeroLoad LoadHero(AssetLoader? loader, HeroKey key, int ticket)
+    /// <param name="wanted">Whether this is still the model to load; asked between the steps.</param>
+    /// <param name="weapon">A weapon model to have ready as well, for a hero whose weapon comes from the same loader.</param>
+    internal static HeroLoad LoadHero(VirtualFileSystem vfs, AssetLoader? loader, HeroKey key, Func<bool> wanted, string? weapon = null)
     {
-        loader ??= new AssetLoader(SharedVfs!);
-        if (!_heroRequest.IsCurrent(ticket)) return new HeroLoad(loader, null, null, Stopped: true);
+        loader ??= new AssetLoader(vfs);
+        if (!wanted()) return new HeroLoad(loader, null, null, Stopped: true);
         (string path, int skin) = (key.Model, key.Skin);
         AssetLoader.SkeletalModelParse? parse = loader.ParseSkeletalModel(path, skin);
         if (parse is null && path != ForgeModels.Default)
@@ -201,11 +205,12 @@ public sealed partial class MenuStage
         // Alternate skins ship without the bone table, which names the weapon hand: take the first skin's.
         ModelInfo? info = parse.Info ?? loader.LoadModelInfo(path);
         AssetSystem assets = loader.Assets;
+        IReadOnlyList<string> armed = weapon is null ? Array.Empty<string>() : loader.PrepareModel(weapon);
         if (assets.SupportsParallelTextureUploads)
-            foreach (string material in AssetLoader.EffectiveMaterials(parse))
+            foreach (string material in AssetLoader.EffectiveMaterials(parse).Concat(armed))
                 foreach (string texture in assets.EnumerateMaterialTextureNames(material))
                 {
-                    if (!_heroRequest.IsCurrent(ticket)) return new HeroLoad(loader, null, null, Stopped: true);
+                    if (!wanted()) return new HeroLoad(loader, null, null, Stopped: true);
                     assets.WarmTextureOffThread(texture);
                 }
         return new HeroLoad(loader, parse, info);
@@ -223,7 +228,7 @@ public sealed partial class MenuStage
             Key = key,
             Model = pm,
             Loader = load.Loader,
-            TauntSeconds = parts.Groups is { } g && g.Count > TauntGroup && g[TauntGroup].Fps > 0f ? g[TauntGroup].FrameCount / g[TauntGroup].Fps : _stance.TauntSeconds,
+            TauntSeconds = TauntLength(parts) ?? _stance.TauntSeconds,
         };
         hero.Body.ViewPitch = f.AimPitch;
         hero.Body.Flags |= EntFlags.OnGround;
@@ -251,14 +256,25 @@ public sealed partial class MenuStage
     {
         if (hero.Color == _heroColor) return;
         hero.Color = _heroColor;
-        PlayerColors colors = PlayerColors.Unpack(_heroColor);
+        TintHero(hero.Materials, _heroColor, _def.Hero.Glow);
+    }
+
+    /// <summary>How long the model's taunt is, or null when it has none.</summary>
+    internal static float? TauntLength(AssetLoader.SkeletalModelParts parts) =>
+        parts.Groups is { } g && g.Count > TauntGroup && g[TauntGroup].Fps > 0f ? g[TauntGroup].FrameCount / g[TauntGroup].Fps : null;
+
+    /// <param name="color">As in <c>_cl_color</c>.</param>
+    /// <param name="strength">How bright the lights on the armor are.</param>
+    internal static void TintHero(IEnumerable<ShaderMaterial> materials, int color, float strength)
+    {
+        PlayerColors colors = PlayerColors.Unpack(color);
         (float r, float g, float b) = CsqcModelAppearance.ColormapPaletteColor(colors.Details, false, 0f);
         var details = new Color(r, g, b);
         (r, g, b) = CsqcModelAppearance.ColormapPaletteColor(colors.Glow, true, 0f);
         var lights = new Color(r, g, b);
         // White has three times the light of red; keep the bright ones from drowning the armor.
-        Vector3 glow = new Vector3(r, g, b) * _def.Hero.Glow * (1.6f / Mathf.Max(1.6f, r + g + b));
-        foreach (ShaderMaterial m in hero.Materials)
+        Vector3 glow = new Vector3(r, g, b) * strength * (1.6f / Mathf.Max(1.6f, r + g + b));
+        foreach (ShaderMaterial m in materials)
         {
             m.SetShaderParameter("shirt_color", details);
             m.SetShaderParameter("pants_color", lights);

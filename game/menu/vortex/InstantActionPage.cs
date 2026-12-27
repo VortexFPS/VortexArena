@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using Godot;
 using VortexArena.Common.Gameplay;
+using VortexArena.Common.Menu;
 
 namespace VortexArena.Game.Menu.Vortex;
 
@@ -45,7 +46,7 @@ public sealed partial class InstantActionPage : VxPage
         foreach (string m in visibleModes)
         {
             string mode = m, name = VxServers.ModeName(m);
-            var t = new VxItem((inner - 9f * (cols - 1)) / cols, 58f, x => PaintMode(x, mode, name)) { Selected = _modes.Contains(m), TooltipText = GameTypes.ByName(m)?.MenuSummary ?? "" };
+            var t = new VxItem((inner - 9f * (cols - 1)) / cols, 58f, x => PaintMode(x, mode, name)) { Selected = _modes.Contains(m), TooltipText = GametypeCatalog.For(m)?.Summary ?? GameTypes.ByName(m)?.MenuSummary ?? "" };
             t.OnPress = () => Toggle(t, mode);
             _modeTiles.Add(t);
             modes.AddChild(t);

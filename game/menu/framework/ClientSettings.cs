@@ -31,7 +31,7 @@ public static class ClientSettings
         // store at boot, so they're visible/bindable in the menu and console before a match's overlay registers
         // them. Idempotent — keeps any value the user's config already set.
         Client.VignetteOverlay.RegisterDefaults(MenuState.Cvars);
-        Client.PostProcessOverlay.RegisterDefaults(MenuState.Cvars); // hud_postprocessing*, hud_powerup, r_damageblur, r_drawviewmodel, cl_viewmodel_scale
+        Client.PostProcessOverlay.RegisterDefaults(MenuState.Cvars); // hud_postprocessing*, hud_powerup, r_drawviewmodel, cl_viewmodel_scale
         Hud.DamageIndicatorPanel.RegisterDefaults(MenuState.Cvars);  // hud_damage_indicator, hud_damage_indicator_alpha
         Client.ReticleOverlay.RegisterDefaults(MenuState.Cvars); // zoom scope reticle (cl_reticle*)
         Client.FrameProfiler.RegisterDefaults(MenuState.Cvars);
@@ -52,6 +52,8 @@ public static class ClientSettings
         RegisterParticleDefaults(MenuState.Cvars);
         RegisterGamepadDefaults(MenuState.Cvars);
         RegisterChaseCameraDefaults(MenuState.Cvars);
+        MenuState.Cvars.Register(VortexArena.Legacy.Presentation.LegacyPostProcess.DamageBlurCvar, "0", CvarFlags.Save,
+            "blur the screen when hurt, on stock Xonotic servers only: the radius in pixels of a full hit (0 = off; also needs hud_postprocessing_maxbluralpha above 0)");
         KeybindPresets.RegisterDefaults(MenuState.Cvars);
         WeaponWheelCvars.RegisterDefaults(MenuState.Cvars);
         Client.AdaptiveQuality.RegisterDefaults(MenuState.Cvars);

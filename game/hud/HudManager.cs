@@ -303,7 +303,7 @@ public partial class Hud : CanvasLayer
         ConfigEditor = new HudConfigEditor(this) { ZIndex = 2 };
         AddChild(ConfigEditor);
 
-        // Fullscreen post-processing blur (hud_postprocessing_maxbluralpha / r_damageblur) and powerup edge
+        // Fullscreen underwater blur (hud_postprocessing_maxbluralpha) and powerup edge
         // vignette (hud_powerup). Own CanvasLayer at Layer = 1 sits above the 3D view and below the HUD (Layer 4);
         // zero GPU/shader cost while disabled or idle.
         PostProcess = new VortexArena.Game.Client.PostProcessOverlay

@@ -136,6 +136,7 @@ public partial class LegacyGame : Node
     private GodotLegacyPresentation? _presentation;
     private Node3D? _sceneRoot;
     private LegacyDrawLayer? _drawLayer;
+    private LegacyPostProcessOverlay? _postProcess;
     private bool _windowFocused = true;
     private bool _windowMinimized;
     // The menu's console when the session runs on it (Menu is set); null for a private session.
@@ -314,6 +315,8 @@ public partial class LegacyGame : Node
         // --- the scene: its nodes have to exist before the configuration runs, because loadfont is a command ---
         _sceneRoot = new Node3D { Name = "LegacyScene" };
         AddChild(_sceneRoot);
+        _postProcess = new LegacyPostProcessOverlay { Name = "LegacyPostProcess" };
+        AddChild(_postProcess);
         CanvasLayer canvas = new() { Name = "LegacyHud", Layer = 5 };
         AddChild(canvas);
         _drawLayer = new LegacyDrawLayer { Name = "LegacyDraw" };
@@ -1510,6 +1513,7 @@ public partial class LegacyGame : Node
         if (_inGame) presentation.DrawChatArea(_chatLines, now, Game.Hud.ChatPrompt.IsOpen, _viewSize, ResolveChatPromptFontPx());
         if (_inGame && session.State.Paused) presentation.DrawPause();
         presentation.EndFrame();
+        if (_cvars is { } asked) _postProcess?.Tick(asked);
         if (_timedemoStartedAt >= 0)
             _timedemoFrames++;
         // Textures the bank has compressed since they were uploaded take their uncompressed versions' place, a few a frame.
@@ -2562,6 +2566,7 @@ public partial class LegacyGame : Node
             _assetLoader = null;
             _sceneRoot = null;
             _drawLayer = null;
+            _postProcess = null;
             if (_menuWarmer is { } warmer && GodotObject.IsInstanceValid(warmer)) warmer.SetProcess(true);
             _menuWarmer = null;
             _session = null;

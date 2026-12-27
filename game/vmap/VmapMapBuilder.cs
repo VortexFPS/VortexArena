@@ -1400,6 +1400,34 @@ public static partial class VmapMapBuilder
     /// Same authority as <see cref="MapLoader"/>: the parsed shader def, with the name patterns as the
     /// fallback for a portal-ish shader that has no script.
     /// </summary>
+    /// <summary>
+    /// True when <paramref name="material"/> is safe to include in a baked <see cref="ArrayOccluder3D"/> (backlog P4):
+    /// opaque, solid, actually drawn, and neither a tool material nor a portal/warpzone surface. Mirrors
+    /// <c>MapLoader.IsOpaqueOccluder</c> 1:1 so nothing visible through glass, grates, water, sky, or portals is
+    /// ever hidden by occlusion culling.
+    /// </summary>
+    public static bool IsOpaqueOccluderMaterial(AssetSystem assets, string material)
+    {
+        ArgumentNullException.ThrowIfNull(assets);
+        if (string.IsNullOrWhiteSpace(material) || VmapBrush.IsToolMaterial(material))
+            return false;
+        if (IsPortalCameraShader(assets, material) || IsWarpzoneDecorShader(assets, material))
+            return false;
+
+        SurfaceFlags.SurfaceInfo info = assets.GetSurfaceInfo(material);
+        if (info.NoDraw || info.Sky || info.NonSolid || info.Translucent || info.Liquid)
+            return false;
+
+        // Inspect parsed shader stages as well: shaders like electro_plasma_hull declare alphaFunc GE128
+        // or blendFunc blend without surfaceparm trans, so SurfaceInfo alone would treat them as opaque.
+        if (assets.GetShader(material.Replace('\\', '/')) is { } shaderDef
+            && !VmapOccluderBaker.IsShaderOpaqueOccluder(shaderDef))
+        {
+            return false;
+        }
+        return true;
+    }
+
     private static bool IsPortalCameraShader(AssetSystem assets, string shaderName)
     {
         string name = (shaderName ?? string.Empty).Replace('\\', '/');

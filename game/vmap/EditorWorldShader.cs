@@ -42,6 +42,7 @@ public static class EditorWorldShader
     public static readonly StringName DeluxemapTexParam = "deluxemap_tex";
     public static readonly StringName HasDeluxemapParam = "has_deluxemap";
     public static readonly StringName AtlasEncodeRangeParam = "atlas_encode_range";
+    public static readonly StringName AmbientFloorParam = "ambient_floor";
 
     private static Shader? _shader;
     private static Shader? _maskedShader;
@@ -57,6 +58,11 @@ public static class EditorWorldShader
     private static Shader? _atlasOverlayMix;
     private static Shader? _atlasOverlayAdd;
     private static Shader? _atlasOverlayMul;
+    private static Shader? _unbakedFallbackShader;
+    private static Shader? _unbakedFallbackMaskedShader;
+    private static Shader? _unbakedFallbackOverlayMix;
+    private static Shader? _unbakedFallbackOverlayAdd;
+    private static Shader? _unbakedFallbackOverlayMul;
 
     public static Shader Instance => _shader ??= new Shader { Code = Code };
 
@@ -558,4 +564,118 @@ void fragment() {
         + MegaBatchAtlasBodyPrefix
         + "    if (v_alpha_cutoff > 0.0 && t.a < v_alpha_cutoff) { discard; }\n"
         + MegaBatchAtlasBodySuffix;
+
+    /// <summary>
+    /// Readable directional-hemisphere ambient fallback shader for unbaked Legacy <c>.vmap</c> maps played in
+    /// normal gametypes (L1-A): supplies a directional hemisphere ambient floor via <c>EMISSION</c> while
+    /// preserving real-time lights on <c>ALBEDO</c> and native display-buffer encoding via <see cref="OriginalLightFunctions"/>.
+    /// </summary>
+    public static Shader UnbakedFallbackInstance => _unbakedFallbackShader ??= new Shader { Code = UnbakedFallbackCode };
+
+    /// <summary>Two-sided (<c>cull_disabled</c>) variant of <see cref="UnbakedFallbackInstance"/> for alpha-cutout materials.</summary>
+    public static Shader UnbakedFallbackMaskedInstance => _unbakedFallbackMaskedShader ??= new Shader { Code = UnbakedFallbackMaskedCode };
+
+    /// <summary>
+    /// Cached unbaked-fallback overlay shader for an extra unweighted face layer blended over an unbaked
+    /// hemisphere-lit base pass.
+    /// </summary>
+    public static Shader UnbakedFallbackOverlayInstance(VmapBlend blend) => blend switch
+    {
+        VmapBlend.Add => _unbakedFallbackOverlayAdd ??= new Shader { Code = UnbakedFallbackOverlayCode(VmapBlend.Add) },
+        VmapBlend.Multiply => _unbakedFallbackOverlayMul ??= new Shader { Code = UnbakedFallbackOverlayCode(VmapBlend.Multiply) },
+        _ => _unbakedFallbackOverlayMix ??= new Shader { Code = UnbakedFallbackOverlayCode(VmapBlend.Alpha) },
+    };
+
+    /// <summary>Build the GDShader source for an unbaked-fallback overlay pass.</summary>
+    public static string UnbakedFallbackOverlayCode(VmapBlend blend) => blend switch
+    {
+        VmapBlend.Add =>
+            UnbakedFallbackHeader
+            + "render_mode cull_back, depth_draw_never, blend_add, ambient_light_disabled;\n"
+            + UnbakedFallbackBody
+            + "}\n",
+        VmapBlend.Multiply =>
+            UnbakedFallbackHeader
+            + "render_mode cull_back, depth_draw_never, blend_mul, unshaded;\n"
+            + @"
+uniform sampler2D albedo_tex : source_color, hint_default_white, filter_linear_mipmap_anisotropic;
+uniform vec3 albedo_tint = vec3(1.0);
+uniform vec2 uv_scale = vec2(1.0, 1.0);
+uniform float alpha_cutoff = 0.0;
+uniform float ambient_floor = 0.85;
+
+void fragment() {
+    vec4 t = texture(albedo_tex, UV * uv_scale);
+    if (alpha_cutoff > 0.0 && t.a < alpha_cutoff) {
+        discard;
+    }
+    ALBEDO = t.rgb * albedo_tint;
+    ALPHA = 1.0;
+}
+",
+        _ =>
+            UnbakedFallbackHeader
+            + "render_mode cull_back, depth_draw_never, blend_mix, ambient_light_disabled;\n"
+            + UnbakedFallbackBody
+            + "    ALPHA = t.a;\n"
+            + "}\n",
+    };
+
+    private const string UnbakedFallbackHeader = @"// Vortex Arena .vmap readable unbaked ambient fallback (L1-A). Generated in C#.
+shader_type spatial;
+";
+
+    private const string UnbakedFallbackBody = OriginalLightFunctions + @"
+uniform sampler2D albedo_tex : source_color, hint_default_white, filter_linear_mipmap_anisotropic;
+uniform vec3 albedo_tint = vec3(1.0);
+uniform vec2 uv_scale = vec2(1.0, 1.0);
+uniform float alpha_cutoff = 0.0;
+uniform float ambient_floor = 0.85;
+
+uniform sampler2D glow_tex : source_color, hint_default_black;
+uniform float glow_energy = 0.0;
+
+uniform sampler2D normal_tex : hint_normal;
+uniform float normal_strength = 0.0;
+
+varying vec3 v_world_normal;
+
+void vertex() {
+    v_world_normal = normalize((MODEL_MATRIX * vec4(NORMAL, 0.0)).xyz);
+}
+
+void fragment() {
+    vec4 t = texture(albedo_tex, UV * uv_scale);
+    if (alpha_cutoff > 0.0 && t.a < alpha_cutoff) {
+        discard;
+    }
+
+    vec3 base = t.rgb * albedo_tint;
+    ROUGHNESS = 0.9;
+    METALLIC = 0.0;
+
+    if (normal_strength > 0.0) {
+        NORMAL_MAP = texture(normal_tex, UV * uv_scale).rgb;
+        NORMAL_MAP_DEPTH = normal_strength;
+    }
+
+    vec3 wn = normalize(v_world_normal);
+    float hemi = mix(0.76, 1.05, clamp(wn.y * 0.5 + 0.5, 0.0, 1.0));
+    float key_fill = 0.86 + 0.18 * clamp(dot(wn, normalize(vec3(0.42, 0.78, 0.46))), -1.0, 1.0);
+    vec3 glow = glow_energy > 0.0 ? texture(glow_tex, UV * uv_scale).rgb * glow_energy : vec3(0.0);
+    EMISSION = original_light(base, vec3(clamp(ambient_floor, 0.0, 1.5) * hemi * key_fill), glow);
+    ALBEDO = base;
+";
+
+    public const string UnbakedFallbackCode =
+        UnbakedFallbackHeader
+        + "render_mode cull_back, depth_draw_opaque, ambient_light_disabled;\n"
+        + UnbakedFallbackBody
+        + "}\n";
+
+    public const string UnbakedFallbackMaskedCode =
+        UnbakedFallbackHeader
+        + "render_mode cull_disabled, depth_draw_opaque, ambient_light_disabled;\n"
+        + UnbakedFallbackBody
+        + "}\n";
 }

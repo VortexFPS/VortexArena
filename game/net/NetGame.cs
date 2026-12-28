@@ -4028,12 +4028,42 @@ public sealed partial class NetGame : Node3D
         var settings = IsEditorGametype ? default : MapLighting.Read(_vmapDoc);
         bool authored = settings.Path != LightingPath.Legacy;
         var atlas = RuntimeAtlas(_vmapDoc, baked, docHash, settings);
-        _hasRuntimeAtlas = atlas is { HasLightmapPages: true };
+        // Legacy maps can also ship a pre-baked P3 lightmap atlas in baked.vcache; deserialize and validate
+        // it once here so corrupt/empty blobs degrade cleanly to the unbaked fallback and valid atlases flow
+        // to both world brushes and brush submodels.
+        if (!IsEditorGametype && !authored && atlas is null
+            && baked is not null
+            && baked.TryGetBlob(VortexArena.Formats.Vmap.VmapBakedCache.LightmapsBlob, out byte[]? legacyLmBlob)
+            && legacyLmBlob is { Length: > 0 }
+            && VmapLightmapAtlas.TryDeserialize(legacyLmBlob, out VmapLightmapAtlas? bakedLegacyAtlas)
+            && bakedLegacyAtlas is { IsUsable: true })
+        {
+            atlas = bakedLegacyAtlas;
+        }
+        _hasRuntimeAtlas = atlas is { IsUsable: true };
+        bool mapLit = authored || _hasRuntimeAtlas;
+        bool useUnbakedFallback = !IsEditorGametype && !mapLit;
+
+        Menu.MenuState.Cvars?.Register("r_vmap_unlit_ambient",
+            Vmap.VmapMapBuilder.DefaultUnbakedAmbientFloor.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture));
+        float rawUnlitAmbient = Menu.MenuState.Cvars is { } acv
+            ? acv.GetFloat("r_vmap_unlit_ambient")
+            : Vmap.VmapMapBuilder.DefaultUnbakedAmbientFloor;
+        float unlitAmbient = float.IsFinite(rawUnlitAmbient)
+            ? Math.Clamp(rawUnlitAmbient, 0.15f, 1.5f)
+            : Vmap.VmapMapBuilder.DefaultUnbakedAmbientFloor;
+        if (useUnbakedFallback)
+        {
+            VortexArena.Common.Diagnostics.Log.Info(
+                $"[VmapMapBuilder] '{_map}' no baked lightmaps — using readable unbaked ambient fallback (floor={unlitAmbient:0.00})");
+        }
+
         using (LoadTimeline.Phase("map.build"))
             _mapRoot = Vmap.VmapMapBuilder.BuildMap(
-                _vmapDoc, _assets.Assets, surfaceOptions, lit: authored,
+                _vmapDoc, _assets.Assets, surfaceOptions, lit: mapLit,
                 cacheDir: cacheDir, bakedCache: baked, documentHash: SurfaceHash(_vmapDoc, docHash), lightmapAtlas: atlas,
-                runtime: !IsEditorGametype);
+                runtime: !IsEditorGametype,
+                unbakedAmbientFallback: useUnbakedFallback, unbakedAmbientFloor: unlitAmbient);
         if (separate.Count > 0)
         {
             var brushes = new MapBrushModels
@@ -4062,14 +4092,19 @@ public sealed partial class NetGame : Node3D
         AddLiveLights(_mapRoot, _vmapDoc, settings);
         if (_vmapDoc.Blocks.TotalBlockCount > 0)
         {
+            // Block chunks carry no P3 lightmap UVs; on Legacy maps (even when world brushes have baked P3
+            // lightmaps) there are no live authored lights, so blocks use the unbaked ambient fallback.
+            bool blockFallback = !IsEditorGametype && !authored;
             var blockWorld = new Vmap.EditorBlockWorld { Name = "VmapBlockWorld" };
-            blockWorld.SyncAll(_vmapDoc.Blocks, _assets.Assets, lit: authored);
+            blockWorld.SyncAll(_vmapDoc.Blocks, _assets.Assets, lit: authored,
+                unbakedAmbientFallback: blockFallback, unbakedAmbientFloor: unlitAmbient);
             _mapRoot.AddChild(blockWorld);
         }
         AddChild(_mapRoot);
         var effects = sharedEffectsWorld is null
             ? Task.Run(() => VmapCollisionBuilder.Build(document, dropped).World) : Task.FromResult(sharedEffectsWorld);
-        AttachVmapRuntimeDecoration(_vmapDoc, baked, cacheDir, docHash);
+        AttachVmapRuntimeDecoration(_vmapDoc, baked, cacheDir, docHash,
+            unlitAmbientFloor: useUnbakedFallback ? unlitAmbient * 0.80f : 0f);
 
         if (_mapRoot.GetNodeOrNull<OccluderInstance3D>(Vmap.VmapMapBuilder.BakedOccluderNodeName) is { } bakedOccluder
             && GetViewport() is { } vp)

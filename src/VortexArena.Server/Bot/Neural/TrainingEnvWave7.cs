@@ -1721,12 +1721,54 @@ public sealed partial class TrainingEnv
         a.CircuitIsHardDraw = false;
 
         Random rng = ActiveScenarioRng;
-        // Wave 11 R3 (training-only, strictly OFF in BenchMode & eval): allocate 30% of training circuits
-        // to validated routes containing >= 160 qu elevation changes, water exits, or tight constrained turns,
-        // including approach and departure legs while keeping the 96-qu swept checkpoint gate unchanged.
+        // Wave 22 W22-F1 (training-only, strictly OFF in BenchMode & eval and when cvar=0):
+        // Explicit verified route category targeting (50% ordinary, 20% long, 15% void-rim, 10% liquid-rim,
+        // 5% constrained-climb) applied to Stage 11 WaypointCircuits legs with realized exposure tracking.
         bool built = false;
-        if (IsTrainingCurriculumActive)
+        a.HazardCategory = MapCourseSource.HazardRouteCategory.Ordinary;
+        a.RouteGeometryFlags = MapCourseSource.RouteGeometryFlags.None;
+
+        if (HazardCurriculumActive && !_replayForcedHardSubtype.HasValue)
         {
+            MapCourseSource.HazardRouteCategory reqCat = _episodeHazardCategory;
+            int w22Legs = 3 + rng.Next(3);
+            if (reqCat is MapCourseSource.HazardRouteCategory.VoidRim
+                or MapCourseSource.HazardRouteCategory.LiquidRim
+                or MapCourseSource.HazardRouteCategory.ConstrainedClimb
+                or MapCourseSource.HazardRouteCategory.Long)
+            {
+                if (BuildHazardCategoryCircuit(map, w22Legs, reqCat, useSharedEpisodeRoute, plan, out spawn,
+                        out MapCourseSource.RouteGeometryFlags realizedFlags))
+                {
+                    built = true;
+                    a.CircuitIsHardDraw = true;
+                    a.HazardCategory = reqCat;
+                    a.RouteGeometryFlags = realizedFlags;
+                    if (!useSharedEpisodeRoute && _mapSource is not null)
+                        _mapSource.RecordHazardCurriculumDraw(reqCat, reqCat, realizedFlags);
+                }
+            }
+            if (!built)
+            {
+                int ordLegs = 3 + rng.Next(3);
+                if (BuildRandomCircuit(map, ordLegs, useSharedEpisodeRoute, plan, out spawn))
+                {
+                    built = true;
+                    TraceService wt = map.WorldTrace ??= new TraceService(map.World);
+                    MapCourseSource.RouteGeometryFlags ordFlags = ComputeCircuitGeometryFlags(map.Field, plan, spawn, wt);
+                    a.HazardCategory = MapCourseSource.HazardRouteCategory.Ordinary;
+                    a.RouteGeometryFlags = ordFlags;
+                    if (!useSharedEpisodeRoute && _mapSource is not null)
+                        _mapSource.RecordHazardCurriculumDraw(reqCat, MapCourseSource.HazardRouteCategory.Ordinary, ordFlags,
+                            fellBackToOrdinary: reqCat != MapCourseSource.HazardRouteCategory.Ordinary);
+                }
+            }
+        }
+        else if (IsTrainingCurriculumActive)
+        {
+            // Wave 11 R3 (training-only, strictly OFF in BenchMode & eval): allocate 30% of training circuits
+            // to validated routes containing >= 160 qu elevation changes, water exits, or tight constrained turns,
+            // including approach and departure legs while keeping the 96-qu swept checkpoint gate unchanged.
             bool wantHardCircuit;
             if (_replayForcedHardSubtype.HasValue)
             {
@@ -1772,6 +1814,138 @@ public sealed partial class TrainingEnv
         a.Urgency = _evalPolicy is null ? 0.7f + (float)rng.NextDouble() * 0.3f : 1f;
         a.ArrivalMode = ArrivalSemantic.PassThrough;
         a.StopAtGoal = false;
+    }
+
+    private MapCourseSource.RouteGeometryFlags ComputeCircuitGeometryFlags(
+        NavField field, RoutePlan plan, Vector3 spawn, TraceService worldTrace)
+    {
+        MapCourseSource.RouteGeometryFlags combined = MapCourseSource.RouteGeometryFlags.None;
+        Vector3 legStart = spawn;
+        for (int i = 0; i < plan.Count; i++)
+        {
+            NavDistanceField? df = plan.FieldAt(i);
+            if (df is not null)
+                combined |= MapCourseSource.AnalyzeRouteGeometry(field, df, legStart, worldTrace, _features);
+            legStart = plan.Legs[i].GoalPos;
+        }
+        return combined;
+    }
+
+    private bool BuildHazardCategoryCircuit(
+        MapCourseSource.PreparedMap map,
+        int targetLegs,
+        MapCourseSource.HazardRouteCategory category,
+        bool useSharedEpisodeRoute,
+        RoutePlan plan,
+        out Vector3 spawn,
+        out MapCourseSource.RouteGeometryFlags realizedFlags)
+    {
+        plan.Clear();
+        spawn = Vector3.Zero;
+        realizedFlags = MapCourseSource.RouteGeometryFlags.None;
+        targetLegs = Math.Max(3, targetLegs);
+        int anchorCount = map.Anchors.Count;
+        if (anchorCount < 3)
+            return false;
+
+        TraceService wt = map.WorldTrace ??= new TraceService(map.World);
+        bool isLong = category == MapCourseSource.HazardRouteCategory.Long;
+
+        bool TryCompleteFromCoreLeg(Vector3 legStart, Vector3 legTarget, NavDistanceField legField,
+            MapCourseSource.RouteGeometryFlags legFlags, out Vector3 outSpawn, out MapCourseSource.RouteGeometryFlags outFlags)
+        {
+            plan.Clear();
+            outSpawn = legStart;
+            outFlags = legFlags;
+            plan.AddLeg(new RouteLeg(legTarget, ArrivalSemantic.PassThrough, AcceptRadius: ArriveRadius), legField);
+            Vector3 cursor = legTarget;
+
+            for (int leg = 1; leg < targetLegs; leg++)
+            {
+                bool found = false;
+                int scanOff = ActiveScenarioRng.Next(anchorCount);
+                for (int pass = 0; pass < 2 && !found; pass++)
+                {
+                    float minSep = pass == 0 ? 400f : 256f;
+                    float minD = pass == 0 ? 450f : 250f;
+                    float maxD = pass == 0 ? 2800f : 4500f;
+                    for (int i = 0; i < anchorCount; i++)
+                    {
+                        Vector3 rawCand = map.Anchors[(scanOff + i) % anchorCount];
+                        if ((rawCand - cursor).LengthSquared() < minSep * minSep) continue;
+                        if (!TryValidateCircuitPoint(map.Field, rawCand, out Vector3 cand)) continue;
+                        if ((cand - cursor).LengthSquared() < minSep * minSep) continue;
+                        NavDistanceField df = GetCircuitDistanceField(map.Field, cand);
+                        if (df.ReachedSpans < 32) continue;
+                        float d = df.DistanceAt(cursor);
+                        if (d >= minD && d <= maxD && d < NavDistanceField.Unreachable)
+                        {
+                            plan.AddLeg(new RouteLeg(cand, ArrivalSemantic.PassThrough, AcceptRadius: ArriveRadius), df);
+                            outFlags |= MapCourseSource.AnalyzeRouteGeometry(map.Field, df, cursor, wt, _features);
+                            cursor = cand;
+                            found = true;
+                            break;
+                        }
+                    }
+                }
+                if (!found) break;
+            }
+            return plan.Count >= 3;
+        }
+
+        // Fast path: reuse the already-verified episode leg from NextHazardCurriculumEpisode when valid for S11.
+        if (useSharedEpisodeRoute
+            && _episodeRealizedHazardCategory == category
+            && TryValidateCircuitPoint(map.Field, _course.Spawn, out Vector3 s0)
+            && TryValidateCircuitPoint(map.Field, _course.Target, out Vector3 t0))
+        {
+            NavDistanceField f0 = GetCircuitDistanceField(map.Field, t0);
+            float d0 = f0.DistanceAt(s0);
+            if (f0.ReachedSpans >= 32 && d0 < NavDistanceField.Unreachable
+                && (!isLong || d0 >= 2500f))
+            {
+                MapCourseSource.RouteGeometryFlags f0Flags = MapCourseSource.AnalyzeRouteGeometry(map.Field, f0, s0, wt, _features);
+                if (isLong || MapCourseSource.RouteFlagsMatchCategory(f0Flags, category))
+                {
+                    if (TryCompleteFromCoreLeg(s0, t0, f0, f0Flags, out spawn, out realizedFlags))
+                        return true;
+                }
+            }
+        }
+
+        // General search on map anchors for a verified core leg matching `category`, then attach remaining legs.
+        int bOff = ActiveScenarioRng.Next(anchorCount);
+        int maxBChecks = Math.Min(anchorCount, 28);
+        for (int bi = 0; bi < maxBChecks; bi++)
+        {
+            Vector3 rawB = map.Anchors[(bOff + bi) % anchorCount];
+            if (!TryValidateCircuitPoint(map.Field, rawB, out Vector3 coreB)) continue;
+            NavDistanceField dfB = GetCircuitDistanceField(map.Field, coreB);
+            if (dfB.ReachedSpans < 32) continue;
+
+            int aOff = ActiveScenarioRng.Next(anchorCount);
+            int maxAChecks = Math.Min(anchorCount, 28);
+            for (int ai = 0; ai < maxAChecks; ai++)
+            {
+                Vector3 rawA = map.Anchors[(aOff + ai) % anchorCount];
+                if ((rawA - coreB).LengthSquared() < 320f * 320f) continue;
+                if (!TryValidateCircuitPoint(map.Field, rawA, out Vector3 coreA)) continue;
+                float dAB = dfB.DistanceAt(coreA);
+                float minD = isLong ? 2500f : 400f;
+                float maxD = isLong ? float.PositiveInfinity : 3200f;
+                if (dAB < minD || dAB > maxD || dAB >= NavDistanceField.Unreachable) continue;
+
+                MapCourseSource.RouteGeometryFlags legFlags = MapCourseSource.AnalyzeRouteGeometry(map.Field, dfB, coreA, wt, _features);
+                if (!isLong && !MapCourseSource.RouteFlagsMatchCategory(legFlags, category))
+                    continue;
+
+                if (TryCompleteFromCoreLeg(coreA, coreB, dfB, legFlags, out spawn, out realizedFlags))
+                    return true;
+            }
+        }
+
+        plan.Clear();
+        return false;
     }
 
     private static bool IsDifficultCircuitLeg(NavField field, NavDistanceField destField, Vector3 from, Vector3 to)

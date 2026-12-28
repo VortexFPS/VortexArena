@@ -203,6 +203,15 @@ public sealed partial class TrainingEnv
         IsTrainingCurriculumActive
         && ReadTrainingCvar("bot_neural_train_supervision", 0f) != 0f;
 
+    /// <summary>
+    /// True ONLY during live RL training (never <c>BenchMode</c>, never eval policy) when opt-in cvar
+    /// <c>bot_neural_hazard_curriculum</c> is non-zero (Wave 22 W22-F1 explicit verified hazard-route curriculum
+    /// and W22-F5 geometry-derived training map weights). Strictly false in BenchMode and eval!
+    /// </summary>
+    public bool HazardCurriculumActive =>
+        IsTrainingCurriculumActive
+        && ReadTrainingCvar("bot_neural_hazard_curriculum", 0f) != 0f;
+
     /// <summary>Training-only safety verifier instance (null until first active check when cvar=1).</summary>
     public NeuralSafetyVerifier? SafetyVerifier => _safetyVerifier;
 
@@ -263,6 +272,9 @@ public sealed partial class TrainingEnv
     }
 
     private S6RouteMixKind _episodeS6Mix;
+    private MapCourseSource.HazardRouteCategory _episodeHazardCategory;
+    private MapCourseSource.HazardRouteCategory _episodeRealizedHazardCategory;
+    private MapCourseSource.RouteGeometryFlags _episodeRouteGeometryFlags;
 
     /// <summary>
     /// True ONLY during live RL training (strictly false in <c>--bench</c> and when an evaluation policy is active).
@@ -367,6 +379,8 @@ public sealed partial class TrainingEnv
         public bool InHostileTurretLos;
         public int LegChangeCountdown;
         public S6RouteMixKind S6RouteKind;
+        public MapCourseSource.HazardRouteCategory HazardCategory;
+        public MapCourseSource.RouteGeometryFlags RouteGeometryFlags;
         public float SafetyVerifierPenalty;
         public SafetyVerificationResult LastSafetyVerification;
         public byte LastTrainSupFlags;
@@ -456,6 +470,12 @@ public sealed partial class TrainingEnv
 
     /// <summary>Wave 11 R6 S6 training route category assigned to agent <paramref name="index"/> (for tests).</summary>
     public S6RouteMixKind AgentS6RouteKind(int index) => _agents[index].S6RouteKind;
+
+    /// <summary>Wave 22 W22-F1 realized route category assigned to agent <paramref name="index"/> (for tests).</summary>
+    public MapCourseSource.HazardRouteCategory AgentHazardCategory(int index) => _agents[index].HazardCategory;
+
+    /// <summary>Wave 22 W22-F1 verified route geometry flags observed on agent <paramref name="index"/>'s route (for tests).</summary>
+    public MapCourseSource.RouteGeometryFlags AgentRouteGeometryFlags(int index) => _agents[index].RouteGeometryFlags;
 
     /// <summary>Best episode geodesic potential tracked for agent <paramref name="index"/> (for tests).</summary>
     public float AgentBestPotential(int index) => _agents[index].BestPotential;
@@ -792,6 +812,7 @@ public sealed partial class TrainingEnv
         {
             Cvars.Set("bot_neural_train_supervision", "0");
             Cvars.Set("bot_neural_safety_verifier", "0");
+            Cvars.Set("bot_neural_hazard_curriculum", "0");
         }
 
         _world.Bots.MaxClients = Math.Max(_world.Bots.MaxClients, _cfg.Agents * 2 + 4);
@@ -853,6 +874,8 @@ public sealed partial class TrainingEnv
             FiltersEnabled = _cfg.CourseFilters,
         };
         _mapSource.MaxResidentMaps = mapCacheLimit;
+        bool hazardCurriculum = HazardCurriculumActive;
+        _mapSource.HazardCurriculumEnabled = hazardCurriculum;
 
         (string[] maps, float minRoute, float maxRoute, float maxStepUp) = StageProfile(_cfg.Stage);
         if (_cfg.Stage == CourseGenerator.Stage.RealCtf)
@@ -893,6 +916,21 @@ public sealed partial class TrainingEnv
             && (_mapSource.Only.Length == 0 || Array.Exists(_mapSource.Only,
                 m => string.Equals(m, _currentMap.Name, StringComparison.OrdinalIgnoreCase)));
 
+        // Wave 22 W22-F1 (training-only, strictly OFF in BenchMode & eval and when cvar=0):
+        // Roll the explicit route category BEFORE deciding O2 world reuse so VoidRim / LiquidRim /
+        // ConstrainedClimb requests cleanly switch off a map that has zero spans of that geometry.
+        _episodeHazardCategory = MapCourseSource.HazardRouteCategory.Ordinary;
+        _episodeRealizedHazardCategory = MapCourseSource.HazardRouteCategory.Ordinary;
+        _episodeRouteGeometryFlags = MapCourseSource.RouteGeometryFlags.None;
+        bool useW22StageCurriculum = hazardCurriculum
+            && _cfg.Stage is CourseGenerator.Stage.RealMaps or CourseGenerator.Stage.WaypointCircuits;
+        if (useW22StageCurriculum)
+        {
+            _episodeHazardCategory = MapCourseSource.SampleHazardRouteCategory(EpisodeDrawRng);
+            if (canReuse && _currentMap is not null && !_mapSource.MapSupportsCategory(_currentMap, _episodeHazardCategory))
+                canReuse = false;
+        }
+
         if (canReuse && TryReuseCurrentRealMap(observations))
             return;
 
@@ -911,11 +949,12 @@ public sealed partial class TrainingEnv
             // Wave 11 R6 training-only S6 RealMaps route mix (STRICTLY OFF in BenchMode & eval):
             // 50% ordinary, 25% long-route (>= 4000 -> >= 2500 -> normal), 25% hazard-adjacent or multi-level
             // training-map routes (strictly preserving held-out map exclusion).
+            // Wave 22 W22-F1 replaces this when bot_neural_hazard_curriculum=1 with verified 50/20/15/10/5 draws.
             float effMin = minRoute;
             float effMax = maxRoute;
             Random drawRng = EpisodeDrawRng;
             _episodeS6Mix = S6RouteMixKind.Ordinary;
-            if (_cfg.Stage == CourseGenerator.Stage.RealMaps && IsTrainingCurriculumActive)
+            if (!useW22StageCurriculum && _cfg.Stage == CourseGenerator.Stage.RealMaps && IsTrainingCurriculumActive)
             {
                 double s6Roll = drawRng.NextDouble();
                 if (s6Roll >= 0.75)
@@ -925,7 +964,26 @@ public sealed partial class TrainingEnv
             }
 
             (MapCourseSource.PreparedMap Map, Vector3 Spawn, Vector3 Target, NavDistanceField Distance)? draw = null;
-            if (_cfg.Stage == CourseGenerator.Stage.ArrivalHold)
+            if (useW22StageCurriculum)
+            {
+                var w22Draw = _mapSource.NextHazardCurriculumEpisode(
+                    drawRng, _episodeHazardCategory, minRoute, maxRoute, maxStepUp);
+                if (w22Draw is not null)
+                {
+                    _episodeRealizedHazardCategory = w22Draw.Value.RealizedCategory;
+                    _episodeRouteGeometryFlags = w22Draw.Value.Flags;
+                    _episodeS6Mix = _episodeRealizedHazardCategory switch
+                    {
+                        MapCourseSource.HazardRouteCategory.Long => S6RouteMixKind.LongRoute,
+                        MapCourseSource.HazardRouteCategory.VoidRim
+                            or MapCourseSource.HazardRouteCategory.LiquidRim
+                            or MapCourseSource.HazardRouteCategory.ConstrainedClimb => S6RouteMixKind.HazardOrMultiLevel,
+                        _ => S6RouteMixKind.Ordinary,
+                    };
+                    draw = (w22Draw.Value.Map, w22Draw.Value.Spawn, w22Draw.Value.Target, w22Draw.Value.Distance);
+                }
+            }
+            else if (_cfg.Stage == CourseGenerator.Stage.ArrivalHold)
             {
                 bool shortApproach = drawRng.NextDouble() < 0.35;
                 effMin = shortApproach ? 250f : 700f;
@@ -1254,9 +1312,13 @@ public sealed partial class TrainingEnv
     /// </summary>
     private (Vector3 Spawn, Vector3 Target, NavDistanceField Distance) DrawAgentRoute(
         int agentIndex, bool useSharedEpisodeRoute, float[]? distBuf, int[]? nextBuf,
-        out S6RouteMixKind s6Mix)
+        out S6RouteMixKind s6Mix,
+        out MapCourseSource.HazardRouteCategory hazardCategory,
+        out MapCourseSource.RouteGeometryFlags routeFlags)
     {
         s6Mix = S6RouteMixKind.Ordinary;
+        hazardCategory = MapCourseSource.HazardRouteCategory.Ordinary;
+        routeFlags = MapCourseSource.RouteGeometryFlags.None;
         if (_currentMap is null && _course.LaneSpawns.Count > agentIndex && agentIndex > 0)
         {
             Vector3 laneSpawn = _course.LaneSpawns[agentIndex];
@@ -1267,11 +1329,42 @@ public sealed partial class TrainingEnv
         if (useSharedEpisodeRoute || _currentMap is null || _mapSource is null)
         {
             s6Mix = _episodeS6Mix;
+            hazardCategory = _episodeRealizedHazardCategory;
+            routeFlags = _episodeRouteGeometryFlags;
             return (_course.Spawn, _course.Target, _distance);
         }
 
         (_, float minRoute, float maxRoute, float maxStepUp) = StageProfile(_cfg.Stage);
         Random rng = ActiveScenarioRng;
+
+        if (_cfg.Stage == CourseGenerator.Stage.RealMaps && HazardCurriculumActive && !_replayForcedHardSubtype.HasValue)
+        {
+            MapCourseSource.HazardRouteCategory reqCat = agentIndex == 0 && _worldReuseCount > 1
+                ? _episodeHazardCategory
+                : MapCourseSource.SampleHazardRouteCategory(rng);
+            var w22Draw = _mapSource.NextHazardCategoryRouteOn(
+                _currentMap, reqCat, rng, minRoute, maxRoute, maxStepUp, distBuf, nextBuf, recordStats: true);
+            if (w22Draw is not null)
+            {
+                hazardCategory = w22Draw.Value.RealizedCategory;
+                routeFlags = w22Draw.Value.Flags;
+                s6Mix = hazardCategory switch
+                {
+                    MapCourseSource.HazardRouteCategory.Long => S6RouteMixKind.LongRoute,
+                    MapCourseSource.HazardRouteCategory.VoidRim
+                        or MapCourseSource.HazardRouteCategory.LiquidRim
+                        or MapCourseSource.HazardRouteCategory.ConstrainedClimb => S6RouteMixKind.HazardOrMultiLevel,
+                    _ => S6RouteMixKind.Ordinary,
+                };
+                return (w22Draw.Value.Spawn, w22Draw.Value.Target, w22Draw.Value.Distance);
+            }
+            _mapSource.RecordFallbackDraw();
+            s6Mix = _episodeS6Mix;
+            hazardCategory = _episodeRealizedHazardCategory;
+            routeFlags = _episodeRouteGeometryFlags;
+            return (_course.Spawn, _course.Target, _distance);
+        }
+
         if (_cfg.Stage == CourseGenerator.Stage.RealMaps && IsTrainingCurriculumActive)
         {
             if (_replayForcedHardSubtype.HasValue)
@@ -1318,7 +1411,7 @@ public sealed partial class TrainingEnv
 
     private (Vector3 Spawn, Vector3 Target, NavDistanceField Distance) DrawAgentRoute(
         int agentIndex, bool useSharedEpisodeRoute, float[]? distBuf, int[]? nextBuf)
-        => DrawAgentRoute(agentIndex, useSharedEpisodeRoute, distBuf, nextBuf, out _);
+        => DrawAgentRoute(agentIndex, useSharedEpisodeRoute, distBuf, nextBuf, out _, out _, out _);
 
     private Agent SpawnAgent(int index)
     {
@@ -1364,11 +1457,16 @@ public sealed partial class TrainingEnv
         }
 
         (Vector3 spawn, Vector3 target, NavDistanceField dist) = DrawAgentRoute(
-            a.Index, useSharedEpisodeRoute, a.DistBuffer, a.NextBuffer, out S6RouteMixKind s6Mix);
+            a.Index, useSharedEpisodeRoute, a.DistBuffer, a.NextBuffer,
+            out S6RouteMixKind s6Mix,
+            out MapCourseSource.HazardRouteCategory hazardCat,
+            out MapCourseSource.RouteGeometryFlags routeFlags);
         a.Spawn = spawn;
         a.Target = target;
         a.Distance = dist;
         a.S6RouteKind = s6Mix;
+        a.HazardCategory = hazardCat;
+        a.RouteGeometryFlags = routeFlags;
         if (!ReferenceEquals(dist, _distance) && !dist.IsSharedImmutable)
         {
             a.DistBuffer = dist.Buffer;

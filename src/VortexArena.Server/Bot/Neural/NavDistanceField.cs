@@ -2530,6 +2530,170 @@ public sealed class NavDistanceField
     public int NextSpanOf(int spanIdx)
         => (uint)spanIdx < (uint)_nextSpan.Length ? _nextSpan[spanIdx] : -1;
 
+    /// <summary>True when the directed Dijkstra edge <c>(fromSpanIdx -&gt; toSpanIdx)</c> is a verified warp/pad/teleporter link. Zero heap allocations.</summary>
+    public bool IsWarpEdge(int fromSpanIdx, int toSpanIdx)
+    {
+        if (fromSpanIdx < 0 || toSpanIdx < 0)
+            return false;
+        if (!_warpCache.TryGetValue(_field, out WarpLinks? warps) || warps.EdgeKinds.Count == 0)
+            return false;
+        return warps.EdgeKinds.ContainsKey(((long)fromSpanIdx << 32) | (uint)toSpanIdx);
+    }
+
+    /// <summary>Lookup the grid cell coordinates and hull-settled floor Z of flat <paramref name="spanIdx"/>. Zero heap allocations.</summary>
+    public bool TryGetSpanCellAndSettledFloorZ(int spanIdx, out int cx, out int cy, out float settledFloorZ)
+    {
+        if ((uint)spanIdx >= (uint)_index.Total)
+        {
+            cx = 0;
+            cy = 0;
+            settledFloorZ = 0f;
+            return false;
+        }
+        int cell = _index.FlatToCell[spanIdx];
+        int w = _field.Width;
+        cx = cell % w;
+        cy = cell / w;
+        settledFloorZ = _index.SettledFloorZ[spanIdx];
+        return true;
+    }
+
+    /// <summary>
+    /// Inspect a directed span edge <c>(fromSpanIdx -&gt; toSpanIdx)</c>, outputting its grid Chebyshev cell step,
+    /// settled vertical climb (<c>toFloorZ - fromFloorZ</c>), and whether it is a verified warp/pad/teleporter edge.
+    /// Zero heap allocations (Wave 22).
+    /// </summary>
+    public bool TryGetSpanEdgeInfo(int fromSpanIdx, int toSpanIdx,
+        out int cellChebyshevStep, out float forwardDz, out bool isWarpEdge)
+    {
+        if ((uint)fromSpanIdx >= (uint)_index.Total || (uint)toSpanIdx >= (uint)_index.Total)
+        {
+            cellChebyshevStep = 0;
+            forwardDz = 0f;
+            isWarpEdge = false;
+            return false;
+        }
+        int w = _field.Width;
+        int c1 = _index.FlatToCell[fromSpanIdx];
+        int c2 = _index.FlatToCell[toSpanIdx];
+        int dx = Math.Abs((c2 % w) - (c1 % w));
+        int dy = Math.Abs((c2 / w) - (c1 / w));
+        cellChebyshevStep = Math.Max(dx, dy);
+        forwardDz = _index.SettledFloorZ[toSpanIdx] - _index.SettledFloorZ[fromSpanIdx];
+        isWarpEdge = IsWarpEdge(fromSpanIdx, toSpanIdx);
+        return true;
+    }
+
+    /// <summary>
+    /// Follow up to <paramref name="maxHops"/> immediate connected single-cell non-warp Dijkstra successors from
+    /// <paramref name="origin"/> looking for an upward climb edge (<c>forwardDz &gt; BotNavigation.StepHeight</c>).
+    /// Zero heap allocations (Wave 22 W22-F3a).
+    /// </summary>
+    public bool TryFindUpcomingSingleCellClimbEdge(
+        Vector3 origin, int maxHops,
+        out int hopIndex, out Vector3 climbTargetPos, out float climbDz)
+    {
+        hopIndex = 0;
+        climbTargetPos = Vector3.Zero;
+        climbDz = 0f;
+        if (maxHops <= 0 || !TryResolveSpanIndex(origin, out int curIdx))
+            return false;
+
+        int w = _field.Width;
+        int[] flatToCell = _index.FlatToCell;
+        float[] settledZ = _index.SettledFloorZ;
+        _warpCache.TryGetValue(_field, out WarpLinks? warps);
+        bool hasWarps = warps is not null && warps.EdgeKinds.Count > 0;
+
+        for (int hop = 1; hop <= maxHops; hop++)
+        {
+            int nxtIdx = _nextSpan[curIdx];
+            if ((uint)nxtIdx >= (uint)_index.Total)
+                return false;
+            if (hasWarps && warps!.EdgeKinds.ContainsKey(((long)curIdx << 32) | (uint)nxtIdx))
+                return false;
+
+            int c1 = flatToCell[curIdx];
+            int c2 = flatToCell[nxtIdx];
+            int step = Math.Max(Math.Abs((c2 % w) - (c1 % w)), Math.Abs((c2 / w) - (c1 / w)));
+            if (step != 1)
+                return false;
+
+            float forwardDz = settledZ[nxtIdx] - settledZ[curIdx];
+            if (forwardDz > BotNavigation.StepHeight)
+            {
+                hopIndex = hop;
+                climbDz = forwardDz;
+                climbTargetPos = new Vector3(_index.FlatWorldX[nxtIdx], _index.FlatWorldY[nxtIdx],
+                    settledZ[nxtIdx] + OriginAboveFloor);
+                return true;
+            }
+            curIdx = nxtIdx;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Inspect immediate upcoming Dijkstra successors from <paramref name="origin"/> (up to <paramref name="maxHops"/>
+    /// hops and <paramref name="maxHorizontalDist"/> qu). Returns false only when <paramref name="origin"/> does not
+    /// resolve to a reachable span; otherwise classifies whether any immediate edge requires a vertical step-up climb
+    /// (<c>forwardDz &gt; BotNavigation.StepHeight</c>), a multi-cell gap jump (<c>cellStep &gt; 1</c>), or a
+    /// verified warp/pad/teleporter transit. Zero heap allocations (Wave 22 W22-F3b).
+    /// </summary>
+    public bool InspectImmediateRouteEdges(
+        Vector3 origin, int maxHops, float maxHorizontalDist,
+        out bool hasStepUpClimb, out bool hasGapJump, out bool hasWarpTransit)
+    {
+        hasStepUpClimb = false;
+        hasGapJump = false;
+        hasWarpTransit = false;
+        if (maxHops <= 0 || !TryResolveSpanIndex(origin, out int curIdx))
+            return false;
+        if (_dist[curIdx] >= Unreachable)
+            return false;
+
+        int w = _field.Width;
+        int[] flatToCell = _index.FlatToCell;
+        float[] settledZ = _index.SettledFloorZ;
+        float[] worldX = _index.FlatWorldX;
+        float[] worldY = _index.FlatWorldY;
+        _warpCache.TryGetValue(_field, out WarpLinks? warps);
+        bool hasWarps = warps is not null && warps.EdgeKinds.Count > 0;
+
+        float walked = 0f;
+        for (int hop = 0; hop < maxHops; hop++)
+        {
+            int nxtIdx = _nextSpan[curIdx];
+            if ((uint)nxtIdx >= (uint)_index.Total)
+                break;
+
+            if (hasWarps && warps!.EdgeKinds.ContainsKey(((long)curIdx << 32) | (uint)nxtIdx))
+            {
+                hasWarpTransit = true;
+                break;
+            }
+
+            int c1 = flatToCell[curIdx];
+            int c2 = flatToCell[nxtIdx];
+            int step = Math.Max(Math.Abs((c2 % w) - (c1 % w)), Math.Abs((c2 / w) - (c1 / w)));
+            if (step > 1)
+                hasGapJump = true;
+
+            float forwardDz = settledZ[nxtIdx] - settledZ[curIdx];
+            if (forwardDz > BotNavigation.StepHeight)
+                hasStepUpClimb = true;
+
+            float dx = worldX[nxtIdx] - worldX[curIdx];
+            float dy = worldY[nxtIdx] - worldY[curIdx];
+            walked += MathF.Sqrt(dx * dx + dy * dy);
+            curIdx = nxtIdx;
+            if (walked >= maxHorizontalDist)
+                break;
+        }
+
+        return true;
+    }
+
     /// <summary>Lookup the world origin (player center height) and floor Z of flat <paramref name="spanIdx"/>.</summary>
     public bool TryGetSpanPosition(int spanIdx, out Vector3 position, out short floorZ)
     {

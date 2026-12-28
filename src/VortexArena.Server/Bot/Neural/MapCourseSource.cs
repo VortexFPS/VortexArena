@@ -55,6 +55,127 @@ public sealed class MapCourseSource
         public List<EntityDict> Entities = new();
         /// <summary>Cached world-only trace service for wall vs missing-floor exposure checks (Wave 16 F2).</summary>
         internal TraceService? WorldTrace;
+        /// <summary>Geometry-derived hazard exposure &amp; training weight profile computed once at prepare time (Wave 22 W22-F1/F5).</summary>
+        public MapGeometryProfile GeometryProfile;
+    }
+
+    /// <summary>Wave 22 W22-F1 explicit verified training route categories (50/20/15/10/5).</summary>
+    public enum HazardRouteCategory : byte
+    {
+        Ordinary = 0,
+        Long = 1,
+        VoidRim = 2,
+        LiquidRim = 3,
+        ConstrainedClimb = 4,
+    }
+
+    /// <summary>Verified geometry flags observed along a walked <see cref="NavDistanceField"/> successor chain (Wave 22 W22-F1).</summary>
+    [Flags]
+    public enum RouteGeometryFlags : byte
+    {
+        None = 0,
+        VoidRim = 1 << 0,
+        LiquidRim = 1 << 1,
+        ConstrainedClimb = 1 << 2,
+    }
+
+    /// <summary>
+    /// Map-name-agnostic geometry exposure profile derived once from a map's baked <see cref="NavField"/> spans
+    /// (Wave 22 W22-F1 / W22-F5). Zero hot-path cost.
+    /// </summary>
+    public readonly struct MapGeometryProfile
+    {
+        public readonly int EligibleStandableSpans;
+        public readonly int ExposedVoidRimSpans;
+        public readonly int ExposedLavaRimSpans;
+        public readonly int ExposedSlimeRimSpans;
+        public readonly int ConstrainedClimbSpans;
+        public readonly float VoidFraction;
+        public readonly float LavaFraction;
+        public readonly float SlimeFraction;
+        public readonly float TrainingWeight;
+        public readonly bool WorldTraceRefined;
+
+        public MapGeometryProfile(
+            int eligibleStandableSpans,
+            int exposedVoidRimSpans,
+            int exposedLavaRimSpans,
+            int exposedSlimeRimSpans,
+            int constrainedClimbSpans,
+            bool worldTraceRefined)
+        {
+            EligibleStandableSpans = Math.Max(0, eligibleStandableSpans);
+            ExposedVoidRimSpans = Math.Max(0, exposedVoidRimSpans);
+            ExposedLavaRimSpans = Math.Max(0, exposedLavaRimSpans);
+            ExposedSlimeRimSpans = Math.Max(0, exposedSlimeRimSpans);
+            ConstrainedClimbSpans = Math.Max(0, constrainedClimbSpans);
+            WorldTraceRefined = worldTraceRefined;
+            VoidFraction = EligibleStandableSpans > 0 ? ExposedVoidRimSpans / (float)EligibleStandableSpans : 0f;
+            LavaFraction = EligibleStandableSpans > 0 ? ExposedLavaRimSpans / (float)EligibleStandableSpans : 0f;
+            SlimeFraction = EligibleStandableSpans > 0 ? ExposedSlimeRimSpans / (float)EligibleStandableSpans : 0f;
+            TrainingWeight = ComputeTrainingMapWeight(VoidFraction, LavaFraction, SlimeFraction);
+        }
+
+        public bool HasVoidRim => ExposedVoidRimSpans > 0;
+        public bool HasLiquidRim => (ExposedLavaRimSpans + ExposedSlimeRimSpans) > 0;
+        public bool HasConstrainedClimb => ConstrainedClimbSpans > 0;
+    }
+
+    /// <summary>
+    /// Diagnostic snapshot of Wave 22 W22-F1 requested vs realized route category counts and total route exposure.
+    /// </summary>
+    public readonly record struct HazardCurriculumStats(
+        long RequestedOrdinary,
+        long RequestedLong,
+        long RequestedVoidRim,
+        long RequestedLiquidRim,
+        long RequestedConstrainedClimb,
+        long RealizedOrdinary,
+        long RealizedLong,
+        long RealizedVoidRim,
+        long RealizedLiquidRim,
+        long RealizedConstrainedClimb,
+        long TotalExposureVoidRim,
+        long TotalExposureLiquidRim,
+        long TotalExposureConstrainedClimb,
+        long CrossMapRedraws,
+        long FallbacksToOrdinary)
+    {
+        public long TotalRequested =>
+            RequestedOrdinary + RequestedLong + RequestedVoidRim + RequestedLiquidRim + RequestedConstrainedClimb;
+        public long TotalRealized =>
+            RealizedOrdinary + RealizedLong + RealizedVoidRim + RealizedLiquidRim + RealizedConstrainedClimb;
+    }
+
+    /// <summary>Maximum geometry-derived training weight cap for Wave 22 W22-F5.</summary>
+    public const float MaxTrainingMapWeight = 5.0f;
+
+    /// <summary>
+    /// Wave 22 W22-F5 geometry-derived training map weight:
+    /// <c>w_m = clamp(1.0 + min(2.0, 20.0 * V_m) + min(2.0, 200.0 * (L_m + S_m)), 1.0, 5.0)</c>.
+    /// Strictly map-name-agnostic.
+    /// </summary>
+    public static float ComputeTrainingMapWeight(float voidFraction, float lavaFraction, float slimeFraction)
+    {
+        float v = float.IsFinite(voidFraction) && voidFraction > 0f ? voidFraction : 0f;
+        float l = float.IsFinite(lavaFraction) && lavaFraction > 0f ? lavaFraction : 0f;
+        float s = float.IsFinite(slimeFraction) && slimeFraction > 0f ? slimeFraction : 0f;
+        float w = 1.0f + MathF.Min(2.0f, 20.0f * v) + MathF.Min(2.0f, 200.0f * (l + s));
+        return Math.Clamp(w, 1.0f, MaxTrainingMapWeight);
+    }
+
+    /// <summary>
+    /// Sample a Wave 22 W22-F1 explicit route category with exact targets:
+    /// 50% Ordinary, 20% Long, 15% VoidRim, 10% LiquidRim, 5% ConstrainedClimb.
+    /// </summary>
+    public static HazardRouteCategory SampleHazardRouteCategory(Random rng)
+    {
+        double roll = rng.NextDouble();
+        if (roll < 0.50) return HazardRouteCategory.Ordinary;
+        if (roll < 0.70) return HazardRouteCategory.Long;
+        if (roll < 0.85) return HazardRouteCategory.VoidRim;
+        if (roll < 0.95) return HazardRouteCategory.LiquidRim;
+        return HazardRouteCategory.ConstrainedClimb;
     }
 
     /// <summary>
@@ -255,6 +376,98 @@ public sealed class MapCourseSource
     private int _mapDeckCursor;
     private string _mapDeckKey = "";
 
+    // Wave 22 W22-F1 / W22-F5: training-only explicit hazard-route curriculum & geometry-derived map weights.
+    // Strictly inactive unless explicitly opted in during live training (NEVER active when IncludesHeldOutForEval).
+    private bool _hazardCurriculumEnabled;
+    private readonly Dictionary<string, MapGeometryProfile> _geometryProfiles = new(StringComparer.OrdinalIgnoreCase);
+    private bool _prescannedCachedProfiles;
+    private readonly long[] _requestedHazardCounts = new long[5];
+    private readonly long[] _realizedHazardCounts = new long[5];
+    private long _totalExposureVoidRim;
+    private long _totalExposureLiquidRim;
+    private long _totalExposureConstrainedClimb;
+    private long _crossMapRedraws;
+    private long _hazardFallbacksToOrdinary;
+
+    /// <summary>
+    /// Training-only gate for Wave 22 W22-F1 explicit hazard-route curriculum and W22-F5 geometry-derived
+    /// map weights. Always forced false when <see cref="IncludesHeldOutForEval"/> is true.
+    /// </summary>
+    public bool HazardCurriculumEnabled
+    {
+        get => !IncludesHeldOutForEval && _hazardCurriculumEnabled;
+        set
+        {
+            bool effective = !IncludesHeldOutForEval && value;
+            if (_hazardCurriculumEnabled != effective)
+            {
+                _hazardCurriculumEnabled = effective;
+                _mapDeckKey = "";
+                _mapDeck.Clear();
+                _mapDeckCursor = 0;
+            }
+        }
+    }
+
+    /// <summary>Snapshot Wave 22 W22-F1 requested vs realized category counts and total route exposure.</summary>
+    public HazardCurriculumStats GetHazardCurriculumStats() => new(
+        RequestedOrdinary: _requestedHazardCounts[(int)HazardRouteCategory.Ordinary],
+        RequestedLong: _requestedHazardCounts[(int)HazardRouteCategory.Long],
+        RequestedVoidRim: _requestedHazardCounts[(int)HazardRouteCategory.VoidRim],
+        RequestedLiquidRim: _requestedHazardCounts[(int)HazardRouteCategory.LiquidRim],
+        RequestedConstrainedClimb: _requestedHazardCounts[(int)HazardRouteCategory.ConstrainedClimb],
+        RealizedOrdinary: _realizedHazardCounts[(int)HazardRouteCategory.Ordinary],
+        RealizedLong: _realizedHazardCounts[(int)HazardRouteCategory.Long],
+        RealizedVoidRim: _realizedHazardCounts[(int)HazardRouteCategory.VoidRim],
+        RealizedLiquidRim: _realizedHazardCounts[(int)HazardRouteCategory.LiquidRim],
+        RealizedConstrainedClimb: _realizedHazardCounts[(int)HazardRouteCategory.ConstrainedClimb],
+        TotalExposureVoidRim: _totalExposureVoidRim,
+        TotalExposureLiquidRim: _totalExposureLiquidRim,
+        TotalExposureConstrainedClimb: _totalExposureConstrainedClimb,
+        CrossMapRedraws: _crossMapRedraws,
+        FallbacksToOrdinary: _hazardFallbacksToOrdinary);
+
+    /// <summary>Reset Wave 22 W22-F1 diagnostic exposure counters.</summary>
+    public void ResetHazardCurriculumStats()
+    {
+        Array.Clear(_requestedHazardCounts);
+        Array.Clear(_realizedHazardCounts);
+        _totalExposureVoidRim = 0;
+        _totalExposureLiquidRim = 0;
+        _totalExposureConstrainedClimb = 0;
+        _crossMapRedraws = 0;
+        _hazardFallbacksToOrdinary = 0;
+    }
+
+    /// <summary>Record a single route draw into Wave 22 W22-F1 diagnostic exposure counters.</summary>
+    internal void RecordHazardCurriculumDraw(HazardRouteCategory requested, HazardRouteCategory realized,
+        RouteGeometryFlags flags, bool fellBackToOrdinary = false)
+    {
+        _requestedHazardCounts[(int)requested]++;
+        _realizedHazardCounts[(int)realized]++;
+        if ((flags & RouteGeometryFlags.VoidRim) != 0) _totalExposureVoidRim++;
+        if ((flags & RouteGeometryFlags.LiquidRim) != 0) _totalExposureLiquidRim++;
+        if ((flags & RouteGeometryFlags.ConstrainedClimb) != 0) _totalExposureConstrainedClimb++;
+        if (fellBackToOrdinary) _hazardFallbacksToOrdinary++;
+    }
+
+    /// <summary>Return cached geometry profile for <paramref name="mapName"/> if already computed, else null.</summary>
+    public MapGeometryProfile? TryGetGeometryProfile(string mapName)
+        => _geometryProfiles.TryGetValue(mapName, out MapGeometryProfile p) ? p : null;
+
+    /// <summary>True when <paramref name="profile"/> contains geometry supporting <paramref name="category"/>.</summary>
+    public static bool ProfileSupportsCategory(in MapGeometryProfile profile, HazardRouteCategory category) => category switch
+    {
+        HazardRouteCategory.VoidRim => profile.HasVoidRim,
+        HazardRouteCategory.LiquidRim => profile.HasLiquidRim,
+        HazardRouteCategory.ConstrainedClimb => profile.HasConstrainedClimb,
+        _ => true,
+    };
+
+    /// <summary>True when <paramref name="map"/> contains geometry supporting <paramref name="category"/>.</summary>
+    public bool MapSupportsCategory(PreparedMap map, HazardRouteCategory category)
+        => ProfileSupportsCategory(in map.GeometryProfile, category);
+
     /// <summary>Number of episodes served per map name (Wave 7 F2 coverage tracking).</summary>
     public readonly Dictionary<string, int> MapDrawCounts = new(StringComparer.OrdinalIgnoreCase);
 
@@ -314,15 +527,41 @@ public sealed class MapCourseSource
     /// <summary>
     /// Pick the next map from a seeded Fisher-Yates shuffled deck of currently eligible maps (respecting
     /// <see cref="Only"/> intersected with <see cref="Pool"/>, never admitting held-out maps in training).
+    /// When <see cref="HazardCurriculumEnabled"/> is true (training-only), applies Wave 22 W22-F5
+    /// geometry-derived map weights while guaranteeing at least 1 entry per deck cycle for every eligible map.
     /// </summary>
     public string? PickScheduledMap(Random rng)
     {
-        string key = Only.Length == 0 ? "*" : string.Join(",", Only);
-        if (!string.Equals(key, _mapDeckKey, StringComparison.Ordinal) || _mapDeck.Count == 0)
+        bool useWeights = HazardCurriculumEnabled;
+        string key = (useWeights ? "W22:" : "") + (Only.Length == 0 ? "*" : string.Join(",", Only));
+        bool needRebuild = !string.Equals(key, _mapDeckKey, StringComparison.Ordinal) || _mapDeck.Count == 0;
+
+        if (!needRebuild && useWeights && _mapDeckCursor >= _mapDeck.Count)
+            needRebuild = true; // refresh weights on every deck cycle as maps are prepared
+
+        if (needRebuild)
         {
             _mapDeckKey = key;
             _mapDeck.Clear();
-            if (Only.Length > 0)
+
+            if (useWeights)
+            {
+                PrescanCachedGeometryProfilesIfNeeded();
+                List<string> active = CollectActivePoolMaps();
+                for (int i = 0; i < active.Count; i++)
+                {
+                    string mapName = active[i];
+                    float w = GetMapTrainingWeight(mapName);
+                    int copies = Math.Max(1, (int)MathF.Floor(w));
+                    float frac = w - MathF.Floor(w);
+                    if (frac > 1e-4f && rng.NextDouble() < frac)
+                        copies++;
+                    copies = Math.Clamp(copies, 1, 5);
+                    for (int c = 0; c < copies; c++)
+                        _mapDeck.Add(mapName);
+                }
+            }
+            else if (Only.Length > 0)
             {
                 for (int i = 0; i < Only.Length; i++)
                 {
@@ -344,7 +583,7 @@ public sealed class MapCourseSource
 
         if (_mapDeckCursor >= _mapDeck.Count)
         {
-            // Seeded Fisher-Yates shuffle for equal per-map quota across each full pass.
+            // Seeded Fisher-Yates shuffle for equal/weighted per-map quota across each full pass.
             for (int i = _mapDeck.Count - 1; i > 0; i--)
             {
                 int j = rng.Next(i + 1);
@@ -354,6 +593,74 @@ public sealed class MapCourseSource
         }
 
         return _mapDeck[_mapDeckCursor++];
+    }
+
+    private List<string> CollectActivePoolMaps()
+    {
+        var active = new List<string>(Only.Length > 0 ? Only.Length : _pool.Count);
+        if (Only.Length > 0)
+        {
+            for (int i = 0; i < Only.Length; i++)
+            {
+                string candidate = Only[i];
+                if (_pool.Contains(candidate, StringComparer.OrdinalIgnoreCase)
+                    && !active.Contains(candidate, StringComparer.OrdinalIgnoreCase))
+                    active.Add(candidate);
+            }
+        }
+        else
+        {
+            active.AddRange(_pool);
+        }
+        return active;
+    }
+
+    /// <summary>Return the Wave 22 W22-F5 geometry-derived training weight for <paramref name="mapName"/> (1.0 when unprofiled).</summary>
+    public float GetMapTrainingWeight(string mapName)
+    {
+        if (_geometryProfiles.TryGetValue(mapName, out MapGeometryProfile profile))
+            return profile.TrainingWeight;
+        if (_prepared.TryGetValue(mapName, out PreparedMap? prep))
+        {
+            _geometryProfiles[mapName] = prep.GeometryProfile;
+            return prep.GeometryProfile.TrainingWeight;
+        }
+        return 1.0f;
+    }
+
+    private void PrescanCachedGeometryProfilesIfNeeded()
+    {
+        if (_prescannedCachedProfiles)
+            return;
+        _prescannedCachedProfiles = true;
+
+        for (int i = 0; i < _pool.Count; i++)
+        {
+            string name = _pool[i];
+            if (_geometryProfiles.ContainsKey(name))
+                continue;
+            if (_prepared.TryGetValue(name, out PreparedMap? prep))
+            {
+                _geometryProfiles[name] = prep.GeometryProfile;
+                continue;
+            }
+            NavField? cached = TryReadCachedFieldForPrescan(name);
+            if (cached is not null)
+                _geometryProfiles[name] = ComputeGeometryProfile(cached, worldTrace: null);
+        }
+    }
+
+    private NavField? TryReadCachedFieldForPrescan(string name)
+    {
+        try
+        {
+            string path = Path.Combine(CacheDir, name + ".navfield");
+            if (!File.Exists(path)) return null;
+            using FileStream fs = File.OpenRead(path);
+            return NavFieldIo.Read(fs);
+        }
+        catch (IOException) { return null; }
+        catch (UnauthorizedAccessException) { return null; }
     }
 
     /// <summary>Console sink; null stays silent.</summary>
@@ -648,6 +955,9 @@ public sealed class MapCourseSource
         field.BindLethalHurtBoxes(bakeEntities);
 
         var surfaces = BspSurfaceBuilder.BuildAll(bsp, maxDop: BakeThreads);
+        var worldTrace = new TraceService(built.World);
+        MapGeometryProfile geometryProfile = ComputeGeometryProfile(field, worldTrace);
+        _geometryProfiles[name] = geometryProfile;
 
         sw.Stop();
         var prepared = new PreparedMap
@@ -661,6 +971,8 @@ public sealed class MapCourseSource
             Field = field,
             Anchors = anchors,
             Entities = entities,
+            WorldTrace = worldTrace,
+            GeometryProfile = geometryProfile,
         };
         _prepared[name] = prepared;
         Touch(name);
@@ -1114,6 +1426,695 @@ public sealed class MapCourseSource
                     continue;
                 AcceptedRoutes++;
                 return (spawn, target, cached ? probe : probe.DetachCopy(destDistBuffer, destNextBuffer));
+            }
+        }
+        return null;
+    }
+
+    // =============================================================================================
+    // Wave 22 W22-F1 & W22-F5: Map-Name-Agnostic Geometry Profile, Verified Successor-Chain
+    // Route Analysis, Cross-Map Eligible Pool Redraw, and Realized Exposure Accounting
+    // =============================================================================================
+
+    private const float MaxConstrainedClimbDz = 72f;
+    private const int RouteGeometryWalkLimit = 512;
+
+    /// <summary>
+    /// Compute the map-name-agnostic <see cref="MapGeometryProfile"/> once from a map's <see cref="NavField"/>
+    /// spans (and optional <see cref="TraceService"/> for wall-occlusion and missing-floor verification).
+    /// Zero hot-path cost (Wave 22 W22-F1 / W22-F5).
+    /// </summary>
+    public static MapGeometryProfile ComputeGeometryProfile(NavField field, TraceService? worldTrace = null)
+    {
+        int w = field.Width, h = field.Height;
+        ReadOnlySpan<int> dxs = stackalloc int[] { 1, 1, 0, -1, -1, -1, 0, 1 };
+        ReadOnlySpan<int> dys = stackalloc int[] { 0, 1, 1, 1, 0, -1, -1, -1 };
+
+        int eligible = 0;
+        int exposedVoid = 0;
+        int exposedLava = 0;
+        int exposedSlime = 0;
+        int climbSpans = 0;
+        bool checkLiquid = worldTrace is not null && worldTrace.HasLiquidBrushes;
+
+        for (int cy = 0; cy < h; cy++)
+        {
+            for (int cx = 0; cx < w; cx++)
+            {
+                ReadOnlySpan<FloorSpan> col = field.Column(cx, cy);
+                if (col.Length == 0) continue;
+                Vector3 curPt = field.CellCentre(cx, cy);
+
+                for (int si = 0; si < col.Length; si++)
+                {
+                    ref readonly FloorSpan sp = ref col[si];
+                    if (!sp.Has(NavContent.Standable) || sp.Has(LateralHazardMask))
+                        continue;
+
+                    eligible++;
+                    float floorZ = sp.FloorZ;
+                    bool spanVoid = false;
+                    bool spanLava = false;
+                    bool spanSlime = false;
+                    bool spanClimb = false;
+
+                    for (int d = 0; d < 8; d++)
+                    {
+                        if (spanVoid && spanLava && spanSlime && spanClimb)
+                            break;
+
+                        int nx = cx + dxs[d];
+                        int ny = cy + dys[d];
+                        bool inBounds = (uint)nx < (uint)w && (uint)ny < (uint)h;
+                        Vector3 nbrPt = inBounds
+                            ? field.CellCentre(nx, ny)
+                            : new Vector3(curPt.X + dxs[d] * NavField.CellSize, curPt.Y + dys[d] * NavField.CellSize, 0f);
+
+                        int wallState = 0; // 0 = unknown, 1 = open, 2 = blocked
+                        bool IsOpenLateralEdge()
+                        {
+                            if (worldTrace is null) return true;
+                            if (wallState == 0)
+                                wallState = IsLateralEdgeBlockedBySolidWall(worldTrace, curPt, nbrPt, floorZ) ? 2 : 1;
+                            return wallState == 1;
+                        }
+
+                        if (!inBounds)
+                        {
+                            if (!spanVoid && worldTrace is not null && IsOpenLateralEdge()
+                                && CheckMissingFloorDropKind(worldTrace, null, nbrPt, floorZ, out bool dropLava, out bool dropSlime))
+                            {
+                                if (dropLava) spanLava = true;
+                                else if (dropSlime) spanSlime = true;
+                                else spanVoid = true;
+                            }
+                            continue;
+                        }
+
+                        ReadOnlySpan<FloorSpan> ncol = field.Column(nx, ny);
+
+                        // Check constrained upward climb edge into an 8-neighbor standable span.
+                        if (!spanClimb && ncol.Length > 0)
+                        {
+                            for (int ni = 0; ni < ncol.Length; ni++)
+                            {
+                                ref readonly FloorSpan up = ref ncol[ni];
+                                if (!up.Has(NavContent.Standable) || up.Has(LateralHazardMask))
+                                    continue;
+                                float dz = up.FloorZ - floorZ;
+                                if (dz > BotNavigation.StepHeight && dz <= MaxConstrainedClimbDz
+                                    && up.Clearance >= NavField.MinStandClearance)
+                                {
+                                    if (worldTrace is null || !IsBlockedAtHeight(worldTrace, curPt, nbrPt, up.FloorZ + 24f))
+                                    {
+                                        spanClimb = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+
+                        // Find highest span at or below floorZ + StepHeight (Column is sorted highest floor first).
+                        int belowIdx = -1;
+                        float probeMaxZ = floorZ + BotNavigation.StepHeight;
+                        for (int ni = 0; ni < ncol.Length; ni++)
+                        {
+                            if (ncol[ni].FloorZ <= probeMaxZ)
+                            {
+                                belowIdx = ni;
+                                break;
+                            }
+                        }
+
+                        if (belowIdx < 0)
+                        {
+                            // Missing floor in neighbor column: verify with worldTrace (avoids solid walls).
+                            if (worldTrace is not null && (!spanVoid || !spanLava || !spanSlime) && IsOpenLateralEdge())
+                            {
+                                if (CheckMissingFloorDropKind(worldTrace, null, nbrPt, floorZ, out bool dropLava, out bool dropSlime))
+                                {
+                                    if (dropLava) spanLava = true;
+                                    else if (dropSlime) spanSlime = true;
+                                    else spanVoid = true;
+                                }
+                            }
+                            continue;
+                        }
+
+                        ref readonly FloorSpan nsp = ref ncol[belowIdx];
+                        if (!spanLava && nsp.Has(NavContent.Lava) && IsOpenLateralEdge())
+                            spanLava = true;
+                        if (!spanSlime && nsp.Has(NavContent.Slime) && IsOpenLateralEdge())
+                            spanSlime = true;
+                        if (!spanVoid
+                            && (nsp.Has(NavContent.Void) || (nsp.Has(NavContent.Lethal) && !nsp.Has(NavContent.Lava)))
+                            && IsOpenLateralEdge())
+                        {
+                            spanVoid = true;
+                        }
+
+                        if (checkLiquid && (!spanLava || !spanSlime))
+                        {
+                            int lpc = worldTrace!.PointLiquidContents(new Vector3(nbrPt.X, nbrPt.Y, floorZ + 4f))
+                                | worldTrace.PointLiquidContents(new Vector3(nbrPt.X, nbrPt.Y, nsp.FloorZ + 8f));
+                            if ((lpc & SuperContents.Lava) != 0 && IsOpenLateralEdge())
+                                spanLava = true;
+                            if ((lpc & SuperContents.Slime) != 0 && IsOpenLateralEdge())
+                                spanSlime = true;
+                        }
+                    }
+
+                    if (spanVoid) exposedVoid++;
+                    if (spanLava) exposedLava++;
+                    if (spanSlime) exposedSlime++;
+                    if (spanClimb) climbSpans++;
+                }
+            }
+        }
+
+        return new MapGeometryProfile(
+            eligibleStandableSpans: eligible,
+            exposedVoidRimSpans: exposedVoid,
+            exposedLavaRimSpans: exposedLava,
+            exposedSlimeRimSpans: exposedSlime,
+            constrainedClimbSpans: climbSpans,
+            worldTraceRefined: worldTrace is not null);
+    }
+
+    private static bool CheckMissingFloorDropKind(
+        TraceService worldTrace, MapFeatures? features, Vector3 probeXY, float floorZ,
+        out bool isLava, out bool isSlime)
+    {
+        isLava = false;
+        isSlime = false;
+        Vector3 top = new(probeXY.X, probeXY.Y, floorZ + 24f);
+        Vector3 bottom = new(probeXY.X, probeXY.Y, floorZ - UnrecoverableDrop);
+        TraceResult down = worldTrace.Trace(top, Vector3.Zero, Vector3.Zero, bottom, MoveFilter.WorldOnly, null);
+        if (down.StartSolid || down.AllSolid)
+            return false;
+        if (down.Fraction < 1f)
+        {
+            if ((down.DpHitContents & SuperContents.Lava) != 0)
+            {
+                isLava = true;
+                return true;
+            }
+            if ((down.DpHitContents & SuperContents.Slime) != 0)
+            {
+                isSlime = true;
+                return true;
+            }
+            if ((down.DpHitContents & SuperContents.Sky) != 0
+                || (down.DpHitQ3SurfaceFlags & Q3SurfaceFlags.Sky) != 0)
+            {
+                return true;
+            }
+            int pc = worldTrace.PointContents(down.EndPos + new Vector3(0f, 0f, 4f));
+            if ((pc & SuperContents.Lava) != 0) { isLava = true; return true; }
+            if ((pc & SuperContents.Slime) != 0) { isSlime = true; return true; }
+            if ((pc & SuperContents.Sky) != 0) return true;
+            if (features is not null)
+            {
+                Vector3 settled = new(probeXY.X, probeXY.Y, down.EndPos.Z + NavDistanceField.OriginAboveFloor);
+                if (NavDistanceField.SweptHullOverlapsHurtVolume(top, settled, SpawnSystem.PlayerMins, SpawnSystem.PlayerMaxs, features)
+                    || NavDistanceField.OverlapsHurtVolume(settled + SpawnSystem.PlayerMins, settled + SpawnSystem.PlayerMaxs, features))
+                    return true;
+            }
+            return false;
+        }
+        return true; // open void / sheer drop >= UnrecoverableDrop
+    }
+
+    /// <summary>
+    /// Wave 22 W22-F1 exact successor-chain route geometry analyzer: walks the actual
+    /// <see cref="NavDistanceField"/> Dijkstra shortest-path successor chain from <paramref name="spawn"/> to
+    /// goal and independently verifies:
+    /// <list type="bullet">
+    ///   <item><see cref="RouteGeometryFlags.VoidRim"/>: &gt;= 1 span with an exposed 8-neighbor void or sheer missing-floor/drop edge without solid wall;</item>
+    ///   <item><see cref="RouteGeometryFlags.LiquidRim"/>: &gt;= 1 span with an exposed 8-neighbor <c>Lava | Slime</c> volume without solid wall;</item>
+    ///   <item><see cref="RouteGeometryFlags.ConstrainedClimb"/>: &gt;= 1 connected non-warp upward edge with <c>forwardDz &gt; BotNavigation.StepHeight</c>.</item>
+    /// </list>
+    /// </summary>
+    public static RouteGeometryFlags AnalyzeRouteGeometry(
+        NavField field, NavDistanceField dist, Vector3 spawn,
+        TraceService? worldTrace = null, MapFeatures? features = null)
+    {
+        if (!dist.TryResolveSpanIndex(spawn, out int curIdx))
+            return RouteGeometryFlags.None;
+
+        int w = field.Width, h = field.Height;
+        ReadOnlySpan<int> dxs = stackalloc int[] { 1, 1, 0, -1, -1, -1, 0, 1 };
+        ReadOnlySpan<int> dys = stackalloc int[] { 0, 1, 1, 1, 0, -1, -1, -1 };
+        const RouteGeometryFlags AllFlags =
+            RouteGeometryFlags.VoidRim | RouteGeometryFlags.LiquidRim | RouteGeometryFlags.ConstrainedClimb;
+        bool checkLiquid = worldTrace is not null && worldTrace.HasLiquidBrushes;
+
+        RouteGeometryFlags flags = RouteGeometryFlags.None;
+
+        for (int hop = 0; hop < RouteGeometryWalkLimit; hop++)
+        {
+            if (!dist.TryGetSpanCellAndSettledFloorZ(curIdx, out int cx, out int cy, out float curFloorZ))
+                break;
+
+            if ((flags & (RouteGeometryFlags.VoidRim | RouteGeometryFlags.LiquidRim))
+                != (RouteGeometryFlags.VoidRim | RouteGeometryFlags.LiquidRim))
+            {
+                Vector3 curPt = field.CellCentre(cx, cy);
+                float probeMaxZ = curFloorZ + BotNavigation.StepHeight;
+
+                for (int d = 0; d < 8; d++)
+                {
+                    if ((flags & (RouteGeometryFlags.VoidRim | RouteGeometryFlags.LiquidRim))
+                        == (RouteGeometryFlags.VoidRim | RouteGeometryFlags.LiquidRim))
+                        break;
+
+                    int nx = cx + dxs[d];
+                    int ny = cy + dys[d];
+                    bool inBounds = (uint)nx < (uint)w && (uint)ny < (uint)h;
+                    Vector3 nbrPt = inBounds
+                        ? field.CellCentre(nx, ny)
+                        : new Vector3(curPt.X + dxs[d] * NavField.CellSize, curPt.Y + dys[d] * NavField.CellSize, 0f);
+
+                    int wallState = 0;
+                    bool IsOpenLateralEdge()
+                    {
+                        if (worldTrace is null) return true;
+                        if (wallState == 0)
+                            wallState = IsLateralEdgeBlockedBySolidWall(worldTrace, curPt, nbrPt, curFloorZ) ? 2 : 1;
+                        return wallState == 1;
+                    }
+
+                    if (!inBounds)
+                    {
+                        if ((flags & RouteGeometryFlags.VoidRim) == 0 && IsOpenLateralEdge())
+                        {
+                            if (worldTrace is null)
+                                flags |= RouteGeometryFlags.VoidRim;
+                            else if (CheckMissingFloorDropKind(worldTrace, features, nbrPt, curFloorZ, out bool dl, out bool ds))
+                                flags |= (dl || ds) ? RouteGeometryFlags.LiquidRim : RouteGeometryFlags.VoidRim;
+                        }
+                        continue;
+                    }
+
+                    ReadOnlySpan<FloorSpan> ncol = field.Column(nx, ny);
+                    int belowIdx = -1;
+                    for (int ni = 0; ni < ncol.Length; ni++)
+                    {
+                        if (ncol[ni].FloorZ <= probeMaxZ)
+                        {
+                            belowIdx = ni;
+                            break;
+                        }
+                    }
+
+                    if (belowIdx < 0)
+                    {
+                        if (IsOpenLateralEdge())
+                        {
+                            if (worldTrace is not null)
+                            {
+                                if (CheckMissingFloorDropKind(worldTrace, features, nbrPt, curFloorZ, out bool dl, out bool ds))
+                                    flags |= (dl || ds) ? RouteGeometryFlags.LiquidRim : RouteGeometryFlags.VoidRim;
+                            }
+                            else if (ncol.Length == 0)
+                            {
+                                flags |= RouteGeometryFlags.VoidRim;
+                            }
+                        }
+                        continue;
+                    }
+
+                    ref readonly FloorSpan nsp = ref ncol[belowIdx];
+                    if ((flags & RouteGeometryFlags.LiquidRim) == 0
+                        && nsp.Has(NavContent.Lava | NavContent.Slime)
+                        && IsOpenLateralEdge())
+                    {
+                        flags |= RouteGeometryFlags.LiquidRim;
+                    }
+
+                    if ((flags & RouteGeometryFlags.LiquidRim) == 0 && checkLiquid)
+                    {
+                        int lpc = worldTrace!.PointLiquidContents(new Vector3(nbrPt.X, nbrPt.Y, curFloorZ + 4f))
+                            | worldTrace.PointLiquidContents(new Vector3(nbrPt.X, nbrPt.Y, curFloorZ - 24f))
+                            | worldTrace.PointLiquidContents(new Vector3(nbrPt.X, nbrPt.Y, nsp.FloorZ + 8f));
+                        if ((lpc & (SuperContents.Lava | SuperContents.Slime)) != 0 && IsOpenLateralEdge())
+                            flags |= RouteGeometryFlags.LiquidRim;
+                    }
+
+                    if ((flags & RouteGeometryFlags.VoidRim) == 0
+                        && (nsp.Has(NavContent.Void)
+                            || (nsp.Has(NavContent.Lethal) && !nsp.Has(NavContent.Lava))
+                            || (curFloorZ - nsp.FloorZ >= UnrecoverableDrop && !nsp.Has(NavContent.Water)))
+                        && IsOpenLateralEdge())
+                    {
+                        flags |= RouteGeometryFlags.VoidRim;
+                    }
+                }
+            }
+
+            int nxtIdx = dist.NextSpanOf(curIdx);
+            if (nxtIdx < 0)
+                break;
+
+            if ((flags & RouteGeometryFlags.ConstrainedClimb) == 0
+                && dist.TryGetSpanEdgeInfo(curIdx, nxtIdx, out _, out float forwardDz, out bool isWarpEdge)
+                && !isWarpEdge
+                && forwardDz > BotNavigation.StepHeight)
+            {
+                flags |= RouteGeometryFlags.ConstrainedClimb;
+            }
+
+            if (flags == AllFlags)
+                break;
+
+            curIdx = nxtIdx;
+        }
+
+        return flags;
+    }
+
+    /// <summary>True when <paramref name="flags"/> satisfies the verification requirement for <paramref name="category"/>.</summary>
+    public static bool RouteFlagsMatchCategory(RouteGeometryFlags flags, HazardRouteCategory category) => category switch
+    {
+        HazardRouteCategory.VoidRim => (flags & RouteGeometryFlags.VoidRim) != 0,
+        HazardRouteCategory.LiquidRim => (flags & RouteGeometryFlags.LiquidRim) != 0,
+        HazardRouteCategory.ConstrainedClimb => (flags & RouteGeometryFlags.ConstrainedClimb) != 0,
+        _ => true,
+    };
+
+    /// <summary>
+    /// Return the subset of currently eligible active training maps that possess geometry matching
+    /// <paramref name="category"/> (strictly within the active training pool; never held-out maps).
+    /// </summary>
+    public IReadOnlyList<string> GetEligibleMapsForCategory(HazardRouteCategory category, Random? scanRng = null,
+        bool allowPrepareUnprofiled = false)
+    {
+        List<string> active = CollectActivePoolMaps();
+        if (category is HazardRouteCategory.Ordinary or HazardRouteCategory.Long)
+            return active;
+
+        PrescanCachedGeometryProfilesIfNeeded();
+
+        var eligible = new List<string>();
+        var unprofiled = new List<string>();
+        for (int i = 0; i < active.Count; i++)
+        {
+            string name = active[i];
+            if (_geometryProfiles.TryGetValue(name, out MapGeometryProfile prof))
+            {
+                if (ProfileSupportsCategory(in prof, category))
+                    eligible.Add(name);
+            }
+            else if (_prepared.TryGetValue(name, out PreparedMap? prep))
+            {
+                _geometryProfiles[name] = prep.GeometryProfile;
+                if (ProfileSupportsCategory(in prep.GeometryProfile, category))
+                    eligible.Add(name);
+            }
+            else
+            {
+                unprofiled.Add(name);
+            }
+        }
+
+        // If no cached/prepared map matched yet and cold-cache probing is permitted, deterministically probe
+        // unprofiled training maps (bounded) so cold-cache runs and synthetic test pools still discover geometry.
+        if (eligible.Count == 0 && allowPrepareUnprofiled && unprofiled.Count > 0)
+        {
+            if (scanRng is not null)
+            {
+                for (int i = unprofiled.Count - 1; i > 0; i--)
+                {
+                    int j = scanRng.Next(i + 1);
+                    (unprofiled[i], unprofiled[j]) = (unprofiled[j], unprofiled[i]);
+                }
+            }
+            int limit = Math.Min(unprofiled.Count, Math.Max(8, Math.Min(16, unprofiled.Count)));
+            for (int i = 0; i < limit; i++)
+            {
+                PreparedMap? prep = Prepare(unprofiled[i]);
+                if (prep is not null && ProfileSupportsCategory(in prep.GeometryProfile, category))
+                    eligible.Add(prep.Name);
+            }
+        }
+
+        return eligible;
+    }
+
+    private bool EnsureMapProfile(string name, out MapGeometryProfile profile)
+    {
+        if (_geometryProfiles.TryGetValue(name, out profile))
+            return true;
+        if (_prepared.TryGetValue(name, out PreparedMap? prep))
+        {
+            profile = prep.GeometryProfile;
+            _geometryProfiles[name] = profile;
+            return true;
+        }
+        NavField? cached = TryReadCachedFieldForPrescan(name);
+        if (cached is not null)
+        {
+            profile = ComputeGeometryProfile(cached, worldTrace: null);
+            _geometryProfiles[name] = profile;
+            return true;
+        }
+        PreparedMap? loaded = Prepare(name);
+        if (loaded is not null)
+        {
+            profile = loaded.GeometryProfile;
+            return true;
+        }
+        profile = default;
+        return false;
+    }
+
+    /// <summary>
+    /// Wave 22 W22-F1 training-only draw for an explicit verified route category (<c>Ordinary</c>, <c>Long</c>,
+    /// <c>VoidRim</c>, <c>LiquidRim</c>, or <c>ConstrainedClimb</c>). If the scheduled map has zero spans matching
+    /// the requested hazard category, cleanly redraws deterministically from the subset of eligible training maps
+    /// that possess that geometry (never held-out maps), with bounded retries and clean fallback to ordinary.
+    /// </summary>
+    public (PreparedMap Map, Vector3 Spawn, Vector3 Target, NavDistanceField Distance,
+        HazardRouteCategory RealizedCategory, RouteGeometryFlags Flags)? NextHazardCurriculumEpisode(
+        Random rng,
+        HazardRouteCategory requestedCategory,
+        float minRouteLength = 700f,
+        float maxRouteLength = float.PositiveInfinity,
+        float maxStepUp = float.PositiveInfinity)
+    {
+        if (IncludesHeldOutForEval)
+            throw new InvalidOperationException("Wave 22 hazard curriculum cannot run on held-out eval sources.");
+
+        if (requestedCategory == HazardRouteCategory.Ordinary)
+        {
+            var ord = NextEpisode(rng, minRouteLength, maxRouteLength, maxStepUp);
+            if (ord is null) return null;
+            TraceService wt = ord.Value.Map.WorldTrace ??= new TraceService(ord.Value.Map.World);
+            RouteGeometryFlags ordFlags = AnalyzeRouteGeometry(ord.Value.Map.Field, ord.Value.Distance, ord.Value.Spawn, wt);
+            RecordHazardCurriculumDraw(HazardRouteCategory.Ordinary, HazardRouteCategory.Ordinary, ordFlags);
+            return (ord.Value.Map, ord.Value.Spawn, ord.Value.Target, ord.Value.Distance, HazardRouteCategory.Ordinary, ordFlags);
+        }
+
+        if (requestedCategory == HazardRouteCategory.Long)
+        {
+            var longDraw = NextEpisode(rng, MathF.Max(minRouteLength, 4000f), maxRouteLength, maxStepUp)
+                ?? NextEpisode(rng, MathF.Max(minRouteLength, 2500f), maxRouteLength, maxStepUp);
+            if (longDraw is not null)
+            {
+                TraceService wt = longDraw.Value.Map.WorldTrace ??= new TraceService(longDraw.Value.Map.World);
+                RouteGeometryFlags lf = AnalyzeRouteGeometry(longDraw.Value.Map.Field, longDraw.Value.Distance, longDraw.Value.Spawn, wt);
+                RecordHazardCurriculumDraw(HazardRouteCategory.Long, HazardRouteCategory.Long, lf);
+                return (longDraw.Value.Map, longDraw.Value.Spawn, longDraw.Value.Target, longDraw.Value.Distance, HazardRouteCategory.Long, lf);
+            }
+
+            var longFallback = NextEpisode(rng, minRouteLength, maxRouteLength, maxStepUp);
+            if (longFallback is null) return null;
+            TraceService fwt = longFallback.Value.Map.WorldTrace ??= new TraceService(longFallback.Value.Map.World);
+            RouteGeometryFlags fFlags = AnalyzeRouteGeometry(longFallback.Value.Map.Field, longFallback.Value.Distance, longFallback.Value.Spawn, fwt);
+            RecordHazardCurriculumDraw(HazardRouteCategory.Long, HazardRouteCategory.Ordinary, fFlags, fellBackToOrdinary: true);
+            return (longFallback.Value.Map, longFallback.Value.Spawn, longFallback.Value.Target, longFallback.Value.Distance, HazardRouteCategory.Ordinary, fFlags);
+        }
+
+        // Hazard / constrained-climb verified draw with clean cross-map redraw from eligible training pool.
+        string? initialName = PickScheduledMap(rng);
+        var candidateMaps = new List<string>(8);
+        bool initialSupported = initialName is not null
+            && EnsureMapProfile(initialName, out MapGeometryProfile initialProf)
+            && ProfileSupportsCategory(in initialProf, requestedCategory);
+
+        if (initialSupported)
+        {
+            candidateMaps.Add(initialName!);
+        }
+        else
+        {
+            IReadOnlyList<string> eligible = GetEligibleMapsForCategory(requestedCategory, rng, allowPrepareUnprofiled: true);
+            if (eligible.Count > 0)
+            {
+                _crossMapRedraws++;
+                int startIdx = rng.Next(eligible.Count);
+                int maxToTry = Math.Min(eligible.Count, 8);
+                for (int i = 0; i < maxToTry; i++)
+                    candidateMaps.Add(eligible[(startIdx + i) % eligible.Count]);
+            }
+        }
+
+        // If the initial eligible map fails to yield a filtered route, also allow bounded spillover to other eligible maps.
+        if (initialSupported)
+        {
+            IReadOnlyList<string> eligible = GetEligibleMapsForCategory(requestedCategory, rng, allowPrepareUnprofiled: false);
+            if (eligible.Count > 1)
+            {
+                int startIdx = rng.Next(eligible.Count);
+                int added = 0;
+                for (int i = 0; i < eligible.Count && added < 5; i++)
+                {
+                    string m = eligible[(startIdx + i) % eligible.Count];
+                    if (m.Equals(initialName, StringComparison.OrdinalIgnoreCase)) continue;
+                    candidateMaps.Add(m);
+                    added++;
+                }
+            }
+        }
+
+        for (int mi = 0; mi < candidateMaps.Count; mi++)
+        {
+            PreparedMap? map = Prepare(candidateMaps[mi]);
+            if (map is null || !MapSupportsCategory(map, requestedCategory))
+                continue;
+
+            var matched = TryDrawVerifiedCategoryRouteOn(
+                map, requestedCategory, rng, minRouteLength, maxRouteLength, maxStepUp,
+                maxTargetAttempts: 20, maxSpawnPicks: 28, destDistBuffer: null, destNextBuffer: null);
+            if (matched is not null)
+            {
+                RelaxedDraws[0]++;
+                LastDrawFilterTier = 0;
+                NextRouteId++;
+                MapDrawCounts.TryGetValue(map.Name, out int c);
+                MapDrawCounts[map.Name] = c + 1;
+                RecordHazardCurriculumDraw(requestedCategory, requestedCategory, matched.Value.Flags);
+                return (map, matched.Value.Spawn, matched.Value.Target, matched.Value.Distance,
+                    requestedCategory, matched.Value.Flags);
+            }
+        }
+
+        // Bounded retries exhausted -> clean fallback to ordinary route.
+        var fallback = NextEpisode(rng, minRouteLength, maxRouteLength, maxStepUp);
+        if (fallback is null) return null;
+        TraceService fbWt = fallback.Value.Map.WorldTrace ??= new TraceService(fallback.Value.Map.World);
+        RouteGeometryFlags fbFlags = AnalyzeRouteGeometry(fallback.Value.Map.Field, fallback.Value.Distance, fallback.Value.Spawn, fbWt);
+        RecordHazardCurriculumDraw(requestedCategory, HazardRouteCategory.Ordinary, fbFlags, fellBackToOrdinary: true);
+        return (fallback.Value.Map, fallback.Value.Spawn, fallback.Value.Target, fallback.Value.Distance,
+            HazardRouteCategory.Ordinary, fbFlags);
+    }
+
+    /// <summary>
+    /// Wave 22 W22-F1 training-only verified category draw on an already-prepared map (used for multi-agent
+    /// per-agent draws, world reuse, and auto-resets). Records requested/realized stats when
+    /// <paramref name="recordStats"/> is true.
+    /// </summary>
+    public (Vector3 Spawn, Vector3 Target, NavDistanceField Distance,
+        HazardRouteCategory RealizedCategory, RouteGeometryFlags Flags)? NextHazardCategoryRouteOn(
+        PreparedMap map,
+        HazardRouteCategory requestedCategory,
+        Random rng,
+        float minRouteLength = 700f,
+        float maxRouteLength = float.PositiveInfinity,
+        float maxStepUp = float.PositiveInfinity,
+        float[]? destDistBuffer = null,
+        int[]? destNextBuffer = null,
+        bool recordStats = true)
+    {
+        if (IncludesHeldOutForEval)
+            throw new InvalidOperationException("Wave 22 hazard curriculum cannot run on held-out eval sources.");
+
+        TraceService wt = map.WorldTrace ??= new TraceService(map.World);
+
+        if (requestedCategory == HazardRouteCategory.Long)
+        {
+            var longDraw = NextRouteOn(map, rng, MathF.Max(minRouteLength, 4000f), maxRouteLength, maxStepUp, destDistBuffer, destNextBuffer)
+                ?? NextRouteOn(map, rng, MathF.Max(minRouteLength, 2500f), maxRouteLength, maxStepUp, destDistBuffer, destNextBuffer);
+            if (longDraw is not null)
+            {
+                RouteGeometryFlags lf = AnalyzeRouteGeometry(map.Field, longDraw.Value.Distance, longDraw.Value.Spawn, wt);
+                if (recordStats) RecordHazardCurriculumDraw(HazardRouteCategory.Long, HazardRouteCategory.Long, lf);
+                return (longDraw.Value.Spawn, longDraw.Value.Target, longDraw.Value.Distance, HazardRouteCategory.Long, lf);
+            }
+        }
+        else if (requestedCategory is HazardRouteCategory.VoidRim or HazardRouteCategory.LiquidRim or HazardRouteCategory.ConstrainedClimb)
+        {
+            if (MapSupportsCategory(map, requestedCategory))
+            {
+                var matched = TryDrawVerifiedCategoryRouteOn(
+                    map, requestedCategory, rng, minRouteLength, maxRouteLength, maxStepUp,
+                    maxTargetAttempts: 16, maxSpawnPicks: 24, destDistBuffer, destNextBuffer);
+                if (matched is not null)
+                {
+                    if (recordStats) RecordHazardCurriculumDraw(requestedCategory, requestedCategory, matched.Value.Flags);
+                    return (matched.Value.Spawn, matched.Value.Target, matched.Value.Distance, requestedCategory, matched.Value.Flags);
+                }
+            }
+        }
+
+        var ord = NextRouteOn(map, rng, minRouteLength, maxRouteLength, maxStepUp, destDistBuffer, destNextBuffer);
+        if (ord is null) return null;
+        RouteGeometryFlags of = AnalyzeRouteGeometry(map.Field, ord.Value.Distance, ord.Value.Spawn, wt);
+        bool fellBack = requestedCategory != HazardRouteCategory.Ordinary;
+        if (recordStats) RecordHazardCurriculumDraw(requestedCategory, HazardRouteCategory.Ordinary, of, fellBackToOrdinary: fellBack);
+        return (ord.Value.Spawn, ord.Value.Target, ord.Value.Distance, HazardRouteCategory.Ordinary, of);
+    }
+
+    private (Vector3 Spawn, Vector3 Target, NavDistanceField Distance, RouteGeometryFlags Flags)? TryDrawVerifiedCategoryRouteOn(
+        PreparedMap map,
+        HazardRouteCategory category,
+        Random rng,
+        float minRouteLength,
+        float maxRouteLength,
+        float maxStepUp,
+        int maxTargetAttempts,
+        int maxSpawnPicks,
+        float[]? destDistBuffer,
+        int[]? destNextBuffer)
+    {
+        int anchorCount = map.Anchors.Count;
+        if (anchorCount < 2)
+            return null;
+
+        TraceService wt = map.WorldTrace ??= new TraceService(map.World);
+        int targetAttempts = Math.Min(maxTargetAttempts, Math.Max(12, anchorCount));
+        int spawnPicks = Math.Min(maxSpawnPicks, Math.Max(16, anchorCount));
+
+        for (int attempt = 0; attempt < targetAttempts; attempt++)
+        {
+            Vector3 target = map.Anchors[rng.Next(anchorCount)];
+            if (FiltersEnabled && !TargetIsTouchable(map.Field, target))
+            {
+                RejectedUntouchable++;
+                continue;
+            }
+            NavDistanceField probe = GetOrBuildDistanceField(map.Field, target, out bool cached);
+            if (probe.ReachedSpans < 32) continue;
+
+            for (int pick = 0; pick < spawnPicks; pick++)
+            {
+                Vector3 spawn = map.Anchors[rng.Next(anchorCount)];
+                float d = probe.DistanceAt(spawn);
+                if (d >= NavDistanceField.Unreachable || d < minRouteLength || d > maxRouteLength)
+                    continue;
+                if (FiltersEnabled)
+                {
+                    RouteShapeResult shape = EvaluateRouteShape(map.Field, probe, spawn, maxStepUp, testExposure: true, wt);
+                    if (shape == RouteShapeResult.StepUp) { RejectedStepUp++; continue; }
+                    if (shape == RouteShapeResult.Exposed) { RejectedExposed++; continue; }
+                }
+
+                RouteGeometryFlags flags = AnalyzeRouteGeometry(map.Field, probe, spawn, wt);
+                if (!RouteFlagsMatchCategory(flags, category))
+                    continue;
+
+                AcceptedRoutes++;
+                return (spawn, target, cached ? probe : probe.DetachCopy(destDistBuffer, destNextBuffer), flags);
             }
         }
         return null;

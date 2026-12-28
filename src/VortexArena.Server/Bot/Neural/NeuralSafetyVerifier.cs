@@ -198,8 +198,9 @@ public sealed class NeuralSafetyVerifier
             return new SafetyVerificationResult(false, false, suppressedBySafeTransit: true, false, SafetyAlternativeKind.None, 0f);
 
         // Trigger ONLY when grounded or near-touchdown airborne near an exposed/hazard edge:
-        // (1) any 5x5 patch void/lava cell active, OR (2) projected landing warning active, OR (3) missing floor ahead.
-        if (!IsNearExposedOrHazardEdge(bot, in chosenAction, referenceFrame, observation, field, features, nearTouchdownAirborne))
+        // (1) any 5x5 patch void/lava cell active, OR (2) projected landing warning active, OR (3) missing floor ahead,
+        // OR (4) Wave 22 W22-F2 sloped-ramp / upward launch crest or grounded lateral-momentum rim runoff.
+        if (!IsNearExposedOrHazardEdge(bot, in chosenAction, referenceFrame, observation, field, route, features, nearTouchdownAirborne))
             return SafetyVerificationResult.Skipped;
 
         VerificationsRun++;
@@ -368,12 +369,15 @@ public sealed class NeuralSafetyVerifier
         return cross >= 0f ? SafetyAlternativeKind.Left : SafetyAlternativeKind.Right;
     }
 
+    private const float LateralMisalignmentCosThreshold = 0.9063078f; // cos(25 deg)
+
     private static bool IsNearExposedOrHazardEdge(
         Player bot,
         in NeuralAction chosenAction,
         Vector3 referenceFrame,
         ReadOnlySpan<float> observation,
         NavField? field,
+        NavDistanceField? route,
         MapFeatures? features,
         bool nearTouchdownAirborne)
     {
@@ -411,9 +415,9 @@ public sealed class NeuralSafetyVerifier
         }
 
         // 3. Check missing floor / sheer drop / lethal floor ahead along velocity or chosen movement direction.
-        // Wave 19 W19-B1: add slope/ramp departure trigger — fast sloped ramp traversal (GroundNormal.Z < 0.995
-        // and xySpeed >= 180) or upward grounded velocity (Velocity.Z > 40) extends probes to 192 qu and catches
-        // missing floor, void/lethal spans, or sheer drops >= 128 qu ahead (zero heap allocations).
+        // Wave 19 W19-B1 + Wave 22 W22-F2(a): physics-aware slope-crest & rising-launch trigger —
+        // sloped ramp (bot.OnGround && GroundNormal.Z < 0.995 && xySpeed >= 140) OR rising (Velocity.Z > 30)
+        // probes ahead along velocity up to 224 qu for missing floor, void, lava/slime, trigger_hurt, or sheer drop >= 128 qu.
         // Wave 20 W20-F1: also probe along velocity when moving (>= 60 qu/s) and extend range to 256 qu for
         // near-touchdown airborne states so cliff approaches remain action-independent.
         float vx = bot.Velocity.X, vy = bot.Velocity.Y;
@@ -421,22 +425,139 @@ public sealed class NeuralSafetyVerifier
         bool fastSlopeRamp = bot.OnGround
             && bot.GroundNormal.Z > 0.5f
             && bot.GroundNormal.Z < 0.995f
-            && xySpeedSq >= 180f * 180f;
-        bool upwardRampMomentum = bot.OnGround && bot.Velocity.Z > 40f;
+            && xySpeedSq >= 140f * 140f;
+        bool upwardRampMomentum = bot.Velocity.Z > 30f;
         bool slopeOrRampDeparture = fastSlopeRamp || upwardRampMomentum;
-
-        Vector3 dir = ResolveBaseHeading(bot, in chosenAction, referenceFrame);
-        if (ProbeDirectionForEdgeOrDrop(bot, dir, slopeOrRampDeparture, nearTouchdownAirborne, xySpeedSq, field, features))
-            return true;
 
         if (xySpeedSq >= 60f * 60f)
         {
             float invSpd = 1f / MathF.Sqrt(xySpeedSq);
             Vector3 velDir = new(vx * invSpd, vy * invSpd, 0f);
-            if (velDir.X * dir.X + velDir.Y * dir.Y < 0.95f
-                && ProbeDirectionForEdgeOrDrop(bot, velDir, slopeOrRampDeparture, nearTouchdownAirborne, xySpeedSq, field, features))
+            if (ProbeDirectionForEdgeOrDrop(bot, velDir, slopeOrRampDeparture, nearTouchdownAirborne, xySpeedSq, field, features))
+                return true;
+
+            // Wave 22 W22-F2(b): grounded lateral-momentum / turning contact-loss runoff trigger (state-only, 0 B allocs).
+            // Grounded at xySpeed >= 160 qu/s with a void/lava/slime/hurt/sheer-drop rim within 1 cell (32-48 qu)
+            // AND velocity misaligned from the local route tangent by >= 25 deg (or heading toward the rim).
+            if (bot.OnGround && xySpeedSq >= 160f * 160f
+                && HasImmediateLateralMomentumRim(bot, velDir, referenceFrame, field, route, features))
             {
                 return true;
+            }
+        }
+
+        Vector3 dir = ResolveBaseHeading(bot, in chosenAction, referenceFrame);
+        if (xySpeedSq < 60f * 60f
+            || (vx * dir.X + vy * dir.Y) < 0.95f * MathF.Sqrt(xySpeedSq))
+        {
+            if (ProbeDirectionForEdgeOrDrop(bot, dir, slopeOrRampDeparture, nearTouchdownAirborne, xySpeedSq, field, features))
+                return true;
+        }
+
+        return false;
+    }
+
+    private static bool HasImmediateLateralMomentumRim(
+        Player bot,
+        Vector3 velDir,
+        Vector3 referenceFrame,
+        NavField? field,
+        NavDistanceField? route,
+        MapFeatures? features)
+    {
+        Vector3 origin = bot.Origin;
+        float ownFloorZ = origin.Z - NavDistanceField.OriginAboveFloor;
+
+        // Compute local route tangent (preferring NavDistanceField.PointAlongRoute, falling back to referenceFrame).
+        float rx = referenceFrame.X, ry = referenceFrame.Y;
+        if (route is not null)
+        {
+            Vector3 ahead = route.PointAlongRoute(origin, 96f);
+            float adx = ahead.X - origin.X;
+            float ady = ahead.Y - origin.Y;
+            if (adx * adx + ady * ady >= 16f)
+            {
+                rx = adx;
+                ry = ady;
+            }
+        }
+        float rLenSq = rx * rx + ry * ry;
+        bool velMisaligned = false;
+        if (rLenSq >= 1e-4f)
+        {
+            float invR = 1f / MathF.Sqrt(rLenSq);
+            float align = velDir.X * (rx * invR) + velDir.Y * (ry * invR);
+            velMisaligned = align <= LateralMisalignmentCosThreshold;
+        }
+
+        ReadOnlySpan<float> dxs = stackalloc float[] { 1f, 0.70710678f, 0f, -0.70710678f, -1f, -0.70710678f, 0f, 0.70710678f };
+        ReadOnlySpan<float> dys = stackalloc float[] { 0f, 0.70710678f, 1f, 0.70710678f, 0f, -0.70710678f, -1f, -0.70710678f };
+        ReadOnlySpan<float> rimDists = stackalloc float[] { 32f, 48f };
+        Vector3 mins = bot.Mins != Vector3.Zero ? bot.Mins : SpawnSystem.PlayerMins;
+        Vector3 maxs = bot.Maxs != Vector3.Zero ? bot.Maxs : SpawnSystem.PlayerMaxs;
+
+        for (int d = 0; d < 8; d++)
+        {
+            float ux = dxs[d], uy = dys[d];
+            bool headingTowardRim = (velDir.X * ux + velDir.Y * uy) >= 0.35f;
+            if (!velMisaligned && !headingTowardRim)
+                continue;
+
+            for (int ri = 0; ri < rimDists.Length; ri++)
+            {
+                float dist = rimDists[ri];
+                Vector3 probe = new(origin.X + ux * dist, origin.Y + uy * dist, origin.Z);
+
+                if (Api.Services is not null)
+                {
+                    TraceResult wall = Api.Trace.Trace(
+                        origin + new Vector3(0f, 0f, 16f), Vector3.Zero, Vector3.Zero,
+                        probe + new Vector3(0f, 0f, 16f), MoveFilter.NoMonsters, bot);
+                    if (wall.StartSolid || wall.AllSolid
+                        || (wall.Fraction < 0.99f
+                            && (wall.DpHitContents & SuperContents.Sky) == 0
+                            && (wall.DpHitQ3SurfaceFlags & Q3SurfaceFlags.Sky) == 0))
+                    {
+                        break; // solid wall guards this direction
+                    }
+
+                    if (Api.Trace.HasLiquidBrushes)
+                    {
+                        int lpc = Api.Trace.PointLiquidContents(new Vector3(probe.X, probe.Y, ownFloorZ + 4f))
+                            | Api.Trace.PointLiquidContents(new Vector3(probe.X, probe.Y, ownFloorZ - 24f));
+                        if ((lpc & (SuperContents.Lava | SuperContents.Slime)) != 0)
+                            return true;
+                    }
+                }
+
+                if (features is not null
+                    && (features.TryFind(probe, MapFeatureKind.Hurt, out _)
+                        || features.OverlapsHurtBox(probe + mins, probe + maxs)))
+                {
+                    return true;
+                }
+
+                if (field is not null)
+                {
+                    if (!field.TrySampleBelow(probe, out FloorSpan sp))
+                        return true; // missing floor / void rim within 1 cell
+                    if (sp.Has(NavContent.Void | NavContent.Lethal | NavContent.Lava | NavContent.Slime))
+                        return true;
+                    if (ownFloorZ - sp.FloorZ >= 128f)
+                        return true; // sheer drop rim within 1 cell
+                }
+                else if (Api.Services is not null)
+                {
+                    TraceResult down = Api.Trace.Trace(probe, Vector3.Zero, Vector3.Zero,
+                        probe - new Vector3(0f, 0f, 160f), MoveFilter.NoMonsters, bot);
+                    if (down.Fraction >= 1f
+                        || (down.DpHitContents & (SuperContents.Lava | SuperContents.Slime | SuperContents.Sky)) != 0
+                        || (down.DpHitQ3SurfaceFlags & Q3SurfaceFlags.Sky) != 0
+                        || ownFloorZ - down.EndPos.Z >= 128f)
+                    {
+                        return true;
+                    }
+                }
             }
         }
 
@@ -457,7 +578,7 @@ public sealed class NeuralSafetyVerifier
         float peakFloorZ = ownFloorZ;
         float dropThreshold = (slopeOrRampDeparture || nearTouchdownAirborne) ? 128f : 192f;
         ReadOnlySpan<float> flatDists = stackalloc float[] { 48f, 96f, 144f };
-        ReadOnlySpan<float> rampDists = stackalloc float[] { 48f, 96f, 144f, 192f };
+        ReadOnlySpan<float> rampDists = stackalloc float[] { 48f, 96f, 144f, 192f, 224f };
         ReadOnlySpan<float> nearTouchdownDists = stackalloc float[] { 48f, 96f, 144f, 192f, 256f };
         ReadOnlySpan<float> probeDists = nearTouchdownAirborne
             ? nearTouchdownDists
@@ -471,14 +592,17 @@ public sealed class NeuralSafetyVerifier
                 float slopeRise = -(bot.GroundNormal.X * dir.X + bot.GroundNormal.Y * dir.Y) / bot.GroundNormal.Z;
                 if (slopeRise > risePerQu) risePerQu = slopeRise;
             }
-            if (bot.Velocity.Z > 40f)
+            if (bot.Velocity.Z > 30f)
             {
-                float hSpd = xySpeedSq > 100f ? MathF.Sqrt(xySpeedSq) : 180f;
-                float velRise = bot.Velocity.Z / MathF.Max(180f, hSpd);
+                float hSpd = xySpeedSq > 100f ? MathF.Sqrt(xySpeedSq) : 140f;
+                float velRise = bot.Velocity.Z / MathF.Max(140f, hSpd);
                 if (velRise > risePerQu) risePerQu = velRise;
             }
             risePerQu = Math.Clamp(risePerQu, 0f, 0.75f);
         }
+
+        Vector3 mins = bot.Mins != Vector3.Zero ? bot.Mins : SpawnSystem.PlayerMins;
+        Vector3 maxs = bot.Maxs != Vector3.Zero ? bot.Maxs : SpawnSystem.PlayerMaxs;
 
         for (int i = 0; i < probeDists.Length; i++)
         {
@@ -496,20 +620,33 @@ public sealed class NeuralSafetyVerifier
                     origin + new Vector3(0f, 0f, 16f), Vector3.Zero, Vector3.Zero,
                     probe + new Vector3(0f, 0f, 16f), MoveFilter.NoMonsters, bot);
                 if (wall.StartSolid || wall.AllSolid
-                    || (wall.Fraction < 0.99f && (!slopeOrRampDeparture || wall.PlaneNormal.Z < 0.7f)))
+                    || (wall.Fraction < 0.99f
+                        && (wall.DpHitContents & SuperContents.Sky) == 0
+                        && (wall.DpHitQ3SurfaceFlags & Q3SurfaceFlags.Sky) == 0
+                        && (!slopeOrRampDeparture || wall.PlaneNormal.Z < 0.7f)))
                 {
                     break;
                 }
+
+                if (Api.Trace.HasLiquidBrushes)
+                {
+                    int lpc = Api.Trace.PointLiquidContents(probe)
+                        | Api.Trace.PointLiquidContents(new Vector3(probe.X, probe.Y, ownFloorZ - 24f));
+                    if ((lpc & (SuperContents.Lava | SuperContents.Slime)) != 0)
+                        return true;
+                }
             }
 
-            if (features is not null && features.TryFind(probe, MapFeatureKind.Hurt, out _))
+            if (features is not null
+                && (features.TryFind(probe, MapFeatureKind.Hurt, out _)
+                    || features.OverlapsHurtBox(probe + mins, probe + maxs)))
                 return true;
 
             if (field is not null)
             {
                 if (!field.TrySampleBelow(probe, out FloorSpan sp))
                     return true; // missing floor ahead!
-                if (sp.Has(NavContent.Void | NavContent.Lethal))
+                if (sp.Has(NavContent.Void | NavContent.Lethal | NavContent.Lava | NavContent.Slime))
                     return true;
                 if (sp.FloorZ > peakFloorZ && sp.Has(NavContent.Standable))
                     peakFloorZ = sp.FloorZ;
@@ -522,7 +659,7 @@ public sealed class NeuralSafetyVerifier
                 TraceResult down = Api.Trace.Trace(probe, Vector3.Zero, Vector3.Zero,
                     probe - new Vector3(0f, 0f, 256f), MoveFilter.NoMonsters, bot);
                 if (down.Fraction >= 1f
-                    || (down.DpHitContents & (SuperContents.Lava | SuperContents.Sky)) != 0
+                    || (down.DpHitContents & (SuperContents.Lava | SuperContents.Slime | SuperContents.Sky)) != 0
                     || (down.DpHitQ3SurfaceFlags & Q3SurfaceFlags.Sky) != 0)
                 {
                     return true;

@@ -88,6 +88,12 @@ public struct TraversalState
     public bool LastRunwaySafe;
     public bool UnsafeHopCancelled;
     public bool ExcludedProStrafe;
+
+    // Wave 22 W22-F3a/F3b value-type climb recovery & immediate-edge safety fields (zero heap allocations).
+    public bool ClimbRecoveryActive;
+    public bool ClimbRecoveryJump;
+    public Vector3 ClimbRecoveryWorldWish;
+    public bool ImmediateEdgesOrdinaryWalkOrRamp;
 }
 
 /// <summary>
@@ -171,6 +177,10 @@ public static class TraversalController
     public static bool ProStrafeEnabled => Cvars.FloatOr("bot_neural_pro_strafe", 0f) != 0f;
     public static bool ShadowEnabled => Cvars.FloatOr("bot_neural_traversal_shadow", 0f) != 0f;
     public static bool AnyEnabled => GazeEnabled || ProStrafeEnabled || ShadowEnabled;
+    public static bool ClimbRecoveryEnabled => Cvars.FloatOr("bot_neural_climb_recovery", 1f) != 0f;
+    public static bool RampJumpGuardEnabled => Cvars.FloatOr("bot_neural_ramp_jump_guard", 1f) != 0f;
+    public static float MovementWeaponHopVetoMinSpeed =>
+        MathF.Max(0f, Cvars.FloatOr("bot_neural_mw_hop_veto_speed", 320f));
 
     public static void Reset(ref TraversalState state, Player bot)
     {
@@ -237,7 +247,8 @@ public static class TraversalController
         bool isSettledHold,
         bool earlyBrakeActive,
         bool recenterActive,
-        bool excludeProStrafe)
+        bool excludeProStrafe,
+        MapFeatures? features = null)
     {
         using var _prof = Prof.Sample(ProfScopeName);
 
@@ -248,6 +259,10 @@ public static class TraversalController
         state.UnsafeHopCancelled = false;
         state.LastRunwaySafe = false;
         state.ValidatedWeaponGapActive = false;
+        state.ClimbRecoveryActive = false;
+        state.ClimbRecoveryJump = false;
+        state.ClimbRecoveryWorldWish = Vector3.Zero;
+        state.ImmediateEdgesOrdinaryWalkOrRamp = false;
 
         // Detect external perturbations / discontinuities before computing targets.
         bool discontinuity = AdoptExternalViewAndDiscontinuities(ref state, bot, currentView, now);
@@ -323,6 +338,25 @@ public static class TraversalController
         {
             EnterNonTraversal(ref state, TraversalOwnerMode.MovementWeapon, currentView, cancelWeapon: false);
             state.ValidatedWeaponGapActive = validatedGapApproach;
+            // Wave 22 W22-F3b: refresh immediate route edge classification (0 extra raycasts, 0 B allocs)
+            // so MovementWeapon optional-hop safety knows whether the immediate hops are ordinary walk/ramp edges.
+            bool mwStepUp = false, mwGap = false, mwWarp = false;
+            bool mwInspected = intent.Route is not null
+                && intent.Route.InspectImmediateRouteEdges(bot.Origin, maxHops: 6, maxHorizontalDist: 192f,
+                    out mwStepUp, out mwGap, out mwWarp);
+            bool mwRibbonSpecial = false;
+            if (intent.PrecomputedRibbonExtra is { Length: >= 4 } mwExtra
+                && mwExtra[3] >= 0.5f && mwExtra[2] >= 0.45f)
+            {
+                mwRibbonSpecial = true;
+                if (mwExtra[2] >= 0.70f)
+                    mwWarp = true;
+                else
+                    mwGap = true;
+            }
+            state.ImmediateEdgesOrdinaryWalkOrRamp = mwInspected && !mwStepUp && !mwGap && !mwWarp && !mwRibbonSpecial;
+            state.RouteRequiresJumpOrTransit = mwStepUp || mwWarp;
+            state.RouteRequiresGapJump = mwGap;
             return;
         }
 
@@ -454,6 +488,77 @@ public static class TraversalController
             state.StrafeOffset = 0f;
             state.StrafeSide = 0;
             state.SideTicks = 0;
+        }
+
+        // Wave 22 W22-F3a: landing-validated climb-restricted stagnant recovery.
+        // Strictly gated on sustained stagnation (>= 32 decisions) or prolonged no-progress (>= 96 decisions),
+        // no active detour, !StopAtGoal, grounded ordinary traversal without active weapon fire or special
+        // traversal, a connected upward single-cell climb edge (forwardDz > StepHeight) within the next 6
+        // single-cell NavDistanceField successors, AND a 0 B physical landing safety check.
+        if (ProStrafeEnabled
+            && ClimbRecoveryEnabled
+            && !excludeProStrafe
+            && !impulseVeto
+            && newMode == TraversalOwnerMode.OrdinaryTraversal
+            && !intent.DetourActive
+            && !intent.StopAtGoal
+            && intent.Route is not null
+            && field is not null
+            && (intent.StagnantDecisions >= 32 || intent.NoProgressDecisions >= 96)
+            && bot.OnGround
+            && !bot.IsDead
+            && bot.Health > 0f
+            && !action.Attack1
+            && !action.Attack2
+            && bot.WaterLevel == 0
+            && (bot.Flags & EntFlags.WaterJump) == 0
+            && bot.LadderEntity is null
+            && !bot.UsingJetpack
+            && bot.JumpPadCount == 0
+            && !isCombatTracking
+            && !isSettledHold
+            && !earlyBrakeActive
+            && !recenterActive
+            && !hasFinalViewOverride
+            && (features is null || !NavDistanceField.IsInsideValidatedTransit(field, bot.Origin, features))
+            && intent.Route.TryFindUpcomingSingleCellClimbEdge(bot.Origin, maxHops: 6,
+                out int climbHop, out Vector3 climbTargetPos, out _))
+        {
+            Vector3 steerPt = intent.Route.PointAlongRoute(bot.Origin, 64f);
+            Vector3 toSteer = new(steerPt.X - bot.Origin.X, steerPt.Y - bot.Origin.Y, 0f);
+            float steerLenSq = toSteer.LengthSquared();
+            if (steerLenSq < 64f)
+            {
+                toSteer = new Vector3(climbTargetPos.X - bot.Origin.X, climbTargetPos.Y - bot.Origin.Y, 0f);
+                steerLenSq = toSteer.LengthSquared();
+            }
+
+            if (steerLenSq >= 16f)
+            {
+                Vector3 steerDir = toSteer * (1f / MathF.Sqrt(steerLenSq));
+                float cdx = climbTargetPos.X - bot.Origin.X;
+                float cdy = climbTargetPos.Y - bot.Origin.Y;
+                bool imminentClimb = climbHop <= 2 || (cdx * cdx + cdy * cdy <= 72f * 72f);
+
+                if (IsClimbRecoveryLandingSafe(bot, field, features, steerDir, climbTargetPos, imminentClimb))
+                {
+                    state.ClimbRecoveryActive = true;
+                    state.ClimbRecoveryJump = imminentClimb;
+                    state.ClimbRecoveryWorldWish = steerDir;
+                    state.WorldWish = steerDir;
+                    state.CachedMoveMagnitude = 1f;
+                    state.AllowRepeatProjection = true;
+                    state.ProStrafeDecisionEligible = false;
+                    state.StrafeOffset = 0f;
+                    state.StrafeSide = 0;
+                    state.SideTicks = 0;
+                    if (imminentClimb)
+                    {
+                        state.RouteRequiresJumpOrTransit = true;
+                        state.RequiredTransitGraceTicks = RequiredJumpRimGraceTicks;
+                    }
+                }
+            }
         }
     }
 
@@ -673,8 +778,12 @@ public static class TraversalController
         if (!state.RouteRequiresJumpOrTransit && state.RequiredTransitGraceTicks > 0)
             state.RequiredTransitGraceTicks--;
 
+        if (applyStrafe && state.ClimbRecoveryActive && state.ClimbRecoveryJump && bot.OnGround)
+            buttonJump = true;
+
         if (applyStrafe
             && buttonJump
+            && !state.ClimbRecoveryActive
             && !impulseVeto
             && !state.ExcludedProStrafe
             && state.OwnerMode == TraversalOwnerMode.OrdinaryTraversal
@@ -710,10 +819,10 @@ public static class TraversalController
             return;
         }
 
-        Vector3 baseWish = state.WorldWish;
+        Vector3 baseWish = state.ClimbRecoveryActive ? state.ClimbRecoveryWorldWish : state.WorldWish;
         Vector3 selectedWish = baseWish;
 
-        if (tickStrafeCandidate && runwaySafe && !state.UnsafeHopCancelled)
+        if (!state.ClimbRecoveryActive && tickStrafeCandidate && runwaySafe && !state.UnsafeHopCancelled)
         {
             selectedWish = RefineAirWish(ref state, bot, finalView, baseWish, maxSpeed, dt, applyStrafe);
         }
@@ -906,10 +1015,32 @@ public static class TraversalController
             platformUnreachable = nearestNeighborDist >= NavDistanceField.Unreachable;
         }
 
+        bool hasImmediateStepUp = false;
+        bool hasImmediateGap = false;
+        bool hasImmediateWarp = false;
+        bool inspectedImmediate = RampJumpGuardEnabled
+            && !platformUnreachable
+            && !hereUnreachable
+            && intent.Route is not null
+            && intent.Route.InspectImmediateRouteEdges(bot.Origin, maxHops: 8, maxHorizontalDist: 256f,
+                out hasImmediateStepUp, out hasImmediateGap, out hasImmediateWarp);
+
+        state.ImmediateEdgesOrdinaryWalkOrRamp = inspectedImmediate
+            && !hasImmediateStepUp
+            && !hasImmediateGap
+            && !hasImmediateWarp;
+
+        bool corridorStepUp = inspectedImmediate
+            ? (hasImmediateStepUp || hasImmediateWarp)
+            : (intent.CorridorA != Vector3.Zero && intent.CorridorA.Z - bot.Origin.Z > BotNavigation.StepHeight);
+
         bool reqTransitOrClimb = platformUnreachable
             || intent.WeaponCommitActive
-            || (intent.CorridorA != Vector3.Zero && intent.CorridorA.Z - bot.Origin.Z > BotNavigation.StepHeight);
-        bool reqGapJump = false;
+            || corridorStepUp;
+        // When PrecomputedRibbonExtra is provided, ribbon transition classification stays authoritative
+        // for gap jumps (avoiding false gap exemption on flat L-turn corner shortcuts); fall back to
+        // immediate graph edge step > 1 only when no precomputed ribbon metadata is present.
+        bool reqGapJump = intent.PrecomputedRibbonExtra is null && inspectedImmediate && hasImmediateGap;
         bool alignedJumpApproach = false;
 
         if (!reqTransitOrClimb && intent.PrecomputedRibbonExtra is { Length: >= 4 } extra)
@@ -1851,10 +1982,151 @@ public static class TraversalController
         return false;
     }
 
+    /// <summary>
+    /// Wave 22 W22-F3a lightweight 0 B physical landing safety check for climb-restricted stagnant recovery:
+    /// confirms the stepped/jumped climb target (and any non-walled overshoot) is standable and strictly free
+    /// of void, missing floor, lava, slime, lethal spans, and <c>trigger_hurt</c> volumes so timeouts never
+    /// convert into deaths.
+    /// </summary>
+    internal static bool IsClimbRecoveryLandingSafe(
+        Player bot, NavField field, MapFeatures? features,
+        Vector3 steerDir, Vector3 climbTargetPos, bool willJump)
+    {
+        const NavContent FatalMask =
+            NavContent.Void | NavContent.Lethal | NavContent.Lava | NavContent.Slime | NavContent.Harmful;
+
+        Vector3 mins = bot.Mins != Vector3.Zero ? bot.Mins : SpawnSystem.PlayerMins;
+        Vector3 maxs = bot.Maxs != Vector3.Zero ? bot.Maxs : SpawnSystem.PlayerMaxs;
+        float hullH = bot.IsDucked ? 49f : 69f;
+        float botFeetZ = bot.Origin.Z - NavDistanceField.OriginAboveFloor;
+        float targetFeetZ = climbTargetPos.Z - NavDistanceField.OriginAboveFloor;
+
+        // 1. Validate the climb target span itself.
+        if (!field.TrySampleBelow(new Vector3(climbTargetPos.X, climbTargetPos.Y, targetFeetZ + BotNavigation.StepHeight), out FloorSpan targetSpan))
+            return false;
+        if (!targetSpan.Has(NavContent.Standable) || targetSpan.Has(FatalMask))
+            return false;
+        if (targetSpan.Clearance < NavField.MinStandClearance)
+            return false;
+        if (MathF.Abs(targetSpan.FloorZ - targetFeetZ) > BotNavigation.JumpStepHeight)
+            return false;
+
+        if (field.LethalHurtBoxes.Length > 0)
+        {
+            if (field.PointHullOverlapsLethalHurtBox(new Vector3(climbTargetPos.X, climbTargetPos.Y, targetSpan.FloorZ), 16f, hullH))
+                return false;
+            if (field.SweptHullOverlapsLethalHurtBox(
+                    new Vector3(bot.Origin.X, bot.Origin.Y, botFeetZ),
+                    new Vector3(climbTargetPos.X, climbTargetPos.Y, targetSpan.FloorZ),
+                    16f, hullH))
+                return false;
+        }
+
+        if (features is not null)
+        {
+            if (features.TryFind(climbTargetPos, MapFeatureKind.Hurt, out _)
+                || features.OverlapsHurtBox(climbTargetPos + mins, climbTargetPos + maxs)
+                || features.SweptHullOverlapsHurt(bot.Origin, climbTargetPos, mins, maxs))
+            {
+                return false;
+            }
+        }
+
+        // 2. Validate immediate forward step (32 qu along steerDir) if we are still approaching the climb edge.
+        float horizDistToClimbSq = (climbTargetPos.X - bot.Origin.X) * (climbTargetPos.X - bot.Origin.X)
+            + (climbTargetPos.Y - bot.Origin.Y) * (climbTargetPos.Y - bot.Origin.Y);
+        if (horizDistToClimbSq > 40f * 40f)
+        {
+            Vector3 stepPt = new(bot.Origin.X + steerDir.X * 32f, bot.Origin.Y + steerDir.Y * 32f, bot.Origin.Z);
+            if (!field.TrySampleBelow(new Vector3(stepPt.X, stepPt.Y, botFeetZ + BotNavigation.JumpStepHeight), out FloorSpan stepSpan))
+                return false;
+            if (!stepSpan.Has(NavContent.Standable) || stepSpan.Has(FatalMask))
+                return false;
+            if (botFeetZ - stepSpan.FloorZ > 96f)
+                return false;
+            if (features is not null && features.OverlapsHurtBox(stepPt + mins, stepPt + maxs))
+                return false;
+        }
+
+        // 3. Live physical liquid/sky/floor verification at climb target & midpoint (when world traces exist).
+        if (Api.Services is not null)
+        {
+            Vector3 mid = (bot.Origin + climbTargetPos) * 0.5f;
+            int pc = Api.Trace.PointContents(climbTargetPos)
+                | Api.Trace.PointContents(new Vector3(climbTargetPos.X, climbTargetPos.Y, targetSpan.FloorZ + 8f))
+                | Api.Trace.PointContents(mid);
+            if ((pc & (SuperContents.Lava | SuperContents.Slime | SuperContents.Sky)) != 0)
+                return false;
+
+            if (Api.Trace.HasLiquidBrushes)
+            {
+                int lpc = Api.Trace.PointLiquidContents(climbTargetPos)
+                    | Api.Trace.PointLiquidContents(new Vector3(climbTargetPos.X, climbTargetPos.Y, targetSpan.FloorZ + 8f))
+                    | Api.Trace.PointLiquidContents(mid);
+                if ((lpc & (SuperContents.Lava | SuperContents.Slime)) != 0)
+                    return false;
+            }
+
+            TraceResult landDown = Api.Trace.Trace(
+                new Vector3(climbTargetPos.X, climbTargetPos.Y, targetSpan.FloorZ + 24f),
+                Vector3.Zero, Vector3.Zero,
+                new Vector3(climbTargetPos.X, climbTargetPos.Y, targetSpan.FloorZ - 48f),
+                MoveFilter.NoMonsters, bot);
+            if (landDown.Fraction >= 1f
+                || (landDown.DpHitContents & (SuperContents.Lava | SuperContents.Slime | SuperContents.Sky)) != 0
+                || (landDown.DpHitQ3SurfaceFlags & Q3SurfaceFlags.Sky) != 0)
+            {
+                return false;
+            }
+        }
+
+        // 4. Modest overshoot safety (+32 qu past climbTargetPos along steerDir when jumping):
+        //    a solid wall safely catches the jump; an unguarded void/lava/slime/hurt/sheer-drop rejects it.
+        if (willJump)
+        {
+            Vector3 overPt = new(climbTargetPos.X + steerDir.X * 32f, climbTargetPos.Y + steerDir.Y * 32f,
+                targetSpan.FloorZ + NavDistanceField.OriginAboveFloor);
+            bool wallStopsOvershoot = false;
+            if (Api.Services is not null)
+            {
+                TraceResult wall = Api.Trace.Trace(
+                    new Vector3(climbTargetPos.X, climbTargetPos.Y, targetSpan.FloorZ + 24f),
+                    Vector3.Zero, Vector3.Zero,
+                    new Vector3(overPt.X, overPt.Y, targetSpan.FloorZ + 24f),
+                    MoveFilter.NoMonsters, bot);
+                wallStopsOvershoot = wall.StartSolid || wall.AllSolid
+                    || (wall.Fraction < 0.99f
+                        && (wall.DpHitContents & SuperContents.Sky) == 0
+                        && (wall.DpHitQ3SurfaceFlags & Q3SurfaceFlags.Sky) == 0);
+            }
+
+            if (!wallStopsOvershoot)
+            {
+                if (!field.TrySampleBelow(new Vector3(overPt.X, overPt.Y, targetSpan.FloorZ + BotNavigation.StepHeight), out FloorSpan overSpan))
+                    return false;
+                if (!overSpan.Has(NavContent.Standable) || overSpan.Has(FatalMask))
+                    return false;
+                if (targetSpan.FloorZ - overSpan.FloorZ >= 128f)
+                    return false;
+                if (features is not null && features.OverlapsHurtBox(overPt + mins, overPt + maxs))
+                    return false;
+                if (Api.Services is not null && Api.Trace.HasLiquidBrushes
+                    && (Api.Trace.PointLiquidContents(new Vector3(overPt.X, overPt.Y, overSpan.FloorZ + 8f)) & (SuperContents.Lava | SuperContents.Slime)) != 0)
+                    return false;
+            }
+        }
+
+        return true;
+    }
+
     private static void EnterNonTraversal(ref TraversalState state, TraversalOwnerMode mode, Vector3 currentView, bool cancelWeapon)
     {
         state.OwnerMode = mode;
         state.ValidatedWeaponGapActive = false;
+        state.ClimbRecoveryActive = false;
+        state.ClimbRecoveryJump = false;
+        state.ClimbRecoveryWorldWish = Vector3.Zero;
+        state.ImmediateEdgesOrdinaryWalkOrRamp = false;
         state.Active = false;
         state.AllowRepeatProjection = false;
         state.ProStrafeDecisionEligible = false;

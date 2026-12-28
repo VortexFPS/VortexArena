@@ -48,12 +48,13 @@ public sealed class Wave20SafeSetLaunchAndLiquidTests
             "bot_neural_traversal_shadow",
             "bot_neural_failure_replay",
             "bot_neural_auto_reset",
+            "bot_neural_mw_hop_veto_speed",
         };
         foreach (string n in names)
         {
             TrainingEnv.ExtraCvars.Remove(n);
             if (Api.Services is not null)
-                Cvars.Set(n, n == "bot_neural_auto_reset" ? "1" : "0");
+                Cvars.Set(n, n == "bot_neural_auto_reset" ? "1" : (n == "bot_neural_mw_hop_veto_speed" ? "320" : "0"));
         }
     }
 
@@ -516,6 +517,7 @@ public sealed class Wave20SafeSetLaunchAndLiquidTests
             Cvars.Set("bot_neural_pro_strafe", "1");
             Cvars.Set("bot_neural_traversal_gaze", "1");
             Cvars.Set("bot_neural_traversal_shadow", "0");
+            Cvars.Set("bot_neural_mw_hop_veto_speed", "560");
 
             NavField field = NavFieldBaker.Bake(col, "w20f2_mw_veto", NavFieldIo.GeometryHash(col), gw.Services.EntityTable.All);
             var features = new MapFeatures();

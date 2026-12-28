@@ -34,6 +34,9 @@ public sealed class NeuralLocomotor
     /// <summary>True when W18-C effective jump cancellation vetoed a high-confidence unsafe optional speed hop.</summary>
     public bool LastUnsafeHopCancelled => _traversal.UnsafeHopCancelled;
 
+    /// <summary>True when W22-F3a landing-validated climb-restricted stagnant recovery engaged on the most recent decision.</summary>
+    public bool LastClimbRecoveryActive => _traversal.ClimbRecoveryActive;
+
     /// <summary>When true, excludes F4 pro-strafe wish refinement for this agent (e.g. Stage 12 ArrivalHold).</summary>
     public bool ExcludeProStrafe;
 
@@ -418,7 +421,8 @@ public sealed class NeuralLocomotor
                 isSettledHold: isSettledHold,
                 earlyBrakeActive: earlyBrakeActive,
                 recenterActive: recenterActive,
-                excludeProStrafe: ExcludeProStrafe);
+                excludeProStrafe: ExcludeProStrafe,
+                features: features);
 
             float effTickDt = tickDt > 0f ? tickDt : dt;
             bool traversalOwnsView = _traversal.OwnerMode is TraversalOwnerMode.OrdinaryTraversal
@@ -461,6 +465,8 @@ public sealed class NeuralLocomotor
 
             if (_traversal.UnsafeHopCancelled)
                 buttonJump = false;
+            else if (strafeOn && !preserveMasked && _traversal.ClimbRecoveryActive && _traversal.ClimbRecoveryJump && bot.OnGround)
+                buttonJump = true;
         }
         else
         {
@@ -482,10 +488,12 @@ public sealed class NeuralLocomotor
     private static float commonSignedPitch(float pitch) => QMath.NormalizeSignedAngle(pitch);
 
     /// <summary>
-    /// Wave 20 W20-F2: narrow emergency veto for high-speed (&gt; 560 qu/s) chained ordinary hops under
-    /// <see cref="TraversalOwnerMode.MovementWeapon"/> camera ownership when cached <c>obs[588] &lt;= -0.5f</c>.
-    /// Never vetoes actual weapon fire (<c>Attack1</c>/<c>Attack2</c>), validated weapon-gap approaches
-    /// (<see cref="TraversalState.ValidatedWeaponGapActive"/>), low/medium speeds, or validated transits.
+    /// Wave 20 W20-F2 + Wave 22 W22-F3b: cached-channel (<c>obs[588] &lt;= -0.5f</c>) unsafe optional-hop veto
+    /// under <see cref="TraversalOwnerMode.MovementWeapon"/> camera ownership.
+    /// Above 560 qu/s matches W20-F2; between <see cref="TraversalController.MovementWeaponHopVetoMinSpeed"/> and
+    /// 560 qu/s additionally requires <c>!RouteRequiresJumpOrTransit</c>, <c>!RouteRequiresGapJump</c>, and
+    /// verified ordinary single-cell walk/ramp immediate edges (<see cref="TraversalState.ImmediateEdgesOrdinaryWalkOrRamp"/>).
+    /// Never vetoes actual weapon fire (<c>Attack1</c>/<c>Attack2</c>), validated weapon-gap approaches, or validated transits.
     /// Zero extra raycasts and zero heap allocations.
     /// </summary>
     private bool ShouldVetoHighSpeedMovementWeaponHop(
@@ -499,6 +507,8 @@ public sealed class NeuralLocomotor
     {
         if (!strafeOn || !buttonJump || preserveMaskedMove || attackRequested)
             return false;
+        if (_traversal.ExcludedProStrafe)
+            return false;
         if (_traversal.OwnerMode != TraversalOwnerMode.MovementWeapon)
             return false;
         if (_traversal.ValidatedWeaponGapActive)
@@ -509,8 +519,17 @@ public sealed class NeuralLocomotor
         if (!_lastJumpArcUnsafe)
             return false;
         float vx = bot.Velocity.X, vy = bot.Velocity.Y;
-        if (vx * vx + vy * vy <= 560f * 560f)
-            return false;
+        float speedSq = vx * vx + vy * vy;
+        if (speedSq <= 560f * 560f)
+        {
+            float minSpeed = TraversalController.MovementWeaponHopVetoMinSpeed;
+            if (minSpeed >= 560f || speedSq < minSpeed * minSpeed)
+                return false;
+            if (_traversal.RouteRequiresJumpOrTransit
+                || _traversal.RouteRequiresGapJump
+                || !_traversal.ImmediateEdgesOrdinaryWalkOrRamp)
+                return false;
+        }
         if (features is not null && field is not null
             && NavDistanceField.IsInsideValidatedTransit(field, bot.Origin, features))
             return false;

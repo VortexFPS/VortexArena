@@ -375,7 +375,7 @@ public sealed class XonoticParityFeaturesTests : IDisposable
         Assert.False(playback.PendingEvents[1].Reliable);
 
         var entities = new Dictionary<int, NetEntityState>();
-        playback.CopyEntities(entities);
+        playback.CopyEntities(entities, playback.PlayheadSeconds);
         Assert.Equal(2, entities.Count);
         NetEntityState hero = entities[1 + DemoFormat.ReplayPlayerIdOffset];
         Assert.Equal(100f + 9 * 8f, hero.Origin.X, precision: 2);

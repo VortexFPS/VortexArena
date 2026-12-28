@@ -224,7 +224,7 @@ internal static class ResourceDisposer
         List<Resource> ordered = OrderOwnerFirst(all);
         all.Clear();
         int count = 0;
-        ulong deadline = Time.GetTicksMsec() + budgetMsPerFrame;
+        ulong deadline = Time.GetTicksMsec() + budgetMsPerFrame; // capture-audit: async disposal frame-time budget; never changes captured frame output
         for (int i = 0; i < ordered.Count; i++)
         {
             Resource r = ordered[i];
@@ -232,10 +232,10 @@ internal static class ResourceDisposer
                 continue;
             r.Dispose();
             count++;
-            if (Time.GetTicksMsec() < deadline || !GodotObject.IsInstanceValid(tree))
+            if (Time.GetTicksMsec() < deadline || !GodotObject.IsInstanceValid(tree)) // capture-audit: async disposal frame-time budget; never changes captured frame output
                 continue;
             await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
-            deadline = Time.GetTicksMsec() + budgetMsPerFrame;
+            deadline = Time.GetTicksMsec() + budgetMsPerFrame; // capture-audit: async disposal frame-time budget; never changes captured frame output
         }
         onDone?.Invoke(count);
         return count;

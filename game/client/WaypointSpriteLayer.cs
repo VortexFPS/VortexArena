@@ -422,4 +422,5 @@ public partial class WaypointSpriteLayer : Control
         float left = top.X - (building ? fill : width) * 0.5f;
         HudIconAtlas.DrawSolidRect(this, new Rect2(left, top.Y + border, fill, height), new Color(col, col.A * 0.5f));
     }
+
 }

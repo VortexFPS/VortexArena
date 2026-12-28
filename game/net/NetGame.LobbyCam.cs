@@ -56,7 +56,7 @@ public sealed partial class NetGame
         if (_flyFrom is { } fly)
         {
             // The view stays where it was until the server has moved us there.
-            if (Time.GetTicksMsec() < fly.Until && NVec3.Distance(_client!.PredictedOrigin, fly.Eye) > 400f)
+            if (VisualClock.Msec < fly.Until && NVec3.Distance(_client!.PredictedOrigin, fly.Eye) > 400f)
             {
                 PinView(fly.Eye, _viewAngles, null, dt);
                 return true;
@@ -106,7 +106,7 @@ public sealed partial class NetGame
         _lobbyCam.Release();
         ShowLobbyFade(0f);
         _viewAngles = new NVec3(Mathf.Clamp(angles.X, _pitchMinCv, _pitchMaxCv), angles.Y, 0f);
-        _flyFrom = (eye, _viewAngles, Time.GetTicksMsec() + 600);
+        _flyFrom = (eye, _viewAngles, VisualClock.Msec + 600);
         SendStringCommand(string.Create(CultureInfo.InvariantCulture, $"flyto {eye.X:F1} {eye.Y:F1} {eye.Z:F1}"));
         PinView(eye, _viewAngles, null, 0f);
     }

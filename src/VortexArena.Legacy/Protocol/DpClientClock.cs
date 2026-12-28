@@ -52,6 +52,14 @@ public sealed class DpClientClock
     public double BoundTolerance { get; set; } = 0.25;
     /// <summary>cl.movevars_timescale: the server's slowmo.</summary>
     public double TimeScale { get; set; } = 1;
+    /// <summary>
+    /// [T81] The CLIENT's own rate on top of <see cref="TimeScale"/>, for demo playback only: the viewer's
+    /// <c>slowmo</c> / <c>host_timescale</c> times the replay timeline's speed. DarkPlaces scales the client frame by
+    /// host_timescale while a demo plays (that is how Xonotic's demoseeking.cfg fast-forwards); a live connection
+    /// must follow the server's clock, so the owner leaves this at 1 there. Applied after the 0.1 s frame clamp, like
+    /// <see cref="TimeScale"/>, so 4x on a 20 fps frame still moves 0.4 s rather than 0.1 s.
+    /// </summary>
+    public double ClientTimeScale { get; set; } = 1;
     /// <summary>cl.movevars_ticrate, or 0 if unknown (mode 7 aims one tick behind the newest stamp).</summary>
     public double TicRate { get; set; }
     /// <summary>cl_lerpexcess: how far past 1.0 interpolation may extrapolate (cl_main.c CL_LerpPoint).</summary>
@@ -76,6 +84,16 @@ public sealed class DpClientClock
         FrameDelta = _drift = 0;
     }
 
+    /// <summary>
+    /// [T81] Put the clock on <paramref name="time"/> at once, as a demo seek does: the recording is then read up to
+    /// that instant (CL_ReadDemoMessage reads while cl.time has passed the newest stamp), which is exactly what
+    /// linear play had read when its clock got there. Never used on a live connection.
+    /// </summary>
+    public void JumpTo(double time)
+    {
+        if (double.IsFinite(time)) Time = OldTime = time;
+    }
+
     /// <summary>CL_Frame: the clock runs on by one frame. <paramref name="frameTime"/> is wall time,
     /// which the C limits to 0.1 s ("networking assumes at least 10fps") and scales by slowmo.
     /// Pending drift from bounded network sync is slewed smoothly proportional to <paramref name="frameTime"/>
@@ -89,7 +107,8 @@ public sealed class DpClientClock
             FrameDelta = 0;
             return;
         }
-        double baseDelta = Math.Clamp(frameTime, 0, 0.1) * TimeScale;
+        double speedScale = double.IsFinite(ClientTimeScale) && ClientTimeScale > 0 ? ClientTimeScale : 1;
+        double baseDelta = Math.Clamp(frameTime, 0, 0.1) * TimeScale * speedScale;
         double delta = baseDelta;
         if (baseDelta > 0 && _drift != 0 && !Demo)
         {

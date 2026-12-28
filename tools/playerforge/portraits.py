@@ -23,8 +23,10 @@ ROOM = {
     "Scout": (29.0, 21.5),
     "Specter": (29.0, 21.5),
 }
-# High-Vis is worn in a forced colour, and its plates are near white without one: it is shown in lime.
+# High-Vis is worn in a forced colour, and its plates are near white without one: it is shown in lime with lower exposure
+# so the bright armour keeps its panel shading instead of clipping under the default studio exposure (1.25).
 TEAM = {"High-Vis": "a0f000"}
+EXPOSURE = {"High-Vis": 0.9}
 
 
 def names():
@@ -44,7 +46,8 @@ def shots(folder):
     for n in names():
         y, span = ROOM.get(n, (32.0, 21.5))
         team = f" team={TEAM[n]}" if n in TEAM else ""
-        lines.append(f"out={folder}/{slug(n)}.png preset={n.replace(' ', '_')} yaw=24 y={y} span={span} size={SIZE * 3}x{SIZE * 3}{team}")
+        exposure = f" exposure={EXPOSURE[n]}" if n in EXPOSURE else ""
+        lines.append(f"out={folder}/{slug(n)}.png preset={n.replace(' ', '_')} yaw=24 y={y} span={span} size={SIZE * 3}x{SIZE * 3}{team}{exposure}")
     (folder / "shots.txt").write_text("\n".join(lines) + "\n")
 
 

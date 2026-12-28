@@ -214,8 +214,8 @@ public partial class MapMediaCapturer : Node
 
     private async Task<Image> Take(SubViewport view)
     {
-        ulong from = Time.GetTicksMsec();
-        for (int i = 0; i < SettleFrames || Time.GetTicksMsec() - from < SettleMsec; i++)
+        ulong from = Time.GetTicksMsec(); // capture-audit: editor map-thumbnail settle timer; never runs during video capture
+        for (int i = 0; i < SettleFrames || Time.GetTicksMsec() - from < SettleMsec; i++) // capture-audit: editor map-thumbnail settle timer; never runs during video capture
             await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
         await ToSignal(RenderingServer.Singleton, RenderingServer.SignalName.FramePostDraw);
         return view.GetTexture().GetImage() is { } image && !image.IsEmpty() ? image

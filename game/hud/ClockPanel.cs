@@ -20,7 +20,7 @@ public partial class ClockPanel : HudPanel
 
     public override void DriveFrame(double delta)
     {
-        bool show = TimeOn || DateOn;
+        bool show = !VortexArena.Common.Presentation.PresentationDeterminism.Active && (TimeOn || DateOn);
         if (show != Visible)
             Visible = show;
         if (show && NeedsRedraw())
@@ -30,7 +30,7 @@ public partial class ClockPanel : HudPanel
     /// <summary>True once a second, and when a setting or the window changed.</summary>
     public override bool NeedsRedraw()
     {
-        var now = (DateTime.Now.Ticks / TimeSpan.TicksPerSecond, TimeOn, DateOn, RowsBelow(), Size2);
+        var now = (DateTime.Now.Ticks / TimeSpan.TicksPerSecond, TimeOn, DateOn, RowsBelow(), Size2); // capture-audit: wall-clock HUD readout; hidden when PresentationDeterminism.Active
         if (now == _last)
             return false;
         _last = now;
@@ -43,7 +43,7 @@ public partial class ClockPanel : HudPanel
 
     protected override void DrawPanel()
     {
-        DateTime now = DateTime.Now;
+        DateTime now = DateTime.Now; // capture-audit: wall-clock HUD readout; hidden when PresentationDeterminism.Active
         int row = RowsBelow();
         if (TimeOn)
             DrawRow(++row, now.ToString("HH:mm:ss", CultureInfo.InvariantCulture));

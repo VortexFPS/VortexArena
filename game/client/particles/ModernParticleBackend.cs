@@ -202,6 +202,7 @@ public partial class ModernParticleBackend : Node3D
             // in code, so a shader with no bounce branch is collisionless even where colliders are present.
             Layers = ModernCollisionMask,
         };
+        DeterministicParticles.Apply(particles); // [T65] fixed GPU seed under capture
 
         // --- PROCESS material: the custom particles shader, with this block's uniforms -------------------
         var proc = new ShaderMaterial { Shader = ModernParticleShaders.GetProcessShader(procFeat) };

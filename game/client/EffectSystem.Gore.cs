@@ -100,9 +100,9 @@ public sealed partial class EffectSystem
         int rays = (int)MathF.Ceiling(9f * strength);
         for (int i = 0; i < rays; i++)
         {
-            NVec3 way = PointParticleEmitter.RandomVec(System.Random.Shared) * 300f + velocity * 0.5f;
+            NVec3 way = PointParticleEmitter.RandomVec(VortexArena.Common.Presentation.VisualRandom.Effects) * 300f + velocity * 0.5f;
             if (way.LengthSquared() > 1f)
-                Splatter(NVec3.Normalize(way), 220f, 13f + 12f * System.Random.Shared.NextSingle());
+                Splatter(NVec3.Normalize(way), 220f, 13f + 12f * VortexArena.Common.Presentation.VisualRandom.Effects.NextSingle());
         }
 
         void Splatter(NVec3 way, float reach, float size)
@@ -124,6 +124,6 @@ public sealed partial class EffectSystem
     {
         (float r, float g, float b) = GoreEffects.StainRemoval(kind);
         Splats.SplatStain(origin, velocity, normal, size, new Color(r, g, b), alpha,
-            16 + System.Random.Shared.Next(8), wet: true);
+            16 + VortexArena.Common.Presentation.VisualRandom.Effects.Next(8), wet: true);
     }
 }

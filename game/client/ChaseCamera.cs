@@ -2,6 +2,7 @@ using Godot;
 using VortexArena.Common.Framework;   // MoveFilter
 using VortexArena.Common.Math;        // QMath, Coords
 using VortexArena.Common.Services;    // Api, TraceResult, PointContents
+using VortexArena.Net.Camera;           // ChasePlacement, TraceWorldQuery (T77 camera core)
 using VortexArena.Engine.Simulation;  // ChaseCameraRig
 using NVec3 = System.Numerics.Vector3;
 
@@ -23,6 +24,22 @@ namespace VortexArena.Game.Client;
 /// </summary>
 public static class ChaseCamera
 {
+    /// <summary>
+    /// [T77] The world the LIVE chase cams trace against: <see cref="Api.Trace"/>, world-only, with NO warpzone
+    /// recursion — exactly the plain trace these functions always made, so routing them through the shared
+    /// <see cref="ChasePlacement"/> changed no live behaviour.
+    ///
+    /// <para><b>Warpzone gap (documented, not fixed here).</b> QC's View_EventChase uses WarpZone_TraceBox; this does
+    /// not. A pull-back that passes a portal plane keeps sweeping against the geometry on the NEAR side of the
+    /// portal, and FirstPersonView's WarpzoneFixView then carries the camera across the plane. On a portal with
+    /// open space behind its near-side surface the result matches QC; where the near side has a wall right behind
+    /// the portal the camera stops short instead of continuing on the far side. The camera directors (spectator
+    /// Follow, the action camera) use the warpzone-aware <see cref="TraceWorldQuery"/> instead and do not have the
+    /// gap. Switching the live path over is a behaviour change to the player's own death cam and needs its own
+    /// parity check, so it is left for a separate change.</para>
+    /// </summary>
+    private static readonly TraceWorldQuery LivePlainWorld = new(() => Api.Services is null ? null : Api.Trace);
+
     /// <summary>
     /// The smoothed event-chase state the host carries across frames (QC <c>eventchase_current_distance</c> +
     /// <c>eventchase_running</c>). <see cref="Distance"/> is the current (eased) pull-back distance behind the
@@ -170,7 +187,7 @@ public static class ChaseCamera
         state.Running = true;
 
         // QC cl_eventchase_mins/maxs: both the viewoffset ceiling clamp (maxs.z) and the pull-back box use them.
-        (NVec3 mins, NVec3 maxs) = EventChaseSettings.Box(
+        (_, NVec3 maxs) = EventChaseSettings.Box(
             CvarString("cl_eventchase_mins", clientCvars), CvarString("cl_eventchase_maxs", clientCvars));
 
         // QC view.qc:807,812,823-828: the pivot is the raw origin lifted by the view offset, not the eye. The lift
@@ -203,20 +220,10 @@ public static class ChaseCamera
         NVec3 target = pivot - forwardQuake * state.Distance;
 
         // Box-trace from the pivot to the target against the world only (QC WarpZone_TraceBox MOVE_WORLDONLY): a
-        // small box so the camera keeps a little clearance from walls (QC cl_eventchase_mins/maxs).
-        if (Api.Services is not null)
-        {
-            TraceResult tr = Api.Trace.Trace(pivot, mins, maxs, target, MoveFilter.WorldOnly, null);
-            if (tr.StartSolid)
-            {
-                // Camera box started in solid (pivot against a wall): fall back to a line trace (QC behaviour) and
-                // stop just short, lifted off the surface by the box extent.
-                TraceResult lt = Api.Trace.Trace(pivot, NVec3.Zero, NVec3.Zero, target, MoveFilter.WorldOnly, null);
-                return lt.EndPos - forwardQuake * mins.Z;
-            }
-            return tr.EndPos;
-        }
-        return target;
+        // small box so the camera keeps a little clearance from walls (QC cl_eventchase_mins/maxs). The sweep is
+        // the shared T77 primitive (ChasePlacement.PullBack) over a PLAIN world query — see LivePlainWorld for the
+        // warpzone gap this deliberately keeps.
+        return ChasePlacement.PullBack(LivePlainWorld, pivot, target, forwardQuake).EndPos;
     }
 
     /// <summary>QC <c>traceline(start, end, MOVE_NOMONSTERS, NULL)</c> → trace_endpos; world-only line trace.</summary>

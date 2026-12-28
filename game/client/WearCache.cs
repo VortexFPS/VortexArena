@@ -75,7 +75,7 @@ internal static class WearCache
     {
         if (--garment.Users > 0)
             return;
-        garment.Left = Time.GetTicksMsec();
+        garment.Left = Time.GetTicksMsec(); // capture-audit: LRU cache eviction timestamp; does not alter rendered pixels
         while (true)
         {
             Garment? oldest = null;

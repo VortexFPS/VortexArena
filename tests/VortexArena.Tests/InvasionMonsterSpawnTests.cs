@@ -1,3 +1,5 @@
+using System.Collections.Generic;
+using System;
 using System.Numerics;
 using VortexArena.Common;
 using VortexArena.Common.Framework;
@@ -25,7 +27,7 @@ namespace VortexArena.Tests;
 /// nearby player and chases it.
 /// </summary>
 [Collection("GlobalState")]
-public class InvasionMonsterSpawnTests : System.IDisposable
+public class InvasionMonsterSpawnTests : IDisposable
 {
     private const float Gravity = 800f;
 

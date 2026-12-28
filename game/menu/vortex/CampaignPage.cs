@@ -181,7 +181,16 @@ public sealed partial class CampaignPage : VxPage
         float cap = Vx.F(CaptionH), top = x.Size.Y - cap, cy = top + cap * 0.5f;
         x.Cover(Vx.MapThumb(_levels[i].MapName), new Rect2(0f, 0f, x.Size.X, top),
             locked ? new Color(0.3f, 0.32f, 0.35f) : x.Hot || x.Selected ? Colors.White : new Color(0.86f, 0.86f, 0.86f));
-        Vx.Cut(x.GetCanvasItem(), new Rect2(0f, top, x.Size.X, cap), x.Selected ? Vx.Frost : x.Hot ? new Color("2b333e") : new Color("1b212a"), Vx.F(11));
+        var strip = new Rect2(0f, top, x.Size.X, cap);
+        if (x.Selected)
+        {
+            x.PickedBack(strip);
+            Vx.Outline(x, new Rect2(0f, 0f, x.Size.X, top), Vx.Blue, Vx.L(2));
+        }
+        else
+        {
+            Vx.Cut(x.GetCanvasItem(), strip, x.Hot ? new Color("2b333e") : new Color("1b212a"), Vx.F(11));
+        }
         Color ink = locked && !x.Selected ? Vx.A(Vx.Muted, 0.75f) : x.Text;
         x.Icon(Vx.ModeIcon(_levels[i].Gametype), Vx.F(9), cy, 22f, ink);
         x.Put(Vx.F(39), cy, $"{i + 1}. {MapName(i)}", Vx.Face.Semi, 18f, ink, x.Size.X - Vx.F(52));

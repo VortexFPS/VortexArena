@@ -301,11 +301,14 @@ public sealed class WasmModSandbox : IDisposable
     /// </summary>
     public bool DeliverClientEvent(int eventId, ReadOnlySpan<byte> payload)
     {
-        if (State != ModSandboxState.Running || _event is null || _alloc is null || (_capture & ModInputCapture.Keyboard) == 0) return false;
+        if (State != ModSandboxState.Running || _event is null || _alloc is null) return false;
+        bool isKeyboardEvent = eventId is ModAbi.ClientEventKey or ModAbi.ClientEventText;
+        if (isKeyboardEvent && (_capture & ModInputCapture.Keyboard) == 0) return false;
         bool valid = eventId switch
         {
             ModAbi.ClientEventKey => ModKeyboard.IsKeyPayload(payload),
             ModAbi.ClientEventText => ModKeyboard.IsTextPayload(payload),
+            ModAbi.ClientEventReplayTrigger => payload.Length == Marshal.SizeOf<ModReplayTriggerEvent>(),
             _ => false,
         };
         if (!valid || _clientEventsThisFrame >= ModAbi.MaxClientEventsPerFrame) return false;
@@ -333,6 +336,7 @@ public sealed class WasmModSandbox : IDisposable
         {
             if (_alloc is not { } alloc) return false;
             int generation = _keyboardGeneration;
+            bool isKeyboardEvent = eventId is ModAbi.ClientEventKey or ModAbi.ClientEventText;
             if (eventId < 0) budget = (int)Math.Ceiling(remaining.TotalMilliseconds);
             if (!Call(budget, ModAbi.ExportAlloc, (alloc, length), static args => args.alloc(args.length), out pointer)) return false;
             if (pointer <= 0 || (long)pointer + length > _memory.GetLength())
@@ -344,7 +348,7 @@ public sealed class WasmModSandbox : IDisposable
             {
                 // mod_alloc is guest code too. It can give up capture (even reclaim it) or
                 // exhaust the share. Do not put a single byte of the key in memory then.
-                if (generation != _keyboardGeneration) return false;
+                if (isKeyboardEvent && generation != _keyboardGeneration) return false;
                 remaining -= Stopwatch.GetElapsedTime(started);
                 if (remaining <= TimeSpan.Zero) return false;
                 budget = (int)Math.Ceiling(remaining.TotalMilliseconds);
@@ -557,6 +561,16 @@ public sealed class WasmModSandbox : IDisposable
         ["data_list"] = "(i32,i32,i32,i32)->i32",
         ["input_capture"] = "(i32)",
         ["audio_pcm_push"] = "(i32,i32,i32,i32)->i32",
+        // [T75] camera (capability "camera") and local replay time control (capability "replay_control").
+        ["camera_request_director"] = "(i32,i32)->i32",
+        ["camera_set_pose"] = "(i32,i32)->i32",
+        ["camera_release"] = "()->i32",
+        ["demo_seek"] = "(f64)->i32",
+        ["demo_speed"] = "(f32)->i32",
+        ["demo_pause"] = "(i32)->i32",
+        ["demo_step"] = "(i32)->i32",
+        ["demo_at"] = "(f64,i32)->i32",
+        ["demo_at_clear"] = "()->i32",
     };
 
     private void DefineVortexImports()
@@ -603,6 +617,27 @@ public sealed class WasmModSandbox : IDisposable
 
         _linker.DefineFunction(m, "send_to_server", (Caller caller, int ptr, int len) =>
             _host.SendToServer(GuestBytes(caller, ptr, len, Limits.MaxCommandBytes)) ? 1 : 0);
+
+        // [T75] Camera and replay control. The pointers are checked like every other one (a bad one is an ABI
+        // violation and disables the mod); every VALUE problem - a NaN, a name that is not a director, the wrong
+        // moment - is the host's plain 0, because the guest may legitimately not know the client's state yet.
+        _linker.DefineFunction(m, "camera_request_director", (Caller caller, int ptr, int len) =>
+            _host.CameraRequestDirector(GuestString(caller, ptr, len)));
+
+        _linker.DefineFunction(m, "camera_set_pose", (Caller caller, int ptr, int blendMs) =>
+        {
+            ReadOnlySpan<byte> bytes = GuestBytes(caller, ptr, Marshal.SizeOf<ModCameraPose>(), Limits.MaxCommandBytes);
+            ModCameraPose pose = MemoryMarshal.Read<ModCameraPose>(bytes);
+            return _host.CameraSetPose(pose, blendMs);
+        });
+
+        _linker.DefineFunction(m, "camera_release", () => _host.CameraRelease());
+        _linker.DefineFunction(m, "demo_seek", (double seconds) => _host.ReplaySeek(seconds));
+        _linker.DefineFunction(m, "demo_speed", (float speed) => _host.ReplaySetSpeed(speed));
+        _linker.DefineFunction(m, "demo_pause", (int paused) => _host.ReplaySetPaused(paused != 0));
+        _linker.DefineFunction(m, "demo_step", (int ticks) => _host.ReplayStep(ticks));
+        _linker.DefineFunction(m, "demo_at", (double seconds, int tag) => _host.ReplayAt(seconds, tag));
+        _linker.DefineFunction(m, "demo_at_clear", () => _host.ReplayAtClear());
 
         // For the imports below, a pointer range outside guest memory is a violation as everywhere else,
         // but a wrong size or an id the guest does not hold is an answer (0), not a fault.

@@ -5,6 +5,7 @@ using Godot;
 using VortexArena.Common.Services;
 using VortexArena.Engine.Particles;
 using NVec3 = System.Numerics.Vector3;
+using VortexArena.Common.Presentation;
 
 namespace VortexArena.Game.Client.Particles;
 
@@ -85,7 +86,8 @@ public readonly struct ParticleStainEvent
 /// <summary>The faithful CPU particle backend: ParticleSim + MultiMesh renderer behind a spawn facade.</summary>
 public sealed partial class FaithfulParticleBackend : Node3D
 {
-    private readonly ParticleSim _sim = new(new XorShiftParticleRng());
+    // [T65] Draws from the particle visual stream, so a replay seek or a capture reseeds the simulation too.
+    private readonly ParticleSim _sim = new(new VisualParticleRng());
     private readonly ParticleSimRunner _runner;
     private FaithfulParticleRenderer _renderer = null!;
 
@@ -316,6 +318,20 @@ public sealed partial class FaithfulParticleBackend : Node3D
         _sim.Clear();
     }
 
+    /// <summary>
+    /// [T65] <see cref="Clear"/>, and the simulation clock back to zero: a replay discontinuity. The clock is a running
+    /// float sum of frame steps since this backend was made, so its value at a given clip frame (and with it the
+    /// rounding of every particle's spawn and death times) depended on how many frames ran before the capture's seek.
+    /// With no particle alive nothing refers to the old clock, so it can restart from zero, and from the seek on the
+    /// clock is a function of the frames since it.
+    /// </summary>
+    public void ClearAndRestartClock()
+    {
+        Clear();
+        _clientTime = 0f;
+        _sim.RestartClock();
+    }
+
     // ---------------------------------------------------------------------------------------------
     //  EffectInfoEmitter -> ParticleEmitterInfo conversion (field-by-field; enums are cast-compatible
     //  because they share order, ParticleTypes.cs / EffectInfoParticle.cs). Cached per source list.
@@ -434,8 +450,8 @@ public sealed partial class FaithfulParticleBackend : Node3D
             // DP :3033: tex_blooddecal[rand()&7], size · lhrandom(scalemin 1.5, scalemax 2), alpha
             // cl_particles_blood_decal_alpha·768 (saturates). Visual-only rolls — GD randomness keeps the
             // sim's RNG stream untouched (golden-trace parity).
-            tex = 16 + (int)(GD.Randi() & 7);
-            size *= (float)GD.RandRange(1.5, 2.0);
+            tex = 16 + (int)(VisualRandom.Effects.NextUInt() & 7);
+            size *= (float)VisualRandom.Effects.Range(1.5, 2.0);
             alpha = 1f;
         }
 
@@ -554,9 +570,10 @@ public sealed partial class FaithfulParticleBackend : Node3D
             && _runner.PendingParticleEstimate < InlineEstimatedEmitThreshold
             && _lastInlineMs < InlineMaxRecentMs))
         {
-            long inlineStart = System.Diagnostics.Stopwatch.GetTimestamp();
+            long inlineStart = System.Diagnostics.Stopwatch.GetTimestamp(); // capture-audit: inline particle step perf telemetry only
             _runner.Flush();
             long began = VortexArena.Game.Legacy.LegacyPerfLog.Stamp();
+            _runner.SyncRng(); // [T65] a reseed reaches the simulation here, in call order (VisualParticleRng)
             using (VortexArena.Common.Diagnostics.Prof.Sample("particles.sim"))
                 _sim.Update(_clientTime, updateSettings);
             VortexArena.Game.Legacy.LegacyPerfLog.Extra(VortexArena.Game.Legacy.LegacyPerfLog.XParticleSim, began);
@@ -565,7 +582,7 @@ public sealed partial class FaithfulParticleBackend : Node3D
                 _renderer.Sync(_sim.Pool, _sim.HighWater, viewOrigin, viewForward, _clientTime,
                     _packPortalViews.AsSpan(0, _packPortalViewCount), cam);
             VortexArena.Game.Legacy.LegacyPerfLog.Extra(VortexArena.Game.Legacy.LegacyPerfLog.XParticleSync, began);
-            _lastInlineMs = System.Diagnostics.Stopwatch.GetElapsedTime(inlineStart).TotalMilliseconds;
+            _lastInlineMs = System.Diagnostics.Stopwatch.GetElapsedTime(inlineStart).TotalMilliseconds; // capture-audit: inline particle step perf telemetry only
             return;
         }
         _lastInlineMs = 0.0;

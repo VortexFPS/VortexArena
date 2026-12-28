@@ -1251,6 +1251,13 @@ public partial class PlayerModel : Node3D
                 if (!first && pushed[i] == local)
                     continue;
                 pushed[i] = local;
+                // Blended bone matrices can carry shear. Skeleton3D decomposes a pose
+                // into rotation and scale, so give it perpendicular axes while retaining
+                // the original axis lengths and handedness.
+                Basis basis = local.Basis;
+                Basis axes = basis.Orthonormalized();
+                local.Basis = new Basis(axes.Column0 * basis.Column0.Length(),
+                    axes.Column1 * basis.Column1.Length(), axes.Column2 * basis.Column2.Length());
                 _skeleton.SetBonePose(i, local);
             }
         }

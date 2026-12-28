@@ -142,7 +142,52 @@ public class ServerTableContrastTests
         Assert.Contains(pattern, script);
         Assert.Equal(ForgeCatalog.HighVis, Assert.Single(Regex.Matches(design, pattern)).Groups[1].Value);
         Assert.Contains($"\"{ForgeCatalog.HighVis}\": \"a0f000\"", script);
+        Assert.Contains($"\"{ForgeCatalog.HighVis}\": ", script.Split("EXPOSURE =")[1]);
+        Assert.Contains("exposure=", script);
         Assert.Contains(".replace(\"-\", \"\")", script);   // highvis.webp, not high-vis.webp
         Assert.True(File.Exists(Path.Combine(TestPaths.CorePk3Dir, "forge", "portraits", ForgeBuiltins.Slug(ForgeCatalog.HighVis) + ".webp")));
+
+        string shoot = File.ReadAllText(Path.Combine(TestPaths.RepoRoot, "game", "menu", "vortex", "forge", "ForgeShoot.cs"));
+        string stage = File.ReadAllText(Path.Combine(TestPaths.RepoRoot, "game", "menu", "vortex", "forge", "ForgeStage.cs"));
+        Assert.Contains("_stage.Exposure = Number(\"exposure\", ForgeStage.DefaultExposure);", shoot);
+        Assert.Contains("public const float DefaultExposure =", stage);
+        Assert.Contains("public float Exposure", stage);
+    }
+
+    [Fact]
+    public void ProfileButtonAndTileCaptionsUseDarkPickedGround()
+    {
+        string menu = Source("VortexMenu.cs");
+        int profileStart = menu.IndexOf("private Control BuildProfile()", StringComparison.Ordinal);
+        int profileEnd = menu.IndexOf("private void BuildSubTabs()", profileStart, StringComparison.Ordinal);
+        string profile = menu[profileStart..profileEnd];
+        Assert.Contains("if (x.Selected) x.PickedBack();", profile);
+        Assert.DoesNotContain("Vx.Frost, Vx.F(12)", profile);
+        Assert.DoesNotContain("Vx.MutedInk", profile);
+
+        string host = Source("HostPage.cs");
+        string mapTile = host[host.IndexOf("class MapTile", StringComparison.Ordinal)..];
+        Assert.Contains("PickedBack(strip);", mapTile);
+        Assert.DoesNotContain("Selected ? Vx.Frost", mapTile);
+        Assert.Contains("x.PickedBack(strip);", Source("CampaignPage.cs"));
+        Assert.DoesNotContain("x.Selected ? Vx.Frost", Source("CampaignPage.cs"));
+        Assert.Contains("VxPaint.Picked(x, strip);", Source("ProfilePage.cs"));
+        Assert.DoesNotContain("on ? Vx.Frost", Source("ProfilePage.cs"));
+        Assert.Contains("x.PickedBack(strip);", Source("ScreenshotsPage.cs"));
+        Assert.DoesNotContain("x.Selected ? Vx.Frost", Source("ScreenshotsPage.cs"));
+
+        string servers = Source("VxServers.cs");
+        Assert.Contains("public static Color PingColor(int ping)", servers);
+        Assert.DoesNotContain("onLight", servers);
+    }
+
+    [Fact]
+    public void SurfaceOverrideCallersGuardNullMeshAndSurfaceCount()
+    {
+        string warp = File.ReadAllText(Path.Combine(TestPaths.RepoRoot, "game", "client", "WarpzoneModels.cs"));
+        string dlight = File.ReadAllText(Path.Combine(TestPaths.RepoRoot, "game", "client", "DpDynamicLightBuffer.cs"));
+        Assert.Contains("source.Mesh is { } mesh && GodotObject.IsInstanceValid(mesh) ? mesh.GetSurfaceCount() : 0", warp);
+        Assert.Contains("private static int SafeSurfaceOverrideLimit(MeshInstance3D node)", dlight);
+        Assert.Contains("SafeSurfaceOverrideLimit(node)", dlight);
     }
 }

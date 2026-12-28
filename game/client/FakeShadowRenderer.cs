@@ -152,7 +152,11 @@ public sealed partial class FakeShadowRenderer : Node3D
         // On render frames between sim ticks where the active frustums (main pose/projection + portals/water)
         // have not changed and no drop is due for revalidation, the MultiMesh output is bit-for-bit identical.
         float simTime = Api.Services.Clock.Time;
-        long now = System.Diagnostics.Stopwatch.GetTimestamp();
+        // [T65] The drop cache's lifetime runs on the capture clock under video capture (which frame re-traces a
+        // shadow must not depend on render speed).
+        long now = VortexArena.Common.Presentation.PresentationDeterminism.Active
+            ? (long)(VisualClock.Seconds * System.Diagnostics.Stopwatch.Frequency) // capture-audit: ticks scale for the capture clock (VisualClock) under capture
+            : System.Diagnostics.Stopwatch.GetTimestamp(); // capture-audit: live play only: the drop cache clock
         bool frustumReady = CameraFrustumCache.Valid;
         ulong frustumSig = frustumReady ? CameraFrustumCache.ActiveFrustumsSignature : 0UL;
         if (simTime == _lastSimTime
@@ -290,7 +294,7 @@ public sealed partial class FakeShadowRenderer : Node3D
 
     private readonly Dictionary<int, Drop> _drops = new();
     private VortexArena.Formats.Bsp.LightGridData? _lastGrid;
-    private static readonly long DropLifetime = System.Diagnostics.Stopwatch.Frequency / 2;
+    private static readonly long DropLifetime = System.Diagnostics.Stopwatch.Frequency / 2; // capture-audit: a duration constant (ticks per half second), not a read
 
     /// <summary>Optional gate-free static-world tracer (from <c>CollisionWorld.ShareForThread()</c>) so
     /// <see cref="MoveFilter.WorldOnly"/> ground drops never contend with the server sim's <c>ConcurrencyGate</c>.
@@ -520,7 +524,7 @@ public sealed partial class FakeShadowRenderer : Node3D
     /// <summary>Pre-compile the fake-shadow blob shader off the main load path.</summary>
     internal static void PrimeShader()
     {
-        Shader s = _shader ??= new Shader { Code = BlobShaderCode };
+        Shader s = _shader ??= new Shader { Code = BlobShaderCode }; // capture-shader-time: BlobShaderCode reads no TIME builtin
         using var mat = new ShaderMaterial { Shader = s };
         mat.SetShaderParameter("blob_tex", default);
     }
@@ -529,7 +533,7 @@ public sealed partial class FakeShadowRenderer : Node3D
     /// so <see cref="GpuWarmPass"/> compiles its Vulkan PSO during load.</summary>
     public static MultiMeshInstance3D BuildWarmupInstance()
     {
-        _shader ??= new Shader { Code = BlobShaderCode };
+        _shader ??= new Shader { Code = BlobShaderCode }; // capture-shader-time: BlobShaderCode reads no TIME builtin
         var mat = new ShaderMaterial { Shader = _shader };
         mat.SetShaderParameter("blob_tex", BlobTexture());
         var mm = new MultiMesh
@@ -559,7 +563,7 @@ public sealed partial class FakeShadowRenderer : Node3D
     {
         if (_sharedMat is not null)
             return _sharedMat;
-        _shader ??= new Shader { Code = BlobShaderCode };
+        _shader ??= new Shader { Code = BlobShaderCode }; // capture-shader-time: BlobShaderCode reads no TIME builtin
         var mat = new ShaderMaterial { Shader = _shader };
         mat.SetShaderParameter("blob_tex", BlobTexture());
         return _sharedMat = mat;

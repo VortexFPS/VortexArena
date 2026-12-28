@@ -391,7 +391,7 @@ public sealed partial class GodotLegacyPresentation
             return;
         }
         _soundsThisFrame = 0;
-        if (!_listenerOverridden) _listenerTransform = _camera.Transform;
+        if (VortexArena.Legacy.Replay.LegacyCameraView.ListenerAtCamera(_listenerOverridden, CameraOverridden)) _listenerTransform = _camera.Transform;   // [T81] a director's camera hears
         _listener.Transform = _listenerTransform;
         if (!_listener.IsCurrent()) _listener.MakeCurrent();
 

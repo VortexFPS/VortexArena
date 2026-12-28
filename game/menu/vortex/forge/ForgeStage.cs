@@ -68,6 +68,19 @@ internal sealed partial class ForgeStage : SubViewportContainer
         set => _frame = Mathf.Clamp(value, 0, Frames - 1);
     }
 
+    public const float DefaultExposure = 1.25f;
+
+    /// <summary>Studio camera tonemap exposure; batch captures can lower it so bright armour keeps panel detail.</summary>
+    public float Exposure
+    {
+        get => _env is not null && IsInstanceValid(_env) ? _env.TonemapExposure : DefaultExposure;
+        set
+        {
+            if (_env is not null && IsInstanceValid(_env))
+                _env.TonemapExposure = Mathf.Clamp(value, 0.1f, 4f);
+        }
+    }
+
     private static Shader? _floorShader;
     private MeshInstance3D? _floor;
     private Environment? _env;
@@ -98,7 +111,7 @@ internal sealed partial class ForgeStage : SubViewportContainer
             ReflectedLightSource = Environment.ReflectionSource.Sky,
             // Keeps paint at its own hue where light is strong; the sharper curves turn blue coats electric.
             TonemapMode = Environment.ToneMapper.Agx,
-            TonemapExposure = 1.25f,
+            TonemapExposure = DefaultExposure,
             SsaoEnabled = true,
             SsaoRadius = 2.2f,
             SsaoIntensity = 1.5f,

@@ -89,7 +89,7 @@ public partial class ClientWorld
     // automatic channel: with no entity to key on, a "single" channel would cut unrelated sounds short.
     private bool DpStartSound(string bare, NVec3 origin, float volume, float attenuation, int channel, int sourceNetId, float pitch)
     {
-        if (_dpFocusGuard.ShouldSuppress(bare, Time.GetTicksMsec() / 1000.0, isLooping: false))
+        if (_dpFocusGuard.ShouldSuppress(bare, Time.GetTicksMsec() / 1000.0, isLooping: false)) // capture-audit: OS window focus-mute guard; capture disables idle-mute
             return true;
         if (DpNative.Bank(AudioLoader) is not { } bank) return false;
         // Not in the mounted game data: the engine-node path may still know it as a project resource.
@@ -134,6 +134,14 @@ public partial class ClientWorld
         return true;
     }
 
+    /// <summary>[T76] Replay ClearTransients on DarkPlaces' mixer: stop the world's dynamic sounds (one-shots and
+    /// entity loops) and forget the loop keys; static map speakers and local (HUD) sounds keep playing.</summary>
+    private void DpClearTransients()
+    {
+        DpSound().StopGameSounds();
+        _dpLoops.Clear();
+    }
+
     private void DpStopSound(int netId, int channel)
     {
         DpSound().StopSound(netId, channel > 0 ? channel : 1);
@@ -173,7 +181,7 @@ public partial class ClientWorld
 
     /// <summary>True while one-shot and announcer sounds are being suppressed (muted unfocused/minimized or
     /// draining a refocus/catch-up burst). Read by <see cref="VortexArena.Game.Hud.HudNotifications"/>.</summary>
-    public bool IsAudioSuppressingOneShots => _dpFocusGuard.IsSuppressingOneShots(Time.GetTicksMsec() / 1000.0);
+    public bool IsAudioSuppressingOneShots => _dpFocusGuard.IsSuppressingOneShots(Time.GetTicksMsec() / 1000.0); // capture-audit: OS window focus-mute guard; capture disables idle-mute
 
     /// <summary>True while idle-mute currently blocks mixer output.</summary>
     public bool IsAudioBlocked => _dpFocusGuard.IsBlocked;
@@ -207,7 +215,7 @@ public partial class ClientWorld
     /// </summary>
     public bool BeginAudioFrame(double frameDeltaSeconds)
     {
-        double now = Time.GetTicksMsec() / 1000.0;
+        double now = Time.GetTicksMsec() / 1000.0; // capture-audit: OS window focus-mute guard; capture disables idle-mute
         bool flush = _dpFocusGuard.UpdateFocus(_dpWindowFocused, _dpWindowMinimized, RefreshMuteIdleCvar(), now, s_dpNoIdleMute);
         flush |= _dpFocusGuard.BeginFrame(now, frameDeltaSeconds);
         if (DpNative.Active)
@@ -226,20 +234,20 @@ public partial class ClientWorld
         if (what == NotificationWMWindowFocusOut || what == NotificationApplicationFocusOut)
         {
             _dpWindowFocused = false;
-            ApplyFocusState(Time.GetTicksMsec() / 1000.0);
+            ApplyFocusState(Time.GetTicksMsec() / 1000.0); // capture-audit: OS window focus-mute guard; capture disables idle-mute
         }
         else if (what == NotificationWMWindowFocusIn || what == NotificationApplicationFocusIn)
         {
             _dpWindowFocused = true;
             _dpWindowMinimized = false;
-            ApplyFocusState(Time.GetTicksMsec() / 1000.0);
+            ApplyFocusState(Time.GetTicksMsec() / 1000.0); // capture-audit: OS window focus-mute guard; capture disables idle-mute
         }
         else if (what == NotificationWMSizeChanged)
         {
             if (GetWindow() is { } w)
             {
                 _dpWindowMinimized = w.Mode == Window.ModeEnum.Minimized;
-                ApplyFocusState(Time.GetTicksMsec() / 1000.0);
+                ApplyFocusState(Time.GetTicksMsec() / 1000.0); // capture-audit: OS window focus-mute guard; capture disables idle-mute
             }
         }
     }
@@ -254,7 +262,7 @@ public partial class ClientWorld
         DpNative.ReadSettings();
         _dpWorld!.Local = DpLocalNetId();
         // snd_mutewhenidle: 1 = silent while the window is not the active one, 2 = only while minimised.
-        double now = Time.GetTicksMsec() / 1000.0;
+        double now = Time.GetTicksMsec() / 1000.0; // capture-audit: OS window focus-mute guard; capture disables idle-mute
         bool flush = _dpFocusGuard.UpdateFocus(_dpWindowFocused, _dpWindowMinimized, RefreshMuteIdleCvar(), now, s_dpNoIdleMute);
         audio.SetBlocked(_dpFocusGuard.IsBlocked);
         if (flush)
@@ -284,7 +292,7 @@ public partial class ClientWorld
             _dpLoopScratch.Clear();
             foreach (var kv in _dpLoops)
             {
-                kv.Value.SilentTime += delta;
+                kv.Value.SilentTime += delta * ClientRenderTime.LoopKeepaliveScale; // [T78] see ClientRenderTime
                 if (kv.Value.SilentTime > LoopKeepaliveTimeout) _dpLoopScratch.Add(kv.Key);
             }
             foreach (var key in _dpLoopScratch) DpStopSound(key.netId, key.channel);

@@ -163,6 +163,15 @@ public sealed class BitWriter
         BinaryPrimitives.WriteUInt16LittleEndian(_buffer.AsSpan(offset, 2), (ushort)value);
     }
 
+    /// <summary>[T78 recorder gaps] Overwrite the little-endian float at <paramref name="offset"/> (already written), the
+    /// float twin of <see cref="PatchUShortAt"/>: a replay rebases recorded times inside a block it copied into a reused
+    /// writer instead of allocating a copy per viewer. No-op outside the written region.</summary>
+    public void PatchFloatAt(int offset, float value)
+    {
+        if (offset < 0 || offset + 4 > _length) return;
+        BinaryPrimitives.WriteSingleLittleEndian(_buffer.AsSpan(offset, 4), value);
+    }
+
     /// <summary>Write a bool as one byte (0/1).</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void WriteBool(bool b) => WriteByte(b ? 1 : 0);

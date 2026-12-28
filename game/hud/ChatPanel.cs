@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using Godot;
+using VortexArena.Common.Hud;
 using VortexArena.Common.Services;
 using VortexArena.Engine.Console;
 using VortexArena.Engine.Simulation;
@@ -48,15 +49,9 @@ public partial class ChatPanel : HudPanel
     /// <summary>Seconds after leaving maximized chat before manual scroll offset resets to bottom (QC <c>chat.qc</c>).</summary>
     private const double ScrollResetDelay = 3.0;
 
-    private sealed class Line
-    {
-        public string Text = "";
-        public double Time;
-        public bool MentionsMe;
-    }
-
-    private readonly List<Line> _lines = new();
-    private double _now;
+    // Oldest first, newest last (we render bottom-up so the newest sits at the panel's bottom edge). [T78] The store
+    // (ordering of backdated replay lines, the recorded tag, expiry) is the Godot-free ChatLineLog.
+    private readonly ChatLineLog _lines = new(MaxStored);
 
     // Maximized chat scrollback state (+con_chat_maximize / U key).
     private float _scrollRows;
@@ -64,13 +59,27 @@ public partial class ChatPanel : HudPanel
     private bool _wasMaximized;
     private bool _wasMapVote;
 
+    /// <summary>QC <c>con_chattime</c> (engine cvar): seconds before a line fades; 0 = infinite. Read live.</summary>
+    private float ChatTime => CurrentChatTime;
+
+    /// <summary>Rebuild even partially faded lines. Zero retains the unlimited-history setting.</summary>
+    internal static float CurrentRebuildWindow
+    {
+        get
+        {
+            float hold = CurrentChatTime;
+            return hold > 0f ? hold + FadeTime : hold;
+        }
+    }
+
+    public static float CurrentChatTime => GlobalF("con_chattime", DefaultChatTime);
+
     /// <summary>Set by <see cref="Hud"/> each frame from <c>MapVote.Visible</c> so chat clamps cleanly below the ballot.</summary>
     public bool MapVoteActive { get; set; }
 
     /// <summary>True while <c>+con_chat_maximize</c> (<c>_con_chat_maximized 1</c>) is active.</summary>
     public bool IsMaximized => GlobalF("_con_chat_maximized", 0f) != 0f;
 
-    private float ChatTime => GlobalF("con_chattime", DefaultChatTime);
     private float ChatSize => GlobalF("con_chatsize", DefaultChatSize);
 
     /// <summary>QC <c>con_chatsound</c>: whether incoming chat messages play the talk/talk2 sound.</summary>
@@ -93,11 +102,26 @@ public partial class ChatPanel : HudPanel
         QueueRedraw();
     }
 
-    /// <summary>Push one chat line into the history (strips DarkPlaces control prefixes defensively).
-    /// <paramref name="mentionsMe"/>: the line calls for the local player and gets a tinted band.</summary>
-    public void AddLine(string text, bool mentionsMe = false)
+    /// <summary>
+    /// Push one chat line into the history (QC the engine's chat ring, fed by <c>Cmd_AddCommand("chat")</c> /
+    /// the <c>chat</c> notification path). The text may carry Xonotic <c>^N</c> color codes (e.g. a
+    /// team-colored sender name, the spectator channel prefix). Empty input is ignored. The line fades out
+    /// after <c>con_chattime</c> and is dropped; the panel self-blanks once the ring is empty.
+    /// <paramref name="mentionsMe"/>: the line calls for the local player and gets a tinted band.
+    /// </summary>
+    public void AddLine(string text, bool mentionsMe = false) => AddLine(text, 0.0, recorded: false, mentionsMe: mentionsMe);
+
+    /// <summary>
+    /// [T78] Push a line that was said <paramref name="ageSeconds"/> ago (a demo seek's rebuild window re-adds the
+    /// recorded chat of the last seconds, each line as far into its fade as it was on first playback), optionally
+    /// tagged as <paramref name="recorded"/> demo chat so <see cref="ClearRecorded"/> can drop exactly those.
+    /// Lines stay in arrival order; a rebuild arrives oldest first, after the seek cleared the recorded ones.
+    /// </summary>
+    public void AddLine(string text, double ageSeconds, bool recorded, bool mentionsMe = false)
     {
         if (string.IsNullOrEmpty(text)) return;
+        _addAge = double.IsFinite(ageSeconds) ? System.Math.Max(0.0, ageSeconds) : 0.0;
+        _addRecorded = recorded;
 
         bool added = false;
         if (text.IndexOf('\n') < 0)
@@ -114,8 +138,7 @@ public partial class ChatPanel : HudPanel
 
         if (!added) return;
 
-        if (_lines.Count > MaxStored)
-            _lines.RemoveRange(0, _lines.Count - MaxStored);
+        _lines.Trim();
 
         QueueRedraw();
     }
@@ -127,17 +150,30 @@ public partial class ChatPanel : HudPanel
         if (cleaned.Length == 0) return false;
         if (cleaned.Length > MaxLineChars)
             cleaned = cleaned.Substring(0, MaxLineChars);
-        _lines.Add(new Line { Text = cleaned, Time = _now, MentionsMe = mentionsMe });
+        // Kept time-ordered by the log: a backdated rebuild line goes in after
+        // the last line that is not newer than it, which for an ordinary line (age 0) is the end.
+        _lines.Add(cleaned, _addAge, _addRecorded, mentionsMe);
         return true;
     }
 
-    /// <summary>Drop every chat line (e.g. on disconnect / map change).</summary>
+    // [T78] The age / recorded tag of the AddLine call in progress (TryAddRow stamps every row it splits off).
+    private double _addAge;
+    private bool _addRecorded;
+
+    /// <summary>[T78] Drop only the recorded demo chat (a replay seek: the recorded lines belong to the old instant;
+    /// the replay session's own prints — someone typing in the replay, join notices — do not).</summary>
+    public void ClearRecorded()
+    {
+        if (_lines.ClearRecorded())
+            QueueRedraw();
+    }
+
+    /// <summary>Drop every chat line (e.g. on disconnect / map change). The panel then draws nothing.</summary>
     public void ClearAll()
     {
         _scrollRows = 0f;
-        if (_lines.Count == 0) return;
-        _lines.Clear();
-        QueueRedraw();
+        if (_lines.Clear())
+            QueueRedraw();
     }
 
     /// <summary>Holding <c>+con_chat_maximize</c> forces chat visible even if <c>hud_panel_chat</c> is 0 (QC <c>chat.qc</c>).</summary>
@@ -155,8 +191,8 @@ public partial class ChatPanel : HudPanel
         if (_lines.Count == 0) return false;
         float life = ChatTime;
         if (life <= 0f) return true;
-        double cutoff = _now - (life + FadeTime);
-        return _lines[^1].Time > cutoff;
+        double cutoff = _lines.Now - (life + FadeTime);
+        return _lines[_lines.Count - 1].Time > cutoff;
     }
 
     private float _nrFgA = -1f, _nrBgA = -1f;
@@ -197,8 +233,8 @@ public partial class ChatPanel : HudPanel
         float life = ChatTime;
         if (life > 0f)
         {
-            double fadeStart = _now - life;
-            double fadeEnd = _now - (life + FadeTime);
+            double fadeStart = _lines.Now - life;
+            double fadeEnd = _lines.Now - (life + FadeTime);
             for (int i = _lines.Count - 1; i >= 0; i--)
             {
                 double t = _lines[i].Time;
@@ -213,16 +249,15 @@ public partial class ChatPanel : HudPanel
 
     public override void DriveFrame(double delta)
     {
-        if (double.IsFinite(delta) && delta > 0)
-            _now += delta;
+        _lines.Advance(delta);
 
         bool max = IsMaximized;
         bool vote = MapVoteActive;
 
         // Track maximize exit so scroll offset resets 3s after releasing U (QC chat.qc).
         if (_wasMaximized && !max)
-            _maximizedClosedAt = _now;
-        if (!max && _scrollRows > 0f && _now - _maximizedClosedAt >= ScrollResetDelay)
+            _maximizedClosedAt = _lines.Now;
+        if (!max && _scrollRows > 0f && _lines.Now - _maximizedClosedAt >= ScrollResetDelay)
             _scrollRows = 0f;
 
         if (max != _wasMaximized || vote != _wasMapVote)
@@ -421,7 +456,7 @@ public partial class ChatPanel : HudPanel
         var visualRows = new List<(string Text, float Alpha, bool MentionsMe)>(Math.Min(MaxStored * 2, 256));
         for (int i = 0; i < _lines.Count; i++)
         {
-            Line ln = _lines[i];
+            ChatLineLog.Line ln = _lines[i];
             float a = maximized ? Mathf.Max(0.85f, LiveFgAlpha) : LineAlpha(ln, life);
             if (a <= 0.01f) continue;
 
@@ -459,12 +494,12 @@ public partial class ChatPanel : HudPanel
         }
     }
 
-    private float LineAlpha(Line ln, float life)
+    private float LineAlpha(in ChatLineLog.Line ln, float life)
     {
         float a = 1f;
         if (life > 0f)
         {
-            double age = _now - ln.Time;
+            double age = _lines.Now - ln.Time;
             if (age >= life)
                 a = Mathf.Clamp(1f - (float)(age - life) / FadeTime, 0f, 1f);
         }

@@ -549,10 +549,12 @@ public sealed partial class ProfilePage : VxPage
         float cap = Vx.F(CaptionH), top = x.Size.Y - cap;
         x.DrawRect(new Rect2(0f, 0f, x.Size.X, top), Vx.Light(on ? 0.2f : x.Hot ? 0.15f : 0.07f));
         PaintPortrait(x, new Rect2(0f, 0f, x.Size.X, top), it.ImageBase, it.Title, on || x.Hot ? 1f : 0.82f);
-        Vx.Cut(x.GetCanvasItem(), new Rect2(0f, top, x.Size.X, cap), on ? Vx.Frost : x.Hot ? Vx.Light(0.26f) : new Color("1b212a"), Vx.F(11));
-        x.Put(Vx.F(12), top + cap * 0.5f, it.Title, Vx.Face.Semi, 19f, on ? Vx.Ink : Vx.Frost, x.Size.X - Vx.F(24));
+        var strip = new Rect2(0f, top, x.Size.X, cap);
+        if (on) VxPaint.Picked(x, strip);
+        else Vx.Cut(x.GetCanvasItem(), strip, x.Hot ? Vx.Light(0.26f) : new Color("1b212a"), Vx.F(11));
+        x.Put(Vx.F(12), top + cap * 0.5f, it.Title, Vx.Face.Semi, 19f, Vx.Frost, x.Size.X - Vx.F(24));
         if (!on) return;
-        Vx.Outline(x, new Rect2(0f, 0f, x.Size.X, top), Vx.Frost, Vx.L(2));
+        Vx.Outline(x, new Rect2(0f, 0f, x.Size.X, top), Vx.Blue, Vx.L(2));
         VxPaint.Chip(x, Vx.F(8), Vx.F(20), Localization.Tr("Active"), VxPaint.Tone.Cyan);
     }
 

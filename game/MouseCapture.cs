@@ -79,6 +79,23 @@ public static class MouseCapture
         }
     }
 
+    private static bool _overlayWantsCursor;
+
+    /// <summary>
+    /// Transient developer/utility modal override (e.g. <see cref="Client.ScreenshotCommentPrompt"/>): frees the
+    /// OS pointer while the overlay is open and restores capture cleanly as soon as it closes.
+    /// </summary>
+    public static bool OverlayWantsCursor
+    {
+        get => _overlayWantsCursor;
+        set
+        {
+            if (_overlayWantsCursor == value) return;
+            _overlayWantsCursor = value;
+            Apply();
+        }
+    }
+
     /// <summary>Feed a window-focus edge (from <see cref="Shell._Notification"/>). Re-applies the mode so the
     /// grab is dropped the moment focus leaves and restored when it returns.</summary>
     public static void SetFocused(bool focused)
@@ -113,7 +130,7 @@ public static class MouseCapture
         // "not focused" is enough to free the pointer. The live checks also cover a background launch, where
         // want-capture can be requested before any focus edge has been delivered.
         bool focused = _focused && WindowReallyFocused();
-        Input.MouseModeEnum target = _wantCapture && !_hudEditorWantsCursor && !_menuWantsCursor && focused
+        Input.MouseModeEnum target = _wantCapture && !_hudEditorWantsCursor && !_menuWantsCursor && !_overlayWantsCursor && focused
             ? Input.MouseModeEnum.Captured
             : Input.MouseModeEnum.Visible;
         if (Input.MouseMode != target)

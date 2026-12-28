@@ -402,7 +402,7 @@ public partial class ScoreboardPanel
         return l <= 0.3f ? new Color(c.R, c.G, c.B) : new Color(c.R * 0.3f / l, c.G * 0.3f / l, c.B * 0.3f / l);
     }
 
-    private static readonly Color DarkRed = new("b3261e"), DarkGreen = new("12733f"), DarkAmber = new("8a5200"), TeamPink = new("ff7ad1");
+    private static readonly Color DarkRed = new("b3261e"), DarkGreen = new("12733f"), DarkAmber = new("8a5200");
 
     private (Color, Color) PingTone(int ping) =>
         ping <= 0 || ping < CvarF("ping_medium", 80f) ? (Vx.Muted, Vx.MutedInk)
@@ -470,9 +470,13 @@ public partial class ScoreboardPanel
 
     // ------------------------------------------------------------------------------------------------- header
 
+    /// <summary>Who won, once the match is over and this look has been drawn; otherwise empty.</summary>
+    public string ResultText { get; private set; } = "";
+
     private void BuildHeader()
     {
         _won = false;
+        ResultText = "";
         _standing = _standingNote = "";
         string mode = GametypeName.Length > 0 ? GametypeName : Title;
         _title = _sheetKey.Ui == 2 ? Localization.Tr("Choose a team") : Localization.Tr(mode);
@@ -507,7 +511,7 @@ public partial class ScoreboardPanel
                     if (t.Team == order[0]) t.Players += "   ·   " + string.Format(Localization.Tr(MatchIntermission ? "won by {0}" : "leads by {0}"), ahead);
             if (!MatchIntermission) return;
             _won = order.Count < 2 || _teamScores.GetValueOrDefault(order[0]) != _teamScores.GetValueOrDefault(order[1]);
-            _title = _won ? string.Format(Localization.Tr("{0} team wins"), Localization.Tr(Teams.Name(order[0]))) : Localization.Tr("Draw");
+            _title = ResultText = _won ? string.Format(Localization.Tr("{0} team wins"), Localization.Tr(Teams.Name(order[0]))) : Localization.Tr("Draw");
             return;
         }
 
@@ -518,7 +522,7 @@ public partial class ScoreboardPanel
         if (MatchIntermission)
         {
             _won = !counts || best != second;
-            _title = !_won ? Localization.Tr("Draw") : me == 0 ? Localization.Tr("You win") : string.Format(Localization.Tr("{0} wins"), HudText.Strip(_rows[0].Name));
+            _title = ResultText = !_won ? Localization.Tr("Draw") : me == 0 ? Localization.Tr("You win") : string.Format(Localization.Tr("{0} wins"), HudText.Strip(_rows[0].Name));
         }
         if (me < 0 || best == 0) return;
         _standing = string.Format(Localization.Tr("You are {0} of {1}"), Ordinal(me + 1), _rows.Count);
@@ -921,22 +925,8 @@ public partial class ScoreboardPanel
         if (_standingExtra > 0f) DrawStrip(band.Position.X + _standingExtra, band.Position.Y, false);
     }
 
-    private static Color TeamTone(int team) => team switch
-    {
-        Teams.Red => Vx.Red, Teams.Blue => Vx.BlueTeam, Teams.Yellow => Vx.Amber, Teams.Pink => TeamPink, _ => Vx.Muted,
-    };
-
-    // Each team has a shape as well as a colour.
-    private void DrawTeamMark(int team, Vector2 c, float r, Color tone)
-    {
-        switch (team)
-        {
-            case Teams.Red: DrawColoredPolygon(new[] { c + new Vector2(0f, -r), c + new Vector2(r, 0f), c + new Vector2(0f, r), c + new Vector2(-r, 0f) }, tone); break;
-            case Teams.Blue: DrawCircle(c, r * 0.86f, tone, true, -1f, true); break;
-            case Teams.Yellow: DrawColoredPolygon(new[] { c + new Vector2(0f, -r), c + new Vector2(r, r * 0.8f), c + new Vector2(-r, r * 0.8f) }, tone); break;
-            case Teams.Pink: DrawRect(new Rect2(c - new Vector2(r, r) * 0.8f, new Vector2(r, r) * 1.6f), tone); break;
-        }
-    }
+    private static Color TeamTone(int team) => VxPaint.TeamTone(team);
+    private void DrawTeamMark(int team, Vector2 c, float r, Color tone) => VxPaint.TeamMark(this, team, c, r, tone);
 
     private void DrawTable(Table t, Vector2 at)
     {

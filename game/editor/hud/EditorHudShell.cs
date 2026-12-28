@@ -958,7 +958,24 @@ public sealed partial class EditorHudShell : CanvasLayer
 
             if (argv.Count > 1)
             {
-                string query = string.Join(' ', argv, 1, argv.Count - 1);
+                string verb = argv[1].Trim().ToLowerInvariant();
+                if (argv.Count == 2 && verb is "close" or "hide" or "0" or "off")
+                {
+                    shell.CloseCommandFinder();
+                    return;
+                }
+                if (argv.Count == 2 && verb is "open" or "show" or "1" or "on")
+                {
+                    shell.OpenCommandFinder();
+                    return;
+                }
+                if (argv.Count == 2 && verb is "toggle")
+                {
+                    shell.ToggleCommandFinder();
+                    return;
+                }
+
+                string query = string.Join(' ', argv.Skip(1));
                 shell.OpenCommandFinder(query);
             }
             else
@@ -1369,7 +1386,8 @@ public sealed partial class EditorHudShell : CanvasLayer
 
         Cursor.HoldToFree = holdToFree;
 
-        float clampedScale = EditorHudStyle.ClampScale(hudScale);
+        Vector2 vpSize = GetViewport()?.GetVisibleRect().Size ?? Vector2.Zero;
+        float clampedScale = EditorHudStyle.FitScaleForViewport(hudScale, vpSize);
         bool highContrast = Menu.MenuState.Cvars is { } ac && ac.Has(EditorCvarRegistry.CvarHighContrast)
             && ac.GetFloat(EditorCvarRegistry.CvarHighContrast) != 0f;
         bool altAxis = Menu.MenuState.Cvars is { } ax && ax.Has(EditorCvarRegistry.CvarAltAxisColors)
@@ -1548,6 +1566,7 @@ public sealed partial class EditorHudShell : CanvasLayer
         float jobTop = IsDecorateActive ? EditorDecorateWorkspace.StepPanelTopOffsetPx + 6f : EditorTopBar.BaseHeight + 44f;
         _jobs.OffsetTop = EditorHudStyle.Px(jobTop, _hudScale)
             + (_toastStack.Visible ? _toastStack.Size.Y + 4 : 0);
+        _tourCard.UpdateLayout(vpSize, IsBlocksActive);
         _tourCard.SyncVisibility(active, _suppressCursorPill, PointerVisible);
 
         if (_browserDialog is { IsOpen: true })
@@ -1646,6 +1665,13 @@ public sealed partial class EditorHudShell : CanvasLayer
         if (_findReplaceDialog is { IsOpen: true }) _findReplaceDialog.Close();
         if (_browserDialog is { IsOpen: true }) _browserDialog.Close();
         EnsureCommandFinder().Open(initialQuery);
+    }
+
+    /// <summary>Close the modal Command Finder if open.</summary>
+    public void CloseCommandFinder()
+    {
+        if (_commandFinder.IsOpen)
+            _commandFinder.Close();
     }
 
     /// <summary>Toggle the modal Command Finder open or closed.</summary>
@@ -2528,9 +2554,14 @@ public sealed partial class EditorHudShell : CanvasLayer
             {
                 panel.Visible = _hudPanelsVisible && !hideFlyChrome && _shapeBuilderCard.IsCardActive;
             }
-            else if (ReferenceEquals(panel, _topBar) || ReferenceEquals(panel, _statusBar))
+            else if (ReferenceEquals(panel, _topBar))
             {
                 panel.Visible = _hudPanelsVisible;
+            }
+            else if (ReferenceEquals(panel, _statusBar))
+            {
+                // Radiant owns its own single full-width bottom status bar (Mockup 04); hide the shared bar there.
+                panel.Visible = _hudPanelsVisible && !radiant;
             }
             else if (ReferenceEquals(panel, ToolRail)
                      || (ToolRail is not null && ReferenceEquals(panel, ToolRail.DescriptionPanel))

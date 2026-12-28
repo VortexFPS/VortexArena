@@ -17,6 +17,11 @@ public static class MapVotePictures
         // MapVote_AddVotable checks at most four directories and selects the first when none has art.
         for (int i = 0; i < System.Math.Min(candidates.Count, 4); ++i)
         {
+            // The wide previews live under "maps" and stand in front of the small picture there.
+            if (candidates[i] == "maps")
+                foreach (string wide in MapPreviewPaths.Wide(name))
+                    if (exists(wide))
+                        return wide;
             string picture = $"{candidates[i]}/{name}";
             if (exists(picture))
                 return picture;

@@ -48,12 +48,13 @@ public static class BspWarpzoneViews
     public static Dictionary<int, WarpzoneCamera.Pose> StaticCameras(
         BspData bsp, MapEntityFilter.GametypeContext gametype) => StaticCameras(WarpzoneMap.From(bsp), gametype);
 
+    /// <param name="gametype">The mode whose entities spawn; null keeps those of every mode.</param>
     public static Dictionary<int, WarpzoneCamera.Pose> StaticCameras(
-        WarpzoneMap map, MapEntityFilter.GametypeContext gametype)
+        WarpzoneMap map, MapEntityFilter.GametypeContext? gametype)
     {
         ArgumentNullException.ThrowIfNull(map);
         var entities = map.EmbeddedEntities
-            .Where(entity => MapEntityFilter.ShouldKeepEntity(entity, gametype)).ToArray();
+            .Where(entity => gametype is not { } mode || MapEntityFilter.ShouldKeepEntity(entity, mode)).ToArray();
         var targets = entities.ToLookup(entity => Field(entity, "targetname"), StringComparer.Ordinal);
         var cameras = new Dictionary<int, WarpzoneCamera.Pose>();
         foreach (var entity in entities)
@@ -78,12 +79,14 @@ public static class BspWarpzoneViews
     public static WarpzoneManager StaticZones(BspData bsp, MapEntityFilter.GametypeContext gametype,
         ISurfaceService surfaces) => StaticZones(WarpzoneMap.From(bsp), gametype, surfaces);
 
-    public static WarpzoneManager StaticZones(WarpzoneMap map, MapEntityFilter.GametypeContext gametype,
+    /// <param name="gametype">The mode whose entities spawn; null keeps those of every mode.</param>
+    public static WarpzoneManager StaticZones(WarpzoneMap map, MapEntityFilter.GametypeContext? gametype,
         ISurfaceService surfaces)
     {
         ArgumentNullException.ThrowIfNull(map);
         var manager = new WarpzoneManager();
-        var entities = map.Entities.Where(entity => MapEntityFilter.ShouldKeepEntity(entity, gametype)).ToArray();
+        var entities = map.Entities
+            .Where(entity => gametype is not { } mode || MapEntityFilter.ShouldKeepEntity(entity, mode)).ToArray();
         var zones = entities.Where(entity => Field(entity, "classname") == "trigger_warpzone").ToArray();
         var zonesByName = zones.ToLookup(entity => Field(entity, "targetname"), StringComparer.Ordinal);
         var zonesByTarget = zones.ToLookup(entity => Field(entity, "target"), StringComparer.Ordinal);

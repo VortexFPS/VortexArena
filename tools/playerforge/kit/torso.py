@@ -47,7 +47,16 @@ PLATES = {
         "abdomen_tie": "spine_upper",
     },
     "vesper": {"abdomen_lame0": "spine4", "abdomen_lame1": "spine_high", "abdomen_spear": "spine1", "abdomen_bone": "spine_base"},
-    "cipher": {"abdomen_lame0": "spine_high", "abdomen_lame1": "spine_middle", "abdomen_lame2": "spine1", "abdomen_claw": "spine4", "collar_neck_ram": "neck"},
+    "cipher": {
+        "abdomen_front0": "spine_high",
+        "abdomen_front1": "spine_middle",
+        "abdomen_front2": "spine_base",
+        "abdomen_lame0": "spine_high",
+        "abdomen_lame1": "spine_middle",
+        "abdomen_lame2": "spine1",
+        "abdomen_claw": "spine4",
+        "collar_neck_ram": "neck",
+    },
     "wisp": {
         "abdomen_lame0": "spine_upper",
         "abdomen_lame1": "spine_middle",

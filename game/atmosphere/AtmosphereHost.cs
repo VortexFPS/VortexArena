@@ -116,9 +116,15 @@ public sealed partial class AtmosphereHost : Node3D
         _worker = null;
         _loading?.Drop();
         _loading = null;
-        if (_look is not null && _env is not null && IsInstanceValid(_env) && ReferenceEquals(_env.Sky, _look.Sky))
+        if (_env is not null && IsInstanceValid(_env)
+            && ((_look is not null && ReferenceEquals(_env.Sky, _look.Sky))
+                || (_wrapped is not null && ReferenceEquals(_env.Sky, _wrapped.Sky))))
             _env.Sky = _original;
         Show(null);
+        _wrapped?.Dispose();
+        _wrapped = null;
+        _reading = null;
+        _original = null;
         foreach ((SkyLook old, _) in _retired)
             old.Dispose();
         _retired.Clear();
@@ -246,7 +252,11 @@ public sealed partial class AtmosphereHost : Node3D
         {
             _original = now;
             _originalKnown = true;
-            _wrapped = null;
+            if (_wrapped is not null)
+            {
+                _retired.Add((_wrapped, 3));
+                _wrapped = null;
+            }
             _reading = null;
         }
         else if (!_originalKnown && now is not null && !SkyLook.IsOurs(now))

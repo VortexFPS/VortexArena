@@ -40,9 +40,6 @@ public partial class NadeOrbRenderer : Node3D
     /// <summary>Reused snapshot for <see cref="ActiveOrbs"/> so the per-frame 2D flash query never allocates.</summary>
     private readonly List<(NVec3 Origin, float Radius, Color Color, float Alpha)> _activeBuffer = new();
 
-    /// <summary>Soft round glow sprite texture for the additive-sprite fallback — shared across orbs.</summary>
-    private static ImageTexture? _glowTexture;
-
     public Func<string, Node3D?>? ModelFactory { get; set; }
     public Func<string, Texture2D?>? TextureFactory { get; set; }
     public Func<float>? ServerTime { get; set; }
@@ -166,7 +163,7 @@ public partial class NadeOrbRenderer : Node3D
 
     public void TickFrame(double delta)
     {
-        Process((float)delta);
+        Process(ClientRenderTime.ScaleDelta((float)delta));
     }
 
     /// <summary>Advance every orb's position follow, scale-up, fade and spin (call once per frame).</summary>
@@ -239,23 +236,8 @@ public partial class NadeOrbRenderer : Node3D
     // =================================================================================================
 
     /// <summary>The additive-glow fallback body when the sphere model is absent (headless / asset-less runs).</summary>
-    private static Sprite3D BuildGlowSprite(Color tint)
-    {
-        return new Sprite3D
-        {
-            Name = "Glow",
-            Texture = _glowTexture ??= MakeGlowTexture(),
-            Modulate = new Color(tint.R, tint.G, tint.B, 1f),
-            Billboard = BaseMaterial3D.BillboardModeEnum.Enabled,
-            Shaded = false,
-            DoubleSided = true,
-            // A unit pixel-size: with the orb scale (~radius) applied the billboard covers the orb footprint.
-            PixelSize = 1f,
-            NoDepthTest = false,
-            AlphaCut = SpriteBase3D.AlphaCutMode.Disabled,
-            TextureFilter = BaseMaterial3D.TextureFilterEnum.Linear,
-        };
-    }
+    /// <remarks>A unit pixel size: with the orb's scale (about its radius) the billboard covers the orb's footprint.</remarks>
+    private static Sprite3D BuildGlowSprite(Color tint) => GlowSprite.Create(new Color(tint.R, tint.G, tint.B, 1f), pixelSize: 1f);
 
     private static void SetColor(Orb o)
     {
@@ -288,29 +270,6 @@ public partial class NadeOrbRenderer : Node3D
         if (c.X <= 0f && c.Y <= 0f && c.Z <= 0f)
             return Colors.White;
         return new Color(c.X, c.Y, c.Z, 1f);
-    }
-
-    /// <summary>Build a soft round glow texture for the fallback sprite (radial alpha falloff).</summary>
-    private static ImageTexture MakeGlowTexture()
-    {
-        const int size = 32;
-        var rgba = new byte[size * size * 4];
-        float c = (size - 1) * 0.5f;
-        for (int y = 0; y < size; y++)
-        for (int x = 0; x < size; x++)
-        {
-            float dx = (x - c) / c, dy = (y - c) / c;
-            float d = Mathf.Sqrt(dx * dx + dy * dy);
-            float a = Mathf.Clamp(1f - d, 0f, 1f);
-            a *= a; // sharpen the core
-            int idx = (y * size + x) * 4;
-            rgba[idx] = 255;
-            rgba[idx + 1] = 255;
-            rgba[idx + 2] = 255;
-            rgba[idx + 3] = (byte)Math.Clamp((int)MathF.Round(a * 255f), 0, 255);
-        }
-        var img = Image.CreateFromData(size, size, false, Image.Format.Rgba8, rgba);
-        return ImageTexture.CreateFromImage(img);
     }
 
     /// <summary>Presence link for an orb entity (so the sim can reach its node, like EntityNode).</summary>

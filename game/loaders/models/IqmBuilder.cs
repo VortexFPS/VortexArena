@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
+using System.Runtime.InteropServices;
 using Godot;
 using VortexArena.Common.Diagnostics;
 using VortexArena.Engine.Simulation;
@@ -124,6 +126,8 @@ public static class IqmBuilder
         public PreparedSurface[]? PreparedSurfaces;
         /// <summary>The same model with fewer triangles, finest first: see <see cref="Coarser"/>.</summary>
         public PreparedSurface[][]? PreparedCoarser;
+        /// <summary>The same model in pieces, for when the player bursts: see <see cref="Severed"/>.</summary>
+        public Engine.Rendering.GorePartMesh[]? PreparedSevered;
         public ArrayMesh? Mesh;
         public Skin? Skin;
     }
@@ -215,6 +219,27 @@ public static class IqmBuilder
     /// surfaces, materials and bones, so a mesh instance can switch between them. Null when it has none.</summary>
     internal static ArrayMesh[]? Coarser(Mesh? mesh)
         => mesh is not null && _coarser.TryGetValue(mesh, out ArrayMesh[]? all) ? all : null;
+
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Mesh, SeveredBody[]> _severed = new();
+
+    /// <summary>The pieces a shared player mesh comes apart into, with its own materials. Null when it has none.</summary>
+    internal static SeveredBody[]? Severed(Mesh? mesh)
+        => mesh is not null && _severed.TryGetValue(mesh, out SeveredBody[]? all) ? all : null;
+
+    /// <summary>Every body that can come apart now, for the pass that draws each material once before play.</summary>
+    internal static IEnumerable<SeveredBody[]> AllSevered() => _severed.Select(pair => pair.Value);
+
+    /// <summary>OFF-THREAD-SAFE: cut a player model into limbs. Null when it is not a body.</summary>
+    internal static Engine.Rendering.GorePartMesh[]? PrepareSevered(IqmData iqm, PreparedSurface[] surfaces)
+    {
+        if (surfaces.Length == 0 || Array.Exists(surfaces, s => s.Bones is null || s.Weights is null))
+            return null;
+        static SN.Vector3[] Plain(Vector3[] from) => MemoryMarshal.Cast<Vector3, SN.Vector3>(from).ToArray();
+        var sources = Array.ConvertAll(surfaces, s => new Engine.Rendering.GoreSource(Plain(s.Positions), Plain(s.Normals),
+            MemoryMarshal.Cast<Vector2, SN.Vector2>(s.Uvs).ToArray(), s.Bones!, s.Weights!, s.Indices, s.Tangents));
+        return Engine.Rendering.GoreMeshBuilder.Build(sources,
+            Array.ConvertAll(iqm.Joints, j => j.Name), Array.ConvertAll(iqm.Joints, j => j.Parent));
+    }
 
     private static void AccumulateUsedBones(int[]? bones, float[]? weights, bool[]? used, ref bool anyWeighted)
     {
@@ -311,6 +336,12 @@ public static class IqmBuilder
                         MarkShared(m);
                     _coarser.AddOrUpdate(shared.Mesh, built);
                     shared.PreparedCoarser = null;
+                }
+                if (shared.PreparedSevered is { } pieces)
+                {
+                    using (Prof.Sample("iqm.mesh"))
+                        _severed.AddOrUpdate(shared.Mesh, SeveredBody.Build(pieces, shared.Mesh));
+                    shared.PreparedSevered = null;
                 }
             }
         }
@@ -532,7 +563,7 @@ public static class IqmBuilder
 
     private static float[]? ForgeTangents(IqmData iqm, int first, int count)
     {
-        if (iqm.Comment != Formats.Forge.ForgeMesh.Signature || iqm.Tangents is not { } source)
+        if (!iqm.Comment.StartsWith(Formats.Forge.ForgeMesh.Signature, StringComparison.Ordinal) || iqm.Tangents is not { } source)
             return null;
         var values = new float[count * 4];
         for (int i = 0; i < count; i++)
@@ -699,7 +730,8 @@ public static class IqmBuilder
         }
 
         // Renormalize so the four weights sum to exactly 1 (IQM stores ~255 total but rounding leaves slack;
-        // Godot does not renormalize for us). If all-zero (degenerate), pin to the first listed bone.
+        // Godot does not renormalize for us). IqmReader gives every vertex of a mesh some weight, so all-zero can
+        // only come from data made another way: pin it to the first listed bone.
         if (sum > 1e-6f)
         {
             float inv = 1f / sum;

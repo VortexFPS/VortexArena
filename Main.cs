@@ -176,6 +176,22 @@ public partial class Main : Node
                 if (msc >= 0 && msc + 1 < args.Length) shell.MenuStageCaptureDir = args[msc + 1];
                 if (msd >= 0 && msd + 1 < args.Length) shell.MenuStageDefFile = args[msd + 1];
             }
+            // `--capture-map-media <map> --capture-out <dir> [--capture-preview] [--capture-minimap]`: take the map's
+            // 1080p preview and its minimap from above, and quit (docs/MAP-MEDIA-PIPELINE.md).
+            int cmm = Array.IndexOf(args, "--capture-map-media");
+            if (cmm >= 0)
+            {
+                int cmo = Array.IndexOf(args, "--capture-out");
+                bool preview = Array.IndexOf(args, "--capture-preview") >= 0, minimap = Array.IndexOf(args, "--capture-minimap") >= 0;
+                shell.BootMapMedia = new MapMediaCapturer
+                {
+                    Name = "MapMediaCapturer",
+                    Map = cmm + 1 < args.Length && !args[cmm + 1].StartsWith("--") ? args[cmm + 1] : "",
+                    OutDir = cmo >= 0 && cmo + 1 < args.Length ? args[cmo + 1] : "",
+                    Preview = preview || !minimap,
+                    Minimap = minimap || !preview,
+                };
+            }
             // `--playdemo <path>` boots straight into a demo replay (a ReplayMode listen server + free-fly
             // observer), bypassing the menu — the .xgd path is an OS path or a user://[demos/] relative name.
             int pd = Array.IndexOf(args, "--playdemo");

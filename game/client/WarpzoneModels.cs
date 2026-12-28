@@ -62,7 +62,10 @@ internal sealed class WarpzoneModels
         else
         {
             copy.MaterialOverride = null;
-            int surfCount = source.Mesh?.GetSurfaceCount() ?? 0;
+            int surfCount = source.Mesh is { } srcMesh && GodotObject.IsInstanceValid(srcMesh) ? srcMesh.GetSurfaceCount() : 0;
+            int sourceLimit = System.Math.Min(surfCount, source.GetSurfaceOverrideMaterialCount());
+            int copySurfCount = copy.Mesh is { } copyMesh && GodotObject.IsInstanceValid(copyMesh) ? copyMesh.GetSurfaceCount() : 0;
+            int copyLimit = System.Math.Min(copySurfCount, copy.GetSurfaceOverrideMaterialCount());
             for (int i = 0; i < surfCount; i++)
             {
                 Material? orig = saved.OrigSurfaces is not null && i < saved.OrigSurfaces.Length ? saved.OrigSurfaces[i] : null;
@@ -70,10 +73,10 @@ internal sealed class WarpzoneModels
                 ShaderMaterial? warpMat = WarpVariantFor(eff);
                 if (warpMat is not null)
                 {
-                    source.SetSurfaceOverrideMaterial(i, warpMat);
-                    copy.SetSurfaceOverrideMaterial(i, warpMat);
+                    if (i < sourceLimit) source.SetSurfaceOverrideMaterial(i, warpMat);
+                    if (i < copyLimit) copy.SetSurfaceOverrideMaterial(i, warpMat);
                 }
-                else
+                else if (i < copyLimit)
                 {
                     copy.SetSurfaceOverrideMaterial(i, orig);
                 }
@@ -137,7 +140,8 @@ internal sealed class WarpzoneModels
                     source.MaterialOverride = saved.OrigOverride;
                     if (saved.OrigSurfaces is not null)
                     {
-                        int count = System.Math.Min(saved.OrigSurfaces.Length, source.GetSurfaceOverrideMaterialCount());
+                        int meshSurfaces = source.Mesh is { } mesh && GodotObject.IsInstanceValid(mesh) ? mesh.GetSurfaceCount() : 0;
+                        int count = System.Math.Min(saved.OrigSurfaces.Length, System.Math.Min(source.GetSurfaceOverrideMaterialCount(), meshSurfaces));
                         for (int i = 0; i < count; i++)
                             source.SetSurfaceOverrideMaterial(i, saved.OrigSurfaces[i]);
                     }

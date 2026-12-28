@@ -122,6 +122,8 @@ public sealed class TeamKeepaway : GameType
         TeamGame = true;
     }
 
+    public override bool IsHiddenInMenu => true;
+
     /// <summary>The single world ball entity (QC keepawayball edict), or null (headless).</summary>
     public Entity? BallEntity { get; private set; }
 

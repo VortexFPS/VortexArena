@@ -50,10 +50,12 @@ public readonly struct StainEvent
     public readonly bool IsBlood;
     public readonly bool Projected;     // true = no precomputed hit surface (immediate stain) -> host raycasts
     public readonly float MaxDist;      // projected-form ray reach (DP originjitter[0]); 0 = host default
+    public readonly Vector3 Normal;     // the hit surface's normal when there was a hit (Dir may be the velocity); else zero
 
     public StainEvent(Vector3 org, Vector3 dir, byte r, byte g, byte b, float size, float alpha, int texNum,
-        bool isBlood, bool projected = false, float maxDist = 0f)
+        bool isBlood, bool projected = false, float maxDist = 0f, Vector3 normal = default)
     {
+        Normal = normal;
         Org = org; Dir = dir; ColorR = r; ColorG = g; ColorB = b; Size = size; Alpha = alpha; TexNum = texNum;
         IsBlood = isBlood; Projected = projected; MaxDist = maxDist;
     }
@@ -952,7 +954,7 @@ public sealed partial class ParticleSim
                                     // :2999: a = 0xFFFFFF ^ staincolor — the COMPLEMENT is the INVMOD removal.
                                     OnStain?.Invoke(new StainEvent(p.Org, decaldir,
                                         (byte)(255 - p.StainColorR), (byte)(255 - p.StainColorG), (byte)(255 - p.StainColorB),
-                                        p.StainSize, p.StainAlpha, p.StainTexNum, p.TypeIndex == ParticleType.Blood));
+                                        p.StainSize, p.StainAlpha, p.StainTexNum, p.TypeIndex == ParticleType.Blood, normal: tr.PlaneNormal));
                                 }
 
                                 if (p.TypeIndex == ParticleType.Blood)
@@ -963,7 +965,7 @@ public sealed partial class ParticleSim
                                         // :3033: the blood decal renders INVMOD on the PARTICLE's raw color
                                         // (the 0xA8FFFF family = "remove green/blue" → reads dark red).
                                         OnStain?.Invoke(new StainEvent(p.Org, decaldir,
-                                            p.ColorR, p.ColorG, p.ColorB, p.Size, p.Alpha, -1, true));
+                                            p.ColorR, p.ColorG, p.ColorB, p.Size, p.Alpha, -1, true, normal: tr.PlaneNormal));
                                     }
                                     Kill(ref p, i); continue;
                                 }

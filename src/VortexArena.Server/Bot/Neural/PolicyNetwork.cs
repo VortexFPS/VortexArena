@@ -180,6 +180,14 @@ public sealed class PolicyNetwork
         int trunkOutSize, Layer gruIh, Layer gruHh, Layer headLayer, int gruHidden, bool skipConcat,
         float[] obsMean, float[] obsStd, float[] obsInvStd, string label)
     {
+        if (!NeuralLayoutDescriptor.IsSupportedV2Contract(inputSize, layoutFingerprint))
+            throw new ArgumentException(
+                $"Unsupported v2 observation contract: input_size={inputSize}, layout_fingerprint=0x{layoutFingerprint:x16}. " +
+                $"Expected {NeuralObservation.Size} (0x{NeuralLayoutDescriptor.CurrentFingerprint:x16}), " +
+                $"{NeuralObservation.V2Size} (0x{NeuralLayoutDescriptor.V2Fingerprint:x16}), or " +
+                $"{NeuralObservation.LegacySize} (0x{NeuralLayoutDescriptor.LegacyFingerprint:x16}).",
+                nameof(inputSize));
+
         _layers = trunkLayers;
         _gruIh = gruIh;
         _gruHh = gruHh;
@@ -1081,10 +1089,25 @@ public sealed class PolicyNetwork
         string label = labelLen == 0 ? "" : Encoding.UTF8.GetString(labelBytes);
 
         // 4. Layout fingerprint — validate BEFORE allocating any tensors!
+        // Wave 18 3-way backward compatibility: accept current 608-float (0xc3e0b62f77802cc3),
+        // v2 576-float (0xc3ef4af651a12912), and legacy v1 322-float (0x0a87e28dc85c9e5e),
+        // rejecting every other (InputSize, Fingerprint) pair before tensor allocation.
         ulong fingerprint = r.ReadUInt64();
-        ulong expectedFingerprint = NeuralLayoutDescriptor.Fingerprint(NeuralLayoutDescriptor.Build());
-        if (fingerprint != expectedFingerprint)
-            return Fail($"layout fingerprint mismatch: file has 0x{fingerprint:x16}, expected 0x{expectedFingerprint:x16}", out error);
+        ulong currentFingerprint = NeuralLayoutDescriptor.Fingerprint(NeuralLayoutDescriptor.Build());
+        ulong v2Fingerprint = NeuralLayoutDescriptor.V2Fingerprint;
+        ulong legacyFingerprint = NeuralLayoutDescriptor.LegacyFingerprint;
+        int expectedInputSize;
+        if (fingerprint == currentFingerprint)
+            expectedInputSize = NeuralObservation.Size;
+        else if (fingerprint == v2Fingerprint)
+            expectedInputSize = NeuralObservation.V2Size;
+        else if (fingerprint == legacyFingerprint)
+            expectedInputSize = NeuralObservation.LegacySize;
+        else
+            return Fail(
+                $"layout fingerprint mismatch: file has 0x{fingerprint:x16}, expected 0x{currentFingerprint:x16}, " +
+                $"0x{v2Fingerprint:x16}, or legacy 0x{legacyFingerprint:x16}",
+                out error);
 
         // 5-9. Architecture header & flags.
         int inputSize = r.ReadInt32();
@@ -1095,6 +1118,10 @@ public sealed class PolicyNetwork
 
         if (inputSize <= 0 || inputSize > MaxDim)
             return Fail($"implausible v2 input_size: {inputSize}", out error);
+        if (inputSize != expectedInputSize)
+            return Fail(
+                $"v2 input_size {inputSize} does not match contract width {expectedInputSize} for layout fingerprint 0x{fingerprint:x16}",
+                out error);
         if (outputSize <= 0 || outputSize > MaxDim)
             return Fail($"implausible v2 output_size: {outputSize}", out error);
         if (trunkLayerCount < 0 || trunkLayerCount > MaxLayers)
@@ -1347,16 +1374,29 @@ public sealed class PolicyNetwork
 
     /// <summary>
     /// Serialize a v2 recurrent <c>MLP+GRU</c> network in exact <c>.vxpw</c> v2 binary layout (unpadded
-    /// row-major float32 tensors). Optional <paramref name="layoutFingerprintOverride"/> allows tests to
-    /// synthesize mismatched-fingerprint files.
+    /// row-major float32 tensors). Enforces the exact validated v2 observation contracts (322-float legacy
+    /// <c>0x0a87e28dc85c9e5e</c>, 576-float v2 <c>0xc3ef4af651a12912</c>, and 608-float current
+    /// <c>0xc3e0b62f77802cc3</c>), matching <see cref="ReadV2"/>.
     /// </summary>
     public void SaveV2(Stream stream, ulong? layoutFingerprintOverride = null)
     {
         if (!IsRecurrent)
             throw new InvalidOperationException("SaveV2 can only serialize a recurrent v2 PolicyNetwork.");
 
-        ulong fp = layoutFingerprintOverride
-            ?? (LayoutFingerprint != 0 ? LayoutFingerprint : NeuralLayoutDescriptor.Fingerprint(NeuralLayoutDescriptor.Build()));
+        ulong expectedFp = InputSize switch
+        {
+            var s when s == NeuralObservation.Size => NeuralLayoutDescriptor.Fingerprint(NeuralLayoutDescriptor.Build()),
+            NeuralObservation.V2Size => NeuralLayoutDescriptor.V2Fingerprint,
+            NeuralObservation.LegacySize => NeuralLayoutDescriptor.LegacyFingerprint,
+            _ => throw new InvalidOperationException(
+                $"Unsupported v2 observation width {InputSize}; expected {NeuralObservation.LegacySize}, {NeuralObservation.V2Size}, or {NeuralObservation.Size}."),
+        };
+
+        ulong fp = layoutFingerprintOverride ?? (LayoutFingerprint != 0 ? LayoutFingerprint : expectedFp);
+        if (!NeuralLayoutDescriptor.IsSupportedV2Contract(InputSize, fp))
+            throw new InvalidOperationException(
+                $"Refusing to serialize unsupported v2 contract: input_size={InputSize}, layout_fingerprint=0x{fp:x16} " +
+                $"(expected 0x{expectedFp:x16} for input_size={InputSize}).");
 
         using var w = new BinaryWriter(stream, Encoding.UTF8, leaveOpen: true);
         w.Write(Magic);
@@ -1463,7 +1503,15 @@ public sealed class PolicyNetwork
         float[]? obsMean = null, float[]? obsStd = null, string label = "untrained-recurrent",
         bool nonZeroBiases = true)
     {
-        if (inputSize <= 0 || inputSize > MaxDim) throw new ArgumentOutOfRangeException(nameof(inputSize));
+        ulong fp = inputSize switch
+        {
+            var s when s == NeuralObservation.Size => NeuralLayoutDescriptor.Fingerprint(NeuralLayoutDescriptor.Build()),
+            NeuralObservation.V2Size => NeuralLayoutDescriptor.V2Fingerprint,
+            NeuralObservation.LegacySize => NeuralLayoutDescriptor.LegacyFingerprint,
+            _ => throw new ArgumentOutOfRangeException(
+                nameof(inputSize), inputSize,
+                $"Unsupported recurrent v2 observation width {inputSize}; expected {NeuralObservation.LegacySize}, {NeuralObservation.V2Size}, or {NeuralObservation.Size}."),
+        };
         if (outputSize <= 0 || outputSize > MaxDim) throw new ArgumentOutOfRangeException(nameof(outputSize));
         if (trunkLayers < 0 || trunkLayers > MaxLayers) throw new ArgumentOutOfRangeException(nameof(trunkLayers));
         if (gruHidden <= 0 || gruHidden > MaxDim) throw new ArgumentOutOfRangeException(nameof(gruHidden));
@@ -1516,7 +1564,6 @@ public sealed class PolicyNetwork
             }
         }
 
-        ulong fp = NeuralLayoutDescriptor.Fingerprint(NeuralLayoutDescriptor.Build());
         return new PolicyNetwork(
             inputSize, outputSize, fp, trunk, trunkOut,
             gruIh, gruHh, head, gruHidden, skipConcat,

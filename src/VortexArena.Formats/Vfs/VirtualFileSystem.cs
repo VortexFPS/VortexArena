@@ -916,11 +916,30 @@ public sealed class VirtualFileSystem : IDisposable
                     // are two distinct strings for one file, and every cache keyed on the result (notably
                     // AssetSystem's texture cache, which exists precisely so "two names that resolve to the
                     // same file share one GPU texture") decodes and uploads it twice.
-                    return m.ResolveLink(candidate);
+                    string resolved = m.ResolveLink(candidate);
+                    // A linked JPEG can share its RGB bytes while its own name selects a different _alpha companion.
+                    if (resolved != candidate
+                        && (candidate.EndsWith(".jpg", StringComparison.Ordinal) || candidate.EndsWith(".jpeg", StringComparison.Ordinal))
+                        && (HasAlphaCompanion(mounts, candidate) || HasAlphaCompanion(mounts, resolved)))
+                        return candidate;
+                    return resolved;
                 }
             }
         }
         return null;
+    }
+
+    private static bool HasAlphaCompanion(IReadOnlyList<IMount> mounts, string path)
+    {
+        string stem = AssetPaths.StripImageExtension(path);
+        string jpgMask = stem + "_alpha.jpg";
+        string jpegMask = stem + "_alpha.jpeg";
+        foreach (IMount mount in mounts)
+        {
+            if (mount.Contains(jpgMask) || mount.Contains(jpegMask))
+                return true;
+        }
+        return false;
     }
 
     /// <summary>

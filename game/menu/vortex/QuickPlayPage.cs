@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using Godot;
+using VortexArena.Common.Gameplay;
 
 namespace VortexArena.Game.Menu.Vortex;
 
@@ -10,7 +12,8 @@ namespace VortexArena.Game.Menu.Vortex;
 /// </summary>
 public sealed partial class QuickPlayPage : VxPage
 {
-    private static readonly string[] Modes = { "ctf", "dm", "freezetag", "tdm", "ca", "duel", "kh", "dom", "nb", "cts", "ka", "lms" };
+    private static readonly string[] CandidateModes = { "ctf", "dm", "freezetag", "tdm", "ca", "duel", "kh", "dom", "nb", "cts", "ka", "lms" };
+    private static string[] VisibleModes() => CandidateModes.Where(GameTypes.IsVisibleInMenu).ToArray();
     private static readonly float[] Pings = { 60f, 120f, 200f, 0f };
 
     public override string Shot => "play";
@@ -45,7 +48,7 @@ public sealed partial class QuickPlayPage : VxPage
         float tile = Mathf.Clamp((available - 440f) / 6f, 70f, 124f);
         grid.AddThemeConstantOverride("h_separation", Vx.P(9));
         grid.AddThemeConstantOverride("v_separation", Vx.P(9));
-        foreach (string m in Modes)
+        foreach (string m in VisibleModes())
         {
             string mode = m, name = VxServers.ModeName(m);
             grid.AddChild(new VxItem(0f, tile, x => PaintMode(x, mode, name)) { Selected = _modes.Contains(m), SizeFlagsHorizontal = SizeFlags.ExpandFill }.With(x => x.OnPress = () => Toggle(x, mode)));

@@ -404,10 +404,13 @@ public partial class NetGame
 
         if (!compatibility)
         {
-            Func<string, bool>? isOpaque = _assets?.Assets is { } assetSystem
-                ? mat => assetSystem.GetSurfaceInfo(mat) is { NonSolid: false, Translucent: false, Liquid: false, NoDraw: false, Sky: false }
-                : null;
-            if (VmapOccluderBuilder.TryBakeToCache(doc, cache, isOpaque))
+            var bakeOptions = new VmapOccluderBakeOptions
+            {
+                IsOpaqueMaterial = _assets?.Assets is { } assetSystem
+                    ? mat => Vmap.VmapMapBuilder.IsOpaqueOccluderMaterial(assetSystem, mat)
+                    : null,
+            };
+            if (VmapOccluderBaker.TryBakeToCache(doc, cache, bakeOptions))
                 dirty = true;
         }
 

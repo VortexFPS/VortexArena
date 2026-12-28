@@ -413,8 +413,24 @@ public partial class ChatPanel : HudPanel
 
         float innerW = drawSize.X - padding * 2f;
         float topY = padding + headerH;
-        float promptReserve = (!configuring && ChatPrompt.IsOpen) ? (fontPx + 14f) : 0f;
-        float innerH = drawSize.Y - topY - padding - promptReserve;
+        float bottomLimitY = drawSize.Y - padding;
+        if (!configuring && ChatPrompt.IsOpen)
+        {
+            if (vp.X > 0f && vp.Y > 0f)
+            {
+                Rect2 promptRect = GetPromptAnchorRect(vp);
+                float promptH = Mathf.Max(promptRect.Size.Y, fontPx + 10f);
+                float promptTop = promptRect.Position.Y;
+                if (promptTop + promptH > vp.Y - 4f)
+                    promptTop = Mathf.Max(4f, vp.Y - promptH - 4f);
+                bottomLimitY = Mathf.Min(bottomLimitY, promptTop - Position.Y - 6f);
+            }
+            else
+            {
+                bottomLimitY -= (fontPx + 16f);
+            }
+        }
+        float innerH = bottomLimitY - topY;
         if (innerW <= 8f || innerH <= rowH * 0.5f)
             return;
 

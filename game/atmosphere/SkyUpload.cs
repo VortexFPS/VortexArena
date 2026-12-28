@@ -25,12 +25,20 @@ internal sealed class SkyCube : IDisposable
 
     public void Dispose()
     {
-        if (!_raw.IsValid)
+        if (_raw.IsValid)
+        {
+            Rid raw = _raw;
+            _raw = default;
+            if (_shared is not null && GodotObject.IsInstanceValid(_shared))
+            {
+                _shared.TextureRdRid = default;   // the engine's view of the picture goes first
+                _shared.Dispose();
+            }
+            Free(raw);
             return;
-        Rid raw = _raw;
-        _raw = default;
-        _shared!.TextureRdRid = default;   // the engine's view of the picture goes first
-        Free(raw);
+        }
+        if (GodotObject.IsInstanceValid(Texture))
+            Texture.Dispose();
     }
 
     private static void Free(Rid raw)
@@ -107,6 +115,7 @@ internal sealed class SkyCube : IDisposable
             if (_whole is not null)
             {
                 _whole.Dispose();
+                _whole = null;
                 return;
             }
             if (_dropped)
@@ -115,11 +124,19 @@ internal sealed class SkyCube : IDisposable
             RenderingServer.CallOnRenderThread(Callable.From(() =>
             {
                 RenderingDevice? device = RenderingServer.GetRenderingDevice();
-                foreach (Rid side in _sides)
-                    if (side.IsValid)
-                        device?.FreeRid(side);
+                for (int i = 0; i < _sides.Length; i++)
+                {
+                    if (_sides[i].IsValid)
+                    {
+                        device?.FreeRid(_sides[i]);
+                        _sides[i] = default;
+                    }
+                }
                 if (_raw.IsValid)
+                {
                     device?.FreeRid(_raw);
+                    _raw = default;
+                }
             }));
         }
 
@@ -148,6 +165,8 @@ internal sealed class SkyCube : IDisposable
         // On the thread that draws.
         private void Place(int side)
         {
+            if (_dropped)
+                return;
             RenderingDevice device = RenderingServer.GetRenderingDevice();
             if (side == 0)
             {
@@ -155,14 +174,23 @@ internal sealed class SkyCube : IDisposable
                     RenderingDevice.TextureUsageBits.SamplingBit | RenderingDevice.TextureUsageBits.CanCopyToBit);
                 using var view = new RDTextureView();
                 _raw = device.TextureCreateKept(format, view);
+                if (_dropped)
+                {
+                    if (_raw.IsValid)
+                    {
+                        device.FreeRid(_raw);
+                        _raw = default;
+                    }
+                    return;
+                }
             }
-            if (_dropped)
-                return;
             if (!_raw.IsValid)
             {
                 _refused = true;
                 return;
             }
+            if (!_sides[side].IsValid)
+                return;
             device.TextureCopy(_sides[side], _raw, Vector3.Zero, Vector3.Zero, new Vector3(_size, _size, 1f), 0, 0, 0, (uint)side);
             device.FreeRid(_sides[side]);
             _sides[side] = default;

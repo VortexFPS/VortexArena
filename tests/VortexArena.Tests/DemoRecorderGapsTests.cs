@@ -76,23 +76,25 @@ public partial class DemoFormatV3Tests
     {
         var w = new BitWriter();
         w.WriteByte(DemoLiveState.ControlMapVote);
-        w.WriteBool(showing);
-        w.WriteBool(false);
-        w.WriteBool(false);
-        w.WriteBool(false);
-        w.WriteFloat(sampleTime);
-        w.WriteFloat(deadline);
-        w.WriteShort(0);
-        w.WriteShort(-1);
-        w.WriteBool(true);
-        w.WriteByte(maps.Length);
-        foreach ((string map, int votes) in maps)
+        if (!showing)
         {
-            w.WriteString(map);
-            w.WriteShort(votes);
-            w.WriteBool(true);
-            w.WriteString("");
+            MapVoteWire.Write(w, VortexArena.Common.Voting.MapVoteBallot.None);
+            return w.ToArray();
         }
+        var choices = new VortexArena.Common.Voting.MapVoteChoice[maps.Length];
+        for (int i = 0; i < maps.Length; i++)
+            choices[i] = new VortexArena.Common.Voting.MapVoteChoice { Name = maps[i].Map, Votes = maps[i].Votes, Weight = maps[i].Votes };
+        MapVoteWire.Write(w, new VortexArena.Common.Voting.MapVoteBallot
+        {
+            Showing = true,
+            ServerTime = sampleTime,
+            EndTime = deadline,
+            ReduceTime = -1f,
+            Own = -1,
+            CanChoose = false,
+            Winner = -1,
+            Choices = choices,
+        });
         return w.ToArray();
     }
 

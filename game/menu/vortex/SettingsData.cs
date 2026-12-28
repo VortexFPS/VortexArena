@@ -3,11 +3,17 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 using Godot;
+using VortexArena.Common.Diagnostics;
 using VortexArena.Common.Gameplay;
 using VortexArena.Common.Input;
+using VortexArena.Common.Loading;
 using VortexArena.Common.Localization;
 using VortexArena.Common.Menu;
+using VortexArena.Engine.Console;
+using VortexArena.Engine.Rendering;
 using VortexArena.Engine.Simulation;
+using VortexArena.Legacy.Presentation;
+using VortexArena.Net;
 using S = VortexArena.Game.Menu.Vortex.VxSetting;
 
 namespace VortexArena.Game.Menu.Vortex;
@@ -22,6 +28,7 @@ public sealed partial class SettingsPage
     {
         ("Video", p => p.Video()), ("Effects", _ => Effects()), ("Audio", _ => Audio()), ("Game", p => p.Game()), ("Weapons", p => p.Weapons()),
         ("Crosshair", p => p.Crosshair()), ("HUD", p => p.Hud()), ("Controls", _ => Mouse()), ("Keys", p => p.Keys()), ("Other", p => p.Other()),
+        ("Developer", p => p.Developer()),
     };
 
     private static string Times(float v) => v.ToString("0.##", CultureInfo.InvariantCulture) + "x";
@@ -39,7 +46,10 @@ public sealed partial class SettingsPage
             Options = { ("Window", "0"), ("Borderless window", "1"), ("Full screen", "2"), ("Exclusive full screen", "3") }, Get = () => WantedMode.ToString(), Set = v => s_mode = int.Parse(v) },
         new() { Type = S.Kind.Choice, Label = "Resolution", Help = "The size of the window. Full screen always fills the desktop: to draw less there, lower the resolution scaling instead. It changes when you press Apply.",
             Options = Sizes(), Get = () => $"{WantedSize.X} {WantedSize.Y}", Set = v => { string[] t = v.Split(' '); s_size = new Vector2I(int.Parse(t[0]), int.Parse(t[1])); }, When = () => WantedMode < 2 },
-        S.Slide("Resolution scaling", "r_viewscale", 0.5f, 2f, 0.25f, "How finely the world is drawn, against the size of the window. Below 1x is faster and softer. Above 1x is smoother and costs a lot. Menus and text stay sharp.", Times),
+        S.Choice("3D render scale", "r_viewscale", "Live in matches. Lower values draw fewer pixels and run faster at some cost to sharpness. Menus, HUD, and the editor stay native.",
+            ("50%", "0.5"), ("59%", "0.59"), ("67%", "0.67"), ("75%", "0.75"), ("85%", "0.85"), ("Native", "1")),
+        S.Choice("Upscaler", "r_upscaler", "Below native only. Bilinear is fast and soft. FSR 1 sharpens edges. FSR 2.2 replaces anti-aliasing and can leave motion trails.",
+            ("Bilinear", "0"), ("FSR 1", "1"), ("FSR 2.2", "2")).If(() => Client.GameRenderScale.SupportsFsr && S.Num("r_viewscale") < 0.999f),
         S.Choice("Menu size", Vx.SizeCvar, "How large the menus are drawn. It changes nothing in a match.", ("Small", "65"), ("Medium", "75"), ("Large", "85")),
         S.Choice("Menu finish", Vx.FinishCvar, "Changes the menus, loading screen and Vortex scoreboard.", ("Slipstream", "0"), ("Afterburn", "1"), ("Aurora", "2")),
         S.Choice("Vertical sync", "vid_vsync", "Stops the picture tearing across the middle. On holds the frame rate to the screen's. Mailbox does not, and adds the least delay.", ("Off", "0"), ("On", "1"), ("Mailbox", "2"), ("Adaptive", "3")),
@@ -228,18 +238,21 @@ public sealed partial class SettingsPage
 
             S.Group("Third-person camera"),
             S.Toggle("Third person", "chase_active", "See your own character from behind instead of looking through their eyes. There is a key for this too."),
-            S.Slide("Camera distance", "chase_back", 20f, 160f, 4f, "How far behind you the camera is.", Units).If("chase_active"),
-            S.Slide("Camera height", "chase_up", -10f, 80f, 2f, "How far above your eyes the camera is.", Units).If("chase_active"),
+            S.Toggle("Third person (legacy servers)", "legacy_chase_active", "Third-person view when playing on legacy Xonotic servers. Kept separate so native third person does not break legacy servers."),
+            S.Slide("Camera distance", "chase_back", 20f, 160f, 4f, "How far behind you the camera is.", Units).If(() => S.Num("chase_active") != 0f || S.Num("legacy_chase_active") != 0f),
+            S.Slide("Camera height", "chase_up", -10f, 80f, 2f, "How far above your eyes the camera is.", Units).If(() => S.Num("chase_active") != 0f || S.Num("legacy_chase_active") != 0f),
             S.Slide("Shoulder offset", "chase_right", 0f, 48f, 2f, "How far to the side the camera is. At 0 it is straight behind you.", Units).If("chase_active"),
             S.Choice("Shoulder", "chase_shoulder", "The side the camera looks past. There is a key to swap it during a match.", ("Left", "-1"), ("Right", "1")).If(() => !Eyes() && S.Num("chase_right") != 0f),
             S.Toggle("Shots go to the crosshair", "chase_aim_converge", "The crosshair stays in the middle and your shots meet it. Off moves the crosshair to where the shot goes.").If("chase_active"),
-            S.Toggle("Mark blocked shots", "chase_muzzle_indicator", "Shows where a corner next to you would stop a shot that the camera can see past.").If(() => !Eyes() && S.Num("chase_aim_converge") != 0f),
+            S.Toggle("Move crosshair when blocked", "chase_muzzle_indicator", "Moves the crosshair to where a corner next to you would stop a shot that the camera can see past.").If(() => !Eyes() && S.Num("chase_aim_converge") != 0f),
             S.Toggle("Smooth camera", "chase_smooth", "Eases out again after a wall pushed the camera in. Turning is never slowed.").If("chase_active"),
             S.Toggle("Moves with speed", "chase_dynamic_fov", "The camera falls back and widens a little when you go fast.").If("chase_active"),
             S.Toggle("See through yourself", "chase_smart_fade", "Fades your character when a wall pushes the camera against it.").If("chase_active"),
             zooming.If("chase_active"),
             S.Choice("Switching", "chase_transition_speed", "How the view changes between first and third person.", ("Instant", "0"), ("Slow", "5"), ("Normal", "10"), ("Fast", "18")),
             S.Toggle("From behind when dead", "cl_eventchase_death", "The camera steps back when you die.", "2", "0"),
+            S.Toggle("Show who killed you", "cl_killcam", "The view turns to the player who killed you, with their name and an outline you can see through walls."),
+            S.Slide("Change lobby view after", "cl_lobby_cam_interval", 0f, 60f, 1f, "How long each view of the map lasts while you have not joined and watch nobody. At 0 it does not change.", v => v == 0f ? "Never" : $"{v:0} s"),
 
             S.Group("Zoom"),
             S.Slide("Strength", "cl_zoomfactor", 2f, 30f, 1f, "How much closer the zoom key brings things.", Times),
@@ -255,8 +268,10 @@ public sealed partial class SettingsPage
             S.Group("Players"),
             S.Toggle("Everyone looks like you", "cl_forceplayermodels", "Other players are drawn with your model, so all are equally easy to see. A model chosen below counts first.").If(() => Unset("cl_forceenemy_model") || Unset("cl_forceteam_model")),
             S.Choice("Same colors for enemies", "cl_forceplayercolors", "Draws every enemy in your own colors. To choose the color, use the enemy colors below.", ("Never", "0"), ("Except in team games", "1"), ("Only in duels", "3"), ("Only in team games", "4"), ("Team games and duels", "5"), ("Always", "2")).If(() => S.Num("cl_forceenemy_color_mode") == 0f),
+            S.Toggle("Hats and capes", PlayerCosmetics.ShowCvar, "Draws the hats and capes players wear over their characters. Turned off, yours is hidden too, but others still see it."),
             S.Slide("Bodies fade over", "cl_deathglow", 0f, 2f, 0.2f, "Players lose their glow when they die, so you can tell they are dead.", Secs),
             S.Choice("Body parts", "cl_nogibs", "What is left after a rocket.", ("None", "1"), ("Few", "0.75"), ("Many", "0.5"), ("All of them", "0")).If(() => S.Num("cl_gentle") == 0f),
+            S.Toggle("Enhanced gore & body-part gibs", "cl_gore", "Players burst into their own limbs, with guts and bones, and wounds spray blood away from the shot. Turned off, gore looks as it does in Xonotic.").If(() => S.Num("cl_gentle") == 0f),
             S.Toggle("No blood", "cl_gentle", "No blood or body parts, and calmer messages.").Also("cl_gentle_gibs cl_gentle_damage cl_gentle_messages"),
 
             S.Group("Other players"),
@@ -448,6 +463,16 @@ public sealed partial class SettingsPage
         return all.Length > 1 ? s.Also(string.Join(' ', all.Skip(1))) : s;
     }
 
+    /// <summary>On is two variables: how strong the blur is, and the bound that the effects presets set (0 hides it).</summary>
+    private static S DamageBlur()
+    {
+        S s = S.Toggle("Blur when hurt (legacy servers)", LegacyPostProcess.DamageBlurCvar,
+            "Blurs the whole screen when you are hit, on legacy Xonotic servers only. Vortex Arena matches never do this.");
+        s.Get = () => LegacyPostProcess.DamageBlurVisible(MenuState.Cvars) ? "1" : "0";
+        s.Set = v => LegacyPostProcess.SetDamageBlur(MenuState.Cvars, v != "0");
+        return s;
+    }
+
     private List<S> Hud()
     {
         const string Board = "hud_panel_scoreboard_";
@@ -456,6 +481,7 @@ public sealed partial class SettingsPage
         bool Numbers() => S.Num("cl_damagetext") != 0f;
         bool Marks() => S.Num("cl_hidewaypoints") == 0f;
         bool Sprees() => S.Num("notification_show_sprees") != 0f;
+        bool Edges() => S.Num(DamageEdgeSettings.StyleCvar) is 1f or 2f;
         return new List<S>
         {
             S.Group("Layout"),
@@ -469,7 +495,17 @@ public sealed partial class SettingsPage
             S.Toggle("Sways as you move", "hud_dynamic_follow", "The panels lag behind the view a little."),
             S.Toggle("Shakes when you are hit", "hud_dynamic_shake", "Harder hits shake more."),
             S.Slide("Red edges when hurt", "hud_damage", 0f, 1f, 0.05f, "How strongly the edges of the screen turn red.", Share),
+            S.Choice("Edge effect when hurt", DamageEdgeSettings.StyleCvar, "What the edges of the screen do for a moment when you are hit. The middle, where you aim, always stays sharp. Chromatic edge pulse is a light blur with the colors drawn slightly apart. Radial peripheral blur is a softer blur under a dark red edge.",
+                ("Off", "0"), ("Chromatic edge pulse", "1"), ("Radial peripheral blur", "2")),
+            S.Slide("Edge effect strength", DamageEdgeSettings.StrengthCvar, 0f, 1f, 0.05f, "How far the edges blur and redden, and how clear the hit direction arc is.", Share).OnlyIf(Edges),
+            S.Slide("Edge effect color split", DamageEdgeSettings.ChromaticCvar, 0f, 1f, 0.05f, "How far red and blue drift apart in the corners. 0% leaves only the blur.", Share).OnlyIf(() => S.Num(DamageEdgeSettings.StyleCvar) == 1f),
+            S.Slide("Edge effect clear middle", DamageEdgeSettings.RadiusCvar, DamageEdgeSettings.MinRadius, DamageEdgeSettings.MaxRadius, 0.01f, "How much of the screen the effect never touches, from the middle towards the edges.", Share).OnlyIf(Edges),
+            S.Toggle("Edge effect hit direction", DamageEdgeSettings.CrescentCvar, "An arc near the edge, on the side the hit came from. Lava, falling and drowning have none.").OnlyIf(Edges),
+            DamageBlur(),
             S.Choice("Speed shown in", "hud_speed_unit", "For the speed meter.", ("Game units", "1"), ("m/s", "2"), ("km/h", "3"), ("mph", "4"), ("Knots", "5")),
+
+            S.Group("While a match loads"),
+            S.Choice(LoadingStyles.SettingLabel, LoadingStyles.Cvar, LoadingStyles.SettingHelp, LoadingStyles.Options.ToArray()),
 
             S.Group("Scoreboard"),
             S.Choice("Look", Board + "style", "The new one covers less of the match. Classic is the one from Xonotic.", ("New", "vortex"), ("Classic", "classic")),
@@ -583,7 +619,7 @@ public sealed partial class SettingsPage
         var l = new List<S>
         {
             S.Group("Presets"),
-            new() { Type = S.Kind.Choice, Label = "Keybind preset", Help = "Switch between Vortex Default (Q radial wheel, E last weapon or offhand hook, Ctrl crouch, X best weapon), Classic Xonotic, or any of your saved personal keybind profiles.",
+            new() { Type = S.Kind.Choice, Label = "Keybind preset", Help = "Switch between Vortex Default (E radial wheel, Q last weapon or offhand hook, Ctrl crouch, X best weapon), Classic Xonotic, or any of your saved personal keybind profiles.",
                 Options = presetOptions,
                 Get = () => MenuState.CurrentKeybindPreset(),
                 Set = v => { MenuState.ApplyKeybindPreset(v); MenuState.SaveUserConfig(); } },
@@ -650,6 +686,140 @@ public sealed partial class SettingsPage
                     ("Reset everything", () => MenuState.FactoryReset()),
                     ("Keep mine", () => { }))),
             S.Button("Import from Xonotic…", "Brings over your settings, keys, favorite servers and identity key.", () => Host.Go("migrate")),
+        };
+    }
+
+    // --------------------------------------------------------------------------------------------- developer
+
+    private List<S> Developer()
+    {
+        static string MsOrOff(float v) => v <= 0.01f ? Localization.Tr("Off") : $"{v:0} ms";
+        static string JitterOrOff(float v) => v <= 0.01f ? Localization.Tr("Off") : $"±{v:0} ms";
+        static string PctOrOff(float v) => v <= 0.01f ? Localization.Tr("Off") : $"{v:0}%";
+        static string Ms(float v) => $"{v:0} ms";
+
+        bool ProfilerOn() => S.Num(HitchProfilerCvars.FrameProfiler) > 0f;
+        bool HitchOn() => S.Num(HitchProfilerCvars.HitchDetect) != 0f;
+
+        static void OpenUserSubfolder(string subfolder)
+        {
+            string sentinel = UserPaths.Resolve($"{subfolder}/.open");
+            string dir = System.IO.Path.GetDirectoryName(sentinel) ?? UserPaths.BaseDir;
+            System.IO.Directory.CreateDirectory(dir);
+            OS.ShellOpen(dir);
+        }
+
+        return new List<S>
+        {
+            S.Group(DeveloperSettingsCatalog.SectionFrameProfiler),
+            S.Choice("Frame profiler overlay", HitchProfilerCvars.FrameProfiler,
+                "Shows the live frame-time graph, GC/alloc rate, and records per-frame CSV + session logs to ~/XonData/logs/. Verbose also records streaming asset build events.",
+                ("Off", "0"), ("Overlay & log", "1"), ("Verbose (+stream)", "2")),
+            S.Toggle("Expanded live scope tree", HitchProfilerCvars.Expanded,
+                "Shows the top live per-scope timings and rolling baselines beneath the profiler graph (also toggled anywhere with Ctrl+F11).").If(ProfilerOn),
+            S.Toggle("Show FPS counter", "showfps", "Displays rendered frames per second in the lower right corner during a match.").Also("cl_showfps"),
+            S.Toggle("Show ping readout", "showping", "Displays live round-trip ping (including simulated fake lag) above the frame rate.").Also("cl_showping"),
+            S.Toggle("Show world position", "showposition", "Displays your current Quake-unit map coordinates (x y z) on screen.").Also("cl_showposition"),
+            S.Toggle("Show netgraph", "shownetgraph", "Shows a live graph of packet sizes and network timing."),
+            S.Toggle("Render CPU / GPU timing", HitchProfilerCvars.RenderTime,
+                "Measures render-thread CPU and GPU timings per frame. Synchronizes the main and render threads twice per frame — keep off for raw FPS numbers, turn on to attribute GPU vs. present hitches."),
+            S.Toggle("Sampling watchdog thread", HitchProfilerCvars.Watchdog,
+                "Runs a low-overhead background thread that samples the active scope during over-budget frames to catch stalls in unscoped code."),
+            S.Button("Capture profiler snapshot",
+                "Immediately emits a steady-state frame-time and per-scope snapshot into ~/XonData/logs/session-*.log and flushes to disk.",
+                () => Client.FrameProfiler.Instance?.CaptureSnapshotNow()),
+            S.Button("Dump forensic ring buffer",
+                "Writes the last 240 frames (with top scopes, GC, draw calls, and pipeline compiles) to ~/XonData/frameprofile_ring.csv.",
+                () => Client.FrameProfiler.Instance?.RequestRingDump()),
+
+            S.Group(DeveloperSettingsCatalog.SectionHitchDetection),
+            S.Toggle("Hitch detection", HitchProfilerCvars.HitchDetect,
+                "Detects frame spikes exceeding both the millisecond floor and the rolling median multiplier. Works passively with near-zero overhead even while the profiler overlay is off."),
+            S.Toggle("Quiet hitch file logging", HitchProfilerCvars.HitchLog,
+                "Silently records structured JSONL hitch events to ~/XonData/logs/hitches-latest.jsonl and hitches-latest-summary.json so debugging agents can inspect hitches without console spam.").If(HitchOn),
+            S.Toggle("Print hitches to console", HitchProfilerCvars.HitchConsole,
+                "Also prints [hitch ...] lines to the in-game console. Off by default so the console stays clean while quiet file logging remains active.").If(HitchOn),
+            S.Toggle("On-screen hitch alert flash", HitchProfilerCvars.Alert,
+                "Briefly flashes HITCH <ms> <class> over the profiler graph whenever a severe hitch (>= 2x threshold) occurs.").If(HitchOn),
+            S.Slide("Hitch threshold (ms)", HitchProfilerCvars.HitchMs, 4f, 100f, 1f,
+                "Minimum frame duration in milliseconds before a frame can be flagged as a hitch. Default 12 ms.", Ms).If(HitchOn),
+            S.Slide("Hitch spike multiplier", HitchProfilerCvars.HitchFactor, 1.2f, 5.0f, 0.1f,
+                "A frame must also exceed this multiple of the rolling median frame time to count as a hitch. Default 1.8x.", Times).If(HitchOn),
+            S.Slide("Hitch collapse window", HitchProfilerCvars.HitchWindow, 0.2f, 5.0f, 0.2f,
+                "Consecutive hitches of the same class within this window collapse into a single summary run in the session log. Default 1.0 s.", Secs).If(HitchOn),
+            S.Toggle("Post-hitch movement hold", "cl_movement_hitch_hold",
+                "Holds client reconciliation briefly after a local frame hitch to prevent harsh camera snapping on single-frame stalls."),
+            S.Button("Flush hitch logs now",
+                "Flushes ~/XonData/logs/hitches-latest.jsonl, hitches-latest-summary.json, and active session logs to disk immediately.",
+                () => Client.FrameProfiler.Instance?.FlushLogsNow()),
+            S.Button("Open logs folder",
+                "Opens ~/XonData/logs/ (quiet hitch JSONL files and FrameProfiler session logs) in your system file manager.",
+                () => OpenUserSubfolder("logs")),
+
+            S.Group(DeveloperSettingsCatalog.SectionNetworkSim),
+            new()
+            {
+                Type = S.Kind.Choice,
+                Label = "Fake lag preset",
+                Help = "Quick presets for local ping, jitter, and packet loss testing. Applies immediately to local listen-server loopback and remote client connections.",
+                Options = new()
+                {
+                    ("Off (0 ms)", NetLagCvars.PresetOff),
+                    ("40 ms (broadband)", NetLagCvars.Preset40Ms),
+                    ("80 ms (typical online)", NetLagCvars.Preset80Ms),
+                    ("150 ms (high ping)", NetLagCvars.Preset150Ms),
+                    ("Poor Wi-Fi (120 ms + jitter + loss)", NetLagCvars.PresetPoorWifi),
+                },
+                Get = () => NetLagCvars.DetectPreset(NetLagCvars.ReadConfig(MenuState.Cvars)),
+                Set = v => { NetLagCvars.ApplyPreset(MenuState.Cvars, v); Changed(); },
+            },
+            S.Slide("Simulated ping (RTT)", NetLagCvars.FakeLag, 0f, 500f, 5f,
+                "Adds synthetic round-trip latency in milliseconds (split evenly across outgoing and incoming packets). Also controllable via net_fakelag or cl_netlocalping. Zero overhead when Off.", MsOrOff),
+            S.Slide("Latency jitter", NetLagCvars.FakeLagJitter, 0f, 150f, 5f,
+                "Random +/- latency variation added to simulated ping (net_fakelag_jitter). Useful for testing interpolation and prediction stability on unstable connections.", JitterOrOff),
+            S.Slide("Packet loss (both ways)", NetLagCvars.FakeLoss, 0f, 50f, 1f,
+                "Drops this percentage of unreliable packets in both directions (net_fakeloss). Reliable control/handshake packets are delayed instead of dropped so connections stay alive.", PctOrOff),
+            S.Slide("Outgoing packet loss", NetLagCvars.FakeLossSend, 0f, 50f, 1f,
+                "Drops this percentage of outgoing unreliable client packets (net_fakeloss_send) to test input redundancy and prediction.", PctOrOff),
+            S.Slide("Incoming packet loss", NetLagCvars.FakeLossReceive, 0f, 50f, 1f,
+                "Drops this percentage of incoming unreliable server snapshots (net_fakeloss_receive) to test interpolation under loss.", PctOrOff),
+            S.Slide("Duplicate packets", NetLagCvars.FakeDuplicate, 0f, 25f, 1f,
+                "Duplicates this percentage of unreliable packets with a small extra delay (net_fakeduplicate) to test sequence deduplication.", PctOrOff),
+            S.Toggle("Net input pipeline trace", "net_input_trace",
+                "Logs periodic [nettrace] diagnostics covering client push/send, server recv/enq/batch, ENet throttle/loss/RTT, and reconciliation error."),
+            S.Choice("Client send rate", "cl_netfps",
+                "Rate at which the client transmits input datagrams to the server. 64 Hz matches the standard server tick rate.",
+                ("32 Hz", "32"), ("64 Hz", "64"), ("72 Hz", "72"), ("128 Hz", "128")),
+            S.Toggle("Motion trace CSV", "cl_motion_trace",
+                "Writes a per-frame motion-timeline CSV for smoothness and wobble analysis."),
+
+            S.Group(DeveloperSettingsCatalog.SectionScreenshotsAndDev),
+            S.Toggle("Screenshot comments prompt", ScreenshotComments.CvarName,
+                "After taking a screenshot (F12 or `screenshot`), opens a lightweight overlay to type a developer note saved to a paired <basename>.txt file next to the image in ~/XonData/screenshots/."),
+            new()
+            {
+                Type = S.Kind.Choice,
+                Label = "Screenshot format",
+                Help = "Image format written by F12 / `screenshot` (scr_screenshot_jpeg and scr_screenshot_png).",
+                Options = new() { ("JPEG", "jpg"), ("PNG", "png"), ("TGA", "tga") },
+                Get = () => S.Num("scr_screenshot_jpeg") != 0f ? "jpg" : S.Num("scr_screenshot_png") != 0f ? "png" : "tga",
+                Set = v =>
+                {
+                    VxServers.Save("scr_screenshot_jpeg", v == "jpg" ? "1" : "0");
+                    VxServers.Save("scr_screenshot_png", v == "png" ? "1" : "0");
+                },
+            },
+            S.Button("Open screenshots folder",
+                "Opens ~/XonData/screenshots/ (captured screenshots and their paired .txt comment files) in your system file manager.",
+                () => OpenUserSubfolder("screenshots")),
+            S.Choice("Developer log verbosity", "developer",
+                "Controls verbose diagnostic logging in the console (0 = standard, 1 = developer, 2 = verbose).",
+                ("Off (0)", "0"), ("Standard (1)", "1"), ("Verbose (2)", "2")),
+            S.Toggle("Camera frustum error probe", "r_debug_frustum_probe",
+                "Checks every current camera frustum per frame to diagnose Godot light-culler prepare_camera errors."),
+            S.Button("Look up any cvar",
+                "Opens the full searchable console variable browser.",
+                () => VxCvarListOverlay.Open(Host)),
         };
     }
 }

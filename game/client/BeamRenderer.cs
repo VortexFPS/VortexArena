@@ -65,7 +65,7 @@ public partial class BeamRenderer : Node3D
             SetProcess(false);
             return;
         }
-        float dt = (float)delta;
+        float dt = ClientRenderTime.ScaleDelta((float)delta);
         int alive = 0;
         for (int i = 0; i < _beamPool.Count; i++)
         {

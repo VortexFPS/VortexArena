@@ -108,6 +108,29 @@ public sealed class ViewEntityRenderer
         held.Flash.Play(socket, FlashModelFactory, flash.Model, firstPerson: false, FlashFramesFactory);
     }
 
+    /// <summary>The flash model of a shot this client predicted, on the gun <paramref name="netId"/> holds.</summary>
+    public void Flash(int netId, string model)
+    {
+        if (TryGetHeld(netId, out Held held) && held.Muzzle is { } socket && GodotObject.IsInstanceValid(socket))
+            held.Flash.Play(socket, FlashModelFactory, model, firstPerson: false, FlashFramesFactory);
+    }
+
+    private bool TryGetHeld(int netId, out Held held)
+        => _held.TryGetValue(netId, out held!) && !held.Hidden && !_render.IsShadowOnly(netId)
+            && held.Model is { } model && GodotObject.IsInstanceValid(model) && model.IsVisibleInTree();
+
+    /// <summary>Where the barrel and the hand of the gun <paramref name="netId"/> is seen holding are now, in Quake
+    /// space. False when no gun is drawn for them.</summary>
+    public bool TryGetGun(int netId, out System.Numerics.Vector3 muzzle, out System.Numerics.Vector3 hand)
+    {
+        muzzle = hand = default;
+        if (!TryGetHeld(netId, out Held held)) return false;
+        hand = Coords.ToQuake(held.Model!.GlobalPosition);
+        muzzle = held.Muzzle is { } socket && GodotObject.IsInstanceValid(socket)
+            ? Coords.ToQuake(socket.GlobalPosition) : hand;
+        return true;
+    }
+
     /// <summary>
     /// Update (or create) the weapon view-entity for <paramref name="e"/>: a player shows its
     /// <see cref="NetEntityState.Weapon"/>; a ViewModel entity shows its own model. Re-poses the holder to the
@@ -619,7 +642,8 @@ public sealed class ViewEntityRenderer
     /// </summary>
     public void Process()
     {
-        float dt = (float)(GodotObject.IsInstanceValid(_render) ? _render.GetProcessDeltaTime() : 0.0);
+        float dt = ClientRenderTime.ScaleDelta(
+            (float)(GodotObject.IsInstanceValid(_render) ? _render.GetProcessDeltaTime() : 0.0));
         foreach (var (owner, held) in _held)
         {
             held.Flash.Tick(dt);

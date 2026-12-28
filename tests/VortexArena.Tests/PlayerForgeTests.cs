@@ -182,7 +182,7 @@ public class PlayerForgeTests
             ["relay"] = ["abdomen_0", "abdomen_1", "abdomen_2"],
             ["zenith"] = ["abdomen_plate", "abdomen_tail", "abdomen_lame0", "abdomen_lame1", "abdomen_lame2", "abdomen_foot", "abdomen_rib0", "abdomen_tie"],
             ["vesper"] = ["abdomen_lame0", "abdomen_lame1", "abdomen_spear", "abdomen_bone"],
-            ["cipher"] = ["abdomen_lame0", "abdomen_lame1", "abdomen_lame2", "abdomen_claw"],
+            ["cipher"] = ["abdomen_front0", "abdomen_front1", "abdomen_front2", "abdomen_lame0", "abdomen_lame1", "abdomen_lame2", "abdomen_claw"],
             ["wisp"] = ["abdomen_lame0", "abdomen_lame1", "abdomen_lame2", "abdomen_ram0_L", "abdomen_ram0_R", "abdomen_ram1_L", "abdomen_ram1_R"],
         };
         var mounts = new HashSet<int>();

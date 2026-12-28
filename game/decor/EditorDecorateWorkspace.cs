@@ -38,8 +38,8 @@ namespace VortexArena.Game.Decor;
 /// </summary>
 public sealed partial class EditorDecorateWorkspace : Control
 {
-    private const float PipelineBarTopPx = EditorTopBar.BaseHeight + 6f;
-    internal const float StepPanelTopOffsetPx = 86f;
+    private const float PipelineBarTopPx = EditorTopBar.BaseHeight + 8f;
+    internal const float StepPanelTopOffsetPx = 102f;
 
     private readonly CenterContainer _pipelineAnchor;
     private readonly EditorHudPanel _pipelineBar;
@@ -221,6 +221,7 @@ public sealed partial class EditorDecorateWorkspace : Control
         _quickHoldCompareBtn = new EditorHudButton("Original", icon: null, keyHint: "C", compact: true, scale: _hudScale)
         {
             Name = "QuickHoldCompareButton",
+            Role = EditorButtonRole.Ghost,
             TooltipText = "Hold to compare with the original undecorated map (C)",
         };
         _quickHoldCompareBtn.ButtonDown += () => SetHoldCompareOriginal(true);
@@ -230,6 +231,7 @@ public sealed partial class EditorDecorateWorkspace : Control
         _quickSplitBtn = new EditorHudButton("Split", icon: null, keyHint: "V", compact: true, scale: _hudScale)
         {
             Name = "QuickSplitCompareButton",
+            Role = EditorButtonRole.Ghost,
             TooltipText = "Toggle before/after split-screen wipe (V)",
         };
         _quickSplitBtn.Pressed += ToggleSplitCompare;
@@ -238,6 +240,7 @@ public sealed partial class EditorDecorateWorkspace : Control
         _quickSolidBtn = new EditorHudButton("Solid", EditorIconId.ToolBrush, compact: true, scale: _hudScale)
         {
             Name = "QuickSolidViewButton",
+            Role = EditorButtonRole.Ghost,
             TooltipText = "Toggle 'What is solid' collision parity view",
         };
         _quickSolidBtn.Pressed += () => SetSolidView(!State.SolidViewEnabled);
@@ -246,6 +249,7 @@ public sealed partial class EditorDecorateWorkspace : Control
         _quickStyleEditorBtn = new EditorHudButton("Style Editor", EditorIconId.ModeCreate, compact: true, scale: _hudScale)
         {
             Name = "QuickStyleEditorButton",
+            Role = EditorButtonRole.Ghost,
             TooltipText = "Open the D21 'Make your own style' editor",
         };
         _quickStyleEditorBtn.Pressed += ToggleStyleEditor;
@@ -1406,7 +1410,19 @@ public sealed partial class EditorDecorateWorkspace : Control
         float s = _hudScale;
         _pipelineAnchor.OffsetTop = EditorHudStyle.Px(PipelineBarTopPx, s);
         _pipelineAnchor.OffsetBottom = _pipelineAnchor.OffsetTop;
-        _pipelineRow.AddThemeConstantOverride(EditorHudStyle.PropSeparation, EditorHudStyle.Px(5, s));
+        StyleBoxFlat pillBox = EditorHudStyle.MakePanelBox(s, raised: false, padH: 0f, padV: 0f);
+        pillBox.SetCornerRadiusAll(EditorHudStyle.Px(19, s));
+        _pipelineBar.AddThemeStyleboxOverride(EditorHudStyle.PropPanel, pillBox);
+        if (_pipelineBar.Body.GetParent() is MarginContainer pm)
+        {
+            int padH = EditorHudStyle.Px(10, s);
+            int padV = EditorHudStyle.Px(4, s);
+            pm.AddThemeConstantOverride(EditorHudStyle.PropMarginLeft, padH);
+            pm.AddThemeConstantOverride(EditorHudStyle.PropMarginRight, padH);
+            pm.AddThemeConstantOverride(EditorHudStyle.PropMarginTop, padV);
+            pm.AddThemeConstantOverride(EditorHudStyle.PropMarginBottom, padV);
+        }
+        _pipelineRow.AddThemeConstantOverride(EditorHudStyle.PropSeparation, EditorHudStyle.Px(6, s));
         _stepControl.HudScale = s;
         _quickHoldCompareBtn.HudScale = s;
         _quickSplitBtn.HudScale = s;

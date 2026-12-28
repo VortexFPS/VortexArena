@@ -441,4 +441,106 @@ public partial class LegacyClientSessionTests
         Assert.Contains(rig.Events, e => e.Contains("refused"));
         Assert.Equal(DpClientState.Connected, session.Client.State);
     }
+
+    [Fact]
+    public void Continuous_SetAngle_WhileSpectating_LocksAndInterpolatesViewAngles_UntilCleared()
+    {
+        // Issue #48: on a legacy server when spectating a player, the server sends svc_setangle every tick.
+        // DarkPlaces sets cl.fixangle[0..1] and interpolates cl.viewangles between cl.mviewangles[1..0]
+        // on every render frame so mouse/pad movement cannot warp the POV between net snapshots.
+        using Rig rig = new(localProgram: true);
+        LegacyClientSession session = rig.Session;
+        session.Connect(0);
+        rig.Settle();
+        rig.Reliable(w =>
+        {
+            w.WriteByte(9); w.WriteString($"csqc_progname csprogs.dat\ncsqc_progsize {rig.ProgramBytes.Length}\ncsqc_progcrc {Crc16.Block(rig.ProgramBytes)}\n");
+            DpServerMessageParserTests.WriteServerInfo(w, maxClients: 8);
+            w.WriteByte(25); w.WriteByte(1);
+            w.WriteByte(25); w.WriteByte(2);
+            w.WriteByte(25); w.WriteByte(3);
+            w.WriteByte((int)Svc.Entities); w.WriteLong(1); w.WriteLong(0); w.WriteShort(0x8000);
+        });
+        Assert.Equal(DpProtocol.Signons, session.State.Signon);
+        Assert.False(session.State.FixAngle0);
+
+        // Snapshot 1: server begins spectate fixangle stream at yaw=10.
+        rig.Unreliable(w =>
+        {
+            w.WriteByte((int)Svc.Time); w.WriteFloat(1.0f);
+            w.WriteByte((int)Svc.SetAngle); w.WriteAngle16i(0f); w.WriteAngle16i(10f); w.WriteAngle16i(0f);
+        });
+        rig.Step();
+        Assert.True(session.State.FixAngle0);
+        Assert.False(session.State.FixAngle1);
+        Assert.InRange(session.State.ViewAngles.Y, 9.9f, 10.1f);
+
+        // Snapshot 2 (50ms later): server updates spectatee aim to yaw=30.
+        rig.Unreliable(w =>
+        {
+            w.WriteByte((int)Svc.Time); w.WriteFloat(1.05f);
+            w.WriteByte((int)Svc.SetAngle); w.WriteAngle16i(0f); w.WriteAngle16i(30f); w.WriteAngle16i(0f);
+        });
+        rig.Step();
+        Assert.True(session.State.FixAngle0);
+        Assert.True(session.State.FixAngle1);
+
+        // Even if something tries to drift ViewAngles between snapshots, the next frame's
+        // BeginFrame/UpdateWorld/Draw restores the interpolated server-fixed angle (between 10 and 30).
+        session.State.ViewAngles = new QcVector(45f, -120f, 0f);
+        rig.Now += 0.01;
+        session.BeginFrame(rig.Now);
+        session.Draw(0.01);
+        Assert.InRange(session.State.ViewAngles.X, -0.1f, 0.1f);
+        Assert.InRange(session.State.ViewAngles.Y, 9.9f, 30.1f);
+
+        // Snapshot 3 without svc_setangle (player leaves spectate / returns to free observer or joins):
+        // FixAngle0 clears immediately so normal mouse look works again.
+        rig.Unreliable(w =>
+        {
+            w.WriteByte((int)Svc.Time); w.WriteFloat(1.10f);
+        });
+        rig.Step();
+        Assert.False(session.State.FixAngle0);
+        Assert.True(session.State.FixAngle1);
+
+        session.State.ViewAngles = new QcVector(15f, -75f, 0f);
+        rig.Now += 0.01;
+        session.BeginFrame(rig.Now);
+        session.Draw(0.01);
+        Assert.InRange(session.State.ViewAngles.X, 14.9f, 15.1f);
+        Assert.InRange(session.State.ViewAngles.Y, -75.1f, -74.9f);
+    }
+
+    [Fact]
+    public void LegacyInputMath_GatedMouseAndPadLook_HonorConsumedFixAngleAndFocus()
+    {
+        QcVector start = new(10f, 20f, 0f);
+
+        // Mouse consumed by CSQC -> angles unchanged.
+        Assert.Equal(start, VortexArena.Legacy.Presentation.LegacyInputMath.ApplyMouseLook(
+            start, consumed: true, fixAngle: false, dx: 50f, dy: 25f, sensitivity: 3f, sensitivityScale: 1f, viewZoom: 1f));
+
+        // Server locked camera via svc_setangle (spectating) -> mouse and gamepad both ignored.
+        Assert.Equal(start, VortexArena.Legacy.Presentation.LegacyInputMath.ApplyMouseLook(
+            start, consumed: false, fixAngle: true, dx: 50f, dy: 25f, sensitivity: 3f, sensitivityScale: 1f, viewZoom: 1f));
+        Assert.Equal(start, VortexArena.Legacy.Presentation.LegacyInputMath.ApplyPadLook(
+            start, focus: true, wantsMouseMove: false, fixAngle: true, yawDelta: 15f, pitchDelta: 10f, sensitivityScale: 1f));
+
+        // Cursor mode or lost focus -> gamepad look ignored.
+        Assert.Equal(start, VortexArena.Legacy.Presentation.LegacyInputMath.ApplyPadLook(
+            start, focus: false, wantsMouseMove: false, fixAngle: false, yawDelta: 15f, pitchDelta: 10f, sensitivityScale: 1f));
+        Assert.Equal(start, VortexArena.Legacy.Presentation.LegacyInputMath.ApplyPadLook(
+            start, focus: true, wantsMouseMove: true, fixAngle: false, yawDelta: 15f, pitchDelta: 10f, sensitivityScale: 1f));
+
+        // First frame after FixAngle clears -> normal mouse and gamepad look apply immediately.
+        QcVector afterMouse = VortexArena.Legacy.Presentation.LegacyInputMath.ApplyMouseLook(
+            start, consumed: false, fixAngle: false, dx: 50f, dy: 25f, sensitivity: 3f, sensitivityScale: 1f, viewZoom: 1f);
+        Assert.NotEqual(start, afterMouse);
+        Assert.True(afterMouse.Y < start.Y && afterMouse.X > start.X);
+
+        QcVector afterPad = VortexArena.Legacy.Presentation.LegacyInputMath.ApplyPadLook(
+            start, focus: true, wantsMouseMove: false, fixAngle: false, yawDelta: 15f, pitchDelta: 10f, sensitivityScale: 1f);
+        Assert.Equal(new QcVector(20f, 35f, 0f), afterPad);
+    }
 }

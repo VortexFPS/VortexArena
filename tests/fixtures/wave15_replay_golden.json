@@ -1,0 +1,241 @@
+{
+  "description": "Wave 15 cross-language ReplayScenario golden fixture (C# FailureReplayJson <-> Python replay canonicalizer)",
+  "scenario_key_sha256": "04454db9c8acf1eb3d3258480dd60caa96a7bf6c5b07c4f4546b40608873da99",
+  "canonical_utf8": "{\"botSeed\":42,\"bspSha256\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"combat\":{\"anchor\":{\"x\":\"43960000\",\"y\":\"00000000\",\"z\":\"42000000\"},\"hard\":true,\"kind\":1,\"lateralAxis\":{\"x\":\"00000000\",\"y\":\"3f800000\",\"z\":\"00000000\"},\"lateralSign\":\"bf800000\",\"loadout\":{\"ammo\":[\"00000000\",\"00000000\",\"00000000\",\"00000000\",\"00000000\"],\"armor\":\"00000000\",\"attackReadyIn\":\"00000000\",\"currentId\":1,\"health\":\"43fa0000\",\"nextThinkIn\":\"00000000\",\"ownedIds\":[1],\"permit\":false,\"permitFlipStep\":-1,\"reloading\":false,\"slotState\":4,\"switchId\":1,\"thinkKind\":0},\"occludedOffset\":{\"x\":\"42800000\",\"y\":\"00000000\",\"z\":\"00000000\"},\"origin\":{\"x\":\"43960000\",\"y\":\"42c80000\",\"z\":\"42000000\"},\"revealed\":true,\"speed\":\"435c0000\",\"team\":2,\"velocity\":{\"x\":\"00000000\",\"y\":\"435c0000\",\"z\":\"00000000\"},\"view\":{\"x\":\"00000000\",\"y\":\"43340000\",\"z\":\"00000000\"}},\"configSha256\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"courseSpawn\":{\"x\":\"c3008000\",\"y\":\"43802000\",\"z\":\"42000000\"},\"courseTarget\":{\"x\":\"44800000\",\"y\":\"c4003000\",\"z\":\"42800000\"},\"ctf\":{\"carrying\":true,\"defender\":true,\"enemyFlag\":{\"x\":\"44160000\",\"y\":\"00000000\",\"z\":\"42000000\"},\"enemyNav\":{\"x\":\"44110000\",\"y\":\"00000000\",\"z\":\"42000000\"},\"enemyTeam\":2,\"homeFlag\":{\"x\":\"c4160000\",\"y\":\"00000000\",\"z\":\"42000000\"},\"homeNav\":{\"x\":\"c4110000\",\"y\":\"00000000\",\"z\":\"42000000\"},\"liveRole\":false,\"pickupAwarded\":true,\"playerCaps\":1,\"startKind\":1,\"team\":1,\"teamCaps\":1},\"ducked\":false,\"geometryHash\":\"0123456789abcdef\",\"hold\":{\"approachUrgency\":\"3f666666\",\"calmSpeed\":\"41400000\",\"displacementBearing\":\"3fc00000\",\"displacementStep\":120,\"dwellSeconds\":\"40400000\",\"graceSeconds\":\"3eb33333\",\"initialLift\":\"41800000\",\"phase\":0,\"release\":{\"x\":\"44800000\",\"y\":\"c4003000\",\"z\":\"42800000\"},\"startKind\":3,\"stop\":{\"x\":\"44000000\",\"y\":\"c3800000\",\"z\":\"42400000\"},\"tier\":2},\"legs\":[{\"acceptRadius\":\"42800000\",\"arrival\":2,\"dwellSeconds\":\"40400000\",\"entityOrdinal\":-1,\"goal\":{\"x\":\"44000000\",\"y\":\"c3800000\",\"z\":\"42400000\"},\"requirePickup\":false},{\"acceptRadius\":\"42a00000\",\"arrival\":0,\"dwellSeconds\":\"00000000\",\"entityOrdinal\":17,\"goal\":{\"x\":\"44800000\",\"y\":\"c4003000\",\"z\":\"42800000\"},\"requirePickup\":true}],\"map\":\"stormkeep\",\"maxSteps\":900,\"onGround\":false,\"origin\":{\"x\":\"c2f08000\",\"y\":\"43824000\",\"z\":\"42408000\"},\"routeKind\":9,\"scenarioSeed\":15777,\"spawn\":{\"x\":\"c3008000\",\"y\":\"43802000\",\"z\":\"42000000\"},\"spawnSeed\":24301,\"stage\":12,\"tactics\":{\"aimAngles\":{\"x\":\"c0100000\",\"y\":\"430c0000\",\"z\":\"00000000\"},\"aimRequired\":true,\"aimWeight\":\"3f400000\",\"dangerDir\":{\"x\":\"00000000\",\"y\":\"3f800000\",\"z\":\"00000000\"},\"dangerDuration\":30,\"dangerStart\":25,\"dangerUrgency\":\"3f19999a\",\"goalVelocity\":{\"x\":\"42c80000\",\"y\":\"c2480000\",\"z\":\"00000000\"},\"urgency\":\"3f59999a\"},\"tickSeconds\":\"3c800000\",\"ticksPerStep\":4,\"velocity\":{\"x\":\"43ce4000\",\"y\":\"00000000\",\"z\":\"42f08000\"},\"version\":1,\"view\":{\"x\":\"c0900000\",\"y\":\"4307c000\",\"z\":\"00000000\"},\"weapon\":{\"ammo\":[\"00000000\",\"43480000\",\"42480000\",\"43480000\",\"00000000\"],\"armor\":\"42480000\",\"attackReadyIn\":\"3e000000\",\"currentId\":1,\"health\":\"42c80000\",\"nextThinkIn\":\"3e400000\",\"ownedIds\":[1,2,3],\"permit\":true,\"permitFlipStep\":320,\"reloading\":false,\"slotState\":1,\"switchId\":3,\"thinkKind\":1}}",
+  "scenario": {
+    "version": 1,
+    "map": "stormkeep",
+    "geometryHash": "0123456789abcdef",
+    "bspSha256": "1111111111111111111111111111111111111111111111111111111111111111",
+    "configSha256": "2222222222222222222222222222222222222222222222222222222222222222",
+    "stage": 12,
+    "scenarioSeed": 15777,
+    "botSeed": 42,
+    "spawnSeed": 24301,
+    "maxSteps": 900,
+    "ticksPerStep": 4,
+    "tickSeconds": 0.015625,
+    "routeKind": 9,
+    "courseSpawn": {
+      "x": -128.5,
+      "y": 256.25,
+      "z": 32.0
+    },
+    "courseTarget": {
+      "x": 1024.0,
+      "y": -512.75,
+      "z": 64.0
+    },
+    "spawn": {
+      "x": -128.5,
+      "y": 256.25,
+      "z": 32.0
+    },
+    "origin": {
+      "x": -120.25,
+      "y": 260.5,
+      "z": 48.125
+    },
+    "velocity": {
+      "x": 412.5,
+      "y": 0.0,
+      "z": 120.25
+    },
+    "view": {
+      "x": -4.5,
+      "y": 135.75,
+      "z": 0.0
+    },
+    "onGround": false,
+    "ducked": false,
+    "legs": [
+      {
+        "goal": {
+          "x": 512.0,
+          "y": -256.0,
+          "z": 48.0
+        },
+        "arrival": 2,
+        "dwellSeconds": 3.0,
+        "acceptRadius": 64.0,
+        "requirePickup": false,
+        "entityOrdinal": -1
+      },
+      {
+        "goal": {
+          "x": 1024.0,
+          "y": -512.75,
+          "z": 64.0
+        },
+        "arrival": 0,
+        "dwellSeconds": 0.0,
+        "acceptRadius": 80.0,
+        "requirePickup": true,
+        "entityOrdinal": 17
+      }
+    ],
+    "weapon": {
+      "currentId": 1,
+      "switchId": 3,
+      "ownedIds": [
+        1,
+        2,
+        3
+      ],
+      "ammo": [
+        0.0,
+        200.0,
+        50.0,
+        200.0,
+        0.0
+      ],
+      "health": 100.0,
+      "armor": 50.0,
+      "slotState": 1,
+      "attackReadyIn": 0.125,
+      "reloading": false,
+      "permit": true,
+      "permitFlipStep": 320,
+      "nextThinkIn": 0.1875,
+      "thinkKind": 1
+    },
+    "tactics": {
+      "urgency": 0.85,
+      "aimRequired": true,
+      "aimAngles": {
+        "x": -2.25,
+        "y": 140.0,
+        "z": 0.0
+      },
+      "aimWeight": 0.75,
+      "goalVelocity": {
+        "x": 100.0,
+        "y": -50.0,
+        "z": 0.0
+      },
+      "dangerStart": 25,
+      "dangerDuration": 30,
+      "dangerDir": {
+        "x": 0.0,
+        "y": 1.0,
+        "z": 0.0
+      },
+      "dangerUrgency": 0.6
+    },
+    "combat": {
+      "kind": 1,
+      "hard": true,
+      "origin": {
+        "x": 300.0,
+        "y": 100.0,
+        "z": 32.0
+      },
+      "velocity": {
+        "x": 0.0,
+        "y": 220.0,
+        "z": 0.0
+      },
+      "view": {
+        "x": 0.0,
+        "y": 180.0,
+        "z": 0.0
+      },
+      "anchor": {
+        "x": 300.0,
+        "y": 0.0,
+        "z": 32.0
+      },
+      "lateralAxis": {
+        "x": 0.0,
+        "y": 1.0,
+        "z": 0.0
+      },
+      "lateralSign": -1.0,
+      "occludedOffset": {
+        "x": 64.0,
+        "y": 0.0,
+        "z": 0.0
+      },
+      "speed": 220.0,
+      "revealed": true,
+      "team": 2,
+      "loadout": {
+        "currentId": 1,
+        "switchId": 1,
+        "ownedIds": [
+          1
+        ],
+        "ammo": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "health": 500.0,
+        "armor": 0.0,
+        "slotState": 4,
+        "attackReadyIn": 0.0,
+        "reloading": false,
+        "permit": false,
+        "permitFlipStep": -1,
+        "nextThinkIn": 0.0,
+        "thinkKind": 0
+      }
+    },
+    "ctf": {
+      "team": 1,
+      "enemyTeam": 2,
+      "startKind": 1,
+      "homeFlag": {
+        "x": -600.0,
+        "y": 0.0,
+        "z": 32.0
+      },
+      "enemyFlag": {
+        "x": 600.0,
+        "y": 0.0,
+        "z": 32.0
+      },
+      "homeNav": {
+        "x": -580.0,
+        "y": 0.0,
+        "z": 32.0
+      },
+      "enemyNav": {
+        "x": 580.0,
+        "y": 0.0,
+        "z": 32.0
+      },
+      "carrying": true,
+      "pickupAwarded": true,
+      "teamCaps": 1,
+      "playerCaps": 1,
+      "defender": true,
+      "liveRole": false
+    },
+    "hold": {
+      "startKind": 3,
+      "phase": 0,
+      "tier": 2,
+      "stop": {
+        "x": 512.0,
+        "y": -256.0,
+        "z": 48.0
+      },
+      "release": {
+        "x": 1024.0,
+        "y": -512.75,
+        "z": 64.0
+      },
+      "approachUrgency": 0.9,
+      "dwellSeconds": 3.0,
+      "calmSpeed": 12.0,
+      "graceSeconds": 0.35,
+      "initialLift": 16.0,
+      "displacementStep": 120,
+      "displacementBearing": 1.5
+    },
+    "openingObsSha256": "3333333333333333333333333333333333333333333333333333333333333333"
+  }
+}

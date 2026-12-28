@@ -63,38 +63,29 @@ public sealed class XonoticParityFeaturesTests : IDisposable
     }
 
     [Fact]
-    public void PostProcessFx_ZeroCostWhenDisabled_ActiveOnDamageUnderwaterAndPowerups()
+    public void PostProcessFx_ZeroCostWhenDisabled_ActiveUnderwaterAndOnPowerups()
     {
         // All cvars off -> completely inactive (zero overlay cost)
         var idle = PostProcessFxMath.Compute(
-            postProcessingEnabled: true, maxBlurAlpha: 0f, maxBlurRadius: 8f, damageBlurCvar: 0f, powerupCvar: 0f,
-            damageFlash: 0.9f, underwaterFraction: 1f,
+            postProcessingEnabled: true, maxBlurAlpha: 0f, maxBlurRadius: 8f, powerupCvar: 0f,
+            underwaterFraction: 1f,
             strengthTimeLeft: 15f, shieldTimeLeft: 0f, speedTimeLeft: 0f, invisTimeLeft: 0f, clockSeconds: 1f);
         Assert.False(idle.AnyActive);
         Assert.False(idle.BlurActive);
         Assert.False(idle.VignetteActive);
 
-        // Damage blur active when hud_postprocessing_maxbluralpha + r_damageblur > 0
-        var dmg = PostProcessFxMath.Compute(
-            postProcessingEnabled: true, maxBlurAlpha: 0.6f, maxBlurRadius: 10f, damageBlurCvar: 0.8f, powerupCvar: 0f,
-            damageFlash: 0.75f, underwaterFraction: 0f,
-            strengthTimeLeft: 0f, shieldTimeLeft: 0f, speedTimeLeft: 0f, invisTimeLeft: 0f, clockSeconds: 1f);
-        Assert.True(dmg.BlurActive);
-        Assert.True(dmg.BlurAlpha > 0.1f && dmg.BlurAlpha <= 0.65f);
-        Assert.False(dmg.VignetteActive);
-
-        // Underwater blur active when submerged even with r_damageblur == 0
+        // Underwater blur active when submerged
         var water = PostProcessFxMath.Compute(
-            postProcessingEnabled: true, maxBlurAlpha: 0.5f, maxBlurRadius: 8f, damageBlurCvar: 0f, powerupCvar: 0f,
-            damageFlash: 0f, underwaterFraction: 1f,
+            postProcessingEnabled: true, maxBlurAlpha: 0.5f, maxBlurRadius: 8f, powerupCvar: 0f,
+            underwaterFraction: 1f,
             strengthTimeLeft: 0f, shieldTimeLeft: 0f, speedTimeLeft: 0f, invisTimeLeft: 0f, clockSeconds: 1f);
         Assert.True(water.BlurActive);
         Assert.True(water.BlurAlpha > 0.1f);
 
         // Powerup screen-edge FX active for Strength/Shield/Speed/Invisibility when hud_powerup > 0
         var powerup = PostProcessFxMath.Compute(
-            postProcessingEnabled: true, maxBlurAlpha: 0f, maxBlurRadius: 8f, damageBlurCvar: 0f, powerupCvar: 0.5f,
-            damageFlash: 0f, underwaterFraction: 0f,
+            postProcessingEnabled: true, maxBlurAlpha: 0f, maxBlurRadius: 8f, powerupCvar: 0.5f,
+            underwaterFraction: 0f,
             strengthTimeLeft: 12f, shieldTimeLeft: 0f, speedTimeLeft: 0f, invisTimeLeft: 0f, clockSeconds: 1f);
         Assert.False(powerup.BlurActive);
         Assert.True(powerup.VignetteActive);
@@ -103,8 +94,8 @@ public sealed class XonoticParityFeaturesTests : IDisposable
 
         // Master hud_postprocessing 0 disables blur (powerup edge still respects hud_powerup)
         var postOff = PostProcessFxMath.Compute(
-            postProcessingEnabled: false, maxBlurAlpha: 0.8f, maxBlurRadius: 8f, damageBlurCvar: 0f, powerupCvar: 0f,
-            damageFlash: 1f, underwaterFraction: 1f,
+            postProcessingEnabled: false, maxBlurAlpha: 0.8f, maxBlurRadius: 8f, powerupCvar: 0f,
+            underwaterFraction: 1f,
             strengthTimeLeft: 0f, shieldTimeLeft: 0f, speedTimeLeft: 0f, invisTimeLeft: 0f, clockSeconds: 1f);
         Assert.False(postOff.AnyActive);
     }

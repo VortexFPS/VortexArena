@@ -24,10 +24,11 @@ namespace VortexArena.Server.Bot.Neural;
 /// the first version of this bake did share it and found 995 spans where the serial bake found 1058, a
 /// 6% hole in the map that nothing would have reported.
 ///
-/// <para>So each worker gets both its own trace service AND its own world, built over the SAME
-/// <see cref="Brush"/> objects — brushes are immutable during a trace, so only the grid and the mark array
-/// need duplicating. That costs one grid build per worker (milliseconds) against a bake measured in
-/// seconds, and it needs no change to the engine's hot path.</para>
+/// <para>So each worker gets its own <see cref="TraceService"/> and its own thread-safe
+/// <see cref="CollisionWorld.ShareForThread"/> view over the EXACT SAME canonical static collision world
+/// (preserving broadphase mode, BIH/grid, <c>DarkPlacesArithmetic</c>, clipping hulls, and block chunks).
+/// Both serial 1-worker and parallel N-worker bakes query that identical canonical view so output columns
+/// and spans are bit-for-bit deterministic regardless of worker count.</para>
 /// </summary>
 public static class NavFieldBaker
 {
@@ -35,12 +36,13 @@ public static class NavFieldBaker
     public delegate void Progress(int done, int total);
 
     /// <summary>
-    /// Bake on the calling thread. Deterministic, and the reference implementation
-    /// <see cref="BakeParallel"/> is checked against.
+    /// Bake deterministically using <paramref name="workers"/> workers (default 1 on the calling thread).
+    /// Produces bit-for-bit identical columns and spans across any worker count and matches
+    /// <see cref="BakeParallel"/>.
     /// </summary>
     public static NavField Bake(CollisionWorld world, string mapName, ulong geometryHash,
-        IReadOnlyList<Entity>? mapEntities = null, Progress? progress = null)
-        => BakeInternal(world, mapName, geometryHash, mapEntities, progress, maxDegreeOfParallelism: 1);
+        IReadOnlyList<Entity>? mapEntities = null, Progress? progress = null, int workers = 1)
+        => BakeInternal(world, mapName, geometryHash, mapEntities, progress, maxDegreeOfParallelism: Math.Max(1, workers));
 
     /// <summary>
     /// Bake across <paramref name="threads"/> workers (default: all but two cores, matching the repo's other
@@ -69,7 +71,11 @@ public static class NavFieldBaker
     private static NavField BakeInternal(CollisionWorld world, string mapName, ulong geometryHash,
         EntityVolumes volumes, Progress? progress, int maxDegreeOfParallelism, CancellationToken cancel)
     {
-        Vector3 lo = world.WorldMins, hi = world.WorldMaxs;
+        // W18-A1: Construct one canonical immutable static collision view (preserving UseBih/Bih/PackedBih,
+        // 2D grid, DarkPlacesArithmetic, Q1 hulls, and block chunks) so 1-worker and N-worker bakes query
+        // the exact same geometry, broadphase, and arithmetic rules bit-for-bit.
+        CollisionWorld canonical = CreateCanonicalView(world);
+        Vector3 lo = canonical.WorldMins, hi = canonical.WorldMaxs;
 
         // Pad by one cell so a surface flush with the world bounds still gets a column centred on it.
         int cell = NavField.CellSize;
@@ -84,7 +90,12 @@ public static class NavFieldBaker
         // rather than throwing: the headless tests build exactly that, and a server that fails to boot
         // because a map has no geometry is worse than a server whose bots fall back to the classic steer.
         if (width <= 0 || height <= 0 || width > 4096 || height > 4096)
-            return Empty(mapName, geometryHash, origin, Math.Clamp(width, 1, 4096), Math.Clamp(height, 1, 4096));
+        {
+            NavField empty = Empty(mapName, geometryHash, origin, Math.Clamp(width, 1, 4096), Math.Clamp(height, 1, 4096));
+            empty.BindCollisionWorld(world);
+            empty.BindLethalHurtBoxes(volumes.LethalHurtBoxes);
+            return empty;
+        }
 
         float zTop = hi.Z + 64f;
         float zBottom = lo.Z - 64f;
@@ -127,21 +138,25 @@ public static class NavFieldBaker
 
         if (maxDegreeOfParallelism <= 1)
         {
-            BakeRange(0, height, new TraceService(world));
+            BakeRange(0, height, new TraceService(canonical));
         }
         else
         {
             int workers = Math.Min(maxDegreeOfParallelism, height);
             int rowsPer = (height + workers - 1) / workers;
-            // Parallel.For is allowed to use fewer workers than MaxDegreeOfParallelism. Under the live
-            // trainer load it used exactly one on erbium (135 CPU-seconds on one OS thread, ~0 on every
-            // other), turning a configured 8-way bake into a four-minute serial bake. Dedicated short-lived
-            // workers make the requested bake parallelism a guarantee; each already owns a private world.
+            // Parallel.For is allowed to use fewer workers than MaxDegreeOfParallelism. Dedicated short-lived
+            // workers make the requested bake parallelism a guarantee; each worker receives a thread-safe
+            // ShareForThread() snapshot of the exact same canonical view created on the calling thread.
+            var workerViews = new CollisionWorld[workers];
+            for (int w = 0; w < workers; w++)
+                workerViews[w] = canonical.ShareForThread();
+
             var workerThreads = new Thread[workers];
             var workerErrors = new Exception?[workers];
             for (int w = 0; w < workers; w++)
             {
                 int worker = w;
+                CollisionWorld workerWorld = workerViews[w];
                 workerThreads[w] = new Thread(() =>
                 {
                     try
@@ -149,8 +164,8 @@ public static class NavFieldBaker
                         int y0 = worker * rowsPer;
                         int y1 = Math.Min(height, y0 + rowsPer);
                         if (y0 >= y1) return;
-                        // A private world AND a private service per worker: see the thread-safety note above.
-                        BakeRange(y0, y1, new TraceService(PrivateView(world)));
+                        // A private TraceService + canonical ShareForThread view per worker.
+                        BakeRange(y0, y1, new TraceService(workerWorld));
                     }
                     catch (Exception ex)
                     {
@@ -190,21 +205,23 @@ public static class NavFieldBaker
         }
 
         var field = new NavField(mapName, geometryHash, origin, width, height, columnStart, columnCount, spans);
+        field.BindCollisionWorld(world);
+        field.BindLethalHurtBoxes(volumes.LethalHurtBoxes);
         LinkNeighbours(field, spans, columnStart, columnCount, width, height);
         return field;
     }
 
     /// <summary>
-    /// A collision world one worker can query alone: the same brush objects, its own broadphase grid and
-    /// its own dedup marks. Brushes are read-only during a trace, so this shares the geometry and
-    /// duplicates only the mutable query state.
+    /// Prepare the single canonical static collision view queried identically by both serial (1-worker) and
+    /// parallel (N-worker) bakes: finalizes the active broadphase (BIH/PackedBih or 2D grid) and liquid brush
+    /// flags on the calling thread, then returns an immutable <see cref="CollisionWorld.ShareForThread()"/> view
+    /// preserving <c>DarkPlacesArithmetic</c>, <c>UseBih</c>, clipping hulls, and block chunks.
     /// </summary>
-    private static CollisionWorld PrivateView(CollisionWorld shared)
+    private static CollisionWorld CreateCanonicalView(CollisionWorld shared)
     {
-        var view = new CollisionWorld();
-        view.AddBrushes(shared.Brushes);
-        view.BuildGrid();
-        return view;
+        shared.BuildBroadphase();
+        _ = shared.HasLiquidBrushes;
+        return shared.ShareForThread();
     }
 
     private static NavField Empty(string mapName, ulong hash, Vector3 origin, int w, int h)
@@ -251,13 +268,16 @@ public static class NavFieldBaker
             var content = NavContent.None;
 
             // Sky underfoot is the void: falling here is a death, not a drop.
-            if ((down.DpHitContents & SuperContents.Sky) != 0)
+            // Check both SUPERCONTENTS_SKY (Q1/synthetic fixtures) and Q3SURFACEFLAG_SKY (real Q3/Xonotic IBSPs).
+            if ((down.DpHitContents & SuperContents.Sky) != 0
+                || (down.DpHitQ3SurfaceFlags & Q3SurfaceFlags.Sky) != 0)
                 content |= NavContent.Void;
 
             // Liquid a hands-breadth above the floor decides the medium. One PointContents, not a trace.
+            // Wave 14 R2: preserve legacy Lethal/Harmful bits while also stamping distinct Lava/Slime bits.
             int pc = trace.PointContents(new Vector3(wx, wy, floorZ + 8f));
-            if ((pc & SuperContents.Lava) != 0) content |= NavContent.Lethal;
-            else if ((pc & SuperContents.Slime) != 0) content |= NavContent.Harmful;
+            if ((pc & SuperContents.Lava) != 0) content |= NavContent.Lethal | NavContent.Lava;
+            else if ((pc & SuperContents.Slime) != 0) content |= NavContent.Harmful | NavContent.Slime;
             else if ((pc & SuperContents.Water) != 0) content |= NavContent.Water;
 
             // Entity hazards: trigger_hurt volumes overlapping the standing space.
@@ -385,11 +405,17 @@ public static class NavFieldBaker
     {
         internal readonly HazardVolume[] Hazards;
         internal readonly MoverVolume[] Movers;
-        internal EntityVolumes(HazardVolume[] hazards, MoverVolume[] movers) { Hazards = hazards; Movers = movers; }
+        internal readonly NavField.LethalHurtBox[] LethalHurtBoxes;
+        internal EntityVolumes(HazardVolume[] hazards, MoverVolume[] movers, NavField.LethalHurtBox[] lethalHurtBoxes)
+        {
+            Hazards = hazards;
+            Movers = movers;
+            LethalHurtBoxes = lethalHurtBoxes;
+        }
     }
 
     internal static EntityVolumes GatherEntityVolumes(IReadOnlyList<Entity>? entities)
-        => new(GatherHazards(entities), GatherMovers(entities));
+        => new(GatherHazards(entities), GatherMovers(entities), NavField.ExtractLethalHurtBoxes(entities));
 
     internal readonly struct HazardVolume
     {
@@ -437,7 +463,8 @@ public static class NavFieldBaker
             Entity e = entities[i];
             if (e.IsFreed) continue;
             string cn = e.ClassName;
-            if (!(cn.StartsWith("func_plat", StringComparison.Ordinal)
+            if (!(cn is "plat" or "door" or "door_rotating"
+                  || cn.StartsWith("func_plat", StringComparison.Ordinal)
                   || cn.StartsWith("func_door", StringComparison.Ordinal)
                   || cn.StartsWith("func_train", StringComparison.Ordinal)
                   || cn.StartsWith("func_bobbing", StringComparison.Ordinal)))

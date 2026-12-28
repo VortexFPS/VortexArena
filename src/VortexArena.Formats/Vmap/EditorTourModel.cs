@@ -113,3 +113,91 @@ public sealed class EditorTourModel
         IsDismissed = false;
     }
 }
+
+/// <summary>Result of computing Quick Tour card placement within the editor viewport.</summary>
+public readonly record struct EditorTourPlacement(int WidthPx, int RightMarginPx, int BottomClearPx);
+
+/// <summary>
+/// Godot-free responsive sizing helpers for small editor viewports (for example 960×540), keeping the
+/// 1280×720+ baseline untouched while preventing toolbar overflow and Quick Tour / Blocks dock collisions.
+/// </summary>
+public static class EditorHudResponsiveLayout
+{
+    public const float MinScale = 0.75f;
+    public const float MaxScale = 1.75f;
+
+    // Viewports at or above 1180×640 keep the player's requested cl_editor_hud_scale unchanged (1.0×).
+    private const float ComfortWidthPx = 1180f;
+    private const float ComfortHeightPx = 640f;
+
+    private const float TourBaseWidthPx = 312f;
+    private const float TourBaseRightMarginPx = 12f;
+    private const float TourBaseBottomClearPx = 40f;       // EditorStatusBar.BaseHeight (26) + 14
+    private const float TourBlocksBottomClearPx = 170f;    // clears StatusBar + hint bar + 9-slot hotbar + shape strip
+    private const float BlocksDockClearWidthPx = 700f;     // centered Blocks shape strip width at scale 1.0
+    private const float EstimatedTourHeightPx = 225f;
+    private const float TopSafeMarginPx = 50f;             // EditorTopBar.BaseHeight (38) + 12
+
+    /// <summary>Clamp a raw <c>cl_editor_hud_scale</c> value to the supported display range.</summary>
+    public static float ClampScale(float scale)
+        => float.IsFinite(scale) ? Math.Clamp(scale, MinScale, MaxScale) : 1f;
+
+    /// <summary>
+    /// Fit <paramref name="requestedScale"/> to small viewports below 1180×640 without altering 1280×720+
+    /// layouts. Scales proportionally down to <see cref="MinScale"/> (0.75) so docked bars and hotbars fit.
+    /// </summary>
+    public static float FitScaleForViewport(float requestedScale, float viewportWidth, float viewportHeight)
+    {
+        float baseScale = ClampScale(requestedScale);
+        if (!float.IsFinite(viewportWidth) || !float.IsFinite(viewportHeight) || viewportWidth <= 0f || viewportHeight <= 0f)
+            return baseScale;
+
+        float fit = MathF.Min(1f, MathF.Min(viewportWidth / ComfortWidthPx, viewportHeight / ComfortHeightPx));
+        return ClampScale(baseScale * fit);
+    }
+
+    /// <summary>
+    /// Compute the Quick Tour card's width and margins for the active viewport. In the Blocks workspace on
+    /// narrow viewports where the bottom-center hotbar/shape strip would overlap a bottom-right card, the card
+    /// lifts cleanly above the Blocks dock while staying below the top bar.
+    /// </summary>
+    public static EditorTourPlacement ComputeTourPlacement(
+        float hudScale,
+        float viewportWidth,
+        float viewportHeight,
+        bool avoidBlocksBottomDock)
+    {
+        float s = ClampScale(hudScale);
+        int rightPx = Math.Max(1, (int)MathF.Round(TourBaseRightMarginPx * s));
+        int desiredWidth = Math.Max(1, (int)MathF.Round(TourBaseWidthPx * s));
+        int widthPx = desiredWidth;
+        if (float.IsFinite(viewportWidth) && viewportWidth > 0f)
+        {
+            int maxWidth = Math.Max(180, (int)MathF.Floor(viewportWidth - rightPx * 2f));
+            widthPx = Math.Min(desiredWidth, maxWidth);
+        }
+
+        float bottomBase = TourBaseBottomClearPx;
+        if (avoidBlocksBottomDock)
+        {
+            // Raise above the centered Blocks bottom dock whenever the dock's right edge would reach the card.
+            float dockHalf = BlocksDockClearWidthPx * 0.5f * s;
+            float dockRight = (viewportWidth > 0f ? viewportWidth * 0.5f : 640f) + dockHalf;
+            float cardLeft = (viewportWidth > 0f ? viewportWidth : 1280f) - rightPx - widthPx;
+            if (cardLeft < dockRight + 16f * s)
+                bottomBase = TourBlocksBottomClearPx;
+        }
+
+        int bottomPx = Math.Max(1, (int)MathF.Round(bottomBase * s));
+        if (float.IsFinite(viewportHeight) && viewportHeight > 0f)
+        {
+            int minBottom = Math.Max(1, (int)MathF.Round(TourBaseBottomClearPx * s));
+            int maxBottom = (int)MathF.Floor(viewportHeight - (TopSafeMarginPx + EstimatedTourHeightPx) * s);
+            if (maxBottom < minBottom)
+                maxBottom = minBottom;
+            bottomPx = Math.Clamp(bottomPx, minBottom, maxBottom);
+        }
+
+        return new EditorTourPlacement(widthPx, rightPx, bottomPx);
+    }
+}

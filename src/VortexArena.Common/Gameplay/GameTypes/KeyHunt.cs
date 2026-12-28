@@ -94,9 +94,10 @@ public sealed class KeyHunt : GameType
     // ----- carried-key orbit (QC kh_Key_Think #ifndef KH_PLAYER_USE_ATTACHMENT — the LIVE path; the attachment
     // block is commented out in Base sv_keyhunt.qc:37). The carried key circles the carrier at radius KH_KEY_XYDIST
     // and height KH_KEY_ZSHIFT, the yaw advancing at KH_KEY_XYSPEED deg/sec from the key's per-team spawn angle. -----
-    private const float KeyZShift  = 22f; // QC KH_KEY_ZSHIFT
-    private const float KeyXyDist  = 24f; // QC KH_KEY_XYDIST
-    private const float KeyXySpeed = 45f; // QC KH_KEY_XYSPEED
+    public const float KeyZShift  = 22f; // QC KH_KEY_ZSHIFT
+    public const float KeyXyDist  = 24f; // QC KH_KEY_XYDIST
+    public const float KeyOrbitSpeed = 45f; // QC KH_KEY_XYSPEED
+    private const float KeyXySpeed = KeyOrbitSpeed;
 
     // ----- carrier/noncarrier combat damage+force matrix cvars (QC Damage_Calculate; stock all "1 1 1") -----
     private const string CvarCarrierDamage    = "g_balance_keyhunt_carrier_damage";
@@ -208,6 +209,8 @@ public sealed class KeyHunt : GameType
         DisplayName = "Key Hunt";
         TeamGame = true;
     }
+
+    public override bool IsHiddenInMenu => true;
 
     public override string MenuSummary => "Gather all the keys to win the round";
 
@@ -464,7 +467,10 @@ public sealed class KeyHunt : GameType
         AddCol(player, "KH_PICKUPS", 1); // QC kh_Key_Collect: GameRules_scoring_add(player, KH_PICKUPS, 1)
         // Attach the world entity to the new carrier (QC kh_Key_Attach) when the entity layer is live.
         if (key.Entity is not null)
+        {
             GametypeEntities.AttachToCarrier(key.Entity, player, new Vector3(0f, 0f, KeyZShift));
+            OrbitCarriedKey(key);
+        }
 
         // QC: the capture is decided by the maxdist geometry in kh_Key_Think, not at pickup time.
         return CheckCaptureGeometry();
@@ -826,7 +832,10 @@ public sealed class KeyHunt : GameType
         key.DropTime = 0f;
         key.ReturnDeadline = null;
         if (key.Entity is not null)
+        {
             GametypeEntities.AttachToCarrier(key.Entity, player, new Vector3(0f, 0f, KeyZShift));
+            OrbitCarriedKey(key);
+        }
     }
 
     /// <summary>
@@ -852,7 +861,10 @@ public sealed class KeyHunt : GameType
         key.ReturnDeadline = null;
         key.Carrier = player;
         if (key.Entity is not null)
+        {
             GametypeEntities.AttachToCarrier(key.Entity, player, new Vector3(0f, 0f, KeyZShift));
+            OrbitCarriedKey(key);
+        }
 
         // Only an enemy collecting earns the collect score + the PICKUPS stat (QC kh_dropperteam != player.team).
         if (!wasOwnDrop)
@@ -967,7 +979,14 @@ public sealed class KeyHunt : GameType
         // A loose key timing out ends the round and removes the entire world list.
         foreach (var key in _worldKeys)
         {
-            if (key.Carrier is not null || key.ReturnDeadline is not float deadline || now <= deadline)
+            if (key.Carrier is not null)
+            {
+                // Update carried-key orbit every server tick (72 Hz) instead of only on KeyThinkEntity's 20 Hz
+                // cadence so the networked key origin tracks carrier movement smoothly without 50 ms freezes/jumps.
+                OrbitCarriedKey(key);
+                continue;
+            }
+            if (key.ReturnDeadline is not float deadline || now <= deadline)
                 continue;
             AutoReturnKey(key);
             return;

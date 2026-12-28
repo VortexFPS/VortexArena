@@ -79,11 +79,11 @@ public sealed partial class NetGame : Node3D
     }
 
     internal void ConfigureReplay(PreparedReplay replay, string playerName, VirtualFileSystem? vfs,
-        VortexArena.Engine.Simulation.CvarService? cvars, int port)
+        VortexArena.Engine.Simulation.CvarService? cvars, int port, AssetLoader? sharedAssets = null)
     {
         var header = replay.Playback.Header;
         ConfigureListenServer(header.MapName, header.Gametype, botCount: 0, port: port, playerName: playerName,
-            serverName: "Vortex Arena Replay", vfs: vfs, cvars: cvars);
+            serverName: "Vortex Arena Replay", vfs: vfs, cvars: cvars, sharedAssets: sharedAssets);
         _replayDemoPath = replay.Path;
         _demoPlayback = replay.Playback;
     }

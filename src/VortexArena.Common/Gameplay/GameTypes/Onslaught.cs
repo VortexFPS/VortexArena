@@ -136,6 +136,8 @@ public sealed class Onslaught : GameType
         CpCombat = new OnslaughtControlPoint(this);
     }
 
+    public override bool IsHiddenInMenu => true;
+
     /// <summary>Absolute sim time this overtime decay last fired (one step per second, QC ons_overtime_damagedelay).</summary>
     private float _nextOvertimeDecay;
 

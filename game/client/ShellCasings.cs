@@ -78,6 +78,9 @@ public sealed partial class ShellCasings : Node3D
     private Func<NVec3, NVec3, CasingTrace>? _traceHook;
     private DebrisTrace? _traceOverride;
     internal DebrisTrace? WorldTrace { get; set; }
+    /// <summary>Optional <see cref="SharedMeshCache"/> ownership scope (non-null for private loaders such as
+    /// legacy sessions so cached meshes/materials are cleared and disposed on teardown).</summary>
+    internal object? MeshCacheScope { get; set; }
 
     /// <summary>
     /// Optional host-supplied model loader (e.g. <c>AssetLoader.LoadModel</c>): given a virtual model path
@@ -439,7 +442,7 @@ public sealed partial class ShellCasings : Node3D
     private (Mesh, Material?, Transform3D) ResolveMesh(CasingKind kind)
     {
         string vpath = kind == CasingKind.Shell ? "models/casing_shell.mdl" : "models/casing_bronze.iqm";
-        if (ModelLoader is not null && SharedMeshCache.Instantiate(vpath, () => ModelLoader(vpath)) is { } mi)
+        if (ModelLoader is not null && SharedMeshCache.Instantiate(vpath, () => ModelLoader(vpath), MeshCacheScope) is { } mi)
         {
             Material? mat = mi.MaterialOverride;
             if (mat is null && mi.GetSurfaceOverrideMaterialCount() > 0)

@@ -33,6 +33,9 @@ public struct MatchStateWire
     /// <summary>Optional suffix.</summary>
     public bool HasMapWeapons;
     public ulong MapWeaponBits;
+    /// <summary>Optional suffix: authoritative server slowmo / host_timescale factor.</summary>
+    public bool HasTimeScale;
+    public float TimeScale;
 
     /// <summary>Write the body (everything after the control byte). Game start first — see
     /// <see cref="GameStartPacketOffset"/>.</summary>
@@ -52,6 +55,7 @@ public struct MatchStateWire
         w.WriteLong(SecretsFound);
         w.WriteULong((uint)MapWeaponBits);
         w.WriteULong((uint)(MapWeaponBits >> 32));
+        w.WriteFloat(HasTimeScale ? TimeScale : (TimeScale > 0f ? TimeScale : 1f));
     }
 
     /// <summary>Read a body (the reader positioned after the control byte). False when the mandatory part (through
@@ -81,6 +85,15 @@ public struct MatchStateWire
         {
             m.HasMapWeapons = true;
             m.MapWeaponBits = r.ReadULong() | ((ulong)r.ReadULong() << 32);
+        }
+        if (r.Remaining >= sizeof(float))
+        {
+            float ts = r.ReadFloat();
+            if (!r.BadRead && float.IsFinite(ts) && ts >= 0f)
+            {
+                m.HasTimeScale = true;
+                m.TimeScale = ts;
+            }
         }
         return true;
     }

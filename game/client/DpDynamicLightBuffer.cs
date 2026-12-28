@@ -246,10 +246,59 @@ public static class DpDynamicLightBuffer
         {
             for (int i = s_worldCells.Count - 1; i >= 0; i--)
             {
-                if (!s_worldCells[i].Node.TryGetTarget(out MeshInstance3D? existing) || !GodotObject.IsInstanceValid(existing))
+                if (!s_worldCells[i].Node.TryGetTarget(out MeshInstance3D? existing)
+                    || !GodotObject.IsInstanceValid(existing)
+                    || existing.IsQueuedForDeletion())
+                {
+                    if (s_worldCells[i].Overridden)
+                        s_overriddenCellCount = Math.Max(0, s_overriddenCellCount - 1);
                     s_worldCells.RemoveAt(i);
+                }
             }
             s_worldCells.Add(new TrackedWorldCell(cellNode, bounds, surfaces));
+        }
+    }
+
+    /// <summary>Drop dead or queued-for-deletion world cells so their <c>ShaderMaterial</c> arrays (which hold
+    /// <c>WorldMegaBatch</c> <c>Texture2DArray</c>s and <c>LightmapAtlas</c>es) are never pinned across matches
+    /// when <c>UseTierSplit</c> is false.</summary>
+    public static void PruneWorldCells()
+    {
+        lock (s_gate)
+        {
+            for (int i = s_worldCells.Count - 1; i >= 0; i--)
+            {
+                if (!s_worldCells[i].Node.TryGetTarget(out MeshInstance3D? existing)
+                    || !GodotObject.IsInstanceValid(existing)
+                    || existing.IsQueuedForDeletion()
+                    || !existing.IsInsideTree())
+                {
+                    if (s_worldCells[i].Overridden)
+                        s_overriddenCellCount = Math.Max(0, s_overriddenCellCount - 1);
+                    s_worldCells.RemoveAt(i);
+                }
+            }
+            for (int i = s_tracked.Count - 1; i >= 0; i--)
+            {
+                if (!s_tracked[i].Material.TryGetTarget(out ShaderMaterial? mat) || !GodotObject.IsInstanceValid(mat))
+                    s_tracked.RemoveAt(i);
+            }
+        }
+    }
+
+    /// <summary>Clear every tracked world cell on match/level teardown so no strong reference to any
+    /// <c>WorldMegaBatch</c> or <c>LightmapAtlas</c> material survives the exiting map.</summary>
+    public static void ClearWorldCells()
+    {
+        lock (s_gate)
+        {
+            s_worldCells.Clear();
+            s_overriddenCellCount = 0;
+            for (int i = s_tracked.Count - 1; i >= 0; i--)
+            {
+                if (!s_tracked[i].Material.TryGetTarget(out ShaderMaterial? mat) || !GodotObject.IsInstanceValid(mat))
+                    s_tracked.RemoveAt(i);
+            }
         }
     }
 
@@ -310,6 +359,11 @@ public static class DpDynamicLightBuffer
         }
     }
 
+    private static int SafeSurfaceOverrideLimit(MeshInstance3D node) =>
+        node.Mesh is { } mesh && GodotObject.IsInstanceValid(mesh)
+            ? Math.Min(mesh.GetSurfaceCount(), node.GetSurfaceOverrideMaterialCount())
+            : 0;
+
     private static void ClearAllWorldCellOverrides()
     {
         lock (s_gate)
@@ -325,8 +379,13 @@ public static class DpDynamicLightBuffer
                 }
                 if (cell.Overridden)
                 {
+                    int limit = SafeSurfaceOverrideLimit(node);
                     for (int s = 0; s < cell.Surfaces.Length; s++)
-                        node.SetSurfaceOverrideMaterial(cell.Surfaces[s].SurfaceIndex, null);
+                    {
+                        int idx = cell.Surfaces[s].SurfaceIndex;
+                        if ((uint)idx < (uint)limit)
+                            node.SetSurfaceOverrideMaterial(idx, null);
+                    }
                     cell.Overridden = false;
                 }
             }
@@ -382,25 +441,43 @@ public static class DpDynamicLightBuffer
                     cell.LastTouchedTicks = now;
                     if (!cell.Overridden)
                     {
-                        cell.DlightOverrides ??= new ShaderMaterial?[cell.Surfaces.Length];
-                        for (int s = 0; s < cell.Surfaces.Length; s++)
+                        int limit = SafeSurfaceOverrideLimit(node);
+                        if (limit > 0)
                         {
-                            ShaderMaterial baseMat = cell.Surfaces[s].BaseMaterial;
-                            if (!GodotObject.IsInstanceValid(baseMat)) continue;
-                            ShaderMaterial? ov = cell.DlightOverrides[s];
-                            if (ov is null || !GodotObject.IsInstanceValid(ov))
-                                cell.DlightOverrides[s] = ov = GetOrCreateDlightCloneLocked(baseMat);
-                            if (ov is not null)
-                                node.SetSurfaceOverrideMaterial(cell.Surfaces[s].SurfaceIndex, ov);
+                            cell.DlightOverrides ??= new ShaderMaterial?[cell.Surfaces.Length];
+                            bool applied = false;
+                            for (int s = 0; s < cell.Surfaces.Length; s++)
+                            {
+                                int idx = cell.Surfaces[s].SurfaceIndex;
+                                if ((uint)idx >= (uint)limit) continue;
+                                ShaderMaterial baseMat = cell.Surfaces[s].BaseMaterial;
+                                if (!GodotObject.IsInstanceValid(baseMat)) continue;
+                                ShaderMaterial? ov = cell.DlightOverrides[s];
+                                if (ov is null || !GodotObject.IsInstanceValid(ov))
+                                    cell.DlightOverrides[s] = ov = GetOrCreateDlightCloneLocked(baseMat);
+                                if (ov is not null)
+                                {
+                                    node.SetSurfaceOverrideMaterial(idx, ov);
+                                    applied = true;
+                                }
+                            }
+                            if (applied)
+                            {
+                                cell.Overridden = true;
+                                s_overriddenCellCount++;
+                            }
                         }
-                        cell.Overridden = true;
-                        s_overriddenCellCount++;
                     }
                 }
                 else if (cell.Overridden && now - cell.LastTouchedTicks >= holdTicks)
                 {
+                    int limit = SafeSurfaceOverrideLimit(node);
                     for (int s = 0; s < cell.Surfaces.Length; s++)
-                        node.SetSurfaceOverrideMaterial(cell.Surfaces[s].SurfaceIndex, null);
+                    {
+                        int idx = cell.Surfaces[s].SurfaceIndex;
+                        if ((uint)idx < (uint)limit)
+                            node.SetSurfaceOverrideMaterial(idx, null);
+                    }
                     cell.Overridden = false;
                     s_overriddenCellCount = Math.Max(0, s_overriddenCellCount - 1);
                 }

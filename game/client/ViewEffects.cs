@@ -143,6 +143,20 @@ public partial class ViewEffects : CanvasLayer
             ActiveInstance = null;
     }
 
+    /// <summary>Eagerly resolve <c>gfx/blood</c> into <see cref="TextureCache"/> behind the loading screen so the
+    /// first damage hit never decodes/uploads it synchronously on the frame thread.</summary>
+    public void Prewarm()
+    {
+        if (_bloodSplat is null || _bloodSplatHasTex || TextureCache.VfsResolver is null)
+            return;
+        Texture2D? tex = TextureCache.Get(VortexArena.Common.Gameplay.ReticleCatalog.BloodOverlayPath);
+        if (tex is not null)
+        {
+            _bloodSplat.Texture = tex;
+            _bloodSplatHasTex = true;
+        }
+    }
+
     /// <summary>The centred <c>gfx/blood</c> splatter (QC HUD_Damage <c>drawpic(splash_pos, "gfx/blood", splash_size,
     /// …)</c>): a SQUARE sized to the larger screen axis (<c>splash_size = max(conwidth, conheight)</c>) and centred,
     /// so it always covers the viewport and overflows the shorter axis (it is NOT aspect-stretched in Base).</summary>

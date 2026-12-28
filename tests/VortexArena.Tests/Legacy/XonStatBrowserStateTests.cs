@@ -611,9 +611,9 @@ public sealed class XonStatBrowserStateTests
         s.SetQuery("Ali ce&x");
         XonStatPlayerSummary found = Assert.Single((await Load(s, client)).Rows<XonStatPlayerSummary>());
         Assert.Equal("Alice", found.StrippedNick);
-        string asked = Assert.Single(net.Asked);
-        Assert.StartsWith("/players.json?", asked);
-        Assert.DoesNotContain("&x", asked); // the query is escaped
+        Assert.StartsWith("/players?", net.Asked.First());
+        Assert.StartsWith("/players.json?", net.Asked.Last());
+        Assert.All(net.Asked, asked => Assert.DoesNotContain("&x", asked)); // the query is escaped
 
         s.PushPlayer(4242);
         Assert.Equal("Player 4242", s.Current.Title);

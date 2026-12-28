@@ -134,6 +134,8 @@ public sealed class Assault : GameType
         TeamGame = true;
     }
 
+    public override bool IsHiddenInMenu => true;
+
     // ============================================================================================
     //  Objective-chain ENTITIES (QC target_objective / _decrease / func_assault_destructible / roundend)
     // ============================================================================================

@@ -265,7 +265,10 @@ public sealed class ClientManager
         // Build the player edict through the engine entity table so it gets a slot/index, then re-tag it as
         // a Player (the table's Spawn() yields a bare Entity; in this port a client IS a Player subclass, so
         // we construct the Player and register it into the same dense list the table manages).
-        Player p = new() { NetName = netName ?? (isBot ? "bot" : "player"), PersistentId = persistentId };
+        string resolvedName = isBot
+            ? (string.IsNullOrWhiteSpace(netName) ? "bot" : netName)
+            : PlayerNamePolicy.EnsureValid(netName, fallback: PlayerNamePolicy.DefaultFallbackName);
+        Player p = new() { NetName = resolvedName, PersistentId = persistentId };
         p.PlayerId = _nextPlayerId++;        // QC .playerid: a per-match unique id for the event log / stats
         p.NetAddress = isBot ? "bot" : netAddress ?? "";
         RegisterEntity(p);
@@ -664,6 +667,14 @@ public sealed class ClientManager
             p.AutoJoinChecked = 1; // QC CS(this).autojoin_checked = 1
             if (JoinAllowed(p, now))
             {
+                if (_teamplay.IsTeamGame && (int)p.Team == Teams.None
+                    && !_teamplay.HasRealForcedTeam(p)
+                    && _teamplay.QueueNeeded(p, p.WantsJoin, _players,
+                        IsWarmup?.Invoke() ?? false, Api.Cvars.GetFloat("g_campaign") != 0f))
+                {
+                    _teamplay.EnqueueJoin(p, p.WantsJoin);
+                    return true;
+                }
                 Join(p);
                 // Join can still fail (e.g. no usable spawn point yet) and re-set IsObserver — keep retrying
                 // rather than latching off permanently with AutoJoinChecked == 1.
@@ -808,8 +819,8 @@ public sealed class ClientManager
         p.SetResourceExplicit(ResourceType.Armor, Cvars.FloatOr("g_balance_armor_start", 0f));
         p.OwnedWeapons.Clear();
         p.OwnedWeaponSet.Clear();
-        p.ActiveWeaponId = -1;
-        p.SwitchWeaponId = -1;
+        // QC PutObserverInServer removes its weapon entities, not just the inventory bits.
+        p.ResetWeaponSlots();
 
         // QC: setmodel(MDL_Null) — hide the body. Observers are also excluded from the entity stream
         // (ServerNet skips IsObserver), so no client sees a phantom at the observer's origin.
@@ -904,6 +915,7 @@ public sealed class ClientManager
         spectator.SetResourceExplicit(ResourceType.Rockets, target.GetResource(ResourceType.Rockets));
         spectator.SetResourceExplicit(ResourceType.Cells, target.GetResource(ResourceType.Cells));
         spectator.SetResourceExplicit(ResourceType.Fuel, target.GetResource(ResourceType.Fuel));
+        spectator.Items = target.Items; // QC client.qc:1800 this.items = spectatee.items (IT_UNLIMITED_AMMO, jetpack, etc.)
         spectator.ActiveWeaponId = target.ActiveWeaponId;
         spectator.SwitchWeaponId = target.SwitchWeaponId;
         spectator.OwnedWeaponSet = target.OwnedWeaponSet;   // WepSet is a bit-struct — plain value copy

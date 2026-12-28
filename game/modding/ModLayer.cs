@@ -1,10 +1,12 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
 using Godot;
 using VortexArena.Common.Config;
+using VortexArena.Common.Loading;
 using VortexArena.Engine.Simulation;
 using VortexArena.Formats.Vfs;
 using VortexArena.Game.Client;
@@ -286,6 +288,35 @@ public partial class ModLayer : Control, IModHost
         _sendToServer = null;
         ClosePrompt();
         if (_sandbox is null) ClearPresentation();
+    }
+
+    private readonly DownloadSpeedMeter _downloadSpeed = new();
+
+    /// <summary>
+    /// The file of the server's mod that is arriving now, for the loading screen; null when none is. The names in it are
+    /// the server's, stripped of colour codes and control characters.
+    /// </summary>
+    public LoadingDownloadState? DownloadState(string serverName)
+    {
+        if (_session?.Offer is not { DownloadingFile: { } file } offer)
+        {
+            _downloadSpeed.Reset();
+            return null;
+        }
+        return new LoadingDownloadState
+        {
+            FileName = Shown(file.Name),
+            // A mod is one module and the packages it draws and plays from; those never hold a level.
+            Kind = LoadingDownloadKinds.Classify(file.Name) == LoadingDownloadKind.WasmMod ? LoadingDownloadKind.WasmMod : LoadingDownloadKind.AssetPack,
+            BytesReceived = offer.DownloadingFileBytes,
+            TotalBytes = file.SizeBytes,
+            BytesPerSecond = _downloadSpeed.Update(offer.DownloadedBytes, Clock),
+            CurrentFileIndex = offer.DownloadingFileNumber,
+            TotalFiles = offer.DownloadFileCount,
+            SourceUrlOrServer = Shown(serverName),
+        };
+
+        static string Shown(string text) => string.Concat(HudText.Strip(text).Where(c => !char.IsControl(c)).Take(120));
     }
 
     private void InvalidateAssets(AssetLoader loader, bool shadersChanged)

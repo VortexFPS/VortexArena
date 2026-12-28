@@ -1,0 +1,20 @@
+diff --git a/servers/audio/audio_server.cpp b/servers/audio/audio_server.cpp
+index b90ce16..81bc80d 100644
+--- a/servers/audio/audio_server.cpp
++++ b/servers/audio/audio_server.cpp
+@@ -1644,6 +1644,15 @@ void AudioServer::finish() {
+ 		AudioDriverManager::get_driver(i)->finish();
+ 	}
+ 
++	// vortex: audio-server-finish-playback-leak (backport of godotengine/godot@dfbb674fa5).
++	// SafeList::~SafeList() only frees nodes already in the graveyard, and stop_playback_stream()
++	// defers removal to the next audio mix callback. Drain any remaining active playbacks once
++	// the audio drivers stop so their Ref<AudioStreamPlayback> and bus StringName do not leak.
++	for (AudioStreamPlaybackListNode *playback : playback_list) {
++		_delete_stream_playback_list_node(playback);
++	}
++	_cleanup_lists();
++
+ 	for (int i = 0; i < buses.size(); i++) {
+ 		memdelete(buses[i]);
+ 	}

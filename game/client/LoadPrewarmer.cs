@@ -685,7 +685,7 @@ internal sealed class LoadPrewarmer : IDisposable
                 foreach (string m in renderModels)
                     QueueModelAndTextures(m, _renderTexSubLatch, _itemMaterials, PrioItems);
                 for (int i = 0; i < hudTextures.Count; i++)
-                    QueueTexture(hudTextures[i], _renderTexSubLatch, PrioItems);
+                    QueueTexture(hudTextures[i], _renderTexSubLatch, PrioItems, allowSlowEncoder: true);
             }
             finally
             {
@@ -1028,7 +1028,7 @@ internal sealed class LoadPrewarmer : IDisposable
             try
             {
                 if (!_stopping)
-                    PreloadedDecalGeometry = DecalSplats.BuildPreparedGeometry(bsp);
+                    PreloadedDecalGeometry = DecalSplats.BuildPreparedGeometry(bsp, tessTol);
             }
             finally { _decalsLatch.Done(); }
         }, PrioMap);

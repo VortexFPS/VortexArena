@@ -578,8 +578,10 @@ public sealed class Arc : Weapon
 
         void SendSection(Vector3[] points)
         {
+            bool fromGun = sectionId == 0;
             var path = new ArcPath(actor.Index, slot.Index, sectionId++, points);
-            EffectEmitter.Emit(line, points[0], points[^1], 0, beamColor, beamColor, arcPath: path);
+            if (fromGun) EffectEmitter.EmitShot(line, actor, points[0], points[^1], beamColor, path);
+            else EffectEmitter.Emit(line, points[0], points[^1], 0, beamColor, beamColor, arcPath: path);
         }
 
         st.ArcBeam = actor; // mark the beam as live this frame

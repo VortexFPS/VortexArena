@@ -205,6 +205,8 @@ internal sealed class SkyWorker : IDisposable
                         continue;
                     }
                     SkyBake fine = job.Bake(baker!, cancel, preview: false);
+                    if (!job.Settle)
+                        baker!.ReleaseScope(); // free 150-272 MB terrain intermediates immediately after one-shot bake
                     Publish(job, fine, cancel);
                     if (!job.Settle || !cancel.WaitHandle.WaitOne(SettleMs * 4))
                         SkyStore.Keep(job.Values, job.Size, fine, cancel);

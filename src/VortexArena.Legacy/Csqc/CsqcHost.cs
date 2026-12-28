@@ -214,6 +214,9 @@ public sealed partial class CsqcHost : IDisposable
     public long EntityRemoves { get; private set; }
     public long TempEntitiesConsumed { get; private set; }
     public long TempEntitiesDeclined { get; private set; }
+    /// <summary>Monotonic counter incremented whenever a CSQC entity carrying <c>.camera_transform</c> is updated or
+    /// removed via <c>svc_csqcentities</c>, so static warpzone caches know when to re-query.</summary>
+    public long CameraTransformSerial { get; private set; }
 
     internal bool VerifyEntityIndex => _options.VerifyEntityIndex;
 
@@ -885,7 +888,13 @@ public sealed partial class CsqcHost : IDisposable
         }
         SetInt(Globals.Self, oldSelf);
         EndPayload(keepDesync: true);
-        if (ok) EntityUpdates++;
+        if (ok)
+        {
+            EntityUpdates++;
+            if (edict > 0 && edict < Vm.NumEdicts && !Vm.IsFree(edict)
+                && Vm.PeekFieldInt(edict, Fields.CameraTransform) != 0)
+                CameraTransformSerial++;
+        }
         return ok;
     }
 
@@ -936,6 +945,8 @@ public sealed partial class CsqcHost : IDisposable
             ClearServerMapping(serverEntity, edict);
             return;
         }
+        bool hadCameraTransform = edict > 0 && edict < Vm.NumEdicts && !Vm.IsFree(edict)
+            && Vm.PeekFieldInt(edict, Fields.CameraTransform) != 0;
         int oldSelf = GetInt(Globals.Self);
         SetFloat(Globals.Time, (float)State.Time);
         SetInt(Globals.Self, edict);
@@ -943,6 +954,7 @@ public sealed partial class CsqcHost : IDisposable
         ClearServerMapping(serverEntity, edict);
         SetInt(Globals.Self, oldSelf);
         EntityRemoves++;
+        if (hadCameraTransform) CameraTransformSerial++;
     }
 
     /// <summary>cl.csqc_server2csqcentitynumber: the program's entity for a server entity, or 0.</summary>
@@ -1006,6 +1018,78 @@ public sealed partial class CsqcHost : IDisposable
         Vm.Execute(predraw);
         SetInt(Globals.Self, oldSelf);
     }
+
+    /// <summary>
+    /// Output of DarkPlaces's <c>CL_VM_TransformView</c> (<c>e.camera_transform(origin, angles)</c>):
+    /// transformed camera origin, view basis (<c>v_forward</c>, <c>v_right</c>, <c>v_up</c>), and
+    /// <c>trace_endpos</c> (the exit-side PVS origin).
+    /// </summary>
+    public readonly record struct CameraTransformResult(
+        QcVector Origin,
+        QcVector Forward,
+        QcVector Right,
+        QcVector Up,
+        QcVector TraceEndPos);
+
+    /// <summary>
+    /// DarkPlaces <c>CL_VM_TransformView</c>: calls <c>e.camera_transform(origin, angles)</c> with
+    /// <c>self = e</c>, <c>other = world</c>, <c>time</c>, <c>v_forward/v_right/v_up</c> initialized from
+    /// <paramref name="angles"/>, and <c>trace_endpos = origin</c>. Restores mutated globals afterwards so the
+    /// renderer can query dynamic warpzones/cameras without side effects on subsequent CSQC calls.
+    /// </summary>
+    public bool TryCameraTransform(int edict, QcVector origin, QcVector angles, out CameraTransformResult result)
+    {
+        result = default;
+        if (!CanRun || edict <= 0 || edict >= Vm.NumEdicts || Vm.IsFree(edict)) return false;
+        int function = Vm.PeekFieldInt(edict, Fields.CameraTransform);
+        if (function == 0) return false;
+
+        int oldSelf = GetInt(Globals.Self);
+        int oldOther = GetInt(Globals.Other);
+        QcVector oldForward = GetVector(Globals.VForward);
+        QcVector oldRight = GetVector(Globals.VRight);
+        QcVector oldUp = GetVector(Globals.VUp);
+        QcVector oldTraceEndPos = GetVector(Globals.TraceEndPos);
+        try
+        {
+            SetFloat(Globals.Time, (float)State.Time);
+            SetInt(Globals.Self, edict);
+            SetInt(Globals.Other, 0);
+            QcCoreBuiltins.AngleVectors(angles, out QcVector inForward, out QcVector inRight, out QcVector inUp);
+            SetVector(Globals.VForward, inForward);
+            SetVector(Globals.VRight, inRight);
+            SetVector(Globals.VUp, inUp);
+            SetVector(Globals.TraceEndPos, origin);
+            Vm.SetArgVector(0, origin);
+            Vm.SetArgVector(1, angles);
+
+            if (!Run(function, 2, "e.camera_transform")) return false;
+
+            QcVector outOrigin = Vm.ResultVector;
+            QcVector outForward = GetVector(Globals.VForward);
+            QcVector outRight = GetVector(Globals.VRight);
+            QcVector outUp = GetVector(Globals.VUp);
+            QcVector outTraceEndPos = GetVector(Globals.TraceEndPos);
+            if (!IsFinite(outOrigin) || !IsFinite(outForward) || !IsFinite(outRight) || !IsFinite(outUp))
+                return false;
+            if (!IsFinite(outTraceEndPos)) outTraceEndPos = outOrigin;
+
+            result = new CameraTransformResult(outOrigin, outForward, outRight, outUp, outTraceEndPos);
+            return true;
+        }
+        finally
+        {
+            SetInt(Globals.Self, oldSelf);
+            SetInt(Globals.Other, oldOther);
+            SetVector(Globals.VForward, oldForward);
+            SetVector(Globals.VRight, oldRight);
+            SetVector(Globals.VUp, oldUp);
+            SetVector(Globals.TraceEndPos, oldTraceEndPos);
+        }
+    }
+
+    private static bool IsFinite(QcVector v) =>
+        float.IsFinite(v.X) && float.IsFinite(v.Y) && float.IsFinite(v.Z);
 
     /// <summary>CL_GetModelFromEdict: the name of an entity's model, or null if it is free or has none.</summary>
     public string? ModelNameOf(int edict)

@@ -163,7 +163,8 @@ public sealed class AssetLoader
         public readonly ConcurrentDictionary<string, bool?> RigBuckets = new(StringComparer.Ordinal);
         // Per-(model, skinIndex) prepared surface + sidecar cache so main-thread LoadSkeletalModel never re-reads
         // .skin/.txt files or re-runs IqmBuilder.PrepareMesh after LoadPrewarmer already parsed them off-thread.
-        public readonly ConcurrentDictionary<string, (SkinFile? Skin, ModelInfo? Info, IqmBuilder.PreparedSurface[]? Prepared, IqmBuilder.PreparedSurface[][]? Coarser)>
+        public readonly ConcurrentDictionary<string, (SkinFile? Skin, ModelInfo? Info, IqmBuilder.PreparedSurface[]? Prepared, IqmBuilder.PreparedSurface[][]? Coarser,
+        Engine.Rendering.GorePartMesh[]? Severed)>
             Skins = new(StringComparer.Ordinal);
         public VortexArena.Formats.Images.QuakePalette? Palette;
         public readonly Dictionary<string, MdlShared> MdlSharedModels = new(StringComparer.Ordinal);
@@ -193,7 +194,8 @@ public sealed class AssetLoader
     internal void ReleaseResources(ICollection<Resource> into)
     {
         foreach (IqmBuilder.SharedSkinnedGeometry g in _skeletalGeometryCache.Values)
-            foreach (Resource? r in new Resource?[] { g.Mesh, g.Skin }.Concat(IqmBuilder.Coarser(g.Mesh) ?? []))
+            foreach (Resource? r in new Resource?[] { g.Mesh, g.Skin }
+                .Concat(IqmBuilder.Coarser(g.Mesh) ?? []).Concat((IqmBuilder.Severed(g.Mesh) ?? []).Select(b => b.Mesh)))
             {
                 if (r is null || !GodotObject.IsInstanceValid(r)) continue;
                 IqmBuilder.UnmarkShared(r);
@@ -206,8 +208,35 @@ public sealed class AssetLoader
                 if (parse.Anims is not null) into.Add(parse.Anims);
             _skeletalParseCache.Clear();
         }
-        _assetGeneration.Skins.Clear();
-        lock (_modelCacheGate) _modelCache.Clear();
+        if (_noAnimations is not null)
+        {
+            into.Add(_noAnimations);
+            _noAnimations = null;
+        }
+        lock (_soundCacheGate)
+        {
+            foreach (AudioStream? s in _soundCache.Values)
+                if (s is not null && GodotObject.IsInstanceValid(s))
+                    into.Add(s);
+            _soundCache.Clear();
+        }
+        ModelCaches generation = _assetGeneration;
+        lock (_modelCacheGate)
+        {
+            foreach (MdlShared shared in generation.MdlSharedModels.Values)
+                shared.ReleaseResources(into);
+            generation.MdlSharedModels.Clear();
+            _modelCache.Clear();
+        }
+        generation.Skins.Clear();
+        generation.Md3.Clear();
+        generation.MuzzleModels.Clear();
+        generation.MuzzleOffsets.Clear();
+        generation.RigBuckets.Clear();
+        _spriteCache.Clear();
+        _muzzleOffsetCache.Clear();
+        _exteriorMuzzleCache.Clear();
+        _rigBucketCache.Clear();
         _assets.ReleaseResources(into);
     }
 
@@ -796,7 +825,8 @@ public sealed class AssetLoader
         IqmData Iqm, IReadOnlyList<FrameGroup>? Groups, ModelInfo? Info, SkinFile? Skin,
         AnimationLibrary? Anims = null, string? DefaultClip = null, string GeometryKey = "",
         IqmBuilder.PreparedSurface[]? PreparedSurfaces = null,
-        IqmBuilder.PreparedSurface[][]? PreparedCoarser = null);
+        IqmBuilder.PreparedSurface[][]? PreparedCoarser = null,
+        Engine.Rendering.GorePartMesh[]? PreparedSevered = null);
 
     /// <summary>
     /// OFF-THREAD phase of a skeletal-model load (S1): read + parse the IQM and its <c>_N.txt</c>/skin/frame-group
@@ -819,13 +849,9 @@ public sealed class AssetLoader
             if (_skeletalParseCache.TryGetValue(key, out var hit))
             {
                 Prof.Event($"anim cache HIT {key}");
-                var skinData = generation.Skins.GetOrAdd(geomKey, _ =>
-                {
-                    SkinFile? s = _assets.LoadModelSkin(key, skinIndex);
-                    return (s, LoadModelInfo(vpath, skinIndex), IqmBuilder.PrepareMesh(hit.Iqm, s), PrepareCoarser(key, hit.Iqm, s));
-                });
+                var skinData = generation.Skins.GetOrAdd(geomKey, _ => PrepareSkin(key, vpath, skinIndex, hit.Iqm));
                 return new SkeletalModelParse(hit.Iqm, hit.Groups, skinData.Info,
-                    skinData.Skin, hit.Anims, hit.DefaultClip, geomKey, skinData.Prepared, skinData.Coarser);
+                    skinData.Skin, hit.Anims, hit.DefaultClip, geomKey, skinData.Prepared, skinData.Coarser, skinData.Severed);
             }
         }
 
@@ -861,26 +887,45 @@ public sealed class AssetLoader
             // the mid-match model-build stall class (perf 2026-08-02: the deterministic ~600-860 ms t≈23 hitch).
             // Print who missed on which loader so a cold-cache anomaly names itself in the session stdout.
             GD.Print($"[AssetLoader] skeletal parse MISS '{key}' ({DescribeSkeletalParseCache()})");
-            var loadedSkinData = generation.Skins.GetOrAdd(geomKey, _ =>
-            {
-                SkinFile? s = _assets.LoadModelSkin(key, skinIndex);
-                return (s, LoadModelInfo(vpath, skinIndex), IqmBuilder.PrepareMesh(iqm, s), PrepareCoarser(key, iqm, s));
-            });
+            var loadedSkinData = generation.Skins.GetOrAdd(geomKey, _ => PrepareSkin(key, vpath, skinIndex, iqm));
             return new SkeletalModelParse(iqm, groups, loadedSkinData.Info, loadedSkinData.Skin,
-                anims, defaultClip, geomKey, loadedSkinData.Prepared, loadedSkinData.Coarser);
+                anims, defaultClip, geomKey, loadedSkinData.Prepared, loadedSkinData.Coarser,
+                loadedSkinData.Severed);
         }
         catch (Exception ex) { GD.PrintErr($"[AssetLoader] skeletal model '{key}' parse failed: {ex.Message}"); return null; }
     }
 
-    /// <summary>
-    /// Off-thread-safe: the simpler versions a Player Forge pack carries of its character (<c>_lod1</c>, <c>_lod2</c>),
-    /// which <see cref="PlayerModel.SetDetail"/> shows from further away. One that does not match the character's own
-    /// materials and skeleton is ignored, with everything after it. Stock models are always drawn in full, as before.
-    /// </summary>
-    private IqmBuilder.PreparedSurface[][]? PrepareCoarser(string key, IqmData full, SkinFile? skin)
+    /// <summary>Off-thread-safe: the surfaces of a model in one of its skins, those of its simpler versions included.</summary>
+    private (SkinFile? Skin, ModelInfo? Info, IqmBuilder.PreparedSurface[]? Prepared, IqmBuilder.PreparedSurface[][]? Coarser,
+        Engine.Rendering.GorePartMesh[]? Severed)
+        PrepareSkin(string key, string vpath, int skinIndex, IqmData iqm)
     {
-        if (!Common.Gameplay.SpawnSystem.IsForgeModel(key))
+        SkinFile? skin = _assets.LoadModelSkin(key, skinIndex);
+        IqmBuilder.PreparedSurface[] full = IqmBuilder.PrepareMesh(iqm, skin);
+        IqmBuilder.PreparedSurface[][]? coarser = PrepareCoarser(key, iqm, full);
+        // Limbs in flight are small and quick, so the first simpler version is plenty where there is one.
+        Engine.Rendering.GorePartMesh[]? severed = null;
+        if (key.StartsWith("models/player/", StringComparison.Ordinal))
+        {
+            try { severed = IqmBuilder.PrepareSevered(iqm, coarser?[0] ?? full); }
+            catch (Exception ex) { GD.PrintErr($"[AssetLoader] '{key}' cannot be cut up, stock gibs are used: {ex.Message}"); }
+        }
+        return (skin, LoadModelInfo(vpath, skinIndex), full, coarser, severed);
+    }
+
+    /// <summary>
+    /// The simpler versions that lie beside a player model (<c>_lod1</c>, <c>_lod2</c>), stock or Player Forge, which
+    /// <see cref="PlayerModel.SetDetail"/> shows from further away. They take the surfaces of the full model in its
+    /// order, with the materials its skin gives them. One that does not fit its skeleton or lacks a material is
+    /// ignored, with everything after it.
+    /// </summary>
+    private IqmBuilder.PreparedSurface[][]? PrepareCoarser(string key, IqmData full, IqmBuilder.PreparedSurface[] surfaces)
+    {
+        // Mega Erebus is grey on one half and white on the other, and its simpler versions mix the halves up: the
+        // belly would change colour at the switch.
+        if (!key.StartsWith("models/player/", StringComparison.Ordinal) || key == "models/player/megaerebus.iqm")
             return null;
+        string[] materials = Array.ConvertAll(surfaces, s => s.OriginalMaterial);
         var all = new List<IqmBuilder.PreparedSurface[]>(2);
         for (int lod = 1; lod <= 2; lod++)
         {
@@ -889,11 +934,16 @@ public sealed class AssetLoader
                 break;
             try
             {
-                IqmData iqm = IqmReader.Read(ReadModelBytes(name));
-                if (!iqm.Joints.Select(j => j.Name).SequenceEqual(full.Joints.Select(j => j.Name))
-                    || !iqm.Meshes.Select(m => m.Material).SequenceEqual(full.Meshes.Select(m => m.Material)))
+                IqmData iqm = IqmReader.Read(ReadModelBytes(name), frames: false);
+                if (!IqmVariant.SameSkeleton(full, iqm))
                     break;
-                all.Add(IqmBuilder.PrepareMesh(iqm, skin));
+                IqmBuilder.PreparedSurface[] own = IqmBuilder.PrepareMesh(iqm, skin: null);
+                if (IqmVariant.MatchMaterials(materials, Array.ConvertAll(own, s => s.OriginalMaterial)) is not { } order)
+                    break;
+                all.Add(surfaces.Select((s, i) => own[order[i]] with
+                {
+                    MaterialName = s.MaterialName, Remapped = s.Remapped, SurfaceName = s.SurfaceName,
+                }).ToArray());
             }
             catch (Exception ex)
             {
@@ -904,8 +954,7 @@ public sealed class AssetLoader
         return all.Count > 0 ? all.ToArray() : null;
     }
 
-    /// <summary>Debug: identify this loader instance + the skeletal parse cache's current contents, for the
-    /// cold-cache forensics print (a mid-match parse MISS names the loader and what it believed was cached).</summary>
+    /// <summary>Whether this model has been read and is ready to be built.</summary>
     public bool HasSkeletalParse(string vpath)
     {
         if (string.IsNullOrEmpty(vpath)) return false;
@@ -914,6 +963,8 @@ public sealed class AssetLoader
             return _skeletalParseCache.ContainsKey(key);
     }
 
+    /// <summary>Debug: identify this loader instance + the skeletal parse cache's current contents, for the
+    /// cold-cache forensics print (a mid-match parse MISS names the loader and what it believed was cached).</summary>
     public string DescribeSkeletalParseCache()
     {
         lock (_skeletalCacheGate)
@@ -966,6 +1017,7 @@ public sealed class AssetLoader
                     {
                         PreparedSurfaces = parse.PreparedSurfaces,
                         PreparedCoarser = parse.PreparedCoarser,
+                        PreparedSevered = parse.PreparedSevered,
                     };
                     _skeletalGeometryCache[parse.GeometryKey] = shared;
                 }
@@ -973,6 +1025,7 @@ public sealed class AssetLoader
                 {
                     shared.PreparedSurfaces = parse.PreparedSurfaces;
                     shared.PreparedCoarser = parse.PreparedCoarser;
+                    shared.PreparedSevered = parse.PreparedSevered;
                 }
             }
 
@@ -985,7 +1038,7 @@ public sealed class AssetLoader
                 && skinCache.TryGetValue(parse.GeometryKey, out var cachedSkin)
                 && cachedSkin.Prepared is not null)
             {
-                skinCache[parse.GeometryKey] = (cachedSkin.Skin, cachedSkin.Info, null, null);
+                skinCache[parse.GeometryKey] = (cachedSkin.Skin, cachedSkin.Info, null, null, null);
             }
             return new SkeletalModelParts(parse.Iqm, root, parse.Groups, parse.Info);
         }
@@ -1078,9 +1131,9 @@ public sealed class AssetLoader
             GD.PrintErr($"[AssetLoader] sprite '{key}' read/parse failed: {ex.Message}");
             return null;
         }
-        // A legacy session draws a sprite as DarkPlaces does: turned to the view by its own type, showing the
-        // frame its entity names (GodotLegacyPresentation drives the SpriteModel). The native game keeps the
-        // self-animating billboard.
+        // DarkPlaces' sprite: turned to the view by its own type, blended by its picture's alpha. It turns
+        // itself in the native game; a legacy session places it and picks the frame (GodotLegacyPresentation).
+        // The earlier native look (r_darkplaces_colour 0) keeps the self-animating billboard.
         if (_assets.DarkPlacesRules)
         {
             SpriteShared? shared = null;

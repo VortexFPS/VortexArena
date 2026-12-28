@@ -600,12 +600,12 @@ public sealed partial class BotBrainPage : VxPage
         }
     }
 
-    private void PaintCell(VxTable t, int row, int col, Rect2 r, bool sel)
+    private void PaintCell(VxTable t, int row, int col, Rect2 r)
     {
         if (row < 0 || row >= _rows.Count) return;
         PolicyCatalog.Entry? e = _rows[row];
         float cy = r.Position.Y + r.Size.Y * 0.5f, x = r.Position.X + Vx.F(10), w = r.Size.X - Vx.F(20);
-        Color ink = sel ? Vx.Ink : Vx.Frost, dim = sel ? Vx.MutedInk : Vx.Muted;
+        Color ink = Vx.Frost, dim = Vx.Muted;
         string activePath = ConfiguredPath();
         bool isActive = IsNeural && (e is null ? activePath == "auto" : string.Equals(activePath, e.Path, StringComparison.OrdinalIgnoreCase));
 
@@ -618,7 +618,7 @@ public sealed partial class BotBrainPage : VxPage
                 case 1:
                     float nw = Vx.Text(t, x, cy, Localization.Tr("Auto-Best"), Vx.Face.Bold, 20f, ink, w);
                     if (isActive && nw + Vx.F(78) < w)
-                        VxPaint.Chip(t, x + nw + Vx.F(12), cy, Localization.Tr("ACTIVE"), VxPaint.Tone.Blue, onLight: sel, size: 15f);
+                        VxPaint.Chip(t, x + nw + Vx.F(12), cy, Localization.Tr("ACTIVE"), VxPaint.Tone.Blue, size: 15f);
                     break;
                 case 2:
                     Vx.Text(t, x, cy, best is null ? Localization.Tr("Automatic") : best.Architecture, Vx.Face.Semi, 18f, dim, w);
@@ -642,16 +642,16 @@ public sealed partial class BotBrainPage : VxPage
             case 1:
                 float nw = Vx.Text(t, x, cy, e.ListName, Vx.Face.Semi, 20f, ink, w);
                 if (isActive && nw + Vx.F(78) < w)
-                    VxPaint.Chip(t, x + nw + Vx.F(12), cy, Localization.Tr("ACTIVE"), VxPaint.Tone.Blue, onLight: sel, size: 15f);
+                    VxPaint.Chip(t, x + nw + Vx.F(12), cy, Localization.Tr("ACTIVE"), VxPaint.Tone.Blue, size: 15f);
                 else if (e.Bundled && nw + Vx.F(86) < w)
-                    VxPaint.Chip(t, x + nw + Vx.F(12), cy, Localization.Tr("BUNDLED"), VxPaint.Tone.Cyan, onLight: sel, size: 15f);
+                    VxPaint.Chip(t, x + nw + Vx.F(12), cy, Localization.Tr("BUNDLED"), VxPaint.Tone.Cyan, size: 15f);
                 break;
             case 2:
                 Vx.Text(t, x, cy, e.Architecture, Vx.Face.Semi, 18f, dim, w);
                 break;
             case 3:
                 Vx.Text(t, x, cy, e.ArrivalRate is double rate ? $"{rate:P1}" : "—", Vx.Face.Semi, 18f,
-                    e.ArrivalRate is >= 0.85 ? (sel ? Vx.Ink : Vx.Green) : dim, w, 1);
+                    e.ArrivalRate is >= 0.85 ? Vx.Green : dim, w, 1);
                 break;
             case 4:
                 Vx.Text(t, x, cy, $"{e.ModifiedUtc.ToLocalTime():yyyy-MM-dd}", Vx.Face.Semi, 18f, dim, w, 1);

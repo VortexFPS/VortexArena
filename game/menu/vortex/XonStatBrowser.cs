@@ -158,7 +158,12 @@ public partial class XonStatBrowser : Control
     {
         if (_client is not null) return _client;
         _ownsClient = true;
-        return _client = new XonStatClient(identityStore: Store(), timeout: Patience);
+        string configured = MenuState.Cvars.GetString("g_playerstats_playerbasic_uri").Trim();
+        string baseUrl = configured.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
+            || configured.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
+            ? configured
+            : XonStatClient.DefaultBaseUrl;
+        return _client = new XonStatClient(baseUrl: baseUrl, identityStore: Store(), timeout: Patience);
     }
 
     private void DropOwnedClient()

@@ -33,6 +33,7 @@ internal static class Program
             {
                 "doctor" => Doctor.Run(commandArgs, json),
                 "maps" => Maps.Run(commandArgs, json),
+                "bake" => Bake.Run(commandArgs, json),
                 "light" => Light.Run(commandArgs),
                 "decorate" => Decorate.Run(commandArgs, json),
                 "setup" => Setup.Run(commandArgs, json),
@@ -106,6 +107,11 @@ internal static class Program
                             --only <map>    just these (repeatable)
                             --rebuild       compile from the maps-src submodule
                                             instead (delegates to Python)
+              bake        Bake P6 derived/baked caches and P4 Godot occluders for a
+                          .vmap package (preserving sibling lightmaps/decor blobs).
+                            <map.vmap> [--out-cache <dir>] [--no-derived]
+                                       [--no-occluders] [--no-patches] [--no-blocks]
+                                       [--no-detail] [--min-area <u2>]
               light       Bake editable map lighting. See vx light --help.
               decorate    Run headless procedural map decoration (policy O5-B: map
                           recipe decides, no player override).

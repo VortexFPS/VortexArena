@@ -76,6 +76,12 @@ public sealed class DpSoundSystem
     public Func<double> Random { get; set; } = System.Random.Shared.NextDouble; // capture-audit: the default only; DpAudio replaces it with the seeded Sounds stream
     /// <summary>"cl.mtime[0] - cl.mtime[1]" while connected, else 0: the length of a server tick, which bounds the identical-sound offset.</summary>
     public double ServerTickSeconds { get; set; }
+    /// <summary>
+    /// True while audio output is muted for an inactive/minimized window (<c>snd_mutewhenidle</c>).
+    /// Non-looping one-shots are dropped instead of accumulating at position 0 while blocked; looping
+    /// ambient/music channels still register normally so they resume cleanly when focus returns.
+    /// </summary>
+    public bool Blocked { get; set; }
 
     /// <summary>cls.soundstats: channels with a sample, and of those the ones with a volume.</summary>
     public int TotalSounds { get; private set; }
@@ -193,6 +199,12 @@ public sealed class DpSoundSystem
             // "if (sfx->fetcher == NULL) return -1": a file that is not there.
             if (sfx.Failed || !sfx.FormatKnown) return -1;
 
+            // While audio is idle-blocked (window minimized/unfocused with snd_mutewhenidle), drop
+            // non-looping one-shots (announcers, combat SFX, chat beeps) so they never pile up at
+            // position 0 and burst simultaneously upon refocus. Looping/ambient/music channels still start.
+            bool isLooping = sfx.LoopStart < sfx.TotalLength || (flags & ChannelFlagForceLoop) != 0;
+            if (Blocked && !isLooping) return -1;
+
             int index = PickChannel(entnum, entchannel);
             if (index < 0) return -1;
             Channel target = _channels[index];
@@ -302,12 +314,103 @@ public sealed class DpSoundSystem
     public void StopGameSounds()
     {
         lock (_lock)
+        {
+            int newDynHigh = 0;
             for (int i = 0; i < MaxDynamicChannels; i++)
             {
                 Channel ch = _channels[i];
-                if (ch.Sfx is not null && (ch.Flags & ChannelFlagLocalSound) == 0)
+                if (ch.Sfx is null) continue;
+                if ((ch.Flags & ChannelFlagLocalSound) == 0)
                     ch.Clear();
+                else
+                    newDynHigh = i + 1;
             }
+            _activeDynamicHigh = newDynHigh;
+        }
+    }
+
+    /// <summary>
+    /// Stop all active non-looping dynamic channels (announcers, one-shot combat/UI SFX) while keeping
+    /// looping channels, static ambient sounds, and music intact. Called when regaining window focus or
+    /// recovering from a pause/minimize gap so stale queued sounds never burst all at once.
+    /// </summary>
+    public int StopNonLoopingDynamicSounds()
+    {
+        lock (_lock)
+        {
+            int stopped = 0;
+            int newDynHigh = 0;
+            for (int i = 0; i < _activeDynamicHigh; i++)
+            {
+                Channel ch = _channels[i];
+                DpSfx? sfx = ch.Sfx;
+                if (sfx is null) continue;
+                bool isLooping = (ch.Flags & ChannelFlagForceLoop) != 0 || sfx.LoopStart < sfx.TotalLength;
+                if (isLooping)
+                {
+                    newDynHigh = i + 1;
+                    continue;
+                }
+                ch.Clear();
+                stopped++;
+            }
+            _activeDynamicHigh = newDynHigh;
+            return stopped;
+        }
+    }
+
+    /// <summary>
+    /// Advance active non-paused channels silently while output is blocked (<c>snd_mutewhenidle</c>),
+    /// retiring finished non-looping sounds and wrapping loops without fetching or resampling PCM.
+    /// Prevents sounds that were already in flight when the window lost focus from freezing and resuming
+    /// in a stale burst when focus returns.
+    /// </summary>
+    public void AdvanceSilent(int frames, int outputRate)
+    {
+        if (frames <= 0 || outputRate <= 0) return;
+        lock (_lock)
+        {
+            for (int channelIndex = 0; channelIndex < _totalChannels; channelIndex++)
+            {
+                if (channelIndex == _activeDynamicHigh && channelIndex < MaxDynamicChannels)
+                {
+                    channelIndex = MaxDynamicChannels;
+                    if (channelIndex >= _totalChannels) break;
+                }
+                Channel ch = _channels[channelIndex];
+                DpSfx? sfx = ch.Sfx;
+                if (sfx is null || (ch.Flags & ChannelFlagPaused) != 0) continue;
+                int totalLength = sfx.TotalLength;
+                if (totalLength == 0)
+                {
+                    if (sfx.Failed || sfx.Complete) ch.Sfx = null;
+                    continue;
+                }
+                float speedf = ch.MixSpeed * (float)sfx.Rate;
+                speedf /= (float)outputRate;
+                double speedd = speedf;
+                if (!(speedd > 0)) continue;
+
+                int loopStart = sfx.LoopStart < totalLength ? sfx.LoopStart : (ch.Flags & ChannelFlagForceLoop) != 0 ? 0 : totalLength;
+                bool looping = loopStart < totalLength;
+                double posd = ch.Position + frames * speedd;
+                if (looping)
+                {
+                    int loopLen = totalLength - loopStart;
+                    if (posd >= totalLength && loopLen > 0)
+                        posd = loopStart + ((posd - loopStart) % loopLen);
+                    ch.Position = posd;
+                }
+                else if (posd >= totalLength)
+                {
+                    ch.Sfx = null;
+                }
+                else
+                {
+                    ch.Position = posd;
+                }
+            }
+        }
     }
 
     /// <summary>S_PauseGameSounds: every channel that is not a local sound.</summary>

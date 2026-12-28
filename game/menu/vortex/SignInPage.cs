@@ -59,11 +59,15 @@ public sealed partial class SignInPage : VxPage
     private void Start(bool steam)
     {
         _steam = steam;
-        PlayerAccount.Desk.SignIn(steam, PlayerAccount.Browse);
+        PlayerAccount.Desk.SignIn(steam, url => Callable.From(() =>
+        {
+            if (IsInstanceValid(this) && IsInstanceValid(Host))
+                Host.ConfirmExternalLink(url, PlayerAccount.Browse);
+        }).CallDeferred());
     }
 
     private void Open(AccountSignIn asked) =>
-        PlayerAccount.Browse(_steam ? $"{_shown.Server}/account/steam?next={Uri.EscapeDataString(asked.Page[_shown.Server.Length..])}" : asked.Page);
+        Host.ConfirmExternalLink(_steam ? $"{_shown.Server}/account/steam?next={Uri.EscapeDataString(asked.Page[_shown.Server.Length..])}" : asked.Page, PlayerAccount.Browse);
 
     private static VxItem Way(string? icon, string title, string note, bool primary, bool off, Action press)
     {

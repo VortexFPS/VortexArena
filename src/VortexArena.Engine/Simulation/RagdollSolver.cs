@@ -42,7 +42,7 @@ internal sealed class RagdollSolver
         public Quaternion LastTurn;
         public float InvMass;
         public Vector3 InvInertia;                // about the body's own axes
-        internal Vector3 From, Before;            // position and velocity at the start of the substep
+        internal Vector3 From, Before, BeforeSpin; // position, velocity and spin at the start of the substep
         internal Quaternion FromTurn;
         internal Sym World;                       // inverse inertia about the world's axes
 
@@ -69,6 +69,9 @@ internal sealed class RagdollSolver
         // How far outside its limits the joint was found. It is walked back in, not snapped.
         internal float SwingSlack, TwistSlack, AxisSlack;
         internal float SwingPast, TwistPast, AxisPast;
+        // World axes along which Bend pushed back this substep (pointing into the violation), so SettleJoint
+        // can remove the rebound spin that position correction invented.
+        internal Vector3 LimitAxis1, LimitAxis2;
     }
 
     /// <summary>A ball on a body that touches the world.</summary>
@@ -305,20 +308,29 @@ internal sealed class RagdollSolver
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void Substep()
     {
-        Vector3 fall = (Gravity + Pull) * H;
+        Vector3 field = Gravity + Pull;
+        Vector3 fall = field * H;
         float brake = Brake.Length();
         Vector3 away = brake > 1e-3f ? Brake / brake : default;
-        foreach (ref Body b in Bodies.AsSpan())
+        int nBodies = Bodies.Length;
+        Span<float> energyBefore = nBodies <= 32 ? stackalloc float[nBodies] : new float[nBodies];
+        float totalBefore = 0f;
+        for (int i = 0; i < nBodies; i++)
         {
+            ref Body b = ref Bodies[i];
             (b.From, b.FromTurn) = (b.At, b.Turn);
             b.Velocity += fall - away * (MathF.Max(0f, Vector3.Dot(b.Velocity, away)) * MathF.Min(1f, brake * H));
-            b.Before = b.Velocity;
+            (b.Before, b.BeforeSpin) = (b.Velocity, b.Spin);
             b.At += b.Velocity * H;
             b.Turn = Turned(b.Turn, b.Spin * H);
             b.World = new Sym(b.Turn, b.InvInertia);
+            float e = BodyEnergy(in b, field);
+            energyBefore[i] = e;
+            totalBefore += e;
         }
 
         foreach (ref Plane p in _planes.AsSpan()) p.Push = 0f;
+        foreach (ref Joint j in Joints.AsSpan()) j.LimitAxis1 = j.LimitAxis2 = default;
         for (int round = 0; round < Rounds; round++)
         {
             foreach (ref Joint j in Joints.AsSpan()) Bend(ref j);
@@ -341,9 +353,79 @@ internal sealed class RagdollSolver
         for (int i = 0; i < Balls.Length; i++)
             for (int k = 0; k < Balls[i].Planes; k++)
                 Settle(Balls[i], _planes[i * PlanesPerBall + k]);
+        foreach (ref Joint j in Joints.AsSpan()) SettleJoint(j);
+        ConservePassiveEnergy(energyBefore, totalBefore, field);
         foreach (ref Joint j in Joints.AsSpan()) Flex(j);
 
         foreach (ref Joint j in Joints.AsSpan()) Loosen(ref j, false);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static float BodyKinetic(in Body b)
+    {
+        Vector3 spin = Vector3.Transform(b.Spin, Quaternion.Conjugate(b.Turn));
+        return 0.5f * b.Velocity.LengthSquared() / b.InvMass
+            + 0.5f * Vector3.Dot(spin * spin, Vector3.One / b.InvInertia);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static float BodyEnergy(in Body b, Vector3 field) =>
+        BodyKinetic(in b) - Vector3.Dot(field, b.At) / b.InvMass;
+
+    // Passive constraints (joint limits, ball-and-socket attachments, limb separation, floor contacts) cannot create
+    // mechanical energy in reality, but XPBD position projection (such as pulling a compressed knee back into its
+    // stop on landing) converts position error into velocity through (At - From) / H. Trim any net energy gain back
+    // out of the bodies whose energy rose, before muscles (Flex) run.
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private void ConservePassiveEnergy(ReadOnlySpan<float> energyBefore, float totalBefore, Vector3 field)
+    {
+        int n = Bodies.Length;
+        Span<float> kinetic = n <= 32 ? stackalloc float[n] : new float[n];
+        Span<float> gain = n <= 32 ? stackalloc float[n] : new float[n];
+        float totalAfter = 0f, totalKinetic = 0f, gainBudget = 0f;
+        for (int i = 0; i < n; i++)
+        {
+            ref readonly Body b = ref Bodies[i];
+            float t = BodyKinetic(in b);
+            float e = t - Vector3.Dot(field, b.At) / b.InvMass;
+            kinetic[i] = t;
+            totalAfter += e;
+            totalKinetic += t;
+            float g = e - energyBefore[i];
+            if (g > 0f && t > 1e-6f)
+            {
+                float cap = MathF.Min(t, g);
+                gain[i] = cap;
+                gainBudget += cap;
+            }
+        }
+        float excess = totalAfter - totalBefore;
+        if (excess <= 1e-3f || totalKinetic <= 1e-6f) return;
+
+        if (gainBudget > 1e-6f)
+        {
+            float share = MathF.Min(1f, excess / gainBudget);
+            for (int i = 0; i < n; i++)
+            {
+                if (gain[i] <= 0f) continue;
+                float trim = gain[i] * share;
+                float scale = MathF.Sqrt(MathF.Max(0f, (kinetic[i] - trim) / kinetic[i]));
+                Bodies[i].Velocity *= scale;
+                Bodies[i].Spin *= scale;
+                kinetic[i] -= trim;
+                totalKinetic -= trim;
+                excess -= trim;
+            }
+        }
+        if (excess > 1e-3f && totalKinetic > 1e-6f)
+        {
+            float scale = MathF.Sqrt(MathF.Max(0f, (totalKinetic - excess) / totalKinetic));
+            for (int i = 0; i < n; i++)
+            {
+                Bodies[i].Velocity *= scale;
+                Bodies[i].Spin *= scale;
+            }
+        }
     }
 
     /// <summary>What the muscles have done since the start, in the units of <see cref="Energy"/>.</summary>
@@ -505,12 +587,22 @@ internal sealed class RagdollSolver
             if (sin > 1e-5f)
             {
                 float angle = MathF.Atan2(sin, Vector3.Dot(own, axis)) - j.AxisSlack;
-                if (angle > 0f) TurnBack(ref p, ref c, off / sin, angle);
+                if (angle > 0f)
+                {
+                    Vector3 n = off / sin;
+                    TurnBack(ref p, ref c, n, angle);
+                    j.LimitAxis1 = n;
+                }
             }
             float flex = HingeAngle(j, Bent(j, p.Turn, c.Turn));
             float over = flex > j.MaxY + j.SwingSlack ? flex - j.MaxY - j.SwingSlack
                 : flex < j.MinY - j.SwingSlack ? flex - j.MinY + j.SwingSlack : 0f;
-            if (over != 0f) TurnBack(ref p, ref c, Vector3.Normalize(own + axis), over);
+            if (over != 0f)
+            {
+                Vector3 n = Vector3.Normalize(own + axis);
+                TurnBack(ref p, ref c, n, over);
+                j.LimitAxis2 = over > 0f ? n : -n;
+            }
             return;
         }
 
@@ -519,12 +611,40 @@ internal sealed class RagdollSolver
         float strain = Strain(j, bend);
         if (strain > 1f + j.SwingSlack && Slope(j, q, strain, false) is { } swing)
         {
-            TurnBack(ref p, ref c, Vector3.Transform(swing.Axis, p.Turn * j.Neutral), (strain - 1f - j.SwingSlack) / swing.Steep);
+            Vector3 n = Vector3.Transform(swing.Axis, p.Turn * j.Neutral);
+            TurnBack(ref p, ref c, n, (strain - 1f - j.SwingSlack) / swing.Steep);
+            j.LimitAxis1 = n;
             twist = Split(q = Bent(j, p.Turn, c.Turn)).Twist;
         }
         float turned = MathF.Abs(twist);
         if (turned > j.Twist + j.TwistSlack && Slope(j, q, turned, true) is { } wrung)
-            TurnBack(ref p, ref c, Vector3.Transform(wrung.Axis, p.Turn * j.Neutral), (turned - j.Twist - j.TwistSlack) / wrung.Steep);
+        {
+            Vector3 n = Vector3.Transform(wrung.Axis, p.Turn * j.Neutral);
+            TurnBack(ref p, ref c, n, (turned - j.Twist - j.TwistSlack) / wrung.Steep);
+            j.LimitAxis2 = n;
+        }
+    }
+
+    // Take out the rebound spin that a joint-limit position correction invented (the angular twin of Settle).
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private void SettleJoint(in Joint j)
+    {
+        if (j.LimitAxis1 != default) SettleAxis(j.Parent, j.Child, j.LimitAxis1);
+        if (j.LimitAxis2 != default) SettleAxis(j.Parent, j.Child, j.LimitAxis2);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void SettleAxis(int parent, int child, Vector3 n)
+    {
+        ref Body p = ref Bodies[parent];
+        ref Body c = ref Bodies[child];
+        float rel = Vector3.Dot(c.Spin - p.Spin, n);
+        float wanted = MathF.Min(0f, Vector3.Dot(c.BeforeSpin - p.BeforeSpin, n));
+        if (rel >= wanted) return;
+        Vector3 pi = p.World.Times(n), ci = c.World.Times(n);
+        float push = (wanted - rel) / (Vector3.Dot(n, pi) + Vector3.Dot(n, ci));
+        p.Spin -= pi * push;
+        c.Spin += ci * push;
     }
 
     // The axis to turn a child about that changes its strain (or twist) the most, and by how much per radian. A limit has to

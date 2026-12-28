@@ -110,6 +110,17 @@ public static class GameTypes
     public static int Count => Registry<GameType>.Count;
     public static GameType? ByName(string name) => Registry<GameType>.ByName(name);
     public static uint Hash => Registry<GameType>.ContentHash();
+
+    /// <summary>Registered gametypes visible in player-facing gamemode selection UIs.</summary>
+    public static IEnumerable<GameType> MenuVisible => Registry<GameType>.All.Where(g => !g.IsHiddenInMenu);
+
+    /// <summary>True when <paramref name="name"/> resolves to a registered gametype visible in player-facing menus.</summary>
+    public static bool IsVisibleInMenu(string? name) =>
+        !string.IsNullOrEmpty(name) && ByName(name) is { IsHiddenInMenu: false };
+
+    /// <summary>True when <paramref name="name"/> resolves to a registered gametype hidden from player-facing menus.</summary>
+    public static bool IsHidden(string? name) =>
+        !string.IsNullOrEmpty(name) && ByName(name) is { IsHiddenInMenu: true };
 }
 
 /// <summary>

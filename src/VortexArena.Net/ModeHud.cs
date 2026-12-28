@@ -30,7 +30,7 @@ public enum ModeHudKind : byte
 public sealed class ModeHud
 {
     /// <summary>Mirror of <c>NetControl.ModeHud</c> (checked against the real enum when a replay opens).</summary>
-    public const byte Control = 48;
+    public const byte Control = 53;
 
     /// <summary>The panels' "no checkpoint" (QC <c>race_checkpoint == 254</c>).</summary>
     public const int NoCheckpoint = 254;

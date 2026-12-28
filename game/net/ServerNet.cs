@@ -7,6 +7,7 @@ using VortexArena.Common.Atmosphere;
 using VortexArena.Common.Diagnostics;
 using VortexArena.Common.Framework;
 using VortexArena.Common.Gameplay;
+using VortexArena.Common.Voting;
 using VortexArena.Common.Physics;
 using VortexArena.Common.Services;
 using VortexArena.Formats.Vfs;
@@ -269,6 +270,9 @@ public sealed partial class ServerNet : IDisposable
         public List<CasingDelivery>? CasingDeliveries;
         public int LastServerFlags;
         public WeatherOrder? LastWeather;
+        public VoteStatus? LastVoteStatus = VoteStatus.None;
+        public int VoteMenuRevision = -1;
+        public VoteMenuState? LastVoteMenuState;
         public bool AcceptsMapVisualSuggestions;
         public float? JoinNoticeAt;
         public OnslaughtDestruction? LastOnslaughtDestruction;
@@ -434,6 +438,8 @@ public sealed partial class ServerNet : IDisposable
         _world.Services.SoundImpl.Broadcast += OnSoundEmitted;
         _world.Services.SoundImpl.SamplePrecached += OnSoundPrecached;
         VortexArena.Common.Gameplay.Damage.DamageSystem.PlayerDamaged += OnPlayerDamaged;
+        _killedByHandler = OnPlayerKilled;
+        VortexArena.Common.Gameplay.Damage.Combat.Death.Add(_killedByHandler, VortexArena.Common.Framework.HookOrder.Last);
 
         // Install the lag-compensation hook so hitscan weapon traces rewind other players to the shooter's view
         // time (antilag.qc). Weapons call LagComp.Begin/End ambiently; this routes it to our rewind/restore.
@@ -689,6 +695,14 @@ public sealed partial class ServerNet : IDisposable
             lock (_simGate)
                 using (Prof.Sample("net.send")) EncodeGameState(); // → SendPacket stages (OnSimWorker)
             System.Threading.Interlocked.Exchange(ref _pendingBroadcastFlag, 1); // flush/master cadence signal
+        }
+        else if (_world.Simulation.TimeScale != _lastSentTimeScale)
+        {
+            // slowmo changed while 0 ticks ran (e.g. slowmo 0 pause or between slowed ticks): push MatchState
+            // immediately so remote clients adopt the new timescale without waiting for a sim tick.
+            lock (_simGate)
+                SendMatchState();
+            System.Threading.Interlocked.Exchange(ref _pendingBroadcastFlag, 1);
         }
     }
 
@@ -1003,6 +1017,7 @@ public sealed partial class ServerNet : IDisposable
         SendScoreboardIgnores();
         SendMinigameState(); // [T38] push per-peer minigame session snapshots (reliable channel)
         SendMatchState();    // global match clock (GAMESTARTTIME/TIMELIMIT/warmup) → TIMER panel
+        SendVotes();         // the running vote and the vote menu
         SendMapVote();       // per-peer end-of-match map/gametype ballot (QC ENT_CLIENT_MAPVOTE) → MapVotePanel
         SendWaypoints(); // per-peer waypoint sprites (CTF flags + player pings…) → 3D markers + radar icons
         SendOnslaughtDestruction();
@@ -1023,9 +1038,17 @@ public sealed partial class ServerNet : IDisposable
         // the world is identical to the last broadcast: re-encoding a duplicate snapshot per peer is pure waste.
         // Sending at the sim rate (DP networks at sys_ticrate, not the render rate) also lets a 0-tick frame
         // after a hitch recover a frame sooner. Events/minigame state are only produced inside a tick.
+        bool pushedSlowmo = false;
         using (Prof.Sample("net.send"))
-        if (worldAdvanced)
-            EncodeGameState();
+        {
+            if (worldAdvanced)
+                EncodeGameState();
+            else if (_world.Simulation.TimeScale != _lastSentTimeScale)
+            {
+                SendMatchState();
+                pushedSlowmo = true;
+            }
+        }
 
         // Master-server registration: answer browser probes + re-heartbeat periodically. Variance program WS4:
         // not every render frame — at 144+ fps ~2/3 of frames run 0 ticks and polling the master socket on each
@@ -1045,7 +1068,7 @@ public sealed partial class ServerNet : IDisposable
         // Variance program WS4: only on tick frames — snapshots/bundles are only queued when the world advanced,
         // so a 0-tick flush had nothing to push; the rare 0-tick queued reply (a handshake accept from this
         // frame's TransportReceive) departs on the NEXT frame's Poll (enet service sends too) — ≤1 render frame.
-        if (worldAdvanced)
+        if (worldAdvanced || pushedSlowmo)
             using (Prof.Sample("net.flush")) _transport.Flush();
     }
 
@@ -1117,7 +1140,9 @@ public sealed partial class ServerNet : IDisposable
             try
             {
                 _master = new MasterServerLink(candidate);
-                _master.GetInfoRequested += (from, _) => _master!.SendInfoResponse(from, BuildServerInfo(gamePort));
+                // The challenge is echoed: the browser matches on it, and Conductor lists nothing whose reply
+                // lacks it (announce-v1 §4).
+                _master.GetInfoRequested += (from, challenge) => _master!.SendInfoResponse(from, BuildServerInfo(gamePort), challenge);
                 WireRcon(candidate); // DS-6: rcon rides the same OOB socket
                 GD.Print($"[ServerNet] LAN discovery: answering getinfo on UDP {candidate} (game port {gamePort}).");
                 return;
@@ -1134,8 +1159,11 @@ public sealed partial class ServerNet : IDisposable
     {
         bool freshLink = _master is null;
         _master ??= new MasterServerLink();
-        _master.GetInfoRequested += (from, _) => _master!.SendInfoResponse(from, BuildServerInfo(port));
-        if (freshLink) WireRcon(_master.LocalEndPoint.Port); // DS-6: only wire once per link (EnableLanDiscovery may have already)
+        if (freshLink)
+        {
+            _master.GetInfoRequested += (from, challenge) => _master!.SendInfoResponse(from, BuildServerInfo(port), challenge);
+            WireRcon(_master.LocalEndPoint.Port); // DS-6: only wire once per link (EnableLanDiscovery may have already)
+        }
         foreach (string addr in masters)
         {
             if (TryResolve(addr, out IPEndPoint? ep))
@@ -1252,7 +1280,11 @@ public sealed partial class ServerNet : IDisposable
             ControlKeyFingerprint: offerControl ? fingerprint : null,
             ReportCatalog: reportCatalog,
             PackagePaths: packages ?? System.Array.Empty<string>(),
-            CatalogDownloadUrl: cv.GetString("sv_master_catalog_url"));
+            CatalogDownloadUrl: cv.GetString("sv_master_catalog_url"),
+            // announce-v1 §3 query_port: the game socket is ENet and drops the master's getinfo challenge,
+            // so the challenge has to go to the out-of-band socket EnableLanDiscovery bound beside it. Null
+            // when none bound (all eight candidates taken): nothing here could answer the challenge anyway.
+            QueryPort: _master?.LocalEndPoint.Port);
     }
 
     /// <summary>
@@ -1586,6 +1618,10 @@ public sealed partial class ServerNet : IDisposable
             case NetControl.ReplayFollow: // [T78 recorder gaps] a replay viewer's followed player (ServerNet.DemoLive.cs)
                 if (channel == NetProtocol.ReliableChannel)
                     HandleReplayFollow(from, ref r);
+                break;
+            case NetControl.VoteMenuCall:
+                if (channel == NetProtocol.ReliableChannel)
+                    HandleVoteMenuCall(from, ref r);
                 break;
             default:
                 // unknown / not-server-bound control byte — ignore (a malformed or out-of-phase packet).
@@ -2041,11 +2077,13 @@ public sealed partial class ServerNet : IDisposable
         int MonstersKilled,
         int SecretsTotal,
         int SecretsFound,
-        ulong MapWeapons);
+        ulong MapWeapons,
+        int TimeScaleBits);
 
     private readonly record struct ItemsTimeKey(bool Valid, int Tier, bool SendFull, int Count, ulong TableHash);
 
     private float _nextMatchStateSend;
+    private float _lastSentTimeScale = float.NaN;
     private MatchStateKey _lastMatchStateKey;
     private Func<Player, int>? _countLiveMinesDelegate;
 
@@ -2086,6 +2124,7 @@ public sealed partial class ServerNet : IDisposable
         int secretsTotal = MapObjectsState.SecretsTotal;
         int secretsFound = MapObjectsState.SecretsFound;
         ulong mapWeapons = _world.MapWeaponBits;
+        float timeScale = ResolveSlowmo(_world.Services.Cvars);
 
         var key = new MatchStateKey(
             Valid: true,
@@ -2101,10 +2140,12 @@ public sealed partial class ServerNet : IDisposable
             MonstersKilled: monstersKilled,
             SecretsTotal: secretsTotal,
             SecretsFound: secretsFound,
-            MapWeapons: mapWeapons);
+            MapWeapons: mapWeapons,
+            TimeScaleBits: BitConverter.SingleToInt32Bits(timeScale));
         if (key == _lastMatchStateKey && _world.Time < _nextMatchStateSend)
             return;
         _lastMatchStateKey = key;
+        _lastSentTimeScale = timeScale;
         _nextMatchStateSend = _world.Time + 1f;
 
         _scratchWriter.Reset();
@@ -2127,6 +2168,8 @@ public sealed partial class ServerNet : IDisposable
             SecretsTotal = secretsTotal,
             SecretsFound = secretsFound,
             MapWeaponBits = mapWeapons,
+            HasTimeScale = true,
+            TimeScale = timeScale,
         }.Write(_scratchWriter);
         RecordDemoMatchState(_scratchWriter.WrittenSpan); // [T78] the demo keeps the match clock (game start stays first)
 
@@ -2137,13 +2180,11 @@ public sealed partial class ServerNet : IDisposable
 
     private float _nextMapVoteSend;
     private bool _lastMapVoteShowing;
+    private int _lastMapVoteRevision;
 
-    /// <summary>QC the <c>mapvote</c> net entity (server/mapvoting.qc) sent to every client: push the live
-    /// end-of-match ballot so a pure remote client's <c>MapVotePanel</c> (QC client/mapvoting.qc MapVote_Draw)
-    /// lights up. Sent PER-PEER because the own-vote field (QC <c>mv_ownvote</c>) differs per client — the rest of
-    /// the ballot is identical, but stamping each peer's <see cref="MapVoting.SelectionOf"/> is cheap. Throttled to
-    /// ~2×/s while the vote runs (live counts), plus an immediate edge send on the running→idle transition so the
-    /// panel hides promptly. Field order mirrors <c>ClientNet.HandleMapVote</c>. Reliable channel.</summary>
+    /// <summary>QC the <c>mapvote</c> net entity (server/mapvoting.qc) sent to every client: the live end-of-match
+    /// ballot. Sent per peer because each one's own vote differs. Twice a second while the vote runs, at once when
+    /// something is banned, drops out or wins, and once more when the vote is gone so the screen closes. Reliable.</summary>
     private void SendMapVote()
     {
         if (TrySendReplayMapVote()) // [T78 recorder gaps] a replay shows the recorded ballot
@@ -2151,81 +2192,118 @@ public sealed partial class ServerNet : IDisposable
         MapVoting vote = _world.MapVote;
         // QC mv_active: the panel draws while the vote runs or while the finished winner is being revealed.
         bool showing = vote.Running || (vote.Finished && !string.IsNullOrEmpty(vote.WinningMap));
-        if (!showing)
-        {
-            // Edge: send one final "not showing" frame so a remote panel clears, then go quiet.
-            if (!_lastMapVoteShowing)
-                return;
-            _lastMapVoteShowing = false;
-        }
-        else
-        {
-            // Throttle live updates to ~2×/s except on the first showing frame (push the ballot identity at once).
-            if (_lastMapVoteShowing && _world.Time < _nextMapVoteSend)
-                return;
-            _lastMapVoteShowing = true;
-            _nextMapVoteSend = _world.Time + 0.5f;
-        }
+        if (!showing && !_lastMapVoteShowing)
+            return;
+        if (showing && _lastMapVoteShowing && vote.Revision == _lastMapVoteRevision && _world.Time < _nextMapVoteSend)
+            return;
+        _lastMapVoteShowing = showing;
+        _lastMapVoteRevision = vote.Revision;
+        _nextMapVoteSend = _world.Time + 0.5f;
 
-        IReadOnlyList<MapVoteCandidate> cands = vote.Candidates;
-        // The reliable ballot can arrive independently of the unreliable movement snapshot.
-        // Send its server-time sample and absolute timeout on the same simulation clock.
-        float serverTime = _world.Time;
-        float deadline = vote.Timeout > 0f ? vote.Timeout : -1f;
-        // QC mv_winner (1-based, 0 = not yet): the ballot index of the chosen map among the non-abstain options.
-        int winner1Based = 0;
-        if (vote.Finished && !string.IsNullOrEmpty(vote.WinningMap))
+        // [T78 recorder gaps] Record the spectator ballot (no own vote, cannot choose) in the live MapVoteWire format.
+        if (DemoSink is not null)
         {
-            int slot = 0;
-            foreach (MapVoteCandidate c in cands)
-            {
-                if (c.IsAbstain) continue;
-                slot++;
-                if (string.Equals(c.MapName, vote.WinningMap, System.StringComparison.OrdinalIgnoreCase)) { winner1Based = slot; break; }
-            }
+            _scratchWriter.Reset();
+            _scratchWriter.WriteByte((byte)NetControl.MapVote);
+            MapVoteBallot recorded = _world.MapVoteFor(_demoSpectatorView, NetIdForPlayer);
+            if (recorded.Showing)
+                recorded = recorded with { Own = -1, CanChoose = false };
+            MapVoteWire.Write(_scratchWriter, recorded);
+            RecordDemoMapVote(_scratchWriter.WrittenSpan);
         }
-
-        // [T78 recorder gaps] The ballot is identical for every peer except the own-vote field: build it once with
-        // no own vote (-1, what a spectator sees, and what the recording keeps), then stamp each peer's choice.
-        _scratchWriter.Reset();
-        _scratchWriter.WriteByte((byte)NetControl.MapVote);
-        _scratchWriter.WriteBool(showing);
-        _scratchWriter.WriteBool(vote.Finished);
-        _scratchWriter.WriteBool(vote.IsGametypeVote);
-        _scratchWriter.WriteBool(_world.Services.Cvars.GetFloat("sv_vote_gametype_detail") != 0f); // QC mv_detail
-        _scratchWriter.WriteFloat(serverTime);
-        _scratchWriter.WriteFloat(deadline);
-        _scratchWriter.WriteShort(winner1Based);
-        // QC mv_ownvote: the peer's choice, including the appended abstain row (-1 = none), patched per peer below.
-        int ownVoteAt = _scratchWriter.Length;
-        _scratchWriter.WriteShort(-1);
-        // QC mv_abstain: the appended "Don't care" slot is present on the ballot.
-        bool abstain = false;
-        foreach (MapVoteCandidate c in cands) if (c.IsAbstain) { abstain = true; break; }
-        _scratchWriter.WriteBool(abstain);
-        // Candidate list (excluding the abstain slot — the client renders it from the abstain flag). The
-        // client computes the pic/pretty-name/description from the name itself (GameTypes registry / map pic),
-        // exactly like the listen-server feed in NetGame.UpdateMapVotePanel, so only the raw fields ride here.
-        int n = 0;
-        foreach (MapVoteCandidate c in cands) if (!c.IsAbstain) n++;
-        _scratchWriter.WriteByte((byte)n);
-        foreach (MapVoteCandidate c in cands)
-        {
-            if (c.IsAbstain) continue;
-            _scratchWriter.WriteString(c.MapName);
-            _scratchWriter.WriteShort(c.Available ? c.Votes : -1); // QC mv_votes: -1 = unavailable/hidden
-            _scratchWriter.WriteBool(c.Available);
-            _scratchWriter.WriteString(c.Suggester ?? "");
-        }
-        RecordDemoMapVote(_scratchWriter.WrittenSpan); // [T78 recorder gaps] (ServerNet.DemoLive.cs)
 
         foreach (PeerState st in _peers.Values)   // real network peers (matches SendMatchState; excludes bots)
         {
             if (!st.Accepted || st.Player is null)
                 continue;
-            _scratchWriter.PatchUShortAt(ownVoteAt, (ushort)(short)vote.BallotSelectionOf(st.Player));
+            _scratchWriter.Reset();
+            _scratchWriter.WriteByte((byte)NetControl.MapVote);
+            MapVoteWire.Write(_scratchWriter, _world.MapVoteFor(st.Player, NetIdForPlayer));
             SendPacket(st.PeerId, _scratchWriter.WrittenSpan, reliable: true);
         }
+    }
+
+    private float _nextVoteStatusCheck, _nextVoteMenuCheck;
+
+    /// <summary>The running vote, the vote menu, and what of it each player can call. Each goes to a peer only when it
+    /// differs from what that peer was sent last.</summary>
+    private void SendVotes()
+    {
+        float now = _world.Time;
+        bool status = now >= _nextVoteStatusCheck || _nextVoteStatusCheck - now > 1f;
+        bool menu = now >= _nextVoteMenuCheck || _nextVoteMenuCheck - now > 1f;
+        if (status) _nextVoteStatusCheck = now + 0.1f;
+        if (menu) _nextVoteMenuCheck = now + 0.5f;
+        if (!status && !menu)
+            return;
+        foreach (PeerState st in _peers.Values)
+        {
+            if (!st.Accepted || st.Player is null)
+                continue;
+            if (status) SendVoteStatus(st);
+            if (menu) SendVoteMenu(st);
+        }
+    }
+
+    private void SendVoteStatus(PeerState st)
+    {
+        VoteStatus status = _world.Voting.StatusFor(st.Player!, NetIdForPlayer);
+        if (status.SameAs(st.LastVoteStatus))
+            return;
+        st.LastVoteStatus = status;
+        _scratchWriter.Reset();
+        _scratchWriter.WriteByte((byte)NetControl.VoteStatus);
+        VoteStatusWire.Write(_scratchWriter, status);
+        SendPacket(st.PeerId, _scratchWriter.WrittenSpan, reliable: true);
+    }
+
+    private void SendVoteMenu(PeerState st)
+    {
+        VoteMenu? menu = _world.VoteMenu.Menu;
+        int revision = menu?.Revision ?? 0;
+        if (st.VoteMenuRevision != revision)
+        {
+            st.VoteMenuRevision = revision;
+            st.LastVoteMenuState = null;
+            _scratchWriter.Reset();
+            _scratchWriter.WriteByte((byte)NetControl.VoteMenu);
+            VoteMenuWire.Write(_scratchWriter, menu);
+            SendPacket(st.PeerId, _scratchWriter.WrittenSpan, reliable: true);
+        }
+        if (_world.VoteMenu.StateFor(st.Player!) is not { } state || state.SameAs(st.LastVoteMenuState))
+            return;
+        st.LastVoteMenuState = state;
+        _scratchWriter.Reset();
+        _scratchWriter.WriteByte((byte)NetControl.VoteMenuState);
+        VoteMenuStateWire.Write(_scratchWriter, state);
+        SendPacket(st.PeerId, _scratchWriter.WrittenSpan, reliable: true);
+    }
+
+    /// <summary>A player picked a tile of the vote menu. It passes the same gates as a typed command: bans, and the
+    /// limit on how fast a client may send them.</summary>
+    private void HandleVoteMenuCall(int peerId, ref BitReader r)
+    {
+        if (VoteMenuCallWire.Read(ref r) is not { } call
+            || !_peers.TryGetValue(peerId, out PeerState? st) || !st.Accepted || st.Player is null)
+            return;
+        if (!st.BanChecked)
+        {
+            st.BanChecked = true;
+            if (_world.Bans.MaybeEnforceBan(st.Player))
+                return;
+        }
+        if (!ClientCommandRegistry.TryPassFlood(ref st.CmdFloodTime, _world.Time,
+                Cvars.FloatOr("sv_clientcommand_antispam_count", 8f), Cvars.FloatOr("sv_clientcommand_antispam_time", 1f)))
+        {
+            SendPrint(peerId, "^3CMD FLOOD CONTROL: wait a moment before calling a vote.");
+            return;
+        }
+        if (_world.VoteMenu.Call(st.Player, call, out bool menuChanged) is { } refusal)
+            SendPrint(peerId, refusal);
+        if (menuChanged)
+            st.VoteMenuRevision = -1;   // send it again even if it is the one they were sent before
+        SendVoteMenu(st);
+        SendVoteStatus(st);
     }
 
     private void HandleMapVisualSubscription(int peerId, ref BitReader reader)
@@ -2869,13 +2947,19 @@ public sealed partial class ServerNet : IDisposable
             return;
         st.AuthChallenge = null;
 
+        // Validate/sanitize the requested client name (strip emojis/PUA/controls and require minimum readable length).
+        string rawRequestedName = st.PendingName;
+        PlayerNameValidationResult nameCheck = PlayerNamePolicy.Validate(rawRequestedName);
+        string acceptedName = PlayerNamePolicy.EnsureValid(rawRequestedName, fallback: $"Player{peerId}");
+        bool nameWasAdjusted = !string.IsNullOrEmpty(rawRequestedName) && (!nameCheck.IsValid || !string.Equals(rawRequestedName, acceptedName, StringComparison.Ordinal));
+
         // admit: create the player on the world's client roster (spawns it via PutClientInServer).
         ClientManager.ClientInfo info;
         _peerInTransition = peerId;
         try
         {
             info = _world.Clients.ClientConnect(isBot: false,
-                netName: string.IsNullOrEmpty(st.PendingName) ? null : st.PendingName,
+                netName: acceptedName,
                 netAddress: st.IsLocalHost ? "local" : st.Address,
                 persistentId: st.IdentityFingerprint);
         }
@@ -2937,6 +3021,9 @@ public sealed partial class ServerNet : IDisposable
 
         // Offer this server's mod, if it has one. The offer itself goes out on the next PumpMods.
         _mods?.PeerAccepted(peerId, WallSeconds);
+
+        if (nameWasAdjusted)
+            SendPrint(peerId, $"^3Your name was adjusted to \"{info.Player.NetName}\" ({nameCheck.ErrorReason ?? "invalid player name"}).");
 
         GD.Print($"[ServerNet] peer {peerId} accepted as '{info.Player.NetName}' (netId {peerId}, id {st.IdentityFingerprint[..8]}).");
     }
@@ -3157,8 +3244,8 @@ public sealed partial class ServerNet : IDisposable
     // stamping it (NetGame.MinInputDt/MaxInputDt) so re-clamping here is a no-op for an honest client and keeps
     // client prediction in lockstep; it only tames a buggy/cheating client. The per-tick budget caps how much
     // simulated time one server tick may drain (drain the rest next tick) so a flooded queue can't fast-forward.
-    private const float PerFrameMinCommandDt = 0.0005f;
-    private const float PerFrameMaxCommandDt = 0.05f;
+    private const float PerFrameMinCommandDt = PerFrameInputPacer.MinCommandDt;
+    private const float PerFrameMaxCommandDt = PerFrameInputPacer.MaxSubStepDt;
     // Diagnostic counters surfaced by net_input_trace (see NetGame [nettrace]). Cumulative, all peers: DbgRecv =
     // input commands deserialized off the wire; DbgEnqueued = passed the seq-dedup into a per-peer queue; DbgBatch =
     // drained into a movement batch. recv≫enq ⇒ heavy redundancy or dup; enq≫batch ⇒ queue not draining. Single
@@ -3710,6 +3797,8 @@ public sealed partial class ServerNet : IDisposable
                 // constant velocity / with lean disabled, so the EntityField.Lean bit stays clear then.
                 Lean = p.LeanAngles,
                 Ragdoll = p.RagdollPose,
+                Hat = p.CosmeticHat,
+                Cape = p.CosmeticCape,
                 // The remote player's velocity drives the client-side locomotion pick (LocomotionBlend.SelectLegs
                 // → run/walk/idle) for the skeletal PlayerModel — exactly as CSQC's animdecide derives walk/run
                 // from the networked velocity. Without it every remote velocity reads 0 and (combined with the
@@ -3930,6 +4019,8 @@ public sealed partial class ServerNet : IDisposable
                 UpperAction = kind == NetEntityKind.Body ? (byte)e.AnimUpperAction : (byte)0,
                 AnimActionTime = kind == NetEntityKind.Body ? e.AnimActionStart : 0f,
                 Ragdoll = e.RagdollPose,
+                Hat = e.CosmeticHat,
+                Cape = e.CosmeticCape,
                 Origin = modelOrigin,
                 Angles = modelAngles,
                 Velocity = e.Velocity,             // static entities keep 0 → the delta never sends it
@@ -4058,8 +4149,7 @@ public sealed partial class ServerNet : IDisposable
     /// </summary>
     private static int HeldWeaponId(Player p)
     {
-        int held = p.WeaponState(new WeaponSlot(0)).CurrentWeaponId;
-        return held >= 0 ? held : p.ActiveWeaponId;
+        return Inventory.HeldWeaponId(p);
     }
 
     /// <summary>
@@ -4503,7 +4593,7 @@ public sealed partial class ServerNet : IDisposable
     }
 
     /// <summary>Net-id base for non-player entities, above the small ENet peer ids (so the two id spaces can't collide).</summary>
-    private const int EntityNetBase = 16384;
+    internal const int EntityNetBase = 16384;
 
     /// <summary>
     /// [W1-alpha-net] Quantize an entity's render alpha (QC csqcmodel m_alpha) to the wire byte: a fully-opaque
@@ -4630,7 +4720,7 @@ public sealed partial class ServerNet : IDisposable
         // descriptor when the matching ring is active so a pure client's g_balance_* needn't match the server.
         hagarLoadMax = 4f;
         mineLimit = 3f;
-        Weapon? active = Inventory.CurrentWeapon(p);
+        Weapon? active = Inventory.HeldWeapon(p);
         if (active is null || p.IsDead || p.IsObserver)
             return;
         if (active is Hagar hg && hg.Secondary.LoadMax > 0f)
@@ -4718,10 +4808,10 @@ public sealed partial class ServerNet : IDisposable
         // only slightly negative and round-trips fine. Clamp (preserving sign) instead of truncating.
         w.WriteShort(System.Math.Clamp(followed?.Health ?? (int)p.Health, short.MinValue, short.MaxValue));
         w.WriteShort(System.Math.Clamp(followed?.Armor ?? (int)p.ArmorValue, short.MinValue, short.MaxValue));
-        // A busy weapon can defer the requested switch, for example while the Hagar is loading or firing
-        // its salvo. Keep showing the gun actually performing that action until the drop can begin.
-        WeaponSlotState heldSlot = p.WeaponState(new WeaponSlot(0));
-        w.WriteShort(followed?.WeaponId ?? (heldSlot.State == WeaponFireState.InUse ? HeldWeaponId(p) : p.ActiveWeaponId));
+        // A busy or dropping weapon keeps its physical m_weapon on screen until the slot actually clears.
+        w.WriteShort(followed?.WeaponId ?? (p.IsObserver
+            ? (p.Spectatee is { IsDead: false, IsObserver: false } observed ? HeldWeaponId(observed) : p.ActiveWeaponId)
+            : HeldWeaponId(p)));
 
         // QC STAT(RESPAWN_TIME) (server/client.qc:2419-2436): the dead-player respawn countdown / "press fire"
         // prompt. Absolute sim time, negated while DEAD_RESPAWNING, 0 while alive/silent. Float (a sim time can
@@ -4827,6 +4917,32 @@ public sealed partial class ServerNet : IDisposable
             UnlimitedAmmo = p.UnlimitedAmmo,
             ItemFlags = p.Items,
         }).Write(w);
+
+        // Per-player gravity multiplier (trigger_gravity, e.g. Xoylent's low-grav zone), conveyor velocity,
+        // and ground-brush mover carry velocity (func_plat / func_door / func_train / func_bobbing / func_rotating)
+        // so client prediction stays in lockstep with server authority and view smoothing snaps on movers.
+        ushort groundBrushNetId = 0;
+        NVec3 groundVelocity = NVec3.Zero;
+        float groundYawSpeed = 0f;
+        if (p.OnGround && p.GroundEntity is { IsFreed: false, Solid: Solid.Bsp } gb)
+        {
+            int bid = EntityNetBase + gb.Index;
+            if (bid > 0 && bid <= ushort.MaxValue)
+            {
+                groundBrushNetId = (ushort)bid;
+                groundVelocity = VortexArena.Engine.Simulation.PhysicsContext.ComputeRiderCarryVelocity(
+                    p, gb, _world.Simulation.FrameTime);
+                groundYawSpeed = gb.AVelocity.Y;
+            }
+        }
+        new VortexArena.Net.OwnerMoveCarry
+        {
+            Gravity = p.Gravity,
+            ConveyorMoveDir = p.ConveyorMoveDir,
+            GroundBrushNetId = groundBrushNetId,
+            GroundVelocity = groundVelocity,
+            GroundYawSpeed = groundYawSpeed,
+        }.Write(w);
     }
 
     // =====================================================================================
@@ -5016,6 +5132,37 @@ public sealed partial class ServerNet : IDisposable
         FlushNotifications();
         FlushReplayEvents();
         FlushDamageIndicators();
+        FlushKilledBy();
+    }
+
+    private VortexArena.Common.Framework.HookHandler<VortexArena.Common.Gameplay.Damage.DeathEvent>? _killedByHandler;
+    private readonly List<(Player Victim, Player Killer, int WeaponId)> _killedByQueue = new();
+
+    // Runs last on the death bus, once a gametype had its chance to change who gets the kill.
+    private bool OnPlayerKilled(ref VortexArena.Common.Gameplay.Damage.DeathEvent ev)
+    {
+        if (ev.Victim is Player victim && ev.Attacker is Player killer && !ReferenceEquals(victim, killer)
+            && _byPlayer.ContainsKey(victim))
+        {
+            string weapon = VortexArena.Common.Gameplay.Damage.DeathTypes.WeaponNetNameOf(ev.DeathType);
+            int weaponId = weapon.Length > 0 && Weapons.ByName(weapon) is { } w ? w.RegistryId : -1;
+            _killedByQueue.Add((victim, killer, weaponId));
+        }
+        return false;
+    }
+
+    private void FlushKilledBy()
+    {
+        foreach (var (victim, killer, weaponId) in _killedByQueue)
+        {
+            if (!_byPlayer.TryGetValue(victim, out PeerState? peer) || !peer.Accepted)
+                continue;
+            _scratchWriter.Reset();
+            _scratchWriter.WriteByte((byte)NetControl.KilledBy);
+            KilledByWire.Write(_scratchWriter, new KilledBy(NetIdFor(killer), weaponId));
+            SendPacket(peer.PeerId, _scratchWriter.WrittenSpan, reliable: true);
+        }
+        _killedByQueue.Clear();
     }
 
     private readonly List<VortexArena.Net.Demo.DemoEventPacket> _replayEvents = new();
@@ -5140,7 +5287,7 @@ public sealed partial class ServerNet : IDisposable
     }
 
     private readonly record struct EncodedEffect(Entity? Except, int CasingQueueIndex,
-        int Offset, int FirstPersonOffset, int Length);
+        int Offset, int FirstPersonOffset, int Length, Entity? ShotOwner);
 
     private void FlushEffects()
     {
@@ -5162,7 +5309,7 @@ public sealed partial class ServerNet : IDisposable
                 demoSink.RecordEventPacket(_scratchWriter.WrittenSpan, reliable: false);
         }
 
-        if (_effectQueue.Exists(static request => request.Except is not null || request.CasingOwner is not null))
+        if (_effectQueue.Exists(static request => request.Except is not null || request.CasingOwner is not null || request.ShotOwner is not null))
         {
             // Encode once, then filter in queue order so casings stay in sequence with shared gib splashes.
             _effectRecordsWriter.Reset();
@@ -5176,8 +5323,10 @@ public sealed partial class ServerNet : IDisposable
                 int viewOffset = _effectRecordsWriter.Length;
                 if (request.CasingOwner is not null)
                     WriteEffect(_effectRecordsWriter, request, firstPersonCasing: true);
+                else if (request.ShotOwner is not null)
+                    WriteEffect(_effectRecordsWriter, request, ownShot: true);
                 int casingQueueIndex = request.CasingOwner is not null ? i : -1;
-                _encodedEffects.Add(new EncodedEffect(request.Except, casingQueueIndex, offset, viewOffset, length));
+                _encodedEffects.Add(new EncodedEffect(request.Except, casingQueueIndex, offset, viewOffset, length, request.ShotOwner));
             }
 
             foreach (PeerState peer in _peers.Values)
@@ -5233,6 +5382,11 @@ public sealed partial class ServerNet : IDisposable
                 if (casingDeliveries[deliveryIndex++].FirstPerson)
                     offset = effect.FirstPersonOffset;
             }
+            else if (effect.ShotOwner is { } shooter && (ReferenceEquals(recipient, shooter)
+                || recipient.IsObserver && ReferenceEquals(recipient.Spectatee, shooter)))
+            {
+                offset = effect.FirstPersonOffset;
+            }
 
             _eventWriter.WriteBytes(_effectRecordsWriter.WrittenSpan.Slice(offset, effect.Length));
             count++;
@@ -5259,7 +5413,7 @@ public sealed partial class ServerNet : IDisposable
     /// <see cref="EffectNetProtocol.Encode"/> (the faithful QC Net_Write_Effect layout). Returns false for a
     /// non-networkable request (no registered effect / count-0 point effect) so the count stays accurate.
     /// </summary>
-    private bool WriteEffect(BitWriter w, in EffectRequest r, bool firstPersonCasing = false)
+    private bool WriteEffect(BitWriter w, in EffectRequest r, bool firstPersonCasing = false, bool ownShot = false)
     {
         // Engine-fallback by-name path (QC Send_Effect_ → __pointparticles(_particleeffectnum(name))): no registered
         // Effect carries the name, so write the ByNameSentinelId + the effectinfo NAME and let the client resolve it
@@ -5278,6 +5432,8 @@ public sealed partial class ServerNet : IDisposable
             body[12] |= MuzzleFlashSource.Flag; // extraflags immediately after the origin
         if (r.ArcPath is not null)
             body[12] |= ArcPathWire.Flag;
+        if (ownShot)
+            body[12] |= EffectNetProtocol.NetOwnShot;
         w.WriteUShort(r.Effect?.RegistryId ?? EffectNetProtocol.ByNameSentinelId);
         int sizePos = w.Length;
         w.WriteUShort(length + (shooter > 0 ? MuzzleFlashSource.Size : 0)
@@ -5509,6 +5665,8 @@ public sealed partial class ServerNet : IDisposable
         _world.Services.SoundImpl.SamplePrecached -= OnSoundPrecached;
         VortexArena.Common.Gameplay.Damage.DamageSystem.PlayerDamaged -= OnPlayerDamaged;
         _damageIndicatorQueue.Clear();
+        if (_killedByHandler is not null) VortexArena.Common.Gameplay.Damage.Combat.Death.Remove(_killedByHandler);
+        _killedByQueue.Clear();
         if (LagComp.Provider is LagCompProvider) LagComp.Provider = null;
         // drop the per-player physics resolver only if it is still OURS (a re-host may have installed a new one).
         if (ReferenceEquals(MovementParameters.PresetProvider, _presetProvider))

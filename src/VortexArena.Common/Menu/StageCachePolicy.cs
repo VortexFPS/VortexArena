@@ -65,6 +65,14 @@ public sealed class StageCachePolicy
         };
     }
 
+    /// <summary>Maximum number of emptied private hero <see cref="AssetLoader"/> instances kept warm for reuse.
+    /// At most one hero loads at a time, so keeping a small pool avoids re-parsing shader scripts on rapid Profile
+    /// clicks without hoarding unbounded loaders across bursts.</summary>
+    public const int MaxPooledHeroLoaders = 2;
+
+    /// <summary>Whether an emptied hero loader should be kept in the reuse pool rather than discarded.</summary>
+    public static bool ShouldKeepPooledLoader(int currentPooledCount) => currentPooledCount < MaxPooledHeroLoaders;
+
     /// <summary>Whether the scene opens on a saved picture. Only when pictures are what the player asked for: a live scene
     /// is not hidden behind one while it is made.</summary>
     public static bool StartsWithPicture(int quality) => quality <= 0;
@@ -111,6 +119,51 @@ public sealed class LruCache<TKey, TValue>(int capacity, Action<TKey, TValue>? o
             _nodes.Remove(last.Key);
             onEvict?.Invoke(last.Key, last.Value);
         }
+    }
+
+    /// <summary>Evicts least-recently-used entries until at most <paramref name="maxCount"/> remain.</summary>
+    public int TrimTo(int maxCount)
+    {
+        int target = System.Math.Max(0, maxCount);
+        int evicted = 0;
+        while (_nodes.Count > target)
+        {
+            var last = _order.Last!.Value;
+            _order.RemoveLast();
+            _nodes.Remove(last.Key);
+            onEvict?.Invoke(last.Key, last.Value);
+            evicted++;
+        }
+        return evicted;
+    }
+
+    /// <summary>Evicts every cached entry except <paramref name="keepKey"/> (if present), in LRU-first order.</summary>
+    public int TrimKeeping(TKey keepKey)
+    {
+        if (_nodes.Count == 0)
+            return 0;
+        if (!_nodes.TryGetValue(keepKey, out var kept))
+        {
+            int count = _nodes.Count;
+            Clear();
+            return count;
+        }
+        var evicted = new List<(TKey Key, TValue Value)>(_nodes.Count - 1);
+        for (var node = _order.Last; node is not null;)
+        {
+            var prev = node.Previous;
+            if (!ReferenceEquals(node, kept))
+            {
+                _order.Remove(node);
+                _nodes.Remove(node.Value.Key);
+                evicted.Add(node.Value);
+            }
+            node = prev;
+        }
+        if (onEvict is not null)
+            foreach (var (key, value) in evicted)
+                onEvict(key, value);
+        return evicted.Count;
     }
 
     public void Clear()

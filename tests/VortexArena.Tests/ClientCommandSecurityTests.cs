@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using System.Numerics;
 using VortexArena.Common.Framework;
 using VortexArena.Common.Gameplay;
 using VortexArena.Common.Services;
@@ -350,4 +351,42 @@ public class ClientCommandSecurityTests
     [InlineData("relay_status", false)]
     public void Relay_Viewer_Time_Controls_Are_Client_Callable_And_Triggers_Are_Not(string verb, bool callable)
         => Assert.Equal(callable, ClientCommandRegistry.IsClientCallable(verb));
+
+    /// <summary>
+    /// <c>flyto</c> brings a free-flying observer to one of the map's lobby cameras. It must be of no use to anybody
+    /// else, and must not put the observer inside a wall.
+    /// </summary>
+    [Fact]
+    public void FlyTo_OnlyMovesAFreeFlyingObserverIntoOpenSpace()
+    {
+        var collision = new CollisionWorld();
+        collision.AddBrush(Brush.FromBox(new Vector3(900f, -100f, -100f), new Vector3(1100f, 100f, 100f), SuperContents.Solid));
+        var world = new GameWorld(collision) { MapName = "boil" };
+        world.Boot("dm");
+        Player p = NewCaller();
+        Api.Entities.SetOrigin(p, Vector3.Zero);
+        void Run(string line) => world.Commands.Execute(line, isServerConsole: false, caller: p);
+
+        p.IsObserver = false;
+        p.MoveType = MoveType.Walk;
+        Run("flyto 10 20 30");
+        Assert.Equal(Vector3.Zero, p.Origin);
+
+        p.IsObserver = true;
+        p.MoveType = MoveType.Noclip;
+        p.Velocity = new Vector3(100f, 0f, 0f);
+        Run("flyto 10 20 30");
+        Assert.Equal(new Vector3(10f, 20f, 30f), p.Origin);
+        Assert.Equal(Vector3.Zero, p.Velocity);
+
+        foreach (string bad in new[] { "flyto 1000 0 0", "flyto nan 0 0", "flyto 1e9 0 0", "flyto 1 2" })
+        {
+            Run(bad);
+            Assert.Equal(new Vector3(10f, 20f, 30f), p.Origin);
+        }
+
+        p.Spectatee = NewCaller("other");
+        Run("flyto 0 0 0");
+        Assert.Equal(new Vector3(10f, 20f, 30f), p.Origin);
+    }
 }

@@ -158,7 +158,7 @@ public static class GiveItems
         {
             bool hadSuper = OwnsSuperWeapon(saveWeapons);
             bool hasSuper = OwnsSuperWeapon(e.OwnedWeaponSet);
-            if (!hadSuper && hasSuper && (Api.Services is null || Api.Cvars.GetFloat("g_weaponarena") == 0f))
+            if (!hadSuper && hasSuper && (Api.Services is null || !SpawnSystem.WeaponArenaActive()))
                 StatusEffectsCatalog.Apply(e, superDef, ItemPickupRules.CvarOr("g_balance_superweapons_time", 30f));
         }
 

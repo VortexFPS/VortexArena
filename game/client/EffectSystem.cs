@@ -156,9 +156,6 @@ public partial class EffectSystem : Node3D
     private ParticleFont? _authoredFont;
     private ParticleFont? _originalFont;
 
-    /// <summary>Projected impact decals (bullet holes / scorch / blood stains). Created on first add to the tree.</summary>
-    public Decals Decals { get; private set; } = null!;
-
     /// <summary>Ejected weapon shell casings. Created on first add to the tree.</summary>
     public ShellCasings Casings { get; private set; } = null!;
 
@@ -169,7 +166,7 @@ public partial class EffectSystem : Node3D
     //  Dual particle system (planning/particles-dual-system.md). The router resolves each effectinfo
     //  spawn to the faithful CPU backend (mode 0 default) or the modern GPU backend (mode 2), per the
     //  cl_particles_modern cvar + per-effect authored style + SDF coverage. Created as children in _Ready;
-    //  Font/Decals/style-registry are wired in EnsureInfoLoaded once the atlas + VFS loaders are ready.
+    //  Font/style-registry are wired in EnsureInfoLoaded once the atlas + VFS loaders are ready.
     // =================================================================================================
 
     /// <summary>The faithful CPU particle backend (perfect-parity MultiMesh path; the mode-0 default).</summary>
@@ -424,18 +421,31 @@ public partial class EffectSystem : Node3D
         return (model, material);
     }
 
+    /// <summary>Optional <see cref="SharedMeshCache"/> ownership scope (non-null for private loaders such as
+    /// legacy sessions so cached casing/gib meshes and materials are released on teardown).</summary>
+    internal object? MeshCacheScope
+    {
+        get => _meshCacheScope;
+        set
+        {
+            _meshCacheScope = value;
+            if (Casings is not null) Casings.MeshCacheScope = value;
+            if (Gibs is not null) Gibs.MeshCacheScope = value;
+        }
+    }
+    private object? _meshCacheScope;
+
     public override void _Ready()
     {
         // Sub-systems live as children so they share this node's tree lifetime and transform.
-        Decals = new Decals { Name = "Decals" };
-        AddChild(Decals);
         ICvarService clientCvars = VortexArena.Game.Menu.MenuState.Cvars;
-        Casings = new ShellCasings { Name = "Casings", ModelLoader = _modelLoader, Cvars = clientCvars };
+        Casings = new ShellCasings { Name = "Casings", ModelLoader = _modelLoader, Cvars = clientCvars, MeshCacheScope = _meshCacheScope };
         AddChild(Casings);
-        Gibs = new ModelGibs { Name = "Gibs", ModelLoader = _modelLoader, Cvars = clientCvars };
+        Gibs = new ModelGibs { Name = "Gibs", ModelLoader = _modelLoader, Cvars = clientCvars, MeshCacheScope = _meshCacheScope };
         AddChild(Gibs);
+        WireGore();
 
-        // Dual particle backends + SDF service live as children (shared transform/lifetime). Font/Decals and
+        // Dual particle backends + SDF service live as children (shared transform/lifetime). Font and
         // the style overlay are wired lazily in EnsureInfoLoaded (after the atlas + VFS loaders are present).
         //
         // CLIENT CVAR STORE: the cl_particles* gates/quality/mode are CLIENT cvars the console/menu write into
@@ -667,7 +677,6 @@ public partial class EffectSystem : Node3D
         if (firstLoad)
         {
             _infoLoadAttempted = true;
-            FaithfulParticles?.SetDecals(Decals);
             try { Styles.LoadShared(VfsTextLoader); }
             catch { /* Missing overlay defaults to Auto. */ }
         }
@@ -804,6 +813,7 @@ public partial class EffectSystem : Node3D
                 count = Math.Min(count, ModelGibs.MaxSplashAmount);
                 Gibs?.Splash(origin, velocity, count, species: species);
                 SpawnGibShower(species, origin, count);
+                SpawnGibBurst(species, origin, velocity, count);
                 return null;
             }
             else if (gibKind == GibEffectKind.Chunk)
@@ -812,7 +822,10 @@ public partial class EffectSystem : Node3D
                 return null;
             }
             else
+            {
                 effectName = ModelSpeciesEffects.Prefix(species) + "blood";
+                SpawnWound(species, origin, velocity, count);
+            }
 
             // A hit already carries the byte in the type-2 pointparticle units (stock amount × 16).
             if (GetInfoBlocks(effectName) is not { Count: > 0 })
@@ -1061,7 +1074,7 @@ public partial class EffectSystem : Node3D
     // These are the public hooks the net/client layer calls for the CSQC temp-entities that aren't plain
     // pointparticles: the `casings` casing-eject TE (casings.qc), the `net_gibsplash` gib splash
     // (gibs.qc), and a directly-requested impact decal. effectinfo `type decal` blocks already drive
-    // Decals.Spawn through the normal Spawn() path; this is the explicit decal entry for callers that have a
+    // DecalSplats through the normal Spawn() path; this is the explicit decal entry for callers that have a
     // surface normal/impact direction in hand.
 
     /// <summary>
@@ -1089,12 +1102,15 @@ public partial class EffectSystem : Node3D
         => Gibs?.TossShellfrags(origin, bombVel);
 
     /// <summary>
-    /// Drop a single impact decal at a Quake-space point, projected along <paramref name="impactDir"/> (the
-    /// shot/explosion direction). For callers that resolve their own decal; the effectinfo path projects
-    /// decals automatically for effects that declare a <c>type decal</c> block.
+    /// Leave a single mark at a Quake-space point on a surface facing <paramref name="normal"/>, in the given
+    /// visible colour. For callers that resolve their own marks; an effectinfo <c>type decal</c> block leaves
+    /// its own.
     /// </summary>
-    public Node3D? SpawnDecal(NVec3 origin, NVec3 impactDir, float radius, Color color, float alpha = 1f)
-        => Decals?.Spawn(origin, impactDir, radius, color, alpha);
+    public void SpawnDecal(NVec3 origin, NVec3 normal, float radius, Color color, float alpha = 1f)
+    {
+        if (Splats is not null && DecalSplats.Wanted)
+            Splats.Splat(origin, normal, radius, new Color(1f - color.R, 1f - color.G, 1f - color.B), alpha, -1);
+    }
 
     // =================================================================================================
     //  Name -> class resolution
@@ -1511,7 +1527,7 @@ public partial class EffectSystem : Node3D
         return quad;
     }
 
-    /// <summary>Quantise a color to a 5-bit-per-channel cache key (matches <c>Decals.SolidTexture</c>) so a
+    /// <summary>Quantise a color to a 5-bit-per-channel cache key so a
     /// continuum of tints collapses to a bounded set of shared resources.</summary>
     private static int ColorKey5(Color c)
         => ((int)(c.R * 31) << 10) | ((int)(c.G * 31) << 5) | (int)(c.B * 31);
@@ -1647,16 +1663,15 @@ public partial class EffectSystem : Node3D
                         + info.RelativeOriginOffset.X * fwd
                         + info.RelativeOriginOffset.Y * right
                         + info.RelativeOriginOffset.Z * up;
-                    // INVMOD decals store the inverse of the visible color (white -> black scorch); invert so the
-                    // Godot Decal's modulate lands the same mark instead of a bright square.
-                    Color dcol = InfoDecalColor(info, colorOverride, useStain: false);
-                    float radius = (info.SizeMin + info.SizeMax) * 0.5f;
-                    // The scorch/bullet-mark sprite the block's tex range selects (8-15 in the atlas), in the
-                    // Decal-node form (alpha = mark luminance) so it projects a shaped mark, not an opaque square.
-                    ImageTexture? dtex = Font?.CellInRange(info.Tex0, info.Tex1, decal: true);
-                    // maxdist = originjitter[0] (DP), the ray search radius for the nearest surface.
-                    if (Decals?.SpawnProjected(at, info.OriginJitter.X, radius, dcol, info.MidAlpha01(), dtex) is not null)
-                        any = true; // a decal landed on a surface (DP only spawns when bestfrac < 1)
+                    Color shown = InfoDecalColor(info, colorOverride, useStain: false);
+                    int cell = info.Tex1 > info.Tex0 ? info.Tex0 + (int)(VisualRandom.Effects.NextUInt() % (uint)(info.Tex1 - info.Tex0)) : info.Tex0;
+                    if (Splats is not null && DecalSplats.Wanted)
+                    {
+                        // maxdist = originjitter[0] (DP), how far the nearest surface is looked for.
+                        Splats.SplatPoint(at, info.OriginJitter.X, (info.SizeMin + info.SizeMax) * 0.5f,
+                            new Color(1f - shown.R, 1f - shown.G, 1f - shown.B), info.MidAlpha01(), cell);
+                        any = true;
+                    }
                     break;
                 }
 
@@ -2627,7 +2642,6 @@ public partial class EffectSystem : Node3D
         FaithfulParticles?.ClearAndRestartClock();
         ModernParticles?.Clear();
         Splats?.Clear();
-        Decals?.Clear();
         Casings?.Clear();
         Gibs?.Clear();
     }

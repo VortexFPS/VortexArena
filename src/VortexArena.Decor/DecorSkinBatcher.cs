@@ -5,7 +5,7 @@ using VortexArena.Formats.Vmap;
 namespace VortexArena.Decor;
 
 /// <summary>One material, one weather atlas and one mesh for a spatially coherent set of skins.</summary>
-public sealed record DecorSkinBatch(DecorSolvedSurface[] Runs, DecorSurfaceSkinMesh Skin, byte[]? Atlas, byte[]? LightingRgba, int Size)
+public sealed record DecorSkinBatch(DecorSolvedSurface[] Runs, DecorSurfaceSkinMesh Skin, byte[]? Atlas, byte[]? LightingRgba, int Size, bool Sunlit = true)
 {
 }
 
@@ -286,7 +286,7 @@ public static class DecorSkinBatcher
                     foreach (var uv in source.Uv2)
                         mesh.Uv2.Add((new Vector2(left, top) + uv * res) / size);
                 }
-                if (!mesh.IsEmpty) yield return new(included.ToArray(), mesh, atlas, lighting, size);
+                if (!mesh.IsEmpty) yield return new(included.ToArray(), mesh, atlas, lighting, size, sunlitSurface is null || group.Key.Sunlit);
             }
         }
     }

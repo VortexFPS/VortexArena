@@ -317,6 +317,12 @@ public partial class MenuAssetWarmer : Node
         if (!string.IsNullOrWhiteSpace(cross) && cross != "0")
             names.Add($"gfx/crosshair{cross}");
 
+        // Full-screen zoom reticles (e.g. Vortex's 2048x2048 gfx/reticle_nex + generic gfx/reticle_normal)
+        // and the damage blood overlay (gfx/blood): omitting these forced a synchronous 2048^2 PNG decode +
+        // mipmap + 21 MB GPU upload on the frame the player first clicked zoom.
+        foreach (string overlayTex in VortexArena.Common.Gameplay.ReticleCatalog.CollectOverlayPrewarmPaths())
+            names.Add(overlayTex);
+
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (string n in names)
             if (!string.IsNullOrWhiteSpace(n) && seen.Add(n))

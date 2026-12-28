@@ -1,0 +1,61 @@
+{
+  "version": 1,
+  "map": "opium",
+  "generated": true,
+  "cameras": [
+    {
+      "id": "powerup",
+      "label": "Powerup",
+      "origin": [1357, 207, -80],
+      "angles": [28, -97, 0],
+      "action_weight": 2,
+      "hero_preview": true,
+      "tags": ["powerup", "control-point", "item"]
+    },
+    {
+      "id": "mega-health",
+      "label": "Mega health",
+      "origin": [-185, 341, 265],
+      "angles": [40, -43, 0],
+      "action_weight": 1.8,
+      "hero_preview": false,
+      "tags": ["mega", "control-point", "item", "overview"]
+    },
+    {
+      "id": "mega-armor",
+      "label": "Mega armor",
+      "origin": [535, -1654, -177],
+      "angles": [24, 122, 0],
+      "action_weight": 1.48,
+      "hero_preview": false,
+      "tags": ["mega", "control-point", "weapon"]
+    },
+    {
+      "id": "powerup-2",
+      "label": "Powerup 2",
+      "origin": [1746, -496, -200],
+      "angles": [18, 145, 0],
+      "action_weight": 1.62,
+      "hero_preview": false,
+      "tags": ["powerup", "control-point", "weapon"]
+    },
+    {
+      "id": "mega-health-2",
+      "label": "Mega health 2",
+      "origin": [38, -88, 7],
+      "angles": [32, 5, 0],
+      "action_weight": 1.77,
+      "hero_preview": false,
+      "tags": ["mega", "control-point", "jumppad"]
+    },
+    {
+      "id": "powerup-3",
+      "label": "Powerup 3",
+      "origin": [1373, -468, 189],
+      "angles": [54, -11, 0],
+      "action_weight": 1.65,
+      "hero_preview": false,
+      "tags": ["powerup", "control-point", "item"]
+    }
+  ]
+}

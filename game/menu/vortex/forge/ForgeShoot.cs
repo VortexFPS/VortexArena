@@ -9,7 +9,7 @@ namespace VortexArena.Game.Menu.Vortex;
 /// Opened with <c>--menu-screen vortex:forge/@shots.txt</c>. Each line of the file is one picture, written as
 /// <c>key=value</c> pairs (an underscore stands for a space):
 /// <c>out=a.png preset=Meridian yaw=20 tilt=0 y=6 span=78 action=Run frame=4 weapon=nex size=900x1400 back=26384d
-/// team=ff3531 part.Helmet=relay color.Coat=884422 shape.Wear=50</c>. <c>pose=file</c> also writes down how the joints
+/// team=ff3531 exposure=0.9 part.Helmet=relay color.Coat=884422 shape.Wear=50</c>. <c>pose=file</c> also writes down how the joints
 /// stand, <c>pack=1</c> saves the character as a player pack and prints where, and <c>glb=file</c> exports it. <c>page=8</c> takes the whole page
 /// instead of the character, with that tab open and scrolled down by <c>scroll</c>.
 /// </summary>
@@ -123,6 +123,7 @@ internal sealed partial class ForgePage
         }
         _team = s.GetValueOrDefault("team", "");
         _stage.Team = TeamColor;
+        _stage.Exposure = Number("exposure", ForgeStage.DefaultExposure);
         _pending = true;
         Settle();
         int action = Math.Max(0, Array.IndexOf(Actions, s.GetValueOrDefault("action", "Inspect").Replace('_', ' ')));

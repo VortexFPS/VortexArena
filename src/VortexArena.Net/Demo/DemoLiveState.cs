@@ -273,19 +273,29 @@ public static class DemoLiveState
         return TryWriteMapVote(w, packet, offset) ? w.ToArray() : null;
     }
 
-    /// <summary>[T78 recorder gaps] Append a recorded MapVote packet to <paramref name="into"/> with its sample time and
-    /// deadline rebased. Fixed offsets, no walk: the block was checked whole when the playback took it.</summary>
+    /// <summary>[T78 recorder gaps] Append a recorded MapVote packet (<see cref="MapVoteWire"/>) to
+    /// <paramref name="into"/> with its server time, end time and reduce time rebased.</summary>
     public static bool TryWriteMapVote(BitWriter into, ReadOnlySpan<byte> packet, double offset)
     {
-        if (packet.Length < MapVoteOwnVoteOffset + 2 || packet[0] != ControlMapVote)
+        if (packet.Length < 2 || packet[0] != ControlMapVote)
             return false;
-        int start = into.Length;
-        into.WriteBytes(packet);
-        float sample = BinaryPrimitives.ReadSingleLittleEndian(packet[MapVoteTimeOffset..]);
-        into.PatchFloatAt(start + MapVoteTimeOffset, (float)(sample + offset));
-        float d = BinaryPrimitives.ReadSingleLittleEndian(packet[MapVoteDeadlineOffset..]);
-        if (d > 0f)
-            into.PatchFloatAt(start + MapVoteDeadlineOffset, (float)(d + offset));
+        var r = new BitReader(packet[1..]);
+        if (MapVoteWire.Read(ref r) is not { } ballot || r.Remaining != 0)
+            return false;
+        into.WriteByte(ControlMapVote);
+        if (!ballot.Showing)
+        {
+            MapVoteWire.Write(into, VortexArena.Common.Voting.MapVoteBallot.None);
+            return true;
+        }
+        MapVoteWire.Write(into, ballot with
+        {
+            ServerTime = (float)(ballot.ServerTime + offset),
+            EndTime = ballot.EndTime > 0f ? (float)(ballot.EndTime + offset) : ballot.EndTime,
+            ReduceTime = ballot.ReduceTime > 0f ? (float)(ballot.ReduceTime + offset) : ballot.ReduceTime,
+            Own = -1,
+            CanChoose = false,
+        });
         return true;
     }
 
@@ -293,7 +303,7 @@ public static class DemoLiveState
     /// to before the vote was recorded (no block then exists to send, and the panel must not stay up).</summary>
     public static byte[] HiddenMapVote()
     {
-        var w = new BitWriter(24);
+        var w = new BitWriter(4);
         WriteHiddenMapVote(w);
         return w.ToArray();
     }
@@ -302,16 +312,7 @@ public static class DemoLiveState
     public static void WriteHiddenMapVote(BitWriter w)
     {
         w.WriteByte(ControlMapVote);
-        w.WriteBool(false);   // showing
-        w.WriteBool(false);   // finished
-        w.WriteBool(false);   // gametype vote
-        w.WriteBool(false);   // detail
-        w.WriteFloat(0f);     // sample time
-        w.WriteFloat(-1f);    // no deadline
-        w.WriteShort(0);      // winner
-        w.WriteShort(-1);     // own vote
-        w.WriteBool(false);   // abstain
-        w.WriteByte(0);       // candidates
+        MapVoteWire.Write(w, VortexArena.Common.Voting.MapVoteBallot.None);
     }
 
     /// <summary>Whether a recorded MapVote packet hides the ballot (its "showing" flag is off).</summary>
@@ -427,23 +428,9 @@ public static class DemoLiveState
 
     private static bool WalkMapVote(ReadOnlySpan<byte> packet)
     {
-        var r = new BitReader(packet);
-        if (packet.Length < MapVoteOwnVoteOffset + 2 || r.ReadByte() != ControlMapVote)
+        if (packet.Length < 2 || packet[0] != ControlMapVote)
             return false;
-        r.ReadBytes(4);                                     // showing, finished, gametype vote, detail
-        if (!float.IsFinite(r.ReadFloat()) || !float.IsFinite(r.ReadFloat()))
-            return false;
-        r.ReadShort();                                      // winner
-        r.ReadShort();                                      // own vote
-        r.ReadBool();                                       // abstain
-        int n = r.ReadByte();
-        for (int i = 0; i < n && !r.BadRead; i++)
-        {
-            r.ReadString();
-            r.ReadShort();
-            r.ReadBool();
-            r.ReadString();
-        }
-        return !r.BadRead && r.Remaining == 0;
+        var r = new BitReader(packet[1..]);
+        return MapVoteWire.Read(ref r) is not null && r.Remaining == 0;
     }
 }

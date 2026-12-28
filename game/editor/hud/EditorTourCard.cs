@@ -19,6 +19,8 @@ public sealed partial class EditorTourCard : EditorHudPanel
 
     private readonly EditorTourModel _model;
     private readonly Action? _onDismissed;
+    private Vector2 _viewportSize;
+    private bool _avoidBlocksBottomDock;
 
     private readonly HBoxContainer _titleRow;
     private readonly EditorIconRect _stepIcon;
@@ -151,6 +153,16 @@ public sealed partial class EditorTourCard : EditorHudPanel
         ApplyTourChrome();
     }
 
+    /// <summary>Update card width and vertical clearance for the active viewport and workspace.</summary>
+    public void UpdateLayout(Vector2 viewportSize, bool avoidBlocksBottomDock)
+    {
+        if (viewportSize.IsEqualApprox(_viewportSize) && avoidBlocksBottomDock == _avoidBlocksBottomDock)
+            return;
+        _viewportSize = viewportSize;
+        _avoidBlocksBottomDock = avoidBlocksBottomDock;
+        ApplyTourChrome();
+    }
+
     private void OnBackPressed()
     {
         if (_model.Prev())
@@ -188,9 +200,14 @@ public sealed partial class EditorTourCard : EditorHudPanel
     private void ApplyTourChrome()
     {
         float s = HudScale;
-        int widthPx = EditorHudStyle.Px(BaseWidthPx, s);
-        int rightPx = EditorHudStyle.Px(BaseRightMarginPx, s);
-        int bottomPx = EditorHudStyle.Px(BaseBottomClearPx, s);
+        EditorTourPlacement layout = EditorHudResponsiveLayout.ComputeTourPlacement(
+            s,
+            _viewportSize.X,
+            _viewportSize.Y,
+            _avoidBlocksBottomDock);
+        int widthPx = layout.WidthPx;
+        int rightPx = layout.RightMarginPx;
+        int bottomPx = layout.BottomClearPx;
 
         CustomMinimumSize = new Vector2(widthPx, 0f);
         OffsetLeft = -(rightPx + widthPx);

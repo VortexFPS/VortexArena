@@ -137,6 +137,9 @@ public sealed partial class BotBrain
     /// <summary>Current live stagnant escape detour waypoint (valid when <see cref="IsLiveStagnantDetourActive"/> is true).</summary>
     public Vector3 LiveStagnantDetourPoint => _liveStagnantDetour.DetourPoint;
 
+    /// <summary>Shared live stagnant/recovery detour instance (for Wave 11 R2 live-vs-training parity tests).</summary>
+    public NeuralStagnantDetour LiveStagnantDetour => _liveStagnantDetour;
+
     /// <summary>True when a hostile team-relative turret has clear LOS to this bot on the latest decision.</summary>
     public bool InHostileTurretLos { get; private set; }
 
@@ -149,9 +152,17 @@ public sealed partial class BotBrain
     /// <summary>Count of thinks spent with the programmatic settle guard engaged.</summary>
     public long SettleGuardEngagedThinks { get; private set; }
 
+    /// <summary>
+    /// Count of pre-latch thinks where Wave 11 R4 immediate grounded braking neutralized wishmove/jump
+    /// inside the inner stop zone (counted separately from the full 0.2 s settle latch).
+    /// </summary>
+    public long SettleGuardEarlyBrakes { get; private set; }
+
     // Reusable per-brain ribbon buffers for live composite cross-leg sampling (zero per-think allocations).
     private readonly Vector3[] _liveRibbonPoints = new Vector3[NeuralObservation.RouteSamples];
     private readonly float[] _liveRibbonHazards = new float[NeuralObservation.RouteSamples];
+    private readonly float[] _liveRibbonExtra = new float[NeuralObservation.RibbonExtraFloats];
+    private int _liveLegChangeCountdown;
 
     internal void ResetSettleGuardState()
     {
@@ -160,8 +171,12 @@ public sealed partial class BotBrain
         _settleGoal = Vector3.Zero;
         _settleRingStallSince = -1f;
         _settleRecenterActive = false;
-        _liveStagnantDetour.ClearActive();
+        _liveStagnantDetour.Reset(Bot.Origin, float.MaxValue, Bot.LastTeleportTime, Bot.JumpPadCount);
         _liveDetourGoal = Vector3.Zero;
+        _hasLiveDetourGoal = false;
+        _liveDetourPlan = null;
+        _liveDetourPlanCursor = -1;
+        _liveLegChangeCountdown = 0;
         InHostileTurretLos = false;
         LastControlMode = NeuralControlMode.FreeTraversal;
     }
@@ -170,6 +185,7 @@ public sealed partial class BotBrain
     {
         SettleGuardInterventions = 0;
         SettleGuardEngagedThinks = 0;
+        SettleGuardEarlyBrakes = 0;
     }
 
     /// <summary>
@@ -184,9 +200,15 @@ public sealed partial class BotBrain
     private static float Vitality(Player p) => p.Health + p.GetResource(ResourceType.Armor);
 
     // ---- the live route: a Dijkstra flood over the baked field, per goal ----
-    private Vector3 _routeGoal;
-    private NavDistanceField? _routeField;
-    private float _routeBuiltTime;
+    private sealed record BuiltRoute(
+        Vector3 Goal,
+        float BuiltTime,
+        NavDistanceField Field,
+        NavField NavField,
+        long StaticGeometryVersion,
+        ulong LethalHurtBoxesHash,
+        long LethalHurtBoxesVersion);
+    private volatile BuiltRoute? _builtRoute;
     private System.Threading.Tasks.Task? _routeBuild;
     private int _routeEpoch;
 
@@ -196,43 +218,72 @@ public sealed partial class BotBrain
     private float _neuralNoProgressSince;
     private readonly NeuralStagnantDetour _liveStagnantDetour = new();
     private Vector3 _liveDetourGoal;
+    private bool _hasLiveDetourGoal;
+    private RoutePlan? _liveDetourPlan;
+    private int _liveDetourPlanCursor = -1;
 
     /// <summary>Drop every neural routing artifact derived from a superseded directed destination.</summary>
     private void NeuralHardRetarget(Vector3 goal)
     {
         System.Threading.Interlocked.Increment(ref _routeEpoch);
-        _routeGoal = goal;
-        _routeField = null;
-        _routeBuiltTime = 0f;
+        _builtRoute = null;
         _routeBuild = null;
         _neuralBestRouteDist = float.MaxValue;
         _neuralNoProgressSince = 0f;
         _liveStagnantDetour.Reset(Bot.Origin, float.MaxValue, Bot.LastTeleportTime, Bot.JumpPadCount);
         _liveDetourGoal = goal;
+        _hasLiveDetourGoal = true;
+        _liveDetourPlan = null;
+        _liveDetourPlanCursor = -1;
+        _liveLegChangeCountdown = 0;
         Locomotor?.SnapGoal(goal);
     }
 
     /// <summary>
     /// The distance field for <paramref name="goal"/>, rebuilt asynchronously when the goal moves.
+    /// Sets <paramref name="routeReadyForGoal"/> to true ONLY when the returned field actually matches
+    /// <paramref name="goal"/> (false while an async build is in flight or no field is built yet).
     /// </summary>
-    private NavDistanceField? RouteFor(NavField field, Vector3 goal, float now)
+    private NavDistanceField? RouteFor(NavField field, Vector3 goal, float now, out bool routeReadyForGoal,
+        out float builtTime)
     {
-        if (_routeField is not null && (goal - _routeGoal).LengthSquared() < 96f * 96f) return _routeField;
-        if (_routeBuild is { IsCompleted: false }) return _routeField;
+        long curGeoVer = field.BoundWorld?.StaticGeometryVersion ?? 0L;
+        ulong curHurtHash = field.LethalHurtBoxesHash;
+        long curHurtVer = field.LethalHurtBoxesVersion;
+
+        BuiltRoute? current = _builtRoute;
+        if (current is not null
+            && ReferenceEquals(current.NavField, field)
+            && current.StaticGeometryVersion == curGeoVer
+            && current.LethalHurtBoxesHash == curHurtHash
+            && current.LethalHurtBoxesVersion == curHurtVer
+            && (goal - current.Goal).LengthSquared() < 96f * 96f)
+        {
+            routeReadyForGoal = true;
+            builtTime = current.BuiltTime;
+            return current.Field;
+        }
+
+        routeReadyForGoal = false;
+        builtTime = current?.BuiltTime ?? 0f;
+
+        if (_routeBuild is { IsCompleted: false })
+            return current?.Field;
+
         Vector3 target = goal;
         float requestTime = now;
         int epoch = System.Threading.Volatile.Read(ref _routeEpoch);
         _routeBuild = System.Threading.Tasks.Task.Run(() =>
         {
+            long buildGeoVer = field.BoundWorld?.StaticGeometryVersion ?? 0L;
+            ulong buildHurtHash = field.LethalHurtBoxesHash;
+            long buildHurtVer = field.LethalHurtBoxesVersion;
             NavDistanceField built = NavDistanceField.Build(field, target);
             if (epoch != System.Threading.Volatile.Read(ref _routeEpoch))
                 return; // a HERE retarget superseded this in-flight build
-            // Goal + timestamp first, field second: a reader that sees the new field sees its goal and age too.
-            _routeGoal = target;
-            _routeBuiltTime = requestTime;
-            _routeField = built;
+            _builtRoute = new BuiltRoute(target, requestTime, built, field, buildGeoVer, buildHurtHash, buildHurtVer);
         });
-        return _routeField;
+        return current?.Field;
     }
 
     /// <summary>
@@ -667,7 +718,10 @@ public sealed partial class BotBrain
         // movement maneuver (never blindly refresh the commit deadline while switching or when already held).
         Weapon? invWeapon = Inventory.CurrentWeapon(bot);
         bool genuineSwitch = !ReferenceEquals(wanted, invWeapon);
-        bool newManeuver = !IsWeaponCommitActive(now) && (input.ButtonAttack1 || input.ButtonAttack2);
+        bool effectiveAttack = TraversalController.GazeEnabled
+            ? (input.ButtonAttack1 || (input.ButtonAttack2 && TraversalController.IsEffectiveMovementSecondary(bot, wanted)))
+            : (input.ButtonAttack1 || input.ButtonAttack2);
+        bool newManeuver = !IsWeaponCommitActive(now) && effectiveAttack;
 
         if (genuineSwitch)
         {
@@ -723,10 +777,13 @@ public sealed partial class BotBrain
         }
 
         float dist = float.MaxValue;
-        NavDistanceField? rf = _routeField;
-        if (rf is not null && (_routeGoal - finalGoal).LengthSquared() < 96f * 96f)
+        BuiltRoute? br = _builtRoute;
+        if (br is not null && (br.Goal - finalGoal).LengthSquared() < 96f * 96f)
         {
-            float d = rf.DistanceAt(bot.Origin);
+            float d = br.Field.DistanceAt(bot.Origin);
+            if (d >= NavDistanceField.Unreachable
+                && br.Field.TryResolvePhysicalFloorDistance(bot.Origin, Neural?.Features, out _, out float fbD))
+                d = fbD;
             if (d < NavDistanceField.Unreachable)
                 dist = d;
         }
@@ -752,6 +809,19 @@ public sealed partial class BotBrain
     }
 
     /// <summary>
+    /// Disaggregated per-threat live danger details for Wave 14 R3 execution context (offsets 567..575),
+    /// retaining independent turret, incoming-projectile, and projected-landing signals alongside legacy 314..317.
+    /// </summary>
+    public struct LiveDangerDetails
+    {
+        public bool TurretExposed;
+        public Vector3 TurretSourceDir;
+        public Vector3 IncomingProjectileRelVel;
+        public bool ProjectedLandingDanger;
+        public float ProjectedLandingTimeToUnsafe;
+    }
+
+    /// <summary>
     /// Scan incoming <see cref="Entity.BotDodge"/> projectiles, hostile <c>turret_projectile</c> bolts,
     /// hostile team-relative turrets with LOS, active hurt/lava volumes, and projected landing hazards along
     /// velocity/intended motion to populate existing 322-float tactical danger channels (Wave 9 S6/S10).
@@ -760,11 +830,22 @@ public sealed partial class BotBrain
     public static bool SampleLiveDanger(Player bot, NavField? field, MapFeatures? features,
         Vector3 intendedDir, float now,
         out Vector3 dangerDir, out float urgency, out float timeToImpact)
+        => SampleLiveDanger(bot, field, features, intendedDir, now,
+            out dangerDir, out urgency, out timeToImpact, out _);
+
+    /// <inheritdoc cref="SampleLiveDanger(Player, NavField?, MapFeatures?, Vector3, float, out Vector3, out float, out float)"/>
+    public static bool SampleLiveDanger(Player bot, NavField? field, MapFeatures? features,
+        Vector3 intendedDir, float now,
+        out Vector3 dangerDir, out float urgency, out float timeToImpact,
+        out LiveDangerDetails details)
     {
         dangerDir = Vector3.Zero;
         urgency = 0f;
         timeToImpact = 0f;
+        details = default;
         bool inHostileTurretLos = false;
+        float bestProjUrg = 0f;
+        float bestTurretUrg = 0f;
 
         Vector3 origin = bot.Origin;
         Vector3 botEye = origin + (bot.ViewOfs != Vector3.Zero ? bot.ViewOfs : new Vector3(0f, 0f, 24f));
@@ -802,6 +883,11 @@ public sealed partial class BotBrain
                         float prox = 1f - latDist / radius;
                         float timeFactor = Math.Clamp(1f - tti / 2f, 0f, 1f);
                         float u = Math.Clamp(prox * (0.35f + 0.65f * timeFactor) * MathF.Min(rating / 40f, 1.5f), 0f, 1f);
+                        if (u > bestProjUrg)
+                        {
+                            bestProjUrg = u;
+                            details.IncomingProjectileRelVel = head.Velocity - bot.Velocity;
+                        }
                         if (u > urgency)
                         {
                             urgency = u;
@@ -820,6 +906,11 @@ public sealed partial class BotBrain
                         if (dist >= radius) continue;
 
                         float u = Math.Clamp(1f - dist / radius, 0f, 1f);
+                        if (u > bestProjUrg)
+                        {
+                            bestProjUrg = u;
+                            details.IncomingProjectileRelVel = head.Velocity - bot.Velocity;
+                        }
                         if (u > urgency)
                         {
                             urgency = u;
@@ -860,6 +951,13 @@ public sealed partial class BotBrain
                     if (ReferenceEquals(head.Enemy, bot))
                         u = Math.Clamp(u + 0.15f, 0.50f, 0.95f);
                     float tti = MathF.Min(2f, dist / 2000f + MathF.Max(0f, ts.AttackFinished - now));
+                    if (u > bestTurretUrg)
+                    {
+                        bestTurretUrg = u;
+                        details.TurretExposed = true;
+                        // Direction from bot toward turret source (unit vector).
+                        details.TurretSourceDir = -fromTurret * (1f / dist);
+                    }
                     if (u > urgency)
                     {
                         urgency = u;
@@ -899,7 +997,9 @@ public sealed partial class BotBrain
         //    go void ledges, afterslime lava/slime). Scales max lookahead by braking distance
         //    vXY^2 / (2 * decel) clamped to [176, 420] qu so fast bunnyhopping bots receive early
         //    braking warnings, while exempting verified safe jump-pad flight trajectories.
-        if (!bot.IsDead && urgency < 0.95f
+        //    Wave 14 R3: always record independent projected-landing signal in details even when
+        //    turret/projectile urgency >= 0.95, while keeping legacy urgency/dangerDir bit-exact.
+        if (!bot.IsDead
             && bot.Velocity.Z <= 260f
             && (field is not null || features is not null)
             && !IsInSafeJumpPadFlight(bot, field, features, now))
@@ -939,12 +1039,18 @@ public sealed partial class BotBrain
                     if (!NeuralObservation.IsProjectedLandingHazardous(origin, projPt, field, features))
                         continue;
 
-                    float u = Math.Clamp(1f - dt / 0.65f, 0.45f, 0.95f);
-                    if (u > urgency)
+                    details.ProjectedLandingDanger = true;
+                    details.ProjectedLandingTimeToUnsafe = dt;
+
+                    if (urgency < 0.95f)
                     {
-                        urgency = u;
-                        timeToImpact = dt;
-                        dangerDir = PickSafeHazardEvasionDir(origin, probeDir, field);
+                        float u = Math.Clamp(1f - dt / 0.65f, 0.45f, 0.95f);
+                        if (u > urgency)
+                        {
+                            urgency = u;
+                            timeToImpact = dt;
+                            dangerDir = PickSafeHazardEvasionDir(origin, probeDir, field);
+                        }
                     }
                     break;
                 }
@@ -955,17 +1061,25 @@ public sealed partial class BotBrain
     }
 
     /// <summary>
-    /// Wave 10 F1b: true when <paramref name="bot"/> is actively launching from or flying along a
-    /// <see cref="MapFeatureKind.JumpPad"/> trajectory toward its baked safe <see cref="MapFeature.Exit"/>
-    /// landing (so intermediate void/lava underneath the jump-pad arc does not trigger a false landing hazard).
+    /// Wave 10 F1b / Wave 16: true when <paramref name="bot"/> is actively launching from or flying along a
+    /// validated <see cref="MapFeatureKind.JumpPad"/> trajectory registered in <see cref="NavDistanceField.RegisterWarps"/>
+    /// toward its baked safe <see cref="MapFeature.Exit"/> landing (so intermediate void/lava underneath the
+    /// jump-pad arc does not trigger a false landing hazard).
+    /// Always requires validated warp registration on <paramref name="field"/> (returns false when
+    /// <paramref name="field"/> is null or has not registered validated warps for that pad).
     /// Returns false once grounded off a pad trigger, or after landing and later jumping off another ledge
     /// (<c>LastGroundTime &gt; LastTeleportTime</c>), or if the bot air-strafed away from the pad's exit arc.
     /// </summary>
-    public static bool IsInSafeJumpPadFlight(Player bot, NavField? field, MapFeatures? features, float now)
+    public static bool IsInSafeJumpPadFlight(Player bot, NavField? field, MapFeatures? features, float now,
+        bool requireRegisteredWarp = true)
     {
+        _ = requireRegisteredWarp;
+        if (field is null || features is null)
+            return false;
+
         Vector3 origin = bot.Origin;
-        if (features is not null && features.TryFind(origin, MapFeatureKind.JumpPad, out _))
-            return true;
+        if (features.TryFind(origin, MapFeatureKind.JumpPad, out _))
+            return NavDistanceField.IsInsideValidatedTransit(field, origin, features, MapFeatureKind.JumpPad);
 
         if (bot.OnGround)
             return false;
@@ -983,72 +1097,77 @@ public sealed partial class BotBrain
 
         float elapsed = MathF.Max(0f, now - bot.LastTeleportTime);
 
-        if (features is not null)
+        Entity?[]? usedPads = bot.JumpPadsUsed;
+        IReadOnlyList<MapFeature> all = features.All;
+        bool matchedAnyPad = false;
+
+        for (int i = 0; i < all.Count; i++)
         {
-            Entity?[]? usedPads = bot.JumpPadsUsed;
-            IReadOnlyList<MapFeature> all = features.All;
-            bool matchedAnyPad = false;
+            MapFeature f = all[i];
+            if (f.Kind != MapFeatureKind.JumpPad) continue;
 
-            for (int i = 0; i < all.Count; i++)
+            bool sourceMatch = false;
+            if (usedPads is not null && f.Source is not null)
             {
-                MapFeature f = all[i];
-                if (f.Kind != MapFeatureKind.JumpPad) continue;
-
-                bool sourceMatch = false;
-                if (usedPads is not null && f.Source is not null)
+                int usedCount = Math.Min(bot.JumpPadCount, usedPads.Length);
+                for (int u = 0; u < usedCount; u++)
                 {
-                    int usedCount = Math.Min(bot.JumpPadCount, usedPads.Length);
-                    for (int u = 0; u < usedCount; u++)
+                    if (ReferenceEquals(usedPads[u], f.Source))
                     {
-                        if (ReferenceEquals(usedPads[u], f.Source))
-                        {
-                            sourceMatch = true;
-                            break;
-                        }
+                        sourceMatch = true;
+                        break;
                     }
                 }
-
-                bool originMatch = !sourceMatch
-                    && bot.LastTeleportOrigin != Vector3.Zero
-                    && f.DistanceSquared(bot.LastTeleportOrigin) <= 96f * 96f;
-
-                if (!sourceMatch && !originMatch)
-                    continue;
-
-                matchedAnyPad = true;
-                float maxFlight = MathF.Max(f.TransitTime + 0.75f, 2.0f);
-                if (elapsed > maxFlight)
-                    continue;
-
-                if (f.Exit == Vector3.Zero || f.Exit == f.Centre)
-                    continue;
-                if (features.TryFind(f.Exit, MapFeatureKind.Hurt, out _))
-                    continue;
-                if (field is not null
-                    && field.TrySampleBelow(f.Exit + new Vector3(0f, 0f, 32f), out FloorSpan exitSpan)
-                    && exitSpan.Has(NavContent.Lethal | NavContent.Void))
-                    continue;
-
-                Vector3 toExitXY = new(f.Exit.X - origin.X, f.Exit.Y - origin.Y, 0f);
-                float exitDistSq = toExitXY.LengthSquared();
-                if (exitDistSq <= 160f * 160f)
-                    return true;
-
-                float vXY = MathF.Sqrt(bot.Velocity.X * bot.Velocity.X + bot.Velocity.Y * bot.Velocity.Y);
-                if (vXY < 60f)
-                    return true;
-
-                float exitDist = MathF.Sqrt(exitDistSq);
-                float align = (bot.Velocity.X * toExitXY.X + bot.Velocity.Y * toExitXY.Y) / (vXY * exitDist);
-                if (align >= 0.35f)
-                    return true;
             }
 
-            if (matchedAnyPad)
-                return false;
+            bool originMatch = !sourceMatch
+                && bot.LastTeleportOrigin != Vector3.Zero
+                && f.DistanceSquared(bot.LastTeleportOrigin) <= 96f * 96f;
+
+            if (!sourceMatch && !originMatch)
+                continue;
+
+            matchedAnyPad = true;
+            if (!NavDistanceField.HasValidatedTransitFeature(field, in f))
+                continue;
+
+            float maxFlight = MathF.Max(f.TransitTime + 0.75f, 2.0f);
+            if (elapsed > maxFlight)
+                continue;
+
+            if (f.Exit == Vector3.Zero || f.Exit == f.Centre)
+                continue;
+            if (features.TryFind(f.Exit, MapFeatureKind.Hurt, out _)
+                || features.OverlapsHurtBox(f.Exit + SpawnSystem.PlayerMins, f.Exit + SpawnSystem.PlayerMaxs))
+                continue;
+            if (!field.TrySampleBelow(f.Exit + new Vector3(0f, 0f, 32f), out FloorSpan exitSpan)
+                || !exitSpan.Has(NavContent.Standable)
+                || exitSpan.Has(NavContent.Harmful | NavContent.Lethal | NavContent.Void))
+                continue;
+
+            Vector3 toExitXY = new(f.Exit.X - origin.X, f.Exit.Y - origin.Y, 0f);
+            float exitDistSq = toExitXY.LengthSquared();
+            float vXY = MathF.Sqrt(bot.Velocity.X * bot.Velocity.X + bot.Velocity.Y * bot.Velocity.Y);
+            if (vXY < 60f)
+            {
+                if (exitDistSq <= 160f * 160f)
+                    return true;
+                continue;
+            }
+
+            if (exitDistSq <= 1f)
+                continue;
+
+            float exitDist = MathF.Sqrt(exitDistSq);
+            float align = (bot.Velocity.X * toExitXY.X + bot.Velocity.Y * toExitXY.Y) / (vXY * exitDist);
+            if (align >= 0.35f)
+                return true;
         }
 
-        return elapsed <= 1.25f && bot.Velocity.Z > 0f;
+        if (matchedAnyPad)
+            return false;
+
+        return false;
     }
 
     private static Vector3 PickSafeHazardEvasionDir(Vector3 origin, Vector3 hazardDir, NavField? field)
@@ -1130,7 +1249,9 @@ public sealed partial class BotBrain
 
             MovementInput ovInput = loco.Think(bot, ovIntent, svc.Field, svc.Features,
                 ovPreTurnView, now, thinkDt, Nav.MaxSpeed, traceFan: Cvars.Bool("bot_neural_tracefan"),
-                finalViewOverride: ovViewOverride);
+                finalViewOverride: ovViewOverride, tickDt: dt,
+                isCombatTracking: ovExpertAim, isSettledHold: ovSettled, recenterActive: _settleRecenterActive,
+                jumpHeld: jumpHeld);
 
             Aim.ViewAngles = ovInput.ViewAngles;
 
@@ -1152,6 +1273,7 @@ public sealed partial class BotBrain
             if (!ovSettled && !ovExpertAim
                 && TryComputeGuardedRecenterMove(bot, in ovIntent, svc.Field, svc.Features, Aim.ViewAngles.Y, now, out Vector3 ovRecenterMove))
             {
+                loco.MarkRecenterOverride();
                 SettleGuardEngagedThinks++;
                 SettleGuardInterventions++;
                 _jumpTime = float.NegativeInfinity;
@@ -1174,9 +1296,24 @@ public sealed partial class BotBrain
                 ovAttack2 = false;
             }
 
-            bool ovJump = ovInput.ButtonJump || jumpHeld;
-            if (ovInput.ButtonJump)
-                _jumpTime = now;
+            bool ovJump;
+            if (loco.LastEarlyBrakeActive)
+            {
+                SettleGuardEarlyBrakes++;
+                _jumpTime = float.NegativeInfinity;
+                ovJump = false;
+            }
+            else if (loco.LastUnsafeHopCancelled)
+            {
+                _jumpTime = float.NegativeInfinity;
+                ovJump = false;
+            }
+            else
+            {
+                ovJump = ovInput.ButtonJump || jumpHeld;
+                if (ovInput.ButtonJump)
+                    _jumpTime = now;
+            }
             if (ovAttack1 || ovAttack2)
             {
                 _lastAttackTime = now;
@@ -1235,7 +1372,12 @@ public sealed partial class BotBrain
         // ---- 4. run the policy (ToMoveValues projects into finalViewOverride when expert/guard owns view) ----
         MovementInput input = loco.Think(bot, intent, svc.Field, svc.Features,
             preTurnView, now, thinkDt, Nav.MaxSpeed, traceFan: Cvars.Bool("bot_neural_tracefan"),
-            finalViewOverride: finalViewOverride);
+            finalViewOverride: finalViewOverride, tickDt: dt,
+            isCombatTracking: combatTracking, isSettledHold: settled, recenterActive: _settleRecenterActive,
+            jumpHeld: jumpHeld);
+
+        if (_liveLegChangeCountdown > 0)
+            _liveLegChangeCountdown--;
 
         // Adopt final view (identical to Aim.ViewAngles when expert/guard owned the camera; neural view otherwise).
         Aim.ViewAngles = input.ViewAngles;
@@ -1246,7 +1388,7 @@ public sealed partial class BotBrain
 
         // ---- 6. deterministic combat fire gate against the FINAL view ----
         bool wantAttack = false, wantAttack2 = false;
-        if (enemy is { IsFreed: false, DeadState: DeadFlag.No } liveEnemy)
+        if (enemy is { IsFreed: false, DeadState: DeadFlag.No } liveEnemy && ShouldAttack(bot, liveEnemy))
         {
             Aim.ArmFireTimer(fireDir, bot.Origin, Skill, now, maxDev);
             ReadWeaponSlotTiming(bot, now, out _, out bool combatSwitchPending);
@@ -1318,6 +1460,7 @@ public sealed partial class BotBrain
         else if (!combatTracking
                  && TryComputeGuardedRecenterMove(bot, in intent, svc.Field, svc.Features, Aim.ViewAngles.Y, now, out Vector3 recenterMove))
         {
+            loco.MarkRecenterOverride();
             SettleGuardEngagedThinks++;
             SettleGuardInterventions++;
             finalMove = recenterMove;
@@ -1326,6 +1469,19 @@ public sealed partial class BotBrain
             finalCrouch = bot.IsDucked && WouldStandHitCeiling(bot);
             wantAttack = false;
             wantAttack2 = false;
+        }
+        else if (loco.LastEarlyBrakeActive)
+        {
+            SettleGuardEarlyBrakes++;
+            _jumpTime = float.NegativeInfinity;
+            finalJump = false;
+            finalCrouch = input.ButtonCrouch;
+        }
+        else if (loco.LastUnsafeHopCancelled)
+        {
+            _jumpTime = float.NegativeInfinity;
+            finalJump = false;
+            finalCrouch = input.ButtonCrouch;
         }
         else
         {
@@ -1507,16 +1663,33 @@ public sealed partial class BotBrain
         {
             RouteLeg curLeg = plan.Current;
             intent.GoalPos = curLeg.GoalPos;
+            intent.OriginalGoalPos = curLeg.GoalPos;
+            intent.HasOriginalGoalPos = true;
             intent.GoalEntity = curLeg.GoalEntity;
             intent.ArrivalMode = curLeg.Arrival;
             intent.StopAtGoal = curLeg.Arrival != ArrivalSemantic.PassThrough;
 
-            NavDistanceField? route = plan.CurrentField
-                ?? (svc.Field is { } fieldForPlan ? RouteFor(fieldForPlan, curLeg.GoalPos, now) : null);
+            NavDistanceField? route;
+            bool routeReadyForGoal;
+            float routeBuiltTime = 0f;
+            if (plan.CurrentField is { } prebuiltField)
+            {
+                route = prebuiltField;
+                routeReadyForGoal = true;
+            }
+            else if (svc.Field is { } fieldForPlan)
+            {
+                route = RouteFor(fieldForPlan, curLeg.GoalPos, now, out routeReadyForGoal, out routeBuiltTime);
+            }
+            else
+            {
+                route = null;
+                routeReadyForGoal = false;
+            }
             NavDistanceField? nextRoute = plan.LookaheadNextField;
             intent.Route = route;
             intent.NextRoute = nextRoute;
-            intent.RouteAgeSeconds = route is not null ? MathF.Max(0f, now - _routeBuiltTime) : 0f;
+            intent.RouteAgeSeconds = route is not null ? MathF.Max(0f, now - routeBuiltTime) : 0f;
 
             if (intent.StopAtGoal)
             {
@@ -1537,18 +1710,28 @@ public sealed partial class BotBrain
                 intent.Urgency = ResolveUrgency(enemy);
             }
 
-            PopulateLiveCorridor(bot.Origin, !bot.OnGround, curLeg.GoalPos, route, nextRoute, svc.Field, ref intent);
-            ApplyLiveStagnantDetour(bot, svc.Field, route, svc.Features, curLeg.GoalPos, ref intent);
+            PopulateLiveCorridor(bot.Origin, !bot.OnGround, curLeg.GoalPos, route, nextRoute, svc.Field, svc.Features, ref intent);
+            ApplyLiveStagnantDetour(bot, svc.Field, routeReadyForGoal ? route : null, svc.Features,
+                curLeg.GoalPos, plan, plan.Cursor, ref intent);
+            intent.RecentLegChange = _liveLegChangeCountdown / 8f;
+            intent.CarryingFlag = GameType is Ctf liveCtfPlan && liveCtfPlan.CarriedBy(bot) is not null;
+            intent.SwimExitDir = NavDistanceField.ComputeSwimExitDirection(bot, svc.Field, route, svc.Features);
         }
         else
         {
             bool hasGoal = Nav.HasGoal || directedStop;
             Vector3 goal = Nav.FinalGoal ?? (directedStop ? _directedGoal : bot.Origin);
             intent.GoalPos = goal;
+            intent.OriginalGoalPos = goal;
+            intent.HasOriginalGoalPos = true;
             intent.GoalEntity = Nav.GoalEntity;
-            NavDistanceField? route = hasGoal && svc.Field is { } fieldForRoute ? RouteFor(fieldForRoute, goal, now) : null;
+            bool routeReadyForGoal = false;
+            float routeBuiltTime = 0f;
+            NavDistanceField? route = hasGoal && svc.Field is { } fieldForRoute
+                ? RouteFor(fieldForRoute, goal, now, out routeReadyForGoal, out routeBuiltTime)
+                : null;
             intent.Route = route;
-            intent.RouteAgeSeconds = route is not null ? MathF.Max(0f, now - _routeBuiltTime) : 0f;
+            intent.RouteAgeSeconds = route is not null ? MathF.Max(0f, now - routeBuiltTime) : 0f;
 
             if (!hasGoal)
             {
@@ -1584,15 +1767,30 @@ public sealed partial class BotBrain
                 intent.Urgency = ResolveUrgency(enemy);
             }
 
-            PopulateLiveCorridor(bot.Origin, !bot.OnGround, goal, route, nextRoute: null, svc.Field, ref intent);
+            PopulateLiveCorridor(bot.Origin, !bot.OnGround, goal, route, nextRoute: null, svc.Field, svc.Features, ref intent);
             if (hasGoal)
-                ApplyLiveStagnantDetour(bot, svc.Field, route, svc.Features, goal, ref intent);
+                ApplyLiveStagnantDetour(bot, svc.Field, routeReadyForGoal ? route : null, svc.Features,
+                    goal, plan: null, planCursor: -1, ref intent);
+            else
+            {
+                _liveStagnantDetour.ClearActive();
+                _liveStagnantDetour.PopulateContext(bot.Origin, intent.CorridorA, svc.Field, ref intent);
+            }
+            intent.RecentLegChange = _liveLegChangeCountdown / 8f;
+            intent.CarryingFlag = GameType is Ctf liveCtfNav && liveCtfNav.CarriedBy(bot) is not null;
+            intent.SwimExitDir = NavDistanceField.ComputeSwimExitDirection(bot, svc.Field, route, svc.Features);
         }
 
         // ---- 3b. live tactical danger perception (projectiles, hostile turrets, hurt/lava, projected landing hazards) ----
         Vector3 intendedDir = intent.CorridorA != Vector3.Zero ? intent.CorridorA - bot.Origin : intent.GoalPos - bot.Origin;
         InHostileTurretLos = SampleLiveDanger(bot, svc.Field, svc.Features, intendedDir, now,
-            out intent.DangerDir, out intent.DangerUrgency, out intent.DangerTimeToImpact);
+            out intent.DangerDir, out intent.DangerUrgency, out intent.DangerTimeToImpact,
+            out LiveDangerDetails dangerDetails);
+        intent.TurretExposed = dangerDetails.TurretExposed;
+        intent.TurretSourceDir = dangerDetails.TurretSourceDir;
+        intent.IncomingProjectileRelVel = dangerDetails.IncomingProjectileRelVel;
+        intent.ProjectedLandingDanger = dangerDetails.ProjectedLandingDanger;
+        intent.ProjectedLandingTimeToUnsafe = dangerDetails.ProjectedLandingTimeToUnsafe;
 
         bool settled = UpdateSettleGuard(bot, in intent, now);
         return new FrozenScenarioDecision
@@ -1612,17 +1810,50 @@ public sealed partial class BotBrain
         Vector3 toGoal = goal - origin;
         float horizDistSq = toGoal.X * toGoal.X + toGoal.Y * toGoal.Y;
         float dz = MathF.Abs(toGoal.Z);
-        return horizDistSq <= 256f * 256f
+        return horizDistSq <= 384f * 384f
             && dz <= SettleMaxVerticalDelta
             && TrainingEnv.HasLocalStopLos(origin, goal, field);
     }
 
     private void ApplyLiveStagnantDetour(Player bot, NavField? field, NavDistanceField? route,
-        MapFeatures? features, Vector3 realGoal, ref MoveIntent intent)
+        MapFeatures? features, Vector3 realGoal, RoutePlan? plan, int planCursor, ref MoveIntent intent)
     {
+        Vector3 preDetourCorridor = intent.CorridorA;
         if (field is null)
         {
             _liveStagnantDetour.ClearActive();
+            _liveStagnantDetour.PopulateContext(bot.Origin, preDetourCorridor, field: null, ref intent);
+            return;
+        }
+
+        // Track actual RoutePlan leg/cursor advancement (exact parity with TrainingEnvWave7's
+        // TransitionLegPreservingRecurrentState) in addition to >96 qu goal displacement so short or
+        // returning-coordinate leg transitions always reset detour state cleanly.
+        bool planChanged = !ReferenceEquals(plan, _liveDetourPlan);
+        bool cursorChanged = plan is not null && planCursor != _liveDetourPlanCursor;
+        bool hadGoalBefore = _hasLiveDetourGoal;
+        bool goalDisplaced = !hadGoalBefore || (realGoal - _liveDetourGoal).LengthSquared() > 96f * 96f;
+        if (planChanged || cursorChanged || goalDisplaced)
+        {
+            bool samePlanLegAdvance = !planChanged && cursorChanged;
+            if (samePlanLegAdvance || (hadGoalBefore && (planChanged || goalDisplaced)))
+                _liveLegChangeCountdown = 8;
+            _liveDetourPlan = plan;
+            _liveDetourPlanCursor = plan is not null ? planCursor : -1;
+            _liveDetourGoal = realGoal;
+            _hasLiveDetourGoal = true;
+            float initDist = route is not null ? route.DistanceAt(bot.Origin) : float.MaxValue;
+            _liveStagnantDetour.Reset(bot.Origin, initDist, bot.LastTeleportTime, bot.JumpPadCount,
+                resetDiagnostics: !samePlanLegAdvance);
+            if (samePlanLegAdvance)
+                Locomotor?.SnapGoal(realGoal);
+        }
+
+        // Avoid firing null-route recovery during async RouteFor builds: require a ready NavDistanceField.
+        if (route is null)
+        {
+            _liveStagnantDetour.ClearActive();
+            _liveStagnantDetour.PopulateContext(bot.Origin, preDetourCorridor, field, ref intent);
             return;
         }
 
@@ -1636,27 +1867,25 @@ public sealed partial class BotBrain
         if (inLocalStopOrHold)
         {
             _liveStagnantDetour.ClearActive();
+            _liveStagnantDetour.PopulateContext(bot.Origin, preDetourCorridor, field, ref intent);
             return;
         }
 
-        if ((realGoal - _liveDetourGoal).LengthSquared() > 96f * 96f)
-        {
-            _liveDetourGoal = realGoal;
-            float initDist = route is not null ? route.DistanceAt(bot.Origin) : float.MaxValue;
-            _liveStagnantDetour.Reset(bot.Origin, initDist, bot.LastTeleportTime, bot.JumpPadCount);
-        }
-        if (_liveStagnantDetour.Update(bot, field, route, realGoal, enabled: true, out Vector3 detourPt, features))
+        if (_liveStagnantDetour.Update(bot, field, route, realGoal, enabled: true, out Vector3 detourPt,
+                features, plannedCorridor: preDetourCorridor, stopAtGoal: intent.StopAtGoal))
         {
             intent.GoalPos = detourPt;
             NeuralStagnantDetour.ApplyToCorridorAndRibbon(
                 detourPt, realGoal, field, route,
                 intent.PrecomputedRibbonPoints, intent.PrecomputedRibbonHazards,
+                bot.Origin, intent.PrecomputedRibbonExtra,
                 out intent.CorridorA, out intent.CorridorB);
         }
+        _liveStagnantDetour.PopulateContext(bot.Origin, preDetourCorridor, field, ref intent);
     }
 
     private void PopulateLiveCorridor(Vector3 origin, bool isAirborne, Vector3 goal, NavDistanceField? route,
-        NavDistanceField? nextRoute, NavField? field, ref MoveIntent intent)
+        NavDistanceField? nextRoute, NavField? field, MapFeatures? features, ref MoveIntent intent)
     {
         if (route is not null)
         {
@@ -1664,11 +1893,12 @@ public sealed partial class BotBrain
             // stagnant-detour mutations overwrite ribbon[0] in exact parity with training.
             route.SampleCompositeCorridorAndRibbon(
                 origin, nextRoute, 320f, NeuralObservation.RouteSpacing,
-                _liveRibbonPoints, _liveRibbonHazards,
+                _liveRibbonPoints, _liveRibbonHazards, _liveRibbonExtra,
                 out intent.CorridorA, out intent.CorridorB, out intent.PrecomputedDistanceHere,
-                isAirborne: isAirborne);
+                isAirborne: isAirborne, features: features);
             intent.PrecomputedRibbonPoints = _liveRibbonPoints;
             intent.PrecomputedRibbonHazards = _liveRibbonHazards;
+            intent.PrecomputedRibbonExtra = _liveRibbonExtra;
             intent.HasPrecomputedDistanceHere = true;
         }
         else

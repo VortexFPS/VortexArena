@@ -1,0 +1,61 @@
+{
+  "version": 1,
+  "map": "go",
+  "generated": true,
+  "cameras": [
+    {
+      "id": "mega-armor",
+      "label": "Mega armor",
+      "origin": [-155, 5746, 767],
+      "angles": [32, -88, 0],
+      "action_weight": 2,
+      "hero_preview": true,
+      "tags": ["flag", "mega", "jumppad", "overview"]
+    },
+    {
+      "id": "mega-armor-2",
+      "label": "Mega armor 2",
+      "origin": [2331, -498, 767],
+      "angles": [32, 92, 0],
+      "action_weight": 2,
+      "hero_preview": false,
+      "tags": ["mega", "flag", "jumppad", "overview"]
+    },
+    {
+      "id": "powerup",
+      "label": "Powerup",
+      "origin": [804, 1812, -145],
+      "angles": [32, 47, 0],
+      "action_weight": 1.71,
+      "hero_preview": false,
+      "tags": ["mega", "powerup", "jumppad"]
+    },
+    {
+      "id": "red-flag",
+      "label": "Red flag",
+      "origin": [-1193, 4067, 452],
+      "angles": [40, -88, 0],
+      "action_weight": 1.61,
+      "hero_preview": false,
+      "tags": ["flag", "mega", "jumppad", "overview"]
+    },
+    {
+      "id": "blue-flag",
+      "label": "Blue flag",
+      "origin": [3596, 1433, 717],
+      "angles": [54, 124, 0],
+      "action_weight": 1.62,
+      "hero_preview": false,
+      "tags": ["flag", "powerup", "jumppad", "overview"]
+    },
+    {
+      "id": "red-flag-2",
+      "label": "Red flag 2",
+      "origin": [-1312, 2240, 393],
+      "angles": [38, 58, 0],
+      "action_weight": 1.82,
+      "hero_preview": false,
+      "tags": ["flag", "powerup", "jumppad", "overview"]
+    }
+  ]
+}

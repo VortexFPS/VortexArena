@@ -1,0 +1,61 @@
+{
+  "version": 1,
+  "map": "xoylent",
+  "generated": true,
+  "cameras": [
+    {
+      "id": "mega-health",
+      "label": "Mega health",
+      "origin": [1439, -1200, 379],
+      "angles": [10, 142, 0],
+      "action_weight": 2,
+      "hero_preview": true,
+      "tags": ["mega", "jumppad", "weapon"]
+    },
+    {
+      "id": "mega-armor",
+      "label": "Mega armor",
+      "origin": [-157, -1481, 379],
+      "angles": [10, 40, 0],
+      "action_weight": 1.32,
+      "hero_preview": false,
+      "tags": ["mega", "weapon", "spawn"]
+    },
+    {
+      "id": "mega-health-2",
+      "label": "Mega health 2",
+      "origin": [1431, 378, 543],
+      "angles": [24, -145, 0],
+      "action_weight": 1.53,
+      "hero_preview": false,
+      "tags": ["mega", "jumppad", "weapon"]
+    },
+    {
+      "id": "mega-health-3",
+      "label": "Mega health 3",
+      "origin": [1134, -772, 655],
+      "angles": [40, 107, 0],
+      "action_weight": 1.43,
+      "hero_preview": false,
+      "tags": ["mega", "jumppad", "spawn", "overview"]
+    },
+    {
+      "id": "mega-health-4",
+      "label": "Mega health 4",
+      "origin": [1502, 123, 426],
+      "angles": [28, -172, 0],
+      "action_weight": 1.7,
+      "hero_preview": false,
+      "tags": ["mega", "jumppad", "spawn"]
+    },
+    {
+      "id": "jump-pad",
+      "label": "Jump pad",
+      "origin": [559, 159, 280],
+      "angles": [2, 10, 0],
+      "action_weight": 0.96,
+      "hero_preview": false,
+      "tags": ["jumppad", "spawn", "item"]
+    }
+  ]
+}

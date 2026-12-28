@@ -30,6 +30,7 @@ Other legacy launch flags and commands:
 
 - Legacy sessions use their own cvar store, VFS, and config (`~/XonData/legacy/data/config.cfg`), completely isolated from your native Vortex Arena `config.cfg`.
 - When a stock server requires a map or package missing locally, the client downloads it via the server's `curl --pak` flow into `~/XonData/legacy/dlcache/` (controlled by `legacy_curl_*` cvars).
+- The loading screen shows each file while it arrives: `MAP PK3`, `ASSET PACK` or `LEGACY CSPROGS` (the server's client program, whether it comes over HTTP or through the game connection), with its size, speed and time left.
 - Session logs write to `~/XonData/logs/legacy-<stamp>.log`.
 - **WSL2 local server note:** Windows UDP traffic to `127.0.0.1` is not forwarded into WSL2; bind a WSL `darkplaces-dedicated` test server to the WSL interface (`wsl hostname -I`) with `sv_public 0`.
 

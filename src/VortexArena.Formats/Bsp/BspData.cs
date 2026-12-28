@@ -151,6 +151,33 @@ public sealed class BspData
     /// entity lighting (<c>Mod_Q3BSP_LightPoint</c>). Null when the map ships none or the lump length doesn't
     /// match the derived grid dims. (playtest r12 #41)</summary>
     public LightGridData? LightGrid { get; init; }
+
+    /// <summary>The same map with other surfaces. It has no visibility data, since that describes the old ones.</summary>
+    public BspData WithFaces(BspFace[] faces, int[] triangles) => new()
+    {
+        Version = Version,
+        EntitiesText = EntitiesText,
+        Entities = Entities,
+        EmbeddedEntities = EmbeddedEntities,
+        Textures = Textures,
+        Planes = Planes,
+        Models = Models,
+        Nodes = Nodes,
+        Leafs = Leafs,
+        LeafFaces = LeafFaces,
+        Brushes = Brushes,
+        BrushSides = BrushSides,
+        Vertices = Vertices,
+        Lightmaps = Lightmaps,
+        Deluxemaps = Deluxemaps,
+        IsDeluxemapped = IsDeluxemapped,
+        LightmapWidth = LightmapWidth,
+        LightmapHeight = LightmapHeight,
+        RawLumps = RawLumps,
+        LightGrid = LightGrid,
+        Faces = faces,
+        Triangles = triangles,
+    };
 }
 
 /// <summary>Q3 BSP lump indices (the 17-entry directory). See <c>model_q3bsp.h</c>.</summary>

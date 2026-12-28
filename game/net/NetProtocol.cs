@@ -170,7 +170,16 @@ public static class NetProtocol
     /// v39: the weather order.
     /// v40: snapshots append the ragdolls of dead players under delta bit 30.
     /// v41: server → victim directional damage indicator (<see cref="NetControl.DamageIndicator"/>).
-    public const uint ProtocolVersion = 41;
+    /// v42: 16-bit entity angles (<see cref="NetPrecision.High"/>) for smooth slow rotation / ascending ghosts,
+    ///      replicated server <c>slowmo</c> time scale in <see cref="NetControl.MatchState"/>,
+    ///      <see cref="VortexArena.Net.OwnerMoveCarry"/> appended to the owner block (per-player gravity multiplier,
+    ///      active conveyor velocity, and ground brush mover id/velocity/yaw-rate for lockstep riding prediction),
+    ///      and player hat and cape cosmetics appended under delta bit 31.
+    /// v43: voting for remote clients: <see cref="NetControl.VoteStatus"/> (the running vote), the server's vote menu
+    ///      (<see cref="NetControl.VoteMenu"/>, <see cref="NetControl.VoteMenuState"/>, <see cref="NetControl.VoteMenuCall"/>),
+    ///      and a new body for <see cref="NetControl.MapVote"/> with styles, modes, kinds and voters
+    ///      (<see cref="VortexArena.Net.MapVoteWire"/>).
+    public const uint ProtocolVersion = 43;
 
     /// <summary>Ordered, reliable ENet channel — handshake, spawns/removes, notifications, scores.</summary>
     public const int ReliableChannel = 0;
@@ -400,6 +409,24 @@ public enum NetControl : byte
     /// <summary>Server → damaged victim (unreliable): attacker/inflictor world origin + dealt damage amount
     /// driving the client-side 2D directional damage indicator (UW-0056 / UW-0063).</summary>
     DamageIndicator = 43,
+
+    /// <summary>Server → a player another player just killed (reliable): the killer's net id and weapon
+    /// (<see cref="VortexArena.Net.KilledByWire"/>), for the death camera. Additive within v41: a client that does
+    /// not know the id ignores it, and without it the death camera stays where it was.</summary>
+    KilledBy = 44,
+
+    /// <summary>Server → client (reliable): the vote that is running, or none (<see cref="VortexArena.Net.VoteStatusWire"/>).</summary>
+    VoteStatus = 45,
+
+    /// <summary>Server → client (reliable): what can be voted for (<see cref="VortexArena.Net.VoteMenuWire"/>).</summary>
+    VoteMenu = 46,
+
+    /// <summary>Server → client (reliable): which of it this player can call now (<see cref="VortexArena.Net.VoteMenuStateWire"/>).</summary>
+    VoteMenuState = 47,
+
+    /// <summary>Client → server (reliable): call the vote of a tile (<see cref="VortexArena.Net.VoteMenuCallWire"/>). It
+    /// names the tile and what was picked; the server alone knows the command.</summary>
+    VoteMenuCall = 48,
 
     /// <summary>[T76] Replay host → viewer (reliable): the demo playhead jumped (seek, backward step, smooth rewind
     /// start/settle). Clear transients, maybe cut the camera, then silently re-apply the notification packets it

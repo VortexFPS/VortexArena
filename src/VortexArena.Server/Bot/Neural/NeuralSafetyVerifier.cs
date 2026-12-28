@@ -87,6 +87,9 @@ public sealed class NeuralSafetyVerifier
     /// <summary>Short forecast horizon (ticks) when the candidate remains grounded.</summary>
     public const int ShortForecastTicks = 32;
 
+    /// <summary>Maximum training-only early short forecast horizon (ticks at 64 Hz) via <c>bot_neural_safety_early_ticks</c> (Wave 24 W24-B).</summary>
+    public const int MaxEarlyShortForecastTicks = 64;
+
     /// <summary>Extended forecast horizon (ticks) when the candidate enters airborne flight (4.0 s at 64 Hz).</summary>
     public const int ExtendedForecastTicks = 256;
 
@@ -182,7 +185,8 @@ public sealed class NeuralSafetyVerifier
         float now,
         float maxSpeed,
         float worldMinsZ,
-        bool isStage12 = false)
+        bool isStage12 = false,
+        int shortForecastTicks = ShortForecastTicks)
     {
         if (isStage12 || bot.IsDead || bot.Health <= 0f || bot.WaterLevel > 0 || bot.LadderEntity is not null)
             return SafetyVerificationResult.Skipped;
@@ -202,10 +206,15 @@ public sealed class NeuralSafetyVerifier
         if (features is not null && IsInsideValidatedTransit(bot.Origin, field, features))
             return new SafetyVerificationResult(false, false, suppressedBySafeTransit: true, false, SafetyAlternativeKind.None, 0f);
 
+        int effectiveShortTicks = shortForecastTicks > ShortForecastTicks
+            ? Math.Clamp(shortForecastTicks, ShortForecastTicks, MaxEarlyShortForecastTicks)
+            : ShortForecastTicks;
+        bool earlyProbes = effectiveShortTicks > ShortForecastTicks;
+
         // Trigger ONLY when grounded or near-touchdown airborne near an exposed/hazard edge:
         // (1) any 5x5 patch void/lava cell active, OR (2) projected landing warning active, OR (3) missing floor ahead,
         // OR (4) Wave 22 W22-F2 sloped-ramp / upward launch crest or grounded lateral-momentum rim runoff.
-        if (!IsNearExposedOrHazardEdge(bot, in chosenAction, referenceFrame, observation, field, route, features, nearTouchdownAirborne))
+        if (!IsNearExposedOrHazardEdge(bot, in chosenAction, referenceFrame, observation, field, route, features, nearTouchdownAirborne, earlyProbes))
             return SafetyVerificationResult.Skipped;
 
         VerificationsRun++;
@@ -225,6 +234,7 @@ public sealed class NeuralSafetyVerifier
             field,
             features,
             worldMinsZ,
+            effectiveShortTicks,
             out _);
 
         // When the chosen action is already Safe, SafeTransit, or Uncertain, emit NO corrective hazard label
@@ -278,6 +288,7 @@ public sealed class NeuralSafetyVerifier
                     field,
                     features,
                     worldMinsZ,
+                    effectiveShortTicks,
                     out Vector3 altEndPos);
 
                 if (altOutcome is not (RolloutOutcome.Safe or RolloutOutcome.SafeTransit))
@@ -387,7 +398,8 @@ public sealed class NeuralSafetyVerifier
         NavField? field,
         NavDistanceField? route,
         MapFeatures? features,
-        bool nearTouchdownAirborne)
+        bool nearTouchdownAirborne,
+        bool earlyProbes = false)
     {
         // 1. Check 5x5 local terrain patch void (offset +4) or lava/lethal (offset +5) channels (322..521).
         if (observation.Length >= NeuralObservation.OffPatch + NavField.PatchFloats)
@@ -441,7 +453,7 @@ public sealed class NeuralSafetyVerifier
         {
             float invSpd = 1f / MathF.Sqrt(xySpeedSq);
             Vector3 velDir = new(vx * invSpd, vy * invSpd, 0f);
-            if (ProbeDirectionForEdgeOrDrop(bot, velDir, slopeOrRampDeparture, nearTouchdownAirborne, xySpeedSq, field, features))
+            if (ProbeDirectionForEdgeOrDrop(bot, velDir, slopeOrRampDeparture, nearTouchdownAirborne, xySpeedSq, field, features, earlyProbes))
                 return true;
 
             // Wave 22 W22-F2(b): grounded lateral-momentum / turning contact-loss runoff trigger (state-only, 0 B allocs).
@@ -461,7 +473,7 @@ public sealed class NeuralSafetyVerifier
         if (xySpeedSq < 60f * 60f
             || (vx * dir.X + vy * dir.Y) < 0.95f * MathF.Sqrt(xySpeedSq))
         {
-            if (ProbeDirectionForEdgeOrDrop(bot, dir, slopeOrRampDeparture, nearTouchdownAirborne, xySpeedSq, field, features))
+            if (ProbeDirectionForEdgeOrDrop(bot, dir, slopeOrRampDeparture, nearTouchdownAirborne, xySpeedSq, field, features, earlyProbes))
                 return true;
         }
 
@@ -582,7 +594,8 @@ public sealed class NeuralSafetyVerifier
         bool nearTouchdownAirborne,
         float xySpeedSq,
         NavField? field,
-        MapFeatures? features)
+        MapFeatures? features,
+        bool earlyProbes = false)
     {
         Vector3 origin = bot.Origin;
         float ownFloorZ = origin.Z - NavDistanceField.OriginAboveFloor;
@@ -591,9 +604,14 @@ public sealed class NeuralSafetyVerifier
         ReadOnlySpan<float> flatDists = stackalloc float[] { 48f, 96f, 144f };
         ReadOnlySpan<float> rampDists = stackalloc float[] { 48f, 96f, 144f, 192f, 224f };
         ReadOnlySpan<float> nearTouchdownDists = stackalloc float[] { 48f, 96f, 144f, 192f, 256f };
-        ReadOnlySpan<float> probeDists = nearTouchdownAirborne
-            ? nearTouchdownDists
-            : (slopeOrRampDeparture ? rampDists : flatDists);
+        ReadOnlySpan<float> earlyRampOrTouchdownDists = stackalloc float[] { 48f, 96f, 144f, 192f, 240f, 288f };
+        ReadOnlySpan<float> probeDists = earlyProbes
+            ? ((slopeOrRampDeparture || nearTouchdownAirborne)
+                ? earlyRampOrTouchdownDists
+                : (xySpeedSq >= 220f * 220f ? nearTouchdownDists : flatDists))
+            : (nearTouchdownAirborne
+                ? nearTouchdownDists
+                : (slopeOrRampDeparture ? rampDists : flatDists));
 
         float risePerQu = 0f;
         if (slopeOrRampDeparture)
@@ -697,6 +715,7 @@ public sealed class NeuralSafetyVerifier
         NavField? field,
         MapFeatures? features,
         float worldMinsZ,
+        int shortForecastTicks,
         out Vector3 endOrigin)
     {
         SeedScratchEntity(bot);
@@ -705,7 +724,7 @@ public sealed class NeuralSafetyVerifier
             Vector3 mins = _scratch.Mins;
             Vector3 maxs = _scratch.Maxs;
             int jumpHoldTicks = !bot.OnGround ? AirborneJumpLatchTicks : TicksPerDecision;
-            int horizon = ShortForecastTicks;
+            int horizon = shortForecastTicks;
             bool wentAirborne = false;
             int safeSupportedTicks = 0;
 
@@ -780,9 +799,9 @@ public sealed class NeuralSafetyVerifier
                             horizon = Math.Min(MaxLandingConfirmTicks, t + MinSafeSupportedTicks);
 
                         // Early-exit SAFE once >= 8 consecutive safe supported ticks occur AND at least the
-                        // short 32-tick grounded horizon has been verified (preventing premature Safe exit on
+                        // effective short grounded horizon has been verified (preventing premature Safe exit on
                         // near-touchdown airborne states that land and immediately sprint off a ledge).
-                        if (safeSupportedTicks >= MinSafeSupportedTicks && t >= ShortForecastTicks - 1)
+                        if (safeSupportedTicks >= MinSafeSupportedTicks && t >= shortForecastTicks - 1)
                         {
                             endOrigin = curOrg;
                             return RolloutOutcome.Safe;
@@ -841,6 +860,12 @@ public sealed class NeuralSafetyVerifier
         s.IsDucked = bot.IsDucked;
         s.MoveType = MoveType.Walk;
         s.Solid = Solid.Not;
+        // Match the live player's SlideBox collision mask (Solid | Body | PlayerClip) rather than
+        // Solid.Not's DefaultHitMask (which includes Corpse and would clip live Solid.Corpse projectiles
+        // while ignoring PlayerClip brushes).
+        s.DpHitContentsMask = bot.DpHitContentsMask != 0
+            ? bot.DpHitContentsMask
+            : (SuperContents.Solid | SuperContents.Body | SuperContents.PlayerClip);
         s.DeadState = DeadFlag.No;
         s.Flags = (bot.Flags & ~EntFlags.Client) | EntFlags.JumpReleased;
         s.LastFlags = s.Flags;
@@ -860,6 +885,14 @@ public sealed class NeuralSafetyVerifier
         s.SwampSlug = null;
         s.JumpVelocityOverride = 0f;
         s.TeleportTime = 0f;
+        s.MovementForward = 0f;
+        s.MovementRight = 0f;
+        s.MovementForwardOld = 0f;
+        s.ButtonCrouch = false;
+        s.ButtonChat = false;
+        s.MoveDir = Vector3.Zero;
+        s.UsingJetpack = false;
+        s.JetpackStopped = false;
     }
 
     private static Vector3 ResolveBaseHeading(Player bot, in NeuralAction action, Vector3 referenceFrame)

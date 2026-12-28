@@ -196,6 +196,26 @@ public sealed partial class TrainingEnv
         && ReadTrainingCvar("bot_neural_safety_verifier", 0f) != 0f;
 
     /// <summary>
+    /// Training-only effective short forecast horizon (64 Hz ticks) for <see cref="NeuralSafetyVerifier"/>
+    /// (Wave 24 W24-B). Returns <see cref="NeuralSafetyVerifier.ShortForecastTicks"/> (32) unless
+    /// <c>bot_neural_safety_early_ticks &gt; 0</c> during live RL training (never <c>BenchMode</c>, never eval
+    /// policy) on <see cref="StageSupportsSafetyVerifier"/> stages (S6, S9, S10, S11, S15 — never Stage 12
+    /// and never generated stages), clamped to <c>[32, 64]</c>.
+    /// </summary>
+    public int EffectiveSafetyShortForecastTicks
+    {
+        get
+        {
+            if (!IsTrainingCurriculumActive || !StageSupportsSafetyVerifier(_cfg.Stage))
+                return NeuralSafetyVerifier.ShortForecastTicks;
+            int earlyTicks = (int)MathF.Round(ReadTrainingCvar("bot_neural_safety_early_ticks", 0f));
+            if (earlyTicks <= 0)
+                return NeuralSafetyVerifier.ShortForecastTicks;
+            return Math.Clamp(earlyTicks, NeuralSafetyVerifier.ShortForecastTicks, NeuralSafetyVerifier.MaxEarlyShortForecastTicks);
+        }
+    }
+
+    /// <summary>
     /// True ONLY during live RL training (never <c>BenchMode</c>, never eval policy) when opt-in cvar
     /// <c>bot_neural_train_supervision</c> is non-zero. Strictly 0 wire overhead and 0 runtime cost when false (Wave 19 W19-B2).
     /// </summary>
@@ -857,6 +877,7 @@ public sealed partial class TrainingEnv
         {
             Cvars.Set("bot_neural_train_supervision", "0");
             Cvars.Set("bot_neural_safety_verifier", "0");
+            Cvars.Set("bot_neural_safety_early_ticks", "0");
             Cvars.Set("bot_neural_hazard_curriculum", "0");
             Cvars.Set("bot_neural_real_map_speed_sup", "0");
             Cvars.Set("bot_neural_fast_capture_reward", "0");
@@ -2092,7 +2113,8 @@ public sealed partial class TrainingEnv
 
     // State-t only. The subsequent launch envelope checks the entire landing and braking distance.
     internal static bool IsRealRunway(Player player, in MoveIntent intent, ReadOnlySpan<float> obs,
-        in SafetyVerificationResult verification, NavField? field, MapFeatures? features)
+        in SafetyVerificationResult verification, NavField? field, MapFeatures? features,
+        bool earlyProbes = false)
     {
         if (field is null || obs.Length < NeuralObservation.Size || verification.ChosenUnsafe || verification.Uncertain
             || player.WaterLevel != 0 || player.LadderEntity != null || intent.StopAtGoal || intent.AimRequired
@@ -2106,7 +2128,7 @@ public sealed partial class TrainingEnv
         float speed = new Vector2(player.Velocity.X, player.Velocity.Y).Length();
         return valid && speed > 1f && Vector3.Dot(player.Velocity, tangent) >= 0.80f * speed
             && !NeuralSafetyVerifier.IsNearExposedOrHazardEdge(player, default, tangent, obs,
-                field, intent.Route, features, !player.OnGround);
+                field, intent.Route, features, !player.OnGround, earlyProbes);
     }
 
     private void StepCore(ReadOnlySpan<float> actions, Span<float> observations, Span<float> rewards,
@@ -2115,6 +2137,8 @@ public sealed partial class TrainingEnv
         _worldStep++;
 
         bool runSafetyVerifier = IsSafetyVerifierActive;
+        int effectiveSafetyShortTicks = EffectiveSafetyShortForecastTicks;
+        bool earlySafetyProbes = effectiveSafetyShortTicks > NeuralSafetyVerifier.ShortForecastTicks;
         bool trainSupervision = TrainSupervisionActive;
         bool speedDrillCvar = trainSupervision
             && (_cfg.Stage is CourseGenerator.Stage.Flat or CourseGenerator.Stage.Corridor)
@@ -2158,7 +2182,8 @@ public sealed partial class TrainingEnv
                     _world.Time,
                     a.Brain.Nav.MaxSpeed,
                     worldMinsZ,
-                    isStage12: _cfg.Stage == CourseGenerator.Stage.ArrivalHold);
+                    isStage12: _cfg.Stage == CourseGenerator.Stage.ArrivalHold,
+                    shortForecastTicks: effectiveSafetyShortTicks);
                 a.LastSafetyVerification = sv;
                 a.SafetyVerifierPenalty = sv.Penalty;
             }
@@ -2196,7 +2221,7 @@ public sealed partial class TrainingEnv
                     if (inHopWindow)
                     {
                         MoveIntent intentT = IsObjectiveStage(Stage) ? BuildWave7ObservationIntent(a) : BuildIntent(a);
-                        if ((!realRunway || IsRealRunway(a.Player, in intentT, obsT, in sv, _field, _features))
+                        if ((!realRunway || IsRealRunway(a.Player, in intentT, obsT, in sv, _field, _features, earlySafetyProbes))
                             && TraversalController.EvaluateSpeedJumpSupervisionSafety(
                                 a.Player, in intentT, _field, _features, a.Brain.Nav.MaxSpeed))
                         {

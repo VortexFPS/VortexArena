@@ -1154,14 +1154,19 @@ public sealed class NavField
         // 576..587: Continue along velocity (0, +30, -30 deg)
         if (onGround)
         {
-            EvaluateGroundedContinueArc(origin.X, origin.Y, feetZ, baseFloorZ, h0x, h0y, arcSpeed, g, hullH, checkLiquid, dest.Slice(0, 4));
-            EvaluateGroundedContinueArc(origin.X, origin.Y, feetZ, baseFloorZ, h1x, h1y, arcSpeed, g, hullH, checkLiquid, dest.Slice(4, 4));
-            EvaluateGroundedContinueArc(origin.X, origin.Y, feetZ, baseFloorZ, h2x, h2y, arcSpeed, g, hullH, checkLiquid, dest.Slice(8, 4));
+            // W24-A: carry upward ramp velocity into continue and jump hypotheses while keeping
+            // flat/downhill ground (velocity.Z <= 0) 100% bit-identical to legacy behavior.
+            float initialVz = velocity.Z > 30f ? MathF.Min(velocity.Z, 450f) : 0f;
+            EvaluateGroundedContinueArc(origin.X, origin.Y, feetZ, baseFloorZ, h0x, h0y, arcSpeed, initialVz, g, hullH, checkLiquid, dest.Slice(0, 4));
+            EvaluateGroundedContinueArc(origin.X, origin.Y, feetZ, baseFloorZ, h1x, h1y, arcSpeed, initialVz, g, hullH, checkLiquid, dest.Slice(4, 4));
+            EvaluateGroundedContinueArc(origin.X, origin.Y, feetZ, baseFloorZ, h2x, h2y, arcSpeed, initialVz, g, hullH, checkLiquid, dest.Slice(8, 4));
 
             // 588..599: Grounded jump hypotheses (0, +30, -30 deg)
-            EvaluateBallisticArc(origin.X, origin.Y, feetZ, h0x, h0y, arcSpeed, jv, g, hullH, checkLiquid, dest.Slice(12, 4));
-            EvaluateBallisticArc(origin.X, origin.Y, feetZ, h1x, h1y, arcSpeed, jv, g, hullH, checkLiquid, dest.Slice(16, 4));
-            EvaluateBallisticArc(origin.X, origin.Y, feetZ, h2x, h2y, arcSpeed, jv, g, hullH, checkLiquid, dest.Slice(20, 4));
+            // PlayerPhysics.PlayerJump adds mjumpheight onto upward ramp velocity.Z (uncapped on ramps).
+            float jumpVz = velocity.Z > 0f ? MathF.Min(velocity.Z + jv, jv * 2.5f) : jv;
+            EvaluateBallisticArc(origin.X, origin.Y, feetZ, h0x, h0y, arcSpeed, jumpVz, g, hullH, checkLiquid, dest.Slice(12, 4));
+            EvaluateBallisticArc(origin.X, origin.Y, feetZ, h1x, h1y, arcSpeed, jumpVz, g, hullH, checkLiquid, dest.Slice(16, 4));
+            EvaluateBallisticArc(origin.X, origin.Y, feetZ, h2x, h2y, arcSpeed, jumpVz, g, hullH, checkLiquid, dest.Slice(20, 4));
         }
         else
         {
@@ -1257,7 +1262,7 @@ public sealed class NavField
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void EvaluateGroundedContinueArc(
         float ox, float oy, float feetZ, float startFloorZ,
-        float hx, float hy, float xySpeed, float gravity, float hullH, bool checkLiquid,
+        float hx, float hy, float xySpeed, float initialVz, float gravity, float hullH, bool checkLiquid,
         Span<float> dest)
     {
         const float inv16 = 1f / 16f;
@@ -1276,7 +1281,10 @@ public sealed class NavField
 
         float prevX = ox, prevY = oy, prevZ = startFloorZ, prevT = 0f;
         bool grounded = true;
-        float fallStartT = 0f, fallStartZ = startFloorZ;
+        float fallStartT = 0f, fallStartZ = startFloorZ, fallStartVz = 0f;
+        float climbVz = initialVz;
+        float maxClimbVz = MathF.Min(0.75f * xySpeed, 450f);
+        int climbCell = TryGridCell(ox, oy, originX, originY, width, height, out int startCellIdx) ? startCellIdx : -1;
         int prevCell = -1;
         bool canSkipSameCell = !hasHurt && !checkLiquid;
 
@@ -1286,6 +1294,7 @@ public sealed class NavField
             float t = i * inv16;
             px += stepX;
             py += stepY;
+            bool justLeftGround = false;
 
             if (grounded)
             {
@@ -1336,10 +1345,12 @@ public sealed class NavField
                         dest[0] = -0.5f; dest[1] = t; dest[2] = Clamp((curZ - feetZ) * inv512, -1f, 1f); dest[3] = 0f;
                         return;
                     }
-                    // Empty column (void drop): step off into ballistic fall and evaluate step i below.
+                    // Empty column (void drop): step off into ballistic fall/crest launch and evaluate step i below.
                     grounded = false;
+                    justLeftGround = true;
                     fallStartT = prevT;
                     fallStartZ = prevZ;
+                    fallStartVz = climbVz;
                     prevCell = -1;
                 }
                 else
@@ -1362,6 +1373,13 @@ public sealed class NavField
                             dest[0] = -1f; dest[1] = t; dest[2] = Clamp((sp.FloorZ - feetZ) * inv512, -1f, 1f); dest[3] = 0f;
                             return;
                         }
+                        // Only sloped ramp surfaces (SlopeDot < 253, i.e. normal.Z < ~0.992) impart upward
+                        // velocity.Z in PlayerPhysics; flat stair steps (SlopeDot == 255) step positionally with vz = 0.
+                        if (sp.FloorZ > prevZ && sp.SlopeDot < 253)
+                            climbVz = MathF.Min(MathF.Max(climbVz, (sp.FloorZ - prevZ) * 16f), maxClimbVz);
+                        else if (cell != climbCell)
+                            climbVz = 0f;
+                        climbCell = cell;
                         prevX = px;
                         prevY = py;
                         prevZ = sp.FloorZ;
@@ -1369,18 +1387,63 @@ public sealed class NavField
                         prevCell = cell;
                         continue;
                     }
-                    // Stepped off a drop-off (> StepHeight below): transition to ballistic fall.
+                    // Stepped off a drop-off (> StepHeight below): transition to ballistic fall/crest launch.
                     grounded = false;
+                    justLeftGround = true;
                     fallStartT = prevT;
                     fallStartZ = prevZ;
+                    fallStartVz = climbVz;
                     prevCell = -1;
                 }
             }
 
-            // Ballistic fall continuation after stepping off a ledge.
+            // Ballistic continuation after stepping off a ledge or ramp crest.
             float ft = t - fallStartT;
-            float pz = fallStartZ - 0.5f * gravity * ft * ft;
-            float vzNow = -gravity * ft;
+            float pz = fallStartZ + fallStartVz * ft - 0.5f * gravity * ft * ft;
+            float vzNow = fallStartVz - gravity * ft;
+
+            if (justLeftGround && fallStartVz > 0f
+                && TryGridCell(prevX, prevY, originX, originY, width, height, out int takeoffCell))
+            {
+                int tc = colCounts[takeoffCell];
+                if (tc > 0)
+                {
+                    int ts = colStarts[takeoffCell];
+                    float takeoffProbeZ = prevZ + stepHeight;
+                    int tHit = -1;
+                    for (int s = 0; s < tc; s++)
+                    {
+                        if (spans[ts + s].FloorZ <= takeoffProbeZ)
+                        {
+                            tHit = ts + s;
+                            break;
+                        }
+                    }
+                    if (tHit >= 0)
+                    {
+                        ref readonly FloorSpan tSp = ref spans[tHit];
+                        float takeoffCeilZ = float.PositiveInfinity;
+                        if (tSp.Clearance < MaxClearance)
+                        {
+                            if (prevZ + hullH <= tSp.CeilZ + 2f)
+                                takeoffCeilZ = tSp.CeilZ;
+                        }
+                        else if (tHit > ts)
+                        {
+                            float deepCeil = ResolveDeepOverheadCeilZ(takeoffCell, tHit, tHit - 1, originX, originY, width, spans);
+                            if (prevZ + hullH <= deepCeil + 2f)
+                                takeoffCeilZ = deepCeil;
+                        }
+                        if (pz + hullH > takeoffCeilZ)
+                        {
+                            ApplyCeilingBonk(prevZ, ref pz, ref vzNow, takeoffCeilZ, hullH, gravity, inv16);
+                            fallStartT = t;
+                            fallStartZ = pz;
+                            fallStartVz = vzNow;
+                        }
+                    }
+                }
+            }
 
             if (hasHurt && SweptHullOverlapsLethalHurtBox(new Vector3(prevX, prevY, prevZ), new Vector3(px, py, pz), 16f, hullH))
             {
@@ -1420,7 +1483,7 @@ public sealed class NavField
                             openAirUnderCeiling = !hitBody;
                         }
 
-                        if (!openAirUnderCeiling || pz + hullH > overheadCeilZ)
+                        if (!openAirUnderCeiling || (fallStartVz <= 0f && pz + hullH > overheadCeilZ))
                         {
                             // Falling into a vertical cliff face over void/hazard drops straight into the pit (-1.0);
                             // hitting a solid wall over safe floor is a normal obstruction (-0.5).
@@ -1434,6 +1497,28 @@ public sealed class NavField
                             return;
                         }
 
+                        if (fallStartVz > 0f && pz + hullH > overheadCeilZ)
+                        {
+                            if (prevZ + hullH <= overheadCeilZ + 2f)
+                            {
+                                ApplyCeilingBonk(prevZ, ref pz, ref vzNow, overheadCeilZ, hullH, gravity, inv16);
+                                fallStartT = t;
+                                fallStartZ = pz;
+                                fallStartVz = vzNow;
+                            }
+                            else
+                            {
+                                bool pitDrop = IsColumnUnsafeUnderDrop(
+                                    prevX, prevY, prevZ, hullH, hasHurt, checkLiquid,
+                                    originX, originY, width, height, colStarts, colCounts, spans);
+                                dest[0] = pitDrop ? -1f : -0.5f;
+                                dest[1] = t;
+                                dest[2] = Clamp((pz - feetZ) * inv512, -1f, 1f);
+                                dest[3] = 0f;
+                                return;
+                            }
+                        }
+
                         prevX = px;
                         prevY = py;
                         prevZ = pz;
@@ -1442,7 +1527,47 @@ public sealed class NavField
                     }
 
                     ref readonly FloorSpan sp = ref spans[hit];
-                    if (sp.Clearance < MaxClearance && prevZ + hullH > sp.CeilZ + 2f)
+                    if (fallStartVz > 0f)
+                    {
+                        float colCeilZ = sp.Clearance < MaxClearance
+                            ? sp.CeilZ
+                            : (hit > start
+                                ? ResolveDeepOverheadCeilZ(fCell, hit, hit - 1, originX, originY, width, spans)
+                                : float.PositiveInfinity);
+                        if (pz + hullH > colCeilZ)
+                        {
+                            if (prevZ + hullH <= colCeilZ + 2f)
+                            {
+                                ApplyCeilingBonk(prevZ, ref pz, ref vzNow, colCeilZ, hullH, gravity, inv16);
+                                fallStartT = t;
+                                fallStartZ = pz;
+                                fallStartVz = vzNow;
+                            }
+                            else
+                            {
+                                bool pitDrop = IsColumnUnsafeUnderDrop(
+                                    prevX, prevY, prevZ, hullH, hasHurt, checkLiquid,
+                                    originX, originY, width, height, colStarts, colCounts, spans);
+                                dest[0] = pitDrop ? -1f : -0.5f;
+                                dest[1] = t;
+                                dest[2] = Clamp((pz - feetZ) * inv512, -1f, 1f);
+                                dest[3] = 0f;
+                                return;
+                            }
+                        }
+                        else if (prevZ + hullH > colCeilZ + 2f)
+                        {
+                            bool pitDrop = IsColumnUnsafeUnderDrop(
+                                prevX, prevY, prevZ, hullH, hasHurt, checkLiquid,
+                                originX, originY, width, height, colStarts, colCounts, spans);
+                            dest[0] = pitDrop ? -1f : -0.5f;
+                            dest[1] = t;
+                            dest[2] = Clamp((pz - feetZ) * inv512, -1f, 1f);
+                            dest[3] = 0f;
+                            return;
+                        }
+                    }
+                    else if (sp.Clearance < MaxClearance && prevZ + hullH > sp.CeilZ + 2f)
                     {
                         bool pitDrop = IsColumnUnsafeUnderDrop(
                             prevX, prevY, prevZ, hullH, hasHurt, checkLiquid,

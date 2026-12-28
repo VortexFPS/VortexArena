@@ -1570,7 +1570,8 @@ public sealed class PlayerPhysics : IPlayerPhysics
         }
 
         // No free spot within MaxNudge — leave the player put; the slide-move will report it blocked.
-        Log.Trace($"[nudge] could NOT free stuck player at {origin} (mins {player.Mins}, maxs {player.Maxs})");
+        if (Log.WillTrace)
+            Log.Trace($"[nudge] could NOT free stuck player at {origin} (mins {player.Mins}, maxs {player.Maxs})");
     }
 
     /// <summary>True when the player's hull is embedded in solid at <paramref name="pos"/> (a zero-extent box
@@ -1661,12 +1662,12 @@ public sealed class PlayerPhysics : IPlayerPhysics
             player.Velocity = startVelocity;
 
             Vector3 upmove = new(0f, 0f, mp.StepHeight);
-            if (!PushEntity(player, upmove, mp.PlayerSoftCollision, out _))
+            if (!PushEntity(player, upmove, mp.PlayerSoftCollision, predicted, out _))
                 return; // teleported on the up-step
 
             // move forward with z velocity zeroed, then restore it
             player.Velocity = new Vector3(player.Velocity.X, player.Velocity.Y, 0f);
-            int clip2 = FlyMove(player, mp, dt, applyGravity, 0f, out stepNormal, out _);
+            int clip2 = FlyMove(player, mp, dt, applyGravity, 0f, out stepNormal, out _, zones: null, predicted: predicted);
             player.Velocity = new Vector3(player.Velocity.X, player.Velocity.Y, player.Velocity.Z + startVelocity.Z);
             if ((clip2 & 8) != 0)
                 return; // teleported on the forward move
@@ -1715,7 +1716,7 @@ public sealed class PlayerPhysics : IPlayerPhysics
         }
 
         Vector3 downmove = new(0f, 0f, -mp.StepHeight + startVelocity.Z * dt);
-        if (!PushEntity(player, downmove, mp.PlayerSoftCollision, out TraceResult dtr))
+        if (!PushEntity(player, downmove, mp.PlayerSoftCollision, predicted, out TraceResult dtr))
             return; // teleported on the down-step
 
         if (dtr.Fraction < 1f && dtr.PlaneNormal.Z > OnGroundNormalZ)
@@ -1837,7 +1838,7 @@ public sealed class PlayerPhysics : IPlayerPhysics
 
             Vector3 push = player.Velocity * timeLeft + slideOffset;
             slideOffset = Vector3.Zero;
-            if (!PushEntity(player, push, mp.PlayerSoftCollision, out TraceResult trace))
+            if (!PushEntity(player, push, mp.PlayerSoftCollision, predicted, out TraceResult trace))
             {
                 blockedflag |= 8; // teleported by a touch
                 break;
@@ -1902,11 +1903,11 @@ public sealed class PlayerPhysics : IPlayerPhysics
                 Vector3 steppush = new(0f, 0f, stepheight);
                 push = player.Velocity * timeLeft;
 
-                if (!PushEntity(player, steppush, mp.PlayerSoftCollision, out _)) { blockedflag |= 8; break; }
-                if (!PushEntity(player, push, mp.PlayerSoftCollision, out TraceResult fwd)) { blockedflag |= 8; break; }
+                if (!PushEntity(player, steppush, mp.PlayerSoftCollision, predicted, out _)) { blockedflag |= 8; break; }
+                if (!PushEntity(player, push, mp.PlayerSoftCollision, predicted, out TraceResult fwd)) { blockedflag |= 8; break; }
                 float trace2Fraction = fwd.Fraction;
                 steppush = new Vector3(0f, 0f, org.Z - player.Origin.Z);
-                if (!PushEntity(player, steppush, mp.PlayerSoftCollision, out TraceResult down)) { blockedflag |= 8; break; }
+                if (!PushEntity(player, steppush, mp.PlayerSoftCollision, predicted, out TraceResult down)) { blockedflag |= 8; break; }
 
                 // Reject an in-loop step-up that leaves the hull perched ABOVE org.Z on an unwalkable steep
                 // surface (e.g., curved wall-mounted pipes/bevels whose equator was hit at normal.Z==0, where
@@ -2005,10 +2006,11 @@ public sealed class PlayerPhysics : IPlayerPhysics
 
     /// <summary>
     /// SV_PushEntity: sweep the player's hull along <paramref name="push"/> via <see cref="Api.Trace"/>,
-    /// move to the trace endpoint, dispatch the blocking touch, and report the trace. Returns false only
-    /// when a touch teleported the player (modelled via <see cref="Entity.TeleportTime"/> bumping).
+    /// move to the trace endpoint, dispatch the blocking touch (server-authoritative only, never when
+    /// <paramref name="predicted"/> is true), and report the trace. Returns false only when a touch
+    /// teleported the player (modelled via <see cref="Entity.TeleportTime"/> bumping).
     /// </summary>
-    private static bool PushEntity(Entity player, Vector3 push, bool softCollision, out TraceResult trace)
+    private static bool PushEntity(Entity player, Vector3 push, bool softCollision, bool predicted, out TraceResult trace)
     {
         Vector3 start = player.Origin;
         Vector3 end = start + push;
@@ -2030,7 +2032,10 @@ public sealed class PlayerPhysics : IPlayerPhysics
         player.Origin = trace.EndPos;
 
         // SV_Impact: fire the blocking entity's touch (and the player's), as the slide-move expects.
-        if (trace.Ent is { } hit && !hit.IsFreed)
+        // Authoritative simulation only (!predicted): client prediction replays and speculative verifier
+        // rollouts must never invoke live entity Touch callbacks (e.g. detonating projectiles or triggering
+        // doors/buttons in the live world).
+        if (!predicted && trace.Ent is { } hit && !hit.IsFreed)
         {
             if (player.Touch is { } pt && player.Solid != Solid.Not)
                 pt(player, hit);

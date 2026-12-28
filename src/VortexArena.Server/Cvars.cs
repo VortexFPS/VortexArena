@@ -425,6 +425,7 @@ public static class Cvars
         new("bot_neural_speed_drills", "0", "1 = generated straight/gentle-bend speed drill fixtures for designated S1/S2 hosts; 0 = normal real maps (default)"),
         new("bot_neural_traversal_shadow", "0", "1 = compute proposed traversal gaze/strafe commands for diagnostics without applying them; 0 = disabled (default)"),
         new("bot_neural_safety_verifier", "0", "1 = training-only forward physics trajectory safety verifier near exposed/hazard edges; 0 = disabled (default)"),
+        new("bot_neural_safety_early_ticks", "0", "Training only: override NeuralSafetyVerifier grounded short forecast horizon in 64 Hz ticks (clamped [32, 64]) and extend edge probes; 0 = legacy 32 ticks (default)"),
         new("bot_neural_train_supervision", "0", "1 = training-only StepResult supervision trailer (speed-drill jump opportunities and safety-verifier corrective actions); 0 = disabled (default)"),
         new("bot_neural_hazard_curriculum", "0", "1 = training-only explicit verified hazard-route curriculum (W22-F1) and geometry-derived training map weights (W22-F5); 0 = legacy route sampler (default)"),
         new("bot_neural_climb_recovery", "1", "1 = landing-validated climb-restricted stagnant recovery under pro-strafe traversal (W22-F3a); 0 = disabled"),

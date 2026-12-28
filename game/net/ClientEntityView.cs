@@ -182,11 +182,10 @@ public sealed partial class ClientEntityView : Node
             _attachedDamageMatchStart = _net.MatchStartTime;
         }
 
-        // Interpolate all non-projectile entities on the unified presentation clock (PlayerRenderTime, aliased as
-        // RemoteRenderTime for camera directors) so players, ascending bodies/ghosts, dropped flags/keys/balls,
-        // movers, and gibs glide smoothly between snapshots at full render framerate (including under slowmo).
-        // Projectiles and NadeOrbs still override with raw s.Origin.
-        float renderTime = _net.PlayerRenderTime;
+        // Interpolate all non-projectile entities on the unified presentation clock (RemoteRenderTime == PlayerRenderTime)
+        // so players, camera directors, ascending bodies/ghosts, dropped flags/keys/balls, movers, and gibs stay in
+        // exact phase at full render framerate (including under slowmo). Projectiles and NadeOrbs still override with raw s.Origin.
+        float renderTime = _net.RemoteRenderTime;
         float animationDelta = ClientRenderTime.ScaleDelta((float)delta);
         _iconTime += animationDelta;
 

@@ -828,9 +828,9 @@ public static class Program
                         if (env is null || cfg is null) { SendError(frames, "setstage before hello"); return 2; }
                         if (body.Length < 4) { SendError(frames, "setstage payload too short"); return 2; }
                         int stageNum = BinaryPrimitives.ReadInt32LittleEndian(body);
-                        if (stageNum < 1 || stageNum > 12)
+                        if (stageNum < 1 || stageNum > 14)
                         {
-                            SendError(frames, $"invalid stage {stageNum} (expected 1..12)");
+                            SendError(frames, $"invalid stage {stageNum} (expected 1..14)");
                             return 2;
                         }
                         var nextStage = (CourseGenerator.Stage)stageNum;
@@ -1614,9 +1614,9 @@ public static class Program
               --port N        listen on 127.0.0.1:N (0 = pick one; the chosen port is printed to stdout)
               --agents N      agents in the world (default 8)
               --ticks N       sim ticks per policy step (default 4 = 16 Hz at 64 Hz tickrate)
-              --stage N       curriculum stage 1-12 (flat, corridor, terrain, furniture, weapon-gaps,
+              --stage N       curriculum stage 1-14 (flat, corridor, terrain, furniture, weapon-gaps,
                               real-maps, mandatory transits, trick jumps, combat-traversal, real-ctf,
-                              waypoint-circuits, arrival-hold)
+                              waypoint-circuits, arrival-hold, pathfinding-gauntlet, objective-choice)
               --data DIR      content root for real-map stages (the directory holding maps/)
               --maps A,B,C    stage 6 map list; empty means every installed map. The held-out
                               eval split is removed either way, whatever this says (unless
@@ -1678,7 +1678,7 @@ public static class Program
                         o.AgentsExplicit = true;
                         break;
                     case "--ticks": o.TicksPerStep = Math.Clamp(ParseInt(Next(), 4), 1, 32); break;
-                    case "--stage": o.Stage = Math.Clamp(ParseInt(Next(), 1), 1, 12); break;
+                    case "--stage": o.Stage = Math.Clamp(ParseInt(Next(), 1), 1, 14); break;
                     case "--data": o.DataRoot = Next() ?? ""; break;
                     case "--maps": o.MapList = Next() ?? ""; break;
                     case "--seed": o.Seed = ParseInt(Next(), 1); break;

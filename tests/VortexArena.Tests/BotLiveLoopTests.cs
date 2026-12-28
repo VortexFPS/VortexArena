@@ -830,7 +830,7 @@ public class BotLiveLoopTests
         Assert.Equal(2, world.Bots.Network!.Count);                       // the file's nodes, not an auto-graph
         Assert.Contains("maps/testmap.waypoints", reads);
         Assert.Contains("maps/testmap.waypoints.cache", reads);
-        Assert.Equal(1, reads.FindAll(r => r == "maps/testmap.waypoints").Count); // loaded ONCE
+        Assert.Single(reads, r => r == "maps/testmap.waypoints"); // loaded ONCE
     }
 
     [Fact]

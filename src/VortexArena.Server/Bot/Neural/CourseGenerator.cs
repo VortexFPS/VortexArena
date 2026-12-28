@@ -80,6 +80,8 @@ public static class CourseGenerator
         /// with calibrated smoothness and dwell rewards.
         /// </summary>
         ArrivalHold = 12,
+        PathfindingGauntlet = 13,
+        ObjectiveChoice = 14,
     }
 
     /// <summary>An explicit seamless-portal endpoint spawned after the generated world's normal entities.</summary>
@@ -137,6 +139,7 @@ public static class CourseGenerator
         var rng = new Random(seed);
         return stage switch
         {
+            Stage.PathfindingGauntlet or Stage.ObjectiveChoice => Gauntlet(stage, rng),
             Stage.Flat => Flat(rng),
             Stage.Corridor => Corridor(rng),
             Stage.Terrain => Terrain(rng),
@@ -252,7 +255,7 @@ public static class CourseGenerator
     /// </summary>
     public static Course GenerateIsolated(Stage stage, int seed, int laneCount)
     {
-        if (laneCount <= 1 || stage is not (Stage.WeaponGaps or Stage.Transits or Stage.TrickJumps))
+        if (laneCount <= 1 || stage is not (Stage.WeaponGaps or Stage.Transits or Stage.TrickJumps or Stage.PathfindingGauntlet or Stage.ObjectiveChoice))
         {
             Course single = Generate(stage, seed);
             single.LaneSpawns.Add(single.Spawn);
@@ -293,6 +296,10 @@ public static class CourseGenerator
             Vector3 spawn, target;
             switch (stage)
             {
+                case Stage.PathfindingGauntlet:
+                case Stage.ObjectiveChoice:
+                    BuildGauntletLane(world, stage, laneRng, offset, out spawn, out target);
+                    break;
                 case Stage.WeaponGaps:
                     BuildWeaponGapsLane(world, combined, laneRng, offset, centerLane: true, addPit: false, out spawn, out target);
                     break;
@@ -342,6 +349,37 @@ public static class CourseGenerator
         combined.Spawn = combined.LaneSpawns[0];
         combined.Target = combined.LaneTargets[0];
         return combined;
+    }
+
+    private static Course Gauntlet(Stage stage, Random rng)
+    {
+        var world = new CollisionWorld();
+        BuildGauntletLane(world, stage, rng, Vector3.Zero, out var spawn, out var target);
+        world.BuildGrid();
+        return new Course { World = world, Spawn = spawn, Target = target };
+    }
+
+    // Alternating doors force a detour. A short staircase reaches the objective.
+    // Stage 14 adds a closer point on a disconnected upper deck over the start.
+    private static void BuildGauntletLane(CollisionWorld world, Stage stage, Random rng, Vector3 o,
+        out Vector3 spawn, out Vector3 target)
+    {
+        int side = rng.Next(2) == 0 ? -1 : 1;
+        AddSlab(world, o.X - 960, o.Y - 384, o.X + 960, o.Y + 384, 0);
+        AddPerimeter(world, o.X - 960, o.Y - 384, o.X + 960, o.Y + 384);
+        for (int i = 0; i < 2; i++)
+        {
+            int x = -416 + 576 * i;
+            int y = (i == 0 ? side : -side) * 192;
+            world.AddBrush(Brush.FromBox(o + new Vector3(x, -384, 0), o + new Vector3(x + 48, y - 64, 256), SuperContents.Solid));
+            world.AddBrush(Brush.FromBox(o + new Vector3(x, y + 64, 0), o + new Vector3(x + 48, 384, 256), SuperContents.Solid));
+        }
+        for (int i = 0; i < 4; i++)
+            AddSlab(world, o.X + 384 + 64 * i, o.Y - 384, o.X + (i == 3 ? 960 : 448 + 64 * i), o.Y + 384, 16 * (i + 1));
+        if (stage == Stage.ObjectiveChoice)
+            AddSlab(world, o.X - 928, o.Y - 160, o.X - 544, o.Y + 160, 224);
+        spawn = o + new Vector3(-768, 0, 24);
+        target = o + new Vector3(800, -side * 128, 88);
     }
 
     /// <summary>Stage 1: an open room. The only thing to learn is that moving toward the target pays.</summary>

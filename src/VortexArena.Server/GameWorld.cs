@@ -3730,6 +3730,7 @@ public sealed partial class GameWorld
     /// </summary>
     private void OnEndFrame()
     {
+        Bot.BotTracewalk.EndTickBudget();
         // 0) soft player collision (PORT EXTENSION sv_player_softcollision): every player has moved this tick
         //    — with player-vs-player movement clipping off (PlayerPhysics.PlayerClipFilter), slide any
         //    overlapping bodies apart before the gametype frame reads positions. Skip during countdown/

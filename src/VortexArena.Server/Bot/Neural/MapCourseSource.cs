@@ -57,6 +57,42 @@ public sealed class MapCourseSource
         internal TraceService? WorldTrace;
         /// <summary>Geometry-derived hazard exposure &amp; training weight profile computed once at prepare time (Wave 22 W22-F1/F5).</summary>
         public MapGeometryProfile GeometryProfile;
+        internal HazardIndex? Hazards;
+    }
+
+    // Only resident training maps retain candidates. A profile identifies potential edges,
+    // never proof of exposure: the accepted route must still walk the actual successor chain.
+    internal sealed class HazardIndex
+    {
+        internal readonly List<Vector3> Void = new(), Liquid = new(), Climb = new();
+
+        // Previously reachable goals make good first probes. Still verify each sampled
+        // spawn against the current graph (including any changes to warp registration).
+        internal readonly List<Vector3> ReachableGoals = new();
+        internal readonly Dictionary<HazardRouteCategory, List<Vector3>> VerifiedGoals = new()
+        {
+            [HazardRouteCategory.VoidRim] = new(),
+            [HazardRouteCategory.LiquidRim] = new(),
+            [HazardRouteCategory.ConstrainedClimb] = new(),
+        };
+
+        internal readonly Dictionary<Vector3, Vector3> ClimbStarts = new();
+
+        internal void RememberGoal(Vector3 spawn, Vector3 target, RouteGeometryFlags flags)
+        {
+            if (flags.HasFlag(RouteGeometryFlags.ConstrainedClimb)) ClimbStarts[target] = spawn;
+            foreach (var entry in VerifiedGoals)
+                if (RouteFlagsMatchCategory(flags, entry.Key) && !entry.Value.Contains(target))
+                    entry.Value.Add(target);
+        }
+
+        internal List<Vector3> For(HazardRouteCategory category) => category switch
+        {
+            HazardRouteCategory.VoidRim => Void,
+            HazardRouteCategory.LiquidRim => Liquid,
+            HazardRouteCategory.ConstrainedClimb => Climb,
+            _ => throw new ArgumentOutOfRangeException(nameof(category)),
+        };
     }
 
     /// <summary>Wave 22 W22-F1 explicit verified training route categories (50/20/15/10/5).</summary>
@@ -404,6 +440,7 @@ public sealed class MapCourseSource
             if (_hazardCurriculumEnabled != effective)
             {
                 _hazardCurriculumEnabled = effective;
+                _rotationRemaining = 0;
                 _mapDeckKey = "";
                 _mapDeck.Clear();
                 _mapDeckCursor = 0;
@@ -1038,7 +1075,8 @@ public sealed class MapCourseSource
 
         var surfaces = BspSurfaceBuilder.BuildAll(bsp, maxDop: BakeThreads);
         var worldTrace = new TraceService(built.World);
-        MapGeometryProfile geometryProfile = ComputeGeometryProfile(field, worldTrace);
+        var spawns = HazardCurriculumEnabled ? new HazardIndex() : null;
+        MapGeometryProfile geometryProfile = ComputeGeometryProfile(field, worldTrace, spawns);
         _geometryProfiles[name] = geometryProfile;
 
         sw.Stop();
@@ -1055,6 +1093,7 @@ public sealed class MapCourseSource
             Entities = entities,
             WorldTrace = worldTrace,
             GeometryProfile = geometryProfile,
+            Hazards = spawns,
         };
         _prepared[name] = prepared;
         Touch(name);
@@ -1527,6 +1566,9 @@ public sealed class MapCourseSource
     /// Zero hot-path cost (Wave 22 W22-F1 / W22-F5).
     /// </summary>
     public static MapGeometryProfile ComputeGeometryProfile(NavField field, TraceService? worldTrace = null)
+        => ComputeGeometryProfile(field, worldTrace, null);
+
+    private static MapGeometryProfile ComputeGeometryProfile(NavField field, TraceService? worldTrace, HazardIndex? spawns)
     {
         int w = field.Width, h = field.Height;
         ReadOnlySpan<int> dxs = stackalloc int[] { 1, 1, 0, -1, -1, -1, 0, 1 };
@@ -1670,6 +1712,13 @@ public sealed class MapCourseSource
                     if (spanLava) exposedLava++;
                     if (spanSlime) exposedSlime++;
                     if (spanClimb) climbSpans++;
+                    if (spawns is not null && (spanVoid || spanLava || spanSlime || spanClimb))
+                    {
+                        Vector3 point = new(curPt.X, curPt.Y, floorZ + NavDistanceField.OriginAboveFloor);
+                        if (spanVoid) spawns.Void.Add(point);
+                        if (spanLava || spanSlime) spawns.Liquid.Add(point);
+                        if (spanClimb) spawns.Climb.Add(point);
+                    }
                 }
             }
         }
@@ -1921,34 +1970,30 @@ public sealed class MapCourseSource
         return eligible;
     }
 
-    private bool EnsureMapProfile(string name, out MapGeometryProfile profile)
+    // Keep the prepared field and graph across fresh replay worlds. Store only the name so
+    // eviction by explicit replay tickets always releases the map within the resident limit.
+    private string? _rotationMap;
+    private int _rotationRemaining;
+
+    private PreparedMap? ResidentSupporting(HazardRouteCategory category, PreparedMap? except = null)
     {
-        if (_geometryProfiles.TryGetValue(name, out profile))
-            return true;
-        if (_prepared.TryGetValue(name, out PreparedMap? prep))
+        PreparedMap? candidate = null;
+        for (int i = _residentOrder.Count - 1; i >= 0; i--)
         {
-            profile = prep.GeometryProfile;
-            _geometryProfiles[name] = profile;
-            return true;
+            string name = _residentOrder[i];
+            var map = _prepared[name];
+            if (map == except || !MapSupportsCategory(map, category)
+                || (Only.Length > 0 && !Only.Contains(name, StringComparer.OrdinalIgnoreCase))
+                || !_pool.Contains(name, StringComparer.OrdinalIgnoreCase)) continue;
+            if (map.Hazards?.VerifiedGoals.TryGetValue(category, out var goals) == true && goals.Count > 0)
+                return map;
+            candidate ??= map;
         }
-        NavField? cached = TryReadValidatedCachedFieldForPrescan(name, out TraceService? worldTrace);
-        if (cached is not null)
-        {
-            profile = ComputeGeometryProfile(cached, worldTrace);
-            _geometryProfiles[name] = profile;
-            return true;
-        }
-        profile = default;
-        return false;
+        return candidate;
     }
 
-    /// <summary>
-    /// Wave 22 W22-F1 training-only draw for an explicit verified route category (<c>Ordinary</c>, <c>Long</c>,
-    /// <c>VoidRim</c>, <c>LiquidRim</c>, or <c>ConstrainedClimb</c>). If the scheduled map has zero spans matching
-    /// the requested hazard category, cleanly redraws deterministically from the subset of eligible training maps
-    /// that possess that geometry (never held-out maps) WITHOUT consuming the skipped map's guaranteed minimum
-    /// slot in the ordinary deck, with bounded retries and clean fallback to ordinary.
-    /// </summary>
+    /// <summary>Draw from one weighted map per rotation. A missing hazard can borrow a resident
+    /// map without advancing the deck or evicting the rotation map. Rebuild the world independently.</summary>
     public (PreparedMap Map, Vector3 Spawn, Vector3 Target, NavDistanceField Distance,
         HazardRouteCategory RealizedCategory, RouteGeometryFlags Flags)? NextHazardCurriculumEpisode(
         Random rng,
@@ -1956,128 +2001,104 @@ public sealed class MapCourseSource
         float minRouteLength = 700f,
         float maxRouteLength = float.PositiveInfinity,
         float maxStepUp = float.PositiveInfinity,
-        bool recordStats = true)
+        bool recordStats = true, int episodesPerMap = 1)
     {
         if (IncludesHeldOutForEval)
             throw new InvalidOperationException("Wave 22 hazard curriculum cannot run on held-out eval sources.");
 
-        if (requestedCategory == HazardRouteCategory.Ordinary)
-        {
-            var ord = NextEpisode(rng, minRouteLength, maxRouteLength, maxStepUp);
-            if (ord is null) return null;
-            TraceService wt = ord.Value.Map.WorldTrace ??= new TraceService(ord.Value.Map.World);
-            RouteGeometryFlags ordFlags = AnalyzeRouteGeometry(ord.Value.Map.Field, ord.Value.Distance, ord.Value.Spawn, wt);
-            if (recordStats)
-                RecordHazardCurriculumDraw(HazardRouteCategory.Ordinary, HazardRouteCategory.Ordinary, ordFlags);
-            return (ord.Value.Map, ord.Value.Spawn, ord.Value.Target, ord.Value.Distance, HazardRouteCategory.Ordinary, ordFlags);
-        }
+        PreparedMap? map = null;
+        if (episodesPerMap > 1 && _rotationRemaining > 0 && _rotationMap is not null
+            && (Only.Length == 0 || Only.Contains(_rotationMap, StringComparer.OrdinalIgnoreCase)))
+            _prepared.TryGetValue(_rotationMap, out map);
 
-        if (requestedCategory == HazardRouteCategory.Long)
+        if (map is null)
         {
-            var longDraw = NextEpisode(rng, MathF.Max(minRouteLength, 4000f), maxRouteLength, maxStepUp)
-                ?? NextEpisode(rng, MathF.Max(minRouteLength, 2500f), maxRouteLength, maxStepUp);
-            if (longDraw is not null)
+            _rotationRemaining = 0;
+            string? name = PeekScheduledMap(rng);
+            if (name is null) return null;
+            // Do not consume a nonmatching map's guaranteed ordinary slot for a cached redraw.
+            if (_geometryProfiles.TryGetValue(name, out var scheduled)
+                && !ProfileSupportsCategory(scheduled, requestedCategory))
             {
-                TraceService wt = longDraw.Value.Map.WorldTrace ??= new TraceService(longDraw.Value.Map.World);
-                RouteGeometryFlags lf = AnalyzeRouteGeometry(longDraw.Value.Map.Field, longDraw.Value.Distance, longDraw.Value.Spawn, wt);
-                if (recordStats)
-                    RecordHazardCurriculumDraw(HazardRouteCategory.Long, HazardRouteCategory.Long, lf);
-                return (longDraw.Value.Map, longDraw.Value.Spawn, longDraw.Value.Target, longDraw.Value.Distance, HazardRouteCategory.Long, lf);
-            }
-
-            var longFallback = NextEpisode(rng, minRouteLength, maxRouteLength, maxStepUp);
-            if (longFallback is null) return null;
-            TraceService fwt = longFallback.Value.Map.WorldTrace ??= new TraceService(longFallback.Value.Map.World);
-            RouteGeometryFlags fFlags = AnalyzeRouteGeometry(longFallback.Value.Map.Field, longFallback.Value.Distance, longFallback.Value.Spawn, fwt);
-            if (recordStats)
-                RecordHazardCurriculumDraw(HazardRouteCategory.Long, HazardRouteCategory.Ordinary, fFlags, fellBackToOrdinary: true);
-            return (longFallback.Value.Map, longFallback.Value.Spawn, longFallback.Value.Target, longFallback.Value.Distance, HazardRouteCategory.Ordinary, fFlags);
-        }
-
-        // Hazard / constrained-climb verified draw: PEEK the scheduled ordinary deck without consuming its slot
-        // so cross-map redraws NEVER steal a non-matching map's guaranteed minimum slot in the ordinary deck.
-        string? initialName = PeekScheduledMap(rng);
-        var candidateMaps = new List<string>(8);
-        bool initialSupported = initialName is not null
-            && EnsureMapProfile(initialName, out MapGeometryProfile initialProf)
-            && ProfileSupportsCategory(in initialProf, requestedCategory);
-
-        if (initialSupported)
-        {
-            candidateMaps.Add(initialName!);
-            IReadOnlyList<string> eligible = GetEligibleMapsForCategory(requestedCategory, rng);
-            if (eligible.Count > 1)
-            {
-                int startIdx = rng.Next(eligible.Count);
-                int added = 0;
-                for (int i = 0; i < eligible.Count && added < 5; i++)
+                map = ResidentSupporting(requestedCategory);
+                // This is a rotation boundary. If the last supporting map was evicted,
+                // permit one replacement without spending the skipped ordinary slot.
+                if (map is null && _residentOrder.Count > 0)
                 {
-                    string m = eligible[(startIdx + i) % eligible.Count];
-                    if (m.Equals(initialName, StringComparison.OrdinalIgnoreCase)) continue;
-                    candidateMaps.Add(m);
-                    added++;
-                }
-            }
-        }
-        else
-        {
-            IReadOnlyList<string> eligible = GetEligibleMapsForCategory(requestedCategory, rng);
-            if (eligible.Count > 0)
-            {
-                _crossMapRedraws++;
-                int startIdx = rng.Next(eligible.Count);
-                int maxToTry = Math.Min(eligible.Count, 8);
-                for (int i = 0; i < maxToTry; i++)
-                    candidateMaps.Add(eligible[(startIdx + i) % eligible.Count]);
-            }
-        }
-
-        for (int mi = 0; mi < candidateMaps.Count; mi++)
-        {
-            PreparedMap? map = Prepare(candidateMaps[mi]);
-            if (map is null || !MapSupportsCategory(map, requestedCategory))
-                continue;
-
-            var matched = TryDrawVerifiedCategoryRouteOn(
-                map, requestedCategory, rng, minRouteLength, maxRouteLength, maxStepUp,
-                maxTargetAttempts: 20, maxSpawnPicks: 28, destDistBuffer: null, destNextBuffer: null);
-            if (matched is not null)
-            {
-                // Only advance the ordinary deck when the peeked map itself served the episode (not a cross-map redraw).
-                if (initialSupported && mi == 0)
-                {
-                    if (_mapDeckCursor < _mapDeck.Count
-                        && _mapDeck[_mapDeckCursor].Equals(initialName, StringComparison.OrdinalIgnoreCase))
+                    var eligible = GetEligibleMapsForCategory(requestedCategory);
+                    if (eligible.Count > 0)
                     {
-                        _mapDeckCursor++;
+                        map = Prepare(eligible[rng.Next(eligible.Count)]);
+                        _rotationMap = map?.Name;
+                        _rotationRemaining = episodesPerMap;
                     }
                 }
-                else if (initialSupported && mi > 0)
-                {
-                    _crossMapRedraws++;
-                }
+            }
 
+            if (map is null)
+            {
+                // Start a cold pool with coverage for scarce liquid routes when available.
+                // Swap within the shuffled deck, retaining every map's weighted quota.
+                if (_residentOrder.Count == 0 && episodesPerMap > 1)
+                {
+                    for (int i = _mapDeckCursor; i < _mapDeck.Count; i++)
+                    {
+                        if (!_geometryProfiles.TryGetValue(_mapDeck[i], out var p)
+                            || p.LavaFraction + p.SlimeFraction < 0.005f || !p.HasVoidRim || !p.HasConstrainedClimb) continue;
+                        (_mapDeck[i], _mapDeck[_mapDeckCursor]) = (_mapDeck[_mapDeckCursor], _mapDeck[i]);
+                        break;
+                    }
+                }
+                map = Prepare(_mapDeck[_mapDeckCursor++]);
+                _rotationMap = map?.Name;
+                _rotationRemaining = episodesPerMap;
+            }
+            else
+                _crossMapRedraws++;
+        }
+        if (_rotationRemaining > 0) _rotationRemaining--;
+        if (map is not null && requestedCategory is HazardRouteCategory.VoidRim
+            or HazardRouteCategory.LiquidRim or HazardRouteCategory.ConstrainedClimb)
+        {
+            // A profile only promises candidate spans. Prefer a proven resident
+            // route when the rotation map has not yielded one yet.
+            bool supported = MapSupportsCategory(map, requestedCategory);
+            if ((!supported || map.Hazards?.VerifiedGoals[requestedCategory].Count == 0)
+                && ResidentSupporting(requestedCategory, map) is { } alternate
+                && (!supported || alternate.Hazards?.VerifiedGoals[requestedCategory].Count > 0))
+            {
+                map = alternate;
+                _crossMapRedraws++;
+            }
+        }
+
+        if (map is not null)
+        {
+            Touch(map.Name);
+            var route = NextHazardCategoryRouteOn(map, requestedCategory, rng, minRouteLength,
+                maxRouteLength, maxStepUp, recordStats: recordStats);
+            if (route is { } r)
+            {
                 RelaxedDraws[0]++;
                 LastDrawFilterTier = 0;
                 NextRouteId++;
-                MapDrawCounts.TryGetValue(map.Name, out int c);
-                MapDrawCounts[map.Name] = c + 1;
-                if (recordStats)
-                    RecordHazardCurriculumDraw(requestedCategory, requestedCategory, matched.Value.Flags);
-                return (map, matched.Value.Spawn, matched.Value.Target, matched.Value.Distance,
-                    requestedCategory, matched.Value.Flags);
+                MapDrawCounts.TryGetValue(map.Name, out int count);
+                MapDrawCounts[map.Name] = count + 1;
+                return (map, r.Spawn, r.Target, r.Distance, r.RealizedCategory, r.Flags);
             }
         }
 
-        // Bounded retries exhausted -> clean fallback to ordinary route (which honors the ordinary deck slot).
+        // A map with no valid ordinary pair ends the rotation. Preserve the existing
+        // relaxation tiers for genuinely unusable maps, never for an unmet hazard request.
         var fallback = NextEpisode(rng, minRouteLength, maxRouteLength, maxStepUp);
-        if (fallback is null) return null;
-        TraceService fbWt = fallback.Value.Map.WorldTrace ??= new TraceService(fallback.Value.Map.World);
-        RouteGeometryFlags fbFlags = AnalyzeRouteGeometry(fallback.Value.Map.Field, fallback.Value.Distance, fallback.Value.Spawn, fbWt);
+        if (fallback is not { } f) return null;
+        _rotationMap = f.Map.Name;
+        _rotationRemaining = episodesPerMap - 1;
+        var flags = AnalyzeRouteGeometry(f.Map.Field, f.Distance, f.Spawn, f.Map.WorldTrace);
         if (recordStats)
-            RecordHazardCurriculumDraw(requestedCategory, HazardRouteCategory.Ordinary, fbFlags, fellBackToOrdinary: true);
-        return (fallback.Value.Map, fallback.Value.Spawn, fallback.Value.Target, fallback.Value.Distance,
-            HazardRouteCategory.Ordinary, fbFlags);
+            RecordHazardCurriculumDraw(requestedCategory, HazardRouteCategory.Ordinary, flags,
+                fellBackToOrdinary: requestedCategory != HazardRouteCategory.Ordinary);
+        return (f.Map, f.Spawn, f.Target, f.Distance, HazardRouteCategory.Ordinary, flags);
     }
 
     /// <summary>
@@ -2104,11 +2125,17 @@ public sealed class MapCourseSource
 
         if (requestedCategory == HazardRouteCategory.Long)
         {
-            var longDraw = NextRouteOn(map, rng, MathF.Max(minRouteLength, 4000f), maxRouteLength, maxStepUp, destDistBuffer, destNextBuffer)
-                ?? NextRouteOn(map, rng, MathF.Max(minRouteLength, 2500f), maxRouteLength, maxStepUp, destDistBuffer, destNextBuffer);
+            // Stage 11 caps a first leg at 2600. Never flood (or draw more maps)
+            // for an impossible 4000..2600 range.
+            var longDraw = maxRouteLength >= 4000f
+                ? TryRouteOn(map, rng, MathF.Max(minRouteLength, 4000f), maxRouteLength, maxStepUp, destDistBuffer, destNextBuffer, 2)
+                : null;
+            if (longDraw is null && maxRouteLength >= 2500f)
+                longDraw = TryRouteOn(map, rng, MathF.Max(minRouteLength, 2500f), maxRouteLength, maxStepUp, destDistBuffer, destNextBuffer, 2);
             if (longDraw is not null)
             {
                 RouteGeometryFlags lf = AnalyzeRouteGeometry(map.Field, longDraw.Value.Distance, longDraw.Value.Spawn, wt);
+                map.Hazards?.RememberGoal(longDraw.Value.Spawn, longDraw.Value.Target, lf);
                 if (recordStats) RecordHazardCurriculumDraw(HazardRouteCategory.Long, HazardRouteCategory.Long, lf);
                 return (longDraw.Value.Spawn, longDraw.Value.Target, longDraw.Value.Distance, HazardRouteCategory.Long, lf);
             }
@@ -2119,7 +2146,7 @@ public sealed class MapCourseSource
             {
                 var matched = TryDrawVerifiedCategoryRouteOn(
                     map, requestedCategory, rng, minRouteLength, maxRouteLength, maxStepUp,
-                    maxTargetAttempts: 16, maxSpawnPicks: 24, destDistBuffer, destNextBuffer);
+                    destDistBuffer, destNextBuffer);
                 if (matched is not null)
                 {
                     if (recordStats) RecordHazardCurriculumDraw(requestedCategory, requestedCategory, matched.Value.Flags);
@@ -2128,12 +2155,30 @@ public sealed class MapCourseSource
             }
         }
 
-        var ord = NextRouteOn(map, rng, minRouteLength, maxRouteLength, maxStepUp, destDistBuffer, destNextBuffer);
+        var ord = TryRouteOn(map, rng, minRouteLength, maxRouteLength, maxStepUp, destDistBuffer, destNextBuffer, 4);
         if (ord is null) return null;
         RouteGeometryFlags of = AnalyzeRouteGeometry(map.Field, ord.Value.Distance, ord.Value.Spawn, wt);
+        map.Hazards?.RememberGoal(ord.Value.Spawn, ord.Value.Target, of);
         bool fellBack = requestedCategory != HazardRouteCategory.Ordinary;
         if (recordStats) RecordHazardCurriculumDraw(requestedCategory, HazardRouteCategory.Ordinary, of, fellBackToOrdinary: fellBack);
         return (ord.Value.Spawn, ord.Value.Target, ord.Value.Distance, HazardRouteCategory.Ordinary, of);
+    }
+
+    // A candidate adjacent to an upper span can still route around it. Check the
+    // actual successor chain before spending hull traces on an uphill approach.
+    private static bool HasUpcomingClimb(NavDistanceField probe, Vector3 spawn)
+    {
+        if (!probe.TryResolveSpanIndex(spawn, out int from)) return false;
+        for (int hop = 0; hop < 48; hop++)
+        {
+            int to = probe.NextSpanOf(from);
+            if (to < 0) break;
+            if (probe.TryGetSpanEdgeInfo(from, to, out _, out float dz, out bool warp)
+                && !warp && dz > BotNavigation.StepHeight)
+                return true;
+            from = to;
+        }
+        return false;
     }
 
     private (Vector3 Spawn, Vector3 Target, NavDistanceField Distance, RouteGeometryFlags Flags)? TryDrawVerifiedCategoryRouteOn(
@@ -2143,8 +2188,6 @@ public sealed class MapCourseSource
         float minRouteLength,
         float maxRouteLength,
         float maxStepUp,
-        int maxTargetAttempts,
-        int maxSpawnPicks,
         float[]? destDistBuffer,
         int[]? destNextBuffer)
     {
@@ -2153,12 +2196,17 @@ public sealed class MapCourseSource
             return null;
 
         TraceService wt = map.WorldTrace ??= new TraceService(map.World);
-        int targetAttempts = Math.Min(maxTargetAttempts, Math.Max(12, anchorCount));
-        int spawnPicks = Math.Min(maxSpawnPicks, Math.Max(16, anchorCount));
+        if (map.Hazards is null)
+            ComputeGeometryProfile(map.Field, wt, map.Hazards = new HazardIndex());
+        List<Vector3> candidates = map.Hazards.For(category);
+        if (candidates.Count == 0) return null;
 
-        for (int attempt = 0; attempt < targetAttempts; attempt++)
+        var verified = map.Hazards.VerifiedGoals[category];
+        var goals = verified.Count > 0 ? verified : map.Hazards.ReachableGoals;
+        for (int attempt = 0; attempt < 4; attempt++)
         {
-            Vector3 target = map.Anchors[rng.Next(anchorCount)];
+            Vector3 target = attempt == 0 && goals.Count > 0
+                ? goals[rng.Next(goals.Count)] : map.Anchors[rng.Next(anchorCount)];
             if (FiltersEnabled && !TargetIsTouchable(map.Field, target))
             {
                 RejectedUntouchable++;
@@ -2167,11 +2215,26 @@ public sealed class MapCourseSource
             NavDistanceField probe = GetOrBuildDistanceField(map.Field, target, out bool cached);
             if (probe.ReachedSpans < 32) continue;
 
-            for (int pick = 0; pick < spawnPicks; pick++)
+            // Reject unreachable candidates cheaply against the same flood. Also try
+            // ordinary anchors, since a climb can occur midway through a route.
+            bool climb = category == HazardRouteCategory.ConstrainedClimb;
+            int picks = climb ? 128 : 32;
+            for (int pick = 0; pick < picks; pick++)
             {
-                Vector3 spawn = map.Anchors[rng.Next(anchorCount)];
+                Vector3 spawn = pick < picks * 3 / 4 ? candidates[rng.Next(candidates.Count)] : map.Anchors[rng.Next(anchorCount)];
+                // A known uphill approach is a last candidate for this flood. Revalidate
+                // it against current warp edges, route filters and the player hull.
+                if (climb && pick == picks - 1 && map.Hazards.ClimbStarts.TryGetValue(target, out Vector3 known))
+                    spawn = known;
                 float d = probe.DistanceAt(spawn);
                 if (d >= NavDistanceField.Unreachable || d < minRouteLength || d > maxRouteLength)
+                    continue;
+                if (climb && pick < picks - 1 && !HasUpcomingClimb(probe, spawn)) continue;
+                // A standable span at a lip need not clear the whole player hull.
+                // Reject it here, before booting a replay world and redrawing at placement.
+                TraceResult ground = wt.Trace(spawn + Vector3.UnitZ * 8f, SpawnSystem.PlayerMins,
+                    SpawnSystem.PlayerMaxs, spawn - Vector3.UnitZ * 128f, MoveFilter.WorldOnly, null);
+                if (ground.StartSolid || ground.AllSolid || ground.Fraction >= 1f || ground.PlaneNormal.Z <= 0.7f)
                     continue;
                 if (FiltersEnabled)
                 {
@@ -2185,6 +2248,7 @@ public sealed class MapCourseSource
                     continue;
 
                 AcceptedRoutes++;
+                map.Hazards.RememberGoal(spawn, target, flags);
                 return (spawn, target, cached ? probe : probe.DetachCopy(destDistBuffer, destNextBuffer), flags);
             }
         }
@@ -2215,6 +2279,8 @@ public sealed class MapCourseSource
         Random rng, float minRouteLength = 700f, float maxRouteLength = float.PositiveInfinity,
         float maxStepUp = float.PositiveInfinity)
     {
+        // Relaxing shape filters can never make an empty distance interval feasible.
+        if (minRouteLength > maxRouteLength) return null;
         for (int tier = 0; tier < RelaxTiers; tier++)
         {
             var draw = TryDraw(rng, minRouteLength, maxRouteLength,
@@ -2366,7 +2432,14 @@ public sealed class MapCourseSource
         float[]? destDistBuffer = null,
         int[]? destNextBuffer = null)
     {
-        for (int attempt = 0; attempt < 8; attempt++)
+        return TryRouteOn(map, rng, minRouteLength, maxRouteLength, maxStepUp, destDistBuffer, destNextBuffer, 8);
+    }
+
+    private (Vector3 Spawn, Vector3 Target, NavDistanceField Distance)? TryRouteOn(
+        PreparedMap map, Random rng, float minRouteLength, float maxRouteLength, float maxStepUp,
+        float[]? destDistBuffer, int[]? destNextBuffer, int attempts)
+    {
+        for (int attempt = 0; attempt < attempts; attempt++)
         {
             Vector3 target = map.Anchors[rng.Next(map.Anchors.Count)];
             if (FiltersEnabled && !TargetIsTouchable(map.Field, target)) { RejectedUntouchable++; continue; }
@@ -2386,6 +2459,8 @@ public sealed class MapCourseSource
                     if (shape == RouteShapeResult.Exposed) { RejectedExposed++; continue; }
                 }
                 AcceptedRoutes++;
+                if (map.Hazards is { } index && !index.ReachableGoals.Contains(target))
+                    index.ReachableGoals.Add(target);
                 return (spawn, target, cached ? probe : probe.DetachCopy(destDistBuffer, destNextBuffer));
             }
         }

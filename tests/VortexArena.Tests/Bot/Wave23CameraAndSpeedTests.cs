@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Numerics;
 using VortexArena.Common.Framework;
@@ -18,22 +19,59 @@ namespace VortexArena.Tests;
 [Collection("GlobalState")]
 public sealed class Wave23CameraAndSpeedTests(ITestOutputHelper output)
 {
+    private sealed class CameraSample
+    {
+        internal float Time, Pitch, Yaw, Teleport;
+        internal int Pads;
+        internal Vector3 Origin;
+        internal TrainingEnv.MouseHistory Mouse;
+        internal readonly TrainingEnv.SpinWindow Spin = new();
+    }
+
     [Fact]
     public void LiveCtfCamera()
     {
         int ticks = 0, extreme = 0, sky = 0;
-        int matches = 0, bad = 0;
+        int matches = 0, bad = 0, spins = 0;
+        const float dt = 1f / 64f;
+        var history = new Dictionary<BotBrain, CameraSample>();
+        TrainingEnv.MouseMetrics metrics = default;
         new Wave23PathfindingAndDecisionTests(output).RunGauntlet(brain =>
         {
             if (brain is null)
             {
-                output.WriteLine($"ticks={ticks} extreme={extreme} sky={sky}");
+                output.WriteLine($"ticks={ticks} extreme={extreme} sky={sky} spins={spins} " +
+                    $"jerk={metrics.YawRms:F1}/{metrics.PitchRms:F1} " +
+                    $"reversals/s={metrics.YawReversals / (ticks * dt):F2}/{metrics.PitchReversals / (ticks * dt):F2}");
                 matches++;
-                if (extreme * 100 >= ticks || sky != 0) bad++;
-                ticks = extreme = sky = 0;
+                if (extreme * 200 >= ticks || sky != 0 || spins != 0 || metrics.Samples == 0) bad++;
+                ticks = extreme = sky = spins = 0;
+                metrics = default;
+                history.Clear();
                 return;
             }
             float pitch = QMath.NormalizeSignedAngle(brain.Bot.ViewAngles.X);
+            var bot = brain.Bot;
+            if (!history.TryGetValue(brain, out var prev))
+                history.Add(brain, prev = new CameraSample());
+            if (Api.Clock.Time - prev.Time != dt || bot.LastTeleportTime != prev.Teleport
+                || bot.JumpPadCount > prev.Pads || Vector3.DistanceSquared(bot.Origin, prev.Origin) > 256f * 256f)
+            {
+                prev.Spin.SeedAtZero();
+                prev.Mouse = default;
+            }
+            else
+            {
+                float dyaw = TraversalController.WrapAngle180(bot.ViewAngles.Y - prev.Yaw);
+                prev.Mouse.Add(dyaw, pitch - prev.Pitch, dt, ref metrics);
+                if (prev.Spin.AddDelta(dt, dyaw)) spins++;
+            }
+            prev.Yaw = bot.ViewAngles.Y;
+            prev.Pitch = pitch;
+            prev.Origin = bot.Origin;
+            prev.Pads = bot.JumpPadCount;
+            prev.Teleport = bot.LastTeleportTime;
+            prev.Time = Api.Clock.Time;
             ticks++;
             if (MathF.Abs(pitch) > 60f) extreme++;
             if (pitch < -35f && !(brain.LastControlMode == NeuralControlMode.CombatTracking
@@ -49,6 +87,93 @@ public sealed class Wave23CameraAndSpeedTests(ITestOutputHelper output)
         Stage = stage, Agents = 1, Seed = 777, BenchMode = bench, TicksPerStep = 4,
         WeaponChance = 1, PermitFlipChance = 0, AimConstraintChance = 0,
     };
+
+    [Fact]
+    public void WeaponGapsBlasterLaunchNeedsNoJumpButtonOrSkyAim()
+    {
+        var cv = TrainingEnv.ExtraCvars;
+        cv.Clear();
+        cv["bot_neural_traversal_gaze"] = cv["bot_neural_pro_strafe"] = "1";
+        cv["bot_neural_failure_replay"] = "0";
+        cv["bot_neural_expert_aim_ownership"] = "1";
+        var env = new TrainingEnv(Config(CourseGenerator.Stage.WeaponGaps, bench: true));
+        try
+        {
+            float[] obs = new float[608], act = new float[8], reward = new float[1];
+            byte[] done = new byte[1], trunc = new byte[1];
+            act[0] = 1; // Forward
+            act[5] = 1; // Blaster
+            env.Reset(obs);
+            env.ClearTelemetry();
+            bool launched = false;
+            for (int step = 0; step < 80 && done[0] == 0; step++)
+            {
+                act[3] = step == 10 ? 1 : 0;
+                env.Step(act, obs, reward, done, trunc);
+                if (step == 10)
+                    launched = env.AgentPlayer(0).Velocity.Z > 400f;
+            }
+            Assert.True(launched);
+            Assert.Equal(1, env.OutcomeCounts().Arrived);
+            var raw = env.GetRawTelemetry();
+            Assert.Equal(1, raw.CameraAll.PitchDown60Ticks);
+            Assert.Equal(0, raw.AllMouse.SkyTicks);
+            Assert.Equal(0, raw.CameraAll.Spin360Count);
+        }
+        finally { env.Shutdown(); cv.Clear(); }
+    }
+
+    [Theory]
+    [InlineData(CourseGenerator.Stage.RealMaps)]
+    [InlineData(CourseGenerator.Stage.WaypointCircuits)]
+    public void FreshReplayRotatesGeometryOnlyAtDeckBoundaries(CourseGenerator.Stage stage)
+    {
+        var cfg = Config(stage);
+        cfg.DataRoot = Environment.GetEnvironmentVariable("VA_CTF_DATA") ?? TestPaths.Data;
+        if (!Directory.Exists(Path.Combine(cfg.DataRoot, "maps"))) return;
+
+        var cv = TrainingEnv.ExtraCvars;
+        cv.Clear();
+        cv["bot_neural_failure_replay"] = cv["bot_neural_hazard_curriculum"] = "1";
+        cv["bot_neural_map_cache"] = "4";
+        var env = new TrainingEnv(cfg);
+        try
+        {
+            float[] obs = new float[TrainingEnv.ObservationSize];
+            env.Reset(obs);
+            var src = env.MapSource!;
+            var first = env.World!;
+            int preparations = 0;
+            src.Log = line => { if (line.StartsWith("[maps] preparing ", StringComparison.Ordinal)) preparations++; };
+            Assert.Null(src.NextEpisode(new Random(1), 4000f, 2600f));
+            for (int i = 1; i < FailureReplayDeck.DeckSize; ++i)
+            {
+                env.Reset(obs);
+                Assert.NotSame(first, env.World);
+                Assert.Equal(first.MapName, env.World!.MapName);
+                Assert.True(MapCourseSource.RouteFlagsMatchCategory(
+                    env.AgentRouteGeometryFlags(0), env.AgentHazardCategory(0)));
+            }
+            Assert.Equal(0, preparations);
+            long recorded = src.GetHazardCurriculumStats().TotalRealized;
+            if (stage == CourseGenerator.Stage.WaypointCircuits)
+                Assert.InRange(recorded, FailureReplayDeck.OrdinarySlots,
+                    FailureReplayDeck.DeckSize - FailureReplayDeck.HardSlots);
+            else
+                Assert.Equal(FailureReplayDeck.DeckSize, recorded);
+        }
+        finally
+        {
+            env.Shutdown();
+            cv.Clear();
+            if (Api.Services is not null)
+            {
+                Cvars.Set("bot_neural_failure_replay", "0");
+                Cvars.Set("bot_neural_hazard_curriculum", "0");
+                Cvars.Set("bot_neural_map_cache", "32");
+            }
+        }
+    }
 
     [Fact]
     public void CombatPitchDependsOnTargetElevation()

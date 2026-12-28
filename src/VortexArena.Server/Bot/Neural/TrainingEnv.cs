@@ -965,19 +965,14 @@ public sealed partial class TrainingEnv
                 m => string.Equals(m, _currentMap.Name, StringComparison.OrdinalIgnoreCase)));
 
         // Wave 22 W22-F1 (training-only, strictly OFF in BenchMode & eval and when cvar=0):
-        // Roll the explicit route category BEFORE deciding O2 world reuse so VoidRim / LiquidRim /
-        // ConstrainedClimb requests cleanly switch off a map that has zero spans of that geometry.
+        // Missing geometry falls back locally until the next scheduled rotation.
         _episodeHazardCategory = MapCourseSource.HazardRouteCategory.Ordinary;
         _episodeRealizedHazardCategory = MapCourseSource.HazardRouteCategory.Ordinary;
         _episodeRouteGeometryFlags = MapCourseSource.RouteGeometryFlags.None;
         bool useW22StageCurriculum = hazardCurriculum
             && _cfg.Stage is CourseGenerator.Stage.RealMaps or CourseGenerator.Stage.WaypointCircuits;
         if (useW22StageCurriculum)
-        {
             _episodeHazardCategory = MapCourseSource.SampleHazardRouteCategory(EpisodeDrawRng);
-            if (canReuse && _currentMap is not null && !_mapSource.MapSupportsCategory(_currentMap, _episodeHazardCategory))
-                canReuse = false;
-        }
 
         if (canReuse && TryReuseCurrentRealMap(observations))
             return;
@@ -1014,13 +1009,10 @@ public sealed partial class TrainingEnv
             (MapCourseSource.PreparedMap Map, Vector3 Spawn, Vector3 Target, NavDistanceField Distance)? draw = null;
             if (useW22StageCurriculum)
             {
-                // Stage 11 builds a final multi-leg circuit in SetupStage11CircuitAgent after world boot;
-                // defer stats recording there so exposure counters match the final realized circuit 100%
-                // instead of recording only the provisional single leg here.
-                bool deferStatsForS11 = _cfg.Stage == CourseGenerator.Stage.WaypointCircuits;
+                // Count only settled routes, after placement retries and final circuit construction.
                 var w22Draw = _mapSource.NextHazardCurriculumEpisode(
                     drawRng, _episodeHazardCategory, minRoute, maxRoute, maxStepUp,
-                    recordStats: !deferStatsForS11);
+                    recordStats: false);
                 if (w22Draw is not null)
                 {
                     _episodeRealizedHazardCategory = w22Draw.Value.RealizedCategory;
@@ -1367,8 +1359,10 @@ public sealed partial class TrainingEnv
         int agentIndex, bool useSharedEpisodeRoute, float[]? distBuf, int[]? nextBuf,
         out S6RouteMixKind s6Mix,
         out MapCourseSource.HazardRouteCategory hazardCategory,
-        out MapCourseSource.RouteGeometryFlags routeFlags)
+        out MapCourseSource.RouteGeometryFlags routeFlags,
+        out MapCourseSource.HazardRouteCategory requestedCategory)
     {
+        requestedCategory = _episodeHazardCategory;
         s6Mix = S6RouteMixKind.Ordinary;
         hazardCategory = MapCourseSource.HazardRouteCategory.Ordinary;
         routeFlags = MapCourseSource.RouteGeometryFlags.None;
@@ -1400,8 +1394,9 @@ public sealed partial class TrainingEnv
                     ? _episodeHazardCategory
                     : MapCourseSource.SampleHazardRouteCategory(rng),
             };
+            requestedCategory = reqCat;
             var w22Draw = _mapSource.NextHazardCategoryRouteOn(
-                _currentMap, reqCat, rng, minRoute, maxRoute, maxStepUp, distBuf, nextBuf, recordStats: true);
+                _currentMap, reqCat, rng, minRoute, maxRoute, maxStepUp, distBuf, nextBuf, recordStats: false);
             if (w22Draw is not null)
             {
                 hazardCategory = w22Draw.Value.RealizedCategory;
@@ -1469,7 +1464,7 @@ public sealed partial class TrainingEnv
 
     private (Vector3 Spawn, Vector3 Target, NavDistanceField Distance) DrawAgentRoute(
         int agentIndex, bool useSharedEpisodeRoute, float[]? distBuf, int[]? nextBuf)
-        => DrawAgentRoute(agentIndex, useSharedEpisodeRoute, distBuf, nextBuf, out _, out _, out _);
+        => DrawAgentRoute(agentIndex, useSharedEpisodeRoute, distBuf, nextBuf, out _, out _, out _, out _);
 
     private Agent SpawnAgent(int index)
     {
@@ -1518,7 +1513,8 @@ public sealed partial class TrainingEnv
             a.Index, useSharedEpisodeRoute, a.DistBuffer, a.NextBuffer,
             out S6RouteMixKind s6Mix,
             out MapCourseSource.HazardRouteCategory hazardCat,
-            out MapCourseSource.RouteGeometryFlags routeFlags);
+            out MapCourseSource.RouteGeometryFlags routeFlags, out a.RequestedHazardCategory);
+        a.PendingHazardStatRecord = _cfg.Stage == CourseGenerator.Stage.RealMaps && HazardCurriculumActive;
         a.Spawn = spawn;
         a.Target = target;
         a.Distance = dist;
@@ -1782,6 +1778,18 @@ public sealed partial class TrainingEnv
         if (a.PendingHazardStatRecord && _mapSource is not null)
         {
             a.PendingHazardStatRecord = false;
+            if (_cfg.Stage == CourseGenerator.Stage.RealMaps)
+            {
+                // Warps register at boot and the hull may settle on a different span.
+                a.RouteGeometryFlags = MapCourseSource.AnalyzeRouteGeometry(
+                    _field, a.Distance!, a.Player.Origin, _currentMap!.WorldTrace, _features);
+                if (!MapCourseSource.RouteFlagsMatchCategory(a.RouteGeometryFlags, a.HazardCategory))
+                {
+                    a.HazardCategory = MapCourseSource.HazardRouteCategory.Ordinary;
+                    a.S6RouteKind = S6RouteMixKind.Ordinary;
+                }
+                a.HazardFellBackToOrdinary = a.HazardCategory != a.RequestedHazardCategory;
+            }
             _mapSource.RecordHazardCurriculumDraw(
                 a.RequestedHazardCategory,
                 a.HazardCategory,
@@ -2007,6 +2015,9 @@ public sealed partial class TrainingEnv
             CorridorB = a.CorridorFar,
             Urgency = a.Urgency,
             WeaponMovementAllowed = permit,
+            WeaponGapLaunch = _cfg.Stage == CourseGenerator.Stage.WeaponGaps && a.Player.OnGround
+                && Vector3.DistanceSquared(a.Player.Origin, a.Spawn)
+                    < CourseGenerator.WeaponLaunchHalfExtent * CourseGenerator.WeaponLaunchHalfExtent,
             PrecisionLaunch = a.EpisodeSpeedDrill || _cfg.Stage == CourseGenerator.Stage.TrickJumps,
             AimRequired = a.AimConstraint,
             RequiredAimAngles = a.AimTarget,

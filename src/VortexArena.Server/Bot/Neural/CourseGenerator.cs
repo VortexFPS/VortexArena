@@ -585,6 +585,8 @@ public static class CourseGenerator
         return c;
     }
 
+    internal const float WeaponLaunchHalfExtent = 320f;
+
     private static void BuildWeaponGapsLane(CollisionWorld world, Course c, Random rng, Vector3 offset,
         bool centerLane, bool addPit, out Vector3 spawn, out Vector3 target)
     {
@@ -600,7 +602,7 @@ public static class CourseGenerator
             _ => Vector3.UnitX,
         };
 
-        const float startHalf = 320f;
+        const float startHalf = WeaponLaunchHalfExtent;
         bool wideGap = rng.Next(2) == 0;
         if (centerLane)
         {

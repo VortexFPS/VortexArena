@@ -54,6 +54,7 @@ public struct TraversalState
     // OwnerMode still arbitrates movement masks and required-jump exemptions.
     // Only a verified firing window can redirect the camera.
     public bool WeaponCameraActive;
+    public bool GroundedFloorShot;
     public int SlowWeaponDecisions;
     public bool WeaponStalled;
     public bool ChainHop;
@@ -265,6 +266,7 @@ public static class TraversalController
         using var _prof = Prof.Sample(ProfScopeName);
 
         state.WeaponCameraActive = false;
+        state.GroundedFloorShot = false;
         state.ChainHop = false;
         state.PrecisionLaunch = intent.PrecisionLaunch;
         state.SmoothAimConstraint = intent.SmoothAimConstraint;
@@ -349,11 +351,14 @@ public static class TraversalController
             if (firingMovement && intent.WeaponFireReady)
                 state.WeaponUntil = MathF.Max(state.WeaponUntil, now + WeaponPostFireRecoverySeconds);
 
-            validatedGapApproach = IsValidatedWeaponGapApproach(bot, in intent, field);
+            bool floorShot = intent.WeaponGapLaunch && bot.OnGround && action.Attack1
+                && (ReferenceEquals(actualEquipped, NeuralObservation.MovementWeaponAt(0))
+                    || ReferenceEquals(actualEquipped, NeuralObservation.MovementWeaponAt(2)));
+            validatedGapApproach = intent.WeaponGapLaunch || IsValidatedWeaponGapApproach(bot, in intent, field);
             state.WeaponCameraActive = validatedGapApproach && holdingMovementWeapon
                 && !genuineSwitch && firingMovement && intent.WeaponFireReady && !intent.WeaponSwitchPending
                 && Inventory.ClientHasWeapon(bot, actualEquipped, andAmmo: true, complain: false)
-                && (action.Jump || intent.EffectiveJumpHeld) && forwardSpeed >= 96f
+                && (action.Jump || intent.EffectiveJumpHeld || floorShot) && forwardSpeed >= 96f
                 && !intent.DetourActive && !intent.StopAtGoal && bot.WaterLevel == 0
                 && bot.LadderEntity is null && !bot.UsingJetpack && !impulseVeto
                 && field != null && field.TrySampleBelow(bot.Origin, out FloorSpan floor)
@@ -361,6 +366,7 @@ public static class TraversalController
                 && bot.Origin.Z - floor.FloorZ < 72f
                 && IsSafeCorridorSample(field, bot.Origin.X - 32f * routeDir.X,
                     bot.Origin.Y - 32f * routeDir.Y, floor.FloorZ, bot.Maxs.Z - bot.Mins.Z, out _);
+            state.GroundedFloorShot = state.WeaponCameraActive && floorShot;
             weaponMovementMask = genuineSwitch
                 || firingMovement
                 || intent.WeaponCommitActive
@@ -439,9 +445,10 @@ public static class TraversalController
         }
         else if (state.WeaponCameraActive)
         {
-            // Quake pitch is positive down. Aim at the launch surface behind the feet.
-            state.TargetYaw = WrapAngle360(routeYaw + 180f);
-            state.TargetPitch = 58f;
+            // A grounded blaster launch can be the jump itself. The attack is consumed on
+            // this tick, so aim straight down without turning the camera through a half-spin.
+            state.TargetYaw = state.GroundedFloorShot ? curYaw : WrapAngle360(routeYaw + 180f);
+            state.TargetPitch = state.GroundedFloorShot ? 90f : 58f;
         }
         else if (brakingMode)
         {
@@ -831,6 +838,8 @@ public static class TraversalController
 
         float proposedYaw = WrapAngle360(curYaw + dyaw);
         float proposedPitch = Math.Clamp(curPitch + dpitch, -22f, state.WeaponCameraActive ? 58f : 22f);
+        if (state.WeaponCameraActive && state.GroundedFloorShot)
+            proposedPitch = 90f;
         // External damage / forced view changes already outside the band must slew back
         // without a one-frame snap. Neural commands cannot create that initial condition.
         if (curPitch < -22f && curPitch >= -45f && state.InRecovery && state.PrevOwnerMode != TraversalOwnerMode.ExpertCombat)

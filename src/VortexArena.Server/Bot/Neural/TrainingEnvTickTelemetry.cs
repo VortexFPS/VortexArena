@@ -194,7 +194,7 @@ public sealed partial class TrainingEnv
 
     // Preallocated O(1)-amortized 2.0-second sliding-window unwrapped-yaw min/max tracker for spin360_per_min.
     // Zero per-tick heap allocations after Agent construction.
-    private sealed class SpinWindow
+    internal sealed class SpinWindow
     {
         private const int Cap = 512;
         private const int Mask = Cap - 1;

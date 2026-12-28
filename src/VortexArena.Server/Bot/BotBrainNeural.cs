@@ -1183,6 +1183,23 @@ public sealed partial class BotBrain
         return back;
     }
 
+    private Vector3 _combatAimTarget;
+    private float _combatYawRate, _combatPitchRate;
+
+    // Keep expert target selection and the final-view fire gate. Apply the turn across
+    // all simulation ticks instead of snapping to each new enemy on a decision tick.
+    private Vector3 AdvanceLiveCombatView(Vector3 view, float dt)
+    {
+        float yaw = TraversalController.WrapAngle180(_combatAimTarget.Y - view.Y);
+        float pitch = TraversalController.WrapAngle180(view.X);
+        float target = CombatPitch(Bot, Bot.Enemy, _combatAimTarget.X);
+        view.Y = TraversalController.WrapAngle360(view.Y + TraversalController.AdvanceAxis(
+            yaw, ref _combatYawRate, dt, TraversalController.MaxYawRate, TraversalController.MaxYawAccel, TraversalController.YawGain));
+        view.X = CombatPitch(Bot, Bot.Enemy, pitch + TraversalController.AdvanceAxis(
+            target - pitch, ref _combatPitchRate, dt, TraversalController.MaxPitchRate, TraversalController.MaxPitchAccel, TraversalController.PitchGain));
+        return view;
+    }
+
     private static float CombatPitch(Player bot, Entity? enemy, float pitch)
     {
         Vector3 offset = enemy is { IsFreed: false, DeadState: DeadFlag.No }
@@ -1378,7 +1395,14 @@ public sealed partial class BotBrain
         {
             // Expert owns view angles and combat weapon; turn ONE skill step toward RequiredAimAngles.
             Aim.TurnTowardDesired(intent.RequiredAimAngles, Skill, hasEnemy: true);
-            if (loco.GazeOn)
+            if (loco.LiveGaze)
+            {
+                if (LastControlMode != NeuralControlMode.CombatTracking)
+                    _combatYawRate = _combatPitchRate = 0f;
+                _combatAimTarget = Aim.ViewAngles;
+                Aim.ViewAngles = AdvanceLiveCombatView(preTurnView, dt);
+            }
+            else if (loco.GazeOn)
                 Aim.ViewAngles.X = CombatPitch(bot, enemy, Aim.ViewAngles.X);
             finalViewOverride = Aim.ViewAngles;
             intent.WeaponMovementAllowed = false;

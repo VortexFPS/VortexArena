@@ -1826,7 +1826,7 @@ public sealed partial class TrainingEnv
                     $"Stage 11 failed to construct a verified >=3-leg circuit on map '{map.Name}'");
         }
 
-        if (HazardCurriculumActive && !forcedHardS11 && !a.PendingHazardStatRecord)
+        if (HazardCurriculumActive && !a.PendingHazardStatRecord)
         {
             TraceService wt = map.WorldTrace ??= new TraceService(map.World);
             MapCourseSource.RouteGeometryFlags fbFlags = ComputeCircuitGeometryFlags(map.Field, plan, spawn, wt);
@@ -1834,7 +1834,8 @@ public sealed partial class TrainingEnv
             a.RouteGeometryFlags = fbFlags;
             a.RequestedHazardCategory = _episodeHazardCategory;
             a.HazardFellBackToOrdinary = _episodeHazardCategory != MapCourseSource.HazardRouteCategory.Ordinary;
-            a.PendingHazardStatRecord = true;
+            // Forced replay tickets expose real geometry, but do not request a curriculum draw.
+            a.PendingHazardStatRecord = !forcedHardS11;
         }
 
         a.Plan = plan;
@@ -1858,7 +1859,11 @@ public sealed partial class TrainingEnv
         {
             NavDistanceField? df = plan.FieldAt(i);
             if (df is not null)
-                combined |= MapCourseSource.AnalyzeRouteGeometry(field, df, legStart, worldTrace, _features);
+            {
+                var flags = MapCourseSource.AnalyzeRouteGeometry(field, df, legStart, worldTrace, _features);
+                _currentMap?.Hazards?.RememberGoal(legStart, plan.Legs[i].GoalPos, flags);
+                combined |= flags;
+            }
             legStart = plan.Legs[i].GoalPos;
         }
         return combined;
@@ -1914,7 +1919,9 @@ public sealed partial class TrainingEnv
                         if (d >= minD && d <= maxD && d < NavDistanceField.Unreachable)
                         {
                             plan.AddLeg(new RouteLeg(cand, ArrivalSemantic.PassThrough, AcceptRadius: ArriveRadius), df);
-                            outFlags |= MapCourseSource.AnalyzeRouteGeometry(map.Field, df, cursor, wt, _features);
+                            var nextFlags = MapCourseSource.AnalyzeRouteGeometry(map.Field, df, cursor, wt, _features);
+                            map.Hazards?.RememberGoal(cursor, cand, nextFlags);
+                            outFlags |= nextFlags;
                             cursor = cand;
                             found = true;
                             break;
@@ -1946,9 +1953,11 @@ public sealed partial class TrainingEnv
             }
         }
 
-        // General search on map anchors for a verified core leg matching `category`, then attach remaining legs.
+        // Fresh draws have already spent the bounded search on this map. Only reused
+        // worlds and additional agents need a separate core leg.
+        if (useSharedEpisodeRoute) return false;
         int bOff = ActiveScenarioRng.Next(anchorCount);
-        int maxBChecks = Math.Min(anchorCount, 28);
+        int maxBChecks = Math.Min(anchorCount, 4);
         for (int bi = 0; bi < maxBChecks; bi++)
         {
             Vector3 rawB = map.Anchors[(bOff + bi) % anchorCount];

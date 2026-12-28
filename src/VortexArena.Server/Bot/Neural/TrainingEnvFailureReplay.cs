@@ -481,6 +481,31 @@ public sealed partial class TrainingEnv
             ticketId, (byte)source, requestedSubtype, parentKey, perturbation);
     }
 
+    // Replay always rebuilds the world. Amortize only immutable geometry and the validated
+    // graph across fresh draws; explicit scenario tickets still select their exact map.
+    private const int FreshEpisodesPerMap = FailureReplayDeck.DeckSize;
+
+    // Stratify fresh requests so a short rotation cannot randomly miss rare climbs.
+    // The six hard-only slots use the same 3:2:1 hazard proportions as the full deck.
+    private readonly int[] _freshCategories = Enumerable.Range(0, 20).ToArray();
+    private readonly int[] _hardCategories = Enumerable.Range(14, 6).ToArray();
+    private int _freshRemaining, _hardRemaining;
+
+    private static MapCourseSource.HazardRouteCategory DrawCategory(Random rng, int[] deck, ref int remaining)
+    {
+        if (remaining == 0) remaining = deck.Length;
+        int i = rng.Next(remaining--);
+        (deck[i], deck[remaining]) = (deck[remaining], deck[i]);
+        return deck[remaining] switch
+        {
+            < 10 => MapCourseSource.HazardRouteCategory.Ordinary,
+            < 14 => MapCourseSource.HazardRouteCategory.Long,
+            < 17 => MapCourseSource.HazardRouteCategory.VoidRim,
+            < 19 => MapCourseSource.HazardRouteCategory.LiquidRim,
+            _ => MapCourseSource.HazardRouteCategory.ConstrainedClimb,
+        };
+    }
+
     private void ResetFreshReplayableEpisode(
         Span<float> observations,
         int scenarioSeed,
@@ -529,11 +554,12 @@ public sealed partial class TrainingEnv
                 _episodeHazardCategory = requestedSubtype switch
                 {
                     ReplayHardSubtype.S6LongRoute => MapCourseSource.HazardRouteCategory.Long,
-                    ReplayHardSubtype.S6HazardOrMultiLevel => SampleHazardOnlyCategory(scenarioRng),
-                    _ => MapCourseSource.SampleHazardRouteCategory(scenarioRng),
+                    ReplayHardSubtype.S6HazardOrMultiLevel => DrawCategory(scenarioRng, _hardCategories, ref _hardRemaining),
+                    _ => DrawCategory(scenarioRng, _freshCategories, ref _freshRemaining),
                 };
                 var w22Draw = _mapSource!.NextHazardCurriculumEpisode(
-                    scenarioRng, _episodeHazardCategory, minRoute, maxRoute, maxStepUp, recordStats: true);
+                    scenarioRng, _episodeHazardCategory, minRoute, maxRoute, maxStepUp, recordStats: false,
+                    episodesPerMap: FreshEpisodesPerMap);
                 if (w22Draw is not null)
                 {
                     _episodeRealizedHazardCategory = w22Draw.Value.RealizedCategory;
@@ -578,12 +604,13 @@ public sealed partial class TrainingEnv
             draw = _mapSource!.NextEpisode(scenarioRng, effMin, effMax, maxStepUp);
         }
         else if (_cfg.Stage == CourseGenerator.Stage.WaypointCircuits
-                 && HazardCurriculumActive
-                 && requestedSubtype != ReplayHardSubtype.S11HardCircuit)
+                 && HazardCurriculumActive)
         {
-            _episodeHazardCategory = MapCourseSource.SampleHazardRouteCategory(scenarioRng);
+            if (requestedSubtype != ReplayHardSubtype.S11HardCircuit)
+                _episodeHazardCategory = DrawCategory(scenarioRng, _freshCategories, ref _freshRemaining);
             var w22Draw = _mapSource!.NextHazardCurriculumEpisode(
-                scenarioRng, _episodeHazardCategory, minRoute, maxRoute, maxStepUp, recordStats: false);
+                scenarioRng, _episodeHazardCategory, minRoute, maxRoute, maxStepUp, recordStats: false,
+                episodesPerMap: FreshEpisodesPerMap);
             if (w22Draw is not null)
             {
                 _episodeRealizedHazardCategory = w22Draw.Value.RealizedCategory;

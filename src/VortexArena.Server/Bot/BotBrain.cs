@@ -715,7 +715,16 @@ public sealed partial class BotBrain
                         || (LastControlMode == NeuralControlMode.CombatTracking && IntentOverride is null);
                     Locomotor.AdvanceRepeatTick(bot, Neural?.Field, dt, now, Nav.MaxSpeed, preserveMasked, ref repeat, Neural?.Features);
                     if (Locomotor.GazeOn && LastControlMode == NeuralControlMode.CombatTracking && IntentOverride is null)
-                        repeat.ViewAngles = new(CombatPitch(bot, bot.Enemy, repeat.ViewAngles.X), repeat.ViewAngles.Y, 0f);
+                    {
+                        if (Locomotor.LiveGaze && bot.Enemy is { IsFreed: false, DeadState: DeadFlag.No })
+                        {
+                            repeat.ViewAngles = AdvanceLiveCombatView(repeat.ViewAngles, dt);
+                            if (!_settleGuardEngaged && !_settleRecenterActive && !Locomotor.LastEarlyBrakeActive)
+                                repeat.MoveValues = Locomotor.ProjectLastActionMove(repeat.ViewAngles.Y, Nav.MaxSpeed);
+                        }
+                        else
+                            repeat.ViewAngles = new(CombatPitch(bot, bot.Enemy, repeat.ViewAngles.X), repeat.ViewAngles.Y, 0f);
+                    }
                     if (Locomotor.LastUnsafeHopCancelled)
                     {
                         _jumpTime = float.NegativeInfinity;

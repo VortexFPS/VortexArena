@@ -88,6 +88,9 @@ public struct MoveIntent
     /// </summary>
     public bool WeaponMovementAllowed;
 
+    /// <summary>Generated launch slab with a mandatory weapon crossing, before takeoff.</summary>
+    public bool WeaponGapLaunch;
+
     /// <summary>Mandatory trick launches and dedicated speed drills use full strafe lead and turn gain.</summary>
     public bool PrecisionLaunch;
 

@@ -162,8 +162,8 @@ public sealed partial class TrainingEnv
     private PolicyNetwork? _evalPolicy;
     private NeuralSafetyVerifier? _safetyVerifier;
 
-    /// <summary>Wave 19 W19-B2 optional training-only StepResult supervision trailer magic (<c>"SUP1"</c> LE).</summary>
-    public const uint TrainSupervisionTrailerMagic = 0x31505553u;
+    /// <summary>Wave 20 W20-F1 optional training-only StepResult supervision trailer magic (<c>"SUP2"</c> LE).</summary>
+    public const uint TrainSupervisionTrailerMagic = 0x32505553u;
 
     /// <summary>W19-B2 supervision flag: verified speed-drill jump opportunity at state <c>t</c>.</summary>
     public const byte TrainSupFlagSpeedJumpOpp = 0x01;
@@ -359,6 +359,7 @@ public sealed partial class TrainingEnv
         public SafetyVerificationResult LastSafetyVerification;
         public byte LastTrainSupFlags;
         public byte LastTrainSupMove;
+        public uint LastTrainSupSafeMask;
     }
 
     public const string SingleLearnerObjectiveStageError =
@@ -452,7 +453,7 @@ public sealed partial class TrainingEnv
 
     /// <summary>
     /// Zero-allocation copy of state-<c>t</c> training supervision flags and discrete corrective move indices
-    /// (<c>0..8</c>) for all agents into caller-provided spans (Wave 19 W19-B2).
+    /// (<c>0..8</c>) for all agents into caller-provided spans (Wave 19 W19-B2 compatibility overload).
     /// </summary>
     public void CopyTrainSupervision(Span<byte> flagsOut, Span<byte> moveOut)
     {
@@ -466,6 +467,29 @@ public sealed partial class TrainingEnv
             Agent a = _agents[i];
             flagsOut[i] = a.LastTrainSupFlags;
             moveOut[i] = a.LastTrainSupMove;
+        }
+    }
+
+    /// <summary>
+    /// Zero-allocation copy of state-<c>t</c> training supervision flags, discrete corrective move indices
+    /// (<c>0..8</c>), and 18-bit state-only safe-action masks (<c>0..0x3FFFF</c>) for all agents into
+    /// caller-provided spans (Wave 20 W20-F1 <c>SUP2</c>).
+    /// </summary>
+    public void CopyTrainSupervision(Span<byte> flagsOut, Span<byte> moveOut, Span<uint> safeMaskOut)
+    {
+        int count = _agents.Count;
+        if (flagsOut.Length < count)
+            throw new ArgumentException($"need at least {count} bytes", nameof(flagsOut));
+        if (moveOut.Length < count)
+            throw new ArgumentException($"need at least {count} bytes", nameof(moveOut));
+        if (safeMaskOut.Length < count)
+            throw new ArgumentException($"need at least {count} entries", nameof(safeMaskOut));
+        for (int i = 0; i < count; i++)
+        {
+            Agent a = _agents[i];
+            flagsOut[i] = a.LastTrainSupFlags;
+            moveOut[i] = a.LastTrainSupMove;
+            safeMaskOut[i] = a.LastTrainSupSafeMask;
         }
     }
 
@@ -1626,6 +1650,7 @@ public sealed partial class TrainingEnv
         {
             a.LastTrainSupFlags = 0;
             a.LastTrainSupMove = 0;
+            a.LastTrainSupSafeMask = 0u;
         }
         a.ClosestTargetDist = (a.Player.Origin - a.Target).Length();
         a.EpisodeDwellTakeoffs = 0;
@@ -1892,6 +1917,7 @@ public sealed partial class TrainingEnv
             a.LastSafetyVerification = SafetyVerificationResult.Skipped;
             a.LastTrainSupFlags = 0;
             a.LastTrainSupMove = 0;
+            a.LastTrainSupSafeMask = 0u;
             if (a.Done) continue;
             a.ThinksBeforeStep = a.Loco.ThinkCount;
             a.PrevOrigin = a.Player.Origin;
@@ -1931,6 +1957,7 @@ public sealed partial class TrainingEnv
                 if (sv.Evaluated
                     && sv.ChosenUnsafe
                     && sv.SafeAlternativeFound
+                    && sv.SafeActionMask != 0u
                     && sv.BestAlternative != SafetyAlternativeKind.None
                     && _cfg.Stage != CourseGenerator.Stage.ArrivalHold)
                 {
@@ -1938,6 +1965,7 @@ public sealed partial class TrainingEnv
                     if (sv.CorrectiveJump)
                         a.LastTrainSupFlags |= TrainSupFlagHazardCorrJump;
                     a.LastTrainSupMove = (byte)Math.Clamp((int)sv.CorrectiveMove, 0, ActionSpace.MoveCount - 1);
+                    a.LastTrainSupSafeMask = sv.SafeActionMask & NeuralSafetyVerifier.FullSafeActionMask;
                 }
 
                 if (speedDrillCvar

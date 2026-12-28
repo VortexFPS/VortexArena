@@ -634,9 +634,19 @@ public sealed class CollisionWorld
     private bool _flagsComputed;
     private bool _hasSlickSurfaces;
     private bool _hasLiquidBrushes;
+    private const float LiquidGridDefaultCellSize = 128f;
+    private const int LiquidGridMaxDim = 128;
     private Brush[] _liquidBrushes = Array.Empty<Brush>();
     private Vector3 _liquidMins;
     private Vector3 _liquidMaxs;
+    private float _liquidGridOriginX;
+    private float _liquidGridOriginY;
+    private float _liquidGridInvCell;
+    private int _liquidGridW;
+    private int _liquidGridH;
+    private int[] _liquidGridStarts = Array.Empty<int>();
+    private int[] _liquidGridCounts = Array.Empty<int>();
+    private Brush[] _liquidGridEntries = Array.Empty<Brush>();
     private static long s_nextIdentityId;
     private static long s_nextStaticGeometryVersion;
     private long _identityId;
@@ -827,6 +837,14 @@ public sealed class CollisionWorld
         _liquidBrushes = source._liquidBrushes;
         _liquidMins = source._liquidMins;
         _liquidMaxs = source._liquidMaxs;
+        _liquidGridOriginX = source._liquidGridOriginX;
+        _liquidGridOriginY = source._liquidGridOriginY;
+        _liquidGridInvCell = source._liquidGridInvCell;
+        _liquidGridW = source._liquidGridW;
+        _liquidGridH = source._liquidGridH;
+        _liquidGridStarts = source._liquidGridStarts;
+        _liquidGridCounts = source._liquidGridCounts;
+        _liquidGridEntries = source._liquidGridEntries;
         _bih = source._bih;
         _packedBih = source._packedBih;
         _bihBrushes = source._bihBrushes;
@@ -859,6 +877,8 @@ public sealed class CollisionWorld
     internal CollisionWorld ShareForThread(bool followChunkUpdates)
     {
         BuildBroadphase();
+        if (!_flagsComputed && _chunkSource is null)
+            ComputeBrushFlags();
         return new CollisionWorld(this, followChunkUpdates);
     }
 
@@ -877,6 +897,7 @@ public sealed class CollisionWorld
         _worldMaxs = worldMaxs;
         _boundsComputed = true;
         _flagsComputed = false;
+        ResetLiquidGrid();
         _gridBuilt = false;
         _identityId = System.Threading.Interlocked.Increment(ref s_nextIdentityId);
         System.Threading.Interlocked.Increment(ref _resetEpoch);
@@ -959,10 +980,82 @@ public sealed class CollisionWorld
         }
     }
 
-    /// <summary>Fast liquid-only point contents query against world brushes (avoids walking solid brushes).</summary>
+    /// <summary>Number of cells in the active 2D liquid spatial grid (0 when linear scan is used).</summary>
+    internal int LiquidGridCellCount
+    {
+        get
+        {
+            if (_chunkSource is { } owner) return owner.LiquidGridCellCount;
+            if (!_flagsComputed) ComputeBrushFlags();
+            return _liquidGridStarts.Length;
+        }
+    }
+
+    /// <summary>Fast liquid-only point contents query against world brushes (uses flat 2D XY grid when &gt; 4 liquid brushes).</summary>
     internal int PointLiquidContents(Vector3 point)
     {
         if (_chunkSource is { } owner) return owner.PointLiquidContents(point);
+        if (!_flagsComputed) ComputeBrushFlags();
+        if (!_hasLiquidBrushes && Hulls is null) return 0;
+
+        int contents = 0;
+        Brush[] liquids = _liquidBrushes;
+        if (liquids.Length > 0
+            && point.X >= _liquidMins.X && point.X <= _liquidMaxs.X
+            && point.Y >= _liquidMins.Y && point.Y <= _liquidMaxs.Y
+            && point.Z >= _liquidMins.Z && point.Z <= _liquidMaxs.Z)
+        {
+            Brush[] gridEntries = _liquidGridEntries;
+            if (gridEntries.Length > 0)
+            {
+                int gx = (int)MathF.Floor((point.X - _liquidGridOriginX) * _liquidGridInvCell);
+                int gy = (int)MathF.Floor((point.Y - _liquidGridOriginY) * _liquidGridInvCell);
+                int gw = _liquidGridW;
+                int gh = _liquidGridH;
+                if (gx < 0) gx = 0;
+                else if (gx >= gw) gx = gw - 1;
+                if (gy < 0) gy = 0;
+                else if (gy >= gh) gy = gh - 1;
+
+                int cell = gy * gw + gx;
+                int start = _liquidGridStarts[cell];
+                int end = start + _liquidGridCounts[cell];
+                for (int i = start; i < end; i++)
+                {
+                    Brush b = gridEntries[i];
+                    if (point.X >= b.Mins.X - 1f && point.X <= b.Maxs.X + 1f
+                        && point.Y >= b.Mins.Y - 1f && point.Y <= b.Maxs.Y + 1f
+                        && point.Z >= b.Mins.Z - 1f && point.Z <= b.Maxs.Z + 1f
+                        && b.ContainsPoint(point))
+                    {
+                        contents |= b.Contents & SuperContents.LiquidsMask;
+                    }
+                }
+            }
+            else
+            {
+                for (int i = 0; i < liquids.Length; i++)
+                {
+                    Brush b = liquids[i];
+                    if (point.X >= b.Mins.X - 1f && point.X <= b.Maxs.X + 1f
+                        && point.Y >= b.Mins.Y - 1f && point.Y <= b.Maxs.Y + 1f
+                        && point.Z >= b.Mins.Z - 1f && point.Z <= b.Maxs.Z + 1f
+                        && b.ContainsPoint(point))
+                    {
+                        contents |= b.Contents & SuperContents.LiquidsMask;
+                    }
+                }
+            }
+        }
+        if (Hulls is { } h)
+            contents |= h.PointContents(0, point) & SuperContents.LiquidsMask;
+        return contents;
+    }
+
+    /// <summary>Reference linear-scan liquid contents query used by unit tests to verify 100% spatial-grid parity.</summary>
+    internal int PointLiquidContentsLinearReference(Vector3 point)
+    {
+        if (_chunkSource is { } owner) return owner.PointLiquidContentsLinearReference(point);
         if (!_flagsComputed) ComputeBrushFlags();
         if (!_hasLiquidBrushes && Hulls is null) return 0;
 
@@ -988,6 +1081,131 @@ public sealed class CollisionWorld
         if (Hulls is { } h)
             contents |= h.PointContents(0, point) & SuperContents.LiquidsMask;
         return contents;
+    }
+
+    private void ResetLiquidGrid()
+    {
+        _liquidGridOriginX = 0f;
+        _liquidGridOriginY = 0f;
+        _liquidGridInvCell = 0f;
+        _liquidGridW = 0;
+        _liquidGridH = 0;
+        _liquidGridStarts = Array.Empty<int>();
+        _liquidGridCounts = Array.Empty<int>();
+        _liquidGridEntries = Array.Empty<Brush>();
+    }
+
+    private void BuildLiquidGrid(Brush[] liquids, Vector3 liqMins, Vector3 liqMaxs)
+    {
+        if (liquids.Length <= 4)
+        {
+            ResetLiquidGrid();
+            return;
+        }
+
+        float spanX = liqMaxs.X - liqMins.X;
+        float spanY = liqMaxs.Y - liqMins.Y;
+        if (!float.IsFinite(spanX) || !float.IsFinite(spanY) || spanX < 0f || spanY < 0f)
+        {
+            ResetLiquidGrid();
+            return;
+        }
+
+        float originX = liqMins.X;
+        float originY = liqMins.Y;
+        float maxSpan = MathF.Max(MathF.Max(spanX, spanY), 1f);
+        float cellSize = LiquidGridDefaultCellSize;
+        if (maxSpan > LiquidGridDefaultCellSize * LiquidGridMaxDim)
+            cellSize = maxSpan / LiquidGridMaxDim;
+        float invCell = 1f / cellSize;
+
+        int gridW = Math.Clamp((int)MathF.Floor(spanX * invCell) + 1, 1, LiquidGridMaxDim);
+        int gridH = Math.Clamp((int)MathF.Floor(spanY * invCell) + 1, 1, LiquidGridMaxDim);
+        int cellCount = gridW * gridH;
+
+        var counts = new int[cellCount];
+        int totalEntries = 0;
+
+        for (int i = 0; i < liquids.Length; i++)
+        {
+            Brush b = liquids[i];
+            int x0 = (int)MathF.Floor((b.Mins.X - 1f - originX) * invCell);
+            int x1 = (int)MathF.Floor((b.Maxs.X + 1f - originX) * invCell);
+            int y0 = (int)MathF.Floor((b.Mins.Y - 1f - originY) * invCell);
+            int y1 = (int)MathF.Floor((b.Maxs.Y + 1f - originY) * invCell);
+
+            if (x0 < 0) x0 = 0;
+            else if (x0 >= gridW) x0 = gridW - 1;
+            if (x1 < 0) x1 = 0;
+            else if (x1 >= gridW) x1 = gridW - 1;
+            if (y0 < 0) y0 = 0;
+            else if (y0 >= gridH) y0 = gridH - 1;
+            if (y1 < 0) y1 = 0;
+            else if (y1 >= gridH) y1 = gridH - 1;
+
+            for (int y = y0; y <= y1; y++)
+            {
+                int row = y * gridW;
+                for (int x = x0; x <= x1; x++)
+                {
+                    counts[row + x]++;
+                    totalEntries++;
+                }
+            }
+        }
+
+        if (totalEntries == 0)
+        {
+            ResetLiquidGrid();
+            return;
+        }
+
+        var starts = new int[cellCount];
+        int running = 0;
+        for (int c = 0; c < cellCount; c++)
+        {
+            starts[c] = running;
+            running += counts[c];
+            counts[c] = 0;
+        }
+
+        var entries = new Brush[totalEntries];
+        for (int i = 0; i < liquids.Length; i++)
+        {
+            Brush b = liquids[i];
+            int x0 = (int)MathF.Floor((b.Mins.X - 1f - originX) * invCell);
+            int x1 = (int)MathF.Floor((b.Maxs.X + 1f - originX) * invCell);
+            int y0 = (int)MathF.Floor((b.Mins.Y - 1f - originY) * invCell);
+            int y1 = (int)MathF.Floor((b.Maxs.Y + 1f - originY) * invCell);
+
+            if (x0 < 0) x0 = 0;
+            else if (x0 >= gridW) x0 = gridW - 1;
+            if (x1 < 0) x1 = 0;
+            else if (x1 >= gridW) x1 = gridW - 1;
+            if (y0 < 0) y0 = 0;
+            else if (y0 >= gridH) y0 = gridH - 1;
+            if (y1 < 0) y1 = 0;
+            else if (y1 >= gridH) y1 = gridH - 1;
+
+            for (int y = y0; y <= y1; y++)
+            {
+                int row = y * gridW;
+                for (int x = x0; x <= x1; x++)
+                {
+                    int cell = row + x;
+                    entries[starts[cell] + counts[cell]++] = b;
+                }
+            }
+        }
+
+        _liquidGridOriginX = originX;
+        _liquidGridOriginY = originY;
+        _liquidGridInvCell = invCell;
+        _liquidGridW = gridW;
+        _liquidGridH = gridH;
+        _liquidGridStarts = starts;
+        _liquidGridCounts = counts;
+        _liquidGridEntries = entries;
     }
 
     private void ComputeBrushFlags()
@@ -1067,11 +1285,13 @@ public sealed class CollisionWorld
                 }
             }
         }
+        Brush[] liquids = liquidList is not null ? liquidList.ToArray() : Array.Empty<Brush>();
         _hasSlickSurfaces = slick;
         _hasLiquidBrushes = liquid;
-        _liquidBrushes = liquidList is not null ? liquidList.ToArray() : Array.Empty<Brush>();
+        _liquidBrushes = liquids;
         _liquidMins = liqMin - Vector3.One;
         _liquidMaxs = liqMax + Vector3.One;
+        BuildLiquidGrid(liquids, _liquidMins, _liquidMaxs);
         _flagsComputed = true;
     }
 
@@ -1081,6 +1301,7 @@ public sealed class CollisionWorld
         _gridBuilt = false;
         _boundsComputed = false;
         _flagsComputed = false;
+        ResetLiquidGrid();
         _identityId = System.Threading.Interlocked.Increment(ref s_nextIdentityId);
         long ver = System.Threading.Interlocked.Increment(ref s_nextStaticGeometryVersion);
         System.Threading.Volatile.Write(ref _brushGeometryVersion, ver);
@@ -1097,6 +1318,7 @@ public sealed class CollisionWorld
         _gridBuilt = false;
         _boundsComputed = false;
         _flagsComputed = false;
+        ResetLiquidGrid();
         _identityId = System.Threading.Interlocked.Increment(ref s_nextIdentityId);
         long ver = System.Threading.Interlocked.Increment(ref s_nextStaticGeometryVersion);
         System.Threading.Volatile.Write(ref _brushGeometryVersion, ver);
@@ -1115,6 +1337,7 @@ public sealed class CollisionWorld
         _gridBuilt = false;
         _boundsComputed = false;
         _flagsComputed = false;
+        ResetLiquidGrid();
         _identityId = System.Threading.Interlocked.Increment(ref s_nextIdentityId);
         System.Threading.Interlocked.Increment(ref _resetEpoch);
         long ver = System.Threading.Interlocked.Increment(ref s_nextStaticGeometryVersion);
@@ -1145,6 +1368,7 @@ public sealed class CollisionWorld
             removed.Remove(key);
             _chunkBrushes = removed.Count > 0 ? removed : null;
             _flagsComputed = false;
+            ResetLiquidGrid();
             long remVer = System.Threading.Interlocked.Increment(ref s_nextStaticGeometryVersion);
             System.Threading.Volatile.Write(ref _chunkGeometryVersion, remVer);
             System.Threading.Volatile.Write(ref _staticGeometryVersion, remVer);
@@ -1166,6 +1390,7 @@ public sealed class CollisionWorld
         _chunkWorldSize = chunkWorldSize > 0f ? chunkWorldSize : _chunkWorldSize;
         _chunkBrushes = next;
         _flagsComputed = false;
+        ResetLiquidGrid();
 
         if (_brushes.Count == 0 && (prev is null || prev.Count == 0))
         {
@@ -1189,6 +1414,7 @@ public sealed class CollisionWorld
         _chunkBrushes = null;
         _chunkWorldSize = 0f;
         _flagsComputed = false;
+        ResetLiquidGrid();
         long ver = System.Threading.Interlocked.Increment(ref s_nextStaticGeometryVersion);
         System.Threading.Volatile.Write(ref _chunkGeometryVersion, ver);
         System.Threading.Volatile.Write(ref _staticGeometryVersion, ver);

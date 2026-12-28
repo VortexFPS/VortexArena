@@ -581,6 +581,7 @@ public sealed partial class BotBrain
                     {
                         _jumpTime = float.NegativeInfinity;
                         repeat.ButtonJump = false;
+                        LastInput = repeat;
                     }
                     if (TraversalController.GazeEnabled || TraversalController.ProStrafeEnabled)
                     {

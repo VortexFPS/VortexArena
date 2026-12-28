@@ -33,6 +33,7 @@ public readonly struct SafetyVerificationResult
     public readonly bool Uncertain;
     public readonly byte CorrectiveMove;
     public readonly bool CorrectiveJump;
+    public readonly uint SafeActionMask;
 
     public SafetyVerificationResult(
         bool evaluated,
@@ -43,7 +44,8 @@ public readonly struct SafetyVerificationResult
         float penalty,
         bool uncertain = false,
         byte correctiveMove = 0,
-        bool correctiveJump = false)
+        bool correctiveJump = false,
+        uint safeActionMask = 0u)
     {
         Evaluated = evaluated;
         ChosenUnsafe = chosenUnsafe;
@@ -54,6 +56,7 @@ public readonly struct SafetyVerificationResult
         Uncertain = uncertain;
         CorrectiveMove = correctiveMove;
         CorrectiveJump = correctiveJump;
+        SafeActionMask = safeActionMask;
     }
 
     public static SafetyVerificationResult Skipped => default;
@@ -85,8 +88,20 @@ public sealed class NeuralSafetyVerifier
     /// <summary>Hard cap allowing a full landing support confirmation window after airborne arrival.</summary>
     private const int MaxLandingConfirmTicks = ExtendedForecastTicks + MinSafeSupportedTicks;
 
-    /// <summary>Maximum plausible physical alternatives evaluated when the chosen action is unsafe.</summary>
-    public const int MaxAlternatives = 6;
+    /// <summary>Total fixed discrete state-only (move, jump) candidates evaluated when chosen action is unsafe (9 * 2 = 18).</summary>
+    public const int SafeActionCount = ActionSpace.MoveCount * 2;
+
+    /// <summary>Maximum discrete physical alternatives evaluated when the chosen action is unsafe (Wave 20 W20-F1: full 18-action set).</summary>
+    public const int MaxAlternatives = SafeActionCount;
+
+    /// <summary>All-18-bits valid mask for <see cref="SafetyVerificationResult.SafeActionMask"/> (<c>0x3FFFF</c>).</summary>
+    public const uint FullSafeActionMask = (1u << SafeActionCount) - 1u;
+
+    /// <summary>Maximum predicted touchdown time (s) for near-touchdown airborne safety verification (8 ticks @ 64 Hz).</summary>
+    public const float NearTouchdownMaxSeconds = 0.125f;
+
+    /// <summary>Jump-latch duration in 64 Hz ticks (~0.2 s, matching <see cref="BotBrain"/>) used for near-touchdown airborne rollouts.</summary>
+    private const int AirborneJumpLatchTicks = 13;
 
     /// <summary>Minimum consecutive grounded non-lethal supported ticks required to certify a safe landing.</summary>
     public const int MinSafeSupportedTicks = 8;
@@ -148,8 +163,8 @@ public sealed class NeuralSafetyVerifier
     }
 
     /// <summary>
-    /// Evaluate <paramref name="chosenAction"/> for a grounded training bot near an exposed or hazard edge.
-    /// Allocates 0 bytes on the managed heap and never mutates <paramref name="bot"/> or world state.
+    /// Evaluate <paramref name="chosenAction"/> for a grounded or near-touchdown airborne training bot near an
+    /// exposed or hazard edge. Allocates 0 bytes on the managed heap and never mutates <paramref name="bot"/> or world state.
     /// </summary>
     public SafetyVerificationResult Evaluate(
         Player bot,
@@ -164,7 +179,13 @@ public sealed class NeuralSafetyVerifier
         float worldMinsZ,
         bool isStage12 = false)
     {
-        if (isStage12 || bot.IsDead || bot.Health <= 0f || !bot.OnGround || bot.WaterLevel > 0 || bot.LadderEntity is not null)
+        if (isStage12 || bot.IsDead || bot.Health <= 0f || bot.WaterLevel > 0 || bot.LadderEntity is not null)
+            return SafetyVerificationResult.Skipped;
+        bool nearTouchdownAirborne = !bot.OnGround
+            && observation.Length >= NeuralObservation.Size
+            && observation[NeuralObservation.OffLanding + 0] >= 0.5f
+            && observation[NeuralObservation.OffLanding + 1] <= NearTouchdownMaxSeconds;
+        if (!bot.OnGround && !nearTouchdownAirborne)
             return SafetyVerificationResult.Skipped;
         if (Api.Services is null || (field is null && features is null))
             return SafetyVerificationResult.Skipped;
@@ -176,9 +197,9 @@ public sealed class NeuralSafetyVerifier
         if (features is not null && IsInsideValidatedTransit(bot.Origin, field, features))
             return new SafetyVerificationResult(false, false, suppressedBySafeTransit: true, false, SafetyAlternativeKind.None, 0f);
 
-        // Trigger ONLY when grounded near an exposed/hazard edge:
+        // Trigger ONLY when grounded or near-touchdown airborne near an exposed/hazard edge:
         // (1) any 5x5 patch void/lava cell active, OR (2) projected landing warning active, OR (3) missing floor ahead.
-        if (!IsNearExposedOrHazardEdge(bot, in chosenAction, referenceFrame, observation, field, features))
+        if (!IsNearExposedOrHazardEdge(bot, in chosenAction, referenceFrame, observation, field, features, nearTouchdownAirborne))
             return SafetyVerificationResult.Skipped;
 
         VerificationsRun++;
@@ -193,14 +214,10 @@ public sealed class NeuralSafetyVerifier
             bot,
             chosenMove,
             chosenView,
-            referenceFrame,
             initialJump: chosenAction.Jump,
             crouch: chosenAction.Crouch,
-            brakeMode: false,
             field,
-            route,
             features,
-            maxSpeed,
             worldMinsZ,
             out _);
 
@@ -215,138 +232,75 @@ public sealed class NeuralSafetyVerifier
 
         UnsafeChosenCount++;
 
-        // Chosen action leads to an unrecoverable lethal/void/lava transition.
-        // Evaluate up to 6 plausible discrete physical alternatives (brake, no-jump, left, right, continue, jump),
-        // rolling out each candidate's exact quantized ActionSpace (CorrectiveMove, CorrectiveJump) so no
-        // quantization discrepancy can ever certify an unsafe discrete move.
-        Vector3 baseHeading = ResolveBaseHeading(bot, in chosenAction, referenceFrame);
-        Vector3 leftDir = new(-baseHeading.Y, baseHeading.X, 0f);
-        Vector3 rightDir = new(baseHeading.Y, -baseHeading.X, 0f);
+        // Wave 20 W20-F1: Chosen action leads to an unrecoverable lethal/void/lava transition.
+        // Evaluate the FIXED, STATE-ONLY 18-action candidate set (jump in {false, true}, move in 0..8)
+        // at curView with ZERO dependence on chosenAction so SafeActionMask and (CorrectiveMove, CorrectiveJump)
+        // are 100% bit-identical across every sampled chosenAction on the same physical state.
         Vector3 curView = new(Math.Clamp(bot.ViewAngles.X, -90f, 90f), WrapAngle360(bot.ViewAngles.Y), 0f);
-        Vector3 velXY = new(bot.Velocity.X, bot.Velocity.Y, 0f);
-        bool hasChosenMove = chosenAction.MoveForward != 0f || chosenAction.MoveRight != 0f;
-        byte chosenMoveIdx = hasChosenMove
-            ? ActionSpace.NearestMoveIndexInFrame(chosenAction.MoveForward, chosenAction.MoveRight)
-            : (byte)0;
-
-        SafetyAlternativeKind bestAlt = SafetyAlternativeKind.None;
+        uint safeMask = 0u;
+        bool foundSafe = false;
         byte bestMove = 0;
         bool bestJump = false;
         float bestAltDist = float.MaxValue;
 
-        for (int ci = 0; ci < MaxAlternatives; ci++)
+        for (int j = 0; j < 2; j++)
         {
-            SafetyAlternativeKind kind = ci switch
+            bool altJump = j != 0;
+            int bitBase = altJump ? ActionSpace.MoveCount : 0;
+            for (int m = 0; m < ActionSpace.MoveCount; m++)
             {
-                0 => SafetyAlternativeKind.Brake,
-                1 => SafetyAlternativeKind.NoJump,
-                2 => SafetyAlternativeKind.Left,
-                3 => SafetyAlternativeKind.Right,
-                4 => SafetyAlternativeKind.Continue,
-                _ => SafetyAlternativeKind.Jump,
-            };
-
-            // Avoid duplicating the exact chosen action when testing no-jump / jump.
-            if (kind == SafetyAlternativeKind.NoJump && !chosenAction.Jump)
-                continue;
-            if (kind == SafetyAlternativeKind.Jump && chosenAction.Jump)
-                continue;
-
-            byte candMove;
-            Vector3 altView;
-            bool altJump = false;
-            bool altBrake = false;
-
-            switch (kind)
-            {
-                case SafetyAlternativeKind.Brake:
-                    candMove = velXY.LengthSquared() > 225f
-                        ? ActionSpace.NearestMoveIndex(-velXY, referenceFrame)
-                        : (byte)0;
-                    altView = curView;
-                    altBrake = true;
-                    break;
-                case SafetyAlternativeKind.NoJump:
-                    candMove = chosenMoveIdx;
-                    altView = chosenView;
-                    altJump = false;
-                    break;
-                case SafetyAlternativeKind.Left:
-                    candMove = ActionSpace.NearestMoveIndex(leftDir, referenceFrame);
-                    altView = curView;
-                    break;
-                case SafetyAlternativeKind.Right:
-                    candMove = ActionSpace.NearestMoveIndex(rightDir, referenceFrame);
-                    altView = curView;
-                    break;
-                case SafetyAlternativeKind.Continue:
-                    candMove = ActionSpace.NearestMoveIndex(baseHeading, referenceFrame);
-                    altView = curView;
-                    break;
-                default: // SafetyAlternativeKind.Jump
-                    candMove = hasChosenMove
-                        ? chosenMoveIdx
-                        : ActionSpace.NearestMoveIndex(baseHeading, referenceFrame);
-                    altView = chosenView;
-                    altJump = true;
-                    break;
-            }
-
-            (float qFwd, float qRight) = ActionSpace.MoveComponents(candMove);
-            NeuralAction quantAction = new()
-            {
-                MoveForward = qFwd,
-                MoveRight = qRight,
-                Jump = altJump,
-                WeaponSelect = -1,
-            };
-            Vector3 altMove = ActionSpace.ToMoveValues(in quantAction, referenceFrame, altView.Y, maxSpeed);
-
-            RolloutOutcome altOutcome = RolloutCandidate(
-                bot,
-                altMove,
-                altView,
-                referenceFrame,
-                initialJump: altJump,
-                crouch: false,
-                brakeMode: altBrake,
-                field,
-                route,
-                features,
-                maxSpeed,
-                worldMinsZ,
-                out Vector3 altEndPos);
-
-            if (altOutcome is RolloutOutcome.UnsafeLethal or RolloutOutcome.Uncertain)
-                continue;
-
-            // Verify alternative preserves meaningful route progress (never reward fleeing into an unreachable spot).
-            if (route is not null)
-            {
-                float endDist = route.DistanceAt(altEndPos);
-                if (endDist >= NavDistanceField.Unreachable)
-                    continue;
-                if (startDist < NavDistanceField.Unreachable && endDist > startDist + MaxAlternativeRouteRegression)
-                    continue;
-                if (endDist < bestAltDist)
+                byte candMove = (byte)m;
+                (float qFwd, float qRight) = ActionSpace.MoveComponents(candMove);
+                NeuralAction quantAction = new()
                 {
+                    MoveForward = qFwd,
+                    MoveRight = qRight,
+                    Jump = altJump,
+                    WeaponSelect = -1,
+                };
+                Vector3 altMove = ActionSpace.ToMoveValues(in quantAction, referenceFrame, curView.Y, maxSpeed);
+
+                RolloutOutcome altOutcome = RolloutCandidate(
+                    bot,
+                    altMove,
+                    curView,
+                    initialJump: altJump,
+                    crouch: false,
+                    field,
+                    features,
+                    worldMinsZ,
+                    out Vector3 altEndPos);
+
+                if (altOutcome is not (RolloutOutcome.Safe or RolloutOutcome.SafeTransit))
+                    continue;
+
+                // Verify alternative preserves meaningful route progress (never reward fleeing into an unreachable spot).
+                float endDist = 0f;
+                if (route is not null)
+                {
+                    endDist = route.DistanceAt(altEndPos);
+                    if (endDist >= NavDistanceField.Unreachable)
+                        continue;
+                    if (startDist < NavDistanceField.Unreachable && endDist > startDist + MaxAlternativeRouteRegression)
+                        continue;
+                }
+
+                safeMask |= 1u << (bitBase + m);
+
+                if (!foundSafe || endDist < bestAltDist - 1e-4f)
+                {
+                    foundSafe = true;
                     bestAltDist = endDist;
-                    bestAlt = kind;
                     bestMove = candMove;
                     bestJump = altJump;
                 }
             }
-            else
-            {
-                bestAlt = kind;
-                bestMove = candMove;
-                bestJump = altJump;
-                break;
-            }
         }
 
-        if (bestAlt == SafetyAlternativeKind.None)
+        if (!foundSafe || safeMask == 0u)
             return new SafetyVerificationResult(true, true, false, false, SafetyAlternativeKind.None, 0f);
+
+        SafetyAlternativeKind bestAlt = ClassifyAlternative(bestMove, bestJump, referenceFrame, bot.Velocity);
 
         SafeAlternativeFoundCount++;
         float penalty = chosenAction.Jump ? (BaseUnsafePenalty + UnsafeJumpPenalty) : BaseUnsafePenalty;
@@ -363,7 +317,55 @@ public sealed class NeuralSafetyVerifier
             penalty: penalty,
             uncertain: false,
             correctiveMove: bestMove,
-            correctiveJump: bestJump);
+            correctiveJump: bestJump,
+            safeActionMask: safeMask);
+    }
+
+    private static SafetyAlternativeKind ClassifyAlternative(
+        byte move, bool jump, Vector3 referenceFrame, Vector3 velocity)
+    {
+        if (jump)
+            return SafetyAlternativeKind.Jump;
+        if (move == 0)
+            return SafetyAlternativeKind.Brake;
+
+        float fx = referenceFrame.X, fy = referenceFrame.Y;
+        float flen = MathF.Sqrt(fx * fx + fy * fy);
+        if (flen < 1e-4f) { fx = 1f; fy = 0f; } else { fx /= flen; fy /= flen; }
+
+        (float qFwd, float qRight) = ActionSpace.MoveComponents(move);
+        float wx = fx * qFwd + fy * qRight;
+        float wy = fy * qFwd - fx * qRight;
+        float wLenSq = wx * wx + wy * wy;
+        if (wLenSq < 1e-6f)
+            return SafetyAlternativeKind.Brake;
+        float invW = 1f / MathF.Sqrt(wLenSq);
+        wx *= invW;
+        wy *= invW;
+
+        float vx = velocity.X, vy = velocity.Y;
+        float vLenSq = vx * vx + vy * vy;
+        float hx, hy;
+        if (vLenSq > 400f)
+        {
+            float invV = 1f / MathF.Sqrt(vLenSq);
+            hx = vx * invV;
+            hy = vy * invV;
+        }
+        else
+        {
+            hx = fx;
+            hy = fy;
+        }
+
+        float dot = wx * hx + wy * hy;
+        if (dot < -0.5f)
+            return SafetyAlternativeKind.Brake;
+        if (dot > 0.5f)
+            return SafetyAlternativeKind.Continue;
+
+        float cross = hx * wy - hy * wx;
+        return cross >= 0f ? SafetyAlternativeKind.Left : SafetyAlternativeKind.Right;
     }
 
     private static bool IsNearExposedOrHazardEdge(
@@ -372,7 +374,8 @@ public sealed class NeuralSafetyVerifier
         Vector3 referenceFrame,
         ReadOnlySpan<float> observation,
         NavField? field,
-        MapFeatures? features)
+        MapFeatures? features,
+        bool nearTouchdownAirborne)
     {
         // 1. Check 5x5 local terrain patch void (offset +4) or lava/lethal (offset +5) channels (322..521).
         if (observation.Length >= NeuralObservation.OffPatch + NavField.PatchFloats)
@@ -411,6 +414,8 @@ public sealed class NeuralSafetyVerifier
         // Wave 19 W19-B1: add slope/ramp departure trigger — fast sloped ramp traversal (GroundNormal.Z < 0.995
         // and xySpeed >= 180) or upward grounded velocity (Velocity.Z > 40) extends probes to 192 qu and catches
         // missing floor, void/lethal spans, or sheer drops >= 128 qu ahead (zero heap allocations).
+        // Wave 20 W20-F1: also probe along velocity when moving (>= 60 qu/s) and extend range to 256 qu for
+        // near-touchdown airborne states so cliff approaches remain action-independent.
         float vx = bot.Velocity.X, vy = bot.Velocity.Y;
         float xySpeedSq = vx * vx + vy * vy;
         bool fastSlopeRamp = bot.OnGround
@@ -421,15 +426,15 @@ public sealed class NeuralSafetyVerifier
         bool slopeOrRampDeparture = fastSlopeRamp || upwardRampMomentum;
 
         Vector3 dir = ResolveBaseHeading(bot, in chosenAction, referenceFrame);
-        if (ProbeDirectionForEdgeOrDrop(bot, dir, slopeOrRampDeparture, xySpeedSq, field, features))
+        if (ProbeDirectionForEdgeOrDrop(bot, dir, slopeOrRampDeparture, nearTouchdownAirborne, xySpeedSq, field, features))
             return true;
 
-        if (slopeOrRampDeparture && xySpeedSq >= 180f * 180f)
+        if (xySpeedSq >= 60f * 60f)
         {
             float invSpd = 1f / MathF.Sqrt(xySpeedSq);
             Vector3 velDir = new(vx * invSpd, vy * invSpd, 0f);
             if (velDir.X * dir.X + velDir.Y * dir.Y < 0.95f
-                && ProbeDirectionForEdgeOrDrop(bot, velDir, slopeOrRampDeparture: true, xySpeedSq, field, features))
+                && ProbeDirectionForEdgeOrDrop(bot, velDir, slopeOrRampDeparture, nearTouchdownAirborne, xySpeedSq, field, features))
             {
                 return true;
             }
@@ -442,6 +447,7 @@ public sealed class NeuralSafetyVerifier
         Player bot,
         Vector3 dir,
         bool slopeOrRampDeparture,
+        bool nearTouchdownAirborne,
         float xySpeedSq,
         NavField? field,
         MapFeatures? features)
@@ -449,10 +455,13 @@ public sealed class NeuralSafetyVerifier
         Vector3 origin = bot.Origin;
         float ownFloorZ = origin.Z - NavDistanceField.OriginAboveFloor;
         float peakFloorZ = ownFloorZ;
-        float dropThreshold = slopeOrRampDeparture ? 128f : 192f;
+        float dropThreshold = (slopeOrRampDeparture || nearTouchdownAirborne) ? 128f : 192f;
         ReadOnlySpan<float> flatDists = stackalloc float[] { 48f, 96f, 144f };
         ReadOnlySpan<float> rampDists = stackalloc float[] { 48f, 96f, 144f, 192f };
-        ReadOnlySpan<float> probeDists = slopeOrRampDeparture ? rampDists : flatDists;
+        ReadOnlySpan<float> nearTouchdownDists = stackalloc float[] { 48f, 96f, 144f, 192f, 256f };
+        ReadOnlySpan<float> probeDists = nearTouchdownAirborne
+            ? nearTouchdownDists
+            : (slopeOrRampDeparture ? rampDists : flatDists);
 
         float risePerQu = 0f;
         if (slopeOrRampDeparture)
@@ -535,14 +544,10 @@ public sealed class NeuralSafetyVerifier
         Player bot,
         Vector3 moveValues,
         Vector3 viewAngles,
-        Vector3 referenceFrame,
         bool initialJump,
         bool crouch,
-        bool brakeMode,
         NavField? field,
-        NavDistanceField? route,
         MapFeatures? features,
-        float maxSpeed,
         float worldMinsZ,
         out Vector3 endOrigin)
     {
@@ -551,46 +556,17 @@ public sealed class NeuralSafetyVerifier
         {
             Vector3 mins = _scratch.Mins;
             Vector3 maxs = _scratch.Maxs;
+            int jumpHoldTicks = !bot.OnGround ? AirborneJumpLatchTicks : TicksPerDecision;
             int horizon = ShortForecastTicks;
             bool wentAirborne = false;
             int safeSupportedTicks = 0;
 
             for (int t = 0; t < horizon; t++)
             {
-                Vector3 tickMove;
-                if (brakeMode)
-                {
-                    if (t < TicksPerDecision)
-                    {
-                        // Execute the exact quantized discrete CorrectiveMove on decision t.
-                        tickMove = moveValues;
-                    }
-                    else
-                    {
-                        float vx = _scratch.Velocity.X, vy = _scratch.Velocity.Y;
-                        float spdSq = vx * vx + vy * vy;
-                        if (spdSq > 225f) // > 15 qu/s: discrete counter-brake against current velocity
-                        {
-                            byte brakeIdx = ActionSpace.NearestMoveIndex(new Vector3(-vx, -vy, 0f), referenceFrame);
-                            (float bf, float br) = ActionSpace.MoveComponents(brakeIdx);
-                            NeuralAction brakeAct = new() { MoveForward = bf, MoveRight = br, WeaponSelect = -1 };
-                            tickMove = ActionSpace.ToMoveValues(in brakeAct, referenceFrame, viewAngles.Y, maxSpeed);
-                        }
-                        else
-                        {
-                            tickMove = Vector3.Zero;
-                        }
-                    }
-                }
-                else
-                {
-                    tickMove = moveValues;
-                }
-
                 _input.ViewAngles = viewAngles;
-                _input.MoveValues = tickMove;
+                _input.MoveValues = moveValues;
                 _input.FrameTime = SimTickSeconds;
-                _input.ButtonJump = initialJump && t < TicksPerDecision;
+                _input.ButtonJump = initialJump && t < jumpHoldTicks;
                 _input.ButtonCrouch = crouch;
 
                 Vector3 prevOrg = _scratch.Origin;
@@ -655,8 +631,10 @@ public sealed class NeuralSafetyVerifier
                         if (wentAirborne && safeSupportedTicks == 1 && t + MinSafeSupportedTicks > horizon)
                             horizon = Math.Min(MaxLandingConfirmTicks, t + MinSafeSupportedTicks);
 
-                        // Early-exit SAFE once >= 8 consecutive safe supported ticks occur after landing (or after short horizon).
-                        if (safeSupportedTicks >= MinSafeSupportedTicks && (wentAirborne || t >= ShortForecastTicks - 1))
+                        // Early-exit SAFE once >= 8 consecutive safe supported ticks occur AND at least the
+                        // short 32-tick grounded horizon has been verified (preventing premature Safe exit on
+                        // near-touchdown airborne states that land and immediately sprint off a ledge).
+                        if (safeSupportedTicks >= MinSafeSupportedTicks && t >= ShortForecastTicks - 1)
                         {
                             endOrigin = curOrg;
                             return RolloutOutcome.Safe;

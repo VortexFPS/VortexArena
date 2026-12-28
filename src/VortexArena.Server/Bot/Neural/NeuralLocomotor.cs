@@ -25,6 +25,8 @@ public sealed class NeuralLocomotor
     private int _observationSize;
     private bool _observationSizeExplicit;
     private TraversalState _traversal;
+    private bool _lastJumpArcUnsafe;
+    private bool _lastWeaponAttackRequested;
 
     /// <summary>Read-only view of the Wave 15 per-locomotor value-type traversal controller state.</summary>
     public ref readonly TraversalState Traversal => ref _traversal;
@@ -222,6 +224,8 @@ public sealed class NeuralLocomotor
         RawRequestedAction = NeuralAction.Neutral;
         LastEarlyBrakeActive = false;
         LastEarlyBrakeSuppressed = false;
+        _lastJumpArcUnsafe = false;
+        _lastWeaponAttackRequested = false;
         TraversalController.Reset(ref _traversal, bot);
     }
 
@@ -369,6 +373,9 @@ public sealed class NeuralLocomotor
         ThinkCount++;
         LastAction = action;
         _obs.NoteAction(action);
+        _lastJumpArcUnsafe = _observationSize >= NeuralObservation.Size
+            && _observation[NeuralObservation.OffLanding + 12] <= -0.5f;
+        _lastWeaponAttackRequested = action.Attack1 || action.Attack2;
 
         // Resolve FINAL view angles BEFORE projecting wishmove (Wave 7 F5).
         Vector3 view;
@@ -444,6 +451,14 @@ public sealed class NeuralLocomotor
                 ref effectiveJump,
                 features: features);
 
+            if (!_traversal.UnsafeHopCancelled
+                && ShouldVetoHighSpeedMovementWeaponHop(
+                    bot, field, features, strafeOn, effectiveJump, preserveMasked, _lastWeaponAttackRequested))
+            {
+                _traversal.UnsafeHopCancelled = true;
+                effectiveJump = false;
+            }
+
             if (_traversal.UnsafeHopCancelled)
                 buttonJump = false;
         }
@@ -467,9 +482,42 @@ public sealed class NeuralLocomotor
     private static float commonSignedPitch(float pitch) => QMath.NormalizeSignedAngle(pitch);
 
     /// <summary>
-    /// Wave 15 F3/F4 + Wave 18 W18-C repeat-tick update (ticks 1..3 of a 4-tick neural step): integrates
-    /// camera motion, projects authorized/refined wishmove, and enforces unsafe optional hop cancellation
-    /// on every simulation tick without re-running the neural network.
+    /// Wave 20 W20-F2: narrow emergency veto for high-speed (&gt; 560 qu/s) chained ordinary hops under
+    /// <see cref="TraversalOwnerMode.MovementWeapon"/> camera ownership when cached <c>obs[588] &lt;= -0.5f</c>.
+    /// Never vetoes actual weapon fire (<c>Attack1</c>/<c>Attack2</c>), low/medium speeds, or validated transits.
+    /// Zero extra raycasts and zero heap allocations.
+    /// </summary>
+    private bool ShouldVetoHighSpeedMovementWeaponHop(
+        Player bot,
+        NavField? field,
+        MapFeatures? features,
+        bool strafeOn,
+        bool buttonJump,
+        bool preserveMaskedMove,
+        bool attackRequested)
+    {
+        if (!strafeOn || !buttonJump || preserveMaskedMove || attackRequested)
+            return false;
+        if (_traversal.OwnerMode != TraversalOwnerMode.MovementWeapon)
+            return false;
+        if (bot.IsDead || bot.Health <= 0f || !bot.OnGround || bot.WaterLevel != 0
+            || bot.LadderEntity is not null || bot.UsingJetpack || bot.JumpPadCount != 0)
+            return false;
+        if (!_lastJumpArcUnsafe)
+            return false;
+        float vx = bot.Velocity.X, vy = bot.Velocity.Y;
+        if (vx * vx + vy * vy <= 560f * 560f)
+            return false;
+        if (features is not null && field is not null
+            && NavDistanceField.IsInsideValidatedTransit(field, bot.Origin, features))
+            return false;
+        return true;
+    }
+
+    /// <summary>
+    /// Wave 15 F3/F4 + Wave 18 W18-C + Wave 20 W20-F2 repeat-tick update (ticks 1..3 of a 4-tick neural step):
+    /// integrates camera motion, projects authorized/refined wishmove, and enforces unsafe optional hop
+    /// cancellation on every simulation tick without re-running the neural network.
     /// </summary>
     public void AdvanceRepeatTick(Player bot, NavField? field, float tickDt, float now, float maxSpeed,
         bool preserveMaskedMove, ref MovementInput repeat, MapFeatures? features = null)
@@ -477,6 +525,7 @@ public sealed class NeuralLocomotor
         Vector3 view = repeat.ViewAngles;
         Vector3 move = repeat.MoveValues;
         bool buttonJump = repeat.ButtonJump;
+        bool strafeOn = TraversalController.ProStrafeEnabled;
         TraversalController.AdvanceTick(
             ref _traversal,
             bot,
@@ -485,13 +534,21 @@ public sealed class NeuralLocomotor
             now,
             maxSpeed,
             gazeEnabled: TraversalController.GazeEnabled,
-            proStrafeEnabled: TraversalController.ProStrafeEnabled,
+            proStrafeEnabled: strafeOn,
             shadowEnabled: TraversalController.ShadowEnabled,
             preserveMaskedMove: preserveMaskedMove,
             ref view,
             ref move,
             ref buttonJump,
             features: features);
+        if (!_traversal.UnsafeHopCancelled
+            && ShouldVetoHighSpeedMovementWeaponHop(
+                bot, field, features, strafeOn, buttonJump, preserveMaskedMove,
+                _lastWeaponAttackRequested || repeat.ButtonAttack1 || repeat.ButtonAttack2))
+        {
+            _traversal.UnsafeHopCancelled = true;
+            buttonJump = false;
+        }
         repeat.ViewAngles = view;
         repeat.MoveValues = move;
         repeat.ButtonJump = buttonJump;

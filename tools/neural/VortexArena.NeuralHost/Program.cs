@@ -30,15 +30,15 @@ public static class Program
         => Options.Parse(args, applyExtraCvars: false).Validate(out error);
 
     /// <summary>
-    /// Return the optional Wave 19 W19-B2 <c>StepResult</c> supervision trailer length in bytes
-    /// (<c>0</c> when <see cref="TrainingEnv.TrainSupervisionActive"/> is false; <c>4 + 2 * agents</c> when true).
+    /// Return the optional Wave 20 W20-F1 <c>StepResult</c> supervision trailer length in bytes
+    /// (<c>0</c> when <see cref="TrainingEnv.TrainSupervisionActive"/> is false; <c>4 + 6 * agents</c> when true).
     /// </summary>
     public static int GetStepResultSupervisionTrailerLength(TrainingEnv env)
-        => env.TrainSupervisionActive ? (4 + 2 * env.AgentCount) : 0;
+        => env.TrainSupervisionActive ? (4 + 6 * env.AgentCount) : 0;
 
     /// <summary>
-    /// Zero-allocation serialization of the Wave 19 W19-B2 <c>StepResult</c> supervision trailer
-    /// (<c>[u32 magic 0x31505553 "SUP1"][u8 flags[agents]][u8 move[agents]]</c>) when
+    /// Zero-allocation serialization of the Wave 20 W20-F1 <c>StepResult</c> supervision trailer
+    /// (<c>[u32 magic 0x32505553 "SUP2"][u8 flags[agents]][u8 move[agents]][u32 safe_mask[agents]]</c>) when
     /// <see cref="TrainingEnv.TrainSupervisionActive"/> is true; writes 0 bytes when inactive.
     /// </summary>
     public static int WriteStepResultSupervisionTrailer(TrainingEnv env, Span<byte> dst)
@@ -46,11 +46,15 @@ public static class Program
         if (!env.TrainSupervisionActive)
             return 0;
         int agents = env.AgentCount;
-        int needed = 4 + 2 * agents;
+        int needed = 4 + 6 * agents;
         if (dst.Length < needed)
             throw new ArgumentException($"need at least {needed} bytes for supervision trailer", nameof(dst));
         BinaryPrimitives.WriteUInt32LittleEndian(dst[0..4], TrainingEnv.TrainSupervisionTrailerMagic);
-        env.CopyTrainSupervision(dst.Slice(4, agents), dst.Slice(4 + agents, agents));
+        Span<uint> masks = agents <= 256 ? stackalloc uint[agents] : new uint[agents];
+        env.CopyTrainSupervision(dst.Slice(4, agents), dst.Slice(4 + agents, agents), masks);
+        int maskOff = 4 + 2 * agents;
+        for (int i = 0; i < agents; i++)
+            BinaryPrimitives.WriteUInt32LittleEndian(dst.Slice(maskOff + i * 4, 4), masks[i]);
         return needed;
     }
 

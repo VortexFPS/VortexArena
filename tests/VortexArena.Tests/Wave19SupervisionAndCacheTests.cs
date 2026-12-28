@@ -26,8 +26,8 @@ namespace VortexArena.Tests;
 /// - W19-B1: Extended 256-tick airborne forecast horizon, fast sloped ramp departure trigger, and verified
 ///   discrete <see cref="ActionSpace"/> corrective action export (<c>CorrectiveMove</c>, <c>CorrectiveJump</c>).
 /// - W19-B2: Strictly gated training-only <c>StepResult</c> supervision trailer (<c>bot_neural_train_supervision</c>,
-///   magic <c>"SUP1"</c>) with state-<c>t</c> alignment, speed-drill launch/landing window flags, pre-death hazard
-///   corrective labels, 0 B hot-path allocations, and 0 bytes when disabled or in <c>BenchMode</c>.
+///   upgraded to <c>"SUP2"</c> in Wave 20 W20-F1) with state-<c>t</c> alignment, speed-drill launch/landing window
+///   flags, pre-death hazard corrective labels, 0 B hot-path allocations, and 0 bytes when disabled or in <c>BenchMode</c>.
 /// </summary>
 [Collection("GlobalState")]
 public sealed class Wave19SupervisionAndCacheTests
@@ -721,13 +721,13 @@ public sealed class Wave19SupervisionAndCacheTests
     [Fact]
     public void W19B2_TrainSupervisionTrailer_SpeedDrillAndHazardLabels_ZeroAllocAndGated()
     {
-        // Verify magic constant byte order is exact ASCII "SUP1" little-endian.
+        // Verify magic constant byte order is exact ASCII "SUP2" little-endian (upgraded in Wave 20 W20-F1).
         Span<byte> magicBytes = stackalloc byte[4];
         BinaryPrimitives.WriteUInt32LittleEndian(magicBytes, TrainingEnv.TrainSupervisionTrailerMagic);
         Assert.Equal((byte)'S', magicBytes[0]);
         Assert.Equal((byte)'U', magicBytes[1]);
         Assert.Equal((byte)'P', magicBytes[2]);
-        Assert.Equal((byte)'1', magicBytes[3]);
+        Assert.Equal((byte)'2', magicBytes[3]);
 
         // Verify cvar default registration is "0".
         var store = new CvarService();
@@ -856,17 +856,19 @@ public sealed class Wave19SupervisionAndCacheTests
                 var act = new float[ActionEncoding.Size];
                 var flagsOut = new byte[1];
                 var moveOut = new byte[1];
-                var trailerBuf = new byte[6];
+                var maskOut = new uint[1];
+                var trailerBuf = new byte[10];
                 try
                 {
                     env.Reset(obs);
                     Assert.True(env.TrainSupervisionActive);
-                    Assert.Equal(6, Program.GetStepResultSupervisionTrailerLength(env));
+                    Assert.Equal(10, Program.GetStepResultSupervisionTrailerLength(env));
 
                     // Immediately after Reset(), supervision labels MUST be zeroed.
-                    env.CopyTrainSupervision(flagsOut, moveOut);
+                    env.CopyTrainSupervision(flagsOut, moveOut, maskOut);
                     Assert.Equal((byte)0, flagsOut[0]);
                     Assert.Equal((byte)0, moveOut[0]);
+                    Assert.Equal(0u, maskOut[0]);
 
                     int groundedOppCount = 0;
                     int preLandAirOppCount = 0;
@@ -888,12 +890,13 @@ public sealed class Wave19SupervisionAndCacheTests
                         act[1] = inWindowBefore ? 1f : 0f;
                         env.Step(act, obs, rew, done, trunc);
 
-                        env.CopyTrainSupervision(flagsOut, moveOut);
+                        env.CopyTrainSupervision(flagsOut, moveOut, maskOut);
                         int written = Program.WriteStepResultSupervisionTrailer(env, trailerBuf);
-                        Assert.Equal(6, written);
+                        Assert.Equal(10, written);
                         Assert.Equal(TrainingEnv.TrainSupervisionTrailerMagic, BinaryPrimitives.ReadUInt32LittleEndian(trailerBuf));
                         Assert.Equal(flagsOut[0], trailerBuf[4]);
                         Assert.Equal(moveOut[0], trailerBuf[5]);
+                        Assert.Equal(maskOut[0], BinaryPrimitives.ReadUInt32LittleEndian(trailerBuf.AsSpan(6, 4)));
 
                         bool speedOpp = (flagsOut[0] & TrainingEnv.TrainSupFlagSpeedJumpOpp) != 0;
                         if (distGoalBefore <= 192f)
@@ -944,18 +947,18 @@ public sealed class Wave19SupervisionAndCacheTests
                     var wireFrames = new Frames(ms);
                     for (int w = 0; w < 20; w++)
                     {
-                        env.CopyTrainSupervision(flagsOut, moveOut);
+                        env.CopyTrainSupervision(flagsOut, moveOut, maskOut);
                         _ = Program.WriteStepResultSupervisionTrailer(env, trailerBuf);
-                        Span<byte> dst = wireFrames.ReserveSendPayload(6);
+                        Span<byte> dst = wireFrames.ReserveSendPayload(10);
                         _ = Program.WriteStepResultSupervisionTrailer(env, dst);
                     }
 
                     long supAllocBefore = GC.GetAllocatedBytesForCurrentThread();
                     for (int k = 0; k < 200; k++)
                     {
-                        env.CopyTrainSupervision(flagsOut, moveOut);
+                        env.CopyTrainSupervision(flagsOut, moveOut, maskOut);
                         _ = Program.WriteStepResultSupervisionTrailer(env, trailerBuf);
-                        Span<byte> dst = wireFrames.ReserveSendPayload(6);
+                        Span<byte> dst = wireFrames.ReserveSendPayload(10);
                         _ = Program.WriteStepResultSupervisionTrailer(env, dst);
                     }
                     long supAlloc = GC.GetAllocatedBytesForCurrentThread() - supAllocBefore;
@@ -1074,7 +1077,8 @@ public sealed class Wave19SupervisionAndCacheTests
                 var act = new float[2 * ActionEncoding.Size];
                 var flagsOut = new byte[2];
                 var moveOut = new byte[2];
-                var trailerBuf = new byte[4 + 2 * 2];
+                var maskOut = new uint[2];
+                var trailerBuf = new byte[4 + 6 * 2];
                 try
                 {
                     envHaz.Reset(obs);
@@ -1098,14 +1102,16 @@ public sealed class Wave19SupervisionAndCacheTests
                         act[ActionEncoding.Size + 1] = 0f;
 
                         envHaz.Step(act, obs, rew, done, trunc);
-                        envHaz.CopyTrainSupervision(flagsOut, moveOut);
+                        envHaz.CopyTrainSupervision(flagsOut, moveOut, maskOut);
                         int written = Program.WriteStepResultSupervisionTrailer(envHaz, trailerBuf);
-                        Assert.Equal(8, written);
+                        Assert.Equal(16, written);
                         Assert.Equal(TrainingEnv.TrainSupervisionTrailerMagic, BinaryPrimitives.ReadUInt32LittleEndian(trailerBuf));
                         Assert.Equal(flagsOut[0], trailerBuf[4]);
                         Assert.Equal(flagsOut[1], trailerBuf[5]);
                         Assert.Equal(moveOut[0], trailerBuf[6]);
                         Assert.Equal(moveOut[1], trailerBuf[7]);
+                        Assert.Equal(maskOut[0], BinaryPrimitives.ReadUInt32LittleEndian(trailerBuf.AsSpan(8, 4)));
+                        Assert.Equal(maskOut[1], BinaryPrimitives.ReadUInt32LittleEndian(trailerBuf.AsSpan(12, 4)));
 
                         // Agent 1 standing at spawn center MUST NOT emit hazard corrective label.
                         Assert.Equal(0, flagsOut[1] & TrainingEnv.TrainSupFlagHazardCorrValid);

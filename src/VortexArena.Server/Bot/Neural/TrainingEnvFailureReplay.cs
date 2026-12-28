@@ -1432,6 +1432,7 @@ public sealed partial class TrainingEnv
         a.LastSafetyVerification = SafetyVerificationResult.Skipped;
         a.LastTrainSupFlags = 0;
         a.LastTrainSupMove = 0;
+        a.LastTrainSupSafeMask = 0u;
         a.ClosestTargetDist = (a.Player.Origin - a.Target).Length();
         a.EpisodeDwellTakeoffs = 0;
         a.EpisodeDwellCommandedJumps = 0;

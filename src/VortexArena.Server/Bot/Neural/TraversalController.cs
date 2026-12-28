@@ -1137,9 +1137,64 @@ public static class TraversalController
         _ => state.RoutePt5,
     };
 
+    /// <summary>
+    /// Wave 19 W19-B2 zero-allocation speed-drill jump supervision safety gate at exact state <c>t</c>:
+    /// reuses the Wave 18 W18-C straight/step runway eligibility, mandatory launch/braking safety envelope
+    /// (covering full next-jump clearance even when airborne in the pre-landing hop window), and
+    /// <see cref="IsHighConfidenceUnsafeOptionalJump"/> so supervision never pushes a jump toward a bend,
+    /// wall, cliff, or unsafe rim.
+    /// </summary>
+    public static bool EvaluateSpeedJumpSupervisionSafety(
+        Player bot, in MoveIntent intent, NavField? field, MapFeatures? features, float maxSpeed)
+    {
+        if (bot.IsDead || bot.Health <= 0f || bot.IsObserver || bot.IsDucked)
+            return false;
+        if (field is null)
+            return false;
+        if (features is not null && NavDistanceField.IsInsideValidatedTransit(field, bot.Origin, features))
+            return false;
+
+        TraversalState tempState = default;
+        Vector3 routeDir = ComputeHorizontalRouteTangent(bot, in intent, bot.ViewAngles, out _);
+        tempState.RouteDirection = routeDir;
+        tempState.CachedMaxSpeed = maxSpeed;
+        tempState.WorldWish = routeDir;
+        tempState.CachedMoveMagnitude = 1f;
+        CacheRouteCorridor(ref tempState, bot, in intent, field);
+
+        if (tempState.RouteRequiresJumpOrTransit || tempState.RouteRequiresGapJump)
+            return false;
+
+        if (!EvaluateProStrafeDecisionSafetyCore(
+                ref tempState, bot, in intent, field, routeDir,
+                checkWorldWish: false, worldWish: routeDir,
+                jumpCommanded: true, assumeNextJumpIfAirborne: true))
+        {
+            return false;
+        }
+
+        float xySpeed = MathF.Sqrt(bot.Velocity.X * bot.Velocity.X + bot.Velocity.Y * bot.Velocity.Y);
+        if (IsHighConfidenceUnsafeOptionalJump(
+                bot, field, features, in tempState, xySpeed, maxSpeed, skipPostLandingRunoff: false))
+        {
+            return false;
+        }
+
+        return true;
+    }
+
     private static bool EvaluateProStrafeDecisionSafety(
         ref TraversalState state, Player bot, in MoveIntent intent, NavField? field,
         Vector3 worldWish, Vector3 routeDir, bool jumpCommanded)
+        => EvaluateProStrafeDecisionSafetyCore(
+            ref state, bot, in intent, field, routeDir,
+            checkWorldWish: true, worldWish: worldWish,
+            jumpCommanded: jumpCommanded, assumeNextJumpIfAirborne: false);
+
+    private static bool EvaluateProStrafeDecisionSafetyCore(
+        ref TraversalState state, Player bot, in MoveIntent intent, NavField? field,
+        Vector3 routeDir, bool checkWorldWish, Vector3 worldWish, bool jumpCommanded,
+        bool assumeNextJumpIfAirborne)
     {
         if (intent.Route is null || intent.Urgency < ProStrafeMinUrgency)
             return false;
@@ -1161,8 +1216,8 @@ public static class TraversalController
         if (bot.GroundEntity is { MoveType: MoveType.Push })
             return false;
 
-        // Require nonzero forward progress wish along route.
-        if (worldWish.X * routeDir.X + worldWish.Y * routeDir.Y <= 0.1f)
+        // Require nonzero forward progress wish along route (skipped when querying pure state-t supervision safety).
+        if (checkWorldWish && worldWish.X * routeDir.X + worldWish.Y * routeDir.Y <= 0.1f)
             return false;
 
         // Check first 3 upcoming route segments (0..2 = 600 qu) for confidence=1, clearance>=128, no hazard, flat/step only.
@@ -1221,7 +1276,9 @@ public static class TraversalController
         float xySpeed = MathF.Sqrt(bot.Velocity.X * bot.Velocity.X + bot.Velocity.Y * bot.Velocity.Y);
         float evalSpeed = MathF.Max(xySpeed, state.CachedMaxSpeed > 1f ? state.CachedMaxSpeed : 360f);
         bool runwaySafe = IsRunwayAndLandingEnvelopeSafe(
-            bot, field, in state, evalSpeed, assumeJumpIfGrounded: bot.OnGround && (jumpCommanded || xySpeed > 180f));
+            bot, field, in state, evalSpeed,
+            assumeJumpIfGrounded: bot.OnGround && (jumpCommanded || xySpeed > 180f),
+            assumeNextJumpIfAirborne: assumeNextJumpIfAirborne);
         state.LastRunwaySafe = runwaySafe;
         return runwaySafe;
     }
@@ -1234,9 +1291,11 @@ public static class TraversalController
     /// </summary>
     public static float ComputeRequiredRunwayClearance(
         Player bot, NavField? field, float xySpeed, bool assumeJumpIfGrounded = true,
-        float reactionTime = ProStrafeReactionSeconds)
+        float reactionTime = ProStrafeReactionSeconds, bool assumeNextJumpIfAirborne = false)
     {
-        float airTime = EstimateBallisticAirTime(bot, field, assumeJumpIfGrounded, out _, out _);
+        float airTime = EstimateBallisticAirTime(bot, field, assumeJumpIfGrounded, out float gravity, out float jumpVel);
+        if (assumeNextJumpIfAirborne && !bot.OnGround && gravity > 1f)
+            airTime += 2f * jumpVel / gravity;
         float flightAndReaction = airTime + MathF.Max(0f, reactionTime);
         float speed = MathF.Max(0f, xySpeed);
         return speed * flightAndReaction + (speed * speed) / (2f * ProStrafeBrakeDecel) + 64f;
@@ -1250,12 +1309,14 @@ public static class TraversalController
     /// Zero heap allocations.
     /// </summary>
     internal static bool IsRunwayAndLandingEnvelopeSafe(
-        Player bot, NavField? field, in TraversalState state, float xySpeed, bool assumeJumpIfGrounded)
+        Player bot, NavField? field, in TraversalState state, float xySpeed, bool assumeJumpIfGrounded,
+        bool assumeNextJumpIfAirborne = false)
     {
         if (field is null)
             return false;
 
-        float requiredClear = ComputeRequiredRunwayClearance(bot, field, xySpeed, assumeJumpIfGrounded);
+        float requiredClear = ComputeRequiredRunwayClearance(
+            bot, field, xySpeed, assumeJumpIfGrounded, assumeNextJumpIfAirborne: assumeNextJumpIfAirborne);
         float checkDist = Math.Clamp(requiredClear, 128f, 1600f);
         float hullH = bot.IsDucked ? 49f : 69f;
         float baseFloorZ = field.GroundHeight(bot.Origin, bot.Origin.Z - NavDistanceField.OriginAboveFloor);

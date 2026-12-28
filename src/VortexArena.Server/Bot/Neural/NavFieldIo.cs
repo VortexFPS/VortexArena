@@ -27,6 +27,13 @@ public static class NavFieldIo
     /// <summary>Bump when the on-disk layout or semantics change; an older file is rejected and re-baked.</summary>
     public const int Version = 4;
 
+    /// <summary>
+    /// Canonical Wave 18 W18-A1 deterministic baker fingerprint salt (<c>"W18A1_V1"</c> in ASCII).
+    /// Mixed deterministically into <see cref="GeometryHash"/> so pre-W18-A1 cached <c>.navfield</c>
+    /// files are rejected and canonically re-baked while keeping <see cref="Version"/> == 4 unchanged.
+    /// </summary>
+    public const ulong CanonicalBakeAlgorithmSalt = 0x5731_3841_315F_5631UL;
+
     /// <summary>The conventional filename for a map's field.</summary>
     public static string FileNameFor(string mapName) => $"maps/{mapName}.navfield";
 
@@ -128,13 +135,21 @@ public static class NavFieldIo
     }
 
     /// <summary>
-    /// A cheap, order-stable fingerprint of the collision geometry: brush count, world bounds, and the plane
-    /// set of every 37th brush. Full-geometry hashing would cost more than the bake it is protecting; the
-    /// stride catches a recompile (which moves brushes and changes the count) without walking millions of
-    /// planes.
-    ///
-    /// <para>37 is coprime with any power of two, so the stride does not land on the same structural
-    /// position in every map's brush ordering.</para>
+    /// A cheap, order-stable fingerprint of the collision geometry plus the canonical baker algorithm salt
+    /// (<see cref="CanonicalBakeAlgorithmSalt"/>): mixes <see cref="CollisionWorld.GetGeometryHash"/> with
+    /// <see cref="CanonicalBakeAlgorithmSalt"/> via SplitMix64 avalanche so pre-W18-A1 cached
+    /// <c>.navfield</c> files are automatically invalidated and canonically re-baked while keeping
+    /// <see cref="Version"/> == 4 unchanged.
     /// </summary>
-    public static ulong GeometryHash(CollisionWorld world) => world.GetGeometryHash();
+    public static ulong GeometryHash(CollisionWorld world)
+    {
+        ulong raw = world.GetGeometryHash();
+        ulong h = raw ^ CanonicalBakeAlgorithmSalt;
+        h ^= h >> 30;
+        h *= 0xBF58476D1CE4E5B9UL;
+        h ^= h >> 27;
+        h *= 0x94D049BB133111EBUL;
+        h ^= h >> 31;
+        return h != raw ? h : (h ^ CanonicalBakeAlgorithmSalt);
+    }
 }

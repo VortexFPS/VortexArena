@@ -884,10 +884,10 @@ public sealed class Wave16NavigationAndSafetyTests
             var leap = new NeuralAction { MoveForward = 1f, MoveRight = 0f, Jump = true };
 
             var verifier = new NeuralSafetyVerifier();
-            // Deep worldMinsZ (-4096) with no hurt box / sky / lava hit inside 128 ticks -> cleanly airborne at cap.
+            // Deep worldMinsZ (-8192) with no hurt box / sky / lava hit inside ExtendedForecastTicks (256 ticks = 4.0s, ~5336 qu drop) -> cleanly airborne at cap.
             SafetyVerificationResult res = verifier.Evaluate(
                 bot, in leap, Vector3.UnitX, obs, field, route, features,
-                gwHigh.Time, maxSpeed: 360f, worldMinsZ: -4096f, isStage12: false);
+                gwHigh.Time, maxSpeed: 360f, worldMinsZ: -8192f, isStage12: false);
 
             Assert.True(res.Evaluated);
             Assert.True(res.Uncertain, "cleanly airborne trajectory at cap with no confirmed hazard MUST abstain as Uncertain");

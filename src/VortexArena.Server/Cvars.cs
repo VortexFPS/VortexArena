@@ -425,6 +425,7 @@ public static class Cvars
         new("bot_neural_speed_drills", "0", "1 = generated straight/gentle-bend speed drill fixtures for designated S1/S2 hosts; 0 = normal real maps (default)"),
         new("bot_neural_traversal_shadow", "0", "1 = compute proposed traversal gaze/strafe commands for diagnostics without applying them; 0 = disabled (default)"),
         new("bot_neural_safety_verifier", "0", "1 = training-only forward physics trajectory safety verifier near exposed/hazard edges; 0 = disabled (default)"),
+        new("bot_neural_train_supervision", "0", "1 = training-only StepResult supervision trailer (speed-drill jump opportunities and safety-verifier corrective actions); 0 = disabled (default)"),
         new("bot_neural_isolate_generated", "1", "1 = give generated courses physically separated lanes per agent when Agents > 1; 0 = legacy shared spawn"),
         new("bot_neural_ctf_defender", "0", "1 = spawn a scripted opposing defender outside the learner batch in Stage 10 RealCtf"),
         new("bot_neural_ctf_live_role", "0", "1 = use live HavocBot CTF role strategy instead of the controlled capture objective planner in Stage 10 RealCtf"),

@@ -29,6 +29,31 @@ public static class Program
     public static bool ValidateCliArgs(string[] args, out string? error)
         => Options.Parse(args, applyExtraCvars: false).Validate(out error);
 
+    /// <summary>
+    /// Return the optional Wave 19 W19-B2 <c>StepResult</c> supervision trailer length in bytes
+    /// (<c>0</c> when <see cref="TrainingEnv.TrainSupervisionActive"/> is false; <c>4 + 2 * agents</c> when true).
+    /// </summary>
+    public static int GetStepResultSupervisionTrailerLength(TrainingEnv env)
+        => env.TrainSupervisionActive ? (4 + 2 * env.AgentCount) : 0;
+
+    /// <summary>
+    /// Zero-allocation serialization of the Wave 19 W19-B2 <c>StepResult</c> supervision trailer
+    /// (<c>[u32 magic 0x31505553 "SUP1"][u8 flags[agents]][u8 move[agents]]</c>) when
+    /// <see cref="TrainingEnv.TrainSupervisionActive"/> is true; writes 0 bytes when inactive.
+    /// </summary>
+    public static int WriteStepResultSupervisionTrailer(TrainingEnv env, Span<byte> dst)
+    {
+        if (!env.TrainSupervisionActive)
+            return 0;
+        int agents = env.AgentCount;
+        int needed = 4 + 2 * agents;
+        if (dst.Length < needed)
+            throw new ArgumentException($"need at least {needed} bytes for supervision trailer", nameof(dst));
+        BinaryPrimitives.WriteUInt32LittleEndian(dst[0..4], TrainingEnv.TrainSupervisionTrailerMagic);
+        env.CopyTrainSupervision(dst.Slice(4, agents), dst.Slice(4 + agents, agents));
+        return needed;
+    }
+
     private sealed class NoopNotificationSink : INotificationSink
     {
         public static readonly NoopNotificationSink Instance = new();
@@ -744,7 +769,8 @@ public static class Program
                         // eliminating ~64 KB of redundant copies per step while emitting byte-identical frames.
                         int obsBytesLen = agents * obsSize * sizeof(float);
                         int rewBytesLen = agents * sizeof(float);
-                        int stepPayloadLen = obsBytesLen + rewBytesLen + agents + agents + 17;
+                        int supTrailerLen = GetStepResultSupervisionTrailerLength(env);
+                        int stepPayloadLen = obsBytesLen + rewBytesLen + agents + agents + 17 + supTrailerLen;
                         Span<byte> dst = frames.ReserveSendPayload(stepPayloadLen);
 
                         int off;
@@ -778,7 +804,9 @@ public static class Program
                         BinaryPrimitives.WriteInt32LittleEndian(dst[off..(off + 4)], arrived); off += 4;
                         BinaryPrimitives.WriteSingleLittleEndian(dst[off..(off + 4)], meanTime); off += 4;
                         BinaryPrimitives.WriteSingleLittleEndian(dst[off..(off + 4)], meanRemaining); off += 4;
-                        BinaryPrimitives.WriteInt32LittleEndian(dst[off..(off + 4)], completed);
+                        BinaryPrimitives.WriteInt32LittleEndian(dst[off..(off + 4)], completed); off += 4;
+                        if (supTrailerLen > 0)
+                            off += WriteStepResultSupervisionTrailer(env, dst[off..]);
 
                         frames.CommitSend(OpCode.StepResult, stepPayloadLen);
                         break;

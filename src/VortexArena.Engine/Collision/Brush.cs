@@ -738,7 +738,8 @@ public sealed class CollisionWorld
 
     /// <summary>
     /// Order-stable FNV-1a 64-bit fingerprint of this collision world's static brushes and world bounds,
-    /// cached lazily and invalidated on geometry mutation. Matches <c>NavFieldIo.GeometryHash</c> bit-for-bit.
+    /// cached lazily and invalidated on geometry mutation. <c>NavFieldIo.GeometryHash</c> mixes in
+    /// <c>NavFieldIo.CanonicalBakeAlgorithmSalt</c> on top of this raw collision fingerprint.
     /// </summary>
     public ulong GetGeometryHash()
     {

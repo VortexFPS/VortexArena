@@ -162,6 +162,18 @@ public sealed partial class TrainingEnv
     private PolicyNetwork? _evalPolicy;
     private NeuralSafetyVerifier? _safetyVerifier;
 
+    /// <summary>Wave 19 W19-B2 optional training-only StepResult supervision trailer magic (<c>"SUP1"</c> LE).</summary>
+    public const uint TrainSupervisionTrailerMagic = 0x31505553u;
+
+    /// <summary>W19-B2 supervision flag: verified speed-drill jump opportunity at state <c>t</c>.</summary>
+    public const byte TrainSupFlagSpeedJumpOpp = 0x01;
+
+    /// <summary>W19-B2 supervision flag: safety verifier certified a discrete corrective action at state <c>t</c>.</summary>
+    public const byte TrainSupFlagHazardCorrValid = 0x02;
+
+    /// <summary>W19-B2 supervision flag: certified discrete corrective action requires <c>Jump=true</c>.</summary>
+    public const byte TrainSupFlagHazardCorrJump = 0x04;
+
     /// <summary>
     /// True ONLY in training mode (never BenchMode, never eval policy, never Stage 12) when opt-in cvar
     /// <c>bot_neural_safety_verifier</c> is non-zero. Strictly 0 runtime cost when false (Wave 16 F3).
@@ -170,6 +182,14 @@ public sealed partial class TrainingEnv
         IsTrainingCurriculumActive
         && _cfg.Stage != CourseGenerator.Stage.ArrivalHold
         && ReadTrainingCvar("bot_neural_safety_verifier", 0f) != 0f;
+
+    /// <summary>
+    /// True ONLY during live RL training (never <c>BenchMode</c>, never eval policy) when opt-in cvar
+    /// <c>bot_neural_train_supervision</c> is non-zero. Strictly 0 wire overhead and 0 runtime cost when false (Wave 19 W19-B2).
+    /// </summary>
+    public bool TrainSupervisionActive =>
+        IsTrainingCurriculumActive
+        && ReadTrainingCvar("bot_neural_train_supervision", 0f) != 0f;
 
     /// <summary>Training-only safety verifier instance (null until first active check when cvar=1).</summary>
     public NeuralSafetyVerifier? SafetyVerifier => _safetyVerifier;
@@ -337,6 +357,8 @@ public sealed partial class TrainingEnv
         public S6RouteMixKind S6RouteKind;
         public float SafetyVerifierPenalty;
         public SafetyVerificationResult LastSafetyVerification;
+        public byte LastTrainSupFlags;
+        public byte LastTrainSupMove;
     }
 
     public const string SingleLearnerObjectiveStageError =
@@ -427,6 +449,25 @@ public sealed partial class TrainingEnv
 
     /// <summary>Active <see cref="MapCourseSource"/> (for tests).</summary>
     public MapCourseSource? MapSource => _mapSource;
+
+    /// <summary>
+    /// Zero-allocation copy of state-<c>t</c> training supervision flags and discrete corrective move indices
+    /// (<c>0..8</c>) for all agents into caller-provided spans (Wave 19 W19-B2).
+    /// </summary>
+    public void CopyTrainSupervision(Span<byte> flagsOut, Span<byte> moveOut)
+    {
+        int count = _agents.Count;
+        if (flagsOut.Length < count)
+            throw new ArgumentException($"need at least {count} bytes", nameof(flagsOut));
+        if (moveOut.Length < count)
+            throw new ArgumentException($"need at least {count} bytes", nameof(moveOut));
+        for (int i = 0; i < count; i++)
+        {
+            Agent a = _agents[i];
+            flagsOut[i] = a.LastTrainSupFlags;
+            moveOut[i] = a.LastTrainSupMove;
+        }
+    }
 
     /// <summary>True when <paramref name="stage"/> is one of the Wave 7 real-map objective stages (S9-S12).</summary>
     public static bool IsObjectiveStage(CourseGenerator.Stage stage) =>
@@ -707,6 +748,9 @@ public sealed partial class TrainingEnv
 
         foreach (KeyValuePair<string, string> kv in ExtraCvars)
             Cvars.Set(kv.Key, kv.Value);
+
+        if (_cfg.BenchMode || _evalPolicy is not null)
+            Cvars.Set("bot_neural_train_supervision", "0");
 
         _world.Bots.MaxClients = Math.Max(_world.Bots.MaxClients, _cfg.Agents * 2 + 4);
         _hasCustomTicksPerThink = ExtraCvars.ContainsKey("bot_neural_ticks_per_think");
@@ -1431,7 +1475,8 @@ public sealed partial class TrainingEnv
         }
     }
 
-    private void ConfigureAgentForFreshEpisode(Agent a, bool useSharedEpisodeRoute, bool respawnPlayer)
+    private void ConfigureAgentForFreshEpisode(Agent a, bool useSharedEpisodeRoute, bool respawnPlayer,
+        bool clearStepSupervision = true)
     {
         // Astra #8: clear any live projectiles owned by this agent so O5 in-place auto-reset never lets
         // an old rocket/spike/blasterbolt kill or boost the newly respawned agent or its neighbors.
@@ -1501,10 +1546,10 @@ public sealed partial class TrainingEnv
             }
         }
 
-        FinalizeAgentPlacementAndState(a);
+        FinalizeAgentPlacementAndState(a, clearStepSupervision);
     }
 
-    private void FinalizeAgentPlacementAndState(Agent a)
+    private void FinalizeAgentPlacementAndState(Agent a, bool clearStepSupervision = true)
     {
         bool placed = PlaceAtSpawn(a.Player, a.Spawn, a.Target);
         int maxRetries = IsObjectiveStage(_cfg.Stage) ? 16 : 4;
@@ -1574,6 +1619,11 @@ public sealed partial class TrainingEnv
         a.LastGroundedZ = a.Player.Origin.Z;
         a.SafetyVerifierPenalty = 0f;
         a.LastSafetyVerification = SafetyVerificationResult.Skipped;
+        if (clearStepSupervision)
+        {
+            a.LastTrainSupFlags = 0;
+            a.LastTrainSupMove = 0;
+        }
         a.ClosestTargetDist = (a.Player.Origin - a.Target).Length();
         a.EpisodeDwellTakeoffs = 0;
         a.EpisodeDwellCommandedJumps = 0;
@@ -1824,6 +1874,11 @@ public sealed partial class TrainingEnv
         _worldStep++;
 
         bool runSafetyVerifier = IsSafetyVerifierActive;
+        bool trainSupervision = TrainSupervisionActive;
+        bool speedDrillCvar = trainSupervision
+            && (_cfg.Stage is CourseGenerator.Stage.Flat or CourseGenerator.Stage.Corridor)
+            && ReadTrainingCvar("bot_neural_speed_drills", 0f) != 0f
+            && TraversalController.ProStrafeEnabled;
         NeuralSafetyVerifier? verifier = runSafetyVerifier ? (_safetyVerifier ??= new NeuralSafetyVerifier()) : null;
         float worldMinsZ = _course?.World.WorldMins.Z ?? -4096f;
 
@@ -1831,6 +1886,9 @@ public sealed partial class TrainingEnv
         {
             Agent a = _agents[i];
             a.SafetyVerifierPenalty = 0f;
+            a.LastSafetyVerification = SafetyVerificationResult.Skipped;
+            a.LastTrainSupFlags = 0;
+            a.LastTrainSupMove = 0;
             if (a.Done) continue;
             a.ThinksBeforeStep = a.Loco.ThinkCount;
             a.PrevOrigin = a.Player.Origin;
@@ -1844,9 +1902,10 @@ public sealed partial class TrainingEnv
             NeuralAction decoded = ActionEncoding.Decode(actions.Slice(i * ActionEncoding.Size, ActionEncoding.Size));
             a.Loco.PendingExternalAction = decoded;
 
+            SafetyVerificationResult sv = SafetyVerificationResult.Skipped;
             if (verifier is not null)
             {
-                SafetyVerificationResult sv = verifier.Evaluate(
+                sv = verifier.Evaluate(
                     a.Player,
                     in decoded,
                     a.Loco.LastObservationFrame,
@@ -1860,6 +1919,46 @@ public sealed partial class TrainingEnv
                     isStage12: _cfg.Stage == CourseGenerator.Stage.ArrivalHold);
                 a.LastSafetyVerification = sv;
                 a.SafetyVerifierPenalty = sv.Penalty;
+            }
+
+            // Wave 19 W19-B2: capture state-t training supervision labels BEFORE advancing physics so every
+            // label aligns 1:1 with obs[t] and act[t] (even if this step kills/auto-resets the agent).
+            if (trainSupervision && !a.Player.IsDead && a.Player.Health > 0f)
+            {
+                if (sv.Evaluated
+                    && sv.ChosenUnsafe
+                    && sv.SafeAlternativeFound
+                    && sv.BestAlternative != SafetyAlternativeKind.None
+                    && _cfg.Stage != CourseGenerator.Stage.ArrivalHold)
+                {
+                    a.LastTrainSupFlags |= TrainSupFlagHazardCorrValid;
+                    if (sv.CorrectiveJump)
+                        a.LastTrainSupFlags |= TrainSupFlagHazardCorrJump;
+                    a.LastTrainSupMove = (byte)Math.Clamp((int)sv.CorrectiveMove, 0, ActionSpace.MoveCount - 1);
+                }
+
+                if (speedDrillCvar
+                    && a.EpisodeSpeedDrill
+                    && !sv.ChosenUnsafe
+                    && a.Player.WaterLevel == 0
+                    && a.Player.LadderEntity is null
+                    && (a.Player.Origin - a.Target).LengthSquared() > 192f * 192f)
+                {
+                    ReadOnlySpan<float> obsT = a.Loco.LastObservation;
+                    bool inHopWindow = a.Player.OnGround
+                        || (obsT.Length >= NeuralObservation.Size
+                            && obsT[NeuralObservation.OffLanding + 0] >= 0.99f
+                            && obsT[NeuralObservation.OffLanding + 1] <= 0.0625f);
+                    if (inHopWindow)
+                    {
+                        MoveIntent intentT = BuildIntent(a);
+                        if (TraversalController.EvaluateSpeedJumpSupervisionSafety(
+                                a.Player, in intentT, _field, _features, a.Brain.Nav.MaxSpeed))
+                        {
+                            a.LastTrainSupFlags |= TrainSupFlagSpeedJumpOpp;
+                        }
+                    }
+                }
             }
         }
 
@@ -2004,7 +2103,8 @@ public sealed partial class TrainingEnv
                     truncated[i] = 0;
                     RecordCompletedAgent(a);
                     LogReachIfNeeded(a);
-                    ConfigureAgentForFreshEpisode(a, useSharedEpisodeRoute: _currentMap is null, respawnPlayer: true);
+                    ConfigureAgentForFreshEpisode(a, useSharedEpisodeRoute: _currentMap is null, respawnPlayer: true,
+                        clearStepSupervision: false);
                     freshlyReset[i] = true;
                     emitObs[i] = true;
                 }

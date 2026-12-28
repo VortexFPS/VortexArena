@@ -1428,6 +1428,10 @@ public sealed partial class TrainingEnv
         a.LastDeathInflictor = null;
         a.LastDeathAttacker = null;
         a.LastDeathCause = ReplayDeathCause.None;
+        a.SafetyVerifierPenalty = 0f;
+        a.LastSafetyVerification = SafetyVerificationResult.Skipped;
+        a.LastTrainSupFlags = 0;
+        a.LastTrainSupMove = 0;
         a.ClosestTargetDist = (a.Player.Origin - a.Target).Length();
         a.EpisodeDwellTakeoffs = 0;
         a.EpisodeDwellCommandedJumps = 0;

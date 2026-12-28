@@ -359,6 +359,11 @@ public static class DpDynamicLightBuffer
         }
     }
 
+    private static int SafeSurfaceOverrideLimit(MeshInstance3D node) =>
+        node.Mesh is { } mesh && GodotObject.IsInstanceValid(mesh)
+            ? Math.Min(mesh.GetSurfaceCount(), node.GetSurfaceOverrideMaterialCount())
+            : 0;
+
     private static void ClearAllWorldCellOverrides()
     {
         lock (s_gate)
@@ -374,8 +379,13 @@ public static class DpDynamicLightBuffer
                 }
                 if (cell.Overridden)
                 {
+                    int limit = SafeSurfaceOverrideLimit(node);
                     for (int s = 0; s < cell.Surfaces.Length; s++)
-                        node.SetSurfaceOverrideMaterial(cell.Surfaces[s].SurfaceIndex, null);
+                    {
+                        int idx = cell.Surfaces[s].SurfaceIndex;
+                        if ((uint)idx < (uint)limit)
+                            node.SetSurfaceOverrideMaterial(idx, null);
+                    }
                     cell.Overridden = false;
                 }
             }
@@ -425,25 +435,43 @@ public static class DpDynamicLightBuffer
                     cell.LastTouchedTicks = now;
                     if (!cell.Overridden)
                     {
-                        cell.DlightOverrides ??= new ShaderMaterial?[cell.Surfaces.Length];
-                        for (int s = 0; s < cell.Surfaces.Length; s++)
+                        int limit = SafeSurfaceOverrideLimit(node);
+                        if (limit > 0)
                         {
-                            ShaderMaterial baseMat = cell.Surfaces[s].BaseMaterial;
-                            if (!GodotObject.IsInstanceValid(baseMat)) continue;
-                            ShaderMaterial? ov = cell.DlightOverrides[s];
-                            if (ov is null || !GodotObject.IsInstanceValid(ov))
-                                cell.DlightOverrides[s] = ov = GetOrCreateDlightCloneLocked(baseMat);
-                            if (ov is not null)
-                                node.SetSurfaceOverrideMaterial(cell.Surfaces[s].SurfaceIndex, ov);
+                            cell.DlightOverrides ??= new ShaderMaterial?[cell.Surfaces.Length];
+                            bool applied = false;
+                            for (int s = 0; s < cell.Surfaces.Length; s++)
+                            {
+                                int idx = cell.Surfaces[s].SurfaceIndex;
+                                if ((uint)idx >= (uint)limit) continue;
+                                ShaderMaterial baseMat = cell.Surfaces[s].BaseMaterial;
+                                if (!GodotObject.IsInstanceValid(baseMat)) continue;
+                                ShaderMaterial? ov = cell.DlightOverrides[s];
+                                if (ov is null || !GodotObject.IsInstanceValid(ov))
+                                    cell.DlightOverrides[s] = ov = GetOrCreateDlightCloneLocked(baseMat);
+                                if (ov is not null)
+                                {
+                                    node.SetSurfaceOverrideMaterial(idx, ov);
+                                    applied = true;
+                                }
+                            }
+                            if (applied)
+                            {
+                                cell.Overridden = true;
+                                s_overriddenCellCount++;
+                            }
                         }
-                        cell.Overridden = true;
-                        s_overriddenCellCount++;
                     }
                 }
                 else if (cell.Overridden && now - cell.LastTouchedTicks >= holdTicks)
                 {
+                    int limit = SafeSurfaceOverrideLimit(node);
                     for (int s = 0; s < cell.Surfaces.Length; s++)
-                        node.SetSurfaceOverrideMaterial(cell.Surfaces[s].SurfaceIndex, null);
+                    {
+                        int idx = cell.Surfaces[s].SurfaceIndex;
+                        if ((uint)idx < (uint)limit)
+                            node.SetSurfaceOverrideMaterial(idx, null);
+                    }
                     cell.Overridden = false;
                     s_overriddenCellCount = Math.Max(0, s_overriddenCellCount - 1);
                 }

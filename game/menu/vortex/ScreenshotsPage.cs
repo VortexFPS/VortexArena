@@ -155,8 +155,16 @@ public sealed partial class ScreenshotsPage : VxPage
         var pic = new Rect2(0f, 0f, x.Size.X, top);
         x.DrawRect(pic, new Color("10151c"));
         if (_small.GetValueOrDefault(_shots[i].Path) is { } tex) x.Cover(tex, pic, x.Hot || x.Selected ? Colors.White : new Color(0.88f, 0.88f, 0.88f));
-        Vx.Cut(x.GetCanvasItem(), new Rect2(0f, top, x.Size.X, cap), x.Selected ? Vx.Frost : x.Hot ? new Color("2b333e") : new Color("1b212a"), Vx.F(12));
-        if (x.Selected) Vx.Outline(x, new Rect2(0f, 0f, x.Size.X, top + 1f), Vx.Frost, Vx.L(3));
+        var strip = new Rect2(0f, top, x.Size.X, cap);
+        if (x.Selected)
+        {
+            x.PickedBack(strip);
+            Vx.Outline(x, new Rect2(0f, 0f, x.Size.X, top + 1f), Vx.Blue, Vx.L(2));
+        }
+        else
+        {
+            Vx.Cut(x.GetCanvasItem(), strip, x.Hot ? new Color("2b333e") : new Color("1b212a"), Vx.F(12));
+        }
         x.Put(Vx.F(14), cy, When(_shots[i].Taken), Vx.Face.Semi, 19f);
         x.Put(0f, cy, Clock(_shots[i].Taken), Vx.Face.Medium, 18f, x.Dim, x.Size.X - Vx.F(20), 1);
     }

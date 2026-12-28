@@ -154,10 +154,10 @@ public static class VxServers
 
     public static string Name(ServerEntry s) => MenuColorCodes.Strip(s.Name).Trim() is { Length: > 0 } n ? n : s.Address;
 
-    public static Color PingColor(int ping, bool onLight = false) => ping < 0 ? Vx.Muted
-        : ping < 60 ? onLight ? Vx.Ink : Vx.Frost
-        : ping < 150 ? onLight ? new Color("8a5a00") : Vx.Amber
-        : onLight ? new Color("b3261e") : new Color("ff8a72");
+    public static Color PingColor(int ping) => ping < 0 ? Vx.Muted
+        : ping < 60 ? Vx.Frost
+        : ping < 150 ? Vx.Amber
+        : new Color("ff8a72");
 
     // --------------------------------------------------------------------------------------------- quick play
 

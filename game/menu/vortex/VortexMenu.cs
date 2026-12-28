@@ -392,11 +392,11 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
         float up = entry.Length > 0 ? Vx.F(11) : 0f, entryW = entry.Length > 0 ? Vx.Width(entry, Vx.Face.Semi, 18f) : 0f, both = Mathf.Max(w, entryW);
         var it = new VxItem(0f, TopBar, x =>
         {
-            if (x.Selected) Vx.Cut(x.GetCanvasItem(), x.Box, Vx.Frost, Vx.F(12));
+            if (x.Selected) x.PickedBack();
             else if (x.Hot) x.DrawRect(new Rect2(0f, 0f, x.Size.X, x.Size.Y - Vx.L(2)), Vx.Light(0.10f));
             float s = Vx.F(46), cy = x.Size.Y * 0.5f;
             var r = new Rect2(Vx.F(12), Mathf.Round(cy - s * 0.5f), s, s);
-            x.DrawRect(r, x.Selected ? Vx.Ink : Vx.Light(0.12f));
+            x.DrawRect(r, Vx.Light(0.12f));
             if (face is not null)
             {
                 // The previews are tall full-body pictures; the head and shoulders are the top third.
@@ -410,7 +410,7 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
         it.SizeFlagsVertical = SizeFlags.ShrinkBegin;
         it.TooltipText = Localization.Tr("Your name, player model and colors");
         if (entry.Length > 0)
-            it.AddChild(new VxItem(0f, 26f, x => x.Put(0f, x.Size.Y * 0.5f, entry, Vx.Face.Semi, 18f, it.Selected ? Vx.MutedInk : x.Hot || _page is SignInPage or AccountPage ? Vx.Frost : Vx.Cyan),
+            it.AddChild(new VxItem(0f, 26f, x => x.Put(0f, x.Size.Y * 0.5f, entry, Vx.Face.Semi, 18f, x.Hot || _page is SignInPage or AccountPage ? Vx.Frost : Vx.Cyan),
                 () => Go(PlayerAccount.SignedIn ? "account" : "signin"))
                 { Position = new Vector2(Vx.F(12 + 46 + 14), Vx.F(TopBar * 0.5f)), Size = new Vector2(entryW + Vx.F(6), Vx.F(26)), TooltipText = Localization.Tr("Your player account") });
         return it;

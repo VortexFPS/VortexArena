@@ -440,7 +440,16 @@ public sealed partial class HostPage : VxPage
         {
             float cap = Vx.F(40), top = Size.Y - cap;
             Cover(Vx.MapThumb(Map), new Rect2(0f, 0f, Size.X, top), Hot || Selected ? Colors.White : new Color(0.86f, 0.86f, 0.86f));
-            Vx.Cut(GetCanvasItem(), new Rect2(0f, top, Size.X, cap), Selected ? Vx.Frost : Hot ? new Color("2b333e") : new Color("1b212a"), Vx.F(11));
+            var strip = new Rect2(0f, top, Size.X, cap);
+            if (Selected)
+            {
+                PickedBack(strip);
+                Vx.Outline(this, new Rect2(0f, 0f, Size.X, top), Vx.Blue, Vx.L(2));
+            }
+            else
+            {
+                Vx.Cut(GetCanvasItem(), strip, Hot ? new Color("2b333e") : new Color("1b212a"), Vx.F(11));
+            }
             float cy = top + cap * 0.5f;
             Put(Vx.F(12), cy, _title, Vx.Face.Semi, 19f, null, Size.X - Vx.F(12 + 48));
             Tick(Size.X - Vx.F(36), cy, _page._list.Contains(Map));

@@ -175,12 +175,24 @@ public sealed partial class TrainingEnv
     public const byte TrainSupFlagHazardCorrJump = 0x04;
 
     /// <summary>
-    /// True ONLY in training mode (never BenchMode, never eval policy, never Stage 12) when opt-in cvar
-    /// <c>bot_neural_safety_verifier</c> is non-zero. Strictly 0 runtime cost when false (Wave 16 F3).
+    /// True ONLY for real-map traversal, combat, CTF, and circuit stages (S6, S9, S10, S11) where the
+    /// training-only <see cref="NeuralSafetyVerifier"/> is permitted to run (Wave 21 W21-A1).
+    /// Excludes all generated/speed-drill/early stages (S1–S5, S7, S8) and Stage 12 (<see cref="CourseGenerator.Stage.ArrivalHold"/>).
+    /// </summary>
+    public static bool StageSupportsSafetyVerifier(CourseGenerator.Stage stage) =>
+        stage is CourseGenerator.Stage.RealMaps
+            or CourseGenerator.Stage.CombatTraversal
+            or CourseGenerator.Stage.RealCtf
+            or CourseGenerator.Stage.WaypointCircuits;
+
+    /// <summary>
+    /// True ONLY in training mode (never BenchMode, never eval policy) on real-map traversal/combat/CTF/circuit
+    /// stages (S6, S9, S10, S11 — never generated/speed-drill stages S1–S5, S7, S8 and never Stage 12) when
+    /// opt-in cvar <c>bot_neural_safety_verifier</c> is non-zero. Strictly 0 runtime cost when false (Wave 16 F3 / Wave 21 W21-A1).
     /// </summary>
     public bool IsSafetyVerifierActive =>
         IsTrainingCurriculumActive
-        && _cfg.Stage != CourseGenerator.Stage.ArrivalHold
+        && StageSupportsSafetyVerifier(_cfg.Stage)
         && ReadTrainingCvar("bot_neural_safety_verifier", 0f) != 0f;
 
     /// <summary>
@@ -447,6 +459,9 @@ public sealed partial class TrainingEnv
 
     /// <summary>Best episode geodesic potential tracked for agent <paramref name="index"/> (for tests).</summary>
     public float AgentBestPotential(int index) => _agents[index].BestPotential;
+
+    /// <summary>Most recent step safety verifier penalty applied to agent <paramref name="index"/> (for tests).</summary>
+    public float AgentSafetyVerifierPenalty(int index) => _agents[index].SafetyVerifierPenalty;
 
     /// <summary>Active <see cref="MapCourseSource"/> (for tests).</summary>
     public MapCourseSource? MapSource => _mapSource;
@@ -1959,7 +1974,7 @@ public sealed partial class TrainingEnv
                     && sv.SafeAlternativeFound
                     && sv.SafeActionMask != 0u
                     && sv.BestAlternative != SafetyAlternativeKind.None
-                    && _cfg.Stage != CourseGenerator.Stage.ArrivalHold)
+                    && StageSupportsSafetyVerifier(_cfg.Stage))
                 {
                     a.LastTrainSupFlags |= TrainSupFlagHazardCorrValid;
                     if (sv.CorrectiveJump)

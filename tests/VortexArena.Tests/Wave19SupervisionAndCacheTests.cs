@@ -1053,7 +1053,8 @@ public sealed class Wave19SupervisionAndCacheTests
             }
 
             // (d) Hazard corrective label (TrainSupFlagHazardCorrValid + quantized Move/Jump) fires at state t
-            //     BEFORE death/auto-reset when a grounded bot chooses a lethal edge action!
+            //     BEFORE death/auto-reset on a real-map stage (S6 RealMaps, Wave 21 W21-A1) when a grounded bot
+            //     chooses a lethal hazard action!
             //     Tested with Agents=2 (auto-reset ON!) so even if agent 0 dies and auto-resets during Step(),
             //     its state-t corrective hazard label MUST survive intact in CopyTrainSupervision & trailer!
             {
@@ -1065,7 +1066,7 @@ public sealed class Wave19SupervisionAndCacheTests
                 var envHaz = new TrainingEnv(new TrainingEnv.Config
                 {
                     Agents = 2,
-                    Stage = CourseGenerator.Stage.TrickJumps,
+                    Stage = CourseGenerator.Stage.RealMaps,
                     Seed = 1920,
                     BenchMode = false,
                     TraceFan = false,
@@ -1085,19 +1086,35 @@ public sealed class Wave19SupervisionAndCacheTests
                     Assert.True(envHaz.IsSafetyVerifierActive);
                     Assert.True(envHaz.TrainSupervisionActive);
 
-                    // Walk agent 0 grounded sideways off the TrickJumps platform edge into the lethal trigger_hurt pit!
-                    // (Walking without jumping keeps agent 0 OnGround right up to the cliff rim so the verifier
-                    // catches the fatal transition on state t BEFORE pit death/auto-reset.)
-                    // Agent 1 stands safely still at spawn (neutral move=0, jump=0).
+                    // Spawn a lethal trigger_hurt 220 qu ahead of agent 0 along fwdToGoal (guaranteed strictly inside
+                    // the room since |Target - Spawn| >= 512 qu) while agent 1 stands safely still at spawn!
+                    Player p0Walk = envHaz.AgentPlayer(0);
+                    Vector3 walkFwd = envHaz.AgentTarget(0) - p0Walk.Origin;
+                    walkFwd.Z = 0f;
+                    walkFwd = walkFwd.LengthSquared() > 1f ? Vector3.Normalize(walkFwd) : Vector3.UnitX;
+
+                    Entity aheadHurt = Api.Entities.Spawn();
+                    aheadHurt.ClassName = "trigger_hurt";
+                    aheadHurt.Dmg = 10000f;
+                    aheadHurt.Solid = Solid.Trigger;
+                    aheadHurt.Touch = (self, other) =>
+                    {
+                        if (other is Player pl && !pl.IsDead && pl.Health > 0f)
+                            Combat.Damage(pl, self, self, 10000f, DeathTypes.Void, pl.Origin, Vector3.Zero);
+                    };
+                    Api.Entities.SetOrigin(aheadHurt, p0Walk.Origin + walkFwd * 220f);
+                    Api.Entities.SetSize(aheadHurt, new Vector3(-32f, -32f, -32f), new Vector3(32f, 32f, 96f));
+                    envHaz.World!.Bots.Neural!.Features!.Build(envHaz.World.Services.EntityTable.All, envHaz.World.Warpzones.Zones);
+
                     bool sawHazardCorrLabel = false;
                     byte capturedFlags = 0;
                     byte capturedMove = 0;
                     for (int step = 0; step < 120; step++)
                     {
-                        // Agent 0: strafe right (move=3) on ground straight off the narrow platform side into the lethal pit.
-                        act[0] = 3f;
+                        // Agent 0: walk forward (move=1) directly toward the lethal trigger_hurt ahead.
+                        act[0] = 1f;
                         act[1] = 0f;
-                        // Agent 1: stand still safely.
+                        // Agent 1: stand still safely at spawn.
                         act[ActionEncoding.Size + 0] = 0f;
                         act[ActionEncoding.Size + 1] = 0f;
 
@@ -1113,7 +1130,7 @@ public sealed class Wave19SupervisionAndCacheTests
                         Assert.Equal(maskOut[0], BinaryPrimitives.ReadUInt32LittleEndian(trailerBuf.AsSpan(8, 4)));
                         Assert.Equal(maskOut[1], BinaryPrimitives.ReadUInt32LittleEndian(trailerBuf.AsSpan(12, 4)));
 
-                        // Agent 1 standing at spawn center MUST NOT emit hazard corrective label.
+                        // Agent 1 standing at spawn MUST NOT emit hazard corrective label.
                         Assert.Equal(0, flagsOut[1] & TrainingEnv.TrainSupFlagHazardCorrValid);
 
                         if ((flagsOut[0] & TrainingEnv.TrainSupFlagHazardCorrValid) != 0)
@@ -1122,17 +1139,17 @@ public sealed class Wave19SupervisionAndCacheTests
                             capturedFlags = flagsOut[0];
                             capturedMove = moveOut[0];
                             Assert.InRange(capturedMove, (byte)0, (byte)(ActionSpace.MoveCount - 1));
-                            // SpeedJumpOpp must NEVER co-fire on TrickJumps or when verifier flagged unsafe.
+                            // SpeedJumpOpp must NEVER co-fire on RealMaps or when verifier flagged unsafe.
                             Assert.Equal(0, capturedFlags & TrainingEnv.TrainSupFlagSpeedJumpOpp);
                             break;
                         }
                     }
 
                     Assert.True(sawHazardCorrLabel,
-                        "expected TrainSupFlagHazardCorrValid + quantized corrective move to fire on state t before pit fall");
+                        "expected TrainSupFlagHazardCorrValid + quantized corrective move to fire on state t before hazard death");
                     Assert.NotNull(envHaz.SafetyVerifier);
                     Assert.True(envHaz.SafetyVerifier!.SafeAlternativeFoundCount >= 1);
-                    _out.WriteLine($"W19-B2 hazard corrective label captured on TrickJumps: flags=0x{capturedFlags:x2} move={capturedMove} jump={(capturedFlags & TrainingEnv.TrainSupFlagHazardCorrJump) != 0}");
+                    _out.WriteLine($"W19-B2 hazard corrective label captured on RealMaps: flags=0x{capturedFlags:x2} move={capturedMove} jump={(capturedFlags & TrainingEnv.TrainSupFlagHazardCorrJump) != 0}");
 
                     // Verify state-t hazard corrective label STILL survives CopyTrainSupervision & trailer even when
                     // the agent dies AND auto-resets in-place during the EXACT same Step()!
@@ -1141,9 +1158,10 @@ public sealed class Wave19SupervisionAndCacheTests
                     Vector3 fwdToGoal = envHaz.AgentTarget(0) - p0.Origin;
                     fwdToGoal.Z = 0f;
                     fwdToGoal = fwdToGoal.LengthSquared() > 1f ? Vector3.Normalize(fwdToGoal) : Vector3.UnitX;
-                    Vector3 rightDir = new(fwdToGoal.Y, -fwdToGoal.X, 0f);
-                    // Spawn an immediate lethal trigger_hurt just 20 qu to agent 0's right so stepping right kills
-                    // agent 0 inside the exact 4-tick Step() while verifier certifies braking/left as safe at state t!
+                    // Spawn an immediate lethal trigger_hurt 8 qu outside the player+hurt Minkowski boundary along
+                    // fwdToGoal (works for any heading angle) so stepping forward kills agent 0 inside the exact 4-tick
+                    // Step() while the verifier certifies braking/lateral/back as safe at state t!
+                    float edgeDist = 44f / MathF.Max(MathF.Abs(fwdToGoal.X), MathF.Abs(fwdToGoal.Y)) + 8f;
                     Entity edgeHurt = Api.Entities.Spawn();
                     edgeHurt.ClassName = "trigger_hurt";
                     edgeHurt.Dmg = 10000f;
@@ -1153,13 +1171,13 @@ public sealed class Wave19SupervisionAndCacheTests
                         if (other is Player pl && !pl.IsDead && pl.Health > 0f)
                             Combat.Damage(pl, self, self, 10000f, DeathTypes.Void, pl.Origin, Vector3.Zero);
                     };
-                    Api.Entities.SetOrigin(edgeHurt, p0.Origin + rightDir * 52f);
+                    Api.Entities.SetOrigin(edgeHurt, p0.Origin + fwdToGoal * edgeDist);
                     Api.Entities.SetSize(edgeHurt, new Vector3(-28f, -28f, -32f), new Vector3(28f, 28f, 96f));
                     envHaz.World!.Bots.Neural!.Features!.Build(envHaz.World.Services.EntityTable.All, envHaz.World.Warpzones.Zones);
 
-                    p0.Velocity = rightDir * 360f;
+                    p0.Velocity = fwdToGoal * 360f;
                     p0.Flags |= EntFlags.OnGround | EntFlags.JumpReleased;
-                    act[0] = 3f; // strafe right into immediate lethal trigger_hurt!
+                    act[0] = 1f; // move forward into immediate lethal trigger_hurt!
                     act[1] = 0f;
                     act[ActionEncoding.Size + 0] = 0f;
                     act[ActionEncoding.Size + 1] = 0f;

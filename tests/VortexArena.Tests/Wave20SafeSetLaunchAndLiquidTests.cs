@@ -380,7 +380,7 @@ public sealed class Wave20SafeSetLaunchAndLiquidTests
             var env = new TrainingEnv(new TrainingEnv.Config
             {
                 Agents = 2,
-                Stage = CourseGenerator.Stage.TrickJumps,
+                Stage = CourseGenerator.Stage.RealMaps,
                 Seed = 2020,
                 BenchMode = false,
                 TraceFan = false,
@@ -397,16 +397,18 @@ public sealed class Wave20SafeSetLaunchAndLiquidTests
             try
             {
                 env.Reset(obs);
+                Assert.True(env.IsSafetyVerifierActive);
                 Assert.True(env.TrainSupervisionActive);
                 Assert.Equal(16, Program.GetStepResultSupervisionTrailerLength(env));
 
-                // Place lethal trigger_hurt immediately to agent 0's right so stepping right kills & auto-resets agent 0
-                // on the exact same Step(), proving SUP2 safe_mask survives same-step auto-reset!
+                // Place lethal trigger_hurt 8 qu outside the player+hurt Minkowski boundary along fwdToGoal so
+                // stepping forward kills & auto-resets agent 0 on the exact same Step(), proving SUP2 safe_mask
+                // survives same-step auto-reset on S6 RealMaps regardless of heading angle!
                 Player p0 = env.AgentPlayer(0);
                 Vector3 fwdToGoal = env.AgentTarget(0) - p0.Origin;
                 fwdToGoal.Z = 0f;
                 fwdToGoal = fwdToGoal.LengthSquared() > 1f ? Vector3.Normalize(fwdToGoal) : Vector3.UnitX;
-                Vector3 rightDir = new(fwdToGoal.Y, -fwdToGoal.X, 0f);
+                float edgeDist = 44f / MathF.Max(MathF.Abs(fwdToGoal.X), MathF.Abs(fwdToGoal.Y)) + 8f;
 
                 Entity edgeHurt = Api.Entities.Spawn();
                 edgeHurt.ClassName = "trigger_hurt";
@@ -417,13 +419,13 @@ public sealed class Wave20SafeSetLaunchAndLiquidTests
                     if (other is Player pl && !pl.IsDead && pl.Health > 0f)
                         Combat.Damage(pl, self, self, 10000f, DeathTypes.Void, pl.Origin, Vector3.Zero);
                 };
-                Api.Entities.SetOrigin(edgeHurt, p0.Origin + rightDir * 52f);
+                Api.Entities.SetOrigin(edgeHurt, p0.Origin + fwdToGoal * edgeDist);
                 Api.Entities.SetSize(edgeHurt, new Vector3(-28f, -28f, -32f), new Vector3(28f, 28f, 96f));
                 env.World!.Bots.Neural!.Features!.Build(env.World.Services.EntityTable.All, env.World.Warpzones.Zones);
 
-                p0.Velocity = rightDir * 360f;
+                p0.Velocity = fwdToGoal * 360f;
                 p0.Flags |= EntFlags.OnGround | EntFlags.JumpReleased;
-                act[0] = 3f; // strafe right directly into trigger_hurt
+                act[0] = 1f; // move forward directly into trigger_hurt
                 act[1] = 0f;
                 act[ActionEncoding.Size + 0] = 0f;
                 act[ActionEncoding.Size + 1] = 0f;

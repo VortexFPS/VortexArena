@@ -350,15 +350,38 @@ public static class CourseGenerator
         var c = new Course();
         var world = new CollisionWorld();
         float half = 768f + (float)rng.NextDouble() * 1024f;
+        const float wallMargin = 96f;
+        float innerHalf = half - wallMargin;
         AddSlab(world, -half, -half, half, half, FloorTop);
         AddPerimeter(world, -half, -half, half, half);
         world.BuildGrid();
         c.World = world;
-        c.Spawn = RandomPointIn(rng, -half + 96f, half - 96f, FloorTop);
-        c.Target = RandomPointIn(rng, -half + 96f, half - 96f, FloorTop);
-        // A target already underfoot teaches nothing; push it out to at least a few seconds of running.
+        c.Spawn = RandomPointIn(rng, -innerHalf, innerHalf, FloorTop);
+        c.Target = RandomPointIn(rng, -innerHalf, innerHalf, FloorTop);
+        // A target already underfoot teaches nothing; push it out to at least a few seconds of running,
+        // reflecting any axis that would cross the perimeter wall margin so Target always stays strictly
+        // inside [-innerHalf, +innerHalf]^2 (Wave 21 W21-A2).
         if ((c.Target - c.Spawn).Length() < 512f)
-            c.Target = c.Spawn + Vector3.Normalize(new Vector3(1f, 1f, 0f)) * MathF.Min(768f, half - 128f);
+        {
+            float dist = MathF.Min(768f, half - 128f);
+            Vector3 dir = c.Target - c.Spawn;
+            dir.Z = 0f;
+            if (dir.LengthSquared() < 1e-4f)
+                dir = new Vector3(c.Spawn.X >= 0f ? -1f : 1f, c.Spawn.Y >= 0f ? -1f : 1f, 0f);
+            dir = Vector3.Normalize(dir);
+
+            float dx = dir.X * dist;
+            float dy = dir.Y * dist;
+            if (c.Spawn.X + dx < -innerHalf || c.Spawn.X + dx > innerHalf)
+                dx = -dx;
+            if (c.Spawn.Y + dy < -innerHalf || c.Spawn.Y + dy > innerHalf)
+                dy = -dy;
+
+            c.Target = new Vector3(
+                Math.Clamp(c.Spawn.X + dx, -innerHalf, innerHalf),
+                Math.Clamp(c.Spawn.Y + dy, -innerHalf, innerHalf),
+                FloorTop + 26f);
+        }
         return c;
     }
 

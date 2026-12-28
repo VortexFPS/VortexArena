@@ -1271,4 +1271,114 @@ public sealed class Wave24RampPerceptionAndEarlySafetyTests
             finally { gw.Shutdown(); }
         }
     }
+
+    [Fact]
+    public void W24C_ProgressFilteredSafeMask_ExcludesBrakeAndRetreat_FallsBackOnDeadEnd_ZeroFlips_ZeroAllocs()
+    {
+        // Arena: Flat deck X in [-512, 512], Y in [-384, 384], Z=0 with a lava pit straight ahead in X in [0, 224], Y in [-128, 128].
+        // Route target is on the left flank at (280, 256, 24), so turning left (+Y) around the lava makes strong forward
+        // progress while braking (move=0) or retreating (-X) does NOT advance.
+        var col = new CollisionWorld();
+        col.AddBrush(Brush.FromBox(new Vector3(-512f, -384f, -64f), new Vector3(512f, 384f, 0f), SuperContents.Solid));
+        col.AddBrush(Brush.FromBox(new Vector3(0f, -128f, -32f), new Vector3(224f, 128f, 32f), SuperContents.Lava));
+        col.BuildGrid();
+
+        var gw = new GameWorld(col, new List<EntityDict>
+        {
+            new("worldspawn"),
+            new("info_player_deathmatch", new Vector3(-256f, 0f, 24f)),
+        });
+        gw.Boot("dm");
+        try
+        {
+            NavField field = NavFieldBaker.Bake(col, "w24c_progress_mask", NavFieldIo.GeometryHash(col), gw.Services.EntityTable.All);
+            var features = new MapFeatures();
+            features.Build(gw.Services.EntityTable.All, gw.Warpzones.Zones);
+            NavDistanceField routeAdvance = NavDistanceField.Build(field, new Vector3(280f, 256f, 24f));
+            var verifier = new NeuralSafetyVerifier();
+            Player bot = gw.Clients.ClientConnect(isBot: true, netName: "w24c_bot").Player;
+            bot.Mins = SpawnSystem.PlayerMins;
+            bot.Maxs = SpawnSystem.PlayerMaxs;
+            bot.Origin = new Vector3(-128f, 0f, 24f);
+            bot.OldOrigin = bot.Origin;
+            bot.Velocity = new Vector3(360f, 0f, 0f);
+            bot.Angles = Vector3.Zero;
+            bot.ViewAngles = Vector3.Zero;
+            bot.Flags = EntFlags.OnGround | EntFlags.JumpReleased;
+            bot.GroundNormal = Vector3.UnitZ;
+            bot.Health = 100f;
+            bot.DeadState = DeadFlag.No;
+            gw.ServerServices.ServerEntities.LinkPlayer(bot);
+
+            float[] obs = new float[NeuralObservation.Size];
+            field.SampleLandingAndClearance(bot.Origin, bot.Velocity, onGround: true, isDucked: false,
+                gravity: 800f, jumpVelocity: 270f, maxSpeed: 360f, Vector3.UnitX,
+                obs.AsSpan(NeuralObservation.OffLanding, NavField.LandingFloats));
+
+            var straightIntoLava = new NeuralAction { MoveForward = 1f, MoveRight = 0f, Jump = false, WeaponSelect = -1 };
+            SafetyVerificationResult full = verifier.Evaluate(
+                bot, in straightIntoLava, Vector3.UnitX, obs, field, routeAdvance, features,
+                gw.Time, maxSpeed: 360f, worldMinsZ: -512f, isStage12: false,
+                shortForecastTicks: 40, progressFilteredMask: false);
+            SafetyVerificationResult filtered = verifier.Evaluate(
+                bot, in straightIntoLava, Vector3.UnitX, obs, field, routeAdvance, features,
+                gw.Time, maxSpeed: 360f, worldMinsZ: -512f, isStage12: false,
+                shortForecastTicks: 40, progressFilteredMask: true);
+
+            Assert.True(full.ChosenUnsafe && full.SafeAlternativeFound);
+            Assert.True(filtered.ChosenUnsafe && filtered.SafeAlternativeFound);
+            // Filtered mask must be a strict non-empty subset of full mask and exclude Brake (bit 0 and bit 9)!
+            Assert.NotEqual(0u, filtered.SafeActionMask);
+            Assert.Equal(filtered.SafeActionMask, filtered.SafeActionMask & full.SafeActionMask);
+            Assert.Equal(0u, filtered.SafeActionMask & (1u | (1u << ActionSpace.MoveCount)));
+            Assert.True(System.Numerics.BitOperations.PopCount(filtered.SafeActionMask) < System.Numerics.BitOperations.PopCount(full.SafeActionMask));
+
+            // Verify 0-flip state-only bit-identity across all unsafe chosen actions!
+            uint expected = filtered.SafeActionMask;
+            for (int j = 0; j < 2; j++)
+            {
+                for (int m = 0; m < ActionSpace.MoveCount; m++)
+                {
+                    (float mf, float mr) = ActionSpace.MoveComponents((byte)m);
+                    var act = new NeuralAction { MoveForward = mf, MoveRight = mr, Jump = j != 0, WeaponSelect = -1 };
+                    SafetyVerificationResult r = verifier.Evaluate(
+                        bot, in act, Vector3.UnitX, obs, field, routeAdvance, features,
+                        gw.Time, maxSpeed: 360f, worldMinsZ: -512f, isStage12: false,
+                        shortForecastTicks: 40, progressFilteredMask: true);
+                    if (r.ChosenUnsafe)
+                        Assert.Equal(expected, r.SafeActionMask);
+                }
+            }
+
+            // Verify 0 B heap allocations across 32 warmed calls!
+            long allocBefore = GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < 32; i++)
+            {
+                _ = verifier.Evaluate(
+                    bot, in straightIntoLava, Vector3.UnitX, obs, field, routeAdvance, features,
+                    gw.Time, maxSpeed: 360f, worldMinsZ: -512f, isStage12: false,
+                    shortForecastTicks: 40, progressFilteredMask: true);
+            }
+            Assert.Equal(0L, GC.GetAllocatedBytesForCurrentThread() - allocBefore);
+
+            // Dead-end fallback: when target is directly behind the lava wall such that NO safe forward move advances
+            // past startDist - 16 (target at (-128, 0, 24) = current pos), progressMask falls back cleanly to full safeMask!
+            NavDistanceField routeAtSelf = NavDistanceField.Build(field, new Vector3(-128f, 0f, 24f));
+            SafetyVerificationResult fallbackFull = verifier.Evaluate(
+                bot, in straightIntoLava, Vector3.UnitX, obs, field, routeAtSelf, features,
+                gw.Time, maxSpeed: 360f, worldMinsZ: -512f, isStage12: false,
+                shortForecastTicks: 40, progressFilteredMask: false);
+            SafetyVerificationResult fallbackFiltered = verifier.Evaluate(
+                bot, in straightIntoLava, Vector3.UnitX, obs, field, routeAtSelf, features,
+                gw.Time, maxSpeed: 360f, worldMinsZ: -512f, isStage12: false,
+                shortForecastTicks: 40, progressFilteredMask: true);
+            Assert.Equal(fallbackFull.SafeActionMask, fallbackFiltered.SafeActionMask);
+
+            _out.WriteLine($"W24-C progress mask: full=0x{full.SafeActionMask:x5} ({System.Numerics.BitOperations.PopCount(full.SafeActionMask)} bits) -> filtered=0x{filtered.SafeActionMask:x5} ({System.Numerics.BitOperations.PopCount(filtered.SafeActionMask)} bits), dead-end fallback=0x{fallbackFiltered.SafeActionMask:x5}, 0 B allocs");
+        }
+        finally
+        {
+            gw.Shutdown();
+        }
+    }
 }

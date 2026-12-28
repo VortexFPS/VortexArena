@@ -216,6 +216,15 @@ public sealed partial class TrainingEnv
     }
 
     /// <summary>
+    /// Training-only progress-filtered <c>SafeActionMask</c> gate (Wave 24 W24-C). Strictly requires
+    /// <see cref="IsSafetyVerifierActive"/> (live RL training on S6, S9, S10, S11 only) and
+    /// <c>bot_neural_safety_progress_mask != 0</c>.
+    /// </summary>
+    public bool SafetyProgressMaskActive =>
+        IsSafetyVerifierActive
+        && ReadTrainingCvar("bot_neural_safety_progress_mask", 0f) != 0f;
+
+    /// <summary>
     /// True ONLY during live RL training (never <c>BenchMode</c>, never eval policy) when opt-in cvar
     /// <c>bot_neural_train_supervision</c> is non-zero. Strictly 0 wire overhead and 0 runtime cost when false (Wave 19 W19-B2).
     /// </summary>
@@ -2139,6 +2148,7 @@ public sealed partial class TrainingEnv
         bool runSafetyVerifier = IsSafetyVerifierActive;
         int effectiveSafetyShortTicks = EffectiveSafetyShortForecastTicks;
         bool earlySafetyProbes = effectiveSafetyShortTicks > NeuralSafetyVerifier.ShortForecastTicks;
+        bool safetyProgressMask = SafetyProgressMaskActive;
         bool trainSupervision = TrainSupervisionActive;
         bool speedDrillCvar = trainSupervision
             && (_cfg.Stage is CourseGenerator.Stage.Flat or CourseGenerator.Stage.Corridor)
@@ -2183,7 +2193,8 @@ public sealed partial class TrainingEnv
                     a.Brain.Nav.MaxSpeed,
                     worldMinsZ,
                     isStage12: _cfg.Stage == CourseGenerator.Stage.ArrivalHold,
-                    shortForecastTicks: effectiveSafetyShortTicks);
+                    shortForecastTicks: effectiveSafetyShortTicks,
+                    progressFilteredMask: safetyProgressMask);
                 a.LastSafetyVerification = sv;
                 a.SafetyVerifierPenalty = sv.Penalty;
             }

@@ -186,7 +186,8 @@ public sealed class NeuralSafetyVerifier
         float maxSpeed,
         float worldMinsZ,
         bool isStage12 = false,
-        int shortForecastTicks = ShortForecastTicks)
+        int shortForecastTicks = ShortForecastTicks,
+        bool progressFilteredMask = false)
     {
         if (isStage12 || bot.IsDead || bot.Health <= 0f || bot.WaterLevel > 0 || bot.LadderEntity is not null)
             return SafetyVerificationResult.Skipped;
@@ -261,6 +262,8 @@ public sealed class NeuralSafetyVerifier
         byte bestMove = 0;
         bool bestJump = false;
         float bestAltDist = float.MaxValue;
+        Span<float> candDists = stackalloc float[SafeActionCount];
+        candDists.Fill(float.MaxValue);
 
         for (int j = 0; j < 2; j++)
         {
@@ -305,7 +308,9 @@ public sealed class NeuralSafetyVerifier
                         continue;
                 }
 
-                safeMask |= 1u << (bitBase + m);
+                int bit = bitBase + m;
+                safeMask |= 1u << bit;
+                candDists[bit] = endDist;
 
                 if (!foundSafe || endDist < bestAltDist - 1e-4f)
                 {
@@ -319,6 +324,27 @@ public sealed class NeuralSafetyVerifier
 
         if (!foundSafe || safeMask == 0u)
             return new SafetyVerificationResult(true, true, false, false, SafetyAlternativeKind.None, 0f);
+
+        // W24-C: When opt-in progress-filtered safe-set supervision is active and at least one safe steering
+        // move genuinely advances toward the goal (bestAltDist < startDist - 16), restrict SafeActionMask to
+        // advancing safe candidates within +64 qu of bestAltDist so Safe-Set NLL teaches fast safe steering
+        // rather than lazy braking/retreating. Falls back to the full safeMask on dead-end cliffs where
+        // braking/retreating is genuinely required to survive. 100% state-only (zero dependence on chosenAction).
+        if (progressFilteredMask
+            && route is not null
+            && startDist < NavDistanceField.Unreachable
+            && bestAltDist < startDist - 16f)
+        {
+            float maxAllowedDist = MathF.Min(startDist - 8f, bestAltDist + 64f);
+            uint progressMask = 0u;
+            for (int bit = 0; bit < SafeActionCount; bit++)
+            {
+                if ((safeMask & (1u << bit)) != 0u && candDists[bit] <= maxAllowedDist)
+                    progressMask |= 1u << bit;
+            }
+            if (progressMask != 0u)
+                safeMask = progressMask;
+        }
 
         SafetyAlternativeKind bestAlt = ClassifyAlternative(bestMove, bestJump, referenceFrame, bot.Velocity);
 

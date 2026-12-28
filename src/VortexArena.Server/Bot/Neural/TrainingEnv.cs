@@ -750,7 +750,10 @@ public sealed partial class TrainingEnv
             Cvars.Set(kv.Key, kv.Value);
 
         if (_cfg.BenchMode || _evalPolicy is not null)
+        {
             Cvars.Set("bot_neural_train_supervision", "0");
+            Cvars.Set("bot_neural_safety_verifier", "0");
+        }
 
         _world.Bots.MaxClients = Math.Max(_world.Bots.MaxClients, _cfg.Agents * 2 + 4);
         _hasCustomTicksPerThink = ExtraCvars.ContainsKey("bot_neural_ticks_per_think");

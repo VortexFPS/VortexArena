@@ -437,12 +437,13 @@ public sealed class Wave19SupervisionAndCacheTests
             gwSky.Shutdown();
         }
 
-        // (b) Fast sloped ramp crest departure into void WITHOUT jumping and with ALL observation hazard channels zeroed:
-        //     ONLY the new W19-B1 slope/ramp departure trigger in IsNearExposedOrHazardEdge can fire!
+        // (b) Fast sloped ramp crest departure into void WITHOUT jumping and with safe landing-perception obs:
+        //     initialize obs[OffLanding + 0/12/26] = 1.0f (safe clearance >= 0.25f) so ONLY the W19-B1
+        //     slope/ramp departure trigger in IsNearExposedOrHazardEdge can fire (NOT zeroed obs[602] == 0.0f!).
         var rampCol = new CollisionWorld();
-        // Approach flat floor X in [-256, -128], Z = 0; then sloped ramp X in [-128, 128] rising from Z = 0 to Z = 112 (~23.6 deg).
+        // Solid base slab X in [-384, 128], Z in [-64, 0] with sloped ramp rising on top from X = -128 (Z = 0) to X = 128 (Z = 112, ~23.6 deg).
         // Open abyss beyond X > 128!
-        rampCol.AddBrush(Brush.FromBox(new Vector3(-320f, -192f, -64f), new Vector3(-128f, 192f, 0f), SuperContents.Solid));
+        rampCol.AddBrush(Brush.FromBox(new Vector3(-384f, -192f, -64f), new Vector3(128f, 192f, 0f), SuperContents.Solid));
         rampCol.AddBrush(BuildRampBrush(-128f, 128f, -192f, 192f, -64f, 0f, 112f));
         rampCol.BuildGrid();
 
@@ -463,6 +464,77 @@ public sealed class Wave19SupervisionAndCacheTests
             bot.Mins = SpawnSystem.PlayerMins;
             bot.Maxs = SpawnSystem.PlayerMaxs;
 
+            // Safe landing-perception obs (no patch hazard, no landing warning, safe forward clearance = 1.0 >= 0.25f)
+            // so check 2b (obs[602] <= 0.25f) CANNOT trigger and slope/ramp departure is tested in isolation.
+            var safeObs = new float[NeuralObservation.Size];
+            safeObs[NeuralObservation.OffLanding + 0] = 1.0f;
+            safeObs[NeuralObservation.OffLanding + 12] = 1.0f;
+            safeObs[NeuralObservation.OffLanding + 26] = 1.0f;
+            var runOffCrest = new NeuralAction { MoveForward = 1f, MoveRight = 0f, Jump = false, WeaponSelect = -1 };
+            Vector3 refFrame = Vector3.UnitX;
+
+            var verifier = new NeuralSafetyVerifier();
+            const float rampWorldMinsZ = -1200f;
+
+            // Control 1 (flat floor at X = -224): neither flat ground (UnitZ) nor uninitialized GroundNormal (Zero)
+            // may trigger with safeObs.
+            TraceResult flatTr = Api.Trace.Trace(
+                new Vector3(-224f, 0f, 64f), bot.Mins, bot.Maxs,
+                new Vector3(-224f, 0f, -32f), MoveFilter.NoMonsters, bot);
+            Assert.True(flatTr.Fraction < 1f && flatTr.PlaneNormal.Z >= 0.999f);
+            bot.Origin = flatTr.EndPos;
+            bot.OldOrigin = flatTr.EndPos;
+            bot.GroundEntity = flatTr.Ent;
+            bot.Velocity = new Vector3(320f, 0f, 0f);
+            bot.Angles = Vector3.Zero;
+            bot.ViewAngles = Vector3.Zero;
+            bot.Flags |= EntFlags.OnGround | EntFlags.JumpReleased;
+            gwRamp.ServerServices.ServerEntities.LinkPlayer(bot);
+
+            bot.GroundNormal = Vector3.UnitZ;
+            SafetyVerificationResult flatRes = verifier.Evaluate(
+                bot, in runOffCrest, refFrame, safeObs, field, route, features,
+                gwRamp.Time, maxSpeed: 360f, worldMinsZ: rampWorldMinsZ, isStage12: false);
+            Assert.False(flatRes.Evaluated, "flat ground with safeObs MUST NOT trigger verifier");
+
+            bot.GroundNormal = Vector3.Zero;
+            SafetyVerificationResult zeroNormalFlatRes = verifier.Evaluate(
+                bot, in runOffCrest, refFrame, safeObs, field, route, features,
+                gwRamp.Time, maxSpeed: 360f, worldMinsZ: rampWorldMinsZ, isStage12: false);
+            Assert.False(zeroNormalFlatRes.Evaluated, "uninitialized GroundNormal == Vector3.Zero on flat ground with safeObs MUST NOT trigger verifier");
+
+            // Control 2 (mid-ramp at X = -48, 176 qu before crest — outside flat 144-qu probe range, inside W19-B1 192-qu ramp probe):
+            // flat GroundNormal == UnitZ and uninitialized GroundNormal == Zero MUST NOT trigger, whereas the real sloped
+            // GroundNormal at the exact same position/velocity/safeObs MUST trigger on its own!
+            TraceResult midRampTr = Api.Trace.Trace(
+                new Vector3(-48f, 0f, 160f), bot.Mins, bot.Maxs,
+                new Vector3(-48f, 0f, -32f), MoveFilter.NoMonsters, bot);
+            Assert.True(midRampTr.Fraction < 1f && midRampTr.PlaneNormal.Z > 0.7f && midRampTr.PlaneNormal.Z < 0.995f,
+                $"expected mid-ramp sloped normal Z in (0.7, 0.995), got {midRampTr.PlaneNormal}");
+            bot.Origin = midRampTr.EndPos;
+            bot.OldOrigin = midRampTr.EndPos;
+            bot.GroundEntity = midRampTr.Ent;
+            bot.Velocity = new Vector3(320f, 0f, 0f); // pure horizontal speed, Velocity.Z == 0
+            gwRamp.ServerServices.ServerEntities.LinkPlayer(bot);
+
+            bot.GroundNormal = Vector3.UnitZ;
+            SafetyVerificationResult midFlatNormalRes = verifier.Evaluate(
+                bot, in runOffCrest, refFrame, safeObs, field, route, features,
+                gwRamp.Time, maxSpeed: 360f, worldMinsZ: rampWorldMinsZ, isStage12: false);
+            Assert.False(midFlatNormalRes.Evaluated, "flat GroundNormal at 176 qu before crest with safeObs MUST NOT trigger");
+
+            bot.GroundNormal = Vector3.Zero;
+            SafetyVerificationResult midZeroNormalRes = verifier.Evaluate(
+                bot, in runOffCrest, refFrame, safeObs, field, route, features,
+                gwRamp.Time, maxSpeed: 360f, worldMinsZ: rampWorldMinsZ, isStage12: false);
+            Assert.False(midZeroNormalRes.Evaluated, "uninitialized GroundNormal == Vector3.Zero at 176 qu before crest with safeObs MUST NOT trigger");
+
+            bot.GroundNormal = midRampTr.PlaneNormal;
+            SafetyVerificationResult midSlopedRes = verifier.Evaluate(
+                bot, in runOffCrest, refFrame, safeObs, field, route, features,
+                gwRamp.Time, maxSpeed: 360f, worldMinsZ: rampWorldMinsZ, isStage12: false);
+            Assert.True(midSlopedRes.Evaluated, "real sloped GroundNormal at 176 qu before crest MUST fire slope/ramp departure trigger on its own with safeObs");
+
             // Ground-settle on the sloped ramp at X = 48 (80 qu before the crest at X = 128) via real trace!
             TraceResult rampTr = Api.Trace.Trace(
                 new Vector3(48f, 0f, 160f), bot.Mins, bot.Maxs,
@@ -481,18 +553,11 @@ public sealed class Wave19SupervisionAndCacheTests
             bot.Flags |= EntFlags.OnGround | EntFlags.JumpReleased;
             gwRamp.ServerServices.ServerEntities.LinkPlayer(bot);
 
-            // All observation channels ZERO so ONLY the slope/ramp departure trigger in IsNearExposedOrHazardEdge triggers!
-            var zeroObs = new float[NeuralObservation.Size];
-            var runOffCrest = new NeuralAction { MoveForward = 1f, MoveRight = 0f, Jump = false, WeaponSelect = -1 };
-            Vector3 refFrame = Vector3.UnitX;
-
-            var verifier = new NeuralSafetyVerifier();
-            const float rampWorldMinsZ = -1200f;
             SafetyVerificationResult rampRes = verifier.Evaluate(
-                bot, in runOffCrest, refFrame, zeroObs, field, route, features,
+                bot, in runOffCrest, refFrame, safeObs, field, route, features,
                 gwRamp.Time, maxSpeed: 360f, worldMinsZ: rampWorldMinsZ, isStage12: false);
 
-            Assert.True(rampRes.Evaluated, "fast sloped ramp crest approaching void MUST trigger verifier");
+            Assert.True(rampRes.Evaluated, "fast sloped ramp crest approaching void MUST trigger verifier with safeObs");
             Assert.True(rampRes.ChosenUnsafe, "running fast over sloped ramp crest into void without jumping MUST be flagged unsafe");
             Assert.True(rampRes.SafeAlternativeFound, "verifier MUST find a safe discrete corrective action on the ramp");
             Assert.NotEqual(SafetyAlternativeKind.None, rampRes.BestAlternative);
@@ -508,11 +573,11 @@ public sealed class Wave19SupervisionAndCacheTests
             for (int i = 0; i < 6; i++)
             {
                 _ = verifier.Evaluate(
-                    bot, in runOffCrest, refFrame, zeroObs, field, route, features,
+                    bot, in runOffCrest, refFrame, safeObs, field, route, features,
                     gwRamp.Time, maxSpeed: 360f, worldMinsZ: rampWorldMinsZ, isStage12: false);
             }
             Assert.Equal(0L, GC.GetAllocatedBytesForCurrentThread() - rampAllocBefore);
-            _out.WriteLine($"W19-B1 sloped ramp departure caught: alt={rampRes.BestAlternative} move={rampRes.CorrectiveMove} jump={rampRes.CorrectiveJump}");
+            _out.WriteLine($"W19-B1 sloped ramp departure caught (isolated with safeObs): alt={rampRes.BestAlternative} move={rampRes.CorrectiveMove} jump={rampRes.CorrectiveJump}");
         }
         finally
         {
@@ -1110,6 +1175,159 @@ public sealed class Wave19SupervisionAndCacheTests
                 {
                     envHaz.Shutdown();
                 }
+            }
+        }
+        finally
+        {
+            ResetWave19Cvars();
+        }
+    }
+
+    // =============================================================================================
+    // Astra Pre-Launch Audit Finding #2: --eval-policy CLI Routing, Unknown Option Fail-Closed, & RunServer Guard
+    // =============================================================================================
+
+    [Fact]
+    public void W19B2_EvalPolicyCli_ForcesBenchMode_SuppressesTrainingCvars_AndRejectsUnknownOptions()
+    {
+        ResetWave19Cvars();
+        try
+        {
+            // 1. Exact Astra Finding #2 reproducer: --eval-policy with training supervision & safety verifier cvars
+            //    MUST parse with BenchSteps > 0 and PolicyPath set, validate cleanly, NEVER enter RunServer,
+            //    and suppress both TrainSupervisionActive and IsSafetyVerifierActive (0 SUP1 trailer bytes).
+            Program.Options opts = Program.Options.Parse(new[]
+            {
+                "--eval-policy", "data/neural/policy.vxpw",
+                "--cvar", "bot_neural_train_supervision=1",
+                "--cvar", "bot_neural_safety_verifier=1",
+            });
+            Assert.True(opts.Validate(out string? err), $"expected valid --eval-policy args, got: {err}");
+            Assert.Null(err);
+            Assert.True(opts.BenchSteps > 0, $"expected --eval-policy to force BenchSteps > 0, got {opts.BenchSteps}");
+            Assert.Equal("data/neural/policy.vxpw", opts.PolicyPath);
+            Assert.True(opts.EvalPolicyFlagged);
+            Assert.Null(opts.UnknownOption);
+
+            // Mirror RunBenchmark's TrainingEnv configuration (BenchMode = opts.BenchSteps > 0) and verify
+            // both cvars and runtime flags are stripped to 0 / false.
+            var env = new TrainingEnv(new TrainingEnv.Config
+            {
+                Agents = 1,
+                Stage = CourseGenerator.Stage.Flat,
+                Seed = 1992,
+                BenchMode = opts.BenchSteps > 0,
+                TraceFan = false,
+            });
+            var obs = new float[TrainingEnv.ObservationSize];
+            var rew = new float[1];
+            var done = new byte[1];
+            var trunc = new byte[1];
+            var act = new float[ActionEncoding.Size];
+            var trailerBuf = new byte[16];
+            try
+            {
+                Assert.False(env.TrainSupervisionActive, "--eval-policy BenchMode MUST suppress TrainSupervisionActive");
+                Assert.False(env.IsSafetyVerifierActive, "--eval-policy BenchMode MUST suppress IsSafetyVerifierActive");
+                env.Reset(obs);
+                Assert.False(env.TrainSupervisionActive);
+                Assert.False(env.IsSafetyVerifierActive);
+                Assert.Equal(0f, Cvars.FloatOr("bot_neural_train_supervision", 0f));
+                Assert.Equal(0f, Cvars.FloatOr("bot_neural_safety_verifier", 0f));
+                Assert.False(NeuralSafetyVerifier.CvarEnabled);
+                Assert.Equal(0, Program.GetStepResultSupervisionTrailerLength(env));
+                env.Step(act, obs, rew, done, trunc);
+                Assert.Equal(0, Program.WriteStepResultSupervisionTrailer(env, trailerBuf));
+                Assert.Null(env.SafetyVerifier);
+            }
+            finally
+            {
+                env.Shutdown();
+            }
+
+            // Defense-in-depth: RunServer itself MUST refuse opts with PolicyPath / EvalPolicyFlagged (returns 2).
+            Assert.Equal(2, Program.RunServer(opts));
+            var rawPolicyOpts = new Program.Options { PolicyPath = "data/neural/policy.vxpw" };
+            Assert.Equal(2, Program.RunServer(rawPolicyOpts));
+
+            // 2. Explicit --bench N overrides the default 100000 steps; --bench 0 fails validation cleanly.
+            Program.Options explicitBench = Program.Options.Parse(
+                new[] { "--eval-policy", "data/neural/policy.vxpw", "--bench", "250" },
+                applyExtraCvars: false);
+            Assert.True(explicitBench.Validate(out string? errExplicit));
+            Assert.Null(errExplicit);
+            Assert.Equal(250, explicitBench.BenchSteps);
+            Assert.Equal("data/neural/policy.vxpw", explicitBench.PolicyPath);
+
+            Assert.False(Program.ValidateCliArgs(
+                new[] { "--eval-policy", "data/neural/policy.vxpw", "--bench", "0" }, out string? errZeroBench));
+            Assert.NotNull(errZeroBench);
+
+            // 3. Missing or empty value for --eval-policy (and --policy without --bench) MUST fail validation cleanly.
+            Assert.False(Program.ValidateCliArgs(new[] { "--eval-policy" }, out string? errMissing1));
+            Assert.Contains("--eval-policy", errMissing1!, StringComparison.Ordinal);
+            Assert.Equal(2, Program.Main(new[] { "--eval-policy" }));
+
+            Assert.False(Program.ValidateCliArgs(new[] { "--eval-policy", "" }, out string? errMissing2));
+            Assert.Contains("--eval-policy", errMissing2!, StringComparison.Ordinal);
+
+            Assert.False(Program.ValidateCliArgs(
+                new[] { "--eval-policy", "--cvar", "bot_neural_train_supervision=1" }, out string? errMissing3));
+            Assert.Contains("--eval-policy", errMissing3!, StringComparison.Ordinal);
+
+            Assert.False(Program.ValidateCliArgs(
+                new[] { "--policy", "data/neural/policy.vxpw", "--cvar", "bot_neural_train_supervision=1" },
+                out string? errPolicyNoBench));
+            Assert.Contains("--bench", errPolicyNoBench!, StringComparison.Ordinal);
+
+            // 4. Unknown options MUST fail closed in Options.Validate, ValidateCliArgs, and Program.Main!
+            Program.Options bogus = Program.Options.Parse(new[] { "--bogus-flag" }, applyExtraCvars: false);
+            Assert.Equal("--bogus-flag", bogus.UnknownOption);
+            Assert.False(bogus.Validate(out string? bogusErr));
+            Assert.Contains("unknown option: --bogus-flag", bogusErr!, StringComparison.Ordinal);
+
+            Assert.False(Program.ValidateCliArgs(
+                new[] { "--port", "0", "--bogus-flag" }, out string? bogusErr2));
+            Assert.Contains("unknown option: --bogus-flag", bogusErr2!, StringComparison.Ordinal);
+            Assert.Equal(2, Program.Main(new[] { "--bogus-flag" }));
+
+            // 5. End-to-end Program.Main smoke with --eval-policy + training cvars enters RunBenchmark (rc == 0)
+            //    and leaves both training cvars stripped to 0.
+            string? repoRoot = FindRepoRoot();
+            if (repoRoot is not null)
+            {
+                string policyPath = Path.Combine(repoRoot, "data", "neural", "policy.vxpw");
+                TextWriter prevOut = Console.Out;
+                TextWriter prevErr = Console.Error;
+                using var swOut = new StringWriter();
+                using var swErr = new StringWriter();
+                Console.SetOut(swOut);
+                Console.SetError(swErr);
+                int rc;
+                try
+                {
+                    rc = Program.Main(new[]
+                    {
+                        "--eval-policy", policyPath,
+                        "--bench", "8",
+                        "--stage", "1",
+                        "--agents", "1",
+                        "--no-tracefan",
+                        "--cvar", "bot_neural_train_supervision=1",
+                        "--cvar", "bot_neural_safety_verifier=1",
+                    });
+                }
+                finally
+                {
+                    Console.SetOut(prevOut);
+                    Console.SetError(prevErr);
+                }
+
+                Assert.Equal(0, rc);
+                Assert.Contains("steps", swOut.ToString(), StringComparison.Ordinal);
+                Assert.Equal(0f, Cvars.FloatOr("bot_neural_train_supervision", 0f));
+                Assert.Equal(0f, Cvars.FloatOr("bot_neural_safety_verifier", 0f));
+                Assert.False(NeuralSafetyVerifier.CvarEnabled);
             }
         }
         finally

@@ -577,8 +577,15 @@ public static class Program
     // serve
     // =============================================================================================
 
-    private static int RunServer(Options opts)
+    internal static int RunServer(Options opts)
     {
+        if (opts.EvalPolicyFlagged || !string.IsNullOrWhiteSpace(opts.PolicyPath))
+        {
+            Console.Error.WriteLine(
+                "[neural-host] ERROR: policy evaluation (--policy / --eval-policy) cannot enter training server mode");
+            return 2;
+        }
+
         InstallHeadlessNoopSinks();
 
         IPAddress bind = IPAddress.Loopback;
@@ -1454,7 +1461,7 @@ public static class Program
     // CLI
     // =============================================================================================
 
-    private sealed class Options
+    internal sealed class Options
     {
         public int Port;
         public string Bind = "";
@@ -1464,6 +1471,7 @@ public static class Program
         public int Stage = 1;
         public int Seed = 1;
         public int BenchSteps;
+        public bool BenchExplicit;
         public int BenchEpisodes;
         public int MaxSteps = TrainingEnv.Config.DefaultMaxSteps;
         public bool MaxStepsExplicit;
@@ -1476,6 +1484,8 @@ public static class Program
         public bool Scripted;
         public bool Debug;
         public string? PolicyPath;
+        public bool PolicyFlagged;
+        public bool EvalPolicyFlagged;
         public bool PolicyExternal;
         public bool EvalHeldOut;
         public string? EpisodeJsonPath;
@@ -1489,11 +1499,39 @@ public static class Program
         public bool ReplayCvarRequested;
         public int ObsSize;
         public bool ObsSizeExplicit;
+        public List<string> UnknownArgs { get; } = new();
+        public string? UnknownOption;
+        public string? MissingValueOption;
         public bool ShowHelp;
 
         public bool Validate(out string? error)
         {
             error = null;
+            if (UnknownOption is not null)
+            {
+                error = $"unknown option: {UnknownOption}";
+                return false;
+            }
+            if (MissingValueOption is not null)
+            {
+                error = $"{MissingValueOption} requires a value";
+                return false;
+            }
+            if (EvalPolicyFlagged && string.IsNullOrWhiteSpace(PolicyPath))
+            {
+                error = "--eval-policy requires PATH";
+                return false;
+            }
+            if (PolicyFlagged && string.IsNullOrWhiteSpace(PolicyPath))
+            {
+                error = "--policy requires PATH";
+                return false;
+            }
+            if ((EvalPolicyFlagged || !string.IsNullOrWhiteSpace(PolicyPath)) && BenchSteps <= 0)
+            {
+                error = "--policy / --eval-policy requires benchmark/evaluation mode (--bench N > 0; rejected in server/training mode)";
+                return false;
+            }
             if (ObsSizeExplicit && !NeuralLayoutDescriptor.IsSupportedInputSize(ObsSize))
             {
                 error = $"unsupported --obs-size {ObsSize}; expected {NeuralObservation.LegacySize}, {NeuralObservation.V2Size}, or {NeuralObservation.Size}";
@@ -1600,7 +1638,10 @@ public static class Program
               --no-tracefan   skip the per-think box sweeps (faster, and not what the live server does)
               --scripted      bench with a hold-forward policy instead of random actions
               --policy PATH   score an exported weight file on this stage's courses, run through
-                              the same locomotor the live server uses
+                              the same locomotor the live server uses (requires --bench)
+              --eval-policy PATH
+                              alias for benchmark policy evaluation (sets --policy PATH and defaults
+                              --bench to 100000; never enters training server mode)
               --episode-json PATH
                               write per-episode structured JSON diagnostics after --bench finishes
               --failure-replay-dir PATH
@@ -1622,6 +1663,7 @@ public static class Program
             for (int i = 0; i < args.Length; i++)
             {
                 string a = args[i];
+                string? PeekNext() => i + 1 < args.Length ? args[i + 1] : null;
                 string? Next() => i + 1 < args.Length ? args[++i] : null;
                 switch (a)
                 {
@@ -1640,7 +1682,10 @@ public static class Program
                         o.ObsSize = ParseInt(Next(), -1);
                         o.ObsSizeExplicit = true;
                         break;
-                    case "--bench": o.BenchSteps = ParseInt(Next(), 1000); break;
+                    case "--bench":
+                        o.BenchSteps = ParseInt(Next(), 1000);
+                        o.BenchExplicit = true;
+                        break;
                     case "--bench-episodes": o.BenchEpisodes = ParseInt(Next(), 0); break;
                     case "--max-steps":
                         o.MaxSteps = Math.Clamp(ParseInt(Next(), TrainingEnv.Config.DefaultMaxSteps), 60, 20000);
@@ -1683,13 +1728,39 @@ public static class Program
                         o.FailureReplayGenerationExplicit = true;
                         break;
                     case "--debug": o.Debug = true; break;
-                    case "--policy": o.PolicyPath = Next(); break;
+                    case "--policy":
+                    case "--eval-policy":
+                    {
+                        if (a == "--eval-policy")
+                            o.EvalPolicyFlagged = true;
+                        else
+                            o.PolicyFlagged = true;
+
+                        string? next = PeekNext();
+                        if (string.IsNullOrWhiteSpace(next) || next.StartsWith("--", StringComparison.Ordinal) || next == "-h")
+                        {
+                            if (next is not null && string.IsNullOrWhiteSpace(next))
+                                _ = Next();
+                            o.MissingValueOption ??= a;
+                        }
+                        else
+                        {
+                            o.PolicyPath = Next();
+                        }
+                        break;
+                    }
                     case "--policy-external": o.PolicyExternal = true; break;
                     case "--eval-held-out": o.EvalHeldOut = true; break;
                     case "--episode-json": o.EpisodeJsonPath = Next(); break;
                     case "--help" or "-h": o.ShowHelp = true; break;
+                    default:
+                        o.UnknownArgs.Add(a);
+                        o.UnknownOption ??= a;
+                        break;
                 }
             }
+            if (o.EvalPolicyFlagged && !o.BenchExplicit && o.BenchSteps <= 0)
+                o.BenchSteps = 100000;
             return o;
         }
 

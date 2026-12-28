@@ -1727,6 +1727,9 @@ public sealed partial class TrainingEnv
         bool built = false;
         a.HazardCategory = MapCourseSource.HazardRouteCategory.Ordinary;
         a.RouteGeometryFlags = MapCourseSource.RouteGeometryFlags.None;
+        a.PendingHazardStatRecord = false;
+        a.RequestedHazardCategory = MapCourseSource.HazardRouteCategory.Ordinary;
+        a.HazardFellBackToOrdinary = false;
 
         if (HazardCurriculumActive && !_replayForcedHardSubtype.HasValue)
         {
@@ -1744,8 +1747,9 @@ public sealed partial class TrainingEnv
                     a.CircuitIsHardDraw = true;
                     a.HazardCategory = reqCat;
                     a.RouteGeometryFlags = realizedFlags;
-                    if (!useSharedEpisodeRoute && _mapSource is not null)
-                        _mapSource.RecordHazardCurriculumDraw(reqCat, reqCat, realizedFlags);
+                    a.RequestedHazardCategory = reqCat;
+                    a.HazardFellBackToOrdinary = false;
+                    a.PendingHazardStatRecord = true;
                 }
             }
             if (!built)
@@ -1758,9 +1762,9 @@ public sealed partial class TrainingEnv
                     MapCourseSource.RouteGeometryFlags ordFlags = ComputeCircuitGeometryFlags(map.Field, plan, spawn, wt);
                     a.HazardCategory = MapCourseSource.HazardRouteCategory.Ordinary;
                     a.RouteGeometryFlags = ordFlags;
-                    if (!useSharedEpisodeRoute && _mapSource is not null)
-                        _mapSource.RecordHazardCurriculumDraw(reqCat, MapCourseSource.HazardRouteCategory.Ordinary, ordFlags,
-                            fellBackToOrdinary: reqCat != MapCourseSource.HazardRouteCategory.Ordinary);
+                    a.RequestedHazardCategory = reqCat;
+                    a.HazardFellBackToOrdinary = reqCat != MapCourseSource.HazardRouteCategory.Ordinary;
+                    a.PendingHazardStatRecord = true;
                 }
             }
         }
@@ -1802,6 +1806,17 @@ public sealed partial class TrainingEnv
             if (!BuildRandomCircuit(map, legs, useSharedEpisodeRoute, plan, out spawn))
                 throw new InvalidOperationException(
                     $"Stage 11 failed to construct a verified >=3-leg circuit on map '{map.Name}'");
+        }
+
+        if (HazardCurriculumActive && !_replayForcedHardSubtype.HasValue && !a.PendingHazardStatRecord)
+        {
+            TraceService wt = map.WorldTrace ??= new TraceService(map.World);
+            MapCourseSource.RouteGeometryFlags fbFlags = ComputeCircuitGeometryFlags(map.Field, plan, spawn, wt);
+            a.HazardCategory = MapCourseSource.HazardRouteCategory.Ordinary;
+            a.RouteGeometryFlags = fbFlags;
+            a.RequestedHazardCategory = _episodeHazardCategory;
+            a.HazardFellBackToOrdinary = _episodeHazardCategory != MapCourseSource.HazardRouteCategory.Ordinary;
+            a.PendingHazardStatRecord = true;
         }
 
         a.Plan = plan;

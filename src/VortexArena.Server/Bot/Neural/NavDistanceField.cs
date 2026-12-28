@@ -2643,10 +2643,29 @@ public sealed class NavDistanceField
     public bool InspectImmediateRouteEdges(
         Vector3 origin, int maxHops, float maxHorizontalDist,
         out bool hasStepUpClimb, out bool hasGapJump, out bool hasWarpTransit)
+        => InspectImmediateRouteEdges(
+            origin, maxHops, maxHorizontalDist,
+            out hasStepUpClimb, out hasGapJump, out hasWarpTransit,
+            out _, out _);
+
+    /// <summary>
+    /// Extended zero-allocation immediate route edge inspection that additionally identifies whether a vertical
+    /// step-up climb edge is truly <em>imminent</em> (within <paramref name="imminentMaxHops"/> hops AND within
+    /// <paramref name="imminentMaxHorizontalDist"/> qu horizontally of <paramref name="origin"/>) and reports its
+    /// horizontal climb direction so callers never grant unconditional jump exemptions for distant or perpendicular
+    /// climbs. Zero heap allocations (Wave 22 W22-F3b).
+    /// </summary>
+    public bool InspectImmediateRouteEdges(
+        Vector3 origin, int maxHops, float maxHorizontalDist,
+        out bool hasStepUpClimb, out bool hasGapJump, out bool hasWarpTransit,
+        out bool hasImminentStepUp, out Vector3 imminentClimbDir,
+        int imminentMaxHops = 2, float imminentMaxHorizontalDist = 80f)
     {
         hasStepUpClimb = false;
         hasGapJump = false;
         hasWarpTransit = false;
+        hasImminentStepUp = false;
+        imminentClimbDir = Vector3.Zero;
         if (maxHops <= 0 || !TryResolveSpanIndex(origin, out int curIdx))
             return false;
         if (_dist[curIdx] >= Unreachable)
@@ -2659,6 +2678,7 @@ public sealed class NavDistanceField
         float[] worldY = _index.FlatWorldY;
         _warpCache.TryGetValue(_field, out WarpLinks? warps);
         bool hasWarps = warps is not null && warps.EdgeKinds.Count > 0;
+        float imminentMaxDistSq = imminentMaxHorizontalDist * imminentMaxHorizontalDist;
 
         float walked = 0f;
         for (int hop = 0; hop < maxHops; hop++)
@@ -2681,7 +2701,35 @@ public sealed class NavDistanceField
 
             float forwardDz = settledZ[nxtIdx] - settledZ[curIdx];
             if (forwardDz > BotNavigation.StepHeight)
+            {
                 hasStepUpClimb = true;
+                if (!hasImminentStepUp && hop < imminentMaxHops)
+                {
+                    float toClimbX = worldX[nxtIdx] - origin.X;
+                    float toClimbY = worldY[nxtIdx] - origin.Y;
+                    float toClimbDistSq = toClimbX * toClimbX + toClimbY * toClimbY;
+                    if (toClimbDistSq <= imminentMaxDistSq)
+                    {
+                        hasImminentStepUp = true;
+                        if (toClimbDistSq >= 16f)
+                        {
+                            float invC = 1f / MathF.Sqrt(toClimbDistSq);
+                            imminentClimbDir = new Vector3(toClimbX * invC, toClimbY * invC, 0f);
+                        }
+                        else
+                        {
+                            float edx = worldX[nxtIdx] - worldX[curIdx];
+                            float edy = worldY[nxtIdx] - worldY[curIdx];
+                            float eLenSq = edx * edx + edy * edy;
+                            if (eLenSq >= 1e-4f)
+                            {
+                                float invE = 1f / MathF.Sqrt(eLenSq);
+                                imminentClimbDir = new Vector3(edx * invE, edy * invE, 0f);
+                            }
+                        }
+                    }
+                }
+            }
 
             float dx = worldX[nxtIdx] - worldX[curIdx];
             float dy = worldY[nxtIdx] - worldY[curIdx];

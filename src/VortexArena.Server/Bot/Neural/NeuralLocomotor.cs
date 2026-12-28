@@ -376,8 +376,10 @@ public sealed class NeuralLocomotor
         ThinkCount++;
         LastAction = action;
         _obs.NoteAction(action);
-        _lastJumpArcUnsafe = _observationSize >= NeuralObservation.Size
-            && _observation[NeuralObservation.OffLanding + 12] <= -0.5f;
+        float jumpArcScore = _observationSize >= NeuralObservation.Size
+            ? _observation[NeuralObservation.OffLanding + 12]
+            : 1f;
+        _lastJumpArcUnsafe = jumpArcScore <= -0.5f;
         _lastWeaponAttackRequested = action.Attack1 || action.Attack2;
 
         // Resolve FINAL view angles BEFORE projecting wishmove (Wave 7 F5).
@@ -422,7 +424,8 @@ public sealed class NeuralLocomotor
                 earlyBrakeActive: earlyBrakeActive,
                 recenterActive: recenterActive,
                 excludeProStrafe: ExcludeProStrafe,
-                features: features);
+                features: features,
+                jumpArcScore: jumpArcScore);
 
             float effTickDt = tickDt > 0f ? tickDt : dt;
             bool traversalOwnsView = _traversal.OwnerMode is TraversalOwnerMode.OrdinaryTraversal
@@ -488,12 +491,13 @@ public sealed class NeuralLocomotor
     private static float commonSignedPitch(float pitch) => QMath.NormalizeSignedAngle(pitch);
 
     /// <summary>
-    /// Wave 20 W20-F2 + Wave 22 W22-F3b: cached-channel (<c>obs[588] &lt;= -0.5f</c>) unsafe optional-hop veto
-    /// under <see cref="TraversalOwnerMode.MovementWeapon"/> camera ownership.
-    /// Above 560 qu/s matches W20-F2; between <see cref="TraversalController.MovementWeaponHopVetoMinSpeed"/> and
-    /// 560 qu/s additionally requires <c>!RouteRequiresJumpOrTransit</c>, <c>!RouteRequiresGapJump</c>, and
-    /// verified ordinary single-cell walk/ramp immediate edges (<see cref="TraversalState.ImmediateEdgesOrdinaryWalkOrRamp"/>).
-    /// Never vetoes actual weapon fire (<c>Attack1</c>/<c>Attack2</c>), validated weapon-gap approaches, or validated transits.
+    /// Wave 20 W20-F2 + Wave 22 W22-F3b: unified cached-channel (<c>obs[588] &lt;= -0.5f</c>) unsafe optional-hop
+    /// veto under <see cref="TraversalOwnerMode.MovementWeapon"/> camera ownership for horizontal speeds strictly
+    /// above <see cref="TraversalController.MovementWeaponHopVetoMinSpeed"/> (default 320 qu/s).
+    /// At ALL speeds above the threshold (including &gt; 560 qu/s), strictly honors <c>!RouteRequiresJumpOrTransit</c>,
+    /// <c>!RouteRequiresGapJump</c>, <c>!RouteRequiresImminentClimb</c>,
+    /// <see cref="TraversalState.ImmediateEdgesOrdinaryWalkOrRamp"/>, <c>!ValidatedWeaponGapActive</c>,
+    /// <c>!Attack1</c>/<c>!Attack2</c>, <c>!ExcludedProStrafe</c>, and non-validated-transit checks.
     /// Zero extra raycasts and zero heap allocations.
     /// </summary>
     private bool ShouldVetoHighSpeedMovementWeaponHop(
@@ -518,18 +522,16 @@ public sealed class NeuralLocomotor
             return false;
         if (!_lastJumpArcUnsafe)
             return false;
+        float minSpeed = TraversalController.MovementWeaponHopVetoMinSpeed;
         float vx = bot.Velocity.X, vy = bot.Velocity.Y;
         float speedSq = vx * vx + vy * vy;
-        if (speedSq <= 560f * 560f)
-        {
-            float minSpeed = TraversalController.MovementWeaponHopVetoMinSpeed;
-            if (minSpeed >= 560f || speedSq < minSpeed * minSpeed)
-                return false;
-            if (_traversal.RouteRequiresJumpOrTransit
-                || _traversal.RouteRequiresGapJump
-                || !_traversal.ImmediateEdgesOrdinaryWalkOrRamp)
-                return false;
-        }
+        if (speedSq <= minSpeed * minSpeed)
+            return false;
+        if (_traversal.RouteRequiresJumpOrTransit
+            || _traversal.RouteRequiresGapJump
+            || _traversal.RouteRequiresImminentClimb
+            || !_traversal.ImmediateEdgesOrdinaryWalkOrRamp)
+            return false;
         if (features is not null && field is not null
             && NavDistanceField.IsInsideValidatedTransit(field, bot.Origin, features))
             return false;

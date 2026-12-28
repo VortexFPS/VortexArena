@@ -514,23 +514,37 @@ public sealed class Wave22HazardCurriculumAndSafetyTests
                 gw.ServerServices.ServerEntities.LinkPlayer(bot);
 
                 int failing = 0;
+                int safeCount = 0;
                 uint mask0 = 0u;
                 byte move0 = 0;
                 bool jump0 = false;
+                uint unsafeBits = 0u;
                 for (int j = 0; j < 2; j++)
                 {
                     for (int m = 0; m < ActionSpace.MoveCount; m++)
                     {
+                        int actionIdx = j * ActionSpace.MoveCount + m;
                         (float mf, float mr) = ActionSpace.MoveComponents((byte)m);
                         var act = new NeuralAction { MoveForward = mf, MoveRight = mr, Jump = j != 0, WeaponSelect = -1 };
                         SafetyVerificationResult res = verifier.Evaluate(
                             bot, in act, Vector3.UnitX, cleanObs, field, route, features,
                             gw.Time, maxSpeed: 360f, worldMinsZ: col.WorldMins.Z, isStage12: false);
                         Assert.True(res.Evaluated);
-                        if (!res.ChosenUnsafe) continue;
+                        if (!res.ChosenUnsafe)
+                        {
+                            // Safe chosen action MUST emit NO corrective hazard label (SafeActionMask == 0u, Penalty == 0f).
+                            safeCount++;
+                            Assert.False(res.SafeAlternativeFound);
+                            Assert.Equal(0u, res.SafeActionMask);
+                            Assert.Equal(0f, res.Penalty);
+                            continue;
+                        }
                         failing++;
+                        unsafeBits |= 1u << actionIdx;
                         Assert.True(res.SafeAlternativeFound);
                         Assert.NotEqual(0u, res.SafeActionMask);
+                        Assert.True(res.Penalty > 0f);
+                        Assert.Equal(0u, res.SafeActionMask & (1u << actionIdx));
                         if (failing == 1)
                         {
                             mask0 = res.SafeActionMask;
@@ -546,6 +560,8 @@ public sealed class Wave22HazardCurriculumAndSafetyTests
                     }
                 }
                 Assert.True(failing >= 3, $"expected multiple failing actions on slope-crest launch, saw {failing}");
+                Assert.True(safeCount >= 1, "expected at least one safe action on slope-crest launch");
+                Assert.Equal(0u, mask0 & unsafeBits);
 
                 // Zero heap allocations on warmed slope-crest Evaluate!
                 long allocBefore = GC.GetAllocatedBytesForCurrentThread();
@@ -607,23 +623,36 @@ public sealed class Wave22HazardCurriculumAndSafetyTests
 
                 var verifier = new NeuralSafetyVerifier();
                 int failing = 0;
+                int safeCount = 0;
                 uint mask0 = 0u;
                 byte move0 = 0;
                 bool jump0 = false;
+                uint unsafeBits = 0u;
                 for (int j = 0; j < 2; j++)
                 {
                     for (int m = 0; m < ActionSpace.MoveCount; m++)
                     {
+                        int actionIdx = j * ActionSpace.MoveCount + m;
                         (float mf, float mr) = ActionSpace.MoveComponents((byte)m);
                         var act = new NeuralAction { MoveForward = mf, MoveRight = mr, Jump = j != 0, WeaponSelect = -1 };
                         SafetyVerificationResult res = verifier.Evaluate(
                             bot, in act, Vector3.UnitX, cleanObs, field, route, features,
                             gw.Time, maxSpeed: 360f, worldMinsZ: col.WorldMins.Z, isStage12: false);
                         Assert.True(res.Evaluated, "W22-F2(b) grounded lateral-momentum rim runoff MUST trigger evaluation");
-                        if (!res.ChosenUnsafe) continue;
+                        if (!res.ChosenUnsafe)
+                        {
+                            safeCount++;
+                            Assert.False(res.SafeAlternativeFound);
+                            Assert.Equal(0u, res.SafeActionMask);
+                            Assert.Equal(0f, res.Penalty);
+                            continue;
+                        }
                         failing++;
+                        unsafeBits |= 1u << actionIdx;
                         Assert.True(res.SafeAlternativeFound);
                         Assert.NotEqual(0u, res.SafeActionMask);
+                        Assert.True(res.Penalty > 0f);
+                        Assert.Equal(0u, res.SafeActionMask & (1u << actionIdx));
                         if (failing == 1)
                         {
                             mask0 = res.SafeActionMask;
@@ -639,6 +668,8 @@ public sealed class Wave22HazardCurriculumAndSafetyTests
                     }
                 }
                 Assert.True(failing >= 3, $"expected multiple failing actions on lateral-momentum rim runoff, saw {failing}");
+                Assert.True(safeCount >= 1, "expected at least one safe action on lateral-momentum rim runoff");
+                Assert.Equal(0u, mask0 & unsafeBits);
 
                 var rightIntoRim = new NeuralAction { MoveForward = 0f, MoveRight = -1f, Jump = false, WeaponSelect = -1 };
                 long allocBefore = GC.GetAllocatedBytesForCurrentThread();
@@ -654,11 +685,27 @@ public sealed class Wave22HazardCurriculumAndSafetyTests
             }
         }
 
-        // (c) Strict stage gating: zero emission on S1, S2, S5, S7, S8, S12; active ONLY on {S6, S9, S10, S11}.
+        // (c) Strict stage gating: zero hazard flags/masks/penalties on S1, S2, S5, S7, S8, S12 even when
+        //     general SUP2 wire framing (bot_neural_train_supervision=1) AND bot_neural_safety_verifier=1 are active;
+        //     active ONLY on {S6, S9, S10, S11}.
         ResetWave22Cvars();
         try
         {
             TrainingEnv.ExtraCvars["bot_neural_safety_verifier"] = "1";
+            TrainingEnv.ExtraCvars["bot_neural_train_supervision"] = "1";
+            TrainingEnv.ExtraCvars["bot_neural_pro_strafe"] = "1";
+
+            var obs = new float[TrainingEnv.ObservationSize];
+            var act = new float[ActionEncoding.Size];
+            act[0] = 1f; // forward
+            act[4] = 1f; // jump
+            var rew = new float[1];
+            var done = new byte[1];
+            var trunc = new byte[1];
+            Span<byte> supFlags = stackalloc byte[1];
+            Span<byte> supMoves = stackalloc byte[1];
+            Span<uint> supMasks = stackalloc uint[1];
+
             foreach (CourseGenerator.Stage offStage in new[]
                      {
                          CourseGenerator.Stage.Flat,
@@ -670,8 +717,40 @@ public sealed class Wave22HazardCurriculumAndSafetyTests
                      })
             {
                 Assert.False(TrainingEnv.StageSupportsSafetyVerifier(offStage));
-                var env = new TrainingEnv(new TrainingEnv.Config { Agents = 1, Stage = offStage, Seed = 22020, BenchMode = false });
-                Assert.False(env.IsSafetyVerifierActive);
+                bool isRealMapStage = offStage == CourseGenerator.Stage.ArrivalHold;
+                var env = new TrainingEnv(new TrainingEnv.Config
+                {
+                    Agents = 1,
+                    Stage = offStage,
+                    Seed = 22020,
+                    BenchMode = false,
+                    TraceFan = false,
+                    DataRoot = isRealMapStage && Directory.Exists(TestPaths.Data) ? TestPaths.Data : "",
+                });
+                Assert.True(env.TrainSupervisionActive, $"general SUP2 framing must be active on {offStage}");
+                Assert.False(env.IsSafetyVerifierActive, $"safety verifier MUST be inactive on {offStage}");
+
+                if (!isRealMapStage || (Directory.Exists(TestPaths.Data) && TestPaths.Maps != TestPaths.MapContent.None))
+                {
+                    try
+                    {
+                        env.Reset(obs);
+                        for (int step = 0; step < 4; step++)
+                        {
+                            env.Step(act, obs, rew, done, trunc);
+                            env.CopyTrainSupervision(supFlags, supMoves, supMasks);
+                            Assert.Null(env.SafetyVerifier);
+                            Assert.Equal(0f, env.AgentSafetyVerifierPenalty(0));
+                            Assert.Equal(0, supFlags[0] & (TrainingEnv.TrainSupFlagHazardCorrValid | TrainingEnv.TrainSupFlagHazardCorrJump));
+                            Assert.Equal((byte)0, supMoves[0]);
+                            Assert.Equal(0u, supMasks[0]);
+                        }
+                    }
+                    finally
+                    {
+                        env.Shutdown();
+                    }
+                }
             }
             foreach (CourseGenerator.Stage onStage in new[]
                      {
@@ -1214,6 +1293,771 @@ public sealed class Wave22HazardCurriculumAndSafetyTests
                 ResetWave22Cvars();
                 gw.Shutdown();
             }
+        }
+    }
+
+    // =============================================================================================
+    // Astra Audit Regressions (Findings #1, #2, #3, #5, #6)
+    // =============================================================================================
+
+    private sealed class TestMoveInput : IMovementInput
+    {
+        public Vector3 ViewAngles { get; set; }
+        public Vector3 MoveValues { get; set; }
+        public float FrameTime { get; set; } = 1f / 64f;
+        public bool ButtonJump { get; set; }
+        public bool ButtonCrouch { get; set; }
+        public bool ButtonUse => false;
+        public bool ButtonAttack1 { get; set; }
+        public bool ButtonAttack2 { get; set; }
+        public bool Predicted => false;
+    }
+
+    /// <summary>
+    /// Audit Finding #1: Grounded bot at (-32, 0, 24) with lateral velocity v=(0, 180, 0) beside open void
+    /// must NOT jump on climb recovery — trajectory projection (v and v+wish) plus obs[588]/ballistic guard
+    /// strictly veto the recovery jump and keep the bot grounded.
+    /// </summary>
+    [Fact]
+    public void W22F3a_ClimbRecovery_LateralVelocityIntoVoid_StrictlyVetoesJumpAndKeepsBotGrounded()
+    {
+        var col = new CollisionWorld();
+        col.AddBrush(Brush.FromBox(new Vector3(-192f, -128f, -32f), new Vector3(256f, 128f, 0f), SuperContents.Solid));
+        col.AddBrush(Brush.FromBox(new Vector3(-16f, -128f, 0f), new Vector3(256f, 128f, 48f), SuperContents.Solid));
+        col.BuildGrid();
+
+        var gw = new GameWorld(col, new List<EntityDict>
+        {
+            new("worldspawn"),
+            new("info_player_deathmatch", new Vector3(-96f, 0f, 24f)),
+        });
+        gw.Boot("dm");
+        ResetWave22Cvars();
+        try
+        {
+            Cvars.Set("bot_neural", "1");
+            Cvars.Set("bot_neural_pro_strafe", "1");
+            Cvars.Set("bot_neural_traversal_gaze", "1");
+            Cvars.Set("bot_neural_climb_recovery", "1");
+            Cvars.Set("bot_neural_ramp_jump_guard", "1");
+
+            NavField field = NavFieldBaker.Bake(col, "w22_audit_f1", NavFieldIo.GeometryHash(col), gw.Services.EntityTable.All);
+            var features = new MapFeatures();
+            features.Build(gw.Services.EntityTable.All, gw.Warpzones.Zones);
+            NavDistanceField route = NavDistanceField.Build(field, new Vector3(192f, 0f, 72f));
+
+            Player bot = gw.Clients.ClientConnect(isBot: true, netName: "w22_f1").Player;
+            bot.Mins = SpawnSystem.PlayerMins;
+            bot.Maxs = SpawnSystem.PlayerMaxs;
+            bot.Health = 100f;
+            bot.Origin = new Vector3(-32f, 0f, 24f);
+            bot.OldOrigin = bot.Origin;
+            bot.Velocity = new Vector3(0f, 180f, 0f);
+            bot.Angles = Vector3.Zero;
+            bot.ViewAngles = Vector3.Zero;
+            bot.Flags |= EntFlags.OnGround | EntFlags.JumpReleased;
+            bot.GroundNormal = Vector3.UnitZ;
+            gw.ServerServices.ServerEntities.LinkPlayer(bot);
+
+            Assert.True(route.TryFindUpcomingSingleCellClimbEdge(bot.Origin, 6, out _, out _, out _));
+
+            PolicyNetwork net = PolicyNetwork.CreateUntrained(NeuralObservation.Size, ActionSpace.Size);
+            var loco = new NeuralLocomotor(net) { UseExternalAction = true, DeferObservationBuild = false };
+            loco.Reset(bot, gw.Time);
+
+            var intent = new MoveIntent
+            {
+                GoalPos = new Vector3(192f, 0f, 72f),
+                OriginalGoalPos = new Vector3(192f, 0f, 72f),
+                HasOriginalGoalPos = true,
+                CorridorA = new Vector3(64f, 0f, 72f),
+                CorridorB = new Vector3(192f, 0f, 72f),
+                Route = route,
+                Urgency = 1f,
+                WeaponMovementAllowed = false,
+                HullMins = bot.Mins,
+                HullMaxs = bot.Maxs,
+                StagnantDecisions = 40,
+                NoProgressDecisions = 120,
+            };
+
+            const float dt = 1f / 16f;
+            const float tickDt = 1f / 64f;
+            float now = gw.Time + 1f;
+
+            // Even with StagnantDecisions >= 32 and a climb edge 1 cell ahead, lateral v=(0,180,0) toward +Y void MUST veto recovery jump!
+            loco.PendingExternalAction = new NeuralAction { MoveForward = 0f, MoveRight = 0f, Jump = false, WeaponSelect = -1 };
+            MovementInput miNoJump = loco.Think(bot, in intent, field, features, Vector3.Zero, now, dt, 360f, traceFan: false, tickDt: tickDt);
+            Assert.False(loco.LastClimbRecoveryActive, "climb recovery MUST be vetoed when lateral velocity drifts into void");
+            Assert.False(miNoJump.ButtonJump, "jump MUST stay false on lateral-void climb recovery veto");
+
+            // Even if policy itself commands Jump=true while moving laterally toward void, ballistic guard MUST also cancel it!
+            loco.PendingExternalAction = new NeuralAction { MoveForward = 1f, MoveRight = 0f, Jump = true, WeaponSelect = -1 };
+            MovementInput miPolicyJump = loco.Think(bot, in intent, field, features, Vector3.Zero, now + dt, dt, 360f, traceFan: false, tickDt: tickDt);
+            Assert.False(loco.LastClimbRecoveryActive);
+            Assert.False(miPolicyJump.ButtonJump, "unsafe lateral jump MUST be cancelled even beside an imminent climb edge");
+            Assert.True(loco.LastUnsafeHopCancelled);
+
+            // Simulate actual physics ticks from (-32, 0, 24) with v=(0, 180, 0):
+            // While lateral momentum threatens the +Y void edge, recovery MUST NOT jump (bot stays grounded
+            // and brakes safely on the floor instead of launching into void).
+            var phys = new PlayerPhysics();
+            var stepInput = new TestMoveInput();
+            bot.Origin = new Vector3(-32f, 0f, 24f);
+            bot.OldOrigin = bot.Origin;
+            bot.Velocity = new Vector3(0f, 180f, 0f);
+            bot.Flags |= EntFlags.OnGround | EntFlags.JumpReleased;
+            bot.GroundNormal = Vector3.UnitZ;
+            gw.ServerServices.ServerEntities.LinkPlayer(bot);
+            loco.Reset(bot, now + 2f * dt);
+            loco.PendingExternalAction = new NeuralAction { MoveForward = 0f, MoveRight = 0f, Jump = false, WeaponSelect = -1 };
+
+            float simNow = now + 2f * dt;
+            for (int dec = 0; dec < 16; dec++)
+            {
+                float vyBefore = bot.Velocity.Y;
+                MovementInput cmd = loco.Think(bot, in intent, field, features, bot.ViewAngles, simNow, dt, 360f, traceFan: false, tickDt: tickDt);
+                if (dec == 0 || vyBefore >= 120f)
+                {
+                    Assert.False(cmd.ButtonJump, $"decision {dec} (vy={vyBefore:F1}): jump MUST remain false while lateral velocity carries toward void");
+                    Assert.False(loco.LastClimbRecoveryActive, $"decision {dec} (vy={vyBefore:F1}): climb recovery MUST stay vetoed");
+                }
+                for (int t = 0; t < 4; t++)
+                {
+                    if (t > 0)
+                        loco.AdvanceRepeatTick(bot, field, tickDt, simNow + t * tickDt, 360f, preserveMaskedMove: false, ref cmd, features);
+                    if (dec == 0)
+                        Assert.False(cmd.ButtonJump, $"decision 0 tick {t}: repeat tick MUST NOT issue jump");
+                    stepInput.ViewAngles = cmd.ViewAngles;
+                    stepInput.MoveValues = cmd.MoveValues;
+                    stepInput.FrameTime = tickDt;
+                    stepInput.ButtonJump = cmd.ButtonJump;
+                    phys.Move(bot, stepInput);
+                    if (dec == 0)
+                        Assert.True(bot.OnGround, $"decision 0 tick {t}: bot MUST stay grounded (origin={bot.Origin}, vel={bot.Velocity})");
+                    Assert.True(bot.Origin.Z >= 20f, $"bot fell into void (dec={dec}, t={t}, origin={bot.Origin})");
+                    Assert.True(MathF.Abs(bot.Origin.Y) < 120f, $"bot drifted off lateral void edge (dec={dec}, t={t}, origin={bot.Origin})");
+                }
+                simNow += dt;
+            }
+
+            // Zero hot-path allocations across 200 warmed cycles!
+            bot.Origin = new Vector3(-32f, 0f, 24f);
+            bot.Velocity = new Vector3(0f, 180f, 0f);
+            bot.Flags |= EntFlags.OnGround | EntFlags.JumpReleased;
+            loco.PendingExternalAction = new NeuralAction { MoveForward = 0f, MoveRight = 0f, Jump = false, WeaponSelect = -1 };
+            for (int w = 0; w < 16; w++)
+                _ = loco.Think(bot, in intent, field, features, Vector3.Zero, simNow + w * dt, dt, 360f, traceFan: false, tickDt: tickDt);
+            long allocBefore = GC.GetAllocatedBytesForCurrentThread();
+            for (int k = 0; k < 200; k++)
+            {
+                MovementInput mi = loco.Think(bot, in intent, field, features, Vector3.Zero, simNow + (20 + k) * dt, dt, 360f, traceFan: false, tickDt: tickDt);
+                Assert.False(mi.ButtonJump);
+            }
+            Assert.Equal(0L, GC.GetAllocatedBytesForCurrentThread() - allocBefore);
+            _out.WriteLine($"Audit Finding #1 verified: lateral v=(0,180,0) at (-32,0,24) stays grounded at {bot.Origin}, jump=false, 0 B allocs");
+        }
+        finally
+        {
+            ResetWave22Cvars();
+            gw.Shutdown();
+        }
+    }
+
+    /// <summary>
+    /// Audit Finding #2: Flat floor with step [112, 208] ahead while bot moves perpendicularly at v=(0, 180, 0)
+    /// must NOT receive an unconditional transit/climb exemption — only imminent (<= 2 hops, <= 80 qu) AND
+    /// velocity-aligned climbs (dot >= 0.5) may exempt the ballistic guard.
+    /// </summary>
+    [Fact]
+    public void W22F3b_DistantOrPerpendicularStep_DoesNotExemptUnsafeLateralJump()
+    {
+        var col = new CollisionWorld();
+        col.AddBrush(Brush.FromBox(new Vector3(-192f, -128f, -32f), new Vector3(208f, 128f, 0f), SuperContents.Solid));
+        col.AddBrush(Brush.FromBox(new Vector3(112f, -128f, 0f), new Vector3(208f, 128f, 48f), SuperContents.Solid));
+        col.BuildGrid();
+
+        var gw = new GameWorld(col, new List<EntityDict>
+        {
+            new("worldspawn"),
+            new("info_player_deathmatch", new Vector3(-64f, 0f, 24f)),
+        });
+        gw.Boot("dm");
+        ResetWave22Cvars();
+        try
+        {
+            Cvars.Set("bot_neural", "1");
+            Cvars.Set("bot_neural_pro_strafe", "1");
+            Cvars.Set("bot_neural_traversal_gaze", "1");
+            Cvars.Set("bot_neural_ramp_jump_guard", "1");
+
+            NavField field = NavFieldBaker.Bake(col, "w22_audit_f2", NavFieldIo.GeometryHash(col), gw.Services.EntityTable.All);
+            var features = new MapFeatures();
+            features.Build(gw.Services.EntityTable.All, gw.Warpzones.Zones);
+            NavDistanceField route = NavDistanceField.Build(field, new Vector3(176f, 0f, 72f));
+
+            Player bot = gw.Clients.ClientConnect(isBot: true, netName: "w22_f2").Player;
+            bot.Mins = SpawnSystem.PlayerMins;
+            bot.Maxs = SpawnSystem.PlayerMaxs;
+            bot.Health = 100f;
+            bot.Origin = new Vector3(0f, 0f, 24f);
+            bot.OldOrigin = bot.Origin;
+            bot.Velocity = new Vector3(0f, 180f, 0f);
+            bot.Angles = Vector3.Zero;
+            bot.ViewAngles = Vector3.Zero;
+            bot.Flags |= EntFlags.OnGround | EntFlags.JumpReleased;
+            bot.GroundNormal = Vector3.UnitZ;
+            gw.ServerServices.ServerEntities.LinkPlayer(bot);
+
+            // Step [112, 208] IS within 8 hops / 256 qu, yet NOT imminent (<= 2 hops / <= 80 qu)!
+            Assert.True(route.InspectImmediateRouteEdges(bot.Origin, maxHops: 8, maxHorizontalDist: 256f,
+                out bool hasStepUp, out _, out _, out bool hasImminentStepUp, out _));
+            Assert.True(hasStepUp, "step [112,208] must be visible within 8 hops / 256 qu");
+            Assert.False(hasImminentStepUp, "step [112,208] > 80 qu / > 2 hops away MUST NOT be classified as imminent");
+
+            PolicyNetwork net = PolicyNetwork.CreateUntrained(NeuralObservation.Size, ActionSpace.Size);
+            var loco = new NeuralLocomotor(net) { UseExternalAction = true, DeferObservationBuild = false };
+            loco.Reset(bot, gw.Time);
+            loco.PendingExternalAction = new NeuralAction { MoveForward = 1f, MoveRight = 0f, Jump = true, WeaponSelect = -1 };
+
+            var intent = new MoveIntent
+            {
+                GoalPos = new Vector3(176f, 0f, 72f),
+                OriginalGoalPos = new Vector3(176f, 0f, 72f),
+                HasOriginalGoalPos = true,
+                CorridorA = new Vector3(176f, 0f, 72f),
+                CorridorB = new Vector3(176f, 0f, 72f),
+                Route = route,
+                Urgency = 1f,
+                WeaponMovementAllowed = false,
+                HullMins = bot.Mins,
+                HullMaxs = bot.Maxs,
+            };
+
+            const float dt = 1f / 16f;
+            const float tickDt = 1f / 64f;
+            float now = gw.Time + 1f;
+
+            // 1. Distant step [112,208] + perpendicular velocity v=(0,180,0) -> NO transit exemption, unsafe lateral jump CANCELLED!
+            MovementInput distantPerp = loco.Think(bot, in intent, field, features, Vector3.Zero, now, dt, 360f, traceFan: false, tickDt: tickDt);
+            Assert.False(loco.Traversal.RouteRequiresJumpOrTransit, "step-up climb MUST NOT set unconditional RouteRequiresJumpOrTransit");
+            Assert.False(loco.Traversal.RouteRequiresImminentClimb, "step [112,208] > 80 qu away MUST NOT set RouteRequiresImminentClimb");
+            Assert.True(loco.LastUnsafeHopCancelled, "ballistic guard MUST cancel unsafe lateral jump");
+            Assert.False(distantPerp.ButtonJump);
+
+            // Simulate actual physics ticks from (0,0,24) v=(0,180,0) with Jump=true:
+            // Ballistic guard keeps cancelling the unsafe lateral jump while vy threatens +Y void,
+            // keeping the bot grounded safely on the floor (never launching off into void).
+            var phys = new PlayerPhysics();
+            var stepInput = new TestMoveInput();
+            bot.Origin = new Vector3(0f, 0f, 24f);
+            bot.OldOrigin = bot.Origin;
+            bot.Velocity = new Vector3(0f, 180f, 0f);
+            bot.Flags |= EntFlags.OnGround | EntFlags.JumpReleased;
+            bot.GroundNormal = Vector3.UnitZ;
+            gw.ServerServices.ServerEntities.LinkPlayer(bot);
+            loco.Reset(bot, now + dt);
+            loco.PendingExternalAction = new NeuralAction { MoveForward = 0f, MoveRight = 0f, Jump = true, WeaponSelect = -1 };
+            float simNow = now + dt;
+            for (int t = 0; t < 32; t++)
+            {
+                float vyBefore = bot.Velocity.Y;
+                MovementInput cmd = (t % 4 == 0)
+                    ? loco.Think(bot, in intent, field, features, bot.ViewAngles, simNow, dt, 360f, traceFan: false, tickDt: tickDt)
+                    : distantPerp;
+                if (t % 4 != 0)
+                    loco.AdvanceRepeatTick(bot, field, tickDt, simNow, 360f, preserveMaskedMove: false, ref cmd, features);
+                distantPerp = cmd;
+                if (t < 8 || vyBefore >= 120f)
+                    Assert.False(cmd.ButtonJump, $"tick {t} (vy={vyBefore:F1}): unsafe lateral jump must stay cancelled");
+                stepInput.ViewAngles = cmd.ViewAngles;
+                stepInput.MoveValues = cmd.MoveValues;
+                stepInput.FrameTime = tickDt;
+                stepInput.ButtonJump = cmd.ButtonJump;
+                phys.Move(bot, stepInput);
+                if (t < 8)
+                    Assert.True(bot.OnGround, $"tick {t}: bot must remain grounded while lateral drift is arrested (origin={bot.Origin})");
+                Assert.True(bot.Origin.Z >= 20f, $"bot fell into void (tick={t}, origin={bot.Origin})");
+                Assert.True(MathF.Abs(bot.Origin.Y) < 120f, $"bot drifted off lateral void edge (tick={t}, origin={bot.Origin})");
+                simNow += tickDt;
+            }
+
+            // 2. Right in front of step (X = 96, 1 hop / <= 80 qu) with PERPENDICULAR velocity v=(0, 180, 0):
+            //    climb IS imminent, YET velocity is perpendicular (dot=0 < 0.5) -> ballistic guard STILL cancels!
+            bot.Origin = new Vector3(96f, 0f, 24f);
+            bot.OldOrigin = bot.Origin;
+            bot.Velocity = new Vector3(0f, 180f, 0f);
+            bot.Flags |= EntFlags.OnGround | EntFlags.JumpReleased;
+            bot.GroundNormal = Vector3.UnitZ;
+            gw.ServerServices.ServerEntities.LinkPlayer(bot);
+            loco.Reset(bot, simNow);
+            loco.PendingExternalAction = new NeuralAction { MoveForward = 1f, MoveRight = 0f, Jump = true, WeaponSelect = -1 };
+
+            MovementInput imminentPerp = loco.Think(bot, in intent, field, features, Vector3.Zero, simNow, dt, 360f, traceFan: false, tickDt: tickDt);
+            Assert.False(loco.Traversal.RouteRequiresJumpOrTransit);
+            Assert.True(loco.Traversal.RouteRequiresImminentClimb, "1-hop climb within 80 qu must set RouteRequiresImminentClimb");
+            Assert.True(loco.LastUnsafeHopCancelled, "perpendicular lateral jump beside imminent climb MUST STILL be cancelled");
+            Assert.False(imminentPerp.ButtonJump);
+
+            // 3. Same imminent climb (X = 96) with ALIGNED velocity v=(140, 0, 0) (dot=1.0 >= 0.5):
+            //    aligned imminent climb jump IS preserved!
+            bot.Velocity = new Vector3(140f, 0f, 0f);
+            MovementInput imminentAligned = loco.Think(bot, in intent, field, features, Vector3.Zero, simNow + dt, dt, 360f, traceFan: false, tickDt: tickDt);
+            Assert.True(loco.Traversal.RouteRequiresImminentClimb);
+            Assert.False(loco.LastUnsafeHopCancelled, "aligned imminent climb jump MUST be preserved");
+            Assert.True(imminentAligned.ButtonJump);
+
+            _out.WriteLine("Audit Finding #2 verified: distant step & perpendicular imminent climb cancel lateral void jump; aligned imminent climb preserved");
+        }
+        finally
+        {
+            ResetWave22Cvars();
+            gw.Shutdown();
+        }
+    }
+
+    /// <summary>
+    /// Audit Finding #3: Unified MovementWeapon optional-hop veto MUST honor required gap jumps and pad/transit
+    /// ribbons at ALL speeds (including > 560 qu/s, e.g. 561 qu/s) rather than bypassing required checks above 560 qu/s.
+    /// </summary>
+    [Fact]
+    public void W22F3b_MovementWeaponVeto_Above560Speed_PreservesGapJumpAndPadRibbon()
+    {
+        // (a) 128-unit gap at 561 qu/s: gap=True, ValidatedWeaponGapActive=False, obs[588]=-1 -> jump MUST be preserved!
+        {
+            var col = new CollisionWorld();
+            col.AddBrush(Brush.FromBox(new Vector3(-384f, -128f, -32f), new Vector3(0f, 128f, 0f), SuperContents.Solid));
+            col.AddBrush(Brush.FromBox(new Vector3(128f, -128f, -32f), new Vector3(288f, 128f, 0f), SuperContents.Solid));
+            col.BuildGrid();
+
+            var gw = new GameWorld(col, new List<EntityDict>
+            {
+                new("worldspawn"),
+                new("info_player_deathmatch", new Vector3(-192f, 0f, 24f)),
+            });
+            gw.Boot("dm");
+            ResetWave22Cvars();
+            try
+            {
+                Cvars.Set("bot_neural", "1");
+                Cvars.Set("bot_neural_pro_strafe", "1");
+                Cvars.Set("bot_neural_traversal_gaze", "1");
+                Cvars.Set("bot_neural_mw_hop_veto_speed", "320");
+
+                NavField field = NavFieldBaker.Bake(col, "w22_audit_f3_gap", NavFieldIo.GeometryHash(col), gw.Services.EntityTable.All);
+                var features = new MapFeatures();
+                features.Build(gw.Services.EntityTable.All, gw.Warpzones.Zones);
+                NavDistanceField route = NavDistanceField.Build(field, new Vector3(224f, 0f, 24f));
+
+                Player bot = gw.Clients.ClientConnect(isBot: true, netName: "w22_f3_gap").Player;
+                bot.Mins = SpawnSystem.PlayerMins;
+                bot.Maxs = SpawnSystem.PlayerMaxs;
+                bot.Health = 100f;
+                if (NeuralObservation.MovementWeaponAt(0) is { } blaster)
+                {
+                    bot.OwnedWeaponSet.Add(blaster);
+                    Inventory.SwitchWeapon(bot, blaster);
+                    WeaponSlotState st = bot.WeaponState(new WeaponSlot(0));
+                    st.CurrentWeaponId = blaster.RegistryId;
+                    st.SwitchWeaponId = blaster.RegistryId;
+                    st.State = WeaponFireState.Ready;
+                }
+                // Place at (-32, 0, 24) with v=(561, 0, 0) -> straight ballistic jump overshoots [128, 288] so obs[588] == -1!
+                bot.Origin = new Vector3(-32f, 0f, 24f);
+                bot.OldOrigin = bot.Origin;
+                bot.Velocity = new Vector3(561f, 0f, 0f);
+                bot.Angles = Vector3.Zero;
+                bot.ViewAngles = Vector3.Zero;
+                bot.Flags |= EntFlags.OnGround | EntFlags.JumpReleased;
+                bot.GroundNormal = Vector3.UnitZ;
+                gw.ServerServices.ServerEntities.LinkPlayer(bot);
+
+                PolicyNetwork net = PolicyNetwork.CreateUntrained(NeuralObservation.Size, ActionSpace.Size);
+                var loco = new NeuralLocomotor(net) { UseExternalAction = true, DeferObservationBuild = false };
+                float now = gw.Time + 1f;
+                const float dt = 1f / 16f;
+                const float tickDt = 1f / 64f;
+                loco.Reset(bot, now);
+                loco.PendingExternalAction = new NeuralAction { MoveForward = 1f, Jump = true, WeaponSelect = -1 };
+
+                var gapIntent = new MoveIntent
+                {
+                    GoalPos = new Vector3(224f, 0f, 24f),
+                    OriginalGoalPos = new Vector3(224f, 0f, 24f),
+                    HasOriginalGoalPos = true,
+                    CorridorA = new Vector3(224f, 0f, 24f),
+                    CorridorB = new Vector3(224f, 0f, 24f),
+                    Route = route,
+                    Urgency = 1f,
+                    WeaponMovementAllowed = true,
+                    WeaponCommitActive = true,
+                    WeaponFireReady = true,
+                    HullMins = bot.Mins,
+                    HullMaxs = bot.Maxs,
+                };
+
+                MovementInput mi = loco.Think(bot, in gapIntent, field, features, Vector3.Zero, now, dt, 360f, traceFan: false, tickDt: tickDt);
+                Assert.Equal(TraversalOwnerMode.MovementWeapon, loco.Traversal.OwnerMode);
+                Assert.False(loco.Traversal.ValidatedWeaponGapActive);
+                Assert.True(loco.Traversal.RouteRequiresGapJump, "128-unit gap must set RouteRequiresGapJump");
+                Assert.True(loco.LastObservation[NeuralObservation.OffLanding + 12] <= -0.5f,
+                    $"expected unsafe obs[588] <= -0.5 at 561 qu/s, got {loco.LastObservation[NeuralObservation.OffLanding + 12]}");
+                Assert.True(mi.ButtonJump, "561 qu/s MovementWeapon gap jump MUST be preserved (jump=True)");
+                Assert.False(loco.LastUnsafeHopCancelled);
+
+                loco.AdvanceRepeatTick(bot, field, tickDt, now + tickDt, 360f, preserveMaskedMove: false, ref mi, features);
+                Assert.True(mi.ButtonJump, "561 qu/s MovementWeapon gap jump MUST stay preserved on repeat tick");
+            }
+            finally
+            {
+                ResetWave22Cvars();
+                gw.Shutdown();
+            }
+        }
+
+        // (b) Pad ribbon at 561 qu/s (PrecomputedRibbonExtra cat0 = 0.75 JumpPad) -> jump MUST be preserved,
+        //     while identical flat edge WITHOUT pad/gap ribbon at 561 qu/s MUST still cancel!
+        {
+            var col = new CollisionWorld();
+            col.AddBrush(Brush.FromBox(new Vector3(-512f, -256f, -32f), new Vector3(128f, 256f, 0f), SuperContents.Solid));
+            col.BuildGrid();
+
+            var gw = new GameWorld(col, new List<EntityDict>
+            {
+                new("worldspawn"),
+                new("info_player_deathmatch", new Vector3(-256f, 0f, 24f)),
+            });
+            gw.Boot("dm");
+            ResetWave22Cvars();
+            try
+            {
+                Cvars.Set("bot_neural", "1");
+                Cvars.Set("bot_neural_pro_strafe", "1");
+                Cvars.Set("bot_neural_traversal_gaze", "1");
+                Cvars.Set("bot_neural_mw_hop_veto_speed", "320");
+
+                NavField field = NavFieldBaker.Bake(col, "w22_audit_f3_pad", NavFieldIo.GeometryHash(col), gw.Services.EntityTable.All);
+                var features = new MapFeatures();
+                features.Build(gw.Services.EntityTable.All, gw.Warpzones.Zones);
+                NavDistanceField route = NavDistanceField.Build(field, new Vector3(96f, 0f, 24f));
+
+                Player bot = gw.Clients.ClientConnect(isBot: true, netName: "w22_f3_pad").Player;
+                bot.Mins = SpawnSystem.PlayerMins;
+                bot.Maxs = SpawnSystem.PlayerMaxs;
+                bot.Health = 100f;
+                if (NeuralObservation.MovementWeaponAt(0) is { } blaster)
+                {
+                    bot.OwnedWeaponSet.Add(blaster);
+                    Inventory.SwitchWeapon(bot, blaster);
+                    WeaponSlotState st = bot.WeaponState(new WeaponSlot(0));
+                    st.CurrentWeaponId = blaster.RegistryId;
+                    st.SwitchWeaponId = blaster.RegistryId;
+                    st.State = WeaponFireState.Ready;
+                }
+                bot.Origin = new Vector3(48f, 0f, 24f);
+                bot.OldOrigin = bot.Origin;
+                bot.Velocity = new Vector3(561f, 0f, 0f);
+                bot.Angles = Vector3.Zero;
+                bot.ViewAngles = Vector3.Zero;
+                bot.Flags |= EntFlags.OnGround | EntFlags.JumpReleased;
+                bot.GroundNormal = Vector3.UnitZ;
+                gw.ServerServices.ServerEntities.LinkPlayer(bot);
+
+                PolicyNetwork net = PolicyNetwork.CreateUntrained(NeuralObservation.Size, ActionSpace.Size);
+                var loco = new NeuralLocomotor(net) { UseExternalAction = true, DeferObservationBuild = false };
+                float now = gw.Time + 1f;
+                const float dt = 1f / 16f;
+                const float tickDt = 1f / 64f;
+                loco.Reset(bot, now);
+                loco.PendingExternalAction = new NeuralAction { MoveForward = 1f, Jump = true, WeaponSelect = -1 };
+
+                float[] padRibbonExtra = new float[NeuralObservation.RibbonExtraFloats];
+                padRibbonExtra[0] = 1f;
+                padRibbonExtra[2] = 0.75f; // JumpPad
+                padRibbonExtra[3] = 1f;
+
+                var padIntent = new MoveIntent
+                {
+                    GoalPos = new Vector3(96f, 0f, 24f),
+                    OriginalGoalPos = new Vector3(96f, 0f, 24f),
+                    HasOriginalGoalPos = true,
+                    CorridorA = new Vector3(96f, 0f, 24f),
+                    CorridorB = new Vector3(96f, 0f, 24f),
+                    Route = route,
+                    PrecomputedRibbonExtra = padRibbonExtra,
+                    Urgency = 1f,
+                    WeaponMovementAllowed = true,
+                    WeaponCommitActive = true,
+                    WeaponFireReady = true,
+                    HullMins = bot.Mins,
+                    HullMaxs = bot.Maxs,
+                };
+
+                MovementInput padRes = loco.Think(bot, in padIntent, field, features, Vector3.Zero, now, dt, 360f, traceFan: false, tickDt: tickDt);
+                Assert.Equal(TraversalOwnerMode.MovementWeapon, loco.Traversal.OwnerMode);
+                Assert.True(loco.Traversal.RouteRequiresJumpOrTransit, "pad ribbon must set RouteRequiresJumpOrTransit");
+                Assert.True(loco.LastObservation[NeuralObservation.OffLanding + 12] <= -0.5f);
+                Assert.True(padRes.ButtonJump, "561 qu/s MovementWeapon pad-ribbon jump MUST be preserved");
+                Assert.False(loco.LastUnsafeHopCancelled);
+                loco.AdvanceRepeatTick(bot, field, tickDt, now + tickDt, 360f, preserveMaskedMove: false, ref padRes, features);
+                Assert.True(padRes.ButtonJump);
+
+                // Ordinary flat edge (no pad ribbon) at 561 qu/s -> MUST STILL be vetoed!
+                padIntent.PrecomputedRibbonExtra = null;
+                MovementInput flatRes = loco.Think(bot, in padIntent, field, features, Vector3.Zero, now + dt, dt, 360f, traceFan: false, tickDt: tickDt);
+                Assert.False(flatRes.ButtonJump, "561 qu/s ordinary flat-edge unsafe MovementWeapon hop MUST still be vetoed");
+                Assert.True(loco.LastUnsafeHopCancelled);
+            }
+            finally
+            {
+                ResetWave22Cvars();
+                gw.Shutdown();
+            }
+        }
+        _out.WriteLine("Audit Finding #3 verified: 561 qu/s MovementWeapon preserves 128-gap & pad-ribbon jumps while vetoing ordinary cliff hops");
+    }
+
+    /// <summary>
+    /// Audit Finding #5: Prescan MUST validate GeometryHash (rejecting stale cache files without baking or writing
+    /// to disk), cache lock acquisition MUST be bounded (<= 5 attempts), and cross-map hazard redraws MUST NOT
+    /// consume a non-matching map's guaranteed minimum slot in the ordinary deck.
+    /// </summary>
+    [Fact]
+    public void W22F5_PrescanRejectsStaleGeometryHash_BoundedLockRetry_And_CrossMapRedrawPreservesDeckQuota()
+    {
+        string tmpCache = Path.Combine(Path.GetTempPath(), $"va_w22_f5_audit_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmpCache);
+        try
+        {
+            // 1. Bounded cache lock retry (<= 5 attempts): holding an exclusive lock MUST return false promptly.
+            string lockPath = Path.Combine(tmpCache, "locked_test.navfield.lock");
+            using (var holder = new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
+            {
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                bool acquired = MapCourseSource.TryAcquireCacheLease(lockPath, out FileStream? lease, maxAttempts: 5, retryDelayMs: 5);
+                sw.Stop();
+                Assert.False(acquired);
+                Assert.Null(lease);
+                Assert.True(sw.ElapsedMilliseconds < 2000, $"bounded lock retry must fail promptly, took {sw.ElapsedMilliseconds} ms");
+            }
+            // After lock release, acquisition succeeds cleanly.
+            Assert.True(MapCourseSource.TryAcquireCacheLease(lockPath, out FileStream? okLease, maxAttempts: 5, retryDelayMs: 5));
+            Assert.NotNull(okLease);
+            okLease!.Dispose();
+
+            if (!Directory.Exists(TestPaths.Data))
+                return;
+
+            MapCourseSource src;
+            try
+            {
+                src = new MapCourseSource(TestPaths.Data, mapList: "", allowHeldOutForEvalOnly: false, maxResidentMaps: 6)
+                {
+                    CacheDir = tmpCache,
+                };
+            }
+            catch (InvalidOperationException)
+            {
+                return; // no installed BSPs in this test environment
+            }
+
+            if (src.Pool.Count < 2)
+                return;
+
+            // 2. Stale GeometryHash rejection during prescan (zero disk writes, zero stale profile pollution):
+            //    Write a synthetic void-heavy NavField under map0's filename with a bogus GeometryHash.
+            string map0 = src.Pool[0];
+            var bogusVoidWorld = new CollisionWorld();
+            bogusVoidWorld.AddBrush(Brush.FromBox(new Vector3(-128f, -32f, -32f), new Vector3(128f, 32f, 0f), SuperContents.Solid));
+            bogusVoidWorld.BuildGrid();
+            NavField bogusField = NavFieldBaker.Bake(bogusVoidWorld, map0, geometryHash: 0xDEADBEEFCAFEBABEUL);
+            string stalePath = Path.Combine(tmpCache, map0 + ".navfield");
+            using (FileStream fs = File.Create(stalePath))
+                NavFieldIo.Write(fs, bogusField);
+
+            src.Only = new[] { map0 };
+            src.HazardCurriculumEnabled = true;
+            var prescanRng = new Random(22055);
+            _ = src.PickScheduledMap(prescanRng);
+            IReadOnlyList<string> voidEligible = src.GetEligibleMapsForCategory(MapCourseSource.HazardRouteCategory.VoidRim, prescanRng);
+
+            Assert.Null(src.TryGetGeometryProfile(map0));
+            Assert.Equal(1.0f, src.GetMapTrainingWeight(map0), precision: 5);
+            Assert.DoesNotContain(map0, voidEligible, StringComparer.OrdinalIgnoreCase);
+            Assert.False(File.Exists(Path.Combine(tmpCache, map0 + ".navfield.lock")),
+                "prescan MUST NOT create bake locks or write to disk");
+
+            File.Delete(stalePath);
+
+            // 3. Cross-map redraw preserves ordinary deck's guaranteed per-map minimum quota:
+            //    Discover one map without VoidRim (or LiquidRim) and one map with it dynamically from the training pool.
+            var quotaSrc = new MapCourseSource(TestPaths.Data, mapList: "", allowHeldOutForEvalOnly: false, maxResidentMaps: 6)
+            {
+                CacheDir = tmpCache,
+            };
+            string? nonHazardMap = null;
+            string? hazardMap = null;
+            MapCourseSource.HazardRouteCategory chosenCat = MapCourseSource.HazardRouteCategory.LiquidRim;
+
+            int scanLimit = Math.Min(quotaSrc.Pool.Count, 12);
+            var preparedList = new List<MapCourseSource.PreparedMap>();
+            for (int i = 0; i < scanLimit; i++)
+            {
+                MapCourseSource.PreparedMap? pm = quotaSrc.Prepare(quotaSrc.Pool[i]);
+                if (pm is not null)
+                    preparedList.Add(pm);
+            }
+
+            foreach (var cat in new[] { MapCourseSource.HazardRouteCategory.LiquidRim, MapCourseSource.HazardRouteCategory.VoidRim })
+            {
+                string? noCat = null;
+                string? yesCat = null;
+                foreach (var pm in preparedList)
+                {
+                    if (quotaSrc.MapSupportsCategory(pm, cat))
+                        yesCat ??= pm.Name;
+                    else
+                        noCat ??= pm.Name;
+                }
+                if (noCat is not null && yesCat is not null)
+                {
+                    nonHazardMap = noCat;
+                    hazardMap = yesCat;
+                    chosenCat = cat;
+                    break;
+                }
+            }
+
+            if (nonHazardMap is not null && hazardMap is not null)
+            {
+                quotaSrc.Only = new[] { nonHazardMap, hazardMap };
+                quotaSrc.HazardCurriculumEnabled = true;
+
+                // Find a seed where the first scheduled slot in the ordinary deck is nonHazardMap.
+                Random? seededRng = null;
+                for (int s = 22100; s < 22200; s++)
+                {
+                    quotaSrc.HazardCurriculumEnabled = false;
+                    quotaSrc.HazardCurriculumEnabled = true;
+                    var probeRng = new Random(s);
+                    string? first = quotaSrc.PickScheduledMap(probeRng);
+                    if (string.Equals(first, nonHazardMap, StringComparison.OrdinalIgnoreCase))
+                    {
+                        quotaSrc.HazardCurriculumEnabled = false;
+                        quotaSrc.HazardCurriculumEnabled = true;
+                        seededRng = new Random(s);
+                        break;
+                    }
+                }
+                Assert.NotNull(seededRng);
+                quotaSrc.ResetHazardCurriculumStats();
+
+                // Issue 3 hazard-category draws while nonHazardMap sits at the head of the ordinary deck:
+                // cross-map redraws MUST serve hazardMap WITHOUT consuming nonHazardMap's ordinary deck slot!
+                for (int r = 0; r < 3; r++)
+                {
+                    var hazDraw = quotaSrc.NextHazardCurriculumEpisode(seededRng!, chosenCat);
+                    Assert.NotNull(hazDraw);
+                    if (hazDraw.Value.RealizedCategory == chosenCat)
+                        Assert.Equal(hazardMap, hazDraw.Value.Map.Name, StringComparer.OrdinalIgnoreCase);
+                }
+                Assert.True(quotaSrc.GetHazardCurriculumStats().CrossMapRedraws >= 1,
+                    "cross-map redraw counter must record redraw off nonHazardMap");
+
+                // The VERY NEXT ordinary draw MUST still serve nonHazardMap (its guaranteed slot was NOT stolen)!
+                var ordDraw = quotaSrc.NextHazardCurriculumEpisode(seededRng!, MapCourseSource.HazardRouteCategory.Ordinary);
+                Assert.NotNull(ordDraw);
+                Assert.Equal(nonHazardMap, ordDraw.Value.Map.Name, StringComparer.OrdinalIgnoreCase);
+                _out.WriteLine($"Audit Finding #5 verified: stale hash rejected, bounded lock retry, cross-map redraw ({chosenCat}) preserved {nonHazardMap}'s ordinary deck slot");
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(tmpCache))
+                Directory.Delete(tmpCache, recursive: true);
+        }
+    }
+
+    /// <summary>
+    /// Audit Finding #6: On fresh Stage 11 WaypointCircuits resets (seed 22011 and subsequent resets),
+    /// recorded realized hazard exposure counters in <see cref="MapCourseSource.GetHazardCurriculumStats"/>
+    /// MUST match <see cref="TrainingEnv.AgentRouteGeometryFlags"/> and <see cref="TrainingEnv.AgentHazardCategory"/>
+    /// 100% identically (recording the final multi-leg S11 circuit rather than only the provisional single leg).
+    /// </summary>
+    [Fact]
+    public void W22F1_Stage11FreshReset_RecordedExposureMatchesAgentRouteGeometryFlags()
+    {
+        if (!Directory.Exists(TestPaths.Data) || TestPaths.Maps == TestPaths.MapContent.None)
+            return;
+
+        ResetWave22Cvars();
+        try
+        {
+            TrainingEnv.ExtraCvars["bot_neural_hazard_curriculum"] = "1";
+            var env = new TrainingEnv(new TrainingEnv.Config
+            {
+                Agents = 1,
+                Stage = CourseGenerator.Stage.WaypointCircuits,
+                Seed = 22011,
+                BenchMode = false,
+                TraceFan = false,
+                DataRoot = TestPaths.Data,
+            });
+            var obs = new float[TrainingEnv.ObservationSize];
+            try
+            {
+                long expOrd = 0, expLong = 0, expVoidCat = 0, expLiqCat = 0, expClimbCat = 0;
+                long expVoidFlags = 0, expLiqFlags = 0, expClimbFlags = 0;
+
+                for (int ep = 0; ep < 5; ep++)
+                {
+                    env.Reset(obs);
+                    Assert.True(env.HazardCurriculumActive);
+                    Assert.NotNull(env.MapSource);
+
+                    MapCourseSource.RouteGeometryFlags flags = env.AgentRouteGeometryFlags(0);
+                    MapCourseSource.HazardRouteCategory cat = env.AgentHazardCategory(0);
+
+                    switch (cat)
+                    {
+                        case MapCourseSource.HazardRouteCategory.Ordinary: expOrd++; break;
+                        case MapCourseSource.HazardRouteCategory.Long: expLong++; break;
+                        case MapCourseSource.HazardRouteCategory.VoidRim: expVoidCat++; break;
+                        case MapCourseSource.HazardRouteCategory.LiquidRim: expLiqCat++; break;
+                        case MapCourseSource.HazardRouteCategory.ConstrainedClimb: expClimbCat++; break;
+                    }
+                    if ((flags & MapCourseSource.RouteGeometryFlags.VoidRim) != 0) expVoidFlags++;
+                    if ((flags & MapCourseSource.RouteGeometryFlags.LiquidRim) != 0) expLiqFlags++;
+                    if ((flags & MapCourseSource.RouteGeometryFlags.ConstrainedClimb) != 0) expClimbFlags++;
+
+                    MapCourseSource.HazardCurriculumStats stats = env.MapSource!.GetHazardCurriculumStats();
+                    long totalRequested = stats.RequestedOrdinary + stats.RequestedLong + stats.RequestedVoidRim
+                        + stats.RequestedLiquidRim + stats.RequestedConstrainedClimb;
+                    long totalRealized = stats.RealizedOrdinary + stats.RealizedLong + stats.RealizedVoidRim
+                        + stats.RealizedLiquidRim + stats.RealizedConstrainedClimb;
+
+                    Assert.Equal(ep + 1, totalRequested);
+                    Assert.Equal(ep + 1, totalRealized);
+                    Assert.Equal(expOrd, stats.RealizedOrdinary);
+                    Assert.Equal(expLong, stats.RealizedLong);
+                    Assert.Equal(expVoidCat, stats.RealizedVoidRim);
+                    Assert.Equal(expLiqCat, stats.RealizedLiquidRim);
+                    Assert.Equal(expClimbCat, stats.RealizedConstrainedClimb);
+                    Assert.Equal(expVoidFlags, stats.TotalExposureVoidRim);
+                    Assert.Equal(expLiqFlags, stats.TotalExposureLiquidRim);
+                    Assert.Equal(expClimbFlags, stats.TotalExposureConstrainedClimb);
+                }
+
+                _out.WriteLine($"Audit Finding #6 verified across 5 S11 resets (seed 22011): voidExp={expVoidFlags}, liqExp={expLiqFlags}, climbExp={expClimbFlags}");
+            }
+            finally
+            {
+                env.Shutdown();
+            }
+        }
+        finally
+        {
+            ResetWave22Cvars();
         }
     }
 }

@@ -381,6 +381,9 @@ public sealed partial class TrainingEnv
         public S6RouteMixKind S6RouteKind;
         public MapCourseSource.HazardRouteCategory HazardCategory;
         public MapCourseSource.RouteGeometryFlags RouteGeometryFlags;
+        public bool PendingHazardStatRecord;
+        public MapCourseSource.HazardRouteCategory RequestedHazardCategory;
+        public bool HazardFellBackToOrdinary;
         public float SafetyVerifierPenalty;
         public SafetyVerificationResult LastSafetyVerification;
         public byte LastTrainSupFlags;
@@ -966,8 +969,13 @@ public sealed partial class TrainingEnv
             (MapCourseSource.PreparedMap Map, Vector3 Spawn, Vector3 Target, NavDistanceField Distance)? draw = null;
             if (useW22StageCurriculum)
             {
+                // Stage 11 builds a final multi-leg circuit in SetupStage11CircuitAgent after world boot;
+                // defer stats recording there so exposure counters match the final realized circuit 100%
+                // instead of recording only the provisional single leg here.
+                bool deferStatsForS11 = _cfg.Stage == CourseGenerator.Stage.WaypointCircuits;
                 var w22Draw = _mapSource.NextHazardCurriculumEpisode(
-                    drawRng, _episodeHazardCategory, minRoute, maxRoute, maxStepUp);
+                    drawRng, _episodeHazardCategory, minRoute, maxRoute, maxStepUp,
+                    recordStats: !deferStatsForS11);
                 if (w22Draw is not null)
                 {
                     _episodeRealizedHazardCategory = w22Draw.Value.RealizedCategory;
@@ -1719,6 +1727,16 @@ public sealed partial class TrainingEnv
                 a.Player.OldOrigin = a.Spawn;
                 _world.ServerServices.ServerEntities.LinkPlayer(a.Player);
             }
+        }
+
+        if (a.PendingHazardStatRecord && _mapSource is not null)
+        {
+            a.PendingHazardStatRecord = false;
+            _mapSource.RecordHazardCurriculumDraw(
+                a.RequestedHazardCategory,
+                a.HazardCategory,
+                a.RouteGeometryFlags,
+                fellBackToOrdinary: a.HazardFellBackToOrdinary);
         }
 
         ArmStage10CtfReturnCarryIfRequested(a);

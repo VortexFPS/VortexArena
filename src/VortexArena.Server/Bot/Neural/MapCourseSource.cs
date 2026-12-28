@@ -380,7 +380,9 @@ public sealed class MapCourseSource
     // Strictly inactive unless explicitly opted in during live training (NEVER active when IncludesHeldOutForEval).
     private bool _hazardCurriculumEnabled;
     private readonly Dictionary<string, MapGeometryProfile> _geometryProfiles = new(StringComparer.OrdinalIgnoreCase);
-    private bool _prescannedCachedProfiles;
+    private readonly Dictionary<string, ulong> _mapGeometryHashes = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _prescannedCachedMaps = new(StringComparer.OrdinalIgnoreCase);
+    private string _prescannedCacheDir = "";
     private readonly long[] _requestedHazardCounts = new long[5];
     private readonly long[] _realizedHazardCounts = new long[5];
     private long _totalExposureVoidRim;
@@ -532,6 +534,20 @@ public sealed class MapCourseSource
     /// </summary>
     public string? PickScheduledMap(Random rng)
     {
+        if (!EnsureScheduledDeckReady(rng))
+            return null;
+        return _mapDeck[_mapDeckCursor++];
+    }
+
+    private string? PeekScheduledMap(Random rng)
+    {
+        if (!EnsureScheduledDeckReady(rng))
+            return null;
+        return _mapDeck[_mapDeckCursor];
+    }
+
+    private bool EnsureScheduledDeckReady(Random rng)
+    {
         bool useWeights = HazardCurriculumEnabled;
         string key = (useWeights ? "W22:" : "") + (Only.Length == 0 ? "*" : string.Join(",", Only));
         bool needRebuild = !string.Equals(key, _mapDeckKey, StringComparison.Ordinal) || _mapDeck.Count == 0;
@@ -579,7 +595,7 @@ public sealed class MapCourseSource
         }
 
         if (_mapDeck.Count == 0)
-            return null;
+            return false;
 
         if (_mapDeckCursor >= _mapDeck.Count)
         {
@@ -592,7 +608,7 @@ public sealed class MapCourseSource
             _mapDeckCursor = 0;
         }
 
-        return _mapDeck[_mapDeckCursor++];
+        return true;
     }
 
     private List<string> CollectActivePoolMaps()
@@ -630,37 +646,102 @@ public sealed class MapCourseSource
 
     private void PrescanCachedGeometryProfilesIfNeeded()
     {
-        if (_prescannedCachedProfiles)
-            return;
-        _prescannedCachedProfiles = true;
-
-        for (int i = 0; i < _pool.Count; i++)
+        if (!string.Equals(_prescannedCacheDir, CacheDir, StringComparison.Ordinal))
         {
-            string name = _pool[i];
+            _prescannedCachedMaps.Clear();
+            _prescannedCacheDir = CacheDir;
+        }
+
+        List<string> active = CollectActivePoolMaps();
+        for (int i = 0; i < active.Count; i++)
+        {
+            string name = active[i];
             if (_geometryProfiles.ContainsKey(name))
+            {
+                _prescannedCachedMaps.Add(name);
                 continue;
+            }
             if (_prepared.TryGetValue(name, out PreparedMap? prep))
             {
                 _geometryProfiles[name] = prep.GeometryProfile;
+                _prescannedCachedMaps.Add(name);
                 continue;
             }
-            NavField? cached = TryReadCachedFieldForPrescan(name);
+            if (!_prescannedCachedMaps.Add(name))
+                continue;
+
+            NavField? cached = TryReadValidatedCachedFieldForPrescan(name, out TraceService? worldTrace);
             if (cached is not null)
-                _geometryProfiles[name] = ComputeGeometryProfile(cached, worldTrace: null);
+                _geometryProfiles[name] = ComputeGeometryProfile(cached, worldTrace);
         }
     }
 
-    private NavField? TryReadCachedFieldForPrescan(string name)
+    /// <summary>
+    /// Strictly read-only, geometry-hash-verified cache lookup for Wave 22 prescan: verifies
+    /// <see cref="NavField.GeometryHash"/> via <see cref="TryReadCachedField(string, ulong)"/> against the
+    /// live BSP's collision geometry hash before accepting any cached <c>.navfield</c>, and NEVER bakes,
+    /// locks, or writes to disk.
+    /// </summary>
+    internal NavField? TryReadValidatedCachedFieldForPrescan(string name, out TraceService? worldTrace)
     {
+        worldTrace = null;
+        if (!IsValidMapBasename(name))
+            return null;
+        bool isHeldOut = HeldOut.Contains(name, StringComparer.OrdinalIgnoreCase);
+        if (!IncludesHeldOutForEval && isHeldOut)
+            return null;
+        if (IncludesHeldOutForEval && !isHeldOut)
+            return null;
+
+        string path = Path.Combine(CacheDir, name + ".navfield");
+        if (!File.Exists(path))
+            return null;
+
+        if (!TryComputeExpectedGeometryHashReadOnly(name, out ulong expectedHash, out CollisionWorld? world))
+            return null;
+
+        NavField? field = TryReadCachedField(name, expectedHash);
+        if (field is null)
+            return null;
+
+        if (world is not null)
+        {
+            field.BindCollisionWorld(world);
+            worldTrace = new TraceService(world);
+        }
+        return field;
+    }
+
+    private bool TryComputeExpectedGeometryHashReadOnly(string name, out ulong hash, out CollisionWorld? world)
+    {
+        world = null;
+        string bspPath = $"maps/{name}.bsp";
+        if (!_vfs.Exists(bspPath))
+        {
+            hash = 0;
+            return false;
+        }
         try
         {
-            string path = Path.Combine(CacheDir, name + ".navfield");
-            if (!File.Exists(path)) return null;
-            using FileStream fs = File.OpenRead(path);
-            return NavFieldIo.Read(fs);
+            byte[] bspBytes = _vfs.ReadBytes(bspPath);
+            string bspSha256 = Convert.ToHexString(SHA256.HashData(bspBytes)).ToLowerInvariant();
+            if (!IncludesHeldOutForEval && _heldOutBspDigests.Contains(bspSha256))
+            {
+                hash = 0;
+                return false;
+            }
+            BspData bsp = BspReader.Read(bspBytes);
+            BspCollisionBuilder.Result built = BspCollisionBuilder.Build(bsp);
+            hash = NavFieldIo.GeometryHash(built.World);
+            _mapGeometryHashes[name] = hash;
+            world = built.World;
+            return true;
         }
-        catch (IOException) { return null; }
-        catch (UnauthorizedAccessException) { return null; }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException)
+        {
+            hash = 0;
+            return false;
+        }
     }
 
     /// <summary>Console sink; null stays silent.</summary>
@@ -940,6 +1021,7 @@ public sealed class MapCourseSource
         List<Entity> bakeEntities = BuildNavBakeEntities(entities, built.Submodels, q3compat);
 
         ulong hash = NavFieldIo.GeometryHash(built.World);
+        _mapGeometryHashes[name] = hash;
         if (Excluded.Contains(name, StringComparer.OrdinalIgnoreCase))
         {
             int bspWorldBrushes = bsp.Models.Length > 0 ? bsp.Models[0].BrushCount : bsp.Brushes.Length;
@@ -1805,10 +1887,14 @@ public sealed class MapCourseSource
     /// <summary>
     /// Return the subset of currently eligible active training maps that possess geometry matching
     /// <paramref name="category"/> (strictly within the active training pool; never held-out maps).
+    /// Strictly read-only: uses only already-prepared maps and geometry-hash-verified cached fields,
+    /// never triggering cold bakes or disk writes during prescan/eligibility discovery.
     /// </summary>
     public IReadOnlyList<string> GetEligibleMapsForCategory(HazardRouteCategory category, Random? scanRng = null,
         bool allowPrepareUnprofiled = false)
     {
+        _ = scanRng;
+        _ = allowPrepareUnprofiled;
         List<string> active = CollectActivePoolMaps();
         if (category is HazardRouteCategory.Ordinary or HazardRouteCategory.Long)
             return active;
@@ -1816,7 +1902,6 @@ public sealed class MapCourseSource
         PrescanCachedGeometryProfilesIfNeeded();
 
         var eligible = new List<string>();
-        var unprofiled = new List<string>();
         for (int i = 0; i < active.Count; i++)
         {
             string name = active[i];
@@ -1830,31 +1915,6 @@ public sealed class MapCourseSource
                 _geometryProfiles[name] = prep.GeometryProfile;
                 if (ProfileSupportsCategory(in prep.GeometryProfile, category))
                     eligible.Add(name);
-            }
-            else
-            {
-                unprofiled.Add(name);
-            }
-        }
-
-        // If no cached/prepared map matched yet and cold-cache probing is permitted, deterministically probe
-        // unprofiled training maps (bounded) so cold-cache runs and synthetic test pools still discover geometry.
-        if (eligible.Count == 0 && allowPrepareUnprofiled && unprofiled.Count > 0)
-        {
-            if (scanRng is not null)
-            {
-                for (int i = unprofiled.Count - 1; i > 0; i--)
-                {
-                    int j = scanRng.Next(i + 1);
-                    (unprofiled[i], unprofiled[j]) = (unprofiled[j], unprofiled[i]);
-                }
-            }
-            int limit = Math.Min(unprofiled.Count, Math.Max(8, Math.Min(16, unprofiled.Count)));
-            for (int i = 0; i < limit; i++)
-            {
-                PreparedMap? prep = Prepare(unprofiled[i]);
-                if (prep is not null && ProfileSupportsCategory(in prep.GeometryProfile, category))
-                    eligible.Add(prep.Name);
             }
         }
 
@@ -1871,17 +1931,11 @@ public sealed class MapCourseSource
             _geometryProfiles[name] = profile;
             return true;
         }
-        NavField? cached = TryReadCachedFieldForPrescan(name);
+        NavField? cached = TryReadValidatedCachedFieldForPrescan(name, out TraceService? worldTrace);
         if (cached is not null)
         {
-            profile = ComputeGeometryProfile(cached, worldTrace: null);
+            profile = ComputeGeometryProfile(cached, worldTrace);
             _geometryProfiles[name] = profile;
-            return true;
-        }
-        PreparedMap? loaded = Prepare(name);
-        if (loaded is not null)
-        {
-            profile = loaded.GeometryProfile;
             return true;
         }
         profile = default;
@@ -1892,7 +1946,8 @@ public sealed class MapCourseSource
     /// Wave 22 W22-F1 training-only draw for an explicit verified route category (<c>Ordinary</c>, <c>Long</c>,
     /// <c>VoidRim</c>, <c>LiquidRim</c>, or <c>ConstrainedClimb</c>). If the scheduled map has zero spans matching
     /// the requested hazard category, cleanly redraws deterministically from the subset of eligible training maps
-    /// that possess that geometry (never held-out maps), with bounded retries and clean fallback to ordinary.
+    /// that possess that geometry (never held-out maps) WITHOUT consuming the skipped map's guaranteed minimum
+    /// slot in the ordinary deck, with bounded retries and clean fallback to ordinary.
     /// </summary>
     public (PreparedMap Map, Vector3 Spawn, Vector3 Target, NavDistanceField Distance,
         HazardRouteCategory RealizedCategory, RouteGeometryFlags Flags)? NextHazardCurriculumEpisode(
@@ -1900,7 +1955,8 @@ public sealed class MapCourseSource
         HazardRouteCategory requestedCategory,
         float minRouteLength = 700f,
         float maxRouteLength = float.PositiveInfinity,
-        float maxStepUp = float.PositiveInfinity)
+        float maxStepUp = float.PositiveInfinity,
+        bool recordStats = true)
     {
         if (IncludesHeldOutForEval)
             throw new InvalidOperationException("Wave 22 hazard curriculum cannot run on held-out eval sources.");
@@ -1911,7 +1967,8 @@ public sealed class MapCourseSource
             if (ord is null) return null;
             TraceService wt = ord.Value.Map.WorldTrace ??= new TraceService(ord.Value.Map.World);
             RouteGeometryFlags ordFlags = AnalyzeRouteGeometry(ord.Value.Map.Field, ord.Value.Distance, ord.Value.Spawn, wt);
-            RecordHazardCurriculumDraw(HazardRouteCategory.Ordinary, HazardRouteCategory.Ordinary, ordFlags);
+            if (recordStats)
+                RecordHazardCurriculumDraw(HazardRouteCategory.Ordinary, HazardRouteCategory.Ordinary, ordFlags);
             return (ord.Value.Map, ord.Value.Spawn, ord.Value.Target, ord.Value.Distance, HazardRouteCategory.Ordinary, ordFlags);
         }
 
@@ -1923,7 +1980,8 @@ public sealed class MapCourseSource
             {
                 TraceService wt = longDraw.Value.Map.WorldTrace ??= new TraceService(longDraw.Value.Map.World);
                 RouteGeometryFlags lf = AnalyzeRouteGeometry(longDraw.Value.Map.Field, longDraw.Value.Distance, longDraw.Value.Spawn, wt);
-                RecordHazardCurriculumDraw(HazardRouteCategory.Long, HazardRouteCategory.Long, lf);
+                if (recordStats)
+                    RecordHazardCurriculumDraw(HazardRouteCategory.Long, HazardRouteCategory.Long, lf);
                 return (longDraw.Value.Map, longDraw.Value.Spawn, longDraw.Value.Target, longDraw.Value.Distance, HazardRouteCategory.Long, lf);
             }
 
@@ -1931,12 +1989,14 @@ public sealed class MapCourseSource
             if (longFallback is null) return null;
             TraceService fwt = longFallback.Value.Map.WorldTrace ??= new TraceService(longFallback.Value.Map.World);
             RouteGeometryFlags fFlags = AnalyzeRouteGeometry(longFallback.Value.Map.Field, longFallback.Value.Distance, longFallback.Value.Spawn, fwt);
-            RecordHazardCurriculumDraw(HazardRouteCategory.Long, HazardRouteCategory.Ordinary, fFlags, fellBackToOrdinary: true);
+            if (recordStats)
+                RecordHazardCurriculumDraw(HazardRouteCategory.Long, HazardRouteCategory.Ordinary, fFlags, fellBackToOrdinary: true);
             return (longFallback.Value.Map, longFallback.Value.Spawn, longFallback.Value.Target, longFallback.Value.Distance, HazardRouteCategory.Ordinary, fFlags);
         }
 
-        // Hazard / constrained-climb verified draw with clean cross-map redraw from eligible training pool.
-        string? initialName = PickScheduledMap(rng);
+        // Hazard / constrained-climb verified draw: PEEK the scheduled ordinary deck without consuming its slot
+        // so cross-map redraws NEVER steal a non-matching map's guaranteed minimum slot in the ordinary deck.
+        string? initialName = PeekScheduledMap(rng);
         var candidateMaps = new List<string>(8);
         bool initialSupported = initialName is not null
             && EnsureMapProfile(initialName, out MapGeometryProfile initialProf)
@@ -1945,24 +2005,7 @@ public sealed class MapCourseSource
         if (initialSupported)
         {
             candidateMaps.Add(initialName!);
-        }
-        else
-        {
-            IReadOnlyList<string> eligible = GetEligibleMapsForCategory(requestedCategory, rng, allowPrepareUnprofiled: true);
-            if (eligible.Count > 0)
-            {
-                _crossMapRedraws++;
-                int startIdx = rng.Next(eligible.Count);
-                int maxToTry = Math.Min(eligible.Count, 8);
-                for (int i = 0; i < maxToTry; i++)
-                    candidateMaps.Add(eligible[(startIdx + i) % eligible.Count]);
-            }
-        }
-
-        // If the initial eligible map fails to yield a filtered route, also allow bounded spillover to other eligible maps.
-        if (initialSupported)
-        {
-            IReadOnlyList<string> eligible = GetEligibleMapsForCategory(requestedCategory, rng, allowPrepareUnprofiled: false);
+            IReadOnlyList<string> eligible = GetEligibleMapsForCategory(requestedCategory, rng);
             if (eligible.Count > 1)
             {
                 int startIdx = rng.Next(eligible.Count);
@@ -1974,6 +2017,18 @@ public sealed class MapCourseSource
                     candidateMaps.Add(m);
                     added++;
                 }
+            }
+        }
+        else
+        {
+            IReadOnlyList<string> eligible = GetEligibleMapsForCategory(requestedCategory, rng);
+            if (eligible.Count > 0)
+            {
+                _crossMapRedraws++;
+                int startIdx = rng.Next(eligible.Count);
+                int maxToTry = Math.Min(eligible.Count, 8);
+                for (int i = 0; i < maxToTry; i++)
+                    candidateMaps.Add(eligible[(startIdx + i) % eligible.Count]);
             }
         }
 
@@ -1988,23 +2043,39 @@ public sealed class MapCourseSource
                 maxTargetAttempts: 20, maxSpawnPicks: 28, destDistBuffer: null, destNextBuffer: null);
             if (matched is not null)
             {
+                // Only advance the ordinary deck when the peeked map itself served the episode (not a cross-map redraw).
+                if (initialSupported && mi == 0)
+                {
+                    if (_mapDeckCursor < _mapDeck.Count
+                        && _mapDeck[_mapDeckCursor].Equals(initialName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        _mapDeckCursor++;
+                    }
+                }
+                else if (initialSupported && mi > 0)
+                {
+                    _crossMapRedraws++;
+                }
+
                 RelaxedDraws[0]++;
                 LastDrawFilterTier = 0;
                 NextRouteId++;
                 MapDrawCounts.TryGetValue(map.Name, out int c);
                 MapDrawCounts[map.Name] = c + 1;
-                RecordHazardCurriculumDraw(requestedCategory, requestedCategory, matched.Value.Flags);
+                if (recordStats)
+                    RecordHazardCurriculumDraw(requestedCategory, requestedCategory, matched.Value.Flags);
                 return (map, matched.Value.Spawn, matched.Value.Target, matched.Value.Distance,
                     requestedCategory, matched.Value.Flags);
             }
         }
 
-        // Bounded retries exhausted -> clean fallback to ordinary route.
+        // Bounded retries exhausted -> clean fallback to ordinary route (which honors the ordinary deck slot).
         var fallback = NextEpisode(rng, minRouteLength, maxRouteLength, maxStepUp);
         if (fallback is null) return null;
         TraceService fbWt = fallback.Value.Map.WorldTrace ??= new TraceService(fallback.Value.Map.World);
         RouteGeometryFlags fbFlags = AnalyzeRouteGeometry(fallback.Value.Map.Field, fallback.Value.Distance, fallback.Value.Spawn, fbWt);
-        RecordHazardCurriculumDraw(requestedCategory, HazardRouteCategory.Ordinary, fbFlags, fellBackToOrdinary: true);
+        if (recordStats)
+            RecordHazardCurriculumDraw(requestedCategory, HazardRouteCategory.Ordinary, fbFlags, fellBackToOrdinary: true);
         return (fallback.Value.Map, fallback.Value.Spawn, fallback.Value.Target, fallback.Value.Distance,
             HazardRouteCategory.Ordinary, fbFlags);
     }
@@ -2534,40 +2605,63 @@ public sealed class MapCourseSource
         return result;
     }
 
-    private NavField ReadOrBakeField(string name, ulong hash, CollisionWorld world, IReadOnlyList<Entity>? mapEntities = null)
+    /// <summary>Maximum bounded retry attempts when acquiring a per-map cache bake lock.</summary>
+    internal const int MaxCacheLockAttempts = 5;
+
+    internal static bool TryAcquireCacheLease(string lockPath, out FileStream? lease, int maxAttempts = MaxCacheLockAttempts, int retryDelayMs = 200)
     {
-        // Host processes share this cache. The old "racy by design" path was tolerable for small fields,
-        // but a migrated/stale real-map field made eight evaluators bake the same geometry concurrently.
-        // They saturated the box for minutes and could overwrite one another's result. FileShare.None is a
-        // cross-process lease; a crashed baker releases it automatically even though the tiny lock file stays.
-        Directory.CreateDirectory(CacheDir);
-        string lockPath = Path.Combine(CacheDir, name + ".navfield.lock");
-        FileStream? lease = null;
-        int waitSeconds = 0;
-        while (lease is null)
+        lease = null;
+        int attempts = Math.Clamp(maxAttempts, 1, MaxCacheLockAttempts);
+        for (int attempt = 0; attempt < attempts; attempt++)
         {
             try
             {
                 lease = new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+                return true;
             }
             catch (IOException)
             {
-                if (waitSeconds % 5 == 0)
-                    Log?.Invoke($"[maps] waiting for another process to bake {name}... {waitSeconds}s");
-                Thread.Sleep(1000);
-                waitSeconds++;
+                if (attempt + 1 < attempts && retryDelayMs > 0)
+                    Thread.Sleep(retryDelayMs);
             }
+            catch (UnauthorizedAccessException)
+            {
+                return false;
+            }
+        }
+        return false;
+    }
+
+    private NavField ReadOrBakeField(string name, ulong hash, CollisionWorld world, IReadOnlyList<Entity>? mapEntities = null)
+    {
+        // Host processes share this cache. Acquire a bounded cross-process FileShare.None lease (<= 5 attempts);
+        // if CacheDir is read-only or another process holds the lock past the bounded retry window, cleanly fall
+        // back to checking the cache once more and baking in-memory without writing or hanging indefinitely.
+        FileStream? lease = null;
+        bool dirReady = false;
+        try
+        {
+            Directory.CreateDirectory(CacheDir);
+            dirReady = true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Log?.Invoke($"[maps] cache dir unavailable for {name} ({ex.Message}); baking in-memory without cache write");
+        }
+
+        if (dirReady)
+        {
+            string lockPath = Path.Combine(CacheDir, name + ".navfield.lock");
+            if (!TryAcquireCacheLease(lockPath, out lease, MaxCacheLockAttempts, retryDelayMs: 250))
+                Log?.Invoke($"[maps] cache lock busy/unavailable for {name} after {MaxCacheLockAttempts} attempts; baking in-memory");
         }
 
         using (lease)
         {
-            // The process that held the lease may have completed while we waited.
+            // Another process holding the lease may have completed the bake while we waited.
             NavField? cached = TryReadCachedField(name, hash);
             if (cached is not null)
-            {
-                if (waitSeconds > 0) Log?.Invoke($"[maps] loaded {name} after shared bake completed");
                 return cached;
-            }
 
             var sw = System.Diagnostics.Stopwatch.StartNew();
             Vector3 lo = world.WorldMins, hi = world.WorldMaxs;
@@ -2608,7 +2702,8 @@ public sealed class MapCourseSource
             NavField baked = NavFieldBaker.BakeParallel(
                 world, name, hash, mapEntities, progress: BakeProgress, threads: BakeThreads);
             sw.Stop();
-            TryWriteCachedField(name, baked);
+            if (lease is not null)
+                TryWriteCachedField(name, baked);
             Log?.Invoke($"[maps] baked {name} nav field in {sw.Elapsed.TotalSeconds:F1}s");
             return baked;
         }

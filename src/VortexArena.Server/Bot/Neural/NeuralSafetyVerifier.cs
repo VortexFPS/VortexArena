@@ -33,6 +33,11 @@ public readonly struct SafetyVerificationResult
     public readonly bool Uncertain;
     public readonly byte CorrectiveMove;
     public readonly bool CorrectiveJump;
+    /// <summary>
+    /// State-only 18-bit safe-action mask computed ONLY when <see cref="ChosenUnsafe"/> is true (0 when the
+    /// chosen action is already safe, in safe transit, or uncertain so no corrective hazard label is emitted).
+    /// Every emitted non-zero mask is 100% bit-identical across all unsafe chosen actions on the same physical state.
+    /// </summary>
     public readonly uint SafeActionMask;
 
     public SafetyVerificationResult(
@@ -222,6 +227,8 @@ public sealed class NeuralSafetyVerifier
             worldMinsZ,
             out _);
 
+        // When the chosen action is already Safe, SafeTransit, or Uncertain, emit NO corrective hazard label
+        // (SafeActionMask == 0u, SafeAlternativeFound == false, Penalty == 0f).
         if (chosenOutcome == RolloutOutcome.SafeTransit)
             return new SafetyVerificationResult(true, false, suppressedBySafeTransit: true, false, SafetyAlternativeKind.None, 0f);
 
@@ -233,10 +240,11 @@ public sealed class NeuralSafetyVerifier
 
         UnsafeChosenCount++;
 
-        // Wave 20 W20-F1: Chosen action leads to an unrecoverable lethal/void/lava transition.
-        // Evaluate the FIXED, STATE-ONLY 18-action candidate set (jump in {false, true}, move in 0..8)
-        // at curView with ZERO dependence on chosenAction so SafeActionMask and (CorrectiveMove, CorrectiveJump)
-        // are 100% bit-identical across every sampled chosenAction on the same physical state.
+        // Wave 20 W20-F1: SafeActionMask is computed ONLY when ChosenUnsafe is true (the chosen action leads
+        // to an unrecoverable lethal/void/lava transition). Evaluate the FIXED, STATE-ONLY 18-action candidate
+        // set (jump in {false, true}, move in 0..8) at curView with ZERO dependence on chosenAction so every
+        // emitted non-zero SafeActionMask and (CorrectiveMove, CorrectiveJump) is 100% bit-identical across
+        // all unsafe chosen actions on the same physical state.
         Vector3 curView = new(Math.Clamp(bot.ViewAngles.X, -90f, 90f), WrapAngle360(bot.ViewAngles.Y), 0f);
         uint safeMask = 0u;
         bool foundSafe = false;
@@ -446,6 +454,9 @@ public sealed class NeuralSafetyVerifier
             }
         }
 
+        // Low-speed / off-velocity chosen-heading edge probe: catches stationary or turning actions directed
+        // straight into a nearby cliff/hazard without altering the state-only 18-action SafeActionMask that
+        // is computed whenever ChosenUnsafe is true.
         Vector3 dir = ResolveBaseHeading(bot, in chosenAction, referenceFrame);
         if (xySpeedSq < 60f * 60f
             || (vx * dir.X + vy * dir.Y) < 0.95f * MathF.Sqrt(xySpeedSq))

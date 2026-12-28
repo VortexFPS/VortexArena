@@ -623,7 +623,8 @@ public sealed partial class TrainingEnv
             && _cfg.Agents > 1
             && _cfg.Stage is CourseGenerator.Stage.WeaponGaps
                 or CourseGenerator.Stage.Transits
-                or CourseGenerator.Stage.TrickJumps;
+                or CourseGenerator.Stage.TrickJumps
+                or CourseGenerator.Stage.PathfindingGauntlet or CourseGenerator.Stage.ObjectiveChoice;
         _course = speedDrills
             ? CourseGenerator.GenerateSpeedDrill(_cfg.Stage, _cfg.Seed * 7919 + _episodeIndex)
             : isolateGenerated
@@ -668,6 +669,25 @@ public sealed partial class TrainingEnv
 
         _world.Bots.TrainingMode = true;
         _world.Bots.Neural = _service;
+        if (_cfg.Stage == CourseGenerator.Stage.ObjectiveChoice)
+        {
+            // Exercise the live Domination scorer before any observation or reward
+            // is emitted. The upper deck is closer but cannot be reached from below.
+            for (int i = 0; i < Math.Max(1, _course.LaneSpawns.Count); i++)
+            {
+                Vector3 from = i == 0 ? _course.Spawn : _course.LaneSpawns[i];
+                Vector3 goal = i == 0 ? _course.Target : _course.LaneTargets[i];
+                var dom = new Domination();
+                dom.Points.Add(new ControlPoint(from + Vector3.UnitZ * 224));
+                dom.Points.Add(new ControlPoint(goal));
+                var probe = new BotBrain(new Player { Team = Teams.Red, Health = 100, Origin = from })
+                    { GameType = dom, Neural = _service };
+                var rater = new GoalRater();
+                BotObjectiveRoles.RoleDomination(probe, rater);
+                if (!rater.HasGoal || rater.Best.Position != goal)
+                    throw new InvalidOperationException($"Objective choice failed in lane {i}");
+            }
+        }
         Cvars.Set("bot_neural", "1");
 
         SpawnRosterAndSettle(observations);
@@ -812,7 +832,8 @@ public sealed partial class TrainingEnv
     public static bool StageUsesRealMaps(CourseGenerator.Stage stage) =>
         stage is not (CourseGenerator.Stage.WeaponGaps
             or CourseGenerator.Stage.Transits
-            or CourseGenerator.Stage.TrickJumps);
+            or CourseGenerator.Stage.TrickJumps
+            or CourseGenerator.Stage.PathfindingGauntlet or CourseGenerator.Stage.ObjectiveChoice);
 
     private static readonly string[] CombatPreferredMaps =
     {

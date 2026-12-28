@@ -144,6 +144,15 @@ public sealed class BotNavigation
     /// <summary>Nodes remaining on the route (QC the goal stack depth).</summary>
     public int RouteLength => _goals.Count;
 
+    // The neural corridor already follows the field's validated directed edges.
+    // A second waypoint A* here would only duplicate work and introduce stale hops.
+    internal void SetDestination(Vector3 point, Entity? target)
+    {
+        ClearRoute();
+        GoalEntity = target;
+        PushRoute(point);
+    }
+
     /// <summary>Clear the route (QC navigation_clearroute).</summary>
     public void ClearRoute()
     {

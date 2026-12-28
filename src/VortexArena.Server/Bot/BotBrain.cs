@@ -156,7 +156,7 @@ public sealed partial class BotBrain
 
     internal void ReleaseUnstuckQueue() => ReleaseUnstuckQueueHook?.Invoke(this);
 
-    /// <summary>A draw from this bot's RNG (QC <c>random()</c>), for the unstuck wander re-roll.</summary>
+    /// <summary>A draw from the seeded, per-bot strategy RNG.</summary>
     internal float NextRandom() => (float)_rng.NextDouble();
 
     /// <summary>
@@ -171,16 +171,6 @@ public sealed partial class BotBrain
         if (d == Vector3.Zero) return Vector3.Zero;
         Vector3 rel = p - lineFrom;
         return rel - d * QMath.Dot(rel, d);
-    }
-
-    /// <summary>
-    /// QC <c>navigation_goalrating_timeout_expire(t)</c>: push the next strategy pass out by
-    /// <paramref name="seconds"/> so an unstuck wander goal gets a moment to play out.
-    /// </summary>
-    internal void DelayStrategy(float seconds)
-    {
-        _strategyForced = false;
-        _strategyTime = Now + seconds;
     }
 
     /// <summary>Fired when the holder actually consumes the token (QC <c>bot_strategytoken_taken = true</c>).</summary>
@@ -238,18 +228,14 @@ public sealed partial class BotBrain
     public float KhRoleTimeout;
 
     /// <summary>
-    /// QC <c>.havocbot_role</c> CTF variant (sv_ctf.qc havocbot_role_ctf_*): which of the six CTF sub-roles
-    /// this bot is currently playing. <see cref="CtfBotRole.None"/> = unassigned — the first
-    /// <see cref="BotObjectiveRoles.RoleCtf"/> call runs the QC reset_role position balancing.
+    /// Current CTF squad assignment, recomputed from the flag state and live roster.
     /// </summary>
     public CtfBotRole CtfRole;
 
-    /// <summary>QC <c>.havocbot_previous_role</c>: the role Retriever/Escort revert to when their temporary
-    /// stint ends (flag returned / timeout).</summary>
+    /// <summary>Previous squad assignment, retained for diagnostics.</summary>
     public CtfBotRole CtfPreviousRole;
 
-    /// <summary>QC <c>.havocbot_role_timeout</c> CTF variant: absolute sim time the current CTF role expires
-    /// (0 = unset; each role stamps its own duration on first invocation).</summary>
+    /// <summary>Legacy role clock. Flag events can preempt the assignment immediately.</summary>
     public float CtfRoleTimeout;
 
     /// <summary>QC <c>.havocbot_cantfindflag</c> (sv_ctf.qc:1830): carrier watchdog — absolute time by which
@@ -298,6 +284,147 @@ public sealed partial class BotBrain
         Aim.ViewOffset = bot.ViewOfs != Vector3.Zero ? bot.ViewOfs : Aim.ViewOffset;
         Aim.ViewAngles = bot.Angles;
         Aim.Reset(Now);
+    }
+
+    internal (FlagStatus Home, FlagStatus Away, Entity? Thief, Entity? Friend) CtfState;
+    private float _commitUntil;
+    private bool _timingPickup;
+    private bool _critical;
+    internal Entity? LastBallOwner;
+    private readonly (Entity? Entity, Vector3 Point, float Until)[] _failed = new (Entity?, Vector3, float)[8];
+    private int _nextFailure;
+    private int _escapeDirection;
+    internal float LastRatingTime { get; private set; }
+
+    internal bool IsRejected(Entity? entity, Vector3 point)
+    {
+        float now = Now;
+        foreach (var bad in _failed)
+            if (bad.Until > now && ((entity != null && ReferenceEquals(entity, bad.Entity))
+                    || Vector3.DistanceSquared(point, bad.Point) < 64 * 64))
+                return true;
+        return false;
+    }
+
+    internal void RejectCurrentGoal(float now)
+    {
+        if (Nav.FinalGoal is Vector3 goal)
+        {
+            _failed[_nextFailure++ & 7] = (Nav.GoalEntity, goal, now + 3f);
+            _failed[_nextFailure++ & 7] = (null, Bot.Origin, now + 1.5f);
+        }
+        _pendingGoalSet = false;
+        Nav.ClearRoute();
+        ForceGoalRating();
+    }
+
+    internal bool IsCurrent(Entity? target, Vector3 point) =>
+        Nav.FinalGoal is Vector3 goal && target == Nav.GoalEntity
+            && (target != null || Vector3.DistanceSquared(point, goal) < 32 * 32);
+
+    internal float Commitment => Bot.Health <= 25 || InHostileTurretLos ? 1f : Now < _commitUntil ? 1.45f : 1.15f;
+
+    internal bool TryRecoveryGoal()
+    {
+        if (Neural?.Field is not { } field || !Cvars.Bool("bot_wander_enable")) return false;
+        var costs = NavDistanceField.TravelCosts.Begin(field, Bot.Origin, !Bot.OnGround, Neural.Features);
+        Vector3 start = costs.StartPosition;
+        for (int i = 0; i < 16; ++i)
+        {
+            float yaw = ((Bot.Index + _escapeDirection++ * 3) & 7) * (MathF.PI / 4);
+            var probe = start + new Vector3(MathF.Cos(yaw), MathF.Sin(yaw), 0) * (i < 8 ? 224 : 112);
+            probe.Z -= NavDistanceField.OriginAboveFloor;
+            if (!field.TryProjectSurfaceGoal(probe, out var point)
+                || MathF.Abs(point.Z - start.Z) > BotNavigation.JumpStepHeight
+                || Vector3.DistanceSquared(point, Bot.Origin) < 64 * 64 || IsRejected(null, point)
+                || costs.Distance(point, 480) >= 480) continue;
+            Nav.SetDestination(point, null);
+            return true;
+        }
+        // Off-mesh contact can have several valid walks despite no outgoing
+        // graph edge. Rotate two short probes per call to bound the trace cost.
+        for (int i = 0; Bot.OnGround && i < 2; ++i)
+        {
+            float yaw = ((Bot.Index + _escapeDirection++ * 5) & 15) * (MathF.PI / 8);
+            Vector3 probe = Bot.Origin + new Vector3(MathF.Cos(yaw) * 96, MathF.Sin(yaw) * 96,
+                -NavDistanceField.OriginAboveFloor);
+            if (!field.TryProjectSurfaceGoal(probe, out var point)
+                || Vector3.DistanceSquared(point, Bot.Origin) < 64 * 64 || IsRejected(null, point)
+                || !costs.CanWalkToEntry(Bot, point, Neural.Features)) continue;
+            Nav.SetDestination(point, null);
+            return true;
+        }
+        return false;
+    }
+
+    private void RunStrategy(Player bot, float now)
+    {
+        if (!StrategyTokenHeld) return;
+        if (Unstuck.IsStuck) Unstuck.Think(bot, Network, Nav);
+        if (!Nav.HasGoal && !_pendingGoalSet) ForceGoalRating();
+        if (Bot.Health <= 25 && !_critical) ForceGoalRating();
+        _critical = Bot.Health <= 25;
+        using var _stratScope = VortexArena.Common.Diagnostics.Prof.Sample("bot.strategy"); // [profiling] flood + role rating
+        _ratingRan = false;
+        _frameSeeds = null;
+        // QC .ignoregoal / .ignoregoaltime: hand them to the rater so the ignored goal is skipped as a
+        // CANDIDATE during the pass (roles.qc:140) instead of blanking the pass winner afterwards.
+        _rater.IgnoreGoal = _ignoreGoal;
+        _rater.IgnoreGoalUntil = _ignoreGoalTime;
+        using (VortexArena.Common.Diagnostics.Prof.Sample("bot.rate")) // [profiling] role state machine + goal-rating loop
+            Role(this, _rater);
+        if (_ratingRan)
+        {
+            bool captured = _rater.HasGoal;
+            if (captured)
+            {
+                var winner = _rater.Best;
+                if (!IsCurrent(winner.Target, winner.Position))
+                    _commitUntil = now + 0.85f;
+
+                if (Neural?.Field is not null)
+                {
+                    Nav.SetDestination(winner.Position, winner.Target);
+                    _ = RouteFor(Neural.Field, winner.Position, now, out _, out _);
+                }
+                else
+                {
+                    _pendingGoal = winner;
+                    _pendingGoalSet = true;
+                    _pendingSeeds.Clear();
+                    if (_frameSeeds is not null)
+                        for (int i = 0; i < _frameSeeds.Count; i++) _pendingSeeds.Add(_frameSeeds[i]);
+                }
+                _timingPickup = winner.Target is { Solid: Solid.Not };
+                _strategyForced = false;
+                _strategyTime = now + (IsMovableGoal(winner.Target) ? 0.2f : 0.8f);
+                Unstuck.Clear();
+            }
+            else
+            {
+                if (bot.OnGround && Neural?.Field != null && Nav.HasGoal)
+                    Nav.ClearRoute();
+                Unstuck.NoteRatingProducedNothing();
+                using (VortexArena.Common.Diagnostics.Prof.Sample("bot.unstuck"))
+                    Unstuck.Think(bot, Network, Nav);
+            }
+        }
+
+        // QC havocbot_ai:68-100: a SWIMMING bot with no goal (and none pending from this pass) pushes the
+        // closest "shore" waypoint so it doesn't tread water aimlessly between strategy passes.
+        if (!Nav.HasGoal && !_pendingGoalSet && bot.WaterLevel >= WaterLevelSwimming)
+            TryPushShoreWaypoint(bot);
+
+        OnStrategyTokenUsed?.Invoke(); // QC bot_strategytoken_taken = true (used this frame)
+    }
+
+    // Spend a strategy turn on repeats too, without changing the policy/GRU cadence.
+    private void RepeatStrategy(Player bot, float now)
+    {
+        if (StrategyTokenHeld && OwnerPopulation != null && !bot.IsDead && !bot.IsObserver && !IsFrozen(bot)
+            && Script is not { HasCommands: true } && DirectedGoalProvider is null && IntentOverride is null
+            && ScenarioDestinationProvider is null && MovementHold?.Invoke() != true)
+            RunStrategy(bot, now);
     }
 
     private static float Now => Api.Clock.Time;
@@ -375,7 +502,7 @@ public sealed partial class BotBrain
     /// role while that role is rating, it is a silent NO-OP: the post-pass stamp below clears
     /// <c>_strategyForced</c> and re-stamps the interval unconditionally whenever the pass ran. A role that
     /// wants a fast retry should simply rate nothing and clear its route — that hits the "no goal captured and
-    /// no route" arm, which re-arms in 2s.</para></summary>
+    /// no route" arm, which retries on the next token.</para></summary>
     public void ForceGoalRating() => _strategyForced = true;
 
     /// <summary>QC navigation_goalrating_timeout_expire(seconds): keep the current goal at most
@@ -397,8 +524,12 @@ public sealed partial class BotBrain
     /// </summary>
     public void BeginGoalRating(GoalRater rater)
     {
+        if (Neural?.Field is null) BotTracewalk.BeginRatingPhase(1);
         using (VortexArena.Common.Diagnostics.Prof.Sample("bot.seed")) // [profiling] entry-seed tracewalks + flood
-            _frameSeeds = rater.SeedRoute(Network, Bot.Origin);
+            _frameSeeds = rater.SeedRoute(Neural?.Field is null ? Network : null, Bot.Origin, Bot.OnGround);
+        if (Neural?.Field is null) BotTracewalk.BeginRatingPhase(2);
+        rater.BeginTravel(this);
+        LastRatingTime = Now;
         rater.Start();
         _ratingRan = true;
     }
@@ -484,6 +615,10 @@ public sealed partial class BotBrain
     public void ResetForNewEpisode(float now, bool clearSuspension = true)
     {
         ResetNeuralCadence();
+        _builtRoute = null;
+        Array.Clear(_failed);
+        Unstuck.Clear();
+        _commitUntil = 0;
         Bot.Enemy = null;
         if (Bot.ViewAngles != Vector3.Zero)
             Aim.ViewAngles = Bot.ViewAngles;
@@ -552,6 +687,7 @@ public sealed partial class BotBrain
         {
             if (_neuralTicksUntilThink > 0)
             {
+                RepeatStrategy(bot, now);
                 _neuralTicksUntilThink--;
                 MovementInput repeat = LastInput;
                 repeat.FrameTime = dt;
@@ -596,6 +732,7 @@ public sealed partial class BotBrain
         }
         else if (!isNeural && now < _nextThink)
         {
+            RepeatStrategy(bot, now);
             MovementInput repeat = LastInput;
             repeat.FrameTime = dt;
             if (bot.Enemy is { IsFreed: false } curEnemy && !ShouldAttack(bot, curEnemy))
@@ -681,10 +818,6 @@ public sealed partial class BotBrain
         bool jumpHeld = !bot.IsDead && now < _jumpTime + 0.2f; // QC bot_think:112
 
         // ---- dead / observer (QC bot_think:129-149 + havocbot_ai:113-119) ----
-        // QC havocbot_ai:103 sets bot_strategytoken_taken = true UNCONDITIONALLY when this bot holds the token,
-        // BEFORE the dead/frozen early return at :113. So a dead/observer token-holder must STILL consume the
-        // token here, or BotPopulation.RotateStrategyToken (gated on _tokenTaken) freezes it on the corpse and
-        // the whole population stops re-rating goals (observer = permanently) until this bot respawns.
         if (bot.IsObserver)
         {
             if (StrategyTokenHeld) OnStrategyTokenUsed?.Invoke();
@@ -701,8 +834,7 @@ public sealed partial class BotBrain
         // DeadState == No and Health 1, so without this it fell through to the full think: every frozen bot
         // burned a token hold on a complete goal-rating flood it cannot act on (in a 5v5 with 8 frozen, the
         // two live bots re-planned ~5x less often than Base), and its role timeout kept expiring so it thawed
-        // into a randomly re-rolled role. Consume the token like the dead branch — otherwise rotation stalls
-        // on the frozen bot and the population stops re-rating entirely.
+        // into a randomly re-rolled role.
         if (IsFrozen(bot))
         {
             if (StrategyTokenHeld) OnStrategyTokenUsed?.Invoke();
@@ -712,6 +844,8 @@ public sealed partial class BotBrain
         {
             if (StrategyTokenHeld) OnStrategyTokenUsed?.Invoke();
             Nav.ClearRoute();
+            Unstuck.Clear();
+            Array.Clear(_failed);
             _pendingGoalSet = false; // a captured-but-unbuilt route died with the bot (re-rated after respawn)
             bot.Enemy = null;
             _strategyForced = true; // QC navigation_goalrating_timeout_force while dead
@@ -771,7 +905,7 @@ public sealed partial class BotBrain
             // QC navigation_goalrating_timeout_expire(2) idiom: a pass whose route build produced NO goal
             // retries SOON — on the timer, never per-think.
             if (!Nav.HasGoal)
-                _strategyTime = now + 2f;
+                ForceGoalRating();
         }
 
         // 1) target selection (throttled; SUPERBOT reacts fast)
@@ -807,96 +941,11 @@ public sealed partial class BotBrain
             return NeuralThinkProduce(bot, dt, now, jumpHeld);
         }
 
-        // 2) strategy (QC havocbot_ai:52-104): ONLY the strategy-token holder may run its role — one goal
-        // search per server frame across all bots. The ROLE runs on EVERY token hold (QC havocbot_ai:64 calls
-        // this.havocbot_role(this) each token frame) so role state machines (CTF carrier/retriever/escort,
-        // FT offense/freeing, KH, …) react at token cadence; the role itself decides whether to RE-RATE goals
-        // via the goal-rating timeout (QC navigation_goalrating_timeout inside each role → GoalRatingTimedOut
-        // here). [parity 2026-07-11: the old pass ran the WHOLE role on the 7s clock, so objective role
-        // switches — "I just grabbed the flag", "our flag was stolen" — lagged by up to a full interval.]
-        // 1c) QC bot_think:150-151 — a STUCK bot runs navigation_unstuck INSTEAD of its role, every think, until
-        // it finds somewhere it can actually walk to. This is Base's only escape from "nothing rates", and
-        // without it every other rating defect terminates in a bot standing still forever.
-        if (Unstuck.IsStuck)
-        {
-            using (VortexArena.Common.Diagnostics.Prof.Sample("bot.unstuck"))
-                Unstuck.Think(bot, Network, Nav);
-            // CONSUME THE TOKEN, for exactly the reason the observer/frozen/dead branches above do. QC
-            // havocbot_ai:103 sets bot_strategytoken_taken = true UNCONDITIONALLY when this bot holds the
-            // token; this port defers it to the end of the strategy block, and that block is skipped while
-            // AI_STATUS_STUCK is set (the short-circuit below). So a STUCK token-holder used to consume
-            // nothing: _tokenTaken stayed false, RotateStrategyToken never rotated, and the WHOLE population
-            // stopped re-rating goals until that one bot unwedged itself. Every other bot kept whatever goal
-            // it had — or none — and simply stood there.
-            //
-            // That is the second half of the flaky BotLiveLoopTests "bot 1 did not move": the first half was
-            // BotUnstuck holding the scan token across Clear(). Fixing only that took the failure from ~1 in 3
-            // to ~1 in 10, because this one starves the population independently.
-            if (StrategyTokenHeld) OnStrategyTokenUsed?.Invoke();
-        }
-
-        // QC navigation_goalrating_start/_end short-circuit entirely while AI_STATUS_STUCK is set
-        // (navigation.qc:1833, :1848), so the role does not run and cannot re-raise the flag it is escaping.
-        if (StrategyTokenHeld && !Unstuck.IsStuck)
-        {
-            using var _stratScope = VortexArena.Common.Diagnostics.Prof.Sample("bot.strategy"); // [profiling] flood + role rating
-            _ratingRan = false;
-            _frameSeeds = null;
-            // QC .ignoregoal / .ignoregoaltime: hand them to the rater so the ignored goal is skipped as a
-            // CANDIDATE during the pass (roles.qc:140) instead of blanking the pass winner afterwards.
-            _rater.IgnoreGoal = _ignoreGoal;
-            _rater.IgnoreGoalUntil = _ignoreGoalTime;
-            using (VortexArena.Common.Diagnostics.Prof.Sample("bot.rate")) // [profiling] role state machine + goal-rating loop
-                Role(this, _rater);
-            if (_ratingRan)
-            {
-                bool captured = false;
-                if (_rater.HasGoal)
-                {
-                    // Capture the rating + seed snapshot; the route build runs at the NEXT think (block 0).
-                    _pendingGoal = _rater.Best;
-                    _pendingGoalSet = true;
-                    captured = true;
-                    _pendingSeeds.Clear();
-                    if (_frameSeeds is not null)
-                        for (int i = 0; i < _frameSeeds.Count; i++)
-                            _pendingSeeds.Add(_frameSeeds[i]);
-                }
-                // QC navigation_goalrating_timeout_set (navigation.qc:20-26): a MOVABLE goal (a player — enemy,
-                // flag/ball/key carrier) re-rates on the shorter movingtarget interval; static goals on the
-                // full interval. Stamped AFTER the rating pass, exactly like the QC roles do.
-                _strategyForced = false;
-                _strategyTime = now + (captured && IsMovableGoal(_pendingGoal.Target)
-                    ? Cvars.FloatOr("bot_ai_strategyinterval_movingtarget", 5.5f)
-                    : Cvars.FloatOr("bot_ai_strategyinterval", 7f));
-                // QC navigation_goalrating_timeout_expire(2) idiom: a pass that produced nothing to build (no
-                // rated goal, or the winner is currently ignored and no route stands) retries SOON — on the
-                // timer, never per-think (the roles gate on GoalRatingTimedOut). A captured pass re-checks
-                // after its route build.
-                if (!captured && !Nav.HasGoal)
-                {
-                    _strategyTime = now + 2f;
-                    // QC navigation_goalrating_end (navigation.qc:1861-1867): a pass with no goal ENTITY raises
-                    // AI_STATUS_STUCK, handing the bot to navigation_unstuck above. Without this the bot just
-                    // re-rates from the same spot every 2 s and fails identically, forever.
-                    Unstuck.NoteRatingProducedNothing();
-                }
-                else if (captured)
-                {
-                    Unstuck.Clear();
-                }
-            }
-
-            // QC havocbot_ai:68-100: a SWIMMING bot with no goal (and none pending from this pass) pushes the
-            // closest "shore" waypoint so it doesn't tread water aimlessly between strategy passes.
-            if (!Nav.HasGoal && !_pendingGoalSet && bot.WaterLevel >= WaterLevelSwimming)
-                TryPushShoreWaypoint(bot);
-
-            OnStrategyTokenUsed?.Invoke(); // QC bot_strategytoken_taken = true (used this frame)
-        }
+        RunStrategy(bot, now);
 
         // stale goal: the target entity was freed (QC havocbot_ai:106-111).
-        if (Nav.GoalEntity is { IsFreed: true })
+        if (Nav.GoalEntity is { IsFreed: true } or Player { IsDead: true }
+            || (!_timingPickup && Nav.GoalEntity is { Solid: Solid.Not } item && (item.Flags & EntFlags.Item) != 0))
         {
             Nav.ClearRoute();
             _strategyForced = true;
@@ -928,10 +977,7 @@ public sealed partial class BotBrain
         // reachable from here" case is navigation_unstuck's job — see Unstuck above; this watchdog only handles
         // "this particular route stopped working".)
         if (Nav.HasGoal && Nav.CheckGoalProgress(bot, now))
-        {
-            Nav.ClearRoute();
-            _strategyForced = true;
-        }
+            RejectCurrentGoal(now);
 
         // 3b-ii) QC havocbot_ai:875-879 + navigation_goalrating_timeout_force: running the goal stack dry means
         // the bot has arrived and needs somewhere new to go. Force the re-rate rather than letting it idle out

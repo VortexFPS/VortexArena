@@ -97,11 +97,10 @@ public class BotUnstuckTests
     }
 
     /// <summary>
-    /// QC navigation.qc:1913-1920: refuse to wander on a purely auto-generated graph — there is nothing there a
-    /// mapper vouched for, so the scan would be noise.
+    /// A generated graph still supports a trace-verified recovery destination.
     /// </summary>
     [Fact]
-    public void AGeneratedOnlyGraphIsNotWanderedOver()
+    public void GeneratedOnlyGraphAllowsVerifiedRecovery()
     {
         var net = new WaypointNetwork();
         for (int i = 0; i < 4; i++)
@@ -111,7 +110,9 @@ public class BotUnstuckTests
         var (brain, bot) = NewBot(net);
         brain.Unstuck.NoteRatingProducedNothing();
 
-        Assert.False(brain.Unstuck.Think(bot, net, brain.Nav));
+        Assert.True(brain.Unstuck.Think(bot, net, brain.Nav));
+        Assert.False(brain.Unstuck.IsStuck);
+        Assert.True(brain.Nav.HasGoal);
     }
 
     /// <summary>

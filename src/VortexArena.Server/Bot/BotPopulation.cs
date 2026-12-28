@@ -8,6 +8,7 @@ using VortexArena.Common.Diagnostics;
 using VortexArena.Common.Framework;
 using VortexArena.Common.Gameplay;
 using VortexArena.Common.Physics;
+using VortexArena.Common.Services;
 
 namespace VortexArena.Server.Bot;
 
@@ -174,7 +175,6 @@ public sealed class BotPopulation
     private bool _itemPrewarmDone = true;
     private float _lastSkillCvar = float.NaN; // QC the `skill` global resync (bot.qc:725-736)
     private int _tokenIndex;             // QC bot_strategytoken (index into _brains)
-    private bool _tokenTaken = true;     // QC bot_strategytoken_taken (true → rotate next frame)
 
     /// <summary>QC <c>bot_waypoint_queue_owner</c>: the one bot currently running an unstuck reachability scan.</summary>
     private BotBrain? _unstuckQueueOwner;
@@ -325,11 +325,6 @@ public sealed class BotPopulation
 
         float time = _world.Time;
 
-        // Variance program 2026-07-11: re-arm the per-tick STRATEGY tracewalk budget (see BotTracewalk).
-        // One tick's worth of budgeted walks (seed search + goal rating + straight-shot checks, across ALL
-        // bots) may spend at most this many traces; the overflow reports unreachable and the pass retries on
-        // its normal interval. This is the hard bound that turns the bot-tick tail (Release p99 6.2ms /
-        // max 17.1ms, all strategy walks) into a flat O(budget) cost.
         BotTracewalk.ResetTickBudget();
 
         // Apply menu and console edits on the simulation thread before attaching this tick's locomotors.
@@ -414,12 +409,11 @@ public sealed class BotPopulation
         {
             if (!_waypointsLoaded && _currentBots > 0)
                 EnsureWaypointNetwork();
-            if (!_itemPrewarmDone)
+            if (!_itemPrewarmDone && Neural?.Field is null)
                 PrewarmItemGoals(3);
         }
 
-        // (h) strategy token rotation (bot.qc:786-813): when the token was consumed, pass it to the next bot
-        // WITHOUT a current goal (skipping dead bots); if none qualifies, simply the next one.
+        // (h) Fair round-robin, including neural repeat ticks.
         RotateStrategyToken();
 
         // (i) warmup auto-ready (QC bot_think:153-157): a spawned bot readies up once per warmup stage.
@@ -799,7 +793,6 @@ public sealed class BotPopulation
             StrategyTokenHeld = false,                  // the population hands the token around
             MovementHold = MovementHeld,
         };
-        brain.OnStrategyTokenUsed = () => _tokenTaken = true;
         // QC bot_waypoint_queue_owner (navigation.qc:1925-1932): one server-wide unstuck scan at a time, so a
         // room full of wedged bots costs one reachability sweep rather than N.
         brain.TryOwnUnstuckQueueHook = b =>
@@ -903,40 +896,40 @@ public sealed class BotPopulation
     /// </summary>
     public bool ObjectiveStrategyTokens;
 
+    // Share a broad phase across decisions this tick. The narrow phase still uses
+    // each bot's position, team, velocity and turret line of sight.
+    private readonly List<Entity> _threats = new(64);
+    private float _threatTime = float.NaN;
+    internal IReadOnlyList<Entity> LiveThreats()
+    {
+        if (_threatTime == _world.Time) return _threats;
+        _threatTime = _world.Time;
+        _threats.Clear();
+        var all = Api.Entities.All;
+        if (all is null) return _threats;
+        for (int i = 0; i < all.Count; ++i)
+        {
+            var e = all[i];
+            if (!e.IsFreed && (e.BotDodge || e.ClassName.StartsWith("turret_", StringComparison.Ordinal)))
+                _threats.Add(e);
+        }
+        return _threats;
+    }
+
     private void RotateStrategyToken()
     {
-        if (_brains.Count == 0)
-            return;
-        if (_tokenTaken)
+        // One opportunity per sim tick, even for a missing/suspended client.
+        // No priority for the goal-less: a permanently blocked peer cannot monopolise it.
+        int n = _brains.Count;
+        for (int step = 1; step <= n; ++step)
         {
-            _tokenTaken = false;
-            // QC bot_relinkplayerlist (bot.qc:437) builds bot_list EXCLUDING IS_OBSERVER || bot_ispaused, and the
-            // token (bot.qc:786-813) only ever walks bot_list — so an observer can never hold the token. Mirror
-            // that: the candidate set is non-observer bots only. Pass 1 picks the first non-observer WITHOUT a
-            // goal (skipping dead, per the QC break condition); pass 2 ("simply the next one") falls to the next
-            // non-observer. If every bot is an observer (bot_list == NULL), the token can't rotate — leave it put.
-            int n = _brains.Count;
-            int next = -1;
-            for (int step = 0; step < n; step++)
-            {
-                int idx = (_tokenIndex + 1 + step) % n;
-                BotBrain b = _brains[idx];
-                if (b.Bot.IsObserver) continue;               // not in bot_list
-                // QC bot.qc:800 skips a FROZEN bot when handing out the token — it runs no role, so giving it
-                // the token wastes the hold and starves the live bots' re-rating cadence.
-                if (BotBrain.IsFrozen(b.Bot)) continue;
-                if (next < 0) next = idx;                      // pass 2 fallback: first non-observer
-                if (!b.Bot.IsDead && !b.Nav.HasGoal)          // pass 1: first goal-less (skip dead)
-                {
-                    next = idx;
-                    break;
-                }
-            }
-            if (next >= 0)
-                _tokenIndex = next;
+            int idx = (_tokenIndex + step) % n;
+            var bot = _brains[idx].Bot;
+            if (bot.IsObserver || bot.IsDead || BotBrain.IsFrozen(bot)) continue;
+            _tokenIndex = idx;
+            break;
         }
-        for (int i = 0; i < _brains.Count; i++)
-            _brains[i].StrategyTokenHeld = i == _tokenIndex;
+        for (int i = 0; i < n; ++i) _brains[i].StrategyTokenHeld = i == _tokenIndex;
     }
 
     // =============================================================================================

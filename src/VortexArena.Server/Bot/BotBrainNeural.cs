@@ -108,6 +108,7 @@ public sealed partial class BotBrain
     }
 
     private FrozenScenarioDecision _frozenScenarioDecision;
+    internal Action<long>? DecisionSample;
     private bool _hasFrozenScenarioDecision;
 
     /// <summary>True when a frozen authoritative scenario decision is queued for the next neural think.</summary>
@@ -200,17 +201,8 @@ public sealed partial class BotBrain
     private static float Vitality(Player p) => p.Health + p.GetResource(ResourceType.Armor);
 
     // ---- the live route: a Dijkstra flood over the baked field, per goal ----
-    private sealed record BuiltRoute(
-        Vector3 Goal,
-        float BuiltTime,
-        NavDistanceField Field,
-        NavField NavField,
-        long StaticGeometryVersion,
-        ulong LethalHurtBoxesHash,
-        long LethalHurtBoxesVersion);
-    private volatile BuiltRoute? _builtRoute;
-    private System.Threading.Tasks.Task? _routeBuild;
-    private int _routeEpoch;
+    private NavDistanceField.Lease? _builtRoute;
+    private float _routeBuiltTime;
 
     // ---- live geodesic no-progress watchdog (replaces stale _goals[0] Nav.CheckGoalProgress) ----
     private Vector3 _neuralProgressGoal;
@@ -225,9 +217,7 @@ public sealed partial class BotBrain
     /// <summary>Drop every neural routing artifact derived from a superseded directed destination.</summary>
     private void NeuralHardRetarget(Vector3 goal)
     {
-        System.Threading.Interlocked.Increment(ref _routeEpoch);
         _builtRoute = null;
-        _routeBuild = null;
         _neuralBestRouteDist = float.MaxValue;
         _neuralNoProgressSince = 0f;
         _liveStagnantDetour.Reset(Bot.Origin, float.MaxValue, Bot.LastTeleportTime, Bot.JumpPadCount);
@@ -244,46 +234,18 @@ public sealed partial class BotBrain
     /// Sets <paramref name="routeReadyForGoal"/> to true ONLY when the returned field actually matches
     /// <paramref name="goal"/> (false while an async build is in flight or no field is built yet).
     /// </summary>
-    private NavDistanceField? RouteFor(NavField field, Vector3 goal, float now, out bool routeReadyForGoal,
+    internal NavDistanceField? RouteFor(NavField field, Vector3 goal, float now, out bool routeReadyForGoal,
         out float builtTime)
     {
-        long curGeoVer = field.BoundWorld?.StaticGeometryVersion ?? 0L;
-        ulong curHurtHash = field.LethalHurtBoxesHash;
-        long curHurtVer = field.LethalHurtBoxesVersion;
-
-        BuiltRoute? current = _builtRoute;
-        if (current is not null
-            && ReferenceEquals(current.NavField, field)
-            && current.StaticGeometryVersion == curGeoVer
-            && current.LethalHurtBoxesHash == curHurtHash
-            && current.LethalHurtBoxesVersion == curHurtVer
-            && (goal - current.Goal).LengthSquared() < 96f * 96f)
+        var lease = NavDistanceField.Request(field, goal, _builtRoute);
+        if (!ReferenceEquals(lease, _builtRoute))
         {
-            routeReadyForGoal = true;
-            builtTime = current.BuiltTime;
-            return current.Field;
+            _builtRoute = lease;
+            _routeBuiltTime = now;
         }
-
-        routeReadyForGoal = false;
-        builtTime = current?.BuiltTime ?? 0f;
-
-        if (_routeBuild is { IsCompleted: false })
-            return current?.Field;
-
-        Vector3 target = goal;
-        float requestTime = now;
-        int epoch = System.Threading.Volatile.Read(ref _routeEpoch);
-        _routeBuild = System.Threading.Tasks.Task.Run(() =>
-        {
-            long buildGeoVer = field.BoundWorld?.StaticGeometryVersion ?? 0L;
-            ulong buildHurtHash = field.LethalHurtBoxesHash;
-            long buildHurtVer = field.LethalHurtBoxesVersion;
-            NavDistanceField built = NavDistanceField.Build(field, target);
-            if (epoch != System.Threading.Volatile.Read(ref _routeEpoch))
-                return; // a HERE retarget superseded this in-flight build
-            _builtRoute = new BuiltRoute(target, requestTime, built, field, buildGeoVer, buildHurtHash, buildHurtVer);
-        });
-        return current?.Field;
+        routeReadyForGoal = lease != null;
+        builtTime = lease != null ? _routeBuiltTime : 0;
+        return lease?.Route;
     }
 
     /// <summary>
@@ -745,8 +707,11 @@ public sealed partial class BotBrain
         {
             _neuralBestRouteDist = float.MaxValue;
             _neuralNoProgressSince = 0f;
-            if (!_pendingGoalSet && !_strategyForced)
-                _strategyForced = true;
+            if (!_pendingGoalSet)
+            {
+                ForceGoalRating();
+                TryRecoveryGoal();
+            }
             return;
         }
 
@@ -757,10 +722,14 @@ public sealed partial class BotBrain
         bool isStopGoal = DirectedGoalProvider is not null || Nav.StopMovingTimeout > now;
 
         // Reached a pass-through final destination: clear route and force a fresh strategy rating immediately.
-        if (!isStopGoal && (bot.Origin - finalGoal).LengthSquared() <= SettleExitRadius * SettleExitRadius)
+        bool capture = GameType is Ctf ctf && ctf.CarriedBy(bot) != null
+            && ctf.FlagOf((int)bot.Team)?.HomeOrigin == finalGoal;
+        if (capture && Vector3.DistanceSquared(bot.Origin, finalGoal) <= 32 * 32) return;
+        if (!capture && !isStopGoal && (bot.Origin - finalGoal).LengthSquared() <= SettleExitRadius * SettleExitRadius)
         {
             Nav.ClearRoute();
-            _strategyForced = true;
+            ForceGoalRating();
+            TryRecoveryGoal();
             _neuralBestRouteDist = float.MaxValue;
             _neuralNoProgressSince = 0f;
             return;
@@ -777,12 +746,14 @@ public sealed partial class BotBrain
         }
 
         float dist = float.MaxValue;
-        BuiltRoute? br = _builtRoute;
-        if (br is not null && (br.Goal - finalGoal).LengthSquared() < 96f * 96f)
+        var br = _builtRoute;
+        if (br is not null && Neural?.Field is { } field
+            && NavDistanceField.TryResolveCacheKey(field, finalGoal, out int seed, out var stamp, out _)
+            && br.Seed == seed && br.Stamp.Equals(stamp))
         {
-            float d = br.Field.DistanceAt(bot.Origin);
+            float d = br.Route.DistanceAt(bot.Origin);
             if (d >= NavDistanceField.Unreachable
-                && br.Field.TryResolvePhysicalFloorDistance(bot.Origin, Neural?.Features, out _, out float fbD))
+                && br.Route.TryResolvePhysicalFloorDistance(bot.Origin, Neural?.Features, out _, out float fbD))
                 d = fbD;
             if (d < NavDistanceField.Unreachable)
                 dist = d;
@@ -801,8 +772,9 @@ public sealed partial class BotBrain
         }
         else if (now - _neuralNoProgressSince > 1.2f)
         {
-            Nav.ClearRoute();
-            _strategyForced = true;
+            if (!bot.OnGround && bot.WaterLevel < WaterLevelSwimming) return;
+            RejectCurrentGoal(now);
+            TryRecoveryGoal();
             _neuralBestRouteDist = float.MaxValue;
             _neuralNoProgressSince = 0f;
         }
@@ -838,6 +810,13 @@ public sealed partial class BotBrain
         Vector3 intendedDir, float now,
         out Vector3 dangerDir, out float urgency, out float timeToImpact,
         out LiveDangerDetails details)
+        => SampleLiveDanger(bot, field, features, intendedDir, now,
+            out dangerDir, out urgency, out timeToImpact, out details, null);
+
+    private static bool SampleLiveDanger(Player bot, NavField? field, MapFeatures? features,
+        Vector3 intendedDir, float now,
+        out Vector3 dangerDir, out float urgency, out float timeToImpact,
+        out LiveDangerDetails details, IReadOnlyList<Entity>? threats)
     {
         dangerDir = Vector3.Zero;
         urgency = 0f;
@@ -850,7 +829,7 @@ public sealed partial class BotBrain
         Vector3 origin = bot.Origin;
         Vector3 botEye = origin + (bot.ViewOfs != Vector3.Zero ? bot.ViewOfs : new Vector3(0f, 0f, 24f));
 
-        IReadOnlyList<Entity>? all = Api.Services is not null ? Api.Entities.All : null;
+        IReadOnlyList<Entity>? all = threats ?? (Api.Services is not null ? Api.Entities.All : null);
         if (all is not null)
         {
             for (int i = 0; i < all.Count; i++)
@@ -1334,7 +1313,9 @@ public sealed partial class BotBrain
         {
             if (ScenarioDestinationProvider is null)
                 UpdateNeuralGoalProgress(bot, now);
+            long started = DecisionSample is null ? 0 : System.Diagnostics.Stopwatch.GetTimestamp();
             decision = BuildLiveNeuralDecision(bot, svc, now, jumpHeld);
+            DecisionSample?.Invoke(System.Diagnostics.Stopwatch.GetTimestamp() - started);
         }
 
         MoveIntent intent = decision.Intent;
@@ -1785,7 +1766,7 @@ public sealed partial class BotBrain
         Vector3 intendedDir = intent.CorridorA != Vector3.Zero ? intent.CorridorA - bot.Origin : intent.GoalPos - bot.Origin;
         InHostileTurretLos = SampleLiveDanger(bot, svc.Field, svc.Features, intendedDir, now,
             out intent.DangerDir, out intent.DangerUrgency, out intent.DangerTimeToImpact,
-            out LiveDangerDetails dangerDetails);
+            out LiveDangerDetails dangerDetails, OwnerPopulation?.LiveThreats());
         intent.TurretExposed = dangerDetails.TurretExposed;
         intent.TurretSourceDir = dangerDetails.TurretSourceDir;
         intent.IncomingProjectileRelVel = dangerDetails.IncomingProjectileRelVel;

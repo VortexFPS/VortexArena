@@ -20,7 +20,7 @@ namespace VortexArena.Server.Bot.Neural;
 /// so every hop is a verified directed edge (including jump pads, teleporters, and warpzones) with zero
 /// oscillation or multi-floor jumping.</para>
 /// </summary>
-public sealed class NavDistanceField
+public sealed partial class NavDistanceField
 {
     private readonly NavField _field;
     private readonly SpanIndex _index;

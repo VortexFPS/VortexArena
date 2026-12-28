@@ -858,8 +858,7 @@ public sealed class WaypointNetwork
     /// contains the point; otherwise scans by distance within <paramref name="maxDist"/> and — when a
     /// collision world is available and <paramref name="requireReachable"/> is set — confirms the candidate
     /// is actually reachable from <paramref name="pos"/> with a <see cref="BotTracewalk"/> (so the bot is
-    /// routed via a node it can genuinely walk to, not one across a wall). Falls back to the nearest by pure
-    /// distance if none pass the reachability test (better a far node than none).
+    /// routed via a node it can genuinely walk to). A failed verification returns null.
     ///
     /// Performance: candidates are gathered then sorted nearest-first and the FIRST reachable one is returned —
     /// since closer-reachable always wins, this stops at the first successful <see cref="BotTracewalk.CanWalk"/>
@@ -911,8 +910,7 @@ public sealed class WaypointNetwork
         // MID-AIR player being goal-rated, a ledge/void spot) fails candidate after candidate — unbudgeted, this
         // walked the whole in-range list (the dominant share of the ~100ms `bot.rate` hitches on a debug build:
         // every enemy-player rating re-binds through here each strategy pass). The common case succeeds on the
-        // first walk; after the budget we degrade to nearest-by-distance — the same fallback as the
-        // nothing-reachable case below, which QC also accepts.
+        // first walk. Defer failures when the budget has been spent.
         const int MaxNearestWalks = 8;
         for (int i = 0; i < cand.Count && i < MaxNearestWalks; i++)
         {
@@ -935,7 +933,7 @@ public sealed class WaypointNetwork
         // reachable, so route via a reachable jumppad/teleporter box (its wp00 link carries the bot to the far side).
         if (reachableTeleport is not null)
             return reachableTeleport;
-        return cand[0].Wp; // none reachable: fall back to the nearest by pure distance
+        return null; // No verified connection. Never substitute a node across a wall.
     }
 
     // ---- A* pathfinding (deliverable: simple A* FindPath) ----
@@ -1131,7 +1129,7 @@ public sealed class WaypointNetwork
         {
             Waypoint? src = Nearest(from, walkFromWp: true);
             if (src is null || src.Index < 0) return Array.Empty<(Waypoint, float)>();
-            seeds = new[] { (src, (src.ClosestPoint(from) - from).Length() / MaxSpeed) };
+            _seedScratch.Add((src, (src.ClosestPoint(from) - from).Length() / MaxSpeed));
         }
 
         float[] cost = _routeCost;
@@ -1237,11 +1235,10 @@ public sealed class WaypointNetwork
         Waypoint? wp = Nearest(pos, walkFromWp: false);
         // Movable goals re-bind on a short timeout (QC uses ~0.5s for players); static items bind for the match
         // (QC sets a far-future timeout — the binding only changes on a waypoint reconnect, which clears below).
-        // BUT: if the tick trace pool ran dry, Nearest's verdict may be the nearest-by-DISTANCE fallback (its
-        // budget degradation, possibly across a wall) — a transient answer that must not bind a static item for
-        // the match. Cache it on the short timeout so it re-binds once the pool re-arms.
+        // A deferred probe says nothing about reachability. Do not cache it.
         bool movable = (target.Flags & EntFlags.Client) != 0 || target.Velocity != Vector3.Zero;
-        float ttl = movable || BotTracewalk.TickBudgetSpent ? 0.5f : 1e9f;
+        if (BotTracewalk.TickBudgetSpent && wp == null) return null;
+        float ttl = movable || wp == null ? 0.25f : 1e9f;
         _goalWpCache[target] = (wp, now + ttl);
         return wp;
     }

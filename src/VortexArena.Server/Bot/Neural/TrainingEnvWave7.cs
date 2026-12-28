@@ -115,7 +115,14 @@ public sealed partial class TrainingEnv
         double DrillLaunchSpeedMean = double.NaN,
         double DrillFirstLandSpeedMean = double.NaN,
         double Drill3sSpeedMean = double.NaN,
-        double Drill5sSpeedMean = double.NaN)
+        double Drill5sSpeedMean = double.NaN,
+        double MeanCaptureSeconds = 0,
+        double AllExtremePitchPct = 0,
+        double UnprovokedSkyPct = 0,
+        double AllYawReversalsPerSecond = 0,
+        double AllPitchReversalsPerSecond = 0,
+        double AllYawJerkRms = 0,
+        double AllPitchJerkRms = 0)
     {
         /// <summary>Backward-compatible alias for <see cref="GuardSuppressedCount"/>.</summary>
         public long GuardInterventions => GuardSuppressedCount;
@@ -251,6 +258,7 @@ public sealed partial class TrainingEnv
 
     private long _ctfPickups;
     private long _ctfCaptures;
+    private double _captureSeconds;
 
     private long _circuitCheckpoints;
     private long _circuitCompletions;
@@ -296,6 +304,7 @@ public sealed partial class TrainingEnv
         _combatDamageDealt = 0;
         _ctfPickups = 0;
         _ctfCaptures = 0;
+        _captureSeconds = 0;
         _circuitCheckpoints = 0;
         _circuitCompletions = 0;
         _ckptSpeedRetentionSum = 0;
@@ -411,7 +420,14 @@ public sealed partial class TrainingEnv
             DrillLaunchSpeedMean: _drillLaunchCount > 0 ? _drillLaunchSum / _drillLaunchCount : double.NaN,
             DrillFirstLandSpeedMean: _drillFirstLandCount > 0 ? _drillFirstLandSum / _drillFirstLandCount : double.NaN,
             Drill3sSpeedMean: _drill3sCount > 0 ? _drill3sSum / _drill3sCount : double.NaN,
-            Drill5sSpeedMean: _drill5sCount > 0 ? _drill5sSum / _drill5sCount : double.NaN);
+            Drill5sSpeedMean: _drill5sCount > 0 ? _drill5sSum / _drill5sCount : double.NaN,
+            MeanCaptureSeconds: _captureSeconds / Math.Max(1, _ctfCaptures),
+            AllExtremePitchPct: _cameraAll.Ticks > 0 ? _cameraAll.PctPitchExtreme : 0,
+            UnprovokedSkyPct: 100.0 * _mouse.SkyTicks / Math.Max(1, _cameraAll.Ticks),
+            AllYawReversalsPerSecond: _mouse.YawReversals / Math.Max(1e-6, _cameraAll.EligibleSeconds),
+            AllPitchReversalsPerSecond: _mouse.PitchReversals / Math.Max(1e-6, _cameraAll.EligibleSeconds),
+            AllYawJerkRms: _mouse.YawRms,
+            AllPitchJerkRms: _mouse.PitchRms);
     }
 
     /// <summary>True when Stage 12's training-only progressive calm ramp is enabled.</summary>
@@ -557,7 +573,7 @@ public sealed partial class TrainingEnv
 
     private void WireLearnerShotHook(Player p)
     {
-        if (_cfg.Stage is CourseGenerator.Stage.CombatTraversal or CourseGenerator.Stage.RealCtf)
+        if (_cfg.Stage is CourseGenerator.Stage.CombatTraversal or CourseGenerator.Stage.RealCtf or CourseGenerator.Stage.FastCaptureAndCamera)
             p.HitPlotShot = OnLearnerShotFired;
         else
             p.HitPlotShot = null;
@@ -595,7 +611,7 @@ public sealed partial class TrainingEnv
     {
         Player p = a.Player;
         WireLearnerShotHook(p);
-        if (_cfg.Stage is CourseGenerator.Stage.CombatTraversal or CourseGenerator.Stage.RealCtf)
+        if (_cfg.Stage is CourseGenerator.Stage.CombatTraversal or CourseGenerator.Stage.RealCtf or CourseGenerator.Stage.FastCaptureAndCamera)
         {
             // Give both combat weapons (hitscan + projectile + lobbed) and movement weapons so expert
             // ChooseWeapon exercises real close/mid/far combat and handoffs.
@@ -711,7 +727,7 @@ public sealed partial class TrainingEnv
             case CourseGenerator.Stage.CombatTraversal:
                 SetupStage9CombatAgent(a, useSharedEpisodeRoute);
                 break;
-            case CourseGenerator.Stage.RealCtf:
+            case CourseGenerator.Stage.RealCtf or CourseGenerator.Stage.FastCaptureAndCamera:
                 SetupStage10CtfAgent(a);
                 break;
             case CourseGenerator.Stage.WaypointCircuits:
@@ -1163,7 +1179,7 @@ public sealed partial class TrainingEnv
     private void SetupStage10CtfAgent(Agent a)
     {
         if (_world.GameType is not Ctf ctf)
-            throw new InvalidOperationException("Stage 10 RealCtf requires GameWorld booted with gametype 'ctf'");
+            throw new InvalidOperationException("Capture stages require GameWorld booted with gametype 'ctf'");
 
         FlagState? redFlag = ctf.FlagOf(Teams.Red);
         FlagState? blueFlag = ctf.FlagOf(Teams.Blue);
@@ -1229,7 +1245,7 @@ public sealed partial class TrainingEnv
         // With Wave 11's bot_neural_ctf_return_start_chance=0.15 and default hazard_start_chance=0.25:
         // 60% ordinary starts, 15% return-leg hard starts, 25% validated hazard-approach starts
         // (320-700 qu upstream of void/lava/hostile-turret route segments; real flag state & capture rules).
-        if (IsTrainingCurriculumActive)
+        if (!TimedCapture && IsTrainingCurriculumActive)
         {
             if (_replayForcedHardSubtype.HasValue)
             {
@@ -1297,7 +1313,7 @@ public sealed partial class TrainingEnv
 
     private void ArmStage10CtfReturnCarryIfRequested(Agent a)
     {
-        if (_cfg.Stage != CourseGenerator.Stage.RealCtf || !a.CtfStartCarrying)
+        if (!IsCaptureStage || !a.CtfStartCarrying)
             return;
 
         if (_world.GameType is Ctf ctf && a.CtfEnemyFlag is not null && a.CtfHomeFlag is not null)
@@ -2878,7 +2894,7 @@ public sealed partial class TrainingEnv
     private void SetupWave7WorldTargetsAfterPlacement()
     {
         bool wantS9Targets = _cfg.Stage == CourseGenerator.Stage.CombatTraversal;
-        bool wantS10Defender = _cfg.Stage == CourseGenerator.Stage.RealCtf
+        bool wantS10Defender = IsCaptureStage
             && ReadTrainingCvar("bot_neural_ctf_defender", 0f) != 0f;
         if (!wantS9Targets && !wantS10Defender)
             return;
@@ -3361,11 +3377,11 @@ public sealed partial class TrainingEnv
         intent.PrecomputedDistanceHere = a.LastDistanceHere;
         intent.HasPrecomputedDistanceHere = a.HasPrecomputedRibbon;
         intent.RecentLegChange = a.LegChangeCountdown / 8f;
-        intent.CarryingFlag = _cfg.Stage == CourseGenerator.Stage.RealCtf && a.CtfIsCarrying;
+        intent.CarryingFlag = IsCaptureStage && a.CtfIsCarrying;
         intent.SwimExitDir = NavDistanceField.ComputeSwimExitDirection(a.Player, _field, a.Distance, _features);
         a.StagnantDetour.PopulateContext(a.Player.Origin, a.PlannedCorridorNear, _field, ref intent);
 
-        if (_cfg.Stage == CourseGenerator.Stage.RealCtf)
+        if (IsCaptureStage)
         {
             intent.GoalEntity = a.CtfIsCarrying ? a.CtfHomeFlag?.Entity : a.CtfEnemyFlag?.Entity;
             intent.WeaponMovementAllowed = intent.WeaponMovementAllowed && a.WeaponPermit;
@@ -3566,6 +3582,7 @@ public sealed partial class TrainingEnv
 
         // --- route progress (outside Dwell hold) ---
         float potential = Potential(a, p.Origin);
+        float newProgress = a.BestPotential - potential;
         float progressQu = a.PrevPotential - potential;
         if (!inDwell)
             r += progressQu * ProgressScale;
@@ -3597,7 +3614,7 @@ public sealed partial class TrainingEnv
 
         // --- W18-C safe-runway-gated optional speed shaping (S10/S11 only; off on S9/S12 and when pro_strafe=0) ---
         if (!inDwell)
-            r += ComputeSafeOptionalSpeedStepBonus(a, progressQu, dtScale);
+            r += ComputeSafeOptionalSpeedStepBonus(a, progressQu, newProgress, dtScale);
 
         // --- calibrated Wave 7 smoothness penalties (Astra §5 table) ---
         NeuralAction act = a.Loco.LastAction;
@@ -3709,7 +3726,7 @@ public sealed partial class TrainingEnv
                 }
                 break;
 
-            case CourseGenerator.Stage.RealCtf:
+            case CourseGenerator.Stage.RealCtf or CourseGenerator.Stage.FastCaptureAndCamera:
                 r += EvaluateStage10Ctf(a, out terminal);
                 if (terminal) return r;
                 break;
@@ -3755,6 +3772,7 @@ public sealed partial class TrainingEnv
             a.ArrivalTime = MathF.Max(0f, _world.Time - a.EpisodeStartTime);
             float budgetLeft = MathF.Max(0f, 1f - a.Step / (float)_cfg.MaxSteps);
             terminal = true;
+            _captureSeconds += a.ArrivalTime;
             return 25f + 30f * budgetLeft;
         }
 

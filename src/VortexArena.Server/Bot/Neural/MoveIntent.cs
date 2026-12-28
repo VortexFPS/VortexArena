@@ -88,8 +88,13 @@ public struct MoveIntent
     /// </summary>
     public bool WeaponMovementAllowed;
 
+    /// <summary>Mandatory trick launches and dedicated speed drills use full strafe lead and turn gain.</summary>
+    public bool PrecisionLaunch;
+
     /// <summary>True when combat wants the crosshair somewhere specific this think.</summary>
     public bool AimRequired;
+    // Synthetic training constraints have no live target that needs instant combat tracking.
+    internal bool SmoothAimConstraint;
 
     /// <summary>
     /// Where combat wants the crosshair, in world pitch/yaw/roll degrees (Quake convention, pitch

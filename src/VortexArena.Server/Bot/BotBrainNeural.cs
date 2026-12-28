@@ -655,10 +655,16 @@ public sealed partial class BotBrain
         return true;
     }
 
-    private static bool CanFireMovementWeapon(Player bot, in MoveIntent intent, float now, float thinkDt)
+    private bool CanFireMovementWeapon(Player bot, in MoveIntent intent, float now, float thinkDt)
     {
-        if (!intent.WeaponMovementAllowed)
-            return false;
+        if (!intent.WeaponMovementAllowed) return false;
+        if (Locomotor is { GazeOn: true } loco)
+        {
+            ref readonly TraversalState t = ref loco.Traversal;
+            if (t.WeaponStalled || (t.ValidatedWeaponGapActive && (!t.WeaponCameraActive
+                || t.LastPitch < 45f || MathF.Abs(TraversalController.WrapAngle180(t.LastYaw - t.TargetYaw)) > 30f)))
+                return false;
+        }
         WeaponSlotState st = bot.WeaponState(new WeaponSlot(0));
         ReadWeaponSlotTiming(bot, now, out bool fireReady, out bool switchPending);
         if (switchPending || st.Reloading)
@@ -671,6 +677,11 @@ public sealed partial class BotBrain
     private void ApplyMovementWeaponRequest(Player bot, in MoveIntent intent, NeuralLocomotor loco,
         in MovementInput input, float now)
     {
+        if (loco.GazeOn && loco.Traversal.WeaponStalled)
+        {
+            _neuralWeaponCommitUntil = 0f;
+            return;
+        }
         if (!intent.WeaponMovementAllowed)
             return;
         if (loco.RequestedWeapon() is not { } wanted || !bot.OwnedWeaponSet.Has(wanted))
@@ -680,7 +691,7 @@ public sealed partial class BotBrain
         // movement maneuver (never blindly refresh the commit deadline while switching or when already held).
         Weapon? invWeapon = Inventory.CurrentWeapon(bot);
         bool genuineSwitch = !ReferenceEquals(wanted, invWeapon);
-        bool effectiveAttack = TraversalController.GazeEnabled
+        bool effectiveAttack = loco.GazeOn
             ? (input.ButtonAttack1 || (input.ButtonAttack2 && TraversalController.IsEffectiveMovementSecondary(bot, wanted)))
             : (input.ButtonAttack1 || input.ButtonAttack2);
         bool newManeuver = !IsWeaponCommitActive(now) && effectiveAttack;
@@ -1172,12 +1183,43 @@ public sealed partial class BotBrain
         return back;
     }
 
+    private static float CombatPitch(Player bot, Entity? enemy, float pitch)
+    {
+        Vector3 offset = enemy is { IsFreed: false, DeadState: DeadFlag.No }
+            ? enemy.Origin - bot.Origin : Vector3.Zero;
+        return BotAim.TrackingPitch(pitch, offset.Z, new Vector2(offset.X, offset.Y).Length());
+    }
+
+    // Damage and other players can change angles or invalidate targets after input was emitted.
+    internal void BoundNeuralPitchAfterPhysics()
+    {
+        if (Locomotor is not { GazeOn: true } loco || Bot.IsDead || Bot.IsObserver) return;
+        float pitch = TraversalController.WrapAngle180(Bot.ViewAngles.X);
+        if (MathF.Abs(pitch) <= 22f) return;
+        float bounded = LastControlMode == NeuralControlMode.CombatTracking
+            ? CombatPitch(Bot, Bot.Enemy, pitch)
+            : Math.Clamp(pitch, -22f, loco.Traversal.WeaponCameraActive ? 58f : 22f);
+        if (pitch != bounded)
+        {
+            Vector3 view = new(bounded, Bot.ViewAngles.Y, 0f);
+            Bot.Angles = Bot.ViewAngles = Aim.ViewAngles = view;
+            var next = LastInput;
+            next.ViewAngles = view;
+            LastInput = next;
+        }
+    }
+
     private MovementInput NeuralThinkProduce(Player bot, float dt, float now, bool jumpHeld)
     {
         using var _scope = VortexArena.Common.Diagnostics.Prof.Sample("bot.nn");
 
         NeuralLocomotor loco = Locomotor!;
         NeuralBotService svc = Neural!;
+        // Live play defaults to smooth gaze. Preserve the explicitly unguarded,
+        // legacy-aim and shadow diagnostic paths, and the training opt-in contract.
+        loco.LiveGaze = IntentOverride is null && ScenarioDestinationProvider is null
+            && ExpertAimOwnershipEnabled && !TraversalController.ShadowEnabled
+            && SettleGuardEnabled;
 
         // Refresh moving platform bounds/phases at most once per sim tick across all bots.
         svc.RefreshFeatures(now);
@@ -1211,7 +1253,9 @@ public sealed partial class BotBrain
             if (ovExpertAim)
             {
                 ovIntent.WeaponMovementAllowed = false;
-                Aim.TurnTowardDesired(ovIntent.RequiredAimAngles, Skill, hasEnemy: true, deltaTOverride: thinkDt);
+                ovIntent.SmoothAimConstraint = loco.GazeOn;
+                if (!ovIntent.SmoothAimConstraint)
+                    Aim.TurnTowardDesired(ovIntent.RequiredAimAngles, Skill, hasEnemy: true, deltaTOverride: thinkDt);
                 ovViewOverride = Aim.ViewAngles;
                 LastControlMode = NeuralControlMode.CombatTracking;
             }
@@ -1334,6 +1378,8 @@ public sealed partial class BotBrain
         {
             // Expert owns view angles and combat weapon; turn ONE skill step toward RequiredAimAngles.
             Aim.TurnTowardDesired(intent.RequiredAimAngles, Skill, hasEnemy: true);
+            if (loco.GazeOn)
+                Aim.ViewAngles.X = CombatPitch(bot, enemy, Aim.ViewAngles.X);
             finalViewOverride = Aim.ViewAngles;
             intent.WeaponMovementAllowed = false;
             LastControlMode = settled ? NeuralControlMode.SettledHold : NeuralControlMode.CombatTracking;
@@ -1853,7 +1899,8 @@ public sealed partial class BotBrain
         }
 
         if (_liveStagnantDetour.Update(bot, field, route, realGoal, enabled: true, out Vector3 detourPt,
-                features, plannedCorridor: preDetourCorridor, stopAtGoal: intent.StopAtGoal))
+                features, plannedCorridor: preDetourCorridor, stopAtGoal: intent.StopAtGoal,
+                weaponStalled: Locomotor?.Traversal.WeaponStalled == true))
         {
             intent.GoalPos = detourPt;
             NeuralStagnantDetour.ApplyToCorridorAndRibbon(

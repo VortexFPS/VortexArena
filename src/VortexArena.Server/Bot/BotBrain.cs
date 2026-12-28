@@ -706,20 +706,23 @@ public sealed partial class BotBrain
                         repeat.MoveValues = Locomotor.ProjectLastActionMove(bot.ViewAngles.Y, Nav.MaxSpeed);
                     LastInput = repeat;
                 }
-                if (Locomotor is not null && TraversalController.AnyEnabled)
+                if (Locomotor is not null && (Locomotor.LiveGaze || TraversalController.AnyEnabled))
                 {
                     bool preserveMasked = _settleGuardEngaged
                         || _settleRecenterActive
                         || Locomotor.LastEarlyBrakeActive
-                        || LastControlMode is NeuralControlMode.SettledHold or NeuralControlMode.CombatTracking;
+                        || LastControlMode == NeuralControlMode.SettledHold
+                        || (LastControlMode == NeuralControlMode.CombatTracking && IntentOverride is null);
                     Locomotor.AdvanceRepeatTick(bot, Neural?.Field, dt, now, Nav.MaxSpeed, preserveMasked, ref repeat, Neural?.Features);
+                    if (Locomotor.GazeOn && LastControlMode == NeuralControlMode.CombatTracking && IntentOverride is null)
+                        repeat.ViewAngles = new(CombatPitch(bot, bot.Enemy, repeat.ViewAngles.X), repeat.ViewAngles.Y, 0f);
                     if (Locomotor.LastUnsafeHopCancelled)
                     {
                         _jumpTime = float.NegativeInfinity;
                         repeat.ButtonJump = false;
                         LastInput = repeat;
                     }
-                    if (TraversalController.GazeEnabled || TraversalController.ProStrafeEnabled)
+                    if (Locomotor.GazeOn || TraversalController.ProStrafeEnabled)
                     {
                         Aim.ViewAngles = repeat.ViewAngles;
                         bot.Angles = repeat.ViewAngles;

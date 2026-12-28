@@ -82,6 +82,8 @@ public static class CourseGenerator
         ArrivalHold = 12,
         PathfindingGauntlet = 13,
         ObjectiveChoice = 14,
+        /// <summary>Timed full flag round trips on reachable real maps with physics-tick camera scoring.</summary>
+        FastCaptureAndCamera = 15,
     }
 
     /// <summary>An explicit seamless-portal endpoint spawned after the generated world's normal entities.</summary>

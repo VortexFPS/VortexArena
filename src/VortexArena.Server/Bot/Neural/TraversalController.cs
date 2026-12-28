@@ -51,6 +51,14 @@ public struct TraversalState
     // Ownership, recovery, pro-strafe, and shadow diagnostic fields (all value types).
     public TraversalOwnerMode OwnerMode;
     public TraversalOwnerMode PrevOwnerMode;
+    // OwnerMode still arbitrates movement masks and required-jump exemptions.
+    // Only a verified firing window can redirect the camera.
+    public bool WeaponCameraActive;
+    public int SlowWeaponDecisions;
+    public bool WeaponStalled;
+    public bool ChainHop;
+    public bool PrecisionLaunch;
+    public bool SmoothAimConstraint;
     public bool ValidatedWeaponGapActive;
     public bool InRecovery;
     public float RecoveryStartTime;
@@ -218,7 +226,7 @@ public static class TraversalController
     /// </summary>
     public static float AdvanceAxis(
         float error, ref float rate, float dt,
-        float maxRate, float maxAccel, float gain)
+        float maxRate, float maxAccel, float gain, bool precision = false)
     {
         if (dt <= 0f || !float.IsFinite(error))
             return 0f;
@@ -226,7 +234,8 @@ public static class TraversalController
         float brakeRate = MathF.Sqrt(2f * maxAccel * MathF.Abs(error));
         float cap = MathF.Min(maxRate, brakeRate);
         float desired = Math.Clamp(gain * error, -cap, cap);
-        rate += Math.Clamp(desired - rate, -maxAccel * dt, maxAccel * dt);
+        // Filter target velocity before slewing to suppress one-decision reversals.
+        rate += Math.Clamp((desired - rate) * (precision ? 1f : MathF.Min(1f, 20f * dt)), -maxAccel * dt, maxAccel * dt);
         return rate * dt;
     }
 
@@ -251,10 +260,14 @@ public static class TraversalController
         bool recenterActive,
         bool excludeProStrafe,
         MapFeatures? features = null,
-        float jumpArcScore = 1f)
+        float jumpArcScore = 1f, float forwardClearance = 0f, float continueScore = 0f)
     {
         using var _prof = Prof.Sample(ProfScopeName);
 
+        state.WeaponCameraActive = false;
+        state.ChainHop = false;
+        state.PrecisionLaunch = intent.PrecisionLaunch;
+        state.SmoothAimConstraint = intent.SmoothAimConstraint;
         state.DecisionYawAccelNormSum = 0f;
         state.DecisionYawAccelNormCount = 0;
         state.CachedMaxSpeed = maxSpeed;
@@ -295,8 +308,8 @@ public static class TraversalController
             return;
         }
 
-        // Priority 2: expert combat or synthetic expert aim (unconditional authority; cancels traversal & weapon prep).
-        if (isCombatTracking || (hasFinalViewOverride && !isSettledHold))
+        // Live combat tracks immediately. Synthetic aim constraints use the 64 Hz camera below.
+        if (!intent.SmoothAimConstraint && (isCombatTracking || (hasFinalViewOverride && !isSettledHold)))
         {
             EnterNonTraversal(ref state, TraversalOwnerMode.ExpertCombat, currentView, cancelWeapon: true);
             return;
@@ -306,13 +319,22 @@ public static class TraversalController
         if (isSettledHold)
         {
             EnterNonTraversal(ref state, TraversalOwnerMode.SettledHold, currentView, cancelWeapon: true);
+            state.TargetYaw = currentView.Y;
+            state.TargetPitch = 0f;
             return;
         }
 
         // Priority 4: movement-weapon preparation or firing.
-        bool weaponActive = false;
+        bool weaponMovementMask = false;
         bool validatedGapApproach = false;
-        if (intent.WeaponMovementAllowed)
+        Vector3 routeDir = ComputeHorizontalRouteTangent(bot, in intent, currentView, out bool hasDirectionalGoal);
+        float forwardSpeed = Vector3.Dot(routeDir, bot.Velocity);
+        if (forwardSpeed > 64f || !intent.WeaponMovementAllowed)
+            state.SlowWeaponDecisions = 0;
+        else if (prevOwner == TraversalOwnerMode.MovementWeapon && forwardSpeed < 24f)
+            state.SlowWeaponDecisions++;
+        state.WeaponStalled = state.SlowWeaponDecisions >= 4;
+        if (intent.WeaponMovementAllowed && !state.WeaponStalled)
         {
             Weapon? requested = NeuralObservation.MovementWeaponAt(action.WeaponSelect);
             bool genuineSwitch = requested is not null
@@ -328,7 +350,18 @@ public static class TraversalController
                 state.WeaponUntil = MathF.Max(state.WeaponUntil, now + WeaponPostFireRecoverySeconds);
 
             validatedGapApproach = IsValidatedWeaponGapApproach(bot, in intent, field);
-            weaponActive = genuineSwitch
+            state.WeaponCameraActive = validatedGapApproach && holdingMovementWeapon
+                && !genuineSwitch && firingMovement && intent.WeaponFireReady && !intent.WeaponSwitchPending
+                && Inventory.ClientHasWeapon(bot, actualEquipped, andAmmo: true, complain: false)
+                && (action.Jump || intent.EffectiveJumpHeld) && forwardSpeed >= 96f
+                && !intent.DetourActive && !intent.StopAtGoal && bot.WaterLevel == 0
+                && bot.LadderEntity is null && !bot.UsingJetpack && !impulseVeto
+                && field != null && field.TrySampleBelow(bot.Origin, out FloorSpan floor)
+                && floor.Has(NavContent.Standable) && !floor.Has(NavContent.Void | NavContent.Harmful | NavContent.Lethal)
+                && bot.Origin.Z - floor.FloorZ < 72f
+                && IsSafeCorridorSample(field, bot.Origin.X - 32f * routeDir.X,
+                    bot.Origin.Y - 32f * routeDir.Y, floor.FloorZ, bot.Maxs.Z - bot.Mins.Z, out _);
+            weaponMovementMask = genuineSwitch
                 || firingMovement
                 || intent.WeaponCommitActive
                 || now < state.WeaponUntil
@@ -339,40 +372,7 @@ public static class TraversalController
             state.WeaponUntil = 0f;
         }
 
-        if (weaponActive)
-        {
-            EnterNonTraversal(ref state, TraversalOwnerMode.MovementWeapon, currentView, cancelWeapon: false);
-            state.ValidatedWeaponGapActive = validatedGapApproach;
-            // Wave 22 W22-F3b: refresh immediate route edge classification (0 extra raycasts, 0 B allocs)
-            // so MovementWeapon optional-hop safety knows whether the immediate hops are ordinary walk/ramp edges.
-            bool mwStepUp = false, mwGap = false, mwWarp = false, mwImminentStepUp = false;
-            Vector3 mwClimbDir = Vector3.Zero;
-            bool mwInspected = intent.Route is not null
-                && intent.Route.InspectImmediateRouteEdges(bot.Origin, maxHops: 6, maxHorizontalDist: 192f,
-                    out mwStepUp, out mwGap, out mwWarp, out mwImminentStepUp, out mwClimbDir);
-            bool mwRibbonSpecial = false;
-            if (intent.PrecomputedRibbonExtra is { Length: >= 4 } mwExtra)
-            {
-                float cat0 = mwExtra[2];
-                float cat1 = mwExtra.Length >= 8 ? mwExtra[NeuralObservation.RibbonExtraChannels + 2] : 0f;
-                if (cat0 >= 0.70f || cat1 >= 0.70f)
-                {
-                    mwRibbonSpecial = true;
-                    mwWarp = true;
-                }
-                else if (cat0 >= 0.45f || cat1 >= 0.45f)
-                {
-                    mwRibbonSpecial = true;
-                    mwGap = true;
-                }
-            }
-            state.ImmediateEdgesOrdinaryWalkOrRamp = mwInspected && !mwStepUp && !mwGap && !mwWarp && !mwRibbonSpecial;
-            state.RouteRequiresJumpOrTransit = mwWarp;
-            state.RouteRequiresGapJump = mwGap;
-            state.RouteRequiresImminentClimb = mwImminentStepUp;
-            state.ImminentClimbDir = mwImminentStepUp ? mwClimbDir : Vector3.Zero;
-            return;
-        }
+        state.ValidatedWeaponGapActive = validatedGapApproach;
 
         // Priority 5: swimming, ladder, jetpack (3D pitch-coupled physics), and instantaneous warp/pad/knockback
         // launch discontinuity ticks. Airborne flight AFTER a jump-pad launch retains smooth bounded gaze control
@@ -382,18 +382,15 @@ public static class TraversalController
             || bot.LadderEntity is not null
             || bot.UsingJetpack
             || discontinuity;
-        if (specialMovement)
-        {
-            EnterNonTraversal(ref state, TraversalOwnerMode.SpecialMovement, currentView, cancelWeapon: false);
-            return;
-        }
 
         // Priority 6: local braking or guarded recenter.
         bool brakingMode = earlyBrakeActive
             || recenterActive
             || (intent.StopAtGoal && BotBrain.IsInsideLocalStopZone(bot.Origin, intent.GoalPos, field));
 
-        TraversalOwnerMode newMode = brakingMode
+        TraversalOwnerMode newMode = specialMovement ? TraversalOwnerMode.SpecialMovement
+            : weaponMovementMask ? TraversalOwnerMode.MovementWeapon
+            : brakingMode
             ? TraversalOwnerMode.BrakingOrRecenter
             : TraversalOwnerMode.OrdinaryTraversal;
 
@@ -418,18 +415,35 @@ public static class TraversalController
         state.Active = true;
 
         // Compute horizontal route tangent (0.65 near + 0.35 far; fallback goal -> velocity -> current yaw).
-        Vector3 routeDir = ComputeHorizontalRouteTangent(bot, in intent, currentView, out bool hasDirectionalGoal);
         state.RouteDirection = routeDir;
         CacheRouteCorridor(ref state, bot, in intent, field);
         float routeYaw = WrapAngle360(MathF.Atan2(routeDir.Y, routeDir.X) * Rad2Deg);
 
         float u = Math.Clamp(action.YawDelta / NeuralAction.MaxYawRate, -1f, 1f);
-        float v = Math.Clamp(action.PitchDelta / NeuralAction.MaxPitchRate, -1f, 1f);
+        // A stop benefits from more direct heading corrections than a long through-route.
+        if (!intent.PrecisionLaunch)
+            u *= intent.StopAtGoal ? 0.35f : 0.12f;
 
         float xySpeed = MathF.Sqrt(bot.Velocity.X * bot.Velocity.X + bot.Velocity.Y * bot.Velocity.Y);
         float curYaw = WrapAngle360(currentView.Y);
 
-        if (brakingMode)
+        if (intent.SmoothAimConstraint)
+        {
+            state.TargetYaw = WrapAngle360(intent.RequiredAimAngles.Y);
+            state.TargetPitch = Math.Clamp(QMath.NormalizeSignedAngle(intent.RequiredAimAngles.X), -22f, 22f);
+        }
+        else if (!hasDirectionalGoal && !intent.PrecisionLaunch)
+        {
+            state.TargetYaw = WrapAngle360(curYaw + action.YawDelta);
+            state.TargetPitch = 0f;
+        }
+        else if (state.WeaponCameraActive)
+        {
+            // Quake pitch is positive down. Aim at the launch surface behind the feet.
+            state.TargetYaw = WrapAngle360(routeYaw + 180f);
+            state.TargetPitch = 58f;
+        }
+        else if (brakingMode)
         {
             if (xySpeed > 180f)
             {
@@ -469,7 +483,9 @@ public static class TraversalController
             }
 
             float terrainPitch = ComputeTerrainPitch(bot.Origin, in intent, !bot.OnGround);
-            state.TargetPitch = Math.Clamp(terrainPitch + 15f * v, -20f, 25f);
+            state.TargetPitch = intent.PrecisionLaunch
+                ? Math.Clamp(terrainPitch + 15f * Math.Clamp(action.PitchDelta / NeuralAction.MaxPitchRate, -1f, 1f), -20f, 22f)
+                : terrainPitch;
             if (state.InRecovery)
                 state.TargetPitch = Math.Clamp(state.TargetPitch, -HandoffRecoveryTargetClampDeg, HandoffRecoveryTargetClampDeg);
         }
@@ -482,8 +498,55 @@ public static class TraversalController
             fx * action.MoveForward + fy * action.MoveRight,
             fy * action.MoveForward - fx * action.MoveRight,
             0f);
+        // Correct a dangerous off-axis drift by steering the velocity back toward the
+        // verified near corridor. Keep aligned gap launches and transit under policy control.
+        if (ProStrafeEnabled && !intent.PrecisionLaunch && !excludeProStrafe && !impulseVeto
+            && !intent.StopAtGoal && !brakingMode && !specialMovement && !state.WeaponCameraActive
+            && !state.ValidatedWeaponGapActive && !state.RouteRequiresJumpOrTransit
+            && !state.RouteRequiresGapJump && !state.RouteRequiresImminentClimb
+            && !state.RouteHereUnreachableOrUnknown && intent.ProjectedLandingDanger
+            && xySpeed > 180f && forwardSpeed < 0.96f * xySpeed && field != null)
+        {
+            Vector3 near = intent.CorridorA - bot.Origin;
+            near.Z = 0;
+            if (near.LengthSquared() > 64f)
+            {
+                near = Vector3.Normalize(near);
+                Vector3 correction = near * maxSpeed - new Vector3(bot.Velocity.X, bot.Velocity.Y, 0f);
+                if (correction.LengthSquared() > 64f && IsSafeCorridorSample(field,
+                    bot.Origin.X + near.X * 64f, bot.Origin.Y + near.Y * 64f,
+                    field.GroundHeight(bot.Origin, bot.Origin.Z - 24f), bot.Maxs.Z - bot.Mins.Z, out _))
+                    worldWish = Vector3.Normalize(correction);
+            }
+        }
+        // Once the policy repeatedly misses a recovery waypoint, commit to the
+        // hull-checked escape for a short ground step instead of grinding the wall.
+        if (ProStrafeEnabled && !excludeProStrafe && !impulseVeto && !specialMovement && !brakingMode
+            && !state.WeaponCameraActive && !intent.StopAtGoal && bot.OnGround && field != null
+            && (state.WeaponStalled || (intent.DetourActive && intent.NoProgressDecisions >= 32)))
+        {
+            Vector3 escape = intent.DetourActive ? intent.GoalPos - bot.Origin : intent.CorridorA - bot.Origin;
+            escape.Z = 0f;
+            float dist = escape.Length();
+            if (dist > 16f && BotBrain.IsSafeRecenterStep(bot, escape, MathF.Min(80f, dist), field, features))
+                worldWish = escape / dist;
+        }
         state.WorldWish = worldWish;
         state.CachedMoveMagnitude = MathF.Sqrt(worldWish.X * worldWish.X + worldWish.Y * worldWish.Y);
+
+        // Lead into the commanded strafe, without staring sideways or oscillating with the keys.
+        // A pure sideways command uses the slower strafe-only air acceleration parameters.
+        if (!intent.PrecisionLaunch && !intent.SmoothAimConstraint && !state.WeaponCameraActive && !brakingMode && !specialMovement
+            && !bot.OnGround && xySpeed > 260f && forwardSpeed >= 0.75f * xySpeed
+            && state.CachedMoveMagnitude > 0.1f && !excludeProStrafe && ProStrafeEnabled)
+        {
+            float velYaw = MathF.Atan2(bot.Velocity.Y, bot.Velocity.X) * Rad2Deg;
+            float wishYaw = MathF.Atan2(worldWish.Y, worldWish.X) * Rad2Deg;
+            float lead = Math.Clamp(WrapAngle180(wishYaw - velYaw) * 0.65f, -35f, 35f);
+            if (intent.RecentLegChange > 0f)
+                lead *= 1f - Math.Clamp(intent.RecentLegChange, 0f, 1f);
+            state.TargetYaw = WrapAngle360(velYaw + lead);
+        }
 
         // Never reintroduce masked movement during early brake or recenter on repeat ticks.
         state.AllowRepeatProjection = !earlyBrakeActive && !recenterActive && state.CachedMoveMagnitude > 1e-4f;
@@ -496,6 +559,25 @@ public static class TraversalController
             && !bot.IsDucked
             && state.CachedMoveMagnitude > 0.1f
             && EvaluateProStrafeDecisionSafety(ref state, bot, in intent, field, worldWish, routeDir, action.Jump);
+
+        // A verified arc and clearance allow gentle bends while retaining the full
+        // velocity, hull, landing and braking checks. Never accelerate into a stop.
+        bool passiveWeapon = newMode == TraversalOwnerMode.MovementWeapon && !state.WeaponCameraActive
+            && !state.ValidatedWeaponGapActive && !action.Attack1 && !action.Attack2;
+        if (!intent.PrecisionLaunch && !excludeProStrafe && !impulseVeto
+            && (newMode == TraversalOwnerMode.OrdinaryTraversal || passiveWeapon)
+            && !action.Crouch && !bot.IsDucked && forwardSpeed > 260f
+            && forwardSpeed >= (intent.CarryingFlag ? 0.85f : 0.90f) * xySpeed
+            && (bot.OnGround ? jumpArcScore : continueScore) >= 0.5f && forwardClearance >= 0.65f
+            && !state.RouteRequiresJumpOrTransit && !state.RouteRequiresGapJump
+            && !state.RouteRequiresImminentClimb && !intent.StopAtGoal
+            && Vector3.DistanceSquared(bot.Origin, intent.GoalPos) > 384f * 384f)
+        {
+            state.ProStrafeDecisionEligible = state.ProStrafeDecisionEligible || EvaluateProStrafeDecisionSafetyCore(
+                ref state, bot, in intent, field, routeDir, checkWorldWish: true, worldWish,
+                jumpCommanded: true, assumeNextJumpIfAirborne: false, gentleBend: true);
+            state.ChainHop = bot.OnGround && !passiveWeapon && state.ProStrafeDecisionEligible;
+        }
 
         if (!state.ProStrafeDecisionEligible)
         {
@@ -634,10 +716,13 @@ public static class TraversalController
         // Adopt external perturbations (damage shake, teleporter, pad, knockback) first.
         bool discontinuity = AdoptExternalViewAndDiscontinuities(ref state, bot, viewAngles, now);
         bool impulseVeto = IsImpulseVetoActive(ref state, bot, now);
-        if (discontinuity || !state.Active || state.OwnerMode is not (TraversalOwnerMode.OrdinaryTraversal or TraversalOwnerMode.BrakingOrRecenter))
+        if (discontinuity || state.OwnerMode is TraversalOwnerMode.ExpertCombat or TraversalOwnerMode.Inactive)
         {
             if (discontinuity)
             {
+                state.WeaponCameraActive = false;
+                if (applyGaze && state.OwnerMode != TraversalOwnerMode.ExpertCombat)
+                    viewAngles.X = Math.Clamp(QMath.NormalizeSignedAngle(viewAngles.X), -22f, 22f);
                 state.YawRate = 0f;
                 state.PitchRate = 0f;
                 state.StrafeOffset = 0f;
@@ -654,6 +739,14 @@ public static class TraversalController
             return;
         }
 
+        if (state.WeaponCameraActive && (Vector3.Dot(state.RouteDirection, bot.Velocity) < 24f
+            || !bot.OnGround && bot.Velocity.Z < -32f))
+        {
+            state.WeaponCameraActive = false;
+            state.TargetYaw = viewAngles.Y;
+            state.TargetPitch = 0f;
+        }
+
         // Pre-check pro-strafe airborne runway eligibility so smooth human gaze can lead gently into the
         // optimal strafe side (while remaining strictly bounded by 175 deg/s, 2,400 deg/s^2, and +/-45 deg route cone).
         float xySpeed = MathF.Sqrt(bot.Velocity.X * bot.Velocity.X + bot.Velocity.Y * bot.Velocity.Y);
@@ -663,7 +756,6 @@ public static class TraversalController
             && !impulseVeto
             && !state.ExcludedProStrafe
             && state.ProStrafeDecisionEligible
-            && state.OwnerMode == TraversalOwnerMode.OrdinaryTraversal
             && !bot.OnGround
             && !bot.IsDucked
             && bot.WaterLevel == 0
@@ -703,7 +795,7 @@ public static class TraversalController
         float curPitch = Math.Clamp(QMath.NormalizeSignedAngle(viewAngles.X), -90f, 90f);
 
         float effectiveTargetYaw = state.TargetYaw;
-        if (applyGaze && applyStrafe && tickStrafeCandidate && runwaySafe)
+        if (applyGaze && applyStrafe && tickStrafeCandidate && runwaySafe && !state.SmoothAimConstraint)
         {
             Vector3 routeDir = state.RouteDirection;
             float routeYaw = WrapAngle360(MathF.Atan2(routeDir.Y, routeDir.X) * Rad2Deg);
@@ -718,17 +810,31 @@ public static class TraversalController
         float yawRate = state.YawRate;
         float pitchRate = state.PitchRate;
         float yawError = WrapAngle180(effectiveTargetYaw - curYaw);
-        bool pitchRecovering = state.InRecovery || MathF.Abs(curPitch) > HandoffRecoveryPitchBandDeg;
+        bool pitchRecovering = !state.WeaponCameraActive
+            && (state.InRecovery || MathF.Abs(curPitch) > HandoffRecoveryPitchBandDeg);
         float effectiveTargetPitch = pitchRecovering
             ? Math.Clamp(state.TargetPitch, -HandoffRecoveryTargetClampDeg, HandoffRecoveryTargetClampDeg)
             : state.TargetPitch;
         float pitchError = effectiveTargetPitch - curPitch;
 
-        float dyaw = AdvanceAxis(yawError, ref yawRate, dt, MaxYawRate, MaxYawAccel, YawGain);
-        float dpitch = AdvanceAxis(pitchError, ref pitchRate, dt, MaxPitchRate, MaxPitchAccel, PitchGain);
+        // Keep a small quiet zone around the sightline. Taper the error continuously at its edge.
+        bool strafeLead = state.PrecisionLaunch || (tickStrafeCandidate && runwaySafe && !state.SmoothAimConstraint);
+        if (!strafeLead && !state.SmoothAimConstraint)
+        {
+            yawError -= Math.Clamp(yawError, -5f, 5f);
+            pitchError -= Math.Clamp(pitchError, -1.8f, 1.8f);
+        }
+        float dyaw = AdvanceAxis(yawError, ref yawRate, dt, MaxYawRate, MaxYawAccel,
+            strafeLead || state.SmoothAimConstraint ? YawGain : 7f, strafeLead);
+        float dpitch = AdvanceAxis(pitchError, ref pitchRate, dt, MaxPitchRate, MaxPitchAccel,
+            state.PrecisionLaunch || pitchRecovering ? PitchGain : 5f, state.PrecisionLaunch);
 
         float proposedYaw = WrapAngle360(curYaw + dyaw);
-        float proposedPitch = Math.Clamp(curPitch + dpitch, -90f, 90f);
+        float proposedPitch = Math.Clamp(curPitch + dpitch, -22f, state.WeaponCameraActive ? 58f : 22f);
+        // External damage / forced view changes already outside the band must slew back
+        // without a one-frame snap. Neural commands cannot create that initial condition.
+        if (curPitch < -22f && curPitch >= -45f && state.InRecovery && state.PrevOwnerMode != TraversalOwnerMode.ExpertCombat)
+            proposedPitch = curPitch + MathF.Max(0f, dpitch);
 
         state.ShadowProposedYaw = proposedYaw;
         state.ShadowProposedPitch = proposedPitch;
@@ -798,6 +904,9 @@ public static class TraversalController
             state.RequiredGapJumpGraceTicks--;
         if (!state.RouteRequiresJumpOrTransit && state.RequiredTransitGraceTicks > 0)
             state.RequiredTransitGraceTicks--;
+
+        if (applyStrafe && state.ChainHop && bot.OnGround && !impulseVeto && state.LastRunwaySafe)
+            buttonJump = true;
 
         if (applyStrafe && state.ClimbRecoveryActive && state.ClimbRecoveryJump && bot.OnGround)
             buttonJump = true;
@@ -1066,7 +1175,6 @@ public static class TraversalController
                 && intent.CorridorA.Z - bot.Origin.Z > BotNavigation.StepHeight);
 
         bool reqTransitOrClimb = platformUnreachable
-            || intent.WeaponCommitActive
             || corridorStepOrWarp;
         // When PrecomputedRibbonExtra is provided, ribbon transition classification stays authoritative
         // for gap jumps (avoiding false gap exemption on flat L-turn corner shortcuts); fall back to
@@ -1387,7 +1495,7 @@ public static class TraversalController
     private static bool EvaluateProStrafeDecisionSafetyCore(
         ref TraversalState state, Player bot, in MoveIntent intent, NavField? field,
         Vector3 routeDir, bool checkWorldWish, Vector3 worldWish, bool jumpCommanded,
-        bool assumeNextJumpIfAirborne)
+        bool assumeNextJumpIfAirborne, bool gentleBend = false)
     {
         if (intent.Route is null || intent.Urgency < ProStrafeMinUrgency)
             return false;
@@ -1413,7 +1521,7 @@ public static class TraversalController
         if (checkWorldWish && worldWish.X * routeDir.X + worldWish.Y * routeDir.Y <= 0.1f)
             return false;
 
-        // Check first 3 upcoming route segments (0..2 = 600 qu) for confidence=1, clearance>=128, no hazard, flat/step only.
+        // A verified gentle bend needs two clear segments. The ordinary launch check uses three.
         float[]? extra = intent.PrecomputedRibbonExtra;
         float[]? hazards = intent.PrecomputedRibbonHazards;
         Vector3[]? pts = intent.PrecomputedRibbonPoints;
@@ -1423,7 +1531,8 @@ public static class TraversalController
             return false;
         }
 
-        for (int i = 0; i < 3; i++)
+        int segments = gentleBend ? 2 : 3;
+        for (int i = 0; i < segments; i++)
         {
             int o = i * NeuralObservation.RibbonExtraChannels;
             float clearance = extra[o + 0] * 288f;
@@ -1432,7 +1541,7 @@ public static class TraversalController
 
             if (confidence < 0.99f)
                 return false;
-            if (clearance < ProStrafeMinClearanceQu)
+            if (clearance < (gentleBend ? 96f : ProStrafeMinClearanceQu))
                 return false;
             if (hazards[i] > 0.01f)
                 return false;
@@ -1441,10 +1550,10 @@ public static class TraversalController
                 return false;
         }
 
-        // Heading change over next 600 qu <= 25 deg.
+        float alignment = gentleBend ? 0.80f : ProStrafeMaxHeadingCos;
         Vector3 prevPt = bot.Origin;
         Vector3 prevDir = routeDir;
-        for (int i = 0; i < 3; i++)
+        for (int i = 0; i < segments; i++)
         {
             Vector3 seg = pts[i] - prevPt;
             seg.Z = 0f;
@@ -1452,9 +1561,9 @@ public static class TraversalController
             if (lenSq >= 64f)
             {
                 Vector3 segDir = seg * (1f / MathF.Sqrt(lenSq));
-                if (segDir.X * prevDir.X + segDir.Y * prevDir.Y < ProStrafeMaxHeadingCos)
+                if (segDir.X * prevDir.X + segDir.Y * prevDir.Y < alignment)
                     return false;
-                if (segDir.X * routeDir.X + segDir.Y * routeDir.Y < ProStrafeMaxHeadingCos)
+                if (segDir.X * routeDir.X + segDir.Y * routeDir.Y < alignment)
                     return false;
                 prevDir = segDir;
             }
@@ -2420,8 +2529,11 @@ public static class TraversalController
         state.Active = false;
         state.AllowRepeatProjection = false;
         state.ProStrafeDecisionEligible = false;
-        state.YawRate = 0f;
-        state.PitchRate = 0f;
+        if (mode != TraversalOwnerMode.SettledHold)
+        {
+            state.YawRate = 0f;
+            state.PitchRate = 0f;
+        }
         state.HasLastTickYawRate = false;
         state.StrafeOffset = 0f;
         state.StrafeSide = 0;
@@ -2429,6 +2541,8 @@ public static class TraversalController
         if (cancelWeapon)
         {
             state.WeaponUntil = 0f;
+            state.WeaponStalled = false;
+            state.SlowWeaponDecisions = 0;
             state.InRecovery = false;
         }
         if (mode == TraversalOwnerMode.Inactive)
@@ -2446,7 +2560,7 @@ public static class TraversalController
         state.HasView = true;
     }
 
-    private static Vector3 ComputeHorizontalRouteTangent(
+    internal static Vector3 ComputeHorizontalRouteTangent(
         Player bot, in MoveIntent intent, Vector3 currentView, out bool hasDirectionalGoal)
     {
         hasDirectionalGoal = false;

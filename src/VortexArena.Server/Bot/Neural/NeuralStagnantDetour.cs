@@ -1101,7 +1101,7 @@ public sealed class NeuralStagnantDetour
     /// </summary>
     public bool Update(Player bot, NavField? field, NavDistanceField? route, Vector3 realGoal,
         bool enabled, out Vector3 detourPoint, MapFeatures? features = null, Vector3? plannedCorridor = null,
-        bool stopAtGoal = false)
+        bool stopAtGoal = false, bool weaponStalled = false)
     {
         detourPoint = Vector3.Zero;
         if (!enabled || bot.IsDead || bot.Health <= 0f || field is null || route is null)
@@ -1731,7 +1731,8 @@ public sealed class NeuralStagnantDetour
         }
 
         // Priority 4: Tier-1 tight-corner local escape.
-        if (_cooldown <= 0 && _stagnantCount >= StagnantThreshold)
+        if (_cooldown <= 0 && (_stagnantCount >= StagnantThreshold
+            || (weaponStalled && _stagnantCount >= 8 && bot.OnGround && !nearStopGoal)))
         {
             if (TrySelectEscapeWaypointCore(bot, field, route, realGoal, _attempts, blocked, _decisionCounter,
                     backtrackMode: false, out Vector3 selected, features))

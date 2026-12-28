@@ -175,19 +175,19 @@ public sealed partial class TrainingEnv
     public const byte TrainSupFlagHazardCorrJump = 0x04;
 
     /// <summary>
-    /// True ONLY for real-map traversal, combat, CTF, and circuit stages (S6, S9, S10, S11) where the
+    /// True ONLY for real-map traversal, combat, CTF, and circuit stages (S6, S9, S10, S11, S15) where the
     /// training-only <see cref="NeuralSafetyVerifier"/> is permitted to run (Wave 21 W21-A1).
     /// Excludes all generated/speed-drill/early stages (S1–S5, S7, S8) and Stage 12 (<see cref="CourseGenerator.Stage.ArrivalHold"/>).
     /// </summary>
     public static bool StageSupportsSafetyVerifier(CourseGenerator.Stage stage) =>
         stage is CourseGenerator.Stage.RealMaps
             or CourseGenerator.Stage.CombatTraversal
-            or CourseGenerator.Stage.RealCtf
+            or CourseGenerator.Stage.RealCtf or CourseGenerator.Stage.FastCaptureAndCamera
             or CourseGenerator.Stage.WaypointCircuits;
 
     /// <summary>
     /// True ONLY in training mode (never BenchMode, never eval policy) on real-map traversal/combat/CTF/circuit
-    /// stages (S6, S9, S10, S11 — never generated/speed-drill stages S1–S5, S7, S8 and never Stage 12) when
+    /// stages (S6, S9, S10, S11, S15 — never generated/speed-drill stages S1–S5, S7, S8 and never Stage 12) when
     /// opt-in cvar <c>bot_neural_safety_verifier</c> is non-zero. Strictly 0 runtime cost when false (Wave 16 F3 / Wave 21 W21-A1).
     /// </summary>
     public bool IsSafetyVerifierActive =>
@@ -262,6 +262,16 @@ public sealed partial class TrainingEnv
 
     /// <summary>Current configured curriculum stage.</summary>
     public CourseGenerator.Stage Stage => _cfg.Stage;
+    private bool IsCaptureStage => Stage is CourseGenerator.Stage.RealCtf or CourseGenerator.Stage.FastCaptureAndCamera;
+    private bool TimedCapture => Stage == CourseGenerator.Stage.FastCaptureAndCamera;
+
+    internal bool RealMapSpeedSupervision => TrainSupervisionActive
+        && Stage is CourseGenerator.Stage.RealMaps or CourseGenerator.Stage.RealCtf or CourseGenerator.Stage.WaypointCircuits
+        && ReadTrainingCvar("bot_neural_real_map_speed_sup", 0f) != 0f;
+
+    internal bool FastCaptureReward => IsTrainingCurriculumActive
+        && (IsCaptureStage || Stage is CourseGenerator.Stage.RealMaps or CourseGenerator.Stage.WaypointCircuits)
+        && ReadTrainingCvar("bot_neural_fast_capture_reward", 0f) != 0f;
 
     /// <summary>Wave 11 R6 S6 RealMaps training route category.</summary>
     public enum S6RouteMixKind : byte
@@ -392,7 +402,7 @@ public sealed partial class TrainingEnv
     }
 
     public const string SingleLearnerObjectiveStageError =
-        "Stages 9-12 require --agents 1 (single learner per world) to prevent peer combat/flag contamination and dead-row padding";
+        "Stages 9-12 require --agents 1, as does Stage 15 (single learner per world) to prevent peer combat/flag contamination and dead-row padding";
 
     /// <summary>Enforce single-learner isolation on Stages 9–12.</summary>
     public static void ValidateStageAgentCount(CourseGenerator.Stage stage, int agents)
@@ -534,7 +544,7 @@ public sealed partial class TrainingEnv
     /// <summary>True when <paramref name="stage"/> is one of the Wave 7 real-map objective stages (S9-S12).</summary>
     public static bool IsObjectiveStage(CourseGenerator.Stage stage) =>
         stage is CourseGenerator.Stage.CombatTraversal
-            or CourseGenerator.Stage.RealCtf
+            or CourseGenerator.Stage.RealCtf or CourseGenerator.Stage.FastCaptureAndCamera
             or CourseGenerator.Stage.WaypointCircuits
             or CourseGenerator.Stage.ArrivalHold;
 
@@ -591,6 +601,9 @@ public sealed partial class TrainingEnv
     public void Reset(Span<float> observations)
     {
         ValidateStageAgentCount(_cfg.Stage, _cfg.Agents);
+
+        if (TimedCapture && string.IsNullOrWhiteSpace(_cfg.DataRoot))
+            throw new InvalidOperationException("FastCaptureAndCamera requires real CTF map data.");
 
         if (_cfg.AllowHeldOutForEvalOnly)
         {
@@ -786,7 +799,7 @@ public sealed partial class TrainingEnv
         Cvars.Set("g_balance_selfdamagepercent", "0.65");
         Cvars.Set("bot_nofire", "0");
         bool combatEnabledStage = _cfg.Stage is CourseGenerator.Stage.CombatTraversal
-            or CourseGenerator.Stage.RealCtf;
+            or CourseGenerator.Stage.RealCtf or CourseGenerator.Stage.FastCaptureAndCamera;
         Cvars.Set("bot_ignore_bots", combatEnabledStage ? "0" : "1");
         Cvars.Set("g_spawnshieldtime", "0");
         if (combatEnabledStage)
@@ -797,7 +810,7 @@ public sealed partial class TrainingEnv
         Cvars.Set("timelimit_override", "0");
         Cvars.Set("fraglimit", "0");
         Cvars.Set("fraglimit_override", "0");
-        if (_cfg.Stage == CourseGenerator.Stage.RealCtf)
+        if (IsCaptureStage)
         {
             Cvars.Set("capturelimit", "0");
             Cvars.Set("capturelimit_override", "0");
@@ -830,6 +843,12 @@ public sealed partial class TrainingEnv
 
         foreach (KeyValuePair<string, string> kv in ExtraCvars)
             Cvars.Set(kv.Key, kv.Value);
+
+        if (TimedCapture)
+        {
+            Cvars.Set("bot_neural_traversal_gaze", "1");
+            Cvars.Set("bot_neural_pro_strafe", "1");
+        }
 
         if (_cfg.BenchMode || _evalPolicy is not null)
         {
@@ -874,7 +893,7 @@ public sealed partial class TrainingEnv
             CourseGenerator.Stage.Terrain          => (Array.Empty<string>(), 700f, 1500f, 112f),
             CourseGenerator.Stage.Furniture        => (Array.Empty<string>(), 1500f, 3000f, float.PositiveInfinity),
             CourseGenerator.Stage.CombatTraversal  => (CombatPreferredMaps, 700f, 3000f, float.PositiveInfinity),
-            CourseGenerator.Stage.RealCtf          => (Array.Empty<string>(), 400f, float.PositiveInfinity, float.PositiveInfinity),
+            CourseGenerator.Stage.RealCtf or CourseGenerator.Stage.FastCaptureAndCamera => (Array.Empty<string>(), 400f, float.PositiveInfinity, float.PositiveInfinity),
             CourseGenerator.Stage.WaypointCircuits => (Array.Empty<string>(), 600f, 2600f, float.PositiveInfinity),
             CourseGenerator.Stage.ArrivalHold      => (Array.Empty<string>(), 250f, 2200f, float.PositiveInfinity),
             _                                      => (Array.Empty<string>(), 700f, float.PositiveInfinity,
@@ -902,7 +921,7 @@ public sealed partial class TrainingEnv
         _mapSource.HazardCurriculumEnabled = hazardCurriculum;
 
         (string[] maps, float minRoute, float maxRoute, float maxStepUp) = StageProfile(_cfg.Stage);
-        if (_cfg.Stage == CourseGenerator.Stage.RealCtf)
+        if (IsCaptureStage)
         {
             IReadOnlyList<string> ctfMaps = _mapSource.DiscoverCtfMaps();
             if (ctfMaps.Count == 0)
@@ -962,7 +981,7 @@ public sealed partial class TrainingEnv
         Vector3 spawn, target;
         NavDistanceField dist;
 
-        if (_cfg.Stage == CourseGenerator.Stage.RealCtf)
+        if (IsCaptureStage)
         {
             BootValidatedCtfWorld(observations);
             return;
@@ -1461,7 +1480,7 @@ public sealed partial class TrainingEnv
 
         if (IsObjectiveStage(_cfg.Stage))
         {
-            bool ctfLiveRole = _cfg.Stage == CourseGenerator.Stage.RealCtf
+            bool ctfLiveRole = IsCaptureStage
                 && ReadTrainingCvar("bot_neural_ctf_live_role", 0f) != 0f;
             if (!ctfLiveRole)
                 brain.ScenarioDestinationProvider = baseIntent => BuildWave7ScenarioIntent(a, baseIntent);
@@ -1904,7 +1923,7 @@ public sealed partial class TrainingEnv
         bool allowStagnantDetour = (!a.StopAtGoal
                 && _cfg.Stage is CourseGenerator.Stage.RealMaps
                     or CourseGenerator.Stage.CombatTraversal
-                    or CourseGenerator.Stage.RealCtf
+                    or CourseGenerator.Stage.RealCtf or CourseGenerator.Stage.FastCaptureAndCamera
                     or CourseGenerator.Stage.WaypointCircuits)
             || (_cfg.Stage == CourseGenerator.Stage.ArrivalHold
                 && (a.Phase == HoldPhase.Release
@@ -1912,7 +1931,8 @@ public sealed partial class TrainingEnv
         if (updateDetour
             && allowStagnantDetour
             && a.StagnantDetour.Update(a.Player, _field, a.Distance, a.Target, enabled: true, out Vector3 detourPt,
-                _features, plannedCorridor: a.PlannedCorridorNear, stopAtGoal: a.StopAtGoal))
+                _features, plannedCorridor: a.PlannedCorridorNear, stopAtGoal: a.StopAtGoal,
+                weaponStalled: a.Loco.Traversal.WeaponStalled))
         {
             a.DetourActive = true;
             a.DetourPoint = detourPt;
@@ -1977,6 +1997,7 @@ public sealed partial class TrainingEnv
             CorridorB = a.CorridorFar,
             Urgency = a.Urgency,
             WeaponMovementAllowed = permit,
+            PrecisionLaunch = a.EpisodeSpeedDrill || _cfg.Stage == CourseGenerator.Stage.TrickJumps,
             AimRequired = a.AimConstraint,
             RequiredAimAngles = a.AimTarget,
             AimWeight = a.AimConstraint ? a.AimWeight : 0f,
@@ -2000,7 +2021,7 @@ public sealed partial class TrainingEnv
             PrecomputedDistanceHere = a.LastDistanceHere,
             HasPrecomputedDistanceHere = a.HasPrecomputedRibbon,
             RecentLegChange = a.LegChangeCountdown / 8f,
-            CarryingFlag = _cfg.Stage == CourseGenerator.Stage.RealCtf && a.CtfIsCarrying,
+            CarryingFlag = IsCaptureStage && a.CtfIsCarrying,
             SwimExitDir = NavDistanceField.ComputeSwimExitDirection(a.Player, _field, a.Distance, _features),
             TurretExposed = liveDetails.TurretExposed,
             TurretSourceDir = liveDetails.TurretSourceDir,
@@ -2046,6 +2067,25 @@ public sealed partial class TrainingEnv
         {
             _inBenchStep = prevInBenchStep;
         }
+    }
+
+    // State-t only. The subsequent launch envelope checks the entire landing and braking distance.
+    internal static bool IsRealRunway(Player player, in MoveIntent intent, ReadOnlySpan<float> obs,
+        in SafetyVerificationResult verification, NavField? field, MapFeatures? features)
+    {
+        if (field is null || obs.Length < NeuralObservation.Size || verification.ChosenUnsafe || verification.Uncertain
+            || player.WaterLevel != 0 || player.LadderEntity != null || intent.StopAtGoal || intent.AimRequired
+            || Vector3.DistanceSquared(player.Origin, intent.GoalPos) <= 192f * 192f
+            || obs[NeuralObservation.OffLanding + 12] < 0.5f || obs[NeuralObservation.OffLanding + 26] < 0.65f
+            || (!player.OnGround && (obs[NeuralObservation.OffLanding] < 0.99f
+                || obs[NeuralObservation.OffLanding + 1] > 0.0625f)))
+            return false;
+
+        Vector3 tangent = TraversalController.ComputeHorizontalRouteTangent(player, in intent, player.ViewAngles, out bool valid);
+        float speed = new Vector2(player.Velocity.X, player.Velocity.Y).Length();
+        return valid && speed > 1f && Vector3.Dot(player.Velocity, tangent) >= 0.80f * speed
+            && !NeuralSafetyVerifier.IsNearExposedOrHazardEdge(player, default, tangent, obs,
+                field, intent.Route, features, !player.OnGround);
     }
 
     private void StepCore(ReadOnlySpan<float> actions, Span<float> observations, Span<float> rewards,
@@ -2120,8 +2160,8 @@ public sealed partial class TrainingEnv
                     a.LastTrainSupSafeMask = sv.SafeActionMask & NeuralSafetyVerifier.FullSafeActionMask;
                 }
 
-                if (speedDrillCvar
-                    && a.EpisodeSpeedDrill
+                bool realRunway = RealMapSpeedSupervision;
+                if (((speedDrillCvar && a.EpisodeSpeedDrill) || realRunway)
                     && !sv.ChosenUnsafe
                     && a.Player.WaterLevel == 0
                     && a.Player.LadderEntity is null
@@ -2134,8 +2174,9 @@ public sealed partial class TrainingEnv
                             && obsT[NeuralObservation.OffLanding + 1] <= 0.0625f);
                     if (inHopWindow)
                     {
-                        MoveIntent intentT = BuildIntent(a);
-                        if (TraversalController.EvaluateSpeedJumpSupervisionSafety(
+                        MoveIntent intentT = IsObjectiveStage(Stage) ? BuildWave7ObservationIntent(a) : BuildIntent(a);
+                        if ((!realRunway || IsRealRunway(a.Player, in intentT, obsT, in sv, _field, _features))
+                            && TraversalController.EvaluateSpeedJumpSupervisionSafety(
                                 a.Player, in intentT, _field, _features, a.Brain.Nav.MaxSpeed))
                         {
                             a.LastTrainSupFlags |= TrainSupFlagSpeedJumpOpp;
@@ -2150,7 +2191,7 @@ public sealed partial class TrainingEnv
         // and passive Wave 11 F1 tick-level camera & speed telemetry immediately after each physics tick.
         float tickSec = TickSeconds;
         bool trackS12Dwell = _cfg.Stage == CourseGenerator.Stage.ArrivalHold;
-        bool trackTickTel = _cfg.TickTelemetryEnabled;
+        bool trackTickTel = _cfg.TickTelemetryEnabled || TimedCapture;
         Span<bool> s12WasInGrace = trackS12Dwell ? stackalloc bool[_agents.Count] : default;
         Span<bool> s12PrevGround = trackS12Dwell ? stackalloc bool[_agents.Count] : default;
         Span<long> s12PrevJumpCount = trackS12Dwell ? stackalloc long[_agents.Count] : default;
@@ -2559,8 +2600,16 @@ public sealed partial class TrainingEnv
         if (TraversalController.ProStrafeEnabled && terminal && a.Arrived && a.Outcome == 1)
             r += ComputeProStrafeTerminalBonus(a);
 
+        // Only authoritative arrivals earn time credit. A pickup or intermediate waypoint cannot pay.
+        if (terminal && a.Arrived && a.Outcome == 1)
+            r += FastCompletionBonus(a.Step);
+
         return r;
     }
+
+    internal float FastCompletionBonus(int step) => FastCaptureReward
+        ? (IsCaptureStage ? 30f : 15f) * Math.Clamp(1f - step / (float)Math.Max(1, _cfg.MaxSteps), 0f, 1f)
+        : 0f;
 
     private float ComputeProStrafeTerminalBonus(Agent a)
     {
@@ -2573,7 +2622,7 @@ public sealed partial class TrainingEnv
         }
         else if (_cfg.Stage is CourseGenerator.Stage.RealMaps
                  or CourseGenerator.Stage.TrickJumps
-                 or CourseGenerator.Stage.RealCtf
+                 or CourseGenerator.Stage.RealCtf or CourseGenerator.Stage.FastCaptureAndCamera
                  or CourseGenerator.Stage.WaypointCircuits)
         {
             scale = 1.0f;
@@ -2607,7 +2656,7 @@ public sealed partial class TrainingEnv
     /// agent, geodesic progress is positive, and both the runway envelope and 608-float landing/clearance
     /// channels confirm safe support ahead (never encouraging jumping off edges or into hazards).
     /// </summary>
-    private float ComputeSafeOptionalSpeedStepBonus(Agent a, float progressQu, float dtScale = 1f)
+    private float ComputeSafeOptionalSpeedStepBonus(Agent a, float progressQu, float newProgress, float dtScale = 1f)
     {
         if (!TraversalController.ProStrafeEnabled || progressQu <= 4f)
             return 0f;
@@ -2616,7 +2665,7 @@ public sealed partial class TrainingEnv
             && _cfg.Stage is CourseGenerator.Stage.Flat or CourseGenerator.Stage.Corridor;
         bool isSpeedStage = _cfg.Stage is CourseGenerator.Stage.RealMaps
             or CourseGenerator.Stage.TrickJumps
-            or CourseGenerator.Stage.RealCtf
+            or CourseGenerator.Stage.RealCtf or CourseGenerator.Stage.FastCaptureAndCamera
             or CourseGenerator.Stage.WaypointCircuits;
         if (!isSpeedDrill && !isSpeedStage)
             return 0f;
@@ -2657,7 +2706,14 @@ public sealed partial class TrainingEnv
 
         if (xySpeed <= 380f) return 0f;
         float stageExcess = Math.Clamp((xySpeed - 380f) / 470f, 0f, 1f);
-        return 0.008f * stageExcess * dtScale;
+        // Pay only for new geodesic ground, so oscillating on a previously cleared segment cannot earn more.
+        float scale = 0.008f;
+        if (newProgress > 4f && FastCaptureReward && obs.Length >= NeuralObservation.Size
+            && !a.LastSafetyVerification.ChosenUnsafe && !a.LastSafetyVerification.Uncertain
+            && Vector3.Dot(p.Velocity, ts.RouteDirection) >= 0.80f * xySpeed
+            && (!p.OnGround || obs[NeuralObservation.OffLanding + 12] >= 0.5f))
+            scale += IsCaptureStage && a.CtfIsCarrying ? 0.048f : 0.024f;
+        return scale * stageExcess * dtScale;
     }
 
     private float EvaluateRewardCore(Agent a, out bool terminal, out bool truncatedOut)
@@ -2674,6 +2730,7 @@ public sealed partial class TrainingEnv
 
         // --- progress along the geodesic ---
         float potential = Potential(a, p.Origin);
+        float newProgress = a.BestPotential - potential;
         float progressQu = a.PrevPotential - potential;
         r += progressQu * ProgressScale;
         a.PrevPotential = potential;
@@ -2685,7 +2742,7 @@ public sealed partial class TrainingEnv
         }
 
         // --- W18-C safe-runway-gated optional speed shaping (S1/S2 speed drills, S6, S8; off when pro_strafe=0) ---
-        r += ComputeSafeOptionalSpeedStepBonus(a, progressQu);
+        r += ComputeSafeOptionalSpeedStepBonus(a, progressQu, newProgress);
 
         // O6: Gate diagnostic route-stability & pocket-tolerant reachability probes behind StuckReport.
         if (_cfg.StuckReport)

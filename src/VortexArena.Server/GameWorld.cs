@@ -3837,6 +3837,8 @@ public sealed partial class GameWorld
             VortexArena.Common.Gameplay.Damage.DamageSystem.ClearHitSoundAccumulators(p);
             PlayerBody.FinishDeathFrame(p);
             _ragdolls?.EndTick(p);
+            if (p.IsBot && Bots.Neural != null)
+                Bots.BrainOf(p)?.BoundNeuralPitchAfterPhysics();
         }
 
         // 5) the post-resolution server hook (QC the tail of the server frame).

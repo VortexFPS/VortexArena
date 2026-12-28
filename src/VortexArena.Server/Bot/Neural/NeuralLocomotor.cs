@@ -25,6 +25,8 @@ public sealed class NeuralLocomotor
     private int _observationSize;
     private bool _observationSizeExplicit;
     private TraversalState _traversal;
+    internal bool LiveGaze;
+    internal bool GazeOn => LiveGaze || TraversalController.GazeEnabled;
     private bool _lastJumpArcUnsafe;
     private bool _lastWeaponAttackRequested;
 
@@ -401,9 +403,9 @@ public sealed class NeuralLocomotor
         Vector3 move = ActionSpace.ToMoveValues(action, _lastFrame, view.Y, maxSpeed);
 
         // Wave 15 F3/F4: shared tick-rate traversal gaze & bounded pro-strafejump execution.
-        // Strictly inert (0 overhead, 100% bit-identical legacy output) when all three cvars are 0.
+        // Training stays on its original path with all three controls off. Guarded live bots opt in directly.
         bool buttonJump = action.Jump;
-        bool gazeOn = TraversalController.GazeEnabled;
+        bool gazeOn = GazeOn;
         bool strafeOn = TraversalController.ProStrafeEnabled;
         bool shadowOn = TraversalController.ShadowEnabled;
         if (gazeOn || strafeOn || shadowOn)
@@ -425,12 +427,16 @@ public sealed class NeuralLocomotor
                 recenterActive: recenterActive,
                 excludeProStrafe: ExcludeProStrafe,
                 features: features,
-                jumpArcScore: jumpArcScore);
+                jumpArcScore: jumpArcScore,
+                forwardClearance: _observationSize >= NeuralObservation.Size
+                    ? _observation[NeuralObservation.OffLanding + 26] : 0f,
+                continueScore: _observationSize >= NeuralObservation.Size
+                    ? _observation[NeuralObservation.OffLanding] : 0f);
 
             float effTickDt = tickDt > 0f ? tickDt : dt;
-            bool traversalOwnsView = _traversal.OwnerMode is TraversalOwnerMode.OrdinaryTraversal
-                or TraversalOwnerMode.BrakingOrRecenter;
-            bool preserveMasked = finalViewOverride.HasValue || earlyBrakeActive || recenterActive;
+            bool traversalOwnsView = _traversal.OwnerMode is not (TraversalOwnerMode.ExpertCombat or TraversalOwnerMode.Inactive);
+            bool preserveMasked = (finalViewOverride.HasValue && !intent.SmoothAimConstraint)
+                || earlyBrakeActive || recenterActive;
 
             if (gazeOn && traversalOwnsView)
             {
@@ -468,7 +474,8 @@ public sealed class NeuralLocomotor
 
             if (_traversal.UnsafeHopCancelled)
                 buttonJump = false;
-            else if (strafeOn && !preserveMasked && _traversal.ClimbRecoveryActive && _traversal.ClimbRecoveryJump && bot.OnGround)
+            else if (strafeOn && !preserveMasked && effectiveJump && bot.OnGround
+                && (_traversal.ChainHop || (_traversal.ClimbRecoveryActive && _traversal.ClimbRecoveryJump)))
                 buttonJump = true;
         }
         else
@@ -557,7 +564,7 @@ public sealed class NeuralLocomotor
             tickDt,
             now,
             maxSpeed,
-            gazeEnabled: TraversalController.GazeEnabled,
+            gazeEnabled: GazeOn,
             proStrafeEnabled: strafeOn,
             shadowEnabled: TraversalController.ShadowEnabled,
             preserveMaskedMove: preserveMaskedMove,

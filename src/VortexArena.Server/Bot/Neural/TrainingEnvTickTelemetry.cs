@@ -101,7 +101,56 @@ public sealed partial class TrainingEnv
         double[] OrdSpeedBinEdges,
         double[] GazeBinEdges,
         double[] YawRateBinEdges,
-        double[] YawAccelBinEdges);
+        double[] YawAccelBinEdges,
+        MouseMetrics AllMouse);
+
+    // Pool sums across shards. Unlike per-owner derivatives, include handoffs.
+    public struct MouseMetrics
+    {
+        public long SkyTicks { get; internal set; }
+        public long YawReversals { get; internal set; }
+        public long PitchReversals { get; internal set; }
+        public long Samples { get; internal set; }
+        public double YawJerkSq { get; internal set; }
+        public double PitchJerkSq { get; internal set; }
+        public readonly double YawRms => Math.Sqrt(YawJerkSq / Math.Max(1, Samples));
+        public readonly double PitchRms => Math.Sqrt(PitchJerkSq / Math.Max(1, Samples));
+    }
+
+    private MouseMetrics _mouse;
+
+    internal struct MouseHistory
+    {
+        private Vector2 _rate, _accel;
+        private int _count, _yawSign, _pitchSign;
+
+        // Ignore sub-degree/s quantization noise, retain direction through pauses.
+        private static bool Reversed(float rate, ref int sign)
+        {
+            if (MathF.Abs(rate) < 1f) return false;
+            int previous = sign;
+            sign = Math.Sign(rate);
+            return previous * sign < 0;
+        }
+
+        public void Add(float dyaw, float dpitch, float dt, ref MouseMetrics total)
+        {
+            Vector2 rate = new Vector2(dyaw, dpitch) / dt;
+            if (Reversed(rate.X, ref _yawSign)) total.YawReversals++;
+            if (Reversed(rate.Y, ref _pitchSign)) total.PitchReversals++;
+            Vector2 accel = (rate - _rate) / dt;
+            if (_count >= 2)
+            {
+                Vector2 jerk = (accel - _accel) / dt;
+                total.YawJerkSq += (double)jerk.X * jerk.X;
+                total.PitchJerkSq += (double)jerk.Y * jerk.Y;
+                total.Samples++;
+            }
+            _count++;
+            _rate = rate;
+            _accel = accel;
+        }
+    }
 
     /// <summary>Structured per-episode diagnostic record written by <c>--episode-json</c> (Wave 11 F1 + Wave 15 D1/F5).</summary>
     public readonly record struct EpisodeTelemetryRecord(
@@ -561,7 +610,7 @@ public sealed partial class TrainingEnv
             OrdSpeedBinEdges: BuildSpeedBinEdges(),
             GazeBinEdges: CameraAccumulator.BuildGazeBinEdges(),
             YawRateBinEdges: CameraAccumulator.BuildYawRateBinEdges(),
-            YawAccelBinEdges: CameraAccumulator.BuildYawAccelBinEdges());
+            YawAccelBinEdges: CameraAccumulator.BuildYawAccelBinEdges(), AllMouse: _mouse);
     }
 
     private static double[] BuildSpeedBinEdges()
@@ -581,7 +630,8 @@ public sealed partial class TrainingEnv
         public bool TickTelPrimed;
         public bool TickTelHasPrevYaw;
         public Vector3 TickTelPrevOrigin;
-        public float TickTelPrevYaw;
+        public float TickTelPrevYaw, TickTelPrevPitch;
+        public MouseHistory Mouse;
         public float TickTelPrevSignedYawRate;
         public bool TickTelHasPrevYawRate;
         public float TickTelPrevYawAccel;
@@ -638,6 +688,7 @@ public sealed partial class TrainingEnv
     private void ClearTickTelemetry()
     {
         _cameraAll.Clear();
+        _mouse = default;
         for (int i = 0; i < _cameraByOwner.Length; i++)
             _cameraByOwner[i].Clear();
         Array.Clear(_xySpeedHist);
@@ -690,6 +741,8 @@ public sealed partial class TrainingEnv
         a.TickTelHasPrevYaw = true;
         a.TickTelPrevOrigin = p.Origin;
         a.TickTelPrevYaw = p.ViewAngles.Y;
+        a.TickTelPrevPitch = QMath.NormalizeSignedAngle(p.ViewAngles.X);
+        a.Mouse = default;
         a.TickTelPrevSignedYawRate = 0f;
         a.TickTelHasPrevYawRate = false;
         a.TickTelPrevYawAccel = 0f;
@@ -737,8 +790,7 @@ public sealed partial class TrainingEnv
         }
         if (TraversalController.GazeEnabled)
         {
-            TraversalOwnerMode mode = a.Loco.Traversal.OwnerMode;
-            if (mode == TraversalOwnerMode.MovementWeapon)
+            if (a.Loco.Traversal.WeaponCameraActive)
                 return CameraOwnership.MovementWeapon;
             if (a.Loco.Traversal.InRecovery || a.EpRecoveryActive)
                 return CameraOwnership.HandoffRecovery;
@@ -886,6 +938,10 @@ public sealed partial class TrainingEnv
         CameraOwnership owner = rawOwner;
         CameraAccumulator ownerBucket = _cameraByOwner[(int)owner];
 
+        if (signedPitch < -35f && !(owner == CameraOwnership.ExpertCombat
+            && p.Enemy is { IsFreed: false, DeadState: DeadFlag.No } enemy
+            && enemy.Origin.Z > p.Origin.Z + 16f))
+            _mouse.SkyTicks++;
         _cameraAll.Ticks++;
         _cameraAll.EligibleSeconds += tickSec;
         ownerBucket.Ticks++;
@@ -916,6 +972,8 @@ public sealed partial class TrainingEnv
         {
             a.TickTelHasPrevYaw = true;
             a.TickTelPrevYaw = yaw;
+            a.TickTelPrevPitch = signedPitch;
+            a.Mouse = default;
             a.TickTelHasPrevYawRate = false;
             a.TickTelHasPrevYawAccel = false;
             a.TickTelSpinAll.SeedAtZero();
@@ -926,6 +984,9 @@ public sealed partial class TrainingEnv
         else
         {
             float dyaw = WrapAngleDelta(yaw - a.TickTelPrevYaw);
+            if (tickSec > 1e-6f)
+                a.Mouse.Add(dyaw, signedPitch - a.TickTelPrevPitch, tickSec, ref _mouse);
+            a.TickTelPrevPitch = signedPitch;
             float signedYawRate = tickSec > 1e-6f ? dyaw / tickSec : 0f;
             float yawRate = MathF.Abs(signedYawRate);
             _cameraAll.RecordYawRate(yawRate);
@@ -1268,7 +1329,7 @@ public sealed partial class TrainingEnv
                 totalLegs = a.Plan?.Count ?? 0;
                 phase = "Circuit";
                 break;
-            case CourseGenerator.Stage.RealCtf:
+            case CourseGenerator.Stage.RealCtf or CourseGenerator.Stage.FastCaptureAndCamera:
                 activeLeg = a.CtfIsCarrying ? 1 : 0;
                 totalLegs = 2;
                 phase = a.CtfIsCarrying ? "Carrying" : "Outbound";

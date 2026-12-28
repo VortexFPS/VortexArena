@@ -213,7 +213,7 @@ public sealed partial class TrainingEnv
                 totalLegs = Math.Max(1, a.Plan?.Count ?? 1);
                 failurePhase = 0;
                 break;
-            case CourseGenerator.Stage.RealCtf:
+            case CourseGenerator.Stage.RealCtf or CourseGenerator.Stage.FastCaptureAndCamera:
                 completedLegs = a.CtfIsCarrying ? 1 : 0;
                 totalLegs = 2;
                 failurePhase = (byte)(a.CtfIsCarrying ? 1 : 0);
@@ -294,14 +294,14 @@ public sealed partial class TrainingEnv
         int completedLegs = _cfg.Stage switch
         {
             CourseGenerator.Stage.WaypointCircuits => a.Plan?.Cursor ?? 0,
-            CourseGenerator.Stage.RealCtf => a.CtfIsCarrying ? 1 : 0,
+            CourseGenerator.Stage.RealCtf or CourseGenerator.Stage.FastCaptureAndCamera => a.CtfIsCarrying ? 1 : 0,
             CourseGenerator.Stage.ArrivalHold => (int)a.Phase,
             _ => 0,
         };
         int totalLegs = _cfg.Stage switch
         {
             CourseGenerator.Stage.WaypointCircuits => Math.Max(1, a.Plan?.Count ?? 1),
-            CourseGenerator.Stage.RealCtf => 2,
+            CourseGenerator.Stage.RealCtf or CourseGenerator.Stage.FastCaptureAndCamera => 2,
             CourseGenerator.Stage.ArrivalHold => 4,
             _ => 1,
         };
@@ -328,7 +328,7 @@ public sealed partial class TrainingEnv
         _mapSource.MaxResidentMaps = mapCacheLimit;
 
         (string[] maps, _, _, _) = StageProfile(_cfg.Stage);
-        if (_cfg.Stage == CourseGenerator.Stage.RealCtf)
+        if (IsCaptureStage)
         {
             IReadOnlyList<string> ctfMaps = _mapSource.DiscoverCtfMaps();
             if (ctfMaps.Count == 0)
@@ -505,7 +505,7 @@ public sealed partial class TrainingEnv
         NavDistanceField dist;
         ReplayHardSubtype realizedSubtype = ReplayHardSubtype.None;
 
-        if (_cfg.Stage == CourseGenerator.Stage.RealCtf)
+        if (IsCaptureStage)
         {
             BootValidatedCtfWorldDeterministic(observations, scenarioRng, botSeed, spawnSeed,
                 requestedSubtype, out realizedSubtype);
@@ -632,7 +632,7 @@ public sealed partial class TrainingEnv
         _dummyNet ??= PolicyNetwork.CreateUntrained(_obsSize, ActionSpace.Size);
         _service = NeuralBotService.ForPreparedMap(_evalPolicy ?? _dummyNet, _field, _features, map.Name);
         _world.Bots.TrainingMode = true;
-        _world.Bots.ObjectiveStrategyTokens = _cfg.Stage == CourseGenerator.Stage.RealCtf
+        _world.Bots.ObjectiveStrategyTokens = IsCaptureStage
             && ReadTrainingCvar("bot_neural_ctf_live_role", 0f) != 0f;
         _world.Bots.Neural = _service;
         _world.Bots.SetBotSeed(botSeed);
@@ -798,7 +798,7 @@ public sealed partial class TrainingEnv
         CourseGenerator.Stage.CombatTraversal => a.S9HardRoute
             ? ReplayHardSubtype.S9VerticalOrObstructed
             : ReplayHardSubtype.None,
-        CourseGenerator.Stage.RealCtf => a.CtfStart switch
+        CourseGenerator.Stage.RealCtf or CourseGenerator.Stage.FastCaptureAndCamera => a.CtfStart switch
         {
             CtfStartKind.ReturnLeg => ReplayHardSubtype.S10ReturnLeg,
             CtfStartKind.HazardApproach => ReplayHardSubtype.S10HazardApproach,
@@ -977,7 +977,7 @@ public sealed partial class TrainingEnv
                     rl.AcceptRadius, rl.RequirePickup, ord);
             }
         }
-        else if (_cfg.Stage == CourseGenerator.Stage.RealCtf && a.CtfEnemyFlag is not null && a.CtfHomeFlag is not null)
+        else if (IsCaptureStage && a.CtfEnemyFlag is not null && a.CtfHomeFlag is not null)
         {
             string enemyCls = a.CtfEnemyTeam == Teams.Red ? "item_flag_team1" : "item_flag_team2";
             string homeCls = a.CtfTeam == Teams.Red ? "item_flag_team1" : "item_flag_team2";
@@ -1038,7 +1038,7 @@ public sealed partial class TrainingEnv
         }
 
         RCtf? ctfSnap = null;
-        if (_cfg.Stage == CourseGenerator.Stage.RealCtf && a.CtfHomeFlag is not null && a.CtfEnemyFlag is not null)
+        if (IsCaptureStage && a.CtfHomeFlag is not null && a.CtfEnemyFlag is not null)
         {
             ctfSnap = new RCtf(
                 Team: a.CtfTeam,
@@ -1257,7 +1257,7 @@ public sealed partial class TrainingEnv
             }
         }
 
-        string gameType = _cfg.Stage == CourseGenerator.Stage.RealCtf ? "ctf" : "dm";
+        string gameType = IsCaptureStage ? "ctf" : "dm";
         BootFreshRealMapWorld(
             map,
             scenario.CourseSpawn.ToVector3(),
@@ -1281,10 +1281,10 @@ public sealed partial class TrainingEnv
             return false;
         }
 
-        if (_cfg.Stage is CourseGenerator.Stage.CombatTraversal or CourseGenerator.Stage.RealCtf)
+        if (_cfg.Stage is CourseGenerator.Stage.CombatTraversal or CourseGenerator.Stage.RealCtf or CourseGenerator.Stage.FastCaptureAndCamera)
             AttachCombatTelemetry();
 
-        if (_cfg.Stage == CourseGenerator.Stage.RealCtf)
+        if (IsCaptureStage)
         {
             string? ctfErr = null;
             if (_world.GameType is not Ctf ctf || !ValidateCtfMapReachability(ctf, map, out ctfErr))
@@ -1319,7 +1319,7 @@ public sealed partial class TrainingEnv
         if (IsObjectiveStage(_cfg.Stage))
         {
             bool ctfLiveRole = scenario.Ctf?.LiveRole
-                ?? (_cfg.Stage == CourseGenerator.Stage.RealCtf && ReadTrainingCvar("bot_neural_ctf_live_role", 0f) != 0f);
+                ?? (IsCaptureStage && ReadTrainingCvar("bot_neural_ctf_live_role", 0f) != 0f);
             if (!ctfLiveRole)
                 brain.ScenarioDestinationProvider = baseIntent => BuildWave7ScenarioIntent(a, baseIntent);
         }
@@ -1363,7 +1363,7 @@ public sealed partial class TrainingEnv
             scenario.View.ToVector3(), scenario.OnGround, scenario.Ducked);
 
         // Re-arm Stage 10 flag carry if scenario started carrying.
-        if (_cfg.Stage == CourseGenerator.Stage.RealCtf && scenario.Ctf is RCtf ctfCfg)
+        if (IsCaptureStage && scenario.Ctf is RCtf ctfCfg)
         {
             if (_world.GameType is Ctf ctf)
             {
@@ -1554,7 +1554,7 @@ public sealed partial class TrainingEnv
                 break;
             }
 
-            case CourseGenerator.Stage.RealCtf:
+            case CourseGenerator.Stage.RealCtf or CourseGenerator.Stage.FastCaptureAndCamera:
             {
                 if (_world.GameType is not Ctf ctf || s.Ctf is not RCtf ctfCfg)
                 {

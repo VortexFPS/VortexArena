@@ -27,13 +27,18 @@ public sealed class Wave23PathfindingAndDecisionTests(ITestOutputHelper output)
     [Fact]
     public void LiveCtfMapGauntlet()
     {
-        LiveGeneratedCtfWithoutMapPacks();
+        RunGauntlet(null);
+    }
+
+    internal void RunGauntlet(Action<BotBrain?>? observe)
+    {
+        LiveGeneratedCtfWithoutMapPacks(observe);
         // Optional comma-separated map list. "+" suppresses authored waypoints,
         // "!" forces simultaneous failed ratings on all twenty live bots.
         string? names = Environment.GetEnvironmentVariable("VA_CTF_GAUNTLET");
         if (string.IsNullOrWhiteSpace(names)) return;
         using var vfs = new VirtualFileSystem();
-        Assert.True(vfs.MountContentRoot(TestPaths.Data));
+        Assert.True(vfs.MountContentRoot(Environment.GetEnvironmentVariable("VA_CTF_DATA") ?? TestPaths.Data));
         foreach (string spec in names.Split(',', StringSplitOptions.RemoveEmptyEntries))
         {
             bool inject = spec.StartsWith('!');
@@ -47,11 +52,11 @@ public sealed class Wave23PathfindingAndDecisionTests(ITestOutputHelper output)
                 ConfigReader = path => generated && path.Contains(".waypoints", StringComparison.Ordinal)
                     ? null : vfs.Exists(path) ? vfs.ReadText(path) : null
             };
-            RunMatch(world, built.World, generated, inject);
+            RunMatch(world, built.World, generated, inject, observe);
         }
     }
 
-    private void RunMatch(GameWorld world, CollisionWorld collision, bool generated, bool injectFailure = false)
+    private void RunMatch(GameWorld world, CollisionWorld collision, bool generated, bool injectFailure, Action<BotBrain?>? observe)
     {
         const float dt = 1f / 64;
         SpawnSystem.Reseed(23);
@@ -70,12 +75,17 @@ public sealed class Wave23PathfindingAndDecisionTests(ITestOutputHelper output)
             Cvars.Set("bot_neural_ticks_per_think", "4");
             Cvars.Set("skill", "10");
             Cvars.Set("bot_number", "20");
+            if (observe != null)
+            {
+                Cvars.Set("bot_neural_traversal_gaze", "1");
+                Cvars.Set("bot_neural_pro_strafe", "1");
+            }
             var all = world.Services.EntityTable.All;
             var features = new MapFeatures();
             features.Build(all);
             var field = NavFieldBaker.BakeParallel(collision, world.MapName, NavFieldIo.GeometryHash(collision),
                 NavFieldBaker.GatherEntityVolumes(all));
-            var policy = PolicyNetwork.Load(Path.Combine(TestPaths.Data, "neural", "policy.vxpw"), out string? error);
+            var policy = PolicyNetwork.Load(Environment.GetEnvironmentVariable("VA_CTF_POLICY") ?? Path.Combine(TestPaths.Data, "neural", "policy.vxpw"), out string? error);
             Assert.True(policy != null, error);
             world.Bots.Neural = NeuralBotService.ForPreparedMap(policy!, field, features, world.MapName);
             var brains = world.Bots.Brains;
@@ -123,6 +133,7 @@ public sealed class Wave23PathfindingAndDecisionTests(ITestOutputHelper output)
                 foreach (var brain in brains)
                 {
                     if (brain.Bot.IsDead || brain.Bot.IsObserver) continue;
+                    observe?.Invoke(brain);
                     ++alive;
                     if (brain.Nav.HasGoal) ++goals;
                     else if (brain.Bot.OnGround) ++missingGround;
@@ -137,13 +148,14 @@ public sealed class Wave23PathfindingAndDecisionTests(ITestOutputHelper output)
                         longest = Math.Max(longest, ++retry[i]);
                 }
             }
+            observe?.Invoke(null);
             int end = brains.Count(b => b.Unstuck.IsStuck);
             output.WriteLine($"forcedFailure={injectFailure} retry={longest} missingAir={missingAir} missingGround={missingGround} {world.MapName} generated={generated} stuck={end}/20 goals={goals}/{alive} " +
                 $"stuck decisions={stuck}/{decisions} active={active} us={elapsed * 1e6 / Stopwatch.Frequency / active:F3}");
             Assert.Equal(20, brains.Count);
             Assert.True(active > 0 && alive > 0);
             Assert.Equal(0, end);
-            Assert.True(goals >= 0.95 * alive);
+            Assert.True(observe == null ? goals >= 0.95 * alive : goals > 0.99 * alive);
             Assert.True(longest * dt <= 0.5f);
         }
         finally { world.Shutdown(); }
@@ -157,7 +169,7 @@ public sealed class Wave23PathfindingAndDecisionTests(ITestOutputHelper output)
         return world;
     }
 
-    private void LiveGeneratedCtfWithoutMapPacks()
+    private void LiveGeneratedCtfWithoutMapPacks(Action<BotBrain?>? observe)
     {
         var collision = Floor();
         foreach (int sign in new[] { -1, 1 })
@@ -179,7 +191,7 @@ public sealed class Wave23PathfindingAndDecisionTests(ITestOutputHelper output)
             entities.Add(new EntityDict("info_player_deathmatch", pos));
             entities.Add(new EntityDict("item_health_medium", pos * new Vector3(0.6f, 1, 1)));
         }
-        RunMatch(new GameWorld(collision, entities) { MapName = "generated_ctf" }, collision, true, injectFailure: true);
+        RunMatch(new GameWorld(collision, entities) { MapName = "generated_ctf" }, collision, true, injectFailure: true, observe);
     }
 
     private static EngineServices Setup(CollisionWorld collision)

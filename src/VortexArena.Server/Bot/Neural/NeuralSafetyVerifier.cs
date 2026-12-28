@@ -379,7 +379,7 @@ public sealed class NeuralSafetyVerifier
 
     private const float LateralMisalignmentCosThreshold = 0.9063078f; // cos(25 deg)
 
-    private static bool IsNearExposedOrHazardEdge(
+    internal static bool IsNearExposedOrHazardEdge(
         Player bot,
         in NeuralAction chosenAction,
         Vector3 referenceFrame,

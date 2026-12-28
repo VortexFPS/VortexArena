@@ -828,9 +828,9 @@ public static class Program
                         if (env is null || cfg is null) { SendError(frames, "setstage before hello"); return 2; }
                         if (body.Length < 4) { SendError(frames, "setstage payload too short"); return 2; }
                         int stageNum = BinaryPrimitives.ReadInt32LittleEndian(body);
-                        if (stageNum < 1 || stageNum > 14)
+                        if (stageNum < 1 || stageNum > 15)
                         {
-                            SendError(frames, $"invalid stage {stageNum} (expected 1..14)");
+                            SendError(frames, $"invalid stage {stageNum} (expected 1..15)");
                             return 2;
                         }
                         var nextStage = (CourseGenerator.Stage)stageNum;
@@ -897,16 +897,16 @@ public static class Program
 
         bool focusedMovement = opts.Stage is 7 or 8;
         var stage = (CourseGenerator.Stage)opts.Stage;
-        if (opts.StrictMaps && TrainingEnv.StageUsesRealMaps(stage) && string.IsNullOrWhiteSpace(opts.DataRoot))
+        if ((opts.StrictMaps || stage == CourseGenerator.Stage.FastCaptureAndCamera) && TrainingEnv.StageUsesRealMaps(stage) && string.IsNullOrWhiteSpace(opts.DataRoot))
         {
             Console.Error.WriteLine(
-                $"[bench] ERROR: --strict-maps set and stage {stage} requires real map data, but --data is empty");
+                $"[bench] ERROR: stage {stage} requires real map data, but --data is empty");
             return 2;
         }
 
         int maxSteps = opts.MaxStepsExplicit
             ? opts.MaxSteps
-            : (opts.Stage is 10 or 11 ? 1800 : opts.MaxSteps);
+            : (opts.Stage is 10 or 11 or 15 ? 1800 : opts.MaxSteps);
 
         var cfg = new TrainingEnv.Config
         {
@@ -1226,10 +1226,14 @@ public static class Program
                           $"recovery_events={tel.RecoveryEvents} " +
                           $"recovery_max_s={tel.RecoveryMaxSeconds:F3} " +
                           $"recovery_exceeded_075={tel.RecoveryExceeded075}");
+        Console.WriteLine($"[bench] all_extreme_pitch_pct={tel.AllExtremePitchPct:F3} " +
+            $"unprovoked_sky_pct={tel.UnprovokedSkyPct:F3} all_spin_360_per_min={tel.Spin360PerMin:F3} " +
+            $"all_yaw_rev_per_s={tel.AllYawReversalsPerSecond:F3} all_pitch_rev_per_s={tel.AllPitchReversalsPerSecond:F3} " +
+            $"all_yaw_jerk_rms={tel.AllYawJerkRms:F1} all_pitch_jerk_rms={tel.AllPitchJerkRms:F1}");
         if (opts.Stage == 9 || tel.CombatShotsFired > 0)
             Console.WriteLine($"[bench] combat: shots={tel.CombatShotsFired} hits={tel.CombatHits} dmg={tel.CombatDamageDealt:F1}");
-        if (opts.Stage == 10)
-            Console.WriteLine($"[bench] ctf: pickups={tel.CtfPickups} captures={tel.CtfCaptures}");
+        if (opts.Stage is 10 or 15)
+            Console.WriteLine($"[bench] ctf: pickups={tel.CtfPickups} captures={tel.CtfCaptures} mean_capture_s={tel.MeanCaptureSeconds:F3}");
         if (opts.Stage == 11)
             Console.WriteLine(FormatCircuitsBenchLine(in tel));
         if (opts.Stage == 12)
@@ -1315,6 +1319,14 @@ public static class Program
             checkpoint_speed_retention = tel.CheckpointSpeedRetention,
             checkpoint_speed_retention_samples = tel.CheckpointSpeedRetentionSamples,
             checkpoint_speed_retention_sum = tel.CheckpointSpeedRetentionSum,
+            mean_capture_s = tel.MeanCaptureSeconds,
+            all_extreme_pitch_pct = tel.AllExtremePitchPct,
+            unprovoked_sky_pct = tel.UnprovokedSkyPct,
+            all_spin_360_per_min = rawTel.CameraAll.Spin360Count * 60.0 / Math.Max(1e-6, rawTel.CameraAll.EligibleSeconds),
+            all_yaw_rev_per_s = tel.AllYawReversalsPerSecond,
+            all_pitch_rev_per_s = tel.AllPitchReversalsPerSecond,
+            all_yaw_jerk_rms = tel.AllYawJerkRms,
+            all_pitch_jerk_rms = tel.AllPitchJerkRms,
             telemetry_raw = rawTel,
             episodes,
         };
@@ -1614,9 +1626,9 @@ public static class Program
               --port N        listen on 127.0.0.1:N (0 = pick one; the chosen port is printed to stdout)
               --agents N      agents in the world (default 8)
               --ticks N       sim ticks per policy step (default 4 = 16 Hz at 64 Hz tickrate)
-              --stage N       curriculum stage 1-14 (flat, corridor, terrain, furniture, weapon-gaps,
+              --stage N       curriculum stage 1-15 (flat, corridor, terrain, furniture, weapon-gaps,
                               real-maps, mandatory transits, trick jumps, combat-traversal, real-ctf,
-                              waypoint-circuits, arrival-hold, pathfinding-gauntlet, objective-choice)
+                              waypoint-circuits, arrival-hold, pathfinding-gauntlet, objective-choice, fast-capture-and-camera)
               --data DIR      content root for real-map stages (the directory holding maps/)
               --maps A,B,C    stage 6 map list; empty means every installed map. The held-out
                               eval split is removed either way, whatever this says (unless
@@ -1678,7 +1690,7 @@ public static class Program
                         o.AgentsExplicit = true;
                         break;
                     case "--ticks": o.TicksPerStep = Math.Clamp(ParseInt(Next(), 4), 1, 32); break;
-                    case "--stage": o.Stage = Math.Clamp(ParseInt(Next(), 1), 1, 14); break;
+                    case "--stage": o.Stage = Math.Clamp(ParseInt(Next(), 1), 1, 15); break;
                     case "--data": o.DataRoot = Next() ?? ""; break;
                     case "--maps": o.MapList = Next() ?? ""; break;
                     case "--seed": o.Seed = ParseInt(Next(), 1); break;

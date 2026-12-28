@@ -138,6 +138,16 @@ public sealed class BotAim
     /// </summary>
     public Vector3 ViewAngles;
 
+    // An old vertical lock must not survive a change to a level combat target.
+    internal static float TrackingPitch(float pitch, float height, float horizontalDistance)
+    {
+        // Bound derivative spikes on a target swap by the actual elevation plus lead allowance.
+        float slope = MathF.Atan2(height, MathF.Max(1f, horizontalDistance)) * (180f / MathF.PI);
+        float up = height > 16f ? MathF.Max(22f, slope + 10f) : 22f;
+        float down = MathF.Max(22f, 10f - slope);
+        return QMath.Clamp(QMath.NormalizeSignedAngle(pitch), -MathF.Min(up, 58f), MathF.Min(down, 58f));
+    }
+
     /// <summary>Eye offset added to origin to get the shot origin (QC <c>.view_ofs</c>).</summary>
     public Vector3 ViewOffset = new(0f, 0f, 24f);
 

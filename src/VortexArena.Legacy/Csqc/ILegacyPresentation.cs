@@ -97,6 +97,9 @@ public struct LegacyRenderEntity
     public int TagEntity, TagIndex;
     public float ShaderTime;
     public QcVector ModelLightAmbient, ModelLightDiffuse, ModelLightDir;
+    /// <summary>The entity's <c>.camera_transform</c> QuakeC function index (0 when unset), used for dynamic
+    /// warpzones and cameras in legacy mode.</summary>
+    public int CameraTransform;
 }
 
 /// <summary>adddynamiclight's arguments, with the orientation the C takes from v_forward/v_right/v_up.</summary>

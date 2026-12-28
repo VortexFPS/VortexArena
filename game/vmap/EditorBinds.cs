@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Linq;
 using VortexArena.Common.Config;
 using VortexArena.Common.Diagnostics;
 using VortexArena.Formats.Vmap;
@@ -400,7 +401,7 @@ public static class EditorBinds
             }
 
             // Join the tail so `editor_bind 3 editor_tool Face` works without quoting.
-            string cmd = string.Join(' ', argv, 2, argv.Count - 2);
+            string cmd = string.Join(' ', argv.Skip(2));
             EditorRebindResult outcome = SetForWorkspace(_activeWorkspace, argv[1], cmd, out EditorBindConflict? conflict);
             if (conflict.HasValue)
                 Log.Warn($"editor_bind conflict resolved: {outcome.Summary}");

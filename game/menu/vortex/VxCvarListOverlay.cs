@@ -287,7 +287,7 @@ public static class VxCvarListOverlay
                 table.SortDown = sortDown;
                 Reload(keepSelection: true);
             },
-            Cell = (t, row, col, cell, sel) =>
+            Cell = (t, row, col, cell) =>
             {
                 if (row < 0 || row >= names.Count) return;
                 string k = names[row];
@@ -300,13 +300,8 @@ public static class VxCvarListOverlay
                 float pad = Vx.F(10);
                 float x = cell.Position.X + pad;
                 float w = Mathf.Max(0f, cell.Size.X - pad * 2f);
-                Color nameInk = sel
-                    ? (changed ? new Color("8a4200") : Vx.Ink)
-                    : (changed ? Vx.Amber : (temp ? Vx.A(Vx.Frost, 0.68f) : Vx.Frost));
-                Color valInk = sel
-                    ? (changed ? new Color("8a4200") : Vx.Ink)
-                    : (changed ? Vx.Amber : (temp ? Vx.A(Vx.ChipText, 0.65f) : Vx.ChipText));
-                Color dimInk = sel ? Vx.MutedInk : Vx.Muted;
+                Color nameInk = changed ? Vx.Amber : temp ? Vx.A(Vx.Frost, 0.68f) : Vx.Frost;
+                Color valInk = changed ? Vx.Amber : temp ? Vx.A(Vx.ChipText, 0.65f) : Vx.ChipText;
 
                 switch (col)
                 {
@@ -314,7 +309,7 @@ public static class VxCvarListOverlay
                         if (changed)
                         {
                             float dot = Vx.F(7);
-                            t.DrawRect(new Rect2(x, Mathf.Round(cy - dot * 0.5f), dot, dot), sel ? new Color("8a4200") : Vx.Amber);
+                            t.DrawRect(new Rect2(x, Mathf.Round(cy - dot * 0.5f), dot, dot), Vx.Amber);
                             x += Vx.F(14);
                             w = Mathf.Max(0f, w - Vx.F(14));
                         }
@@ -324,11 +319,11 @@ public static class VxCvarListOverlay
                         Vx.Text(t, x, cy, v.Length > 0 ? v : "\"\"", Vx.Face.Medium, 18f, valInk, w);
                         break;
                     case 2:
-                        Vx.Text(t, x, cy, d.Length > 0 ? d : "\"\"", Vx.Face.Medium, 17f, dimInk, w);
+                        Vx.Text(t, x, cy, d.Length > 0 ? d : "\"\"", Vx.Face.Medium, 17f, Vx.Muted, w);
                         break;
                     case 3:
                         float cw = VxPaint.ChipWidth(chip, 15f);
-                        VxPaint.Chip(t, cell.Position.X + (cell.Size.X - cw) * 0.5f, cy, chip, tone, sel, size: 15f);
+                        VxPaint.Chip(t, cell.Position.X + (cell.Size.X - cw) * 0.5f, cy, chip, tone, 15f);
                         break;
                 }
             },

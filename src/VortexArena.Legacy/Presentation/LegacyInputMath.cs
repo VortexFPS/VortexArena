@@ -153,4 +153,55 @@ public static class LegacyInputMath
         angles.X = angles.X >= pitchMin ? (angles.X < pitchMax ? angles.X : pitchMax) : pitchMin;
         return angles;
     }
+
+    /// <summary>
+    /// Apply relative mouse look (with DarkPlaces <c>m_accelerate*</c> / <c>m_filter</c>) when CSQC did not consume
+    /// the motion event and the server has not locked the camera with <c>svc_setangle</c> (<paramref name="fixAngle"/>).
+    /// </summary>
+    public static QcVector ApplyMouseLook(
+        QcVector angles, bool consumed, bool fixAngle,
+        float dx, float dy, float realFrameTime, MouseAccel accel, in MouseAccelParams accelParams,
+        float sensitivity, float sensitivityScale, float viewZoom,
+        float yawPerCount = 0.022f, float pitchPerCount = 0.022f, float pitchMin = -90, float pitchMax = 90)
+    {
+        ArgumentNullException.ThrowIfNull(accel);
+        if (consumed || fixAngle)
+        {
+            accel.Reset();
+            return angles;
+        }
+        return MouseLook(angles, dx, dy, realFrameTime, accel, in accelParams,
+            sensitivity, sensitivityScale, viewZoom, yawPerCount, pitchPerCount, pitchMin, pitchMax);
+    }
+
+    /// <summary>
+    /// Apply relative mouse look when CSQC did not consume the motion event and the server has not locked the
+    /// camera with <c>svc_setangle</c> (<paramref name="fixAngle"/>).
+    /// </summary>
+    public static QcVector ApplyMouseLook(
+        QcVector angles, bool consumed, bool fixAngle,
+        float dx, float dy, float sensitivity, float sensitivityScale, float viewZoom,
+        float yawPerCount = 0.022f, float pitchPerCount = 0.022f, float pitchMin = -90, float pitchMax = 90)
+    {
+        if (consumed || fixAngle)
+            return angles;
+        return MouseLook(angles, dx, dy, sensitivity, sensitivityScale, viewZoom, yawPerCount, pitchPerCount, pitchMin, pitchMax);
+    }
+
+    /// <summary>
+    /// Apply gamepad look when the game has focus, CSQC does not own the cursor, and the server has not locked
+    /// the camera with <c>svc_setangle</c> (<paramref name="fixAngle"/>).
+    /// </summary>
+    public static QcVector ApplyPadLook(
+        QcVector angles, bool focus, bool wantsMouseMove, bool fixAngle,
+        float yawDelta, float pitchDelta, float sensitivityScale,
+        float pitchMin = -90, float pitchMax = 90)
+    {
+        if (!focus || wantsMouseMove || fixAngle || (yawDelta == 0f && pitchDelta == 0f))
+            return angles;
+        float scale = float.IsFinite(sensitivityScale) ? sensitivityScale : 1f;
+        float pitch = angles.X + pitchDelta * scale;
+        pitch = pitch >= pitchMin ? (pitch < pitchMax ? pitch : pitchMax) : pitchMin;
+        return new QcVector(pitch, angles.Y + yawDelta * scale, angles.Z);
+    }
 }

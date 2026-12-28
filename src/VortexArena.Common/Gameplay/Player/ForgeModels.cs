@@ -72,4 +72,13 @@ public static class ForgeModels
         string builtin = PathOf(id), pack = PackPrefix + id + ".iqm";
         return IsBuiltin(builtin) ? builtin : IsPack(pack) ? pack : null;
     }
+
+    /// <summary>The console commands that tell a server which character a player chose: a generated one, a stock one
+    /// with its skin, or none. A path that is not one plain word cannot be sent and counts as none.</summary>
+    public static string[] ChoiceCommands(string? model, int skin)
+    {
+        if (IdOf(model) is { } id) return ["forge_model " + id];
+        if (string.IsNullOrEmpty(model) || model.AsSpan().ContainsAny(" \t\r\n\";$\\")) return ["forge_model off"];
+        return ["playerskin " + System.Math.Clamp(skin, 0, 32), "playermodel " + model];
+    }
 }

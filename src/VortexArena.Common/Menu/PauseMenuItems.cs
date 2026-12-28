@@ -58,23 +58,6 @@ public static class PauseMenuItems
         Add(PauseMenuAction.Quit, PauseMenuGroup.Session, "Quit the game");
         return l;
     }
-
-    /// <summary>The votes offered under "Call a vote". <c>Finish</c> ones need a name after them: they are typed out
-    /// in the command prompt for the player to complete.</summary>
-    public static IReadOnlyList<(string Label, string Command, bool Finish)> Votes(bool teamplay)
-    {
-        var l = new List<(string, string, bool)>
-        {
-            ("Restart the map", "vcall restart", false),
-            ("End the match", "vcall endmatch", false),
-            ("Extend match time", "vcall extendmatchtime", false),
-            ("Reduce match time", "vcall reducematchtime", false),
-        };
-        if (teamplay) l.Add(("Shuffle teams", "vcall shuffleteams", false));
-        l.Add(("Change the map...", "vcall gotomap ", true));
-        l.Add(("Kick a player...", "vcall kick ", true));
-        return l;
-    }
 }
 
 /// <summary>What Escape opens during a match: the quick menu, or the whole main menu.</summary>

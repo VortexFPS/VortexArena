@@ -140,6 +140,14 @@ public static class ModelTint
             meshes[i].SetInstanceShaderParameter(PlayerSkinShader.ColormodUniform, colormod);
     }
 
+    /// <summary>Override ONLY the <c>glowmod</c> instance-uniform: the colour of the glow picture, for an entity
+    /// whose body keeps its own colours (a buff relic).</summary>
+    public static void SetGlowmod(IReadOnlyList<MeshInstance3D> meshes, Color glowmod)
+    {
+        for (int i = 0; i < meshes.Count; i++)
+            meshes[i].SetInstanceShaderParameter(PlayerSkinShader.GlowmodUniform, glowmod);
+    }
+
     /// <summary>
     /// Apply a player's team/colormap tint: shirt (high nibble) + pants (low nibble) masks AND the glow
     /// (DP sets glowmod from the pants color — QC <c>weaponentity_glowmod</c>'s fallback). A plain team

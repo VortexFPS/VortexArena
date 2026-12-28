@@ -67,20 +67,20 @@ Measured on an RTX 3080 at 1600 × 900 with four samples of anti-aliasing, these
 
 ### What a decorated map costs
 
-Solarium is an expensive map to decorate, with a wide pool and long views across the whole arena. These are matches with eight bots on an RTX 3080 and a Ryzen 5 3600, Foundry style, measured over the same stretch of play in December 2026. "Before" is the same map and style in the previous version of the generator.
+Solarium is an expensive map to decorate, with a wide pool and long views across the whole arena. These are Linux Release-export matches with eight bots on an RTX 3080 (1,815–1,920 MHz boost clocks, 84–100% GPU load) and a Ryzen 5 3600, Foundry style, measured over 25 seconds of post-load play in late December 2026 (with baked static occluders, PVS culling, and the 4K fragment/water optimizations active). "Before" is the same map and style in the previous version of the generator.
 
 | Solarium · Foundry | 2560 × 1440 | 3840 × 2160 | Against before, 4K |
 |---|---:|---:|---:|
 | Before | 159 fps | 88 fps | |
-| Balanced | 321 fps | 180 fps | 2.0 × |
-| Balanced, resolution scaling at 75 % | not measured | 241 fps | 2.7 × |
-| Fast | 464 fps | 250 fps | 2.8 × |
-| Fast, resolution scaling at 75 % | 550 fps | 322 fps | 3.7 × |
-| The map without any decoration | 673 fps | 399 fps | 4.5 × |
+| Balanced | 357 fps | 209 fps *(206–211 across two runs; 4.5–4.7 ms GPU)* | 2.4 × |
+| Balanced, resolution scaling at 75 % (FSR 1) | not measured | 267 fps *(3.6 ms GPU; 197 fps with default FSR 2.2)* | 3.0 × |
+| Fast | 483 fps | 260 fps *(3.9 ms GPU)* | 3.0 × |
+| Fast, resolution scaling at 75 % (FSR 1) | not measured | 413 fps *(2.1 ms GPU; 244 fps with default FSR 2.2)* | 4.7 × |
+| The map without any decoration | 584 fps | 387 fps *(2.2 ms GPU)* | 4.4 × |
 
-Runs of one build differ by up to 15 percent. The last row is the ceiling: players, weapons, items, the head-up display and the map's own geometry take that long whatever the decoration does. Resolution scaling is a player's setting (Settings → Video, or `r_viewscale`). It draws the world at a lower resolution and enlarges it, and leaves the head-up display sharp. The lighting preset belongs to the map.
+Runs of one build differ by up to 15 percent. The last row is the ceiling: players, weapons, items, the head-up display and the map's own geometry take that long whatever the decoration does. Resolution scaling is a player's setting (Settings → Video, or `r_viewscale` + `r_upscaler`). It draws the world at a lower resolution and enlarges it, and leaves the head-up display sharp; at 4K on an RTX 3080, FSR 1 (`r_upscaler 1`) delivers full scaling gains (`267` / `413` fps), whereas default FSR 2.2 (`r_upscaler 2`) adds ~1.2–2.0 ms of temporal reconstruction overhead that offsets 75 % scaling. The lighting preset belongs to the map.
 
-At 4K a frame of Balanced takes 5.6 ms and a frame of Fast 4.0 ms. Taking one part away at a time from the same view shows where that goes:
+At 4K a Release frame of Balanced takes ~4.8 ms (~4.5–4.7 ms GPU, down from 5.6 ms prior to the 4K shader/water and baked-folding passes) and a frame of Fast takes ~3.9 ms. Earlier ablation of one part at a time from the same view showed where the 5.6 ms / 4.0 ms baseline went:
 
 | Without | Balanced | Fast |
 |---|---:|---:|
@@ -96,7 +96,8 @@ What brought the cost down, in the order of what it saved:
 - **Rooms out of sight are not drawn.** A map compiled with a visibility table knows which rooms can see each other. Decorated maps used to ignore the table, because their world is rebuilt from brushes. `r_pvs_cull` now covers them too.
 - **Each surface compiles the shader it needs.** One shader paints every surface of every style, and each pixel used to walk through its switches. [`EditorDecorShader.Specialise`](../game/decor/EditorDecorShader.Exact.cs) writes the settled switches of a material into its text — including per-pattern `paving`, compile-time dead-fetch guards (`full_material_cover`, `has_normal_map`, `has_glow_map`), and `surface_attributes`-gated support/pipe paths — so the compiler removes unused branches and lowers 4K register pressure.
 - **Lean 4K fragment shading and water passes.** Profiling 4K Balanced Solarium (`3840 × 2160` internal, 4× MSAA on RTX 3080) showed `Render Opaque Pass` accounted for ~55% of the GPU frame (`3.60 ms` of `6.92 ms` at P0, while all four sun shadow cascades took `0.27 ms`). Replacing 8-corner ALU 3D value noise with a 64³ L1-cached hardware-trilinear `ImageTexture3D` volume (`noise_vol`), unrolling the triangular material lattice into warp-coherent 1/2/3-tap paths with a zero-parallax `decor_material_flat` path for paved floors/ceilings, skipping dead base-texture fetches when `full_material_cover` holds, filtering `decor_radiance` probes per material AABB, and caching water caustics + scalar depth unprojection (`depth_z`) in [`VmapLiquids.Shaders.cs`](../game/vmap/VmapLiquids.Shaders.cs) cut 4K Balanced Solarium `Render Opaque Pass` from `3.60 ms` to `1.82–1.90 ms` (-47%), water transparent pass from `0.56 ms` to `0.34 ms` (-39%), and 120-frame median GPU time from `6.84 ms` to `4.64 ms` (-32%).
-- **A baked surface does no lighting at runtime.** With nothing live in reach it leaves out the engine's light loop.
+- **A baked surface does no live specular or bump when out of light range.** On Fast, every surface sets `baked_light` and skips live specular and bump. On Balanced runtime matches, [`DecorRoomLight.MaterialReceivesLiveWorldLight`](../src/VortexArena.Decor/DecorRoomLight.cs) also folds `baked_light` per material for shaded indoor surfaces and spatial kit cells outside the reach of both the directional sun and every world-affecting local theme light (including spotlight emission-plane checks), skipping `decor_bump` and Forward+ GGX specular while preserving baked irradiance, `own_ambient`, and `decor_radiance` reflections (36/133 materials folded on Solarium Foundry, visual diff `MAE = 0.11 / 255`).
+- **Original-lit decorated maps cap live world-affecting theme lights.** Because Legacy lighting already bakes room fixture irradiance into `decor_lighting_tex`, runtime matches cap live theme `OmniLight3D` nodes to 8 total (`LegacyRuntimeMaxDynamicLights`) with at most 4 illuminating world geometry (`LegacyRuntimeMaxWorldLights`, excess lights culled off `EditorLighting.WorldLayers` so they still light players and items) and tighter 1,200–1,800 unit distance fade.
 - **Effects that did not show were removed from Balanced.** Screen-space reflections, blended cascades and the wide lamp shadow remain on High.
 
 `DecorReview.tscn` with `cost` prints the second table for any map and style.

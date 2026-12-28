@@ -92,19 +92,26 @@ public static class BotDanger
         if (Api.Services is null)
             return false;
         var list = _hurtScratch ??= new System.Collections.Generic.List<Entity>(8);
-        Api.Entities.FindByClass("trigger_hurt", list);
-        for (int i = 0; i < list.Count; i++)
+        try
         {
-            Entity e = list[i];
-            if (e.IsFreed) continue;
-            if (e.AbsMin == e.AbsMax) continue; // unlinked/degenerate volume
-            // QC tracebox_hits_box(start, mins, maxs, end, absmin, absmax)
-            //   = trace_hits_box(start, end, absmin - maxs, absmax - mins)
-            // (Minkowski-expand the trigger box by our own box, then do a swept-ray-vs-box slab test).
-            if (TraceHitsBox(start, end, e.AbsMin - maxs, e.AbsMax - mins))
-                return true;
+            Api.Entities.FindByClass("trigger_hurt", list);
+            for (int i = 0; i < list.Count; i++)
+            {
+                Entity e = list[i];
+                if (e.IsFreed) continue;
+                if (e.AbsMin == e.AbsMax) continue; // unlinked/degenerate volume
+                // QC tracebox_hits_box(start, mins, maxs, end, absmin, absmax)
+                //   = trace_hits_box(start, end, absmin - maxs, absmax - mins)
+                // (Minkowski-expand the trigger box by our own box, then do a swept-ray-vs-box slab test).
+                if (TraceHitsBox(start, end, e.AbsMin - maxs, e.AbsMax - mins))
+                    return true;
+            }
+            return false;
         }
-        return false;
+        finally
+        {
+            list.Clear();
+        }
     }
 
     /// <summary>

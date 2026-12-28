@@ -1045,6 +1045,8 @@ public sealed partial class EditorLighting : Node3D
         SunColor = light.LightColor;
         SunEnergy = light.LightEnergy;
 
+        if (!Baking)
+            Client.ShadowSettings.EnsureDirectionalShadowAtlas();
         _sun = light;
         AddChild(light);
     }

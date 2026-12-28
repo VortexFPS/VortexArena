@@ -50,17 +50,29 @@ public sealed partial class DecorRenderer
         foreach (var mat in _surfaceMaterials) mat.SetShaderParameter("own_ambient_light", light);
     }
 
-    /// <summary>Tells a surface how this map's lighting reaches it.</summary>
-    private void LightSurface(ShaderMaterial mat)
+    /// <summary>Tells a surface how this map's lighting reaches it. Returns true when folded to baked-only shading.</summary>
+    private bool LightSurface(ShaderMaterial mat)
     {
         ReflectSurroundings(mat);
-        if (!Enhanced || !EnhancedShadows.Forward || _lightingConfig.PreserveOriginalMapLights) return;
+        if (!Enhanced || !EnhancedShadows.Forward || _lightingConfig.PreserveOriginalMapLights) return false;
         // Fast: with every light in the bake there is no highlight for the grain of a surface to move,
-        // and the room is not mirrored in it.
-        if (!MirrorsRooms(_mapLighting)) mat.SetShaderParameter("baked_light", _mapLighting.Shadows == 0);
-        if (!OwnAmbient) return;
+        // and the room is not mirrored in it. Balanced: also fold materials outside the reach of live
+        // world-affecting theme lights and the sun, skipping per-pixel bump and GGX specular while keeping
+        // baked irradiance, own_ambient, and decor_radiance room reflections intact.
+        bool bakedOnly;
+        if (!MirrorsRooms(_mapLighting))
+            bakedOnly = _mapLighting.Shadows == 0;
+        else if (!_editable && OwnAmbient && _materialBounds.TryGetValue(mat, out var bounds))
+            bakedOnly = !DecorRoomLight.MaterialReceivesLiveWorldLight(
+                _picture.DirectSun && _picture.SunlitMaterials.Contains(mat),
+                bounds.Min, bounds.Max, _picture.WorldLiveLights);
+        else
+            bakedOnly = false;
+        mat.SetShaderParameter("baked_light", bakedOnly);
+        if (!OwnAmbient) return bakedOnly;
         mat.SetShaderParameter("own_ambient", true);
         mat.SetShaderParameter("own_ambient_light", AmbientLight());
+        return bakedOnly;
     }
 
     private void ReflectSurroundings(ShaderMaterial mat)
@@ -181,7 +193,7 @@ public sealed partial class DecorRenderer
         {
             Name = "MachineLight", Position = origin, LightColor = tint,
             LightSpecular = .33f, LightEnergy = 1.68f, LightVolumetricFogEnergy = 9,
-            SpotRange = Math.Clamp(origin.DistanceTo(target)*2.42f,420,800),
+            SpotRange = DecorRoomLight.MachineLightRange(lamp),
             SpotAngle = 36, SpotAngleAttenuation = .86f, SpotAttenuation = .11f,
             ShadowEnabled = true, ShadowNormalBias = .6f, ShadowBias = .037f,
             ShadowBlur = 1.37f, LightSize = _mapLighting.Quality > 1 ? 3 : 0
@@ -215,8 +227,9 @@ public sealed partial class DecorRenderer
         GD.Print($"[MapLighting] Machine light from {lamp.Origin} to {lamp.Target}");
     }
 
-    private bool ProjectWindow(DecorWindowCast cast, IReadOnlyList<DecorSkinBatch> skins)
+    private bool ProjectWindow(DecorWindowCast cast, IReadOnlyList<DecorSkinBatch> skins, out System.Numerics.Vector3 spotDirQuake)
     {
+        spotDirQuake = System.Numerics.Vector3.Zero;
         bool volcanic = _solution?.Joinery is "infernal", highland = _solution?.Joinery is "stone_keep" or "elder_runic";
         if (!EnhancedShadows.Forward ||
             LoadSurface(cast.Foliage ? "conservatory" : volcanic ? "caldera" : highland ? Valley : "vespers") is not { } image)
@@ -242,6 +255,7 @@ public sealed partial class DecorRenderer
         _lightsRoot!.AddChild(spot);
         var direction = WindowDirection(cast,skins);
         spot.LookAt(spot.GlobalPosition + direction,Vector3.Up);
+        spotDirQuake = new System.Numerics.Vector3(direction.X, -direction.Z, direction.Y);
         var tint = cast.Foliage ? new Vector3(1.24f,1.03f,.57f)
             : volcanic ? new Vector3(1.16f,.57f,.21f) : highland ? new Vector3(.93f,.88f,.78f) : new Vector3(.89f,.52f,1.26f);
         LocalAir(spot.Position,direction, Math.Clamp(cast.Radius*.116f,52,120),cast.Radius*.49f,

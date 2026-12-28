@@ -252,5 +252,6 @@ public static class DpBitmapFont
         foreach (FontFile face in faces) fallbacks.Add(face);
         font.Fallbacks = fallbacks;
         GC.KeepAlive(fallbacks);   // see EngineCollections
+        font.EmitChanged();
     }
 }

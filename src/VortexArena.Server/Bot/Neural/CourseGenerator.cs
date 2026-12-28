@@ -119,6 +119,12 @@ public static class CourseGenerator
 
         /// <summary>Exact per-lane world AABB bounds (brushes, entities, warpzones) paired 1:1 with <see cref="LaneSpawns"/>.</summary>
         public List<(Vector3 Mins, Vector3 Maxs)> LaneBounds = new();
+
+        /// <summary>True when generated as a Wave 15 dedicated speed drill fixture (<c>bot_neural_speed_drills=1</c>).</summary>
+        public bool IsSpeedDrill;
+
+        /// <summary>Validated reference completion time (seconds) for speed-drill reward shaping (0 when unset).</summary>
+        public float ValidatedReferenceTime;
     }
 
     private const float FloorTop = 0f;
@@ -140,6 +146,102 @@ public static class CourseGenerator
             Stage.TrickJumps => TrickJumps(rng),
             _ => Flat(rng),
         };
+    }
+
+    /// <summary>
+    /// Wave 15 dedicated generated speed drill fixtures for designated S1/S2 hosts (<c>bot_neural_speed_drills=1</c>):
+    /// deterministic 6,144 and 8,192 qu straight runways (clear widths 768 and 1,024 qu, mirrored headings, ordinary
+    /// floor material) and gentle-bend corridors with validated turn signs.
+    /// </summary>
+    public static Course GenerateSpeedDrill(Stage stage, int seed)
+    {
+        var rng = new Random(seed);
+        bool gentleBend = stage == Stage.Corridor && rng.Next(2) == 1;
+        return gentleBend ? SpeedDrillGentleBendCorridor(rng) : SpeedDrillStraightRunway(rng);
+    }
+
+    private static Course SpeedDrillStraightRunway(Random rng)
+    {
+        var c = new Course { IsSpeedDrill = true };
+        var world = new CollisionWorld();
+
+        float length = rng.Next(2) == 0 ? 6144f : 8192f;
+        float width = rng.Next(2) == 0 ? 768f : 1024f;
+        float halfW = width * 0.5f;
+        int rotation = rng.Next(4); // mirrored headings: +X, +Y, -X, -Y
+
+        float x0, y0, x1, y1;
+        Vector3 spawn, target;
+        switch (rotation)
+        {
+            case 0: // +X
+                x0 = 0f; x1 = length; y0 = -halfW; y1 = halfW;
+                spawn = new Vector3(256f, 0f, FloorTop + 26f);
+                target = new Vector3(length - 256f, 0f, FloorTop + 26f);
+                break;
+            case 1: // -X
+                x0 = -length; x1 = 0f; y0 = -halfW; y1 = halfW;
+                spawn = new Vector3(-256f, 0f, FloorTop + 26f);
+                target = new Vector3(-length + 256f, 0f, FloorTop + 26f);
+                break;
+            case 2: // +Y
+                x0 = -halfW; x1 = halfW; y0 = 0f; y1 = length;
+                spawn = new Vector3(0f, 256f, FloorTop + 26f);
+                target = new Vector3(0f, length - 256f, FloorTop + 26f);
+                break;
+            default: // -Y
+                x0 = -halfW; x1 = halfW; y0 = -length; y1 = 0f;
+                spawn = new Vector3(0f, -256f, FloorTop + 26f);
+                target = new Vector3(0f, -length + 256f, FloorTop + 26f);
+                break;
+        }
+
+        AddSlab(world, x0, y0, x1, y1, FloorTop);
+        AddPerimeter(world, x0, y0, x1, y1);
+        world.BuildGrid();
+        c.World = world;
+        c.Spawn = spawn;
+        c.Target = target;
+        c.ValidatedReferenceTime = (target - spawn).Length() / 480f;
+        return c;
+    }
+
+    private static Course SpeedDrillGentleBendCorridor(Random rng)
+    {
+        var c = new Course { IsSpeedDrill = true };
+        var world = new CollisionWorld();
+
+        float totalLength = rng.Next(2) == 0 ? 6144f : 8192f;
+        float width = rng.Next(2) == 0 ? 768f : 1024f;
+        int turnSign = rng.Next(2) == 0 ? 1 : -1; // mirrored left/right gentle bends
+        float heading = rng.Next(4) * (MathF.PI * 0.5f);
+
+        const int segments = 3;
+        float segLen = totalLength / segments;
+        float bendRad = turnSign * (14f * MathF.PI / 180f); // gentle 14-degree validated bend per joint (< 25 deg cap)
+
+        Vector3 cursor = new(0f, 0f, FloorTop);
+        Vector3 initDir = new(MathF.Cos(heading), MathF.Sin(heading), 0f);
+        c.Spawn = cursor + initDir * 192f + new Vector3(0f, 0f, 26f);
+
+        float walkedLength = 0f;
+        for (int i = 0; i < segments; i++)
+        {
+            if (i > 0)
+                heading += bendRad;
+            Vector3 dir = new(MathF.Cos(heading), MathF.Sin(heading), 0f);
+            Vector3 end = cursor + dir * segLen;
+            AddCorridorSegment(world, cursor, end, width);
+            walkedLength += segLen;
+            cursor = end;
+        }
+
+        Vector3 finalDir = new(MathF.Cos(heading), MathF.Sin(heading), 0f);
+        c.Target = cursor - finalDir * 192f + new Vector3(0f, 0f, 26f);
+        world.BuildGrid();
+        c.World = world;
+        c.ValidatedReferenceTime = MathF.Max(1f, walkedLength - 384f) / 460f;
+        return c;
     }
 
     /// <summary>

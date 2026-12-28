@@ -131,7 +131,9 @@ public sealed class Hagar : Weapon
             // QC wr_think: W_Hagar_Attack2_Load(...) "must always run each frame". The driver calls
             // WrThink(Primary) every tick (the per-tick upkeep path) with the held buttons recorded on the
             // slot state, so the loadable-secondary charge machine runs here — it reads ATCK/ATCK2 itself.
-            if (loadableSecondary)
+            // A requested switch during WS_INUSE is deferred; keep charging the held Hagar.
+            // Once the actual drop begins, do not start a new charge on the outgoing slot.
+            if (loadableSecondary && actor.WeaponState(slot).State is not (WeaponFireState.Drop or WeaponFireState.Clear))
                 AttackLoad(actor, slot);
 
             // QC: the primary only fires while NOT loading / awaiting reset (the hagar_load / hagar_loadblock
@@ -164,8 +166,10 @@ public sealed class Hagar : Weapon
     // Both modes lead at the primary projectile speed (matching the QC bot_aim call).
     public override float BotAimShotSpeed(float defaultSpeed) => Primary.Speed;
 
+    // QC primary and non-loading secondary schedule their fire frame for the refire duration.
+    // The loaded salvo has its own load_animtime, passed directly to CommitAttack.
     public override float RefireFor(FireMode fire) => fire == FireMode.Secondary ? Secondary.Refire : Primary.Refire;
-    public override float AnimtimeFor(FireMode fire) => fire == FireMode.Secondary ? Secondary.Refire : 0f;
+    public override float AnimtimeFor(FireMode fire) => RefireFor(fire);
 
     private EntityTouch? _priExplodeTouch, _bounceTouch, _secSalvoExplodeTouch;
     private EntityThink? _priExplodeThink, _secBounceExplodeThink, _secSalvoExplodeThink;
@@ -324,6 +328,10 @@ public sealed class Hagar : Weapon
                 {
                     TakeReserveAmmo(actor, Secondary.Ammo); // W_DecreaseAmmo
                     st.State = WeaponFireState.InUse;
+                    // Cancel any pending primary W_Ready callback so it cannot flip the slot back to Ready
+                    // mid-charge and let an outstanding switch prematurely release the salvo via WrGoneThink.
+                    st.WeaponThink = null;
+                    st.WeaponNextThink = 0f;
                     ++st.HagarLoad;
                     // SND_HAGAR_LOAD per-rocket tick (VOL_BASE*0.8 — "too loud according to most"), CH_WEAPON_B.
                     Api.Sound.Play(actor, SoundChannel.WeaponAuto, "weapons/hagar_load.wav", SoundLevels.VolBase * 0.8f, SoundLevels.AttenNorm);
@@ -385,9 +393,7 @@ public sealed class Hagar : Weapon
         // QC weapon_prepareattack_do(actor, weaponentity, true, refire): commit the alt-fire — drop the spawn
         // shield, mark WS_INUSE, and advance the shared refire timer (the load already paid the ammo per rocket
         // during charging, so no ammo is taken here).
-        st.State = WeaponFireState.InUse;
-        if (actor.SpawnShieldExpire > Api.Clock.Time)
-            actor.SpawnShieldExpire = 0f;
+        CommitAttack(actor, slot, FireMode.Secondary, Secondary.Refire, Secondary.LoadAnimtime);
 
         QMath.AngleVectors(actor.Angles, out Vector3 forward, out Vector3 right, out Vector3 up);
         ShotInfo shot = WeaponFiring.SetupShot(actor, forward, recoil: 2f);
@@ -432,14 +438,6 @@ public sealed class Hagar : Weapon
 
         // QC: schedule WFRAME_FIRE2 for load_animtime then w_ready, set hagar_loadstep = time + refire*rate, clear load.
         float rate = WeaponRateFactor(actor);
-        st.FireAnimFrame = WFrameFire2;
-        st.AttackFinished = Api.Clock.Time + Secondary.Refire * rate;
-        WeaponFireDriver.ScheduleThink(st, Secondary.LoadAnimtime * rate, static (pl, sl) =>
-        {
-            WeaponSlotState s2 = pl.WeaponState(sl);
-            if (s2.State == WeaponFireState.InUse)
-                s2.State = WeaponFireState.Ready;
-        });
         st.HagarLoadStep = Api.Clock.Time + Secondary.Refire * rate;
         st.HagarLoad = 0;
     }

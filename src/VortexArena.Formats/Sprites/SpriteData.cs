@@ -59,6 +59,21 @@ public sealed class SpriteData
     /// </summary>
     public SpriteScene[] Scenes { get; init; } = Array.Empty<SpriteScene>();
 
+    /// <summary>
+    /// The picture (an index into <see cref="Frames"/>) an entity's <c>.frame</c> shows at <paramref name="time"/>
+    /// seconds. A <c>.frame</c> the sprite does not have shows its first slot, as DarkPlaces does.
+    /// </summary>
+    public int PoseFor(float frame, double time)
+    {
+        if (Scenes.Length == 0)
+            return 0;
+        SpriteScene scene = Scenes[frame >= 0f && frame < Scenes.Length ? (int)frame : 0];
+        if (scene.FrameCount <= 1 || !(scene.FrameRate > 0f) || !float.IsFinite(scene.FrameRate) || !double.IsFinite(time))
+            return scene.FirstFrame;
+        long step = (long)Math.Floor(time * scene.FrameRate) % scene.FrameCount;
+        return scene.FirstFrame + (int)(step < 0 ? step + scene.FrameCount : step);
+    }
+
     /// <summary>The header's <c>synctype</c> (0 synchronised, 1 random); 0 for sp2.</summary>
     public int SyncType { get; init; }
 

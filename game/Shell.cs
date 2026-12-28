@@ -57,6 +57,9 @@ public partial class Shell : Node
     public string? MenuStageCaptureDir { get; set; }
     public string? MenuStageDefFile { get; set; }
 
+    /// <summary>CLI <c>--capture-map-media</c>: take a map's pictures and quit.</summary>
+    public MapMediaCapturer? BootMapMedia { get; set; }
+
     /// <summary>The gametype short code to boot <see cref="BootMap"/> with (drives the per-gametype map-entity
     /// filter — which conditional walls appear). Defaults to Deathmatch.</summary>
     public string BootGametype { get; set; } = "dm";
@@ -162,6 +165,7 @@ public partial class Shell : Node
     private CanvasLayer? _loadingLayer;
     private LoadingScreen? _loadingScreen;
     private Game.Hud.ChatPrompt _chatPrompt = null!;   // [#46] the messagemode chat input line
+    private Client.ScreenshotService? _screenshots;
 
     /// <summary>[#46] <c>messagemode</c>/<c>messagemode2</c>: open the chat prompt (in a match only — at the
     /// menu there is nobody to talk to; print the standard hint instead, like other match-only commands).</summary>
@@ -343,6 +347,8 @@ public partial class Shell : Node
             IsHosting = () => _netGame?.ServerWorld is not null || _legacyGame is { IsLocal: true, Ended: false },
             RconTargetResolver = ResolveRconTarget,
             IsPlayingLegacyDemo = () => _legacyGame?.DemoPath is { Length: > 0 },
+            LiveStats = () => _netGame?.GetConsoleLiveStats() ?? _legacyGame?.GetConsoleLiveStats()
+                ?? VortexArena.Engine.Console.ConsoleLiveStats.None,
             AnswerNamePrompt = allow =>
             {
                 if (_menu?.Current is not DialogUid2Name prompt || !prompt.IsVisibleInTree())
@@ -420,7 +426,7 @@ public partial class Shell : Node
         AddChild(chatLayer);
         VortexArena.Game.Client.CanvasLayerDetach.SetActive(chatLayer, false);
         _chatPrompt = new Game.Hud.ChatPrompt { Name = "ChatPrompt" };
-        _chatPrompt.AnchorProvider = vp => _netGame?.GetChatPromptAnchor(vp) ?? Game.Hud.ChatPanel.ComputeFallbackPromptRect(vp);
+        _chatPrompt.AnchorProvider = vp => _netGame?.GetChatPromptAnchor(vp) ?? _legacyGame?.GetChatPromptAnchor(vp) ?? Game.Hud.ChatPanel.ComputeFallbackPromptRect(vp);
         _chatPrompt.PlayerNamesProvider = () => _netGame?.GetChatPlayerNames() ?? _legacyGame?.GetChatPlayerNames() ?? Array.Empty<string>();
         _chatPrompt.LocalNameProvider = () => _netGame?.ChatLocalName ?? _legacyGame?.ChatLocalName ?? ResolvePlayerName();
         _chatPrompt.Submit = line =>
@@ -446,8 +452,25 @@ public partial class Shell : Node
         // reach it — and, being a registered command, it's caught client-side before the server router (never
         // forwarded, like DP). The cvar defaults were seeded above by ClientSettings.ApplyAll.
         var screenshots = new Client.ScreenshotService { Name = "ScreenshotService" };
+        screenshots.MetadataProvider = () => _netGame?.GetScreenshotCommentMetadata()
+            ?? new VortexArena.Engine.Console.ScreenshotCommentMetadata("", DateTime.UtcNow);
+        _screenshots = screenshots;
         AddChild(screenshots);
         screenshots.RegisterCommand(MenuState.Interp!, MenuState.Cvars);
+
+        // Live match context + console helpers for quiet hitch logging & profiler snapshots.
+        Client.FrameProfiler.MatchContextProvider = () => _netGame?.GetHitchMatchContext() ?? default;
+        MenuState.Interp!.RegisterCommand("prof_hitch_flush", _ => Client.FrameProfiler.Instance?.FlushLogsNow(),
+            "flush the quiet hitch JSONL logs and session profiler files to disk immediately");
+        MenuState.Interp!.RegisterCommand("prof_snapshot", _ => Client.FrameProfiler.Instance?.CaptureSnapshotNow(),
+            "capture an immediate frame profiler snapshot into the session log");
+
+        MenuState.Interp!.RegisterCommand("map_camera_save", a => MapCameraReply(_netGame?.SaveMapCamera(a)),
+            "map_camera_save [label] [hero] - save this view as one of the map's cameras in your own maps/cameras/<map>.json; the same label again moves it, 'hero' makes it the preview shot");
+        MenuState.Interp!.RegisterCommand("map_camera_next", a => MapCameraReply(_netGame?.NextMapCamera(a)),
+            "map_camera_next [id] - while spectating nobody, go to the next of the map's cameras or to a named one");
+        MenuState.Interp!.RegisterCommand("map_camera_list", _ => MapCameraReply(_netGame?.ListMapCameras()),
+            "list the map's cameras");
 
         // Editable-map-format commands (vmap_import/_info/_list): local authoring actions, so they register
         // client-side on the shared interpreter and never route to the server. The asset system is passed so a
@@ -582,6 +605,11 @@ public partial class Shell : Node
             StartModelViewer(BootModel!);                   // --model: no-net player-model viewer (visual QA)
         else if (CheckModels)
             GetTree().Quit(Loaders.Models.ModelMeshCheck.Run(MenuState.Vfs));
+        else if (BootMapMedia is not null)
+        {
+            _menu.Visible = false;
+            AddChild(BootMapMedia);
+        }
         else if (!string.IsNullOrWhiteSpace(BootMenuStage))
             StartMenuStage(BootMenuStage!);                 // --menu-stage: the menu's frozen battle scene (prototype)
         else if (!string.IsNullOrWhiteSpace(DebugScreen))
@@ -606,7 +634,7 @@ public partial class Shell : Node
 
     /// <summary>Nothing on the command line opens a match, a tool or a window of its own: what comes up is the main menu.</summary>
     private bool BootsIntoMenu =>
-        !IsUnattended && !BootHost && !BootLegacyMenu && !CheckModels
+        !IsUnattended && !BootHost && !BootLegacyMenu && !CheckModels && BootMapMedia is null
         && (string.IsNullOrWhiteSpace(DebugScreen) || DebugScreen.StartsWith("vortex:") && !DebugScreen.StartsWith("vortex:forge"))
         && string.IsNullOrWhiteSpace(PlayDemoPath) && string.IsNullOrWhiteSpace(ConnectAddress) && string.IsNullOrWhiteSpace(LegacyConnectAddress)
         && string.IsNullOrWhiteSpace(BootLegacyDemo) && string.IsNullOrWhiteSpace(BootLegacyMap) && string.IsNullOrWhiteSpace(BootMap)
@@ -684,7 +712,7 @@ public partial class Shell : Node
             "incompatible" => new DialogIncompatibleServer("^3Example ^7Xonotic Server", "192.0.2.10:26000"),
             // Reached at runtime only on a failed connect (reject/drop/timeout), so it needs its own id to inspect.
             "connfailed" => new DialogConnectionFailed("192.0.2.10:26000", "Couldn't connect to the server."),
-            "teamselect" => new DialogTeamSelect(),
+            "teamselect" => Menu.Vortex.VxTeamSelect.Create(),
             "firstrun" => new DialogFirstRun(),
             "tos" => new DialogTermsOfService(),
             "welcome" => new DialogWelcome(),
@@ -805,11 +833,17 @@ public partial class Shell : Node
         };
         // QC gamestatus & (GAME_ISSERVER|GAME_CONNECTED): drives the Leave-match button's disabled state.
         MenuCommand.InMatch = () => MatchRunning;
+        // A legacy server's program sets _teams_available; a native match has it from the networked scoreboard.
+        MenuCommand.TeamsAvailable = () => _legacyGame is { } legacy
+            ? legacy.TeamsAvailableMask
+            : _netGame?.MatchSnapshot().TeamMask ?? 0;
+        MenuCommand.Match = () => _netGame?.MatchSnapshot() ?? _legacyGame?.MatchSnapshot();
         MenuCommand.IsSpectating = () => _netGame?.IsSpectating ?? _legacyGame?.IsSpectating ?? false;
         MenuCommand.IsTeamplay = () => _netGame?.IsTeamplay ?? _legacyGame?.IsTeamplay ?? false;
         MenuCommand.IsWarmup = () => _netGame?.IsWarmup ?? _legacyGame?.IsWarmup ?? false;
         MenuCommand.IsRecording = () => _netGame?.IsRecording ?? _legacyGame?.DemoPath is { Length: > 0 };
         MenuCommand.MatchInfo = () => _netGame?.MatchInfo ?? _legacyGame?.MatchInfo ?? ("", "", "");
+        MenuCommand.Votes = () => _netGame is { } native ? native.Votes : _legacyGame?.Votes;
         MenuCommand.BotStatus = () => _netGame?.ServerWorld?.NeuralStatus;
         MenuCommand.RefreshBotPolicy = () => _netGame?.ServerWorld?.RequestPolicyRefresh();
         MenuCommand._reaches = () => _legacyGame is { } stock ? stock.SettingReaches : null;
@@ -947,8 +981,11 @@ public partial class Shell : Node
         MultiplayerScreen.LegacyConnectRequested = null;
         MenuCommand.BotStatus = null;
         MenuCommand.RefreshBotPolicy = null;
+        MenuCommand.TeamsAvailable = null;
         MenuCommand.IsSpectating = MenuCommand.IsTeamplay = MenuCommand.IsWarmup = MenuCommand.IsRecording = null;
         MenuCommand.MatchInfo = null;
+        MenuCommand.Match = null;
+        MenuCommand.Votes = null;
         Menu.Vortex.ProfilePage.OnLegacyServer = null;
         Menu.Vortex.ProfilePage.LegacyIdentity = null;
         Menu.Stage.MenuStageHost.Shutdown();
@@ -956,6 +993,7 @@ public partial class Shell : Node
         // Release static GPU caches cleanly before Godot's ObjectDB exit audit.
         Client.DpDynamicLightBuffer.ReleaseStaticResources();
         Client.PlayerModel.DrainSkeletonPool();
+        Client.WearCache.ReleaseStaticResources();
         Loaders.WorldMegaBatch.ReleaseStaticResources();
         Vmap.EditorWorldMegaBatch.ReleaseStaticResources();
         Client.DisplayFramebuffer.ReleaseStaticResources();
@@ -1027,6 +1065,12 @@ public partial class Shell : Node
         // In-match Escape ownership, highest priority first — each acts on the RELEASE edge (the only edge that
         // reliably arrives while the mouse is captured, per the note above). Without these, cancelling the chat
         // prompt or pressing Escape in the HUD editor leaked to the generic pause menu instead:
+        //   0. the screenshot comment prompt cancels cleanly without opening the pause menu;
+        if (Client.ScreenshotCommentPrompt.IsOpen)
+        {
+            _screenshots?.CancelCommentPrompt();
+            return;
+        }
         //   1. the chat prompt cancels (it deliberately does NOT consume Escape, so both edges reach here);
         if (Game.Hud.ChatPrompt.IsOpen)
         {
@@ -1265,7 +1309,8 @@ public partial class Shell : Node
 
     private void SyncAutoPause()
     {
-        bool cantAct = _paused || ConsoleState.IsOpen || Game.Hud.ChatPrompt.IsOpen || !_windowFocused;
+        bool cantAct = _paused || ConsoleState.IsOpen || Game.Hud.ChatPrompt.IsOpen
+            || Client.ScreenshotCommentPrompt.IsOpen || !_windowFocused;
         if (!cantAct && !s_treePaused)
             return;
         bool eligible = MatchRunning
@@ -1318,6 +1363,13 @@ public partial class Shell : Node
         // picked up even without a discrete edge — e.g. a remote joins while the host sits in the menu → release
         // the pause so they aren't frozen. Shell is ProcessModeEnum.Always, so this runs even while paused.
         SyncAutoPause();
+    }
+
+    private void MapCameraReply(string? text)
+    {
+        text ??= "no match is running";
+        if (_console is { } console) console.Print(text);
+        else GD.Print(text);
     }
 
     /// <summary>True while a networked match (<see cref="VortexArena.Game.Net.NetGame"/> — listen server or
@@ -1539,9 +1591,10 @@ public partial class Shell : Node
             ProcessMode = ProcessModeEnum.Always, // the hosted replay server keeps ticking under the pause menu
         };
         // ConfigureReplay reads the demo header (map/gametype) up front and refuses an unreadable file —
-        // return to the menu instead of booting a broken session.
+        // return to the menu instead of booting a broken session. Reuse MenuState.SharedAssets so replays
+        // never duplicate ~1.8 GB of weapon/player/map textures into a throwaway AssetLoader.
         if (!net.ConfigureReplay(VortexArena.Game.Net.NetGame.ResolveDemoPath(demoPath),
-                ResolvePlayerName(), MenuState.Vfs, MenuState.Cvars))
+                ResolvePlayerName(), MenuState.Vfs, MenuState.Cvars, MenuState.SharedAssets))
         {
             net.QueueFree();
             ReturnToMainMenu();
@@ -1684,7 +1737,8 @@ public partial class Shell : Node
             PlayerCvars = MenuState.Cvars,
             LoadingScreen = _loadingScreen,
             DismissLoadingScreen = DismissLoadingScreen,
-            UiHasFocus = () => _paused || _menu.IsOpen || Game.Hud.ChatPrompt.IsOpen || _legacyMenu is { HasKeys: true },
+            UiHasFocus = () => _paused || _menu.IsOpen || Game.Hud.ChatPrompt.IsOpen
+                || Client.ScreenshotCommentPrompt.IsOpen || _legacyMenu is { HasKeys: true },
             ToggleMenu = HandleToggleMenu,
             // Started from Xonotic's own menu: the session runs on that menu's console (null otherwise).
             Menu = _legacyMenu,
@@ -1698,6 +1752,16 @@ public partial class Shell : Node
             MapCommand = HandleLegacyMapCommand,
             // A level change (match end, vote, changelevel) puts the loading screen back up.
             ShowLoadingScreen = map => { ShowLoadingScreen(map, cancel: "Leave the match"); return _loadingScreen; },
+        };
+        // The standalone Xonotic client has no menu.dat. Route its CSQC Welcome (Join!/Spectate)
+        // and TeamSelect requests to the native dialogs; the original Uid2Name vote stays on the HUD.
+        legacy.NativeMenuCommand = (verb, name, args) =>
+        {
+            if (_legacyGame != legacy) return; // a disconnected session cannot open a late dialog
+            if (verb == "directmenu")
+                OpenMenuDialog(name, args, resumeOnClose: true);
+            else if (verb == "closemenu")
+                CloseMenuDialog(name, args);
         };
         legacy.ConnectionFailed = reason => HandleLegacyConnectionFailed(legacy, reason, address);
         legacy.Disconnected = () =>
@@ -1714,7 +1778,10 @@ public partial class Shell : Node
             }
             ReturnToMainMenu();
         };
-        legacy.ConsolePrint += _console.Print;
+        legacy.ConsolePrint += line => _console.Print(VortexArena.Engine.Console.ChatFormatting.ToConsoleLine(line),
+            VortexArena.Engine.Console.ChatFormatting.ParseMessage(line).IsChatMask
+                ? VortexArena.Common.Diagnostics.ConsoleChannel.Chat
+                : VortexArena.Common.Diagnostics.ConsoleChannel.Legacy);
         _legacyGame = legacy;
 
         await WaitForFramePainted();
@@ -1778,7 +1845,7 @@ public partial class Shell : Node
         {
             Name = "LegacyMenu",
             DataDirectory = dataDir,
-            ConsolePrint = _console.Print,
+            ConsolePrint = line => _console.Print(line, VortexArena.Common.Diagnostics.ConsoleChannel.Legacy),
             ConnectRequested = ConnectToLegacyServer,
             DisconnectRequested = () => { if (_legacyGame is not null) ReturnToMainMenu(); },
             QuitRequested = () => GetTree().Quit(),
@@ -2016,6 +2083,9 @@ public partial class Shell : Node
         ServerEntry? s = Game.Menu.Vortex.VxServers.Known().FirstOrDefault(e => e.Address == address && e.Queried);
         if (s is null) ShowLoadingScreen("", "", address, cancel: "Cancel join");
         else ShowLoadingScreen(s.Map, s.Gametype, Game.Menu.Vortex.VxServers.Name(s), cancel: "Cancel join");
+        if (s is null || _loadingScreen is null) return;
+        _loadingScreen.Ping = s.Ping;
+        if (s.MaxPlayers > 0) _loadingScreen.ServerNote = string.Format(Localization.Tr("{0} of {1} players"), s.Humans, s.MaxPlayers);
     }
 
     /// <summary>Show the loading screen on a high CanvasLayer above the HUD, before a match enters the tree.</summary>
@@ -2056,6 +2126,7 @@ public partial class Shell : Node
     {
         net.RunCommand = MenuState.Interp!.ExecuteLine;
         net.ConsolePrint += _console.Print;
+        net.ConsoleChat += line => _console.Print(line, VortexArena.Common.Diagnostics.ConsoleChannel.Chat);
         net.OnMatchWelcome = (data, show) =>
         {
             if (_netGame != net)

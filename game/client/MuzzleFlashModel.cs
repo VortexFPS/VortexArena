@@ -212,16 +212,38 @@ internal sealed class MuzzleFlashModel
         ApplyMeshFlashMaterial(_reusedMesh, _firstPerson, targetAlpha);
     }
 
-    // Cached additive unshaded materials keyed by (sourceMaterialId, firstPerson, quantizedAlphaBucket) so
-    // live gunshots reuse the exact same Material + Vulkan PSO instead of duplicating a StandardMaterial3D
-    // on every shot and every fade step.
-    private static readonly System.Collections.Generic.Dictionary<(ulong SourceId, bool FirstPerson, int AlphaQ), BaseMaterial3D> s_flashMats = new();
+    // Cached additive unshaded materials weakly keyed by the SOURCE Material object so live gunshots reuse
+    // the exact same Material + Vulkan PSO while private AssetSystems (legacy matches / private replays) never
+    // have their flash materials + textures pinned across sessions.
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<
+        Material,
+        System.Collections.Generic.Dictionary<(bool FirstPerson, int AlphaQ), BaseMaterial3D>> s_flashMats = new();
+
+    internal static void InvalidateMaterialCaches() => s_flashMats.Clear();
+
+    internal static void ForgetMaterial(Material source, System.Collections.Generic.ICollection<Resource>? into = null)
+    {
+        if (!s_flashMats.TryGetValue(source, out var variants))
+            return;
+        s_flashMats.Remove(source);
+        foreach (BaseMaterial3D ov in variants.Values)
+        {
+            if (!GodotObject.IsInstanceValid(ov))
+                continue;
+            if (into is not null)
+                into.Add(ov);
+            else if (ov.GetReferenceCount() <= 1)
+                ov.Dispose();
+        }
+        variants.Clear();
+    }
 
     private static BaseMaterial3D? GetOrCreateFlashMat(Material source, bool firstPerson, float alpha)
     {
         int alphaQ = System.Math.Clamp((int)MathF.Round(alpha * 100f), 0, 100);
-        var key = (source.GetInstanceId(), firstPerson, alphaQ);
-        if (s_flashMats.TryGetValue(key, out BaseMaterial3D? cached) && GodotObject.IsInstanceValid(cached))
+        var variants = s_flashMats.GetOrCreateValue(source);
+        var key = (firstPerson, alphaQ);
+        if (variants.TryGetValue(key, out BaseMaterial3D? cached) && GodotObject.IsInstanceValid(cached))
             return cached;
 
         BaseMaterial3D ov;
@@ -240,8 +262,8 @@ internal sealed class MuzzleFlashModel
         ov.NoDepthTest = firstPerson;
         Color c = ov.AlbedoColor;
         ov.AlbedoColor = new Color(c.R, c.G, c.B, alphaQ * 0.01f);
-        if (s_flashMats.Count < 128)
-            s_flashMats[key] = ov;
+        if (variants.Count < 32)
+            variants[key] = ov;
         return ov;
     }
 

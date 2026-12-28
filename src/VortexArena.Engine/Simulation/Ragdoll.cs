@@ -69,6 +69,15 @@ public sealed class Ragdoll
 
         var bodies = new RagdollSolver.Body[R.Count];
         var balls = new List<RagdollSolver.Ball>();
+        bool moving = between is > 0.001f and < 0.1f && before.Length == pose.Length;
+        // Knees that bend or push move the whole body against the player's origin. The corpse flies the way the
+        // origin did, so that is not a speed of its own: at a jump it would count twice.
+        float sinking = 0f;
+        if (moving)
+        {
+            ref readonly R.Part pelvis = ref rig.Parts[R.Pelvis];
+            sinking = Place(pelvis, BoneMatrix.Concat(world, pose[pelvis.Bone])).At.Z - Place(pelvis, BoneMatrix.Concat(earlier, before[pelvis.Bone])).At.Z;
+        }
         for (int i = 0; i < R.Count; i++)
         {
             ref readonly R.Part part = ref rig.Parts[i];
@@ -78,11 +87,11 @@ public sealed class Ragdoll
             b.Turn = turn;
             b.InvMass = 1f / part.Mass;
             b.InvInertia = Vector3.One / (part.Inertia * (_scale * _scale));
-            if (between is > 0.001f and < 0.1f && before.Length == pose.Length)
+            if (moving)
             {
                 // Limbs keep swinging the way they did.
                 var (from, was) = Place(part, BoneMatrix.Concat(earlier, before[part.Bone]));
-                b.Velocity = Short((at - from) / between, 260f);
+                b.Velocity = Short((at - from - new Vector3(0f, 0f, sinking)) / between, 260f);
                 Quaternion d = turn * Quaternion.Conjugate(was);
                 b.Spin = Short(new Vector3(d.X, d.Y, d.Z) * ((d.W < 0 ? -2f : 2f) / between), 9f);
             }

@@ -43,8 +43,19 @@ public partial class Entity
     public bool JetpackStopped;
     /// <summary>QC <c>ITEMS_STAT(this) &amp; ITEM_Jetpack.m_itemid</c>: the player is carrying a jetpack item.</summary>
     public bool HasJetpack;
-    /// <summary>QC <c>ITEMS_STAT(this) &amp; IT_UNLIMITED_AMMO</c>: ammo (incl. jetpack fuel) is unlimited.</summary>
-    public bool UnlimitedAmmo;
+    /// <summary>QC <c>ITEMS_STAT(this) &amp; IT_UNLIMITED_AMMO</c>: ammo (incl. jetpack fuel) is unlimited.
+    /// Backed directly by <see cref="Entity.Items"/> (<see cref="Gameplay.ItemFlag.UnlimitedAmmo"/>) so
+    /// <c>SpawnSystem</c>, <c>BuffsMutator</c>, <c>GiveItems</c>, physics, weapons, networking, and HUD
+    /// always share a single source of truth.</summary>
+    public bool UnlimitedAmmo
+    {
+        get => (Items & (int)Gameplay.ItemFlag.UnlimitedAmmo) != 0;
+        set
+        {
+            if (value) Items |= (int)Gameplay.ItemFlag.UnlimitedAmmo;
+            else Items &= ~(int)Gameplay.ItemFlag.UnlimitedAmmo;
+        }
+    }
 
     // --- water-jump (QC FL_WATERJUMP uses .teleport_time as the safety-net timer + .movedir as the push) ---
     /// <summary>QC <c>.teleport_time</c>: the FL_WATERJUMP safety-net expiry (also a generic teleport debounce).</summary>

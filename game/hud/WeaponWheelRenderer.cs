@@ -2,6 +2,7 @@ using System;
 using Godot;
 using VortexArena.Common.Gameplay;
 using VortexArena.Common.Input;
+using VortexArena.Engine.Hud;
 using VortexArena.Game.Menu.Vortex;
 
 namespace VortexArena.Game.Hud;
@@ -306,8 +307,9 @@ public static class WeaponWheelRenderer
         Color sliceAccent)
     {
         bool owned = editorMode || state.Owned;
+        bool hasAmmo = state.HasAmmo || state.UnlimitedAmmo;
         float contentAlpha = owned
-            ? (state.HasAmmo || editorMode ? 1f : 0.58f) * alpha
+            ? (hasAmmo || editorMode ? 1f : 0.58f) * alpha
             : (unownedStyle == WeaponWheelUnownedStyle.Full ? 0.85f : 0.32f + 0.16f * hoverAnim) * alpha;
 
         Texture2D? icon = weapon is not null ? WeaponHud.Icon(weapon) : null;
@@ -335,7 +337,7 @@ public static class WeaponWheelRenderer
                 Vector2 topLeft = new(pos.X - sz.X * 0.5f, pos.Y + yOffset - sz.Y * 0.5f);
 
                 Color tint = owned
-                    ? (state.HasAmmo || editorMode
+                    ? (hasAmmo || editorMode
                         ? new Color(1f, 1f, 1f, contentAlpha)
                         : new Color(1f, 0.72f, 0.72f, contentAlpha))
                     : new Color(0.62f, 0.68f, 0.75f, contentAlpha);
@@ -368,8 +370,8 @@ public static class WeaponWheelRenderer
 
         if (showAmmo)
         {
-            string ammoTxt = state.UnlimitedAmmo ? "∞" : state.AmmoCount.ToString();
-            Color ammoCol = state.HasAmmo
+            string ammoTxt = AmmoWeaponsHudHelper.FormatAmmoText(state.AmmoCount, state.UnlimitedAmmo);
+            Color ammoCol = hasAmmo
                 ? new Color(Vx.Cyan.R, Vx.Cyan.G, Vx.Cyan.B, 0.95f * alpha)
                 : new Color(Vx.Red.R, Vx.Red.G, Vx.Red.B, 0.95f * alpha);
             DrawCenteredString(canvas, new Vector2(pos.X, pos.Y + contentH * 0.38f), ammoTxt, Vx.Face.Bold, ammoFs, ammoCol);
@@ -563,38 +565,22 @@ public static class WeaponWheelRenderer
                 DrawFittedString(canvas, center + new Vector2(0f, hubR * 0.14f), fullName, Vx.Face.Display, titleFs, maxTextW,
                     new Color(1f, 1f, 1f, alpha));
 
-                string status;
+                bool hasAmmo = st.HasAmmo || st.UnlimitedAmmo;
+                string status = AmmoWeaponsHudHelper.FormatWheelHubStatus(
+                    p.EditorMode, focusIdx, st.Owned, st.Equipped, hasAmmo, st.ShowAmmo, st.UnlimitedAmmo, st.AmmoCount, AmmoLabel(w));
                 Color statusCol;
                 if (p.EditorMode)
-                {
-                    status = $"SLICE {focusIdx + 1}";
                     statusCol = new Color(highlight.R, highlight.G, highlight.B, 0.9f * alpha);
-                }
                 else if (!st.Owned)
-                {
-                    status = "NOT OWNED";
                     statusCol = new Color(Vx.Muted.R, Vx.Muted.G, Vx.Muted.B, 0.85f * alpha);
-                }
-                else if (!st.HasAmmo)
-                {
-                    status = "OUT OF AMMO";
+                else if (!hasAmmo)
                     statusCol = new Color(Vx.Red.R, Vx.Red.G, Vx.Red.B, 0.95f * alpha);
-                }
                 else if (st.Equipped)
-                {
-                    status = st.ShowAmmo && !st.UnlimitedAmmo ? $"EQUIPPED  •  {st.AmmoCount}" : "EQUIPPED";
                     statusCol = new Color(highlight.R, highlight.G, highlight.B, 0.95f * alpha);
-                }
                 else if (st.ShowAmmo)
-                {
-                    status = st.UnlimitedAmmo ? "UNLIMITED AMMO" : $"{st.AmmoCount} {AmmoLabel(w)}";
                     statusCol = new Color(Vx.Green.R, Vx.Green.G, Vx.Green.B, 0.95f * alpha);
-                }
                 else
-                {
-                    status = "READY";
                     statusCol = new Color(Vx.Green.R, Vx.Green.G, Vx.Green.B, 0.92f * alpha);
-                }
 
                 DrawFittedString(canvas, center + new Vector2(0f, hubR * 0.42f), status, Vx.Face.Semi, subFs, maxTextW, statusCol);
             }

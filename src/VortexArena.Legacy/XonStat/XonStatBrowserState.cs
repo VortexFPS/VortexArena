@@ -490,7 +490,9 @@ public static class XonStatFormat
     public static IReadOnlyList<XonStatTile> Tiles(XonStatPlayerProfile p)
     {
         XonStatOverallStats o = p.Overall;
-        XonStatGametypeStats? best = p.Gametypes.Where(g => (g.Elo ?? g.Glicko) is not null).MaxBy(g => g.Elo ?? g.Glicko);
+        XonStatGametypeStats? best = p.Gametypes
+            .Where(g => (g.Elo ?? g.Glicko ?? g.SkillMu) is not null)
+            .MaxBy(g => g.Elo ?? g.Glicko ?? g.SkillMu);
         return new XonStatTile[]
         {
             new("Games played", Count(o.Games), o.Games > 0 ? $"{Count(o.Wins)} won, {Count(o.Losses)} lost" : ""),
@@ -498,7 +500,7 @@ public static class XonStatFormat
             new("Kills per death", KdRatio(o.Kills, o.Deaths, o.Kdr), ""),
             new("Kills", Count(o.Kills), $"{Count(o.Deaths)} deaths"),
             new("Play time", Duration(o.AliveTimeSeconds), string.IsNullOrEmpty(o.FavoriteMap) ? "" : $"Mostly {o.FavoriteMap}"),
-            new("Best rating", Rating(best?.Elo ?? best?.Glicko), best is null ? "" : XonStatText.GametypeDisplayName(best.Gametype)),
+            new("Best rating", Rating(best?.Elo ?? best?.Glicko ?? best?.SkillMu), best is null ? "" : XonStatText.GametypeDisplayName(best.Gametype)),
         };
     }
 

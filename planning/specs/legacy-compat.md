@@ -792,7 +792,7 @@ cache, is not a cause.
 (DarkPlaces uses 8x anisotropy and no multisampling, this client its own filter and 2x multisampling), particles
 (their random numbers are not shared), the first-person weapon's sway, and the 8-bit dither. DarkPlaces' water
 shader (`dp_water`, used when `r_water` is on - Xonotic forces it on for levels with warpzones) was not ported
-at this point (it is now: section 16). Warpzone surfaces are the native portal placeholder. Normal and
+at this point (it is now: section 16). Warpzone surfaces are the native portal placeholder (they show the live view now: section "Warpzones" at the end). Normal and
 gloss maps are not applied to blended or animated lightmapped surfaces. Coronas of dynamic lights are not drawn.
 `dpreflectcube` (a reflection mask times a cube map, added to the texel) was not applied at this point (it is
 now: section 16). A dead player's view is placed differently (not a colour
@@ -1237,3 +1237,23 @@ move sequence numbers (the channel's, which go on; the server starts its own cou
 **Not done.** `Cmd_ExecuteString` runs an alias of the same name AFTER a command the client program registered and
 did not handle; here a registered command hides the alias. `cl_locs_enable`'s `%` codes in `say`. A level change
 while a package download is running was not exercised.
+
+## Warpzones
+
+A warpzone's window (a `dpcamera` surface) names no picture of its own; DarkPlaces draws the view behind it, asking
+the client program for the transform through the entity's `camera_transform`. Legacy mode kept the native
+placeholder, a dark sheet, because nothing made a `PortalRenderer`, and because every `*N` model was built apart
+from the level, where that renderer does not look.
+
+- **Pairs** come from the map file (`LegacyWarpzones`, over `BspWarpzoneViews`): no native entities are needed. The
+  game mode is unknown while a level loads, so `gametypefilter` is ignored.
+- **Windows** of linked zones, and the screens of fixed cameras, are built with the level and found under its
+  "Portals" node. The entity that submits such a model gets an empty node.
+- **Per frame** (`AdvanceParticles`, after the program has placed the camera): windows, then water, then particles,
+  since each is culled by the cameras of the one before.
+- **Entities in the far room** passed the visibility cull only if the player's own cluster saw them; the clusters
+  behind the windows on screen are now asked too (`LegacyExitClusters`), one frame late, as the cull's other view.
+
+**Not done.** A zone that moves or is reconnected during a match keeps the placeholder: that needs the program's
+`camera_transform`. The player's own body (`RF_EXTERNALMODEL`) is not shown in a window. Nobody has yet looked at
+erbium in a window of the game; the tests cover the pairs, planes, visibility and wiring.

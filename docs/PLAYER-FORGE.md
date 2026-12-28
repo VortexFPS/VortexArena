@@ -39,7 +39,26 @@ Drag to turn, right-drag to pan and scroll to zoom. Double-click to return to th
 
 For multiplayer, install the same PK3 on the server and the other clients before starting. The native server checks the requested pack ID and its model sidecars. Only the model name travels with the player. Clients without a matching pack fall back to Erebus. The server's forced-character rule takes precedence. A local third-person preview can still show the player's own installed character when the server has no copy.
 
-Each package holds the character at three levels of detail. In a match the game draws the simpler ones for players further away: closer in on a small screen, further out when you zoom. The Ultra and Ultimate effects presets always draw the full one; `cl_playerdetailreduction 0` does the same.
+Each package holds the character at three levels of detail. In a match the game draws the simpler ones for players further away: closer in on a small screen, further out when you zoom. The Ultra and Ultimate effects presets always draw the full one; `cl_playerdetailreduction 0` does the same. Stock characters follow the same rule with the `_lod1` and `_lod2` models that Xonotic ships beside them; only Mega Erebus always stays in full, because its simpler versions have other colours.
+
+## Hats and capes
+
+A hat and a cape go on over any character, stock or made in the Forge. Choose them on the **Hat** and **Cape** parts of the Profile page, or on the **Hat & cape** page of the Forge. Pointing at one tries it on. They belong to the player and not to the character, so they stay when you change models, and they are not part of a character code or pack.
+
+- **Hats:** Santa hat, crown, top hat, wizard hat, Viking helmet, cowboy hat, beanie, baseball cap, samurai kabuto, halo, pirate tricorn, beret, headphones, jester hat, traffic cone, chef hat, party hat, fez, sombrero, propeller cap, hard hat, devil horns, graduation cap and straw hat.
+- **Capes:** classic cloak, battle cape, royal mantle, twin-tail scarf, cyber cape and hooded cloak. The cloth has weight: it trails when you run, falls when you stop and stays off your back and legs.
+
+The game makes these shapes itself and cuts each one to the head or back of the model, so nobody has to install anything to see them. Some parts take the player's glow color. In first person you do not see your own, only their shadow.
+
+| Setting | Meaning |
+| --- | --- |
+| `_cl_player_hat` | Your hat: `none` or a name such as `santa` or `tophat` |
+| `_cl_player_cape` | Your cape: `none`, `classic`, `battle`, `mantle`, `twintail`, `cyber` or `hooded` |
+| `cl_player_cosmetics` | `0` hides everybody's hats and capes on your screen (also under Settings, **Hats and capes**) |
+
+A choice reaches the server as the command `player_cosmetics <hat> <cape>`, and the other players see it at once. Stock Xonotic servers do not know the command, so nobody sees hats or capes there.
+
+The Forge's own **Hat** in the everyday wardrobe is different: it is part of the character's mesh. Hair under it is pressed flat so it cannot stand out through the hat. A character with such a hat keeps it, and a hat chosen here is not drawn on top. Packs exported before this rule existed do not say that they have a hat, so export those again to avoid wearing two.
 
 ## Bring a model
 

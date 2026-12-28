@@ -250,6 +250,70 @@ public static class Teleporters
             self.Team = actor.Team;
     }
 
+    /// <summary>
+    /// Pure navigation-usability check matching <see cref="TeleportActive"/> (lines 244-265) and destination
+    /// resolution in <see cref="SimpleTeleportPlayer"/>. Returns true only when <paramref name="self"/> is a
+    /// live-player-usable touch teleporter with a real, non-observer destination entity.
+    /// </summary>
+    public static bool TryResolveUsableDestination(Entity self, out Entity? dest)
+    {
+        dest = null;
+        if (self.IsFreed)
+            return false;
+        if (self.Active != MapMover.ActiveActive)
+            return false;
+        if (self.ClassName == "target_teleporter")
+            return false; // use-activated only; walking through does not trigger teleport
+        if (self.ClassName == "trigger_teleport" && (self.SpawnFlags & ObserversOnly) != 0)
+            return false;
+        if (self.Team != 0f)
+        {
+            if (GameScores.Teamplay || (self.SpawnFlags & InvertTeams) == 0)
+                return false;
+        }
+
+        Entity? candidate = self.Enemy is { IsFreed: false } ? self.Enemy : null;
+        if (candidate is null)
+        {
+            if (string.IsNullOrEmpty(self.Target))
+                return false;
+            if (Api.Services is not null)
+            {
+                foreach (Entity d in MapMover.FindByTargetName(self.Target))
+                {
+                    if (!d.IsFreed && IsUsableDestinationEntity(d))
+                    {
+                        candidate = d;
+                        break;
+                    }
+                }
+            }
+        }
+        else if (!IsUsableDestinationEntity(candidate))
+        {
+            candidate = null;
+        }
+
+        if (candidate is null)
+            return false;
+
+        dest = candidate;
+        return true;
+    }
+
+    private static bool IsUsableDestinationEntity(Entity dest)
+    {
+        if (dest.IsFreed) return false;
+        string cn = dest.ClassName;
+        if (cn.Equals("info_player_observer", StringComparison.OrdinalIgnoreCase)
+            || cn.Equals("info_player_intermission", StringComparison.OrdinalIgnoreCase)
+            || cn.Equals("info_intermission", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+        return true;
+    }
+
     /// <summary>QC <c>Teleport_Active</c>: gate on active state, deadness, and OBSERVERS_ONLY.</summary>
     private static bool TeleportActive(Entity self, Entity player)
     {

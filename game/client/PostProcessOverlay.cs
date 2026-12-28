@@ -11,8 +11,9 @@ using VortexArena.Game.Menu;
 namespace VortexArena.Game.Client;
 
 /// <summary>
-/// Fullscreen damage/underwater blur (<c>hud_postprocessing_maxbluralpha</c>, <c>hud_postprocessing_maxblurradius</c>,
-/// <c>r_damageblur</c>) and powerup screen-edge vignette (<c>hud_powerup</c>) overlay.
+/// Fullscreen underwater blur (<c>hud_postprocessing_maxbluralpha</c>, <c>hud_postprocessing_maxblurradius</c>)
+/// and powerup screen-edge vignette (<c>hud_powerup</c>) overlay. Being hurt blurs nothing here; Xonotic's
+/// <c>hud_damage_blur</c> only acts on stock servers (<see cref="Legacy.LegacyPostProcessOverlay"/>).
 ///
 /// <para><b>Zero idle cost.</b> Both <see cref="ColorRect"/>s are created LAZILY on first active frame, and
 /// the blur rect (which samples <c>hint_screen_texture</c>) is never even instantiated while blur is off — so
@@ -35,7 +36,6 @@ public sealed partial class PostProcessOverlay : CanvasLayer
     private bool _cvPostProcessing = true;
     private float _cvMaxBlurAlpha;
     private float _cvMaxBlurRadius = 8f;
-    private float _cvDamageBlur;
     private float _cvPowerup;
     private float _clock;
 
@@ -51,11 +51,10 @@ public sealed partial class PostProcessOverlay : CanvasLayer
     public static void RegisterDefaults(CvarService c)
     {
         const CvarFlags save = CvarFlags.Save;
-        c.Register("hud_postprocessing", "1", save, "enable extra screen post-processing (damage/underwater blur)");
-        c.Register("hud_postprocessing_maxbluralpha", "0", save, "maximum alpha for damage and underwater blur post-processing");
+        c.Register("hud_postprocessing", "1", save, "enable extra screen post-processing (underwater blur; on stock Xonotic servers also hud_damage_blur)");
+        c.Register("hud_postprocessing_maxbluralpha", "0", save, "maximum alpha for blur post-processing (underwater; on stock Xonotic servers also hud_damage_blur)");
         c.Register("hud_postprocessing_maxblurradius", "8", save, "maximum blur radius in pixels for post-processing");
         c.Register("hud_powerup", "0", save, "screen-edge tint strength while holding Strength, Shield, Speed, or Invisibility");
-        c.Register("r_damageblur", "0", save, "extra blur intensity when taking damage (0 = off)");
         c.Register("r_drawviewmodel", "1", save, "draw first-person weapon model (0 = hide, 1 = first-person, 2 = also in chase)");
         c.Register("cl_viewmodel_scale", "1", save, "uniform scale multiplier for the first-person weapon model (0.25..2.0)");
     }
@@ -75,7 +74,7 @@ public sealed partial class PostProcessOverlay : CanvasLayer
 
         RefreshCvars();
 
-        bool blurEnabled = (_cvPostProcessing && _cvMaxBlurAlpha > 0f) || _cvDamageBlur > 0f;
+        bool blurEnabled = _cvPostProcessing && _cvMaxBlurAlpha > 0f;
         bool powerupEnabled = _cvPowerup > 0f;
         if ((!blurEnabled && !powerupEnabled) || (SuppressProvider?.Invoke() ?? false))
         {
@@ -83,11 +82,9 @@ public sealed partial class PostProcessOverlay : CanvasLayer
             return;
         }
 
-        _clock += (float)delta;
+        _clock += ClientRenderTime.ScaleDelta((float)delta);
 
-        ViewEffects? ve = ViewEffects.ActiveInstance;
-        float damageFlash = ve?.DamageFlash ?? 0f;
-        float underwater = ve?.UnderwaterFraction ?? 0f;
+        float underwater = ViewEffects.ActiveInstance?.UnderwaterFraction ?? 0f;
 
         float strLeft = 0f, shdLeft = 0f, spdLeft = 0f, invLeft = 0f;
         if (powerupEnabled && PlayerProvider?.Invoke() is { } player)
@@ -97,9 +94,7 @@ public sealed partial class PostProcessOverlay : CanvasLayer
             _cvPostProcessing,
             _cvMaxBlurAlpha,
             _cvMaxBlurRadius,
-            _cvDamageBlur,
             _cvPowerup,
-            damageFlash,
             underwater,
             strLeft,
             shdLeft,
@@ -162,7 +157,6 @@ public sealed partial class PostProcessOverlay : CanvasLayer
         _cvPostProcessing = Cvar(cv, "hud_postprocessing", 1f) != 0f;
         _cvMaxBlurAlpha = Cvar(cv, "hud_postprocessing_maxbluralpha", 0f);
         _cvMaxBlurRadius = Cvar(cv, "hud_postprocessing_maxblurradius", 8f);
-        _cvDamageBlur = Cvar(cv, "r_damageblur", 0f);
         _cvPowerup = Cvar(cv, "hud_powerup", 0f);
     }
 
@@ -239,7 +233,7 @@ public sealed partial class PostProcessOverlay : CanvasLayer
         AddChild(_vignetteRect);
     }
 
-    private const string BlurShaderCode = @"// VortexArena damage/underwater blur (hud_postprocessing_maxbluralpha / r_damageblur).
+    private const string BlurShaderCode = @"// VortexArena underwater blur (hud_postprocessing_maxbluralpha).
 shader_type canvas_item;
 uniform sampler2D screen : hint_screen_texture, filter_linear;
 uniform float blur_alpha = 0.0;

@@ -18,6 +18,7 @@ namespace VortexArena.Game.Atmosphere;
 internal sealed record SkyLook(Sky Sky, Texture Mirror, float Level, Vector3 Zenith, Vector3 Horizon) : IDisposable
 {
     private SkyCube? _scene, _clouds;
+    private bool _ownsMirror;
 
     private const float FlowSeconds = 60f;
     private static readonly StringName[] FaceNames = ["face_px", "face_nx", "face_py", "face_ny", "face_pz", "face_nz"];
@@ -55,8 +56,31 @@ internal sealed record SkyLook(Sky Sky, Texture Mirror, float Level, Vector3 Zen
     /// <summary>Gives the pictures back. Only when nothing has shown this sky for a few frames.</summary>
     public void Dispose()
     {
+        if (GodotObject.IsInstanceValid(Sky))
+        {
+            Material? mat = Sky.SkyMaterial;
+            Sky.SkyMaterial = null;
+            Sky.Dispose();
+            if (mat is ShaderMaterial sm && GodotObject.IsInstanceValid(sm))
+            {
+                sm.SetShaderParameter("scene", default);
+                sm.SetShaderParameter("clouds", default);
+                sm.SetShaderParameter("sky_cube", default);
+                for (int i = 0; i < FaceNames.Length; i++)
+                    sm.SetShaderParameter(FaceNames[i], default);
+                sm.Dispose();
+            }
+        }
         _scene?.Dispose();
         _clouds?.Dispose();
+        _scene = null;
+        _clouds = null;
+        if (_ownsMirror)
+        {
+            _ownsMirror = false;
+            if (GodotObject.IsInstanceValid(Mirror))
+                Mirror.Dispose();
+        }
     }
 
     /// <summary>What <see cref="From(OldSky)"/> needs of a map's own sky: its picture, and a small copy to reflect.</summary>
@@ -108,7 +132,7 @@ internal sealed record SkyLook(Sky Sky, Texture Mirror, float Level, Vector3 Zen
             side += Mean(old.Small[i], 6, 15) * 0.25f;
         var mirror = new Cubemap();
         mirror.CreateFromImagesKept(new Godot.Collections.Array<Image>(old.Small));
-        return new SkyLook(Wrap(m), mirror, LevelOf(up * 0.5f + side * 0.5f), up, side);
+        return new SkyLook(Wrap(m), mirror, LevelOf(up * 0.5f + side * 0.5f), up, side) { _ownsMirror = true };
     }
 
     /// <summary>True for a sky that this class made, also one from before the last change.</summary>

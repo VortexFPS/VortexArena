@@ -19,6 +19,11 @@ public static class AnnounceValidation
         if (r.Port is < 1 or > 65535)
             return Invalid(nameof(r.Port), "port must be 1-65535");
 
+        // Rejecting a bad value does not tighten a v1 rule: the field is new, and omitting it stays
+        // valid forever (§9).
+        if (r.QueryPort is < 1 or > 65535)
+            return Invalid(nameof(r.QueryPort), "query_port must be 1-65535");
+
         if (string.IsNullOrWhiteSpace(r.Hostname))
             return Missing(nameof(r.Hostname));
         if (Sanitize(r.Hostname).Length > AnnounceProtocol.HostnameMaxLength)

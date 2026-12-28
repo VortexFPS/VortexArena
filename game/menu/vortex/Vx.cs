@@ -126,6 +126,7 @@ public static class Vx
         c.Register(SizeCvar, "75", CvarFlags.Save, "how large the Vortex menu is drawn, in percent of full size: 85 large, 75 medium, 65 small");
         c.Register(FinishCvar, ((int)Finish.Slipstream).ToString(System.Globalization.CultureInfo.InvariantCulture),
             CvarFlags.Save, "menu and scoreboard finish: 0 Slipstream, 1 Afterburn, 2 Aurora");
+        VortexArena.Common.Loading.LoadingStyles.Register(c);
         VxServers.RegisterDefaults(c);
         VxNews.RegisterDefaults(c);
         WelcomePage.RegisterDefaults(c);
@@ -331,7 +332,39 @@ public static class Vx
     public static Texture2D? ModeIcon(string gametype) => Mask("gametype_" + (gametype == "freezetag" ? "ft" : gametype));
 
     /// <summary>A map's screenshot, or null when the map is not installed here.</summary>
-    public static Texture2D? MapPicture(string map) => map.Length > 0 && map != "?" ? MenuSkin.Image("maps/" + map) : null;
+    public static Texture2D? MapPicture(string map) => map.Length > 0 && map != "?" ? MenuSkin.Image(PicturePath(map)) : null;
+
+    private static readonly Dictionary<string, string> PicturePaths = new(StringComparer.OrdinalIgnoreCase);
+
+    private static string PicturePath(string map)
+    {
+        SyncPictureGeneration();
+        return PicturePaths.TryGetValue(map, out string? had) ? had
+            : PicturePaths[map] = VortexArena.Common.Menu.MapPreviewPaths.Preview(map, MenuDataBridge.ImageExists);
+    }
+
+    // A 1080p preview kept at full size for every card of a page would take 11 MB of video memory each.
+    private const string SmallPrefix = "small:";
+    private const int SmallWidth = 640;
+
+    /// <summary>The key <see cref="LoadNextPictureKey"/> reports when a map's card picture is ready.</summary>
+    public static string ThumbKey(string map) => SmallKey(PicturePath(map));
+
+    private static string SmallKey(string path) =>
+        VortexArena.Common.Menu.MapPreviewPaths.IsWide(path) ? SmallPrefix + path : path;
+
+    /// <summary>A picture for a small box, by its path, loaded like <see cref="Later"/>.</summary>
+    public static Texture2D? LaterSmall(string path) => Later(SmallKey(path));
+
+    private static Image? DecodePicture(string key)
+    {
+        if (!key.StartsWith(SmallPrefix, StringComparison.Ordinal)) return MenuSkin.DecodeImageOffThread(key);
+        Image? img = MenuSkin.DecodeImageOffThread(key[SmallPrefix.Length..]);
+        if (img is null || img.GetWidth() <= SmallWidth) return img;
+        if (img.IsCompressed()) img.Decompress();
+        img.Resize(SmallWidth, Math.Max(1, img.GetHeight() * SmallWidth / img.GetWidth()), Image.Interpolation.Lanczos);
+        return img;
+    }
 
     private static readonly Dictionary<string, Texture2D?> Loaded = new();
     private static readonly Queue<string> Wanted = new();
@@ -348,6 +381,7 @@ public static class Vx
         if (s_pictureGen == gen) return;
         s_pictureGen = gen;
         Loaded.Clear();
+        PicturePaths.Clear();
         Wanted.Clear();
         WantedSet.Clear();
         ReadyKeys.Clear();
@@ -390,7 +424,7 @@ public static class Vx
         return null;
     }
 
-    public static Texture2D? MapThumb(string map) => map.Length > 0 && map != "?" ? Later("maps/" + map) : null;
+    public static Texture2D? MapThumb(string map) => map.Length > 0 && map != "?" ? Later(ThumbKey(map)) : null;
 
     /// <summary>Advance off-thread picture decoders (FIFO, up to 4 concurrent); returns one image key that
     /// just became ready on this call, or null if none completed yet.</summary>
@@ -434,7 +468,7 @@ public static class Vx
             }
             s_decodingKeys.Add(next);
             string capture = next;
-            s_decodeTasks.Add((capture, gen, System.Threading.Tasks.Task.Run(() => MenuSkin.DecodeImageOffThread(capture))));
+            s_decodeTasks.Add((capture, gen, System.Threading.Tasks.Task.Run(() => DecodePicture(capture))));
         }
         return finished;
     }

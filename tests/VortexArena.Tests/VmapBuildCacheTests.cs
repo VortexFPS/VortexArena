@@ -870,7 +870,7 @@ public sealed class VmapBuildCacheTests : IDisposable
     }
 
     [Fact]
-    public void VmapOccluderBuilder_IncludesStaticOpaqueWorldBrushes_ExcludesMovingLiquidsTransparentAndSmallDetail()
+    public void VmapOccluderBaker_TryBakeToCache_IncludesStaticOpaqueWorldBrushes_ExcludesMovingLiquidsTransparentAndSmallDetail()
     {
         var doc = new VmapDocument();
         doc.Entities.Add(new VmapEntity { Id = 1, ClassName = "worldspawn" });
@@ -912,15 +912,16 @@ public sealed class VmapBuildCacheTests : IDisposable
         glass.ContentFlags = 0x1;
         doc.Brushes.Add(glass);
 
-        // 8. Tiny detail brush (16x16x16 -> face area 256 qu^2 < 512 threshold) -> EXCLUDED.
+        // 8. Tiny detail brush (16x16x16 -> triangle area 128 qu^2 < 512 threshold) -> EXCLUDED.
         VmapBrush tiny = MakeBox(8, new Vector3(3584, 0, 0), new Vector3(3600, 16, 16), "textures/stone/wall01");
         tiny.ContentFlags = 0x1;
         doc.Brushes.Add(tiny);
 
+        var opts = new VmapOccluderBakeOptions { MinTriangleArea = 512f };
         var cache1 = new VmapBakedCache { DocumentHash = "occ_hash" };
         var cache2 = new VmapBakedCache { DocumentHash = "occ_hash" };
-        Assert.True(VmapOccluderBuilder.TryBakeToCache(doc, cache1));
-        Assert.True(VmapOccluderBuilder.TryBakeToCache(doc, cache2));
+        Assert.True(VmapOccluderBaker.TryBakeToCache(doc, cache1, opts));
+        Assert.True(VmapOccluderBaker.TryBakeToCache(doc, cache2, opts));
 
         Assert.True(cache1.TryGetBlob(VmapBakedCache.OccludersBlob, out byte[]? blob1));
         Assert.True(cache2.TryGetBlob(VmapBakedCache.OccludersBlob, out byte[]? blob2));
@@ -938,9 +939,18 @@ public sealed class VmapBuildCacheTests : IDisposable
 
         // Explicit shader predicate overrides name heuristic cleanly.
         var customCache = new VmapBakedCache { DocumentHash = "occ_hash" };
-        Assert.True(VmapOccluderBuilder.TryBakeToCache(doc, customCache, mat => mat.Contains("wall01", StringComparison.Ordinal)));
+        Assert.True(VmapOccluderBaker.TryBakeToCache(doc, customCache, new VmapOccluderBakeOptions
+        {
+            MinTriangleArea = 512f,
+            IsOpaqueMaterial = mat => mat.Contains("wall01", StringComparison.Ordinal),
+        }));
         Assert.True(customCache.TryGetBlob(VmapBakedCache.OccludersBlob, out byte[]? customBlob));
         Assert.True(VmapBuildCache.TryDecodeOccluderBlob(customBlob!, out Vector3[] customVerts, out _));
         Assert.All(customVerts, v => Assert.InRange(v.X, -0.01f, 256.01f));
+
+        // Re-baking an empty document clears any stale occluder blob and reports modification once.
+        Assert.True(VmapOccluderBaker.TryBakeToCache(new VmapDocument(), customCache, opts));
+        Assert.False(customCache.TryGetBlob(VmapBakedCache.OccludersBlob, out _));
+        Assert.False(VmapOccluderBaker.TryBakeToCache(new VmapDocument(), customCache, opts));
     }
 }

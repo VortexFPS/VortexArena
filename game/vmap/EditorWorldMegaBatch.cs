@@ -205,13 +205,35 @@ internal static class EditorWorldMegaBatch
 
     public static void ClearPlanCache()
     {
+        Plan? previous;
+        Texture2DArray? dummyBlack;
+        Texture2DArray? dummyNormal;
         lock (s_gate)
         {
+            previous = s_cachedPlan;
+            dummyBlack = s_dummyBlackArr;
+            dummyNormal = s_dummyNormalArr;
             s_cachedPlanAssets = null;
             s_cachedPlanGen = -1;
             s_cachedEligibleSet = null;
             s_cachedPlan = null;
         }
+        if (previous is null || previous.BucketArrays.Count == 0)
+            return;
+        var dead = new HashSet<Resource>();
+        for (int i = 0; i < previous.BucketArrays.Count; i++)
+        {
+            var bk = previous.BucketArrays[i];
+            if (bk.Albedo is not null && !ReferenceEquals(bk.Albedo, dummyBlack) && !ReferenceEquals(bk.Albedo, dummyNormal) && GodotObject.IsInstanceValid(bk.Albedo))
+                dead.Add(bk.Albedo);
+            if (bk.Normal is not null && !ReferenceEquals(bk.Normal, dummyBlack) && !ReferenceEquals(bk.Normal, dummyNormal) && GodotObject.IsInstanceValid(bk.Normal))
+                dead.Add(bk.Normal);
+            if (bk.Glow is not null && !ReferenceEquals(bk.Glow, dummyBlack) && !ReferenceEquals(bk.Glow, dummyNormal) && GodotObject.IsInstanceValid(bk.Glow))
+                dead.Add(bk.Glow);
+        }
+        previous.BucketArrays.Clear();
+        if (dead.Count > 0)
+            _ = ResourceDisposer.DisposeAllAsync(Godot.Engine.GetMainLoop() as SceneTree, dead);
     }
 
     public static void ReleaseStaticResources()

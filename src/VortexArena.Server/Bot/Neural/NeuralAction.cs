@@ -219,4 +219,56 @@ public static class ActionSpace
         QMath.AngleVectors(new Vector3(0f, viewYaw, 0f), out Vector3 vf, out Vector3 vr, out _);
         return new Vector3(QMath.Dot(world, vf), QMath.Dot(world, vr), 0f) * maxSpeed;
     }
+
+    /// <summary>Look up the exact <c>(MoveForward, MoveRight)</c> components for discrete category <c>0..8</c>.</summary>
+    public static (float MoveForward, float MoveRight) MoveComponents(byte moveIndex)
+        => moveIndex < MoveTable.Length ? MoveTable[moveIndex] : (0f, 0f);
+
+    /// <summary>
+    /// Zero-allocation inverse of <see cref="ToMoveValues"/> wishmove projection: maps a world-space XY
+    /// direction into the nearest discrete <see cref="MoveTable"/> index (<c>0..8</c>) relative to
+    /// <paramref name="frameForward"/> (matching <c>frameRight = (fy, -fx)</c> bit-for-bit).
+    /// Returns <c>0</c> (neutral) when <paramref name="worldDirXY"/> has negligible horizontal magnitude.
+    /// </summary>
+    public static byte NearestMoveIndex(Vector3 worldDirXY, Vector3 frameForward)
+    {
+        float wx = worldDirXY.X, wy = worldDirXY.Y;
+        if (wx * wx + wy * wy < 1e-4f)
+            return 0;
+
+        float fx = frameForward.X, fy = frameForward.Y;
+        float flen = MathF.Sqrt(fx * fx + fy * fy);
+        if (flen < 1e-4f) { fx = 1f; fy = 0f; } else { fx /= flen; fy /= flen; }
+
+        // Frame basis: forward = (fx, fy), right = (fy, -fx).
+        float df = wx * fx + wy * fy;
+        float dr = wx * fy - wy * fx;
+        return NearestMoveIndexInFrame(df, dr);
+    }
+
+    /// <summary>
+    /// Map a goal-frame <c>(moveForward, moveRight)</c> vector to its nearest discrete <see cref="MoveTable"/>
+    /// index (<c>0..8</c>), returning <c>0</c> for neutral. Zero heap allocations.
+    /// </summary>
+    public static byte NearestMoveIndexInFrame(float moveForward, float moveRight)
+    {
+        if (moveForward * moveForward + moveRight * moveRight < 1e-4f)
+            return 0;
+
+        byte bestIdx = 1;
+        float bestDot = float.NegativeInfinity;
+        for (int i = 1; i < MoveCount; i++)
+        {
+            (float mf, float mr) = MoveTable[i];
+            float normSq = mf * mf + mr * mr;
+            float invNorm = normSq > 0.99999f ? 1f : (1f / MathF.Sqrt(normSq));
+            float dot = (moveForward * mf + moveRight * mr) * invNorm;
+            if (dot > bestDot)
+            {
+                bestDot = dot;
+                bestIdx = (byte)i;
+            }
+        }
+        return bestIdx;
+    }
 }

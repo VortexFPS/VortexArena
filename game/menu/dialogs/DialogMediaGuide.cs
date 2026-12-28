@@ -156,7 +156,7 @@ public partial class DialogMediaGuide : QcTab, INexposeeDialog
             "Introduction" => Pages(GuidePages.Introduction),
             "Movement" => Pages(GuidePages.Movement),
             "Mods" => Pages(GuidePages.Mods),
-            "Gametypes" => GameTypes.All
+            "Gametypes" => GameTypes.MenuVisible
                 .Where(g => g is not null && g.NetName.Length > 0)
                 .Select(g => new GuideEntry(g.NetName, Localization.Tr(EntryName(g.DisplayName, g.NetName)),
                     MenuSkin.SkinImage("gametype_" + (g.NetName == "freezetag" ? "ft" : g.NetName)),

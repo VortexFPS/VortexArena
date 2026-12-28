@@ -130,6 +130,32 @@ public class PlayerModelDefaultsTests
         }
     }
 
+    [Theory]
+    [InlineData("models/player/nyx.iqm", 1, "models/player/nyx.iqm", 1)]
+    [InlineData("models/player/forge/vesper.iqm", 1, "models/player/forge/vesper.iqm", 0)]
+    [InlineData("", 0, ForgeModels.Default, 0)]
+    [InlineData("models/player/nyx.iqm; kill", 0, ForgeModels.Default, 0)]
+    public void TheCharacterSavedInTheProfileReachesTheServer(string saved, int skin, string worn, int wornSkin)
+    {
+        GameWorld world = World();
+        world.PlayerAssetExists = _ => true;
+        string previous = Api.Cvars.GetString("sv_defaultcharacter");
+        try
+        {
+            Api.Cvars.Set("sv_defaultcharacter", "0");
+            var player = new Player { PlayerId = 1, NetName = "Test" };
+            foreach (string command in ForgeModels.ChoiceCommands(saved, skin))
+                world.Commands.Execute(command, isServerConsole: false, caller: player);
+            SpawnSystem.ApplyPlayerModel(player);
+            Assert.Equal(worn, player.Model);
+            Assert.Equal(wornSkin, (int)player.Skin);
+        }
+        finally
+        {
+            Api.Cvars.Set("sv_defaultcharacter", previous);
+        }
+    }
+
     [Fact]
     public void ForgeAndLegacyModelsAreSeparateLists()
     {

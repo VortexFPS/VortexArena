@@ -51,11 +51,11 @@ public static class KeybindPresets
         new Preset(
             DefaultId,
             "Vortex Default",
-            "Q opens the radial weapon wheel, E swaps to last weapon (or fires offhand grapple hook when enabled), Ctrl also crouches, X selects best weapon, and Z is left free.",
+            "E opens the radial weapon wheel, Q swaps to last weapon (or fires offhand grapple hook when enabled), Ctrl also crouches, X selects best weapon, and Z is left free.",
             new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase)
             {
-                ["E"] = "+weapon_last_or_hook",
-                ["Q"] = "+weapon_wheel",
+                ["E"] = "+weapon_wheel",
+                ["Q"] = "+weapon_last_or_hook",
                 ["Ctrl"] = "+crouch",
                 ["X"] = "weapon_best",
                 ["Z"] = null, // unbind duplicate team chat (Y stays messagemode2)

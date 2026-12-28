@@ -1,8 +1,17 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using VortexArena.Common.Gameplay;
 
 namespace VortexArena.Engine.Hud;
+
+/// <summary>Resolved weapon-wheel ammo availability for a single weapon slice (Godot-free mirror of <c>WheelSlotState</c>).</summary>
+public readonly record struct WeaponWheelAmmoStatus(
+    bool HasAmmo,
+    float AmmoFraction,
+    int AmmoCount,
+    bool ShowAmmo,
+    bool UnlimitedAmmo);
 
 /// <summary>Offhand equipment category displayed alongside primary weapons in <c>WeaponsPanel</c>.</summary>
 public enum OffhandKind
@@ -138,5 +147,73 @@ public static class AmmoWeaponsHudHelper
                 Ready: ready,
                 NadeTypeId: Math.Max(0, nadeTypeId)));
         }
+    }
+
+    /// <summary>The Unicode infinity glyph (U+221E) used by Xonotic's ammo HUD and weapon wheel.</summary>
+    public const string InfinitySymbol = "∞";
+
+    /// <summary>Format an ammo counter value for the HUD: <c>"∞"</c> when unlimited, else the integer count.</summary>
+    public static string FormatAmmoText(int ammo, bool isInfinite)
+        => isInfinite ? InfinitySymbol : ammo.ToString(CultureInfo.InvariantCulture);
+
+    /// <summary>Whether an ammo pool cell should be shadowed (black/dimmed): only empty, non-current, non-infinite pools.</summary>
+    public static bool IsAmmoPoolShadowed(int ammo, bool isCurrent, bool isInfinite)
+        => ammo <= 0 && !isCurrent && !isInfinite;
+
+    /// <summary>Whether an ammo pool cell should draw its progressbar: skipped when ammo is unlimited (matches Xonotic).</summary>
+    public static bool ShouldDrawAmmoProgressBar(int ammo, bool isInfinite, bool progressbarEnabled)
+        => !isInfinite && ammo > 0 && progressbarEnabled;
+
+    /// <summary>
+    /// Resolve weapon-wheel ammo display and availability for a weapon with <paramref name="ammoType"/>.
+    /// Weapons without an ammo pool (<see cref="ResourceType.None"/>) and players with unlimited ammo
+    /// (<c>IT_UNLIMITED_AMMO</c>) ALWAYS report <see cref="WeaponWheelAmmoStatus.HasAmmo"/> = <c>true</c>
+    /// and a full bar (<c>1.0</c>), even when the underlying reserve count is 0.
+    /// </summary>
+    public static WeaponWheelAmmoStatus ResolveWeaponWheelAmmo(
+        ResourceType ammoType,
+        float reserveAmmo,
+        float fullAmmo,
+        bool unlimitedAmmo)
+    {
+        bool showAmmo = ammoType != ResourceType.None;
+        float safeFull = fullAmmo > 0f && float.IsFinite(fullAmmo) ? fullAmmo : 60f;
+        float safeReserve = float.IsFinite(reserveAmmo) && reserveAmmo > 0f ? reserveAmmo : 0f;
+        bool hasAmmo = !showAmmo || unlimitedAmmo || safeReserve > 0f;
+        float frac = !showAmmo || unlimitedAmmo ? 1f : Math.Clamp(safeReserve / safeFull, 0f, 1f);
+        int count = (int)MathF.Round(safeReserve);
+        return new WeaponWheelAmmoStatus(hasAmmo, frac, count, showAmmo, unlimitedAmmo);
+    }
+
+    /// <summary>
+    /// Format the weapon-wheel center hub status line. Never reports <c>"OUT OF AMMO"</c> when
+    /// <paramref name="unlimitedAmmo"/> is true or when the weapon uses no ammo pool.
+    /// </summary>
+    public static string FormatWheelHubStatus(
+        bool editorMode,
+        int sliceIndex,
+        bool owned,
+        bool equipped,
+        bool hasAmmo,
+        bool showAmmo,
+        bool unlimitedAmmo,
+        int ammoCount,
+        string ammoLabel)
+    {
+        if (editorMode)
+            return $"SLICE {sliceIndex + 1}";
+        if (!owned)
+            return "NOT OWNED";
+        if (!hasAmmo && !unlimitedAmmo)
+            return "OUT OF AMMO";
+        if (equipped)
+        {
+            if (!showAmmo)
+                return "EQUIPPED";
+            return unlimitedAmmo ? $"EQUIPPED  •  {InfinitySymbol}" : $"EQUIPPED  •  {ammoCount}";
+        }
+        if (showAmmo)
+            return unlimitedAmmo ? "UNLIMITED AMMO" : $"{ammoCount} {ammoLabel}";
+        return "READY";
     }
 }

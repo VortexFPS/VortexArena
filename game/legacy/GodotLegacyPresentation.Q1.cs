@@ -135,7 +135,15 @@ public sealed partial class GodotLegacyPresentation
         ApplyDisplayBuffer(env, levelHasLightGrid: true);
         if (_sun is not null) _sun.Visible = false;
         Client.Particles.ParticleFog.Apply(env);
+        Godot.Environment? prevEnv = _environment.Environment;
         _environment.Environment = env;
+        if (prevEnv is not null && !ReferenceEquals(prevEnv, env) && GodotObject.IsInstanceValid(prevEnv))
+        {
+            Sky? prevSky = prevEnv.Sky;
+            prevEnv.Sky = null;
+            SkyboxLoader.DisposeSky(prevSky);
+            prevEnv.Dispose();
+        }
     }
 
     private void ReleaseQ1Level()

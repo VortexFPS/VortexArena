@@ -1,3 +1,5 @@
+using VortexArena.Formats.Materials;
+
 namespace VortexArena.Game.Menu.Stage;
 
 /// <summary>
@@ -7,6 +9,26 @@ namespace VortexArena.Game.Menu.Stage;
 /// </summary>
 internal static class StageShaders
 {
+    /// <summary>
+    /// The alpha-tested form of <see cref="Surface"/>, for grates, fences and leaves: a texel below
+    /// <c>alpha_cutoff</c> is a hole. A shader of its own, because a shader that can discard loses the early depth
+    /// test on every surface that uses it. The test comes last in the fragment stage: the normal map needs the
+    /// derivatives of whole pixel blocks.
+    /// </summary>
+    /// <param name="twoSided">The map shader says <c>cull none</c>.</param>
+    public static string SurfaceCutout(bool twoSided) => Cutout(
+        twoSided ? TwoSidedShaderSource.Convert(Surface) : Surface, "uniform float alpha_cutoff = 0.5;", "");
+
+    /// <summary>The same for <see cref="WorldMegaSurface"/>. One batch can hold materials with different cutoffs,
+    /// so the value comes with the vertex (<c>CUSTOM1.z</c>).</summary>
+    public static string WorldMegaCutout() => Cutout(
+        WorldMegaSurface, "varying flat float alpha_cutoff;", "alpha_cutoff = CUSTOM1.z;");
+
+    private static string Cutout(string code, string declare, string vertex) => code
+        .Replace("//@cutout-declare", declare)
+        .Replace("//@cutout-vertex", vertex)
+        .Replace("//@cutout", "if (a.a < alpha_cutoff) discard;");
+
     /// <summary>
     /// Map and prop surfaces. Takes the textures the map loader already resolved (colour, normal, gloss, glow
     /// and the baked lightmap) and lights them with real lights. The baked lightmap survives as a faint, tinted
@@ -40,6 +62,7 @@ uniform float wetness = 0.0;
 uniform float metal = 0.0;
 uniform float rough_dry = 0.85;
 uniform float rough_gloss = 0.28;
+//@cutout-declare
 varying vec3 world_pos;
 varying vec3 world_nrm;
 void vertex() {
@@ -89,6 +112,7 @@ void fragment() {
     if (has_lightmap) em += col * texture(lightmap_tex, UV2).rgb * bake_tint;
     if (has_glow) em += texture(glow_tex, uv).rgb * glow_tint;
     EMISSION = em;
+    //@cutout
 }
 ";
 
@@ -115,6 +139,7 @@ uniform vec3 glow_tint = vec3(1.0);
 uniform float wetness = 0.0;
 uniform float rough_dry = 0.85;
 uniform float rough_gloss = 0.28;
+//@cutout-declare
 varying vec3 world_pos;
 varying vec3 world_nrm;
 varying flat vec4 v_layers;
@@ -124,9 +149,11 @@ void vertex() {
     world_nrm = normalize(MODEL_NORMAL_MATRIX * NORMAL);
     v_layers = CUSTOM0;
     v_tile_scale = CUSTOM1.xy;
+    //@cutout-vertex
 }
 void fragment() {
-    vec3 col = texture(albedo_arr, vec3(UV, v_layers.x)).rgb;
+    vec4 a = texture(albedo_arr, vec3(UV, v_layers.x));
+    vec3 col = a.rgb;
     float g = 0.0;
     if (has_gloss && v_layers.z >= 0.0) {
         vec3 gloss = texture(gloss_arr, vec3(UV, v_layers.z)).rgb;
@@ -163,6 +190,7 @@ void fragment() {
         em += texture(glow_arr, vec3(UV, v_layers.w)).rgb * glow_tint;
     }
     EMISSION = em;
+    //@cutout
 }
 ";
 

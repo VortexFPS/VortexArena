@@ -380,6 +380,64 @@ public class ProfileAndLiveStageTests
     }
 
     [Fact]
+    public void LruTrimToEvictsLeastRecentlyUsedEntriesFirst()
+    {
+        var gone = new List<string>();
+        var cache = new LruCache<string, int>(6, (key, _) => gone.Add(key));
+        cache.Put("h1", 1);
+        cache.Put("h2", 2);
+        cache.Put("h3", 3);
+        cache.Put("h4", 4);
+        Assert.True(cache.TryGet("h2", out _)); // order MRU->LRU: h2, h4, h3, h1
+
+        Assert.Equal(0, cache.TrimTo(4));
+        Assert.Empty(gone);
+
+        Assert.Equal(3, cache.TrimTo(1));
+        Assert.Equal(new[] { "h1", "h3", "h4" }, gone);
+        Assert.Equal(1, cache.Count);
+        Assert.True(cache.Contains("h2"));
+
+        Assert.Equal(1, cache.TrimTo(-5)); // negative clamps to 0
+        Assert.Equal(0, cache.Count);
+        Assert.Equal(new[] { "h1", "h3", "h4", "h2" }, gone);
+    }
+
+    [Fact]
+    public void LruTrimKeepingRetainsOnlyTheActiveHeroAndEvictsOthersInLruOrder()
+    {
+        var gone = new List<string>();
+        var cache = new LruCache<string, int>(6, (key, _) => gone.Add(key));
+        Assert.Equal(0, cache.TrimKeeping("missing"));
+
+        cache.Put("a", 1);
+        cache.Put("b", 2);
+        cache.Put("c", 3);
+        cache.Put("d", 4); // MRU->LRU: d, c, b, a
+
+        // Keep a non-MRU active entry ("b"): all other preview heroes evict in LRU-first order (a, c, d).
+        Assert.Equal(3, cache.TrimKeeping("b"));
+        Assert.Equal(new[] { "a", "c", "d" }, gone);
+        Assert.Equal(1, cache.Count);
+        Assert.True(cache.Contains("b"));
+
+        // Keeping an absent key clears the cache cleanly.
+        Assert.Equal(1, cache.TrimKeeping("not-cached"));
+        Assert.Equal(0, cache.Count);
+        Assert.Equal(new[] { "a", "c", "d", "b" }, gone);
+    }
+
+    [Fact]
+    public void HeroLoaderPoolEnforcesUpperBound()
+    {
+        Assert.True(StageCachePolicy.MaxPooledHeroLoaders >= 1);
+        for (int i = 0; i < StageCachePolicy.MaxPooledHeroLoaders; i++)
+            Assert.True(StageCachePolicy.ShouldKeepPooledLoader(i));
+        Assert.False(StageCachePolicy.ShouldKeepPooledLoader(StageCachePolicy.MaxPooledHeroLoaders));
+        Assert.False(StageCachePolicy.ShouldKeepPooledLoader(StageCachePolicy.MaxPooledHeroLoaders + 5));
+    }
+
+    [Fact]
     public async Task OnlyTheLastOfManyQuickClicksIsShown()
     {
         var latest = new LatestRequest();

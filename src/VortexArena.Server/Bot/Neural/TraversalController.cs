@@ -1,0 +1,1964 @@
+using System;
+using System.Numerics;
+using VortexArena.Common.Diagnostics;
+using VortexArena.Common.Framework;
+using VortexArena.Common.Gameplay;
+using VortexArena.Common.Math;
+using VortexArena.Common.Physics;
+using VortexArena.Common.Services;
+using VortexArena.Engine.Collision;
+
+namespace VortexArena.Server.Bot.Neural;
+
+/// <summary>Exclusive ownership category resolved by <see cref="TraversalController"/> (Wave 15 F3).</summary>
+public enum TraversalOwnerMode : byte
+{
+    Inactive = 0,
+    ExpertCombat = 1,
+    SettledHold = 2,
+    MovementWeapon = 3,
+    SpecialMovement = 4,
+    BrakingOrRecenter = 5,
+    OrdinaryTraversal = 6,
+}
+
+/// <summary>
+/// Per-locomotor value-type traversal controller state (Wave 15 F3/F4). Strictly value types:
+/// zero heap allocations across 100,000+ ticks.
+/// </summary>
+public struct TraversalState
+{
+    public bool Active;
+    public bool HasView;
+    public float YawRate;
+    public float PitchRate;
+    public float TargetYaw;
+    public float TargetPitch;
+    public float LastYaw;
+    public float LastPitch;
+    public float WeaponUntil;
+    public float RecoveryUntil;
+    public float LastTeleportTime;
+    public int LastJumpPadCount;
+    public long LastKnockbackCount;
+    public Vector3 WorldWish;
+    public Vector3 RouteDirection;
+    public float StrafeOffset;
+    public int StrafeSide;
+    public int SideTicks;
+    public bool AllowRepeatProjection;
+
+    // Ownership, recovery, pro-strafe, and shadow diagnostic fields (all value types).
+    public TraversalOwnerMode OwnerMode;
+    public TraversalOwnerMode PrevOwnerMode;
+    public bool InRecovery;
+    public float RecoveryStartTime;
+    public float LastAcceptedAttackFinished;
+    public bool ProStrafeDecisionEligible;
+    public float CachedMaxSpeed;
+    public float CachedMoveMagnitude;
+    public float ShadowProposedYaw;
+    public float ShadowProposedPitch;
+    public Vector3 ShadowProposedMove;
+    public float LastTickYawRate;
+    public bool HasLastTickYawRate;
+    public float DecisionYawAccelNormSum;
+    public int DecisionYawAccelNormCount;
+    public bool LastDecisionShadowOnly;
+    public float ImpulseVetoUntil;
+    public bool ImpulseVetoUntilLand;
+
+    // Wave 18 W18-C value-type route corridor & launch safety fields (zero heap allocations).
+    public Vector3 RoutePt0;
+    public Vector3 RoutePt1;
+    public Vector3 RoutePt2;
+    public Vector3 RoutePt3;
+    public Vector3 RoutePt4;
+    public Vector3 RoutePt5;
+    public int RoutePtCount;
+    public bool RouteRequiresJumpOrTransit;
+    public bool RouteRequiresGapJump;
+    public bool RouteHasAlignedJumpApproach;
+    public bool RouteHereUnreachableOrUnknown;
+    public int RequiredGapJumpGraceTicks;
+    public int RequiredTransitGraceTicks;
+    public Vector3 RequiredGapJumpDir;
+    public bool RequiredGapJumpSawAirborne;
+    public bool LastRunwaySafe;
+    public bool UnsafeHopCancelled;
+    public bool ExcludedProStrafe;
+}
+
+/// <summary>
+/// Wave 15 Pillar 2 shared simulation-tick traversal gaze controller (F3) and safe bounded
+/// pro-strafejump wish refiner (F4). Runs identically in training, evaluation, and live play
+/// across BOTH policy think ticks and repeat simulation ticks with zero per-tick allocations.
+/// </summary>
+public static class TraversalController
+{
+    /// <summary>Registered <see cref="Prof.Sample"/> scope name for traversal execution.</summary>
+    public const string ProfScopeName = "bot.nn.traversal";
+
+    // F3 integration parameters (astra_wave15_spec.md §F3).
+    public const float MaxYawRate = 175f;
+    public const float MaxYawAccel = 2400f;
+    public const float YawGain = 10f;
+    public const float MaxPitchRate = 120f;
+    public const float MaxPitchAccel = 1440f;
+    public const float PitchGain = 10f;
+
+    // F3 weapon & handoff recovery windows.
+    public const float WeaponCommitSeconds = 0.45f;
+    public const float WeaponPostFireRecoverySeconds = 0.20f;
+    public const float HandoffRecoveryMaxSeconds = 0.75f;
+    public const float HandoffRecoveryPitchBandDeg = 25f;
+    public const float HandoffRecoveryTargetClampDeg = 15f;
+    public const float ImpulseVetoSeconds = 0.35f;
+
+    // F4 / Wave 18 W18-C velocity-relative air-acceleration search & launch safety constants.
+    public const float ProStrafeMaxOffsetDeg = 80f;
+    public const float ProStrafeStepDeg = 10f;
+    public const int ProStrafeHalfSteps = 8; // k = -8..+8 (-80..+80 deg relative to velocity)
+    public const float ProStrafeGazeLeadDeg = 28f;
+    public const int ProStrafeMinSideTicks = 8;
+    public const float ProStrafeMinUrgency = 0.60f;
+    public const float ProStrafeMinClearanceQu = 128f;
+    public const float ProStrafeMaxHeadingCos = 0.9063078f; // cos(25 deg)
+    public const float ProStrafeBrakeDecel = 650f; // conservative braking deceleration -> v^2 / 1300
+    public const float ProStrafeReactionSeconds = 0.0625f; // 4 ticks @ 64 Hz
+    public const float ProStrafeLateralMarginQu = 64f; // -64, 0, +64 qu corridor lateral envelope
+    public const float ProStrafeSampleStepQu = 32f;
+    // Grounded/approach takeoff grace window (12 ticks @ 64 Hz = 0.1875 s) preserving verified
+    // required-jump/transit takeoff immunity across a brief unreachable gap-rim overhang.
+    public const int RequiredJumpRimGraceTicks = 12;
+
+    private const float Rad2Deg = 180f / MathF.PI;
+    private const float Deg2Rad = MathF.PI / 180f;
+
+    // Precomputed unit rotations for k = -8..+8 (angle = k * 10 deg, 0 allocs).
+    private static readonly float[] StrafeSearchCos = BuildStrafeSearchTable(cos: true);
+    private static readonly float[] StrafeSearchSin = BuildStrafeSearchTable(cos: false);
+
+    private static float[] BuildStrafeSearchTable(bool cos)
+    {
+        var arr = new float[ProStrafeHalfSteps * 2 + 1];
+        for (int k = -ProStrafeHalfSteps; k <= ProStrafeHalfSteps; k++)
+        {
+            float a = (k * ProStrafeStepDeg) * Deg2Rad;
+            arr[k + ProStrafeHalfSteps] = cos ? MathF.Cos(a) : MathF.Sin(a);
+        }
+        return arr;
+    }
+
+    // Precomputed unit directions for the 24-angle reference air-gain sweep (0 allocs).
+    private const int RefSweepCount = 24;
+    private static readonly float[] RefSweepCos = BuildSweepTable(cos: true);
+    private static readonly float[] RefSweepSin = BuildSweepTable(cos: false);
+
+    private static float[] BuildSweepTable(bool cos)
+    {
+        var arr = new float[RefSweepCount];
+        for (int i = 0; i < RefSweepCount; i++)
+        {
+            float a = i * (MathF.Tau / RefSweepCount);
+            arr[i] = cos ? MathF.Cos(a) : MathF.Sin(a);
+        }
+        return arr;
+    }
+
+    public static bool GazeEnabled => Cvars.FloatOr("bot_neural_traversal_gaze", 0f) != 0f;
+    public static bool ProStrafeEnabled => Cvars.FloatOr("bot_neural_pro_strafe", 0f) != 0f;
+    public static bool ShadowEnabled => Cvars.FloatOr("bot_neural_traversal_shadow", 0f) != 0f;
+    public static bool AnyEnabled => GazeEnabled || ProStrafeEnabled || ShadowEnabled;
+
+    public static void Reset(ref TraversalState state, Player bot)
+    {
+        state = default;
+        if (bot is not null)
+        {
+            state.HasView = true;
+            state.LastYaw = WrapAngle360(bot.ViewAngles.Y);
+            state.LastPitch = Math.Clamp(QMath.NormalizeSignedAngle(bot.ViewAngles.X), -90f, 90f);
+            state.LastTeleportTime = bot.LastTeleportTime;
+            state.LastJumpPadCount = bot.JumpPadCount;
+            state.LastKnockbackCount = bot.PhysicsKnockbackCount;
+        }
+    }
+
+    /// <summary>Wrap an angle delta strictly into <c>[-180, 180)</c>.</summary>
+    public static float WrapAngle180(float deg)
+    {
+        float wrapped = deg - MathF.Floor((deg + 180f) / 360f) * 360f;
+        return wrapped >= 180f ? wrapped - 360f : wrapped;
+    }
+
+    /// <summary>Normalize an angle strictly into <c>[0, 360)</c>.</summary>
+    public static float WrapAngle360(float deg)
+    {
+        float w = deg - MathF.Floor(deg / 360f) * 360f;
+        return w >= 360f ? 0f : (w < 0f ? w + 360f : w);
+    }
+
+    /// <summary>
+    /// Acceleration-limited proportional controller with braking-distance protection (spec §F3).
+    /// Never snaps to target when remaining error becomes small.
+    /// </summary>
+    public static float AdvanceAxis(
+        float error, ref float rate, float dt,
+        float maxRate, float maxAccel, float gain)
+    {
+        if (dt <= 0f || !float.IsFinite(error))
+            return 0f;
+
+        float brakeRate = MathF.Sqrt(2f * maxAccel * MathF.Abs(error));
+        float cap = MathF.Min(maxRate, brakeRate);
+        float desired = Math.Clamp(gain * error, -cap, cap);
+        rate += Math.Clamp(desired - rate, -maxAccel * dt, maxAccel * dt);
+        return rate * dt;
+    }
+
+    /// <summary>
+    /// Policy-decision step (16 Hz): resolve camera ownership precedence (1..7), compute bounded
+    /// traversal yaw/pitch targets, cache authorized world-space wish and F4 pro-strafe eligibility.
+    /// </summary>
+    public static void BeginDecision(
+        ref TraversalState state,
+        Player bot,
+        in MoveIntent intent,
+        in NeuralAction action,
+        Vector3 frameForward,
+        Vector3 currentView,
+        NavField? field,
+        float now,
+        float maxSpeed,
+        bool hasFinalViewOverride,
+        bool isCombatTracking,
+        bool isSettledHold,
+        bool earlyBrakeActive,
+        bool recenterActive,
+        bool excludeProStrafe)
+    {
+        using var _prof = Prof.Sample(ProfScopeName);
+
+        state.DecisionYawAccelNormSum = 0f;
+        state.DecisionYawAccelNormCount = 0;
+        state.CachedMaxSpeed = maxSpeed;
+        state.ExcludedProStrafe = excludeProStrafe;
+        state.UnsafeHopCancelled = false;
+        state.LastRunwaySafe = false;
+
+        // Detect external perturbations / discontinuities before computing targets.
+        bool discontinuity = AdoptExternalViewAndDiscontinuities(ref state, bot, currentView, now);
+        bool impulseVeto = IsImpulseVetoActive(ref state, bot, now);
+
+        // Track genuine accepted movement-weapon shot for the 0.20 s post-fire recovery window.
+        Weapon? actualEquipped = BotBrain.ActualEquippedWeapon(bot);
+        bool holdingMovementWeapon = NeuralObservation.IsMovementWeapon(actualEquipped);
+        WeaponSlotState slotState = bot.WeaponState(new WeaponSlot(0));
+        if (holdingMovementWeapon && slotState.AttackFinished > state.LastAcceptedAttackFinished + 1e-4f
+            && slotState.AttackFinished > now)
+        {
+            state.LastAcceptedAttackFinished = slotState.AttackFinished;
+            if (intent.WeaponMovementAllowed && !hasFinalViewOverride && !isCombatTracking && !isSettledHold)
+                state.WeaponUntil = MathF.Max(state.WeaponUntil, now + WeaponPostFireRecoverySeconds);
+        }
+
+        TraversalOwnerMode prevOwner = state.OwnerMode;
+        state.PrevOwnerMode = prevOwner;
+
+        // Priority 1: dead / observer.
+        if (bot.IsDead || bot.Health <= 0f || bot.IsObserver)
+        {
+            EnterNonTraversal(ref state, TraversalOwnerMode.Inactive, currentView, cancelWeapon: true);
+            return;
+        }
+
+        // Priority 2: expert combat or synthetic expert aim (unconditional authority; cancels traversal & weapon prep).
+        if (isCombatTracking || (hasFinalViewOverride && !isSettledHold))
+        {
+            EnterNonTraversal(ref state, TraversalOwnerMode.ExpertCombat, currentView, cancelWeapon: true);
+            return;
+        }
+
+        // Priority 3: settled hold.
+        if (isSettledHold)
+        {
+            EnterNonTraversal(ref state, TraversalOwnerMode.SettledHold, currentView, cancelWeapon: true);
+            return;
+        }
+
+        // Priority 4: movement-weapon preparation or firing.
+        bool weaponActive = false;
+        if (intent.WeaponMovementAllowed)
+        {
+            Weapon? requested = NeuralObservation.MovementWeaponAt(action.WeaponSelect);
+            bool genuineSwitch = requested is not null
+                && bot.OwnedWeaponSet.Has(requested)
+                && !ReferenceEquals(requested, actualEquipped);
+            if (genuineSwitch)
+                state.WeaponUntil = MathF.Max(state.WeaponUntil, now + WeaponCommitSeconds);
+
+            Weapon? effectiveWeapon = genuineSwitch ? requested : actualEquipped;
+            bool firingMovement = (holdingMovementWeapon || genuineSwitch)
+                && (action.Attack1 || (action.Attack2 && IsEffectiveMovementSecondary(bot, effectiveWeapon)));
+            if (firingMovement && intent.WeaponFireReady)
+                state.WeaponUntil = MathF.Max(state.WeaponUntil, now + WeaponPostFireRecoverySeconds);
+
+            bool validatedGapApproach = IsValidatedWeaponGapApproach(bot, in intent, field);
+            weaponActive = genuineSwitch
+                || firingMovement
+                || intent.WeaponCommitActive
+                || now < state.WeaponUntil
+                || validatedGapApproach;
+        }
+        else
+        {
+            state.WeaponUntil = 0f;
+        }
+
+        if (weaponActive)
+        {
+            EnterNonTraversal(ref state, TraversalOwnerMode.MovementWeapon, currentView, cancelWeapon: false);
+            return;
+        }
+
+        // Priority 5: swimming, ladder, jetpack (3D pitch-coupled physics), and instantaneous warp/pad/knockback
+        // launch discontinuity ticks. Airborne flight AFTER a jump-pad launch retains smooth bounded gaze control
+        // (so bots never stare at the ceiling on jump pads) while F4 pro-strafe and F5 ordinary speed stay excluded.
+        bool specialMovement = bot.WaterLevel >= 2
+            || (bot.Flags & EntFlags.WaterJump) != 0
+            || bot.LadderEntity is not null
+            || bot.UsingJetpack
+            || discontinuity;
+        if (specialMovement)
+        {
+            EnterNonTraversal(ref state, TraversalOwnerMode.SpecialMovement, currentView, cancelWeapon: false);
+            return;
+        }
+
+        // Priority 6: local braking or guarded recenter.
+        bool brakingMode = earlyBrakeActive
+            || recenterActive
+            || (intent.StopAtGoal && BotBrain.IsInsideLocalStopZone(bot.Origin, intent.GoalPos, field));
+
+        TraversalOwnerMode newMode = brakingMode
+            ? TraversalOwnerMode.BrakingOrRecenter
+            : TraversalOwnerMode.OrdinaryTraversal;
+
+        // Arm bounded handoff recovery whenever pitch starts outside the ±25° band (returning from expert
+        // combat, movement-weapon, special-movement, inactive ownership, or external angle perturbation).
+        float curPitch = Math.Clamp(QMath.NormalizeSignedAngle(currentView.X), -90f, 90f);
+        if (!state.InRecovery && MathF.Abs(curPitch) > HandoffRecoveryPitchBandDeg)
+        {
+            state.InRecovery = true;
+            state.RecoveryStartTime = now;
+            state.RecoveryUntil = now + HandoffRecoveryMaxSeconds;
+        }
+        else if (state.InRecovery && MathF.Abs(curPitch) <= HandoffRecoveryPitchBandDeg)
+        {
+            state.InRecovery = false;
+        }
+
+        if (prevOwner != newMode)
+            state.HasLastTickYawRate = false;
+
+        state.OwnerMode = newMode;
+        state.Active = true;
+
+        // Compute horizontal route tangent (0.65 near + 0.35 far; fallback goal -> velocity -> current yaw).
+        Vector3 routeDir = ComputeHorizontalRouteTangent(bot, in intent, currentView, out bool hasDirectionalGoal);
+        state.RouteDirection = routeDir;
+        CacheRouteCorridor(ref state, bot, in intent, field);
+        float routeYaw = WrapAngle360(MathF.Atan2(routeDir.Y, routeDir.X) * Rad2Deg);
+
+        float u = Math.Clamp(action.YawDelta / NeuralAction.MaxYawRate, -1f, 1f);
+        float v = Math.Clamp(action.PitchDelta / NeuralAction.MaxPitchRate, -1f, 1f);
+
+        float xySpeed = MathF.Sqrt(bot.Velocity.X * bot.Velocity.X + bot.Velocity.Y * bot.Velocity.Y);
+        float curYaw = WrapAngle360(currentView.Y);
+
+        if (brakingMode)
+        {
+            if (xySpeed > 180f)
+            {
+                float velYaw = WrapAngle360(MathF.Atan2(bot.Velocity.Y, bot.Velocity.X) * Rad2Deg);
+                state.TargetYaw = WrapAngle360(velYaw + 0.65f * WrapAngle180(routeYaw - velYaw));
+            }
+            else
+            {
+                state.TargetYaw = hasDirectionalGoal ? routeYaw : curYaw;
+            }
+            state.TargetPitch = 0f;
+        }
+        else
+        {
+            if (xySpeed > 180f)
+            {
+                float velYaw = WrapAngle360(MathF.Atan2(bot.Velocity.Y, bot.Velocity.X) * Rad2Deg);
+                if (bot.OnGround)
+                {
+                    float groundBase = velYaw + 0.65f * WrapAngle180(routeYaw - velYaw);
+                    state.TargetYaw = WrapAngle360(groundBase + 25f * u);
+                }
+                else
+                {
+                    float airBase = velYaw + 0.20f * WrapAngle180(routeYaw - velYaw);
+                    float airOffset = Math.Clamp(WrapAngle180(airBase - velYaw) + 60f * u, -60f, 60f);
+                    state.TargetYaw = WrapAngle360(velYaw + airOffset);
+                }
+            }
+            else if (bot.OnGround && !hasDirectionalGoal && xySpeed < 12f)
+            {
+                state.TargetYaw = curYaw;
+            }
+            else
+            {
+                state.TargetYaw = WrapAngle360(routeYaw + 25f * u);
+            }
+
+            float terrainPitch = ComputeTerrainPitch(bot.Origin, in intent, !bot.OnGround);
+            state.TargetPitch = Math.Clamp(terrainPitch + 15f * v, -20f, 25f);
+            if (state.InRecovery)
+                state.TargetPitch = Math.Clamp(state.TargetPitch, -HandoffRecoveryTargetClampDeg, HandoffRecoveryTargetClampDeg);
+        }
+
+        // Cache authorized world-space wish direction and magnitude (exact match to ActionSpace.ToMoveValues).
+        float fx = frameForward.X, fy = frameForward.Y;
+        float flen = MathF.Sqrt(fx * fx + fy * fy);
+        if (flen < 1e-4f) { fx = 1f; fy = 0f; } else { fx /= flen; fy /= flen; }
+        Vector3 worldWish = new(
+            fx * action.MoveForward + fy * action.MoveRight,
+            fy * action.MoveForward - fx * action.MoveRight,
+            0f);
+        state.WorldWish = worldWish;
+        state.CachedMoveMagnitude = MathF.Sqrt(worldWish.X * worldWish.X + worldWish.Y * worldWish.Y);
+
+        // Never reintroduce masked movement during early brake or recenter on repeat ticks.
+        state.AllowRepeatProjection = !earlyBrakeActive && !recenterActive && state.CachedMoveMagnitude > 1e-4f;
+
+        // Evaluate F4 / W18-C safe pro-strafe eligibility at decision boundary (re-checked dynamically every tick).
+        state.ProStrafeDecisionEligible = !excludeProStrafe
+            && !impulseVeto
+            && newMode == TraversalOwnerMode.OrdinaryTraversal
+            && !action.Crouch
+            && !bot.IsDucked
+            && state.CachedMoveMagnitude > 0.1f
+            && EvaluateProStrafeDecisionSafety(ref state, bot, in intent, field, worldWish, routeDir, action.Jump);
+
+        if (!state.ProStrafeDecisionEligible)
+        {
+            state.StrafeOffset = 0f;
+            state.StrafeSide = 0;
+            state.SideTicks = 0;
+        }
+    }
+
+    /// <summary>
+    /// Per-simulation-tick integration (64 Hz — runs on tick 0 inside <see cref="NeuralLocomotor.Think"/>
+    /// AND on repeat ticks 1..3 inside <see cref="BotBrain.ThinkProduce"/>).
+    /// </summary>
+    public static void AdvanceTick(
+        ref TraversalState state,
+        Player bot,
+        NavField? field,
+        float dt,
+        float now,
+        float maxSpeed,
+        bool gazeEnabled,
+        bool proStrafeEnabled,
+        bool shadowEnabled,
+        bool preserveMaskedMove,
+        ref Vector3 viewAngles,
+        ref Vector3 moveValues)
+    {
+        bool dummyJump = false;
+        AdvanceTick(ref state, bot, field, dt, now, maxSpeed, gazeEnabled, proStrafeEnabled,
+            shadowEnabled, preserveMaskedMove, ref viewAngles, ref moveValues, ref dummyJump, features: null);
+    }
+
+    /// <summary>
+    /// Per-simulation-tick integration (64 Hz) including Wave 18 W18-C velocity-relative pro-strafe
+    /// wish search, mandatory launch/braking safety envelope, and effective unsafe optional hop cancellation.
+    /// </summary>
+    public static void AdvanceTick(
+        ref TraversalState state,
+        Player bot,
+        NavField? field,
+        float dt,
+        float now,
+        float maxSpeed,
+        bool gazeEnabled,
+        bool proStrafeEnabled,
+        bool shadowEnabled,
+        bool preserveMaskedMove,
+        ref Vector3 viewAngles,
+        ref Vector3 moveValues,
+        ref bool buttonJump,
+        MapFeatures? features = null)
+    {
+        using var _prof = Prof.Sample(ProfScopeName);
+
+        bool applyGaze = gazeEnabled;
+        bool applyStrafe = proStrafeEnabled && !preserveMaskedMove;
+        state.LastDecisionShadowOnly = shadowEnabled && !applyGaze && !applyStrafe;
+        state.UnsafeHopCancelled = false;
+
+        // Adopt external perturbations (damage shake, teleporter, pad, knockback) first.
+        bool discontinuity = AdoptExternalViewAndDiscontinuities(ref state, bot, viewAngles, now);
+        bool impulseVeto = IsImpulseVetoActive(ref state, bot, now);
+        if (discontinuity || !state.Active || state.OwnerMode is not (TraversalOwnerMode.OrdinaryTraversal or TraversalOwnerMode.BrakingOrRecenter))
+        {
+            if (discontinuity)
+            {
+                state.YawRate = 0f;
+                state.PitchRate = 0f;
+                state.StrafeOffset = 0f;
+                state.StrafeSide = 0;
+                state.SideTicks = 0;
+            }
+            state.LastRunwaySafe = false;
+            state.ShadowProposedYaw = WrapAngle360(viewAngles.Y);
+            state.ShadowProposedPitch = Math.Clamp(QMath.NormalizeSignedAngle(viewAngles.X), -90f, 90f);
+            state.ShadowProposedMove = moveValues;
+            state.LastYaw = state.ShadowProposedYaw;
+            state.LastPitch = state.ShadowProposedPitch;
+            state.HasView = true;
+            return;
+        }
+
+        // Pre-check pro-strafe airborne runway eligibility so smooth human gaze can lead gently into the
+        // optimal strafe side (while remaining strictly bounded by 175 deg/s, 2,400 deg/s^2, and +/-45 deg route cone).
+        float xySpeed = MathF.Sqrt(bot.Velocity.X * bot.Velocity.X + bot.Velocity.Y * bot.Velocity.Y);
+        bool tickStrafeCandidate = (proStrafeEnabled || shadowEnabled)
+            && !preserveMaskedMove
+            && state.AllowRepeatProjection
+            && !impulseVeto
+            && !state.ExcludedProStrafe
+            && state.ProStrafeDecisionEligible
+            && state.OwnerMode == TraversalOwnerMode.OrdinaryTraversal
+            && !bot.OnGround
+            && !bot.IsDucked
+            && bot.WaterLevel == 0
+            && (bot.Flags & EntFlags.WaterJump) == 0
+            && bot.LadderEntity is null
+            && !bot.UsingJetpack
+            && bot.JumpPadCount == 0
+            && bot.GroundEntity is null
+            && state.CachedMoveMagnitude > 0.1f
+            && xySpeed > 180f;
+
+        bool runwaySafe = false;
+        if (tickStrafeCandidate)
+        {
+            runwaySafe = IsRunwayAndLandingEnvelopeSafe(
+                bot, field, in state, xySpeed, assumeJumpIfGrounded: false);
+            state.LastRunwaySafe = runwaySafe;
+        }
+        else if (state.OwnerMode == TraversalOwnerMode.OrdinaryTraversal
+                 && state.ProStrafeDecisionEligible
+                 && bot.OnGround
+                 && !impulseVeto
+                 && field is not null)
+        {
+            // Keep LastRunwaySafe current on grounded ticks (fixing the grounded ballistic airtime gap
+            // when a hop is imminent) so reward shaping and launch checks never read stale state.
+            state.LastRunwaySafe = IsRunwayAndLandingEnvelopeSafe(
+                bot, field, in state, MathF.Max(xySpeed, maxSpeed), assumeJumpIfGrounded: buttonJump || xySpeed > 180f);
+        }
+        else
+        {
+            state.LastRunwaySafe = false;
+        }
+
+        // ---- F3 tick-rate camera integration (preserving human 175 deg/s, 2400 deg/s^2, 120 deg/s, 1440 deg/s^2 limits) ----
+        float curYaw = WrapAngle360(viewAngles.Y);
+        float curPitch = Math.Clamp(QMath.NormalizeSignedAngle(viewAngles.X), -90f, 90f);
+
+        float effectiveTargetYaw = state.TargetYaw;
+        if (applyGaze && applyStrafe && tickStrafeCandidate && runwaySafe)
+        {
+            Vector3 routeDir = state.RouteDirection;
+            float routeYaw = WrapAngle360(MathF.Atan2(routeDir.Y, routeDir.X) * Rad2Deg);
+            float velYaw = WrapAngle360(MathF.Atan2(bot.Velocity.Y, bot.Velocity.X) * Rad2Deg);
+            float velVsRoute = WrapAngle180(routeYaw - velYaw);
+            int leadSide = state.StrafeSide != 0 ? state.StrafeSide : (velVsRoute >= 0f ? 1 : -1);
+            float leadYaw = WrapAngle360(velYaw + ProStrafeGazeLeadDeg * leadSide);
+            float relRoute = Math.Clamp(WrapAngle180(leadYaw - routeYaw), -45f, 45f);
+            effectiveTargetYaw = WrapAngle360(routeYaw + relRoute);
+        }
+
+        float yawRate = state.YawRate;
+        float pitchRate = state.PitchRate;
+        float yawError = WrapAngle180(effectiveTargetYaw - curYaw);
+        bool pitchRecovering = state.InRecovery || MathF.Abs(curPitch) > HandoffRecoveryPitchBandDeg;
+        float effectiveTargetPitch = pitchRecovering
+            ? Math.Clamp(state.TargetPitch, -HandoffRecoveryTargetClampDeg, HandoffRecoveryTargetClampDeg)
+            : state.TargetPitch;
+        float pitchError = effectiveTargetPitch - curPitch;
+
+        float dyaw = AdvanceAxis(yawError, ref yawRate, dt, MaxYawRate, MaxYawAccel, YawGain);
+        float dpitch = AdvanceAxis(pitchError, ref pitchRate, dt, MaxPitchRate, MaxPitchAccel, PitchGain);
+
+        float proposedYaw = WrapAngle360(curYaw + dyaw);
+        float proposedPitch = Math.Clamp(curPitch + dpitch, -90f, 90f);
+
+        state.ShadowProposedYaw = proposedYaw;
+        state.ShadowProposedPitch = proposedPitch;
+
+        if (applyGaze)
+        {
+            state.YawRate = yawRate;
+            state.PitchRate = pitchRate;
+            viewAngles = new Vector3(proposedPitch, proposedYaw, 0f);
+            state.LastYaw = proposedYaw;
+            state.LastPitch = proposedPitch;
+            state.HasView = true;
+
+            if (state.HasLastTickYawRate && dt > 1e-6f)
+            {
+                float yawAccel = (yawRate - state.LastTickYawRate) / dt;
+                state.DecisionYawAccelNormSum += Math.Clamp(MathF.Abs(yawAccel) / MaxYawAccel, 0f, 1f);
+                state.DecisionYawAccelNormCount++;
+            }
+            state.LastTickYawRate = yawRate;
+            state.HasLastTickYawRate = true;
+
+            if (state.InRecovery && MathF.Abs(proposedPitch) <= HandoffRecoveryPitchBandDeg)
+                state.InRecovery = false;
+        }
+        else
+        {
+            state.LastYaw = curYaw;
+            state.LastPitch = curPitch;
+            state.HasView = true;
+        }
+
+        // Track airborne phase while a required-jump grace latch is armed so landing on a reachable
+        // FlatWalk surface expires the latch promptly once the gap has been crossed.
+        if (!bot.OnGround && (state.RequiredGapJumpGraceTicks > 0 || state.RequiredTransitGraceTicks > 0))
+            state.RequiredGapJumpSawAirborne = true;
+
+        // ---- W18-C effective jump cancellation on high-confidence unsafe optional speed hops ----
+        // Strictly gated on ordinary pro-strafe traversal (never cancels required gap jumps, pads, transits,
+        // ladders, water jumps, movement weapons, or non-pro-strafe runs).
+        float finalYaw = applyGaze ? proposedYaw : curYaw;
+        Vector3 finalView = new(applyGaze ? proposedPitch : curPitch, finalYaw, 0f);
+
+        bool rimGraceActive = state.RouteHereUnreachableOrUnknown;
+        bool transitExempt = state.RouteRequiresJumpOrTransit
+            || (rimGraceActive && state.RequiredTransitGraceTicks > 0);
+        bool hasAlignedGapJump =
+            (state.RouteRequiresGapJump && IsLaunchAlignedWithRoute(bot, in state, xySpeed, state.RouteDirection))
+            || (rimGraceActive && state.RequiredGapJumpGraceTicks > 0
+                && (IsLaunchAlignedWithRoute(bot, in state, xySpeed, state.RouteDirection)
+                    || IsLaunchAlignedWithRoute(bot, in state, xySpeed, state.RequiredGapJumpDir)));
+        bool allowRunoffThroughUpcomingGap = hasAlignedGapJump
+            || (state.RouteHasAlignedJumpApproach
+                && IsLaunchAlignedWithRoute(bot, in state, xySpeed, state.RouteDirection));
+        // At a genuine gap rim (<= 64 qu of standable runway left ahead, or already on an unreachable rim overhang),
+        // an aligned required gap jump is unconditionally exempt from optional speed-hop cancellation.
+        // Further back on the runway (> 64 qu of solid ground still ahead), skip post-landing braking runoff
+        // so speed-building run-up hops pass freely, while still catching a premature jump whose ballistic arc
+        // itself would fall short directly into the pit before reaching the rim.
+        bool gapJumpExempt = hasAlignedGapJump
+            && (rimGraceActive || field is null || IsNearGapRimAlongLaunch(bot, field, in state, xySpeed));
+
+        // Decay grace latches tick-by-tick (only when the corresponding requirement is no longer directly active).
+        if (!state.RouteRequiresGapJump && state.RequiredGapJumpGraceTicks > 0)
+            state.RequiredGapJumpGraceTicks--;
+        if (!state.RouteRequiresJumpOrTransit && state.RequiredTransitGraceTicks > 0)
+            state.RequiredTransitGraceTicks--;
+
+        if (applyStrafe
+            && buttonJump
+            && !impulseVeto
+            && !state.ExcludedProStrafe
+            && state.OwnerMode == TraversalOwnerMode.OrdinaryTraversal
+            && !transitExempt
+            && !gapJumpExempt
+            && field is not null
+            && bot.WaterLevel == 0
+            && (bot.Flags & EntFlags.WaterJump) == 0
+            && bot.LadderEntity is null
+            && !bot.UsingJetpack
+            && bot.JumpPadCount == 0
+            && (bot.OnGround || IsAboutToTouchDown(bot, field))
+            && (features is null || !NavDistanceField.IsInsideValidatedTransit(field, bot.Origin, features))
+            && IsHighConfidenceUnsafeOptionalJump(
+                bot, field, features, in state, xySpeed, maxSpeed,
+                skipPostLandingRunoff: allowRunoffThroughUpcomingGap))
+        {
+            buttonJump = false;
+            state.UnsafeHopCancelled = true;
+            state.LastRunwaySafe = false;
+            state.StrafeOffset = 0f;
+            state.StrafeSide = 0;
+            state.SideTicks = 0;
+        }
+
+        // ---- W18-C velocity-relative air-acceleration wish search & tick-rate projection ----
+        if (preserveMaskedMove || !state.AllowRepeatProjection)
+        {
+            state.ShadowProposedMove = moveValues;
+            state.StrafeOffset = 0f;
+            state.StrafeSide = 0;
+            state.SideTicks = 0;
+            return;
+        }
+
+        Vector3 baseWish = state.WorldWish;
+        Vector3 selectedWish = baseWish;
+
+        if (tickStrafeCandidate && runwaySafe && !state.UnsafeHopCancelled)
+        {
+            selectedWish = RefineAirWish(ref state, bot, finalView, baseWish, maxSpeed, dt, applyStrafe);
+        }
+        else
+        {
+            // Dynamic safety veto or grounded tick: immediately return to original authorized wish.
+            state.StrafeOffset = 0f;
+            state.StrafeSide = 0;
+            state.SideTicks = 0;
+        }
+
+        Vector3 proposedMove = ProjectWorldWishToView(selectedWish, finalYaw, maxSpeed);
+        state.ShadowProposedMove = proposedMove;
+
+        if (applyStrafe)
+        {
+            moveValues = proposedMove;
+        }
+        else if (applyGaze)
+        {
+            // F3 alone (pro_strafe=0): reproject original authorized world wish into the tick's final view yaw.
+            moveValues = ProjectWorldWishToView(baseWish, finalYaw, maxSpeed);
+        }
+    }
+
+    /// <summary>
+    /// Pure bounded 24-angle air-acceleration reference sweep using stock <see cref="PlayerPhysics.EvaluateAirAcceleration"/>.
+    /// Returns the maximum achievable horizontal speed gain (qu/s) over one tick from <paramref name="velocity"/>.
+    /// Zero allocations.
+    /// </summary>
+    public static float ComputeReferenceMaxAirGain(
+        Vector3 velocity, in MovementParameters mp, bool isDucked,
+        Vector3 viewAngles, float maxSpeed, float dt)
+    {
+        float speedBefore = MathF.Sqrt(velocity.X * velocity.X + velocity.Y * velocity.Y);
+        float bestGain = 0f;
+        for (int i = 0; i < RefSweepCount; i++)
+        {
+            Vector3 move = new(RefSweepCos[i] * maxSpeed, RefSweepSin[i] * maxSpeed, 0f);
+            Vector3 next = PlayerPhysics.EvaluateAirAcceleration(velocity, in mp, isDucked, viewAngles, move, dt);
+            float speedAfter = MathF.Sqrt(next.X * next.X + next.Y * next.Y);
+            float gain = speedAfter - speedBefore;
+            if (gain > bestGain)
+                bestGain = gain;
+        }
+        return bestGain;
+    }
+
+    /// <summary>
+    /// Wave 18 W18-C velocity-relative air-acceleration search (<c>k = -8..+8</c>, <c>angle = k * 10 deg</c>
+    /// relative to horizontal velocity direction) with 8-tick side-switch hysteresis, route alignment, and exact
+    /// stock <see cref="PlayerPhysics.EvaluateAirAcceleration"/> scoring:
+    /// <c>score = next.Length() + 0.25f * Dot(next, routeDir)</c>. Zero heap allocations.
+    /// </summary>
+    private static Vector3 RefineAirWish(
+        ref TraversalState state,
+        Player bot,
+        Vector3 finalView,
+        Vector3 baseWish,
+        float maxSpeed,
+        float dt,
+        bool commitState)
+    {
+        MovementParameters mp = Api.Services is not null
+            ? MovementParameters.FromCvars()
+            : MovementParameters.Defaults;
+
+        Vector3 vel = bot.Velocity;
+        float speedBefore = MathF.Sqrt(vel.X * vel.X + vel.Y * vel.Y);
+        if (speedBefore < 1e-3f)
+            return baseWish;
+
+        Vector3 velDir = new(vel.X / speedBefore, vel.Y / speedBefore, 0f);
+        Vector3 routeDir = state.RouteDirection;
+
+        float bestScore = float.NegativeInfinity;
+        int bestK = 0;
+        Vector3 bestWish = baseWish;
+        bool foundAny = false;
+
+        int curSide = state.StrafeSide;
+        int sideTicks = state.SideTicks;
+
+        for (int k = -ProStrafeHalfSteps; k <= ProStrafeHalfSteps; k++)
+        {
+            // 8-tick side-switch hysteresis.
+            if (k * curSide < 0 && sideTicks < ProStrafeMinSideTicks)
+                continue;
+
+            int idx = k + ProStrafeHalfSteps;
+            float cs = StrafeSearchCos[idx];
+            float sn = StrafeSearchSin[idx];
+            Vector3 wish = new(velDir.X * cs - velDir.Y * sn, velDir.X * sn + velDir.Y * cs, 0f);
+
+            // Route alignment requirement.
+            if (wish.X * routeDir.X + wish.Y * routeDir.Y <= 0f)
+                continue;
+
+            Vector3 candMove = ProjectWorldWishToView(wish, finalView.Y, maxSpeed);
+            Vector3 next = PlayerPhysics.EvaluateAirAcceleration(vel, in mp, bot.IsDucked, finalView, candMove, dt);
+            float score = next.Length() + 0.25f * (next.X * routeDir.X + next.Y * routeDir.Y);
+
+            if (score > bestScore)
+            {
+                bestScore = score;
+                bestK = k;
+                bestWish = wish;
+                foundAny = true;
+            }
+        }
+
+        if (!foundAny)
+            return baseWish;
+
+        if (commitState)
+        {
+            state.StrafeOffset = bestK * ProStrafeStepDeg;
+            int chosenSide = bestK > 0 ? 1 : (bestK < 0 ? -1 : 0);
+            if (chosenSide != 0)
+            {
+                if (chosenSide == state.StrafeSide)
+                    state.SideTicks++;
+                else
+                {
+                    state.StrafeSide = chosenSide;
+                    state.SideTicks = 1;
+                }
+            }
+            else
+            {
+                state.StrafeSide = 0;
+                state.SideTicks = 0;
+            }
+        }
+
+        return bestWish;
+    }
+
+    private static void CacheRouteCorridor(
+        ref TraversalState state, Player bot, in MoveIntent intent, NavField? field)
+    {
+        Vector3[]? pts = intent.PrecomputedRibbonPoints;
+        if (pts is not null && pts.Length > 0)
+        {
+            int count = Math.Min(pts.Length, 6);
+            state.RoutePtCount = count;
+            state.RoutePt0 = count > 0 ? pts[0] : Vector3.Zero;
+            state.RoutePt1 = count > 1 ? pts[1] : Vector3.Zero;
+            state.RoutePt2 = count > 2 ? pts[2] : Vector3.Zero;
+            state.RoutePt3 = count > 3 ? pts[3] : Vector3.Zero;
+            state.RoutePt4 = count > 4 ? pts[4] : Vector3.Zero;
+            state.RoutePt5 = count > 5 ? pts[5] : Vector3.Zero;
+        }
+        else
+        {
+            int c = 0;
+            if (intent.CorridorA != Vector3.Zero) { state.RoutePt0 = intent.CorridorA; c = 1; }
+            if (intent.CorridorB != Vector3.Zero)
+            {
+                if (c == 0) state.RoutePt0 = intent.CorridorB;
+                else state.RoutePt1 = intent.CorridorB;
+                c++;
+            }
+            if (c == 0 && intent.GoalPos != Vector3.Zero)
+            {
+                state.RoutePt0 = intent.GoalPos;
+                c = 1;
+            }
+            state.RoutePtCount = c;
+        }
+
+        // Preserve verified required gap jumps, disconnected trick-jump platforms (e.g. S8 TrickJumps),
+        // jump pads, teleporters/warpzones, step-ups > StepHeight, and movement-weapon climbs strictly
+        // outside optional jump cancellation.
+        // Distinguish a genuinely disconnected platform (all local ±64 qu neighbors unreachable) from a bot
+        // merely grazing the 16-qu rim of a connected cliff corridor (where an adjacent ±64 qu cell is reachable).
+        bool hereUnreachable = intent.Route is not null
+            && intent.HasPrecomputedDistanceHere
+            && intent.PrecomputedDistanceHere >= NavDistanceField.Unreachable;
+        bool platformUnreachable = intent.Route is null;
+        float nearestNeighborDist = NavDistanceField.Unreachable;
+        if (!platformUnreachable && hereUnreachable)
+        {
+            Vector3 rd = state.RouteDirection;
+            Vector3 ld = new(-rd.Y, rd.X, 0f);
+            float dBack64 = intent.Route!.DistanceAt(bot.Origin - rd * 64f);
+            float dLeft64 = intent.Route.DistanceAt(bot.Origin + ld * 64f);
+            float dRight64 = intent.Route.DistanceAt(bot.Origin - ld * 64f);
+            nearestNeighborDist = MathF.Min(dBack64, MathF.Min(dLeft64, dRight64));
+            platformUnreachable = nearestNeighborDist >= NavDistanceField.Unreachable;
+        }
+
+        bool reqTransitOrClimb = platformUnreachable
+            || intent.WeaponCommitActive
+            || (intent.CorridorA != Vector3.Zero && intent.CorridorA.Z - bot.Origin.Z > BotNavigation.StepHeight);
+        bool reqGapJump = false;
+        bool alignedJumpApproach = false;
+
+        if (!reqTransitOrClimb && intent.PrecomputedRibbonExtra is { Length: >= 4 } extra)
+        {
+            // Immediate segments 0..1 (0..400 qu): JumpPad (0.75) / TeleporterOrWarpzone (1.00) are unconditional;
+            // Jump (0.50) preserves both the gap takeoff (seg 0) and its immediate speed run-up (seg 1) whenever
+            // launch velocity is aligned with the route, while off-axis cliff drifts still cancel!
+            float cat0 = extra[2];
+            float cat1 = extra.Length >= 8 ? extra[NeuralObservation.RibbonExtraChannels + 2] : 0f;
+            if (cat0 >= 0.70f || cat1 >= 0.70f)
+            {
+                reqTransitOrClimb = true;
+            }
+            else if (cat0 >= 0.45f || cat1 >= 0.45f)
+            {
+                reqGapJump = true;
+            }
+            else
+            {
+                // Run-up segments 2..4 (400..1000 qu): when a required Jump/JumpPad/Teleporter lies straight ahead
+                // on the runway (all waypoints up to, across, and beyond the gap aligned within ~25 deg of routeDir,
+                // excluding L-turns or corner-cut jumps), allow safe speed-building run-up hops that land on the
+                // launch runway without requiring a full post-landing stop before the gap.
+                int segCount = Math.Min(extra.Length / NeuralObservation.RibbonExtraChannels, state.RoutePtCount);
+                int maxSeg = Math.Min(segCount, 5);
+                Vector3 rd = state.RouteDirection;
+                for (int s = 2; s < maxSeg; s++)
+                {
+                    int o = s * NeuralObservation.RibbonExtraChannels;
+                    if (extra[o + 2] >= 0.45f && extra[o + 3] >= 0.5f)
+                    {
+                        bool alignedRunway = true;
+                        int checkEnd = Math.Min(segCount - 1, s + 1);
+                        Vector3 prevP = bot.Origin;
+                        for (int k = 0; k <= checkEnd; k++)
+                        {
+                            Vector3 ptK = GetRoutePt(in state, k);
+                            Vector3 toPt = ptK - bot.Origin;
+                            toPt.Z = 0f;
+                            float lenSq = toPt.LengthSquared();
+                            if (lenSq >= 64f)
+                            {
+                                float inv = 1f / MathF.Sqrt(lenSq);
+                                if ((toPt.X * rd.X + toPt.Y * rd.Y) * inv < 0.90f)
+                                {
+                                    alignedRunway = false;
+                                    break;
+                                }
+                            }
+                            Vector3 seg = ptK - prevP;
+                            seg.Z = 0f;
+                            float segSq = seg.LengthSquared();
+                            if (segSq >= 64f)
+                            {
+                                float inv = 1f / MathF.Sqrt(segSq);
+                                if ((seg.X * rd.X + seg.Y * rd.Y) * inv < 0.90f)
+                                {
+                                    alignedRunway = false;
+                                    break;
+                                }
+                            }
+                            prevP = ptK;
+                        }
+                        if (alignedRunway)
+                        {
+                            alignedJumpApproach = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        // At an overhanging gap rim where the bot's 32x32 hull is still grounded on the edge (so distanceHere
+        // transiently flips to Unreachable and ribbon to Unknown, while a neighbor behind on the launch platform
+        // is reachable), detect a genuine gap crossing toward a strictly closer reachable surface on the far side.
+        if (!reqTransitOrClimb && !reqGapJump && hereUnreachable && !platformUnreachable && field is not null)
+        {
+            if (IsGapRimTowardReachableFarSide(bot, field, intent.Route!, state.RouteDirection, nearestNeighborDist))
+                reqGapJump = true;
+        }
+
+        bool ribbonValid = intent.PrecomputedRibbonExtra is { Length: >= 4 } re && re[3] >= 0.5f;
+        state.RouteRequiresJumpOrTransit = reqTransitOrClimb;
+        state.RouteRequiresGapJump = reqGapJump;
+        state.RouteHasAlignedJumpApproach = alignedJumpApproach;
+        state.RouteHereUnreachableOrUnknown = hereUnreachable || !ribbonValid;
+
+        if (!bot.OnGround && (state.RequiredGapJumpGraceTicks > 0 || state.RequiredTransitGraceTicks > 0))
+            state.RequiredGapJumpSawAirborne = true;
+
+        if (reqTransitOrClimb)
+        {
+            state.RequiredTransitGraceTicks = RequiredJumpRimGraceTicks;
+            state.RequiredGapJumpSawAirborne = false;
+        }
+
+        if (reqGapJump)
+        {
+            state.RequiredGapJumpGraceTicks = RequiredJumpRimGraceTicks;
+            state.RequiredGapJumpDir = state.RouteDirection;
+            state.RequiredGapJumpSawAirborne = false;
+        }
+        else if (!reqTransitOrClimb)
+        {
+            if (bot.OnGround && state.RequiredGapJumpSawAirborne && !hereUnreachable && intent.Route is not null && ribbonValid)
+            {
+                state.RequiredGapJumpGraceTicks = 0;
+                state.RequiredTransitGraceTicks = 0;
+                state.RequiredGapJumpSawAirborne = false;
+            }
+        }
+    }
+
+    private static bool IsGapRimTowardReachableFarSide(
+        Player bot, NavField field, NavDistanceField route, Vector3 routeDir, float backDist)
+    {
+        if (backDist >= NavDistanceField.Unreachable)
+            return false;
+        float rLenSq = routeDir.X * routeDir.X + routeDir.Y * routeDir.Y;
+        if (rLenSq < 1e-4f)
+            return false;
+
+        const NavContent UnsafeMask =
+            NavContent.Void | NavContent.Lethal | NavContent.Lava | NavContent.Slime | NavContent.Harmful;
+        float feetZ = bot.Origin.Z - NavDistanceField.OriginAboveFloor;
+        bool sawGap = false;
+
+        for (float d = 48f; d <= 448f; d += 32f)
+        {
+            float px = bot.Origin.X + routeDir.X * d;
+            float py = bot.Origin.Y + routeDir.Y * d;
+
+            if (!field.TrySampleBelow(new Vector3(px, py, feetZ + 64f), out FloorSpan sp))
+            {
+                if (d <= 224f) sawGap = true;
+                continue;
+            }
+
+            if (sp.Has(UnsafeMask) || !sp.Has(NavContent.Standable) || (feetZ - sp.FloorZ > 96f))
+            {
+                if (d <= 224f) sawGap = true;
+                continue;
+            }
+
+            if (sawGap && sp.Clearance >= NavField.MinStandClearance
+                && sp.FloorZ >= feetZ - 128f && sp.FloorZ <= feetZ + 64f)
+            {
+                float farDist = route.DistanceAt(new Vector3(px, py, sp.FloorZ + NavDistanceField.OriginAboveFloor));
+                if (farDist < backDist - 16f)
+                    return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsNearGapRimAlongLaunch(Player bot, NavField field, in TraversalState state, float xySpeed)
+    {
+        Vector3 dir;
+        if (xySpeed >= 120f)
+        {
+            dir = new Vector3(bot.Velocity.X / xySpeed, bot.Velocity.Y / xySpeed, 0f);
+        }
+        else if (state.CachedMoveMagnitude > 0.1f)
+        {
+            float wLen = MathF.Sqrt(state.WorldWish.X * state.WorldWish.X + state.WorldWish.Y * state.WorldWish.Y);
+            dir = wLen >= 1e-4f ? new Vector3(state.WorldWish.X / wLen, state.WorldWish.Y / wLen, 0f) : state.RouteDirection;
+        }
+        else
+        {
+            dir = state.RouteDirection;
+        }
+
+        if (dir.X * dir.X + dir.Y * dir.Y < 1e-4f)
+            return true;
+
+        const NavContent UnsafeMask =
+            NavContent.Void | NavContent.Lethal | NavContent.Lava | NavContent.Slime | NavContent.Harmful;
+        float feetZ = bot.Origin.Z - NavDistanceField.OriginAboveFloor;
+
+        // If any sample within the next 64 qu (32, 64 qu — 2 nav cells / ~1-2 decisions at run speed)
+        // along launch direction lacks safe standable support (gap, drop > StepHeight, void, hazard),
+        // the bot is at the takeoff rim -> never veto.
+        for (float d = 32f; d <= 64f; d += 32f)
+        {
+            float px = bot.Origin.X + dir.X * d;
+            float py = bot.Origin.Y + dir.Y * d;
+            if (!field.TrySampleBelow(new Vector3(px, py, feetZ + BotNavigation.StepHeight), out FloorSpan sp))
+                return true;
+            if (!sp.Has(NavContent.Standable) || sp.Has(UnsafeMask) || sp.Clearance < NavField.MinStandClearance)
+                return true;
+            if (feetZ - sp.FloorZ > BotNavigation.StepHeight)
+                return true;
+        }
+        return false;
+    }
+
+    private static bool IsLaunchAlignedWithRoute(Player bot, in TraversalState state, float xySpeed, Vector3 routeDir)
+    {
+        if (routeDir.X * routeDir.X + routeDir.Y * routeDir.Y < 1e-4f)
+            return false;
+
+        Vector3 dir;
+        if (xySpeed >= 120f)
+        {
+            dir = new Vector3(bot.Velocity.X / xySpeed, bot.Velocity.Y / xySpeed, 0f);
+        }
+        else if (state.CachedMoveMagnitude > 0.1f)
+        {
+            float wLen = MathF.Sqrt(state.WorldWish.X * state.WorldWish.X + state.WorldWish.Y * state.WorldWish.Y);
+            if (wLen < 1e-4f) return true;
+            dir = new Vector3(state.WorldWish.X / wLen, state.WorldWish.Y / wLen, 0f);
+        }
+        else
+        {
+            return true;
+        }
+        return dir.X * routeDir.X + dir.Y * routeDir.Y >= 0.70f;
+    }
+
+    private static Vector3 GetRoutePt(in TraversalState state, int idx) => idx switch
+    {
+        0 => state.RoutePt0,
+        1 => state.RoutePt1,
+        2 => state.RoutePt2,
+        3 => state.RoutePt3,
+        4 => state.RoutePt4,
+        _ => state.RoutePt5,
+    };
+
+    /// <summary>
+    /// Wave 19 W19-B2 zero-allocation speed-drill jump supervision safety gate at exact state <c>t</c>:
+    /// reuses the Wave 18 W18-C straight/step runway eligibility, mandatory launch/braking safety envelope
+    /// (covering full next-jump clearance even when airborne in the pre-landing hop window), and
+    /// <see cref="IsHighConfidenceUnsafeOptionalJump"/> so supervision never pushes a jump toward a bend,
+    /// wall, cliff, or unsafe rim.
+    /// </summary>
+    public static bool EvaluateSpeedJumpSupervisionSafety(
+        Player bot, in MoveIntent intent, NavField? field, MapFeatures? features, float maxSpeed)
+    {
+        if (bot.IsDead || bot.Health <= 0f || bot.IsObserver || bot.IsDucked)
+            return false;
+        if (field is null)
+            return false;
+        if (features is not null && NavDistanceField.IsInsideValidatedTransit(field, bot.Origin, features))
+            return false;
+
+        TraversalState tempState = default;
+        Vector3 routeDir = ComputeHorizontalRouteTangent(bot, in intent, bot.ViewAngles, out _);
+        tempState.RouteDirection = routeDir;
+        tempState.CachedMaxSpeed = maxSpeed;
+        tempState.WorldWish = routeDir;
+        tempState.CachedMoveMagnitude = 1f;
+        CacheRouteCorridor(ref tempState, bot, in intent, field);
+
+        if (tempState.RouteRequiresJumpOrTransit || tempState.RouteRequiresGapJump)
+            return false;
+
+        if (!EvaluateProStrafeDecisionSafetyCore(
+                ref tempState, bot, in intent, field, routeDir,
+                checkWorldWish: false, worldWish: routeDir,
+                jumpCommanded: true, assumeNextJumpIfAirborne: true))
+        {
+            return false;
+        }
+
+        float xySpeed = MathF.Sqrt(bot.Velocity.X * bot.Velocity.X + bot.Velocity.Y * bot.Velocity.Y);
+        if (IsHighConfidenceUnsafeOptionalJump(
+                bot, field, features, in tempState, xySpeed, maxSpeed, skipPostLandingRunoff: false))
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    private static bool EvaluateProStrafeDecisionSafety(
+        ref TraversalState state, Player bot, in MoveIntent intent, NavField? field,
+        Vector3 worldWish, Vector3 routeDir, bool jumpCommanded)
+        => EvaluateProStrafeDecisionSafetyCore(
+            ref state, bot, in intent, field, routeDir,
+            checkWorldWish: true, worldWish: worldWish,
+            jumpCommanded: jumpCommanded, assumeNextJumpIfAirborne: false);
+
+    private static bool EvaluateProStrafeDecisionSafetyCore(
+        ref TraversalState state, Player bot, in MoveIntent intent, NavField? field,
+        Vector3 routeDir, bool checkWorldWish, Vector3 worldWish, bool jumpCommanded,
+        bool assumeNextJumpIfAirborne)
+    {
+        if (intent.Route is null || intent.Urgency < ProStrafeMinUrgency)
+            return false;
+        if (intent.HasPrecomputedDistanceHere && intent.PrecomputedDistanceHere >= NavDistanceField.Unreachable)
+            return false;
+        if (intent.StopAtGoal || intent.ArrivalMode != ArrivalSemantic.PassThrough)
+            return false;
+        if (intent.DetourActive || intent.BacktrackActive || intent.BreadcrumbActive
+            || intent.PlannedEdgeBanned || intent.DangerUrgency > 0.05f
+            || intent.TurretExposed || intent.ProjectedLandingDanger)
+        {
+            return false;
+        }
+        if (bot.WaterLevel > 0 || (bot.Flags & EntFlags.WaterJump) != 0
+            || bot.LadderEntity is not null || bot.UsingJetpack || bot.JumpPadCount > 0)
+        {
+            return false;
+        }
+        if (bot.GroundEntity is { MoveType: MoveType.Push })
+            return false;
+
+        // Require nonzero forward progress wish along route (skipped when querying pure state-t supervision safety).
+        if (checkWorldWish && worldWish.X * routeDir.X + worldWish.Y * routeDir.Y <= 0.1f)
+            return false;
+
+        // Check first 3 upcoming route segments (0..2 = 600 qu) for confidence=1, clearance>=128, no hazard, flat/step only.
+        float[]? extra = intent.PrecomputedRibbonExtra;
+        float[]? hazards = intent.PrecomputedRibbonHazards;
+        Vector3[]? pts = intent.PrecomputedRibbonPoints;
+        if (extra is null || hazards is null || pts is null
+            || extra.Length < 12 || hazards.Length < 3 || pts.Length < 3)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < 3; i++)
+        {
+            int o = i * NeuralObservation.RibbonExtraChannels;
+            float clearance = extra[o + 0] * 288f;
+            float category = extra[o + 2];
+            float confidence = extra[o + 3];
+
+            if (confidence < 0.99f)
+                return false;
+            if (clearance < ProStrafeMinClearanceQu)
+                return false;
+            if (hazards[i] > 0.01f)
+                return false;
+            // Transitions limited to FlatWalk (0.00) or StepOrSlope (0.25).
+            if (category < -0.01f || category > 0.26f)
+                return false;
+        }
+
+        // Heading change over next 600 qu <= 25 deg.
+        Vector3 prevPt = bot.Origin;
+        Vector3 prevDir = routeDir;
+        for (int i = 0; i < 3; i++)
+        {
+            Vector3 seg = pts[i] - prevPt;
+            seg.Z = 0f;
+            float lenSq = seg.LengthSquared();
+            if (lenSq >= 64f)
+            {
+                Vector3 segDir = seg * (1f / MathF.Sqrt(lenSq));
+                if (segDir.X * prevDir.X + segDir.Y * prevDir.Y < ProStrafeMaxHeadingCos)
+                    return false;
+                if (segDir.X * routeDir.X + segDir.Y * routeDir.Y < ProStrafeMaxHeadingCos)
+                    return false;
+                prevDir = segDir;
+            }
+            prevPt = pts[i];
+        }
+
+        if (field is null)
+            return false;
+
+        // Mandatory launch & braking safety envelope: fixes grounded ballistic airtime gap when a hop
+        // is imminent, samples every 32 qu along velocity & bent route corridor with -64, 0, +64 qu lateral support.
+        float xySpeed = MathF.Sqrt(bot.Velocity.X * bot.Velocity.X + bot.Velocity.Y * bot.Velocity.Y);
+        float evalSpeed = MathF.Max(xySpeed, state.CachedMaxSpeed > 1f ? state.CachedMaxSpeed : 360f);
+        bool runwaySafe = IsRunwayAndLandingEnvelopeSafe(
+            bot, field, in state, evalSpeed,
+            assumeJumpIfGrounded: bot.OnGround && (jumpCommanded || xySpeed > 180f),
+            assumeNextJumpIfAirborne: assumeNextJumpIfAirborne);
+        state.LastRunwaySafe = runwaySafe;
+        return runwaySafe;
+    }
+
+    /// <summary>
+    /// Compute physics-based required runway clearance (qu) using configured gravity &amp; jump velocity and
+    /// conservative braking deceleration (650 qu/s^2):
+    /// <c>requiredClearance = speed * flightAndReactionTime + speed * speed / 1300f + 64f</c>
+    /// (~420 qu @ 360 qu/s, ~852 qu @ 650 qu/s, ~1,226 qu @ 850 qu/s at stock physics).
+    /// </summary>
+    public static float ComputeRequiredRunwayClearance(
+        Player bot, NavField? field, float xySpeed, bool assumeJumpIfGrounded = true,
+        float reactionTime = ProStrafeReactionSeconds, bool assumeNextJumpIfAirborne = false)
+    {
+        float airTime = EstimateBallisticAirTime(bot, field, assumeJumpIfGrounded, out float gravity, out float jumpVel);
+        if (assumeNextJumpIfAirborne && !bot.OnGround && gravity > 1f)
+            airTime += 2f * jumpVel / gravity;
+        float flightAndReaction = airTime + MathF.Max(0f, reactionTime);
+        float speed = MathF.Max(0f, xySpeed);
+        return speed * flightAndReaction + (speed * speed) / (2f * ProStrafeBrakeDecel) + 64f;
+    }
+
+    /// <summary>
+    /// Wave 18 W18-C mandatory launch &amp; braking safety envelope: samples forward every 32 qu along BOTH
+    /// horizontal velocity trajectory and bent route corridor up to <see cref="ComputeRequiredRunwayClearance"/>,
+    /// and laterally at -64, 0, +64 qu, requiring safe standable support beyond predicted landing (no void,
+    /// unsupported drop, lava, slime, or lethal hurt box) plus near-range live obstacle/liquid checks.
+    /// Zero heap allocations.
+    /// </summary>
+    internal static bool IsRunwayAndLandingEnvelopeSafe(
+        Player bot, NavField? field, in TraversalState state, float xySpeed, bool assumeJumpIfGrounded,
+        bool assumeNextJumpIfAirborne = false)
+    {
+        if (field is null)
+            return false;
+
+        float requiredClear = ComputeRequiredRunwayClearance(
+            bot, field, xySpeed, assumeJumpIfGrounded, assumeNextJumpIfAirborne: assumeNextJumpIfAirborne);
+        float checkDist = Math.Clamp(requiredClear, 128f, 1600f);
+        float hullH = bot.IsDucked ? 49f : 69f;
+        float baseFloorZ = field.GroundHeight(bot.Origin, bot.Origin.Z - NavDistanceField.OriginAboveFloor);
+
+        float vLenSq = bot.Velocity.X * bot.Velocity.X + bot.Velocity.Y * bot.Velocity.Y;
+        Vector3 velDir = vLenSq > 400f
+            ? new Vector3(bot.Velocity.X / MathF.Sqrt(vLenSq), bot.Velocity.Y / MathF.Sqrt(vLenSq), 0f)
+            : state.RouteDirection;
+
+        // 1. Live near-range swept hull & lateral (-64, -48, 0, +48, +64) wall/lava/slime check (zero allocs).
+        if (!IsLiveNearCorridorClear(bot, velDir, xySpeed))
+            return false;
+
+        // 2. Forward 32-qu march along horizontal velocity trajectory with -64, 0, +64 qu lateral samples.
+        if (!IsRayCorridorSafe(field, bot.Origin, velDir, checkDist, baseFloorZ, hullH))
+            return false;
+
+        // 3. Forward 32-qu march along cached bent route corridor polyline with -64, 0, +64 qu lateral samples.
+        if (state.RoutePtCount > 0 && !IsBentRouteCorridorSafe(field, bot.Origin, in state, checkDist, baseFloorZ, hullH))
+            return false;
+
+        return true;
+    }
+
+    private static bool IsLiveNearCorridorClear(Player bot, Vector3 dir, float xySpeed)
+    {
+        if (Api.Services is null)
+            return true;
+
+        float sweepDist = Math.Clamp(xySpeed * 0.25f, 96f, 224f);
+        Vector3 mins = bot.Mins != Vector3.Zero ? bot.Mins : SpawnSystem.PlayerMins;
+        Vector3 maxs = bot.Maxs != Vector3.Zero ? bot.Maxs : SpawnSystem.PlayerMaxs;
+        Vector3 sweepMins = new(mins.X - 8f, mins.Y - 8f, mins.Z);
+        Vector3 sweepMaxs = new(maxs.X + 8f, maxs.Y + 8f, maxs.Z);
+
+        Vector3 start = bot.Origin;
+        Vector3 end = new(start.X + dir.X * sweepDist, start.Y + dir.Y * sweepDist, start.Z);
+        TraceResult tr = Api.Trace.Trace(start, sweepMins, sweepMaxs, end, MoveFilter.NoMonsters, bot);
+        if (tr.StartSolid || tr.AllSolid || (tr.Fraction < 1f && tr.PlaneNormal.Z < 0.7f))
+            return false;
+
+        const int BadContents = SuperContents.Solid | SuperContents.Lava | SuperContents.Slime | SuperContents.Water;
+        const int HazardLiquids = SuperContents.Lava | SuperContents.Slime | SuperContents.Water;
+        Vector3 lat = new(-dir.Y, dir.X, 0f);
+
+        // Probe -64, 0, +64 qu laterally (plus ±48 qu inner guard) at near steps so narrow walls or
+        // adjacent lava/slime trenches immediately disable extra pro-strafe acceleration.
+        ReadOnlySpan<float> nearDists = stackalloc float[] { 64f, 128f, 192f };
+        ReadOnlySpan<float> latOffs = stackalloc float[] { -64f, -48f, 0f, 48f, 64f };
+        for (int di = 0; di < nearDists.Length; di++)
+        {
+            float d = nearDists[di];
+            if (d > sweepDist) break;
+            float cx = start.X + dir.X * d;
+            float cy = start.Y + dir.Y * d;
+            for (int li = 0; li < latOffs.Length; li++)
+            {
+                float lo = latOffs[li];
+                float px = cx + lat.X * lo;
+                float py = cy + lat.Y * lo;
+                int pcMid = Api.Trace.PointContents(new Vector3(px, py, start.Z));
+                if ((pcMid & BadContents) != 0)
+                    return false;
+                int pcLow = Api.Trace.PointContents(new Vector3(px, py, start.Z - 48f));
+                if ((pcLow & HazardLiquids) != 0)
+                    return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool IsRayCorridorSafe(
+        NavField field, Vector3 origin, Vector3 dir, float totalDist, float startFloorZ, float hullH)
+    {
+        float lx = -dir.Y, ly = dir.X;
+        float prevFloorZ = startFloorZ;
+        float prevX = origin.X, prevY = origin.Y;
+        bool hasHurt = field.LethalHurtBoxes.Length > 0;
+        int steps = Math.Max(1, (int)MathF.Ceiling(totalDist / ProStrafeSampleStepQu));
+
+        for (int i = 1; i <= steps; i++)
+        {
+            float d = MathF.Min(totalDist, i * ProStrafeSampleStepQu);
+            float cx = origin.X + dir.X * d;
+            float cy = origin.Y + dir.Y * d;
+
+            if (!IsSafeCorridorSample(field, cx, cy, prevFloorZ, hullH, out float centerFloorZ))
+                return false;
+            if (hasHurt && field.SweptHullOverlapsLethalHurtBox(
+                    new Vector3(prevX, prevY, prevFloorZ), new Vector3(cx, cy, centerFloorZ), 16f, hullH))
+                return false;
+
+            // Lateral clearance at -64 and +64 qu relative to center sample floor.
+            if (!IsSafeCorridorSample(field, cx - lx * ProStrafeLateralMarginQu, cy - ly * ProStrafeLateralMarginQu, centerFloorZ, hullH, out _)
+                || !IsSafeCorridorSample(field, cx + lx * ProStrafeLateralMarginQu, cy + ly * ProStrafeLateralMarginQu, centerFloorZ, hullH, out _))
+            {
+                return false;
+            }
+
+            prevX = cx;
+            prevY = cy;
+            prevFloorZ = centerFloorZ;
+        }
+        return true;
+    }
+
+    private static bool IsBentRouteCorridorSafe(
+        NavField field, Vector3 origin, in TraversalState state, float totalDist, float startFloorZ, float hullH)
+    {
+        float walked = 0f;
+        float prevFloorZ = startFloorZ;
+        Vector3 segStart = origin;
+        bool hasHurt = field.LethalHurtBoxes.Length > 0;
+
+        for (int p = 0; p < state.RoutePtCount && walked < totalDist; p++)
+        {
+            Vector3 segEnd = GetRoutePt(in state, p);
+            float dx = segEnd.X - segStart.X;
+            float dy = segEnd.Y - segStart.Y;
+            float segLen = MathF.Sqrt(dx * dx + dy * dy);
+            if (segLen < 8f)
+            {
+                segStart = segEnd;
+                continue;
+            }
+
+            float inv = 1f / segLen;
+            float ux = dx * inv, uy = dy * inv;
+            float lx = -uy, ly = ux;
+
+            float segWalk = MathF.Min(segLen, totalDist - walked);
+            int subSteps = Math.Max(1, (int)MathF.Ceiling(segWalk / ProStrafeSampleStepQu));
+            float prevX = segStart.X, prevY = segStart.Y;
+
+            for (int s = 1; s <= subSteps; s++)
+            {
+                float d = MathF.Min(segWalk, s * ProStrafeSampleStepQu);
+                float cx = segStart.X + ux * d;
+                float cy = segStart.Y + uy * d;
+
+                if (!IsSafeCorridorSample(field, cx, cy, prevFloorZ, hullH, out float centerFloorZ))
+                    return false;
+                if (hasHurt && field.SweptHullOverlapsLethalHurtBox(
+                        new Vector3(prevX, prevY, prevFloorZ), new Vector3(cx, cy, centerFloorZ), 16f, hullH))
+                    return false;
+
+                if (!IsSafeCorridorSample(field, cx - lx * ProStrafeLateralMarginQu, cy - ly * ProStrafeLateralMarginQu, centerFloorZ, hullH, out _)
+                    || !IsSafeCorridorSample(field, cx + lx * ProStrafeLateralMarginQu, cy + ly * ProStrafeLateralMarginQu, centerFloorZ, hullH, out _))
+                {
+                    return false;
+                }
+
+                prevX = cx;
+                prevY = cy;
+                prevFloorZ = centerFloorZ;
+            }
+
+            walked += segWalk;
+            segStart = segEnd;
+        }
+
+        return true;
+    }
+
+    private static bool IsSafeCorridorSample(
+        NavField field, float wx, float wy, float refFloorZ, float hullH, out float floorZ)
+    {
+        floorZ = refFloorZ;
+        if (!field.TrySampleBelow(new Vector3(wx, wy, refFloorZ + BotNavigation.StepHeight), out FloorSpan sp))
+            return false;
+        if (!sp.Has(NavContent.Standable))
+            return false;
+        if (sp.Has(NavContent.Lethal | NavContent.Harmful | NavContent.Void | NavContent.Water | NavContent.Lava | NavContent.Slime))
+            return false;
+        if (sp.Clearance < NavField.MinStandClearance)
+            return false;
+        if (MathF.Abs(sp.FloorZ - refFloorZ) > BotNavigation.JumpStepHeight)
+            return false;
+        if (field.LethalHurtBoxes.Length > 0
+            && field.PointHullOverlapsLethalHurtBox(new Vector3(wx, wy, sp.FloorZ), 16f, hullH))
+            return false;
+        floorZ = sp.FloorZ;
+        return true;
+    }
+
+    private static bool IsAboutToTouchDown(Player bot, NavField field)
+    {
+        if (bot.Velocity.Z > 40f)
+            return false;
+        float feetZ = bot.Origin.Z - NavDistanceField.OriginAboveFloor;
+        if (!field.TrySampleBelow(new Vector3(bot.Origin.X, bot.Origin.Y, feetZ), out FloorSpan sp))
+            return false;
+        float distToFloor = feetZ - sp.FloorZ;
+        return distToFloor <= 24f;
+    }
+
+    /// <summary>
+    /// High-confidence unsafe optional speed-hop detector: simulates the actual ballistic jump arc AND
+    /// post-landing braking runoff along launch velocity. Returns true ONLY when jumping would land in
+    /// void/missing floor/lava/slime/lethal/hurtbox OR land with insufficient braking runway before a
+    /// cliff/void/hazard (never triggers on solid walls or required jumps/transits).
+    /// </summary>
+    internal static bool IsHighConfidenceUnsafeOptionalJump(
+        Player bot, NavField field, MapFeatures? features, in TraversalState state, float xySpeed, float maxSpeed,
+        bool skipPostLandingRunoff = false)
+    {
+        Vector3 launchDir;
+        float launchSpeed;
+        if (xySpeed >= 120f)
+        {
+            launchDir = new Vector3(bot.Velocity.X / xySpeed, bot.Velocity.Y / xySpeed, 0f);
+            launchSpeed = xySpeed;
+        }
+        else if (state.CachedMoveMagnitude > 0.1f)
+        {
+            float wLen = MathF.Sqrt(state.WorldWish.X * state.WorldWish.X + state.WorldWish.Y * state.WorldWish.Y);
+            if (wLen < 1e-4f) return false;
+            launchDir = new Vector3(state.WorldWish.X / wLen, state.WorldWish.Y / wLen, 0f);
+            launchSpeed = MathF.Max(xySpeed, maxSpeed * 0.75f);
+        }
+        else
+        {
+            return false;
+        }
+
+        _ = EstimateBallisticAirTime(bot, field, assumeJumpIfGrounded: true, out float gravity, out float jumpVel);
+        float feetZ = bot.Origin.Z - NavDistanceField.OriginAboveFloor;
+        float hullH = bot.IsDucked ? 49f : 69f;
+        bool hasHurt = field.LethalHurtBoxes.Length > 0;
+        bool checkLiquid = Api.Services is not null && Api.Trace.HasLiquidBrushes;
+        const NavContent FatalMask = NavContent.Void | NavContent.Lethal | NavContent.Lava | NavContent.Slime | NavContent.Harmful;
+
+        // 1. Simulate ballistic jump arc (16 steps over 1.0 s).
+        float prevX = bot.Origin.X, prevY = bot.Origin.Y, prevZ = feetZ;
+        bool landed = false;
+        float landX = prevX, landY = prevY, landZ = feetZ;
+
+        for (int i = 1; i <= 16; i++)
+        {
+            float t = i * (1f / 16f);
+            float dist = launchSpeed * t;
+            float px = bot.Origin.X + launchDir.X * dist;
+            float py = bot.Origin.Y + launchDir.Y * dist;
+            float pz = feetZ + jumpVel * t - 0.5f * gravity * t * t;
+            float vzNow = jumpVel - gravity * t;
+
+            if (hasHurt && field.SweptHullOverlapsLethalHurtBox(new Vector3(prevX, prevY, prevZ), new Vector3(px, py, pz), 16f, hullH))
+                return true;
+            if (features is not null && features.SweptHullOverlapsHurt(
+                    new Vector3(prevX, prevY, prevZ + NavDistanceField.OriginAboveFloor),
+                    new Vector3(px, py, pz + NavDistanceField.OriginAboveFloor),
+                    SpawnSystem.PlayerMins, SpawnSystem.PlayerMaxs))
+                return true;
+            if (checkLiquid && (Api.Trace.PointLiquidContents(new Vector3(px, py, pz + 8f)) & (SuperContents.Lava | SuperContents.Slime)) != 0)
+                return true;
+
+            if (field.TryCell(new Vector3(px, py, pz), out int cx, out int cy))
+            {
+                ReadOnlySpan<FloorSpan> col = field.Column(cx, cy);
+                if (col.Length > 0)
+                {
+                    float probeMaxZ = MathF.Max(prevZ, pz) + BotNavigation.StepHeight;
+                    int hit = -1;
+                    for (int s = 0; s < col.Length; s++)
+                    {
+                        if (col[s].FloorZ <= probeMaxZ)
+                        {
+                            hit = s;
+                            break;
+                        }
+                    }
+
+                    if (hit < 0)
+                    {
+                        // Hitting a vertical pit face over void/hazard drops into the pit (unsafe);
+                        // hitting a solid wall over safe standable floor is a safe wall block (not a cliff overshoot).
+                        if (!field.TrySampleBelow(new Vector3(prevX, prevY, prevZ + BotNavigation.StepHeight), out FloorSpan underPrev))
+                            return true;
+                        if (underPrev.Has(FatalMask) || !underPrev.Has(NavContent.Standable) || (prevZ - underPrev.FloorZ > 400f))
+                            return true;
+                        return false;
+                    }
+
+                    FloorSpan sp = col[hit];
+                    if (pz <= sp.FloorZ + 2f && (vzNow <= 0f || pz <= sp.FloorZ))
+                    {
+                        if (sp.Has(FatalMask))
+                            return true;
+                        if (hasHurt && field.PointHullOverlapsLethalHurtBox(new Vector3(px, py, sp.FloorZ), 16f, hullH))
+                            return true;
+                        if (checkLiquid && (Api.Trace.PointLiquidContents(new Vector3(px, py, sp.FloorZ + 8f)) & (SuperContents.Lava | SuperContents.Slime)) != 0)
+                            return true;
+                        if (!sp.Has(NavContent.Standable))
+                            return true;
+
+                        landed = true;
+                        landX = px;
+                        landY = py;
+                        landZ = sp.FloorZ;
+                        break;
+                    }
+                }
+            }
+
+            prevX = px;
+            prevY = py;
+            prevZ = pz;
+        }
+
+        if (!landed)
+        {
+            // Still airborne at 1.0 s: check if sailing over void / missing floor / deep lethal pit / hazard.
+            if (!field.TryCell(new Vector3(prevX, prevY, prevZ), out int ecx, out int ecy))
+                return true;
+            ReadOnlySpan<FloorSpan> ecol = field.Column(ecx, ecy);
+            if (ecol.Length == 0)
+                return true;
+            FloorSpan? below = null;
+            for (int s = 0; s < ecol.Length; s++)
+            {
+                if (ecol[s].FloorZ <= prevZ + BotNavigation.StepHeight)
+                {
+                    below = ecol[s];
+                    break;
+                }
+            }
+            if (!below.HasValue)
+                return false; // solid wall ahead
+            FloorSpan bsp = below.Value;
+            if (bsp.Has(FatalMask) || !bsp.Has(NavContent.Standable) || (prevZ - bsp.FloorZ > 400f))
+                return true;
+            return false;
+        }
+
+        if (skipPostLandingRunoff)
+            return false;
+
+        // 2. Post-landing braking runoff check: after landing at (landX, landY, landZ), verify the bot
+        //    has full reaction + braking + hull margin space (speed * reaction + speed^2 / 1300 + 64 qu,
+        //    matching ComputeRequiredRunwayClearance) before any cliff/void/hazard (unless stopped by a solid wall).
+        float brakeDist = launchSpeed * ProStrafeReactionSeconds
+            + (launchSpeed * launchSpeed) / (2f * ProStrafeBrakeDecel)
+            + 64f;
+        int brakeSteps = Math.Max(1, (int)MathF.Ceiling(brakeDist / ProStrafeSampleStepQu));
+        float rPrevX = landX, rPrevY = landY, rPrevZ = landZ;
+        for (int k = 1; k <= brakeSteps; k++)
+        {
+            float d = MathF.Min(brakeDist, k * ProStrafeSampleStepQu);
+            float rx = landX + launchDir.X * d;
+            float ry = landY + launchDir.Y * d;
+
+            if (!field.TryCell(new Vector3(rx, ry, rPrevZ), out int rcx, out int rcy))
+                return true; // runs off baked map into void
+            ReadOnlySpan<FloorSpan> rcol = field.Column(rcx, rcy);
+            if (rcol.Length == 0)
+                return true; // runs off cliff into empty void!
+
+            int hit = -1;
+            float probeMaxZ = rPrevZ + BotNavigation.StepHeight;
+            for (int s = 0; s < rcol.Length; s++)
+            {
+                if (rcol[s].FloorZ <= probeMaxZ)
+                {
+                    hit = s;
+                    break;
+                }
+            }
+            if (hit < 0)
+                return false; // solid wall stops braking runoff safely
+
+            FloorSpan rsp = rcol[hit];
+            if (rsp.Has(FatalMask))
+                return true;
+            if (!rsp.Has(NavContent.Standable) || (rPrevZ - rsp.FloorZ > 400f))
+                return true; // runs off into unstandable surface or lethal deep (>400 qu) drop!
+            if (hasHurt && field.SweptHullOverlapsLethalHurtBox(
+                    new Vector3(rPrevX, rPrevY, rPrevZ), new Vector3(rx, ry, rsp.FloorZ), 16f, hullH))
+                return true;
+            if (checkLiquid && (Api.Trace.PointLiquidContents(new Vector3(rx, ry, rsp.FloorZ + 8f)) & (SuperContents.Lava | SuperContents.Slime)) != 0)
+                return true;
+
+            rPrevX = rx;
+            rPrevY = ry;
+            rPrevZ = rsp.FloorZ;
+        }
+
+        return false;
+    }
+
+    public static float EstimateBallisticAirTime(
+        Player bot, NavField? field, bool assumeJumpIfGrounded, out float gravity, out float jumpVel)
+    {
+        MovementParameters mp = Api.Services is not null
+            ? MovementParameters.FromCvars()
+            : MovementParameters.Defaults;
+        gravity = (mp.Gravity > 1f ? mp.Gravity : 800f) * (bot.Gravity > 0f ? bot.Gravity : 1f);
+        jumpVel = bot.JumpVelocityOverride != 0f
+            ? bot.JumpVelocityOverride
+            : ((mp.JumpVelocityCrouch != 0f && bot.IsDucked) ? mp.JumpVelocityCrouch : mp.JumpVelocity);
+        if (jumpVel <= 0f) jumpVel = 260f;
+
+        if (bot.OnGround)
+            return assumeJumpIfGrounded ? (2f * jumpVel / gravity) : 0f;
+
+        float floorZ = field is not null
+            ? field.GroundHeight(bot.Origin, bot.Origin.Z - NavDistanceField.OriginAboveFloor) + NavDistanceField.OriginAboveFloor
+            : bot.Origin.Z;
+        float h = MathF.Max(0f, bot.Origin.Z - floorZ);
+        float vz = bot.Velocity.Z;
+        float disc = vz * vz + 2f * gravity * h;
+        return disc > 0f ? MathF.Max(0f, (vz + MathF.Sqrt(disc)) / gravity) : 0f;
+    }
+
+    /// <summary>
+    /// True only when secondary fire (<c>Attack2</c>) performs an actual movement-weapon action:
+    /// Crylink secondary spread, or Devastator remote-detonation when a live rocket is currently in flight.
+    /// Blaster secondary (<c>LastWeapon</c>) and Devastator secondary with no live rocket are non-firing no-ops
+    /// and must not grant permanent weapon-camera exemption.
+    /// </summary>
+    public static bool IsEffectiveMovementSecondary(Player bot, Weapon? weapon)
+    {
+        if (weapon is Crylink)
+            return true;
+        if (weapon is Devastator)
+        {
+            WeaponSlotState st = bot.WeaponState(new WeaponSlot(0));
+            return st.LastRocket is { IsFreed: false };
+        }
+        return false;
+    }
+
+    private static bool IsValidatedWeaponGapApproach(Player bot, in MoveIntent intent, NavField? field)
+    {
+        if (!intent.WeaponMovementAllowed)
+            return false;
+        // Must have at least one movement weapon ready.
+        bool anyReady = false;
+        for (int i = 0; i < NeuralObservation.MovementWeapons.Length; i++)
+        {
+            if (NeuralObservation.MovementWeaponReady(bot, i))
+            {
+                anyReady = true;
+                break;
+            }
+        }
+        if (!anyReady) return false;
+
+        // Explicit blocked transition on first 2 ribbon segments (impassable without weapon jump).
+        float[]? extra = intent.PrecomputedRibbonExtra;
+        if (extra is not null && extra.Length >= 8)
+        {
+            for (int i = 0; i < 2; i++)
+            {
+                int o = i * NeuralObservation.RibbonExtraChannels;
+                float cat = extra[o + 2];
+                if (MathF.Abs(cat - NeuralObservation.RibbonTransition.Blocked) < 0.05f)
+                    return true;
+            }
+        }
+
+        // Only treat an elevated ledge or void chasm as a weapon-gap approach when the navfield has
+        // NO walkable/pad/warp route to the goal (e.g. S5 WeaponGaps). Ordinary walkable ramps, stairs,
+        // and multi-level arena routes remain under ordinary traversal gaze.
+        bool routeUnreachable = intent.Route is null
+            || (intent.HasPrecomputedDistanceHere && intent.PrecomputedDistanceHere >= NavDistanceField.Unreachable);
+        if (!routeUnreachable)
+            return false;
+
+        if (field is not null)
+        {
+            Vector3 toGoal = intent.GoalPos - bot.Origin;
+            float horizSq = toGoal.X * toGoal.X + toGoal.Y * toGoal.Y;
+            if (toGoal.Z > 96f && horizSq < 512f * 512f)
+                return true;
+            if (horizSq > 128f * 128f)
+            {
+                Vector3 dir = new Vector3(toGoal.X, toGoal.Y, 0f) * (1f / MathF.Sqrt(horizSq));
+                Vector3 ahead = bot.Origin + dir * 160f;
+                if (!field.TrySampleBelow(ahead, out FloorSpan aheadSp) || aheadSp.Has(NavContent.Void | NavContent.Lethal))
+                    return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsImpulseVetoActive(ref TraversalState state, Player bot, float now)
+    {
+        if (bot.OnGround && now >= state.ImpulseVetoUntil)
+            state.ImpulseVetoUntilLand = false;
+        return now < state.ImpulseVetoUntil || (!bot.OnGround && state.ImpulseVetoUntilLand);
+    }
+
+    private static bool AdoptExternalViewAndDiscontinuities(ref TraversalState state, Player bot, Vector3 currentView, float now)
+    {
+        float curYaw = WrapAngle360(currentView.Y);
+        float curPitch = Math.Clamp(QMath.NormalizeSignedAngle(currentView.X), -90f, 90f);
+
+        bool teleported = bot.LastTeleportTime > 0f && bot.LastTeleportTime != state.LastTeleportTime;
+        bool padLaunched = bot.JumpPadCount != state.LastJumpPadCount && bot.JumpPadCount > state.LastJumpPadCount;
+        bool knockedBack = bot.PhysicsKnockbackCount != state.LastKnockbackCount;
+
+        bool externalAngleChange = state.HasView && state.Active
+            && (MathF.Abs(WrapAngle180(curYaw - state.LastYaw)) > 0.05f
+                || MathF.Abs(curPitch - state.LastPitch) > 0.05f);
+
+        state.LastTeleportTime = bot.LastTeleportTime;
+        state.LastJumpPadCount = bot.JumpPadCount;
+        state.LastKnockbackCount = bot.PhysicsKnockbackCount;
+
+        if (teleported || padLaunched || knockedBack)
+        {
+            state.ImpulseVetoUntil = MathF.Max(state.ImpulseVetoUntil, now + ImpulseVetoSeconds);
+            state.ImpulseVetoUntilLand = true;
+        }
+
+        if (!state.HasView || teleported || padLaunched || knockedBack || externalAngleChange)
+        {
+            state.YawRate = 0f;
+            state.PitchRate = 0f;
+            state.HasLastTickYawRate = false;
+            state.LastYaw = curYaw;
+            state.LastPitch = curPitch;
+            state.HasView = true;
+            return teleported || padLaunched || knockedBack;
+        }
+        return false;
+    }
+
+    private static void EnterNonTraversal(ref TraversalState state, TraversalOwnerMode mode, Vector3 currentView, bool cancelWeapon)
+    {
+        state.OwnerMode = mode;
+        state.Active = false;
+        state.AllowRepeatProjection = false;
+        state.ProStrafeDecisionEligible = false;
+        state.YawRate = 0f;
+        state.PitchRate = 0f;
+        state.HasLastTickYawRate = false;
+        state.StrafeOffset = 0f;
+        state.StrafeSide = 0;
+        state.SideTicks = 0;
+        if (cancelWeapon)
+        {
+            state.WeaponUntil = 0f;
+            state.InRecovery = false;
+        }
+        if (mode == TraversalOwnerMode.Inactive)
+        {
+            state.RouteRequiresJumpOrTransit = false;
+            state.RouteRequiresGapJump = false;
+            state.RouteHasAlignedJumpApproach = false;
+            state.RouteHereUnreachableOrUnknown = false;
+            state.RequiredGapJumpGraceTicks = 0;
+            state.RequiredTransitGraceTicks = 0;
+            state.RequiredGapJumpSawAirborne = false;
+        }
+        state.LastYaw = WrapAngle360(currentView.Y);
+        state.LastPitch = Math.Clamp(QMath.NormalizeSignedAngle(currentView.X), -90f, 90f);
+        state.HasView = true;
+    }
+
+    private static Vector3 ComputeHorizontalRouteTangent(
+        Player bot, in MoveIntent intent, Vector3 currentView, out bool hasDirectionalGoal)
+    {
+        hasDirectionalGoal = false;
+        Vector3 near = intent.CorridorA - bot.Origin;
+        near.Z = 0f;
+        float nearLenSq = near.LengthSquared();
+        Vector3 far = intent.CorridorB - bot.Origin;
+        far.Z = 0f;
+        float farLenSq = far.LengthSquared();
+
+        Vector3 blended = Vector3.Zero;
+        if (nearLenSq >= 16f)
+        {
+            blended += near * (0.65f / MathF.Sqrt(nearLenSq));
+            hasDirectionalGoal = true;
+        }
+        if (farLenSq >= 16f)
+        {
+            blended += far * (0.35f / MathF.Sqrt(farLenSq));
+            hasDirectionalGoal = true;
+        }
+        float blendedLenSq = blended.LengthSquared();
+        if (blendedLenSq >= 1e-4f)
+            return blended * (1f / MathF.Sqrt(blendedLenSq));
+
+        Vector3 goal = intent.GoalPos - bot.Origin;
+        goal.Z = 0f;
+        float goalLenSq = goal.LengthSquared();
+        if (goalLenSq >= 16f)
+        {
+            hasDirectionalGoal = true;
+            return goal * (1f / MathF.Sqrt(goalLenSq));
+        }
+
+        Vector3 vel = new(bot.Velocity.X, bot.Velocity.Y, 0f);
+        float velLenSq = vel.LengthSquared();
+        if (velLenSq >= 16f)
+            return vel * (1f / MathF.Sqrt(velLenSq));
+
+        QMath.AngleVectors(new Vector3(0f, currentView.Y, 0f), out Vector3 fwd, out _, out _);
+        fwd.Z = 0f;
+        float fSq = fwd.LengthSquared();
+        return fSq >= 1e-6f ? fwd * (1f / MathF.Sqrt(fSq)) : Vector3.UnitX;
+    }
+
+    private static float ComputeTerrainPitch(Vector3 origin, in MoveIntent intent, bool isAirborne)
+    {
+        Vector3 lookahead = intent.CorridorB;
+        float dx = lookahead.X - origin.X;
+        float dy = lookahead.Y - origin.Y;
+        float hDist = MathF.Sqrt(dx * dx + dy * dy);
+        if (hDist < 16f)
+        {
+            lookahead = intent.CorridorA;
+            dx = lookahead.X - origin.X;
+            dy = lookahead.Y - origin.Y;
+            hDist = MathF.Sqrt(dx * dx + dy * dy);
+            if (hDist < 16f)
+                return 0f;
+        }
+
+        float dz = lookahead.Z - origin.Z;
+        // Quake pitch is down-positive: elevated lookahead (dz > 0) produces negative pitch.
+        float pitch = Math.Clamp(-MathF.Atan2(dz, MathF.Max(128f, hDist)) * Rad2Deg, -12f, 12f);
+        if (isAirborne)
+            pitch *= 0.5f;
+        return pitch;
+    }
+
+    private static Vector3 RotateXY(Vector3 v, float rad)
+    {
+        float c = MathF.Cos(rad);
+        float s = MathF.Sin(rad);
+        return new Vector3(v.X * c - v.Y * s, v.X * s + v.Y * c, 0f);
+    }
+
+    private static Vector3 ProjectWorldWishToView(Vector3 worldWish, float viewYaw, float maxSpeed)
+    {
+        QMath.AngleVectors(new Vector3(0f, viewYaw, 0f), out Vector3 vf, out Vector3 vr, out _);
+        return new Vector3(QMath.Dot(worldWish, vf), QMath.Dot(worldWish, vr), 0f) * maxSpeed;
+    }
+}

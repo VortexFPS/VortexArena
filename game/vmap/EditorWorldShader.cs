@@ -278,7 +278,7 @@ void fragment() {
 
     public const string MaskedCode =
         ShaderHeader
-        + "render_mode cull_back, depth_draw_opaque, ambient_light_disabled;\n"
+        + "render_mode cull_disabled, depth_draw_opaque, ambient_light_disabled;\n"   // cut-outs are authored to be seen both ways
         + ShaderBody
         + "}\n";
 
@@ -353,7 +353,7 @@ void fragment() {
 
     public const string MegaBatchMaskedCode =
         ShaderHeader
-        + "render_mode cull_back, depth_draw_opaque, ambient_light_disabled;\n"
+        + "render_mode cull_disabled, depth_draw_opaque, ambient_light_disabled;\n"
         + MegaBatchBodyPrefix
         + "    if (v_alpha_cutoff > 0.0 && t.a < v_alpha_cutoff) { discard; }\n"
         + MegaBatchBodySuffix;
@@ -471,7 +471,7 @@ void fragment() {
 
     public const string LightmapAtlasMaskedCode =
         AtlasShaderHeader
-        + "render_mode cull_back, depth_draw_opaque, ambient_light_disabled;\n"
+        + "render_mode cull_disabled, depth_draw_opaque, ambient_light_disabled;\n"   // cut-outs are authored to be seen both ways
         + AtlasShaderBody
         + "}\n";
 
@@ -560,7 +560,7 @@ void fragment() {
 
     public const string MegaBatchAtlasMaskedCode =
         AtlasShaderHeader
-        + "render_mode cull_back, depth_draw_opaque, ambient_light_disabled;\n"
+        + "render_mode cull_disabled, depth_draw_opaque, ambient_light_disabled;\n"
         + MegaBatchAtlasBodyPrefix
         + "    if (v_alpha_cutoff > 0.0 && t.a < v_alpha_cutoff) { discard; }\n"
         + MegaBatchAtlasBodySuffix;

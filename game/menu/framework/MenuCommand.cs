@@ -83,6 +83,10 @@ public static class MenuCommand
     /// <summary>QC <c>closemenu &lt;name&gt; [args]</c> — deliver input and close the named dialog if focused.</summary>
     public static Action<string, IReadOnlyList<string>>? CloseDialog;
 
+    /// <summary>Live <c>_teams_available</c> bitmask for <see cref="DialogTeamSelect"/> (reads the active standalone
+    /// legacy session's cvar store when present, else <see cref="MenuState.Cvars"/>).</summary>
+    public static Func<int>? TeamsAvailable;
+
     /// <summary>
     /// The menu → live-match gameplay-command channel: the C# stand-in for the engine command layer that the QC
     /// command buttons (<c>"join"</c>/<c>"spec"</c>/<c>"ready"</c>/<c>"cmd ..."</c>) poke. Wired by
@@ -135,6 +139,13 @@ public static class MenuCommand
 
     /// <summary>The map's file name, the mode's short name and the server's name; each empty when not known.</summary>
     public static Func<(string Map, string Gametype, string Server)>? MatchInfo;
+
+    /// <summary>The running match with its clock, teams and players, for the match bar and the team selection screen.
+    /// Null without a match.</summary>
+    public static Func<VortexArena.Common.Menu.MatchSnapshot?>? Match;
+
+    /// <summary>The running match's voting; null at the menu, in a recording and before the server has let the player in.</summary>
+    public static Func<IVoteSource?>? Votes;
 
     // Only local hosts have a policy service. Never send local model paths to a remote server.
     public static Func<string?>? BotStatus;

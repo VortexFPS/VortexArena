@@ -66,6 +66,9 @@ public struct MapFeature
     /// <summary>Damage per application for <see cref="MapFeatureKind.Hurt"/>; 0 elsewhere.</summary>
     public float Damage;
 
+    /// <summary>True when <see cref="Exit"/> was resolved from a usable live destination (never self-centre fallback).</summary>
+    public bool HasResolvedExit;
+
     /// <summary>The entity this was derived from, so <see cref="State"/> can be refreshed.</summary>
     public Entity? Source;
 
@@ -126,6 +129,7 @@ public sealed class MapFeatures
 
     public IReadOnlyList<MapFeature> All => _features;
     public int Count => _features.Count;
+    internal ReadOnlySpan<MapFeature> AsSpan() => CollectionsMarshal.AsSpan(_features);
 
     /// <summary>
     /// Scan an entity list and build the feature set. Safe to call again after the map's entities settle;
@@ -198,6 +202,7 @@ public sealed class MapFeatures
                     // The plane itself often lies inside the wall that owns the portal. One nav cell along the
                     // exit normal lands in the room the player actually emerges into and therefore on a usable span.
                     Exit = wz.Transform.OutOrigin + wz.Transform.OutForward * NavField.CellSize,
+                    HasResolvedExit = true,
                     TransitTime = 0f,
                     State = 1f,
                     Source = trigger,
@@ -270,7 +275,9 @@ public sealed class MapFeatures
 
     /// <summary>
     /// Work out where the feature deposits whoever enters it. Jump pads get the real destination and a
-    /// ballistic flight time; teleporters get their destination entity's origin.
+    /// ballistic flight time; teleporters validate usability with <see cref="Teleporters.TryResolveUsableDestination"/>
+    /// so missing targets and observer-only teleporters/destinations leave <see cref="MapFeature.HasResolvedExit"/>
+    /// false rather than falsely claiming a usable warp exit.
     /// </summary>
     private static void ResolveExit(ref MapFeature f, Entity e)
     {
@@ -278,28 +285,43 @@ public sealed class MapFeatures
         {
             case MapFeatureKind.JumpPad:
             {
-                Entity? dest = e.Enemy;
+                Entity? dest = e.Enemy is { IsFreed: false } ? e.Enemy : null;
                 if (dest is null && !string.IsNullOrEmpty(e.Target))
                 {
-                    foreach (Entity d in MapMover.FindByTargetName(e.Target)) { dest = d; break; }
+                    foreach (Entity d in MapMover.FindByTargetName(e.Target))
+                    {
+                        if (!d.IsFreed) { dest = d; break; }
+                    }
                 }
-                if (dest is null) return;
-                f.Exit = dest.Origin;
+                if (dest is null)
+                {
+                    f.HasResolvedExit = false;
+                    return;
+                }
+                Vector3 torg = dest.Origin + (dest.Mins + dest.Maxs) * 0.5f;
+                f.Exit = torg;
+                f.HasResolvedExit = true;
                 // QC trigger_push_calculatevelocity solves an arc that apexes `height` above the higher of
                 // the two endpoints; the flight time is the fall from that apex to the destination. Height 0
                 // means "use the default arc", which the solver treats as a 100 qu rise.
                 float rise = e.Height > 0f ? e.Height : 100f;
                 float gravity = MathF.Max(1f, Cvars.FloatOr("sv_gravity", 800f));
-                float apex = MathF.Max(f.Centre.Z, dest.Origin.Z) + rise;
+                float apex = MathF.Max(f.Centre.Z, torg.Z) + rise;
                 float upTime = MathF.Sqrt(MathF.Max(0f, 2f * (apex - f.Centre.Z) / gravity));
-                float downTime = MathF.Sqrt(MathF.Max(0f, 2f * (apex - dest.Origin.Z) / gravity));
+                float downTime = MathF.Sqrt(MathF.Max(0f, 2f * (apex - torg.Z) / gravity));
                 f.TransitTime = upTime + downTime;
                 break;
             }
             case MapFeatureKind.Teleporter:
             {
-                if (string.IsNullOrEmpty(e.Target)) return;
-                foreach (Entity d in MapMover.FindByTargetName(e.Target)) { f.Exit = d.Origin; break; }
+                if (!Teleporters.TryResolveUsableDestination(e, out Entity? dest) || dest is null)
+                {
+                    f.HasResolvedExit = false;
+                    f.TransitTime = 0f;
+                    return;
+                }
+                f.Exit = dest.Origin;
+                f.HasResolvedExit = true;
                 f.TransitTime = 0f;
                 break;
             }
@@ -307,6 +329,7 @@ public sealed class MapFeatures
             {
                 // The exit of a lift is the top of its travel: that is where riding it gets you.
                 f.Exit = e.Pos2 != Vector3.Zero ? e.Pos2 : f.Centre;
+                f.HasResolvedExit = e.Pos2 != Vector3.Zero;
                 break;
             }
         }

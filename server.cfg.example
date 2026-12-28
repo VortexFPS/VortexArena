@@ -66,6 +66,13 @@ set fraglimit_override 30                  // -1 = map default
 set g_maplist "stormkeep courtfun trident leave_em_behind"
 set g_maplist_shuffle 1                     // shuffle the rotation order
 
+// --- voting ---------------------------------------------------------------
+// The "Call a vote" menu is made from sv_vote_commands. To add your own votes, write a vote_menu.json beside
+// this file; the format and every setting are in docs/DEDICATED-SERVER.md, "Voting".
+// set sv_vote_menu_title "Friday night votes"   // heading of the menu; empty = the server's name
+// set sv_vote_menu_hide "kick"                  // leave these out
+// set sv_mapvote_style "runoff"                 // next map: runoff, plurality, weighted or veto
+
 // --- admin ----------------------------------------------------------------
 // rcon (DS-6): remote console. Leave the password EMPTY to keep rcon OFF.
 // set rcon_password "change-me"           // required for any remote rcon

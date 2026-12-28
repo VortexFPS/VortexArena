@@ -1,0 +1,61 @@
+{
+  "version": 1,
+  "map": "runningmanctf",
+  "generated": true,
+  "cameras": [
+    {
+      "id": "generator",
+      "label": "Generator",
+      "origin": [-2226, 1947, 1077],
+      "angles": [54, 13, 0],
+      "action_weight": 1.53,
+      "hero_preview": true,
+      "tags": ["flag", "generator", "control-point", "overview"]
+    },
+    {
+      "id": "generator-2",
+      "label": "Generator 2",
+      "origin": [313, -579, 1077],
+      "angles": [54, 79, 0],
+      "action_weight": 1.52,
+      "hero_preview": false,
+      "tags": ["flag", "generator", "control-point", "overview"]
+    },
+    {
+      "id": "mega-armor",
+      "label": "Mega armor",
+      "origin": [-2358, -197, 248],
+      "angles": [10, -47, 0],
+      "action_weight": 2,
+      "hero_preview": false,
+      "tags": ["mega", "powerup", "control-point"]
+    },
+    {
+      "id": "mega-armor-2",
+      "label": "Mega armor 2",
+      "origin": [-1468, 1809, -131],
+      "angles": [38, 91, 0],
+      "action_weight": 1.72,
+      "hero_preview": false,
+      "tags": ["mega", "jumppad", "weapon"]
+    },
+    {
+      "id": "mega-armor-3",
+      "label": "Mega armor 3",
+      "origin": [145, 188, -131],
+      "angles": [38, 1, 0],
+      "action_weight": 1.59,
+      "hero_preview": false,
+      "tags": ["mega", "weapon", "spawn"]
+    },
+    {
+      "id": "control-point",
+      "label": "Control point",
+      "origin": [-199, 206, 500],
+      "angles": [46, -74, 0],
+      "action_weight": 1.48,
+      "hero_preview": false,
+      "tags": ["control-point", "jumppad", "spawn", "overview"]
+    }
+  ]
+}

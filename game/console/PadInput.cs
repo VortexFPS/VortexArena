@@ -145,7 +145,8 @@ public sealed partial class PadInput : Node
         using var _ = Prof.Sample("gamepad");
         ReadSettings();
         float forward = 0f, side = 0f;
-        if (Live && !MouseCapture.MenuWantsCursor && !ConsoleState.IsOpen && !Hud.ChatPrompt.IsOpen && !GetTree().Paused)
+        if (Live && !MouseCapture.MenuWantsCursor && !ConsoleState.IsOpen && !Hud.ChatPrompt.IsOpen
+            && !Client.ScreenshotCommentPrompt.IsOpen && !GetTree().Paused)
         {
             Vector2 s = Stick(_settings.SwapSticks);
             (forward, side) = GamepadMath.Move(s.X, s.Y, _settings);

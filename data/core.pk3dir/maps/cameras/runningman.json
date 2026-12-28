@@ -1,0 +1,61 @@
+{
+  "version": 1,
+  "map": "runningman",
+  "generated": true,
+  "cameras": [
+    {
+      "id": "mega-health",
+      "label": "Mega health",
+      "origin": [165, -384, 1085],
+      "angles": [54, 94, 0],
+      "action_weight": 1.77,
+      "hero_preview": true,
+      "tags": ["mega", "jumppad", "weapon", "overview"]
+    },
+    {
+      "id": "weapon",
+      "label": "Weapon",
+      "origin": [777, 671, 483],
+      "angles": [46, -89, 0],
+      "action_weight": 1.47,
+      "hero_preview": false,
+      "tags": ["weapon", "spawn", "item", "overview"]
+    },
+    {
+      "id": "jump-pad",
+      "label": "Jump pad",
+      "origin": [-408, 210, 280],
+      "angles": [38, -122, 0],
+      "action_weight": 1.72,
+      "hero_preview": false,
+      "tags": ["jumppad", "weapon", "spawn"]
+    },
+    {
+      "id": "mega-armor",
+      "label": "Mega armor",
+      "origin": [433, 95, -240],
+      "angles": [18, 58, 0],
+      "action_weight": 1.8,
+      "hero_preview": false,
+      "tags": ["mega", "weapon", "spawn"]
+    },
+    {
+      "id": "mega-health-2",
+      "label": "Mega health 2",
+      "origin": [606, -328, 543],
+      "angles": [38, 49, 0],
+      "action_weight": 2,
+      "hero_preview": false,
+      "tags": ["mega", "weapon", "spawn"]
+    },
+    {
+      "id": "weapon-2",
+      "label": "Weapon 2",
+      "origin": [1100, -116, 1085],
+      "angles": [46, 136, 0],
+      "action_weight": 0.97,
+      "hero_preview": false,
+      "tags": ["jumppad", "weapon", "spawn", "overview"]
+    }
+  ]
+}

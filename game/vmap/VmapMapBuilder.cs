@@ -1407,6 +1407,34 @@ public static partial class VmapMapBuilder
     /// Same authority as <see cref="MapLoader"/>: the parsed shader def, with the name patterns as the
     /// fallback for a portal-ish shader that has no script.
     /// </summary>
+    /// <summary>
+    /// True when <paramref name="material"/> is safe to include in a baked <see cref="ArrayOccluder3D"/> (backlog P4):
+    /// opaque, solid, actually drawn, and neither a tool material nor a portal/warpzone surface. Mirrors
+    /// <c>MapLoader.IsOpaqueOccluder</c> 1:1 so nothing visible through glass, grates, water, sky, or portals is
+    /// ever hidden by occlusion culling.
+    /// </summary>
+    public static bool IsOpaqueOccluderMaterial(AssetSystem assets, string material)
+    {
+        ArgumentNullException.ThrowIfNull(assets);
+        if (string.IsNullOrWhiteSpace(material) || VmapBrush.IsToolMaterial(material))
+            return false;
+        if (IsPortalCameraShader(assets, material) || IsWarpzoneDecorShader(assets, material))
+            return false;
+
+        SurfaceFlags.SurfaceInfo info = assets.GetSurfaceInfo(material);
+        if (info.NoDraw || info.Sky || info.NonSolid || info.Translucent || info.Liquid)
+            return false;
+
+        // Inspect parsed shader stages as well: shaders like electro_plasma_hull declare alphaFunc GE128
+        // or blendFunc blend without surfaceparm trans, so SurfaceInfo alone would treat them as opaque.
+        if (assets.GetShader(material.Replace('\\', '/')) is { } shaderDef
+            && !VmapOccluderBaker.IsShaderOpaqueOccluder(shaderDef))
+        {
+            return false;
+        }
+        return true;
+    }
+
     private static bool IsPortalCameraShader(AssetSystem assets, string shaderName)
     {
         string name = (shaderName ?? string.Empty).Replace('\\', '/');
@@ -2170,7 +2198,10 @@ public static partial class VmapMapBuilder
                 ImageTexture tex = ImageTexture.CreateFromImage(img);
                 if (p < dstPages.Count)
                 {
+                    ImageTexture old = dstPages[p];
                     dstPages[p] = tex;
+                    if (GodotObject.IsInstanceValid(old))
+                        old.Dispose();
                     invalidated = true;
                 }
                 else
@@ -2182,6 +2213,9 @@ public static partial class VmapMapBuilder
 
         if (dstPages.Count > srcPages.Count)
         {
+            for (int p = srcPages.Count; p < dstPages.Count; p++)
+                if (GodotObject.IsInstanceValid(dstPages[p]))
+                    dstPages[p].Dispose();
             dstPages.RemoveRange(srcPages.Count, dstPages.Count - srcPages.Count);
             invalidated = true;
         }
@@ -2203,8 +2237,8 @@ public static partial class VmapMapBuilder
             _blendAtlas = null;
             if (_blendPages.Count > 0)
             {
-                _blendPages.Clear();
                 EditorMaterials.Clear();
+                DisposeTextures(_blendPages);
             }
             return null;
         }
@@ -3440,17 +3474,27 @@ public static partial class VmapMapBuilder
         return list;
     }
 
+    private static void DisposeTextures(List<ImageTexture> list)
+    {
+        for (int i = 0; i < list.Count; i++)
+            if (GodotObject.IsInstanceValid(list[i]))
+                list[i].Dispose();
+        list.Clear();
+    }
+
     /// <summary>Drop cached materials and live blend/lightmap atlas textures (called when a session closes so textures are not pinned forever).</summary>
     public static void ClearMaterialCache()
     {
         EditorMaterials.Clear();
+        BareMetal.Clear();
+        VmapLiquids.ClearSurfaceMaterials();
         EditorWorldMegaBatch.ClearPlanCache();
-        _blendPages.Clear();
         _blendAtlas = null;
         _blendScratch = null;
         ClearLiveWorld();
-        _lightmapPages.Clear();
-        _deluxemapPages.Clear();
+        DisposeTextures(_blendPages);
+        DisposeTextures(_lightmapPages);
+        DisposeTextures(_deluxemapPages);
         _activeLightmapAtlas = null;
         _lightmapAtlasEncodeRange = EditorWorldShader.BakedColorRange;
         _lightmapAtlasGeneration++;

@@ -115,7 +115,7 @@ public sealed partial class DecorRenderer
                 CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,
                 GIMode = GeometryInstance3D.GIModeEnum.Disabled,
             };
-            if (Enhanced) instance.Layers = EditorLighting.WorldLayerMask;
+            if (Enhanced || !_editable) instance.Layers = EditorLighting.WorldLayerMask;
             _scatter.Node.AddChild(instance);
         }
     }

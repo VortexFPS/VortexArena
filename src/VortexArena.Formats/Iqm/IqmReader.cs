@@ -69,7 +69,9 @@ public static class IqmReader
         return Read(new ReadOnlySpan<byte>(data));
     }
 
-    public static IqmData Read(ReadOnlySpan<byte> data)
+    /// <param name="data">The whole file.</param>
+    /// <param name="frames">False leaves out the animation, for a file of which only the shape is wanted.</param>
+    public static IqmData Read(ReadOnlySpan<byte> data, bool frames = true)
     {
         if (data.Length < HeaderSize)
             throw new AssetParseException(
@@ -110,9 +112,10 @@ public static class IqmReader
         IqmMesh[] meshes = ReadMeshes(data, in h, text);
         int[] triangles = ReadTriangles(data, in h);
         VertexArrays va = ReadVertexArrays(data, in h);
+        IqmSkinRepair.Apply(joints, meshes, va.Positions, va.BlendIndexes, va.BlendWeights);
         IqmAnim[] anims = ReadAnims(data, in h, text);
         IqmPose[] poses = ReadPoses(data, in h);
-        IqmFrame[] frames = DecodeFrames(data, in h, poses);
+        IqmFrame[] decoded = frames ? DecodeFrames(data, in h, poses) : [];
         IqmBounds[]? bounds = ReadBounds(data, in h);
 
         string comment = (h.NumComment != 0 && h.OfsComment != 0)
@@ -135,7 +138,7 @@ public static class IqmReader
             BlendWeights = va.BlendWeights,
             Colors = va.Colors,
             Anims = anims,
-            Frames = frames,
+            Frames = decoded,
             Poses = poses,
             Bounds = bounds,
             Comment = comment,

@@ -29,6 +29,20 @@ public sealed class ChatUiBehaviorTests
         Assert.True(maskTeam.IsTeamChat);
         Assert.Equal("^4(^7Cara^4) ^7on left", maskTeam.Text);
 
+        // Public say messages whose name/prefix starts with '(' must NOT be misclassified as team chat.
+        var parensPublic1 = ChatFormatting.ParseMessage("\x01^3(1)Player^7: hello all");
+        Assert.True(parensPublic1.PlaySound);
+        Assert.False(parensPublic1.IsTeamChat);
+        Assert.Equal("^3(1)Player^7: hello all", parensPublic1.Text);
+
+        var parensPublic2 = ChatFormatting.ParseMessage("\x01(Alice): hello all");
+        Assert.True(parensPublic2.PlaySound);
+        Assert.False(parensPublic2.IsTeamChat);
+
+        var specPublic = ChatFormatting.ParseMessage("\x01^0(SPEC) ^3Alice^7: nice shot");
+        Assert.True(specPublic.PlaySound);
+        Assert.False(specPublic.IsTeamChat);
+
         // Silent chat mask (\x03): chat line without beep.
         var silent = ChatFormatting.ParseMessage("\x03Server notice");
         Assert.False(silent.PlaySound);

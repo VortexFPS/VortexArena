@@ -23,7 +23,10 @@ public static class LegacyChatSound
         if (Off(session, "con_chatsound") || Off(player, "con_chatsound")) return null;
 
         int mask = session is not null && session.Has("con_chatsound_team_mask")
-            ? (int)session.GetFloat("con_chatsound_team_mask") : ChatFormatting.DefaultTeamMaskChar;
+            ? (int)session.GetFloat("con_chatsound_team_mask")
+            : player is not null && player.Has("con_chatsound_team_mask")
+                ? (int)player.GetFloat("con_chatsound_team_mask")
+                : ChatFormatting.DefaultTeamMaskChar;
         ParsedChatMessage parsed = ChatFormatting.ParseMessage(line, mask);
         if (!parsed.PlaySound) return null;
 

@@ -256,4 +256,76 @@ public static class DecorRoomLight
         }
         return selected;
     }
+
+    /// <summary>Maximum live theme OmniLight3D nodes spawned at runtime on Original (Legacy) lighting.</summary>
+    public const int LegacyRuntimeMaxDynamicLights = 8;
+
+    /// <summary>Maximum live theme lights allowed to illuminate world geometry on Original (Legacy) lighting.</summary>
+    public const int LegacyRuntimeMaxWorldLights = 4;
+
+    /// <summary>A live world-affecting theme light in Quake coordinates for per-material light reach checks.</summary>
+    /// <param name="CenterQuake">Light origin in Quake units.</param>
+    /// <param name="Range">Maximum attenuation radius in Quake units.</param>
+    /// <param name="SpotDirQuake">Unit spotlight forward direction in Quake units, or <see cref="Vector3.Zero"/> for omnidirectional lights.</param>
+    public readonly record struct LiveWorldLight(Vector3 CenterQuake, float Range, Vector3 SpotDirQuake = default);
+
+    /// <summary>Conservative SpotRange (Quake units) for a machinery task spotlight.</summary>
+    public static float MachineLightRange(TaskLight lamp)
+        => Math.Clamp(Vector3.Distance(lamp.Origin, lamp.Target) * 2.42f, 420f, 800f);
+
+    /// <summary>
+    /// Returns true if a material's Quake-space axis-aligned bounding box can receive live world lighting from
+    /// either the directional sun or any world-affecting local theme light (shadowed omni/spot lights).
+    /// When <see cref="LiveWorldLight.SpotDirQuake"/> is non-zero, boxes strictly behind the spotlight's emission plane are excluded.
+    /// </summary>
+    public static bool MaterialReceivesLiveWorldLight(
+        bool receivesSun,
+        Vector3 boundsMin,
+        Vector3 boundsMax,
+        IReadOnlyList<LiveWorldLight> worldLights)
+    {
+        if (receivesSun) return true;
+        for (int i = 0; i < worldLights.Count; i++)
+        {
+            LiveWorldLight light = worldLights[i];
+            if (light.Range <= 0f) continue;
+            float cx = Math.Clamp(light.CenterQuake.X, boundsMin.X, boundsMax.X);
+            float cy = Math.Clamp(light.CenterQuake.Y, boundsMin.Y, boundsMax.Y);
+            float cz = Math.Clamp(light.CenterQuake.Z, boundsMin.Z, boundsMax.Z);
+            float dx = light.CenterQuake.X - cx, dy = light.CenterQuake.Y - cy, dz = light.CenterQuake.Z - cz;
+            if (dx * dx + dy * dy + dz * dz > light.Range * light.Range)
+                continue;
+            if (light.SpotDirQuake.LengthSquared() > 1e-4f)
+            {
+                // Farthest AABB corner along SpotDirQuake must lie in front of the spotlight origin.
+                float fx = (light.SpotDirQuake.X >= 0f ? boundsMax.X : boundsMin.X) - light.CenterQuake.X;
+                float fy = (light.SpotDirQuake.Y >= 0f ? boundsMax.Y : boundsMin.Y) - light.CenterQuake.Y;
+                float fz = (light.SpotDirQuake.Z >= 0f ? boundsMax.Z : boundsMin.Z) - light.CenterQuake.Z;
+                if (fx * light.SpotDirQuake.X + fy * light.SpotDirQuake.Y + fz * light.SpotDirQuake.Z <= 0f)
+                    continue;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    /// <summary>Caps live dynamic theme lights on Original (Legacy) runtime matches while leaving editor preview uncapped.</summary>
+    public static int ResolveLegacyDynamicLightBudget(int requested, bool editable)
+        => editable ? Math.Max(0, requested) : Math.Clamp(requested, 0, LegacyRuntimeMaxDynamicLights);
+
+    /// <summary>Computes the Godot LightCullMask for a theme OmniLight3D, restricting excess lights off world geometry.</summary>
+    public static uint ResolveDynamicLightCullMask(
+        bool enhanced,
+        bool shadow,
+        bool editable,
+        int legacyWorldLightIndex,
+        uint worldLayersMask)
+    {
+        const uint AllLayers = 0xFFFFFu;
+        if (enhanced)
+            return shadow ? AllLayers : AllLayers & ~worldLayersMask;
+        if (!editable && legacyWorldLightIndex >= LegacyRuntimeMaxWorldLights)
+            return AllLayers & ~worldLayersMask;
+        return AllLayers;
+    }
 }

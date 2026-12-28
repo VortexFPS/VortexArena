@@ -104,7 +104,7 @@ public static class VxServers
 
     private static readonly Dictionary<string, string> ModNames = new(StringComparer.OrdinalIgnoreCase)
     {
-        ["instagib"] = "InstaGib", ["minstagib"] = "InstaGib", ["overkill"] = "Overkill", ["ok"] = "Overkill", ["cts"] = "Race CTS", ["xdf"] = "Defrag",
+        ["instagib"] = "InstaGib", ["minstagib"] = "InstaGib", ["overkill"] = "Overkill", ["ok"] = "Overkill", ["cts"] = "Race", ["xdf"] = "Defrag",
         ["defrag"] = "Defrag", ["xpm"] = "XPM", ["nix"] = "NIX", ["nexball"] = "Nexball", ["dodging"] = "Dodging", ["smb"] = "SMB",
     };
 
@@ -154,17 +154,18 @@ public static class VxServers
 
     public static string Name(ServerEntry s) => MenuColorCodes.Strip(s.Name).Trim() is { Length: > 0 } n ? n : s.Address;
 
-    public static Color PingColor(int ping, bool onLight = false) => ping < 0 ? Vx.Muted
-        : ping < 60 ? onLight ? Vx.Ink : Vx.Frost
-        : ping < 150 ? onLight ? new Color("8a5a00") : Vx.Amber
-        : onLight ? new Color("b3261e") : new Color("ff8a72");
+    public static Color PingColor(int ping) => ping < 0 ? Vx.Muted
+        : ping < 60 ? Vx.Frost
+        : ping < 150 ? Vx.Amber
+        : new Color("ff8a72");
 
     // --------------------------------------------------------------------------------------------- quick play
 
     public static HashSet<string> QuickModes()
     {
         var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (string m in MenuState.Cvars.GetString(ModesCvar).Split(' ', StringSplitOptions.RemoveEmptyEntries)) set.Add(m);
+        foreach (string m in MenuState.Cvars.GetString(ModesCvar).Split(' ', StringSplitOptions.RemoveEmptyEntries))
+            if (!GameTypes.IsHidden(m)) set.Add(m);
         return set;
     }
 

@@ -89,6 +89,7 @@ public static class HudLayoutDefaults
         // ---- port extras (NOT stock panels) — self-positioning, full-viewport, no frame ----
         ["crosshair"]       = E(0.00f, 0.00f, 1.00f, 1.00f, "0", "", "1", Main, CfgNo),
         ["damageindicator"] = E(0.00f, 0.00f, 1.00f, 1.00f, "0", "", "1", Main, CfgNo),
+        ["killedby"]        = E(0.30f, 0.60f, 0.40f, 0.11f, "0", "", "1", Main, CfgNo),
         ["fps"]             = E(0.00f, 0.00f, 1.00f, 1.00f, "0", "", "1", All, CfgNo),
         ["ping"]         = E(0.00f, 0.00f, 1.00f, 1.00f, "0", "", "1", All, CfgNo),
         ["clock"]        = E(0.00f, 0.00f, 1.00f, 1.00f, "0", "", "1", All, CfgNo),

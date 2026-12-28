@@ -41,9 +41,12 @@ public sealed partial class DecorRenderer
         public Vector3 ContactScale, ContactOffset;
 
         public readonly HashSet<int> SunlitRooms = new();
+        public bool DirectSun;
+        public readonly List<DecorRoomLight.LiveWorldLight> WorldLiveLights = new();
+        public readonly HashSet<ShaderMaterial> SunlitMaterials = new(ReferenceEqualityComparer.Instance);
         public readonly Dictionary<int, RoomKit> Rooms = new();
         public readonly Dictionary<CasterBlock, MeshInstance3D> ShadowBlocks = new();
-        public readonly Dictionary<KitMaterialKey, ShaderMaterial> KitMaterials = new();
+        public readonly Dictionary<(KitMaterialKey Key, bool Sunlit, int Cx, int Cy, int Cz), ShaderMaterial> KitMaterials = new();
         public readonly Dictionary<CutoutShadowKey, ShaderMaterial> CutoutShadowMaterials = new();
         public RoomKit? Scatter;
         public readonly Dictionary<Resource, Func<UInt128?>> Uploaded = new(ReferenceEqualityComparer.Instance);
@@ -95,7 +98,7 @@ public sealed partial class DecorRenderer
     private HashSet<int> _sunlitRooms => _picture.SunlitRooms;
     private Dictionary<int, RoomKit> _rooms => _picture.Rooms;
     private Dictionary<CasterBlock, MeshInstance3D> _shadowBlocks => _picture.ShadowBlocks;
-    private Dictionary<KitMaterialKey, ShaderMaterial> _kitMaterials => _picture.KitMaterials;
+    private Dictionary<(KitMaterialKey Key, bool Sunlit, int Cx, int Cy, int Cz), ShaderMaterial> _kitMaterials => _picture.KitMaterials;
     private Dictionary<CutoutShadowKey, ShaderMaterial> _cutoutShadowMaterials => _picture.CutoutShadowMaterials;
     private RoomKit? _scatter { get => _picture.Scatter; set => _picture.Scatter = value; }
     private Dictionary<Resource, Func<UInt128?>> _uploaded => _picture.Uploaded;
@@ -229,7 +232,7 @@ public sealed partial class DecorRenderer
 
     private void Replace(Picture next)
     {
-        Discard(_picture);
+        Discard(_picture, keep: next);
         _picture = next;
         EnsureContainerNodes();
         ClearChildren(_solidDiagnosticRoot!);
@@ -245,12 +248,40 @@ public sealed partial class DecorRenderer
         if (_building is not { } build) return;
         _building = null;
         build.Steps.Dispose();
-        Discard(build.Picture);
+        Discard(build.Picture, keep: _picture);
     }
 
-    private void Discard(Picture picture)
+    private void Discard(Picture picture, Picture? keep = null)
     {
         picture.Shading?.Cancel();
+        var dead = new HashSet<Resource>();
+        if (picture.ContactLight is { } contact && GodotObject.IsInstanceValid(contact))
+            dead.Add(contact);
+        if (picture.Surroundings is { Texture: { } surr } && GodotObject.IsInstanceValid(surr))
+            dead.Add(surr);
+        foreach (Resource r in picture.Uploaded.Keys)
+            if ((keep is null || !keep.Uploaded.ContainsKey(r)) && GodotObject.IsInstanceValid(r))
+                dead.Add(r);
+        foreach (ShaderMaterial m in picture.ActiveMaterials)
+            if (GodotObject.IsInstanceValid(m))
+                dead.Add(m);
+        foreach (ShaderMaterial m in picture.CutoutShadowMaterials.Values)
+            if (GodotObject.IsInstanceValid(m))
+                dead.Add(m);
+        picture.ContactLight = null;
+        picture.Surroundings = null;
+        picture.Uploaded.Clear();
+        picture.ActiveMaterials.Clear();
+        picture.SurfaceMaterials.Clear();
+        picture.MaterialBounds.Clear();
+        picture.SunlitMaterials.Clear();
+        picture.WorldLiveLights.Clear();
+        picture.DirectSun = false;
+        picture.KitMaterials.Clear();
+        picture.CutoutShadowMaterials.Clear();
+        picture.ResolvedSurfaces.Clear();
+        picture.ResolvedFaces.Clear();
+
         foreach (var root in (ReadOnlySpan<Node3D?>)[picture.PiecesRoot, picture.SurfacesRoot, picture.LightsRoot, picture.Scatter?.Node])
         {
             if (root is null || !GodotObject.IsInstanceValid(root)) continue;
@@ -258,5 +289,7 @@ public sealed partial class DecorRenderer
             else if (root.GetParent() is not null) continue;
             root.QueueFree();
         }
+        if (dead.Count > 0)
+            _ = ResourceDisposer.DisposeAllAsync(Godot.Engine.GetMainLoop() as SceneTree, dead);
     }
 }

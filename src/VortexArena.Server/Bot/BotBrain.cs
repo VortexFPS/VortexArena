@@ -6,6 +6,7 @@ using VortexArena.Common.Gameplay;
 using VortexArena.Common.Math;
 using VortexArena.Common.Physics;
 using VortexArena.Common.Services;
+using VortexArena.Server.Bot.Neural;
 
 namespace VortexArena.Server.Bot;
 
@@ -87,7 +88,7 @@ public sealed partial class BotBrain
     public readonly BotAim Aim;
 
     private readonly GoalRater _rater = new();
-    private readonly Random _rng;
+    private Random _rng;
 
     // Per-bot wr_aim scratch (QC the actor fields a weapon's wr_aim stamps, e.g. rifle .bot_secondary_riflemooth).
     private BotAimState _botAimState;
@@ -472,6 +473,13 @@ public sealed partial class BotBrain
         _nextThink = 0f;
     }
 
+    internal void ReseedForEpisode(int seed)
+    {
+        int s = seed == 0 ? 1 : seed;
+        _rng = new Random(s);
+        Aim.Reseed(s);
+    }
+
     /// <summary>Reset per-life / per-episode brain and neural locomotor state (including GRU hidden state).</summary>
     public void ResetForNewEpisode(float now, bool clearSuspension = true)
     {
@@ -547,6 +555,13 @@ public sealed partial class BotBrain
                 _neuralTicksUntilThink--;
                 MovementInput repeat = LastInput;
                 repeat.FrameTime = dt;
+                if (bot.Enemy is { IsFreed: false } curEnemy && !ShouldAttack(bot, curEnemy))
+                {
+                    bot.Enemy = null;
+                    repeat.ButtonAttack1 = false;
+                    repeat.ButtonAttack2 = false;
+                    LastInput = repeat;
+                }
                 if (bot.ViewAngles != Vector3.Zero && bot.ViewAngles != repeat.ViewAngles)
                 {
                     repeat.ViewAngles = bot.ViewAngles;
@@ -555,6 +570,26 @@ public sealed partial class BotBrain
                         repeat.MoveValues = Locomotor.ProjectLastActionMove(bot.ViewAngles.Y, Nav.MaxSpeed);
                     LastInput = repeat;
                 }
+                if (Locomotor is not null && TraversalController.AnyEnabled)
+                {
+                    bool preserveMasked = _settleGuardEngaged
+                        || _settleRecenterActive
+                        || Locomotor.LastEarlyBrakeActive
+                        || LastControlMode is NeuralControlMode.SettledHold or NeuralControlMode.CombatTracking;
+                    Locomotor.AdvanceRepeatTick(bot, Neural?.Field, dt, now, Nav.MaxSpeed, preserveMasked, ref repeat, Neural?.Features);
+                    if (Locomotor.LastUnsafeHopCancelled)
+                    {
+                        _jumpTime = float.NegativeInfinity;
+                        repeat.ButtonJump = false;
+                    }
+                    if (TraversalController.GazeEnabled || TraversalController.ProStrafeEnabled)
+                    {
+                        Aim.ViewAngles = repeat.ViewAngles;
+                        bot.Angles = repeat.ViewAngles;
+                        bot.ViewAngles = repeat.ViewAngles;
+                        LastInput = repeat;
+                    }
+                }
                 return repeat;
             }
         }
@@ -562,6 +597,13 @@ public sealed partial class BotBrain
         {
             MovementInput repeat = LastInput;
             repeat.FrameTime = dt;
+            if (bot.Enemy is { IsFreed: false } curEnemy && !ShouldAttack(bot, curEnemy))
+            {
+                bot.Enemy = null;
+                repeat.ButtonAttack1 = false;
+                repeat.ButtonAttack2 = false;
+                LastInput = repeat;
+            }
             if (bot.ViewAngles != Vector3.Zero && bot.ViewAngles != repeat.ViewAngles)
             {
                 repeat.ViewAngles = bot.ViewAngles;
@@ -997,7 +1039,7 @@ public sealed partial class BotBrain
             _aimTime = now + AimInterval;
 
         var enemy = bot.Enemy;
-        if (enemy is { IsFreed: false })
+        if (enemy is { IsFreed: false } && ShouldAttack(bot, enemy))
         {
             wantAttack = AimAndDecideFire(enemy, dt, now);
             // QC per-weapon wr_aim: some weapons route the bot's shot onto the SECONDARY fire by range (e.g. the

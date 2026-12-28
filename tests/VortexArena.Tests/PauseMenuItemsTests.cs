@@ -76,14 +76,6 @@ public class PauseMenuItemsTests
         Assert.Equal("Recording", new PauseMenuState(false, true, false, false, true).Badge);
     }
 
-    [Fact]
-    public void Votes_ShuffleNeedsTeams_AndOnlyNamedOnesAreFinishedByHand()
-    {
-        Assert.DoesNotContain(PauseMenuItems.Votes(false), v => v.Command == "vcall shuffleteams");
-        Assert.Contains(PauseMenuItems.Votes(true), v => v.Command == "vcall shuffleteams");
-        Assert.All(PauseMenuItems.Votes(true), v => Assert.Equal(v.Finish, v.Command.EndsWith(' ')));
-    }
-
     [Theory]
     [InlineData(0f, false)]
     [InlineData(1f, true)]

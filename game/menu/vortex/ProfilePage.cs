@@ -14,8 +14,9 @@ namespace VortexArena.Game.Menu.Vortex;
 
 /// <summary>
 /// The player's name, colors and characters, opened from the name at the top right. The player stands in the scene
-/// behind the page (<see cref="MenuStage"/>), in a window the panels leave open for them, and wears whatever is pointed
-/// at or picked. The second tab holds what the original game's servers and XonStat know the player by.
+/// behind the page (<see cref="MenuStage"/>), or during a match in a studio of their own (<see cref="HeroPreview"/>), in a
+/// window the panels leave open for them, and wears whatever is pointed at or picked. The second tab holds what the
+/// original game's servers and XonStat know the player by.
 /// </summary>
 /// <remarks>Everything is stored as it is changed. In a match it reaches the server a moment after the last change, and
 /// never while the name is being typed, so that nobody is renamed letter by letter.</remarks>
@@ -39,6 +40,7 @@ public sealed partial class ProfilePage : VxPage
 
     // The character tab.
     private CvarLineEdit _name = null!;
+    private Label _nameError = null!;
     private VxItem _preview = null!;
     private VxButton _symbolButton = null!;
     private Control _symbols = null!;
@@ -49,6 +51,11 @@ public sealed partial class ProfilePage : VxPage
     private ForgeModelGroup _group;
     private string _search = "";
     private readonly List<(PlayerModelSelector.ModelEntry Model, VxItem Tile)> _forge = new();
+    private static readonly string[] PartNames = { "Character", "Hat", "Cape" };
+    private const int CapePart = 2;
+    private readonly Control[] _parts = new Control[PartNames.Length];
+    private Label? _ownHat;
+    private int _part;
 
     // The legacy tab.
     private readonly XonStatBrowserState _statsState = new();
@@ -60,9 +67,11 @@ public sealed partial class ProfilePage : VxPage
     private readonly List<(HeroStance Stance, VxItem Pill)> _stances = new();
     private readonly Control?[] _strips = new Control?[TabNames.Length];
     private readonly float[] _windowAt = new float[TabNames.Length];
+    private readonly TextureRect?[] _screens = new TextureRect?[TabNames.Length];
     private MenuStage? _stage;
     private Control? _pointed;
     private int? _pointedColor;
+    private (byte Hat, byte Cape)? _pointedWear;
 
     // What the server has been told.
     private (string, string, string, string) _applied;
@@ -79,8 +88,10 @@ public sealed partial class ProfilePage : VxPage
         _stances.Clear();
         _tabItems.Clear();
         _consent.Clear();
+        _ownHat = null;
         Array.Clear(_tabs);
         Array.Clear(_strips);
+        Array.Clear(_screens);
         _stats = null;
         _stage = null;
         EndPointing();
@@ -88,6 +99,7 @@ public sealed partial class ProfilePage : VxPage
         if (_tab < 0) _tab = _legacyServer ? LegacyTab : CharacterTab;
         BuildTabBar();
         Open(_tab);
+        if (_tab == LegacyTab) _stats?.RefreshData();
     }
 
     private void BuildTabBar()
@@ -170,16 +182,28 @@ public sealed partial class ProfilePage : VxPage
 
         int across = Wide >= 2300f ? 4 : 3;
         float tileW = Wide >= 2300f ? 156f : 146f, gridW = across * (tileW + TileGap) - TileGap + 76f;
-        Place(page, BuildModels(across, tileW, gridW - 60f), null, Inset, gridW);
+        Place(page, BuildLooks(across, tileW, gridW - 60f), null, Inset, gridW);
         BuildWindow(page, CharacterTab, Inset + SideW, Wide - Inset - gridW);
     }
 
     private void BuildName(VBoxContainer col)
     {
         col.AddChild(_preview = new VxItem(0f, 62f, PaintName) { FocusMode = FocusModeEnum.None, MouseFilter = MouseFilterEnum.Ignore });
-        _name = new CvarLineEdit("_cl_name") { PlaceholderText = Localization.Tr("Player"), MaxLength = MaxName, CustomMinimumSize = new Vector2(0f, Vx.F(44)), CaretBlink = true };
+        _name = new CvarLineEdit("_cl_name")
+        {
+            PlaceholderText = Localization.Tr("Player"),
+            MaxLength = MaxName,
+            CustomMinimumSize = new Vector2(0f, Vx.F(44)),
+            CaretBlink = true,
+            ShouldCommit = text => PlayerNamePolicy.Validate(text).IsValid,
+        };
+        _name.TextChanged += OnNameTextChanged;
         _name.TextSubmitted += _ => _name.ReleaseFocus();
+        _name.TreeEntered += () => UpdateNameValidation(_name.Text);
         col.AddChild(_name);
+        _nameError = Vx.Data("", Vx.Face.Body, 16f, Vx.Red, wrap: true);
+        _nameError.Visible = false;
+        col.AddChild(_nameError);
         col.AddChild(Vx.Gap(h: 10f));
 
         HBoxContainer inks = Vx.Row(5f);
@@ -216,6 +240,20 @@ public sealed partial class ProfilePage : VxPage
     /// <summary>What the game draws after this code.</summary>
     private static Color InkOf(string code) => MenuColorCodes.Segments(code + "x", Vx.White)[0].Color;
 
+    private void OnNameTextChanged(string text)
+    {
+        UpdateNameValidation(text);
+        _preview.QueueRedraw();
+    }
+
+    private void UpdateNameValidation(string text)
+    {
+        if (_nameError is null) return;
+        PlayerNameValidationResult check = PlayerNamePolicy.Validate(text);
+        _nameError.Visible = !check.IsValid;
+        _nameError.Text = check.IsValid ? "" : Localization.Tr(check.ErrorReason ?? "Invalid player name.");
+    }
+
     private void InkName(string code)
     {
         if (_fromCursor)
@@ -224,7 +262,18 @@ public sealed partial class ProfilePage : VxPage
             _name.Deselect();       // a selection would be replaced by the code
             _name.ApplyColorAtCaret(code);
         }
-        else VxServers.Save("_cl_name", NameColorCodes.Paint(_name.Text, code, MaxName));
+        else
+        {
+            string painted = NameColorCodes.Paint(_name.Text, code, MaxName);
+            if (PlayerNamePolicy.Validate(painted).IsValid)
+                VxServers.Save("_cl_name", painted);
+            else
+            {
+                _name.Text = painted;
+                UpdateNameValidation(painted);
+                _preview.QueueRedraw();
+            }
+        }
     }
 
     /// <summary>Every hue in a few shades, each as the code that comes nearest to it.</summary>
@@ -279,11 +328,13 @@ public sealed partial class ProfilePage : VxPage
         grid.AddThemeConstantOverride("h_separation", Vx.P(4));
         grid.AddThemeConstantOverride("v_separation", Vx.P(4));
         (_, int from, int to) = SymbolGroups[_symbolGroup];
+        int added = 0;
         for (int y = from; y <= to; y++)
             for (int c = 0; c < MenuPickerMath.CharmapColumns; c++)
             {
                 string ch = MenuPickerMath.CharmapCellToChar(new PickerCell(c, y));
-                if (ch.Length == 0) continue;
+                if (ch.Length == 0 || !PlayerNamePolicy.Validate("abc" + ch).IsValid) continue;
+                added++;
                 grid.AddChild(new VxItem(36f, 36f, x =>
                 {
                     x.DrawRect(x.Box, Vx.Light(x.Hot ? 0.28f : 0.08f));
@@ -292,7 +343,10 @@ public sealed partial class ProfilePage : VxPage
             }
         _symbols.AddChild(Vx.Pad(new VxSegment(Array.ConvertAll(SymbolGroups, g => g.Name), _symbolGroup,
             i => { _symbolGroup = i; Callable.From(FillSymbols).CallDeferred(); }, stretch: true, size: 17f, pad: 8f), 0f, 12f, 0f, 0f));
-        _symbols.AddChild(grid);
+        if (added == 0)
+            _symbols.AddChild(Vx.T("Special icon symbols and emojis are disabled in player names.", Vx.Face.Body, 16f, Vx.Muted, wrap: true));
+        else
+            _symbols.AddChild(grid);
     }
 
     private void BuildColors(VBoxContainer col)
@@ -362,6 +416,70 @@ public sealed partial class ProfilePage : VxPage
 
     // ------------------------------------------------------------------------------------------------ characters
 
+    /// <summary>The character, and what goes over it.</summary>
+    private Control BuildLooks(int across, float tileW, float w)
+    {
+        _parts[0] = BuildModels(across, tileW, w);
+        _parts[1] = BuildWear("Hat", PlayerCosmetics.Hats, PlayerCosmetics.HatCvar, PlayerCosmetics.HatId, id => WornNow with { Hat = id });
+        _parts[CapePart] = BuildWear("Cape", PlayerCosmetics.Capes, PlayerCosmetics.CapeCvar, PlayerCosmetics.CapeId, id => WornNow with { Cape = id });
+        VBoxContainer col = Vx.Col(16f, new VxSegment(PartNames, _part, ShowPart, stretch: true, size: 19f, pad: 5f));
+        foreach (Control part in _parts)
+        {
+            part.SizeFlagsVertical = SizeFlags.ExpandFill;
+            col.AddChild(part);
+        }
+        ShowPart(_part);
+        return Vx.Pad(col, 30f, 28f, 30f, 24f);
+    }
+
+    private void ShowPart(int part)
+    {
+        // A cape is seen from behind.
+        if (part != _part && Stage is { } stage)
+        {
+            stage.ResetHeroYaw();
+            if (part == CapePart) stage.GlideHeroYaw(2.5f);
+        }
+        _part = part;
+        for (int i = 0; i < _parts.Length; i++) _parts[i].Visible = i == part;
+    }
+
+    /// <summary>The hat and the cape in the settings, by their numbers.</summary>
+    private static (byte Hat, byte Cape) WornNow => (PlayerCosmetics.HatId(MenuState.Cvars.GetString(PlayerCosmetics.HatCvar)),
+        PlayerCosmetics.CapeId(MenuState.Cvars.GetString(PlayerCosmetics.CapeCvar)));
+
+    /// <summary>Every hat, or every cape. The player in the scene tries on the one that is pointed at.</summary>
+    private Control BuildWear(string title, IReadOnlyList<CosmeticItem> items, string cvar, Func<string?, byte> number, Func<byte, (byte, byte)> with)
+    {
+        GridContainer grid = Grid(2);
+        void Tile(byte id, string slug, string name, string what)
+        {
+            (name, what) = (Localization.Tr(name), Localization.Tr(what));
+            var it = new VxItem(0f, 66f, x =>
+            {
+                bool on = number(MenuState.Cvars.GetString(cvar)) == id;
+                x.DrawRect(x.Box, Vx.Light(on ? 0.24f : x.Hot ? 0.18f : 0.08f));
+                x.Put(Vx.F(14), Vx.F(22), name, Vx.Face.Semi, 20f, Vx.Frost, x.Size.X - Vx.F(24));
+                x.Put(Vx.F(14), Vx.F(46), what, Vx.Face.Body, 16f, Vx.Muted, x.Size.X - Vx.F(24));
+                if (on) Vx.Outline(x, x.Box, Vx.Frost, Vx.L(2));
+            }, () => VxServers.Save(cvar, slug)) { SizeFlagsHorizontal = SizeFlags.ExpandFill, TooltipText = what };
+            OnPointed(it, () => _pointedWear = with(id));
+            _looks.Add(it);
+            grid.AddChild(it);
+        }
+        Tile(0, PlayerCosmetics.None, "None", "Nothing over your character");
+        foreach (CosmeticItem i in items) Tile(i.Id, i.Slug, i.Name, i.Summary);
+        VBoxContainer col = Vx.Col(10f, VxPanel.Heading(title, $"{items.Count} {Localization.Tr("to choose from")}", out _));
+        if (cvar == PlayerCosmetics.HatCvar)
+        {
+            col.AddChild(_ownHat = Vx.T("This character was made with a hat of its own, so no other is drawn on it.", Vx.Face.Body, 17f, Vx.Muted, wrap: true));
+            _ownHat.Visible = false;
+        }
+        col.AddChild(Vx.Scroll(grid));
+        col.AddChild(Vx.T("Servers of the original Xonotic cannot show hats and capes.", Vx.Face.Body, 17f, Vx.Muted, wrap: true));
+        return col;
+    }
+
     private Control BuildModels(int across, float tileW, float w)
     {
         List<PlayerModelSelector.ModelEntry> models = PlayerModelSelector.FindForgeModels();
@@ -382,10 +500,10 @@ public sealed partial class ProfilePage : VxPage
             TooltipText = Localization.Tr("Design, preview and wear a custom character"), SizeFlagsHorizontal = SizeFlags.ExpandFill,
         };
         Filter();
-        return Vx.Pad(Vx.Col(10f,
+        return Vx.Col(10f,
             VxPanel.Heading("Character", $"{models.Count} {Localization.Tr("models")}", out _),
             new VxSegment(ForgeModelFilter.Labels, (int)_group, i => { _group = (ForgeModelGroup)i; Filter(); }, stretch: true, size: 16f, pad: 5f),
-            search, _none, Vx.Scroll(grid), forge), 30f, 28f, 30f, 24f);
+            search, _none, Vx.Scroll(grid), forge);
     }
 
     private static GridContainer Grid(int across)
@@ -431,10 +549,12 @@ public sealed partial class ProfilePage : VxPage
         float cap = Vx.F(CaptionH), top = x.Size.Y - cap;
         x.DrawRect(new Rect2(0f, 0f, x.Size.X, top), Vx.Light(on ? 0.2f : x.Hot ? 0.15f : 0.07f));
         PaintPortrait(x, new Rect2(0f, 0f, x.Size.X, top), it.ImageBase, it.Title, on || x.Hot ? 1f : 0.82f);
-        Vx.Cut(x.GetCanvasItem(), new Rect2(0f, top, x.Size.X, cap), on ? Vx.Frost : x.Hot ? Vx.Light(0.26f) : new Color("1b212a"), Vx.F(11));
-        x.Put(Vx.F(12), top + cap * 0.5f, it.Title, Vx.Face.Semi, 19f, on ? Vx.Ink : Vx.Frost, x.Size.X - Vx.F(24));
+        var strip = new Rect2(0f, top, x.Size.X, cap);
+        if (on) VxPaint.Picked(x, strip);
+        else Vx.Cut(x.GetCanvasItem(), strip, x.Hot ? Vx.Light(0.26f) : new Color("1b212a"), Vx.F(11));
+        x.Put(Vx.F(12), top + cap * 0.5f, it.Title, Vx.Face.Semi, 19f, Vx.Frost, x.Size.X - Vx.F(24));
         if (!on) return;
-        Vx.Outline(x, new Rect2(0f, 0f, x.Size.X, top), Vx.Frost, Vx.L(2));
+        Vx.Outline(x, new Rect2(0f, 0f, x.Size.X, top), Vx.Blue, Vx.L(2));
         VxPaint.Chip(x, Vx.F(8), Vx.F(20), Localization.Tr("Active"), VxPaint.Tone.Cyan);
     }
 
@@ -504,7 +624,9 @@ public sealed partial class ProfilePage : VxPage
         _windowAt[tab] = (from + to) / Wide - 1f;
         var window = new HeroWindow(this).At(from, Top, null, Bottom, w: w);
         page.AddChild(window);
-        // In a match, or with still pictures, nobody stands there: a picture of the model does.
+        // In a match the scene is away, and this shows the player instead.
+        window.AddChild((_screens[tab] = HeroPreview.MakeScreen()).At(0f, 0f, 0f, 0f));
+        // With still pictures, or while a model loads, nobody stands there: a picture of the model does.
         var portrait = new VxItem(0f, 0f, x => PaintStandIn(x, tab)) { FocusMode = FocusModeEnum.None, MouseFilter = MouseFilterEnum.Ignore };
         window.AddChild(portrait.At(0f, 0f, 0f, 0f));
         _looks.Add(portrait);
@@ -514,7 +636,7 @@ public sealed partial class ProfilePage : VxPage
         Label hint = Vx.T("Drag to turn", Vx.Face.Body, 17f, Vx.ChipText);
         hint.HorizontalAlignment = HorizontalAlignment.Center;
         strip.AddChild(hint);
-        HBoxContainer turn = Vx.Row(6f, TurnButton(-1), TurnButton(1), new VxButton("Reset", VxButton.Kind.Plain, 3, () => Stage?.ResetHeroYaw()));
+        HBoxContainer turn = Vx.Row(6f, TurnButton(-1), TurnButton(1), new VxButton("Reset", VxButton.Kind.Plain, 3, () => Hero?.ResetHeroYaw()));
         turn.Alignment = BoxContainer.AlignmentMode.Center;
         strip.AddChild(turn);
         HeroStance[] all = Enum.GetValues<HeroStance>();
@@ -539,7 +661,7 @@ public sealed partial class ProfilePage : VxPage
             x.DrawRect(x.Box, x.Selected ? Vx.Look == Vx.Finish.Slipstream ? Vx.Frost : Vx.Blue : Vx.A(Vx.Solid, x.Hot ? 0.95f : 0.8f));
             if (x.Hot && !x.Selected) Vx.Outline(x, x.Box, Vx.Light(0.5f), Vx.L(1));
             x.Put(0f, x.Size.Y * 0.5f, text, Vx.Face.Semi, 18f, null, x.Size.X, 0);
-        }, () => Stage?.TriggerHeroStance(stance));
+        }, () => Hero?.TriggerHeroStance(stance));
         it.CustomMinimumSize = new Vector2(Vx.Width(text, Vx.Face.Semi, 18f) + Vx.F(30), Vx.F(34));
         _stances.Add((stance, it));
         return it;
@@ -555,27 +677,38 @@ public sealed partial class ProfilePage : VxPage
         Vector2 outward = Vector2.FromAngle(end), tip = c + outward * r, along = outward.Orthogonal() * -dir;
         float a = Vx.F(5.5f);
         x.DrawColoredPolygon(new[] { tip + along * a * 1.3f, tip + outward * a, tip - outward * a }, Vx.Frost);
-    }, () => Stage?.GlideHeroYaw(dir * HeroTurntable.Step)) { TooltipText = Localization.Tr(dir < 0 ? "Turn left" : "Turn right"), SizeFlagsVertical = SizeFlags.ShrinkCenter };
+    }, () => Hero?.GlideHeroYaw(dir * HeroTurntable.Step)) { TooltipText = Localization.Tr(dir < 0 ? "Turn left" : "Turn right"), SizeFlagsVertical = SizeFlags.ShrinkCenter };
 
     private MenuStage? Stage => Host?.Stage;
+    private HeroPreview? Preview => Stage is null ? Host?.Preview : null;
+    private IPosableHero? Hero => Stage ?? (IPosableHero?)Preview;
+    /// <summary>The player can be seen, or is about to be, and does what the buttons say.</summary>
+    private bool HeroLive => Stage is { } stage ? stage.Live : Preview is { Live: true };
 
     /// <summary>The scene as it should be behind this page.</summary>
     private void Direct()
     {
         _stage = Stage;
         foreach (VxItem x in _looks) x.QueueRedraw();
-        if (_stage is null) return;
-        _stage.FrameHero(_windowAt[_tab]);
+        if (_stage is null) Host?.OpenPreview()?.ShowOn(_screens[_tab]);
+        else
+        {
+            Host?.Preview?.Rest();
+            _stage.FrameHero(_windowAt[_tab]);
+        }
         Dress();
     }
 
-    /// <summary>What the player wears in the scene: the color pointed at, on the model of this tab.</summary>
+    /// <summary>What the player wears in the scene: the color, hat or cape pointed at, on the model of this tab.</summary>
     private void Dress()
     {
-        if (Stage is not { } stage) return;
-        if (_tab == CharacterTab && _pointedColor is null) { stage.ClearHeroPreview(); return; }
+        if (Hero is not { } hero) return;
+        // The scene follows the settings by itself.
+        if (_tab == CharacterTab && _pointedColor is null && _pointedWear is null && Stage is { } stage) { stage.ClearHeroPreview(); return; }
         (string model, int skin) = WornOn(_tab);
-        stage.SetHeroPreview(model, skin, _pointedColor ?? Colors_.Packed);
+        // The original game's servers know no hats or capes, so there is none on their tab.
+        (byte hat, byte cape) = _tab == LegacyTab ? default : _pointedWear ?? WornNow;
+        hero.SetHeroPreview(model, skin, _pointedColor ?? Colors_.Packed, hat, cape);
     }
 
     private static (string Model, int Skin) Worn(string modelCvar, string skinCvar) => (MenuState.Cvars.GetString(modelCvar), (int)MenuState.Cvars.GetFloat(skinCvar));
@@ -588,16 +721,18 @@ public sealed partial class ProfilePage : VxPage
 
     private void PaintStandIn(VxItem x, int tab)
     {
-        if (Stage is { Live: true }) return;
+        if (HeroLive) return;
         (string model, int skin) = WornOn(tab);
         string title = ForgeModels.IdOf(model) ?? System.IO.Path.GetFileNameWithoutExtension(model);
         PaintPortrait(x, new Rect2(0f, x.Size.Y * 0.06f, x.Size.X, x.Size.Y * 0.82f), $"{model}_{skin}", title, 1f);
     }
 
     /// <summary>While this is under the pointer (or has the keyboard), the player wears that color.</summary>
-    private void OnPointed(VxItem it, Func<int> color)
+    private void OnPointed(VxItem it, Func<int> color) => OnPointed(it, () => { _pointedColor = color(); });
+
+    private void OnPointed(VxItem it, Action choose)
     {
-        void On() { (_pointed, _pointedColor) = (it, color()); Dress(); }
+        void On() { EndPointing(); _pointed = it; choose(); Dress(); }
         void Off() { if (_pointed != it) return; EndPointing(); Dress(); }
         it.MouseEntered += On;
         it.MouseExited += Off;
@@ -605,7 +740,7 @@ public sealed partial class ProfilePage : VxPage
         it.FocusExited += Off;
     }
 
-    private void EndPointing() => (_pointed, _pointedColor) = (null, null);
+    private void EndPointing() => (_pointed, _pointedColor, _pointedWear) = (null, null, null);
 
     /// <summary>The open part of the page. The mouse turns the player as if they stood on a plate.</summary>
     private sealed partial class HeroWindow : Control
@@ -626,12 +761,12 @@ public sealed partial class ProfilePage : VxPage
             {
                 AcceptEvent();
                 Hold(b.Pressed);
-                if (b is { Pressed: true, DoubleClick: true }) _page.Stage?.ResetHeroYaw();
+                if (b is { Pressed: true, DoubleClick: true }) _page.Hero?.ResetHeroYaw();
             }
             else if (e is InputEventMouseMotion m && _held)
             {
                 AcceptEvent();
-                _page.Stage?.AddHeroYaw(m.Relative.X / Vx.F(180f));
+                _page.Hero?.AddHeroYaw(m.Relative.X / Vx.F(180f));
             }
         }
 
@@ -646,7 +781,7 @@ public sealed partial class ProfilePage : VxPage
         {
             if (on == _held) return;
             _held = on;
-            _page.Stage?.HoldHero(on);
+            _page.Hero?.HoldHero(on);
         }
     }
 
@@ -670,6 +805,7 @@ public sealed partial class ProfilePage : VxPage
         EndPointing();
         // The next page finds them in the middle, facing it, at rest.
         Stage?.RestHero();
+        Host?.Preview?.Rest();
         _stage = null;
     }
 
@@ -677,13 +813,14 @@ public sealed partial class ProfilePage : VxPage
     {
         // It comes and goes with matches and the quality setting.
         if (!ReferenceEquals(Stage, _stage)) Direct();
-        if (Stage is { } stage)
+        if (Hero is { } hero)
         {
-            HeroStance now = stage.Stance;
+            HeroStance now = hero.Stance;
             foreach ((HeroStance s, VxItem pill) in _stances) pill.Selected = s == now;
-            if (Vx.OnPad && Host.Listening(this)) TurnByStick(stage, (float)delta);
+            if (Vx.OnPad && Host.Listening(this)) TurnByStick(hero, (float)delta);
         }
-        bool live = Stage is { Live: true };
+        if (_ownHat is not null) _ownHat.Visible = Hero is { HeroHasOwnHat: true };
+        bool live = HeroLive;
         if (live != _live)
         {
             _live = live;
@@ -699,7 +836,7 @@ public sealed partial class ProfilePage : VxPage
 
     private bool _live;
 
-    private static void TurnByStick(MenuStage stage, float dt)
+    private static void TurnByStick(IPosableHero hero, float dt)
     {
         float turn = 0f;
         foreach (int pad in Input.GetConnectedJoypads())
@@ -707,7 +844,7 @@ public sealed partial class ProfilePage : VxPage
             float x = Input.GetJoyAxis(pad, JoyAxis.RightX);
             if (Mathf.Abs(x) > Mathf.Abs(turn)) turn = x;
         }
-        if (Mathf.Abs(turn) > 0.2f) stage.AddHeroYaw(turn * 3.2f * dt);
+        if (Mathf.Abs(turn) > 0.2f) hero.AddHeroYaw(turn * 3.2f * dt);
     }
 
     private static (string, string, string, string) Identity() => (MenuState.Cvars.GetString("_cl_name"), MenuState.Cvars.GetString("_cl_color"),
@@ -716,6 +853,12 @@ public sealed partial class ProfilePage : VxPage
     private void OnCvar(string name)
     {
         bool legacy = name is LegacyPlayerCvars.LegacyModel or LegacyPlayerCvars.LegacySkin;
+        // The match looks after these by itself (NetGame), and so does the scene.
+        if (name is PlayerCosmetics.HatCvar or PlayerCosmetics.CapeCvar)
+        {
+            if (!Stale) foreach (VxItem x in _looks) x.QueueRedraw();
+            return;
+        }
         if (!legacy && name is not ("_cl_name" or "_cl_color" or "_cl_playermodel" or "_cl_playerskin")) return;
         // The legacy model needs no telling: a legacy server's session follows it by itself.
         if (!legacy)
@@ -724,7 +867,7 @@ public sealed partial class ProfilePage : VxPage
             _quiet = ApplyAfter;
         }
         if (Stale) return;
-        if (_tab == LegacyTab) Dress();
+        if (_tab == LegacyTab || Stage is null) Dress();
         if (_tabs[CharacterTab] is not null) _preview.QueueRedraw();
         foreach (VxItem x in _looks) x.QueueRedraw();
     }
@@ -733,6 +876,7 @@ public sealed partial class ProfilePage : VxPage
     private void Apply()
     {
         if (!_changed) return;
+        if (_name is not null && !PlayerNamePolicy.Validate(_name.Text).IsValid) return;
         _changed = false;
         _applied = Identity();
         if (VortexMenu.InMatch) MenuCommand.Run(DialogMultiplayerProfile.ApplyCommand);
@@ -754,7 +898,7 @@ public sealed partial class ProfilePage : VxPage
 
     private void PaintName(VxItem x)
     {
-        string name = MenuState.Cvars.GetString("_cl_name");
+        string name = _name is not null && _name.Text.Length > 0 ? _name.Text : MenuState.Cvars.GetString("_cl_name");
         float at = Vx.F(14), cy = x.Size.Y * 0.5f;
         x.DrawRect(x.Box, Vx.A(Vx.Ink, 0.55f));
         if (MenuColorCodes.Strip(name).Trim().Length == 0) name = Localization.Tr("Player");

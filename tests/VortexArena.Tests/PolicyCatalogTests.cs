@@ -128,9 +128,9 @@ public sealed class PolicyCatalogTests
         Assert.Contains(Path.GetDirectoryName(path)!, PolicyCatalog.DefaultRoots());
         var entry = Assert.Single(PolicyCatalog.Scan([Path.GetDirectoryName(path)!]), e => e.Path == path);
         Assert.True(entry.Bundled);
-        Assert.Contains("Wave 9 GRU-128", entry.DisplayName);
+        Assert.Contains("Wave 10 GRU-128", entry.DisplayName);
         Assert.Equal(689303, entry.Parameters);
-        Assert.Equal(0.85625, entry.ArrivalRate);
+        Assert.Equal(0.8925, entry.ArrivalRate);
         var service = new NeuralBotService();
         Assert.True(service.LoadWeights(NeuralBotService.DefaultWeightsPath));
         Assert.Equal(path, service.LoadedWeightsPath);
@@ -141,6 +141,20 @@ public sealed class PolicyCatalogTests
 
     private static void WritePolicy(string path, bool recurrent = false, bool wrongSize = false)
     {
+        if (recurrent && wrongSize)
+        {
+            // v2 constructors enforce strict supported contracts (322/576/608); write a valid v2 header
+            // and patch its input_size field on disk to simulate an incompatible stale v2 artifact.
+            PolicyNetwork valid = PolicyNetwork.CreateUntrainedRecurrent(
+                NeuralObservation.Size, ActionSpace.Size, label: "stale");
+            using var ms = new MemoryStream();
+            valid.Write(ms);
+            byte[] bytes = ms.ToArray();
+            // v2 layout: magic(4) + version(4) + 7bitlen(1) + "stale"(5) + fingerprint(8) = offset 22.
+            BitConverter.TryWriteBytes(bytes.AsSpan(22, 4), NeuralObservation.Size - 1);
+            File.WriteAllBytes(path, bytes);
+            return;
+        }
         int size = NeuralObservation.Size - (wrongSize ? 1 : 0);
         PolicyNetwork net = recurrent ? PolicyNetwork.CreateUntrainedRecurrent(size, ActionSpace.Size)
             : PolicyNetwork.CreateUntrained(size, ActionSpace.Size);

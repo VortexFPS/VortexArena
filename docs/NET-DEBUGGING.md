@@ -55,6 +55,24 @@ Read the counters left to right; the stage where numbers stop tracking identifie
 
 ---
 
+## Synthetic Ping & Fake Lag Simulation (`net_fakelag*`)
+
+To reproduce real-world online latency, jitter, and packet loss during local listen-server or client-server testing, configure synthetic network impairment via **Settings → Developer → Network Simulation / Fake Lag** (includes quick presets for `0 ms`, `40 ms`, `80 ms`, `150 ms`, and `Poor Wi-Fi`) or via console variables:
+
+| Cvar | Default | Meaning |
+|---|---|---|
+| `net_fakelag` *(alias: `cl_netlocalping`)* | `0` | Added round-trip ping in ms (`0`–`1000`), split evenly across outgoing and incoming packets (e.g. `80` adds 40 ms each way). Reflected in `showping`, the scoreboard, and `net_input_trace`. |
+| `net_fakelag_jitter` | `0` | Random ± latency jitter in ms (`0`–`500`) applied on top of `net_fakelag`. |
+| `net_fakeloss` | `0` | Symmetric unreliable packet loss percentage (`0`–`100`) applied to both send and receive. |
+| `net_fakeloss_send` | `0` | Outgoing unreliable packet loss percentage (`0`–`100`). |
+| `net_fakeloss_receive` | `0` | Incoming unreliable packet loss percentage (`0`–`100`). |
+| `net_fakeduplicate` | `0` | Unreliable packet duplication percentage (`0`–`100`) with a small extra delay (`1`–`15` ms). |
+
+- **Zero overhead when off:** When all simulation cvars are `0`, packets bypass the delay queue completely.
+- **Reliable-channel safety:** Unreliable datagrams (inputs, snapshots, transient sounds) are dropped/duplicated as configured; reliable control packets (handshake, chat, scoreboards) preserve FIFO order and receive a realistic retransmission delay bump instead of breaking the connection.
+
+---
+
 ## Related Diagnostics
 
 - `cl_frameprofiler 1` — frame-time breakdown and hitch classification (see **[PERF-DEBUGGING.md](PERF-DEBUGGING.md)**).

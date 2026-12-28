@@ -28,6 +28,8 @@ public sealed class VxSetting
     public Action<string>? Set;
     /// <summary>False greys the row out: something else has to be on first.</summary>
     public Func<bool>? When;
+    /// <summary>With <see cref="When"/> false the row is gone instead of grey.</summary>
+    public bool Hides;
     public Action? Do;
     /// <summary>What Enter or a click opens in place of the plain list of options.</summary>
     public Action<VxSettingRow>? Open;
@@ -39,6 +41,8 @@ public sealed class VxSetting
 
     public VxSetting If(Func<bool> when) { When = when; return this; }
     public VxSetting If(string cvar) { When = () => Num(cvar) != 0f; return this; }
+    /// <summary>The row is only there while this holds.</summary>
+    public VxSetting OnlyIf(Func<bool> when) { Hides = true; return If(when); }
     public VxSetting See(Func<Control?> sample) { Sample = sample; return this; }
     public VxSetting Also(string cvars) { Cvars = Cvars.Concat(cvars.Split(' ')).ToArray(); return this; }
 
@@ -174,12 +178,14 @@ public partial class VxSettingRow : VxItem
         SizeFlagsHorizontal = SizeFlags.ExpandFill;
         OnFocus = () => _current(this);
         Disabled = !it.Enabled;
+        Visible = !it.Hides || it.Enabled;
         if (it.Type == VxSetting.Kind.Key) _label = KeyLabel(it.Bind!);
     }
 
     public void Refresh()
     {
         Disabled = !It.Enabled;
+        Visible = !It.Hides || It.Enabled;
         QueueRedraw();
     }
 
@@ -356,11 +362,10 @@ public partial class VxSettingRow : VxItem
                 Put(x + Vx.F(26), cy, shown, Vx.Face.Semi, 21f, null, end - x - Vx.F(52), 0);
                 if (It.Swatch)
                 {
-                    float[] c = It.Value.SplitFloats(" ", false);
                     float tw = Mathf.Min(Vx.Width(shown, Vx.Face.Semi, 21f), end - x - Vx.F(100)), s = Vx.F(20);
                     var sw = new Rect2(Mathf.Round((x + end - tw) * 0.5f - s - Vx.F(12)), Mathf.Round(cy - s * 0.5f), s, s);
-                    if (It.Value.StartsWith('#') && Color.HtmlIsValid(It.Value)) DrawRect(sw, new Color(It.Value));
-                    else if (c.Length == 3) DrawRect(sw, new Color(c[0], c[1], c[2]).Clamp());
+                    if (TryParseSwatchColor(It.Value, out Color swatchColor))
+                        DrawRect(sw, swatchColor);
                     Vx.Outline(this, sw, Vx.A(Text, 0.6f), Vx.L(1f));
                 }
                 break;
@@ -415,6 +420,29 @@ public partial class VxSettingRow : VxItem
         { Length: 1 } m => m,
         var m => m.Replace('_', ' '),
     };
+
+    private static bool TryParseSwatchColor(string value, out Color color)
+    {
+        color = default;
+        if (string.IsNullOrWhiteSpace(value)) return false;
+        string trimmed = value.Trim();
+        if (trimmed.StartsWith('#'))
+        {
+            if (!Color.HtmlIsValid(trimmed)) return false;
+            color = new Color(trimmed);
+            return true;
+        }
+        string[] parts = trimmed.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length == 3
+            && float.TryParse(parts[0], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float r)
+            && float.TryParse(parts[1], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float g)
+            && float.TryParse(parts[2], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float b))
+        {
+            color = new Color(r, g, b).Clamp();
+            return true;
+        }
+        return false;
+    }
 }
 
 /// <summary>A narrow slider for a side column: name and value on one line, the blocks below.</summary>

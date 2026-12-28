@@ -476,11 +476,11 @@ public sealed partial class MigrationWizardPage : VxPage
         static string Short(string s) => s.Length <= 90 ? s : s[..90] + "…";
     }
 
-    private void PaintCell(VxTable t, int row, int col, Rect2 r, bool selected)
+    private void PaintCell(VxTable t, int row, int col, Rect2 r)
     {
         Line l = _lines[row];
         float pad = Vx.F(10), x = r.Position.X + pad, cy = r.Position.Y + r.Size.Y * 0.5f, wide = r.Size.X - pad * 2f;
-        Color ink = selected ? Vx.Ink : l.Disposition == MigrationDisposition.Skip ? Vx.ChipText : Vx.Frost, dim = selected ? Vx.MutedInk : Vx.Muted;
+        Color ink = l.Disposition == MigrationDisposition.Skip ? Vx.ChipText : Vx.Frost, dim = Vx.Muted;
         switch (col)
         {
             case 0:
@@ -501,7 +501,7 @@ public sealed partial class MigrationWizardPage : VxPage
                     _ => ("Migrate", VxPaint.Tone.Blue),
                 };
                 text = Localization.Tr(text);
-                VxPaint.Chip(t, r.End.X - pad - VxPaint.ChipWidth(text, 15f), cy, text, tone, selected, 15f);
+                VxPaint.Chip(t, r.End.X - pad - VxPaint.ChipWidth(text, 15f), cy, text, tone, 15f);
                 break;
         }
     }

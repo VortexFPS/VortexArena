@@ -1,5 +1,7 @@
+using System;
+using System.Collections.Generic;
 using Godot;
-using VortexArena.Common.Gameplay;   // Weapon (Reticle / ZoomOnSecondary)
+using VortexArena.Common.Gameplay;   // Weapon (Reticle / ZoomOnSecondary), ReticleCatalog
 using VortexArena.Common.Services;    // Api, ICvarService, CvarFlags
 using VortexArena.Game.Hud;           // TextureCache (VFS art resolver)
 
@@ -35,6 +37,33 @@ namespace VortexArena.Game.Client;
 public partial class ReticleOverlay : CanvasLayer
 {
     private TextureRect _rect = null!;
+    private readonly Dictionary<string, Texture2D?> _prewarmed = new(StringComparer.OrdinalIgnoreCase);
+    private int _prewarmedGen = -1;
+
+    /// <summary>
+    /// Eagerly resolve all zoom reticle textures (<c>gfx/reticle_normal</c> and every weapon's
+    /// <see cref="Weapon.Reticle"/>, including the Vortex's 2048x2048 <c>gfx/reticle_nex</c>) into
+    /// <see cref="TextureCache"/> behind the loading screen so the very first zoom click performs zero
+    /// disk I/O, image decoding, mipmap generation, or GPU upload on the frame thread.
+    /// </summary>
+    public void Prewarm()
+    {
+        if (TextureCache.VfsResolver is null)
+            return;
+        int gen = TextureCache.Generation;
+        if (_prewarmedGen != gen)
+        {
+            _prewarmed.Clear();
+            _prewarmedGen = gen;
+        }
+        IReadOnlyList<string> paths = ReticleCatalog.CollectReticleTexturePaths();
+        for (int i = 0; i < paths.Count; i++)
+        {
+            string p = paths[i];
+            if (!_prewarmed.ContainsKey(p))
+                _prewarmed[p] = TextureCache.Get(p);
+        }
+    }
 
     public override void _Ready()
     {
@@ -135,7 +164,7 @@ public partial class ReticleOverlay : CanvasLayer
             return;
         }
 
-        Texture2D? tex = TextureCache.Get(image);
+        Texture2D? tex = ResolveReticleTexture(image);
         if (tex is null)
         {
             CanvasLayerDetach.SetActive(this, false);
@@ -148,6 +177,21 @@ public partial class ReticleOverlay : CanvasLayer
         _rect.Modulate = new Color(1f, 1f, 1f, alpha); // QC drawpic(... '1 1 1', f * alpha) — white tint, alpha = fade
         CanvasLayerDetach.SetActive(this, true);
         if (!_rect.Visible) _rect.Visible = true;
+    }
+
+    private Texture2D? ResolveReticleTexture(string image)
+    {
+        int gen = TextureCache.Generation;
+        if (_prewarmedGen != gen)
+        {
+            _prewarmed.Clear();
+            _prewarmedGen = gen;
+        }
+        if (_prewarmed.TryGetValue(image, out Texture2D? cached) && (cached is null || GodotObject.IsInstanceValid(cached)))
+            return cached;
+        Texture2D? resolved = TextureCache.Get(image);
+        _prewarmed[image] = resolved;
+        return resolved;
     }
 
     /// <summary>

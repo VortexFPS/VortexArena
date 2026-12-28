@@ -21,9 +21,21 @@ public static class PolicyCatalog
     {
         public bool Bundled => Path.EndsWith("/data/neural/policy.vxpw".Replace('/', System.IO.Path.DirectorySeparatorChar),
             StringComparison.OrdinalIgnoreCase);
-        private bool IsWave9 => Bundled && Label.StartsWith("wave9-", StringComparison.OrdinalIgnoreCase);
-        public string DisplayName => IsWave9 ? $"Wave 9 GRU-{GruSize}  (bundled)" : $"{Run} / {Artifact}";
-        public string ListName => IsWave9 ? "Wave 9 (bundled)" : DisplayName;
+        private string? BundledWaveTitle
+        {
+            get
+            {
+                if (!Bundled || !Label.StartsWith("wave", StringComparison.OrdinalIgnoreCase)) return null;
+                int dash = Label.IndexOf('-');
+                if (dash <= 4) return null;
+                ReadOnlySpan<char> num = Label.AsSpan(4, dash - 4);
+                for (int i = 0; i < num.Length; i++)
+                    if (!char.IsAsciiDigit(num[i])) return null;
+                return $"Wave {num}";
+            }
+        }
+        public string DisplayName => BundledWaveTitle is { } wave ? $"{wave} GRU-{GruSize}  (bundled)" : $"{Run} / {Artifact}";
+        public string ListName => BundledWaveTitle is { } wave ? $"{wave} (bundled)" : DisplayName;
         public string Architecture => Version == 2 ? $"v2  GRU-{GruSize}" : "v1  MLP";
     }
 
@@ -84,9 +96,9 @@ public static class PolicyCatalog
     {
         PolicyNetwork? net = PolicyNetwork.Load(path, out error);
         if (net is null) return null;
-        if (net.InputSize == NeuralObservation.Size && net.OutputSize == ActionSpace.Size) return net;
-        error = $"{path} is {net.InputSize}x{net.OutputSize}, this build needs " +
-            $"{NeuralObservation.Size}x{ActionSpace.Size} — refusing to load";
+        if (NeuralLayoutDescriptor.IsSupportedPolicyShape(net)) return net;
+        error = $"{path} is {net.InputSize}x{net.OutputSize} (fp 0x{net.LayoutFingerprint:x16}), this build supports " +
+            $"{NeuralObservation.Size}x{ActionSpace.Size}, {NeuralObservation.V2Size}x{ActionSpace.Size}, or legacy {NeuralObservation.LegacySize}x{ActionSpace.Size} — refusing to load";
         return null;
     }
 

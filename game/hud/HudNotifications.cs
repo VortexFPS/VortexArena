@@ -59,6 +59,26 @@ public sealed class HudNotifications
     /// <summary>Master gain for announcer voices (QC <c>cl_autotaunt</c>/<c>cl_announcer</c> volume), 0..1.</summary>
     public float AnnouncerVolume { get; set; } = 1f;
 
+    /// <summary>When true (window unfocused/minimized while idle-muted, or draining a post-refocus catch-up
+    /// burst), incoming announcer sounds are dropped instead of piling up in the queue.</summary>
+    public bool SuppressAnnouncer { get; set; }
+
+    /// <summary>Drop any queued announcer lines waiting to play.</summary>
+    public void ClearAnnouncerQueue()
+    {
+        _announcerQueue.Clear();
+        _queueNextTime = 0.0;
+    }
+
+    /// <summary>Flush stale queued announcer lines and stop any parked announcer playback on focus regain
+    /// or after a long minimize/suspend catch-up gap.</summary>
+    public void OnFocusRegained()
+    {
+        ClearAnnouncerQueue();
+        if (_announcer is not null && GodotObject.IsInstanceValid(_announcer) && _announcer.Playing)
+            _announcer.Stop();
+    }
+
     private AudioStreamPlayer? _announcer;
     private INotificationSink? _previousSink;
 
@@ -353,7 +373,7 @@ public sealed class HudNotifications
     /// </summary>
     public void PlayAnnouncer(string soundName, float queueTime = 0f)
     {
-        if (string.IsNullOrWhiteSpace(soundName) || AnnouncerVolume <= 0f)
+        if (SuppressAnnouncer || string.IsNullOrWhiteSpace(soundName) || AnnouncerVolume <= 0f)
             return;
 
         double now = Time.GetTicksMsec() / 1000.0;
@@ -388,9 +408,22 @@ public sealed class HudNotifications
     /// </summary>
     public void ProcessAnnouncerQueue()
     {
+        if (SuppressAnnouncer)
+        {
+            ClearAnnouncerQueue();
+            return;
+        }
         if (_announcerQueue.Count == 0)
             return;
         double now = Time.GetTicksMsec() / 1000.0;
+        // Drop any entries that went stale while frames were suspended (e.g. window minimized).
+        while (_announcerQueue.Count > 0 && _announcerQueue[0].ScheduledTime < now - 2.0)
+            _announcerQueue.RemoveAt(0);
+        if (_announcerQueue.Count == 0)
+        {
+            _queueNextTime = 0.0;
+            return;
+        }
         // QC: if (!notif_queue_length || notif_queue_time[0] > time) return;
         if (_announcerQueue[0].ScheduledTime > now)
             return;
@@ -408,6 +441,8 @@ public sealed class HudNotifications
     /// </summary>
     private void QueueRun(string soundName, double now)
     {
+        if (SuppressAnnouncer)
+            return;
         // QC Local_Notification_sound antispam: same file inside the window -> blocked.
         if (soundName == _lastAnnouncerSound && now < _lastAnnouncerTime + AntiSpamInterval)
             return;

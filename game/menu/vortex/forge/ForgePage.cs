@@ -1,5 +1,6 @@
 using Godot;
 using VortexArena.Common.Diagnostics;
+using VortexArena.Common.Gameplay;
 using VortexArena.Formats.Forge;
 using VortexArena.Formats.Iqm;
 using VortexArena.Formats.Vfs;
@@ -28,6 +29,7 @@ internal sealed partial class ForgePage : VxPage
     private HSlider _timeline = null!;
     private VxButton _pause = null!;
     private int _tab;
+    private const int WearTab = 10;
     private bool _pending;
     private double _still;
 
@@ -143,6 +145,7 @@ internal sealed partial class ForgePage : VxPage
     private string Category =>
         _tab == 8 ? "Paint"
         : _tab == 9 ? "Worn"
+        : _tab == WearTab ? "Hat & cape"
         : ForgeCatalog.Categories[_tab];
 
     public ForgePage(string preset = "")
@@ -235,9 +238,9 @@ internal sealed partial class ForgePage : VxPage
             Button("Paste", Paste),
             Button("Picture", Picture),
             Button("Export GLB", () => WhenReady(ExportGlb)),
-            Button("Export PK3", () => WhenReady(() => Save(false)), size: 2),
-            Button("Test match", () => WhenReady(() => Save(false, true)), size: 2),
-            Button("Wear", () => WhenReady(() => Save(true)), true, 2)
+            Button("Export PK3", () => WhenReady(() => Save(false), true), size: 2),
+            Button("Test match", () => WhenReady(() => Save(false, true), true), size: 2),
+            Button("Wear", () => WhenReady(() => Save(true), true), true, 2)
         );
         AddChild(header.At(32, 10, 32, null, h: 68));
         _rail = Vx.Col(8);
@@ -402,12 +405,18 @@ internal sealed partial class ForgePage : VxPage
     }
 
     /// <summary>Run this once the stage shows the design as it is now.</summary>
-    private void WhenReady(Action act)
+    /// <param name="bare">The job takes the character's portrait, which shows it without the hat and cape of the
+    /// moment.</param>
+    private void WhenReady(Action act, bool bare = false)
     {
         _next = act;
+        _bare = bare ? 1 : 0;
         if (!Settled)
             _status.Text = "Finishing the character first...";
     }
+
+    // Pictures drawn since the hat and cape came off for a portrait, counting from 1; 0 while they may be on.
+    private int _bare;
 
     private bool Settled => _work == null && !_pending && _saving == null && _still > .05;
 
@@ -501,15 +510,22 @@ internal sealed partial class ForgePage : VxPage
             Refresh();
         // Once the player has left the controls alone for a moment, the close-up quality follows.
         _still = _work != null || _saving != null ? 0 : _still + delta;
-        if (_next is { } act && Settled)
+        if (_next is { } act && Settled && _bare is 0 or > 3)
         {
             _next = null;
             act();
+            _bare = 0;
             if (!IsVisibleInTree())
                 return;
         }
         if (_still > .6)
             _paint.Sharpen();
+        // Only on their own page: a cape hides the back of whoever is being dressed.
+        bool worn = _tab == WearTab && _bare == 0;
+        _stage.Hat = worn ? PlayerCosmetics.HatId(MenuState.Cvars.GetString(PlayerCosmetics.HatCvar)) : 0;
+        _stage.Cape = worn ? PlayerCosmetics.CapeId(MenuState.Cvars.GetString(PlayerCosmetics.CapeCvar)) : 0;
+        if (_bare > 0)
+            _bare++;
         _stage.Advance((float)delta, _d.Pick("Moves"), _d.Pick("Stance"));
         _timeline.SetValueNoSignal(_stage.Frame);
         _counter.Text = $"{(int)_stage.Frame + 1} / {_stage.Frames}";
@@ -647,7 +663,7 @@ internal sealed partial class ForgePage : VxPage
         )
         {
             if (k.Keycode == Key.S)
-                WhenReady(() => Save(false));
+                WhenReady(() => Save(false), true);
             else if (k.Keycode == Key.O)
                 Import();
             else

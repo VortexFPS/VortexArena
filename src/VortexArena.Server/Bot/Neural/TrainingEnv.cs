@@ -204,12 +204,15 @@ public sealed partial class TrainingEnv
         && ReadTrainingCvar("bot_neural_train_supervision", 0f) != 0f;
 
     /// <summary>
-    /// True ONLY during live RL training (never <c>BenchMode</c>, never eval policy) when opt-in cvar
+    /// True ONLY during live RL training (never <c>BenchMode</c>, never eval policy) on real-map non-S12
+    /// traversal/combat/CTF/circuit stages (S6, S9, S10, S11, S15 — strictly excluding Stage 12
+    /// <see cref="CourseGenerator.Stage.ArrivalHold"/> and all generated/early stages) when opt-in cvar
     /// <c>bot_neural_hazard_curriculum</c> is non-zero (Wave 22 W22-F1 explicit verified hazard-route curriculum
     /// and W22-F5 geometry-derived training map weights). Strictly false in BenchMode and eval!
     /// </summary>
     public bool HazardCurriculumActive =>
         IsTrainingCurriculumActive
+        && StageSupportsSafetyVerifier(_cfg.Stage)
         && ReadTrainingCvar("bot_neural_hazard_curriculum", 0f) != 0f;
 
     /// <summary>Training-only safety verifier instance (null until first active check when cvar=1).</summary>
@@ -855,6 +858,8 @@ public sealed partial class TrainingEnv
             Cvars.Set("bot_neural_train_supervision", "0");
             Cvars.Set("bot_neural_safety_verifier", "0");
             Cvars.Set("bot_neural_hazard_curriculum", "0");
+            Cvars.Set("bot_neural_real_map_speed_sup", "0");
+            Cvars.Set("bot_neural_fast_capture_reward", "0");
         }
 
         _world.Bots.MaxClients = Math.Max(_world.Bots.MaxClients, _cfg.Agents * 2 + 4);
@@ -1385,11 +1390,16 @@ public sealed partial class TrainingEnv
         (_, float minRoute, float maxRoute, float maxStepUp) = StageProfile(_cfg.Stage);
         Random rng = ActiveScenarioRng;
 
-        if (_cfg.Stage == CourseGenerator.Stage.RealMaps && HazardCurriculumActive && !_replayForcedHardSubtype.HasValue)
+        if (_cfg.Stage == CourseGenerator.Stage.RealMaps && HazardCurriculumActive)
         {
-            MapCourseSource.HazardRouteCategory reqCat = agentIndex == 0 && _worldReuseCount > 1
-                ? _episodeHazardCategory
-                : MapCourseSource.SampleHazardRouteCategory(rng);
+            MapCourseSource.HazardRouteCategory reqCat = _replayForcedHardSubtype switch
+            {
+                ReplayHardSubtype.S6LongRoute => MapCourseSource.HazardRouteCategory.Long,
+                ReplayHardSubtype.S6HazardOrMultiLevel => SampleHazardOnlyCategory(rng),
+                _ => agentIndex == 0 && _worldReuseCount > 1
+                    ? _episodeHazardCategory
+                    : MapCourseSource.SampleHazardRouteCategory(rng),
+            };
             var w22Draw = _mapSource.NextHazardCategoryRouteOn(
                 _currentMap, reqCat, rng, minRoute, maxRoute, maxStepUp, distBuf, nextBuf, recordStats: true);
             if (w22Draw is not null)

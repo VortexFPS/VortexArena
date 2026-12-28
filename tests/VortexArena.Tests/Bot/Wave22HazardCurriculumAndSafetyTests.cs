@@ -46,6 +46,9 @@ public sealed class Wave22HazardCurriculumAndSafetyTests
             "bot_neural_hazard_curriculum",
             "bot_neural_safety_verifier",
             "bot_neural_train_supervision",
+            "bot_neural_real_map_speed_sup",
+            "bot_neural_fast_capture_reward",
+            "bot_neural_failure_replay",
             "bot_neural_speed_drills",
             "bot_neural_pro_strafe",
             "bot_neural_traversal_gaze",
@@ -2053,6 +2056,474 @@ public sealed class Wave22HazardCurriculumAndSafetyTests
             finally
             {
                 env.Shutdown();
+            }
+        }
+        finally
+        {
+            ResetWave22Cvars();
+        }
+    }
+
+    // =============================================================================================
+    // Launch-Readiness Fixes (#2, #3, #4): Stage 12 Hazard Exclusion, Failure-Replay W22 Wiring,
+    // and Defense-in-Depth BenchMode/Eval Cvar Reset
+    // =============================================================================================
+
+    [Fact]
+    public void W22F1_Stage12ArrivalHold_StrictlyExcludesHazardCurriculum_AndZeroMapOversampling()
+    {
+        ResetWave22Cvars();
+        try
+        {
+            TrainingEnv.ExtraCvars["bot_neural_hazard_curriculum"] = "1";
+            PolicyNetwork dummyEval = PolicyNetwork.CreateUntrained(TrainingEnv.ObservationSize, ActionSpace.Size);
+
+            // (a) Stage 12 (ArrivalHold) and all non-supported / generated stages MUST report HazardCurriculumActive == false.
+            foreach (CourseGenerator.Stage excludedStage in new[]
+                     {
+                         CourseGenerator.Stage.Flat,
+                         CourseGenerator.Stage.Corridor,
+                         CourseGenerator.Stage.Terrain,
+                         CourseGenerator.Stage.Furniture,
+                         CourseGenerator.Stage.WeaponGaps,
+                         CourseGenerator.Stage.Transits,
+                         CourseGenerator.Stage.TrickJumps,
+                         CourseGenerator.Stage.ArrivalHold,
+                         CourseGenerator.Stage.PathfindingGauntlet,
+                         CourseGenerator.Stage.ObjectiveChoice,
+                     })
+            {
+                var env = new TrainingEnv(new TrainingEnv.Config
+                {
+                    Agents = 1,
+                    Stage = excludedStage,
+                    Seed = 22401,
+                    BenchMode = false,
+                    TraceFan = false,
+                });
+                Assert.False(env.HazardCurriculumActive,
+                    $"HazardCurriculumActive MUST be false on stage {excludedStage} even with bot_neural_hazard_curriculum=1");
+            }
+
+            // Supported real-map non-S12 stages report true ONLY in live training (never BenchMode or eval).
+            foreach (CourseGenerator.Stage supportedStage in new[]
+                     {
+                         CourseGenerator.Stage.RealMaps,
+                         CourseGenerator.Stage.CombatTraversal,
+                         CourseGenerator.Stage.RealCtf,
+                         CourseGenerator.Stage.WaypointCircuits,
+                         CourseGenerator.Stage.FastCaptureAndCamera,
+                     })
+            {
+                var trainEnv = new TrainingEnv(new TrainingEnv.Config
+                {
+                    Agents = 1,
+                    Stage = supportedStage,
+                    Seed = 22402,
+                    BenchMode = false,
+                    TraceFan = false,
+                });
+                Assert.True(trainEnv.HazardCurriculumActive,
+                    $"HazardCurriculumActive MUST be true in live training on {supportedStage}");
+                trainEnv.SetEvalPolicy(dummyEval);
+                Assert.False(trainEnv.HazardCurriculumActive,
+                    $"HazardCurriculumActive MUST be false with eval policy on {supportedStage}");
+
+                var benchEnv = new TrainingEnv(new TrainingEnv.Config
+                {
+                    Agents = 1,
+                    Stage = supportedStage,
+                    Seed = 22402,
+                    BenchMode = true,
+                    TraceFan = false,
+                });
+                Assert.False(benchEnv.HazardCurriculumActive,
+                    $"HazardCurriculumActive MUST be false in BenchMode on {supportedStage}");
+            }
+
+            if (!Directory.Exists(TestPaths.Data) || TestPaths.Maps == TestPaths.MapContent.None)
+                return;
+
+            var obs = new float[TrainingEnv.ObservationSize];
+
+            // (b) Stage 12 standard real-map reset: _mapSource.HazardCurriculumEnabled == false and ZERO W22-F5 oversampling.
+            var s12Env = new TrainingEnv(new TrainingEnv.Config
+            {
+                Agents = 1,
+                Stage = CourseGenerator.Stage.ArrivalHold,
+                Seed = 22403,
+                BenchMode = false,
+                TraceFan = false,
+                DataRoot = TestPaths.Data,
+            });
+            try
+            {
+                s12Env.Reset(obs);
+                Assert.False(s12Env.HazardCurriculumActive);
+                Assert.NotNull(s12Env.MapSource);
+                Assert.False(s12Env.MapSource!.HazardCurriculumEnabled,
+                    "Stage 12 ArrivalHold MUST ALWAYS have _mapSource.HazardCurriculumEnabled == false");
+
+                // Verify exact uniform 1-per-cycle deck (zero W22-F5 oversampling) even across maps with different geometry weights.
+                if (s12Env.MapSource.Pool.Count >= 2)
+                {
+                    string[] twoMaps = { s12Env.MapSource.Pool[0], s12Env.MapSource.Pool[1] };
+                    s12Env.MapSource.Only = twoMaps;
+                    var deckRng = new Random(22404);
+                    for (int cycle = 0; cycle < 5; cycle++)
+                    {
+                        string? first = s12Env.MapSource.PickScheduledMap(deckRng);
+                        string? second = s12Env.MapSource.PickScheduledMap(deckRng);
+                        Assert.NotNull(first);
+                        Assert.NotNull(second);
+                        Assert.NotEqual(first, second, StringComparer.OrdinalIgnoreCase);
+                    }
+                }
+
+                MapCourseSource.HazardCurriculumStats s12Stats = s12Env.MapSource.GetHazardCurriculumStats();
+                Assert.Equal(0, s12Stats.RequestedOrdinary + s12Stats.RequestedLong + s12Stats.RequestedVoidRim
+                    + s12Stats.RequestedLiquidRim + s12Stats.RequestedConstrainedClimb);
+            }
+            finally
+            {
+                s12Env.Shutdown();
+            }
+
+            // (c) Transitioning the same env from S6 (HazardCurriculumEnabled=true) -> S12 resets HazardCurriculumEnabled=false
+            //     on BOTH standard real-map reset AND failure-replay reset paths.
+            foreach (bool useFailureReplay in new[] { false, true })
+            {
+                TrainingEnv.ExtraCvars["bot_neural_failure_replay"] = useFailureReplay ? "1" : "0";
+                var env = new TrainingEnv(new TrainingEnv.Config
+                {
+                    Agents = 1,
+                    Stage = CourseGenerator.Stage.RealMaps,
+                    Seed = 22405,
+                    BenchMode = false,
+                    TraceFan = false,
+                    DataRoot = TestPaths.Data,
+                });
+                try
+                {
+                    env.Reset(obs);
+                    Assert.True(env.HazardCurriculumActive);
+                    Assert.True(env.MapSource!.HazardCurriculumEnabled);
+
+                    env.SetStage(CourseGenerator.Stage.ArrivalHold);
+                    env.Reset(obs);
+                    Assert.False(env.HazardCurriculumActive);
+                    Assert.False(env.MapSource!.HazardCurriculumEnabled,
+                        $"Transitioning S6 -> S12 (failureReplay={useFailureReplay}) MUST reset _mapSource.HazardCurriculumEnabled to false");
+                }
+                finally
+                {
+                    env.Shutdown();
+                }
+            }
+
+            _out.WriteLine("Finding #2 verified: Stage 12 strictly excludes HazardCurriculumActive and W22-F5 oversampling on both standard and failure-replay paths");
+        }
+        finally
+        {
+            ResetWave22Cvars();
+        }
+    }
+
+    [Fact]
+    public void W22F1_FailureReplayFreshEpisodes_Stage6AndStage11_DeliverVerifiedHazardRoutes_AndBenchEvalUnaffected()
+    {
+        ResetWave22Cvars();
+        try
+        {
+            var obs = new float[TrainingEnv.ObservationSize];
+            PolicyNetwork dummyEval = PolicyNetwork.CreateUntrained(TrainingEnv.ObservationSize, ActionSpace.Size);
+
+            // (a) Finding #4 defense-in-depth: BenchMode and eval policy MUST force all 5 training cvars to 0 in ApplyTrainingCvars().
+            TrainingEnv.ExtraCvars["bot_neural_train_supervision"] = "1";
+            TrainingEnv.ExtraCvars["bot_neural_safety_verifier"] = "1";
+            TrainingEnv.ExtraCvars["bot_neural_hazard_curriculum"] = "1";
+            TrainingEnv.ExtraCvars["bot_neural_real_map_speed_sup"] = "1";
+            TrainingEnv.ExtraCvars["bot_neural_fast_capture_reward"] = "1";
+
+            foreach (bool benchMode in new[] { true, false })
+            {
+                var guardEnv = new TrainingEnv(new TrainingEnv.Config
+                {
+                    Agents = 1,
+                    Stage = CourseGenerator.Stage.RealMaps,
+                    Seed = 22501,
+                    BenchMode = benchMode,
+                    TraceFan = false,
+                    DataRoot = Directory.Exists(TestPaths.Data) && TestPaths.Maps != TestPaths.MapContent.None ? TestPaths.Data : "",
+                });
+                if (!benchMode)
+                    guardEnv.SetEvalPolicy(dummyEval);
+                try
+                {
+                    guardEnv.Reset(obs);
+                    Assert.False(guardEnv.HazardCurriculumActive);
+                    Assert.False(guardEnv.IsSafetyVerifierActive);
+                    Assert.False(guardEnv.TrainSupervisionActive);
+                    Assert.False(guardEnv.RealMapSpeedSupervision);
+                    Assert.False(guardEnv.FastCaptureReward);
+                    Assert.Equal(0f, Cvars.Float("bot_neural_train_supervision"));
+                    Assert.Equal(0f, Cvars.Float("bot_neural_safety_verifier"));
+                    Assert.Equal(0f, Cvars.Float("bot_neural_hazard_curriculum"));
+                    Assert.Equal(0f, Cvars.Float("bot_neural_real_map_speed_sup"));
+                    Assert.Equal(0f, Cvars.Float("bot_neural_fast_capture_reward"));
+                    if (guardEnv.MapSource is not null)
+                        Assert.False(guardEnv.MapSource.HazardCurriculumEnabled);
+                }
+                finally
+                {
+                    guardEnv.Shutdown();
+                }
+            }
+
+            if (!Directory.Exists(TestPaths.Data) || TestPaths.Maps == TestPaths.MapContent.None)
+                return;
+
+            // (b) Stage 6 (RealMaps) with BOTH bot_neural_failure_replay=1 AND bot_neural_hazard_curriculum=1:
+            //     actively delivers non-zero realized VoidRim, LiquidRim, and ConstrainedClimb routes on fresh episodes
+            //     AND preserves exact replay snapshot reconstruction.
+            ResetWave22Cvars();
+            TrainingEnv.ExtraCvars["bot_neural_failure_replay"] = "1";
+            TrainingEnv.ExtraCvars["bot_neural_hazard_curriculum"] = "1";
+
+            var s6Env = new TrainingEnv(new TrainingEnv.Config
+            {
+                Agents = 1,
+                Stage = CourseGenerator.Stage.RealMaps,
+                Seed = 22506,
+                BenchMode = false,
+                TraceFan = false,
+                DataRoot = TestPaths.Data,
+            });
+            try
+            {
+                ReplayScenario? capturedS6Hazard = null;
+                int s6Episodes = 0;
+                MapCourseSource.HazardCurriculumStats s6Stats = default;
+                for (int ep = 0; ep < 120; ep++)
+                {
+                    s6Env.Reset(obs);
+                    s6Episodes++;
+                    Assert.True(s6Env.HazardCurriculumActive);
+                    Assert.True(s6Env.MapSource!.HazardCurriculumEnabled);
+                    if (capturedS6Hazard is null
+                        && s6Env.AgentHazardCategory(0) is MapCourseSource.HazardRouteCategory.VoidRim
+                            or MapCourseSource.HazardRouteCategory.LiquidRim
+                            or MapCourseSource.HazardRouteCategory.ConstrainedClimb)
+                    {
+                        capturedS6Hazard = s6Env.LastCapturedScenario;
+                    }
+                    s6Stats = s6Env.MapSource.GetHazardCurriculumStats();
+                    if (s6Episodes >= 20
+                        && s6Stats.RealizedVoidRim > 0
+                        && s6Stats.RealizedLiquidRim > 0
+                        && s6Stats.RealizedConstrainedClimb > 0
+                        && capturedS6Hazard is not null)
+                    {
+                        break;
+                    }
+                }
+
+                Assert.True(s6Stats.RealizedVoidRim > 0, $"S6 failure-replay + hazard-curriculum must realize VoidRim routes (stats={s6Stats})");
+                Assert.True(s6Stats.RealizedLiquidRim > 0, $"S6 failure-replay + hazard-curriculum must realize LiquidRim routes (stats={s6Stats})");
+                Assert.True(s6Stats.RealizedConstrainedClimb > 0, $"S6 failure-replay + hazard-curriculum must realize ConstrainedClimb routes (stats={s6Stats})");
+                Assert.True(s6Stats.TotalExposureVoidRim > 0);
+                Assert.True(s6Stats.TotalExposureLiquidRim > 0);
+                Assert.True(s6Stats.TotalExposureConstrainedClimb > 0);
+                Assert.NotNull(capturedS6Hazard);
+
+                // Exact snapshot reproduction MUST stay intact with hazard curriculum active.
+                var replayObs = new float[TrainingEnv.ObservationSize];
+                Assert.True(s6Env.ResetToScenario(capturedS6Hazard!, replayObs, allowEvalManifest: false, out string? s6ReplayErr),
+                    $"S6 captured hazard snapshot reconstruction failed: {s6ReplayErr}");
+                Assert.Equal(capturedS6Hazard!.OpeningObsSha256, s6Env.LastOpeningObsSha256);
+
+                _out.WriteLine($"Finding #3 S6 verified in {s6Episodes} fresh failure-replay episodes: "
+                    + $"realized void={s6Stats.RealizedVoidRim}, liq={s6Stats.RealizedLiquidRim}, climb={s6Stats.RealizedConstrainedClimb}; exact snapshot replay OK");
+            }
+            finally
+            {
+                s6Env.Shutdown();
+            }
+
+            // (c) Stage 11 (WaypointCircuits) with BOTH bot_neural_failure_replay=1 AND bot_neural_hazard_curriculum=1:
+            //     actively delivers non-zero realized VoidRim, LiquidRim, and ConstrainedClimb routes on fresh episodes,
+            //     preserves exact replay snapshot reconstruction, AND preserves forced-hard-subtype S11HardCircuit tickets.
+            var s11Env = new TrainingEnv(new TrainingEnv.Config
+            {
+                Agents = 1,
+                Stage = CourseGenerator.Stage.WaypointCircuits,
+                Seed = 22511,
+                BenchMode = false,
+                TraceFan = false,
+                DataRoot = TestPaths.Data,
+            });
+            try
+            {
+                ReplayScenario? capturedS11Hazard = null;
+                int s11Episodes = 0;
+                MapCourseSource.HazardCurriculumStats s11Stats = default;
+                for (int ep = 0; ep < 160; ep++)
+                {
+                    s11Env.Reset(obs);
+                    s11Episodes++;
+                    Assert.True(s11Env.HazardCurriculumActive);
+                    Assert.True(s11Env.MapSource!.HazardCurriculumEnabled);
+                    if (capturedS11Hazard is null
+                        && s11Env.AgentHazardCategory(0) is MapCourseSource.HazardRouteCategory.VoidRim
+                            or MapCourseSource.HazardRouteCategory.LiquidRim
+                            or MapCourseSource.HazardRouteCategory.ConstrainedClimb)
+                    {
+                        capturedS11Hazard = s11Env.LastCapturedScenario;
+                    }
+                    s11Stats = s11Env.MapSource.GetHazardCurriculumStats();
+                    if (s11Episodes >= 20
+                        && s11Stats.RealizedVoidRim > 0
+                        && s11Stats.RealizedLiquidRim > 0
+                        && s11Stats.RealizedConstrainedClimb > 0
+                        && capturedS11Hazard is not null)
+                    {
+                        break;
+                    }
+                }
+
+                Assert.True(s11Stats.RealizedVoidRim > 0, $"S11 failure-replay + hazard-curriculum must realize VoidRim circuits (stats={s11Stats})");
+                Assert.True(s11Stats.RealizedLiquidRim > 0, $"S11 failure-replay + hazard-curriculum must realize LiquidRim circuits (stats={s11Stats})");
+                Assert.True(s11Stats.RealizedConstrainedClimb > 0, $"S11 failure-replay + hazard-curriculum must realize ConstrainedClimb circuits (stats={s11Stats})");
+                Assert.True(s11Stats.TotalExposureVoidRim > 0);
+                Assert.True(s11Stats.TotalExposureLiquidRim > 0);
+                Assert.True(s11Stats.TotalExposureConstrainedClimb > 0);
+                Assert.NotNull(capturedS11Hazard);
+
+                var replayObs = new float[TrainingEnv.ObservationSize];
+                Assert.True(s11Env.ResetToScenario(capturedS11Hazard!, replayObs, allowEvalManifest: false, out string? s11ReplayErr),
+                    $"S11 captured hazard snapshot reconstruction failed: {s11ReplayErr}");
+                Assert.Equal(capturedS11Hazard!.OpeningObsSha256, s11Env.LastOpeningObsSha256);
+
+                _out.WriteLine($"Finding #3 S11 verified in {s11Episodes} fresh failure-replay episodes: "
+                    + $"realized void={s11Stats.RealizedVoidRim}, liq={s11Stats.RealizedLiquidRim}, climb={s11Stats.RealizedConstrainedClimb}; exact snapshot replay OK");
+            }
+            finally
+            {
+                s11Env.Shutdown();
+            }
+
+            // Verify forced-hard-subtype S11HardCircuit ticket stays on BuildDifficultCircuit (does NOT get hijacked by W22-F1),
+            // while a FreshOrdinary ticket draws via W22-F1 and increments stats.
+            string tmpMailboxRoot = Path.Combine(Path.GetTempPath(), $"va_w22_s11_ticket_{Guid.NewGuid():N}");
+            try
+            {
+                var mailbox = new FailureReplayMailbox(tmpMailboxRoot, hostId: 0, runId: "w22-s11-ticket", generation: 1);
+                FailureReplayMailbox.PublishTicketAtomic(mailbox.InboxDir, 1, new ReplayTicket(
+                    TicketId: "forced-hard-s11",
+                    Source: (byte)ReplaySource.FreshHard,
+                    RequestedSubtype: (byte)ReplayHardSubtype.S11HardCircuit,
+                    Stage: (int)CourseGenerator.Stage.WaypointCircuits,
+                    ScenarioKey: null,
+                    Scenario: null,
+                    ScenarioSeed: 22591,
+                    BotSeed: 22592,
+                    SpawnSeed: 22593));
+                FailureReplayMailbox.PublishTicketAtomic(mailbox.InboxDir, 2, new ReplayTicket(
+                    TicketId: "fresh-ord-s11",
+                    Source: (byte)ReplaySource.FreshOrdinary,
+                    RequestedSubtype: (byte)ReplayHardSubtype.None,
+                    Stage: (int)CourseGenerator.Stage.WaypointCircuits,
+                    ScenarioKey: null,
+                    Scenario: null,
+                    ScenarioSeed: 22594,
+                    BotSeed: 22595,
+                    SpawnSeed: 22596));
+
+                var ticketEnv = new TrainingEnv(new TrainingEnv.Config
+                {
+                    Agents = 1,
+                    Stage = CourseGenerator.Stage.WaypointCircuits,
+                    Seed = 22590,
+                    BenchMode = false,
+                    TraceFan = false,
+                    DataRoot = TestPaths.Data,
+                    FailureReplayDir = tmpMailboxRoot,
+                    FailureReplayHostId = 0,
+                    FailureReplayRunId = "w22-s11-ticket",
+                    FailureReplayGeneration = 1,
+                });
+                try
+                {
+                    ticketEnv.Reset(obs);
+                    Assert.Equal(1, ticketEnv.ReplayTicketsAccepted);
+                    Assert.True(ticketEnv.AgentCircuitLegCount(0) >= 3);
+                    MapCourseSource.HazardCurriculumStats afterForced = ticketEnv.MapSource!.GetHazardCurriculumStats();
+                    long reqAfterForced = afterForced.RequestedOrdinary + afterForced.RequestedLong
+                        + afterForced.RequestedVoidRim + afterForced.RequestedLiquidRim + afterForced.RequestedConstrainedClimb;
+                    Assert.Equal(0, reqAfterForced);
+
+                    ticketEnv.Reset(obs);
+                    Assert.Equal(2, ticketEnv.ReplayTicketsAccepted);
+                    Assert.True(ticketEnv.AgentCircuitLegCount(0) >= 3);
+                    MapCourseSource.HazardCurriculumStats afterFresh = ticketEnv.MapSource!.GetHazardCurriculumStats();
+                    long reqAfterFresh = afterFresh.RequestedOrdinary + afterFresh.RequestedLong
+                        + afterFresh.RequestedVoidRim + afterFresh.RequestedLiquidRim + afterFresh.RequestedConstrainedClimb;
+                    Assert.Equal(1, reqAfterFresh);
+                }
+                finally
+                {
+                    ticketEnv.Shutdown();
+                }
+            }
+            finally
+            {
+                if (Directory.Exists(tmpMailboxRoot))
+                    Directory.Delete(tmpMailboxRoot, recursive: true);
+            }
+
+            // (d) BenchMode + eval parity on BOTH Stage 6 and Stage 11: opening obs SHA-256 is 100% invariant
+            //     when all 5 training cvars are set to "1" vs "0".
+            static string CaptureRealMapBenchHash(CourseGenerator.Stage stage, string val, PolicyNetwork evalNet)
+            {
+                ResetWave22Cvars();
+                TrainingEnv.ExtraCvars["bot_neural_train_supervision"] = val;
+                TrainingEnv.ExtraCvars["bot_neural_safety_verifier"] = val;
+                TrainingEnv.ExtraCvars["bot_neural_hazard_curriculum"] = val;
+                TrainingEnv.ExtraCvars["bot_neural_real_map_speed_sup"] = val;
+                TrainingEnv.ExtraCvars["bot_neural_fast_capture_reward"] = val;
+
+                var env = new TrainingEnv(new TrainingEnv.Config
+                {
+                    Agents = 1,
+                    Stage = stage,
+                    Seed = 22520 + (int)stage,
+                    BenchMode = true,
+                    TraceFan = false,
+                    DataRoot = TestPaths.Data,
+                });
+                env.SetEvalPolicy(evalNet);
+                var buf = new float[TrainingEnv.ObservationSize];
+                try
+                {
+                    env.Reset(buf);
+                    Assert.False(env.HazardCurriculumActive);
+                    Assert.False(env.MapSource!.HazardCurriculumEnabled);
+                    Assert.Equal(0f, Cvars.Float("bot_neural_real_map_speed_sup"));
+                    Assert.Equal(0f, Cvars.Float("bot_neural_fast_capture_reward"));
+                    return HashFloatsSha256(buf);
+                }
+                finally
+                {
+                    env.Shutdown();
+                }
+            }
+
+            foreach (CourseGenerator.Stage stage in new[] { CourseGenerator.Stage.RealMaps, CourseGenerator.Stage.WaypointCircuits })
+            {
+                string hashOff = CaptureRealMapBenchHash(stage, "0", dummyEval);
+                string hashOn = CaptureRealMapBenchHash(stage, "1", dummyEval);
+                Assert.Equal(hashOff, hashOn);
+                _out.WriteLine($"BenchMode/eval parity verified on {stage}: {hashOff[..16]} == {hashOn[..16]}");
             }
         }
         finally

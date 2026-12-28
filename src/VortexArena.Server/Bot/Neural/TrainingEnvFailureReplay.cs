@@ -326,6 +326,7 @@ public sealed partial class TrainingEnv
             FiltersEnabled = _cfg.CourseFilters,
         };
         _mapSource.MaxResidentMaps = mapCacheLimit;
+        _mapSource.HazardCurriculumEnabled = HazardCurriculumActive;
 
         (string[] maps, _, _, _) = StageProfile(_cfg.Stage);
         if (IsCaptureStage)
@@ -516,11 +517,39 @@ public sealed partial class TrainingEnv
 
         (_, float minRoute, float maxRoute, float maxStepUp) = StageProfile(_cfg.Stage);
         _episodeS6Mix = S6RouteMixKind.Ordinary;
+        _episodeHazardCategory = MapCourseSource.HazardRouteCategory.Ordinary;
+        _episodeRealizedHazardCategory = MapCourseSource.HazardRouteCategory.Ordinary;
+        _episodeRouteGeometryFlags = MapCourseSource.RouteGeometryFlags.None;
         (MapCourseSource.PreparedMap Map, Vector3 Spawn, Vector3 Target, NavDistanceField Distance)? draw = null;
 
         if (_cfg.Stage == CourseGenerator.Stage.RealMaps)
         {
-            if (requestedSubtype == ReplayHardSubtype.S6HazardOrMultiLevel)
+            if (HazardCurriculumActive)
+            {
+                _episodeHazardCategory = requestedSubtype switch
+                {
+                    ReplayHardSubtype.S6LongRoute => MapCourseSource.HazardRouteCategory.Long,
+                    ReplayHardSubtype.S6HazardOrMultiLevel => SampleHazardOnlyCategory(scenarioRng),
+                    _ => MapCourseSource.SampleHazardRouteCategory(scenarioRng),
+                };
+                var w22Draw = _mapSource!.NextHazardCurriculumEpisode(
+                    scenarioRng, _episodeHazardCategory, minRoute, maxRoute, maxStepUp, recordStats: true);
+                if (w22Draw is not null)
+                {
+                    _episodeRealizedHazardCategory = w22Draw.Value.RealizedCategory;
+                    _episodeRouteGeometryFlags = w22Draw.Value.Flags;
+                    _episodeS6Mix = _episodeRealizedHazardCategory switch
+                    {
+                        MapCourseSource.HazardRouteCategory.Long => S6RouteMixKind.LongRoute,
+                        MapCourseSource.HazardRouteCategory.VoidRim
+                            or MapCourseSource.HazardRouteCategory.LiquidRim
+                            or MapCourseSource.HazardRouteCategory.ConstrainedClimb => S6RouteMixKind.HazardOrMultiLevel,
+                        _ => S6RouteMixKind.Ordinary,
+                    };
+                    draw = (w22Draw.Value.Map, w22Draw.Value.Spawn, w22Draw.Value.Target, w22Draw.Value.Distance);
+                }
+            }
+            else if (requestedSubtype == ReplayHardSubtype.S6HazardOrMultiLevel)
             {
                 draw = _mapSource!.NextHazardOrMultiLevelEpisode(scenarioRng, minRoute, maxRoute, maxStepUp);
                 if (draw is not null)
@@ -547,6 +576,21 @@ public sealed partial class TrainingEnv
             float effMin = shortApproach ? 250f : 700f;
             float effMax = shortApproach ? 700f : 2200f;
             draw = _mapSource!.NextEpisode(scenarioRng, effMin, effMax, maxStepUp);
+        }
+        else if (_cfg.Stage == CourseGenerator.Stage.WaypointCircuits
+                 && HazardCurriculumActive
+                 && requestedSubtype != ReplayHardSubtype.S11HardCircuit)
+        {
+            _episodeHazardCategory = MapCourseSource.SampleHazardRouteCategory(scenarioRng);
+            var w22Draw = _mapSource!.NextHazardCurriculumEpisode(
+                scenarioRng, _episodeHazardCategory, minRoute, maxRoute, maxStepUp, recordStats: false);
+            if (w22Draw is not null)
+            {
+                _episodeRealizedHazardCategory = w22Draw.Value.RealizedCategory;
+                _episodeRouteGeometryFlags = w22Draw.Value.Flags;
+                draw = (w22Draw.Value.Map, w22Draw.Value.Spawn, w22Draw.Value.Target, w22Draw.Value.Distance);
+            }
+            draw ??= _mapSource.NextEpisode(scenarioRng, minRoute, maxRoute, maxStepUp);
         }
         else
         {
@@ -786,6 +830,15 @@ public sealed partial class TrainingEnv
         ?? (_cfg.BenchMode
             ? (_inBenchStep && _benchStepRng is not null ? _benchStepRng : _benchDrawRng!)
             : _rng);
+
+    private static MapCourseSource.HazardRouteCategory SampleHazardOnlyCategory(Random rng)
+    {
+        // Preserves W22-F1 relative hazard ratios (15 VoidRim : 10 LiquidRim : 5 ConstrainedClimb).
+        double r = rng.NextDouble();
+        if (r < 0.50) return MapCourseSource.HazardRouteCategory.VoidRim;
+        if (r < (5.0 / 6.0)) return MapCourseSource.HazardRouteCategory.LiquidRim;
+        return MapCourseSource.HazardRouteCategory.ConstrainedClimb;
+    }
 
     private ReplayHardSubtype DetermineRealizedSubtype(Agent a) => _cfg.Stage switch
     {

@@ -1747,7 +1747,9 @@ public sealed partial class TrainingEnv
         a.RequestedHazardCategory = MapCourseSource.HazardRouteCategory.Ordinary;
         a.HazardFellBackToOrdinary = false;
 
-        if (HazardCurriculumActive && !_replayForcedHardSubtype.HasValue)
+        bool forcedHardS11 = _replayForcedHardSubtype.HasValue
+            && _replayForcedHardSubtype.Value == ReplayHardSubtype.S11HardCircuit;
+        if (HazardCurriculumActive && !forcedHardS11)
         {
             MapCourseSource.HazardRouteCategory reqCat = _episodeHazardCategory;
             int w22Legs = 3 + rng.Next(3);
@@ -1824,7 +1826,7 @@ public sealed partial class TrainingEnv
                     $"Stage 11 failed to construct a verified >=3-leg circuit on map '{map.Name}'");
         }
 
-        if (HazardCurriculumActive && !_replayForcedHardSubtype.HasValue && !a.PendingHazardStatRecord)
+        if (HazardCurriculumActive && !forcedHardS11 && !a.PendingHazardStatRecord)
         {
             TraceService wt = map.WorldTrace ??= new TraceService(map.World);
             MapCourseSource.RouteGeometryFlags fbFlags = ComputeCircuitGeometryFlags(map.Field, plan, spawn, wt);

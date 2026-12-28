@@ -35,7 +35,7 @@ public static class MenuDialogRegistry
         ["quitdialog"]  = () => new QuitDialog(),                   // QC menu_showquitdialog
         // QC dialog_teamselect registers .name "TeamSelect"; binds-xonotic.cfg `bind F5 team_selection_show`.
         // The dialog class existed but was unreachable — nothing registered its QC name, so F5 was a dead key.
-        ["TeamSelect"]  = () => new DialogTeamSelect(),             // QC dialog_teamselect (F5)
+        ["TeamSelect"]  = () => Vortex.VxTeamSelect.Create(),           // QC dialog_teamselect (F5)
         ["hudpanels"]   = () => new DialogHudPanels(),              // HUD-panel config host (menu_showhudoptions)
         // QC dialog_sandboxtools registers .name "SandboxTools"; binds-xonotic.cfg `bind F7 menu_showsandboxtools`
         // aliases (commands.cfg) to `menu_cmd directmenu SandboxTools`, which flows MenuCommand→OpenDialog→

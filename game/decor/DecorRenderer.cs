@@ -1729,6 +1729,7 @@ public sealed partial class DecorRenderer : Node3D
         _picture.DirectSun = directSun;
         if (directSun)
         {
+            Client.ShadowSettings.EnsureDirectionalShadowAtlas();
             var sun = new DirectionalLight3D
             {
                 Name = "DecorSun",

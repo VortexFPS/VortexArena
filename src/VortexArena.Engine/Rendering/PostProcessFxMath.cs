@@ -5,7 +5,7 @@ namespace VortexArena.Engine.Rendering;
 
 /// <summary>
 /// Pure, Godot-free math for Xonotic client post-processing effects (<c>hud_postprocessing_maxbluralpha</c>,
-/// <c>hud_postprocessing_maxblurradius</c>, <c>r_damageblur</c>, <c>hud_powerup</c>) and viewmodel cvar
+/// <c>hud_postprocessing_maxblurradius</c>, <c>hud_powerup</c>) and viewmodel cvar
 /// clamping (<c>r_drawviewmodel</c>, <c>cl_viewmodel_scale</c>).
 /// </summary>
 public static class PostProcessFxMath
@@ -13,7 +13,6 @@ public static class PostProcessFxMath
     public const float MinViewModelScale = 0.25f;
     public const float MaxViewModelScale = 2.0f;
     public const float MaxBlurRadiusPx = 16f;
-    public const float MaxDamageBlurAlpha = 0.85f;
     public const float MaxPowerupVignetteAlpha = 0.45f;
 
     // Xonotic powerup edge-tint colors (Strength blue, Shield magenta, Speed cyan-teal, Invisibility indigo).
@@ -50,16 +49,14 @@ public static class PostProcessFxMath
         => drawViewModelMode != 0 && (!chaseActive || drawViewModelMode >= 2);
 
     /// <summary>
-    /// Compute damage/underwater blur alpha + radius and powerup screen-edge vignette tint for the current frame.
+    /// Compute underwater blur alpha + radius and powerup screen-edge vignette tint for the current frame.
     /// Returns zeroed inactive parameters whenever the relevant cvars or gameplay inputs are zero.
     /// </summary>
     public static FrameParams Compute(
         bool postProcessingEnabled,
         float maxBlurAlpha,
         float maxBlurRadius,
-        float damageBlurCvar,
         float powerupCvar,
-        float damageFlash,
         float underwaterFraction,
         float strengthTimeLeft,
         float shieldTimeLeft,
@@ -67,24 +64,11 @@ public static class PostProcessFxMath
         float invisTimeLeft,
         float clockSeconds)
     {
-        float dmg = float.IsFinite(damageFlash) ? Math.Clamp(damageFlash, 0f, 1f) : 0f;
         float water = float.IsFinite(underwaterFraction) ? Math.Clamp(underwaterFraction, 0f, 1f) : 0f;
 
         float blurAlpha = 0f;
         if (postProcessingEnabled && float.IsFinite(maxBlurAlpha) && maxBlurAlpha > 0f)
-        {
-            float clampedMax = Math.Clamp(maxBlurAlpha, 0f, 1f);
-            float damageBlur = dmg * clampedMax;
-            float waterBlur = water * clampedMax;
-            blurAlpha = MathF.Max(damageBlur, waterBlur);
-        }
-
-        if (float.IsFinite(damageBlurCvar) && damageBlurCvar > 0f && dmg > 0f)
-        {
-            float rDamageBlur = Math.Clamp(dmg * damageBlurCvar, 0f, MaxDamageBlurAlpha);
-            if (rDamageBlur > blurAlpha)
-                blurAlpha = rDamageBlur;
-        }
+            blurAlpha = water * Math.Clamp(maxBlurAlpha, 0f, 1f);
 
         float blurRadius = float.IsFinite(maxBlurRadius) && maxBlurRadius > 0f
             ? Math.Clamp(maxBlurRadius, 0f, MaxBlurRadiusPx)

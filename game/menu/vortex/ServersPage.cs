@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using Godot;
+using VortexArena.Common.Gameplay;
 
 namespace VortexArena.Game.Menu.Vortex;
 
@@ -211,7 +212,7 @@ public sealed partial class ServersPage : VxPage
         }
         foreach (string m in _modes) modes.TryAdd(m, 0);
         foreach (string m in _mods) mods.TryAdd(m, 0);
-        List<string> modeRows = modes.Keys.Where(m => VxServers.ModeName(m).Length > 0 && Vx.ModeIcon(m) is not null).OrderByDescending(m => modes[m]).ThenBy(m => m).ToList();
+        List<string> modeRows = modes.Keys.Where(m => VxServers.ModeName(m).Length > 0 && Vx.ModeIcon(m) is not null && !GameTypes.IsHidden(m)).OrderByDescending(m => modes[m]).ThenBy(m => m).ToList();
         int more = _allModes ? 0 : Math.Max(0, modeRows.Count - 8);
         if (more > 0) modeRows = modeRows.Take(8).Union(modeRows.Where(_modes.Contains)).ToList();
         List<string> modRows = mods.Keys.OrderByDescending(m => mods[m]).ThenBy(m => m).Take(7).Union(_mods).ToList();

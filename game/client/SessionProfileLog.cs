@@ -155,6 +155,13 @@ public sealed class SessionProfileLog
         // No Set() per frame — the writer wakes on its periodic timeout and drains in bulk (avoids a syscall/frame).
     }
 
+    /// <summary>Wake the writer thread immediately so pending log/CSV lines flush to disk promptly.</summary>
+    public void FlushNow()
+    {
+        if (_thread is not null)
+            _signal.Set();
+    }
+
     /// <summary>Flush + close both files and join the writer thread. Called on exit; idempotent.</summary>
     public void Stop()
     {

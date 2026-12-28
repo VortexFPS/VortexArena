@@ -378,7 +378,7 @@ public sealed class Vortex : Weapon
         if (impW.ZonesCrossed > 0)
         {
             EmitBeam(actor, shot.Origin, impW.FirstCrossPoint, charge);      // muzzle → the portal window
-            EmitBeam(actor, impW.FirstExitPoint, impTr.EndPos, charge);      // exit window → the far impact
+            EmitBeam(actor, impW.FirstExitPoint, impTr.EndPos, charge, fromGun: false);      // exit window → the far impact
         }
         else
         {
@@ -408,8 +408,9 @@ public sealed class Vortex : Weapon
     // path below IS charge-scaled, because vortex_glowcolor intrinsically folds charge into the colour itself.
     //   The per-recipient cl_tracers_teamcolor / cl_particles_oldvortexbeam cvar nuance is collapsed to the
     //   firer's broadcast values (server-side emit; individual client cvar reads are not reproducible).
-    private void EmitBeam(Entity actor, Vector3 shotorg, Vector3 endpos, float charge)
+    private void EmitBeam(Entity actor, Vector3 shotorg, Vector3 endpos, float charge, bool fromGun = true)
     {
+        Entity? shooter = fromGun ? actor : null;
         // QC vortex.qc:61: charge = sqrt(charge) (the value the client would receive as a 0..255 byte, /255).
         float beamCharge = MathF.Sqrt(QMath.Clamp(charge, 0f, 1f));
 
@@ -434,14 +435,14 @@ public sealed class Vortex : Weapon
             if (rgb == Vector3.Zero)
                 rgb = ColormapPaletteColor(((int)actor.Team) & 0x0F);
             var beam = Effects.ByName(beamEffect);
-            EffectEmitter.Emit(beam, shotorg, endpos, 0, rgb, rgb, except: null);
+            EffectEmitter.Emit(beam, shotorg, endpos, 0, rgb, rgb, shotOwner: shooter);
             return;
         }
 
         // Default (no team tint) path: emit with NO colour override so the beam keeps its native effectinfo
         // colour, matching QC (which only scales alpha here, leaving particles_colormin/max untouched). The
         // sqrt(charge) alpha/fade modulation is unported (no per-emission alpha channel — see header comment).
-        EffectEmitter.Emit(beamEffect, shotorg, endpos, 0);
+        EffectEmitter.Emit(Effects.ByName(beamEffect), shotorg, endpos, 0, default, default, shotOwner: shooter);
     }
 
     // vector vortex_glowcolor(int actor_colors, float charge) — vortex.qc:7-26. Builds the charge-blended player

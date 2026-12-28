@@ -1,4 +1,5 @@
 using Godot;
+using VortexArena.Common.Gameplay;
 using VortexArena.Formats.Forge;
 
 namespace VortexArena.Game.Menu.Vortex;
@@ -129,7 +130,7 @@ internal sealed partial class ForgePage
         Clear(_panel);
         _name.Text = _d.Name;
         _rail.AddChild(Title("CUSTOMIZE"));
-        string[] categories = [.. ForgeCatalog.Categories, "Paint", "Worn"];
+        string[] categories = [.. ForgeCatalog.Categories, "Paint", "Worn", "Hat & cape"];
         for (int i = 0; i < categories.Length; i++)
         {
             int at = i;
@@ -240,6 +241,11 @@ internal sealed partial class ForgePage
                 }
                 _panel.AddChild(grid);
             }
+            return;
+        }
+        if (_tab == WearTab)
+        {
+            FillWear();
             return;
         }
         if (_tab == 9)
@@ -454,6 +460,66 @@ internal sealed partial class ForgePage
             };
             _panel.AddChild(Vx.Row(10, label, slider, number, Button("0", () => slider.Value = 0)));
         }
+    }
+
+    /// <summary>The hat and cape the player wears over any character. The same choice as on the profile page, saved as it
+    /// is made, and no part of the design.</summary>
+    private void FillWear()
+    {
+        _panel.AddChild(
+            Vx.T(
+                "These go over whichever character you play and are not saved into this one. Others see them in matches.",
+                Vx.Face.Body,
+                18,
+                Vx.Muted,
+                true
+            )
+        );
+        void Choices(string title, string cvar, IReadOnlyList<CosmeticItem> items, Func<string, byte> id, float look)
+        {
+            _panel.AddChild(Title(title));
+            var grid = new GridContainer { Columns = 2 };
+            grid.AddThemeConstantOverride("h_separation", Vx.P(8));
+            grid.AddThemeConstantOverride("v_separation", Vx.P(6));
+            foreach (var item in items.Prepend(null))
+            {
+                string name = Localization.Tr(item?.Name ?? "None");
+                grid.AddChild(
+                    Expand(
+                        new VxItem(
+                            0,
+                            44,
+                            x =>
+                            {
+                                bool on = id(MenuState.Cvars.GetString(cvar)) == (item?.Id ?? 0);
+                                x.DrawRect(x.Box, on ? Vx.A(Vx.Blue, .24f) : x.Hot ? Vx.Light(.2f) : Vx.Fill);
+                                if (on)
+                                    x.DrawRect(new Rect2(0, 0, Vx.F(4), x.Size.Y), Vx.Cyan);
+                                x.Put(Vx.F(16), x.Size.Y / 2, name, Vx.Face.Semi, 20, on ? Vx.Cyan : Vx.Frost, x.Size.X - Vx.F(24));
+                            },
+                            () =>
+                            {
+                                VxServers.Save(cvar, item?.Slug ?? PlayerCosmetics.None);
+                                if (item != null)
+                                    _stage.Look(look); // from where it is seen
+                                foreach (var tile in grid.GetChildren())
+                                    ((Control)tile).QueueRedraw();
+                            }
+                        )
+                        {
+                            TooltipText = Localization.Tr(item?.Summary ?? ""),
+                        }
+                    )
+                );
+            }
+            _panel.AddChild(grid);
+        }
+        Choices("CAPES", PlayerCosmetics.CapeCvar, PlayerCosmetics.Capes, PlayerCosmetics.CapeId, 150);
+        Choices("HATS", PlayerCosmetics.HatCvar, PlayerCosmetics.Hats, PlayerCosmetics.HatId, 20);
+        if (_stage.HasOwnHat)
+            _panel.AddChild(
+                Vx.T("This character has a hat of its own, so no other is drawn on it.", Vx.Face.Body, 18, Vx.Muted, true)
+            );
     }
 
     private IEnumerable<string> Worn() =>

@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "map": "leave_em_behind",
+  "image_size": 1024,
+  "world_mins": [-1680, -1376, 48.031246],
+  "world_maxs": [1680, 1376, 488.03125],
+  "center": [0, 0, 268.03125],
+  "ortho_size": 3629,
+  "tilt_degrees": 15,
+  "floor_z": 48.031246,
+  "ceiling_z": 488.03125,
+  "reference_z": 126.04422,
+  "u_from_xyz1": [0.000275558, 0, 0, 0.5],
+  "v_from_xyz1": [0, -0.0002661686, -7.131966E-05, 0.5191159]
+}

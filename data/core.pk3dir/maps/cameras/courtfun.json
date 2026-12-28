@@ -1,0 +1,61 @@
+{
+  "version": 1,
+  "map": "courtfun",
+  "generated": true,
+  "cameras": [
+    {
+      "id": "red-flag",
+      "label": "Red flag",
+      "origin": [330, -326, 1081],
+      "angles": [54, -74, 0],
+      "action_weight": 1.84,
+      "hero_preview": true,
+      "tags": ["flag", "control-point", "goal", "overview"]
+    },
+    {
+      "id": "ball",
+      "label": "Ball",
+      "origin": [-2637, 2533, 893],
+      "angles": [40, -43, 0],
+      "action_weight": 1.71,
+      "hero_preview": false,
+      "tags": ["ball", "powerup", "control-point", "overview"]
+    },
+    {
+      "id": "blue-flag",
+      "label": "Blue flag",
+      "origin": [-5314, 4823, 604],
+      "angles": [38, -164, 0],
+      "action_weight": 2,
+      "hero_preview": false,
+      "tags": ["flag", "control-point", "goal", "overview"]
+    },
+    {
+      "id": "mega-armor",
+      "label": "Mega armor",
+      "origin": [-587, 1653, 589],
+      "angles": [32, 32, 0],
+      "action_weight": 1.61,
+      "hero_preview": false,
+      "tags": ["mega", "control-point", "item", "overview"]
+    },
+    {
+      "id": "mega-armor-2",
+      "label": "Mega armor 2",
+      "origin": [-3615, 1568, 769],
+      "angles": [46, 151, 0],
+      "action_weight": 1.58,
+      "hero_preview": false,
+      "tags": ["mega", "control-point", "item", "overview"]
+    },
+    {
+      "id": "generator",
+      "label": "Generator",
+      "origin": [366, -3671, 541],
+      "angles": [38, 64, 0],
+      "action_weight": 1.6,
+      "hero_preview": false,
+      "tags": ["generator", "powerup", "item", "overview"]
+    }
+  ]
+}

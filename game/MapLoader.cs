@@ -819,7 +819,8 @@ public static class MapLoader
         IReadOnlySet<int>? droppedSubmodels = null, IReadOnlySet<int>? separateSubmodels = null,
         bool includeEmbeddedMonitors = false, VortexArena.Formats.Bsp.BspPvs? prebuiltPvs = null,
         PreparedLightmapPages? preloadedLightmaps = null, Action? beforeMaterialResolve = null,
-        PreparedWorldGeometry? preparedGeometry = null)
+        PreparedWorldGeometry? preparedGeometry = null,
+        Action<IReadOnlySet<ulong>>? onMegaBatchAbsorbed = null)
     {
         var root = new Node3D { Name = "Map" };
 
@@ -1085,6 +1086,8 @@ public static class MapLoader
         }
         finally
         {
+            if (megaPlan is { AbsorbedTextureIds.Count: > 0 })
+                onMegaBatchAbsorbed?.Invoke(megaPlan.AbsorbedTextureIds);
             // Release transient CPU Image copies cached for WorldMegaBatch immediately after Texture2DArray upload.
             if (!PieceBuild)
                 assets.EndWorldTextureImageCache();
@@ -3740,6 +3743,7 @@ public static class MapLoader
     {
         if (assets.GetShader(shaderName) is not { } def) return material;
         if (def.PolygonOffset) LightmapShader.ApplyPolygonOffset(material);
+        if (def.Cull == CullMode.None) LightmapShader.ApplyTwoSided(material);
         if (!assets.DarkPlacesRules) return material;
         if (def.Dp.GlossExponentMod is { } exponent) material.SetShaderParameter(LightmapShader.DpGlossExponentModUniform, exponent);
         if (def.Dp.GlossIntensityMod is { } intensity) material.SetShaderParameter(LightmapShader.DpGlossIntensityModUniform, intensity);
@@ -4101,7 +4105,12 @@ public static class MapLoader
         if ((bsp.Textures[textureIndex].SurfaceFlags & Q3SurfaceFlags.NonSolid) != 0)
             return false;
         SurfaceFlags.SurfaceInfo info = assets.GetSurfaceInfo(bsp.Textures[textureIndex].ShaderName);
-        return !info.NonSolid && !info.Translucent && !info.Liquid;
+        if (info.NonSolid || info.Translucent || info.Liquid)
+            return false;
+        // A blended or alpha-tested shader is seen through whether or not it says "surfaceparm trans"
+        // (effects_beam/beam-*, exx/floor-grate*).
+        return assets.GetShader(bsp.Textures[textureIndex].ShaderName) is not { } def
+            || VortexArena.Formats.Vmap.VmapOccluderBaker.IsShaderOpaqueOccluder(def);
     }
 
     /// <summary>
@@ -4126,8 +4135,11 @@ public static class MapLoader
                 return -1;
             // A legacy session: a shader DarkPlaces draws full-bright (no stage asks for light, or a blend it
             // cannot light) ignores the page its faces were given (MATERIALFLAG_FULLBRIGHT, MODE_FLATCOLOR).
-            if (assets.DarkPlacesRules && assets.GetShader(bsp.Textures[face.TextureIndex].ShaderName) is { } def
-                && VortexArena.Formats.Materials.DpMaterialRules.Plan(def).FullBright)
+            // A full-bright BLENDED one (a light beam, a warpzone rim) ignores it under either set of rules: the
+            // lightmap material is opaque, so the page would turn the glow into a solid quad.
+            if (assets.GetShader(bsp.Textures[face.TextureIndex].ShaderName) is { } def
+                && DpMaterialRules.Plan(def) is { FullBright: true } plan
+                && (assets.DarkPlacesRules || plan.Blended))
                 return -1;
         }
         return bsp.RealLightmapIndex(face.LightmapIndex);

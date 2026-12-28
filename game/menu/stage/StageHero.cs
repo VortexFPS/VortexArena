@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Godot;
@@ -8,6 +9,7 @@ using VortexArena.Common.Gameplay;
 using VortexArena.Common.Menu;
 using VortexArena.Engine.Simulation;
 using VortexArena.Formats.Sidecars;
+using VortexArena.Formats.Vfs;
 using VortexArena.Game.Client;
 using VortexArena.Game.Loaders;
 
@@ -20,12 +22,12 @@ namespace VortexArena.Game.Menu.Stage;
 /// </summary>
 /// <remarks>Every model has a loader of its own, because that is what can be emptied: when a model falls out of the kept
 /// ones, everything its loader made is its alone and is freed with it. Emptied loaders are used again.</remarks>
-public sealed partial class MenuStage
+public sealed partial class MenuStage : IPosableHero
 {
     private const int HeroesKept = 6, TauntGroup = 12;
     private const string ModelCvar = "_cl_playermodel", SkinCvar = "_cl_playerskin", ColorCvar = "_cl_color";
 
-    private readonly record struct HeroKey(string Model, int Skin);
+    internal readonly record struct HeroKey(string Model, int Skin);
 
     private sealed class Hero
     {
@@ -36,10 +38,14 @@ public sealed partial class MenuStage
         public readonly Entity Body = new() { Health = 100f, MaxHealth = 100f };
         public readonly List<ShaderMaterial> Materials = new();
         public int Color = -1;
+        /// <summary>What the scene's lamps light the hat and the cape with. Made again when either changes.</summary>
+        public List<ShaderMaterial> Worn = new();
+        /// <summary>The cape's clock. Cloth falls at its real speed, also where the player hardly moves.</summary>
+        public double Now;
     }
 
     /// <param name="Stopped">Another model was wanted before this one was ready.</param>
-    private sealed record HeroLoad(AssetLoader Loader, AssetLoader.SkeletalModelParse? Parse, ModelInfo? Info, bool Stopped = false);
+    internal sealed record HeroLoad(AssetLoader Loader, AssetLoader.SkeletalModelParse? Parse, ModelInfo? Info, bool Stopped = false);
 
     private LruCache<HeroKey, Hero>? _heroes;
     private readonly Stack<AssetLoader> _heroLoaders = new();
@@ -49,7 +55,7 @@ public sealed partial class MenuStage
     private HeroTurntable _turntable = new();
     private Hero? _hero;                            // the one on screen
     private HeroKey _heroWanted;
-    private int _heroColor;
+    private int _heroColor, _heroHat, _heroCape;
     private bool _heroPreview, _heroPending;
     private int _heroCvars = int.MinValue;
     private Task<HeroLoad>? _heroWork;
@@ -64,6 +70,8 @@ public sealed partial class MenuStage
     /// <summary>A model is being loaded; the one before it is still on screen.</summary>
     public bool HeroLoading => _heroPending;
     /// <summary>The player is really there: not a picture of the scene, and not a scene that is still being made.</summary>
+    /// <summary>The character on screen was made in the Player Forge with a hat of its own, so no other goes on it.</summary>
+    public bool HeroHasOwnHat => _hero is { Model.TakesHat: false };
     public bool HeroOnScreen => _built && _quality > Still && !_paused && _hero is not null;
 
     // ---------------------------------------------------------------------------------------- for the pages
@@ -71,9 +79,12 @@ public sealed partial class MenuStage
     /// <summary>Show this player instead of the one in the settings, until <see cref="ClearHeroPreview"/>. Another color
     /// alone changes the materials of the model that is there.</summary>
     /// <param name="color">As in <c>_cl_color</c>.</param>
-    public void SetHeroPreview(string model, int skin, int color)
+    /// <param name="hat">A number from <see cref="PlayerCosmetics.Hats"/>, 0 for none.</param>
+    /// <param name="cape">The same for a cape.</param>
+    public void SetHeroPreview(string model, int skin, int color, int hat = 0, int cape = 0)
     {
         _heroPreview = true;
+        (_heroHat, _heroCape) = (hat, cape);
         WantHero(model, skin, color);
     }
 
@@ -119,6 +130,8 @@ public sealed partial class MenuStage
         int version = MenuState.Cvars.ChangeVersion;
         if (_heroPreview || version == _heroCvars && version != 0) return;
         _heroCvars = version;
+        _heroHat = PlayerCosmetics.HatId(MenuState.Cvars.GetString(PlayerCosmetics.HatCvar));
+        _heroCape = PlayerCosmetics.CapeId(MenuState.Cvars.GetString(PlayerCosmetics.CapeCvar));
         WantHero(MenuState.Cvars.GetString(ModelCvar), (int)MenuState.Cvars.GetFloat(SkinCvar), (int)MenuState.Cvars.GetFloat(ColorCvar));
     }
 
@@ -179,16 +192,18 @@ public sealed partial class MenuStage
         HeroKey key = _heroWorkKey = _heroWanted;
         int ticket = _heroRequest.Begin();
         _heroWork = parallel
-            ? Track(_ => LoadHero(loader, key, ticket))
-            : Task.FromResult(LoadHero(loader, key, ticket));
+            ? Track(_ => LoadHero(SharedVfs!, loader, key, () => _heroRequest.IsCurrent(ticket)))
+            : Task.FromResult(LoadHero(SharedVfs!, loader, key, () => _heroRequest.IsCurrent(ticket)));
         if (_heroWork is null) _heroPending = false;    // the game is quitting
     }
 
     /// <summary>Another thread: read the model, or the default one when it cannot be read, and its textures.</summary>
-    private HeroLoad LoadHero(AssetLoader? loader, HeroKey key, int ticket)
+    /// <param name="wanted">Whether this is still the model to load; asked between the steps.</param>
+    /// <param name="weapon">A weapon model to have ready as well, for a hero whose weapon comes from the same loader.</param>
+    internal static HeroLoad LoadHero(VirtualFileSystem vfs, AssetLoader? loader, HeroKey key, Func<bool> wanted, string? weapon = null)
     {
-        loader ??= new AssetLoader(SharedVfs!);
-        if (!_heroRequest.IsCurrent(ticket)) return new HeroLoad(loader, null, null, Stopped: true);
+        loader ??= new AssetLoader(vfs);
+        if (!wanted()) return new HeroLoad(loader, null, null, Stopped: true);
         (string path, int skin) = (key.Model, key.Skin);
         AssetLoader.SkeletalModelParse? parse = loader.ParseSkeletalModel(path, skin);
         if (parse is null && path != ForgeModels.Default)
@@ -201,11 +216,12 @@ public sealed partial class MenuStage
         // Alternate skins ship without the bone table, which names the weapon hand: take the first skin's.
         ModelInfo? info = parse.Info ?? loader.LoadModelInfo(path);
         AssetSystem assets = loader.Assets;
+        IReadOnlyList<string> armed = weapon is null ? Array.Empty<string>() : loader.PrepareModel(weapon);
         if (assets.SupportsParallelTextureUploads)
-            foreach (string material in AssetLoader.EffectiveMaterials(parse))
+            foreach (string material in AssetLoader.EffectiveMaterials(parse).Concat(armed))
                 foreach (string texture in assets.EnumerateMaterialTextureNames(material))
                 {
-                    if (!_heroRequest.IsCurrent(ticket)) return new HeroLoad(loader, null, null, Stopped: true);
+                    if (!wanted()) return new HeroLoad(loader, null, null, Stopped: true);
                     assets.WarmTextureOffThread(texture);
                 }
         return new HeroLoad(loader, parse, info);
@@ -223,7 +239,7 @@ public sealed partial class MenuStage
             Key = key,
             Model = pm,
             Loader = load.Loader,
-            TauntSeconds = parts.Groups is { } g && g.Count > TauntGroup && g[TauntGroup].Fps > 0f ? g[TauntGroup].FrameCount / g[TauntGroup].Fps : _stance.TauntSeconds,
+            TauntSeconds = TauntLength(parts) ?? _stance.TauntSeconds,
         };
         hero.Body.ViewPitch = f.AimPitch;
         hero.Body.Flags |= EntFlags.OnGround;
@@ -240,6 +256,7 @@ public sealed partial class MenuStage
         _heroPending = false;
         if (_hero is { } before && before != hero) before.Model.Visible = false;
         _hero = hero;
+        hero.Now += 1;                              // a cape does not swing from where it hung last time
         _stance.TauntSeconds = hero.TauntSeconds;
         Tint(hero);
         PoseHero(hero, _stance.Advance(0f), 0f);
@@ -251,19 +268,50 @@ public sealed partial class MenuStage
     {
         if (hero.Color == _heroColor) return;
         hero.Color = _heroColor;
-        PlayerColors colors = PlayerColors.Unpack(_heroColor);
+        TintHero(hero.Materials, _heroColor, _def.Hero.Glow);
+        TintHero(hero.Worn, _heroColor, _def.Hero.Glow);
+    }
+
+    /// <summary>How long the model's taunt is, or null when it has none.</summary>
+    internal static float? TauntLength(AssetLoader.SkeletalModelParts parts) =>
+        parts.Groups is { } g && g.Count > TauntGroup && g[TauntGroup].Fps > 0f ? g[TauntGroup].FrameCount / g[TauntGroup].Fps : null;
+
+    /// <param name="color">As in <c>_cl_color</c>.</param>
+    /// <param name="strength">How bright the lights on the armor are.</param>
+    internal static void TintHero(IEnumerable<ShaderMaterial> materials, int color, float strength)
+    {
+        PlayerColors colors = PlayerColors.Unpack(color);
         (float r, float g, float b) = CsqcModelAppearance.ColormapPaletteColor(colors.Details, false, 0f);
         var details = new Color(r, g, b);
         (r, g, b) = CsqcModelAppearance.ColormapPaletteColor(colors.Glow, true, 0f);
         var lights = new Color(r, g, b);
         // White has three times the light of red; keep the bright ones from drowning the armor.
-        Vector3 glow = new Vector3(r, g, b) * _def.Hero.Glow * (1.6f / Mathf.Max(1.6f, r + g + b));
-        foreach (ShaderMaterial m in hero.Materials)
+        Vector3 glow = new Vector3(r, g, b) * strength * (1.6f / Mathf.Max(1.6f, r + g + b));
+        foreach (ShaderMaterial m in materials)
         {
             m.SetShaderParameter("shirt_color", details);
             m.SetShaderParameter("pants_color", lights);
             m.SetShaderParameter("glow_tint", glow);
         }
+    }
+
+    /// <summary>The hat or the cape was changed: the scene's lamps have to reach the new one.</summary>
+    private void DressWear(Hero hero)
+    {
+        List<ShaderMaterial> before = hero.Worn;
+        hero.Worn = new();
+        if (hero.Model.WornRoot is { } root)
+        {
+            // Back to their own materials first: those are what the lit ones are made from.
+            foreach (MeshInstance3D mi in Meshes(root))
+                for (int s = 0; s < mi.GetSurfaceOverrideMaterialCount(); s++) mi.SetSurfaceOverrideMaterial(s, null);
+            int owned = _owned.Count;
+            hero.Worn = DressFigure(root);
+            _owned.RemoveRange(owned, _owned.Count - owned);
+        }
+        foreach (ShaderMaterial m in before) m.Dispose();
+        hero.Color = -1;
+        Tint(hero);
     }
 
     // ---------------------------------------------------------------------------------------------- moving
@@ -276,7 +324,10 @@ public sealed partial class MenuStage
         if (_hero is not { } hero) return;
         // Standing around belongs to the frozen battle, which hardly moves. Whoever is asked to do something does it at speed.
         float step = _stance.Stance == HeroStance.Idle ? dt * 0.45f : dt;
+        // Before the pose, which puts the hat on the head.
+        if (hero.Model.Wear(_heroHat, _heroCape)) DressWear(hero);
         PoseHero(hero, _stance.Advance(step), step);
+        hero.Model.DriveCape(hero.Now += dt, hero.Body.Velocity);
     }
 
     private void PoseHero(Hero hero, HeroMotion m, float dt)
@@ -298,6 +349,7 @@ public sealed partial class MenuStage
     {
         hero.Model.Visible = false;
         hero.Model.QueueFree();
+        hero.Materials.AddRange(hero.Worn);
         Recycle(hero.Loader, hero.Materials);
     }
 
@@ -349,6 +401,7 @@ public sealed partial class MenuStage
             {
                 loaders.Add(hero.Loader);
                 foreach (ShaderMaterial m in hero.Materials) into.Add(m);
+                foreach (ShaderMaterial m in hero.Worn) into.Add(m);
             }
         _heroes = null;
         _hero = null;

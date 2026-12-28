@@ -287,10 +287,12 @@ public partial class CreateGameScreen : MenuScreen, INexposeeDialog
     {
         bool showAll = MenuState.Cvars.GetFloat("menu_create_show_all") != 0f;
         string keep = SelectedGametype() ?? _initialGametype ?? "dm";
+        if (GameTypes.IsHidden(keep))
+            keep = "dm";
 
         _shownGametypes.Clear();
         // QC menu order: the stock priority list first, any remaining (show-all) modes after, alphabetical.
-        foreach (GameType gt in GameTypes.All)
+        foreach (GameType gt in GameTypes.MenuVisible)
         {
             if (showAll || DefaultVisibleGametypes.Contains(gt.NetName) || gt.NetName == keep)
                 _shownGametypes.Add(gt);
@@ -308,7 +310,7 @@ public partial class CreateGameScreen : MenuScreen, INexposeeDialog
         _refreshing = true;
         _gametypeList.SetEntries(_shownGametypes.ConvertAll(gt => new QcGametypeList.Entry(gt.NetName,
             string.IsNullOrEmpty(gt.DisplayName) ? gt.NetName : gt.DisplayName,
-            "gametype_" + GametypeIconName(gt.NetName), gt.TeamGame, gt.MenuSummary)));
+            "gametype_" + GametypeIconName(gt.NetName), gt.TeamGame, gt.MenuSummary ?? GametypeCatalog.For(gt.NetName)?.Summary)));
         int index = _shownGametypes.FindIndex(gt => gt.NetName == keep);
         _gametypeList.SelectedItem = Math.Max(0, index);
         _refreshing = false;

@@ -92,8 +92,10 @@ public static class TriggerTouch
             return;
 
         // Box from the mover's CURRENT origin (no relink dependency) + DP's 1-unit areagrid expansion.
-        Vector3 areaMin = (mover.Origin + mover.Mins) - Vector3.One;
-        Vector3 areaMax = (mover.Origin + mover.Maxs) + Vector3.One;
+        Vector3 mins = mover.Origin + mover.Mins;
+        Vector3 maxs = mover.Origin + mover.Maxs;
+        Vector3 areaMin = mins - Vector3.One;
+        Vector3 areaMax = maxs + Vector3.One;
 
         // Single zero-alloc pass over Api.Entities.All rejecting non-triggers by Solid before touching ClassName.
         if (Api.Entities?.All is not { } all)
@@ -119,6 +121,8 @@ public static class TriggerTouch
             if (isVelocityPad && t.Team != 0f && mover.Team != t.Team)
                 continue;
             if (!CollisionWorld.BoxesOverlap(areaMin, areaMax, t.AbsMin, t.AbsMax))
+                continue;
+            if (!VortexArena.Common.Gameplay.MapMover.ExactTriggerTouch(t, mins, maxs))
                 continue;
 
             VortexArena.Common.Gameplay.Jumppads.JumppadPush(t, mover, isVelocityPad, predicted: true);

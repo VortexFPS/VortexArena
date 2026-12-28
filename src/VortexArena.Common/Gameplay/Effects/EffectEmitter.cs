@@ -44,6 +44,9 @@ public readonly struct EffectRequest
     /// <summary>Owner of an ejected casing whose visibility depends on the recipient.</summary>
     public readonly Entity? CasingOwner;
 
+    /// <summary>Whose gun a beam or tracer comes out of. They may see that gun somewhere else than the server does.</summary>
+    public readonly Entity? ShotOwner;
+
     // For native Arc beam lines, carry the traced points between Origin and Velocity.
     public readonly ArcPath? ArcPath;
 
@@ -56,7 +59,7 @@ public readonly struct EffectRequest
 
     public EffectRequest(Effect? effect, string effectName, Vector3 origin, Vector3 velocity, int count,
         Vector3 colorMin, Vector3 colorMax, Entity? except, Entity? casingOwner = null,
-        Weapon? flashWeapon = null, FireMode flashMode = FireMode.Primary, ArcPath? arcPath = null)
+        Weapon? flashWeapon = null, FireMode flashMode = FireMode.Primary, ArcPath? arcPath = null, Entity? shotOwner = null)
     {
         Effect = effect;
         EffectName = effectName;
@@ -70,6 +73,7 @@ public readonly struct EffectRequest
         FlashWeapon = flashWeapon;
         FlashMode = flashMode;
         ArcPath = arcPath;
+        ShotOwner = shotOwner;
     }
 
     public override string ToString()
@@ -100,6 +104,9 @@ public static class EffectNetProtocol
     public const int NetColorSame = 1 << 3; // EFF_NET_COLOR_SAME (min == max optimisation)
     // Native effect bundle extension. The receiving shooter or follower applies their own gun offset.
     public const int NetFirstPersonCasing = 1 << 4;
+    // Bits 5 and 6 are MuzzleFlashSource and ArcPathWire. This one has no data: the beam or tracer starts at the gun
+    // of the player this recipient plays or follows. Readers that do not know it draw the beam as sent.
+    public const int NetOwnShot = 1 << 7;
 
     /// <summary>
     /// Sentinel "registered effect id" the transport writes in place of a real registry id when the request is
@@ -290,14 +297,14 @@ public static class EffectEmitter
 
     /// <summary>Emit a registered effect with an explicit tint range (QC color_min/color_max).</summary>
     public static void Emit(Effect? effect, Vector3 origin, Vector3 velocity, int count,
-        Vector3 colorMin, Vector3 colorMax, Entity? except = null, ArcPath? arcPath = null)
+        Vector3 colorMin, Vector3 colorMax, Entity? except = null, ArcPath? arcPath = null, Entity? shotOwner = null)
     {
         if (effect is null) return;                          // QC: if (!eff) return;
         if (!effect.IsTrail && count == 0) return;           // QC: point effect has no count -> drop
         // (perf 2.1) fx.emit: the listen host's in-process effect mirror runs INSIDE the sink — a cold
         // per-effect first-use build here lands in the emitting gameplay scope (the mp.weapon melt hunt).
         using (VortexArena.Common.Diagnostics.Prof.Sample("fx.emit"))
-            Sink.Emit(new EffectRequest(effect, effect.NetName, origin, velocity, count, colorMin, colorMax, except, arcPath: arcPath));
+            Sink.Emit(new EffectRequest(effect, effect.NetName, origin, velocity, count, colorMin, colorMax, except, arcPath: arcPath, shotOwner: shotOwner));
     }
 
     /// <summary>W_MuzzleFlash for attacks with an exterior model. The off-hand has no exterior weapon.</summary>
@@ -346,6 +353,11 @@ public static class EffectEmitter
     /// <summary>Emit a trail effect swept from <paramref name="start"/> to <paramref name="end"/> (QC trailparticles).</summary>
     public static void EmitTrail(Effect? effect, Vector3 start, Vector3 end, Entity? except = null)
         => Emit(effect, start, end, 0, except);
+
+    /// <summary>A beam or tracer from the gun of <paramref name="shooter"/> to <paramref name="end"/>. Only the part
+    /// that leaves the gun: what comes out of a portal or a pierced body is an ordinary trail.</summary>
+    public static void EmitShot(Effect? effect, Entity shooter, Vector3 start, Vector3 end, Vector3 color = default, ArcPath? arcPath = null)
+        => Emit(effect, start, end, 0, color, color, arcPath: arcPath, shotOwner: shooter);
 
     // =====================================================================================
     //  te_* temp-effect helpers (the DarkPlaces temp-entity builtins used directly in QC,

@@ -28,6 +28,8 @@ public sealed class VxSetting
     public Action<string>? Set;
     /// <summary>False greys the row out: something else has to be on first.</summary>
     public Func<bool>? When;
+    /// <summary>With <see cref="When"/> false the row is gone instead of grey.</summary>
+    public bool Hides;
     public Action? Do;
     /// <summary>What Enter or a click opens in place of the plain list of options.</summary>
     public Action<VxSettingRow>? Open;
@@ -39,6 +41,8 @@ public sealed class VxSetting
 
     public VxSetting If(Func<bool> when) { When = when; return this; }
     public VxSetting If(string cvar) { When = () => Num(cvar) != 0f; return this; }
+    /// <summary>The row is only there while this holds.</summary>
+    public VxSetting OnlyIf(Func<bool> when) { Hides = true; return If(when); }
     public VxSetting See(Func<Control?> sample) { Sample = sample; return this; }
     public VxSetting Also(string cvars) { Cvars = Cvars.Concat(cvars.Split(' ')).ToArray(); return this; }
 
@@ -174,12 +178,14 @@ public partial class VxSettingRow : VxItem
         SizeFlagsHorizontal = SizeFlags.ExpandFill;
         OnFocus = () => _current(this);
         Disabled = !it.Enabled;
+        Visible = !it.Hides || it.Enabled;
         if (it.Type == VxSetting.Kind.Key) _label = KeyLabel(it.Bind!);
     }
 
     public void Refresh()
     {
         Disabled = !It.Enabled;
+        Visible = !It.Hides || It.Enabled;
         QueueRedraw();
     }
 

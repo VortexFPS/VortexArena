@@ -32,6 +32,31 @@ public enum LogLevel
 }
 
 /// <summary>
+/// Which part of the game a console line comes from, so the in-game console can show one kind at a time. Most
+/// call sites do not say: the console works it out from the level and the <c>[Tag]</c> at the start of the line.
+/// </summary>
+public enum ConsoleChannel
+{
+    /// <summary>Everything that fits none of the others, command replies included.</summary>
+    System,
+
+    /// <summary>What players say.</summary>
+    Chat,
+
+    /// <summary>Connections, transport, server browser, rcon.</summary>
+    Net,
+
+    /// <summary>Frame profiler, hitches, benchmarks.</summary>
+    Perf,
+
+    /// <summary>Warnings and errors, whatever they are about.</summary>
+    Errors,
+
+    /// <summary>Legacy compatibility mode: stock Xonotic servers and their client program.</summary>
+    Legacy,
+}
+
+/// <summary>
 /// Thrown by <see cref="Log.Fatal"/> after the message is logged — the C# successor to QuakeC's
 /// <c>error()</c> builtin (which prints then aborts the program). Catchable so a host/test can decide
 /// whether a fatal gameplay invariant should tear down the match or just the current operation.
@@ -56,8 +81,21 @@ public readonly struct LogEntry
     public readonly int Line;
     public readonly string Member;
 
-    public LogEntry(LogLevel level, string message, string program, string file, int line, string member)
+    /// <summary>The channel the call site named, or null when the console is to work it out.</summary>
+    public readonly ConsoleChannel? Channel;
+
+    /// <summary>When the call was made (UTC).</summary>
+    public readonly DateTime TimeUtc;
+
+    /// <summary>Position in the log, counting from 1. Later entries have higher numbers.</summary>
+    public readonly long Sequence;
+
+    public LogEntry(LogLevel level, string message, string program, string file, int line, string member,
+        ConsoleChannel? channel = null, DateTime timeUtc = default, long sequence = 0)
     {
+        Channel = channel;
+        TimeUtc = timeUtc;
+        Sequence = sequence;
         Level = level;
         Message = message ?? "";
         Program = program ?? "";
@@ -116,6 +154,7 @@ public static class Log
     private static readonly LogEntry[] BufferRing = new LogEntry[BufferCapacity];
     private static int BufferStart;   // index of the OLDEST entry once the ring has wrapped
     private static int BufferCount;   // number of valid entries (≤ BufferCapacity)
+    private static long BufferSequence; // LogEntry.Sequence of the newest entry; never reset
 
     /// <summary>
     /// The program tag in the header (QC <c>PROGNAME</c>: SVQC/CSQC/MENUQC). The host sets it once at boot —
@@ -227,6 +266,38 @@ public static class Log
         [CallerFilePath] string file = "", [CallerLineNumber] int line = 0, [CallerMemberName] string member = "")
         => Emit(LogLevel.Help, message, file, line, member);
 
+    // ---- the same, for call sites that know their console channel ----
+
+    /// <summary><see cref="Severe(string, string, int, string)"/>, naming the console channel the line belongs to.</summary>
+    public static void Severe(string message, ConsoleChannel channel,
+        [CallerFilePath] string file = "", [CallerLineNumber] int line = 0, [CallerMemberName] string member = "")
+        => Emit(LogLevel.Severe, message, file, line, member, channel);
+
+    /// <summary><see cref="Warn(string, string, int, string)"/>, naming the console channel the line belongs to.</summary>
+    public static void Warn(string message, ConsoleChannel channel,
+        [CallerFilePath] string file = "", [CallerLineNumber] int line = 0, [CallerMemberName] string member = "")
+        => Emit(LogLevel.Warn, message, file, line, member, channel);
+
+    /// <summary><see cref="Info(string, string, int, string)"/>, naming the console channel the line belongs to.</summary>
+    public static void Info(string message, ConsoleChannel channel,
+        [CallerFilePath] string file = "", [CallerLineNumber] int line = 0, [CallerMemberName] string member = "")
+        => Emit(LogLevel.Info, message, file, line, member, channel);
+
+    /// <summary><see cref="Trace(string, string, int, string)"/>, naming the console channel the line belongs to.</summary>
+    public static void Trace(string message, ConsoleChannel channel,
+        [CallerFilePath] string file = "", [CallerLineNumber] int line = 0, [CallerMemberName] string member = "")
+        => Emit(LogLevel.Trace, message, file, line, member, channel);
+
+    /// <summary><see cref="Debug(string, string, int, string)"/>, naming the console channel the line belongs to.</summary>
+    public static void Debug(string message, ConsoleChannel channel,
+        [CallerFilePath] string file = "", [CallerLineNumber] int line = 0, [CallerMemberName] string member = "")
+        => Emit(LogLevel.Debug, message, file, line, member, channel);
+
+    /// <summary><see cref="Help(string, string, int, string)"/>, naming the console channel the line belongs to.</summary>
+    public static void Help(string message, ConsoleChannel channel,
+        [CallerFilePath] string file = "", [CallerLineNumber] int line = 0, [CallerMemberName] string member = "")
+        => Emit(LogLevel.Help, message, file, line, member, channel);
+
     // ============================================================================ the core (QC _LOG)
 
     /// <summary>
@@ -236,7 +307,8 @@ public static class Log
     /// <c>developer</c>) so the in-game console can scroll back through Trace/Debug calls that were filtered
     /// out at the live sink — `set developer 1` reveals them retroactively.
     /// </summary>
-    private static void Emit(LogLevel level, string message, string file, int line, string member)
+    private static void Emit(LogLevel level, string message, string file, int line, string member,
+        ConsoleChannel? channel = null)
     {
         message ??= "";
         int dev = DeveloperLevel();
@@ -244,7 +316,7 @@ public static class Log
         // Record the RAW entry in the buffer ALWAYS, regardless of `developer`. The in-game console re-renders
         // these per its current level, so a Trace captured at developer 0 still appears when the user opens
         // developer 1+.
-        RecordBuffer(new LogEntry(level, message, Program, file, line, member));
+        RecordBuffer(level, message, file, line, member, channel);
 
         Action<LogLevel, string>? sink = Sink;
         if (sink is null)
@@ -296,10 +368,13 @@ public static class Log
         _ => true,
     };
 
-    private static void RecordBuffer(LogEntry entry)
+    private static void RecordBuffer(LogLevel level, string message, string file, int line, string member,
+        ConsoleChannel? channel)
     {
+        LogEntry entry;
         lock (BufferLock)
         {
+            entry = new LogEntry(level, message, Program, file, line, member, channel, DateTime.UtcNow, ++BufferSequence);
             if (BufferCount < BufferCapacity)
             {
                 BufferRing[(BufferStart + BufferCount) % BufferCapacity] = entry;

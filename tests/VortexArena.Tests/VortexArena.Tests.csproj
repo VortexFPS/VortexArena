@@ -19,8 +19,13 @@
     <PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="4.8.0" />
   </ItemGroup>
   <ItemGroup>
-    <!-- The one file of game/ that has no Godot in it: tests drive the real bridge between server mods and clients. -->
+    <!-- The files of game/ that have no Godot in them. Tests drive the real bridge between server mods and clients. -->
     <Compile Include="../../game/modding/ModServerBridge.cs" Link="Modding/ModServerBridge.cs" />
+    <!-- How gibs and casings move, and the slots they live in. What draws them is in files of its own. -->
+    <Compile Include="../../game/client/DebrisMotion.cs" Link="Client/DebrisMotion.cs" />
+    <Compile Include="../../game/client/RubblePool.cs" Link="Client/RubblePool.cs" />
+    <!-- The menu backdrop's shader sources, as text. -->
+    <Compile Include="../../game/menu/stage/StageShaders.cs" Link="Menu/StageShaders.cs" />
   </ItemGroup>
   <ItemGroup>
     <None Include="../fixtures/record-migration/*.db" Link="RecordMigrationFixtures/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />

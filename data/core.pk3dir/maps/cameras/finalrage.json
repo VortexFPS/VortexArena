@@ -1,0 +1,61 @@
+{
+  "version": 1,
+  "map": "finalrage",
+  "generated": true,
+  "cameras": [
+    {
+      "id": "powerup",
+      "label": "Powerup",
+      "origin": [-571, 234, 673],
+      "angles": [46, -26, 0],
+      "action_weight": 2,
+      "hero_preview": true,
+      "tags": ["mega", "powerup", "control-point", "overview"]
+    },
+    {
+      "id": "mega-armor",
+      "label": "Mega armor",
+      "origin": [623, 751, 644],
+      "angles": [46, 61, 0],
+      "action_weight": 1.67,
+      "hero_preview": false,
+      "tags": ["mega", "control-point", "jumppad"]
+    },
+    {
+      "id": "powerup-2",
+      "label": "Powerup 2",
+      "origin": [150, 304, 202],
+      "angles": [28, -97, 0],
+      "action_weight": 1.56,
+      "hero_preview": false,
+      "tags": ["powerup", "control-point", "jumppad"]
+    },
+    {
+      "id": "powerup-3",
+      "label": "Powerup 3",
+      "origin": [-435, -382, 56],
+      "angles": [18, 43, 0],
+      "action_weight": 1.61,
+      "hero_preview": false,
+      "tags": ["powerup", "control-point", "item"]
+    },
+    {
+      "id": "control-point",
+      "label": "Control point",
+      "origin": [66, -260, 351],
+      "angles": [12, 68, 0],
+      "action_weight": 1.41,
+      "hero_preview": false,
+      "tags": ["control-point", "weapon", "spawn"]
+    },
+    {
+      "id": "mega-armor-2",
+      "label": "Mega armor 2",
+      "origin": [983, 1452, 328],
+      "angles": [28, -133, 0],
+      "action_weight": 1.68,
+      "hero_preview": false,
+      "tags": ["mega", "control-point", "jumppad"]
+    }
+  ]
+}

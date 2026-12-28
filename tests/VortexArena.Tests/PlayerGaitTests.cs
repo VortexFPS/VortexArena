@@ -513,4 +513,217 @@ public class PlayerGaitTests
         Assert.True(Vector3.Distance(small.Front, full.Front * 0.75f) < 0.001f);
         Assert.True(Vector3.Distance(small.Rear, full.Rear * 0.75f) < 0.001f);
     }
+
+    // ------------------------------------------------------------------------------------------------
+    //  Strafing
+    // ------------------------------------------------------------------------------------------------
+
+    // Angle of a leg from straight down, out to the left of the hips.
+    private static float Sideways(Rig rig, string side)
+    {
+        Vector3 leg = rig.Bone("foot_" + side).Origin - rig.Bone("upperleg_" + side).Origin;
+        var (s, c) = MathF.SinCos(rig.Gait.HipYaw);
+        return MathF.Atan2(-leg.X * s + leg.Y * c, -leg.Z) / Deg;
+    }
+
+    // Running sideways used to open the legs to 86 degrees across the hips.
+    [Theory]
+    [InlineData("erebus", 1f)]
+    [InlineData("erebus", -1f)]
+    [InlineData("gak", 1f)]
+    [InlineData("nyx", 1f)]
+    [InlineData("pyria", -1f)]
+    public void AStrafeTurnsTheHipsAndIsNoSplits(string model, float left)
+    {
+        if (Load(model) is not { } rig) return;
+        var script = new PlayerMotionScript("strafe", new[] { new PlayerMotionScript.Step("go", 4f, new Vector2(0f, left)) });
+        float split = 0f, gaze = 0f, gun = 0f;
+        Vector3 before = default;
+        Play(rig, script, t =>
+        {
+            if (t < 0.1f) before = rig.Skeleton.GetBoneAbs(rig.Skeleton.BoneWeapon).ToRigid().Fwd;
+            if (t < 1.5f) return;
+            split = MathF.Max(split, Sideways(rig, "L") - Sideways(rig, "R"));
+            Vector3 muzzle = rig.Skeleton.GetBoneAbs(rig.Skeleton.BoneWeapon).ToRigid().Fwd;
+            gun = MathF.Max(gun, MathF.Abs(MathF.Atan2(muzzle.Y, muzzle.X) - MathF.Atan2(before.Y, before.X)) / Deg);
+            gaze = MathF.Max(gaze, MathF.Abs(rig.Animation.Carriage.Head.Z) / Deg);
+        });
+        Assert.InRange(rig.Gait.HipYaw * left, 40f * Deg, 60f * Deg);
+        Assert.True(split < 66f, $"{model}: the legs open to {split:F0} degrees");
+        Assert.True(gun < 16f, $"{model}: the gun turns {gun:F0} degrees off");
+        Assert.True(gaze < 10f, $"{model}: the head turns {gaze:F0} degrees off");
+    }
+
+    [Fact]
+    public void ADiagonalRunTurnsTheHipsPartOfTheWay()
+    {
+        if (Load("erebus") is not { } rig) return;
+        foreach (float left in new[] { 1f, -1f })
+        {
+            Play(rig, new PlayerMotionScript("diagonal", new[] { new PlayerMotionScript.Step("go", 2f, new Vector2(1f, left)) }), _ => { });
+            Assert.InRange(rig.Gait.HipYaw * left, 25f * Deg, 45f * Deg);
+        }
+    }
+
+    [Fact]
+    public void ChangingSidesSwaysTheBodyWithWeight()
+    {
+        if (Load("erebus") is not { } rig) return;
+        PlayerMotionScript.Step Go(float left, float seconds) => new("go", seconds, new Vector2(0f, left));
+        var steps = new List<PlayerMotionScript.Step> { Go(1f, 2f), Go(-1f, 2f) };
+        for (int i = 0; i < 8; i++) steps.Add(Go(i % 2 == 0 ? 1f : -1f, 0.25f));
+        float lean = float.NaN, hips = 0f, rate = 0f, turn = 0f, jerk = 0f, last = 0f, soon = 0f, late = 0f, tapped = 0f;
+        Play(rig, new PlayerMotionScript("sides", steps), t =>
+        {
+            float x = rig.Gait.Posture.Lean.X / Deg, yaw = rig.Gait.HipYaw / Deg;
+            if (t > 1.9f && !float.IsNaN(lean))
+            {
+                float now = (x - lean) * 60f;
+                rate = MathF.Max(rate, MathF.Abs(now));
+                jerk = MathF.Max(jerk, MathF.Abs(now - last) * 60f);
+                turn = MathF.Max(turn, MathF.Abs(yaw - hips) * 60f);
+                last = now;
+            }
+            if (t < 2.1f) soon = x;
+            if (t < 3.9f) late = x;
+            if (t > 5f) tapped = MathF.Max(tapped, MathF.Abs(x));
+            (lean, hips) = (x, yaw);
+        });
+        Assert.True(soon < -2.5f, $"after a tenth of a second the lean is {soon:F1} already"); // still leaning to the left
+        Assert.True(late > 3f, $"{late:F1}");
+        Assert.True(rate < 40f, $"leans at {rate:F0} degrees a second"); // was 62
+        Assert.True(jerk < 400f, $"{jerk:F0}"); // was 750
+        Assert.True(turn < 380f, $"the hips turn at {turn:F0} degrees a second");
+        Assert.True(tapped < 3f, $"tapping from side to side leans {tapped:F1} degrees");
+    }
+
+    [Fact]
+    public void TheSidewaysLeanNeverSwingsPastItsMark()
+    {
+        var posture = Settled(Going(0f) with { Velocity = new(0f, 360f) });
+        float target = Settled(Going(0f) with { Velocity = new(0f, -360f) }).Lean.X, last = posture.Lean.X;
+        for (int i = 0; i < 180; i++)
+        {
+            posture.Advance(Going(0f) with { Velocity = new(0f, -360f) }, 1f / 60f);
+            Assert.InRange(posture.Lean.X, last - 1e-4f, target + 0.002f);
+            last = posture.Lean.X;
+        }
+        Assert.Equal(target, last, 2);
+    }
+
+    // ------------------------------------------------------------------------------------------------
+    //  Jumping
+    // ------------------------------------------------------------------------------------------------
+
+    private static float Knee(Rig rig, string side)
+    {
+        Vector3 knee = rig.Bone("lowerleg_" + side).Origin;
+        Vector3 up = Vector3.Normalize(rig.Bone("upperleg_" + side).Origin - knee), down = Vector3.Normalize(rig.Bone("foot_" + side).Origin - knee);
+        return MathF.Acos(Math.Clamp(Vector3.Dot(up, down), -1f, 1f)) / Deg;
+    }
+
+    [Theory]
+    [InlineData("erebus")]
+    [InlineData("gak")]
+    [InlineData("nyx")]
+    [InlineData("pyria")]
+    public void AJumpIsPushedOffTheGroundThenTuckedThenReachesDown(string model)
+    {
+        if (Load(model) is not { } rig) return;
+        var script = new PlayerMotionScript("jump", new PlayerMotionScript.Step[] { new("stand", 1.5f), new("jump", 0.1f, Jump: true), new("after", 1.5f) });
+        const float fps = 120f;
+        float stood = 0f, straight = 0f, standing = 0f, hand = 0f, lifted = float.MinValue, takeoff = 0f, air = 0f, top = 0f;
+        float bent = 180f, extended = 0f, tucked = 180f, reaching = 0f;
+        float early = float.NaN, worst = 0f;
+        float Hand() => rig.Bone("bip01 r hand").Origin.Z - rig.Bone("spine4").Origin.Z;
+        Play(rig, script, t =>
+        {
+            float hips = rig.World("spine1").Z;
+            if (rig.Player.OnGround && takeoff == 0f)
+            {
+                (stood, hand, standing) = (hips, Hand(), rig.World("head").Z);
+                straight = MathF.Min(Knee(rig, "L"), Knee(rig, "R"));
+                return;
+            }
+            if (takeoff == 0f) takeoff = t;
+            if (rig.Player.OnGround) return;
+            air = t - takeoff;
+            float rise = rig.Player.Velocity.Z, knees = MathF.Min(Knee(rig, "L"), Knee(rig, "R"));
+            if (air < 0.03f)
+            {
+                // The origin is off at once; the boots still push and the body has not gone anywhere yet.
+                Assert.True(rig.Gait.LeftBoot.Planted && rig.Gait.RightBoot.Planted, $"{model}: off the ground after {air:F3} s");
+                worst = MathF.Max(worst, MathF.Abs(hips - stood));
+            }
+            if (air < 0.05f) bent = MathF.Min(bent, knees);
+            if (air < 0.14f)
+            {
+                extended = MathF.Max(extended, MathF.Max(Knee(rig, "L"), Knee(rig, "R")));
+                lifted = MathF.Max(lifted, Hand());
+            }
+            if (float.IsNaN(early) && air > 0.15f) early = hips - rig.Player.Origin.Z;
+            if (MathF.Abs(rise) < 60f) tucked = MathF.Min(tucked, MathF.Max(Knee(rig, "L"), Knee(rig, "R")));
+            if (rise < -200f) reaching = MathF.Max(reaching, knees);
+            top = MathF.Max(top, rig.World("head").Z);
+        }, fps);
+        Assert.True(worst < 4f, $"{model}: the hips move {worst:F1} units during the push");
+        Assert.True(bent < straight - 6f, $"{model}: knees at {straight:F0} only bend to {bent:F0}");
+        Assert.True(extended > 165f, $"{model}: the push ends at {extended:F0}");
+        Assert.True(lifted > hand + 1.5f, $"{model}: the hands go from {hand:F1} to {lifted:F1}");
+        Assert.True(MathF.Abs(early - (stood - 24f)) < 7f, $"{model}: the body is still {early - (stood - 24f):F1} behind");
+        Assert.True(tucked < 115f, $"{model}: tucks to {tucked:F0}");
+        Assert.True(reaching > tucked + 5f, $"{model}: tucked at {tucked:F0}, lands at {reaching:F0}");
+        Assert.True(top > standing + 35f, $"{model}: the head rises {top - standing:F0}"); // the origin rises 42
+    }
+
+    // The body must not lag in a way anybody could tell from the hitbox for longer than the push.
+    [Fact]
+    public void TheBodyCatchesUpWithAJumpSmoothly()
+    {
+        if (Load("erebus") is not { } rig) return;
+        var script = new PlayerMotionScript("jump", new PlayerMotionScript.Step[] { new("stand", 1.5f), new("jump", 0.1f, Jump: true), new("after", 0.4f) });
+        float one = float.NaN, two = float.NaN, speed = 0f, most = 0f;
+        Play(rig, script, t =>
+        {
+            float hips = rig.World("spine1").Z;
+            if (!float.IsNaN(two) && t > 1.4f && t < 1.8f)
+            {
+                most = MathF.Max(most, MathF.Abs(hips - 2f * one + two) * 60f);
+                speed = MathF.Max(speed, (hips - one) * 60f);
+            }
+            (two, one) = (one, hips);
+        });
+        Assert.True(most < 150f, $"the hips change speed by {most:F0} units/s in a frame"); // the origin does by 260
+        Assert.InRange(speed, 200f, 450f);
+    }
+
+    [Fact]
+    public void AHarderLandingGoesDeeperIntoTheKnees()
+    {
+        float Dip(float height)
+        {
+            if (Load("erebus") is not { } rig) return height;
+            var e = rig.Player;
+            float z = 24f + height, vz = 0f, before = 0f, low = float.MaxValue, high = float.MinValue, t = 0f;
+            e.Flags &= ~EntFlags.OnGround;
+            for (int i = 0; i < 240; i++, t += 1f / 60f)
+            {
+                bool ground = z <= 24f;
+                if (!ground) (vz, z) = (vz - 800f / 60f, MathF.Max(24f, z + vz / 60f));
+                e.Origin = new(0f, 0f, z);
+                e.Velocity = new(0f, 0f, ground ? 0f : vz);
+                e.Flags = ground ? e.Flags | EntFlags.OnGround : e.Flags & ~EntFlags.OnGround;
+                rig.Pose(1f / 60f, t, Flat);
+                float hips = rig.Bone("spine1").Origin.Z;
+                if (!ground) continue;
+                low = MathF.Min(low, hips);
+                if (hips > low + 1f) high = MathF.Max(high, hips);
+                before = hips;
+            }
+            Assert.InRange(high - before, -0.5f, 3f); // comes up a touch too far, and no more than that
+            return before - low;
+        }
+        float small = Dip(12f), jump = Dip(42f), fall = Dip(160f);
+        Assert.True(small < jump && jump < fall, $"{small:F1}, {jump:F1}, {fall:F1}");
+    }
 }

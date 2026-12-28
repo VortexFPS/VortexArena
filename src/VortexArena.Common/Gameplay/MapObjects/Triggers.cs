@@ -475,6 +475,8 @@ public static class Triggers
     {
         if (self.Active == MapMover.ActiveNot)
             return;
+        if (!MapMover.ExactTriggerTouch(self, toucher))
+            return;
 
         float g = self.Gravity;
 
@@ -501,7 +503,7 @@ public static class Triggers
             checker.Owner = toucher;
             checker.GravityRestore = toucher.Gravity; // remember what to put back
             checker.Think = GravityCheckThink;
-            checker.NextThink = MapMover.Now();
+            checker.NextThink = MathF.Max(MapMover.Now(), float.Epsilon);
             checker.Cnt = 2;
             toucher.GravityCheck = checker;
 
@@ -532,7 +534,7 @@ public static class Triggers
             return;
         }
         --self.Cnt;
-        self.NextThink = MapMover.Now();
+        self.NextThink = MathF.Max(MapMover.Now(), float.Epsilon);
     }
 
     /// <summary>QC <c>trigger_gravity_remove</c>: restore the toucher's saved gravity and drop the checker.</summary>
@@ -783,7 +785,7 @@ public static class Triggers
         this_.ClassName = "trigger_swamp";
         this_.Active = MapMover.ActiveActive;
         this_.Think = SwampThink;
-        this_.NextThink = MapMover.Now();
+        this_.NextThink = MathF.Max(MapMover.Now(), float.Epsilon);
 
         if (this_.Dmg == 0f) this_.Dmg = 5f;
         if (this_.SwampInterval == 0f) this_.SwampInterval = 1f;
@@ -807,7 +809,7 @@ public static class Triggers
     /// <summary>QC <c>swamp_think</c>: re-mark the players inside the volume each frame and damage on interval.</summary>
     private static void SwampThink(Entity self)
     {
-        self.NextThink = MapMover.Now();
+        self.NextThink = MathF.Max(MapMover.Now(), float.Epsilon);
         if (Api.Services is null)
             return;
 
@@ -887,7 +889,8 @@ public static class Triggers
         if (this_.ImpulseRadius != 0f)
         {
             if (this_.Strength == 0f)
-                this_.Strength = ImpulseDefaultRadialStrength * Cvar("g_triggerimpulse_radial_multiplier", 1f);
+                this_.Strength = ImpulseDefaultRadialStrength;
+            this_.Strength *= Cvar("g_triggerimpulse_radial_multiplier", 1f);
             MapMover.SetOrigin(this_, this_.Origin);
             MapMover.SetSize(this_, new Vector3(-1f, -1f, -1f) * this_.ImpulseRadius, new Vector3(1f, 1f, 1f) * this_.ImpulseRadius);
             this_.Touch = ImpulseTouchRadial;
@@ -895,7 +898,8 @@ public static class Triggers
         else if (!string.IsNullOrEmpty(this_.Target))
         {
             if (this_.Strength == 0f)
-                this_.Strength = ImpulseDefaultDirectionalStrength * Cvar("g_triggerimpulse_directional_multiplier", 1f);
+                this_.Strength = ImpulseDefaultDirectionalStrength;
+            this_.Strength *= Cvar("g_triggerimpulse_directional_multiplier", 1f);
             this_.Touch = ImpulseTouchDirectional;
         }
         else
@@ -922,6 +926,8 @@ public static class Triggers
     private static void ImpulseTouchDirectional(Entity self, Entity toucher)
     {
         if (self.Active != MapMover.ActiveActive || !MapMover.IsPushable(toucher))
+            return;
+        if (!MapMover.ExactTriggerTouch(self, toucher))
             return;
         Entity? targ = MapMover.FindFirstByTargetName(self.Target);
         if (targ is null)
@@ -953,6 +959,8 @@ public static class Triggers
     {
         if (self.Active != MapMover.ActiveActive || !MapMover.IsPushable(toucher))
             return;
+        if (!MapMover.ExactTriggerTouch(self, toucher))
+            return;
         float dt = PushDeltaTime(toucher);
         if (dt == 0f)
             return;
@@ -964,11 +972,13 @@ public static class Triggers
     {
         if (self.Active != MapMover.ActiveActive || !MapMover.IsPushable(toucher))
             return;
+        float dist = (self.Origin - toucher.Origin).Length();
+        if (dist > self.ImpulseRadius)
+            return;
         float dt = PushDeltaTime(toucher);
         if (dt == 0f)
             return;
 
-        float dist = MathF.Min(self.ImpulseRadius, (self.Origin - toucher.Origin).Length());
         float str = self.Falloff switch
         {
             FalloffLinear => (1f - dist / self.ImpulseRadius) * self.Strength,    // strongest at the center

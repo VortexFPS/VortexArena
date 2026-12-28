@@ -175,7 +175,7 @@ public static class ForgeExport
         h[22] = Align();
         Bounds(w, mesh);
         h[24] = Align();
-        Name(ForgeMesh.Signature);
+        Name(mesh.Comment);
         h[23] = (int)stream.Position - h[24];
         h[1] = (int)stream.Position;
         stream.Position = 0;

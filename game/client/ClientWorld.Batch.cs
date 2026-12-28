@@ -10,6 +10,7 @@ using Godot;
 using VortexArena.Common.Framework;
 using VortexArena.Common.Gameplay;
 using VortexArena.Engine.Simulation;
+using VortexArena.Formats.Materials;
 using VortexArena.Game.Loaders;
 using VortexArena.Game.Loaders.Models;
 
@@ -140,9 +141,8 @@ public partial class ClientWorld
             ItemTintSpec tint = st.ItemTintSpecValid ? st.ItemTintSpecApplied : ItemTintSpec.None;
             if (tint.Kind == ItemTintKind.Colormod)
             {
-                // Dark flat ghost silhouettes use a per-entity MaterialOverride; skip those.
-                float maxC = MathF.Max(tint.Colormod.X, MathF.Max(tint.Colormod.Y, tint.Colormod.Z));
-                if (maxC <= GhostDarkMax)
+                // Dark ghost silhouettes may use a per-entity MaterialOverride; skip those.
+                if (ItemTintRules.IsSilhouette(new System.Numerics.Vector3(tint.Colormod.X, tint.Colormod.Y, tint.Colormod.Z)))
                     continue;
             }
 
@@ -558,6 +558,13 @@ public partial class ClientWorld
             node.SetInstanceShaderParameter(PlayerSkinShader.GlowmodUniform, tint.Paint.Glowmod);
             node.SetInstanceShaderParameter(PlayerSkinShader.ShirtColorUniform, tint.Paint.Shirt);
             node.SetInstanceShaderParameter(PlayerSkinShader.PantsColorUniform, tint.Paint.Pants);
+        }
+        else if (tint.PaintsUniforms)
+        {
+            var (body, glow) = ItemTintRules.Uniforms(
+                new System.Numerics.Vector3(tint.Colormod.X, tint.Colormod.Y, tint.Colormod.Z), tint.GlowOnly);
+            node.SetInstanceShaderParameter(PlayerSkinShader.ColormodUniform, new Color(body.X, body.Y, body.Z));
+            node.SetInstanceShaderParameter(PlayerSkinShader.GlowmodUniform, new Color(glow.X, glow.Y, glow.Z));
         }
         AddChild(node);
 

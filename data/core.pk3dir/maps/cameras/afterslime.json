@@ -1,0 +1,61 @@
+{
+  "version": 1,
+  "map": "afterslime",
+  "generated": true,
+  "cameras": [
+    {
+      "id": "mega-health",
+      "label": "Mega health",
+      "origin": [-83, -699, 688],
+      "angles": [32, 35, 0],
+      "action_weight": 2,
+      "hero_preview": true,
+      "tags": ["mega", "control-point", "teleporter", "overview"]
+    },
+    {
+      "id": "mega-armor",
+      "label": "Mega armor",
+      "origin": [-202, -2423, 605],
+      "angles": [54, 64, 0],
+      "action_weight": 2,
+      "hero_preview": false,
+      "tags": ["mega", "control-point", "weapon", "overview"]
+    },
+    {
+      "id": "control-point",
+      "label": "Control point",
+      "origin": [-1115, -221, 490],
+      "angles": [38, -101, 0],
+      "action_weight": 1.6,
+      "hero_preview": false,
+      "tags": ["control-point", "weapon", "spawn"]
+    },
+    {
+      "id": "mega-health-2",
+      "label": "Mega health 2",
+      "origin": [555, -499, 533],
+      "angles": [40, 140, 0],
+      "action_weight": 1.86,
+      "hero_preview": false,
+      "tags": ["mega", "weapon", "spawn", "overview"]
+    },
+    {
+      "id": "powerup",
+      "label": "Powerup",
+      "origin": [2084, -434, 731],
+      "angles": [18, 157, 0],
+      "action_weight": 1.53,
+      "hero_preview": false,
+      "tags": ["powerup", "control-point", "item"]
+    },
+    {
+      "id": "control-point-2",
+      "label": "Control point 2",
+      "origin": [-244, -124, 425],
+      "angles": [20, -10, 0],
+      "action_weight": 1.71,
+      "hero_preview": false,
+      "tags": ["powerup", "control-point", "teleporter"]
+    }
+  ]
+}

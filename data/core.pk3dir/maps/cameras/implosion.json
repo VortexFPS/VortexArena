@@ -1,0 +1,61 @@
+{
+  "version": 1,
+  "map": "implosion",
+  "generated": true,
+  "cameras": [
+    {
+      "id": "mega-health",
+      "label": "Mega health",
+      "origin": [167, -1423, 1084],
+      "angles": [46, -29, 0],
+      "action_weight": 2,
+      "hero_preview": true,
+      "tags": ["mega", "jumppad", "weapon", "overview"]
+    },
+    {
+      "id": "mega-health-2",
+      "label": "Mega health 2",
+      "origin": [4249, -4457, 1084],
+      "angles": [46, 151, 0],
+      "action_weight": 2,
+      "hero_preview": false,
+      "tags": ["mega", "jumppad", "weapon", "overview"]
+    },
+    {
+      "id": "control-point",
+      "label": "Control point",
+      "origin": [-487, -3905, 1031],
+      "angles": [40, 47, 0],
+      "action_weight": 1.84,
+      "hero_preview": false,
+      "tags": ["flag", "mega", "control-point", "overview"]
+    },
+    {
+      "id": "control-point-2",
+      "label": "Control point 2",
+      "origin": [4843, -2058, 1148],
+      "angles": [46, -134, 0],
+      "action_weight": 1.86,
+      "hero_preview": false,
+      "tags": ["flag", "mega", "control-point", "overview"]
+    },
+    {
+      "id": "control-point-3",
+      "label": "Control point 3",
+      "origin": [2711, -2379, 1445],
+      "angles": [46, -119, 0],
+      "action_weight": 1.5,
+      "hero_preview": false,
+      "tags": ["control-point", "jumppad", "weapon", "overview"]
+    },
+    {
+      "id": "mega-armor",
+      "label": "Mega armor",
+      "origin": [466, -2566, -200],
+      "angles": [28, 140, 0],
+      "action_weight": 1.61,
+      "hero_preview": false,
+      "tags": ["mega", "control-point", "jumppad"]
+    }
+  ]
+}

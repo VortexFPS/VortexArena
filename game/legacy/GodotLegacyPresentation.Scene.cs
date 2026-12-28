@@ -221,6 +221,7 @@ public sealed partial class GodotLegacyPresentation
         _polygonVertices = 0;
         _lights.Clear();
         _deferredViewModels.Clear();
+        _submittedWarpzones.Clear();
         _oneOffsOfModel.Clear();
         BeginQuakeFrame();
         CollectDeferredModels();
@@ -439,6 +440,7 @@ public sealed partial class GodotLegacyPresentation
         if (!Collecting) return;
         _lights.Clear();
         _deferredViewModels.Clear();
+        _submittedWarpzones.Clear();
     }
 
     /// <summary>
@@ -688,7 +690,8 @@ public sealed partial class GodotLegacyPresentation
                 boxMax = origin + box;
             }
             hidden = !pvs.BoxAnyClusterVisibleFrom(_cullNowCluster, boxMin, boxMax)
-                && (_cullPrevCluster == _cullNowCluster || !pvs.BoxAnyClusterVisibleFrom(_cullPrevCluster, boxMin, boxMax));
+                && (_cullPrevCluster == _cullNowCluster || !pvs.BoxAnyClusterVisibleFrom(_cullPrevCluster, boxMin, boxMax))
+                && !_exitClusters.Sees(pvs, boxMin, boxMax);
             proxy.CullStamp = _cullStamp;
             proxy.CullOrigin = origin;
             proxy.CullHidden = hidden;
@@ -736,7 +739,11 @@ public sealed partial class GodotLegacyPresentation
         _submittedThisFrame++;
         string model = entity.Model;
         if (profile is not null) s_lapModel = model;
-        if (model[0] == '*') SubmodelSubmissions++;
+        if (model[0] == '*')
+        {
+            SubmodelSubmissions++;
+            if (entity.CameraTransform != 0) RecordWarpzoneSubmission(in entity);
+        }
         if (model == "null") return false;
 
         int key;
@@ -1109,8 +1116,9 @@ public sealed partial class GodotLegacyPresentation
             return;
         }
         long started = System.Diagnostics.Stopwatch.GetTimestamp();
-        // Built behind the loading screen (PrebuildSubmodels): taken as it is.
-        if (!_prebuiltSubmodels.Remove(index, out Node3D? node) || !GodotObject.IsInstanceValid(node)) node = CreateSubmodelNode(bsp, index);
+        // Built behind the loading screen (PrebuildSubmodels): taken as it is. A warpzone's window is in the level already.
+        if (!_prebuiltSubmodels.Remove(index, out Node3D? node) || !GodotObject.IsInstanceValid(node))
+            node = IsWarpzoneWindow(index) ? new Node3D { Name = "Window" + index } : CreateSubmodelNode(bsp, index);
         if (node is null)
         {
             proxy.Failed = true;
@@ -1143,7 +1151,7 @@ public sealed partial class GodotLegacyPresentation
         int built = 0;
         for (int index = 1; index < bsp.Models.Length; index++)
         {
-            if (_prebuiltSubmodels.ContainsKey(index)) continue;
+            if (_prebuiltSubmodels.ContainsKey(index) || IsWarpzoneWindow(index)) continue;
             if (CreateSubmodelNode(bsp, index) is not { } node) continue;
             _prebuiltSubmodels[index] = node;
             built++;
@@ -1254,7 +1262,8 @@ public sealed partial class GodotLegacyPresentation
     {
         if (proxy.Node is not { } node) return;
         bool castsShadow = (renderFlags & (RfViewModel | RfNoShadow)) == 0 && (effects & (EfNoShadow | EfAdditive | EfNoDepthTest)) == 0 && alpha >= 1;
-        int exterior = (renderFlags & RfExternalModel) == 0 ? 2 : (int)_cvars.GetFloat("r_drawexteriormodel");
+        bool chaseOn = _cvars.Has("chase_active") && _cvars.GetFloat("chase_active") != 0f;
+        int exterior = (renderFlags & RfExternalModel) == 0 || chaseOn ? 2 : (int)_cvars.GetFloat("r_drawexteriormodel");
         bool shadowOnly = exterior == 1;
         bool hidden = exterior <= 0 || (shadowOnly && !castsShadow) || (effects & EfNoDraw) != 0 || !(alpha > 0);
         long step = SceneProfile is null ? 0 : System.Diagnostics.Stopwatch.GetTimestamp();

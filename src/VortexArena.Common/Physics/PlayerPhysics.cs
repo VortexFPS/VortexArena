@@ -102,7 +102,11 @@ public sealed class PlayerPhysics : IPlayerPhysics
     /// (ViewOfs 0) until the first crouch-leave edge — firing the shot ~35u too LOW (the "shot low until I crouch
     /// once" bug). Public so <see cref="VortexArena.Common.Gameplay.Player.SpawnSystem"/> seeds the same value.</summary>
     public static readonly Vector3 StandViewOfs = new(0f, 0f, 35f);
-    private static readonly Vector3 CrouchViewOfs = new(0f, 0f, 20f);
+    /// <summary>The crouched eye offset (QC <c>STAT(PL_CROUCH_VIEW_OFS)</c>).</summary>
+    public static readonly Vector3 CrouchViewOfs = new(0f, 0f, 20f);
+
+    /// <summary>The eye offset of a living player, from whether they are crouched.</summary>
+    public static Vector3 ViewOfsFor(bool ducked) => ducked ? CrouchViewOfs : StandViewOfs;
 
     // --- spectator free-flight speed ladder (ecs/systems/sv_physics.qc:3-5) ---
     // sv_spectator_speed_multiplier has NO inline default in QC (autocvar float → 0 when the cvar is unset;
@@ -278,9 +282,20 @@ public sealed class PlayerPhysics : IPlayerPhysics
             move = Vector3.Zero;
 
         // ----- conveyors: fix velocity into the conveyor frame (QC sys_phys_update) -----
-        bool onConveyor = player.ConveyorEntity is not null;
+        // Check ConveyorMoveDir directly (not just ConveyorEntity) so remote-client prediction — which receives
+        // ConveyorMoveDir via OwnerMoveCarry without a server entity ref — runs the identical conveyor frame.
+        bool onConveyor = player.ConveyorMoveDir != Vector3.Zero;
+        bool conveyorRestored = false;
         if (onConveyor)
             player.Velocity -= player.ConveyorMoveDir;
+        void RestoreConveyor()
+        {
+            if (onConveyor && !conveyorRestored)
+            {
+                player.Velocity += player.ConveyorMoveDir;
+                conveyorRestored = true;
+            }
+        }
 
         // ----- per-player movement-stat reset (QC Physics_UpdateStats:47 seeds STAT(MOVEVARS_HIGHSPEED) =
         //       autocvar_g_movement_highspeed each frame, then mutators multiply it via the hook below — the
@@ -452,6 +467,7 @@ public sealed class PlayerPhysics : IPlayerPhysics
                 player.Flags &= ~EntFlags.WaterJump;
                 player.TeleportTime = 0f;
             }
+            RestoreConveyor();
             WalkMove(player, mp, dt, applyGravity: true, viewAngles, zones, input.Predicted);
         }
         else if (MutatorHooks.PMPhysics.Count > 0 && CallPmPhysics(player, maxspeedMod, dt))
@@ -470,12 +486,14 @@ public sealed class PlayerPhysics : IPlayerPhysics
             // the last `||` term) FORCES this branch even on a walking player (e.g. a mutator that grants
             // temporary flight). Count>0 gate keeps it inert by default.
             FlyBranch(player, mp, dt, viewAngles, move);
+            RestoreConveyor();
             Integrate(player, mp, dt, viewAngles, zones, input.Predicted, applyGravity: false, noCollide: player.MoveType == MoveType.Noclip);
         }
         else if (player.WaterLevel >= WaterLevelSwimming)
         {
             SwimMove(player, mp, dt, input, viewAngles, move);
             player.JumpPadCount = 0;
+            RestoreConveyor();
             Integrate(player, mp, dt, viewAngles, zones, input.Predicted, applyGravity: false, noCollide: false);
         }
         else if (player.LadderEntity is not null)
@@ -483,21 +501,25 @@ public sealed class PlayerPhysics : IPlayerPhysics
             // The ladder branch adds +gravity to its velocity to cancel the gravity the WalkMove
             // integrator then applies (QC com_phys_gravity), netting gravity-free climbing.
             LadderMove(player, mp, dt, viewAngles, move);
+            RestoreConveyor();
             WalkMove(player, mp, dt, applyGravity: true, viewAngles, zones, input.Predicted);
         }
         else if (jetpackActive)
         {
             PMJetpack(player, input, mp, dt, viewAngles, move, maxspeedMod);
+            RestoreConveyor();
             Integrate(player, mp, dt, viewAngles, zones, input.Predicted, applyGravity: false, noCollide: false);
         }
         else if (onground && (!player.OnSlick || !SlickApplyGravity))
         {
             GroundBranch(player, mp, dt, viewAngles, move);
+            RestoreConveyor();
             WalkMove(player, mp, dt, applyGravity: true, viewAngles, zones, input.Predicted);
         }
         else
         {
             AirBranch(player, mp, dt, viewAngles, move);
+            RestoreConveyor();
             WalkMove(player, mp, dt, applyGravity: true, viewAngles, zones, input.Predicted);
         }
 
@@ -510,9 +532,8 @@ public sealed class PlayerPhysics : IPlayerPhysics
         float priorLastGroundTime = player.LastGroundTime;
         if (player.OnGround)
             player.LastGroundTime = Now();
-        // conveyors: restore velocity out of the conveyor frame
-        if (onConveyor)
-            player.Velocity += player.ConveyorMoveDir;
+        // conveyors: fallback restore for customStep / PMPhysics branches that didn't call WalkMove/Integrate.
+        RestoreConveyor();
         UpdateMovementSounds(player, mp, input.Predicted, priorLastGroundTime);
         CheckPunch(player, dt, input.Predicted);
         player.LastFlags = player.Flags;
@@ -1868,9 +1889,19 @@ public sealed class PlayerPhysics : IPlayerPhysics
                 if (!PushEntity(player, push, mp.PlayerSoftCollision, out TraceResult fwd)) { blockedflag |= 8; break; }
                 float trace2Fraction = fwd.Fraction;
                 steppush = new Vector3(0f, 0f, org.Z - player.Origin.Z);
-                if (!PushEntity(player, steppush, mp.PlayerSoftCollision, out _)) { blockedflag |= 8; break; }
+                if (!PushEntity(player, steppush, mp.PlayerSoftCollision, out TraceResult down)) { blockedflag |= 8; break; }
 
-                if (player.Origin.X - org.X != 0f || player.Origin.Y - org.Y != 0f)
+                // Reject an in-loop step-up that leaves the hull perched ABOVE org.Z on an unwalkable steep
+                // surface (e.g., curved wall-mounted pipes/bevels whose equator was hit at normal.Z==0, where
+                // lifting +stepheight lets the hull advance slightly into a 60° shoulder and step-down catches
+                // immediately at fraction=0 — otherwise the player teleports +31u upward onto a steep wall).
+                // Walkable steps (down.PlaneNormal.Z > OnGroundNormalZ) and clear drops back to org.Z
+                // (down.Fraction == 1) remain unaffected, matching WalkMove's classic step-down ground guard.
+                bool landedOnSteep = player.Origin.Z > org.Z + 0.03125f
+                    && down.Fraction < 1f
+                    && down.PlaneNormal.Z <= OnGroundNormalZ;
+
+                if (!landedOnSteep && (player.Origin.X - org.X != 0f || player.Origin.Y - org.Y != 0f))
                 {
                     timeLeft *= 1f - trace2Fraction;
                     numplanes = 0;

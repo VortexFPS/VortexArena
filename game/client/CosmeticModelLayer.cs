@@ -217,7 +217,7 @@ public sealed class CosmeticModelLayer
                 var model = AttachedCosmeticModel.Create(
                     _assets(), BuffModel, skin: buffDef.Skin, rawFrame: -1,
                     localOffsetQuake: BuffOffsetQuake, scale: BuffScale, colormod: colormod,
-                    md3Loader: _md3Loader, modelLoader: _modelLoader);
+                    md3Loader: _md3Loader, modelLoader: _modelLoader, glowOnly: true);
                 if (model != null)
                 {
                     attachRoot.AddChild(model);

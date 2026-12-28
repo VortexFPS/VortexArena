@@ -1,5 +1,6 @@
 using VortexArena.Common.Gameplay;
 using VortexArena.Common.Services;
+using VortexArena.Common.Voting;
 
 namespace VortexArena.Server;
 
@@ -31,11 +32,55 @@ public sealed class MapVoteCandidate
     /// <summary>Name of the player who suggested this map, if any (QC <c>mapvote_maps_suggesters</c>); "" otherwise.</summary>
     public string Suggester { get; internal set; } = "";
 
-    public MapVoteCandidate(string mapName, bool isAbstain = false)
+    /// <summary>What the option is: a map, the map just played, a random one, or no opinion.</summary>
+    public MapVoteKind Kind { get; }
+
+    /// <summary>The mode the map would be played in (<c>sv_mapvote_pairs</c>); "" = the mode already chosen.</summary>
+    public string Mode { get; internal set; } = "";
+
+    /// <summary>What its votes count together; only used by <see cref="MapVoteStyle.Weighted"/>.</summary>
+    public float Weight { get; internal set; }
+
+    /// <summary>A team banned it (<see cref="MapVoteStyle.Veto"/>).</summary>
+    public bool Banned { get; internal set; }
+
+    public MapVoteChoiceState State =>
+        Banned ? MapVoteChoiceState.Banned : Available ? MapVoteChoiceState.Open : MapVoteChoiceState.Removed;
+
+    public MapVoteCandidate(string mapName, bool isAbstain = false) : this(mapName, isAbstain ? MapVoteKind.Abstain : MapVoteKind.Map) { }
+
+    public MapVoteCandidate(string mapName, MapVoteKind kind)
     {
         MapName = mapName;
-        IsAbstain = isAbstain;
+        Kind = kind;
+        IsAbstain = kind == MapVoteKind.Abstain;
     }
+}
+
+/// <summary>What the server's <c>sv_mapvote_*</c> settings add to the original map vote.</summary>
+public sealed class MapVoteOptions
+{
+    public MapVoteStyle Style { get; init; }
+
+    /// <summary>The map just played, to offer again; "" = do not.</summary>
+    public string Again { get; init; } = "";
+
+    /// <summary>Draws the map (and its mode, or "") when "Random map" wins; null = do not offer it.</summary>
+    public Func<(string Map, string Mode)>? Random { get; init; }
+
+    /// <summary>Vote on these instead of the maps given to <see cref="MapVoting.Start(IEnumerable{string}, int, float)"/>.</summary>
+    public IReadOnlyList<(string Map, string Mode)> Pairs { get; init; } = [];
+
+    /// <summary>Weighted: what a voter's vote counts, and what the votes of all who can vote would.</summary>
+    public Func<object, float> WeightOf { get; init; } = static _ => 1f;
+    public Func<float>? TotalWeight { get; init; }
+
+    /// <summary>Veto: the teams in the order they ban, how many members of one can vote, and a voter's team.</summary>
+    public IReadOnlyList<int> Teams { get; init; } = [];
+    public Func<int, int> TeamSize { get; init; } = static _ => 0;
+    public Func<object, int> TeamOf { get; init; } = static _ => 0;
+    public int Bans { get; init; } = 1;
+    public float BanSeconds { get; init; } = 10f;
 }
 
 /// <summary>
@@ -137,6 +182,44 @@ public sealed class MapVoting
     /// </summary>
     public Action<string>? EventLogEcho { get; set; }
 
+    private MapVoteOptions _options = new();
+    private readonly Queue<int> _banTurns = new();
+    private float _voteSeconds;
+
+    /// <summary>How this vote is decided. A veto without two teams to do it is a <see cref="MapVoteStyle.Runoff"/>.</summary>
+    public MapVoteStyle Style { get; private set; }
+
+    public MapVotePhase Phase { get; private set; }
+
+    /// <summary>The team whose turn it is to ban a map, or 0.</summary>
+    public int BanTeam { get; private set; }
+
+    /// <summary>When the runoff is held, or 0; and how many options it keeps (below 2: all that have votes).</summary>
+    public float ReduceTime => _reduceTime;
+    public int ReduceCount => _reduceCount;
+
+    /// <summary>The option that won, or -1; and the mode to play its map in, or "".</summary>
+    public int WinnerIndex { get; private set; } = -1;
+    public string WinningMode { get; private set; } = "";
+
+    /// <summary>Counts every change of what is on the ballot, so it can be sent at once.</summary>
+    public int Revision { get; private set; }
+
+    /// <summary>How many have chosen, no opinion included, and how many can choose now.</summary>
+    public int BallotsCast => _votes.Count + _abstained.Count;
+    public int CanChooseCount => Phase == MapVotePhase.Ban ? _options.TeamSize(BanTeam) : ExpectedVoters;
+
+    public bool CanChoose(object? voter) =>
+        Running && voter is not null && (Phase != MapVotePhase.Ban || _options.TeamOf(voter) == BanTeam);
+
+    /// <summary>Everyone who has chosen, with the option they chose.</summary>
+    public IEnumerable<(object Voter, int Choice)> Ballots()
+    {
+        foreach (KeyValuePair<object, int> vote in _votes) yield return (vote.Key, vote.Value);
+        if (_candidates.Count > 0 && _candidates[^1].IsAbstain)
+            foreach (object voter in _abstained) yield return (voter, _candidates.Count - 1);
+    }
+
     public MapVoting(int seed = 0x5EED) => _rng = new Random(seed);
 
     internal static int MapSlotLimit(int requested, bool abstain)
@@ -168,28 +251,23 @@ public sealed class MapVoting
         IEnumerable<string> mapNames,
         int expectedVoters,
         float voteDurationSeconds,
-        IReadOnlyList<(string Map, string Suggester)>? suggestions)
+        IReadOnlyList<(string Map, string Suggester)>? suggestions,
+        MapVoteOptions? options = null)
     {
-        _candidates.Clear();
-        _votes.Clear();
-        _abstained.Clear();
-        Finished = false;
-        WinningMap = "";
-        WinnerTime = 0f;
-        _nextThink = 0f;
+        Reset(options ?? new MapVoteOptions());
         IsGametypeVote = false;
-        VotedGametype = "";
 
         bool abstain = Cvars.Bool("g_maplist_votable_abstain");
         int votable = Cvars.Int("g_maplist_votable");
         // QC nmax = min(MAPVOTE_COUNT-(abstain?1:0), g_maplist_votable): leave room for the abstain slot.
-        int nmax = MapSlotLimit(votable, abstain);
+        int extra = (_options.Again.Length > 0 ? 1 : 0) + (_options.Random is not null ? 1 : 0);
+        int nmax = System.Math.Min(MapSlotLimit(_options.Pairs.Count > 0 ? 0 : votable, abstain), MapSlotLimit(0, abstain) - extra);
         bool showSuggester = Cvars.FloatOr("g_maplist_votable_show_suggester", 1f) != 0f;
 
         // QC MapVote_AddVotableMaps: seed the suggested maps first (limited by g_maplist_votable_suggestions),
         // then fill the rest from the rotation. Both pass through the same dedup.
         int suggestCap = Cvars.Int("g_maplist_votable_suggestions");
-        if (suggestions is not null && suggestCap > 0)
+        if (suggestions is not null && suggestCap > 0 && _options.Pairs.Count == 0)
         {
             int seeded = 0;
             foreach ((string map, string suggester) in suggestions)
@@ -198,7 +276,7 @@ public sealed class MapVoting
                     break;
                 if (_candidates.Count >= nmax)
                     break;
-                if (AddVotable(map) is { } cand)
+                if (!IsAgain(map) && AddVotable(map) is { } cand)
                 {
                     if (showSuggester)
                         cand.Suggester = suggester ?? "";
@@ -207,11 +285,28 @@ public sealed class MapVoting
             }
         }
 
-        foreach (string name in mapNames)
+        if (_options.Pairs.Count > 0)
+            foreach ((string map, string mode) in _options.Pairs)
+            {
+                if (_candidates.Count >= nmax)
+                    break;
+                AddVotable(map, mode);
+            }
+        else
+            foreach (string name in mapNames)
+            {
+                if (_candidates.Count >= nmax)
+                    break;
+                if (!IsAgain(name))
+                    AddVotable(name);
+            }
+
+        if (_candidates.Count > 0)
         {
-            if (_candidates.Count >= nmax)
-                break;
-            AddVotable(name);
+            if (_options.Again.Length > 0)
+                _candidates.Add(new MapVoteCandidate(_options.Again, MapVoteKind.Again) { Rng = (float)_rng.NextDouble() });
+            if (_options.Random is not null)
+                _candidates.Add(new MapVoteCandidate("", MapVoteKind.Random) { Rng = (float)_rng.NextDouble() });
         }
 
         // QC: if abstain is enabled, append the "don't care" slot last (MapVote_AddVotable(-2)).
@@ -228,12 +323,92 @@ public sealed class MapVoting
         _reduceCount = Cvars.Int("g_maplist_votable_reduce_count");
         float reduceDelay = Cvars.FloatOr("g_maplist_votable_reduce_time", 15f);
         _reduceTime = reduceDelay > 0f ? Now + reduceDelay : 0f;
-        if (RealCandidateCount < 3 || _reduceTime <= Now)
+        if (OpenMapCount < 3 || _reduceTime <= Now || Style != MapVoteStyle.Runoff)
             _reduceTime = 0f;
 
         // Degenerate ballots finish straight away (QC: a single votable map is chosen without a vote).
         if (RealCandidateCount <= 1)
+        {
             Finish();
+            return;
+        }
+
+        if (Style == MapVoteStyle.Veto)
+        {
+            _voteSeconds = voteDurationSeconds;
+            for (int ban = 0; ban < System.Math.Clamp(_options.Bans, 1, MaxBallotEntries); ban++)
+                foreach (int team in _options.Teams)
+                    _banTurns.Enqueue(team);
+            NextBanTurn();
+        }
+    }
+
+    private void Reset(MapVoteOptions options)
+    {
+        _candidates.Clear();
+        _votes.Clear();
+        _abstained.Clear();
+        _banTurns.Clear();
+        _options = options;
+        Finished = false;
+        WinningMap = "";
+        WinningMode = "";
+        WinnerIndex = -1;
+        WinnerTime = 0f;
+        _nextThink = 0f;
+        VotedGametype = "";
+        Phase = MapVotePhase.Vote;
+        BanTeam = 0;
+        Revision++;
+        Style = options.Style;
+        if (Style == MapVoteStyle.Veto && options.Teams.Count(team => options.TeamSize(team) > 0) < 2)
+            Style = MapVoteStyle.Runoff;
+    }
+
+    private bool IsAgain(string map) => _options.Again.Length > 0 && map.Equals(_options.Again, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>Give the next team its turn, or open the vote when the bans are done. Two maps are always left.</summary>
+    private void NextBanTurn()
+    {
+        _votes.Clear();
+        _abstained.Clear();
+        RecountFromBallots();
+        BanTeam = 0;
+        Revision++;
+        while (OpenMapCount > 2 && _banTurns.TryDequeue(out int team))
+        {
+            if (_options.TeamSize(team) <= 0) continue;
+            BanTeam = team;
+            Phase = MapVotePhase.Ban;
+            Timeout = Now + System.Math.Clamp(_options.BanSeconds, 1f, 120f);
+            return;
+        }
+        _banTurns.Clear();
+        Phase = MapVotePhase.Vote;
+        Timeout = _voteSeconds > 0f ? Now + _voteSeconds : 0f;
+    }
+
+    /// <summary>End a team's turn when all of it has chosen or its time is up. The map most of them chose is banned;
+    /// when they are split evenly, or nobody chose, none is.</summary>
+    private void DecideBan()
+    {
+        int size = _options.TeamSize(BanTeam);
+        if (size > 0 && BallotsCast < size && Now < Timeout) return;
+        MapVoteCandidate? most = null;
+        bool tied = false;
+        foreach (MapVoteCandidate c in _candidates)
+        {
+            if (c.Kind != MapVoteKind.Map || !c.Available || c.Votes == 0) continue;
+            if (most is null || c.Votes > most.Votes) { most = c; tied = false; }
+            else if (c.Votes == most.Votes) tied = true;
+        }
+        if (most is not null && !tied)
+        {
+            most.Banned = true;
+            most.Available = false;
+            EventLogEcho?.Invoke($":vote:ban:{BanTeam}:{most.MapName}:{most.Votes}");
+        }
+        NextBanTurn();
     }
 
     /// <summary>
@@ -241,14 +416,15 @@ public sealed class MapVoting
     /// assigning its <see cref="MapVoteCandidate.Rng"/> tiebreak value. Returns the new candidate, or null if it
     /// was a duplicate / empty.
     /// </summary>
-    private MapVoteCandidate? AddVotable(string name)
+    private MapVoteCandidate? AddVotable(string name, string mode = "")
     {
         if (string.IsNullOrEmpty(name))
             return null;
         for (int i = 0; i < _candidates.Count; i++)
-            if (string.Equals(_candidates[i].MapName, name, StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(_candidates[i].MapName, name, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(_candidates[i].Mode, mode, StringComparison.OrdinalIgnoreCase))
                 return null;
-        var cand = new MapVoteCandidate(name) { Rng = (float)_rng.NextDouble() };
+        var cand = new MapVoteCandidate(name) { Mode = mode, Rng = (float)_rng.NextDouble() };
         _candidates.Add(cand);
         return cand;
     }
@@ -269,15 +445,8 @@ public sealed class MapVoting
     /// </summary>
     public void StartGametype(int expectedVoters, string currentGametypeName)
     {
-        _candidates.Clear();
-        _votes.Clear();
-        _abstained.Clear();
-        Finished = false;
-        WinningMap = "";
-        WinnerTime = 0f;
-        _nextThink = 0f;
+        Reset(new MapVoteOptions());
         IsGametypeVote = true;
-        VotedGametype = "";
 
         // QC: mapvote_abstain = false (gametype vote never has the abstain slot).
         // QC: parse sv_vote_gametype_options space-separated, cap at MAPVOTE_COUNT (20).
@@ -352,6 +521,9 @@ public sealed class MapVoting
             return false;
         if (_candidates[candidateIndex].IsAbstain)
             return Abstain(voter);
+        // Only the team whose turn it is bans, and only maps can be banned.
+        if (Phase == MapVotePhase.Ban && (!CanChoose(voter) || _candidates[candidateIndex].Kind != MapVoteKind.Map))
+            return false;
 
         // move the voter's tally from any previous choice to the new one (clearing any prior abstain).
         _abstained.Remove(voter);
@@ -372,7 +544,7 @@ public sealed class MapVoting
     /// </summary>
     public bool Abstain(object voter)
     {
-        if (!Running || Finished)
+        if (!CanChoose(voter))
             return false;
         if (_votes.Remove(voter))
             RecountFromBallots();
@@ -432,8 +604,35 @@ public sealed class MapVoting
         if (Timeout > 0f && _nextThink > Timeout)
             _nextThink = Timeout + 0.001f;
 
-        if (CheckRulesDecide())
+        if (Phase == MapVotePhase.Ban)
+        {
+            // Someone who left the team has no say in its turn.
+            foreach (object voter in _votes.Keys.Concat(_abstained).Where(v => _options.TeamOf(v) != BanTeam).ToList())
+                RemoveVoter(voter);
+            DecideBan();
             return;
+        }
+        if (Style == MapVoteStyle.Weighted)
+            RecountFromBallots();   // a voter may have become a player or a spectator since
+        CheckRulesDecide();
+    }
+
+    /// <summary>What an option's votes count: their number, or their weight when they are weighed.</summary>
+    private float Score(MapVoteCandidate c) => Weighing ? c.Weight : c.Votes;
+
+    private bool Weighing => Style == MapVoteStyle.Weighted && _options.TotalWeight is not null && _options.TotalWeight() > 0f;
+
+    /// <summary>What the votes of everyone who has an opinion could count (QC mapvote_voters_real).</summary>
+    private float RealVoterScore()
+    {
+        float all = ExpectedVoters - _abstained.Count;
+        if (Weighing)
+        {
+            all = _options.TotalWeight!();
+            foreach (object voter in _abstained) all -= _options.WeightOf(voter);
+            all = MathF.Round(all, 3);
+        }
+        return MathF.Max(all, 0f);
     }
 
     /// <summary>
@@ -451,15 +650,13 @@ public sealed class MapVoting
         }
 
         // QC mapvote_voters_real = mapvote_voters - abstainers.
-        int votersReal = ExpectedVoters - _abstained.Count;
-        if (votersReal < 0)
-            votersReal = 0;
+        float votersReal = RealVoterScore();
 
         // QC heapsort into mapvote_ranked; here a stable descending rank by votes then per-candidate rng.
         List<MapVoteCandidate> ranked = RankCandidates();
 
-        int votesRecent = ranked.Count > 0 ? ranked[0].Votes : 0;
-        int votesRunningTotal = votesRecent;
+        float votesRecent = ranked.Count > 0 ? Score(ranked[0]) : 0f;
+        float votesRunningTotal = votesRecent;
 
         // everyone (incl. abstainers) has voted → decide now.
         int ballots = _votes.Count + _abstained.Count;
@@ -477,13 +674,18 @@ public sealed class MapVoting
 
         // QC the reduce loop: walk down the ranked list accumulating the running total until we reach the
         // first option that would be removed (keep_exactly ? idx >= reduce_count : votes <= 0).
+        // Only maps drop out: "again" and "random" stay on the ballot to the end.
+        ranked.RemoveAll(c => c.Kind != MapVoteKind.Map);
+        if (ranked.Count == 0)
+            return false;
+        votesRunningTotal = votesRecent = Score(ranked[0]);
         bool keepExactly = _reduceCount >= 2;
         int ri = 1;
         for (; ri < ranked.Count; ri++)
         {
             if (ReduceRemoveThis(keepExactly, ri, ranked))
                 break;
-            votesRecent = ranked[ri].Votes;
+            votesRecent = Score(ranked[ri]);
             votesRunningTotal += votesRecent;
         }
 
@@ -493,6 +695,8 @@ public sealed class MapVoting
         {
             // QC MapVote_TouchMask: strip GTV_AVAILABLE from every option past the reduce cutoff.
             _reduceTime = 0f;
+            Phase = MapVotePhase.Final;
+            Revision++;
             // QC the :vote:reduce event-log line (mapvoting.qc:676-695): walk the ranked list emitting
             // "<map>:<votes>" for each, insert a "::" separator at the reduce cutoff, end with ":didn't vote:N".
             string result = ":vote:reduce";
@@ -541,14 +745,15 @@ public sealed class MapVoting
             if (!c.IsAbstain)
                 ranked.Add(c);
 
+        bool weighing = Weighing;
         ranked.Sort((a, b) =>
         {
             if (a.Available != b.Available)
                 return a.Available ? -1 : 1; // available first
             if (!a.Available && !b.Available)
                 return 0;
-            if (a.Votes != b.Votes)
-                return b.Votes - a.Votes; // descending votes
+            if (weighing ? a.Weight != b.Weight : a.Votes != b.Votes)
+                return weighing ? b.Weight.CompareTo(a.Weight) : b.Votes - a.Votes; // descending votes
             return b.Rng > a.Rng ? 1 : (b.Rng < a.Rng ? -1 : 0); // higher rng first
         });
         return ranked;
@@ -561,13 +766,11 @@ public sealed class MapVoting
     /// </summary>
     public bool LeaderIsUnbeatable()
     {
-        int votersReal = ExpectedVoters - _abstained.Count;
-        if (votersReal < 0)
-            votersReal = 0;
+        float votersReal = RealVoterScore();
         List<MapVoteCandidate> ranked = RankCandidates();
         if (ranked.Count == 0)
             return false;
-        int votesRecent = ranked[0].Votes;
+        float votesRecent = Score(ranked[0]);
         return (votersReal - votesRecent) < votesRecent || votersReal == 0;
     }
 
@@ -595,7 +798,13 @@ public sealed class MapVoting
             winner = ranked.Count > 0 && ranked[0].Available ? ranked[0] : null;
         }
 
-        WinningMap = winner?.MapName ?? "";
+        Phase = MapVotePhase.Decided;
+        BanTeam = 0;
+        Revision++;
+        WinnerIndex = winner is null ? -1 : _candidates.IndexOf(winner);
+        (WinningMap, WinningMode) = winner is null ? ("", "")
+            : winner.Kind == MapVoteKind.Random ? _options.Random!()
+            : (winner.MapName, winner.Mode);
 
         // QC MapVote_Finished (mapvoting.qc:522-540): emit the :vote:finished event-log line. Format:
         //   :vote:finished:<winner>:<winnervotes>::[<map>:<votes>...]:didn't vote:<N>
@@ -603,7 +812,7 @@ public sealed class MapVoting
         // "didn't vote" = voters minus all available-option selections.
         if (winner is not null && EventLogEcho is not null)
         {
-            string result = ":vote:finished:" + winner.MapName + ":" + winner.Votes + "::";
+            string result = ":vote:finished:" + WinningMap + ":" + winner.Votes + "::";
             int didntVote = ExpectedVoters;
             foreach (MapVoteCandidate c in _candidates)
             {
@@ -652,16 +861,24 @@ public sealed class MapVoting
         }
     }
 
+    private int OpenMapCount => _candidates.Count(c => c.Kind == MapVoteKind.Map && c.Available);
+
     private void RecountFromBallots()
     {
         for (int i = 0; i < _candidates.Count; i++)
+        {
             _candidates[i].Votes = 0;
+            _candidates[i].Weight = 0f;
+        }
         List<object>? staleVoters = null;
         foreach (KeyValuePair<object, int> entry in _votes)
         {
             int idx = entry.Value;
             if (idx >= 0 && idx < _candidates.Count && _candidates[idx].Available)
+            {
                 _candidates[idx].Votes++;
+                _candidates[idx].Weight = MathF.Round(_candidates[idx].Weight + _options.WeightOf(entry.Key), 3);
+            }
             else
                 (staleVoters ??= new List<object>()).Add(entry.Key);
         }

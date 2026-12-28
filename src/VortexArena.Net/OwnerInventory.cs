@@ -37,6 +37,11 @@ public struct OwnerInventory
     /// <summary>The "no owner data" zero state a client holds before its first snapshot.</summary>
     public static OwnerInventory None => default;
 
+    /// <summary>Whether unlimited ammo (<c>IT_UNLIMITED_AMMO</c>) is active via either the dedicated bool or
+    /// <see cref="ItemFlags"/> (matches <c>STAT(ITEMS) &amp; IT_UNLIMITED_AMMO</c>).</summary>
+    public readonly bool HasUnlimitedAmmo
+        => UnlimitedAmmo || (ItemFlags & (int)VortexArena.Common.Gameplay.ItemFlag.UnlimitedAmmo) != 0;
+
     /// <summary>Reserve count for a weapon's <see cref="VortexArena.Common.Gameplay.ResourceType"/>.</summary>
     public readonly float GetReserve(VortexArena.Common.Gameplay.ResourceType resource) => resource switch
     {

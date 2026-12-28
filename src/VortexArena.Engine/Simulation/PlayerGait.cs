@@ -88,9 +88,11 @@ public sealed class PlayerGait
     private Vector2 _velocity, _acceleration, _travel = Vector2.UnitX;
     private float _phase, _airTime, _fall, _still, _slow, _settle, _arrival;
     private int _lead;                              // the leg in front in a jump
-    private Spring _move, _run, _vigor, _duck, _hipYaw, _along, _across, _sag, _brace, _bank, _bob, _sway, _roll, _twist, _tilt, _leanX, _leanY, _drop, _pace, _beat, _sit;
+    private Spring _move, _run, _vigor, _duck, _hipYaw, _along, _across, _sag, _bank, _bob, _sway, _roll, _twist, _tilt, _leanX, _leanY, _drop, _pace, _beat, _sit;
+    private PlayerPosture.Swing _brace;
     private Vector2 _surge; // tilt and shift of the hips, forward and back twice a cycle
     private float _sagRate = 16f, _stair, _climb;
+    private float _launch, _launchTime = float.PositiveInfinity, _launchRise, _launchPart, _launchSpeed;
     private Vector4 _swingFix;                      // bob, sway, roll and twist left over from a phase jump
 
     internal PlayerGait(PlayerLegRig rig)
@@ -123,7 +125,9 @@ public sealed class PlayerGait
     internal float Twist => _twist.Value;
     internal float Roll => _roll.Value;
     internal float Tilt => _tilt.Value + _surge.X;
-    internal Vector3 PelvisShift => new(_leanX.Value, _leanY.Value, _bob.Value + _sag.Value + _brace.Value + _sit.Value + _stair);
+    // How far the knees have let the body down, or how far it has yet to follow the origin into a jump.
+    private float Sunk => _sag.Value + _brace.Value + _launch;
+    internal Vector3 PelvisShift => new(_leanX.Value, _leanY.Value, _bob.Value + Sunk + _sit.Value + _stair);
     internal float Sway => _sway.Value;
     internal float HipHeight { get; private set; }
     internal float PelvisX => _surge.Y + float.Lerp(-1.5f * _scale, _rig.DuckPelvisX, Math.Clamp(_duck.Value, 0, 1));
@@ -182,7 +186,10 @@ public sealed class PlayerGait
         _phase = _airTime = _fall = _still = _slow = _settle = _stair = _climb = 0f;
         _arrival = float.PositiveInfinity;
         _swingFix = default;
-        _move = _run = _vigor = _duck = _hipYaw = _along = _across = _sag = _brace = _bank = _bob = _sway = _roll = _twist = _tilt = _leanX = _leanY = _drop = _beat = _sit = default;
+        _move = _run = _vigor = _duck = _hipYaw = _along = _across = _sag = _bank = _bob = _sway = _roll = _twist = _tilt = _leanX = _leanY = _drop = _beat = _sit = default;
+        _brace = default;
+        _launch = _launchSpeed = 0f;
+        _launchTime = float.PositiveInfinity;
         _surge = default;
         _duck.Value = b.Ducked ? 1f : 0f;
         _pace.Value = _velocity.Length() / _scale;
@@ -276,6 +283,11 @@ public sealed class PlayerGait
         float pace = MathF.Max(_pace.Value, 1f);
         float rate = float.Lerp(0.75f + 3.0f * pace / (pace + 330f), 1.10f + 3.2f * pace / (pace + 200f), duck);
         float contact = float.Lerp(float.Lerp(34f, 41f, run), 30f, duck);
+        // Hips open far to the front and back but hardly to the side. What a step has to cover across them is done
+        // in more and shorter ones, or the player would run in the splits.
+        float aside = Math.Clamp(_across.Value * _across.Value, 0f, 1f);
+        rate *= 1f + 0.55f * aside;
+        contact *= 1f - 0.65f * aside;
         Rate = rate;
         Duty = Math.Clamp(contact * rate / pace, 0.12f, 0.62f);
 
@@ -287,6 +299,7 @@ public sealed class PlayerGait
             NotBefore(before);
         }
         _air = air;
+        Launch(b.Origin.Z - _body.Origin.Z, dt);
         if (_air && look) FindFloor(b, probe);
         else _arrival -= dt;
 
@@ -353,12 +366,14 @@ public sealed class PlayerGait
 
     // The hips turn toward the way the player runs while the chest keeps the aim, as Quake 3's legs do. Past a
     // right angle they turn the other way and the legs run backwards.
+    private const float MostTurn = 0.98f; // reaches some 50 degrees in a pure strafe
+
     private void TurnHips(in Body b, float speed, float dt)
     {
         float angle = Wrap(MathF.Atan2(_travel.Y, _travel.X) - b.Yaw);
         if (_backward ? MathF.Abs(angle) < 1.48f : MathF.Abs(angle) > 1.83f) _backward = !_backward;
         float toward = _backward ? Wrap(angle + MathF.PI) : angle;
-        float turned = 0.76f * MathF.Tanh(toward / 0.95f) * (_backward ? 0.8f : 1f);
+        float turned = MostTurn * MathF.Tanh(toward / 1.15f) * (_backward ? 0.8f : 1f);
 
         // Standing, the hips give way to half of what the feet have not followed yet.
         float behind = 0f;
@@ -366,7 +381,8 @@ public sealed class PlayerGait
             behind += 0.5f * Wrap(_feet[i].Out.Yaw - Home(i, b, 0).Heading);
         behind = Math.Clamp(0.55f * behind, -0.6f, 0.6f);
         float move = Smooth(25f, 90f, speed);
-        _hipYaw.Step(float.Lerp(_air ? 0f : behind, turned, move), 14f, dt);
+        // A pelvis has weight: changing sides, it comes round over a step or so.
+        _hipYaw.Step(float.Lerp(_air ? 0f : behind, turned, move), float.Lerp(14f, 9f, move), dt);
 
         Vector2 forward = Facing(b.Yaw + _hipYaw.Value), left = new(-forward.Y, forward.X);
         _along.Step(Vector2.Dot(_travel, forward), 18f, dt);
@@ -513,7 +529,7 @@ public sealed class PlayerGait
         PlayerLegRig.Leg leg = i == 0 ? _rig.Left : _rig.Right;
         Vector2 fwd = Facing(b.Yaw + _hipYaw.Value), left = new(-fwd.Y, fwd.X);
         Vector2 hip = new Vector2(b.Origin.X, b.Origin.Y) + fwd * PelvisX + left * (leg.Side * _rig.HipWidth + _sway.Value);
-        float height = b.Origin.Z - PlayerLegRig.FeetBelowOrigin + HipHeight + _bob.Value + _sag.Value + _brace.Value + _stair - _drop.Value;
+        float height = b.Origin.Z - PlayerLegRig.FeetBelowOrigin + HipHeight + _bob.Value + Sunk + _stair - _drop.Value;
         Vector3 pivot = pitch > 0f ? leg.Heel : leg.Ball;
         Vector3 ankle = pivot + PlayerLegRig.Pitch(pitch).Rotate(leg.Ankle - pivot);
         Vector2 at = new Vector2(f.At.X, f.At.Y) + Facing(f.Heading) * ankle.X;
@@ -643,6 +659,11 @@ public sealed class PlayerGait
         f.HasGoal = true;
 
         float along = s * s * (3f - 2f * s);
+        // Going sideways the boot travels evenly until it brakes for the ground, so that it neither trails far behind
+        // nor shoots out in front.
+        const float brake = 0.7f, even = 2f / (1f + brake);
+        float evenly = s < brake ? even * s : 1f - even * (1f - s) * (1f - s) / (2f * (1f - brake));
+        along = float.Lerp(along, evenly, Math.Clamp(1.7f * _across.Value * _across.Value, 0f, 1f));
         float size = f.Size < 1f ? f.Size : float.Lerp(0.4f, 1f, Vigor);
         float climb = f.Goal.Z - f.At.Z;
         // The hips climb steadily, so the boot does too: early on it only has to be over the edge ahead of it.
@@ -651,7 +672,7 @@ public sealed class PlayerGait
         // Pass the other leg on the outside instead of through it.
         Vector2 side = Facing(b.Yaw + _hipYaw.Value);
         side = new Vector2(-side.Y, side.X) * (i == 0 ? 1f : -1f);
-        float clear = 4f * q * (1f - q) * _scale * (1.2f + 2.4f * MathF.Abs(_across.Value)) * MathF.Max(0.3f, _move.Value);
+        float clear = 4f * q * (1f - q) * _scale * (1.2f + 1.2f * MathF.Abs(_across.Value)) * MathF.Max(0.3f, _move.Value);
         Vector3 position = new(
             float.Lerp(f.At.X, f.Goal.X, along) + side.X * clear,
             float.Lerp(f.At.Y, f.Goal.Y, along) + side.Y * clear,
@@ -683,7 +704,7 @@ public sealed class PlayerGait
         if (move <= 0f) return home;
         PlayerLegRig.Leg leg = i == 0 ? _rig.Left : _rig.Right;
         float run = Math.Clamp(_run.Value, 0f, 1f), yaw = b.Yaw + _hipYaw.Value;
-        float width = float.Lerp(0.95f, 0.55f, run) * _rig.HipWidth + (0.35f * MathF.Abs(_across.Value) + 0.4f * _duck.Value) * _rig.HipWidth;
+        float width = float.Lerp(0.95f, 0.55f, run) * _rig.HipWidth + (0.2f * MathF.Abs(_across.Value) + 0.4f * _duck.Value) * _rig.HipWidth;
         float ahead = MathF.Min(contact, Duty * speed / Rate) * float.Lerp(0.50f, 0.36f, run);
         if (_along.Value < 0f) ahead *= 1f - 0.15f * _along.Value;
         Vector2 fwd = Facing(yaw), left = new(-fwd.Y, fwd.X);
@@ -799,6 +820,8 @@ public sealed class PlayerGait
     //  Jumping
     // ------------------------------------------------------------------------------------------------
 
+    private const float PushTime = 0.12f, LaunchTime = 0.15f;
+
     private void TakeOff(in Body b, float speed)
     {
         bool jump = b.Velocity.Z > 100f, rolling = speed > 60f;
@@ -808,21 +831,36 @@ public sealed class PlayerGait
         else if (left || right) trail = left ? 0 : 1;
         else trail = _feet[0].Swing < _feet[1].Swing ? 0 : 1;
         _lead = 1 - trail;
+        if (jump)
+        {
+            // The knees give a little first. Straight out of a landing they are still taking the fall, and carry on
+            // doing so.
+            float falling = Smooth(-60f, -160f, _sag.Speed);
+            _sagRate = float.Lerp(26f, 19f, falling);
+            _sag.Speed -= float.Lerp(0.9f, 0.6f, falling) * MathF.Min(b.Velocity.Z, 400f);
+            (_launchTime, _launchRise) = (0f, 0f);
+            _launchPart = float.Lerp(float.Lerp(1f, 0.85f, Smooth(60f, 260f, speed)), 0.35f, falling);
+            _launchSpeed = -_launchPart * MathF.Min(b.Velocity.Z, 300f * _scale);
+        }
         for (int i = 0; i < 2; i++)
         {
             ref Foot f = ref _feet[i];
-            if (jump && f.Mode == Mode.Planted && (i == trail || !rolling)) f.Push = 0.10f;
+            if (jump && f.Mode == Mode.Planted && (i == trail || !rolling)) f.Push = PushTime;
             else Leave(ref f, b);
         }
-        if (jump)
-        {
-            // The legs drive the body up, so it lags the origin's instant start a little.
-            // Straight out of a landing the knees are still taking the fall, and carry on doing so.
-            float falling = Smooth(-60f, -160f, _sag.Speed);
-            _sagRate = float.Lerp(26f, 19f, falling);
-            _sag.Speed -= float.Lerp(0.5f, 0.6f, falling) * MathF.Min(b.Velocity.Z, 400f);
-        }
         _running = false;
+    }
+
+    // The origin leaves the ground at full speed, which no legs could give it. The body is left behind at first and
+    // catches up within LaunchTime, so it is seen to be pushed up, by boots that are still on the ground.
+    private void Launch(float rise, float dt)
+    {
+        _launchTime += dt;
+        if (_launchTime >= LaunchTime) { _launch = _launchSpeed = 0f; return; }
+        float before = _launch;
+        _launchRise += Math.Clamp(rise, 0f, 300f * _scale * dt);
+        _launch = -_launchPart * _launchRise * (1f - Smooth(0f, LaunchTime, _launchTime));
+        _launchSpeed = (_launch - before) / dt;
     }
 
     // A jump on the very moment of landing is never seen standing. Touch down and push off with the leg that
@@ -846,12 +884,13 @@ public sealed class PlayerGait
         _brace.Value -= _brace.Speed * seconds;
     }
 
-    private static void Leave(ref Foot f, in Body b)
+    // From here on the boot hangs under the body, along with what that has yet to catch up.
+    private void Leave(ref Foot f, in Body b)
     {
         f.Mode = Mode.Air;
         f.Push = 0f;
-        f.Rel = f.Out.Position - Soles(b);
-        f.RelSpeed = f.Speed - b.Velocity;
+        f.Rel = f.Out.Position - Soles(b) - new Vector3(0f, 0f, _launch);
+        f.RelSpeed = f.Speed - b.Velocity - new Vector3(0f, 0f, _launchSpeed);
         f.AirPitch = new Spring { Value = f.Out.Pitch, Speed = f.PitchSpeed };
         f.AirHeading = new Spring { Value = f.Out.Yaw };
         f.Fix = f.FixSpeed = default;
@@ -884,12 +923,12 @@ public sealed class PlayerGait
 
         // A jump on the spot: push long, tuck, reach down.
         Vector3 still = lead
-            ? new(Arc(4f, 5f, 3f), leg.Side * Arc(6f, 7f, 7f), Arc(3f, 11f, 2f))
-            : new(Arc(-4f, -6f, -4f), leg.Side * Arc(6f, 7f, 7f), Arc(2f, 13f, 3f));
+            ? new(Arc(3f, 7f, 3f), leg.Side * Arc(6f, 7f, 7f), Arc(0f, 13f, 0f))
+            : new(Arc(-4f, -7f, -4f), leg.Side * Arc(6f, 7f, 7f), Arc(-1f, 12f, 1f));
         float stillPitch = lead ? Arc(-38f, -20f, -8f) : Arc(-50f, -46f, -16f);
 
         // A running jump is one long stride along the way we go.
-        float along = lead ? Arc(8f, 18f, 13f) : Arc(-21f, -20f, -5f), high = lead ? Arc(15f, 14f, 4f) : Arc(5f, 15f, 14f);
+        float along = lead ? Arc(11f, 18f, 13f) : Arc(-22f, -20f, -5f), high = lead ? Arc(17f, 15f, 2f) : Arc(3f, 15f, 12f);
         float pitch = forward * (lead ? Arc(-26f, 0f, 14f) : Arc(-62f, -80f, -44f))
             + back * (lead ? Arc(-34f, -40f, -26f) : Arc(8f, 6f, -4f))
             + side * (lead ? Arc(-16f, -8f, -4f) : Arc(-40f, -46f, -26f));
@@ -951,10 +990,13 @@ public sealed class PlayerGait
         f.Rel = target + (x + carry) * decay;
         f.AirPitch.Step(pitch, rate + 3f, dt);
         f.AirHeading.Step(f.AirHeading.Value + Wrap(heading - f.AirHeading.Value), rate, dt);
-        return new(Soles(b) + f.Rel, f.AirHeading.Value, f.AirPitch.Value, 0.35f * ToeBend(f.AirPitch.Value, 1f), Vector3.UnitZ, 0f);
+        return new(Soles(b) + f.Rel + new Vector3(0f, 0f, _launch), f.AirHeading.Value, f.AirPitch.Value, 0.35f * ToeBend(f.AirPitch.Value, 1f), Vector3.UnitZ, 0f);
     }
 
     private static float Mix(float a, float b, float t) => a + Wrap(b - a) * t;
+
+    // A kick of 1 takes a spring of this damping BracePeak / BraceRate far.
+    private const float BraceRate = 9.5f, BraceDamping = 0.55f, BracePeak = 0.52f;
 
     private void Land(in Body b, float speed, GroundProbe? probe)
     {
@@ -966,9 +1008,9 @@ public sealed class PlayerGait
             _sagRate = MathF.Max(float.Lerp(13f, 19f, run), impact / (MathF.E * depth));
             _sag.Speed = -impact;
         }
-        // Then they stay bent for a moment and push the body back up without hurry.
+        // Then they push the body back up, a touch too far, and it settles.
         float hit = impact < 120f ? 0f : MathF.Min(impact / 270f, 1.7f);
-        _brace.Speed -= float.Lerp(5.5f, 4f, run) * hit * _scale * (1f - 0.6f * Math.Clamp(_duck.Value, 0f, 1f)) * MathF.E * 7f;
+        _brace.Speed -= float.Lerp(5.5f, 4f, run) * hit * _scale * (1f - 0.6f * Math.Clamp(_duck.Value, 0f, 1f)) * (BraceRate / BracePeak);
         _fall = 0f;
         float level = b.Origin.Z - PlayerLegRig.FeetBelowOrigin;
         bool rolling = speed > 60f;
@@ -1061,7 +1103,7 @@ public sealed class PlayerGait
         _sagRate += (17f - _sagRate) * (1f - MathF.Exp(-2f * dt));
         _sag.Step(0f, _sagRate, dt);
         _sag.Value = Math.Clamp(_sag.Value, -0.55f * _rig.HipHeight, 0.15f * _rig.HipHeight);
-        _brace.Step(0f, _air ? 11f : float.Lerp(6.5f, 7.5f, _run.Value), dt);
+        _brace.Step(0f, _air ? 12f : BraceRate, BraceDamping, dt);
         _tilt.Step(((_air ? 2f : 5f) * _run.Value * _along.Value - 8f * top) * Deg, 12f, dt);
 
         // On the spot, the weight goes where the feet are.
@@ -1095,8 +1137,8 @@ public sealed class PlayerGait
             new Vector2(Vector2.Dot(_velocity, fwd), Vector2.Dot(_velocity, left)) / _scale,
             new Vector2(Vector2.Dot(_acceleration, fwd), Vector2.Dot(_acceleration, left)) / _scale,
             Wrap(b.Yaw - _body.Yaw) / dt, run, Math.Clamp(_move.Value, 0f, 1f), Math.Clamp(_duck.Value, 0f, 1f),
-            _air, b.Velocity.Z, (_sag.Value + _brace.Value) / _scale, (b.Origin.Z + _bob.Value + _sag.Value + _brace.Value + _stair) / _scale,
-            rhythm * (_beat.Value * Math.Clamp(_move.Value, 0f, 1f)));
+            _air, b.Velocity.Z, Sunk / _scale, (b.Origin.Z + _bob.Value + Sunk + _stair) / _scale,
+            rhythm * (_beat.Value * Math.Clamp(_move.Value, 0f, 1f)), _hipYaw.Value * Math.Clamp(_move.Value, 0f, 1f));
         Posture.Advance(Drive, dt);
     }
 

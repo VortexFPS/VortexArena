@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using Godot;
 using VortexArena.Common.Gameplay;
+using VortexArena.Common.Menu;
 
 namespace VortexArena.Game.Menu.Vortex;
 
@@ -39,6 +40,8 @@ public sealed partial class HostPage : VxPage
     private HashSet<string> _list = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<(string Map, string Title)> _maps = new();
     private bool _loading;
+    private readonly GametypeSpotlight _spot = new();
+    private VxModeCard _card = null!;
     private VBoxContainer _match = null!;
     private Label _mapNote = null!, _ruleNote = null!, _foot = null!, _joinHint = null!;
     private GridContainer _grid = null!;
@@ -51,7 +54,7 @@ public sealed partial class HostPage : VxPage
 
     protected override void Build()
     {
-        if (MenuState.Cvars.GetString(ModeCvar) is { Length: > 0 } mode && GameTypes.ByName(mode) is not null) _mode = mode;
+        if (MenuState.Cvars.GetString(ModeCvar) is { Length: > 0 } mode && GameTypes.IsVisibleInMenu(mode)) _mode = mode;
         if (_map.Length == 0) _map = MenuState.Cvars.GetString(MapCvar);
         _list = CreateGameScreen.MaplistSet();
 
@@ -65,12 +68,28 @@ public sealed partial class HostPage : VxPage
                 x.RowBack(line: false);
                 x.Icon(Vx.ModeIcon(id) ?? Vx.ModeIcon("dm"), Vx.F(48), x.Size.Y * 0.5f, 26f);
                 x.Put(Vx.F(88), x.Size.Y * 0.5f, name, Vx.Face.Semi, 20f, null, x.Size.X - Vx.F(98));
-            }) { Selected = id == _mode, TooltipText = gt.MenuSummary };
+            }) { Selected = id == _mode };
             row.OnPress = () => PickMode(row, id);
+            // The card follows the pointer and the keyboard, so a mode can be read about without choosing it.
+            row.MouseEntered += () => { _spot.Hover(id, true); ShowMode(); };
+            row.MouseExited += () => { _spot.Hover(id, false); ShowMode(); };
+            row.FocusEntered += () => { if (Vx.KeyNav) { _spot.Focus(id, true); ShowMode(); } };
+            row.FocusExited += () => { _spot.Focus(id, false); ShowMode(); };
             modes.AddChild(row);
             if (id == _mode) First = row;
         }
-        Area(Vx.Scroll(Vx.Pad(modes, 0f, 24f, 0f, 24f)), 0f, Top, null, Bottom, w: SideW, fill: Vx.Side);
+        // The card has the height of the longest text, so nothing moves under the pointer while it changes. In a window too
+        // low for both, the list and the card each scroll.
+        MarginContainer listed = Vx.Pad(modes, 0f, 24f, 0f, 12f);
+        float room = Vx.F(High - Top - Bottom), under = Vx.F(24), list = listed.GetCombinedMinimumSize().Y;
+        _card = new VxModeCard(Modes().Select(GametypeCatalog.Of), SideW - 20f);
+        float card = Mathf.Min(_card.Tallest, Mathf.Max(room - under - list, (room - under) * 0.45f));
+        ScrollContainer top = Vx.Scroll(listed), bottom = _card.InScroll(card);
+        top.SizeFlagsVertical = SizeFlags.ShrinkBegin;
+        top.CustomMinimumSize = new Vector2(0f, Mathf.Max(0f, Mathf.Floor(Mathf.Min(list, room - under - card))));
+        Area(Vx.Col(0f, top, Vx.Pad(bottom, 10f, 0f, 10f, 0f)), 0f, Top, null, Bottom, w: SideW, fill: Vx.Side);
+        _spot.Choose(_mode);
+        ShowMode();
 
         // ---- the maps
         _grid = new GridContainer { MouseFilter = MouseFilterEnum.Ignore };
@@ -100,7 +119,7 @@ public sealed partial class HostPage : VxPage
     {
         string[] first = CreateGameScreen.DefaultGametypeOrder;
         int Rank(GameType g) { int i = Array.FindIndex(first, n => n.Equals(g.NetName, StringComparison.OrdinalIgnoreCase)); return i < 0 ? int.MaxValue : i; }
-        return GameTypes.All.OrderBy(Rank).ThenBy(g => g.DisplayName, StringComparer.OrdinalIgnoreCase);
+        return GameTypes.MenuVisible.OrderBy(Rank).ThenBy(g => g.DisplayName, StringComparer.OrdinalIgnoreCase);
     }
 
     public override Control BarTools() => VxControl.Search(_search, "Find a map", 260f, t => { _search = t; Fill(); });
@@ -240,8 +259,15 @@ public sealed partial class HostPage : VxPage
         _mode = mode;
         VxServers.Save(ModeCvar, mode);
         foreach (Node n in row.GetParent().GetChildren()) if (n is VxItem x) x.Selected = ReferenceEquals(x, row);
+        _spot.Choose(mode);
+        ShowMode();
         BuildMatch();
         Fill();
+    }
+
+    private void ShowMode()
+    {
+        if (IsInstanceValid(_card) && GameTypes.ByName(_spot.Shown) is { } mode) _card.Show(GametypeCatalog.Of(mode));
     }
 
     /// <summary>The maps this mode can be played on. What a map supports is read from its files, which takes a moment

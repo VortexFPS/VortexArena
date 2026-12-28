@@ -906,6 +906,9 @@ public sealed partial class Commands
         Register("allready", "allready — end warmup and start the match now", CmdAllReady);
         Register("resetmatch", "resetmatch — soft restart back to warmup, keeping teams", CmdResetMatch);
         Register("gametype", "gametype <mode> — change the active gametype", CmdGameType);
+        Register("votemode", "votemode <mode> [map] — end the match and play another mode, on this map or a given one", CmdVoteMode);
+        Register("sv_vote_menu_reload", "sv_vote_menu_reload — read the vote menu file again and send players the new menu",
+            ctx => { _world.VoteMenu.Reload(); ctx.Print(_world.VoteMenu.Menu is { } m ? $"vote menu: {m.AllTiles.Count()} votes in {m.Sections.Count} sections" : "vote menu: off (sv_vote_menu 0)"); return true; });
         Register("cointoss", "cointoss [a] [b] — broadcast a random coin flip", CmdCoinToss);
 
         // ---- teamplay admin (QC lockteams/unlockteams/shuffleteams/moveplayer/allspec/nospectators) ----
@@ -981,6 +984,7 @@ public sealed partial class Commands
         // `bottomcolor` are engine-handled (host_cmd.c) and call SV_ChangeTeam, which only re-colors in a NON-team
         // game. The port routes it through the command bus so the clientcolors recolor is reachable.
         Register("forge_model", "forge_model <character|pack id|off> — wear a Player Forge character: a built-in one by name, or an installed pack", CmdForgeModel);
+        Register(PlayerCosmetics.Command, "player_cosmetics <hat|none> <cape|none> — wear a hat and a cape over your player model", CmdPlayerCosmetics);
         Register("name", "name <newname> — change your live player name", CmdName);
         Register("color", "color <pants> [shirt] — set your player color (FFA only)", CmdColor);
         Register("playermodel", "playermodel <model> — set your player model", CmdPlayermodel);
@@ -992,6 +996,7 @@ public sealed partial class Commands
         //      common/gametypes/gametype/onslaught/sv_onslaught.qc:1937). `cmd ons_spawn [x y z]` picks a control
         //      point from the radar — teleport (alive) or respawn-at (dead). A no-op outside Onslaught. ----
         Register("ons_spawn", "ons_spawn [x y z] — teleport to / respawn at the clicked control point (Onslaught)", CmdOnsSpawn);
+        Register("flyto", "flyto <x y z> — as a free-flying observer, go to a point", CmdFlyTo);
 
         // ---- minigames (QC server/command/cmd.qc ClientCommands "minigame" → ClientCommand_minigame) ----
         Register("minigame", "minigame <create|join|list|list-sessions|part|end|invite> [args] — play a minigame", CmdMinigame);
@@ -1266,13 +1271,13 @@ public sealed partial class Commands
             ctx.Print("usage: kick <player> [reason]");
             return true;
         }
-        Player? target = FindPlayerByName(ctx.Arg(1));
+        Player? target = FindKickTarget(ctx, out int next);
         if (target is null)
         {
-            ctx.Print($"no player matching \"{ctx.Arg(1)}\"");
+            ctx.Print($"no player matching \"{ctx.Arg(next - 1)}\"");
             return true;
         }
-        string reason = ctx.ArgTail(2);
+        string reason = ctx.ArgTail(next);
         if (KickHandler is not null)
         {
             KickHandler(target, reason);
@@ -1696,6 +1701,15 @@ public sealed partial class Commands
         Cvars.Set("gametype", ctx.Arg(1));
         _world.QueuedNextMap = string.IsNullOrEmpty(_world.MapName) ? _world.QueuedNextMap : _world.MapName;
         ctx.Print($"gametype will change to {ctx.Arg(1)} on the next map");
+        return true;
+    }
+
+    private bool CmdVoteMode(CommandContext ctx)
+    {
+        if (ctx.ArgCount < 2) { ctx.Print("usage: votemode <mode> [map]"); return true; }
+        string mode = ctx.Arg(1), map = ctx.Arg(2);
+        if (_world.ValidateVotedMode(mode, map, listedOnly: false) is { } refused) { ctx.Print(refused); return true; }
+        if (_world.PlayMode(mode, map) is { } next) ctx.Print($"next: {mode} on {next}");
         return true;
     }
 
@@ -2343,16 +2357,21 @@ public sealed partial class Commands
         if (ctx.Caller is null) { ctx.Print("name is a client command"); return true; }
         if (ctx.ArgCount < 2) { ctx.Print($"name is \"{ctx.Caller.NetName}\""); return true; }
 
-        string raw = ctx.ArgTail(1).Replace("\r", "").Replace("\n", "").Trim();
-        if (raw.Length == 0) { ctx.Print("usage: name <newname>"); return true; }
-        if (raw.Length > 64) raw = raw[..64];
-
-        string oldName = ctx.Caller.NetName;
-        if (!string.Equals(oldName, raw, StringComparison.Ordinal))
+        string raw = ctx.ArgTail(1);
+        PlayerNameValidationResult check = PlayerNamePolicy.Validate(raw);
+        if (!check.IsValid)
         {
-            ctx.Caller.NetName = raw;
+            ctx.Print($"name rejected: {check.ErrorReason}");
+            return true;
+        }
+
+        string clean = check.Sanitized;
+        string oldName = ctx.Caller.NetName;
+        if (!string.Equals(oldName, clean, StringComparison.Ordinal))
+        {
+            ctx.Caller.NetName = clean;
             VortexArena.Common.Gameplay.Scoring.GameScores.MarkDirty();
-            ChatBroadcast?.Invoke($"^7{oldName}^7 is now known as {raw}^7");
+            ChatBroadcast?.Invoke($"^7{oldName}^7 is now known as {clean}^7");
         }
         return true;
     }
@@ -2504,6 +2523,18 @@ public sealed partial class Commands
         return true;
     }
 
+    private bool CmdPlayerCosmetics(CommandContext ctx)
+    {
+        if (ctx.Caller is not { } player || ctx.ArgCount != 3)
+            ctx.Print("usage: player_cosmetics <hat|none> <cape|none>");
+        else if (!PlayerCosmetics.TryParse(ctx.Arg(1), ctx.Arg(2), out byte hat, out byte cape))
+            ctx.Print("No such hat or cape. Hats: " + string.Join(' ', PlayerCosmetics.Hats.Select(h => h.Slug))
+                + ". Capes: " + string.Join(' ', PlayerCosmetics.Capes.Select(c => c.Slug)) + ".");
+        else
+            (player.CosmeticHat, player.CosmeticCape) = (hat, cape);
+        return true;
+    }
+
     private bool CmdKill(CommandContext ctx)
     {
         if (ctx.Caller is null) { ctx.Print("kill is a client command"); return true; }
@@ -2537,6 +2568,23 @@ public sealed partial class Commands
         if (ctx.ArgCount > 3) pos.Z = ctx.ArgFloat(3);
         string? msg = ons.HandleOnsSpawnCommand(p, pos);
         if (msg is not null) ctx.Print(msg); // QC sprint(player, …) — the failure/info reply
+        return true;
+    }
+
+    /// <summary>Put a free-flying observer at a point: the client sends it when the player leaves a fixed camera. An
+    /// observer can fly anywhere anyway, so this only saves the way; a player, or somebody who follows one, stays.</summary>
+    private bool CmdFlyTo(CommandContext ctx)
+    {
+        if (ctx.Caller is not { } p) { ctx.Print("flyto is a client command"); return true; }
+        if (!p.IsObserver || p.Spectatee is not null || p.MoveType is not (MoveType.Noclip or MoveType.FlyWorldOnly)
+            || ctx.ArgCount < 4 || _world.GameStopped)
+            return true;
+        var to = new Vector3(ctx.ArgFloat(1), ctx.ArgFloat(2), ctx.ArgFloat(3));
+        if (!(MathF.Abs(to.X) <= 65536f && MathF.Abs(to.Y) <= 65536f && MathF.Abs(to.Z) <= 65536f)) return true;
+        TraceResult at = Api.Trace.Trace(to, p.Mins, p.Maxs, to, MoveFilter.WorldOnly, p);
+        if (at.StartSolid) return true;
+        Api.Entities.SetOrigin(p, to);
+        p.Velocity = Vector3.Zero;
         return true;
     }
 
@@ -3062,11 +3110,11 @@ public sealed partial class Commands
     private bool CmdKickBan(CommandContext ctx)
     {
         if (ctx.ArgCount < 2) { ctx.Print("usage: kickban <player> [bantime] [masksize] [reason]"); return true; }
-        Player? target = FindPlayerByName(ctx.Arg(1));
-        if (target is null) { ctx.Print($"no player matching \"{ctx.Arg(1)}\""); return true; }
-        float bantime = ctx.ArgCount >= 3 && ctx.ArgFloat(2) > 0f ? ctx.ArgFloat(2) : Cvars.FloatOr("g_ban_default_bantime", 5400f);
-        int masksize = ctx.ArgCount >= 4 ? (int)ctx.ArgFloat(3) : Cvars.Int("g_ban_default_masksize");
-        string reason = ctx.ArgCount >= 5 ? ctx.ArgTail(4) : "No reason provided";
+        Player? target = FindKickTarget(ctx, out int next);
+        if (target is null) { ctx.Print($"no player matching \"{ctx.Arg(next - 1)}\""); return true; }
+        float bantime = ctx.ArgCount > next && ctx.ArgFloat(next) > 0f ? ctx.ArgFloat(next) : Cvars.FloatOr("g_ban_default_bantime", 5400f);
+        int masksize = ctx.ArgCount > next + 1 ? (int)ctx.ArgFloat(next + 1) : Cvars.Int("g_ban_default_masksize");
+        string reason = ctx.ArgCount > next + 2 ? ctx.ArgTail(next + 2) : "No reason provided";
         _world.Bans.KickBanClient(target, bantime, masksize, reason);
         ctx.Print($"kickbanned {target.NetName}");
         return true;
@@ -4476,6 +4524,15 @@ public sealed partial class Commands
         Teams.Pink => "PINK",
         _ => "",
     };
+
+    /// <summary>Who a kick is for: a name, "#3", or "# 3", which is how a passed vote writes it (QC GetIndexedEntity).
+    /// <paramref name="next"/> is the first argument after it.</summary>
+    private Player? FindKickTarget(CommandContext ctx, out int next)
+    {
+        bool apart = ctx.Arg(1) == "#" && ctx.ArgCount > 2;
+        next = apart ? 3 : 2;
+        return FindPlayerByNameOrId(apart ? "#" + ctx.Arg(2) : ctx.Arg(1));
+    }
 
     private Player? FindPlayerByName(string name)
     {

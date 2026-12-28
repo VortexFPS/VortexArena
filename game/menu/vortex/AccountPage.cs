@@ -84,7 +84,7 @@ public sealed partial class AccountPage : VxPage
         return tag;
     }
 
-    private void Page(string path) => PlayerAccount.Browse(_shown.Server + path);
+    private void Page(string path) => Host.ConfirmExternalLink(_shown.Server + path, PlayerAccount.Browse);
 
     private void AskLink() => Host.Ask("Link this computer's player key?",
         "Servers know you by this key. Its statistics then belong to your account, and so do its bans. A key can belong to one account only.",

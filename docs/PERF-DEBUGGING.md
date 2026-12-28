@@ -63,14 +63,26 @@ tools\perf-run.ps1 -Label baseline
 tools\perf-run.ps1 -Label nopvs -Cvar "r_pvs_cull 0" -Baseline _scratch\perf_baseline.json
 ```
 
-### Live in-game profiling
+### Live in-game profiling & Settings → Developer
 
-Run `set cl_frameprofiler 1` in the console (`2` also prints 5-second console snapshots):
+All frame-profiler, hitch-detection, and quiet-logging controls are available in **Settings → Developer** (searchable from the Settings screen) as well as via console variables:
+
+Run `set cl_frameprofiler 1` in the console (`2` also records streaming asset build events):
 
 - Top-left overlay shows frame breakdown bars, FPS, 1%-low, session hitch count, and last hitch verdict.
-- Press **`F11`** to expand the live per-scope timing tree.
+- Press **`Ctrl+F11`** (or toggle `cl_frameprofiler_expanded 1`) to expand the live per-scope timing tree.
 - Set `cl_frameprofiler_alert 1` to flash `HITCH <ms> <class>` on screen when one triggers.
-- Session logs write asynchronously to `~/XonData/logs/session-<stamp>.{log,csv}` (isolated to `_scratch/perf-userdir` during scripted `perf-run` captures so daily configs stay untouched).
+- Session logs write asynchronously to `~/XonData/logs/session-<stamp>-p<pid>.{log,csv}` (isolated to `_scratch/perf-userdir` during scripted `perf-run` captures so daily configs stay untouched).
+
+### Quiet hitch logging (agent-discoverable, zero console spam)
+
+Hitch detection and structured file logging stay **ON** by default (`prof_hitch_detect 1`, `prof_hitch_log 1`) while console spam stays **OFF** by default (`prof_hitch_console 0`):
+
+- **`~/XonData/logs/hitches-latest.jsonl`** (or `$VORTEX_USERDIR/logs/hitches-latest.jsonl`): stable path for the current/most recent run; one JSON object per hitch containing `ts_utc`, `session_s`, `frame`, `ms`, `median_ms`, `multiplier`, `dropped_frames`, `hitch_class`, `recovery`, `reason`, `proc_ms`, `rcpu_ms`, `gpu_ms`, `rest_ms`, `late_ms`, `alloc_bytes`, `gc0`/`gc1`/`gc2`, `gc_pause_ms`, `draw_calls`, `pipe_compiles`, `watchdog_phase`, `map`, `gametype`, `players`, `debug_build`, `passive_mode`, and `top_scopes` (top 5 scopes with `name`, `ms`, `self_ms`, `alloc_bytes`).
+- **`~/XonData/logs/hitches-latest-summary.json`**: single-file session rollup (`total_hitches`, `primary_hitches`, `recovery_hitches`, `worst_ms`, `by_class`, `last_hitch`, `map`, `gametype`, and paths to the session JSONL).
+- **`~/XonData/logs/hitches-session-<stamp>-p<pid>.jsonl`**: per-session archive (auto-pruned to the newest 50 sessions).
+- Even when `cl_frameprofiler 0`, passive hitch detection monitors frame delta with `Prof.Enabled = false` (zero scope overhead) and writes `passive_mode: true` JSONL records when a spike crosses both `cl_frameprofiler_hitchms` and `cl_frameprofiler_hitch_factor × median`.
+- Run `prof_hitch_flush` (or **Settings → Developer → Flush hitch logs now**) to force an immediate flush; set `prof_hitch_console 1` if you explicitly want `[hitch ...]` lines echoed in the console.
 
 ---
 
@@ -104,7 +116,7 @@ Run `set cl_frameprofiler 1` in the console (`2` also prints 5-second console sn
 
 ## Profiler Cvars & Measurement Caveats
 
-Key cvars: `cl_frameprofiler` (`0`/`1`/`2`; defaults to `1` in Debug builds), `cl_frameprofiler_hitchms` (`12` ms floor, must also exceed 1.8× rolling median), `cl_frameprofiler_watchdog` (`1`), `cl_frameprofiler_alert` (`0`), `cl_frameprofiler_rendertime` (`0`), `cl_frameprofiler_dump` (`1` writes the 240-frame ring buffer to `~/XonData/frameprofile_ring.csv`).
+Key cvars: `cl_frameprofiler` (`0`/`1`/`2`; defaults to `1` in Debug builds), `cl_frameprofiler_expanded` (`0`/`1`, live scope tree), `cl_frameprofiler_hitchms` (`12` ms floor), `cl_frameprofiler_hitch_factor` (`1.8`× rolling median multiplier), `cl_frameprofiler_hitch_window` (`1.0` s run-collapse window), `prof_hitch_detect` (`1`), `prof_hitch_log` (`1`, quiet JSONL logs), `prof_hitch_console` (`0`, opt-in console echo), `cl_frameprofiler_watchdog` (`1`), `cl_frameprofiler_alert` (`0`), `cl_frameprofiler_rendertime` (`0`), `cl_frameprofiler_dump` (`1` writes the 240-frame ring buffer to `~/XonData/frameprofile_ring.csv`). Console commands: `prof_hitch_flush` and `prof_snapshot`.
 
 ### Watch out for these measurement traps
 

@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using Godot;
+using VortexArena.Engine.Hud;
 using VortexArena.Game.Text;   // DpText — DarkPlaces-accurate text (font slots, baked outline, colour lift)
 using VortexArena.Game.Menu;   // MenuState.Cvars — the shared menu/console store (live console `set` reaches it)
 using NVec3 = System.Numerics.Vector3;
@@ -271,6 +272,9 @@ public abstract partial class HudPanel : Control
     protected int ConfigVersion { get; private set; }
 
     private Vector2 _lastViewport = new(-1, -1);
+    private Color? _lastTeamColor;
+    private Color? _lastShirtColor;
+    private Color? _lastPantsColor;
     private bool _subscribed;
 
     public override void _EnterTree()
@@ -331,8 +335,19 @@ public abstract partial class HudPanel : Control
     /// </summary>
     public void LoadConfig(Vector2 viewport, float fadeAlpha, float panelFade)
     {
+        if (LocalTeamColor != _lastTeamColor
+            || LocalShirtColor != _lastShirtColor
+            || LocalPantsColor != _lastPantsColor)
+        {
+            _lastTeamColor = LocalTeamColor;
+            _lastShirtColor = LocalShirtColor;
+            _lastPantsColor = LocalPantsColor;
+            _configDirty = true;
+        }
+
         if (_configDirty || viewport != _lastViewport)
         {
+            PanelConfig2 prev = Cfg;
             Cfg = Resolve(viewport);
             _lastViewport = viewport;
             _configDirty = false;
@@ -340,6 +355,8 @@ public abstract partial class HudPanel : Control
             PanelRect = new Rect2(Cfg.PosPx, Cfg.SizePx);
             Position = Cfg.PosPx;
             Size = Cfg.SizePx;
+            if (Cfg != prev)
+                QueueRedraw();
         }
 
         float fade = Mathf.Clamp(fadeAlpha * panelFade, 0f, 1f);
@@ -361,20 +378,22 @@ public abstract partial class HudPanel : Control
         if (string.IsNullOrWhiteSpace(bg)) bg = GlobalStr("hud_panel_bg");
         if (string.IsNullOrWhiteSpace(bg)) bg = "0";
 
-        // bg color: "" inherits hud_panel_bg_color; the QC HUD_Panel_GetColor literals "shirt"/"pants"/"team"
-        // resolve to the local player's colormap shirt/pants color (colormapPaletteColor) / team color when fed by
-        // the manager — else they fall back to inheriting the global bg color (no local player yet).
-        string bgColStr = CvarStr("bg_color");
-        Color bgCol;
-        if (bgColStr == "shirt" && LocalShirtColor is { } shirt) bgCol = shirt;
-        else if (bgColStr == "pants" && LocalPantsColor is { } pants) bgCol = pants;
-        else if (bgColStr == "team" && LocalTeamColor is { } team) bgCol = team;
-        else
-        {
-            if (string.IsNullOrWhiteSpace(bgColStr) || bgColStr == "shirt" || bgColStr == "pants" || bgColStr == "team")
-                bgColStr = GlobalStr("hud_panel_bg_color");
-            bgCol = TryParseRgb(bgColStr, out Color c) ? c : new Color(0f, 0.14f, 0.25f);
-        }
+        // bg color + team coloring (QC HUD_Panel_GetColor + HUD_Panel_GetColorTeam):
+        // resolves per-panel/global bg_color (including "shirt"/"pants"/"team" literals), then applies
+        // hud_panel_<id>_bg_color_team / hud_panel_bg_color_team during live teamplay (or red test tint
+        // when _hud_configure + hud_configure_teamcolorforced). Resets cleanly when LocalTeamColor is null.
+        bool configuring = IsConfiguring;
+        NVec3 resolvedBg = HudTeamColor.ResolvePanelBgColor(
+            panelBgColor: CvarStr("bg_color"),
+            globalBgColor: GlobalStr("hud_panel_bg_color"),
+            panelBgColorTeam: CvarStr("bg_color_team"),
+            globalBgColorTeam: GlobalStr("hud_panel_bg_color_team"),
+            localTeamColor: LocalTeamColor is { } tc ? new NVec3(tc.R, tc.G, tc.B) : null,
+            localShirtColor: LocalShirtColor is { } sc ? new NVec3(sc.R, sc.G, sc.B) : null,
+            localPantsColor: LocalPantsColor is { } pc ? new NVec3(pc.R, pc.G, pc.B) : null,
+            configuring: configuring,
+            configureTeamColorForced: GlobalF("hud_configure_teamcolorforced", 0f) != 0f);
+        Color bgCol = new(resolvedBg.X, resolvedBg.Y, resolvedBg.Z);
 
         float bgAlpha = CvarF("bg_alpha", GlobalF("hud_panel_bg_alpha", 1f));
         float bgBorder = CvarF("bg_border", GlobalF("hud_panel_bg_border", 2f));
@@ -387,13 +406,12 @@ public abstract partial class HudPanel : Control
         bool enabled = !ConfigFlags.HasFlag(PanelConfig.CanBeOff) ||
                        MenuState.Cvars.GetFloat("hud_panel_" + PanelId) != 0f;
 
-        // ---- HUD configure-mode overrides (the QC hud.qh GetBg / GetBgAlpha / GetFgAlpha / GetColor
-        // configure branches) — the editor must SEE every panel: a "0"/inherited-0 background falls back to
-        // the skin border_default drawn at hud_configure_bg_minalpha (GetBg forces panel_bg_alpha_str "0",
-        // which the min-alpha floor then lifts), an enabled panel's bg alpha is floored at that minalpha, and
-        // a DISABLED panel draws bg+fg at a fixed 0.25 so it reads as greyed out. Editor-mode only: none of
-        // this touches the normal-draw resolve. ----
-        if (IsConfiguring)
+        // ---- HUD configure-mode overrides (the QC hud.qh GetBg / GetBgAlpha / GetFgAlpha configure branches) —
+        // the editor must SEE every panel: a "0"/inherited-0 background falls back to the skin border_default
+        // drawn at hud_configure_bg_minalpha (GetBg forces panel_bg_alpha_str "0", which the min-alpha floor
+        // then lifts), an enabled panel's bg alpha is floored at that minalpha, and a DISABLED panel draws
+        // bg+fg at a fixed 0.25 so it reads as greyed out. Editor-mode only: none of this touches normal draw. ----
+        if (configuring)
         {
             if (bg == "0")
             {
@@ -409,12 +427,6 @@ public abstract partial class HudPanel : Control
             {
                 bgAlpha = Mathf.Max(GlobalF("hud_configure_bg_minalpha", 0.25f), bgAlpha);
             }
-
-            // QC GetColor: hud_configure_teamcolorforced + a positive team-color factor → the red test tint
-            // ('1 0 0' * panel_bg_color_team, the dialogs' "Test team color in configure mode" checkbox).
-            float bgColorTeam = CvarF("bg_color_team", GlobalF("hud_panel_bg_color_team", 0f));
-            if (bgColorTeam > 0f && GlobalF("hud_configure_teamcolorforced", 0f) != 0f)
-                bgCol = new Color(Mathf.Clamp(bgColorTeam, 0f, 1f), 0f, 0f);
         }
 
         // QC HUD sizing: the HUD is drawn in the vid_conwidth × vid_conheight virtual canvas (Base defaults

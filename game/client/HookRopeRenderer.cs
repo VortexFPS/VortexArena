@@ -62,6 +62,9 @@ public sealed partial class HookRopeRenderer : Node3D
     /// player's eye (csqcplayer.origin + view_ofs), as Base does.</summary>
     public Func<bool>? ChaseActiveProvider { get; set; }
 
+    /// <summary>The barrel of the gun this player is drawn holding, null when none is.</summary>
+    public Func<Entity, NVec3?>? HeldMuzzleProvider { get; set; }
+
     // One persistent cylindric-line segment per live hook chain (keyed by the chain entity), updated in place.
     private sealed class Rope
     {
@@ -146,7 +149,8 @@ public sealed partial class HookRopeRenderer : Node3D
         {
             if (ChaseActiveProvider?.Invoke() == true)
             {
-                gun = owner.Origin + owner.ViewOfs; // QC: csqcplayer.origin + csqcplayer.view_ofs
+                // QC: csqcplayer.origin + csqcplayer.view_ofs, when no gun is drawn to start it from.
+                gun = HeldMuzzleProvider?.Invoke(owner) ?? owner.Origin + owner.ViewOfs;
             }
             else
             {
@@ -178,8 +182,9 @@ public sealed partial class HookRopeRenderer : Node3D
             _ => "particles/hook_white",
         };
         int colors = owner is Player p ? p.ClientColors : owner.Colors;
+        float colorTime = ClientRenderTime.Clock > 0f ? ClientRenderTime.Clock : Api.Clock.Time;
         (float cr, float cg, float cb) = CsqcModelAppearance.ColormapPaletteColor(colors & 0x0F, isPants: true,
-            Api.Clock.Time);
+            colorTime);
 
         // QC draws from the hook end (hit) back to the gun (start), U starting at 0 at the hook end.
         r.Seg.UpdateFacing(hook.Origin, gun, RopeWidth, viewOrg, Texture(tex), RopeAspect, 0f,

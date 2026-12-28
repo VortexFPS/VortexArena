@@ -1,0 +1,43 @@
+{
+  "version": 1,
+  "map": "nexballarena",
+  "generated": true,
+  "cameras": [
+    {
+      "id": "spawn",
+      "label": "Spawn",
+      "origin": [283, 710, 244],
+      "angles": [28, -145, 0],
+      "action_weight": 2,
+      "hero_preview": true,
+      "tags": ["spawn", "area"]
+    },
+    {
+      "id": "spawn-2",
+      "label": "Spawn 2",
+      "origin": [-274, 102, 200],
+      "angles": [28, -40, 0],
+      "action_weight": 1.49,
+      "hero_preview": false,
+      "tags": ["spawn", "area"]
+    },
+    {
+      "id": "spawn-3",
+      "label": "Spawn 3",
+      "origin": [-70, -240, 200],
+      "angles": [28, 92, 0],
+      "action_weight": 1.53,
+      "hero_preview": false,
+      "tags": ["spawn", "area"]
+    },
+    {
+      "id": "spawn-4",
+      "label": "Spawn 4",
+      "origin": [-230, -786, 248],
+      "angles": [28, 32, 0],
+      "action_weight": 1.83,
+      "hero_preview": false,
+      "tags": ["spawn", "area"]
+    }
+  ]
+}

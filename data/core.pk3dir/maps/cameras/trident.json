@@ -1,0 +1,61 @@
+{
+  "version": 1,
+  "map": "trident",
+  "generated": true,
+  "cameras": [
+    {
+      "id": "mega-armor",
+      "label": "Mega armor",
+      "origin": [589, 137, 603],
+      "angles": [18, -140, 0],
+      "action_weight": 2,
+      "hero_preview": true,
+      "tags": ["mega", "item", "jumppad", "overview"]
+    },
+    {
+      "id": "mega-health",
+      "label": "Mega health",
+      "origin": [831, 1265, 376],
+      "angles": [2, -98, 0],
+      "action_weight": 1.52,
+      "hero_preview": false,
+      "tags": ["mega", "weapon", "spawn"]
+    },
+    {
+      "id": "mega-armor-2",
+      "label": "Mega armor 2",
+      "origin": [973, -997, 813],
+      "angles": [32, 137, 0],
+      "action_weight": 1.51,
+      "hero_preview": false,
+      "tags": ["mega", "weapon", "spawn", "overview"]
+    },
+    {
+      "id": "mega-armor-3",
+      "label": "Mega armor 3",
+      "origin": [-43, 235, 813],
+      "angles": [40, -58, 0],
+      "action_weight": 1.72,
+      "hero_preview": false,
+      "tags": ["mega", "item", "weapon", "overview"]
+    },
+    {
+      "id": "mega-armor-4",
+      "label": "Mega armor 4",
+      "origin": [-768, -896, 735],
+      "angles": [38, 58, 0],
+      "action_weight": 1.71,
+      "hero_preview": false,
+      "tags": ["mega", "jumppad", "weapon", "overview"]
+    },
+    {
+      "id": "mega-armor-5",
+      "label": "Mega armor 5",
+      "origin": [14, -831, 861],
+      "angles": [54, 46, 0],
+      "action_weight": 1.6,
+      "hero_preview": false,
+      "tags": ["mega", "jumppad", "weapon", "overview"]
+    }
+  ]
+}

@@ -980,6 +980,10 @@ public sealed class CvarService : ICvarService
     /// <summary>The cvar's baseline default (registered default, or the first value a cfg set). "" if unknown.</summary>
     public string GetDefault(string name) => TryGetVar(name, out var v) ? v.Default : "";
 
+    /// <summary>The flags the cvar was declared with (<see cref="CvarFlags.None"/> when it does not exist). See
+    /// also <see cref="IsArchived"/> and <see cref="IsPrivate"/>, which know the cases a flag alone does not.</summary>
+    public CvarFlags GetFlags(string name) => TryGetVar(name, out var v) ? v.Flags : CvarFlags.None;
+
     public bool IsPrivate(string name) =>
         name.Equals("rcon_password", StringComparison.OrdinalIgnoreCase) ||
         name.Equals("rcon_restricted_password", StringComparison.OrdinalIgnoreCase) ||

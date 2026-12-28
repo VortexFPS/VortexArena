@@ -30,6 +30,8 @@ public sealed partial class AttachedCosmeticModel : Node3D
     private Node3D? _model;
     // Set only when the child is a frame-holding ModelAnimator (multi-frame MD3) — so SetRawFrame can re-hold.
     private ModelAnimator? _animator;
+    // The colour is the entity's glowmod, not its colormod (a buff relic; ItemTintRules.Uniforms).
+    private bool _glowOnly;
     // Cached flattened mesh list under the child (built once) for the colormod re-apply path.
     private readonly List<MeshInstance3D> _meshes = new();
 
@@ -61,7 +63,8 @@ public sealed partial class AttachedCosmeticModel : Node3D
         Color? colormod = null,
         string name = "Cosmetic",
         Func<string, Md3Data?>? md3Loader = null,
-        Func<string, int, Node3D?>? modelLoader = null)
+        Func<string, int, Node3D?>? modelLoader = null,
+        bool glowOnly = false)
     {
         if (string.IsNullOrEmpty(modelPath))
             return null;
@@ -73,6 +76,7 @@ public sealed partial class AttachedCosmeticModel : Node3D
         var node = new AttachedCosmeticModel { Name = string.IsNullOrEmpty(name) ? "Cosmetic" : name };
         node._model = model;
         node._animator = animator;
+        node._glowOnly = glowOnly;
         model.Name = "Model";
         node.AddChild(model);
 
@@ -189,8 +193,17 @@ public sealed partial class AttachedCosmeticModel : Node3D
         if (_meshes.Count == 0)
             return;
 
-        // Player-skin path: the colormod instance-uniform (no-op where the shader has no such uniform).
-        ModelTint.SetColormod(_meshes, colormod);
+        if (_model is SpriteModel sprite)
+        {
+            sprite.ShowFrame(0, additive: false, colormod);
+            return;
+        }
+
+        // Model shaders: the colormod or glowmod instance-uniform (no-op where the shader has no such uniform).
+        if (_glowOnly)
+            ModelTint.SetGlowmod(_meshes, colormod);
+        else
+            ModelTint.SetColormod(_meshes, colormod);
 
         // Plain-MD3 fallback: multiply AlbedoColor on a per-surface StandardMaterial3D override.
         foreach (MeshInstance3D mi in _meshes)

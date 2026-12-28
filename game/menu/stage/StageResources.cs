@@ -35,13 +35,17 @@ public sealed partial class MenuStage
     private Task<Prepared>? StartPrepare(long buildEpoch) => _work = Track(ct => Prepare(buildEpoch, ct), cts => _prepareCts = cts);
 
     /// <summary>Run something on another thread that has to be over before the game quits. Null when it already does.</summary>
-    private Task<T>? Track<T>(Func<CancellationToken, T> run, Action<CancellationTokenSource>? started = null)
+    private Task<T>? Track<T>(Func<CancellationToken, T> run, Action<CancellationTokenSource>? started = null) =>
+        _released ? null : TrackWork(run, started);
+
+    /// <summary>The same for work that belongs to no scene.</summary>
+    internal static Task<T>? TrackWork<T>(Func<CancellationToken, T> run, Action<CancellationTokenSource>? started = null)
     {
         CancellationTokenSource cts;
         Task<T> work;
         lock (s_prepareGate)
         {
-            if (s_shuttingDown || _released)
+            if (s_shuttingDown)
                 return null;
             cts = new CancellationTokenSource();
             started?.Invoke(cts);
@@ -156,6 +160,14 @@ public sealed partial class MenuStage
         _owned.AddRange(all);
         _work = null;
         ClearCachedStageWorld();
+        // Evict standalone world textures already packed into WorldMegaBatch Texture2DArrays that have no
+        // remaining fallback/prop material references (cuts MenuStage VRAM while menu_stage_keep_warm=1).
+        if (_assets is not null && set.StageWorld?.MegaPlan is { AbsorbedTextureIds.Count: > 0 } plan)
+        {
+            (int count, long bytes) = _assets.Assets.ForgetUnreferencedAbsorbedTextures(plan.AbsorbedTextureIds);
+            if (count > 0)
+                GD.Print($"[MenuStage] evicted {count} megabatch-absorbed standalone textures (~{bytes / 1048576.0:0.0} MB VRAM)");
+        }
     }
 
     private static void CollectPrepared(Prepared set, HashSet<Resource> all)
@@ -188,15 +200,15 @@ public sealed partial class MenuStage
         foreach (AssetLoader loader in loaders) loader.ReleaseResources(all);
     }
 
-    private static void AddMesh(HashSet<Resource> all, Mesh? mesh)
+    internal static void AddMesh(HashSet<Resource> all, Mesh? mesh)
     {
-        if (mesh is null || PlayerModel.IsPlaceholder(mesh) || !all.Add(mesh)) return;
+        if (mesh is null || PlayerModel.IsPlaceholder(mesh) || WearCache.Owns(mesh) || !all.Add(mesh)) return;
         for (int s = 0; s < mesh.GetSurfaceCount(); s++) Add(all, mesh.SurfaceGetMaterial(s));
     }
 
     private static void Add(HashSet<Resource> all, Resource? r)
     {
-        if (r is not null && !PlayerModel.IsPlaceholder(r)) all.Add(r);
+        if (r is not null && !PlayerModel.IsPlaceholder(r) && !WearCache.Owns(r)) all.Add(r);
     }
 
     private static async void FreeLater(SceneTree tree, HashSet<Resource> all, Task<Prepared>? work, Task<HeroLoad>? hero, List<AssetLoader> loaders)
@@ -210,7 +222,7 @@ public sealed partial class MenuStage
     }
 
     /// <summary>Free resources a few at a time, so that no frame is late for it.</summary>
-    private static async Task<int> DisposeAll(SceneTree tree, HashSet<Resource> all)
+    internal static async Task<int> DisposeAll(SceneTree tree, HashSet<Resource> all)
     {
         // Dispose owners before the textures they reference (meshes/multimeshes -> materials/env -> textures/other)
         // so native RefCounted drops hit 0 deterministically without depending on HashSet iteration order.

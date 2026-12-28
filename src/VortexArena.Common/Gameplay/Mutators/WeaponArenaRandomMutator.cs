@@ -48,7 +48,7 @@ public sealed class WeaponArenaRandomMutator : MutatorBase
     // IsEnabled on g_weaponarena_random being set so the hooks aren't subscribed when it's a plain weapon arena.
     public override bool IsEnabled =>
         Api.Services is not null
-        && Api.Cvars.GetFloat("g_weaponarena") != 0f
+        && SpawnSystem.IsWeaponArena(Api.Cvars.GetString("g_weaponarena"))
         && Api.Cvars.GetFloat("g_weaponarena_random") != 0f;
 
     private HookHandler<MutatorHooks.SetStartItemsArgs>? _onSetStartItems;
@@ -79,7 +79,7 @@ public sealed class WeaponArenaRandomMutator : MutatorBase
     {
         if (Api.Services is null) return;
         // QC SetStartItems: g_weaponarena_random = g_weaponarena ? cvar("g_weaponarena_random") : 0.
-        RandomCount = Api.Cvars.GetFloat("g_weaponarena") != 0f
+        RandomCount = SpawnSystem.IsWeaponArena(Api.Cvars.GetString("g_weaponarena"))
             ? (int)Api.Cvars.GetFloat("g_weaponarena_random") : 0;
         WithBlaster = Api.Cvars.GetFloat("g_weaponarena_random_with_blaster") != 0f;
     }

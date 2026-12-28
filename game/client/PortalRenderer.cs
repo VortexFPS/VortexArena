@@ -357,7 +357,8 @@ public partial class PortalRenderer : Node3D
             return;
         _built = true;
 
-        if (DisplayServer.GetName() == "headless" || Api.Services is null || !PortalRenderEnabled())
+        // A caller that hands over its zones (legacy mode) needs no native game services.
+        if (DisplayServer.GetName() == "headless" || (Api.Services is null && mapZones is null) || !PortalRenderEnabled())
             return; // disabled → portal surfaces keep their placeholder material
 
         _gunsEnabled = true;
@@ -553,14 +554,14 @@ public partial class PortalRenderer : Node3D
         mat.SetShaderParameter(ParamPortalTex, vp.GetTexture());
         if (matchedZone?.IsGunPortal == true)
             mat.SetShaderParameter("gun_rim", PortalDiscRenderer.Tint(matchedZone));
+        if (fixedCamera is null && surface.HasMeta("wz_normal_map"))
+        {
+            mat.SetShaderParameter("wz_normal_map", surface.GetMeta("wz_normal_map"));
+            mat.SetShaderParameter("wz_scroll", surface.GetMeta("wz_scroll"));
+        }
         if (fixedCamera is null && t.Valid)
         {
             mat.SetShaderParameter(ParamHalfSize, new Vector2(halfR, halfU));
-            if (surface.HasMeta("wz_normal_map"))
-            {
-                mat.SetShaderParameter("wz_normal_map", surface.GetMeta("wz_normal_map"));
-                mat.SetShaderParameter("wz_scroll", surface.GetMeta("wz_scroll"));
-            }
             mat.SetShaderParameter(ParamWzCenter, Coords.ToGodot(surfOrigin));
             mat.SetShaderParameter(ParamWzRight, Coords.ToGodot(t.InRight));
             mat.SetShaderParameter(ParamWzUp, Coords.ToGodot(t.InUp));

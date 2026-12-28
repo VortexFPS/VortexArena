@@ -206,8 +206,7 @@ public sealed class FirstPersonView
 
     // --- bob / fall-bob / death-tilt state (cl_player.qc CSQCPlayer_ApplyBobbing / ApplyDeathTilt) ---
     private float _bob2Smooth;    // QC bob2_smooth: 1 while grounded, decays to 0 when airborne (smooths cl_bob2 out)
-    private float _bobfallSwing;  // QC bobfall_swing
-    private float _bobfallSpeed;  // QC bobfall_speed
+    private readonly JumpLandView _jumpLand = new(); // replaces QC bobfall_swing / bobfall_speed
     private float _deathTime = -1f; // QC death_time analogue: _viewTime when death began (-1 = alive)
     private bool _wasDead;          // previous-frame dead state, to detect the death edge for _deathTime
 
@@ -253,10 +252,35 @@ public sealed class FirstPersonView
             return;
 
         _lastDt = dt;
-        _viewTime += dt;
+        _lastSimDt = ClientRenderTime.ScaleDelta(dt);
+        _viewTime += _lastSimDt;
         UpdateZoom(dt);
+        UpdateJumpLand(st, dt);
         UpdateCamera(camera, st);
     }
+
+    /// <summary>
+    /// Advance the jump and landing motion of the view. Not in <see cref="ApplyBobbing"/>, which the glide
+    /// between first and third person calls too. It keeps still while dead or seated, and slows with the game.
+    /// </summary>
+    private void UpdateJumpLand(in ViewState st, float dt)
+    {
+        if (st.IsDead || InVehicle || st.GeneratorCamera is not null)
+        {
+            _jumpLand.Reset();
+            return;
+        }
+        QMath.AngleVectors(new NVec3(0f, st.ViewAnglesQuake.Y, 0f), out _, out NVec3 right, out _);
+        var settings = JumpLandView.Settings.FromCvars(Cvar("cl_bobfall", 0.05f), Cvar("cl_bobfallcycle", 3f),
+            Cvar("cl_bobfallminspeed", 200f));
+        _jumpLand.Step(new(st.VelocityQuake.Z, QMath.Dot(st.VelocityQuake, right), st.OnGround, st.JumpHeld),
+            settings, ClientRenderTime.ScaleDelta(dt));
+    }
+
+    private NVec3 JumpLandTilt() => new(_jumpLand.Tilt.X, 0f, _jumpLand.Tilt.Y);
+
+    /// <summary>The player was moved by a teleporter or portal: their change of speed is no jump or landing.</summary>
+    public void NotifyTeleported() => _jumpLand.Teleported();
 
     /// <summary>
     /// QC <c>View_InputEvent</c> / <c>ZoomScroll</c> (view.qc:450-485): the host calls this on a mousewheel
@@ -453,7 +477,7 @@ public sealed class FirstPersonView
                 _generatorViewOffset = VortexArena.Common.Framework.VecParse.TryParseFloats(offsetSetting, 3, out float[] values)
                     ? new NVec3(values[0], values[1], values[2]) : new NVec3(0, 0, 80);
             }
-            camQuake = ChaseCamera.ApplyEvent(generator.Origin, forward, _lastDt, ref _generatorChase,
+            camQuake = ChaseCamera.ApplyEvent(generator.Origin, forward, _lastSimDt, ref _generatorChase,
                 _generatorViewOffset, Cvar("cl_eventchase_generator_distance", 400f), ClientCvars);
         }
         else if (vehicleChase)
@@ -463,7 +487,7 @@ public sealed class FirstPersonView
             // Pull the camera back from the seated pivot along the view forward; ApplyVehicle owns the pivot lift +
             // smoothed distance + world box-trace (port of View_EventChase's vehicle branch) and mutates _eventChase.
             QMath.AngleVectors(viewAngles, out NVec3 forward, out _, out _);
-            camQuake = ChaseCamera.ApplyVehicle(st.OriginQuake, forward, _lastDt, ref _eventChase, ClientCvars);
+            camQuake = ChaseCamera.ApplyVehicle(st.OriginQuake, forward, _lastSimDt, ref _eventChase, ClientCvars);
         }
         else if (!eventChaseWanted && ApplyPlayerChase(st, eyeQuake, ref viewAngles, out camQuake, out chaseFrustum))
         {
@@ -485,12 +509,16 @@ public sealed class FirstPersonView
             // rendered view.
             ApplyDeathTilt(st, ref viewAngles);
             viewAngles.Z += CalcRoll(st);
+            NVec3 steadyAngles = viewAngles;
+            viewAngles += JumpLandTilt();
 
             // Eye position in Quake space; the event-chase camera pulls back from the RAW player origin (lifted by
             // cl_eventchase_viewoffset, not the eye) along -forward on death (or when the host forces third person).
             // Returns the eye in first-person. Uses the (unmodified) view forward for the pull-back direction.
             QMath.AngleVectors(viewAngles, out NVec3 efq, out _, out _);
             camQuake = ApplyEventChase(st, eyeQuake, efq);
+            if (ChaseActive)
+                viewAngles = steadyAngles;
 
             // QC cl_player.qc:570 `vieworg += view_punchvector` — the origin recoil kick is applied in the
             // NON-chase (first-person) branch only, so a pulled-back third-person/death cam is never jolted.
@@ -689,7 +717,8 @@ public sealed class FirstPersonView
     /// View bobbing — port of <c>CSQCPlayer_ApplyBobbing</c> (cl_player.qc:321-428): vertical bob (<c>cl_bob</c>),
     /// horizontal bob (<c>cl_bob2</c>) and fall-bob (<c>cl_bobfall</c>). The walk bobs are off by default
     /// (<c>cl_bob 0</c>, <c>cl_bob2 0</c>) but the fall-bob is ON in stock Xonotic (<c>cl_bobfall 0.05</c>,
-    /// xonotic-client.cfg:151) — the view dips and swings back up when you land from a jump. Adds the bob offset
+    /// xonotic-client.cfg:151). Base swings the view down and up again along half a sine; here
+    /// <see cref="JumpLandView"/> does it with a damped spring, and adds the jump. Adds the bob offset
     /// to the eye/render origin <paramref name="v"/> in Quake space. The <c>cl_bob_limit_heightcheck</c> trace
     /// path (default 0) is omitted.
     /// </summary>
@@ -758,23 +787,8 @@ public sealed class FirstPersonView
             v.Y += side * fwd.Y + front * right.Y;
         }
 
-        // fall bobbing: swing the view down and back up on landing. UNLIKE cl_bob/cl_bob2 this is ON by
-        // default — Base ships `cl_bobfall 0.05` in xonotic-client.cfg (the menu checkbox toggles 0.05/0).
-        float clBobfall = Cvar("cl_bobfall", 0.05f);
-        float bobfallcycle = Cvar("cl_bobfallcycle", 3f);
-        if (clBobfall != 0f && bobfallcycle != 0f)
-        {
-            if (!st.OnGround)
-            {
-                _bobfallSpeed = Mathf.Clamp(st.VelocityQuake.Z, -400f, 0f) * Mathf.Clamp(clBobfall, 0f, 0.1f);
-                _bobfallSwing = st.VelocityQuake.Z < -Cvar("cl_bobfallminspeed", 200f) ? 1f : 0f;
-            }
-            else
-            {
-                _bobfallSwing = Mathf.Max(0f, _bobfallSwing - bobfallcycle * (_lastDt > 0f ? _lastDt : 0.0166667f));
-                v.Z += Mathf.Sin(M_PI * _bobfallSwing) * _bobfallSpeed;
-            }
-        }
+        // The jump and landing motion (cl_bobfall): a spring advanced once a frame in UpdateJumpLand (already scaled by ClientRenderTime).
+        v.Z += _jumpLand.Offset;
 
         return v;
     }
@@ -822,7 +836,7 @@ public sealed class FirstPersonView
         // Delegate the pivot lift + smoothed pull-back box-trace to ChaseCamera.ApplyEvent (port of View_EventChase).
         // It reads the RAW player origin (lifts it by cl_eventchase_viewoffset itself — NOT the eye) and mutates the
         // run-latch / smoothed distance in _eventChase. dt comes from the latest UpdateView step.
-        float dt = _lastDt > 0f ? _lastDt : 0.0166667f;
+        float dt = _lastSimDt > 0f ? _lastSimDt : (_lastDt > 0f ? 0f : 0.0166667f * ClientRenderTime.Scale);
         return ChaseCamera.ApplyEvent(st.OriginQuake, forwardQuake, dt, ref _eventChase, clientCvars: ClientCvars);
     }
 
@@ -876,6 +890,7 @@ public sealed class FirstPersonView
             NVec3 tilted = eyeAngles;
             ApplyDeathTilt(st, ref tilted);
             viewAngles.Z += (tilted.Z - eyeAngles.Z + CalcRoll(st)) * inEye;
+            viewAngles += JumpLandTilt() * inEye;
             NVec3 eyeMotion = st.PunchOriginQuake + ApplyBobbing(st, eyeQuake, eyeAngles) - eyeQuake;
             camQuake += eyeMotion * inEye;
         }
@@ -887,6 +902,7 @@ public sealed class FirstPersonView
 
     // The dt of the latest UpdateView, so ApplyEventChase advances the smoothed distance against the same step.
     private float _lastDt;
+    private float _lastSimDt;
 
     // QC View_Lock freeze_org / freeze_ang (view.qc:641): the captured render origin/angles cl_lockview pins the
     // view to. Continuously refreshed while the lock is off so it engages from the live view; held while on.

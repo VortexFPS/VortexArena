@@ -155,7 +155,8 @@ Prebuilt releases cover Windows x86_64, Linux x86_64, and macOS universal. `ppc6
 
 - **Shipped core content:** Committed under `data/` (`core.pk3dir`, `music.pk3dir`, fonts, `decor/`, `licenses/`).
 - **Compiled maps:** 31 lockfile-pinned `.pk3` packs (`data/maps.lock.json`, published from [VortexMaps](https://github.com/VortexFPS/VortexMaps)), downloaded into `data/maps/` by `./vx maps` (or `python tools/data/fetch-maps.py`). Use `--only stormkeep` for a minimal single-map smoke setup, or `--rebuild` with the `maps-src` submodule initialized.
-- **Writable user directory:** `~/XonData/` (`game/UserPaths.cs`) stores `config.cfg`, `settings.cfg`, `favorites.cfg`, `bans.cfg`, `console_history.txt`, `logs/`, `modcache/`, and `modcompiled/`. Override with the `VORTEX_USERDIR` environment variable (recommended for isolated test/CI runs).
+- **Writable user directory:** `~/XonData/` (`game/UserPaths.cs`) stores `config.cfg`, `settings.cfg`, `favorites.cfg`, `bans.cfg`, `console_history.txt`, `logs/` (FrameProfiler session logs and quiet hitch JSONL logs `hitches-latest.jsonl` / `hitches-latest-summary.json`), `screenshots/`, `modcache/`, and `modcompiled/`. Override with the `VORTEX_USERDIR` environment variable (recommended for isolated test/CI runs).
+- **Screenshots & screenshot comments (`~/XonData/screenshots/`):** Pressing `F12` or running `screenshot` saves the frame to `~/XonData/screenshots/` (or `$VORTEX_USERDIR/screenshots/`). When developer cvar `screenshotcomments 1` is enabled (also toggleable under **Settings → Developer → Screenshot comments prompt**), a lightweight comment overlay opens *after* the frame is saved and writes your note to a paired `<screenshot_basename>.txt` file right next to the image (including UTC timestamp, map/gametype, and player position/angles when in a match). When referencing screenshot comments during debugging, inspect the `.txt` files paired with the screenshots in `~/XonData/screenshots/`.
 - **User custom content (`~/XonData/data/`):** Mounted above shipped `data/`. Drop custom `.pk3` map packs into `~/XonData/data/maps/` and run `fs_rescan` in the console to pick them up without restarting. Because the user directory outranks shipped content, packs placed here can intentionally override core assets.
 
 ---
@@ -179,6 +180,7 @@ Prebuilt releases cover Windows x86_64, Linux x86_64, and macOS universal. `ppc6
 | `+<command> [args]` | Execute a console command at boot (runs last; e.g. `+toggleconsole`, `+exec test.cfg`) |
 | `--fx-demo shockwave_attack` | Preview the native Compression pulse along the aim line on a local map. The separate Shockwave weapon is reserved for future use. |
 | `--screenshot <path>` | Capture a windowed frame PNG after settling (`--screenshot-frames N`, default 90) and quit |
+| `--capture-map-media <map> --capture-out <dir>` | Take the map's 1080p preview and its minimap, then quit; `--capture-preview` or `--capture-minimap` takes only one. For many maps use `tools/capture-map-media.py` (see [MAP-MEDIA-PIPELINE.md](MAP-MEDIA-PIPELINE.md)) |
 | `--observe "<x y z> [yaw pitch]"` | Pin an observer camera in Quake coordinates (optionally pair with `--look-at "<x y z>"`) |
 | `--check-models` | Build every shipped `.md3`, list any that would draw nothing, and exit (0 = all fine). Works headless; `ci/ci.sh` runs it |
 | `--model <name>` | Open the player-model viewer on `models/player/<name>.iqm` |
@@ -197,6 +199,12 @@ Prebuilt releases cover Windows x86_64, Linux x86_64, and macOS universal. `ppc6
 | `cl_menu_stage_quality` | The battle scene behind the menu: `0` still pictures, `1` low, `2` medium (default), `3` high |
 | `menu_stage_keep_warm` | `1` (default) keeps that scene in memory during a match, paused, so the menu is there at once when the match ends. `0` frees its video memory (about half a gigabyte at medium quality) and loads it again afterwards |
 | `cl_menu_maxfps` | The highest frame rate while that scene is up: `120` by default, `0` for no limit of its own. `cl_maxfps` applies as well, and a match is not affected |
+
+### The loading screen
+
+`cl_loading_style` (**Settings → HUD → While a match loads**) picks how it looks: `0` a banner with the match over a darkened picture of the map (the default), `1` the clear picture with the match in the corners and a thin bar on the bottom edge.
+
+The picture is the first of these that exists (jpg, png, tga or dds): `maps/previews/<map>`, `maps/<map>_preview`, `maps/<map>`, `levelshots/<map>`. The first two are for large 16:9 pictures. A square one is taken for a squeezed wide screenshot, as Xonotic ships them, and stretched back to 16:9. The list is in `src/VortexArena.Common/Loading/MapPreview.cs`.
 
 ### Gamepad
 

@@ -47,8 +47,8 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
     private Control _root = null!, _pageHost = null!, _chrome = null!;
     private VxHints _hints = null!;
     private readonly List<VxItem> _tabItems = new(), _subItems = new();
-    private Control? _overlay, _popup;
-    private Control? _focusBefore, _popupFocusBefore;
+    private Control? _overlay, _confirmOverlay, _popup;
+    private Control? _focusBefore, _confirmFocusBefore, _popupFocusBefore;
     private Func<bool>? _overlayEscape;
     private Action? _overlayOnClose;
     private MenuStage? _stage;
@@ -205,6 +205,9 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
         _root.AddChild(_pageHost);
         _chrome = new Control { Name = "Bars", MouseFilter = MouseFilterEnum.Ignore }.At(0f, 0f, 0f, 0f);
         _root.AddChild(_chrome);
+        _match = NowMatch();
+        _pageHost.OffsetTop = Vx.F(MatchBarFor(_page));
+        BuildMatchBar();                    // under the active tab, which hangs over it
 
         // ---- the top bar
         var top = new Panel { MouseFilter = MouseFilterEnum.Stop }.At(0f, 0f, 0f, null, h: TopBar);
@@ -250,6 +253,112 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
         bottom.AddChild(_hints = new VxHints(this).At(48f, 0f, 48f, 0f));
         BuildSubTabs();
         _chrome.Visible = !Alone(_page);
+    }
+
+    // ---- the match bar: what runs behind the menu, and the way back or out
+
+    private MatchBarState _match = MatchBarState.Hidden;
+    private VxItem? _matchText;
+    private double _matchLook;
+
+    /// <summary>How many design units lower this page begins because of the match bar. 0 without a match.</summary>
+    public float MatchBarFor(VxPage? page) => MatchBarState.HeightFor(_match.Visible, Alone(page));
+
+    private static MatchBarState NowMatch()
+    {
+        if (!InMatch) return MatchBarState.Hidden;
+        MatchSnapshot? match = MenuCommand.Match?.Invoke();
+        return MatchBarState.For(true, false, match, VxServers.ModeShort(match?.Gametype ?? ""), VxServers.MapTitle(match?.Map ?? ""), Localization.Tr);
+    }
+
+    /// <summary>The match goes on behind the menu: its clock and scores move, and it can begin or end.</summary>
+    private void WatchMatch(double delta)
+    {
+        if (!IsVisibleInTree() || ((_matchLook += delta) < 0.25 && _match.Visible == InMatch)) return;
+        _matchLook = 0;
+        MatchBarState now = NowMatch();
+        if (now.Visible != _match.Visible) { Rebuild(); return; }
+        _match = now;
+        _matchText?.QueueRedraw();
+    }
+
+    private void BuildMatchBar()
+    {
+        _matchText = null;
+        if (!_match.Visible) return;
+        const float high = MatchBarState.BarHeight;
+        var bar = new Panel { Name = "MatchBar", MouseFilter = MouseFilterEnum.Stop }.At(0f, TopBar, 0f, null, h: high);
+        bar.AddThemeStyleboxOverride("panel", new CutBox { Fill = Vx.A(Vx.Ink.Lerp(Vx.Blue, 0.2f), 0.8f), Under = Vx.A(Vx.Blue, 0.6f) });
+        _chrome.AddChild(bar);
+        _matchText = new VxItem(0f, high, PaintMatch) { FocusMode = FocusModeEnum.None, MouseFilter = MouseFilterEnum.Ignore, SizeFlagsHorizontal = SizeFlags.ExpandFill };
+        bar.AddChild(Vx.Row(12f, _matchText,
+            MatchPill("Resume", () => Menu?.RequestResume(), leave: false),
+            // The same way out as in the quick menu, at once and for either kind of match.
+            MatchPill("Leave match", () => Menu?.RequestDisconnect(), leave: true)).At(48f, 0f, 48f, null, h: high));
+    }
+
+    private void PaintMatch(VxItem x)
+    {
+        MatchBarState at = _match;
+        float left = Vx.F(8), cy = Mathf.Round(x.Size.Y * 0.5f), end = x.Size.X - Vx.F(16);
+        x.DrawCircle(new Vector2(left, cy), Vx.F(6), at.Tone switch { MatchBarTone.Recording => Vx.Cyan, MatchBarTone.Watching => Vx.Amber, _ => Vx.Green }, true, -1f, true);
+        left += Vx.F(24);
+        if (MenuCommand.MatchInfo?.Invoke().Gametype is { Length: > 0 } mode && Vx.ModeIcon(mode) is { } icon)
+        {
+            x.Icon(icon, left, cy, 32f, Vx.Frost);
+            left += Vx.F(32 + 14);
+        }
+        // The teams keep their place on the right of the text; what is long is shortened before them.
+        float teams = 0f;
+        foreach (MatchBarTeam t in at.Teams) teams += Vx.Width(t.Text, Vx.Face.Bold, 21f) + Vx.F(20);
+        if (teams > 0f) teams += Vx.F(22);
+        float room = Mathf.Max(0f, end - teams - left);
+        void Word(string text, Vx.Face face, float size, Color color, float gap)
+        {
+            if (text.Length == 0 || room <= Vx.F(24)) return;
+            float w = Mathf.Min(Vx.Width(text, face, size), room);
+            x.Put(left, cy, text, face, size, color, w + 1f);
+            left += w + Vx.F(gap);
+            room -= w + Vx.F(gap);
+        }
+        Word(at.Lead, Vx.Face.Semi, 21f, Vx.ChipText, 9f);
+        Word(at.Title, Vx.Face.Bold, 23f, Vx.White, 12f);
+        Word(at.Details, Vx.Face.Semi, 20f, Vx.ChipText, 0f);
+        if (teams <= 0f || left + teams > end + Vx.F(24)) return;
+        left += Vx.F(20);
+        x.DrawRect(new Rect2(Mathf.Round(left), cy - Vx.F(14), Vx.L(1), Vx.F(28)), Vx.Light(0.3f));
+        left += Vx.F(20);
+        foreach (MatchBarTeam t in at.Teams)
+            left += x.Put(left, cy, t.Text, Vx.Face.Bold, 21f, VxPaint.TeamTone(t.Id)) + Vx.F(20);
+    }
+
+    /// <summary>A button of the match bar. Leaving is dark red with a light edge, so that it is never taken for the way back.</summary>
+    private static VxItem MatchPill(string text, Action press, bool leave)
+    {
+        string label = Localization.Tr(text);
+        float arrow = leave ? 0f : 24f;
+        return new VxItem(0f, 46f, x =>
+        {
+            float cut = Vx.F(11), cy = x.Size.Y * 0.5f;
+            Rid rid = x.GetCanvasItem();
+            if (leave)
+            {
+                Vx.Cut(rid, x.Box, Vx.Red, cut);
+                Color fill = new Color(Vx.Ink, 1f).Lerp(Vx.Red, x.Down ? 0.55f : x.Hot ? 0.42f : 0.2f);
+                Vx.Cut(rid, x.Box.Grow(-Vx.L(2)), fill, cut);
+                x.Put(0f, cy, label, Vx.Face.Display, 19f, x.Hot ? Vx.White : Vx.Red.Lightened(0.25f), x.Size.X, 0);
+                return;
+            }
+            Color blue = x.Hot ? Vx.Blue.Lightened(0.18f) : Vx.Blue;
+            Vx.Cut(rid, x.Box, x.Down ? blue.Darkened(0.15f) : blue, cut);
+            float left = (x.Size.X - Vx.Width(label, Vx.Face.Display, 19f) - Vx.F(arrow)) * 0.5f, r = Vx.F(8);
+            x.DrawColoredPolygon(new[] { new Vector2(left, cy - r), new Vector2(left + r * 1.6f, cy), new Vector2(left, cy + r) }, Vx.OnBlue);
+            x.Put(left + Vx.F(arrow), cy, label, Vx.Face.Display, 19f, Vx.OnBlue);
+        }, press)
+        {
+            CustomMinimumSize = new Vector2(Vx.Width(label, Vx.Face.Display, 19f) + Vx.F(arrow + 48f), Vx.F(46)),
+            SizeFlagsVertical = SizeFlags.ShrinkCenter,
+        };
     }
 
     private Control _profile = null!;
@@ -314,6 +423,9 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
         if (_tab < 0 || _page is SettingsPage || Tabs[_tab].Pages.Length < 2)
             return;
         var bar = new Panel { Name = "SubBar", MouseFilter = MouseFilterEnum.Stop }.At(0f, TopBar, 0f, null, h: SubBar);
+        // Moved by the rounded height, as the page is, so that no line of the match shows between them.
+        bar.OffsetTop += Vx.F(MatchBarFor(_page));
+        bar.OffsetBottom += Vx.F(MatchBarFor(_page));
         bar.AddThemeStyleboxOverride("panel", new CutBox { Fill = Vx.Side });
         _chrome.AddChild(bar);
         _chrome.MoveChild(bar, 0);          // under the active tab, which hangs over it
@@ -506,6 +618,7 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
         _page = page;
         SyncStage();
         page.Host = this;
+        _pageHost.OffsetTop = Vx.F(MatchBarFor(page));
         page.At(0f, 0f, 0f, 0f);
         _pageHost.AddChild(page);
         page.EnsureBuilt();
@@ -575,7 +688,7 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
     }
 
     /// <summary>True while key presses are meant for this page: nothing is open over it and the menu is in front.</summary>
-    public bool Listening(VxPage page) => ReferenceEquals(page, _page) && _overlay is null && _popup is null && OnTop && IsVisibleInTree() && !VortexArena.Game.Console.ConsoleState.IsOpen;
+    public bool Listening(VxPage page) => ReferenceEquals(page, _page) && _overlay is null && _confirmOverlay is null && _popup is null && OnTop && IsVisibleInTree() && !VortexArena.Game.Console.ConsoleState.IsOpen;
 
     private bool OnTop => Menu is null || ReferenceEquals(Menu.Current, this);
 
@@ -600,7 +713,8 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
         // An open list or prompt owns Escape, both halves of it: in a match the shell acts on the release.
         if (e is InputEventKey { Keycode: Key.Escape, Echo: false } esc)
         {
-            if (esc.Pressed && _popup is not null) { ClosePopup(); _swallowEscape = true; GetViewport().SetInputAsHandled(); }
+            if (esc.Pressed && _confirmOverlay is not null) { CloseConfirmOverlay(); _swallowEscape = true; GetViewport().SetInputAsHandled(); }
+            else if (esc.Pressed && _popup is not null) { ClosePopup(); _swallowEscape = true; GetViewport().SetInputAsHandled(); }
             else if (esc.Pressed && _overlay is not null)
             {
                 if (_overlayEscape?.Invoke() != true) CloseOverlay();
@@ -611,7 +725,7 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
             else if (esc.Pressed && InMatch && _page is ProfilePage && !VortexArena.Game.Console.ConsoleState.IsOpen && _page.Back()) { _swallowEscape = true; GetViewport().SetInputAsHandled(); }
             else if (!esc.Pressed && _swallowEscape) { _swallowEscape = false; GetViewport().SetInputAsHandled(); }
         }
-        if (OnTitle && _overlay is null && _popup is null && e is (InputEventKey { Pressed: true, Echo: false } or InputEventMouseButton { Pressed: true } or InputEventJoypadButton { Pressed: true }))
+        if (OnTitle && _overlay is null && _confirmOverlay is null && _popup is null && e is (InputEventKey { Pressed: true, Echo: false } or InputEventMouseButton { Pressed: true } or InputEventJoypadButton { Pressed: true }))
         {
             if (VortexArena.Game.Console.ConsoleState.IsOpen) return;
             if (e is InputEventKey { Keycode: Key.Escape or Key.Quoteleft or Key.Print or Key.Alt or Key.Meta or Key.F12 }) return;
@@ -631,7 +745,7 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
             Menu.Pop();
             return;
         }
-        if (!OnTop || !IsVisibleInTree() || _overlay is not null || _popup is not null)
+        if (!OnTop || !IsVisibleInTree() || _overlay is not null || _confirmOverlay is not null || _popup is not null)
             return;
         int tab = 0, page = 0;
         if (e is InputEventKey { Pressed: true, Echo: false } k)
@@ -668,6 +782,7 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
     /// <summary>Escape: out of whatever the page has open, then to Home, then the question whether to quit.</summary>
     public void Back()
     {
+        if (_confirmOverlay is not null) { CloseConfirmOverlay(); return; }
         if (_popup is not null) { ClosePopup(); return; }
         if (_overlay is not null)
         {
@@ -771,9 +886,96 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
         panel.Body.AddChild(new VxCheck("Don't show this again", !again, on => VxServers.Save("cl_startup_disclaimer", on ? "0" : "1")) { SizeFlagsHorizontal = SizeFlags.ShrinkBegin });
         var ok = new VxButton("Continue", VxButton.Kind.Primary, 2, () => { CloseOverlay(); MenuState.SaveUserConfig(); }, 180f);
         panel.Body.AddChild(Vx.Pad(Vx.Row(12f, ok,
-            new VxButton("Report a problem", VxButton.Kind.Plain, 2, () => OS.ShellOpen("https://discord.gg/HnK4KfuQ2q")) { TooltipText = Localization.Tr("Opens the support Discord in your web browser") },
-            new VxButton("Community Discord", VxButton.Kind.Plain, 2, () => OS.ShellOpen("https://discord.gg/BVHvsefBqp")) { TooltipText = Localization.Tr("Opens the community Discord in your web browser") }), 0f, 8f, 0f, 0f));
+            new VxButton("Report a problem", VxButton.Kind.Plain, 2, () => ConfirmExternalLink("https://discord.gg/HnK4KfuQ2q")) { TooltipText = Localization.Tr("Opens the support Discord in your web browser") },
+            new VxButton("Community Discord", VxButton.Kind.Plain, 2, () => ConfirmExternalLink("https://discord.gg/BVHvsefBqp")) { TooltipText = Localization.Tr("Opens the community Discord in your web browser") }), 0f, 8f, 0f, 0f));
         Overlay(panel, ok);
+    }
+
+    /// <summary>
+    /// Confirm before opening an external web URL in the OS browser. Stacks above any active page or
+    /// overlay (such as Licenses or the Development release notice) so Cancel or Escape returns cleanly
+    /// without losing the underlying overlay.
+    /// </summary>
+    public void ConfirmExternalLink(string? url, Action<string>? open = null)
+    {
+        if (ExternalLinkGuard.CreatePrompt(url) is not { } prompt)
+        {
+            if (!string.IsNullOrWhiteSpace(url))
+                Log.Warn($"[menu] refused to open non-web external link: {url}");
+            return;
+        }
+        Action<string> opener = open ?? OpenExternalUrl;
+
+        CloseConfirmOverlay();
+        _confirmFocusBefore = GetViewport().GuiGetFocusOwner();
+
+        var panel = new VxPanel(gap: 16f, fill: Vx.Solid);
+        panel.Body.AddChild(Vx.T(prompt.Title, Vx.Face.Display, 27f));
+        Label body = Vx.T(prompt.Body, Vx.Face.Body, 18f, Vx.ChipText, wrap: true);
+        body.CustomMinimumSize = new Vector2(Vx.F(560), 0f);
+        panel.Body.AddChild(body);
+
+        var urlBox = new LineEdit
+        {
+            Text = prompt.Url,
+            Editable = false,
+            SelectingEnabled = true,
+            CaretBlink = false,
+            CaretColumn = 0,
+            CustomMinimumSize = new Vector2(Vx.F(560), Vx.F(42)),
+            SizeFlagsHorizontal = SizeFlags.ExpandFill,
+        };
+        urlBox.AddThemeFontOverride("font", Vx.Get(Vx.Face.Medium));
+        urlBox.AddThemeFontSizeOverride("font_size", Vx.Fs(17f));
+        urlBox.AddThemeColorOverride("font_uneditable_color", Vx.Frost);
+        urlBox.AddThemeColorOverride("selection_color", Vx.A(Vx.Blue, 0.45f));
+        var boxStyle = new StyleBoxFlat
+        {
+            BgColor = Vx.Ink,
+            BorderColor = Vx.Light(0.22f),
+            BorderWidthTop = 1,
+            BorderWidthBottom = 1,
+            BorderWidthLeft = 1,
+            BorderWidthRight = 1,
+            ContentMarginLeft = Vx.F(12),
+            ContentMarginRight = Vx.F(12),
+            ContentMarginTop = Vx.F(6),
+            ContentMarginBottom = Vx.F(6),
+        };
+        urlBox.AddThemeStyleboxOverride("read_only", boxStyle);
+        urlBox.AddThemeStyleboxOverride("normal", boxStyle);
+        urlBox.AddThemeStyleboxOverride("focus", boxStyle);
+        panel.Body.AddChild(urlBox);
+
+        var openBtn = new VxButton(prompt.OpenLabel, VxButton.Kind.Primary, 2, () => { CloseConfirmOverlay(); opener(prompt.Url); }, 160f);
+        var cancelBtn = new VxButton(prompt.CancelLabel, VxButton.Kind.Plain, 2, CloseConfirmOverlay, 160f);
+        panel.Body.AddChild(Vx.Pad(Vx.Row(12f, openBtn, cancelBtn), 0f, 8f, 0f, 0f));
+
+        _root.AddChild(_confirmOverlay = Veil(panel));
+        Callable.From(() => { if (IsInstanceValid(cancelBtn)) cancelBtn.GrabFocus(); }).CallDeferred();
+    }
+
+    public void CloseConfirmOverlay()
+    {
+        if (_confirmOverlay is null) return;
+        _confirmOverlay.QueueFree();
+        _confirmOverlay = null;
+        if (Vx.KeyNav && _confirmFocusBefore is not null && IsInstanceValid(_confirmFocusBefore) && _confirmFocusBefore.IsVisibleInTree())
+            _confirmFocusBefore.GrabFocus();
+        _confirmFocusBefore = null;
+    }
+
+    internal static void OpenExternalUrl(string url)
+    {
+        if (Array.IndexOf(OS.GetCmdlineArgs(), "--menu-script") >= 0)
+        {
+            GD.Print($"[menu] external link to open: {url}");
+            return;
+        }
+        Log.Info($"[menu] opening {url}");
+        Error err = OS.ShellOpen(url);
+        if (err != Error.Ok)
+            Log.Warn($"[menu] could not open {url} ({err}) — copy the address from the dialog instead.");
     }
 
     private void PopupClosed()
@@ -801,6 +1003,7 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
 
     public void CloseOverlay()
     {
+        CloseConfirmOverlay();
         ClosePopup();
         if (_overlay is null) return;
         Action? onClose = _overlayOnClose;
@@ -835,6 +1038,7 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
             if (System.Diagnostics.Stopwatch.GetTimestamp() >= picDeadline)
                 break;
         }
+        WatchMatch(delta);
         _page?.Tick(delta);
         _hints.Tick();
     }
@@ -851,6 +1055,7 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
             return;
         }
         _stage = null;
+        if (_page is ForgePage) Preview?.Clear();
         // The Player Forge has a stage of its own, and leads straight back.
         MenuStageHost.Hide(this, shown ? StageEvent.Covered : StageEvent.Away);
     }
@@ -870,6 +1075,19 @@ public sealed partial class VortexMenu : MenuScreen, INexposeeDialog, ISelfFrame
     public bool HasScene => _stage is not null;
     /// <summary>The scene behind the page, for pages that direct the player in it. Null in a match.</summary>
     public MenuStage? Stage => IsInstanceValid(_stage) && MenuStageHost.Serves(this) ? _stage : null;
+
+    private HeroPreview? _preview;
+    /// <summary>The player in a studio of their own, if a page has asked for it while a match is on.</summary>
+    internal HeroPreview? Preview => IsInstanceValid(_preview) && _preview!.IsInsideTree() ? _preview : null;
+
+    /// <summary>The scene is put away during a match: get the studio that takes its place, which this menu then keeps, with
+    /// the models in it, until it closes. Null when the scene is there or nothing can be drawn.</summary>
+    internal HeroPreview? OpenPreview()
+    {
+        if (Stage is not null || !InMatch || !HeroPreview.Possible || !IsInsideTree()) return null;
+        if (Preview is null) AddChild(_preview = new HeroPreview());
+        return _preview;
+    }
 
     /// <summary>What lies between the scene and the page: a gentle shade, or over a match a wash dark enough to read on.</summary>
     private sealed partial class Wash : Control
@@ -908,6 +1126,14 @@ public sealed partial class VxHints : Control
             foreach ((string key, string text) in _keys)
                 if ((PadName(key) ?? (key == _menu.CurrentPage?.PadKey(0) ? BindHints.Label("X360_X") : key == _menu.CurrentPage?.PadKey(1) ? BindHints.Label("X360_Y") : null)) is { } name) pad.Add((name, text));
             _keys = pad;
+        }
+        else if (MenuCommand.InMatch?.Invoke() == true)
+        {
+            // In a match the shell has Escape, and it leads back there from every page.
+            var keys = new List<(string, string)>(_keys);
+            for (int i = 0; i < keys.Count; i++)
+                if (keys[i] is ("Esc", "Home" or "Quit")) keys[i] = ("Esc", "Back to the match");
+            _keys = keys;
         }
         QueueRedraw();
     }
@@ -1014,7 +1240,8 @@ public abstract partial class VxPage : Control
     protected static float Bottom => VortexMenu.BottomBar + Inset;
     /// <summary>The page's width in design units.</summary>
     protected float Wide => Host.Window.X / Vx.S;
-    protected float High => Host.Window.Y / Vx.S;
+    /// <summary>The page's height, without the match bar when there is one: the page begins below it.</summary>
+    protected float High => Host.Window.Y / Vx.S - Host.MatchBarFor(this);
 
     /// <summary>Where something this wide starts when it stands in the middle of the page.</summary>
     protected float Mid(float w) => Mathf.Max(0f, Mathf.Round((Wide - w) * 0.5f));

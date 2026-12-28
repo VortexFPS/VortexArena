@@ -215,7 +215,10 @@ public sealed class ClientManager
         // Build the player edict through the engine entity table so it gets a slot/index, then re-tag it as
         // a Player (the table's Spawn() yields a bare Entity; in this port a client IS a Player subclass, so
         // we construct the Player and register it into the same dense list the table manages).
-        Player p = new() { NetName = netName ?? (isBot ? "bot" : "player"), PersistentId = persistentId };
+        string resolvedName = isBot
+            ? (string.IsNullOrWhiteSpace(netName) ? "bot" : netName)
+            : PlayerNamePolicy.EnsureValid(netName, fallback: PlayerNamePolicy.DefaultFallbackName);
+        Player p = new() { NetName = resolvedName, PersistentId = persistentId };
         p.PlayerId = _nextPlayerId++;        // QC .playerid: a per-match unique id for the event log / stats
         p.NetAddress = isBot ? "bot" : netAddress ?? "";
         RegisterEntity(p);
@@ -822,6 +825,7 @@ public sealed class ClientManager
         spectator.SetResourceExplicit(ResourceType.Rockets, target.GetResource(ResourceType.Rockets));
         spectator.SetResourceExplicit(ResourceType.Cells, target.GetResource(ResourceType.Cells));
         spectator.SetResourceExplicit(ResourceType.Fuel, target.GetResource(ResourceType.Fuel));
+        spectator.Items = target.Items; // QC client.qc:1800 this.items = spectatee.items (IT_UNLIMITED_AMMO, jetpack, etc.)
         spectator.ActiveWeaponId = target.ActiveWeaponId;
         spectator.SwitchWeaponId = target.SwitchWeaponId;
         spectator.OwnedWeaponSet = target.OwnedWeaponSet;   // WepSet is a bit-struct — plain value copy

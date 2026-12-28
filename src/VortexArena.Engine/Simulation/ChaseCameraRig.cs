@@ -369,6 +369,52 @@ public static class ChaseAim
     }
 
     /// <summary>
+    /// Choose the single world-space impact point that moves the primary crosshair in third-person mode,
+    /// or <c>null</c> when the primary crosshair should remain centered on screen. In converged shoulder mode,
+    /// an obstructed shot moves the primary crosshair to the blocking wall instead of drawing a secondary marker.
+    /// </summary>
+    public static Vector3? ResolveCrosshairWorldPoint(
+        bool converged,
+        bool projectClassicChase,
+        Vector3? classicImpact,
+        Vector3? muzzleBlockedWall)
+    {
+        if (projectClassicChase && !converged)
+            return classicImpact;
+        if (converged && muzzleBlockedWall is { } wall)
+            return wall;
+        return null;
+    }
+
+    /// <summary>
+    /// Frame-rate-independent exponential smoothing for the primary crosshair's 2D screen offset from viewport
+    /// center. Snaps cleanly to <paramref name="target"/> once within <paramref name="snapEpsilon"/> pixels so
+    /// settled crosshairs stop dirtied redraws and have zero subpixel jitter.
+    /// </summary>
+    public static Vector2 SmoothCrosshairOffset(
+        Vector2 current,
+        Vector2 target,
+        float dt,
+        float rate = 22f,
+        float snapEpsilon = 0.25f)
+    {
+        if (!float.IsFinite(target.X) || !float.IsFinite(target.Y))
+            return Vector2.Zero;
+        if (!float.IsFinite(current.X) || !float.IsFinite(current.Y) || dt <= 0f || rate <= 0f)
+            return target;
+
+        Vector2 delta = target - current;
+        if (delta.LengthSquared() <= snapEpsilon * snapEpsilon)
+            return target;
+
+        float alpha = 1f - MathF.Exp(-rate * dt);
+        Vector2 next = current + delta * alpha;
+        if ((target - next).LengthSquared() <= snapEpsilon * snapEpsilon)
+            return target;
+        return next;
+    }
+
+    /// <summary>
     /// Trace an aim ray from <paramref name="start"/> along <paramref name="forward"/> for up to
     /// <paramref name="range"/> units against world geometry (<paramref name="trace"/>) and
     /// <paramref name="enemies"/>, traversing linked warpzones in <paramref name="warpzones"/> up to

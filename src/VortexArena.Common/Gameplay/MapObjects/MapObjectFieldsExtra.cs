@@ -164,8 +164,14 @@ namespace VortexArena.Common.Gameplay
             // --- effect / emitter keys ---
             if (fields.TryGetValue("mdl", out string? mdl)) e.Mdl = mdl;
             if (TryF(fields, "impulse", out float imp)) e.Impulse = imp;
-            if (e.ClassName == "trigger_magicear" && TryF(fields, "radius", out float earRadius))
-                e.ImpulseRadius = Nonnegative(earRadius);
+            if (e.ClassName is "trigger_magicear" or "trigger_impulse" && TryF(fields, "radius", out float triggerRadius))
+                e.ImpulseRadius = Nonnegative(triggerRadius);
+            // trigger_gravity / entity gravity multiplier (worldspawn uses "gravity" for sv_gravity, not Entity.Gravity).
+            if (e.ClassName != "worldspawn" && TryF(fields, "gravity", out float grav))
+                e.Gravity = grav;
+            // trigger_impulse strength + radial falloff mode (FALLOFF_NO/LINEAR/LINEAR_INV).
+            if (TryF(fields, "strength", out float strength)) e.Strength = strength;
+            if (TryF(fields, "falloff", out float falloff)) e.Falloff = (int)falloff;
             if (TryF(fields, "waterlevel", out float wl)) e.ParticleJitter = wl;
             if (TryF(fields, "count", out float cntF))
             {

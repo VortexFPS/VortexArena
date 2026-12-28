@@ -146,7 +146,7 @@ public partial class AmmoPanel : HudPanel
         int shells = AmmoInt(ResourceType.Shells), bullets = AmmoInt(ResourceType.Bullets),
             rockets = AmmoInt(ResourceType.Rockets), cells = AmmoInt(ResourceType.Cells), fuel = AmmoInt(ResourceType.Fuel);
         int current = (int)ActiveAmmoType();
-        bool infinite = Player.UnlimitedAmmo;
+        bool infinite = Player.UnlimitedAmmo || (Player.Items & (int)ItemFlag.UnlimitedAmmo) != 0;
         bool onlyCurrent = OnlyCurrent || CvarBool("onlycurrent");
         bool hideUnavailable = CvarBool("hide_unavailable");
         bool fuelItem = HasFuelItem();
@@ -183,7 +183,7 @@ public partial class AmmoPanel : HudPanel
         if (Player.GetResource(ResourceType.Health) <= 0f) return; // QC hide_ondeath
 
         ResourceType current = ActiveAmmoType();
-        bool infinite = Player.UnlimitedAmmo; // QC STAT(ITEMS) & IT_UNLIMITED_AMMO
+        bool infinite = Player.UnlimitedAmmo || (Player.Items & (int)ItemFlag.UnlimitedAmmo) != 0; // QC STAT(ITEMS) & IT_UNLIMITED_AMMO
         bool onlyCurrent = OnlyCurrent || CvarBool("onlycurrent");
         bool hideUnavailable = CvarBool("hide_unavailable");
 
@@ -348,7 +348,7 @@ public partial class AmmoPanel : HudPanel
         }
 
         // QC shadowed = empty, non-current, non-infinite → black icon at reduced alpha.
-        bool isShadowed = ammo <= 0 && !isCurrent && !isInfinite;
+        bool isShadowed = AmmoWeaponsHudHelper.IsAmmoPoolShadowed(ammo, isCurrent, isInfinite);
 
         Color iconColor = isShadowed ? new Color(0f, 0f, 0f) : new Color(1f, 1f, 1f);
 
@@ -377,7 +377,7 @@ public partial class AmmoPanel : HudPanel
         }
 
         // --- optional progressbar (QC hud_panel_ammo_progressbar) ---
-        if (ammo > 0 && CvarBool("progressbar"))
+        if (AmmoWeaponsHudHelper.ShouldDrawAmmoProgressBar(ammo, isInfinite, CvarBool("progressbar")))
         {
             float maxAmmo = CvarF("maxammo", DefaultMaxAmmo);
             if (maxAmmo < 1f) maxAmmo = DefaultMaxAmmo;
@@ -396,7 +396,7 @@ public partial class AmmoPanel : HudPanel
         // --- count text (QC hud_panel_ammo_text), tinted 0.6*textBase + 0.4*m_color (deferred to Pass 2) ---
         if (CvarF("text", 1f) != 0f)
         {
-            string text = isInfinite ? "∞" : ammo.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            string text = AmmoWeaponsHudHelper.FormatAmmoText(ammo, isInfinite);
             Color textColor = Mix(textBase, 0.6f, poolColor, 0.4f);
             textColor.A = alpha;
             int fontPx = Mathf.Max(8, Mathf.RoundToInt(textRect.Size.Y));

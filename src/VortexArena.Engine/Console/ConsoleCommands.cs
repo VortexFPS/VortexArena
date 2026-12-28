@@ -82,6 +82,7 @@ public sealed class ConsoleCommands
         _clear = clear;
         _localRouter = localRouter;
         _remoteSender = remoteSender;
+        Pins = new ConsolePins(cvars);
 
         Register();
 
@@ -90,7 +91,15 @@ public sealed class ConsoleCommands
         // because the overlay should have one obvious place to reach it. Its filesystem/map/key hooks are wired
         // by the host afterwards; without them it still does the full command/cvar/alias completion.
         Completion = new CommandCompletion(interp, cvars, InterpreterBuiltins, InterpreterBuiltinHelp);
+        Completion.ArgumentNames["pin"] = () => ConsolePins.BuiltinWatches
+            .Concat(_cvars.Names.Where(n => !_cvars.IsPrivate(n))).ToList();
+        Completion.ArgumentNames["unpin"] = () => Pins.Watches.Append("all").ToList();
+        Completion.ArgumentNames["macro"] = Completion.ArgumentNames["unmacro"] =
+            () => Pins.Macros.Select(m => m.Name).ToList();
     }
+
+    /// <summary>The console strip's watches and macros (<c>pin</c>, <c>macro</c>).</summary>
+    public ConsolePins Pins { get; }
 
     /// <summary>Tab completion over this console's commands, cvars and aliases (DP <c>Con_CompleteCommandLine</c>).
     /// Wire its <see cref="CommandCompletion.FileSearch"/>/<see cref="CommandCompletion.MapNames"/>/
@@ -122,7 +131,7 @@ public sealed class ConsoleCommands
         _interp.RegisterCommand("cvar", CmdCvar,
             "print a cvar's value and default, or set it: cvar <name> [value]");
         _interp.RegisterCommand("cvarlist", CmdCvarList,
-            "list every cvar, optionally filtered by a substring: cvarlist [filter]");
+            "list every cvar with its value, default, flags and description: cvarlist [substring or pattern*]");
         _interp.RegisterCommand("cvar_orphans", CmdCvarOrphans,
             "list cvars some code read while they were absent from the store (they silently returned 0/\"\")");
         _interp.RegisterCommand("cvar_resettodefaults_all", _ => CmdResetCvars(null, "all"),
@@ -141,7 +150,7 @@ public sealed class ConsoleCommands
         _interp.RegisterCommand("diff", CmdCvarChanges, // friendlier name for the same report
             "list every cvar whose value differs from the shipped default: diff [filter]");
         _interp.RegisterCommand("cmdlist", CmdCmdList,
-            "list every console command, optionally filtered by a substring: cmdlist [filter]");
+            "list every console command with its description: cmdlist [substring or pattern*]");
         _interp.RegisterCommand("aliaslist", CmdAliasList,
             "list defined console aliases, optionally filtered by prefix: aliaslist [prefix]");
         _interp.RegisterCommand("apropos", CmdApropos,
@@ -231,9 +240,19 @@ public sealed class ConsoleCommands
         _interp.RegisterCommand("dir", CmdListFiles,
             "list files in the mounted virtual filesystem (alias of ls): dir [pattern]");
         _interp.RegisterCommand("which", CmdWhich,
-            "show which mounted pack or directory provides a virtual path: which <path>");
+            "say what a name is (command, alias, cvar), or which mounted pack provides a file: which <name or path>");
         _interp.RegisterCommand("history", CmdHistory,
             "list the console input history; `history -c` clears it, `history <n>` shows the last n lines");
+        _interp.RegisterCommand("pin", CmdPin,
+            "keep a cvar or a live number in view on the console's watch strip: pin <cvar|fps|ping|pos|vel|map>; " +
+            "alone, lists what is pinned");
+        _interp.RegisterCommand("unpin", CmdUnpin,
+            "take a watch off the console's strip: unpin <name|all>");
+        _interp.RegisterCommand("macro", CmdMacro,
+            "put a button that runs commands on the console's strip: macro <name> <command...>, with several " +
+            "commands in quotes: macro reset \"slowmo 1; god\"; macro <name> shows one, macro alone lists them");
+        _interp.RegisterCommand("unmacro", CmdUnmacro,
+            "remove a macro button from the console's strip: unmacro <name>");
 
         // route everything else (a gameplay/client command like kill/say/team) to the live game, and persist
         // `seta` to the user config the way DP's CVAR_SAVE flag does.
@@ -308,34 +327,35 @@ public sealed class ConsoleCommands
     }
 
     /// <summary>
-    /// DP <c>Cvar_PrintHelp</c> (cvar.c:274): <c>^3name^7 is "value" ["default"] description</c>. The name is
-    /// yellow, the description trails the value, and the default is always shown — DP prints both
-    /// unconditionally so a glance tells you whether the value is stock. <paramref name="full"/> false drops the
-    /// description (DP's <c>full</c> flag; the terse <c>cvarlist</c> uses it).
+    /// DP <c>Cvar_PrintHelp</c> (cvar.c:274): name, value, default and description on one line — see
+    /// <see cref="CvarFormatter"/> for the exact shape.
     /// </summary>
-    private void PrintCvar(string name, bool full = true)
-    {
-        string val = _cvars.GetString(name);
-        string def = _cvars.GetDefault(name);
-        string desc = full ? _cvars.GetDescription(name) : "";
-        string line = $"^3{name}^7 is \"{val}^7\" [\"{def}^7\"]";
-        _print(desc.Length > 0 ? line + " " + desc : line);
-    }
+    private void PrintCvar(string name) => _print(CvarFormatter.Format(_cvars, name));
 
-    /// <summary>DP <c>Cvar_List_f</c>: every cvar (optionally prefix/substring filtered) in
-    /// <c>Cvar_PrintHelp</c> form — name, value, default, description.</summary>
+    /// <summary>A list command's filter: a plain word matches anywhere in the name, one carrying <c>*</c> or
+    /// <c>?</c> must match the whole name (DP's <c>cvarlist g_balance_*</c>). No filter matches everything.</summary>
+    private static bool MatchesFilter(string name, string? filter)
+        => string.IsNullOrEmpty(filter)
+           || (filter.IndexOfAny(new[] { '*', '?' }) >= 0
+               ? ConsoleSearch.Glob(name.ToLowerInvariant(), filter.ToLowerInvariant())
+               : name.Contains(filter, StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>DP <c>Cvar_List_f</c>: every cvar (optionally filtered) in <c>Cvar_PrintHelp</c> form — name,
+    /// value, default, flags, description.</summary>
     private void CmdCvarList(IReadOnlyList<string> a)
     {
         string? filter = a.Count >= 2 ? a[1] : null;
-        int n = 0;
+        int n = 0, changed = 0;
         foreach (string name in _cvars.Names.OrderBy(x => x, StringComparer.Ordinal))
         {
-            if (filter != null && name.IndexOf(filter, StringComparison.OrdinalIgnoreCase) < 0)
+            if (!MatchesFilter(name, filter))
                 continue;
             PrintCvar(name);
             n++;
+            if (_cvars.IsModified(name))
+                changed++;
         }
-        _print($"{n} cvar(s)");
+        _print(changed > 0 ? $"{n} cvar(s), ^2{changed} changed^7 from the default" : $"{n} cvar(s)");
     }
 
     /// <summary>
@@ -374,7 +394,7 @@ public sealed class ConsoleCommands
         var session = new List<string>();
         foreach (string name in _cvars.Names.OrderBy(x => x, StringComparer.Ordinal))
         {
-            if (filter != null && name.IndexOf(filter, StringComparison.OrdinalIgnoreCase) < 0)
+            if (!MatchesFilter(name, filter))
                 continue;
             if (!_cvars.IsModified(name))
                 continue;
@@ -408,7 +428,9 @@ public sealed class ConsoleCommands
     private string FormatChange(string name)
     {
         string desc = _cvars.GetDescription(name);
-        string line = $"^3{name}^7 \"{_cvars.GetString(name)}^7\" ^8(was \"{_cvars.GetDefault(name)}^8\")^7";
+        string now = CvarFormatter.Shown(_cvars, name, _cvars.GetString(name));
+        string was = CvarFormatter.Shown(_cvars, name, _cvars.GetDefault(name));
+        string line = $"^3{name}^7 \"{now}^7\" ^8(was \"{was}^8\")^7";
         return desc.Length > 0 ? line + " " + desc : line;
     }
 
@@ -416,7 +438,7 @@ public sealed class ConsoleCommands
     {
         string? filter = a.Count >= 2 ? a[1] : null;
         var names = AllCommandNames()
-            .Where(name => filter == null || name.IndexOf(filter, StringComparison.OrdinalIgnoreCase) >= 0)
+            .Where(name => MatchesFilter(name, filter))
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .OrderBy(x => x, StringComparer.Ordinal)
             .ToList();
@@ -505,7 +527,7 @@ public sealed class ConsoleCommands
         switch (h.Kind)
         {
             case SearchKind.Cvar:
-                _print("cvar    " + FormatCvarHelp(h.Name));
+                _print("cvar    " + CvarFormatter.Format(_cvars, h.Name));
                 break;
             case SearchKind.Alias:
                 // An alias body can be a whole script; keep the line readable.
@@ -517,14 +539,6 @@ public sealed class ConsoleCommands
                     : $"command ^2{h.Name}^7");
                 break;
         }
-    }
-
-    /// <summary>DP <c>Cvar_PrintHelp</c>'s text, as a string (the search/completion printers wrap it themselves).</summary>
-    private string FormatCvarHelp(string name)
-    {
-        string desc = _cvars.GetDescription(name);
-        string line = $"^3{name}^7 is \"{_cvars.GetString(name)}^7\" [\"{_cvars.GetDefault(name)}^7\"]";
-        return desc.Length > 0 ? line + " " + desc : line;
     }
 
     private static string Ellipsis(string s, int max)
@@ -564,12 +578,13 @@ public sealed class ConsoleCommands
         Row("aliaslist [prefix]", "list aliases", "cvar_changes", "what differs from stock");
         Row("bind <key> <cmd>", "bind a key", "bindlist", "list every bind");
         Row("toggle <cvar>", "flip a setting", "exec <file.cfg>", "run a script");
-        Row("saveconfig [file]", "save cvars & binds", "ls / which", "inspect VFS files/packs");
+        Row("saveconfig [file]", "save cvars & binds", "which <name>", "what a name or file is");
         Row("connect <addr>", "join a server", "reconnect", "rejoin last server");
         Row("map / changelevel", "load a map", "lsmaps / maplist", "list or edit maps");
+        Row("pin <name>", "watch a value", "macro <name> <cmd>", "add a command button");
         Row("rcon <cmd>", "remote server admin", "condump [file]", "save this scrollback");
         _print("Keys: ^3Tab^7 complete · ^3Up^7/^3Down^7 history · ^3Ctrl+R^7 search history · " +
-               "^3PgUp^7/^3PgDn^7 scroll · ^3Ctrl+L^7 clear · ^3Ctrl+-^7/^3Ctrl+=^7 text size");
+               "^3Shift+Tab^7 previous match · ^3Ctrl+F^7 filter · ^3Ctrl+I^7 inspector · ^3PgUp^7/^3PgDn^7 scroll · ^3Ctrl+L^7 clear · ^3Ctrl+-^7/^3Ctrl+=^7 text size");
     }
 
     // =============================================================================================
@@ -680,19 +695,42 @@ public sealed class ConsoleCommands
     {
         if (a.Count < 2 || string.IsNullOrWhiteSpace(a[1]))
         {
-            _print("usage: which <path>");
+            _print("usage: which <name or path>");
             return;
         }
-        if (FileLocateProvider is null)
+        string name = a[1].Trim();
+        // A console name first, in the order the interpreter resolves them; then a file. One word can be more
+        // than one of these (`developer` is a command AND a cvar), and hiding that would be misleading.
+        bool found = false;
+        if (_interp.CommandNames.Contains(name, StringComparer.OrdinalIgnoreCase)
+            || InterpreterBuiltins.Contains(name, StringComparer.OrdinalIgnoreCase))
         {
-            _print("which: unavailable (no virtual filesystem is mounted).");
-            return;
+            string help = _interp.CommandDescription(name);
+            if (help.Length == 0)
+                help = InterpreterBuiltinHelp(name);
+            _print(help.Length > 0 ? $"command ^2{name}^7: {help}" : $"command ^2{name}^7");
+            found = true;
         }
-        string path = a[1].Trim();
-        string? source = FileLocateProvider(path);
-        _print(source is not null
-            ? $"{path} -> {source}"
-            : $"which: \"{path}\" not found in the mounted search path.");
+        if (_interp.Aliases.TryGetValue(name, out string? body))
+        {
+            _print($"alias   ^5{name}^7: {body}");
+            found = true;
+        }
+        if (_cvars.Has(name))
+        {
+            _print("cvar    " + CvarFormatter.Format(_cvars, name));
+            found = true;
+        }
+        if (FileLocateProvider?.Invoke(name) is { } source)
+        {
+            _print($"{name} -> {source}");
+            found = true;
+        }
+        if (found)
+            return;
+        _print(FileLocateProvider is null
+            ? $"which: no command, alias or cvar named \"{name}\" (files unavailable: no virtual filesystem is mounted)."
+            : $"which: \"{name}\" is not a command, alias or cvar, and was not found in the mounted search path.");
     }
 
     /// <summary>
@@ -754,6 +792,57 @@ public sealed class ConsoleCommands
         if (h.Count == 0)
             _print("(no command history yet)");
     }
+
+    // =============================================================================================
+    //  the watch strip (pin / unpin / macro / unmacro)
+    // =============================================================================================
+
+    private void CmdPin(IReadOnlyList<string> a)
+    {
+        if (a.Count >= 2)
+        {
+            for (int i = 1; i < a.Count; i++)
+                _print(Pins.Pin(a[i]));
+            return;
+        }
+        _print(Pins.Watches.Count == 0
+            ? "Nothing is pinned. usage: pin <cvar|" + string.Join('|', ConsolePins.BuiltinWatches) + ">"
+            : "Pinned: ^3" + string.Join("^7, ^3", Pins.Watches));
+    }
+
+    private void CmdUnpin(IReadOnlyList<string> a)
+    {
+        if (a.Count < 2) { _print("usage: unpin <name|all>"); return; }
+        for (int i = 1; i < a.Count; i++)
+            _print(Pins.Unpin(a[i]));
+    }
+
+    private void CmdMacro(IReadOnlyList<string> a)
+    {
+        if (a.Count < 2)
+        {
+            foreach (ConsoleMacro macro in Pins.Macros)
+                _print($"^3{macro.Name}^7: {macro.Body}");
+            if (Pins.Macros.Count == 0)
+                _print("There are no macros. usage: macro <name> <command...>");
+            return;
+        }
+        if (a.Count == 2)
+        {
+            _print(Pins.FindMacro(a[1]) is { } found
+                ? $"^3{found.Name}^7: {found.Body}" : $"macro: there is no macro \"{a[1]}\".");
+            return;
+        }
+        // One word is a whole command line in quotes. Several are one command, whose own quotes the interpreter
+        // took off, so they go back where they mattered.
+        _print(Pins.SetMacro(a[1], a.Count == 3 ? a[2] : string.Join(' ', a.Skip(2).Select(QuoteIfNeeded))));
+    }
+
+    private void CmdUnmacro(IReadOnlyList<string> a)
+        => _print(a.Count < 2 ? "usage: unmacro <name>" : Pins.RemoveMacro(a[1]));
+
+    private static string QuoteIfNeeded(string word)
+        => word.Length == 0 || word.IndexOfAny(new[] { ' ', '\t', ';', '"' }) >= 0 ? QuoteArg(word) : word;
 
     // =============================================================================================
     //  binds (DP bind / unbind / unbindall / bindlist over the shared BindTable)

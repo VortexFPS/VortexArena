@@ -124,6 +124,7 @@ public static class Doors
         if (!MapMover.InitMovingBrushTrigger(this_))
             return;
         this_.Velocity = Vector3.Zero;
+        this_.AVelocity = Vector3.Zero;
         this_.ClassName = "door_rotating";
 
         this_.Blocked = DoorBlocked;

@@ -518,6 +518,7 @@ public sealed class Domination : GameType
             ? e.Message
             : DefaultCaptureMessage;
         NotificationSystem.Info("DOMINATION_CAPTURE_TIME", player.NetName, message, points, seconds);
+        MatchEvents.Raise(MatchEventKind.PointCaptured, player, obj: ObjectiveType.Point, objectTeam: (int)player.Team);
     }
 
     /// <summary>QC dom_controlpoint_setup default: <c>if(this.message == "") this.message = " has captured a

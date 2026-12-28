@@ -26,7 +26,7 @@ public partial class AtmosphereReview : Node
         int[] size = [.. Arg("size", "960x540").Split('x').Select(int.Parse)];
         await Task.Run(() =>
         {
-            var clock = System.Diagnostics.Stopwatch.StartNew();
+            var clock = System.Diagnostics.Stopwatch.StartNew(); // capture-audit: standalone atmosphere review tool timing log
             using SkyBaker? baker = SkyBaker.TryCreate();
             if (baker is null)
             {

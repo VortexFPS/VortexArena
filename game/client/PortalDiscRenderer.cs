@@ -9,7 +9,7 @@ namespace VortexArena.Game.Client;
 internal static class PortalDiscRenderer
 {
     private static Shader? _waiting;
-    internal static Shader WaitingShaderForWarmup => _waiting ??= new Shader { Code = WaitingShader };
+    internal static Shader WaitingShaderForWarmup => _waiting ??= new Shader { Code = VortexArena.Common.Presentation.CaptureShaderTime.Apply(WaitingShader) };
 
     private const string WaitingShader = """
         shader_type spatial;

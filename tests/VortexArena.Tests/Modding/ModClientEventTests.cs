@@ -145,9 +145,14 @@ public class ModClientEventTests
         if (!WasmModSandbox.IsAvailable) return;
         Host host = new();
         using WasmModSandbox sandbox = Start(host, (int)ModInputCapture.All);
-        foreach (int id in new[] { -1, -2, -3, int.MinValue }) Assert.False(sandbox.Event(id, Key(A, Down)));
-        foreach (int id in new[] { 0, 1, 7, -3, int.MinValue }) Assert.False(sandbox.DeliverClientEvent(id, Key(A, Down)));
+        foreach (int id in new[] { -1, -2, -3, -4, int.MinValue }) Assert.False(sandbox.Event(id, Key(A, Down)));
+        foreach (int id in new[] { 0, 1, 7, -4, int.MinValue }) Assert.False(sandbox.DeliverClientEvent(id, Key(A, Down)));
+        // -3 (ClientEventReplayTrigger) requires a 16-byte ModReplayTriggerEvent payload, rejecting 8-byte key payloads.
+        Assert.False(sandbox.DeliverClientEvent(ModAbi.ClientEventReplayTrigger, Key(A, Down)));
         Assert.Empty(host.Events);
+        Assert.True(sandbox.DeliverClientEvent(ModAbi.ClientEventReplayTrigger, new byte[16]));
+        Assert.Single(host.Events);
+        Assert.Equal(ModAbi.ClientEventReplayTrigger, host.Events[0].Id);
         Assert.True(sandbox.Event(0, "x"u8));
     }
 
@@ -503,7 +508,12 @@ public class ModClientEventTests
     {
         string source = File.ReadAllText(Path.Combine(TestPaths.RepoRoot, "modding-sdk", "csharp", "Vortex.Modding", "Devices.cs"));
         Assert.Equal(Enum.GetValues<ModKeyCode>().ToDictionary(v => v.ToString(), v => (int)v), Members("enum ModKeyCode"));
-        Assert.Equal(new Dictionary<string, int> { ["Key"] = ModAbi.ClientEventKey, ["Text"] = ModAbi.ClientEventText }, Members("static class ModClientEvent"));
+        Assert.Equal(new Dictionary<string, int>
+        {
+            ["Key"] = ModAbi.ClientEventKey,
+            ["Text"] = ModAbi.ClientEventText,
+            ["ReplayTrigger"] = ModAbi.ClientEventReplayTrigger,
+        }, Members("static class ModClientEvent"));
         Assert.Contains("TextInput = 1 << 2", source);
         Assert.Equal(1 << 2, (int)ModInputCapture.TextInput);
         Assert.Equal((1, 2), ((int)ModKeyFlags.Pressed, (int)ModKeyFlags.Repeat));

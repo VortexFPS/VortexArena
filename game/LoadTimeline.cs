@@ -33,7 +33,7 @@ internal static class LoadTimeline
 
     private static readonly object Gate = new();
     private static readonly List<Entry> Entries = new();
-    private static readonly Stopwatch Total = new();
+    private static readonly Stopwatch Total = new(); // capture-audit: load timing log
     private static int _depth;
     private static bool _active;
     private static string _label = "";
@@ -66,7 +66,7 @@ internal static class LoadTimeline
             if (!_active)
                 return new Handle(null, 0, 0);
             int depth = _depth++;
-            return new Handle(name, depth, Stopwatch.GetTimestamp());
+            return new Handle(name, depth, Stopwatch.GetTimestamp()); // capture-audit: load timing log
         }
     }
 
@@ -154,7 +154,7 @@ internal static class LoadTimeline
         {
             if (_name is null)
                 return;
-            double ms = (Stopwatch.GetTimestamp() - _start) * 1000.0 / Stopwatch.Frequency;
+            double ms = (Stopwatch.GetTimestamp() - _start) * 1000.0 / Stopwatch.Frequency; // capture-audit: load timing log
             lock (Gate)
             {
                 if (_active)

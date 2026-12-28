@@ -32,7 +32,7 @@ public partial class DecorReview : Node3D
     private bool _measure, _reel, _mist, _glint;
     private string _output = "";
 
-    private readonly System.Diagnostics.Stopwatch _shutdown = new();
+    private readonly System.Diagnostics.Stopwatch _shutdown = new(); // capture-audit: standalone decor review runner timing only
 
     public override async void _Ready()
     {
@@ -169,7 +169,7 @@ public partial class DecorReview : Node3D
                             world?.QueueFree();
                             AddChild(world = VmapMapBuilder.BuildMap(doc, assets.Assets, options, lit: true));
                         }
-                        var timer = System.Diagnostics.Stopwatch.StartNew();
+                        var timer = System.Diagnostics.Stopwatch.StartNew(); // capture-audit: standalone decor review runner timing only
                         var solved = DecorSolver.Solve(doc, interpreted, pack, fields: fields);
                         if (_measure) GD.Print($"[Review] solveMs={timer.Elapsed.TotalMilliseconds:F2}");
                         GD.Print($"{map} {id} {solved.Pieces.Count} pieces, {solved.Fairness.SummaryBadge}");
@@ -271,7 +271,7 @@ public partial class DecorReview : Node3D
                     // Capture completes inside FramePostDraw. Unload on the
                     // scene thread's next tick, outside the rendering callback.
                     await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
-                    var release = System.Diagnostics.Stopwatch.StartNew();
+                    var release = System.Diagnostics.Stopwatch.StartNew(); // capture-audit: standalone decor review runner timing only
                     GD.Print($"[Review] Releasing scene map={map} children={GetChildCount()}");
                     renderer.Clear();
                     renderer.QueueFree();
@@ -429,7 +429,7 @@ public partial class DecorReview : Node3D
         var viewport = GetViewport().GetViewportRid();
         const int frames = 180;
         var samples = new double[frames];
-        var timer = new System.Diagnostics.Stopwatch();
+        var timer = new System.Diagnostics.Stopwatch(); // capture-audit: standalone decor review runner timing only
         for (int i = -frames; i < (_reel ? frames*2 : frames); i++)
         {
             float t = i * Mathf.Tau / frames;
@@ -569,7 +569,7 @@ public partial class DecorReview : Node3D
             var viewport = GetViewport().GetViewportRid();
             for (int i = 0; i < 60; i++) await ToSignal(RenderingServer.Singleton, RenderingServer.SignalName.FramePostDraw);
             var times = new double[120];
-            var timer = System.Diagnostics.Stopwatch.StartNew();
+            var timer = System.Diagnostics.Stopwatch.StartNew(); // capture-audit: standalone decor review runner timing only
             for (int i = 0; i < times.Length; i++)
             {
                 await ToSignal(RenderingServer.Singleton, RenderingServer.SignalName.FramePostDraw);

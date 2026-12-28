@@ -165,7 +165,7 @@ public sealed partial class DecorRenderer
     {
         if (_building == null) return false;
         using var scope = Prof.Sample("decor.build");
-        long start = Stopwatch.GetTimestamp();
+        long start = Stopwatch.GetTimestamp(); // capture-audit: incremental editor preview frame budget; runtime builds synchronously before play
         for (bool first = true; ; first = false)
         {
             if (!Step())
@@ -181,7 +181,7 @@ public sealed partial class DecorRenderer
                 return true;
             }
             bool waits = !_building.Steps.Current;
-            if (waits || Stopwatch.GetElapsedTime(start).TotalMilliseconds >= budgetMs) return false;
+            if (waits || Stopwatch.GetElapsedTime(start).TotalMilliseconds >= budgetMs) return false; // capture-audit: incremental editor preview frame budget; runtime builds synchronously before play
         }
     }
 

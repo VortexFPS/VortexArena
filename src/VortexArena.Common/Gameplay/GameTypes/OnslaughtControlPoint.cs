@@ -365,6 +365,8 @@ public sealed class OnslaughtControlPoint
             string suffix = Onslaught.TeamSuffix(team);
             Onslaught.Notify(NotifBroadcast.All, MsgType.Info,
                 selfDamage ? $"ONSLAUGHT_GENDESTROYED_OVERTIME_{suffix}" : $"ONSLAUGHT_GENDESTROYED_{suffix}");
+            MatchEvents.Raise(MatchEventKind.PointDestroyed, selfDamage ? null : by, obj: ObjectiveType.Generator,
+                objectTeam: team, detail: selfDamage ? "overtime" : "");
             // QC ons_GeneratorDamage (:406-equivalent generator explode): explosion sound on death.
             if (Api.Services is not null)
                 SoundSystem.PlayOn(self, Sounds.ByName("ONS_GENERATOR_EXPLODE"));
@@ -606,6 +608,7 @@ public sealed class OnslaughtControlPoint
             {
                 int t = self.GtHomeTeam;
                 Onslaught.Notify(NotifBroadcast.All, MsgType.Info, "ONSLAUGHT_CAPTURE_NONAME", toucher.NetName);
+                MatchEvents.Raise(MatchEventKind.PointCaptured, toucher, obj: ObjectiveType.Point, objectTeam: t);
                 NotificationSystem.Send(NotifBroadcast.AllExcept, toucher, MsgType.Center,
                     $"ONS_CAPTURE_TEAM_NONAME_{Onslaught.TeamSuffix(t)}");
                 NotificationSystem.Send(NotifBroadcast.One, toucher, MsgType.Center, "ONS_CAPTURE_NONAME");
@@ -814,6 +817,10 @@ public sealed class OnslaughtControlPoint
                 Onslaught.Notify(NotifBroadcast.All, MsgType.Info,
                     $"ONSLAUGHT_CPDESTROYED_NONAME_{Onslaught.TeamSuffix(destroyedTeam)}", notifyAttacker.NetName);
             }
+            // [match events] Raised whether or not someone is credited: a point lost to the proximity self-destruct
+            // with no enemy near (or to the world) is still a lost point on the replay's strip, just with no actor.
+            MatchEvents.Raise(MatchEventKind.PointDestroyed, notifyAttacker, obj: ObjectiveType.Point,
+                objectTeam: node?.Team ?? Teams.None);
 
             // QC: owner.goalentity = NULL; islinked = iscaptured = false; team = 0; onslaught_updatelinks().
             _icons.Remove(cpId);

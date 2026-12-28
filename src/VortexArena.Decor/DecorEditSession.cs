@@ -106,7 +106,7 @@ public sealed class DecorEditSession
         ArgumentNullException.ThrowIfNull(trace);
         _state = state;
         _trace = trace;
-        _random = random ?? new Random();
+        _random = random ?? new Random(); // capture-audit: map editor interactive brush-edit seed only
     }
 
     /// <summary>Finds map surfaces in <paramref name="index"/>, and never an entity that stands in the way.</summary>

@@ -499,7 +499,7 @@ public partial class ConsoleOverlay : CanvasLayer
             string line = string.Join(' ', a.Skip(2));
             var entry = new ClientDeferEntry
             {
-                FireAtMsec = Time.GetTicksMsec() + (ulong)Math.Round(seconds * 1000.0),
+                FireAtMsec = Time.GetTicksMsec() + (ulong)Math.Round(seconds * 1000.0), // capture-audit: interactive console defer command timer; never runs during video capture
                 Command = line,
             };
             _clientDefers.Add(entry);
@@ -811,7 +811,7 @@ public partial class ConsoleOverlay : CanvasLayer
 
     private void ListDeferredCommands()
     {
-        ulong nowMsec = Time.GetTicksMsec();
+        ulong nowMsec = Time.GetTicksMsec(); // capture-audit: interactive console defer command listing; never runs during video capture
         bool any = false;
         foreach (ClientDeferEntry entry in _clientDefers)
         {
@@ -1587,7 +1587,7 @@ public partial class ConsoleOverlay : CanvasLayer
         IReadOnlyList<LogEntry> entries = Log.BufferSnapshot();
         _store.Reload(keepUnread: !first, fill: () =>
         {
-            AddLine(new LogEntry(LogLevel.Help, "", "", "", 0, "", channel: ConsoleChannel.System, timeUtc: DateTime.UtcNow),
+            AddLine(new LogEntry(LogLevel.Help, "", "", "", 0, "", channel: ConsoleChannel.System, timeUtc: DateTime.UtcNow), // capture-audit: dev console welcome log timestamp; console is closed during capture
                 "^8VortexArena console. ^7help^8 for a hint, ^7search <words>^8 to find a setting, ^7`^8 to close. " +
                 $"developer = ^7{dev}^8.", isReply: false, live: false);
             foreach (LogEntry e in entries)

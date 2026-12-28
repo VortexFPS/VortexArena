@@ -97,6 +97,8 @@ public static class ModClientEvent
     public const int Key = -1;
     /// <summary>Text was typed: <see cref="Mod.TryDecodeTextEvent(int, int, int, out string)"/>.</summary>
     public const int Text = -2;
+    /// <summary>A <c>demo_at</c> trigger fired: <see cref="Replay.TryReadTrigger"/>.</summary>
+    public const int ReplayTrigger = -3;
 }
 
 [Flags]

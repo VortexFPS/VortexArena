@@ -285,6 +285,98 @@ public class QcVmTests
     }
 
     [Fact]
+    public void Reload_BindsCompiledCodeToTheNewVmAndItsActualConstants()
+    {
+        ProgsBuilder b = new();
+        int counter = b.Float(0, "count"), increment = b.Float(1);
+        b.Function("tick");
+        b.Emit(QcOp.AddF, counter, increment, counter);
+        b.Emit(QcOp.Return, counter);
+        byte[] data = b.Build();
+        QcVm.ProgramCache cache = new();
+
+        QcVm first = cache.CreateVm(data, "first", 512);
+        for (int i = 0; i < 5; i++) first.Execute(first.FindFunction("tick"));
+        Assert.Equal(5, first.ResultFloat);
+        QcVm second = cache.CreateVm(data, "second", 512);
+        second.Execute(second.FindFunction("tick"));
+        Assert.Equal(1, second.ResultFloat);
+        Assert.Equal(5, first.ResultFloat);
+
+        // The engine changed an otherwise constant slot before execution. Reusing the previous
+        // method would still add one, even though the program bytes are identical.
+        QcVm third = cache.CreateVm(data, "third", 512);
+        third.GlobalFloat(increment) = 4;
+        for (int i = 0; i < 5; i++) third.Execute(third.FindFunction("tick"));
+        Assert.Equal(20, third.ResultFloat);
+    }
+
+    [Fact]
+    public void Reload_CompiledStoresRespectTheNewFieldMirrors()
+    {
+        ProgsBuilder b = new();
+        int health = b.Field("health"), entity = b.Int(1), value = b.Float(42), pointer = b.Int(0);
+        b.Function("set", pointer, 1);
+        b.Emit(QcOp.Address, entity, health, pointer);
+        b.Emit(QcOp.StorepF, value, pointer);
+        b.Emit(QcOp.Return);
+        byte[] data = b.Build();
+        QcVm.ProgramCache cache = new();
+
+        QcVm first = cache.CreateVm(data, "first", 512);
+        first.AllocEdict();
+        for (int i = 0; i < 5; i++) first.Execute(first.FindFunction("set"));
+
+        // The first host had no mirror: its fused ADDRESS + STOREP could write the field directly.
+        QcVm second = cache.CreateVm(data, "second", 512);
+        int mirror = second.MirrorField(second.FindField("health")!.Offset);
+        int edict = second.AllocEdict();
+        second.Execute(second.FindFunction("set"));
+        Assert.Equal(42f, second.MirroredFloat(mirror, edict));
+    }
+
+    [Fact]
+    public void Reload_CompiledStofUsesTheSameByteLimitAndWarnsTheCurrentHost()
+    {
+        ProgsBuilder b = new();
+        int stof = b.Builtin("stof", 81);
+        int text = b.Int(b.String(new string(' ', 16383) + "1"), null, QcType.String);
+        b.Function("parse");
+        b.Emit(QcOp.StoreS, text, Parm0);
+        b.Emit(QcOp.Call1, stof);
+        b.Emit(QcOp.Return, ProgsFile.OfsReturn);
+        byte[] data = b.Build();
+        QcVm.ProgramCache cache = new();
+
+        CoreTestHost original = new();
+        QcVm first = cache.CreateVm(data, "first", 512);
+        new QcStringBuiltins(first, original).Register();
+        for (int i = 0; i < 5; i++) first.Execute(first.FindFunction("parse"));
+        Assert.Equal(0f, first.ResultFloat);
+        Assert.Equal(5, original.Warnings.Count);
+
+        CoreTestHost restarted = new();
+        QcVm second = cache.CreateVm(data, "second", 512);
+        new QcStringBuiltins(second, restarted).Register();
+        second.Execute(second.FindFunction("parse"));
+        Assert.Equal(0f, second.ResultFloat);
+        Assert.Contains("16383 bytes available, will truncate 16384 byte string", Assert.Single(restarted.Warnings));
+    }
+
+    [Fact]
+    public void Reload_RevalidatesChangedBytesInTheSameDownloadBuffer()
+    {
+        ProgsBuilder b = new();
+        b.Function("main");
+        b.Emit(QcOp.Return);
+        byte[] data = b.Build();
+        QcVm.ProgramCache cache = new();
+        cache.CreateVm(data, "first", 512);
+        data[0] = 0;
+        Assert.Throws<ProgsFormatException>(() => cache.CreateVm(data, "second", 512));
+    }
+
+    [Fact]
     public void Strings_StaticTempZonedAndEngine()
     {
         ProgsBuilder b = new();

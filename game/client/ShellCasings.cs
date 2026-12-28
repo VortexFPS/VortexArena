@@ -5,6 +5,7 @@ using System.Text.RegularExpressions;
 using Godot;
 using VortexArena.Common.Services;
 using NVec3 = System.Numerics.Vector3;
+using VortexArena.Common.Presentation;
 
 namespace VortexArena.Game.Client;
 
@@ -133,6 +134,9 @@ public sealed partial class ShellCasings : Node3D
     }
 
     private readonly RubblePool<Casing> _pool = new();
+
+    /// <summary>[T76] Remove every live casing (replay ClearTransients, spec §7). The next frame hides the batches.</summary>
+    public void Clear() => _pool.Clear();
 
     // An opaque and a fading MultiMesh per kind. Each buffer can hold the shared pool's full live cap
     // without resizing. A casing occupies one slot in one batch, and VisibleInstanceCount limits draw work.
@@ -275,7 +279,7 @@ public sealed partial class ShellCasings : Node3D
 
     private static string RandomImpactSound(CasingKind kind)
     {
-        int i = GD.RandRange(0, 2);
+        int i = VisualRandom.Casings.RangeInclusive(0, 2);
         return kind == CasingKind.Shell ? ShellSounds[i] : BrassSounds[i];
     }
 
@@ -421,7 +425,7 @@ public sealed partial class ShellCasings : Node3D
                 else if (token.Value == "}" && --depth == 0)
                 {
                     string fade = writesAlpha ? "\nALPHA *= COLOR.a;\n" : "\nALPHA = COLOR.a;\n";
-                    var variant = new Shader { Code = src.Insert(token.Index, fade) };
+                    var variant = new Shader { Code = VortexArena.Common.Presentation.CaptureShaderTime.Apply(src.Insert(token.Index, fade)) };
                     var uniformList = new List<StringName>();
                     foreach (Match u in UniformDecl.Matches(src))
                         uniformList.Add(new StringName(u.Groups[1].Value));
@@ -504,5 +508,5 @@ public sealed partial class ShellCasings : Node3D
     }
 
     private static NVec3 RandomVec()
-        => new((float)GD.RandRange(-1.0, 1.0), (float)GD.RandRange(-1.0, 1.0), (float)GD.RandRange(-1.0, 1.0));
+        => new((float)VisualRandom.Casings.Range(-1.0, 1.0), (float)VisualRandom.Casings.Range(-1.0, 1.0), (float)VisualRandom.Casings.Range(-1.0, 1.0));
 }

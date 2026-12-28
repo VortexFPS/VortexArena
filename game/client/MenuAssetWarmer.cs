@@ -133,7 +133,7 @@ public partial class MenuAssetWarmer : Node
             return;
         if (Menu.Stage.MenuStage.IsBuildingOrPending || Menu.Vortex.VortexMenu.IsTransitioning)
             return;
-        ulong now = Time.GetTicksMsec();
+        ulong now = Time.GetTicksMsec(); // capture-audit: menu-only idle prefetch pacing (never runs during video capture)
         ulong lastNav = Menu.Vortex.VortexMenu.LastInteractionMsec;
         if (lastNav > 0 && now >= lastNav && (now - lastNav) < IdleResumeDelayMs)
         {
@@ -278,7 +278,7 @@ public partial class MenuAssetWarmer : Node
         }
 
         _unitsQueued = _pending.Count;
-        _startedMsec = Time.GetTicksMsec();
+        _startedMsec = Time.GetTicksMsec(); // capture-audit: the menu warm's elapsed-time log line
         // Defer starting prefetch units until MenuStage finishes building (if active) so startup never contends
         // on CPU, GC, or GPU uploads during the opening seconds of the menu.
         Callable.From(TryResumePending).CallDeferred();
@@ -374,7 +374,7 @@ public partial class MenuAssetWarmer : Node
             ScheduleResumeCheck(0.25);
             return;
         }
-        ulong now = Time.GetTicksMsec();
+        ulong now = Time.GetTicksMsec(); // capture-audit: menu-only idle prefetch pacing (never runs during video capture)
         ulong lastNav = Menu.Vortex.VortexMenu.LastInteractionMsec;
         if (lastNav > 0 && now >= lastNav && (now - lastNav) < IdleResumeDelayMs)
         {
@@ -400,7 +400,7 @@ public partial class MenuAssetWarmer : Node
             {
                 _warmDoneLogged = true;
                 Log.Info($"[MenuWarmer] warm done ({_unitsWarmed} units in " +
-                         $"{(Time.GetTicksMsec() - _startedMsec) / 1000.0:0.0}s).");
+                         $"{(Time.GetTicksMsec() - _startedMsec) / 1000.0:0.0}s)."); // capture-audit: the menu warm's elapsed-time log line
             }
             return;
         }

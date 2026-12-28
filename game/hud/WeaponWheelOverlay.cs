@@ -443,7 +443,7 @@ public partial class WeaponWheelOverlay : Control
 
         if (hit >= 0 && hit != prev && SoundMode() >= 2)
         {
-            ulong now = Time.GetTicksMsec();
+            ulong now = Time.GetTicksMsec(); // capture-audit: interactive weapon wheel hold debounce; closed under capture
             if (now - _lastHoverSoundMsec >= HoverSoundGapMsec)
             {
                 _lastHoverSoundMsec = now;

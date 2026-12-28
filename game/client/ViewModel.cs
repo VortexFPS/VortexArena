@@ -5,6 +5,7 @@ using VortexArena.Formats.Md3;
 using VortexArena.Game.Loaders;
 using VortexArena.Engine.Simulation;  // WeaponSway
 using NVec3 = System.Numerics.Vector3;
+using VortexArena.Common.Presentation;
 
 namespace VortexArena.Game.Client;
 
@@ -725,6 +726,7 @@ public partial class ViewModel : Node3D
             Transform3D muzzleXf = MuzzleGlobalTransform();
             Effects?.MuzzleFlash(effect, Coords.ToQuake(muzzleXf.Origin), Coords.ToQuake(muzzleXf.Basis.X.Normalized()) * 1000f);
         }
+
     }
 
     /// <summary>
@@ -976,6 +978,15 @@ public partial class ViewModel : Node3D
         _switchOffset = 1f;     // the new gun starts off-screen…
         _switchDir = -1;        // …and rises to rest
         _holsterGrace = 0f;     // confirmed — no auto-recovery needed
+    }
+
+    /// <summary>Put the gun at rest at once, with no raise: the camera just arrived at a player who already holds it.</summary>
+    public void ShowAtRest()
+    {
+        _switchOffset = 0f;
+        _switchDir = 0;
+        _holsterGrace = 0f;
+        _sway.Teleported();
     }
 
     /// <summary>

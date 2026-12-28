@@ -8,6 +8,7 @@ using VortexArena.Engine.Rendering;
 using VortexArena.Formats.Bsp;
 using VortexArena.Game.Loaders;
 using NVec3 = System.Numerics.Vector3;
+using VortexArena.Common.Presentation;
 
 namespace VortexArena.Game.Client.Particles;
 
@@ -392,7 +393,7 @@ public sealed partial class DecalSplats : Node3D
         bool likeDarkPlaces = DisplayFramebuffer.Active;
         NVec3 n = Normalize(dir, new NVec3(0f, 0f, 1f));
         // The same eight blood pictures over and over read as a pattern, so each mark is turned its own way.
-        float roll = likeDarkPlaces ? 0f : Random.Shared.NextSingle() * MathF.Tau;
+        float roll = likeDarkPlaces ? 0f : VisualRandom.Decals.NextSingle() * MathF.Tau;
         (NVec3 right, NVec3 up) = DecalWrap.Frame(n, along, roll);
         var mark = new DecalWrap.Mark(org, n, right, up, halfSize * stretch, halfSize, halfSize, alpha * IntensityMultiplier);
         _wrap.Unroll = !likeDarkPlaces;
@@ -1036,12 +1037,11 @@ public sealed partial class DecalSplats : Node3D
 
     private static NVec3 RandomUnitVector()
     {
-        Random rng = Random.Shared;
         for (int tries = 0; tries < 16; tries++)
         {
-            float x = rng.NextSingle() * 2f - 1f;
-            float y = rng.NextSingle() * 2f - 1f;
-            float z = rng.NextSingle() * 2f - 1f;
+            float x = (float)VisualRandom.Decals.Range(-1.0, 1.0);
+            float y = (float)VisualRandom.Decals.Range(-1.0, 1.0);
+            float z = (float)VisualRandom.Decals.Range(-1.0, 1.0);
             float l2 = x * x + y * y + z * z;
             if (l2 > 0.0001f && l2 <= 1f)
                 return new NVec3(x, y, z) / MathF.Sqrt(l2);

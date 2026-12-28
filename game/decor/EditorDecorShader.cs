@@ -223,7 +223,7 @@ public static partial class EditorDecorShader
     private static Shader Shared(ref Shader? field, string code)
     {
         if (Volatile.Read(ref field) is { } shader) return shader;
-        shader = new Shader { Code = code };
+        shader = new Shader { Code = VortexArena.Common.Presentation.CaptureShaderTime.Apply(code) };
         return Interlocked.CompareExchange(ref field, shader, null) ?? shader;
     }
 

@@ -54,6 +54,9 @@ public static class RaceRecords
     // uid -> display name (QC the /uid2name/ sub-db), for naming record holders.
     private static readonly Dictionary<string, string> _names = new(StringComparer.Ordinal);
 
+    /// <summary>Moves whenever a ranked time may have changed, so a reader can cache what it looked up.</summary>
+    public static int Version { get; private set; }
+
     private static string Key(string map, string type, string field, int pos)
         => map + type + field + pos.ToString(CultureInfo.InvariantCulture);
 
@@ -98,6 +101,7 @@ public static class RaceRecords
     {
         _db[Key(map, type, "time", pos)] = t.ToString(CultureInfo.InvariantCulture);
         _db[Key(map, type, "uid", pos)] = uid;
+        Version++;
     }
 
     /// <summary>QC <c>race_writeTime(map, t, uid)</c>: insert a new ranked time, shifting the table down (and
@@ -229,6 +233,7 @@ public static class RaceRecords
             {
                 _db.Remove(Key(map, type, "time", i));
                 _db.Remove(Key(map, type, "uid", i));
+                Version++;
             }
         }
     }
@@ -324,5 +329,5 @@ public static class RaceRecords
         foreach (var kv in names) _names.Add(kv.Key, kv.Value);
     }
 
-    public static void Clear() { _db.Clear(); _names.Clear(); }
+    public static void Clear() { _db.Clear(); _names.Clear(); Version++; }
 }

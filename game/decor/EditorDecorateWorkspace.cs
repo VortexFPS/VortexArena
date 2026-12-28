@@ -707,11 +707,11 @@ public sealed partial class EditorDecorateWorkspace : Control
         if (pointer is { } to && (to.Origin != _pointedAt.Origin || to.Direction != _pointedAt.Direction))
         {
             _pointedAt = to;
-            _pointerMovedAt = Godot.Time.GetTicksMsec();
+            _pointerMovedAt = Godot.Time.GetTicksMsec(); // capture-audit: map editor decorate workspace debounce only
         }
         if (EditsInView && pointer is { } p) Edit.Point(p);
         else Edit.Leave();
-        Edit.Tick(Godot.Time.GetTicksMsec() / 1000d);
+        Edit.Tick(Godot.Time.GetTicksMsec() / 1000d); // capture-audit: map editor decorate workspace edit timer only
     }
 
     /// <summary>A key for the Edit page. False when it means something else.</summary>
@@ -953,9 +953,9 @@ public sealed partial class EditorDecorateWorkspace : Control
             if (_hiddenRefreshAt == 0 || _hiddenRequest != key)
             {
                 _hiddenRequest = key;
-                _hiddenRefreshAt = Godot.Time.GetTicksMsec() + 240;
+                _hiddenRefreshAt = Godot.Time.GetTicksMsec() + 240; // capture-audit: map editor decorate workspace debounce only
             }
-            if (Godot.Time.GetTicksMsec() < _hiddenRefreshAt) return;
+            if (Godot.Time.GetTicksMsec() < _hiddenRefreshAt) return; // capture-audit: map editor decorate workspace debounce only
         }
 
         _hiddenRefreshAt = 0;
@@ -991,7 +991,7 @@ public sealed partial class EditorDecorateWorkspace : Control
             _interpretedGeomVer = geomVer;
             _preview = null;
             if (_solution == null) _forceResolve = true;
-            else _relightAt = Godot.Time.GetTicksMsec() + RelightPauseMs;
+            else _relightAt = Godot.Time.GetTicksMsec() + RelightPauseMs; // capture-audit: map editor decorate workspace relight debounce only
         }
 
         // A large map is read on a worker. An edit made meanwhile outdates that reading, so read it again.
@@ -1087,7 +1087,7 @@ public sealed partial class EditorDecorateWorkspace : Control
             _solution = _shown = edited;
             _solvedDecorVer = decorVer;
             _pendingRoomSolveId = null;
-            _relightAt = Godot.Time.GetTicksMsec() + RelightPauseMs;
+            _relightAt = Godot.Time.GetTicksMsec() + RelightPauseMs; // capture-audit: map editor decorate workspace relight debounce only
             SolutionChanged?.Invoke(edited, null);
         }
         else if (needSolve)
@@ -1166,7 +1166,7 @@ public sealed partial class EditorDecorateWorkspace : Control
     private void CollectPreview()
     {
         // Never under the user's hand: the piece they hold would jump.
-        if (Edit.IsBusy || _shown != null && Godot.Time.GetTicksMsec() - _pointerMovedAt < PointerRestMs || _preview?.TryTake() is not { } result) return;
+        if (Edit.IsBusy || _shown != null && Godot.Time.GetTicksMsec() - _pointerMovedAt < PointerRestMs || _preview?.TryTake() is not { } result) return; // capture-audit: map editor decorate preview debounce only
         var next = result.Solution;
         // The light could not be computed again. What is on screen still holds.
         if (next == null && _solution != null)
@@ -1194,7 +1194,7 @@ public sealed partial class EditorDecorateWorkspace : Control
     /// <summary>Generates the style again in the background after edits by hand, so that light and shadow fit them.</summary>
     private void Relight()
     {
-        if (_relightAt == 0 || Edit.IsBusy || Godot.Time.GetTicksMsec() < _relightAt) return;
+        if (_relightAt == 0 || Edit.IsBusy || Godot.Time.GetTicksMsec() < _relightAt) return; // capture-audit: map editor decorate relight debounce only
         _relightAt = 0;
         if (_document is not { } doc || _interpretedMap is not { } map || ResolveActiveTheme() is not { } theme) return;
         Queue(doc, map).Submit(doc.Decor.Recipe, theme, _catalog, new DecorFairnessSettings { MaxTouchRelief = _solvedReliefLimit },

@@ -49,9 +49,9 @@ public sealed partial class LoadingScreen : Control
     private double _downloadDrawnAt;
     private const double DrawerSeconds = 0.28, DownloadRedrawSeconds = 0.05;
 
-    private readonly int _firstTip = (int)(GD.Randi() % (uint)Tips.Length);
-    private readonly ulong _createdMsec = Time.GetTicksMsec();
-    private double Age => (Time.GetTicksMsec() - _createdMsec) / 1000.0;
+    private readonly int _firstTip = (int)(GD.Randi() % (uint)Tips.Length); // capture-audit: loading curtain tip; dismissed before capture frames begin
+    private readonly ulong _createdMsec = Time.GetTicksMsec(); // capture-audit: loading curtain clock; dismissed before capture frames begin
+    private double Age => (Time.GetTicksMsec() - _createdMsec) / 1000.0; // capture-audit: loading curtain clock; dismissed before capture frames begin
 
     /// <summary>What wins each mode, in a sentence.</summary>
     private static readonly Dictionary<string, string> Goals = new(StringComparer.Ordinal)
@@ -249,7 +249,7 @@ public sealed partial class LoadingScreen : Control
         _stageStartProgress = _progress;
         _stageTargetProgress = Mathf.Clamp(targetProgress, 0f, 1f);
         _stageExpectedSeconds = Mathf.Max(0.1f, expectedSeconds);
-        _stageStartMsec = Time.GetTicksMsec();
+        _stageStartMsec = Time.GetTicksMsec(); // capture-audit: loading-bar easing; the clip never starts while the loading curtain is up (CaptureReplayReady)
         _status = status ?? "";
         _animating = _stageTargetProgress > _stageStartProgress;
         _board?.QueueRedraw();
@@ -286,7 +286,7 @@ public sealed partial class LoadingScreen : Control
 
         if (_animating)
         {
-            double elapsed = (Time.GetTicksMsec() - _stageStartMsec) / 1000.0;
+            double elapsed = (Time.GetTicksMsec() - _stageStartMsec) / 1000.0; // capture-audit: loading-bar easing (never on a captured frame)
             double tau = _stageExpectedSeconds / DefaultStageK;
             float fraction = Mathf.Min((float)(1.0 - System.Math.Exp(-elapsed / tau)), StageMaxFraction);
             _progress = Mathf.Max(_progress, _stageStartProgress + (_stageTargetProgress - _stageStartProgress) * fraction);

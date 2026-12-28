@@ -494,6 +494,7 @@ public sealed class KeyHunt : GameType
             if (ReferenceEquals(key.Carrier, victim)) keysHeld++;
         if (keysHeld > 0 && attacker is not null && !ReferenceEquals(attacker, victim))
         {
+            MatchEvents.Raise(MatchEventKind.CarrierKill, attacker, victim, ObjectiveType.Key, detail: keysHeld.ToString(System.Globalization.CultureInfo.InvariantCulture));
             if (Teams.SameTeam(attacker, victim))
             {
                 // QC: team-kill of a carrier → -nk * score_collect penalty (nk = number of keys held).
@@ -873,6 +874,7 @@ public sealed class KeyHunt : GameType
         }
         // QC kh_Key_Collect: "^BG%s^BG picked up the X Key" — keyed by the key's HOME team (realteam).
         InfoTeam(key.HomeTeam, "PICKUP", player.NetName);
+        MatchEvents.Raise(MatchEventKind.ObjectivePickup, player, obj: ObjectiveType.Key, objectTeam: key.HomeTeam);
 
         // QC: the actual capture is decided by kh_Key_Think with the maxdist geometry, not at pickup time.
         return CheckCaptureGeometry();
@@ -1018,6 +1020,7 @@ public sealed class KeyHunt : GameType
             AddCol(player, "KH_LOSSES", 1); // QC kh_Key_DropAll: GameRules_scoring_add(player, KH_LOSSES, 1)
             // QC kh_Key_DropAll: "^BG%s^BG lost the X Key" (keyed by the key's HOME team).
             InfoTeam(key.HomeTeam, "LOST", player.NetName);
+            MatchEvents.Raise(MatchEventKind.ObjectiveDrop, player, obj: ObjectiveType.Key, objectTeam: key.HomeTeam, detail: "lost");
             droppedAny = true;
             if (key.Entity is Entity e)
             {
@@ -1066,6 +1069,7 @@ public sealed class KeyHunt : GameType
         AddCol(player, "KH_LOSSES", 1); // QC kh_Key_DropOne: GameRules_scoring_add(player, KH_LOSSES, 1)
         // QC kh_Key_DropOne: "^BG%s^BG dropped the X Key" (keyed by the key's HOME team).
         InfoTeam(key.HomeTeam, "DROP", player.NetName);
+        MatchEvents.Raise(MatchEventKind.ObjectiveDrop, player, obj: ObjectiveType.Key, objectTeam: key.HomeTeam);
 
         if (key.Entity is Entity e)
         {
@@ -1120,6 +1124,7 @@ public sealed class KeyHunt : GameType
             AddCol(pusher, "KH_PUSHES", 1);
             CenterAll($"ROUND_TEAM_LOSS_{TeamSuffix(loserTeam)}");
             InfoTeam(realteam, "PUSHED", pusher.NetName, prevOwner?.NetName ?? "");
+            MatchEvents.Raise(MatchEventKind.PointDestroyed, pusher, prevOwner, ObjectiveType.Key, realteam, "pushed");
         }
         else
         {
@@ -1190,6 +1195,7 @@ public sealed class KeyHunt : GameType
             }
             CenterAll($"ROUND_TEAM_LOSS_{TeamSuffix(loserTeam)}");
             InfoTeam(realteam, "DESTROYED", prevOwner?.NetName ?? "");
+            MatchEvents.Raise(MatchEventKind.PointDestroyed, prevOwner, null, ObjectiveType.Key, realteam, "destroyed");
         }
 
         SoundGlobal("KH_DESTROY");        // QC play2all(SND(KH_DESTROY))
@@ -1339,6 +1345,13 @@ public sealed class KeyHunt : GameType
             if (key.Carrier is { } c && (int)c.Team == owner) { keyowner = c.NetName; break; }
         CenterAll($"ROUND_TEAM_WIN_{TeamSuffix(owner)}");
         InfoTeam(owner, "CAPTURE", keyowner);
+        if (MatchEvents.Listening)
+        {
+            Player? capper = null;
+            foreach (var key in Keys.Values)
+                if (key.Carrier is { } c && (int)c.Team == owner) { capper = c; break; }
+            MatchEvents.Raise(MatchEventKind.ObjectiveScore, capper, obj: ObjectiveType.Key, objectTeam: owner);
+        }
 
         // QC capture VFX: a plasma trail linking the carriers + a flash at their midpoint.
         CaptureVfx(owner);

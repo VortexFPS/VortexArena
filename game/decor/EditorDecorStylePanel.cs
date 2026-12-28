@@ -342,7 +342,7 @@ public sealed partial class EditorDecorStylePanel : Control
             button.Pressed += () =>
             {
                 if (_document is null || _activeTheme is null) return;
-                int seed = Random.Shared.Next();
+                int seed = Random.Shared.Next(); // capture-audit: map editor style panel randomize button
                 if (_seedInput.Text.Length > 0 && !int.TryParse(_seedInput.Text, out seed))
                 {
                     _seedInput.GrabFocus();

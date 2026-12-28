@@ -4,6 +4,7 @@ using VortexArena.Common.Gameplay;
 using VortexArena.Formats;
 using VortexArena.Formats.Sidecars;
 using VortexArena.Formats.Vfs;
+using VortexArena.Common.Presentation;
 
 namespace VortexArena.Game.Loaders;
 
@@ -50,6 +51,7 @@ public static class PlayerSoundResolver
     }
 
     private static VirtualFileSystem? _vfs;
+    private static Random _rng => VisualRandom.Sounds; // [T65] the sound visual stream (seeded in replay/capture)
 
     private const string DefaultManifest = "sound/player/default.sounds";
 
@@ -172,9 +174,9 @@ public static class PlayerSoundResolver
         // Pre-built variant strings avoid per-sound string concatenation allocations during combat;
         // oversized variant counts (> MaxEagerVariants) resolve lazily without unbounded allocation.
         if (s.Variants is { Length: > 0 } vars)
-            return vars[Random.Shared.Next(vars.Length)];
+            return vars[_rng.Next(vars.Length)];
         if (s.VariantCount > 0)
-            return s.BasePath + (Random.Shared.Next(s.VariantCount) + 1)
+            return s.BasePath + (_rng.Next(s.VariantCount) + 1)
                 .ToString(System.Globalization.CultureInfo.InvariantCulture);
         return s.BasePath;
     }

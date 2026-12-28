@@ -450,14 +450,15 @@ public sealed class Bans
     }
 
     /// <summary>QC <c>PlayerInIPList</c> / <c>PlayerInIDList</c> combined: is the player in a prefix-match cvar list?</summary>
-    public static bool PlayerInList(Player p, string listCvar)
+    public static bool PlayerInList(Player p, string listCvar) =>
+        PlayerInList(p.NetAddress, p.PersistentId, listCvar);
+
+    private static bool PlayerInList(string netAddress, string persistentId, string listCvar)
     {
         string list = Cvars.String(listCvar);
         if (string.IsNullOrEmpty(list)) return false;
-        bool byIp = p.NetAddress is { Length: > 0 } && p.NetAddress != "local" && p.NetAddress != "bot"
-                    && FindInListAbbrev(p.NetAddress, list);
-        bool byId = !string.IsNullOrEmpty(p.PersistentId) && FindInListAbbrev(p.PersistentId, list);
-        return byIp || byId;
+        return (netAddress != "local" && netAddress != "bot" && FindInListAbbrev(netAddress, list))
+            || FindInListAbbrev(persistentId, list);
     }
 
     /// <summary>QC the mute/playban/voteban <c>add</c>: append the client's IP and/or id to a cvar list (deduped).</summary>
@@ -506,6 +507,10 @@ public sealed class Bans
     /// is true for a non-INGAME client).
     /// </summary>
     public static bool IsPlayBanned(Player p) => PlayerInList(p, PlayBanList);
+
+    // Same prefix rules before ClientConnect, when the verified peer has no player edict yet.
+    internal static bool IsPlayBanned(string netAddress, string persistentId) =>
+        PlayerInList(netAddress, persistentId, PlayBanList);
 
     /// <summary>
     /// QC <c>PlayerInList(client, autocvar_g_voteban_list)</c>: is the player on the vote-ban prefix list (may not

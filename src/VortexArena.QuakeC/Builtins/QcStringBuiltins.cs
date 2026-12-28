@@ -152,12 +152,14 @@ public sealed partial class QcStringBuiltins
         return cut;
     }
 
+    // A UTF-16 unit is at most three UTF-8 bytes. Otherwise use VarBytes for the exact cut and warning.
+    private bool FitsVarText(string text) => text.Length <= (_size - 1) / 3 && !text.Contains('\0');
+
     /// <summary><see cref="VarBytes"/> as text, without encoding it when it obviously fits.</summary>
     private string VarText(int first)
     {
         string text = Concat(first);
-        // A UTF-16 unit is at most three UTF-8 bytes.
-        if (text.Length * 3 < _size && !text.Contains('\0')) return text;
+        if (FitsVarText(text)) return text;
         byte[] z = VarBytes(first);
         return Text(z.AsSpan(0, z.Length - 1));
     }
@@ -252,20 +254,28 @@ public sealed partial class QcStringBuiltins
         return table;
     }
 
+    internal bool TryFastStof(string text, out float value)
+    {
+        // A single digit - what stof is handed by the character-at-a-time loops.
+        if (text.Length == 1 && (uint)(text[0] - '0') <= 9)
+        {
+            value = text[0] - '0';
+            return true;
+        }
+        if (!FitsVarText(text))
+        {
+            value = 0;
+            return false;
+        }
+        value = StringToFloat(text);
+        return true;
+    }
+
     private void Stof(QcVm vm)
     {
         Parms(1, 8, "VM_stof");
-        if (vm.ArgCount == 1)
-        {
-            // A single digit - what stof is handed by the same character-at-a-time loops.
-            string only = vm.ArgString(0);
-            if (only.Length == 1 && (uint)(only[0] - '0') <= 9)
-            {
-                vm.ReturnFloat(only[0] - '0');
-                return;
-            }
-        }
-        vm.ReturnFloat(StringToFloat(VarText(0)));
+        vm.ReturnFloat(vm.ArgCount == 1 && TryFastStof(vm.ArgString(0), out float value)
+            ? value : StringToFloat(VarText(0)));
     }
 
     /// <summary>DarkPlaces stof converts the leading number using atof, then rounds it to a QC float.</summary>

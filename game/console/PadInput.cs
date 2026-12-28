@@ -205,7 +205,7 @@ public sealed partial class PadInput : Node
             case InputEventMouseButton { Pressed: true }:
                 return _tracker.Button(InputDevice.Keyboard);
             case InputEventMouseMotion m:
-                return _tracker.Mouse(m.Relative.Length(), Time.GetTicksMsec() * 0.001);
+                return _tracker.Mouse(m.Relative.Length(), Time.GetTicksMsec() * 0.001); // capture-audit: prompt glyph mouse/pad switcher; input cut off under capture
             case InputEventJoypadButton { Pressed: true } b:
                 return _tracker.Button(InputDevice.Gamepad) | Use(b.Device);
             case InputEventJoypadMotion m:

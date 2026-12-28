@@ -73,4 +73,14 @@ internal sealed class RubblePool<T> where T : struct
         _order[slot] = 0;
         _count--;
     }
+
+    /// <summary>[T76] Free every slot (a replay seek). Storage is kept; the owner's next frame sees an empty pool
+    /// and hides its batches.</summary>
+    public void Clear()
+    {
+        if (_count == 0)
+            return;
+        Array.Clear(_order);
+        _count = 0;
+    }
 }

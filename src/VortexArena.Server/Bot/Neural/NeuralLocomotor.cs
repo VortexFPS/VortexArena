@@ -484,7 +484,8 @@ public sealed class NeuralLocomotor
     /// <summary>
     /// Wave 20 W20-F2: narrow emergency veto for high-speed (&gt; 560 qu/s) chained ordinary hops under
     /// <see cref="TraversalOwnerMode.MovementWeapon"/> camera ownership when cached <c>obs[588] &lt;= -0.5f</c>.
-    /// Never vetoes actual weapon fire (<c>Attack1</c>/<c>Attack2</c>), low/medium speeds, or validated transits.
+    /// Never vetoes actual weapon fire (<c>Attack1</c>/<c>Attack2</c>), validated weapon-gap approaches
+    /// (<see cref="TraversalState.ValidatedWeaponGapActive"/>), low/medium speeds, or validated transits.
     /// Zero extra raycasts and zero heap allocations.
     /// </summary>
     private bool ShouldVetoHighSpeedMovementWeaponHop(
@@ -499,6 +500,8 @@ public sealed class NeuralLocomotor
         if (!strafeOn || !buttonJump || preserveMaskedMove || attackRequested)
             return false;
         if (_traversal.OwnerMode != TraversalOwnerMode.MovementWeapon)
+            return false;
+        if (_traversal.ValidatedWeaponGapActive)
             return false;
         if (bot.IsDead || bot.Health <= 0f || !bot.OnGround || bot.WaterLevel != 0
             || bot.LadderEntity is not null || bot.UsingJetpack || bot.JumpPadCount != 0)

@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Numerics;
+using System.Threading;
 using VortexArena.Common.Framework;
 using VortexArena.Common.Gameplay;
 using VortexArena.Common.Gameplay.Damage;
@@ -587,6 +588,8 @@ public sealed class Wave20SafeSetLaunchAndLiquidTests
                 bot, MakeIntent(edgeGoal), field, features, Vector3.Zero, now, dt, 360f,
                 traceFan: false, tickDt: tickDt);
             Assert.Equal(TraversalOwnerMode.MovementWeapon, loco.Traversal.OwnerMode);
+            Assert.False(loco.Traversal.ValidatedWeaponGapActive,
+                "non-gap WeaponCommitActive must leave ValidatedWeaponGapActive=false so W20-F2 veto still fires");
             Assert.True(loco.LastObservation[NeuralObservation.OffLanding + 12] <= -0.5f,
                 $"expected unsafe straight-jump arc obs[588] <= -0.5, got {loco.LastObservation[NeuralObservation.OffLanding + 12]}");
             Assert.False(vetoedThink.ButtonJump, "high-speed MovementWeapon unsafe ordinary hop MUST be cancelled on Think");
@@ -858,5 +861,265 @@ public sealed class Wave20SafeSetLaunchAndLiquidTests
         Assert.Equal(0, world.PointLiquidContents(Vector3.Zero));
 
         _out.WriteLine($"W20-F3 liquid 2D grid verified: 0/{PointCount} mismatches, {nonZeroHits} hits, 0 B allocs, grid={gridNs:F1} ns/query vs linear={linNs:F1} ns/query ({speedup:F2}x speedup)");
+    }
+
+    // =============================================================================================
+    // Astra Wave 20 Audit Regressions (t-625e0212):
+    // - Finding #1: ValidatedWeaponGapActive preserves required Stage 8 TrickJumps takeoff
+    // - Finding #2: Atomic immutable LiquidSpatialSnapshot under ShareForThread(true) chunk swaps
+    // =============================================================================================
+
+    [Fact]
+    public void W20F2_AstraFinding1_Stage8TrickJumps_ValidatedWeaponGapJumpNotVetoed_ClearsGapAndLandsSafely()
+    {
+        ResetWave20Cvars();
+        try
+        {
+            TrainingEnv.ExtraCvars["bot_neural_traversal_gaze"] = "1";
+            TrainingEnv.ExtraCvars["bot_neural_pro_strafe"] = "1";
+            TrainingEnv.ExtraCvars["bot_neural_auto_reset"] = "0";
+
+            var env = new TrainingEnv(new TrainingEnv.Config
+            {
+                Agents = 1,
+                Stage = CourseGenerator.Stage.TrickJumps,
+                Seed = 22,
+                ObsSize = NeuralObservation.Size,
+                TraceFan = false,
+                WeaponChance = 1f,
+                PermitFlipChance = 0f,
+                AimConstraintChance = 0f,
+            });
+            var obs = new float[NeuralObservation.Size];
+            var rew = new float[1];
+            var done = new byte[1];
+            var trunc = new byte[1];
+            var act = new float[ActionEncoding.Size];
+            try
+            {
+                env.Reset(obs);
+                Player p = env.AgentPlayer(0);
+                BotBrain brain = env.AgentBrain(0);
+                NeuralLocomotor? loco = brain.Locomotor;
+                Assert.NotNull(loco);
+                Assert.NotNull(brain.IntentOverride);
+
+                // Place player at the exact Astra Finding #1 takeoff rim (-12, 0, 24.03125) and run one neutral
+                // zero-velocity step so TrainingEnv refreshes the live corridor/ribbon/distanceHere at the rim.
+                p.Origin = new Vector3(-12f, 0f, 24.03125f);
+                p.OldOrigin = p.Origin;
+                p.Velocity = Vector3.Zero;
+                p.Flags |= EntFlags.OnGround | EntFlags.JumpReleased;
+                p.GroundNormal = Vector3.UnitZ;
+                p.WaterLevel = 0;
+                env.World!.ServerServices.ServerEntities.LinkPlayer(p);
+                env.Step(act, obs, rew, done, trunc);
+
+                // Now set the exact high-speed rim approach state (-12, 0, 24.03125), vel (650, 130, 0),
+                // and rebuild the 608-float observation so obs[588] reflects this rim launch.
+                p.Origin = new Vector3(-12f, 0f, 24.03125f);
+                p.OldOrigin = p.Origin;
+                p.Velocity = new Vector3(650f, 130f, 0f);
+                p.Flags |= EntFlags.OnGround | EntFlags.JumpReleased;
+                p.GroundNormal = Vector3.UnitZ;
+                p.WaterLevel = 0;
+                env.World.ServerServices.ServerEntities.LinkPlayer(p);
+
+                MoveIntent takeoffIntent = brain.IntentOverride!(default);
+                loco!.BuildObservationOnly(
+                    p,
+                    in takeoffIntent,
+                    env.World.Bots.Neural!.Field,
+                    env.World.Bots.Neural.Features,
+                    p.ViewAngles,
+                    env.World.Time,
+                    traceFan: false);
+
+                Assert.Equal(608, loco.LastObservation.Length);
+                float obs588 = loco.LastObservation[NeuralObservation.OffLanding + 12];
+                Assert.Equal(-1f, obs588);
+
+                // Step 0: forward + jump, NO attacks (Attack1=0, Attack2=0, WeaponSelect=none).
+                act[0] = 1f; // MoveForward = 1
+                act[1] = 1f; // Jump = true
+                act[2] = 0f;
+                act[3] = 0f; // Attack1 = false
+                act[4] = 0f; // Attack2 = false
+                act[5] = 0f; // WeaponSelect = -1
+                act[6] = 0f;
+                act[7] = 0f;
+
+                env.Step(act, obs, rew, done, trunc);
+
+                Assert.Equal(TraversalOwnerMode.MovementWeapon, loco.Traversal.OwnerMode);
+                Assert.True(loco.Traversal.ValidatedWeaponGapActive,
+                    "Stage 8 TrickJumps validated gap approach MUST set ValidatedWeaponGapActive");
+                Assert.False(loco.LastUnsafeHopCancelled,
+                    "W20-F2 MovementWeapon hop veto MUST NOT cancel a validated required weapon-gap jump");
+                Assert.False(p.OnGround, "required gap jump must launch the bot airborne");
+                Assert.True(p.Origin.Z > 24.5f && p.Velocity.Z > 0f,
+                    $"expected upward gap takeoff, got origin={p.Origin}, vel={p.Velocity}");
+                Assert.False(p.IsDead);
+
+                // Continue stepping forward (no jump, no attacks) until the bot clears the gap and lands safely.
+                act[1] = 0f;
+                bool landedSafelyAcrossGap = false;
+                Vector3 landOrigin = p.Origin;
+                int landStep = -1;
+                for (int s = 1; s <= 40; s++)
+                {
+                    env.Step(act, obs, rew, done, trunc);
+                    Assert.False(p.IsDead, $"bot died at step {s}, origin={p.Origin}, vel={p.Velocity}");
+                    if (p.OnGround && p.Origin.X > 150f && p.Origin.Z > 0f)
+                    {
+                        landedSafelyAcrossGap = true;
+                        landOrigin = p.Origin;
+                        landStep = s;
+                        break;
+                    }
+                    if (done[0] != 0)
+                    {
+                        // Reached goal cleanly while alive.
+                        if (!p.IsDead && p.Origin.X > 150f)
+                        {
+                            landedSafelyAcrossGap = true;
+                            landOrigin = p.Origin;
+                            landStep = s;
+                        }
+                        break;
+                    }
+                }
+
+                Assert.True(landedSafelyAcrossGap,
+                    $"expected bot to clear TrickJumps gap and land safely across gap; final origin={p.Origin}, vel={p.Velocity}, onGround={p.OnGround}, dead={p.IsDead}, done={done[0]}");
+                // After landing safely on the reachable far platform, next decision leaves MovementWeapon and clears ValidatedWeaponGapActive.
+                env.Step(act, obs, rew, done, trunc);
+                Assert.False(loco.Traversal.ValidatedWeaponGapActive,
+                    "ValidatedWeaponGapActive must clear to false once off the validated gap approach");
+                _out.WriteLine($"Astra Finding #1 verified: Stage 8 TrickJumps seed 22 takeoff obs[588]={obs588:F1}, ValidatedWeaponGapActive=true, jump NOT vetoed, landed safely at {landOrigin} on step {landStep}, cleared on far platform");
+            }
+            finally
+            {
+                env.Shutdown();
+            }
+        }
+        finally
+        {
+            ResetWave20Cvars();
+        }
+    }
+
+    [Fact]
+    public void W20F3_AstraFinding2_ShareForThreadLiveChunks_50kConcurrentSwaps_ZeroExceptions_100PctWaterHits()
+    {
+        var world = new CollisionWorld();
+        world.AddBrush(Brush.FromBox(new Vector3(-4096f, -512f, -64f), new Vector3(4096f, 512f, -32f), SuperContents.Solid));
+        world.BuildGrid();
+
+        // Both sets cover probe (912, 20, 20) inside box i=7 ([896,960] x [0,64] x [0,64]), while producing
+        // drastically different 2D liquid grid origins, dimensions, cell counts, and query cell indices (7 vs 31).
+        var water8 = new Brush[8];
+        for (int i = 0; i < 8; i++)
+        {
+            float x0 = i * 128f;
+            water8[i] = Brush.FromBox(new Vector3(x0, 0f, 0f), new Vector3(x0 + 64f, 64f, 64f), SuperContents.Water);
+        }
+
+        var water32 = new Brush[32];
+        for (int k = 0; k < 32; k++)
+        {
+            int idx = k - 24; // -24..7 -> box idx=7 is [896,960] x [0,64] x [0,64]
+            float x0 = idx * 128f;
+            water32[k] = Brush.FromBox(new Vector3(x0, 0f, 0f), new Vector3(x0 + 64f, 64f, 64f), SuperContents.Water);
+        }
+
+        Vector3 probe = new(912f, 20f, 20f);
+        world.SetChunkBrushes(0, 0, 0, 1024f, water8);
+        int cells8 = world.LiquidGridCellCount;
+        Assert.Equal(SuperContents.Water, world.PointLiquidContents(probe));
+
+        world.SetChunkBrushes(0, 0, 0, 1024f, water32);
+        int cells32 = world.LiquidGridCellCount;
+        Assert.Equal(SuperContents.Water, world.PointLiquidContents(probe));
+        Assert.NotEqual(cells8, cells32);
+
+        world.SetChunkBrushes(0, 0, 0, 1024f, water8);
+        CollisionWorld sharedLive = world.ShareForThread(followChunkUpdates: true);
+        CollisionWorld sharedFrozen = world.ShareForThread(followChunkUpdates: false);
+
+        Assert.Equal(SuperContents.Water, sharedLive.PointLiquidContents(probe));
+        Assert.Equal(SuperContents.Water, sharedFrozen.PointLiquidContents(probe));
+
+        const int SwapCount = 50_000;
+        using var startGate = new ManualResetEventSlim(false);
+        using var readerReady = new ManualResetEventSlim(false);
+        int writerDone = 0;
+        long totalReads = 0;
+        long waterHits = 0;
+        long nonWaterHits = 0;
+        Exception? readerException = null;
+
+        var reader = new Thread(() =>
+        {
+            readerReady.Set();
+            startGate.Wait();
+            try
+            {
+                while (Volatile.Read(ref writerDone) == 0)
+                {
+                    int pc = sharedLive.PointLiquidContents(probe);
+                    totalReads++;
+                    if (pc == SuperContents.Water)
+                        waterHits++;
+                    else
+                        nonWaterHits++;
+                }
+            }
+            catch (Exception ex)
+            {
+                readerException = ex;
+            }
+        })
+        {
+            IsBackground = true,
+            Name = "W20F3_LiquidConcurrencyReader",
+        };
+
+        reader.Start();
+        Assert.True(readerReady.Wait(TimeSpan.FromSeconds(5)));
+        startGate.Set();
+
+        for (int i = 0; i < SwapCount; i++)
+        {
+            world.SetChunkBrushes(0, 0, 0, 1024f, (i & 1) == 0 ? water32 : water8);
+        }
+
+        Volatile.Write(ref writerDone, 1);
+        Assert.True(reader.Join(TimeSpan.FromSeconds(30)), "reader thread failed to finish in time");
+
+        Assert.Null(readerException);
+        Assert.True(totalReads > 0, "reader thread must execute concurrent queries during chunk swaps");
+        Assert.Equal(0L, nonWaterHits);
+        Assert.Equal(totalReads, waterHits);
+
+        // Verify warm hot path on live share allocates 0 B after swaps settle.
+        _ = sharedLive.PointLiquidContents(probe);
+        int warmMismatches = 0;
+        long allocBefore = GC.GetAllocatedBytesForCurrentThread();
+        for (int k = 0; k < 2000; k++)
+        {
+            if (sharedLive.PointLiquidContents(probe) != SuperContents.Water)
+                warmMismatches++;
+        }
+        long warmAllocBytes = GC.GetAllocatedBytesForCurrentThread() - allocBefore;
+        Assert.Equal(0, warmMismatches);
+        Assert.Equal(0L, warmAllocBytes);
+
+        // Verify liveChunks: true follows ClearChunkBrushes while liveChunks: false preserves its immutable snapshot.
+        world.ClearChunkBrushes();
+        Assert.Equal(0, sharedLive.PointLiquidContents(probe));
+        Assert.Equal(SuperContents.Water, sharedFrozen.PointLiquidContents(probe));
+
+        _out.WriteLine($"Astra Finding #2 verified: {SwapCount} concurrent chunk swaps (8<->32 water boxes, cells {cells8}<->{cells32}), {totalReads} concurrent live-share reads, 0 exceptions, 100% Water hits, 0 B warm allocs");
     }
 }

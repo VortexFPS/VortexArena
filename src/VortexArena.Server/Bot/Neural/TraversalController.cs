@@ -51,6 +51,7 @@ public struct TraversalState
     // Ownership, recovery, pro-strafe, and shadow diagnostic fields (all value types).
     public TraversalOwnerMode OwnerMode;
     public TraversalOwnerMode PrevOwnerMode;
+    public bool ValidatedWeaponGapActive;
     public bool InRecovery;
     public float RecoveryStartTime;
     public float LastAcceptedAttackFinished;
@@ -246,6 +247,7 @@ public static class TraversalController
         state.ExcludedProStrafe = excludeProStrafe;
         state.UnsafeHopCancelled = false;
         state.LastRunwaySafe = false;
+        state.ValidatedWeaponGapActive = false;
 
         // Detect external perturbations / discontinuities before computing targets.
         bool discontinuity = AdoptExternalViewAndDiscontinuities(ref state, bot, currentView, now);
@@ -289,6 +291,7 @@ public static class TraversalController
 
         // Priority 4: movement-weapon preparation or firing.
         bool weaponActive = false;
+        bool validatedGapApproach = false;
         if (intent.WeaponMovementAllowed)
         {
             Weapon? requested = NeuralObservation.MovementWeaponAt(action.WeaponSelect);
@@ -304,7 +307,7 @@ public static class TraversalController
             if (firingMovement && intent.WeaponFireReady)
                 state.WeaponUntil = MathF.Max(state.WeaponUntil, now + WeaponPostFireRecoverySeconds);
 
-            bool validatedGapApproach = IsValidatedWeaponGapApproach(bot, in intent, field);
+            validatedGapApproach = IsValidatedWeaponGapApproach(bot, in intent, field);
             weaponActive = genuineSwitch
                 || firingMovement
                 || intent.WeaponCommitActive
@@ -319,6 +322,7 @@ public static class TraversalController
         if (weaponActive)
         {
             EnterNonTraversal(ref state, TraversalOwnerMode.MovementWeapon, currentView, cancelWeapon: false);
+            state.ValidatedWeaponGapActive = validatedGapApproach;
             return;
         }
 
@@ -1850,6 +1854,7 @@ public static class TraversalController
     private static void EnterNonTraversal(ref TraversalState state, TraversalOwnerMode mode, Vector3 currentView, bool cancelWeapon)
     {
         state.OwnerMode = mode;
+        state.ValidatedWeaponGapActive = false;
         state.Active = false;
         state.AllowRepeatProjection = false;
         state.ProStrafeDecisionEligible = false;

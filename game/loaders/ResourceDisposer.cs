@@ -157,7 +157,11 @@ internal static class ResourceDisposer
 
     internal static void AddMesh(HashSet<Resource> into, Mesh? mesh)
     {
-        if (mesh is null || !GodotObject.IsInstanceValid(mesh) || PlayerModel.IsPlaceholder(mesh))
+        if (mesh is null || !GodotObject.IsInstanceValid(mesh)
+            || PlayerModel.IsPlaceholder(mesh)
+            || SpriteModel.IsShared(mesh)
+            || VortexArena.Game.Client.Particles.DecalSplats.IsShared(mesh)
+            || WearCache.Owns(mesh))
             return;
         if (!into.Add(mesh))
             return;
@@ -168,7 +172,11 @@ internal static class ResourceDisposer
 
     internal static void Add(HashSet<Resource> into, Resource? r)
     {
-        if (r is null || r is Shader || !GodotObject.IsInstanceValid(r) || PlayerModel.IsPlaceholder(r))
+        if (r is null || r is Shader || !GodotObject.IsInstanceValid(r)
+            || PlayerModel.IsPlaceholder(r)
+            || SpriteModel.IsShared(r)
+            || VortexArena.Game.Client.Particles.DecalSplats.IsShared(r)
+            || WearCache.Owns(r))
             return;
         into.Add(r);
     }

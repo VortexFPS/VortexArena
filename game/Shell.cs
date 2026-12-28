@@ -1034,6 +1034,8 @@ public partial class Shell : Node
         Client.DpDynamicLightBuffer.ReleaseStaticResources();
         Client.PlayerModel.DrainSkeletonPool();
         Client.WearCache.ReleaseStaticResources();
+        Loaders.SpriteModel.ReleaseStaticResources();
+        Client.Particles.DecalSplats.ReleaseStaticResources();
         Loaders.WorldMegaBatch.ReleaseStaticResources();
         Vmap.EditorWorldMegaBatch.ReleaseStaticResources();
         Client.DisplayFramebuffer.ReleaseStaticResources();

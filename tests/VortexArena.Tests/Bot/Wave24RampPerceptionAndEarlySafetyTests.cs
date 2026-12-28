@@ -307,15 +307,16 @@ public sealed class Wave24RampPerceptionAndEarlySafetyTests
             Assert.Equal(1f, flatJump[12]);
             Assert.Equal(-1f, rampJump[12]);
 
-            // Verify jumpVz cap at jv * 2.5f: vz = 1.5 * jv (405 -> 2.5*jv) and vz = 4.0 * jv (1080 -> clamped to 2.5*jv)
-            // MUST produce bit-exact identical 588..599 jump arcs!
-            field.SampleLandingAndClearance(origin, new Vector3(340f, 0f, 405f), onGround: true, isDucked: false,
-                gravity: 800f, jumpVelocity: 270f, maxSpeed: 360f, Vector3.UnitX, cappedJump);
-            field.SampleLandingAndClearance(origin, new Vector3(340f, 0f, 1080f), onGround: true, isDucked: false,
-                gravity: 800f, jumpVelocity: 270f, maxSpeed: 360f, Vector3.UnitX, hugeVzJump);
-            for (int i = 12; i < 24; i++)
+            // Finding #4: PlayerPhysics.PlayerJump adds jv onto upward ramp velocity.Z UNCAPPED on ramps!
+            // Verify fast ramp v=(720,0,480) with jv=260 predicts jumpVz=740, matching airborne EvaluateBallisticArc(vz=740)
+            // bit-for-bit across all 12 jump-hypothesis floats (588..599 vs airborne 576..587)!
+            field.SampleLandingAndClearance(origin, new Vector3(720f, 0f, 480f), onGround: true, isDucked: false,
+                gravity: 800f, jumpVelocity: 260f, maxSpeed: 360f, Vector3.UnitX, cappedJump);
+            field.SampleLandingAndClearance(origin, new Vector3(720f, 0f, 740f), onGround: false, isDucked: false,
+                gravity: 800f, jumpVelocity: 260f, maxSpeed: 360f, Vector3.UnitX, hugeVzJump);
+            for (int i = 0; i < 12; i++)
             {
-                Assert.Equal(BitConverter.SingleToInt32Bits(cappedJump[i]), BitConverter.SingleToInt32Bits(hugeVzJump[i]));
+                Assert.Equal(BitConverter.SingleToInt32Bits(hugeVzJump[i]), BitConverter.SingleToInt32Bits(cappedJump[12 + i]));
             }
 
             _out.WriteLine($"W24-A ramp-jump: flat obs[588]={flatJump[12]:F2} t={flatJump[13]:F3} vs ramp(vz=210) obs[588]={rampJump[12]:F2} t={rampJump[13]:F3}");
@@ -814,7 +815,8 @@ public sealed class Wave24RampPerceptionAndEarlySafetyTests
             TrainingEnv.ExtraCvars["bot_neural_safety_verifier"] = "1";
             TrainingEnv.ExtraCvars["bot_neural_safety_early_ticks"] = "48";
 
-            // Excluded stages (generated S1..S5, S7, S8 and Stage 12 ArrivalHold) MUST stay at legacy 32.
+            // Excluded stages (generated S1..S5, S7, S8, Stage 12 ArrivalHold, and Stage 15 FastCaptureAndCamera)
+            // MUST stay inactive and at legacy 32.
             CourseGenerator.Stage[] excludedStages =
             {
                 CourseGenerator.Stage.Flat,
@@ -825,6 +827,7 @@ public sealed class Wave24RampPerceptionAndEarlySafetyTests
                 CourseGenerator.Stage.Transits,
                 CourseGenerator.Stage.TrickJumps,
                 CourseGenerator.Stage.ArrivalHold,
+                CourseGenerator.Stage.FastCaptureAndCamera,
             };
             foreach (CourseGenerator.Stage stage in excludedStages)
             {
@@ -836,13 +839,14 @@ public sealed class Wave24RampPerceptionAndEarlySafetyTests
                 Assert.Equal(NeuralSafetyVerifier.ShortForecastTicks, env.EffectiveSafetyShortForecastTicks);
             }
 
-            // Supported real-map stages (S6, S9, S10, S11) activate 48 ONLY during training, NEVER in BenchMode or eval!
+            // Supported real-map stages (strictly S6, S9, S10, S11) activate 48 ONLY during training when
+            // bot_neural_safety_verifier=1, NEVER in BenchMode, NEVER with eval policy, and NEVER when verifier=0!
             CourseGenerator.Stage[] activeStages =
             {
                 CourseGenerator.Stage.RealMaps,
                 CourseGenerator.Stage.CombatTraversal,
                 CourseGenerator.Stage.RealCtf,
-                CourseGenerator.Stage.FastCaptureAndCamera,
+                CourseGenerator.Stage.WaypointCircuits,
             };
             PolicyNetwork dummyEval = PolicyNetwork.CreateUntrained(TrainingEnv.ObservationSize, ActionSpace.Size);
             foreach (CourseGenerator.Stage stage in activeStages)
@@ -868,6 +872,18 @@ public sealed class Wave24RampPerceptionAndEarlySafetyTests
                 Assert.False(envBench.IsSafetyVerifierActive);
                 Assert.Equal(NeuralSafetyVerifier.ShortForecastTicks, envBench.EffectiveSafetyShortForecastTicks);
             }
+
+            // When bot_neural_safety_verifier == 0, bot_neural_safety_early_ticks MUST have zero effect (stays 32).
+            TrainingEnv.ExtraCvars["bot_neural_safety_verifier"] = "0";
+            TrainingEnv.ExtraCvars["bot_neural_safety_early_ticks"] = "56";
+            var verifierOffEnv = new TrainingEnv(new TrainingEnv.Config
+            {
+                Agents = 1, Stage = CourseGenerator.Stage.RealMaps, Seed = 2405, BenchMode = false, TraceFan = false,
+            });
+            Assert.False(verifierOffEnv.IsSafetyVerifierActive);
+            Assert.Equal(NeuralSafetyVerifier.ShortForecastTicks, verifierOffEnv.EffectiveSafetyShortForecastTicks);
+            TrainingEnv.ExtraCvars["bot_neural_safety_verifier"] = "1";
+            TrainingEnv.ExtraCvars["bot_neural_safety_early_ticks"] = "48";
 
             // Verify clamping: 0 -> 32, negative -> 32, positive < 32 -> 32, 56 -> 56, 128 -> 64.
             var s6Env = new TrainingEnv(new TrainingEnv.Config
@@ -1088,6 +1104,171 @@ public sealed class Wave24RampPerceptionAndEarlySafetyTests
         finally
         {
             wProbe.Gw.Shutdown();
+        }
+    }
+
+    [Fact]
+    public void W24_AstraF1_LowRoofNonStandableFloor_AbstainsAsUncertain_WhileSlimeRemainsUnsafe()
+    {
+        // Astra Finding #1: flat floor z=0 with low solid roof z=71..144 over x=0..256 (clearance 71 < NavFieldBaker 72,
+        // but >= live 69-unit standing hull). Live player walks cleanly at 100 HP -> verifier MUST abstain (Uncertain,
+        // ChosenUnsafe=false, Penalty=0, SafeActionMask=0) at early_ticks=48 and 56 from both x=-288 and x=-192!
+        var col = new CollisionWorld();
+        col.AddBrush(Brush.FromBox(new Vector3(-1024f, -1024f, -64f), new Vector3(1024f, 1024f, 0f), SuperContents.Solid));
+        col.AddBrush(Brush.FromBox(new Vector3(0f, -256f, 71f), new Vector3(256f, 256f, 144f), SuperContents.Solid));
+        // Separate true Slime pit on y in [400, 700] to confirm actual harmful floors still return UnsafeLethal!
+        col.AddBrush(Brush.FromBox(new Vector3(0f, 400f, -32f), new Vector3(256f, 700f, 32f), SuperContents.Slime));
+        col.BuildGrid();
+
+        var gw = new GameWorld(col, new List<EntityDict>
+        {
+            new("worldspawn"),
+            new("info_player_deathmatch", new Vector3(-288f, 0f, 24f)),
+        });
+        gw.Boot("dm");
+        try
+        {
+            NavField field = NavFieldBaker.Bake(col, "w24_f1_lowroof", NavFieldIo.GeometryHash(col), gw.Services.EntityTable.All);
+            var features = new MapFeatures();
+            features.Build(gw.Services.EntityTable.All, gw.Warpzones.Zones);
+            var route = NavDistanceField.Build(field, new Vector3(600f, 0f, 24f));
+            var verifier = new NeuralSafetyVerifier();
+            Player bot = gw.Clients.ClientConnect(isBot: true, netName: "f1_bot").Player;
+            bot.Mins = SpawnSystem.PlayerMins;
+            bot.Maxs = SpawnSystem.PlayerMaxs;
+            bot.Angles = Vector3.Zero;
+            bot.ViewAngles = Vector3.Zero;
+            var chosen = new NeuralAction { MoveForward = 1f, MoveRight = 0f, Jump = false, WeaponSelect = -1 };
+            float[] obs = new float[NeuralObservation.Size];
+
+            foreach (float startX in new[] { -288f, -192f })
+            {
+                bot.Origin = new Vector3(startX, 0f, 24f);
+                bot.OldOrigin = bot.Origin;
+                bot.Velocity = new Vector3(360f, 0f, 0f);
+                bot.Flags = EntFlags.OnGround | EntFlags.JumpReleased;
+                bot.GroundNormal = Vector3.UnitZ;
+                bot.Health = 100f;
+                bot.DeadState = DeadFlag.No;
+                gw.ServerServices.ServerEntities.LinkPlayer(bot);
+
+                field.SampleLandingAndClearance(bot.Origin, bot.Velocity, onGround: true, isDucked: false,
+                    gravity: 800f, jumpVelocity: 270f, maxSpeed: 360f, Vector3.UnitX,
+                    obs.AsSpan(NeuralObservation.OffLanding, NavField.LandingFloats));
+
+                foreach (int ticks in new[] { 32, 48, 56 })
+                {
+                    SafetyVerificationResult res = verifier.Evaluate(
+                        bot, in chosen, Vector3.UnitX, obs, field, route, features,
+                        gw.Time, maxSpeed: 360f, worldMinsZ: -512f, isStage12: false, shortForecastTicks: ticks);
+                    Assert.False(res.ChosenUnsafe, $"Low roof z=71 from x={startX} at ticks={ticks} MUST NOT be ChosenUnsafe!");
+                    Assert.Equal(0f, res.Penalty);
+                    Assert.Equal(0u, res.SafeActionMask);
+                }
+            }
+
+            // Negative control: running straight into actual Slime pit MUST still report ChosenUnsafe=true!
+            bot.Origin = new Vector3(-160f, 550f, 24f);
+            bot.OldOrigin = bot.Origin;
+            bot.Velocity = new Vector3(360f, 0f, 0f);
+            bot.Flags = EntFlags.OnGround | EntFlags.JumpReleased;
+            bot.GroundNormal = Vector3.UnitZ;
+            gw.ServerServices.ServerEntities.LinkPlayer(bot);
+            field.SampleLandingAndClearance(bot.Origin, bot.Velocity, onGround: true, isDucked: false,
+                gravity: 800f, jumpVelocity: 270f, maxSpeed: 360f, Vector3.UnitX,
+                obs.AsSpan(NeuralObservation.OffLanding, NavField.LandingFloats));
+            SafetyVerificationResult slimeRes = verifier.Evaluate(
+                bot, in chosen, Vector3.UnitX, obs, field, route: null, features,
+                gw.Time, maxSpeed: 360f, worldMinsZ: -512f, isStage12: false, shortForecastTicks: 48);
+            Assert.True(slimeRes.Evaluated && slimeRes.ChosenUnsafe, "True Slime pit MUST remain ChosenUnsafe!");
+            _out.WriteLine($"W24 F1 low-roof abstain passed; slime control unsafe={slimeRes.ChosenUnsafe} mask=0x{slimeRes.SafeActionMask:x}");
+        }
+        finally
+        {
+            gw.Shutdown();
+        }
+    }
+
+    [Fact]
+    public void W24_AstraF3_ConvexRampCrestLaunch_AndOverheadRoofUnderpass_MatchLivePhysics()
+    {
+        // Case A: x=0..192 ramp z=0..128 -> flat crest x=192..240 z=128 -> x=240..336 z=48 -> void.
+        // At (160, 0, 141.3709) with v=(270, 0, 180), live physics launches over crest into void -> obs[576] MUST NOT be +1!
+        {
+            var col = new CollisionWorld();
+            col.AddBrush(BuildRampBrush(0f, 192f, -512f, 512f, 0f, 128f, -64f));
+            col.AddBrush(Brush.FromBox(new Vector3(192f, -512f, -64f), new Vector3(240f, 512f, 128f), SuperContents.Solid));
+            col.AddBrush(Brush.FromBox(new Vector3(240f, -512f, -64f), new Vector3(336f, 512f, 48f), SuperContents.Solid));
+            col.BuildGrid();
+            var gw = new GameWorld(col, new List<EntityDict>
+            {
+                new("worldspawn"),
+                new("info_player_deathmatch", new Vector3(32f, 0f, 48f)),
+            });
+            gw.Boot("dm");
+            try
+            {
+                NavField field = NavFieldBaker.Bake(col, "w24_f3_crest270", NavFieldIo.GeometryHash(col), gw.Services.EntityTable.All);
+                Span<float> landing = stackalloc float[NavField.LandingFloats];
+                field.SampleLandingAndClearance(new Vector3(160f, 0f, 141.3709f), new Vector3(270f, 0f, 180f),
+                    onGround: true, isDucked: false, gravity: 800f, jumpVelocity: 260f, maxSpeed: 360f, Vector3.UnitX, landing);
+                Assert.True(landing[0] <= -0.5f, $"Crest 270/180 launches into void; expected obs[576] <= -0.5, got {landing[0]:F2} @ t={landing[1]:F3}");
+                _out.WriteLine($"W24 F3 Case A (crest 270/180): obs[576]={landing[0]:F2} t={landing[1]:F3}");
+            }
+            finally { gw.Shutdown(); }
+        }
+
+        // Case B: x=0..192 ramp z=0..128 -> flat plateau x=192..256 z=128 -> x=256..432 z=48 -> void.
+        // At (160, 0, 141.3709) with v=(320, 0, 213.333), live physics launches over plateau & terrace into void!
+        {
+            var col = new CollisionWorld();
+            col.AddBrush(BuildRampBrush(0f, 192f, -512f, 512f, 0f, 128f, -64f));
+            col.AddBrush(Brush.FromBox(new Vector3(192f, -512f, -64f), new Vector3(256f, 512f, 128f), SuperContents.Solid));
+            col.AddBrush(Brush.FromBox(new Vector3(256f, -512f, -64f), new Vector3(432f, 512f, 48f), SuperContents.Solid));
+            col.BuildGrid();
+            var gw = new GameWorld(col, new List<EntityDict>
+            {
+                new("worldspawn"),
+                new("info_player_deathmatch", new Vector3(32f, 0f, 48f)),
+            });
+            gw.Boot("dm");
+            try
+            {
+                NavField field = NavFieldBaker.Bake(col, "w24_f3_crest320", NavFieldIo.GeometryHash(col), gw.Services.EntityTable.All);
+                Span<float> landing = stackalloc float[NavField.LandingFloats];
+                field.SampleLandingAndClearance(new Vector3(160f, 0f, 141.3709f), new Vector3(320f, 0f, 213.333f),
+                    onGround: true, isDucked: false, gravity: 800f, jumpVelocity: 260f, maxSpeed: 360f, Vector3.UnitX, landing);
+                _out.WriteLine($"W24 F3 Case B (crest 320/213): obs[576]={landing[0]:F2} t={landing[1]:F3}");
+                Assert.True(landing[0] <= -0.5f, $"Crest 320/213 launches over plateau into void; expected obs[576] <= -0.5, got {landing[0]:F2} @ t={landing[1]:F3}");
+            }
+            finally { gw.Shutdown(); }
+        }
+
+        // Case C: x=0..192 ramp z=0..128 + overhead roof x=128..368 z=200..232 over deck x=192..368 z=48.
+        // Live player bonks under z=200 roof and lands safely on z=48 -> obs[576] MUST predict +1 (NOT -0.5 wall)!
+        {
+            var col = new CollisionWorld();
+            col.AddBrush(BuildRampBrush(0f, 192f, -512f, 512f, 0f, 128f, -64f));
+            col.AddBrush(Brush.FromBox(new Vector3(192f, -512f, -64f), new Vector3(368f, 512f, 48f), SuperContents.Solid));
+            col.AddBrush(Brush.FromBox(new Vector3(128f, -512f, 200f), new Vector3(368f, 512f, 232f), SuperContents.Solid));
+            col.BuildGrid();
+            var gw = new GameWorld(col, new List<EntityDict>
+            {
+                new("worldspawn"),
+                new("info_player_deathmatch", new Vector3(32f, 0f, 48f)),
+            });
+            gw.Boot("dm");
+            try
+            {
+                NavField field = NavFieldBaker.Bake(col, "w24_f3_roof", NavFieldIo.GeometryHash(col), gw.Services.EntityTable.All);
+                field.BindCollisionWorld(col);
+                Span<float> landing = stackalloc float[NavField.LandingFloats];
+                field.SampleLandingAndClearance(new Vector3(160f, 0f, 141.3709f), new Vector3(270f, 0f, 180f),
+                    onGround: true, isDucked: false, gravity: 800f, jumpVelocity: 260f, maxSpeed: 360f, Vector3.UnitX, landing);
+                _out.WriteLine($"W24 F3 Case C (roof x128..368 z200..232): obs[576]={landing[0]:F2} t={landing[1]:F3}");
+                Assert.Equal(1f, landing[0]);
+            }
+            finally { gw.Shutdown(); }
         }
     }
 }

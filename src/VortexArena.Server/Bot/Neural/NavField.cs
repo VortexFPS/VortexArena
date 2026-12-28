@@ -1154,16 +1154,17 @@ public sealed class NavField
         // 576..587: Continue along velocity (0, +30, -30 deg)
         if (onGround)
         {
-            // W24-A: carry upward ramp velocity into continue and jump hypotheses while keeping
-            // flat/downhill ground (velocity.Z <= 0) 100% bit-identical to legacy behavior.
-            float initialVz = velocity.Z > 30f ? MathF.Min(velocity.Z, 450f) : 0f;
-            EvaluateGroundedContinueArc(origin.X, origin.Y, feetZ, baseFloorZ, h0x, h0y, arcSpeed, initialVz, g, hullH, checkLiquid, dest.Slice(0, 4));
-            EvaluateGroundedContinueArc(origin.X, origin.Y, feetZ, baseFloorZ, h1x, h1y, arcSpeed, initialVz, g, hullH, checkLiquid, dest.Slice(4, 4));
-            EvaluateGroundedContinueArc(origin.X, origin.Y, feetZ, baseFloorZ, h2x, h2y, arcSpeed, initialVz, g, hullH, checkLiquid, dest.Slice(8, 4));
+            // W24-A: carry exact uncapped upward ramp velocity into continue and jump hypotheses while
+            // keeping flat/downhill ground (velocity.Z <= 0) 100% bit-identical to legacy behavior.
+            float initialVz = (float.IsFinite(velocity.Z) && velocity.Z > 30f) ? velocity.Z : 0f;
+            float continueStartZ = initialVz > 0f ? MathF.Max(baseFloorZ, feetZ) : baseFloorZ;
+            EvaluateGroundedContinueArc(origin.X, origin.Y, feetZ, continueStartZ, h0x, h0y, arcSpeed, initialVz, g, hullH, checkLiquid, dest.Slice(0, 4));
+            EvaluateGroundedContinueArc(origin.X, origin.Y, feetZ, continueStartZ, h1x, h1y, arcSpeed, initialVz, g, hullH, checkLiquid, dest.Slice(4, 4));
+            EvaluateGroundedContinueArc(origin.X, origin.Y, feetZ, continueStartZ, h2x, h2y, arcSpeed, initialVz, g, hullH, checkLiquid, dest.Slice(8, 4));
 
             // 588..599: Grounded jump hypotheses (0, +30, -30 deg)
             // PlayerPhysics.PlayerJump adds mjumpheight onto upward ramp velocity.Z (uncapped on ramps).
-            float jumpVz = velocity.Z > 0f ? MathF.Min(velocity.Z + jv, jv * 2.5f) : jv;
+            float jumpVz = (float.IsFinite(velocity.Z) && velocity.Z > 0f) ? (velocity.Z + jv) : jv;
             EvaluateBallisticArc(origin.X, origin.Y, feetZ, h0x, h0y, arcSpeed, jumpVz, g, hullH, checkLiquid, dest.Slice(12, 4));
             EvaluateBallisticArc(origin.X, origin.Y, feetZ, h1x, h1y, arcSpeed, jumpVz, g, hullH, checkLiquid, dest.Slice(16, 4));
             EvaluateBallisticArc(origin.X, origin.Y, feetZ, h2x, h2y, arcSpeed, jumpVz, g, hullH, checkLiquid, dest.Slice(20, 4));
@@ -1283,7 +1284,7 @@ public sealed class NavField
         bool grounded = true;
         float fallStartT = 0f, fallStartZ = startFloorZ, fallStartVz = 0f;
         float climbVz = initialVz;
-        float maxClimbVz = MathF.Min(0.75f * xySpeed, 450f);
+        float maxInferredClimbVz = xySpeed * 1.05f;
         int climbCell = TryGridCell(ox, oy, originX, originY, width, height, out int startCellIdx) ? startCellIdx : -1;
         int prevCell = -1;
         bool canSkipSameCell = !hasHurt && !checkLiquid;
@@ -1316,7 +1317,7 @@ public sealed class NavField
                     return;
                 }
 
-                if (canSkipSameCell && cell == prevCell)
+                if (canSkipSameCell && cell == prevCell && climbVz <= 30f)
                 {
                     prevX = px;
                     prevY = py;
@@ -1341,22 +1342,54 @@ public sealed class NavField
                 {
                     if (count > 0)
                     {
-                        // Solid wall or impassable step strictly above curZ + StepHeight.
-                        dest[0] = -0.5f; dest[1] = t; dest[2] = Clamp((curZ - feetZ) * inv512, -1f, 1f); dest[3] = 0f;
-                        return;
+                        bool openAirUnderRoof = false;
+                        if (_boundWorld is not null)
+                        {
+                            if (TryProbeOpenAirAndCeiling(px, py, curZ, curZ, hullH, out _, out bool hitBody))
+                                openAirUnderRoof = !hitBody;
+                        }
+                        else if (spans[start + count - 1].FloorZ >= curZ + hullH)
+                        {
+                            openAirUnderRoof = true;
+                        }
+
+                        if (!openAirUnderRoof)
+                        {
+                            // Solid wall or impassable step strictly above curZ + StepHeight.
+                            dest[0] = -0.5f; dest[1] = t; dest[2] = Clamp((curZ - feetZ) * inv512, -1f, 1f); dest[3] = 0f;
+                            return;
+                        }
                     }
-                    // Empty column (void drop): step off into ballistic fall/crest launch and evaluate step i below.
+                    // Empty column (void drop) or open air beneath an overhead roof: step off into ballistic launch.
                     grounded = false;
                     justLeftGround = true;
-                    fallStartT = prevT;
-                    fallStartZ = prevZ;
+                    if (climbVz > 30f && xySpeed > 1f)
+                    {
+                        // A 32x32 player hull (+/-16 qu) remains supported by the ramp crest for up to 16 qu
+                        // past the grid sample boundary before losing ground contact.
+                        float dtEdge = Clamp(16f / xySpeed, 0f, inv16);
+                        fallStartT = prevT + dtEdge;
+                        fallStartZ = prevZ + climbVz * dtEdge;
+                    }
+                    else
+                    {
+                        fallStartT = prevT;
+                        fallStartZ = prevZ;
+                    }
                     fallStartVz = climbVz;
                     prevCell = -1;
                 }
                 else
                 {
                     ref readonly FloorSpan sp = ref spans[hit];
-                    if (curZ - sp.FloorZ <= stepHeight)
+                    // Convex ramp-crest separation: when climbing with upward velocity (climbVz > 30 qu/s) and
+                    // transitioning off the sloped ramp onto a flat crest/plateau (SlopeDot >= 253) or downward
+                    // surface (sp.FloorZ < prevZ - 2f), PlayerPhysics launches ballistically off the crest instead
+                    // of snapping flat and zeroing climbVz. Never trigger inside the same starting sloped cell.
+                    bool crestLaunch = climbVz > 30f
+                        && cell != climbCell
+                        && (sp.SlopeDot >= 253 || sp.FloorZ < prevZ - 2f);
+                    if (!crestLaunch && curZ - sp.FloorZ <= stepHeight)
                     {
                         if (sp.Has(UnsafeLandingMask))
                         {
@@ -1376,22 +1409,37 @@ public sealed class NavField
                         // Only sloped ramp surfaces (SlopeDot < 253, i.e. normal.Z < ~0.992) impart upward
                         // velocity.Z in PlayerPhysics; flat stair steps (SlopeDot == 255) step positionally with vz = 0.
                         if (sp.FloorZ > prevZ && sp.SlopeDot < 253)
-                            climbVz = MathF.Min(MathF.Max(climbVz, (sp.FloorZ - prevZ) * 16f), maxClimbVz);
+                            climbVz = MathF.Min(MathF.Max(climbVz, (sp.FloorZ - prevZ) * 16f), maxInferredClimbVz);
                         else if (cell != climbCell)
                             climbVz = 0f;
                         climbCell = cell;
                         prevX = px;
                         prevY = py;
-                        prevZ = sp.FloorZ;
+                        prevZ = (climbVz > 30f && sp.SlopeDot < 253) ? MathF.Max(sp.FloorZ, prevZ) : sp.FloorZ;
                         prevT = t;
                         prevCell = cell;
                         continue;
                     }
-                    // Stepped off a drop-off (> StepHeight below): transition to ballistic fall/crest launch.
+                    // Stepped off a drop-off (> StepHeight below) or launched over a convex ramp crest.
                     grounded = false;
                     justLeftGround = true;
-                    fallStartT = prevT;
-                    fallStartZ = prevZ;
+                    if (crestLaunch && sp.FloorZ > prevZ && climbVz > 30f)
+                    {
+                        float dtCrest = Clamp((sp.FloorZ - prevZ) / climbVz, 0f, inv16);
+                        fallStartT = prevT + dtCrest;
+                        fallStartZ = sp.FloorZ;
+                    }
+                    else if (climbVz > 30f && xySpeed > 1f)
+                    {
+                        float dtEdge = Clamp(16f / xySpeed, 0f, inv16);
+                        fallStartT = prevT + dtEdge;
+                        fallStartZ = prevZ + climbVz * dtEdge;
+                    }
+                    else
+                    {
+                        fallStartT = prevT;
+                        fallStartZ = prevZ;
+                    }
                     fallStartVz = climbVz;
                     prevCell = -1;
                 }
@@ -1584,7 +1632,7 @@ public sealed class NavField
                         return;
                     }
 
-                    if (pz <= sp.FloorZ + 2f && (vzNow <= 0f || pz <= sp.FloorZ))
+                    if (pz <= sp.FloorZ + 2f && (vzNow <= 0f || (fallStartVz <= 0f && pz <= sp.FloorZ)))
                     {
                         float denom = prevZ - pz;
                         float frac = denom > 1e-4f ? Clamp((prevZ - sp.FloorZ) / denom, 0f, 1f) : 1f;

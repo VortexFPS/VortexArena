@@ -1718,21 +1718,24 @@ public static class Program
                     case "--no-tracefan": o.NoTraceFan = true; break;
                     case "--scripted": o.Scripted = true; break;
                     case "--cvar":
+                    case string cvarInline when cvarInline.StartsWith("--cvar=", StringComparison.Ordinal):
                     {
-                        string kv = Next() ?? "";
+                        string kv = a.Length >= 7 ? a[7..] : (Next() ?? "");
                         int eq = kv.IndexOf('=');
-                        if (eq > 0)
+                        if (eq <= 0 || eq >= kv.Length - 1)
                         {
-                            string key = kv[..eq];
-                            string val = kv[(eq + 1)..];
-                            if (applyExtraCvars)
-                                TrainingEnv.ExtraCvars[key] = val;
-                            if (string.Equals(key, "bot_neural_failure_replay", StringComparison.OrdinalIgnoreCase)
-                                && float.TryParse(val, NumberStyles.Float, CultureInfo.InvariantCulture, out float fv)
-                                && fv != 0f)
-                            {
-                                o.ReplayCvarRequested = true;
-                            }
+                            o.MissingValueOption ??= "--cvar";
+                            break;
+                        }
+                        string key = kv[..eq];
+                        string val = kv[(eq + 1)..];
+                        if (applyExtraCvars)
+                            TrainingEnv.ExtraCvars[key] = val;
+                        if (string.Equals(key, "bot_neural_failure_replay", StringComparison.OrdinalIgnoreCase)
+                            && float.TryParse(val, NumberStyles.Float, CultureInfo.InvariantCulture, out float fv)
+                            && fv != 0f)
+                        {
+                            o.ReplayCvarRequested = true;
                         }
                         break;
                     }

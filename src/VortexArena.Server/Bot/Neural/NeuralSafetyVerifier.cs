@@ -726,6 +726,7 @@ public sealed class NeuralSafetyVerifier
             int jumpHoldTicks = !bot.OnGround ? AirborneJumpLatchTicks : TicksPerDecision;
             int horizon = shortForecastTicks;
             bool wentAirborne = false;
+            bool hitHarmfulFloor = false;
             int safeSupportedTicks = 0;
 
             for (int t = 0; t < horizon; t++)
@@ -774,7 +775,10 @@ public sealed class NeuralSafetyVerifier
                 {
                     bool safeFloor = true;
                     if ((pc & SuperContents.Slime) != 0)
+                    {
                         safeFloor = false;
+                        hitHarmfulFloor = true;
+                    }
 
                     if (safeFloor && field is not null)
                     {
@@ -785,8 +789,15 @@ public sealed class NeuralSafetyVerifier
                                 endOrigin = curOrg;
                                 return RolloutOutcome.UnsafeLethal;
                             }
-                            if (!sp.Has(NavContent.Standable) || sp.Has(NavContent.Harmful))
+                            if (sp.Has(NavContent.Harmful))
+                            {
                                 safeFloor = false;
+                                hitHarmfulFloor = true;
+                            }
+                            else if (!sp.Has(NavContent.Standable))
+                            {
+                                safeFloor = false;
+                            }
                         }
                     }
 
@@ -832,7 +843,13 @@ public sealed class NeuralSafetyVerifier
             if (!_scratch.OnGround)
                 return RolloutOutcome.Uncertain;
 
-            return safeSupportedTicks > 0 ? RolloutOutcome.Safe : RolloutOutcome.UnsafeLethal;
+            if (safeSupportedTicks > 0)
+                return RolloutOutcome.Safe;
+
+            // Grounded at horizon end with zero safeSupportedTicks: only mark UnsafeLethal when an actual
+            // harmful floor (Slime / NavContent.Harmful) was contacted; benign non-standable/low-roof clearance
+            // (e.g. 71 qu roof where the live 69 qu player hull walks cleanly at 100 HP) abstains as Uncertain.
+            return hitHarmfulFloor ? RolloutOutcome.UnsafeLethal : RolloutOutcome.Uncertain;
         }
         finally
         {

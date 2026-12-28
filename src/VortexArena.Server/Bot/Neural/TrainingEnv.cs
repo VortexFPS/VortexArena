@@ -175,20 +175,21 @@ public sealed partial class TrainingEnv
     public const byte TrainSupFlagHazardCorrJump = 0x04;
 
     /// <summary>
-    /// True ONLY for real-map traversal, combat, CTF, and circuit stages (S6, S9, S10, S11, S15) where the
+    /// True ONLY for real-map traversal, combat, CTF, and circuit stages (S6, S9, S10, S11) where the
     /// training-only <see cref="NeuralSafetyVerifier"/> is permitted to run (Wave 21 W21-A1).
-    /// Excludes all generated/speed-drill/early stages (S1–S5, S7, S8) and Stage 12 (<see cref="CourseGenerator.Stage.ArrivalHold"/>).
+    /// Excludes all generated/speed-drill/early stages (S1–S5, S7, S8), Stage 12 (<see cref="CourseGenerator.Stage.ArrivalHold"/>),
+    /// and Stage 15 (<see cref="CourseGenerator.Stage.FastCaptureAndCamera"/>).
     /// </summary>
     public static bool StageSupportsSafetyVerifier(CourseGenerator.Stage stage) =>
         stage is CourseGenerator.Stage.RealMaps
             or CourseGenerator.Stage.CombatTraversal
-            or CourseGenerator.Stage.RealCtf or CourseGenerator.Stage.FastCaptureAndCamera
+            or CourseGenerator.Stage.RealCtf
             or CourseGenerator.Stage.WaypointCircuits;
 
     /// <summary>
     /// True ONLY in training mode (never BenchMode, never eval policy) on real-map traversal/combat/CTF/circuit
-    /// stages (S6, S9, S10, S11, S15 — never generated/speed-drill stages S1–S5, S7, S8 and never Stage 12) when
-    /// opt-in cvar <c>bot_neural_safety_verifier</c> is non-zero. Strictly 0 runtime cost when false (Wave 16 F3 / Wave 21 W21-A1).
+    /// stages (S6, S9, S10, S11 — never generated/speed-drill stages S1–S5, S7, S8, never Stage 12, and never
+    /// Stage 15) when opt-in cvar <c>bot_neural_safety_verifier</c> is non-zero. Strictly 0 runtime cost when false (Wave 16 F3 / Wave 21 W21-A1).
     /// </summary>
     public bool IsSafetyVerifierActive =>
         IsTrainingCurriculumActive
@@ -198,15 +199,14 @@ public sealed partial class TrainingEnv
     /// <summary>
     /// Training-only effective short forecast horizon (64 Hz ticks) for <see cref="NeuralSafetyVerifier"/>
     /// (Wave 24 W24-B). Returns <see cref="NeuralSafetyVerifier.ShortForecastTicks"/> (32) unless
-    /// <c>bot_neural_safety_early_ticks &gt; 0</c> during live RL training (never <c>BenchMode</c>, never eval
-    /// policy) on <see cref="StageSupportsSafetyVerifier"/> stages (S6, S9, S10, S11, S15 — never Stage 12
-    /// and never generated stages), clamped to <c>[32, 64]</c>.
+    /// <see cref="IsSafetyVerifierActive"/> is true and <c>bot_neural_safety_early_ticks &gt; 0</c> during
+    /// live RL training (never <c>BenchMode</c>, never eval policy, strictly S6, S9, S10, S11), clamped to <c>[32, 64]</c>.
     /// </summary>
     public int EffectiveSafetyShortForecastTicks
     {
         get
         {
-            if (!IsTrainingCurriculumActive || !StageSupportsSafetyVerifier(_cfg.Stage))
+            if (!IsSafetyVerifierActive)
                 return NeuralSafetyVerifier.ShortForecastTicks;
             int earlyTicks = (int)MathF.Round(ReadTrainingCvar("bot_neural_safety_early_ticks", 0f));
             if (earlyTicks <= 0)
@@ -232,7 +232,7 @@ public sealed partial class TrainingEnv
     /// </summary>
     public bool HazardCurriculumActive =>
         IsTrainingCurriculumActive
-        && StageSupportsSafetyVerifier(_cfg.Stage)
+        && (StageSupportsSafetyVerifier(_cfg.Stage) || _cfg.Stage == CourseGenerator.Stage.FastCaptureAndCamera)
         && ReadTrainingCvar("bot_neural_hazard_curriculum", 0f) != 0f;
 
     /// <summary>Training-only safety verifier instance (null until first active check when cvar=1).</summary>

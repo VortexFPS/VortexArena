@@ -64,8 +64,10 @@ public static class Jumppads
 
         MapMover.IndexRegister(this_);
 
-        // Resolve the destination (if exactly one) like trigger_push_findtarget.
+        // Resolve immediately when the target already exists (standalone/test spawns) AND queue for
+        // INITPRIO_FINDTARGET so targets appearing later in the BSP lump (e.g. graphite_b2) still cache .Enemy.
         FindTarget(this_);
+        QueueFindTarget(this_);
     }
 
     /// <summary>
@@ -87,12 +89,14 @@ public static class Jumppads
 
         MapMover.IndexRegister(this_);
         FindTarget(this_);
+        QueueFindTarget(this_);
     }
 
     /// <summary>Passive destination shared by jump pads and fixed cameras. Preserve its authored angles.</summary>
     public static void TargetPositionSetup(Entity this_)
     {
-        this_.MAngle = this_.Angles;
+        if (!this_.HasExplicitMAngle && this_.MAngle == Vector3.Zero)
+            this_.MAngle = this_.Angles;
         MapMover.SetOrigin(this_, this_.Origin);
         MapMover.IndexRegister(this_);
     }
@@ -117,6 +121,33 @@ public static class Jumppads
             this_.Noise = "misc/jumppad.wav";
     }
 
+    /// <summary>INITPRIO_FINDTARGET queue for <c>trigger_push_findtarget</c> (drained by <see cref="RunDeferredInit"/>).</summary>
+    private static readonly List<Entity> _pendingFindTarget = new();
+
+    private static void QueueFindTarget(Entity this_)
+    {
+        if (!string.IsNullOrEmpty(this_.Target) && !_pendingFindTarget.Contains(this_))
+            _pendingFindTarget.Add(this_);
+    }
+
+    /// <summary>
+    /// Drain queued <c>trigger_push</c>/<c>trigger_push_velocity</c> target lookups once the full entity lump has
+    /// spawned (QC INITPRIO_FINDTARGET), so jumppads that precede their <c>target_position</c> still cache <c>.Enemy</c>.
+    /// </summary>
+    public static void RunDeferredInit()
+    {
+        if (_pendingFindTarget.Count == 0)
+            return;
+        Entity[] batch = _pendingFindTarget.ToArray();
+        _pendingFindTarget.Clear();
+        foreach (Entity e in batch)
+            if (!e.IsFreed)
+                FindTarget(e);
+    }
+
+    /// <summary>Drop any queued deferred-init jumppads (call before respawning or changing maps).</summary>
+    public static void ClearPending() => _pendingFindTarget.Clear();
+
     /// <summary>QC <c>trigger_push_findtarget</c> (headless core): cache the single destination if there is one.</summary>
     private static void FindTarget(Entity this_)
     {
@@ -140,6 +171,8 @@ public static class Jumppads
     {
         if (self.Active == MapMover.ActiveNot)
             return;
+        if (!MapMover.ExactTriggerTouch(self, toucher))
+            return;
 
         bool success = JumppadPush(self, toucher, isVelocityPad: false);
 
@@ -157,6 +190,8 @@ public static class Jumppads
             return;
         // team-owned pad: only its team is launched (QC DIFF_TEAM).
         if (self.Team != 0f && toucher.Team != self.Team)
+            return;
+        if (!MapMover.ExactTriggerTouch(self, toucher))
             return;
         JumppadPush(self, toucher, isVelocityPad: true);
     }
@@ -502,7 +537,14 @@ public static class Jumppads
 
         float disc = b * b - 4f * a * c;
         if (disc < 0f)
-            return (0f, 0f, false); // no real roots
+        {
+            // Match QC solve_quadratic (lib/math.qh): return the parabola vertex -b/(2a) in x and the
+            // imaginary half-width sqrt(-disc)/(2a) in y with twoRoots=false. CalculateVelocity relies on
+            // x == -b/(2a) as its roundoff fallback when ht==0 makes b^2 - 4ac slip negative by 1 ULP;
+            // returning 0 here produced flighttime=0 -> vs=0 (launching straight up).
+            float inv2a = 1f / (2f * a);
+            return (-b * inv2a, MathF.Sqrt(-disc) * inv2a, false);
+        }
 
         float sq = MathF.Sqrt(disc);
         float x0 = (-b - sq) / (2f * a);

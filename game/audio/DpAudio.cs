@@ -96,10 +96,25 @@ public sealed partial class DpAudio : Node
     /// <summary>The audio server's rate: what the mixer paints at ("snd_speed").</summary>
     public int MixRate { get; private set; } = 48000;
     /// <summary>
-    /// snd_blocked: the window is inactive and snd_mutewhenidle says to be silent. Nothing is mixed and
-    /// nothing advances, as in DarkPlaces (its callback writes silence without calling the mixer).
+    /// snd_blocked: the window is inactive and snd_mutewhenidle says to be silent. Output is cleared while
+    /// active channels advance silently (retiring finished one-shots) and non-looping one-shots are dropped so
+    /// sounds from a minimized period never burst all at once when focus returns.
     /// </summary>
     public volatile bool Blocked;
+
+    /// <summary>
+    /// Update <see cref="Blocked"/> and <see cref="DpSoundSystem.Blocked"/> together. When transitioning out
+    /// of blocked state (focus regained / window unminimized), flushes any remaining stale non-looping dynamic
+    /// channels while keeping looping ambient sounds and music intact.
+    /// </summary>
+    public void SetBlocked(bool blocked)
+    {
+        bool wasBlocked = Blocked;
+        Blocked = blocked;
+        Sound.Blocked = blocked;
+        if (wasBlocked && !blocked)
+            Sound.StopNonLoopingDynamicSounds();
+    }
     /// <summary>The process frame on which a game (legacy session or native client) last ran the per-frame update; a menu behind it leaves the listener alone.</summary>
     public ulong GameFrame { get; set; } = ulong.MaxValue;
     public bool GameIsUpdating => GameFrame != ulong.MaxValue && Godot.Engine.GetProcessFrames() - GameFrame <= 2;
@@ -121,6 +136,7 @@ public sealed partial class DpAudio : Node
     public double CaptureClock => _clock is { Playing: true } clock ? clock.GetPlaybackPosition() : -1;
     private AudioStreamGeneratorPlayback? _playback;
     private AudioEffectRecord? _record;
+    private AudioEffectAmplify? _silentCut;
     private Stream? _dump;
     private byte[] _dumpBytes = Array.Empty<byte>();
     private readonly object _dumpLock = new();
@@ -170,7 +186,8 @@ public sealed partial class DpAudio : Node
             // Three ways silent: the mixer hands over zeros (MixInto), the Master bus ends in an 80 dB cut
             // (after the capture's recorder, so a capture still sees engine-node sounds), and the bus is
             // muted - again every frame, because applying the audio settings un-mutes it.
-            AudioServer.AddBusEffect(0, new AudioEffectAmplify { VolumeDb = -80f });
+            _silentCut = new AudioEffectAmplify { VolumeDb = -80f };
+            AudioServer.AddBusEffect(0, _silentCut);
             AudioServer.SetBusMute(0, true);
         }
         if (s_latencyTest) MakeLatencyTest();
@@ -435,6 +452,7 @@ public sealed partial class DpAudio : Node
     {
         if (Blocked)
         {
+            Sound.AdvanceSilent(frames, MixRate);
             output.Clear();
             return;
         }
@@ -458,12 +476,12 @@ public sealed partial class DpAudio : Node
         Interlocked.Add(ref _mixFrames, frames);
         Interlocked.Add(ref _mixTicks, ticks);
         if (ticks > Interlocked.Read(ref _mixWorstTicks)) Interlocked.Exchange(ref _mixWorstTicks, ticks);
-        if (_dump is { } dump)
+        if (_dump is not null)
         {
             int bytes = frames * 2 * sizeof(float);
             if (_dumpBytes.Length < bytes) _dumpBytes = new byte[bytes];
             System.Runtime.InteropServices.MemoryMarshal.AsBytes(output[..(frames * 2)]).CopyTo(_dumpBytes);
-            lock (_dumpLock) dump.Write(_dumpBytes, 0, bytes);
+            lock (_dumpLock) _dump?.Write(_dumpBytes, 0, bytes);
         }
         if (s_silent) output[..(frames * 2)].Clear();
     }
@@ -471,16 +489,75 @@ public sealed partial class DpAudio : Node
     public override void _ExitTree()
     {
         _running = false;
-        _thread?.Join(500);
+        bool joined = _thread is null || _thread.Join(500);
+        _thread = null;
         StopDirect();
+        // Queued-generator path: stop the player and drop the native C++ playback wrapper once the
+        // mixer thread has joined, so no managed reference lingers through teardown without disposing
+        // out from under a still-blocked mixer thread.
+        if (_player is { } player && IsInstanceValid(player))
+        {
+            player.Stop();
+            player.Stream = null;
+        }
+        _player = null;
+        if (_playback is { } playback)
+        {
+            if (joined)
+                playback.Dispose();
+            _playback = null;
+        }
+        if (_clock is { } clock && IsInstanceValid(clock))
+            clock.Stop();
+        _clock = null;
+        if (_clickPlayer is { } click && IsInstanceValid(click))
+            click.Stop();
+        _clickPlayer = null;
         SaveCapture();
+        if (_record is { } record)
+        {
+            record.SetRecordingActive(false);
+            RemoveMasterBusEffect(record);
+            record.Dispose();
+            _record = null;
+        }
+        if (_silentCut is { } cut)
+        {
+            RemoveMasterBusEffect(cut);
+            cut.Dispose();
+            _silentCut = null;
+        }
+        lock (_dumpLock)
+        {
+            if (_dump is { } dump)
+            {
+                _dump = null;
+                dump.Flush();
+                dump.Dispose();
+            }
+        }
+        if (ReferenceEquals(s_instance, this))
+            s_instance = null;
+    }
+
+    private static void RemoveMasterBusEffect(AudioEffect target)
+    {
+        if (!IsInstanceValid(target)) return;
+        ulong targetId = target.GetInstanceId();
+        for (int i = AudioServer.GetBusEffectCount(0) - 1; i >= 0; i--)
+        {
+            AudioEffect? fx = AudioServer.GetBusEffect(0, i);
+            if (fx is not null && (ReferenceEquals(fx, target) || (IsInstanceValid(fx) && fx.GetInstanceId() == targetId)))
+                AudioServer.RemoveBusEffect(0, i);
+        }
     }
 
     private void StopDirect()
     {
         if (_directPlayback is not { } playback) return;
         playback.Retire();
-        _player!.Stop();
+        if (_player is { } player && IsInstanceValid(player))
+            player.Stop();
         if (DirectCalls != 0)
         {
             // Godot mixes once more after Stop. Keep the managed playback alive until it returns EOF
@@ -496,8 +573,7 @@ public sealed partial class DpAudio : Node
     /// <summary>Write what a capture run recorded. Safe to call more than once.</summary>
     public void SaveCapture()
     {
-        if (_dump is { } dump)
-            lock (_dumpLock) dump.Flush();
+        lock (_dumpLock) _dump?.Flush();
         if (_record is null || s_capturePath is null) return;
         try
         {

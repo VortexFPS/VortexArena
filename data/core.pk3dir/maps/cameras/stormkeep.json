@@ -1,0 +1,61 @@
+{
+  "version": 1,
+  "map": "stormkeep",
+  "generated": true,
+  "cameras": [
+    {
+      "id": "powerup",
+      "label": "Powerup",
+      "origin": [-8, 60, 162],
+      "angles": [18, 130, 0],
+      "action_weight": 1.93,
+      "hero_preview": true,
+      "tags": ["powerup", "jumppad", "checkpoint"]
+    },
+    {
+      "id": "control-point",
+      "label": "Control point",
+      "origin": [1146, 56, 79],
+      "angles": [24, -43, 0],
+      "action_weight": 2,
+      "hero_preview": false,
+      "tags": ["control-point", "weapon", "spawn"]
+    },
+    {
+      "id": "mega-armor",
+      "label": "Mega armor",
+      "origin": [-1041, -396, 127],
+      "angles": [18, 13, 0],
+      "action_weight": 1.55,
+      "hero_preview": false,
+      "tags": ["mega", "item", "checkpoint"]
+    },
+    {
+      "id": "checkpoint",
+      "label": "Checkpoint",
+      "origin": [-701, 559, 240],
+      "angles": [18, 103, 0],
+      "action_weight": 1.32,
+      "hero_preview": false,
+      "tags": ["checkpoint", "weapon", "spawn"]
+    },
+    {
+      "id": "checkpoint-2",
+      "label": "Checkpoint 2",
+      "origin": [-127, 699, 255],
+      "angles": [24, -130, 0],
+      "action_weight": 1.6,
+      "hero_preview": false,
+      "tags": ["checkpoint", "weapon", "spawn"]
+    },
+    {
+      "id": "powerup-2",
+      "label": "Powerup 2",
+      "origin": [-432, 343, 218],
+      "angles": [28, 2, 0],
+      "action_weight": 1.38,
+      "hero_preview": false,
+      "tags": ["powerup", "jumppad", "weapon"]
+    }
+  ]
+}

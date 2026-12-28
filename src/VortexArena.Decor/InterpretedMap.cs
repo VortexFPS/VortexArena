@@ -1,7 +1,7 @@
 using System.Buffers.Binary;
 using System.Numerics;
-using System.Security.Cryptography;
 using System.Text;
+using VortexArena.Formats;
 using VortexArena.Formats.Vmap;
 
 namespace VortexArena.Decor;
@@ -352,6 +352,9 @@ public sealed class InterpretedMap
     public IReadOnlyList<MapInterpretationQuestion> Questions { get; init; } = Array.Empty<MapInterpretationQuestion>();
     public IReadOnlyList<BlockSemanticRegion> BlockRegions { get; init; } = Array.Empty<BlockSemanticRegion>();
 
+    /// <summary>Where the warpzones of the map lead.</summary>
+    public IReadOnlyList<DecorPassage> Passages { get; init; } = Array.Empty<DecorPassage>();
+
     /// <summary>True when playable air was seeded from actual player spawn points; false when fallback seeding ran.</summary>
     public bool UsedSpawnSeeds { get; init; }
 
@@ -395,7 +398,7 @@ public sealed class InterpretedMap
     /// </summary>
     public string ComputeFingerprint()
     {
-        using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        using var hasher = new BufferedHash();
 
         void WriteInt(int v)
         {

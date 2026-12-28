@@ -138,6 +138,21 @@ public sealed class DecorOrderTests(DressedMaps maps, ITestOutputHelper log) : I
     }
 
     [Fact]
+    public void EmblemsMarkAFewWallsAndTheRestIsPanelling()
+    {
+        foreach (var m in maps.All)
+        {
+            var fields = m.Solved.Pieces.Where(p => Slot(p, "bay", "crest")).ToArray();
+            var marks = fields.Where(p => p.Emblem || Slot(p, "crest")).Select(p => (p.PieceId, At: (p.BoundsMin + p.BoundsMax) / 2)).ToArray();
+            log.WriteLine($"{m}: {marks.Length} emblems and centrepieces on {fields.Length} fields");
+            Assert.InRange(marks.Length, 2, Math.Max(2, fields.Length / 8));
+            for (int i = 0; i < marks.Length; i++)
+                for (int j = i + 1; j < marks.Length; j++)
+                    Assert.True(Vector3.Distance(marks[i].At, marks[j].At) > 400, $"{m}: {marks[i].PieceId} at {marks[i].At:F0} and {marks[j].PieceId} at {marks[j].At:F0}");
+        }
+    }
+
+    [Fact]
     public void CeilingLampsHangFreeAndApart()
     {
         foreach (var m in maps.All)
@@ -261,6 +276,43 @@ public sealed class DecorOrderTests(DressedMaps maps, ITestOutputHelper log) : I
         Assert.Equal([0, 1, 1, 1, 1, 1, 1], Paint(0, 1, 1));
     }
 
+    /// <summary>
+    /// A wall that turns a corner in short slanted steps is one wall, and a step must not show the paint of the room it is seen from.
+    /// A wall beyond a square corner, a wall of the next room, and a wall that is no scrap each keep theirs.
+    /// </summary>
+    [Fact]
+    public void StepsOfACornerWearThePaintOfTheirWall()
+    {
+        static InterpretedSurfaceRun Wall(int id, float x0, float y0, float x1, float y1, float height)
+        {
+            Vector3 a = new(x0, y0, 0), b = new(x1, y1, 0), up = new(0, 0, height);
+            return new()
+            {
+                Id = id, RoomId = id / 4, Class = SurfaceClass.Wall, Normal = Vector3.Normalize(Vector3.Cross(b - a, up)), Polygons = [new[] { a, b, b + up, a + up }],
+                Area = Vector3.Distance(a, b) * height, BoundsMin = Vector3.Min(a, b), BoundsMax = Vector3.Max(a, b) + up,
+            };
+        }
+        InterpretedSurfaceRun[] runs =
+        [
+            Wall(0, 0, 0, 600, 0, 128),             // A long wall,
+            Wall(1, 600, 0, 660, 60, 128),          // the slanted step at its corner,
+            Wall(2, 660, 60, 660, 560, 128),        // and the wall behind that.
+            Wall(3, 660, 560, 600, 560, 128),       // Round a square corner from it.
+            Wall(4, -60, -30, 0, 0, 128),           // The long wall runs on into the next room.
+        ];
+        int[] Paint(params int[] quarters)
+        {
+            DecorSolver.DistrictPlan.Mend(runs, quarters, [0, 1, 2]);
+            return quarters;
+        }
+        Assert.Equal([0, 0, 0, 1, 1], Paint(0, 1, 0, 1, 1));
+        Assert.Equal([0, 0, 0, 0, 1], Paint(0, 2, 0, 0, 1));
+        // Between two walls of different paint the step goes with one of them.
+        Assert.Contains(Paint(0, 2, 1, 1, 1)[1], new[] { 0, 1 });
+        // Two large walls keep what they have.
+        Assert.Equal([0, 0, 1], Paint(0, 0, 1, 1, 1)[..3]);
+    }
+
     /// <summary>Faces of different resolution share one texture, and each still finds its own light in it.</summary>
     [Fact]
     public void EveryFaceReadsItsOwnTileOfASharedPage()
@@ -311,10 +363,10 @@ public sealed class DecorOrderTests(DressedMaps maps, ITestOutputHelper log) : I
         for (int motif = 0; motif < DecorKitGeometry.OrderMotifs; motif++)
             foreach (float width in new[] { 15f, 28, 64, 112, 200, 420 })
                 foreach (float height in new[] { 18f, 40, 72, 128, 288, 640 })
-                    foreach (bool accent in new[] { false, true })
+                    foreach (var (accent, figure) in new[] { (false, false), (false, true), (true, true) })
                     {
                         var at = new OrderLevels(0, 8, height > 90 ? 44 : 0, height - 8, height);
-                        var bay = DecorKitGeometry.GenerateBay(order, Vector3.Zero, Vector3.UnitX, Vector3.UnitY, 0, width, 6, at, Paint, motif, accent, "test", DecorColorGrade.Identity, 64);
+                        var bay = DecorKitGeometry.GenerateBay(order, Vector3.Zero, Vector3.UnitX, Vector3.UnitY, 0, width, 6, at, Paint, motif, accent, "test", DecorColorGrade.Identity, 64, figure: figure);
                         Check(bay, $"{order} {motif} {width}x{height}");
                         if (bay.Vertices.Count == 0) continue;
                         Assert.True(bay.BoundsMin.X >= -.5f && bay.BoundsMax.X <= width + .5f && bay.BoundsMin.Z >= -.1f && bay.BoundsMax.Z <= height + .1f,
@@ -445,7 +497,7 @@ public sealed class DecorOrderTests(DressedMaps maps, ITestOutputHelper log) : I
     {
         string[] service = ["pipe_single", "pipe_twin", "cable_bundle"];
         var packs = DecorThemeCatalog.LoadFromDirectories([Path.Combine(TestPaths.RepoRoot, "data", "decor", "themes")]).Packs.Where(p => p.Id != "none").ToArray();
-        Assert.Equal(20, packs.Length);
+        Assert.Equal(40, packs.Length);
         Assert.All(packs, p =>
         {
             var heads = p.KitRules.Where(r => r.TargetClass == DecorTargetClass.WallHead && DecorKitGeometry.SweepProfileIds.Contains(r.ProfileOrModuleId)).Select(r => r.ProfileOrModuleId).ToArray();

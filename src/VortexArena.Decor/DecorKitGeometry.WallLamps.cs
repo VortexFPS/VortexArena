@@ -31,9 +31,9 @@ public static partial class DecorKitGeometry
             case "torch_sconce" when theme is "jungle_ruin" or "sun_temple": l.WallBowl(theme, panel); break;
             case "torch_sconce" when theme == "frozen_keep": l.WallCrystal(theme, panel); break;
             case "torch_sconce": l.Torch(panel); break;
-            case "steampunk_lantern" when theme == "dojo": l.Andon(panel); break;
+            case "steampunk_lantern" when theme is "dojo" or "silk_lantern": l.Andon(panel); break;
             case "steampunk_lantern": l.SwanNeck(theme, panel); break;
-            case "wall_lamp_tech" when theme == "deco_tower": l.Fan(panel); break;
+            case "wall_lamp_tech" when theme is "deco_tower" or "chandelier" or "sputnik": l.Fan(panel); break;
             case "wall_lamp_tech" when theme is "foundry" or "undercity": l.Bulkhead(theme, panel); break;
             case "wall_lamp_tech": l.LightBar(theme, panel); break;
             case "neon_strip": l.Tubes(theme, panel); break;

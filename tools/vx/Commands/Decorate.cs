@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text.Json;
 using VortexArena.Decor;
+using VortexArena.Formats.Vmap;
 
 namespace Vx.Commands;
 
@@ -170,6 +171,24 @@ internal static class Decorate
                     options.Brightness = brightVal;
                     break;
 
+                case "--districts":
+                    if (!TryConsumeValue(args, ref i, flag, inlineVal, out string? districtsVal, out error))
+                        return false;
+                    if (!Enum.TryParse(districtsVal, ignoreCase: true, out DecorDistrictMode districts) || !Enum.IsDefined(districts) || int.TryParse(districtsVal, out _))
+                    {
+                        error = $"Unknown way to divide a map: '{districtsVal}'. Use one of {string.Join(", ", Enum.GetNames<DecorDistrictMode>()).ToLowerInvariant()}.";
+                        return false;
+                    }
+                    options.Districts = districts;
+                    break;
+
+                case "--team-colors":
+                case "--team-colours":
+                    if (!TryConsumeFloat(args, ref i, flag, inlineVal, out float teamVal, out error))
+                        return false;
+                    options.TeamColours = teamVal;
+                    break;
+
                 case "--keep-items":
                     if (!TryConsumeOptionalBool(args, ref i, flag, inlineVal, defaultTrue: true, out bool keepItems, out error))
                         return false;
@@ -228,6 +247,10 @@ internal static class Decorate
 
                 case "--bake-materials":
                     options.BakeMaterialsToFaces = true;
+                    break;
+
+                case "--no-occluders":
+                    options.BakeOccluders = false;
                     break;
 
                 case "--themes-dir":
@@ -391,6 +414,8 @@ internal static class Decorate
         Console.WriteLine($"  {"Solved",-20} {r.SolvedSurfaceCount} surfaces, {r.PieceCount} pieces, {r.LightCount} lights ({r.OrphanedOverrideCount} orphaned)");
         if (r.BakedFaceCount > 0 || r.BakedBlendMapCount > 0)
             Console.WriteLine($"  {"Baked Materials",-20} {r.BakedFaceCount} faces, {r.BakedBlendMapCount} blend maps");
+        if (r.OccluderTriangleCount > 0)
+            Console.WriteLine($"  {"Baked Occluders",-20} {r.OccluderVertexCount} verts, {r.OccluderTriangleCount} tris (P4)");
         Console.WriteLine($"  {"Fairness",-20} {(r.FairnessPassed ? "PASS" : "FAIL")} ({r.FairnessSummary}; remediated={r.FairnessRemediatedCount}, dropped={r.FairnessDroppedCount})");
         Console.WriteLine($"  {"Document SHA-256",-20} {r.DocumentHash}");
         Console.WriteLine($"  {"Solution SHA-256",-20} {r.SolutionFingerprint}");
@@ -471,6 +496,8 @@ internal static class Decorate
             orphaned_overrides = r.OrphanedOverrideCount,
             baked_faces = r.BakedFaceCount,
             baked_blend_maps = r.BakedBlendMapCount,
+            occluder_vertices = r.OccluderVertexCount,
+            occluder_triangles = r.OccluderTriangleCount,
             fairness = new
             {
                 passed = r.FairnessPassed,
@@ -529,6 +556,8 @@ internal static class Decorate
               --greenery <0..1>        Moss / vines / foliage dial.
               --warmth <-1..1>         Lighting warmth shift (-1 cool .. 0 neutral .. +1 warm).
               --brightness <0.1..2.5>  Overall lighting intensity multiplier (default: 1.0).
+              --districts <mode>       Which rooms share a district: auto, area, room, floor, ceiling, quadrant, side, single.
+              --team-colors <0..1>     How strongly the sides of a team map wear their colors (default: 0.6).
               --keep-items [bool]      Preserve gameplay item presentation (default: true).
               --keep-custom-textures [bool]
                                        Preserve hand-textured non-greybox brush faces.
@@ -537,8 +566,9 @@ internal static class Decorate
                                        Preserve authored map light entities in rooms that have them.
               --out <path.vmap>        Write updated .vmap atomically to <path.vmap>.
               --in-place               Atomically overwrite the input .vmap file.
-              --bake-cache [dir]       Write P6 baked.vcache with the deterministic "decor" blob
-                                       (defaults to <out>.cache when dir is omitted).
+              --bake-cache [dir]       Write P6 baked.vcache with the deterministic "decor" and P4
+                                       "occluders" blobs (defaults to <out>.cache when dir is omitted).
+              --no-occluders           Skip baking P4 Godot occluders into baked.vcache.
               --bake-materials         Bake resolved theme materials & blend masks onto map brush faces.
               --themes-dir <dir>       Override shipped themes directory (default: data/decor/themes).
               --user-themes-dir <dir>  Optional user override themes directory.

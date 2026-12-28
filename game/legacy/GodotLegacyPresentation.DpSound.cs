@@ -26,11 +26,55 @@ public sealed partial class GodotLegacyPresentation
     private DpSampleBank? _dpBank;
     private DpCdAudio? _dpCd;
     private readonly DpSoundSettings _dpSettings = new();
+    private readonly AudioFocusGuard _audioFocusGuard = new();
+    private double _audioWallTime;
     private BspPvs? _dpPvs;
     private BspData? _dpPvsMap;
     private static readonly bool s_dpTrace = !string.IsNullOrEmpty(System.Environment.GetEnvironmentVariable("VORTEX_AUDIO_TRACE"));
     private static readonly bool s_dpNoIdleMute = !string.IsNullOrEmpty(System.Environment.GetEnvironmentVariable("VORTEX_AUDIO_NOIDLEMUTE"));
     private double _dpTraceAt;
+
+    /// <summary>
+    /// Event-driven window focus/minimize tracking for legacy audio (called from <see cref="LegacyGame._Notification"/>
+    /// and before packet drain in <see cref="LegacyGame"/>) so idle-muting and stale one-shot/announcer flushing
+    /// happen before a refocus catch-up frame can burst queued sounds.
+    /// </summary>
+    public void SetWindowFocus(bool focused, bool minimized, double wallTimeSeconds)
+    {
+        _audioWallTime = wallTimeSeconds;
+        int idle = (int)DpCvar("snd_mutewhenidle", 1f);
+        bool flush = _audioFocusGuard.UpdateFocus(focused, minimized, idle, wallTimeSeconds, s_dpNoIdleMute);
+        if (_dpSound && _dpAudio is { } audio)
+        {
+            audio.SetBlocked(_audioFocusGuard.IsBlocked);
+            if (flush) audio.Sound.StopNonLoopingDynamicSounds();
+        }
+        else if (flush)
+        {
+            StopNonLoopingEngineVoices();
+        }
+    }
+
+    /// <summary>
+    /// Begin a frame's audio focus/catch-up tracking BEFORE network datagrams drain so a long minimize/stall gap
+    /// flushes stale sounds and suppresses backlogged announcer/one-shot bursts during the catch-up frame.
+    /// </summary>
+    public void BeginAudioFrame(double wallTimeSeconds, double frameDeltaSeconds)
+    {
+        _audioWallTime = wallTimeSeconds;
+        int idle = (int)DpCvar("snd_mutewhenidle", 1f);
+        bool flush = _audioFocusGuard.UpdateFocus(_audioFocusGuard.WindowFocused, _audioFocusGuard.WindowMinimized, idle, wallTimeSeconds, s_dpNoIdleMute);
+        flush |= _audioFocusGuard.BeginFrame(wallTimeSeconds, frameDeltaSeconds);
+        if (_dpSound && _dpAudio is { } audio)
+        {
+            audio.SetBlocked(_audioFocusGuard.IsBlocked);
+            if (flush) audio.Sound.StopNonLoopingDynamicSounds();
+        }
+        else if (flush)
+        {
+            StopNonLoopingEngineVoices();
+        }
+    }
 
     private sealed class DpWorld : IDpSoundWorld
     {
@@ -47,13 +91,14 @@ public sealed partial class GodotLegacyPresentation
                 if (P._host is not { } host || entnum == DpSoundSystem.MaxEdicts) return DpEntityOrigin.Keep;
                 return ProgramEntity(host, entnum - DpSoundSystem.MaxEdicts, ref origin);
             }
-            if (P._state?.NetworkEntities is { } table && entnum < table.Count)
+            if (P._state is { NetworkEntities: { } table } state && entnum > 0 && entnum < table.Count)
             {
                 ref readonly EntityState entity = ref table.Current(entnum);
                 if (entity.IsActive)
                 {
-                    if (!Finite(entity.Origin)) return DpEntityOrigin.Keep;
-                    origin = new NVec3(entity.Origin.X, entity.Origin.Y, entity.Origin.Z);
+                    state.GetNetworkEntityPose(entnum, out NVec3 interpOrigin, out _);
+                    if (!Finite(interpOrigin)) return DpEntityOrigin.Keep;
+                    origin = interpOrigin;
                     return DpEntityOrigin.Moved;
                 }
             }
@@ -145,6 +190,12 @@ public sealed partial class GodotLegacyPresentation
         // S_FindName: the empty name is the "change volume" sample.
         DpSfx? sfx = sample.Length == 0 ? DpSoundSystem.ChangeVolume : DpSample(sample, forPlay: true);
         if (sfx is null) return -1;
+        if (!ReferenceEquals(sfx, DpSoundSystem.ChangeVolume))
+        {
+            bool isLooping = sfx.LoopStart < sfx.TotalLength || (flags & DpSoundSystem.ChannelFlagForceLoop) != 0;
+            if (_audioFocusGuard.ShouldSuppress(sample, _audioWallTime, isLooping))
+                return -1;
+        }
         if (!float.IsFinite(speed) || speed <= 0) speed = 1f;
         _dpAudio!.Sound.ServerTickSeconds = _state is { } state ? state.ServerTime - state.ServerPrevTime : 0;
         int index = _dpAudio.Sound.StartSound(entnum, channel, sfx, new NVec3(origin.X, origin.Y, origin.Z), volume, attenuation, startPosition, flags, speed);
@@ -163,6 +214,8 @@ public sealed partial class GodotLegacyPresentation
     private bool DpLocal(string sample, int channel, float volume)
     {
         if (DpSample(sample, forPlay: true) is not { Failed: false } sfx) return false;
+        bool isLooping = sfx.LoopStart < sfx.TotalLength;
+        if (_audioFocusGuard.ShouldSuppress(sample, _audioWallTime, isLooping)) return false;
         bool started = _dpAudio!.Sound.LocalSound(sfx, channel, volume, _state?.ViewEntity ?? 0) >= 0;
         if (started) SoundsStarted++;
         return started;
@@ -199,6 +252,8 @@ public sealed partial class GodotLegacyPresentation
                         float.TryParse(argv[i], NumberStyles.Float, CultureInfo.InvariantCulture, out volume);
                     }
                     if (DpSample(name, forPlay: true) is not { Failed: false } sfx) continue;
+                    bool isLooping = sfx.LoopStart < sfx.TotalLength;
+                    if (_audioFocusGuard.ShouldSuppress(name, _audioWallTime, isLooping)) continue;
                     int index = _dpAudio.Sound.StartSound(-1, 0, sfx, ear, volume, attenuation);
                     if (index >= 0)
                     {
@@ -258,9 +313,8 @@ public sealed partial class GodotLegacyPresentation
         };
         // snd_mutewhenidle: 1 = silent while the window is not the active one, 2 = only while minimised.
         int idle = (int)DpCvar("snd_mutewhenidle", 1f);
-        Window? window = _sceneRoot.GetWindow();
-        audio.Blocked = !s_dpNoIdleMute && window is not null
-            && ((idle == 1 && !window.HasFocus()) || (idle == 2 && window.Mode == Window.ModeEnum.Minimized));
+        bool blocked = AudioFocusGuard.ComputeBlocked(_audioFocusGuard.WindowFocused, _audioFocusGuard.WindowMinimized, idle, s_dpNoIdleMute);
+        audio.SetBlocked(blocked);
         audio.Sound.ServerTickSeconds = _state is { } state ? state.ServerTime - state.ServerPrevTime : 0;
         audio.GameFrame = Godot.Engine.GetProcessFrames();
         audio.Sound.Settings = _dpSettings;

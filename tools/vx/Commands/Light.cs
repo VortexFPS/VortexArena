@@ -13,16 +13,28 @@ internal static class Light
     {
         if (args is ["--export-map", var input, var target])
         {
-            byte[] source = Q3MapSource.Export(VmapPackage.Read(input));
-            using var file = new FileStream(target, FileMode.CreateNew, FileAccess.Write);
-            file.Write(source);
+            string full = Path.GetFullPath(target), mapName = Path.GetFileNameWithoutExtension(full);
+            var export = Q3MapSource.Export(VmapPackage.Read(input), mapName);
+            string beside = Path.Combine(Path.GetDirectoryName(full)!, mapName);
+            var files = export.Models.Select(m => (Path: Path.Combine(beside, Path.GetFileName(m.Path)), m.Data))
+                .Prepend((Path: full, Data: export.Map)).ToList();
+            if (files.Find(f => File.Exists(f.Path)).Path is { } taken) throw new IOException($"{taken} already exists.");
+            foreach (var (path, data) in files)
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                using var file = new FileStream(path, FileMode.CreateNew, FileAccess.Write);
+                file.Write(data);
+            }
+            Warn(export.Warnings);
+            if (export.Models.Count > 0)
+                Console.WriteLine($"The map's models are in {beside}. Keep that folder beside the .map, in the game's maps folder.");
             return 0;
         }
-        if (args is ["--extract", var path, var directory])
+        if (args is ["--extract", var savedPath, var directory])
         {
             // An independent checker can compare the bytes the game reads to a fresh
             // compiler run, including vertices, faces, visibility, grid and direction data.
-            var saved = Reload(path);
+            var saved = Reload(savedPath);
             var bake = CompiledLight.Load(saved.Doc, saved.Cache, saved.Hash);
             if (Directory.Exists(directory)) throw new IOException("Choose a new extraction directory.");
             Directory.CreateDirectory(directory);
@@ -101,12 +113,14 @@ internal static class Light
                 // Compile precisely the document snapshot to which the published cache belongs.
                 doc = VmapText.Read(VmapText.Write(doc));
                 world = doc.Worldspawn()!;
-                byte[] source = kind == "map" ? File.ReadAllBytes(args[0]) : Q3MapSource.Export(doc);
+                string name = Path.GetFileNameWithoutExtension(args[0]);
+                var export = kind == "map" ? new(File.ReadAllBytes(args[0]), [], []) : Q3MapSource.Export(doc, name);
+                byte[] source = export.Map;
+                Warn(export.Warnings);
                 if (kind == "map" && VmapPackage.HashBytes(System.Text.Encoding.UTF8.GetBytes(
                     System.Text.Encoding.UTF8.GetString(source).TrimStart('\uFEFF'))) != doc.Manifest.SourceHash)
                     throw new InvalidDataException("Source changed during import.");
-                compiled = Compile(compiler, options.GetValueOrDefault("--base"), source,
-                    Path.GetFileNameWithoutExtension(args[0]), settings.Luxel, bounce);
+                compiled = Compile(compiler, options.GetValueOrDefault("--base"), export, name, settings.Luxel, bounce);
             }
             world.Fields[CompiledLight.SourceKey] = compiled.Fingerprint;
         }
@@ -153,6 +167,11 @@ internal static class Light
         return 0;
     }
 
+    private static void Warn(IReadOnlyList<string> warnings)
+    {
+        foreach (string warning in warnings) Console.Error.WriteLine($"warning: {warning}");
+    }
+
     private static (VmapDocument Doc, VmapBakedCache Cache, string Hash) Reload(string path)
     {
         var doc = VmapPackage.Read(path);
@@ -162,7 +181,7 @@ internal static class Light
         return (doc, cache!, hash);
     }
 
-    private static CompiledLight Compile(string tool, string? assets, byte[] source, string name, int spacing, int bounce)
+    private static CompiledLight Compile(string tool, string? assets, Q3MapSource.Result source, string name, int spacing, int bounce)
     {
         if (string.IsNullOrEmpty(name) || name.StartsWith('-')) throw new ArgumentException("Invalid map name.");
         var temp = Directory.CreateTempSubdirectory("vx-q3map2-");
@@ -170,7 +189,13 @@ internal static class Light
         {
             var maps = temp.CreateSubdirectory("data/maps");
             string input = Path.Combine(maps.FullName, name + ".map");
-            File.WriteAllBytes(input, source);
+            File.WriteAllBytes(input, source.Map);
+            foreach (var (path, data) in source.Models)
+            {
+                string file = Path.Combine(temp.FullName, "data", path);
+                Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+                File.WriteAllBytes(file, data);
+            }
             void Stage(string stage, params string[] flags)
             {
                 var start = new ProcessStartInfo(Path.GetFullPath(tool))

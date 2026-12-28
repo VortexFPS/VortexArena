@@ -73,6 +73,19 @@ public sealed class DecorThemeEditorTests
     }
 
     [Fact]
+    public void WaterColour_SurvivesCloningAndSavingAndIsChecked()
+    {
+        DecorThemePack source = LoadShippedPack("sun_temple");
+        Assert.NotEqual(new DecorWaterSpec(), source.Water);
+        DecorThemePack copy = DecorThemeEditorSession.CloneFrom(source, "copy", "Copy").Draft;
+        Assert.Equal(source.Water, copy.Water);
+        Assert.Equal(source.Water, DecorThemeParser.Parse(DecorThemeParser.Serialize(copy)).Water);
+
+        string text = System.Text.RegularExpressions.Regex.Replace(DecorThemeParser.Serialize(copy), @"clarity [\d.]+", "clarity 40");
+        Assert.Contains(DecorThemeValidator.Validate(DecorThemeParser.Parse(text)).Diagnostics, d => d.Code == "INVALID_WATER_CLARITY");
+    }
+
+    [Fact]
     public void CreateBlank_HasAll17RolesAndDefaultVariantAndPassesValidationCleanly()
     {
         DecorThemeEditorSession session = DecorThemeEditorSession.CreateBlank("My Blank!! Theme", "My Blank Theme");
@@ -469,7 +482,7 @@ public sealed class DecorThemeEditorTests
             // Also verify layering user dir OVER shipped themes works cleanly
             DecorThemeCatalog combined = DecorThemeCatalog.LoadFromDirectories([ShippedThemesDir, tempDir]);
             Assert.Empty(combined.LoadErrors);
-            Assert.Equal(22, combined.Packs.Count);
+            Assert.Equal(42, combined.Packs.Count);
             Assert.True(combined.TryGetById("verdigris_cathedral", out DecorThemePack combinedPack));
             Assert.Equal(expectedHash, combinedPack.ComputeContentHash());
         }

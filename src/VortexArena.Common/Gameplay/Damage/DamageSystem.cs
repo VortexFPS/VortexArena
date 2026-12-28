@@ -396,6 +396,8 @@ public sealed class DamageSystem : IDamageSystem
             PlayerLean.AccumulateDamage(targ, info.HitLocation, force,
                 Api.Cvars.GetFloat("g_leanplayer_damage"), Api.Cvars.GetFloat("g_leanplayer_damage_max"));
 
+        if (IsPlayer(targ) || targ.IsCorpse) targ.RagdollHit = info.HitLocation;
+
         // ----- apply knockback (QC damage.qc "apply push" ~671) -----
         ApplyKnockback(targ, attacker, info.HitLocation, force);
 
@@ -433,13 +435,38 @@ public sealed class DamageSystem : IDamageSystem
         // QC dh/da: the health + armor actually removed this call (hit feedback / scoring upstream).
         float dh = baseHealth - MathF.Max(targ.GetResource(ResourceType.Health), 0f);
         float da = baseArmor  - MathF.Max(targ.GetResource(ResourceType.Armor), 0f);
+        float dealt = dh + da;
+
+        // Directional damage indicator feed (UW-0056 / UW-0063): notify server net layer whenever a player
+        // takes damage from another entity (hitscan, projectile, Arc, melee, turret, monster, world hazard)
+        // so both listen hosts and pure remote clients receive accurate attacker bearing. Self-damage is skipped.
+        if (dealt > 0f && targ is Player damagedVictim && !ReferenceEquals(attacker, damagedVictim))
+        {
+            Vector3? sourceOrigin = null;
+            if (attacker is not null)
+                sourceOrigin = attacker.Origin;
+            else if (inflictor is not null && !ReferenceEquals(inflictor, damagedVictim))
+                sourceOrigin = inflictor.Origin;
+            else if (info.HitLocation != Vector3.Zero)
+                sourceOrigin = info.HitLocation;
+
+            if (sourceOrigin is { } src)
+                PlayerDamaged?.Invoke(damagedVictim, src, dealt);
+        }
 
         // (The hit-confirmation accrual lives in the "count the damage" block ABOVE, in QC's position — the
         // per-frame HitSoundDamageDealt/TypeHitSoundCount accumulators, flushed to the networked stats by
         // GameWorld's end-of-frame flush. The old dh+da-based direct accrual here is gone: Base banks the
         // pre-split damage AMOUNT before application, never the removed health+armor.)
-        return dh + da;
+        return dealt;
     }
+
+    /// <summary>
+    /// Raised on the server whenever a <see cref="Player"/> takes non-self damage (<c>dh + da &gt; 0</c>),
+    /// carrying the victim, the attacker/inflictor world origin, and the total health+armor damage dealt.
+    /// Consumed by <c>ServerNet</c> to drive the client-side 2D directional damage indicator.
+    /// </summary>
+    public static event Action<Player, Vector3, float>? PlayerDamaged;
 
     // ===============================================================================================
     //  event_damage dispatch: live player vs corpse (QC this.event_damage = PlayerDamage / PlayerCorpseDamage)
@@ -848,6 +875,10 @@ public sealed class DamageSystem : IDamageSystem
         // A gametype hook (e.g. Freeze Tag) may have resuscitated the player to HP>=1 — then don't die.
         if (victim.GetResource(ResourceType.Health) >= 1f)
             return;
+
+        // Server mods: the death is final from here on.
+        if (victim is Player deadPlayer)
+            GameHooks.FirePlayerDeath(deadPlayer, attacker, inflictor, deathType);
 
         // --- death / drown voice (QC player.qc ~463): played on the live player before it becomes a corpse,
         //     gated on sv_gentle<1 + sound_allowed(MSG_BROADCAST, attacker). DROWN gets the drown gurgle. T40. ---

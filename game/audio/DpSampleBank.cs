@@ -5,6 +5,7 @@
 using System;
 using System.Collections.Generic;
 using System.Threading;
+using System.Threading.Tasks;
 using Godot;
 using VortexArena.Engine.Audio;
 
@@ -34,6 +35,8 @@ public sealed class DpSampleBank
     private readonly Func<string, byte[]?> _read;
     private readonly Action<string>? _warn;
     private readonly Dictionary<string, Entry> _entries = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, Entry> _byRawName = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, TaskCompletionSource<Entry>> _inFlight = new(StringComparer.Ordinal);
     private readonly object _lock = new();
     private long _decodedBytes;
     private int _decoded;
@@ -72,14 +75,52 @@ public sealed class DpSampleBank
     public DpSfx? Get(string name, bool forPlay)
     {
         if (string.IsNullOrEmpty(name)) return null;
-        name = DpSoundFiles.WithDefaultExtension(name, DefaultExtension);
         Entry? entry;
+        string? resolved = null;
+        TaskCompletionSource<Entry>? ownLoad = null;
+        TaskCompletionSource<Entry>? waitLoad = null;
         lock (_lock)
         {
-            if (!_entries.TryGetValue(name, out entry))
+            if (!_byRawName.TryGetValue(name, out entry))
             {
-                entry = Load(name);
-                _entries[name] = entry;
+                resolved = DpSoundFiles.WithDefaultExtension(name, DefaultExtension);
+                if (_entries.TryGetValue(resolved, out entry))
+                    _byRawName[name] = entry;
+                else if (!_inFlight.TryGetValue(resolved, out waitLoad))
+                    _inFlight[resolved] = ownLoad = new TaskCompletionSource<Entry>(TaskCreationOptions.RunContinuationsAsynchronously);
+            }
+        }
+        if (entry is null)
+        {
+            if (ownLoad is not null)
+            {
+                // Single-flight load outside _lock: unrelated samples never block each other, while concurrent
+                // misses for the same resolved name share one VFS read, one WAV/OGG parse, and one missing warning.
+                try
+                {
+                    Entry loaded = Load(resolved!);
+                    lock (_lock)
+                    {
+                        _entries[resolved!] = loaded;
+                        _byRawName[name] = loaded;
+                        _inFlight.Remove(resolved!);
+                    }
+                    ownLoad.TrySetResult(loaded);
+                    entry = loaded;
+                }
+                catch (Exception ex)
+                {
+                    lock (_lock)
+                        _inFlight.Remove(resolved!);
+                    ownLoad.TrySetException(ex);
+                    throw;
+                }
+            }
+            else
+            {
+                entry = waitLoad!.Task.GetAwaiter().GetResult();
+                lock (_lock)
+                    _byRawName[name] = entry;
             }
         }
         if (entry.Ogg is not null && Volatile.Read(ref entry.DecodeState) != 2)
@@ -100,6 +141,19 @@ public sealed class DpSampleBank
             }
         }
         return entry.Sfx;
+    }
+
+    /// <summary>True when <paramref name="name"/> is already registered and either decoded or queued/failed
+    /// so <c>StartIdleWarmup</c> skips re-posting work items for already-precached combat samples.</summary>
+    public bool IsCached(string name)
+    {
+        if (string.IsNullOrEmpty(name)) return true;
+        lock (_lock)
+        {
+            if (_byRawName.TryGetValue(name, out Entry? e))
+                return e.Ogg is null || Volatile.Read(ref e.DecodeState) != 0;
+        }
+        return false;
     }
 
     /// <summary>Does a file stand behind this name (precache_sound's answer)? Reads nothing.</summary>

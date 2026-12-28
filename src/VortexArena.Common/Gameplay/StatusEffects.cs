@@ -892,6 +892,37 @@ public static class StatusEffectsCatalog
     }
 
     /// <summary>
+    /// Zero-allocation variant of <see cref="Read"/> that decodes a status-effect wire blob directly into
+    /// <paramref name="dst"/> (used on the per-frame client entity bridge).
+    /// </summary>
+    public static void ReadInto(byte[]? data, List<ActiveStatusEffect> dst)
+    {
+        if (data is null || data.Length == 0) return;
+        int p = 0;
+        int majorBits = data[p++];
+        for (int i = 0; i < GroupsMajor; i++)
+        {
+            if ((majorBits & (1 << i)) == 0) continue;
+            if (p >= data.Length) break;
+            int minorBits = data[p++];
+            for (int j = 0; j < GroupsMinor; j++)
+            {
+                if ((minorBits & (1 << j)) == 0) continue;
+                if (p + 5 > data.Length) break;
+                float t = System.BitConverter.ToSingle(data, p); p += 4;
+                byte f = data[p++];
+                dst.Add(new ActiveStatusEffect
+                {
+                    DefId = GroupsMinor * i + j,
+                    ExpireTime = t,
+                    Flags = (StatusEffectFlags)f,
+                    Strength = 1f,
+                });
+            }
+        }
+    }
+
+    /// <summary>
     /// Flush one dirty entity: if it has a pending update, return its freshly-encoded snapshot and clear the
     /// dirty mark (QC the per-frame Net_LinkEntity send). Returns null if the entity isn't dirty. The host
     /// net loop calls this for each entity with a <see cref="IsDirty"/> mark and ships the bytes under

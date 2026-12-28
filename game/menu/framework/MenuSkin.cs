@@ -577,6 +577,49 @@ public static class MenuSkin
         return tex;
     }
 
+    internal static bool TryGetCachedImage(string baseNameNoExt, out Texture2D? tex)
+    {
+        if (string.IsNullOrEmpty(baseNameNoExt)) { tex = null; return true; }
+        return _texCache.TryGetValue("img:" + baseNameNoExt, out tex);
+    }
+
+    /// <summary>OFF-THREAD-SAFE: read and decode an image from VFS into a CPU <see cref="Godot.Image"/> without touching RenderingServer.</summary>
+    internal static Godot.Image? DecodeImageOffThread(string baseNameNoExt)
+    {
+        if (string.IsNullOrEmpty(baseNameNoExt)) return null;
+        return DecodeImageRaw(baseNameNoExt.TrimStart('/'));
+    }
+
+    /// <summary>MAIN-THREAD ONLY: upload a pre-decoded <see cref="Godot.Image"/> and store it in the MenuSkin image cache.</summary>
+    internal static Texture2D? CacheDecodedImage(string baseNameNoExt, Godot.Image? img)
+    {
+        if (string.IsNullOrEmpty(baseNameNoExt)) { img?.Dispose(); return null; }
+        string key = "img:" + baseNameNoExt;
+        if (_texCache.TryGetValue(key, out Texture2D? existing))
+        {
+            img?.Dispose();
+            return existing;
+        }
+        // Do not synchronously Dispose() img right after CreateFromImage under thread_model=2:
+        // RenderingServer queues Ref<Image> asynchronously on the render thread.
+        Texture2D? tex = img is not null ? UploadImageSafe(baseNameNoExt, img) : null;
+        _texCache[key] = tex;
+        return tex;
+    }
+
+    private static Texture2D? UploadImageSafe(string baseNameNoExt, Godot.Image img)
+    {
+        try
+        {
+            return ImageTexture.CreateFromImage(img);
+        }
+        catch (Exception ex)
+        {
+            GD.PrintErr($"[MenuSkin] failed to load '{baseNameNoExt}': {ex.Message}");
+            return null;
+        }
+    }
+
     /// <summary>
     /// Load a skin graphic by its bare skin name (e.g. <c>"colorpicker"</c>, <c>"colorpicker_selected"</c>) from
     /// <c>gfx/menu/&lt;skin&gt;/</c> with the luma fallback — the public accessor for skin gfx the QC widgets
@@ -697,8 +740,19 @@ public static class MenuSkin
     /// failing that the hardcoded default skin name. (Base uses <c>wickedx</c> as the final hardcoded fallback, but
     /// only <c>luma</c> ships in the content repo, so luma is the de-facto floor here — see EnsureValues.) Cached
     /// in <see cref="_skinFolder"/> by <see cref="EnsureValues"/>.
+    /// <para>With the Vortex menu on, the default skin is <c>vortex</c> (tools/make-menu-skin.py), so the older dialogs
+    /// that open over it match. A skin the player picked themselves is left alone.</para>
     /// </summary>
     private static string SkinName
+    {
+        get
+        {
+            string picked = PickedSkin;
+            return picked == "luma" && Vortex.Vx.Enabled ? "vortex" : picked;
+        }
+    }
+
+    private static string PickedSkin
     {
         get
         {
@@ -718,12 +772,16 @@ public static class MenuSkin
     /// <c>m_init_delayed</c> (re-applies the skin). Called by the menu host on a skin change so the live front-end
     /// restyles. (The Theme object is process-wide; callers must re-read <see cref="Theme"/> after a reload.)
     /// </summary>
+    /// <summary>Monotonically incremented whenever the cached game images are invalidated or reloaded.</summary>
+    internal static int ImageGeneration { get; private set; }
+
     public static void Reload()
     {
+        ImageGeneration++;
         _theme = null;
         _skin = null;
         _valuesLoaded = false;
-        _font = _fontBold = _fontTitle = _fontRawBold = null;
+        _font = _fontBold = _fontTitle = _fontRawBody = _fontRawBold = _fontRawMono = null;
         _texCache.Clear();
     }
 
@@ -739,6 +797,7 @@ public static class MenuSkin
     /// </summary>
     public static void InvalidateImageCache()
     {
+        ImageGeneration++;
         // The one cache is shared by three keyspaces; Image() is the only one prefixed, which is what makes
         // this separable at all. Collected first — the dictionary cannot be mutated while enumerating it.
         var imageKeys = new List<string>();
@@ -792,9 +851,16 @@ public static class MenuSkin
     /// <summary>Resolve a texture base name through the VFS and decode it (TGA via our decoder, else Godot).</summary>
     private static Texture2D? LoadTexture(string baseNameNoExt)
     {
-        VirtualFileSystem? vfs = MenuState.Vfs;
-        if (vfs == null)
-            return null;
+        Godot.Image? img = DecodeImageRaw(baseNameNoExt);
+        return img is not null ? UploadImageSafe(baseNameNoExt, img) : null;
+    }
+
+    private static Godot.Image? DecodeImageRaw(string baseNameNoExt)
+        => MenuState.Vfs is { } vfs ? DecodeImage(vfs, baseNameNoExt) : null;
+
+    /// <summary>Reads and decodes an image from any file system. Nothing is cached: the caller owns what comes back.</summary>
+    internal static Godot.Image? DecodeImage(VirtualFileSystem vfs, string baseNameNoExt)
+    {
         try
         {
             string? vpath = vfs.ResolveImage(baseNameNoExt);
@@ -802,10 +868,14 @@ public static class MenuSkin
                 return null;
             byte[] bytes = vfs.ReadBytes(vpath);
             string ext = System.IO.Path.GetExtension(vpath).TrimStart('.').ToLowerInvariant();
-            Image? img = ext == "tga" ? TgaDecoder.Decode(bytes) : null;
+            // A map that has been played has its picture in the texture cache too (dds/ and dds1/), and that copy is found
+            // first; without this its preview went blank from then on.
+            Godot.Image? img = ext == "tga" ? TgaDecoder.Decode(bytes) : ext == "dds" ? DdsDecoder.Decode(bytes) : null;
+            if (img == null && ext == "dds")
+                return null;
             if (img == null)
             {
-                img = new Image();
+                img = new Godot.Image();
                 Error err = ext switch
                 {
                     "png" => img.LoadPngFromBuffer(bytes),
@@ -815,7 +885,7 @@ public static class MenuSkin
                 if (err != Error.Ok)
                     return null;
             }
-            return ImageTexture.CreateFromImage(img);
+            return img;
         }
         catch (Exception ex)
         {
@@ -862,11 +932,20 @@ public static class MenuSkin
         }
     }
 
+    /// <summary>Xolonium regular as a plain scalable vector font, for screen-pixel UI outside the 1080p menu canvas
+    /// (such as the map editor HUD, which applies its own <c>cl_editor_hud_scale</c> and per-widget font sizes).</summary>
+    public static FontFile? RawBodyFont => _fontRawBody ??= RawFont(bold: false);
+
     /// <summary>Xolonium bold as a plain scalable font, for text that is not Xonotic menu text and is drawn at
-    /// sizes no font map exists for (the fallback "XONOTIC" wordmark).</summary>
+    /// sizes no font map exists for (the fallback "XONOTIC" wordmark and the map editor HUD).</summary>
     public static FontFile? RawBoldFont => _fontRawBold ??= RawFont(bold: true);
 
-    private static FontFile? _fontTitle, _fontRawBold;
+    /// <summary>DejaVu Sans Mono as a plain scalable vector monospace font (numeric readouts, cvars, commands).</summary>
+    public static FontFile? RawMonoFont => _fontRawMono ??= LoadRawFontPaths(
+        "fonts/DejaVuSansMono.ttf",
+        "fonts/dejavusansmono.ttf");
+
+    private static FontFile? _fontTitle, _fontRawBody, _fontRawBold, _fontRawMono;
 
     /// <summary>gl_draw.c DrawQ_GetTextColor: "colour * r_textcontrast + r_textbrightness" on every text colour
     /// (0.8 and 0.2 in Xonotic), alpha untouched.</summary>
@@ -879,14 +958,17 @@ public static class MenuSkin
     }
 
     private static FontFile? RawFont(bool bold)
+        => LoadRawFontPaths(bold
+            ? new[] { "fonts/xolonium-bold.otf", "fonts/xolonium-regular.otf" }
+            : new[] { "fonts/xolonium-regular.otf", "fonts/xolonium-bold.otf" });
+
+    private static FontFile? LoadRawFontPaths(params string[] paths)
     {
         VirtualFileSystem? vfs = MenuState.Vfs;
         if (vfs == null)
             return null;
 
-        foreach (string path in bold
-                     ? new[] { "fonts/xolonium-bold.otf", "fonts/xolonium-regular.otf" }
-                     : new[] { "fonts/xolonium-regular.otf", "fonts/xolonium-bold.otf" })
+        foreach (string path in paths)
         {
             try
             {

@@ -36,6 +36,10 @@ public static class DpProtocol
     public const uint NetFlagNak = 0x00040000;
     public const uint NetFlagEom = 0x00080000;
     public const uint NetFlagUnreliable = 0x00100000;
+    public const uint NetFlagCrypto0 = 0x10000000;
+    public const uint NetFlagCrypto1 = 0x20000000;
+    public const uint NetFlagCrypto2 = 0x40000000;
+    public const uint NetFlagCryptoMask = NetFlagCrypto0 | NetFlagCrypto1 | NetFlagCrypto2;
     public const uint NetFlagCtl = 0x80000000;
 
     // svc_clientdata bits (protocol.h SU_*). Punch, velocity and punchvec are three consecutive bits each.
@@ -60,6 +64,12 @@ public static class DpProtocol
 
     /// <summary>entity_state_t.active values (protocol.h entity_state_active_t).</summary>
     public const byte ActiveNot = 0, ActiveNetwork = 1, ActiveShared = 2;
+
+    /// <summary>entity_state_t.flags bits (protocol.h RENDER_*).</summary>
+    public const byte RenderStep = 1;
+
+    /// <summary>entity_state_t.effects bits relevant to client interpolation (protocol.h EF_*).</summary>
+    public const int EfRestartAnimBit = 1 << 20, EfTeleportBit = 1 << 21;
 }
 
 /// <summary>Server-to-client message ids (protocol.h svc_*). 54 was svc_sound2 before DP6.</summary>

@@ -1176,7 +1176,7 @@ public sealed class DecorInterpreterTests
             Assert.True(map.Surfaces.Single(r => r.Id == anchor.AnchorIndex).Height >= 40);
         });
         DecorReviewSettings.Configure(doc, dojo);
-        var solved = DecorSolver.SolveRoom(doc, map, 1, dojo, green, fields);
+        var solved = DecorSolver.SolveRoom(doc, map, 1, dojo, green, fields, keepEditable: true);
         Assert.True(solved.Fairness.Passed);
         Assert.Contains(solved.Pieces, p => p.ProfileOrModuleId == "autumn_drift" &&
             p.PieceId.Contains(":drift:") && p.BoundsMax.Z - p.AnchorPos.Z is > 0 and < 7);

@@ -15,10 +15,10 @@ public partial class CreditsScreen : MenuScreen, IQcFocusEnter, INexposeeDialog
 {
     private readonly QcCreditsList _list = new(Lines());
 
-    private enum EntryKind { Title, Function }
+    internal enum EntryKind { Title, Function }
 
     // Ported verbatim from credits.qc CREDITS() macro (keep in sync with xonotic.org/team).
-    private static readonly (EntryKind Kind, string Section, string[] Names)[] Credits =
+    internal static readonly (EntryKind Kind, string Section, string[] Names)[] Credits =
     {
         (EntryKind.Title, "Core Team", new[]
         {

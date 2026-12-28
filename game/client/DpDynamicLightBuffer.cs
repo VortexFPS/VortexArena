@@ -92,6 +92,8 @@ public static class DpDynamicLightBuffer
     private static long s_lastNonZeroTicks;
     private static Tier s_activeTier = Tier.FastZeroDlight;
     private static Image? s_image;
+    private static Image?[]? s_imageRing;
+    private static int s_imageRingIdx;
     private static ImageTexture? s_texture;
     private static readonly float[] s_floats = new float[MaxLights * 3 * 4];
     private static readonly byte[] s_bytes = new byte[MaxLights * 3 * 4 * sizeof(float)];
@@ -177,6 +179,11 @@ public static class DpDynamicLightBuffer
             return;
         s_registered = true;
         s_image = Image.CreateFromData(MaxLights, 3, false, Image.Format.Rgbaf, s_bytes);
+        s_imageRing = new Image[8];
+        s_imageRing[0] = s_image;
+        for (int i = 1; i < s_imageRing.Length; i++)
+            s_imageRing[i] = Image.CreateFromData(MaxLights, 3, false, Image.Format.Rgbaf, s_bytes);
+        s_imageRingIdx = 0;
         s_texture = ImageTexture.CreateFromImage(s_image);
         RenderingServer.GlobalShaderParameterAdd(
             TextureUniform, RenderingServer.GlobalShaderParameterType.Sampler2D, s_texture);
@@ -239,10 +246,59 @@ public static class DpDynamicLightBuffer
         {
             for (int i = s_worldCells.Count - 1; i >= 0; i--)
             {
-                if (!s_worldCells[i].Node.TryGetTarget(out MeshInstance3D? existing) || !GodotObject.IsInstanceValid(existing))
+                if (!s_worldCells[i].Node.TryGetTarget(out MeshInstance3D? existing)
+                    || !GodotObject.IsInstanceValid(existing)
+                    || existing.IsQueuedForDeletion())
+                {
+                    if (s_worldCells[i].Overridden)
+                        s_overriddenCellCount = Math.Max(0, s_overriddenCellCount - 1);
                     s_worldCells.RemoveAt(i);
+                }
             }
             s_worldCells.Add(new TrackedWorldCell(cellNode, bounds, surfaces));
+        }
+    }
+
+    /// <summary>Drop dead or queued-for-deletion world cells so their <c>ShaderMaterial</c> arrays (which hold
+    /// <c>WorldMegaBatch</c> <c>Texture2DArray</c>s and <c>LightmapAtlas</c>es) are never pinned across matches
+    /// when <c>UseTierSplit</c> is false.</summary>
+    public static void PruneWorldCells()
+    {
+        lock (s_gate)
+        {
+            for (int i = s_worldCells.Count - 1; i >= 0; i--)
+            {
+                if (!s_worldCells[i].Node.TryGetTarget(out MeshInstance3D? existing)
+                    || !GodotObject.IsInstanceValid(existing)
+                    || existing.IsQueuedForDeletion()
+                    || !existing.IsInsideTree())
+                {
+                    if (s_worldCells[i].Overridden)
+                        s_overriddenCellCount = Math.Max(0, s_overriddenCellCount - 1);
+                    s_worldCells.RemoveAt(i);
+                }
+            }
+            for (int i = s_tracked.Count - 1; i >= 0; i--)
+            {
+                if (!s_tracked[i].Material.TryGetTarget(out ShaderMaterial? mat) || !GodotObject.IsInstanceValid(mat))
+                    s_tracked.RemoveAt(i);
+            }
+        }
+    }
+
+    /// <summary>Clear every tracked world cell on match/level teardown so no strong reference to any
+    /// <c>WorldMegaBatch</c> or <c>LightmapAtlas</c> material survives the exiting map.</summary>
+    public static void ClearWorldCells()
+    {
+        lock (s_gate)
+        {
+            s_worldCells.Clear();
+            s_overriddenCellCount = 0;
+            for (int i = s_tracked.Count - 1; i >= 0; i--)
+            {
+                if (!s_tracked[i].Material.TryGetTarget(out ShaderMaterial? mat) || !GodotObject.IsInstanceValid(mat))
+                    s_tracked.RemoveAt(i);
+            }
         }
     }
 
@@ -434,6 +490,16 @@ public static class DpDynamicLightBuffer
             s_dlightCloneCache.Clear();
             s_texture = null;
             s_image = null;
+            if (s_imageRing is not null)
+            {
+                for (int i = 0; i < s_imageRing.Length; i++)
+                {
+                    s_imageRing[i]?.Dispose();
+                    s_imageRing[i] = null;
+                }
+                s_imageRing = null;
+            }
+            s_imageRingIdx = 0;
             s_registered = false;
             s_overriddenCellCount = 0;
             s_lastCount = -1;
@@ -520,13 +586,22 @@ public static class DpDynamicLightBuffer
         if (count != s_lastCount || hash != s_lastHash)
         {
             Buffer.BlockCopy(f, 0, s_bytes, 0, s_bytes.Length);
-            // A fresh Image per upload, never SetData() on the one already handed over: under
-            // thread_model=2 Update() only queues the Image for the render thread, and SetData() releases the
-            // image's buffer before taking the new one, so a pending _texture_2d_update can find it empty
-            // ("p_image->is_empty()", texture_storage.cpp:1368) and drop the upload. Same rule as
-            // Q1SurfaceShader.Upload and LegacyGlyphAtlas.Flush. 1.5 KB, and only when the packed lights changed.
-            s_image = Image.CreateFromData(MaxLights, 3, false, Image.Format.Rgbaf, s_bytes);
-            s_texture!.Update(s_image);
+            // Round-robin an 8-slot pre-allocated Image ring so thread_model=2's render thread never sees an
+            // Image mutated while still queued in _texture_2d_update, while eliminating ~400/s Image heap
+            // allocations and finalizer frees on active firefights.
+            Image img;
+            if (s_imageRing is { Length: > 0 } ring)
+            {
+                s_imageRingIdx = (s_imageRingIdx + 1) % ring.Length;
+                img = ring[s_imageRingIdx] ??= Image.CreateFromData(MaxLights, 3, false, Image.Format.Rgbaf, s_bytes);
+                img.SetData(MaxLights, 3, false, Image.Format.Rgbaf, s_bytes);
+            }
+            else
+            {
+                img = Image.CreateFromData(MaxLights, 3, false, Image.Format.Rgbaf, s_bytes);
+            }
+            s_image = img;
+            s_texture!.Update(img);
             if (count != s_lastCount)
                 RenderingServer.GlobalShaderParameterSet(CountUniform, (float)count);
             s_lastCount = count;

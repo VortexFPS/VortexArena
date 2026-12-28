@@ -432,7 +432,7 @@ public partial class ModIconsPanel : HudPanel
     /// <summary>Resolve a skin pic (skin -> default fall-through) the same way <see cref="HudPanel.DrawSkinPic"/>
     /// does, returning the raw texture (or null on miss) — needed for region draws.</summary>
     private static Texture2D? ResolveSkinPic(string bareName)
-        => TextureCache.GetFirst($"gfx/hud/{HudSkin.SkinName}/{bareName}", $"gfx/hud/default/{bareName}");
+        => HudSkin.ResolveSkinPicTex(bareName);
 
     /// <summary>Draw the bottom <paramref name="ratio"/> band of a skin pic into <paramref name="dst"/> (the QC
     /// drawsetcliparea stand-in for the Domination highlight fill). Returns false on a missing pic.</summary>
@@ -440,10 +440,8 @@ public partial class ModIconsPanel : HudPanel
     {
         Texture2D? tex = ResolveSkinPic(pic);
         if (tex is null) return false;
-        Vector2 ts = tex.GetSize();
-        float h = ts.Y * Mathf.Clamp(ratio, 0f, 1f);
-        var src = new Rect2(0f, ts.Y - h, ts.X, h);
-        DrawTextureRectRegion(tex, dst, src, new Color(1f, 1f, 1f, alpha));
+        float frac = Mathf.Clamp(ratio, 0f, 1f);
+        HudIconAtlas.DrawSubPic(this, tex, dst, new Rect2(0f, 1f - frac, 1f, frac), new Color(1f, 1f, 1f, alpha));
         return true;
     }
 

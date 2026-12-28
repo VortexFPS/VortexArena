@@ -1,5 +1,6 @@
 using System;
 using Godot;
+using VortexArena.Common.Diagnostics;
 using VortexArena.Formats.Lighting;
 using VortexArena.Game.Menu;
 
@@ -35,8 +36,23 @@ public static class ShadowSettings
         var live = new System.Collections.Generic.List<GeometryInstance3D>();
         lock (s_cells)
             foreach (GeometryInstance3D cell in s_cells)
-                if (GodotObject.IsInstanceValid(cell)) live.Add(cell);
+                if (GodotObject.IsInstanceValid(cell) && !cell.IsQueuedForDeletion()) live.Add(cell);
         return live;
+    }
+
+    /// <summary>Drop freed or queued-for-deletion world cells immediately on match teardown so their meshes and
+    /// materials are not pinned until the next <see cref="Poll"/>.</summary>
+    public static void PruneWorldCells()
+    {
+        lock (s_cells)
+        {
+            for (int i = s_cells.Count - 1; i >= 0; i--)
+            {
+                GeometryInstance3D cell = s_cells[i];
+                if (!GodotObject.IsInstanceValid(cell) || cell.IsQueuedForDeletion() || !cell.IsInsideTree())
+                    s_cells.RemoveAt(i);
+            }
+        }
     }
 
     /// <summary>How many cell meshes have ever been registered: changes when a level is built.</summary>
@@ -59,8 +75,55 @@ public static class ShadowSettings
     private static bool s_seeded;
     private static int s_filter = -99;
     private static int s_atlas = -1;
+    private static int s_dirAtlasSize = ShadowAtlasPolicy.FullDirectionalAtlasSize;
+    private static bool s_dirSunShadowActive;
+    private static bool s_dirEditorOrEnhanced;
     private static int s_pollCvarVer = int.MinValue;
     private static bool s_pollLastWanted;
+
+    /// <summary>Size Godot's global directional shadow atlas for the active lighting mode: 4096 when a sun or
+    /// editor/enhanced directional light casts shadows, 1024 for DarkPlaces <c>r_shadows</c> model shadows, or
+    /// 256 (~128 KB instead of 32-64 MB) when no directional light casts shadows.</summary>
+    public static void ConfigureDirectionalShadowAtlas(bool sunShadowEnabled, bool editorOrEnhancedDirectionalShadow = false)
+    {
+        s_dirSunShadowActive = sunShadowEnabled;
+        s_dirEditorOrEnhanced = editorOrEnhancedDirectionalShadow;
+        ApplyDirectionalShadowAtlasSize();
+    }
+
+    /// <summary>Ensure the directional shadow atlas is at least <paramref name="minSize"/> (used when editor or
+    /// enhanced decoration lighting spawns a shadow-casting <see cref="DirectionalLight3D"/>).</summary>
+    public static void EnsureDirectionalShadowAtlas(int minSize = ShadowAtlasPolicy.FullDirectionalAtlasSize)
+    {
+        if (minSize >= ShadowAtlasPolicy.FullDirectionalAtlasSize)
+            s_dirEditorOrEnhanced = true;
+        int target = Math.Max(minSize, ShadowAtlasPolicy.SelectDirectionalShadowAtlasSize(
+            s_modelShadowsOn, s_dirSunShadowActive, s_dirEditorOrEnhanced));
+        if (target != s_dirAtlasSize)
+        {
+            s_dirAtlasSize = target;
+            RenderingServer.DirectionalShadowAtlasSetSize(target, true);
+        }
+    }
+
+    private static void ApplyDirectionalShadowAtlasSize()
+    {
+        int target = ShadowAtlasPolicy.SelectDirectionalShadowAtlasSize(
+            s_modelShadowsOn, s_dirSunShadowActive, s_dirEditorOrEnhanced);
+        if (target != s_dirAtlasSize)
+        {
+            s_dirAtlasSize = target;
+            RenderingServer.DirectionalShadowAtlasSetSize(target, true);
+        }
+    }
+
+    /// <summary>The shadow filter and map size were changed from outside (the Forge studio): put the game's back.</summary>
+    public static void Reapply()
+    {
+        (s_filter, s_pollCvarVer) = (-99, int.MinValue);
+        s_dirAtlasSize = -1;
+        ApplyDirectionalShadowAtlasSize();
+    }
 
     /// <summary>Once per frame from <see cref="LightBudget"/> (inside its profiler scope).</summary>
     public static void Poll(Node any, bool lightShadowsWanted)
@@ -131,6 +194,7 @@ public static class ShadowSettings
     /// <summary>Forget the previous level's sun (called when a level's environment is attached).</summary>
     public static void ResetLevel()
     {
+        PruneWorldCells();
         s_sun = null;
         s_modelShadowsOn = false;
         s_modelShadowSeeded = false;
@@ -174,7 +238,11 @@ public static class ShadowSettings
         NativeColour.SunWanted = on;
         sun.Visible = on;
         sun.ShadowEnabled = on;
-        if (!on) return;
+        if (!on)
+        {
+            ApplyDirectionalShadowAtlasSize();
+            return;
+        }
         sun.LightEnergy = 1f;
         sun.LightColor = Colors.White;
         sun.ShadowCasterMask = ~WorldCellLayer & 0xFFFFF;
@@ -186,7 +254,7 @@ public static class ShadowSettings
         sun.ShadowBlur = 5f;
         // DarkPlaces' map is a quarter texel a unit (r_shadows_shadowmapscale 0.25 of the atlas quarter): coarse and
         // soft. A small map with a wide blur is the nearest this engine's filter comes to it.
-        RenderingServer.DirectionalShadowAtlasSetSize(1024, true);
+        ApplyDirectionalShadowAtlasSize();
         // A directional light shines along its -Z axis.
         Vector3 up = MathF.Abs(direction.Y) > 0.99f ? Vector3.Forward : Vector3.Up;
         sun.GlobalBasis = Basis.LookingAt(direction, up);

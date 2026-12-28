@@ -199,7 +199,8 @@ public static class DecorFairnessChecker
         DecorVariantSpec effectiveVariant,
         VmapDocument? doc = null,
         DecorFairnessSettings? settings = null,
-        int? onlyRoomId = null)
+        int? onlyRoomId = null,
+        IReadOnlySet<string>? elsewhere = null)
     {
         ArgumentNullException.ThrowIfNull(map);
         ArgumentNullException.ThrowIfNull(pieces);
@@ -581,7 +582,7 @@ public static class DecorFairnessChecker
             piece.RoundSupports = null;
             foreach (var id in supports)
             {
-                if (keptById.ContainsKey(id)) continue;
+                if (keptById.ContainsKey(id) || elsewhere?.Contains(id) == true) continue;
                 droppedPieceIds.Add(piece.PieceId);
                 findings.Add(new DecorFairnessFinding(DecorFairnessRuleKind.ConnectedTrim,
                     DecorFairnessAction.Dropped, piece.PieceId, piece.RoomId, piece.AnchorPos,

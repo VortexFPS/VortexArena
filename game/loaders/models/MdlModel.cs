@@ -36,6 +36,8 @@ public sealed class MdlShared
     private readonly List<(int Internal, string? External)> _pictures = new();
     // Each form is built the first time it is shown: most skins are never seen colormapped, many never at all.
     private readonly List<(Material? Merged, bool MergedBuilt, Material? Colormapped, bool ColormappedBuilt)> _materials = new();
+    // Palette-decoded textures created directly by this MDL (external skins live in AssetSystem._textureCache).
+    private readonly List<ImageTexture> _ownedTextures = new();
 
     /// <summary>Extra external skins are looked for up to this many; DarkPlaces has no limit.</summary>
     private const int MaxExtraSkins = 64;
@@ -175,8 +177,29 @@ public sealed class MdlShared
         return SkinMaterial(Texture(mapped.Base), mapped.Glow is null ? null : Texture(mapped.Glow), Texture(mapped.Shirt), Texture(mapped.Pants));
     }
 
-    private ImageTexture Texture(byte[] rgba) =>
-        ImageTexture.CreateFromImage(Image.CreateFromData(Data.SkinWidth, Data.SkinHeight, false, Image.Format.Rgba8, rgba));
+    private ImageTexture Texture(byte[] rgba)
+    {
+        var tex = ImageTexture.CreateFromImage(Image.CreateFromData(Data.SkinWidth, Data.SkinHeight, false, Image.Format.Rgba8, rgba));
+        _ownedTextures.Add(tex);
+        return tex;
+    }
+
+    internal void ReleaseResources(ICollection<Resource> into)
+    {
+        for (int i = 0; i < _materials.Count; i++)
+        {
+            var entry = _materials[i];
+            if (entry.Merged is { } m && GodotObject.IsInstanceValid(m))
+                into.Add(m);
+            if (entry.Colormapped is { } cm && GodotObject.IsInstanceValid(cm))
+                into.Add(cm);
+            _materials[i] = (null, false, null, false);
+        }
+        for (int i = 0; i < _ownedTextures.Count; i++)
+            if (GodotObject.IsInstanceValid(_ownedTextures[i]))
+                into.Add(_ownedTextures[i]);
+        _ownedTextures.Clear();
+    }
 
     /// <summary>
     /// The model shader of a legacy session and of the native game's models alike: the texel plus the two

@@ -1,0 +1,2 @@
+<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="kit.css"><link rel="stylesheet" id="t"><div id="s"></div>
+<script type="module">const q=new URLSearchParams(location.search),t=q.get('t'),s=q.get('s');document.getElementById('t').href=t+'.css';const m=await import('./'+t+'.js');const e=document.getElementById('s');e.className=t+' '+s;e.innerHTML=m.screens[s]();await document.fonts.ready;document.title='ready'</script>

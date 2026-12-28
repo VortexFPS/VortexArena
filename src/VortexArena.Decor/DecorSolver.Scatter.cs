@@ -24,7 +24,7 @@ public static partial class DecorSolver
         OverrideIndex overrides, List<DecorSolvedPiece> pieces, List<DecorSolvedLight> lights)
     {
         bool planting = rule.Kind == DecorKitRuleKind.FoliageCluster;
-        bool greenhouse = planting && ctx.Theme.Id == "canopy_lab";
+        bool greenhouse = planting && ctx.Theme.Joinery == "canopy_lab";
         bool autumn = rule.ProfileOrModuleId == "autumn_drift";
         if ((ctx.Clutter == 0 && rule.ScaleDial == DecorDialKind.Clutter
             && overrides.Exact.Count == 0)) return;
@@ -135,13 +135,8 @@ public static partial class DecorSolver
             if (planting ? profile is not ("moss_clump" or "fern_cluster" or "grass_tuft" or "spore_cluster")
                 : !DecorKitGeometry.IsScatterProp(profile)) return;
 
-            var yaw = Matrix4x4.CreateRotationZ((ov?.YawOffsetDeg ?? 0) * (MathF.PI / 180));
-            Vector3 Edited(Vector3 point) => ov == null ? point :
-                center + Vector3.TransformNormal(point - center, yaw) + ov.NudgeOffset;
             bool Supported(Vector3 point, float radius)
             {
-                // FinalizeAndAddPiece applies this same edit to the accepted mesh.
-                point = Edited(point);
                 if (!pinned && EvaluateNoDecorationMask(masks, point, ctx.Room.Key) >= .35f) return false;
                 var low = point - new Vector3(radius, radius, 1);
                 var high = point + new Vector3(radius, radius, 8);
@@ -170,7 +165,7 @@ public static partial class DecorSolver
                 ? DecorKitGeometry.GenerateThicket(center, forward, width, seed, mat, grade, Supported)
                 : planting ? DecorKitGeometry.GenerateProp(profile, center, forward, Vector3.UnitZ,
                     seed: seed, materialName: mat, colorGrade: grade)
-                : DecorKitGeometry.GenerateScatter(profile, center, forward, width, seed, mat, grade, Supported, ctx.Theme.Id);
+                : DecorKitGeometry.GenerateScatter(profile, center, forward, width, seed, mat, grade, Supported, ctx.Theme.Joinery);
             if (mesh.IsEmpty) return;
             // Very narrow channels between coplanar brushes can fit between
             // the coarse probes. Confirm the actual footprint before shipping it.
@@ -178,7 +173,7 @@ public static partial class DecorSolver
             bool seated = true;
             foreach (var vertex in mesh.Vertices)
             {
-                var floor = Edited(new Vector3(vertex.X, vertex.Y, center.Z));
+                var floor = new Vector3(vertex.X, vertex.Y, center.Z);
                 if (!checkedSeats.Add(floor)) continue;
                 if (!pinned && masks.Count > 0 && EvaluateNoDecorationMask(masks, floor, ctx.Room.Key) >= .35f)
                     return;
@@ -197,7 +192,7 @@ public static partial class DecorSolver
                     if (Vector3.Distance(nearest, ent.Origin) < ent.ClearanceRadius) return;
                 }
             }
-            var piece = FinalizeAndAddPiece(ctx, rule, anchor, profile, ov, pinned, swapped, mesh,
+            var piece = FinalizeAndAddPiece(ctx, rule, anchor, profile, pinned, swapped, mesh,
                 center, Vector3.UnitZ, pieces, lights);
             if (piece == null) return;
             occupied.Add(piece);

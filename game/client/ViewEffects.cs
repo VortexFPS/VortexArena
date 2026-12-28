@@ -34,6 +34,10 @@ namespace VortexArena.Game.Client;
 /// </summary>
 public partial class ViewEffects : CanvasLayer
 {
+    /// <summary>Live match instance (set on _Ready, cleared on _ExitTree) so sibling post-process overlays can read
+    /// <see cref="DamageFlash"/> and <see cref="UnderwaterFraction"/> without coupling into NetGame.</summary>
+    public static ViewEffects? ActiveInstance { get; private set; }
+
     // ColorRects stretched across the whole viewport; their alpha is what we animate (the RGB is the tint).
     private NightVisionOverlay _nightVision = null!;
     private ColorRect _damage = null!;        // gentle-mode solid flash (cl_gentle / cl_gentle_damage) + texture fallback
@@ -48,6 +52,9 @@ public partial class ViewEffects : CanvasLayer
     private readonly System.Random _gentleRng = new();
 
     // ---- HUD_Damage state (view.qc: myhealth / myhealth_flash / myhealth_prev) ----
+    public float DamageFlash => Mathf.Clamp(_myHealthFlash, 0f, 1f);
+    public float UnderwaterFraction => Mathf.Clamp(_contentAvgAlpha, 0f, 1f);
+
     private float _myHealthFlash;   // the decaying damage accumulator
     private float _myHealthPrev;    // last frame's health (to detect respawn / death edges)
     private float _time;            // frametime-accumulated clock — QC's `time` in the pain-threshold sin-pulse
@@ -96,6 +103,7 @@ public partial class ViewEffects : CanvasLayer
 
     public override void _Ready()
     {
+        ActiveInstance = this;
         // Sit above the 3D view but below the HUD if the HUD's CanvasLayer has a higher layer (HUD defaults to 0;
         // we use a negative layer so health/ammo/crosshair composite ON TOP of the tint, matching CSQC draw order
         // where HUD_Damage/HUD_Contents run before the HUD panels but the crosshair draws last).
@@ -127,6 +135,26 @@ public partial class ViewEffects : CanvasLayer
             Api.Cvars.Register("hud_colorflash_alpha", "0.5");
 
         _myHealthPrev = 0f;
+    }
+
+    public override void _ExitTree()
+    {
+        if (ReferenceEquals(ActiveInstance, this))
+            ActiveInstance = null;
+    }
+
+    /// <summary>Eagerly resolve <c>gfx/blood</c> into <see cref="TextureCache"/> behind the loading screen so the
+    /// first damage hit never decodes/uploads it synchronously on the frame thread.</summary>
+    public void Prewarm()
+    {
+        if (_bloodSplat is null || _bloodSplatHasTex || TextureCache.VfsResolver is null)
+            return;
+        Texture2D? tex = TextureCache.Get(VortexArena.Common.Gameplay.ReticleCatalog.BloodOverlayPath);
+        if (tex is not null)
+        {
+            _bloodSplat.Texture = tex;
+            _bloodSplatHasTex = true;
+        }
     }
 
     /// <summary>The centred <c>gfx/blood</c> splatter (QC HUD_Damage <c>drawpic(splash_pos, "gfx/blood", splash_size,
@@ -477,7 +505,9 @@ public partial class ViewEffects : CanvasLayer
         float a = Mathf.Clamp(dt / Mathf.Max(0.0001f, fadeTime), 0f, 1f);
         _contentAvgAlpha = _contentAvgAlpha * (1f - a) + inContent * a;
 
-        SetAlpha(_contents, ref _visContents, ref _colContents, _liquidColorPrev, _contentAvgAlpha * _liquidAlphaPrev);
+        SetAlpha(_contents, ref _visContents, ref _colContents, _liquidColorPrev,
+            // Worlds that draw the depth of their own pools only need a hint of the flat tint. Lava stays blinding.
+            _contentAvgAlpha * _liquidAlphaPrev * (Vmap.VmapLiquids.DrawsDepth && _liquidColorPrev != LavaColor ? .25f : 1f));
     }
 
     public void UpdateFrozenOverlay(bool frozen, float reviveProgress)

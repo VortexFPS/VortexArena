@@ -69,6 +69,7 @@ public sealed partial class NetLoopback : Node3D
         _client.LocalPlayerName = "LoopbackClient";
 
         _entityView = new ClientEntityView(_client, _render);
+        _entityView.ResolveModelIndex = index => ("", _serverWorld?.Services.ModelsImpl.NameForIndex(index) ?? "");
         AddChild(_entityView);
 
         // --- the ent_cs radar in a HUD layer ---

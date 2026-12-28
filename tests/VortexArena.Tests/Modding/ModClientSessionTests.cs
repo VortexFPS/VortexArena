@@ -19,7 +19,7 @@ namespace VortexArena.Tests.Modding;
 /// </summary>
 public class ModClientSessionTests
 {
-    private sealed class RecordingHost : IModHost
+    internal sealed class RecordingHost : IModHost
     {
         public readonly List<string> Logs = new();
         public readonly List<string> Draws = new();
@@ -405,7 +405,7 @@ public class ModClientSessionTests
     [Fact]
     public void AnAssetsOnlyMod_LoadsWithoutASandbox()
     {
-        ModOffer offer = ModOffer.FromMemory(ModOfferFixture.Description(), null, new[] { ("overkill.pk3", ModOfferFixture.Bytes(5000, 8)) });
+        ModOffer offer = ModOffer.FromMemory(ModOfferFixture.Description(), null, new[] { ("overkill.pk3", ModPackFixture.Zip(("gfx/a.tga", ModOfferFixture.Bytes(5000, 8)))) });
         using ModTempDir dir = new();
         List<string> lifecycle = new();
         using ModClientSession session = new(ModOfferFixture.Options(), new ModCache(dir.Sub("cache")), new ModConsentStore(), new RecordingHost());

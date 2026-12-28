@@ -1,4 +1,5 @@
 using System.Numerics;
+using VortexArena.Common.Atmosphere;
 using VortexArena.Formats.Vmap;
 
 namespace VortexArena.Formats.Lighting;
@@ -12,6 +13,8 @@ public sealed class MapBake
     private readonly LightTrace _trace;
     private readonly MapEmitter[] _sources;
     private readonly DiffuseGather.Incident _reflect;
+    private readonly SkyLamp[] _suns;
+    private readonly Vector3 _sky;
 
     public MapBake(VmapDocument doc)
     {
@@ -20,6 +23,10 @@ public sealed class MapBake
             throw new ArgumentException("The native solver is for Enhanced only. Compatibility requires q3map2 output.");
         _trace = new(LightTrace.World(doc));
         _sources = MapEmitter.Read(doc).OrderByDescending(e => e.LiveOmni).ToArray();
+        var sky = SkyBake.Of(doc);
+        _suns = new[] { sky?.Sun, sky?.Sun2 }.OfType<SkyLamp>().ToArray();
+        // The rays of a floor that see only sky add up to about this share of a q3map_skylight amount.
+        _sky = (sky?.Dome ?? default) * (.55f / 255);
         _reflect = (p, n, payload) => Vector3.Clamp(Direct(p, n, out _, false), Vector3.Zero, Vector3.One) * .48f;
     }
 
@@ -33,6 +40,17 @@ public sealed class MapBake
             // Reserve part of the direct term for the same shadowed lights in the live rig.
             rgb += splitLive && i < _settings.Shadows && _sources[i].LiveOmni ? light * .72f : light;
         }
+        const float far = 16384;
+        foreach (var sun in _suns)
+        {
+            float dot = Vector3.Dot(n, sun.ToLight);
+            if (dot <= 0) continue;
+            float seen = _trace.DiskVisibility(p, sun.ToLight, far, far * MathF.Tan(sun.Spread * (MathF.PI / 180)),
+                splitLive ? _settings.AreaSamples : 1);
+            if (seen <= 0) continue;
+            direction += sun.ToLight * (sun.Strength / 255 * dot * seen);
+            rgb += sun.Photons * (dot * seen / 255);
+        }
         return rgb;
     }
 
@@ -40,7 +58,11 @@ public sealed class MapBake
     {
         var origin = p + normal * .4f;
         var direct = Direct(origin, normal, out var direction, true);
-        var bounce = DiffuseGather.Sample(_trace, origin, normal, _settings.Rays, _reflect, out float visibility);
+        var bounce = DiffuseGather.Sample(_trace, origin, normal, _settings.Rays, _reflect, out float visibility, _sky);
+        // Fast quality traces no diffuse rays. One look up tells open ground from indoors.
+        if (_settings.Rays == 0 && _sky != default && normal.Z > -.9f &&
+            !_trace.Blocked(origin, Vector3.Normalize(normal + Vector3.UnitZ * 1.5f), 16384))
+            bounce += _sky * (.5f + .3f * normal.Z);
         direct += bounce + new Vector3(.012f + .045f * visibility);
         var rgb = Vector3.Max(Vector3.Zero, direct);
         float peak = Math.Max(rgb.X, Math.Max(rgb.Y, rgb.Z));

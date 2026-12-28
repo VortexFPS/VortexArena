@@ -88,7 +88,7 @@ internal static class CvarUi
     private static Dictionary<string, string>? s_engineDefaults;
 
     /// <summary>
-    /// A menu widget bound to one of DarkPlaces' own cvars that this client never declared (v_contrast, r_viewscale,
+    /// A menu widget bound to one of DarkPlaces' own cvars that this client never declared (v_contrast,
     /// snd_channel3volume...) would read 0 where Xonotic's menu reads the engine's default, and show an empty slider
     /// or a wrong checkbox. Declare it here with DarkPlaces' compiled-in default (<c>CsqcEngineCvars</c>) and its
     /// archive flag, the way the engine has it before any config runs. Only for cvars the menu binds, so nothing else
@@ -614,9 +614,15 @@ public partial class CvarLineEdit : LineEdit
         _updating = false;
     }
 
+    /// <summary>Optional gate invoked before writing edits to the cvar. Returning false keeps the draft in
+    /// the box so the user can finish editing while preventing invalid values from being saved.</summary>
+    public Func<string, bool>? ShouldCommit { get; set; }
+
     private void OnTextChanged(string newText)
     {
         if (_updating) return;
+        if (ShouldCommit is not null && !ShouldCommit(newText))
+            return;
         CvarUi.Cvars.Set(_cvar, newText);
         CvarUi.Cvars.MarkArchived(_cvar);
     }
@@ -634,8 +640,7 @@ public partial class CvarLineEdit : LineEdit
         string text = Text;
         Text = text[..caret] + s + text[caret..];   // setting Text doesn't raise TextChanged → write the cvar below
         CaretColumn = caret + s.Length;
-        CvarUi.Cvars.Set(_cvar, Text);
-        CvarUi.Cvars.MarkArchived(_cvar);
+        EmitSignal(SignalName.TextChanged, Text);
     }
 
     /// <summary>Apply a picker color using XonoticColorpicker_mouseDrag's caret rules.</summary>

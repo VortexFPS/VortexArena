@@ -97,6 +97,16 @@ public partial class Entity
         return s;
     }
 
+    /// <summary>Discard the previous life's weapon entities, including pending thinks and magazine state.
+    /// Call only at spawn/observer transitions, after removing live grapple references.
+    /// The spawn path runs each weapon's WrResetPlayer on the new slots.</summary>
+    public void ResetWeaponSlots()
+    {
+        _slot0 = null;
+        _weaponSlots?.Clear();
+        ActiveWeaponId = SwitchWeaponId = LastWeaponId = -1;
+    }
+
     /// <summary>Run <paramref name="action"/> over every populated weapon slot (QC <c>for(slot…)</c> resets).</summary>
     public void ForEachWeaponSlot(Action<WeaponSlotState> action)
     {
@@ -418,8 +428,14 @@ public sealed class WeaponSlotState
     public int TubaLastNotesLast;
     /// <summary>QC <c>.tuba_lastnotes_cnt</c> — how many notes are valid in the ring (capped at MAX_TUBANOTES).</summary>
     public int TubaLastNotesCount;
-    /// <summary>QC <c>.tuba_lastnotes[MAX_TUBANOTES]</c> — ring of (on, off, pitch) note records.</summary>
-    public Vector3[] TubaLastNotes = new Vector3[Tuba.MaxTubaNotes];
+    /// <summary>QC <c>.tuba_lastnotes[MAX_TUBANOTES]</c> — ring of (on, off, pitch) note records (lazily
+    /// allocated on first Tuba note so projectiles/items/proxies do not allocate a 384-byte array on construction).</summary>
+    private Vector3[]? _tubaLastNotes;
+    public Vector3[] TubaLastNotes
+    {
+        get => _tubaLastNotes ??= new Vector3[Tuba.MaxTubaNotes];
+        set => _tubaLastNotes = value;
+    }
 
     // --- Hook grapple (server/hook.qc) ---
     /// <summary>QC <c>actor.(weaponentity).hook</c> — the live grapple chain entity.</summary>

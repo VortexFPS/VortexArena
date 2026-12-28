@@ -1,0 +1,228 @@
+diff --git a/core/config/engine.cpp b/core/config/engine.cpp
+index 154fed8..1d52ba5 100644
+--- a/core/config/engine.cpp
++++ b/core/config/engine.cpp
+@@ -289,11 +289,9 @@ bool Engine::is_extra_gpu_memory_tracking_enabled() const {
+ 	return extra_gpu_memory_tracking;
+ }
+ 
+-#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+ bool Engine::is_accurate_breadcrumbs_enabled() const {
+ 	return accurate_breadcrumbs;
+ }
+-#endif
+ 
+ void Engine::set_print_to_stdout(bool p_enabled) {
+ 	CoreGlobals::print_line_enabled = p_enabled;
+diff --git a/core/config/engine.h b/core/config/engine.h
+index 9e5e2f7..9092ad9d 100644
+--- a/core/config/engine.h
++++ b/core/config/engine.h
+@@ -78,9 +78,7 @@ private:
+ 	bool use_validation_layers = false;
+ 	bool generate_spirv_debug_info = false;
+ 	bool extra_gpu_memory_tracking = false;
+-#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+ 	bool accurate_breadcrumbs = false;
+-#endif
+ 	int32_t gpu_idx = -1;
+ 
+ 	uint64_t _process_frames = 0;
+@@ -212,9 +210,7 @@ public:
+ 	bool is_validation_layers_enabled() const;
+ 	bool is_generate_spirv_debug_info_enabled() const;
+ 	bool is_extra_gpu_memory_tracking_enabled() const;
+-#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+ 	bool is_accurate_breadcrumbs_enabled() const;
+-#endif
+ 	int32_t get_gpu_index() const;
+ 
+ 	void increment_frames_drawn();
+diff --git a/drivers/vulkan/rendering_device_driver_vulkan.cpp b/drivers/vulkan/rendering_device_driver_vulkan.cpp
+index 2b368aa..dec81a2 100644
+--- a/drivers/vulkan/rendering_device_driver_vulkan.cpp
++++ b/drivers/vulkan/rendering_device_driver_vulkan.cpp
+@@ -75,9 +75,7 @@
+ /**** GENERIC ****/
+ /*****************/
+ 
+-#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+ static const uint32_t BREADCRUMB_BUFFER_ENTRIES = 512u;
+-#endif
+ 
+ static const uint32_t MAX_DYNAMIC_BUFFERS = 8u; // Minimum guaranteed by Vulkan.
+ 
+@@ -1648,9 +1646,7 @@ Error RenderingDeviceDriverVulkan::initialize(uint32_t p_device_index, uint32_t
+ 
+ 	max_descriptor_sets_per_pool = GLOBAL_GET("rendering/rendering_device/vulkan/max_descriptors_per_pool");
+ 
+-#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+ 	breadcrumb_buffer = buffer_create(2u * sizeof(uint32_t) * BREADCRUMB_BUFFER_ENTRIES, BufferUsageBits::BUFFER_USAGE_TRANSFER_TO_BIT, MemoryAllocationType::MEMORY_ALLOCATION_TYPE_CPU, UINT64_MAX);
+-#endif
+ 
+ #if defined(SWAPPY_FRAME_PACING_ENABLED)
+ 	swappy_frame_pacer_enable = GLOBAL_GET("display/window/frame_pacing/android/enable_frame_pacing");
+@@ -5997,7 +5993,6 @@ void RenderingDeviceDriverVulkan::command_end_label(CommandBufferID p_cmd_buffer
+ /**** DEBUG *****/
+ /****************/
+ void RenderingDeviceDriverVulkan::command_insert_breadcrumb(CommandBufferID p_cmd_buffer, uint32_t p_data) {
+-#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+ 	if (p_data == BreadcrumbMarker::NONE) {
+ 		return;
+ 	}
+@@ -6056,7 +6051,6 @@ void RenderingDeviceDriverVulkan::command_insert_breadcrumb(CommandBufferID p_cm
+ 	if (breadcrumb_offset >= BREADCRUMB_BUFFER_ENTRIES * sizeof(uint32_t) * 2u) {
+ 		breadcrumb_offset = 0u;
+ 	}
+-#endif
+ }
+ 
+ void RenderingDeviceDriverVulkan::on_device_lost() const {
+@@ -6137,7 +6131,6 @@ void RenderingDeviceDriverVulkan::on_device_lost() const {
+ }
+ 
+ void RenderingDeviceDriverVulkan::print_lost_device_info() {
+-#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+ 	{
+ 		String error_msg = "Printing last known breadcrumbs in reverse order (last executed first).";
+ 		if (!Engine::get_singleton()->is_accurate_breadcrumbs_enabled()) {
+@@ -6253,7 +6246,6 @@ void RenderingDeviceDriverVulkan::print_lost_device_info() {
+ 	} else {
+ 		_err_print_error(FUNCTION_STR, __FILE__, __LINE__, "Couldn't map breadcrumb buffer. VkResult = " + itos(map_result));
+ 	}
+-#endif
+ 	on_device_lost();
+ }
+ 
+@@ -6570,11 +6562,9 @@ RenderingDeviceDriverVulkan::RenderingDeviceDriverVulkan(RenderingContextDriverV
+ }
+ 
+ RenderingDeviceDriverVulkan::~RenderingDeviceDriverVulkan() {
+-#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+ 	if (breadcrumb_buffer != BufferID()) {
+ 		buffer_free(breadcrumb_buffer);
+ 	}
+-#endif
+ 
+ 	while (small_allocs_pools.size()) {
+ 		HashMap<uint32_t, VmaPool>::Iterator E = small_allocs_pools.begin();
+diff --git a/drivers/vulkan/rendering_device_driver_vulkan.h b/drivers/vulkan/rendering_device_driver_vulkan.h
+index c53ac31..eb30ee7 100644
+--- a/drivers/vulkan/rendering_device_driver_vulkan.h
++++ b/drivers/vulkan/rendering_device_driver_vulkan.h
+@@ -192,12 +192,10 @@ private:
+ 	VmaPool _find_or_create_small_allocs_pool(uint32_t p_mem_type_index);
+ 
+ private:
+-#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+ 	// It's a circular buffer.
+ 	BufferID breadcrumb_buffer;
+ 	uint32_t breadcrumb_offset = 0u;
+ 	uint32_t breadcrumb_id = 0u;
+-#endif
+ 
+ public:
+ 	/*****************/
+diff --git a/main/main.cpp b/main/main.cpp
+index 7dc1505..a1df79e 100644
+--- a/main/main.cpp
++++ b/main/main.cpp
+@@ -651,8 +651,8 @@ void Main::print_help(const char *p_binary) {
+ 	print_help_option("--generate-spirv-debug-info", "Generate SPIR-V debug information (Vulkan only). This allows source-level shader debugging with RenderDoc.\n");
+ #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+ 	print_help_option("--extra-gpu-memory-tracking", "Enables additional memory tracking (see class reference for `RenderingDevice.get_driver_and_device_memory_report()` and linked methods). Currently only implemented for Vulkan. Enabling this feature may cause crashes on some systems due to buggy drivers or bugs in the Vulkan Loader. See https://github.com/godotengine/godot/issues/95967\n");
+-	print_help_option("--accurate-breadcrumbs", "Force barriers between breadcrumbs. Useful for narrowing down a command causing GPU resets. Currently only implemented for Vulkan.\n");
+ #endif
++	print_help_option("--accurate-breadcrumbs", "Force barriers between breadcrumbs. Useful for narrowing down a command causing GPU resets. Currently only implemented for Vulkan.\n");
+ #if defined(DEBUG_ENABLED) || defined(TOOLS_ENABLED)
+ 	print_help_option("--remote-debug <uri>", "Remote debug (<protocol>://<host/IP>[:<port>], e.g. tcp://127.0.0.1:6007).\n");
+ #endif
+@@ -1323,9 +1323,9 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
+ #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+ 		} else if (arg == "--extra-gpu-memory-tracking") {
+ 			Engine::singleton->extra_gpu_memory_tracking = true;
++#endif
+ 		} else if (arg == "--accurate-breadcrumbs") {
+ 			Engine::singleton->accurate_breadcrumbs = true;
+-#endif
+ 		} else if (arg == "--tablet-driver") {
+ 			if (N) {
+ 				tablet_driver = N->get();
+diff --git a/servers/rendering/rendering_device_graph.cpp b/servers/rendering/rendering_device_graph.cpp
+index 4e11106..c5fc218 100644
+--- a/servers/rendering/rendering_device_graph.cpp
++++ b/servers/rendering/rendering_device_graph.cpp
+@@ -978,9 +978,7 @@ void RenderingDeviceGraph::_add_draw_list_begin(FramebufferCache *p_framebuffer_
+ 
+ 	draw_instruction_list.split_cmd_buffer = p_split_cmd_buffer;
+ 
+-#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+ 	draw_instruction_list.breadcrumb = p_breadcrumb;
+-#endif
+ }
+ 
+ void RenderingDeviceGraph::_run_secondary_command_buffer_task(const SecondaryCommandBuffer *p_secondary) {
+@@ -1080,9 +1078,7 @@ void RenderingDeviceGraph::_run_render_commands(int32_t p_level, const RecordedC
+ 				}
+ 
+ 				const VectorView clear_values(draw_list_command->clear_values(), draw_list_command->clear_values_count);
+-#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+ 				driver->command_insert_breadcrumb(r_command_buffer, draw_list_command->breadcrumb);
+-#endif
+ 				RDD::RenderPassID render_pass;
+ 				RDD::FramebufferID framebuffer;
+ 				if (draw_list_command->framebuffer_cache != nullptr) {
+@@ -1740,9 +1736,7 @@ void RenderingDeviceGraph::add_driver_callback(RDD::DriverCallback p_callback, v
+ 
+ void RenderingDeviceGraph::add_compute_list_begin(RDD::BreadcrumbMarker p_phase, uint32_t p_breadcrumb_data) {
+ 	compute_instruction_list.clear();
+-#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+ 	compute_instruction_list.breadcrumb = p_breadcrumb_data | (p_phase & ((1 << 16) - 1));
+-#endif
+ 	compute_instruction_list.index++;
+ }
+ 
+@@ -2060,9 +2054,7 @@ void RenderingDeviceGraph::add_draw_list_end() {
+ 	command->instruction_data_size = instruction_data_size;
+ 	command->command_buffer_type = RDD::COMMAND_BUFFER_TYPE_PRIMARY;
+ 	command->region = draw_instruction_list.region;
+-#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+ 	command->breadcrumb = draw_instruction_list.breadcrumb;
+-#endif
+ 	command->split_cmd_buffer = draw_instruction_list.split_cmd_buffer;
+ 	command->clear_values_count = draw_instruction_list.attachment_clear_values.size();
+ 	command->trackers_count = trackers_count;
+diff --git a/servers/rendering/rendering_device_graph.h b/servers/rendering/rendering_device_graph.h
+index 246c64c..0760761 100644
+--- a/servers/rendering/rendering_device_graph.h
++++ b/servers/rendering/rendering_device_graph.h
+@@ -255,9 +255,7 @@ private:
+ 	};
+ 
+ 	struct ComputeInstructionList : InstructionList {
+-#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+ 		uint32_t breadcrumb;
+-#endif
+ 	};
+ 
+ 	struct DrawInstructionList : InstructionList {
+@@ -268,9 +266,7 @@ private:
+ 		LocalVector<AttachmentOperation> attachment_operations;
+ 		LocalVector<RDD::RenderPassClearValue> attachment_clear_values;
+ 
+-#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+ 		uint32_t breadcrumb;
+-#endif
+ 		bool split_cmd_buffer = false;
+ 	};
+ 
+@@ -369,9 +365,7 @@ private:
+ 		uint32_t clear_values_count = 0;
+ 		uint32_t trackers_count = 0;
+ 
+-#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+ 		uint32_t breadcrumb = 0;
+-#endif
+ 		bool split_cmd_buffer = false;
+ 
+ 		_FORCE_INLINE_ RDD::RenderPassClearValue *clear_values() {

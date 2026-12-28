@@ -534,11 +534,276 @@ theme "undercity" {
     }
   }
 
+  variant "patina" {
+    display_name "Patina"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 0.983
+      brightness 1.04
+    }
+    dirt_bias 1.35
+    wear_bias 1.25
+    greenery_bias 1.1
+    light_warmth 0.4
+    brightness 0.92
+    sun_color 0.918 0.86 0.685
+    sun_direction 0.45 -0.32 0.83
+    ambient_color 0.271 0.288 0.253
+    fog_color 0.09 0.1 0.08
+    fog_density 0.0008
+    sky "textures/skies/polluted_earth"
+    paint "culvert" {
+      wall 0.13 0.29 0.24
+      dado 0.03 0.06 0.052
+      frame 0.46 0.44 0.37
+      metal 0.48 0.26 0.08
+      accent 0.6 0.3 0.05
+      light 0.95 1.04 0.92
+      floor 0.2 0.2 0.18
+      tile 0.07 0.12 0.1
+    }
+    paint "metro" {
+      wall 0.3 0.23 0.155
+      dado 0.045 0.05 0.042
+      frame 0.1 0.17 0.145
+      metal 0.44 0.24 0.08
+      accent 0.05 0.42 0.32
+      light 1.03 0.95 0.8
+      floor 0.15 0.14 0.12
+      tile 0.085 0.09 0.078
+    }
+    paint "works" {
+      wall 0.42 0.42 0.36
+      dado 0.04 0.14 0.115
+      frame 0.12 0.2 0.17
+      metal 0.1 0.3 0.24
+      accent 0.5 0.25 0.05
+      light 0.98 1.02 0.92
+      floor 0.22 0.215 0.19
+      tile 0.1 0.135 0.12
+    }
+  }
+
+  variant "signal" {
+    display_name "Signal Orange"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 0.983
+      brightness 1.04
+    }
+    dirt_bias 1.35
+    wear_bias 1.25
+    greenery_bias 1.1
+    light_warmth 0.4
+    brightness 0.92
+    sun_color 0.918 0.86 0.685
+    sun_direction 0.45 -0.32 0.83
+    ambient_color 0.271 0.288 0.253
+    fog_color 0.09 0.1 0.08
+    fog_density 0.0008
+    sky "textures/skies/polluted_earth"
+    paint "culvert" {
+      wall 0.55 0.56 0.54
+      dado 0.06 0.066 0.075
+      frame 0.14 0.145 0.155
+      metal 0.42 0.44 0.46
+      accent 0.78 0.5 0.02
+      light 0.98 1 1.02
+      floor 0.14 0.145 0.15
+      tile 0.2 0.2 0.195
+    }
+    paint "metro" {
+      wall 0.2 0.225 0.25
+      dado 0.03 0.07 0.16
+      frame 0.5 0.51 0.52
+      metal 0.42 0.44 0.46
+      accent 0.03 0.26 0.62
+      light 0.88 0.98 1.16
+      floor 0.1 0.108 0.12
+      tile 0.06 0.07 0.095
+    }
+    paint "works" {
+      wall 0.6 0.61 0.61
+      dado 0.42 0.12 0.015
+      frame 0.11 0.12 0.135
+      metal 0.42 0.44 0.46
+      accent 0.8 0.24 0.015
+      light 0.97 1 1.05
+      floor 0.16 0.17 0.185
+      tile 0.09 0.097 0.11
+    }
+  }
+
+  variant "graphite" {
+    display_name "Graphite"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 0.983
+      brightness 1.04
+    }
+    dirt_bias 1.35
+    wear_bias 1.25
+    greenery_bias 1.1
+    light_warmth 0.4
+    brightness 0.92
+    sun_color 0.918 0.86 0.685
+    sun_direction 0.45 -0.32 0.83
+    ambient_color 0.271 0.288 0.253
+    fog_color 0.09 0.1 0.08
+    fog_density 0.0008
+    sky "textures/skies/polluted_earth"
+    paint "culvert" {
+      wall 0.44 0.45 0.46
+      dado 0.045 0.048 0.054
+      frame 0.07 0.074 0.08
+      metal 0.42 0.43 0.45
+      accent 0.75 0.32 0.02
+      light 0.97 0.99 1.02
+      floor 0.16 0.165 0.172
+      tile 0.06 0.062 0.067
+    }
+    paint "metro" {
+      wall 0.2 0.208 0.22
+      dado 0.03 0.032 0.036
+      frame 0.42 0.43 0.44
+      metal 0.5 0.51 0.53
+      accent 0.62 0.62 0.6
+      light 0.9 0.97 1.1
+      floor 0.06 0.063 0.07
+      tile 0.1 0.104 0.112
+    }
+    paint "works" {
+      wall 0.095 0.1 0.108
+      dado 0.028 0.03 0.034
+      frame 0.5 0.51 0.52
+      metal 0.42 0.43 0.45
+      accent 0.75 0.32 0.02
+      light 0.95 0.98 1.04
+      floor 0.085 0.09 0.098
+      tile 0.13 0.135 0.143
+    }
+  }
+
+  variant "ember_ash" {
+    display_name "Ember and Ash"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 0.983
+      brightness 1.04
+    }
+    dirt_bias 1.35
+    wear_bias 1.25
+    greenery_bias 1.1
+    light_warmth 0.4
+    brightness 0.92
+    sun_color 0.918 0.86 0.685
+    sun_direction 0.45 -0.32 0.83
+    ambient_color 0.271 0.288 0.253
+    fog_color 0.09 0.1 0.08
+    fog_density 0.0008
+    sky "textures/skies/polluted_earth"
+    paint "culvert" {
+      wall 0.36 0.135 0.05
+      dado 0.042 0.03 0.027
+      frame 0.12 0.105 0.1
+      metal 0.46 0.22 0.06
+      accent 0.78 0.36 0.03
+      light 1.02 0.86 0.66
+      floor 0.13 0.11 0.1
+      tile 0.07 0.052 0.046
+    }
+    paint "metro" {
+      wall 0.4 0.345 0.29
+      dado 0.05 0.04 0.037
+      frame 0.1 0.09 0.085
+      metal 0.44 0.23 0.08
+      accent 0.6 0.11 0.015
+      light 1.04 0.9 0.72
+      floor 0.2 0.175 0.155
+      tile 0.09 0.07 0.062
+    }
+    paint "works" {
+      wall 0.19 0.16 0.145
+      dado 0.035 0.029 0.027
+      frame 0.09 0.08 0.076
+      metal 0.42 0.2 0.06
+      accent 0.75 0.2 0.015
+      light 1.04 0.85 0.62
+      floor 0.095 0.084 0.08
+      tile 0.062 0.055 0.053
+    }
+  }
+
+  variant "sage_linen" {
+    display_name "Sage and Linen"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 0.983
+      brightness 1.04
+    }
+    dirt_bias 1.35
+    wear_bias 1.25
+    greenery_bias 1.1
+    light_warmth 0.4
+    brightness 0.92
+    sun_color 0.918 0.86 0.685
+    sun_direction 0.45 -0.32 0.83
+    ambient_color 0.271 0.288 0.253
+    fog_color 0.09 0.1 0.08
+    fog_density 0.0008
+    sky "textures/skies/polluted_earth"
+    paint "culvert" {
+      wall 0.31 0.38 0.27
+      dado 0.07 0.09 0.062
+      frame 0.55 0.53 0.45
+      metal 0.42 0.34 0.2
+      accent 0.6 0.32 0.08
+      light 0.98 1.03 0.86
+      floor 0.3 0.27 0.2
+      tile 0.13 0.15 0.105
+    }
+    paint "metro" {
+      wall 0.45 0.36 0.25
+      dado 0.1 0.06 0.035
+      frame 0.5 0.47 0.39
+      metal 0.46 0.36 0.2
+      accent 0.11 0.24 0.12
+      light 1.04 0.97 0.82
+      floor 0.24 0.16 0.095
+      tile 0.14 0.09 0.055
+    }
+    paint "works" {
+      wall 0.6 0.57 0.48
+      dado 0.13 0.17 0.11
+      frame 0.33 0.33 0.27
+      metal 0.42 0.34 0.2
+      accent 0.2 0.32 0.13
+      light 1.02 1 0.88
+      floor 0.36 0.32 0.25
+      tile 0.17 0.19 0.14
+    }
+  }
+
   ground {
     rock 0.135 0.13 0.12
     soil 0.1 0.088 0.07
     cover 0.5
     grain 0.75
+  }
+
+  water {
+    body 0.035 0.07 0.05
+    clarity 0.5
   }
 
   district "works" {

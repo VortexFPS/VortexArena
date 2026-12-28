@@ -48,6 +48,7 @@ public enum NetEntityFlags : ushort
     SpawnParity = 1 << 9, // persistent across the life, including when the first spawn snapshot is lost
     NonSolidBrush = 1 << 10, // visual-only inline model, e.g. a rotating healpod ring
     RadarHidden = 1 << 11, // model visible, but the recipient lacks private ent_cs data
+    NoSimpleItem = 1 << 12, // QC !ITS_ALLOWSI: the server forbids drawing this item as a flat icon (sv_simple_items 0)
 }
 
 /// <summary>
@@ -177,6 +178,13 @@ public enum EntityField : uint
     // contaminating them with lean would tilt aim. Zero (no lean) keeps the bit clear, so a stationary/
     // disabled player costs nothing on the wire. Bit 29, verified free.
     Lean = 1 << 29,
+
+    // The body of a dead player as the server simulates it: a blob that only the client's ragdoll code looks into.
+    Ragdoll = 1 << 30,
+
+    // The hat and the cape of a player or a player's body (PlayerCosmetics), one byte each. Sent once per life of
+    // the entity and whenever the player changes them. The last bit of the mask.
+    Cosmetics = 1u << 31,
 }
 
 /// <summary>
@@ -307,6 +315,12 @@ public struct NetEntityState
     /// </summary>
     public byte[]? StatusEffects;
 
+    /// <summary>A dead player's body (<see cref="EntityField.Ragdoll"/>), or null. Never written into once it is here.</summary>
+    public byte[]? Ragdoll;
+
+    /// <summary>What is worn over the model (<see cref="EntityField.Cosmetics"/>); 0 is nothing.</summary>
+    public byte Hat, Cape;
+
     /// <summary>Latched player action. Clients expire it using their displayed model's clip length.</summary>
     public byte UpperAction;
     /// <summary>QC the action's start time (server time the upper-body action began) — a raw float, the same
@@ -423,7 +437,7 @@ public struct NetEntityState
         if (baseline.Flags != current.Flags) m |= EntityField.Flags;
         if (baseline.Owner != current.Owner) m |= EntityField.Owner;
         if (baseline.Weapon != current.Weapon) m |= EntityField.Weapon;
-        if (baseline.Model != current.Model) m |= EntityField.Model;
+        if (!ReferenceEquals(baseline.Model, current.Model) && baseline.Model != current.Model) m |= EntityField.Model;
         if (baseline.HitDamageDealtTotal != current.HitDamageDealtTotal
             || baseline.NadeTimer != current.NadeTimer
             || baseline.CaptureProgress != current.CaptureProgress
@@ -476,12 +490,15 @@ public struct NetEntityState
                 || Quantize.EncodeAngle8(baseline.Lean.Y) != Quantize.EncodeAngle8(current.Lean.Y)
                 || Quantize.EncodeAngle8(baseline.Lean.Z) != Quantize.EncodeAngle8(current.Lean.Z)))
             m |= EntityField.Lean;
+        if (!ReferenceEquals(baseline.Ragdoll, current.Ragdoll) && !StatusBlobEqual(baseline.Ragdoll, current.Ragdoll)) m |= EntityField.Ragdoll;
+        if (baseline.Hat != current.Hat || baseline.Cape != current.Cape) m |= EntityField.Cosmetics;
         return m;
     }
 
     /// <summary>Content equality for the status-effect blob, treating <c>null</c> and an empty array as equal.</summary>
     internal static bool StatusBlobEqual(byte[]? a, byte[]? b)
     {
+        if (ReferenceEquals(a, b)) return true;
         int la = a is null ? 0 : a.Length;
         int lb = b is null ? 0 : b.Length;
         if (la != lb) return false;
@@ -498,7 +515,7 @@ public struct NetEntityState
 /// the changed fields; <see cref="ReadDelta"/> applies them on top of the baseline. A spawn is just a delta
 /// against <see cref="NetEntityState.Empty"/>; an idle entity is a single zero mask. The append-only tail beyond
 /// the original 16-bit set is, in wire order: StatusEffects(16), Alpha(17), AnimAction(18), Wepent(19),
-/// WepentView(20), TurretHead(21), ObjState(22), NadeOrbState(23), VehicleView(24) — every new field MUST be
+/// WepentView(20), TurretHead(21), ObjState(22), NadeOrbState(23), VehicleView(24), Lean(29), Ragdoll(30), Cosmetics(31) — every new field MUST be
 /// appended AFTER the existing blocks in both WriteDelta and ReadDelta or every later field desyncs. (The
 /// NadeDarknessTime/NadeBonus/NadeBonusType/NadeBonusScore nade owner-stats are appended INSIDE the Feedback(14)
 /// block after ReviveProgress, in lockstep on both sides.)
@@ -514,7 +531,15 @@ public static class EntityStateCodec
     /// <summary>Write <paramref name="current"/> as the changed-fields delta from <paramref name="baseline"/>. Returns the mask written.</summary>
     public static EntityField WriteDelta(BitWriter w, in NetEntityState baseline, in NetEntityState current)
     {
-        EntityField mask = NetEntityState.Diff(baseline, current);
+        EntityField mask = NetEntityState.Diff(in baseline, in current);
+        WriteDelta(w, in current, mask);
+        return mask;
+    }
+
+    /// <summary>Write <paramref name="current"/> using a precomputed <paramref name="mask"/> from <see cref="NetEntityState.Diff"/>,
+    /// avoiding a redundant second diff pass in <see cref="ServerSnapshotHistory.EncodeSnapshot"/>.</summary>
+    public static void WriteDelta(BitWriter w, in NetEntityState current, EntityField mask)
+    {
         // 32-bit mask (widened from ushort when EntityField.StatusEffects = bit 16 was added).
         w.WriteULong((uint)mask);
 
@@ -528,8 +553,11 @@ public static class EntityStateCodec
         // void (invisible projectiles/trails/items on the whole blue side — r16). Velocity wraps at ±4096
         // qu/s, which blaster-class bolt speeds (6000) exceed on EVERY map, sign-flipping the client's
         // between-snapshot extrapolation. Angles stay Low — mod-360 wrapping is safe by construction.
+        // Angles use 16-bit precision (NetPrecision.High = 360/65536 ≈ 0.0055°/step) instead of 8-bit (1.406°):
+        // slowly rotating entities such as ascending respawn ghosts (~5–15°/s) otherwise froze for 10–20 ticks and
+        // jolted by 1.4° on every quantization crossing.
         if ((mask & EntityField.Origin) != 0) w.WriteVector(current.Origin, NetPrecision.Float);
-        if ((mask & EntityField.Angles) != 0) w.WriteAngles(current.Angles, NetPrecision.Low);
+        if ((mask & EntityField.Angles) != 0) w.WriteAngles(current.Angles, NetPrecision.High);
         if ((mask & EntityField.Velocity) != 0) w.WriteVector(current.Velocity, NetPrecision.Float);
         if ((mask & EntityField.Effects) != 0) w.WriteLong(current.Effects);
         if ((mask & EntityField.Colormap) != 0) w.WriteByte(current.Colormap & 0xFF);
@@ -615,15 +643,34 @@ public static class EntityStateCodec
         }
         // [W-vehicleview] per-player vehicle HUD view-state (fixed 11-byte VehicleViewCodec layout).
         if ((mask & EntityField.VehicleView) != 0) VehicleViewCodec.Write(w, current.VehicleView);
-        // [lean] playermodel lean offset — the FINAL block, appended after VehicleView (8i angles, 3 bytes).
+        // [lean] playermodel lean offset, appended after VehicleView (8i angles, 3 bytes).
         if ((mask & EntityField.Lean) != 0) w.WriteAngles(current.Lean, NetPrecision.Low);
-        return mask;
+        // A dead player's body. No length means there is none (any more).
+        if ((mask & EntityField.Ragdoll) != 0)
+        {
+            byte[] body = current.Ragdoll ?? System.Array.Empty<byte>();
+            w.WriteByte((byte)body.Length);
+            if (body.Length > 0) w.WriteBytes(body);
+        }
+        // Hat and cape: the FINAL block.
+        if ((mask & EntityField.Cosmetics) != 0)
+        {
+            w.WriteByte(current.Hat);
+            w.WriteByte(current.Cape);
+        }
     }
 
     /// <summary>Read a delta and apply it onto <paramref name="baseline"/>, returning the reconstructed state.</summary>
     public static NetEntityState ReadDelta(ref BitReader r, in NetEntityState baseline)
     {
-        NetEntityState s = baseline;
+        ReadDeltaInto(ref r, in baseline, out NetEntityState s);
+        return s;
+    }
+
+    /// <summary>Read a delta directly into <paramref name="s"/> (zero 200-byte return copy on hot decode paths).</summary>
+    public static void ReadDeltaInto(ref BitReader r, in NetEntityState baseline, out NetEntityState s)
+    {
+        s = baseline;
         var mask = (EntityField)r.ReadULong();
 
         if ((mask & EntityField.Kind) != 0) s.Kind = (NetEntityKind)r.ReadByte();
@@ -631,7 +678,7 @@ public static class EntityStateCodec
         if ((mask & EntityField.Frame) != 0) s.Frame = r.ReadUShort();
         if ((mask & EntityField.Skin) != 0) s.Skin = r.ReadByte();
         if ((mask & EntityField.Origin) != 0) s.Origin = r.ReadVector(NetPrecision.Float);   // v15: full floats (±4096 wrap fix)
-        if ((mask & EntityField.Angles) != 0) s.Angles = r.ReadAngles(NetPrecision.Low);
+        if ((mask & EntityField.Angles) != 0) s.Angles = r.ReadAngles(NetPrecision.High);    // v42: 16-bit angles (smooth ghost/slow rotation)
         if ((mask & EntityField.Velocity) != 0) s.Velocity = r.ReadVector(NetPrecision.Float); // v15: full floats
         if ((mask & EntityField.Effects) != 0) s.Effects = r.ReadLong();
         if ((mask & EntityField.Colormap) != 0) s.Colormap = r.ReadByte();
@@ -712,8 +759,19 @@ public static class EntityStateCodec
         }
         // [W-vehicleview] per-player vehicle HUD view-state (SAME fixed VehicleViewCodec layout).
         if ((mask & EntityField.VehicleView) != 0) s.VehicleView = VehicleViewCodec.Read(ref r);
-        // [lean] playermodel lean offset — the FINAL block, SAME order as WriteDelta (8i angles).
+        // [lean] playermodel lean offset, SAME order as WriteDelta (8i angles).
         if ((mask & EntityField.Lean) != 0) s.Lean = r.ReadAngles(NetPrecision.Low);
-        return s;
+        // A dead player's body, SAME order as WriteDelta.
+        if ((mask & EntityField.Ragdoll) != 0)
+        {
+            int n = r.ReadByte();
+            s.Ragdoll = n > 0 ? r.ReadBytes(n).ToArray() : null;
+        }
+        // Hat and cape: the FINAL block, SAME order as WriteDelta.
+        if ((mask & EntityField.Cosmetics) != 0)
+        {
+            s.Hat = (byte)r.ReadByte();
+            s.Cape = (byte)r.ReadByte();
+        }
     }
 }

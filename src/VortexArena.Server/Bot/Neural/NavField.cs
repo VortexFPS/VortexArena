@@ -182,13 +182,10 @@ public sealed class NavField
         _overheadCeilZ = null;
     }
 
-    internal void BindLethalHurtBoxes(IReadOnlyList<Entity>? entities)
+    internal static LethalHurtBox[] ExtractLethalHurtBoxes(IReadOnlyList<Entity>? entities)
     {
         if (entities is null || entities.Count == 0)
-        {
-            SetLethalHurtBoxes(Array.Empty<LethalHurtBox>());
-            return;
-        }
+            return Array.Empty<LethalHurtBox>();
 
         List<LethalHurtBox>? list = null;
         for (int i = 0; i < entities.Count; i++)
@@ -203,7 +200,20 @@ public sealed class NavField
             (list ??= new List<LethalHurtBox>(4)).Add(new LethalHurtBox(mins, maxs));
         }
 
-        SetLethalHurtBoxes(list is not null ? list.ToArray() : Array.Empty<LethalHurtBox>());
+        return list is not null ? list.ToArray() : Array.Empty<LethalHurtBox>();
+    }
+
+    internal void BindLethalHurtBoxes(IReadOnlyList<Entity>? entities)
+        => SetLethalHurtBoxes(ExtractLethalHurtBoxes(entities));
+
+    internal void BindLethalHurtBoxes(LethalHurtBox[]? boxes)
+    {
+        if (boxes is null || boxes.Length == 0)
+        {
+            SetLethalHurtBoxes(Array.Empty<LethalHurtBox>());
+            return;
+        }
+        SetLethalHurtBoxes((LethalHurtBox[])boxes.Clone());
     }
 
     internal void BindLethalHurtBoxes(MapFeatures features)

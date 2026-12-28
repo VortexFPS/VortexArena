@@ -1,5 +1,6 @@
 using VortexArena.Common.Gameplay;
 using VortexArena.Common.Services;
+using VortexArena.Common.Voting;
 
 namespace VortexArena.Server;
 
@@ -49,6 +50,15 @@ public sealed class VoteController
 
     /// <summary>Absolute sim time the vote auto-closes (QC <c>vote_endtime</c>); 0 when idle.</summary>
     public float EndTime { get; private set; }
+
+    /// <summary>How long the vote was opened for, in seconds (the length of the HUD's countdown).</summary>
+    public float Duration { get; private set; }
+
+    /// <summary>Everyone whose vote counts, abstainers included (QC <c>vote_playercount</c>).</summary>
+    public int VoterCount { get; private set; }
+
+    // The share of voters a vote from the menu needs, when its tile sets one; it replaces both majority settings.
+    private float? _passFactor;
 
     /// <summary>Yes / no / abstain tallies + the computed overall threshold (QC the vote_*_count globals).</summary>
     public int YesCount { get; private set; }
@@ -120,6 +130,10 @@ public sealed class VoteController
         static (string map, bool fromConsole, out string error) =>
         { error = ""; return string.IsNullOrEmpty(map) ? null : map; };
 
+    /// <summary>Checks a <c>votemode &lt;mode&gt; [map]</c> vote: null when it can be carried out, or why it cannot.
+    /// <c>listedOnly</c>: only the modes in <c>sv_vote_gametype_options</c>, which is what players choose from.</summary>
+    public Func<string, string, bool, string?> ValidateMode { get; set; } = static (_, _, _) => null;
+
     /// <summary>Whether a player can become master (granted via login or a won master vote).</summary>
     public bool IsMaster(Player p) => _masters.Contains(p);
 
@@ -170,28 +184,9 @@ public sealed class VoteController
     private void CmdCall(CommandContext ctx)
     {
         Player? caller = ctx.Caller;
-
-        if (caller is not null && Bans.PlayerInList(caller, "g_voteban_list"))
-        { ctx.Print("^1You are banned from calling a vote."); return; }
-        if (!Cvars.Bool("sv_vote_call") && caller is not null)
-        { ctx.Print("^1Vote calling is not allowed."); return; }
-        // QC: !sv_vote_gamestart && time < game_starttime — no votes before the match starts (vote.qc:1009).
-        if (!Cvars.Bool("sv_vote_gamestart") && Now < GameStartTime())
-        { ctx.Print("^1Vote calling is not allowed before the match has started."); return; }
-        if (Active)
-        { ctx.Print("^1There is already a vote called."); return; }
-        if (!SpectatorsAllowed && caller is not null && !IsPlayer(caller))
-        { ctx.Print("^1Only players can call a vote."); return; }
-        // QC: caller && !IS_CLIENT(caller) — only fully connected clients may vote (vote.qc:1018).
-        if (caller is not null && !IsClient(caller))
-        { ctx.Print("^1Only connected clients can vote."); return; }
-
         string raw = ctx.ArgTail(2);
-        // QC: timeout_status && vote_command != "timein" — no other vote may be called mid-timeout (vote.qc:1022).
-        if (TimeoutActive() && !string.Equals(ctx.Arg(2), "timein", StringComparison.OrdinalIgnoreCase))
-        { ctx.Print("^1You can not call a vote while a timeout is active."); return; }
-        if (caller is not null && Now < WaitTimeOf(caller))
-        { ctx.Print($"^1You have to wait ^2{MathF.Ceiling(WaitTimeOf(caller) - Now):0}^1 seconds before you can call a vote again."); return; }
+        if (CallRefusal(caller, string.Equals(ctx.Arg(2), "timein", StringComparison.OrdinalIgnoreCase)) is { } refusal)
+        { ctx.Print(refusal); return; }
 
         if (!CheckNasty(raw))
         { ctx.Print("^1Syntax error in command."); return; }
@@ -208,12 +203,68 @@ public sealed class VoteController
             return;
         }
 
-        // open the vote (QC the success block).
+        Open(caller, parsedCmd, parsedDisplay, null);
+    }
+
+    /// <summary>Why this player cannot call a vote now, or null when they can (the gates of QC <c>vote call</c>, which a
+    /// vote from the menu passes through as well).</summary>
+    /// <param name="timein">The vote is to end a timeout: the only one that may be called during one.</param>
+    public string? CallRefusal(Player? caller, bool timein = false)
+    {
+        if (caller is not null && Bans.PlayerInList(caller, "g_voteban_list"))
+            return "^1You are banned from calling a vote.";
+        if (!Cvars.Bool("sv_vote_call") && caller is not null)
+            return "^1Vote calling is not allowed.";
+        // QC: !sv_vote_gamestart && time < game_starttime — no votes before the match starts (vote.qc:1009).
+        if (!Cvars.Bool("sv_vote_gamestart") && Now < GameStartTime())
+            return "^1Vote calling is not allowed before the match has started.";
+        if (Active)
+            return "^1There is already a vote called.";
+        if (!SpectatorsAllowed && caller is not null && !IsPlayer(caller))
+            return "^1Only players can call a vote.";
+        // QC: caller && !IS_CLIENT(caller) — only fully connected clients may vote (vote.qc:1018).
+        if (caller is not null && !IsClient(caller))
+            return "^1Only connected clients can vote.";
+        // QC: timeout_status && vote_command != "timein" — no other vote may be called mid-timeout (vote.qc:1022).
+        if (TimeoutActive() && !timein)
+            return "^1You can not call a vote while a timeout is active.";
+        if (caller is not null && Now < WaitTimeOf(caller))
+            return $"^1You have to wait ^2{MathF.Ceiling(WaitTimeOf(caller) - Now):0}^1 seconds before you can call a vote again.";
+        return null;
+    }
+
+    /// <summary>
+    /// Call the vote of a menu tile. It passes the same gates and checks as <c>vote call</c>; only the server's own
+    /// tiles may leave out <paramref name="whitelist"/>, which allows them this exact command without adding it to
+    /// <c>sv_vote_commands</c>. Returns what to tell the caller when it was refused, or null when the vote is open.
+    /// </summary>
+    /// <param name="label">What players are told they vote on, in place of the command.</param>
+    /// <param name="passFactor">The share of voters needed, or null for the server's majority settings.</param>
+    public string? CallFromMenu(Player caller, string command, string label, float? passFactor, string? whitelist)
+    {
+        string[] argv = Commands.Tokenize(command);
+        if (argv.Length == 0 || !CheckNasty(command))
+            return "^1Syntax error in command.";
+        if (CallRefusal(caller, argv[0].Equals("timein", StringComparison.OrdinalIgnoreCase)) is { } refusal)
+            return refusal;
+        var ctx = new CommandContext(argv, false, caller, command);
+        int parse = Parse(ctx, command, whitelist, 0, out string parsedCmd, out _, out string error);
+        if (parse <= 0)
+            return string.IsNullOrEmpty(error) ? "^1This command is not acceptable or not available." : error;
+        Open(caller, parsedCmd, "^1" + label, passFactor);
+        return null;
+    }
+
+    // QC the success block of VoteCommand_call.
+    private void Open(Player? caller, string command, string display, float? passFactor)
+    {
         Status = StatusNormal;
         Caller = caller;
-        Command = parsedCmd;
-        Display = parsedDisplay;
-        EndTime = Now + Cvars.FloatOr("sv_vote_timeout", DefaultTimeout);
+        Command = command;
+        Display = display;
+        _passFactor = passFactor;
+        Duration = Cvars.FloatOr("sv_vote_timeout", DefaultTimeout);
+        EndTime = Now + Duration;
         _selection.Clear();
         if (caller is not null)
         {
@@ -285,7 +336,9 @@ public sealed class VoteController
         Caller = caller;
         Command = "XXX"; // placeholder; a master vote grants status, it never runs a command
         Display = "^3master";
-        EndTime = Now + Cvars.FloatOr("sv_vote_timeout", DefaultTimeout);
+        Duration = Cvars.FloatOr("sv_vote_timeout", DefaultTimeout);
+        EndTime = Now + Duration;
+        _passFactor = null;
         _selection.Clear();
         if (caller is not null)
         {
@@ -344,7 +397,9 @@ public sealed class VoteController
         Caller = caller;
         Command = command.Trim();
         Display = "^1" + Command;
-        EndTime = Now + (timeout ?? Cvars.FloatOr("sv_vote_timeout", DefaultTimeout));
+        Duration = timeout ?? Cvars.FloatOr("sv_vote_timeout", DefaultTimeout);
+        EndTime = Now + Duration;
+        _passFactor = null;
         _selection.Clear();
         if (caller is not null) { _selection[caller] = SelectAccept; _waitTime[caller] = Now + Cvars.Float("sv_vote_wait"); }
         Count(firstCount: true);
@@ -455,12 +510,12 @@ public sealed class VoteController
             playerCount = realPlayers; accept = realAccept; reject = realReject; abstain = realAbstain;
         }
 
-        YesCount = accept; NoCount = reject; AbstainCount = abstain;
+        YesCount = accept; NoCount = reject; AbstainCount = abstain; VoterCount = playerCount;
         int notvoters = playerCount - accept - reject - abstain;
 
-        float factorOverall = System.Math.Clamp(Cvars.FloatOr("sv_vote_majority_factor", 0.5f), 0.5f, 0.999f);
+        float factorOverall = System.Math.Clamp(_passFactor ?? Cvars.FloatOr("sv_vote_majority_factor", 0.5f), 0.5f, 0.999f);
         NeededOverall = (int)MathF.Floor((playerCount - abstain) * factorOverall) + 1;
-        float factorVoted = System.Math.Clamp(Cvars.FloatOr("sv_vote_majority_factor_of_voted", 0.5f), 0.5f, 0.999f);
+        float factorVoted = System.Math.Clamp(_passFactor ?? Cvars.FloatOr("sv_vote_majority_factor_of_voted", 0.5f), 0.5f, 0.999f);
         int neededOfVoted = (int)MathF.Floor((accept + reject) * factorVoted) + 1;
 
         // 0-player auto-accept (console vote with nobody on the server).
@@ -533,7 +588,9 @@ public sealed class VoteController
         Display = "";
         Caller = null;
         EndTime = 0f;
-        YesCount = NoCount = AbstainCount = NeededOverall = 0;
+        Duration = 0f;
+        _passFactor = null;
+        YesCount = NoCount = AbstainCount = NeededOverall = VoterCount = 0;
         _selection.Clear();
         // NB: _masters persists (master status survives a vote, like QC's .vote_master).
     }
@@ -541,7 +598,28 @@ public sealed class VoteController
     /// <summary>The local/given player's current ballot (QC <c>.vote_selection</c>): +1 yes, -1 no, -2 abstain,
     /// 0 not voted. Surfaced for the client vote HUD's "you've already voted" dim + the yes/no highlight.</summary>
     public int SelectionOf(Player p) => _selection.TryGetValue(p, out int s) ? s : SelectNull;
-    private float WaitTimeOf(Player p) => _waitTime.TryGetValue(p, out float t) ? t : 0f;
+
+    /// <summary>The running vote as one player sees it, for their HUD.</summary>
+    /// <param name="netId">The id the client knows a player by, for the list of who voted; null leaves the list out.</param>
+    public VoteStatus StatusFor(Player viewer, Func<Player, int>? netId)
+    {
+        if (!Active) return VoteStatus.None;
+        var voters = new List<VoteVoter>();
+        if (netId is not null && Cvars.Bool("sv_vote_show_voters"))
+            foreach (Player p in Roster?.Invoke() ?? [])
+                if (SelectionOf(p) is var choice && choice != SelectNull && netId(p) is > 0 and var id)
+                    voters.Add(new VoteVoter(id, choice));
+        return new VoteStatus
+        {
+            Active = true, Caller = CallerName(Caller), Label = Display,
+            Yes = YesCount, No = NoCount, Abstained = AbstainCount, Needed = NeededOverall, Voters = VoterCount,
+            ServerTime = Now, EndTime = EndTime, Duration = Duration,
+            Own = SelectionOf(viewer), CanStop = ReferenceEquals(viewer, Caller) || IsMaster(viewer), VoterList = voters,
+        };
+    }
+
+    /// <summary>When this player may call a vote again, in server time; 0 when they never had to wait.</summary>
+    public float WaitTimeOf(Player p) => _waitTime.TryGetValue(p, out float t) ? t : 0f;
     private static string CallerName(Player? p) => p?.NetName ?? "server";
     private bool SpectatorsAllowed
     {
@@ -575,7 +653,7 @@ public sealed class VoteController
     /// </summary>
     private static bool CheckArgs(CommandContext ctx, int startpos)
     {
-        string cmdrestriction = Cvars.String("sv_vote_command_restriction_" + ctx.Arg(startpos));
+        string cmdrestriction = Cvars.String("sv_vote_command_restriction_" + ctx.Arg(startpos).ToLowerInvariant());
         if (string.IsNullOrEmpty(cmdrestriction)) return true; // unset/empty → no restriction (QC)
 
         int argc = ctx.ArgCount;
@@ -613,6 +691,14 @@ public sealed class VoteController
         return true;
     }
 
+    /// <summary>Whether <c>sv_vote_command_restriction_&lt;cmd&gt;</c> demands arguments of a command.</summary>
+    public static bool NeedsArguments(string command)
+    {
+        string restriction = Cvars.String("sv_vote_command_restriction_" + command.ToLowerInvariant());
+        int end = restriction.IndexOf(';');
+        return ToFloat(end < 0 ? restriction : restriction[..end]) >= 1f;
+    }
+
     private static float ToFloat(string s)
         => float.TryParse(s, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float v) ? v : 0f;
 
@@ -635,7 +721,7 @@ public sealed class VoteController
     /// then build the parsed command (executed) + display (shown). Returns 1 accepted, 0 unacceptable, -1 a
     /// specific error (in <paramref name="parseError"/>). map/chmap→gotomap; restart→defer; kick→by-name.
     /// </summary>
-    private int Parse(CommandContext ctx, string command, string list, int startpos,
+    private int Parse(CommandContext ctx, string command, string? list, int startpos,
         out string parsedCommand, out string parsedDisplay, out string parseError)
     {
         parsedCommand = ""; parsedDisplay = ""; parseError = "";
@@ -645,7 +731,7 @@ public sealed class VoteController
         if (limit > 0 && command.Length > limit) return 0;
 
         string first = ctx.Arg(startpos).ToLowerInvariant();
-        if (caller is not null && !CheckInList(first, list)) return 0;
+        if (caller is not null && list is not null && !CheckInList(first, list)) return 0;
 
         // QC VoteCommand_checkargs: per-command arg restriction (sv_vote_command_restriction_<cmd>).
         if (!CheckArgs(ctx, startpos)) return 0;
@@ -668,6 +754,14 @@ public sealed class VoteController
                 // Without this the passed vote ran a non-existent `movetored` command and silently did nothing.
                 parsedCommand = $"moveplayer #{victim.Index} {first["moveto".Length..]}";
                 parsedDisplay = $"^1{first} #{victim.Index} ^7{victim.NetName}";
+                return 1;
+            }
+            case "rebalanceplayer":
+            {
+                Player? victim = FindPlayer?.Invoke(ctx.Arg(startpos + 1));
+                if (victim is null) { parseError = $"vcall: no player matching \"{ctx.Arg(startpos + 1)}\"."; return 0; }
+                parsedCommand = $"rebalanceplayer #{victim.Index}";
+                parsedDisplay = $"^1rebalanceplayer #{victim.Index} ^7{victim.NetName}";
                 return 1;
             }
             case "kick":
@@ -702,6 +796,15 @@ public sealed class VoteController
                 if (string.IsNullOrEmpty(map)) return -1;
                 parsedCommand = $"nextmap {map}";
                 parsedDisplay = $"^1nextmap {map}";
+                return 1;
+            }
+            case "votemode":
+            {
+                string mode = ctx.Arg(startpos + 1).ToLowerInvariant(), map = ctx.Arg(startpos + 2);
+                if (mode.Length == 0) return 0;
+                if (ValidateMode(mode, map, caller is not null && list is not null) is { } refused) { parseError = refused; return -1; }
+                parsedCommand = map.Length > 0 ? $"votemode {mode} {map}" : $"votemode {mode}";
+                parsedDisplay = "^1" + parsedCommand;
                 return 1;
             }
             case "fraglimit":

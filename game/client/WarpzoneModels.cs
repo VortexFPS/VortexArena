@@ -25,7 +25,7 @@ internal sealed class WarpzoneModels
             return null;
         Shader? warpShader = null;
         if (PlayerSkinShader.IsPlayerSkinShader(sm.Shader))
-            warpShader = PlayerSkinShader.GetWarpClipShader(DpDynamicLightBuffer.UnshadedActive);
+            warpShader = PlayerSkinShader.GetWarpClipShader(DpDynamicLightBuffer.UnshadedActive, sm.Shader);
         else if (ReferenceEquals(sm.Shader, Md3MorphShader.Shader))
             warpShader = Md3MorphShader.WarpClipShader;
         if (warpShader is null)
@@ -101,7 +101,9 @@ internal sealed class WarpzoneModels
             {
                 copy = new MeshInstance3D { Name = "WarpHalf", Mesh = source.Mesh, Skin = source.Skin };
                 root.AddChild(copy);
-                if (source.Skin != null && source.GetNodeOrNull<Skeleton3D>(source.Skeleton) is { } skeleton)
+                if (PlayerModel.TryGetDirectSkeletonRid(source, out Rid directSkel))
+                    RenderingServer.InstanceAttachSkeleton(copy.GetInstance(), directSkel);
+                else if (source.Skin != null && source.GetNodeOrNull<Skeleton3D>(source.Skeleton) is { } skeleton)
                     copy.Skeleton = copy.GetPathTo(skeleton);
                 copy.SetInstanceShaderParameter(PlayerSkinShader.GridLitUniform, 1f);
                 _copies.Add(source, copy);

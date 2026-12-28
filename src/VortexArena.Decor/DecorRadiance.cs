@@ -1,7 +1,7 @@
 using System.Buffers.Binary;
 using System.Numerics;
-using System.Security.Cryptography;
 using System.Text;
+using VortexArena.Formats;
 using VortexArena.Formats.Vmap;
 using VortexArena.Formats.Lighting;
 
@@ -17,14 +17,14 @@ public sealed record DecorRadiance(IReadOnlyList<DecorRoomLight.Capture> Sites, 
 
     // An optional bake of just the HDR texels. Derive sites and dimensions from the
     // loaded floor mesh, so even a malformed blob cannot choose sizes or probe positions.
-    internal const string Blob = "decor.radiance";
+    public const string Blob = "decor.radiance";
     private const int Version = 2;
     private const int DigestBytes = 32;
     private static int WidthFor(int quality) => quality > 1 ? 128 : 96;
 
     private static byte[] Digest(VmapBakedCache cache, DecorSolution solution, int quality, ReadOnlySpan<byte> data)
     {
-        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        using var hash = new BufferedHash();
         hash.AppendData(Encoding.UTF8.GetBytes($"{cache.DocumentHash}/{solution.SolutionFingerprint}/{quality}"));
         hash.AppendData(data);
         return hash.GetHashAndReset();
@@ -34,7 +34,15 @@ public sealed record DecorRadiance(IReadOnlyList<DecorRoomLight.Capture> Sites, 
     {
         cache.Blobs.Remove(Blob);
         cache.BlobVersions.Remove(Blob);
-        if (Build(skins, solution, quality) is not { } capture) return;
+        if (Build(skins, solution, quality) is { } capture)
+            Write(cache, capture, solution, quality);
+    }
+
+    public static void Write(VmapBakedCache cache, DecorRadiance capture, DecorSolution solution, int quality)
+    {
+        cache.Blobs.Remove(Blob);
+        cache.BlobVersions.Remove(Blob);
+        if (quality <= 0 || capture.Rgba.Length == 0 || capture.Width != WidthFor(quality)) return;
         byte[] bytes = new byte[DigestBytes + capture.Rgba.Length * sizeof(float)];
         for (int i = 0; i < capture.Rgba.Length; i++)
             BinaryPrimitives.WriteSingleLittleEndian(bytes.AsSpan(DigestBytes + i * sizeof(float)), capture.Rgba[i]);
@@ -109,7 +117,7 @@ public sealed record DecorRadiance(IReadOnlyList<DecorRoomLight.Capture> Sites, 
 
         Vector3 Lookup(LightTrace.Hit hit)
         {
-            if (hit.Payload is -2 or -4 && solution.ThemeId is "stone_keep" or "infernal" or "elder_runic")
+            if (hit.Payload is -2 or -4 && solution.Joinery is "stone_keep" or "infernal" or "elder_runic")
                 return new(1.35f,.31f,.074f);
             if (hit.Payload==-1) return new(.24f,.93f,.46f);
             if (hit.Payload==-2) return new(1.34f,.51f,1.94f);
@@ -127,7 +135,9 @@ public sealed record DecorRadiance(IReadOnlyList<DecorRoomLight.Capture> Sites, 
             return (new Vector3(tex[k],tex[k+1],tex[k+2])+new Vector3(tex[k+3]*.2f))/255*tones[b];
         }
         var emitters = solution.Lights.Concat(DecorRoomLight.Spill(solution.Pieces)).ToArray();
-        Parallel.For(0, sites.Count, index =>
+        Parallel.For(0, sites.Count,
+            new ParallelOptions { MaxDegreeOfParallelism = Math.Max(1, Environment.ProcessorCount / 2) },
+            index =>
         {
             var c = sites[index].Position;
             var lamps = new List<Lamp>();

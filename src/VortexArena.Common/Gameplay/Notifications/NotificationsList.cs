@@ -846,9 +846,9 @@ public static class NotificationsList
         Notifications.Info("TEAMCHANGE_SAME", 0, 0, "", "", "^K2You're already on that team!");
         Notifications.Info("TEAMS_LOCKED", 0, 0, "", "", "^F4The teams are now locked.", infoDefault: InfoNotifDefault.ChatConsole);
         Notifications.Info("TEAMS_UNLOCKED", 0, 0, "", "", "^F1The teams are now unlocked.", infoDefault: InfoNotifDefault.ChatConsole);
-        Notifications.Info("VERSION_BETA", 2, 0, "s1 s2", "", "^F4NOTE: ^BGThe server is running ^F1Xonotic %s (beta)^BG, you have ^F2Xonotic %s");
-        Notifications.Info("VERSION_OLD", 2, 0, "s1 s2", "", "^F4NOTE: ^BGThe server is running ^F1Xonotic %s^BG, you have ^F2Xonotic %s", infoDefault: InfoNotifDefault.ChatConsole);
-        Notifications.Info("VERSION_OUTDATED", 2, 0, "s1 s2", "", "^F4NOTE: ^F1Xonotic %s^BG is out, and you still have ^F2Xonotic %s^BG - get the update from ^F3https://xonotic.org^BG!", infoDefault: InfoNotifDefault.ChatConsole);
+        Notifications.Info("VERSION_BETA", 2, 0, "s1 s2", "", "^F4NOTE: ^BGThe server is running ^F1Vortex Arena %s (beta)^BG, you have ^F2Vortex Arena %s");
+        Notifications.Info("VERSION_OLD", 2, 0, "s1 s2", "", "^F4NOTE: ^BGThe server is running ^F1Vortex Arena %s^BG, you have ^F2Vortex Arena %s", infoDefault: InfoNotifDefault.ChatConsole);
+        Notifications.Info("VERSION_OUTDATED", 2, 0, "s1 s2", "", "^F4NOTE: ^F1Vortex Arena %s^BG is out, and you still have ^F2Vortex Arena %s^BG - get the update from ^F3https://github.com/VortexFPS/VortexArena/releases^BG!", infoDefault: InfoNotifDefault.ChatConsole);
         Notifications.Info("WEAPON_OVERKILL_HMG_MURDER_SPRAY", 3, 2, "spree_inf s1 s2 s3loc spree_end", "weaponhmg", "^BG%s%s^K1 was torn to bits by ^BG%s^K1's Overkill Heavy MachineGun%s%s", hudArgs: "s2 s1");
         Notifications.Info("WEAPON_OVERKILL_MACHINEGUN_MURDER", 3, 2, "spree_inf s1 s2 s3loc spree_end", "weaponuzi", "^BG%s%s^K1 was riddled full of holes by ^BG%s^K1's Overkill Machine Gun%s%s", hudArgs: "s2 s1");
         Notifications.Info("WEAPON_OVERKILL_NEX_MURDER", 3, 2, "spree_inf s1 s2 s3loc spree_end", "weaponnex", "^BG%s%s^K1 has been vaporized by ^BG%s^K1's Overkill Nex%s%s", hudArgs: "s2 s1");
@@ -974,7 +974,7 @@ public static class NotificationsList
         Notifications.Center("INVASION_SUPERMONSTER", 1, 0, "s1", "", "^K1A %s has arrived!", "");
         Notifications.Center("ITEM_WEAPON_DROP", 0, 2, "item_wepname item_wepammo", "CPID_ITEM", "^BGYou dropped the ^F1%s^BG%s", "");
         Notifications.Center("ITEM_WEAPON_UNAVAILABLE", 0, 1, "item_wepname", "CPID_ITEM", "^F1%s^BG is ^F4not available^BG on this map", "");
-        Notifications.Center("JOIN_PREVENT_VERSIONMISMATCH", 0, 0, "", "CPID_PREVENT_JOIN", "^K1Your Xonotic version is incompatible with the server's version!", "");
+        Notifications.Center("JOIN_PREVENT_VERSIONMISMATCH", 0, 0, "", "CPID_PREVENT_JOIN", "^K1Your Vortex Arena version is incompatible with the server's version!", "");
         Notifications.Center("JOIN_NOSPAWNS", 0, 0, "", "CPID_PREVENT_JOIN", "^K1No spawnpoints available!\nHope your team can fix it...", "");
         Notifications.Center("JOIN_PLAYBAN", 0, 0, "", "CPID_PREVENT_JOIN", "^BOLD^K1You aren't allowed to play because you are banned in this server", "");
         Notifications.Center("JOIN_PREVENT", 0, 1, "f1", "CPID_PREVENT_JOIN", "^K1You may not join the game at this time.\nThis match is limited to ^F2%s^BG players.", "");
@@ -1044,8 +1044,8 @@ public static class NotificationsList
         Notifications.Center("ONS_TELEPORT", 0, 0, "pass_key", "CPID_ONSLAUGHT", "^BGPress ^F2%s^BG to teleport", "");
         Notifications.Center("ONS_TELEPORT_ANTISPAM", 0, 1, "f1secs", "CPID_ONSLAUGHT", "^BGTeleporting disabled for %s", "");
         Notifications.Center("OVERTIME_CONTROLPOINT", 0, 0, "", "CPID_OVERTIME", "^F2Now playing ^F4OVERTIME^F2!\n\nGenerators are now decaying.\nThe more control points your team holds,\nthe faster the enemy generator decays", "");
-        Notifications.Center("PORTO_CREATED_IN", 0, 0, "", "", "^K1In^BG-portal created", "");
-        Notifications.Center("PORTO_CREATED_OUT", 0, 0, "", "", "^F3Out^BG-portal created", "");
+        Notifications.Center("PORTO_CREATED_IN", 0, 0, "", "", "^1Red^BG portal placed", "");
+        Notifications.Center("PORTO_CREATED_OUT", 0, 0, "", "", "^4Blue^BG portal placed", "");
         Notifications.Center("PORTO_FAILED", 0, 0, "", "", "^F1Portal creation failed", "");
         Notifications.Center("POWERUP_STRENGTH", 0, 0, "", "CPID_POWERUP", "^F2Strength infuses your weapons with devastating power", "");
         Notifications.Center("POWERDOWN_STRENGTH", 0, 0, "", "CPID_POWERUP", "^F2Strength has worn off", "");

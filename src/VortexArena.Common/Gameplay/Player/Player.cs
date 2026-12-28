@@ -18,6 +18,15 @@ namespace VortexArena.Common.Gameplay;
 /// </summary>
 public sealed class Player : Entity
 {
+    /// <summary>Server-validated, locally mounted Forge pack. Survives respawn.</summary>
+    public string ForgeModel { get; set; } = "";
+
+    /// <summary>Server-validated player model preference set via <c>playermodel</c>. Survives respawn.</summary>
+    public string DesiredPlayerModel { get; set; } = "";
+
+    /// <summary>Preferred player skin index set via <c>playerskin</c> (-1 = server default). Survives respawn.</summary>
+    public int DesiredPlayerSkin { get; set; } = -1;
+
     /// <summary>QC FRAGS_PLAYER (common/constants.qh): a live player's <c>.frags</c> STATUS baseline (0).</summary>
     public const int FragsPlayer = 0;
 
@@ -290,7 +299,7 @@ public sealed class Player : Entity
     /// player's first death (which, with a zero <see cref="DeathOrigin"/>, disables the penalty anyway).
     /// </summary>
     public float DeathTime;
-    internal bool CorpseHullPending;
+    public bool CorpseHullPending;
     public float CorpseFadeStart;
 
     // ===== chat state (server/chat.qc Say + server/command/cmd.qc ignore-list CRUD — T46) =====

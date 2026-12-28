@@ -28,12 +28,15 @@ internal sealed class DecorEntityBrushes
         }
     }
 
-    /// <summary>Nothing to build against: a trigger volume, a ghost, or a wall this mode leaves out.</summary>
-    public bool Absent(VmapBrush brush) => _absent.Contains(brush.Id);
+    /// <summary>Nothing to build against: a trigger volume, a ghost, a wall this mode leaves out, or a former decoration.</summary>
+    public bool Absent(VmapBrush brush) => _absent.Contains(brush.Id) || brush.IsFromDecoration;
 
     /// <summary>Solid, but not part of the fixed architecture, so it is never skinned or trimmed.</summary>
     public bool Detached(VmapBrush brush)
         => _moving.Contains(brush.Id) || brush.SubmodelIndex > 0 && !_fixed.Contains(brush.Id);
+
+    /// <summary>It leaves the place where the map puts it.</summary>
+    public bool Moving(VmapBrush brush) => _moving.Contains(brush.Id);
 
     private static bool PassesThrough(string name)
         => name.StartsWith("trigger_", StringComparison.Ordinal) || name.StartsWith("info_", StringComparison.Ordinal)
@@ -42,10 +45,7 @@ internal sealed class DecorEntityBrushes
 
     private static bool StandsStill(string name) => name is "func_wall" or "func_static" or "func_clientwall";
 
-    private static bool Moves(string name)
-        => name.StartsWith("func_door", StringComparison.Ordinal) || name.StartsWith("func_assault", StringComparison.Ordinal)
-            || name is "func_plat" or "func_button" or "func_train" or "func_pendulum" or "func_rotating"
-                or "func_conveyor" or "func_fourier" or "func_vectormamamam" or "func_breakable";
+    private static bool Moves(string name) => name is "func_conveyor" || VmapSubmodels.Moves(name);
 
     private static bool HasTeamSpawns(VmapDocument doc)
         => doc.Entities.Any(e => e.ClassName?.StartsWith("info_player_", StringComparison.Ordinal) == true

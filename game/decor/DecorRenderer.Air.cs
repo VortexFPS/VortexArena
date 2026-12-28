@@ -1,6 +1,7 @@
 using System;
 using Godot;
 using VortexArena.Formats.Lighting;
+using VortexArena.Formats.Vmap;
 using VortexArena.Game.Vmap;
 
 namespace VortexArena.Game.Decor;
@@ -103,7 +104,7 @@ public sealed partial class DecorRenderer
         var basis = Basis.LookingAt(-axis,up);
         // Clip to the first obstruction along the actual path. A depth read
         // alone could reveal the far end of the volume from the next room.
-        var trace = _airTrace ??= new LightTrace(LightTrace.World(_document));
+        var trace = WorldTrace(_document);
         var origin = Coords.ToQuake(start);
         for (int i=0;i<9;i++)
         {
@@ -146,6 +147,8 @@ public sealed partial class DecorRenderer
         });
         GD.Print($"[MapLighting] {name} span {length:F1}");
     }
+
+    private LightTrace WorldTrace(VmapDocument doc) => _airTrace ??= new LightTrace(LightTrace.World(doc));
 
     private static Shader? _airShader;
     internal static Shader AirShader => SharedShader(ref _airShader, AirCode);

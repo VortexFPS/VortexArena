@@ -33,7 +33,7 @@ public sealed partial class EditorStyleEditorPanel : EditorHudPanel
 {
     private const float BaseWidthPx = 640f;
     private const float BaseScrollHeightPx = 470f;
-    private const float TopOffsetPx = 56f;
+    private const float TopOffsetPx = 100f;
 
     private const string TabStyle = "style";
     private const string TabSurfaces = "surfaces";
@@ -207,6 +207,7 @@ public sealed partial class EditorStyleEditorPanel : EditorHudPanel
         _tabStrip = new EditorSegmentedControl
         {
             Name = "TabStrip",
+            ItemRole = EditorButtonRole.UnderlineTab,
             SizeFlagsHorizontal = SizeFlags.ExpandFill,
             HudScale = HudScale,
         };
@@ -857,6 +858,7 @@ public sealed partial class EditorStyleEditorPanel : EditorHudPanel
 
         _footerSaveBtn = new EditorHudButton("Save .vtheme", EditorIconId.ActionSave, compact: true, scale: HudScale)
         {
+            Role = EditorButtonRole.Primary,
             IsActive = true,
             TooltipText = "Validate and save draft to user decor/themes/<id>.vtheme",
         };
@@ -1003,7 +1005,7 @@ public sealed partial class EditorStyleEditorPanel : EditorHudPanel
             if (vpSize.X > 100f)
                 w = MathF.Min(w, vpSize.X - EditorHudStyle.Px(32, s));
             if (vpSize.Y > 200f)
-                scrollH = MathF.Min(scrollH, vpSize.Y - EditorHudStyle.Px(190, s));
+                scrollH = MathF.Min(scrollH, vpSize.Y - EditorHudStyle.Px(240, s));
         }
 
         CustomMinimumSize = new Vector2(w, 0f);

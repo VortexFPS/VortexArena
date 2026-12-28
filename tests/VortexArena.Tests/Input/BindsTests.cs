@@ -5,6 +5,7 @@ using System.Linq;
 using VortexArena.Common.Config;
 using VortexArena.Engine.Console;
 using VortexArena.Engine.Simulation;
+using VortexArena.Legacy.Csqc;
 using Xunit;
 
 namespace VortexArena.Tests.Input;
@@ -396,6 +397,34 @@ public class BindsTests
     }
 
     [Fact]
+    public void Shift_Flies_Down_Alone_But_Not_As_Part_Of_An_Editor_Shortcut()
+    {
+        var guard = new BindTable.ShiftFlyGuard();
+        double now = 100;
+        bool Shortcut(bool shift, bool ctrl = false, bool click = false, bool cursor = false)
+            => guard.Sample(shift, ctrl, click, cursor, now += .01);
+
+        BindTable.Bind("SHIFT", "+crouch");
+        Assert.False(Shortcut(shift: true));
+        Assert.True(Shortcut(shift: true, click: true));
+        Assert.True(Shortcut(shift: true));     // between two Shift+clicks
+        Assert.False(Shortcut(shift: false));
+        Assert.False(Shortcut(shift: true));    // pressed anew: flies again
+        Assert.True(Shortcut(shift: true, ctrl: true));
+        Assert.False(Shortcut(shift: false));
+
+        // With the cursor free a click may be about to follow, so Shift flies only once it has been held a moment.
+        Assert.True(Shortcut(shift: true, cursor: true));
+        now += BindTable.ShiftFlyGuard.Wait;
+        Assert.False(Shortcut(shift: true, cursor: true));
+        Assert.True(Shortcut(shift: true, click: true, cursor: true));
+
+        // With crouch on another key, Shift has nothing to do with flying.
+        BindTable.Bind("SHIFT", "+zoom");
+        Assert.False(Shortcut(shift: true, ctrl: true, click: true, cursor: true));
+    }
+
+    [Fact]
     public void TapLatch_Reports_A_Held_Button_Every_Move()
     {
         var latch = new BindTable.TapLatch();
@@ -499,51 +528,25 @@ public class BindsTests
     // =====================================================================================================
 
     /// <summary>
-    /// A faithful stand-in for the headless half of the client's <c>bind</c> sink (BindInput.RegisterBindCommands):
-    /// it stores each cfg <c>bind</c>/<c>unbind</c>/<c>unbindall</c> into <see cref="BindTable"/>, translating the
-    /// engine key names this test needs into the canonical strings a live event encodes to (letters upper-cased,
-    /// mouse/wheel/digit names pass through, the few named keys the movement binds use mapped explicitly). The
-    /// real sink uses Godot's <c>OS.GetKeycodeString</c> for every named key; that spelling is an implementation
-    /// detail not under test here — the behaviour under test is that the cfg's commands route into the button model.
+    /// Register the same <c>bind</c>/<c>unbind</c>/<c>unbindall</c> sink as <c>BindInput.RegisterBindCommands</c>,
+    /// backed by the shared Godot-free <see cref="BindKeyNames.TranslateEngineKey"/> table.
     /// </summary>
     private static void RegisterTestBindSink(ConfigInterpreter interp)
     {
         interp.RegisterCommand("bind", argv =>
         {
             if (argv.Count < 2) return;
-            string? key = TranslateKey(argv[1]);
+            string? key = BindKeyNames.TranslateEngineKey(argv[1]);
             if (key is null) return;
             BindTable.Bind(key, argv.Count >= 3 ? string.Join(' ', argv.Skip(2)) : "");
         });
         interp.RegisterCommand("unbind", argv =>
         {
             if (argv.Count < 2) return;
-            string? key = TranslateKey(argv[1]);
+            string? key = BindKeyNames.TranslateEngineKey(argv[1]);
             if (key is not null) BindTable.Unbind(key);
         });
         interp.RegisterCommand("unbindall", _ => BindTable.UnbindAll());
-    }
-
-    private static readonly Dictionary<string, string> NamedKeys = new(StringComparer.OrdinalIgnoreCase)
-    {
-        ["SPACE"] = "Space", ["SHIFT"] = "Shift", ["CTRL"] = "Ctrl", ["TAB"] = "Tab",
-        ["ENTER"] = "Enter", ["ESCAPE"] = "Escape", ["BACKSPACE"] = "Backspace",
-    };
-
-    private static string? TranslateKey(string n)
-    {
-        n = n.Trim();
-        switch (n.ToUpperInvariant())
-        {
-            case "MOUSE1": case "MOUSE2": case "MOUSE3": case "MOUSE4": case "MOUSE5":
-            case "MWHEELUP": case "MWHEELDOWN":
-                return n.ToUpperInvariant();
-        }
-        if (n.Length == 1)
-            return char.IsLetter(n[0]) ? char.ToUpperInvariant(n[0]).ToString() : n;
-        if (NamedKeys.TryGetValue(n, out string? godot))
-            return godot;
-        return null; // arrows/keypad/JOY etc. — not needed for the gameplay-critical assertions below
     }
 
     // The real reference checkout (mirrors ConfigRealDataTests): CI-portable — no-op when absent.
@@ -643,5 +646,178 @@ public class BindsTests
         interp.ExecuteLine("unbindall");
         interp.ExecuteLine("exec binds-xonotic.cfg");
         Assert.Equal("+forward", BindTable.Get("W")); // back to the canonical default
+    }
+
+    // =====================================================================================================
+    //  BindKeyNames: punctuation and DarkPlaces <-> Godot canonical key translation (S2-A)
+    // =====================================================================================================
+
+    public static TheoryData<string, string, string> CommonPunctuationCases() => new()
+    {
+        { ",", "Comma", "," },
+        { ".", "Period", "." },
+        { "/", "Slash", "/" },
+        { ";", "Semicolon", "SEMICOLON" },
+        { "SEMICOLON", "Semicolon", "SEMICOLON" },
+        { "'", "Apostrophe", "APOSTROPHE" },
+        { "APOSTROPHE", "Apostrophe", "APOSTROPHE" },
+        { "\"", "QuoteDbl", "QUOTE" },
+        { "QUOTE", "QuoteDbl", "QUOTE" },
+        { "[", "BracketLeft", "[" },
+        { "]", "BracketRight", "]" },
+        { "\\", "BackSlash", "BACKSLASH" },
+        { "BACKSLASH", "BackSlash", "BACKSLASH" },
+        { "-", "Minus", "-" },
+        { "=", "Equal", "=" },
+        { "`", "QuoteLeft", "BACKQUOTE" },
+        { "BACKQUOTE", "QuoteLeft", "BACKQUOTE" },
+        { "~", "AsciiTilde", "TILDE" },
+        { "TILDE", "AsciiTilde", "TILDE" },
+    };
+
+    [Theory]
+    [MemberData(nameof(CommonPunctuationCases))]
+    public void TranslateEngineKey_Maps_Punctuation_To_Godot_Name_And_RoundTrips(
+        string engineInput, string expectedGodot, string expectedEngineName)
+    {
+        string? translated = BindKeyNames.TranslateEngineKey(engineInput);
+        Assert.Equal(expectedGodot, translated);
+
+        // Already-canonical Godot names (any case, as saved in config.cfg) round-trip cleanly.
+        Assert.Equal(expectedGodot, BindKeyNames.TranslateEngineKey(expectedGodot));
+        Assert.Equal(expectedGodot, BindKeyNames.TranslateEngineKey(expectedGodot.ToLowerInvariant()));
+        Assert.Equal(expectedGodot, BindKeyNames.TranslateEngineKey(expectedGodot.ToUpperInvariant()));
+
+        // Reverse translation recovers the DarkPlaces keys.c name and round-trips back to Godot.
+        string engineName = BindKeyNames.EngineKeyName(expectedGodot);
+        Assert.Equal(expectedEngineName, engineName);
+        Assert.Equal(expectedGodot, BindKeyNames.TranslateEngineKey(engineName));
+    }
+
+    [Fact]
+    public void Every_Printable_Ascii_Punctuation_Character_Maps_RoundTrips_And_Matches_CsqcKeys()
+    {
+        int count = 0;
+        for (int code = 33; code <= 126; code++)
+        {
+            char c = (char)code;
+            if (char.IsLetterOrDigit(c))
+                continue;
+            count++;
+
+            string? godot = BindKeyNames.TranslateEngineKey(c.ToString());
+            Assert.False(string.IsNullOrEmpty(godot), $"ASCII {code} ('{c}') failed to translate");
+            Assert.True(godot!.Length > 1, $"ASCII {code} ('{c}') stayed a literal '{godot}' instead of a Godot key name");
+            Assert.Equal(godot, BindKeyNames.TranslateEngineKey(godot));
+            Assert.Equal(godot, BindKeyNames.TranslateEngineKey(godot.ToLowerInvariant()));
+
+            string dpName = BindKeyNames.EngineKeyName(godot);
+            Assert.Equal(CsqcKeys.KeynumToString(code), dpName);
+            Assert.Equal(code, CsqcKeys.StringToKeynum(dpName));
+            Assert.Equal(godot, BindKeyNames.TranslateEngineKey(dpName));
+            Assert.Contains(godot, BindKeyNames.CompletionKeyNames, StringComparer.OrdinalIgnoreCase);
+        }
+        Assert.Equal(32, count);
+    }
+
+    [Fact]
+    public void Punctuation_Binds_From_Config_And_Console_Fire_On_Live_Godot_Key_Presses()
+    {
+        var cvars = new CvarService();
+        var interp = new ConfigInterpreter(cvars, _ => null);
+        var console = new ConsoleCommands(interp, cvars, _ => { });
+        console.BindKeyName = BindKeyNames.TranslateEngineKey;
+
+        // Bind via literal punctuation tokens, quoted special characters, and DP written-out names.
+        interp.ExecuteLine("bind , \"say comma\"");
+        interp.ExecuteLine("bind . \"say period\"");
+        interp.ExecuteLine("bind / \"say slash\"");
+        interp.ExecuteLine("bind \";\" \"say semicolon\"");
+        interp.ExecuteLine("bind ' \"say apostrophe\"");
+        interp.ExecuteLine("bind [ \"+moveleft\"");
+        interp.ExecuteLine("bind ] \"+moveright\"");
+        interp.ExecuteLine("bind \"\\\\\" \"say backslash\"");
+        interp.ExecuteLine("bind - \"say minus\"");
+        interp.ExecuteLine("bind = \"say equal\"");
+        interp.ExecuteLine("bind ` toggleconsole");
+        interp.ExecuteLine("bind ~ toggleconsole");
+
+        // Live Godot presses arrive as OS.GetKeycodeString names (Comma, Period, BracketLeft, QuoteLeft, ...).
+        var fired = new List<string>();
+        foreach (var (godotKey, expectedCmd) in new[]
+        {
+            ("Comma", "say comma"),
+            ("Period", "say period"),
+            ("Slash", "say slash"),
+            ("Semicolon", "say semicolon"),
+            ("Apostrophe", "say apostrophe"),
+            ("BackSlash", "say backslash"),
+            ("Minus", "say minus"),
+            ("Equal", "say equal"),
+            ("QuoteLeft", "toggleconsole"),
+            ("AsciiTilde", "toggleconsole"),
+        })
+        {
+            fired.Clear();
+            BindTable.HandleBind(godotKey, pressed: true, fired.Add);
+            Assert.Single(fired, expectedCmd);
+            BindTable.HandleBind(godotKey, pressed: false, fired.Add);
+            Assert.Single(fired);
+        }
+
+        // Held +commands bound to bracket keys drive the movement axes on live Godot BracketLeft/BracketRight events.
+        BindTable.HandleBind("BracketLeft", pressed: true, _ => { });
+        Assert.Equal(-1f, BindTable.Side);
+        BindTable.HandleBind("BracketLeft", pressed: false, _ => { });
+        Assert.Equal(0f, BindTable.Side);
+        BindTable.HandleBind("BracketRight", pressed: true, _ => { });
+        Assert.Equal(1f, BindTable.Side);
+        BindTable.HandleBind("BracketRight", pressed: false, _ => { });
+        Assert.Equal(0f, BindTable.Side);
+
+        // Unbinding via literal or DP name removes the canonical Godot-keyed entry.
+        interp.ExecuteLine("unbind ,");
+        Assert.Equal("", BindTable.Get("Comma"));
+        interp.ExecuteLine("unbind SEMICOLON");
+        Assert.Equal("", BindTable.Get("Semicolon"));
+        interp.ExecuteLine("unbind BACKQUOTE");
+        Assert.Equal("", BindTable.Get("QuoteLeft"));
+    }
+
+    [Fact]
+    public void BindsXonoticCfg_Console_Key_Binds_Resolve_Under_Godot_Key_Names()
+    {
+        if (!HaveData) return;
+        var cvars = new CvarService();
+        var interp = new ConfigInterpreter(cvars, DiskReader);
+        RegisterTestBindSink(interp);
+        interp.ExecuteFile("binds-xonotic.cfg");
+
+        Assert.Equal("toggleconsole", BindTable.Get("QuoteLeft"));
+        Assert.Equal("toggleconsole", BindTable.Get("AsciiTilde"));
+        Assert.Equal("", BindTable.Get("`"));
+        Assert.Equal("+forward", BindTable.Get("Up"));
+        Assert.Equal("messagemode", BindTable.Get("Kp 0"));
+    }
+
+    [Fact]
+    public void TranslateEngineKey_Handles_Named_Mouse_Gamepad_And_Rejects_Unmappable()
+    {
+        Assert.Equal("W", BindKeyNames.TranslateEngineKey("w"));
+        Assert.Equal("w", BindKeyNames.EngineKeyName("W"));
+        Assert.Equal("5", BindKeyNames.TranslateEngineKey("5"));
+        Assert.Equal("MOUSE1", BindKeyNames.TranslateEngineKey("mouse1"));
+        Assert.Equal("MWHEELUP", BindKeyNames.TranslateEngineKey("mwheelup"));
+        Assert.Equal("Up", BindKeyNames.TranslateEngineKey("UPARROW"));
+        Assert.Equal("UPARROW", BindKeyNames.EngineKeyName("Up"));
+        Assert.Equal("Kp 0", BindKeyNames.TranslateEngineKey("KP_INS"));
+        Assert.Equal("Kp 0", BindKeyNames.TranslateEngineKey("KP_0"));
+        Assert.Equal("KP_INS", BindKeyNames.EngineKeyName("Kp 0"));
+        Assert.Equal("X360_A", BindKeyNames.TranslateEngineKey("x360_a"));
+        Assert.Null(BindKeyNames.TranslateEngineKey("JOY1"));
+        Assert.Null(BindKeyNames.TranslateEngineKey(""));
+        Assert.Null(BindKeyNames.TranslateEngineKey("   "));
+        Assert.Null(BindKeyNames.TranslateEngineKey("\t"));
+        Assert.Null(BindKeyNames.TranslateEngineKey("NOT_A_REAL_KEY"));
     }
 }

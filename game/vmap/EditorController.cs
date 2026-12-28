@@ -190,6 +190,42 @@ public sealed partial class EditorController : Node3D
     public Func<IVmapOp, bool>? OpSubmit { get; set; }
 
     /// <summary>
+    /// Where Undo goes when this editor is a GUEST in a co-editing session. Null on the host and in solo mode
+    /// (local <see cref="VmapEditSession.Undo"/> runs directly). On a guest, submits <c>editor_undo</c> to the
+    /// server so only this guest's own edits are undone without diverging from the host.
+    /// </summary>
+    public Func<bool>? UndoSubmit { get; set; }
+
+    /// <summary>Guest counterpart of <see cref="UndoSubmit"/> for Redo (<c>editor_redo</c>).</summary>
+    public Func<bool>? RedoSubmit { get; set; }
+
+    private bool _remoteCanUndo;
+    private bool _remoteCanRedo;
+    private string? _remoteUndoLabel;
+    private string? _remoteRedoLabel;
+
+    /// <summary>Update the guest's HUD undo/redo availability from the server's authoritative per-client stack.</summary>
+    public void SetRemoteUndoState(bool canUndo, bool canRedo, string? undoLabel, string? redoLabel)
+    {
+        _remoteCanUndo = canUndo;
+        _remoteCanRedo = canRedo;
+        _remoteUndoLabel = undoLabel;
+        _remoteRedoLabel = redoLabel;
+    }
+
+    /// <summary>Whether an edit undo step is currently available (authoritative remote stack on guests, local journal on host).</summary>
+    public bool CanUndo => UndoSubmit is not null ? _remoteCanUndo : (_session?.CanUndo ?? false);
+
+    /// <summary>Whether an edit redo step is currently available (authoritative remote stack on guests, local journal on host).</summary>
+    public bool CanRedo => RedoSubmit is not null ? _remoteCanRedo : (_session?.CanRedo ?? false);
+
+    /// <summary>Description of the next edit that Undo will revert, if any.</summary>
+    public string? UndoLabel => UndoSubmit is not null ? _remoteUndoLabel : _session?.UndoLabel;
+
+    /// <summary>Description of the next edit that Redo will re-apply, if any.</summary>
+    public string? RedoLabel => RedoSubmit is not null ? _remoteRedoLabel : _session?.RedoLabel;
+
+    /// <summary>
     /// True when the last <see cref="Commit"/> was submitted rather than applied. Callers that read what an
     /// op CREATED check this: nothing exists yet on a guest, so selecting the result would select id 0.
     /// </summary>
@@ -532,10 +568,23 @@ public sealed partial class EditorController : Node3D
     }
 
     /// <summary>
-    /// Mark derived geometry dirty from outside the controller â€” the console entity commands apply their own
+    /// Advance <see cref="GeometryVersion"/> after a mutation that already applied through <see cref="Session"/>
+    /// (such as replicated or drained ops), preserving <see cref="PickIndex"/>'s O(1) incremental delta fast path.
+    /// </summary>
+    public void BumpSessionGeometryVersion()
+    {
+        GeometryVersion++;
+    }
+
+    /// <summary>
+    /// Mark derived geometry dirty from outside the controller — the console entity commands apply their own
     /// ops and still need the pick index and the world rebuild to follow.
     /// </summary>
-    public void BumpGeometryVersion() => GeometryVersion++;
+    public void BumpGeometryVersion()
+    {
+        PickIndex.NotifyExternalMutation();
+        GeometryVersion++;
+    }
 
     /// <summary>
     /// The shared broadphase cache backing picking, snapping and the ortho wireframe. Rebuilt only when
@@ -678,6 +727,7 @@ public sealed partial class EditorController : Node3D
         ArgumentNullException.ThrowIfNull(document);
         _document = document;
         _session = new VmapEditSession(document);
+        PickIndex.BindSession(_session);
         Visibility.SyncDocumentKinds(document);
         CancelDrag();
         GeometryVersion++;
@@ -687,6 +737,7 @@ public sealed partial class EditorController : Node3D
     public void CloseSession()
     {
         CancelDrag();
+        PickIndex.BindSession(null);
         _session = null;
         _document = null;
         Hover = VmapPickResult.Miss;
@@ -709,6 +760,12 @@ public sealed partial class EditorController : Node3D
             return;
         }
 
+        if (DecorateWorkspaceActive)
+        {
+            Hover = VmapPickResult.Miss;
+            return;
+        }
+
         // The hover is frozen mid-drag: the crosshair is parked on the grabbed feature, and re-picking would
         // let the highlight wander onto whatever the ghost happens to overlap.
         // Before the hover: the pick honours the visibility map, so solving it against this frame's answers
@@ -716,7 +773,11 @@ public sealed partial class EditorController : Node3D
         UpdateEntityVisibility();
 
         if (!_dragging)
+        {
             UpdateCrosshairHover();
+            if (Tool == EditorTool.None && _document.Brushes.Count >= 4096)
+                PickIndex.StepIncrementalWarmup(_document, GeometryVersion, IncludeToolBrushes);
+        }
 
         UpdateHandles();
         UpdateControlHandles();
@@ -1556,7 +1617,7 @@ public sealed partial class EditorController : Node3D
         float curLo = Comp(movedLo, comp);
         float curHi = Comp(movedHi, comp);
 
-        List<int> excluded = _session.SelectedBrushIds();
+        var excluded = new HashSet<int>(_session.SelectedBrushIds());
         PickIndex.EnsureBuilt(_document, GeometryVersion, IncludeToolBrushes);
 
         float bestDist = radius + 0.001f;
@@ -2845,9 +2906,24 @@ public sealed partial class EditorController : Node3D
         var ids = new List<int>();
         if (_session is null)
             return ids;
-        foreach (VmapSelection s in _session.Selection)
-            if (s.Kind == VmapSelectionKind.Entity && !ids.Contains(s.EntityId))
+        int n = _session.Selection.Count;
+        if (n <= 8)
+        {
+            for (int i = 0; i < n; i++)
+            {
+                VmapSelection s = _session.Selection[i];
+                if (s.Kind == VmapSelectionKind.Entity && !ids.Contains(s.EntityId))
+                    ids.Add(s.EntityId);
+            }
+            return ids;
+        }
+        var seen = new HashSet<int>(n);
+        for (int i = 0; i < n; i++)
+        {
+            VmapSelection s = _session.Selection[i];
+            if (s.Kind == VmapSelectionKind.Entity && seen.Add(s.EntityId))
                 ids.Add(s.EntityId);
+        }
         return ids;
     }
 
@@ -2894,9 +2970,24 @@ public sealed partial class EditorController : Node3D
         var ids = new List<int>();
         if (_session is null)
             return ids;
-        foreach (VmapSelection s in _session.Selection)
-            if (s.Kind == VmapSelectionKind.Patch && !ids.Contains(s.PatchId))
+        int n = _session.Selection.Count;
+        if (n <= 8)
+        {
+            for (int i = 0; i < n; i++)
+            {
+                VmapSelection s = _session.Selection[i];
+                if (s.Kind == VmapSelectionKind.Patch && !ids.Contains(s.PatchId))
+                    ids.Add(s.PatchId);
+            }
+            return ids;
+        }
+        var seen = new HashSet<int>(n);
+        for (int i = 0; i < n; i++)
+        {
+            VmapSelection s = _session.Selection[i];
+            if (s.Kind == VmapSelectionKind.Patch && seen.Add(s.PatchId))
                 ids.Add(s.PatchId);
+        }
         return ids;
     }
 
@@ -3031,6 +3122,24 @@ public sealed partial class EditorController : Node3D
         if (_session is null)
             return false;
 
+        if (UndoSubmit is { } submitUndo)
+        {
+            if (SelectionUndoEnabled && _session.CanUndoSelection)
+            {
+                if (_session.UndoSelection())
+                {
+                    kind = VmapUndoStepKind.Selection;
+                    UpdateHandles();
+                    Log.Info($"undo selection: {_session.SelectionRedoLabel ?? "selection"}");
+                    return true;
+                }
+            }
+            if (!submitUndo())
+                return false;
+            kind = VmapUndoStepKind.Edit;
+            return true;
+        }
+
         if (SelectionUndoEnabled)
         {
             if (!_session.UndoWithSelection(out kind))
@@ -3067,6 +3176,24 @@ public sealed partial class EditorController : Node3D
         kind = VmapUndoStepKind.None;
         if (_session is null)
             return false;
+
+        if (RedoSubmit is { } submitRedo)
+        {
+            if (SelectionUndoEnabled && _session.CanRedoSelection)
+            {
+                if (_session.RedoSelection())
+                {
+                    kind = VmapUndoStepKind.Selection;
+                    UpdateHandles();
+                    Log.Info($"redo selection: {_session.SelectionUndoLabel ?? "selection"}");
+                    return true;
+                }
+            }
+            if (!submitRedo())
+                return false;
+            kind = VmapUndoStepKind.Edit;
+            return true;
+        }
 
         if (SelectionUndoEnabled)
         {

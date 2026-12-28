@@ -148,6 +148,7 @@ public static class EditorBlendShader
         + $"render_mode cull_back, depth_draw_never, {BlendModeToken(blend)}, ambient_light_disabled;\n"
         + CommonUniforms
         + LitUniforms
+        + EditorWorldShader.OriginalLightFunctions
         + BakedPrelude
         + "\nvoid fragment() {\n"
         + SampleAndWeightBlock
@@ -278,8 +279,7 @@ void vertex() {
         baked *= mix(1.0, k, editor_deluxe);
     }
 
-    vec3 emit = base * (baked + vec3(editor_bake_ambient))
-        + texture(glow_tex, uv).rgb * glow_energy;
+    vec3 emit = original_light(base, baked + vec3(editor_bake_ambient), texture(glow_tex, uv).rgb * glow_energy);
 ";
 
     private const string AtlasPrelude = @"
@@ -354,7 +354,7 @@ void vertex() {
     if (map_lighting) {
         emit = map_light(base, baked, glow);
     } else {
-        emit = base * (baked + vec3(editor_bake_ambient)) + glow;
+        emit = original_light(base, baked + vec3(editor_bake_ambient), glow);
     }
 ";
 }

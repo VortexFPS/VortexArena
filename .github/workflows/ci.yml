@@ -26,6 +26,12 @@ on:
     branches: [main]
   workflow_dispatch: {}
 
+# Cancel superseded runs on the same pull request so rapid pushes do not stack competing macos-latest
+# runner requests, while never cancelling push runs on main or release tags.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   DOTNET_NOLOGO: "1"
   DOTNET_CLI_TELEMETRY_OPTOUT: "1"
@@ -84,6 +90,20 @@ jobs:
           --logger "trx;LogFileName=test-results-windows.trx"
           --results-directory TestResults
 
+      # The log needs a sign-in to read; an annotation does not, and it is on the run's front page.
+      - name: Name the failed tests
+        if: failure()
+        shell: pwsh
+        run: |
+          foreach ($file in Get-ChildItem TestResults -Recurse -Filter *.trx) {
+            $run = ([xml](Get-Content $file -Raw)).TestRun
+            foreach ($r in @($run.Results.UnitTestResult | Where-Object outcome -eq 'Failed')) {
+              $text = "$($r.testName)`n$($r.Output.ErrorInfo.Message)`n$($r.Output.ErrorInfo.StackTrace)"
+              $text = $text.Substring(0, [Math]::Min(1500, $text.Length)) -replace '%', '%25' -replace "`r", '' -replace "`n", '%0A'
+              Write-Output "::error title=Failed test::$text"
+            }
+          }
+
       - name: Build the vx task runner
         run: dotnet build tools/vx/Vx.csproj -c Release
 
@@ -107,8 +127,9 @@ jobs:
     name: macOS (arm64) — local gate scripts + suite
     runs-on: macos-latest
     # Bound macOS runs so a platform-specific hang fails fast instead of holding all concurrent
-    # macOS runner slots for GitHub's 6-hour default (hit 2026-12-20 on run 50581575328).
-    timeout-minutes: 20
+    # macOS runner slots for GitHub's 6-hour default (hit 2026-12-20 on run 50581575328), while
+    # leaving headroom above 20 minutes for ci/ci.sh --no-smoke on busy macos-latest runners.
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v5
 

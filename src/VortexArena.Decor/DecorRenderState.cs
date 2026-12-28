@@ -1,7 +1,7 @@
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.Numerics;
-using System.Security.Cryptography;
+using VortexArena.Formats;
 using VortexArena.Formats.Vfs;
 using VortexArena.Formats.Vmap;
 
@@ -437,7 +437,7 @@ public sealed class DecorLightingPreviewConfig
             float energy = Math.Clamp(effIntensity * kindEnergyScale, 0.05f, 12f);
             float priorityScore = kindPriority * effIntensity * MathF.Sqrt(MathF.Max(16f, range));
 
-            candidates.Add(new DecorPreviewLight
+            if (src.SourceKind != DecorLightSourceKind.Liquid) candidates.Add(new DecorPreviewLight
             {
                 LightId = src.LightId,
                 SourcePieceId = src.SourcePieceId,
@@ -1089,19 +1089,19 @@ public static class DecorSurfaceSkinBuilder
                 foreach (var grid in VmapGeometryBuilder.BuildSurfaces(one))
                 {
                     int first = result.VerticesQuake.Count;
-                    int steps = VmapGeometryBuilder.DefaultPatchSubdivisions;
-                    int stride = steps + 1;
+                    var (across, down) = VmapGeometryBuilder.PatchSteps(patch);
+                    int stride = across + 1, tileSize = stride * (down + 1);
                     int cols = patch.Width / 2, rows = patch.Height / 2;
                     for (int i = 0; i < grid.Positions.Count; i++)
                     {
-                        int tile = i / (stride * stride);
+                        int tile = i / tileSize;
                         result.VerticesQuake.Add(grid.Positions[i] + grid.Normals[i] * offset);
                         result.NormalsQuake.Add(grid.Normals[i]);
                         result.Uv1.Add(grid.Uvs[i]);
                         result.Uv2.Add(surface.MaskProjection.IsValid
                             ? Vector2.Clamp(surface.MaskProjection.Evaluate(grid.Positions[i]), Vector2.Zero, Vector2.One)
-                            : new Vector2((tile % cols + i % stride / (float)steps) / cols,
-                            (tile / cols + i / stride % stride / (float)steps) / rows));
+                            : new Vector2((tile % cols + i % stride / (float)across) / cols,
+                            (tile / cols + i % tileSize / stride / (float)down) / rows));
                     }
                     foreach (int index in grid.Indices) result.Indices.Add(first + index);
                 }
@@ -1245,6 +1245,40 @@ public readonly record struct DecorPiecePickHit(
     float Distance,
     Vector3 HitPosQuake,
     Vector3 HitNormalQuake);
+
+/// <summary>The bounds of all pieces packed together, to find the few near a ray without visiting every piece.</summary>
+public sealed class DecorPieceBounds
+{
+    private readonly IReadOnlyList<DecorSolvedPiece> _pieces;
+    private readonly (Vector3 Middle, float Radius)[] _balls;
+
+    public DecorPieceBounds(IReadOnlyList<DecorSolvedPiece> pieces)
+    {
+        _pieces = pieces;
+        _balls = new (Vector3, float)[pieces.Count];
+        for (int i = 0; i < _balls.Length; i++)
+            _balls[i] = ((pieces[i].BoundsMin + pieces[i].BoundsMax) / 2, Vector3.Distance(pieces[i].BoundsMin, pieces[i].BoundsMax) / 2 + 1);
+    }
+
+    /// <summary>
+    /// Fills <paramref name="near"/> with every piece that a ray could hit within <paramref name="reach"/>, and with those
+    /// it misses by less than <paramref name="slope"/> times the distance.
+    /// </summary>
+    public void NearRay(Vector3 origin, Vector3 direction, float reach, float slope, List<DecorSolvedPiece> near)
+    {
+        near.Clear();
+        var dir = Vector3.Normalize(direction);
+        for (int i = 0; i < _balls.Length; i++)
+        {
+            var (middle, radius) = _balls[i];
+            var to = middle - origin;
+            float along = Vector3.Dot(to, dir);
+            if (along < -radius || along > reach + radius) continue;
+            float wide = radius + slope * (MathF.Max(along, 0) + radius);
+            if (to.LengthSquared() - along * along <= wide * wide) near.Add(_pieces[i]);
+        }
+    }
+}
 
 /// <summary>Exact AABB + Möller–Trumbore ray-triangle picker over solved decoration pieces.</summary>
 public static class DecorPiecePicker
@@ -1435,7 +1469,7 @@ public static class DecorCacheHelper
         DecorRecipeState? recipe,
         IReadOnlyList<DecorCorrection>? corrections = null)
     {
-        using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        using var hasher = new BufferedHash();
 
         DecorRecipeState r = recipe ?? new DecorRecipeState();
         DecorDeterministicHash.WriteString(hasher, r.ThemeId);
@@ -1450,6 +1484,8 @@ public static class DecorCacheHelper
         DecorDeterministicHash.WriteBool(hasher, r.KeepItems);
         DecorDeterministicHash.WriteBool(hasher, r.KeepCustomTextures);
         DecorDeterministicHash.WriteBool(hasher, r.KeepCustomLights);
+        DecorDeterministicHash.WriteInt(hasher, (int)r.Districts);
+        DecorDeterministicHash.WriteFloat(hasher, r.TeamColours);
 
         // Room overrides (sorted canonically by RoomKey)
         DecorRoomOverride[] sortedRooms = r.RoomOverrides
@@ -1494,6 +1530,7 @@ public static class DecorCacheHelper
             DecorDeterministicHash.WriteString(hasher, po.PieceId);
             DecorDeterministicHash.WriteBool(hasher, po.Pinned);
             DecorDeterministicHash.WriteBool(hasher, po.Removed);
+            if (po.BecameBrushes) DecorDeterministicHash.WriteBool(hasher, true);
             DecorDeterministicHash.WriteString(hasher, po.SwapModuleOrPropId);
             DecorDeterministicHash.WriteVec3(hasher, po.NudgeOffset);
             DecorDeterministicHash.WriteFloat(hasher, po.YawOffsetDeg);
@@ -1535,7 +1572,34 @@ public static class DecorCacheHelper
             DecorDeterministicHash.WriteInt(hasher, 0);
         }
 
+        WriteHandPlacement(hasher, r);
         return Convert.ToHexString(hasher.GetHashAndReset()).ToLowerInvariant();
+    }
+
+    // Written only when there is something, so recipes without hand placement keep the hash they were cached under.
+    internal static void WriteHandPlacement(BufferedHash hasher, DecorRecipeState r)
+    {
+        foreach (DecorPieceOverride po in r.PieceOverrides
+            .Where(static x => x is not null && (x.MovedTo is not null || x.Scale != 1f))
+            .OrderBy(static x => x.PieceId, StringComparer.Ordinal))
+        {
+            DecorDeterministicHash.WriteString(hasher, po.PieceId);
+            DecorDeterministicHash.WriteBool(hasher, po.MovedTo.HasValue);
+            DecorDeterministicHash.WriteVec3(hasher, po.MovedTo ?? default);
+            DecorDeterministicHash.WriteVec3(hasher, po.MovedNormal);
+            DecorDeterministicHash.WriteFloat(hasher, po.Scale);
+        }
+        foreach (DecorPlacedPiece pp in r.PlacedPieces)
+        {
+            DecorDeterministicHash.WriteString(hasher, pp.Id);
+            DecorDeterministicHash.WriteString(hasher, pp.KitId);
+            DecorDeterministicHash.WriteVec3(hasher, pp.Position);
+            DecorDeterministicHash.WriteVec3(hasher, pp.Normal);
+            DecorDeterministicHash.WriteFloat(hasher, pp.YawDeg);
+            DecorDeterministicHash.WriteFloat(hasher, pp.Scale);
+            DecorDeterministicHash.WriteInt(hasher, pp.Seed);
+            WriteNullableFloat(hasher, pp.LightIntensity);
+        }
     }
 
     /// <summary>
@@ -1544,7 +1608,7 @@ public static class DecorCacheHelper
     /// </summary>
     public static string ComputeCacheRecipeHash(string recipeFingerprint, string themeContentHash)
     {
-        using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        using var hasher = new BufferedHash();
         DecorDeterministicHash.WriteInt(hasher, DecorCacheCodec.FormatVersion);
         DecorDeterministicHash.WriteString(hasher, recipeFingerprint ?? string.Empty);
         DecorDeterministicHash.WriteString(hasher, themeContentHash ?? string.Empty);
@@ -1776,14 +1840,14 @@ public static class DecorCacheHelper
         return true;
     }
 
-    private static void WriteNullableInt(IncrementalHash hasher, int? v)
+    private static void WriteNullableInt(BufferedHash hasher, int? v)
     {
         DecorDeterministicHash.WriteBool(hasher, v.HasValue);
         if (v.HasValue)
             DecorDeterministicHash.WriteInt(hasher, v.Value);
     }
 
-    private static void WriteNullableFloat(IncrementalHash hasher, float? v)
+    private static void WriteNullableFloat(BufferedHash hasher, float? v)
     {
         DecorDeterministicHash.WriteBool(hasher, v.HasValue);
         if (v.HasValue)

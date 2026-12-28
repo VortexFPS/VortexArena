@@ -1,5 +1,6 @@
 using System.Runtime.CompilerServices;
 using System.Numerics;
+using System.Threading;
 using VortexArena.Formats.Iqm;
 using VortexArena.Common.Math;
 
@@ -65,7 +66,7 @@ public sealed class IqmSkeletalModel : ISkeletalModel
         if (_cache.Frames.Length == 0)
             return _cache.Bind;
         int f = frame < 0 ? 0 : (frame >= _cache.Frames.Length ? _cache.Frames.Length - 1 : frame);
-        BoneMatrix[]? arr = _cache.Frames[f];
+        BoneMatrix[]? arr = Volatile.Read(ref _cache.Frames[f]);
         if (arr is not null)
             return arr;
         IqmBonePose[] poses = _iqm.Frames[f].Bones;
@@ -79,7 +80,7 @@ public sealed class IqmSkeletalModel : ISkeletalModel
         }
         for (int b = copy; b < n; b++)
             arr[b] = _cache.Bind[b];
-        _cache.Frames[f] = arr;
+        Volatile.Write(ref _cache.Frames[f], arr);
         return arr;
     }
 
@@ -139,8 +140,12 @@ public sealed class IqmSkeletalModel : ISkeletalModel
         }
 
         internal static IqmBonePose Mix(in IqmBonePose a, in IqmBonePose b, float t)
-            => new(Vector3.Lerp(a.Translate, b.Translate, t), Quaternion.Lerp(a.Rotate, b.Rotate, t),
+        {
+            if (a.Translate == b.Translate && a.Rotate == b.Rotate && a.Scale == b.Scale)
+                return a;
+            return new(Vector3.Lerp(a.Translate, b.Translate, t), Quaternion.Lerp(a.Rotate, b.Rotate, t),
                 Vector3.Lerp(a.Scale, b.Scale, t));
+        }
     }
 
     private IqmBonePose[] Poses(int frame) => FrameCount == 0 ? _cache.Rest

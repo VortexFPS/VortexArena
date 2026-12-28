@@ -32,6 +32,31 @@ public enum LogLevel
 }
 
 /// <summary>
+/// Which part of the game a console line comes from, so the in-game console can show one kind at a time. Most
+/// call sites do not say: the console works it out from the level and the <c>[Tag]</c> at the start of the line.
+/// </summary>
+public enum ConsoleChannel
+{
+    /// <summary>Everything that fits none of the others, command replies included.</summary>
+    System,
+
+    /// <summary>What players say.</summary>
+    Chat,
+
+    /// <summary>Connections, transport, server browser, rcon.</summary>
+    Net,
+
+    /// <summary>Frame profiler, hitches, benchmarks.</summary>
+    Perf,
+
+    /// <summary>Warnings and errors, whatever they are about.</summary>
+    Errors,
+
+    /// <summary>Legacy compatibility mode: stock Xonotic servers and their client program.</summary>
+    Legacy,
+}
+
+/// <summary>
 /// Thrown by <see cref="Log.Fatal"/> after the message is logged — the C# successor to QuakeC's
 /// <c>error()</c> builtin (which prints then aborts the program). Catchable so a host/test can decide
 /// whether a fatal gameplay invariant should tear down the match or just the current operation.
@@ -56,8 +81,21 @@ public readonly struct LogEntry
     public readonly int Line;
     public readonly string Member;
 
-    public LogEntry(LogLevel level, string message, string program, string file, int line, string member)
+    /// <summary>The channel the call site named, or null when the console is to work it out.</summary>
+    public readonly ConsoleChannel? Channel;
+
+    /// <summary>When the call was made (UTC).</summary>
+    public readonly DateTime TimeUtc;
+
+    /// <summary>Position in the log, counting from 1. Later entries have higher numbers.</summary>
+    public readonly long Sequence;
+
+    public LogEntry(LogLevel level, string message, string program, string file, int line, string member,
+        ConsoleChannel? channel = null, DateTime timeUtc = default, long sequence = 0)
     {
+        Channel = channel;
+        TimeUtc = timeUtc;
+        Sequence = sequence;
         Level = level;
         Message = message ?? "";
         Program = program ?? "";
@@ -116,6 +154,7 @@ public static class Log
     private static readonly LogEntry[] BufferRing = new LogEntry[BufferCapacity];
     private static int BufferStart;   // index of the OLDEST entry once the ring has wrapped
     private static int BufferCount;   // number of valid entries (≤ BufferCapacity)
+    private static long BufferSequence; // LogEntry.Sequence of the newest entry; never reset
 
     /// <summary>
     /// The program tag in the header (QC <c>PROGNAME</c>: SVQC/CSQC/MENUQC). The host sets it once at boot —
@@ -227,6 +266,38 @@ public static class Log
         [CallerFilePath] string file = "", [CallerLineNumber] int line = 0, [CallerMemberName] string member = "")
         => Emit(LogLevel.Help, message, file, line, member);
 
+    // ---- the same, for call sites that know their console channel ----
+
+    /// <summary><see cref="Severe(string, string, int, string)"/>, naming the console channel the line belongs to.</summary>
+    public static void Severe(string message, ConsoleChannel channel,
+        [CallerFilePath] string file = "", [CallerLineNumber] int line = 0, [CallerMemberName] string member = "")
+        => Emit(LogLevel.Severe, message, file, line, member, channel);
+
+    /// <summary><see cref="Warn(string, string, int, string)"/>, naming the console channel the line belongs to.</summary>
+    public static void Warn(string message, ConsoleChannel channel,
+        [CallerFilePath] string file = "", [CallerLineNumber] int line = 0, [CallerMemberName] string member = "")
+        => Emit(LogLevel.Warn, message, file, line, member, channel);
+
+    /// <summary><see cref="Info(string, string, int, string)"/>, naming the console channel the line belongs to.</summary>
+    public static void Info(string message, ConsoleChannel channel,
+        [CallerFilePath] string file = "", [CallerLineNumber] int line = 0, [CallerMemberName] string member = "")
+        => Emit(LogLevel.Info, message, file, line, member, channel);
+
+    /// <summary><see cref="Trace(string, string, int, string)"/>, naming the console channel the line belongs to.</summary>
+    public static void Trace(string message, ConsoleChannel channel,
+        [CallerFilePath] string file = "", [CallerLineNumber] int line = 0, [CallerMemberName] string member = "")
+        => Emit(LogLevel.Trace, message, file, line, member, channel);
+
+    /// <summary><see cref="Debug(string, string, int, string)"/>, naming the console channel the line belongs to.</summary>
+    public static void Debug(string message, ConsoleChannel channel,
+        [CallerFilePath] string file = "", [CallerLineNumber] int line = 0, [CallerMemberName] string member = "")
+        => Emit(LogLevel.Debug, message, file, line, member, channel);
+
+    /// <summary><see cref="Help(string, string, int, string)"/>, naming the console channel the line belongs to.</summary>
+    public static void Help(string message, ConsoleChannel channel,
+        [CallerFilePath] string file = "", [CallerLineNumber] int line = 0, [CallerMemberName] string member = "")
+        => Emit(LogLevel.Help, message, file, line, member, channel);
+
     // ============================================================================ the core (QC _LOG)
 
     /// <summary>
@@ -236,7 +307,8 @@ public static class Log
     /// <c>developer</c>) so the in-game console can scroll back through Trace/Debug calls that were filtered
     /// out at the live sink — `set developer 1` reveals them retroactively.
     /// </summary>
-    private static void Emit(LogLevel level, string message, string file, int line, string member)
+    private static void Emit(LogLevel level, string message, string file, int line, string member,
+        ConsoleChannel? channel = null)
     {
         message ??= "";
         int dev = DeveloperLevel();
@@ -244,7 +316,7 @@ public static class Log
         // Record the RAW entry in the buffer ALWAYS, regardless of `developer`. The in-game console re-renders
         // these per its current level, so a Trace captured at developer 0 still appears when the user opens
         // developer 1+.
-        RecordBuffer(new LogEntry(level, message, Program, file, line, member));
+        RecordBuffer(level, message, file, line, member, channel);
 
         Action<LogLevel, string>? sink = Sink;
         if (sink is null)
@@ -296,10 +368,13 @@ public static class Log
         _ => true,
     };
 
-    private static void RecordBuffer(LogEntry entry)
+    private static void RecordBuffer(LogLevel level, string message, string file, int line, string member,
+        ConsoleChannel? channel)
     {
+        LogEntry entry;
         lock (BufferLock)
         {
+            entry = new LogEntry(level, message, Program, file, line, member, channel, DateTime.UtcNow, ++BufferSequence);
             if (BufferCount < BufferCapacity)
             {
                 BufferRing[(BufferStart + BufferCount) % BufferCapacity] = entry;
@@ -406,10 +481,24 @@ public static class Log
         if (tint != null)
             sb.Append("[color=").Append(tint).Append(']');
 
-        bool spanOpen = false;          // a ^-code colour span currently open inside the level tint
+        string? activeSpan = null;      // active ^-code colour span inside the level tint (reopened across newlines)
         for (int i = 0; i < line.Length; i++)
         {
             char c = line[i];
+            if (c == '\r' && i + 1 < line.Length && line[i + 1] == '\n')
+                continue;               // normalize CRLF to LF before closing/reopening color tags per paragraph
+            if (c == '\n')
+            {
+                // Keep every paragraph's [color] tags self-contained across line breaks so Godot 4.6.x
+                // RichTextLabel.RemoveParagraph(0) never has to reparent nested items out of a deleted
+                // cross-paragraph ItemColor (an upstream _remove_frame/subitems.clear bug that leaks Item RIDs).
+                if (activeSpan != null) sb.Append("[/color]");
+                if (tint != null) sb.Append("[/color]");
+                sb.Append('\n');
+                if (tint != null) sb.Append("[color=").Append(tint).Append(']');
+                if (activeSpan != null) sb.Append("[color=").Append(activeSpan).Append(']');
+                continue;
+            }
             if (c == '^' && i + 1 < line.Length)
             {
                 char n = line[i + 1];
@@ -417,8 +506,8 @@ public static class Log
                 string? span = QuakeColorToBBCode(n, line, i, out int extra);
                 if (span != null)
                 {
-                    if (spanOpen) { sb.Append("[/color]"); spanOpen = false; }
-                    if (span.Length > 0) { sb.Append("[color=").Append(span).Append(']'); spanOpen = true; }
+                    if (activeSpan != null) { sb.Append("[/color]"); activeSpan = null; }
+                    if (span.Length > 0) { sb.Append("[color=").Append(span).Append(']'); activeSpan = span; }
                     i += extra;
                     continue;
                 }
@@ -428,8 +517,72 @@ public static class Log
             sb.Append(c);
         }
 
-        if (spanOpen) sb.Append("[/color]");
+        if (activeSpan != null) sb.Append("[/color]");
         if (tint != null) sb.Append("[/color]");
+        return sb.ToString();
+    }
+
+    /// <summary>
+    /// Ensure every <c>[color=...]</c> tag in <paramref name="bbcode"/> is balanced within its own paragraph
+    /// (closed before every <c>\n</c>, reopened on the next line, closed at end-of-string, and stray
+    /// <c>[/color]</c> tags dropped). Guards Godot 4.6.x <c>RichTextLabel.RemoveParagraph(0)</c> against
+    /// upstream <c>RichTextLabel::Item</c> RID leaks when any <c>ItemColor</c> spans across paragraphs.
+    /// </summary>
+    public static string BalanceColorTagsPerLine(string bbcode)
+    {
+        if (string.IsNullOrEmpty(bbcode))
+            return "";
+        const string openPrefix = "[color=";
+        const string closeTag = "[/color]";
+        if (!bbcode.Contains(openPrefix, StringComparison.Ordinal)
+            && !bbcode.Contains(closeTag, StringComparison.Ordinal))
+            return bbcode;
+
+        var openStack = new List<string>(4);
+        var sb = new StringBuilder(bbcode.Length + 16);
+        for (int i = 0; i < bbcode.Length; i++)
+        {
+            char c = bbcode[i];
+            if (c == '\r' && i + 1 < bbcode.Length && bbcode[i + 1] == '\n')
+                continue;
+            if (c == '\n')
+            {
+                for (int k = openStack.Count - 1; k >= 0; k--)
+                    sb.Append(closeTag);
+                sb.Append('\n');
+                for (int k = 0; k < openStack.Count; k++)
+                    sb.Append(openStack[k]);
+                continue;
+            }
+            if (c == '[')
+            {
+                if (bbcode.AsSpan(i).StartsWith(closeTag, StringComparison.Ordinal))
+                {
+                    if (openStack.Count > 0)
+                    {
+                        openStack.RemoveAt(openStack.Count - 1);
+                        sb.Append(closeTag);
+                    }
+                    i += closeTag.Length - 1;
+                    continue;
+                }
+                if (bbcode.AsSpan(i).StartsWith(openPrefix, StringComparison.Ordinal))
+                {
+                    int end = bbcode.IndexOf(']', i + openPrefix.Length);
+                    if (end > i && bbcode.AsSpan(i + 1, end - i - 1).IndexOfAny('[', '\n', '\r') < 0)
+                    {
+                        string tag = bbcode.Substring(i, end - i + 1);
+                        openStack.Add(tag);
+                        sb.Append(tag);
+                        i = end;
+                        continue;
+                    }
+                }
+            }
+            sb.Append(c);
+        }
+        for (int k = openStack.Count - 1; k >= 0; k--)
+            sb.Append(closeTag);
         return sb.ToString();
     }
 

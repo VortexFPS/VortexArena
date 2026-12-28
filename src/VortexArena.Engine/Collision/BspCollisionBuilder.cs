@@ -114,7 +114,12 @@ public sealed class BspCollisionOptions
 public static class BspCollisionBuilder
 {
     /// <summary>An inline <c>"*N"</c> brush model: its name, world-space bounds, and model-local clip brushes.</summary>
-    public readonly record struct Submodel(string Name, Vector3 Mins, Vector3 Maxs, Brush[] Brushes);
+    public readonly record struct Submodel(string Name, Vector3 Mins, Vector3 Maxs, Brush[] Brushes)
+    {
+        /// <summary>The model's drawn faces, for the <c>getsurface*</c> builtins. Null when another step attaches them,
+        /// as <see cref="BspSurfaceBuilder"/> does for a compiled map.</summary>
+        public List<ModelSurface>? Surfaces { get; init; }
+    }
 
     /// <summary>The product of <see cref="Build"/>: the static collision world + the inline brush models.</summary>
     public sealed class Result
@@ -231,9 +236,25 @@ public static class BspCollisionBuilder
             }
             else AppendPatchBrushes(bsp, m.FirstFace, m.FaceCount, brushes.Add);
 
-            submodels.Add(modelBounds is not null
-                ? new Submodel($"*{mi}", modelBounds[mi].Mins, modelBounds[mi].Maxs, brushes.ToArray())
-                : new Submodel($"*{mi}", m.Mins, m.Maxs, brushes.ToArray()));
+            Vector3 smMins = modelBounds is not null ? modelBounds[mi].Mins : m.Mins;
+            Vector3 smMaxs = modelBounds is not null ? modelBounds[mi].Maxs : m.Maxs;
+            // Defensive fallback: if a brush-only submodel (e.g. a trigger with numFaces == 0) has degenerate
+            // header bounds in the BSP models lump, derive its bounds from its built brushes so SetModel/AbsMin/AbsMax
+            // and the trigger area grid still cover the volume.
+            if (brushes.Count > 0 && smMins == smMaxs)
+            {
+                Vector3 lo = brushes[0].Mins;
+                Vector3 hi = brushes[0].Maxs;
+                for (int bi = 1; bi < brushes.Count; bi++)
+                {
+                    lo = Vector3.Min(lo, brushes[bi].Mins);
+                    hi = Vector3.Max(hi, brushes[bi].Maxs);
+                }
+                smMins = lo;
+                smMaxs = hi;
+            }
+
+            submodels.Add(new Submodel($"*{mi}", smMins, smMaxs, brushes.ToArray()));
         }
 
         return new Result
@@ -298,6 +319,8 @@ public static class BspCollisionBuilder
                 }
                 def.CollisionBrushes = compacted;
             }
+            if (sm.Surfaces is not null)
+                def.Surfaces = sm.Surfaces;
         }
     }
 

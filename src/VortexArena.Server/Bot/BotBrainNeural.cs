@@ -1388,7 +1388,7 @@ public sealed partial class BotBrain
 
         // ---- 6. deterministic combat fire gate against the FINAL view ----
         bool wantAttack = false, wantAttack2 = false;
-        if (enemy is { IsFreed: false, DeadState: DeadFlag.No } liveEnemy)
+        if (enemy is { IsFreed: false, DeadState: DeadFlag.No } liveEnemy && ShouldAttack(bot, liveEnemy))
         {
             Aim.ArmFireTimer(fireDir, bot.Origin, Skill, now, maxDev);
             ReadWeaponSlotTiming(bot, now, out _, out bool combatSwitchPending);
@@ -1409,7 +1409,7 @@ public sealed partial class BotBrain
                     }
                 }
                 if (ChosenWeapon is { } dw
-                    && dw.BotWantsDetonate(bot, new WeaponSlot(0), Skill, Players(), ShouldAttack))
+                    && dw.BotWantsDetonate(bot, new WeaponSlot(0), Skill, Players(), ShouldAttackDelegate))
                 {
                     wantAttack = false;
                     wantAttack2 = true;

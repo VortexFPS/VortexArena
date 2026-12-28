@@ -24,8 +24,8 @@ namespace VortexArena.Game.Editor.Hud;
 /// </summary>
 public sealed partial class EditorTopBar : EditorHudPanel
 {
-    /// <summary>Logical base height in pixels at <c>cl_editor_hud_scale 1</c>.</summary>
-    public const float BaseHeight = 34f;
+    /// <summary>Logical base height in pixels at <c>cl_editor_hud_scale 1</c> (matching <c>.topbar</c> in <c>mock.css</c>).</summary>
+    public const float BaseHeight = 44f;
 
     private readonly bool _initialized;
 
@@ -44,6 +44,7 @@ public sealed partial class EditorTopBar : EditorHudPanel
     private readonly EditorHudChip _problemsChip;
     private readonly EditorHudChip _coEditorsChip;
     private readonly EditorHudButton _findButton;
+    private readonly EditorHudButton _atmosphereButton;
     private readonly EditorHudButton _settingsButton;
 
     private EditorWorkspace _activeWorkspace = EditorWorkspaceInfo.DefaultWorkspace;
@@ -87,11 +88,11 @@ public sealed partial class EditorTopBar : EditorHudPanel
         Body.SizeFlagsVertical = SizeFlags.ExpandFill;
         Body.AddChild(_row);
 
-        // ---- Left: Workspace segmented tabs ----
+        // ---- Left: Workspace flat full-height tabs (.ws > div) ----
         _tabsRow = new HBoxContainer
         {
             Name = "WorkspaceTabs",
-            SizeFlagsVertical = SizeFlags.ShrinkCenter,
+            SizeFlagsVertical = SizeFlags.ExpandFill,
             MouseFilter = MouseFilterEnum.Ignore,
         };
         _row.AddChild(_tabsRow);
@@ -108,9 +109,10 @@ public sealed partial class EditorTopBar : EditorHudPanel
                 scale: HudScale)
             {
                 Name = $"Tab_{desc.Label}",
+                Role = EditorButtonRole.TopTab,
                 TooltipText = $"{desc.Description} ({desc.Command})",
                 IsActive = ws == _activeWorkspace,
-                SizeFlagsVertical = SizeFlags.ShrinkCenter,
+                SizeFlagsVertical = SizeFlags.ExpandFill,
             };
             btn.SetBoundCommand(desc.Command);
             btn.Pressed += () => WorkspaceRequested?.Invoke(target);
@@ -239,13 +241,14 @@ public sealed partial class EditorTopBar : EditorHudPanel
         _row.AddChild(_coEditorsChip);
 
         _findButton = new EditorHudButton(
-            label: "Find",
+            label: "Find a command",
             icon: EditorIconId.ActionSearch,
             keyHint: null,
             compact: true,
             scale: HudScale)
         {
             Name = "FindButton",
+            Role = EditorButtonRole.Ghost,
             TooltipText = "Find any tool, command, or setting (editor_find)",
             SizeFlagsVertical = SizeFlags.ShrinkCenter,
         };
@@ -253,14 +256,24 @@ public sealed partial class EditorTopBar : EditorHudPanel
         _findButton.Pressed += OnCommandFinderPressed;
         _row.AddChild(_findButton);
 
+        _atmosphereButton = new EditorHudButton("Sky", EditorIconId.SkyWeather, compact: true, scale: HudScale)
+        {
+            Name = "AtmosphereButton",
+            TooltipText = "Sky and weather of this map (editor_atmosphere)",
+            SizeFlagsVertical = SizeFlags.ShrinkCenter,
+        };
+        _atmosphereButton.Pressed += () => CommandSink?.Invoke("editor_atmosphere");
+        _row.AddChild(_atmosphereButton);
+
         _settingsButton = new EditorHudButton(
-            label: null,
+            label: "Editor settings",
             icon: EditorIconId.ActionSettings,
             keyHint: null,
             compact: true,
             scale: HudScale)
         {
             Name = "SettingsButton",
+            Role = EditorButtonRole.Ghost,
             TooltipText = "Editor settings — F10 (editor_settings)",
             SizeFlagsVertical = SizeFlags.ShrinkCenter,
         };
@@ -273,6 +286,9 @@ public sealed partial class EditorTopBar : EditorHudPanel
 
     /// <summary>Console command sink for clickable warning chips (region/hidden/BSP).</summary>
     public Action<string>? CommandSink { get; set; }
+
+    /// <summary>Light the Sky button while its panel is open.</summary>
+    public void SetAtmosphereOpen(bool open) => _atmosphereButton.IsActive = open;
 
     /// <summary>Currently highlighted workspace tab.</summary>
     public EditorWorkspace ActiveWorkspace => _activeWorkspace;
@@ -422,16 +438,16 @@ public sealed partial class EditorTopBar : EditorHudPanel
         OffsetBottom = height;
 
         AddThemeStyleboxOverride(EditorHudStyle.PropPanel, EditorHudStyle.MakeDockedBarBox(topEdge: true, s));
-        SetBodyPadding(EditorHudStyle.Px(6, s), EditorHudStyle.Px(2, s));
+        SetBodyPadding(EditorHudStyle.Px(12, s), 0);
         Body.AddThemeConstantOverride(EditorHudStyle.PropSeparation, 0);
 
-        _row.AddThemeConstantOverride(EditorHudStyle.PropSeparation, EditorHudStyle.Px(5, s));
-        _tabsRow.AddThemeConstantOverride(EditorHudStyle.PropSeparation, EditorHudStyle.Px(2, s));
+        _row.AddThemeConstantOverride(EditorHudStyle.PropSeparation, EditorHudStyle.Px(8, s));
+        _tabsRow.AddThemeConstantOverride(EditorHudStyle.PropSeparation, 0);
 
         foreach (EditorHudButton btn in _tabButtons.Values)
             btn.HudScale = s;
 
-        int dotPx = EditorHudStyle.Px(7, s);
+        int dotPx = EditorHudStyle.Px(8, s);
         _dirtyDot.CustomMinimumSize = new Vector2(dotPx, dotPx);
         var dotBox = new StyleBoxFlat
         {
@@ -450,8 +466,9 @@ public sealed partial class EditorTopBar : EditorHudPanel
         if (EditorHudStyle.BoldFont is { } bold)
             _mapTitleLabel.AddThemeFontOverride(EditorHudStyle.PropFont, bold);
 
-        _leftDivider.CustomMinimumSize = new Vector2(1f, EditorHudStyle.Px(18, s));
+        _leftDivider.CustomMinimumSize = new Vector2(1f, EditorHudStyle.Px(24, s));
 
+        _wipChip.Flat = true;
         _wipChip.HudScale = s;
         _regionChip.HudScale = s;
         _hiddenChip.HudScale = s;
@@ -459,6 +476,7 @@ public sealed partial class EditorTopBar : EditorHudPanel
         _problemsChip.HudScale = s;
         _coEditorsChip.HudScale = s;
         _findButton.HudScale = s;
+        _atmosphereButton.HudScale = s;
         _settingsButton.HudScale = s;
     }
 

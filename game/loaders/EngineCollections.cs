@@ -4,7 +4,7 @@ using Godot;
 namespace VortexArena.Game.Loaders;
 
 /// <summary>
-/// The only way this project hands a Godot array or dictionary to a mesh or layered-texture upload.
+/// The only way this project hands a Godot array or dictionary to a mesh, layered-texture or rendering-device upload.
 /// </summary>
 /// <remarks>
 /// <para>The generated C# binding passes the engine a collection's native handle without taking a reference
@@ -51,6 +51,27 @@ internal static class EngineCollections
     {
         Error result = texture.Create(format, width, height, depth, useMipmaps, slices);
         GC.KeepAlive(slices);
+        return result;
+    }
+
+    private static readonly Godot.Collections.Array<byte[]> NoData = new();
+
+    /// <summary><see cref="RenderingDevice.TextureCreate"/>, with the bytes in <paramref name="data"/> kept alive
+    /// until the engine returns. Null makes an empty texture.</summary>
+    public static Rid TextureCreateKept(this RenderingDevice device, RDTextureFormat format, RDTextureView view, byte[]? data = null)
+    {
+        Godot.Collections.Array<byte[]> layers = data is null ? NoData : [data];
+        Rid result = device.TextureCreate(format, view, layers);
+        GC.KeepAlive(layers);
+        return result;
+    }
+
+    /// <summary><see cref="RenderingDevice.UniformSetCreate"/>, with <paramref name="uniforms"/> kept alive until
+    /// the engine returns.</summary>
+    public static Rid UniformSetCreateKept(this RenderingDevice device, Godot.Collections.Array<RDUniform> uniforms, Rid shader, uint set)
+    {
+        Rid result = device.UniformSetCreate(uniforms, shader, set);
+        GC.KeepAlive(uniforms);
         return result;
     }
 }

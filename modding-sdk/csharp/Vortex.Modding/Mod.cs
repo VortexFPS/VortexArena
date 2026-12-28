@@ -90,7 +90,7 @@ public static class Fonts
 }
 
 /// <summary>State, logging, assets and messaging.</summary>
-public static unsafe class Mod
+public static unsafe partial class Mod
 {
     public static ScreenState Screen => Read<ScreenState>(1, 0, out _);
     public static LocalPlayerState LocalPlayer => Read<LocalPlayerState>(2, 0, out _);
@@ -168,7 +168,7 @@ public static unsafe class Mod
 /// The per-frame command buffer. Calls here only write into this module's own memory;
 /// <see cref="Flush"/> is the single call that crosses the sandbox boundary.
 /// </summary>
-public static unsafe class Draw
+public static unsafe partial class Draw
 {
     // Native memory rather than a managed array: the pointer handed to the host must not move, and
     // nothing here should give the garbage collector work during a frame.

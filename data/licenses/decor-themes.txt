@@ -3,16 +3,17 @@ Provenance, Licensing, and CC0 Override Guide for Procedural Decoration Themes
 
 Scope
 -----
-This file covers the 21 shipped procedural decoration theme packs under:
+This file covers the 41 shipped procedural decoration theme packs under:
 
   data/decor/themes/*.vtheme
 
 The inventory includes six core packs (including the greybox), twelve classic
-arena styles and three architectural styles. All use the same asset policy under
+arena styles, three architectural styles and twenty further styles from marble
+forums to mushroom groves. All use the same asset policy under
 planning decision O3-A ("use existing textures from the game as appropriate, with
 colour grading and layered blending, and allow clean CC0 material overrides").
 
-All 21 `.vtheme` files are strictly data-only declarative text documents containing
+All 41 `.vtheme` files are strictly data-only declarative text documents containing
 zero executable code. The `.vtheme` files themselves are authored for Vortex Arena
 and licensed under the repository licence (see `COPYING` at the repository root).
 
@@ -32,7 +33,7 @@ additional gradients and porosity from the detail maps in DecorRelief.cs.
 1. Shipped Texture & Skybox Provenance (`AssetSource: ShippedOnly`)
 -------------------------------------------------------------------
 Every diffuse base texture, weathering/overgrowth overlay texture, and skybox
-referenced by the 21 shipped `.vtheme` packs resolves directly to existing assets
+referenced by the 41 shipped `.vtheme` packs resolves directly to existing assets
 bundled in Vortex Arena's shipped `data/maps/shared.pk3` archive:
 
   - Diffuse & channel textures: `dds/textures/<set>/...` (and optional `_norm`,
@@ -45,7 +46,7 @@ Vortex Arena's upstream Xonotic content distribution — see `COPYING.xonotic`,
 notices inside `shared.pk3` (`textures/phillipk1x/_readme.txt`,
 `textures/phillipk2x/_readme.txt`, shader headers in `scripts/skies_*.shader`, etc.).
 
-No third-party bitmaps are duplicated or re-baked for the 21 shipped themes. Instead,
+No third-party bitmaps are duplicated or re-baked for the 41 shipped themes. Instead,
 distinct visual identities and per-variant moods are generated non-destructively at
 runtime via:
 
@@ -63,9 +64,9 @@ runtime via:
      foliage clusters) that strictly preserves map collision (`keep_collision true`).
 
 
-2. Shipped 21-Theme Inventory
+2. Shipped 41-Theme Inventory
 -----------------------------
-Additional architectural styles (20 active themes plus the greybox option):
+Additional architectural styles (40 active themes plus the greybox option):
   tideglass        Tideglass          Steampunk   Variants: lagoon, abyss, salvage
                    Sets: decals, exx, facility114x, glassx, metaltechx, phillipk1x, proceduralx, solarpanel, stein1x, techpanelx, terrain01x, trak4x, trak5x, trak6x
   canopy_lab       Canopy Lab         Organic     Variants: sprout, orchid, quarantine
@@ -112,6 +113,56 @@ Classic Arena-FPS Packs (D19, colour-graded & layered shipped art; CC0 override-
                    Sets: narmorx, trak4x, stein1x, terrain01x, exx, glassx
   deco_tower       Deco Tower         Steampunk   Variants: gilded, noir, emerald
                    Sets: stein1x, proceduralx, metaltechx, exx, trak5x, glassx, terrain01x
+
+The second twenty (colour-graded & layered shipped art; every style also has the colour schemes below):
+  marble_forum     Marble Forum       Ancient     Variants: marble, dusk, overgrown
+                   Sets: stein1x, terrain01x, trak4x, glassx, metaltechx, facility114x
+  dragon_court     Dragon Court       Ancient     Variants: vermilion, moonlit, mist
+                   Sets: stein1x, terrain01x, narmorx, trak4x, glassx, exx
+  azulejo_court    Azulejo Court      Ancient     Variants: glazed, moonlit, worn
+                   Sets: phillipk1x, proceduralx, terrain01x, stein1x, trak4x, exx, trak5x, solarpanel, glassx, techpanelx, trak6x
+  longhall         Longhall           Medieval    Variants: firelit, dusk, overgrown
+                   Sets: narmorx, terrain01x, stein1x, trak4x, glassx, exx
+  adobe_pueblo     Adobe Pueblo       Ancient     Variants: high_desert, dusk, moonlit
+                   Sets: phillipk2x, terrain01x, stein1x, trak4x, narmorx, glassx, metaltechx, facility114x
+  velvet_opera     Velvet Opera       Gothic      Variants: opening_night, moonlit, worn
+                   Sets: stein1x, proceduralx, metaltechx, trak4x, glassx, exx, trak5x
+  grand_library    Grand Library      Steampunk   Variants: reading_hours, dusk, moonlit
+                   Sets: narmorx, proceduralx, terrain01x, metaltechx, stein1x, trak4x, glassx, exx, trak5x
+  cloud_monastery  Cloud Monastery    Ancient     Variants: above_the_clouds, dusk, mist
+                   Sets: stein1x, terrain01x, narmorx, trak4x, glassx, exx
+  ossuary          Ossuary            Gothic      Variants: candlelit, moonlit, worn
+                   Sets: stein1x, terrain01x, narmorx, glassx, exx
+  modernist_gallery Modernist Gallery Minimal     Variants: opening, dusk, starlit
+                   Sets: trak4x, facility114x, proceduralx, glassx, metaltechx, ex2x
+  atomic_age       Atomic Age         SciFi       Variants: tomorrow, dusk, starlit
+                   Sets: stein1x, exx, facility114x, trak4x, metaltechx, solarpanel, glassx, screens
+  sunset_arcade    Sunset Arcade      Cyber       Variants: golden_hour, moonlit, starlit
+                   Sets: stein1x, techpanelx, trak4x, terrain01x, facility114invx, exx, ex2x, narmorx, glassx, screens
+  sugarworks       Sugarworks         Minimal     Variants: freshly_glazed, dusk, starlit
+                   Sets: stein1x, metaltechx, trak4x, glassx, exx, trak5x
+  polar_station    Polar Station      SciFi       Variants: midday_sun, moonlit, mist
+                   Sets: facility114x, exx, terrain01x, techpanelx, trak6x, glassx, phillipk2x
+  reactor_core     Reactor Core       Industrial  Variants: criticality, moonlit, worn
+                   Sets: trak5x, exx, terrain01x, ex2x, decals, trak4x, narmorx, metaltechx, phillipk1x, trak6x
+  ironclad         Ironclad           Industrial  Variants: under_steam, dusk, mist
+                   Sets: narmorx, trak4x, terrain01x, stein1x, decals, exx, trak5x, trak7x
+  observatory      Observatory        Steampunk   Variants: first_light, starlit, dusk
+                   Sets: stein1x, proceduralx, metaltechx, trak4x, glassx, exx, trak5x
+  crystal_hollow   Crystal Hollow     Organic     Variants: resonance, starlit, mist
+                   Sets: stein1x, terrain01x, exx, trak4x, narmorx, glassx, liquids_slime
+  coral_grotto     Coral Grotto       Organic     Variants: low_tide, moonlit, mist
+                   Sets: trak4x, exomorphx, stein1x, terrain01x, glassx
+  mycelium_grove   Mycelium Grove     Organic     Variants: spore_fall, starlit, mist
+                   Sets: trak4x, exx, terrain01x, trak5x, narmorx, stein1x, trak6x, exomorphx, techpanelx, facility114x, glassx
+
+Colour schemes: the same style in other paint. They use no assets of their own.
+  ivory_gilt (Ivory and Gilt), malachite (Malachite), ultramarine (Ultramarine), graphite (Graphite),
+  rosso (Rosso), ice_slate (Ice and Slate), ember_ash (Ember and Ash), sage_linen (Sage and Linen),
+  amethyst (Amethyst), terracotta (Turquoise and Terracotta), blossom (Blossom), desert (Desert Indigo),
+  signal (Signal Orange), synthwave (Magenta and Teal), patina (Patina), ink (Alabaster and Ink),
+  sherbet (Sherbet), lagoon_sand (Lagoon and Sand)
+Every style except the greybox option offers five of them after its own three variants.
 
 
 3. Optional CC0 Material Library Override Guide (Decision O3-A)

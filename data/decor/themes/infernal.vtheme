@@ -500,11 +500,276 @@ theme "infernal" {
     }
   }
 
+  variant "rosso" {
+    display_name "Rosso"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 0.95
+      brightness 1.409
+    }
+    dirt_bias 1.2
+    wear_bias 1.25
+    greenery_bias 0
+    light_warmth 0.48
+    brightness 1.28
+    sun_color 0.95 0.716 0.594
+    sun_direction 0.6 -0.25 0.76
+    ambient_color 0.259 0.259 0.295
+    fog_color 0.18 0.06 0.03
+    fog_density 0.0008
+    sky "textures/skies/distant_sunset"
+    paint "altar" {
+      wall 0.21 0.1 0.075
+      dado 0.036 0.03 0.03
+      frame 0.4 0.35 0.28
+      metal 0.5 0.29 0.09
+      accent 0.55 0.07 0.02
+      light 0.98 0.87 0.72
+      floor 0.13 0.115 0.105
+      tile 0.08 0.04 0.034
+    }
+    paint "gate" {
+      wall 0.34 0.034 0.024
+      dado 0.05 0.026 0.024
+      frame 0.55 0.48 0.37
+      metal 0.6 0.33 0.08
+      accent 0.6 0.36 0.07
+      light 1.02 0.92 0.77
+      floor 0.26 0.21 0.155
+      tile 0.1 0.028 0.022
+    }
+    paint "ossuary" {
+      wall 0.55 0.46 0.33
+      dado 0.19 0.026 0.018
+      frame 0.46 0.4 0.31
+      metal 0.56 0.32 0.09
+      accent 0.38 0.03 0.02
+      light 1.04 0.94 0.79
+      floor 0.31 0.26 0.19
+      tile 0.13 0.045 0.035
+    }
+  }
+
+  variant "ember_ash" {
+    display_name "Ember and Ash"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 0.95
+      brightness 1.409
+    }
+    dirt_bias 1.2
+    wear_bias 1.25
+    greenery_bias 0
+    light_warmth 0.48
+    brightness 1.28
+    sun_color 0.95 0.716 0.594
+    sun_direction 0.6 -0.25 0.76
+    ambient_color 0.259 0.259 0.295
+    fog_color 0.18 0.06 0.03
+    fog_density 0.0008
+    sky "textures/skies/distant_sunset"
+    paint "altar" {
+      wall 0.4 0.345 0.29
+      dado 0.05 0.04 0.037
+      frame 0.1 0.09 0.085
+      metal 0.44 0.23 0.08
+      accent 0.6 0.11 0.015
+      light 1.04 0.9 0.72
+      floor 0.2 0.175 0.155
+      tile 0.09 0.07 0.062
+    }
+    paint "gate" {
+      wall 0.19 0.16 0.145
+      dado 0.035 0.029 0.027
+      frame 0.09 0.08 0.076
+      metal 0.42 0.2 0.06
+      accent 0.75 0.2 0.015
+      light 1.04 0.85 0.62
+      floor 0.095 0.084 0.08
+      tile 0.062 0.055 0.053
+    }
+    paint "ossuary" {
+      wall 0.36 0.135 0.05
+      dado 0.042 0.03 0.027
+      frame 0.12 0.105 0.1
+      metal 0.46 0.22 0.06
+      accent 0.78 0.36 0.03
+      light 1.02 0.86 0.66
+      floor 0.13 0.11 0.1
+      tile 0.07 0.052 0.046
+    }
+  }
+
+  variant "amethyst" {
+    display_name "Amethyst"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 0.95
+      brightness 1.409
+    }
+    dirt_bias 1.2
+    wear_bias 1.25
+    greenery_bias 0
+    light_warmth 0.48
+    brightness 1.28
+    sun_color 0.95 0.716 0.594
+    sun_direction 0.6 -0.25 0.76
+    ambient_color 0.259 0.259 0.295
+    fog_color 0.18 0.06 0.03
+    fog_density 0.0008
+    sky "textures/skies/distant_sunset"
+    paint "altar" {
+      wall 0.09 0.09 0.17
+      dado 0.022 0.022 0.042
+      frame 0.42 0.4 0.46
+      metal 0.5 0.44 0.5
+      accent 0.08 0.5 0.52
+      light 0.86 0.92 1.2
+      floor 0.09 0.088 0.115
+      tile 0.055 0.05 0.08
+    }
+    paint "gate" {
+      wall 0.2 0.1 0.32
+      dado 0.04 0.024 0.068
+      frame 0.54 0.51 0.54
+      metal 0.62 0.4 0.18
+      accent 0.62 0.42 0.12
+      light 0.98 0.92 1.1
+      floor 0.28 0.26 0.29
+      tile 0.075 0.045 0.11
+    }
+    paint "ossuary" {
+      wall 0.5 0.46 0.51
+      dado 0.11 0.05 0.18
+      frame 0.36 0.33 0.38
+      metal 0.56 0.4 0.24
+      accent 0.3 0.07 0.46
+      light 1 0.96 1.06
+      floor 0.3 0.28 0.31
+      tile 0.11 0.07 0.15
+    }
+  }
+
+  variant "ice_slate" {
+    display_name "Ice and Slate"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 0.95
+      brightness 1.409
+    }
+    dirt_bias 1.2
+    wear_bias 1.25
+    greenery_bias 0
+    light_warmth 0.48
+    brightness 1.28
+    sun_color 0.95 0.716 0.594
+    sun_direction 0.6 -0.25 0.76
+    ambient_color 0.259 0.259 0.295
+    fog_color 0.18 0.06 0.03
+    fog_density 0.0008
+    sky "textures/skies/distant_sunset"
+    paint "altar" {
+      wall 0.34 0.38 0.41
+      dado 0.045 0.055 0.07
+      frame 0.14 0.165 0.19
+      metal 0.46 0.48 0.5
+      accent 0.62 0.2 0.03
+      light 0.93 1 1.08
+      floor 0.14 0.155 0.175
+      tile 0.085 0.1 0.12
+    }
+    paint "gate" {
+      wall 0.5 0.55 0.58
+      dado 0.05 0.085 0.13
+      frame 0.2 0.24 0.28
+      metal 0.42 0.46 0.5
+      accent 0.03 0.3 0.5
+      light 0.88 1 1.14
+      floor 0.2 0.23 0.26
+      tile 0.12 0.15 0.185
+    }
+    paint "ossuary" {
+      wall 0.2 0.32 0.4
+      dado 0.03 0.055 0.085
+      frame 0.52 0.56 0.58
+      metal 0.4 0.45 0.5
+      accent 0.1 0.5 0.58
+      light 0.82 1 1.18
+      floor 0.3 0.34 0.37
+      tile 0.1 0.15 0.19
+    }
+  }
+
+  variant "ink" {
+    display_name "Alabaster and Ink"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 0.95
+      brightness 1.409
+    }
+    dirt_bias 1.2
+    wear_bias 1.25
+    greenery_bias 0
+    light_warmth 0.48
+    brightness 1.28
+    sun_color 0.95 0.716 0.594
+    sun_direction 0.6 -0.25 0.76
+    ambient_color 0.259 0.259 0.295
+    fog_color 0.18 0.06 0.03
+    fog_density 0.0008
+    sky "textures/skies/distant_sunset"
+    paint "altar" {
+      wall 0.36 0.355 0.345
+      dado 0.05 0.05 0.052
+      frame 0.62 0.61 0.59
+      metal 0.4 0.4 0.41
+      accent 0.46 0.03 0.02
+      light 1 1 1
+      floor 0.2 0.198 0.195
+      tile 0.09 0.09 0.092
+    }
+    paint "gate" {
+      wall 0.66 0.65 0.63
+      dado 0.03 0.03 0.032
+      frame 0.56 0.55 0.53
+      metal 0.4 0.4 0.41
+      accent 0.5 0.02 0.015
+      light 1 1 1
+      floor 0.44 0.43 0.415
+      tile 0.03 0.03 0.033
+    }
+    paint "ossuary" {
+      wall 0.05 0.051 0.055
+      dado 0.018 0.018 0.02
+      frame 0.6 0.59 0.57
+      metal 0.5 0.5 0.51
+      accent 0.6 0.59 0.56
+      light 1 1 1.02
+      floor 0.34 0.335 0.325
+      tile 0.04 0.04 0.043
+    }
+  }
+
   ground {
     rock 0.088 0.066 0.06
     soil 0.05 0.045 0.045
     cover 0.45
     grain 0.55
+  }
+
+  water {
+    body 0.04 0.05 0.055
+    clarity 0.55
   }
 
   district "gate" {

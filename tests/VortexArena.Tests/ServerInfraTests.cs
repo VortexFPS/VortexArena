@@ -92,6 +92,26 @@ public class ServerInfraTests
     }
 
     [Fact]
+    public void AHostedMatchGetsThePlayersSettingsItDoesNotHave()
+    {
+        var shared = new CvarService();
+        var server = new CvarService();
+        shared.Register("cl_zoomfactor", "5");
+        shared.Register("cl_gunalign", "3");
+        shared.Register("sv_only_here", "1");
+        shared.Register("cl_secret", "x");
+        shared.MarkPrivate("cl_secret");
+        server.Register("cl_gunalign", "1");
+
+        CvarService.CopyMissingClientSettings(shared, server);
+
+        Assert.Equal(5f, server.GetFloat("cl_zoomfactor"));   // at its default, yet the reader must not guess it
+        Assert.Equal(1f, server.GetFloat("cl_gunalign"));     // what the match loaded itself stays
+        Assert.False(server.Has("sv_only_here"));
+        Assert.False(server.Has("cl_secret"));
+    }
+
+    [Fact]
     public void PrivateWorldBoot_AppliesLaunchOverridesBeforeMutatorsAndCheatPolicy()
     {
         var shared = new CvarService();
@@ -893,6 +913,21 @@ public class ServerInfraTests
         demo.OnMatchEnd();
         Assert.False(demo.Recording);
         Assert.True(stopped);
+    }
+
+    [Fact]
+    public void Demo_AlsoRecordNamesTheMatch()
+    {
+        Cvars.Set("sv_autodemo", "0");
+        var started = new System.Collections.Generic.List<string>();
+        var demo = new DemoControl { StartRecording = started.Add };
+        demo.OnMatchStart("boil", "dm", System.Array.Empty<Player>());
+        Assert.False(demo.Recording);               // neither the server nor the player asked for one
+
+        (demo.AlsoRecord, demo.NameMatch) = (true, map => $"auto/{map}");
+        demo.OnMatchStart("boil", "dm", System.Array.Empty<Player>());
+        Assert.True(demo.Recording);
+        Assert.Equal(new[] { "auto/boil" }, started);
     }
 
     // ===================================================================================== map rotation

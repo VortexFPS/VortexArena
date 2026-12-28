@@ -853,6 +853,39 @@ public class ModOfferFlowTests
     }
 
     [Fact]
+    public void The_File_That_Is_Arriving_Is_Told_With_Its_Place_Among_The_Others()
+    {
+        using ModTempDir dir = new();
+        using Link link = new(Offer(), dir, peerOptions: new ModPeerOptions { UploadBytesPerSecond = 20_000, UploadBurstBytes = 16_384 });
+        link.Pump();
+        Assert.Null(link.Client.DownloadingFile);
+        Assert.Equal(0, link.Client.DownloadingFileNumber);
+        Assert.Equal(0, link.Client.DownloadFileCount);
+
+        link.Client.ResolveConsent(ModConsentDecision.AllowOnce, link.Now);
+        List<string> seen = new();
+        for (int i = 0; i < 10_000 && link.Client.State == ModClientState.Downloading; i++, link.Now += 0.05)
+        {
+            while (link.Client.TryDequeueOutbound(out byte[] up)) link.Peer.HandleFrame(up, link.Now);
+            while (link.Client.State == ModClientState.Downloading && link.Peer.TryDequeueOutbound(link.Now, out byte[] down))
+            {
+                ModArtifact file = link.Client.DownloadingFile!;
+                if (seen.LastOrDefault() != file.Name) seen.Add(file.Name);
+                Assert.Equal(seen.Count, link.Client.DownloadingFileNumber);
+                Assert.Equal(2, link.Client.DownloadFileCount);
+                Assert.InRange(link.Client.DownloadingFileBytes, 0, file.SizeBytes);
+                // The files before this one are complete: the two counts have to agree.
+                Assert.Equal(link.Client.DownloadedBytes, link.Client.DownloadingFileBytes + (seen.Count == 2 ? Module.Length : 0));
+                link.Client.HandleFrame(down, link.Now);
+            }
+        }
+        Assert.Equal(new[] { "client.wasm", "overkill.pk3" }, seen);
+        Assert.Equal(ModClientState.ReadyToLoad, link.Client.State);
+        Assert.Null(link.Client.DownloadingFile);
+        Assert.Equal(0, link.Client.DownloadingFileBytes);
+    }
+
+    [Fact]
     public void Cancel_AbandonsAPromptOrADownload_AndCleansUp()
     {
         using ModTempDir dir = new();

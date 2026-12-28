@@ -105,6 +105,8 @@ public sealed class Keepaway : GameType
         TeamGame = false; // QC: Keepaway is FFA (no GAMETYPE_FLAG_TEAMPLAY). See class remarks.
     }
 
+    public override bool IsHiddenInMenu => true;
+
     /// <summary>The single ball's world entity (QC keepawayball edict), or null (headless).</summary>
     public Entity? BallEntity { get; private set; }
 

@@ -308,7 +308,7 @@ public partial class MultiplayerScreen : MenuScreen, INexposeeDialog
         (string current, string rest) = ServerListInfo.SplitFilter(_filterEdit.Text);
 
         var types = new List<string>();
-        foreach (GameType gt in GameTypes.All)
+        foreach (GameType gt in GameTypes.MenuVisible)
             types.Add(gt.NetName);
         if (types.Count == 0)
             return;

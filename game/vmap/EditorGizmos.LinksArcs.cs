@@ -28,31 +28,58 @@ public sealed partial class EditorGizmos
 
     private VmapDocument? _cachedLinksDoc;
     private int _cachedLinksGeomVersion = -1;
+    private uint _cachedLinksBlockVersion;
+    private bool _cachedLinksBuilt;
+    private bool _cachedArcsBuilt;
     private List<VmapEntityLink> _cachedLinks = new();
     private List<JumpPadArc> _cachedJumpPadArcs = new();
 
-    private void EnsureLinksCache(VmapDocument doc, int geometryVersion)
+    private void EnsureLinksCache(VmapDocument doc, int geometryVersion, bool wantLinks, bool wantArcs)
     {
-        if (ReferenceEquals(doc, _cachedLinksDoc) && geometryVersion == _cachedLinksGeomVersion)
-            return;
-
-        _cachedLinksDoc = doc;
-        _cachedLinksGeomVersion = geometryVersion;
-        _cachedLinks = VmapEntityLinks.ResolveLinks(doc);
-        _cachedJumpPadArcs.Clear();
-
-        foreach (VmapEntity e in doc.Entities)
+        uint blockVersion = doc.Blocks.BlockVersion;
+        if (!ReferenceEquals(doc, _cachedLinksDoc))
         {
-            if (!VmapEntityLinks.IsJumpPad(e))
-                continue;
-            if (VmapEntityLinks.ComputeJumpPadArc(doc, e) is { } arc)
-                _cachedJumpPadArcs.Add(arc);
+            _cachedLinksDoc = doc;
+            _cachedLinksGeomVersion = geometryVersion;
+            _cachedLinksBlockVersion = blockVersion;
+            _cachedLinksBuilt = false;
+            _cachedArcsBuilt = false;
+            // Clear stale arcs/links immediately on document switch so previous-map geometry never bleeds across maps.
+            _cachedLinks = new List<VmapEntityLink>();
+            _cachedJumpPadArcs = new List<JumpPadArc>();
+        }
+        else if (geometryVersion != _cachedLinksGeomVersion || blockVersion != _cachedLinksBlockVersion)
+        {
+            if (geometryVersion != _cachedLinksGeomVersion)
+                _cachedLinksBuilt = false;
+            _cachedLinksGeomVersion = geometryVersion;
+            _cachedLinksBlockVersion = blockVersion;
+            _cachedArcsBuilt = false;
+        }
+
+        if (wantLinks && !_cachedLinksBuilt)
+        {
+            _cachedLinks = VmapEntityLinks.GetCachedLinks(doc, geometryVersion);
+            _cachedLinksBuilt = true;
+        }
+
+        if (wantArcs && !_cachedArcsBuilt)
+        {
+            if (VmapEntityLinks.TryStepCachedJumpPadArcs(doc, geometryVersion, maxMillis: 1.5, out List<JumpPadArc> arcs))
+            {
+                _cachedJumpPadArcs = arcs;
+                _cachedArcsBuilt = true;
+            }
+            else if (arcs.Count > 0)
+            {
+                _cachedJumpPadArcs = arcs;
+            }
         }
     }
 
     private bool DrawEntityLinksAndJumpPads(EditorController c, VmapDocument doc)
     {
-        EnsureLinksCache(doc, c.GeometryVersion);
+        EnsureLinksCache(doc, c.GeometryVersion, c.ShowEntityLinks, c.ShowJumpPadArcs);
 
         NVec3 eye = c.OverlayCenter;
         float range = MathF.Max(c.OverlayRange, 2048f);

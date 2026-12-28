@@ -22,8 +22,8 @@ namespace VortexArena.Game.Editor.Hud;
 /// </summary>
 public sealed partial class EditorOptionBar : EditorHudPanel
 {
-    public const float TopOffsetPx = 50f;
-    public const float BarHeightPx = 34f;
+    public const float TopOffsetPx = 52f;
+    public const float BarHeightPx = 38f;
 
     private readonly Action<string>? _executeCommand;
     private readonly HBoxContainer _row;
@@ -292,12 +292,22 @@ public sealed partial class EditorOptionBar : EditorHudPanel
         };
         group.AddChild(caption);
 
+        var stepperStrip = new HBoxContainer
+        {
+            Name = "StepperStrip",
+            MouseFilter = MouseFilterEnum.Ignore,
+            SizeFlagsVertical = SizeFlags.ShrinkCenter,
+        };
+        stepperStrip.AddThemeConstantOverride(EditorHudStyle.PropSeparation, 0);
+        group.AddChild(stepperStrip);
+
         var decBtn = new EditorHudButton("-", icon: null, keyHint: null, compact: true, scale: HudScale)
         {
             Name = "Dec",
+            SegmentPosition = EditorSegmentPosition.First,
             TooltipText = desc.Tooltip,
         };
-        group.AddChild(decBtn);
+        stepperStrip.AddChild(decBtn);
 
         var valueWell = new PanelContainer
         {
@@ -313,14 +323,15 @@ public sealed partial class EditorOptionBar : EditorHudPanel
             MouseFilter = MouseFilterEnum.Ignore,
         };
         valueWell.AddChild(valueLabel);
-        group.AddChild(valueWell);
+        stepperStrip.AddChild(valueWell);
 
         var incBtn = new EditorHudButton("+", icon: null, keyHint: null, compact: true, scale: HudScale)
         {
             Name = "Inc",
+            SegmentPosition = EditorSegmentPosition.Last,
             TooltipText = desc.Tooltip,
         };
-        group.AddChild(incBtn);
+        stepperStrip.AddChild(incBtn);
 
         OptionBinding binding = OptionBinding.ForStepper(desc, group, caption, decBtn, valueWell, valueLabel, incBtn);
         decBtn.Pressed += () =>
@@ -638,11 +649,9 @@ public sealed partial class EditorOptionBar : EditorHudPanel
 
             if (binding.ValueWell is { } well)
             {
-                StyleBoxFlat wellBox = EditorHudStyle.MakeInputBox(focused: false, s);
-                wellBox.ContentMarginLeft = EditorHudStyle.Px(5, s);
-                wellBox.ContentMarginRight = EditorHudStyle.Px(5, s);
-                wellBox.ContentMarginTop = EditorHudStyle.Px(2, s);
-                wellBox.ContentMarginBottom = EditorHudStyle.Px(2, s);
+                StyleBoxFlat wellBox = EditorHudStyle.MakeSegmentBox(
+                    EditorButtonVisualState.Normal, EditorSegmentPosition.Middle, s, padH: 6f, padV: 2f);
+                wellBox.BgColor = EditorHudPalette.Well;
                 well.AddThemeStyleboxOverride(EditorHudStyle.PropPanel, wellBox);
                 well.CustomMinimumSize = new Vector2(wellMinW, 0f);
             }
@@ -651,6 +660,8 @@ public sealed partial class EditorOptionBar : EditorHudPanel
             {
                 val.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, captionPx);
                 val.AddThemeColorOverride(EditorHudStyle.PropFontColor, EditorHudPalette.Bright);
+                if (EditorHudStyle.MonoFont is { } mono)
+                    val.AddThemeFontOverride(EditorHudStyle.PropFont, mono);
             }
 
             if (binding.ChoiceControl is { } choice)

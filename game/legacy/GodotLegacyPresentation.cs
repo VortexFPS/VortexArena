@@ -52,6 +52,7 @@ public sealed partial class GodotLegacyPresentation : ILegacyPresentation, ILega
     /// <summary>Where the camera was put for the last view drawn, in Godot space (a developer aid: the review script's "track").</summary>
     public Vector3 CameraPosition => GodotObject.IsInstanceValid(_camera) ? _camera.Position : default;
     private readonly EffectSystem _effects;
+    private readonly WaterRenderer _water;
     private double _time, _oldTime;
 
     /// <param name="sceneRoot">The node the 3D scene is built under. It must already be in the tree.</param>
@@ -90,7 +91,8 @@ public sealed partial class GodotLegacyPresentation : ILegacyPresentation, ILega
         // (N6) the light arbiter first: the lights made below register with it, and Register is a no-op without one.
         // r_water: reflective and refractive water. The session's own cvars decide (Xonotic's client program turns
         // r_water on by itself on a level with warpzones).
-        _sceneRoot.AddChild(new WaterRenderer { Name = "Water", CvarSource = (name, fallback) => string.IsNullOrWhiteSpace(_cvars.GetString(name)) ? fallback : _cvars.GetFloat(name) });
+        _water = new WaterRenderer { Name = "Water", CvarSource = (name, fallback) => string.IsNullOrWhiteSpace(_cvars.GetString(name)) ? fallback : _cvars.GetFloat(name) };
+        _sceneRoot.AddChild(_water);
         _sceneRoot.AddChild(new LightBudget { Name = "LightBudget" });
 
         _effects = new EffectSystem { Name = "Effects" };
@@ -104,6 +106,7 @@ public sealed partial class GodotLegacyPresentation : ILegacyPresentation, ILega
             catch (Exception e) when (e is System.IO.IOException or InvalidOperationException) { return null; }
         };
         _effects.ModelLoader = path => LegacyQcHost.IsSafePath(path) && _vfs.Exists(path) ? _assets.LoadModel(path) : null;
+        _effects.MeshCacheScope = _assets;
 
         InitializeScene();
         InitializeSound();
@@ -290,8 +293,10 @@ public sealed partial class GodotLegacyPresentation : ILegacyPresentation, ILega
             // The client draws the world it loaded locally (VF_DRAWWORLD): model 0 only. Every "*N" submodel (a
             // door, a platform, a gametype-only wall) is an entity's model and is built when one is submitted
             // (BuildSubmodel), so it moves with its entity and is not there when nothing submits it.
-            HashSet<int> submodels = new();
-            for (int i = 1; i < bsp.Models.Length; i++) submodels.Add(i);
+            // The windows of warpzones are the exception: they stand still, and the renderer that shows the view
+            // behind them looks for them in the level (GodotLegacyPresentation.Warpzones.cs).
+            LegacyWarpzones warpzones = LegacyWarpzones.From(bsp);
+            HashSet<int> submodels = warpzones.EntityModels(bsp.Models.Length);
             _levelBsp = bsp;
             _levelMaps.Add(bsp);
             _levelName = levelName;
@@ -306,6 +311,7 @@ public sealed partial class GodotLegacyPresentation : ILegacyPresentation, ILega
                 AssetSystem.WorldScope = false;
             }
             _sceneRoot.AddChild(_mapRoot);
+            AttachWarpzones(bsp, warpzones);
             // Particles collide with the same world the game does.
             if (Map.Collision is { } collision) _effects.SetCollisionWorld(collision);
             _effects.SetDecalGeometry(bsp);
@@ -357,7 +363,15 @@ public sealed partial class GodotLegacyPresentation : ILegacyPresentation, ILega
         MapLoader.ApplyFog(env, bsp);
         ApplyDisplayBuffer(env, bsp.LightGrid is not null);
         Client.Particles.ParticleFog.Apply(env);
+        Godot.Environment? prevEnv = _environment.Environment;
         _environment.Environment = env;
+        if (prevEnv is not null && !ReferenceEquals(prevEnv, env) && GodotObject.IsInstanceValid(prevEnv))
+        {
+            Sky? prevSky = prevEnv.Sky;
+            prevEnv.Sky = null;
+            SkyboxLoader.DisposeSky(prevSky);
+            prevEnv.Dispose();
+        }
     }
 
     /// <summary>
@@ -386,7 +400,7 @@ public sealed partial class GodotLegacyPresentation : ILegacyPresentation, ILega
             eye = state.ViewEntityOrigin;
             eye.Z += state.Stats[StatViewHeight];
             angles = state.ViewAngles;
-            zoom = state.Stats[StatViewZoom] > 0 ? state.Stats[StatViewZoom] / 255f : 1;
+            zoom = state.ViewZoom > 0 ? state.ViewZoom : 1f;
         }
         float fov = _cvars.Has("fov") ? _cvars.GetFloat("fov") : 90;
         View.SetEngineView(pixelSize.X, pixelSize.Y, eye, angles, fov, zoom);
@@ -414,16 +428,54 @@ public sealed partial class GodotLegacyPresentation : ILegacyPresentation, ILega
     }
 
     /// <summary>Stops everything audible and drops every node: the session is over.</summary>
-    public void Shutdown()
+    public void Shutdown() => Shutdown(collectInto: null);
+
+    /// <summary>Stops everything audible, detaches the environment, clears level/static registries, and optionally
+    /// collects every session-owned GPU resource into <paramref name="collectInto"/> for deferred owner-first disposal.</summary>
+    internal void Shutdown(HashSet<Resource>? collectInto)
     {
         CancelPrecache();
         StopAllSounds();
         ReleaseDpSound();
+        if (collectInto is not null)
+        {
+            ResourceDisposer.CollectSceneResources(_sceneRoot, collectInto);
+            ResourceDisposer.CollectSceneResources(_mapRoot, collectInto);
+            ResourceDisposer.AddMesh(collectInto, _polygonMesh);
+            foreach (ShaderMaterial mat in _polygonMaterials.Values)
+                ResourceDisposer.Add(collectInto, mat);
+            foreach (Material mat in _materialVariants.Values)
+                ResourceDisposer.Add(collectInto, mat);
+            SharedMeshCache.ClearScope(_assets, collectInto);
+        }
+        else
+        {
+            SharedMeshCache.ClearScope(_assets);
+        }
+        if (_environment is not null && GodotObject.IsInstanceValid(_environment))
+            _environment.Environment = null;
+        if (_polygonMesh is not null && GodotObject.IsInstanceValid(_polygonMesh) && _polygonMesh.GetSurfaceCount() > 0)
+            _polygonMesh.ClearSurfaces();
+        _polygonMaterials.Clear();
         ReleaseAllProxies();
         ReleasePrebuilt();
-        ReleaseLevelMaps();
-        DrawList.Clear();
-        _drawLayer.Present(Canvas);
+        ReleaseLevelMaps(collectInto);
+        if (collectInto is not null)
+        {
+            Canvas.CollectResources(collectInto);
+            _drawLayer.ReleaseResources(collectInto);
+        }
+        else
+        {
+            DrawList.Clear();
+            _drawLayer.Present(Canvas);
+        }
+        _mapRoot = null;
+        _mapRootShownFor = null;
+        _environment = null;
+        _sun = null;
+        DpDynamicLightBuffer.ClearWorldCells();
+        ShadowSettings.ResetLevel();
         ModelLighting.Clear();
         RestoreNativeColour();
         _host = null;
@@ -434,13 +486,32 @@ public sealed partial class GodotLegacyPresentation : ILegacyPresentation, ILega
     // The map loader keeps the lightmap pages it uploaded in a process-wide cache keyed by the parsed map - and
     // with them the parsed map. A level this session is done with (and every per-submodel view of it, each of
     // which got pages of its own) is taken out, or each level ever played stays in memory.
-    private void ReleaseLevelMaps()
+    private void ReleaseLevelMaps(HashSet<Resource>? collectInto = null)
     {
+        ReleaseWarpzones();
         ReleasePrebuiltSubmodels();
         int pages = 0;
-        foreach (BspData map in _levelMaps) pages += MapLoader.ReleaseLightmaps(map);
+        foreach (BspData map in _levelMaps)
+        {
+            if (collectInto is not null)
+                MapLoader.CollectResources(map, null, null, collectInto);
+            else
+                pages += MapLoader.ReleaseLightmaps(map);
+        }
         if (_levelMaps.Count > 0) _note($"level released: {_levelMaps.Count} map views, {pages} lightmap pages forgotten");
         _levelMaps.Clear();
+        if (collectInto is not null)
+        {
+            for (int i = 0; i < _levelAtlases.Count; i++)
+            {
+                if (_levelAtlases[i] is MapLoader.LightmapAtlas atlas)
+                {
+                    ResourceDisposer.Add(collectInto, atlas.Lightmap);
+                    ResourceDisposer.Add(collectInto, atlas.Deluxe);
+                    ResourceDisposer.Add(collectInto, atlas.DeluxeTangent);
+                }
+            }
+        }
         _levelAtlases.Clear();
         _levelBsp = null;
         ReleaseQ1Level();

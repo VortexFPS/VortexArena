@@ -23,7 +23,27 @@ public static class DecorFreezeOps
     {
         ArgumentNullException.ThrowIfNull(doc);
         ArgumentNullException.ThrowIfNull(piece);
-        return new FreezeDecorPieceOp(piece);
+        string material = piece.Mesh?.MaterialName ?? string.Empty;
+        var brushes = BuildPieceConvexBoxes(piece).Select(box => BuildConvexBoxBrush(0, box.Min, box.Max, material)).ToArray();
+        foreach (VmapFace face in brushes.SelectMany(b => b.Faces))
+            face.SurfaceFlags |= VmapBrush.SurfaceFromDecoration;
+        return new FreezeDecorPieceOp(piece.PieceId, piece.ProfileOrModuleId, new AddObjectsOp(brushes, [], BuildLight(piece)));
+    }
+
+    private static VmapEntity[] BuildLight(DecorSolvedPiece piece)
+    {
+        if (!piece.EmitsLight || piece.LightIntensity <= 0f)
+            return [];
+        var light = new VmapEntity { ClassName = "light" };
+        light.Fields["classname"] = "light";
+        light.SetOrigin(piece.LightPos);
+        float strength = MathF.Round(MathF.Max(piece.LightRadius, piece.LightIntensity * 220f));
+        light.Fields["light"] = strength.ToString("0", CultureInfo.InvariantCulture);
+        light.Fields["_color"] = string.Create(
+            CultureInfo.InvariantCulture,
+            $"{piece.LightColor.X:0.###} {piece.LightColor.Y:0.###} {piece.LightColor.Z:0.###}");
+        light.Fields[FreezeDecorPieceOp.LightSourceField] = piece.PieceId;
+        return [light];
     }
 
     /// <summary>
@@ -142,110 +162,6 @@ public static class DecorFreezeOps
         WeatheringChannel.Moss or WeatheringChannel.Vines => 3,
         _ => 0,
     };
-}
-
-/// <summary>
-/// Atomic undoable op converting one <see cref="DecorSolvedPiece"/> into ordinary editable <see cref="VmapBrush"/>(es)
-/// (and a <c>light</c> entity if emissive) while marking its <see cref="DecorSolvedPiece.PieceId"/> as removed
-/// in <see cref="VmapDocument.Decor"/> (backlog D13 "Make it mine").
-/// </summary>
-public sealed class FreezeDecorPieceOp : IVmapDecorOp
-{
-    private readonly DecorSolvedPiece _piece;
-    private readonly List<int> _createdBrushIds = new();
-    private int _createdLightEntityId;
-    private VmapDecorDelta? _lastDelta;
-
-    public FreezeDecorPieceOp(DecorSolvedPiece piece)
-    {
-        _piece = piece ?? throw new ArgumentNullException(nameof(piece));
-    }
-
-    public string PieceId => _piece.PieceId;
-    public IReadOnlyList<int> CreatedBrushIds => _createdBrushIds;
-    public int CreatedLightEntityId => _createdLightEntityId;
-
-    // Newly created brushes & entities are automatically detected by VmapEditSession for exact undo/redo.
-    public IReadOnlyList<int> TouchedBrushIds => Array.Empty<int>();
-    public VmapDecorDelta? LastDecorDelta => _lastDelta;
-
-    public string Describe() => $"Make decoration '{_piece.ProfileOrModuleId}' mine ({_piece.PieceId})";
-
-    public bool Apply(VmapDocument doc)
-    {
-        ArgumentNullException.ThrowIfNull(doc);
-        if (string.IsNullOrWhiteSpace(_piece.PieceId))
-            return false;
-
-        List<(Vector3 Min, Vector3 Max)> boxes = DecorFreezeOps.BuildPieceConvexBoxes(_piece);
-        if (boxes.Count == 0)
-            return false;
-
-        // Validate every generated brush before mutating doc so the op remains strictly all-or-nothing.
-        var builtBrushes = new List<VmapBrush>(boxes.Count);
-        int nextId = doc.NextBrushId();
-        string material = _piece.Mesh?.MaterialName ?? string.Empty;
-
-        for (int i = 0; i < boxes.Count; i++)
-        {
-            VmapBrush b = DecorFreezeOps.BuildConvexBoxBrush(nextId + i, boxes[i].Min, boxes[i].Max, material, isDetail: true);
-            if (!VmapWinding.TryGetBounds(b, out _, out _))
-                return false;
-            builtBrushes.Add(b);
-        }
-
-        VmapDecorState beforeDecor = doc.Decor.Clone();
-
-        _createdBrushIds.Clear();
-        for (int i = 0; i < builtBrushes.Count; i++)
-        {
-            doc.Brushes.Add(builtBrushes[i]);
-            _createdBrushIds.Add(builtBrushes[i].Id);
-        }
-
-        _createdLightEntityId = 0;
-        if (_piece.EmitsLight && _piece.LightIntensity > 0f)
-        {
-            int entId = doc.NextEntityId();
-            var lightEnt = new VmapEntity
-            {
-                Id = entId,
-                ClassName = "light",
-            };
-            lightEnt.Fields["classname"] = "light";
-            lightEnt.SetOrigin(_piece.LightPos);
-            float qLight = MathF.Round(MathF.Max(_piece.LightRadius, _piece.LightIntensity * 220f));
-            lightEnt.Fields["light"] = qLight.ToString("0", CultureInfo.InvariantCulture);
-            lightEnt.Fields["_color"] = string.Create(
-                CultureInfo.InvariantCulture,
-                $"{_piece.LightColor.X:0.###} {_piece.LightColor.Y:0.###} {_piece.LightColor.Z:0.###}");
-            lightEnt.Fields["_decor_frozen_from"] = _piece.PieceId;
-
-            doc.Entities.Add(lightEnt);
-            _createdLightEntityId = entId;
-        }
-
-        // Mark piece removed in the recipe so subsequent solves never regenerate a duplicate.
-        DecorPieceOverride? existing = doc.Decor.FindPieceOverride(_piece.PieceId);
-        if (existing is not null)
-        {
-            existing.Removed = true;
-            existing.Pinned = false;
-        }
-        else
-        {
-            doc.Decor.Recipe.PieceOverrides.Add(new DecorPieceOverride
-            {
-                PieceId = _piece.PieceId,
-                Removed = true,
-            });
-            doc.Decor.Recipe.PieceOverrides.Sort(static (a, b) => StringComparer.Ordinal.Compare(a.PieceId, b.PieceId));
-        }
-
-        doc.Decor.BumpDecorVersion();
-        _lastDelta = new VmapDecorDelta(beforeDecor, doc.Decor.Clone());
-        return true;
-    }
 }
 
 /// <summary>

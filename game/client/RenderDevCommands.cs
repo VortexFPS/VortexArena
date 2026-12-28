@@ -91,25 +91,31 @@ public static class RenderDevCommands
             { print("usage: r_frametimes <seconds> <absolute path.txt>"); return; }
             string path = args[2];
             var deltas = new List<double>(1 << 16);
+            // The graphics card's own time hardly depends on what else the computer is doing.
+            Rid? view = (Godot.Engine.GetMainLoop() as SceneTree)?.Root.GetViewportRid();
+            var gpu = new List<double>(1 << 16);
+            if (view is { } measured) RenderingServer.ViewportSetMeasureRenderTime(measured, true);
             ulong last = Time.GetTicksUsec(), until = last + (ulong)(seconds * 1e6);
             void Frame()
             {
                 ulong now = Time.GetTicksUsec();
                 deltas.Add((now - last) / 1000.0);
                 last = now;
+                if (view is { } shown) gpu.Add(RenderingServer.ViewportGetMeasuredRenderTimeGpu(shown));
                 if (now < until) return;
                 RenderingServer.FramePostDraw -= Frame;
+                gpu.Sort();
                 deltas.Sort();
                 double sum = 0;
                 foreach (double d in deltas) sum += d;
                 double At(double q) => deltas[Math.Clamp((int)(q * (deltas.Count - 1)), 0, deltas.Count - 1)];
                 string line = string.Create(System.Globalization.CultureInfo.InvariantCulture,
-                    $"frames {deltas.Count} seconds {seconds:0.#} mean_ms {sum / deltas.Count:0.000} p50_ms {At(0.5):0.000} p99_ms {At(0.99):0.000} worst_ms {deltas[^1]:0.00}");
+                    $"frames {deltas.Count} seconds {seconds:0.#} mean_ms {sum / deltas.Count:0.000} p50_ms {At(0.5):0.000} p99_ms {At(0.99):0.000} worst_ms {deltas[^1]:0.00} gpu_p50_ms {(gpu.Count > 0 ? gpu[gpu.Count / 2] : 0):0.000}");
                 System.IO.File.WriteAllText(path, line + "\n");
                 GD.Print("[r_frametimes] " + line);
             }
             RenderingServer.FramePostDraw += Frame;
-        }, "time every frame for <seconds> and write mean / median / 99th percentile to a file");
+        }, "time every frame for <seconds> and write mean / median / 99th percentile and the graphics card's median to a file");
 
         interp.RegisterCommand("r_dumpmaterials", _ => DumpMaterials(print), "list the kinds of material on visible geometry");
     }

@@ -63,6 +63,7 @@ public sealed class EngineServices : IEngineServices
         ClockImpl = new GameClock();
         SurfacesImpl = new SurfaceService(ModelsImpl);
         EntityTable.Models = ModelsImpl; // setmodel resolves index + brush bounds through the model catalog
+        EntityTable.Clock = ClockImpl;   // short slot-reuse cooldown so clients observe removals before reuse
     }
 }
 
@@ -76,7 +77,8 @@ public sealed class EntityService : IEntityService, TraceService.IEntityProvider
 {
     private readonly List<Entity> _all = new();          // dense, indexed by Entity.Index
     private readonly List<Entity> _solid = new();        // cache of non-freed solid entities for traces
-    private readonly Queue<int> _freeSlots = new();
+    private readonly Queue<(int Index, float FreedAt)> _freeSlots = new();
+    private const int MaxPreferredSlots = 16384;
     private bool _solidDirty = true;
 
     /// <summary>The dynamic-entity broadphase (D1) — DP's SV_AreaGrid. Kept in sync with the flat <see cref="_all"/>
@@ -112,12 +114,35 @@ public sealed class EntityService : IEntityService, TraceService.IEntityProvider
     /// </summary>
     public int SetOriginEpoch { get; private set; }
 
+    /// <summary>Optional simulation clock used to enforce <see cref="ReuseCooldownSeconds"/> on freed slots
+    /// so clients observe an entity's removal before its index is handed to a new tenant. Null disables the
+    /// timed cooldown and reuses freed slots immediately in FIFO order.</summary>
+    public IGameClock? Clock { get; set; }
+
+    /// <summary>Minimum sim seconds a freed entity slot stays quarantined before reuse when <see cref="Clock"/>
+    /// is set (matches DarkPlaces' PRVM_ED_CanAlloc quarantine concept).</summary>
+    public float ReuseCooldownSeconds { get; set; } = 0.5f;
+
     public Entity Spawn()
     {
         Entity e;
+        bool canReuse = false;
         if (_freeSlots.Count > 0)
         {
-            int idx = _freeSlots.Dequeue();
+            if (Clock is not { } clock || ReuseCooldownSeconds <= 0f || _all.Count >= MaxPreferredSlots)
+            {
+                canReuse = true;
+            }
+            else
+            {
+                float freedAt = _freeSlots.Peek().FreedAt;
+                float now = clock.Time;
+                canReuse = float.IsNaN(freedAt) || now < freedAt || (now - freedAt) >= ReuseCooldownSeconds;
+            }
+        }
+        if (canReuse)
+        {
+            int idx = _freeSlots.Dequeue().Index;
             e = new Entity { Index = idx };
             _all[idx] = e;
         }
@@ -141,7 +166,7 @@ public sealed class EntityService : IEntityService, TraceService.IEntityProvider
         e.Touch = null;
         e.NextThink = 0f;
         if (e.Index >= 0 && e.Index < _all.Count)
-            _freeSlots.Enqueue(e.Index);
+            _freeSlots.Enqueue((e.Index, Clock is { } clock ? clock.Time : float.NaN));
         _solidDirty = true;
         _grid.Unlink(e);
         UntrackEntity(e);
@@ -178,26 +203,42 @@ public sealed class EntityService : IEntityService, TraceService.IEntityProvider
         e.Model = model;
         e.ModelIndex = Models?.IndexOf(model) ?? 0;
 
-        if (e.Solid == Solid.Bsp && Models is not null && MeshModels?.Get(model) is { } mesh)
+        if ((e.Solid == Solid.Bsp || e.Solid == Solid.Not) && Models is not null && MeshModels?.Get(model) is { } mesh)
         {
             e.ModelIndex = Models.Register(model, mesh.Mins, mesh.Maxs);
             if (Models.TryGetModel(model, out var external))
                 external.Mesh = mesh;
 
-            // DarkPlaces uses a conservative box for grid queries, then tests the actual triangles.
-            Vector3 extent = Vector3.Max(Vector3.Abs(mesh.Mins), Vector3.Abs(mesh.Maxs));
-            if (e.Angles.X != 0 || e.Angles.Z != 0)
+            float scale = e.ScaleFactor > 0f ? e.ScaleFactor : 1f;
+            Vector3 mins = mesh.Mins * scale;
+            Vector3 maxs = mesh.Maxs * scale;
+
+            if (e.Solid == Solid.Bsp)
             {
-                Vector3 radius = new(extent.Length());
-                SetSize(e, -radius, radius);
+                // DarkPlaces uses a conservative box for grid queries, then tests the actual triangles.
+                Vector3 extent = Vector3.Max(Vector3.Abs(mins), Vector3.Abs(maxs));
+                if (e.Angles.X != 0 || e.Angles.Z != 0)
+                {
+                    Vector3 radius = new(extent.Length());
+                    SetSize(e, -radius, radius);
+                }
+                else if (e.Angles.Y != 0)
+                {
+                    float r = MathF.Sqrt(extent.X * extent.X + extent.Y * extent.Y);
+                    SetSize(e, new(-r, -r, mins.Z), new(r, r, maxs.Z));
+                }
+                else
+                    SetSize(e, mins, maxs);
+                return;
             }
-            else if (e.Angles.Y != 0)
-            {
-                float r = MathF.Sqrt(extent.X * extent.X + extent.Y * extent.Y);
-                SetSize(e, new(-r, -r, mesh.Mins.Z), new(r, r, mesh.Maxs.Z));
-            }
+
+            // Non-solid external model props (e.g. misc_gamemodel / misc_clientmodel / misc_model): populate
+            // scaled model bounds without forcing Solid.Bsp so DropBySpawnflags (ALIGN_BOTTOM / ALIGN_ORIGIN)
+            // and PVS RelevanceBounds see the real prop size instead of zero bounds. Keep explicit mapper mins/maxs.
+            if (e.Mins == Vector3.Zero && e.Maxs == Vector3.Zero)
+                SetSize(e, mins, maxs);
             else
-                SetSize(e, mesh.Mins, mesh.Maxs);
+                LinkEdict(e);
             return;
         }
 
@@ -209,6 +250,14 @@ public sealed class EntityService : IEntityService, TraceService.IEntityProvider
                 e.Mins = def.Mins;
                 e.Maxs = def.Maxs;
                 e.Size = def.Maxs - def.Mins;
+            }
+            else if (e.Solid == Solid.Not && e.Mins == Vector3.Zero && e.Maxs == Vector3.Zero
+                     && (def.Mins != Vector3.Zero || def.Maxs != Vector3.Zero))
+            {
+                float scale = e.ScaleFactor > 0f ? e.ScaleFactor : 1f;
+                e.Mins = def.Mins * scale;
+                e.Maxs = def.Maxs * scale;
+                e.Size = e.Maxs - e.Mins;
             }
         }
         LinkEdict(e);
@@ -931,6 +980,10 @@ public sealed class CvarService : ICvarService
     /// <summary>The cvar's baseline default (registered default, or the first value a cfg set). "" if unknown.</summary>
     public string GetDefault(string name) => TryGetVar(name, out var v) ? v.Default : "";
 
+    /// <summary>The flags the cvar was declared with (<see cref="CvarFlags.None"/> when it does not exist). See
+    /// also <see cref="IsArchived"/> and <see cref="IsPrivate"/>, which know the cases a flag alone does not.</summary>
+    public CvarFlags GetFlags(string name) => TryGetVar(name, out var v) ? v.Flags : CvarFlags.None;
+
     public bool IsPrivate(string name) =>
         name.Equals("rcon_password", StringComparison.OrdinalIgnoreCase) ||
         name.Equals("rcon_restricted_password", StringComparison.OrdinalIgnoreCase) ||
@@ -992,6 +1045,22 @@ public sealed class CvarService : ICvarService
                 to.Set(name, from.GetString(name));
             }
         }
+    }
+
+    private static readonly string[] ClientPrefixes =
+        { "cl_", "r_", "hud_", "crosshair", "con_", "snd_", "v_", "m_", "chase_", "gl_", "vid_", "scr_" };
+
+    /// <summary>
+    /// Give <paramref name="to"/>, a hosted match's own store, the player's settings it does not have. It loads only
+    /// the server's cfg files, while the drawing code reads the player's settings through it: a missing one reads as
+    /// the caller's fallback, whatever the player chose.
+    /// </summary>
+    public static void CopyMissingClientSettings(CvarService from, CvarService to)
+    {
+        foreach (string name in from.VarNames())
+            if (!to.HasVar(name) && !from.IsPrivate(name)
+                && Array.Exists(ClientPrefixes, p => name.StartsWith(p, StringComparison.Ordinal)))
+                to.Set(name, from.GetString(name));
     }
 
     /// <summary>Mark a cvar as archived (DP <c>seta</c>) so the menu persists it to the user config.</summary>
@@ -1336,6 +1405,17 @@ public sealed class ModelService : IModelService
 
     /// <summary>SV_GetModelIndex: the precache index of a model name (0 if unregistered / empty).</summary>
     public int IndexOf(string name) => _byName.TryGetValue(name, out var d) ? d.Index : 0;
+
+    /// <summary>Look up a registered model name by its precache index (empty string when 0 or out of range).</summary>
+    public string NameForIndex(int index) => (uint)index < (uint)_models.Count ? _models[index].Name : "";
+
+    /// <summary>Look up a registered model definition by its precache index.</summary>
+    public bool TryGetModelByIndex(int index, out ModelDef def)
+    {
+        if ((uint)index < (uint)_models.Count) { def = _models[index]; return true; }
+        def = null!;
+        return false;
+    }
 
     /// <summary>Look up a registered model by name.</summary>
     public bool TryGetModel(string name, out ModelDef def)

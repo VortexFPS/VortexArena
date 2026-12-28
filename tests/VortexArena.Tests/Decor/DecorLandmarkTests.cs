@@ -268,7 +268,7 @@ public sealed class DecorLandmarkTests
         string Shape(bool adjacent)
         {
             var (doc,map) = Gallery(true,GameplayEntityKind.Spawn,adjacent);
-            var result = DecorSolver.Solve(doc,map,pack);
+            var result = DecorSolver.Solve(doc,map,pack,keepEditable: true);
             var landmark = Assert.Single(result.Pieces,p => p.AnchorPos.Y == 768);
             Assert.True(landmark.Mesh.ValidateGeometry(out var error),error);
             Assert.All(landmark.Mesh.Vertices,v =>
@@ -277,7 +277,7 @@ public sealed class DecorLandmarkTests
                 Assert.InRange(v.X,7.49f,1144.51f);
                 Assert.InRange(v.Z,15.99f,365.01f);
             });
-            var partial = DecorSolver.SolveRoom(doc,map,1,pack,existing:result);
+            var partial = DecorSolver.SolveRoom(doc,map,1,pack,existing:result,keepEditable: true);
             Assert.Equal(result.SolutionFingerprint,partial.SolutionFingerprint);
             return landmark.Mesh.ComputeGeometryHash();
         }

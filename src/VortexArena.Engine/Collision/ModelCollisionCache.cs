@@ -11,6 +11,7 @@ using VortexArena.Formats.Iqm;
 using VortexArena.Formats.Materials;
 using VortexArena.Formats.Md3;
 using VortexArena.Formats.Vfs;
+using VortexArena.Formats.Wavefront;
 
 namespace VortexArena.Engine.Collision;
 
@@ -118,6 +119,7 @@ public sealed class ModelCollisionCache
         if (data.Length < 8 || data.Length > MaxFileBytes) return null;
         if (data.AsSpan().StartsWith("IDP3"u8)) return FromMd3(name, Md3Reader.Read(data));
         if (data.AsSpan().StartsWith("INTERQUAKEMODEL\0"u8)) return FromIqm(name, IqmReader.Read(data));
+        if (name.EndsWith(".obj", StringComparison.OrdinalIgnoreCase)) return FromMd3(name, ObjReader.Read(data));
         return null;
     }
 
@@ -294,7 +296,7 @@ public sealed class ModelCollisionCache
     }
 
     // Mod_LoadQ3Shaders, on first need: every scripts/*.shader, the first definition of a name
-    // winning, names compared without case (Mod_LookupQ3Shader). An empty table if none can be read.
+    // winning (so a mod pack's scripts go last), names compared without case (Mod_LookupQ3Shader). An empty table if none can be read.
     private IReadOnlyDictionary<string, ShaderDef> Shaders()
     {
         if (_shaders is not null) return _shaders;
@@ -302,7 +304,7 @@ public sealed class ModelCollisionCache
         try
         {
             long total = 0;
-            foreach (string path in _files.Find("scripts/", ".shader").OrderBy(p => p, StringComparer.Ordinal).Take(MaxShaderFiles))
+            foreach (string path in _files.Find("scripts/", ".shader").OrderBy(_files.IsModPackFile).ThenBy(p => p, StringComparer.Ordinal).Take(MaxShaderFiles))
             {
                 byte[] data = _files.ReadBytes(path);
                 total += data.Length;

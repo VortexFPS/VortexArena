@@ -116,7 +116,7 @@ public static partial class DecorSolver
             out string profile, out bool pinned, out bool swapped, connected: true)) return;
         var normal = Vector3.Normalize(Vector3.Cross(n, b - a));
         var mesh = DecorKitGeometry.DeckInlay(a, b, u, v, normal, offset, scale, material, grade);
-        var piece = FinalizeAndAddPiece(ctx, rule, anchor, profile, ov, pinned, swapped, mesh,
+        var piece = FinalizeAndAddPiece(ctx, rule, anchor, profile, pinned, swapped, mesh,
             center, normal, pieces, lights);
         if (piece == null) return;
         // Keep the visible side independent of an inlay blocked by a pickup.

@@ -491,7 +491,7 @@ public class VmapBlendMapTests
 
     private static void AssertSamePaint(VmapDocument a, VmapDocument b)
     {
-        Assert.Equal(VmapText.Version, b.FormatVersion);
+        Assert.Equal(3, b.FormatVersion); // no meshes, so an older build can still open it
         Assert.Equal(a.BlendMaps.Count, b.BlendMaps.Count);
 
         VmapBlendMap wrote = a.BlendMaps[0], read = b.BlendMaps[0];

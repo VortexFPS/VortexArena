@@ -90,6 +90,24 @@ public static class MapEntityFilter
     }
 
     /// <summary>
+    /// <see cref="VmapDocument"/> counterpart of
+    /// <see cref="SplitEntitySubmodels(BspData, IReadOnlySet{int}, Func{string, bool})"/>: the submodels whose
+    /// entity has a pose of its own, so they are drawn where the entity is and not as part of the map.
+    /// </summary>
+    public static HashSet<int> SplitEntitySubmodels(
+        VmapDocument doc, IReadOnlySet<int>? dropped, Func<string, bool> usesPose)
+    {
+        ArgumentNullException.ThrowIfNull(doc);
+        ArgumentNullException.ThrowIfNull(usesPose);
+        var separate = new HashSet<int>();
+        foreach (VmapEntity entity in doc.Entities)
+            if (entity.ClassName is { Length: > 0 } name && usesPose(name)
+                && TryGetSubmodelIndex(entity.Fields, out int index) && dropped?.Contains(index) != true)
+                separate.Add(index);
+        return separate;
+    }
+
+    /// <summary>
     /// <see cref="VmapDocument"/> counterpart of <see cref="DroppedSubmodels(BspData, GametypeContext)"/>:
     /// resolves which inline <c>"*N"</c> submodels belong to gametype-filtered brush entities in a <c>.vmap</c>.
     /// </summary>
@@ -237,7 +255,7 @@ public static class MapEntityFilter
     /// reference (the only models the collision/render builders split out). Returns false for a missing model,
     /// an external model path, or a malformed reference.
     /// </summary>
-    private static bool TryGetSubmodelIndex(IReadOnlyDictionary<string, string> ent, out int index)
+    public static bool TryGetSubmodelIndex(IReadOnlyDictionary<string, string> ent, out int index)
     {
         index = 0;
         if (!ent.TryGetValue("model", out string? model) || string.IsNullOrEmpty(model))

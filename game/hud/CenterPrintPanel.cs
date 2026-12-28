@@ -474,8 +474,8 @@ public partial class CenterPrintPanel : HudPanel
             // advance, then underline under each name cell
             yRef += flip ? -(cpFont * TitleSpacing) : (titleFont + cpFont * TitleSpacing);
             float underY = yRef + titleFont;
-            DrawRect(new Rect2(bx, underY, maxRl + pad * 2f, 1f), col);
-            DrawRect(new Rect2(bx + blockW - maxRl - pad * 2f, underY, maxRl + pad * 2f, 1f), col);
+            HudIconAtlas.DrawSolidRect(this, new Rect2(bx, underY, maxRl + pad * 2f, 1f), col);
+            HudIconAtlas.DrawSolidRect(this, new Rect2(bx + blockW - maxRl - pad * 2f, underY, maxRl + pad * 2f, 1f), col);
             yRef += flip ? -(cpFont * TitleSpacing) : (cpFont * TitleSpacing);
         }
         else
@@ -486,7 +486,7 @@ public partial class CenterPrintPanel : HudPanel
 
             yRef += flip ? -(cpFont * TitleSpacing) : (titleFont + cpFont * TitleSpacing);
             float underY = yRef + titleFont * 0.0f; // underline sits just under the (advanced) baseline
-            DrawRect(new Rect2(tx - MeasureText(" ", (int)titleFont), underY, w + 2f * MeasureText(" ", (int)titleFont), 1f), col);
+            HudIconAtlas.DrawSolidRect(this, new Rect2(tx - MeasureText(" ", (int)titleFont), underY, w + 2f * MeasureText(" ", (int)titleFont), 1f), col);
             yRef += flip ? -(cpFont * TitleSpacing) : (cpFont * TitleSpacing);
         }
 
@@ -712,7 +712,7 @@ public partial class CenterPrintPanel : HudPanel
     private void DrawWith(int font, Vector2 pos, string text, Color color, int size)
     {
         if (string.IsNullOrEmpty(text)) return;
-        DpText.Draw(this, font, pos, text, size, color, PanelRect.Position);
+        DrawTextSlot(font, pos, text, color, size);
     }
 
     /// <summary>Measure a plain string in a given font slot.</summary>

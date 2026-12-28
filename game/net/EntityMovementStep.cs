@@ -23,11 +23,28 @@ namespace VortexArena.Game.Net;
 public sealed class EntityMovementStep : IMovementStep
 {
     private readonly Entity _carrier;
+    private OwnerMoveCarry _moveCarry;
+    private NVec3 _groundSnapOrigin;
+    private bool _hasGroundSnapOrigin;
+
     public WarpzoneManager? MapWarpzones { get; set; }
+
+    /// <summary>Optional live-brush origin lookup (installed on listen server so client prediction accounts
+    /// for a live brush that has already advanced past the snapshot pose; null on pure remote clients).</summary>
+    public Func<int, NVec3?>? BrushLiveOriginLookup { get; set; }
 
     public EntityMovementStep(Entity carrier) => _carrier = carrier;
 
     public void SetViewLocation(ViewLocationState? region) => _carrier.PredictedViewLocation = region;
+
+    /// <summary>Update the authoritative owner physics carry (gravity, conveyor, ground brush velocity) and
+    /// the ground brush's snapshot origin right before <c>Reconcile</c> / <c>Predict</c>.</summary>
+    public void SetMoveCarry(in OwnerMoveCarry carry, NVec3 groundSnapOrigin, bool hasGroundSnapOrigin)
+    {
+        _moveCarry = carry;
+        _groundSnapOrigin = groundSnapOrigin;
+        _hasGroundSnapOrigin = hasGroundSnapOrigin;
+    }
 
     /// <summary>PRE-MATCH FREEZE mirror (set by the host each frame, like the carrier's DeadState). While true the
     /// predictor runs NO movement step — gravity, wishmove, jump, jumppad/teleport are all skipped — so the predicted
@@ -38,17 +55,10 @@ public sealed class EntityMovementStep : IMovementStep
 
     public void Step(ref PredictedState state, in InputCommand cmd, in PlayerState vars)
     {
-        // load the predicted state onto the carrier entity.
-        _carrier.Origin = state.Origin;
-        _carrier.Velocity = state.Velocity;
-        SetOnGround(_carrier, state.OnGround);
-
         // Clear the per-tick teleport view-snap signal (QC .fixangle) before this tick's trigger passes. After the
         // full reconcile replay it reflects ONLY the newest replayed input, so it is true exactly on the tick the
         // local player crosses a teleporter — which is when NetGame snaps the view (one-shot, replay-safe).
         _carrier.FixAngle = false;
-
-        _carrier.WarpFrame = state.WarpFrame;
 
         // build the per-tick movement input from the command (the same conversion the server applies).
         InputButtons b = cmd.TypedButtons;
@@ -80,18 +90,25 @@ public sealed class EntityMovementStep : IMovementStep
         // frozen server origin (no smoothed-error rubberband during the countdown). Resumes the instant go-live.
         if (Frozen)
         {
-            state.Origin = _carrier.Origin;
-            state.Velocity = _carrier.Velocity;
-            state.OnGround = _carrier.OnGround;
+            _carrier.Origin = state.Origin;
+            _carrier.Velocity = state.Velocity;
+            SetOnGround(_carrier, state.OnGround);
+            _carrier.WarpFrame = state.WarpFrame;
             return;
         }
 
-        // Seed the angles before movement so view-location yaw and trigger rotations apply in order.
-        _carrier.Angles = input.ViewAngles;
-        Movement.Move(_carrier, input);
-        (MapWarpzones ?? WarpzoneTrace.AmbientManager)?.MovePlayer(_carrier, state.Origin,
-            predicted: true, VortexArena.Common.Services.Api.Services?.Trace);
-        state.WarpFrame = _carrier.WarpFrame;
+        NVec3 colliderLead = NVec3.Zero;
+        if (state.OnGroundMover && _moveCarry.GroundBrushNetId != 0 && _hasGroundSnapOrigin
+            && BrushLiveOriginLookup?.Invoke(_moveCarry.GroundBrushNetId) is { } liveOrigin)
+        {
+            colliderLead = liveOrigin - _groundSnapOrigin;
+        }
+
+        MoverPredictionCarry.Step(
+            _carrier, ref state, in input, in _moveCarry, colliderLead,
+            MapWarpzones ?? WarpzoneTrace.AmbientManager);
+
+        NVec3 preTriggerOrigin = _carrier.Origin;
 
         // Client-side jump-pad prediction (CSQC trigger_push): after the move, apply the launch of any jump-pad
         // the carrier now overlaps — exactly as the server does in its post-move TouchAreaGrid pass
@@ -108,6 +125,11 @@ public sealed class EntityMovementStep : IMovementStep
         VortexArena.Engine.Simulation.TriggerTouch.PredictTeleportsAmbient(_carrier);
 
         // read the result back into the predicted state.
+        if (_carrier.Origin != preTriggerOrigin || !_carrier.OnGround)
+        {
+            state.OnGroundMover = false;
+            state.MoverCarryOffset = NVec3.Zero;
+        }
         state.Origin = _carrier.Origin;
         state.Velocity = _carrier.Velocity;
         state.OnGround = _carrier.OnGround;

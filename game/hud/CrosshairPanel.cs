@@ -4,7 +4,9 @@ using VortexArena.Common.Framework;
 using VortexArena.Common.Gameplay;
 using VortexArena.Common.Math;
 using VortexArena.Common.Services;
+using VortexArena.Engine.Simulation;
 using VortexArena.Game.Client;
+using NVec2 = System.Numerics.Vector2;
 using NVec3 = System.Numerics.Vector3;
 
 namespace VortexArena.Game.Hud;
@@ -274,8 +276,9 @@ public partial class CrosshairPanel : HudPanel
         AddChild(layer);
     }
 
-    // The net view projects the chase impact in viewport coordinates.
+    // The net view projects the chase impact (or 3P obstructed-shot wall hit) in viewport coordinates.
     private Vector2? _chaseScreenPoint;
+    private Vector2 _chaseScreenOffset;
     internal bool ClassicChase { get; set; }
 
     internal void SetChaseScreenPoint(Vector2? point)
@@ -291,6 +294,10 @@ public partial class CrosshairPanel : HudPanel
         _crossPrev = _lastResolved = null;
         _changeDoneTime = _changeDoneTimeGoal = 0f;
         _smoothSeeded = _ringPrev = _trueAimHaveCache = false;
+        _resolvedCrosshairValid = false;
+        _resolvedCrosshairTex = null;
+        _chaseScreenPoint = null;
+        _chaseScreenOffset = Vector2.Zero;
     }
 
     // ---- T21: weapon-switch cross-fade (QC wcross_name_changestarttime / changedonetime) ----
@@ -552,6 +559,23 @@ public partial class CrosshairPanel : HudPanel
             dirty = true;
         }
 
+        // Smoothly glide the primary crosshair between viewport center and the projected 3P impact /
+        // obstruction point (never drawing a secondary crosshair). Snaps cleanly at < 0.25 px so idle
+        // 1P and unobstructed 3P crosshairs do zero extra redraws.
+        Vector2 targetOffset = Vector2.Zero;
+        if (_chaseScreenPoint is { } chasePoint)
+            targetOffset = (GetGlobalTransformWithCanvas().AffineInverse() * chasePoint) - (Size2 * 0.5f);
+        NVec2 nextOffset = ChaseAim.SmoothCrosshairOffset(
+            new NVec2(_chaseScreenOffset.X, _chaseScreenOffset.Y),
+            new NVec2(targetOffset.X, targetOffset.Y),
+            dt);
+        var smoothed = new Vector2(nextOffset.X, nextOffset.Y);
+        if (smoothed != _chaseScreenOffset)
+        {
+            _chaseScreenOffset = smoothed;
+            dirty = true;
+        }
+
         // QC runs the true-aim classifier after the normal crosshair draw guards.
         ShotType newShot = ComputeShotType();
         if (newShot != ShotResult)
@@ -690,8 +714,7 @@ public partial class CrosshairPanel : HudPanel
         if (!NormalCrosshairEnabled())
             return;
 
-        if (_chaseScreenPoint is { } point)
-            center = GetGlobalTransformWithCanvas().AffineInverse() * point;
+        center += _chaseScreenOffset;
 
         Weapon? weapon = ActiveWeapon();
         float baseAlpha = GlobalF("crosshair_alpha", Color.A);
@@ -701,7 +724,11 @@ public partial class CrosshairPanel : HudPanel
         Color c = BaseColor(mode, weapon, baseAlpha);
 
         // ---- goal scale (QC wcross_scale): start at 1, add pickup + hit-indication bumps, divide on teammate ----
+        // The size belongs to the eased scale with crosshair_effect_scalefade, so a change of it glides and the
+        // pulses add to it; without, it multiplies the result, so a change is a jump and the pulses are in proportion.
+        float resolution = GlobalF("crosshair_size", 0.4f) * BasePicScale() * PerWeaponSizeMult(weapon);
         float scale = 1f;
+        if (GlobalF("crosshair_effect_scalefade", 1f) != 0f) (scale, resolution) = (resolution, 1f);
         Color hitTint = c; // running color the hit-indication tint is folded into (QC wcross_color += sin*col)
 
         // pickup pulse (QC: wcross_scale += sin(pickup_crosshair_size) * autocvar_crosshair_pickup).
@@ -758,9 +785,7 @@ public partial class CrosshairPanel : HudPanel
         Texture2D? pic = ResolveCrosshair(weapon);
 
         // Resolution: QC scales the pic by crosshair_size, then by the per-weapon size multiplier in per-weapon
-        // mode (QC wcross_resolution *= e.w_crosshair_size). With scalefade the size lives in wcross_scale; we
-        // always fold it into the draw scale.
-        float resolution = GlobalF("crosshair_size", 0.4f) * BasePicScale() * PerWeaponSizeMult(weapon);
+        // mode (QC wcross_resolution *= e.w_crosshair_size). Which of the two factors holds it was decided above.
         float drawScale = scale * resolution;
         // QC: skip when scale/alpha collapse. Also reject non-finite values (a NaN drawScale/alpha would slip past
         // a `< 0.001f` test — NaN compares false — and feed NaN-sized rects into the draw calls / off-panel garbage).
@@ -1129,7 +1154,12 @@ public partial class CrosshairPanel : HudPanel
 
         // QC ringsize is the width of the reticle quad times the ring scale.
         float halfSize = picW * drawScale * ringScale * 0.5f;
+        // crosshair_ring_alpha: Xonotic offers it but only ever draws with the rings' own alphas. Here it scales
+        // them all, and its default leaves them as they are.
+        float strength = Mathf.Max(0f, GlobalF("crosshair_ring_alpha", 0.2f)) / 0.2f;
         float alpha = crossColor.A * ringFade;
+        ringAlpha = Mathf.Min(1f, ringAlpha * strength);
+        innerAlpha = Mathf.Min(1f, innerAlpha * strength);
 
         if (GlobalF("crosshair_ring_inner", 0f) != 0f && hasInner && innerValue > 0f)
             QueueStatRing(center, halfSize, innerValue, innerImage, new Color(innerRgb, alpha * innerAlpha));
@@ -1471,6 +1501,14 @@ public partial class CrosshairPanel : HudPanel
         return 1f;
     }
 
+    private bool _resolvedCrosshairValid;
+    private Weapon? _resolvedCrosshairWeapon;
+    private string? _resolvedCrosshairStyle;
+    private int _resolvedCrosshairNumber;
+    private bool _resolvedCrosshairPerWeapon;
+    private int _resolvedCrosshairTexGen = int.MinValue;
+    private Texture2D? _resolvedCrosshairTex;
+
     /// <summary>
     /// Resolve the crosshair texture. In per-weapon mode (QC <c>crosshair_per_weapon</c>) the active weapon's own
     /// <c>w_crosshair</c> pic wins (QC <c>wcross_name = e.w_crosshair</c>); a per-weapon-number override still
@@ -1489,26 +1527,62 @@ public partial class CrosshairPanel : HudPanel
             return TextureCache.GetFirst($"gfx/crosshair{n}", $"res://art/hud/crosshairs/crosshair{n}.png");
         }
 
+        bool perWeapon = weapon is not null && PerWeaponEnabled();
+        int texGen = TextureCache.Generation;
+        if (_resolvedCrosshairValid
+            && _resolvedCrosshairTexGen == texGen
+            && ReferenceEquals(_resolvedCrosshairWeapon, weapon)
+            && string.Equals(_resolvedCrosshairStyle, viewLocationStyle, StringComparison.Ordinal)
+            && _resolvedCrosshairNumber == number
+            && _resolvedCrosshairPerWeapon == perWeapon
+            && _resolvedCrosshairTex is not null
+            && GodotObject.IsInstanceValid(_resolvedCrosshairTex))
+        {
+            return _resolvedCrosshairTex;
+        }
+
+        Texture2D? resolved = null;
+
         // QC: crosshair_per_weapon — use the active weapon's own named crosshair pic (e.w_crosshair). Prefer the
         // pic carried on the weapon itself (its ATTRIB); fall back to the mirrored table by NetName.
-        if (weapon is not null && PerWeaponEnabled())
+        if (perWeapon)
         {
-            string? picName = weapon.Crosshair
+            string? picName = weapon!.Crosshair
                 ?? (PerWeaponPics.TryGetValue(weapon.NetName, out var e) ? e.pic : null);
             if (picName is not null)
             {
                 Texture2D? wp = TextureCache.GetFirst(picName, $"res://art/hud/crosshairs/{System.IO.Path.GetFileName(picName)}.png");
-                if (wp is not null) return wp;
+                if (wp is not null)
+                    resolved = wp;
                 // Fall through to the numbered art if the per-weapon pic isn't in the mounted data.
             }
         }
 
-        if (!string.IsNullOrEmpty(viewLocationStyle))
-            return TextureCache.GetFirst($"gfx/crosshair{viewLocationStyle}", $"res://art/hud/crosshairs/crosshair{viewLocationStyle}.png");
+        if (resolved is null)
+        {
+            if (!string.IsNullOrEmpty(viewLocationStyle))
+                resolved = TextureCache.GetFirst($"gfx/crosshair{viewLocationStyle}", $"res://art/hud/crosshairs/crosshair{viewLocationStyle}.png");
+            else if (number > 0)
+                // VFS art first (gfx/crosshair<N>), then a project override under res://.
+                resolved = TextureCache.GetFirst($"gfx/crosshair{number}", $"res://art/hud/crosshairs/crosshair{number}.png");
+        }
 
-        if (number <= 0) return null;
-        // VFS art first (gfx/crosshair<N>), then a project override under res://.
-        return TextureCache.GetFirst($"gfx/crosshair{number}", $"res://art/hud/crosshairs/crosshair{number}.png");
+        if (resolved is not null)
+        {
+            _resolvedCrosshairValid = true;
+            _resolvedCrosshairWeapon = weapon;
+            _resolvedCrosshairStyle = viewLocationStyle;
+            _resolvedCrosshairNumber = number;
+            _resolvedCrosshairPerWeapon = perWeapon;
+            _resolvedCrosshairTexGen = TextureCache.Generation;
+            _resolvedCrosshairTex = resolved;
+        }
+        else
+        {
+            _resolvedCrosshairValid = false;
+            _resolvedCrosshairTex = null;
+        }
+        return resolved;
     }
 
     /// <summary>The pic-fit scale that maps the crosshair texture onto its on-screen footprint (kept modest so
@@ -1530,13 +1604,13 @@ public partial class CrosshairPanel : HudPanel
                 for (int j = -2; j <= 2; j++)
                 {
                     var off = new Vector2(i * spread, j * spread);
-                    DrawTextureRect(pic, new Rect2(center - s * 0.5f + off, s), false, bc);
+                    HudIconAtlas.DrawPic(this, pic, new Rect2(center - s * 0.5f + off, s), bc);
                 }
             return;
         }
 
         var at = new Rect2(center - s * 0.5f, s);
-        DrawTextureRect(pic, at, false, c);
+        HudIconAtlas.DrawPic(this, pic, at, c);
     }
 
     /// <summary>Draw the center dot (QC autocvar_crosshair_dot, gfx/crosshairdot at crosshair_dot_size).</summary>
@@ -1557,7 +1631,7 @@ public partial class CrosshairPanel : HudPanel
         {
             Vector2 s = dotPic.GetSize() * drawScale * dotSize;
             if (s.X <= 0f || s.Y <= 0f) return;
-            DrawTextureRect(dotPic, new Rect2(center - s * 0.5f, s), false, dotColor);
+            HudIconAtlas.DrawPic(this, dotPic, new Rect2(center - s * 0.5f, s), dotColor);
         }
         else if (DotRadius > 0f)
         {
@@ -1575,10 +1649,10 @@ public partial class CrosshairPanel : HudPanel
         float half = thick * 0.5f;
 
         // Four ticks (left, right, up, down), leaving GapPixels of empty space at the center.
-        DrawRect(new Rect2(center.X - g - t, center.Y - half, t, thick), c); // left
-        DrawRect(new Rect2(center.X + g, center.Y - half, t, thick), c);     // right
-        DrawRect(new Rect2(center.X - half, center.Y - g - t, thick, t), c); // up
-        DrawRect(new Rect2(center.X - half, center.Y + g, thick, t), c);     // down
+        HudIconAtlas.DrawSolidRect(this, new Rect2(center.X - g - t, center.Y - half, t, thick), c); // left
+        HudIconAtlas.DrawSolidRect(this, new Rect2(center.X + g, center.Y - half, t, thick), c);     // right
+        HudIconAtlas.DrawSolidRect(this, new Rect2(center.X - half, center.Y - g - t, thick, t), c); // up
+        HudIconAtlas.DrawSolidRect(this, new Rect2(center.X - half, center.Y + g, thick, t), c);     // down
 
         if (DotRadius > 0f)
             DrawCircle(center, DotRadius * s, c);

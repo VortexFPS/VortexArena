@@ -59,6 +59,26 @@ public sealed class HudNotifications
     /// <summary>Master gain for announcer voices (QC <c>cl_autotaunt</c>/<c>cl_announcer</c> volume), 0..1.</summary>
     public float AnnouncerVolume { get; set; } = 1f;
 
+    /// <summary>When true (window unfocused/minimized while idle-muted, or draining a post-refocus catch-up
+    /// burst), incoming announcer sounds are dropped instead of piling up in the queue.</summary>
+    public bool SuppressAnnouncer { get; set; }
+
+    /// <summary>Drop any queued announcer lines waiting to play.</summary>
+    public void ClearAnnouncerQueue()
+    {
+        _announcerQueue.Clear();
+        _queueNextTime = 0.0;
+    }
+
+    /// <summary>Flush stale queued announcer lines and stop any parked announcer playback on focus regain
+    /// or after a long minimize/suspend catch-up gap.</summary>
+    public void OnFocusRegained()
+    {
+        ClearAnnouncerQueue();
+        if (_announcer is not null && GodotObject.IsInstanceValid(_announcer) && _announcer.Playing)
+            _announcer.Stop();
+    }
+
     private AudioStreamPlayer? _announcer;
     private INotificationSink? _previousSink;
 
@@ -106,6 +126,14 @@ public sealed class HudNotifications
 
     public HudNotifications(Hud hud) => _hud = hud ?? throw new ArgumentNullException(nameof(hud));
 
+    // cl_announcer_maptime is this player's choice; the server announces both minutes to everyone.
+    private static bool WantsTimeWarning(Notification? notif)
+    {
+        int minute = notif?.Name switch { "REMAINING_MIN_1" => 1, "REMAINING_MIN_5" => 5, _ => 0 };
+        return minute == 0 || VortexArena.Server.AnnouncerController.Wanted(
+            (int)VortexArena.Game.Menu.MenuState.Cvars.GetFloat("cl_announcer_maptime"), minute);
+    }
+
     // =====================================================================================
     //  Entry point — one decoded notification (from ClientNet or the local sink)
     // =====================================================================================
@@ -136,7 +164,7 @@ public sealed class HudNotifications
             case MsgType.Annce:
                 // QC Create_Notification_Entity_Annce (all.qc:402) + Local_Notification (all.qc:1193): honor
                 // notification_ANNCE_* (0=never, 1=gentle-off, 2=always) and notif.Queuetime (nent_queuetime).
-                if (NotificationRouting.ShouldPlayAnnouncer(notif,
+                if (WantsTimeWarning(notif) && NotificationRouting.ShouldPlayAnnouncer(notif,
                         name => VortexArena.Game.Menu.MenuState.Cvars.GetString(name)))
                     PlayAnnouncer(!string.IsNullOrEmpty(text) ? text : notif?.Sound ?? "", notif?.Queuetime ?? 0f);
                 break;
@@ -208,14 +236,14 @@ public sealed class HudNotifications
     /// <c>+use</c> (CTF flag-pass request / vehicle enter / onslaught teleport, key <c>f</c>), <c>weapon_drop</c>
     /// (the drop-weapon bind that primes/throws the nade, keys <c>g</c>/<c>BACKSPACE</c>) and <c>+jump</c>
     /// (spectator join, <c>SPACE</c>). When no key is bound,
-    /// <see cref="VortexArena.Engine.Console.BindTable.CommandKey"/> returns the descriptive fallback (Base's
+    /// <see cref="VortexArena.Engine.Console.BindHints.CommandKey"/> returns the descriptive fallback (Base's
     /// <c>_("drop flag")</c>/<c>_("throw nade")</c>/<c>_("jump")</c>).
     /// </summary>
     private static string ResolveKeyBind(string token) => token switch
     {
-        "pass_key" => VortexArena.Engine.Console.BindTable.CommandKey("drop flag", "+use"),
-        "nade_key" => VortexArena.Engine.Console.BindTable.CommandKey("throw nade", "weapon_drop"),
-        "join_key" => VortexArena.Engine.Console.BindTable.CommandKey("jump", "+jump"),
+        "pass_key" => VortexArena.Engine.Console.BindHints.CommandKey("drop flag", "+use"),
+        "nade_key" => VortexArena.Engine.Console.BindHints.CommandKey("throw nade", "weapon_drop"),
+        "join_key" => VortexArena.Engine.Console.BindHints.CommandKey("jump", "+jump"),
         _ => "",
     };
 
@@ -345,7 +373,7 @@ public sealed class HudNotifications
     /// </summary>
     public void PlayAnnouncer(string soundName, float queueTime = 0f)
     {
-        if (string.IsNullOrWhiteSpace(soundName) || AnnouncerVolume <= 0f)
+        if (SuppressAnnouncer || string.IsNullOrWhiteSpace(soundName) || AnnouncerVolume <= 0f)
             return;
 
         double now = Time.GetTicksMsec() / 1000.0;
@@ -380,9 +408,22 @@ public sealed class HudNotifications
     /// </summary>
     public void ProcessAnnouncerQueue()
     {
+        if (SuppressAnnouncer)
+        {
+            ClearAnnouncerQueue();
+            return;
+        }
         if (_announcerQueue.Count == 0)
             return;
         double now = Time.GetTicksMsec() / 1000.0;
+        // Drop any entries that went stale while frames were suspended (e.g. window minimized).
+        while (_announcerQueue.Count > 0 && _announcerQueue[0].ScheduledTime < now - 2.0)
+            _announcerQueue.RemoveAt(0);
+        if (_announcerQueue.Count == 0)
+        {
+            _queueNextTime = 0.0;
+            return;
+        }
         // QC: if (!notif_queue_length || notif_queue_time[0] > time) return;
         if (_announcerQueue[0].ScheduledTime > now)
             return;
@@ -400,6 +441,8 @@ public sealed class HudNotifications
     /// </summary>
     private void QueueRun(string soundName, double now)
     {
+        if (SuppressAnnouncer)
+            return;
         // QC Local_Notification_sound antispam: same file inside the window -> blocked.
         if (soundName == _lastAnnouncerSound && now < _lastAnnouncerTime + AntiSpamInterval)
             return;

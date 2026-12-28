@@ -89,6 +89,8 @@ public partial class ClientWorld
     // automatic channel: with no entity to key on, a "single" channel would cut unrelated sounds short.
     private bool DpStartSound(string bare, NVec3 origin, float volume, float attenuation, int channel, int sourceNetId, float pitch)
     {
+        if (_dpFocusGuard.ShouldSuppress(bare, Time.GetTicksMsec() / 1000.0, isLooping: false))
+            return true;
         if (DpNative.Bank(AudioLoader) is not { } bank) return false;
         // Not in the mounted game data: the engine-node path may still know it as a project resource.
         if (bank.Get(bare, forPlay: true) is not { Failed: false } sfx)
@@ -163,8 +165,84 @@ public partial class ClientWorld
 
     private DpListener _dpLastListener = DpListener.Identity;
 
+    private readonly AudioFocusGuard _dpFocusGuard = new();
     private int _dpMuteCvarVer = int.MinValue;
     private int _dpMuteIdle = 1;
+    private bool _dpWindowFocused = true;
+    private bool _dpWindowMinimized;
+
+    /// <summary>True while one-shot and announcer sounds are being suppressed (muted unfocused/minimized or
+    /// draining a refocus/catch-up burst). Read by <see cref="VortexArena.Game.Hud.HudNotifications"/>.</summary>
+    public bool IsAudioSuppressingOneShots => _dpFocusGuard.IsSuppressingOneShots(Time.GetTicksMsec() / 1000.0);
+
+    /// <summary>True while idle-mute currently blocks mixer output.</summary>
+    public bool IsAudioBlocked => _dpFocusGuard.IsBlocked;
+
+    private int RefreshMuteIdleCvar()
+    {
+        int mver = VortexArena.Game.Menu.MenuState.Cvars.ChangeVersion;
+        if (mver == 0 || mver != _dpMuteCvarVer)
+        {
+            _dpMuteCvarVer = mver;
+            _dpMuteIdle = (int)CvarF("snd_mutewhenidle", 1f);
+        }
+        return _dpMuteIdle;
+    }
+
+    private bool ApplyFocusState(double wallTimeSeconds)
+    {
+        bool flush = _dpFocusGuard.UpdateFocus(_dpWindowFocused, _dpWindowMinimized, RefreshMuteIdleCvar(), wallTimeSeconds, s_dpNoIdleMute);
+        if (DpNative.Active)
+        {
+            DpAudio.Instance.SetBlocked(_dpFocusGuard.IsBlocked);
+            if (flush) DpAudio.Instance.Sound.StopNonLoopingDynamicSounds();
+        }
+        if (flush) StopNonLoopingOneShots();
+        return flush;
+    }
+
+    /// <summary>
+    /// Update focus/catch-up audio suppression BEFORE network packets and announcer queues drain this frame,
+    /// returning true when stale one-shots/announcers were flushed (refocus or long frame gap).
+    /// </summary>
+    public bool BeginAudioFrame(double frameDeltaSeconds)
+    {
+        double now = Time.GetTicksMsec() / 1000.0;
+        bool flush = _dpFocusGuard.UpdateFocus(_dpWindowFocused, _dpWindowMinimized, RefreshMuteIdleCvar(), now, s_dpNoIdleMute);
+        flush |= _dpFocusGuard.BeginFrame(now, frameDeltaSeconds);
+        if (DpNative.Active)
+        {
+            DpAudio.Instance.SetBlocked(_dpFocusGuard.IsBlocked);
+            if (flush) DpAudio.Instance.Sound.StopNonLoopingDynamicSounds();
+        }
+        if (flush) StopNonLoopingOneShots();
+        return flush;
+    }
+
+    /// <summary>Event-driven window focus/minimize tracking so <see cref="DpFrame"/> never calls synchronous
+    /// X11 roundtrips (<c>Window.HasFocus</c>/<c>Window.Mode</c>) during gameplay (which stalled 14-31 ms).</summary>
+    public override void _Notification(int what)
+    {
+        if (what == NotificationWMWindowFocusOut || what == NotificationApplicationFocusOut)
+        {
+            _dpWindowFocused = false;
+            ApplyFocusState(Time.GetTicksMsec() / 1000.0);
+        }
+        else if (what == NotificationWMWindowFocusIn || what == NotificationApplicationFocusIn)
+        {
+            _dpWindowFocused = true;
+            _dpWindowMinimized = false;
+            ApplyFocusState(Time.GetTicksMsec() / 1000.0);
+        }
+        else if (what == NotificationWMSizeChanged)
+        {
+            if (GetWindow() is { } w)
+            {
+                _dpWindowMinimized = w.Mode == Window.ModeEnum.Minimized;
+                ApplyFocusState(Time.GetTicksMsec() / 1000.0);
+            }
+        }
+    }
 
     // S_Update, once a frame.
     private void DpFrame(float delta)
@@ -176,16 +254,14 @@ public partial class ClientWorld
         DpNative.ReadSettings();
         _dpWorld!.Local = DpLocalNetId();
         // snd_mutewhenidle: 1 = silent while the window is not the active one, 2 = only while minimised.
-        int mver = VortexArena.Game.Menu.MenuState.Cvars.ChangeVersion;
-        if (mver == 0 || mver != _dpMuteCvarVer)
+        double now = Time.GetTicksMsec() / 1000.0;
+        bool flush = _dpFocusGuard.UpdateFocus(_dpWindowFocused, _dpWindowMinimized, RefreshMuteIdleCvar(), now, s_dpNoIdleMute);
+        audio.SetBlocked(_dpFocusGuard.IsBlocked);
+        if (flush)
         {
-            _dpMuteCvarVer = mver;
-            _dpMuteIdle = (int)CvarF("snd_mutewhenidle", 1f);
+            sound.StopNonLoopingDynamicSounds();
+            StopNonLoopingOneShots();
         }
-        int idle = _dpMuteIdle;
-        Window? window = GetWindow();
-        audio.Blocked = !s_dpNoIdleMute && window is not null
-            && ((idle == 1 && !window.HasFocus()) || (idle == 2 && window.Mode == Window.ModeEnum.Minimized));
         audio.GameFrame = Godot.Engine.GetProcessFrames();
         sound.Settings = DpNative.Settings;
         sound.World = _dpWorld;
@@ -193,8 +269,13 @@ public partial class ClientWorld
         DpListener listener = DpListenerNow();
         // cl.view_underwater (view.c V_CalcViewBlend): "CL_PointSuperContents(vieworigin) & SUPERCONTENTS_LIQUIDSMASK",
         // the contents of the point the view is drawn from - water, slime or lava. It drives snd_waterfx.
-        bool underwater = Api.Services is not null
-            && (Api.Trace.PointContents(listener.Origin) & VortexArena.Engine.Collision.SuperContents.LiquidsMask) != 0;
+        // Use the lock-free static-world twin on threaded listen servers so audio never waits 2 ms on the sim gate.
+        int listenerContents = Api.Services is null
+            ? 0
+            : Api.Trace is VortexArena.Engine.Collision.BoundedGateTracer bgt
+                ? bgt.PointContentsWorldOnly(listener.Origin)
+                : Api.Trace.PointContents(listener.Origin);
+        bool underwater = (listenerContents & VortexArena.Engine.Collision.SuperContents.LiquidsMask) != 0;
         sound.Update(listener, Math.Clamp(delta, 0f, 0.25f), underwater);
 
         // A loop its emitter stopped refreshing ends (the keep-alive of the native netcode, as before).

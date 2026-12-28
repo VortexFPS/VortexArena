@@ -154,6 +154,7 @@ public static class MapObjectsRegistry
         SpawnFuncs.Register("misc_gamemodel", MapModels.GameModelSetup);
         SpawnFuncs.Register("misc_clientmodel", MapModels.ClientModelSetup);
         SpawnFuncs.Register("misc_models", MapModels.ModelsSetup);
+        SpawnFuncs.Register("misc_model", MapModels.ModelSetup);
         SpawnFuncs.Register("func_illusionary", MapModels.IllusionarySetup);
         SpawnFuncs.Register("func_clientillusionary", MapModels.ClientIllusionarySetup);
         SpawnFuncs.Register("func_wall", MapModels.WallSetup);
@@ -176,6 +177,8 @@ public static class MapObjectsRegistry
         //      emission is client-side (game/client/MapParticleEmitters.cs). ----
         SpawnFuncs.Register("func_pointparticles", PointParticles.PointParticlesSetup);
         SpawnFuncs.Register("func_sparks", PointParticles.SparksSetup);
+
+        SpawnFuncs.Register("target_weather", TargetWeather.Setup);
 
         // ---- weather volumes (T48: func/rainsnow.qc) — drawn by game/client/WeatherSystem.cs. ----
         SpawnFuncs.Register("func_rain", RainSnow.RainSetup);
@@ -346,6 +349,23 @@ public static class MapObjectsRegistry
     }
 
     /// <summary>
+    /// Clear all pending deferred-init queues before a fresh map spawn or editor playtest respawn so stale
+    /// entities from a previous lump cannot run during the next <see cref="RunPostSpawn"/>.
+    /// </summary>
+    public static void ClearPending()
+    {
+        DynamicLight.ClearPending();
+        ViewLocation.ClearPending();
+        Follow.ClearPending();
+        MovingBrushes.ClearPending();
+        AdvancedMovers.ClearPending();
+        Teleporters.ClearPending();
+        Jumppads.ClearPending();
+        InfoAutoScreenshot.ResetForMap();
+        Doors.ClearPending();
+    }
+
+    /// <summary>
     /// Resolve deferred map references, place start-open doors and then link door groups after the entity
     /// lump has spawned. Safe to call more than once.
     /// </summary>
@@ -358,6 +378,7 @@ public static class MapObjectsRegistry
         MovingBrushes.PlaceTrains(); // bind followers before a train snaps to its first corner
         AdvancedMovers.RunDeferredInit();
         Teleporters.RunDeferredInit(); // target_teleporter_checktarget disambiguation + teleport_findtarget (dest cache + touch)
+        Jumppads.RunDeferredInit(); // trigger_push_findtarget (dest cache regardless of lump order)
         InfoAutoScreenshot.RunDeferredInit(); // aim each info_autoscreenshot at its .target (QC findtarget pass)
         Doors.RunDeferredPlacement();
         Doors.RunDeferredLinks();

@@ -332,6 +332,7 @@ public static class Cvars
         new("g_respawn_ghosts_time", "4.5"),
         new("g_respawn_ghosts_fadetime", "1.5"),
         new("g_respawn_ghosts_alpha", "1"),
+        new("g_ragdolls", "8", "how many dead players the server moves as ragdolls at once, so that everybody sees them lie in the same place; more than that, or 0, leaves ragdolls to each client"),
 
         // ---- playermodel lean (the never-merged Base branch mirceakitsune/lean_players, 2011; recovered
         //      from tip c3fe0de24 — see PlayerLean.cs for the port + fixes). Defaults are the original
@@ -397,11 +398,8 @@ public static class Cvars
         new("bot_ai_custom_weapon_priority_distances", "300 850"),
 
         // ---- neural bots (planning/neural-bots-2026-08-07.md) ----
-        // Off by default and staying off until the policy beats the classic steer on HELD-OUT maps. A
-        // learned locomotor that only wins where it trained is a lookup table, and the default is the one
-        // place that distinction has to be enforced rather than argued about.
-        new("bot_neural", "0", "drive bot movement with the learned locomotion policy instead of the waypoint steer"),
-        new("bot_neural_weights", "data/neural/policy.vxpw", "path to the policy weight file"),
+        new("bot_neural", "1", "bot brain: 1 = neural movement, 0 = classic waypoint steering (switches live)"),
+        new("bot_neural_weights", "auto", "auto or best selects the highest ranked compatible policy, or pin a .vxpw path"),
         // The bake is seconds of work (see NavFieldBaker) and runs off the sim thread. Setting this to 0
         // disables the fallback bake entirely, so a server with no cached field simply keeps the classic
         // steer rather than spending cores on a map it may be about to rotate away from.
@@ -509,16 +507,23 @@ public static class Cvars
         // ---- voting (server/command/vote.qc) ----
         new("sv_vote_call", "1", "allow players to call votes"),
         new("sv_vote_change", "0", "allow changing a vote after casting"),
-        new("sv_vote_commands", "restart fraglimit chmap gotomap nextmap endmatch reducematchtime extendmatchtime allready kick kickban cointoss shuffleteams", "votable command whitelist"),
+        new("sv_vote_commands", "restart fraglimit gotomap nextmap endmatch reducematchtime extendmatchtime allready resetmatch kick cointoss movetoauto shuffleteams rebalanceplayer bots nobots votemode", "votable command whitelist"),
+        new("sv_vote_command_restriction_votemode", "1;;", "votemode takes a mode and maybe a map"),
+        new("sv_vote_menu", "1", "1 = offer players the vote menu, made from sv_vote_commands and sv_vote_menu_file; 0 = no menu, the vote command still works"),
+        new("sv_vote_menu_file", "vote_menu.json", "file in the server's own folder with extra sections and votes for the menu; no such file = the built-in menu"),
+        new("sv_vote_menu_title", "", "heading of the vote menu ('' = the server's name)"),
+        new("sv_vote_menu_presets", "", "names of extra votes made from cvars: each one is a cvar sv_vote_menu_preset_<name> holding Label|icon|command"),
+        new("sv_vote_menu_hide", "", "ids of votes to leave out of the menu"),
+        new("sv_vote_show_voters", "0", "show everyone who voted yes and who voted no while a vote is running"),
         new("sv_vote_master", "0", "allow vote-master subsystem"),
         new("sv_vote_master_callable", "0", "allow calling a vote to become master"),
-        new("sv_vote_master_commands", "movetoauto movetored movetoblue movetoyellow movetopink movetospec", "extra commands the master may run"),
+        new("sv_vote_master_commands", "movetored movetoblue movetoyellow movetopink movetospec", "extra commands the master may run"),
         new("sv_vote_master_password", "", "password to log in as vote master ('' = disabled)"),
         new("sv_vote_master_playerlimit", "2", "min players for a master vote to pass"),
         new("sv_vote_singlecount", "0", "don't recount on each vote (only at timeout)"),
-        new("sv_vote_timeout", "30", "seconds a called vote stays open"),
+        new("sv_vote_timeout", "24", "seconds a called vote stays open"),
         new("sv_vote_wait", "120", "cooldown after calling a vote"),
-        new("sv_vote_stop", "5", "cooldown after stopping your own vote"),
+        new("sv_vote_stop", "15", "cooldown after stopping your own vote"),
         new("sv_vote_majority_factor", "0.5", "overall yes-fraction to pass"),
         new("sv_vote_majority_factor_of_voted", "0.5", "yes-fraction of those who voted (at timeout)"),
         new("sv_vote_no_stops_vote", "0", "caller voting no cancels their own vote"),
@@ -577,6 +582,7 @@ public static class Cvars
         //      client gates fullbright + the pickup timer off these). Defaults from xonotic-server.cfg:611/614. ----
         new("sv_allow_fullbright", "1", "allow clients to use r_fullbright without the night-vision overlay"),
         new("sv_forbid_pickuptimer", "0", "disallow clients from seeing item pickup timers"),
+        new("sv_weather_fog_required", "0", "clients draw the fog of the map's weather even with r_weather 0 or r_weather_force"),
         // The published serverflags bitfield (GameWorld.ReadLevelCvars mirrors ServerFlags.Value here); the
         // shared-store client reads it where QC reads the engine `serverflags` global.
         new("serverflags", "0", "computed server flags (SERVERFLAG_* bits); set by the server at map init"),
@@ -623,6 +629,15 @@ public static class Cvars
         new("g_maplist_votable_show_suggester", "1", "show which player suggested a map"),
         new("g_maplist_votable_suggestions", "2", "player-suggested map slots on the ballot"),
         new("g_maplist_votable_suggestions_override_mostrecent", "0"),
+        new("sv_mapvote_style", "runoff", "how the end-of-match map vote is decided: runoff, plurality, weighted or veto"),
+        new("sv_mapvote_again", "1", "offer the map just played again on the end-of-match vote"),
+        new("sv_mapvote_random", "1", "offer a random map on the end-of-match vote"),
+        new("sv_mapvote_pairs", "", "vote on these instead of the map list: map:mode map:mode ..."),
+        new("sv_mapvote_show_voters", "1", "show who voted for which map"),
+        new("sv_mapvote_weight_players", "1", "weighted style: what the vote of a player counts"),
+        new("sv_mapvote_weight_spectators", "0.5", "weighted style: what the vote of a spectator counts"),
+        new("sv_mapvote_veto_bans", "1", "veto style: maps each team bans before the vote"),
+        new("sv_mapvote_veto_time", "10", "veto style: seconds a team has for each ban"),
         new("sv_vote_gametype", "0", "run a gametype vote before the map vote"),
         new("sv_vote_gametype_timeout", "20"),
         // QC xonotic-server.cfg ships "dm tdm ca ctf" (ca was missing here).
@@ -642,9 +657,12 @@ public static class Cvars
         new("timelimit_max", "60"),
 
         // ---- demo recording (engine sv_autodemo; host-driven) ----
-        new("sv_autodemo", "0", "record a server demo of the whole match"),
-        new("sv_autodemo_perclient", "0", "record a per-client demo (0=off,1=players,2=all)"),
-        new("sv_autodemo_perclient_discardable", "0", "per-client demos may be auto-deleted"),
+        // Off for servers, as in Xonotic: a dedicated server would fill its disk. A player's own hosted matches are
+        // recorded through cl_autodemo instead (DemoControl.AlsoRecord), which also deletes the oldest ones.
+        new("sv_autodemo", "0", Save, "record a server demo of every match to demos/ (nothing deletes them)"),
+        new("sv_autodemo_perclient", "0", Save, "record a per-client demo (0=off,1=players,2=all)"),
+        new("sv_autodemo_perclient_discardable", "0", Save, "per-client demos may be auto-deleted"),
+        new("demo_keyframe_interval", "144", Save, "demo keyframe cadence in ticks (~2s @ 72Hz) — file size vs seek latency"),
 
         // ---- world-item pickups (T35: common/items/* + server/items/items.qc; values from balance-xonotic.cfg
         //      + _all.cfg). Gametype item filters and the weapon-arena gate handle the default -1.

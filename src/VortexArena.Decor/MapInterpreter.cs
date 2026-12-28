@@ -183,6 +183,7 @@ public static class MapInterpreter
             Entities = entities,
             Questions = questions,
             BlockRegions = blockRegions,
+            Passages = DecorPassage.Find(doc),
             UsedSpawnSeeds = usedSpawnSeeds,
         };
     }
@@ -487,6 +488,7 @@ public static class MapInterpreter
         }
 
         // Rasterize all solid convex records into the occupancy grid.
+        var joints = new Dictionary<int, (byte Corners, byte Tag)>();
         for (int i = 0; i < solids.Count; i++)
         {
             SolidRecord s = solids[i];
@@ -494,6 +496,7 @@ public static class MapInterpreter
             Vector3 size = s.Size;
             bool isThin = size.X < grid.CellSize - 0.5f || size.Y < grid.CellSize - 0.5f || size.Z < grid.CellSize - 0.5f;
             float coreHalf = isThin ? MathF.Max(4f, (grid.CellSize - MathF.Min(size.X, MathF.Min(size.Y, size.Z))) * 0.5f) : 0f;
+            float[]? lean = isThin ? null : LeaningSlack(s, grid.CellSize);
 
             int x0 = Math.Clamp((int)MathF.Floor(s.BoundsMin.X / grid.CellSize) - minX, 0, nx - 1);
             int y0 = Math.Clamp((int)MathF.Floor(s.BoundsMin.Y / grid.CellSize) - minY, 0, ny - 1);
@@ -507,15 +510,24 @@ public static class MapInterpreter
             for (int lx = x0; lx <= x1; lx++)
             {
                 Vector3 c = grid.LocalCenter(lx, ly, lz);
-                if (PointOrCoreInBrush(s.Brush, c, coreHalf))
+                if (PointOrCoreInBrush(s.Brush, c, coreHalf, lean))
                 {
                     int idx = grid.Index(lx, ly, lz);
                     // Opaque solid takes precedence over sky/glass if overlapping.
                     if (grid.Occ[idx] != OccSolid || tag == OccSolid)
                         grid.Occ[idx] = tag;
                 }
+                else if (!isThin && CornersInBrush(s.Brush, c) is not 0 and var corners)
+                {
+                    int idx = grid.Index(lx, ly, lz);
+                    var seen = joints.GetValueOrDefault(idx);
+                    joints[idx] = ((byte)(seen.Corners | corners), seen.Corners == 0 || tag == OccSolid ? tag : seen.Tag);
+                }
             }
         }
+        // A centre on the joint of two brushes is inside neither, and would leave a gap in the wall for a room to run through.
+        foreach (var (idx, joint) in joints)
+            if (joint.Corners == 0xFF && !IsBlockingOcc(grid.Occ[idx])) grid.Occ[idx] = joint.Tag;
 
         // Compute per-column floor-below & ceiling-above masks plus 4-direction horizontal wall enclosure so
         // open-top courtyards stay cleanly inside their walls without spilling over rooflines onto adjacent roofs.
@@ -632,8 +644,10 @@ public static class MapInterpreter
                 seedIndices.Add(bestSeed);
         }
 
-        // 6-connected BFS playable-air flood.
+        // 6-connected BFS playable-air flood. It goes on behind glass and grates, which a player looks through, but the
+        // panes themselves are no part of a room.
         var queue = new Queue<int>(4096);
+        var panes = new HashSet<int>();
         seedIndices.Sort();
         for (int i = 0; i < seedIndices.Count; i++)
         {
@@ -648,7 +662,7 @@ public static class MapInterpreter
         while (queue.Count > 0)
         {
             int cur = queue.Dequeue();
-            grid.PlayableIndices.Add(cur);
+            if (grid.Playable[cur]) grid.PlayableIndices.Add(cur);
             grid.FromIndex(cur, out int lx, out int ly, out int lz);
 
             for (int d = 0; d < Offsets6.Length; d++)
@@ -661,6 +675,11 @@ public static class MapInterpreter
                 int nIdx = grid.Index(nx2, ny2, nz2);
                 if (grid.Playable[nIdx])
                     continue;
+                if (grid.Occ[nIdx] == OccGlass)
+                {
+                    if (panes.Add(nIdx)) queue.Enqueue(nIdx);
+                    continue;
+                }
                 if (!IsEligibleAir(nx2, ny2, nz2))
                     continue;
                 grid.Playable[nIdx] = true;
@@ -679,18 +698,60 @@ public static class MapInterpreter
 
     private static bool IsBlockingOcc(byte occ) => occ is OccSolid or OccSky or OccGlass;
 
-    private static bool PointOrCoreInBrush(VmapBrush brush, Vector3 center, float coreHalf)
+    /// <summary>
+    /// How far each face of a brush has to be pushed out for the brush to stop a flood through the grid, or null when it does already.
+    /// A thin wall that leans or runs at an angle has a deep bounding box and still slips between the centres of the cells.
+    /// </summary>
+    private static float[]? LeaningSlack(SolidRecord s, float cell)
+    {
+        float[]? slack = null;
+        for (int i = 0; i < s.Brush.Faces.Count; i++)
+        {
+            if (s.Windings[i].Length < 3) continue;
+            var plane = s.Brush.Faces[i].Plane;
+            var n = plane.Normal;
+            float most = MathF.Max(MathF.Abs(n.X), MathF.Max(MathF.Abs(n.Y), MathF.Abs(n.Z)));
+            // Square to the grid, the bounds have already answered.
+            if (most > .999f) continue;
+            float deep = 0;
+            foreach (var w in s.Windings) foreach (var v in w) deep = MathF.Max(deep, -plane.Distance(v));
+            // The flood moves along one axis at a time, so a slab this deep has a cell in every step across it.
+            float missing = cell * most - deep;
+            if (missing <= 0) continue;
+            if (slack == null) Array.Fill(slack = new float[s.Brush.Faces.Count], -0.05f);
+            slack[i] = missing * .5f + .1f;
+        }
+        return slack;
+    }
+
+    private static bool PointOrCoreInBrush(VmapBrush brush, Vector3 center, float coreHalf, float[]? lean)
     {
         for (int i = 0; i < brush.Faces.Count; i++)
         {
             VmapPlane p = brush.Faces[i].Plane;
             float slack = coreHalf > 0f
                 ? (MathF.Abs(p.Normal.X) + MathF.Abs(p.Normal.Y) + MathF.Abs(p.Normal.Z)) * coreHalf
-                : -0.05f;
+                : lean?[i] ?? -0.05f;
             if (p.Distance(center) > slack)
                 return false;
         }
         return true;
+    }
+
+    // Which of the eight directions around a point on a brush's surface lie in the brush: a bit for each.
+    private static byte CornersInBrush(VmapBrush brush, Vector3 center)
+    {
+        int corners = 0xFF;
+        foreach (var f in brush.Faces)
+        {
+            float d = f.Plane.Distance(center);
+            if (d > 0.05f) return 0;
+            if (d <= -0.05f) continue;
+            var n = f.Plane.Normal;
+            for (int i = 0; i < 8; i++)
+                if (((i & 1) != 0 ? n.X : -n.X) + ((i & 2) != 0 ? n.Y : -n.Y) + ((i & 4) != 0 ? n.Z : -n.Z) > 0) corners &= ~(1 << i);
+        }
+        return (byte)corners;
     }
 
     private static bool TryFindEligibleSeedNear(
@@ -1124,7 +1185,9 @@ public static class MapInterpreter
                     if (!finalCounts.ContainsKey(small) || finalCounts.Count <= 1)
                         break;
 
+                    // A pocket behind a grate touches no room: it belongs to the one that looks into it.
                     var contact = new Dictionary<int, int>();
+                    for (int reach = 1; reach <= 4 && contact.Count == 0; reach++)
                     for (int i = 0; i < grid.PlayableIndices.Count; i++)
                     {
                         int idx = grid.PlayableIndices[i];
@@ -1133,11 +1196,16 @@ public static class MapInterpreter
                         grid.FromIndex(idx, out int lx, out int ly, out int lz);
                         for (int d = 0; d < Offsets6.Length; d++)
                         {
-                            int nx2 = lx + Offsets6[d].Dx, ny2 = ly + Offsets6[d].Dy, nz2 = lz + Offsets6[d].Dz;
-                            if (!grid.InBounds(nx2, ny2, nz2))
-                                continue;
-                            int nIdx = grid.Index(nx2, ny2, nz2);
-                            if (!grid.Playable[nIdx])
+                            int nIdx = idx;
+                            bool open = true;
+                            for (int k = 1; k <= reach && open; k++)
+                            {
+                                open = k == 1 || grid.Occ[nIdx] == OccGlass;
+                                int nx2 = lx + Offsets6[d].Dx * k, ny2 = ly + Offsets6[d].Dy * k, nz2 = lz + Offsets6[d].Dz * k;
+                                open &= grid.InBounds(nx2, ny2, nz2);
+                                if (open) nIdx = grid.Index(nx2, ny2, nz2);
+                            }
+                            if (!open || !grid.Playable[nIdx])
                                 continue;
                             int nb = cellBasin[nIdx];
                             if (nb != small && nb > 0)
@@ -1479,6 +1547,7 @@ public static class MapInterpreter
     {
         candidates = new List<CandidateFace>(solids.Count * 4);
         Dictionary<(int, int, int), List<SolidRecord>>? index = null;
+        AirCrawl? crawl = null;
 
         for (int sIdx = 0; sIdx < solids.Count; sIdx++)
         {
@@ -1514,7 +1583,7 @@ public static class MapInterpreter
                 // Probe playable-air voxels along +normal to find owning RoomId.
                 int roomId = VoteFaceRoomId(verts, centroid, n, grid);
                 if (roomId <= 0)
-                    roomId = VoteSmallFaceRoomId(verts, centroid, n, grid, solids, ref index);
+                    roomId = VoteSmallFaceRoomId(verts, centroid, n, grid, solids, ref index, ref crawl);
                 if (roomId <= 0)
                     continue;
 
@@ -1757,6 +1826,7 @@ public static class MapInterpreter
         {
             if (!patch.IsValid || owned.Contains(patch.Id) || (patch.SurfaceFlags & (SurfaceNoDraw | SurfaceSky)) != 0
                 || (patch.ContentFlags & (ContentsTranslucent | ContentsWater | ContentsSlime | ContentsLava)) != 0
+                || VmapBrush.IsPassable(patch.SurfaceFlags, patch.ContentFlags)
                 || VmapBrush.IsToolMaterial(patch.Material) || IsGlassMaterial(patch.Material))
                 continue;
             Vector3 lo = patch.Controls[0], hi = lo, sum = Vector3.Zero;
@@ -1850,7 +1920,7 @@ public static class MapInterpreter
     /// riser, a ledge, the side of a sill. Walks from the exact front of the face through open air to the nearest known voxel.
     /// </summary>
     private static int VoteSmallFaceRoomId(Vector3[] verts, Vector3 centroid, Vector3 normal, VoxelGridData grid,
-        List<SolidRecord> solids, ref Dictionary<(int, int, int), List<SolidRecord>>? index)
+        List<SolidRecord> solids, ref Dictionary<(int, int, int), List<SolidRecord>>? index, ref AirCrawl? crawl)
     {
         const float Bin = 128;
         static int Cell(float v) => (int)MathF.Floor(v / Bin);
@@ -1883,7 +1953,7 @@ public static class MapInterpreter
             return true;
         }
         // Straight ahead first, then up over a tread, then down below a lip.
-        ReadOnlySpan<(float Out, float Up)> steps = normal.Z > .7f || normal.Z < -.7f ? [(12, 0), (20, 0), (28, 0)]
+        ReadOnlySpan<(float Out, float Up)> steps = normal.Z > .7f || normal.Z < -.7f ? [(12, 0), (20, 0), (28, 0), (40, 0), (52, 0)]
             : [(12, 0), (20, 0), (12, 12), (20, 20), (12, 24), (28, 28), (12, -12), (20, -20)];
         var flat = normal with { Z = 0 };
         var votes = new Dictionary<int, int>();
@@ -1900,6 +1970,14 @@ public static class MapInterpreter
                 int n = Math.Clamp((int)((b - a).Length() / 11), 1, 64);
                 for (int k = 0; k < n; k++) yield return Vector3.Lerp(a, b, (k + .5f) / n) + inward * 1.5f;
             }
+            // Most of a large floor may lie under other brushes, and a pit show a strip of it.
+            for (int i = 2; votes.Count == 0 && i < verts.Length; i++)
+            {
+                Vector3 a = verts[i - 1] - verts[0], b = verts[i] - verts[0];
+                int n = Math.Min(16, (int)(MathF.Max(a.Length(), b.Length()) / 48));
+                for (int u = 0; u < n; u++)
+                for (int v = 0; votes.Count == 0 && u + v < n; v++) yield return verts[0] + a * ((u + .4f) / n) + b * ((v + .4f) / n);
+            }
         }
         foreach (var sample in Samples())
         {
@@ -1912,6 +1990,8 @@ public static class MapInterpreter
                 // Rise first and then go forward, as a foot does on a stair.
                 var bend = up == 0 ? (start + q) * .5f : start + flat * 2 + Vector3.UnitZ * up;
                 if (!Open(q) || !Open(bend) || !Open((start + bend) * .5f) || !Open((bend + q) * .5f)) continue;
+                // The bottom of a pit may lie right under a deep grate.
+                if (ahead > 28 && (!Open(start + normal * (ahead * .125f)) || !Open(start + normal * (ahead * .375f)) || !Open(start + normal * (ahead * .625f)) || !Open(start + normal * (ahead * .875f)))) continue;
                 votes[room] = votes.GetValueOrDefault(room) + 1;
                 break;
             }
@@ -1928,7 +2008,82 @@ public static class MapInterpreter
                 break;
             }
         }
-        return votes.Count == 0 ? 0 : votes.OrderByDescending(v => v.Value).ThenBy(v => v.Key).First().Key;
+        return votes.Count == 0 ? (crawl ??= new(grid, Open)).RoomOf(verts, centroid, normal) : votes.OrderByDescending(v => v.Value).ThenBy(v => v.Key).First().Key;
+    }
+
+    /// <summary>
+    /// Finds the room of a face that looks across a shallow niche, under a lintel or along a slit, where the way out turns a corner:
+    /// feels its way through the open air in short steps. Gives up after 48 units, so a face out in the void finds nothing.
+    /// </summary>
+    private sealed class AirCrawl(VoxelGridData grid, Func<Vector3, bool> open)
+    {
+        private const float Step = 8;
+        private const int Reach = 6;
+
+        // Points of a lattice over the map at even places and the ways between them at odd ones, shared by all faces.
+        private readonly Dictionary<(int X, int Y, int Z), bool> _open = [];
+        // The room found from a point, or 0 with the number of steps already searched around it in vain.
+        private readonly Dictionary<(int X, int Y, int Z), (int Room, int Steps)> _known = [];
+
+        private static Vector3 At((int X, int Y, int Z) p) => new Vector3(p.X, p.Y, p.Z) * (Step / 2) + new Vector3(Step / 2);
+
+        private bool Open((int X, int Y, int Z) p)
+        {
+            if (!_open.TryGetValue(p, out bool air)) _open[p] = air = open(At(p));
+            return air;
+        }
+
+        public int RoomOf(Vector3[] verts, Vector3 centroid, Vector3 normal)
+        {
+            for (int i = -1; i < verts.Length; i++)
+            {
+                var start = (i < 0 ? centroid : Vector3.Lerp(centroid, verts[i], .8f)) + normal * 3;
+                if (!open(start)) continue;
+                var low = (start - new Vector3(Step / 2)) / Step;
+                for (int c = 0; c < 8; c++)
+                {
+                    var p = (2 * ((int)MathF.Floor(low.X) + (c & 1)), 2 * ((int)MathF.Floor(low.Y) + (c >> 1 & 1)), 2 * ((int)MathF.Floor(low.Z) + (c >> 2)));
+                    if (Vector3.Dot(At(p) - start, normal) > -2.5f && Open(p) && open((At(p) + start) * .5f) && Search(p) is > 0 and var room) return room;
+                }
+            }
+            return 0;
+        }
+
+        private int Search((int X, int Y, int Z) from)
+        {
+            if (_known.TryGetValue(from, out var known) && (known.Room > 0 || known.Steps >= Reach)) return known.Room;
+            var seen = new Dictionary<(int X, int Y, int Z), int> { [from] = 0 };
+            var queue = new Queue<(int X, int Y, int Z)>();
+            queue.Enqueue(from);
+            while (queue.TryDequeue(out var at))
+            {
+                int far = seen[at];
+                int room = grid.WorldToLocal(At(at), out int x, out int y, out int z) ? grid.RoomId[grid.Index(x, y, z)] : 0;
+                if (_known.TryGetValue(at, out var was))
+                {
+                    if (room <= 0) room = was.Room;
+                    if (room <= 0 && was.Steps >= Reach - far) continue;
+                }
+                if (room > 0)
+                {
+                    _known[from] = (room, 0);
+                    return room;
+                }
+                if (far == Reach) continue;
+                foreach (var (dx, dy, dz) in Offsets6)
+                {
+                    var next = (at.X + 2 * dx, at.Y + 2 * dy, at.Z + 2 * dz);
+                    if (!seen.ContainsKey(next) && Open((at.X + dx, at.Y + dy, at.Z + dz)) && Open(next))
+                    {
+                        seen[next] = far + 1;
+                        queue.Enqueue(next);
+                    }
+                }
+            }
+            foreach (var (p, far) in seen)
+                if (!_known.TryGetValue(p, out var was) || was.Room <= 0 && was.Steps < Reach - far) _known[p] = (0, Reach - far);
+            return 0;
+        }
     }
 
     internal static SurfaceClass ClassifyNormal(Vector3 n)
@@ -2002,7 +2157,9 @@ public static class MapInterpreter
                 || cn.Equals("worldspawn", StringComparison.OrdinalIgnoreCase)
                 || cn.Equals("func_group", StringComparison.OrdinalIgnoreCase)
                 || cn.Equals("info_null", StringComparison.OrdinalIgnoreCase)
-                || cn.Equals("info_notnull", StringComparison.OrdinalIgnoreCase))
+                || cn.Equals("info_notnull", StringComparison.OrdinalIgnoreCase)
+                // The light of a former decoration, which is left out like its brushes.
+                || e.Fields.ContainsKey(FreezeDecorPieceOp.LightSourceField))
                 continue;
 
             GameplayEntityKind kind = ClassifyEntityKind(cn, out float clearance);

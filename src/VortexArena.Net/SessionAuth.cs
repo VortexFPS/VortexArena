@@ -102,6 +102,12 @@ public sealed class PlayerIdentity : IDisposable
     public byte[] Sign(ReadOnlySpan<byte> challenge) =>
         _key.SignData(challenge, Hash, DSASignatureFormat.IeeeP1363FixedFieldConcatenation);
 
+    /// <summary>Show an account service that this key belongs to the account the player is signed in to. The text is
+    /// put together here, from what the game itself knows, and hashed with SHA-512: <see cref="Sign"/> signs any
+    /// bytes a game server sends, so nothing it can produce may count as this proof.</summary>
+    public byte[] SignAccountLink(string issuer, string accountId, string challenge) =>
+        Conductor.Protocol.AccountLink.Sign(_key, issuer, accountId, challenge);
+
     /// <summary>Compute the fingerprint (lowercase hex SHA-256) for an arbitrary SPKI public-key blob —
     /// shared by <see cref="Fingerprint"/> and useful server-side to derive the id of a verified key
     /// without constructing a full <see cref="PlayerIdentity"/>.</summary>

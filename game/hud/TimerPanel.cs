@@ -181,6 +181,8 @@ public partial class TimerPanel : HudPanel
     /// <summary>Hide the round subtimer (QC: round not running).</summary>
     public void ClearRound() => _roundActive = false;
 
+    internal bool HasRoundClock => _roundActive;
+
     /// <summary>
     /// Register the behavior cvar defaults (QC timer.qh autocvars). Invoked once at boot by
     /// <c>HudConfig.RegisterDefaults</c> via reflection; <c>Register</c> is idempotent so re-running is safe.
@@ -284,6 +286,17 @@ public partial class TimerPanel : HudPanel
         return FormatSeconds(v);
     }
 
+    /// <summary>For the scoreboard: whole seconds left when there is a time limit, else played, and the note shown
+    /// under the clock ("Warmup", "Overtime"). -1 before the match clock is known.</summary>
+    public int ClockSeconds(out bool remaining, out string note)
+    {
+        float limit = ActiveTimeLimit();
+        remaining = limit > 0f;
+        note = ResolveSubtext();
+        if (!_fed) return -1;
+        return (int)(remaining ? TimeLeft(CurrentTime(), MatchStartTime, limit, false) : TimeElapsed(CurrentTime(), MatchStartTime, false));
+    }
+
     /// <summary>QC timelimit selection: warmup uses WARMUP_TIMELIMIT, otherwise TIMELIMIT*60 (seconds).</summary>
     private float ActiveTimeLimit() => WarmupStage ? WarmupTimeLimitSeconds : TimeLimitSeconds;
 
@@ -363,6 +376,8 @@ public partial class TimerPanel : HudPanel
 
     protected override void DrawPanel()
     {
+        if (EditorSession) return;   // no match clock in an editor session (editor top bar owns this strip)
+
         // Self-blank: draw NOTHING (not even the skin frame) until the match/net layer feeds state. Prevents a
         // bogus count-up clock on a pure --connect client / GameDemo where the panel is auto-discovered but
         // never wired (contract §6).

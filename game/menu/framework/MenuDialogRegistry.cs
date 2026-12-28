@@ -25,17 +25,17 @@ public static class MenuDialogRegistry
     // QC dialog .name → screen factory. Names match the strings menu_cmd.qc / dialog_gamemenu.qc use.
     private static readonly Dictionary<string, Func<Control>> Factories = new(StringComparer.OrdinalIgnoreCase)
     {
-        ["nexposee"]    = () => new MainMenu(),                       // the main-menu fan (QC nexposee)
-        ["servers"]     = () => new MultiplayerScreen(),             // the server browser host (QC dialog_multiplayer w/ Servers tab)
-        ["profile"]     = () => new DialogMultiplayerProfile(),      // QC dialog_multiplayer_profile
-        ["settings"]    = () => new DialogSettings(),                // QC dialog_settings
-        ["inputsettings"]  = () => MakeSettings("Input"),           // QC inputsettings → Settings on the Input tab
-        ["videosettings"]  = () => MakeSettings("Video"),           // QC videosettings → Settings on the Video tab
-        ["guide"]       = () => new DialogMediaGuide(),             // QC dialog_multiplayer_media_screenshot's guide → the entry guide
+        ["nexposee"]    = () => Vortex.VortexMenu.CreateMain(),                       // the main-menu fan (QC nexposee)
+        ["servers"]     = () => Vortex.VortexMenu.CreateFor("servers") ?? new MultiplayerScreen(),             // the server browser host (QC dialog_multiplayer w/ Servers tab)
+        ["profile"]     = () => Vortex.VortexMenu.CreateFor("profile") ?? new DialogMultiplayerProfile(),      // QC dialog_multiplayer_profile
+        ["settings"]    = () => Vortex.VortexMenu.CreateFor("settings") ?? new DialogSettings(),                // QC dialog_settings
+        ["inputsettings"]  = () => Vortex.VortexMenu.CreateFor("inputsettings") ?? MakeSettings("Input"),           // QC inputsettings → Settings on the Input tab
+        ["videosettings"]  = () => Vortex.VortexMenu.CreateFor("videosettings") ?? MakeSettings("Video"),           // QC videosettings → Settings on the Video tab
+        ["guide"]       = () => Vortex.VortexMenu.CreateFor("guide") ?? new DialogMediaGuide(),             // QC dialog_multiplayer_media_screenshot's guide → the entry guide
         ["quitdialog"]  = () => new QuitDialog(),                   // QC menu_showquitdialog
         // QC dialog_teamselect registers .name "TeamSelect"; binds-xonotic.cfg `bind F5 team_selection_show`.
         // The dialog class existed but was unreachable — nothing registered its QC name, so F5 was a dead key.
-        ["TeamSelect"]  = () => new DialogTeamSelect(),             // QC dialog_teamselect (F5)
+        ["TeamSelect"]  = () => Vortex.VxTeamSelect.Create(),           // QC dialog_teamselect (F5)
         ["hudpanels"]   = () => new DialogHudPanels(),              // HUD-panel config host (menu_showhudoptions)
         // QC dialog_sandboxtools registers .name "SandboxTools"; binds-xonotic.cfg `bind F7 menu_showsandboxtools`
         // aliases (commands.cfg) to `menu_cmd directmenu SandboxTools`, which flows MenuCommand→OpenDialog→
@@ -51,13 +51,14 @@ public static class MenuDialogRegistry
         ["Welcome"]      = () => new DialogWelcome(),               // QC dialog_welcome
         // XonoticWinnerDialog has no QC .name (main.winnerDialog is opened by reference); "Winner" is the port's.
         ["Winner"]       = () => new DialogWinner(),
-        ["BotPolicies"] = () => new DialogBotPolicies(),            // Vortex bot movement laboratory (F11)
-        ["EditorSettings"] = () => new DialogEditorSettings(),      // Unified map editor settings (F10 / S1)
+        ["BotPolicies"] = () => Vortex.VortexMenu.CreateFor("BotPolicies") ?? new DialogBotPolicies(), // Bot brain & neural models (F11)
+        ["PlayerForge"] = () => Vortex.VortexMenu.CreateFor("PlayerForge") ?? new DialogMultiplayerProfile(), // Character workshop; the classic menu has only the profile
+        ["EditorSettings"] = () => Vortex.VortexMenu.CreateFor("EditorSettings") ?? new DialogEditorSettings(),      // Unified map editor settings (F10 / S1)
         // QC `menu_cmd skinselect`/`languageselect` remap to the skinselector/languageselector dialogs. Those QC
         // dialogs are the skin list / language list; the port folds both into the Settings dialog's User tab
         // (dialog_settings_user.qc — the faithful home of both pickers), so the *select overlay verbs resolve there.
-        ["skinselector"]     = () => MakeSettings("User"),
-        ["languageselector"] = () => MakeSettings("User"),
+        ["skinselector"]     = () => Vortex.VortexMenu.CreateFor("skinselector") ?? MakeSettings("User"),
+        ["languageselector"] = () => Vortex.VortexMenu.CreateFor("languageselector") ?? MakeSettings("User"),
 
         // ---- HUD editor dialogs (QC names). dialog_hudsetup_exit.qh registers "HUDExit" (the editor's ESC →
         // `menu_showhudexit` → `menu_cmd directmenu HUDExit`); each dialog_hudpanel_<p>.qh registers

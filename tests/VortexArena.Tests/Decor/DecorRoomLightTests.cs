@@ -191,10 +191,10 @@ public class DecorRoomLightTests
         foreach (var theme in catalog.Packs.Where(t => t.Id != "none"))
         foreach (var form in Enum.GetValues<LampForm>())
         {
-            var m = DecorKitGeometry.GenerateLamp(theme.Id, form, Vector3.Zero, Vector3.UnitX, 40);
+            var m = DecorKitGeometry.GenerateLamp(theme.LampStyle, form, Vector3.Zero, Vector3.UnitX, 40);
             Assert.True(m.ValidateGeometry(out var error), $"{theme.Id} {form} {error}");
             Assert.InRange(m.BoundsMax.Z, -.01f, .2f);
-            float reach = DecorKitGeometry.LampRadius(theme.Id, form);
+            float reach = DecorKitGeometry.LampRadius(theme.LampStyle, form);
             Assert.All(m.Vertices, v => Assert.True(Math.Max(Math.Abs(v.X), Math.Abs(v.Y)) <= reach + .5f, $"{theme.Id} {form} reaches {v}"));
             // Bright colours are glass and give the light of the lamp. The housing stays below them.
             Assert.True(m.Colors.Any(c => Math.Max(c.X, Math.Max(c.Y, c.Z)) >= .76f), $"{theme.Id} {form} has no glass");

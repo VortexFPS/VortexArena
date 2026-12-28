@@ -24,7 +24,7 @@ namespace VortexArena.Game.Editor.Radiant;
 /// </summary>
 public sealed partial class EditorSurfacePanel : EditorHudPanel
 {
-    public const float BaseWidthPx = 312f;
+    public const float BaseWidthPx = 252f;
 
     private const string TabSurface = "surface";
     private const string TabTextures = "textures";
@@ -93,6 +93,7 @@ public sealed partial class EditorSurfacePanel : EditorHudPanel
     private readonly List<string> _groupIds = new();
 
     private string _activeTab = TabSurface;
+    private bool _textureGridDirty;
     private VmapDocument? _doc;
     private EditorSurfaceSnapshot _snapshot = EditorSurfaceSnapshot.Empty;
     private int _lastGeomVersion = -1;
@@ -112,9 +113,12 @@ public sealed partial class EditorSurfacePanel : EditorHudPanel
 
         PanelId = "radiant.surface";
         Name = "EditorSurfacePanel";
-        ConfigureHeader("Surface & Textures", EditorIconId.ToolShader, collapsible: true, closable: false);
 
-        _tabStrip = new EditorSegmentedControl { Name = "SurfaceTabStrip" };
+        _tabStrip = new EditorSegmentedControl
+        {
+            Name = "SurfaceTabStrip",
+            ItemRole = EditorButtonRole.UnderlineTab,
+        };
         _tabStrip.SetItems(new[]
         {
             new EditorSegmentItem(TabSurface, "Surface", EditorIconId.ToolFace, Tooltip: "Inspect and align selected face UVs and material layers"),
@@ -418,12 +422,23 @@ public sealed partial class EditorSurfacePanel : EditorHudPanel
         SelectTab(TabTextures);
     }
 
+    /// <summary>True when the embedded Texture Browser tab is currently selected.</summary>
+    public bool IsTexturesTabActive => _activeTab == TabTextures;
+
     /// <summary>Populate the embedded Texture Browser with the asset system's shader catalog.</summary>
     public void SetMaterials(IEnumerable<string> materialNames)
     {
         _browserModel.SetMaterials(materialNames);
         RebuildGroupDropdown();
-        RebuildTextureGrid();
+        if (_activeTab == TabTextures && Visible)
+        {
+            _textureGridDirty = false;
+            RebuildTextureGrid();
+        }
+        else
+        {
+            _textureGridDirty = true;
+        }
     }
 
     /// <summary>
@@ -541,6 +556,19 @@ public sealed partial class EditorSurfacePanel : EditorHudPanel
         _texEmptyLabel.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, captionPx);
         _texEmptyLabel.AddThemeColorOverride(EditorHudStyle.PropFontColor, EditorHudPalette.DimText);
 
+        var sideBox = new StyleBoxFlat
+        {
+            BgColor = EditorHudPalette.SurfaceSolid,
+            BorderColor = EditorHudPalette.Border,
+            BorderWidthLeft = 1,
+            BorderWidthRight = 0,
+            BorderWidthTop = 0,
+            BorderWidthBottom = 0,
+            AntiAliasing = false,
+        };
+        AddThemeStyleboxOverride(EditorHudStyle.PropPanel, sideBox);
+        SetBodyPadding(EditorHudStyle.Px(10, s), EditorHudStyle.Px(8, s));
+
         _rotMinus15Btn.HudScale = s;
         _rotPlus15Btn.HudScale = s;
         _rot90Btn.HudScale = s;
@@ -560,7 +588,14 @@ public sealed partial class EditorSurfacePanel : EditorHudPanel
         _surfaceTab.Visible = _activeTab == TabSurface;
         _texturesTab.Visible = _activeTab == TabTextures;
         if (_activeTab == TabTextures)
+        {
+            if (_textureGridDirty)
+            {
+                _textureGridDirty = false;
+                RebuildTextureGrid();
+            }
             RefreshVisibleThumbnails();
+        }
     }
 
     private void ApplySurfaceSnapshot()

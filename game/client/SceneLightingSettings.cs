@@ -207,6 +207,8 @@ public static class SceneLightingSettings
 
         // ---- r_bloom / r_sky (the two Environment toggles the Effects tab always bound) --------------
         _env.GlowEnabled = bloomOn;
+        // Take the weather's fog out first: it reads the map's own fog back from here on the next frame.
+        Atmosphere.AtmosphereHost.Current?.ReleaseFog();
         _env.FogEnabled = depthFogOn;
         Particles.ParticleFog.Apply(_env);
         ApplySky(skyOn);

@@ -118,6 +118,15 @@ namespace VortexArena.Common.Framework
         /// <summary>Port: sim time target_music_use last fired (-1 = never). The client player evaluates the
         /// lifetime window against this (QC stamps <c>e.lifetime = time + tim</c> client-side on receive).</summary>
         public float MusicActivationTime = -1f;
+
+        // ---- target_weather ----
+        public string WeatherText = "";  // key "atmo_weather": a preset with changes, a cycle, or "map"
+        public float WeatherFade = VortexArena.Common.Gameplay.TargetWeather.DefaultFade; // key "fade_time": seconds a change takes
+        public bool WeatherOn;           // a toggling one that is in effect
+
+        // ---- destination orientation (teleport_dest / target_position) ----
+        /// <summary>True when the map entity carried an explicit <c>mangle</c> key (so setup must not overwrite it with <see cref="Angles"/>, even if <c>mangle</c> is <c>0 0 0</c>).</summary>
+        public bool HasExplicitMAngle;
     }
 }
 
@@ -146,12 +155,23 @@ namespace VortexArena.Common.Gameplay
                 e.Angles = new Vector3(-90, 0, 0);
             else if (e.Angles == new Vector3(0, -2, 0))
                 e.Angles = new Vector3(90, 0, 0);
+            if (TryVec(fields, "mangle", out Vector3 mangle))
+            {
+                e.MAngle = mangle;
+                e.HasExplicitMAngle = true;
+            }
 
             // --- effect / emitter keys ---
             if (fields.TryGetValue("mdl", out string? mdl)) e.Mdl = mdl;
             if (TryF(fields, "impulse", out float imp)) e.Impulse = imp;
-            if (e.ClassName == "trigger_magicear" && TryF(fields, "radius", out float earRadius))
-                e.ImpulseRadius = Nonnegative(earRadius);
+            if (e.ClassName is "trigger_magicear" or "trigger_impulse" && TryF(fields, "radius", out float triggerRadius))
+                e.ImpulseRadius = Nonnegative(triggerRadius);
+            // trigger_gravity / entity gravity multiplier (worldspawn uses "gravity" for sv_gravity, not Entity.Gravity).
+            if (e.ClassName != "worldspawn" && TryF(fields, "gravity", out float grav))
+                e.Gravity = grav;
+            // trigger_impulse strength + radial falloff mode (FALLOFF_NO/LINEAR/LINEAR_INV).
+            if (TryF(fields, "strength", out float strength)) e.Strength = strength;
+            if (TryF(fields, "falloff", out float falloff)) e.Falloff = (int)falloff;
             if (TryF(fields, "waterlevel", out float wl)) e.ParticleJitter = wl;
             if (TryF(fields, "count", out float cntF))
             {
@@ -214,6 +234,13 @@ namespace VortexArena.Common.Gameplay
             if (TryF(fields, "fade_time", out float ft)) e.MusicFadeIn = ft;
             if (TryF(fields, "fade_rate", out float fr)) e.MusicFadeOut = fr;
 
+            // --- target_weather keys ---
+            if (e.ClassName == "target_weather")
+            {
+                if (fields.TryGetValue(VortexArena.Common.Atmosphere.AtmoKeys.Weather, out string? weather)) e.WeatherText = weather;
+                if (TryF(fields, "fade_time", out float change)) e.WeatherFade = System.MathF.Max(change, 0f);
+            }
+
             // --- target_changelevel keys (QC .chmap / .gametype, changelevel.qc:3) ---
             //     `chmap` = the map to switch to ("" = end the match); `gametype` = the next map's gametype.
             //     Without these the named-chmap + gametype-switch branches of target_changelevel_use are
@@ -227,6 +254,7 @@ namespace VortexArena.Common.Gameplay
                 if (TryF(fields, "dmg_radius", out float radius)) e.DmgRadius = radius;
                 if (TryF(fields, "dmg_edge", out float edge)) e.DmgEdge = edge;
                 if (TryF(fields, "dmg_force", out float force)) e.DmgForce = force;
+                if (fields.TryGetValue("mdl_dead", out string? mdlDead)) e.MdlDead = mdlDead;
             }
 
             // --- keys GameWorld promotes but GameDemo's slimmer twin never did (demo-path completion) ---

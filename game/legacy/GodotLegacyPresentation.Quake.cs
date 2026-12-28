@@ -30,7 +30,7 @@ public sealed partial class GodotLegacyPresentation
     private sealed class NetEntity
     {
         public long LastFrame = long.MinValue;
-        public int ModelIndex, Effects;
+        public int ModelIndex, Effects, SnapGeneration;
         public LegacyNetworkEntityAnimation Animation;
         public LegacyNetworkEntityTrail Trail;
         /// <summary>render.shadertime: cl.time when the entity appeared; a skin group's clock starts there.</summary>
@@ -91,7 +91,7 @@ public sealed partial class GodotLegacyPresentation
     /// is not about where it is: the effects its model adds, EF_ROTATE's spin, which poses it is in, and its
     /// trail. Returns the entity's effects with the model's included.
     /// </summary>
-    private int UpdateNetworkEntity(int key, in EntityState entity, LegacyModel? model, bool isStatic,
+    private int UpdateNetworkEntity(int key, in EntityState entity, LegacyModel? model, bool isStatic, int snapGeneration,
         ref QcVector origin, ref QcVector angles, out NetEntity net)
     {
         if (!_netEntities.TryGetValue(key, out NetEntity? record))
@@ -126,9 +126,14 @@ public sealed partial class GodotLegacyPresentation
                 net.Animation.Reset(frame, time);
                 net.Trail.Reset();
             }
-            else if (((net.Effects ^ entity.Effects) & EfRestartAnimBit) != 0) net.Animation.Restart(frame, time);
+            else
+            {
+                if (!isStatic && net.SnapGeneration != snapGeneration) net.Trail.Reset();
+                if (((net.Effects ^ entity.Effects) & EfRestartAnimBit) != 0) net.Animation.Restart(frame, time);
+            }
             net.ModelIndex = entity.ModelIndex;
             net.Effects = entity.Effects;
+            net.SnapGeneration = snapGeneration;
             double serverDelta = _state is { } state ? Math.Max(0, state.ServerTime - state.ServerPrevTime) : 0;
             net.Animation.Update(model, frame, time, serverDelta);
         }

@@ -284,9 +284,11 @@ public sealed class Race : GameType
     public Race()
     {
         NetName = "rc";
-        DisplayName = "Race";
+        DisplayName = "Combat Race";
         TeamGame = false;
     }
+
+    public override bool IsHiddenInMenu => true;
 
     /// <summary>The checkpoint entities on the map, indexed by their <see cref="Entity.GtCheckpointIndex"/> (QC g_race_targets).</summary>
     public readonly List<Entity> Checkpoints = new();

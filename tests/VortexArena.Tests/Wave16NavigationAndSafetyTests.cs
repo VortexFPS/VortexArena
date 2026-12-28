@@ -1055,16 +1055,24 @@ public sealed class Wave16NavigationAndSafetyTests
     public void Wave16_AuditF2_RegisterWarps_ExactJumppadHeight0StaticParity_TeleporterUsability_AndCacheInvalidation()
     {
         // Probe 2a: Static height=0 jump-pad from (0, 0, 24) to (600, 0, 87).
-        // Actual Jumppads.CalculateVelocity yields (0, 0, ~317.49) (zero horizontal speed due to float32 quadratic
-        // discriminant roundoff) -> CANNOT reach (600, 0, 87) -> MUST register 0 links!
+        // With QC solve_quadratic vertex fallback (disc < 0 -> x = -b/(2a)), Jumppads.CalculateVelocity yields
+        // a valid horizontal launch (~1511.86, 0, ~317.49) that reaches the upper deck at X=600 -> RegisterWarps
+        // must match runtime physics and admit links when unobstructed, while rejecting an inert no-target
+        // trigger_push_velocity pad (TryComputeLaunchVelocity == false) with (0, 0).
         Vector3 exactVel = Jumppads.CalculateVelocity(new Vector3(0f, 0f, 24f), new Vector3(600f, 0f, 87f), ht: 0f, entityGravity: 0f, gravityOverride: 800f);
-        Assert.Equal(0f, exactVel.X, 4);
+        Assert.InRange(exactVel.X, 1510f, 1514f);
         Assert.Equal(0f, exactVel.Y, 4);
         Assert.InRange(exactVel.Z, 317.4f, 317.6f);
 
+        Vector3 verticalOnlyVel = Jumppads.CalculateVelocity(new Vector3(0f, 0f, 24f), new Vector3(0f, 0f, 87f), ht: 0f, entityGravity: 0f, gravityOverride: 800f);
+        Assert.Equal(0f, verticalOnlyVel.X, 4);
+        Assert.Equal(0f, verticalOnlyVel.Y, 4);
+        Assert.InRange(verticalOnlyVel.Z, 317.4f, 317.6f);
+
         var padCol = new CollisionWorld();
         padCol.AddBrush(Brush.FromBox(new Vector3(-160f, -160f, -32f), new Vector3(160f, 160f, 0f), SuperContents.Solid));
-        padCol.AddBrush(Brush.FromBox(new Vector3(440f, -160f, 31f), new Vector3(760f, 160f, 63f), SuperContents.Solid));
+        // Upper deck starts at X=592, Z=60 (just beneath the X=600, Z_feet=63 apex) with landing runway to X=1120.
+        padCol.AddBrush(Brush.FromBox(new Vector3(592f, -160f, 28f), new Vector3(1120f, 160f, 60f), SuperContents.Solid));
         padCol.BuildGrid();
 
         var gwStaticPad = new GameWorld(padCol, new List<EntityDict>
@@ -1094,19 +1102,54 @@ public sealed class Wave16NavigationAndSafetyTests
             var feats = new MapFeatures();
             feats.Build(gwStaticPad.Services.EntityTable.All, gwStaticPad.Warpzones.Zones);
 
-            // Both with CollisionWorld trace AND geometry-only fallback MUST reject with (0, 0).
+            // Unobstructed QC height=0 static pad genuinely reaches X=600 -> RegisterWarps admits links.
+            (int dWithWorld, int sWithWorld) = NavDistanceField.RegisterWarps(field, feats, padCol);
+            Assert.True(dWithWorld > 0 && sWithWorld > 0, $"Expected valid height=0 static pad links, got ({dWithWorld}, {sWithWorld})");
+
+            NavField fieldNoWorld = NavFieldBaker.Bake(padCol, "w16_audit_f2_ht0_noworld", padCol.GetGeometryHash(), gwStaticPad.Services.EntityTable.All);
+            (int dNoWorld, int sNoWorld) = NavDistanceField.RegisterWarps(fieldNoWorld, feats, world: null);
+            Assert.True(dNoWorld > 0 && sNoWorld > 0, $"Expected valid geometry-only height=0 links, got ({dNoWorld}, {sNoWorld})");
+        }
+        finally
+        {
+            gwStaticPad.Shutdown();
+        }
+
+        // Inert trigger_push_velocity with no target (TryComputeLaunchVelocity == false) MUST register (0, 0) links.
+        var gwInertVelPad = new GameWorld(padCol, new List<EntityDict>
+        {
+            new("worldspawn"),
+            new("info_player_deathmatch", new Vector3(0f, 0f, 24f)),
+            new("trigger_push_velocity", new Vector3(0f, 0f, 16f))
+            {
+                Fields =
+                {
+                    ["mins"] = "-48 -48 -16",
+                    ["maxs"] = "48 48 32",
+                    ["speed"] = "600",
+                    ["count"] = "300",
+                },
+            },
+        });
+        gwInertVelPad.Boot("dm");
+        try
+        {
+            NavField field = NavFieldBaker.Bake(padCol, "w16_audit_f2_inert_velpad", padCol.GetGeometryHash(), gwInertVelPad.Services.EntityTable.All);
+            var feats = new MapFeatures();
+            feats.Build(gwInertVelPad.Services.EntityTable.All, gwInertVelPad.Warpzones.Zones);
+
             (int dWithWorld, int sWithWorld) = NavDistanceField.RegisterWarps(field, feats, padCol);
             Assert.Equal(0, dWithWorld);
             Assert.Equal(0, sWithWorld);
 
-            NavField fieldNoWorld = NavFieldBaker.Bake(padCol, "w16_audit_f2_ht0_noworld", padCol.GetGeometryHash(), gwStaticPad.Services.EntityTable.All);
+            NavField fieldNoWorld = NavFieldBaker.Bake(padCol, "w16_audit_f2_inert_velpad_noworld", padCol.GetGeometryHash(), gwInertVelPad.Services.EntityTable.All);
             (int dNoWorld, int sNoWorld) = NavDistanceField.RegisterWarps(fieldNoWorld, feats, world: null);
             Assert.Equal(0, dNoWorld);
             Assert.Equal(0, sNoWorld);
         }
         finally
         {
-            gwStaticPad.Shutdown();
+            gwInertVelPad.Shutdown();
         }
 
         // Probe 2b: Missing teleporter target, ObserversOnly teleporter, and info_player_observer destination -> ALL 0 links!

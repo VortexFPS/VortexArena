@@ -14,6 +14,13 @@ public static partial class DecorKitGeometry
         "jungle_ruin", "neon_district", "orbital_station", "salt_palace", "stone_keep", "sun_temple", "tideglass", "undercity", "void_platforms",
     ];
 
+    /// <summary>Every centrepiece that a theme may ask for by name.</summary>
+    public static IReadOnlyList<string> CrestStyles { get; } =
+    [
+        .. CrestThemes, "aedicule", "fretwork_gate", "tile_star", "war_shield", "step_fret", "proscenium", "bookcase", "dharma_wheel", "niche_wall", "composition",
+        "starburst_clock", "arcade_screen", "candy_swirl", "airlock", "reactor_ring", "porthole", "orrery", "geode", "coral_fan", "mushrooms",
+    ];
+
     private static bool BuildCrest(OrderPen pen, string order, string theme, Box2 b, float q, OrderPaint p, int seed)
     {
         const float least = 50;
@@ -31,7 +38,7 @@ public static partial class DecorKitGeometry
             "hive" => (1.45f, 1.3f),
             "salt_palace" or "stone_keep" => (1.2f, 1.45f),
             "tideglass" => (1.35f, 1.3f),
-            _ => (1.12f, 1.12f),
+            _ => MotifShape(theme) ?? (1.12f, 1.12f),
         };
         const float gap = 5;
         if (b.Height > b.Width * tall + 34)
@@ -71,13 +78,13 @@ public static partial class DecorKitGeometry
             case "tideglass": crest.Shell(); break;
             case "undercity": crest.Ventilator(); break;
             case "void_platforms": crest.Portal(); break;
-            default: return false;
+            default: return crest.Draw(theme);
         }
         return true;
     }
 
     /// <summary>The centrepieces. Each one is drawn in wall coordinates inside <paramref name="b"/>.</summary>
-    private sealed class Crest(OrderPen pen, Box2 b, float q, OrderPaint p, int seed)
+    private sealed partial class Crest(OrderPen pen, Box2 b, float q, OrderPaint p, int seed)
     {
         // Codes that the shader reads from the alpha of a vertex.
         private const float Stone = .75f, Lit = .5f, Paper = .625f, Garden = .4375f, Leaded = .5625f, LeadedLeft = .53125f, LeadedRight = .59375f;

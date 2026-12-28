@@ -77,13 +77,45 @@ public static class BspToVmap
         var faceIndex = new RenderFaceIndex(bsp);
 
         // ----- brushes: one VmapBrush per BSP brush, faces from its brush sides -----
-        for (int bi = 0; bi < bsp.Brushes.Length; bi++)
+        int brushCount = bsp.Brushes.Length;
+        if (brushCount >= 256)
         {
-            VmapBrush? brush = ImportBrush(bsp, bi, faceIndex);
-            if (brush is not null)
+            var built = new VmapBrush?[brushCount];
+            var opts = new System.Threading.Tasks.ParallelOptions
             {
-                brush.SubmodelIndex = brushSubmodel.TryGetValue(bi, out int mi2) ? mi2 : 0;
-                doc.Brushes.Add(brush);
+                MaxDegreeOfParallelism = Math.Max(1, Math.Min(Environment.ProcessorCount, 8)),
+            };
+            System.Threading.Tasks.Parallel.For(
+                0,
+                brushCount,
+                opts,
+                () => faceIndex.Fork(),
+                (bi, _, localFaceIndex) =>
+                {
+                    VmapBrush? brush = ImportBrush(bsp, bi, localFaceIndex);
+                    if (brush is not null)
+                    {
+                        brush.SubmodelIndex = brushSubmodel.TryGetValue(bi, out int mi2) ? mi2 : 0;
+                        built[bi] = brush;
+                    }
+                    return localFaceIndex;
+                },
+                static _ => { });
+            doc.Brushes.Capacity = Math.Max(doc.Brushes.Capacity, brushCount);
+            for (int bi = 0; bi < brushCount; bi++)
+                if (built[bi] is { } b)
+                    doc.Brushes.Add(b);
+        }
+        else
+        {
+            for (int bi = 0; bi < brushCount; bi++)
+            {
+                VmapBrush? brush = ImportBrush(bsp, bi, faceIndex);
+                if (brush is not null)
+                {
+                    brush.SubmodelIndex = brushSubmodel.TryGetValue(bi, out int mi2) ? mi2 : 0;
+                    doc.Brushes.Add(brush);
+                }
             }
         }
 
@@ -104,9 +136,40 @@ public static class BspToVmap
             }
         }
 
+        // ----- meshes: whatever was compiled in from a model, which no brush or patch reproduces -----
+        doc.Meshes.AddRange(BspMeshImport.Collect(bsp, doc.Brushes));
+
         ImportEntities(bsp, doc, patchByFace);
         return doc;
     }
+
+    /// <summary>
+    /// Give a document saved before meshes existed the models of the map it was imported from. Without them a
+    /// saved map has no crates, plants or terrain, and only a new import would bring them back.
+    /// </summary>
+    /// <param name="bspHash">Hash of the file <paramref name="bsp"/> was read from; checked when both sides know it.</param>
+    /// <returns>True when something was added.</returns>
+    /// <remarks>
+    /// The brushes are imported again for this. Comparing with the document's own would take a wall the mapper
+    /// deleted for a model, and put it back.
+    /// </remarks>
+    public static bool RestoreMeshes(VmapDocument doc, BspData bsp, string bspHash = "")
+    {
+        ArgumentNullException.ThrowIfNull(doc);
+        ArgumentNullException.ThrowIfNull(bsp);
+        if (!NeedsMeshes(doc)
+            || doc.Manifest.SourceHash.Length > 0 && bspHash.Length > 0
+                && !doc.Manifest.SourceHash.Equals(bspHash, StringComparison.OrdinalIgnoreCase))
+            return false;
+        doc.FormatVersion = VmapDocument.CurrentFormatVersion;
+        doc.Meshes.AddRange(Import(bsp).Meshes);
+        return doc.Meshes.Count > 0;
+    }
+
+    /// <summary>True for a document imported from a <c>.bsp</c> by a build that dropped its models.</summary>
+    public static bool NeedsMeshes(VmapDocument doc)
+        => doc.FormatVersion < VmapDocument.CurrentFormatVersion && doc.Meshes.Count == 0
+            && doc.Manifest.SourceKind.Equals("bsp", StringComparison.OrdinalIgnoreCase);
 
     // =============================================================================================
     //  Brushes
@@ -124,7 +187,7 @@ public static class BspToVmap
         var brush = new VmapBrush
         {
             Id = brushIndex + 1, // 1-based; id 0 is reserved as "none"
-            ContentFlags = brushContents,
+            ContentFlags = brushContents != 0 ? brushContents : VmapBrush.NoContents,
             IsDetail = (brushContents & Q3ContentsDetail) != 0,
         };
 
@@ -290,6 +353,15 @@ public static class BspToVmap
         private readonly List<(int Rank, float Distance, int FaceIndex)> _candidates = new();
 
         private readonly record struct Entry(float Dist, Vector3 Normal, int TextureIndex, int FaceIndex, Vector3 Centre);
+
+        private RenderFaceIndex(BspData bsp, Entry[] entries)
+        {
+            _bsp = bsp;
+            _entries = entries;
+        }
+
+        /// <summary>Thread-local fork sharing immutable sorted face entries with its own candidate scratch list.</summary>
+        public RenderFaceIndex Fork() => new(_bsp, _entries);
 
         public RenderFaceIndex(BspData bsp)
         {

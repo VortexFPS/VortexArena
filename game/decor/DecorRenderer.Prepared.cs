@@ -23,16 +23,25 @@ public sealed partial class DecorRenderer
         public required MapLighting Lighting { get; init; }
         public DecorSkinBatch[] Skins { get; private set; } = [];
         public SkinArrays?[] SkinMeshes { get; private set; } = [];
+        public HashSet<int> SunlitRooms { get; } = new();
         public DecorContactVolume? Contact { get; private set; }
-        public DecorMeshBatchResult Batches { get; private set; } = DecorMeshBatchResult.Empty;
-        public DecorFinish[] Finishes { get; private set; } = [];
-        public KitArrays?[] KitMeshes { get; private set; } = [];
+        public required WallFinishes Walls { get; init; }
+        public Kits Kits { get; private set; } = Kits.Empty;
+
+        /// <summary>Brushes made from decorations, drawn like decorations.</summary>
+        public IReadOnlyList<DecorSolvedPiece> Former { get; private set; } = [];
         public List<ScatterPage> Scatter { get; } = new();
         public Dictionary<DecorMaterialSet, DecorMaterials> Materials { get; } = new();
         public DecorRadiance? Surroundings { get; private set; }
         public bool SurroundingsBaked { get; private set; }
         public bool HasSurroundings { get; private set; }
         public LightTrace? Air { get; private set; }
+
+        /// <summary>The faces that filter the sun through leaves, for a theme that has them.</summary>
+        public (Vector3[] Points, int[] Indices)? Skylights { get; private set; }
+
+        /// <summary>Set for previews only: a match uploads its decoration once.</summary>
+        public ContentKeys? Keys { get; private set; }
 
         private bool Enhanced => Lighting.Path == LightingPath.Enhanced;
 
@@ -43,13 +52,25 @@ public sealed partial class DecorRenderer
             VmapBakedCache? baked = null, bool background = false)
         {
             LoadTimeline.Handle Phase(string name) => background ? default : LoadTimeline.Phase(name);
-            var result = new Prepared { Solution = solution, Lighting = lighting };
-            var pieces = PiecesById(solution);
+            var result = new Prepared { Solution = solution, Lighting = lighting, Walls = new WallFinishes(solution) };
 
             // Reuse the skin atlas for mounted objects before building their materials.
             using (Phase("decor.skin.atlas"))
             {
-                result.Skins = doc is null ? [] : DecorSkinBatcher.Build(doc, solution.Surfaces).ToArray();
+                System.Numerics.Vector3? towardSun = null;
+                if (result.Enhanced && doc is not null && lighting.Shadows > 0)
+                {
+                    var v = solution.EffectiveVariant;
+                    float rawSunMax = MathF.Max(v.SunColor.X, MathF.Max(v.SunColor.Y, v.SunColor.Z));
+                    if (rawSunMax > 1e-4f)
+                    {
+                        var dir = v.SunDirection;
+                        towardSun = dir.LengthSquared() > 1e-4f
+                            ? System.Numerics.Vector3.Normalize(dir)
+                            : System.Numerics.Vector3.Normalize(new System.Numerics.Vector3(0.5f, -0.3f, 0.81f));
+                    }
+                }
+                result.Skins = doc is null ? [] : DecorSkinBatcher.Build(doc, solution.Surfaces, towardSun, result.SunlitRooms).ToArray();
                 result.SkinMeshes = result.Skins.Select(b => SkinArrays.Build(b.Skin)).ToArray();
             }
             using (Phase("decor.contact"))
@@ -57,24 +78,15 @@ public sealed partial class DecorRenderer
                     result.Contact = DecorContactVolume.Build(result.Skins);
             using (Phase("decor.kit.batch"))
             {
-                result.Batches = DecorMeshBatcher.BatchSolution(solution);
-                result.Finishes = KitFinishes(solution, result.Batches);
-                result.KitMeshes = new KitArrays?[result.Batches.Batches.Count];
-                for (int i = 0; i < result.KitMeshes.Length; i++)
-                {
-                    var batch = result.Batches.Batches[i];
-                    if (batch.MergedMesh.IsEmpty) continue;
-                    var kit = KitArrays.Build(batch, result.Finishes[i].Levels.X, pieces, solution.ThemeId);
-                    if (kit != null && result.Enhanced && !batch.IsGlass && !batch.IsSoft && !kit.Sways)
-                        CollectCasters(batch, pieces, kit.CasterPoints, kit.CasterIndices);
-                    result.KitMeshes[i] = kit;
-                }
+                result.Former = DecorFormerPieces.Build(doc, solution);
+                var pieces = solution.Pieces.Concat(result.Former).ToArray();
+                result.Kits = Kits.Build(DecorMeshBatcher.BatchPieces(pieces), result.Walls, PiecesById(pieces), solution.Joinery, result.Enhanced);
             }
             using (Phase("decor.scatter"))
                 result.Scatter.AddRange(ScatterPage.Build(solution));
             using (Phase("decor.material.generate"))
                 foreach (var set in result.Skins.SelectMany(b => MapsFor(b.Runs[0].Finish))
-                    .Concat(result.Finishes.SelectMany(MapsFor)).Distinct())
+                    .Concat(result.Kits.Finishes.SelectMany(MapsFor)).Distinct())
                     if (!MaterialMaps.ContainsKey(set)) result.Materials[set] = DecorMaterials.Generate(set);
             using (Phase("decor.reflections"))
                 if (surroundings && result.Enhanced)
@@ -85,8 +97,12 @@ public sealed partial class DecorRenderer
                     result.Surroundings ??= DecorRadiance.Build(result.Skins, solution, quality);
                     result.HasSurroundings = true;
                 }
+            using (Phase("decor.skylights"))
+                if (result.Enhanced && doc != null && SkylightRoof(solution, doc, lighting) != 0)
+                    result.Skylights = SkylightFaces(doc);
             if (background && result.Enhanced && doc != null)
                 result.Air = AirTraces.GetValue(doc, d => new LightTrace(LightTrace.World(d)));
+            if (background) result.Keys = ContentKeys.Of(result);
             return result;
         }
 
@@ -138,15 +154,38 @@ public sealed partial class DecorRenderer
         }
     }
 
+    /// <summary>Batches of fittings, each with its wall finish and vertex arrays.</summary>
+    internal sealed record Kits(IReadOnlyList<DecorMeshBatch> Batches, DecorFinish[] Finishes, KitArrays?[] Meshes)
+    {
+        public static readonly Kits Empty = new([], [], []);
+
+        public static Kits Build(DecorMeshBatchResult source, WallFinishes walls,
+            IReadOnlyDictionary<string, DecorSolvedPiece> pieces, string? joinery, bool casters)
+        {
+            var batches = source.Batches;
+            var result = new Kits(batches, new DecorFinish[batches.Count], new KitArrays?[batches.Count]);
+            for (int i = 0; i < batches.Count; i++)
+            {
+                var batch = batches[i];
+                var finish = result.Finishes[i] = walls.Of(batch);
+                if (batch.MergedMesh.IsEmpty) continue;
+                var kit = KitArrays.Build(batch, finish.Levels.X, pieces, joinery);
+                if (casters && kit is { Sways: false } && !batch.IsGlass && !batch.IsSoft)
+                    CollectCasters(batch, pieces, kit);
+                result.Meshes[i] = kit;
+            }
+            return result;
+        }
+    }
+
     /// <summary>Vertex arrays of one batch of fittings, with the part of it that casts a shadow.</summary>
     internal sealed record KitArrays(Vector3[] Points, Vector3[] Normals, Vector2[] Uv1, Vector2[] Uv2,
         Color[] Colors, int[] Indices, bool Sways)
     {
-        public List<Vector3> CasterPoints { get; } = new();
-        public List<int> CasterIndices { get; } = new();
+        public Dictionary<CasterBlock, CasterPart> Casters { get; } = new();
 
         public static KitArrays? Build(DecorMeshBatch batch, float ground,
-            IReadOnlyDictionary<string, DecorSolvedPiece> pieces, string? themeId)
+            IReadOnlyDictionary<string, DecorSolvedPiece> pieces, string? joinery)
         {
             bool sways = false;
             batch.BuildGodotSpaceBuffers(
@@ -185,7 +224,7 @@ public sealed partial class DecorRenderer
                     // Sub-half values mark rigid parts. Carry the finish through every
                     // miter, ramp and round, including a change of support polygon.
                     bool hearth = piece.AnchorKey.Contains(":hearth:",StringComparison.Ordinal);
-                    bool clutch = themeId == "hive" && piece.AnchorKey.Contains(":sleeve:",StringComparison.Ordinal);
+                    bool clutch = joinery == "hive" && piece.AnchorKey.Contains(":sleeve:",StringComparison.Ordinal);
                     float trim = piece.TargetClass switch
                     {
                         DecorTargetClass.WallHead => -.25f,
@@ -250,7 +289,7 @@ public sealed partial class DecorRenderer
                         }
                         if (MathF.Max(c.X, MathF.Max(c.Y, c.Z)) < 0.76f) continue;
                         var hue = piece.LightColor;
-                        if (piece.ProfileOrModuleId == "ceiling_pendant" && themeId is
+                        if (piece.ProfileOrModuleId == "ceiling_pendant" && joinery is
                             "dojo" or "cathedral" or "stone_keep" or "infernal" or "sun_temple" or "brassworks")
                             hue *= new System.Numerics.Vector3(1,.66f,.36f);
                         // Broad diffusers are painted darker than bare flames and bulbs, and glow less.
@@ -348,61 +387,86 @@ public sealed partial class DecorRenderer
         }
     }
 
+    /// <summary>A block of a room's shadow. <paramref name="Far"/> is false for shallow pieces, whose shadow is lost
+    /// in the distance.</summary>
+    internal readonly record struct CasterBlock(bool Far, Vector3I Cell);
+
+    /// <summary>What one batch adds to a block. <paramref name="Ranges"/> tells which points belong to which piece.</summary>
+    internal sealed record CasterPart(List<Vector3> Points, List<int> Indices, List<(string Id, int Start, int Count)> Ranges);
+
     /// <summary>Add the pieces of a batch that stand far enough off their surface to throw a visible shadow.
     /// The bake and the contact pass already shade the lines beside flatter ones.</summary>
     private static void CollectCasters(DecorMeshBatch batch,
-        IReadOnlyDictionary<string, DecorSolvedPiece> pieces, List<Vector3> points, List<int> indices)
+        IReadOnlyDictionary<string, DecorSolvedPiece> pieces, KitArrays kit)
     {
-        const float shallow = 2f;
+        const float shallow = 2f, slight = 12f;
+        // Bold casters (depth > 12u) merge into coarse cross-room blocks; shallow trim casters (2..12u,
+        // 75-90% of caster triangles) keep 768u cross-room blocks so VisibilityRangeEnd stays tight and
+        // distant trim still culls out of outer sun cascades.
+        const float farBlockXY = 1536f, farBlockZ = 2048f;
+        const float nearBlockXY = 768f, nearBlockZ = 768f;
         var source = batch.MergedMesh;
         foreach (var range in batch.PieceRanges)
         {
             int last = range.VertexStart + range.VertexCount;
+            bool far = true;
             if (pieces.TryGetValue(range.PieceId, out var piece) && piece.AnchorNormal.LengthSquared() > .5f)
             {
                 float depth = 0;
                 for (int i = range.VertexStart; i < last; i++)
                     depth = Math.Max(depth, Math.Abs(System.Numerics.Vector3.Dot(source.Vertices[i] - piece.AnchorPos, piece.AnchorNormal)));
                 if (depth < shallow) continue;
+                far = depth > slight;
             }
+            float bxy = far ? farBlockXY : nearBlockXY;
+            float bz = far ? farBlockZ : nearBlockZ;
+            var middle = (range.BoundsMinQuake + range.BoundsMaxQuake) * .5f;
+            var key = new CasterBlock(far, new(
+                Mathf.FloorToInt(middle.X / bxy),
+                Mathf.FloorToInt(middle.Y / bxy),
+                Mathf.FloorToInt(middle.Z / bz)));
+            if (!kit.Casters.TryGetValue(key, out var caster)) kit.Casters[key] = caster = new([], [], []);
+            var (points, indices, ranges) = caster;
+            ranges.Add((range.PieceId, points.Count, range.VertexCount));
             int shift = points.Count - range.VertexStart;
             for (int i = range.VertexStart; i < last; i++) points.Add(Coords.ToGodot(source.Vertices[i]));
             for (int i = range.IndexStart; i < range.IndexStart + range.IndexCount; i++) indices.Add(source.Indices[i] + shift);
         }
     }
 
-    private static Dictionary<string, DecorSolvedPiece> PiecesById(DecorSolution solution)
+    private static Dictionary<string, DecorSolvedPiece> PiecesById(IEnumerable<DecorSolvedPiece> source)
     {
         var pieces = new Dictionary<string, DecorSolvedPiece>(StringComparer.OrdinalIgnoreCase);
-        foreach (var p in solution.Pieces)
+        foreach (var p in source)
             if (p is not null && !string.IsNullOrEmpty(p.PieceId))
                 pieces[p.PieceId] = p;
         return pieces;
     }
 
-    /// <summary>The wall finish that each batch of fittings takes its material from.</summary>
-    private static DecorFinish[] KitFinishes(DecorSolution solution, DecorMeshBatchResult batches)
+    /// <summary>The wall finish that a batch of fittings takes its material from.</summary>
+    internal sealed class WallFinishes
     {
-        var finishes = new Dictionary<(int Room, int District), DecorFinish>();
-        var districts = new Dictionary<int, DecorFinish>();
-        foreach (var run in solution.Surfaces)
-            if (run.Finish.Material is not (DecorMaterialSet.None or DecorMaterialSet.Rock or DecorMaterialSet.Soil) && run.SurfaceRole is
-                SurfaceRole.WallMain or SurfaceRole.WallLower or SurfaceRole.WallUpper)
-            {
-                finishes.TryAdd((run.RoomId, run.Finish.District), run.Finish);
-                districts.TryAdd(run.Finish.District, run.Finish);
-            }
+        private readonly Dictionary<(int Room, int District), DecorFinish> _rooms = new();
+        private readonly Dictionary<int, DecorFinish> _districts = new();
 
-        var result = new DecorFinish[batches.Batches.Count];
-        for (int i = 0; i < result.Length; i++)
+        public WallFinishes(DecorSolution? solution)
         {
-            var batch = batches.Batches[i];
-            // A piece may stand in a district that has no wall in its own room.
-            if (!finishes.TryGetValue((batch.RoomId, batch.Key.District), out var finish)
-                && districts.TryGetValue(batch.Key.District, out finish))
-                finish = finish with { Levels = finishes.FirstOrDefault(f => f.Key.Room == batch.RoomId, new(default, finish)).Value.Levels };
-            result[i] = finish;
+            foreach (var run in solution?.Surfaces ?? [])
+                if (run.Finish.Material is not (DecorMaterialSet.None or DecorMaterialSet.Rock or DecorMaterialSet.Soil) && run.SurfaceRole is
+                    SurfaceRole.WallMain or SurfaceRole.WallLower or SurfaceRole.WallUpper)
+                {
+                    _rooms.TryAdd((run.RoomId, run.Finish.District), run.Finish);
+                    _districts.TryAdd(run.Finish.District, run.Finish);
+                }
         }
-        return result;
+
+        public DecorFinish Of(DecorMeshBatch batch)
+        {
+            // A piece may stand in a district that has no wall in its own room.
+            if (!_rooms.TryGetValue((batch.RoomId, batch.Key.District), out var finish)
+                && _districts.TryGetValue(batch.Key.District, out finish))
+                finish = finish with { Levels = _rooms.FirstOrDefault(f => f.Key.Room == batch.RoomId, new(default, finish)).Value.Levels };
+            return finish;
+        }
     }
 }

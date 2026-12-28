@@ -113,7 +113,7 @@ by any preset.
 | Texture resolution (picmip) | `gl_picmip` | 🔌 (import-time) | Full res, no mip-skip |
 | Texture compression | `gl_texturecompression*` | ⛔ | Uncompressed runtime upload |
 | Geometry/curve detail | `r_subdivisions_tolerance` | 🔌 **fixed 8** | Bézier patches at 8 subdivisions |
-| Player model detail (LOD) | `cl_playerdetailreduction` | 🟡 **computed then discarded** | Always lod0 (LOD index computed, never applied) |
+| Player model detail (LOD) | `cl_playerdetailreduction` | ✅ Player Forge characters (2026-12-26) and stock models (2026-12-27) | `_lod1` from ~156 units, `_lod2` from ~668 |
 | Offset / relief mapping | `r_glsl_offsetmapping*` | ⛔ | Parsed but no shader consumes it |
 | Show surfaces (debug) | `r_showsurfaces` | ⛔ | Dead (menu gate only) |
 
@@ -199,7 +199,7 @@ is exposed (repurpose the dead `r_shadow_*` cvars + `project.godot` shadow keys)
 |---|---|---|---|---|---|
 | Anisotropy → `anisotropic_filtering_level` | 📌 8× fixed | 2× | 4× | 8× | 16× |
 | Curve subdivisions → `BezierPatch.Subdivisions` | 🔌 8 fixed | 4 | 6 | 8 | 12 |
-| Player LOD → `cl_playerdetailreduction` (+ real mesh swap) | 🟡 discarded | 4 | 3 | 1 | 0 |
+| Player LOD → `cl_playerdetailreduction` (+ real mesh swap) | ✅ | 4 | 3 | 1 | 0 |
 | Mesh LOD bias → `Viewport.MeshLodThreshold` | 🔌 (default 1.0) | 8.0 | 4.0 | 1.0 | 0.0 |
 | Texture resolution → import mip-skip | 🔌 import-time | −1 mip | full | full | full |
 
@@ -255,7 +255,7 @@ These need new render-side code (none exist today). Values tuned for a fast comp
 | 1 | **Decals can't be turned off** | `cl_decals` master const has **zero usages** — the toggle is dead | Wire `cl_decals` to gate `DecalSplats`/`Decals` spawning; restore `cl_decals_fadetime` (hardcoded 2 s) and `r_drawdecals_drawdistance` (`DistanceFadeEnabled=false` → enable distance fade) | **High** (correctness) |
 | 2 | **Bloom is forced on, untunable** | `GlowEnabled=true`, intensity 0.8, `GlowBloom 0.05`, `GlowHdrThreshold 1.0` hardcoded (`NetGame.cs:3981`) | Wire `r_bloom` → `GlowEnabled` so competitive players can disable it; expose intensity. With **Linear** tonemap + threshold 1.0 only true-HDR pixels bloom, so it reads subtle — consider `GlowHdrThreshold ≈ 0.9` and tuning `GlowBloom`/`GlowLevels` for a stronger-but-controllable look | **High** |
 | 3 | **MSAA & anisotropy are static** | Fixed 4× / 8× in `project.godot`; sliders dead | Read `vid_samples`→`Viewport.Msaa3D` and an anisotropy cvar in `ClientSettings.ApplyVideo`; lets weak GPUs drop AA and strong ones raise it | **High** |
-| 4 | **Player LOD computed then discarded** | `cl_playerdetailreduction` read at `ClientWorld.cs:1199` → index computed → `_ =` thrown away, always lod0 | Either resolve/hot-swap the `_lodN` meshes, or drive Godot `VisibilityRange`/`MeshLodThreshold` from it so the setting actually reduces detail | **Medium** |
+| 4 | **Player LOD computed then discarded** (fixed 2026-12-26 for Player Forge characters, 2026-12-27 for stock ones: `PlayerModel.SetDetail`) | `cl_playerdetailreduction` read at `ClientWorld.cs:1199` → index computed → `_ =` thrown away, always lod0 | Either resolve/hot-swap the `_lodN` meshes, or drive Godot `VisibilityRange`/`MeshLodThreshold` from it so the setting actually reduces detail | **Medium** |
 | 5 | **No debanding** | Off | Enable `Viewport.UseDebanding` (≈free) — removes visible banding in the fog/sky gradients the Linear pipeline produces | **Medium** (cheap win) |
 | 6 | **Add a master render-scale / FSR lever** | Native 1.0 only | The single biggest GPU-bound perf knob; wire `Scaling3DMode`+`scale` (FSR2 at low tiers, SSAA at Ultra). Far more impactful than the dead picmip slider | **Medium** |
 | 7 | **Directional shadow quality untuned** | Sun shadows on at Godot defaults (4096 atlas, default filter/distance) | Expose `directional_shadow/size`, `soft_shadow_filter_quality`, `shadow_max_distance` per tier (Table 3); current defaults can flicker on large maps and waste atlas on small ones | **Medium** |

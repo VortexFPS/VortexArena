@@ -150,9 +150,6 @@ public partial class EffectSystem : Node3D
     private ParticleFont? _authoredFont;
     private ParticleFont? _originalFont;
 
-    /// <summary>Projected impact decals (bullet holes / scorch / blood stains). Created on first add to the tree.</summary>
-    public Decals Decals { get; private set; } = null!;
-
     /// <summary>Ejected weapon shell casings. Created on first add to the tree.</summary>
     public ShellCasings Casings { get; private set; } = null!;
 
@@ -163,7 +160,7 @@ public partial class EffectSystem : Node3D
     //  Dual particle system (planning/particles-dual-system.md). The router resolves each effectinfo
     //  spawn to the faithful CPU backend (mode 0 default) or the modern GPU backend (mode 2), per the
     //  cl_particles_modern cvar + per-effect authored style + SDF coverage. Created as children in _Ready;
-    //  Font/Decals/style-registry are wired in EnsureInfoLoaded once the atlas + VFS loaders are ready.
+    //  Font/style-registry are wired in EnsureInfoLoaded once the atlas + VFS loaders are ready.
     // =================================================================================================
 
     /// <summary>The faithful CPU particle backend (perfect-parity MultiMesh path; the mode-0 default).</summary>
@@ -184,6 +181,23 @@ public partial class EffectSystem : Node3D
     /// <summary>Faithful surface-splat decals (DP R_DecalSystem) — every particle mark draws here.</summary>
     public DecalSplats Splats { get; private set; } = null!;
 
+    // Lock-free static client world tracer shared by main-thread particle/decal/dlight/debris callers.
+    private ITraceService? _mainWorldTrace;
+    /// <summary>Traces the static map on the main thread, without the server's entities or its lock. Null until a map is loaded.</summary>
+    internal TraceService? WorldTrace { get; private set; }
+    private int _modernModeCvarVer = int.MinValue;
+    private int _cachedModernMode;
+
+    private int ReadModernMode()
+    {
+        int ver = VortexArena.Game.Menu.MenuState.Cvars.ChangeVersion;
+        if (ver != 0 && ver == _modernModeCvarVer)
+            return _cachedModernMode;
+        _modernModeCvarVer = ver;
+        _cachedModernMode = (int)VortexArena.Game.Menu.MenuState.Cvars.GetFloat(ParticleCvars.Modern);
+        return _cachedModernMode;
+    }
+
     /// <summary>
     /// Wire the map's static collision world so decal splats conform to the real brush faces (DP
     /// R_DecalSystem clips the mark against the surfaces around the impact). Call after map load with the
@@ -191,8 +205,13 @@ public partial class EffectSystem : Node3D
     /// </summary>
     public void SetCollisionWorld(CollisionWorld world)
     {
+        var mainTrace = new TraceService(world);
+        _mainWorldTrace = mainTrace;
         if (Splats is not null)
+        {
             Splats.World = world;
+            Splats.WorldTrace = mainTrace;
+        }
 
         // Give the faithful particle sim its OWN static, world-only tracer over the CLIENT collision world
         // (NetGame builds it per map via MapLoader.BuildCollision). This mirrors DP's CL_TraceLine: particle
@@ -206,13 +225,13 @@ public partial class EffectSystem : Node3D
         // a collision world keeps scratch state per query, so the simulation's tracer is over a share of the
         // world with scratch of its own; main-thread callers that used the simulation's tracer get a second one
         // over the world itself. Same brushes, same broadphase, same answers.
-        FaithfulParticles?.SetTrace(new TraceService(world.ShareForThread()), new TraceService(world));
+        FaithfulParticles?.SetTrace(new TraceService(world.ShareForThread()), mainTrace);
 
         // Local debris sweeps the same static world on the main thread. Casings and Raptor
         // fragments are points; ordinary model gibs pass their QC hull to the same tracer.
-        var debrisTrace = new TraceService(world);
+        WorldTrace = mainTrace;
         TraceResult TraceDebris(NVec3 from, NVec3 to, NVec3 halfSize)
-            => debrisTrace.Trace(from, -halfSize, halfSize, to, MoveFilter.WorldOnly, null);
+            => mainTrace.Trace(from, -halfSize, halfSize, to, MoveFilter.WorldOnly, null);
         DebrisTrace trace = TraceDebris;
         if (Casings is not null)
             Casings.WorldTrace = trace;
@@ -226,8 +245,7 @@ public partial class EffectSystem : Node3D
     /// is not in all-modern mode. Read per projectile spawn (live mode switches apply to new projectiles).
     /// </summary>
     public bool UseFaithfulTrails =>
-        FaithfulParticles is not null &&
-        (int)VortexArena.Game.Menu.MenuState.Cvars.GetFloat(ParticleCvars.Modern) != 2;
+        FaithfulParticles is not null && ReadModernMode() != 2;
 
     /// <summary>
     /// DP CL_ParticleTrail: spawn one trail segment of <paramref name="effectName"/> along
@@ -397,18 +415,31 @@ public partial class EffectSystem : Node3D
         return (model, material);
     }
 
+    /// <summary>Optional <see cref="SharedMeshCache"/> ownership scope (non-null for private loaders such as
+    /// legacy sessions so cached casing/gib meshes and materials are released on teardown).</summary>
+    internal object? MeshCacheScope
+    {
+        get => _meshCacheScope;
+        set
+        {
+            _meshCacheScope = value;
+            if (Casings is not null) Casings.MeshCacheScope = value;
+            if (Gibs is not null) Gibs.MeshCacheScope = value;
+        }
+    }
+    private object? _meshCacheScope;
+
     public override void _Ready()
     {
         // Sub-systems live as children so they share this node's tree lifetime and transform.
-        Decals = new Decals { Name = "Decals" };
-        AddChild(Decals);
         ICvarService clientCvars = VortexArena.Game.Menu.MenuState.Cvars;
-        Casings = new ShellCasings { Name = "Casings", ModelLoader = _modelLoader, Cvars = clientCvars };
+        Casings = new ShellCasings { Name = "Casings", ModelLoader = _modelLoader, Cvars = clientCvars, MeshCacheScope = _meshCacheScope };
         AddChild(Casings);
-        Gibs = new ModelGibs { Name = "Gibs", ModelLoader = _modelLoader, Cvars = clientCvars };
+        Gibs = new ModelGibs { Name = "Gibs", ModelLoader = _modelLoader, Cvars = clientCvars, MeshCacheScope = _meshCacheScope };
         AddChild(Gibs);
+        WireGore();
 
-        // Dual particle backends + SDF service live as children (shared transform/lifetime). Font/Decals and
+        // Dual particle backends + SDF service live as children (shared transform/lifetime). Font and
         // the style overlay are wired lazily in EnsureInfoLoaded (after the atlas + VFS loaders are present).
         //
         // CLIENT CVAR STORE: the cl_particles* gates/quality/mode are CLIENT cvars the console/menu write into
@@ -633,14 +664,13 @@ public partial class EffectSystem : Node3D
     /// <summary>Lazily load effectinfo.txt the first time we need it (so a TextLoader set after _Ready still applies).</summary>
     private void EnsureInfoLoaded()
     {
-        int mode = (int)VortexArena.Game.Menu.MenuState.Cvars.GetFloat(ParticleCvars.Modern);
+        int mode = ReadModernMode();
         bool original = mode == 0;
         bool firstLoad = !_infoLoadAttempted;
 
         if (firstLoad)
         {
             _infoLoadAttempted = true;
-            FaithfulParticles?.SetDecals(Decals);
             try { Styles.LoadShared(VfsTextLoader); }
             catch { /* Missing overlay defaults to Auto. */ }
         }
@@ -777,6 +807,7 @@ public partial class EffectSystem : Node3D
                 count = Math.Min(count, ModelGibs.MaxSplashAmount);
                 Gibs?.Splash(origin, velocity, count, species: species);
                 SpawnGibShower(species, origin, count);
+                SpawnGibBurst(species, origin, velocity, count);
                 return null;
             }
             else if (gibKind == GibEffectKind.Chunk)
@@ -785,7 +816,10 @@ public partial class EffectSystem : Node3D
                 return null;
             }
             else
+            {
                 effectName = ModelSpeciesEffects.Prefix(species) + "blood";
+                SpawnWound(species, origin, velocity, count);
+            }
 
             // A hit already carries the byte in the type-2 pointparticle units (stock amount × 16).
             if (GetInfoBlocks(effectName) is not { Count: > 0 })
@@ -1013,20 +1047,28 @@ public partial class EffectSystem : Node3D
         string name = ModelSpeciesEffects.Prefix(species) + "bloodshower";
         var cvars = VortexArena.Game.Menu.MenuState.Cvars;
         float quality = cvars.Has(ParticleCvars.Quality) ? cvars.GetFloat(ParticleCvars.Quality) : 1f;
-        if (!(quality > 0f) || !float.IsFinite(quality) || GetInfoBlocks(name) is not { Count: > 0 })
+        if (!(quality > 0f) || !float.IsFinite(quality) || GetInfoBlocks(name) is not { Count: > 0 } blocks)
             return;
         // new_te_bloodshower issues separate calls. Blocks with countabsolute depend on that count.
         // The stock settings slider spans 0–3 (0–150 calls). Bound extreme console values.
         int samples = (int)MathF.Ceiling(MathF.Min(50f * quality, 1024f));
+        float perCall = amount / 50f;
+        if (Router is { Faithful: { } faithful } router && router.IsFaithfulOnlyMode())
+        {
+            var rng = System.Random.Shared;
+            for (int i = 0; i < samples; i++)
+                faithful.Spawn(blocks, origin, PointParticleEmitter.RandomVec(rng) * 1200f, perCall, 0xFFFFFFFFu);
+            return;
+        }
         for (int i = 0; i < samples; i++)
-            Spawn(name, origin, PointParticleEmitter.RandomVec(System.Random.Shared) * 1200f, amount / 50f);
+            Spawn(name, origin, PointParticleEmitter.RandomVec(System.Random.Shared) * 1200f, perCall);
     }
 
     // --- decals / casings / model-gibs entry points (T20) -------------------------------------------
     // These are the public hooks the net/client layer calls for the CSQC temp-entities that aren't plain
     // pointparticles: the `casings` casing-eject TE (casings.qc), the `net_gibsplash` gib splash
     // (gibs.qc), and a directly-requested impact decal. effectinfo `type decal` blocks already drive
-    // Decals.Spawn through the normal Spawn() path; this is the explicit decal entry for callers that have a
+    // DecalSplats through the normal Spawn() path; this is the explicit decal entry for callers that have a
     // surface normal/impact direction in hand.
 
     /// <summary>
@@ -1054,12 +1096,15 @@ public partial class EffectSystem : Node3D
         => Gibs?.TossShellfrags(origin, bombVel);
 
     /// <summary>
-    /// Drop a single impact decal at a Quake-space point, projected along <paramref name="impactDir"/> (the
-    /// shot/explosion direction). For callers that resolve their own decal; the effectinfo path projects
-    /// decals automatically for effects that declare a <c>type decal</c> block.
+    /// Leave a single mark at a Quake-space point on a surface facing <paramref name="normal"/>, in the given
+    /// visible colour. For callers that resolve their own marks; an effectinfo <c>type decal</c> block leaves
+    /// its own.
     /// </summary>
-    public Node3D? SpawnDecal(NVec3 origin, NVec3 impactDir, float radius, Color color, float alpha = 1f)
-        => Decals?.Spawn(origin, impactDir, radius, color, alpha);
+    public void SpawnDecal(NVec3 origin, NVec3 normal, float radius, Color color, float alpha = 1f)
+    {
+        if (Splats is not null && DecalSplats.Wanted)
+            Splats.Splat(origin, normal, radius, new Color(1f - color.R, 1f - color.G, 1f - color.B), alpha, -1);
+    }
 
     // =================================================================================================
     //  Name -> class resolution
@@ -1470,7 +1515,7 @@ public partial class EffectSystem : Node3D
         return quad;
     }
 
-    /// <summary>Quantise a color to a 5-bit-per-channel cache key (matches <c>Decals.SolidTexture</c>) so a
+    /// <summary>Quantise a color to a 5-bit-per-channel cache key so a
     /// continuum of tints collapses to a bounded set of shared resources.</summary>
     private static int ColorKey5(Color c)
         => ((int)(c.R * 31) << 10) | ((int)(c.G * 31) << 5) | (int)(c.B * 31);
@@ -1544,8 +1589,12 @@ public partial class EffectSystem : Node3D
         // DP cl_particles.c:1600-1602: compute the spawn-center water state ONCE per call and gate each block
         // by it (underwater/notunderwater). Only WATER|SLIME count as "underwater" (not lava) — matching DP.
         NVec3 center = (originMin + originMax) * 0.5f;
-        bool underwater = Api.Services is not null
-            && (Api.Trace.PointContents(center) & (SuperContents.Water | SuperContents.Slime)) != 0;
+        int centerContents = Api.Services is null
+            ? 0
+            : Api.Trace is VortexArena.Engine.Collision.BoundedGateTracer bgt
+                ? bgt.PointContentsLiquid(center)
+                : Api.Trace.PointContents(center);
+        bool underwater = (centerContents & (SuperContents.Water | SuperContents.Slime)) != 0;
 
         // The velocity-derived forward/right/up basis the relative origin/velocity offsets rotate into (DP
         // cl_particles.c:1745-1752). DP uses AnglesFromVectors(.., flippitch:false) → the makevectors-consistent
@@ -1602,16 +1651,15 @@ public partial class EffectSystem : Node3D
                         + info.RelativeOriginOffset.X * fwd
                         + info.RelativeOriginOffset.Y * right
                         + info.RelativeOriginOffset.Z * up;
-                    // INVMOD decals store the inverse of the visible color (white -> black scorch); invert so the
-                    // Godot Decal's modulate lands the same mark instead of a bright square.
-                    Color dcol = InfoDecalColor(info, colorOverride, useStain: false);
-                    float radius = (info.SizeMin + info.SizeMax) * 0.5f;
-                    // The scorch/bullet-mark sprite the block's tex range selects (8-15 in the atlas), in the
-                    // Decal-node form (alpha = mark luminance) so it projects a shaped mark, not an opaque square.
-                    ImageTexture? dtex = Font?.CellInRange(info.Tex0, info.Tex1, decal: true);
-                    // maxdist = originjitter[0] (DP), the ray search radius for the nearest surface.
-                    if (Decals?.SpawnProjected(at, info.OriginJitter.X, radius, dcol, info.MidAlpha01(), dtex) is not null)
-                        any = true; // a decal landed on a surface (DP only spawns when bestfrac < 1)
+                    Color shown = InfoDecalColor(info, colorOverride, useStain: false);
+                    int cell = info.Tex1 > info.Tex0 ? info.Tex0 + (int)(GD.Randi() % (uint)(info.Tex1 - info.Tex0)) : info.Tex0;
+                    if (Splats is not null && DecalSplats.Wanted)
+                    {
+                        // maxdist = originjitter[0] (DP), how far the nearest surface is looked for.
+                        Splats.SplatPoint(at, info.OriginJitter.X, (info.SizeMin + info.SizeMax) * 0.5f,
+                            new Color(1f - shown.R, 1f - shown.G, 1f - shown.B), info.MidAlpha01(), cell);
+                        any = true;
+                    }
                     break;
                 }
 
@@ -2312,16 +2360,20 @@ public partial class EffectSystem : Node3D
         NVec3 center = (origin + end) * 0.5f;
         bool underwater = false, underwaterKnown = false;
 
-        foreach (EffectInfoEmitter info in blocks)
+        for (int i = 0; i < blocks.Count; i++)
         {
+            EffectInfoEmitter info = blocks[i];
             if (!info.Defined || info.LightRadius <= 0f)
                 continue;
             if (info.Underwater || info.NotUnderwater)
             {
                 if (!underwaterKnown) // probe lazily; most blocks carry no water gate
                 {
-                    underwater = Api.Services is not null
-                        && (Api.Trace.PointContents(center) & (SuperContents.Water | SuperContents.Slime)) != 0;
+                    ITraceService? tracer = Api.Services?.Trace ?? _mainWorldTrace;
+                    int contents = tracer is VortexArena.Engine.Collision.BoundedGateTracer bgt
+                        ? bgt.PointContentsLiquid(center)
+                        : (tracer?.PointContents(center) ?? 0);
+                    underwater = (contents & (SuperContents.Water | SuperContents.Slime)) != 0;
                     underwaterKnown = true;
                 }
                 if (info.Underwater && !underwater) continue;

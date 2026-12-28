@@ -63,6 +63,8 @@ public static class VmapArrangeOps
         var entities = new List<VmapEntity>();
         var ownedBrushes = new List<int[]>();
         var ownedPatches = new List<int[]>();
+        List<VmapMesh> carried = Carried(doc, resolved.Brushes);
+        var meshes = new List<VmapMesh>();
 
         for (int ix = 0; ix < countX; ix++)
         for (int iy = 0; iy < countY; iy++)
@@ -81,6 +83,8 @@ public static class VmapArrangeOps
                 brushSlot[src.Id] = brushes.Count;
                 brushes.Add(copy);
             }
+
+            AppendMeshes(carried, meshes, p => p + offset);
 
             var patchSlot = new Dictionary<int, int>(resolved.Patches.Count);
             foreach (VmapPatch src in resolved.Patches)
@@ -108,7 +112,8 @@ public static class VmapArrangeOps
         if (brushes.Count == 0 && patches.Count == 0 && entities.Count == 0)
             return null;
 
-        return new AddObjectsOp(brushes, patches, entities, ownedBrushes, ownedPatches);
+        meshes.ForEach(static m => m.Id = 0);
+        return new AddObjectsOp(brushes, patches, entities, ownedBrushes, ownedPatches, meshes);
     }
 
     /// <summary>
@@ -214,10 +219,18 @@ public static class VmapArrangeOps
         if (outBrushes.Count == 0 && outPatches.Count == 0 && outEntities.Count == 0)
             return null;
 
+        var outMeshes = new List<VmapMesh>();
+        AppendMeshes(Carried(doc, resolved.Brushes), outMeshes,
+            p => MirrorPoint(p, pivot, axis), n => MirrorDirection(n, axis));
+        // A reflection turns every triangle inside out, so its corners go the other way round.
+        foreach (VmapMesh mesh in outMeshes)
+            for (int i = 0; i + 2 < mesh.Indices.Count; i += 3)
+                (mesh.Indices[i + 1], mesh.Indices[i + 2]) = (mesh.Indices[i + 2], mesh.Indices[i + 1]);
+
         return new SetObjectsOp(
             outBrushes, outPatches, outEntities,
             Array.Empty<int>(), Array.Empty<int>(), Array.Empty<int>(),
-            description: $"Mirror across {AxisName(axis)}");
+            description: $"Mirror across {AxisName(axis)}", meshes: outMeshes);
     }
 
     /// <summary>
@@ -308,10 +321,14 @@ public static class VmapArrangeOps
         if (outBrushes.Count == 0 && outPatches.Count == 0 && outEntities.Count == 0)
             return null;
 
+        var outMeshes = new List<VmapMesh>();
+        AppendMeshes(Carried(doc, resolved.Brushes), outMeshes,
+            p => pivot + Rotate90(p - pivot, axis, sign), n => Rotate90(n, axis, sign));
+
         return new SetObjectsOp(
             outBrushes, outPatches, outEntities,
             Array.Empty<int>(), Array.Empty<int>(), Array.Empty<int>(),
-            description: $"Turn 90° {(clockwise ? "CW" : "CCW")} around {AxisName(axis)}");
+            description: $"Turn 90° {(clockwise ? "CW" : "CCW")} around {AxisName(axis)}", meshes: outMeshes);
     }
 
     /// <summary>
@@ -366,6 +383,7 @@ public static class VmapArrangeOps
         var outBrushes = new List<VmapBrush>();
         var outPatches = new List<VmapPatch>();
         var outEntities = new List<VmapEntity>();
+        var outMeshes = new List<VmapMesh>();
 
         foreach (ArrangeUnit unit in units)
         {
@@ -404,7 +422,7 @@ public static class VmapArrangeOps
             if (dz >= -ShiftEpsilon)
                 continue; // already resting on (or below) the surface
 
-            AppendTranslatedUnit(unit, new Vector3(0f, 0f, dz), textureLock, outBrushes, outPatches, outEntities);
+            AppendTranslatedUnit(doc, unit, new Vector3(0f, 0f, dz), textureLock, outBrushes, outPatches, outEntities, outMeshes);
         }
 
         if (outBrushes.Count == 0 && outPatches.Count == 0 && outEntities.Count == 0)
@@ -413,7 +431,7 @@ public static class VmapArrangeOps
         return new SetObjectsOp(
             outBrushes, outPatches, outEntities,
             Array.Empty<int>(), Array.Empty<int>(), Array.Empty<int>(),
-            description: "Drop selection to floor");
+            description: "Drop selection to floor", meshes: outMeshes);
     }
 
     /// <summary>
@@ -457,6 +475,7 @@ public static class VmapArrangeOps
         var outBrushes = new List<VmapBrush>();
         var outPatches = new List<VmapPatch>();
         var outEntities = new List<VmapEntity>();
+        var outMeshes = new List<VmapMesh>();
 
         foreach (ArrangeUnit u in units)
         {
@@ -471,7 +490,7 @@ public static class VmapArrangeOps
             if (MathF.Abs(shift) < ShiftEpsilon)
                 continue;
 
-            AppendTranslatedUnit(u, AxisVector(axis, shift), textureLock, outBrushes, outPatches, outEntities);
+            AppendTranslatedUnit(doc, u, AxisVector(axis, shift), textureLock, outBrushes, outPatches, outEntities, outMeshes);
         }
 
         if (outBrushes.Count == 0 && outPatches.Count == 0 && outEntities.Count == 0)
@@ -480,7 +499,7 @@ public static class VmapArrangeOps
         return new SetObjectsOp(
             outBrushes, outPatches, outEntities,
             Array.Empty<int>(), Array.Empty<int>(), Array.Empty<int>(),
-            description: $"Align selection {mode} on {AxisName(axis)}");
+            description: $"Align selection {mode} on {AxisName(axis)}", meshes: outMeshes);
     }
 
     /// <summary>
@@ -517,6 +536,7 @@ public static class VmapArrangeOps
         var outBrushes = new List<VmapBrush>();
         var outPatches = new List<VmapPatch>();
         var outEntities = new List<VmapEntity>();
+        var outMeshes = new List<VmapMesh>();
 
         for (int i = 1; i < ordered.Count - 1; i++)
         {
@@ -525,7 +545,7 @@ public static class VmapArrangeOps
             if (MathF.Abs(shift) < ShiftEpsilon)
                 continue;
 
-            AppendTranslatedUnit(ordered[i].Unit, AxisVector(axis, shift), textureLock, outBrushes, outPatches, outEntities);
+            AppendTranslatedUnit(doc, ordered[i].Unit, AxisVector(axis, shift), textureLock, outBrushes, outPatches, outEntities, outMeshes);
         }
 
         if (outBrushes.Count == 0 && outPatches.Count == 0 && outEntities.Count == 0)
@@ -534,7 +554,7 @@ public static class VmapArrangeOps
         return new SetObjectsOp(
             outBrushes, outPatches, outEntities,
             Array.Empty<int>(), Array.Empty<int>(), Array.Empty<int>(),
-            description: $"Distribute {units.Count} objects along {AxisName(axis)}");
+            description: $"Distribute {units.Count} objects along {AxisName(axis)}", meshes: outMeshes);
     }
 
     // =============================================================================================
@@ -796,14 +816,30 @@ public static class VmapArrangeOps
             patch.Controls[i] += delta;
     }
 
+    /// <summary>The models that go where <paramref name="brushes"/> go.</summary>
+    private static List<VmapMesh> Carried(VmapDocument doc, List<VmapBrush> brushes)
+        => VmapMeshCarry.CarriedBy(doc, brushes.ConvertAll(static b => b.Id));
+
+    /// <summary>Adds moved copies of <paramref name="meshes"/> to <paramref name="into"/>, ids included.</summary>
+    private static void AppendMeshes(
+        List<VmapMesh> meshes, List<VmapMesh> into, Func<Vector3, Vector3> point, Func<Vector3, Vector3>? normal = null)
+    {
+        List<VmapMesh> copies = meshes.ConvertAll(static m => m.Clone());
+        VmapMeshCarry.Transform(copies, point, normal);
+        into.AddRange(copies);
+    }
+
     private static void AppendTranslatedUnit(
+        VmapDocument doc,
         ArrangeUnit unit,
         Vector3 delta,
         bool textureLock,
         List<VmapBrush> outBrushes,
         List<VmapPatch> outPatches,
-        List<VmapEntity> outEntities)
+        List<VmapEntity> outEntities,
+        List<VmapMesh> outMeshes)
     {
+        AppendMeshes(Carried(doc, unit.Brushes), outMeshes, p => p + delta);
         foreach (VmapBrush b in unit.Brushes)
         {
             VmapBrush copy = b.Clone();

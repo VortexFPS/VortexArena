@@ -159,4 +159,23 @@ public sealed class DecorLandingTrimTests
         Assert.DoesNotContain(changed.Pieces, p => frames.Any(f => f.PieceId == p.PieceId));
         Assert.Contains(frames, f => f.PieceId == third);
     }
+
+    [Fact]
+    public void CurvesJoinTheWallsTheyRunInto()
+    {
+        string path = Path.Combine(TestPaths.Data, "maps", "courtfun.pk3");
+        if (!File.Exists(path)) return;
+        using var archive = System.IO.Compression.ZipFile.OpenRead(path);
+        using var source = archive.GetEntry("maps/courtfun.bsp")!.Open();
+        using var bytes = new MemoryStream();
+        source.CopyTo(bytes);
+        var doc = BspToVmap.Import(BspReader.Read(bytes.ToArray()), "courtfun");
+        var lines = new DecorFieldSampler(doc, MapInterpreter.Interpret(doc)).TrimLines;
+        // The straight wall used to run on behind the end of the round before the two were joined.
+        var joint = new Vector3(-512, 1472, 64);
+        Assert.Contains(lines, l => l.Patch > 0 && Vector3.Distance(l.B, joint) < 1 && l.Next is { Patch: 0 }
+            || l.Patch > 0 && Vector3.Distance(l.A, joint) < 1 && l.Prev is { Patch: 0 });
+        // A crack in a floor is not the underside of the wall above it.
+        Assert.DoesNotContain(lines, l => l is { Edge: TrimEdge.Underside, Length: <= 8, Prev.Edge: TrimEdge.Floor, Next.Edge: TrimEdge.Floor });
+    }
 }

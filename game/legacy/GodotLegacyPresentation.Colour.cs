@@ -130,6 +130,13 @@ public sealed partial class GodotLegacyPresentation
     /// </summary>
     public void AdvanceParticles(double delta)
     {
+        // The windows first: their cameras are what the water and the particles below are culled by as well.
+        TickWarpzones(delta);
+        // Tick reflective water BEFORE particle culling/packing so CameraFrustumCache secondary water frustums
+        // and WaterRenderer.ActiveWaterViewsQuake reflect THIS frame's camera rather than the previous frame
+        // (WaterRenderer.TickFrame deduplicates per process frame, so its _Process callback later becomes a no-op).
+        if (GodotObject.IsInstanceValid(_water) && _water.IsInsideTree())
+            _water.TickFrame(delta);
         if (_effectsFrozen || _effects.FaithfulParticles is not { } particles || !particles.IsInsideTree() || !particles.CanProcess()) return;
         particles.Advance(delta);
     }

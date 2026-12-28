@@ -33,7 +33,7 @@ public static partial class DecorSolver
         size = default;
         if (MathF.Abs(normal.Z) > .015f) return false;
         var rng = new DecorKitGeometry.DecorRng(seed ^ 0x7452);
-        bool lush = rule.ProfileOrModuleId == "hanging_vines" && ctx.Theme.Id == "canopy_lab";
+        bool lush = rule.ProfileOrModuleId == "hanging_vines" && ctx.Theme.Joinery == "canopy_lab";
         float spread = rule.ProfileOrModuleId == "alien_tendrils" ? 1.80f : lush ? 1.52f : 1;
         float width = MathF.Min(MathF.Min(1024, slotWidth - 3), rule.Width * scale * spread * rng.Range(.41f, 1.35f));
         float drop = MathF.Min(300, rule.Height * scale * rng.Range(lush ? 1.01f : .79f, 1.63f));
@@ -85,7 +85,7 @@ public static partial class DecorSolver
     private static float CrestClearance(RoomSolveContext ctx, DecorFieldSampler sampler,
         IReadOnlyList<DecorPaintedMaskChannel> masks, Vector3 mount, Vector3 normal, float width, bool pinned)
     {
-        if (width < 60 || ctx.Theme.Id is not ("canopy_lab" or "jungle_ruin")) return 0;
+        if (width < 60 || ctx.Theme.Joinery is not ("canopy_lab" or "jungle_ruin")) return 0;
         var right = Vector3.Normalize(Vector3.Cross(normal, Vector3.UnitZ));
         float rise = float.MaxValue;
         int count = (int)MathF.Ceiling(width / 16);

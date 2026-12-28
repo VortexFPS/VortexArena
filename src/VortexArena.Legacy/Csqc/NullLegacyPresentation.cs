@@ -70,6 +70,8 @@ public sealed class NullLegacyPresentation : ILegacyPresentation, ILegacyCallCou
         return true;
     }
 
+    void ILegacyScene.ReleaseEdict(int edict) => Count();
+
     private static bool KnownProperty(int property) =>
         property is (>= 1 and <= 21) or (>= 33 and <= 36) or (>= 200 and <= 211) or 400 or 401;
 

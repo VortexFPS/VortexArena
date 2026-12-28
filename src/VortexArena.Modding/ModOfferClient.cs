@@ -142,6 +142,13 @@ public sealed class ModOfferClient : IDisposable
     public string DeclineText { get; private set; } = "";
     public long DownloadTotalBytes { get; private set; }
     public long DownloadedBytes { get; private set; }
+    /// <summary>The file arriving now, or null when <see cref="State"/> is not <see cref="ModClientState.Downloading"/>.</summary>
+    public ModArtifact? DownloadingFile => State == ModClientState.Downloading && _slot < _needed.Count ? _needed[_slot] : null;
+    /// <summary>How much of <see cref="DownloadingFile"/> is here.</summary>
+    public long DownloadingFileBytes => _writer?.BytesWritten ?? 0;
+    /// <summary>Which file of the download that is, counted from 1, and how many there are; 0 when nothing downloads.</summary>
+    public int DownloadingFileNumber => DownloadingFile is null ? 0 : _slot + 1;
+    public int DownloadFileCount => State == ModClientState.Downloading ? _needed.Count : 0;
 
     /// <summary>Frames that were malformed, not for a client, or not for the current offer. For diagnostics.</summary>
     public int IgnoredFrames { get; private set; }
@@ -323,7 +330,7 @@ public sealed class ModOfferClient : IDisposable
 
     private void HandleToClient(in ModFrame frame, double now)
     {
-        // Negative ids are the host's own events (console commands); a server may not forge one.
+        // Negative ids are the client's own events (keys and text); a server may not forge one.
         if (State != ModClientState.Active || frame.Sequence != _sequence || frame.EventId < 0
             || Manifest is null || !Manifest.HasCapability(ModCapabilities.Net))
         {

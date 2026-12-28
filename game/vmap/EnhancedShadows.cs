@@ -26,7 +26,9 @@ internal static class EnhancedShadows
         // Arena units are substantially smaller than metres. Let distant
         // overhead casters reach the narrow frustum of a zoomed weapon.
         sun.DirectionalShadowPancakeSize = high ? 2048 : 640;
-        sun.DirectionalShadowBlendSplits = Forward;
+        // Blending reads two cascades wherever they overlap. The splits are close enough in texel size that the
+        // seam does not show, so only High pays for it.
+        sun.DirectionalShadowBlendSplits = Forward && settings.Quality > 1;
         sun.ShadowNormalBias = 1.5f;
         sun.ShadowBias = .05f;
         sun.LightEnergy *= 1.95f;
@@ -43,7 +45,9 @@ internal static class EnhancedShadows
         light.ShadowNormalBias = 1.6f;
         light.ShadowBias = .07f;
         light.ShadowBlur = 1.15f;
-        light.LightSize = settings.Quality > 0 && Forward ? Mathf.Clamp(light.OmniRange * .023f, 1, 7) : 0;
+        // Finding out how far each blocker stands from the wall takes a second search of the shadow map
+        // for every pixel in reach. The blur alone looks the same at the distance a match is seen from.
+        light.LightSize = settings.Quality > 1 && Forward ? Mathf.Clamp(light.OmniRange * .023f, 1, 7) : 0;
         // The baked fraction remains in the world beyond the local light's fade.
         light.DistanceFadeBegin = Mathf.Clamp(light.OmniRange * 4f, 720, 1800);
         light.DistanceFadeShadow = light.DistanceFadeBegin;

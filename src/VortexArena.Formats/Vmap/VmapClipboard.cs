@@ -20,6 +20,7 @@ public sealed class VmapClipboard
     private readonly List<VmapBrush> _brushes = new();
     private readonly List<VmapPatch> _patches = new();
     private readonly List<VmapEntity> _entities = new();
+    private readonly List<VmapMesh> _meshes = new();
 
     /// <summary>Brushes on the clipboard (clones; their <see cref="VmapBrush.Id"/>s are the SOURCE ids).</summary>
     public IReadOnlyList<VmapBrush> Brushes => _brushes;
@@ -29,6 +30,12 @@ public sealed class VmapClipboard
 
     /// <summary>Entities on the clipboard (clones).</summary>
     public IReadOnlyList<VmapEntity> Entities => _entities;
+
+    /// <summary>
+    /// The models that belong to the copied brushes (clones), see <see cref="VmapMeshCarry"/>. They come along with
+    /// the brushes, so they are not counted as objects of their own.
+    /// </summary>
+    public IReadOnlyList<VmapMesh> Meshes => _meshes;
 
     /// <summary>
     /// Centre of the copied content's bounds, in Quake units. The paste ghost is drawn with this point under
@@ -49,6 +56,7 @@ public sealed class VmapClipboard
         _brushes.Clear();
         _patches.Clear();
         _entities.Clear();
+        _meshes.Clear();
         Pivot = Vector3.Zero;
     }
 
@@ -105,13 +113,16 @@ public sealed class VmapClipboard
 
         if (brushes.Count == 0 && patches.Count == 0 && entities.Count == 0)
             return 0;
+        List<VmapMesh> meshes = VmapMeshCarry.CarriedBy(document, seenBrushes).ConvertAll(static m => m.Clone());
 
         _brushes.Clear();
         _patches.Clear();
         _entities.Clear();
+        _meshes.Clear();
         _brushes.AddRange(brushes);
         _patches.AddRange(patches);
         _entities.AddRange(entities);
+        _meshes.AddRange(meshes);
         Pivot = ComputePivot();
         return Count;
     }
@@ -126,6 +137,7 @@ public sealed class VmapClipboard
         _brushes.Clear();
         _patches.Clear();
         _entities.Clear();
+        _meshes.Clear();
         foreach (VmapEntity e in entities)
             _entities.Add(e.Clone());
         Pivot = ComputePivot();
@@ -195,7 +207,10 @@ public sealed class VmapClipboard
             entities.Add(copy);
         }
 
-        return new AddObjectsOp(brushes, patches, entities, ownedBrushes, ownedPatches);
+        List<VmapMesh> meshes = _meshes.ConvertAll(static m => m.Clone());
+        meshes.ForEach(static m => m.Id = 0);
+        VmapMeshCarry.Transform(meshes, p => p + offset);
+        return new AddObjectsOp(brushes, patches, entities, ownedBrushes, ownedPatches, meshes);
     }
 
     /// <summary>

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using Godot;
+using VortexArena.Legacy.Presentation;
 
 namespace VortexArena.Game.Menu;
 
@@ -153,11 +154,11 @@ public partial class DialogSettingsGameView : QcTab
         TR();
             TDempty(0.2f);
             TD(1, 1, Qc.Label("Back distance")).Dep("chase_active", 1, 1);
-            TD(1, 1.8f, Qc.Slider(10, 100, 1, "chase_back", "", "%s qu")).Dep("chase_active", 1, 1);
+            TD(1, 1.8f, Qc.Slider(20, 160, 1, "chase_back", "", "%s qu")).Dep("chase_active", 1, 1);
         TR();
             TDempty(0.2f);
             TD(1, 1, Qc.Label("Up distance")).Dep("chase_active", 1, 1);
-            TD(1, 1.8f, Qc.Slider(10, 50, 1, "chase_up", "", "%s qu")).Dep("chase_active", 1, 1);
+            TD(1, 1.8f, Qc.Slider(-10, 80, 1, "chase_up", "", "%s qu")).Dep("chase_active", 1, 1);
         TR();
         TR();
             TD(1, 3, Qc.Check(1, "cl_clippedspectating", "Allow passing through walls while spectating"));
@@ -322,6 +323,11 @@ public partial class DialogSettingsGameHud : QcTab
         TR();
             TD(1, 1, Qc.Label("Damage overlay:"));
             TD(1, 2, Qc.Mixed("hud_damage", "", "%").Add("Disable", 0).AddRange(0.05f, 1, 0.05f).Done());
+        TR();
+            var damageBlur = Qc.CheckEx(10, 0, LegacyPostProcess.DamageBlurCvar, "Blur the screen when hurt (legacy servers)",
+                "Only on servers that run stock Xonotic");
+            damageBlur.Pressed += () => { if (damageBlur.ButtonPressed) LegacyPostProcess.LetBlurThrough(MenuState.Cvars); };
+            TD(1, 3, damageBlur);
         TR();
             TD(1, 1.2f, Qc.Check(0, "hud_dynamic_follow", "Dynamic HUD", "HUD moves around following player's movement"));
             TD(1, 1.8f, Qc.Check(0, "hud_dynamic_shake", "Shake the HUD when hurt"));
@@ -691,6 +697,10 @@ public partial class DialogSettingsGameModel : QcTab
         TR();
             TD(1, 1, Qc.Label("Gibs:")).Dep("cl_gentle", 0, 0);
             TD(1, 2, Qc.Mixed("cl_nogibs").Add("None", 1).Add("Few", 0.75f).Add("Many", 0.5f).Add("Lots", 0).Done())
+                .Dep("cl_gentle", 0, 0);
+        TR();
+            TD(1, 3, Qc.Check(0, "cl_gore", "Enhanced gore & body-part gibs",
+                    "Players burst into their own limbs, with guts and bones, and wounds spray blood away from the shot. Turned off, gore looks as it does in Xonotic."))
                 .Dep("cl_gentle", 0, 0);
     }
 }

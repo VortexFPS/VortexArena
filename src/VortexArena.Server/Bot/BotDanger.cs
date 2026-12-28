@@ -84,21 +84,34 @@ public static class BotDanger
     /// brushes keep their edicts + brush bounds — MapObjectsRegistry registers the spawnfunc) and runs the exact
     /// same slab math, so a sweep that only clips a trigger's bounding box corner diagonally is correctly rejected.
     /// </summary>
+    [System.ThreadStatic]
+    private static System.Collections.Generic.List<Entity>? _hurtScratch;
+
     public static bool HitsTriggerHurt(Vector3 start, Vector3 mins, Vector3 maxs, Vector3 end)
     {
         if (Api.Services is null)
             return false;
-        foreach (Entity e in Api.Entities.FindByClass("trigger_hurt"))
+        var list = _hurtScratch ??= new System.Collections.Generic.List<Entity>(8);
+        try
         {
-            if (e.IsFreed) continue;
-            if (e.AbsMin == e.AbsMax) continue; // unlinked/degenerate volume
-            // QC tracebox_hits_box(start, mins, maxs, end, absmin, absmax)
-            //   = trace_hits_box(start, end, absmin - maxs, absmax - mins)
-            // (Minkowski-expand the trigger box by our own box, then do a swept-ray-vs-box slab test).
-            if (TraceHitsBox(start, end, e.AbsMin - maxs, e.AbsMax - mins))
-                return true;
+            Api.Entities.FindByClass("trigger_hurt", list);
+            for (int i = 0; i < list.Count; i++)
+            {
+                Entity e = list[i];
+                if (e.IsFreed) continue;
+                if (e.AbsMin == e.AbsMax) continue; // unlinked/degenerate volume
+                // QC tracebox_hits_box(start, mins, maxs, end, absmin, absmax)
+                //   = trace_hits_box(start, end, absmin - maxs, absmax - mins)
+                // (Minkowski-expand the trigger box by our own box, then do a swept-ray-vs-box slab test).
+                if (TraceHitsBox(start, end, e.AbsMin - maxs, e.AbsMax - mins))
+                    return true;
+            }
+            return false;
         }
-        return false;
+        finally
+        {
+            list.Clear();
+        }
     }
 
     /// <summary>

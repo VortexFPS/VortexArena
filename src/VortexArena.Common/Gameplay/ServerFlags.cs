@@ -35,6 +35,19 @@ public static class ServerFlags
     /// <summary>QC <c>SERVERFLAG_FORBID_PICKUPTIMER = BIT(4)</c>: the server hides the HUD item-pickup timer.</summary>
     public const int ForbidPickupTimer = 1 << 4;
 
+    /// <summary>Not in QC: clients must draw the weather's fog, also with weather switched off (<c>sv_weather_fog_required</c>).
+    /// High up, clear of bits that Base may add.</summary>
+    public const int RequireFog = 1 << 16;
+
+    /// <summary>Not in QC: offhand grappling hook (<c>g_grappling_hook</c>) is active on this match.
+    /// Replicated via ClientInit so clients running <c>+weapon_last_or_hook</c> switch smoothly between
+    /// <c>+hook</c> and <c>weapon_last</c> on both listen and remote servers.</summary>
+    public const int OffhandHook = 1 << 17;
+
+    /// <summary>Not in QC: offhand nades mutator (<c>g_nades</c>) is active on this match.
+    /// Replicated via ClientInit so pure remote clients can display offhand nade indicators in the HUD.</summary>
+    public const int OffhandNades = 1 << 18;
+
     /// <summary>
     /// The live server-flags bitfield (QC <c>serverflags</c>). Published by the world-rules layer at map init
     /// (and re-published on a level-cvar change). ServerNet sends it to native clients in ClientInit.

@@ -176,7 +176,7 @@ public static partial class DecorSolver
                 a.Along, b.Along, side > 0, profile, ResolveUvScale(ctx, rule.MaterialRole), mat, grade);
             // Anchor the relief measurement at the back of the wrap for both corner senses.
             float back = mesh.Vertices.Min(v => Vector3.Dot(v - mid, n));
-            FinalizeAndAddPiece(ctx, rule, anchor, profile, ov, pinned, swapped, mesh, mid + n * back, n, pieces, lights);
+            FinalizeAndAddPiece(ctx, rule, anchor, profile, pinned, swapped, mesh, mid + n * back, n, pieces, lights);
         }
     }
 }

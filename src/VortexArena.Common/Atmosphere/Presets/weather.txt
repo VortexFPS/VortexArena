@@ -1,0 +1,82 @@
+# Weather presets. Format: see AtmoCatalog.Parse. Values not listed keep the default from WeatherSchema.
+
+[clear] Clear | Calm | No weather.
+fall=none amount=0 wind=2 sound=0.4
+
+[overcast] Overcast | Calm | A grey sky with a light breeze.
+fall=none amount=0 overcast=0.9 overcast_tint=8d97a3 dim=0.12 wind=5 sound=0.6 fog=0.06
+
+[haze] Heat haze | Calm | Warm, dusty air.
+fall=none amount=0 fog=0.18 fog_tint=d8bf98 wind=2 overcast=0.1 overcast_tint=c9b48f
+
+[morning_mist] Morning mist | Fog | Thin fog that lies near the floor.
+fall=none amount=0 fog=0.12 fog_low=0.7 fog_height=140 fog_tint=c4ccd2 wet=0.25 wind=1 fog_drift=0.7
+
+[fog] Thick fog | Fog | Fog that hides distant walls.
+fall=none amount=0 fog=0.6 fog_low=0.4 fog_height=300 fog_tint=aab2b8 overcast=0.85 overcast_tint=a3abb1 dim=0.12 wet=0.35 wind=2
+
+[swamp_gas] Swamp gas | Fog | Green fog in the low places, with drifting spores.
+fall=spores amount=0.35 tint=b4e070 fog=0.16 fog_low=0.85 fog_height=120 fog_tint=7f9a5a wet=0.45 puddles=0.5 water_tint=1c2412 wind=1
+
+[drizzle] Drizzle | Rain | Fine rain and damp floors.
+fall=rain amount=0.22 size=0.6 speed=0.75 wet=0.6 puddles=0.25 ripples=0.35 overcast=0.85 overcast_tint=909aa5 dim=0.12 fog=0.12 wind=3
+
+[rain] Rain | Rain | Steady rain with puddles.
+fall=rain amount=0.5 wet=0.85 puddles=0.55 ripples=0.7 overcast=1 overcast_tint=737d89 dim=0.15 fog=0.15 fog_tint=8f9aa6 wind=6
+
+[downpour] Downpour | Rain | Heavy rain. Water covers the low places.
+fall=rain amount=0.9 size=1.25 speed=1.1 wet=1 puddles=0.85 ripples=1 overcast=1 overcast_tint=5e6874 dim=0.24 fog=0.26 fog_tint=7e8994 wind=9 gusts=0.5
+
+[thunderstorm] Thunderstorm | Rain | Driving rain, dark clouds and lightning.
+fall=rain amount=0.8 size=1.15 speed=1.1 wet=1 puddles=0.75 ripples=0.95 overcast=1 overcast_tint=434c58 dim=0.42 fog=0.24 fog_tint=5f6a78 wind=15 gusts=0.8 lightning=0.75
+
+[dry_storm] Dry lightning | Storm | Lightning in dark clouds, without rain.
+fall=dust amount=0.12 tint=9a8d7c overcast=1 overcast_tint=4a4650 dim=0.35 wind=12 gusts=0.8 lightning=0.9 fog=0.1 fog_tint=6b6470
+
+[monsoon] Monsoon | Rain | Warm, very heavy rain in strong wind.
+fall=rain amount=1 size=1.4 speed=1.2 wet=1 puddles=1 ripples=1 overcast=1 overcast_tint=59655f dim=0.35 fog=0.42 fog_tint=7d8d86 wind=20 gusts=1 lightning=0.3
+
+[acid_rain] Acid rain | Rain | Green rain and glowing puddles.
+fall=acid-rain amount=0.55 tint=b8ff4a wet=0.9 puddles=0.7 ripples=0.8 glow=0.65 water_tint=3f7a08 overcast=1 overcast_tint=6e7850 dim=0.25 fog=0.2 fog_tint=7d875c wind=5
+
+[toxic_storm] Toxic storm | Storm | Acid rain driven by wind, with green lightning.
+fall=acid-rain amount=0.9 size=1.2 tint=c8ff30 wet=1 puddles=0.9 ripples=1 glow=1 water_tint=4a8f06 overcast=1 overcast_tint=4c5a26 dim=0.4 fog=0.35 fog_tint=66762f wind=16 gusts=0.9 lightning=0.6 lightning_tint=b6ff7a
+
+[snow_light] Light snow | Snow | A few large flakes in still air.
+fall=snow amount=0.25 size=1.1 cover=0.35 overcast=0.7 overcast_tint=b4bdc8 fog=0.1 fog_tint=c3ccd6 wind=1 gusts=0.2
+
+[snow] Snowfall | Snow | Steady snow and white ground.
+fall=snow amount=0.55 cover=0.75 overcast=0.95 overcast_tint=a7b1bd fog=0.22 fog_tint=bac4cf wind=3
+
+[blizzard] Blizzard | Snow | Snow blown sideways through white air.
+fall=snow amount=1 size=1.35 speed=1.5 cover=1 overcast=1 overcast_tint=8b96a3 fog=0.5 fog_tint=a3aeba fog_low=0.55 fog_height=420 fog_drift=0.9 wind=24 gusts=1 dim=0.15
+
+[sleet] Sleet | Snow | Rain mixed with wet snow.
+fall=sleet amount=0.6 wet=0.8 puddles=0.4 cover=0.25 cover_tint=c9d2da overcast=1 overcast_tint=7f8994 dim=0.2 fog=0.22 fog_tint=98a3ae wind=9
+
+[hail] Hail | Storm | Ice that bounces off the floor.
+fall=hail amount=0.6 wet=0.6 puddles=0.3 cover=0.15 cover_tint=dde6ee overcast=1 overcast_tint=56616c dim=0.3 fog=0.14 wind=8 lightning=0.35
+
+[ashfall] Volcanic ash | Ash and fire | Grey ash that settles on every ledge.
+fall=ash amount=0.6 size=1.25 tint=a9a49f cover=0.7 cover_tint=7b7773 overcast=1 overcast_tint=69625e dim=0.2 fog=0.2 fog_tint=7a736e wind=2 mix=0.08
+
+[eruption] Eruption | Ash and fire | Thick ash, glowing embers and volcanic lightning.
+fall=ash amount=0.9 size=1.25 tint=8a837e mix=0.35 cover=0.9 cover_tint=5d5855 overcast=1 overcast_tint=4a302a dim=0.42 fog=0.4 fog_tint=6a4438 wind=7 gusts=0.6 lightning=0.45 lightning_tint=ffb08a
+
+[embers] Drifting embers | Ash and fire | Sparks that rise and glow in warm air.
+fall=embers amount=0.5 tint=ff7a2a fog=0.1 fog_tint=6b3a24 wind=3 gusts=0.6
+
+[dust] Blowing dust | Dust and leaves | Dust in a dry wind.
+fall=dust amount=0.4 tint=c9a878 fog=0.2 fog_tint=c4a678 wind=9 gusts=0.6 overcast=0.3 overcast_tint=c7ab80
+
+[sandstorm] Sandstorm | Storm | A wall of sand in a strong wind.
+fall=dust amount=1 size=1.2 tint=e2b878 fog=0.36 fog_tint=b98d57 fog_low=0.34 fog_height=420 fog_drift=1 cover=0.4 cover_tint=c49a62 overcast=1 overcast_tint=b08650 dim=0.25 wind=26 gusts=1
+
+[leaves] Falling leaves | Dust and leaves | Autumn leaves in the wind.
+fall=leaves amount=0.4 tint=d2762a wind=5 gusts=0.8
+
+[blossom] Blossom | Dust and leaves | Petals that float to the ground.
+fall=petals amount=0.45 tint=ffc0d4 wind=2 gusts=0.6
+
+[spores] Alien spores | Dust and leaves | Glowing spores that hang in the air.
+fall=spores amount=0.5 tint=6affd8 fog=0.12 fog_tint=2f5a66 fog_low=0.35 wind=1

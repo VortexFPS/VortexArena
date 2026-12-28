@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using Godot;
 using VortexArena.Common.Services;
@@ -38,13 +39,16 @@ public static class ModelTint
     {
         if (root is null)
             return;
-        foreach (MeshInstance3D mi in Meshes(root))
+        if (root is MeshInstance3D mi)
         {
             mi.SetInstanceShaderParameter(PlayerSkinShader.ColormodUniform, colormod);
             mi.SetInstanceShaderParameter(PlayerSkinShader.GlowmodUniform, glowmod);
             mi.SetInstanceShaderParameter(PlayerSkinShader.ShirtColorUniform, shirt);
             mi.SetInstanceShaderParameter(PlayerSkinShader.PantsColorUniform, pants);
         }
+        int count = root.GetChildCount();
+        for (int i = 0; i < count; i++)
+            Apply(root.GetChild(i), colormod, glowmod, shirt, pants);
     }
 
     /// <summary>
@@ -78,13 +82,16 @@ public static class ModelTint
     {
         if (root is null)
             return;
-        foreach (MeshInstance3D mi in Meshes(root))
+        if (root is MeshInstance3D mi)
         {
             mi.SetInstanceShaderParameter(PlayerSkinShader.GridLitUniform, on ? 2f : 0f);
             mi.SetInstanceShaderParameter(PlayerSkinShader.GridAmbientUniform, ambient);
             mi.SetInstanceShaderParameter(PlayerSkinShader.GridDiffuseUniform, diffuse);
             mi.SetInstanceShaderParameter(PlayerSkinShader.GridDirUniform, dir);
         }
+        int count = root.GetChildCount();
+        for (int i = 0; i < count; i++)
+            ApplyGridLight(root.GetChild(i), on, ambient, diffuse, dir);
     }
 
     /// <summary>
@@ -101,15 +108,23 @@ public static class ModelTint
     {
         if (root is null)
             return;
-        foreach (MeshInstance3D mi in Meshes(root))
+        if (root is MeshInstance3D mi)
             mi.SetInstanceShaderParameter(PlayerSkinShader.GridLitUniform, on ? 1f : 0f);
+        int count = root.GetChildCount();
+        for (int i = 0; i < count; i++)
+            EnableGridLight(root.GetChild(i), on);
     }
 
     /// <summary>Use the model shaders' fullbright mode for a visible buff relic.</summary>
     public static void SetRelicLighting(Node root, bool fullbright)
     {
-        foreach (MeshInstance3D mesh in Meshes(root))
+        if (root is null)
+            return;
+        if (root is MeshInstance3D mesh)
             mesh.SetInstanceShaderParameter(PlayerSkinShader.GridLitUniform, fullbright ? 3f : 1f);
+        int count = root.GetChildCount();
+        for (int i = 0; i < count; i++)
+            SetRelicLighting(root.GetChild(i), fullbright);
     }
 
     /// <summary>
@@ -123,6 +138,14 @@ public static class ModelTint
     {
         for (int i = 0; i < meshes.Count; i++)
             meshes[i].SetInstanceShaderParameter(PlayerSkinShader.ColormodUniform, colormod);
+    }
+
+    /// <summary>Override ONLY the <c>glowmod</c> instance-uniform: the colour of the glow picture, for an entity
+    /// whose body keeps its own colours (a buff relic).</summary>
+    public static void SetGlowmod(IReadOnlyList<MeshInstance3D> meshes, Color glowmod)
+    {
+        for (int i = 0; i < meshes.Count; i++)
+            meshes[i].SetInstanceShaderParameter(PlayerSkinShader.GlowmodUniform, glowmod);
     }
 
     /// <summary>
@@ -149,15 +172,15 @@ public static class ModelTint
         Color glow = hasColor ? pants : White;
         Color s = hasColor ? shirt : Black;
         Color p = hasColor ? pants : Black;
-        ulong firstId = meshes.Count > 0 ? meshes[0].GetInstanceId() : 0;
-        if (cache.Valid && cache.MeshCount == meshes.Count && cache.FirstMeshId == firstId
+        MeshInstance3D? firstMesh = meshes.Count > 0 ? meshes[0] : null;
+        if (cache.Valid && cache.MeshCount == meshes.Count && ReferenceEquals(cache.FirstMesh, firstMesh)
             && cache.Colormod == White && cache.Glowmod == glow && cache.Shirt == s && cache.Pants == p)
             return;
         Apply(meshes, White, glow, s, p);
         cache = new TintCache
         {
             Colormod = White, Glowmod = glow, Shirt = s, Pants = p,
-            MeshCount = meshes.Count, FirstMeshId = firstId, Valid = true,
+            MeshCount = meshes.Count, FirstMesh = firstMesh, Valid = true,
         };
     }
 
@@ -174,12 +197,9 @@ public static class ModelTint
     {
         if (root is null)
             return;
-        // One-shot (attach-time) callers route through the Node walk; the per-frame caller uses the cached-list
-        // overload below so it never re-walks the tree. Flatten once, then share the identical math.
-        var meshes = new List<MeshInstance3D>();
-        foreach (MeshInstance3D mi in Meshes(root))
-            meshes.Add(mi);
-        ApplyAppearance(meshes, colormap, isDead, deathTime, isRespawnGhost);
+        ComputeAppearance(colormap, isDead, deathTime, isRespawnGhost,
+            out Color colormod, out Color glow, out Color shirt, out Color pants);
+        Apply(root, colormod, glow, shirt, pants);
     }
 
     /// <summary>
@@ -204,7 +224,7 @@ public static class ModelTint
     {
         public Color Colormod, Glowmod, Shirt, Pants;
         public int MeshCount;
-        public ulong FirstMeshId;
+        public MeshInstance3D? FirstMesh;
         public bool Valid;
     }
 
@@ -215,17 +235,17 @@ public static class ModelTint
     {
         ComputeAppearance(colormap, isDead, deathTime, isRespawnGhost,
             out Color colormod, out Color glow, out Color shirt, out Color pants);
-        // Mesh-list identity: count + first id catches a model swap / placeholder→real rebuild (the new
-        // meshes need the uniforms seeded even when the colors are unchanged).
-        ulong firstId = meshes.Count > 0 ? meshes[0].GetInstanceId() : 0;
-        if (cache.Valid && cache.MeshCount == meshes.Count && cache.FirstMeshId == firstId
+        // Mesh-list identity: count + reference equality on the first mesh catches a model swap / rebuild
+        // without calling native GetInstanceId() every player every frame.
+        MeshInstance3D? firstMesh = meshes.Count > 0 ? meshes[0] : null;
+        if (cache.Valid && cache.MeshCount == meshes.Count && ReferenceEquals(cache.FirstMesh, firstMesh)
             && cache.Colormod == colormod && cache.Glowmod == glow && cache.Shirt == shirt && cache.Pants == pants)
             return;
         Apply(meshes, colormod, glow, shirt, pants);
         cache = new TintCache
         {
             Colormod = colormod, Glowmod = glow, Shirt = shirt, Pants = pants,
-            MeshCount = meshes.Count, FirstMeshId = firstId, Valid = true,
+            MeshCount = meshes.Count, FirstMesh = firstMesh, Valid = true,
         };
     }
 
@@ -281,11 +301,14 @@ public static class ModelTint
         // cl_forceplayercolors / cl_forcemyplayercolors / cl_forceuniqueplayercolors paint correctly.
         ColormapColors(colormap, out Color shirt, out Color pants, out bool hasColor);
 
+        float boost = CsqcModelAppearance.UnpackGlow(colormap);
         // GLOWMOD base (csqcmodel_hooks.qc:340-342): colormapPaletteColor(colormap & 0x0F /* pants */, true) when
         // colormap>0, else '1 1 1'. The pants color we just resolved IS colormapPaletteColor(lo, isPants:true), so
         // feed the shared BaseGlowmod helper its low nibble for the colored case and let it return white otherwise.
         (float gr, float gg, float gb) = CsqcModelAppearance.BaseGlowmod(hasColor, colormap & 0x0F, Now());
         glow = hasColor ? pants : new Color(gr, gg, gb);
+        if (boost > 0f) // cl_forceenemy_glow
+            glow = new Color(glow.R * (1f + boost), glow.G * (1f + boost), glow.B * (1f + boost));
 
         // DEATH FADING: scale glowmod by the death-fade factor while dead (cl_deathglow drives the rate).
         float deathglow = s_cvDeathGlow;
@@ -320,6 +343,7 @@ public static class ModelTint
     /// </summary>
     public static Color TeamColor(int colormap, out bool hasTeam)
     {
+        colormap = CsqcModelAppearance.UnpackColormap(colormap);
         int team = colormap & 0x0F;
         hasTeam = team is >= 1 and <= 4;
         return team switch
@@ -339,10 +363,21 @@ public static class ModelTint
     /// so team rendering is unchanged. A packed/forced colormap (any non-zero high nibble, e.g. the FORCECOLORS /
     /// unique-color combos which are <c>1024 + (shirt&lt;&lt;4) + pants</c>) is decoded through the full 0..15
     /// <c>colormapPaletteColor</c> palette so forced colors paint their real shirt/pants. <paramref name="hasColor"/>
-    /// is false only for a truly colorless map (both nibbles 0 → FFA/untinted).
+    /// is false only for a truly colorless map (both nibbles 0 → FFA/untinted). An exact colour packed in by
+    /// <see cref="CsqcModelAppearance.Pack"/> comes back as both.
     /// </summary>
-    private static void ColormapColors(int colormap, out Color shirt, out Color pants, out bool hasColor)
+    internal static void ColormapColors(int colormap, out Color shirt, out Color pants, out bool hasColor)
     {
+        if (CsqcModelAppearance.TryUnpackColor(colormap, out ForcedRgbColor exact))
+        {
+            // Both player colours alike: the shaders then paint the whole armour, as for a team. Black would read as
+            // "no colour" there, so it is a very dark grey.
+            float R(byte v) => Math.Max(v, (byte)12) / 255f;
+            shirt = pants = new Color(R(exact.R), R(exact.G), R(exact.B));
+            hasColor = true;
+            return;
+        }
+        colormap = CsqcModelAppearance.UnpackColormap(colormap);
         int lo = colormap & 0x0F;
         int hi = (colormap >> 4) & 0x0F;
         if (hi == 0 && lo is >= 1 and <= 4)
@@ -382,14 +417,4 @@ public static class ModelTint
 
     /// <summary>The simulation clock time (QC <c>time</c>), for the animated rainbow palette + death fade.</summary>
     private static float Now() => Api.Services?.Clock?.Time ?? 0f;
-
-    /// <summary>Depth-first walk of every <see cref="MeshInstance3D"/> at or under <paramref name="node"/>.</summary>
-    private static IEnumerable<MeshInstance3D> Meshes(Node node)
-    {
-        if (node is MeshInstance3D mi)
-            yield return mi;
-        foreach (Node child in node.GetChildren())
-            foreach (MeshInstance3D m in Meshes(child))
-                yield return m;
-    }
 }

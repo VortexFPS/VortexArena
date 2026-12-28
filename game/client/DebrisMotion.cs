@@ -3,29 +3,78 @@ using VortexArena.Common.Math;
 using VortexArena.Common.Services;
 using VortexArena.Engine.Collision;
 using VortexArena.Engine.Simulation;
-using VortexArena.Game;
-using Godot;
 using NVec3 = System.Numerics.Vector3;
 
 namespace VortexArena.Game.Client;
 
 internal readonly record struct DebrisTiming(float Ticrate, bool Sloppy, float Gravity)
 {
+    private struct CacheSlot
+    {
+        public ICvarService? Cvars;
+        public int Version;
+        public string? TicrateKey;
+        public string? SloppyKey;
+        public float DefaultTicrate;
+        public DebrisTiming Value;
+    }
+
+    [ThreadStatic] private static CacheSlot t_slot0;
+    [ThreadStatic] private static CacheSlot t_slot1;
+    [ThreadStatic] private static bool t_replaceSlot1;
+
     public static DebrisTiming Read(ICvarService? cvars, string ticrate, string sloppy, float defaultTicrate)
     {
+        int ver = cvars?.ChangeVersion ?? 0;
+        if (cvars is not null && ver != 0)
+        {
+            if (ReferenceEquals(t_slot0.Cvars, cvars) && t_slot0.Version == ver
+                && ReferenceEquals(t_slot0.TicrateKey, ticrate) && ReferenceEquals(t_slot0.SloppyKey, sloppy)
+                && t_slot0.DefaultTicrate == defaultTicrate)
+                return t_slot0.Value;
+            if (ReferenceEquals(t_slot1.Cvars, cvars) && t_slot1.Version == ver
+                && ReferenceEquals(t_slot1.TicrateKey, ticrate) && ReferenceEquals(t_slot1.SloppyKey, sloppy)
+                && t_slot1.DefaultTicrate == defaultTicrate)
+                return t_slot1.Value;
+        }
+
         float step = cvars?.Has(ticrate) == true ? cvars.GetFloat(ticrate) : defaultTicrate;
         float loose = cvars?.Has(sloppy) == true ? cvars.GetFloat(sloppy) : 1f;
         float gravity = cvars?.Has("sv_gravity") == true ? cvars.GetFloat("sv_gravity") : 800f;
-        return new DebrisTiming(float.IsFinite(step) ? step : defaultTicrate, loose != 0f,
+        var value = new DebrisTiming(float.IsFinite(step) ? step : defaultTicrate, loose != 0f,
             float.IsFinite(gravity) ? gravity : 800f);
+
+        if (cvars is not null && ver != 0)
+        {
+            var slot = new CacheSlot
+            {
+                Cvars = cvars,
+                Version = ver,
+                TicrateKey = ticrate,
+                SloppyKey = sloppy,
+                DefaultTicrate = defaultTicrate,
+                Value = value,
+            };
+            if (t_replaceSlot1)
+                t_slot1 = slot;
+            else
+                t_slot0 = slot;
+            t_replaceSlot1 = !t_replaceSlot1;
+        }
+        return value;
     }
 }
 
 internal delegate TraceResult DebrisTrace(NVec3 from, NVec3 to, NVec3 halfSize);
-internal readonly record struct DebrisImpact(NVec3 Origin, float Speed);
+/// <summary>A touch: where the body was, how it was flying just before, and which way the surface faces.</summary>
+internal readonly record struct DebrisImpact(NVec3 Origin, NVec3 Velocity, NVec3 Normal)
+{
+    public float Speed => Velocity.Length();
+}
 
-/// <summary>Committed MOVETYPE_BOUNCE state for local cosmetic debris.</summary>
-internal struct DebrisMotion
+/// <summary>Committed MOVETYPE_BOUNCE state for local cosmetic debris. This file has no Godot in it, so the tests
+/// run the real motion; what is drawn from it is in DebrisMotion.Draw.cs.</summary>
+internal partial struct DebrisMotion
 {
     private const int MaxTicsPerFrame = 32;
     private const int MaxBumpsPerTic = 5;
@@ -35,6 +84,9 @@ internal struct DebrisMotion
     public bool Resting;
     private NVec3 _lastDrawOrigin;
     private double _pending;
+
+    /// <summary>Where it was last drawn, which between two tics is ahead of <see cref="Origin"/>.</summary>
+    public readonly NVec3 LastDrawn => _lastDrawOrigin;
 
     public DebrisMotion(NVec3 origin, NVec3 velocity, NVec3 angularVelocity)
     {
@@ -89,10 +141,12 @@ internal struct DebrisMotion
             Origin = hit.EndPos;
             if (hit.Fraction >= 1f || hit.PlaneNormal == NVec3.Zero)
                 break;
-            if (removeOnTouch || (removeOnNoImpact && (hit.DpHitQ3SurfaceFlags & Q3SurfaceFlags.NoImpact) != 0))
+            if (removeOnNoImpact && (hit.DpHitQ3SurfaceFlags & Q3SurfaceFlags.NoImpact) != 0)
+                return false;
+            firstImpact ??= new DebrisImpact(Origin, Velocity, hit.PlaneNormal);
+            if (removeOnTouch)
                 return false;
 
-            firstImpact ??= new DebrisImpact(Origin, Velocity.Length());
             Velocity = Clip.ClipVelocity(Velocity, hit.PlaneNormal, 1f + bounce);
             if (hit.PlaneNormal.Z > 0.7f && NVec3.Dot(hit.PlaneNormal, Velocity) < gravity * BounceStop)
             {
@@ -106,36 +160,6 @@ internal struct DebrisMotion
         if (!Resting)
             Velocity.Z -= halfGravity;
         return true;
-    }
-
-    public Transform3D Draw(float remainder, float gravity, bool sloppy, float floorZ,
-        NVec3 halfSize, DebrisTrace? trace, bool flattenOnGround, float sink, out bool startSolid)
-    {
-        startSolid = false;
-        NVec3 pos = Origin;
-        NVec3 angles = Angles;
-        if (!Resting && remainder > 0f)
-        {
-            NVec3 v = Velocity;
-            v.Z -= 0.5f * gravity * remainder;
-            pos += v * remainder;
-            angles += AngularVelocity * remainder;
-            if (!sloppy)
-            {
-                TraceResult hit = Sweep(pos, floorZ, halfSize, trace);
-                startSolid = hit.StartSolid;
-                pos = startSolid ? _lastDrawOrigin : hit.EndPos;
-            }
-        }
-        else if (Resting && flattenOnGround)
-        {
-            angles.X = angles.Z = 0f;
-        }
-
-        _lastDrawOrigin = pos;
-        QMath.AngleVectors(angles, out NVec3 forward, out NVec3 right, out NVec3 up);
-        var basis = new Basis(Coords.ToGodot(forward), Coords.ToGodot(up), Coords.ToGodot(right));
-        return new Transform3D(basis, Coords.ToGodot(pos) - new Vector3(0f, sink, 0f));
     }
 
     private TraceResult Sweep(NVec3 to, float floorZ, NVec3 halfSize, DebrisTrace? trace)

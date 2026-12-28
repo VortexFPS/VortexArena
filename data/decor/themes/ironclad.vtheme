@@ -1,0 +1,1072 @@
+// vtheme 1
+theme "ironclad" {
+  display_name "Ironclad"
+  version 1
+  category Industrial
+  asset_source ShippedOnly
+  description "Riveted hull plate, polished brass and teak decks, with portholes looking out to sea."
+  tags "ship" "naval" "brass" "riveted" "teak" "porthole"
+
+  gameplay_keep {
+    keep_collision true
+    keep_items true
+    keep_custom_textures false
+    keep_custom_lights false
+  }
+
+  materials {
+    role Floor {
+      base_texture "textures/narmorx/base/wood01"
+      tex_scale 1
+      grade {
+        tint 1.293 0.942 0.713
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.836
+      }
+    }
+    role FloorTrim {
+      base_texture "textures/trak4x/trim/trim_grate1"
+      tex_scale 1
+      grade {
+        tint 1.289 0.942 0.719
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.766
+      }
+    }
+    role WallLower {
+      base_texture "textures/trak4x/base/base_concrete4a"
+      tex_scale 1
+      grade {
+        tint 1.4 0.73 0.627
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.706
+      }
+    }
+    role WallMain {
+      base_texture "textures/narmorx/wall/brick01_red"
+      tex_scale 1
+      grade {
+        tint 0.976 1.005 1.02
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 1.022
+      }
+      layer {
+        texture "textures/terrain01x/ground/mud01"
+        channel Grime
+        blend Vertex
+        strength 0.42
+        contrast 1.3
+        scale 1.5
+        height_min 0
+        height_max 88
+        grade {
+          tint 0.58 0.56 0.48
+          hue_shift 0
+          saturation 0.85
+          contrast 1.15
+          brightness 0.8
+        }
+      }
+      layer {
+        texture "textures/stein1x/trim/trim_peeling01"
+        channel Wear
+        blend Vertex
+        strength 0.32
+        contrast 1.35
+        scale 1.4
+        height_min 24
+        height_max 160
+        grade {
+          tint 0.78 0.74 0.68
+          hue_shift 0
+          saturation 0.75
+          contrast 1.16
+          brightness 0.86
+        }
+      }
+    }
+    role WallUpper {
+      base_texture "textures/trak4x/wall/wall_brick1"
+      tex_scale 1
+      grade {
+        tint 0.976 1.005 1.02
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 1.022
+      }
+      layer {
+        texture "textures/decals/scorch02"
+        channel Soot
+        blend Multiply
+        strength 0.36
+        contrast 1.25
+        scale 1.4
+        height_min 96
+        height_max 288
+        grade {
+          tint 0.62 0.6 0.58
+          hue_shift 0
+          saturation 0.6
+          contrast 1.15
+          brightness 0.8
+        }
+      }
+    }
+    role Ceiling {
+      base_texture "textures/narmorx/base/concrete03"
+      tex_scale 1
+      grade {
+        tint 0.976 1.005 1.02
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 1.022
+      }
+    }
+    role Pillar {
+      base_texture "textures/narmorx/base/concrete05"
+      tex_scale 1
+      grade {
+        tint 0.97 1.004 1.046
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.739
+      }
+      layer {
+        texture "textures/trak4x/base/base_rust2"
+        channel Rust
+        blend Vertex
+        strength 0.36
+        contrast 1.3
+        scale 1.5
+        height_min 0
+        height_max 112
+        grade {
+          tint 0.96 0.7 0.48
+          hue_shift 0
+          saturation 1.1
+          contrast 1.14
+          brightness 0.84
+        }
+      }
+    }
+    role Arch {
+      base_texture "textures/trak4x/wall/wall_brick2"
+      tex_scale 1
+      grade {
+        tint 0.97 1.004 1.046
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.739
+      }
+    }
+    role StairTread {
+      base_texture "textures/exx/floor/floor_grate01"
+      tex_scale 1.1
+      grade {
+        tint 1.293 0.942 0.713
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.836
+      }
+      layer {
+        texture "textures/trak4x/base/base_rust1"
+        channel Rust
+        blend Vertex
+        strength 0.34
+        contrast 1.3
+        scale 1.5
+        height_min 0
+        height_max 0
+        grade {
+          tint 0.98 0.7 0.48
+          hue_shift 0
+          saturation 1.1
+          contrast 1.12
+          brightness 0.86
+        }
+      }
+    }
+    role StairRiser {
+      base_texture "textures/trak4x/base/base_concrete5a"
+      tex_scale 1
+      grade {
+        tint 1.289 0.942 0.719
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.766
+      }
+    }
+    role Ramp {
+      base_texture "textures/narmorx/floor/pavement"
+      tex_scale 1
+      grade {
+        tint 1.293 0.942 0.713
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.836
+      }
+    }
+    role DoorFrame {
+      base_texture "textures/trak4x/wall/wall_door1"
+      tex_scale 1
+      grade {
+        tint 0.97 1.004 1.046
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.739
+      }
+    }
+    role WindowFrame {
+      base_texture "textures/trak4x/trim/trim_trim1"
+      tex_scale 1
+      grade {
+        tint 0.97 1.004 1.046
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.739
+      }
+    }
+    role WindowGlass {
+      base_texture "textures/trak5x/misc/misc_glass"
+      tex_scale 1
+      grade {
+        tint 1.027 0.998 0.936
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 1.2
+      }
+    }
+    role Trim {
+      base_texture "textures/trak4x/trim/trim_trim1a"
+      tex_scale 1
+      grade {
+        tint 0.97 1.004 1.046
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.739
+      }
+    }
+    role MetalAccent {
+      base_texture "textures/trak7x/base/base_pipe1"
+      tex_scale 1
+      grade {
+        tint 1.313 0.948 0.591
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.989
+      }
+      layer {
+        texture "textures/trak4x/base/base_rust2"
+        channel Rust
+        blend Vertex
+        strength 0.42
+        contrast 1.3
+        scale 1.4
+        height_min 0
+        height_max 0
+        grade {
+          tint 1.02 0.7 0.46
+          hue_shift 0
+          saturation 1.15
+          contrast 1.14
+          brightness 0.86
+        }
+      }
+    }
+    role Detail {
+      base_texture "textures/trak7x/panel/panel_vent1"
+      tex_scale 1
+      grade {
+        tint 1.337 0.947 0.539
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.973
+      }
+    }
+  }
+
+  variant "under_steam" {
+    display_name "Under Steam"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.02
+      brightness 1.06
+    }
+    dirt_bias 0.6
+    wear_bias 0.8
+    greenery_bias 0.1
+    light_warmth 0.35
+    brightness 1.06
+    sun_color 0.94 1 1.08
+    sun_direction 0.46 -0.36 0.81
+    ambient_color 0.21 0.225 0.25
+    fog_color 0.14 0.17 0.21
+    fog_density 0.00035
+    sky "textures/skies/calm_sea"
+  }
+
+  variant "dusk" {
+    display_name "Dusk"
+    grade {
+      tint 1.06 0.95 0.86
+      hue_shift 0
+      saturation 1.04
+      contrast 1.05
+      brightness 1
+    }
+    dirt_bias 1
+    wear_bias 1
+    greenery_bias 1
+    light_warmth 0.7
+    brightness 0.98
+    sun_color 1.04 0.8 0.62
+    sun_direction 0.54 -0.32 0.5
+    ambient_color 0.21 0.19 0.19
+    fog_color 0.15 0.1 0.08
+    fog_density 0.00055
+    sky "textures/skies/distant_sunset"
+  }
+
+  variant "mist" {
+    display_name "Mist"
+    grade {
+      tint 0.96 1 1.02
+      hue_shift 0
+      saturation 0.85
+      contrast 0.98
+      brightness 1.02
+    }
+    dirt_bias 1.1
+    wear_bias 1
+    greenery_bias 1.3
+    light_warmth -0.25
+    brightness 1
+    sun_color 0.9 0.96 1
+    sun_direction 0.44 0.34 0.83
+    ambient_color 0.27 0.29 0.3
+    fog_color 0.2 0.22 0.24
+    fog_density 0.0008
+    sky "textures/skies/calm_sea"
+  }
+
+  variant "rosso" {
+    display_name "Rosso"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.02
+      brightness 1.06
+    }
+    dirt_bias 0.6
+    wear_bias 0.8
+    greenery_bias 0.1
+    light_warmth 0.35
+    brightness 1.06
+    sun_color 0.94 1 1.08
+    sun_direction 0.46 -0.36 0.81
+    ambient_color 0.21 0.225 0.25
+    fog_color 0.14 0.17 0.21
+    fog_density 0.00035
+    sky "textures/skies/calm_sea"
+    paint "engine_room" {
+      wall 0.55 0.46 0.33
+      dado 0.19 0.026 0.018
+      frame 0.46 0.4 0.31
+      metal 0.56 0.32 0.09
+      accent 0.38 0.03 0.02
+      light 1.04 0.94 0.79
+      floor 0.31 0.26 0.19
+      tile 0.13 0.045 0.035
+    }
+    paint "gun_deck" {
+      wall 0.34 0.034 0.024
+      dado 0.05 0.026 0.024
+      frame 0.55 0.48 0.37
+      metal 0.6 0.33 0.08
+      accent 0.6 0.36 0.07
+      light 1.02 0.92 0.77
+      floor 0.26 0.21 0.155
+      tile 0.1 0.028 0.022
+    }
+    paint "wardroom" {
+      wall 0.21 0.1 0.075
+      dado 0.036 0.03 0.03
+      frame 0.4 0.35 0.28
+      metal 0.5 0.29 0.09
+      accent 0.55 0.07 0.02
+      light 0.98 0.87 0.72
+      floor 0.13 0.115 0.105
+      tile 0.08 0.04 0.034
+    }
+  }
+
+  variant "graphite" {
+    display_name "Graphite"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.02
+      brightness 1.06
+    }
+    dirt_bias 0.6
+    wear_bias 0.8
+    greenery_bias 0.1
+    light_warmth 0.35
+    brightness 1.06
+    sun_color 0.94 1 1.08
+    sun_direction 0.46 -0.36 0.81
+    ambient_color 0.21 0.225 0.25
+    fog_color 0.14 0.17 0.21
+    fog_density 0.00035
+    sky "textures/skies/calm_sea"
+    paint "engine_room" {
+      wall 0.44 0.45 0.46
+      dado 0.045 0.048 0.054
+      frame 0.07 0.074 0.08
+      metal 0.42 0.43 0.45
+      accent 0.75 0.32 0.02
+      light 0.97 0.99 1.02
+      floor 0.16 0.165 0.172
+      tile 0.06 0.062 0.067
+    }
+    paint "gun_deck" {
+      wall 0.095 0.1 0.108
+      dado 0.028 0.03 0.034
+      frame 0.5 0.51 0.52
+      metal 0.42 0.43 0.45
+      accent 0.75 0.32 0.02
+      light 0.95 0.98 1.04
+      floor 0.085 0.09 0.098
+      tile 0.13 0.135 0.143
+    }
+    paint "wardroom" {
+      wall 0.2 0.208 0.22
+      dado 0.03 0.032 0.036
+      frame 0.42 0.43 0.44
+      metal 0.5 0.51 0.53
+      accent 0.62 0.62 0.6
+      light 0.9 0.97 1.1
+      floor 0.06 0.063 0.07
+      tile 0.1 0.104 0.112
+    }
+  }
+
+  variant "patina" {
+    display_name "Patina"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.02
+      brightness 1.06
+    }
+    dirt_bias 0.6
+    wear_bias 0.8
+    greenery_bias 0.1
+    light_warmth 0.35
+    brightness 1.06
+    sun_color 0.94 1 1.08
+    sun_direction 0.46 -0.36 0.81
+    ambient_color 0.21 0.225 0.25
+    fog_color 0.14 0.17 0.21
+    fog_density 0.00035
+    sky "textures/skies/calm_sea"
+    paint "engine_room" {
+      wall 0.13 0.29 0.24
+      dado 0.03 0.06 0.052
+      frame 0.46 0.44 0.37
+      metal 0.48 0.26 0.08
+      accent 0.6 0.3 0.05
+      light 0.95 1.04 0.92
+      floor 0.2 0.2 0.18
+      tile 0.07 0.12 0.1
+    }
+    paint "gun_deck" {
+      wall 0.42 0.42 0.36
+      dado 0.04 0.14 0.115
+      frame 0.12 0.2 0.17
+      metal 0.1 0.3 0.24
+      accent 0.5 0.25 0.05
+      light 0.98 1.02 0.92
+      floor 0.22 0.215 0.19
+      tile 0.1 0.135 0.12
+    }
+    paint "wardroom" {
+      wall 0.3 0.23 0.155
+      dado 0.045 0.05 0.042
+      frame 0.1 0.17 0.145
+      metal 0.44 0.24 0.08
+      accent 0.05 0.42 0.32
+      light 1.03 0.95 0.8
+      floor 0.15 0.14 0.12
+      tile 0.085 0.09 0.078
+    }
+  }
+
+  variant "ultramarine" {
+    display_name "Ultramarine"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.02
+      brightness 1.06
+    }
+    dirt_bias 0.6
+    wear_bias 0.8
+    greenery_bias 0.1
+    light_warmth 0.35
+    brightness 1.06
+    sun_color 0.94 1 1.08
+    sun_direction 0.46 -0.36 0.81
+    ambient_color 0.21 0.225 0.25
+    fog_color 0.14 0.17 0.21
+    fog_density 0.00035
+    sky "textures/skies/calm_sea"
+    paint "engine_room" {
+      wall 0.56 0.56 0.54
+      dado 0.04 0.07 0.2
+      frame 0.4 0.41 0.42
+      metal 0.6 0.4 0.16
+      accent 0.03 0.1 0.42
+      light 0.96 1 1.06
+      floor 0.32 0.33 0.34
+      tile 0.06 0.085 0.18
+    }
+    paint "gun_deck" {
+      wall 0.07 0.115 0.34
+      dado 0.02 0.028 0.075
+      frame 0.6 0.59 0.55
+      metal 0.7 0.42 0.12
+      accent 0.62 0.4 0.1
+      light 0.92 0.97 1.1
+      floor 0.34 0.34 0.34
+      tile 0.045 0.06 0.14
+    }
+    paint "wardroom" {
+      wall 0.16 0.25 0.4
+      dado 0.03 0.036 0.05
+      frame 0.56 0.56 0.54
+      metal 0.5 0.5 0.5
+      accent 0.6 0.12 0.03
+      light 0.86 0.96 1.16
+      floor 0.15 0.17 0.2
+      tile 0.07 0.085 0.11
+    }
+  }
+
+  variant "ivory_gilt" {
+    display_name "Ivory and Gilt"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.02
+      brightness 1.06
+    }
+    dirt_bias 0.6
+    wear_bias 0.8
+    greenery_bias 0.1
+    light_warmth 0.35
+    brightness 1.06
+    sun_color 0.94 1 1.08
+    sun_direction 0.46 -0.36 0.81
+    ambient_color 0.21 0.225 0.25
+    fog_color 0.14 0.17 0.21
+    fog_density 0.00035
+    sky "textures/skies/calm_sea"
+    paint "engine_room" {
+      wall 0.5 0.41 0.27
+      dado 0.022 0.026 0.034
+      frame 0.62 0.55 0.43
+      metal 0.72 0.42 0.1
+      accent 0.02 0.16 0.3
+      light 1.04 0.94 0.8
+      floor 0.34 0.28 0.2
+      tile 0.03 0.034 0.042
+    }
+    paint "gun_deck" {
+      wall 0.62 0.55 0.42
+      dado 0.17 0.08 0.038
+      frame 0.68 0.62 0.52
+      metal 0.72 0.42 0.1
+      accent 0.36 0.02 0.045
+      light 1.05 0.95 0.8
+      floor 0.42 0.36 0.27
+      tile 0.15 0.07 0.04
+    }
+    paint "wardroom" {
+      wall 0.34 0.05 0.045
+      dado 0.045 0.03 0.028
+      frame 0.6 0.52 0.4
+      metal 0.72 0.42 0.1
+      accent 0.62 0.42 0.14
+      light 1 0.9 0.76
+      floor 0.32 0.26 0.19
+      tile 0.12 0.03 0.026
+    }
+  }
+
+  ground {
+    rock 0.16 0.17 0.175
+    soil 0.3 0.27 0.21
+    cover 0.45
+    grain 0.4
+  }
+
+  water {
+    body 0.012 0.085 0.12
+    clarity 1
+  }
+
+  craft {
+    like "undercity"
+    lamps "undercity"
+    crest "porthole"
+    walls Alloy
+    floors Alloy
+  }
+
+  district "gun_deck" {
+    display_name "Gun Deck"
+    wall 0.36 0.38 0.39
+    dado 0.17 0.03 0.019
+    frame 0.075 0.08 0.086
+    metal 0.52 0.3 0.085
+    accent 0.5 0.28 0.05
+    light 1.02 0.97 0.86
+    bays 1
+    motif 0
+    paving Plank
+    floor 0.24 0.14 0.075
+    tile 0.15 0.088 0.048
+    soffit Panel
+  }
+
+  district "engine_room" {
+    display_name "Engine Room"
+    wall 0.5 0.47 0.39
+    dado 0.03 0.085 0.07
+    frame 0.09 0.088 0.084
+    metal 0.52 0.3 0.085
+    accent 0.5 0.05 0.02
+    light 1.03 0.95 0.8
+    bays 1.1
+    motif 1
+    paving Plate
+    floor 0.095 0.098 0.102
+    tile 0.14 0.14 0.138
+    soffit Panel
+  }
+
+  district "wardroom" {
+    display_name "Wardroom"
+    wall 0.19 0.09 0.043
+    dado 0.058 0.029 0.015
+    frame 0.52 0.49 0.42
+    metal 0.6 0.35 0.09
+    accent 0.03 0.09 0.26
+    light 1.05 0.95 0.78
+    bays 0.9
+    motif 2
+    paving Parquet
+    floor 0.22 0.12 0.06
+    tile 0.14 0.075 0.04
+    soffit Panel
+  }
+
+  kit {
+    rule "ironclad_order_plate" {
+      kind Module
+      target WallField
+      profile "order_plate"
+      material_role Trim
+      secondary_role WallMain
+      relief_depth 6
+      width 196
+      height 44
+      spacing 0
+      min_span 0
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Riveted plates give every wall one order."
+    }
+    rule "ironclad_service_bay" {
+      kind Module
+      target WallBay
+      profile "service_bay"
+      material_role MetalAccent
+      secondary_role Trim
+      relief_depth 8
+      width 208
+      height 240
+      spacing 192
+      min_span 112
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.36
+      soft false
+      emits_light false
+      reason "Chamfered access surround with fasteners and recessed ventilation."
+    }
+    rule "ironclad_conduit" {
+      kind Module
+      target Panel
+      profile "conduit"
+      material_role MetalAccent
+      secondary_role Detail
+      relief_depth 7.5
+      width 144
+      height 178
+      spacing 0
+      min_span 52
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.62
+      soft false
+      emits_light false
+      light_color 1 0.52 0.14
+      reason "Folded service lines, valve covers and inset indicator slots."
+    }
+    rule "ironclad_skirting_heavy" {
+      kind Sweep
+      target WallFoot
+      profile "skirting_heavy"
+      material_role WallLower
+      secondary_role FloorTrim
+      relief_depth 7
+      width 18
+      height 18
+      spacing 0
+      min_span 32
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "A heavy plinth grounds the walls."
+    }
+    rule "ironclad_cornice_cove" {
+      kind Sweep
+      target WallHead
+      profile "cornice_cove"
+      material_role Trim
+      secondary_role MetalAccent
+      relief_depth 12
+      width 18
+      height 18
+      spacing 0
+      min_span 48
+      max_span 0
+      min_height 96
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "A coved cornice softens the turn into the ceiling."
+    }
+    rule "ironclad_pipe_twin" {
+      kind Sweep
+      target WallHead
+      profile "pipe_twin"
+      material_role MetalAccent
+      secondary_role Trim
+      relief_depth 14
+      width 18
+      height 20
+      spacing 0
+      min_span 64
+      max_span 0
+      min_height 100
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1.1
+      soft false
+      emits_light false
+      reason "Paired service pipes follow the walls."
+    }
+    rule "ironclad_pipe_single" {
+      kind Sweep
+      target WallFoot
+      profile "pipe_single"
+      material_role MetalAccent
+      secondary_role Trim
+      relief_depth 6
+      width 12
+      height 12
+      spacing 0
+      min_span 64
+      max_span 0
+      min_height 0
+      density_weight 0.85
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "A single service pipe follows the walls."
+    }
+    rule "ironclad_rail_bar" {
+      kind Sweep
+      target StairEdge
+      profile "rail_bar"
+      material_role MetalAccent
+      secondary_role Trim
+      relief_depth 5
+      width 8
+      height 28
+      spacing 0
+      min_span 48
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.9
+      soft false
+      emits_light false
+      reason "A plain rail guards the open edges."
+    }
+    rule "ironclad_round_arch" {
+      kind Module
+      target Doorway
+      profile "round_arch"
+      material_role Arch
+      secondary_role DoorFrame
+      relief_depth 8
+      width 96
+      height 128
+      spacing 0
+      min_span 48
+      max_span 320
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.85
+      soft false
+      emits_light false
+      reason "Round arches frame the passages."
+    }
+    rule "ironclad_window_mullions" {
+      kind Module
+      target Window
+      profile "window_mullions"
+      material_role WindowFrame
+      secondary_role WindowGlass
+      relief_depth 6
+      width 80
+      height 96
+      spacing 0
+      min_span 48
+      max_span 288
+      min_height 0
+      density_weight 0.9
+      dial Detail
+      dial_sensitivity 0.9
+      soft false
+      emits_light false
+      reason "Slender mullions divide the windows."
+    }
+    rule "ironclad_pillar_tech_brace" {
+      kind Module
+      target Pillar
+      profile "pillar_tech_brace"
+      material_role MetalAccent
+      secondary_role Pillar
+      relief_depth 7
+      width 48
+      height 192
+      spacing 0
+      min_span 24
+      max_span 192
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Clamped braces dress the free-standing columns."
+    }
+    rule "ironclad_ceiling_girder" {
+      kind Module
+      target CeilingRib
+      profile "ceiling_girder"
+      material_role MetalAccent
+      secondary_role Ceiling
+      relief_depth 18
+      width 192
+      height 26
+      spacing 192
+      min_span 128
+      max_span 0
+      min_height 128
+      density_weight 0.95
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Girders carry the ceilings."
+    }
+    rule "ironclad_wall_lamp_tech" {
+      kind LightFixture
+      target WallBay
+      profile "wall_lamp_tech"
+      material_role MetalAccent
+      secondary_role Detail
+      relief_depth 6
+      width 14
+      height 24
+      spacing 224
+      min_span 96
+      max_span 0
+      min_height 84
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.8
+      soft false
+      emits_light true
+      light_color 1.061 0.97 0.808
+      light_intensity 1.35
+      light_radius 300
+      reason "Wall lamps light the corridors."
+    }
+    rule "ironclad_ceiling_pendant" {
+      kind LightFixture
+      target CeilingCenter
+      profile "ceiling_pendant"
+      material_role MetalAccent
+      secondary_role Detail
+      relief_depth 14
+      width 22
+      height 32
+      spacing 256
+      min_span 128
+      max_span 0
+      min_height 144
+      density_weight 0.85
+      dial Detail
+      dial_sensitivity 0.8
+      soft true
+      emits_light true
+      light_color 1.061 0.97 0.808
+      light_intensity 1.5
+      light_radius 360
+      reason "Hanging lamps light the middle of the rooms."
+    }
+    rule "ironclad_pipe_valve" {
+      kind Prop
+      target WallBay
+      profile "pipe_valve"
+      material_role MetalAccent
+      secondary_role Detail
+      relief_depth 10
+      width 20
+      height 20
+      spacing 224
+      min_span 96
+      max_span 0
+      min_height 48
+      density_weight 0.9
+      dial Clutter
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Valves mark the ends of the pipes."
+    }
+    rule "ironclad_steam_gauge" {
+      kind Prop
+      target WallBay
+      profile "steam_gauge"
+      material_role MetalAccent
+      secondary_role Detail
+      relief_depth 6
+      width 16
+      height 16
+      spacing 192
+      min_span 80
+      max_span 0
+      min_height 56
+      density_weight 0.9
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Gauges mark the service walls."
+    }
+    rule "ironclad_barrel_cyl" {
+      kind Prop
+      target FloorMargin
+      profile "barrel_cyl"
+      material_role Detail
+      secondary_role MetalAccent
+      relief_depth 24
+      width 24
+      height 34
+      spacing 256
+      min_span 96
+      max_span 0
+      min_height 0
+      density_weight 0.65
+      dial Clutter
+      dial_sensitivity 1.15
+      soft false
+      emits_light false
+      reason "Barrels stand in the corners."
+    }
+    rule "ironclad_crate_box" {
+      kind Prop
+      target FloorMargin
+      profile "crate_box"
+      material_role WallLower
+      secondary_role MetalAccent
+      relief_depth 28
+      width 32
+      height 32
+      spacing 288
+      min_span 112
+      max_span 0
+      min_height 0
+      density_weight 0.4
+      dial Clutter
+      dial_sensitivity 1.15
+      soft false
+      emits_light false
+      reason "Crates stand in the corners."
+    }
+  }
+}

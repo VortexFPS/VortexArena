@@ -513,6 +513,7 @@ public class LegacyColourTests
     public void ShaderFunctions_WriteDisplayValuesOrTheirDecoding()
     {
         Assert.Contains("global uniform float dp_framebuffer;", DpColour.ShaderFunctions);
+        Assert.Contains("#if CURRENT_RENDERER == RENDERER_COMPATIBILITY", DpColour.ShaderFunctions);
         Assert.Contains("return dp_framebuffer > 0.5 ? clamped : dp_linear(clamped);", DpColour.ShaderFunctions);
     }
 

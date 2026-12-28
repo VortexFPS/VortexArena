@@ -61,7 +61,7 @@ public static partial class DecorKitGeometry
     /// <summary>The wall between two piers: the panel of the wainscot and the field above the rail.</summary>
     internal static DecorMeshData GenerateBay(string order, Vector3 foot, Vector3 right, Vector3 normal, float from, float to, float relief,
         OrderLevels at, OrderPaint paint, int motif, bool accent, string material, DecorColorGrade grade, float uv, float rise = 0, float pitch = 0,
-        Vector2[]? outline = null, string crest = "", int seed = 0)
+        Vector2[]? outline = null, string crest = "", int seed = 0, bool figure = true)
     {
         var mesh = new DecorMeshData { MaterialName = material, ColorGrade = grade };
         var pen = new OrderPen(mesh, foot, right, normal, uv, null);
@@ -120,7 +120,7 @@ public static partial class DecorKitGeometry
             field = field with { Y1 = split - 5 - gap };
         }
         float high = Math.Min(3.4f, relief);
-        if (!accent || crest.Length == 0 || !BuildCrest(pen, order, crest, field, high, paint, seed)) BuildField(pen, order, field, high, paint, motif, accent);
+        if (!accent || crest.Length == 0 || !BuildCrest(pen, order, crest, field, high, paint, seed)) BuildField(pen, order, field, high, paint, motif, accent, figure || accent);
         return Finish();
 
         DecorMeshData Finish()
@@ -566,14 +566,16 @@ public static partial class DecorKitGeometry
 
     // ---- Fields ---------------------------------------------------------------------------------
 
-    private static void BuildField(OrderPen pen, string order, Box2 b, float q, OrderPaint p, int motif, bool accent)
+    // The panelling of a motif may run round a whole room. Its emblem may not: a roundel on every panel is wallpaper, so the
+    // solver names the few fields that carry one, and all others are laid out to stand beside them.
+    private static void BuildField(OrderPen pen, string order, Box2 b, float q, OrderPaint p, int motif, bool accent, bool figure = false)
     {
         float w = b.Width, h = b.Height;
         if (w < 12 || h < 12) return;
         Vector4 body = p.Body, metal = p.Fitting, inlay = p.Inlay;
         if (h >= 18 && w > h * (order == "order_gothic" && h > 60 ? 2.7f : 1.9f) && w > 60)
         {
-            BuildBand(pen, order, b, q, p, accent);
+            BuildBand(pen, order, b, q, p, accent, figure);
             return;
         }
         // Low or narrow fields have room for one moulding and nothing else.
@@ -598,7 +600,7 @@ public static partial class DecorKitGeometry
                     if (accent) Ground(arch, rim * .7f, inlay);
                     pen.Frame(arch, rim, 0, q, body);
                     int lights = Math.Clamp((int)MathF.Round(w / Math.Max(24, h * .3f)), 2, 6);
-                    float spring = b.Y1 - rise, eye = Math.Min(rise * .3f, w * .15f), cx = (b.X0 + b.X1) * .5f, cy = b.Y1 - rise * .5f;
+                    float spring = b.Y1 - rise, eye = figure ? Math.Min(rise * .3f, w * .15f) : 0, cx = (b.X0 + b.X1) * .5f, cy = b.Y1 - rise * .5f;
                     for (int i = 1; i < lights; i++)
                     {
                         float x = b.X0 + w * i / lights;
@@ -628,7 +630,7 @@ public static partial class DecorKitGeometry
                 {
                     // Square-headed panel: a rose over slender lancets.
                     pen.Frame(b.Outline, rim, 0, q, body);
-                    float r = Math.Min(w * .36f, h * .2f), cx = (b.X0 + b.X1) * .5f, cy = b.Y1 - rim - r - 4;
+                    float r = figure ? Math.Min(w * .36f, h * .2f) : 0, cx = (b.X0 + b.X1) * .5f, cy = b.Y1 - rim - r - 4;
                     if (r > 9)
                     {
                         if (accent) pen.Fill(Circle(cx, cy, r, 16), .45f, inlay);
@@ -640,7 +642,7 @@ public static partial class DecorKitGeometry
                         }
                         pen.Rib(Circle(cx, cy, r * .3f, 8), rim * .22f, 0, q * .7f, body, closed: true);
                     }
-                    else cy = b.Y1 - 4;
+                    else (r, cy) = (0, b.Y1 - rim + 3);
                     Lancets(new(b.X0 + rim + 3, b.Y0 + rim + 2, b.X1 - rim - 3, cy - r - 6), false);
                     break;
                 }
@@ -684,10 +686,19 @@ public static partial class DecorKitGeometry
                 float cy = (field.Y0 + field.Y1) * .5f, cx = (field.X0 + field.X1) * .5f;
                 if (motif == 1)
                 {
-                    // Sunk panel with a carved, stepped medallion.
-                    pen.Frame(field.Outline, rim, 0, q * .8f, body);
+                    // Sunk panel, with a carved, stepped medallion where it is the only one in view.
                     float r = Math.Min(field.Width, field.Height) * .3f;
-                    if (r > 12) Medallion(cx, cy, r);
+                    if (figure && r > 12)
+                    {
+                        pen.Frame(field.Outline, rim, 0, q * .8f, body);
+                        Medallion(cx, cy, r);
+                        break;
+                    }
+                    foreach (var leaf in Leaves(field, rim * .8f))
+                    {
+                        pen.Frame(leaf.Outline, Math.Min(rim, leaf.Width * .12f), 0, q * .8f, body);
+                        if (leaf.Width > 34 && r > 12) pen.Slab(leaf.Inset(rim * 2.2f).Outline, 0, q * .45f, 1.6f, quiet);
+                    }
                 }
                 else if (motif == 2)
                 {
@@ -707,7 +718,7 @@ public static partial class DecorKitGeometry
                     pen.Frame(field.Outline, rim * .8f, 0, q * .7f, body);
                     // Fret at both ends of the panel, turned toward the middle.
                     float f = Math.Min(Math.Min(field.Width * .17f, field.Height * .3f), 24);
-                    if (f > 9)
+                    if (figure && f > 9)
                         foreach (float s in new[] { -1f, 1f })
                             pen.Rib([new(cx + s * (field.Width * .5f - rim - 3), cy + f), new(cx + s * (field.Width * .5f - rim - 3 - f), cy + f),
                                 new(cx + s * (field.Width * .5f - rim - 3 - f), cy - f * .45f), new(cx + s * (field.Width * .5f - rim - 3 - f * .42f), cy - f * .45f),
@@ -785,6 +796,16 @@ public static partial class DecorKitGeometry
                 }
                 float plate = Math.Min(q, 2.1f);
                 float cx = (b.X0 + b.X1) * .5f, cy = (b.Y0 + b.Y1) * .5f;
+                if (motif == 1 && !figure)
+                {
+                    // The braced frame without its braces: one plate behind a girt.
+                    pen.Frame(b.Outline, rim, 0, q, body);
+                    pen.Slab(b.Inset(rim + 1.5f).Outline, 0, plate * .8f, .8f, quiet);
+                    float girt = b.Y0 + h * .62f;
+                    pen.Slab(new Box2(b.X0 + rim * .5f, girt - rim * .7f, b.X1 - rim * .5f, girt + rim * .7f).Outline, 0, q * .8f, .7f, body);
+                    pen.Rivets(new(b.X0 + rim * 2.4f, girt, b.X1 - rim * 2.4f, girt), 34, q * .8f, 1.1f, metal, 5);
+                    break;
+                }
                 if (motif == 1)
                 {
                     // Braced frame. The wall shows behind it.
@@ -811,6 +832,11 @@ public static partial class DecorKitGeometry
                     pen.Rivets(upper.Inset(3.6f), 34, plate, 1.2f, metal, 5);
                     var lower = b with { Y1 = cut - 1 };
                     pen.Fill(lower.Outline, .3f, p.Shade);
+                    if (!figure)
+                    {
+                        pen.Slab(lower.Outline, 0, plate + .7f, .8f, body);
+                        break;
+                    }
                     pen.Frame(lower.Outline, rim * .8f, 0, q, body);
                     int n = Math.Clamp((int)((lower.Height - rim * 2) / 8), 2, 9);
                     for (int i = 0; i < n; i++)
@@ -909,14 +935,23 @@ public static partial class DecorKitGeometry
                 {
                     // Reeds that open into chevrons.
                     float spread = Math.Min(inner.Width * .5f, 26), knot = inner.Y0 + inner.Height * .62f;
+                    if (!figure) knot = inner.Y1;
                     foreach (float s in new[] { -1f, 0, 1f })
                         pen.Rib([new(cx + s * 5, inner.Y0), new(cx + s * 5, knot)], 1.3f, .2f, q * .75f, s == 0 ? metal : body);
+                    if (!figure) break;
                     for (int i = 0; i < 4; i++)
                     {
                         float y = knot + (inner.Y1 - knot - spread * .7f) * i / 3;
                         if (y + spread * .7f <= inner.Y1 + .1f)
                             pen.Rib([new(cx - spread, y + spread * .7f), new(cx, y), new(cx + spread, y + spread * .7f)], 1.4f, .2f, q * .7f, i % 2 == 0 ? metal : body);
                     }
+                    break;
+                }
+                if (motif == 2 && !figure)
+                {
+                    // The panel a fan would stand on, stepped like the frame.
+                    foreach (var leaf in Leaves(inner, notch * .6f))
+                        pen.Slab(leaf.Steps(Math.Min(notch * .7f, leaf.Width * .12f)), 0, q * .5f, 1.2f, quiet);
                     break;
                 }
                 if (motif == 2)
@@ -937,7 +972,7 @@ public static partial class DecorKitGeometry
                 // Tall, plain and gilt: a second panel inside the first.
                 var core = inner.Width > 44 ? new Box2(cx - inner.Width * .26f, inner.Y0, cx + inner.Width * .26f, inner.Y1) : inner;
                 pen.Slab(core.Steps(notch * .7f), 0, q * .6f, 1.1f, accent ? body : quiet);
-                pen.Slab([new(cx - core.Width * .16f, core.Mid), new(cx, core.Mid - core.Width * .3f), new(cx + core.Width * .16f, core.Mid), new(cx, core.Mid + core.Width * .3f)], q * .5f, q * .6f + 1, .8f, metal);
+                if (figure) pen.Slab([new(cx - core.Width * .16f, core.Mid), new(cx, core.Mid - core.Width * .3f), new(cx + core.Width * .16f, core.Mid), new(cx, core.Mid + core.Width * .3f)], q * .5f, q * .6f + 1, .8f, metal);
                 break;
             }
             case "order_organic":
@@ -960,6 +995,15 @@ public static partial class DecorKitGeometry
                         pen.Rib(path, Math.Min(3, h / n * .13f), 0, q * .9f, body);
                     }
                     if (accent) pen.Mound(Lens(cx, cy, Math.Min(w * .2f, 26), Math.Min(h * .32f, 46)), .4f, q, glow);
+                    break;
+                }
+                if (!figure)
+                {
+                    // One skin drawn tight over the wall. A row of eyes would stare.
+                    var hide = Round(b, Math.Min(w, h) * .3f);
+                    pen.Fill(Offset(hide, rim * .5f), .4f, quiet);
+                    pen.Frame(hide, rim, 0, q * .9f, body);
+                    pen.Rib(Offset(hide, Math.Min(Math.Min(w, h) * .14f, 12)), 1, .3f, q * .6f, body, closed: true);
                     break;
                 }
                 int cells = motif == 2 ? 1 : Math.Clamp((int)MathF.Round(w / Math.Max(34, h * .5f)), 1, 4);
@@ -998,6 +1042,16 @@ public static partial class DecorKitGeometry
                     }
                     break;
                 }
+                if (motif == 2 && !figure)
+                {
+                    // The long panel alone, under a plain course.
+                    float course = b.Y1 - Math.Clamp(h * .14f, 9, 20);
+                    pen.Slab((b with { Y0 = course }).Outline, 0, q * .55f, 1.2f, quiet);
+                    var panel = b with { Y1 = course - 3 };
+                    pen.Frame(panel.Outline, rim * .8f, 0, q * .8f, body);
+                    pen.Rib(Offset(panel.Outline, rim * 1.6f), .7f, .3f, q * .5f, metal, closed: true);
+                    break;
+                }
                 if (motif == 2)
                 {
                     // An oculus over a long panel.
@@ -1023,8 +1077,16 @@ public static partial class DecorKitGeometry
         }
     }
 
+    // A wide field without an emblem is divided like a triptych, for a large blank sheet has no scale.
+    private static Box2[] Leaves(Box2 b, float gap)
+    {
+        if (b.Width < 104 || b.Width < b.Height * .8f) return [b];
+        float side = b.Width * .25f;
+        return [b with { X1 = b.X0 + side - gap }, b with { X0 = b.X0 + side + gap, X1 = b.X1 - side - gap }, b with { X0 = b.X1 - side + gap }];
+    }
+
     // A long, low field is set out as a frieze: equal parts from end to end, so the eye can follow it down a corridor.
-    private static void BuildBand(OrderPen pen, string order, Box2 b, float q, OrderPaint p, bool accent)
+    private static void BuildBand(OrderPen pen, string order, Box2 b, float q, OrderPaint p, bool accent, bool figure)
     {
         float w = b.Width, h = b.Height, cx = (b.X0 + b.X1) * .5f, cy = b.Mid, rim = Math.Clamp(h * .07f, 2, 4);
         Vector4 body = p.Body, metal = p.Fitting, inlay = p.Inlay, quiet = new(p.Wall * .74f, .75f);
@@ -1052,6 +1114,13 @@ public static partial class DecorKitGeometry
             {
                 // Long stones either side of a carved tablet.
                 int n = Parts(h * 1.7f, 7);
+                if (!figure)
+                {
+                    if (n == 1) n = 3;
+                    for (int i = 0; i < n; i++)
+                        pen.Slab(new Box2(b.X0 + w * i / n + .7f, b.Y0, b.X0 + w * (i + 1) / n - .7f, b.Y1).Outline, 0, q * .55f, 1.6f, quiet);
+                    break;
+                }
                 float tablet = Math.Min(h * 1.15f, w * .3f), side = (w - tablet) / Math.Max(1, n - 1);
                 if (n == 1) { n = 3; side = (w - tablet) * .5f; }
                 for (int i = 0; i < n - 1; i++)
@@ -1129,6 +1198,16 @@ public static partial class DecorKitGeometry
                 if (accent) pen.Fill(Offset(outline, 1.5f), .45f, inlay);
                 pen.Frame(outline, Math.Min(rim, notch * .9f), 0, q, body);
                 if (r < 5) break;
+                if (!figure)
+                {
+                    // Lines of speed from end to end.
+                    for (int i = -1; i <= 1; i++)
+                    {
+                        float reach = w * .5f - notch * 3 - (i == 0 ? 4 : 4 + w * .09f);
+                        if (reach > 8) pen.Rib([new(cx - reach, cy + i * r * .52f), new(cx + reach, cy + i * r * .52f)], Math.Max(.9f, h * .018f), .2f, q * .7f, i == 0 ? metal : body);
+                    }
+                    break;
+                }
                 pen.Slab([new(cx - r, cy), new(cx, cy - r), new(cx + r, cy), new(cx, cy + r)], 0, q * .8f, 1, metal);
                 // Lines of speed run from the middle and shorten towards the edges.
                 foreach (int side in new[] { -1, 1 })

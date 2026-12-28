@@ -124,6 +124,7 @@ public static class Doors
         if (!MapMover.InitMovingBrushTrigger(this_))
             return;
         this_.Velocity = Vector3.Zero;
+        this_.AVelocity = Vector3.Zero;
         this_.ClassName = "door_rotating";
 
         this_.Blocked = DoorBlocked;
@@ -219,6 +220,12 @@ public static class Doors
     }
 
     private static readonly List<Entity> _pendingStartOpen = new();
+
+    internal static void ClearPending()
+    {
+        _pendingStartOpen.Clear();
+        _pendingLink.Clear();
+    }
 
     private static void ScheduleStartOpen(Entity door)
     {

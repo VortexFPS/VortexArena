@@ -1,8 +1,11 @@
+using System;
 using System.Collections.Generic;
 using Godot;
 using VortexArena.Common.Framework;
 using VortexArena.Common.Gameplay;
+using VortexArena.Common.Gameplay.Nades;
 using VortexArena.Common.Services;          // Api (sim clock), CvarFlags
+using VortexArena.Engine.Hud;
 using VortexArena.Engine.Simulation;        // CvarService
 
 namespace VortexArena.Game.Hud;
@@ -115,6 +118,23 @@ public partial class WeaponsPanel : HudPanel
     /// set. Fed by the net layer; also derived from the player entity when present.</summary>
     public bool InfiniteAmmo { get; set; }
 
+    // ---- offhand equipment indicator state (UW-0080; guarded by hud_panel_weapons_offhand, default 1) ----
+
+    /// <summary>Whether offhand grappling hook (<c>g_grappling_hook</c>) is active on the current match.</summary>
+    public bool OffhandHookAvailable { get; set; }
+
+    /// <summary>Whether offhand nades (<c>g_nades</c>) are active on the current match.</summary>
+    public bool OffhandNadeAvailable { get; set; }
+
+    /// <summary>Banked bonus-nade count displayed on the offhand nade badge.</summary>
+    public int OffhandNadeCount { get; set; }
+
+    /// <summary>0..1 charge progress toward the next bonus nade.</summary>
+    public float OffhandNadeCharge { get; set; }
+
+    /// <summary><see cref="NadeRegistry"/> id for tinting/picking the offhand nade icon (0 = default/random).</summary>
+    public int OffhandNadeTypeId { get; set; }
+
     // ---------------------------------------------------------------------------------------------
     //  Internal animation/fade state (QC statics weapon_pos_current / weapontime / complain_*)
     // ---------------------------------------------------------------------------------------------
@@ -141,6 +161,7 @@ public partial class WeaponsPanel : HudPanel
     private float _nrFadeBg = -1f, _nrFadeFg = -1f;
     private int _nrAmmoHash;
     private int _nrComplainHash;
+    private int _nrOffhandHash;
     private bool _selSliding;
     private Vector2 _nrSize;
     private bool _nrInfAmmo;
@@ -201,13 +222,21 @@ public partial class WeaponsPanel : HudPanel
             }
         }
 
+        bool offhandOn = CvarF("offhand", 1f) != 0f;
+        int offhandHash = offhandOn
+            ? HashCode.Combine(OffhandHookAvailable, OffhandNadeAvailable, OffhandNadeCount,
+                Mathf.RoundToInt(Mathf.Clamp(OffhandNadeCharge, 0f, 1f) * 100f), OffhandNadeTypeId)
+            : 0;
+
         if (!_nrHas || _nrNull || fadeChanged || complainHash != _nrComplainHash || ammoHash != _nrAmmoHash
+            || offhandHash != _nrOffhandHash
             || !owned.Equals(_nrOwned) || sel != _nrSelected || infinite != _nrInfAmmo
             || LiveBgAlpha != _nrBgA || LiveFgAlpha != _nrFgA || Size2 != _nrSize)
         {
             _nrHas = true; _nrNull = false; _nrOwned = owned; _nrSelected = sel; _nrInfAmmo = infinite;
             _nrBgA = LiveBgAlpha; _nrFgA = LiveFgAlpha; _nrSize = Size2;
             _nrFadeBg = fadeBg; _nrFadeFg = fadeFg; _nrComplainHash = complainHash; _nrAmmoHash = ammoHash;
+            _nrOffhandHash = offhandHash;
             return true;
         }
         return false;
@@ -312,7 +341,13 @@ public partial class WeaponsPanel : HudPanel
             }
             _cells.Add(w);
         }
-        int count = _cells.Count;
+        int weaponCount = _cells.Count;
+        bool offhandOn = CvarF("offhand", 1f) != 0f;
+        AmmoWeaponsHudHelper.ResolveOffhandBadges(
+            offhandOn, OffhandHookAvailable, OffhandNadeAvailable,
+            OffhandNadeCount, OffhandNadeCharge, OffhandNadeTypeId, _offhandBadges);
+
+        int count = weaponCount + _offhandBadges.Count;
         if (count == 0)
         {
             // QC: if onlyowned and nothing to show, the panel draws nothing (no bg either).
@@ -348,7 +383,7 @@ public partial class WeaponsPanel : HudPanel
 
         // ---- selection highlight target + slide animation (QC weapon_pos_current) ----
         int selIndex = -1;
-        for (int i = 0; i < count; i++) if (_cells[i].NetName == selected) { selIndex = i; break; }
+        for (int i = 0; i < weaponCount; i++) if (_cells[i].NetName == selected) { selIndex = i; break; }
 
         Vector2 CellPos(int idx)
         {
@@ -375,12 +410,16 @@ public partial class WeaponsPanel : HudPanel
 
             // draw the highlight bg behind everything (QC draws it before the icons, while it slides)
             var selRect = new Rect2(_selPos, new Vector2(cellW, cellH));
-            if (!DrawSkinPicMod("weapon_current_bg", selRect, new Color(1f, 1f, 1f, fgAlpha)))
-                DrawRect(selRect, new Color(1f, 1f, 1f, fgAlpha * 0.18f));
+            if (!DrawSkinPic("weapon_current_bg", selRect, new Color(1f, 1f, 1f, fgAlpha)))
+                HudIconAtlas.DrawSolidRect(this, selRect, new Color(1f, 1f, 1f, fgAlpha * 0.18f));
         }
 
-        // ---- draw each weapon cell ----
-        for (int i = 0; i < count; i++)
+        // ---- draw each weapon cell in 2 batch-friendly passes (icons/bars on HudIconAtlas, then labels on DpText) ----
+        // Pass 1: accuracy overlays, weapon icons, per-weapon ammo bars, complain-bubble backdrops, and offhand gear.
+        _fallbackCells.Clear();
+        _complainTexts.Clear();
+        _offhandTexts.Clear();
+        for (int i = 0; i < weaponCount; i++)
         {
             Weapon w = _cells[i];
             Vector2 cellPos = CellPos(i);
@@ -392,8 +431,8 @@ public partial class WeaponsPanel : HudPanel
             if (accuracyOn && isOwned && _accuracy.TryGetValue(w.NetName, out float acc) && acc >= 0f)
             {
                 Color accCol = AccuracyColor(acc, fgAlpha);
-                if (!DrawSkinPicMod("weapon_accuracy", cell, accCol))
-                    DrawRect(cell, new Color(accCol.R, accCol.G, accCol.B, fgAlpha * 0.35f));
+                if (!DrawSkinPic("weapon_accuracy", cell, accCol))
+                    HudIconAtlas.DrawSolidRect(this, cell, new Color(accCol.R, accCol.G, accCol.B, fgAlpha * 0.35f));
             }
 
             // size/alpha by proximity to the selection (QC noncurrent scaling; here a simple current vs not).
@@ -401,23 +440,120 @@ public partial class WeaponsPanel : HudPanel
             float scale = isCurrent ? 1f : noncurrentScale;
             Rect2 drawCell = Inset(cell, scale);
 
-            DrawWeapon(w, drawCell, isOwned, cellAlpha);
-
-            // label (QC switch over hud_panel_weapons_label) — owned weapons only, like QC.
-            if (isOwned && labelMode != 0)
-                DrawLabel(w, cellPos, cell.Size, labelMode, labelScale, fgAlpha);
+            if (!DrawWeaponIcon(w, drawCell, isOwned, cellAlpha))
+                _fallbackCells.Add((w, drawCell, isOwned, cellAlpha));
 
             // per-weapon ammo bar (QC weapon_ammo clipped to a/ammo_full) — owned + has an ammo type.
             if (ammoOn && isOwned && !infinite && w.AmmoType != ResourceType.None)
                 DrawAmmoBar(w, cell, aspect, fgAlpha);
 
-            // complaint bubble over the flagged weapon (QC weapon_complainbubble).
+            // complaint bubble backdrop over the flagged weapon (QC weapon_complainbubble).
             if (complainActive && w.NetName == _complainNetName)
-                DrawComplain(cell, now, complainTimeC, complainFadeC, fgAlpha);
+                DrawComplainBackdrop(cell, now, complainTimeC, complainFadeC, fgAlpha);
+        }
+
+        // Offhand equipment badges (grappling hook / offhand nades) appended cleanly after primary weapons.
+        for (int i = 0; i < _offhandBadges.Count; i++)
+        {
+            OffhandBadge badge = _offhandBadges[i];
+            Vector2 cellPos = CellPos(weaponCount + i);
+            var cell = new Rect2(cellPos, new Vector2(cellW, cellH));
+            DrawOffhandCell(badge, cell, fgAlpha * noncurrentAlpha);
+        }
+
+        // Pass 2: all text (weapon labels, missing-art fallback names, complain text, offhand badges) on LegacyGlyphAtlas.
+        for (int i = 0; i < _fallbackCells.Count; i++)
+        {
+            var (w, drawCell, isOwned, cellAlpha) = _fallbackCells[i];
+            int fs = Mathf.Max(8, (int)(Mathf.Min(drawCell.Size.X, drawCell.Size.Y) * 0.35f));
+            string name = ShortName(w.DisplayName, w.NetName);
+            DrawTextCentered(new Vector2(drawCell.Position.X, drawCell.Position.Y + (drawCell.Size.Y - fs) * 0.5f),
+                drawCell.Size.X, name, new Color(1f, 1f, 1f, isOwned ? cellAlpha : cellAlpha * 0.5f), fs);
+        }
+        if (labelMode != 0)
+        {
+            for (int i = 0; i < weaponCount; i++)
+            {
+                Weapon w = _cells[i];
+                if (!owned.Has(w)) continue;
+                DrawLabel(w, CellPos(i), new Vector2(cellW, cellH), labelMode, labelScale, fgAlpha);
+            }
+        }
+        for (int i = 0; i < _offhandTexts.Count; i++)
+        {
+            var (pos, width, text, color, fs) = _offhandTexts[i];
+            DrawTextCentered(pos, width, text, color, fs);
+        }
+        for (int i = 0; i < _complainTexts.Count; i++)
+        {
+            var (bubble, text, bubbleAlpha) = _complainTexts[i];
+            int fs = Mathf.Max(8, (int)(Mathf.Min(bubble.Size.X, bubble.Size.Y) * 0.45f));
+            DrawTextCentered(new Vector2(bubble.Position.X, bubble.Position.Y + (bubble.Size.Y - fs) * 0.5f),
+                bubble.Size.X, text, new Color(1f, 1f, 1f, bubbleAlpha), fs);
+        }
+    }
+
+    private void DrawOffhandCell(in OffhandBadge badge, Rect2 cell, float alpha)
+    {
+        Rect2 drawCell = Inset(cell, 0.88f);
+        // Subtle offhand chip backing so offhand gear stands apart from primary weapon slots.
+        Color chipBg = badge.Kind == OffhandKind.Hook
+            ? new Color(0.18f, 0.55f, 0.78f, alpha * 0.22f)
+            : new Color(0.85f, 0.42f, 0.14f, alpha * 0.22f);
+        HudIconAtlas.DrawSolidRect(this, drawCell, chipBg);
+
+        string iconName = badge.IconName;
+        Color iconTint = new Color(1f, 1f, 1f, badge.Ready ? alpha : alpha * 0.5f);
+        if (badge.Kind == OffhandKind.Nade)
+        {
+            NadeDef? nt = badge.NadeTypeId > 0 ? NadeRegistry.ById(badge.NadeTypeId) : null;
+            if (nt is not null)
+            {
+                iconName = nt.NetName == "pokenade" ? "nade_monster" : $"nade_{nt.NetName}";
+                iconTint = new Color(nt.Color.X, nt.Color.Y, nt.Color.Z, iconTint.A);
+            }
+        }
+
+        bool drewIcon = DrawSkinPicMod(iconName, Inset(drawCell, 0.86f), iconTint);
+        if (!drewIcon)
+        {
+            int fs = Mathf.Max(8, (int)(Mathf.Min(drawCell.Size.X, drawCell.Size.Y) * 0.38f));
+            _offhandTexts.Add((
+                new Vector2(drawCell.Position.X, drawCell.Position.Y + (drawCell.Size.Y - fs) * 0.5f),
+                drawCell.Size.X,
+                badge.ShortLabel,
+                iconTint,
+                fs));
+        }
+
+        // Charge progress bar along the bottom edge for bonus nades.
+        if (badge.Kind == OffhandKind.Nade && badge.ChargeFraction > 0.01f)
+        {
+            float barH = Mathf.Max(2f, drawCell.Size.Y * 0.12f);
+            var barBg = new Rect2(drawCell.Position.X, drawCell.Position.Y + drawCell.Size.Y - barH, drawCell.Size.X, barH);
+            var barFill = new Rect2(barBg.Position, new Vector2(drawCell.Size.X * badge.ChargeFraction, barH));
+            HudIconAtlas.DrawSolidRect(this, barBg, new Color(0f, 0f, 0f, alpha * 0.45f));
+            HudIconAtlas.DrawSolidRect(this, barFill, new Color(iconTint.R, iconTint.G, iconTint.B, alpha * 0.9f));
+        }
+
+        // Count badge (e.g. bonus nade count > 0) in the bottom-right corner.
+        if (badge.Count > 0)
+        {
+            int cfs = Mathf.Max(8, (int)(Mathf.Min(drawCell.Size.X, drawCell.Size.Y) * 0.36f));
+            _offhandTexts.Add((
+                new Vector2(drawCell.Position.X + drawCell.Size.X * 0.45f, drawCell.Position.Y + drawCell.Size.Y - cfs - 2f),
+                drawCell.Size.X * 0.55f,
+                badge.Count.ToString(),
+                new Color(1f, 0.95f, 0.65f, alpha),
+                cfs));
         }
     }
 
     private readonly List<Weapon> _cells = new();
+    private readonly List<OffhandBadge> _offhandBadges = new(2);
+    private readonly List<(Weapon W, Rect2 Cell, bool Owned, float Alpha)> _fallbackCells = new();
+    private readonly List<(Rect2 Bubble, string Text, float Alpha)> _complainTexts = new();
+    private readonly List<(Vector2 Pos, float Width, string Text, Color Color, int FontPx)> _offhandTexts = new(4);
 
     // ---------------------------------------------------------------------------------------------
     //  Layout (QC HUD_GetTableSize_BestItemAR + the onlyowned aspect refinement)
@@ -494,8 +630,9 @@ public partial class WeaponsPanel : HudPanel
     // ---------------------------------------------------------------------------------------------
 
     /// <summary>Draw the weapon icon (QC <c>it.model2</c>) aspect-fit into the cell; ghost-dim when unowned.
-    /// Falls back to a color-tinted box + short name so the cell is never invisible.</summary>
-    private void DrawWeapon(Weapon w, Rect2 cell, bool owned, float alpha)
+    /// Returns true if the icon drew; on miss draws the colored fallback box and returns false so Pass 2 draws
+    /// its text label without breaking icon batching.</summary>
+    private bool DrawWeaponIcon(Weapon w, Rect2 cell, bool owned, float alpha)
     {
         Texture2D? icon = WeaponHud.Icon(w);
         if (icon is not null)
@@ -510,18 +647,15 @@ public partial class WeaponsPanel : HudPanel
                     cell.Position.Y + (cell.Size.Y - draw.Y) * 0.5f);
                 // QC ghost-weapon icon: '0.2 0.2 0.2' tint at half alpha when not owned.
                 Color mod = owned ? new Color(1f, 1f, 1f, alpha) : new Color(0.2f, 0.2f, 0.2f, alpha * 0.5f);
-                DrawTextureRect(icon, new Rect2(at, draw), false, mod);
-                return;
+                HudIconAtlas.DrawPic(this, icon, new Rect2(at, draw), mod);
+                return true;
             }
         }
 
-        // Fallback: colored box (weapon color) + short name.
+        // Fallback: colored box (weapon color); short name drawn in Pass 2.
         float boxAlpha = owned ? alpha * 0.4f : alpha * 0.12f;
-        DrawRect(cell, WeaponHud.ColorOf(w, boxAlpha));
-        int fs = Mathf.Max(8, (int)(Mathf.Min(cell.Size.X, cell.Size.Y) * 0.35f));
-        string name = ShortName(w.DisplayName, w.NetName);
-        DrawTextCentered(new Vector2(cell.Position.X, cell.Position.Y + (cell.Size.Y - fs) * 0.5f),
-            cell.Size.X, name, new Color(1f, 1f, 1f, owned ? alpha : alpha * 0.5f), fs);
+        HudIconAtlas.DrawSolidRect(this, cell, WeaponHud.ColorOf(w, boxAlpha));
+        return false;
     }
 
     /// <summary>Draw the weapon label per QC <c>hud_panel_weapons_label</c> (1 = number, 2 = bind, 3 = name),
@@ -570,25 +704,22 @@ public partial class WeaponsPanel : HudPanel
         // `barsize.x * frac` width via drawsetcliparea — i.e. the icon is revealed left-to-right, NOT stretched
         // into a fraction-width rect (which distorts the art). Emulate the clip with a source-UV region blit:
         // dest = the frac-width left slice of the cell, src = the same frac-portion of the texture's width.
-        var tex = TextureCache.GetFirst(
-            $"gfx/hud/{HudSkin.SkinName}/weapon_ammo", "gfx/hud/default/weapon_ammo");
+        Texture2D? tex = HudSkin.ResolveSkinPicTex("weapon_ammo");
         if (tex is null)
         {
-            DrawRect(new Rect2(cell.Position, new Vector2(cell.Size.X * frac, cell.Size.Y)),
+            HudIconAtlas.DrawSolidRect(this, new Rect2(cell.Position, new Vector2(cell.Size.X * frac, cell.Size.Y)),
                 new Color(ammoCol.R, ammoCol.G, ammoCol.B, ammoAlpha * 0.5f));
             return;
         }
-        Vector2 ts = tex.GetSize();
         var dst = new Rect2(cell.Position, new Vector2(cell.Size.X * frac, cell.Size.Y));
-        var src = new Rect2(0f, 0f, ts.X * frac, ts.Y);
-        DrawTextureRectRegion(tex, dst, src, ammoCol);
+        HudIconAtlas.DrawSubPic(this, tex, dst, new Rect2(0f, 0f, frac, 1f), ammoCol);
     }
 
     /// <summary>
-    /// Draw the complaint bubble + message over a cell (QC the <c>complain_weapon</c> block), fading per
-    /// <paramref name="when"/> (full-display) + <paramref name="fadetime"/>. Three colors from cvars.
+    /// Draw the complaint bubble backdrop over a cell (QC the <c>complain_weapon</c> block) and enqueue its
+    /// centered text for Pass 2 so icon batching is never broken.
     /// </summary>
-    private void DrawComplain(Rect2 cell, float now, float when, float fadetime, float fgAlpha)
+    private void DrawComplainBackdrop(Rect2 cell, float now, float when, float fadetime, float fgAlpha)
     {
         float a = fadetime > 0f
             ? (_complainTime + when > now ? 1f : (float)Mathf.Clamp((_complainTime + when + fadetime - now) / fadetime, 0f, 1f))
@@ -607,12 +738,9 @@ public partial class WeaponsPanel : HudPanel
         };
 
         float bubbleAlpha = fgAlpha * a;
-        if (!DrawSkinPicMod("weapon_complainbubble", bubble, new Color(col.R, col.G, col.B, bubbleAlpha)))
-            DrawRect(bubble, new Color(col.R, col.G, col.B, bubbleAlpha * 0.6f));
-
-        int fs = Mathf.Max(8, (int)(Mathf.Min(bubble.Size.X, bubble.Size.Y) * 0.45f));
-        DrawTextCentered(new Vector2(bubble.Position.X, bubble.Position.Y + (bubble.Size.Y - fs) * 0.5f),
-            bubble.Size.X, s, new Color(1f, 1f, 1f, bubbleAlpha), fs);
+        if (!DrawSkinPic("weapon_complainbubble", bubble, new Color(col.R, col.G, col.B, bubbleAlpha)))
+            HudIconAtlas.DrawSolidRect(this, bubble, new Color(col.R, col.G, col.B, bubbleAlpha * 0.6f));
+        _complainTexts.Add((bubble, s, bubbleAlpha));
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -748,5 +876,6 @@ public partial class WeaponsPanel : HudPanel
         c.Register("hud_panel_weapons_selection_radius", "0", Save);
         c.Register("hud_panel_weapons_selection_speed", "10", Save);
         c.Register("hud_panel_weapons_orderbyimpulse", "0", Save);
+        c.Register("hud_panel_weapons_offhand", "1", Save);
     }
 }

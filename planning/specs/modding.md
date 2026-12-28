@@ -215,12 +215,18 @@ with the client offering both for as long as mods built against the old one exis
 | `state_read` | `(kind, index, ptr, cap) → i32` | Copy a state record into guest memory; returns bytes written, or -1 if there is no such record. |
 | `entity_count` | `() → i32` | How many entities `state_read(Entity, i)` can index. |
 | `cvar_get` | `(namePtr, nameLen, outPtr, cap) → i32` | Copy a cvar's value; returns its full length, or -1 if the mod may not read it. |
-| `asset_id` | `(kind, ptr, len) → i32` | Resolve a path *inside the mod's own packs* to an id; 0 if absent. Kinds: 1 picture, 2 sound, 3 font. |
+| `asset_id` | `(kind, ptr, len) → i32` | Resolve a game asset first, then a mod asset, to an id; 0 if absent. Kinds: 1 picture, 2 sound, 3 font. |
 | `text_width` | `(font, size: f32, ptr, len) → f32` | Measure a string. |
 | `time_now` | `() → f64` | Game time in seconds. The only clock. |
 | `send_to_server` | `(ptr, len) → i32` | Queue a message to the server half of the mod; 0 if dropped (not running under a server's offer, no `net` capability, over 1,024 bytes, or over the rate limit - §9.5). |
 
-There is no filesystem, socket, process, environment or wall-clock import, and none can be added without
+The additive imports in `modding-sdk/ABI.md` include dynamic texture creation, updates and destruction,
+weapon screen binding, input capture, pack data reads and listings, and PCM playback gated by `sound`.
+The client exposes the Input and HudExtra records. Escape and console binds stay with the client.
+While a mod captures the keyboard it also receives keys and typed text (§5.1).
+The session clears the developer guest before server startup and releases devices even on failed initialization.
+
+There is no general filesystem, socket, process, environment or wall-clock import, and none can be added without
 changing `IModHost` — the interface *is* the capability list.
 
 **Exports the guest provides**
@@ -269,6 +275,26 @@ team the scoreboard has; one entity record per networked entity the client curre
 player), numbered once per rendered frame, at the interpolated position it is drawn at; the match clock,
 time limit and player count. It is what the client already draws - a mod sees no more of the world than
 the screen does. The three `flags` fields are sent as 0: version 1 names them but defines no bits.
+
+### 5.1 Keys and typed text (added 2026-12-25)
+
+A mod with a keyboard of its own - a code editor, a chat box, PICO-8's `stat(28)` and `stat(31)` - needs the keys
+themselves, not only the buttons of the Input record. They arrive as two of the client's own `mod_event` ids, which
+no server can send (§9.5): `-1` Key (`i32 keyCode, i32 flags`) and `-2` Text (UTF-8, at most 64 bytes). Layouts and
+key codes: `modding-sdk/ABI.md`, "Keys and text". No import was added, so a module that uses them still loads on an
+older client, where the events just never come.
+
+A mod that can read the keyboard could be a key logger, so three independent things have to agree:
+
+| Where | What it enforces |
+|---|---|
+| `ModLayer` (`game/modding/ModLayer.Devices.cs`) | Collects keys only while the mod captures them (`GameplayKeys` or `TextInput`), so a mod cannot listen in while the player plays with the same keys. Nothing is collected or delivered while the console, chat, a menu or the consent prompt is open, the game is not in play, or the window is not focused; asked at the press and again at delivery. Reserved keys are sorted out before the mod's part of the code. |
+| `ModKeyCode` / `ModKeyboard` | An allow-list. Escape, the console key, the function keys, Alt and the system key have no code, so there is no way to write an event about them. Text is checked character by character: no control, format or unassigned ones. |
+| `WasmModSandbox.DeliverClientEvent` | The last check, trusting neither of the above: the guest itself must hold the capture at that moment, and the payload must pass the allow-list. At most 32 events a frame, and one frame budget of guest time for all of them together. `Event`, the path server messages take, refuses every negative id. |
+
+`ModKeyboardFeed` pairs every press the mod heard of with a release, also when the release was dropped or happened
+behind the console. The consent prompt says that a mod can read keys and typed text while playing, for every mod,
+because capture is not a declared capability.
 
 ## 6. Guest-memory rules (the security-critical part)
 
@@ -458,7 +484,7 @@ In this order, each step looking at more of the server's input than the one befo
    match the manifest. Anything else — a gap, a repeat, a wrong file, one byte too many, a wrong hash —
    ends the download with `Decline(DownloadFailed)` and deletes the temporary file. A download that
    receives nothing for 30 s, or is not finished after 10 minutes, ends with `Decline(Timeout)`.
-9. With every file cached, the module is read back, **hashed again**, compiled (on a worker thread in
+9. With every file cached, the asset packs are rehashed against the manifest, opened and checked (§9.8), then the module is read back, **hashed again**, compiled (on a worker thread in
    the game, §4.1) and loaded into a `WasmModSandbox` under the manifest's limits clamped to the client's
    ceiling. A module the sandbox
    refuses, or that fails or overruns its budget while starting, → `Decline(LoadFailed)`. A cached file
@@ -572,13 +598,12 @@ Each is the conservative choice; each has a test.
    required one turns silence into a disconnect.
 9. **The server paces uploads** (512 KiB/s per client by default) so a download cannot crowd gameplay off
    the reliable channel, and serves each requested file once per offer.
-10. **Negative `mod_event` ids are the client's own** (console commands and the like); a server cannot
+10. **Negative `mod_event` ids are the client's own** (-1 key, -2 typed text: §5.1); a server cannot
     send one.
 11. **The whole module is re-hashed when it is loaded**, not only when it was stored.
-12. **Asset packs are downloaded and verified but not yet mounted.** Mounting needs the per-mod
-    virtual-filesystem scope (TODO `MS-6`): without it a pack's files would shadow the base game's. A
-    server-offered mod can therefore use only pictures and sounds the base game already has, until then.
-    Archive-bomb limits (entry count, expanded size) belong to that mounting step and are not built.
+12. **Asset packs are mounted in a scope of their own, below everything else** (§9.8). The session opens
+    and checks them before any of the mod's code runs. `ModLayer` mounts the same packs for the game loaders
+    and invalidates asset caches on mount and unmount. Configuration lookups bypass these packs.
 
 Added when the flow was connected and first run (2026-10-08, later the same day):
 
@@ -610,6 +635,37 @@ Added when the flow was connected and first run (2026-10-08, later the same day)
     connection are kept, so if the same connection object reconnects (`ClientNet.Reconnect`, which nothing
     calls yet) an "allow once" still stands. Leaving the server, or connecting afresh, forgets them.
 
+### 9.8 Asset packs (2026-12-24)
+
+The client worker verifies and indexes each open archive once. The mod reads its own files through
+`ModPackScope`. A server mod with no packs sees an empty listing and cannot read local development files.
+`ModPackScope.MountOverlay` lets the engine's asset loaders use the same open files without another
+directory scan. The session detaches the overlay before closing the files. A set of packs mounts atomically.
+
+| Limit (`ModPackLimits.Default`) | Value |
+|---|---|
+| Entries per pack / in all packs | 16,384 / 65,536 |
+| Uncompressed size of one file / of all packs | 64 MiB / 512 MiB |
+| Compression ratio of a file that expands to more than 1 MiB | 100:1 |
+| Length of a path | 256 characters |
+
+- **The sizes in a zip are claims.** They are checked when the pack is opened, and a read then stops at the
+  declared size: a file that holds more, or less, than it declares is an error, never extra data.
+- **Refused outright:** absolute paths, `..`, drive letters, control characters, symbolic links, encryption,
+  Zip64, methods other than stored and deflate, and a directory that does not match its end record.
+- **The ratio applies above 1 MiB, not above 64 KiB.** Blank textures compress enormously: a 352 KiB glow
+  map in the Quake champions pack is 652:1. Below the floor the size limits already bound the cost.
+- **A mod cannot replace a base file**, also not indirectly: every image name and format of the base game is
+  tried before any of the mod's, a mod's `.ogg`/`.wav`/`.flac` or `.bsp`/`.vmap` is hidden when the base game
+  has the same name in the other format, and the game checks both sound roots before considering a mod.
+  Mod shaders cannot override an existing base shader or base image. Downloaded textures stay out of
+  the persistent compressed texture cache. *What remains:* a mod can
+  add a companion file the base game lacks (a `_norm` or `_glow` map), which changes how a base texture looks
+  while the mod is mounted.
+- **A bad pack declines the offer** (`LoadFailed`, naming the pack) and nothing of the mod runs. The worker
+  checks each cached pack hash before indexing the archive. A mismatch evicts the file for the next offer.
+- **Unmounted** when the mod stops for any reason: disconnect, level change, withdrawal, fault, mods off.
+
 ## 10. Threat table
 
 | Threat | Mitigation | Tested |
@@ -636,9 +692,13 @@ Added when the flow was connected and first run (2026-10-08, later the same day)
 | Non-consensual mods | Nothing parsed with `cl_allow_mods 0`; nothing requested or written before consent bound to the manifest hash | yes |
 | Consent prompt used to nag | Offer rate limit; one refusal covers the connection | yes |
 | Server floods the mod with messages | Client-side rate limit, bounded queue, four deliveries per frame | yes |
+| Mod reads what the player types elsewhere (chat, console, a password in a menu), or listens in during play | Keys and text only while the mod itself has taken the keyboard, never while the client uses it; checked in the host and again in the sandbox (§5.1) | Sandbox half: yes. The host's half is in `game/`, which the tests cannot see: not yet tried in a window |
+| Mod keeps the player from getting out | Escape, the console key, the function keys and Alt combinations are never captured or reported | The missing codes: yes. Host half: as above |
+| Server forges a key press | Negative event ids refused at the server, at the client and in the sandbox | yes |
+| Burst of key events eats the frame | 32 events and one frame budget for all of them per frame | yes |
 | Mod (or a forged client) floods the server | Size and rate limits at the client, again at the server; protocol violations disconnect | yes |
 | Client requests files to exhaust the server | Only the manifest's files, each once per offer, at a capped upload rate | yes |
-| Archive bomb inside an asset pack | Entry-count and expanded-size limits at mount time | **not built** (packs are not mounted yet, MS-6) |
+| Archive bomb inside an asset pack | Entry-count and expanded-size limits at mount time | Built (§9.8); tested with forged headers, bombs and 3,000 randomly damaged packs |
 | State bleed between matches | Fresh sandbox per match; a level change stops the mod | yes |
 | A planted or altered compiled module in the compile cache | Separate directory no download reaches; names computed by the client; a keyed checksum on every entry; Wasmtime's own version and settings check; anything doubtful is deleted and recompiled (§4.1) | yes |
 | A required mod used to lock the operator out of their own server, or to take a dedicated server down | Never enforced against the host's own client (§9.7, item 13) | seen in a two-process run; no unit test (the code is in `game/net`) |
@@ -664,7 +724,7 @@ Added when the flow was connected and first run (2026-10-08, later the same day)
 - [x] The offer flow is connected to `game/net` (§9.6) and a mod has been offered by a real server to a
       real client. Done 2026-10-08, two processes on one machine over 127.0.0.1; not yet across a real
       network.
-- [ ] Asset packs are mounted in a per-mod scope with archive-bomb limits (MS-6).
+- [x] Asset packs are mounted in a per-mod scope with archive-bomb limits (§9.8).
 - [ ] The `IModHost` implementation in `game/modding/` has been reviewed member by member.
 
 ## 12. Status (2026-10-08)
@@ -680,7 +740,7 @@ Added when the flow was connected and first run (2026-10-08, later the same day)
 | Offer protocol, download, verification, consent rules, mod channel, lifecycle — both ends (§9) | **Built and tested** as a Godot-free library, **and connected to `game/net`** (§9.6) |
 | Godot bridge (`game/modding/`): draw replay, clip rectangles, pictures, sounds, `mod_load`, server sessions, consent prompt, `sv_mod_*` | **Built into the host and run in a window** (below) |
 | State a mod reads (local player, entities, match, screen) | **Wired** from the native game (`NetGame.WireModState`). The local player's speed was seen to follow the player; entity and match records are wired but no guest has read them yet |
-| Per-mod asset scope and pack mounting | Not started (MS-6) |
+| Per-mod asset scope and pack mounting | Connected to `ModLayer`. Session and guest tests cover pack access (§9.8). In-game rendering still needs a visual check. |
 | HTTP download of mod files | Deliberately not built (§9.7) |
 | Platforms other than Windows x64 | Not exercised |
 

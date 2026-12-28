@@ -91,7 +91,7 @@ public sealed partial class GodotLegacyPresentation
         public List<(MeshInstance3D Mesh, int Surface, Material? Original)>? Surfaces;
         public float Alpha = 1;
         public int Bits;
-        public bool CastsShadow = true;
+        public bool CastsShadow = true, ShadowOnly;
         public List<MeshInstance3D>? Meshes;
         public bool DepthHack, IsSubmodel;
         public NVec3 SubmodelMins, SubmodelMaxs;
@@ -172,6 +172,7 @@ public sealed partial class GodotLegacyPresentation
     private readonly LegacySceneLedger _ledger = new() { Capacity = MaxProxies, ReleaseAfterFrames = 3600 };
     private readonly List<int> _hide = new(), _release = new();
     private readonly List<LegacyDynamicLight> _lights = new();
+    private readonly List<(Proxy Proxy, BoneMatrix ViewLocalPlacement)> _deferredViewModels = new();
     private readonly List<OmniLight3D> _lightPool = new();
     private readonly List<EntityState> _staticEntities = new();
     private readonly Dictionary<(ulong Material, int Bits), Material> _materialVariants = new();
@@ -199,6 +200,7 @@ public sealed partial class GodotLegacyPresentation
 
     private void BeginSceneFrame()
     {
+        SyncVfsNegativeCaches();
         _debugEntities.Clear();
         // "Settled" is a run of frames in which every entity submitted already had its model - or was waiting
         // for one that is still being read and has been for longer than the screen is held for that.
@@ -218,6 +220,8 @@ public sealed partial class GodotLegacyPresentation
         _polygonsThisFrame = 0;
         _polygonVertices = 0;
         _lights.Clear();
+        _deferredViewModels.Clear();
+        _submittedWarpzones.Clear();
         _oneOffsOfModel.Clear();
         BeginQuakeFrame();
         CollectDeferredModels();
@@ -377,6 +381,9 @@ public sealed partial class GodotLegacyPresentation
         }
         proxy.Stale = false;
         proxy.HasRawPose = false;
+        proxy.HasPlacement = false;
+        proxy.CullStamp = -1;
+        proxy.Q1LightStamp = -1;
         stack.Push(proxy);
         _pooled++;
     }
@@ -432,6 +439,8 @@ public sealed partial class GodotLegacyPresentation
         View.Reset();
         if (!Collecting) return;
         _lights.Clear();
+        _deferredViewModels.Clear();
+        _submittedWarpzones.Clear();
     }
 
     /// <summary>
@@ -468,23 +477,37 @@ public sealed partial class GodotLegacyPresentation
         }
     }
 
-    // CL_UpdateNetworkEntity, without the interpolation of the ORIGIN between the last two states: the entity
-    // is drawn where the newest frame put it. Its animation is blended, its model's effects are added, a model
-    // that asks for it spins and leaves a trail (UpdateNetworkEntity, GodotLegacyPresentation.Quake.cs).
+    // CL_UpdateNetworkEntity: interpolates networked entities' origin and angles between the last two
+    // server states (unless static or cl_nolerp), blends animation, adds model effects, and updates
+    // EF_ROTATE spin and particle trails (UpdateNetworkEntity, GodotLegacyPresentation.Quake.cs).
     private void SubmitNetworkState(int key, in EntityState entity, CsqcClientState state)
     {
         if (s_noEntities) return;
         if (state.ModelNameForIndex(entity.ModelIndex) is not { Length: > 0 } model) return;
         bool submodel = model[0] == '*';
+        bool isStatic = key >= StaticKeyBase && key < OneOffKeyBase;
         LegacyModel? info = submodel ? null : ModelData.Load(model);
 
-        QcVector origin = new(entity.Origin.X, entity.Origin.Y, entity.Origin.Z);
-        QcVector angles = new(entity.Angles.X, entity.Angles.Y, entity.Angles.Z);
+        QcVector origin, angles;
+        int snapGeneration = 0;
+        if (isStatic)
+        {
+            origin = new QcVector(entity.Origin.X, entity.Origin.Y, entity.Origin.Z);
+            angles = new QcVector(entity.Angles.X, entity.Angles.Y, entity.Angles.Z);
+        }
+        else
+        {
+            int entityNumber = key - NetworkKeyBase;
+            state.GetNetworkEntityPose(entityNumber, out NVec3 interpOrigin, out NVec3 interpAngles);
+            origin = new QcVector(interpOrigin.X, interpOrigin.Y, interpOrigin.Z);
+            angles = new QcVector(interpAngles.X, interpAngles.Y, interpAngles.Z);
+            snapGeneration = state.NetworkEntities?.SnapGeneration(entityNumber) ?? 0;
+        }
         float scale = entity.Scale / 16f;
         if (!(scale > 0)) scale = 1;
         if (info?.Kind == LegacyModelKind.Alias) angles.X = -angles.X;   // CL_GetPitchSign
         // The trail is left whether or not the entity is drawn (EF_NODRAW is tested after it, as in the C).
-        int effects = UpdateNetworkEntity(key, entity, info, key >= StaticKeyBase && key < OneOffKeyBase, ref origin, ref angles, out NetEntity net);
+        int effects = UpdateNetworkEntity(key, entity, info, isStatic, snapGeneration, ref origin, ref angles, out NetEntity net);
         if ((effects & EfNoDraw) != 0) return;
         _submittedThisFrame++;
         if (submodel) SubmodelSubmissions++;
@@ -537,6 +560,14 @@ public sealed partial class GodotLegacyPresentation
     {
         if (SceneProfile is not { } profile) return AddEntityCore(entity, null);
         return AddEntityCore(entity, profile);
+    }
+
+    void ILegacyScene.ReleaseEdict(int edict)
+    {
+        if (edict <= 0 || edict >= DpProtocol.MaxEdicts) return;
+        _ledger.Release(edict);
+        RetireProxy(edict);
+        ReleaseEdictBatchCache(edict);
     }
 
     private static string s_lapModel = "";
@@ -659,7 +690,8 @@ public sealed partial class GodotLegacyPresentation
                 boxMax = origin + box;
             }
             hidden = !pvs.BoxAnyClusterVisibleFrom(_cullNowCluster, boxMin, boxMax)
-                && (_cullPrevCluster == _cullNowCluster || !pvs.BoxAnyClusterVisibleFrom(_cullPrevCluster, boxMin, boxMax));
+                && (_cullPrevCluster == _cullNowCluster || !pvs.BoxAnyClusterVisibleFrom(_cullPrevCluster, boxMin, boxMax))
+                && !_exitClusters.Sees(pvs, boxMin, boxMax);
             proxy.CullStamp = _cullStamp;
             proxy.CullOrigin = origin;
             proxy.CullHidden = hidden;
@@ -707,7 +739,11 @@ public sealed partial class GodotLegacyPresentation
         _submittedThisFrame++;
         string model = entity.Model;
         if (profile is not null) s_lapModel = model;
-        if (model[0] == '*') SubmodelSubmissions++;
+        if (model[0] == '*')
+        {
+            SubmodelSubmissions++;
+            if (entity.CameraTransform != 0) RecordWarpzoneSubmission(in entity);
+        }
         if (model == "null") return false;
 
         int key;
@@ -723,14 +759,18 @@ public sealed partial class GodotLegacyPresentation
         bool hasGodotTransform = false;
         Transform3D cachedGodotTransform = default;
         float entScale = entity.Scale == 0 ? 1f : entity.Scale;
-        if (key < DpProtocol.MaxEdicts
+        int tagEdict = entity.SourceEdict > 0 ? entity.SourceEdict : entity.Edict;
+        bool deferViewModel = false;
+        if (tagEdict > 0 && tagEdict < DpProtocol.MaxEdicts
             && (entity.TagEntity != 0 || (entity.RenderFlags & RfViewModel) != 0)
-            && ModelData.TagMatrix(entity.Edict, 0, out BoneMatrix matrix) == 0)
+            && ModelData.TagMatrix(tagEdict, 0, out BoneMatrix matrix, out bool chainViewModel, applyViewTransform: false) == 0)
         {
             placement = matrix;
+            deferViewModel = chainViewModel;
         }
         else if ((entity.RenderFlags & RfUseAxis) != 0)
         {
+            deferViewModel = (entity.RenderFlags & RfViewModel) != 0;
             placement = new BoneMatrix(
                 N(entity.AxisForward) * entScale,
                 N(entity.AxisRight) * -entScale,
@@ -739,6 +779,7 @@ public sealed partial class GodotLegacyPresentation
         }
         else if ((uint)key < (uint)_edictPlacementCache.Length)
         {
+            deferViewModel = (entity.RenderFlags & RfViewModel) != 0;
             ref EdictPlacementCache cached = ref _edictPlacementCache[key];
             if (ReferenceEquals(cached.Model, model)
                 && cached.Origin.X == entity.Origin.X && cached.Origin.Y == entity.Origin.Y && cached.Origin.Z == entity.Origin.Z
@@ -775,6 +816,7 @@ public sealed partial class GodotLegacyPresentation
         }
         else
         {
+            deferViewModel = (entity.RenderFlags & RfViewModel) != 0;
             QcVector angles = entity.Angles;
             if (ModelData.KindOf(model) == LegacyModelKind.Alias) angles.X = -angles.X;
             QcCoreBuiltins.AngleVectors(angles, out QcVector forward, out QcVector right, out QcVector up);
@@ -783,7 +825,7 @@ public sealed partial class GodotLegacyPresentation
 
         lap = Lap(profile, 1, lap);
         float batchAlpha = entity.Alpha == 0 ? 1f : entity.Alpha;
-        if (TrySubmitStaticBatch(key, model, entity.Skin, placement,
+        if (!deferViewModel && TrySubmitStaticBatch(key, model, entity.Skin, placement,
             entScale, batchAlpha, entity.Effects, entity.RenderFlags,
             entity.ColorMap, entity.ColorMod, entity.GlowMod,
             hasGodotTransform, cachedGodotTransform))
@@ -799,10 +841,13 @@ public sealed partial class GodotLegacyPresentation
         if (proxy.Node is null) return !proxy.Failed;
         // Only an entity with a number of its own, drawn into the depth buffer like the level: a one-off
         // (a flash, a model in a HUD panel's own little view) and a view model are not in the level's space.
-        if (key < DpProtocol.MaxEdicts && (entity.RenderFlags & (RfViewModel | RfDepthHack)) == 0 && (entity.Effects & EfNoDepthTest) == 0
+        if (!deferViewModel && key < DpProtocol.MaxEdicts && (entity.RenderFlags & (RfViewModel | RfDepthHack)) == 0 && (entity.Effects & EfNoDepthTest) == 0
             && PvsCulled(proxy, placement.Origin, entity.Scale, placement))
             return true;
-        if (!PlaceProxy(proxy, placement)) return true;
+        if (deferViewModel)
+            _deferredViewModels.Add((proxy, placement));
+        else if (!PlaceProxy(proxy, placement))
+            return true;
         lap = Lap(profile, 3, lap);
 
         // "entrender->effects |= entrender->model->effects": what a Quake .mdl's header asks for (full
@@ -820,7 +865,7 @@ public sealed partial class GodotLegacyPresentation
             return true;
         }
         ApplyRenderState(proxy, alpha, effects, entity.RenderFlags);
-        if (_levelQ1 is not null) ApplyQ1ModelLight(proxy, placement.Origin);
+        if (!deferViewModel && _levelQ1 is not null) ApplyQ1ModelLight(proxy, placement.Origin);
         if (proxy.Q1 is not null) ApplyQ1Frame(proxy, (int)entity.Frame);
         lap = Lap(profile, 4, lap);
         ApplyTint(proxy, entity.ColorMap, entity.ColorMod, entity.GlowMod);
@@ -875,11 +920,12 @@ public sealed partial class GodotLegacyPresentation
                         : _buildsThisFrame < MaxModelBuildsPerFrame && (_buildsThisFrame == 0 || _buildSecondsThisFrame < ModelBuildBudgetSeconds));
         if (proxy.Built && (proxy.Skin != skin || !string.Equals(proxy.Model, model, StringComparison.Ordinal)))
         {
-            // The entity shows another model now. Between two models that are read on demand (a player
-            // changing level of detail, or model) the new one may not be in memory yet, or not affordable in
-            // this frame: the old node stays - a player drawn at the wrong level of detail for a moment rather
-            // than not drawn - until the new one can be built. Anything else is replaced at once, as before.
-            if (proxy.Node is not null && IsDeferredModel(model) && IsDeferredModel(proxy.Model))
+            // The entity shows another model now. Only keep the old node on screen while loading if the new
+            // path is the same model (skin change) or another LOD of the same model — never keep showing an
+            // unrelated entity's model across an edict swap or model replacement.
+            if (proxy.Node is not null
+                && IsDeferredModel(model) && IsDeferredModel(proxy.Model)
+                && LegacySceneLedger.IsSameModelLodVariant(proxy.Model, model))
             {
                 if (!ModelAvailable(model))
                 {
@@ -1070,8 +1116,9 @@ public sealed partial class GodotLegacyPresentation
             return;
         }
         long started = System.Diagnostics.Stopwatch.GetTimestamp();
-        // Built behind the loading screen (PrebuildSubmodels): taken as it is.
-        if (!_prebuiltSubmodels.Remove(index, out Node3D? node) || !GodotObject.IsInstanceValid(node)) node = CreateSubmodelNode(bsp, index);
+        // Built behind the loading screen (PrebuildSubmodels): taken as it is. A warpzone's window is in the level already.
+        if (!_prebuiltSubmodels.Remove(index, out Node3D? node) || !GodotObject.IsInstanceValid(node))
+            node = IsWarpzoneWindow(index) ? new Node3D { Name = "Window" + index } : CreateSubmodelNode(bsp, index);
         if (node is null)
         {
             proxy.Failed = true;
@@ -1104,7 +1151,7 @@ public sealed partial class GodotLegacyPresentation
         int built = 0;
         for (int index = 1; index < bsp.Models.Length; index++)
         {
-            if (_prebuiltSubmodels.ContainsKey(index)) continue;
+            if (_prebuiltSubmodels.ContainsKey(index) || IsWarpzoneWindow(index)) continue;
             if (CreateSubmodelNode(bsp, index) is not { } node) continue;
             _prebuiltSubmodels[index] = node;
             built++;
@@ -1209,12 +1256,16 @@ public sealed partial class GodotLegacyPresentation
             new Vector3(m.Origin.X, m.Origin.Y, m.Origin.Z));
 
     // The flags of CSQC_AddRenderEdict that change how an entity is drawn. RF_EXTERNALMODEL is "in mirrors
-    // but not in the normal view": with one view and no mirrors, hidden. RF_VIEWMODEL's depth-range hack
+    // but not in the normal view": r_drawexteriormodel 0 hides it, 1 leaves its shadow, 2 draws it. RF_VIEWMODEL's depth-range hack
     // and RF_DEPTHHACK are not reproduced (a view model can poke into a wall it is pressed against).
     private void ApplyRenderState(Proxy proxy, float alpha, int effects, int renderFlags)
     {
         if (proxy.Node is not { } node) return;
-        bool hidden = (renderFlags & RfExternalModel) != 0 || (effects & EfNoDraw) != 0 || !(alpha > 0);
+        bool castsShadow = (renderFlags & (RfViewModel | RfNoShadow)) == 0 && (effects & (EfNoShadow | EfAdditive | EfNoDepthTest)) == 0 && alpha >= 1;
+        bool chaseOn = _cvars.Has("chase_active") && _cvars.GetFloat("chase_active") != 0f;
+        int exterior = (renderFlags & RfExternalModel) == 0 || chaseOn ? 2 : (int)_cvars.GetFloat("r_drawexteriormodel");
+        bool shadowOnly = exterior == 1;
+        bool hidden = exterior <= 0 || (shadowOnly && !castsShadow) || (effects & EfNoDraw) != 0 || !(alpha > 0);
         long step = SceneProfile is null ? 0 : System.Diagnostics.Stopwatch.GetTimestamp();
         if (proxy.Shown == hidden)
         {
@@ -1232,12 +1283,13 @@ public sealed partial class GodotLegacyPresentation
         }
         step = Step("render state: alpha", step);
 
-        bool castsShadow = (renderFlags & (RfViewModel | RfNoShadow)) == 0 && (effects & (EfNoShadow | EfAdditive | EfNoDepthTest)) == 0 && alpha >= 1;
-        if (castsShadow != proxy.CastsShadow)
+        if (castsShadow != proxy.CastsShadow || shadowOnly != proxy.ShadowOnly)
         {
             proxy.CastsShadow = castsShadow;
+            proxy.ShadowOnly = shadowOnly;
             foreach (GeometryInstance3D geometry in proxy.Geometry)
-                geometry.CastShadow = castsShadow ? GeometryInstance3D.ShadowCastingSetting.On : GeometryInstance3D.ShadowCastingSetting.Off;
+                geometry.CastShadow = shadowOnly ? GeometryInstance3D.ShadowCastingSetting.ShadowsOnly
+                    : castsShadow ? GeometryInstance3D.ShadowCastingSetting.On : GeometryInstance3D.ShadowCastingSetting.Off;
         }
 
         int bits = 0;
@@ -1661,6 +1713,20 @@ public sealed partial class GodotLegacyPresentation
             _mapRootShownFor = _mapRoot;
             _mapRootShown = showWorld;
             _mapRoot.Visible = showWorld;
+        }
+        if (_deferredViewModels.Count > 0)
+        {
+            BoneMatrix viewMat = Finite(View.Origin) && Finite(View.Angles)
+                ? FormatLegacyModels.ViewMatrix(View.Origin, View.Angles)
+                : BoneMatrix.Identity;
+            for (int i = 0; i < _deferredViewModels.Count; i++)
+            {
+                (Proxy proxy, BoneMatrix viewLocal) = _deferredViewModels[i];
+                BoneMatrix worldPlacement = BoneMatrix.Concat(viewMat, viewLocal);
+                if (PlaceProxy(proxy, worldPlacement) && _levelQ1 is not null && proxy.Sprite is null)
+                    ApplyQ1ModelLight(proxy, worldPlacement.Origin);
+            }
+            _deferredViewModels.Clear();
         }
         OrientSprites();
         FlushPolygons();

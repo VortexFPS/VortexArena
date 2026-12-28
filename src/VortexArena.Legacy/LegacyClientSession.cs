@@ -2,8 +2,11 @@
 // in, network out, draw), cl_parse.c CL_BeginDownloads and CL_ParseServerInfo (when the old client
 // program is unloaded and the new one loaded), cl_input.c CL_Input / CL_SendMove (the cl.movecmd
 // history the program predicts from) and CL_UpdateMoveVars (tick rate and time scale from the stats).
+using System.Globalization;
 using System.Numerics;
+using System.Text;
 using VortexArena.Common.Config;
+using VortexArena.Legacy.Crypto;
 using VortexArena.Legacy.Csqc;
 using VortexArena.Legacy.Protocol;
 using VortexArena.QuakeC;
@@ -75,18 +78,20 @@ public sealed class LegacyClientOptions
 /// </summary>
 public sealed class LegacyClientSession : IDisposable
 {
-    // qstats.h
-    private const int StatMoveVarsTicRate = 240, StatMoveVarsTimeScale = 241;
-
     private readonly LegacyQcHost _services;
     private readonly LegacyClientOptions _options;
     private readonly Sink _sink;
     private bool _programPending;
     private bool _clockStarted;
+    private bool _worldUpdated;
     private double _lastFrame;
     private float _lastSentMoveTime;
     private byte _pendingImpulse;
     private bool _disposed;
+    private string _sentName;
+    private int _sentTopColor, _sentBottomColor;
+    private string _sentPlayerModel, _sentPlayerSkin;
+    private int _sentRate, _sentRateBurstSize;
 
     public LegacyClientSession(LegacyQcHost services, ConfigInterpreter interpreter, ILegacyPresentation presentation, LegacyClientOptions? options = null)
     {
@@ -95,15 +100,33 @@ public sealed class LegacyClientSession : IDisposable
         Presentation = presentation ?? throw new ArgumentNullException(nameof(presentation));
         _options = options ?? new LegacyClientOptions();
         _sink = new Sink(this);
+        _sentName = _options.Client.Signon.Name;
+        _sentTopColor = _options.Client.Signon.TopColor;
+        _sentBottomColor = _options.Client.Signon.BottomColor;
+        _sentPlayerModel = _options.Client.Signon.PlayerModel;
+        _sentPlayerSkin = _options.Client.Signon.PlayerSkin;
+        _sentRate = _options.Client.Signon.Rate;
+        _sentRateBurstSize = _options.Client.Signon.RateBurstSize;
 
         Console = new CsqcConsole(interpreter, services) { SendToServer = text => Client!.SendStringCommand(text) };
-        Handler = new CsqcMessageHandler(State, Console, presentation) { Next = _sink };
+        Handler = new CsqcMessageHandler(State, Console, presentation) { Next = _sink, Clock = Clock };
         if (!_options.AlwaysDownloadProgram)
             _options.Client.Signon.HaveFile = (name, size, crc) => LocalProgram(name, size, crc) is not null;
         Client = new DpClient(Handler, _options.Client);
-        UpdateNetworkTimeout("net_connecttimeout");
-        UpdateNetworkTimeout("net_messagetimeout");
-        services.CvarChanged += UpdateNetworkTimeout;
+        State.MovementEnabled = _options.PredictMovement;
+        UpdateEngineCvar("net_connecttimeout");
+        UpdateEngineCvar("net_messagetimeout");
+        UpdateEngineCvar("cl_nettimesyncboundmode");
+        UpdateEngineCvar("cl_nettimesyncfactor");
+        UpdateEngineCvar("cl_nettimesyncboundtolerance");
+        UpdateEngineCvar("cl_nolerp");
+        UpdateEngineCvar("cl_lerpexcess");
+        UpdateEngineCvar("cl_movement");
+        UpdateEngineCvar("cl_movement_replay");
+        UpdateEngineCvar("cl_movement_minping");
+        UpdateEngineCvar("cl_movement_track_canjump");
+        UpdateEngineCvar("crypto_aeslevel");
+        services.CvarChanged += UpdateEngineCvar;
         Client.MessageStarting += Handler.BeginMessage;
         Client.MessageFinished += OnMessageFinished;
         Client.Signon.Note += text =>
@@ -137,6 +160,8 @@ public sealed class LegacyClientSession : IDisposable
     public CsqcMessageHandler Handler { get; }
     public ILegacyPresentation Presentation { get; }
     public DpClientClock Clock { get; } = new();
+    /// <summary>Engine-side movement prediction (CL_ClientMovement_Replay) for non-CSQC servers.</summary>
+    public DpClientMovement Movement { get; } = new();
     /// <summary>The loaded client program, or null: before the level's is loaded, or when the server has none.</summary>
     public CsqcHost? Host { get; private set; }
 
@@ -184,6 +209,8 @@ public sealed class LegacyClientSession : IDisposable
         _lastFrame = now;
         _clockStarted = false;
         Clock.Reset();
+        State.PeerAddress = _options.Client.Crypto.PeerAddress;
+        State.ActivePeerCrypto = null;
         Client.Connect(now);
     }
 
@@ -191,7 +218,6 @@ public sealed class LegacyClientSession : IDisposable
 
     private DpDemoReader? _demo;
     private Stream? _demoStream;
-    private Vector3 _demoAngles0, _demoAngles1;
 
     /// <summary>True while a recording is being played (cls.demoplayback).</summary>
     public bool DemoPlaying => _demo is not null;
@@ -215,10 +241,11 @@ public sealed class LegacyClientSession : IDisposable
         _demoStream = demo ?? throw new ArgumentNullException(nameof(demo));
         _demo = new DpDemoReader(demo);
         DemoMessages = 0;
-        _demoAngles0 = _demoAngles1 = default;
         State.IsDemo = true;
+        State.TimeDemo = timeDemo;
         _lastFrame = now;
         _clockStarted = false;
+        _worldUpdated = false;
         Clock.Reset();
         Clock.Demo = true;
         Clock.TimeDemo = timeDemo;
@@ -227,12 +254,13 @@ public sealed class LegacyClientSession : IDisposable
 
     /// <summary>
     /// CL_ReadDemoMessage: a timedemo reads one message per frame, including signon. Normal playback reads
-    /// through signon and then reads messages whose time has come. Recorded view angles interpolate between the last
-    /// two messages, as cl_main.c does "if playing a demo". Returns false once the recording has ended.
+    /// through signon and then reads messages whose time has come. Recorded view angles and client state
+    /// interpolate via <see cref="UpdateWorld"/>, as cl_main.c does. Returns false once the recording has ended.
     /// </summary>
     public bool ReadDemo()
     {
         if (_demo is not { } demo) return false;
+        _worldUpdated = false;
         if (DemoPaused) return true;   // "LadyHavoc: pausedemo"
         while (Client.State == DpClientState.Connected)
         {
@@ -245,8 +273,7 @@ public sealed class LegacyClientSession : IDisposable
                 break;
             }
             DemoMessages++;
-            _demoAngles1 = _demoAngles0;
-            _demoAngles0 = message.ViewAngles;
+            State.ApplyDemoAngles(new QcVector(message.ViewAngles.X, message.ViewAngles.Y, message.ViewAngles.Z));
             Client.ReceiveDemoMessage(message.Data);
             if (signedOn && DemoPauseAt >= 0 && Clock.ServerTime >= DemoPauseAt)
             {
@@ -262,20 +289,8 @@ public sealed class LegacyClientSession : IDisposable
             CloseDemo();
             return false;
         }
-        // CL_LerpPoint, then "interpolate the angles if playing a demo".
-        double span = Math.Min(Clock.ServerTime - Clock.ServerPrevTime, 0.1);
-        double frac = span <= 0 || Clock.TimeDemo ? 1 : Math.Clamp((Clock.Time - (Clock.ServerTime - span)) / span, 0, 1);
-        State.ViewAngles = new QcVector(LerpAngle(_demoAngles1.X, _demoAngles0.X, frac), LerpAngle(_demoAngles1.Y, _demoAngles0.Y, frac), LerpAngle(_demoAngles1.Z, _demoAngles0.Z, frac));
         if (State.Signon >= DpProtocol.Signons) State.Time = Clock.Time;
         return true;
-
-        static float LerpAngle(float from, float to, double frac)
-        {
-            float d = to - from;
-            if (d > 180) d -= 360;
-            else if (d < -180) d += 360;
-            return (float)(from + frac * d);
-        }
     }
 
     /// <summary>
@@ -288,6 +303,7 @@ public sealed class LegacyClientSession : IDisposable
         double frameTime = _clockStarted ? Math.Max(0, now - _lastFrame) : 0;
         _clockStarted = true;
         _lastFrame = now;
+        _worldUpdated = false;
         // Cbuf_Frame comes first in Host_Frame: deferred commands that are due, and the end of a "wait".
         Console.NewFrame(now);
         if (Client.State != DpClientState.Connected) return;
@@ -296,7 +312,50 @@ public sealed class LegacyClientSession : IDisposable
     }
 
     /// <summary>One datagram from the server.</summary>
-    public void Receive(ReadOnlySpan<byte> datagram, double now) => Client.Receive(datagram, now);
+    public void Receive(ReadOnlySpan<byte> datagram, double now)
+    {
+        _worldUpdated = false;
+        DpClientState before = Client.State;
+        Client.Receive(datagram, now);
+        if (before != DpClientState.Connected && Client.State == DpClientState.Connected)
+            SyncConnectedCryptoState();
+    }
+
+    private void SyncConnectedCryptoState()
+    {
+        if (Client.CryptoAuthenticated || Client.EncryptLevel > 0 || !string.IsNullOrEmpty(Client.PeerIdFp))
+        {
+            PeerCryptoInfo info = new(
+                Client.PeerKeyFp,
+                Client.PeerIdFp,
+                Client.PeerIdStatus,
+                Client.EncryptLevel,
+                Client.CryptoAuthenticated);
+            State.ActivePeerCrypto = info;
+            if (!string.IsNullOrEmpty(_options.Client.Crypto.PeerAddress))
+                _options.Client.Crypto.IdentityStore?.RecordPeerCrypto(_options.Client.Crypto.PeerAddress, info);
+        }
+    }
+
+    /// <summary>
+    /// CL_UpdateWorld (cl_main.c:2054-2090): computes the frame's interpolation point, interpolates
+    /// player state (view angles while spectating or playing a demo, punchangle, punchvector, velocity,
+    /// viewzoom), and updates the view entity's interpolated origin. Called before the presentation starts
+    /// the frame's view and before <see cref="Draw"/>; <see cref="Draw"/> calls it automatically if the
+    /// owner did not.
+    /// </summary>
+    public void UpdateWorld()
+    {
+        _worldUpdated = true;
+        if (Client.State != DpClientState.Connected || State.Signon < DpProtocol.Signons) return;
+        float? excessOverride = Clock.BoundMode == 1 ? null : State.EffectiveLerpExcess;
+        float frac = Clock.LerpPoint(excessOverride);
+        State.Time = Clock.Time;
+        State.LerpPlayer(frac);
+        UpdateMoveVars();
+        Movement.Replay(State, Presentation.World);
+        State.UpdateViewEntityOrigin();
+    }
 
     /// <summary>
     /// The frame's send (CL_SendMove): the input becomes the command at the head of the history,
@@ -331,10 +390,12 @@ public sealed class LegacyClientSession : IDisposable
         {
             Sequence = sequence, ViewAngles = State.ViewAngles, ForwardMove = input.ForwardMove, SideMove = input.SideMove, UpMove = input.UpMove,
             Buttons = input.Buttons, FrameTime = (float)commandFrameTime, Crouch = (input.Buttons & 16) != 0,
+            CanJump = sequence <= 1 || State.MoveCommands[0].CanJump,
         };
         // always dump the first two moves, because they may contain leftover inputs from the last level
         if (sequence <= 2) command.ForwardMove = command.SideMove = command.UpMove = command.Buttons = 0;
         State.MoveCommands[0] = command;
+        State.MovementReplay = true;
 
         if (signedOn)
             Client.QueueMove(new DpUserCmd
@@ -349,8 +410,11 @@ public sealed class LegacyClientSession : IDisposable
         if (Client.LastUpdateSentMove)
         {
             // "update the cl.movecmd array which holds the most recent moves, because we now need a
-            // new slot for the next input": the head stays as a copy until the next frame rebuilds it.
+            // new slot for the next input" (cl_input.c:2171-2176): zero [0]'s frametime so
+            // CL_ClientMovement_Replay never double-steps the just-sent command while getinputstate
+            // (which scans without breaking) still reads [1]'s full frametime.
             State.PushMoveCommand(command);
+            State.MoveCommands[0].FrameTime = 0;
             _lastSentMoveTime = time;
             _pendingImpulse = 0;   // "clear impulse"
         }
@@ -365,6 +429,7 @@ public sealed class LegacyClientSession : IDisposable
     /// </summary>
     public bool Draw(double frameTime)
     {
+        if (!_worldUpdated) UpdateWorld();
         if (Host is not { Initialized: true } host || State.Signon < DpProtocol.Signons) return true;
         // CL_Frame begins with CL_VM_PreventInformationLeaks.
         host.PreventInformationLeaks();
@@ -389,24 +454,150 @@ public sealed class LegacyClientSession : IDisposable
     public IReadOnlyList<byte[]> Disconnect(double now)
     {
         Client.Disconnect(now);
+        State.ActivePeerCrypto = null;
         IReadOnlyList<byte[]> outgoing = Client.Update(now);
         UnloadProgram();
         return outgoing;
     }
 
-    private void UpdateNetworkTimeout(string name)
+    private bool CanSendUserinfo => Client.State == DpClientState.Connected && !Client.DemoPlayback && Client.Signon.Stage >= 1;
+
+    private void SyncSentUserinfoFromSignon()
     {
-        if (name.Equals("net_connecttimeout", StringComparison.OrdinalIgnoreCase) && _services.TryCvarFloat(name, out float connect))
-            _options.Client.ConnectTimeout = connect;
-        else if (name.Equals("net_messagetimeout", StringComparison.OrdinalIgnoreCase) && _services.TryCvarFloat(name, out float message))
-            _options.Client.Timeout = message;
+        DpSignonConfig signon = _options.Client.Signon;
+        _sentName = signon.Name;
+        _sentTopColor = signon.TopColor;
+        _sentBottomColor = signon.BottomColor;
+        _sentPlayerModel = signon.PlayerModel;
+        _sentPlayerSkin = signon.PlayerSkin;
+        _sentRate = signon.Rate;
+        _sentRateBurstSize = signon.RateBurstSize;
+    }
+
+    private void UpdateEngineCvar(string name)
+    {
+        // Live userinfo cvars (DarkPlaces cl_main.c / cl_cmd.c): keep DpSignonConfig current for future
+        // level signons and immediately transmit matching clc_stringcmd updates while connected.
+        if (name.Equals("_cl_name", StringComparison.OrdinalIgnoreCase) || name.Equals("name", StringComparison.OrdinalIgnoreCase))
+        {
+            string clean = SanitizeUserinfoValue(_services.CvarString(name));
+            if (string.IsNullOrWhiteSpace(clean)) return;
+            _options.Client.Signon.Name = clean;
+            if (CanSendUserinfo && !string.Equals(clean, _sentName, StringComparison.Ordinal))
+            {
+                _sentName = clean;
+                Client.SendStringCommand($"name \"{clean}\"");
+            }
+            return;
+        }
+        if (name.Equals("_cl_color", StringComparison.OrdinalIgnoreCase))
+        {
+            if (!_services.TryCvarFloat(name, out float colorFloat) || !float.IsFinite(colorFloat)) return;
+            int packed = (int)colorFloat;
+            int top = (packed >> 4) & 15, bottom = packed & 15;
+            _options.Client.Signon.TopColor = top;
+            _options.Client.Signon.BottomColor = bottom;
+            if (CanSendUserinfo && (top != _sentTopColor || bottom != _sentBottomColor))
+            {
+                _sentTopColor = top;
+                _sentBottomColor = bottom;
+                Client.SendStringCommand(string.Create(CultureInfo.InvariantCulture, $"color {top} {bottom}"));
+            }
+            return;
+        }
+        if (name.Equals("_cl_playermodel", StringComparison.OrdinalIgnoreCase) || name.Equals("playermodel", StringComparison.OrdinalIgnoreCase))
+        {
+            string clean = SanitizeUserinfoValue(_services.CvarString(name), allowSemicolon: false);
+            _options.Client.Signon.PlayerModel = clean;
+            if (CanSendUserinfo && clean.Length > 0 && !string.Equals(clean, _sentPlayerModel, StringComparison.Ordinal))
+            {
+                _sentPlayerModel = clean;
+                Client.SendStringCommand(clean.Contains(' ') ? $"playermodel \"{clean}\"" : $"playermodel {clean}");
+            }
+            return;
+        }
+        if (name.Equals("_cl_playerskin", StringComparison.OrdinalIgnoreCase) || name.Equals("playerskin", StringComparison.OrdinalIgnoreCase))
+        {
+            string clean = SanitizeUserinfoValue(_services.CvarString(name), allowSemicolon: false);
+            _options.Client.Signon.PlayerSkin = clean;
+            if (CanSendUserinfo && clean.Length > 0 && !string.Equals(clean, _sentPlayerSkin, StringComparison.Ordinal))
+            {
+                _sentPlayerSkin = clean;
+                Client.SendStringCommand(clean.Contains(' ') ? $"playerskin \"{clean}\"" : $"playerskin {clean}");
+            }
+            return;
+        }
+        if (name.Equals("_cl_rate", StringComparison.OrdinalIgnoreCase) || name.Equals("rate", StringComparison.OrdinalIgnoreCase))
+        {
+            if (!_services.TryCvarFloat(name, out float rateFloat) || !float.IsFinite(rateFloat) || rateFloat <= 0) return;
+            int rate = Math.Clamp((int)rateFloat, 1000, 10_000_000);
+            _options.Client.Signon.Rate = rate;
+            if (CanSendUserinfo && rate != _sentRate)
+            {
+                _sentRate = rate;
+                Client.SendStringCommand(string.Create(CultureInfo.InvariantCulture, $"rate {rate}"));
+            }
+            return;
+        }
+        if (name.Equals("_cl_rate_burstsize", StringComparison.OrdinalIgnoreCase) || name.Equals("rate_burstsize", StringComparison.OrdinalIgnoreCase))
+        {
+            if (!_services.TryCvarFloat(name, out float burstFloat) || !float.IsFinite(burstFloat) || burstFloat < 0) return;
+            int burst = Math.Clamp((int)burstFloat, 0, 1_000_000);
+            _options.Client.Signon.RateBurstSize = burst;
+            if (CanSendUserinfo && burst != _sentRateBurstSize)
+            {
+                _sentRateBurstSize = burst;
+                Client.SendStringCommand(string.Create(CultureInfo.InvariantCulture, $"rate_burstsize {burst}"));
+            }
+            return;
+        }
+
+        if (!_services.TryCvarFloat(name, out float value) || !float.IsFinite(value)) return;
+        if (name.Equals("net_connecttimeout", StringComparison.OrdinalIgnoreCase))
+            _options.Client.ConnectTimeout = value;
+        else if (name.Equals("net_messagetimeout", StringComparison.OrdinalIgnoreCase))
+            _options.Client.Timeout = value;
+        else if (name.Equals("cl_nettimesyncboundmode", StringComparison.OrdinalIgnoreCase))
+            Clock.BoundMode = (int)value;
+        else if (name.Equals("cl_nettimesyncfactor", StringComparison.OrdinalIgnoreCase))
+            Clock.SyncFactor = value;
+        else if (name.Equals("cl_nettimesyncboundtolerance", StringComparison.OrdinalIgnoreCase))
+            Clock.BoundTolerance = value;
+        else if (name.Equals("cl_nolerp", StringComparison.OrdinalIgnoreCase))
+            State.NoLerp = value != 0;
+        else if (name.Equals("cl_lerpexcess", StringComparison.OrdinalIgnoreCase))
+            Clock.LerpExcess = State.LerpExcess = Math.Max(0f, value);
+        else if (name.Equals("cl_movement", StringComparison.OrdinalIgnoreCase))
+            State.MovementEnabled = _options.PredictMovement = value != 0;
+        else if (name.Equals("cl_movement_replay", StringComparison.OrdinalIgnoreCase))
+            State.MovementReplayEnabled = value != 0;
+        else if (name.Equals("cl_movement_minping", StringComparison.OrdinalIgnoreCase))
+            State.MovementMinPing = Math.Max(0f, value);
+        else if (name.Equals("cl_movement_track_canjump", StringComparison.OrdinalIgnoreCase))
+            State.MovementTrackCanJump = value != 0;
+        else if (name.Equals("crypto_aeslevel", StringComparison.OrdinalIgnoreCase))
+            _options.Client.Crypto.AesLevel = Math.Clamp((int)value, 0, 3);
+    }
+
+    private static string SanitizeUserinfoValue(string raw, bool allowSemicolon = true)
+    {
+        if (string.IsNullOrEmpty(raw)) return "";
+        StringBuilder sb = new(Math.Min(raw.Length, 128));
+        for (int i = 0; i < raw.Length && sb.Length < 128; i++)
+        {
+            char c = raw[i];
+            if (c < ' ' || c is '"' or '\r' or '\n') continue;
+            if (!allowSemicolon && c == ';') continue;
+            sb.Append(c);
+        }
+        return sb.ToString();
     }
 
     public void Dispose()
     {
         if (_disposed) return;
         _disposed = true;
-        _services.CvarChanged -= UpdateNetworkTimeout;
+        _services.CvarChanged -= UpdateEngineCvar;
         CloseDemo();
         UnloadProgram();
         Console.Detach();
@@ -421,23 +612,14 @@ public sealed class LegacyClientSession : IDisposable
         _demo = null;
     }
 
-    // CL_UpdateMoveVars: Xonotic publishes its physics settings as stats; the two that matter to the
-    // connection itself are how long a server tick is and how fast its clock runs.
+    // CL_UpdateMoveVars: populates full movement physics constants (either from STAT_MOVEVARS_* or
+    // cl_movement_* cvars) and updates clock tick rate, timescale, and gravity.
     private void UpdateMoveVars()
     {
-        int rawTicRate = State.Stats[StatMoveVarsTicRate];
-        if (rawTicRate != 0)
-        {
-            float ticRate = BitConverter.Int32BitsToSingle(rawTicRate), timeScale = BitConverter.Int32BitsToSingle(State.Stats[StatMoveVarsTimeScale]);
-            Client.MoveVarsTicRate = Clock.TicRate = float.IsFinite(ticRate) && ticRate > 0 ? ticRate : 0;
-            Clock.TimeScale = float.IsFinite(timeScale) && timeScale > 0 ? timeScale : 1;
-        }
-        else
-        {
-            // "no guessing, unavailable ticrate triggers better fallbacks"
-            Client.MoveVarsTicRate = Clock.TicRate = 0;
-            Clock.TimeScale = 1;
-        }
+        Movement.UpdateMoveVars(State, _services);
+        Client.MoveVarsTicRate = Clock.TicRate = Movement.MoveVars.TicRate;
+        Clock.TimeScale = Movement.MoveVars.TimeScale;
+        if (Movement.MoveVars.Gravity > 0f) State.Gravity = Movement.MoveVars.Gravity;
     }
 
     // After every server message: a new level unloads the old program; the level's own is loaded
@@ -588,12 +770,14 @@ public sealed class LegacyClientSession : IDisposable
         private readonly LegacyClientSession _s;
         public Sink(LegacyClientSession session) => _s = session;
 
-        // CL_NetworkTimeReceived: the handler has stored the stamp; the clock decides what time it is.
-        public void OnTime(float time)
+        // CL_NetworkTimeReceived is run directly by CsqcMessageHandler via Handler.Clock so
+        // CSQC_UpdateNetworkTimes and svc_csqcentities see the exact clamped timestamps immediately.
+        public void OnTime(float time) { }
+
+        public void OnSignonNum(int stage)
         {
-            bool signedOn = _s.State.Signon >= DpProtocol.Signons;
-            _s.Clock.NetworkTimeReceived(time, signedOn);
-            _s.State.Time = _s.Clock.Time;
+            if (stage == 1) _s.SyncSentUserinfoFromSignon();
+            _s.EngineMessages?.OnSignonNum(stage);
         }
 
         public void OnEntityFrame(in DpEntityFrame frame, DpEntityTable entities)

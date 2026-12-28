@@ -35,8 +35,9 @@ ran it and drew the speedometer, which followed the player's speed. On the next 
 or download again. Refusing, running with `cl_allow_mods 0`, a mod that hangs, and a mod the server
 requires were all tried too; section 12 of the modding spec lists what was seen and what was not.
 
-Not yet done: mounting a mod's own asset packs (until then a mod can only use pictures and sounds the base
-game already has), a server half for a mod to talk to (the message channel exists and is tested, but no
+Not yet done: connecting a mod's own asset packs to the game (they are checked and mounted by the mod
+library, but the game does not look in them yet, so a mod can only use pictures and sounds the base game
+already has), a server half for a mod to talk to (the message channel exists and is tested, but no
 game code sends on it), any platform other than Windows x64, and a release build. The sandbox stays off in
 the client (`cl_allow_mods 0`) until the checklist in the modding spec is complete.
 

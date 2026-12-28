@@ -35,7 +35,7 @@ public partial class DialogTermsOfService : MenuScreen, IQcDialog
 
         string subtitle = MenuState.Cvars.GetFloat("_termsofservice_accepted") > 0f
             ? "Terms of Service have been updated. Please read them before continuing:"
-            : "Welcome to Xonotic! Please read the following Terms of Service:";
+            : Localization.TrOurs("Welcome to Xonotic! Please read the following Terms of Service:");
 
         me.TR();
             me.TD(1, 5, new QcTextLabel(subtitle) { AllowWrap = true });

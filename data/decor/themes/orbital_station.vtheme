@@ -409,11 +409,276 @@ theme "orbital_station" {
     }
   }
 
+  variant "signal" {
+    display_name "Signal Orange"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.02
+      brightness 1.099
+    }
+    dirt_bias 0.2
+    wear_bias 0.25
+    greenery_bias 0.05
+    light_warmth -0.2
+    brightness 1.12
+    sun_color 1.001 1.02 1.076
+    sun_direction 0.55 -0.28 0.79
+    ambient_color 0.138 0.149 0.167
+    fog_color 0.06 0.09 0.14
+    fog_density 0.00018
+    sky "textures/skies/extragalactic_planets"
+    paint "habitat" {
+      wall 0.2 0.225 0.25
+      dado 0.03 0.07 0.16
+      frame 0.5 0.51 0.52
+      metal 0.42 0.44 0.46
+      accent 0.03 0.26 0.62
+      light 0.88 0.98 1.16
+      floor 0.1 0.108 0.12
+      tile 0.06 0.07 0.095
+    }
+    paint "reactor" {
+      wall 0.55 0.56 0.54
+      dado 0.06 0.066 0.075
+      frame 0.14 0.145 0.155
+      metal 0.42 0.44 0.46
+      accent 0.78 0.5 0.02
+      light 0.98 1 1.02
+      floor 0.14 0.145 0.15
+      tile 0.2 0.2 0.195
+    }
+    paint "ring" {
+      wall 0.6 0.61 0.61
+      dado 0.42 0.12 0.015
+      frame 0.11 0.12 0.135
+      metal 0.42 0.44 0.46
+      accent 0.8 0.24 0.015
+      light 0.97 1 1.05
+      floor 0.16 0.17 0.185
+      tile 0.09 0.097 0.11
+    }
+  }
+
+  variant "graphite" {
+    display_name "Graphite"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.02
+      brightness 1.099
+    }
+    dirt_bias 0.2
+    wear_bias 0.25
+    greenery_bias 0.05
+    light_warmth -0.2
+    brightness 1.12
+    sun_color 1.001 1.02 1.076
+    sun_direction 0.55 -0.28 0.79
+    ambient_color 0.138 0.149 0.167
+    fog_color 0.06 0.09 0.14
+    fog_density 0.00018
+    sky "textures/skies/extragalactic_planets"
+    paint "habitat" {
+      wall 0.2 0.208 0.22
+      dado 0.03 0.032 0.036
+      frame 0.42 0.43 0.44
+      metal 0.5 0.51 0.53
+      accent 0.62 0.62 0.6
+      light 0.9 0.97 1.1
+      floor 0.06 0.063 0.07
+      tile 0.1 0.104 0.112
+    }
+    paint "reactor" {
+      wall 0.44 0.45 0.46
+      dado 0.045 0.048 0.054
+      frame 0.07 0.074 0.08
+      metal 0.42 0.43 0.45
+      accent 0.75 0.32 0.02
+      light 0.97 0.99 1.02
+      floor 0.16 0.165 0.172
+      tile 0.06 0.062 0.067
+    }
+    paint "ring" {
+      wall 0.095 0.1 0.108
+      dado 0.028 0.03 0.034
+      frame 0.5 0.51 0.52
+      metal 0.42 0.43 0.45
+      accent 0.75 0.32 0.02
+      light 0.95 0.98 1.04
+      floor 0.085 0.09 0.098
+      tile 0.13 0.135 0.143
+    }
+  }
+
+  variant "ultramarine" {
+    display_name "Ultramarine"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.02
+      brightness 1.099
+    }
+    dirt_bias 0.2
+    wear_bias 0.25
+    greenery_bias 0.05
+    light_warmth -0.2
+    brightness 1.12
+    sun_color 1.001 1.02 1.076
+    sun_direction 0.55 -0.28 0.79
+    ambient_color 0.138 0.149 0.167
+    fog_color 0.06 0.09 0.14
+    fog_density 0.00018
+    sky "textures/skies/extragalactic_planets"
+    paint "habitat" {
+      wall 0.16 0.25 0.4
+      dado 0.03 0.036 0.05
+      frame 0.56 0.56 0.54
+      metal 0.5 0.5 0.5
+      accent 0.6 0.12 0.03
+      light 0.86 0.96 1.16
+      floor 0.15 0.17 0.2
+      tile 0.07 0.085 0.11
+    }
+    paint "reactor" {
+      wall 0.56 0.56 0.54
+      dado 0.04 0.07 0.2
+      frame 0.4 0.41 0.42
+      metal 0.6 0.4 0.16
+      accent 0.03 0.1 0.42
+      light 0.96 1 1.06
+      floor 0.32 0.33 0.34
+      tile 0.06 0.085 0.18
+    }
+    paint "ring" {
+      wall 0.07 0.115 0.34
+      dado 0.02 0.028 0.075
+      frame 0.6 0.59 0.55
+      metal 0.7 0.42 0.12
+      accent 0.62 0.4 0.1
+      light 0.92 0.97 1.1
+      floor 0.34 0.34 0.34
+      tile 0.045 0.06 0.14
+    }
+  }
+
+  variant "ink" {
+    display_name "Alabaster and Ink"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.02
+      brightness 1.099
+    }
+    dirt_bias 0.2
+    wear_bias 0.25
+    greenery_bias 0.05
+    light_warmth -0.2
+    brightness 1.12
+    sun_color 1.001 1.02 1.076
+    sun_direction 0.55 -0.28 0.79
+    ambient_color 0.138 0.149 0.167
+    fog_color 0.06 0.09 0.14
+    fog_density 0.00018
+    sky "textures/skies/extragalactic_planets"
+    paint "habitat" {
+      wall 0.36 0.355 0.345
+      dado 0.05 0.05 0.052
+      frame 0.62 0.61 0.59
+      metal 0.4 0.4 0.41
+      accent 0.46 0.03 0.02
+      light 1 1 1
+      floor 0.2 0.198 0.195
+      tile 0.09 0.09 0.092
+    }
+    paint "reactor" {
+      wall 0.05 0.051 0.055
+      dado 0.018 0.018 0.02
+      frame 0.6 0.59 0.57
+      metal 0.5 0.5 0.51
+      accent 0.6 0.59 0.56
+      light 1 1 1.02
+      floor 0.34 0.335 0.325
+      tile 0.04 0.04 0.043
+    }
+    paint "ring" {
+      wall 0.66 0.65 0.63
+      dado 0.03 0.03 0.032
+      frame 0.56 0.55 0.53
+      metal 0.4 0.4 0.41
+      accent 0.5 0.02 0.015
+      light 1 1 1
+      floor 0.44 0.43 0.415
+      tile 0.03 0.03 0.033
+    }
+  }
+
+  variant "lagoon_sand" {
+    display_name "Lagoon and Sand"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.02
+      brightness 1.099
+    }
+    dirt_bias 0.2
+    wear_bias 0.25
+    greenery_bias 0.05
+    light_warmth -0.2
+    brightness 1.12
+    sun_color 1.001 1.02 1.076
+    sun_direction 0.55 -0.28 0.79
+    ambient_color 0.138 0.149 0.167
+    fog_color 0.06 0.09 0.14
+    fog_density 0.00018
+    sky "textures/skies/extragalactic_planets"
+    paint "habitat" {
+      wall 0.06 0.16 0.24
+      dado 0.02 0.036 0.056
+      frame 0.5 0.52 0.5
+      metal 0.42 0.3 0.16
+      accent 0.2 0.6 0.52
+      light 0.8 0.98 1.16
+      floor 0.14 0.16 0.18
+      tile 0.05 0.075 0.1
+    }
+    paint "reactor" {
+      wall 0.6 0.55 0.43
+      dado 0.03 0.15 0.18
+      frame 0.5 0.5 0.45
+      metal 0.5 0.3 0.1
+      accent 0.04 0.32 0.36
+      light 1 1.02 0.98
+      floor 0.36 0.34 0.28
+      tile 0.13 0.22 0.23
+    }
+    paint "ring" {
+      wall 0.16 0.42 0.42
+      dado 0.02 0.1 0.125
+      frame 0.6 0.58 0.5
+      metal 0.5 0.3 0.1
+      accent 0.66 0.3 0.1
+      light 0.94 1.03 1.04
+      floor 0.4 0.37 0.3
+      tile 0.1 0.2 0.21
+    }
+  }
+
   ground {
     rock 0.215 0.205 0.215
     soil 0.3 0.285 0.285
     cover 0.55
     grain 0.22
+  }
+
+  water {
+    body 0.014 0.09 0.17
+    clarity 1.6
   }
 
   district "ring" {

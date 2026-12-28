@@ -104,9 +104,44 @@ public static class SpawnSystem
 
     // player model (QC FixPlayermodel → setplayermodel; server/client.qc). sv_defaultplayermodel is the universal
     // default; sv_defaultplayerskin the skin. DefaultPlayerModel is the hardcoded fallback (xonotic-server.cfg:105).
+
+    /// <summary>Start of the path of an exported Forge pack. Built-in characters: <see cref="ForgeModels"/>.</summary>
+    public const string ForgePrefix = ForgeModels.PackPrefix;
+
+    /// <summary>Whether this is a Player Forge model: a built-in character or an exported pack.</summary>
+    public static bool IsForgeModel(string? model) => ForgeModels.IsBuiltin(model) || ForgeModels.IsPack(model);
+
+    /// <summary>Whether this is a Player Forge character that every copy of the game has.</summary>
+    public static bool IsBuiltinForgeModel(string? model) => ForgeModels.IsBuiltin(model);
+
+    /// <summary>Only a validated model name crosses the wire. ServerEntities.SetModel keeps the player hull.</summary>
+    public static void ApplyPlayerModel(Player p)
+    {
+        bool forceDefault = CvarBool("sv_defaultcharacter", false);
+        bool customForge = !forceDefault && IsForgeModel(p.ForgeModel);
+        string model;
+        if (customForge)
+            model = p.ForgeModel;
+        else if (!forceDefault && !string.IsNullOrEmpty(p.DesiredPlayerModel))
+            model = p.DesiredPlayerModel;
+        else
+            model = CvarStr(CvarDefaultPlayerModel);
+
+        if (string.IsNullOrEmpty(model)) model = DefaultPlayerModel;
+        if (Api.Services is not null) Api.Entities.SetModel(p, model);
+        else p.Model = model;
+
+        if (IsForgeModel(model))
+            p.Skin = 0; // they have only one
+        else if (!forceDefault && p.DesiredPlayerSkin >= 0)
+            p.Skin = p.DesiredPlayerSkin;
+        else
+            p.Skin = Cvar(CvarDefaultPlayerSkin, 0f);
+    }
+
     private const string CvarDefaultPlayerModel = "sv_defaultplayermodel";
     private const string CvarDefaultPlayerSkin  = "sv_defaultplayerskin";
-    public  const string DefaultPlayerModel     = "models/player/erebus.iqm";
+    public  const string DefaultPlayerModel     = ForgeModels.Default;
 
     // random-start-weapons + start_items (QC server/world.qc; defaults make these no-ops in stock DM).
     private const string CvarRandomStartCount    = "g_random_start_weapons_count"; // 0
@@ -1027,6 +1062,11 @@ public static class SpawnSystem
         // wipes score progress. Restores the QC semantics the scores-table port enables.
         p.FragsStatus = Player.FragsPlayer;
 
+        // QC CL_SpawnWeaponentity / PutPlayerInServer: a fresh weapon entity and fresh magazines.
+        // Cancel the old slot's pending thinks before assigning the new starting weapon.
+        Hook.RemoveGrapplingHooks(p);
+        p.ResetWeaponSlots();
+
         // --- starting loadout (QC PutPlayerInServer: warmup vs non-warmup branch) ---
         if (warmup)
             ApplyWarmupLoadout(p);
@@ -1060,6 +1100,8 @@ public static class SpawnSystem
         // Playermodel lean (QC lean_players PutClientInServer: leanangle_damage_force = '0 0 0'): a fresh
         // spawn stands straight — clear the networked offset and the working state (the velocity tracker
         // seeds at rest so the first tick reads zero acceleration, not a spawn-teleport spike).
+        p.ClearRagdoll();
+        p.LiveKnown = false;
         p.LeanAngles = Vector3.Zero;
         p.LeanAvgVel = Vector3.Zero;
         p.LeanDmgLoc = Vector3.Zero;
@@ -1179,19 +1221,7 @@ public static class SpawnSystem
 
         // --- player model (QC PutPlayerInServer: this.model = ""; FixPlayermodel(this) → setplayermodel;
         //     server/client.qc:720-721 / :241-248) ---
-        // sv_defaultplayermodel is the universal default ("models/player/erebus.iqm"). With sv_defaultcharacter 0
-        // (stock) the model is really the client's own `playermodel` cvar, which isn't plumbed client→server yet —
-        // so every player AND bot resolves to the same default for now (a faithful stand-in; QC also falls back to
-        // erebus.iqm for an empty/invalid choice). The model is networked by NAME (NetEntityState.Model) so the
-        // client loads the skeletal IQM. The hull set by SetSize above is unchanged (a Player keeps its mins/maxs).
-        string playerModel = CvarStr(CvarDefaultPlayerModel);
-        if (string.IsNullOrEmpty(playerModel))
-            playerModel = DefaultPlayerModel;
-        if (Api.Services is not null)
-            Api.Entities.SetModel(p, playerModel);
-        else
-            p.Model = playerModel;
-        p.Skin = Cvar(CvarDefaultPlayerSkin, 0f);
+        ApplyPlayerModel(p);
 
         // NOTE (client/networking): weapon view entities (CL_SpawnWeaponentity), SpawnEvent networking, the bot
         // aim reset and fixangle/v_angle are client-render / bot-AI concerns handled by the renderer and bot
@@ -1292,6 +1322,9 @@ public static class SpawnSystem
         p.SpawnPointTarg = null;
         p.Think = null;
         p.NextThink = 0f;
+
+        Hook.RemoveGrapplingHooks(p);
+        p.ResetWeaponSlots();
 
         StartLoadout start = cfg.Loadout;
         p.MaxHealth = start.Health;
@@ -1428,9 +1461,18 @@ public static class SpawnSystem
 
     private static string ResolveWeaponArena() => MutatorHooks.FireSetWeaponArena(CvarStr("g_weaponarena"));
 
-    internal static bool WeaponArenaActive() => IsWeaponArena(ResolveWeaponArena());
+    /// <summary>Whether an effective weapon arena (via <c>g_weaponarena</c> or a gametype's SetWeaponArena hook) is active.</summary>
+    public static bool WeaponArenaActive() => IsWeaponArena(ResolveWeaponArena());
 
-    private static bool IsWeaponArena(string arena) => !string.IsNullOrEmpty(arena) && arena is not ("0" or "off");
+    /// <summary>Whether a raw <c>g_weaponarena</c> string enables weapon arena (non-empty and not <c>"0"</c>/<c>"off"</c>).</summary>
+    public static bool IsWeaponArena(string? arena)
+    {
+        if (string.IsNullOrWhiteSpace(arena))
+            return false;
+        string trimmed = arena.Trim();
+        return !trimmed.Equals("0", System.StringComparison.OrdinalIgnoreCase)
+            && !trimmed.Equals("off", System.StringComparison.OrdinalIgnoreCase);
+    }
 
     /// <summary>
     /// Port of the <c>g_weaponarena</c> string → weapon-set expansion in <c>readplayerstartcvars()</c>

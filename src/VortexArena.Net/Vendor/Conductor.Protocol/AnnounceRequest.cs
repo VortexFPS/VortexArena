@@ -14,6 +14,18 @@ public sealed record AnnounceRequest
     public required int Port { get; init; }
     public string? AddressOverride { get; init; }
 
+    /// <summary>The UDP port that answers <c>getinfo</c>, when it is not <see cref="Port"/>. Optional,
+    /// and additive to a frozen v1 under §9: absent means the game port answers, which is what every
+    /// master and server before this field assumed.
+    ///
+    /// Vortex Arena needs it because its game socket is ENet, which drops the raw out-of-band datagrams
+    /// a classic <c>getinfo</c> is, so the responder binds a port next to the game port instead. Without
+    /// this field the challenge goes to a socket that cannot answer, and the server is never listed.
+    ///
+    /// Grants nothing new. The challenge already goes wherever the announce says (an override can name
+    /// any address and port), and this only moves the probe to another port on the same address.</summary>
+    public int? QueryPort { get; init; }
+
     public required string Hostname { get; init; }
     public required string Map { get; init; }
     public required string Gametype { get; init; }

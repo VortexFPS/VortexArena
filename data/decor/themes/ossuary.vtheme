@@ -1,0 +1,1021 @@
+// vtheme 1
+theme "ossuary" {
+  display_name "Ossuary"
+  version 1
+  category Gothic
+  asset_source ShippedOnly
+  description "Pale bone and black stone, with stacked skulls in arched niches and candlelight."
+  tags "bone" "crypt" "skulls" "gothic" "candles" "catacomb"
+
+  gameplay_keep {
+    keep_collision true
+    keep_items true
+    keep_custom_textures false
+    keep_custom_lights false
+  }
+
+  materials {
+    role Floor {
+      base_texture "textures/stein1x/floor/floor_tile01"
+      tex_scale 1
+      grade {
+        tint 1.037 0.995 0.944
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.808
+      }
+      layer {
+        texture "textures/terrain01x/ground/mud01"
+        channel Dirt
+        blend Vertex
+        strength 0.34
+        contrast 1.25
+        scale 1.6
+        height_min 0
+        height_max 0
+        grade {
+          tint 0.76 0.68 0.56
+          hue_shift 0
+          saturation 0.85
+          contrast 1.1
+          brightness 0.86
+        }
+      }
+    }
+    role FloorTrim {
+      base_texture "textures/stein1x/base/base_marble"
+      tex_scale 1
+      grade {
+        tint 1.057 0.996 0.875
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 1.012
+      }
+    }
+    role WallLower {
+      base_texture "textures/stein1x/wall/wall_cement06"
+      tex_scale 1
+      grade {
+        tint 1.075 0.988 0.9
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.678
+      }
+      layer {
+        texture "textures/terrain01x/ground/mud01"
+        channel Dirt
+        blend Vertex
+        strength 0.44
+        contrast 1.3
+        scale 1.5
+        height_min 0
+        height_max 48
+        grade {
+          tint 0.72 0.64 0.54
+          hue_shift 0
+          saturation 0.86
+          contrast 1.1
+          brightness 0.84
+        }
+      }
+    }
+    role WallMain {
+      base_texture "textures/stein1x/wall/wall_cement01"
+      tex_scale 1
+      grade {
+        tint 1.065 0.994 0.864
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 1.08
+      }
+      layer {
+        texture "textures/stein1x/base/base_cracks"
+        channel Wear
+        blend Vertex
+        strength 0.36
+        contrast 1.3
+        scale 1.4
+        height_min 0
+        height_max 0
+        grade {
+          tint 0.88 0.82 0.72
+          hue_shift 0
+          saturation 0.85
+          contrast 1.16
+          brightness 0.9
+        }
+      }
+    }
+    role WallUpper {
+      base_texture "textures/stein1x/wall/wall_cement05"
+      tex_scale 1
+      grade {
+        tint 1.065 0.994 0.864
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 1.08
+      }
+    }
+    role Ceiling {
+      base_texture "textures/stein1x/base/base_crete01"
+      tex_scale 1
+      grade {
+        tint 1.065 0.994 0.864
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 1.08
+      }
+    }
+    role Pillar {
+      base_texture "textures/stein1x/wall/wall_cement06"
+      tex_scale 1
+      grade {
+        tint 1.056 0.995 0.884
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 1.127
+      }
+      layer {
+        texture "textures/stein1x/base/base_cracks"
+        channel Wear
+        blend Vertex
+        strength 0.3
+        contrast 1.3
+        scale 1.5
+        height_min 0
+        height_max 128
+        grade {
+          tint 0.86 0.8 0.72
+          hue_shift 0
+          saturation 0.85
+          contrast 1.14
+          brightness 0.9
+        }
+      }
+    }
+    role Arch {
+      base_texture "textures/stein1x/wall/wall_cement03"
+      tex_scale 1
+      grade {
+        tint 1.056 0.995 0.884
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 1.127
+      }
+    }
+    role StairTread {
+      base_texture "textures/stein1x/base/base_marble"
+      tex_scale 1.15
+      grade {
+        tint 1.037 0.995 0.944
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.808
+      }
+    }
+    role StairRiser {
+      base_texture "textures/stein1x/base/base_cement01"
+      tex_scale 1
+      grade {
+        tint 1.057 0.996 0.875
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 1.012
+      }
+    }
+    role Ramp {
+      base_texture "textures/narmorx/floor/pavement"
+      tex_scale 1
+      grade {
+        tint 1.037 0.995 0.944
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.808
+      }
+    }
+    role DoorFrame {
+      base_texture "textures/stein1x/trim/trim_cement01"
+      tex_scale 1
+      grade {
+        tint 1.056 0.995 0.884
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 1.127
+      }
+    }
+    role WindowFrame {
+      base_texture "textures/stein1x/trim/trim_cement01"
+      tex_scale 1
+      grade {
+        tint 1.056 0.995 0.884
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 1.127
+      }
+    }
+    role WindowGlass {
+      base_texture "textures/glassx/base/hexglass"
+      tex_scale 1
+      grade {
+        tint 1.059 0.994 0.887
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 1.2
+      }
+    }
+    role Trim {
+      base_texture "textures/stein1x/trim/trim_cement01"
+      tex_scale 1
+      grade {
+        tint 1.056 0.995 0.884
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 1.127
+      }
+    }
+    role MetalAccent {
+      base_texture "textures/exx/base/base_metal04"
+      tex_scale 1
+      grade {
+        tint 1.12 0.986 0.785
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.922
+      }
+    }
+    role Detail {
+      base_texture "textures/narmorx/wall/brick01_red"
+      tex_scale 1
+      grade {
+        tint 1.4 0.631 0.571
+        hue_shift 0
+        saturation 0.55
+        contrast 1.04
+        brightness 0.756
+      }
+    }
+  }
+
+  variant "candlelit" {
+    display_name "Candlelit"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.02
+      brightness 1.06
+    }
+    dirt_bias 0.9
+    wear_bias 0.8
+    greenery_bias 0.1
+    light_warmth 0.4
+    brightness 1.06
+    sun_color 0.95 0.84 0.72
+    sun_direction 0.46 -0.36 0.81
+    ambient_color 0.22 0.2 0.19
+    fog_color 0.12 0.1 0.085
+    fog_density 0.0006
+    sky "textures/skies/polluted_earth"
+  }
+
+  variant "moonlit" {
+    display_name "Moonlit"
+    grade {
+      tint 0.84 0.9 1.06
+      hue_shift 0
+      saturation 0.92
+      contrast 1.05
+      brightness 0.96
+    }
+    dirt_bias 0.9
+    wear_bias 0.9
+    greenery_bias 1
+    light_warmth -0.4
+    brightness 0.92
+    sun_color 0.58 0.68 0.92
+    sun_direction 0.4 0.36 0.82
+    ambient_color 0.18 0.195 0.24
+    fog_color 0.05 0.07 0.12
+    fog_density 0.0005
+    sky "textures/skies/purple_nebulae"
+  }
+
+  variant "worn" {
+    display_name "Worn"
+    grade {
+      tint 0.98 0.95 0.9
+      hue_shift 0
+      saturation 0.84
+      contrast 1.08
+      brightness 0.94
+    }
+    dirt_bias 1.9
+    wear_bias 2.1
+    greenery_bias 0.9
+    light_warmth 0.1
+    brightness 0.94
+    sun_color 0.96 0.88 0.78
+    sun_direction 0.49 -0.39 0.78
+    ambient_color 0.2 0.19 0.185
+    fog_color 0.13 0.12 0.1
+    fog_density 0.0006
+    sky "textures/skies/polluted_earth"
+  }
+
+  variant "ink" {
+    display_name "Alabaster and Ink"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.02
+      brightness 1.06
+    }
+    dirt_bias 0.9
+    wear_bias 0.8
+    greenery_bias 0.1
+    light_warmth 0.4
+    brightness 1.06
+    sun_color 0.95 0.84 0.72
+    sun_direction 0.46 -0.36 0.81
+    ambient_color 0.22 0.2 0.19
+    fog_color 0.12 0.1 0.085
+    fog_density 0.0006
+    sky "textures/skies/polluted_earth"
+    paint "bone_nave" {
+      wall 0.66 0.65 0.63
+      dado 0.03 0.03 0.032
+      frame 0.56 0.55 0.53
+      metal 0.4 0.4 0.41
+      accent 0.5 0.02 0.015
+      light 1 1 1
+      floor 0.44 0.43 0.415
+      tile 0.03 0.03 0.033
+    }
+    paint "charnel" {
+      wall 0.05 0.051 0.055
+      dado 0.018 0.018 0.02
+      frame 0.6 0.59 0.57
+      metal 0.5 0.5 0.51
+      accent 0.6 0.59 0.56
+      light 1 1 1.02
+      floor 0.34 0.335 0.325
+      tile 0.04 0.04 0.043
+    }
+    paint "reliquary" {
+      wall 0.36 0.355 0.345
+      dado 0.05 0.05 0.052
+      frame 0.62 0.61 0.59
+      metal 0.4 0.4 0.41
+      accent 0.46 0.03 0.02
+      light 1 1 1
+      floor 0.2 0.198 0.195
+      tile 0.09 0.09 0.092
+    }
+  }
+
+  variant "ember_ash" {
+    display_name "Ember and Ash"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.02
+      brightness 1.06
+    }
+    dirt_bias 0.9
+    wear_bias 0.8
+    greenery_bias 0.1
+    light_warmth 0.4
+    brightness 1.06
+    sun_color 0.95 0.84 0.72
+    sun_direction 0.46 -0.36 0.81
+    ambient_color 0.22 0.2 0.19
+    fog_color 0.12 0.1 0.085
+    fog_density 0.0006
+    sky "textures/skies/polluted_earth"
+    paint "bone_nave" {
+      wall 0.19 0.16 0.145
+      dado 0.035 0.029 0.027
+      frame 0.09 0.08 0.076
+      metal 0.42 0.2 0.06
+      accent 0.75 0.2 0.015
+      light 1.04 0.85 0.62
+      floor 0.095 0.084 0.08
+      tile 0.062 0.055 0.053
+    }
+    paint "charnel" {
+      wall 0.36 0.135 0.05
+      dado 0.042 0.03 0.027
+      frame 0.12 0.105 0.1
+      metal 0.46 0.22 0.06
+      accent 0.78 0.36 0.03
+      light 1.02 0.86 0.66
+      floor 0.13 0.11 0.1
+      tile 0.07 0.052 0.046
+    }
+    paint "reliquary" {
+      wall 0.4 0.345 0.29
+      dado 0.05 0.04 0.037
+      frame 0.1 0.09 0.085
+      metal 0.44 0.23 0.08
+      accent 0.6 0.11 0.015
+      light 1.04 0.9 0.72
+      floor 0.2 0.175 0.155
+      tile 0.09 0.07 0.062
+    }
+  }
+
+  variant "rosso" {
+    display_name "Rosso"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.02
+      brightness 1.06
+    }
+    dirt_bias 0.9
+    wear_bias 0.8
+    greenery_bias 0.1
+    light_warmth 0.4
+    brightness 1.06
+    sun_color 0.95 0.84 0.72
+    sun_direction 0.46 -0.36 0.81
+    ambient_color 0.22 0.2 0.19
+    fog_color 0.12 0.1 0.085
+    fog_density 0.0006
+    sky "textures/skies/polluted_earth"
+    paint "bone_nave" {
+      wall 0.34 0.034 0.024
+      dado 0.05 0.026 0.024
+      frame 0.55 0.48 0.37
+      metal 0.6 0.33 0.08
+      accent 0.6 0.36 0.07
+      light 1.02 0.92 0.77
+      floor 0.26 0.21 0.155
+      tile 0.1 0.028 0.022
+    }
+    paint "charnel" {
+      wall 0.55 0.46 0.33
+      dado 0.19 0.026 0.018
+      frame 0.46 0.4 0.31
+      metal 0.56 0.32 0.09
+      accent 0.38 0.03 0.02
+      light 1.04 0.94 0.79
+      floor 0.31 0.26 0.19
+      tile 0.13 0.045 0.035
+    }
+    paint "reliquary" {
+      wall 0.21 0.1 0.075
+      dado 0.036 0.03 0.03
+      frame 0.4 0.35 0.28
+      metal 0.5 0.29 0.09
+      accent 0.55 0.07 0.02
+      light 0.98 0.87 0.72
+      floor 0.13 0.115 0.105
+      tile 0.08 0.04 0.034
+    }
+  }
+
+  variant "patina" {
+    display_name "Patina"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.02
+      brightness 1.06
+    }
+    dirt_bias 0.9
+    wear_bias 0.8
+    greenery_bias 0.1
+    light_warmth 0.4
+    brightness 1.06
+    sun_color 0.95 0.84 0.72
+    sun_direction 0.46 -0.36 0.81
+    ambient_color 0.22 0.2 0.19
+    fog_color 0.12 0.1 0.085
+    fog_density 0.0006
+    sky "textures/skies/polluted_earth"
+    paint "bone_nave" {
+      wall 0.42 0.42 0.36
+      dado 0.04 0.14 0.115
+      frame 0.12 0.2 0.17
+      metal 0.1 0.3 0.24
+      accent 0.5 0.25 0.05
+      light 0.98 1.02 0.92
+      floor 0.22 0.215 0.19
+      tile 0.1 0.135 0.12
+    }
+    paint "charnel" {
+      wall 0.13 0.29 0.24
+      dado 0.03 0.06 0.052
+      frame 0.46 0.44 0.37
+      metal 0.48 0.26 0.08
+      accent 0.6 0.3 0.05
+      light 0.95 1.04 0.92
+      floor 0.2 0.2 0.18
+      tile 0.07 0.12 0.1
+    }
+    paint "reliquary" {
+      wall 0.3 0.23 0.155
+      dado 0.045 0.05 0.042
+      frame 0.1 0.17 0.145
+      metal 0.44 0.24 0.08
+      accent 0.05 0.42 0.32
+      light 1.03 0.95 0.8
+      floor 0.15 0.14 0.12
+      tile 0.085 0.09 0.078
+    }
+  }
+
+  variant "ice_slate" {
+    display_name "Ice and Slate"
+    grade {
+      tint 1 1 1
+      hue_shift 0
+      saturation 1
+      contrast 1.02
+      brightness 1.06
+    }
+    dirt_bias 0.9
+    wear_bias 0.8
+    greenery_bias 0.1
+    light_warmth 0.4
+    brightness 1.06
+    sun_color 0.95 0.84 0.72
+    sun_direction 0.46 -0.36 0.81
+    ambient_color 0.22 0.2 0.19
+    fog_color 0.12 0.1 0.085
+    fog_density 0.0006
+    sky "textures/skies/polluted_earth"
+    paint "bone_nave" {
+      wall 0.5 0.55 0.58
+      dado 0.05 0.085 0.13
+      frame 0.2 0.24 0.28
+      metal 0.42 0.46 0.5
+      accent 0.03 0.3 0.5
+      light 0.88 1 1.14
+      floor 0.2 0.23 0.26
+      tile 0.12 0.15 0.185
+    }
+    paint "charnel" {
+      wall 0.2 0.32 0.4
+      dado 0.03 0.055 0.085
+      frame 0.52 0.56 0.58
+      metal 0.4 0.45 0.5
+      accent 0.1 0.5 0.58
+      light 0.82 1 1.18
+      floor 0.3 0.34 0.37
+      tile 0.1 0.15 0.19
+    }
+    paint "reliquary" {
+      wall 0.34 0.38 0.41
+      dado 0.045 0.055 0.07
+      frame 0.14 0.165 0.19
+      metal 0.46 0.48 0.5
+      accent 0.62 0.2 0.03
+      light 0.93 1 1.08
+      floor 0.14 0.155 0.175
+      tile 0.085 0.1 0.12
+    }
+  }
+
+  ground {
+    rock 0.24 0.215 0.18
+    soil 0.17 0.145 0.115
+    cover 0.45
+    grain 0.55
+  }
+
+  water {
+    body 0.03 0.05 0.045
+    clarity 0.7
+  }
+
+  craft {
+    like "cathedral"
+    lamps "cathedral"
+    crest "niche_wall"
+    walls Travertine
+    floors Slate
+  }
+
+  district "bone_nave" {
+    display_name "Bone Nave"
+    wall 0.52 0.46 0.35
+    dado 0.05 0.043 0.036
+    frame 0.6 0.54 0.43
+    metal 0.3 0.24 0.15
+    accent 0.32 0.03 0.02
+    light 1.03 0.92 0.74
+    bays 1
+    motif 0
+    paving Checker
+    floor 0.14 0.13 0.118
+    tile 0.4 0.36 0.28
+    soffit Coffer
+  }
+
+  district "charnel" {
+    display_name "Charnel House"
+    wall 0.22 0.19 0.155
+    dado 0.032 0.028 0.026
+    frame 0.5 0.44 0.34
+    metal 0.36 0.2 0.07
+    accent 0.45 0.34 0.14
+    light 1.01 0.88 0.68
+    bays 1.1
+    motif 1
+    paving Flag
+    floor 0.11 0.1 0.09
+    tile 0.15 0.135 0.112
+    soffit Coffer
+  }
+
+  district "reliquary" {
+    display_name "Reliquary"
+    wall 0.13 0.04 0.045
+    dado 0.026 0.02 0.022
+    frame 0.54 0.48 0.37
+    metal 0.54 0.32 0.09
+    accent 0.5 0.42 0.28
+    light 1.03 0.91 0.74
+    bays 0.9
+    motif 2
+    paving Octagon
+    floor 0.2 0.175 0.145
+    tile 0.07 0.032 0.034
+    soffit Coffer
+  }
+
+  kit {
+    rule "ossuary_order_gothic" {
+      kind Module
+      target WallField
+      profile "order_gothic"
+      material_role Trim
+      secondary_role WallMain
+      relief_depth 6
+      width 192
+      height 52
+      spacing 0
+      min_span 0
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Shafts and pointed fields give every wall one order."
+    }
+    rule "ossuary_lancet" {
+      kind Module
+      target Panel
+      profile "lancet"
+      material_role Trim
+      secondary_role Detail
+      relief_depth 7.5
+      width 148
+      height 248
+      spacing 0
+      min_span 52
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.62
+      soft false
+      emits_light false
+      light_color 1 0.47 0.17
+      reason "Pointed blind tracery fills the tall panels."
+    }
+    rule "ossuary_reliquary" {
+      kind Module
+      target WallBay
+      profile "reliquary"
+      material_role Arch
+      secondary_role Trim
+      relief_depth 8
+      width 208
+      height 240
+      spacing 192
+      min_span 112
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.36
+      soft false
+      emits_light false
+      reason "Carved surround with fluted jambs frames the main bays."
+    }
+    rule "ossuary_skirting_heavy" {
+      kind Sweep
+      target WallFoot
+      profile "skirting_heavy"
+      material_role Trim
+      secondary_role WallLower
+      relief_depth 7
+      width 18
+      height 22
+      spacing 0
+      min_span 32
+      max_span 0
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "A heavy plinth grounds the walls."
+    }
+    rule "ossuary_trim_gothic" {
+      kind Sweep
+      target WallHead
+      profile "trim_gothic"
+      material_role Trim
+      secondary_role WallUpper
+      relief_depth 14
+      width 20
+      height 22
+      spacing 0
+      min_span 48
+      max_span 0
+      min_height 96
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "A carved string course runs level around the room."
+    }
+    rule "ossuary_pointed_arch" {
+      kind Module
+      target Doorway
+      profile "pointed_arch"
+      material_role Arch
+      secondary_role DoorFrame
+      relief_depth 8
+      width 96
+      height 128
+      spacing 0
+      min_span 48
+      max_span 320
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.85
+      soft false
+      emits_light false
+      reason "Pointed arches frame the passages."
+    }
+    rule "ossuary_window_tracery" {
+      kind Module
+      target Window
+      profile "window_tracery"
+      material_role WindowFrame
+      secondary_role Arch
+      relief_depth 7
+      width 96
+      height 128
+      spacing 0
+      min_span 48
+      max_span 320
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.9
+      soft false
+      emits_light false
+      reason "Tracery divides the windows."
+    }
+    rule "ossuary_stained_glass_pane" {
+      kind Module
+      target Window
+      profile "stained_glass_pane"
+      material_role WindowGlass
+      secondary_role WindowFrame
+      relief_depth 3
+      width 96
+      height 128
+      spacing 0
+      min_span 48
+      max_span 320
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.9
+      soft false
+      emits_light false
+      reason "Coloured glass fills the windows."
+    }
+    rule "ossuary_pillar_fluted_collar" {
+      kind Module
+      target Pillar
+      profile "pillar_fluted_collar"
+      material_role Trim
+      secondary_role Pillar
+      relief_depth 8
+      width 48
+      height 192
+      spacing 0
+      min_span 24
+      max_span 192
+      min_height 0
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Fluted collars dress the free-standing columns."
+    }
+    rule "ossuary_buttress_rib" {
+      kind Module
+      target WallBay
+      profile "buttress_rib"
+      material_role Pillar
+      secondary_role Trim
+      relief_depth 8
+      width 36
+      height 192
+      spacing 224
+      min_span 128
+      max_span 0
+      min_height 0
+      density_weight 0.95
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Buttresses divide the walls into even bays."
+    }
+    rule "ossuary_vault_rib" {
+      kind Module
+      target CeilingRib
+      profile "vault_rib"
+      material_role Arch
+      secondary_role Ceiling
+      relief_depth 20
+      width 192
+      height 30
+      spacing 192
+      min_span 128
+      max_span 0
+      min_height 128
+      density_weight 1
+      dial Detail
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Ribs carry the ceilings."
+    }
+    rule "ossuary_torch_sconce" {
+      kind LightFixture
+      target Pillar
+      profile "torch_sconce"
+      material_role MetalAccent
+      secondary_role Detail
+      relief_depth 10
+      width 12
+      height 24
+      spacing 192
+      min_span 64
+      max_span 0
+      min_height 80
+      density_weight 1
+      dial Detail
+      dial_sensitivity 0.8
+      soft false
+      emits_light true
+      light_color 1.071 0.92 0.696
+      light_intensity 1.35
+      light_radius 310
+      reason "Wall flames light the corridors."
+    }
+    rule "ossuary_brazier" {
+      kind LightFixture
+      target Alcove
+      profile "brazier"
+      material_role MetalAccent
+      secondary_role Detail
+      relief_depth 24
+      width 28
+      height 36
+      spacing 0
+      min_span 64
+      max_span 192
+      min_height 0
+      density_weight 0.85
+      dial Clutter
+      dial_sensitivity 0.9
+      soft false
+      emits_light true
+      light_color 1.071 0.92 0.696
+      light_intensity 1.6
+      light_radius 340
+      reason "Standing fires light the corners."
+    }
+    rule "ossuary_ceiling_pendant" {
+      kind LightFixture
+      target CeilingCenter
+      profile "ceiling_pendant"
+      material_role Detail
+      secondary_role MetalAccent
+      relief_depth 14
+      width 22
+      height 32
+      spacing 288
+      min_span 128
+      max_span 0
+      min_height 144
+      density_weight 0.8
+      dial Detail
+      dial_sensitivity 0.8
+      soft true
+      emits_light true
+      light_color 1.071 0.92 0.696
+      light_intensity 1.52
+      light_radius 373
+      reason "Hanging lamps light the middle of the rooms."
+    }
+    rule "ossuary_rune_tablet" {
+      kind Prop
+      target WallBay
+      profile "rune_tablet"
+      material_role Pillar
+      secondary_role Detail
+      relief_depth 6
+      width 32
+      height 44
+      spacing 256
+      min_span 96
+      max_span 0
+      min_height 36
+      density_weight 0.8
+      dial Clutter
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Carved tablets fill the niches."
+    }
+    rule "ossuary_spider_web" {
+      kind FoliageCluster
+      target WallHead
+      profile "spider_web"
+      material_role Detail
+      secondary_role WallUpper
+      relief_depth 8
+      width 125
+      height 112
+      spacing 224
+      min_span 96
+      max_span 0
+      min_height 112
+      density_weight 0.29
+      dial Greenery
+      dial_sensitivity 1.5
+      soft true
+      emits_light false
+      reason "Webs fill the high corners."
+    }
+    rule "ossuary_rubble_fan" {
+      kind Prop
+      target FloorMargin
+      profile "rubble_fan"
+      material_role Detail
+      secondary_role Floor
+      relief_depth 7
+      width 116
+      height 7
+      spacing 208
+      min_span 80
+      max_span 0
+      min_height 0
+      density_weight 0.8
+      dial Clutter
+      dial_sensitivity 1
+      soft false
+      emits_light false
+      reason "Broken stone gathers at the foot of the walls."
+    }
+  }
+}

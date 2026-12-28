@@ -1,6 +1,9 @@
 // Port of Base/darkplaces/netconn.c NetConn_SendUnreliableMessage (the non-QuakeWorld branch,
 // lines 939-1063), NetConn_CanSend and NetConn_UpdateCleartime (lines 803-835) and
-// NetConn_ReceivedMessage (lines 1453-1651), with the header layout of netconn.h.
+// NetConn_ReceivedMessage (lines 1453-1651), with the header layout of netconn.h and
+// NETFLAG_CRYPTO* AES-256 authenticated packet protection (crypto.c).
+using VortexArena.Legacy.Crypto;
+
 namespace VortexArena.Legacy.Protocol;
 
 /// <summary>What <see cref="DpNetChannel.Receive"/> made of a datagram (the 0/1/2 return of NetConn_ReceivedMessage).</summary>
@@ -62,11 +65,39 @@ public sealed class DpNetChannel
     private double _lastSendTime;
     // conn->cleartime: when the rate limit next allows a datagram.
     private double _clearTime;
+    private DpAesPacketCipher? _cipher;
+    private bool _encryptionRequired;
 
     public DpNetChannel(double now, double connectTimeout = double.PositiveInfinity)
     {
         LastMessageTime = now;
         ArmTimeout(now, connectTimeout);
+    }
+
+    /// <summary>True when outgoing and incoming datagrams are protected by an AES-256 packet cipher.</summary>
+    public bool IsEncrypted => _cipher is not null;
+
+    /// <summary>When true, plaintext datagrams are rejected with <see cref="DpChannelReceive.Invalid"/>.</summary>
+    public bool EncryptionRequired => _encryptionRequired;
+
+    /// <summary>Count of datagrams rejected for failed MAC verification, replay, or forbidden plaintext.</summary>
+    public int CryptoAuthFailures { get; private set; }
+
+    /// <summary>Attaches a negotiated AES-256 packet cipher to this channel (replacing and disposing any prior cipher).</summary>
+    public void AttachCipher(DpAesPacketCipher? cipher, bool requireEncryption = true)
+    {
+        if (!ReferenceEquals(_cipher, cipher))
+            _cipher?.Dispose();
+        _cipher = cipher;
+        _encryptionRequired = cipher is not null && requireEncryption;
+    }
+
+    /// <summary>Detaches and zeroes any attached packet cipher.</summary>
+    public void DetachCipher()
+    {
+        _cipher?.Dispose();
+        _cipher = null;
+        _encryptionRequired = false;
     }
 
     /// <summary>conn->message: reliable data waiting for the message in flight to finish. Callers append
@@ -176,7 +207,7 @@ public sealed class DpNetChannel
         if (_sendMessageLength != 0 && now - _lastSendTime > ResendInterval)
         {
             // The sequence was already advanced when this fragment first went out, hence the - 1.
-            outgoing.Add(BuildFragment(_sendSequence - 1));
+            EmitPacket(BuildFragment(_sendSequence - 1), outgoing);
             _lastSendTime = now;
             PacketsResent++;
         }
@@ -189,7 +220,7 @@ public sealed class DpNetChannel
             Reliable.WrittenSpan.CopyTo(_sendMessage);
             _sendMessageLength = Reliable.Length;
             Reliable.Clear();
-            outgoing.Add(BuildFragment(_sendSequence));
+            EmitPacket(BuildFragment(_sendSequence), outgoing);
             _sendSequence++;
             _lastSendTime = now;
             ReliableMessagesSent++;
@@ -201,16 +232,19 @@ public sealed class DpNetChannel
             if (unreliable.Length > DpProtocol.NetMaxMessage)
                 return false;
             int packetLength = DpProtocol.NetHeaderSize + unreliable.Length;
+            int maxPlaintext = _cipher is not null
+                ? (int)DpProtocol.NetFlagLengthMask - DpAesPacketCipher.MaxOverhead
+                : (int)DpProtocol.NetFlagLengthMask;
             // The length shares its header word with the flags and has 16 bits. NET_MAXMESSAGE plus the
             // header is 8 more than fits; DarkPlaces would wrap the field, so such a datagram is refused.
-            if (packetLength > (int)DpProtocol.NetFlagLengthMask)
+            if (packetLength > maxPlaintext)
                 return false;
             var packet = new byte[packetLength];
             StoreBigLong(packet, 0, (uint)packetLength | DpProtocol.NetFlagUnreliable);
             StoreBigLong(packet, 4, _outgoingUnreliableSequence);
             unreliable.CopyTo(packet.AsSpan(DpProtocol.NetHeaderSize));
             _outgoingUnreliableSequence++;
-            outgoing.Add(packet);
+            EmitPacket(packet, outgoing);
         }
         return true;
     }
@@ -231,11 +265,38 @@ public sealed class DpNetChannel
         if (datagram.Length < DpProtocol.NetHeaderSize)
             return DpChannelReceive.Invalid;
 
+        uint outerFirst = BuffBigLong(datagram, 0);
+        uint outerFlags = outerFirst & ~DpProtocol.NetFlagLengthMask;
+        bool isCryptoPacket = (outerFlags & DpProtocol.NetFlagCryptoMask) != 0;
+
+        if (_cipher is not null)
+        {
+            if (isCryptoPacket)
+            {
+                if (!_cipher.TryDecrypt(datagram, out byte[]? decrypted) || decrypted is null || decrypted.Length < DpProtocol.NetHeaderSize)
+                {
+                    CryptoAuthFailures++;
+                    return DpChannelReceive.Invalid;
+                }
+                datagram = decrypted;
+            }
+            else if (_encryptionRequired)
+            {
+                CryptoAuthFailures++;
+                return DpChannelReceive.Invalid;
+            }
+        }
+        else if (isCryptoPacket)
+        {
+            CryptoAuthFailures++;
+            return DpChannelReceive.Invalid;
+        }
+
         uint first = BuffBigLong(datagram, 0);
         uint flags = first & ~DpProtocol.NetFlagLengthMask;
         uint length = first & DpProtocol.NetFlagLengthMask;
-        // control packets are not ours, and the length field must describe exactly this datagram
-        if ((flags & DpProtocol.NetFlagCtl) != 0 || length != (uint)datagram.Length)
+        // control packets and unstripped crypto packets are not ours, and the length field must describe exactly this datagram
+        if ((flags & (DpProtocol.NetFlagCtl | DpProtocol.NetFlagCryptoMask)) != 0 || length != (uint)datagram.Length)
             return DpChannelReceive.Invalid;
 
         uint sequence = BuffBigLong(datagram, 4);
@@ -271,7 +332,7 @@ public sealed class DpNetChannel
                     // That fragment arrived; slide the rest down and send the next one straight away.
                     _sendMessageLength -= DpProtocol.MaxPacketFragment;
                     Array.Copy(_sendMessage, DpProtocol.MaxPacketFragment, _sendMessage, 0, _sendMessageLength);
-                    outgoing.Add(BuildFragment(_sendSequence));
+                    EmitPacket(BuildFragment(_sendSequence), outgoing);
                     _sendSequence++;
                     _lastSendTime = now;
                 }
@@ -287,7 +348,7 @@ public sealed class DpNetChannel
             var ack = new byte[DpProtocol.NetHeaderSize];
             StoreBigLong(ack, 0, DpProtocol.NetHeaderSize | DpProtocol.NetFlagAck);
             StoreBigLong(ack, 4, sequence);
-            outgoing.Add(ack);
+            EmitPacket(ack, outgoing);
 
             if (sequence != _receiveSequence)
             {
@@ -320,6 +381,9 @@ public sealed class DpNetChannel
 
         return DpChannelReceive.Invalid;
     }
+
+    private void EmitPacket(byte[] plainPacket, List<byte[]> outgoing) =>
+        outgoing.Add(_cipher is not null ? _cipher.Encrypt(plainPacket) : plainPacket);
 
     // The first (up to) 1024 bytes of the message in flight, flagged EOM when that is all of it.
     private byte[] BuildFragment(uint sequence)

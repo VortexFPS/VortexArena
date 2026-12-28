@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>VortexArena.Tools.WebSpike.PredictionFixture</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../../src/VortexArena.Common/VortexArena.Common.csproj" />
+    <ProjectReference Include="../../../src/VortexArena.Net/VortexArena.Net.csproj" />
+  </ItemGroup>
+</Project>

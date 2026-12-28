@@ -42,6 +42,15 @@ public sealed class VmapBakedCache
     public Dictionary<string, byte[]> Blobs { get; } = new(StringComparer.Ordinal);
     public Dictionary<string, int> BlobVersions { get; } = new(StringComparer.Ordinal);
 
+    /// <summary>The same blobs in a cache of its own, which another thread may add to.</summary>
+    public VmapBakedCache Copy()
+    {
+        var copy = new VmapBakedCache { FormatVersion = FormatVersion, DocumentHash = DocumentHash, RecipeHash = RecipeHash };
+        foreach (var (name, data) in Blobs)
+            copy.SetBlob(name, data, GetBlobVersion(name));
+        return copy;
+    }
+
     /// <summary>Retrieve a named binary blob if present.</summary>
     public bool TryGetBlob(string name, [NotNullWhen(true)] out byte[]? data)
     {
@@ -85,9 +94,9 @@ public static class VmapBuildCache
     public const string DerivedFileName = "derived.vcache";
     public const string BakedFileName = "baked.vcache";
 
-    public const int DerivedFormatVersion = 1;
+    public const int DerivedFormatVersion = 3;
     public const int BakedFormatVersion = 1;
-    public const int OccluderBlobVersion = 1;
+    public const int OccluderBlobVersion = 2;
 
     private static readonly byte[] DerivedMagic = "VDER"u8.ToArray();
     private static readonly byte[] BakedMagic = "VBAK"u8.ToArray();
@@ -110,6 +119,30 @@ public static class VmapBuildCache
     //  Canonical Document Hash & Cache Paths
     // =============================================================================================
 
+    // The procedural sky and the weather are drawn over the finished map. Changing them must not throw away its
+    // geometry and baked light, so these lines stay out of the hash. The one thing the caches do hold from them is
+    // the light of the sky, which goes in as a rounded summary.
+    internal const string AtmosphereKeyPrefix = "atmo_";
+
+    private static string WithoutAtmosphere(string text)
+    {
+        const string start = "k \"" + AtmosphereKeyPrefix;
+        if (!text.Contains(start, StringComparison.Ordinal))
+            return text;
+        var kept = new StringBuilder(text.Length);
+        int at = 0;
+        while (at < text.Length)
+        {
+            int end = text.IndexOf('\n', at);
+            end = end < 0 ? text.Length : end + 1;
+            ReadOnlySpan<char> line = text.AsSpan(at, end - at);
+            if (!line.TrimStart().StartsWith(start, StringComparison.Ordinal))
+                kept.Append(line);
+            at = end;
+        }
+        return kept.ToString();
+    }
+
     /// <summary>
     /// Compute the deterministic lowercase SHA-256 hex digest of <paramref name="doc"/> over its canonical
     /// <see cref="VmapText"/> representation plus sorted uncompressed blend-map payloads (if any).
@@ -120,9 +153,10 @@ public static class VmapBuildCache
     {
         ArgumentNullException.ThrowIfNull(doc);
 
-        using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        using var hasher = new BufferedHash();
 
-        string canonicalText = VmapText.Write(doc, includeBlendMaps: false);
+        string canonicalText = WithoutAtmosphere(VmapText.Write(doc, includeBlendMaps: false));
+        canonicalText += Lighting.SkyBake.Signature(doc);
         byte[] textBytes = Utf8NoBom.GetBytes(canonicalText);
         hasher.AppendData(textBytes);
 
@@ -181,7 +215,7 @@ public static class VmapBuildCache
     {
         options ??= new VmapSurfaceOptions();
 
-        using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        using var hasher = new BufferedHash();
         Span<byte> buf = stackalloc byte[32];
 
         int atlasPageSize = options.BlendAtlasPageSize > 0
@@ -197,6 +231,7 @@ public static class VmapBuildCache
         hasher.AppendData(buf[..12]);
 
         AppendSortedIntSet(hasher, options.HiddenSubmodels);
+        AppendSortedIntSet(hasher, options.HiddenPatches);
 
         if (options.Visibility is { } vis)
         {
@@ -771,6 +806,102 @@ public static class VmapBuildCache
         WriteFileAtomic(cacheDir, BakedFileName, finalBytes);
     }
 
+    /// <summary>
+    /// Atomically update a single named blob inside <c>&lt;cacheDir&gt;/baked.vcache</c> for
+    /// <paramref name="docHash"/> while preserving every other valid blob already stored for that exact
+    /// document hash (for example writing <c>"occluders"</c> without clobbering <c>"lightmaps"</c> or
+    /// <c>"decor"</c>).
+    /// </summary>
+    public static VmapBakedCache SaveOrUpdateBakedBlob(
+        string cacheDir,
+        string docHash,
+        string blobName,
+        byte[] blobData,
+        int blobVersion = 1,
+        string? recipeHash = null)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(cacheDir);
+        ArgumentException.ThrowIfNullOrEmpty(docHash);
+        ArgumentException.ThrowIfNullOrEmpty(blobName);
+        ArgumentNullException.ThrowIfNull(blobData);
+
+        var updates = new Dictionary<string, (byte[] Data, int Version)>(1, StringComparer.Ordinal)
+        {
+            [blobName] = (blobData, blobVersion),
+        };
+        return SaveOrUpdateBakedBlobs(cacheDir, docHash, updates, recipeHash);
+    }
+
+    /// <summary>
+    /// Atomically merge one or more named blobs into <c>&lt;cacheDir&gt;/baked.vcache</c> for
+    /// <paramref name="docHash"/>, preserving any other sibling blobs already stored for that hash.
+    /// </summary>
+    public static VmapBakedCache SaveOrUpdateBakedBlobs(
+        string cacheDir,
+        string docHash,
+        IReadOnlyDictionary<string, (byte[] Data, int Version)> updates,
+        string? recipeHash = null)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(cacheDir);
+        ArgumentException.ThrowIfNullOrEmpty(docHash);
+        ArgumentNullException.ThrowIfNull(updates);
+
+        TryLoadBaked(cacheDir, docHash, expectedRecipeHash: null, out VmapBakedCache? existing, out _);
+
+        var merged = new VmapBakedCache
+        {
+            FormatVersion = BakedFormatVersion,
+            DocumentHash = docHash,
+            RecipeHash = recipeHash ?? existing?.RecipeHash ?? string.Empty,
+        };
+
+        if (existing is not null)
+        {
+            foreach (KeyValuePair<string, byte[]> kv in existing.Blobs)
+            {
+                merged.Blobs[kv.Key] = kv.Value;
+                merged.BlobVersions[kv.Key] = existing.GetBlobVersion(kv.Key);
+            }
+        }
+
+        foreach (KeyValuePair<string, (byte[] Data, int Version)> kv in updates)
+        {
+            if (string.IsNullOrEmpty(kv.Key))
+                continue;
+            merged.Blobs[kv.Key] = kv.Value.Data ?? Array.Empty<byte>();
+            merged.BlobVersions[kv.Key] = kv.Value.Version;
+        }
+
+        SaveBaked(cacheDir, docHash, merged);
+        return merged;
+    }
+
+    /// <summary>
+    /// Atomically remove a single named blob (and its version entry) from <c>&lt;cacheDir&gt;/baked.vcache</c>
+    /// when a matching cache for <paramref name="docHash"/> exists, preserving every sibling blob. Returns
+    /// <c>true</c> if the blob was present and removed.
+    /// </summary>
+    public static bool RemoveBakedBlob(string cacheDir, string docHash, string blobName)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(cacheDir);
+        ArgumentException.ThrowIfNullOrEmpty(docHash);
+        ArgumentException.ThrowIfNullOrEmpty(blobName);
+
+        if (!TryLoadBaked(cacheDir, docHash, expectedRecipeHash: null, out VmapBakedCache? existing, out _)
+            || existing is null)
+        {
+            return false;
+        }
+
+        bool removedBlob = existing.Blobs.Remove(blobName);
+        bool removedVer = existing.BlobVersions.Remove(blobName);
+        if (!removedBlob && !removedVer)
+            return false;
+
+        SaveBaked(cacheDir, docHash, existing);
+        return true;
+    }
+
     // =============================================================================================
     //  Baked Occluder Blob Codec (Quake-space triangle mesh for Godot ArrayOccluder3D)
     // =============================================================================================
@@ -910,6 +1041,14 @@ public static class VmapBuildCache
         w.Write(s.Indices.Count);
         for (int i = 0; i < s.Indices.Count; i++)
             w.Write(s.Indices[i]);
+
+        w.Write(s.Sources.Count);
+        foreach ((int first, int brush, int face) in s.Sources)
+        {
+            w.Write(first);
+            w.Write(brush);
+            w.Write(face);
+        }
     }
 
     private static bool TryReadSurface(BinaryReader r, out VmapSurface? surface)
@@ -1002,6 +1141,13 @@ public static class VmapBuildCache
                 return false;
             result.Indices.Add(idx);
         }
+
+        int runs = r.ReadInt32();
+        if (runs < 0 || runs > vCount || runs * 12L > stream.Length - stream.Position)
+            return false;
+        result.Sources.Capacity = runs;
+        for (int i = 0; i < runs; i++)
+            result.Sources.Add((r.ReadInt32(), r.ReadInt32(), r.ReadInt32()));
 
         surface = result;
         return true;
@@ -1110,7 +1256,7 @@ public static class VmapBuildCache
         BinaryPrimitives.WriteInt32LittleEndian(dst, BitConverter.SingleToInt32Bits(v));
     }
 
-    private static void AppendSortedIntSet(IncrementalHash hasher, IReadOnlySet<int>? set)
+    private static void AppendSortedIntSet(BufferedHash hasher, IReadOnlySet<int>? set)
     {
         Span<byte> intBuf = stackalloc byte[4];
         if (set is null || set.Count == 0)

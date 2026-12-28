@@ -38,6 +38,10 @@ namespace VortexArena.Formats.Vfs;
 /// search path so content dropped in while the game is running becomes visible. It works by REPLAYING the
 /// recorded mount calls rather than by patching the existing list, so a rescanned search path is the same
 /// path a fresh process would have built.</para>
+///
+/// <para><b>Mod packs.</b> <see cref="MountModPackOverlay"/> adds the asset packs of a server's mod below
+/// everything else. They can only add files: whatever the base game has wins, also when the base file has
+/// another extension than the mod's. <see cref="UnmountModPacks"/> takes them out again.</para>
 /// </summary>
 public sealed class VirtualFileSystem : IDisposable
 {
@@ -45,7 +49,12 @@ public sealed class VirtualFileSystem : IDisposable
     // Replaced wholesale on every mount; never mutated in place. Readers grab the reference once.
     private volatile IReadOnlyList<IMount> _mounts = Array.Empty<IMount>();
     private readonly object _mountLock = new();
+    private int _mountVersion;
     private bool _disposed;
+
+    /// <summary>Monotonically incremented whenever mounts or lookup caches change, so downstream
+    /// caches (model/asset negative caches) can invalidate stale misses without holding callbacks.</summary>
+    public int MountVersion => Volatile.Read(ref _mountVersion);
 
     public VirtualFileSystem() => ResolveCachesDirty += OnResolveCachesDirty;
 
@@ -152,6 +161,168 @@ public sealed class VirtualFileSystem : IDisposable
             ClearLookupCaches();
         }
         return true;
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Mod packs
+    // ---------------------------------------------------------------------------------------------
+
+    /// <summary>
+    /// Makes the files of a mod's asset packs visible to every loader that reads through this file system,
+    /// strictly BELOW all base game mounts, whenever those were mounted. A later pack in the list wins over
+    /// an earlier one. The new set replaces the previous one, if any, in one step.
+    ///
+    /// <para>The packs come from a stranger's server, so all of them are checked against
+    /// <paramref name="limits"/> first (see <see cref="ModPackArchive"/>). If one fails, nothing changes.</para>
+    ///
+    /// <para>A mod file is visible only where the base game has no counterpart (see <see cref="FindMount"/>
+    /// and <see cref="ResolveImage"/>). What a caller already loaded or cached from a mod's files is the
+    /// caller's to drop after <see cref="UnmountModPacks"/>, as with <see cref="Rescan"/>.</para>
+    /// </summary>
+    /// <param name="packPaths">Pack files in mount order (any file name), or directories during development.</param>
+    /// <param name="limits">The caps to apply; null for <see cref="ModPackLimits.Default"/>.</param>
+    /// <exception cref="ModPackException">A pack is missing, malformed, unsafe or over a limit.</exception>
+    public void MountModPackOverlay(IReadOnlyList<string> packPaths, ModPackLimits? limits = null)
+        => MountArchives(ModPackArchive.OpenAll(packPaths, limits), ownsPacks: true);
+
+    /// <summary>Use an already verified mod scope without reopening or reindexing it. The caller owns
+    /// the archives and must unmount this view before closing them.</summary>
+    public void MountModPackView(IReadOnlyList<ModPackArchive> packs) => MountArchives(packs, ownsPacks: false);
+
+    private void MountArchives(IReadOnlyList<ModPackArchive> packs, bool ownsPacks)
+    {
+        lock (_mountLock)
+        {
+            if (_disposed)
+            {
+                if (ownsPacks)
+                    foreach (ModPackArchive pack in packs) pack.Dispose();
+                throw new ObjectDisposedException(nameof(VirtualFileSystem));
+            }
+            ReplaceModPacksLocked(packs.Reverse().Select(p => new ModPackMount(p, ownsPacks)));
+        }
+    }
+
+    /// <summary>Removes the mod packs and closes their files: on disconnect, on a level change, or when the
+    /// mod stops for any other reason. Returns how many were mounted; harmless when none were.</summary>
+    public int UnmountModPacks()
+    {
+        lock (_mountLock)
+            return ReplaceModPacksLocked(Array.Empty<ModPackMount>());
+    }
+
+    /// <summary>The mounted mod packs in the order they were given, lowest priority first.</summary>
+    public IReadOnlyList<string> MountedModPackPaths => _mounts.OfType<ModPackMount>().Select(m => m.SourcePath).Reverse().ToList();
+
+    /// <summary>
+    /// True when <paramref name="vpath"/> resolves to a file from a mod pack. For callers that merge the
+    /// CONTENTS of several files, where mount order alone does not decide who wins: the shader scripts are
+    /// read in name order and the first definition of a shader counts, so a mod's must be read last.
+    /// </summary>
+    public bool IsModPackFile(string vpath) => FindMount(AssetPaths.Normalize(vpath)) is ModPackMount;
+
+    /// <summary>
+    /// Locate the highest-priority mounted pack or directory that provides <paramref name="vpath"/>
+    /// (DP <c>which &lt;filename&gt;</c>). Returns false when the file is not present in the search path.
+    /// </summary>
+    public bool TryLocate(string vpath, out string sourcePath)
+    {
+        if (string.IsNullOrWhiteSpace(vpath))
+        {
+            sourcePath = string.Empty;
+            return false;
+        }
+        IMount? mount = FindMount(AssetPaths.Normalize(vpath));
+        if (mount is null)
+        {
+            sourcePath = string.Empty;
+            return false;
+        }
+        sourcePath = mount.SourcePath;
+        return true;
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Generated files
+    // ---------------------------------------------------------------------------------------------
+
+    /// <summary>
+    /// Adds files that are made when they are read instead of coming from disk. They rank below every real file of
+    /// the game, whenever that was mounted, and above a mod's packs. <see cref="Rescan"/> keeps them.
+    /// </summary>
+    public void MountGenerated(IGeneratedFiles files)
+    {
+        ArgumentNullException.ThrowIfNull(files);
+        lock (_mountLock)
+        {
+            var next = new List<IMount>(_mounts);
+            int at = next.FindIndex(m => m is ModPackMount);
+            next.Insert(at < 0 ? next.Count : at, new GeneratedMount(files));
+            _mounts = next;
+            ClearLookupCaches();
+        }
+    }
+
+    /// <summary>The first source of generated files of this type, or null when none was mounted.</summary>
+    public T? Generated<T>() where T : class, IGeneratedFiles
+    {
+        foreach (IMount mount in _mounts)
+            if (mount is GeneratedMount { Files: T files })
+                return files;
+        return null;
+    }
+
+    private int ReplaceModPacksLocked(IEnumerable<ModPackMount> packs)
+    {
+        List<ModPackMount> old = _mounts.OfType<ModPackMount>().ToList();
+        List<IMount> next = _mounts.Where(m => m is not ModPackMount).ToList();
+        next.AddRange(packs); // the tail of the list: every other mount operation inserts in front of it
+        _mounts = next;
+        ClearLookupCaches();
+        foreach (ModPackMount mount in old)
+            mount.Dispose();
+        return old.Count;
+    }
+
+    private IMount? FindMount(string key) => FindMount(_mounts, key);
+
+    /// <summary>
+    /// The mount that supplies <paramref name="key"/>, or null. A mod pack is skipped when a base mount holds
+    /// the same asset under another extension: the loaders try several extensions in a fixed order (.ogg
+    /// before .wav, .bsp before .vmap), so a mod could otherwise replace a base sound or map by shipping it in
+    /// the format that is tried first.
+    /// </summary>
+    private static IMount? FindMount(IReadOnlyList<IMount> mounts, string key)
+    {
+        foreach (IMount m in mounts)
+        {
+            if (m.Contains(key))
+                return m is ModPackMount && HasBaseCounterpart(mounts, key) ? null : m;
+        }
+        return null;
+    }
+
+    private static readonly string[][] InterchangeableExtensions =
+    {
+        new[] { ".ogg", ".wav", ".flac" },
+        new[] { ".bsp", ".vmap" },
+    };
+
+    private static bool HasBaseCounterpart(IReadOnlyList<IMount> mounts, string key)
+    {
+        foreach (string[] family in InterchangeableExtensions)
+        {
+            if (Array.Find(family, e => key.EndsWith(e, StringComparison.Ordinal)) is not { } own)
+                continue;
+            foreach (string other in family)
+            {
+                string sibling = key[..^own.Length] + other;
+                foreach (IMount m in mounts)
+                    if (m is not ModPackMount && m.Contains(sibling))
+                        return true;
+            }
+        }
+        return false;
     }
 
     private static void InsertBelowLeadingDirectories(List<IMount> list, IMount mount)
@@ -371,6 +542,12 @@ public sealed class VirtualFileSystem : IDisposable
                 }
             }
 
+            next.AddRange(old.OfType<GeneratedMount>()); // made by the program: nothing on disk to look at again
+
+            // Mod packs are not recorded as sources: they belong to the running mod, not to the installation.
+            // They stay as they are, still below everything, until UnmountModPacks.
+            next.AddRange(old.OfType<ModPackMount>());
+
             _mounts = next;
             ClearLookupCaches(); // the whole point: a cached MISS may now be a hit (and vice-versa)
 
@@ -449,6 +626,7 @@ public sealed class VirtualFileSystem : IDisposable
     /// whenever the mount set changes, so a new mount can satisfy a previously-cached miss.</summary>
     private void ClearLookupCaches()
     {
+        Interlocked.Increment(ref _mountVersion);
         _existsCache.Clear();
         _resolveImageCache.Clear();
     }
@@ -465,10 +643,12 @@ public sealed class VirtualFileSystem : IDisposable
             return false;
         if (_existsCache.TryGetValue(key, out bool cached))
             return cached;
-        bool found = false;
-        foreach (IMount m in _mounts)
-            if (m.Contains(key)) { found = true; break; }
+        IReadOnlyList<IMount> mounts = _mounts;
+        bool found = FindMount(mounts, key) is not null;
         _existsCache[key] = found; // cache hits AND misses (the hot _norm/_gloss probes miss repeatedly)
+        // The mounts changed while this looked: the answer may have been stored after the caches were cleared.
+        if (!ReferenceEquals(mounts, _mounts))
+            _existsCache.TryRemove(key, out _);
         return found;
     }
 
@@ -482,13 +662,7 @@ public sealed class VirtualFileSystem : IDisposable
         string key = AssetPaths.Normalize(vpath);
         if (key.Length == 0)
             return null;
-        foreach (IMount m in _mounts)
-        {
-            if (!m.Contains(key))
-                continue;
-            return m.TryGetDiskPath(key);
-        }
-        return null;
+        return FindMount(key)?.TryGetDiskPath(key);
     }
 
     /// <summary>
@@ -502,13 +676,7 @@ public sealed class VirtualFileSystem : IDisposable
         string key = AssetPaths.Normalize(vpath);
         if (key.Length == 0)
             return false;
-        foreach (IMount m in _mounts)
-        {
-            if (!m.Contains(key))
-                continue;
-            return m.TryGetFastFingerprint(key, out fingerprint);
-        }
-        return false;
+        return FindMount(key) is { } m && m.TryGetFastFingerprint(key, out fingerprint);
     }
 
     /// <summary>
@@ -522,10 +690,8 @@ public sealed class VirtualFileSystem : IDisposable
         if (key.Length == 0)
             throw new AssetParseException($"Invalid (empty) virtual path: \"{vpath}\".");
 
-        foreach (IMount m in _mounts)
+        if (FindMount(key) is { } m)
         {
-            if (!m.Contains(key))
-                continue;
             try
             {
                 return m.ReadBytes(key);
@@ -554,10 +720,8 @@ public sealed class VirtualFileSystem : IDisposable
         if (key.Length == 0)
             throw new AssetParseException($"Invalid (empty) virtual path: \"{vpath}\".");
 
-        foreach (IMount m in _mounts)
+        if (FindMount(key) is { } m)
         {
-            if (!m.Contains(key))
-                continue;
             try
             {
                 return m.ReadBytesInto(key, ref buffer);
@@ -578,6 +742,33 @@ public sealed class VirtualFileSystem : IDisposable
         if (buffer is null || buffer.Length < length)
             buffer = new byte[length];
     }
+
+    /// <summary>Read configuration from trusted game mounts only. Never fall back to a downloaded pack.</summary>
+    public string? ReadBaseText(string vpath)
+    {
+        string key = AssetPaths.Normalize(vpath);
+        foreach (IMount mount in _mounts)
+        {
+            if (mount is ModPackMount || !mount.Contains(key)) continue;
+            try { return DecodeText(mount.ReadBytes(key)); }
+            catch (Exception e) when (e is not AssetParseException)
+            {
+                throw new AssetParseException($"Failed to read base file '{key}'", e);
+            }
+        }
+        return null;
+    }
+
+    public bool BaseExists(string vpath)
+    {
+        string key = AssetPaths.Normalize(vpath);
+        foreach (IMount mount in _mounts)
+            if (mount is not ModPackMount && mount.Contains(key)) return true;
+        return false;
+    }
+
+    public bool HasBaseImage(string name) =>
+        ResolveImageIn(_mounts, AssetPaths.Normalize(AssetPaths.StripImageExtension(name)), modPacks: false) is not null;
 
     /// <summary>Reads the file as UTF-8 text (BOM-aware). Used for <c>.shader</c>, entity lumps, etc.</summary>
     public string ReadText(string vpath)
@@ -614,7 +805,8 @@ public sealed class VirtualFileSystem : IDisposable
         string? ext = NormalizeExtFilter(extension);
 
         var seen = new HashSet<string>(StringComparer.Ordinal);
-        foreach (IMount m in _mounts)
+        IReadOnlyList<IMount> mounts = _mounts;
+        foreach (IMount m in mounts)
         {
             foreach (string key in m.Keys)
             {
@@ -622,7 +814,7 @@ public sealed class VirtualFileSystem : IDisposable
                     continue;
                 if (ext != null && !KeyHasExtension(key, ext))
                     continue;
-                if (seen.Add(key))
+                if (seen.Add(key) && !(m is ModPackMount && HasBaseCounterpart(mounts, key)))
                     yield return key;
             }
         }
@@ -634,8 +826,8 @@ public sealed class VirtualFileSystem : IDisposable
         string key = AssetPaths.Normalize(assetPath);
         string normalizedPrefix = NormalizePrefix(prefix);
         string? normalizedExtension = NormalizeExtFilter(extension);
-        IMount? mount = _mounts.FirstOrDefault(m => m.Contains(key));
-        return mount is Pk3Mount
+        IMount? mount = FindMount(key);
+        return mount is Pk3Mount or ModPackMount
             ? mount.Keys.Where(path => path.StartsWith(normalizedPrefix, StringComparison.Ordinal)
                 && KeyHasExtension(path, normalizedExtension!)).OrderBy(path => path, StringComparer.Ordinal)
             : Array.Empty<string>();
@@ -657,6 +849,9 @@ public sealed class VirtualFileSystem : IDisposable
     /// image extension, per <c>Image_StripImageExtension</c>), so passing
     /// <c>"textures/foo.tga"</c> or <c>"textures/foo"</c> behaves identically.
     /// Returns the first existing vpath, or <c>null</c> if none of the candidates exist.
+    ///
+    /// <para>Mod packs are asked only when the base game has none of the candidates. Asking them name by name
+    /// would let a mod's <c>dds/foo.dds</c> or <c>override/foo.tga</c> win over the base game's <c>foo.tga</c>.</para>
     /// </summary>
     public string? ResolveImage(string baseNameNoExt)
     {
@@ -670,12 +865,23 @@ public sealed class VirtualFileSystem : IDisposable
         if (_resolveImageCache.TryGetValue(stem, out string? cachedPath))
             return cachedPath; // a cached null is a known MISS (avoids re-probing 11 candidates × mounts)
 
-        string? resolved = null;
+        IReadOnlyList<IMount> mounts = _mounts;
+        string? resolved = ResolveImageIn(mounts, stem, modPacks: false) ?? ResolveImageIn(mounts, stem, modPacks: true);
+        _resolveImageCache[stem] = resolved;
+        if (!ReferenceEquals(mounts, _mounts)) // see Exists
+            _resolveImageCache.TryRemove(stem, out _);
+        return resolved;
+    }
+
+    private static string? ResolveImageIn(IReadOnlyList<IMount> mounts, string stem, bool modPacks)
+    {
+        if (modPacks && mounts.Count > 0 && mounts[^1] is not ModPackMount)
+            return null; // none mounted, the usual case: do not build the candidate names a second time
         foreach (string candidate in ImageCandidates(stem))
         {
-            foreach (IMount m in _mounts)
+            foreach (IMount m in mounts)
             {
-                if (m.Contains(candidate))
+                if (m is ModPackMount == modPacks && m.Contains(candidate))
                 {
                     // Return where the BYTES are, not the name that was asked for. Xonotic's build-time
                     // dedup turns duplicate textures into links, and shared.pk3 carries ~900 of them whose
@@ -683,15 +889,30 @@ public sealed class VirtualFileSystem : IDisposable
                     // are two distinct strings for one file, and every cache keyed on the result (notably
                     // AssetSystem's texture cache, which exists precisely so "two names that resolve to the
                     // same file share one GPU texture") decodes and uploads it twice.
-                    resolved = m.ResolveLink(candidate);
-                    break;
+                    string resolved = m.ResolveLink(candidate);
+                    // A linked JPEG can share its RGB bytes while its own name selects a different _alpha companion.
+                    if (resolved != candidate
+                        && (candidate.EndsWith(".jpg", StringComparison.Ordinal) || candidate.EndsWith(".jpeg", StringComparison.Ordinal))
+                        && (HasAlphaCompanion(mounts, candidate) || HasAlphaCompanion(mounts, resolved)))
+                        return candidate;
+                    return resolved;
                 }
             }
-            if (resolved != null)
-                break;
         }
-        _resolveImageCache[stem] = resolved;
-        return resolved;
+        return null;
+    }
+
+    private static bool HasAlphaCompanion(IReadOnlyList<IMount> mounts, string path)
+    {
+        string stem = AssetPaths.StripImageExtension(path);
+        string jpgMask = stem + "_alpha.jpg";
+        string jpegMask = stem + "_alpha.jpeg";
+        foreach (IMount mount in mounts)
+        {
+            if (mount.Contains(jpgMask) || mount.Contains(jpegMask))
+                return true;
+        }
+        return false;
     }
 
     /// <summary>
@@ -1001,6 +1222,60 @@ public sealed class VirtualFileSystem : IDisposable
         }
 
         public void Dispose() { /* nothing to release */ }
+    }
+
+    /// <summary>A source of <see cref="IGeneratedFiles"/>.</summary>
+    private sealed class GeneratedMount(IGeneratedFiles files) : IMount
+    {
+        public IGeneratedFiles Files => files;
+        public string SourcePath => files.Name;
+        public IEnumerable<string> Keys => files.Keys;
+        public bool Contains(string key) => files.Contains(key);
+        public byte[] ReadBytes(string key) => files.Read(key);
+
+        public int ReadBytesInto(string key, ref byte[]? buffer)
+        {
+            byte[] bytes = files.Read(key);
+            EnsureCapacity(ref buffer, bytes.Length);
+            bytes.CopyTo(buffer!, 0);
+            return bytes.Length;
+        }
+
+        public void Dispose() => (files as IDisposable)?.Dispose();
+    }
+
+    /// <summary>
+    /// One asset pack of a server's mod, always at the end of the search path. Reads go through
+    /// <see cref="ModPackArchive"/>, which enforces the limits the pack was opened under. It answers neither
+    /// <see cref="IMount.TryGetDiskPath"/>, so nothing writes a cache file next to a mod's file, nor
+    /// <see cref="IMount.TryGetFastFingerprint"/>: that trusts the checksum a zip header claims, and a mod
+    /// could claim a base map's to be served that map's cached data.
+    /// </summary>
+    private sealed class ModPackMount(ModPackArchive pack, bool ownsPack) : IMount
+    {
+        public string SourcePath => pack.SourcePath;
+        public IEnumerable<string> Keys => pack.Keys;
+        public bool Contains(string key) => pack.Contains(key);
+
+        public byte[] ReadBytes(string key)
+        {
+            byte[]? buffer = null;
+            int length = ReadBytesInto(key, ref buffer);
+            return length == buffer!.Length ? buffer : buffer[..length];
+        }
+
+        public int ReadBytesInto(string key, ref byte[]? buffer)
+        {
+            if (!pack.TryGetSize(key, out long size) || size > Array.MaxLength)
+                throw new AssetParseException($"\"{key}\" cannot be read from a mod pack.");
+            EnsureCapacity(ref buffer, (int)size);
+            return pack.Read(key, buffer.AsSpan(0, (int)size));
+        }
+
+        public void Dispose()
+        {
+            if (ownsPack) pack.Dispose();
+        }
     }
 
     /// <summary>
@@ -1599,4 +1874,23 @@ public sealed class VirtualFileSystem : IDisposable
             }
         }
     }
+}
+
+/// <summary>
+/// Files a <see cref="VirtualFileSystem"/> offers without having them on disk (<see cref="VirtualFileSystem.MountGenerated"/>).
+/// Paths are normalized: lower case, forward slashes. All members are called from any thread, several at a time.
+/// </summary>
+public interface IGeneratedFiles
+{
+    /// <summary>What <c>which</c> and the list of mounts call this source.</summary>
+    string Name { get; }
+
+    /// <summary>The paths a search lists. May leave out files that <see cref="Contains"/> knows.</summary>
+    IEnumerable<string> Keys { get; }
+
+    /// <summary>Asked for every file that no real mount has, so it must be cheap for a path that is not one of these.</summary>
+    bool Contains(string path);
+
+    /// <summary>Makes the file. The array belongs to the source: do not write to it.</summary>
+    byte[] Read(string path);
 }

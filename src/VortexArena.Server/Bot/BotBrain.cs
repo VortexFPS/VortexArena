@@ -302,19 +302,37 @@ public sealed partial class BotBrain
 
     private static float Now => Api.Clock.Time;
 
+    private readonly List<Entity> _playersScratch = new(16);
+    private readonly List<Entity> _livePlayersScratch = new(16);
+
     /// <summary>The players this bot is aware of (QC FOREACH_CLIENT), via <see cref="PlayerProvider"/> or the entity table.</summary>
-    internal IEnumerable<Entity> Players()
+    internal List<Entity> Players()
     {
+        _playersScratch.Clear();
         if (PlayerProvider is not null)
         {
-            foreach (var p in PlayerProvider())
-                if (!p.IsFreed)
-                    yield return p;
-            yield break;
+            IEnumerable<Player> src = PlayerProvider();
+            if (src is IReadOnlyList<Player> list)
+            {
+                for (int i = 0; i < list.Count; i++)
+                {
+                    Player p = list[i];
+                    if (!p.IsFreed)
+                        _playersScratch.Add(p);
+                }
+            }
+            else
+            {
+                foreach (var p in src)
+                    if (!p.IsFreed)
+                        _playersScratch.Add(p);
+            }
+            return _playersScratch;
         }
         foreach (var e in Api.Entities.FindByClass("player"))
             if (!e.IsFreed)
-                yield return e;
+                _playersScratch.Add(e);
+        return _playersScratch;
     }
 
     /// <summary>
@@ -326,11 +344,17 @@ public sealed partial class BotBrain
     /// distance ~0: that made a bot carrier pass the flag to a non-solid free-fly camera, skewed the CTF
     /// defense/offense census, and routed Freeze-Tag bots to a spectator.
     /// </summary>
-    internal IEnumerable<Entity> LivePlayers()
+    internal List<Entity> LivePlayers()
     {
-        foreach (Entity e in Players())
+        _livePlayersScratch.Clear();
+        List<Entity> all = Players();
+        for (int i = 0; i < all.Count; i++)
+        {
+            Entity e = all[i];
             if (e is not Player { IsObserver: true })
-                yield return e;
+                _livePlayersScratch.Add(e);
+        }
+        return _livePlayersScratch;
     }
 
     /// <summary>QC <c>STAT(FROZEN, e) || StatusEffects_active(STATUSEFFECT_Frozen, e)</c> — a frozen player
@@ -531,6 +555,13 @@ public sealed partial class BotBrain
                 _neuralTicksUntilThink--;
                 MovementInput repeat = LastInput;
                 repeat.FrameTime = dt;
+                if (bot.Enemy is { IsFreed: false } curEnemy && !ShouldAttack(bot, curEnemy))
+                {
+                    bot.Enemy = null;
+                    repeat.ButtonAttack1 = false;
+                    repeat.ButtonAttack2 = false;
+                    LastInput = repeat;
+                }
                 if (bot.ViewAngles != Vector3.Zero && bot.ViewAngles != repeat.ViewAngles)
                 {
                     repeat.ViewAngles = bot.ViewAngles;
@@ -566,6 +597,13 @@ public sealed partial class BotBrain
         {
             MovementInput repeat = LastInput;
             repeat.FrameTime = dt;
+            if (bot.Enemy is { IsFreed: false } curEnemy && !ShouldAttack(bot, curEnemy))
+            {
+                bot.Enemy = null;
+                repeat.ButtonAttack1 = false;
+                repeat.ButtonAttack2 = false;
+                LastInput = repeat;
+            }
             if (bot.ViewAngles != Vector3.Zero && bot.ViewAngles != repeat.ViewAngles)
             {
                 repeat.ViewAngles = bot.ViewAngles;
@@ -1001,7 +1039,7 @@ public sealed partial class BotBrain
             _aimTime = now + AimInterval;
 
         var enemy = bot.Enemy;
-        if (enemy is { IsFreed: false })
+        if (enemy is { IsFreed: false } && ShouldAttack(bot, enemy))
         {
             wantAttack = AimAndDecideFire(enemy, dt, now);
             // QC per-weapon wr_aim: some weapons route the bot's shot onto the SECONDARY fire by range (e.g. the
@@ -1024,8 +1062,8 @@ public sealed partial class BotBrain
             // this frame, a skill >= 2 bot may remote-detonate its in-flight rockets when the predicted splash
             // damage favours it. This runs independently of the primary-fire decision and, when it fires the
             // secondary, suppresses the primary ("don't fire a new shot at the same time", devastator.qc:447-449).
-            if (ChosenWeapon is { } dw
-                && dw.BotWantsDetonate(bot, new WeaponSlot(0), Skill, Players(), ShouldAttack))
+            if (ChosenWeapon is { SupportsBotDetonate: true } dw
+                && dw.BotWantsDetonate(bot, new WeaponSlot(0), Skill, Players(), ShouldAttackDelegate))
             {
                 wantAttack = false;
                 wantAttack2 = true;
@@ -1568,27 +1606,37 @@ public sealed partial class BotBrain
     /// prefer e.g. Vortex at range and Shotgun up close exactly like stock. Returns null if none of the listed
     /// weapons are owned (the caller then falls back to any owned weapon).
     /// </summary>
+    private static readonly Dictionary<string, (string Raw, Weapon[] Weapons)> _priorityListCache = new(StringComparer.Ordinal);
+    private static int _priorityListGeneration = -1;
+    private static string? _cachedDistRaw;
+    private static float _cachedDistClose, _cachedDistFar;
+    private static bool _cachedDistValid;
+
     private Weapon? PickFromPriority(string cvarName, bool combo = false)
     {
+        if (_priorityListGeneration != GameRegistries.ResetGeneration)
+        {
+            _priorityListCache.Clear();
+            _priorityListGeneration = GameRegistries.ResetGeneration;
+        }
         string list = Api.Cvars.GetString(cvarName);
         if (string.IsNullOrWhiteSpace(list)) return null;
-        foreach (string netName in list.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries))
+        if (!_priorityListCache.TryGetValue(cvarName, out var cached) || !string.Equals(cached.Raw, list, StringComparison.Ordinal))
         {
-            Weapon? w = Weapons.ByName(netName);
-            if (w is null) continue;
-
-            // QC client_hasweapon(this, w, weaponentity, andammo = true, complain = false) — havocbot.qc:1516,
-            // 1571, 1585, 1598. OWNERSHIP IS NOT ENOUGH: an owned-but-dry weapon is skipped so the loop falls
-            // through to the next entry. Without this the bot re-equips its empty top-priority gun every
-            // ChooseWeapon tick, the fire gate's ammo auto-switch yanks it straight back, and the slot spends
-            // its life in drop/raise where every shot is rejected.
-            // See planning/bot-ai-parity-2026-08-03.md F1.
+            string[] tokens = list.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+            var resolved = new List<Weapon>(tokens.Length);
+            for (int i = 0; i < tokens.Length; i++)
+                if (Weapons.ByName(tokens[i]) is { } found)
+                    resolved.Add(found);
+            cached = (list, resolved.ToArray());
+            _priorityListCache[cvarName] = cached;
+        }
+        Weapon[] arr = cached.Weapons;
+        for (int i = 0; i < arr.Length; i++)
+        {
+            Weapon w = arr[i];
             if (!Inventory.ClientHasWeapon(Bot, w, andAmmo: true, complain: false)) continue;
-
-            // QC (havocbot.qc:1573/1587/1600): skip the weapon we just fired when a combo is in play, and skip
-            // anything scheduled for reloading.
             if ((combo && ReferenceEquals(w, ChosenWeapon)) || ChooseWeaponCheckReload(w)) continue;
-
             return w; // first eligible in priority order wins (QC's ordered list scan)
         }
         return null;
@@ -1601,17 +1649,20 @@ public sealed partial class BotBrain
     /// </summary>
     private Weapon? PickRotating(float secsPerWeapon)
     {
+        IReadOnlyList<Weapon> all = Weapons.All;
+        int n = all.Count;
         int count = 0;
-        foreach (Weapon w in Weapons.All)
-            if (Bot.OwnedWeaponSet.Has(w))
+        for (int i = 0; i < n; i++)
+            if (Bot.OwnedWeaponSet.Has(all[i]))
                 count++;
         if (count == 0)
             return null;
         // Bot entity slots are NEGATIVE (server-assigned), so take the magnitude for the phase — the modulo
         // must see only non-negative terms or it returns a negative index and the pick silently misses.
         int idx = ((int)(Now / secsPerWeapon) + System.Math.Abs(Bot.Index)) % count;
-        foreach (Weapon w in Weapons.All)
+        for (int i = 0; i < n; i++)
         {
+            Weapon w = all[i];
             if (!Bot.OwnedWeaponSet.Has(w))
                 continue;
             if (idx-- == 0)
@@ -1652,13 +1703,24 @@ public sealed partial class BotBrain
     {
         string s = Api.Cvars.GetString("bot_ai_custom_weapon_priority_distances");
         if (string.IsNullOrWhiteSpace(s)) return;
-        var parts = s.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
-        if (parts.Length >= 2
-            && float.TryParse(parts[0], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float a)
-            && float.TryParse(parts[1], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float b))
+        if (!string.Equals(s, _cachedDistRaw, StringComparison.Ordinal))
         {
-            close = MathF.Min(a, b);
-            far = MathF.Max(a, b);
+            _cachedDistRaw = s;
+            _cachedDistValid = false;
+            var parts = s.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length >= 2
+                && float.TryParse(parts[0], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float a)
+                && float.TryParse(parts[1], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float b))
+            {
+                _cachedDistClose = MathF.Min(a, b);
+                _cachedDistFar = MathF.Max(a, b);
+                _cachedDistValid = true;
+            }
+        }
+        if (_cachedDistValid)
+        {
+            close = _cachedDistClose;
+            far = _cachedDistFar;
         }
     }
 
@@ -1834,6 +1896,9 @@ public sealed partial class BotBrain
     /// dead/frozen/non-damageable/notarget/alpha-invisible targets. A target "in chat" is spared unless
     /// <c>bot_typefrag</c> is on. Items are never attacked.
     /// </summary>
+    /// <summary>Cached delegate so <c>BotWantsDetonate</c> never allocates per bot think.</summary>
+    internal static readonly Func<Entity, Entity, bool> ShouldAttackDelegate = ShouldAttack;
+
     public static bool ShouldAttack(Entity self, Entity targ)
     {
         bool teamplay = Cvars.Teamplay;

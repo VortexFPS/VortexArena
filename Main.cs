@@ -127,6 +127,46 @@ public partial class Main : Node
             int mdl = Array.IndexOf(args, "--model");
             if (mdl >= 0 && mdl + 1 < args.Length)
                 shell.BootModel = args[mdl + 1];
+            // `--anim-lab <routine>` [+ `--anim-lab-csv <file>`]: run that model through a scripted movement routine
+            // (PlayerMotionScript.Names) and quit. Add Godot's own `--write-movie out.avi --fixed-fps 60` to film it.
+            int lab = Array.IndexOf(args, "--anim-lab"), labCsv = Array.IndexOf(args, "--anim-lab-csv");
+            if (lab >= 0)
+                shell.BootAnimLab = lab + 1 < args.Length && !args[lab + 1].StartsWith("--") ? args[lab + 1] : "run";
+            if (labCsv >= 0 && labCsv + 1 < args.Length)
+                shell.AnimLabCsv = args[labCsv + 1];
+            shell.CheckModels = Array.IndexOf(args, "--check-models") >= 0;
+            // `--menu-stage [shot]`: the frozen battle scene planned for behind the main menu (prototype). Extra
+            // flags: `--menu-stage-capture <dir>` saves every shot and quits, `--menu-stage-def <file>` reads the
+            // scene description from disk instead of the gamedir.
+            int mst = Array.IndexOf(args, "--menu-stage");
+            if (mst >= 0)
+            {
+                shell.BootMenuStage = mst + 1 < args.Length && !args[mst + 1].StartsWith("--") ? args[mst + 1] : "home";
+                int msc = Array.IndexOf(args, "--menu-stage-capture"), msd = Array.IndexOf(args, "--menu-stage-def");
+                if (msc >= 0 && msc + 1 < args.Length) shell.MenuStageCaptureDir = args[msc + 1];
+                if (msd >= 0 && msd + 1 < args.Length) shell.MenuStageDefFile = args[msd + 1];
+            }
+            // `--capture-map-media <map> --capture-out <dir> [--capture-preview] [--capture-minimap]`: take the map's
+            // 1080p preview and its minimap from above, and quit (docs/MAP-MEDIA-PIPELINE.md).
+            int cmm = Array.IndexOf(args, "--capture-map-media");
+            if (cmm >= 0)
+            {
+                int cmo = Array.IndexOf(args, "--capture-out");
+                bool preview = Array.IndexOf(args, "--capture-preview") >= 0, minimap = Array.IndexOf(args, "--capture-minimap") >= 0;
+                shell.BootMapMedia = new MapMediaCapturer
+                {
+                    Name = "MapMediaCapturer",
+                    Map = cmm + 1 < args.Length && !args[cmm + 1].StartsWith("--") ? args[cmm + 1] : "",
+                    OutDir = cmo >= 0 && cmo + 1 < args.Length ? args[cmo + 1] : "",
+                    Preview = preview || !minimap,
+                    Minimap = minimap || !preview,
+                };
+            }
+            // `--playdemo <path>` boots straight into a demo replay (a ReplayMode listen server + free-fly
+            // observer), bypassing the menu — the .xgd path is an OS path or a user://[demos/] relative name.
+            int pd = Array.IndexOf(args, "--playdemo");
+            if (pd >= 0 && pd + 1 < args.Length)
+                shell.PlayDemoPath = args[pd + 1];
             int gt = Array.IndexOf(args, "--gametype");
             if (gt >= 0 && gt + 1 < args.Length)
                 shell.BootGametype = args[gt + 1];
@@ -378,7 +418,8 @@ public partial class Main : Node
         _sigInt = null;
         TraceLifetime("shutdown handlers released");
 
-        // Stop asset producers before shutting down the decoder and flushing pending DDS writes.
+        // Stop background menu-scene preparation and asset producers before shutting down decoders and flushing DDS writes.
+        VortexArena.Game.Menu.Stage.MenuStage.BeginShutdown();
         VortexArena.Game.Client.BackgroundAssetStreamer.BeginShutdown();
         // Native and legacy playback share a separate Vorbis worker across matches.
         if (VortexArena.Game.Audio.DpSampleBank.EngineDecodes.StopAndJoin())
@@ -470,6 +511,8 @@ public partial class Main : Node
     /// </summary>
     private void MaybeCaptureScreenshot(string[] args)
     {
+        if (Array.IndexOf(args, "--menu-script") is >= 0 and var m && m + 1 < args.Length)
+            AddChild(new MenuScript { Name = "MenuScript", Steps = args[m + 1].Split(';') });
         int i = Array.IndexOf(args, "--screenshot");
         if (i < 0 || i + 1 >= args.Length)
             return;

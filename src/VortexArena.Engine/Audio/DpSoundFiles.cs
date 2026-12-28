@@ -196,11 +196,11 @@ public static class DpSoundFiles
     /// </summary>
     public static OggInfo? ReadOggInfo(ReadOnlySpan<byte> ogg)
     {
-        List<byte[]> packets = new();
+        List<byte[]> packets = new(2);
         int at = 0;
         uint serial = 0;
         bool haveSerial = false;
-        List<byte> packet = new();
+        List<byte> packet = new(256);
         while (packets.Count < 2 && at + 27 <= ogg.Length && Tag(ogg, at, "OggS"))
         {
             int segments = ogg[at + 26];
@@ -215,7 +215,12 @@ public static class DpSoundFiles
                 if (offset + size > ogg.Length) return null;
                 if (mine)
                 {
-                    packet.AddRange(ogg.Slice(offset, size).ToArray());
+                    if (size > 0)
+                    {
+                        int cur = packet.Count;
+                        System.Runtime.InteropServices.CollectionsMarshal.SetCount(packet, cur + size);
+                        ogg.Slice(offset, size).CopyTo(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(packet).Slice(cur, size));
+                    }
                     if (size < 255)
                     {
                         if (packets.Count < 2) packets.Add(packet.ToArray());

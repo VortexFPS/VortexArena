@@ -136,7 +136,7 @@ public sealed class Cts : GameType
     public Cts()
     {
         NetName = "cts";
-        DisplayName = "Race CTS";
+        DisplayName = "Race";
         TeamGame = false;
     }
 

@@ -77,6 +77,9 @@ public sealed partial class ShellCasings : Node3D
     private Func<NVec3, NVec3, CasingTrace>? _traceHook;
     private DebrisTrace? _traceOverride;
     internal DebrisTrace? WorldTrace { get; set; }
+    /// <summary>Optional <see cref="SharedMeshCache"/> ownership scope (non-null for private loaders such as
+    /// legacy sessions so cached meshes/materials are cleared and disposed on teardown).</summary>
+    internal object? MeshCacheScope { get; set; }
 
     /// <summary>
     /// Optional host-supplied model loader (e.g. <c>AssetLoader.LoadModel</c>): given a virtual model path
@@ -114,6 +117,11 @@ public sealed partial class ShellCasings : Node3D
         }
         FadeShaderBySource.AddOrUpdate(source, new FadeShaderEntry(entry));
     }
+
+    /// <summary>Return the cached alpha-fade shader variant for <paramref name="source"/> so
+    /// <see cref="GpuWarmPass"/> can compile its <c>MultiMesh(UseColors=true)</c> pipeline during map load.</summary>
+    internal static Shader? GetWarmupFadeShader(Shader source)
+        => source is not null ? ResolveFadeShader(source)?.Variant : null;
 
     /// <summary>One simulated casing (pure data — no node, no allocation).</summary>
     private struct Casing
@@ -184,7 +192,12 @@ public sealed partial class ShellCasings : Node3D
         if (_pool.IsEmpty)
         {
             for (int k = 0; k < _batches.Length; k++)
-                if (_batches[k] is { } idle && idle.Visible != 0) { idle.Mesh.VisibleInstanceCount = 0; idle.Visible = 0; }
+                if (_batches[k] is { } idle && idle.Visible != 0)
+                {
+                    idle.Mesh.VisibleInstanceCount = 0;
+                    idle.Visible = 0;
+                    idle.Node.Visible = false;
+                }
             return;
         }
 
@@ -236,7 +249,15 @@ public sealed partial class ShellCasings : Node3D
             if (_batches[k] is not { } bb)
                 continue;
             int want = counts[k];
-            if (bb.Visible != want) { bb.Mesh.VisibleInstanceCount = want; bb.Visible = want; }
+            if (bb.Visible != want)
+            {
+                bool wasVis = bb.Visible > 0;
+                bool nowVis = want > 0;
+                bb.Mesh.VisibleInstanceCount = want;
+                bb.Visible = want;
+                if (wasVis != nowVis)
+                    bb.Node.Visible = nowVis;
+            }
         }
     }
 
@@ -249,10 +270,13 @@ public sealed partial class ShellCasings : Node3D
             SoundHook?.Invoke(RandomImpactSound(c.Kind), impact.Origin);
     }
 
+    private static readonly string[] ShellSounds = { "weapons/casings1.wav", "weapons/casings2.wav", "weapons/casings3.wav" };
+    private static readonly string[] BrassSounds = { "weapons/brass1.wav", "weapons/brass2.wav", "weapons/brass3.wav" };
+
     private static string RandomImpactSound(CasingKind kind)
     {
-        int n = GD.RandRange(1, 3);
-        return kind == CasingKind.Shell ? $"weapons/casings{n}.wav" : $"weapons/brass{n}.wav";
+        int i = GD.RandRange(0, 2);
+        return kind == CasingKind.Shell ? ShellSounds[i] : BrassSounds[i];
     }
 
     // ------------------------------------------------------------------------------------------------
@@ -307,6 +331,9 @@ public sealed partial class ShellCasings : Node3D
             CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,
             GIMode = GeometryInstance3D.GIModeEnum.Disabled,
             ExtraCullMargin = 16384f,
+            // Tiny brass casings are invisible in distorted water reflections; also start hidden until active.
+            Layers = 1u | VortexArena.Formats.Materials.DpSurfaceShaderGen.WaterRenderSkipBit,
+            Visible = false,
         };
         return new Batch { Node = node, Mesh = instances, BaseXform = pose };
     }
@@ -411,7 +438,7 @@ public sealed partial class ShellCasings : Node3D
     private (Mesh, Material?, Transform3D) ResolveMesh(CasingKind kind)
     {
         string vpath = kind == CasingKind.Shell ? "models/casing_shell.mdl" : "models/casing_bronze.iqm";
-        if (ModelLoader is not null && SharedMeshCache.Instantiate(vpath, () => ModelLoader(vpath)) is { } mi)
+        if (ModelLoader is not null && SharedMeshCache.Instantiate(vpath, () => ModelLoader(vpath), MeshCacheScope) is { } mi)
         {
             Material? mat = mi.MaterialOverride;
             if (mat is null && mi.GetSurfaceOverrideMaterialCount() > 0)
@@ -465,9 +492,11 @@ public sealed partial class ShellCasings : Node3D
             Batch fade = CreateBatch(kind, mesh, material, pose, fading: true, 1);
             opaque.Mesh.SetInstanceTransform(0, pose);
             opaque.Mesh.VisibleInstanceCount = 1;
+            opaque.Node.Visible = true;
             fade.Mesh.SetInstanceTransform(0, pose);
             fade.Mesh.SetInstanceColor(0, new Color(1f, 1f, 1f, 0.5f));
             fade.Mesh.VisibleInstanceCount = 1;
+            fade.Node.Visible = true;
             list.Add(opaque.Node);
             list.Add(fade.Node);
         }

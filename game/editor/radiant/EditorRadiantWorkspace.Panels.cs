@@ -23,7 +23,6 @@ public sealed partial class EditorRadiantWorkspace
 
     private EditorRadiantChrome _radiantChrome = null!;
     private VBoxContainer _rightDockWrapper = null!;
-    private EditorSegmentedControl _rightDockTabs = null!;
     private EditorEntityPanel _entityPanel = null!;
     private EditorSurfacePanel _surfacePanel = null!;
     private EditorRadiantStatusBar _radiantStatusBar = null!;
@@ -33,6 +32,9 @@ public sealed partial class EditorRadiantWorkspace
     private EditorThumbnailCache? _thumbnails;
     private bool _materialsPopulated;
     private string _activeRightDockTab = DockTabSurface;
+    private int _lastStatusSelCount = -1;
+    private VmapSelectionKind _lastStatusSelKind = VmapSelectionKind.None;
+    private string _lastStatusSelSummary = "No selection";
 
     /// <summary>R4 top menu bar and icon toolbar mounted in Radiant workspace.</summary>
     public EditorRadiantChrome Chrome => _radiantChrome;
@@ -120,27 +122,26 @@ public sealed partial class EditorRadiantWorkspace
         _radiantChrome.HoverExplanationChanged += OnPanelHoverExplanation;
         SetTopChrome(_radiantChrome);
 
+        // Mockup 04 3-column layout: Entities on the left dock, 4-pane grid in center, Surface & Textures on the right dock.
+        _entityPanel = new EditorEntityPanel
+        {
+            ApplyOpSink = _commitOpSink,
+            CommandSink = _commandSink,
+            EntitySelected = OnEntityListEntrySelected,
+            SizeFlagsHorizontal = SizeFlags.ExpandFill,
+            SizeFlagsVertical = SizeFlags.ExpandFill,
+            Visible = true,
+        };
+        _entityPanel.HoverExplanationChanged += OnPanelHoverExplanation;
+        SetLeftDock(_entityPanel);
+
         _rightDockWrapper = new VBoxContainer
         {
             Name = "RadiantRightDock",
             SizeFlagsVertical = SizeFlags.ExpandFill,
             MouseFilter = MouseFilterEnum.Stop,
         };
-        _rightDockWrapper.AddThemeConstantOverride(EditorHudStyle.PropSeparation, 4);
-
-        _rightDockTabs = new EditorSegmentedControl
-        {
-            Name = "RightDockTabs",
-            SizeFlagsHorizontal = SizeFlags.ExpandFill,
-        };
-        _rightDockTabs.SetItems(new[]
-        {
-            new EditorSegmentItem(DockTabSurface, "Surface & Textures", EditorIconId.ToolShader, Tooltip: "Surface UV controls and texture gallery (S / T)"),
-            new EditorSegmentItem(DockTabEntity, "Entities", EditorIconId.ToolEntity, Tooltip: "Entity list and plain-language inspector (L / N)"),
-        });
-        _rightDockTabs.Select(DockTabSurface, notify: false);
-        _rightDockTabs.SelectionChanged += SelectRightDockTab;
-        _rightDockWrapper.AddChild(_rightDockTabs);
+        _rightDockWrapper.AddThemeConstantOverride(EditorHudStyle.PropSeparation, 0);
 
         _surfacePanel = new EditorSurfacePanel
         {
@@ -149,22 +150,11 @@ public sealed partial class EditorRadiantWorkspace
             Thumbnails = _thumbnails,
             SizeFlagsHorizontal = SizeFlags.ExpandFill,
             SizeFlagsVertical = SizeFlags.ExpandFill,
+            Visible = true,
         };
         _surfacePanel.HoverExplanationChanged += OnPanelHoverExplanation;
         _surfacePanel.RefusalRaised += OnPanelRefusal;
         _rightDockWrapper.AddChild(_surfacePanel);
-
-        _entityPanel = new EditorEntityPanel
-        {
-            ApplyOpSink = _commitOpSink,
-            CommandSink = _commandSink,
-            EntitySelected = OnEntityListEntrySelected,
-            SizeFlagsHorizontal = SizeFlags.ExpandFill,
-            SizeFlagsVertical = SizeFlags.ExpandFill,
-            Visible = false,
-        };
-        _entityPanel.HoverExplanationChanged += OnPanelHoverExplanation;
-        _rightDockWrapper.AddChild(_entityPanel);
 
         SetRightDock(_rightDockWrapper);
 
@@ -177,9 +167,9 @@ public sealed partial class EditorRadiantWorkspace
         _activeRightDockTab = string.Equals(tabId, DockTabEntity, StringComparison.Ordinal)
             ? DockTabEntity
             : DockTabSurface;
-        _rightDockTabs.Select(_activeRightDockTab, notify: false);
-        _surfacePanel.Visible = _activeRightDockTab == DockTabSurface;
-        _entityPanel.Visible = _activeRightDockTab == DockTabEntity;
+        // Both docks stay visible side-by-side in the 3-column Radiant layout (Mockup 04).
+        _surfacePanel.Visible = true;
+        _entityPanel.Visible = true;
     }
 
     private void OnPanelHoverExplanation(string explanation)
@@ -216,8 +206,8 @@ public sealed partial class EditorRadiantWorkspace
         _entityPanel?.ApplyHudScale(scale);
         _surfacePanel?.ApplyHudScale(scale);
         _radiantStatusBar?.ApplyHudScale(scale);
-        if (_rightDockTabs is not null)
-            _rightDockTabs.HudScale = scale;
+        if (_entityPanel is not null)
+            _entityPanel.CustomMinimumSize = new Vector2(EditorHudStyle.Px(EditorEntityPanel.BaseWidthPx, scale), 0f);
         if (_rightDockWrapper is not null)
             _rightDockWrapper.CustomMinimumSize = new Vector2(EditorHudStyle.Px(EditorSurfacePanel.BaseWidthPx, scale), 0f);
     }
@@ -240,8 +230,10 @@ public sealed partial class EditorRadiantWorkspace
         ToolMode activeMode = controller?.Mode ?? ToolMode.Object;
         _radiantChrome.Sync(activeTool, activeMode);
 
-        // Populate material browser catalog lazily from current document if asset catalog wasn't pushed yet
-        if (!_materialsPopulated && doc is not null && doc.Brushes.Count > 0)
+        // Populate material browser catalog lazily ONLY when the user opens the Textures tab so opening
+        // Radiant on 75k-brush maps never stalls scanning 450k faces and building 160 hidden thumbnail tiles.
+        if (!_materialsPopulated && _surfacePanel.Visible && _surfacePanel.IsTexturesTabActive
+            && doc is not null && doc.Brushes.Count > 0)
         {
             var seen = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
             for (int b = 0; b < doc.Brushes.Count; b++)
@@ -255,20 +247,31 @@ public sealed partial class EditorRadiantWorkspace
             }
             if (seen.Count > 0)
                 _surfacePanel.SetMaterials(seen);
+            _materialsPopulated = true;
         }
 
-        EditorEntityLabelStyle labelStyle = ParseEntityLabelStyle(
-            cvars?.GetString(EditorCvarRegistry.CvarEntityLabels));
-        _entityPanel.Sync(doc, selection, defs: null, geometryVersion: geomVer, labelStyle: labelStyle);
-        _surfacePanel.Sync(doc, selection, geometryVersion: geomVer, textureLock: controller?.TextureLock ?? true);
+        if (_entityPanel is { Visible: true })
+        {
+            EditorEntityLabelStyle labelStyle = ParseEntityLabelStyle(
+                cvars?.GetString(EditorCvarRegistry.CvarEntityLabels));
+            _entityPanel.Sync(doc, selection, defs: null, geometryVersion: geomVer, labelStyle: labelStyle);
+        }
+        if (_surfacePanel.Visible)
+            _surfacePanel.Sync(doc, selection, geometryVersion: geomVer, textureLock: controller?.TextureLock ?? true);
 
         int selCount = selection?.Count ?? 0;
         VmapSelectionKind selKind = selCount > 0 ? selection![0].Kind : VmapSelectionKind.None;
-        string selSummary = selCount == 0
-            ? "No selection"
-            : selCount == 1
-                ? $"1 {selKind.ToString().ToLowerInvariant()}"
-                : $"{selCount} items";
+        if (selCount != _lastStatusSelCount || selKind != _lastStatusSelKind)
+        {
+            _lastStatusSelCount = selCount;
+            _lastStatusSelKind = selKind;
+            _lastStatusSelSummary = selCount == 0
+                ? "No selection"
+                : selCount == 1
+                    ? $"1 {selKind.ToString().ToLowerInvariant()}"
+                    : $"{selCount} items";
+        }
+        string selSummary = _lastStatusSelSummary;
 
         RadiantActionStatus lastStatus = Interaction.LastStatus;
         var statusState = new EditorRadiantStatusState

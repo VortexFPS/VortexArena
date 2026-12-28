@@ -10,6 +10,7 @@ using Godot;
 using VortexArena.Common.Framework;
 using VortexArena.Common.Gameplay;
 using VortexArena.Engine.Simulation;
+using VortexArena.Formats.Materials;
 using VortexArena.Game.Loaders;
 using VortexArena.Game.Loaders.Models;
 
@@ -20,6 +21,7 @@ public partial class ClientWorld
     private readonly record struct StaticBatchKey(
         string Model,
         int Skin,
+        int StaticFrame,
         int PartIndex,
         ulong OverrideId,
         GeometryInstance3D.ShadowCastingSetting CastShadow,
@@ -36,11 +38,14 @@ public partial class ClientWorld
         public GeometryInstance3D.ShadowCastingSetting BaseCastShadow;
         public int SurfaceCount;
         public bool HasMultiSurfaceOverride;
+        public Mesh? CachedEffectiveMesh;
         public Material? CachedOverride;
         public ulong CachedOverrideId;
         public bool CachedTransparent;
         public int CachedMatVersion = -1;
+        public string? CachedBatchModel;
         public int CachedBatchSkin = int.MinValue;
+        public int CachedBatchFrame = int.MinValue;
         public bool CachedBatchNoShadow;
         public ItemTintSpec CachedBatchTint;
         public NativeStaticBatch? CachedBatch;
@@ -69,6 +74,7 @@ public partial class ClientWorld
     }
 
     private readonly Dictionary<StaticBatchKey, NativeStaticBatch> _nativeStaticBatches = new();
+    private readonly Dictionary<(ulong BaseMeshId, ulong SurfaceHash), Mesh> _multiOvMeshCache = new();
     private readonly List<NativeStaticBatch> _activeNativeBatches = new();
     private readonly List<StaticBatchPartRef> _batchedPartsPrev = new();
     private readonly List<StaticBatchPartRef> _batchedPartsCurr = new();
@@ -81,6 +87,7 @@ public partial class ClientWorld
     // interp reset bits, ignored passthroughs). Entities carrying only these bits batch cleanly.
     private const int BatchBenignEffectBits =
         CsqcModelEffectFlags.EF_NOSHADOW
+        | CsqcModelEffectFlags.EF_FULLBRIGHT
         | CsqcModelEffectFlags.EF_LOWPRECISION
         | CsqcModelEffectFlags.EF_MUZZLEFLASH
         | CsqcModelEffectFlags.EF_NOGUNBOB
@@ -104,18 +111,14 @@ public partial class ClientWorld
         _activeNativeBatches.Clear();
         _batchedPartsCurr.Clear();
 
-        // Pure-C# cached camera frustum (zero cam.GetFrustum() allocation) when no secondary cameras
-        // (portals or water reflections) are active so behind-camera entities stay on their own
-        // MeshInstance3D and MultiMesh batches stay tight; when portals/water render, batch all PVS-visible
-        // static entities so secondary viewports benefit from instancing too.
-        bool useFrustum = PortalRenderer.ActiveExitViewsQuake.Count == 0
-            && WaterRenderer.ActiveRenderedPlanes == 0
-            && CameraFrustumCache.Ensure(FrameCamera());
+        // Pure-C# multi-frustum union (main camera + any active portal/water reflection cameras registered
+        // this frame): keeps behind-camera entities culled even when portals or water reflections are visible.
+        bool useFrustum = CameraFrustumCache.Ensure(FrameCamera());
 
         for (int idx = 0; idx < _liveEntityScratch.Count; idx++)
         {
             (EntityNode node, Entity e) = _liveEntityScratch[idx];
-            if (!node.EffectiveVisible)
+            if (!node.EffectiveVisible || node.HoldStill || _graceHidden.Contains(e.Index))
                 continue;
             if (!_csqc.TryGetValue(e.Index, out CsqcState? st))
                 continue;
@@ -138,9 +141,8 @@ public partial class ClientWorld
             ItemTintSpec tint = st.ItemTintSpecValid ? st.ItemTintSpecApplied : ItemTintSpec.None;
             if (tint.Kind == ItemTintKind.Colormod)
             {
-                // Dark flat ghost silhouettes use a per-entity MaterialOverride; skip those.
-                float maxC = MathF.Max(tint.Colormod.X, MathF.Max(tint.Colormod.Y, tint.Colormod.Z));
-                if (maxC <= GhostDarkMax)
+                // Dark ghost silhouettes may use a per-entity MaterialOverride; skip those.
+                if (ItemTintRules.IsSilhouette(new System.Numerics.Vector3(tint.Colormod.X, tint.Colormod.Y, tint.Colormod.Z)))
                     continue;
             }
 
@@ -150,7 +152,9 @@ public partial class ClientWorld
             StaticBatchPartRef[] parts = st.StaticBatchParts!;
             Transform3D nodeXform = node.CachedTransform;
             bool noShadow = (e.Effects & CsqcModelEffectFlags.EF_NOSHADOW) != 0;
+            bool fullbright = (ef & CsqcModelEffectFlags.EF_FULLBRIGHT) != 0;
             int skin = (int)e.Skin;
+            int staticFrame = st.DeferredMorphFrame;
             int matVer = st.StaticBatchMatVersion;
 
             for (int p = 0; p < parts.Length; p++)
@@ -168,18 +172,55 @@ public partial class ClientWorld
                     }
                     part.CachedTransparent = mi.Transparency > 0.001f;
                     Material? effOv = mi.MaterialOverride;
+                    Mesh effMesh = part.Mesh;
+                    ulong ovKey = effOv is not null ? effOv.GetInstanceId() : 0UL;
                     int sc = part.SurfaceCount;
                     bool hasMultiOv = false;
                     if (effOv is null && sc == 1)
-                        effOv = mi.GetSurfaceOverrideMaterial(0);
-                    else if (sc > 1)
                     {
+                        effOv = mi.GetSurfaceOverrideMaterial(0);
+                        ovKey = effOv is not null ? effOv.GetInstanceId() : 0UL;
+                    }
+                    else if (effOv is null && sc > 1)
+                    {
+                        ulong surfHash = 14695981039346656037UL;
+                        bool anyOv = false;
                         for (int s = 0; s < sc; s++)
-                            if (mi.GetSurfaceOverrideMaterial(s) is not null) { hasMultiOv = true; break; }
+                        {
+                            Material? sm = mi.GetSurfaceOverrideMaterial(s);
+                            if (sm is not null) anyOv = true;
+                            surfHash = (surfHash ^ (sm is not null ? sm.GetInstanceId() : 0UL)) * 1099511628211UL;
+                        }
+                        if (anyOv)
+                        {
+                            // Bake per-surface overrides into a shared cloned Mesh once per distinct
+                            // (baseMesh, surfaceOverrideSet) so multi-surface props/lights/jumppads batch cleanly!
+                            var mk = (part.Mesh.GetInstanceId(), surfHash);
+                            if (!_multiOvMeshCache.TryGetValue(mk, out Mesh? bakedMesh) || !GodotObject.IsInstanceValid(bakedMesh))
+                            {
+                                if (part.Mesh.Duplicate(false) is Mesh dup)
+                                {
+                                    for (int s = 0; s < sc; s++)
+                                        if (mi.GetSurfaceOverrideMaterial(s) is { } sm)
+                                            dup.SurfaceSetMaterial(s, sm);
+                                    _multiOvMeshCache[mk] = bakedMesh = dup;
+                                }
+                                else
+                                {
+                                    hasMultiOv = true;
+                                }
+                            }
+                            if (bakedMesh is not null)
+                            {
+                                effMesh = bakedMesh;
+                                ovKey = surfHash;
+                            }
+                        }
                     }
                     part.HasMultiSurfaceOverride = hasMultiOv;
+                    part.CachedEffectiveMesh = effMesh;
                     part.CachedOverride = effOv;
-                    part.CachedOverrideId = effOv is not null ? effOv.GetInstanceId() : 0UL;
+                    part.CachedOverrideId = ovKey;
                     part.BaseCastShadow = mi.CastShadow;
                     part.CachedMatVersion = matVer;
                     part.CachedBatch = null;
@@ -187,26 +228,36 @@ public partial class ClientWorld
 
                 if (part.CachedTransparent || part.HasMultiSurfaceOverride)
                     continue;
+                // EF_FULLBRIGHT only changes rendering on per-instance BaseMaterial3D MaterialOverrides
+                // (CsqcModelEffects.SetFullbright); skip batching only when that override actually exists.
+                if (fullbright && part.CachedOverride is BaseMaterial3D)
+                    continue;
 
                 NativeStaticBatch? batch = part.CachedBatch;
-                if (batch is null || part.CachedBatchSkin != skin || part.CachedBatchNoShadow != noShadow || part.CachedBatchTint != tint)
+                if (batch is null
+                    || !string.Equals(part.CachedBatchModel, model, StringComparison.Ordinal)
+                    || part.CachedBatchSkin != skin || part.CachedBatchFrame != staticFrame
+                    || part.CachedBatchNoShadow != noShadow || part.CachedBatchTint != tint)
                 {
                     var castShadow = noShadow ? GeometryInstance3D.ShadowCastingSetting.Off : part.BaseCastShadow;
-                    var key = new StaticBatchKey(model, skin, p, part.CachedOverrideId, castShadow, tint);
+                    var key = new StaticBatchKey(model, skin, staticFrame, p, part.CachedOverrideId, castShadow, tint);
+                    Mesh batchMesh = part.CachedEffectiveMesh ?? part.Mesh;
                     if (!_nativeStaticBatches.TryGetValue(key, out batch))
                     {
                         if (_nativeStaticBatches.Count >= 512)
                             continue;
-                        batch = CreateNativeStaticBatch(part.Mesh, part.CachedOverride, castShadow, tint);
+                        batch = CreateNativeStaticBatch(batchMesh, part.CachedOverride, castShadow, tint);
                         _nativeStaticBatches[key] = batch;
                     }
                     else if (batch.Mesh is null || !GodotObject.IsInstanceValid(batch.Mesh))
                     {
-                        batch.Mesh = part.Mesh;
-                        batch.MultiMesh.Mesh = part.Mesh;
+                        batch.Mesh = batchMesh;
+                        batch.MultiMesh.Mesh = batchMesh;
                     }
                     part.CachedBatch = batch;
+                    part.CachedBatchModel = model;
                     part.CachedBatchSkin = skin;
+                    part.CachedBatchFrame = staticFrame;
                     part.CachedBatchNoShadow = noShadow;
                     part.CachedBatchTint = tint;
                 }
@@ -221,8 +272,22 @@ public partial class ClientWorld
                 float scaledRadius = maxS2 > 1.001f ? batch.CullRadius * MathF.Sqrt(maxS2) : batch.CullRadius;
                 if (useFrustum)
                 {
-                    if (CameraFrustumCache.SphereOutsideGodot(worldXform.Origin, scaledRadius + 4f))
+                    if (CameraFrustumCache.SphereOutsideAllActiveGodot(worldXform.Origin, scaledRadius + 4f))
+                    {
+                        // Keep off-screen non-shadow-casting static parts hidden from Godot's C++ BVH instead of
+                        // restoring Visible=true every frame when they leave the frustum union (shadow casters
+                        // stay visible when real-time shadows are enabled so off-screen shadows never pop).
+                        if (!ShadowSettings.WorldCasts || batch.CastShadow == GeometryInstance3D.ShadowCastingSetting.Off)
+                        {
+                            if (!part.HiddenByBatch)
+                            {
+                                part.HiddenByBatch = true;
+                                part.MeshNode.Visible = false;
+                            }
+                            _batchedPartsCurr.Add(part);
+                        }
                         continue;
+                    }
                 }
                 if (batch.Pending.Count == 0)
                     _activeNativeBatches.Add(batch);
@@ -398,7 +463,7 @@ public partial class ClientWorld
         st.StaticBatchEligible = false;
         st.StaticBatchParts = null;
 
-        if (meshes.Count == 0 || meshes.Count > 4)
+        if (meshes.Count == 0 || meshes.Count > 16)
             return false;
 
         // Reject skeletal, vertex-morphed, MDL, sprite, or animated hierarchies.
@@ -494,6 +559,13 @@ public partial class ClientWorld
             node.SetInstanceShaderParameter(PlayerSkinShader.ShirtColorUniform, tint.Paint.Shirt);
             node.SetInstanceShaderParameter(PlayerSkinShader.PantsColorUniform, tint.Paint.Pants);
         }
+        else if (tint.PaintsUniforms)
+        {
+            var (body, glow) = ItemTintRules.Uniforms(
+                new System.Numerics.Vector3(tint.Colormod.X, tint.Colormod.Y, tint.Colormod.Z), tint.GlowOnly);
+            node.SetInstanceShaderParameter(PlayerSkinShader.ColormodUniform, new Color(body.X, body.Y, body.Z));
+            node.SetInstanceShaderParameter(PlayerSkinShader.GlowmodUniform, new Color(glow.X, glow.Y, glow.Z));
+        }
         AddChild(node);
 
         return new NativeStaticBatch
@@ -552,6 +624,30 @@ public partial class ClientWorld
                 batch.Node.QueueFree();
         }
         _nativeStaticBatches.Clear();
+        _multiOvMeshCache.Clear();
+    }
+
+    private static void ReleaseStaticBatchParts(CsqcState st)
+    {
+        if (st.StaticBatchParts is { } oldParts)
+        {
+            for (int i = 0; i < oldParts.Length; i++)
+            {
+                oldParts[i].CachedBatch = null;
+                oldParts[i].CachedBatchModel = null;
+                if (oldParts[i].HiddenByBatch)
+                {
+                    oldParts[i].HiddenByBatch = false;
+                    if (GodotObject.IsInstanceValid(oldParts[i].OwnerNode))
+                        oldParts[i].OwnerNode.SetBatchedByMultiMesh(false);
+                    if (GodotObject.IsInstanceValid(oldParts[i].MeshNode))
+                        oldParts[i].MeshNode.Visible = true;
+                }
+            }
+        }
+        st.StaticBatchChecked = false;
+        st.StaticBatchEligible = false;
+        st.StaticBatchParts = null;
     }
 
     private static bool AllPartsBatched(StaticBatchPartRef[] parts)

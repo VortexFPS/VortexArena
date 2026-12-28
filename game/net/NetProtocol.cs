@@ -164,7 +164,19 @@ public static class NetProtocol
     /// v36: waypoint lookup id and display flags, plus per-viewer radar visibility.
     /// v37: render all inline movers from snapshots and honor NonSolidBrush in prediction.
     /// v38: player snapshots append the render-only lean offset under delta bit 29.
-    public const uint ProtocolVersion = 38;
+    /// v39: the weather order.
+    /// v40: snapshots append the ragdolls of dead players under delta bit 30.
+    /// v41: server → victim directional damage indicator (<see cref="NetControl.DamageIndicator"/>).
+    /// v42: 16-bit entity angles (<see cref="NetPrecision.High"/>) for smooth slow rotation / ascending ghosts,
+    ///      replicated server <c>slowmo</c> time scale in <see cref="NetControl.MatchState"/>,
+    ///      <see cref="VortexArena.Net.OwnerMoveCarry"/> appended to the owner block (per-player gravity multiplier,
+    ///      active conveyor velocity, and ground brush mover id/velocity/yaw-rate for lockstep riding prediction),
+    ///      and player hat and cape cosmetics appended under delta bit 31.
+    /// v43: voting for remote clients: <see cref="NetControl.VoteStatus"/> (the running vote), the server's vote menu
+    ///      (<see cref="NetControl.VoteMenu"/>, <see cref="NetControl.VoteMenuState"/>, <see cref="NetControl.VoteMenuCall"/>),
+    ///      and a new body for <see cref="NetControl.MapVote"/> with styles, modes, kinds and voters
+    ///      (<see cref="VortexArena.Net.MapVoteWire"/>).
+    public const uint ProtocolVersion = 43;
 
     /// <summary>Ordered, reliable ENet channel — handshake, spawns/removes, notifications, scores.</summary>
     public const int ReliableChannel = 0;
@@ -371,4 +383,41 @@ public enum NetControl : byte
 
     /// <summary>Server to client, reliable replacement of dynamic map portals.</summary>
     WarpzoneState = 39,
+
+    /// <summary>Server → client (reliable): the weather, as a <c>WeatherOrder</c> on the server's clock. Sent on join
+    /// and when the weather is changed. Clients work out every moment of a change or a cycle themselves.</summary>
+    Weather = 40,
+
+    /// <summary>Server → joining co-editor (reliable, chunked): the host's current
+    /// <see cref="VortexArena.Formats.Vmap.VmapDocument"/> encoded via
+    /// <see cref="VortexArena.Formats.Vmap.VmapSnapshotWire"/>. Sent once when a remote peer joins an editor
+    /// session so mid-session joiners and saved <c>.vmap</c> hosts start with matching document state and IDs
+    /// before subsequent <see cref="EditorOp"/> broadcasts apply.</summary>
+    EditorSnapshot = 41,
+
+    /// <summary>Server → one co-editor guest (reliable): that guest's personal server-side undo/redo stack state
+    /// (canUndo, canRedo, undoLabel, redoLabel) so the guest HUD mirrors its own undo history.</summary>
+    EditorUndoState = 42,
+
+    /// <summary>Server → damaged victim (unreliable): attacker/inflictor world origin + dealt damage amount
+    /// driving the client-side 2D directional damage indicator (UW-0056 / UW-0063).</summary>
+    DamageIndicator = 43,
+
+    /// <summary>Server → a player another player just killed (reliable): the killer's net id and weapon
+    /// (<see cref="VortexArena.Net.KilledByWire"/>), for the death camera. Additive within v41: a client that does
+    /// not know the id ignores it, and without it the death camera stays where it was.</summary>
+    KilledBy = 44,
+
+    /// <summary>Server → client (reliable): the vote that is running, or none (<see cref="VortexArena.Net.VoteStatusWire"/>).</summary>
+    VoteStatus = 45,
+
+    /// <summary>Server → client (reliable): what can be voted for (<see cref="VortexArena.Net.VoteMenuWire"/>).</summary>
+    VoteMenu = 46,
+
+    /// <summary>Server → client (reliable): which of it this player can call now (<see cref="VortexArena.Net.VoteMenuStateWire"/>).</summary>
+    VoteMenuState = 47,
+
+    /// <summary>Client → server (reliable): call the vote of a tile (<see cref="VortexArena.Net.VoteMenuCallWire"/>). It
+    /// names the tile and what was picked; the server alone knows the command.</summary>
+    VoteMenuCall = 48,
 }

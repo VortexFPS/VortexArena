@@ -13,7 +13,7 @@ public sealed partial class DecorMaskFrame
     {
         var welded = light.Select(l => (Vector4[]?)l?.Clone()).ToArray();
         var touching = Touching(frames);
-        Parallel.For(0, frames.Length, new ParallelOptions { MaxDegreeOfParallelism = Math.Max(1, Environment.ProcessorCount / 2) }, s =>
+        Parallel.For(0, frames.Length, s =>
         {
             if (touching[s] is not { } others) return;
             var one = frames[s]!;

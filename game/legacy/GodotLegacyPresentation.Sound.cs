@@ -7,6 +7,7 @@
 using System;
 using System.Collections.Generic;
 using Godot;
+using VortexArena.Legacy;
 using VortexArena.Legacy.Csqc;
 using VortexArena.Legacy.Protocol;
 using VortexArena.QuakeC;
@@ -115,6 +116,7 @@ public sealed partial class GodotLegacyPresentation
     private bool StartVoice(int owner, int channel, string sample, QcVector origin, float volume, float attenuation, float startPosition, bool loop, float speed, bool isStatic)
     {
         if (_soundsThisFrame >= MaxSoundsPerFrame || !Finite(origin)) return false;
+        if (!isStatic && _audioFocusGuard.ShouldSuppress(sample, _audioWallTime, loop)) return false;
         long t0 = LegacyPerfLog.Stamp();
         if (!(volume > 0) || LoadSample(sample) is not { } stream) return false;
         stream = Decoded(stream, loop);
@@ -292,7 +294,7 @@ public sealed partial class GodotLegacyPresentation
         return owner >= ProgramEntityBase && _host is { } host && host.EdictForServerEntity(state.ViewEntity) is > 0 and var edict && owner == ProgramEntityBase + edict;
     }
 
-    private float SoundCvar(string name, float fallback) => _cvars.Has(name) && float.IsFinite(_cvars.GetFloat(name)) && _cvars.GetString(name).Length > 0 ? _cvars.GetFloat(name) : fallback;
+    private float SoundCvar(string name, float fallback) => LegacySoundGain.Cvar(_cvars, name, fallback);
 
     // SND_Spatialize_WithSfx. The channel's volume is its own times the per-channel cvar (snd_staticvolume for a
     // static sound, snd_channelNvolume otherwise), "volume" and "mastervolume". "anything coming from the view
@@ -303,15 +305,7 @@ public sealed partial class GodotLegacyPresentation
     private void ApplyFalloff(Voice voice)
     {
         Vector3 ear = _listenerTransform.Origin;
-        float gain = voice.Volume;
-        if (voice.Static) gain *= SoundCvar("snd_staticvolume", 1);
-        else if (voice.Channel is >= 0 and <= 9) gain *= SoundCvar(voice.Channel switch
-        {
-            0 => "snd_channel0volume", 1 => "snd_channel1volume", 2 => "snd_channel2volume", 3 => "snd_channel3volume", 4 => "snd_channel4volume",
-            5 => "snd_channel5volume", 6 => "snd_channel6volume", 7 => "snd_channel7volume", 8 => "snd_channel8volume", _ => "snd_channel9volume",
-        }, 1);
-        gain *= SoundCvar("volume", 1) * SoundCvar("mastervolume", 1);
-        gain = MathF.Max(0, gain);
+        float gain = LegacySoundGain.Linear(_cvars, voice.Volume, voice.Channel, voice.Static);
         if (voice.DistanceFade > 0 && !IsViewEntity(voice.Owner))
         {
             float f = voice.Origin.DistanceTo(ear) * voice.DistanceFade;
@@ -321,13 +315,14 @@ public sealed partial class GodotLegacyPresentation
             voice.Player.Position = voice.Origin;
         }
         else voice.Player.Position = ear;
-        voice.Player.VolumeDb = gain > 0.0001f ? Mathf.LinearToDb(MathF.Min(gain, 4f)) : -80f;
+        voice.Player.VolumeDb = LegacySoundGain.Decibels(gain);
     }
 
-    /// <summary>#177 localsound: not positioned, not tied to an entity.</summary>
+    /// <summary>#177 localsound: not positioned, not tied to an entity; as loud as the volume cvars say, like any other sound.</summary>
     bool ILegacySound.Local(string sample, int channel, float volume)
     {
         if (_dpSound) return DpLocal(sample, channel, volume);
+        if (_audioFocusGuard.ShouldSuppress(sample, _audioWallTime, isLooping: false)) return false;
         if (_soundsThisFrame >= MaxSoundsPerFrame || LoadSample(sample) is not { } stream) return false;
         _soundsThisFrame++;
         AudioStreamPlayer? free = null;
@@ -344,10 +339,24 @@ public sealed partial class GodotLegacyPresentation
             }
         }
         free.Stream = stream;
-        free.VolumeDb = Mathf.LinearToDb(Math.Clamp(volume, 0.0001f, 1f));
+        free.VolumeDb = LegacySoundGain.Decibels(LegacySoundGain.Linear(_cvars, volume, channel));
         free.Play();
         SoundsStarted++;
         return true;
+    }
+
+    private void StopNonLoopingEngineVoices()
+    {
+        foreach (Voice voice in _voices)
+        {
+            if (voice.InUse && !voice.Loop && !voice.Static)
+            {
+                voice.Player.Stop();
+                voice.InUse = false;
+            }
+        }
+        foreach (AudioStreamPlayer local in _localVoices)
+            if (GodotObject.IsInstanceValid(local)) local.Stop();
     }
 
     /// <summary>#351 SetListener: for this frame the ears are here, not at the view.</summary>
@@ -413,10 +422,14 @@ public sealed partial class GodotLegacyPresentation
             QcVector origin = host.Vm.FieldVector(edict, host.Fields.Origin);
             return Finite(origin) ? G(origin) : null;
         }
-        if (_state?.NetworkEntities is { } table && owner > 0 && owner < table.Count)
+        if (_state is { NetworkEntities: { } table } state && owner > 0 && owner < table.Count)
         {
             ref readonly EntityState entity = ref table.Current(owner);
-            if (entity.IsActive && Finite(entity.Origin)) return G(entity.Origin);
+            if (entity.IsActive)
+            {
+                state.GetNetworkEntityPose(owner, out System.Numerics.Vector3 interpOrigin, out _);
+                if (Finite(interpOrigin)) return G(interpOrigin);
+            }
         }
         // "else if (cl.csqc_server2csqcentitynumber[ch->entnum])": a server entity the program draws itself
         // (every player in Xonotic) is followed through the program's entity for it.

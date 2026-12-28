@@ -1,0 +1,61 @@
+{
+  "version": 1,
+  "map": "darkzone",
+  "generated": true,
+  "cameras": [
+    {
+      "id": "mega-armor",
+      "label": "Mega armor",
+      "origin": [1118, 835, 494],
+      "angles": [46, 163, 0],
+      "action_weight": 2,
+      "hero_preview": true,
+      "tags": ["mega", "weapon", "item"]
+    },
+    {
+      "id": "big-item",
+      "label": "Big item",
+      "origin": [-1108, -746, 308],
+      "angles": [28, -28, 0],
+      "action_weight": 1.62,
+      "hero_preview": false,
+      "tags": ["item", "teleporter", "weapon"]
+    },
+    {
+      "id": "teleporter",
+      "label": "Teleporter",
+      "origin": [-92, -205, 413],
+      "angles": [38, 46, 0],
+      "action_weight": 1.36,
+      "hero_preview": false,
+      "tags": ["teleporter", "weapon", "spawn"]
+    },
+    {
+      "id": "mega-health",
+      "label": "Mega health",
+      "origin": [-938, 40, 312],
+      "angles": [28, -118, 0],
+      "action_weight": 1.75,
+      "hero_preview": false,
+      "tags": ["mega", "weapon", "spawn"]
+    },
+    {
+      "id": "teleporter-2",
+      "label": "Teleporter 2",
+      "origin": [353, 262, 176],
+      "angles": [24, -133, 0],
+      "action_weight": 1.14,
+      "hero_preview": false,
+      "tags": ["teleporter", "weapon", "spawn"]
+    },
+    {
+      "id": "mega-armor-2",
+      "label": "Mega armor 2",
+      "origin": [534, 1137, 455],
+      "angles": [38, -59, 0],
+      "action_weight": 1.84,
+      "hero_preview": false,
+      "tags": ["mega", "weapon", "item"]
+    }
+  ]
+}

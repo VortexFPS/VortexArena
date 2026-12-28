@@ -25,7 +25,7 @@ namespace VortexArena.Game.Legacy;
 /// </summary>
 public sealed class LegacyGlyphAtlas
 {
-    private const int PageSize = 512, MaxPages = 24, MaxGlyphs = 16384;
+    private const int PageSize = 1024, MaxPages = 8, MaxGlyphs = 16384;
 
     /// <summary>One glyph ready to draw. <see cref="Texture"/> is null for a glyph with no picture (a space).</summary>
     public readonly record struct Glyph(Texture2D? Texture, Rect2 Region, Vector2 Offset, float Advance);
@@ -79,6 +79,28 @@ public sealed class LegacyGlyphAtlas
         _dirty = false;
     }
 
+    /// <summary>Collects every atlas page <see cref="Image"/> and <see cref="ImageTexture"/> for deferred
+    /// owner-first disposal when the owning canvas shuts down.</summary>
+    internal void CollectResources(ICollection<Resource> into)
+    {
+        Generation++;
+        for (int i = 0; i < _pages.Count; i++)
+        {
+            Page page = _pages[i];
+            if (page.Texture is { } tex && GodotObject.IsInstanceValid(tex))
+                into.Add(tex);
+            if (GodotObject.IsInstanceValid(page.Image))
+                into.Add(page.Image);
+            page.Texture = null;
+        }
+        _pages.Clear();
+        _glyphs.Clear();
+        _advances.Clear();
+        _kerning.Clear();
+        _dirty = false;
+        t_idFace = null;
+    }
+
     /// <summary>
     /// ft2.c Font_GetKerningForMap: how far the pen moves between two characters before the right one is
     /// drawn, in pixels of the font map. DarkPlaces asks FreeType for the pair in its default mode
@@ -121,20 +143,21 @@ public sealed class LegacyGlyphAtlas
     // a sampled native capture and more in legacy mode, whose whole 2D layer goes through here. A font file's
     // id and its character set do not change while it is loaded, and there are a handful of files.
     // Per thread, so no caller needs a lock; in practice everything here runs on the main thread.
+    private sealed class BoxedId(ulong id)
+    {
+        public readonly ulong Id = id;
+    }
+
     [ThreadStatic] private static FontFile? t_idFace;
     [ThreadStatic] private static ulong t_idValue;
-    [ThreadStatic] private static Dictionary<FontFile, ulong>? t_ids;
+    // Weakly keyed by FontFile so legacy/session FontFile objects are never pinned across sessions in TLS.
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<FontFile, BoxedId> s_ids = new();
     [ThreadStatic] private static Dictionary<(ulong Face, int Rune), bool>? t_hasChar;
 
     private static ulong IdOf(FontFile face)
     {
         if (ReferenceEquals(face, t_idFace)) return t_idValue;
-        Dictionary<FontFile, ulong> ids = t_ids ??= new(ReferenceEqualityComparer.Instance);
-        if (!ids.TryGetValue(face, out ulong id))
-        {
-            if (ids.Count >= 256) ids.Clear();   // fonts reloaded many times over: start again rather than grow
-            ids[face] = id = face.GetInstanceId();
-        }
+        ulong id = s_ids.GetValue(face, static f => new BoxedId(f.GetInstanceId())).Id;
         t_idFace = face;
         t_idValue = id;
         return id;

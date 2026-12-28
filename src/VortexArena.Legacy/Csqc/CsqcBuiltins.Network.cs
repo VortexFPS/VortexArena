@@ -291,6 +291,7 @@ public sealed partial class CsqcBuiltins
         string? postType = vm.ArgCount >= 3 ? vm.ArgString(2) : null;
         string? postSeparator = vm.ArgCount >= 4 ? vm.ArgString(3) : null;
         int postBuffer = vm.ArgCount >= 5 ? ArgInt(4) : -1;
+        int keyId = vm.ArgCount >= 6 ? ArgInt(5) : -1;
 
         byte[]? body = null;
         if (postSeparator is not null && !string.IsNullOrEmpty(postType))
@@ -319,7 +320,7 @@ public sealed partial class CsqcBuiltins
         else postType = null;
         // "PRVM_G_INT(OFS_RETURN) = 1": the integer, which as a float is a denormal - not zero, and
         // "if (uri_get(...))" is a bit test.
-        vm.ReturnInt(_host.UriBegin(url, id, postType, body) ? 1 : 0);
+        vm.ReturnInt(_host.UriBegin(url, id, postType, body, keyId) ? 1 : 0);
     }
 
     // #504 getentity(float entitynum, float fldnum): a property of one of the engine's own network
@@ -333,18 +334,19 @@ public sealed partial class CsqcBuiltins
         if (table is null || number < 0 || number >= table.Count) return;
 
         ref readonly EntityState state = ref table.Current(number);
-        QcVector origin = Q(state.Origin);
+        _state.GetNetworkEntityPose(number, out Vector3 interpOrigin, out Vector3 interpAngles);
+        QcVector origin = Q(interpOrigin);
         switch (ArgInt(1))
         {
             case 0: vm.ReturnFloat(state.IsActive ? 1 : 0); break;                 // active state
             case 1: vm.ReturnVector(origin); break;                                 // origin
-            case 2: Axes(state, out QcVector f, out _, out _); vm.ReturnVector(f); break;
-            case 3: Axes(state, out _, out QcVector r, out _); vm.ReturnVector(r); break;
-            case 4: Axes(state, out _, out _, out QcVector u); vm.ReturnVector(u); break;
+            case 2: Axes(interpAngles, out QcVector f, out _, out _); vm.ReturnVector(f); break;
+            case 3: Axes(interpAngles, out _, out QcVector r, out _); vm.ReturnVector(r); break;
+            case 4: Axes(interpAngles, out _, out _, out QcVector u); vm.ReturnVector(u); break;
             case 5: vm.ReturnFloat(state.Scale == 0 ? 1 : state.Scale * (1f / 16f)); break; // scale
             case 6: // origin + v_forward, v_right, v_up
             {
-                Axes(state, out QcVector forward, out QcVector right, out QcVector up);
+                Axes(interpAngles, out QcVector forward, out QcVector right, out QcVector up);
                 _host.SetVector(_g.VForward, forward);
                 _host.SetVector(_g.VRight, right);
                 _host.SetVector(_g.VUp, up);
@@ -374,7 +376,7 @@ public sealed partial class CsqcBuiltins
 
         // The entity's render matrix is built from its angles with the pitch negated for models
         // (CL_UpdateNetworkEntity); the model type is not known here, so it is not negated.
-        static void Axes(in EntityState s, out QcVector forward, out QcVector right, out QcVector up) =>
-            QcCoreBuiltins.AngleVectors(Q(s.Angles), out forward, out right, out up);
+        static void Axes(Vector3 angles, out QcVector forward, out QcVector right, out QcVector up) =>
+            QcCoreBuiltins.AngleVectors(Q(angles), out forward, out right, out up);
     }
 }

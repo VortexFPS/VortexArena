@@ -114,15 +114,24 @@ public partial class FpsPanel : HudPanel
     private static int s_showModeCached;
     private static readonly bool s_isDebugBuild = OS.IsDebugBuild();
 
+    /// <summary>True when the FPS readout is active under the current <c>showfps</c>/<c>cl_showfps</c> settings
+    /// (including Debug's untouched default). Shared with the Vortex menu's bottom hint bar so status text reserves
+    /// the lower-right corner whenever this panel draws.</summary>
+    public static bool IsVisibleBySettings => ShowMode() != 0;
+
+    private static bool s_showModeFreeFly;
+
     private static int ShowMode()
     {
         int ver = Menu.MenuState.Cvars.ChangeVersion;
-        if (ver != 0 && ver == s_showModeVer)
+        bool freeFly = EditorFreeFly;
+        if (ver != 0 && ver == s_showModeVer && freeFly == s_showModeFreeFly)
             return s_showModeCached;
         int mode = ShowToggleMode("showfps", "cl_showfps");
-        if (mode == 0 && s_isDebugBuild && ShowToggleUntouched("showfps", "cl_showfps"))
+        if (mode == 0 && s_isDebugBuild && !freeFly && ShowToggleUntouched("showfps", "cl_showfps"))
             mode = 1;
         s_showModeVer = ver;
+        s_showModeFreeFly = freeFly;
         s_showModeCached = mode;
         return mode;
     }
@@ -148,7 +157,9 @@ public partial class FpsPanel : HudPanel
         float tw = MeasureText(text, size);
         float lineH = size + 4f;
         float x = Size2.X - tw - 4f;          // right-aligned, small inset from the screen edge
-        float y = Size2.Y - lineH;            // bottom row (DP vid_conheight - sbar_info_pos - lines)
+        float y = EditorSession               // clear the 30px editor bottom status strip so showfps never covers Saved
+            ? Size2.Y - lineH - 34f
+            : Size2.Y - lineH;                // bottom row (DP vid_conheight - sbar_info_pos - lines)
 
         // Translucent black backing from the text to the right edge (DP DrawQ_Fill at 0.5 alpha).
         DrawRect(new Rect2(x - 2f, y, Size2.X - (x - 2f), lineH), new Color(0f, 0f, 0f, 0.5f));

@@ -573,14 +573,31 @@ public sealed class Devastator : Weapon
     private void RemoteDetonate(Entity actor)
     {
         bool any = false;
-        foreach (Entity e in Api.Entities.FindByClass("rocket"))
+        if (Api.Entities.All is { } allEnts)
         {
-            if (!ReferenceEquals(e.Owner, actor) || e.IsFreed) continue;
-            if (e.NetName != NetName) continue;
-            if (e.DeadState != DeadFlag.Dying) // not yet flagged
+            for (int i = 0, n = allEnts.Count; i < n; i++)
             {
-                e.DeadState = DeadFlag.Dying; // rl_detonate_later latch
-                any = true;
+                Entity e = allEnts[i];
+                if (e.IsFreed || !ReferenceEquals(e.Owner, actor) || e.ClassName != "rocket" || e.NetName != NetName)
+                    continue;
+                if (e.DeadState != DeadFlag.Dying) // not yet flagged
+                {
+                    e.DeadState = DeadFlag.Dying; // rl_detonate_later latch
+                    any = true;
+                }
+            }
+        }
+        else
+        {
+            foreach (Entity e in Api.Entities.FindByClass("rocket"))
+            {
+                if (!ReferenceEquals(e.Owner, actor) || e.IsFreed) continue;
+                if (e.NetName != NetName) continue;
+                if (e.DeadState != DeadFlag.Dying) // not yet flagged
+                {
+                    e.DeadState = DeadFlag.Dying; // rl_detonate_later latch
+                    any = true;
+                }
             }
         }
         if (any)
@@ -621,6 +638,10 @@ public sealed class Devastator : Weapon
     // QC devastator.qc:356-357: bots needn't fire with high accuracy at long range when the rocket can be guided.
     public override bool? BotAimAccurate() => Cvars.GuideRate < 50f;
 
+    public override bool SupportsBotDetonate => true;
+
+    [ThreadStatic] private static System.Collections.Generic.List<Entity>? t_detonateRockets;
+
     // QC devastator.qc:341-348 + 360-450: decide whether to remote-detonate the bot's in-flight rockets.
     public override bool BotWantsDetonate(
         Entity actor, WeaponSlot slot, float skill,
@@ -631,13 +652,28 @@ public sealed class Devastator : Weapon
         // QC skill 0/1 bots won't detonate rockets at all.
         if (skill < 2f) return false;
 
-        // Gather this actor's live rockets once (QC IL_EACH(g_projectiles, realowner == actor && "rocket")).
-        // We must materialize because both the fire-again gate and the damage loop iterate them.
-        var rockets = new System.Collections.Generic.List<Entity>();
-        foreach (Entity r in Api.Entities.FindByClass("rocket"))
+        // Gather this actor's live rockets once (QC IL_EACH(g_projectiles, realowner == actor && "rocket"))
+        // without allocating a List or FindByClass iterator per bot per tick.
+        var rockets = t_detonateRockets ??= new System.Collections.Generic.List<Entity>(4);
+        rockets.Clear();
+        try
         {
-            if (r.IsFreed || !ReferenceEquals(r.Owner, actor) || r.NetName != NetName) continue;
-            rockets.Add(r);
+        if (Api.Entities.All is { } allEnts)
+        {
+            for (int i = 0, n = allEnts.Count; i < n; i++)
+            {
+                Entity r = allEnts[i];
+                if (!r.IsFreed && ReferenceEquals(r.Owner, actor) && r.ClassName == "rocket" && r.NetName == NetName)
+                    rockets.Add(r);
+            }
+        }
+        else
+        {
+            foreach (Entity r in Api.Entities.FindByClass("rocket"))
+            {
+                if (r.IsFreed || !ReferenceEquals(r.Owner, actor) || r.NetName != NetName) continue;
+                rockets.Add(r);
+            }
         }
         if (rockets.Count == 0) return false;
 
@@ -656,58 +692,30 @@ public sealed class Devastator : Weapon
         float strengthMul = Api.Cvars.GetFloat("g_balance_powerup_strength_damage");
         float invincibleMul = Api.Cvars.GetFloat("g_balance_powerup_invincible_takedamage");
 
-        foreach (Entity rocket in rockets)
+        System.Collections.Generic.IReadOnlyList<Entity>? targetList = targets as System.Collections.Generic.IReadOnlyList<Entity>;
+        for (int ri = 0; ri < rockets.Count; ri++)
         {
-            foreach (Entity it in targets)
+            Entity rocket = rockets[ri];
+            if (targetList is not null)
             {
-                if (it.IsFreed) continue;
-                // QC g_bot_targets membership ~= a damageable bot target; the same-self / same-team / enemy
-                // classification below mirrors the QC branch order (self -> team -> bot_shouldattack enemy).
-                bool isSelf = ReferenceEquals(it, actor);
-                bool isTeam = !isSelf && Teams.SameTeam(it, actor);
-                bool isEnemy = !isSelf && !isTeam && shouldAttack(actor, it);
-                if (!isSelf && !isTeam && !isEnemy) continue;
-
-                // QC: target_pos = origin + (maxs - mins) * 0.5 (the box centre offset, NOT the true centre —
-                // faithful to the QC which adds the size, matching its bot damage estimate).
-                Vector3 targetPos = it.Origin + (it.Maxs - it.Mins) * 0.5f;
-
-                float dist = (targetPos - rocket.Origin).Length();
-                float dmg = 0f;
-                if (dist <= edgeradius)
+                for (int ti = 0; ti < targetList.Count; ti++)
                 {
-                    float f = edgeradius > 0f ? MathF.Max(0f, 1f - dist / edgeradius) : 1f;
-                    dmg = coredamage * f + edgedamage * (1f - f);
+                    EvaluateDetonateTarget(targetList[ti], rocket, actor, shouldAttack,
+                        predTime, edgedamage, coredamage, edgeradius,
+                        strength, shield, strengthMul, invincibleMul,
+                        ref selfdamage, ref teamdamage, ref enemydamage,
+                        ref predSelfdamage, ref predTeamdamage, ref predEnemydamage);
                 }
-
-                float predDist = (targetPos + it.Velocity * predTime
-                    - (rocket.Origin + rocket.Velocity * predTime)).Length();
-                float predDmg = 0f;
-                if (predDist <= edgeradius)
+            }
+            else
+            {
+                foreach (Entity it in targets)
                 {
-                    float f = edgeradius > 0f ? MathF.Max(0f, 1f - predDist / edgeradius) : 1f;
-                    predDmg = coredamage * f + edgedamage * (1f - f);
-                }
-
-                if (isSelf)
-                {
-                    // QC: strength boosts OWN damage dealt; shield reduces damage taken.
-                    if (strength is not null && StatusEffectsCatalog.Has(it, strength)) dmg *= strengthMul;
-                    if (shield is not null && StatusEffectsCatalog.Has(it, shield)) dmg *= invincibleMul;
-                    selfdamage += dmg;
-                    predSelfdamage += predDmg;
-                }
-                else if (isTeam)
-                {
-                    if (shield is not null && StatusEffectsCatalog.Has(it, shield)) dmg *= invincibleMul;
-                    teamdamage += dmg;
-                    predTeamdamage += predDmg;
-                }
-                else // enemy
-                {
-                    if (shield is not null && StatusEffectsCatalog.Has(it, shield)) dmg *= invincibleMul;
-                    enemydamage += dmg;
-                    predEnemydamage += predDmg;
+                    EvaluateDetonateTarget(it, rocket, actor, shouldAttack,
+                        predTime, edgedamage, coredamage, edgeradius,
+                        strength, shield, strengthMul, invincibleMul,
+                        ref selfdamage, ref teamdamage, ref enemydamage,
+                        ref predSelfdamage, ref predTeamdamage, ref predEnemydamage);
                 }
             }
         }
@@ -741,5 +749,68 @@ public sealed class Devastator : Weapon
             detonate = false;
 
         return detonate;
+        }
+        finally
+        {
+            rockets.Clear();
+        }
+    }
+
+    private static void EvaluateDetonateTarget(
+        Entity it, Entity rocket, Entity actor, System.Func<Entity, Entity, bool> shouldAttack,
+        float predTime, float edgedamage, float coredamage, float edgeradius,
+        StatusEffectDef? strength, StatusEffectDef? shield, float strengthMul, float invincibleMul,
+        ref float selfdamage, ref float teamdamage, ref float enemydamage,
+        ref float predSelfdamage, ref float predTeamdamage, ref float predEnemydamage)
+    {
+        if (it.IsFreed) return;
+        // QC g_bot_targets membership ~= a damageable bot target; the same-self / same-team / enemy
+        // classification below mirrors the QC branch order (self -> team -> bot_shouldattack enemy).
+        bool isSelf = ReferenceEquals(it, actor);
+        bool isTeam = !isSelf && Teams.SameTeam(it, actor);
+        bool isEnemy = !isSelf && !isTeam && shouldAttack(actor, it);
+        if (!isSelf && !isTeam && !isEnemy) return;
+
+        // QC: target_pos = origin + (maxs - mins) * 0.5 (the box centre offset, NOT the true centre —
+        // faithful to the QC which adds the size, matching its bot damage estimate).
+        Vector3 targetPos = it.Origin + (it.Maxs - it.Mins) * 0.5f;
+
+        float dist = (targetPos - rocket.Origin).Length();
+        float dmg = 0f;
+        if (dist <= edgeradius)
+        {
+            float f = edgeradius > 0f ? MathF.Max(0f, 1f - dist / edgeradius) : 1f;
+            dmg = coredamage * f + edgedamage * (1f - f);
+        }
+
+        float predDist = (targetPos + it.Velocity * predTime
+            - (rocket.Origin + rocket.Velocity * predTime)).Length();
+        float predDmg = 0f;
+        if (predDist <= edgeradius)
+        {
+            float f = edgeradius > 0f ? MathF.Max(0f, 1f - predDist / edgeradius) : 1f;
+            predDmg = coredamage * f + edgedamage * (1f - f);
+        }
+
+        if (isSelf)
+        {
+            // QC: strength boosts OWN damage dealt; shield reduces damage taken.
+            if (strength is not null && StatusEffectsCatalog.Has(it, strength)) dmg *= strengthMul;
+            if (shield is not null && StatusEffectsCatalog.Has(it, shield)) dmg *= invincibleMul;
+            selfdamage += dmg;
+            predSelfdamage += predDmg;
+        }
+        else if (isTeam)
+        {
+            if (shield is not null && StatusEffectsCatalog.Has(it, shield)) dmg *= invincibleMul;
+            teamdamage += dmg;
+            predTeamdamage += predDmg;
+        }
+        else // enemy
+        {
+            if (shield is not null && StatusEffectsCatalog.Has(it, shield)) dmg *= invincibleMul;
+            enemydamage += dmg;
+            predEnemydamage += predDmg;
+        }
     }
 }

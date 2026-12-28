@@ -48,7 +48,14 @@ public partial class SettingsScreen : MenuScreen
         (2560, 1440), (3840, 2160), (1280, 800), (1680, 1050), (1024, 768),
     };
 
-    private static readonly string[] PlayerModels = { "Erebus", "Megaerebus", "Nyx", "Pyria", "Seraphina" };
+    // Everybody who can be picked elsewhere: the Player Forge characters first.
+    private readonly string[] _playerModels = ModelNames();
+
+    private static string[] ModelNames()
+    {
+        string[] names = PlayerModelSelector.FindModels().ConvertAll(m => m.Title).ToArray();
+        return names.Length > 0 ? names : new[] { "Meridian" };
+    }
 
     // Xonotic team/player color names (0..15 in the QC color picker).
     private static readonly string[] PlayerColors =
@@ -277,8 +284,8 @@ public partial class SettingsScreen : MenuScreen
         box.AddChild(MakeRow("Name:", _playerName));
 
         _playerModel = new OptionButton();
-        for (int i = 0; i < PlayerModels.Length; i++)
-            _playerModel.AddItem(PlayerModels[i], i);
+        for (int i = 0; i < _playerModels.Length; i++)
+            _playerModel.AddItem(_playerModels[i], i);
         box.AddChild(MakeRow("Model:", _playerModel));
 
         _playerColor = new OptionButton();
@@ -312,7 +319,7 @@ public partial class SettingsScreen : MenuScreen
 
         // Player
         _playerName.Text = Settings.Player.Name;
-        _playerModel.Select(IndexOf(PlayerModels, Settings.Player.Model, 0));
+        _playerModel.Select(IndexOf(_playerModels, Settings.Player.Model, 0));
         _playerColor.Select(Mathf.Clamp(Settings.Player.Color, 0, PlayerColors.Length - 1));
     }
 
@@ -333,7 +340,7 @@ public partial class SettingsScreen : MenuScreen
         Settings.Input.InvertY = _invertY.ButtonPressed;
 
         Settings.Player.Name = _playerName.Text;
-        Settings.Player.Model = PlayerModels[Mathf.Clamp(_playerModel.Selected, 0, PlayerModels.Length - 1)];
+        Settings.Player.Model = _playerModels[Mathf.Clamp(_playerModel.Selected, 0, _playerModels.Length - 1)];
         Settings.Player.Color = Mathf.Clamp(_playerColor.Selected, 0, PlayerColors.Length - 1);
         // (Keybinds are already written into Settings.Keybinds as the user captured them.)
 

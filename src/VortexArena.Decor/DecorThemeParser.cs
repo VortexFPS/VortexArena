@@ -112,6 +112,14 @@ public static class DecorThemeParser
                 sb.Append("    }\n");
             }
 
+            foreach (var (district, paint) in v.Paint.OrderBy(p => p.Key, StringComparer.Ordinal))
+            {
+                sb.Append("    paint ").Append(Quote(district)).Append(" {\n");
+                foreach (var (name, color) in paint.Colours)
+                    if (color is { } c) sb.Append("      ").Append(name).Append(' ').Append(Vec3(c)).Append('\n');
+                sb.Append("    }\n");
+            }
+
             sb.Append("  }\n");
         }
 
@@ -122,6 +130,24 @@ public static class DecorThemeParser
             sb.Append("    soil ").Append(Vec3(pack.Ground.Soil)).Append('\n');
             sb.Append("    cover ").Append(F(pack.Ground.Cover)).Append('\n');
             sb.Append("    grain ").Append(F(pack.Ground.Grain)).Append('\n');
+            sb.Append("  }\n");
+        }
+
+        if (pack.Water != new DecorWaterSpec())
+        {
+            sb.Append("\n  water {\n");
+            sb.Append("    body ").Append(Vec3(pack.Water.Body)).Append('\n');
+            sb.Append("    clarity ").Append(F(pack.Water.Clarity)).Append('\n');
+            sb.Append("  }\n");
+        }
+
+        if (pack.Craft != new DecorCraftSpec())
+        {
+            sb.Append("\n  craft {\n");
+            foreach (var (name, style) in new[] { ("like", pack.Craft.Like), ("lamps", pack.Craft.Lamps), ("crest", pack.Craft.Crest), ("paint", pack.Craft.Paint) })
+                if (style.Length > 0) sb.Append("    ").Append(name).Append(' ').Append(Quote(style)).Append('\n');
+            foreach (var (name, set) in new[] { ("walls", pack.Craft.Walls), ("floors", pack.Craft.Floors) })
+                if (set != DecorMaterialSet.None) sb.Append("    ").Append(name).Append(' ').Append(set.ToString()).Append('\n');
             sb.Append("  }\n");
         }
 
@@ -302,6 +328,8 @@ public static class DecorThemeParser
         var kitRules = new List<DecorKitRule>();
         var districts = new List<DecorDistrict>();
         var ground = new DecorGroundSpec();
+        var water = new DecorWaterSpec();
+        var craft = new DecorCraftSpec();
 
         while (!cursor.TryConsume("}"))
         {
@@ -356,6 +384,12 @@ public static class DecorThemeParser
                 case "ground":
                     ground = ParseGround(ref cursor, key.Line);
                     break;
+                case "water":
+                    water = ParseWater(ref cursor, key.Line);
+                    break;
+                case "craft":
+                    craft = ParseCraft(ref cursor, key.Line);
+                    break;
                 default:
                     throw new DecorThemeParseException(key.Line, $"unknown theme directive '{key.Value}'");
             }
@@ -381,6 +415,8 @@ public static class DecorThemeParser
             KitRules = kitRules,
             Districts = districts,
             Ground = ground,
+            Water = water,
+            Craft = craft,
             GameplayKeep = gameplayKeep,
         };
     }
@@ -613,6 +649,7 @@ public static class DecorThemeParser
         float fogDensity = 0f;
         string skyId = string.Empty;
         var overrides = new Dictionary<SurfaceRole, DecorRoleMaterialSpec>();
+        var paint = new Dictionary<string, DecorDistrictPaint>(StringComparer.OrdinalIgnoreCase);
 
         while (!cursor.TryConsume("}"))
         {
@@ -664,6 +701,11 @@ public static class DecorThemeParser
                 case "overrides":
                     ParseMaterialsBlock(ref cursor, key.Line, overrides);
                     break;
+                case "paint":
+                    string district = cursor.ReadString("district id");
+                    if (!paint.TryAdd(district, ParsePaint(ref cursor, key.Line, district)))
+                        throw new DecorThemeParseException(key.Line, $"district '{district}' is painted twice in one variant");
+                    break;
                 default:
                     throw new DecorThemeParseException(key.Line, $"unknown variant directive '{key.Value}'");
             }
@@ -686,7 +728,32 @@ public static class DecorThemeParser
             FogDensity = fogDensity,
             SkyId = skyId,
             MaterialOverrides = overrides,
+            Paint = paint,
         };
+    }
+
+    private static DecorDistrictPaint ParsePaint(ref Cursor cursor, int blockLine, string district)
+    {
+        var paint = new DecorDistrictPaint();
+        cursor.Expect("{");
+        while (!cursor.TryConsume("}"))
+        {
+            if (cursor.AtEnd) throw new DecorThemeParseException(blockLine, $"unterminated 'paint \"{district}\"' block");
+            Token key = cursor.Next();
+            paint = key.Value switch
+            {
+                "wall" => paint with { Wall = cursor.ReadColorVec3("wall") },
+                "dado" => paint with { Dado = cursor.ReadColorVec3("dado") },
+                "frame" => paint with { Frame = cursor.ReadColorVec3("frame") },
+                "metal" => paint with { Metal = cursor.ReadColorVec3("metal") },
+                "accent" => paint with { Accent = cursor.ReadColorVec3("accent") },
+                "light" => paint with { Light = cursor.ReadColorVec3("light") },
+                "floor" => paint with { Floor = cursor.ReadColorVec3("floor") },
+                "tile" => paint with { Tile = cursor.ReadColorVec3("tile") },
+                _ => throw new DecorThemeParseException(key.Line, $"unknown paint directive '{key.Value}'"),
+            };
+        }
+        return paint;
     }
 
     private static DecorGroundSpec ParseGround(ref Cursor cursor, int blockLine)
@@ -708,6 +775,48 @@ public static class DecorThemeParser
             };
         }
         return ground;
+    }
+
+    private static DecorWaterSpec ParseWater(ref Cursor cursor, int blockLine)
+    {
+        var water = new DecorWaterSpec();
+        cursor.Expect("{");
+        while (!cursor.TryConsume("}"))
+        {
+            if (cursor.AtEnd)
+                throw new DecorThemeParseException(blockLine, "unterminated 'water' block");
+            Token key = cursor.Next();
+            water = key.Value switch
+            {
+                "body" => water with { Body = cursor.ReadColorVec3("body") },
+                "clarity" => water with { Clarity = cursor.ReadFloat("clarity") },
+                _ => throw new DecorThemeParseException(key.Line, $"unknown water directive '{key.Value}'"),
+            };
+        }
+        return water;
+    }
+
+    private static DecorCraftSpec ParseCraft(ref Cursor cursor, int blockLine)
+    {
+        var craft = new DecorCraftSpec();
+        cursor.Expect("{");
+        while (!cursor.TryConsume("}"))
+        {
+            if (cursor.AtEnd)
+                throw new DecorThemeParseException(blockLine, "unterminated 'craft' block");
+            Token key = cursor.Next();
+            craft = key.Value switch
+            {
+                "like" => craft with { Like = cursor.ReadString("like") },
+                "lamps" => craft with { Lamps = cursor.ReadString("lamps") },
+                "crest" => craft with { Crest = cursor.ReadString("crest") },
+                "paint" => craft with { Paint = cursor.ReadString("paint") },
+                "walls" => craft with { Walls = cursor.ReadEnum<DecorMaterialSet>("walls") },
+                "floors" => craft with { Floors = cursor.ReadEnum<DecorMaterialSet>("floors") },
+                _ => throw new DecorThemeParseException(key.Line, $"unknown craft directive '{key.Value}'"),
+            };
+        }
+        return craft;
     }
 
     private static DecorDistrict ParseDistrict(ref Cursor cursor, int blockLine)

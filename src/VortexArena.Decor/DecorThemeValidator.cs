@@ -142,6 +142,14 @@ public static class DecorThemeValidator
                 {
                     ValidateRoleMaterial(diags, $"{vPath}.overrides.{role}", role, v.MaterialOverrides[role], availableTextures);
                 }
+
+                foreach (var (district, paint) in v.Paint)
+                {
+                    if (!pack.Districts.Any(d => string.Equals(d.Id, district, StringComparison.OrdinalIgnoreCase)))
+                        AddError(diags, "UNKNOWN_DISTRICT", $"{vPath}.paint.{district}", $"Variant '{v.Id}' paints district '{district}', which the theme does not have.");
+                    foreach (var (name, color) in paint.Colours)
+                        if (color is { } c) ValidateColorVec(diags, $"{vPath}.paint.{district}.{name}", c, maxChannel: name == "light" ? 4f : 1f);
+                }
             }
         }
 
@@ -149,6 +157,20 @@ public static class DecorThemeValidator
         ValidateColorVec(diags, "ground.soil", pack.Ground.Soil, maxChannel: 1f);
         CheckRange(diags, "INVALID_GROUND_COVER", "ground.cover", pack.Ground.Cover, 0f, 1f);
         CheckRange(diags, "INVALID_GROUND_GRAIN", "ground.grain", pack.Ground.Grain, 0f, 1f);
+
+        ValidateColorVec(diags, "water.body", pack.Water.Body, maxChannel: 1f);
+        CheckRange(diags, "INVALID_WATER_CLARITY", "water.clarity", pack.Water.Clarity, .1f, 4f);
+
+        // A style that is not known would quietly give plain walls and the standard lamp.
+        foreach (var (name, style, known) in new[]
+        {
+            ("like", pack.Craft.Like, DecorKitGeometry.CrestThemes), ("paint", pack.Craft.Paint, DecorKitGeometry.CrestThemes),
+            ("lamps", pack.Craft.Lamps, DecorKitGeometry.LampStyles), ("crest", pack.Craft.Crest, DecorKitGeometry.CrestStyles),
+        })
+            if (style.Length > 0 && !known.Contains(style))
+                AddError(diags, "UNKNOWN_CRAFT", $"craft.{name}", $"'{style}' is not one of the built-in styles: {string.Join(", ", known)}.");
+        foreach (var (name, set) in new[] { ("walls", pack.Craft.Walls), ("floors", pack.Craft.Floors) })
+            if (!Enum.IsDefined(set)) AddError(diags, "UNKNOWN_CRAFT", $"craft.{name}", $"Unknown material '{set}'.");
 
         var districtIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         for (int i = 0; i < pack.Districts.Count; i++)

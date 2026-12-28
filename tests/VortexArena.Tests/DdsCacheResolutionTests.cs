@@ -71,6 +71,42 @@ public class DdsCacheResolutionTests : IDisposable
         Assert.Equal("dds/textures/shellsammo.dds", vfs.ResolveImage("shellsammo"));
     }
 
+    [Fact]
+    public void Linked_Jpeg_With_Distinct_Alpha_Companion_Preserves_Link_Name()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "va-vfs-link-alpha-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            string pk3 = Path.Combine(dir, "test.pk3");
+            using (var zip = System.IO.Compression.ZipFile.Open(pk3, System.IO.Compression.ZipArchiveMode.Create))
+            {
+                WriteEntry(zip, "textures/base.jpg", new byte[256]);
+                WriteEntry(zip, "textures/alias.jpg", System.Text.Encoding.UTF8.GetBytes("base.jpg"));
+                WriteEntry(zip, "textures/alias_alpha.jpg", new byte[256]);
+                WriteEntry(zip, "textures/plain_alias.jpg", System.Text.Encoding.UTF8.GetBytes("base.jpg"));
+            }
+
+            using var vfs = new VirtualFileSystem();
+            Assert.True(vfs.Mount(pk3));
+            VirtualFileSystem.PreferDds = false;
+
+            Assert.Equal("textures/alias.jpg", vfs.ResolveImage("textures/alias"));
+            Assert.Equal("textures/base.jpg", vfs.ResolveImage("textures/plain_alias"));
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+
+        static void WriteEntry(System.IO.Compression.ZipArchive zip, string name, byte[] bytes)
+        {
+            var e = zip.CreateEntry(name);
+            using var s = e.Open();
+            s.Write(bytes, 0, bytes.Length);
+        }
+    }
+
     /// <summary>With the cache OFF, the same stem must fall back to the uncompressed original — otherwise
     /// <c>r_texture_dds_load 0</c> would be the no-op the cvar exists to avoid being.</summary>
     [Fact]

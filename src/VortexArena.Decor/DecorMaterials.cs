@@ -30,8 +30,15 @@ public sealed record DecorMaterials(int Size, byte[] ColorMetal, byte[] NormalHe
         };
     }
 
+    public static DecorMaterialSet Select(DecorThemePack theme, SurfaceRole role)
+    {
+        bool paving = role is SurfaceRole.Floor or SurfaceRole.Ramp or SurfaceRole.StairTread or SurfaceRole.FloorTrim;
+        var own = paving ? theme.Craft.Floors : theme.Craft.Walls;
+        return own != DecorMaterialSet.None ? own : Select(theme.Joinery, role);
+    }
+
     /// <summary>The material of a floor or ceiling laid in <paramref name="paving"/>.</summary>
-    public static DecorMaterialSet Select(string theme, SurfaceRole role, DecorPaving paving)
+    public static DecorMaterialSet Select(DecorThemePack theme, SurfaceRole role, DecorPaving paving)
     {
         var set = Select(theme, role);
         if (set == DecorMaterialSet.None) return set;

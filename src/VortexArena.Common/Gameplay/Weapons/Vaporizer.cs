@@ -212,9 +212,9 @@ public sealed class Vaporizer : Weapon
         float damage = Primary.Damage > 0f ? Primary.Damage : 10000f;
 
         QMath.AngleVectors(actor.Angles, out Vector3 forward, out _, out _);
-        // QC W_SetupShot(..., vaporizer_damage, thiswep.m_id): pass wep+maxDamage so the accuracy "fired"
-        // denominator is credited (the sister Vortex does this; vaporizer.qc:136).
-        ShotInfo shot = WeaponFiring.SetupShot(actor, forward, wep: this, maxDamage: damage);
+        // QC W_SetupShot(..., 5, vaporizer_damage, thiswep.m_id): pass recoil=5 + wep+maxDamage so the view
+        // kicks and accuracy "fired" denominator is credited (matching the sister Vortex; vaporizer.qc:136).
+        ShotInfo shot = WeaponFiring.SetupShot(actor, forward, wep: this, maxDamage: damage, recoil: 5f);
 
         // FireRailgunBullet: pierces targets, applies the configured knockback force (+ falloff if set).
         // headshotNotify: true — the Vaporizer announces headshots (QC vaporizer.qc:145).
@@ -255,12 +255,12 @@ public sealed class Vaporizer : Weapon
         if (impW.ZonesCrossed > 0)
         {
             // Two beam segments through the portal (Base WarpZone_TrailParticles semantics).
-            EffectEmitter.Emit(beam, shot.Origin, impW.FirstCrossPoint, 0, beamRgb, beamRgb, except: null);
+            EffectEmitter.EmitShot(beam, actor, shot.Origin, impW.FirstCrossPoint, beamRgb);
             EffectEmitter.Emit(beam, impW.FirstExitPoint, endpos, 0, beamRgb, beamRgb, except: null);
         }
         else
         {
-            EffectEmitter.Emit(beam, shot.Origin, endpos, 0, beamRgb, beamRgb, except: null);
+            EffectEmitter.EmitShot(beam, actor, shot.Origin, endpos, beamRgb);
         }
         EffectEmitter.Emit("VORTEX_MUZZLEFLASH", shot.Origin, shot.Dir * 1000f, 1, except: actor);
 
@@ -404,7 +404,8 @@ public sealed class Vaporizer : Weapon
         int laserDeathType = electro?.RegistryId ?? RegistryId;
 
         QMath.AngleVectors(actor.Angles, out Vector3 forward, out Vector3 right, out _);
-        ShotInfo shot = WeaponFiring.SetupShot(actor, forward, new Vector3(0, 0, -3), new Vector3(0, 0, -3), wep: electro ?? this);
+        // QC vaporizer.qc:230 W_RocketMinsta_Attack W_SetupShot_ProjectileSize recoil 2.
+        ShotInfo shot = WeaponFiring.SetupShot(actor, forward, new Vector3(0, 0, -3), new Vector3(0, 0, -3), wep: electro ?? this, recoil: 2f);
 
         // QC vaporizer.qc:233: W_MuzzleFlash(WEP_ELECTRO) — the barrage uses electro muzzle effects.
         EffectEmitter.Emit("ELECTRO_MUZZLEFLASH", shot.Origin, shot.Dir * 1000f, 1, except: actor);

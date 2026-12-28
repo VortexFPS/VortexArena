@@ -113,7 +113,7 @@ internal static class BalanceDumpCatalog
             remote_jump_velocity_z_min remote_radius speed speedaccel speedstart switchdelay_drop
             switchdelay_raise weaponreplace weaponstart weaponstartoverride weaponthrowable
             """),
-        new(11, "Port-O-Launch", "g_balance_porto_", """
+        new(11, "Portal Gun", "g_balance_porto_", """
             primary_animtime primary_lifetime primary_refire primary_speed secondary secondary_animtime
             secondary_lifetime secondary_refire secondary_speed switchdelay_drop switchdelay_raise
             weaponreplace weaponstart weaponstartoverride weaponthrowable

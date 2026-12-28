@@ -12,7 +12,7 @@ namespace VortexArena.Tests.Decor;
 
 /// <summary>
 /// Comprehensive test suite for Phase 4 D13 (Deterministic Decoration Solver, Freeze Ops, P6 Cache Codec)
-/// and D14 (Fairness Checker), including an end-to-end smoke pass across all 21 shipped <c>.vtheme</c> packs.
+/// and D14 (Fairness Checker), including an end-to-end smoke pass across all 41 shipped <c>.vtheme</c> packs.
 /// </summary>
 public sealed class DecorSolverFairnessTests
 {
@@ -35,11 +35,11 @@ public sealed class DecorSolverFairnessTests
         }
     }
 
-    private static DecorThemeCatalog LoadShippedCatalog()
+    internal static DecorThemeCatalog LoadShippedCatalog()
     {
         DecorThemeCatalog catalog = DecorThemeCatalog.LoadFromDirectories([ShippedThemesDir]);
         Assert.Empty(catalog.LoadErrors);
-        Assert.Equal(21, catalog.Packs.Count);
+        Assert.Equal(41, catalog.Packs.Count);
         return catalog;
     }
 
@@ -125,7 +125,7 @@ public sealed class DecorSolverFairnessTests
     /// - Room B (East Hall): X in [544, 960], Y in [0, 448], Z in [0, 256], with a glass window on the east wall &amp; spawn
     /// - Small recessed Alcove off Room A's south side: X in [192, 320], Y in [-128, 0], Z in [0, 160]
     /// </summary>
-    private static VmapDocument BuildMultiRoomArena(bool includeAuthoredLight = false)
+    internal static VmapDocument BuildMultiRoomArena(bool includeAuthoredLight = false)
     {
         const float wall = 32f;
         var doc = new VmapDocument { Manifest = new VmapManifest { Name = "test_decor_arena" } };
@@ -358,10 +358,10 @@ public sealed class DecorSolverFairnessTests
         doc.Decor.Recipe.Detail = 0.8f;
         doc.Decor.Recipe.Clutter = 0.6f;
 
-        // The bounced light of the usual path crosses from room to room. Only the old one can keep a room as it was.
+        // The bounced light of the usual path crosses from room to room. The test after this one covers that.
         doc.Worldspawn()!.Fields[VortexArena.Formats.Lighting.MapLighting.Key] = "legacy";
 
-        DecorSolution baseline = DecorSolver.Solve(doc, map, cathedral, fields: fields, themeCatalog: catalog);
+        DecorSolution baseline = DecorSolver.Solve(doc, map, cathedral, fields: fields, themeCatalog: catalog, keepEditable: true);
 
         int room1Id = map.Rooms[0].Id;
         int room2Id = map.Rooms[1].Id;
@@ -378,7 +378,7 @@ public sealed class DecorSolverFairnessTests
         });
 
         DecorSolution incremental = DecorSolver.SolveRoom(
-            doc, map, room2Id, cathedral, existing: baseline, fields: fields, themeCatalog: catalog);
+            doc, map, room2Id, cathedral, existing: baseline, fields: fields, themeCatalog: catalog, keepEditable: true);
 
         Assert.True(incremental.Fairness.Passed);
         Assert.NotEqual(baseline.SolutionFingerprint, incremental.SolutionFingerprint);
@@ -408,6 +408,50 @@ public sealed class DecorSolverFairnessTests
                 s.ResolvedMaterial.BaseTexture != baseRoom2Surfs[idx].ResolvedMaterial.BaseTexture
                 || s.EffectiveGrade != baseRoom2Surfs[idx].EffectiveGrade).Any(),
             "Expected Room 2 surfaces to reflect the overridden Foundry theme.");
+    }
+
+    [Fact]
+    public void SolveRoom_InBouncedLightMatchesAFullSolve()
+    {
+        DecorThemeCatalog catalog = LoadShippedCatalog();
+        Assert.True(catalog.TryGetById("stone_keep", out DecorThemePack keep));
+        VmapDocument doc = BuildMultiRoomArena();
+        InterpretedMap map = MapInterpreter.Interpret(doc);
+        var fields = new DecorFieldSampler(doc, map);
+        doc.Worldspawn()!.Fields[VortexArena.Formats.Lighting.MapLighting.Key] = "enhanced 24 8 6 2 1";
+        DecorSolution Full() => DecorSolver.Solve(doc, map, keep, fields: fields, themeCatalog: catalog, keepEditable: true);
+        DecorSolution baseline = Full();
+        var before = baseline.Surfaces.Select(s => (byte[])s.LightingRgba!.Clone()).ToList();
+
+        // A room that did not change comes out as it was.
+        foreach (var room in map.Rooms)
+            Same(baseline, DecorSolver.SolveRoom(doc, map, room.Id, keep, existing: baseline, fields: fields, themeCatalog: catalog, keepEditable: true), 4);
+
+        // And an edited one as a solve of the whole map would have it, also a second time from the result.
+        var edited = baseline;
+        foreach (float brightness in new[] { .5f, 1.4f })
+        {
+            doc.Decor.Recipe.RoomOverrides.Clear();
+            doc.Decor.Recipe.RoomOverrides.Add(new DecorRoomOverride { RoomKey = map.Rooms[1].Key, Clutter = 0, Brightness = brightness });
+            edited = DecorSolver.SolveRoom(doc, map, map.Rooms[1].Id, keep, existing: edited, fields: fields, themeCatalog: catalog, keepEditable: true);
+            Same(Full(), edited, 8);
+        }
+
+        // The light still on show may not change under the renderer.
+        for (int i = 0; i < before.Count; i++) Assert.Equal(before[i], baseline.Surfaces[i].LightingRgba);
+
+        static void Same(DecorSolution whole, DecorSolution one, int tolerance)
+        {
+            Assert.Equal(whole.Pieces.Select(p => (p.PieceId, p.Mesh.ComputeGeometryHash())), one.Pieces.Select(p => (p.PieceId, p.Mesh.ComputeGeometryHash())));
+            string[] Lamps(DecorSolution s) => [.. s.Lights.Select(l => $"{l.LightId} {l.Position} {l.Intensity} {l.Radius}")];
+            Assert.Empty(Lamps(whole).Except(Lamps(one)).Select(l => "- " + l).Concat(Lamps(one).Except(Lamps(whole)).Select(l => "+ " + l)));
+            foreach (var (a, b) in whole.Surfaces.Zip(one.Surfaces))
+            {
+                Assert.Equal(a.SurfaceRunId, b.SurfaceRunId);
+                Assert.Equal(a.LightingRgba!.Length, b.LightingRgba!.Length);
+                Assert.True(a.LightingRgba.Zip(b.LightingRgba).All(c => Math.Abs(c.First - c.Second) <= tolerance), $"Light differs on surface {a.SurfaceRunId}.");
+            }
+        }
     }
 
     // =============================================================================================
@@ -925,14 +969,14 @@ public sealed class DecorSolverFairnessTests
     }
 
     // =============================================================================================
-    //  9. End-to-End Smoke Across ALL 21 Shipped .vtheme Packs
+    //  9. End-to-End Smoke Across ALL 41 Shipped .vtheme Packs
     // =============================================================================================
 
     [Fact]
-    public void EndToEndSmoke_All21ShippedThemesSolveDeterministicallyAndPassFairness()
+    public void EndToEndSmoke_All41ShippedThemesSolveDeterministicallyAndPassFairness()
     {
         DecorThemeCatalog catalog = LoadShippedCatalog();
-        Assert.Equal(21, catalog.Packs.Count);
+        Assert.Equal(41, catalog.Packs.Count);
 
         VmapDocument doc = BuildMultiRoomArena();
         InterpretedMap map = MapInterpreter.Interpret(doc);

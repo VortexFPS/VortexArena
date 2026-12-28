@@ -93,9 +93,8 @@ public sealed class BotPopulation
     /// Attach or detach the learned locomotor across every live brain, following <c>bot_neural</c> and the
     /// service's readiness.
     ///
-    /// <para>Re-evaluated each frame rather than latched at spawn, because the field bake finishes
-    /// asynchronously: a bot that spawned during the bake starts on the classic steer and picks up the
-    /// policy the moment the field lands, with no respawn and no reconnect.</para>
+    /// <para>Re-evaluated each frame rather than latched at spawn, so a bot can switch movement
+    /// or pick up replacement weights without a respawn or reconnect.</para>
     /// </summary>
     private int _syncedNeuralCvarVersion = -1;
     private int _syncedNeuralBrainCount = -1;
@@ -333,7 +332,8 @@ public sealed class BotPopulation
         // max 17.1ms, all strategy walks) into a flat O(budget) cost.
         BotTracewalk.ResetTickBudget();
 
-        // Follow bot_neural and the async field bake. Cheap: an early-out compare unless something changed.
+        // Apply menu and console edits on the simulation thread before attaching this tick's locomotors.
+        _world.SyncBotPolicyIfChanged();
         SyncNeuralLocomotors();
 
         // (a) intermission (bot.qc:691-702): after the match ends bots STAY unless every human left — then all
@@ -515,8 +515,10 @@ public sealed class BotPopulation
         bool lmsActive = _world.GameType is VortexArena.Common.Gameplay.LastManStanding;
         VortexArena.Common.Gameplay.LastManStanding? lms =
             lmsActive ? (VortexArena.Common.Gameplay.LastManStanding)_world.GameType! : null;
-        foreach (ClientManager.ClientInfo c in _world.Clients.Clients)
+        IReadOnlyList<ClientManager.ClientInfo> clientList = _world.Clients.Clients;
+        for (int i = 0, n = clientList.Count; i < n; i++)
         {
+            ClientManager.ClientInfo c = clientList[i];
             if (c.IsBot) continue;
             realPlayers++;
             if (!c.Player.IsObserver)
@@ -680,7 +682,7 @@ public sealed class BotPopulation
         (string botName, string model, string skin, int forcedTeam, int color, BotSkills skills)
             = string.IsNullOrWhiteSpace(name)
                 ? PickNameAndModel()
-                : (name!, "", "", 0, -1, default(BotSkills));
+                : (name!, ModelPath(RosterModel(name!)), "", 0, -1, default(BotSkills));
 
         ClientManager.ClientInfo info;
         using (Prof.Sample("bots.connect"))
@@ -1071,8 +1073,20 @@ public sealed class BotPopulation
         if (color < 0)
             color = _nameRng.Next(15) * 16 + _nameRng.Next(15);
 
-        string modelPath = string.IsNullOrEmpty(model) ? "" : $"models/player/{model}.iqm"; // QC appends .iqm
-        return (name, modelPath, skin, forcedTeam, color, skills);
+        return (name, ModelPath(model), skin, forcedTeam, color, skills);
+    }
+
+    /// <summary>The model file a bots.txt cell names (QC appends .iqm): <c>erebus</c>, or <c>forge/vesper</c> for a
+    /// built-in Player Forge character.</summary>
+    private static string ModelPath(string model) =>
+        string.IsNullOrEmpty(model) ? "" : $"models/player/{model}.iqm";
+
+    /// <summary>The character of a bot that bots.txt does not dress: always the same one for the same name.</summary>
+    private static string RosterModel(string name)
+    {
+        int sum = 0;
+        foreach (char c in name) sum += c;
+        return "forge/" + ForgeModels.BotSlugs[sum % ForgeModels.BotSlugs.Count];
     }
 
     private readonly Random _nameRng = new(12345);
@@ -1093,7 +1107,7 @@ public sealed class BotPopulation
         foreach (BotRow row in _botRows)
         {
             if (string.IsNullOrEmpty(row.Model)) continue;
-            string path = $"models/player/{row.Model}.iqm";   // QC appends .iqm (matches PickNameAndModel)
+            string path = ModelPath(row.Model);
             if (seen.Add(path)) models.Add(path);
         }
         return models;
@@ -1154,8 +1168,9 @@ public sealed class BotPopulation
         if (rows.Count == 0)
         {
             // no bots.txt mounted: the old built-in table (kept so a bare test floor still names its bots).
-            foreach (string n in new[] { "Hellfire", "Toxic", "Scorcher", "Discbot", "Nexus", "Eureka", "Sensible", "Mystery" })
-                rows.Add(new BotRow(n, "", "", 0, -1, default));
+            string[] names = ["Hellfire", "Toxic", "Scorcher", "Discbot", "Nexus", "Eureka", "Sensible", "Mystery"];
+            for (int i = 0; i < names.Length; i++)
+                rows.Add(new BotRow(names[i], "forge/" + ForgeModels.BotSlugs[i], "", 0, -1, default));
         }
         return rows;
     }

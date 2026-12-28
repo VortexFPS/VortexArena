@@ -28,7 +28,7 @@ namespace VortexArena.Formats.Vmap;
 /// A record that carries sub-records is followed by them, exactly as a <c>.map</c> brush is followed by its
 /// faces:</para>
 /// <code>
-///   // vmap 3                            magic and version; must be the first non-blank line
+///   // vmap 3                            magic and version; must be the first non-blank line (4 with meshes)
 ///   map "key" "value"                    manifest entry
 ///   mat &lt;index&gt; "material"               material table, referenced by index from faces and patches
 ///   grp &lt;id&gt; &lt;hidden&gt; "name"             group
@@ -38,6 +38,9 @@ namespace VortexArena.Formats.Vmap;
 ///   l   &lt;mat&gt; &lt;mode&gt; &lt;chan&gt; &lt;ux uy uz  vx vy vz  ou ov&gt;                          layer above the last f
 ///   p   &lt;id&gt; &lt;mat&gt; &lt;w&gt; &lt;h&gt; &lt;surf&gt; &lt;cont&gt; &lt;group&gt;
 ///   c   &lt;x y z&gt; &lt;u v&gt;                    control point of the last p; w*h of them follow
+///   m   &lt;id&gt; &lt;mat&gt; &lt;surf&gt; &lt;cont&gt; &lt;submodel&gt;                                  mesh compiled into the source map
+///   v   &lt;x y z&gt; &lt;nx ny nz&gt; &lt;u v&gt;         vertex of the last m
+///   t   &lt;a b c&gt;...                       triangles of the last m, up to sixteen on a line
 ///   e   &lt;id&gt; &lt;group&gt; "classname"
 ///   k   "key" "value"                    key of the last e
 ///   eb  &lt;id&gt;...                          brushes the last e owns
@@ -53,8 +56,19 @@ namespace VortexArena.Formats.Vmap;
 /// </summary>
 public static class VmapText
 {
-    /// <summary>Version this writer emits and the highest this reader accepts.</summary>
-    public const int Version = 3;
+    /// <summary>The highest version this reader accepts, and what the writer emits for a document with meshes.</summary>
+    public const int Version = 4;
+
+    /// <summary>What the writer emits otherwise, so a map without meshes still opens in an older build.</summary>
+    private const int MeshlessVersion = 3;
+
+    // A map imported from a .bsp says 4 even without meshes: there, 3 means they were dropped and must be fetched.
+    private static int WrittenVersion(VmapDocument doc) => doc.Meshes.Count > 0
+        || doc.FormatVersion >= Version && doc.Manifest.SourceKind.Equals("bsp", StringComparison.OrdinalIgnoreCase)
+            ? Version : MeshlessVersion;
+
+    /// <summary>Triangles per <c>t</c> line.</summary>
+    private const int TrianglesPerLine = 16;
 
     /// <summary>The first non-blank line of every <c>.vmap</c>, and how a file is recognised as one.</summary>
     public const string Magic = "// vmap";
@@ -96,7 +110,7 @@ public static class VmapText
         ArgumentNullException.ThrowIfNull(doc);
 
         var sb = new StringBuilder(1 << 20);
-        sb.Append(Magic).Append(' ').Append(Version).Append('\n');
+        sb.Append(Magic).Append(' ').Append(WrittenVersion(doc)).Append('\n');
         if (doc.Manifest.Name.Length > 0)
             sb.Append("// ").Append(doc.Manifest.Name).Append('\n');
         sb.Append('\n');
@@ -111,6 +125,8 @@ public static class VmapText
                     Intern(materials, layer.Material);
         foreach (VmapPatch p in doc.Patches)
             Intern(materials, p.Material);
+        foreach (VmapMesh m in doc.Meshes)
+            Intern(materials, m.Material);
 
         if (materials.Count > 0)
         {
@@ -129,6 +145,7 @@ public static class VmapText
 
         WriteBrushes(sb, doc, materials);
         WritePatches(sb, doc, materials);
+        WriteMeshes(sb, doc, materials);
         WriteEntities(sb, doc);
         if (includeBlendMaps)
             WriteBlendMaps(sb, doc);
@@ -220,6 +237,32 @@ public static class VmapText
                 Vec3(sb, p.Controls[i]);
                 Vector2 uv = i < p.ControlUvs.Count ? p.ControlUvs[i] : Vector2.Zero;
                 sb.Append(' ').Append(F(uv.X)).Append(' ').Append(F(uv.Y)).Append('\n');
+            }
+        }
+    }
+
+    private static void WriteMeshes(StringBuilder sb, VmapDocument doc, Dictionary<string, int> materials)
+    {
+        foreach (VmapMesh m in doc.Meshes)
+        {
+            if (!m.IsValid)
+                continue;
+            sb.Append("\nm ").Append(m.Id).Append(' ').Append(materials[m.Material])
+                .Append(' ').Append(m.SurfaceFlags).Append(' ').Append(m.ContentFlags)
+                .Append(' ').Append(m.SubmodelIndex).Append('\n');
+            for (int i = 0; i < m.Positions.Count; i++)
+            {
+                sb.Append("v ");
+                Vec3(sb, m.Positions[i]);
+                Vec3(sb.Append(' '), m.Normals[i]);
+                sb.Append(' ').Append(F(m.Uvs[i].X)).Append(' ').Append(F(m.Uvs[i].Y)).Append('\n');
+            }
+            for (int at = 0; at < m.Indices.Count; at += TrianglesPerLine * 3)
+            {
+                sb.Append('t');
+                for (int i = at; i < Math.Min(at + TrianglesPerLine * 3, m.Indices.Count); i++)
+                    sb.Append(' ').Append(m.Indices[i]);
+                sb.Append('\n');
             }
         }
     }
@@ -369,7 +412,9 @@ public static class VmapText
             || !DecorRoomOverride.FloatEquals(r.Brightness, DecorRecipeState.DefaultBrightness)
             || r.KeepItems != DecorRecipeState.DefaultKeepItems
             || r.KeepCustomTextures != DecorRecipeState.DefaultKeepCustomTextures
-            || r.KeepCustomLights != DecorRecipeState.DefaultKeepCustomLights;
+            || r.KeepCustomLights != DecorRecipeState.DefaultKeepCustomLights
+            || r.Districts != DecorDistrictMode.Auto
+            || !DecorRoomOverride.FloatEquals(r.TeamColours, DecorRecipeState.DefaultTeamColours);
 
         sb.Append("\ndecor {\n");
 
@@ -393,6 +438,10 @@ public static class VmapText
                 .Append(r.KeepItems ? 1 : 0).Append(' ')
                 .Append(r.KeepCustomTextures ? 1 : 0).Append(' ')
                 .Append(r.KeepCustomLights ? 1 : 0).Append('\n');
+            if (r.Districts != DecorDistrictMode.Auto)
+                sb.Append("    districts ").Append(r.Districts.ToString().ToLowerInvariant()).Append('\n');
+            if (!DecorRoomOverride.FloatEquals(r.TeamColours, DecorRecipeState.DefaultTeamColours))
+                sb.Append("    teamtint ").Append(F(r.TeamColours)).Append('\n');
             sb.Append("  }\n");
         }
 
@@ -447,13 +496,34 @@ public static class VmapText
                 sb.Append("  piece ")
                     .Append(Quote(po.PieceId)).Append(' ')
                     .Append(po.Pinned ? 1 : 0).Append(' ')
-                    .Append(po.Removed ? 1 : 0).Append(' ')
+                    .Append(po.RemovedCode).Append(' ')
                     .Append(Quote(po.SwapModuleOrPropId)).Append(' ');
                 Vec3(sb, po.NudgeOffset);
                 sb.Append(' ').Append(F(po.YawOffsetDeg)).Append(' ')
                     .Append(po.LightIntensityOverride.HasValue ? F(po.LightIntensityOverride.Value) : "-")
                     .Append('\n');
+                // Only moved or resized pieces have this line. It adds to the 'piece' line above it.
+                if (po.MovedTo is null && po.Scale == 1f)
+                    continue;
+                sb.Append("  moved ").Append(Quote(po.PieceId)).Append(' ')
+                    .Append(po.MovedTo.HasValue ? 1 : 0).Append(' ');
+                Vec3(sb, po.MovedTo ?? Vector3.Zero);
+                sb.Append(' ');
+                Vec3(sb, po.MovedNormal);
+                sb.Append(' ').Append(F(po.Scale)).Append('\n');
             }
+        }
+
+        for (int i = 0; i < r.PlacedPieces.Count; i++)
+        {
+            DecorPlacedPiece pp = r.PlacedPieces[i];
+            sb.Append("  placed ").Append(Quote(pp.Id)).Append(' ').Append(Quote(pp.KitId)).Append(' ');
+            Vec3(sb, pp.Position);
+            sb.Append(' ');
+            Vec3(sb, pp.Normal);
+            sb.Append(' ').Append(F(pp.YawDeg)).Append(' ').Append(F(pp.Scale)).Append(' ')
+                .Append(pp.Seed.ToString(CultureInfo.InvariantCulture)).Append(' ')
+                .Append(pp.LightIntensity.HasValue ? F(pp.LightIntensity.Value) : "-").Append('\n');
         }
 
         for (int i = 0; i < r.PaintedMasks.Count; i++)
@@ -535,6 +605,7 @@ public static class VmapText
         VmapBrush? brush = null;
         VmapFace? face = null;
         VmapPatch? patch = null;
+        VmapMesh? mesh = null;
         VmapEntity? entity = null;
         VmapBlendMap? blend = null;
         StringBuilder? blendData = null;
@@ -600,6 +671,7 @@ public static class VmapText
                     brush = null;
                     face = null;
                     patch = null;
+                    mesh = null;
                     entity = null;
                     ParseBlocksLine(doc, peek, lineNumber, ref blockState, blockPalette, ref activeChunk, ref loadedAnyBlocks);
                     continue;
@@ -615,6 +687,7 @@ public static class VmapText
                     brush = null;
                     face = null;
                     patch = null;
+                    mesh = null;
                     entity = null;
                     ParseDecorLine(doc, peek, lineNumber, ref decorState, ref loadedAnyDecor);
                     continue;
@@ -657,6 +730,7 @@ public static class VmapText
                     FlushBlend();
                     face = null;
                     patch = null;
+                    mesh = null;
                     entity = null;
                     brush = new VmapBrush
                     {
@@ -684,6 +758,9 @@ public static class VmapText
                         BlendMapId = Int(tok[8], lineNumber),
                         Projection = ReadProjection(tok, 9, lineNumber),
                     };
+                    // Files written before the plain warpzone opening counted as drawn call its brush a tool.
+                    if (brush.IsToolBrush && VmapBrush.IsWarpzoneWindow(face.Material))
+                        brush.IsToolBrush = false;
                     if (tok.Length > 17 && tok[17] is "classic" or "brushDef")
                     {
                         Need(tok, 33, lineNumber);
@@ -724,6 +801,7 @@ public static class VmapText
                     FlushBlend();
                     brush = null;
                     face = null;
+                    mesh = null;
                     entity = null;
                     patch = new VmapPatch
                     {
@@ -746,12 +824,54 @@ public static class VmapText
                     patch.ControlUvs.Add(new Vector2(Float(tok[4], lineNumber), Float(tok[5], lineNumber)));
                     break;
 
+                case "m":
+                    Need(tok, 6, lineNumber);
+                    FlushBlend();
+                    brush = null;
+                    face = null;
+                    patch = null;
+                    entity = null;
+                    mesh = new VmapMesh
+                    {
+                        Id = Int(tok[1], lineNumber),
+                        Material = Material(materials, tok[2], lineNumber),
+                        SurfaceFlags = Int(tok[3], lineNumber),
+                        ContentFlags = Int(tok[4], lineNumber),
+                        SubmodelIndex = Int(tok[5], lineNumber),
+                    };
+                    doc.Meshes.Add(mesh);
+                    break;
+
+                case "v":
+                    Need(tok, 9, lineNumber);
+                    if (mesh is null)
+                        throw Fail(lineNumber, "a vertex outside a mesh");
+                    mesh.Positions.Add(ReadVec3(tok, 1, lineNumber));
+                    mesh.Normals.Add(ReadVec3(tok, 4, lineNumber));
+                    mesh.Uvs.Add(new Vector2(Float(tok[7], lineNumber), Float(tok[8], lineNumber)));
+                    break;
+
+                case "t":
+                    if (mesh is null)
+                        throw Fail(lineNumber, "triangles outside a mesh");
+                    if (tok.Length < 4 || (tok.Length - 1) % 3 != 0)
+                        throw Fail(lineNumber, "a triangle line needs three corners per triangle");
+                    for (int i = 1; i < tok.Length; i++)
+                    {
+                        int corner = Int(tok[i], lineNumber);
+                        if ((uint)corner >= (uint)mesh.Positions.Count)
+                            throw Fail(lineNumber, $"triangle corner {corner} is not a vertex of mesh {mesh.Id}");
+                        mesh.Indices.Add(corner);
+                    }
+                    break;
+
                 case "e":
                     Need(tok, 4, lineNumber);
                     FlushBlend();
                     brush = null;
                     face = null;
                     patch = null;
+                    mesh = null;
                     entity = new VmapEntity
                     {
                         Id = Int(tok[1], lineNumber),
@@ -793,6 +913,7 @@ public static class VmapText
                     brush = null;
                     face = null;
                     patch = null;
+                    mesh = null;
                     entity = null;
 
                     int w = Int(tok[2], lineNumber);
@@ -833,6 +954,8 @@ public static class VmapText
             doc.Blocks.BumpBlockVersion();
         if (loadedAnyDecor)
             doc.Decor.BumpDecorVersion();
+        foreach (VmapBrush b in doc.Brushes)
+            b.MarkNoContents();
         return doc;
     }
 
@@ -1159,7 +1282,7 @@ public static class VmapText
                         {
                             PieceId = tokens[i + 1],
                             Pinned = Int(tokens[i + 2], lineNumber) != 0,
-                            Removed = Int(tokens[i + 3], lineNumber) != 0,
+                            RemovedCode = Int(tokens[i + 3], lineNumber),
                             SwapModuleOrPropId = tokens[i + 4],
                             NudgeOffset = new Vector3(
                                 Float(tokens[i + 5], lineNumber),
@@ -1169,6 +1292,47 @@ public static class VmapText
                             LightIntensityOverride = tokens[i + 9] == "-" ? null : Float(tokens[i + 9], lineNumber),
                         });
                         i += 10;
+                    }
+                    else if (t == "moved")
+                    {
+                        if (i + 9 >= tokens.Length)
+                            throw Fail(lineNumber, "'moved' needs pieceId, hasPosition, x, y, z, nx, ny, nz, scale");
+                        DecorPieceOverride moved = doc.Decor.FindPieceOverride(tokens[i + 1])
+                            ?? throw Fail(lineNumber, $"'moved' names '{tokens[i + 1]}', which has no 'piece' line");
+                        if (Int(tokens[i + 2], lineNumber) != 0)
+                            moved.MovedTo = new Vector3(
+                                Float(tokens[i + 3], lineNumber),
+                                Float(tokens[i + 4], lineNumber),
+                                Float(tokens[i + 5], lineNumber));
+                        moved.MovedNormal = new Vector3(
+                            Float(tokens[i + 6], lineNumber),
+                            Float(tokens[i + 7], lineNumber),
+                            Float(tokens[i + 8], lineNumber));
+                        moved.Scale = Float(tokens[i + 9], lineNumber);
+                        i += 10;
+                    }
+                    else if (t == "placed")
+                    {
+                        if (i + 12 >= tokens.Length)
+                            throw Fail(lineNumber, "'placed' needs id, kitId, x, y, z, nx, ny, nz, yaw, scale, seed, light");
+                        doc.Decor.Recipe.PlacedPieces.Add(new DecorPlacedPiece
+                        {
+                            Id = tokens[i + 1],
+                            KitId = tokens[i + 2],
+                            Position = new Vector3(
+                                Float(tokens[i + 3], lineNumber),
+                                Float(tokens[i + 4], lineNumber),
+                                Float(tokens[i + 5], lineNumber)),
+                            Normal = new Vector3(
+                                Float(tokens[i + 6], lineNumber),
+                                Float(tokens[i + 7], lineNumber),
+                                Float(tokens[i + 8], lineNumber)),
+                            YawDeg = Float(tokens[i + 9], lineNumber),
+                            Scale = Float(tokens[i + 10], lineNumber),
+                            Seed = Int(tokens[i + 11], lineNumber),
+                            LightIntensity = tokens[i + 12] == "-" ? null : Float(tokens[i + 12], lineNumber),
+                        });
+                        i += 13;
                     }
                     else if (t == "mask")
                     {
@@ -1247,6 +1411,20 @@ public static class VmapText
                         doc.Decor.Recipe.KeepCustomTextures = Int(tokens[i + 2], lineNumber) != 0;
                         doc.Decor.Recipe.KeepCustomLights = Int(tokens[i + 3], lineNumber) != 0;
                         i += 4;
+                    }
+                    else if (t == "districts")
+                    {
+                        if (i + 1 >= tokens.Length || !Enum.TryParse(tokens[i + 1], ignoreCase: true, out DecorDistrictMode mode) || !Enum.IsDefined(mode))
+                            throw Fail(lineNumber, $"'districts' needs one of {string.Join(", ", Enum.GetNames<DecorDistrictMode>()).ToLowerInvariant()}");
+                        doc.Decor.Recipe.Districts = mode;
+                        i += 2;
+                    }
+                    else if (t == "teamtint")
+                    {
+                        if (i + 1 >= tokens.Length)
+                            throw Fail(lineNumber, "'teamtint' needs a strength from 0 to 1");
+                        doc.Decor.Recipe.TeamColours = Math.Clamp(Float(tokens[i + 1], lineNumber), 0, 1);
+                        i += 2;
                     }
                     else
                     {

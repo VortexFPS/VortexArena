@@ -45,7 +45,19 @@ smoke: **docs/RUNNING.md**.
 - **Dedicated server hosting** → **docs/DEDICATED-SERVER.md** (`--dedicated`, `server.cfg`, stdin console, `rcon`, bans).
 - **Performance / hitching** → **docs/PERF-DEBUGGING.md** (profiler, hitch classes, `tools/perf-run.ps1`,
   `tools/perf-report.py`). Measure before theorizing; capture on the release export, not Debug.
-- **Movement / netcode** → **docs/TROUBLESHOOTING.md** + **docs/NET-DEBUGGING.md** (`net_input_trace`).
+  - **Quiet hitch logs (agent-first):** Hitch detection records quietly with **no console spam** by default
+    (`prof_hitch_console 0`, `prof_hitch_log 1`, `prof_hitch_detect 1`) to
+    `~/XonData/logs/hitches-latest.jsonl` (per-hitch JSONL records with frame ms, class, reason, top scopes,
+    map/mode/players), `~/XonData/logs/hitches-latest-summary.json` (one-read session rollup), and
+    per-session `~/XonData/logs/hitches-session-*.jsonl` (override dir via `VORTEX_USERDIR`).
+- **Movement / netcode** → **docs/TROUBLESHOOTING.md** + **docs/NET-DEBUGGING.md** (`net_input_trace`,
+  plus synthetic latency/loss testing via `net_fakelag`, `net_fakelag_jitter`, `net_fakeloss*`,
+  `net_fakeduplicate`, and **Settings → Developer**).
+- **Screenshots & screenshot comments** → In-game screenshots (`F12` / `screenshot`) land in
+  `~/XonData/screenshots/` (or `$VORTEX_USERDIR/screenshots/`). When the user mentions **screenshot comments**
+  (`screenshotcomments 1` or **Settings → Developer → Screenshot comments prompt**), check the paired
+  `<screenshot_basename>.txt` files beside each image in `~/XonData/screenshots/` (each contains capture
+  timestamp, map/gametype, coordinates/angles, and the user's note). See **docs/RUNNING.md**.
 - **Cvars** → **docs/reference/CVARS.md** (regen: `python tools/find-cvars.py`). Prefix = authority, not reader.
   Cvar/command **help strings** back `search`/`apropos` and Tab completion; the engine half is generated
   (`python tools/extract-engine-cvar-help.py` → `data/core.pk3dir/engine-cvar-help.txt`, needs `../Base`).
@@ -62,6 +74,10 @@ smoke: **docs/RUNNING.md**.
   `CsqcRealDataProbeTests`, which prints every engine builtin the real client program calls that nothing
   implements; it needs the `../Base` checkout. To run it: `--legacy-data <Xonotic data dir> --legacy-connect
   <host>` (spec §12, which also holds the checklist of what nobody has yet looked at in a window).
+- **Procedural skies and weather** → **docs/ATMOSPHERE.md**. Data: `src/VortexArena.Common/Atmosphere/`; drawing and the
+  editor panel: `game/atmosphere/`. Changing a sky preset or the generator means making its shipped pictures again.
+- **Map cameras, previews and minimaps** → **docs/MAP-MEDIA-PIPELINE.md** (`tools/capture-map-media.py`; `map_camera_save`). Code:
+  `src/VortexArena.Engine/MapCameras/`, `game/MapMediaCapturer.cs`, `game/net/NetGame.LobbyCam.cs`.
 - **Client mods in the WebAssembly sandbox** → **docs/MODDING.md**, **planning/specs/modding.md**, and `modding-sdk/ABI.md`.
   Code: `src/VortexArena.Modding` (host; Wasmtime), `game/modding/` (Godot side), `modding-sdk/` (what a
   mod author uses — guest code, excluded from the host build). `IModHost` is the complete list of what a
@@ -81,6 +97,13 @@ share one machine, so run only one such job at a time.
 - **Within your own job,** start at most the clients the scenario needs (a server and two clients), and
   stop every process you started, Xvfb included, when the job ends or fails.
 - Builds, unit tests and headless scripts that start no game client may run alongside.
+- **Interactive Windows launches from agent sessions:** never launch `VortexArena.exe` with fire-and-forget
+  `Start-Process` or a bare GUI `.exe` invocation inside a normal (non-daemon) shell call — when that shell
+  exits, Windows's Job Object (`KILL_ON_JOB_CLOSE`) silently kills the game seconds later with no crash log.
+  Use a persistent daemon command (`IsDaemon: true` running `.\vx.cmd run --no-build-check` or
+  `Start-Process -Wait`), or launch detached outside the shell's job/timeout limit on harnesses without daemon
+  mode. Always verify in a separate follow-up `Get-Process VortexArena` check that the PID is still alive,
+  `Responding: True`, and showing a window before reporting it as launched.
 
 Why: on 2026-11-19 several sessions ran parity probes at once on a 15 GB Linux host. The kernel killed
 game clients for memory 14 times, and each kill took down the Tasual host and every agent session on it.

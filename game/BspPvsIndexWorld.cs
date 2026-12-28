@@ -137,6 +137,28 @@ public sealed class BspPvsIndexWorld
     public int StreamCount => _streams.Length;
     public int LastVisibleTriangles { get; private set; }
     public int LastVisibleStreams { get; private set; }
+
+    /// <summary>Collect every unique material attached to the consolidated world PVS streams so
+    /// <see cref="GpuWarmPass"/> can pre-compile their Vulkan pipelines (including in WaterReflection).</summary>
+    public void CollectMaterials(List<(Material Mat, GeometryInstance3D.ShadowCastingSetting CastShadow)> dst)
+    {
+        var seen = new HashSet<ulong>();
+        for (int s = 0; s < _streams.Length; s++)
+        {
+            Tier[] tiers = _streams[s].Tiers;
+            if (tiers.Length == 0) continue;
+            Tier full = tiers[^1];
+            if (!GodotObject.IsInstanceValid(full.Node) || !GodotObject.IsInstanceValid(full.Mesh))
+                continue;
+            int sc = full.Mesh.GetSurfaceCount();
+            for (int i = 0; i < sc; i++)
+            {
+                Material? mat = full.Node.GetSurfaceOverrideMaterial(i) ?? full.Mesh.SurfaceGetMaterial(i);
+                if (mat is not null && seen.Add(mat.GetInstanceId()))
+                    dst.Add((mat, full.Node.CastShadow));
+            }
+        }
+    }
     private static readonly bool s_diagLog = System.Environment.GetEnvironmentVariable("VORTEX_GPU_PASSES") == "1";
     private static bool? s_isSoftwareGpu;
     private int _diagUploads;

@@ -102,7 +102,8 @@ public struct ProjectilePredictor
     /// </summary>
     public Vector3 Step(Vector3 netOrigin, Vector3 netVelocity, float dt,
         ProjectileWorldTrace? trace = null, bool bounce = false, float bounceFactor = 0.5f,
-        WarpzoneManager? zones = null, float gravity = 0f, float bounceStop = 0f)
+        WarpzoneManager? zones = null, float gravity = 0f, float bounceStop = 0f,
+        bool includeGun = true, Vector3 extent = default)
     {
         EntryPoint = ExitPoint = null;
         if (!_init)
@@ -130,13 +131,13 @@ public struct ProjectilePredictor
             ProjectileTraceHit h = trace?.Invoke(Position, next) ?? default;
             if (depth < WarpzoneTrace.MaxZoneDepth && zones is { Zones.Count: > 0 }
                 && WarpzoneTrace.FindCrossedZone(zones, Position, h.Hit ? h.Point : next,
-                    null, out var hit, mapMovement: true) is { } zone)
+                    null, out var hit, mapMovement: true, includeGun: includeGun, mins: -extent, maxs: extent) is { } zone)
             {
                 EntryPoint ??= hit;
-                Position = zone.Transform.TransformOrigin(hit);
+                Position = PortalAperture.Exit(zone, hit, -extent, extent);
                 ExitPoint = Position;
                 Velocity = zone.Transform.Rotate(Velocity);
-                next = zone.Transform.TransformOrigin(next);
+                next = Position + zone.Transform.Rotate(next - hit);
                 continue;
             }
             if (h.Hit)

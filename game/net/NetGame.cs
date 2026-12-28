@@ -19654,6 +19654,10 @@ public sealed partial class NetGame : Node3D
             || client.ServerFog == _lastServerFog)
             return;
         _lastServerFog = client.ServerFog;
+        // A procedurally decorated .vmap owns its theme sky and fog via BindRuntimeLighting();
+        // do not overwrite the theme's fog with the pre-decoration worldspawn.fog sent in ClientInit.
+        if (_mapRoot?.GetNodeOrNull<Decor.DecorRenderer>("VmapRuntimeDecorRenderer") is { OwnsThemeAtmosphere: true })
+            return;
         if (!MapFogSettings.TryParse(client.ServerFog, out var fog))
             return;
         _atmosphere?.ReleaseFog();

@@ -40,9 +40,12 @@ public sealed partial class DecorRenderer
         public Vector3 ContactScale, ContactOffset;
 
         public readonly HashSet<int> SunlitRooms = new();
+        public bool DirectSun;
+        public readonly List<DecorRoomLight.LiveWorldLight> WorldLiveLights = new();
+        public readonly HashSet<ShaderMaterial> SunlitMaterials = new(ReferenceEqualityComparer.Instance);
         public readonly Dictionary<int, RoomKit> Rooms = new();
         public readonly Dictionary<CasterBlock, MeshInstance3D> ShadowBlocks = new();
-        public readonly Dictionary<KitMaterialKey, ShaderMaterial> KitMaterials = new();
+        public readonly Dictionary<(KitMaterialKey Key, bool Sunlit, int Cx, int Cy, int Cz), ShaderMaterial> KitMaterials = new();
         public readonly Dictionary<CutoutShadowKey, ShaderMaterial> CutoutShadowMaterials = new();
         public RoomKit? Scatter;
         public readonly Dictionary<Resource, Func<UInt128?>> Uploaded = new(ReferenceEqualityComparer.Instance);
@@ -93,7 +96,7 @@ public sealed partial class DecorRenderer
     private HashSet<int> _sunlitRooms => _picture.SunlitRooms;
     private Dictionary<int, RoomKit> _rooms => _picture.Rooms;
     private Dictionary<CasterBlock, MeshInstance3D> _shadowBlocks => _picture.ShadowBlocks;
-    private Dictionary<KitMaterialKey, ShaderMaterial> _kitMaterials => _picture.KitMaterials;
+    private Dictionary<(KitMaterialKey Key, bool Sunlit, int Cx, int Cy, int Cz), ShaderMaterial> _kitMaterials => _picture.KitMaterials;
     private Dictionary<CutoutShadowKey, ShaderMaterial> _cutoutShadowMaterials => _picture.CutoutShadowMaterials;
     private RoomKit? _scatter { get => _picture.Scatter; set => _picture.Scatter = value; }
     private Dictionary<Resource, Func<UInt128?>> _uploaded => _picture.Uploaded;
@@ -268,6 +271,10 @@ public sealed partial class DecorRenderer
         picture.Uploaded.Clear();
         picture.ActiveMaterials.Clear();
         picture.SurfaceMaterials.Clear();
+        picture.MaterialBounds.Clear();
+        picture.SunlitMaterials.Clear();
+        picture.WorldLiveLights.Clear();
+        picture.DirectSun = false;
         picture.KitMaterials.Clear();
         picture.CutoutShadowMaterials.Clear();
         picture.ResolvedSurfaces.Clear();

@@ -1079,6 +1079,8 @@ public sealed class DecorRendererModelTests
         Assert.Equal(2, batches.Length);
         Assert.Contains(1, sunlitRooms);
         Assert.DoesNotContain(2, sunlitRooms);
+        Assert.True(Assert.Single(batches, b => b.Runs[0].RoomId == 1).Sunlit);
+        Assert.False(Assert.Single(batches, b => b.Runs[0].RoomId == 2).Sunlit);
     }
 
     [Fact]
@@ -1132,5 +1134,95 @@ public sealed class DecorRendererModelTests
         // Liquid shader caches web(q, lod) once per pixel and uses scalar depth_z in reflection raymarch.
         Assert.Contains("vec3 caust = web(q,lod);", liquidShaderSrc, StringComparison.Ordinal);
         Assert.Contains("float depth_z(float d, mat4 inv)", liquidShaderSrc, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void BalancedBakedLightFolding_TestsSunOmniAndSpotPlaneCulling()
+    {
+        var boxMin = new Vector3(0f, 0f, 0f);
+        var boxMax = new Vector3(128f, 128f, 128f);
+
+        // Sunlit material always receives live world light regardless of local lights.
+        Assert.True(DecorRoomLight.MaterialReceivesLiveWorldLight(
+            receivesSun: true, boxMin, boxMax, Array.Empty<DecorRoomLight.LiveWorldLight>()));
+
+        // Shaded material with no local lights folds to baked-only shading.
+        Assert.False(DecorRoomLight.MaterialReceivesLiveWorldLight(
+            receivesSun: false, boxMin, boxMax, Array.Empty<DecorRoomLight.LiveWorldLight>()));
+
+        // Omnidirectional light inside range touches the box; outside range or zero range does not.
+        Assert.True(DecorRoomLight.MaterialReceivesLiveWorldLight(
+            receivesSun: false, boxMin, boxMax,
+            [new DecorRoomLight.LiveWorldLight(new Vector3(200f, 64f, 64f), 100f)]));
+        Assert.False(DecorRoomLight.MaterialReceivesLiveWorldLight(
+            receivesSun: false, boxMin, boxMax,
+            [new DecorRoomLight.LiveWorldLight(new Vector3(300f, 64f, 64f), 100f)]));
+        Assert.False(DecorRoomLight.MaterialReceivesLiveWorldLight(
+            receivesSun: false, boxMin, boxMax,
+            [new DecorRoomLight.LiveWorldLight(new Vector3(64f, 64f, 64f), 0f)]));
+
+        // Spotlight aiming toward +X excludes a room strictly behind its origin (-X), but includes one in front.
+        var spotFacingPlusX = new DecorRoomLight.LiveWorldLight(
+            CenterQuake: new Vector3(200f, 64f, 64f),
+            Range: 256f,
+            SpotDirQuake: Vector3.UnitX);
+        Assert.False(DecorRoomLight.MaterialReceivesLiveWorldLight(
+            receivesSun: false, boxMin, boxMax, [spotFacingPlusX]));
+
+        var spotFacingMinusX = spotFacingPlusX with { SpotDirQuake = -Vector3.UnitX };
+        Assert.True(DecorRoomLight.MaterialReceivesLiveWorldLight(
+            receivesSun: false, boxMin, boxMax, [spotFacingMinusX]));
+    }
+
+    [Fact]
+    public void LegacyRuntimeLightBudget_CapsDynamicAndWorldLightsWithoutRestrictingEditor()
+    {
+        const uint worldLayers = (1u << 1) | (1u << 12);
+
+        // Runtime Legacy clamps requested preview budgets to LegacyRuntimeMaxDynamicLights (8).
+        Assert.Equal(DecorRoomLight.LegacyRuntimeMaxDynamicLights,
+            DecorRoomLight.ResolveLegacyDynamicLightBudget(24, editable: false));
+        Assert.Equal(5, DecorRoomLight.ResolveLegacyDynamicLightBudget(5, editable: false));
+        Assert.Equal(0, DecorRoomLight.ResolveLegacyDynamicLightBudget(-2, editable: false));
+
+        // Editor preview stays uncapped so mappers see the requested interactive budget.
+        Assert.Equal(24, DecorRoomLight.ResolveLegacyDynamicLightBudget(24, editable: true));
+
+        // First LegacyRuntimeMaxWorldLights (4) illuminate world + actors; excess Legacy runtime lights exclude world layers.
+        for (int i = 0; i < DecorRoomLight.LegacyRuntimeMaxWorldLights; i++)
+            Assert.Equal(0xFFFFFu, DecorRoomLight.ResolveDynamicLightCullMask(false, false, false, i, worldLayers));
+        Assert.Equal(0xFFFFFu & ~worldLayers,
+            DecorRoomLight.ResolveDynamicLightCullMask(false, false, false, DecorRoomLight.LegacyRuntimeMaxWorldLights, worldLayers));
+        // Editor Legacy keeps all lights world-affecting; Enhanced only allows shadowed lights on world layers.
+        Assert.Equal(0xFFFFFu, DecorRoomLight.ResolveDynamicLightCullMask(false, false, true, 10, worldLayers));
+        Assert.Equal(0xFFFFFu, DecorRoomLight.ResolveDynamicLightCullMask(true, true, false, 10, worldLayers));
+        Assert.Equal(0xFFFFFu & ~worldLayers, DecorRoomLight.ResolveDynamicLightCullMask(true, false, false, 0, worldLayers));
+    }
+
+    [Fact]
+    public void S24_S25_S27_RuntimeWiring_RemainsIntact()
+    {
+        string repoRoot = TestPaths.RepoRoot;
+        string lightingSrc = File.ReadAllText(Path.Combine(repoRoot, "game", "decor", "DecorRenderer.Lighting.cs"));
+        string rendererSrc = File.ReadAllText(Path.Combine(repoRoot, "game", "decor", "DecorRenderer.cs"));
+        string scatterSrc = File.ReadAllText(Path.Combine(repoRoot, "game", "decor", "DecorRenderer.Scatter.cs"));
+        string netGameSrc = File.ReadAllText(Path.Combine(repoRoot, "game", "net", "NetGame.cs"));
+
+        // S24-A: LightSurface folds baked_light on out-of-range Balanced runtime materials via DecorRoomLight.
+        Assert.Contains("DecorRoomLight.MaterialReceivesLiveWorldLight(", lightingSrc, StringComparison.Ordinal);
+        Assert.Contains("var kitMatKey = (first.MaterialKey, groupSunlit, cellX, cellY, cellZ);", rendererSrc, StringComparison.Ordinal);
+
+        // S27-A: Legacy runtime caps live lights, puts meshes on WorldLayerMask, and uses ResolveDynamicLightCullMask.
+        Assert.Contains("DecorRoomLight.ResolveLegacyDynamicLightBudget(", rendererSrc, StringComparison.Ordinal);
+        Assert.Contains("DecorRoomLight.ResolveDynamicLightCullMask(", rendererSrc, StringComparison.Ordinal);
+        Assert.Contains("if (Enhanced || !_editable) instance.Layers = EditorLighting.WorldLayerMask;", scatterSrc, StringComparison.Ordinal);
+
+        // S25-A: Pure --connect clients must not overwrite decorated theme fog with pre-decoration ClientInit ServerFog.
+        Assert.Contains("internal bool OwnsThemeAtmosphere =>", rendererSrc, StringComparison.Ordinal);
+        int fogStart = netGameSrc.IndexOf("private void ApplyServerMapFog()", StringComparison.Ordinal);
+        int fogEnd = netGameSrc.IndexOf("private void ConfigureRadarMap(", fogStart, StringComparison.Ordinal);
+        string fogBody = netGameSrc[fogStart..fogEnd];
+        Assert.Contains("VmapRuntimeDecorRenderer", fogBody, StringComparison.Ordinal);
+        Assert.Contains("OwnsThemeAtmosphere: true", fogBody, StringComparison.Ordinal);
     }
 }

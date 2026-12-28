@@ -126,33 +126,35 @@ public sealed class BotPopulation
         // bot on a real server, because fixcount fills one per frame and the sync runs at the top of the
         // frame. The loop is over a handful of brains and does nothing when they are already correct.
         for (int i = 0; i < _brains.Count; i++)
-            AttachLocomotor(_brains[i], want, generationChanged);
+            AttachLocomotor(_brains[i], want, generationChanged, staggerSlot: TrainingMode ? -1 : i);
 #if VA_BOTPLAYER
         // The bot-player harness brain (a synthetic "human" client driven by a brain) gets the same
         // treatment: it exists to exercise the real input path, so it has to exercise this one too.
         if (_botPlayerBrain is not null)
-            AttachLocomotor(_botPlayerBrain, want, generationChanged);
+            AttachLocomotor(_botPlayerBrain, want, generationChanged, staggerSlot: -1);
 #endif
         _neuralGeneration = desired;
     }
 
-    private void AttachLocomotor(BotBrain brain, bool want, bool generationChanged)
+    private void AttachLocomotor(BotBrain brain, bool want, bool generationChanged, int staggerSlot = -1)
     {
         if (!want || brain.CustomController is not null)
         {
             if (brain.Locomotor is null) return;
             brain.Locomotor = null;
             brain.Neural = null;
+            brain.SetNeuralStaggerSlot(-1);
             brain.ResetNeuralCadence();
             return;
         }
 
         Neural.PolicyNetwork net = Neural!.Network!;
         brain.Neural = Neural;
+        brain.SetNeuralStaggerSlot(staggerSlot);
         if (brain.Locomotor is null)
         {
             brain.Locomotor = new Neural.NeuralLocomotor(net);
-            brain.ResetNeuralCadence();
+            brain.ResetNeuralCadence(_world.Time, _world.Simulation.TickSeconds);
         }
         else if (generationChanged)
             brain.Locomotor.SetNetwork(net);   // a bot_neural_weights reload mid-match

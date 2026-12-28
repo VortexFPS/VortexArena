@@ -101,6 +101,7 @@ public sealed partial class BotBrain
     private float _chooseWeaponTime;
     private float _nextThink;       // QC .bot_nextthink (think throttle)
     private int _neuralTicksUntilThink; // integer-tick cadence counter for neural locomotion (eliminates float drift)
+    private int _neuralStaggerSlot = -1; // >= 0 on live multi-bot servers to spread 16 Hz neural thinks evenly across 64 Hz ticks
     private float _jumpTime;        // QC .bot_jump_time (jump stays held 0.2s for ramp jumps)
     private Entity? _ignoreGoal;    // QC .ignoregoal (a danger-unreachable goal, snubbed for a timeout)
     private float _ignoreGoalTime;  // QC .ignoregoaltime
@@ -597,10 +598,34 @@ public sealed partial class BotBrain
     /// (QC's CS(this).movement/buttons persist on the entity). Also writes the bot's own view angles onto the
     /// entity (bots steer by writing Angles; the server never clobbers a bot's aim from input).
     /// </summary>
-    /// <summary>Reset the neural integer-tick cadence so the very next tick thinks immediately.</summary>
-    internal void ResetNeuralCadence()
+    internal static int ComputeNeuralCadenceTicks(float dt)
     {
-        _neuralTicksUntilThink = 0;
+        int ticks = (int)MathF.Round(Cvars.FloatOr("bot_neural_ticks_per_think", 0f));
+        if (ticks <= 0)
+        {
+            float hz = MathF.Max(1f, Cvars.FloatOr("bot_neural_hz", 16f));
+            float tickSec = dt > 1e-4f ? dt : Engine.Simulation.SimulationLoop.TicRate;
+            ticks = Math.Max(1, (int)MathF.Round(1f / (hz * tickSec)));
+        }
+        return ticks;
+    }
+
+    internal void SetNeuralStaggerSlot(int slot) => _neuralStaggerSlot = slot;
+
+    /// <summary>Reset the neural integer-tick cadence so the next think fires immediately (unstaggered) or on this bot's staggered tick lane.</summary>
+    internal void ResetNeuralCadence(float now = 0f, float dt = 0f)
+    {
+        if (_neuralStaggerSlot >= 0)
+        {
+            float tickSec = dt > 1e-4f ? dt : Engine.Simulation.SimulationLoop.TicRate;
+            int ticks = ComputeNeuralCadenceTicks(tickSec);
+            int curTick = tickSec > 1e-4f ? (int)MathF.Round(now / tickSec) : 0;
+            _neuralTicksUntilThink = ((_neuralStaggerSlot - curTick) % ticks + ticks) % ticks;
+        }
+        else
+        {
+            _neuralTicksUntilThink = 0;
+        }
         _nextThink = 0f;
     }
 
@@ -614,7 +639,7 @@ public sealed partial class BotBrain
     /// <summary>Reset per-life / per-episode brain and neural locomotor state (including GRU hidden state).</summary>
     public void ResetForNewEpisode(float now, bool clearSuspension = true)
     {
-        ResetNeuralCadence();
+        ResetNeuralCadence(now, Engine.Simulation.SimulationLoop.TicRate);
         _builtRoute = null;
         Array.Clear(_failed);
         Unstuck.Clear();
@@ -793,13 +818,7 @@ public sealed partial class BotBrain
         {
             // Exact integer-tick cadence: eliminates 18 Hz vs 64 Hz floating-point phase drift so live play
             // (64 Hz / 4 ticks = 16 Hz) and training (TicksPerStep = 4) stay in 1:1 lockstep.
-            int ticks = (int)MathF.Round(Cvars.FloatOr("bot_neural_ticks_per_think", 0f));
-            if (ticks <= 0)
-            {
-                float hz = MathF.Max(1f, Cvars.FloatOr("bot_neural_hz", 16f));
-                float tickSec = dt > 1e-4f ? dt : Engine.Simulation.SimulationLoop.TicRate;
-                ticks = Math.Max(1, (int)MathF.Round(1f / (hz * tickSec)));
-            }
+            int ticks = ComputeNeuralCadenceTicks(dt);
             _neuralTicksUntilThink = ticks - 1;
             _nextThink = now + ticks * dt;
         }

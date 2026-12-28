@@ -150,7 +150,8 @@ internal static class ResourceDisposer
     {
         if (r is null || !GodotObject.IsInstanceValid(r))
             return;
-        if (WorldMegaBatch.IsDummyArray(r) || (assets is not null && assets.IsSharedSingleton(r)))
+        if (WorldMegaBatch.IsDummyArray(r)
+            || (assets is not null && (assets.IsSharedSingleton(r) || assets.OwnsCachedTexture(r))))
             return;
         into.Add(r);
     }

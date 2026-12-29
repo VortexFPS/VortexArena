@@ -311,18 +311,22 @@ public partial class DecorReview : Node3D
         // A synchronous wait here can deadlock when a Godot wrapper finalizer
         // needs to queue a render command. Keep pumping frames until the
         // already unreachable resources have gone through the finalizer queue.
+        // Time the 20 s finalizer drain separately so slow ReleaseReviewLibrary()
+        // teardown under load cannot prematurely exhaust the finalizer budget.
         GC.Collect();
+        var finalizerWait = System.Diagnostics.Stopwatch.StartNew(); // capture-audit: standalone decor review runner timing only
         var drain = Task.Run(GC.WaitForPendingFinalizers);
         while (!drain.IsCompleted)
         {
-            if (_shutdown.Elapsed.TotalSeconds > 20)
-                throw new TimeoutException("Review finalizer queue did not drain.");
+            if (finalizerWait.Elapsed.TotalSeconds > 20)
+                throw new TimeoutException(
+                    $"Review finalizer queue did not drain within {finalizerWait.ElapsedMilliseconds} ms (total shutdown {_shutdown.ElapsedMilliseconds} ms).");
             await ToSignal(tree, SceneTree.SignalName.ProcessFrame);
         }
         await drain;
         await ToSignal(RenderingServer.Singleton, RenderingServer.SignalName.FramePostDraw);
         await ToSignal(tree, SceneTree.SignalName.ProcessFrame);
-        GD.Print($"[Review] Finalizers and final draw drained ms={_shutdown.ElapsedMilliseconds} children={GetChildCount()}");
+        GD.Print($"[Review] Finalizers and final draw drained ms={_shutdown.ElapsedMilliseconds} finalizerMs={finalizerWait.ElapsedMilliseconds} children={GetChildCount()}");
     }
 
     public override void _ExitTree()

@@ -16,9 +16,9 @@ const BRAND = [process.argv[2], process.env.VORTEX_BRANDING, join(HERE, '../../.
 if (!BRAND) throw new Error('VortexBranding not found: pass its path as the first argument or set VORTEX_BRANDING');
 const lib = f => import(pathToFileURL(join(BRAND, 'tools/rebrand/lib', f)));
 const { loadStudio, loadSpec } = await lib('studio.mjs');
-const { renderPng, encodeIco } = await lib('raster.mjs');
-const studio = loadStudio();
-const spec = loadSpec(join(BRAND, 'tools/rebrand/spec/brand.json')).state.icon;
+export const { renderPng, encodeIco } = await lib('raster.mjs');
+export const studio = loadStudio();
+export const spec = loadSpec(join(BRAND, 'tools/rebrand/spec/brand.json')).state.icon;
 
 /*
  * The heavy-blade family. The shipped mark cuts each blade with an unrelated circle, which leaves a big

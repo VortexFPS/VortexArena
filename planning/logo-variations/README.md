@@ -45,3 +45,20 @@ Needs a VortexBranding checkout with `npm ci` done in `tools/rebrand`, and Pytho
 node planning/logo-variations/generate.mjs [path-to-VortexBranding]
 python planning/logo-variations/sheet.py
 ```
+
+## Backgrounds
+
+`backgrounds/` holds 22 backgrounds for the chosen Bold blades (`B01` to `B22`), plus the shipped dark tile as
+`B00` for comparison. No background has been chosen yet, so the shipped icon still uses the dark tile.
+
+- `backgrounds/overview.png`: every background, large.
+- `backgrounds/places.png`: all of them side by side on taskbars, title bars, wallpapers, a round chat avatar and a dock,
+  at the exact pixel sizes those places use.
+- `backgrounds/B…/places.png`: one background across a mock desktop, browser, chat, dock, game library and web page.
+
+The `B…` folders are generated and git-ignored. To rebuild them (about a minute):
+
+```bash
+node planning/logo-variations/backgrounds/generate.mjs ../VortexBranding
+node planning/logo-variations/backgrounds/places.mjs    # needs Chrome or Edge; $CHROME overrides
+```

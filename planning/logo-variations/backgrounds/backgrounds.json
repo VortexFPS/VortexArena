@@ -1,0 +1,140 @@
+[
+ {
+  "id": "B00",
+  "name": "Today",
+  "note": "The dark tile the icon ships on now.",
+  "folder": "B00-today"
+ },
+ {
+  "id": "B01",
+  "name": "None",
+  "note": "No background. The blades use the whole icon, so they are the largest here.",
+  "folder": "B01-none"
+ },
+ {
+  "id": "B02",
+  "name": "Blue Border",
+  "note": "Dark tile with a solid Vortex Blue border.",
+  "folder": "B02-blue-border"
+ },
+ {
+  "id": "B03",
+  "name": "Carbon",
+  "note": "Flat Carbon grey with tighter corners: the plain tile the brand guide describes.",
+  "folder": "B03-carbon"
+ },
+ {
+  "id": "B04",
+  "name": "Steel Frame",
+  "note": "Dark tile in a metal frame shaded like the VORTEX wordmark.",
+  "folder": "B04-steel-frame"
+ },
+ {
+  "id": "B05",
+  "name": "Inset Line",
+  "note": "Today's dark tile with a fine line just inside the edge. The line is dropped at 32 px and under.",
+  "folder": "B05-inset-line"
+ },
+ {
+  "id": "B06",
+  "name": "Disc",
+  "note": "A dark round badge.",
+  "folder": "B06-disc"
+ },
+ {
+  "id": "B07",
+  "name": "Halo",
+  "note": "Dark tile with a soft blue light behind the blades.",
+  "folder": "B07-halo"
+ },
+ {
+  "id": "B08",
+  "name": "Hexagon",
+  "note": "Dark hexagon with a blue edge.",
+  "folder": "B08-hexagon"
+ },
+ {
+  "id": "B09",
+  "name": "Shield",
+  "note": "A dark five-sided plate that repeats the blades' own outline.",
+  "folder": "B09-shield"
+ },
+ {
+  "id": "B10",
+  "name": "Cut Corner",
+  "note": "Square panel with one corner cut off, the shape of every panel in the game's menu.",
+  "folder": "B10-cut-corner"
+ },
+ {
+  "id": "B11",
+  "name": "Outline",
+  "note": "No tile: the blades on their own dark outline, so they hold up on any wallpaper.",
+  "folder": "B11-outline"
+ },
+ {
+  "id": "B12",
+  "name": "Frost",
+  "note": "White tile with deeper blue blades; the light-mode look.",
+  "folder": "B12-frost"
+ },
+ {
+  "id": "B13",
+  "name": "Vortex Blue",
+  "note": "White blades on a blue tile; easy to spot on dark and light taskbars.",
+  "folder": "B13-vortex-blue"
+ },
+ {
+  "id": "B14",
+  "name": "Midnight",
+  "note": "Deep navy tile: darker than Vortex Blue, warmer than black.",
+  "folder": "B14-midnight"
+ },
+ {
+  "id": "B15",
+  "name": "Ion",
+  "note": "White blades on a cyan to indigo sweep; the most colourful.",
+  "folder": "B15-ion"
+ },
+ {
+  "id": "B16",
+  "name": "Blackout",
+  "note": "Pure black with a hairline edge; disappears into black screens and leaves the blades.",
+  "folder": "B16-blackout"
+ },
+ {
+  "id": "B17",
+  "name": "Spin Rays",
+  "note": "Curved rays turning the same way as the blades.",
+  "folder": "B17-spin-rays"
+ },
+ {
+  "id": "B18",
+  "name": "Hex Mesh",
+  "note": "Dark tile with a faint hexagon mesh, like arena floor plating. Plain at 32 px and under.",
+  "folder": "B18-hex-mesh"
+ },
+ {
+  "id": "B19",
+  "name": "Echo",
+  "note": "A huge dim copy of the blades runs off the tile behind the real ones.",
+  "folder": "B19-echo"
+ },
+ {
+  "id": "B20",
+  "name": "Floodlights",
+  "note": "Two stadium beams crossing over a lit arena floor. Only the floor light stays at 32 px and under.",
+  "folder": "B20-floodlights"
+ },
+ {
+  "id": "B21",
+  "name": "Ember",
+  "note": "White blades on Alert Orange; unmistakable, but no longer blue.",
+  "folder": "B21-ember"
+ },
+ {
+  "id": "B22",
+  "name": "Split",
+  "note": "Dark and blue halves on the diagonal, with white blades across both.",
+  "folder": "B22-split"
+ }
+]

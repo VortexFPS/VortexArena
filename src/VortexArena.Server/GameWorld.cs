@@ -1379,7 +1379,7 @@ public sealed partial class GameWorld
     private static bool SpawnedByMod(EntityDict dict, Entity e, out Entity? result)
     {
         result = e;
-        if (!GameHooks.FireMapEntitySpawn(dict.ClassName, e.Origin, e.Angles, dict.Fields, ref result)) return false;
+        if (!GameHooks.FireMapEntitySpawn(e.ClassName, e.Origin, e.Angles, dict.Fields, ref result)) return false;
         if (!ReferenceEquals(result, e) && !e.IsFreed) Api.Entities.Remove(e);
         if (result is { IsFreed: true }) result = null;
         if (result is not null && !string.IsNullOrEmpty(result.TargetName)) MapMover.IndexRegister(result);
@@ -5804,6 +5804,8 @@ public sealed partial class GameWorld
                 continue;
             }
 
+            // A pre-spawn mutator may replace the classname. Dispatch the same name to mods and built-ins.
+            cls = e.ClassName;
             if (SpawnedByMod(dict, e, out Entity? replacement))
             {
                 if (replacement is not null)

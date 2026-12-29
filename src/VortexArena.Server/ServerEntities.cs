@@ -114,7 +114,7 @@ public sealed class ServerEntityService : IEntityService
 
     public void SetModel(Entity e, string model)
     {
-        if (e is Player) { e.Model = model; return; }
+        if (e is Player) { e.Model = GameHooks.ResolveAsset(e, model, false); return; }
         _inner.SetModel(e, model);
     }
 

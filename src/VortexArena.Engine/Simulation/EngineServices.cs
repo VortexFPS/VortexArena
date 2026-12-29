@@ -200,6 +200,7 @@ public sealed class EntityService : IEntityService, TraceService.IEntityProvider
     /// </summary>
     public void SetModel(Entity e, string model)
     {
+        model = VortexArena.Common.Gameplay.GameHooks.ResolveAsset(e, model, false);
         e.Model = model;
         e.ModelIndex = Models?.IndexOf(model) ?? 0;
 
@@ -1230,6 +1231,7 @@ public sealed class SoundService : ISoundService
         // IsAllowed early-returns true when bot_sound_monopoly==0 (the default) so this is a no-op in normal play,
         // and is idempotent for the SoundSystem family (re-checking returns the same answer). A null emitter passes.
         if (!SoundAllowedGate.IsAllowed(e)) return;
+        sample = VortexArena.Common.Gameplay.GameHooks.ResolveAsset(e, sample, true);
         // SV_StartSound emits from the entity's box center (DP uses ent.origin + 0.5*(mins+maxs)).
         Vector3 origin = e.Origin + (e.Mins + e.Maxs) * 0.5f;
         // (perf 2.1) snd.play: the listen host's in-process sound mirror runs INSIDE this event — a cold
@@ -1242,7 +1244,7 @@ public sealed class SoundService : ISoundService
         // A point sound with NO emitter entity (DP CSQC wr_impacteffect impact sounds, played at the trace
         // endpoint). Source is null → the wire encodes net-id 0, so the client plays it at this fixed point
         // with no emitter-follow and no (entity,channel) keying — exactly right for a stationary impact.
-        => Broadcast?.Invoke(new SoundEvent(null, channel, sample, volume, attenuation, point));
+        => Broadcast?.Invoke(new SoundEvent(null, channel, VortexArena.Common.Gameplay.GameHooks.ResolveAsset(null, sample, true), volume, attenuation, point));
 
     public void Stop(Entity e, SoundChannel channel)
     {

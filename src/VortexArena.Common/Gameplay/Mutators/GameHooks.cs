@@ -13,6 +13,46 @@ namespace VortexArena.Common.Gameplay;
 /// </summary>
 public static class GameHooks
 {
+    /// <summary>Format extra chat escapes before the stock format pass. Chat still uses the host flood and delivery rules.</summary>
+    public struct ChatFormatArgs(Player player, string text)
+    {
+        public readonly Player Player = player;
+        public string Text = text;
+    }
+    public static readonly HookChain<ChatFormatArgs> ChatFormat = new();
+
+    /// <summary>Unknown verbs from the trusted server console only. Player commands have a separate chain.</summary>
+    public struct ServerCommandArgs(IReadOnlyList<string> words, Action<string> reply)
+    {
+        public readonly IReadOnlyList<string> Words = words;
+        public readonly Action<string> Reply = reply;
+    }
+    public static readonly HookChain<ServerCommandArgs> ServerCommand = new();
+
+    /// <summary>Path remapping for models and sounds already available to the match.</summary>
+    public struct AssetArgs(Entity? source, string path, bool sound)
+    {
+        public readonly Entity? Source = source;
+        public readonly bool Sound = sound;
+        public string Path = path;
+    }
+    public static readonly HookChain<AssetArgs> Asset = new();
+    public static string ResolveAsset(Entity? source, string path, bool sound)
+    {
+        if (Asset.Count == 0 || string.IsNullOrEmpty(path) || path[0] == '*') return path;
+        var args = new AssetArgs(source, path, sound);
+        Asset.Call(ref args);
+        return args.Path;
+    }
+
+    /// <summary>Return true to pass through another player during a box sweep. Point traces still hit.</summary>
+    public readonly record struct PlayerContactArgs(Player Mover, Player Other);
+    public static readonly HookChain<PlayerContactArgs> PlayerContact = new();
+
+    /// <summary>Return true to veto a request to leave spectator mode before changing any player state.</summary>
+    public readonly record struct JoinRequestArgs(Player Player);
+    public static readonly HookChain<JoinRequestArgs> JoinRequest = new();
+
     /// <summary>
     /// Args for the PlayerDamage_SplitHealthArmor hook (server/mutators/events.qh
     /// EV_PlayerDamage_SplitHealthArmor). QC passed inflictor/attacker/target/force as inputs,

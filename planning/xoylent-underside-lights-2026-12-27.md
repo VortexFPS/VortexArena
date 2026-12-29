@@ -41,5 +41,4 @@ Every map pack we ship was compiled with the same flags, so other maps can have 
 
 ## The lasting fix
 
-In VortexMaps, give `build/map-compiler-config.pl` Xonotic's light flags, compile Xoylent again, look at it from below,
-publish the pack, and pin it in `data/maps.lock.json`.
+**Resolved in `maps-2026.12.4` (2026-12-29).** Recompiling with Xonotic's `-fast` light flags alone (`maps-2026.12`) did not remove the dots on `q3map2 2.5.17n-git-c00084b`; the direct cause was the default 23-unit `q3map_backsplash` on downward-angled `textures/map_xoylent/border_withlight` faces punching through the 12-unit floor slabs. Adding `q3map_backsplash 0 0` in `VortexMaps` (`sources/scripts/map_xoylent.shader`, commit `4913c4a`) and publishing `maps-2026.12.4` (CI run `52619876208`) eliminated all underside leaks (`audit-lightmap-leaks.py`: `0 CONFIRMED, 0 SUSPECT, 1 CLEAN`). `data/maps.lock.json` now pins `maps-2026.12.4` and the `data/core.pk3dir/maps/xoylent/lm_*.lmrepair` files have been removed (the general `LightmapRepair` loader remains available for future map fixes).

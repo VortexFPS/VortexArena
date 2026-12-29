@@ -33,6 +33,7 @@ public static class DeveloperSettingsCatalog
     public const string SectionFrameProfiler = "Frame Profiler";
     public const string SectionHitchDetection = "Hitch Detection & Logging";
     public const string SectionNetworkSim = "Network Simulation / Fake Lag";
+    public const string SectionConsole = "Console";
     public const string SectionScreenshotsAndDev = "Screenshots & Developer Tools";
 
     /// <summary>All cvar-backed controls exposed in Settings → Developer.</summary>
@@ -68,6 +69,13 @@ public static class DeveloperSettingsCatalog
         new(SectionNetworkSim, "Net input pipeline trace", "net_input_trace", DevSettingControlKind.Toggle),
         new(SectionNetworkSim, "Client send rate", "cl_netfps", DevSettingControlKind.Choice),
         new(SectionNetworkSim, "Motion trace CSV", "cl_motion_trace", DevSettingControlKind.Toggle),
+
+        // Console
+        new(SectionConsole, "Autocomplete suggestion drawer", "con_autocomplete_drawer", DevSettingControlKind.Toggle),
+        new(SectionConsole, "Console timestamps", "con_timestamps", DevSettingControlKind.Choice),
+        new(SectionConsole, "Side live inspector panel", "con_inspector", DevSettingControlKind.Toggle),
+        new(SectionConsole, "Pinned watches & macros bar", "con_watchbar", DevSettingControlKind.Toggle),
+        new(SectionConsole, "Console emblem opacity", "scr_conlogo_alpha", DevSettingControlKind.Slide, 0f, 1f, 0.02f),
 
         // Screenshots & Developer Tools
         new(SectionScreenshotsAndDev, "Screenshot comments prompt", "screenshotcomments", DevSettingControlKind.Toggle),

@@ -737,10 +737,10 @@ public sealed partial class GameWorld
     /// (players stand still) so the core is runnable with no net layer; the net/bot layer replaces this to
     /// feed real commands. Returns the input for a given client this tick.
     /// </summary>
-    public Func<Player, IMovementInput> InputProvider { get; set; } = static _ => ZeroInput;
+    public Func<Player, IMovementInput> InputProvider { get; set; }
 
-    /// <summary>Refresh the shared zero input's FrameTime to the live tick before a tick consumes it.</summary>
-    public void RefreshZeroInput() => ZeroInput.FrameTime = Simulation.TickSeconds;
+    /// <summary>Refresh this world's default zero input FrameTime to the live tick before a tick consumes it.</summary>
+    public void RefreshZeroInput() => _zeroInput.FrameTime = Simulation.TickSeconds;
 
     /// <summary>
     /// Per-frame (variable-dt) mode: the per-command movement batch for this player THIS tick — one entry per
@@ -751,9 +751,9 @@ public sealed partial class GameWorld
     /// </summary>
     public Func<Player, IReadOnlyList<IMovementInput>?>? TickMovementBatch { get; set; }
 
-    // FrameTime refreshed per use from the LIVE tick (sys_ticrate); single-writer (the server tick).
-    // NOT readonly: MovementInput is a struct, so RefreshZeroInput's field write needs a mutable field.
-    private static MovementInput ZeroInput = new() { FrameTime = SimulationLoop.TicRate };
+    // FrameTime refreshed per use from this world's LIVE tick (sys_ticrate); instance-scoped so concurrent or
+    // sequential GameWorld instances (e.g. tests booting at 64 Hz vs 72 Hz) never contaminate each other.
+    private MovementInput _zeroInput = new() { FrameTime = SimulationLoop.TicRate };
 
     /// <summary>
     /// True when this world runs on the process-wide SHARED cvar store (the menu/console/client store handed in
@@ -779,6 +779,7 @@ public sealed partial class GameWorld
         _usingSharedStore = sharedCvars is not null;
         Services = new EngineServices(collision, sharedCvars);
         Simulation = new SimulationLoop(Services, collision);
+        InputProvider = _ => _zeroInput;
     }
 
     /// <summary>
@@ -815,7 +816,7 @@ public sealed partial class GameWorld
         //    also see client edicts — the entity-table fix (QC the client list joins the global entity list).
         //    GameInit.Boot sets Api.Services itself, so we hand IT the wrapper (not the bare facade) to keep
         //    the player-visible entity service ambient.
-        ServerServices = new ServerServices(Services);
+        ServerServices = new ServerServices(Services) { MonsterField = GetMonsterField };
         GameInit.Boot(ServerServices);              // Api.Services = ServerServices; + movement/damage/registries
 
         // Wire the Porto weapon's portal placement to the warpzone manager (QC the lib/warpzone portal subsystem):
@@ -872,6 +873,7 @@ public sealed partial class GameWorld
         // 60 Hz server). Unset/0 (tests, bare worlds) keeps the engine default via the setter's fallback.
         float bootTicrate = Api.Cvars.GetFloat("sys_ticrate");
         Simulation.TickSeconds = bootTicrate > 0f ? bootTicrate : SimulationLoop.TicRate;
+        RefreshZeroInput();
         VortexArena.Common.Diagnostics.Log.Info(
             $"[GameWorld] tick rate: sys_ticrate={bootTicrate} -> {1f / Simulation.TickSeconds:0.#} Hz" +
             (bootTicrate <= 0f ? " (engine default; cfg layer not in this store)" : "") +
@@ -1405,6 +1407,19 @@ public sealed partial class GameWorld
         if (_policyDirty) SyncBotPolicy();
     }
 
+    private Bot.Neural.NavField? GetMonsterField()
+    {
+        if (Bots.Neural != null) return Bots.Neural.Field;
+        if (TrainingMode) return null;
+        // Classic bot servers need no policy or bake until a monster actually moves.
+        if (NeuralBots == null)
+        {
+            NeuralBots = new Bot.Neural.NeuralBotService { Log = NeuralLog, VfsReader = NavFieldReader };
+            NeuralBots.BeginMap(MapName, Collision, Services.EntityTable.All, null, Cvars.Bool("bot_neural_bake"), Warpzones.Zones);
+        }
+        return NeuralBots.Field;
+    }
+
     private void SyncBotPolicy()
     {
         _policyDirty = false;
@@ -1421,7 +1436,10 @@ public sealed partial class GameWorld
             Bots.Neural = NeuralBots = service;
         }
         else
+        {
             NeuralBots.LoadWeights(weights);
+            Bots.Neural = NeuralBots;
+        }
     }
 
     /// <summary>
@@ -1895,6 +1913,7 @@ public sealed partial class GameWorld
         // "found" team-spawn latch / request flag from a prior match could leak across a map change that reuses
         // the same gametype object. (The forteams mask is recomputed from the live spots each selection.)
         SpawnSystem.ResetTeamSpawns();
+        SoundSystem.Reset();
         (GameType as Race)?.BindSpawnSelection();
 
         // Demo: drive the engine recorder via the host hooks (left null until a host wires them).

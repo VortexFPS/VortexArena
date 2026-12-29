@@ -229,7 +229,7 @@ public sealed class ServerEntityService : IEntityService
 /// clients are visible to find/radius (see that type). Trace/cvar/sound/model/clock pass straight through
 /// to the engine implementations. <see cref="GameWorld"/> installs this as <see cref="Api.Services"/>.
 /// </summary>
-public sealed class ServerServices : IEngineServices
+public sealed partial class ServerServices : IEngineServices, IMonsterNavigation
 {
     private readonly EngineServices _inner;
 

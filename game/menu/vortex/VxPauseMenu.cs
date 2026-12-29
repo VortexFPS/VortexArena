@@ -50,7 +50,8 @@ public sealed partial class VxPauseMenu : MenuScreen, IPauseMenu
             Spectating: MenuCommand.IsSpectating?.Invoke() == true,
             Teamplay: MenuCommand.IsTeamplay?.Invoke() == true,
             Warmup: MenuCommand.IsWarmup?.Invoke() == true,
-            Recording: MenuCommand.IsRecording?.Invoke() == true), map, gametype, server);
+            Recording: MenuCommand.IsRecording?.Invoke() == true,
+            CanVote: MenuCommand.Votes?.Invoke() is not null), map, gametype, server);
     }
 
     private void Build()
@@ -87,7 +88,9 @@ public sealed partial class VxPauseMenu : MenuScreen, IPauseMenu
             for (int i = 0; i < own.Count; i += 2)
             {
                 if (i > 0) col.AddChild(Vx.Gap(h: 8f));
-                col.AddChild(Vx.Row(8f, Line(own[i].Label, Doing(own[i])), i + 1 < own.Count ? Line(own[i + 1].Label, Doing(own[i + 1])) : null));
+                col.AddChild(Vx.Row(8f,
+                    Line(own[i].Label, Doing(own[i]), enabled: own[i].Enabled),
+                    i + 1 < own.Count ? Line(own[i + 1].Label, Doing(own[i + 1]), enabled: own[i + 1].Enabled) : null));
             }
         }
         panel.AddChild(Vx.Col(0f, Header(), Vx.Pad(col, 28f, 24f, 28f, 28f)));
@@ -138,10 +141,10 @@ public sealed partial class VxPauseMenu : MenuScreen, IPauseMenu
         _ => () => { MenuCommand.Run(item.Command); if (item.Closes) Menu?.RequestResume(); },
     };
 
-    private static VxItem Line(string text, Action press, bool main = false)
+    private static VxItem Line(string text, Action press, bool main = false, bool enabled = true)
     {
         string label = Localization.Tr(text);
-        return new VxItem(0f, main ? 56f : 48f, x =>
+        var item = new VxItem(0f, main ? 56f : 48f, x =>
         {
             float cy = x.Size.Y * 0.5f;
             if (main)
@@ -150,10 +153,22 @@ public sealed partial class VxPauseMenu : MenuScreen, IPauseMenu
                 x.Put(0f, cy, label, Vx.Face.Display, 23f, Vx.OnBlue, x.Size.X, 0);
                 return;
             }
+            if (!enabled)
+            {
+                x.DrawRect(x.Box, Vx.Light(0.03f));
+                x.Put(Vx.F(20), cy, label, Vx.Face.Semi, 21f, Vx.A(Vx.Muted, 0.55f), x.Size.X - Vx.F(30));
+                return;
+            }
             x.DrawRect(x.Box, Vx.Light(x.Down ? 0.2f : x.Hot ? 0.15f : 0.07f));
             if (x.Hot) x.DrawRect(new Rect2(0f, 0f, Vx.L(4), x.Size.Y), Vx.Blue);
             x.Put(Vx.F(20), cy, label, Vx.Face.Semi, 21f, x.Hot ? Vx.White : Vx.ChipText, x.Size.X - Vx.F(30));
-        }, press) { SizeFlagsHorizontal = SizeFlags.ExpandFill };
+        }, enabled ? press : null) { SizeFlagsHorizontal = SizeFlags.ExpandFill };
+        if (!enabled)
+        {
+            item.FocusMode = FocusModeEnum.None;
+            item.MouseFilter = MouseFilterEnum.Ignore;
+        }
+        return item;
     }
 
     private static void Rule(Container col) =>

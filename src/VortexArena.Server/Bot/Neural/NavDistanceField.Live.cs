@@ -195,10 +195,11 @@ public sealed partial class NavDistanceField
     internal sealed record Lease(int Seed, DistanceCacheStamp Stamp, NavDistanceField Route);
     private sealed class RouteCache
     {
-        internal readonly Work[] Slots = new Work[32];
+        internal readonly Work[] Slots;
         internal long Clock;
-        internal RouteCache()
+        internal RouteCache(int capacity)
         {
+            Slots = new Work[capacity];
             for (int i = 0; i < Slots.Length; i++) Slots[i] = new Work();
         }
     }
@@ -208,8 +209,10 @@ public sealed partial class NavDistanceField
         internal NavField Field = null!;
         internal Vector3 Goal;
         internal int Seed;
+        internal float WalkStep;
         internal DistanceCacheStamp Stamp;
         internal long LastUsed;
+        internal long ReplaceAfter;
         internal volatile Lease? Result;
         internal volatile bool Busy;
 
@@ -217,7 +220,7 @@ public sealed partial class NavDistanceField
         {
             try
             {
-                var built = Build(Field, Goal);
+                var built = BuildCore(Field, Goal, null, null, WalkStep);
                 built.IsSharedImmutable = true;
                 if (TryResolveCacheKey(Field, Goal, out int seed, out var current, out _)
                     && current.Equals(Stamp) && seed == Seed)
@@ -233,35 +236,70 @@ public sealed partial class NavDistanceField
 
     private static readonly ConditionalWeakTable<NavField, RouteCache> LiveCaches = new();
 
+    // A wave sharing one target needs one flood. Keep wandering monsters from evicting
+    // active bot routes, and never hand a player route to a walker.
+    private static readonly ConditionalWeakTable<NavField, RouteCache> WalkCaches = new();
+
+    /// <summary>
+    /// When true, cache misses in <see cref="Request"/> build synchronously on the calling thread instead of
+    /// racing against the ThreadPool. Off in production; enabled by deterministic simulation tests.
+    /// </summary>
+    internal static bool SynchronousRequests;
+
     internal static Lease? Request(NavField field, Vector3 goal, Lease? previous)
+        => RequestCore(field, goal, previous, 0);
+
+    internal static NavDistanceField? RequestWalk(NavField field, Vector3 goal, float step)
+        => step > 0 ? RequestCore(field, goal, null, step)?.Route : null;
+
+    private static Lease? RequestCore(NavField field, Vector3 goal, Lease? previous, float walkStep)
     {
         if (!TryResolveCacheKey(field, goal, out int seed, out var stamp, out _)) return null;
         if (previous != null && previous.Seed == seed && previous.Stamp.Equals(stamp))
             return previous;
-        var cache = LiveCaches.GetValue(field, static _ => new RouteCache());
+        var cache = walkStep > 0
+            ? WalkCaches.GetValue(field, static _ => new RouteCache(8))
+            : LiveCaches.GetValue(field, static _ => new RouteCache(32));
+
+        Work? syncWork = null;
         lock (cache)
         {
+            // A crowd with many different goals must not churn full-map floods
+            // every frame. Limit eight walking slots to two builds each per second.
+            bool throttle = walkStep > 0 && !SynchronousRequests;
+            long now = throttle ? Environment.TickCount64 : long.MaxValue;
             Work? oldest = null;
             foreach (var slot in cache.Slots)
             {
                 bool busy = slot.Busy;
-                if (slot.Seed == seed && slot.Stamp.Equals(stamp) && (busy || slot.Result != null))
+                if (slot.WalkStep == walkStep && slot.Seed == seed && slot.Stamp.Equals(stamp) && (busy || slot.Result != null))
                 {
                     slot.LastUsed = ++cache.Clock;
                     return slot.Result;
                 }
-                if (!busy && (oldest == null || slot.LastUsed < oldest.LastUsed)) oldest = slot;
+                if (!busy && now >= slot.ReplaceAfter && (oldest == null || slot.LastUsed < oldest.LastUsed)) oldest = slot;
             }
             if (oldest == null) return null; // bounded back pressure, retry next decision
             oldest.Result = null;
             oldest.Field = field;
             oldest.Seed = seed;
+            oldest.WalkStep = walkStep;
+            oldest.ReplaceAfter = throttle ? now + 500 : 0;
             oldest.Goal = goal;
             oldest.Stamp = stamp;
             oldest.LastUsed = ++cache.Clock;
             oldest.Busy = true;
-            if (!ThreadPool.UnsafeQueueUserWorkItem(oldest, preferLocal: false)) oldest.Busy = false;
-            return null;
+            if (SynchronousRequests)
+            {
+                syncWork = oldest;
+            }
+            else
+            {
+                if (!ThreadPool.UnsafeQueueUserWorkItem(oldest, preferLocal: false)) oldest.Busy = false;
+                return null;
+            }
         }
+        syncWork.Execute();
+        return syncWork.Result;
     }
 }

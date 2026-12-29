@@ -22,6 +22,7 @@ public class DeveloperSettingsCatalogTests
         Assert.Contains(DeveloperSettingsCatalog.SectionFrameProfiler, sections);
         Assert.Contains(DeveloperSettingsCatalog.SectionHitchDetection, sections);
         Assert.Contains(DeveloperSettingsCatalog.SectionNetworkSim, sections);
+        Assert.Contains(DeveloperSettingsCatalog.SectionConsole, sections);
         Assert.Contains(DeveloperSettingsCatalog.SectionScreenshotsAndDev, sections);
 
         var seenCvars = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -59,6 +60,11 @@ public class DeveloperSettingsCatalogTests
         cvars.Register("cl_motion_trace", "0");
         cvars.Register("developer", "0");
         cvars.Register("r_debug_frustum_probe", "0");
+        cvars.Register("con_autocomplete_drawer", "1", CvarFlags.Save);
+        cvars.Register("con_timestamps", "0", CvarFlags.Save);
+        cvars.Register("con_inspector", "0", CvarFlags.Save);
+        cvars.Register("con_watchbar", "1", CvarFlags.Save);
+        cvars.Register("scr_conlogo_alpha", "0.12", CvarFlags.Save);
 
         foreach (DevSettingBinding b in DeveloperSettingsCatalog.Bindings)
         {

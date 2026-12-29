@@ -9,7 +9,9 @@ namespace VortexArena.Common.Menu;
 /// <param name="Teamplay">The mode has teams.</param>
 /// <param name="Warmup">The match has not begun; the players say when they are ready.</param>
 /// <param name="Recording">A recording is played back: nobody can join it, vote in it or be ready.</param>
-public readonly record struct PauseMenuState(bool Campaign, bool Spectating, bool Teamplay, bool Warmup, bool Recording)
+/// <param name="CanVote">False before the server has accepted the player (the vote menu is disabled until then).</param>
+public readonly record struct PauseMenuState(
+    bool Campaign, bool Spectating, bool Teamplay, bool Warmup, bool Recording, bool CanVote = true)
 {
     /// <summary>What the badge beside the map's name says.</summary>
     public string Badge => Recording ? "Recording" : Campaign ? "Campaign" : Spectating ? "Spectating" : "Playing";
@@ -26,7 +28,8 @@ public enum PauseMenuAction
 
 /// <param name="Command">What to run; empty when the menu does it itself.</param>
 /// <param name="Closes">The match goes on once the command has run.</param>
-public sealed record PauseMenuItem(PauseMenuAction Action, PauseMenuGroup Group, string Label, string Command = "", bool Closes = false);
+/// <param name="Enabled">False when the action is temporarily unavailable (for example, voting before server acceptance).</param>
+public sealed record PauseMenuItem(PauseMenuAction Action, PauseMenuGroup Group, string Label, string Command = "", bool Closes = false, bool Enabled = true);
 
 /// <summary>Which entries the quick menu (Escape in a match) has. Only what does something now is in it: whoever plays
 /// is not asked to join, whoever watches is not asked to spectate, and there is no team to change without teams.</summary>
@@ -35,8 +38,8 @@ public static class PauseMenuItems
     public static IReadOnlyList<PauseMenuItem> For(PauseMenuState s)
     {
         var l = new List<PauseMenuItem> { new(PauseMenuAction.Resume, PauseMenuGroup.Match, "Resume") };
-        void Add(PauseMenuAction action, PauseMenuGroup group, string label, string command = "", bool closes = false) =>
-            l.Add(new PauseMenuItem(action, group, label, command, closes));
+        void Add(PauseMenuAction action, PauseMenuGroup group, string label, string command = "", bool closes = false, bool enabled = true) =>
+            l.Add(new PauseMenuItem(action, group, label, command, closes, enabled));
 
         if (!s.Recording)
         {
@@ -45,7 +48,7 @@ public static class PauseMenuItems
             else Add(PauseMenuAction.Spectate, PauseMenuGroup.Match, "Spectate", "spec", closes: true);
             if (s.Teamplay) Add(PauseMenuAction.ChangeTeam, PauseMenuGroup.Match, "Change team", "menu_cmd directmenu TeamSelect");
             if (s.Warmup && !s.Spectating && !s.Campaign) Add(PauseMenuAction.Ready, PauseMenuGroup.Match, "Ready", "ready", closes: true);
-            if (!s.Campaign) Add(PauseMenuAction.CallVote, PauseMenuGroup.Match, "Call a vote");
+            if (!s.Campaign) Add(PauseMenuAction.CallVote, PauseMenuGroup.Match, "Call a vote", enabled: s.CanVote);
         }
 
         Add(PauseMenuAction.Settings, PauseMenuGroup.Menus, "Settings", "menu_cmd directmenu settings");

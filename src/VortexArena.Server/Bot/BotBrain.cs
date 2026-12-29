@@ -761,7 +761,7 @@ public sealed partial class BotBrain
                         repeat.MoveValues = Locomotor.ProjectLastActionMove(bot.ViewAngles.Y, Nav.MaxSpeed);
                     LastInput = repeat;
                 }
-                if (Locomotor is not null && (Locomotor.LiveGaze || TraversalController.AnyEnabled))
+                if (Locomotor is not null && (Locomotor.GazeOn || TraversalController.AnyEnabled))
                 {
                     bool preserveMasked = _settleGuardEngaged
                         || _settleRecenterActive
@@ -769,6 +769,9 @@ public sealed partial class BotBrain
                         || LastControlMode == NeuralControlMode.SettledHold
                         || (LastControlMode == NeuralControlMode.CombatTracking && IntentOverride is null);
                     Locomotor.AdvanceRepeatTick(bot, Neural?.Field, dt, now, Nav.MaxSpeed, preserveMasked, ref repeat, Neural?.Features);
+                    if (Locomotor.WeaponGrade >= BotMovementGrade.Pro || Locomotor.AdvancedStage != 0)
+                        Locomotor.MovementWeapons.Tick(this, Neural?.Field, Locomotor.WeaponIntent, now, dt,
+                            Locomotor.WeaponGrade, Locomotor.AdvancedStage, ref repeat);
                     if (Locomotor.GazeOn && LastControlMode == NeuralControlMode.CombatTracking && IntentOverride is null)
                     {
                         if (Locomotor.LiveGaze && bot.Enemy is { IsFreed: false, DeadState: DeadFlag.No } liveEnemy

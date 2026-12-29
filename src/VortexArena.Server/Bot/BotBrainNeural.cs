@@ -237,7 +237,7 @@ public sealed partial class BotBrain
     internal NavDistanceField? RouteFor(NavField field, Vector3 goal, float now, out bool routeReadyForGoal,
         out float builtTime)
     {
-        var lease = NavDistanceField.Request(field, goal, _builtRoute);
+        var lease = NavDistanceField.Request(field, goal, _builtRoute, CanRouteBlasterClimb);
         if (!ReferenceEquals(lease, _builtRoute))
         {
             _builtRoute = lease;
@@ -655,10 +655,41 @@ public sealed partial class BotBrain
         return true;
     }
 
-    private bool CanFireMovementWeapon(Player bot, in MoveIntent intent, float now, float thinkDt)
+    internal void HoldMovementWeapon(Weapon weapon)
+    {
+        ChosenWeapon = weapon;
+        if (!ReferenceEquals(Inventory.CurrentWeapon(Bot), weapon))
+            Inventory.SwitchWeapon(Bot, weapon);
+        _neuralWeaponCommitUntil = Api.Clock.Time + WeaponCommitDuration;
+    }
+
+    internal bool CanRouteBlasterClimb => MovementWeaponGrade >= BotMovementGrade.Pro
+        && (IsTrainingOrBench || Difficulty.Movement >= BotMovementGrade.Pro)
+        && Bot.Health >= 45 && NeuralObservation.MovementWeaponAt(0) is { } blaster
+        && Bot.OwnedWeaponSet.Has(blaster);
+
+    private BotMovementGrade MovementWeaponGrade =>
+        Cvars.Bool("bot_nofire") || Cvars.Bool("_independent_players") ? default :
+        Locomotor is { AdvancedStage: not 0 } || Cvars.Bool("bot_neural_w26_weapons")
+            ? BotMovementGrade.Speedrunner : IsTrainingOrBench ? default : Difficulty.Movement;
+
+    private void MovementShot(NeuralLocomotor loco, in MoveIntent intent, float now, float dt, ref MovementInput input)
+    {
+        if (loco.WeaponGrade < BotMovementGrade.Pro && loco.AdvancedStage == 0) return;
+        loco.WeaponIntent = intent;
+        loco.MovementWeapons.Tick(this, Neural?.Field, intent, now, dt, loco.WeaponGrade, loco.AdvancedStage, ref input);
+    }
+
+    internal bool CanFireMovementWeapon(Player bot, in MoveIntent intent, float now, float thinkDt, bool secondary = false)
     {
         if (!intent.WeaponMovementAllowed) return false;
-        if (Locomotor is { GazeOn: true } loco)
+        if (secondary && ActualEquippedWeapon(bot) is Devastator
+            && bot.WeaponState(new WeaponSlot(0)).LastRocket is { IsFreed: false })
+        {
+            ReadWeaponSlotTiming(bot, now, out _, out bool switching);
+            return !switching;
+        }
+        if (Locomotor is { GazeOn: true } loco && !loco.MovementWeapons.Claimed)
         {
             ref readonly TraversalState t = ref loco.Traversal;
             if (t.WeaponStalled || (t.ValidatedWeaponGapActive && (!t.WeaponCameraActive
@@ -677,6 +708,8 @@ public sealed partial class BotBrain
     private void ApplyMovementWeaponRequest(Player bot, in MoveIntent intent, NeuralLocomotor loco,
         in MovementInput input, float now)
     {
+        if (loco.MovementWeapons.Claimed || loco.AdvancedStage != 0
+            || (loco.WeaponGrade >= BotMovementGrade.Pro && Vitality(bot) <= WeaponMovementMinHealth)) return;
         if (loco.GazeOn && loco.Traversal.WeaponStalled)
         {
             _neuralWeaponCommitUntil = 0f;
@@ -758,7 +791,7 @@ public sealed partial class BotBrain
 
         float dist = float.MaxValue;
         var br = _builtRoute;
-        if (br is not null && Neural?.Field is { } field
+        if (br is not null && br.Route.AllowsBlasterClimb == CanRouteBlasterClimb && Neural?.Field is { } field
             && NavDistanceField.TryResolveCacheKey(field, finalGoal, out int seed, out var stamp, out _)
             && br.Seed == seed && br.Stamp.Equals(stamp))
         {
@@ -1332,7 +1365,8 @@ public sealed partial class BotBrain
         {
             boundedPitch = LastControlMode == NeuralControlMode.CombatTracking
                 ? CombatPitch(Bot, Bot.Enemy, pitch)
-                : Math.Clamp(pitch, -22f, loco.Traversal.WeaponCameraActive ? 58f : 22f);
+                : Math.Clamp(pitch, -22f, MathF.Max(loco.MovementWeapons.PitchLimit,
+                    loco.Traversal.WeaponCameraActive ? 58f : 22f));
         }
 
         float yaw = TraversalController.WrapAngle360(Bot.ViewAngles.Y);
@@ -1421,6 +1455,8 @@ public sealed partial class BotBrain
         NeuralBotService svc = Neural!;
         // Live play defaults to smooth gaze. Preserve the explicitly unguarded,
         // legacy-aim and shadow diagnostic paths, and the training opt-in contract.
+        loco.WeaponGrade = MovementWeaponGrade;
+        if (loco.WeaponGrade < BotMovementGrade.Pro) loco.MovementWeapons = default;
         loco.LiveGaze = IntentOverride is null && ScenarioDestinationProvider is null
             && ExpertAimOwnershipEnabled && !TraversalController.ShadowEnabled
             && SettleGuardEnabled;
@@ -1436,6 +1472,9 @@ public sealed partial class BotBrain
         // danger scans because the environment supplies the authoritative MoveIntent directly.
         if (IntentOverride is not null)
         {
+            if (loco.AdvancedStage == 0)
+                loco.LiveMovementTuning = loco.WeaponGrade >= BotMovementGrade.Pro
+                    ? BotDifficultyProfile.GetMovementTuning(loco.WeaponGrade) : null;
             ReadWeaponSlotTiming(bot, now, out bool trFireReady, out bool trSwitchPending);
             var ovIntent = new MoveIntent
             {
@@ -1480,6 +1519,7 @@ public sealed partial class BotBrain
                 isCombatTracking: ovExpertAim, isSettledHold: ovSettled, recenterActive: _settleRecenterActive,
                 jumpHeld: jumpHeld);
 
+            MovementShot(loco, ovIntent, now, dt, ref ovInput);
             Aim.ViewAngles = ovInput.ViewAngles;
 
             if (ovSettled)
@@ -1511,7 +1551,8 @@ public sealed partial class BotBrain
             ApplyMovementWeaponRequest(bot, in ovIntent, loco, in ovInput, now);
 
             bool ovAttack1 = false, ovAttack2 = false;
-            if (CanFireMovementWeapon(bot, in ovIntent, now, thinkDt))
+            if (CanFireMovementWeapon(bot, in ovIntent, now, thinkDt,
+                    ovInput.ButtonAttack2 && !ovInput.ButtonAttack1 && loco.WeaponGrade >= BotMovementGrade.Pro))
             {
                 ovAttack1 = ovInput.ButtonAttack1;
                 ovAttack2 = ovInput.ButtonAttack2;
@@ -1633,6 +1674,7 @@ public sealed partial class BotBrain
             _liveLegChangeCountdown--;
 
         // Adopt final view (identical to Aim.ViewAngles when expert/guard owned the camera; neural view otherwise).
+        MovementShot(loco, intent, now, dt, ref input);
         Aim.ViewAngles = input.ViewAngles;
 
         // ---- 5. policy movement-weapon request (only in FreeTraversal when permitted) ----
@@ -1677,7 +1719,8 @@ public sealed partial class BotBrain
         }
 
         // ---- 7. movement-weapon fire gate on ACTUAL equipped slot & readiness (Wave 7 F6) ----
-        if (!combatTracking && !settled && CanFireMovementWeapon(bot, in intent, now, thinkDt))
+        if (!combatTracking && !settled && CanFireMovementWeapon(bot, in intent, now, thinkDt,
+                input.ButtonAttack2 && !input.ButtonAttack1 && loco.WeaponGrade >= BotMovementGrade.Pro))
         {
             wantAttack |= input.ButtonAttack1;
             wantAttack2 |= input.ButtonAttack2;
@@ -1906,7 +1949,7 @@ public sealed partial class BotBrain
                 IdleReload(bot, now);
         }
 
-        if (Vitality(bot) <= WeaponMovementMinHealth
+        if ((Vitality(bot) <= WeaponMovementMinHealth && MovementWeaponGrade < BotMovementGrade.Pro)
             || (ScenarioDestinationProvider is null && Difficulty.Movement <= BotMovementGrade.Casual))
             intent.WeaponMovementAllowed = false;
 
@@ -1944,7 +1987,8 @@ public sealed partial class BotBrain
             NavDistanceField? route;
             bool routeReadyForGoal;
             float routeBuiltTime = 0f;
-            if (plan.CurrentField is { } prebuiltField)
+            if (plan.CurrentField is { } prebuiltField
+                && prebuiltField.AllowsBlasterClimb == CanRouteBlasterClimb)
             {
                 route = prebuiltField;
                 routeReadyForGoal = true;
@@ -1959,6 +2003,7 @@ public sealed partial class BotBrain
                 routeReadyForGoal = false;
             }
             NavDistanceField? nextRoute = plan.LookaheadNextField;
+            if (nextRoute is { AllowsBlasterClimb: true } && !CanRouteBlasterClimb) nextRoute = null;
             intent.Route = route;
             intent.NextRoute = nextRoute;
             intent.RouteAgeSeconds = route is not null ? MathF.Max(0f, now - routeBuiltTime) : 0f;

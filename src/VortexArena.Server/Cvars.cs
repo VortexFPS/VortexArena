@@ -422,6 +422,7 @@ public static class Cvars
         new("bot_neural_water_resolve", "0", "1 = unified cached water-column span resolution for deep pools when ordinary same-layer resolution fails; 0 = stock (default)"),
         new("bot_neural_failure_replay", "0", "1 = training-only prioritized failure scenario replay; 0 = disabled (default)"),
         new("bot_neural_traversal_gaze", "0", "1 = tick-rate traversal gaze in all environments; 0 = legacy training deltas (guarded live bots always use smooth gaze)"),
+        new("bot_neural_w26_weapons", "0", "Enable advanced movement weapons outside their dedicated stages and live movement grades"),
         new("bot_neural_pro_strafe", "0", "1 = safe bounded wish-angle strafejump assistance and speed shaping; 0 = disabled (default)"),
         new("bot_neural_real_map_speed_sup", "0", "Training only: label verified real-map strafe jump opportunities with train_supervision"),
         new("bot_neural_fast_capture_reward", "0", "Training only: bonus for new safe route progress and fast completion"),

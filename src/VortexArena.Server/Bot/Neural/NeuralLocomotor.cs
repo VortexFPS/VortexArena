@@ -25,22 +25,25 @@ public sealed class NeuralLocomotor
     private int _observationSize;
     private bool _observationSizeExplicit;
     private TraversalState _traversal;
+    internal CourseGenerator.Stage AdvancedStage;
+    internal MovementWeaponController MovementWeapons;
+    internal MoveIntent WeaponIntent;
+    internal BotMovementGrade WeaponGrade;
     internal bool LiveGaze;
-    internal bool GazeOn => LiveGaze || TraversalController.GazeEnabled;
+    internal bool GazeOn => WeaponGrade >= BotMovementGrade.Pro || AdvancedStage != 0 || LiveGaze || TraversalController.GazeEnabled;
     private bool _lastJumpArcUnsafe;
     private bool _lastWeaponAttackRequested;
 
     /// <summary>Read-only view of the Wave 15 per-locomotor value-type traversal controller state.</summary>
     public ref readonly TraversalState Traversal => ref _traversal;
 
-    /// <summary>True when W18-C effective jump cancellation vetoed a high-confidence unsafe optional speed hop.</summary>
     /// <summary>
     /// Optional 5-grade live movement profile (Basic .. Speedrunner) injected by <see cref="BotBrain"/> on
-    /// live matches. Remains <c>null</c> inside training and benchmark harnesses so all Wave 14–25 contracts
-    /// stay 100% bit-exact.
+    /// live matches and by the advanced movement stages. Null for earlier training stages.
     /// </summary>
     public BotMovementTuning? LiveMovementTuning { get; set; }
 
+    /// <summary>True when the safety check vetoed an optional speed hop.</summary>
     public bool LastUnsafeHopCancelled => _traversal.UnsafeHopCancelled;
 
     /// <summary>True when W22-F3a landing-validated climb-restricted stagnant recovery engaged on the most recent decision.</summary>
@@ -239,6 +242,9 @@ public sealed class NeuralLocomotor
         _lastJumpArcUnsafe = false;
         _lastWeaponAttackRequested = false;
         TraversalController.Reset(ref _traversal, bot);
+        MovementWeapons = default;
+        WeaponIntent = default;
+        WeaponGrade = default;
     }
 
     /// <summary>Adopt an externally replaced destination immediately instead of slewing from the stale one.</summary>

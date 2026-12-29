@@ -294,6 +294,8 @@ public sealed partial class TrainingEnv
 
     /// <summary>Current configured curriculum stage.</summary>
     public CourseGenerator.Stage Stage => _cfg.Stage;
+    private bool AdvancedMovement => Stage is >= CourseGenerator.Stage.SpeedCorridor and <= CourseGenerator.Stage.CrylinkSpeedPull;
+    private bool ClimbRoutes => Stage == CourseGenerator.Stage.BlasterHighClimb || Cvars.Bool("bot_neural_w26_weapons");
     private bool IsCaptureStage => Stage is CourseGenerator.Stage.RealCtf or CourseGenerator.Stage.FastCaptureAndCamera;
     private bool TimedCapture => Stage == CourseGenerator.Stage.FastCaptureAndCamera;
 
@@ -427,6 +429,9 @@ public sealed partial class TrainingEnv
         public MapCourseSource.HazardRouteCategory RequestedHazardCategory;
         public bool HazardFellBackToOrdinary;
         public float SafetyVerifierPenalty;
+        public float PreviousSpeed, SpeedYaw, SpeedYawStep, SpeedYawAccel, SpeedJerk;
+        public bool RewardedLanding;
+        public int RewardedPulls;
         public SafetyVerificationResult LastSafetyVerification;
         public byte LastTrainSupFlags;
         public byte LastTrainSupMove;
@@ -693,6 +698,7 @@ public sealed partial class TrainingEnv
                 or CourseGenerator.Stage.Transits
                 or CourseGenerator.Stage.TrickJumps
                 or CourseGenerator.Stage.PathfindingGauntlet or CourseGenerator.Stage.ObjectiveChoice;
+        isolateGenerated |= AdvancedMovement && _cfg.Agents > 1;
         _course = speedDrills
             ? CourseGenerator.GenerateSpeedDrill(_cfg.Stage, _cfg.Seed * 7919 + _episodeIndex)
             : isolateGenerated
@@ -730,7 +736,7 @@ public sealed partial class TrainingEnv
         _features = new MapFeatures();
         _features.Build(_world.Services.EntityTable.All, _world.Warpzones.Zones);
         NavDistanceField.RegisterWarps(_field, _features);
-        _distance = NavDistanceField.Build(_field, _course.Target);
+        _distance = NavDistanceField.Build(_field, _course.Target, allowBlasterClimb: ClimbRoutes);
 
         _dummyNet ??= PolicyNetwork.CreateUntrained(_obsSize, ActionSpace.Size);
         _service = NeuralBotService.ForPreparedMap(_evalPolicy ?? _dummyNet, _field, _features, _world.MapName!);
@@ -830,6 +836,7 @@ public sealed partial class TrainingEnv
         Cvars.Set("skill", "10");
         Cvars.Set("g_balance_selfdamagepercent", "0.65");
         Cvars.Set("bot_nofire", "0");
+        if (Stage == CourseGenerator.Stage.SpeedCorridor) Cvars.Set("bot_neural_corridor_frame", "1");
         bool combatEnabledStage = _cfg.Stage is CourseGenerator.Stage.CombatTraversal
             or CourseGenerator.Stage.RealCtf or CourseGenerator.Stage.FastCaptureAndCamera;
         Cvars.Set("bot_ignore_bots", combatEnabledStage ? "0" : "1");
@@ -911,7 +918,8 @@ public sealed partial class TrainingEnv
         stage is not (CourseGenerator.Stage.WeaponGaps
             or CourseGenerator.Stage.Transits
             or CourseGenerator.Stage.TrickJumps
-            or CourseGenerator.Stage.PathfindingGauntlet or CourseGenerator.Stage.ObjectiveChoice);
+            or CourseGenerator.Stage.PathfindingGauntlet or CourseGenerator.Stage.ObjectiveChoice
+            or >= CourseGenerator.Stage.SpeedCorridor and <= CourseGenerator.Stage.CrylinkSpeedPull);
 
     private static readonly string[] CombatPreferredMaps =
     {
@@ -1127,10 +1135,10 @@ public sealed partial class TrainingEnv
             Log?.Invoke($"[warps] map={map.Name} destSpans={warpDests} ridingSpans={warpSources}");
         // Astra #2: If this map has jump pads/teleporters/warpzones or lethal trigger_hurt updates,
         // rebuild agent 0's distance field AFTER RegisterWarps so agent 0 and fallback routes stay in sync.
-        _distance = (warpSources > 0
+        _distance = (ClimbRoutes || warpSources > 0
                 || _field.LethalHurtBoxesHash != hurtHashBeforeWarps
                 || _field.LethalHurtBoxesVersion != hurtVerBeforeWarps)
-            ? NavDistanceField.Build(_field, target)
+            ? NavDistanceField.Build(_field, target, allowBlasterClimb: ClimbRoutes)
             : dist;
 
         _course = new CourseGenerator.Course { World = map.World, Spawn = spawn, Target = target };
@@ -1400,7 +1408,7 @@ public sealed partial class TrainingEnv
         {
             Vector3 laneSpawn = _course.LaneSpawns[agentIndex];
             Vector3 laneTarget = _course.LaneTargets[agentIndex];
-            NavDistanceField laneDist = NavDistanceField.Build(_field, laneTarget, distBuf, nextBuf);
+            NavDistanceField laneDist = NavDistanceField.Build(_field, laneTarget, distBuf, nextBuf, allowBlasterClimb: ClimbRoutes);
             return (laneSpawn, laneTarget, laneDist);
         }
         if (useSharedEpisodeRoute || _currentMap is null || _mapSource is null)
@@ -1585,10 +1593,9 @@ public sealed partial class TrainingEnv
         Random rng = ActiveScenarioRng;
         a.EpisodeSpeedDrill = _course is { IsSpeedDrill: true };
 
-        if (a.EpisodeSpeedDrill)
+        if (a.EpisodeSpeedDrill || AdvancedMovement)
         {
-            // Wave 15 §2: Disable movement weapons, synthetic aiming, tactical injection, and artificial velocity starts on pure speed fixtures.
-            a.WeaponPermit = false;
+            a.WeaponPermit = AdvancedMovement;
             a.PermitFlipStep = -1;
             a.AimConstraint = false;
             a.AimTarget = Vector3.Zero;
@@ -1830,6 +1837,42 @@ public sealed partial class TrainingEnv
         ArmStage10CtfReturnCarryIfRequested(a);
         ApplyStage12HighSpeedStartIfRequested(a);
 
+        if (ClimbRoutes && a.WeaponPermit && !a.Distance.AllowsBlasterClimb)
+            a.Distance = NavDistanceField.Build(_field, a.Target, allowBlasterClimb: true);
+        if (AdvancedMovement)
+        {
+            a.Loco.AdvancedStage = Stage;
+            a.Loco.LiveMovementTuning = BotDifficultyProfile.GetMovementTuning(BotMovementGrade.Speedrunner);
+            Player p = a.Player;
+            p.Health = 100;
+            p.SetResource(ResourceType.Armor, Stage == CourseGenerator.Stage.SpeedCorridor ? 0 : 50);
+            if (Stage != CourseGenerator.Stage.SpeedCorridor)
+            {
+                int id = Stage == CourseGenerator.Stage.BlasterHighClimb ? 0 :
+                    Stage == CourseGenerator.Stage.DevastatorVoidSave ? 2 : 1;
+                var weapon = NeuralObservation.MovementWeaponAt(id)!;
+                p.OwnedWeaponSet.Add(weapon);
+                if (id != 0) p.SetResource(weapon.AmmoType, id == 1 ? 60 : 12);
+                Inventory.SwitchWeapon(p, weapon);
+                var slot = p.WeaponState(new WeaponSlot(0));
+                p.ActiveWeaponId = p.SwitchWeaponId = slot.CurrentWeaponId = slot.SwitchWeaponId =
+                    slot.SwitchingWeaponId = weapon.RegistryId;
+                slot.State = WeaponFireState.Ready;
+                slot.AttackFinished = slot.WeaponNextThink = 0;
+                slot.WeaponThink = null;
+                slot.LastRocket = null;
+                weapon.WrSetup(p, new WeaponSlot(0));
+            }
+            if (Stage == CourseGenerator.Stage.DevastatorVoidSave)
+                p.Velocity = new(0, 0, -180 - 20 * ((Math.Abs(_cfg.Seed % 8) + a.Index + _episodeIndex - 1) % 8));
+            if (Stage == CourseGenerator.Stage.CrylinkSpeedPull)
+                p.Velocity = new(500, 0, 0);
+            p.ViewAngles = p.Angles = Vector3.Zero;
+            a.PreviousSpeed = p.Velocity.X;
+            a.SpeedYaw = a.SpeedYawStep = a.SpeedYawAccel = a.SpeedJerk = 0;
+            a.RewardedLanding = false;
+            a.RewardedPulls = 0;
+        }
         a.Brain.Aim.ViewAngles = a.Player.ViewAngles;
         a.Brain.ResetForNewEpisode(_world.Time);
         a.Loco.ExcludeProStrafe = _cfg.Stage == CourseGenerator.Stage.ArrivalHold;
@@ -1905,6 +1948,11 @@ public sealed partial class TrainingEnv
         // colliding with peer players). Require a real standable floor (never silently accept void/floating spawns).
         Vector3 mins = p.Mins != Vector3.Zero ? p.Mins : SpawnSystem.PlayerMins;
         Vector3 maxs = p.Maxs != Vector3.Zero ? p.Maxs : SpawnSystem.PlayerMaxs;
+        if (Stage == CourseGenerator.Stage.DevastatorVoidSave)
+        {
+            _world.ServerServices.ServerEntities.LinkPlayer(p);
+            return true;
+        }
         Vector3 start = spawn + new Vector3(0f, 0f, 8f);
         Vector3 end = spawn - new Vector3(0f, 0f, 128f);
         TraceResult tr = Api.Trace.Trace(start, mins, maxs, end, MoveFilter.NoMonsters, p);
@@ -2283,6 +2331,20 @@ public sealed partial class TrainingEnv
             {
                 Agent a = _agents[i];
                 if (a.Done) continue;
+                if (AdvancedMovement)
+                {
+                    a.Brain.BoundNeuralPitchAfterPhysics();
+                    if (Stage == CourseGenerator.Stage.SpeedCorridor)
+                    {
+                        float yaw = a.Player.ViewAngles.Y;
+                        float step = TraversalController.WrapAngle180(yaw - a.SpeedYaw);
+                        float accel = step - a.SpeedYawStep;
+                        a.SpeedJerk += MathF.Abs(accel - a.SpeedYawAccel);
+                        a.SpeedYaw = yaw;
+                        a.SpeedYawStep = step;
+                        a.SpeedYawAccel = accel;
+                    }
+                }
                 if (a.Player.OnGround)
                     a.LastGroundedZ = a.Player.Origin.Z;
                 if (a.TickOriginCount < a.TickOrigins.Length)
@@ -2773,6 +2835,41 @@ public sealed partial class TrainingEnv
         return scale * stageExcess * dtScale;
     }
 
+    private float AdvancedMovementReward(Agent a, float progress, float newProgress)
+    {
+        Player p = a.Player;
+        ref var shots = ref a.Loco.MovementWeapons;
+        if (Stage is CourseGenerator.Stage.BlasterHighClimb or CourseGenerator.Stage.DevastatorVoidSave)
+        {
+            if (a.RewardedLanding || !p.OnGround || p.IsDead || shots.Launches == 0
+                || MathF.Abs(p.Origin.Z - a.Target.Z) > 8
+                || Stage == CourseGenerator.Stage.DevastatorVoidSave && shots.Detonations == 0)
+                return 0;
+            a.RewardedLanding = true;
+            return 12;
+        }
+
+        // Only pay for new distance. Oscillation, firing into walls and repeatedly
+        // crossing the same stretch of runway cannot farm a speed bonus.
+        float speed = new Vector2(p.Velocity.X, p.Velocity.Y).Length();
+        float threshold = Stage == CourseGenerator.Stage.SpeedCorridor ? 600 : 750;
+        float band = Stage == CourseGenerator.Stage.SpeedCorridor ? 280 : 400;
+        float gain = Math.Clamp((speed - threshold) / band, 0, 1);
+        float bonus = Math.Clamp(MathF.Min(progress, newProgress), 0, 24 * _cfg.TicksPerStep) * gain * 0.006f;
+        if (Stage == CourseGenerator.Stage.CrylinkSpeedPull && shots.Pulls > a.RewardedPulls
+            && speed > 750 && progress > 0)
+        {
+            a.RewardedPulls = shots.Pulls;
+            bonus += 2 * gain;
+        }
+        if (a.PreviousSpeed > speed + 96 || speed < 8 && a.Loco.LastAction.MoveForward > 0)
+            bonus -= 0.3f;
+        a.PreviousSpeed = speed;
+        bonus -= 0.004f * a.Loco.TraversalDecisionMeanYawAccelNorm + 0.002f * a.SpeedJerk;
+        a.SpeedJerk = 0;
+        return bonus;
+    }
+
     private float EvaluateRewardCore(Agent a, out bool terminal, out bool truncatedOut)
     {
         RecordStepSmoothness(a);
@@ -2800,6 +2897,7 @@ public sealed partial class TrainingEnv
 
         // --- W18-C safe-runway-gated optional speed shaping (S1/S2 speed drills, S6, S8; off when pro_strafe=0) ---
         r += ComputeSafeOptionalSpeedStepBonus(a, progressQu, newProgress);
+        if (AdvancedMovement) r += AdvancedMovementReward(a, progressQu, newProgress);
 
         // O6: Gate diagnostic route-stability & pocket-tolerant reachability probes behind StuckReport.
         if (_cfg.StuckReport)
@@ -2905,7 +3003,8 @@ public sealed partial class TrainingEnv
             return r;
         }
 
-        if ((p.Origin - a.Target).LengthSquared() <= ArriveRadius * ArriveRadius)
+        bool needsLanding = Stage is CourseGenerator.Stage.BlasterHighClimb or CourseGenerator.Stage.DevastatorVoidSave;
+        if ((!needsLanding || p.OnGround) && (p.Origin - a.Target).LengthSquared() <= ArriveRadius * ArriveRadius)
         {
             a.Arrived = true;
             a.Outcome = 1;

@@ -208,6 +208,7 @@ public sealed partial class NavDistanceField
         internal NavField Field = null!;
         internal Vector3 Goal;
         internal int Seed;
+        internal bool AllowBlasterClimb;
         internal DistanceCacheStamp Stamp;
         internal long LastUsed;
         internal volatile Lease? Result;
@@ -217,7 +218,7 @@ public sealed partial class NavDistanceField
         {
             try
             {
-                var built = Build(Field, Goal);
+                var built = Build(Field, Goal, allowBlasterClimb: AllowBlasterClimb);
                 built.IsSharedImmutable = true;
                 if (TryResolveCacheKey(Field, Goal, out int seed, out var current, out _)
                     && current.Equals(Stamp) && seed == Seed)
@@ -233,10 +234,10 @@ public sealed partial class NavDistanceField
 
     private static readonly ConditionalWeakTable<NavField, RouteCache> LiveCaches = new();
 
-    internal static Lease? Request(NavField field, Vector3 goal, Lease? previous)
+    internal static Lease? Request(NavField field, Vector3 goal, Lease? previous, bool allowBlasterClimb = false)
     {
         if (!TryResolveCacheKey(field, goal, out int seed, out var stamp, out _)) return null;
-        if (previous != null && previous.Seed == seed && previous.Stamp.Equals(stamp))
+        if (previous != null && previous.Route.AllowsBlasterClimb == allowBlasterClimb && previous.Seed == seed && previous.Stamp.Equals(stamp))
             return previous;
         var cache = LiveCaches.GetValue(field, static _ => new RouteCache());
         lock (cache)
@@ -245,7 +246,7 @@ public sealed partial class NavDistanceField
             foreach (var slot in cache.Slots)
             {
                 bool busy = slot.Busy;
-                if (slot.Seed == seed && slot.Stamp.Equals(stamp) && (busy || slot.Result != null))
+                if (slot.AllowBlasterClimb == allowBlasterClimb && slot.Seed == seed && slot.Stamp.Equals(stamp) && (busy || slot.Result != null))
                 {
                     slot.LastUsed = ++cache.Clock;
                     return slot.Result;
@@ -256,6 +257,7 @@ public sealed partial class NavDistanceField
             oldest.Result = null;
             oldest.Field = field;
             oldest.Seed = seed;
+            oldest.AllowBlasterClimb = allowBlasterClimb;
             oldest.Goal = goal;
             oldest.Stamp = stamp;
             oldest.LastUsed = ++cache.Clock;

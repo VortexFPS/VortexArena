@@ -240,6 +240,12 @@ public sealed partial class NavDistanceField
     // active bot routes, and never hand a player route to a walker.
     private static readonly ConditionalWeakTable<NavField, RouteCache> WalkCaches = new();
 
+    /// <summary>
+    /// When true, cache misses in <see cref="Request"/> build synchronously on the calling thread instead of
+    /// racing against the ThreadPool. Off in production; enabled by deterministic simulation tests.
+    /// </summary>
+    internal static bool SynchronousRequests;
+
     internal static Lease? Request(NavField field, Vector3 goal, Lease? previous)
         => RequestCore(field, goal, previous, 0);
 
@@ -254,11 +260,14 @@ public sealed partial class NavDistanceField
         var cache = walkStep > 0
             ? WalkCaches.GetValue(field, static _ => new RouteCache(8))
             : LiveCaches.GetValue(field, static _ => new RouteCache(32));
+
+        Work? syncWork = null;
         lock (cache)
         {
             // A crowd with many different goals must not churn full-map floods
             // every frame. Limit eight walking slots to two builds each per second.
-            long now = walkStep > 0 ? Environment.TickCount64 : 0;
+            bool throttle = walkStep > 0 && !SynchronousRequests;
+            long now = throttle ? Environment.TickCount64 : long.MaxValue;
             Work? oldest = null;
             foreach (var slot in cache.Slots)
             {
@@ -275,13 +284,22 @@ public sealed partial class NavDistanceField
             oldest.Field = field;
             oldest.Seed = seed;
             oldest.WalkStep = walkStep;
-            if (walkStep > 0) oldest.ReplaceAfter = now + 500;
+            oldest.ReplaceAfter = throttle ? now + 500 : 0;
             oldest.Goal = goal;
             oldest.Stamp = stamp;
             oldest.LastUsed = ++cache.Clock;
             oldest.Busy = true;
-            if (!ThreadPool.UnsafeQueueUserWorkItem(oldest, preferLocal: false)) oldest.Busy = false;
-            return null;
+            if (SynchronousRequests)
+            {
+                syncWork = oldest;
+            }
+            else
+            {
+                if (!ThreadPool.UnsafeQueueUserWorkItem(oldest, preferLocal: false)) oldest.Busy = false;
+                return null;
+            }
         }
+        syncWork.Execute();
+        return syncWork.Result;
     }
 }

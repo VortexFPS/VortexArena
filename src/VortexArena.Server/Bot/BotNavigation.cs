@@ -671,7 +671,11 @@ public sealed class BotNavigation
     // ---- keyboard-movement emulation state (QC havocbot.qh .havocbot_keyboardtime / .havocbot_keyboard) ----
     private float _keyboardTime;      // QC .havocbot_keyboardtime — next time the keyboard direction may change
     private Vector3 _keyboard;        // QC .havocbot_keyboard — the last latched quantized move (×sv_maxspeed)
-    private readonly Random _kbRng = new();
+    private Random _kbRng;
+
+    public BotNavigation(int seed = 0) => _kbRng = seed == 0 ? new Random() : new Random(seed);
+
+    public void Reseed(int seed) => _kbRng = seed == 0 ? new Random() : new Random(seed);
 
     /// <summary>
     /// QC <c>havocbot_keyboard_movement</c> (havocbot.qc:272-341): quantize the analog wish-move onto keyboard

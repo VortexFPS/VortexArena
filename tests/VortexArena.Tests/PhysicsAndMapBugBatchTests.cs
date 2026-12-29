@@ -416,7 +416,8 @@ public sealed class PhysicsAndMapBugBatchTests
             player.Flags &= ~EntFlags.OnGround;
             world.Services.Entities.SetOrigin(player, player.Origin);
             world.Simulation.Tick();
-            float expectedVz = -0.375f * 800f * SimulationLoop.TicRate;
+            float dt = world.Simulation.FrameTime;
+            float expectedVz = -0.375f * 800f * dt;
             Assert.InRange(player.Velocity.Z, expectedVz - 0.5f, expectedVz + 0.5f);
 
             // Move player into a corner OUTSIDE the octagonal *31 brush (but inside its square AABB
@@ -439,7 +440,7 @@ public sealed class PhysicsAndMapBugBatchTests
             };
             var predState = new PredictedState { Origin = new Vector3(384f, -512f, -2400f), Velocity = Vector3.Zero, OnGround = false };
             var carry = new OwnerMoveCarry { Gravity = 0.375f };
-            var input = new MovementInput { FrameTime = SimulationLoop.TicRate, Predicted = true };
+            var input = new MovementInput { FrameTime = dt, Predicted = true };
             MoverPredictionCarry.Step(carrier, ref predState, in input, in carry, Vector3.Zero, warpzones: null);
             Assert.InRange(predState.Velocity.Z, expectedVz - 0.5f, expectedVz + 0.5f);
         }

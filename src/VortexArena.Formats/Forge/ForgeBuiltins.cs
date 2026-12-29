@@ -47,7 +47,7 @@ public sealed class ForgeBuiltins : IGeneratedFiles
     private const int Art = 1;
 
     private const int KeptModels = 10,
-        KeptSheets = 6;
+        KeptSheets = 12;
     private const string PortraitFile = ".iqm_0.png";
     private static readonly string[] Suffixes = ["", "_norm", "_orm", "_glow", "_shirt", "_pants"];
     private static readonly string[] Levels = ["", "_lod1", "_lod2"];
@@ -66,7 +66,9 @@ public sealed class ForgeBuiltins : IGeneratedFiles
     private readonly Lazy<Stock> _stock;
     private readonly Lazy<ForgeMesh> _forge;
     private readonly object _forgeLock = new(),
-        _paintLock = new();
+        _sheetsLock = new();
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, object> _sheetLocks =
+        new(StringComparer.Ordinal);
 
     // Newest last. Both lists are a handful long.
     private readonly List<(string Slug, Made Model)> _models = [];
@@ -200,23 +202,36 @@ public sealed class ForgeBuiltins : IGeneratedFiles
         }
         if (_decode == null || Texture(path) is not var (character, sheet, name, suffix))
             throw new AssetParseException($"No built-in character has \"{path}\".");
-        // Three pictures of one sheet are often asked for at once: the first one paints, the others wait for it.
-        lock (_paintLock)
+        // Three pictures of one sheet are often asked for at once: lock per sheet so sibling channels share one
+        // paint while distinct characters and sheets paint in parallel across worker threads.
+        object sheetGate = _sheetLocks.GetOrAdd(name, _ => new object());
+        lock (sheetGate)
         {
-            int at = _sheets.FindIndex(s => s.Name == name);
-            if (at < 0 || !_sheets[at].Pictures.ContainsKey(suffix))
+            lock (_sheetsLock)
             {
-                if (at >= 0)
-                    _sheets.RemoveAt(at);
-                _sheets.Add((name, Paint(character, sheet, _decode)));
-                if (_sheets.Count > KeptSheets)
-                    _sheets.RemoveAt(0);
-                at = _sheets.Count - 1;
+                int at = _sheets.FindIndex(s => s.Name == name);
+                if (at >= 0 && _sheets[at].Pictures.Remove(suffix, out byte[]? cached))
+                {
+                    if (_sheets[at].Pictures.Count == 0)
+                        _sheets.RemoveAt(at);
+                    return cached;
+                }
             }
-            // Large and read once: whoever asked keeps the texture.
-            _sheets[at].Pictures.Remove(suffix, out byte[]? tga);
-            if (_sheets[at].Pictures.Count == 0)
-                _sheets.RemoveAt(at);
+            Dictionary<string, byte[]> painted = Paint(character, sheet, _decode);
+            // Large and read once: whoever asked keeps the texture; stash the remaining channels for sibling reads.
+            painted.Remove(suffix, out byte[]? tga);
+            if (painted.Count > 0)
+            {
+                lock (_sheetsLock)
+                {
+                    int at = _sheets.FindIndex(s => s.Name == name);
+                    if (at >= 0)
+                        _sheets.RemoveAt(at);
+                    _sheets.Add((name, painted));
+                    if (_sheets.Count > KeptSheets)
+                        _sheets.RemoveAt(0);
+                }
+            }
             return tga!;
         }
     }

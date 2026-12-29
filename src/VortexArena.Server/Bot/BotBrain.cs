@@ -273,7 +273,7 @@ public sealed partial class BotBrain
         Skill = skill;
         _rng = seed == 0 ? new Random() : new Random(seed);
         Aim = new BotAim(seed);
-        Nav = new BotNavigation();
+        Nav = new BotNavigation(seed);
         Unstuck = new BotUnstuck(this);
 
         // sync hull/view from the entity (QC PL_MIN/PL_MAX, view_ofs)
@@ -609,6 +609,7 @@ public sealed partial class BotBrain
         int s = seed == 0 ? 1 : seed;
         _rng = new Random(s);
         Aim.Reseed(s);
+        Nav.Reseed(s);
     }
 
     /// <summary>Reset per-life / per-episode brain and neural locomotor state (including GRU hidden state).</summary>

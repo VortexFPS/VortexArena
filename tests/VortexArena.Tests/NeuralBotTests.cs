@@ -813,6 +813,10 @@ public class NeuralBotTests
         // Empty flat box has no items/waypoints (goalless -> StopAtGoal=true); disable settle guard so
         // Wave 11 R4 immediate grounded braking does not hold the goalless untrained bot stationary at spawn.
         Cvars.Set("bot_neural_settle_guard", "0");
+        // A Pro movement grade alone must not enable smooth gaze in this unguarded test.
+        Cvars.Set("bot_movement_skill", ((int)BotMovementGrade.Pro).ToString());
+        Cvars.Set("bot_neural_w26_weapons", "0");
+        Cvars.Set("bot_neural_traversal_gaze", "0");
         Cvars.Set("bot_number", "1");
 
         // Fill, spawn, and run. The population's per-frame sync attaches the locomotor.
@@ -824,18 +828,23 @@ public class NeuralBotTests
 
         Vector3 start = brain.Bot.Origin;
         float maxDisplacement = 0f;
+        int movingTicks = 0;
         for (int t = 0; t < 72 * 6; t++)
         {
             world.Frame(SimulationLoop.TicRate);
             Assert.True(float.IsFinite(brain.LastInput.MoveValues.X), "wish-move went non-finite");
             Assert.True(float.IsFinite(brain.LastInput.ViewAngles.Y), "view angles went non-finite");
+            if (brain.LastInput.MoveValues.LengthSquared() > 0) movingTicks++;
             maxDisplacement = MathF.Max(maxDisplacement, (brain.Bot.Origin - start).Length());
         }
+        Assert.Equal(BotMovementGrade.Pro, brain.Locomotor.WeaponGrade);
+        Assert.False(brain.Locomotor.GazeOn);
 
         // An untrained policy is not going anywhere in particular, but it is pressing keys, so the bot must
         // not be standing exactly still. Furthest displacement reached, not final position, for the same
         // reason BotLiveLoopTests uses it: a bot that wanders out and back is not a wedged bot.
-        Assert.True(maxDisplacement > 16f, $"neural bot never moved (max displacement {maxDisplacement:F1} qu)");
+        Assert.True(maxDisplacement > 16f,
+            $"Neural bot (seed 7) reached only {maxDisplacement:F1} qu with movement input on {movingTicks} of 432 ticks.");
     }
 
     [Fact]

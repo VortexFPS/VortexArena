@@ -1670,7 +1670,7 @@ public sealed partial class EditorHudShell : CanvasLayer
     /// <summary>Close the modal Command Finder if open.</summary>
     public void CloseCommandFinder()
     {
-        if (_commandFinder.IsOpen)
+        if (_commandFinder is { IsOpen: true })
             _commandFinder.Close();
     }
 

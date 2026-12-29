@@ -37,7 +37,7 @@ on:
   workflow_dispatch: {}
 
 # Cancel superseded runs on both pull requests and main (never on release tags) so rapid pushes do not
-# stack competing macos-latest requests in GitHub's capacity-constrained arm64 queue.
+# stack competing macos-15 requests in GitHub's capacity-constrained arm64 queue.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
@@ -54,10 +54,12 @@ env:
 jobs:
   macos:
     name: macOS (arm64) — local gate scripts + suite
-    runs-on: macos-latest
+    # Pin macos-15 (arm64) rather than macos-latest (macos-26), which has been hitting GitHub's
+    # 15-minute hosted-runner acquisition timeout under peak capacity.
+    runs-on: macos-15
     # Bound macOS runs so a platform-specific hang fails fast instead of holding all concurrent
     # macOS runner slots for GitHub's 6-hour default (hit 2026-12-20 on run 50581575328), while
-    # leaving headroom above 20 minutes for ci/ci.sh --no-smoke on busy macos-latest runners.
+    # leaving headroom above 20 minutes for ci/ci.sh --no-smoke on busy macOS runners.
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v5

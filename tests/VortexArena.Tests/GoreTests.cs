@@ -166,6 +166,14 @@ public class GoreTests
         // A name declared twice is a compile error that only a running game would show.
         var uniforms = Regex.Matches(code, @"uniform \w+ (\w+)").Select(m => m.Groups[1].Value).ToArray();
         Assert.Equal(uniforms.Distinct(), uniforms);
+        // Godot forbids passing a varying directly as an `out` parameter (e.g. gore_light(..., v_light, v_to_light)).
+        var varyings = new HashSet<string>(
+            Regex.Matches(code, @"varying\s+(?:flat\s+)?\w+\s+(\w+)\s*;").Select(m => m.Groups[1].Value));
+        foreach (Match call in Regex.Matches(code, @"gore_light\s*\([^,]+,[^,]+,\s*(\w+)\s*,\s*(\w+)\s*\)"))
+        {
+            Assert.DoesNotContain(call.Groups[1].Value, varyings);
+            Assert.DoesNotContain(call.Groups[2].Value, varyings);
+        }
     }
 
     // ---- blood ----

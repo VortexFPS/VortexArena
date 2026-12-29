@@ -59,6 +59,13 @@
    "kind": "fallback"
   },
   {
+   "name": "r_drawdecals_drawdistance",
+   "base": "300",
+   "code": "0",
+   "where": "game/client/particles/DecalSplats.cs:77",
+   "kind": "fallback"
+  },
+  {
    "name": "r_shadow_shadowmapping",
    "base": "0",
    "code": "1",

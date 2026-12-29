@@ -276,9 +276,15 @@ public sealed partial class GodotLegacyPresentation : ILegacyPresentation, ILega
     // The part of BeginLevel that loads the level's map and starts its precache (EndRestart too).
     private void LoadLevel(CsqcClientState state, string map, bool first, bool preloaded)
     {
+        _assets.Assets.BeginLevel(map);
+        HashSet<Resource>? prevLevelResources = null;
         if (!first)
         {
             CancelPrecache();
+            prevLevelResources = new HashSet<Resource>();
+            ResourceDisposer.CollectMapOwnedResources(_mapRoot, _assets.Assets, prevLevelResources);
+            foreach (Material mat in _materialVariants.Values)
+                ResourceDisposer.Add(prevLevelResources, mat);
             ReleaseAllProxies();
             ReleasePrebuilt();
             ModelData.ClearCache();
@@ -292,11 +298,27 @@ public sealed partial class GodotLegacyPresentation : ILegacyPresentation, ILega
             _note($"map \"{map}\" was loaded while the server was starting");
             return;
         }
-        ReleaseLevelMaps();
+        ReleaseLevelMaps(prevLevelResources);
         if (_mapRoot is not null)
         {
             _mapRoot.QueueFree();
             _mapRoot = null;
+        }
+        if (prevLevelResources is { Count: > 0 })
+        {
+            AssetSystem assets = _assets.Assets;
+            SceneTree? tree = Godot.Engine.GetMainLoop() as SceneTree;
+            _ = ResourceDisposer.DisposeAllAsync(tree, prevLevelResources, waitFrames: 2, onDone: count =>
+            {
+                if (!assets.LevelTrimDue)
+                    return;
+                int mats = assets.ForgetUnreferencedMaterials();
+                (int texs, long bytes) = assets.ForgetUnreferencedTextures();
+                assets.EndLevelTrim();
+                if (count > 0 || mats > 0 || texs > 0)
+                    _note(string.Create(System.Globalization.CultureInfo.InvariantCulture,
+                        $"previous level trimmed: {count} GPU resources, {mats} materials, {texs} textures (~{bytes / 1048576.0:0} MB)"));
+            });
         }
 
         // A level whose server announced package downloads loads its files when they are mounted
@@ -544,7 +566,11 @@ public sealed partial class GodotLegacyPresentation : ILegacyPresentation, ILega
         foreach (BspData map in _levelMaps)
         {
             if (collectInto is not null)
+            {
+                int before = collectInto.Count;
                 MapLoader.CollectResources(map, null, null, collectInto);
+                pages += collectInto.Count - before;
+            }
             else
                 pages += MapLoader.ReleaseLightmaps(map);
         }

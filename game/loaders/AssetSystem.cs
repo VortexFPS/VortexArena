@@ -1729,8 +1729,16 @@ public sealed class AssetSystem
             TagWorldTexture(vpath);
 
         lock (_textureCacheGate)
+        {
             if (_textureCache.TryGetValue(vpath, out Texture2D? cached))
-                return cached;
+            {
+                if (cached is null || GodotObject.IsInstanceValid(cached))
+                    return cached;
+                _textureCache.Remove(vpath);
+                if (_textureAliases.Remove(vpath, out ulong deadId, out bool isLast) && isLast)
+                    _texturesById.Remove(deadId);
+            }
+        }
 
         // The upload gate is taken HERE too, not only by the off-thread warm. It used to be the warm's
         // alone, which made "one upload in flight" true worker-vs-worker and false against the main thread —
@@ -1745,7 +1753,8 @@ public sealed class AssetSystem
         {
             lock (_textureCacheGate)
             {
-                if (_textureCache.TryGetValue(vpath, out Texture2D? raced))
+                if (_textureCache.TryGetValue(vpath, out Texture2D? raced)
+                    && (raced is null || GodotObject.IsInstanceValid(raced)))
                     return raced;
                 PublishTextureLocked(vpath, shortCircuitTex, IsSharedSingleton(shortCircuitTex) ? null : contentKey, generation);
             }
@@ -4437,6 +4446,18 @@ public sealed class AssetSystem
     /// <summary>True when <paramref name="r"/> is one of this <see cref="AssetSystem"/>'s process/instance-shared
     /// 1×1 fallback singletons (white/black/checkerboard/white-cube/fallback-material) and must not be disposed by
     /// per-map teardown.</summary>
+    /// <summary>True when <paramref name="r"/> is a texture currently tracked in this system's shared texture
+    /// cache (for example external <c>maps/&lt;name&gt;/lm_NNNN</c> lightmap pages). Per-map teardown must not dispose
+    /// cached textures directly — <see cref="ForgetUnreferencedTextures"/> evicts and disposes stale world textures
+    /// once no material or cache entry references them.</summary>
+    internal bool OwnsCachedTexture(Resource? r)
+    {
+        if (r is not Texture2D || !GodotObject.IsInstanceValid(r))
+            return false;
+        lock (_textureCacheGate)
+            return _texturesById.ContainsKey(r.GetInstanceId());
+    }
+
     internal bool IsSharedSingleton(Resource? r) =>
         r is not null && (ReferenceEquals(r, _whiteTexture) || ReferenceEquals(r, _blackTexture)
             || ReferenceEquals(r, _flatNormalTexture)

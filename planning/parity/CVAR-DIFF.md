@@ -39,7 +39,7 @@ port-only = port additions. Grouped by prefix; full lists in `_cvar-diff.json`.
 - **Base-only**: `notification_`×3
 - **port-only**: `r_`×7, `notification_`×6, `cl_`×1, `gl_`×1, `sys_`×1
 
-## 4. Code-default mismatches vs Base effective (100)
+## 4. Code-default mismatches vs Base effective (101)
 
 A C# literal default (Register table / Cvars.Defaults / numeric fallback read) that disagrees
 with the Base effective value. Bites on any path that reads before/without the cfg chain
@@ -48,6 +48,7 @@ with the Base effective value. Bites on any path that reads before/without the c
 | cvar | Base effective | code literal | where | kind |
 |---|---|---|---|---|
 | `r_coronas_occlusionquery` | `0` | `1` | game/client/CoronaRenderer.cs:75 | fallback |
+| `r_drawdecals_drawdistance` | `300` | `0` | game/client/particles/DecalSplats.cs:77 | fallback |
 | `r_shadow_shadowmapping` | `0` | `1` | game/client/FakeShadowRenderer.cs:89 | fallback |
 | `cl_zoomfactor` | `5` | `2.5` | game/client/FirstPersonView.cs:282 | fallback |
 | `cl_zoomfactor` | `5` | `2.5` | game/client/FirstPersonView.cs:307 | fallback |

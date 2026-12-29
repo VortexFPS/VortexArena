@@ -98,6 +98,7 @@ public sealed partial class NavDistanceField
         {
             ReachedSpans = ReachedSpans,
             Goal = Goal,
+            _blasterSteps = _blasterSteps,
         };
     }
 
@@ -106,7 +107,7 @@ public sealed partial class NavDistanceField
     /// Built once per field and cached weakly so every Dijkstra flood over the field runs a tight sequential
     /// array loop with O(1) span-to-cell mapping and zero per-call geometry scans.
     /// </summary>
-    private sealed class SpanIndex
+    private sealed partial class SpanIndex
     {
         public readonly int[] Start;
         public readonly byte[] Count;
@@ -3012,10 +3013,12 @@ public sealed partial class NavDistanceField
     /// Build the distance field for one goal position, optionally reusing caller-supplied distance and
     /// next-hop parent buffers to avoid Large Object Heap allocations on repeated probes.
     /// </summary>
-    public static NavDistanceField Build(NavField field, Vector3 goal, float[]? reuse = null, int[]? reuseNext = null)
-        => BuildCore(field, goal, reuse, reuseNext, 0);
+    public static NavDistanceField Build(NavField field, Vector3 goal, float[]? reuse = null, int[]? reuseNext = null,
+        bool allowBlasterClimb = false)
+        => BuildCore(field, goal, reuse, reuseNext, 0, allowBlasterClimb);
 
-    private static NavDistanceField BuildCore(NavField field, Vector3 goal, float[]? reuse, int[]? reuseNext, float walkStep)
+    private static NavDistanceField BuildCore(NavField field, Vector3 goal, float[]? reuse, int[]? reuseNext,
+        float walkStep, bool allowBlasterClimb = false)
     {
         SpanIndex index = GetOrBuildSpanIndex(field);
         int total = index.Total;
@@ -3029,6 +3032,9 @@ public sealed partial class NavDistanceField
         }
 
         var result = new NavDistanceField(field, index, dist, nextSpan) { Goal = goal };
+        bool useBlaster = allowBlasterClimb && walkStep <= 0;
+        var climbs = useBlaster ? index.BlasterEdges(field) : null;
+        bool[]? steps = result._blasterSteps = useBlaster ? new bool[total] : null;
         if (total == 0) return result;
 
         if (!field.TryCell(goal, out int gx, out int gy)) return result;
@@ -3067,11 +3073,24 @@ public sealed partial class NavDistanceField
                     {
                         dist[src] = nd;
                         nextSpan[src] = cur;
+                        if (steps != null) steps[src] = false;
                         heap.Enqueue(src, nd);
                     }
                 }
             }
 
+            if (climbs != null && climbs.TryGetValue(cur, out var incoming))
+            {
+                foreach (var (src, cost) in incoming)
+                {
+                    float nd = d + cost;
+                    if (nd >= dist[src]) continue;
+                    dist[src] = nd;
+                    nextSpan[src] = cur;
+                    steps![src] = true;
+                    heap.Enqueue(src, nd);
+                }
+            }
             int edgeEnd = edgeOffset[cur + 1];
             for (int e = edgeOffset[cur]; e < edgeEnd; e++)
             {
@@ -3087,6 +3106,7 @@ public sealed partial class NavDistanceField
                 {
                     dist[ni] = nd;
                     nextSpan[ni] = cur;
+                    if (steps != null) steps[ni] = false;
                     heap.Enqueue(ni, nd);
                 }
             }

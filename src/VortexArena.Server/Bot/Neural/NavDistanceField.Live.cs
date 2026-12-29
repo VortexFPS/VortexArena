@@ -209,6 +209,7 @@ public sealed partial class NavDistanceField
         internal NavField Field = null!;
         internal Vector3 Goal;
         internal int Seed;
+        internal bool AllowBlasterClimb;
         internal float WalkStep;
         internal DistanceCacheStamp Stamp;
         internal long LastUsed;
@@ -220,7 +221,7 @@ public sealed partial class NavDistanceField
         {
             try
             {
-                var built = BuildCore(Field, Goal, null, null, WalkStep);
+                var built = BuildCore(Field, Goal, null, null, WalkStep, AllowBlasterClimb);
                 built.IsSharedImmutable = true;
                 if (TryResolveCacheKey(Field, Goal, out int seed, out var current, out _)
                     && current.Equals(Stamp) && seed == Seed)
@@ -246,16 +247,16 @@ public sealed partial class NavDistanceField
     /// </summary>
     internal static bool SynchronousRequests;
 
-    internal static Lease? Request(NavField field, Vector3 goal, Lease? previous)
-        => RequestCore(field, goal, previous, 0);
+    internal static Lease? Request(NavField field, Vector3 goal, Lease? previous, bool allowBlasterClimb = false)
+        => RequestCore(field, goal, previous, 0, allowBlasterClimb);
 
     internal static NavDistanceField? RequestWalk(NavField field, Vector3 goal, float step)
-        => step > 0 ? RequestCore(field, goal, null, step)?.Route : null;
+        => step > 0 ? RequestCore(field, goal, null, step, false)?.Route : null;
 
-    private static Lease? RequestCore(NavField field, Vector3 goal, Lease? previous, float walkStep)
+    private static Lease? RequestCore(NavField field, Vector3 goal, Lease? previous, float walkStep, bool allowBlasterClimb)
     {
         if (!TryResolveCacheKey(field, goal, out int seed, out var stamp, out _)) return null;
-        if (previous != null && previous.Seed == seed && previous.Stamp.Equals(stamp))
+        if (previous != null && previous.Route.AllowsBlasterClimb == allowBlasterClimb && previous.Seed == seed && previous.Stamp.Equals(stamp))
             return previous;
         var cache = walkStep > 0
             ? WalkCaches.GetValue(field, static _ => new RouteCache(8))
@@ -272,7 +273,7 @@ public sealed partial class NavDistanceField
             foreach (var slot in cache.Slots)
             {
                 bool busy = slot.Busy;
-                if (slot.WalkStep == walkStep && slot.Seed == seed && slot.Stamp.Equals(stamp) && (busy || slot.Result != null))
+                if (slot.WalkStep == walkStep && slot.AllowBlasterClimb == allowBlasterClimb && slot.Seed == seed && slot.Stamp.Equals(stamp) && (busy || slot.Result != null))
                 {
                     slot.LastUsed = ++cache.Clock;
                     return slot.Result;
@@ -283,6 +284,7 @@ public sealed partial class NavDistanceField
             oldest.Result = null;
             oldest.Field = field;
             oldest.Seed = seed;
+            oldest.AllowBlasterClimb = allowBlasterClimb;
             oldest.WalkStep = walkStep;
             oldest.ReplaceAfter = throttle ? now + 500 : 0;
             oldest.Goal = goal;

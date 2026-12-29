@@ -355,6 +355,9 @@ public static class Cvars
         new("bot_usemodelnames", "0"),
         new("bot_config_file", "bots.txt", "name and path of the bot configuration file"),
         new("skill", "8", "bot skill 0..10 (>100 = superbot); xonotic-server.cfg ships 8"),
+        new("bot_tactics", "0", "bot decision making / tactics: 0 = auto from skill, 1 = Low, 2 = Medium, 3 = High"),
+        new("bot_weapon_skill", "0", "bot weapon & aiming skill: 0 = auto from skill, 1 = Novice .. 5 = Near-Aimbot"),
+        new("bot_movement_skill", "0", "bot movement & bunnyhop skill: 0 = auto from skill, 1 = Basic .. 5 = Speedrunner"),
         new("skill_auto", "0"),
         new("bot_god", "0"),
         new("bot_nofire", "0"),
@@ -419,6 +422,7 @@ public static class Cvars
         new("bot_neural_water_resolve", "0", "1 = unified cached water-column span resolution for deep pools when ordinary same-layer resolution fails; 0 = stock (default)"),
         new("bot_neural_failure_replay", "0", "1 = training-only prioritized failure scenario replay; 0 = disabled (default)"),
         new("bot_neural_traversal_gaze", "0", "1 = tick-rate traversal gaze in all environments; 0 = legacy training deltas (guarded live bots always use smooth gaze)"),
+        new("bot_neural_w26_weapons", "0", "Enable advanced movement weapons outside their dedicated stages and live movement grades"),
         new("bot_neural_pro_strafe", "0", "1 = safe bounded wish-angle strafejump assistance and speed shaping; 0 = disabled (default)"),
         new("bot_neural_real_map_speed_sup", "0", "Training only: label verified real-map strafe jump opportunities with train_supervision"),
         new("bot_neural_fast_capture_reward", "0", "Training only: bonus for new safe route progress and fast completion"),
@@ -787,6 +791,29 @@ public static class Cvars
         // solid / unvised map / dead-or-spectating recipient sends everything). Default 1 = DP's default.
         // See ServerNet.BuildEntitySet/RelevantEntitiesFor.
         new("sv_cullentities_pvs", "1", "PVS-cull networked entities per client (DP SV_MarkWriteEntityStateToClient)"),
+
+        // Server-side deterministic line-of-sight entity trace culling (wallhack mitigation, Phase 0):
+        // layers multi-sample world-geometry occlusion traces with velocity/latency peek-lookahead and a
+        // brief post-visibility linger window on top of sv_cullentities_pvs so clients never receive
+        // positions of fully occluded enemies.
+        new("sv_cullentities_trace", "1", "Line-of-sight trace-cull occluded networked entities per client (wallhack mitigation)"),
+        new("sv_cullentities_trace_players_only", "1", "Restrict sv_cullentities_trace to player entities (1 = lowest CPU cost, 0 = all non-bmodel entities)"),
+        new("sv_cullentities_trace_samples_players", "8", "Max world-only LOS trace samples per occluded player check"),
+        new("sv_cullentities_trace_samples", "2", "Max world-only LOS trace samples per non-player entity check"),
+        new("sv_cullentities_trace_eyejitter", "16", "Wall-clamped eye jitter radius (qu) for LOS anti-wallhack probes"),
+        new("sv_cullentities_trace_enlarge", "0", "Proportional bounding-box expansion factor for LOS culling"),
+        new("sv_cullentities_trace_expand", "8", "Fixed bounding-box padding (qu) for LOS culling"),
+        new("sv_cullentities_trace_delay_players", "0.25", "Seconds a player remains networked after losing LOS (prevents corner flicker)"),
+        new("sv_cullentities_trace_delay", "1.0", "Seconds a non-player entity remains networked after losing LOS"),
+        new("sv_cullentities_trace_lookahead_max", "0.25", "Max velocity/latency peek-lookahead horizon (seconds) for LOS culling"),
+        new("sv_cullentities_trace_spectators", "0", "Also apply sv_cullentities_trace to observers/spectators (0 = off, 1 = on)"),
+
+        // Deterministic anti-cheat enforcement & privacy-safe Alpha gameplay telemetry sidecar (.vxac).
+        new("sv_anticheat_enforce_deterministic", "0", "Deterministic input/clock violation enforcement (0 = sanitize + log only, 1 = also enforce clock-budget clamping)"),
+        new("sv_anticheat_telemetry", "0", "Record anonymized server-side gameplay telemetry sidecars (.vxac.gz) for defensive anti-cheat research (0 = off, 1 = on)"),
+        new("sv_anticheat_telemetry_notice",
+            "Fair-play notice: this server records anonymized gameplay telemetry and match demos for server-side anti-cheat analysis (no client scanning, chat, or IP data in training exports).",
+            "Disclosure line appended to WelcomeBriefing whenever sv_anticheat_telemetry is enabled"),
 
         // ---- itemstime mutator (common/mutators/mutator/itemstime/itemstime.qc) ----
         // The itemstime mutator tracks respawn times for "timed" items (Mega/Big Health+Armor, Strength, Shield,

@@ -10,7 +10,7 @@ using VortexArena.Common.Services;
 namespace VortexArena.Server;
 
 /// <summary>Match-local, opt-in ports of W_HitPlotOpen, W_HitPlotAnalysis and W_HitPlotClose.</summary>
-internal sealed class HitPlots(Func<string, string> resolveUserPath, string matchId) : IDisposable
+public sealed class HitPlots(Func<string, string> resolveUserPath, string matchId) : IDisposable
 {
     private readonly Dictionary<Player, StreamWriter> _files = new();
 
@@ -68,7 +68,7 @@ internal sealed class HitPlots(Func<string, string> resolveUserPath, string matc
                 return;
 
             // Both the trace endpoint and the target's bounds are sampled inside the same rewind.
-            coordinates = Project(origin, target, forward, right, up, trace.EndPos);
+            coordinates = ProjectNormalized(origin, target, forward, right, up, trace.EndPos);
         }
         finally
         {
@@ -87,7 +87,7 @@ internal sealed class HitPlots(Func<string, string> resolveUserPath, string matc
         }
     }
 
-    private static Vector3 Project(Vector3 eye, Entity target, Vector3 forward, Vector3 right, Vector3 up,
+    public static Vector3 ProjectNormalized(Vector3 eye, Entity target, Vector3 forward, Vector3 right, Vector3 up,
         Vector3 hit)
     {
         // Project all eight hitbox corners into the screen basis. The extrema define the normalized XY rectangle.

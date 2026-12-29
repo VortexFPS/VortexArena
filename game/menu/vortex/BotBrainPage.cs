@@ -6,6 +6,7 @@ using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
 using Godot;
+using VortexArena.Server.Bot;
 using VortexArena.Server.Bot.Neural;
 
 namespace VortexArena.Game.Menu.Vortex;
@@ -223,8 +224,17 @@ public sealed partial class BotBrainPage : VxPage
         side.AddChild(VxPanel.Heading("Match bots", "", out _));
         AddSetting(side, VxSetting.Choice("Number of bots", "bot_number", "Bots leave to make room as players join.",
             Enumerable.Range(0, CreateGameScreen.MenuMaxSlots).Select(i => (i.ToString(CultureInfo.InvariantCulture), i.ToString(CultureInfo.InvariantCulture))).ToArray()));
-        AddSetting(side, VxSetting.Choice("Bot skill", "skill", "How good the bots are.",
+        AddSetting(side, VxSetting.Choice("Bot skill", "skill", "Overall bot difficulty preset (used when per-axis settings are Auto).",
             CreateGameScreen.BotSkillNames.Select((s, i) => (s, i.ToString(CultureInfo.InvariantCulture))).ToArray()));
+        AddSetting(side, VxSetting.Choice("Tactics", BotDifficultyProfile.TacticsCvar,
+            "Decision making, CTF team role coordination, human role detection, carrier cover, and Duel item timing.",
+            BotDifficultyProfile.TacticsChoices));
+        AddSetting(side, VxSetting.Choice("Weapon skill", BotDifficultyProfile.WeaponCvar,
+            "Aim precision, tracking speed, scenario weapon selection, combos, and ammo awareness.",
+            BotDifficultyProfile.WeaponChoices));
+        AddSetting(side, VxSetting.Choice("Movement", BotDifficultyProfile.MovementCvar,
+            "Bunnyhop speed, strafejumping, and corner air-control (with smooth human mouse motion).",
+            BotDifficultyProfile.MovementChoices));
         AddSetting(side, VxSetting.Toggle("No combat fire", "bot_nofire", "Bots move without firing weapons."));
 
         side.AddChild(Vx.Gap(h: 24f));
@@ -296,6 +306,9 @@ public sealed partial class BotBrainPage : VxPage
         MenuState.Cvars.GetString("bot_neural_hz"),
         MenuState.Cvars.GetString("bot_number"),
         MenuState.Cvars.GetString("skill"),
+        MenuState.Cvars.GetString(BotDifficultyProfile.TacticsCvar),
+        MenuState.Cvars.GetString(BotDifficultyProfile.WeaponCvar),
+        MenuState.Cvars.GetString(BotDifficultyProfile.MovementCvar),
         MenuState.Cvars.GetString("bot_nofire"),
         MenuState.Cvars.GetString("bot_directed_weapon_movement"),
         MenuCommand.BotStatus?.Invoke() ?? "");

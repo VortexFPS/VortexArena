@@ -87,6 +87,32 @@ public sealed partial class ServerNet : IDisposable
     /// flushed event bundle is recorded verbatim. Null = not recording (the live path pays one null check).</summary>
     public VortexArena.Net.Demo.IDemoSink? DemoSink { get; set; }
 
+    // --- Phase 1 defensive server-side anti-cheat telemetry sidecar (.vxac.gz) ---
+    private VortexArena.Net.AntiCheat.VxacTelemetryWriter? _antiCheatTelemetry;
+    private readonly ServerCombatContextTracker _combatContext = new();
+    private uint _vxacTick;
+
+    /// <summary>
+    /// Optional lock-free <c>.vxac</c> telemetry writer (<c>sv_anticheat_telemetry 1</c>). Records strictly
+    /// anonymized human <c>InputCommand</c> substeps, lag-compensated shot projections, periodic enemy
+    /// visibility/acoustic context, and kill events off the simulation thread. Null = off (single null check).
+    /// </summary>
+    public VortexArena.Net.AntiCheat.VxacTelemetryWriter? AntiCheatTelemetry
+    {
+        get => _antiCheatTelemetry;
+        set => SetAntiCheatTelemetry(value);
+    }
+
+    private void SetAntiCheatTelemetry(VortexArena.Net.AntiCheat.VxacTelemetryWriter? writer)
+    {
+        _antiCheatTelemetry = writer;
+        _combatContext.Clear();
+        Action<Player, Weapon?>? hook = writer is not null ? OnTelemetryShotFired : null;
+        foreach (PeerState peer in _peers.Values)
+            if (peer.Player is { IsBot: false } pl)
+                pl.TelemetryShot = hook;
+    }
+
     /// <summary>[T63] The replay entity injector: when set, <see cref="BuildEntitySet"/> uses the recorded set
     /// INSTEAD of the live world scan (a replay host's humans are all observers, which the scan skips anyway),
     /// and observer join-edges are suppressed so viewers stay free-flying spectators.</summary>
@@ -140,6 +166,7 @@ public sealed partial class ServerNet : IDisposable
     // Per-recipient viewpoint clusters for the PVS entity cull: the viewer's own cluster plus the exit cluster
     // of every linked warpzone whose window the viewer can see (see RelevantEntitiesFor's warpzone union).
     private readonly List<int> _viewClustersScratch = new();
+    private readonly List<NVec3> _losEyesScratch = new(4);
     private readonly List<int> _pvsPruneScratch = new();
     // Memoized "<classname> <netname>" catalog keys for model-less projectiles so BuildEntitySet doesn't
     // allocate a fresh interpolated string per projectile per tick-frame (3.2-4). Keyed by (classname, netname)
@@ -327,6 +354,9 @@ public sealed partial class ServerNet : IDisposable
         public VortexArena.Formats.Bsp.BspPvs? LastPvs;
         public readonly List<int> LastViewClusters = new(4);
         public readonly Dictionary<int, (int Stamp, NVec3 Min, NVec3 Max, bool Visible)> PvsCache = new();
+
+        /// <summary>Per-peer deterministic LOS trace culling linger + PRNG state (sv_cullentities_trace).</summary>
+        public readonly PeerLosCullState LosCull = new();
 
         /// <summary>The movevars hash last sent to this client (re-send the block only when the physics changes).</summary>
         public uint LastMoveVarsHash;
@@ -1562,6 +1592,8 @@ public sealed partial class ServerNet : IDisposable
         ReplayFollowPeerLeft(peerId); // [T78 recorder gaps]
         if (_peers.Remove(peerId, out PeerState? st) && st.Player is not null)
         {
+            st.Player.TelemetryShot = null;
+            _combatContext.RemovePlayer(st.NetId);
             _byPlayer.Remove(st.Player);
             _world.Commands.EditorOps?.EnqueueRemoveClient(st.Player.GetHashCode());
             _antilag.Remove(st.Player);
@@ -2820,7 +2852,9 @@ public sealed partial class ServerNet : IDisposable
     /// </summary>
     public void ForgetPlayer(Player p)
     {
-        _playerNetIds.TryRemove(p, out _);
+        p.TelemetryShot = null;
+        if (_playerNetIds.TryRemove(p, out int oldNetId))
+            _combatContext.RemovePlayer(oldNetId);
         _byPlayer.Remove(p);
         _antilag.Remove(p);
         _lastSnapOrigin.Remove(p);
@@ -3021,6 +3055,8 @@ public sealed partial class ServerNet : IDisposable
 
         // Offer this server's mod, if it has one. The offer itself goes out on the next PumpMods.
         _mods?.PeerAccepted(peerId, WallSeconds);
+        if (_antiCheatTelemetry is not null && !info.Player.IsBot)
+            info.Player.TelemetryShot = OnTelemetryShotFired;
 
         if (nameWasAdjusted)
             SendPrint(peerId, $"^3Your name was adjusted to \"{info.Player.NetName}\" ({nameCheck.ErrorReason ?? "invalid player name"}).");
@@ -3183,6 +3219,8 @@ public sealed partial class ServerNet : IDisposable
         if (st.Pending.Count > 0)
         {
             cmd = st.Pending.Dequeue();
+            var san = SanitizeClientCommand(p, ref cmd, now, _world.Simulation.FrameTime, _world.Simulation.FrameTime);
+            RecordVxacInput(st, p, in cmd, now, starvedRepeat: false, san);
             st.Last = cmd;
             st.HasLast = true;
             st.LastProcessedSeq = cmd.Seq;     // ack cursor: highest input we've applied
@@ -3215,6 +3253,7 @@ public sealed partial class ServerNet : IDisposable
         else if (st.HasLast)
         {
             cmd = st.Last;                      // starved: repeat the last input (held keys keep moving)
+            RecordVxacInput(st, p, in cmd, now, starvedRepeat: true, default);
         }
         else
         {
@@ -3273,11 +3312,11 @@ public sealed partial class ServerNet : IDisposable
         while (st.Pending.Count > 0 && consumed < PerFrameTickBudget)
         {
             InputCommand cmd = st.Pending.Dequeue();
-            // Clamp this command's dt server-side (untrusted client); the client clamps to the same bounds, so an
-            // honest command is unchanged → prediction stays in lockstep.
+            // Deterministically sanitize untrusted client input (NaN/Inf/range/clock-budget guards) before
+            // movement or statistics see it. Honest commands stay bit-for-bit unchanged → prediction lockstep.
+            var san = SanitizeClientCommand(p, ref cmd, now, PerFrameMinCommandDt, PerFrameMaxCommandDt);
+            RecordVxacInput(st, p, in cmd, now, starvedRepeat: false, san);
             float dt = cmd.DeltaTime;
-            dt = dt < PerFrameMinCommandDt ? PerFrameMinCommandDt : (dt > PerFrameMaxCommandDt ? PerFrameMaxCommandDt : dt);
-            cmd.DeltaTime = dt;
             consumed += dt;
 
             st.Last = cmd;
@@ -3444,8 +3483,170 @@ public sealed partial class ServerNet : IDisposable
     /// </summary>
     private int _broadcastCvarVer = int.MinValue;
     private bool _cachedCullEntitiesPvs;
+    private LosCullSettings _cachedLosCull = LosCullSettings.Default;
+    private bool _cachedEnforceDeterministic;
     private bool _cachedRadarShowEnemies;
     private bool _cachedSimpleItems = true;
+
+    private AntiCheat.InputSanitizeResult SanitizeClientCommand(
+        Player p, ref InputCommand cmd, float now, float minDt, float maxDt)
+    {
+        if (p.IsBot)
+            return default;
+        NVec3 angles = cmd.ViewAngles;
+        float fwd = cmd.Forward;
+        float side = cmd.Side;
+        float up = cmd.Up;
+        float dt = cmd.DeltaTime;
+        var res = _world.AntiCheat.SanitizeAndTrackInput(
+            p, ref angles, ref fwd, ref side, ref up, ref dt, now, minDt, maxDt, _cachedEnforceDeterministic);
+        cmd.ViewAngles = angles;
+        cmd.Forward = fwd;
+        cmd.Side = side;
+        cmd.Up = up;
+        cmd.DeltaTime = dt;
+        if (res.HadInvalidFields && Log.WillTrace)
+            Log.Trace($"[AntiCheat] sanitized invalid client InputCommand from '{p.NetName}' (slot {p.PlayerId}).");
+        else if (res.ClockBudgetExceeded && Log.WillTrace)
+            Log.Trace($"[AntiCheat] client clock budget exceeded for '{p.NetName}' (slot {p.PlayerId}).");
+        return res;
+    }
+
+    private void RecordVxacInput(
+        PeerState st, Player p, in InputCommand cmd, float now, bool starvedRepeat, AntiCheat.InputSanitizeResult san)
+    {
+        var vxac = _antiCheatTelemetry;
+        if (vxac is null || !vxac.Active || p.IsBot)
+            return;
+
+        using (Prof.Sample("net.vxac"))
+        {
+            var flags = VortexArena.Net.AntiCheat.VxacInputFlags.None;
+            if (_world.AntiCheat.IsFixAngleSuppressed(p, now))
+                flags |= VortexArena.Net.AntiCheat.VxacInputFlags.FixAngleSuppressed;
+            if (p.OnGround)
+                flags |= VortexArena.Net.AntiCheat.VxacInputFlags.OnGround;
+            if (p.IsDucked)
+                flags |= VortexArena.Net.AntiCheat.VxacInputFlags.Ducked;
+            if (p.IsDead || p.IsObserver)
+                flags |= VortexArena.Net.AntiCheat.VxacInputFlags.DeadOrObserver;
+            if (starvedRepeat)
+                flags |= VortexArena.Net.AntiCheat.VxacInputFlags.StarvedRepeat;
+            if (san.HadInvalidFields)
+                flags |= VortexArena.Net.AntiCheat.VxacInputFlags.InvalidSanitized;
+            if (san.ClockBudgetExceeded)
+                flags |= VortexArena.Net.AntiCheat.VxacInputFlags.ClockBudgetExceeded;
+
+            float pingMs = st.HasRtt ? st.MeasuredRtt * 1000f : 0f;
+            float lossPct = _peerNetStats.TryGetValue(st.PeerId, out var ns) ? ns.Loss * 100f : 0f;
+            float jitterMs = st.HasRtt && _peerNetStats.TryGetValue(st.PeerId, out var ns2)
+                ? MathF.Abs(ns2.PingMs - pingMs)
+                : 0f;
+
+            vxac.TryRecordInputSubstep(new VortexArena.Net.AntiCheat.VxacInputSubstep
+            {
+                Tick = _vxacTick,
+                ServerTime = now,
+                SlotId = (ushort)Math.Clamp(st.NetId, 0, ushort.MaxValue),
+                Flags = flags,
+                ViewPitch = cmd.ViewAngles.X,
+                ViewYaw = cmd.ViewAngles.Y,
+                ViewRoll = cmd.ViewAngles.Z,
+                Forward = cmd.Forward,
+                Side = cmd.Side,
+                Up = cmd.Up,
+                Buttons = (ushort)(cmd.Buttons & 0xFFFF),
+                Impulse = (byte)Math.Clamp(cmd.Impulse, 0, 255),
+                WeaponId = (byte)Math.Clamp(HeldWeaponId(p), 0, 255),
+                CmdDt = cmd.DeltaTime,
+                OriginX = p.Origin.X,
+                OriginY = p.Origin.Y,
+                OriginZ = p.Origin.Z,
+                VelX = p.Velocity.X,
+                VelY = p.Velocity.Y,
+                VelZ = p.Velocity.Z,
+                SmoothedPingMs = pingMs,
+                PacketLossPct = lossPct,
+                JitterMs = jitterMs,
+            });
+        }
+    }
+
+    private void OnTelemetryShotFired(Player shooter, Weapon? weapon)
+    {
+        var vxac = _antiCheatTelemetry;
+        if (vxac is null || !vxac.Active || shooter.IsBot || shooter.IsObserver)
+            return;
+
+        using (Prof.Sample("net.vxac"))
+        {
+            float now = _world.Time;
+            int shooterNetId = NetIdForPlayer(shooter);
+            NVec3 origin = shooter.Origin + shooter.ViewOfs;
+            VortexArena.Common.Math.QMath.AngleVectors(shooter.Angles, out NVec3 forward, out NVec3 right, out NVec3 up);
+
+            ushort targetSlot = 0;
+            var hitFlags = VortexArena.Net.AntiCheat.VxacShotFlags.None;
+            float normX = float.NaN;
+            float normY = float.NaN;
+            float dist = 0f;
+            float targetSpeed = 0f;
+            float firstLosAgeMs = -1f;
+            float lastSoundAgeMs = -1f;
+            float angleErrDeg = -1f;
+
+            try
+            {
+                LagComp.Begin(shooter, force: true);
+                hitFlags |= VortexArena.Net.AntiCheat.VxacShotFlags.LagCompActive;
+                TraceResult trace = Api.Trace.Trace(origin, NVec3.Zero, NVec3.Zero,
+                    origin + forward * WeaponFiring.CurrentMaxShotDistance, MoveFilter.Normal, shooter);
+                dist = (trace.EndPos - origin).Length();
+                if (trace.Ent is Player targetPlayer && !ReferenceEquals(targetPlayer, shooter))
+                {
+                    int targetNetId = NetIdForPlayer(targetPlayer);
+                    targetSlot = (ushort)Math.Clamp(targetNetId, 0, ushort.MaxValue);
+                    hitFlags |= VortexArena.Net.AntiCheat.VxacShotFlags.HitPlayer;
+                    NVec3 proj = HitPlots.ProjectNormalized(origin, targetPlayer, forward, right, up, trace.EndPos);
+                    normX = proj.X;
+                    normY = proj.Y;
+                    dist = proj.Z;
+                    targetSpeed = targetPlayer.Velocity.Length();
+                    NVec3 targetCenter = targetPlayer.Origin + (targetPlayer.Mins + targetPlayer.Maxs) * 0.5f;
+                    angleErrDeg = ServerCombatContextTracker.AngleErrorDegrees(origin, forward, targetCenter);
+                    if (_combatContext.TryGetPairVisibility(shooterNetId, targetNetId, out bool inPvs, out bool hasLos))
+                    {
+                        if (inPvs) hitFlags |= VortexArena.Net.AntiCheat.VxacShotFlags.TargetInPvs;
+                        if (hasLos) hitFlags |= VortexArena.Net.AntiCheat.VxacShotFlags.TargetHasLos;
+                    }
+                    firstLosAgeMs = _combatContext.GetFirstLosAgeMs(shooterNetId, targetNetId, now);
+                    lastSoundAgeMs = _combatContext.GetLastSoundAgeMs(targetNetId, now);
+                }
+            }
+            finally
+            {
+                LagComp.End();
+            }
+
+            vxac.TryRecordShotEngagement(new VortexArena.Net.AntiCheat.VxacShotEngagement
+            {
+                Tick = _vxacTick,
+                ServerTime = now,
+                ShooterSlot = (ushort)Math.Clamp(shooterNetId, 0, ushort.MaxValue),
+                TargetSlot = targetSlot,
+                WeaponId = (byte)Math.Clamp(WeaponOrder.ToXonoticRegistryId(weapon?.NetName), 0, 255),
+                HitFlags = hitFlags,
+                HitboxNormX = normX,
+                HitboxNormY = normY,
+                Distance = dist,
+                ShooterSpeed = shooter.Velocity.Length(),
+                TargetSpeed = targetSpeed,
+                TargetFirstLosAgeMs = firstLosAgeMs,
+                TargetLastSoundAgeMs = lastSoundAgeMs,
+                PreAimAngleErrorDeg = angleErrDeg,
+            });
+        }
+    }
 
     private void BroadcastSnapshots()
     {
@@ -3461,6 +3662,8 @@ public sealed partial class ServerNet : IDisposable
             _moveVars = MoveVarsBlock.Capture(_world.Services.Cvars);
             _moveVarsHash = MoveVarsBlock.Hash(_moveVars);
             _cachedCullEntitiesPvs = _world.Services.Cvars.GetFloat("sv_cullentities_pvs") != 0f;
+            _cachedLosCull = LosCullSettings.FromCvars(_world.Services.Cvars);
+            _cachedEnforceDeterministic = _world.Services.Cvars.GetFloat("sv_anticheat_enforce_deterministic") != 0f;
             _cachedRadarShowEnemies = _world.Services.Cvars.GetFloat("radar_showenemies") != 0f;
             _cachedSimpleItems = _world.Services.Cvars.GetString("sv_simple_items") is not { Length: > 0 }
                 || _world.Services.Cvars.GetFloat("sv_simple_items") != 0f;
@@ -3479,6 +3682,7 @@ public sealed partial class ServerNet : IDisposable
 
         _snapshotSeq++;
         if (_snapshotSeq == 0) _snapshotSeq = 1; // 0 is the "no baseline" sentinel
+        _vxacTick++;
 
         bool cullEntitiesPvs = _cachedCullEntitiesPvs;
         bool radarShowEnemies = _cachedRadarShowEnemies;
@@ -4180,49 +4384,64 @@ public sealed partial class ServerNet : IDisposable
         bool applyPrivacy = !radarShowEnemies && !owner.IsObserver;
 
         bool havePvsCull = cullPvs && _world.Pvs is { HasVis: true } && !owner.IsDead && !owner.IsObserver;
+        LosCullSettings losCfg = _cachedLosCull;
+        VortexArena.Common.Services.ITraceService? losTrace = _world.Services.Trace;
+        bool haveLosCull = losCfg.Enabled && losTrace is not null && !radarShowEnemies
+            && !owner.IsDead && (!owner.IsObserver || losCfg.CullSpectators);
+
+        bool recordVxacVis = _antiCheatTelemetry is { Active: true } && !owner.IsBot && !owner.IsDead && !owner.IsObserver;
+        NVec3 ownerForward = NVec3.Zero;
+        if (recordVxacVis && (_vxacTick & 3u) == 0u)
+            VortexArena.Common.Math.QMath.AngleVectors(owner.Angles, out ownerForward, out _, out _);
 
         // Fast path: neither filter narrows the set → send the shared scratch as-is.
-        if (!havePvsCull && !applyPrivacy && !_scratchHasOwnerPrivate && _onslaughtShields.Count == 0)
+        if (!havePvsCull && !haveLosCull && !recordVxacVis && !applyPrivacy && !_scratchHasOwnerPrivate && _onslaughtShields.Count == 0)
             return _entityScratch;
 
         int viewerCluster = -1;
         VortexArena.Formats.Bsp.BspPvs? pvs = null;
+        NVec3 eye = ViewLocationState.FromTrigger(owner.ViewLoc)?.CameraOrigin(owner.Origin)
+            ?? (owner.Origin + owner.ViewOfs);
         if (havePvsCull)
         {
             pvs = _world.Pvs;
-            NVec3 eye = ViewLocationState.FromTrigger(owner.ViewLoc)?.CameraOrigin(owner.Origin)
-                ?? (owner.Origin + owner.ViewOfs);
             viewerCluster = pvs!.LeafCluster(pvs.FindLeaf(eye));
             if (viewerCluster < 0)
                 havePvsCull = false; // eye in solid / outside the tree → conservatively send all (no PVS cull)
         }
 
-        // [warpzone] Cluster UNION through visible portals: if the recipient can see a linked warpzone's window,
-        // everything at its EXIT is on-screen through the portal — Base networks csqc items with NO PVS gate
-        // (ItemSend) and DP's culling never blocks the warpzone view, so a per-client PVS cull that ignores
-        // portals makes far-side items/players/projectiles VANISH from the through-portal view (the live
-        // "can't see items through the warpzone" report). Zone windows are static; two FindLeaf calls per
-        // linked zone per recipient per snapshot are negligible.
+        // [warpzone] Cluster UNION + exit-eye collection through visible portals: if the recipient can see a linked
+        // warpzone's window, everything at its EXIT is on-screen through the portal — keep both PVS and LOS
+        // culling portal-aware so far-side entities never vanish through a warpzone.
         _viewClustersScratch.Clear();
-        if (havePvsCull)
+        _losEyesScratch.Clear();
+        if (haveLosCull)
+            _losEyesScratch.Add(eye);
+        if (havePvsCull || haveLosCull)
         {
-            _viewClustersScratch.Add(viewerCluster);
+            if (havePvsCull)
+                _viewClustersScratch.Add(viewerCluster);
             IReadOnlyList<VortexArena.Common.Gameplay.Warpzone> zones = _world.Warpzones.Zones;
             for (int zi = 0; zi < zones.Count; zi++)
             {
                 VortexArena.Common.Gameplay.Warpzone wz = zones[zi];
                 if (!wz.Linked) continue;
                 NVec3 inP = wz.Transform.InOrigin + wz.Transform.InForward * 8f;
-                int inC = pvs!.LeafCluster(pvs.FindLeaf(inP));
-                if (inC < 0 || !pvs.ClustersVisible(viewerCluster, inC)) continue;
-                NVec3 outP = wz.Transform.OutOrigin + wz.Transform.OutForward * 8f;
-                int outC = pvs.LeafCluster(pvs.FindLeaf(outP));
-                if (outC >= 0 && !_viewClustersScratch.Contains(outC)) _viewClustersScratch.Add(outC);
+                if (havePvsCull)
+                {
+                    int inC = pvs!.LeafCluster(pvs.FindLeaf(inP));
+                    if (inC < 0 || !pvs.ClustersVisible(viewerCluster, inC)) continue;
+                    NVec3 outP = wz.Transform.OutOrigin + wz.Transform.OutForward * 8f;
+                    int outC = pvs.LeafCluster(pvs.FindLeaf(outP));
+                    if (outC >= 0 && !_viewClustersScratch.Contains(outC)) _viewClustersScratch.Add(outC);
+                }
+                if (haveLosCull && _losEyesScratch.Count < 8)
+                    _losEyesScratch.Add(wz.Transform.TransformOrigin(eye));
             }
         }
 
-        // Privacy still applies even with PVS culling off, so if neither now narrows the set, take the fast path.
-        if (!havePvsCull && !applyPrivacy && !_scratchHasOwnerPrivate && _onslaughtShields.Count == 0)
+        // Privacy still applies even with PVS/LOS culling off, so if none now narrows the set, take the fast path.
+        if (!havePvsCull && !haveLosCull && !recordVxacVis && !applyPrivacy && !_scratchHasOwnerPrivate && _onslaughtShields.Count == 0)
             return _entityScratch;
 
         int peerPvsStamp = 0;
@@ -4263,6 +4482,12 @@ public sealed partial class ServerNet : IDisposable
                     st.PvsCache.Remove(_pvsPruneScratch[pi]);
             }
         }
+        if (haveLosCull && st.LosCull.VisibleUntil.Count > _entityScratch.Count + 64)
+            st.LosCull.PruneDeadEntities(_entityScratch.ContainsKey, _pvsPruneScratch);
+
+        float viewerPingSec = st.HasRtt ? st.MeasuredRtt : 0f;
+        float worldNow = _world.Time;
+        ReadOnlySpan<NVec3> losEyes = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_losEyesScratch);
 
         int ownerTeam = (int)owner.Team;
         // QC EndFrame stamps a follow-spectator's feedback stats from `it.enemy` (the spectatee), so a
@@ -4283,13 +4508,13 @@ public sealed partial class ServerNet : IDisposable
 
             bool isOwn = kv.Key == ownNetId;
             bool modelVisible = true;
+            bool hasBounds = _entityBounds.TryGetValue(kv.Key, out (NVec3 Min, NVec3 Max) b);
 
             // PVS cull: never cull the recipient's own entity (it ships as the client's LocalState slice); keep anything
             // whose bounds touch a cluster the recipient can see — DIRECTLY or THROUGH a visible portal (the
             // warpzone cluster union above). Exact memoization per (peer view cluster set, entity bounds) skips
             // redundant BSP tree descents for motionless pickups/props (~95% of entities).
-            if (havePvsCull && !isOwn
-                && _entityBounds.TryGetValue(kv.Key, out (NVec3 Min, NVec3 Max) b))
+            if (havePvsCull && !isOwn && hasBounds)
             {
                 if (st.PvsCache.TryGetValue(kv.Key, out var cached)
                     && cached.Stamp == peerPvsStamp && cached.Min == b.Min && cached.Max == b.Max)
@@ -4307,6 +4532,81 @@ public sealed partial class ServerNet : IDisposable
             }
 
             NetEntityState state = kv.Value;
+            bool pvsVisible = modelVisible;
+            bool directLosThisTick = modelVisible;
+
+            // Deterministic LOS trace cull (sv_cullentities_trace): layer multi-sample world-geometry occlusion
+            // traces with peek-lookahead and linger delay on top of PVS so occluded enemies are withheld from
+            // remote clients. Teammates, world submodels (*...), viewmodels, and nameplates are never LOS-culled.
+            if (modelVisible && haveLosCull && !isOwn && hasBounds
+                && state.Kind != NetEntityKind.Nameplate && state.Kind != NetEntityKind.ViewModel)
+            {
+                bool isPlayerEntity = state.Kind == NetEntityKind.Player;
+                bool isTeammate = isPlayerEntity && teamplay && ownerTeam != 0 && state.Colormap == ownerTeam;
+                bool isBModel = !string.IsNullOrEmpty(state.Model) && state.Model[0] == '*';
+                if (!isTeammate && !isBModel && (!losCfg.PlayersOnly || isPlayerEntity))
+                {
+                    using (Prof.Sample("net.los_cull"))
+                    {
+                        modelVisible = ServerVisibilityCuller.CanSeeEntity(
+                            losTrace!, st.LosCull, in losCfg, kv.Key, isPlayerEntity,
+                            worldNow, losEyes, owner.Velocity, viewerPingSec,
+                            b.Min, b.Max, state.Velocity, out directLosThisTick);
+                    }
+                }
+            }
+
+            // Phase 1 defensive telemetry: track viewer-to-enemy visibility/sound context and emit sampled
+            // VisibilityPair records every 4 ticks (~16–18 Hz) for human viewers against nearby enemy players.
+            if (recordVxacVis && !isOwn && state.Kind == NetEntityKind.Player)
+            {
+                bool isTeammate = teamplay && ownerTeam != 0 && state.Colormap == ownerTeam;
+                if (!isTeammate)
+                {
+                    using (Prof.Sample("net.vxac"))
+                    {
+                        bool exactLos = directLosThisTick;
+                        if (!haveLosCull && pvsVisible && losTrace is not null && hasBounds)
+                        {
+                            NVec3 center = (b.Min + b.Max) * 0.5f;
+                            exactLos = losTrace.Trace(eye, NVec3.Zero, NVec3.Zero, center, MoveFilter.WorldOnly, null).Fraction >= 1f;
+                        }
+                        _combatContext.UpdatePairVisibility(ownNetId, kv.Key, pvsVisible, exactLos, worldNow);
+                        if ((_vxacTick & 3u) == 0u)
+                        {
+                            NVec3 enemyCenter = hasBounds ? (b.Min + b.Max) * 0.5f : state.Origin;
+                            float dist = (enemyCenter - eye).Length();
+                            if (dist <= 2500f)
+                            {
+                                float soundAgeMs = _combatContext.GetLastSoundAgeMs(kv.Key, worldNow);
+                                var vflags = VortexArena.Net.AntiCheat.VxacVisFlags.None;
+                                if (pvsVisible) vflags |= VortexArena.Net.AntiCheat.VxacVisFlags.InPvs;
+                                if (exactLos) vflags |= VortexArena.Net.AntiCheat.VxacVisFlags.HasLos;
+                                if (soundAgeMs >= 0f && soundAgeMs <= 2000f) vflags |= VortexArena.Net.AntiCheat.VxacVisFlags.TargetAudibleRecent;
+                                _antiCheatTelemetry!.TryRecordVisibilityPair(new VortexArena.Net.AntiCheat.VxacVisibilityPair
+                                {
+                                    Tick = _vxacTick,
+                                    ServerTime = worldNow,
+                                    ViewerSlot = (ushort)Math.Clamp(ownNetId, 0, ushort.MaxValue),
+                                    EnemySlot = (ushort)Math.Clamp(kv.Key, 0, ushort.MaxValue),
+                                    VisFlags = vflags,
+                                    Distance = dist,
+                                    CrosshairAngleDeg = ServerCombatContextTracker.AngleErrorDegrees(eye, ownerForward, enemyCenter),
+                                    LastLosAgeMs = _combatContext.GetLastLosAgeMs(ownNetId, kv.Key, worldNow),
+                                    LastSoundAgeMs = soundAgeMs,
+                                    EnemyOriginX = state.Origin.X,
+                                    EnemyOriginY = state.Origin.Y,
+                                    EnemyOriginZ = state.Origin.Z,
+                                    EnemyVelX = state.Velocity.X,
+                                    EnemyVelY = state.Velocity.Y,
+                                    EnemyVelZ = state.Velocity.Z,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+
             if (!isOwn && state.Kind == NetEntityKind.Player)
             {
                 bool privateData = !applyPrivacy || (teamplay && ownerTeam != 0 && state.Colormap == ownerTeam);
@@ -5099,7 +5399,12 @@ public sealed partial class ServerNet : IDisposable
     internal void CaptureNotification(in NotificationDispatch d) => _notifyQueue.Add(new CapturedNotification(d));
 
     /// <summary>SoundService.Broadcast handler — queue a server-emitted sound for this frame's sound bundle.</summary>
-    private void OnSoundEmitted(VortexArena.Engine.Simulation.SoundEvent e) => _soundQueue.Add(new CapturedSound(e));
+    private void OnSoundEmitted(VortexArena.Engine.Simulation.SoundEvent e)
+    {
+        _soundQueue.Add(new CapturedSound(e));
+        if (_antiCheatTelemetry is not null && !e.Stop && e.Volume > 0.05f && e.Source is Player sp)
+            _combatContext.RecordAudibleSound(NetIdForPlayer(sp), _world.Time);
+    }
 
     private void OnSoundPrecached(string sample)
     {
@@ -5147,6 +5452,22 @@ public sealed partial class ServerNet : IDisposable
             string weapon = VortexArena.Common.Gameplay.Damage.DeathTypes.WeaponNetNameOf(ev.DeathType);
             int weaponId = weapon.Length > 0 && Weapons.ByName(weapon) is { } w ? w.RegistryId : -1;
             _killedByQueue.Add((victim, killer, weaponId));
+        }
+        if (_antiCheatTelemetry is { Active: true } vxac && ev.Victim is Player vxVictim)
+        {
+            string weapon = VortexArena.Common.Gameplay.Damage.DeathTypes.WeaponNetNameOf(ev.DeathType);
+            int weaponId = weapon.Length > 0 && Weapons.ByName(weapon) is { } w ? w.RegistryId : 0;
+            ushort killerSlot = ev.Attacker is Player vxKiller ? (ushort)Math.Clamp(NetIdForPlayer(vxKiller), 0, ushort.MaxValue) : (ushort)0;
+            ushort victimSlot = (ushort)Math.Clamp(NetIdForPlayer(vxVictim), 0, ushort.MaxValue);
+            vxac.TryRecordMatchEvent(new VortexArena.Net.AntiCheat.VxacMatchEvent
+            {
+                Tick = _vxacTick,
+                ServerTime = _world.Time,
+                EventKind = VortexArena.Net.AntiCheat.VxacEventKind.Kill,
+                WeaponId = (byte)Math.Clamp(weaponId, 0, 255),
+                ActorSlot = killerSlot,
+                TargetSlot = victimSlot,
+            });
         }
         return false;
     }
@@ -5653,6 +5974,7 @@ public sealed partial class ServerNet : IDisposable
     public void Dispose()
     {
         // (Any in-progress demo is finalized by NetGame.Shutdown → StopDemoRecording before this runs.)
+        SetAntiCheatTelemetry(null);
 
         _fireballBlasts.Clear();
         ListenForMatchEvents(false); // [match events] the static event must not keep a torn-down server alive

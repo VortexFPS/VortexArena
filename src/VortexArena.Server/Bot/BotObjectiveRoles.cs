@@ -40,12 +40,53 @@ public static class BotObjectiveRoles
 
     // ============================================================================================
     // Capture the Flag (QC havocbot_role_ctf_* + havocbot_goalrating_ctf_* — sv_ctf.qc:1572-2217)
+    // Enhanced with 3-grade Tactics: human-teammate role detection, guaranteed EFC hunter,
+    // dual interceptor cutoff on High, and occluded carrier shelter when home flag is taken.
     // ============================================================================================
+
+    /// <summary>
+    /// Infer what CTF role a live human teammate is currently playing from their position and flag state,
+    /// so Medium/High-tactics bots complement human teammates instead of duplicating their role.
+    /// Zero heap allocations.
+    /// </summary>
+    public static CtfBotRole InferHumanCtfRole(
+        Player human, Ctf ctf, FlagState home, FlagState away, NavDistanceField? homeRoute = null)
+    {
+        if (ctf.CarriedBy(human) != null)
+            return CtfBotRole.Carrier;
+
+        if (home.Status == FlagStatus.Dropped
+            && Vector3.DistanceSquared(human.Origin, home.DropOrigin) <= 512f * 512f)
+            return CtfBotRole.Returner;
+
+        if (home.Carrier is { } thief
+            && Vector3.DistanceSquared(human.Origin, thief.Origin) <= 512f * 512f)
+            return CtfBotRole.Interceptor;
+
+        if (away.Carrier is { } friend && friend.Team == human.Team && !ReferenceEquals(friend, human)
+            && Vector3.DistanceSquared(human.Origin, friend.Origin) <= 448f * 448f)
+            return CtfBotRole.Escort;
+
+        float dHome = homeRoute is not null
+            ? MathF.Min(homeRoute.DistanceAt(human.Origin), Vector3.Distance(human.Origin, home.HomeOrigin))
+            : Vector3.Distance(human.Origin, home.HomeOrigin);
+        float dAway = Vector3.Distance(human.Origin, away.HomeOrigin);
+
+        if (home.Status == FlagStatus.AtBase && dHome <= 768f && dHome < dAway * 0.75f)
+            return CtfBotRole.Defender;
+
+        if (dAway <= 1024f || dAway < dHome * 0.75f)
+            return CtfBotRole.Attacker;
+
+        return CtfBotRole.Middle;
+    }
 
     // Rank available teammates against the same urgent destination, breaking ties by
     // roster order. Exclude a carrier from the draft. Slots are exclusive even when
     // both flags change hands in the same tick.
-    private static CtfBotRole AssignCtf(BotBrain brain, Ctf ctf, FlagState home, FlagState away, out int rank, out int count)
+    private static CtfBotRole AssignCtf(
+        BotBrain brain, Ctf ctf, FlagState home, FlagState away, in BotTacticsTuning tactics,
+        out int rank, out int count)
     {
         rank = 0;
         count = 1;
@@ -57,28 +98,67 @@ public static class BotObjectiveRoles
         Vector3 anchor = taken || dropped ? FlagPosition(home) : home.HomeOrigin;
         NavDistanceField? route = brain.Neural?.Field is { } field
             ? NavDistanceField.Request(field, anchor, null)?.Route : null;
+        NavDistanceField? homeRoute = brain.Neural?.Field is { } hf
+            ? NavDistanceField.Request(hf, home.HomeOrigin, null)?.Route : null;
         float Cost(Player p) => route?.DistanceAt(p.Origin) ?? Vector3.Distance(p.Origin, anchor);
         bool before = true;
         float mine = Cost(self);
+
+        bool humanDefender = false;
+        bool humanReturner = false;
+        bool humanEscort = false;
+        int humanCount = 0;
+
         foreach (Entity e in brain.LivePlayers())
         {
             if (e == self) { before = false; continue; }
-            if (e is not Player p || p.IsDead || p.Team != self.Team || ctf.CarriedBy(p) != null
-                || (self.IsBot && !p.IsBot)) continue;
+            if (e is not Player p || p.IsDead || p.Team != self.Team || ctf.CarriedBy(p) != null) continue;
+            if (self.IsBot && !p.IsBot)
+            {
+                if (tactics.DetectHumanTeammateRoles)
+                {
+                    humanCount++;
+                    CtfBotRole hr = InferHumanCtfRole(p, ctf, home, away, homeRoute);
+                    if (hr == CtfBotRole.Defender) humanDefender = true;
+                    else if (hr == CtfBotRole.Returner) humanReturner = true;
+                    else if (hr == CtfBotRole.Escort) humanEscort = true;
+                }
+                continue;
+            }
             ++count;
             float other = Cost(p);
             if (other < mine || (other == mine && before)) ++rank;
         }
 
         int slot = rank;
-        if (dropped && slot-- == 0) return CtfBotRole.Returner;
-        if (taken && slot-- == 0) return CtfBotRole.Interceptor;
-        if (escort && slot-- == 0)
-            return count == 1 && Vector3.DistanceSquared(self.Origin, home.HomeOrigin) < 512 * 512
+        // Dropped home flag: let a human already right on top of it grab it on Medium/High when other jobs exist.
+        if (dropped && (!humanReturner || count == 1) && slot-- == 0)
+            return CtfBotRole.Returner;
+
+        // Guaranteed EFC Hunter: whenever the enemy holds our flag, at least 1 non-carrier bot MUST hunt them!
+        if (taken && slot-- == 0)
+            return CtfBotRole.Interceptor;
+
+        // High tactics dual cut-off: assign a 2nd interceptor to cut off the EFC's escape route on 3+ bots.
+        if (taken && tactics.DualInterceptorCutoff && count >= 3 && slot-- == 0)
+            return CtfBotRole.Interceptor;
+
+        // Escort friendly carrier (human or bot) unless a human teammate is already escorting closely.
+        if (escort && !humanEscort && slot-- == 0)
+            return count == 1 && humanCount == 0 && Vector3.DistanceSquared(self.Origin, home.HomeOrigin) < 512 * 512
                 ? CtfBotRole.Middle : CtfBotRole.Escort;
-        if (taken && count >= 5 && slot-- == 0) return CtfBotRole.Interceptor;
-        if (count >= 2 && slot == 0 && rank < count - 1) return CtfBotRole.Defender;
-        if (escort || (count >= 5 && slot % 3 == 1)) return CtfBotRole.Middle;
+
+        // Legacy 5+ bot 2nd interceptor fallback when not already covered by DualInterceptorCutoff.
+        if (taken && !tactics.DualInterceptorCutoff && count >= 5 && slot-- == 0)
+            return CtfBotRole.Interceptor;
+
+        // Defender: skip assigning a redundant bot Defender if a human teammate is already defending home base!
+        if (!humanDefender && count >= 2 && slot == 0 && rank < count - 1)
+            return CtfBotRole.Defender;
+
+        if (escort || (count >= 5 && slot % 3 == 1))
+            return CtfBotRole.Middle;
+
         return CtfBotRole.Attacker;
     }
 
@@ -91,11 +171,13 @@ public static class BotObjectiveRoles
             BotRoles.RoleGeneric(brain, rater);
             return;
         }
+        BotTacticsTuning tactics = BotDifficultyProfile.Resolve(brain.Skill).TacticsTuning;
+
         if (ctf.CarriedBy(bot) != null && brain.Skill >= 3 && bot.Health + bot.GetResource(ResourceType.Armor) < 40
             && Vector3.DistanceSquared(bot.Origin, home.HomeOrigin) > 384 * 384)
             TryCarrierPass(brain, ctf);
 
-        var role = AssignCtf(brain, ctf, home, away, out int rank, out int count);
+        var role = AssignCtf(brain, ctf, home, away, in tactics, out int rank, out int count);
         var state = (home.Status, away.Status, home.Carrier, away.Carrier);
         if (role != brain.CtfRole || brain.CtfState != state)
         {
@@ -103,6 +185,19 @@ public static class BotObjectiveRoles
             brain.CtfPreviousRole = brain.CtfRole;
             brain.CtfRole = role;
             brain.CtfRoleTimeout = Api.Clock.Time + 1f;
+            if (home.Status == FlagStatus.AtBase || role != CtfBotRole.Carrier)
+            {
+                brain.CtfCarrierSheltering = false;
+                brain.CtfCarrierShelterUntil = 0f;
+            }
+            brain.ForceGoalRating();
+        }
+        if (role == CtfBotRole.Carrier && home.Status != FlagStatus.AtBase
+            && tactics.CarrierDynamicEvade && brain.CtfCarrierSheltering
+            && IsCarrierShelterCompromised(brain, bot, brain.CtfCarrierShelterPos))
+        {
+            brain.CtfCarrierShelterCompromised = true;
+            brain.CtfCarrierShelterUntil = 0f;
             brain.ForceGoalRating();
         }
         if (!brain.GoalRatingTimedOut) return;
@@ -110,9 +205,23 @@ public static class BotObjectiveRoles
         Vector3 from = bot.Origin;
         if (role == CtfBotRole.Carrier)
         {
-            // Friendly base stays the capture destination even while our flag is out.
-            // No item, weapon or player can outbid it.
-            rater.Rate(from, home.Status == FlagStatus.AtBase ? home.Entity : null, home.HomeOrigin, 10000, 10000, 2);
+            // When home flag is at base (or far from home base on the return run, or Low tactics), rush home.
+            // Once near home base while our home flag is taken/dropped (Medium/High tactics), take occluded
+            // cover nearby instead of standing exposed on the empty pedestal — ready to cap the instant it returns!
+            bool shouldShelter = home.Status != FlagStatus.AtBase
+                && tactics.CarrierCoverShelter
+                && Vector3.DistanceSquared(from, home.HomeOrigin) <= 768f * 768f;
+            if (shouldShelter && TryPickCarrierShelterSpot(brain, rater, home, away, in tactics, out Vector3 shelterPos))
+            {
+                brain.CtfCarrierSheltering = true;
+                rater.Rate(from, null, shelterPos, 10000, 10000, 2);
+            }
+            else
+            {
+                brain.CtfCarrierSheltering = false;
+                brain.CtfCarrierShelterCompromised = false;
+                rater.Rate(from, home.Status == FlagStatus.AtBase ? home.Entity : null, home.HomeOrigin, 10000, 10000, 2);
+            }
             if (bot.Health <= 25 && brain.Neural?.Field is { } field
                 && NavDistanceField.Request(field, home.HomeOrigin, null)?.Route is { } path)
             {
@@ -165,7 +274,7 @@ public static class BotObjectiveRoles
                 // Keep the leading attacker on the direct line. Send supporting
                 // attackers wide only when both legs are short and traversable.
                 Vector3 flag = FlagPosition(away);
-                if (count >= 4 && rank < count - 1 && away.Status == FlagStatus.AtBase
+                if (tactics.CoordinateTeamRoles && count >= 4 && rank < count - 1 && away.Status == FlagStatus.AtBase
                     && brain.Neural?.Field is { } attackField
                     && NavDistanceField.Request(attackField, flag, null)?.Route is { } push)
                 {
@@ -198,6 +307,194 @@ public static class BotObjectiveRoles
             rater.Rate(from, null, home.HomeOrigin, 10000, 2000, 1);
         BotRoles.GoalrateRoamWaypoints(brain, rater, from, 2000);
         rater.End();
+    }
+
+    private static bool IsCarrierShelterCompromised(BotBrain brain, Player bot, Vector3 shelterPos)
+    {
+        if (Api.Services is null)
+            return false;
+        Vector3 eyeOffset = bot.ViewOfs != Vector3.Zero ? bot.ViewOfs : new Vector3(0f, 0f, 22f);
+        Vector3 shelterEye = shelterPos + eyeOffset;
+        foreach (Entity e in brain.LivePlayers())
+        {
+            if (e is not Player enemy || enemy.IsDead || enemy.Team == bot.Team)
+                continue;
+            float dSq = Vector3.DistanceSquared(enemy.Origin, shelterPos);
+            if (dSq <= 320f * 320f)
+                return true;
+            if (dSq <= 640f * 640f)
+            {
+                var tr = Api.Trace.Trace(enemy.Origin + eyeOffset, Vector3.Zero, Vector3.Zero,
+                    shelterEye, MoveFilter.NoMonsters, bot);
+                if (tr.Fraction >= 0.99f)
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Find an occluded, cap-ready cover/shelter spot 192..620 qu from <paramref name="home"/> while our home
+    /// flag is away, keeping the carrier hidden from the enemy base approach and nearby enemies.
+    /// Zero heap allocations.
+    /// </summary>
+    private static bool TryPickCarrierShelterSpot(
+        BotBrain brain, GoalRater rater, FlagState home, FlagState away, in BotTacticsTuning tactics, out Vector3 shelterPos)
+    {
+        float now = Api.Services is not null ? Api.Clock.Time : 0f;
+        // Retain current safe shelter until compromised (never force an unthreatened hidden carrier to vacate cover).
+        if (brain.CtfCarrierSheltering && !brain.CtfCarrierShelterCompromised && now < brain.CtfCarrierShelterUntil)
+        {
+            shelterPos = brain.CtfCarrierShelterPos;
+            return true;
+        }
+
+        Player bot = brain.Bot;
+        Vector3 homeOrg = home.HomeOrigin;
+        Vector3 awayDir = away.HomeOrigin - homeOrg;
+        awayDir.Z = 0f;
+        float awayLen = awayDir.Length();
+        awayDir = awayLen > 1f ? awayDir / awayLen : Vector3.UnitX;
+
+        Vector3 eyeOffset = bot.ViewOfs != Vector3.Zero ? bot.ViewOfs : new Vector3(0f, 0f, 22f);
+        Vector3 approachEye = homeOrg + awayDir * MathF.Min(600f, MathF.Max(256f, awayLen * 0.45f)) + eyeOffset;
+        NavField? field = brain.Neural?.Field;
+        NavDistanceField? homeRoute = field is not null
+            ? NavDistanceField.Request(field, homeOrg, null)?.Route : null;
+
+        bool forceRelocate = brain.CtfCarrierSheltering && brain.CtfCarrierShelterCompromised;
+        Vector3 prevShelter = brain.CtfCarrierShelterPos;
+        float bestScore = float.NegativeInfinity;
+        Vector3 bestPos = default;
+        bool found = false;
+
+        ReadOnlySpan<float> radii = stackalloc float[] { 224f, 368f, 512f };
+        const int AngleSteps = 12;
+        const float AngleStepRad = MathF.Tau / AngleSteps;
+        const NavContent UnsafeMask = NavContent.Void | NavContent.Lethal | NavContent.Harmful | NavContent.Lava | NavContent.Slime;
+        const int LiquidHazards = Engine.Collision.SuperContents.Lava | Engine.Collision.SuperContents.Slime | Engine.Collision.SuperContents.Sky;
+
+        for (int ri = 0; ri < radii.Length; ri++)
+        {
+            float r = radii[ri];
+            for (int ai = 0; ai < AngleSteps; ai++)
+            {
+                float ang = ai * AngleStepRad;
+                Vector3 raw = new(homeOrg.X + MathF.Cos(ang) * r, homeOrg.Y + MathF.Sin(ang) * r, homeOrg.Z);
+                Vector3 cand;
+                if (field is not null)
+                {
+                    Vector3 surfaceProbe = new(raw.X, raw.Y, raw.Z - NavDistanceField.OriginAboveFloor);
+                    if (!field.TryProjectSurfaceGoal(surfaceProbe, out cand))
+                        continue;
+                    if (!field.TrySampleBelow(new Vector3(cand.X, cand.Y, cand.Z + 16f), out FloorSpan sp)
+                        || !sp.Has(NavContent.Standable) || sp.Has(UnsafeMask)
+                        || sp.Clearance < NavField.MinStandClearance)
+                        continue;
+                    if (homeRoute is not null)
+                    {
+                        float routeDist = homeRoute.DistanceAt(cand);
+                        if (routeDist >= NavDistanceField.Unreachable || routeDist > 768f)
+                            continue;
+                    }
+                    // Verify route from carrier's current position into the shelter spot as well.
+                    if (!float.IsFinite(rater.TravelTime(cand)))
+                        continue;
+                }
+                else
+                {
+                    if (Api.Services is not null)
+                    {
+                        var reach = Api.Trace.Trace(homeOrg + eyeOffset, Vector3.Zero, Vector3.Zero,
+                            raw + eyeOffset, MoveFilter.NoMonsters, bot);
+                        if (reach.StartSolid || reach.AllSolid)
+                            continue;
+                        cand = reach.Fraction < 1f
+                            ? homeOrg + (raw - homeOrg) * MathF.Max(0f, reach.Fraction - 0.1f)
+                            : raw;
+                        // Verify solid non-hazard floor beneath the candidate (never shelter over open void!).
+                        var down = Api.Trace.Trace(cand + new Vector3(0f, 0f, 16f), Vector3.Zero, Vector3.Zero,
+                            cand - new Vector3(0f, 0f, 128f), MoveFilter.NoMonsters, bot);
+                        if (down.StartSolid || down.Fraction >= 1f || down.PlaneNormal.Z < 0.7f)
+                            continue;
+                        if ((Api.Trace.PointContents(down.EndPos + new Vector3(0f, 0f, 8f)) & LiquidHazards) != 0)
+                            continue;
+                        cand = new Vector3(cand.X, cand.Y, down.EndPos.Z + NavDistanceField.OriginAboveFloor);
+                    }
+                    else
+                    {
+                        cand = raw;
+                    }
+                }
+
+                // Never pick a spot sitting right on the exposed home pedestal.
+                float distHome = Vector3.Distance(cand, homeOrg);
+                if (distHome < 176f)
+                    continue;
+
+                float score = 0f;
+                Vector3 candEye = cand + eyeOffset;
+
+                // 1. Big cover bonus when occluded from the enemy base approach vector.
+                if (Api.Services is not null)
+                {
+                    var approachTr = Api.Trace.Trace(approachEye, Vector3.Zero, Vector3.Zero,
+                        candEye, MoveFilter.NoMonsters, bot);
+                    if (approachTr.Fraction < 0.99f)
+                        score += 1200f;
+                }
+
+                // 2. Massive cover bonus for hiding behind walls from every live enemy + distance margin.
+                float nearestEnemy = 2000f;
+                foreach (Entity e in brain.LivePlayers())
+                {
+                    if (e is not Player enemy || enemy.IsDead || enemy.Team == bot.Team)
+                        continue;
+                    float ed = Vector3.Distance(enemy.Origin, cand);
+                    if (ed < nearestEnemy) nearestEnemy = ed;
+                    if (Api.Services is not null)
+                    {
+                        var eTr = Api.Trace.Trace(enemy.Origin + eyeOffset, Vector3.Zero, Vector3.Zero,
+                            candEye, MoveFilter.NoMonsters, bot);
+                        if (eTr.Fraction < 0.99f)
+                            score += 1500f;
+                        else
+                            score -= MathF.Max(0f, 800f - ed);
+                    }
+                }
+                score += MathF.Min(nearestEnemy, 1200f) * 0.5f;
+
+                // 3. Prefer sitting behind the pedestal (away from enemy base) & within quick cap-sprint range.
+                Vector3 fromHome = cand - homeOrg;
+                float backDot = -(fromHome.X * awayDir.X + fromHome.Y * awayDir.Y) / MathF.Max(1f, distHome);
+                score += backDot * 350f;
+                score -= MathF.Abs(distHome - 320f) * 0.6f;
+
+                // 4. On High dynamic evade, rotate away from a compromised previous shelter spot ONLY when threatened.
+                if (forceRelocate && tactics.CarrierDynamicEvade
+                    && Vector3.DistanceSquared(cand, prevShelter) < 192f * 192f)
+                    score -= 900f;
+
+                if (score > bestScore)
+                {
+                    bestScore = score;
+                    bestPos = cand;
+                    found = true;
+                }
+            }
+        }
+
+        if (!found)
+        {
+            shelterPos = default;
+            return false;
+        }
+
+        brain.CtfCarrierShelterPos = bestPos;
+        brain.CtfCarrierShelterUntil = now + 2.5f;
+        brain.CtfCarrierShelterCompromised = false;
+        shelterPos = bestPos;
+        return true;
     }
 
     /// <summary>

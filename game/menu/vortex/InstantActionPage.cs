@@ -4,6 +4,7 @@ using System.Linq;
 using Godot;
 using VortexArena.Common.Gameplay;
 using VortexArena.Common.Menu;
+using VortexArena.Server.Bot;
 
 namespace VortexArena.Game.Menu.Vortex;
 
@@ -27,7 +28,7 @@ public sealed partial class InstantActionPage : VxPage
     private ScrollContainer _scroll = null!;
     private Label _picked = null!, _mapNote = null!, _what = null!;
     private VxButton _go = null!;
-    private VxSettingRow _skill = null!, _brain = null!, _model = null!;
+    private VxSettingRow _skill = null!, _tactics = null!, _weapon = null!, _movement = null!, _brain = null!, _model = null!;
     private int _policyRev = -1;
     private double _since;
     private bool _reading;
@@ -53,13 +54,20 @@ public sealed partial class InstantActionPage : VxPage
         }
         col.AddChild(modes);
         col.AddChild(Vx.Gap(h: 16f));
-        _skill = new VxSettingRow(Host, VxSetting.Choice("Bot skill", "skill", "How good the bots are.",
+        _skill = new VxSettingRow(Host, VxSetting.Choice("Bot skill", "skill", "Overall bot difficulty preset (used when per-axis settings are Auto).",
             CreateGameScreen.BotSkillNames.Select((s, i) => (s, i.ToString())).ToArray()), _ => { }, RefreshBotRows, 0f, 0f, 320f);
+        _tactics = new VxSettingRow(Host, VxSetting.Choice("Tactics", BotDifficultyProfile.TacticsCvar,
+            "Decision making, CTF team coordination, and Duel item timing.", BotDifficultyProfile.TacticsChoices), _ => { }, RefreshBotRows, 0f, 0f, 240f);
+        _weapon = new VxSettingRow(Host, VxSetting.Choice("Weapon skill", BotDifficultyProfile.WeaponCvar,
+            "Aim accuracy, weapon choice, combos, and ammo tracking.", BotDifficultyProfile.WeaponChoices), _ => { }, RefreshBotRows, 0f, 0f, 260f);
+        _movement = new VxSettingRow(Host, VxSetting.Choice("Movement", BotDifficultyProfile.MovementCvar,
+            "Bunnyhop speed and air-strafe mastery.", BotDifficultyProfile.MovementChoices), _ => { }, RefreshBotRows, 0f, 0f, 260f);
         _brain = new VxSettingRow(Host, BotBrainPage.BrainChoiceSetting(), _ => { }, RefreshBotRows, 0f, 0f, 320f);
         _model = new VxSettingRow(Host, BotBrainPage.ModelPickerSetting(Host), _ => { }, RefreshBotRows, 0f, 0f, 360f);
         BotBrainPage.EnsureCatalogLoaded();
         _policyRev = BotBrainPage.CatalogRevision;
         col.AddChild(_skill);
+        col.AddChild(Vx.Row(20f, _tactics, _weapon, _movement));
         col.AddChild(Vx.Row(28f, _brain, _model));
         col.AddChild(Vx.Gap(h: 18f));
 
@@ -111,6 +119,9 @@ public sealed partial class InstantActionPage : VxPage
     private void RefreshBotRows()
     {
         _skill.Refresh();
+        _tactics.Refresh();
+        _weapon.Refresh();
+        _movement.Refresh();
         _brain.Refresh();
         _model.Refresh();
     }

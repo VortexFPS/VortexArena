@@ -1381,4 +1381,47 @@ public sealed class Wave24RampPerceptionAndEarlySafetyTests
             gw.Shutdown();
         }
     }
+
+    [Fact]
+    public void LiveMultiBot_NeuralCadenceStaggering_Balances100BotsEvenlyAcross4Ticks_AndPreservesTrainingUnstaggered()
+    {
+        Cvars.Set("bot_neural_ticks_per_think", "4");
+        try
+        {
+            const float dt = 1f / 64f;
+            var field = typeof(BotBrain).GetField("_neuralTicksUntilThink",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+            Assert.NotNull(field);
+
+            // (1) Unstaggered (default / TrainingMode, staggerSlot == -1) ALWAYS resets to 0 regardless of time.
+            var trainingBrain = new BotBrain(new Player { Team = Teams.Red, Health = 100 });
+            foreach (int tick in new[] { 0, 1, 2, 3, 17, 123 })
+            {
+                trainingBrain.SetNeuralStaggerSlot(-1);
+                trainingBrain.ResetNeuralCadence(tick * dt, dt);
+                Assert.Equal(0, (int)field!.GetValue(trainingBrain)!);
+            }
+
+            // (2) Live multi-bot server (100 bots, slots 0..99) splits EXACTLY 25/25/25/25 across the 4 ticks
+            //     for ANY server tick (spawn bursts, map restarts, or simultaneous respawns).
+            foreach (int tick in new[] { 0, 1, 2, 3, 17, 123 })
+            {
+                var laneCounts = new int[4];
+                for (int slot = 0; slot < 100; slot++)
+                {
+                    var brain = new BotBrain(new Player { Team = Teams.Red, Health = 100 });
+                    brain.SetNeuralStaggerSlot(slot);
+                    brain.ResetNeuralCadence(tick * dt, dt);
+                    int wait = (int)field!.GetValue(brain)!;
+                    Assert.InRange(wait, 0, 3);
+                    laneCounts[wait]++;
+                }
+                Assert.Equal(new[] { 25, 25, 25, 25 }, laneCounts);
+            }
+        }
+        finally
+        {
+            Cvars.Set("bot_neural_ticks_per_think", "0");
+        }
+    }
 }

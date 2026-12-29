@@ -233,12 +233,19 @@ public sealed partial class NavDistanceField
 
     private static readonly ConditionalWeakTable<NavField, RouteCache> LiveCaches = new();
 
+    /// <summary>
+    /// When true, cache misses in <see cref="Request"/> build synchronously on the calling thread instead of
+    /// racing against the ThreadPool. Off in production; enabled by deterministic simulation tests.
+    /// </summary>
+    internal static bool SynchronousRequests;
+
     internal static Lease? Request(NavField field, Vector3 goal, Lease? previous)
     {
         if (!TryResolveCacheKey(field, goal, out int seed, out var stamp, out _)) return null;
         if (previous != null && previous.Seed == seed && previous.Stamp.Equals(stamp))
             return previous;
         var cache = LiveCaches.GetValue(field, static _ => new RouteCache());
+        Work? syncWork = null;
         lock (cache)
         {
             Work? oldest = null;
@@ -260,8 +267,17 @@ public sealed partial class NavDistanceField
             oldest.Stamp = stamp;
             oldest.LastUsed = ++cache.Clock;
             oldest.Busy = true;
-            if (!ThreadPool.UnsafeQueueUserWorkItem(oldest, preferLocal: false)) oldest.Busy = false;
-            return null;
+            if (SynchronousRequests)
+            {
+                syncWork = oldest;
+            }
+            else
+            {
+                if (!ThreadPool.UnsafeQueueUserWorkItem(oldest, preferLocal: false)) oldest.Busy = false;
+                return null;
+            }
         }
+        syncWork.Execute();
+        return syncWork.Result;
     }
 }

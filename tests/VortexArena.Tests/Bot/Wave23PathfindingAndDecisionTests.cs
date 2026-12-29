@@ -59,11 +59,13 @@ public sealed class Wave23PathfindingAndDecisionTests(ITestOutputHelper output)
     private void RunMatch(GameWorld world, CollisionWorld collision, bool generated, bool injectFailure, Action<BotBrain?>? observe)
     {
         const float dt = 1f / 64;
-        SpawnSystem.Reseed(23);
-        Prandom.Seed(23);
-        world.Boot("ctf");
+        bool prevSync = NavDistanceField.SynchronousRequests;
+        NavDistanceField.SynchronousRequests = true;
         try
         {
+            SpawnSystem.Reseed(23);
+            Prandom.Seed(23);
+            world.Boot("ctf");
             world.Simulation.TickSeconds = dt;
             world.RefreshZeroInput();
             world.Bots.SetBotSeed(23);
@@ -158,7 +160,11 @@ public sealed class Wave23PathfindingAndDecisionTests(ITestOutputHelper output)
             Assert.True(observe == null ? goals >= 0.95 * alive : goals > 0.99 * alive);
             Assert.True(longest * dt <= 0.5f);
         }
-        finally { world.Shutdown(); }
+        finally
+        {
+            NavDistanceField.SynchronousRequests = prevSync;
+            world.Shutdown();
+        }
     }
 
     private static CollisionWorld Floor()

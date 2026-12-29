@@ -1342,6 +1342,8 @@ public sealed partial class MenuStage : Node3D
         }
         if (src is not ShaderMaterial sm || sm.Shader is null)
             return null;
+        if (!forCharacter && StageShaders.IsTranslucentShaderCode(sm.Shader.Code))
+            return null;
         Texture2D? albedo = Tex(sm, "albedo_tex");
         if (albedo is null)
             return null;

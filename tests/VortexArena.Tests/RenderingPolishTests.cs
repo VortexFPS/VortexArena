@@ -128,6 +128,20 @@ public class RenderingPolishTests
         Assert.Contains("slot.AlphaCutoff", Game("menu", "stage", "MenuStage.cs"));
     }
 
+    [Fact]
+    public void Menu_backdrop_skips_relighting_translucent_glass_and_blended_shaders()
+    {
+        Assert.True(StageShaders.IsTranslucentShaderCode("shader_type spatial;\nrender_mode cull_disabled, blend_mix, depth_draw_never;"));
+        Assert.True(StageShaders.IsTranslucentShaderCode("shader_type spatial;\nrender_mode blend_add, unshaded;"));
+        Assert.True(StageShaders.IsTranslucentShaderCode("shader_type spatial;\nrender_mode blend_mul;"));
+        Assert.True(StageShaders.IsTranslucentShaderCode("shader_type spatial;\nrender_mode blend_mix;"));
+        Assert.False(StageShaders.IsTranslucentShaderCode(StageShaders.Surface));
+        Assert.False(StageShaders.IsTranslucentShaderCode(StageShaders.SurfaceCutout(true)));
+        Assert.False(StageShaders.IsTranslucentShaderCode("shader_type spatial;\nrender_mode cull_disabled, blend_mix, depth_draw_opaque;"));
+        Assert.False(StageShaders.IsTranslucentShaderCode("shader_type spatial;\nrender_mode blend_mix, depth_draw_always;"));
+        Assert.Contains("StageShaders.IsTranslucentShaderCode(sm.Shader.Code)", Game("menu", "stage", "MenuStage.cs"));
+    }
+
     // ---- glow sprites ----
 
     [Fact]

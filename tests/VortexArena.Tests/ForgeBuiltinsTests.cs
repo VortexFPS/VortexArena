@@ -203,6 +203,29 @@ public class ForgeBuiltinsTests
     }
 
     [Fact]
+    public void DistinctSheetsPaintSafelyInParallel()
+    {
+        using var files = Files();
+        var builtins = ForgeBuiltins.Attach(files, Flat)!;
+        string[] paths = new[]
+        {
+            builtins.Material("meridian", ForgeMesh.Armor),
+            builtins.Material("ranger", ForgeMesh.Armor),
+            builtins.Material("meridian", ForgeMesh.Garment),
+        }
+        .SelectMany(m => new[] { m + ".tga", m + "_norm.tga", m + "_orm.tga" })
+        .ToArray();
+
+        var results = new byte[paths.Length][];
+        System.Threading.Tasks.Parallel.For(0, paths.Length, i =>
+        {
+            results[i] = files.ReadBytes(paths[i]);
+        });
+        for (int i = 0; i < results.Length; i++)
+            Assert.True(results[i].Length >= 18 + 3, paths[i]);
+    }
+
+    [Fact]
     public void AnUnknownCharacterIsAMissingFile()
     {
         using var files = Files();

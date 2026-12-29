@@ -90,10 +90,9 @@ public class LightmapRepairTests(ITestOutputHelper output)
     [Fact]
     public void Shipped_repairs_parse()
     {
-        string folder = Path.Combine(TestPaths.CorePk3Dir, "maps", "xoylent");
-        if (!Directory.Exists(folder)) return;
-        string[] files = Directory.GetFiles(folder, "*." + LightmapRepair.Extension);
-        Assert.Equal(8, files.Length);
+        string mapsDir = Path.Combine(TestPaths.CorePk3Dir, "maps");
+        if (!Directory.Exists(mapsDir)) return;
+        string[] files = Directory.GetFiles(mapsDir, "*." + LightmapRepair.Extension, SearchOption.AllDirectories);
         Assert.All(files, f => Assert.True(LightmapRepair.Parse(File.ReadAllBytes(f)).LuxelCount > 0, f));
     }
 

@@ -359,6 +359,11 @@ public static class DpDynamicLightBuffer
         }
     }
 
+    private static int SafeSurfaceOverrideLimit(MeshInstance3D node) =>
+        node.Mesh is { } mesh && GodotObject.IsInstanceValid(mesh)
+            ? Math.Min(mesh.GetSurfaceCount(), node.GetSurfaceOverrideMaterialCount())
+            : 0;
+
     private static void ClearAllWorldCellOverrides()
     {
         lock (s_gate)
@@ -374,13 +379,24 @@ public static class DpDynamicLightBuffer
                 }
                 if (cell.Overridden)
                 {
+                    int limit = SafeSurfaceOverrideLimit(node);
                     for (int s = 0; s < cell.Surfaces.Length; s++)
-                        node.SetSurfaceOverrideMaterial(cell.Surfaces[s].SurfaceIndex, null);
+                    {
+                        int idx = cell.Surfaces[s].SurfaceIndex;
+                        if ((uint)idx < (uint)limit)
+                            node.SetSurfaceOverrideMaterial(idx, null);
+                    }
                     cell.Overridden = false;
                 }
             }
         }
     }
+
+    /// <summary>[T65] The hysteresis clock, in Stopwatch ticks: the capture clock under video capture (when a cell or the
+    /// whole map switches shader tier must not depend on render speed), the wall clock otherwise.</summary>
+    private static long NowTicks() => VortexArena.Common.Presentation.PresentationDeterminism.Active
+        ? (long)(VisualClock.Seconds * System.Diagnostics.Stopwatch.Frequency) // capture-audit: the capture clock (VisualClock) in ticks
+        : System.Diagnostics.Stopwatch.GetTimestamp(); // capture-audit: live play only
 
     private static void UpdateWorldCellOverrides(ReadOnlySpan<PackedLight> lights, int count)
     {
@@ -388,8 +404,8 @@ public static class DpDynamicLightBuffer
             return;
         if (count == 0 && s_overriddenCellCount == 0)
             return;
-        long now = System.Diagnostics.Stopwatch.GetTimestamp();
-        long holdTicks = System.Diagnostics.Stopwatch.Frequency / 4; // 0.25s per-cell hysteresis
+        long now = NowTicks();
+        long holdTicks = System.Diagnostics.Stopwatch.Frequency / 4; // 0.25s per-cell hysteresis // capture-audit: a tick scale, not a read
         lock (s_gate)
         {
             for (int i = s_worldCells.Count - 1; i >= 0; i--)
@@ -425,25 +441,43 @@ public static class DpDynamicLightBuffer
                     cell.LastTouchedTicks = now;
                     if (!cell.Overridden)
                     {
-                        cell.DlightOverrides ??= new ShaderMaterial?[cell.Surfaces.Length];
-                        for (int s = 0; s < cell.Surfaces.Length; s++)
+                        int limit = SafeSurfaceOverrideLimit(node);
+                        if (limit > 0)
                         {
-                            ShaderMaterial baseMat = cell.Surfaces[s].BaseMaterial;
-                            if (!GodotObject.IsInstanceValid(baseMat)) continue;
-                            ShaderMaterial? ov = cell.DlightOverrides[s];
-                            if (ov is null || !GodotObject.IsInstanceValid(ov))
-                                cell.DlightOverrides[s] = ov = GetOrCreateDlightCloneLocked(baseMat);
-                            if (ov is not null)
-                                node.SetSurfaceOverrideMaterial(cell.Surfaces[s].SurfaceIndex, ov);
+                            cell.DlightOverrides ??= new ShaderMaterial?[cell.Surfaces.Length];
+                            bool applied = false;
+                            for (int s = 0; s < cell.Surfaces.Length; s++)
+                            {
+                                int idx = cell.Surfaces[s].SurfaceIndex;
+                                if ((uint)idx >= (uint)limit) continue;
+                                ShaderMaterial baseMat = cell.Surfaces[s].BaseMaterial;
+                                if (!GodotObject.IsInstanceValid(baseMat)) continue;
+                                ShaderMaterial? ov = cell.DlightOverrides[s];
+                                if (ov is null || !GodotObject.IsInstanceValid(ov))
+                                    cell.DlightOverrides[s] = ov = GetOrCreateDlightCloneLocked(baseMat);
+                                if (ov is not null)
+                                {
+                                    node.SetSurfaceOverrideMaterial(idx, ov);
+                                    applied = true;
+                                }
+                            }
+                            if (applied)
+                            {
+                                cell.Overridden = true;
+                                s_overriddenCellCount++;
+                            }
                         }
-                        cell.Overridden = true;
-                        s_overriddenCellCount++;
                     }
                 }
                 else if (cell.Overridden && now - cell.LastTouchedTicks >= holdTicks)
                 {
+                    int limit = SafeSurfaceOverrideLimit(node);
                     for (int s = 0; s < cell.Surfaces.Length; s++)
-                        node.SetSurfaceOverrideMaterial(cell.Surfaces[s].SurfaceIndex, null);
+                    {
+                        int idx = cell.Surfaces[s].SurfaceIndex;
+                        if ((uint)idx < (uint)limit)
+                            node.SetSurfaceOverrideMaterial(idx, null);
+                    }
                     cell.Overridden = false;
                     s_overriddenCellCount = Math.Max(0, s_overriddenCellCount - 1);
                 }
@@ -519,9 +553,9 @@ public static class DpDynamicLightBuffer
         UpdateWorldCellOverrides(ReadOnlySpan<PackedLight>.Empty, 0);
         if (s_dlightsActive)
         {
-            long now = System.Diagnostics.Stopwatch.GetTimestamp();
+            long now = NowTicks();
             // 0.5 s hysteresis avoids shader swaps between rapid muzzle flashes/projectiles.
-            if (s_lastNonZeroTicks == 0 || now - s_lastNonZeroTicks >= System.Diagnostics.Stopwatch.Frequency / 2)
+            if (s_lastNonZeroTicks == 0 || now - s_lastNonZeroTicks >= System.Diagnostics.Stopwatch.Frequency / 2) // capture-audit: a tick scale, not a read
             {
                 s_dlightsActive = false;
                 ApplyTierIfChanged();
@@ -543,7 +577,7 @@ public static class DpDynamicLightBuffer
             Clear();
             return;
         }
-        s_lastNonZeroTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+        s_lastNonZeroTicks = NowTicks();
         if (!s_dlightsActive)
         {
             s_dlightsActive = true;

@@ -84,6 +84,20 @@ public static class PMAccelerate
         float accel, float accelqw, float stretchfactor, float sidefric, float speedlimit,
         bool gameplayfixQ2AirAccelerate = false)
     {
+        player.Velocity = AcceleratePure(
+            player.Velocity, dt, wishdir, wishspeed, wishspeed0,
+            accel, accelqw, stretchfactor, sidefric, speedlimit, gameplayfixQ2AirAccelerate);
+    }
+
+    /// <summary>
+    /// Pure value-returning form of <see cref="Accelerate"/> (Wave 15 F4): executes the exact same
+    /// float arithmetic in the exact same order without mutating an <see cref="Entity"/>.
+    /// </summary>
+    public static Vector3 AcceleratePure(
+        Vector3 vel, float dt, Vector3 wishdir, float wishspeed, float wishspeed0,
+        float accel, float accelqw, float stretchfactor, float sidefric, float speedlimit,
+        bool gameplayfixQ2AirAccelerate = false)
+    {
         float speedclamp = stretchfactor > 0f ? stretchfactor
             : accelqw < 0f ? 1f   // full clamping, no stretch
             : -1f;                // no clamping
@@ -93,7 +107,6 @@ public static class PMAccelerate
         if (gameplayfixQ2AirAccelerate)
             wishspeed0 = wishspeed; // don't need to emulate this Q1 bug
 
-        Vector3 vel = player.Velocity;
         float vel_straight = QMath.Dot(vel, wishdir);
         float vel_z = vel.Z;
         Vector3 vel_xy = Vec2(vel);
@@ -142,7 +155,7 @@ public static class PMAccelerate
             }
         }
 
-        player.Velocity = vel_xy + vel_z * new Vector3(0f, 0f, 1f);
+        return vel_xy + vel_z * new Vector3(0f, 0f, 1f);
     }
 
     /// <summary>
@@ -152,10 +165,16 @@ public static class PMAccelerate
     /// </summary>
     public static void AirAccelerate(Entity player, in MovementParameters mp, float dt, Vector3 wishdir, float wishspeed)
     {
-        if (wishspeed == 0f)
-            return;
+        player.Velocity = AirAcceleratePure(player.Velocity, in mp, dt, wishdir, wishspeed);
+    }
 
-        Vector3 curvel = player.Velocity;
+    /// <summary>Pure value-returning form of <see cref="AirAccelerate"/> (Wave 15 F4).</summary>
+    public static Vector3 AirAcceleratePure(Vector3 velocity, in MovementParameters mp, float dt, Vector3 wishdir, float wishspeed)
+    {
+        if (wishspeed == 0f)
+            return velocity;
+
+        Vector3 curvel = velocity;
         curvel.Z = 0f;
         float curspeed = curvel.Length();
 
@@ -183,7 +202,7 @@ public static class PMAccelerate
                 acceldir -= (1f - mp.WarsowBunnyBackToSideRatio) * dot * curdir;
         }
 
-        player.Velocity += accelspeed * acceldir;
+        return velocity + accelspeed * acceldir;
     }
 
     /// <summary>
@@ -193,6 +212,12 @@ public static class PMAccelerate
     /// Mutates <c>player.Velocity</c>.
     /// </summary>
     public static void Aircontrol(Entity player, in MovementParameters mp, float dt, Vector3 moveValues, Vector3 wishdir, float wishspeed)
+    {
+        player.Velocity = AircontrolPure(player.Velocity, in mp, dt, moveValues, wishdir, wishspeed);
+    }
+
+    /// <summary>Pure value-returning form of <see cref="Aircontrol"/> (Wave 15 F4).</summary>
+    public static Vector3 AircontrolPure(Vector3 velocity, in MovementParameters mp, float dt, Vector3 moveValues, Vector3 wishdir, float wishspeed)
     {
         float movity = IsMoveInDirection(moveValues, 0f);
         if ((mp.AirControlFlags & (1 << 0)) != 0) // backwards
@@ -205,12 +230,12 @@ public static class PMAccelerate
 
         float k = 2f * movity - 1f;
         if (k <= 0f)
-            return;
+            return velocity;
         if ((mp.AirControlFlags & (1 << 2)) == 0) // crouching has an impact
             k *= QMath.Bound(0f, mp.MaxAirSpeed != 0f ? wishspeed / mp.MaxAirSpeed : 0f, 1f);
 
-        float zspeed = player.Velocity.Z;
-        Vector3 v = player.Velocity;
+        float zspeed = velocity.Z;
+        Vector3 v = velocity;
         v.Z = 0f;
         float xyspeed = v.Length();
         v = QMath.Normalize(v);
@@ -227,6 +252,6 @@ public static class PMAccelerate
 
         v *= xyspeed;
         v.Z = zspeed;
-        player.Velocity = v;
+        return v;
     }
 }

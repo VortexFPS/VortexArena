@@ -17,7 +17,7 @@ cl_allow_mods 1
 
 When you join a server that offers a mod:
 
-1. Vortex Arena displays a consent prompt showing the mod's title, author, description, and requested capabilities (`net`, `sound`) **before downloading anything**.
+1. Vortex Arena displays a consent prompt showing the mod's title, author, description, and requested capabilities (`net`, `sound`, `camera`, `replay_control`) **before downloading anything**.
 2. Approve or refuse with the prompt's function keys (`F1`–`F4`) or console commands:
    - `mod_allow [once|server|everywhere]`
    - `mod_deny [once|mod|server]`
@@ -40,6 +40,15 @@ mod_unload
 
 `mod_status` reports whether the mod is running or why the sandbox disabled it (trap, memory cap, or frame-budget overrun).
 
+### Camera and demo mods
+
+Two capabilities let a mod direct what you see. Both are presentation only: nothing a mod does with them reaches the server, a recording, or anyone else.
+
+- **`camera`** — the mod may move **your** camera, but only while you spectate, watch through a relay, or watch a demo. While you play, your view is your own: the request is refused. It can pick one of the game's camera directors (`freefly`, `follow`, `campath`) or place the camera itself. It never changes your `cl_camera_director`; when the mod stops, lets go, or the moment passes (you join the match), your own camera comes back.
+- **`replay_control`** — the mod may seek, pause, change the speed of, step and set timed triggers on a demo you play **on your own**. Never on a relay, a replay other people are watching, or a live match.
+
+A mod you load yourself with `mod_load` gets both (you chose the file). `mod_status` shows whether the mod holds the camera, how many demo triggers it has set, and how many requests it was refused. The `orbit-cam` template in `modding-sdk/csharp/templates/` is a small example.
+
 ---
 
 ## For Server Operators
@@ -58,7 +67,7 @@ Configure a server-offered mod via `server.cfg` or `--cvar` flags before the map
 | `sv_mod_packs` | Semicolon-separated paths to `.pk3` asset packs |
 | `sv_mod_id`, `sv_mod_version` | Short identifier (`[A-Za-z0-9._-]`) and version string |
 | `sv_mod_title`, `sv_mod_description`, `sv_mod_author` | Metadata shown to players on the consent prompt |
-| `sv_mod_capabilities` | Requested capabilities (`net`, `sound`) |
+| `sv_mod_capabilities` | Requested capabilities, space-separated: `net`, `sound`, `camera`, `replay_control` (see below) |
 | `sv_mod_required` | `1` disconnects clients who decline or fail to load the mod; `0` (default) lets them play without it. Not enforced on a listen host's own local client. |
 | `sv_mod_server_assembly` | Semicolon-separated paths of server mods (C# `.dll`), see [Server Mods](#server-mods-native-c). Works with or without a client mod |
 
@@ -142,6 +151,26 @@ public sealed class SmbMod : IVortexServerMod
 - **Messages** need a client mod that the same server offers (`sv_mod_module`, capability `net`). What it sends with `send_to_server` arrives in `OnClientMessage`; what the server mod sends arrives in its `mod_event`. Sending returns false until that player's client mod runs. Treat every payload as untrusted input.
 - **What clients see:** a client does not have the server mod's code. It shows no weapon for a mod weapon, and it predicts movement without the mod's physics changes, so the server corrects it.
 - **Unloading:** put into `OnUnload` whatever the server cannot know about, such as timers, threads and static events. Something left behind keeps the old assembly in memory.
+
+### Walking monsters
+
+Monsters using `MonsterAI.Move` automatically share the neural bots' map navigation field.
+Custom movement scripts such as SMBMod's can use `IMonsterNavigation` from
+`VortexArena.Common.Services` on the simulation thread.
+
+```csharp
+if (Api.Services is IMonsterNavigation nav &&
+    nav.WalkTarget(monster, goal.Origin, stepHeight: 18f) is { } waypoint)
+    direction = waypoint - monster.Origin;
+```
+
+Use the waypoint for steering only. Keep the actual goal for attack range, arrival and script triggers.
+Pass the monster's step limit in map units. Walking routes exclude jumps and special transit links.
+Keep local movement for flyers, swimmers and any frame where the service returns null, including
+while a route is being built or when the monster's body cannot fit the next step.
+
+With `bot_neural 0`, the first walking request loads the field without loading a bot policy.
+`bot_neural_bake 0` limits both systems to existing compatible `.navfield` files.
 
 ---
 

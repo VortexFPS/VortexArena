@@ -4,6 +4,7 @@ using System.Linq;
 using Godot;
 using VortexArena.Common.Gameplay;
 using VortexArena.Common.Menu;
+using VortexArena.Server.Bot;
 
 namespace VortexArena.Game.Menu.Vortex;
 
@@ -142,7 +143,10 @@ public sealed partial class HostPage : VxPage
 
         Step("Player slots", "menu_maxplayers", Range(1, CreateGameScreen.MenuMaxSlots, 1), "The most players the match will take, you and the bots included.");
         Step("Number of bots", "bot_number", Range(0, CreateGameScreen.MenuMaxSlots - 1, 1), "Bots leave to make room as players join.");
-        Step("Bot skill", "skill", CreateGameScreen.BotSkillNames.Select((s, i) => (s, i.ToString())), "How good the bots are.");
+        Step("Bot skill", "skill", CreateGameScreen.BotSkillNames.Select((s, i) => (s, i.ToString())), "Overall bot difficulty preset (used when per-axis settings are Auto).");
+        Step("Tactics", BotDifficultyProfile.TacticsCvar, BotDifficultyProfile.TacticsChoices, "Decision making, CTF roles, human role detection, and Duel item timing.");
+        Step("Weapon skill", BotDifficultyProfile.WeaponCvar, BotDifficultyProfile.WeaponChoices, "Aim precision, tracking speed, weapon selection, combos, and ammo tracking.");
+        Step("Movement", BotDifficultyProfile.MovementCvar, BotDifficultyProfile.MovementChoices, "Bunnyhop speed, strafejumping, and corner air-control.");
         Row(BotBrainPage.BrainChoiceSetting());
         Row(BotBrainPage.ModelPickerSetting(Host));
         BotBrainPage.EnsureCatalogLoaded();
@@ -440,7 +444,16 @@ public sealed partial class HostPage : VxPage
         {
             float cap = Vx.F(40), top = Size.Y - cap;
             Cover(Vx.MapThumb(Map), new Rect2(0f, 0f, Size.X, top), Hot || Selected ? Colors.White : new Color(0.86f, 0.86f, 0.86f));
-            Vx.Cut(GetCanvasItem(), new Rect2(0f, top, Size.X, cap), Selected ? Vx.Frost : Hot ? new Color("2b333e") : new Color("1b212a"), Vx.F(11));
+            var strip = new Rect2(0f, top, Size.X, cap);
+            if (Selected)
+            {
+                PickedBack(strip);
+                Vx.Outline(this, new Rect2(0f, 0f, Size.X, top), Vx.Blue, Vx.L(2));
+            }
+            else
+            {
+                Vx.Cut(GetCanvasItem(), strip, Hot ? new Color("2b333e") : new Color("1b212a"), Vx.F(11));
+            }
             float cy = top + cap * 0.5f;
             Put(Vx.F(12), cy, _title, Vx.Face.Semi, 19f, null, Size.X - Vx.F(12 + 48));
             Tick(Size.X - Vx.F(36), cy, _page._list.Contains(Map));

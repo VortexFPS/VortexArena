@@ -330,6 +330,64 @@ public static class Jumppads
     }
 
     /// <summary>
+    /// Pure launch-velocity computation matching <see cref="JumppadPush"/> for both <c>trigger_push</c> and
+    /// <c>trigger_push_velocity</c> without mutating any entity or world state. Shared by navigation validation
+    /// so <c>NavDistanceField.RegisterWarps</c> tests the exact physical velocity applied at runtime.
+    /// </summary>
+    public static bool TryComputeLaunchVelocity(
+        Entity self,
+        Vector3 toucherOrigin,
+        Vector3 toucherVelocity,
+        float toucherGravity,
+        Entity? target,
+        bool isVelocityPad,
+        bool alreadyPushed,
+        out Vector3 velocity,
+        float? gravityOverride = null)
+    {
+        velocity = Vector3.Zero;
+        if (self.IsFreed || self.Active == MapMover.ActiveNot)
+            return false;
+
+        Vector3 org = (self.SpawnFlags & PushStatic) != 0
+            ? (self.AbsMin + self.AbsMax) * 0.5f
+            : toucherOrigin;
+
+        Entity? dest = target ?? (self.Enemy is { IsFreed: false } ? self.Enemy : null);
+        if (dest is null && !string.IsNullOrEmpty(self.Target))
+        {
+            if (Api.Services is not null)
+            {
+                foreach (Entity d in MapMover.FindByTargetName(self.Target))
+                {
+                    if (!d.IsFreed) { dest = d; break; }
+                }
+            }
+            if (dest is null)
+                return false;
+        }
+
+        if (dest is not null)
+        {
+            Vector3 torg = dest.Origin + (dest.Mins + dest.Maxs) * 0.5f;
+            velocity = isVelocityPad
+                ? CalculateVelocityPad(self.SpawnFlags, org, torg, self.Speed, self.Count,
+                    toucherVelocity, toucherGravity, alreadyPushed, gravityOverride)
+                : CalculateVelocity(org, torg, self.Height, toucherGravity, gravityOverride);
+            return true;
+        }
+
+        if (!isVelocityPad)
+        {
+            // No target: straight movedir push (already scaled by speed*10 / speed in PushSetup/TargetPushSetup).
+            velocity = self.MoveDir;
+            return velocity.LengthSquared() > 1e-4f;
+        }
+
+        return false; // velocity pad with no target is inert in QC
+    }
+
+    /// <summary>
     /// Port of <c>trigger_push_velocity_calculatevelocity</c> (jumppads.qc): combine an XY and a Z velocity,
     /// each either set from the player's own facing (<paramref name="speed"/>/<paramref name="count"/>) or
     /// from the ballistic solution toward <paramref name="tgt"/>, optionally added to the current velocity,
@@ -337,22 +395,29 @@ public static class Jumppads
     /// </summary>
     private static Vector3 CalculateVelocityPad(Entity self, Vector3 org, Entity tgt, float speed, float count, Entity pushed, bool alreadyPushed)
     {
-        int sf = self.SpawnFlags;
-        bool playerDirXy = (sf & PvPlayerDirXy) != 0, addXy = (sf & PvAddXy) != 0;
-        bool playerDirZ = (sf & PvPlayerDirZ) != 0, addZ = (sf & PvAddZ) != 0;
-        bool bidirXy = (sf & PvBidirectionalXy) != 0, bidirZ = (sf & PvBidirectionalZ) != 0;
-        bool clampNeg = (sf & PvClampNegativeAdds) != 0;
+        Vector3 torg = tgt.Origin + (tgt.Mins + tgt.Maxs) * 0.5f;
+        return CalculateVelocityPad(self.SpawnFlags, org, torg, speed, count, pushed.Velocity, pushed.Gravity, alreadyPushed);
+    }
 
-        Vector3 flatVel = new(pushed.Velocity.X, pushed.Velocity.Y, 0f);
+    /// <summary>Pure <c>trigger_push_velocity_calculatevelocity</c> solver shared with navigation validation.</summary>
+    public static Vector3 CalculateVelocityPad(int spawnFlags, Vector3 org, Vector3 torg, float speed, float count,
+        Vector3 pushedVelocity, float pushedGravity, bool alreadyPushed, float? gravityOverride = null)
+    {
+        bool playerDirXy = (spawnFlags & PvPlayerDirXy) != 0, addXy = (spawnFlags & PvAddXy) != 0;
+        bool playerDirZ = (spawnFlags & PvPlayerDirZ) != 0, addZ = (spawnFlags & PvAddZ) != 0;
+        bool bidirXy = (spawnFlags & PvBidirectionalXy) != 0, bidirZ = (spawnFlags & PvBidirectionalZ) != 0;
+        bool clampNeg = (spawnFlags & PvClampNegativeAdds) != 0;
+
+        Vector3 flatVel = new(pushedVelocity.X, pushedVelocity.Y, 0f);
         Vector3 sdir = QMath.Normalize(flatVel);
-        float zdir = pushed.Velocity.Z;
+        float zdir = pushedVelocity.Z;
         if (zdir != 0f) zdir = MathF.Sign(zdir);
 
         Vector3 vsTgt = Vector3.Zero;
         float vzTgt = 0f;
         if (!playerDirXy || !playerDirZ)
         {
-            Vector3 velTgt = CalculateVelocity(org, tgt, 0f, pushed); // ht=0 ballistic
+            Vector3 velTgt = CalculateVelocity(org, torg, 0f, pushedGravity, gravityOverride); // ht=0 ballistic
             vsTgt = new Vector3(velTgt.X, velTgt.Y, 0f);
             vzTgt = velTgt.Z;
 
@@ -367,7 +432,7 @@ public static class Jumppads
 
         if (addXy)
         {
-            Vector3 vsAdd = new(pushed.Velocity.X, pushed.Velocity.Y, 0f);
+            Vector3 vsAdd = new(pushedVelocity.X, pushedVelocity.Y, 0f);
             if (alreadyPushed) vs = vsAdd;
             else
             {
@@ -379,7 +444,7 @@ public static class Jumppads
 
         if (addZ)
         {
-            float vzAdd = pushed.Velocity.Z;
+            float vzAdd = pushedVelocity.Z;
             if (alreadyPushed) vz = vzAdd;
             else
             {
@@ -399,12 +464,15 @@ public static class Jumppads
     /// and target; sign selects whether the apex is inside or outside the trajectory).
     /// </summary>
     public static Vector3 CalculateVelocity(Vector3 org, Entity tgt, float ht, Entity pushedEntity)
-    {
-        Vector3 torg = tgt.Origin + (tgt.Mins + tgt.Maxs) * 0.5f;
+        => CalculateVelocity(org, tgt.Origin + (tgt.Mins + tgt.Maxs) * 0.5f, ht, pushedEntity.Gravity);
 
-        float grav = Gravity();
-        if (pushedEntity.Gravity != 0f)
-            grav *= pushedEntity.Gravity;
+    /// <summary>Pure <c>trigger_push_calculatevelocity</c> solver shared by runtime launches and nav validation.</summary>
+    public static Vector3 CalculateVelocity(Vector3 org, Vector3 torg, float ht, float entityGravity = 0f,
+        float? gravityOverride = null)
+    {
+        float grav = gravityOverride ?? Gravity();
+        if (entityGravity != 0f)
+            grav *= entityGravity;
 
         // Q3 has frametime-dependent gravity, but its trigger_push velocity calc doesn't account for it; QC
         // corrects for that so entities land where they would in Q3 @ gravity 800/125fps (jumppads.qc:48-49:

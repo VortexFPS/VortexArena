@@ -146,7 +146,7 @@ public partial class ConsoleInspector : Control
     public override void _Process(double delta)
     {
         using var _scope = Prof.Sample("console.inspector");
-        double now = Time.GetTicksUsec() / 1e6;
+        double now = Time.GetTicksUsec() / 1e6; // capture-audit: dev console inspector refresh cadence; console is closed during capture
         if (!_state.Tick(now))
             return;
         if (_state.Tab == ConsoleInspectorTab.Cvars)

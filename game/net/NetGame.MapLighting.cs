@@ -128,7 +128,7 @@ public partial class NetGame
                     _cancelLighting = null;
                     _lightingCapture = null;
                     _lightingJob = null;
-                    _snapshotAt = Godot.Time.GetTicksMsec() + 400;
+                    _snapshotAt = Godot.Time.GetTicksMsec() + 400; // capture-audit: map editor lighting debounce; editor-only
                 }
             }
             if (_lightingCapture is not null)
@@ -140,7 +140,7 @@ public partial class NetGame
                     LaunchMapLightingJob(doc, snap);
                 }
             }
-            else if (_snapshotAt != 0 && Godot.Time.GetTicksMsec() >= _snapshotAt)
+            else if (_snapshotAt != 0 && Godot.Time.GetTicksMsec() >= _snapshotAt) // capture-audit: map editor lighting debounce; editor-only
             {
                 StartMapLightingJob(doc);
             }
@@ -215,7 +215,7 @@ public partial class NetGame
                 }
             }
             if (!themeLit)
-                _snapshotAt = Godot.Time.GetTicksMsec() + 240;
+                _snapshotAt = Godot.Time.GetTicksMsec() + 240; // capture-audit: map-editor lighting preview debounce (never runs in capture)
             return;
         }
         ResetMapLighting();
@@ -252,7 +252,7 @@ public partial class NetGame
             }
         }
         // Coalesce a drag before serializing a potentially large editable map.
-        _snapshotAt = Godot.Time.GetTicksMsec() + 240;
+        _snapshotAt = Godot.Time.GetTicksMsec() + 240; // capture-audit: map editor lighting debounce; editor-only
     }
 
     // Original lighting is made again only when the mapper asks for it. A new sky turns the real-time sun at once.

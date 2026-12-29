@@ -129,7 +129,7 @@ internal sealed partial class WeatherSound : Node
         // Single drops close by, on top of the even hiss.
         for (int c = 0; c < 2; c++)
         {
-            var r = new Random(seed * 100 + c);
+            var r = new Random(seed * 100 + c); // capture-audit: deterministically seeded PRNG for procedural weather audio
             float[] a = both[c];
             for (int i = 0; i < seconds * dropsPerSecond / 10; i++)
             {
@@ -147,7 +147,7 @@ internal sealed partial class WeatherSound : Node
         float[][] both = [new float[(int)(seconds * Rate)], new float[(int)(seconds * Rate)]];
         for (int c = 0; c < 2; c++)
         {
-            var r = new Random(seed * 100 + c);
+            var r = new Random(seed * 100 + c); // capture-audit: deterministically seeded PRNG for procedural weather audio
             float[] a = both[c];
             for (int i = 0; i < seconds * 260; i++)
             {
@@ -181,14 +181,14 @@ internal sealed partial class WeatherSound : Node
     {
         int n = (int)(seconds * Rate);
         float[][] both = [new float[n], new float[n]];
-        var shared = new Random(seed);
+        var shared = new Random(seed); // capture-audit: deterministically seeded PRNG for procedural weather audio
         // A roll is a handful of claps that arrive one after another from along the bolt.
         var claps = new (float At, float Loud, float Fade)[7];
         for (int i = 0; i < claps.Length; i++)
             claps[i] = (i == 0 ? 0.02f : shared.NextSingle() * seconds * 0.5f, i == 0 ? 1f : 0.25f + shared.NextSingle() * 0.5f, 0.9f + shared.NextSingle() * 1.6f);
         for (int c = 0; c < 2; c++)
         {
-            var r = new Random(seed * 50 + c);
+            var r = new Random(seed * 50 + c); // capture-audit: deterministically seeded PRNG for procedural weather audio
             float brown = 0f, mid = 0f, slow = 0f;
             for (int i = 0; i < n; i++)
             {
@@ -217,7 +217,7 @@ internal sealed partial class WeatherSound : Node
         var both = new float[2][];
         for (int c = 0; c < 2; c++)
         {
-            Func<float, float> next = make(new Random(seed * 10 + c), c);
+            Func<float, float> next = make(new Random(seed * 10 + c), c); // capture-audit: deterministically seeded PRNG for procedural weather audio
             for (int i = 0; i < Rate / 2; i++)
                 next(0f);
             float[] a = new float[n];

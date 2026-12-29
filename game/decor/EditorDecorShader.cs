@@ -102,6 +102,7 @@ public static partial class EditorDecorShader
     public static readonly StringName NormalStrengthParam = "normal_strength";
     public static readonly StringName GlowTexParam = "glow_tex";
     public static readonly StringName GlowEnergyParam = "glow_energy";
+    public static readonly StringName UnlitAmbientFloorParam = "unlit_ambient_floor";
 
     // ---- Blend mask & triplanar parameters ---------------------------------------------------
 
@@ -222,7 +223,7 @@ public static partial class EditorDecorShader
     private static Shader Shared(ref Shader? field, string code)
     {
         if (Volatile.Read(ref field) is { } shader) return shader;
-        shader = new Shader { Code = code };
+        shader = new Shader { Code = VortexArena.Common.Presentation.CaptureShaderTime.Apply(code) };
         return Interlocked.CompareExchange(ref field, shader, null) ?? shader;
     }
 
@@ -645,7 +646,12 @@ public static partial class EditorDecorShader
         ROUGHNESS = 0.29;
         SPECULAR = 0.47;
     }
-    if (decor_map_lighting && overlay_mode == 0 && dp_framebuffer > 0.5 && !OUTPUT_IS_SRGB) {
+    if (unlit_ambient_floor > 0.0 && overlay_mode == 0) {
+        float u_hemi = mix(0.76, 1.05, clamp(wn.y * 0.5 + 0.5, 0.0, 1.0));
+        float u_key = 0.86 + 0.18 * clamp(dot(wn, normalize(vec3(0.42, 0.78, 0.46))), -1.0, 1.0);
+        glow += final_albedo * clamp(unlit_ambient_floor, 0.0, 1.5) * u_hemi * u_key;
+    }
+    if ((decor_map_lighting || unlit_ambient_floor > 0.0) && overlay_mode == 0 && dp_framebuffer > 0.5 && !OUTPUT_IS_SRGB) {
         ALBEDO = dp_display(ALBEDO);
         glow = dp_display(glow);
     }
@@ -909,6 +915,7 @@ uniform sampler2D normal_tex : hint_normal;
 uniform float normal_strength = 0.0;
 uniform sampler2D glow_tex : source_color, hint_default_black;
 uniform float glow_energy = 0.0;
+uniform float unlit_ambient_floor = 0.0;
 uniform sampler2D decor_lighting_tex : hint_default_black, filter_linear, repeat_disable;
 uniform sampler2D gloss_tex : hint_default_black, filter_linear_mipmap_anisotropic, repeat_enable;
 uniform sampler2D finish_tex : source_color, hint_default_black, filter_linear_mipmap_anisotropic;

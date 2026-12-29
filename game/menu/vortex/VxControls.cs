@@ -120,6 +120,13 @@ public partial class VxItem : Control
         VxPaint.Picked(this, Box);
     }
 
+    /// <summary>The dark ground of a picked region (such as a tile caption strip). Keeps <see cref="Text"/> and <see cref="Dim"/> bright.</summary>
+    public void PickedBack(Rect2 box)
+    {
+        _darkPick = true;
+        VxPaint.Picked(this, box);
+    }
+
     /// <summary>A list row's background: dark with the accent when selected, a light wash under the pointer, a hairline below.</summary>
     public void RowBack(bool line = true)
     {

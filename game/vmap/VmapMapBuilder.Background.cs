@@ -625,6 +625,8 @@ public static partial class VmapMapBuilder
             _mapLighting = _lightingPath != LightingPath.Legacy;
             _enhancedLighting = _lightingPath == LightingPath.Enhanced;
             _displayFill = false;
+            UnbakedAmbientFallback = false;
+            UnbakedAmbientFloor = DefaultUnbakedAmbientFloor;
         }
     }
 

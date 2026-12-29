@@ -116,7 +116,10 @@ public static class GoreShaders
                 v_world = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
                 vec3 across = cross(MODEL_MATRIX[0].xyz, MODEL_MATRIX[1].xyz);
                 v_normal = across / max(length(across), 1e-9);
-                gore_light(v_world + v_normal * 8.0, v_normal, v_light, v_to_light);
+                vec3 lit, to_light;
+                gore_light(v_world + v_normal * 8.0, v_normal, lit, to_light);
+                v_light = lit;
+                v_to_light = to_light;
             }
         }
 
@@ -198,7 +201,10 @@ public static class GoreShaders
             v_at = VERTEX;
             v_world = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
             v_normal = normalize(mat3(MODEL_MATRIX) * NORMAL);
-            gore_light(v_world, v_normal, v_light, v_to_light);
+            vec3 lit, to_light;
+            gore_light(v_world, v_normal, lit, to_light);
+            v_light = lit;
+            v_to_light = to_light;
             vec4 view = MODELVIEW_MATRIX * vec4(VERTEX, 1.0);
             float dist = max(length(view.xyz), 0.5);
             view.xyz *= 1.0 - min((0.02 + 0.0006 * dist) / dist, 0.05);

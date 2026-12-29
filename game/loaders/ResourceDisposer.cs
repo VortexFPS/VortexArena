@@ -150,14 +150,19 @@ internal static class ResourceDisposer
     {
         if (r is null || !GodotObject.IsInstanceValid(r))
             return;
-        if (WorldMegaBatch.IsDummyArray(r) || (assets is not null && assets.IsSharedSingleton(r)))
+        if (WorldMegaBatch.IsDummyArray(r)
+            || (assets is not null && (assets.IsSharedSingleton(r) || assets.OwnsCachedTexture(r))))
             return;
         into.Add(r);
     }
 
     internal static void AddMesh(HashSet<Resource> into, Mesh? mesh)
     {
-        if (mesh is null || !GodotObject.IsInstanceValid(mesh) || PlayerModel.IsPlaceholder(mesh))
+        if (mesh is null || !GodotObject.IsInstanceValid(mesh)
+            || PlayerModel.IsPlaceholder(mesh)
+            || SpriteModel.IsShared(mesh)
+            || VortexArena.Game.Client.Particles.DecalSplats.IsShared(mesh)
+            || WearCache.Owns(mesh))
             return;
         if (!into.Add(mesh))
             return;
@@ -168,7 +173,11 @@ internal static class ResourceDisposer
 
     internal static void Add(HashSet<Resource> into, Resource? r)
     {
-        if (r is null || r is Shader || !GodotObject.IsInstanceValid(r) || PlayerModel.IsPlaceholder(r))
+        if (r is null || r is Shader || !GodotObject.IsInstanceValid(r)
+            || PlayerModel.IsPlaceholder(r)
+            || SpriteModel.IsShared(r)
+            || VortexArena.Game.Client.Particles.DecalSplats.IsShared(r)
+            || WearCache.Owns(r))
             return;
         into.Add(r);
     }
@@ -224,7 +233,7 @@ internal static class ResourceDisposer
         List<Resource> ordered = OrderOwnerFirst(all);
         all.Clear();
         int count = 0;
-        ulong deadline = Time.GetTicksMsec() + budgetMsPerFrame;
+        ulong deadline = Time.GetTicksMsec() + budgetMsPerFrame; // capture-audit: async disposal frame-time budget; never changes captured frame output
         for (int i = 0; i < ordered.Count; i++)
         {
             Resource r = ordered[i];
@@ -232,10 +241,10 @@ internal static class ResourceDisposer
                 continue;
             r.Dispose();
             count++;
-            if (Time.GetTicksMsec() < deadline || !GodotObject.IsInstanceValid(tree))
+            if (Time.GetTicksMsec() < deadline || !GodotObject.IsInstanceValid(tree)) // capture-audit: async disposal frame-time budget; never changes captured frame output
                 continue;
             await tree.ToSignal(tree, SceneTree.SignalName.ProcessFrame);
-            deadline = Time.GetTicksMsec() + budgetMsPerFrame;
+            deadline = Time.GetTicksMsec() + budgetMsPerFrame; // capture-audit: async disposal frame-time budget; never changes captured frame output
         }
         onDone?.Invoke(count);
         return count;

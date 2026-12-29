@@ -80,6 +80,14 @@ public static class CourseGenerator
         /// with calibrated smoothness and dwell rewards.
         /// </summary>
         ArrivalHold = 12,
+        PathfindingGauntlet = 13,
+        ObjectiveChoice = 14,
+        /// <summary>Timed full flag round trips on reachable real maps with physics-tick camera scoring.</summary>
+        FastCaptureAndCamera = 15,
+        SpeedCorridor = 16,
+        BlasterHighClimb = 17,
+        DevastatorVoidSave = 18,
+        CrylinkSpeedPull = 19,
     }
 
     /// <summary>An explicit seamless-portal endpoint spawned after the generated world's normal entities.</summary>
@@ -119,6 +127,12 @@ public static class CourseGenerator
 
         /// <summary>Exact per-lane world AABB bounds (brushes, entities, warpzones) paired 1:1 with <see cref="LaneSpawns"/>.</summary>
         public List<(Vector3 Mins, Vector3 Maxs)> LaneBounds = new();
+
+        /// <summary>True when generated as a Wave 15 dedicated speed drill fixture (<c>bot_neural_speed_drills=1</c>).</summary>
+        public bool IsSpeedDrill;
+
+        /// <summary>Validated reference completion time (seconds) for speed-drill reward shaping (0 when unset).</summary>
+        public float ValidatedReferenceTime;
     }
 
     private const float FloorTop = 0f;
@@ -131,6 +145,8 @@ public static class CourseGenerator
         var rng = new Random(seed);
         return stage switch
         {
+            >= Stage.SpeedCorridor and <= Stage.CrylinkSpeedPull => GenerateIsolated(stage, seed, 1),
+            Stage.PathfindingGauntlet or Stage.ObjectiveChoice => Gauntlet(stage, rng),
             Stage.Flat => Flat(rng),
             Stage.Corridor => Corridor(rng),
             Stage.Terrain => Terrain(rng),
@@ -143,6 +159,102 @@ public static class CourseGenerator
     }
 
     /// <summary>
+    /// Wave 15 dedicated generated speed drill fixtures for designated S1/S2 hosts (<c>bot_neural_speed_drills=1</c>):
+    /// deterministic 6,144 and 8,192 qu straight runways (clear widths 768 and 1,024 qu, mirrored headings, ordinary
+    /// floor material) and gentle-bend corridors with validated turn signs.
+    /// </summary>
+    public static Course GenerateSpeedDrill(Stage stage, int seed)
+    {
+        var rng = new Random(seed);
+        bool gentleBend = stage == Stage.Corridor && rng.Next(2) == 1;
+        return gentleBend ? SpeedDrillGentleBendCorridor(rng) : SpeedDrillStraightRunway(rng);
+    }
+
+    private static Course SpeedDrillStraightRunway(Random rng)
+    {
+        var c = new Course { IsSpeedDrill = true };
+        var world = new CollisionWorld();
+
+        float length = rng.Next(2) == 0 ? 6144f : 8192f;
+        float width = rng.Next(2) == 0 ? 768f : 1024f;
+        float halfW = width * 0.5f;
+        int rotation = rng.Next(4); // mirrored headings: +X, +Y, -X, -Y
+
+        float x0, y0, x1, y1;
+        Vector3 spawn, target;
+        switch (rotation)
+        {
+            case 0: // +X
+                x0 = 0f; x1 = length; y0 = -halfW; y1 = halfW;
+                spawn = new Vector3(256f, 0f, FloorTop + 26f);
+                target = new Vector3(length - 256f, 0f, FloorTop + 26f);
+                break;
+            case 1: // -X
+                x0 = -length; x1 = 0f; y0 = -halfW; y1 = halfW;
+                spawn = new Vector3(-256f, 0f, FloorTop + 26f);
+                target = new Vector3(-length + 256f, 0f, FloorTop + 26f);
+                break;
+            case 2: // +Y
+                x0 = -halfW; x1 = halfW; y0 = 0f; y1 = length;
+                spawn = new Vector3(0f, 256f, FloorTop + 26f);
+                target = new Vector3(0f, length - 256f, FloorTop + 26f);
+                break;
+            default: // -Y
+                x0 = -halfW; x1 = halfW; y0 = -length; y1 = 0f;
+                spawn = new Vector3(0f, -256f, FloorTop + 26f);
+                target = new Vector3(0f, -length + 256f, FloorTop + 26f);
+                break;
+        }
+
+        AddSlab(world, x0, y0, x1, y1, FloorTop);
+        AddPerimeter(world, x0, y0, x1, y1);
+        world.BuildGrid();
+        c.World = world;
+        c.Spawn = spawn;
+        c.Target = target;
+        c.ValidatedReferenceTime = (target - spawn).Length() / 480f;
+        return c;
+    }
+
+    private static Course SpeedDrillGentleBendCorridor(Random rng)
+    {
+        var c = new Course { IsSpeedDrill = true };
+        var world = new CollisionWorld();
+
+        float totalLength = rng.Next(2) == 0 ? 6144f : 8192f;
+        float width = rng.Next(2) == 0 ? 768f : 1024f;
+        int turnSign = rng.Next(2) == 0 ? 1 : -1; // mirrored left/right gentle bends
+        float heading = rng.Next(4) * (MathF.PI * 0.5f);
+
+        const int segments = 3;
+        float segLen = totalLength / segments;
+        float bendRad = turnSign * (14f * MathF.PI / 180f); // gentle 14-degree validated bend per joint (< 25 deg cap)
+
+        Vector3 cursor = new(0f, 0f, FloorTop);
+        Vector3 initDir = new(MathF.Cos(heading), MathF.Sin(heading), 0f);
+        c.Spawn = cursor + initDir * 192f + new Vector3(0f, 0f, 26f);
+
+        float walkedLength = 0f;
+        for (int i = 0; i < segments; i++)
+        {
+            if (i > 0)
+                heading += bendRad;
+            Vector3 dir = new(MathF.Cos(heading), MathF.Sin(heading), 0f);
+            Vector3 end = cursor + dir * segLen;
+            AddCorridorSegment(world, cursor, end, width);
+            walkedLength += segLen;
+            cursor = end;
+        }
+
+        Vector3 finalDir = new(MathF.Cos(heading), MathF.Sin(heading), 0f);
+        c.Target = cursor - finalDir * 192f + new Vector3(0f, 0f, 26f);
+        world.BuildGrid();
+        c.World = world;
+        c.ValidatedReferenceTime = MathF.Max(1f, walkedLength - 384f) / 460f;
+        return c;
+    }
+
+    /// <summary>
     /// Wave 7 F1: Generate <paramref name="laneCount"/> physically separated lanes on a single
     /// <see cref="CollisionWorld"/> so multi-agent training on generated stages (5, 7, 8) eliminates peer
     /// spawn overlap, body collisions, and rocket-blast cross-talk. When <paramref name="laneCount"/> is 1
@@ -150,7 +262,8 @@ public static class CourseGenerator
     /// </summary>
     public static Course GenerateIsolated(Stage stage, int seed, int laneCount)
     {
-        if (laneCount <= 1 || stage is not (Stage.WeaponGaps or Stage.Transits or Stage.TrickJumps))
+        bool advanced = stage is >= Stage.SpeedCorridor and <= Stage.CrylinkSpeedPull;
+        if (!advanced && (laneCount <= 1 || stage is not (Stage.WeaponGaps or Stage.Transits or Stage.TrickJumps or Stage.PathfindingGauntlet or Stage.ObjectiveChoice)))
         {
             Course single = Generate(stage, seed);
             single.LaneSpawns.Add(single.Spawn);
@@ -161,15 +274,19 @@ public static class CourseGenerator
 
         var combined = new Course();
         var world = new CollisionWorld();
-        int cols = (int)MathF.Ceiling(MathF.Sqrt(laneCount));
+        laneCount = Math.Max(laneCount, 1);
+        int cols = advanced ? 1 : (int)MathF.Ceiling(MathF.Sqrt(laneCount));
 
-        // Non-overlapping per-lane stride guaranteeing ZERO AABB overlap and >= 640 qu void clearance
+        // Advanced lanes are parallel, separated by more than the maximum jump edge.
+        // The older centered lanes retain >= 640 qu void clearance
         // between EVERY pair of centered lanes in both X and Y across all seeds and up to 24+ lanes:
         //   WeaponGaps max centered half-extent =  920 qu -> stride 2560 qu gives >= 720 qu clearance
         //   Transits   max centered half-extent = 1360 qu -> stride 3520 qu gives >= 800 qu clearance
         //   TrickJumps max centered half-extent = 1040 qu -> stride 2880 qu gives >= 800 qu clearance
         float stride = stage switch
         {
+            Stage.SpeedCorridor => Math.Abs(seed % 3) == 2 ? 3584 : 1024,
+            Stage.BlasterHighClimb or Stage.DevastatorVoidSave or Stage.CrylinkSpeedPull => 768,
             Stage.WeaponGaps => 2560f,
             Stage.Transits => 3520f,
             Stage.TrickJumps => 2880f,
@@ -191,6 +308,13 @@ public static class CourseGenerator
             Vector3 spawn, target;
             switch (stage)
             {
+                case >= Stage.SpeedCorridor and <= Stage.CrylinkSpeedPull:
+                    BuildAdvancedLane(world, stage, offset, seed, laneRng, out spawn, out target);
+                    break;
+                case Stage.PathfindingGauntlet:
+                case Stage.ObjectiveChoice:
+                    BuildGauntletLane(world, stage, laneRng, offset, out spawn, out target);
+                    break;
                 case Stage.WeaponGaps:
                     BuildWeaponGapsLane(world, combined, laneRng, offset, centerLane: true, addPit: false, out spawn, out target);
                     break;
@@ -242,21 +366,139 @@ public static class CourseGenerator
         return combined;
     }
 
+    private static void BuildAdvancedLane(CollisionWorld world, Stage stage, Vector3 offset, int seed,
+        Random rng, out Vector3 spawn, out Vector3 target)
+    {
+        float y = offset.Y;
+        spawn = new(0, y, 26);
+        if (stage == Stage.BlasterHighClimb)
+        {
+            // Cycle through the full band in 20-qu increments, starting at 240.
+            float height = 140 + 20 * ((Math.Abs(seed % 12) + 5) % 12);
+            AddSlab(world, -224, y - 160, 128, y + 160, 0);
+            AddSlab(world, 128, y - 160, 896, y + 160, height);
+            target = new(672, y, height + 26);
+            return;
+        }
+        if (stage == Stage.DevastatorVoidSave)
+        {
+            spawn.Z = 48;
+            AddSlab(world, 72, y - 192, 896, y + 192, 0);
+            target = new(640, y, 26);
+            return;
+        }
+        int shape = stage == Stage.CrylinkSpeedPull ? 0 : Math.Abs(seed % 3);
+        int length = stage == Stage.CrylinkSpeedPull ? 6144 : 4096 + 512 * rng.Next(5);
+        int half = stage == Stage.CrylinkSpeedPull ? 160 : rng.Next(5, 11) * 16;
+        target = new(length, y, 26);
+        if (shape == 0)
+        {
+            AddSlab(world, -192, y - half, length + 256, y + half, 0);
+            AddPerimeter(world, -192, y - half, length + 256, y + half);
+            return;
+        }
+        // Overlapping floor tiles with solid rails along each normal. The rounded
+        // right angle leaves room for an airborne turn at corridor speeds.
+        void Tile(float x, float dy, float angle)
+        {
+            AddSlab(world, x - half, y + dy - half, x + half, y + dy + half, 0);
+            for (int side = -1; side <= 1; side += 2)
+            {
+                float wx = x - side * (half + 24) * MathF.Sin(angle);
+                float wy = y + dy + side * (half + 24) * MathF.Cos(angle);
+                world.AddBrush(Brush.FromBox(new(wx - 24, wy - 24, 0), new(wx + 24, wy + 24, 512), SuperContents.Solid));
+            }
+        }
+        if (shape == 1)
+        {
+            for (int x = -128; x <= length + 192; x += 32)
+            {
+                float phase = 2 * MathF.PI * x / length;
+                Tile(x, 128 * MathF.Sin(phase), MathF.Atan(256 * MathF.PI / length * MathF.Cos(phase)));
+            }
+            return;
+        }
+        const int radius = 768;
+        int first = length - 1200 - 1920;
+        for (int x = first; x >= -128; x -= 32) Tile(x, 0, 0);
+        for (int i = 1; i < 48; i++)
+        {
+            float angle = i * MathF.PI / 96;
+            Tile(first + radius * MathF.Sin(angle), radius * (1 - MathF.Cos(angle)), angle);
+        }
+        for (int d = 0; d <= 2112; d += 32) Tile(first + radius, radius + d, MathF.PI / 2);
+        target = new(first + radius, y + radius + 1920, 26);
+    }
+
+    private static Course Gauntlet(Stage stage, Random rng)
+    {
+        var world = new CollisionWorld();
+        BuildGauntletLane(world, stage, rng, Vector3.Zero, out var spawn, out var target);
+        world.BuildGrid();
+        return new Course { World = world, Spawn = spawn, Target = target };
+    }
+
+    // Alternating doors force a detour. A short staircase reaches the objective.
+    // Stage 14 adds a closer point on a disconnected upper deck over the start.
+    private static void BuildGauntletLane(CollisionWorld world, Stage stage, Random rng, Vector3 o,
+        out Vector3 spawn, out Vector3 target)
+    {
+        int side = rng.Next(2) == 0 ? -1 : 1;
+        AddSlab(world, o.X - 960, o.Y - 384, o.X + 960, o.Y + 384, 0);
+        AddPerimeter(world, o.X - 960, o.Y - 384, o.X + 960, o.Y + 384);
+        for (int i = 0; i < 2; i++)
+        {
+            int x = -416 + 576 * i;
+            int y = (i == 0 ? side : -side) * 192;
+            world.AddBrush(Brush.FromBox(o + new Vector3(x, -384, 0), o + new Vector3(x + 48, y - 64, 256), SuperContents.Solid));
+            world.AddBrush(Brush.FromBox(o + new Vector3(x, y + 64, 0), o + new Vector3(x + 48, 384, 256), SuperContents.Solid));
+        }
+        for (int i = 0; i < 4; i++)
+            AddSlab(world, o.X + 384 + 64 * i, o.Y - 384, o.X + (i == 3 ? 960 : 448 + 64 * i), o.Y + 384, 16 * (i + 1));
+        if (stage == Stage.ObjectiveChoice)
+            AddSlab(world, o.X - 928, o.Y - 160, o.X - 544, o.Y + 160, 224);
+        spawn = o + new Vector3(-768, 0, 24);
+        target = o + new Vector3(800, -side * 128, 88);
+    }
+
     /// <summary>Stage 1: an open room. The only thing to learn is that moving toward the target pays.</summary>
     private static Course Flat(Random rng)
     {
         var c = new Course();
         var world = new CollisionWorld();
         float half = 768f + (float)rng.NextDouble() * 1024f;
+        const float wallMargin = 96f;
+        float innerHalf = half - wallMargin;
         AddSlab(world, -half, -half, half, half, FloorTop);
         AddPerimeter(world, -half, -half, half, half);
         world.BuildGrid();
         c.World = world;
-        c.Spawn = RandomPointIn(rng, -half + 96f, half - 96f, FloorTop);
-        c.Target = RandomPointIn(rng, -half + 96f, half - 96f, FloorTop);
-        // A target already underfoot teaches nothing; push it out to at least a few seconds of running.
+        c.Spawn = RandomPointIn(rng, -innerHalf, innerHalf, FloorTop);
+        c.Target = RandomPointIn(rng, -innerHalf, innerHalf, FloorTop);
+        // A target already underfoot teaches nothing; push it out to at least a few seconds of running,
+        // reflecting any axis that would cross the perimeter wall margin so Target always stays strictly
+        // inside [-innerHalf, +innerHalf]^2 (Wave 21 W21-A2).
         if ((c.Target - c.Spawn).Length() < 512f)
-            c.Target = c.Spawn + Vector3.Normalize(new Vector3(1f, 1f, 0f)) * MathF.Min(768f, half - 128f);
+        {
+            float dist = MathF.Min(768f, half - 128f);
+            Vector3 dir = c.Target - c.Spawn;
+            dir.Z = 0f;
+            if (dir.LengthSquared() < 1e-4f)
+                dir = new Vector3(c.Spawn.X >= 0f ? -1f : 1f, c.Spawn.Y >= 0f ? -1f : 1f, 0f);
+            dir = Vector3.Normalize(dir);
+
+            float dx = dir.X * dist;
+            float dy = dir.Y * dist;
+            if (c.Spawn.X + dx < -innerHalf || c.Spawn.X + dx > innerHalf)
+                dx = -dx;
+            if (c.Spawn.Y + dy < -innerHalf || c.Spawn.Y + dy > innerHalf)
+                dy = -dy;
+
+            c.Target = new Vector3(
+                Math.Clamp(c.Spawn.X + dx, -innerHalf, innerHalf),
+                Math.Clamp(c.Spawn.Y + dy, -innerHalf, innerHalf),
+                FloorTop + 26f);
+        }
         return c;
     }
 
@@ -420,6 +662,8 @@ public static class CourseGenerator
         return c;
     }
 
+    internal const float WeaponLaunchHalfExtent = 320f;
+
     private static void BuildWeaponGapsLane(CollisionWorld world, Course c, Random rng, Vector3 offset,
         bool centerLane, bool addPit, out Vector3 spawn, out Vector3 target)
     {
@@ -435,7 +679,7 @@ public static class CourseGenerator
             _ => Vector3.UnitX,
         };
 
-        const float startHalf = 320f;
+        const float startHalf = WeaponLaunchHalfExtent;
         bool wideGap = rng.Next(2) == 0;
         if (centerLane)
         {

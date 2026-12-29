@@ -182,6 +182,8 @@ public sealed class ServerModHost : IServerModContext
         return null;
     }
 
+    public string Bookmark(Player player) => _world.Commands.BookmarkFor(player);
+
     public string ServerCommand(string line) =>
         _world.Commands is { } commands
             ? commands.Execute(line).Output

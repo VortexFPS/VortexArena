@@ -1729,8 +1729,16 @@ public sealed class AssetSystem
             TagWorldTexture(vpath);
 
         lock (_textureCacheGate)
+        {
             if (_textureCache.TryGetValue(vpath, out Texture2D? cached))
-                return cached;
+            {
+                if (cached is null || GodotObject.IsInstanceValid(cached))
+                    return cached;
+                _textureCache.Remove(vpath);
+                if (_textureAliases.Remove(vpath, out ulong deadId, out bool isLast) && isLast)
+                    _texturesById.Remove(deadId);
+            }
+        }
 
         // The upload gate is taken HERE too, not only by the off-thread warm. It used to be the warm's
         // alone, which made "one upload in flight" true worker-vs-worker and false against the main thread —
@@ -1745,7 +1753,8 @@ public sealed class AssetSystem
         {
             lock (_textureCacheGate)
             {
-                if (_textureCache.TryGetValue(vpath, out Texture2D? raced))
+                if (_textureCache.TryGetValue(vpath, out Texture2D? raced)
+                    && (raced is null || GodotObject.IsInstanceValid(raced)))
                     return raced;
                 PublishTextureLocked(vpath, shortCircuitTex, IsSharedSingleton(shortCircuitTex) ? null : contentKey, generation);
             }
@@ -2362,10 +2371,10 @@ public sealed class AssetSystem
     /// <summary>Wait for any asynchronous DDS cache writes queued during load to finish hitting disk.</summary>
     public static void FlushPendingDdsSaves(int timeoutMs = 10_000)
     {
-        long deadline = System.Diagnostics.Stopwatch.GetTimestamp()
-            + timeoutMs * (System.Diagnostics.Stopwatch.Frequency / 1000L);
+        long deadline = System.Diagnostics.Stopwatch.GetTimestamp() // capture-audit: the DDS cache flush timeout at load, no frame depends on it
+            + timeoutMs * (System.Diagnostics.Stopwatch.Frequency / 1000L); // capture-audit: the DDS cache flush timeout at load, no frame depends on it
         while (System.Threading.Volatile.Read(ref _pendingDdsSaves) > 0
-               && System.Diagnostics.Stopwatch.GetTimestamp() < deadline)
+               && System.Diagnostics.Stopwatch.GetTimestamp() < deadline) // capture-audit: the DDS cache flush timeout at load, no frame depends on it
         {
             System.Threading.Thread.Sleep(5);
         }
@@ -2694,7 +2703,7 @@ public sealed class AssetSystem
         if (VortexArena.Game.Client.BackgroundAssetStreamer.IsShuttingDown)
             return null;
 
-        long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+        long t0 = System.Diagnostics.Stopwatch.GetTimestamp(); // capture-audit: BC7 texture compression telemetry counter
         try
         {
             using var _ = VortexArena.Common.Diagnostics.Prof.Sample("tex.compress");
@@ -2717,8 +2726,8 @@ public sealed class AssetSystem
                 return null;
             }
             System.Threading.Interlocked.Increment(ref _compressOk);
-            long t1 = System.Diagnostics.Stopwatch.GetTimestamp();
-            long micros = (t1 - t0) * 1_000_000L / System.Diagnostics.Stopwatch.Frequency;
+            long t1 = System.Diagnostics.Stopwatch.GetTimestamp(); // capture-audit: BC7 texture compression telemetry counter
+            long micros = (t1 - t0) * 1_000_000L / System.Diagnostics.Stopwatch.Frequency; // capture-audit: BC7 texture compression telemetry counter
             System.Threading.Interlocked.Add(ref _compressMicros, micros);
             if (VortexArena.Common.Diagnostics.Prof.IsMainThread)
                 System.Threading.Interlocked.Add(ref _compressMicrosMain, micros);
@@ -3086,12 +3095,12 @@ public sealed class AssetSystem
         }
         gate.Wait();
         bool shouldSaveDds = false;
-        long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+        long t0 = System.Diagnostics.Stopwatch.GetTimestamp(); // capture-audit: BC7 texture compression telemetry counter // capture-audit: texture-encode timing for the load report
         try { shouldSaveDds = MaybeCompressCore(vpath, image, cacheRoot); }
         finally
         {
-            long t1 = System.Diagnostics.Stopwatch.GetTimestamp();
-            long micros = (t1 - t0) * 1_000_000L / System.Diagnostics.Stopwatch.Frequency;
+            long t1 = System.Diagnostics.Stopwatch.GetTimestamp(); // capture-audit: texture-encode timing for the load report
+            long micros = (t1 - t0) * 1_000_000L / System.Diagnostics.Stopwatch.Frequency; // capture-audit: texture-encode timing for the load report
             System.Threading.Interlocked.Add(ref _compressMicros, micros);
             if (VortexArena.Common.Diagnostics.Prof.IsMainThread)
                 System.Threading.Interlocked.Add(ref _compressMicrosMain, micros);
@@ -3138,7 +3147,7 @@ public sealed class AssetSystem
         long first, last;
         lock (_compressWallGate) { first = _compressWallFirst; last = _compressWallLast; }
         double wallMs = first == 0 ? 0.0
-            : (last - first) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+            : (last - first) * 1000.0 / System.Diagnostics.Stopwatch.Frequency; // capture-audit: texture-encode timing for the load report
         string what = TextureCompression >= 2 ? "BC7/BPTC, high quality" : "S3TC/DXT, fast";
         string cache = _ddsSaved > 0
             ? $"; cached {_ddsSaved} to {Formats.Vfs.VirtualFileSystem.DdsCacheDir}/ - next launch skips this"
@@ -4437,6 +4446,18 @@ public sealed class AssetSystem
     /// <summary>True when <paramref name="r"/> is one of this <see cref="AssetSystem"/>'s process/instance-shared
     /// 1×1 fallback singletons (white/black/checkerboard/white-cube/fallback-material) and must not be disposed by
     /// per-map teardown.</summary>
+    /// <summary>True when <paramref name="r"/> is a texture currently tracked in this system's shared texture
+    /// cache (for example external <c>maps/&lt;name&gt;/lm_NNNN</c> lightmap pages). Per-map teardown must not dispose
+    /// cached textures directly — <see cref="ForgetUnreferencedTextures"/> evicts and disposes stale world textures
+    /// once no material or cache entry references them.</summary>
+    internal bool OwnsCachedTexture(Resource? r)
+    {
+        if (r is not Texture2D || !GodotObject.IsInstanceValid(r))
+            return false;
+        lock (_textureCacheGate)
+            return _texturesById.ContainsKey(r.GetInstanceId());
+    }
+
     internal bool IsSharedSingleton(Resource? r) =>
         r is not null && (ReferenceEquals(r, _whiteTexture) || ReferenceEquals(r, _blackTexture)
             || ReferenceEquals(r, _flatNormalTexture)

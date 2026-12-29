@@ -276,7 +276,7 @@ public static class DecorRuntimePolicy
         ArgumentNullException.ThrowIfNull(doc);
         ArgumentNullException.ThrowIfNull(catalog);
 
-        var sw = Stopwatch.StartNew();
+        var sw = Stopwatch.StartNew(); // capture-audit: elapsed time for the decoration report
         string mapLabel = !string.IsNullOrWhiteSpace(mapKey)
             ? mapKey.Trim()
             : (!string.IsNullOrWhiteSpace(doc.Manifest?.Name) ? doc.Manifest.Name : "<unnamed>");
@@ -786,7 +786,7 @@ public static class DecorHeadlessRunner
     {
         ArgumentNullException.ThrowIfNull(options);
 
-        var sw = Stopwatch.StartNew();
+        var sw = Stopwatch.StartNew(); // capture-audit: elapsed time for the headless report
         var warnings = new List<string>();
 
         // Resolve theme directories and load catalog.

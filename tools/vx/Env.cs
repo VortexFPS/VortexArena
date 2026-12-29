@@ -219,10 +219,16 @@ internal static class Env
     /// LOOSELY (<c>DONE.*savepack</c>): Godot colorises it, so there are ANSI escapes between the <c>]</c>
     /// and the word, and a too-strict pattern degrades silently into "hangs until the cap".</para>
     /// </summary>
-    internal static int ExecUntilDone(string exe, IEnumerable<string> args, string doneMarker,
-                                      int graceSeconds = 2, int capSeconds = 600, string? settleDir = null,
-                                      Action<string>? onLine = null,
-                                      IReadOnlyDictionary<string, string>? extraEnv = null)
+    internal readonly record struct ExecUntilDoneResult(
+        int ExitCode,
+        bool SawDoneMarker,
+        bool TimedOut,
+        bool SettleTimedOut);
+
+    internal static ExecUntilDoneResult ExecUntilDone(string exe, IEnumerable<string> args, string doneMarker,
+                                                      int graceSeconds = 2, int capSeconds = 900, string? settleDir = null,
+                                                      Action<string>? onLine = null,
+                                                      IReadOnlyDictionary<string, string>? extraEnv = null)
     {
         var psi = new ProcessStartInfo(exe)
         {
@@ -236,7 +242,11 @@ internal static class Env
             foreach ((string k, string v) in extraEnv) psi.Environment[k] = v;
 
         using Process? p = Process.Start(psi);
-        if (p is null) { Console.Error.WriteLine($"vx: could not start {exe}"); return 127; }
+        if (p is null)
+        {
+            Console.Error.WriteLine($"vx: could not start {exe}");
+            return new ExecUntilDoneResult(127, SawDoneMarker: false, TimedOut: false, SettleTimedOut: false);
+        }
 
         var done = new ManualResetEventSlim(false);
         var marker = new System.Text.RegularExpressions.Regex(doneMarker,
@@ -264,6 +274,8 @@ internal static class Env
             waited += 250;
         }
 
+        bool timedOut = false;
+        bool settleTimedOut = false;
         if (!p.HasExited)
         {
             if (done.IsSet)
@@ -280,6 +292,7 @@ internal static class Env
                     var settle = System.Diagnostics.Stopwatch.StartNew();
                     long last = DirNewestWriteTicks(settleDir);
                     int stableMs = 0;
+                    bool settled = false;
                     while (settle.Elapsed.TotalSeconds < 120 && !p.HasExited)
                     {
                         Thread.Sleep(500);
@@ -288,7 +301,11 @@ internal static class Env
                         if (!tmpLeft && now == last)
                         {
                             stableMs += 500;
-                            if (stableMs >= graceSeconds * 1000) break;
+                            if (stableMs >= graceSeconds * 1000)
+                            {
+                                settled = true;
+                                break;
+                            }
                         }
                         else
                         {
@@ -296,16 +313,26 @@ internal static class Env
                             last = now;
                         }
                     }
+                    if (!settled && !p.HasExited)
+                        settleTimedOut = true;
                 }
                 else
                 {
                     Thread.Sleep(graceSeconds * 1000);
                 }
             }
+            else
+            {
+                timedOut = true;
+            }
             try { p.Kill(entireProcessTree: true); } catch { /* raced us to the exit */ }
         }
         p.WaitForExit(10_000);
-        return p.HasExited ? p.ExitCode : -1;
+        return new ExecUntilDoneResult(
+            ExitCode: p.HasExited ? p.ExitCode : -1,
+            SawDoneMarker: done.IsSet,
+            TimedOut: timedOut,
+            SettleTimedOut: settleTimedOut);
     }
 
     /// <summary>Newest LastWriteTimeUtc (ticks) across every file under <paramref name="dir"/> — the

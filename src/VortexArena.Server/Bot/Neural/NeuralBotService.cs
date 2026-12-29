@@ -98,7 +98,7 @@ public sealed class NeuralBotService
     /// Load or bake everything for a map. Returns immediately; a bake that has to run happens on the thread
     /// pool and publishes the complete <see cref="Field"/> when it lands.
     /// </summary>
-    public void BeginMap(string mapName, CollisionWorld world, IReadOnlyList<Entity> entities, string weightsPath,
+    public void BeginMap(string mapName, CollisionWorld world, IReadOnlyList<Entity> entities, string? weightsPath,
         bool allowBake = true, IReadOnlyList<Warpzone>? warpzones = null)
     {
         CancelBake();
@@ -111,7 +111,7 @@ public sealed class NeuralBotService
         _features = new MapFeatures();
         _features.Build(entities, warpzones);
 
-        LoadWeights(weightsPath);
+        if (weightsPath != null) LoadWeights(weightsPath);
 
         ulong hash = NavFieldIo.GeometryHash(world);
 
@@ -119,7 +119,9 @@ public sealed class NeuralBotService
         NavField? cached = TryReadCachedField(mapName);
         if (cached is not null && cached.GeometryHash == hash)
         {
-            NavDistanceField.RegisterWarps(cached, _features);
+            cached.BindCollisionWorld(world);
+            cached.BindLethalHurtBoxes(entities);
+            NavDistanceField.RegisterWarps(cached, _features, world);
             _field = cached;
             return;
         }
@@ -136,17 +138,22 @@ public sealed class NeuralBotService
         // parity finding D1 for why this must not block the load.
         var cts = new CancellationTokenSource();
         _bakeCancel = cts;
-        // Extract plain value-type hazard/mover AABBs synchronously so background bake threads never
-        // retain live Entity references (or collectible server-mod assemblies) past GameWorld.Shutdown.
+        // Extract plain value-type hazard/mover/lethal-hurt AABBs synchronously and prime the static
+        // broadphase/liquid caches on the sim thread before spawning off-thread workers so background
+        // bake threads read immutable state and never retain live Entity references (or collectible
+        // server-mod assemblies) past GameWorld.Shutdown.
         NavFieldBaker.EntityVolumes volumes = NavFieldBaker.GatherEntityVolumes(entities);
         MapFeatures bakeFeatures = _features;
+        world.BuildBroadphase();
+        _ = world.HasLiquidBrushes;
+        CollisionWorld warpWorldView = world.ShareForThread();
         _bakeTask = Task.Run(() =>
         {
             var sw = System.Diagnostics.Stopwatch.StartNew();
             NavField baked = NavFieldBaker.BakeParallel(world, mapName, hash, volumes, cancel: cts.Token);
             sw.Stop();
             if (cts.IsCancellationRequested) return;
-            NavDistanceField.RegisterWarps(baked, bakeFeatures);
+            NavDistanceField.RegisterWarps(baked, bakeFeatures, warpWorldView);
             BakeMilliseconds = sw.Elapsed.TotalMilliseconds;
             FieldWasBaked = true;
             _field = baked;

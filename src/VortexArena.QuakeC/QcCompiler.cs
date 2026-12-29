@@ -189,6 +189,38 @@ internal sealed class QcCompiledProgram
         _bfsQueue = new int[Math.Min(progs.Statements.Length, MaxReachableStatements + 16)];
     }
 
+    private MethodInfo?[]? _builtinMethods;
+    private bool _fastStats, _fastStrings;
+
+    // DynamicMethods take the VM as their argument. Only their code can cross a restart: never
+    // builtin targets (which close over the old host), globals, entity data or compiler scratch.
+    // Prepare has already resolved this VM's constants. The same program fixes the slab layout;
+    // any extra engine fields append to the cold slab. Check all other inputs folded into the IL.
+    internal void ReuseCode(QcVm vm, QcCompiledProgram? previous)
+    {
+        _builtinMethods = new MethodInfo?[vm.BuiltinSlots];
+        for (int i = 0; i < _builtinMethods.Length; i++)
+            _builtinMethods[i] = vm.GetRegisteredBuiltin(i)?.Method;
+        _fastStats = vm.FastStats is not null;
+        _fastStrings = vm.FastStrings is not null;
+
+        if (previous is null || !ReferenceEquals(_progs, previous._progs)
+            || _entityFields != previous._entityFields || _recordTouches != previous._recordTouches
+            || _fastStats != previous._fastStats || _fastStrings != previous._fastStrings
+            || !_builtinMethods.AsSpan().SequenceEqual(previous._builtinMethods)
+            || !_refRoles.AsSpan().SequenceEqual(previous._refRoles)
+            || !_mirrorOf.AsSpan().SequenceEqual(previous._mirrorOf)
+            || !_isConstGlobal.AsSpan().SequenceEqual(previous._isConstGlobal)
+            || !_constValues.AsSpan().SequenceEqual(previous._constValues)) return;
+
+        previous._entries.CopyTo(_entries, 0);
+        previous._dynMethods.CopyTo(_dynMethods, 0);
+        previous._pureLeaf.CopyTo(_pureLeaf, 0);
+        CompiledCount = previous.CompiledCount;
+        PrivateLocalCount = previous.PrivateLocalCount;
+        PureLeafCount = previous.PureLeafCount;
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal bool TryGetOrCompile(QcVm vm, int function, [NotNullWhen(true)] out Action<QcVm>? entry)
     {
@@ -200,7 +232,7 @@ internal sealed class QcCompiledProgram
                 entry = found;
                 return true;
             }
-            if (!_cantCompile[function])
+            if (!vm.DeferCompilation && !_cantCompile[function])
             {
                 int count = _stmtCounts[function];
                 if (count > 0)

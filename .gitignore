@@ -106,8 +106,16 @@ runs/
 *.ckpt
 *.vxpw
 !data/neural/policy.vxpw
+!data/neural/wave15c-phaseb-u600.vxpw
+!data/neural/wave14-e2-u2400.vxpw
+!data/neural/wave18a-u1000.vxpw
 
 # Points the trainer at a built env host (va_neural/env.py, VX_NEURAL_HOST's file equivalent). Untracked for
 # the same reason as /override.cfg above: it holds a path that is true on one machine, and a machine-specific
 # path riding along in someone else's commit is exactly what a separate file exists to prevent.
 neural-host.json
+
+# Server-side anti-cheat gameplay telemetry sidecars (sv_anticheat_telemetry 1): runtime captures, never source.
+*.vxac
+*.vxac.gz
+telemetry/

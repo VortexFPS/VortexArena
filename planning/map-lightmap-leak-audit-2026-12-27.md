@@ -168,3 +168,10 @@ Use this checklist when landing the `VortexMaps` PR and updating `VortexArena`:
      ```
    - Delete the now-obsolete `data/core.pk3dir/maps/xoylent/lm_0000.lmrepair` through `lm_0007.lmrepair` files (which are already inert once the new `lm_*.png` SHA-256 hashes no longer match).
    - Update `planning/xoylent-underside-lights-2026-12-27.md` to record the release tag that retired the `.lmrepair` files.
+
+---
+
+## 7. Follow-up Empirical Results (2026-12-29)
+
+- **`maps-2026.12` (`VortexMaps` commit `530d81b`, CI run `52351535128`):** Recompiled all 31 packs with `-fast` and Xonotic 0.8.6's `-light` flags on `q3map2 2.5.17n-git-c00084b`. Auditing `maps-2026.12/xoylent.pk3` with `tools/data/audit-lightmap-leaks.py --fail-on-confirmed` confirmed **`0/1` without `-fast`**, but **`xoylent` still failed (`CONFIRMED`: `CFAC=9`, `CPKS=89`, `PT=58`, `PKLUM=106`, `RATIO=4.9×`, `lm_0002`/`lm_0004`)** and bottom-up rendering still showed all 4 warm dot rings unchanged. Because the leak remained, `data/maps.lock.json` was kept on `maps-2026.08` and the `.lmrepair` files were kept active.
+- **`maps-2026.12.1` (`VortexMaps` commit `4913c4a`, CI run `52459530325`):** Added `q3map_backsplash 0 0` to `textures/map_xoylent/border_withlight` in `VortexMaps/sources/scripts/map_xoylent.shader` so downward-angled (`nz ≈ -0.73`) floor-trim strips at `z = 76`/`396` no longer spawn default 23-unit backsplash point lights through the 12-unit floor slabs onto the underside hull (`z = 64`/`384`), while retaining full `q3map_surfacelight 2500` + 8-bounce area lighting. Once run `52459530325` finishes publishing, re-run the Section 6 audit gate on `maps-2026.12.1/xoylent.pk3` before pinning `data/maps.lock.json` and deleting `data/core.pk3dir/maps/xoylent/lm_*.lmrepair`.

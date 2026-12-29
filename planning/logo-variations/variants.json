@@ -1,0 +1,102 @@
+[
+ {
+  "id": "V01",
+  "name": "Bold",
+  "note": "Closest to today: same five curved blades and open core, each blade much thicker."
+ },
+ {
+  "id": "V02",
+  "name": "Extra Bold",
+  "note": "Blades fill the pentagon; even channels and a medium core."
+ },
+ {
+  "id": "V03",
+  "name": "Black",
+  "note": "Maximum weight: tiny core, thin channels."
+ },
+ {
+  "id": "V04",
+  "name": "Soft Bold",
+  "note": "Extra Bold with every corner rounded; friendlier, moulded look."
+ },
+ {
+  "id": "V05",
+  "name": "Blunt",
+  "note": "Today's sweep, with the needle-thin inner points cut short so nothing fades out."
+ },
+ {
+  "id": "V06",
+  "name": "Quad",
+  "note": "Four heavy blades, a nod to the original four-blade reference mark."
+ },
+ {
+  "id": "V07",
+  "name": "Tri",
+  "note": "Three huge blades; the fewest, largest shapes, so the clearest at 16 px."
+ },
+ {
+  "id": "V08",
+  "name": "Aperture",
+  "note": "Round outer edge instead of the pentagon; reads as a camera iris or turbine."
+ },
+ {
+  "id": "V09",
+  "name": "Straight Iris",
+  "note": "All straight cuts, no curves; angular and mechanical like the wordmark."
+ },
+ {
+  "id": "V10",
+  "name": "Sawblade",
+  "note": "Steep trims leave a hooked tooth on every blade; the most aggressive silhouette."
+ },
+ {
+  "id": "V11",
+  "name": "Lit Core",
+  "note": "Extra Bold with a bright solid core, so the hollow centre becomes a focal point."
+ },
+ {
+  "id": "V12",
+  "name": "Frost on Blue",
+  "note": "White blades on a Vortex Blue tile; the brightest in a dark taskbar."
+ },
+ {
+  "id": "V13",
+  "name": "Dark on Blue",
+  "note": "Inverted: near-black blades on a blue tile, so the channels glow blue."
+ },
+ {
+  "id": "V14",
+  "name": "Full Bleed",
+  "note": "Blades run off the tile edges; the whole tile is the vortex."
+ },
+ {
+  "id": "V15",
+  "name": "Faceted",
+  "note": "Each blade split into a light and a dark face; looks machined, still two flat colours."
+ },
+ {
+  "id": "V16",
+  "name": "Ion",
+  "note": "Extra Bold with a cyan-white to blue sweep along each blade."
+ },
+ {
+  "id": "V17",
+  "name": "Hot Blade",
+  "note": "Four blue blades and one Alert Orange blade; gives the spin a direction."
+ },
+ {
+  "id": "V18",
+  "name": "Sticker",
+  "note": "No tile: heavy blades on their own dark die-cut shape with a white edge."
+ },
+ {
+  "id": "V19",
+  "name": "V Badge",
+  "note": "A large white V for Vortex over the heavy blades; the only one with a letter."
+ },
+ {
+  "id": "V20",
+  "name": "Roundel",
+  "note": "Heavy blades inside a thick blue ring on a round badge; works as an avatar."
+ }
+]

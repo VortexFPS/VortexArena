@@ -1,6 +1,6 @@
 // Port of the lifetime Base/darkplaces/cmd.c gives a command that belongs to a program: Cmd_AddCommand adds it
 // to the one command list of the process, and when the program is gone the command is still there but leads
-// nowhere ("client: program is not loaded"). The list here is ConfigInterpreter's, which has no removal either.
+// nowhere ("client: program is not loaded"). The list here is ConfigInterpreter's.
 using VortexArena.Common.Config;
 
 namespace VortexArena.Legacy.Csqc;

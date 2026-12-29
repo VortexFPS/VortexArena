@@ -115,20 +115,6 @@ public sealed partial class NetGame : Node3D
     private ClientWorld _render = null!;
     private DevHarness? _devHarness;            // dev capture (--fx-demo), inert unless a dev flag was passed
 
-    // --- demo record/replay (T62/T63/T65, planning/specs/demo-replay-and-spectator.md) ---
-    private VortexArena.Net.Demo.DemoRecorder? _demoRecorder;   // active `record` sink on ServerNet.DemoSink
-    private VortexArena.Net.Demo.DemoPlayback? _demoPlayback;   // active replay source on ServerNet.ReplaySource
-    private string _replayDemoPath = "";        // non-empty → this listen server boots in replay mode
-    private Client.SpectatorCamera? _spectatorCam; // [T65] free-roam replay camera (replaces the predicted eye)
-
-    /// <summary>[T63] One-shot handoff for <c>playdemo</c> across the Shell's listen-server reboot: the reboot
-    /// builds a fresh NetGame (via <see cref="MapChangeRequested"/>, which only carries map/gametype/bots), so
-    /// the demo path rides this static and is consumed by <see cref="StartListenServer"/> on the new instance.</summary>
-    internal static string? PendingReplayDemo;
-
-    /// <summary>This listen server is a demo replay host (entities injected from a recording).</summary>
-    private bool IsReplay => !string.IsNullOrEmpty(_replayDemoPath);
-
     // The background parse/build queue (S1): the idle player-model warm AND the live on-demand player-model
     // path (perf §9.4 Wave 1 — first sight of N bots streams one model build per frame instead of all at once).
     private VortexArena.Game.Client.BackgroundAssetStreamer? _streamer;
@@ -292,7 +278,7 @@ public sealed partial class NetGame : Node3D
     /// <summary>DS-1: true when this process was launched as a real dedicated server (<c>--dedicated</c> or the
     /// dedicated-server export). Read by <see cref="Shell"/> for the boot path.</summary>
     public static bool DedicatedRequested =>
-        Array.IndexOf(OS.GetCmdlineArgs(), "--dedicated") >= 0 || OS.HasFeature("dedicated_server");
+        Array.IndexOf(OS.GetCmdlineArgs(), "--dedicated") >= 0 || OS.HasFeature("dedicated_server") || RelayRequested; // [T80]
 
     private bool _readyComplete;                // _Ready finished — _Process can run its full body (before this, fields are half-built)
     private bool _captureMarked;                // one-shot guard: CaptureGate.MarkReady() fired at first spawn (--screenshot)
@@ -468,7 +454,7 @@ public sealed partial class NetGame : Node3D
             string arg = space < 0 ? "" : trimmed[(space + 1)..].Trim().Trim('"');
             string mapName = string.IsNullOrWhiteSpace(_client.ServerMapName) ? _map : _client.ServerMapName;
             string name = string.IsNullOrWhiteSpace(arg)
-                ? DemoFiles.ServerName(mapName, System.DateTime.Now)
+                ? DemoFiles.ServerName(mapName, System.DateTime.Now) // capture-audit: manual 'record' command filename timestamp; never runs in replay
                 : arg;
             return StartClientDemoRecording(name)
                 ? $"Recording client demo to {_demoRecorder!.Path}"
@@ -598,7 +584,11 @@ public sealed partial class NetGame : Node3D
     /// </summary>
     public event Action<string, string, int, int, string, int>? MapChangeRequested;
 
-    private string? _pendingMap; // a requested changelevel, emitted at the end of _Process (then deferred)
+    // A pending replay owns its validated reader until cancelled or transferred to Shell.
+    // Publish the whole request together: a worker can request rotation during a console change.
+    private sealed record LevelChange(string Map, string? Gametype, PreparedReplay? Replay = null);
+    private LevelChange? _pendingChange;
+    internal event Action<PreparedReplay>? ReplayRequested;
     private ulong _mapTransitionDeadline;
 
     /// <summary>
@@ -618,12 +608,16 @@ public sealed partial class NetGame : Node3D
     {
         if (string.IsNullOrWhiteSpace(map))
             return;
-        _pendingMap = map;
-        _pendingGametype = string.IsNullOrWhiteSpace(gametype) ? null : gametype;
+        if (_relayHost is not null)
+        {
+            GD.PrintErr("[relay] cannot change maps independently of the match stream");
+            return;
+        }
+        QueueChange(new LevelChange(map, string.IsNullOrWhiteSpace(gametype) ? null : gametype));
     }
 
-    /// <summary>Gametype override for the pending changelevel; null keeps the current one.</summary>
-    private string? _pendingGametype;
+    private void QueueChange(LevelChange? change)
+        => System.Threading.Interlocked.Exchange(ref _pendingChange, change)?.Replay?.Playback.Dispose();
 
     /// <summary>The map currently being served, for commands that re-host it.</summary>
     public string CurrentMap => _map;
@@ -644,7 +638,7 @@ public sealed partial class NetGame : Node3D
         string ang = $"{_viewAngles.X:0.0} {_viewAngles.Y:0.0}";
         return new VortexArena.Engine.Console.ScreenshotCommentMetadata(
             ScreenshotFileName: "",
-            TimestampUtc: DateTime.UtcNow,
+            TimestampUtc: DateTime.UtcNow, // capture-audit: user screenshot comment timestamp metadata, never drawn
             Map: _map ?? "",
             Gametype: CurrentGametype() ?? "",
             Position: pos,
@@ -817,33 +811,6 @@ public sealed partial class NetGame : Node3D
         _injectedAssets = sharedAssets;
     }
 
-    /// <summary>
-    /// [T63] Configure this node as a DEMO REPLAY host (planning/specs/demo-replay-and-spectator.md §10): a
-    /// listen server booted on the demo's own map whose networked entities are injected from the recording
-    /// instead of a live match. The local viewer joins as a free-flying spectator; time control rides the
-    /// <c>demo_pause</c>/<c>demo_seek</c>/<c>demo_speed</c> console commands. Returns false (and logs) when the
-    /// file is unreadable, so the caller can stay on the menu instead of booting a broken session.
-    /// </summary>
-    public bool ConfigureReplay(string demoPath, string playerName = "player",
-        VirtualFileSystem? vfs = null, VortexArena.Engine.Simulation.CvarService? cvars = null,
-        AssetLoader? sharedAssets = null)
-    {
-        VortexArena.Net.Demo.DemoHeaderInfo header;
-        try
-        {
-            header = VortexArena.Net.Demo.DemoFormat.ReadHeader(demoPath);
-        }
-        catch (System.Exception ex)
-        {
-            GD.PrintErr($"[NetGame] cannot replay '{demoPath}': {ex.Message}");
-            return false;
-        }
-        ConfigureListenServer(header.MapName, header.Gametype, botCount: 0, playerName: playerName,
-            serverName: "VortexArena Replay", vfs: vfs, cvars: cvars, sharedAssets: sharedAssets);
-        _replayDemoPath = demoPath;
-        return true;
-    }
-
     // =====================================================================================
     //  Lifecycle
     // =====================================================================================
@@ -900,7 +867,7 @@ public sealed partial class NetGame : Node3D
         LoadTimeline.Begin(_isListenServer ? $"host {_map}" : $"connect {_host}");
         if (_isListenServer && !_dedicatedSlim && !_dedicatedNoClient)
             _assets?.Assets.BeginLevel(_map);
-        _lastLoadYieldTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+        _lastLoadYieldTicks = System.Diagnostics.Stopwatch.GetTimestamp(); // capture-audit: load pacing (yield frames during the load), before a capture's seek
 
         // Start multi-core load prewarming at t=0: Wave 0 (EffectInfo + ParticleFont + server cfg snapshot)
         // starts immediately with minimal CPU contention; Wave 1 (map textures/lightmaps/skybox/decals) triggers
@@ -1002,21 +969,8 @@ public sealed partial class NetGame : Node3D
         // across all logical CPUs so weapons/players/items finish ahead of precache and warm.wait.
         _loadPrewarmer?.BoostForWait();
 
-        // [T65] Replay spectator camera: a free-roam view (WASD + mouse look, F = follow a player) replaces the
-        // first-person predicted eye during demo playback (UpdateCamera is gated off while this is Current).
-        if (_demoPlayback is not null)
-        {
-            _spectatorCam = new Client.SpectatorCamera
-            {
-                Name = "SpectatorCamera",
-                TargetProvider = CollectSpectatorTargets,
-            };
-            AddChild(_spectatorCam);
-            _spectatorCam.MakeCurrent();
-            // Names and markers are placed on screen through the camera that is looking.
-            if (_shownamesLayer is not null) _shownamesLayer.Camera = _spectatorCam;
-            if (_waypointLayer is not null) _waypointLayer.Camera = _spectatorCam;
-        }
+        // [T65/T77] Camera-director host (NetGame.Camera.cs): the replay SpectatorCamera, or the live-spectate seam.
+        SetupCameraDirector();
 
         // Dev capture: `--fx-demo [effect]` rides on the live ClientWorld to burst a named effect in front of the
         // player each frame for an effect-parity --screenshot (the survivor of GameDemo's inline dev flags; see
@@ -1294,13 +1248,14 @@ public sealed partial class NetGame : Node3D
         if (_client is null) return;
 
         // Immediate, specific failures — no reason to burn the whole timeout on these.
+        if (TryHandleRedirect()) return; // [T80] sent to the match's relay (NetGame.Relay.cs)
         if (_client.RejectReason is { } reject)
         {
             FailConnection(reject);
             return;
         }
         if (OnMapReconnect is { } reconnect && _client.MapTransitionReceivedAt is > 0 and var announcedAt
-            && (_client.ConnectionLost || Time.GetTicksMsec() >= announcedAt + 4000UL))
+            && (_client.ConnectionLost || Time.GetTicksMsec() >= announcedAt + 4000UL)) // capture-audit: live-server map-change reconnect deadline; a replay host announces no map change
         {
             // The reliable notice is only for this connection. Rejoin its original address once, using a
             // fresh game instance so the new map starts with clean collision, prediction and entity state.
@@ -1335,7 +1290,7 @@ public sealed partial class NetGame : Node3D
         // One long frame is this side being busy, not the server being silent. The first lit build of a large map in
         // the editor can hold a frame for 20 to 45 seconds, and the answer of a listen server waits behind it, so such
         // a frame moves the deadline instead of using it up.
-        ulong now = Time.GetTicksMsec();
+        ulong now = Time.GetTicksMsec(); // capture-audit: connect timeout: only decides when a failed connect is given up
         ulong blocked = _connectCheckedMsec == 0UL ? 0UL : now - _connectCheckedMsec;
         _connectCheckedMsec = now;
         if (_connectDeadlineMsec == 0UL)
@@ -1363,7 +1318,7 @@ public sealed partial class NetGame : Node3D
     {
         if (!IsMatchAlive()) return;
         await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
-        _lastLoadYieldTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+        _lastLoadYieldTicks = System.Diagnostics.Stopwatch.GetTimestamp(); // capture-audit: load pacing (yield frames during the load), before a capture's seek
     }
 
     /// <summary>
@@ -1375,7 +1330,7 @@ public sealed partial class NetGame : Node3D
     {
         if (_assets?.Assets is not { LevelTrimDue: true } assets)
             return;
-        long began = System.Diagnostics.Stopwatch.GetTimestamp();
+        long began = System.Diagnostics.Stopwatch.GetTimestamp(); // capture-audit: level-trim load timing log before capture starts
         // The old meshes hold their materials, and those their textures, until the finalizers have run.
         if (!await DrainFinalizersAsync()) return;
         int materials = assets.ForgetUnreferencedMaterials();
@@ -1383,7 +1338,7 @@ public sealed partial class NetGame : Node3D
         if (!await DrainFinalizersAsync()) return;
         (int textures, long bytes) = assets.ForgetUnreferencedTextures();
         assets.EndLevelTrim();
-        double ms = System.Diagnostics.Stopwatch.GetElapsedTime(began).TotalMilliseconds;
+        double ms = System.Diagnostics.Stopwatch.GetElapsedTime(began).TotalMilliseconds; // capture-audit: level-trim load timing log before capture starts
         LoadTimeline.Mark("assets.trim", ms);
         GD.Print(string.Create(System.Globalization.CultureInfo.InvariantCulture,
             $"[NetGame] earlier level: {materials} materials and {textures} textures forgotten (about {bytes / 1048576.0:0} MB) in {ms:0} ms"));
@@ -1394,11 +1349,11 @@ public sealed partial class NetGame : Node3D
     /// queue took too long; the trim is then left for the next load.</summary>
     private async System.Threading.Tasks.Task<bool> DrainFinalizersAsync()
     {
-        long began = System.Diagnostics.Stopwatch.GetTimestamp();
+        long began = System.Diagnostics.Stopwatch.GetTimestamp(); // capture-audit: level-trim finalizer drain timeout before capture starts
         var drain = System.Threading.Tasks.Task.Run(GC.WaitForPendingFinalizers);
         while (!drain.IsCompleted)
         {
-            if (!IsMatchAlive() || System.Diagnostics.Stopwatch.GetElapsedTime(began).TotalSeconds > 2)
+            if (!IsMatchAlive() || System.Diagnostics.Stopwatch.GetElapsedTime(began).TotalSeconds > 2) // capture-audit: level-trim finalizer drain timeout before capture starts
                 return false;
             await YieldForLoadingFrame();
         }
@@ -1410,18 +1365,18 @@ public sealed partial class NetGame : Node3D
     private async System.Threading.Tasks.Task YieldIfDueAsync(int minIntervalMs = 250)
     {
         if (!IsMatchAlive()) return;
-        long now = System.Diagnostics.Stopwatch.GetTimestamp();
-        if ((now - _lastLoadYieldTicks) * 1000L < minIntervalMs * System.Diagnostics.Stopwatch.Frequency)
+        long now = System.Diagnostics.Stopwatch.GetTimestamp(); // capture-audit: load pacing (yield frames during the load), before a capture's seek
+        if ((now - _lastLoadYieldTicks) * 1000L < minIntervalMs * System.Diagnostics.Stopwatch.Frequency) // capture-audit: load pacing (yield frames during the load), before a capture's seek
             return;
         await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
-        _lastLoadYieldTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+        _lastLoadYieldTicks = System.Diagnostics.Stopwatch.GetTimestamp(); // capture-audit: load pacing (yield frames during the load), before a capture's seek
     }
 
     /// <summary>True when a player model can be precached quickly on the loading screen (non-Forge models,
-    /// Forge models already parsed in memory, Forge models whose primary armor DDS cache already sits on disk,
-    /// or any model when slow BC7 compression is off). Cold Forge bot models under BC7 stream cleanly off-thread
-    /// via BackgroundAssetStreamer (pure-managed Bc7Mode6Encoder) after spawn instead of blocking the loading bar
-    /// at 84% for minutes.</summary>
+    /// Forge models already parsed in memory, exported Forge packs under fast S3TC, or built-in Forge models
+    /// whose primary armor DDS cache already sits on disk). Cold built-in Forge bot models stream cleanly
+    /// off-thread via BackgroundAssetStreamer after spawn instead of blocking a first-launch loading screen
+    /// painting up to 18 characters' 2048² sheets from scratch; warm launches hit the disk DDS cache.</summary>
     private bool IsForgeModelReadyForPrecache(string modelPath)
     {
         if (!VortexArena.Common.Gameplay.ForgeModels.IsBuiltin(modelPath)
@@ -1429,7 +1384,8 @@ public sealed partial class NetGame : Node3D
             return true;
         if (_assets is not null && _assets.HasSkeletalParse(modelPath))
             return true;
-        if (!VortexArena.Game.Loaders.AssetSystem.SlowEncoder)
+        if (VortexArena.Common.Gameplay.ForgeModels.IsPack(modelPath)
+            && !VortexArena.Game.Loaders.AssetSystem.SlowEncoder)
             return true;
         if (VortexArena.Common.Gameplay.ForgeModels.IsBuiltin(modelPath)
             && _vfs is not null
@@ -1620,17 +1576,10 @@ public sealed partial class NetGame : Node3D
     /// </summary>
     private void StartListenServer()
     {
-        // [T63] `playdemo` hands the demo path across the Shell's listen-server reboot via the one-shot static
-        // (MapChangeRequested only carries map/gametype/bots; the fresh NetGame consumes the path here). A
-        // direct ConfigureReplay already set _replayDemoPath. A replay simulates no match of its own — the
-        // recorded entities are the content — so any inherited bot fill is dropped.
-        if (!IsReplay && PendingReplayDemo is not null)
-        {
-            _replayDemoPath = PendingReplayDemo;
-            PendingReplayDemo = null;
-        }
+        // A replay injects recorded entities instead of running a live match.
         if (IsReplay)
             _botCount = 0;
+        TakeMenuReplayScript(); // [T75] the Demos menu's "Play with script", if it names this demo (NetGame.CampathMenu.cs)
 
         // --- collision: load the map's BSP collision (or .vmap when no .bsp exists / .vmap explicitly requested),
         //     else a flat test floor. Keep existing .bsp loading 100% untouched when a .bsp is present. ---
@@ -1836,7 +1785,9 @@ public sealed partial class NetGame : Node3D
         bool wantThreaded =
             _sharedCvars is not null
             && (!_sharedCvars.Has("sv_threaded") || _sharedCvars.GetFloat("sv_threaded") != 0f)
-            && DisplayServer.GetName() != "headless";
+            && DisplayServer.GetName() != "headless"
+            && !IsReplay // [T76] replay = one thread: playhead advance, entity copy and event drain stay ordered (NetGame.Replay.cs)
+            && !VideoCaptureHook.Active; // [T65] a capture is sv_threaded 0 whatever it plays: frames must be bit-identical
         bool unifyStore = _sharedCvars is not null && !wantThreaded;
 
         _serverWorld = new GameWorld(collision, mapEntities,
@@ -1854,10 +1805,10 @@ public sealed partial class NetGame : Node3D
         else if (!_dedicatedNoClient && _sharedCvars is not null && _sharedCvars.GetFloat(DemoFiles.AutoCvar) != 0f)
         {
             _serverWorld.Demo.AlsoRecord = true;
-            _serverWorld.Demo.NameMatch = map => DemoFiles.AutoName(map, System.DateTime.Now);
+            _serverWorld.Demo.NameMatch = map => DemoFiles.AutoName(map, System.DateTime.Now); // capture-audit: autodemo filename; off under replay/capture
             DemoFiles.Prune((int)_sharedCvars.GetFloat(DemoFiles.KeepCvar) - 1);
         }
-        else _serverWorld.Demo.NameMatch = map => DemoFiles.ServerName(map, System.DateTime.Now);
+        else _serverWorld.Demo.NameMatch = map => DemoFiles.ServerName(map, System.DateTime.Now); // capture-audit: autodemo filename; off under replay/capture
         // B3: on the interactive client-hosted path (a windowed listen server), clamp the per-render-frame
         // catch-up so a hitch isn't followed by a frame running 16× the sim — that second spike would miss
         // another vblank. The small backlog drains over the next few frames instead. A headless dedicated host
@@ -2353,7 +2304,8 @@ public sealed partial class NetGame : Node3D
             VortexArena.Engine.Console.ConsoleCommands.RegisterMaplistCommand(
                 voteConfig, world.Services.Cvars, text => GD.Print(text),
                 world.Rotation.MapExists, world.Rotation.MapSupportsGametype,
-                Random.Shared, cmd.Replies.GetMaplist);
+                Random.Shared, // capture-audit: the maplist console command shuffles the server rotation; never drawn
+                cmd.Replies.GetMaplist);
         }
         cmd.VoteInterpreter = voteConfig;
         world.VoteMenu.Refresh();   // now, while the map loads: it looks through every map there is
@@ -2466,202 +2418,6 @@ public sealed partial class NetGame : Node3D
         }
     }
 
-    // =====================================================================================
-    //  Demo record/replay wiring (T62/T63 — planning/specs/demo-replay-and-spectator.md)
-    // =====================================================================================
-
-    /// <summary>
-    /// Attach the demo seams to the freshly-booted listen server: in replay mode open the demo and install it
-    /// as <see cref="ServerNet.ReplaySource"/> (build-parity gated — an incompatible demo is rejected with an
-    /// honest message, never misrendered); wire <see cref="DemoControl"/>'s start/stop actions to the real
-    /// recorder (the <c>sv_autodemo</c> match-boundary lifecycle); and register the demo console commands.
-    /// </summary>
-    private void SetupDemoHooks(Commands cmd)
-    {
-        if (_serverWorld is null || _server is null)
-            return;
-
-        if (IsReplay)
-        {
-            try
-            {
-                var playback = VortexArena.Net.Demo.DemoPlayback.OpenFile(_replayDemoPath);
-                if (playback.Header.BuildParity != NetProtocol.BuildParity())
-                {
-                    GD.PrintErr($"[NetGame] demo '{_replayDemoPath}' was recorded by an incompatible build — refusing to misrender it.");
-                    playback.Dispose();
-                    _replayDemoPath = "";
-                }
-                else
-                {
-                    _demoPlayback = playback;
-                    _server.ReplaySource = playback;
-                    GD.Print($"[NetGame] replaying demo '{_replayDemoPath}' "
-                             + $"(map '{playback.Header.MapName}', {playback.DurationSeconds:0.0}s, "
-                             + $"{playback.Header.Roster.Count} recorded players).");
-                }
-            }
-            catch (System.Exception ex)
-            {
-                GD.PrintErr($"[NetGame] could not open demo '{_replayDemoPath}': {ex.Message}");
-                _replayDemoPath = "";
-            }
-        }
-
-        // DemoControl (QC the sv_autodemo lifecycle) decides WHEN to record at match boundaries; hand it the
-        // actual byte recorder it was designed to delegate to (closing that file's "host wires" TODO).
-        _serverWorld.Demo.StartRecording = StartDemoRecording;
-        _serverWorld.Demo.StopRecording = StopDemoRecording;
-        // Roster catch-up: clients (bots included) who connect after recording started — an sv_autodemo
-        // recording begins at match start, BEFORE the bots join — are appended to the recorder's roster and
-        // serialized as the file's FINAL roster at Finish.
-        _serverWorld.Demo.ClientJoined = p =>
-        {
-            if (_demoRecorder is not null && _server is not null)
-                _demoRecorder.AddRosterEntry(RosterEntryFor(p));
-        };
-
-        // GameWorld.Boot already ran this map's OnMatchStart (map-init happens inside Boot, BEFORE these hooks
-        // exist), so an sv_autodemo match is flagged Recording with no writer attached — catch up now.
-        if (_serverWorld.Demo.Recording && _demoRecorder is null && !IsReplay)
-            StartDemoRecording(_serverWorld.Demo.CurrentDemoName);
-
-        cmd.Register("record", "record <filename> — record a server-side demo to demos/<filename>.xgd", ctx =>
-        {
-            if (_demoPlayback is not null) { ctx.Print("cannot record while playing back a demo"); return true; }
-            if (_demoRecorder is not null) { ctx.Print($"already recording to {_demoRecorder.Path} — `stop` it first"); return true; }
-            string name = ctx.Arg(1);
-            if (string.IsNullOrWhiteSpace(name)) { ctx.Print("usage: record <filename>"); return true; }
-            StartDemoRecording(name);
-            ctx.Print(_demoRecorder is not null
-                ? $"recording to {_demoRecorder.Path}"
-                : "could not start recording (see the log)");
-            return true;
-        });
-
-        cmd.Register("stop", "stop — finish and save the demo currently being recorded", ctx =>
-        {
-            if (_demoRecorder is null) { ctx.Print("not recording a demo"); return true; }
-            string path = _demoRecorder.Path;
-            float duration = _demoRecorder.DurationSeconds;
-            StopDemoRecording();
-            ctx.Print($"completed demo: {path} ({duration:0.0}s)");
-            return true;
-        });
-
-        cmd.Register("stopdemo", "stopdemo — stop demo recording or active demo playback", ctx =>
-        {
-            if (_demoRecorder is not null)
-            {
-                string path = _demoRecorder.Path;
-                float duration = _demoRecorder.DurationSeconds;
-                StopDemoRecording();
-                ctx.Print($"completed demo: {path} ({duration:0.0}s)");
-                return true;
-            }
-            if (_demoPlayback is not null)
-            {
-                ctx.Print("stopping demo playback");
-                Callable.From(() => Menu.MenuCommand.Disconnect?.Invoke()).CallDeferred();
-                return true;
-            }
-            ctx.Print("not recording or playing a demo");
-            return true;
-        });
-
-        cmd.Register("playdemo", "playdemo <filename> — play back a recorded demo (.xgd)", ctx =>
-        {
-            string arg = ctx.Arg(1);
-            if (string.IsNullOrWhiteSpace(arg)) { ctx.Print("usage: playdemo <filename>"); return true; }
-            string path = ResolveDemoPath(arg);
-            VortexArena.Net.Demo.DemoHeaderInfo header;
-            try { header = VortexArena.Net.Demo.DemoFormat.ReadHeader(path); }
-            catch (System.Exception ex) { ctx.Print($"cannot play '{arg}': {ex.Message}"); return true; }
-            if (header.BuildParity != NetProtocol.BuildParity())
-            {
-                ctx.Print($"demo '{arg}' was recorded by an incompatible build");
-                return true;
-            }
-            // A replay boots as a fresh listen server on the DEMO's map; the path rides the one-shot static
-            // across the Shell reboot (RequestMapChange tears this NetGame down and builds the next).
-            PendingReplayDemo = path;
-            ctx.Print($"playing demo {path} (map '{header.MapName}', {header.DurationSeconds:0.0}s)");
-            RequestMapChange(header.MapName);
-            return true;
-        });
-
-        cmd.Register("demo_pause", "demo_pause — toggle demo playback pause", ctx =>
-        {
-            if (_demoPlayback is null) { ctx.Print("not playing a demo"); return true; }
-            _demoPlayback.Paused = !_demoPlayback.Paused;
-            ctx.Print(_demoPlayback.Paused ? "demo paused" : "demo resumed");
-            return true;
-        });
-
-        cmd.Register("demo_seek", "demo_seek <seconds> — seek demo playback to an absolute time", ctx =>
-        {
-            if (_demoPlayback is null) { ctx.Print("not playing a demo"); return true; }
-            _demoPlayback.Seek(ctx.ArgFloat(1));
-            ctx.Print($"demo at {_demoPlayback.PlayheadSeconds:0.0}s / {_demoPlayback.DurationSeconds:0.0}s");
-            return true;
-        });
-
-        cmd.Register("demo_speed", "demo_speed <factor> — set demo playback speed (0.25×–4×)", ctx =>
-        {
-            if (_demoPlayback is null) { ctx.Print("not playing a demo"); return true; }
-            float factor = ctx.ArgFloat(1);
-            if (factor <= 0f) { ctx.Print($"demo speed is {_demoPlayback.Speed:0.##}×"); return true; }
-            _demoPlayback.Speed = factor;
-            ctx.Print($"demo speed {_demoPlayback.Speed:0.##}×");
-            return true;
-        });
-    }
-
-    /// <summary>Start recording the live match to <c>demos/&lt;name&gt;.xgd</c>: build the header (map/gametype/
-    /// build-parity/roster) and attach a <see cref="VortexArena.Net.Demo.DemoRecorder"/> as the server's
-    /// <see cref="ServerNet.DemoSink"/>. Also the <see cref="DemoControl.StartRecording"/> action.</summary>
-    private void StartDemoRecording(string name)
-    {
-        if (_serverWorld is null || _server is null || _demoRecorder is not null || _demoPlayback is not null)
-            return;
-        try
-        {
-            string path = ResolveDemoPath(name);
-            var header = new VortexArena.Net.Demo.DemoHeaderInfo
-            {
-                BuildParity = NetProtocol.BuildParity(),
-                TickRate = 1f / VortexArena.Engine.Simulation.SimulationLoop.TicRate,
-                MapName = _map,
-                Gametype = _gametype,
-                StartWallclockUnixMs = System.DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-            };
-            foreach (Player p in _serverWorld.Clients.Players)
-                if (!p.IsObserver)
-                    header.Roster.Add(RosterEntryFor(p));
-            // demo_keyframe_interval (spec §4: ticks, default 144 ≈ 2s @ 72Hz) tunes file size vs seek latency;
-            // the recorder takes seconds, so convert via the sim tick PERIOD.
-            float intervalTicks = _serverWorld.Services.Cvars.GetFloat("demo_keyframe_interval");
-            float intervalSeconds = intervalTicks > 0f
-                ? intervalTicks * VortexArena.Engine.Simulation.SimulationLoop.TicRate
-                : VortexArena.Net.Demo.DemoRecorder.DefaultKeyframeIntervalSeconds;
-            _demoRecorder = VortexArena.Net.Demo.DemoRecorder.CreateFile(path, header, intervalSeconds);
-            _server.DemoSink = _demoRecorder;
-            GD.Print($"[NetGame] demo recording started: {path}");
-        }
-        catch (System.Exception ex)
-        {
-            GD.PrintErr($"[NetGame] could not start demo recording '{name}': {ex.Message}");
-            _demoRecorder?.Dispose();
-            _demoRecorder = null;
-        }
-    }
-
-    /// <summary>One demo roster entry for a live player — shared by the record-start roster snapshot and the
-    /// mid-recording join catch-up so the two can't drift. Colormap mirrors the team code (the same value the
-    /// wire's TEAM byte carries; the FFA packed-colors path doesn't reach the demo roster yet).</summary>
-    private VortexArena.Net.Demo.DemoRosterEntry RosterEntryFor(Player p)
-        => new(_server!.NetIdForPlayer(p), p.NetName, (int)p.Team, p.Model, (int)p.Team);
-
     private VortexArena.Net.Demo.ClientDemoTap? _clientDemoTap;
     private bool _clientAutoDemoStarted;
 
@@ -2731,60 +2487,8 @@ public sealed partial class NetGame : Node3D
         if (_sharedCvars is null || _sharedCvars.GetFloat(DemoFiles.AutoCvar) == 0f)
             return;
         DemoFiles.Prune((int)_sharedCvars.GetFloat(DemoFiles.KeepCvar) - 1);
-        StartClientDemoRecording(DemoFiles.AutoName(mapName, System.DateTime.Now));
+        StartClientDemoRecording(DemoFiles.AutoName(mapName, System.DateTime.Now)); // capture-audit: auto-demo output filename timestamp; never runs in replay
     }
-
-    /// <summary>Detach + finalize the active demo recording (writes the seek index and patches the header
-    /// duration — the file is now self-contained and playable). Also the <see cref="DemoControl.StopRecording"/>
-    /// action and part of <see cref="Shutdown"/>, so a quit mid-match still saves the demo.</summary>
-    private void StopDemoRecording()
-    {
-        if (_demoRecorder is null)
-            return;
-        if (_server is not null)
-            _server.DemoSink = null;
-        if (_client is not null)
-            _client.DemoTap = null;
-        _clientDemoTap = null;
-        GD.Print($"[NetGame] demo recording finished: {_demoRecorder.Path} "
-                 + $"({_demoRecorder.DurationSeconds:0.0}s, {_demoRecorder.FrameCount} frames)");
-        _demoRecorder.Stop();
-        _demoRecorder = null;
-    }
-
-    /// <summary>Resolve a user-typed demo name to a full path: absolute paths pass through; anything else lands
-    /// in <c>&lt;user://&gt;/demos/</c> (DemoControl's auto-names already carry a <c>demos/</c> prefix — strip it
-    /// so they don't nest); the <c>.xgd</c> extension is appended when missing.</summary>
-    internal static string ResolveDemoPath(string name)
-    {
-        name = name.Trim().Replace('\\', '/');
-        if (name.StartsWith("demos/", System.StringComparison.OrdinalIgnoreCase))
-            name = name["demos/".Length..];
-        if (!name.EndsWith(".xgd", System.StringComparison.OrdinalIgnoreCase))
-            name += ".xgd";
-        if (System.IO.Path.IsPathRooted(name))
-            return name;
-        return System.IO.Path.Combine(OS.GetUserDataDir(), "demos", name);
-    }
-
-    /// <summary>[T65] The spectator camera's follow-target feed: every recorded player currently in the client's
-    /// decoded entity stream, at its interpolated pose (the same source the renderer draws from).</summary>
-    private System.Collections.Generic.List<Client.SpectatorCamera.FollowTarget> CollectSpectatorTargets()
-    {
-        var targets = new System.Collections.Generic.List<Client.SpectatorCamera.FollowTarget>();
-        if (_client is null)
-            return targets;
-        foreach (int id in _client.RemoteIds)
-        {
-            if (!_client.TryGetRemoteState(id, out NetEntityState s) || s.Kind != NetEntityKind.Player)
-                continue;
-            if (!_client.SampleRemote(id, _client.LatestServerTime, out NVec3 origin, out _))
-                origin = s.Origin;
-            targets.Add(new Client.SpectatorCamera.FollowTarget(id, origin));
-        }
-        return targets;
-    }
-
     /// <summary>
     /// DS-8: file-back the server ban list so bans persist across a dedicated-server restart. The ban store
     /// serializes to the <c>g_banned_list</c> cvar (QC-faithful, seconds-remaining) but that cvar has no Save flag
@@ -3235,6 +2939,7 @@ public sealed partial class NetGame : Node3D
             };
         }
         _client.LocalPlayerName = PlayerNamePolicy.EnsureValid(_playerName);
+        ConfigureJoinAccess(_client); // [T80] password + spectate intent (NetGame.Relay.cs)
         if (_sharedCvars is { } clientCvars)
             _client.ReplicatedCvarSource = clientCvars.GetString;
         // Relay server console output (clc_stringcmd replies / notices) to the in-game console via the Shell.
@@ -3292,6 +2997,7 @@ public sealed partial class NetGame : Node3D
         mods.TimeProvider = () => _client?.LatestServerTime ?? 0.0;
         mods.MatchAssets = _assets;
         mods.SoundLoader = path => _assets?.LoadSound(path);
+        WireModPresentation(mods); // [T75] mod camera + local replay control (NetGame.ModCamera.cs)
     }
 
     /// <summary>Takes this match's state away from the mod layer again - unless a newer match has already installed its own.</summary>
@@ -3307,6 +3013,7 @@ public sealed partial class NetGame : Node3D
         mods.TimeProvider = null;
         mods.MatchAssets = null;
         mods.SoundLoader = null;
+        UnwireModPresentation(mods); // [T75]
     }
 
     private ModHudExtraState? ModHudExtra()
@@ -4028,12 +3735,42 @@ public sealed partial class NetGame : Node3D
         var settings = IsEditorGametype ? default : MapLighting.Read(_vmapDoc);
         bool authored = settings.Path != LightingPath.Legacy;
         var atlas = RuntimeAtlas(_vmapDoc, baked, docHash, settings);
-        _hasRuntimeAtlas = atlas is { HasLightmapPages: true };
+        // Legacy maps can also ship a pre-baked P3 lightmap atlas in baked.vcache; deserialize and validate
+        // it once here so corrupt/empty blobs degrade cleanly to the unbaked fallback and valid atlases flow
+        // to both world brushes and brush submodels.
+        if (!IsEditorGametype && !authored && atlas is null
+            && baked is not null
+            && baked.TryGetBlob(VortexArena.Formats.Vmap.VmapBakedCache.LightmapsBlob, out byte[]? legacyLmBlob)
+            && legacyLmBlob is { Length: > 0 }
+            && VmapLightmapAtlas.TryDeserialize(legacyLmBlob, out VmapLightmapAtlas? bakedLegacyAtlas)
+            && bakedLegacyAtlas is { IsUsable: true })
+        {
+            atlas = bakedLegacyAtlas;
+        }
+        _hasRuntimeAtlas = atlas is { IsUsable: true };
+        bool mapLit = authored || _hasRuntimeAtlas;
+        bool useUnbakedFallback = !IsEditorGametype && !mapLit;
+
+        Menu.MenuState.Cvars?.Register("r_vmap_unlit_ambient",
+            Vmap.VmapMapBuilder.DefaultUnbakedAmbientFloor.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture));
+        float rawUnlitAmbient = Menu.MenuState.Cvars is { } acv
+            ? acv.GetFloat("r_vmap_unlit_ambient")
+            : Vmap.VmapMapBuilder.DefaultUnbakedAmbientFloor;
+        float unlitAmbient = float.IsFinite(rawUnlitAmbient)
+            ? Math.Clamp(rawUnlitAmbient, 0.15f, 1.5f)
+            : Vmap.VmapMapBuilder.DefaultUnbakedAmbientFloor;
+        if (useUnbakedFallback)
+        {
+            VortexArena.Common.Diagnostics.Log.Info(
+                $"[VmapMapBuilder] '{_map}' no baked lightmaps — using readable unbaked ambient fallback (floor={unlitAmbient:0.00})");
+        }
+
         using (LoadTimeline.Phase("map.build"))
             _mapRoot = Vmap.VmapMapBuilder.BuildMap(
-                _vmapDoc, _assets.Assets, surfaceOptions, lit: authored,
+                _vmapDoc, _assets.Assets, surfaceOptions, lit: mapLit,
                 cacheDir: cacheDir, bakedCache: baked, documentHash: SurfaceHash(_vmapDoc, docHash), lightmapAtlas: atlas,
-                runtime: !IsEditorGametype);
+                runtime: !IsEditorGametype,
+                unbakedAmbientFallback: useUnbakedFallback, unbakedAmbientFloor: unlitAmbient);
         if (separate.Count > 0)
         {
             var brushes = new MapBrushModels
@@ -4062,14 +3799,19 @@ public sealed partial class NetGame : Node3D
         AddLiveLights(_mapRoot, _vmapDoc, settings);
         if (_vmapDoc.Blocks.TotalBlockCount > 0)
         {
+            // Block chunks carry no P3 lightmap UVs; on Legacy maps (even when world brushes have baked P3
+            // lightmaps) there are no live authored lights, so blocks use the unbaked ambient fallback.
+            bool blockFallback = !IsEditorGametype && !authored;
             var blockWorld = new Vmap.EditorBlockWorld { Name = "VmapBlockWorld" };
-            blockWorld.SyncAll(_vmapDoc.Blocks, _assets.Assets, lit: authored);
+            blockWorld.SyncAll(_vmapDoc.Blocks, _assets.Assets, lit: authored,
+                unbakedAmbientFallback: blockFallback, unbakedAmbientFloor: unlitAmbient);
             _mapRoot.AddChild(blockWorld);
         }
         AddChild(_mapRoot);
         var effects = sharedEffectsWorld is null
             ? Task.Run(() => VmapCollisionBuilder.Build(document, dropped).World) : Task.FromResult(sharedEffectsWorld);
-        AttachVmapRuntimeDecoration(_vmapDoc, baked, cacheDir, docHash);
+        AttachVmapRuntimeDecoration(_vmapDoc, baked, cacheDir, docHash,
+            unlitAmbientFloor: useUnbakedFallback ? unlitAmbient * 0.80f : 0f);
 
         if (_mapRoot.GetNodeOrNull<OccluderInstance3D>(Vmap.VmapMapBuilder.BakedOccluderNodeName) is { } bakedOccluder
             && GetViewport() is { } vp)
@@ -4284,7 +4026,7 @@ public sealed partial class NetGame : Node3D
         // on AddChild). The weapon model is installed/swapped from the networked active weapon each frame in
         // EquipNetworkedWeapon(); the ViewStateProvider feeds the follow/lean/bob sway from the predicted view.
         _viewModel = new ViewModel { Name = "ViewModel", Effects = _render.Effects };
-        _viewModel.ViewStateProvider = BuildViewState;
+        _viewModel.ViewStateProvider = () => ReplayAtPlayersEye ? ReplayViewState() : BuildViewState();
         _viewModel.FlashModelFactory = BuildFlashModel;
         _viewModel.FlashFramesFactory = GetFlashFrameMeshes;
         _viewModel.FireOutside = FireOutside;
@@ -4305,7 +4047,7 @@ public sealed partial class NetGame : Node3D
             _render.PortoPreview.ActiveWeaponProvider = () => _client?.ActiveWeaponId ?? -1;
             _render.PortoPreview.SuppressedProvider = () =>
                 _client is not { Accepted: true } || _client.Health <= 0
-                || _view.ChaseActive || _client.MatchIntermission;
+                || CameraDetachedFromEye || _client.MatchIntermission;
         }
 
         // Draw_GrapplingHook: the local player's chain starts at the rendered view's gun (view_origin + the
@@ -4313,7 +4055,7 @@ public sealed partial class NetGame : Node3D
         if (_render.HookRope is not null)
         {
             _render.HookRope.LocalPlayerProvider = () => LocalServerPlayer;
-            _render.HookRope.ChaseActiveProvider = () => _view.ChaseActive;
+            _render.HookRope.ChaseActiveProvider = () => CameraDetachedFromEye;
             _render.HookRope.HeldMuzzleProvider = owner =>
                 ReferenceEquals(owner, LocalServerPlayer) && TryGetOutsideGun(out NVec3 muzzle, out _) ? muzzle : null;
         }
@@ -4479,6 +4221,12 @@ public sealed partial class NetGame : Node3D
         }
         if (_client is not null)
             _client.NotificationReceived += OnNotificationReceived;
+        if (_client is not null)
+        {
+            _client.ReplayDiscontinuityReceived += OnReplayDiscontinuity; // [T76] seek → clear/cut/rebuild (NetGame.Replay.cs)
+            _client.HostsReplay = () => IsReplay;                         // [T76] markers only from our own replay
+            _client.ReplayChatReceived += OnReplayChat;                    // [T78] recorded chat (NetGame.Replay.cs)
+        }
 
         // Minigames (QC cl_minigames.qc): the client-side coordinator drives the minigame board overlay + the
         // in-game menu off the S2C session snapshot and forwards board clicks / menu actions back as
@@ -4622,15 +4370,18 @@ public sealed partial class NetGame : Node3D
 
         // [T63·P2] Demo replay time-control bar: a scrub slider + play/pause + speed selector along the bottom,
         // driving the demo playhead directly (local single-viewer case, demo-replay §9). Replay only; on its own
-        // CanvasLayer above the HUD so the controls sit on top. Keybinds (space/←→/[ ]/,.) are handled in the bar.
+        // CanvasLayer above the HUD so the controls sit on top. Keys come from the replay key layer (demo_bind).
         if (IsReplay && _demoPlayback is not null)
         {
-            var replayLayer = new CanvasLayer { Name = "ReplayUi", Layer = 6 };
+            var replayLayer = new CanvasLayer { Name = "ReplayUi", Layer = 6, Visible = !VideoCaptureHook.Active }; // [T65] no control bar in a movie
             AddChild(replayLayer);
-            _replayBar = new VortexArena.Game.Hud.ReplayControlBar { Name = "ReplayControlBar", Playback = _demoPlayback, Following = () => _spectatorCam?.FollowedId ?? 0 };
+            _replayBar = new VortexArena.Game.Hud.ReplayControlBar
+            {
+                Name = "ReplayControlBar", Timeline = _demoPlayback, Keys = _replayKeys, RunCommand = line => RunCommand?.Invoke(line),
+                AboveHud = () => LocalReplayHudFollowId != 0,
+            }; // [T76] keys/buttons run demo_* commands (NetGame.Replay.cs)
+            ConfigureReplayEventStrip(_replayBar); // [match events] the icons above the bar (NetGame.ReplayEvents.cs)
             replayLayer.AddChild(_replayBar);
-            // Health, weapons and the rest belong to a player, and the viewer is not one.
-            if (_fullHud is not null) _fullHud.Visible = false;
         }
 
         // Screen-effects layer (damage red-flash + liquid tint) — the SAME reusable ViewEffects node T4 built for
@@ -4709,6 +4460,17 @@ public sealed partial class NetGame : Node3D
         };
     }
 
+    /// <summary>The gun's sway while a replay shows a player's own view: their motion, not the viewer's.</summary>
+    private ViewModel.ViewState ReplayViewState()
+        => _client is { } c && _cameraHost is { } host && c.TryGetViewedState(host.Core.FollowedId, out NetEntityState s)
+            ? new()
+            {
+                VelocityQuake = s.Velocity,
+                ViewAnglesQuake = host.Core.Pose?.Angles ?? default,
+                OnGround = (s.Flags & NetEntityFlags.OnGround) != 0,
+            }
+            : BuildViewState();
+
     private bool FollowedPlayerCrouched => _client is not null
         && _client.TryGetViewedState(_client.SpectatingNetId, out var followed)
         && (followed.Flags & NetEntityFlags.Crouched) != 0;
@@ -4780,6 +4542,9 @@ public sealed partial class NetGame : Node3D
     /// the release-gated-weapon (Devastator) fire condition. See <see cref="UpdateLocalFireFeedback"/>.
     /// </summary>
     private bool _rlReleaseMirror = true;
+
+    private int _gunViewOf;    // replay: whose gun is on screen (0 = none)
+    private bool _gunAppears;  // replay: the next installed gun is simply there instead of being raised
     private int _rlMirrorWeaponId = -1;
 
     private void EquipNetworkedWeapon()
@@ -4797,9 +4562,25 @@ public sealed partial class NetGame : Node3D
         // ALSO hidden at intermission: QC FixIntermissionClient sets each weapon entity's effects = EF_NODRAW so the
         // viewmodel disappears once the match ends and the scoreboard takes over.
         int drawViewModel = (int)CvarOr(ClientViewCvars ?? MenuState.Cvars, "r_drawviewmodel", 1f);
-        bool hidden = !VortexArena.Engine.Rendering.PostProcessFxMath.ShouldDrawViewModel(drawViewModel, _view.ChaseActive)
+        bool hidden = !VortexArena.Engine.Rendering.PostProcessFxMath.ShouldDrawViewModel(drawViewModel, CameraDetachedFromEye)
             || id < 0 || id >= VortexArena.Common.Gameplay.Weapons.Count
             || _client.Health <= 0 || _client.MatchIntermission;
+
+        // In a replay the camera jumps to a player who is already holding their gun: show it there, with no switch
+        // animation. That would be wrong, and with the demo paused it would stay frozen with the gun out of view.
+        if (_spectatorCam is not null)
+        {
+            int viewOf = hidden ? 0 : ViewedPlayerId;
+            if (!hidden && (viewOf != _gunViewOf || ReplayVisualTimeScale() == 0f && id != _equippedWeaponId))
+            {
+                _gunAppears = true;
+                _switchDropLeft = -1f;
+                _viewModel.ShowAtRest();
+                if (id != _equippedWeaponId)
+                    _equippedWeaponId = int.MinValue;
+            }
+            _gunViewOf = viewOf;
+        }
 
         // [#43] Push the local profile color (_cl_color) to the server: listen host applies it directly
         // (QC SV_ChangeTeam — FFA-only recolor), a pure client sends the `color` command. Change-gated.
@@ -4932,6 +4713,10 @@ public sealed partial class NetGame : Node3D
 
         if (hidden)
         {
+            // This weapon's model has not been built: say so, or coming back into view (a replay going to first person,
+            // a camera director letting go) would just un-hide whatever was there before.
+            if (id >= 0)
+                _equippedWeaponId = int.MinValue;
             _viewModel.Visible = false;
             return;
         }
@@ -4995,7 +4780,11 @@ public sealed partial class NetGame : Node3D
         _viewModel.Visible = true;
         // Raise the new gun into view instead of popping the model in (Xonotic viewmodel_draw raise; pairs with
         // the keypress holster in RunBoundCommand). Confirmed switch → cancels any pending holster auto-recovery.
-        _viewModel.PlayRaise();
+        if (_gunAppears)
+            _viewModel.ShowAtRest();
+        else
+            _viewModel.PlayRaise();
+        _gunAppears = false;
         // The server slot now runs the incoming weapon's raise think (can't fire until it lands) — hold fire
         // prediction for the same window so a held trigger doesn't pop the flash while the gun is still rising.
         _switchRaiseLeft = w?.SwitchDelayRaise() ?? 0f;
@@ -5179,7 +4968,7 @@ public sealed partial class NetGame : Node3D
                 // LocalServerPlayer) or a followed spectatee instead reads the watched player's networked
                 // WepentView.VortexCharge off the entity stream, so the first-person glow also lights on a remote
                 // client / for a spectated charge. Same vortex_glowcolor ramp either way.
-                int specNet = _client?.SpectatingNetId ?? 0;
+                int specNet = ViewedPlayerId;
                 float? charge = null;
                 if (LocalServerPlayer is { } p && specNet == 0)
                 {
@@ -5215,7 +5004,7 @@ public sealed partial class NetGame : Node3D
     /// </summary>
     private int LocalViewedClientColors()
     {
-        int specNet = _client?.SpectatingNetId ?? 0;
+        int specNet = ViewedPlayerId;
         if (LocalServerPlayer is { } p && specNet == 0)
             return p.ClientColors & 0xFF;
         int watched = specNet != 0 ? specNet : (_client?.LocalNetId ?? 0);
@@ -5410,8 +5199,8 @@ public sealed partial class NetGame : Node3D
             return;
 
         int watched;
-        if (_client.SpectatingNetId != 0)
-            watched = _client.SpectatingNetId;            // following another player → their networked anim frame
+        if (ViewedPlayerId != 0)
+            watched = ViewedPlayerId;            // following another player → their networked anim frame
         else if (LocalServerPlayer is null)
             watched = _client.LocalNetId;                 // pure client (no local slot) → our own networked anim frame
         else
@@ -5596,7 +5385,7 @@ public sealed partial class NetGame : Node3D
 
         // Reset yield clock before the fast warm loop so warm cache-hit loads don't inject an extra
         // full-3D-world render frame right before the unified GpuWarmPass.
-        _lastLoadYieldTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+        _lastLoadYieldTicks = System.Diagnostics.Stopwatch.GetTimestamp(); // capture-audit: load pacing (yield frames during the load), before a capture's seek
         System.Collections.Generic.HashSet<string> expected = ComputeExpectedWeapons();
         bool warmAll = !IsEditorGametype && (_sharedCvars?.GetFloat("cl_precache_all_weapons") ?? 1f) != 0f;
 
@@ -5707,7 +5496,7 @@ public sealed partial class NetGame : Node3D
             waitPhase.Close();
         }
 
-        _lastLoadYieldTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+        _lastLoadYieldTicks = System.Diagnostics.Stopwatch.GetTimestamp(); // capture-audit: load pacing (yield frames during the load), before a capture's seek
         int sounds = 0;
         VortexArena.Game.Audio.DpSampleBank? dpBank = VortexArena.Game.Audio.DpNative.Active
             ? VortexArena.Game.Audio.DpNative.Bank((Func<string, AudioStream?>)_assets.LoadSound)
@@ -6173,7 +5962,6 @@ public sealed partial class NetGame : Node3D
                     r.QueueFree();
         });
     }
-
     /// <summary>
     /// Build the third-person world model for a carried weapon id (RC6 — wired into
     /// <see cref="ClientEntityView.WeaponModelFactory"/>). Uses the same <c>v_*</c> model + asset pipeline as
@@ -6478,11 +6266,16 @@ public sealed partial class NetGame : Node3D
         _streamer?.TickFrame(delta);
         _musicPlayer?.TickFrame(delta);
         _viewModel?.TickFrame(delta);
-        _fullHud?.TickFrame(delta);
+        if (_fullHud is not null)
+        {
+            _fullHud.ReplayMessageScale = ReplayVisualTimeScale();
+            _fullHud.TickFrame(delta);
+        }
         _damageText?.TickFrame(delta);
         _hud?.TickFrame(delta);
         // Neither the scoreboard nor the live radar is in HudManager's panel list, so nobody else drives them.
-        _scoreboard?.DriveFrame(delta);
+        if (_scoreboard is not null && GodotObject.IsInstanceValid(_scoreboard))
+            _scoreboard.DriveFrame(delta);
         if (_radar is { Visible: true })
         {
             _radar.LoadConfig(_radar.GetViewportRect().Size, _fullHud?.HudFadeAlpha ?? 1f,
@@ -6630,11 +6423,13 @@ public sealed partial class NetGame : Node3D
         // leave the menu / the next match's visuals frozen at the old factor.
         VortexArena.Game.Client.ClientRenderTime.Reset();
 
-        // [T62/T63] Finalize any in-flight demo recording (writes the seek index + patches the duration, so a
-        // quit mid-match still leaves a playable file) and release the playback reader's file handle.
-        StopDemoRecording();
+        // [T62/T63] Release the playback reader's file handle. (The in-flight recording is finalized AFTER the
+        // sim worker is joined below — [T76]: stopping it here raced the worker's last RecordTick.)
+        _replayTriggerDriver?.Dispose(); _replayTriggerDriver = null;
+        EndReplayVisuals(); // [T65] NetGame.Replay.cs
         _demoPlayback?.Dispose();
         _demoPlayback = null;
+        DisposeCampath(); // [T75] the camera-path sampler's private reader of the same demo
 
         if (_client is not null)
         {
@@ -6682,6 +6477,12 @@ public sealed partial class NetGame : Node3D
         // late main-thread _Process this frame takes no lock. No-op when not threaded (both null).
         _serverThread?.Dispose();
         _serverThread = null;
+        QueueChange(null);
+        // [T62/T76] Finalize any in-flight demo recording (seek index + patched duration, so a quit mid-match
+        // still leaves a playable file) — now that no worker tick can be inside DemoSink.RecordTick.
+        StopDemoRecording();
+        StopAntiCheatTelemetry();
+        ShutdownRelayUplink(); // [T80] Bye to the relay, also after the worker join
         if (_server is not null)
             _server.SimGate = null;
         if (_musicPlayer is not null && Godot.GodotObject.IsInstanceValid(_musicPlayer))
@@ -6847,6 +6648,11 @@ public sealed partial class NetGame : Node3D
         // its own animation, and the handshake state machine doesn't matter yet (no _client).
         if (!_readyComplete)
             return;
+        // Movie Maker has already been mixing through a variable number of loading frames.
+        // Start both simulation and capture on a mixer block boundary, before either clock runs.
+        if (VideoCaptureHook.Active && _capturePlan is null && _demoPlayback is not null
+            && !VideoCaptureHook.AtAudioBoundary())
+            return;
 
         using (VortexArena.Game.Client.FrameProfiler.Scope("ng.process")) // [profiling] whole-method cost
         {
@@ -6855,7 +6661,15 @@ public sealed partial class NetGame : Node3D
         }
 
         if (!_shutDown && !_dedicatedNoClient && !_connectFailed)
+        {
+            // Cull from the pose being presented, not the previous room on a camera cut.
+            _cameraHost?.TickFrame(delta);
+            if (_demoPlayback is not null)
+                CampathFrame();
+            else if (LiveDirectorDrivesCamera)
+                SyncLiveDirectorViewedBody();
             PumpManagedChildren(delta);
+        }
     }
 
     private void ProcessNetGameCore(double delta)
@@ -6867,8 +6681,8 @@ public sealed partial class NetGame : Node3D
         // MotionTrace (late in the frame), which added a work-time phase term to every per-frame comparison.
         // This is the reference clock the two-clock wobble detector (tools/wobble-detect.py) measures the
         // engine's reported delta against; see MotionTrace's header for what that comparison decides.
-        _mtQpcTop = System.Diagnostics.Stopwatch.GetTimestamp()
-            / (double)System.Diagnostics.Stopwatch.Frequency;
+        _mtQpcTop = System.Diagnostics.Stopwatch.GetTimestamp() // capture-audit: motion-trace instrumentation column (a log), never drawn
+            / (double)System.Diagnostics.Stopwatch.Frequency; // capture-audit: motion-trace instrumentation column
 
         float rawDt = (float)delta;
         bool audioFlushed = _render?.BeginAudioFrame(delta) ?? false;
@@ -6896,7 +6710,7 @@ public sealed partial class NetGame : Node3D
         if (_serverThread is not null)
         {
             double gateWaitMs = VortexArena.Engine.Collision.TraceService.GateWaitTicks
-                * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+                * 1000.0 / System.Diagnostics.Stopwatch.Frequency; // capture-audit: profiler mark (sim gate wait), never drawn
             VortexArena.Engine.Collision.TraceService.GateWaitTicks = 0;
             VortexArena.Common.Diagnostics.Prof.Mark("sv.gatewait_ms", gateWaitMs);
             // Bounded-tracer degradations this frame (see BoundedGateTracer): >0 on a frame means the sim
@@ -6943,22 +6757,12 @@ public sealed partial class NetGame : Node3D
         // gibs, entity/player animators, ambient emitters, faithful particles) — the port of DP scaling cl.time
         // (which ALL CSQC animation reads) by movevars_timescale, so a slowmo/paused sim slows/freezes the
         // client visuals in lockstep instead of leaving them running on wall clock.
-        VortexArena.Game.Client.ClientRenderTime.Scale = slowmo;
+        VortexArena.Game.Client.ClientRenderTime.Scale = slowmo * ReplayVisualTimeScale(); // [T76] visuals follow the demo playhead
+        VortexArena.Game.Client.ClientRenderTime.LoopKeepaliveScale =
+            _demoPlayback?.LoopKeepaliveScale ?? _client?.RelayTimeline?.LoopKeepaliveScale ?? 1f;
         VortexArena.Game.Client.ClientRenderTime.Advance(dt);
 
-        // [T63] Replay drive (the two-clock model, spec §3): advance the demo playhead by real time × speed
-        // BEFORE the server tick so BuildEntitySet injects the fresh recorded set (the sim/snapshot clock keeps
-        // running at real time — pause freezes the entities, not the stream), then re-broadcast the recorded
-        // event packets the playhead crossed so effects/sounds/kill-feed re-fire exactly like live.
-        if (_demoPlayback is not null && _server is not null)
-        {
-            _demoPlayback.Advance(dt);
-            System.Collections.Generic.IReadOnlyList<VortexArena.Net.Demo.DemoEventPacket> demoEvents =
-                _demoPlayback.PendingEvents;
-            for (int i = 0; i < demoEvents.Count; i++)
-                _server.BroadcastRaw(demoEvents[i].Data, demoEvents[i].Reliable);
-            _demoPlayback.ClearPendingEvents();
-        }
+        DriveReplay(dt); // [T63/T76] advance the demo playhead; crossed events go out after the snapshot (NetGame.Replay.cs)
 
         // Drive the listen server (if any) by real elapsed time — it runs its fixed ticks, pulls each client's
         // queued input, simulates, and broadcasts snapshots.
@@ -6969,6 +6773,8 @@ public sealed partial class NetGame : Node3D
         if (_serverThread is null)
             using (VortexArena.Game.Client.FrameProfiler.Scope("server.tick"))
                 _server?.Tick(rawDt); // RAW wall time: the tick accumulator integrates variance harmlessly
+        PumpRelayUplink(); // [T80] push the staged feed to the relay (NetGame.Relay.cs)
+        PumpRelayViewerBar(); // [T80] a remote relay viewer's control bar (NetGame.Relay.cs)
 
         // WS1 stage 3 (2026-07-11): the S5 whole-remainder gate span is GONE. It serialised the worker's ticks
         // against the entire rest of _Process — a long tick stalled the render thread at the Enter, and a long
@@ -7011,7 +6817,7 @@ public sealed partial class NetGame : Node3D
                 BenchSpectateThink();
             else
             {
-                ulong nowMs = Time.GetTicksMsec();
+                ulong nowMs = Time.GetTicksMsec(); // capture-audit: the benchmark spectator (cl_bench_spectate), not in a capture
                 if (nowMs >= _nextBenchSpectateQueueMs)
                 {
                     _nextBenchSpectateQueueMs = nowMs + 500;
@@ -7266,7 +7072,8 @@ public sealed partial class NetGame : Node3D
             // observer state, so auto-joining the host would drop the mapper into a body at a spawn point a
             // second after the map loads. This command path bypasses the gametype join gate (it calls
             // ClientManager.Join directly), so the gate alone does not stop it — it has to be refused here.
-            if (_isListenServer && !_hostJoinDone && !ObserverCamera.Active && !BenchSpectateActive
+            // A replay has nobody to join: the viewer got a body that fell, took damage and hid the spectator HUD.
+            if (_isListenServer && !_hostJoinDone && !IsReplay && !ObserverCamera.Active && !BenchSpectateActive
                 && !IsEditorGametype
                     && !_dedicatedSlim
                 && _serverWorld is { } joinWorld)
@@ -7277,7 +7084,7 @@ public sealed partial class NetGame : Node3D
                 }
                 else
                 {
-                    float nowMsec = Godot.Time.GetTicksMsec();
+                    float nowMsec = Godot.Time.GetTicksMsec(); // capture-audit: retry cadence of the live listen host's own join; not verified for a replay host (video-capture.md 11.7 Still open)
                     if (nowMsec >= _hostJoinNextRetryMsec)
                     {
                         _hostJoinNextRetryMsec = nowMsec + 1000f; // bounded: a blocked spawn no-ops, so don't spam
@@ -7403,7 +7210,7 @@ public sealed partial class NetGame : Node3D
             }
             if (fixAngle is { } fa)
             {
-                float nowSec = Time.GetTicksMsec() * 0.001f;
+                float nowSec = Time.GetTicksMsec() * 0.001f; // capture-audit: teleport fix-angle echo window; a replay predicts nothing
                 NVec3 curView = new(_viewAngles.X, _viewAngles.Y, _viewAngles.Z);
                 bool applied = FixAngleWire.ApplyAuthoritative(
                     ref curView, fa, _pitchMinCv, _pitchMaxCv, nowSec, _lastPredictedFixTime, _lastPredictedFixAngles);
@@ -7664,7 +7471,7 @@ public sealed partial class NetGame : Node3D
         {
             _editorOrtho.Reapply();
         }
-        else if (_cameraReady && _spectatorCam is null)
+        else if (_cameraReady && _spectatorCam is null && !LiveDirectorDrivesCamera) // [T77] director seam
         {
             using (VortexArena.Game.Client.FrameProfiler.Scope("ng.camera"))
                 UpdateCamera(dt, slowmo);
@@ -7724,7 +7531,7 @@ public sealed partial class NetGame : Node3D
         // Vortex's gfx/reticle_nex) while zooming with it. Fed after UpdateCamera so ZoomFraction is this frame's
         // value; reuses the active weapon resolved for the zoom above. Suppressed while dead / spectating / chase.
         _reticle?.UpdateReticle(activeWep, BindTable.ZoomHeld, BindTable.Attack2Held,
-            _view.ZoomFraction, LocalDeadNow(), _client.SpectatingNetId != 0, _view.ChaseActive,
+            _view.ZoomFraction, LocalDeadNow(), _client.SpectatingNetId != 0, CameraDetachedFromEye,
             _view.ZoomScriptCaught);
 
         // Feed the full HUD's player-bound panels (health/ammo/weapons/crosshair) the local server Player on a
@@ -7812,7 +7619,7 @@ public sealed partial class NetGame : Node3D
         // zoommode 0/1 follow the player's zoom the way QC's current_zoomfraction does.
         if (_radar is not null)
         {
-            _radar.LocalYawDegrees = _viewAngles.Y;
+            _radar.LocalYawDegrees = _spectatorCam is not null && _cameraHost?.Core.Pose is { } shown ? shown.Angles.Y : _viewAngles.Y;
             _radar.ViewerTeam = LocalShownamesTeam();
             _radar.ZoomFraction = _view.ZoomFraction;
             _radar.CenterOrigin = _view.RenderedEyeQuake;
@@ -7830,14 +7637,14 @@ public sealed partial class NetGame : Node3D
             _shownamesLayer.LocalNetId = _client.LocalNetId;
             // QC current_player + 1: the entnum of the player we are VIEWING — the followed spectatee when
             // spectating (a remote in RemoteIds, so its self/spectatee tag branch runs live), else the local player.
-            _shownamesLayer.CurrentViewedNetId = _client.SpectatingNetId != 0 ? _client.SpectatingNetId : _client.LocalNetId;
+            _shownamesLayer.CurrentViewedNetId = ViewedPlayerId != 0 ? ViewedPlayerId : _client.LocalNetId;
             _shownamesLayer.SpectateeStatus = _client.SpectateeStatus;
             _shownamesLayer.SpectateeStatusChangedTime = _client.SpectateeStatusChangedTime;
             // QC `_entcs_send`'s `!(IS_PLAYER(to) || INGAME(to))` arm: an observing/spectating recipient gets every
             // player's PRIVATE entcs slice, so the shownames m_entcs_private flag is forced true for all of them.
             // spectatee_status != 0 ⇔ the local client is not a live in-game player (free-fly observe OR follow).
             _shownamesLayer.LocalIsSpectating = _client.SpectateeStatus != 0;
-            _shownamesLayer.ChaseActive = _view.ChaseActive;
+            _shownamesLayer.ChaseActive = CameraDetachedFromEye;
             _shownamesLayer.LocalTeam = LocalShownamesTeam();
             // [#55] The REAL teamplay flag (networked ScoreInfo → GameScores.Teamplay; the in-process server
             // shares the same static on a listen host). The layer previously derived teamplay from
@@ -7913,22 +7720,33 @@ public sealed partial class NetGame : Node3D
 
     private void DispatchPendingMapChange()
     {
-        if (_pendingMap is not { } map)
+        if (System.Threading.Volatile.Read(ref _pendingChange) is null)
             return;
         // Leave the old ENet host ticking so reliable transition packets can be retransmitted before close.
         if (_mapTransitionDeadline == 0 && _server is { } server
             && server.ConnectedPeerCount > (_dedicatedNoClient ? 0 : 1))
         {
             server.AnnounceMapTransition();
-            _mapTransitionDeadline = Time.GetTicksMsec() + 750UL;
+            _mapTransitionDeadline = Time.GetTicksMsec() + 750UL; // capture-audit: map-change hand-off delay on a live server; a map change ends a replay
             return;
         }
-        if (Time.GetTicksMsec() < _mapTransitionDeadline)
+        if (Time.GetTicksMsec() < _mapTransitionDeadline) // capture-audit: map-change hand-off delay
             return;
         _mapTransitionDeadline = 0;
-        _pendingMap = null;
-        string gametype = _pendingGametype ?? CurrentGametype();
-        _pendingGametype = null;
+        LevelChange change = System.Threading.Interlocked.Exchange(ref _pendingChange, null)!;
+        if (change.Replay is { } replay)
+        {
+            Callable.From(() =>
+            {
+                if (!_shutDown && ReplayRequested is { } start)
+                    start(replay);
+                else
+                    replay.Playback.Dispose();
+            }).CallDeferred();
+            return;
+        }
+        string map = change.Map;
+        string gametype = change.Gametype ?? CurrentGametype();
         int bots = _serverWorld is { } world && !world.HasMapTempSetting("bot_number")
             ? world.Clients.BotCount : _botCount;
         int skill = _botSkill;
@@ -7940,7 +7758,11 @@ public sealed partial class NetGame : Node3D
             campId = _serverWorld.Services.Cvars.GetString("_campaign_name");
             campIdx = (int)_serverWorld.Services.Cvars.GetFloat("_campaign_index");
         }
-        Callable.From(() => MapChangeRequested?.Invoke(map, gametype, bots, skill, campId, campIdx)).CallDeferred();
+        Callable.From(() =>
+        {
+            if (!_shutDown)
+                MapChangeRequested?.Invoke(map, gametype, bots, skill, campId, campIdx);
+        }).CallDeferred();
     }
 
     // ---- cl_frame_governor (r16): adaptive frame pacing — "reliable frame time while the rate varies" ---
@@ -8175,7 +7997,7 @@ public sealed partial class NetGame : Node3D
             try
             {
                 string path = UserPaths.Resolve(
-                    $"motion_trace_{System.DateTime.Now:yyyyMMdd_HHmmss}.csv");
+                    $"motion_trace_{System.DateTime.Now:yyyyMMdd_HHmmss}.csv"); // capture-audit: motion-trace file-name stamp
                 _motionTrace = new System.IO.StreamWriter(path, append: false) { AutoFlush = false };
                 _motionTrace.WriteLine(
                     "t,qpc_s,qpc_top_s,frame,dt_ms,raw_dt_ms,clock_err_ms,slew_pct,ticks," +
@@ -8226,8 +8048,8 @@ public sealed partial class NetGame : Node3D
             // cam_step_xy: horizontal-only step — during a laser-jump/bhop flight arc the horizontal speed is
             // near-constant (air, no friction) while the ballistic Z sweep puts REAL energy into the felt
             // band, so the XY step is the clean wobble signal at exactly the high speeds where it's felt.
-            double qpcS = System.Diagnostics.Stopwatch.GetTimestamp()
-                / (double)System.Diagnostics.Stopwatch.Frequency;
+            double qpcS = System.Diagnostics.Stopwatch.GetTimestamp() // capture-audit: motion-trace instrumentation column
+                / (double)System.Diagnostics.Stopwatch.Frequency; // capture-audit: motion-trace instrumentation column
             NVec3 camDelta = cam - _mtPrevCam;
             float camStep = camDelta.Length();
             float camStepXy = new NVec3(camDelta.X, camDelta.Y, 0f).Length(); // quake coords: Z = up
@@ -8958,7 +8780,7 @@ public sealed partial class NetGame : Node3D
 
         // QC stuffcmd("screenshot screenshots/autoscreenshot/<map>-<matchid>.jpg"). matchid isn't networked here,
         // so disambiguate with a timestamp instead; routes through the shared `screenshot` command (RunCommand).
-        string stamp = System.DateTime.Now.ToString("yyyyMMddHHmmss", System.Globalization.CultureInfo.InvariantCulture);
+        string stamp = System.DateTime.Now.ToString("yyyyMMddHHmmss", System.Globalization.CultureInfo.InvariantCulture); // capture-audit: autoscreenshot file-name stamp
         string map = string.IsNullOrEmpty(_map) ? "map" : _map;
         RunCommand?.Invoke($"screenshot screenshots/autoscreenshot/{map}-{stamp}.jpg");
     }
@@ -8994,8 +8816,8 @@ public sealed partial class NetGame : Node3D
         // Free-fly observer gate for the physics/strafehud "even observing" show-modes (hud_panel_<id> 1/3 hide
         // while observing, 2/4 keep showing). QC spectatee_status == -1 → IsObserving (not following anyone).
         _fullHud.Observing = _client.IsObserving;
-        if (_client.MatchIntermission)
-            t.IntermissionTime = _client.LatestServerTime;
+        // Seeking back out of a recorded intermission returns the panel to its live clock.
+        t.IntermissionTime = _client.MatchIntermission ? _client.LatestServerTime : 0;
     }
 
     /// <summary>Feed the HUD's <c>hud_dynamic_follow</c> effect (QC <c>Hud_Dynamic_Frame</c> follow block) the
@@ -9127,181 +8949,78 @@ public sealed partial class NetGame : Node3D
     private double _voteHideAt = -1.0;
 
     /// <summary>
-    /// Feed the RACE-TIMER panel (QC racetimer.qc HUD_RaceTimer) + the Checkpoints panel (checkpoints.qc) the
-    /// live race state each frame in Race/CTS. On a listen server the active <see cref="Race"/> gametype carries
-    /// the local racer's <c>RaceState</c> and the per-checkpoint record store (QC race_checkpoint_records[]): the
-    /// lap count-up clock, the next checkpoint + its record (the anticipation delta), the most-recent checkpoint
-    /// split + speed (the frozen "Checkpoint N (+/-delta)" line + the split list), and the penalty accumulator.
-    /// This is the host analogue of the TE_CSQC_RACE net feed (QC race_SendTime) — the records are now kept
-    /// server-side (Race.RecordCheckpointSplit), so the panels render live instead of staying blank. The panel
-    /// self-blanks outside a lap.
+    /// Feed the RACE-TIMER panel (QC racetimer.qc HUD_RaceTimer) + the Checkpoints panel (checkpoints.qc) from the
+    /// networked <see cref="VortexArena.Net.ModeHud"/> (the C# successor to TE_CSQC_RACE): the same block for the racer,
+    /// on a listen host or a remote client, for a spectator following them, and for a replay viewer following them.
+    /// Times arrive absolute, so the panels count up from them; nothing here depends on having seen an earlier frame,
+    /// which is what makes a demo seek show the same panels.
     /// </summary>
     private void UpdateRacePanels()
     {
-        if (_fullHud is null)
+        if (_fullHud is null || _client is null)
             return;
         VortexArena.Game.Hud.RaceTimerPanel rt = _fullHud.RaceTimer;
         VortexArena.Game.Hud.CheckpointsPanel cps = _fullHud.Checkpoints;
-        Player? me = LocalServerPlayer;
-        VortexArena.Common.Gameplay.GameType? gt = _serverWorld?.GameType;
-        var race = gt as VortexArena.Common.Gameplay.Race;
-        var cts = gt as VortexArena.Common.Gameplay.Cts;
-        bool active = (race is not null || cts is not null) && me is not null && !_client!.IsObserving;
-        if (!active)
+        VortexArena.Net.ModeHud? hud = _client.LatestModeHud;
+        if (hud?.Kind is not (VortexArena.Net.ModeHudKind.Race or VortexArena.Net.ModeHudKind.Cts))
         {
             if (rt.Visible) rt.Visible = false;
             if (cps.Visible) cps.Visible = false;
-            _lastFedCheckpoint = -2;
+            _lastFedRaceHud = null;
             return;
         }
 
-        rt.Now = _client!.LatestServerTime;
+        double now = _client.LatestServerTime;
+        rt.Now = now;
         rt.Observing = false;
-        if (race is not null)
+        rt.RaceLapTime = hud.LapStart;                              // QC race_laptime: the lap-start baseline
+        rt.RaceNextCheckpoint = hud.NextCheckpoint;
+        rt.RaceNextBestTime = hud.NextBestTime;                     // QC the anticipation feed
+        rt.RaceNextBestName = hud.NextBestName;
+        rt.RaceMyBestTime = hud.MyNextBestTime;
+        rt.RacePenaltyAccumulator = hud.PenaltyAccumulator * 10f;   // the panel reads tenths
+        bool penalty = hud.PenaltyTime != 0f && now - hud.PenaltyTime < 2.0;
+        rt.RacePenaltyTime = penalty ? hud.PenaltySeconds * 10f : 0f;
+        rt.RacePenaltyEventTime = hud.PenaltyTime;
+        rt.RacePenaltyReason = hud.PenaltyReason;
+        // The panel shows the frozen split while RaceCheckpointTime != 0, so it is fed only inside the 2 s window (QC
+        // racetimer.qc: a = bound(0, 2-(time-race_checkpointtime))); after it the running clock comes back.
+        rt.RaceCheckpointTime = hud.LastCheckpointTime != 0f && now - hud.LastCheckpointTime < 2.0 ? hud.LastCheckpointTime : 0.0;
+        rt.RaceCheckpoint = hud.LastCheckpoint;
+        rt.RaceTime = hud.LastSplit;
+        rt.RaceCheckpointSpeed = hud.LastSpeed;
+        rt.RacePreviousBestTime = hud.LastBestTime;
+        rt.RacePreviousBestName = hud.LastBestName;
+        rt.RaceCheckpointBestSpeed = hud.LastBestSpeed;
+        rt.RaceMyPreviousBestTime = hud.MyLastBestTime;
+
+        // QC race_SendStatus → cl_race.qc HUD_Mod_Race medal flash, five seconds from the filed record.
+        bool medal = RaceMedalShows(hud, now);
+        rt.RaceStatus = medal ? hud.MedalStatus : -1;
+        rt.RaceStatusName = hud.MedalName;
+        rt.RaceStatusRank = hud.MedalStatus > 0 && hud.MedalRank > 0 ? CountOrdinal(hud.MedalRank) : "";
+        rt.RaceStatusRankIsMine = true;                             // the watched racer set it
+        rt.RaceStatusTime = hud.MedalTime + RaceMedalSeconds;
+
+        // QC StoreCheckpointSplits: the whole list comes with the block, so it is rebuilt only when a new block arrives.
+        if (!ReferenceEquals(hud, _lastFedRaceHud))
         {
-            VortexArena.Common.Gameplay.Race.RaceState st = race.GetState(me!);
-            rt.RaceLapTime = st.LapStartTime;              // QC race_laptime: the lap-start baseline (count-up clock)
-            rt.RaceNextCheckpoint = st.NextCheckpoint < 0 ? 0 : st.NextCheckpoint;
-            rt.RacePenaltyAccumulator = st.PenaltyAccumulator * 10f; // panel reads tenths; RaceState keeps seconds
-
-            // QC RACE_NET_PENALTY_RACE / _QUALIFYING → racetimer.qc penalty line: show "PENALTY: Ns (reason)" for the
-            // ~2 s fade window after a penalty was imposed (panel reads tenths). Fades out on its own past the window.
-            if (st.LastPenaltyEventTime > 0f && (rt.Now - st.LastPenaltyEventTime) < 2.0)
-            {
-                rt.RacePenaltyTime = st.LastPenaltySeconds * 10f; // panel reads tenths; RaceState keeps seconds
-                rt.RacePenaltyEventTime = st.LastPenaltyEventTime;
-                rt.RacePenaltyReason = st.LastPenaltyReason;
-            }
-            else
-            {
-                rt.RacePenaltyTime = 0f;
-            }
-            // RaceCheckpoint (the frozen-split index) is set below from the last CROSSED checkpoint.
-
-            // QC race_SendTime → the racetimer split feed: the most-recent checkpoint crossing (race_checkpoint /
-            // race_time / race_checkpointtime) drives the frozen "Checkpoint N (+/-delta)" line. The delta is vs
-            // the per-checkpoint record (race_previousbesttime) + personal best (race_mypreviousbesttime). Times
-            // are kept in plain seconds (the port's RaceTimerPanel works in seconds, not TIME_ENCODE'd ints).
-            int lastCp = st.LastCrossedCheckpoint;
-            // The panel selects FROZEN-split vs ANTICIPATION/clock on RaceCheckpointTime > 0; feed the crossing
-            // stamp only within the 2s freeze window (QC racetimer.qc: a = bound(0, 2-(time-race_checkpointtime)))
-            // so after the split fades the panel reverts to the running clock + next-checkpoint anticipation.
-            double nowT = rt.Now;
-            bool frozen = st.LastCheckpointTime > 0f && (nowT - st.LastCheckpointTime) < 2.0;
-            rt.RaceCheckpointTime = frozen ? st.LastCheckpointTime : 0.0;
-            rt.RaceCheckpoint = lastCp < 0 ? 254 : lastCp;
-            rt.RaceTime = st.LastSplit;
-            rt.RaceCheckpointSpeed = st.LastCheckpointSpeed;
-            rt.RacePreviousBestTime = lastCp >= 0 ? race.CheckpointRecord(lastCp) : 0f;
-            rt.RacePreviousBestName = lastCp >= 0 ? race.CheckpointRecordHolder(lastCp) : "";
-            rt.RaceCheckpointBestSpeed = lastCp >= 0 ? race.CheckpointRecordSpeed(lastCp) : 0f;
-            rt.RaceMyPreviousBestTime = lastCp >= 0 && st.PersonalCheckpointRecords.TryGetValue(lastCp, out float mb) ? mb : 0f;
-
-            // QC the anticipation feed: the record split at the NEXT checkpoint (race_nextbesttime) + your own PB
-            // (race_mybesttime), so the panel can show the live delta while heading toward it.
-            int nextCp = st.NextCheckpoint < 0 ? 0 : st.NextCheckpoint;
-            rt.RaceNextBestTime = race.CheckpointRecord(nextCp);
-            rt.RaceNextBestName = race.CheckpointRecordHolder(nextCp);
-            rt.RaceMyBestTime = st.PersonalCheckpointRecords.TryGetValue(nextCp, out float nmb) ? nmb : 0f;
-
-            // QC StoreCheckpointSplits (racetimer.qc:276): on a NEW crossing, stash the split line for the
-            // Checkpoints panel (the persistent list). Fire once per crossing (track the last fed checkpoint +
-            // its stamp so a still-frozen split isn't re-stored every frame). A lap restart (cp back to start)
-            // clears the list (QC ClearCheckpointSplits on race_time == 0).
-            if (lastCp >= 0 && st.LastCheckpointTime > 0f
-                && (lastCp != _lastFedCheckpoint || st.LastCheckpointTime != _lastFedCheckpointTime))
-            {
-                _lastFedCheckpoint = lastCp;
-                _lastFedCheckpointTime = st.LastCheckpointTime;
-                float rec = race.CheckpointRecord(lastCp);
-                string label = lastCp == 0 ? "Finish line" : $"Checkpoint {lastCp}";
-                // delta vs the match record at this checkpoint (negative = ahead). With no record yet, show the
-                // bare label (StoreSplit with a 0 delta renders "+0.0").
-                float delta = rec > 0f ? st.LastSplit - rec : 0f;
-                cps.StoreSplit(lastCp, label, delta);
-            }
-            else if (st.LapStartTime > 0f && lastCp < 0)
-            {
-                cps.ClearSplits();   // QC ClearCheckpointSplits on a fresh lap (no crossing yet)
-                _lastFedCheckpoint = -2;
-            }
-            if (!cps.Visible) cps.Visible = true;
-
-            // QC race_SendStatus → cl_race.qc HUD_Mod_Race medal flash: when the LOCAL racer files a new record
-            // (Race.RecordFinishTime stamps LastRecordTime), raise the medal once. The status maps QC's
-            // race_SendStatus argument: 0 fail, 1 new time (PB, improved own rank), 2 new rank, 3 server record.
-            if (ReferenceEquals(race.LastRecordPlayer, me) && race.LastRecordTime > 0f
-                && race.LastRecordTime != _lastFedRecordTime)
-            {
-                _lastFedRecordTime = race.LastRecordTime;
-                VortexArena.Common.Gameplay.RaceRecordResult r = race.LastRecord;
-                int status = r.Kind switch
-                {
-                    VortexArena.Common.Gameplay.RaceRecordKind.Fail => 0,
-                    _ when r.IsServerRecord => 3,                                            // newpos == 1
-                    VortexArena.Common.Gameplay.RaceRecordKind.NewImproved => 1,            // improved own rank → new time
-                    _ => 2,                                                                  // NewSet / NewBroken → new rank
-                };
-                rt.RaceStatus = status;
-                rt.RaceStatusName = me!.NetName;
-                rt.RaceStatusRank = status > 0 && r.NewPos > 0 ? CountOrdinal(r.NewPos) : "";
-                rt.RaceStatusRankIsMine = true;                                              // the local racer set it
-                rt.RaceStatusTime = race.LastRecordTime + 5.0;                              // QC race_status_time = time + 5
-            }
-            else if (rt.RaceStatus >= 0 && rt.RaceStatusTime <= rt.Now)
-            {
-                rt.RaceStatus = -1; // QC: the flash expires after its 5s window
-            }
+            _lastFedRaceHud = hud;
+            cps.ClearSplits();
+            foreach ((int cp, float delta) in hud.Splits)
+                cps.StoreSplit(cp, cp == 0 ? "Finish line" : $"Checkpoint {cp}", delta);
         }
-        else
-        {
-            // CTS: a single timed run (RunStartTime is the count-up baseline); no per-checkpoint laps.
-            VortexArena.Common.Gameplay.Cts.CtsState st = cts!.GetState(me!);
-            rt.RaceLapTime = st.RunStartTime;
-            rt.RaceCheckpoint = 254;
-            rt.RaceNextCheckpoint = 254;                   // 254 = none (CTS has no next-checkpoint anticipation)
-            rt.RacePenaltyAccumulator = 0f;
-            rt.RaceCheckpointTime = 0.0;
-            if (cps.Visible) cps.Visible = false;          // CTS has no per-checkpoint split list
-
-            // QC race_SendStatus → cl_race.qc HUD_Mod_Race medal flash: when the LOCAL runner files a new record
-            // (Cts.FinishStage stamps LastRecordTime), raise the medal once — identical mapping to the Race branch
-            // (CTS forces g_race_qualifying=1, so its finish runs the same QC race_setTime → race_SendStatus path).
-            if (ReferenceEquals(cts.LastRecordPlayer, me) && cts.LastRecordTime > 0f
-                && cts.LastRecordTime != _lastFedRecordTime)
-            {
-                _lastFedRecordTime = cts.LastRecordTime;
-                VortexArena.Common.Gameplay.RaceRecordResult r = cts.LastRecord;
-                int status = r.Kind switch
-                {
-                    VortexArena.Common.Gameplay.RaceRecordKind.Fail => 0,
-                    _ when r.IsServerRecord => 3,                                            // newpos == 1
-                    VortexArena.Common.Gameplay.RaceRecordKind.NewImproved => 1,            // improved own rank → new time
-                    _ => 2,                                                                  // NewSet / NewBroken → new rank
-                };
-                rt.RaceStatus = status;
-                rt.RaceStatusName = me!.NetName;
-                rt.RaceStatusRank = status > 0 && r.NewPos > 0 ? CountOrdinal(r.NewPos) : "";
-                rt.RaceStatusRankIsMine = true;                                              // the local runner set it
-                rt.RaceStatusTime = cts.LastRecordTime + 5.0;                               // QC race_status_time = time + 5
-            }
-            else if (rt.RaceStatus >= 0 && rt.RaceStatusTime <= rt.Now)
-            {
-                rt.RaceStatus = -1; // QC: the flash expires after its 5s window
-            }
-        }
+        bool splits = hud.Kind == VortexArena.Net.ModeHudKind.Race; // CTS has no checkpoint split list
+        if (cps.Visible != splits) cps.Visible = splits;
         if (!rt.Visible) rt.Visible = true;
     }
 
-    // Per-frame StoreSplit de-dup: the last checkpoint index + its crossing stamp we already fed to the
-    // Checkpoints panel, so a still-frozen split (held for ~2s) isn't re-stored every render frame.
-    private int _lastFedCheckpoint = -2;
-    private float _lastFedCheckpointTime = -1f;
-    // The last record-attempt stamp we raised the medal flash for (so a frozen flash isn't re-triggered).
-    private float _lastFedRecordTime = -1f;
-    // Same de-dup for the mod-icon medal flash (separate from the split-timer flash so each panel fires once).
-    private float _lastFedModIconRecordTime = -1f;
+    private const double RaceMedalSeconds = 5.0; // QC race_status_time = time + 5
 
+    private static bool RaceMedalShows(VortexArena.Net.ModeHud hud, double now)
+        => hud.MedalStatus >= 0 && hud.MedalTime != 0f && now < hud.MedalTime + RaceMedalSeconds;
+
+    private VortexArena.Net.ModeHud? _lastFedRaceHud;
     /// <summary>QC <c>count_ordinal</c> (common/util.qc): 1 → "1st", 2 → "2nd", 3 → "3rd", 11..13 → "Nth".</summary>
     private static string CountOrdinal(int n)
     {
@@ -9339,7 +9058,7 @@ public sealed partial class NetGame : Node3D
     /// </summary>
     private void UpdateHudMirror()
     {
-        if (_isListenServer || _client is not { Accepted: true })
+        if ((_isListenServer && LocalReplayHudFollowId == 0) || _client is not { Accepted: true }) // [T78 recorder gaps]
             return;
         _hudMirror ??= new Player { NetName = _playerName };
         Player m = _hudMirror;
@@ -9368,7 +9087,7 @@ public sealed partial class NetGame : Node3D
         m.Origin = _client.PredictedOrigin;
         m.Velocity = _client.PredictedVelocity;
         m.Angles = _viewAngles;
-        m.DeadState = _client.Health <= 0 && _everAlive ? DeadFlag.Dead : DeadFlag.No;
+        m.DeadState = _client.Health <= 0 && (_everAlive || LocalReplayHudFollowId != 0) ? DeadFlag.Dead : DeadFlag.No;
 
         // Predicted ground state for the physics/strafehud panels' slick / accel-max branches (else they read a
         // permanently-airborne mirror). The reconciler seeds OnGround from the owner block's onground bool.
@@ -9389,7 +9108,11 @@ public sealed partial class NetGame : Node3D
             return;
         // The local server Player on a listen host; the networked-stats mirror on a pure client (fed each frame
         // by UpdateHudMirror — null until the handshake accepts). Either way the full skinned HUD renders.
-        Player? p = LocalServerPlayer ?? _hudMirror;
+        // [T78 recorder gaps] A local replay following a recorded player: the mirror, which reads the owner block the
+        // replay host fills with that player's recorded HUD (NetGame.Replay.cs LocalReplayHudFollowId).
+        int replayFollow = LocalReplayHudFollowId;
+        Player? p = replayFollow != 0 ? _hudMirror : LocalServerPlayer ?? _hudMirror;
+        FeedPressedKeysPanel(replayFollow); // every frame: the keys change while the bound Player does not
         if (ReferenceEquals(p, _lastHudPlayer))
             return;
         _lastHudPlayer = p;
@@ -9408,27 +9131,37 @@ public sealed partial class NetGame : Node3D
         // Editor status panel (E2). It stays blank in every non-editor session, so gate it on the gametype and
         // let it read the local observer state: EDIT *is* the observer state, so free-flying means editing.
 
-        // QC HUD_PressedKeys spectatee gate: a free-fly observer never shows the cluster, and while merely
-        // playing it shows only at enable 2. Feed the live spectatee_status (translated into the QC convention:
-        // ClientNet encodes free-fly as SpectateeStatus==LocalNetId, QC uses -1; following a player is >0).
-        if (_fullHud.GetPanel<VortexArena.Game.Hud.PressedKeysPanel>() is { } pressed)
+    }
+
+    /// <summary>QC HUD_PressedKeys spectatee gate and feed, every frame (it used to run only when the bound Player
+    /// changed, so a followed player's keys froze at the moment the follow began). [T78 recorder gaps]
+    /// <paramref name="replayFollow"/>: the recorded player a local replay follows (its camera stays an observer, but
+    /// the panel shows that player's recorded keys from the owner block, as when following live).</summary>
+    private void FeedPressedKeysPanel(int replayFollow)
+    {
+        if (_fullHud is null)
+            return;
+        // Resolved once (GetPanel walks the panel list); the full HUD is built once per NetGame.
+        if ((_pressedKeysPanel ??= _fullHud.GetPanel<VortexArena.Game.Hud.PressedKeysPanel>()) is not { } pressed)
+            return;
+        // A free-fly observer never shows the cluster, and while merely playing it shows only at enable 2. Feed the
+        // live spectatee_status (translated into the QC convention: ClientNet encodes free-fly as
+        // SpectateeStatus==LocalNetId, QC uses -1; following a player is >0).
+        int qcSpectatee = 0;
+        if (replayFollow != 0) qcSpectatee = replayFollow;
+        else if (_client is not null)
         {
-            int qcSpectatee = 0;
-            if (_client is not null)
-            {
-                if (_client.IsObserving) qcSpectatee = -1;            // free-fly observer
-                else if (_client.SpectatingNetId > 0) qcSpectatee = _client.SpectatingNetId; // following a player
-            }
-            pressed.SpectateeStatus = qcSpectatee;
-            // When FOLLOWING another player, show THEIR keys (the networked STAT(PRESSED_KEYS), which the server
-            // copies from the spectatee); when playing/observing yourself, leave the override null so the panel
-            // reads your own live input (lower latency, and on a listen host LocalServerPlayer carries it anyway).
-            pressed.PressedKeysOverride = (_client is not null && _client.SpectatingNetId > 0)
-                ? _client.OwnerPressedKeys
-                : null;
+            if (_client.IsObserving) qcSpectatee = -1;            // free-fly observer
+            else if (_client.SpectatingNetId > 0) qcSpectatee = _client.SpectatingNetId; // following a player
         }
+        pressed.SpectateeStatus = qcSpectatee;
+        // When FOLLOWING another player, show THEIR keys (the networked STAT(PRESSED_KEYS), which the server
+        // copies from the spectatee); when playing/observing yourself, leave the override null so the panel
+        // reads your own live input (lower latency, and on a listen host LocalServerPlayer carries it anyway).
+        pressed.PressedKeysOverride = _client is not null && qcSpectatee > 0 ? _client.OwnerPressedKeys : null;
     }
     private Player? _lastHudPlayer;
+    private VortexArena.Game.Hud.PressedKeysPanel? _pressedKeysPanel;
 
     private int _clientViewCvarVer = int.MinValue;
     private float _cvChaseActive;
@@ -9545,7 +9278,7 @@ public sealed partial class NetGame : Node3D
         crosshair.Now = _renderClock;
         bool show = _lastHudPlayer is not null
             && _client.Health > 0 && !LocalDeadNow()
-            && !_client.MatchIntermission && !_client.IsObserving
+            && !_client.MatchIntermission && (_spectatorCam is not null ? ReplayAtPlayersEye : !_client.IsObserving)
             && _scoreboard?.Active != true && !_fullHud.MinigameMenu.IsOpen
             && _client.ActiveViewLocation is null && !_fullHud.Vehicle.InVehicle
             && !ObserverCamera.Active && _cvLockView == 0f
@@ -9659,7 +9392,7 @@ public sealed partial class NetGame : Node3D
             // rather than the crosshair. Fed per frame because the pointer, the zoom and the axis can all
             // change between frames, and a stale ray would pick where the mouse used to be.
             FeedOrthoInput();
-            TickEditorAutosave(Time.GetTicksMsec() / 1000.0);
+            TickEditorAutosave(Time.GetTicksMsec() / 1000.0); // capture-audit: map editor autosave cadence: editor sessions only
 
             // (E6) Apply what other mappers submitted. Here, on the main thread, because this is where the
             // document is written from — the packet thread only queues.
@@ -9791,7 +9524,7 @@ public sealed partial class NetGame : Node3D
                 if (curGeom != _bgCollisionObservedGeomVersion || !ReferenceEquals(_bgCollisionDoc, _editor.Document))
                 {
                     _bgCollisionObservedGeomVersion = curGeom;
-                    _bgCollisionEditAtMs = Time.GetTicksMsec();
+                    _bgCollisionEditAtMs = Time.GetTicksMsec(); // capture-audit: map editor background collision rebuild debounce; editor-only
                     _bgCollisionCapture = null;
                     _bgCollisionCaptureVersion = -1;
                     if (!ReferenceEquals(_bgCollisionDoc, _editor.Document))
@@ -9805,7 +9538,7 @@ public sealed partial class NetGame : Node3D
                 if (_editorCollisionVersion != curGeom
                     && _bgCollisionVersion != curGeom
                     && (_bgCollisionTask is null || _bgCollisionTask.IsCompleted)
-                    && Time.GetTicksMsec() - _bgCollisionEditAtMs >= 250UL)
+                    && Time.GetTicksMsec() - _bgCollisionEditAtMs >= 250UL) // capture-audit: map editor background collision rebuild debounce; editor-only
                 {
                     if (_bgCollisionCapture is null
                         || _bgCollisionCaptureVersion != curGeom
@@ -9866,7 +9599,7 @@ public sealed partial class NetGame : Node3D
                 || (_editorBlockWorld is { HasChunks: true })
                 || (_editorDecorRenderer is not null && GodotObject.IsInstanceValid(_editorDecorRenderer)
                     && (_editorDecorRenderer.ControlsSceneLighting || _editorDecorRenderer.CurrentSolution is not null));
-            _editorLights.Update(_camera.GlobalPosition, Menu.MenuState.Cvars, (float)Time.GetTicksMsec() / 1000f, hasShadowReceivers);
+            _editorLights.Update(_camera.GlobalPosition, Menu.MenuState.Cvars, (float)Time.GetTicksMsec() / 1000f, hasShadowReceivers); // capture-audit: map editor light preview: editor sessions only
             // Per-frame, not once at build: the environment is owned by the WorldEnvironment NODE (_worldEnv),
             // which may not exist yet when the first world is built, and the GI/ambient cvars are things a
             // mapper changes mid-session. ApplyEnvironment itself no-ops when nothing changed.
@@ -9894,7 +9627,7 @@ public sealed partial class NetGame : Node3D
                         _editorMapVersion = -1;
                         _bakedShadowsStale = false;
                         GD.Print($"[EditorLighting] lightmap atlas bake: {Vmap.EditorLightBake.RaysTraced:N0} rays in "
-                            + $"{Time.GetTicksMsec() - _bakeClock} ms "
+                            + $"{Time.GetTicksMsec() - _bakeClock} ms " // capture-audit: map editor bake timing log
                             + $"({bakedAtlas.Charts.Count:N0} charts, {bakedAtlas.PageCount} pages @ {bakedAtlas.PageSize}px, "
                             + $"luxel={bakedAtlas.LuxelSize:0.#}u, p99={bakedAtlas.EncodeRange:F1}, "
                             + $"filled {Vmap.EditorLightBake.FilledSamples:N0} buried luxels)");
@@ -9902,7 +9635,7 @@ public sealed partial class NetGame : Node3D
                     else
                     {
                         GD.Print($"[EditorLighting] bake: {Vmap.EditorLightBake.RaysTraced:N0} rays in "
-                            + $"{Time.GetTicksMsec() - _bakeClock} ms (background)");
+                            + $"{Time.GetTicksMsec() - _bakeClock} ms (background)"); // capture-audit: map editor bake timing log
                         GD.Print($"[EditorLighting] encode range p99={Vmap.EditorLightBake.EncodeRange:F1}, "
                             + $"filled {Vmap.EditorLightBake.FilledSamples:N0} black samples, "
                             + $"{_pendingTraceCount:N0} occluders");
@@ -10074,7 +9807,9 @@ public sealed partial class NetGame : Node3D
         InfoMessagesPanel im = _fullHud.InfoMessages;
         // In the editor, jump flies you upward and PLAYTEST is its own toggle, so the stock join hint would be
         // pointing at the wrong key. The editor panel carries the real binding.
-        im.SuppressJoinHint = IsEditorGametype;
+        im.SuppressJoinHint = IsEditorGametype || IsReplay; // a replay has nothing to join
+        im.ReplayHint = !IsReplay ? null : VideoCaptureHook.Active ? ""
+            : "^3Click^1: player  ^31^1: view  ^3F^1: fly  ^3Tab^1: cursor";
         if (_client is null) return;
         im.RespawnStat = _client.RespawnTimeStat;
         im.NetServerTime = _client.LatestServerTime;
@@ -10084,10 +9819,11 @@ public sealed partial class NetGame : Node3D
         im.IsSpectating = spectating;
         if (spectating)
         {
-            int sid = _client.SpectatingNetId;
+            // A local replay's camera owns the follow, so the server still calls us an observer.
+            int sid = LocalReplayHudFollowId is > 0 and var watched ? watched : _client.SpectatingNetId;
             im.SpectatingName = sid == 0
                 ? ""
-                : _server?.PlayerByNetId(sid)?.NetName ?? (clanArena ? ResolveScoreboardName(sid) : "");
+                : _server?.PlayerByNetId(sid)?.NetName ?? (clanArena || IsReplay ? ResolveScoreboardName(sid) : "");
         }
 
         // ENTCS_SPEC_IN_SCOREBOARD means the observer still has a participating score row.
@@ -10248,6 +9984,7 @@ public sealed partial class NetGame : Node3D
         // makes hud_panel_scoreboard_fadeinspeed/fadeoutspeed actually animate on the live path.
         if (_scoreboard.Active != show)
             _scoreboard.Active = show;
+        _scoreboard.HoverNetId = ReplayPointing ? _scoreboard.PlayerAt(_scoreboard.GetLocalMousePosition()) : 0;
         // QC Scoreboard_Draw re-runs HUD_Panel_LoadCvars + its centered-slab geometry EVERY draw — skip while
         // the panel is completely faded out & hidden, and change-gate when visible so steady frames do zero work.
         if (show || _scoreboard.Visible || _scoreboard.FadeAlpha > 0f)
@@ -10524,6 +10261,12 @@ public sealed partial class NetGame : Node3D
         if (_fullHud is null || _client is null)
             return;
         ModIconsPanel panel = _fullHud.ModIcons;
+        // Race / CTS / Assault have no GametypeStatusBlock kind: their icon is the watched player's own ModeHud.
+        if (_client.LatestModeHud is { } hud)
+        {
+            UpdateModeHudIcon(panel, hud);
+            return;
+        }
         VortexArena.Net.GametypeStatusBlock.Decoded? ms = _client.LatestModeStatus;
         if (ms is null)
         {
@@ -10597,76 +10340,35 @@ public sealed partial class NetGame : Node3D
                 break;
         }
 
-        // Race/CTS mod-icon (QC HUD_Mod_Race, cl_race.qc:59-164): not sent via GametypeStatusBlock (Race/CTS have
-        // no team-objective pack), so fall back to reading the live server gametype directly when on a listen server.
-        // Feeds the personal-best (local racer's rank-1 record from RaceRecords), server record, and the latest
-        // medal-flash status derived from the same Race.LastRecord that UpdateRacePanels already uses.
-        // QC guard: only show when the primary score column is SFL_TIME and it is NOT a team race
-        // (QC "if(!(scores_flags(ps_primary) & SFL_TIME) || teamplay)").
-        if (panel.Mode == ModIconsPanel.ModIconsMode.None)
-        {
-            VortexArena.Common.Gameplay.GameType? sgt = _serverWorld?.GameType;
-            Player? me = LocalServerPlayer;
-            var raceGt = sgt as VortexArena.Common.Gameplay.Race;
-            var ctsGt  = sgt as VortexArena.Common.Gameplay.Cts;
-            if ((raceGt is not null || ctsGt is not null) && me is not null && !_client!.IsObserving)
-            {
-                // QC: only show for non-team qualifying/CTS (SFL_TIME primary and !teamplay).
-                bool teamRace = raceGt is not null && raceGt.RaceTeams >= 2;
-                bool qualifying = raceGt is not null && raceGt.Qualifying;
-                bool show2 = qualifying || ctsGt is not null || (raceGt is not null && !teamRace);
-                if (show2)
-                {
-                    panel.Mode = ModIconsPanel.ModIconsMode.Race;
-
-                    // QC crecordtime (ClientProgsDB): the local racer's personal best = their own rank in the
-                    // server's per-map top-99, identified by PersistentId (UID). 0 = no personal best yet.
-                    // Cached by (mapName, recType, persistentId, lastRecT) so Race HUD doesn't rescan records every frame.
-                    string mapName  = raceGt?.MapName ?? ctsGt!.MapName;
-                    string recType  = raceGt?.RecordType ?? ctsGt!.RecordType;
-                    float lastRecT  = raceGt?.LastRecordTime ?? ctsGt!.LastRecordTime;
-                    if (!string.Equals(_cachedRacePbMap, mapName, StringComparison.Ordinal)
-                        || !string.Equals(_cachedRacePbType, recType, StringComparison.Ordinal)
-                        || !string.Equals(_cachedRacePbUid, me.PersistentId, StringComparison.Ordinal)
-                        || _cachedRacePbLastRecTime != lastRecT)
-                    {
-                        _cachedRacePbMap = mapName;
-                        _cachedRacePbType = recType;
-                        _cachedRacePbUid = me.PersistentId;
-                        _cachedRacePbLastRecTime = lastRecT;
-                        _cachedRacePbValue = VortexArena.Common.Gameplay.RaceRecords.ReadPersonalBest(mapName, recType, me.PersistentId);
-                    }
-                    panel.RaceModIconPb = _cachedRacePbValue;
-
-                    // QC race_server_record (RACE_NET_SERVER_RECORD): rank-1 time for this map.
-                    panel.RaceModIconServerRecord = raceGt?.ServerRecord ?? ctsGt!.ServerRecord;
-
-                    // QC race_SendStatus → race_status / race_status_name / race_status_time: the medal flash.
-                    // Reuse the same stamp+player reference that UpdateRacePanels uses for the split-timer panel so
-                    // both panels flash on the same event without double-counting.
-                    VortexArena.Common.Gameplay.Player? lastRecP = raceGt?.LastRecordPlayer ?? ctsGt!.LastRecordPlayer;
-                    if (ReferenceEquals(lastRecP, me) && lastRecT > 0f && lastRecT != _lastFedModIconRecordTime)
-                    {
-                        _lastFedModIconRecordTime = lastRecT;
-                        VortexArena.Common.Gameplay.RaceRecordResult r = raceGt?.LastRecord ?? ctsGt!.LastRecord;
-                        int statusMi = r.Kind switch
-                        {
-                            VortexArena.Common.Gameplay.RaceRecordKind.Fail => 0,
-                            _ when r.IsServerRecord => 3,
-                            VortexArena.Common.Gameplay.RaceRecordKind.NewImproved => 1,
-                            _ => 2,
-                        };
-                        panel.RaceModIconStatus = statusMi;
-                        panel.RaceModIconStatusName = me.NetName;
-                        panel.RaceModIconStatusRankIsMine = true;
-                    }
-                }
-            }
-        }
-
         panel.MyTeam = ms.MyTeamIndex;
         if (ms.TeamCount > 0) panel.TeamCount = ms.TeamCount;
         bool show = panel.Mode != ModIconsPanel.ModIconsMode.None;
+        if (panel.Visible != show)
+            panel.Visible = show;
+    }
+
+    /// <summary>The Race / CTS records and medal (QC HUD_Mod_Race: a mode ranked by time and not a team race), or the
+    /// Assault role.</summary>
+    private void UpdateModeHudIcon(ModIconsPanel panel, VortexArena.Net.ModeHud hud)
+    {
+        bool show = true;
+        if (hud.Kind == VortexArena.Net.ModeHudKind.Assault)
+        {
+            panel.Mode = ModIconsPanel.ModIconsMode.Assault;
+            panel.AssaultStatus = hud.AssaultRole;
+        }
+        else
+        {
+            double now = _client!.LatestServerTime;
+            panel.Mode = ModIconsPanel.ModIconsMode.Race;
+            panel.RaceModIconPb = hud.PersonalBest;
+            panel.RaceModIconServerRecord = hud.ServerRecord;
+            panel.RaceModIconStatus = RaceMedalShows(hud, now) ? hud.MedalStatus : -1;
+            panel.RaceModIconStatusName = hud.MedalName;
+            panel.RaceModIconStatusRankIsMine = true;
+            panel.RaceModIconStatusRemaining = hud.MedalTime + RaceMedalSeconds - now;
+            show = hud.ShowRecords;
+        }
         if (panel.Visible != show)
             panel.Visible = show;
     }
@@ -10803,6 +10505,16 @@ public sealed partial class NetGame : Node3D
             && string.Equals(BindInput.ResolvePress(@event), "cl_cmd hud minigame", StringComparison.OrdinalIgnoreCase))
         {
             RunBoundCommand("cl_cmd hud minigame");
+            GetViewport().SetInputAsHandled();
+            return;
+        }
+
+        // Replay, Tab held: a click on a scoreboard row follows that player. Mouse buttons never reach the binds here.
+        if (ReplayPointing && @event is InputEventMouseButton pick)
+        {
+            if (pick is { Pressed: true, ButtonIndex: MouseButton.Left }
+                && _scoreboard.PlayerAt(_scoreboard.GetGlobalTransformWithCanvas().AffineInverse() * pick.Position) is var picked and not 0)
+                RunCommand?.Invoke(FormattableString.Invariant($"camera_follow {picked}"));
             GetViewport().SetInputAsHandled();
             return;
         }
@@ -13113,7 +12825,7 @@ public sealed partial class NetGame : Node3D
                 }
                 else if (!_guestSnapshotReceived)
                 {
-                    ulong nowMs = Time.GetTicksMsec();
+                    ulong nowMs = Time.GetTicksMsec(); // capture-audit: map editor co-edit snapshot wait grace; editor-only
                     if (_guestSnapshotWaitStartMsec == 0)
                         _guestSnapshotWaitStartMsec = nowMs;
                     // Give the host a short grace window to send its snapshot (and keep waiting while chunks
@@ -13904,7 +13616,7 @@ public sealed partial class NetGame : Node3D
                         b2 => b2.SubmodelIndex == 0 || !_editor.PickIndex.HiddenSubmodels.Contains(b2.SubmodelIndex))
                     : null;
                 Vmap.EditorLightBake.RaysTraced = 0;
-                _bakeClock = Time.GetTicksMsec();
+                _bakeClock = Time.GetTicksMsec(); // capture-audit: map editor bake timing log
                 bool bounce = Menu.MenuState.Cvars is not { } bc2
                     || string.IsNullOrEmpty(bc2.GetString(Vmap.EditorLighting.CvarBakeBounce))
                     || bc2.GetFloat(Vmap.EditorLighting.CvarBakeBounce) != 0f;
@@ -13952,13 +13664,13 @@ public sealed partial class NetGame : Node3D
         Vmap.EditorLightBake.NoteWorldBuilt(_editorLights is { Baking: true } && !wantAtlas);
         if (_editorLights is { Baking: true } && !_atlasBakePending)
             GD.Print($"[EditorLighting] bake: {Vmap.EditorLightBake.RaysTraced:N0} shadow rays in "
-                + $"{Time.GetTicksMsec() - _bakeClock} ms");
+                + $"{Time.GetTicksMsec() - _bakeClock} ms"); // capture-audit: map editor bake timing log
         if (_atlasBakePending)
         {
             _atlasBakePending = false;
             _bakeAtlasNextBuild = false;
             _atlasLuxelOverride = 0f;
-            _bakeClock = Time.GetTicksMsec();
+            _bakeClock = Time.GetTicksMsec(); // capture-audit: map editor bake timing log
             Vmap.EditorShadowTrace.ShadowSnapshot? snap = _pendingTraceSnapshot;
             _pendingTraceSnapshot = null;
             _pendingTraceCount = _pendingTrace?.OccluderCount ?? 0;
@@ -13985,7 +13697,7 @@ public sealed partial class NetGame : Node3D
             _bakePending = false;
             _bakeShadowsNextBuild = false;
             Vmap.EditorLightBake.Deferred = false;
-            _bakeClock = Time.GetTicksMsec();
+            _bakeClock = Time.GetTicksMsec(); // capture-audit: map editor bake timing log
             // Now arm the REAL bake — traced shadows, dirt and bounce — for the worker.
             Vmap.EditorShadowTrace.ShadowSnapshot? snap = _pendingTraceSnapshot;
             _pendingTraceSnapshot = null;
@@ -14200,7 +13912,7 @@ public sealed partial class NetGame : Node3D
                 Vmap.VmapService.EditorOutputDirectory(),
                 mapName + VmapPackage.Extension));
 
-        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var sw = System.Diagnostics.Stopwatch.StartNew(); // capture-audit: editor map-bake diagnostic timer, never runs in capture
         string docHash = VmapBuildCache.ComputeDocumentHash(doc);
         var bakeOptions = new VmapOccluderBakeOptions
         {
@@ -16164,7 +15876,7 @@ public sealed partial class NetGame : Node3D
             string dir = Vmap.VmapService.EditorOutputDirectory();
             System.IO.Directory.CreateDirectory(dir);
 
-            string stamp = DateTime.UtcNow.ToString("yyyy-MM-dd HH:mm:ss",
+            string stamp = DateTime.UtcNow.ToString("yyyy-MM-dd HH:mm:ss", // capture-audit: map editor export stamp
                 System.Globalization.CultureInfo.InvariantCulture);
 
             System.IO.File.WriteAllText(System.IO.Path.Combine(dir, $"{_map}.waypoints"), net.SaveToText(stamp));
@@ -17580,16 +17292,23 @@ public sealed partial class NetGame : Node3D
     /// needs an actual visible pointer for hover/click selection, just like the other HUD
     /// menus. Without this check the FPS mouse capture is reasserted on every frame of
     /// voting and its mouse navigation becomes effectively invisible (issue #38).</summary>
-    private bool UiOwnsCursor => UiOwnsInput || (_editorHudShell?.PointerVisible ?? false);
+    /// <summary>The scoreboard key is held in a replay (or on a relay): the mouse is a cursor for the player rows and
+    /// the control bar instead of looking around.</summary>
+    private bool ReplayPointing => _replayBar is { Visible: true } && BindTable.ShowScores && !VideoCaptureHook.Active;
+
+    private bool UiOwnsCursor => UiOwnsInput
+                                 || (_editorHudShell?.PointerVisible ?? false);
 
     /// <summary>Whether an in-world HUD UI also takes the movement keys. The map editor's free pointer is told apart,
     /// because the Decorate workspace keeps flying under it (<see cref="FliesWithPointer"/>).</summary>
-    private bool UiOwnsInput => _replayBar is { WantsCursor: true } || _fullHud?.MapVote.Visible == true
+    private bool UiOwnsInput => _fullHud?.MapVote.Visible == true
                                  || _scoreboard is { WantsCursor: true }
                                  || MinigameMenuOpen || QuickMenuOpen || _radar is { Clickable: true }
                                  || (_editorOrtho?.IsOpen ?? false) || EditorMenuOpen || EditorDialogOpen
                                  || EditorSettingsOpen
                                  || (_editorHudShell?.IsAnyOverlayOpen ?? false)
+                                 || ReplayPointing // Tab in a replay: click a player, drag the seek bar
+                                 || CampathEditorPointing // [T75] the camera-path editor panel (NetGame.CampathEditor.cs)
                                  || VortexArena.Game.Client.ScreenshotCommentPrompt.IsOpen;
 
     /// <summary>True while the unified Map Editor Settings dialog is open (backlog S1).</summary>
@@ -17627,7 +17346,7 @@ public sealed partial class NetGame : Node3D
 
         if (_carrier is not null && _carrier.FixAngle)
         {
-            float now = Time.GetTicksMsec() * 0.001f;
+            float now = Time.GetTicksMsec() * 0.001f; // capture-audit: prediction-path fix-angle echo window; a replay predicts nothing
             // REPLAY-ECHO GUARD: the reconcile replay re-simulates the unacked ticks every frame, and near a
             // warpzone seam a replay from a post-warp base can spuriously re-cross a zone the server never did —
             // stamping a BACK-ROTATED facing (observed live: predicted 172 re-stamped right after the correct
@@ -17970,7 +17689,7 @@ public sealed partial class NetGame : Node3D
     {
         int ping = _client?.PingMs ?? 0;
         _fireSoundLedger.EchoWindow = Math.Clamp(ping * 0.002f + 0.35f, 0.4f, 2f);
-        return Time.GetTicksMsec() * 0.001f;
+        return Time.GetTicksMsec() * 0.001f; // capture-audit: fire-sound ledger: pairs predicted shots with their echo; a replay predicts none, so nothing is dropped
     }
 
     /// <summary>The active weapon's id + primary fire sound + refire interval, or false when it can't be predicted
@@ -18209,7 +17928,7 @@ public sealed partial class NetGame : Node3D
         if (active != _inputActive)
         {
             _inputActive = active;
-            if (!active) { BindTable.ReleaseAll(); _attackHeld = false; }
+            if (!active) { BindTable.ReleaseAll(keepShowScores: ReplayPointing); _attackHeld = false; }
         }
 
         float forward = 0f, side = 0f, up = 0f;
@@ -18230,7 +17949,7 @@ public sealed partial class NetGame : Node3D
             if (_tapLatch.Sample(BindTable.MoveButton.Use)) buttons |= InputButtons.Use;
             if (IsEditorFreeFly && _shiftFly.Sample(Input.IsKeyPressed(Key.Shift), Input.IsKeyPressed(Key.Ctrl),
                     Input.IsMouseButtonPressed(MouseButton.Left), Input.MouseMode == Input.MouseModeEnum.Visible,
-                    Time.GetTicksMsec() / 1000.0))
+                    Time.GetTicksMsec() / 1000.0)) // capture-audit: map editor free-fly shift-tap detector; editor-only
             {
                 up = Math.Max(up, 0f);
                 buttons &= ~InputButtons.Crouch;
@@ -18248,6 +17967,7 @@ public sealed partial class NetGame : Node3D
         }
         else
             _tapLatch.Skip(); // a press the menu/console owned is not a tap when play resumes
+        buttons |= TakeCameraFollowPulse(); // [T79] camera_follow while observing live (NetGame.Camera)
 
         // While FOLLOWING a player (spectatee_status > 0), the server keeps us MOVETYPE_NONE and glues us to the
         // spectatee — so suppress local movement (don't predict our own walk, which would fight the follow-cam),
@@ -18299,9 +18019,9 @@ public sealed partial class NetGame : Node3D
         // control depends on the exact mix of keys, which that turn alters slightly, so only commands that can
         // shoot are converged; the time after them is for weapons that fire on release.
         if (impulse != 0 || (buttons & (InputButtons.Attack | InputButtons.Attack2 | InputButtons.Hook)) != 0)
-            _chaseAimUntil = Time.GetTicksMsec() + 500;
+            _chaseAimUntil = Time.GetTicksMsec() + 500; // capture-audit: live player shoulder-cam convergence window; replay uses recorded snapshots
         NVec3 aimAngles = _viewAngles;
-        if (_chaseAim is { } chase && Time.GetTicksMsec() < _chaseAimUntil)
+        if (_chaseAim is { } chase && Time.GetTicksMsec() < _chaseAimUntil) // capture-audit: live player shoulder-cam convergence window; replay uses recorded snapshots
         {
             aimAngles.X = Mathf.Clamp(aimAngles.X + chase.PitchOffset, -90f, 90f);
             aimAngles.Y += chase.YawOffset;
@@ -18909,7 +18629,7 @@ public sealed partial class NetGame : Node3D
     /// render center/info text too. HudNotifications routes by type internally.</summary>
     private void OnNotificationReceived(ClientNet.NotificationEvent e)
     {
-        if (_notifications is null)
+        if (_notifications is null || RouteReplayRebuildNotification(e)) // [T76] silent, backdated replay rebuild
             return;
         _notifications.OnNotification(e.Notification, e.Type, e.Text, e.StringArgs, e.FloatArgs);
     }
@@ -20209,6 +19929,16 @@ public sealed partial class NetGame : Node3D
         string a = (address ?? "").Trim();
         if (a.Length == 0)
             return ("127.0.0.1", defaultPort);
+        // [host]:port / [v6] (the form RedirectTrail hands over for an IPv6 relay): the brackets are not part of
+        // the host ENet resolves.
+        if (a.StartsWith('[') && a.IndexOf(']') is int close and > 0)
+        {
+            string rest = a[(close + 1)..];
+            int p6 = defaultPort;
+            if (rest.StartsWith(':') && int.TryParse(rest[1..], out int parsed) && parsed is > 0 and <= 65535)
+                p6 = parsed;
+            return (a[1..close], p6);
+        }
         int colon = a.LastIndexOf(':');
         if (colon > 0 && colon < a.Length - 1
             && int.TryParse(a[(colon + 1)..], out int port) && port is > 0 and <= 65535)

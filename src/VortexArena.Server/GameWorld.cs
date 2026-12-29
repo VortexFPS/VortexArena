@@ -737,10 +737,10 @@ public sealed partial class GameWorld
     /// (players stand still) so the core is runnable with no net layer; the net/bot layer replaces this to
     /// feed real commands. Returns the input for a given client this tick.
     /// </summary>
-    public Func<Player, IMovementInput> InputProvider { get; set; } = static _ => ZeroInput;
+    public Func<Player, IMovementInput> InputProvider { get; set; }
 
-    /// <summary>Refresh the shared zero input's FrameTime to the live tick before a tick consumes it.</summary>
-    public void RefreshZeroInput() => ZeroInput.FrameTime = Simulation.TickSeconds;
+    /// <summary>Refresh this world's default zero input FrameTime to the live tick before a tick consumes it.</summary>
+    public void RefreshZeroInput() => _zeroInput.FrameTime = Simulation.TickSeconds;
 
     /// <summary>
     /// Per-frame (variable-dt) mode: the per-command movement batch for this player THIS tick — one entry per
@@ -751,9 +751,9 @@ public sealed partial class GameWorld
     /// </summary>
     public Func<Player, IReadOnlyList<IMovementInput>?>? TickMovementBatch { get; set; }
 
-    // FrameTime refreshed per use from the LIVE tick (sys_ticrate); single-writer (the server tick).
-    // NOT readonly: MovementInput is a struct, so RefreshZeroInput's field write needs a mutable field.
-    private static MovementInput ZeroInput = new() { FrameTime = SimulationLoop.TicRate };
+    // FrameTime refreshed per use from this world's LIVE tick (sys_ticrate); instance-scoped so concurrent or
+    // sequential GameWorld instances (e.g. tests booting at 64 Hz vs 72 Hz) never contaminate each other.
+    private MovementInput _zeroInput = new() { FrameTime = SimulationLoop.TicRate };
 
     /// <summary>
     /// True when this world runs on the process-wide SHARED cvar store (the menu/console/client store handed in
@@ -779,6 +779,7 @@ public sealed partial class GameWorld
         _usingSharedStore = sharedCvars is not null;
         Services = new EngineServices(collision, sharedCvars);
         Simulation = new SimulationLoop(Services, collision);
+        InputProvider = _ => _zeroInput;
     }
 
     /// <summary>
@@ -815,7 +816,7 @@ public sealed partial class GameWorld
         //    also see client edicts — the entity-table fix (QC the client list joins the global entity list).
         //    GameInit.Boot sets Api.Services itself, so we hand IT the wrapper (not the bare facade) to keep
         //    the player-visible entity service ambient.
-        ServerServices = new ServerServices(Services);
+        ServerServices = new ServerServices(Services) { MonsterField = GetMonsterField };
         GameInit.Boot(ServerServices);              // Api.Services = ServerServices; + movement/damage/registries
 
         // Wire the Porto weapon's portal placement to the warpzone manager (QC the lib/warpzone portal subsystem):
@@ -872,6 +873,7 @@ public sealed partial class GameWorld
         // 60 Hz server). Unset/0 (tests, bare worlds) keeps the engine default via the setter's fallback.
         float bootTicrate = Api.Cvars.GetFloat("sys_ticrate");
         Simulation.TickSeconds = bootTicrate > 0f ? bootTicrate : SimulationLoop.TicRate;
+        RefreshZeroInput();
         VortexArena.Common.Diagnostics.Log.Info(
             $"[GameWorld] tick rate: sys_ticrate={bootTicrate} -> {1f / Simulation.TickSeconds:0.#} Hz" +
             (bootTicrate <= 0f ? " (engine default; cfg layer not in this store)" : "") +
@@ -1379,7 +1381,7 @@ public sealed partial class GameWorld
     private static bool SpawnedByMod(EntityDict dict, Entity e, out Entity? result)
     {
         result = e;
-        if (!GameHooks.FireMapEntitySpawn(dict.ClassName, e.Origin, e.Angles, dict.Fields, ref result)) return false;
+        if (!GameHooks.FireMapEntitySpawn(e.ClassName, e.Origin, e.Angles, dict.Fields, ref result)) return false;
         if (!ReferenceEquals(result, e) && !e.IsFreed) Api.Entities.Remove(e);
         if (result is { IsFreed: true }) result = null;
         if (result is not null && !string.IsNullOrEmpty(result.TargetName)) MapMover.IndexRegister(result);
@@ -1405,6 +1407,19 @@ public sealed partial class GameWorld
         if (_policyDirty) SyncBotPolicy();
     }
 
+    private Bot.Neural.NavField? GetMonsterField()
+    {
+        if (Bots.Neural != null) return Bots.Neural.Field;
+        if (TrainingMode) return null;
+        // Classic bot servers need no policy or bake until a monster actually moves.
+        if (NeuralBots == null)
+        {
+            NeuralBots = new Bot.Neural.NeuralBotService { Log = NeuralLog, VfsReader = NavFieldReader };
+            NeuralBots.BeginMap(MapName, Collision, Services.EntityTable.All, null, Cvars.Bool("bot_neural_bake"), Warpzones.Zones);
+        }
+        return NeuralBots.Field;
+    }
+
     private void SyncBotPolicy()
     {
         _policyDirty = false;
@@ -1421,7 +1436,10 @@ public sealed partial class GameWorld
             Bots.Neural = NeuralBots = service;
         }
         else
+        {
             NeuralBots.LoadWeights(weights);
+            Bots.Neural = NeuralBots;
+        }
     }
 
     /// <summary>
@@ -1895,10 +1913,11 @@ public sealed partial class GameWorld
         // "found" team-spawn latch / request flag from a prior match could leak across a map change that reuses
         // the same gametype object. (The forteams mask is recomputed from the live spots each selection.)
         SpawnSystem.ResetTeamSpawns();
+        SoundSystem.Reset();
         (GameType as Race)?.BindSpawnSelection();
 
         // Demo: drive the engine recorder via the host hooks (left null until a host wires them).
-        if (!ReplayMode && (Cvars.Bool("sv_autodemo") || Demo.AlsoRecord))
+        if (!ReplayMode)
             Demo.OnMatchStart(MapName, GameType?.NetName ?? DefaultGameType, Clients.Players);
 
         // Client lifecycle: feed the connect/spawn/disconnect hooks into the §5 systems.
@@ -1987,6 +2006,11 @@ public sealed partial class GameWorld
         return currentlyPlaying < limit;
     }
 
+    /// <summary>Permanent restrictions that a free slot cannot overcome. Check only for a required player,
+    /// before registering a client; an ordinary server may still let a play-banned identity watch.</summary>
+    public bool CanAdmitRequiredPlayer(string netAddress, string persistentId) =>
+        !Clients.WatchOnly && GameType is not EditorMode && !Bans.IsPlayBanned(netAddress, persistentId);
+
     /// <summary>
     /// QC <c>nJoinAllowed(NULL)</c> — the getstatus branch (server/client.qc:2171-2210): how many player slots
     /// this server should ADVERTISE as free, for the browser's <c>qcstatus</c> S token.
@@ -2006,13 +2030,17 @@ public sealed partial class GameWorld
             || (Teamplay.IsTeamGame && TeamsLocked))
             return 0;
 
-        int totalClients = 0, currentlyPlaying = 0;
+        int totalClients = 0, currentlyPlaying = 0, pending = 0;
         IReadOnlyList<ClientManager.ClientInfo> roster = Clients.Clients;
         for (int i = 0; i < roster.Count; i++)
         {
+            if (!roster[i].TakesSeat)
+                continue; // [T80] watch-only spectators connect through their own reserve, not a seat
             totalClients++; // QC counts every client, bots included
             if (!roster[i].Player.IsObserver) // QC IS_PLAYER(it) || INGAME(it)
                 currentlyPlaying++;
+            else if (roster[i].PendingSeat)
+                pending++;
         }
 
         int connectionRoom = Bots.MaxClients - totalClients; // QC maxclients - totalClients
@@ -2022,7 +2050,9 @@ public sealed partial class GameWorld
             freeSlots += Bots.BotsWouldLeave;
         // QC client.qc:2202-2203. Clamped at 0 as well: QC can return a negative here on an over-full roster, and
         // a negative S token would read as garbage to the browser.
-        return System.Math.Min(freeSlots, System.Math.Max(0, connectionRoom));
+        // Reserve the seat as soon as admission succeeds, including during the one-second
+        // observer grace period. A disconnect removes the reservation with the roster entry.
+        return System.Math.Clamp(freeSlots - pending, 0, System.Math.Max(0, connectionRoom));
     }
 
     /// <summary>QC the ClientConnect tail: enforce bans, init anticheat/timeout, log connect/join, register stats.</summary>
@@ -2217,6 +2247,16 @@ public sealed partial class GameWorld
             motd = motd.Replace("\\n", "\n");
             yield return motdHeading ? $"^9↓ Server's message ↓^7\n{motd}" : motd;
         }
+
+        // Alpha fair-play disclosure: whenever server-side anti-cheat gameplay telemetry (.vxac) is active,
+        // surface an unambiguous disclosure line inside WelcomeBriefing on connect (zero wire-version bump).
+        if (Cvars.Bool("sv_anticheat_telemetry"))
+        {
+            string notice = Api.Cvars.GetString("sv_anticheat_telemetry_notice") ?? "";
+            if (string.IsNullOrWhiteSpace(notice))
+                notice = "Fair-play notice: this server records anonymized gameplay telemetry and match demos for server-side anti-cheat analysis.";
+            yield return $"^5{notice}^7";
+        }
     }
 
     /// <summary>
@@ -2327,6 +2367,7 @@ public sealed partial class GameWorld
         // QC ClientDisconnect: Send_Notification(NOTIF_ALL, NULL, MSG_INFO, INFO_QUIT_DISCONNECT, this.netname) —
         // the "<name> disconnected" notification line (server/client.qc:1297; N_CHATCON).
         NotificationSystem.Info("QUIT_DISCONNECT", p.NetName);
+        MatchEvents.Raise(MatchEventKind.PlayerLeave, p, objectTeam: (int)p.Team, detail: p.NetName);
 
         // QC MUTATOR_HOOKFUNCTION(lms, ClientDisconnect) → lms_RemovePlayer: rank the leaver + reshuffle the other
         // ranks (and record last-forfeiter health/armor + broadcast INFO_LMS_NOLIVES). A disconnect sets
@@ -2516,6 +2557,9 @@ public sealed partial class GameWorld
     /// </summary>
     public void Shutdown()
     {
+        // NextLevel runs before the winning tick is encoded. Keep the tap through that snapshot,
+        // its events, and the intermission ballot; the actual map teardown is the recording boundary.
+        Demo.OnMatchEnd();
         if (TrainingMode)
             PlayerPhysics.SuppressMovementSounds = false;
 
@@ -2738,6 +2782,8 @@ public sealed partial class GameWorld
 
     private void OnStartFrame()
     {
+        Commands.PumpMatrix();
+
         // [T63] Replay: the recorded match is injected (ServerNet.ReplaySource), not simulated — no match logic
         // runs here (warmup, bots, anticheat, contents/fall damage, vote, deferred cmds, mutator hooks, announcer).
         // The per-client observer movement (the free-fly viewer) lives in the sim's per-client move step, not this
@@ -2768,8 +2814,6 @@ public sealed partial class GameWorld
             }
             return;
         }
-
-        Commands.PumpMatrix();
 
         // Apply any runtime balance change (g_balance_* set via console/script/vote) before the tick reads weapon
         // stats: re-seed every weapon's cached balance block from the now-current cvars (QC autocvars are live).
@@ -2944,7 +2988,9 @@ public sealed partial class GameWorld
                 if (svSpectateOff)
                 {
                     ClientManager.ClientInfo? info = Clients.InfoOf(p);
-                    if (info is not null)
+                    // [T80] The initial must-play observer has its own bounded join attempts, starting only
+                    // after any required mod is ready. Later eliminations or demotions are legitimate observers.
+                    if (info is not null && !info.MustPlay)
                     {
                         float spectatorTime = info.JoinTime; // QC spectatortime = jointime on PutObserverInServer
                         float cutoff = spectatorTime + blockTime;
@@ -3730,6 +3776,7 @@ public sealed partial class GameWorld
     /// </summary>
     private void OnEndFrame()
     {
+        Bot.BotTracewalk.EndTickBudget();
         // 0) soft player collision (PORT EXTENSION sv_player_softcollision): every player has moved this tick
         //    — with player-vs-player movement clipping off (PlayerPhysics.PlayerClipFilter), slide any
         //    overlapping bodies apart before the gametype frame reads positions. Skip during countdown/
@@ -3836,6 +3883,8 @@ public sealed partial class GameWorld
             VortexArena.Common.Gameplay.Damage.DamageSystem.ClearHitSoundAccumulators(p);
             PlayerBody.FinishDeathFrame(p);
             _ragdolls?.EndTick(p);
+            if (p.IsBot && Bots.Neural != null)
+                Bots.BrainOf(p)?.BoundNeuralPitchAfterPhysics();
         }
 
         // 5) the post-resolution server hook (QC the tail of the server frame).
@@ -5057,7 +5106,7 @@ public sealed partial class GameWorld
             RunCheckRulesWorld();
 
         // QC NextLevel: fire the once-per-match end hooks the moment intermission begins (winners, event log,
-        // player-stats report, campaign decision, demo stop).
+        // player-stats report, campaign decision).
         if (Intermission.Running && !_nextLevelFired)
         {
             _nextLevelFired = true;
@@ -5330,7 +5379,7 @@ public sealed partial class GameWorld
     /// <summary>
     /// QC <c>NextLevel</c>: the once-per-match end-of-match bookkeeping fired when intermission begins — mark the
     /// winners (so campaign/playerstats see <see cref="Player.Winning"/>), emit the <c>:gameover</c> event-log
-    /// line, build the player-stats game report, run the campaign win/lose decision, and stop demo recording.
+    /// line, build the player-stats game report, and run the campaign win/lose decision.
     /// </summary>
     private void NextLevel()
     {
@@ -5373,9 +5422,6 @@ public sealed partial class GameWorld
                 checkrulesEquality: _checkRulesEquality,
                 cheatCount: Cheats.CheatCountTotal,
                 timeNow: Time);
-
-        // QC the demo stop at match end.
-        Demo.OnMatchEnd();
 
         // QC MUTATOR_CALLHOOK(MatchEnd): the trailing match-end hook (CTF flag cleanup, kh_finalize, instagib
         // countdown stop). Fired last, mirroring NextLevel's order.
@@ -5787,6 +5833,8 @@ public sealed partial class GameWorld
                 continue;
             }
 
+            // A pre-spawn mutator may replace the classname. Dispatch the same name to mods and built-ins.
+            cls = e.ClassName;
             if (SpawnedByMod(dict, e, out Entity? replacement))
             {
                 if (replacement is not null)
@@ -6137,6 +6185,9 @@ public sealed partial class GameWorld
     /// </summary>
     public void RestartMatch()
     {
+        // An explicit restart begins a fresh match without tearing down this world.
+        if (!ReplayMode)
+            Demo.OnMatchStart(MapName, GameType?.NetName ?? DefaultGameType, Clients.Players);
         Intermission.Reset();
         OverTime.Reset(); // [T42] clear the overtime / sudden-death checkrules state for the fresh match
         // re-arm the end-of-match flow + the per-match infrastructure so a fresh match runs clean.
@@ -6249,13 +6300,18 @@ public sealed partial class GameWorld
         // QC: run each (non-client) map entity's .reset callback, then re-spawn the players.
         ResetMapObjects();
 
-        var players = Clients.Players;
+        var roster = Clients.Clients;
         if (GameType is KeyHunt keyHunt)
             keyHunt.ResetMap(KeyHuntGameStartTime);
 
-        for (int i = 0; i < players.Count; i++)
+        for (int i = 0; i < roster.Count; i++)
         {
-            Player p = players[i];
+            ClientManager.ClientInfo info = roster[i];
+            // Reset is not an initial join: don't bypass grace, a required mod or a blocked join.
+            // CA explicitly admits queued participants at the round boundary below.
+            if (info.SpectatorOnly || (info.PendingSeat && GameType is not ClanArena))
+                continue;
+            Player p = info.Player;
             if (GameType is ClanArena && !ClanArena.IsParticipant(p) && !p.IsBot)
                 continue;
             p.Velocity = System.Numerics.Vector3.Zero;

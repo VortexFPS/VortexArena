@@ -206,7 +206,7 @@ internal static class SkyStore
             }
             var bake = new SkyBake(ReadCube(size.Face), clouds ? ReadCube(size.CloudFace) : null, light);
             if (reader.ReadUInt32() != EndMarker || zip.ReadByte() != -1) return null;
-            File.SetLastWriteTimeUtc(path, DateTime.UtcNow);
+            File.SetLastWriteTimeUtc(path, DateTime.UtcNow); // capture-audit: disk sky cache LRU touch; never changes rendered pixels
             return bake;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or FormatException)

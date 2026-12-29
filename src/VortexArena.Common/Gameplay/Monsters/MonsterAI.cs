@@ -78,6 +78,9 @@ public static class MonsterAI
         /// <summary>Destination the monster is steering toward (QC .moveto).</summary>
         public Vector3 MoveTo;
 
+        // Pursue the last chase destination briefly without keeping a hidden attack target.
+        internal float SearchUntil;
+
         /// <summary>Optional explicit override destination (QC .monster_moveto; Vector3.Zero = unset).</summary>
         public Vector3 MonsterMoveTo;
 
@@ -611,8 +614,9 @@ public static class MonsterAI
         // QC: setthink(this, Monster_Think); this.nextthink = time; — hand the brain to the descriptor's Think,
         // re-armed every frame (Monster_Think re-sets nextthink = time). This is what makes a hand-placed
         // monster actually run; the simulation loop's SV_RunThink fires it.
-        e.Think = self => { self.NextThink = Now; st.Def.Think(self); };
-        e.NextThink = Now;
+        // At map load the clock can still be zero, which RunThink treats as unscheduled.
+        e.Think = self => { self.NextThink = MathF.Max(Now, 0.001f); st.Def.Think(self); };
+        e.NextThink = MathF.Max(Now, 0.001f);
 
         // QC sv_monsters.qc:1381: if (MUTATOR_CALLHOOK(MonsterSpawn, this)) return false; — a mutator may cancel
         // the spawn (e.g. instagib sets Mage skin=1; no mutator returns true so no cancel in practice).
@@ -978,10 +982,16 @@ public static class MonsterAI
                 || frozenEnemy
                 || fadedEnemy
                 || en.TakeDamage == DamageMode.No
-                || tooFar
-                || losBlocked)
+                || tooFar)
             {
                 self.Enemy = null;
+            }
+            else if (losBlocked)
+            {
+                self.Enemy = null;
+                if ((self.Flags & (EntFlags.Fly | EntFlags.Swim)) == 0 && st.MonsterMoveTo == Vector3.Zero
+                    && Api.Services is IMonsterNavigation nav && nav.WalkTarget(self, st.MoveTo) != null)
+                    st.LastTrace = st.SearchUntil = Now + 4f;
             }
             else
             {
@@ -1073,7 +1083,8 @@ public static class MonsterAI
             MonsterSound(self, st, "idle", 7f, true, SoundChannel.Voice);
 
         // Pick destination by movestate (Monster_Move_Target).
-        bool running = self.Enemy is not null || st.MonsterMoveTo != Vector3.Zero;
+        if (self.Enemy != null || st.MonsterMoveTo != Vector3.Zero) st.SearchUntil = 0;
+        bool running = self.Enemy is not null || st.MonsterMoveTo != Vector3.Zero || Now < st.SearchUntil;
         if (st.State != MonsterState_AttackMelee && (Now >= st.LastTrace || self.Enemy is not null))
             st.MoveTo = MoveTarget(self, st);
 
@@ -1086,11 +1097,14 @@ public static class MonsterAI
         }
 
         Vector3 moveTo = st.MoveTo;
+        Vector3? waypoint = !flyOrSwim && Api.Services is IMonsterNavigation nav
+            ? nav.WalkTarget(self, moveTo) : null;
         if (!flyOrSwim && (self.SpawnFlags & MonsterFlag_FlyVertical) == 0)
             moveTo.Z = self.Origin.Z; // ground movement is planar; gravity handles Z
 
         // Steer toward destination with a clamped yaw turn (QC steerlib_attract2 + shortangle_f clamp ±25°).
-        Vector3 steerTo = moveTo - self.Origin;
+        Vector3 steerTo = (waypoint ?? moveTo) - self.Origin;
+        if (waypoint.HasValue) steerTo.Z = 0;
         if (steerTo.LengthSquared() > 0f)
         {
             Vector3 wantAngles = QMath.VecToAngles(QMath.Normalize(steerTo));
@@ -1101,16 +1115,23 @@ public static class MonsterAI
             self.Angles = a;
         }
 
-        Vector3 forward = QMath.Forward(self.Angles);
+        // AttackCheck can turn the model back toward the enemy every frame.
+        // Keep locomotion independent so a monster can sidestep a wall while aiming.
+        Vector3 forward = waypoint.HasValue ? QMath.Normalize(steerTo) : QMath.Forward(self.Angles);
         float vzKeep = self.Velocity.Z;
 
         // Danger check ahead (Monster_CheckDanger): look a bbox-width ahead (or along velocity if fast).
         float bboxWidth = System.Math.Min(self.Maxs.X - self.Mins.X, self.Maxs.Y - self.Mins.Y);
         Vector3 ahead = self.Origin + self.ViewOfs
             + (self.Velocity.Length() > bboxWidth * 5f ? self.Velocity * 0.2f : forward * bboxWidth);
+        // Probe along the planned leg, never past a turn or along stale momentum.
+        if (waypoint.HasValue)
+            ahead = self.Origin + self.ViewOfs + forward * MathF.Min(bboxWidth, steerTo.Length());
         int danger = MonsterFramework.CheckDanger(self, ahead);
 
-        float dist = (moveTo - self.Origin).Length();
+        // The next cell can be inside melee range while the destination is still
+        // a floor away. Use the full goal distance when following a route.
+        float dist = ((waypoint.HasValue ? st.MoveTo : moveTo) - self.Origin).Length();
         bool atTarget = dist <= System.Math.Max(16f, st.AttackRange * 0.5f);
 
         if (danger == 0 && !atTarget)
@@ -2074,6 +2095,7 @@ public static class MonsterAI
         self.Enemy = null;                   // QC: this.enemy = NULL
         self.GoalEntity = null;              // QC: this.goalentity = NULL
         st.AttackFinished = 0f;              // QC: this.attack_finished_single[0] = 0
+        st.SearchUntil = st.LastTrace = 0f;
         st.MoveTo = self.Origin;             // QC: this.moveto = this.origin
     }
 
@@ -2154,6 +2176,7 @@ public static class MonsterAI
             st.SpawnTime = Now;
             st.PainFinished = Now;
             st.Anim = MonsterAnim.Idle;
+            st.SearchUntil = st.LastTrace = 0f;
             st.DeathLanded = false; // a respawned monster's corpse-landed flag must clear so it isn't stuck on die2
             // QC Monster_Miniboss_Setup:523-528 re-applies EF_RED on a RESPAWNED miniboss (MarkDead cleared
             // s.Effects to 0). A regular monster comes back with no glow.

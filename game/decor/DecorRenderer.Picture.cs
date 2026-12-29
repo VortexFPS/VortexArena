@@ -23,6 +23,7 @@ public sealed partial class DecorRenderer
         public AssetSystem? Assets;
         public MapLighting MapLighting;
         public bool Editable;
+        public float UnlitAmbientFloor;
         public DecorLightingPreviewConfig LightingConfig = DecorLightingPreviewConfig.Empty;
         public Func<DecorSolution, DecorLightingPreviewConfig>? LightingFor;
         public Prepared? Prepared; // only while it is being built
@@ -71,6 +72,7 @@ public sealed partial class DecorRenderer
     private AssetSystem? _assets => _picture.Assets;
     private MapLighting _mapLighting => _picture.MapLighting;
     private bool _editable => _picture.Editable;
+    private float _unlitAmbientFloor => _picture.UnlitAmbientFloor;
     private bool Enhanced => _mapLighting.Path == LightingPath.Enhanced;
     private DecorLightingPreviewConfig _lightingConfig { get => _picture.LightingConfig; set => _picture.LightingConfig = value; }
     private Func<DecorSolution, DecorLightingPreviewConfig>? _lightingFor { get => _picture.LightingFor; set => _picture.LightingFor = value; }
@@ -163,7 +165,7 @@ public sealed partial class DecorRenderer
     {
         if (_building == null) return false;
         using var scope = Prof.Sample("decor.build");
-        long start = Stopwatch.GetTimestamp();
+        long start = Stopwatch.GetTimestamp(); // capture-audit: incremental editor preview frame budget; runtime builds synchronously before play
         for (bool first = true; ; first = false)
         {
             if (!Step())
@@ -179,7 +181,7 @@ public sealed partial class DecorRenderer
                 return true;
             }
             bool waits = !_building.Steps.Current;
-            if (waits || Stopwatch.GetElapsedTime(start).TotalMilliseconds >= budgetMs) return false;
+            if (waits || Stopwatch.GetElapsedTime(start).TotalMilliseconds >= budgetMs) return false; // capture-audit: incremental editor preview frame budget; runtime builds synchronously before play
         }
     }
 

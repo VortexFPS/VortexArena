@@ -355,6 +355,9 @@ public static class Cvars
         new("bot_usemodelnames", "0"),
         new("bot_config_file", "bots.txt", "name and path of the bot configuration file"),
         new("skill", "8", "bot skill 0..10 (>100 = superbot); xonotic-server.cfg ships 8"),
+        new("bot_tactics", "0", "bot decision making / tactics: 0 = auto from skill, 1 = Low, 2 = Medium, 3 = High"),
+        new("bot_weapon_skill", "0", "bot weapon & aiming skill: 0 = auto from skill, 1 = Novice .. 5 = Near-Aimbot"),
+        new("bot_movement_skill", "0", "bot movement & bunnyhop skill: 0 = auto from skill, 1 = Basic .. 5 = Speedrunner"),
         new("skill_auto", "0"),
         new("bot_god", "0"),
         new("bot_nofire", "0"),
@@ -416,6 +419,23 @@ public static class Cvars
         new("bot_neural_auto_reset", "1", "immediately respawn arrived/dead training agents onto fresh routes within a world episode (always off in --policy eval)"),
         new("bot_neural_expert_aim_ownership", "1", "1 = expert BotAim owns camera angles and combat weapon during active combat tracking; 0 = legacy neural mouse ownership"),
         new("bot_neural_settle_guard", "1", "1 = programmatic settle guard holds neutral posture once a Stop/Hold destination has settled; 0 = raw policy unguarded"),
+        new("bot_neural_water_resolve", "0", "1 = unified cached water-column span resolution for deep pools when ordinary same-layer resolution fails; 0 = stock (default)"),
+        new("bot_neural_failure_replay", "0", "1 = training-only prioritized failure scenario replay; 0 = disabled (default)"),
+        new("bot_neural_traversal_gaze", "0", "1 = tick-rate traversal gaze in all environments; 0 = legacy training deltas (guarded live bots always use smooth gaze)"),
+        new("bot_neural_w26_weapons", "0", "Enable advanced movement weapons outside their dedicated stages and live movement grades"),
+        new("bot_neural_pro_strafe", "0", "1 = safe bounded wish-angle strafejump assistance and speed shaping; 0 = disabled (default)"),
+        new("bot_neural_real_map_speed_sup", "0", "Training only: label verified real-map strafe jump opportunities with train_supervision"),
+        new("bot_neural_fast_capture_reward", "0", "Training only: bonus for new safe route progress and fast completion"),
+        new("bot_neural_speed_drills", "0", "1 = generated straight/gentle-bend speed drill fixtures for designated S1/S2 hosts; 0 = normal real maps (default)"),
+        new("bot_neural_traversal_shadow", "0", "1 = compute proposed traversal gaze/strafe commands for diagnostics without applying them; 0 = disabled (default)"),
+        new("bot_neural_safety_verifier", "0", "1 = training-only forward physics trajectory safety verifier near exposed/hazard edges; 0 = disabled (default)"),
+        new("bot_neural_safety_early_ticks", "0", "Training only: override NeuralSafetyVerifier grounded short forecast horizon in 64 Hz ticks (clamped [32, 64]) and extend edge probes; 0 = legacy 32 ticks (default)"),
+        new("bot_neural_safety_progress_mask", "0", "Training only: when safe forward-progress steering exists, exclude braking/retreating bits from SafeActionMask to prevent timid stalling (W24-C); 0 = full 18-bit safe mask (default)"),
+        new("bot_neural_train_supervision", "0", "1 = training-only StepResult supervision trailer (speed-drill jump opportunities and safety-verifier corrective actions); 0 = disabled (default)"),
+        new("bot_neural_hazard_curriculum", "0", "1 = training-only explicit verified hazard-route curriculum (W22-F1) and geometry-derived training map weights (W22-F5); 0 = legacy route sampler (default)"),
+        new("bot_neural_climb_recovery", "1", "1 = landing-validated climb-restricted stagnant recovery under pro-strafe traversal (W22-F3a); 0 = disabled"),
+        new("bot_neural_ramp_jump_guard", "1", "1 = continuous single-cell ramp fix for RequiredJumpOrTransit optional-jump guard (W22-F3b); 0 = legacy CorridorA Z check"),
+        new("bot_neural_mw_hop_veto_speed", "320", "minimum horizontal speed (qu/s) for MovementWeapon cached-channel unsafe optional-hop veto on ordinary walk/ramp edges (W20-F2 / W22-F3b)"),
         new("bot_neural_isolate_generated", "1", "1 = give generated courses physically separated lanes per agent when Agents > 1; 0 = legacy shared spawn"),
         new("bot_neural_ctf_defender", "0", "1 = spawn a scripted opposing defender outside the learner batch in Stage 10 RealCtf"),
         new("bot_neural_ctf_live_role", "0", "1 = use live HavocBot CTF role strategy instead of the controlled capture objective planner in Stage 10 RealCtf"),
@@ -496,9 +516,51 @@ public static class Cvars
         // wrong one costs a download attempt and nothing else.
         new("sv_master_catalog_url", "", "base URL where this server's .pk3 packages can be downloaded ('' = none)"),
 
+        // ---- [T80] join access: the private duel server (planning/specs/demo-replay-and-spectator.md §18) ----
+        // DarkPlaces and Xonotic have no join password (only rcon_password), so there is no compatible name to
+        // reuse; sv_password on the server and `password` on the client follow the Quake/QW spelling players
+        // already know. Private: never shown by cvarlist/apropos values or copied into a QC VM. The password
+        // itself never crosses the wire (JoinPassword: an HMAC over the session challenge).
+        new("sv_password", "", CvarFlags.Private, "password players need to join this server ('' = none); spectators need it too unless sv_relay_address sends them to a relay"),
+        // Ids are SessionAuth fingerprints (64 lowercase hex chars; a refused player is told theirs). Space,
+        // comma or semicolon separated. The file is relative to the user data dir, one id per line, # comments.
+        new("sv_allowlist", "", "player ids allowed to PLAY here ('' = anyone with the password); spectators are not affected"),
+        new("sv_allowlist_file", "", "file (in the user data dir) listing more player ids for sv_allowlist, one per line"),
+        // Watch-only clients get their own pool beside the maxplayers seats, sized at server start
+        // (JoinAccessPolicy.SpectatorPeerReserve). 0 also forces every admitted client to play (JoinDecision.MustPlay).
+        new("sv_maxspectators", "-1", "watch-only clients allowed, outside the player seats; sized at server start, raising it later is clamped to that (-1 = a quarter of maxplayers, at least 2, 0 = no spectators at all: everyone admitted must play)"),
+        // A redirect, not a proxy: the match server refuses the spectator with this address and the client
+        // reconnects there by itself (ClientNet.RedirectAddress, RedirectTrail's loop guard).
+        new("sv_relay_address", "", "host:port of this match's relay; spectators (and anyone arriving to a full match) are sent there, and nobody may spectate here ('' = no relay)"),
+        // ---- [T80] relay uplink settings (VortexArena.Net.Relay) ----
+        new("sv_relay_key", "", CvarFlags.Private, "shared secret this server proves to its relay (at least 16 characters; same value on the relay)"),
+        new("sv_relay_delay", "0", "seconds the relay holds the match back from its viewers (0 = live; never below sv_relay_delay_min)"),
+        new("sv_relay_delay_min", "0", "the smallest relay delay this match allows, whatever sv_relay_delay says"),
+        new("sv_relay_chat", "0", "1 = chat from relay spectators reaches the players; 0 = it stays on the relay"),
+        // ---- [T80 F2] the streaming relay (planning/specs/demo-replay-and-spectator.md §18.3-18.7) ----
+        // The uplink address is the relay's UPLINK port, not the viewers' port sv_relay_address names: the two
+        // differ (a relay listens for its match server and for its viewers on separate sockets).
+        new("sv_relay_uplink", "", "host:port of the relay's uplink port this server pushes its match to ('' = no uplink; needs sv_relay_key)"),
+        new("sv_relay_chat_rate", "1", "relay spectator lines per second the match server lets through to its players, all spectators together"),
+        new("sv_relay_chat_burst", "5", "relay spectator lines the match server lets through at once before sv_relay_chat_rate applies"),
+        // Relay side (a process started with --relay). sv_relay_key is the same secret as on the match server.
+        new("sv_relay_listen_port", "26010", "UDP port a relay (--relay) listens on for its match server's uplink (--relay-listen overrides)"),
+        new("sv_relay_upstream", "", "on a relay: the only address allowed to push a match ('' = any server that proves sv_relay_key; --relay <addr> sets it)"),
+        new("sv_relay_dvr_seconds", "600", "on a relay: how far back a viewer can rewind behind the live picture, in seconds"),
+        new("sv_relay_dvr_viewers", "16", "on a relay: how many viewers may be off the live picture (paused or rewound) at once"),
+        new("sv_relay_buffer_mb", "256", "on a relay: memory cap for the buffered stream in MiB (the delay is always kept; the rewind window shrinks first)"),
+        new("sv_relay_catchup", "1", "on a relay: playback rate (1 to 1.25) used to catch up after the delay is shortened; 1 = drift correction only"),
+        new("sv_relay_record", "1", "on a relay: 1 = record every received match to demos/relay_*.xgd (the undelayed stream)"),
+        // [T80] the relay viewers' control bar: how often each viewer is told where their timeline stands
+        new("sv_relay_timeline_rate", "4", "on a relay: timeline updates per second sent to each viewer's replay control bar (1-20; 0 = none: the bar stays hidden, or hides within 3 s if already shown)"),
+        // Client side: the password a client answers a passworded server with (`password` in DP/QW), and
+        // whether it connects only to watch (JoinIntent.Spectate). Not saved, like DP's password.
+        new("password", "", CvarFlags.Private, "password sent to a server that asks for one (sv_password)"),
+        new("cl_connect_spectate", "0", "1 = connect to servers as a spectator only (a relay-enabled server redirects you to its relay)"),
+
         // ---- voting (server/command/vote.qc) ----
         new("sv_vote_call", "1", "allow players to call votes"),
-        new("sv_vote_change", "0", "allow changing a vote after casting"),
+        new("sv_vote_change", "1", "allow changing a vote after casting"),
         new("sv_vote_commands", "restart fraglimit gotomap nextmap endmatch reducematchtime extendmatchtime allready resetmatch kick cointoss movetoauto shuffleteams rebalanceplayer bots nobots votemode", "votable command whitelist"),
         new("sv_vote_command_restriction_votemode", "1;;", "votemode takes a mode and maybe a map"),
         new("sv_vote_menu", "1", "1 = offer players the vote menu, made from sv_vote_commands and sv_vote_menu_file; 0 = no menu, the vote command still works"),
@@ -518,7 +580,7 @@ public static class Cvars
         new("sv_vote_stop", "15", "cooldown after stopping your own vote"),
         new("sv_vote_majority_factor", "0.5", "overall yes-fraction to pass"),
         new("sv_vote_majority_factor_of_voted", "0.5", "yes-fraction of those who voted (at timeout)"),
-        new("sv_vote_no_stops_vote", "0", "caller voting no cancels their own vote"),
+        new("sv_vote_no_stops_vote", "1", "caller voting no cancels their own vote"),
         new("sv_vote_nospectators", "0", "0=spectators vote, 1=except warmup/intermission, 2=never"),
         new("sv_vote_gamestart", "0", "allow vote calling before the match starts"),
         new("sv_vote_limit", "160", "max votable command length (0 = no limit)"), // commands.cfg:361
@@ -655,6 +717,18 @@ public static class Cvars
         new("sv_autodemo_perclient", "0", Save, "record a per-client demo (0=off,1=players,2=all)"),
         new("sv_autodemo_perclient_discardable", "0", Save, "per-client demos may be auto-deleted"),
         new("demo_keyframe_interval", "144", Save, "demo keyframe cadence in ticks (~2s @ 72Hz) — file size vs seek latency"),
+        // [T76] spec §7: after a demo seek/rewind the viewer silently re-applies the notifications of this many
+        // seconds before the new playhead, so the kill feed and centerprints match first playback.
+        new("demo_seek_rebuild_window", "-1", Save, "seconds of kill feed/centerprints to restore on seek (-1 = cover HUD hold and fade, 0 = none)"),
+        // [T65] video-capture.md §11.7: reseed the client's visual random streams (gibs, particles, casings, decals)
+        // from the demo at every seek, so a seek to the same instant shows the same effects. A capture always seeds.
+        new("demo_visual_seed", "1", Save, "seed effect randomness (gibs, particles, casings) from the demo at each seek, so a seek repeats them (0 = unseeded)"),
+        // [T78] spec §17 bookmarks: demo_bookmark marks the recording; a jump lands `pre` seconds before the mark.
+        new("sv_demo_bookmark", "1", Save, "accept clients' demo_bookmark requests into the server demo (0 = refuse)"),
+        new("demo_bookmark_min_interval", "1", Save, "minimum seconds between accepted bookmarks from one player (debounce)"),
+        new("demo_bookmark_notify", "1", Save, "confirm each accepted demo bookmark in the console"),
+        new("demo_bookmark_pre", "10", Save, "seconds of demo before a bookmark that a jump (or clip export) starts at"),
+        new("demo_bookmark_post", "5", Save, "seconds of demo after a bookmark that a clip export includes"),
 
         // ---- world-item pickups (T35: common/items/* + server/items/items.qc; values from balance-xonotic.cfg
         //      + _all.cfg). Gametype item filters and the weapon-arena gate handle the default -1.
@@ -717,6 +791,29 @@ public static class Cvars
         // solid / unvised map / dead-or-spectating recipient sends everything). Default 1 = DP's default.
         // See ServerNet.BuildEntitySet/RelevantEntitiesFor.
         new("sv_cullentities_pvs", "1", "PVS-cull networked entities per client (DP SV_MarkWriteEntityStateToClient)"),
+
+        // Server-side deterministic line-of-sight entity trace culling (wallhack mitigation, Phase 0):
+        // layers multi-sample world-geometry occlusion traces with velocity/latency peek-lookahead and a
+        // brief post-visibility linger window on top of sv_cullentities_pvs so clients never receive
+        // positions of fully occluded enemies.
+        new("sv_cullentities_trace", "1", "Line-of-sight trace-cull occluded networked entities per client (wallhack mitigation)"),
+        new("sv_cullentities_trace_players_only", "1", "Restrict sv_cullentities_trace to player entities (1 = lowest CPU cost, 0 = all non-bmodel entities)"),
+        new("sv_cullentities_trace_samples_players", "8", "Max world-only LOS trace samples per occluded player check"),
+        new("sv_cullentities_trace_samples", "2", "Max world-only LOS trace samples per non-player entity check"),
+        new("sv_cullentities_trace_eyejitter", "16", "Wall-clamped eye jitter radius (qu) for LOS anti-wallhack probes"),
+        new("sv_cullentities_trace_enlarge", "0", "Proportional bounding-box expansion factor for LOS culling"),
+        new("sv_cullentities_trace_expand", "8", "Fixed bounding-box padding (qu) for LOS culling"),
+        new("sv_cullentities_trace_delay_players", "0.25", "Seconds a player remains networked after losing LOS (prevents corner flicker)"),
+        new("sv_cullentities_trace_delay", "1.0", "Seconds a non-player entity remains networked after losing LOS"),
+        new("sv_cullentities_trace_lookahead_max", "0.25", "Max velocity/latency peek-lookahead horizon (seconds) for LOS culling"),
+        new("sv_cullentities_trace_spectators", "0", "Also apply sv_cullentities_trace to observers/spectators (0 = off, 1 = on)"),
+
+        // Deterministic anti-cheat enforcement & privacy-safe Alpha gameplay telemetry sidecar (.vxac).
+        new("sv_anticheat_enforce_deterministic", "0", "Deterministic input/clock violation enforcement (0 = sanitize + log only, 1 = also enforce clock-budget clamping)"),
+        new("sv_anticheat_telemetry", "0", "Record anonymized server-side gameplay telemetry sidecars (.vxac.gz) for defensive anti-cheat research (0 = off, 1 = on)"),
+        new("sv_anticheat_telemetry_notice",
+            "Fair-play notice: this server records anonymized gameplay telemetry and match demos for server-side anti-cheat analysis (no client scanning, chat, or IP data in training exports).",
+            "Disclosure line appended to WelcomeBriefing whenever sv_anticheat_telemetry is enabled"),
 
         // ---- itemstime mutator (common/mutators/mutator/itemstime/itemstime.qc) ----
         // The itemstime mutator tracks respawn times for "timed" items (Mega/Big Health+Armor, Strength, Shield,

@@ -27,7 +27,36 @@ public static class Program
 
     /// <summary>Validate CLI flag combinations (exposed for unit tests of safety guards such as <c>--eval-held-out</c>).</summary>
     public static bool ValidateCliArgs(string[] args, out string? error)
-        => Options.Parse(args).Validate(out error);
+        => Options.Parse(args, applyExtraCvars: false).Validate(out error);
+
+    /// <summary>
+    /// Return the optional Wave 20 W20-F1 <c>StepResult</c> supervision trailer length in bytes
+    /// (<c>0</c> when <see cref="TrainingEnv.TrainSupervisionActive"/> is false; <c>4 + 6 * agents</c> when true).
+    /// </summary>
+    public static int GetStepResultSupervisionTrailerLength(TrainingEnv env)
+        => env.TrainSupervisionActive ? (4 + 6 * env.AgentCount) : 0;
+
+    /// <summary>
+    /// Zero-allocation serialization of the Wave 20 W20-F1 <c>StepResult</c> supervision trailer
+    /// (<c>[u32 magic 0x32505553 "SUP2"][u8 flags[agents]][u8 move[agents]][u32 safe_mask[agents]]</c>) when
+    /// <see cref="TrainingEnv.TrainSupervisionActive"/> is true; writes 0 bytes when inactive.
+    /// </summary>
+    public static int WriteStepResultSupervisionTrailer(TrainingEnv env, Span<byte> dst)
+    {
+        if (!env.TrainSupervisionActive)
+            return 0;
+        int agents = env.AgentCount;
+        int needed = 4 + 6 * agents;
+        if (dst.Length < needed)
+            throw new ArgumentException($"need at least {needed} bytes for supervision trailer", nameof(dst));
+        BinaryPrimitives.WriteUInt32LittleEndian(dst[0..4], TrainingEnv.TrainSupervisionTrailerMagic);
+        Span<uint> masks = agents <= 256 ? stackalloc uint[agents] : new uint[agents];
+        env.CopyTrainSupervision(dst.Slice(4, agents), dst.Slice(4 + agents, agents), masks);
+        int maskOff = 4 + 2 * agents;
+        for (int i = 0; i < agents; i++)
+            BinaryPrimitives.WriteUInt32LittleEndian(dst.Slice(maskOff + i * 4, 4), masks[i]);
+        return needed;
+    }
 
     private sealed class NoopNotificationSink : INotificationSink
     {
@@ -439,14 +468,14 @@ public static class Program
                               : "(feed-forward MLP)"));
         if (net.IsRecurrent)
             Console.WriteLine($"fingerprint    0x{net.LayoutFingerprint:x16}");
-        Console.WriteLine($"input          {net.InputSize} (this build expects {NeuralObservation.Size})");
+        Console.WriteLine($"input          {net.InputSize} (this build supports {NeuralObservation.Size}, {NeuralObservation.V2Size}, or legacy {NeuralObservation.LegacySize})");
         Console.WriteLine($"output         {net.OutputSize} (this build expects {ActionSpace.Size})");
         Console.WriteLine($"parameters     {net.ParameterCount:N0}");
         Console.WriteLine($"widest layer   {net.MaxLayerWidth}");
 
-        if (net.InputSize != NeuralObservation.Size || net.OutputSize != ActionSpace.Size)
+        if (!NeuralLayoutDescriptor.IsSupportedPolicyShape(net))
         {
-            Console.Error.WriteLine("[verify] FAILED: shape does not match this build's observation/action layout");
+            Console.Error.WriteLine("[verify] FAILED: shape/contract does not match this build's observation/action layout");
             return 1;
         }
 
@@ -552,8 +581,15 @@ public static class Program
     // serve
     // =============================================================================================
 
-    private static int RunServer(Options opts)
+    internal static int RunServer(Options opts)
     {
+        if (opts.EvalPolicyFlagged || !string.IsNullOrWhiteSpace(opts.PolicyPath))
+        {
+            Console.Error.WriteLine(
+                "[neural-host] ERROR: policy evaluation (--policy / --eval-policy) cannot enter training server mode");
+            return 2;
+        }
+
         InstallHeadlessNoopSinks();
 
         IPAddress bind = IPAddress.Loopback;
@@ -623,17 +659,57 @@ public static class Program
                             SendError(frames, TrainingEnv.SingleLearnerObjectiveStageError);
                             return 2;
                         }
+                        if (!string.IsNullOrWhiteSpace(opts.FailureReplayDir))
+                        {
+                            cfg.FailureReplayDir = opts.FailureReplayDir;
+                            cfg.FailureReplayHostId = opts.FailureReplayHost >= 0 ? opts.FailureReplayHost : 0;
+                        }
+                        if (!string.IsNullOrWhiteSpace(opts.FailureReplayRunId))
+                            cfg.FailureReplayRunId = opts.FailureReplayRunId;
+                        if (opts.FailureReplayGenerationExplicit)
+                            cfg.FailureReplayGeneration = opts.FailureReplayGeneration;
+
+                        bool replayEnabled = !string.IsNullOrWhiteSpace(cfg.FailureReplayDir)
+                            || opts.ReplayCvarRequested
+                            || (TrainingEnv.ExtraCvars.TryGetValue("bot_neural_failure_replay", out string? rVal)
+                                && float.TryParse(rVal, NumberStyles.Float, CultureInfo.InvariantCulture, out float rf)
+                                && rf != 0f);
+                        if (replayEnabled && cfg.Agents != 1)
+                        {
+                            SendError(frames, "failure replay requires agents == 1 (single learner per host)");
+                            return 2;
+                        }
+
+                        // Wave 18 W18-B: negotiate observation width (322, 576, or 608) via optional HELLO field or --obs-size.
+                        if (opts.ObsSizeExplicit && cfg.ObsSize > 0 && opts.ObsSize != cfg.ObsSize)
+                        {
+                            SendError(frames,
+                                $"observation size conflict: --obs-size {opts.ObsSize} vs HELLO requested {cfg.ObsSize}");
+                            return 2;
+                        }
+                        int negotiatedObsSize = cfg.ObsSize > 0
+                            ? cfg.ObsSize
+                            : (opts.ObsSizeExplicit ? opts.ObsSize : NeuralObservation.Size);
+                        if (!NeuralLayoutDescriptor.IsSupportedInputSize(negotiatedObsSize))
+                        {
+                            SendError(frames,
+                                $"unsupported observation size {negotiatedObsSize}; expected {NeuralObservation.LegacySize}, {NeuralObservation.V2Size}, or {NeuralObservation.Size}");
+                            return 2;
+                        }
+                        cfg.ObsSize = negotiatedObsSize;
 
                         env = new TrainingEnv(cfg) { Log = m => Console.Error.WriteLine(m) };
                         agents = cfg.Agents;
-                        obsSize = TrainingEnv.ObservationSize;
+                        obsSize = env.ActiveObservationSize;
                         observations = new float[agents * obsSize];
                         rewards = new float[agents];
                         dones = new byte[agents];
                         truncated = new byte[agents];
                         actions = new float[agents * ActionEncoding.Size];
 
-                        byte[] descUtf8 = Encoding.UTF8.GetBytes(NeuralLayoutDescriptor.Build());
+                        string descriptor = NeuralLayoutDescriptor.BuildForSize(obsSize);
+                        ulong layoutFp = NeuralLayoutDescriptor.Fingerprint(descriptor);
+                        byte[] descUtf8 = Encoding.UTF8.GetBytes(descriptor);
                         int ackLen = 16 + 2 + descUtf8.Length;
                         Span<byte> dst = frames.ReserveSendPayload(ackLen);
                         BinaryPrimitives.WriteInt32LittleEndian(dst[0..4], obsSize);
@@ -647,7 +723,7 @@ public static class Program
                         Console.Error.WriteLine(
                             $"[neural-host] {agents} agents, obs {obsSize}, action {ActionEncoding.Size}, " +
                             $"stage {cfg.Stage}, {cfg.TicksPerStep} ticks/step, " +
-                            $"layout {NeuralLayoutDescriptor.ShortForm}");
+                            $"layout {layoutFp:x16}");
                         break;
                     }
 
@@ -704,7 +780,8 @@ public static class Program
                         // eliminating ~64 KB of redundant copies per step while emitting byte-identical frames.
                         int obsBytesLen = agents * obsSize * sizeof(float);
                         int rewBytesLen = agents * sizeof(float);
-                        int stepPayloadLen = obsBytesLen + rewBytesLen + agents + agents + 17;
+                        int supTrailerLen = GetStepResultSupervisionTrailerLength(env);
+                        int stepPayloadLen = obsBytesLen + rewBytesLen + agents + agents + 17 + supTrailerLen;
                         Span<byte> dst = frames.ReserveSendPayload(stepPayloadLen);
 
                         int off;
@@ -738,7 +815,9 @@ public static class Program
                         BinaryPrimitives.WriteInt32LittleEndian(dst[off..(off + 4)], arrived); off += 4;
                         BinaryPrimitives.WriteSingleLittleEndian(dst[off..(off + 4)], meanTime); off += 4;
                         BinaryPrimitives.WriteSingleLittleEndian(dst[off..(off + 4)], meanRemaining); off += 4;
-                        BinaryPrimitives.WriteInt32LittleEndian(dst[off..(off + 4)], completed);
+                        BinaryPrimitives.WriteInt32LittleEndian(dst[off..(off + 4)], completed); off += 4;
+                        if (supTrailerLen > 0)
+                            off += WriteStepResultSupervisionTrailer(env, dst[off..]);
 
                         frames.CommitSend(OpCode.StepResult, stepPayloadLen);
                         break;
@@ -749,9 +828,9 @@ public static class Program
                         if (env is null || cfg is null) { SendError(frames, "setstage before hello"); return 2; }
                         if (body.Length < 4) { SendError(frames, "setstage payload too short"); return 2; }
                         int stageNum = BinaryPrimitives.ReadInt32LittleEndian(body);
-                        if (stageNum < 1 || stageNum > 12)
+                        if (stageNum < 1 || stageNum > 19)
                         {
-                            SendError(frames, $"invalid stage {stageNum} (expected 1..12)");
+                            SendError(frames, $"invalid stage {stageNum} (expected 1..19)");
                             return 2;
                         }
                         var nextStage = (CourseGenerator.Stage)stageNum;
@@ -772,6 +851,7 @@ public static class Program
                     }
 
                     case OpCode.Close:
+                        env?.Shutdown();
                         Console.Error.WriteLine("[neural-host] trainer closed");
                         return 0;
 
@@ -799,6 +879,10 @@ public static class Program
             catch (IOException) { }
             return 3;
         }
+        finally
+        {
+            env?.Shutdown();
+        }
 
         return 0;
     }
@@ -813,16 +897,16 @@ public static class Program
 
         bool focusedMovement = opts.Stage is 7 or 8;
         var stage = (CourseGenerator.Stage)opts.Stage;
-        if (opts.StrictMaps && TrainingEnv.StageUsesRealMaps(stage) && string.IsNullOrWhiteSpace(opts.DataRoot))
+        if ((opts.StrictMaps || stage == CourseGenerator.Stage.FastCaptureAndCamera) && TrainingEnv.StageUsesRealMaps(stage) && string.IsNullOrWhiteSpace(opts.DataRoot))
         {
             Console.Error.WriteLine(
-                $"[bench] ERROR: --strict-maps set and stage {stage} requires real map data, but --data is empty");
+                $"[bench] ERROR: stage {stage} requires real map data, but --data is empty");
             return 2;
         }
 
         int maxSteps = opts.MaxStepsExplicit
             ? opts.MaxSteps
-            : (opts.Stage is 10 or 11 ? 1800 : opts.MaxSteps);
+            : (opts.Stage is 10 or 11 or 15 ? 1800 : opts.MaxSteps);
 
         var cfg = new TrainingEnv.Config
         {
@@ -838,11 +922,12 @@ public static class Program
             MapList = opts.MapList,
             AllowHeldOutForEvalOnly = opts.EvalHeldOut,
             BenchMode = true,
+            RecordEpisodes = opts.EpisodeJsonPath is not null,
             WeaponChance = opts.Stage <= 2 || focusedMovement ? 0f : 1f,
             PermitFlipChance = opts.Stage <= 3 || focusedMovement || opts.Stage >= 9 ? 0f : 0.35f,
             AimConstraintChance = opts.Stage <= 2 || focusedMovement || opts.Stage >= 9 ? 0f : 0.4f,
         };
-        var env = new TrainingEnv(cfg) { Log = m => Console.Error.WriteLine(m) };
+        PolicyNetwork? loadedPolicy = null;
         PolicyNetwork? benchPolicy = null;
         PolicyNetwork.Scratch[]? benchScratches = null;
         float[]? benchLogits = null;
@@ -855,12 +940,13 @@ public static class Program
                 Console.Error.WriteLine($"[bench] cannot load {opts.PolicyPath}: {err}");
                 return 1;
             }
-            if (net.InputSize != NeuralObservation.Size || net.OutputSize != ActionSpace.Size)
+            if (!NeuralLayoutDescriptor.IsSupportedPolicyShape(net))
             {
-                Console.Error.WriteLine($"[bench] {opts.PolicyPath} is {net.InputSize}x{net.OutputSize}, " +
-                                        $"this build needs {NeuralObservation.Size}x{ActionSpace.Size}");
+                Console.Error.WriteLine($"[bench] {opts.PolicyPath} is {net.InputSize}x{net.OutputSize} (fp 0x{net.LayoutFingerprint:x16}), " +
+                                        $"this build supports {NeuralObservation.Size}x{ActionSpace.Size}, {NeuralObservation.V2Size}x{ActionSpace.Size}, or legacy {NeuralObservation.LegacySize}x{ActionSpace.Size}");
                 return 1;
             }
+            loadedPolicy = net;
             if (opts.PolicyExternal)
             {
                 benchPolicy = net;
@@ -869,22 +955,27 @@ public static class Program
                     benchScratches[i] = new PolicyNetwork.Scratch(net);
                 benchLogits = new float[ActionSpace.Size];
             }
-            else
-            {
-                env.SetEvalPolicy(net);
-            }
             Console.Error.WriteLine($"[bench] policy '{net.Label}' ({net.ParameterCount:N0} parameters)" +
                                     (net.IsRecurrent ? $" v2 GRU({net.GruHiddenSize})" : "") +
                                     (opts.PolicyExternal ? " via the EXTERNAL action path" : " in-locomotor"));
         }
 
-        int obsSize = TrainingEnv.ObservationSize;
+        // Default bench obs width to the loaded policy's exact InputSize (322, 576, or 608) unless
+        // --obs-size was explicitly specified (in which case it must cover loadedPolicy.InputSize).
+        int obsSize = opts.ObsSizeExplicit
+            ? opts.ObsSize
+            : (loadedPolicy is not null ? loadedPolicy.InputSize : NeuralObservation.Size);
+        if (loadedPolicy is not null && obsSize < loadedPolicy.InputSize)
+        {
+            Console.Error.WriteLine($"[bench] ERROR: --obs-size {obsSize} is smaller than policy input size {loadedPolicy.InputSize}");
+            return 2;
+        }
+        cfg.ObsSize = obsSize;
         var observations = new float[cfg.Agents * obsSize];
         var rewards = new float[cfg.Agents];
         var dones = new byte[cfg.Agents];
         var truncated = new byte[cfg.Agents];
         var actions = new float[cfg.Agents * ActionEncoding.Size];
-        var rng = new Random(opts.Seed);
 
         Console.Error.WriteLine($"[bench] stage {cfg.Stage}, {cfg.Agents} agents, {cfg.TicksPerStep} ticks/step, " +
                                 $"trace fan {(cfg.TraceFan ? "on" : "off")}, obs {obsSize}, " +
@@ -892,30 +983,60 @@ public static class Program
                                 $"frame {(NeuralLocomotor.UseCorridorFrame ? "CORRIDOR" : "target")}" +
                                 (opts.EvalHeldOut ? ", HELD-OUT EVAL MAPS" : ""));
 
-        env.Reset(observations);
-        if (benchScratches is not null) ResetAllScratches(benchScratches);
-
-        // Warm-up so JIT and first-touch allocations stay outside measurement.
-        for (int i = 0; i < 60; i++)
+        // Wave 15 §3 Paired benchmark correction: perform JIT/first-touch warm-up inside a DISPOSABLE
+        // environment so policy-dependent warm-up completions can never advance the measured env's RNG
+        // or map deck. Reset SpawnSystem and recreate the measured TrainingEnv with the exact original seed.
         {
-            if (benchPolicy is not null) PolicyActions(benchPolicy, benchScratches!, benchLogits!, observations, actions, env, cfg.Agents);
-            else if (opts.Scripted) ForwardActions(actions, cfg.Agents, i);
-            else RandomActions(rng, actions, cfg.Agents);
-            env.Step(actions, observations, rewards, dones, truncated);
-            if (benchScratches is not null) ResetDoneScratches(benchScratches, dones, truncated);
-            if (env.AllDone())
+            var warmupCfg = new TrainingEnv.Config
             {
-                env.Reset(observations);
-                if (benchScratches is not null) ResetAllScratches(benchScratches);
+                Agents = cfg.Agents,
+                TicksPerStep = cfg.TicksPerStep,
+                MaxSteps = cfg.MaxSteps,
+                StuckReport = false,
+                CourseFilters = cfg.CourseFilters,
+                Stage = cfg.Stage,
+                Seed = cfg.Seed,
+                TraceFan = cfg.TraceFan,
+                DataRoot = cfg.DataRoot,
+                MapList = cfg.MapList,
+                AllowHeldOutForEvalOnly = cfg.AllowHeldOutForEvalOnly,
+                BenchMode = true,
+                RecordEpisodes = false,
+                WeaponChance = cfg.WeaponChance,
+                PermitFlipChance = cfg.PermitFlipChance,
+                AimConstraintChance = cfg.AimConstraintChance,
+                ObsSize = cfg.ObsSize,
+            };
+            var warmupEnv = new TrainingEnv(warmupCfg) { Log = m => Console.Error.WriteLine(m) };
+            if (loadedPolicy is not null && !opts.PolicyExternal)
+                warmupEnv.SetEvalPolicy(loadedPolicy);
+            var warmupRng = new Random(opts.Seed);
+            warmupEnv.Reset(observations);
+            if (benchScratches is not null) ResetAllScratches(benchScratches);
+            for (int i = 0; i < 60; i++)
+            {
+                if (benchPolicy is not null) PolicyActions(benchPolicy, benchScratches!, benchLogits!, observations, actions, warmupEnv, cfg.Agents);
+                else if (opts.Scripted) ForwardActions(actions, cfg.Agents, i);
+                else RandomActions(warmupRng, actions, cfg.Agents);
+                warmupEnv.Step(actions, observations, rewards, dones, truncated);
+                if (benchScratches is not null) ResetDoneScratches(benchScratches, dones, truncated);
+                if (warmupEnv.AllDone())
+                {
+                    warmupEnv.Reset(observations);
+                    if (benchScratches is not null) ResetAllScratches(benchScratches);
+                }
             }
+            warmupEnv.Shutdown();
         }
 
-        // Reset environment + recurrent state after warm-up BEFORE clearing telemetry so timed
-        // measurement always begins at step 0 of a fresh episode and never clears counters mid-episode.
+        // Fresh deterministic streams + clean measured TrainingEnv starting at episode 0.
+        SpawnSystem.Reseed(0x5EED);
+        var rng = new Random(opts.Seed);
+        var env = new TrainingEnv(cfg) { Log = m => Console.Error.WriteLine(m) };
+        if (loadedPolicy is not null && !opts.PolicyExternal)
+            env.SetEvalPolicy(loadedPolicy);
         env.Reset(observations);
         if (benchScratches is not null) ResetAllScratches(benchScratches);
-
-        // Clear warm-up telemetry before timed measurement starts.
         env.ClearTelemetry();
 
         var sw = Stopwatch.StartNew();
@@ -1012,9 +1133,14 @@ public static class Program
             ("orient",    NeuralObservation.OffOrientation, NeuralObservation.OrientationFloats),
             ("physEx",    NeuralObservation.OffPhysExtra,   NeuralObservation.PhysExtraFloats),
             ("tact",      NeuralObservation.OffTactical,    NeuralObservation.TacticalFloats),
+            ("patch",     NeuralObservation.OffPatch,       NeuralObservation.PatchFloats),
+            ("ribExtra",  NeuralObservation.OffRibbonExtra, NeuralObservation.RibbonExtraFloats),
+            ("context",   NeuralObservation.OffContext,     NeuralObservation.ContextFloats),
+            ("landing",   NeuralObservation.OffLanding,     NeuralObservation.LandingFloats),
         };
         foreach ((string name, int off, int len) in sections)
         {
+            if (off >= obsSize) continue;
             double sum = 0, sumSq = 0, zeros = 0;
             long n = 0;
             for (int s = 0; s < obsSamples.Count; s++)
@@ -1034,10 +1160,12 @@ public static class Program
         }
 
         {
-            int tot = Math.Max(1, outArrived + outDied + outFell + outTimedOut);
+            int rawTot = outArrived + outDied + outFell + outTimedOut;
+            int tot = Math.Max(1, rawTot);
             Console.Error.WriteLine($"[bench] outcomes: arrived {100.0 * outArrived / tot:F1}%  " +
                                     $"died {100.0 * outDied / tot:F1}%  fell {100.0 * outFell / tot:F1}%  " +
-                                    $"timed out {100.0 * outTimedOut / tot:F1}%");
+                                    $"timed out {100.0 * outTimedOut / tot:F1}%  " +
+                                    $"(counts: arrived={outArrived} died={outDied} fell={outFell} timed_out={outTimedOut} total={rawTot})");
         }
         Console.Error.WriteLine("[bench] arrival by route length:");
         for (int b = 0; b < bucketAttempts.Length; b++)
@@ -1070,23 +1198,142 @@ public static class Program
         TrainingEnv.TelemetrySnapshot tel = (opts.BenchEpisodes > 0 && completedTel.HasValue)
             ? completedTel.Value
             : env.GetTelemetry();
+        static string FmtOrNa(double val, string fmt)
+            => double.IsFinite(val) ? val.ToString(fmt, CultureInfo.InvariantCulture) : "NA";
         Console.WriteLine($"[bench] smoothness: dwell_takeoffs={tel.DwellTakeoffs} dwell_s={tel.DwellSeconds:F1} " +
                           $"dwell_p95_spd={tel.DwellSpeedP95:F1} ang_jerk_p95={tel.AngularJerkP95:F0} " +
                           $"move_rev_per_s={tel.MoveReversalsPerSec:F2} guard_suppressed={tel.GuardSuppressedCount} " +
                           $"guard_engaged_thinks={tel.GuardEngagedThinks}");
+        Console.WriteLine($"[bench] camera: pitch_up60_pct={FmtOrNa(tel.PitchUp60Pct, "F2")} " +
+                          $"pitch_down60_pct={FmtOrNa(tel.PitchDown60Pct, "F2")} " +
+                          $"gaze_slip_p50={FmtOrNa(tel.GazeSlipP50, "F1")} " +
+                          $"gaze_slip_p90={FmtOrNa(tel.GazeSlipP90, "F1")} " +
+                          $"spin360_per_min={FmtOrNa(tel.Spin360PerMin, "F2")} " +
+                          $"yaw_rate_p95={FmtOrNa(tel.YawRateP95, "F1")} " +
+                          $"ticks={tel.CameraTicks} gaze_ticks={tel.GazeTicks}");
+        Console.WriteLine($"[bench] speed: xy_speed_mean={FmtOrNa(tel.XySpeedMean, "F1")} " +
+                          $"xy_speed_p90={FmtOrNa(tel.XySpeedP90, "F1")} " +
+                          $"friction_ticks_per_hop={FmtOrNa(tel.FrictionTicksPerHop, "F2")} " +
+                          $"zero_loss_hop_pct={FmtOrNa(tel.ZeroLossHopPct, "F1")} " +
+                          $"hops={tel.HopCount}");
+        Console.WriteLine($"[bench] traversal: pct_pitch_extreme={FmtOrNa(tel.PctPitchExtreme, "F2")} " +
+                          $"yaw_jerk_deg_s2={FmtOrNa(tel.YawJerkDegS2, "F1")} " +
+                          $"yaw_jerk_deg_s3={FmtOrNa(tel.YawJerkDegS3, "F1")} " +
+                          $"yaw_accel_p99={FmtOrNa(tel.YawAccelP99, "F1")} " +
+                          $"ord_speed_mean={FmtOrNa(tel.OrdSpeedMean, "F1")} " +
+                          $"ord_speed_p90={FmtOrNa(tel.OrdSpeedP90, "F1")} " +
+                          $"strafe_accel_eff={FmtOrNa(tel.StrafeAccelEff, "F3")} " +
+                          $"recovery_events={tel.RecoveryEvents} " +
+                          $"recovery_max_s={tel.RecoveryMaxSeconds:F3} " +
+                          $"recovery_exceeded_075={tel.RecoveryExceeded075}");
+        Console.WriteLine($"[bench] all_extreme_pitch_pct={tel.AllExtremePitchPct:F3} " +
+            $"unprovoked_sky_pct={tel.UnprovokedSkyPct:F3} all_spin_360_per_min={tel.Spin360PerMin:F3} " +
+            $"all_yaw_rev_per_s={tel.AllYawReversalsPerSecond:F3} all_pitch_rev_per_s={tel.AllPitchReversalsPerSecond:F3} " +
+            $"all_yaw_jerk_rms={tel.AllYawJerkRms:F1} all_pitch_jerk_rms={tel.AllPitchJerkRms:F1}");
         if (opts.Stage == 9 || tel.CombatShotsFired > 0)
             Console.WriteLine($"[bench] combat: shots={tel.CombatShotsFired} hits={tel.CombatHits} dmg={tel.CombatDamageDealt:F1}");
-        if (opts.Stage == 10)
-            Console.WriteLine($"[bench] ctf: pickups={tel.CtfPickups} captures={tel.CtfCaptures}");
+        if (opts.Stage is 10 or 15)
+            Console.WriteLine($"[bench] ctf: pickups={tel.CtfPickups} captures={tel.CtfCaptures} mean_capture_s={tel.MeanCaptureSeconds:F3}");
         if (opts.Stage == 11)
-            Console.WriteLine($"[bench] circuits: checkpoints={tel.CircuitCheckpoints} full_circuits={tel.CircuitCompletions} " +
-                              $"ckpt_speed_retention={tel.CheckpointSpeedRetention * 100f:F1}%");
+            Console.WriteLine(FormatCircuitsBenchLine(in tel));
         if (opts.Stage == 12)
             Console.WriteLine($"[bench] hold: dwell_completions={tel.DwellCompletions} dwell_takeoffs={tel.DwellTakeoffs} " +
+                              $"dwell_commanded_jumps={tel.DwellCommandedJumps} dwell_contact_losses={tel.DwellContactLosses} " +
                               $"dwell_p95_spd={tel.DwellSpeedP95:F1} guard_suppressed={tel.GuardSuppressedCount} " +
-                              $"guard_engaged_thinks={tel.GuardEngagedThinks}");
+                              $"guard_engaged_thinks={tel.GuardEngagedThinks} guard_early_brakes={tel.GuardEarlyBrakes}");
         if (env.CourseFilterStats is { } filters) Console.WriteLine(filters);
+        if (opts.EpisodeJsonPath is not null)
+            WriteEpisodeJson(opts.EpisodeJsonPath, opts, env, in tel);
         return 0;
+    }
+
+    /// <summary>Format the Stage 11 <c>[bench] circuits:</c> summary line, preserving 1-decimal display retention alongside exact round-trip <c>retention_sum</c>.</summary>
+    public static string FormatCircuitsBenchLine(in TrainingEnv.TelemetrySnapshot tel)
+        => $"[bench] circuits: checkpoints={tel.CircuitCheckpoints} full_circuits={tel.CircuitCompletions} " +
+           $"ckpt_speed_retention={tel.CheckpointSpeedRetention * 100f:F1}% " +
+           $"retention_samples={tel.CheckpointSpeedRetentionSamples} " +
+           $"retention_sum={tel.CheckpointSpeedRetentionSum.ToString("R", CultureInfo.InvariantCulture)}";
+
+    private static void WriteEpisodeJson(string path, Options opts, TrainingEnv env, in TrainingEnv.TelemetrySnapshot tel)
+    {
+        string? dir = Path.GetDirectoryName(Path.GetFullPath(path));
+        if (!string.IsNullOrEmpty(dir))
+            Directory.CreateDirectory(dir);
+
+        IReadOnlyList<TrainingEnv.EpisodeTelemetryRecord> recs = env.CompletedEpisodes;
+        var episodes = new object[recs.Count];
+        for (int i = 0; i < recs.Count; i++)
+        {
+            TrainingEnv.EpisodeTelemetryRecord r = recs[i];
+            episodes[i] = new
+            {
+                episode_id = r.EpisodeId,
+                episode_index = r.EpisodeIndex,
+                agent_id = r.AgentId,
+                scenario_id = r.ScenarioId,
+                occurrence_index = r.OccurrenceIndex,
+                pair_key = r.PairKey,
+                opening_obs_sha256 = r.OpeningObsSha256,
+                map = r.Map,
+                stage = r.Stage,
+                outcome = r.Outcome,
+                outcome_code = r.OutcomeCode,
+                decisions = r.Decisions,
+                death_type = r.DeathType,
+                death_subtype = r.DeathSubtype,
+                inflictor = r.Inflictor,
+                attacker = r.Attacker,
+                active_leg = r.ActiveLeg,
+                total_legs = r.TotalLegs,
+                phase = r.Phase,
+                closest_distance = r.ClosestDistance,
+                final_pos = new[] { r.FinalPosX, r.FinalPosY, r.FinalPosZ },
+                target = new[] { r.TargetX, r.TargetY, r.TargetZ },
+                dwell_takeoffs = r.DwellTakeoffs,
+                dwell_commanded_jumps = r.DwellCommandedJumps,
+                dwell_contact_losses = r.DwellContactLosses,
+                early_brakes = r.EarlyBrakes,
+                recovery = new
+                {
+                    detour_decisions = r.DetourDecisions,
+                    tier1_triggers = r.Tier1Triggers,
+                    tier2_triggers = r.Tier2Triggers,
+                    breadcrumb_backtracks = r.BreadcrumbBacktracks,
+                    span_loop_detections = r.SpanLoopDetections,
+                    edge_bans = r.EdgeBans,
+                    unreachable_recoveries = r.UnreachableRecoveries,
+                },
+            };
+        }
+
+        TrainingEnv.RawTelemetryExport rawTel = env.GetRawTelemetry();
+        var payload = new
+        {
+            stage = ((CourseGenerator.Stage)opts.Stage).ToString(),
+            stage_id = opts.Stage,
+            seed = opts.Seed,
+            agents = opts.Agents,
+            ticks_per_step = opts.TicksPerStep,
+            tick_seconds = env.TickSeconds,
+            policy = opts.PolicyPath,
+            checkpoint_speed_retention = tel.CheckpointSpeedRetention,
+            checkpoint_speed_retention_samples = tel.CheckpointSpeedRetentionSamples,
+            checkpoint_speed_retention_sum = tel.CheckpointSpeedRetentionSum,
+            mean_capture_s = tel.MeanCaptureSeconds,
+            all_extreme_pitch_pct = tel.AllExtremePitchPct,
+            unprovoked_sky_pct = tel.UnprovokedSkyPct,
+            all_spin_360_per_min = rawTel.CameraAll.Spin360Count * 60.0 / Math.Max(1e-6, rawTel.CameraAll.EligibleSeconds),
+            all_yaw_rev_per_s = tel.AllYawReversalsPerSecond,
+            all_pitch_rev_per_s = tel.AllPitchReversalsPerSecond,
+            all_yaw_jerk_rms = tel.AllYawJerkRms,
+            all_pitch_jerk_rms = tel.AllPitchJerkRms,
+            telemetry_raw = rawTel,
+            episodes,
+        };
+
+        var jsonOpts = new JsonSerializerOptions { WriteIndented = true };
+        File.WriteAllText(path, JsonSerializer.Serialize(payload, jsonOpts) + "\n",
+            new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
     }
 
     private static void ResetAllScratches(PolicyNetwork.Scratch[] scratches)
@@ -1105,7 +1352,7 @@ public static class Program
     private static void PolicyActions(PolicyNetwork net, PolicyNetwork.Scratch[] scratches, float[] logits,
         float[] observations, float[] actions, TrainingEnv env, int agents)
     {
-        int obsSize = TrainingEnv.ObservationSize;
+        int obsSize = env.ActiveObservationSize;
         Span<bool> weaponReady = stackalloc bool[NeuralObservation.MovementWeapons.Length];
         for (int i = 0; i < agents; i++)
         {
@@ -1116,7 +1363,7 @@ public static class Program
                 continue;
             }
             ReadOnlySpan<float> obs = observations.AsSpan(i * obsSize, obsSize);
-            net.Evaluate(obs, scratches[i], logits);
+            net.Evaluate(obs[..net.InputSize], scratches[i], logits);
             for (int wi = 0; wi < weaponReady.Length; wi++)
                 weaponReady[wi] = obs[NeuralObservation.OffWeapon + 8 + wi] > 0.5f;
             bool weaponAllowed = obs[NeuralObservation.OffWeapon + 11] > 0.5f;
@@ -1182,6 +1429,11 @@ public static class Program
     private static TrainingEnv.Config ReadHello(ReadOnlySpan<byte> body, out int version)
     {
         version = BinaryPrimitives.ReadInt32LittleEndian(body);
+        string dataRoot = ReadPrefixedString(body, 40, out int after);
+        string mapList = ReadPrefixedString(body, after, out int afterMapList);
+        int requestedObsSize = afterMapList + 4 <= body.Length
+            ? BinaryPrimitives.ReadInt32LittleEndian(body[afterMapList..])
+            : 0;
         return new TrainingEnv.Config
         {
             Agents = BinaryPrimitives.ReadInt32LittleEndian(body[4..]),
@@ -1193,8 +1445,9 @@ public static class Program
             PermitFlipChance = BinaryPrimitives.ReadSingleLittleEndian(body[28..]),
             AimConstraintChance = BinaryPrimitives.ReadSingleLittleEndian(body[32..]),
             TraceFan = BinaryPrimitives.ReadInt32LittleEndian(body[36..]) != 0,
-            DataRoot = ReadPrefixedString(body, 40, out int after),
-            MapList = ReadPrefixedString(body, after, out _),
+            DataRoot = dataRoot,
+            MapList = mapList,
+            ObsSize = requestedObsSize,
         };
     }
 
@@ -1224,15 +1477,17 @@ public static class Program
     // CLI
     // =============================================================================================
 
-    private sealed class Options
+    internal sealed class Options
     {
         public int Port;
         public string Bind = "";
         public int Agents = 8;
+        public bool AgentsExplicit;
         public int TicksPerStep = 4;
         public int Stage = 1;
         public int Seed = 1;
         public int BenchSteps;
+        public bool BenchExplicit;
         public int BenchEpisodes;
         public int MaxSteps = TrainingEnv.Config.DefaultMaxSteps;
         public bool MaxStepsExplicit;
@@ -1245,19 +1500,94 @@ public static class Program
         public bool Scripted;
         public bool Debug;
         public string? PolicyPath;
+        public bool PolicyFlagged;
+        public bool EvalPolicyFlagged;
         public bool PolicyExternal;
         public bool EvalHeldOut;
+        public string? EpisodeJsonPath;
         public string DataRoot = "";
         public string MapList = "";
+        public string FailureReplayDir = "";
+        public int FailureReplayHost = -1;
+        public string FailureReplayRunId = "";
+        public int FailureReplayGeneration = 1;
+        public bool FailureReplayGenerationExplicit;
+        public bool ReplayCvarRequested;
+        public int ObsSize;
+        public bool ObsSizeExplicit;
+        public List<string> UnknownArgs { get; } = new();
+        public string? UnknownOption;
+        public string? MissingValueOption;
         public bool ShowHelp;
 
         public bool Validate(out string? error)
         {
             error = null;
+            if (UnknownOption is not null)
+            {
+                error = $"unknown option: {UnknownOption}";
+                return false;
+            }
+            if (MissingValueOption is not null)
+            {
+                error = $"{MissingValueOption} requires a value";
+                return false;
+            }
+            if (EvalPolicyFlagged && string.IsNullOrWhiteSpace(PolicyPath))
+            {
+                error = "--eval-policy requires PATH";
+                return false;
+            }
+            if (PolicyFlagged && string.IsNullOrWhiteSpace(PolicyPath))
+            {
+                error = "--policy requires PATH";
+                return false;
+            }
+            if ((EvalPolicyFlagged || !string.IsNullOrWhiteSpace(PolicyPath)) && BenchSteps <= 0)
+            {
+                error = "--policy / --eval-policy requires benchmark/evaluation mode (--bench N > 0; rejected in server/training mode)";
+                return false;
+            }
+            if (ObsSizeExplicit && !NeuralLayoutDescriptor.IsSupportedInputSize(ObsSize))
+            {
+                error = $"unsupported --obs-size {ObsSize}; expected {NeuralObservation.LegacySize}, {NeuralObservation.V2Size}, or {NeuralObservation.Size}";
+                return false;
+            }
             if (TrainingEnv.IsObjectiveStage((CourseGenerator.Stage)Stage) && Agents != 1)
             {
                 error = TrainingEnv.SingleLearnerObjectiveStageError;
                 return false;
+            }
+            bool replayFlagged = !string.IsNullOrWhiteSpace(FailureReplayDir)
+                || FailureReplayHost >= 0
+                || !string.IsNullOrWhiteSpace(FailureReplayRunId)
+                || FailureReplayGenerationExplicit
+                || ReplayCvarRequested
+                || (TrainingEnv.ExtraCvars.TryGetValue("bot_neural_failure_replay", out string? rVal)
+                    && float.TryParse(rVal, NumberStyles.Float, CultureInfo.InvariantCulture, out float rf)
+                    && rf != 0f);
+            if (BenchSteps > 0 && replayFlagged)
+            {
+                error = "--bench cannot be combined with failure replay (--failure-replay-dir, --failure-replay-host, --failure-replay-run-id, --failure-replay-generation, or bot_neural_failure_replay!=0)";
+                return false;
+            }
+            if (EvalHeldOut && replayFlagged)
+            {
+                error = "--eval-held-out cannot be combined with failure replay";
+                return false;
+            }
+            if (replayFlagged && BenchSteps <= 0)
+            {
+                if (AgentsExplicit && Agents != 1)
+                {
+                    error = "failure replay requires --agents 1 (single learner per host)";
+                    return false;
+                }
+                if (FailureReplayHost >= 0 && string.IsNullOrWhiteSpace(FailureReplayDir))
+                {
+                    error = "--failure-replay-host requires --failure-replay-dir PATH";
+                    return false;
+                }
             }
             if (EvalHeldOut)
             {
@@ -1296,19 +1626,23 @@ public static class Program
               --port N        listen on 127.0.0.1:N (0 = pick one; the chosen port is printed to stdout)
               --agents N      agents in the world (default 8)
               --ticks N       sim ticks per policy step (default 4 = 16 Hz at 64 Hz tickrate)
-              --stage N       curriculum stage 1-12 (flat, corridor, terrain, furniture, weapon-gaps,
+              --stage N       curriculum stage 1-19 (flat, corridor, terrain, furniture, weapon-gaps,
                               real-maps, mandatory transits, trick jumps, combat-traversal, real-ctf,
-                              waypoint-circuits, arrival-hold)
+                              waypoint-circuits, arrival-hold, pathfinding-gauntlet, objective-choice, fast-capture-and-camera,
+                              speed-corridor, blaster-high-climb, devastator-void-save, crylink-speed-pull)
               --data DIR      content root for real-map stages (the directory holding maps/)
               --maps A,B,C    stage 6 map list; empty means every installed map. The held-out
                               eval split is removed either way, whatever this says (unless
                               --eval-held-out is passed with --bench --policy).
               --eval-held-out EVAL ONLY (requires --bench and --policy): benchmark trained policies
-                              on the 3 held-out unseen maps (catharsis, fuse, afterslime). Rejected
+                              on the 8 held-out unseen maps (catharsis, fuse, afterslime, revving,
+                              dreamscape_r1, monstrosity_a6, Lumia2, cupolaarena1). Rejected
                               in server/training mode.
               --strict-maps   fail loudly in --bench if a real-map stage has empty --data (always
                               enforced in server mode)
               --seed N        base RNG seed (default 1)
+              --obs-size N    observation contract width: 322, 576, or 608 (default: 608 in server
+                              mode, or the loaded --policy's exact InputSize in --bench)
               --bench N       no trainer: run N steps with random actions and report throughput
               --bench-episodes N
                               stop after N episodes instead of N steps (--bench then caps the run)
@@ -1321,30 +1655,54 @@ public static class Program
               --no-tracefan   skip the per-think box sweeps (faster, and not what the live server does)
               --scripted      bench with a hold-forward policy instead of random actions
               --policy PATH   score an exported weight file on this stage's courses, run through
-                              the same locomotor the live server uses
+                              the same locomotor the live server uses (requires --bench)
+              --eval-policy PATH
+                              alias for benchmark policy evaluation (sets --policy PATH and defaults
+                              --bench to 100000; never enters training server mode)
+              --episode-json PATH
+                              write per-episode structured JSON diagnostics after --bench finishes
+              --failure-replay-dir PATH
+                              training-only R4 per-host atomic mailbox directory (rejected with --bench)
+              --failure-replay-host N
+                              host index (0..N-1) for R4 mailbox directory (rejected with --bench)
+              --failure-replay-run-id STRING
+                              run identifier stamped on R4 outbox events (rejected with --bench)
+              --failure-replay-generation INT
+                              monotonic host generation stamped on R4 outbox events (rejected with --bench)
               --help
 
             The trainer normally launches these; it lives in github.com/VortexFPS/NeuralBotLab.
             """;
 
-        public static Options Parse(string[] args)
+        public static Options Parse(string[] args, bool applyExtraCvars = true)
         {
             var o = new Options();
             for (int i = 0; i < args.Length; i++)
             {
                 string a = args[i];
+                string? PeekNext() => i + 1 < args.Length ? args[i + 1] : null;
                 string? Next() => i + 1 < args.Length ? args[++i] : null;
                 switch (a)
                 {
                     case "--port": o.Port = ParseInt(Next(), 0); break;
                     case "--bind": o.Bind = Next() ?? ""; break;
-                    case "--agents": o.Agents = Math.Clamp(ParseInt(Next(), 8), 1, 64); break;
+                    case "--agents":
+                        o.Agents = Math.Clamp(ParseInt(Next(), 8), 1, 64);
+                        o.AgentsExplicit = true;
+                        break;
                     case "--ticks": o.TicksPerStep = Math.Clamp(ParseInt(Next(), 4), 1, 32); break;
-                    case "--stage": o.Stage = Math.Clamp(ParseInt(Next(), 1), 1, 12); break;
+                    case "--stage": o.Stage = Math.Clamp(ParseInt(Next(), 1), 1, 19); break;
                     case "--data": o.DataRoot = Next() ?? ""; break;
                     case "--maps": o.MapList = Next() ?? ""; break;
                     case "--seed": o.Seed = ParseInt(Next(), 1); break;
-                    case "--bench": o.BenchSteps = ParseInt(Next(), 1000); break;
+                    case "--obs-size":
+                        o.ObsSize = ParseInt(Next(), -1);
+                        o.ObsSizeExplicit = true;
+                        break;
+                    case "--bench":
+                        o.BenchSteps = ParseInt(Next(), 1000);
+                        o.BenchExplicit = true;
+                        break;
                     case "--bench-episodes": o.BenchEpisodes = ParseInt(Next(), 0); break;
                     case "--max-steps":
                         o.MaxSteps = Math.Clamp(ParseInt(Next(), TrainingEnv.Config.DefaultMaxSteps), 60, 20000);
@@ -1361,19 +1719,68 @@ public static class Program
                     case "--no-tracefan": o.NoTraceFan = true; break;
                     case "--scripted": o.Scripted = true; break;
                     case "--cvar":
+                    case string cvarInline when cvarInline.StartsWith("--cvar=", StringComparison.Ordinal):
                     {
-                        string kv = Next() ?? "";
+                        string kv = a.Length >= 7 ? a[7..] : (Next() ?? "");
                         int eq = kv.IndexOf('=');
-                        if (eq > 0) TrainingEnv.ExtraCvars[kv[..eq]] = kv[(eq + 1)..];
+                        if (eq <= 0 || eq >= kv.Length - 1)
+                        {
+                            o.MissingValueOption ??= "--cvar";
+                            break;
+                        }
+                        string key = kv[..eq];
+                        string val = kv[(eq + 1)..];
+                        if (applyExtraCvars)
+                            TrainingEnv.ExtraCvars[key] = val;
+                        if (string.Equals(key, "bot_neural_failure_replay", StringComparison.OrdinalIgnoreCase)
+                            && float.TryParse(val, NumberStyles.Float, CultureInfo.InvariantCulture, out float fv)
+                            && fv != 0f)
+                        {
+                            o.ReplayCvarRequested = true;
+                        }
                         break;
                     }
+                    case "--failure-replay-dir": o.FailureReplayDir = Next() ?? ""; break;
+                    case "--failure-replay-host": o.FailureReplayHost = ParseInt(Next(), -1); break;
+                    case "--failure-replay-run-id": o.FailureReplayRunId = Next() ?? ""; break;
+                    case "--failure-replay-generation":
+                        o.FailureReplayGeneration = Math.Max(1, ParseInt(Next(), 1));
+                        o.FailureReplayGenerationExplicit = true;
+                        break;
                     case "--debug": o.Debug = true; break;
-                    case "--policy": o.PolicyPath = Next(); break;
+                    case "--policy":
+                    case "--eval-policy":
+                    {
+                        if (a == "--eval-policy")
+                            o.EvalPolicyFlagged = true;
+                        else
+                            o.PolicyFlagged = true;
+
+                        string? next = PeekNext();
+                        if (string.IsNullOrWhiteSpace(next) || next.StartsWith("--", StringComparison.Ordinal) || next == "-h")
+                        {
+                            if (next is not null && string.IsNullOrWhiteSpace(next))
+                                _ = Next();
+                            o.MissingValueOption ??= a;
+                        }
+                        else
+                        {
+                            o.PolicyPath = Next();
+                        }
+                        break;
+                    }
                     case "--policy-external": o.PolicyExternal = true; break;
                     case "--eval-held-out": o.EvalHeldOut = true; break;
+                    case "--episode-json": o.EpisodeJsonPath = Next(); break;
                     case "--help" or "-h": o.ShowHelp = true; break;
+                    default:
+                        o.UnknownArgs.Add(a);
+                        o.UnknownOption ??= a;
+                        break;
                 }
             }
+            if (o.EvalPolicyFlagged && !o.BenchExplicit && o.BenchSteps <= 0)
+                o.BenchSteps = 100000;
             return o;
         }
 

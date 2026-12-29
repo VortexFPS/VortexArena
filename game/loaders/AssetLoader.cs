@@ -66,6 +66,7 @@ public sealed class AssetLoader
     // _skeletalParseCache below.
     private readonly object _modelCacheGate = new();
     private readonly Dictionary<string, Func<Node3D?>?> _spriteCache = new(StringComparer.Ordinal);
+    private readonly List<SpriteShared> _spriteShared = new();
     // Model keys already reported as having DPM bone names renamed for Godot (BoneNames), so the notice
     // prints once per model. Concurrent because model parsing runs off the main thread in PrepareModel.
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> _renamedBoneNotices =
@@ -181,6 +182,7 @@ public sealed class AssetLoader
         lock (_skeletalCacheGate) _skeletalParseCache.Clear();
         _skeletalGeometryCache.Clear();
         _spriteCache.Clear();
+        _spriteShared.Clear();
         _muzzleOffsetCache.Clear();
         _exteriorMuzzleCache.Clear();
         _rigBucketCache.Clear();
@@ -233,6 +235,9 @@ public sealed class AssetLoader
         generation.MuzzleModels.Clear();
         generation.MuzzleOffsets.Clear();
         generation.RigBuckets.Clear();
+        foreach (SpriteShared shared in _spriteShared)
+            shared.ReleaseResources(into);
+        _spriteShared.Clear();
         _spriteCache.Clear();
         _muzzleOffsetCache.Clear();
         _exteriorMuzzleCache.Clear();
@@ -1137,7 +1142,15 @@ public sealed class AssetLoader
         if (_assets.DarkPlacesRules)
         {
             SpriteShared? shared = null;
-            return () => SpriteBuilder.BuildModel(shared ??= SpriteBuilder.Share(spr, _assets, key, QuakePalette));
+            return () =>
+            {
+                if (shared is null)
+                {
+                    shared = SpriteBuilder.Share(spr, _assets, key, QuakePalette);
+                    _spriteShared.Add(shared);
+                }
+                return SpriteBuilder.BuildModel(shared);
+            };
         }
         return () => SpriteBuilder.Build(spr, _assets, key, QuakePalette);
     }

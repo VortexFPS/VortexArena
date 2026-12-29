@@ -337,7 +337,12 @@ public sealed partial class ServersPage : VxPage
             facts.Add(("Ping", s.Ping < 0 ? Localization.Tr("No answer") : $"{s.Ping} ms"));
             if (s.HasPlayerStats) facts.Add(("Player stats", Localization.Tr("Recorded")));
             if (s.IsVortexArena && s.Version.Length > 0) facts.Add(("Version", s.Version));
-            if (s.Map.Length > 0) facts.Add(("Map file", Localization.Tr(MenuState.Vfs is { } v && (v.Exists($"maps/{s.Map}.bsp") || v.Exists($"maps/{s.Map}.vmap")) ? "Installed" : "Downloads on joining")));
+            if (s.Map.Length > 0)
+            {
+                bool installed = MenuState.Vfs is { } v && (v.Exists($"maps/{s.Map}.bsp") || v.Exists($"maps/{s.Map}.vmap"));
+                string mapState = installed ? "Installed" : (s.IsVortexArena ? "Not installed" : "Downloads on joining");
+                facts.Add(("Map file", Localization.Tr(mapState)));
+            }
         }
         facts.Add(("Address", s.Address));
         foreach ((string k, string v) in facts)

@@ -1,4 +1,5 @@
 using System.Numerics;
+using VortexArena.Server.Bot.Neural;
 using VortexArena.Common.Framework;
 using VortexArena.Common.Gameplay;
 using VortexArena.Common.Services;
@@ -25,16 +26,33 @@ public readonly struct GoalRating
 }
 
 /// <summary>
-/// Accumulates rated goals during a strategy frame (QC navigation_goalrating_start/routerating/end). The
-/// QC code weights item value against travel cost along the waypoint graph; this port uses value weighted
-/// by inverse straight-line distance (rangebias / (rangebias + dist)), which preserves the "prefer near,
-/// valuable goals" behaviour without recomputing the whole Dijkstra field every frame. Picking the actual
-/// route is then left to <see cref="BotNavigation.SetGoal"/> (waypoint A*).
+/// Compare only reachable goals. Mode objectives occupy a higher tier than routine
+/// pickups. Within a tier use travel time, value and an incumbent utility margin.
 /// </summary>
 public sealed class GoalRater
 {
     private GoalRating _best;
     private bool _has;
+    private BotBrain? _brain;
+    private NavField? _field;
+    private NavDistanceField.TravelCosts? _travel;
+    private int _tier;
+    private float _bestUtility;
+
+    internal void BeginTravel(BotBrain brain)
+    {
+        _brain = brain;
+        _field = brain.Neural?.Field;
+        _travel = null;
+    }
+
+    internal float TravelTime(Vector3 goal)
+    {
+        if (_field != null) _travel ??= NavDistanceField.TravelCosts.Begin(_field, _routeFrom, _brain?.Bot.OnGround == false, _brain?.Neural?.Features);
+        float distance = _travel?.Distance(goal) ?? Vector3.Distance(_routeFrom, goal);
+        return distance >= NavDistanceField.Unreachable ? float.PositiveInfinity
+            : distance / System.MathF.Max(1, Cvars.MaxSpeed);
+    }
 
     // Route context (QC navigation_markroutes' cached cost field): when set, Rate uses the waypoint-graph path
     // cost instead of straight-line distance. Seeded by the brain each strategy frame via SeedRoute, BEFORE the
@@ -44,6 +62,7 @@ public sealed class GoalRater
     private bool _routeSeeded;
 
     public bool HasGoal => _has;
+    internal bool HasObjective => _has && _tier > 0;
     public GoalRating Best => _best;
 
     /// <summary>
@@ -69,13 +88,14 @@ public sealed class GoalRater
     {
         _best = default;
         _has = false;
+        _tier = 0;
+        _bestUtility = 0;
     }
 
     /// <summary>
     /// Seed the waypoint route-cost field for this strategy frame (QC navigation_markroutes from the bot). After
     /// this, <see cref="Rate"/> discounts a candidate by its real path cost from <paramref name="from"/> along the
-    /// graph, falling back to straight-line when the graph can't reach the candidate. Pass net = null to keep the
-    /// prior straight-line behaviour (graphless roaming / tests).
+    /// graph. With no waypoint network, use a supplied navigation field or direct travel time.
     /// </summary>
     /// <returns>The entry-seed set the flood used (null when net is null) — hand it to
     /// <see cref="BotNavigation.SetGoal"/> so the route build skips a second identical tracewalk search
@@ -99,13 +119,29 @@ public sealed class GoalRater
     /// a reachable goal. See planning/bot-ai-parity-2026-08-03.md D5.</para>
     /// </summary>
     public void Rate(Vector3 from, Entity? target, Vector3 goalPos, float f, float rangeBias)
+        => Rate(from, target, goalPos, f, rangeBias, 0);
+
+    internal void Rate(Vector3 from, Entity? target, Vector3 goalPos, float f, float rangeBias, int tier, float wait = 0)
     {
-        if (f <= 0f) return;
+        if (f <= 0f || tier < _tier || _brain?.IsRejected(target, goalPos) == true) return;
         // QC roles.qc:140: the ignored goal is skipped as a CANDIDATE, leaving the rest of the pass intact.
         if (target is not null && ReferenceEquals(target, IgnoreGoal) && Api.Clock.Time < IgnoreGoalUntil)
             return;
-        float cost = float.PositiveInfinity;
-        if (_routeSeeded && _routeNet is not null)
+        float cost;
+        if (_field != null)
+        {
+            // Once shared base/objective routes are warm this is an O(1)
+            // distance lookup. Other candidates share one forward flood.
+            var shared = tier > 0 && target is not Player
+                ? NavDistanceField.Request(_field, goalPos, null)?.Route : null;
+            float distance = shared?.DistanceAt(_routeFrom) ?? NavDistanceField.Unreachable;
+            if (distance < NavDistanceField.Unreachable && shared!.TryResolveSpanIndex(goalPos, out _))
+                cost = distance / System.MathF.Max(1, Cvars.MaxSpeed);
+            else cost = TravelTime(goalPos);
+            if (!float.IsFinite(cost)) return;
+            rangeBias = System.MathF.Min(rangeBias, tier == 0 ? 640f : 1280f);
+        }
+        else if (_routeSeeded && _routeNet is not null)
         {
             cost = _routeNet.RouteCostTo(target, goalPos); // entity goals ride the QC nearest-waypoint cache
             if (float.IsPositiveInfinity(cost))
@@ -116,7 +152,7 @@ public sealed class GoalRater
             // No route field (graphless roaming / tests): straight-line cost in the same unit.
             cost = (goalPos - from).Length() / System.MathF.Max(1f, Cvars.MaxSpeed);
         }
-        Commit(goalPos, target, RatingFor(f, rangeBias, cost));
+        Commit(goalPos, target, RatingFor(f, rangeBias, System.MathF.Max(wait, cost)), tier);
     }
 
     /// <summary>
@@ -146,10 +182,15 @@ public sealed class GoalRater
     private float LinearCost(float dist)
         => _routeNet is not null ? _routeNet.LinearCost(dist) : dist / System.MathF.Max(1f, Cvars.MaxSpeed);
 
-    private void Commit(Vector3 goalPos, Entity? target, float rating)
+    private void Commit(Vector3 goalPos, Entity? target, float rating, int tier = 0)
     {
-        if (!_has || rating > _best.Rating)
+        float utility = rating;
+        if (_brain != null && _brain.IsCurrent(target, goalPos))
+            utility *= _brain.Commitment;
+        if (!_has || tier > _tier || utility > _bestUtility)
         {
+            _tier = tier;
+            _bestUtility = utility;
             _best = new GoalRating(goalPos, target, rating);
             _has = true;
         }
@@ -161,7 +202,12 @@ public sealed class GoalRater
     /// candidate in the roam rating. Same cost semantics (the nearest waypoint to a waypoint is itself).</summary>
     public void RateWaypoint(Vector3 from, Waypoint wp, float f, float rangeBias)
     {
-        if (f <= 0f) return;
+        if (_field != null)
+        {
+            Rate(from, null, wp.Center, f, rangeBias);
+            return;
+        }
+        if (f <= 0f || _brain?.IsRejected(null, wp.Center) == true) return;
         float cost;
         if (_routeSeeded && _routeNet is not null)
         {
@@ -193,8 +239,6 @@ public static class BotRoles
 {
     /// <summary>QC BOT_RATING_ENEMY (roles.qh).</summary>
     private const float RatingEnemy = 2500f;
-
-    private static readonly Random Rng = new();
 
     /// <summary>
     /// Pick the role function for a gametype (QC havocbot_chooserole / HavocBot_ChooseRole). Matches on the
@@ -231,7 +275,11 @@ public static class BotRoles
         if (!brain.GoalRatingTimedOut) return;
         brain.BeginGoalRating(rater);
         GoalrateItems(brain, rater, bot.Origin, 10000f);
-        GoalrateEnemyPlayers(brain, rater, bot.Origin, 10000f);
+        // Mayhem awards damage even without a kill. Prefer fights within
+        // effective range over long chases while maintaining a useful arsenal.
+        bool damageScores = brain.GameTypeNetName is "mayhem" or "tmayhem";
+        GoalrateEnemyPlayers(brain, rater, bot.Origin, damageScores ? 2200f : 10000f,
+            damageScores ? 18000f : 10000f);
         GoalrateRoamWaypoints(brain, rater, bot.Origin, 3000f);
         rater.End();
     }
@@ -251,10 +299,14 @@ public static class BotRoles
     public static void GoalrateItems(BotBrain brain, GoalRater rater, Vector3 org, float radius, float scale = 10000f)
     {
         var bot = brain.Bot;
-        float ratingScale = scale * 0.0001f; // QC multiplies the passed scale by 0.0001
+        BotTacticsTuning tactics = BotDifficultyProfile.Resolve(brain.Skill).TacticsTuning;
+        BotDuelTactics.ComputeStackFactors(brain, in tactics, out float duelItemScale, out _);
+        float ratingScale = scale * 0.0001f * duelItemScale; // QC multiplies the passed scale by 0.0001
         float now = Api.Services is not null ? Api.Clock.Time : 0f;
-        bool timeItems = Cvars.Bool("bot_ai_timeitems");
+        bool timeItems = Cvars.Bool("bot_ai_timeitems") && tactics.DuelItemTiming;
         float minRespawnDelay = System.Math.Max(11f, Cvars.FloatOr("bot_ai_timeitems_minrespawndelay", 11f));
+        bool isDuel = brain.GameType is Duel
+            || string.Equals(brain.GameTypeNetName, "duel", System.StringComparison.OrdinalIgnoreCase);
 
         // Per-pass arsenal snapshot (lazy): the bot's owned-weapon set can't change mid-pass, so the
         // Weapons.All walk ItemValue needs (arsenal value + owned-ammo-types) runs at most once per
@@ -280,24 +332,45 @@ public static class BotRoles
             // for its 0.5 s anti-instant-pick shield, during which it genuinely isn't available to others.
             if (it.Owner is not null) continue;
 
+            bool major = BotDuelTactics.IsMajorControlItem(it);
+            if (major)
+                brain.DuelTactics.ObserveMajorItem(brain, it, in tactics, now);
+
+            float waitSec = 0f;
+            int itemTier = 0;
             if (it.Solid == Solid.Not)
             {
-                // Item is taken/awaiting respawn. QC: only rate it if the bot times items and the respawn is
-                // both long enough to be worth predicting AND coming up within a skill-scaled lead window.
+                // Item is taken/awaiting respawn. Controlled by Tactics grade (Low=off, Medium=2.5s coarse,
+                // High=5.0s precision + heard enemy pickups + Duel pre-positioning).
                 if (!timeItems) continue;
-                if (it.ScheduledRespawnTime <= 0f) continue;
-                if (it.RespawnTime < minRespawnDelay) continue;
                 bool isPowerup = IsPowerup(it);
-                // Jittered respawns aren't reliably predictable — but QC exempts powerups (it.respawntimejitter
-                // && !it.itemdef.instanceOfPowerup), since a leading bot still wants to camp the mega/strength.
-                if (it.RespawnTimeJitter != 0f && !isPowerup) continue;
+                float estRespawn;
+                if (major && brain.DuelTactics.TryGetEstimatedRespawn(it, now, in tactics, out float trackedRespawn))
+                {
+                    estRespawn = trackedRespawn;
+                }
+                else
+                {
+                    // Medium tactics (DuelHearEnemyPickups == false) must NOT fall back to authoritative
+                    // ScheduledRespawnTime for major pickups it did not observe being taken.
+                    if (major && !tactics.DuelHearEnemyPickups) continue;
+                    if (it.ScheduledRespawnTime <= 0f) continue;
+                    if (it.RespawnTime < minRespawnDelay && !major) continue;
+                    if (it.RespawnTimeJitter != 0f && !isPowerup) continue;
+                    estRespawn = it.ScheduledRespawnTime;
+                }
 
-                // Lead time the bot will pre-position by (QC havocbot_goalrating_items): powerups scale
-                // skill/10 up to 6 s; ordinary items only get a 4 s lead from skill 9+.
-                float lead = isPowerup
-                    ? System.Math.Clamp(brain.Skill / 10f, 0f, 1f) * 6f
-                    : (brain.Skill >= 9f ? 4f : 0f);
-                if (now < it.ScheduledRespawnTime - lead) continue; // not soon enough to head there yet
+                float travel = rater.TravelTime(it.Origin);
+                float lead = major
+                    ? System.Math.Clamp((float.IsFinite(travel) ? travel : 2f) + tactics.DuelPrepositionLeadSec, 0f, 10f)
+                    : (isPowerup ? System.Math.Clamp(brain.Skill / 10f, 0f, 1f) * 6f : (brain.Skill >= 9f ? 4f : 0f));
+                if (now < estRespawn - lead) continue; // not soon enough to rotate there yet
+                waitSec = System.MathF.Max(0f, estRespawn - now);
+                if (isDuel && tactics.Grade == BotTacticsGrade.High && BotDuelTactics.IsTierOneMajor(it)
+                    && waitSec <= (float.IsFinite(travel) ? travel : 2f) + 3.5f)
+                {
+                    itemTier = 1; // High-tactics Duel: prioritize rotating early to lock down Mega/Powerup!
+                }
             }
 
             var pos = (it.AbsMin + it.AbsMax) * 0.5f;
@@ -322,7 +395,9 @@ public static class BotRoles
             if (!PickableCheckPlayers(brain, org, it, pos)) continue;
 
             float value = ItemValue(brain, it, ref arsenal);
-            rater.Rate(org, it, pos, value * ratingScale, 2000f);
+            if (major && brain.GameTypeNetName is "dm" or "duel" or "tdm") value *= isDuel && tactics.Grade == BotTacticsGrade.High ? 2.0f : 1.5f;
+            rater.Rate(bot.Origin, it, pos, value * ratingScale, 2000f,
+                tier: itemTier, wait: waitSec);
         }
     }
 
@@ -410,8 +485,10 @@ public static class BotRoles
     {
         if (cache.Computed) return;
         cache.Computed = true;
-        foreach (Weapon w in Weapons.All)
+        var weapons = Weapons.All;
+        for (int wi = 0; wi < weapons.Count; ++wi)
         {
+            Weapon w = weapons[wi];
             if (!Inventory.HasWeapon(bot, w)) continue;
             cache.Value += w.BotPickupBaseValue;
             for (int i = 0; i < AmmoResources.Length; i++)
@@ -436,7 +513,9 @@ public static class BotRoles
         if (bot.WaterLevel > WaterLevelWetFeet) return;
 
         // QC the role passes a ratingscale (CTF/KA = 10000, Onslaught offense = 20000); QC multiplies by 0.0001.
-        float ratingScale = scale * 0.0001f;
+        BotTacticsTuning tactics = BotDifficultyProfile.Resolve(brain.Skill).TacticsTuning;
+        BotDuelTactics.ComputeStackFactors(brain, in tactics, out _, out float duelEnemyScale);
+        float ratingScale = scale * 0.0001f * duelEnemyScale;
         float radius2 = radius * radius;
         float maxSpeed2 = Cvars.MaxSpeed * 2f;
         maxSpeed2 *= maxSpeed2;
@@ -476,15 +555,13 @@ public static class BotRoles
                 }
             }
             t += System.Math.Max(0f, 8f - brain.Skill) * 0.05f;
-            // QC roles.qc:212 is `ratingscale *= t` — it COMPOUNDS across the loop, mutating the running scale
-            // rather than applying t to a fixed base. So each enemy in radius raises the weight of the next,
-            // and with 3+ enemies nearby enemy goals climb well above item goals: the bot commits to the fight
-            // instead of wandering off for a pickup. Reproducing the mutation, including QC's `if (ratingscale
-            // > 0)` guard — a t of 0 (badly outgunned) latches the scale at zero and stops rating enemies for
-            // the rest of the pass, which is the bot deciding this crowd is not worth engaging at all.
-            ratingScale *= t;
-            if (ratingScale > 0f)
-                rater.Rate(org, e, e.Origin, ratingScale * RatingEnemy, 2000f);
+            // Independent comparisons: an invulnerable opponent must not zero the
+            // scale for every later enemy. Elimination modes value finishing a frag.
+            if (brain.GameTypeNetName is "ca" or "tdm" or "lms" && e.Health <= 35)
+                t *= 1.6f;
+            if (t > 0f)
+                rater.Rate(org, e, e.Origin, ratingScale * t * RatingEnemy, 2000f,
+                    brain.GameTypeNetName is "ca" or "lms" or "surv" or "survival" ? 1 : 0);
         }
     }
 
@@ -506,7 +583,7 @@ public static class BotRoles
         // QC: range=500; sradius = max(range, (0.5+rand*0.5)*sradius); then peel 500-qu shells off the top,
         // stopping at the first shell that contributes a goal (navigation_bestgoal break).
         const float range = 500f;
-        float sradius = System.Math.Max(range, (0.5f + (float)Rng.NextDouble() * 0.5f) * radius);
+        float sradius = System.Math.Max(range, (0.5f + brain.NextRandom() * 0.5f) * radius);
 
         // Penalize waypoints near the bot's current/most-recent goal so it doesn't immediately re-pick where
         // it's already headed (QC wp_goal_prev0/prev1 history). The port only has the current routed goal,
@@ -519,8 +596,9 @@ public static class BotRoles
             float inner = System.Math.Max(100f, sradius - range);
             float outer2 = sradius * sradius;
             float inner2 = inner * inner;
-            foreach (var wp in net.Nodes)
+            for (int i = 0; i < net.Count; ++i)
             {
+                var wp = net.Nodes[i];
                 if (wp.HasFlag(WaypointFlags.Teleport)) continue;
                 float d2 = (wp.Origin - org).LengthSquared();
                 if (d2 >= outer2 || d2 <= inner2) continue;
@@ -529,7 +607,7 @@ public static class BotRoles
                 if (recentGoal is Vector3 g && (wp.Origin - g).LengthSquared() < recentRange2)
                     f = 0.1f; // recently-targeted area — strongly deprioritized (QC f = 0.1)
                 else
-                    f = 0.5f + (float)Rng.NextDouble() * 0.5f;
+                    f = 0.5f + brain.NextRandom() * 0.5f;
                 rater.RateWaypoint(org, wp, f, 2000f); // direct node-cost path — no per-candidate Nearest
             }
             if (rater.HasGoal) break; // QC: stop at the first shell that produced navigation_bestgoal
@@ -582,7 +660,8 @@ public static class BotRoles
             // denies the opponent the resource. High-skill duel bots keep a LOW-rating floor on them so they
             // sweep the majors between fights (rangebias 2000 keeps it to nearby ones) without outranking real
             // needs, enemies, or a genuine low-health detour.
-            if (brain.GameType is Duel && brain.Skill >= 7f && (itemHealth >= 50f || itemArmor >= 50f))
+            if (brain.GameType is Duel && (brain.Skill >= 7f || BotDifficultyProfile.Resolve(brain.Skill).Tactics == BotTacticsGrade.High)
+                && (itemHealth >= 50f || itemArmor >= 50f))
                 value = System.MathF.Max(value, 2500f); // BOT_PICKUP_RATING_LOW
             return value;
         }
@@ -707,19 +786,21 @@ public enum KhBotRole
 }
 
 /// <summary>
-/// QC <c>HAVOCBOT_CTF_ROLE_*</c> (sv_ctf.qh): the six CTF bot sub-roles the QC state machine cycles through
-/// (values kept for log familiarity). <see cref="None"/> triggers the QC reset_role position balancing on
-/// the first <see cref="BotObjectiveRoles.RoleCtf"/> invocation.
+/// CTF assignments retain the original numeric role identifiers for existing consumers.
 /// </summary>
 public enum CtfBotRole
 {
-    None      = 0,
-    Defense   = 2,  // havocbot_role_ctf_defense   — guard our base (timeout 30 s → reset)
-    Middle    = 4,  // havocbot_role_ctf_middle    — hold the map middle (timeout 10 s → reset)
-    Offense   = 8,  // havocbot_role_ctf_offense   — push the enemy base (timeout 120 s → reset)
-    Carrier   = 16, // havocbot_role_ctf_carrier   — bring the enemy flag home (no timeout)
-    Retriever = 32, // havocbot_role_ctf_retriever — TEMPORARY: return our stolen flag (timeout ~10-20 s → previous)
-    Escort    = 64, // havocbot_role_ctf_escort    — TEMPORARY: follow our flag carrier (timeout 30-90 s → previous)
+    None = 0,
+    Defense = 2,
+    Middle = 4,
+    Offense = 8,
+    Carrier = 16,
+    Retriever = 32,
+    Escort = 64,
+    Returner = 128,
+    Interceptor = Retriever,
+    Attacker = Offense,
+    Defender = Defense,
 }
 
 /// <summary>

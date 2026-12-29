@@ -26,7 +26,7 @@ internal sealed class SkyWorker : IDisposable
 
     private sealed record Request(AtmoValues Values, SkyBakeSize Size, bool Settle)
     {
-        public readonly long Started = System.Environment.TickCount64;
+        public readonly long Started = System.Environment.TickCount64; // capture-audit: background sky-bake worker debounce timer only
         public volatile string? Stage = "Loading sky";
         public string? Warning;
 

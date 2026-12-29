@@ -1,4 +1,5 @@
 using System;
+using VortexArena.Common.Presentation;
 using Godot;
 using VortexArena.Game.Loaders;
 using NVec3 = System.Numerics.Vector3;
@@ -103,7 +104,7 @@ internal sealed class MuzzleFlashModel
             }
 
             _reusedMesh.Position = new Vector3(5f, 0f, 0f);
-            _reusedMesh.Basis = Coords.EntityBasis(new NVec3(0f, 0f, Random.Shared.NextSingle() * 360f), modelPath);
+            _reusedMesh.Basis = Coords.EntityBasis(new NVec3(0f, 0f, VisualRandom.Muzzle.Range(0f, 360f) /* [T65] the replayable stream: same roll in every render */), modelPath);
             _reusedMesh.Scale = Vector3.One * 0.75f;
             _reusedMesh.Mesh = frame0;
             ApplyMeshFlashMaterial(_reusedMesh, firstPerson, 0.75f);
@@ -131,7 +132,7 @@ internal sealed class MuzzleFlashModel
         // Both the attachment and the MD3 use model +X forward. A Godot Z rotation tips the
         // flash sideways instead of spinning it around the barrel.
         flashNode.Position = new Vector3(5f, 0f, 0f);
-        flashNode.Basis = Coords.EntityBasis(new NVec3(0f, 0f, Random.Shared.NextSingle() * 360f), modelPath);
+        flashNode.Basis = Coords.EntityBasis(new NVec3(0f, 0f, VisualRandom.Muzzle.Range(0f, 360f) /* [T65] the replayable stream: same roll in every render */), modelPath);
         flashNode.Scale = Vector3.One * 0.75f;
 
         socket.AddChild(flashNode);

@@ -97,7 +97,7 @@ public partial class ConsoleOverlay
             Name = "ConsoleSearch", PlaceholderText = "Filter",
             TooltipText = "Show only lines holding these words (Ctrl+F; Escape clears)",
         });
-        _search.TextChanged += _ => _filterDue = Time.GetTicksUsec() / 1e6 + FilterDelaySeconds;
+        _search.TextChanged += _ => _filterDue = Time.GetTicksUsec() / 1e6 + FilterDelaySeconds; // capture-audit: dev console search debounce; console is closed during capture
         _search.TextSubmitted += _ =>
         {
             ApplyFilter(_filter.Channel);
@@ -197,7 +197,7 @@ public partial class ConsoleOverlay
     private void UpdatePanels()
     {
         // Measured rather than taken from _Process, whose delta slowmo scales.
-        double now = Time.GetTicksUsec() / 1e6;
+        double now = Time.GetTicksUsec() / 1e6; // capture-audit: dev console frame-time monitor; console is closed during capture
         if (_lastFrameAt > 0)
             _frames.Add((now - _lastFrameAt) * 1000.0);
         _lastFrameAt = now;

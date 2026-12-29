@@ -196,8 +196,8 @@ public sealed partial class QcCoreBuiltins
                 if (_vm.IsFree(edict)) continue;
                 EdictLinked?.Invoke(edict);
 
-                string name = classname is null ? "" : _vm.GetString(_vm.FieldInt(edict, classname.Offset));
-                if (classname is null || _vm.FieldInt(edict, classname.Offset) == 0)
+                string name = classname is null ? "" : _vm.GetString(_vm.PeekFieldInt(edict, classname.Offset));
+                if (classname is null || _vm.PeekFieldInt(edict, classname.Offset) == 0)
                 {
                     _host.Print("No classname for:\n");
                     PrintEdict(edict);
@@ -292,7 +292,7 @@ public sealed partial class QcCoreBuiltins
                 }
                 EdictLinked?.Invoke(edict);
 
-                if (classname is null || _vm.FieldInt(edict, classname.Offset) == 0)
+                if (classname is null || _vm.PeekFieldInt(edict, classname.Offset) == 0)
                 {
                     _host.Print("No classname for:\n");
                     PrintEdict(edict);
@@ -305,7 +305,7 @@ public sealed partial class QcCoreBuiltins
                     string text = data[Math.Min(start, pos)..pos].Replace('\n', '\t');
                     _vm.GlobalInt(fullData.Offset) = _vm.AllocString(text);
                 }
-                string name = _vm.GetString(_vm.FieldInt(edict, classname.Offset));
+                string name = _vm.GetString(_vm.PeekFieldInt(edict, classname.Offset));
                 int function = _vm.FindFunction("spawnfunc_" + name);
                 if (function == 0 && (requirePrefix is null || _vm.GlobalFloat(requirePrefix.Offset) == 0) && name.Length > 0) function = _vm.FindFunction(name);
                 if (function == 0) function = noSpawn;

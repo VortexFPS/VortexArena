@@ -269,12 +269,12 @@ public partial class DecorReview
                     foreach (var lamp in lamps)
                         lamp.Position += new Vector3(0, i % 2 == 0 ? .01f : -.01f, 0);
                 await ToSignal(RenderingServer.Singleton, RenderingServer.SignalName.FramePostDraw);
-                long now = System.Diagnostics.Stopwatch.GetTimestamp();
+                long now = System.Diagnostics.Stopwatch.GetTimestamp(); // capture-audit: standalone decor review cost profiler only
                 if (i >= 0)
                 {
                     gpu[i] = RenderingServer.ViewportGetMeasuredRenderTimeGpu(rid);
                     cpu[i] = RenderingServer.ViewportGetMeasuredRenderTimeCpu(rid);
-                    each[i] = System.Diagnostics.Stopwatch.GetElapsedTime(last, now).TotalMilliseconds;
+                    each[i] = System.Diagnostics.Stopwatch.GetElapsedTime(last, now).TotalMilliseconds; // capture-audit: standalone decor review cost profiler only
                 }
                 last = now;
             }

@@ -631,12 +631,96 @@ public sealed class CollisionWorld
     private Brush[]? _bihBrushes;
     private bool _useBih;
     private bool _boundsComputed;
-    private bool _flagsComputed;
-    private bool _hasSlickSurfaces;
-    private bool _hasLiquidBrushes;
-    private Brush[] _liquidBrushes = Array.Empty<Brush>();
-    private Vector3 _liquidMins;
-    private Vector3 _liquidMaxs;
+    private sealed class LiquidSpatialSnapshot
+    {
+        public static readonly LiquidSpatialSnapshot Empty = new(
+            hasSlick: false,
+            hasLiquid: false,
+            brushes: Array.Empty<Brush>(),
+            mins: Vector3.Zero,
+            maxs: Vector3.Zero,
+            originX: 0f,
+            originY: 0f,
+            invCell: 0f,
+            gridW: 0,
+            gridH: 0,
+            gridStarts: Array.Empty<int>(),
+            gridCounts: Array.Empty<int>(),
+            gridEntries: Array.Empty<Brush>());
+
+        public static readonly LiquidSpatialSnapshot SlickOnly = new(
+            hasSlick: true,
+            hasLiquid: false,
+            brushes: Array.Empty<Brush>(),
+            mins: Vector3.Zero,
+            maxs: Vector3.Zero,
+            originX: 0f,
+            originY: 0f,
+            invCell: 0f,
+            gridW: 0,
+            gridH: 0,
+            gridStarts: Array.Empty<int>(),
+            gridCounts: Array.Empty<int>(),
+            gridEntries: Array.Empty<Brush>());
+
+        public readonly bool HasSlick;
+        public readonly bool HasLiquid;
+        public readonly Brush[] Brushes;
+        public readonly Vector3 Mins;
+        public readonly Vector3 Maxs;
+        public readonly float OriginX;
+        public readonly float OriginY;
+        public readonly float InvCell;
+        public readonly int GridW;
+        public readonly int GridH;
+        public readonly int[] GridStarts;
+        public readonly int[] GridCounts;
+        public readonly Brush[] GridEntries;
+
+        public LiquidSpatialSnapshot(
+            bool hasSlick,
+            bool hasLiquid,
+            Brush[] brushes,
+            Vector3 mins,
+            Vector3 maxs,
+            float originX,
+            float originY,
+            float invCell,
+            int gridW,
+            int gridH,
+            int[] gridStarts,
+            int[] gridCounts,
+            Brush[] gridEntries)
+        {
+            HasSlick = hasSlick;
+            HasLiquid = hasLiquid;
+            Brushes = brushes;
+            Mins = mins;
+            Maxs = maxs;
+            OriginX = originX;
+            OriginY = originY;
+            InvCell = invCell;
+            GridW = gridW;
+            GridH = gridH;
+            GridStarts = gridStarts;
+            GridCounts = gridCounts;
+            GridEntries = gridEntries;
+        }
+    }
+
+    private const float LiquidGridDefaultCellSize = 128f;
+    private const int LiquidGridMaxDim = 128;
+    private readonly object _liquidSync = new();
+    private volatile LiquidSpatialSnapshot? _liquidSnapshot;
+    private static long s_nextIdentityId;
+    private static long s_nextStaticGeometryVersion;
+    private long _identityId;
+    private long _staticGeometryVersion;
+    private long _brushGeometryVersion;
+    private long _chunkGeometryVersion;
+    private long _resetEpoch;
+    private ulong _geometryHash;
+    private volatile bool _geometryHashComputed;
     [ThreadStatic] private static CollisionBih.Walker? t_bihWalker;
     [ThreadStatic] private static List<int>? t_bihLeaves;
 
@@ -682,11 +766,132 @@ public sealed class CollisionWorld
 
     internal bool DarkPlacesArithmetic { get; init; }
 
-    public CollisionWorld() { }
+    /// <summary>
+    /// Process-unique primitive identity for this static collision geometry (preserved across
+    /// <see cref="ShareForThread()"/> views, refreshed on <see cref="Clear"/> or <see cref="LoadPrebuilt"/>).
+    /// </summary>
+    public long IdentityId => _identityId;
 
-    private CollisionWorld(CollisionWorld source, bool followChunkUpdates)
+    /// <summary>
+    /// Globally unique monotonic version counter bumped via <see cref="System.Threading.Interlocked.Increment(ref long)"/>
+    /// on every static brush or chunk geometry mutation (<see cref="AddBrush"/>, <see cref="AddBrushes"/>,
+    /// <see cref="Clear"/>, <see cref="LoadPrebuilt"/>, <see cref="SetChunkBrushes"/>, <see cref="ClearChunkBrushes"/>)
+    /// and on fresh world construction. Preserved across unmutated <see cref="ShareForThread()"/> snapshots, while
+    /// any mutation to either the owner or a share yields a globally unique value that cannot collide.
+    /// </summary>
+    public long StaticGeometryVersion
     {
-        _brushes = new List<Brush>(source._brushes);
+        get
+        {
+            long selfVer = System.Threading.Volatile.Read(ref _staticGeometryVersion);
+            if (_chunkSource is { } owner)
+            {
+                long ownerChunkVer = System.Threading.Volatile.Read(ref owner._chunkGeometryVersion);
+                if (ownerChunkVer > selfVer)
+                    return ownerChunkVer;
+            }
+            return selfVer;
+        }
+    }
+
+    internal long BrushGeometryVersion => System.Threading.Volatile.Read(ref _brushGeometryVersion);
+
+    internal long ChunkGeometryVersion => _chunkSource is { } owner
+        ? System.Threading.Volatile.Read(ref owner._chunkGeometryVersion)
+        : System.Threading.Volatile.Read(ref _chunkGeometryVersion);
+
+    /// <summary>
+    /// Monotonic reset epoch bumped on full world replacement (<see cref="Clear"/> / <see cref="LoadPrebuilt"/>).
+    /// </summary>
+    public long ResetEpoch => System.Threading.Volatile.Read(ref _resetEpoch);
+
+    /// <summary>
+    /// True iff <paramref name="other"/> represents the exact same static brush and chunk geometry snapshot
+    /// as this world (either the same instance or an unmutated <see cref="ShareForThread()"/> view whose
+    /// identity, reset epoch, brush version, and chunk version still match this world).
+    /// </summary>
+    public bool HasSameStaticGeometryAs(CollisionWorld other)
+    {
+        if (ReferenceEquals(this, other))
+            return true;
+        return _identityId == other._identityId
+            && ResetEpoch == other.ResetEpoch
+            && BrushGeometryVersion == other.BrushGeometryVersion
+            && ChunkGeometryVersion == other.ChunkGeometryVersion
+            && StaticGeometryVersion == other.StaticGeometryVersion;
+    }
+
+    /// <summary>
+    /// Order-stable FNV-1a 64-bit fingerprint of this collision world's static brushes and world bounds,
+    /// cached lazily and invalidated on geometry mutation. <c>NavFieldIo.GeometryHash</c> mixes in
+    /// <c>NavFieldIo.CanonicalBakeAlgorithmSalt</c> on top of this raw collision fingerprint.
+    /// </summary>
+    public ulong GetGeometryHash()
+    {
+        if (_geometryHashComputed)
+            return _geometryHash;
+        ulong h = ComputeGeometryHash();
+        _geometryHash = h;
+        _geometryHashComputed = true;
+        return h;
+    }
+
+    private ulong ComputeGeometryHash()
+    {
+        const ulong offset = 14695981039346656037UL;
+        const ulong prime = 1099511628211UL;
+        ulong h = offset;
+
+        void Mix(float f)
+        {
+            uint bits = (uint)BitConverter.SingleToInt32Bits(f);
+            for (int b = 0; b < 4; b++)
+            {
+                h ^= (byte)(bits >> (b * 8));
+                h *= prime;
+            }
+        }
+
+        h ^= (ulong)_brushes.Count;
+        h *= prime;
+        Mix(_worldMins.X); Mix(_worldMins.Y); Mix(_worldMins.Z);
+        Mix(_worldMaxs.X); Mix(_worldMaxs.Y); Mix(_worldMaxs.Z);
+
+        for (int i = 0; i < _brushes.Count; i += 37)
+        {
+            Brush b = _brushes[i];
+            Mix(b.Mins.X); Mix(b.Mins.Y); Mix(b.Mins.Z);
+            Mix(b.Maxs.X); Mix(b.Maxs.Y); Mix(b.Maxs.Z);
+            h ^= (ulong)b.Contents;
+            h *= prime;
+        }
+        return h;
+    }
+
+    public CollisionWorld()
+    {
+        _identityId = System.Threading.Interlocked.Increment(ref s_nextIdentityId);
+        long ver = System.Threading.Interlocked.Increment(ref s_nextStaticGeometryVersion);
+        _brushGeometryVersion = ver;
+        _staticGeometryVersion = ver;
+    }
+
+    private CollisionWorld(
+        CollisionWorld source,
+        bool followChunkUpdates,
+        List<Brush> copiedBrushes,
+        Dictionary<(int Cx, int Cy, int Cz), ChunkBucket>? copiedChunks,
+        float copiedChunkWorldSize,
+        LiquidSpatialSnapshot? copiedLiquidSnapshot)
+    {
+        _identityId = source._identityId;
+        _brushGeometryVersion = System.Threading.Volatile.Read(ref source._brushGeometryVersion);
+        _chunkGeometryVersion = System.Threading.Volatile.Read(ref source.ChunkOwner._chunkGeometryVersion);
+        _staticGeometryVersion = source.StaticGeometryVersion;
+        _resetEpoch = System.Threading.Volatile.Read(ref source._resetEpoch);
+        _geometryHash = source._geometryHash;
+        _geometryHashComputed = source._geometryHashComputed;
+        _brushes = copiedBrushes;
         _cells = source._cells;
         _outside = new List<int>(source._outside);
         _worldMins = source._worldMins;
@@ -697,12 +902,7 @@ public sealed class CollisionWorld
         _biasY = source._biasY;
         _gridBuilt = source._gridBuilt;
         _boundsComputed = source._boundsComputed;
-        _flagsComputed = source._flagsComputed;
-        _hasSlickSurfaces = source._hasSlickSurfaces;
-        _hasLiquidBrushes = source._hasLiquidBrushes;
-        _liquidBrushes = source._liquidBrushes;
-        _liquidMins = source._liquidMins;
-        _liquidMaxs = source._liquidMaxs;
+        _liquidSnapshot = copiedLiquidSnapshot;
         _bih = source._bih;
         _packedBih = source._packedBih;
         _bihBrushes = source._bihBrushes;
@@ -713,8 +913,8 @@ public sealed class CollisionWorld
             _chunkSource = source.ChunkOwner;
         else
         {
-            _chunkBrushes = source.ChunkOwner._chunkBrushes;
-            _chunkWorldSize = source.ChunkOwner._chunkWorldSize;
+            _chunkBrushes = copiedChunks;
+            _chunkWorldSize = copiedChunkWorldSize;
         }
     }
 
@@ -735,7 +935,55 @@ public sealed class CollisionWorld
     internal CollisionWorld ShareForThread(bool followChunkUpdates)
     {
         BuildBroadphase();
-        return new CollisionWorld(this, followChunkUpdates);
+        CollisionWorld owner = ChunkOwner;
+        if (followChunkUpdates)
+        {
+            _ = owner.GetOrBuildLiquidSnapshot();
+            List<Brush> brushesCopy;
+            lock (_liquidSync)
+                brushesCopy = new List<Brush>(_brushes);
+            return new CollisionWorld(
+                this,
+                followChunkUpdates: true,
+                copiedBrushes: brushesCopy,
+                copiedChunks: null,
+                copiedChunkWorldSize: 0f,
+                copiedLiquidSnapshot: null);
+        }
+
+        List<Brush> snapBrushes;
+        Dictionary<(int Cx, int Cy, int Cz), ChunkBucket>? chunksCopy;
+        float chunkSizeCopy;
+        LiquidSpatialSnapshot? snapCopy;
+        if (ReferenceEquals(this, owner))
+        {
+            lock (owner._liquidSync)
+            {
+                snapBrushes = new List<Brush>(_brushes);
+                chunksCopy = owner._chunkBrushes;
+                chunkSizeCopy = owner._chunkWorldSize;
+                snapCopy = owner.GetOrBuildLiquidSnapshotLocked();
+            }
+        }
+        else
+        {
+            lock (_liquidSync)
+                snapBrushes = new List<Brush>(_brushes);
+            lock (owner._liquidSync)
+            {
+                chunksCopy = owner._chunkBrushes;
+                chunkSizeCopy = owner._chunkWorldSize;
+            }
+            snapCopy = null;
+        }
+
+        return new CollisionWorld(
+            this,
+            followChunkUpdates: false,
+            copiedBrushes: snapBrushes,
+            copiedChunks: chunksCopy,
+            copiedChunkWorldSize: chunkSizeCopy,
+            copiedLiquidSnapshot: snapCopy);
     }
 
     /// <summary>
@@ -745,15 +993,24 @@ public sealed class CollisionWorld
     /// </summary>
     internal void LoadPrebuilt(Brush[] brushes, Vector3 worldMins, Vector3 worldMaxs, CollisionBih? bih)
     {
-        _brushes.Clear();
-        _brushes.EnsureCapacity(brushes.Length);
-        for (int i = 0; i < brushes.Length; i++)
-            _brushes.Add(brushes[i]);
+        lock (_liquidSync)
+        {
+            _brushes.Clear();
+            _brushes.EnsureCapacity(brushes.Length);
+            for (int i = 0; i < brushes.Length; i++)
+                _brushes.Add(brushes[i]);
+            _liquidSnapshot = null;
+        }
         _worldMins = worldMins;
         _worldMaxs = worldMaxs;
         _boundsComputed = true;
-        _flagsComputed = false;
         _gridBuilt = false;
+        _identityId = System.Threading.Interlocked.Increment(ref s_nextIdentityId);
+        System.Threading.Interlocked.Increment(ref _resetEpoch);
+        long ver = System.Threading.Interlocked.Increment(ref s_nextStaticGeometryVersion);
+        System.Threading.Volatile.Write(ref _brushGeometryVersion, ver);
+        System.Threading.Volatile.Write(ref _staticGeometryVersion, ver);
+        _geometryHashComputed = false;
         _bih = bih;
         _packedBih = null;
         _bihBrushes = bih is not null ? brushes : null;
@@ -792,6 +1049,7 @@ public sealed class CollisionWorld
         _worldMins = lo;
         _worldMaxs = hi;
         _boundsComputed = true;
+        _geometryHashComputed = false;
     }
 
     /// <summary>
@@ -811,8 +1069,7 @@ public sealed class CollisionWorld
         {
             if (Hulls is not null) return true;
             if (_chunkSource is { } owner) return owner.HasSlickSurfaces;
-            if (!_flagsComputed) ComputeBrushFlags();
-            return _hasSlickSurfaces;
+            return GetOrBuildLiquidSnapshot().HasSlick;
         }
     }
 
@@ -823,24 +1080,98 @@ public sealed class CollisionWorld
         {
             if (Hulls is not null) return true;
             if (_chunkSource is { } owner) return owner.HasLiquidBrushes;
-            if (!_flagsComputed) ComputeBrushFlags();
-            return _hasLiquidBrushes;
+            return GetOrBuildLiquidSnapshot().HasLiquid;
         }
     }
 
-    /// <summary>Fast liquid-only point contents query against world brushes (avoids walking solid brushes).</summary>
+    /// <summary>Number of cells in the active 2D liquid spatial grid (0 when linear scan is used).</summary>
+    internal int LiquidGridCellCount
+    {
+        get
+        {
+            if (_chunkSource is { } owner) return owner.LiquidGridCellCount;
+            return GetOrBuildLiquidSnapshot().GridStarts.Length;
+        }
+    }
+
+    /// <summary>
+    /// Fast, lock-free on warm cache, liquid-only point contents query against world brushes
+    /// (uses an immutable flat 2D XY grid snapshot when &gt; 4 liquid brushes). Safe for concurrent
+    /// <see cref="ShareForThread(bool)"/> readers while the owner thread mutates chunk brushes.
+    /// </summary>
     internal int PointLiquidContents(Vector3 point)
     {
         if (_chunkSource is { } owner) return owner.PointLiquidContents(point);
-        if (!_flagsComputed) ComputeBrushFlags();
-        if (!_hasLiquidBrushes && Hulls is null) return 0;
+        LiquidSpatialSnapshot snap = _liquidSnapshot ?? EnsureLiquidSnapshot();
+        if (!snap.HasLiquid && Hulls is null) return 0;
 
         int contents = 0;
-        Brush[] liquids = _liquidBrushes;
+        Brush[] liquids = snap.Brushes;
         if (liquids.Length > 0
-            && point.X >= _liquidMins.X && point.X <= _liquidMaxs.X
-            && point.Y >= _liquidMins.Y && point.Y <= _liquidMaxs.Y
-            && point.Z >= _liquidMins.Z && point.Z <= _liquidMaxs.Z)
+            && point.X >= snap.Mins.X && point.X <= snap.Maxs.X
+            && point.Y >= snap.Mins.Y && point.Y <= snap.Maxs.Y
+            && point.Z >= snap.Mins.Z && point.Z <= snap.Maxs.Z)
+        {
+            Brush[] gridEntries = snap.GridEntries;
+            if (gridEntries.Length > 0)
+            {
+                int gx = (int)MathF.Floor((point.X - snap.OriginX) * snap.InvCell);
+                int gy = (int)MathF.Floor((point.Y - snap.OriginY) * snap.InvCell);
+                int gw = snap.GridW;
+                int gh = snap.GridH;
+                if (gx < 0) gx = 0;
+                else if (gx >= gw) gx = gw - 1;
+                if (gy < 0) gy = 0;
+                else if (gy >= gh) gy = gh - 1;
+
+                int cell = gy * gw + gx;
+                int start = snap.GridStarts[cell];
+                int end = start + snap.GridCounts[cell];
+                for (int i = start; i < end; i++)
+                {
+                    Brush b = gridEntries[i];
+                    if (point.X >= b.Mins.X - 1f && point.X <= b.Maxs.X + 1f
+                        && point.Y >= b.Mins.Y - 1f && point.Y <= b.Maxs.Y + 1f
+                        && point.Z >= b.Mins.Z - 1f && point.Z <= b.Maxs.Z + 1f
+                        && b.ContainsPoint(point))
+                    {
+                        contents |= b.Contents & SuperContents.LiquidsMask;
+                    }
+                }
+            }
+            else
+            {
+                for (int i = 0; i < liquids.Length; i++)
+                {
+                    Brush b = liquids[i];
+                    if (point.X >= b.Mins.X - 1f && point.X <= b.Maxs.X + 1f
+                        && point.Y >= b.Mins.Y - 1f && point.Y <= b.Maxs.Y + 1f
+                        && point.Z >= b.Mins.Z - 1f && point.Z <= b.Maxs.Z + 1f
+                        && b.ContainsPoint(point))
+                    {
+                        contents |= b.Contents & SuperContents.LiquidsMask;
+                    }
+                }
+            }
+        }
+        if (Hulls is { } h)
+            contents |= h.PointContents(0, point) & SuperContents.LiquidsMask;
+        return contents;
+    }
+
+    /// <summary>Reference linear-scan liquid contents query used by unit tests to verify 100% spatial-grid parity.</summary>
+    internal int PointLiquidContentsLinearReference(Vector3 point)
+    {
+        if (_chunkSource is { } owner) return owner.PointLiquidContentsLinearReference(point);
+        LiquidSpatialSnapshot snap = _liquidSnapshot ?? EnsureLiquidSnapshot();
+        if (!snap.HasLiquid && Hulls is null) return 0;
+
+        int contents = 0;
+        Brush[] liquids = snap.Brushes;
+        if (liquids.Length > 0
+            && point.X >= snap.Mins.X && point.X <= snap.Maxs.X
+            && point.Y >= snap.Mins.Y && point.Y <= snap.Maxs.Y
+            && point.Z >= snap.Mins.Z && point.Z <= snap.Maxs.Z)
         {
             for (int i = 0; i < liquids.Length; i++)
             {
@@ -859,7 +1190,26 @@ public sealed class CollisionWorld
         return contents;
     }
 
-    private void ComputeBrushFlags()
+    private LiquidSpatialSnapshot GetOrBuildLiquidSnapshot()
+        => _liquidSnapshot ?? EnsureLiquidSnapshot();
+
+    private LiquidSpatialSnapshot EnsureLiquidSnapshot()
+    {
+        lock (_liquidSync)
+            return GetOrBuildLiquidSnapshotLocked();
+    }
+
+    private LiquidSpatialSnapshot GetOrBuildLiquidSnapshotLocked()
+    {
+        LiquidSpatialSnapshot? snap = _liquidSnapshot;
+        if (snap is not null)
+            return snap;
+        snap = BuildLiquidSpatialSnapshotLocked();
+        _liquidSnapshot = snap;
+        return snap;
+    }
+
+    private LiquidSpatialSnapshot BuildLiquidSpatialSnapshotLocked()
     {
         bool slick = false;
         bool liquid = false;
@@ -936,20 +1286,198 @@ public sealed class CollisionWorld
                 }
             }
         }
-        _hasSlickSurfaces = slick;
-        _hasLiquidBrushes = liquid;
-        _liquidBrushes = liquidList is not null ? liquidList.ToArray() : Array.Empty<Brush>();
-        _liquidMins = liqMin - Vector3.One;
-        _liquidMaxs = liqMax + Vector3.One;
-        _flagsComputed = true;
+
+        if (!liquid)
+            return slick ? LiquidSpatialSnapshot.SlickOnly : LiquidSpatialSnapshot.Empty;
+
+        Brush[] liquids = liquidList is not null ? liquidList.ToArray() : Array.Empty<Brush>();
+        if (liquids.Length == 0)
+        {
+            return new LiquidSpatialSnapshot(
+                hasSlick: slick,
+                hasLiquid: true,
+                brushes: Array.Empty<Brush>(),
+                mins: Vector3.Zero,
+                maxs: Vector3.Zero,
+                originX: 0f,
+                originY: 0f,
+                invCell: 0f,
+                gridW: 0,
+                gridH: 0,
+                gridStarts: Array.Empty<int>(),
+                gridCounts: Array.Empty<int>(),
+                gridEntries: Array.Empty<Brush>());
+        }
+
+        Vector3 expandedMins = liqMin - Vector3.One;
+        Vector3 expandedMaxs = liqMax + Vector3.One;
+        if (liquids.Length <= 4)
+        {
+            return new LiquidSpatialSnapshot(
+                hasSlick: slick,
+                hasLiquid: true,
+                brushes: liquids,
+                mins: expandedMins,
+                maxs: expandedMaxs,
+                originX: 0f,
+                originY: 0f,
+                invCell: 0f,
+                gridW: 0,
+                gridH: 0,
+                gridStarts: Array.Empty<int>(),
+                gridCounts: Array.Empty<int>(),
+                gridEntries: Array.Empty<Brush>());
+        }
+
+        float spanX = expandedMaxs.X - expandedMins.X;
+        float spanY = expandedMaxs.Y - expandedMins.Y;
+        if (!float.IsFinite(spanX) || !float.IsFinite(spanY) || spanX < 0f || spanY < 0f)
+        {
+            return new LiquidSpatialSnapshot(
+                hasSlick: slick,
+                hasLiquid: true,
+                brushes: liquids,
+                mins: expandedMins,
+                maxs: expandedMaxs,
+                originX: 0f,
+                originY: 0f,
+                invCell: 0f,
+                gridW: 0,
+                gridH: 0,
+                gridStarts: Array.Empty<int>(),
+                gridCounts: Array.Empty<int>(),
+                gridEntries: Array.Empty<Brush>());
+        }
+
+        float originX = expandedMins.X;
+        float originY = expandedMins.Y;
+        float maxSpan = MathF.Max(MathF.Max(spanX, spanY), 1f);
+        float cellSize = LiquidGridDefaultCellSize;
+        if (maxSpan > LiquidGridDefaultCellSize * LiquidGridMaxDim)
+            cellSize = maxSpan / LiquidGridMaxDim;
+        float invCell = 1f / cellSize;
+
+        int gridW = Math.Clamp((int)MathF.Floor(spanX * invCell) + 1, 1, LiquidGridMaxDim);
+        int gridH = Math.Clamp((int)MathF.Floor(spanY * invCell) + 1, 1, LiquidGridMaxDim);
+        int cellCount = gridW * gridH;
+
+        var counts = new int[cellCount];
+        int totalEntries = 0;
+
+        for (int i = 0; i < liquids.Length; i++)
+        {
+            Brush b = liquids[i];
+            int x0 = (int)MathF.Floor((b.Mins.X - 1f - originX) * invCell);
+            int x1 = (int)MathF.Floor((b.Maxs.X + 1f - originX) * invCell);
+            int y0 = (int)MathF.Floor((b.Mins.Y - 1f - originY) * invCell);
+            int y1 = (int)MathF.Floor((b.Maxs.Y + 1f - originY) * invCell);
+
+            if (x0 < 0) x0 = 0;
+            else if (x0 >= gridW) x0 = gridW - 1;
+            if (x1 < 0) x1 = 0;
+            else if (x1 >= gridW) x1 = gridW - 1;
+            if (y0 < 0) y0 = 0;
+            else if (y0 >= gridH) y0 = gridH - 1;
+            if (y1 < 0) y1 = 0;
+            else if (y1 >= gridH) y1 = gridH - 1;
+
+            for (int y = y0; y <= y1; y++)
+            {
+                int row = y * gridW;
+                for (int x = x0; x <= x1; x++)
+                {
+                    counts[row + x]++;
+                    totalEntries++;
+                }
+            }
+        }
+
+        if (totalEntries == 0)
+        {
+            return new LiquidSpatialSnapshot(
+                hasSlick: slick,
+                hasLiquid: true,
+                brushes: liquids,
+                mins: expandedMins,
+                maxs: expandedMaxs,
+                originX: 0f,
+                originY: 0f,
+                invCell: 0f,
+                gridW: 0,
+                gridH: 0,
+                gridStarts: Array.Empty<int>(),
+                gridCounts: Array.Empty<int>(),
+                gridEntries: Array.Empty<Brush>());
+        }
+
+        var starts = new int[cellCount];
+        int running = 0;
+        for (int c = 0; c < cellCount; c++)
+        {
+            starts[c] = running;
+            running += counts[c];
+            counts[c] = 0;
+        }
+
+        var entries = new Brush[totalEntries];
+        for (int i = 0; i < liquids.Length; i++)
+        {
+            Brush b = liquids[i];
+            int x0 = (int)MathF.Floor((b.Mins.X - 1f - originX) * invCell);
+            int x1 = (int)MathF.Floor((b.Maxs.X + 1f - originX) * invCell);
+            int y0 = (int)MathF.Floor((b.Mins.Y - 1f - originY) * invCell);
+            int y1 = (int)MathF.Floor((b.Maxs.Y + 1f - originY) * invCell);
+
+            if (x0 < 0) x0 = 0;
+            else if (x0 >= gridW) x0 = gridW - 1;
+            if (x1 < 0) x1 = 0;
+            else if (x1 >= gridW) x1 = gridW - 1;
+            if (y0 < 0) y0 = 0;
+            else if (y0 >= gridH) y0 = gridH - 1;
+            if (y1 < 0) y1 = 0;
+            else if (y1 >= gridH) y1 = gridH - 1;
+
+            for (int y = y0; y <= y1; y++)
+            {
+                int row = y * gridW;
+                for (int x = x0; x <= x1; x++)
+                {
+                    int cell = row + x;
+                    entries[starts[cell] + counts[cell]++] = b;
+                }
+            }
+        }
+
+        return new LiquidSpatialSnapshot(
+            hasSlick: slick,
+            hasLiquid: true,
+            brushes: liquids,
+            mins: expandedMins,
+            maxs: expandedMaxs,
+            originX: originX,
+            originY: originY,
+            invCell: invCell,
+            gridW: gridW,
+            gridH: gridH,
+            gridStarts: starts,
+            gridCounts: counts,
+            gridEntries: entries);
     }
 
     public void AddBrush(Brush b)
     {
-        _brushes.Add(b);
+        lock (_liquidSync)
+        {
+            _brushes.Add(b);
+            _liquidSnapshot = null;
+        }
         _gridBuilt = false;
         _boundsComputed = false;
-        _flagsComputed = false;
+        _identityId = System.Threading.Interlocked.Increment(ref s_nextIdentityId);
+        long ver = System.Threading.Interlocked.Increment(ref s_nextStaticGeometryVersion);
+        System.Threading.Volatile.Write(ref _brushGeometryVersion, ver);
+        System.Threading.Volatile.Write(ref _staticGeometryVersion, ver);
+        _geometryHashComputed = false;
         _bih = null;
         _packedBih = null;
         _bihBrushes = null;
@@ -957,10 +1485,18 @@ public sealed class CollisionWorld
 
     public void AddBrushes(IEnumerable<Brush> brushes)
     {
-        _brushes.AddRange(brushes);
+        lock (_liquidSync)
+        {
+            _brushes.AddRange(brushes);
+            _liquidSnapshot = null;
+        }
         _gridBuilt = false;
         _boundsComputed = false;
-        _flagsComputed = false;
+        _identityId = System.Threading.Interlocked.Increment(ref s_nextIdentityId);
+        long ver = System.Threading.Interlocked.Increment(ref s_nextStaticGeometryVersion);
+        System.Threading.Volatile.Write(ref _brushGeometryVersion, ver);
+        System.Threading.Volatile.Write(ref _staticGeometryVersion, ver);
+        _geometryHashComputed = false;
         _bih = null;
         _packedBih = null;
         _bihBrushes = null;
@@ -968,12 +1504,22 @@ public sealed class CollisionWorld
 
     public void Clear()
     {
-        _brushes.Clear();
-        _chunkBrushes = null;
-        _chunkWorldSize = 0f;
+        lock (_liquidSync)
+        {
+            _brushes.Clear();
+            _chunkBrushes = null;
+            _chunkWorldSize = 0f;
+            _liquidSnapshot = null;
+        }
         _gridBuilt = false;
         _boundsComputed = false;
-        _flagsComputed = false;
+        _identityId = System.Threading.Interlocked.Increment(ref s_nextIdentityId);
+        System.Threading.Interlocked.Increment(ref _resetEpoch);
+        long ver = System.Threading.Interlocked.Increment(ref s_nextStaticGeometryVersion);
+        System.Threading.Volatile.Write(ref _brushGeometryVersion, ver);
+        System.Threading.Volatile.Write(ref _chunkGeometryVersion, ver);
+        System.Threading.Volatile.Write(ref _staticGeometryVersion, ver);
+        _geometryHashComputed = false;
         _bih = null;
         _packedBih = null;
         _bihBrushes = null;
@@ -982,41 +1528,60 @@ public sealed class CollisionWorld
     /// <summary>
     /// Replace or remove the collision brushes belonging to a single block chunk <c>(cx, cy, cz)</c> in place
     /// without rebuilding static world brushes, the broadphase grid, or the BIH (backlog K2).
-    /// Copy-on-write dictionary swap keeps concurrent readers safe.
+    /// Copy-on-write dictionary swap keeps concurrent readers safe, and liquid spatial snapshot invalidation
+    /// is synchronized with cold-miss rebuilds so concurrent <see cref="PointLiquidContents"/> calls never tear.
     /// </summary>
     public void SetChunkBrushes(int cx, int cy, int cz, float chunkWorldSize, Brush[]? brushes)
     {
         var key = (cx, cy, cz);
-        Dictionary<(int Cx, int Cy, int Cz), ChunkBucket>? prev = _chunkBrushes;
-
-        if (brushes is null || brushes.Length == 0)
+        Vector3 lo = default, hi = default;
+        bool hasBrushes = brushes is not null && brushes.Length > 0;
+        if (hasBrushes)
         {
-            if (prev is null || !prev.ContainsKey(key))
-                return;
-            var removed = new Dictionary<(int Cx, int Cy, int Cz), ChunkBucket>(prev);
-            removed.Remove(key);
-            _chunkBrushes = removed.Count > 0 ? removed : null;
-            _flagsComputed = false;
+            lo = brushes![0].Mins;
+            hi = brushes[0].Maxs;
+            for (int i = 1; i < brushes.Length; i++)
+            {
+                lo = Vector3.Min(lo, brushes[i].Mins);
+                hi = Vector3.Max(hi, brushes[i].Maxs);
+            }
+        }
+
+        bool worldBoundsEmpty = false;
+        lock (_liquidSync)
+        {
+            Dictionary<(int Cx, int Cy, int Cz), ChunkBucket>? prev = _chunkBrushes;
+            if (!hasBrushes)
+            {
+                if (prev is null || !prev.ContainsKey(key))
+                    return;
+                var removed = new Dictionary<(int Cx, int Cy, int Cz), ChunkBucket>(prev);
+                removed.Remove(key);
+                _chunkBrushes = removed.Count > 0 ? removed : null;
+                _liquidSnapshot = null;
+            }
+            else
+            {
+                var next = prev is not null
+                    ? new Dictionary<(int Cx, int Cy, int Cz), ChunkBucket>(prev)
+                    : new Dictionary<(int Cx, int Cy, int Cz), ChunkBucket>(4);
+                next[key] = new ChunkBucket(lo, hi, brushes!);
+                _chunkWorldSize = chunkWorldSize > 0f ? chunkWorldSize : _chunkWorldSize;
+                _chunkBrushes = next;
+                _liquidSnapshot = null;
+                worldBoundsEmpty = _brushes.Count == 0 && (prev is null || prev.Count == 0);
+            }
+        }
+
+        if (!hasBrushes)
+        {
+            long remVer = System.Threading.Interlocked.Increment(ref s_nextStaticGeometryVersion);
+            System.Threading.Volatile.Write(ref _chunkGeometryVersion, remVer);
+            System.Threading.Volatile.Write(ref _staticGeometryVersion, remVer);
             return;
         }
 
-        Vector3 lo = brushes[0].Mins;
-        Vector3 hi = brushes[0].Maxs;
-        for (int i = 1; i < brushes.Length; i++)
-        {
-            lo = Vector3.Min(lo, brushes[i].Mins);
-            hi = Vector3.Max(hi, brushes[i].Maxs);
-        }
-
-        var next = prev is not null
-            ? new Dictionary<(int Cx, int Cy, int Cz), ChunkBucket>(prev)
-            : new Dictionary<(int Cx, int Cy, int Cz), ChunkBucket>(4);
-        next[key] = new ChunkBucket(lo, hi, brushes);
-        _chunkWorldSize = chunkWorldSize > 0f ? chunkWorldSize : _chunkWorldSize;
-        _chunkBrushes = next;
-        _flagsComputed = false;
-
-        if (_brushes.Count == 0 && (prev is null || prev.Count == 0))
+        if (worldBoundsEmpty)
         {
             _worldMins = lo;
             _worldMaxs = hi;
@@ -1026,14 +1591,24 @@ public sealed class CollisionWorld
             _worldMins = Vector3.Min(_worldMins, lo);
             _worldMaxs = Vector3.Max(_worldMaxs, hi);
         }
+        _geometryHashComputed = false;
+        long chunkVer = System.Threading.Interlocked.Increment(ref s_nextStaticGeometryVersion);
+        System.Threading.Volatile.Write(ref _chunkGeometryVersion, chunkVer);
+        System.Threading.Volatile.Write(ref _staticGeometryVersion, chunkVer);
     }
 
     /// <summary>Remove all per-chunk block collision brushes without disturbing static world brushes.</summary>
     public void ClearChunkBrushes()
     {
-        _chunkBrushes = null;
-        _chunkWorldSize = 0f;
-        _flagsComputed = false;
+        lock (_liquidSync)
+        {
+            _chunkBrushes = null;
+            _chunkWorldSize = 0f;
+            _liquidSnapshot = null;
+        }
+        long ver = System.Threading.Interlocked.Increment(ref s_nextStaticGeometryVersion);
+        System.Threading.Volatile.Write(ref _chunkGeometryVersion, ver);
+        System.Threading.Volatile.Write(ref _staticGeometryVersion, ver);
     }
 
     private void QueryChunkBrushes(Vector3 mins, Vector3 maxs, List<Brush> result)

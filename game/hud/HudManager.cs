@@ -362,6 +362,10 @@ public partial class Hud : CanvasLayer
     /// </summary>
     private long RedrawIntervalTicks(long now)
     {
+        // [T65] Under video capture every panel redraws every frame: a wall-clock cap would decide per render
+        // which frames show a panel's new state.
+        if (VortexArena.Common.Presentation.PresentationDeterminism.Active)
+            return _redrawInterval = 0;
         _ = now;
         var cvars = global::VortexArena.Game.Menu.MenuState.Cvars;
         int ver = cvars.ChangeVersion;
@@ -385,7 +389,7 @@ public partial class Hud : CanvasLayer
             hz = _cachedDisplayRefreshHz;
         }
         // A hair under the period, so a game running AT the cap redraws every frame instead of every other one.
-        return _redrawInterval = (long)(System.Diagnostics.Stopwatch.Frequency / hz * 0.9);
+        return _redrawInterval = (long)(System.Diagnostics.Stopwatch.Frequency / hz * 0.9); // capture-audit: the redraw cap, off under capture (every panel redraws every frame)
     }
 
     private int _hmCvarVer = int.MinValue;
@@ -396,6 +400,9 @@ public partial class Hud : CanvasLayer
     private Vector2 _cachedViewport;
     private Vector2 _lastOffset;
     private Vector2 _lastScale = Vector2.One;
+
+    // Presentation messages age on the recording clock, not the UI/input clock.
+    internal float ReplayMessageScale { get; set; } = 1f;
 
     public override void _Process(double delta) => TickFrame(delta);
 
@@ -527,9 +534,12 @@ public partial class Hud : CanvasLayer
         Chat.MapVoteActive = MapVote.Visible;
 
         for (int i = 0; i < _panelEntries.Count; i++)
-            _panelEntries[i].Panel.DriveFrame(delta);
+        {
+            HudPanel panel = _panelEntries[i].Panel;
+            panel.DriveFrame(panel is NotifyPanel or ChatPanel or CenterPrintPanel ? delta * ReplayMessageScale : delta);
+        }
 
-        long nowTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+        long nowTicks = System.Diagnostics.Stopwatch.GetTimestamp(); // capture-audit: the redraw cap, off under capture (every panel redraws every frame)
         long redrawInterval = RedrawIntervalTicks(nowTicks);
 
         for (int i = 0; i < _panelEntries.Count; i++)

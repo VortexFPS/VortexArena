@@ -3786,7 +3786,8 @@ public static class MapLoader
         {
             if (lightmapIndex < 0 || lightmapIndex >= bsp.Lightmaps.Length)
                 return null;
-            if (_lightmapCache.TryGetValue((bsp, lightmapIndex), out Texture2D? cached))
+            if (_lightmapCache.TryGetValue((bsp, lightmapIndex), out Texture2D? cached)
+                && (cached is null || GodotObject.IsInstanceValid(cached)))
                 return cached;
 
             ImageTexture tex = UploadLightmapPage(bsp.Lightmaps[lightmapIndex], bsp.LightmapWidth, bsp.LightmapHeight);
@@ -3833,14 +3834,14 @@ public static class MapLoader
             return null;
         if (lightmapIndex < 0)
             return null;
-        if (_deluxemapCache.TryGetValue((bsp, lightmapIndex), out Texture2D? cached))
-            return cached;
-
         // Internal deluxe pages (de-interleaved out of the lightmap lump).
         if (bsp.Deluxemaps.Length > 0)
         {
             if (lightmapIndex >= bsp.Deluxemaps.Length)
                 return null;
+            if (_deluxemapCache.TryGetValue((bsp, lightmapIndex), out Texture2D? cached)
+                && (cached is null || GodotObject.IsInstanceValid(cached)))
+                return cached;
             byte[]? page = bsp.Deluxemaps[lightmapIndex];
             if (page is null)
                 return null;
@@ -3850,13 +3851,10 @@ public static class MapLoader
         }
 
         // External deluxemapped set: deluxe slot k is the odd file lm_{2k+1}.
+        // Owned and cached by AssetSystem (like external lightmaps above) — never stored in _deluxemapCache so
+        // MapLoader.CollectResources only collects MapLoader-owned internal pages and never disposes shared textures.
         if (!string.IsNullOrEmpty(mapName))
-        {
-            Texture2D? ext = assets.LoadTexture(
-                $"maps/{ExternalLightmapBaseName(mapName)}/lm_{lightmapIndex * 2 + 1:0000}");
-            _deluxemapCache[(bsp, lightmapIndex)] = ext;
-            return ext;
-        }
+            return assets.LoadTexture($"maps/{ExternalLightmapBaseName(mapName)}/lm_{lightmapIndex * 2 + 1:0000}");
 
         return null;
     }

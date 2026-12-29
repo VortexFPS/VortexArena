@@ -22,6 +22,9 @@
     <RollForward>latestMajor</RollForward>
   </PropertyGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="VortexArena.Tests" />
+  </ItemGroup>
+  <ItemGroup>
     <ProjectReference Include="..\..\..\src\VortexArena.Server\VortexArena.Server.csproj" />
     <ProjectReference Include="..\..\..\src\VortexArena.Formats\VortexArena.Formats.csproj" />
   </ItemGroup>

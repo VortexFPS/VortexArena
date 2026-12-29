@@ -138,6 +138,16 @@ public sealed class BotAim
     /// </summary>
     public Vector3 ViewAngles;
 
+    // An old vertical lock must not survive a change to a level combat target.
+    internal static float TrackingPitch(float pitch, float height, float horizontalDistance, float maxPitch = 58f)
+    {
+        // Bound derivative spikes on a target swap by the actual elevation plus lead allowance.
+        float slope = MathF.Atan2(height, MathF.Max(1f, horizontalDistance)) * (180f / MathF.PI);
+        float up = height > 16f ? MathF.Max(22f, slope + 10f) : 22f;
+        float down = MathF.Max(22f, 10f - slope);
+        return QMath.Clamp(QMath.NormalizeSignedAngle(pitch), -MathF.Min(up, maxPitch), MathF.Min(down, maxPitch));
+    }
+
     /// <summary>Eye offset added to origin to get the shot origin (QC <c>.view_ofs</c>).</summary>
     public Vector3 ViewOffset = new(0f, 0f, 24f);
 
@@ -165,9 +175,11 @@ public sealed class BotAim
     /// </summary>
     private float _lastDeltaT = 1e-4f;
 
-    private readonly Random _rng;
+    private Random _rng;
 
     public BotAim(int seed = 0) => _rng = seed == 0 ? new Random() : new Random(seed);
+
+    public void Reseed(int seed) => _rng = seed == 0 ? new Random() : new Random(seed);
 
     private float Random01() => (float)_rng.NextDouble();
     private float RandomCentered() => (float)(_rng.NextDouble() * 2.0 - 1.0); // QC crandom()
@@ -204,14 +216,153 @@ public sealed class BotAim
     }
 
     /// <summary>
+    /// Two-iteration moving-target intercept lead scaled by <paramref name="leadFactor"/> (0..1) for the
+    /// 5-grade Weapon Skill system. At <c>leadFactor == 1</c> (Grade 5 Aimbot) solves the moving intercept
+    /// cleanly for fast strafing targets; at lower grades under-leads like a novice player.
+    /// </summary>
+    public Vector3 IterativeShotLead(
+        Vector3 targetOrigin, Vector3 targetVelocity, float shotSpeed,
+        float leadFactor = 1f, bool iterative = true, float shotDelay = 0f)
+    {
+        if (shotSpeed <= 0f || leadFactor <= 0f)
+            return targetOrigin;
+        float invSpeed = 1f / shotSpeed;
+        float t = shotDelay + (targetOrigin - ShotOrigin).Length() * invSpeed;
+        Vector3 p = targetOrigin + targetVelocity * (t * leadFactor);
+        if (iterative)
+        {
+            float t2 = shotDelay + (p - ShotOrigin).Length() * invSpeed;
+            p = targetOrigin + targetVelocity * (t2 * leadFactor);
+        }
+        return p;
+    }
+
+    /// <summary>
+    /// Smooth, skill-scaled 64 Hz combat tracking for the 5-grade Weapon Skill system. Replaces the
+    /// slow 175 deg/s traversal gaze choke during active combat so Grade 5 (Aimbot / Unhuman / Godlike)
+    /// locks onto fast-strafing opponents with near-aimbot accuracy while Grade 1 (Novice) tracks slowly
+    /// with human-like sway and reaction delay. Zero heap allocations.
+    /// </summary>
+    public void AdvanceCombatTrack(
+        Vector3 desiredDir,
+        Vector3 origin,
+        in BotWeaponTuning tuning,
+        float skill,
+        float dt,
+        float now,
+        float maxFireDeviation,
+        ref float yawRate,
+        ref float pitchRate,
+        float targetAcquiredTime,
+        Entity? enemy)
+    {
+        if (!_initialized) Reset(now);
+        ViewAngles.Y -= MathF.Floor(ViewAngles.Y / 360f) * 360f;
+        ViewAngles.Z = 0f;
+
+        if (desiredDir == Vector3.Zero)
+        {
+            UpdateShotVectors(origin);
+            return;
+        }
+
+        Vector3 normDir = QMath.Normalize(desiredDir);
+        Vector3 exact = QMath.VecToAngles(normDir);
+        exact.X = QMath.Clamp(-QMath.NormalizeSignedAngle(exact.X), -tuning.MaxCombatPitchDeg, tuning.MaxCombatPitchDeg);
+        exact.Z = 0f;
+
+        // Superbot (skill > 100): exact zero-error snap and immediate fire (unless explicit bot_weapon_skill overrides it).
+        if (skill > SuperbotSkill && !BotDifficultyProfile.HasExplicitWeaponOverride)
+        {
+            ViewAngles = exact;
+            yawRate = 0f;
+            pitchRate = 0f;
+            UpdateShotVectors(origin);
+            _fireTimer = now + 0.05f;
+            return;
+        }
+
+        // Smoothly drifting aim error scaled strictly by Weapon Skill grade (6.5 deg Novice -> 0.08 deg Aimbot).
+        // When an explicit weapon override is set, keep noise strictly on the grade's scale (no legacy skill leakage).
+        float effSkill = BotDifficultyProfile.HasExplicitWeaponOverride
+            ? BotDifficultyProfile.EffectiveSkillForWeapon(tuning.Grade)
+            : skill;
+        if (now >= _badAimTime)
+        {
+            float refresh = tuning.Grade >= BotWeaponGrade.Expert ? 0.14f : 0.25f;
+            _badAimTime = now + refresh + 0.15f * Random01();
+            _badAimOffset = new Vector3(
+                RandomCentered() * tuning.AimErrorDeg * 0.65f,
+                RandomCentered() * tuning.AimErrorDeg,
+                0f);
+        }
+
+        // Reaction-delay damping when a brand-new enemy enters sight (0.35s Novice -> 0.00s Aimbot).
+        float sinceAcquire = now - targetAcquiredTime;
+        float reactionScale = tuning.ReactionDelaySec > 1e-4f
+            ? QMath.Clamp(sinceAcquire / tuning.ReactionDelaySec, 0.15f, 1f)
+            : 1f;
+
+        Vector3 targetAng = new(
+            QMath.Clamp(exact.X + _badAimOffset.X, -tuning.MaxCombatPitchDeg, tuning.MaxCombatPitchDeg),
+            Neural.TraversalController.WrapAngle360(exact.Y + _badAimOffset.Y),
+            0f);
+
+        if (enemy is { IsFreed: false, DeadState: DeadFlag.No })
+        {
+            Vector3 offset = enemy.Origin - origin;
+            targetAng.X = TrackingPitch(targetAng.X, offset.Z, new Vector2(offset.X, offset.Y).Length(), tuning.MaxCombatPitchDeg);
+        }
+
+        float yawErr = Neural.TraversalController.WrapAngle180(targetAng.Y - ViewAngles.Y);
+        float curPitch = Neural.TraversalController.WrapAngle180(ViewAngles.X);
+        float pitchErr = targetAng.X - curPitch;
+
+        float effYawRate = tuning.MaxYawRateDegPerSec * reactionScale;
+        float effPitchRate = tuning.MaxPitchRateDegPerSec * reactionScale;
+        float effYawAccel = tuning.MaxYawAccelDegPerSec2 * reactionScale;
+        float effPitchAccel = tuning.MaxPitchAccelDegPerSec2 * reactionScale;
+
+        // Smooth critically-damped tracking across all 5 grades (eliminates instantaneous velocity snaps
+        // and robotic camera jerk while keeping Grade 5 Aimbot dead-locked on strafing opponents).
+        float dyaw = Neural.TraversalController.AdvanceAxis(
+            yawErr, ref yawRate, dt, effYawRate, effYawAccel, tuning.TrackingGain, precision: true);
+        float dpitch = Neural.TraversalController.AdvanceAxis(
+            pitchErr, ref pitchRate, dt, effPitchRate, effPitchAccel, tuning.TrackingGain, precision: true);
+        ViewAngles = new Vector3(
+            QMath.Clamp(curPitch + dpitch, -tuning.MaxCombatPitchDeg, tuning.MaxCombatPitchDeg),
+            Neural.TraversalController.WrapAngle360(ViewAngles.Y + dyaw),
+            0f);
+
+        UpdateShotVectors(origin);
+        if (maxFireDeviation <= 0f)
+            return;
+
+        // Live 64 Hz trigger gate scaled by Weapon Skill grade.
+        float scaledCone = MathF.Min(90f, maxFireDeviation * tuning.FireConeScale);
+        Vector3 deviation = WrapPitchYaw(exact - ViewAngles);
+        if (MathF.Abs(deviation.X) <= scaledCone && MathF.Abs(deviation.Y) <= scaledCone)
+        {
+            if (tuning.Grade >= BotWeaponGrade.Expert)
+            {
+                // Expert / Aimbot pulls the trigger immediately when aligned — zero artificial hesitation.
+                _fireTimer = now + 0.08f;
+            }
+            else
+            {
+                ArmFireTimer(normDir, origin, effSkill, now, scaledCone);
+            }
+        }
+    }
+
+    /// <summary>
     /// Compute an aim DIRECTION that arcs a gravity-affected projectile onto <paramref name="leadPoint"/>
     /// (QC findtrajectorywithleading for the mortar/nade lob). Solves the ballistic launch elevation for the
-    /// given <paramref name="shotSpeed"/> and <paramref name="gravity"/> so the shot drops onto the target:
-    /// it keeps the horizontal aim straight at the lead point and raises the vertical component by the
-    /// gravity drop over the projectile's flight time. Falls back to the straight-line direction if the
-    /// target is out of ballistic range (too far to reach at this speed).
+    /// given <paramref name="shotSpeed"/>, <paramref name="gravity"/>, and optional upward launch bias
+    /// (<paramref name="launchUpSpeed"/>, e.g. Mortar's <c>SpeedUp = 200</c>) so the shot drops onto the target.
+    /// Falls back to the straight-line direction if the target is out of ballistic range.
     /// </summary>
-    public Vector3 BallisticArc(Vector3 leadPoint, float shotSpeed, float gravity)
+    public Vector3 BallisticArc(Vector3 leadPoint, float shotSpeed, float gravity, float launchUpSpeed = 0f)
     {
         Vector3 delta = leadPoint - ShotOrigin;
         var flat = new Vector3(delta.X, delta.Y, 0f);
@@ -221,10 +372,9 @@ public sealed class BotAim
             return straight;
 
         // flight time to cover the horizontal distance at the projectile's horizontal speed.
-        // (approximate the horizontal speed as the full shot speed; the elevation refines below.)
         float flightTime = flatDist / shotSpeed;
-        // gravity drop over that time: rise the aim point by 0.5*g*t^2 so the projectile falls onto target.
-        float drop = 0.5f * gravity * flightTime * flightTime;
+        // Compensate gravity drop MINUS any inherent upward velocity bias (Mortar SpeedUp adds v_up * t).
+        float drop = 0.5f * gravity * flightTime * flightTime - launchUpSpeed * flightTime;
         Vector3 aimPoint = leadPoint + new Vector3(0f, 0f, drop);
         Vector3 dir = QMath.Normalize(aimPoint - ShotOrigin);
 

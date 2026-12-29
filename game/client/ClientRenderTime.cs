@@ -24,6 +24,13 @@ public static class ClientRenderTime
     /// Written once per frame by <c>NetGame._Process</c>; read by the client animation drivers.</summary>
     public static float Scale = 1f;
 
+    /// <summary>[T78] The rate looping-sound keepalive clocks age at (ClientWorld's auto-stop of a loop whose emitter
+    /// stopped refreshing it). 1 outside a replay or relay, where it follows the playhead
+    /// (DemoPlayback.LoopKeepaliveScale): a paused replay sends no recorded keepalives, so the loops a seek rebuilt
+    /// must not lapse on wall-clock time. Deliberately NOT <see cref="Scale"/>: live slowmo keeps the server's
+    /// keepalive cadence, and the loops must keep the live timeout there. Written by <c>NetGame._Process</c>.</summary>
+    public static float LoopKeepaliveScale = 1f;
+
     /// <summary>Smooth continuous render-rate animation clock (DP's <c>cl.time</c>), advanced once per frame by
     /// <c>rawDt * Scale</c> so bobbing/spinning items, shaders, and visual pulses animate at full display framerate
     /// and slow/freeze in lockstep with <c>slowmo</c> (instead of stepping at 72 Hz × slowmo on <c>Api.Clock.Time</c>).</summary>
@@ -43,6 +50,7 @@ public static class ClientRenderTime
     public static void Reset()
     {
         Scale = 1f;
+        LoopKeepaliveScale = 1f;
         Clock = 0f;
     }
 }

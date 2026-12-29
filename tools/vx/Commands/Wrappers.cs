@@ -727,6 +727,102 @@ internal static class Wrappers
         return at < 0 ? null : plain[(at + marker.Length)..].Trim();
     }
 
+    internal readonly record struct ExportSnapshot(long OutWriteTicks);
+
+    internal readonly record struct ExportValidation(bool Ok, string? ErrorMessage);
+
+    internal static ExportSnapshot CaptureExportSnapshot(string outPath)
+    {
+        try
+        {
+            if (File.Exists(outPath))
+                return new ExportSnapshot(File.GetLastWriteTimeUtc(outPath).Ticks);
+            if (Directory.Exists(outPath))
+            {
+                long newest = 0;
+                foreach (string f in Directory.EnumerateFiles(outPath, "*", SearchOption.AllDirectories))
+                {
+                    long t = File.GetLastWriteTimeUtc(f).Ticks;
+                    if (t > newest) newest = t;
+                }
+                return new ExportSnapshot(newest);
+            }
+        }
+        catch { /* best-effort pre-export probe */ }
+        return new ExportSnapshot(0);
+    }
+
+    internal static void CleanLeftoverTempFiles(string outDir)
+    {
+        if (!Directory.Exists(outDir)) return;
+        try
+        {
+            foreach (string tmp in Directory.EnumerateFiles(outDir, "*.tmp", SearchOption.TopDirectoryOnly))
+                File.Delete(tmp);
+        }
+        catch { /* leave locked files alone; post-export validation will surface them */ }
+    }
+
+    /// <summary>
+    /// Verifies that an export actually completed and refreshed <paramref name="outPath"/> rather than
+    /// aborting mid-<c>savepack</c> over a stale artifact left from an earlier export.
+    /// </summary>
+    internal static ExportValidation ValidateExportRun(
+        string outPath,
+        string outRel,
+        string preset,
+        ExportSnapshot before,
+        bool sawSavepackStart,
+        bool sawSavepackDone,
+        bool timedOut,
+        bool settleTimedOut,
+        Func<string, string, bool>? isComplete = null)
+    {
+        if (timedOut)
+            return new ExportValidation(false,
+                $"vx export: {preset} FAILED - Godot timed out before reaching `[ DONE ] savepack` and was killed. "
+                + $"Any existing {outRel} on disk may be stale; do not ship or launch it.");
+
+        if (sawSavepackStart && !sawSavepackDone)
+            return new ExportValidation(false,
+                $"vx export: {preset} FAILED - Godot started `savepack` but stopped before `[ DONE ] savepack`. "
+                + $"Any existing {outRel} on disk may be stale; do not ship or launch it.");
+
+        if (settleTimedOut)
+            return new ExportValidation(false,
+                $"vx export: {preset} FAILED - {Path.GetDirectoryName(outRel)} did not settle within 120 s after "
+                + "`savepack` (temporary files or .NET assembly copies were still in progress).");
+
+        string? outDir = Path.GetDirectoryName(outPath);
+        if (!string.IsNullOrEmpty(outDir) && Directory.Exists(outDir))
+        {
+            string[] leftoverTmps = Directory.EnumerateFiles(outDir, "*.tmp", SearchOption.TopDirectoryOnly)
+                .Select(Path.GetFileName)
+                .Where(n => n is not null)
+                .Cast<string>()
+                .ToArray();
+            if (leftoverTmps.Length > 0)
+                return new ExportValidation(false,
+                    $"vx export: {preset} FAILED - leftover temporary export file(s) remain beside {outRel} "
+                    + $"({string.Join(", ", leftoverTmps)}), indicating Godot aborted before replacing the output binary.");
+        }
+
+        if (!File.Exists(outPath) && !Directory.Exists(outPath))
+            return new ExportValidation(false, $"vx export: {preset} produced no artifact at {outRel}");
+
+        if (!(isComplete ?? ExportIsComplete)(outPath, preset))
+            return new ExportValidation(false,
+                $"vx export: {preset} wrote {outRel} but it contains NO GAME DATA (the embedded-pck trailer is missing).");
+
+        ExportSnapshot after = CaptureExportSnapshot(outPath);
+        if (before.OutWriteTicks > 0 && after.OutWriteTicks <= before.OutWriteTicks)
+            return new ExportValidation(false,
+                $"vx export: {preset} FAILED - {outRel} was NOT updated by this export "
+                + $"(timestamp unchanged at {new DateTime(after.OutWriteTicks, DateTimeKind.Utc):O}); refusing to report ok over a stale binary.");
+
+        return new ExportValidation(true, null);
+    }
+
     internal static int Export(string[] args)
     {
         string? godot = Env.FindGodot();
@@ -769,7 +865,10 @@ internal static class Wrappers
         foreach ((string preset, string outRel) in targets)
         {
             string outPath = Path.Combine(Env.RepoRoot, outRel.Replace('/', Path.DirectorySeparatorChar));
-            Directory.CreateDirectory(Path.GetDirectoryName(outPath)!);
+            string outDir = Path.GetDirectoryName(outPath)!;
+            Directory.CreateDirectory(outDir);
+            CleanLeftoverTempFiles(outDir);
+            ExportSnapshot before = CaptureExportSnapshot(outPath);
             Console.WriteLine($"→ export {preset} → {outRel}");
             // ExecUntilDone, not Exec: headless --export-release routinely never exits after a SUCCESSFUL
             // export. See Env.ExecUntilDone for the evidence; without it this command hangs forever on
@@ -787,26 +886,32 @@ internal static class Wrappers
             // a complete-looking binary with its pck. That build starts and then dies for want of its game
             // code, or runs whatever stale assemblies an earlier export left beside it.
             bool crashed = false;
+            bool sawSavepackStart = false;
             string? dotnetError = null;
-            int RunExportOnce(IReadOnlyDictionary<string, string>? extraEnv)
+            Env.ExecUntilDoneResult RunExportOnce(IReadOnlyDictionary<string, string>? extraEnv)
             {
                 crashed = false;
+                sawSavepackStart = false;
                 dotnetError = null;
                 return Env.ExecUntilDone(godot,
                     ["--headless", "--path", Env.RepoRoot, "--export-release", preset, outPath],
                     doneMarker: @"DONE.*savepack",
-                    settleDir: Path.GetDirectoryName(outPath),
+                    settleDir: outDir,
                     extraEnv: extraEnv,
                     onLine: line =>
                     {
                         if (line.Contains("handle_crash:", StringComparison.Ordinal)
                             || line.Contains("Program crashed with signal", StringComparison.Ordinal))
                             crashed = true;
+                        if (line.Contains("savepack", StringComparison.OrdinalIgnoreCase)
+                            && !line.Contains("DONE", StringComparison.OrdinalIgnoreCase))
+                            sawSavepackStart = true;
                         dotnetError ??= DotnetExportError(line);
                     });
             }
 
-            int rc = RunExportOnce(null);
+            Env.ExecUntilDoneResult result = RunExportOnce(null);
+            int rc = result.ExitCode;
 
             // ONE automatic retry under the Mono interpreter, and only where it can mean something.
             //
@@ -833,7 +938,9 @@ internal static class Wrappers
                                         + "it works, the JIT is the bug and the field log in "
                                         + "planning/ppc64le-port-2026-08-19.md says what to report upstream.");
                 Console.Error.WriteLine();
-                rc = RunExportOnce(new Dictionary<string, string> { ["MONO_ENV_OPTIONS"] = "--interp" });
+                CleanLeftoverTempFiles(outDir);
+                result = RunExportOnce(new Dictionary<string, string> { ["MONO_ENV_OPTIONS"] = "--interp" });
+                rc = result.ExitCode;
                 retriedInterp = true;
             }
 
@@ -849,7 +956,8 @@ internal static class Wrappers
             // Godot's headless export exits NON-ZERO on a fully successful export often enough that
             // run-release.sh stopped trusting the code entirely and gated on the artifact instead — a
             // judgement inherited here when that script was retired: the binary existing is the result,
-            // the exit code is an opinion.
+            // the exit code is an opinion. However, an OLD binary already on disk must never mask a
+            // timed-out or aborted savepack, so check marker completion, leftover *.tmp, and freshness too.
             if (!File.Exists(outPath) && !Directory.Exists(outPath))
             {
                 Console.Error.WriteLine($"vx export: {preset} produced no artifact at {outRel} (exit {rc})");
@@ -901,6 +1009,17 @@ internal static class Wrappers
                     Console.Error.WriteLine("           On a source-only platform, the known crashes and their "
                                             + "workarounds live in planning/ppc64le-port-2026-08-19.md; "
                                             + "`git pull` first — the workarounds are tooling changes.");
+                return 1;
+            }
+            ExportValidation validation = ValidateExportRun(
+                outPath, outRel, preset, before,
+                sawSavepackStart: sawSavepackStart,
+                sawSavepackDone: result.SawDoneMarker,
+                timedOut: result.TimedOut,
+                settleTimedOut: result.SettleTimedOut);
+            if (!validation.Ok)
+            {
+                Console.Error.WriteLine(validation.ErrorMessage);
                 return 1;
             }
             if (retriedInterp)

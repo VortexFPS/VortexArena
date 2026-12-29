@@ -161,12 +161,27 @@ public static class NetProtocol
     /// v33: entity scale uses its own delta bit alongside countdown indicators.
     /// v34: owner warp rotation with each position ack, input aim in the original room frame.
     /// v35: reliable map warpzone geometry and link changes.
+    /// (v35 was not bumped for [T80] join access: its handshake tails are optional on read and HandshakeRedirect is
+    /// backed by a plain HandshakeReject, so old and new builds still understand each other — see
+    /// VortexArena.Net.HandshakeWire.)
     /// v36: waypoint lookup id and display flags, plus per-viewer radar visibility.
     /// v37: render all inline movers from snapshots and honor NonSolidBrush in prediction.
     /// v38: player snapshots append the render-only lean offset under delta bit 29.
     /// v39: the weather order.
-    /// v40: client-side weapon prediction - the server's weapon settings, the owner's weapon state and shot tags.
-    public const uint ProtocolVersion = 40;
+    /// v40: snapshots append the ragdolls of dead players under delta bit 30.
+    /// v41: server → victim directional damage indicator (<see cref="NetControl.DamageIndicator"/>).
+    /// v42: 16-bit entity angles (<see cref="NetPrecision.High"/>) for smooth slow rotation / ascending ghosts,
+    ///      replicated server <c>slowmo</c> time scale in <see cref="NetControl.MatchState"/>,
+    ///      <see cref="VortexArena.Net.OwnerMoveCarry"/> appended to the owner block (per-player gravity multiplier,
+    ///      active conveyor velocity, and ground brush mover id/velocity/yaw-rate for lockstep riding prediction),
+    ///      and player hat and cape cosmetics appended under delta bit 31.
+    /// v43: voting for remote clients: <see cref="NetControl.VoteStatus"/> (the running vote), the server's vote menu
+    ///      (<see cref="NetControl.VoteMenu"/>, <see cref="NetControl.VoteMenuState"/>, <see cref="NetControl.VoteMenuCall"/>),
+    ///      and a new body for <see cref="NetControl.MapVote"/> with styles, modes, kinds and voters
+    ///      (<see cref="VortexArena.Net.MapVoteWire"/>).
+    /// v44: optional entity field extension for cosmetics and projectile identity, owner weapon state,
+    ///      weapon settings, shot tags, damage numbers and input view time.
+    public const uint ProtocolVersion = 44;
 
     /// <summary>Ordered, reliable ENet channel — handshake, spawns/removes, notifications, scores.</summary>
     public const int ReliableChannel = 0;
@@ -242,6 +257,10 @@ public enum NetControl : byte
     HandshakeChallenge = 4,
     /// <summary>Client → server: the signature over the challenge (proves ownership of the public key). SessionAuth.</summary>
     HandshakeAuth = 5,
+    /// <summary>Server → client: not admitted here, connect to this address instead (the match's relay) [T80]. Carries
+    /// <c>string address, string reason</c> (<see cref="VortexArena.Net.HandshakeWire.WriteRedirect"/>). The client
+    /// follows it by itself, guarded against loops by <see cref="VortexArena.Net.RedirectTrail"/>.</summary>
+    HandshakeRedirect = 6,
 
     // ---- gameplay frames ----
     /// <summary>Client → server (unreliable): a redundant tail of recent <see cref="InputCommand"/>s.</summary>
@@ -378,11 +397,79 @@ public enum NetControl : byte
     /// and when the weather is changed. Clients work out every moment of a change or a cycle themselves.</summary>
     Weather = 40,
 
+    /// <summary>Server → joining co-editor (reliable, chunked): the host's current
+    /// <see cref="VortexArena.Formats.Vmap.VmapDocument"/> encoded via
+    /// <see cref="VortexArena.Formats.Vmap.VmapSnapshotWire"/>. Sent once when a remote peer joins an editor
+    /// session so mid-session joiners and saved <c>.vmap</c> hosts start with matching document state and IDs
+    /// before subsequent <see cref="EditorOp"/> broadcasts apply.</summary>
+    EditorSnapshot = 41,
+
+    /// <summary>Server → one co-editor guest (reliable): that guest's personal server-side undo/redo stack state
+    /// (canUndo, canRedo, undoLabel, redoLabel) so the guest HUD mirrors its own undo history.</summary>
+    EditorUndoState = 42,
+
+    /// <summary>Server → damaged victim (unreliable): attacker/inflictor world origin + dealt damage amount
+    /// driving the client-side 2D directional damage indicator (UW-0056 / UW-0063).</summary>
+    DamageIndicator = 43,
+
+    /// <summary>Server → a player another player just killed (reliable): the killer's net id and weapon
+    /// (<see cref="VortexArena.Net.KilledByWire"/>), for the death camera. Additive within v41: a client that does
+    /// not know the id ignores it, and without it the death camera stays where it was.</summary>
+    KilledBy = 44,
+
+    /// <summary>Server → client (reliable): the vote that is running, or none (<see cref="VortexArena.Net.VoteStatusWire"/>).</summary>
+    VoteStatus = 45,
+
+    /// <summary>Server → client (reliable): what can be voted for (<see cref="VortexArena.Net.VoteMenuWire"/>).</summary>
+    VoteMenu = 46,
+
+    /// <summary>Server → client (reliable): which of it this player can call now (<see cref="VortexArena.Net.VoteMenuStateWire"/>).</summary>
+    VoteMenuState = 47,
+
+    /// <summary>Client → server (reliable): call the vote of a tile (<see cref="VortexArena.Net.VoteMenuCallWire"/>). It
+    /// names the tile and what was picked; the server alone knows the command.</summary>
+    VoteMenuCall = 48,
+
+    /// <summary>[T76] Replay host → viewer (reliable): the demo playhead jumped (seek, backward step, smooth rewind
+    /// start/settle). Clear transients, maybe cut the camera, then silently re-apply the notification packets it
+    /// carries. Layout: <see cref="VortexArena.Net.Replay.ReplayDiscontinuityWire"/> (which mirrors this value).
+    /// Only a replay host or relay sends it; unknown to old clients (dispatch falls through harmlessly).</summary>
+    ReplayDiscontinuity = VortexArena.Net.Replay.ReplayDiscontinuityWire.ControlReplayDiscontinuity,
+
+    /// <summary>[T78] Replay host → viewer (reliable): one RECORDED chat line, re-sent by demo playback (a recorded
+    /// <see cref="ServerPrint"/> re-tagged by <c>VortexArena.Net.Demo.DemoEventIndex.RetagChat</c>, which mirrors
+    /// this value). Same layout as ServerPrint (one string). A separate id so the viewer's chat panel can clear and
+    /// rebuild recorded lines on a seek without touching the replay session's own prints. Only a replay host sends
+    /// it; unknown to old clients (dispatch falls through harmlessly), so, like <see cref="ReplayDiscontinuity"/>, it
+    /// does not bump <see cref="NetProtocol.ProtocolVersion"/> (a bump would change BuildParity and orphan every
+    /// recorded demo).</summary>
+    ReplayChat = VortexArena.Net.Demo.DemoEventIndex.ControlReplayChat,
+
+    /// <summary>[T78 recorder gaps] Viewer → replay host (reliable): the recorded player this viewer follows, so the
+    /// host sends that player's recorded HUD in the viewer's owner block, as a live server does for a spectator.
+    /// Layout and validation: <see cref="VortexArena.Net.Replay.ReplayFollowWire"/> (which mirrors this value). Sent
+    /// only to a server whose accept carried the replay flag; a host not serving a replay ignores it, and an older one
+    /// drops the unknown id. No <see cref="NetProtocol.ProtocolVersion"/> bump (BuildParity would orphan every demo).</summary>
+    ReplayFollow = VortexArena.Net.Replay.ReplayFollowWire.ControlReplayFollow,
+
+    /// <summary>[T80] Relay → viewer: the viewer's own DVR timeline (playhead, live edge, buffer start, speed, pause) or
+    /// the marker ticks, for the replay control bar of a remote relay viewer. Layout and bounds:
+    /// <see cref="VortexArena.Net.Relay.RelayTimelineWire"/>, whose constant this IS (so the two cannot drift). Sent only
+    /// by a relay, only to a client that asked in its handshake (<c>HandshakeWire.ClientFeatures.RelayTimeline</c>);
+    /// no protocol bump, for the same reason as <see cref="ReplayChat"/>.</summary>
+    RelayTimeline = VortexArena.Net.Relay.RelayTimelineWire.Control,
+
+    /// <summary>Server → client (reliable, on change): the Race / CTS timer, splits, records and medal, or the Assault
+    /// role, of the player this client plays or spectates (QC's TE_CSQC_RACE, sent to the racer and their spectators).
+    /// Body: <see cref="VortexArena.Net.ModeHud"/>; its empty kind takes the panels down. Unknown to old clients (dispatch
+    /// falls through harmlessly), so no protocol bump, for the same reason as <see cref="ReplayChat"/>.</summary>
+    ModeHud = VortexArena.Net.ModeHud.Control,
+
     /// <summary>Server → client (reliable): the weapon settings a client needs to predict its own shots
     /// (<c>WeaponBalanceBlock</c>). Sent on join and when one of them changes.</summary>
-    WeaponBalance = 41,
+    WeaponBalance = 54,
 
     /// <summary>S→C, reliable: floating damage numbers this player may see. A 16-bit count and that many
     /// <see cref="DamageNumberWire"/>.</summary>
-    DamageNumbers = 42,
+    DamageNumbers = 55,
 }

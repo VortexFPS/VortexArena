@@ -99,7 +99,7 @@ milestones:
           - text: Bake rendering occluders for .vmap builds and finish .map interop export with layer flattening
             done: false
           - text: Complete co-editing sync (host document handshake on join and guest-local undo)
-            done: false
+            done: true
         links:
           - label: Map editor backlog
             url: https://github.com/VortexFPS/VortexArena/blob/main/planning/map-editor-backlog.md

@@ -1,4 +1,6 @@
+using System;
 using Godot;
+using VortexArena.Common.Diagnostics;
 
 namespace VortexArena.Game.Loaders;
 
@@ -80,7 +82,24 @@ internal static class DdsDecoder
     /// Returns null when the file is not pass-through (caller falls back to <see cref="Decode(byte[], int)"/>).
     /// </summary>
     public static Image? TryDecodePassThroughFile(string diskPath)
+        => TryDecodePassThroughFile(diskPath, 0, 0, 0, out _, out _, null);
+
+    /// <summary>
+    /// Content-dedup-aware overload of <see cref="TryDecodePassThroughFile(string)"/>: computes the
+    /// <see cref="ContentDedupKey"/> over the streamed block payload before allocating a Godot <see cref="Image"/>,
+    /// short-circuiting immediately when <paramref name="isContentResident"/> reports an existing GPU texture.
+    /// </summary>
+    public static Image? TryDecodePassThroughFile(
+        string diskPath,
+        int category,
+        int compressionMode,
+        int picmip,
+        out ContentDedupKey? contentKey,
+        out bool dedupHit,
+        Func<ContentDedupKey, bool>? isContentResident)
     {
+        contentKey = null;
+        dedupHit = false;
         try
         {
             using var fs = new System.IO.FileStream(
@@ -155,7 +174,24 @@ internal static class DdsDecoder
                 int remaining = (int)readBytes - preRead;
                 if (remaining > 0)
                     fs.ReadExactly(slice, preRead, remaining);
-                return Image.CreateFromData(width, height, useMips, gpuFormat, slice);
+
+                if (isContentResident is not null)
+                {
+                    int fmtTag = (((int)gpuFormat & 0xFF) << 1) | (useMips ? 1 : 0) | ((width & 0x3FFF) << 9) | ((height & 0x3FFF) << 23);
+                    ContentDedupKey key = ContentDedupKey.Compute(
+                        slice.AsSpan(0, (int)readBytes), category, compressionMode, picmip, fmtTag);
+                    contentKey = key;
+                    if (isContentResident(key))
+                    {
+                        dedupHit = true;
+                        return null;
+                    }
+                }
+
+                Image img = Image.CreateFromData(width, height, useMips, gpuFormat, slice);
+                if (img is not null && AssetSystem.TryDecodeBc1Mip0Average(slice, 0, (int)readBytes, width, height, gpuFormat, out Color avg))
+                    AssetSystem.RecordKnownAverageColor(img, avg);
+                return img;
             }
             finally
             {
@@ -253,7 +289,10 @@ internal static class DdsDecoder
                     try
                     {
                         System.Array.Copy(data, dataOffset, slice, 0, (int)chainBytes);
-                        return Image.CreateFromData(width, height, true, gpuFormat, slice);
+                        Image img = Image.CreateFromData(width, height, true, gpuFormat, slice);
+                        if (img is not null && AssetSystem.TryDecodeBc1Mip0Average(slice, 0, (int)chainBytes, width, height, gpuFormat, out Color avg))
+                            AssetSystem.RecordKnownAverageColor(img, avg);
+                        return img;
                     }
                     catch (System.Exception)
                     {

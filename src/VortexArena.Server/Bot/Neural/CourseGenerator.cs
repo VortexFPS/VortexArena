@@ -56,6 +56,38 @@ public static class CourseGenerator
         /// These isolate the timing and air-control primitives used by authored map trick jumps.
         /// </summary>
         TrickJumps = 8,
+
+        /// <summary>
+        /// Wave 7 S9: Real-map combat traversal with controlled enemy targets (stationary, crossing,
+        /// chase/retreat, occluded, return-fire, weapon-handoff) and real expert BotAim + weapon firing.
+        /// </summary>
+        CombatTraversal = 9,
+
+        /// <summary>
+        /// Wave 7 S10: Real two-flag CTF maps running genuine <c>"ctf"</c> gametype, real flag pickups,
+        /// persistent return-leg transitions, and real team captures.
+        /// </summary>
+        RealCtf = 10,
+
+        /// <summary>
+        /// Wave 7 S11: Real-map ordered multi-waypoint circuits with composite cross-leg corridor lookahead,
+        /// atomic next-leg distance field swaps, and recurrent-preserving <c>SnapGoal</c> transitions.
+        /// </summary>
+        WaypointCircuits = 11,
+
+        /// <summary>
+        /// Wave 7 S12: Real-map 4-phase Approach -> Brake -> Dwell -> Release arrival and station-keeping
+        /// with calibrated smoothness and dwell rewards.
+        /// </summary>
+        ArrivalHold = 12,
+        PathfindingGauntlet = 13,
+        ObjectiveChoice = 14,
+        /// <summary>Timed full flag round trips on reachable real maps with physics-tick camera scoring.</summary>
+        FastCaptureAndCamera = 15,
+        SpeedCorridor = 16,
+        BlasterHighClimb = 17,
+        DevastatorVoidSave = 18,
+        CrylinkSpeedPull = 19,
     }
 
     /// <summary>An explicit seamless-portal endpoint spawned after the generated world's normal entities.</summary>
@@ -83,6 +115,24 @@ public static class CourseGenerator
 
         /// <summary>Straight-line distance, for the log line and for sanity-checking a stage's difficulty.</summary>
         public float SpanLength => (Target - Spawn).Length();
+
+        /// <summary>
+        /// Per-lane physically isolated spawns when constructed via <see cref="GenerateIsolated"/> (Wave 7 F1).
+        /// Empty when constructed via single-lane <see cref="Generate"/>.
+        /// </summary>
+        public List<Vector3> LaneSpawns = new();
+
+        /// <summary>Per-lane isolated targets paired 1:1 with <see cref="LaneSpawns"/>.</summary>
+        public List<Vector3> LaneTargets = new();
+
+        /// <summary>Exact per-lane world AABB bounds (brushes, entities, warpzones) paired 1:1 with <see cref="LaneSpawns"/>.</summary>
+        public List<(Vector3 Mins, Vector3 Maxs)> LaneBounds = new();
+
+        /// <summary>True when generated as a Wave 15 dedicated speed drill fixture (<c>bot_neural_speed_drills=1</c>).</summary>
+        public bool IsSpeedDrill;
+
+        /// <summary>Validated reference completion time (seconds) for speed-drill reward shaping (0 when unset).</summary>
+        public float ValidatedReferenceTime;
     }
 
     private const float FloorTop = 0f;
@@ -95,6 +145,8 @@ public static class CourseGenerator
         var rng = new Random(seed);
         return stage switch
         {
+            >= Stage.SpeedCorridor and <= Stage.CrylinkSpeedPull => GenerateIsolated(stage, seed, 1),
+            Stage.PathfindingGauntlet or Stage.ObjectiveChoice => Gauntlet(stage, rng),
             Stage.Flat => Flat(rng),
             Stage.Corridor => Corridor(rng),
             Stage.Terrain => Terrain(rng),
@@ -106,21 +158,347 @@ public static class CourseGenerator
         };
     }
 
+    /// <summary>
+    /// Wave 15 dedicated generated speed drill fixtures for designated S1/S2 hosts (<c>bot_neural_speed_drills=1</c>):
+    /// deterministic 6,144 and 8,192 qu straight runways (clear widths 768 and 1,024 qu, mirrored headings, ordinary
+    /// floor material) and gentle-bend corridors with validated turn signs.
+    /// </summary>
+    public static Course GenerateSpeedDrill(Stage stage, int seed)
+    {
+        var rng = new Random(seed);
+        bool gentleBend = stage == Stage.Corridor && rng.Next(2) == 1;
+        return gentleBend ? SpeedDrillGentleBendCorridor(rng) : SpeedDrillStraightRunway(rng);
+    }
+
+    private static Course SpeedDrillStraightRunway(Random rng)
+    {
+        var c = new Course { IsSpeedDrill = true };
+        var world = new CollisionWorld();
+
+        float length = rng.Next(2) == 0 ? 6144f : 8192f;
+        float width = rng.Next(2) == 0 ? 768f : 1024f;
+        float halfW = width * 0.5f;
+        int rotation = rng.Next(4); // mirrored headings: +X, +Y, -X, -Y
+
+        float x0, y0, x1, y1;
+        Vector3 spawn, target;
+        switch (rotation)
+        {
+            case 0: // +X
+                x0 = 0f; x1 = length; y0 = -halfW; y1 = halfW;
+                spawn = new Vector3(256f, 0f, FloorTop + 26f);
+                target = new Vector3(length - 256f, 0f, FloorTop + 26f);
+                break;
+            case 1: // -X
+                x0 = -length; x1 = 0f; y0 = -halfW; y1 = halfW;
+                spawn = new Vector3(-256f, 0f, FloorTop + 26f);
+                target = new Vector3(-length + 256f, 0f, FloorTop + 26f);
+                break;
+            case 2: // +Y
+                x0 = -halfW; x1 = halfW; y0 = 0f; y1 = length;
+                spawn = new Vector3(0f, 256f, FloorTop + 26f);
+                target = new Vector3(0f, length - 256f, FloorTop + 26f);
+                break;
+            default: // -Y
+                x0 = -halfW; x1 = halfW; y0 = -length; y1 = 0f;
+                spawn = new Vector3(0f, -256f, FloorTop + 26f);
+                target = new Vector3(0f, -length + 256f, FloorTop + 26f);
+                break;
+        }
+
+        AddSlab(world, x0, y0, x1, y1, FloorTop);
+        AddPerimeter(world, x0, y0, x1, y1);
+        world.BuildGrid();
+        c.World = world;
+        c.Spawn = spawn;
+        c.Target = target;
+        c.ValidatedReferenceTime = (target - spawn).Length() / 480f;
+        return c;
+    }
+
+    private static Course SpeedDrillGentleBendCorridor(Random rng)
+    {
+        var c = new Course { IsSpeedDrill = true };
+        var world = new CollisionWorld();
+
+        float totalLength = rng.Next(2) == 0 ? 6144f : 8192f;
+        float width = rng.Next(2) == 0 ? 768f : 1024f;
+        int turnSign = rng.Next(2) == 0 ? 1 : -1; // mirrored left/right gentle bends
+        float heading = rng.Next(4) * (MathF.PI * 0.5f);
+
+        const int segments = 3;
+        float segLen = totalLength / segments;
+        float bendRad = turnSign * (14f * MathF.PI / 180f); // gentle 14-degree validated bend per joint (< 25 deg cap)
+
+        Vector3 cursor = new(0f, 0f, FloorTop);
+        Vector3 initDir = new(MathF.Cos(heading), MathF.Sin(heading), 0f);
+        c.Spawn = cursor + initDir * 192f + new Vector3(0f, 0f, 26f);
+
+        float walkedLength = 0f;
+        for (int i = 0; i < segments; i++)
+        {
+            if (i > 0)
+                heading += bendRad;
+            Vector3 dir = new(MathF.Cos(heading), MathF.Sin(heading), 0f);
+            Vector3 end = cursor + dir * segLen;
+            AddCorridorSegment(world, cursor, end, width);
+            walkedLength += segLen;
+            cursor = end;
+        }
+
+        Vector3 finalDir = new(MathF.Cos(heading), MathF.Sin(heading), 0f);
+        c.Target = cursor - finalDir * 192f + new Vector3(0f, 0f, 26f);
+        world.BuildGrid();
+        c.World = world;
+        c.ValidatedReferenceTime = MathF.Max(1f, walkedLength - 384f) / 460f;
+        return c;
+    }
+
+    /// <summary>
+    /// Wave 7 F1: Generate <paramref name="laneCount"/> physically separated lanes on a single
+    /// <see cref="CollisionWorld"/> so multi-agent training on generated stages (5, 7, 8) eliminates peer
+    /// spawn overlap, body collisions, and rocket-blast cross-talk. When <paramref name="laneCount"/> is 1
+    /// (recommended for authoritative evaluation), returns the exact single-lane <see cref="Generate"/> course.
+    /// </summary>
+    public static Course GenerateIsolated(Stage stage, int seed, int laneCount)
+    {
+        bool advanced = stage is >= Stage.SpeedCorridor and <= Stage.CrylinkSpeedPull;
+        if (!advanced && (laneCount <= 1 || stage is not (Stage.WeaponGaps or Stage.Transits or Stage.TrickJumps or Stage.PathfindingGauntlet or Stage.ObjectiveChoice)))
+        {
+            Course single = Generate(stage, seed);
+            single.LaneSpawns.Add(single.Spawn);
+            single.LaneTargets.Add(single.Target);
+            single.LaneBounds.Add((single.World.WorldMins, single.World.WorldMaxs));
+            return single;
+        }
+
+        var combined = new Course();
+        var world = new CollisionWorld();
+        laneCount = Math.Max(laneCount, 1);
+        int cols = advanced ? 1 : (int)MathF.Ceiling(MathF.Sqrt(laneCount));
+
+        // Advanced lanes are parallel, separated by more than the maximum jump edge.
+        // The older centered lanes retain >= 640 qu void clearance
+        // between EVERY pair of centered lanes in both X and Y across all seeds and up to 24+ lanes:
+        //   WeaponGaps max centered half-extent =  920 qu -> stride 2560 qu gives >= 720 qu clearance
+        //   Transits   max centered half-extent = 1360 qu -> stride 3520 qu gives >= 800 qu clearance
+        //   TrickJumps max centered half-extent = 1040 qu -> stride 2880 qu gives >= 800 qu clearance
+        float stride = stage switch
+        {
+            Stage.SpeedCorridor => Math.Abs(seed % 3) == 2 ? 3584 : 1024,
+            Stage.BlasterHighClimb or Stage.DevastatorVoidSave or Stage.CrylinkSpeedPull => 768,
+            Stage.WeaponGaps => 2560f,
+            Stage.Transits => 3520f,
+            Stage.TrickJumps => 2880f,
+            _ => 2880f,
+        };
+
+        for (int lane = 0; lane < laneCount; lane++)
+        {
+            int gx = lane % cols;
+            int gy = lane / cols;
+            var offset = new Vector3(gx * stride, gy * stride, 0f);
+            var laneRng = new Random(unchecked(seed * 31 + lane * 997));
+            string tag = $"l{lane}_";
+
+            int brushStart = world.Brushes.Count;
+            int entStart = combined.Entities.Count;
+            int wzStart = combined.Warpzones.Count;
+
+            Vector3 spawn, target;
+            switch (stage)
+            {
+                case >= Stage.SpeedCorridor and <= Stage.CrylinkSpeedPull:
+                    BuildAdvancedLane(world, stage, offset, seed, laneRng, out spawn, out target);
+                    break;
+                case Stage.PathfindingGauntlet:
+                case Stage.ObjectiveChoice:
+                    BuildGauntletLane(world, stage, laneRng, offset, out spawn, out target);
+                    break;
+                case Stage.WeaponGaps:
+                    BuildWeaponGapsLane(world, combined, laneRng, offset, centerLane: true, addPit: false, out spawn, out target);
+                    break;
+                case Stage.Transits:
+                    BuildTransitsLane(world, combined, laneRng, offset, tag, centerLane: true, addPit: false, out spawn, out target);
+                    break;
+                default:
+                    BuildTrickJumpsLane(world, combined, laneRng, offset, centerLane: true, addPit: false, out spawn, out target);
+                    break;
+            }
+
+            Vector3 laneMins = new(float.PositiveInfinity, float.PositiveInfinity, float.PositiveInfinity);
+            Vector3 laneMaxs = new(float.NegativeInfinity, float.NegativeInfinity, float.NegativeInfinity);
+            for (int b = brushStart; b < world.Brushes.Count; b++)
+            {
+                laneMins = Vector3.Min(laneMins, world.Brushes[b].Mins);
+                laneMaxs = Vector3.Max(laneMaxs, world.Brushes[b].Maxs);
+            }
+            for (int e = entStart; e < combined.Entities.Count; e++)
+            {
+                var ent = combined.Entities[e];
+                laneMins = Vector3.Min(laneMins, ent.Origin + ent.Mins);
+                laneMaxs = Vector3.Max(laneMaxs, ent.Origin + ent.Maxs);
+            }
+            for (int w = wzStart; w < combined.Warpzones.Count; w++)
+            {
+                WarpzoneSpec wz = combined.Warpzones[w];
+                laneMins = Vector3.Min(laneMins, wz.Origin + wz.Mins);
+                laneMaxs = Vector3.Max(laneMaxs, wz.Origin + wz.Maxs);
+            }
+
+            combined.LaneSpawns.Add(spawn);
+            combined.LaneTargets.Add(target);
+            combined.LaneBounds.Add((laneMins, laneMaxs));
+        }
+
+        world.BuildGrid();
+
+        // Single shared lethal pit below all lanes (never overlaps any platform, catches any fall cleanly).
+        Vector3 mid = (world.WorldMins + world.WorldMaxs) * 0.5f;
+        Vector3 half = (world.WorldMaxs - world.WorldMins) * 0.5f + new Vector3(512f, 512f, 0f);
+        float pitZ = stage == Stage.WeaponGaps ? FloorTop - 256f : FloorTop - 320f;
+        combined.Entities.Add(("trigger_hurt", new Vector3(mid.X, mid.Y, pitZ),
+            new Vector3(-half.X, -half.Y, -128f), new Vector3(half.X, half.Y, 64f), "", ""));
+
+        combined.World = world;
+        combined.Spawn = combined.LaneSpawns[0];
+        combined.Target = combined.LaneTargets[0];
+        return combined;
+    }
+
+    private static void BuildAdvancedLane(CollisionWorld world, Stage stage, Vector3 offset, int seed,
+        Random rng, out Vector3 spawn, out Vector3 target)
+    {
+        float y = offset.Y;
+        spawn = new(0, y, 26);
+        if (stage == Stage.BlasterHighClimb)
+        {
+            // Cycle through the full band in 20-qu increments, starting at 240.
+            float height = 140 + 20 * ((Math.Abs(seed % 12) + 5) % 12);
+            AddSlab(world, -224, y - 160, 128, y + 160, 0);
+            AddSlab(world, 128, y - 160, 896, y + 160, height);
+            target = new(672, y, height + 26);
+            return;
+        }
+        if (stage == Stage.DevastatorVoidSave)
+        {
+            spawn.Z = 48;
+            AddSlab(world, 72, y - 192, 896, y + 192, 0);
+            target = new(640, y, 26);
+            return;
+        }
+        int shape = stage == Stage.CrylinkSpeedPull ? 0 : Math.Abs(seed % 3);
+        int length = stage == Stage.CrylinkSpeedPull ? 6144 : 4096 + 512 * rng.Next(5);
+        int half = stage == Stage.CrylinkSpeedPull ? 160 : rng.Next(5, 11) * 16;
+        target = new(length, y, 26);
+        if (shape == 0)
+        {
+            AddSlab(world, -192, y - half, length + 256, y + half, 0);
+            AddPerimeter(world, -192, y - half, length + 256, y + half);
+            return;
+        }
+        // Overlapping floor tiles with solid rails along each normal. The rounded
+        // right angle leaves room for an airborne turn at corridor speeds.
+        void Tile(float x, float dy, float angle)
+        {
+            AddSlab(world, x - half, y + dy - half, x + half, y + dy + half, 0);
+            for (int side = -1; side <= 1; side += 2)
+            {
+                float wx = x - side * (half + 24) * MathF.Sin(angle);
+                float wy = y + dy + side * (half + 24) * MathF.Cos(angle);
+                world.AddBrush(Brush.FromBox(new(wx - 24, wy - 24, 0), new(wx + 24, wy + 24, 512), SuperContents.Solid));
+            }
+        }
+        if (shape == 1)
+        {
+            for (int x = -128; x <= length + 192; x += 32)
+            {
+                float phase = 2 * MathF.PI * x / length;
+                Tile(x, 128 * MathF.Sin(phase), MathF.Atan(256 * MathF.PI / length * MathF.Cos(phase)));
+            }
+            return;
+        }
+        const int radius = 768;
+        int first = length - 1200 - 1920;
+        for (int x = first; x >= -128; x -= 32) Tile(x, 0, 0);
+        for (int i = 1; i < 48; i++)
+        {
+            float angle = i * MathF.PI / 96;
+            Tile(first + radius * MathF.Sin(angle), radius * (1 - MathF.Cos(angle)), angle);
+        }
+        for (int d = 0; d <= 2112; d += 32) Tile(first + radius, radius + d, MathF.PI / 2);
+        target = new(first + radius, y + radius + 1920, 26);
+    }
+
+    private static Course Gauntlet(Stage stage, Random rng)
+    {
+        var world = new CollisionWorld();
+        BuildGauntletLane(world, stage, rng, Vector3.Zero, out var spawn, out var target);
+        world.BuildGrid();
+        return new Course { World = world, Spawn = spawn, Target = target };
+    }
+
+    // Alternating doors force a detour. A short staircase reaches the objective.
+    // Stage 14 adds a closer point on a disconnected upper deck over the start.
+    private static void BuildGauntletLane(CollisionWorld world, Stage stage, Random rng, Vector3 o,
+        out Vector3 spawn, out Vector3 target)
+    {
+        int side = rng.Next(2) == 0 ? -1 : 1;
+        AddSlab(world, o.X - 960, o.Y - 384, o.X + 960, o.Y + 384, 0);
+        AddPerimeter(world, o.X - 960, o.Y - 384, o.X + 960, o.Y + 384);
+        for (int i = 0; i < 2; i++)
+        {
+            int x = -416 + 576 * i;
+            int y = (i == 0 ? side : -side) * 192;
+            world.AddBrush(Brush.FromBox(o + new Vector3(x, -384, 0), o + new Vector3(x + 48, y - 64, 256), SuperContents.Solid));
+            world.AddBrush(Brush.FromBox(o + new Vector3(x, y + 64, 0), o + new Vector3(x + 48, 384, 256), SuperContents.Solid));
+        }
+        for (int i = 0; i < 4; i++)
+            AddSlab(world, o.X + 384 + 64 * i, o.Y - 384, o.X + (i == 3 ? 960 : 448 + 64 * i), o.Y + 384, 16 * (i + 1));
+        if (stage == Stage.ObjectiveChoice)
+            AddSlab(world, o.X - 928, o.Y - 160, o.X - 544, o.Y + 160, 224);
+        spawn = o + new Vector3(-768, 0, 24);
+        target = o + new Vector3(800, -side * 128, 88);
+    }
+
     /// <summary>Stage 1: an open room. The only thing to learn is that moving toward the target pays.</summary>
     private static Course Flat(Random rng)
     {
         var c = new Course();
         var world = new CollisionWorld();
         float half = 768f + (float)rng.NextDouble() * 1024f;
+        const float wallMargin = 96f;
+        float innerHalf = half - wallMargin;
         AddSlab(world, -half, -half, half, half, FloorTop);
         AddPerimeter(world, -half, -half, half, half);
         world.BuildGrid();
         c.World = world;
-        c.Spawn = RandomPointIn(rng, -half + 96f, half - 96f, FloorTop);
-        c.Target = RandomPointIn(rng, -half + 96f, half - 96f, FloorTop);
-        // A target already underfoot teaches nothing; push it out to at least a few seconds of running.
+        c.Spawn = RandomPointIn(rng, -innerHalf, innerHalf, FloorTop);
+        c.Target = RandomPointIn(rng, -innerHalf, innerHalf, FloorTop);
+        // A target already underfoot teaches nothing; push it out to at least a few seconds of running,
+        // reflecting any axis that would cross the perimeter wall margin so Target always stays strictly
+        // inside [-innerHalf, +innerHalf]^2 (Wave 21 W21-A2).
         if ((c.Target - c.Spawn).Length() < 512f)
-            c.Target = c.Spawn + Vector3.Normalize(new Vector3(1f, 1f, 0f)) * MathF.Min(768f, half - 128f);
+        {
+            float dist = MathF.Min(768f, half - 128f);
+            Vector3 dir = c.Target - c.Spawn;
+            dir.Z = 0f;
+            if (dir.LengthSquared() < 1e-4f)
+                dir = new Vector3(c.Spawn.X >= 0f ? -1f : 1f, c.Spawn.Y >= 0f ? -1f : 1f, 0f);
+            dir = Vector3.Normalize(dir);
+
+            float dx = dir.X * dist;
+            float dy = dir.Y * dist;
+            if (c.Spawn.X + dx < -innerHalf || c.Spawn.X + dx > innerHalf)
+                dx = -dx;
+            if (c.Spawn.Y + dy < -innerHalf || c.Spawn.Y + dy > innerHalf)
+                dy = -dy;
+
+            c.Target = new Vector3(
+                Math.Clamp(c.Spawn.X + dx, -innerHalf, innerHalf),
+                Math.Clamp(c.Spawn.Y + dy, -innerHalf, innerHalf),
+                FloorTop + 26f);
+        }
         return c;
     }
 
@@ -278,40 +656,67 @@ public static class CourseGenerator
     {
         var c = new Course();
         var world = new CollisionWorld();
-
-        var cursor = new Vector3(0f, 0f, FloorTop);
-        float heading = (float)(rng.NextDouble() * Math.Tau);
-        var dir = new Vector3(MathF.Cos(heading), MathF.Sin(heading), 0f);
-
-        AddSlab(world, cursor.X - 320f, cursor.Y - 320f, cursor.X + 320f, cursor.Y + 320f, cursor.Z);
-        c.Spawn = cursor + new Vector3(0f, 0f, 26f);
-
-        bool wideGap = rng.Next(2) == 0;
-        if (wideGap)
-        {
-            // 560 qu of nothing. A running jump clears ~320; a rocket jump clears this.
-            Vector3 far = cursor + dir * 880f;
-            AddSlab(world, far.X - 320f, far.Y - 320f, far.X + 320f, far.Y + 320f, cursor.Z);
-            c.Target = far + new Vector3(0f, 0f, 26f);
-        }
-        else
-        {
-            // A 250 qu ledge. Jump apex is about 105 qu at stock gravity, so this needs a blaster pop or a
-            // rocket under the feet.
-            Vector3 up = cursor + dir * 512f + new Vector3(0f, 0f, 250f);
-            AddSlab(world, up.X - 288f, up.Y - 288f, up.X + 288f, up.Y + 288f, up.Z);
-            c.Target = up + new Vector3(0f, 0f, 26f);
-        }
-
-        // Floor the pit with a lethal volume so falling short is a real loss and the policy has to commit
-        // rather than nibble at the edge.
-        Vector3 mid = (c.Spawn + c.Target) * 0.5f;
-        c.Entities.Add(("trigger_hurt", new Vector3(mid.X, mid.Y, cursor.Z - 256f),
-            new Vector3(-1024f, -1024f, -128f), new Vector3(1024f, 1024f, 64f), "", ""));
-
+        BuildWeaponGapsLane(world, c, rng, Vector3.Zero, centerLane: false, addPit: true, out c.Spawn, out c.Target);
         world.BuildGrid();
         c.World = world;
         return c;
+    }
+
+    internal const float WeaponLaunchHalfExtent = 320f;
+
+    private static void BuildWeaponGapsLane(CollisionWorld world, Course c, Random rng, Vector3 offset,
+        bool centerLane, bool addPit, out Vector3 spawn, out Vector3 target)
+    {
+        Vector3 cursor = new Vector3(0f, 0f, FloorTop) + offset;
+        // Axis-aligned 90-degree rotations keep the square slabs parallel so corners never overlap
+        // diagonally and the edge-to-edge gap is exact. For multi-lane isolated worlds, center EVERY lane
+        // (including lane 0!) around its cell origin so worst-case half-extent stays 920 qu.
+        Vector3 dir = rng.Next(4) switch
+        {
+            1 => Vector3.UnitY,
+            2 => -Vector3.UnitX,
+            3 => -Vector3.UnitY,
+            _ => Vector3.UnitX,
+        };
+
+        const float startHalf = WeaponLaunchHalfExtent;
+        bool wideGap = rng.Next(2) == 0;
+        if (centerLane)
+        {
+            // wideGap spans [-320, +1520] -> mid +600; ledge spans [-320, +928] -> mid +304.
+            float halfSpan = wideGap ? 600f : 304f;
+            cursor -= dir * halfSpan;
+        }
+        AddSlab(world, cursor.X - startHalf, cursor.Y - startHalf, cursor.X + startHalf, cursor.Y + startHalf, cursor.Z);
+        spawn = cursor + new Vector3(0f, 0f, 26f);
+
+        if (wideGap)
+        {
+            // Genuine 560 qu edge-to-edge void: center distance = 320 + 560 + 320 = 1200 qu.
+            // A running jump clears ~320; a rocket or blaster+strafe jump clears 560.
+            const float farHalf = 320f;
+            Vector3 far = cursor + dir * (startHalf + 560f + farHalf);
+            AddSlab(world, far.X - farHalf, far.Y - farHalf, far.X + farHalf, far.Y + farHalf, cursor.Z);
+            target = far + new Vector3(0f, 0f, 26f);
+        }
+        else
+        {
+            // A 250 qu ledge with a clean 32 qu horizontal separation (320 + 32 + 288 = 640 qu center
+            // distance) so the upper slab never overhangs and blocks a rocket jump upward.
+            const float upHalf = 288f;
+            Vector3 up = cursor + dir * (startHalf + 32f + upHalf) + new Vector3(0f, 0f, 250f);
+            AddSlab(world, up.X - upHalf, up.Y - upHalf, up.X + upHalf, up.Y + upHalf, up.Z);
+            target = up + new Vector3(0f, 0f, 26f);
+        }
+
+        if (addPit)
+        {
+            // Floor the pit with a lethal volume so falling short is a real loss and the policy has to commit
+            // rather than nibble at the edge.
+            Vector3 mid = (spawn + target) * 0.5f;
+            c.Entities.Add(("trigger_hurt", new Vector3(mid.X, mid.Y, cursor.Z - 256f),
+                new Vector3(-1400f, -1400f, -128f), new Vector3(1400f, 1400f, 64f), "", ""));
+        }
     }
 
     /// <summary>
@@ -323,20 +728,30 @@ public static class CourseGenerator
     {
         var c = new Course();
         var world = new CollisionWorld();
+        BuildTransitsLane(world, c, rng, Vector3.Zero, "", centerLane: false, addPit: true, out c.Spawn, out c.Target);
+        world.BuildGrid();
+        c.World = world;
+        return c;
+    }
+
+    private static void BuildTransitsLane(CollisionWorld world, Course c, Random rng, Vector3 offset,
+        string lanePrefix, bool centerLane, bool addPit, out Vector3 spawn, out Vector3 target)
+    {
         int rotation = rng.Next(4);
+        Vector3 forward = rotation switch
+        {
+            1 => Vector3.UnitY,
+            2 => -Vector3.UnitX,
+            3 => -Vector3.UnitY,
+            _ => Vector3.UnitX,
+        };
+        var right = new Vector3(-forward.Y, forward.X, 0f);
+        // Center EVERY isolated lane (including lane 0!) around its midpoint (+360 along forward) so
+        // platforms [-1000, +1720] sit symmetrically at [-1360, +1360] around offset.
+        Vector3 origin = centerLane ? offset - forward * 360f : offset;
 
         Vector3 P(float along, float side = 0f, float z = 0f)
-        {
-            Vector3 forward = rotation switch
-            {
-                1 => Vector3.UnitY,
-                2 => -Vector3.UnitX,
-                3 => -Vector3.UnitY,
-                _ => Vector3.UnitX,
-            };
-            var right = new Vector3(-forward.Y, forward.X, 0f);
-            return forward * along + right * side + Vector3.UnitZ * z;
-        }
+            => origin + forward * along + right * side + Vector3.UnitZ * z;
 
         void Platform(float from, float to, float halfWidth, float top)
         {
@@ -346,11 +761,11 @@ public static class CourseGenerator
 
         Platform(-1000f, 120f, 224f, 0f);
         Platform(880f, 1720f, 256f, 0f);
-        c.Spawn = P(-760f, 0f, 26f);
-        c.Target = P(1480f, 0f, 26f);
+        spawn = P(-760f, 0f, 26f);
+        target = P(1480f, 0f, 26f);
 
         int kind = rng.Next(3);
-        string linkTag = rng.Next().ToString("x8");
+        string linkTag = lanePrefix + rng.Next().ToString("x8");
         if (kind == 0)
         {
             // A launch aimed well inside the landing platform. The 760 qu void makes the pad mandatory.
@@ -373,8 +788,6 @@ public static class CourseGenerator
         {
             // Portal planes face their approaching rooms. Momentum through the first plane emerges along the
             // destination room, so the policy must also recover from the rotated view/velocity frame.
-            Vector3 forward = Vector3.Normalize(P(1f));
-            var right = new Vector3(-forward.Y, forward.X, 0f);
             float yaw = MathF.Atan2(forward.Y, forward.X) * 180f / MathF.PI;
             var extent = new Vector3(
                 MathF.Abs(forward.X) * 28f + MathF.Abs(right.X) * 144f,
@@ -388,10 +801,8 @@ public static class CourseGenerator
                 -extent, extent));
         }
 
-        AddPit(c, -1200f, 1900f, 1200f, P);
-        world.BuildGrid();
-        c.World = world;
-        return c;
+        if (addPit)
+            AddPit(c, -1200f, 1900f, 1200f, P);
     }
 
     /// <summary>
@@ -403,21 +814,41 @@ public static class CourseGenerator
     {
         var c = new Course();
         var world = new CollisionWorld();
+        BuildTrickJumpsLane(world, c, rng, Vector3.Zero, centerLane: false, addPit: true, out c.Spawn, out c.Target);
+        world.BuildGrid();
+        c.World = world;
+        return c;
+    }
+
+    private static void BuildTrickJumpsLane(CollisionWorld world, Course c, Random rng, Vector3 offset,
+        bool centerLane, bool addPit, out Vector3 spawn, out Vector3 target)
+    {
         int rotation = rng.Next(4);
         int handedness = rng.Next(2) == 0 ? -1 : 1;
+        int variant = rng.Next(3);
+        Vector3 forward = rotation switch
+        {
+            1 => Vector3.UnitY,
+            2 => -Vector3.UnitX,
+            3 => -Vector3.UnitY,
+            _ => Vector3.UnitX,
+        };
+        var right = new Vector3(-forward.Y, forward.X, 0f);
+
+        // Center EVERY isolated lane (including lane 0!) around its true AABB center before applying offset:
+        //   variant 0: along [-1100,  980], side [-192,  192] -> shift (+60, 0)         -> half (1040, 192)
+        //   variant 1: along [-1100,  480], side [-176, 1040]*h -> shift (+310, -432*h) -> half ( 790, 608)
+        //   variant 2: along [-1100,  900], side [-176,  176] -> shift (+100, 0)        -> half (1000, 176)
+        Vector3 origin = offset;
+        if (centerLane)
+        {
+            float alongShift = variant switch { 0 => 60f, 1 => 310f, _ => 100f };
+            float sideShift = variant == 1 ? -432f * handedness : 0f;
+            origin = offset + forward * alongShift + right * sideShift;
+        }
 
         Vector3 P(float along, float side = 0f, float z = 0f)
-        {
-            Vector3 forward = rotation switch
-            {
-                1 => Vector3.UnitY,
-                2 => -Vector3.UnitX,
-                3 => -Vector3.UnitY,
-                _ => Vector3.UnitX,
-            };
-            var right = new Vector3(-forward.Y, forward.X, 0f);
-            return forward * along + right * side + Vector3.UnitZ * z;
-        }
+            => origin + forward * along + right * side + Vector3.UnitZ * z;
 
         void Platform(float along0, float along1, float side0, float side1, float top)
         {
@@ -427,32 +858,30 @@ public static class CourseGenerator
 
         // Every variant starts with enough runway to build speed before the commitment point.
         Platform(-1100f, 0f, -176f, 176f, 0f);
-        c.Spawn = P(-820f, 0f, 26f);
+        spawn = P(-820f, 0f, 26f);
 
-        switch (rng.Next(3))
+        switch (variant)
         {
             case 0:
                 // Rising gap: near the stock running-jump envelope, with a small step-up at the landing.
                 Platform(240f, 980f, -192f, 192f, 32f);
-                c.Target = P(760f, 0f, 58f);
+                target = P(760f, 0f, 58f);
                 break;
             case 1:
                 // Ninety-degree transfer: carrying approach speed while turning in the air beats stopping at
                 // the corner, which is the circle-jump/air-strafe primitive common to authored shortcuts.
                 Platform(160f, 480f, handedness * 280f, handedness * 1040f, 16f);
-                c.Target = P(320f, handedness * 820f, 42f);
+                target = P(320f, handedness * 820f, 42f);
                 break;
             default:
                 // Precision landing: full-speed gap with a narrow target pad punishes excess lateral drift.
                 Platform(256f, 900f, -76f, 76f, 16f);
-                c.Target = P(720f, 0f, 42f);
+                target = P(720f, 0f, 42f);
                 break;
         }
 
-        AddPit(c, -1300f, 1200f, 1500f, P);
-        world.BuildGrid();
-        c.World = world;
-        return c;
+        if (addPit)
+            AddPit(c, -1300f, 1200f, 1500f, P);
     }
 
     /// <summary>Add a lethal floor beneath a generated route without blocking any valid surface.</summary>

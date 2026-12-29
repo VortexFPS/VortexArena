@@ -37,6 +37,7 @@ public static class EditorBlendShader
     public static readonly StringName DeluxemapTexParam = "deluxemap_tex";
     public static readonly StringName HasDeluxemapParam = "has_deluxemap";
     public static readonly StringName AtlasEncodeRangeParam = "atlas_encode_range";
+    public static readonly StringName AmbientFloorParam = "ambient_floor";
 
     private static Shader? _flatMix;
     private static Shader? _flatAdd;
@@ -53,6 +54,10 @@ public static class EditorBlendShader
     private static Shader? _atlasMix;
     private static Shader? _atlasAdd;
     private static Shader? _atlasMul;
+
+    private static Shader? _unbakedFallbackMix;
+    private static Shader? _unbakedFallbackAdd;
+    private static Shader? _unbakedFallbackMul;
 
     /// <summary>Cached flat (unshaded) weighted overlay shader for the requested blend mode.</summary>
     public static Shader FlatInstance(VmapBlend blend) => blend switch
@@ -88,6 +93,14 @@ public static class EditorBlendShader
         VmapBlend.Add => _atlasAdd ??= new Shader { Code = LightmapAtlasCode(VmapBlend.Add) },
         VmapBlend.Multiply => _atlasMul ??= new Shader { Code = LightmapAtlasCode(VmapBlend.Multiply) },
         _ => _atlasMix ??= new Shader { Code = LightmapAtlasCode(VmapBlend.Vertex) },
+    };
+
+    /// <summary>Cached weighted blend overlay shader for the L1-A unbaked ambient fallback mode.</summary>
+    public static Shader UnbakedFallbackInstance(VmapBlend blend) => blend switch
+    {
+        VmapBlend.Add => _unbakedFallbackAdd ??= new Shader { Code = UnbakedFallbackCode(VmapBlend.Add) },
+        VmapBlend.Multiply => _unbakedFallbackMul ??= new Shader { Code = UnbakedFallbackCode(VmapBlend.Multiply) },
+        _ => _unbakedFallbackMix ??= new Shader { Code = UnbakedFallbackCode(VmapBlend.Vertex) },
     };
 
     /// <summary>Build GDShader source for flat (unshaded) weighted blending.</summary>
@@ -148,6 +161,7 @@ public static class EditorBlendShader
         + $"render_mode cull_back, depth_draw_never, {BlendModeToken(blend)}, ambient_light_disabled;\n"
         + CommonUniforms
         + LitUniforms
+        + EditorWorldShader.OriginalLightFunctions
         + BakedPrelude
         + "\nvoid fragment() {\n"
         + SampleAndWeightBlock
@@ -191,6 +205,58 @@ public static class EditorBlendShader
     ALPHA = layer_alpha;
 ")
         + "}\n";
+
+    /// <summary>Build GDShader source for weighted blending in the L1-A unbaked ambient fallback mode.</summary>
+    public static string UnbakedFallbackCode(VmapBlend blend)
+    {
+        if (blend == VmapBlend.Multiply)
+        {
+            return "// Vortex Arena weighted blend overlay (unbaked ambient fallback multiply). Generated in C#.\n"
+                + "shader_type spatial;\n"
+                + "render_mode cull_back, depth_draw_never, blend_mul, unshaded;\n"
+                + CommonUniforms
+                + "uniform float ambient_floor = 0.85;\n"
+                + "\nvoid fragment() {\n"
+                + SampleAndWeightBlock
+                + @"    if (layer_alpha <= 0.0) {
+        discard;
+    }
+    ALBEDO = mix(vec3(1.0), base, layer_alpha);
+    ALPHA = 1.0;
+}
+";
+        }
+        return "// Vortex Arena weighted blend overlay (unbaked ambient fallback). Generated in C#.\n"
+            + "shader_type spatial;\n"
+            + $"render_mode cull_back, depth_draw_never, {BlendModeToken(blend)}, ambient_light_disabled;\n"
+            + CommonUniforms
+            + LitUniforms
+            + "uniform float ambient_floor = 0.85;\n"
+            + EditorWorldShader.OriginalLightFunctions
+            + @"
+varying vec3 v_world_normal;
+void vertex() {
+    v_world_normal = normalize((MODEL_MATRIX * vec4(NORMAL, 0.0)).xyz);
+}
+void fragment() {
+"
+            + SampleAndWeightBlock
+            + @"    ROUGHNESS = 0.9;
+    METALLIC = 0.0;
+    if (normal_strength > 0.0) {
+        NORMAL_MAP = texture(normal_tex, uv).rgb;
+        NORMAL_MAP_DEPTH = normal_strength;
+    }
+    vec3 wn = normalize(v_world_normal);
+    float hemi = mix(0.76, 1.05, clamp(wn.y * 0.5 + 0.5, 0.0, 1.0));
+    float key_fill = 0.86 + 0.18 * clamp(dot(wn, normalize(vec3(0.42, 0.78, 0.46))), -1.0, 1.0);
+    vec3 glow = glow_energy > 0.0 ? texture(glow_tex, uv).rgb * glow_energy : vec3(0.0);
+    ALBEDO = base;
+    EMISSION = original_light(base, vec3(clamp(ambient_floor, 0.0, 1.5) * hemi * key_fill), glow);
+    ALPHA = layer_alpha;
+}
+";
+    }
 
     private static string BlendModeToken(VmapBlend blend) => blend switch
     {
@@ -278,8 +344,7 @@ void vertex() {
         baked *= mix(1.0, k, editor_deluxe);
     }
 
-    vec3 emit = base * (baked + vec3(editor_bake_ambient))
-        + texture(glow_tex, uv).rgb * glow_energy;
+    vec3 emit = original_light(base, baked + vec3(editor_bake_ambient), texture(glow_tex, uv).rgb * glow_energy);
 ";
 
     private const string AtlasPrelude = @"
@@ -354,7 +419,7 @@ void vertex() {
     if (map_lighting) {
         emit = map_light(base, baked, glow);
     } else {
-        emit = base * (baked + vec3(editor_bake_ambient)) + glow;
+        emit = original_light(base, baked + vec3(editor_bake_ambient), glow);
     }
 ";
 }

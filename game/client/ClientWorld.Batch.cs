@@ -10,6 +10,7 @@ using Godot;
 using VortexArena.Common.Framework;
 using VortexArena.Common.Gameplay;
 using VortexArena.Engine.Simulation;
+using VortexArena.Formats.Materials;
 using VortexArena.Game.Loaders;
 using VortexArena.Game.Loaders.Models;
 
@@ -42,6 +43,7 @@ public partial class ClientWorld
         public ulong CachedOverrideId;
         public bool CachedTransparent;
         public int CachedMatVersion = -1;
+        public string? CachedBatchModel;
         public int CachedBatchSkin = int.MinValue;
         public int CachedBatchFrame = int.MinValue;
         public bool CachedBatchNoShadow;
@@ -116,7 +118,7 @@ public partial class ClientWorld
         for (int idx = 0; idx < _liveEntityScratch.Count; idx++)
         {
             (EntityNode node, Entity e) = _liveEntityScratch[idx];
-            if (!node.EffectiveVisible || node.HoldStill)
+            if (!node.EffectiveVisible || node.HoldStill || _graceHidden.Contains(e.Index))
                 continue;
             if (!_csqc.TryGetValue(e.Index, out CsqcState? st))
                 continue;
@@ -139,9 +141,8 @@ public partial class ClientWorld
             ItemTintSpec tint = st.ItemTintSpecValid ? st.ItemTintSpecApplied : ItemTintSpec.None;
             if (tint.Kind == ItemTintKind.Colormod)
             {
-                // Dark flat ghost silhouettes use a per-entity MaterialOverride; skip those.
-                float maxC = MathF.Max(tint.Colormod.X, MathF.Max(tint.Colormod.Y, tint.Colormod.Z));
-                if (maxC <= GhostDarkMax)
+                // Dark ghost silhouettes may use a per-entity MaterialOverride; skip those.
+                if (ItemTintRules.IsSilhouette(new System.Numerics.Vector3(tint.Colormod.X, tint.Colormod.Y, tint.Colormod.Z)))
                     continue;
             }
 
@@ -233,7 +234,9 @@ public partial class ClientWorld
                     continue;
 
                 NativeStaticBatch? batch = part.CachedBatch;
-                if (batch is null || part.CachedBatchSkin != skin || part.CachedBatchFrame != staticFrame
+                if (batch is null
+                    || !string.Equals(part.CachedBatchModel, model, StringComparison.Ordinal)
+                    || part.CachedBatchSkin != skin || part.CachedBatchFrame != staticFrame
                     || part.CachedBatchNoShadow != noShadow || part.CachedBatchTint != tint)
                 {
                     var castShadow = noShadow ? GeometryInstance3D.ShadowCastingSetting.Off : part.BaseCastShadow;
@@ -252,6 +255,7 @@ public partial class ClientWorld
                         batch.MultiMesh.Mesh = batchMesh;
                     }
                     part.CachedBatch = batch;
+                    part.CachedBatchModel = model;
                     part.CachedBatchSkin = skin;
                     part.CachedBatchFrame = staticFrame;
                     part.CachedBatchNoShadow = noShadow;
@@ -555,6 +559,13 @@ public partial class ClientWorld
             node.SetInstanceShaderParameter(PlayerSkinShader.ShirtColorUniform, tint.Paint.Shirt);
             node.SetInstanceShaderParameter(PlayerSkinShader.PantsColorUniform, tint.Paint.Pants);
         }
+        else if (tint.PaintsUniforms)
+        {
+            var (body, glow) = ItemTintRules.Uniforms(
+                new System.Numerics.Vector3(tint.Colormod.X, tint.Colormod.Y, tint.Colormod.Z), tint.GlowOnly);
+            node.SetInstanceShaderParameter(PlayerSkinShader.ColormodUniform, new Color(body.X, body.Y, body.Z));
+            node.SetInstanceShaderParameter(PlayerSkinShader.GlowmodUniform, new Color(glow.X, glow.Y, glow.Z));
+        }
         AddChild(node);
 
         return new NativeStaticBatch
@@ -614,6 +625,29 @@ public partial class ClientWorld
         }
         _nativeStaticBatches.Clear();
         _multiOvMeshCache.Clear();
+    }
+
+    private static void ReleaseStaticBatchParts(CsqcState st)
+    {
+        if (st.StaticBatchParts is { } oldParts)
+        {
+            for (int i = 0; i < oldParts.Length; i++)
+            {
+                oldParts[i].CachedBatch = null;
+                oldParts[i].CachedBatchModel = null;
+                if (oldParts[i].HiddenByBatch)
+                {
+                    oldParts[i].HiddenByBatch = false;
+                    if (GodotObject.IsInstanceValid(oldParts[i].OwnerNode))
+                        oldParts[i].OwnerNode.SetBatchedByMultiMesh(false);
+                    if (GodotObject.IsInstanceValid(oldParts[i].MeshNode))
+                        oldParts[i].MeshNode.Visible = true;
+                }
+            }
+        }
+        st.StaticBatchChecked = false;
+        st.StaticBatchEligible = false;
+        st.StaticBatchParts = null;
     }
 
     private static bool AllPartsBatched(StaticBatchPartRef[] parts)

@@ -288,5 +288,5 @@ public static class WeaponThrowing
     }
 
     private static bool WeaponArena()
-        => Api.Services is not null && Api.Cvars.GetFloat("g_weaponarena") != 0f;
+        => Api.Services is not null && SpawnSystem.WeaponArenaActive();
 }

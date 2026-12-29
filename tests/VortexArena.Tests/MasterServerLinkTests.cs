@@ -62,6 +62,79 @@ public class MasterServerLinkTests
         Assert.Equal("3", got["clients"]);
     }
 
+    /// <summary>Round-trips a probe through a server wired the way ServerNet wires it, returning what came
+    /// back, or null when nothing did.</summary>
+    private static Dictionary<string, string>? Probe(string challenge, Dictionary<string, string> info)
+    {
+        using var server = new MasterServerLink();
+        using var client = new MasterServerLink();
+        var serverEp = new IPEndPoint(IPAddress.Loopback, server.LocalEndPoint.Port);
+        server.GetInfoRequested += (from, c) => server.SendInfoResponse(from, info, c);
+
+        Dictionary<string, string>? got = null;
+        client.InfoReceived += (_, d) => got = new Dictionary<string, string>(d);
+        client.RequestInfo(serverEp, challenge);
+        PumpUntil(() => got is not null, server, client, iterations: 60);
+        return got;
+    }
+
+    /// <summary>announce-v1 §4: Conductor lists a server only once its reply echoes the token it sent, so a
+    /// responder that drops it is a server that can never be listed.</summary>
+    [Fact]
+    public void The_GetInfo_Challenge_Is_Echoed_As_The_Last_Key()
+    {
+        const string token = "q1Z-x_9AbCdEfGhIjKlMnO"; // Conductor's shape: 22 chars of base64url
+        var info = new Dictionary<string, string> { ["hostname"] = "h", ["challenge"] = "shadow", ["port"] = "26000" };
+
+        Dictionary<string, string>? got = Probe(token, info);
+
+        Assert.NotNull(got);
+        Assert.Equal(token, got!["challenge"]);   // the asker's token, not a key the server wrote
+        Assert.Equal("26000", got["port"]);
+        Assert.Equal("shadow", info["challenge"]); // the caller's dictionary is not modified
+    }
+
+    [Fact]
+    public void A_Bare_GetInfo_Gets_No_Challenge_Key()
+    {
+        Dictionary<string, string>? got = Probe("", new Dictionary<string, string> { ["hostname"] = "h" });
+
+        Assert.NotNull(got);
+        Assert.False(got!.ContainsKey("challenge"));
+    }
+
+    /// <summary>Echoing an arbitrarily long token would let a spoofed probe aim this socket's reply, larger
+    /// than the request, at anyone. Same rule as the legacy server: too long costs the asker the reply.</summary>
+    [Fact]
+    public void An_Overlong_Challenge_Gets_No_Reply()
+    {
+        string token = new('c', MasterServerLink.MaxEchoedChallengeLength + 1);
+
+        Assert.Null(Probe(token, new Dictionary<string, string> { ["hostname"] = "h" }));
+    }
+
+    [Theory]
+    [InlineData("tok\\injected\\1")]
+    [InlineData("tok\nline")]
+    [InlineData("tok\rline")]
+    [InlineData("tok\0null")]
+    [InlineData("\ttok")]
+    [InlineData("tok\t")]
+    public void A_Challenge_With_Delimiters_Or_Control_Chars_Gets_No_Reply(string token)
+    {
+        Assert.Null(Probe(token, new Dictionary<string, string> { ["hostname"] = "h" }));
+    }
+
+    [Fact]
+    public void Malformed_GetInfo_Prefix_And_NonAscii_Bytes_Are_Rejected()
+    {
+        Assert.False(MasterServerLink.TryParseGetInfoCommand("getinfoExtra"u8, out _));
+        Assert.False(MasterServerLink.TryParseGetInfoCommand("getinfo \tbad"u8, out _));
+        Assert.False(MasterServerLink.TryParseGetInfoCommand(new byte[] { (byte)'g', (byte)'e', (byte)'t', (byte)'i', (byte)'n', (byte)'f', (byte)'o', (byte)' ', 0x80 }, out _));
+        Assert.True(MasterServerLink.TryParseGetInfoCommand("getinfo\r\n"u8, out string bare) && bare == "");
+        Assert.True(MasterServerLink.TryParseGetInfoCommand("getinfo abc123\n"u8, out string tok) && tok == "abc123");
+    }
+
     [Fact]
     public void Browser_Parses_A_Master_Server_List_RoundTrip()
     {

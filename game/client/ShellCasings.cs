@@ -5,6 +5,7 @@ using System.Text.RegularExpressions;
 using Godot;
 using VortexArena.Common.Services;
 using NVec3 = System.Numerics.Vector3;
+using VortexArena.Common.Presentation;
 
 namespace VortexArena.Game.Client;
 
@@ -77,6 +78,9 @@ public sealed partial class ShellCasings : Node3D
     private Func<NVec3, NVec3, CasingTrace>? _traceHook;
     private DebrisTrace? _traceOverride;
     internal DebrisTrace? WorldTrace { get; set; }
+    /// <summary>Optional <see cref="SharedMeshCache"/> ownership scope (non-null for private loaders such as
+    /// legacy sessions so cached meshes/materials are cleared and disposed on teardown).</summary>
+    internal object? MeshCacheScope { get; set; }
 
     /// <summary>
     /// Optional host-supplied model loader (e.g. <c>AssetLoader.LoadModel</c>): given a virtual model path
@@ -115,6 +119,11 @@ public sealed partial class ShellCasings : Node3D
         FadeShaderBySource.AddOrUpdate(source, new FadeShaderEntry(entry));
     }
 
+    /// <summary>Return the cached alpha-fade shader variant for <paramref name="source"/> so
+    /// <see cref="GpuWarmPass"/> can compile its <c>MultiMesh(UseColors=true)</c> pipeline during map load.</summary>
+    internal static Shader? GetWarmupFadeShader(Shader source)
+        => source is not null ? ResolveFadeShader(source)?.Variant : null;
+
     /// <summary>One simulated casing (pure data — no node, no allocation).</summary>
     private struct Casing
     {
@@ -125,6 +134,9 @@ public sealed partial class ShellCasings : Node3D
     }
 
     private readonly RubblePool<Casing> _pool = new();
+
+    /// <summary>[T76] Remove every live casing (replay ClearTransients, spec §7). The next frame hides the batches.</summary>
+    public void Clear() => _pool.Clear();
 
     // An opaque and a fading MultiMesh per kind. Each buffer can hold the shared pool's full live cap
     // without resizing. A casing occupies one slot in one batch, and VisibleInstanceCount limits draw work.
@@ -262,10 +274,13 @@ public sealed partial class ShellCasings : Node3D
             SoundHook?.Invoke(RandomImpactSound(c.Kind), impact.Origin);
     }
 
+    private static readonly string[] ShellSounds = { "weapons/casings1.wav", "weapons/casings2.wav", "weapons/casings3.wav" };
+    private static readonly string[] BrassSounds = { "weapons/brass1.wav", "weapons/brass2.wav", "weapons/brass3.wav" };
+
     private static string RandomImpactSound(CasingKind kind)
     {
-        int n = GD.RandRange(1, 3);
-        return kind == CasingKind.Shell ? $"weapons/casings{n}.wav" : $"weapons/brass{n}.wav";
+        int i = VisualRandom.Casings.RangeInclusive(0, 2);
+        return kind == CasingKind.Shell ? ShellSounds[i] : BrassSounds[i];
     }
 
     // ------------------------------------------------------------------------------------------------
@@ -410,7 +425,7 @@ public sealed partial class ShellCasings : Node3D
                 else if (token.Value == "}" && --depth == 0)
                 {
                     string fade = writesAlpha ? "\nALPHA *= COLOR.a;\n" : "\nALPHA = COLOR.a;\n";
-                    var variant = new Shader { Code = src.Insert(token.Index, fade) };
+                    var variant = new Shader { Code = VortexArena.Common.Presentation.CaptureShaderTime.Apply(src.Insert(token.Index, fade)) };
                     var uniformList = new List<StringName>();
                     foreach (Match u in UniformDecl.Matches(src))
                         uniformList.Add(new StringName(u.Groups[1].Value));
@@ -427,7 +442,7 @@ public sealed partial class ShellCasings : Node3D
     private (Mesh, Material?, Transform3D) ResolveMesh(CasingKind kind)
     {
         string vpath = kind == CasingKind.Shell ? "models/casing_shell.mdl" : "models/casing_bronze.iqm";
-        if (ModelLoader is not null && SharedMeshCache.Instantiate(vpath, () => ModelLoader(vpath)) is { } mi)
+        if (ModelLoader is not null && SharedMeshCache.Instantiate(vpath, () => ModelLoader(vpath), MeshCacheScope) is { } mi)
         {
             Material? mat = mi.MaterialOverride;
             if (mat is null && mi.GetSurfaceOverrideMaterialCount() > 0)
@@ -493,5 +508,5 @@ public sealed partial class ShellCasings : Node3D
     }
 
     private static NVec3 RandomVec()
-        => new((float)GD.RandRange(-1.0, 1.0), (float)GD.RandRange(-1.0, 1.0), (float)GD.RandRange(-1.0, 1.0));
+        => new((float)VisualRandom.Casings.Range(-1.0, 1.0), (float)VisualRandom.Casings.Range(-1.0, 1.0), (float)VisualRandom.Casings.Range(-1.0, 1.0));
 }

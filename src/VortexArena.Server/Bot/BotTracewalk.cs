@@ -47,14 +47,9 @@ public static class BotTracewalk
 
     private enum NavAction { Walk, SwimOnWater, SwimUnderwater }
 
-    // ---- per-tick strategy trace budget (variance program 2026-07-11) ------------------------------------
-    // BUDGETED walks (maxWalkDistance > 0 — strategy-time seed/rating/straight-shot checks) share one pool of
-    // hull traces per server tick, re-armed by BotPopulation.ServerFrame at StartFrame. When the pool runs
-    // dry the remaining budgeted walks report UNREACHABLE: the strategy layer already treats a failed pass as
-    // retry-on-interval (the 2s expire from the melt fixes), so the cost of a hot tick is capped at
-    // ~TickTraceBudget × trace-cost (~1.5ms) instead of an unbounded pass (measured Release tails: 17-19ms).
-    // UNBUDGETED walks (AutoLink graph building, offline tools) never touch the pool. Sim-thread only.
-    // int.MaxValue until first armed: harness/bench callers without a world loop keep full QC behavior.
+    // The tick admits bounded walks for incidental probes, then reserves a seed
+    // and goal phase for the one rating-token holder. An admitted walk always
+    // finishes, including its final arrival check. No budget leaks to offline users.
     internal const int TickTraceBudget = 96;
     // Per-WALK iteration cap in budgeted mode: 48 steps ≈ 1536qu of actual walking — full coverage for the
     // common nearby-seed case (most entry walks are < 750qu ≈ 24 steps), while clipping the expensive failure
@@ -62,13 +57,27 @@ public static class BotTracewalk
     // pass: 12 walks × ~70 steps × ~20-80µs/step was the measured 15-18ms bot.seed tail). Unbudgeted mode keeps
     // the full QC-scale MaxIterations.
     private const int BudgetedMaxIterations = 48;
-    private static int _tickTracesLeft = int.MaxValue;
-    internal static void ResetTickBudget() => _tickTracesLeft = TickTraceBudget;
+    [System.ThreadStatic] private static int _tickTracesLeft;
+    [System.ThreadStatic] private static bool _armed;
+    internal static void ResetTickBudget()
+    {
+        _armed = true;
+        _phase = 0;
+        _tickTracesLeft = TickTraceBudget / 2;
+    }
+    [System.ThreadStatic] private static int _phase;
+    internal static void BeginRatingPhase(int phase)
+    {
+        if (!_armed || phase <= _phase) return;
+        _phase = phase;
+        _tickTracesLeft = TickTraceBudget / 2;
+    }
+    internal static void EndTickBudget() => _armed = false;
 
     // True once this tick's pool is spent: any budgeted CanWalk from here on reports UNREACHABLE without
     // walking. Callers that CACHE a reachability verdict must check this — a starved answer is transient
     // (the pool re-arms next tick) and must not be persisted (see Waypoint.NearestForGoal).
-    internal static bool TickBudgetSpent => _tickTracesLeft <= 0;
+    internal static bool TickBudgetSpent => _armed && _tickTracesLeft <= 0;
 
     /// <summary>
     /// QC <c>tracewalk(e, start, m1, m2, end, end_height, movemode)</c>: can a player hull
@@ -90,23 +99,26 @@ public static class BotTracewalk
         if (Api.Services is null)
             return true; // no collision world: optimistically reachable (offline graph build)
 
+        Vector3 flatDir = end - start;
+        flatDir.Z = 0f;
+        float flatDist = flatDir.Length();
+
+        bool budgeted = maxWalkDistance > 0f;
+        bool usePool = _armed && budgeted && consumeTickBudget;
+        if (budgeted && flatDist > maxWalkDistance)
+            return false; // strategy pre-gate: too far for a direct walk to ever be the right answer
+        if (usePool && _tickTracesLeft <= 0)
+            return false; // this tick's strategy trace pool is spent — check BEFORE running t0 Box()!
+
         // Bad start: the hull is stuck in solid where it begins.
+        if (usePool) _tickTracesLeft--;
         TraceResult t0 = Box(start, mins, maxs, start, ignore);
         if (t0.StartSolid)
             return false;
 
         Vector3 org = start;
-        Vector3 flatDir = end - start;
-        flatDir.Z = 0f;
-        float flatDist = flatDir.Length();
         flatDir = flatDist > 0f ? flatDir / flatDist : Vector3.Zero;
 
-        bool budgeted = maxWalkDistance > 0f;
-        bool usePool = budgeted && consumeTickBudget;
-        if (budgeted && flatDist > maxWalkDistance)
-            return false; // strategy pre-gate: too far for a direct walk to ever be the right answer
-        if (usePool && _tickTracesLeft <= 0)
-            return false; // this tick's strategy trace pool is spent — the pass retries on its interval
         // Budgeted floor search: enough for stairs and jumpable-scale descents along a sane direct path —
         // and deliberately SHORT: this sweep runs once per step and its length dominates the step's trace cost
         // (the 65536u column sweep was the single most expensive query in the measured strategy tails).
@@ -135,8 +147,10 @@ public static class BotTracewalk
         }
         NavAction WaterState(Vector3 at)
         {
-            if (usePool) _tickTracesLeft -= 2;
-            return WetFeet(at) ? (Submerged(at) ? NavAction.SwimUnderwater : NavAction.SwimOnWater) : NavAction.Walk;
+            if (usePool) _tickTracesLeft--;
+            if (!WetFeet(at)) return NavAction.Walk;
+            if (usePool) _tickTracesLeft--;
+            return Submerged(at) ? NavAction.SwimUnderwater : NavAction.SwimOnWater;
         }
 
         // Pick the initial nav action from the start's water state.
@@ -145,8 +159,8 @@ public static class BotTracewalk
         int iterCap = budgeted ? BudgetedMaxIterations : MaxIterations;
         for (int iter = 0; iter < iterCap; iter++)
         {
-            if (usePool && _tickTracesLeft <= 0)
-                return false; // tick pool spent mid-walk — conservative unreachable (the pass retries on interval)
+            // Finish an admitted probe, including the final arrival check. Only
+            // one walk can overshoot per phase and it is bounded by iterCap.
 
             // --- arrival check (the flatdist<=0 block in QC) ---
             if (flatDist <= 0f)
@@ -261,8 +275,7 @@ public static class BotTracewalk
 
     private static bool IsWater(int contents)
     {
-        // Engine SUPERCONTENTS water bit OR the legacy CONTENT_WATER/SLIME/LAVA range.
-        const int superContentsWater = 0x00000020; // SUPERCONTENTS_WATER
+        // Engine SUPERCONTENTS liquid bits (water|slime|lava) OR the legacy CONTENT_WATER/SLIME/LAVA range.
         const int superContentsLiquids = 0x00000020 | 0x00000010 | 0x00000008; // water|slime|lava
         if ((contents & superContentsLiquids) != 0) return true;
         return contents <= (int)Contents.Water && contents >= (int)Contents.Lava;

@@ -133,6 +133,15 @@ public static class HudText
         return runs;
     }
 
+    /// <summary>Resolve a single Xonotic color tag (<c>^1</c>, <c>^x0f8</c>, <c>^F2</c>, etc.) to its HUD <see cref="Color"/>.</summary>
+    public static Color ResolveColorTag(string? colorTag, Color fallback)
+    {
+        if (string.IsNullOrEmpty(colorTag))
+            return fallback;
+        List<Run> runs = Parse(colorTag + " ", fallback);
+        return runs.Count > 0 ? runs[^1].Color : fallback;
+    }
+
     /// <summary>Remove all color codes, returning the plain text (QC <c>strdecolorize</c>).</summary>
     public static string Strip(string? text)
     {

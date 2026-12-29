@@ -18,6 +18,15 @@ namespace VortexArena.Common.Gameplay;
 /// </summary>
 public sealed class Player : Entity
 {
+    /// <summary>Server-validated, locally mounted Forge pack. Survives respawn.</summary>
+    public string ForgeModel { get; set; } = "";
+
+    /// <summary>Server-validated player model preference set via <c>playermodel</c>. Survives respawn.</summary>
+    public string DesiredPlayerModel { get; set; } = "";
+
+    /// <summary>Preferred player skin index set via <c>playerskin</c> (-1 = server default). Survives respawn.</summary>
+    public int DesiredPlayerSkin { get; set; } = -1;
+
     /// <summary>QC FRAGS_PLAYER (common/constants.qh): a live player's <c>.frags</c> STATUS baseline (0).</summary>
     public const int FragsPlayer = 0;
 
@@ -85,6 +94,14 @@ public sealed class Player : Entity
 
     /// <summary>QC IS_BOT_CLIENT(this) — true for an AI-controlled player (affects spawn restriction filtering).</summary>
     public bool IsBot;
+
+    /// <summary>Opaque server-side per-player state cache slot owned by <c>ServerPlayerStates</c> (avoids per-tick dictionary lookups).</summary>
+    [System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+    public object? ServerStateSlot;
+
+    /// <summary>Opaque server-side per-bot brain cache slot owned by <c>BotPopulation</c> (avoids per-tick dictionary lookups).</summary>
+    [System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+    public object? BotBrainSlot;
 
     /// <summary>The floating chat-bubble entity shown over this player while typing (QC <c>.chatbubbleentity</c>,
     /// server/client.qc <c>UpdateChatBubble</c>/<c>ChatBubbleThink</c>). Spawned, followed and freed by
@@ -205,6 +222,9 @@ public sealed class Player : Entity
     /// <summary>Authoritative shot observer installed only while this client's hitplot is open.</summary>
     public Action<Player, Weapon?>? HitPlotShot { get; set; }
 
+    /// <summary>Authoritative shot observer installed only while server anti-cheat telemetry (.vxac) is active.</summary>
+    public Action<Player, Weapon?>? TelemetryShot { get; set; }
+
     /// <summary>
     /// QC <c>.playerid</c>: a per-match unique integer id for this client (distinct from the net id), used as
     /// the stable key in the event log and player-stats reports. Assigned by the host on connect (0 = unset).
@@ -282,7 +302,7 @@ public sealed class Player : Entity
     /// player's first death (which, with a zero <see cref="DeathOrigin"/>, disables the penalty anyway).
     /// </summary>
     public float DeathTime;
-    internal bool CorpseHullPending;
+    public bool CorpseHullPending;
     public float CorpseFadeStart;
 
     // ===== chat state (server/chat.qc Say + server/command/cmd.qc ignore-list CRUD — T46) =====

@@ -1,0 +1,61 @@
+{
+  "version": 1,
+  "map": "warfare",
+  "generated": true,
+  "cameras": [
+    {
+      "id": "mega-health",
+      "label": "Mega health",
+      "origin": [224, 117, 514],
+      "angles": [18, -5, 0],
+      "action_weight": 1.88,
+      "hero_preview": true,
+      "tags": ["mega", "teleporter", "weapon"]
+    },
+    {
+      "id": "teleporter",
+      "label": "Teleporter",
+      "origin": [-155, 384, 253],
+      "angles": [18, -38, 0],
+      "action_weight": 1.76,
+      "hero_preview": false,
+      "tags": ["teleporter", "weapon", "item"]
+    },
+    {
+      "id": "jump-pad",
+      "label": "Jump pad",
+      "origin": [1318, 423, 364],
+      "angles": [28, 143, 0],
+      "action_weight": 1.02,
+      "hero_preview": false,
+      "tags": ["jumppad", "spawn", "item"]
+    },
+    {
+      "id": "mega-health-2",
+      "label": "Mega health 2",
+      "origin": [-124, -331, 253],
+      "angles": [18, 43, 0],
+      "action_weight": 1.81,
+      "hero_preview": false,
+      "tags": ["mega", "teleporter", "weapon"]
+    },
+    {
+      "id": "mega-health-3",
+      "label": "Mega health 3",
+      "origin": [733, 27, 680],
+      "angles": [28, 143, 0],
+      "action_weight": 2,
+      "hero_preview": false,
+      "tags": ["mega", "weapon", "spawn"]
+    },
+    {
+      "id": "weapon",
+      "label": "Weapon",
+      "origin": [369, 206, 338],
+      "angles": [10, -128, 0],
+      "action_weight": 1.34,
+      "hero_preview": false,
+      "tags": ["weapon", "item"]
+    }
+  ]
+}

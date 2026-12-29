@@ -25,8 +25,9 @@ public static class EntityRenderAxes
 {
     /// <summary>
     /// True when DarkPlaces would load <paramref name="model"/> as <c>mod_alias</c> and therefore draw it with its
-    /// pitch reversed. DP's alias loaders (model_alias.c) are MDL, MD2, MD3, ZYM, DPM, PSK and IQM; brush models
-    /// (<c>*N</c>, <c>.bsp</c>), OBJ (<c>mod_obj</c>) and sprites (<c>mod_sprite</c>) keep their pitch.
+    /// pitch reversed. DP's alias loaders (model_alias.c + model_brush.c <c>Mod_OBJ_Load</c>, which sets
+    /// <c>loadmodel->type = mod_alias</c>) are MDL, MD2, MD3, ZYM, DPM, PSK, IQM and OBJ; brush models
+    /// (<c>*N</c>, <c>.bsp</c>) and sprites (<c>mod_sprite</c>) keep their pitch.
     /// </summary>
     public static bool ReversesPitch(string? model)
     {
@@ -35,6 +36,7 @@ public static class EntityRenderAxes
         ReadOnlySpan<char> ext = System.IO.Path.GetExtension(model.AsSpan());
         return ext.Equals(".md3", StringComparison.OrdinalIgnoreCase)
             || ext.Equals(".iqm", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".obj", StringComparison.OrdinalIgnoreCase)
             || ext.Equals(".dpm", StringComparison.OrdinalIgnoreCase)
             || ext.Equals(".mdl", StringComparison.OrdinalIgnoreCase)
             || ext.Equals(".md2", StringComparison.OrdinalIgnoreCase)

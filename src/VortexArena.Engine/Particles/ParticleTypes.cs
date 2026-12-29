@@ -96,4 +96,12 @@ public sealed class ParticleEmitterInfo
     /// emitter snapshot, NOT reset per spawn (that is the whole point — blood/sparks rely on it).
     /// </summary>
     public double ParticleAccumulator;
+
+    /// <summary>
+    /// [T65] The simulation epoch <see cref="ParticleAccumulator"/> belongs to. A replay discontinuity restarts the
+    /// simulation (<see cref="ParticleSim.RestartClock"/>), which starts a new epoch; the next spawn of this block in
+    /// the new epoch starts its accumulator from zero. Otherwise the fraction left by whatever played BEFORE a
+    /// capture's seek would decide on which spawn after it the next whole particle appears.
+    /// </summary>
+    public int AccumulatorEpoch;
 }

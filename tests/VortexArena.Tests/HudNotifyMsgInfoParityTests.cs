@@ -1060,4 +1060,20 @@ public class HudNotifyMsgInfoParityTests : IDisposable
         Assert.Contains(_rec.Log, d => d.Notification.RegistryName == "INFO_QUIT_DISCONNECT" && d.StringArgs.Length == 1 && d.StringArgs[0] == "Alice");
         Assert.DoesNotContain(_rec.Log, d => d.Notification.RegistryName == "INFO_CHAT_DISCONNECT");
     }
+
+    [Fact]
+    public void CtfCaptureTime_DecodesCentisecondsToSeconds()
+    {
+        Notification timeRed = Notifications.ByName(MsgType.Info, "CTF_CAPTURE_TIME_RED")!;
+        string[] resolvedTime = NotifTokens.Resolve(timeRed.Args, ["Runner"], [1234f], timeRed.Normal);
+        Assert.Equal(["Runner", "12.34"], resolvedTime);
+
+        Notification unbroken = Notifications.ByName(MsgType.Info, "CTF_CAPTURE_UNBROKEN_RED")!;
+        string[] resolvedUnbroken = NotifTokens.Resolve(unbroken.Args, ["Runner", "Ares"], [3284f, 1155f], unbroken.Normal);
+        Assert.Equal(["Runner", "32.84", "Ares", "11.55"], resolvedUnbroken);
+
+        Notification broken = Notifications.ByName(MsgType.Info, "CTF_CAPTURE_BROKEN_BLUE")!;
+        string[] resolvedBroken = NotifTokens.Resolve(broken.Args, ["Ares", "Runner"], [985f, 1155f], broken.Normal);
+        Assert.Equal(["Ares", "9.85", "Runner", "11.55"], resolvedBroken);
+    }
 }

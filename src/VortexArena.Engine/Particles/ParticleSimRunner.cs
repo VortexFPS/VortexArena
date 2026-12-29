@@ -40,6 +40,7 @@ public sealed class ParticleSimRunner : IDisposable
     private readonly ManualResetEventSlim _go = new(false, spinCount: 0), _done = new(true, spinCount: 20);
     private Thread? _thread;
     private volatile bool _inFlight, _stop;
+    private bool _warmOnly;
     private volatile Exception? _failure;
     private float _time;
     private ParticleSim.UpdateSettings _settings;
@@ -132,6 +133,7 @@ public sealed class ParticleSimRunner : IDisposable
         ParticleSim.SpawnSettings settings = _sim.ReadSpawnSettings();
         if (!Threaded && tie.Mode == ParticleTieMode.None)
         {
+            SyncRng();
             _sim.SpawnEffect(blocks, count, originMins, originMaxs, velocityMins, velocityMaxs, tint, fade, wantTrail, settings);
             return;
         }
@@ -155,6 +157,35 @@ public sealed class ParticleSimRunner : IDisposable
     }
 
     /// <summary>
+    /// Eagerly start the background worker thread and execute one no-op synchronization cycle so OS thread
+    /// creation, scheduling, and <see cref="Work"/> JIT compilation happen during map load instead of causing
+    /// a 20-40 ms <c>particles.join</c> hitch on the first mid-match particle burst.
+    /// </summary>
+    public void WarmWorkerThread()
+    {
+        if (!Threaded || _stop || _thread is not null)
+            return;
+        _thread = new Thread(Work)
+        {
+            IsBackground = true,
+            Name = "particle-sim",
+            Priority = ThreadPriority.Normal,
+        };
+        _thread.Start();
+        // Run one empty sync cycle so the thread wakes, enters Work(), and parks cleanly on _go
+        // without touching _sim state regardless of when WarmWorkerThread is called.
+        if (_inFlight)
+            return;
+        _warmOnly = true;
+        _afterUpdate = null;
+        _done.Reset();
+        _inFlight = true;
+        _go.Set();
+        Join();
+        _warmOnly = false;
+    }
+
+    /// <summary>
     /// Starts, on the worker: the move of the particles tied to <paramref name="carriers"/> (copied here); the
     /// spawns recorded so far, in order; then <c>sim.Update(time, settings)</c>; then
     /// <paramref name="afterUpdate"/> (the owner's reading of the pool for drawing - it must touch nothing the
@@ -166,6 +197,7 @@ public sealed class ParticleSimRunner : IDisposable
         ReadOnlySpan<ParticleCarrier> carriers = default, bool runInline = false)
     {
         Join();
+        SyncRng(); // [T65] owner thread, nothing in flight: the only moments a reseed may reach the simulation
         if (_carriers.Length < carriers.Length) Array.Resize(ref _carriers, carriers.Length);
         carriers.CopyTo(_carriers);
         _carrierCount = carriers.Length;
@@ -235,8 +267,21 @@ public sealed class ParticleSimRunner : IDisposable
     public void Flush()
     {
         Join();
+        SyncRng();
         _pendingParticleEstimate = 0f;
         Apply(_pending);
+    }
+
+    /// <summary>
+    /// [T65] Let a <see cref="ISyncedParticleRng"/> adopt its source's reseed (<see cref="VisualParticleRng"/>). Only
+    /// on the owner's thread and only with no run in flight, which <see cref="Begin"/>, <see cref="Flush"/> and an
+    /// in-place <see cref="Spawn"/> guarantee; an owner that calls <c>sim.Update</c> itself calls this first. A no-op
+    /// while a run is in flight (the reseed is then seen at the next sync point).
+    /// </summary>
+    public void SyncRng()
+    {
+        if (!_inFlight && _sim.Rng is ISyncedParticleRng synced)
+            synced.Sync();
     }
 
     private void Apply(List<SpawnRequest> requests)
@@ -259,10 +304,13 @@ public sealed class ParticleSimRunner : IDisposable
             if (_stop) return;
             try
             {
-                _sim.MoveCarriers(_carriers.AsSpan(0, _carrierCount), _time);
-                Apply(_working);
-                _sim.Update(_time, _settings);
-                _afterUpdate?.Invoke();
+                if (!_warmOnly)
+                {
+                    _sim.MoveCarriers(_carriers.AsSpan(0, _carrierCount), _time);
+                    Apply(_working);
+                    _sim.Update(_time, _settings);
+                    _afterUpdate?.Invoke();
+                }
             }
             catch (Exception e) when (e is not OutOfMemoryException)
             {

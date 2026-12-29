@@ -15,9 +15,9 @@
       "total": 25
     },
     "details": {
-      "done": 14,
+      "done": 15,
       "total": 108,
-      "percent": 13
+      "percent": 14
     }
   },
   "milestones": [
@@ -36,9 +36,9 @@
           "total": 7
         },
         "details": {
-          "done": 10,
+          "done": 11,
           "total": 33,
-          "percent": 30
+          "percent": 33
         }
       },
       "items": [
@@ -143,7 +143,7 @@
             },
             {
               "text": "Complete co-editing sync (host document handshake on join and guest-local undo)",
-              "done": false
+              "done": true
             }
           ],
           "links": [
@@ -153,9 +153,9 @@
             }
           ],
           "progress": {
-            "done": 2,
+            "done": 3,
             "total": 5,
-            "percent": 40
+            "percent": 60
           }
         },
         {

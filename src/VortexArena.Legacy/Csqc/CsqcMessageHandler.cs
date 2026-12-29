@@ -130,6 +130,7 @@ public sealed class CsqcMessageHandler : IDpClientHandler
     {
         State.ApplyPrecache(index, isSound, name);
         if (isSound) Presentation.Sound.Precache(name);
+        else Host?.OnModelPrecached(index, name);
         Next?.OnPrecache(index, isSound, name);
     }
 
@@ -151,7 +152,7 @@ public sealed class CsqcMessageHandler : IDpClientHandler
         // "first update is the final signon stage"
         if (State.Signon == DpProtocol.Signons - 1) State.Signon = DpProtocol.Signons;
         State.NetworkEntities = entities;
-        entities.MoveLerpStates(frame, State.ServerTime, State.ServerPrevTime, State.FixAngle0 && !State.FixAngle1);
+        entities.MoveLerpStates(frame, State.ServerTime, State.ServerPrevTime, State.IsTeleportFixAngle, State.ViewEntity);
         if (State.ViewEntity > 0 && State.ViewEntity < entities.Count)
         {
             Vector3 origin = entities.Current(State.ViewEntity).Origin;
@@ -198,12 +199,17 @@ public sealed class CsqcMessageHandler : IDpClientHandler
         else Next?.OnCenterPrint(text);
     }
 
+    /// <summary>[T81] Consulted before a stuffed line goes anywhere: false drops it. A recording's text may not run the
+    /// commands that steer its own playback (LegacyClientSession.DemoRefusesStuffed).</summary>
+    public Func<string, bool>? StuffTextFilter { get; set; }
+
     public void OnStuffText(string text)
     {
+        if (StuffTextFilter is { } filter && !filter(text)) return;
         if (Host is { } host) host.ParseStuffCmd(text);
         // "if(!prog->loaded) Cbuf_AddText": the csqc_* special case needs no mention here, because
         // without a program nothing is protected from being set.
-        else Console.AddText(text);
+        else Console.AddUntrustedText(text);   // [T81] the server's (or recording's) text, not the player's
     }
 
     // ---- payloads only the program can measure -----------------------------------------------------

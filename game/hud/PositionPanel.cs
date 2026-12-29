@@ -95,11 +95,17 @@ public partial class PositionPanel : HudPanel
     /// changed the cvar from its default (so devs always see it, releases stay opt-in) — mirrors FpsPanel.</summary>
     internal static int ShowMode()
     {
+        // While free-flying in the map editor, the editor status bar already displays live Quake X/Y/Z
+        // coordinates cleanly at bottom-center; suppressing this overlay avoids overlapping the Saved badge.
+        if (EditorFreeFly)
+            return 0;
+
         int mode = ShowToggleMode("showposition", "cl_showposition");
         if (mode != 0)
             return mode;
 
-        if (OS.IsDebugBuild() && ShowToggleUntouched("showposition", "cl_showposition"))
+        // [T65] Not in a capture render child (a debug readout has no place in a movie).
+        if (OS.IsDebugBuild() && !VideoCaptureHook.Active && ShowToggleUntouched("showposition", "cl_showposition"))
             return 1;
         return 0;
     }

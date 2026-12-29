@@ -253,6 +253,17 @@ public sealed class Hlac : Weapon
         EmitMuzzleFlash(shot.Origin, shot.Dir * 1000f, actor);
     }
 
+    private EntityTouch? _priTouchDel, _secTouchDel;
+    private string? _secDeathTag;
+    private static readonly EntityThink s_removeEntity = static s => Api.Entities.Remove(s);
+
+    private void OnPrimaryTouch(Entity self, Entity other)
+        => Explode(self, self.ProjDamage, self.ProjEdgeDamage, self.ProjRadius, self.ProjForce, RegistryId, null);
+
+    private void OnSecondaryTouch(Entity self, Entity other)
+        => Explode(self, self.ProjDamage, self.ProjEdgeDamage, self.ProjRadius, self.ProjForce, RegistryId,
+            _secDeathTag ??= DeathTypes.WithHitType(DeathTypes.FromWeapon(NetName), DeathTypes.Secondary));
+
     /// <summary>Spawn an HLAC laser bolt that bursts (radius damage) on touch or lifetime. hlac.qc.</summary>
     private void SpawnBolt(Entity actor, Vector3 origin, Vector3 dir, float speed, float lifetime,
         float damage, float edge, float radius, float force, float spread, bool isSecondary)
@@ -274,16 +285,15 @@ public sealed class Hlac : Weapon
         // QC hlac.qc:46-48,91-93 — flag the bolt as a dodgeable hazard (rating = this mode's damage).
         missile.BotDodge = true;
         missile.BotDodgeRating = damage;
+        missile.ProjDamage = damage;
+        missile.ProjEdgeDamage = edge;
+        missile.ProjRadius = radius;
+        missile.ProjForce = force;
 
-        int deathType = RegistryId;
-        // QC hlac.qc:113 — the secondary burst ORs HITTYPE_SECONDARY into projectiledeathtype (W_HLAC_Attack
-        // leaves the plain weapon id). The int path can't pack the bit, so carry it as a string deathTag for
-        // secondary bolts; primary keeps the legacy int RegistryId path (resolved damage is identical either way).
-        string? deathTag = isSecondary
-            ? DeathTypes.WithHitType(DeathTypes.FromWeapon(NetName), DeathTypes.Secondary)
-            : null;
-        missile.Touch = (self, other) => Explode(self, damage, edge, radius, force, deathType, deathTag);
-        missile.Think = self => Api.Entities.Remove(self); // SUB_Remove at lifetime
+        missile.Touch = isSecondary
+            ? (_secTouchDel ??= OnSecondaryTouch)
+            : (_priTouchDel ??= OnPrimaryTouch);
+        missile.Think = s_removeEntity; // SUB_Remove at lifetime
         missile.NextThink = Api.Clock.Time + lifetime;
 
         // MUTATOR_CALLHOOK(EditProjectile, actor, missile) — fired per bolt (hlac.qc W_HLAC_Attack / Attack2).

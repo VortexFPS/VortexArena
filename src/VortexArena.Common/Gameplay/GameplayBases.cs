@@ -227,6 +227,10 @@ public abstract partial class Weapon : IRegistered
     /// </summary>
     public virtual bool? BotAimAccurate() => true;
 
+    /// <summary>True for weapons that override <see cref="BotWantsDetonate"/> (Devastator, MineLayer) so
+    /// <c>BotBrain</c> skips enumerating all players every bot tick for the other ~20 weapons.</summary>
+    public virtual bool SupportsBotDetonate => false;
+
     /// <summary>
     /// QC <c>wr_aim</c>'s auto-detonation decision (the skill ≥ 2 block of devastator.qc:360-450): decide whether
     /// the bot should press SECONDARY this frame to remote-detonate its in-flight projectiles, by predicting the
@@ -398,6 +402,13 @@ public abstract partial class GameType : IRegistered
     public string DisplayName = "";
     public bool TeamGame;
     public string RegistryName => NetName;
+
+    /// <summary>
+    /// Whether this gametype is hidden from player-facing gamemode selection UIs (Host a Match, Quick Play,
+    /// Instant Action, Create Game, Server Browser mode filters, Guide). Gameplay code, registry lookup, and
+    /// console/server commands (<c>gametype &lt;netname&gt;</c>) remain intact.
+    /// </summary>
+    public virtual bool IsHiddenInMenu => false;
 
     /// <summary>
     /// QC MENUQC <c>METHOD(Gametype, describe)</c> (e.g. deathmatch.qc:7-16): the multi-paragraph guide text shown in

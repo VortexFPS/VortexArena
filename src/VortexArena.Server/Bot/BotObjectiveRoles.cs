@@ -1,4 +1,5 @@
 using System.Numerics;
+using VortexArena.Server.Bot.Neural;
 using VortexArena.Common.Framework;
 using VortexArena.Common.Gameplay;
 using VortexArena.Common.Math;
@@ -21,7 +22,6 @@ namespace VortexArena.Server.Bot;
 public static class BotObjectiveRoles
 {
     // QC BOT_RATING_* (roles.qh) — objective goals weigh much higher than loose items.
-    // (CTF uses the QC per-role literal scales directly — see the CTF role bodies.)
     private const float RatingControlPoint = 10000f;
     private const float RatingBall = 8000f;
     // QC havocbot_goalrating_tkaball ratingscale_sameteam: chasing your OWN team's carrier rates lower (TKA only).
@@ -40,49 +40,461 @@ public static class BotObjectiveRoles
 
     // ============================================================================================
     // Capture the Flag (QC havocbot_role_ctf_* + havocbot_goalrating_ctf_* — sv_ctf.qc:1572-2217)
+    // Enhanced with 3-grade Tactics: human-teammate role detection, guaranteed EFC hunter,
+    // dual interceptor cutoff on High, and occluded carrier shelter when home flag is taken.
     // ============================================================================================
 
     /// <summary>
-    /// CTF role dispatcher — the FULL six-role QC state machine (carrier / retriever / middle / offense /
-    /// defense / escort), not a collapse. Runs every token hold: role transitions (grab/drop/steal/return
-    /// reactions, timeouts, team position balancing) happen at token cadence exactly like QC havocbot_ai:64,
-    /// while each role's goal rating is gated on the strategy clock (<see cref="BotBrain.GoalRatingTimedOut"/>).
-    /// Role state lives on the brain (<see cref="BotBrain.CtfRole"/> / CtfPreviousRole / CtfRoleTimeout).
+    /// Infer what CTF role a live human teammate is currently playing from their position and flag state,
+    /// so Medium/High-tactics bots complement human teammates instead of duplicating their role.
+    /// Zero heap allocations.
     /// </summary>
+    public static CtfBotRole InferHumanCtfRole(
+        Player human, Ctf ctf, FlagState home, FlagState away, NavDistanceField? homeRoute = null)
+    {
+        if (ctf.CarriedBy(human) != null)
+            return CtfBotRole.Carrier;
+
+        if (home.Status == FlagStatus.Dropped
+            && Vector3.DistanceSquared(human.Origin, home.DropOrigin) <= 512f * 512f)
+            return CtfBotRole.Returner;
+
+        if (home.Carrier is { } thief
+            && Vector3.DistanceSquared(human.Origin, thief.Origin) <= 512f * 512f)
+            return CtfBotRole.Interceptor;
+
+        if (away.Carrier is { } friend && friend.Team == human.Team && !ReferenceEquals(friend, human)
+            && Vector3.DistanceSquared(human.Origin, friend.Origin) <= 448f * 448f)
+            return CtfBotRole.Escort;
+
+        float dHome = homeRoute is not null
+            ? MathF.Min(homeRoute.DistanceAt(human.Origin), Vector3.Distance(human.Origin, home.HomeOrigin))
+            : Vector3.Distance(human.Origin, home.HomeOrigin);
+        float dAway = Vector3.Distance(human.Origin, away.HomeOrigin);
+
+        if (home.Status == FlagStatus.AtBase && dHome <= 768f && dHome < dAway * 0.75f)
+            return CtfBotRole.Defender;
+
+        if (dAway <= 1024f || dAway < dHome * 0.75f)
+            return CtfBotRole.Attacker;
+
+        return CtfBotRole.Middle;
+    }
+
+    // Rank available teammates against the same urgent destination, breaking ties by
+    // roster order. Exclude a carrier from the draft. Slots are exclusive even when
+    // both flags change hands in the same tick.
+    private static CtfBotRole AssignCtf(
+        BotBrain brain, Ctf ctf, FlagState home, FlagState away, in BotTacticsTuning tactics,
+        out int rank, out int count)
+    {
+        rank = 0;
+        count = 1;
+        Player self = brain.Bot;
+        if (ctf.CarriedBy(self) != null) return CtfBotRole.Carrier;
+        bool escort = away.Carrier is { } friend && friend.Team == self.Team;
+        bool taken = home.Carrier != null;
+        bool dropped = home.Status == FlagStatus.Dropped;
+        Vector3 anchor = taken || dropped ? FlagPosition(home) : home.HomeOrigin;
+        NavDistanceField? route = brain.Neural?.Field is { } field
+            ? NavDistanceField.Request(field, anchor, null)?.Route : null;
+        NavDistanceField? homeRoute = brain.Neural?.Field is { } hf
+            ? NavDistanceField.Request(hf, home.HomeOrigin, null)?.Route : null;
+        float Cost(Player p) => route?.DistanceAt(p.Origin) ?? Vector3.Distance(p.Origin, anchor);
+        bool before = true;
+        float mine = Cost(self);
+
+        bool humanDefender = false;
+        bool humanReturner = false;
+        bool humanEscort = false;
+        int humanCount = 0;
+
+        foreach (Entity e in brain.LivePlayers())
+        {
+            if (e == self) { before = false; continue; }
+            if (e is not Player p || p.IsDead || p.Team != self.Team || ctf.CarriedBy(p) != null) continue;
+            if (self.IsBot && !p.IsBot)
+            {
+                if (tactics.DetectHumanTeammateRoles)
+                {
+                    humanCount++;
+                    CtfBotRole hr = InferHumanCtfRole(p, ctf, home, away, homeRoute);
+                    if (hr == CtfBotRole.Defender) humanDefender = true;
+                    else if (hr == CtfBotRole.Returner) humanReturner = true;
+                    else if (hr == CtfBotRole.Escort) humanEscort = true;
+                }
+                continue;
+            }
+            ++count;
+            float other = Cost(p);
+            if (other < mine || (other == mine && before)) ++rank;
+        }
+
+        int slot = rank;
+        // Dropped home flag: let a human already right on top of it grab it on Medium/High when other jobs exist.
+        if (dropped && (!humanReturner || count == 1) && slot-- == 0)
+            return CtfBotRole.Returner;
+
+        // Guaranteed EFC Hunter: whenever the enemy holds our flag, at least 1 non-carrier bot MUST hunt them!
+        if (taken && slot-- == 0)
+            return CtfBotRole.Interceptor;
+
+        // High tactics dual cut-off: assign a 2nd interceptor to cut off the EFC's escape route on 3+ bots.
+        if (taken && tactics.DualInterceptorCutoff && count >= 3 && slot-- == 0)
+            return CtfBotRole.Interceptor;
+
+        // Escort friendly carrier (human or bot) unless a human teammate is already escorting closely.
+        if (escort && !humanEscort && slot-- == 0)
+            return count == 1 && humanCount == 0 && Vector3.DistanceSquared(self.Origin, home.HomeOrigin) < 512 * 512
+                ? CtfBotRole.Middle : CtfBotRole.Escort;
+
+        // Legacy 5+ bot 2nd interceptor fallback when not already covered by DualInterceptorCutoff.
+        if (taken && !tactics.DualInterceptorCutoff && count >= 5 && slot-- == 0)
+            return CtfBotRole.Interceptor;
+
+        // Defender: skip assigning a redundant bot Defender if a human teammate is already defending home base!
+        if (!humanDefender && count >= 2 && slot == 0 && rank < count - 1)
+            return CtfBotRole.Defender;
+
+        if (escort || (count >= 5 && slot % 3 == 1))
+            return CtfBotRole.Middle;
+
+        return CtfBotRole.Attacker;
+    }
+
     public static void RoleCtf(BotBrain brain, GoalRater rater)
     {
         var bot = brain.Bot;
-        if (brain.GameType is not Ctf ctf || ctf.Flags.Count == 0)
-        {
-            BotRoles.RoleGeneric(brain, rater); // no CTF state resolvable — still play (gates itself)
-            return;
-        }
-
-        int myTeam = (int)bot.Team;
-        FlagState? mf = FindFlag(ctf, myTeam, ours: true);
-        FlagState? ef = FindFlag(ctf, myTeam, ours: false);
-        if (mf is null || ef is null)
+        if (brain.GameType is not Ctf ctf || FindFlag(ctf, (int)bot.Team, true) is not { } home
+            || FindFlag(ctf, (int)bot.Team, false) is not { } away)
         {
             BotRoles.RoleGeneric(brain, rater);
             return;
         }
+        BotTacticsTuning tactics = BotDifficultyProfile.Resolve(brain.Skill).TacticsTuning;
 
-        // QC havocbot_ctf_calculate_middlepoint (sv_ctf.qc:1480): middle = mean of the flag base origins;
-        // radius = distance from a base to the middle. Cheap (2-4 flags) — recompute per invocation.
-        CtfMiddle(ctf, out Vector3 middle, out float middleRadius);
+        if (ctf.CarriedBy(bot) != null && brain.Skill >= 3 && bot.Health + bot.GetResource(ResourceType.Armor) < 40
+            && Vector3.DistanceSquared(bot.Origin, home.HomeOrigin) > 384 * 384)
+            TryCarrierPass(brain, ctf);
 
-        if (brain.CtfRole == CtfBotRole.None)
-            CtfResetRole(brain, ctf, mf, ef, middle, middleRadius, initial: true);
-
-        switch (brain.CtfRole)
+        var role = AssignCtf(brain, ctf, home, away, in tactics, out int rank, out int count);
+        var state = (home.Status, away.Status, home.Carrier, away.Carrier);
+        if (role != brain.CtfRole || brain.CtfState != state)
         {
-            case CtfBotRole.Carrier:   CtfRoleCarrier(brain, rater, ctf, mf, ef, middle, middleRadius); break;
-            case CtfBotRole.Retriever: CtfRoleRetriever(brain, rater, ctf, mf, ef, middle, middleRadius); break;
-            case CtfBotRole.Middle:    CtfRoleMiddle(brain, rater, ctf, mf, ef, middle, middleRadius); break;
-            case CtfBotRole.Offense:   CtfRoleOffense(brain, rater, ctf, mf, ef, middle, middleRadius); break;
-            case CtfBotRole.Escort:    CtfRoleEscort(brain, rater, ctf, mf, ef, middle, middleRadius); break;
-            default:                   CtfRoleDefense(brain, rater, ctf, mf, ef, middle, middleRadius); break;
+            brain.CtfState = state;
+            brain.CtfPreviousRole = brain.CtfRole;
+            brain.CtfRole = role;
+            brain.CtfRoleTimeout = Api.Clock.Time + 1f;
+            if (home.Status == FlagStatus.AtBase || role != CtfBotRole.Carrier)
+            {
+                brain.CtfCarrierSheltering = false;
+                brain.CtfCarrierShelterUntil = 0f;
+            }
+            brain.ForceGoalRating();
         }
+        if (role == CtfBotRole.Carrier && home.Status != FlagStatus.AtBase
+            && tactics.CarrierDynamicEvade && brain.CtfCarrierSheltering
+            && IsCarrierShelterCompromised(brain, bot, brain.CtfCarrierShelterPos))
+        {
+            brain.CtfCarrierShelterCompromised = true;
+            brain.CtfCarrierShelterUntil = 0f;
+            brain.ForceGoalRating();
+        }
+        if (!brain.GoalRatingTimedOut) return;
+        brain.BeginGoalRating(rater);
+        Vector3 from = bot.Origin;
+        if (role == CtfBotRole.Carrier)
+        {
+            // When home flag is at base (or far from home base on the return run, or Low tactics), rush home.
+            // Once near home base while our home flag is taken/dropped (Medium/High tactics), take occluded
+            // cover nearby instead of standing exposed on the empty pedestal — ready to cap the instant it returns!
+            bool shouldShelter = home.Status != FlagStatus.AtBase
+                && tactics.CarrierCoverShelter
+                && Vector3.DistanceSquared(from, home.HomeOrigin) <= 768f * 768f;
+            if (shouldShelter && TryPickCarrierShelterSpot(brain, rater, home, away, in tactics, out Vector3 shelterPos))
+            {
+                brain.CtfCarrierSheltering = true;
+                rater.Rate(from, null, shelterPos, 10000, 10000, 2);
+            }
+            else
+            {
+                brain.CtfCarrierSheltering = false;
+                brain.CtfCarrierShelterCompromised = false;
+                rater.Rate(from, home.Status == FlagStatus.AtBase ? home.Entity : null, home.HomeOrigin, 10000, 10000, 2);
+            }
+            if (bot.Health <= 25 && brain.Neural?.Field is { } field
+                && NavDistanceField.Request(field, home.HomeOrigin, null)?.Route is { } path)
+            {
+                float homeDist = path.DistanceAt(from);
+                Api.Entities.FindInRadius(from, 192, rater.Scratch);
+                for (int i = 0; i < rater.Scratch.Count; i++)
+                {
+                    var item = rater.Scratch[i];
+                    if (item.IsFreed || item.Owner != null || item.Solid != Solid.Trigger
+                        || (item.Flags & EntFlags.Item) == 0 || item.GetResource(ResourceType.Health) < 25) continue;
+                    float via = rater.TravelTime(item.Origin) * Cvars.MaxSpeed + path.DistanceAt(item.Origin);
+                    if (homeDist > 256 && homeDist < NavDistanceField.Unreachable && via <= homeDist + 32)
+                        rater.Rate(from, item, item.Origin, 10000, 640, 3);
+                }
+            }
+            rater.End();
+            return;
+        }
+
+        switch (role)
+        {
+            case CtfBotRole.Interceptor when home.Carrier is { } thief:
+                // One direct pursuer, one cut-off along the thief's verified capture route.
+                if (rank > 0 && brain.Neural?.Field is { } nav
+                    && NavDistanceField.Request(nav, away.HomeOrigin, null)?.Route is { } escape
+                    && escape.DistanceAt(thief.Origin) < NavDistanceField.Unreachable)
+                    rater.Rate(from, null, escape.PointAlongRoute(thief.Origin, 384), 10000, 2000, 3);
+                rater.Rate(from, thief, thief.Origin, 10000, 2000, 2);
+                break;
+            case CtfBotRole.Returner:
+                rater.Rate(from, home.Entity, home.DropOrigin, 10000, 2000, 2);
+                break;
+            case CtfBotRole.Escort when away.Carrier is { } carrier:
+                rater.Rate(from, carrier, carrier.Origin, 10000, 2000, 2);
+                break;
+            case CtfBotRole.Defender:
+                BotRoles.GoalrateEnemyPlayers(brain, rater, home.HomeOrigin, 900, 25000);
+                if (Vector3.DistanceSquared(from, home.HomeOrigin) > 512 * 512)
+                    rater.Rate(from, null, home.HomeOrigin, 10000, 2000, 2);
+                else BotRoles.GoalrateItems(brain, rater, home.HomeOrigin, 640);
+                break;
+            case CtfBotRole.Middle:
+                Vector3 front = away.Carrier?.Origin ?? away.HomeOrigin;
+                if (brain.Neural?.Field is { } f && NavDistanceField.Request(f, home.HomeOrigin, null)?.Route is { } line
+                    && line.DistanceAt(front) < NavDistanceField.Unreachable)
+                    rater.Rate(from, null, line.PointAlongRoute(front, 192 + rank * 128), 10000, 2000, 2);
+                else rater.Rate(from, null, Vector3.Lerp(front, home.HomeOrigin, 0.5f), 10000, 2000, 2);
+                break;
+            default:
+                // Keep the leading attacker on the direct line. Send supporting
+                // attackers wide only when both legs are short and traversable.
+                Vector3 flag = FlagPosition(away);
+                if (tactics.CoordinateTeamRoles && count >= 4 && rank < count - 1 && away.Status == FlagStatus.AtBase
+                    && brain.Neural?.Field is { } attackField
+                    && NavDistanceField.Request(attackField, flag, null)?.Route is { } push)
+                {
+                    float remaining = push.DistanceAt(from);
+                    if (remaining > 512 && remaining < NavDistanceField.Unreachable)
+                    {
+                        Vector3 centre = push.PointAlongRoute(from, 320);
+                        Vector3 lateral = Vector3.Cross(Vector3.UnitZ, centre - from);
+                        if (lateral.LengthSquared() > 1)
+                        {
+                            float side = (rank % 2 == 0 ? 1 : -1) * (128 + 32 * (rank % 3));
+                            Vector3 flank = centre + side * Vector3.Normalize(lateral);
+                            flank.Z -= NavDistanceField.OriginAboveFloor;
+                            if (attackField.TryProjectSurfaceGoal(flank, out var approach)
+                                && push.DistanceAt(approach) < remaining - 96
+                                && rater.TravelTime(approach) * Cvars.MaxSpeed + push.DistanceAt(approach) <= remaining + 160)
+                                rater.Rate(from, null, approach, 10000, 2000, 3);
+                        }
+                    }
+                }
+                rater.Rate(from, away.Entity, flag, 10000, 2000, 2);
+                break;
+        }
+        if (!rater.HasGoal && role != CtfBotRole.Defender)
+        {
+            if (away.Carrier == null) rater.Rate(from, away.Entity, FlagPosition(away), 10000, 2000, 1);
+            if (!rater.HasGoal) BotRoles.GoalrateItems(brain, rater, from, 3000);
+        }
+        if (!rater.HasGoal && role == CtfBotRole.Defender)
+            rater.Rate(from, null, home.HomeOrigin, 10000, 2000, 1);
+        BotRoles.GoalrateRoamWaypoints(brain, rater, from, 2000);
+        rater.End();
+    }
+
+    private static bool IsCarrierShelterCompromised(BotBrain brain, Player bot, Vector3 shelterPos)
+    {
+        if (Api.Services is null)
+            return false;
+        Vector3 eyeOffset = bot.ViewOfs != Vector3.Zero ? bot.ViewOfs : new Vector3(0f, 0f, 22f);
+        Vector3 shelterEye = shelterPos + eyeOffset;
+        foreach (Entity e in brain.LivePlayers())
+        {
+            if (e is not Player enemy || enemy.IsDead || enemy.Team == bot.Team)
+                continue;
+            float dSq = Vector3.DistanceSquared(enemy.Origin, shelterPos);
+            if (dSq <= 320f * 320f)
+                return true;
+            if (dSq <= 640f * 640f)
+            {
+                var tr = Api.Trace.Trace(enemy.Origin + eyeOffset, Vector3.Zero, Vector3.Zero,
+                    shelterEye, MoveFilter.NoMonsters, bot);
+                if (tr.Fraction >= 0.99f)
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Find an occluded, cap-ready cover/shelter spot 192..620 qu from <paramref name="home"/> while our home
+    /// flag is away, keeping the carrier hidden from the enemy base approach and nearby enemies.
+    /// Zero heap allocations.
+    /// </summary>
+    private static bool TryPickCarrierShelterSpot(
+        BotBrain brain, GoalRater rater, FlagState home, FlagState away, in BotTacticsTuning tactics, out Vector3 shelterPos)
+    {
+        float now = Api.Services is not null ? Api.Clock.Time : 0f;
+        // Retain current safe shelter until compromised (never force an unthreatened hidden carrier to vacate cover).
+        if (brain.CtfCarrierSheltering && !brain.CtfCarrierShelterCompromised && now < brain.CtfCarrierShelterUntil)
+        {
+            shelterPos = brain.CtfCarrierShelterPos;
+            return true;
+        }
+
+        Player bot = brain.Bot;
+        Vector3 homeOrg = home.HomeOrigin;
+        Vector3 awayDir = away.HomeOrigin - homeOrg;
+        awayDir.Z = 0f;
+        float awayLen = awayDir.Length();
+        awayDir = awayLen > 1f ? awayDir / awayLen : Vector3.UnitX;
+
+        Vector3 eyeOffset = bot.ViewOfs != Vector3.Zero ? bot.ViewOfs : new Vector3(0f, 0f, 22f);
+        Vector3 approachEye = homeOrg + awayDir * MathF.Min(600f, MathF.Max(256f, awayLen * 0.45f)) + eyeOffset;
+        NavField? field = brain.Neural?.Field;
+        NavDistanceField? homeRoute = field is not null
+            ? NavDistanceField.Request(field, homeOrg, null)?.Route : null;
+
+        bool forceRelocate = brain.CtfCarrierSheltering && brain.CtfCarrierShelterCompromised;
+        Vector3 prevShelter = brain.CtfCarrierShelterPos;
+        float bestScore = float.NegativeInfinity;
+        Vector3 bestPos = default;
+        bool found = false;
+
+        ReadOnlySpan<float> radii = stackalloc float[] { 224f, 368f, 512f };
+        const int AngleSteps = 12;
+        const float AngleStepRad = MathF.Tau / AngleSteps;
+        const NavContent UnsafeMask = NavContent.Void | NavContent.Lethal | NavContent.Harmful | NavContent.Lava | NavContent.Slime;
+        const int LiquidHazards = Engine.Collision.SuperContents.Lava | Engine.Collision.SuperContents.Slime | Engine.Collision.SuperContents.Sky;
+
+        for (int ri = 0; ri < radii.Length; ri++)
+        {
+            float r = radii[ri];
+            for (int ai = 0; ai < AngleSteps; ai++)
+            {
+                float ang = ai * AngleStepRad;
+                Vector3 raw = new(homeOrg.X + MathF.Cos(ang) * r, homeOrg.Y + MathF.Sin(ang) * r, homeOrg.Z);
+                Vector3 cand;
+                if (field is not null)
+                {
+                    Vector3 surfaceProbe = new(raw.X, raw.Y, raw.Z - NavDistanceField.OriginAboveFloor);
+                    if (!field.TryProjectSurfaceGoal(surfaceProbe, out cand))
+                        continue;
+                    if (!field.TrySampleBelow(new Vector3(cand.X, cand.Y, cand.Z + 16f), out FloorSpan sp)
+                        || !sp.Has(NavContent.Standable) || sp.Has(UnsafeMask)
+                        || sp.Clearance < NavField.MinStandClearance)
+                        continue;
+                    if (homeRoute is not null)
+                    {
+                        float routeDist = homeRoute.DistanceAt(cand);
+                        if (routeDist >= NavDistanceField.Unreachable || routeDist > 768f)
+                            continue;
+                    }
+                    // Verify route from carrier's current position into the shelter spot as well.
+                    if (!float.IsFinite(rater.TravelTime(cand)))
+                        continue;
+                }
+                else
+                {
+                    if (Api.Services is not null)
+                    {
+                        var reach = Api.Trace.Trace(homeOrg + eyeOffset, Vector3.Zero, Vector3.Zero,
+                            raw + eyeOffset, MoveFilter.NoMonsters, bot);
+                        if (reach.StartSolid || reach.AllSolid)
+                            continue;
+                        cand = reach.Fraction < 1f
+                            ? homeOrg + (raw - homeOrg) * MathF.Max(0f, reach.Fraction - 0.1f)
+                            : raw;
+                        // Verify solid non-hazard floor beneath the candidate (never shelter over open void!).
+                        var down = Api.Trace.Trace(cand + new Vector3(0f, 0f, 16f), Vector3.Zero, Vector3.Zero,
+                            cand - new Vector3(0f, 0f, 128f), MoveFilter.NoMonsters, bot);
+                        if (down.StartSolid || down.Fraction >= 1f || down.PlaneNormal.Z < 0.7f)
+                            continue;
+                        if ((Api.Trace.PointContents(down.EndPos + new Vector3(0f, 0f, 8f)) & LiquidHazards) != 0)
+                            continue;
+                        cand = new Vector3(cand.X, cand.Y, down.EndPos.Z + NavDistanceField.OriginAboveFloor);
+                    }
+                    else
+                    {
+                        cand = raw;
+                    }
+                }
+
+                // Never pick a spot sitting right on the exposed home pedestal.
+                float distHome = Vector3.Distance(cand, homeOrg);
+                if (distHome < 176f)
+                    continue;
+
+                float score = 0f;
+                Vector3 candEye = cand + eyeOffset;
+
+                // 1. Big cover bonus when occluded from the enemy base approach vector.
+                if (Api.Services is not null)
+                {
+                    var approachTr = Api.Trace.Trace(approachEye, Vector3.Zero, Vector3.Zero,
+                        candEye, MoveFilter.NoMonsters, bot);
+                    if (approachTr.Fraction < 0.99f)
+                        score += 1200f;
+                }
+
+                // 2. Massive cover bonus for hiding behind walls from every live enemy + distance margin.
+                float nearestEnemy = 2000f;
+                foreach (Entity e in brain.LivePlayers())
+                {
+                    if (e is not Player enemy || enemy.IsDead || enemy.Team == bot.Team)
+                        continue;
+                    float ed = Vector3.Distance(enemy.Origin, cand);
+                    if (ed < nearestEnemy) nearestEnemy = ed;
+                    if (Api.Services is not null)
+                    {
+                        var eTr = Api.Trace.Trace(enemy.Origin + eyeOffset, Vector3.Zero, Vector3.Zero,
+                            candEye, MoveFilter.NoMonsters, bot);
+                        if (eTr.Fraction < 0.99f)
+                            score += 1500f;
+                        else
+                            score -= MathF.Max(0f, 800f - ed);
+                    }
+                }
+                score += MathF.Min(nearestEnemy, 1200f) * 0.5f;
+
+                // 3. Prefer sitting behind the pedestal (away from enemy base) & within quick cap-sprint range.
+                Vector3 fromHome = cand - homeOrg;
+                float backDot = -(fromHome.X * awayDir.X + fromHome.Y * awayDir.Y) / MathF.Max(1f, distHome);
+                score += backDot * 350f;
+                score -= MathF.Abs(distHome - 320f) * 0.6f;
+
+                // 4. On High dynamic evade, rotate away from a compromised previous shelter spot ONLY when threatened.
+                if (forceRelocate && tactics.CarrierDynamicEvade
+                    && Vector3.DistanceSquared(cand, prevShelter) < 192f * 192f)
+                    score -= 900f;
+
+                if (score > bestScore)
+                {
+                    bestScore = score;
+                    bestPos = cand;
+                    found = true;
+                }
+            }
+        }
+
+        if (!found)
+        {
+            shelterPos = default;
+            return false;
+        }
+
+        brain.CtfCarrierShelterPos = bestPos;
+        brain.CtfCarrierShelterUntil = now + 2.5f;
+        brain.CtfCarrierShelterCompromised = false;
+        shelterPos = bestPos;
+        return true;
     }
 
     /// <summary>
@@ -116,117 +528,6 @@ public static class BotObjectiveRoles
         return flag.HomeOrigin;
     }
 
-    private static void CtfMiddle(Ctf ctf, out Vector3 middle, out float radius)
-    {
-        Vector3 s = Vector3.Zero, last = Vector3.Zero;
-        int n = 0;
-        foreach (var (_, flag) in ctf.Flags)
-        {
-            last = flag.HomeOrigin;
-            s += last;
-            ++n;
-        }
-        middle = n > 0 ? s * (1f / n) : Vector3.Zero;
-        radius = n > 0 ? (last - middle).Length() : 0f;
-        if (radius <= 0f) radius = 1000f; // degenerate single-flag map: keep the radius terms sane
-    }
-
-    /// <summary>QC havocbot_ctf_teamcount: LIVING teammates (≠ this bot) within <paramref name="radius"/> of
-    /// <paramref name="org"/>.</summary>
-    private static int CtfTeamCount(BotBrain brain, Vector3 org, float radius)
-    {
-        int c = 0;
-        float r2 = radius * radius;
-        foreach (Entity e in brain.LivePlayers())
-        {
-            if (ReferenceEquals(e, brain.Bot) || e is not Player p || p.IsDead) continue;
-            if ((int)p.Team != (int)brain.Bot.Team) continue;
-            if ((p.Origin - org).LengthSquared() < r2) ++c;
-        }
-        return c;
-    }
-
-    /// <summary>
-    /// QC havocbot_role_ctf_setrole (sv_ctf.qc:2171): the role switch bookkeeping — previous-role capture for
-    /// the temporary roles, per-role timeouts, and the goal-rating force/expire that makes a switch take
-    /// effect promptly instead of waiting out the 7s strategy clock.
-    /// </summary>
-    private static void CtfSetRole(BotBrain brain, CtfBotRole role)
-    {
-        float now = Api.Clock.Time;
-        switch (role)
-        {
-            case CtfBotRole.Carrier:
-                if (brain.CtfRole != CtfBotRole.Carrier)
-                    brain.ForceGoalRating(); // QC: navigation_goalrating_timeout_force on entering carrier
-                brain.CtfRole = role;
-                brain.CtfRoleTimeout = 0f;
-                brain.CtfCantFindFlagTime = now + 10f; // QC bot.havocbot_cantfindflag = time + 10
-                break;
-            case CtfBotRole.Retriever:
-                brain.CtfPreviousRole = brain.CtfRole;
-                if (brain.CtfRole != CtfBotRole.Retriever)
-                    brain.ExpireGoalRating(2f); // QC: navigation_goalrating_timeout_expire(bot, 2)
-                brain.CtfRole = role;
-                brain.CtfRoleTimeout = now + 10f;
-                break;
-            case CtfBotRole.Escort:
-                brain.CtfPreviousRole = brain.CtfRole;
-                if (brain.CtfRole != CtfBotRole.Escort)
-                    brain.ExpireGoalRating(2f);
-                brain.CtfRole = role;
-                brain.CtfRoleTimeout = now + 30f;
-                break;
-            default: // Defense / Middle / Offense
-                brain.CtfRole = role;
-                brain.CtfRoleTimeout = 0f;
-                break;
-        }
-    }
-
-    /// <summary>
-    /// QC havocbot_ctf_reset_role (sv_ctf.qc:1697): pick the best role from the game state — carrier while
-    /// carrying, retriever while our flag is away, middle while the enemy flag is away, else balance
-    /// defense/offense/middle by where teammates already stand. <paramref name="initial"/> stands in for the
-    /// QC "just joined" (jointime) window: fixed first roles for tiny teams and a 10-20s shakeout timeout.
-    /// </summary>
-    private static void CtfResetRole(BotBrain brain, Ctf ctf, FlagState mf, FlagState ef,
-        Vector3 middle, float middleRadius, bool initial = false)
-    {
-        var bot = brain.Bot;
-        if (bot.IsDead) return;
-
-        if (ctf.CarriedBy(bot) is not null) { CtfSetRole(brain, CtfBotRole.Carrier); return; }
-        if (mf.Status != FlagStatus.AtBase) { CtfSetRole(brain, CtfBotRole.Retriever); return; }
-        if (ef.Status != FlagStatus.AtBase) { CtfSetRole(brain, CtfBotRole.Middle); return; }
-
-        // Count teammates (QC counts all players on the team, dead or not).
-        int count = 0;
-        foreach (Entity e in brain.LivePlayers())
-            if (!ReferenceEquals(e, bot) && (int)e.Team == (int)bot.Team) ++count;
-
-        if (count == 0) { CtfSetRole(brain, CtfBotRole.Offense); return; }
-        if (initial)
-        {
-            // QC "if bots spawn all at once set good default roles" (jointime < 1s).
-            if (count == 1) { CtfSetRole(brain, CtfBotRole.Defense); return; }
-            if (count == 2) { CtfSetRole(brain, CtfBotRole.Middle); return; }
-        }
-
-        // Evaluate the least-covered position (QC teamcount over middle / our base / enemy base).
-        int cmiddle = CtfTeamCount(brain, middle, middleRadius * 0.5f);
-        int cdefense = CtfTeamCount(brain, mf.HomeOrigin, middleRadius * 0.5f);
-        int coffense = CtfTeamCount(brain, ef.HomeOrigin, middleRadius);
-
-        if (cdefense <= coffense) CtfSetRole(brain, CtfBotRole.Defense);
-        else if (coffense <= cmiddle) CtfSetRole(brain, CtfBotRole.Offense);
-        else CtfSetRole(brain, CtfBotRole.Middle);
-
-        // QC: staggered re-evaluation when a full team spawned at once.
-        if (initial && count > 2)
-            brain.CtfRoleTimeout = Api.Clock.Time + 10f + (float)Prandom.Float() * 10f;
-    }
-
     /// <summary>
     /// [PORT IMPROVEMENT] Pass the carried flag to the best same-team receiver: alive, empty-handed, inside
     /// g_ctf_pass_radius, with a clear straight line (the port's pass flies straight — no arc trace). Nearest
@@ -256,294 +557,6 @@ public static class BotObjectiveRoles
         return best is not null && ctf.PassFlag(self, best);
     }
 
-    // ---- CTF goal-rating helpers (QC havocbot_goalrating_ctf_*) ----
-
-    /// <summary>QC havocbot_goalrating_ctf_ourbase / _enemybase: route toward a flag base (QC rates the
-    /// bot_basewaypoint; the port rates the base position directly).</summary>
-    private static void CtfRateBase(BotBrain brain, GoalRater rater, FlagState flag, float ratingscale)
-    {
-        Entity? target = flag.Status == FlagStatus.AtBase ? flag.Entity : null;
-        rater.Rate(brain.Bot.Origin, target, flag.HomeOrigin, ratingscale, 10000f);
-    }
-
-    /// <summary>QC havocbot_goalrating_ctf_enemyflag: route to the enemy flag wherever it is; when a TEAMMATE
-    /// carries it, nudge the rating by the carrier's health (escort healthy carriers harder: f = ((hp+armor)/100
-    /// clamped 0..2) - 1; scale += scale·f·0.1).</summary>
-    private static void CtfRateEnemyFlag(BotBrain brain, GoalRater rater, FlagState ef, float ratingscale)
-    {
-        var bot = brain.Bot;
-        if (ef.Status == FlagStatus.Carried && ef.Carrier is Player carrier)
-        {
-            float hp = carrier.Health + carrier.GetResource(ResourceType.Armor);
-            float f = System.Math.Clamp(hp / 100f, 0f, 2f) - 1f;
-            ratingscale += ratingscale * f * 0.1f;
-            rater.Rate(bot.Origin, carrier, carrier.Origin, ratingscale, 10000f);
-            return;
-        }
-        rater.Rate(bot.Origin, ef.Entity, FlagPosition(ef), ratingscale, 10000f);
-    }
-
-    /// <summary>QC havocbot_goalrating_ctf_ourstolenflag: route to OUR flag's carrier while it is carried
-    /// (the dropped case is handled by <see cref="CtfRateDroppedFlags"/>).</summary>
-    private static void CtfRateOurStolenFlag(BotBrain brain, GoalRater rater, FlagState mf, float ratingscale)
-    {
-        if (mf.Status == FlagStatus.Carried && mf.Carrier is not null)
-            rater.Rate(brain.Bot.Origin, mf.Carrier, mf.Carrier.Origin, ratingscale, 10000f);
-    }
-
-    /// <summary>QC havocbot_goalrating_ctf_droppedflags: route to any flag lying dropped in the field within
-    /// <paramref name="radius"/> of <paramref name="org"/> (0 = unlimited).</summary>
-    private static void CtfRateDroppedFlags(BotBrain brain, GoalRater rater, Ctf ctf, float ratingscale,
-        Vector3 org, float radius)
-    {
-        float r2 = radius * radius;
-        foreach (var (_, flag) in ctf.Flags)
-        {
-            if (flag.Status != FlagStatus.Dropped) continue;
-            if (radius > 0f && (flag.DropOrigin - org).LengthSquared() >= r2) continue;
-            rater.Rate(brain.Bot.Origin, flag.Entity, flag.DropOrigin, ratingscale, 10000f);
-        }
-    }
-
-    // ---- the six CTF roles (QC sv_ctf.qc:1788-2169) ----
-
-    /// <summary>QC havocbot_role_ctf_carrier: run the enemy flag home. When our flag is away the capture
-    /// can't complete — the base pull drops to 2000/1000 so nearby items win and the bot loiters at base.</summary>
-    private static void CtfRoleCarrier(BotBrain brain, GoalRater rater, Ctf ctf, FlagState mf, FlagState ef,
-        Vector3 middle, float middleRadius)
-    {
-        var bot = brain.Bot;
-        if (ctf.CarriedBy(bot) is null) { CtfResetRole(brain, ctf, mf, ef, middle, middleRadius); return; }
-
-        // [PORT IMPROVEMENT — Base bots never pass] A carrier about to die hands the flag off to a teammate
-        // in pass range with a clear line, keeping the run alive instead of dumping the flag on death.
-        // Runs at token cadence; PassFlag's own antispam (g_ctf_pass_wait) rate-limits retries. Skill-gated
-        // so low-skill bots keep their tunnel vision.
-        if (brain.Skill >= 3f && bot.Health + bot.GetResource(ResourceType.Armor) < 40f
-            && TryCarrierPass(brain, ctf))
-        {
-            CtfResetRole(brain, ctf, mf, ef, middle, middleRadius); // no longer carrying
-            return;
-        }
-
-        if (!brain.GoalRatingTimedOut) return;
-        brain.BeginGoalRating(rater);
-
-        Vector3 baseOrg = mf.HomeOrigin;
-        float baseRating = mf.Status == FlagStatus.AtBase
-            ? 10000f
-            : ((bot.Origin - baseOrg).Length() > 100f ? 2000f : 1000f);
-        CtfRateBase(brain, rater, mf, baseRating);
-
-        // QC: collect items very close by, but only inside our base radius; plus the base-area items.
-        if ((bot.Origin - baseOrg).Length() < middleRadius)
-            BotRoles.GoalrateItems(brain, rater, bot.Origin, System.MathF.Min(500f, middleRadius * 0.5f), 15000f);
-        BotRoles.GoalrateItems(brain, rater, baseOrg, middleRadius * 0.5f, 10000f);
-        rater.End();
-
-        // QC havocbot_cantfindflag watchdog: a carrier that can't rate ANY goal for 10s suicides in Base
-        // (Damage DEATH_KILL) so the flag returns to play. The port has no bot-layer suicide path — clear the
-        // route instead, and re-arm so this doesn't spin every token frame.
-        if (rater.HasGoal)
-            brain.CtfCantFindFlagTime = Api.Clock.Time + 10f;
-        else if (Api.Clock.Time > brain.CtfCantFindFlagTime)
-        {
-            // [PORT IMPROVEMENT] Before giving the route search another spin, try to PASS the flag to a
-            // reachable teammate — a stuck carrier handing off beats QC's suicide and beats circling forever.
-            TryCarrierPass(brain, ctf);
-            brain.Nav.ClearRoute();
-            // NOTE: deliberately NO ForceGoalRating() here. We are inside the rating pass, and the post-pass
-            // stamp in BotBrain unconditionally clears the force flag — the call was a silent no-op. The fast
-            // retry it was reaching for already exists: this pass rated nothing and the route was just cleared,
-            // so BotBrain's "no goal captured and no route" arm re-arms the rating in 2s.
-            brain.CtfCantFindFlagTime = Api.Clock.Time + 10f;
-        }
-        // (QC also LOCKS the chosen goal for 2-3s when parked on the base waypoint waiting for our flag —
-        // the port's 7s re-rate cadence makes an explicit lock a no-op, so it is intentionally omitted.)
-    }
-
-    /// <summary>QC havocbot_role_ctf_escort: shadow our flag carrier until the enemy flag is home again.</summary>
-    private static void CtfRoleEscort(BotBrain brain, GoalRater rater, Ctf ctf, FlagState mf, FlagState ef,
-        Vector3 middle, float middleRadius)
-    {
-        var bot = brain.Bot;
-        float now = Api.Clock.Time;
-        if (ctf.CarriedBy(bot) is not null) { CtfSetRole(brain, CtfBotRole.Carrier); return; }
-
-        // Enemy flag back at its base → job done, revert to the previous role.
-        if (ef.Status == FlagStatus.AtBase)
-        {
-            brain.CtfRole = brain.CtfPreviousRole != CtfBotRole.None ? brain.CtfPreviousRole : CtfBotRole.None;
-            brain.CtfRoleTimeout = 0f;
-            return;
-        }
-        // Enemy flag dropped → re-rate soon (someone must scoop it; roles re-sort on the next pass).
-        if (ef.Status == FlagStatus.Dropped)
-        {
-            brain.ExpireGoalRating(1f);
-            return;
-        }
-        // Our carrier reached (the vicinity of) our base but can't cap (our flag away) → switch to defense.
-        if (mf.Status != FlagStatus.AtBase && (FlagPosition(ef) - mf.HomeOrigin).Length() < 900f)
-        {
-            CtfSetRole(brain, CtfBotRole.Defense);
-            return;
-        }
-
-        if (brain.CtfRoleTimeout == 0f)
-            brain.CtfRoleTimeout = now + (float)Prandom.Float() * 30f + 60f;
-        if (now > brain.CtfRoleTimeout)
-        {
-            brain.CtfRole = brain.CtfPreviousRole != CtfBotRole.None ? brain.CtfPreviousRole : CtfBotRole.None;
-            brain.CtfRoleTimeout = 0f;
-            return;
-        }
-
-        if (!brain.GoalRatingTimedOut) return;
-        brain.BeginGoalRating(rater);
-        CtfRateEnemyFlag(brain, rater, ef, 10000f);
-        CtfRateOurStolenFlag(brain, rater, mf, 6000f);
-        BotRoles.GoalrateItems(brain, rater, bot.Origin, 10000f, 21000f);
-        rater.End();
-    }
-
-    /// <summary>QC havocbot_role_ctf_offense: push the enemy base; peel off to retrieve or escort as the
-    /// flag states demand.</summary>
-    private static void CtfRoleOffense(BotBrain brain, GoalRater rater, Ctf ctf, FlagState mf, FlagState ef,
-        Vector3 middle, float middleRadius)
-    {
-        var bot = brain.Bot;
-        float now = Api.Clock.Time;
-        if (ctf.CarriedBy(bot) is not null) { CtfSetRole(brain, CtfBotRole.Carrier); return; }
-
-        // Our flag stolen and closer than the enemy base → go retrieve instead.
-        if (mf.Status != FlagStatus.AtBase)
-        {
-            Vector3 pos = FlagPosition(mf);
-            if ((bot.Origin - ef.HomeOrigin).LengthSquared() > (bot.Origin - pos).LengthSquared())
-            {
-                CtfSetRole(brain, CtfBotRole.Retriever);
-                return;
-            }
-        }
-        // Enemy flag taken and already away from our base → escort the carrier in.
-        if (ef.Status != FlagStatus.AtBase && (FlagPosition(ef) - mf.HomeOrigin).Length() > 700f)
-        {
-            CtfSetRole(brain, CtfBotRole.Escort);
-            return;
-        }
-
-        if (brain.CtfRoleTimeout == 0f)
-            brain.CtfRoleTimeout = now + 120f;
-        if (now > brain.CtfRoleTimeout) { CtfResetRole(brain, ctf, mf, ef, middle, middleRadius); return; }
-
-        if (!brain.GoalRatingTimedOut) return;
-        brain.BeginGoalRating(rater);
-        CtfRateOurStolenFlag(brain, rater, mf, 10000f);
-        CtfRateBase(brain, rater, ef, 10000f); // QC havocbot_goalrating_ctf_enemybase(10000)
-        BotRoles.GoalrateItems(brain, rater, bot.Origin, 10000f, 22000f);
-        rater.End();
-    }
-
-    /// <summary>QC havocbot_role_ctf_retriever (temporary): hunt our stolen/dropped flag down.</summary>
-    private static void CtfRoleRetriever(BotBrain brain, GoalRater rater, Ctf ctf, FlagState mf, FlagState ef,
-        Vector3 middle, float middleRadius)
-    {
-        var bot = brain.Bot;
-        float now = Api.Clock.Time;
-        if (ctf.CarriedBy(bot) is not null) { CtfSetRole(brain, CtfBotRole.Carrier); return; }
-
-        // Flag home again → back to normal duties (QC also force-rerates the bot that returned it; the port
-        // doesn't track the returner, so the reset's own expire covers it).
-        if (mf.Status == FlagStatus.AtBase) { CtfResetRole(brain, ctf, mf, ef, middle, middleRadius); return; }
-
-        if (brain.CtfRoleTimeout == 0f)
-            brain.CtfRoleTimeout = now + 20f;
-        if (now > brain.CtfRoleTimeout) { CtfResetRole(brain, ctf, mf, ef, middle, middleRadius); return; }
-
-        if (!brain.GoalRatingTimedOut) return;
-        brain.BeginGoalRating(rater);
-        const float RtRadius = 10000f;
-        CtfRateOurStolenFlag(brain, rater, mf, 10000f);
-        CtfRateDroppedFlags(brain, rater, ctf, 12000f, bot.Origin, RtRadius);
-        CtfRateBase(brain, rater, ef, 8000f);
-        // QC: collect items very close by, but only inside the ENEMY base radius; plus the wider sweep.
-        if ((bot.Origin - ef.HomeOrigin).Length() < middleRadius)
-            BotRoles.GoalrateItems(brain, rater, bot.Origin, System.MathF.Min(500f, middleRadius * 0.5f), 27000f);
-        BotRoles.GoalrateItems(brain, rater, bot.Origin, middleRadius, 18000f);
-        rater.End();
-    }
-
-    /// <summary>QC havocbot_role_ctf_middle: hold the map middle — intercept runners, farm the mid items.</summary>
-    private static void CtfRoleMiddle(BotBrain brain, GoalRater rater, Ctf ctf, FlagState mf, FlagState ef,
-        Vector3 middle, float middleRadius)
-    {
-        var bot = brain.Bot;
-        float now = Api.Clock.Time;
-        if (ctf.CarriedBy(bot) is not null) { CtfSetRole(brain, CtfBotRole.Carrier); return; }
-        if (mf.Status != FlagStatus.AtBase) { CtfSetRole(brain, CtfBotRole.Retriever); return; }
-
-        if (brain.CtfRoleTimeout == 0f)
-            brain.CtfRoleTimeout = now + 10f;
-        if (now > brain.CtfRoleTimeout) { CtfResetRole(brain, ctf, mf, ef, middle, middleRadius); return; }
-
-        if (!brain.GoalRatingTimedOut) return;
-        brain.BeginGoalRating(rater);
-        Vector3 org = middle;
-        org.Z = bot.Origin.Z; // QC: org = havocbot_middlepoint; org.z = this.origin.z
-        CtfRateOurStolenFlag(brain, rater, mf, 8000f);
-        CtfRateDroppedFlags(brain, rater, ctf, 9000f, bot.Origin, 10000f);
-        BotRoles.GoalrateEnemyPlayers(brain, rater, org, middleRadius * 0.5f, 25000f);
-        BotRoles.GoalrateItems(brain, rater, org, middleRadius * 0.5f, 25000f);
-        BotRoles.GoalrateItems(brain, rater, bot.Origin, 10000f, 18000f);
-        CtfRateBase(brain, rater, ef, 3000f);
-        rater.End();
-    }
-
-    /// <summary>QC havocbot_role_ctf_defense: guard our base — rush back when an enemy is closer to it than
-    /// we are, fight around it, farm the base items.</summary>
-    private static void CtfRoleDefense(BotBrain brain, GoalRater rater, Ctf ctf, FlagState mf, FlagState ef,
-        Vector3 middle, float middleRadius)
-    {
-        var bot = brain.Bot;
-        float now = Api.Clock.Time;
-        if (ctf.CarriedBy(bot) is not null) { CtfSetRole(brain, CtfBotRole.Carrier); return; }
-        if (mf.Status != FlagStatus.AtBase) { CtfSetRole(brain, CtfBotRole.Retriever); return; }
-
-        if (brain.CtfRoleTimeout == 0f)
-            brain.CtfRoleTimeout = now + 30f;
-        if (now > brain.CtfRoleTimeout) { CtfResetRole(brain, ctf, mf, ef, middle, middleRadius); return; }
-
-        if (!brain.GoalRatingTimedOut) return;
-        brain.BeginGoalRating(rater);
-        Vector3 org = mf.HomeOrigin;
-
-        // QC: find the closest living player to our base; if it's an enemy and we're far from base, and we
-        // can see them (or a coin flip), fall back to the base.
-        Player? closest = null;
-        float best = 10000f;
-        foreach (Entity e in brain.LivePlayers())
-        {
-            if (e is not Player p || p.IsDead) continue;
-            float d = (org - p.Origin).Length();
-            if (d < best) { best = d; closest = p; }
-        }
-        if (closest is not null
-            && (int)closest.Team != (int)bot.Team
-            && (org - bot.Origin).Length() > 1000f
-            && (Api.Trace.CheckPvs(bot.Origin, closest.Origin) || Prandom.Float() < 0.5))
-        {
-            CtfRateBase(brain, rater, mf, 10000f);
-        }
-
-        CtfRateOurStolenFlag(brain, rater, mf, 5000f);
-        CtfRateDroppedFlags(brain, rater, ctf, 6000f, org, middleRadius);
-        BotRoles.GoalrateEnemyPlayers(brain, rater, org, middleRadius, 25000f);
-        BotRoles.GoalrateItems(brain, rater, org, middleRadius, 25000f);
-        BotRoles.GoalrateItems(brain, rater, bot.Origin, 10000f, 18000f);
-        rater.End();
-    }
-
     // ============================================================================================
     // Domination (QC havocbot_role_dom + havocbot_goalrating_controlpoints)
     // ============================================================================================
@@ -570,6 +583,20 @@ public static class BotObjectiveRoles
         if (Api.Services is null) return;
         var bot = brain.Bot;
         float radius2 = radius * radius;
+        if (brain.GameType is Domination dom && dom.Points.Count > 0)
+        {
+            foreach (var point in dom.Points)
+            {
+                bool threatened = false;
+                foreach (var p in brain.LivePlayers())
+                    if (p is Player { IsDead: false } && p.Team != bot.Team
+                        && Vector3.DistanceSquared(p.Origin, point.Origin) < 256 * 256)
+                    { threatened = true; break; }
+                if (point.OwnerTeam == bot.Team && !threatened) continue;
+                rater.Rate(org, point.Entity, point.Origin, RatingControlPoint, 5000, threatened ? 2 : 1);
+            }
+            return;
+        }
         Api.Entities.FindByClass("dom_controlpoint", _scratch);
         for (int i = 0; i < _scratch.Count; i++)
         {
@@ -580,7 +607,7 @@ public static class BotObjectiveRoles
             // QC: rate if contested (cnt > -1), unclaimed, or held by another team. We approximate "not mine"
             // via the point's Team field (0 = unclaimed); a point already on our team is skipped.
             if (cp.Team != 0f && (int)cp.Team == (int)bot.Team) continue;
-            rater.Rate(org, cp, pos, RatingControlPoint, 5000f);
+            rater.Rate(org, cp, pos, RatingControlPoint, 5000f, tier: 1);
         }
     }
 
@@ -629,7 +656,7 @@ public static class BotObjectiveRoles
         }
 
         // QC: if(this.havocbot_attack_time > time) return — committed to the current push (skip re-rating).
-        if (now < brain.OnslaughtAttackTime)
+        if (brain.Nav.HasGoal && now < brain.OnslaughtAttackTime)
             return;
 
         // QC: rating gated on the strategy clock (navigation_goalrating_timeout).
@@ -655,7 +682,7 @@ public static class BotObjectiveRoles
                 Entity gen = _scratch[i];
                 if (gen.IsFreed) continue;
                 if (gen.Team != 0f && (int)gen.Team == myTeam) continue;
-                rater.Rate(bot.Origin, gen, gen.Origin, RatingGenerator, 100000f);
+                rater.Rate(bot.Origin, gen, gen.Origin, RatingGenerator, 100000f, tier: 1);
             }
             Api.Entities.FindByClass("onslaught_controlpoint", _scratch);
             for (int i = 0; i < _scratch.Count; i++)
@@ -663,7 +690,7 @@ public static class BotObjectiveRoles
                 Entity cp = _scratch[i];
                 if (cp.IsFreed) continue;
                 if (cp.Team != 0f && (int)cp.Team == myTeam) continue;
-                rater.Rate(bot.Origin, cp, cp.Origin, RatingControlPoint, 30000f);
+                rater.Rate(bot.Origin, cp, cp.Origin, RatingControlPoint, 30000f, tier: 1);
             }
         }
 
@@ -683,14 +710,9 @@ public static class BotObjectiveRoles
     private static bool GoalrateOnsGeneratorAttack(BotBrain brain, GoalRater rater, Onslaught ons, int myTeam, float now)
     {
         var bot = brain.Bot;
-        bool rated = false;
-        Api.Entities.FindByClass("onslaught_generator", _scratch);
-        // Snapshot the generators (the inner waypoint loop must not reuse the shared _scratch mid-iteration).
-        int count = _scratch.Count;
-        var gens = new Entity[count];
-        for (int i = 0; i < count; i++) gens[i] = _scratch[i];
 
-        foreach (Entity gen in gens)
+        Api.Entities.FindByClass("onslaught_generator", _scratch);
+        foreach (Entity gen in _scratch)
         {
             if (gen.IsFreed) continue;
             int genTeam = gen.GtHomeTeam != 0 ? gen.GtHomeTeam : (int)gen.Team;
@@ -699,11 +721,11 @@ public static class BotObjectiveRoles
             if (node is null || node.Shielded) continue;           // QC g.isshielded: skip shielded
 
             // QC: IL_EACH(g_waypoints, vdist(g.origin - it.origin, <, 400)) — least-visited PVS waypoint.
-            Waypoint? bestWp = PickApproachWaypoint(brain, gen.Origin, 400f, 400f);
+            Waypoint? bestWp = PickApproachWaypoint(brain, rater, gen.Origin, 400f, 400f);
             if (bestWp is not null)
             {
                 // QC: navigation_routerating(this, bestwp, ratingscale, 10000); ++bestwp.cnt.
-                rater.Rate(bot.Origin, null, bestWp.Origin, RatingGenerator, 10000f);
+                rater.Rate(bot.Origin, null, bestWp.Origin, RatingGenerator, 10000f, tier: 1);
                 bestWp.VisitCount++;
 
                 // QC: havocbot_attack_time = 0; then = time+5 if PVS to both generator and waypoint.
@@ -715,12 +737,12 @@ public static class BotObjectiveRoles
             else
             {
                 // QC: no waypoints near the generator → go straight to it; havocbot_attack_time = 0.
-                rater.Rate(bot.Origin, gen, gen.Origin, RatingGenerator, 10000f);
+                rater.Rate(bot.Origin, gen, gen.Origin, RatingGenerator, 10000f, tier: 1);
                 brain.OnslaughtAttackTime = 0f;
             }
-            rated = true;
+
         }
-        return rated;
+        return rater.HasObjective;
     }
 
     /// <summary>
@@ -740,11 +762,7 @@ public static class BotObjectiveRoles
         Entity? bestEnt = null;
         float bestValue = float.MaxValue;
         Api.Entities.FindByClass("onslaught_controlpoint", _scratch);
-        int count = _scratch.Count;
-        var cps = new Entity[count];
-        for (int i = 0; i < count; i++) cps[i] = _scratch[i];
-
-        foreach (Entity cp in cps)
+        foreach (Entity cp in _scratch)
         {
             if (cp.IsFreed) continue;
             Onslaught.OnsNode? node = ons.ControlPointNode(cp.GtPointId);
@@ -753,7 +771,8 @@ public static class BotObjectiveRoles
             if (!NeighborsTeam(node, myTeam)) continue;             // QC aregensneighbor|arecpsneighbor & BIT(team)
 
             // QC: count teammates already interested in this CP (cp2.wpcost).
-            int interest = CountTeamInterest(brain, node, myTeam);
+            if (brain.IsRejected(cp, cp.Origin)) continue;
+            float interest = 3 * CountTeamInterest(brain, node, myTeam) + rater.TravelTime(cp.Origin);
             if (interest < bestValue)
             {
                 bestValue = interest;
@@ -771,10 +790,10 @@ public static class BotObjectiveRoles
         if (!touchable)
         {
             // Attackable icon: route to the least-visited PVS waypoint within 500→1000 qu (QC waypoint search).
-            Waypoint? bestWp = PickApproachWaypoint(brain, bestEnt.Origin, 500f, 1000f);
+            Waypoint? bestWp = PickApproachWaypoint(brain, rater, bestEnt.Origin, 500f, 1000f);
             if (bestWp is not null)
             {
-                rater.Rate(bot.Origin, null, bestWp.Origin, RatingControlPoint, 10000f);
+                rater.Rate(bot.Origin, null, bestWp.Origin, RatingControlPoint, 10000f, tier: 1);
                 bestWp.VisitCount++;
                 brain.OnslaughtAttackTime = 0f;
                 Vector3 botEye = bot.Origin + bot.ViewOfs;
@@ -783,13 +802,13 @@ public static class BotObjectiveRoles
             }
             else
             {
-                rater.Rate(bot.Origin, bestEnt, bestEnt.Origin, RatingControlPoint, 10000f);
+                rater.Rate(bot.Origin, bestEnt, bestEnt.Origin, RatingControlPoint, 10000f, tier: 1);
             }
         }
         else
         {
             // QC: navigation_routerating(this, cp, ratingscale * 2, 10000) — a touchable point is worth DOUBLE.
-            rater.Rate(bot.Origin, bestEnt, bestEnt.Origin, RatingControlPoint * 2f, 10000f);
+            rater.Rate(bot.Origin, bestEnt, bestEnt.Origin, RatingControlPoint * 2f, 10000f, tier: 1);
         }
     }
 
@@ -799,7 +818,7 @@ public static class BotObjectiveRoles
     /// non-generated waypoint with PVS to <paramref name="target"/> is found, then return the least-visited one
     /// (QC <c>.cnt</c> = <see cref="Waypoint.VisitCount"/>). Null if the bot has no waypoint network / none qualify.
     /// </summary>
-    private static Waypoint? PickApproachWaypoint(BotBrain brain, Vector3 target, float minRadius, float maxRadius)
+    private static Waypoint? PickApproachWaypoint(BotBrain brain, GoalRater rater, Vector3 target, float minRadius, float maxRadius)
     {
         int visits = int.MaxValue;
         Waypoint? best = null;
@@ -809,11 +828,13 @@ public static class BotObjectiveRoles
         {
             bool foundAny = false;
             float r2 = radius * radius;
-            foreach (var wp in brain.Network.Nodes)
+            for (int i = 0; i < brain.Network.Count; i++)
             {
+                var wp = brain.Network.Nodes[i];
                 if (wp.HasFlag(WaypointFlags.Generated)) continue;          // QC: !(wpflags & WAYPOINTFLAG_GENERATED)
                 if ((wp.Origin - target).LengthSquared() > r2) continue;
                 if (!Api.Trace.CheckPvs(wp.Origin, target)) continue;        // QC: checkpvs(it.origin, target)
+                if (brain.IsRejected(null, wp.Center) || !float.IsFinite(rater.TravelTime(wp.Center))) continue;
                 foundAny = true;
                 if (wp.VisitCount < visits) { best = wp; visits = wp.VisitCount; }
             }
@@ -887,12 +908,14 @@ public static class BotObjectiveRoles
         float now = Api.Clock.Time;
         bool botCarries = kh.IsCarrier(bot); // QC this.kh_next: at least one held key
 
+        if (botCarries != (brain.KhRole == KhBotRole.Carrier)) brain.ForceGoalRating();
+
         // ---- Role state machine (QC havocbot_role_kh_* + HavocBot_ChooseRole) ----
 
-        // QC HavocBot_ChooseRole (sv_keyhunt.qc:1322): initial random role pick (none → offense/defense/freelancer).
+        // Stagger the initial key roles by roster slot.
         if (brain.KhRole == KhBotRole.None)
         {
-            float r = (float)Prandom.Float() * 3f;
+            int r = (bot.Index & int.MaxValue) % 3;
             brain.KhRole = r < 1f ? KhBotRole.Offense : r < 2f ? KhBotRole.Defense : KhBotRole.Freelancer;
             brain.KhRoleTimeout = 0f;
         }
@@ -988,13 +1011,14 @@ public static class BotObjectiveRoles
         // Stock's nested ifs in kh_waypointsprite_visible_for_bot bypass the visibility/PVS branch
         // when there is an attached waypoint. A live dropped key or carrier always has that waypoint.
         // GoalRater still requires a reachable route and keeps the first key on a rating tie.
-        foreach (KeyState state in kh.WorldKeys)
+        for (int i = 0; i < kh.WorldKeys.Count; ++i)
         {
+            KeyState state = kh.WorldKeys[i];
             if (state.Entity is not { IsFreed: false } key || ReferenceEquals(state.Carrier, bot))
                 continue;
             Entity target = state.Carrier is { } carrier ? carrier : key;
             float scale = state.Carrier is null ? rsDropped : Teams.SameTeam(target, bot) ? rsTeam : rsEnemy;
-            rater.Rate(bot.Origin, target, target.Origin, RatingKey * scale, 100000f);
+            rater.Rate(bot.Origin, target, target.Origin, RatingKey * scale, 100000f, tier: 1);
         }
     }
 
@@ -1012,12 +1036,14 @@ public static class BotObjectiveRoles
     public static void RoleKeepaway(BotBrain brain, GoalRater rater)
     {
         var bot = brain.Bot;
-        // QC havocbot_role_ka_*: no role state machine (carrier/collector split by live ball ownership);
-        // rate only on the goal-rating clock.
+        Entity? ball = FindBall();
+        if (brain.LastBallOwner != ball?.GtCarrier)
+        {
+            brain.LastBallOwner = ball?.GtCarrier;
+            brain.ForceGoalRating();
+        }
         if (!brain.GoalRatingTimedOut) return;
         brain.BeginGoalRating(rater);
-
-        Entity? ball = FindBall();
         bool carryingBall = ball is not null && ReferenceEquals(ball.GtCarrier, bot);
 
         if (carryingBall)
@@ -1042,7 +1068,7 @@ public static class BotObjectiveRoles
             float scale = RatingBall;
             if (carrier is not null && (brain.GameType?.TeamGame ?? false) && (int)carrier.Team == (int)bot.Team)
                 scale = RatingBallSameTeam;
-            rater.Rate(bot.Origin, target, target.Origin, scale, 2000f);
+            rater.Rate(bot.Origin, target, target.Origin, scale, 2000f, tier: 1);
         }
         else
         {
@@ -1096,11 +1122,11 @@ public static class BotObjectiveRoles
                     ++unfrozen;
 
             // QC: last one standing (or role timed out) → start freeing teammates.
-            if ((unfrozen == 0 && !ft.IsFrozen(self)) || now > brain.FtRoleTimeout)
+            if ((unfrozen <= 1 && !ft.IsFrozen(self)) || now > brain.FtRoleTimeout)
             {
                 brain.FtRole = FtBotRole.Freeing;
-                brain.FtRoleTimeout = 0f;
-                return;
+                brain.FtRoleTimeout = now + 20f;
+                brain.ForceGoalRating();
             }
 
             if (!brain.GoalRatingTimedOut) return;
@@ -1150,7 +1176,7 @@ public static class BotObjectiveRoles
             if (ft.IsFrozen(mate))
             {
                 if ((mate.Origin - org).LengthSquared() > sradius2) continue;
-                rater.Rate(bot.Origin, mate, mate.Origin, ratingscale, 2000f);
+                rater.Rate(bot.Origin, mate, mate.Origin, ratingscale, 2000f, tier: 2);
             }
             else if (bestDist2 > 0f
                 && mate.Health < self.Health + 30f
@@ -1170,7 +1196,7 @@ public static class BotObjectiveRoles
             }
         }
         if (bestPl is not null)
-            rater.Rate(bot.Origin, bestPl, bestPl.Origin, ratingscale / 2f, 2000f);
+            rater.Rate(bot.Origin, bestPl, bestPl.Origin, ratingscale / 2f, 2000f, tier: 1);
     }
 
     private static Entity? FindBall()
@@ -1207,12 +1233,12 @@ public static class BotObjectiveRoles
             {
                 Entity? goal = FindEnemyNexballGoal(bot);          // carrying → drive to the enemy goal
                 if (goal is not null)
-                    rater.Rate(bot.Origin, goal, goal.Origin, RatingControlPoint, 100000f);
+                    rater.Rate(bot.Origin, goal, goal.Origin, RatingControlPoint, 100000f, tier: 1);
             }
             else
             {
                 Entity target = ball.Owner ?? ball;                // loose / enemy-carried → go get it
-                rater.Rate(bot.Origin, target, target.Origin, RatingBall, 100000f);
+                rater.Rate(bot.Origin, target, target.Origin, RatingBall, 100000f, tier: 1);
             }
         }
 
@@ -1283,7 +1309,7 @@ public static class BotObjectiveRoles
         }
 
         // QC: if(this.havocbot_attack_time > time) return — bot is committed to the current push.
-        if (now < brain.AssaultAttackTime)
+        if (brain.Nav.HasGoal && now < brain.AssaultAttackTime)
             return;
 
         // QC: rating gated on the strategy clock (navigation_goalrating_timeout).
@@ -1318,32 +1344,11 @@ public static class BotObjectiveRoles
                     ? (wall.AbsMin + wall.AbsMax) * 0.5f
                     : wall.Origin;
 
-                // QC: expand radius shell 500→1000→1500 until we find at least one PVS-visible waypoint.
-                Waypoint? bestWp = null;
-                int bestVisits = int.MaxValue;
-                for (float radius = 500f; radius <= 1500f; radius += 500f)
-                {
-                    bool foundAny = false;
-                    float r2 = radius * radius;
-                    foreach (var wp in brain.Network.Nodes)
-                    {
-                        if (wp.HasFlag(WaypointFlags.Generated)) continue; // QC: !(wpflags & WAYPOINTFLAG_GENERATED)
-                        if ((wp.Origin - wallCenter).LengthSquared() > r2) continue;
-                        if (!Api.Trace.CheckPvs(wp.Origin, wallCenter)) continue; // QC: checkpvs(it.origin, des)
-                        foundAny = true;
-                        if (wp.VisitCount < bestVisits)
-                        {
-                            bestWp = wp;
-                            bestVisits = wp.VisitCount;
-                        }
-                    }
-                    if (foundAny) break; // QC: stop at the first radius shell that has a PVS-visible waypoint
-                }
-
+                var bestWp = PickApproachWaypoint(brain, rater, wallCenter, 500, 1500);
                 if (bestWp is not null)
                 {
                     // QC: navigation_routerating(this, best, ratingscale, 4000) — route to the waypoint.
-                    rater.Rate(bot.Origin, null, bestWp.Origin, RatingGenerator, 4000f);
+                    rater.Rate(bot.Origin, null, bestWp.Origin, RatingGenerator, 4000f, tier: 1);
                     // QC: ++best.cnt — load-balance bots across waypoints near the same objective.
                     bestWp.VisitCount++;
 
@@ -1360,7 +1365,7 @@ public static class BotObjectiveRoles
                 {
                     // No waypoints near this destructible — fall back to rating the wall directly (so bots still
                     // converge on the objective even on unwaypointed maps).
-                    rater.Rate(bot.Origin, wall, wallCenter, RatingGenerator, 100000f);
+                    rater.Rate(bot.Origin, wall, wallCenter, RatingGenerator, 100000f, tier: 1);
                 }
             }
         }
@@ -1377,7 +1382,7 @@ public static class BotObjectiveRoles
                 if (d is null || !d.Active || d.Destroyed
                     || d.DecreaserRef?.ObjectiveRef is not { Active: true })
                     continue;
-                rater.Rate(bot.Origin, wall, wall.Origin, RatingGenerator, 100000f);
+                rater.Rate(bot.Origin, wall, wall.Origin, RatingGenerator, 100000f, tier: 1);
             }
         }
         else
@@ -1385,7 +1390,7 @@ public static class BotObjectiveRoles
             // No POJO chain (headless/edge): fall back to the nearest wall so bots still converge on the objective.
             Entity? wall = NearestByClass(bot.Origin, "func_assault_destructible");
             if (wall is not null)
-                rater.Rate(bot.Origin, wall, wall.Origin, RatingGenerator, 100000f);
+                rater.Rate(bot.Origin, wall, wall.Origin, RatingGenerator, 100000f, tier: 1);
         }
 
         // QC havocbot_goalrating_items(this, 30000, org, 10000); enemyplayers(this, 10000, org, 650|3000).
@@ -1420,12 +1425,12 @@ public static class BotObjectiveRoles
         foreach (Entity gate in cts.Timers)
         {
             if (cts.IsNextCheckpoint(gate, st))
-                rater.Rate(bot.Origin, gate, gate.Origin + (gate.Mins + gate.Maxs) * 0.5f, RatingRaceCheckpoint, 5000f);
+                rater.Rate(bot.Origin, gate, gate.Origin + (gate.Mins + gate.Maxs) * 0.5f, RatingRaceCheckpoint, 5000f, tier: 1);
         }
         foreach (Entity gate in cts.Checkpoints)
         {
             if (cts.IsNextCheckpoint(gate, st))
-                rater.Rate(bot.Origin, gate, gate.Origin + (gate.Mins + gate.Maxs) * 0.5f, RatingRaceCheckpoint, 5000f);
+                rater.Rate(bot.Origin, gate, gate.Origin + (gate.Mins + gate.Maxs) * 0.5f, RatingRaceCheckpoint, 5000f, tier: 1);
         }
 
         rater.End();
@@ -1468,7 +1473,7 @@ public static class BotObjectiveRoles
             // QC: if(it.cnt == cp || cp == -1) — rate the gate matching the bot's next checkpoint (or any if -1).
             if (cp == -1 || it.GtCheckpointIndex == cp)
             {
-                rater.Rate(bot.Origin, it, it.Origin + (it.Mins + it.Maxs) * 0.5f, RatingRaceCheckpoint, 5000f);
+                rater.Rate(bot.Origin, it, it.Origin + (it.Mins + it.Maxs) * 0.5f, RatingRaceCheckpoint, 5000f, tier: 1);
                 goal = it;
             }
         }
@@ -1480,7 +1485,7 @@ public static class BotObjectiveRoles
             {
                 Entity it = race.Checkpoints[i];
                 if (!it.IsFreed)
-                    rater.Rate(bot.Origin, it, it.Origin + (it.Mins + it.Maxs) * 0.5f, RatingRaceCheckpoint, 5000f);
+                    rater.Rate(bot.Origin, it, it.Origin + (it.Mins + it.Maxs) * 0.5f, RatingRaceCheckpoint, 5000f, tier: 1);
             }
 
         rater.End();
@@ -1517,7 +1522,7 @@ public static class BotObjectiveRoles
                 if (m.IsFreed || (m.Flags & EntFlags.Monster) == 0) continue;
                 if (m.DeadState != DeadFlag.No || m.Health <= 0f) continue;
                 Vector3 pos = (m.AbsMin != m.AbsMax) ? (m.AbsMin + m.AbsMax) * 0.5f : m.Origin;
-                rater.Rate(bot.Origin, m, pos, RatingMonster, 2000f);
+                rater.Rate(bot.Origin, m, pos, RatingMonster, 2000f, tier: 1);
             }
         }
 

@@ -100,7 +100,12 @@ bool sphere(vec3 ro, vec3 rd, float r, out vec2 t) {
     float b = dot(ro, rd), c = dot(ro, ro) - r * r, d = b * b - c;
     t = vec2(-1);
     if (d < 0.0) return false;
-    d = sqrt(d); t = vec2(-b - d, -b + d);
+    // Derive the nearer root from the product. Subtracting two planet-sized
+    // floats otherwise quantizes the sea surface and cloud entry in half metres.
+    d = sqrt(d);
+    float outer = b < 0.0 ? -b + d : -b - d;
+    float inner = outer == 0.0 ? 0.0 : c / outer;
+    t = b < 0.0 ? vec2(inner, outer) : vec2(outer, inner);
     return true;
 }
 // A distance along a sphere of radius EARTH+h, without losing precision near the ground.
@@ -108,7 +113,12 @@ bool shell(float eye, float up, float h, out vec2 t) {
     float b = (EARTH + eye) * up, c = (eye - h) * (2.0 * EARTH + eye + h), d = b * b - c;
     t = vec2(-1);
     if (d < 0.0) return false;
-    d = sqrt(d); t = vec2(-b - d, -b + d);
+    // Derive the nearer root from the product. Subtracting two planet-sized
+    // floats otherwise quantizes the sea surface and cloud entry in half metres.
+    d = sqrt(d);
+    float outer = b < 0.0 ? -b + d : -b - d;
+    float inner = outer == 0.0 ? 0.0 : c / outer;
+    t = b < 0.0 ? vec2(inner, outer) : vec2(outer, inner);
     return true;
 }
 float altitude(vec3 p) { return p.y + dot(p.xz, p.xz) * CURVE; }

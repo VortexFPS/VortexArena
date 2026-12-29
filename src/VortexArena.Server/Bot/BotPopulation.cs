@@ -8,6 +8,7 @@ using VortexArena.Common.Diagnostics;
 using VortexArena.Common.Framework;
 using VortexArena.Common.Gameplay;
 using VortexArena.Common.Physics;
+using VortexArena.Common.Services;
 
 namespace VortexArena.Server.Bot;
 
@@ -84,15 +85,38 @@ public sealed class BotPopulation
     public Neural.NeuralBotService? Neural;
 
     /// <summary>
+    /// Set by <see cref="Neural.TrainingEnv"/> to skip classic waypoint loading, item-goal prewarming,
+    /// autoskill, and waypoint danger updates that neural training never reads (O1).
+    /// </summary>
+    public bool TrainingMode;
+
+    /// <summary>
     /// Attach or detach the learned locomotor across every live brain, following <c>bot_neural</c> and the
     /// service's readiness.
     ///
-    /// <para>Re-evaluated each frame rather than latched at spawn, because the field bake finishes
-    /// asynchronously: a bot that spawned during the bake starts on the classic steer and picks up the
-    /// policy the moment the field lands, with no respawn and no reconnect.</para>
+    /// <para>Re-evaluated each frame rather than latched at spawn, so a bot can switch movement
+    /// or pick up replacement weights without a respawn or reconnect.</para>
     /// </summary>
+    private int _syncedNeuralCvarVersion = -1;
+    private int _syncedNeuralBrainCount = -1;
+    private Neural.NeuralBotService? _syncedNeuralService;
+
     private void SyncNeuralLocomotors()
     {
+        if (TrainingMode)
+        {
+            int cvVer = Common.Services.Api.Services is not null ? Common.Services.Api.Cvars.ChangeVersion : 0;
+            if (cvVer > 0
+                && cvVer == _syncedNeuralCvarVersion
+                && _brains.Count == _syncedNeuralBrainCount
+                && ReferenceEquals(Neural, _syncedNeuralService)
+                && ReferenceEquals(_neuralGeneration, Neural?.Network))
+                return;
+            _syncedNeuralCvarVersion = cvVer;
+            _syncedNeuralBrainCount = _brains.Count;
+            _syncedNeuralService = Neural;
+        }
+
         bool want = Neural is { Ready: true } && Cvars.Bool("bot_neural");
         Neural.PolicyNetwork? desired = want ? Neural!.Network : null;
         bool generationChanged = !ReferenceEquals(_neuralGeneration, desired);
@@ -102,30 +126,36 @@ public sealed class BotPopulation
         // bot on a real server, because fixcount fills one per frame and the sync runs at the top of the
         // frame. The loop is over a handful of brains and does nothing when they are already correct.
         for (int i = 0; i < _brains.Count; i++)
-            AttachLocomotor(_brains[i], want, generationChanged);
+            AttachLocomotor(_brains[i], want, generationChanged, staggerSlot: TrainingMode ? -1 : i);
 #if VA_BOTPLAYER
         // The bot-player harness brain (a synthetic "human" client driven by a brain) gets the same
         // treatment: it exists to exercise the real input path, so it has to exercise this one too.
         if (_botPlayerBrain is not null)
-            AttachLocomotor(_botPlayerBrain, want, generationChanged);
+            AttachLocomotor(_botPlayerBrain, want, generationChanged, staggerSlot: -1);
 #endif
         _neuralGeneration = desired;
     }
 
-    private void AttachLocomotor(BotBrain brain, bool want, bool generationChanged)
+    private void AttachLocomotor(BotBrain brain, bool want, bool generationChanged, int staggerSlot = -1)
     {
-        if (!want)
+        if (!want || brain.CustomController is not null)
         {
             if (brain.Locomotor is null) return;
             brain.Locomotor = null;
             brain.Neural = null;
+            brain.SetNeuralStaggerSlot(-1);
+            brain.ResetNeuralCadence();
             return;
         }
 
         Neural.PolicyNetwork net = Neural!.Network!;
         brain.Neural = Neural;
+        brain.SetNeuralStaggerSlot(staggerSlot);
         if (brain.Locomotor is null)
+        {
             brain.Locomotor = new Neural.NeuralLocomotor(net);
+            brain.ResetNeuralCadence(_world.Time, _world.Simulation.TickSeconds);
+        }
         else if (generationChanged)
             brain.Locomotor.SetNetwork(net);   // a bot_neural_weights reload mid-match
     }
@@ -147,7 +177,6 @@ public sealed class BotPopulation
     private bool _itemPrewarmDone = true;
     private float _lastSkillCvar = float.NaN; // QC the `skill` global resync (bot.qc:725-736)
     private int _tokenIndex;             // QC bot_strategytoken (index into _brains)
-    private bool _tokenTaken = true;     // QC bot_strategytoken_taken (true → rotate next frame)
 
     /// <summary>QC <c>bot_waypoint_queue_owner</c>: the one bot currently running an unstuck reachability scan.</summary>
     private BotBrain? _unstuckQueueOwner;
@@ -155,7 +184,12 @@ public sealed class BotPopulation
 
     /// <summary>Set the deterministic seed used by subsequently spawned bot brains.</summary>
     /// <remarks>Used by repeatable training/benchmark harnesses; live servers keep the default sequence.</remarks>
-    public void SetBotSeed(int seed) => _seedCounter = seed == 0 ? 1 : seed;
+    public void SetBotSeed(int seed)
+    {
+        int s = seed == 0 ? 1 : seed;
+        _seedCounter = s;
+        _skillRng = new System.Random(unchecked(s * 397 ^ 0x51A7));
+    }
     private float _autoskillNextThink;   // QC autoskill_nextthink (5 s autoskill recheck clock)
     private float _nextDangerTime;        // QC botframe_nextdangertime (danger-detection recompute clock)
     // QC the per-client totalfrags_lastcheck baseline: frags-since-last-autoskill is ScoreFrags - this.
@@ -193,7 +227,12 @@ public sealed class BotPopulation
     public IReadOnlyList<BotBrain> Brains => _brains;
 
     /// <summary>The brain driving <paramref name="p"/>, or null if it isn't a managed bot.</summary>
-    public BotBrain? BrainOf(Player p) => _byPlayer.TryGetValue(p, out BotBrain? b) ? b : null;
+    public BotBrain? BrainOf(Player p)
+    {
+        if (p.BotBrainSlot is BotBrain cached && ReferenceEquals(cached.OwnerPopulation, this))
+            return cached;
+        return _byPlayer.TryGetValue(p, out BotBrain? b) ? b : null;
+    }
 
     internal float ScriptBarrierTime { get; private set; }
 
@@ -278,16 +317,25 @@ public sealed class BotPopulation
     /// </summary>
     public void ServerFrame()
     {
+        // In neural TrainingMode, TrainingEnv owns the exact bot roster (up to 64 agents) and supplies
+        // MoveIntent directly, so classic HavocBot strategy tokens, FixCount roster trimming (which would
+        // disconnect agents >= maxplayers at t=2.5s), skill resync, autoskill, warmup auto-ready, and
+        // waypoint danger updates are bypassed completely. When ObjectiveStrategyTokens is enabled (Wave 7 F8
+        // live-role CTF evaluation), rotate strategy tokens deterministically without roster churn.
+        if (TrainingMode)
+        {
+            SyncNeuralLocomotors();
+            if (ObjectiveStrategyTokens)
+                RotateStrategyToken();
+            return;
+        }
+
         float time = _world.Time;
 
-        // Variance program 2026-07-11: re-arm the per-tick STRATEGY tracewalk budget (see BotTracewalk).
-        // One tick's worth of budgeted walks (seed search + goal rating + straight-shot checks, across ALL
-        // bots) may spend at most this many traces; the overflow reports unreachable and the pass retries on
-        // its normal interval. This is the hard bound that turns the bot-tick tail (Release p99 6.2ms /
-        // max 17.1ms, all strategy walks) into a flat O(budget) cost.
         BotTracewalk.ResetTickBudget();
 
-        // Follow bot_neural and the async field bake. Cheap: an early-out compare unless something changed.
+        // Apply menu and console edits on the simulation thread before attaching this tick's locomotors.
+        _world.SyncBotPolicyIfChanged();
         SyncNeuralLocomotors();
 
         // (a) intermission (bot.qc:691-702): after the match ends bots STAY unless every human left — then all
@@ -313,7 +361,7 @@ public sealed class BotPopulation
         {
             // A host expecting bots can spend the wait binding one static item
             // per tick. Allow dropped map items to settle before caching them.
-            if (time >= 0.5f && !_itemPrewarmDone)
+            if (!TrainingMode && time >= 0.5f && !_itemPrewarmDone)
                 PrewarmItemGoals(1);
             _currentBots = -1;
             return;
@@ -346,7 +394,7 @@ public sealed class BotPopulation
 
         // (e) autoskill (bot.qc:741-747): every 5 s, if skill_auto is set, retune the `skill` cvar toward the
         // best human's recent frag rate (the cvar resync above then writes it onto every bot next frame).
-        if (time > _autoskillNextThink)
+        if (!TrainingMode && time > _autoskillNextThink)
         {
             float a = Cvars.Float("skill_auto");
             if (a != 0f)
@@ -364,13 +412,15 @@ public sealed class BotPopulation
 
         // (g) Late bot adds still load on demand. Hosts with a configured
         // roster already loaded the same graph before starting simulation.
-        if (!_waypointsLoaded && _currentBots > 0)
-            EnsureWaypointNetwork();
-        if (!_itemPrewarmDone)
-            PrewarmItemGoals(3);
+        if (!TrainingMode)
+        {
+            if (!_waypointsLoaded && _currentBots > 0)
+                EnsureWaypointNetwork();
+            if (!_itemPrewarmDone && Neural?.Field is null)
+                PrewarmItemGoals(3);
+        }
 
-        // (h) strategy token rotation (bot.qc:786-813): when the token was consumed, pass it to the next bot
-        // WITHOUT a current goal (skipping dead bots); if none qualifies, simply the next one.
+        // (h) Fair round-robin, including neural repeat ticks.
         RotateStrategyToken();
 
         // (i) warmup auto-ready (QC bot_think:153-157): a spawned bot readies up once per warmup stage.
@@ -393,7 +443,7 @@ public sealed class BotPopulation
         // bot_ai_dangerdetectioninterval (0.25 s) recompute each waypoint's static .dmg danger bias from the
         // g_bot_dodge hazard list (in-flight rockets, turret beams). FindPath folds Waypoint.Danger into the A*
         // cost so bots route AROUND hazards, complementing the per-frame havocbot_checkdanger brake in BotBrain.
-        if (Network is not null && time >= _nextDangerTime)
+        if (!TrainingMode && Network is not null && time >= _nextDangerTime)
         {
             using var _dangerScope = Prof.Sample("bots.danger");
             float interval = Cvars.FloatOr("bot_ai_dangerdetectioninterval", 0.25f);
@@ -416,14 +466,30 @@ public sealed class BotPopulation
     /// </summary>
     public IMovementInput InputFor(Player p, float dt)
     {
-        if (!_byPlayer.TryGetValue(p, out BotBrain? brain))
+        BotBrain? brain;
+        if (p.BotBrainSlot is BotBrain cachedBrain && ReferenceEquals(cachedBrain.OwnerPopulation, this))
+        {
+            brain = cachedBrain;
+        }
+        else if (_byPlayer.TryGetValue(p, out brain))
+        {
+            brain.OwnerPopulation = this;
+            p.BotBrainSlot = brain;
+        }
+        else
         {
             if (ZeroInput.FrameTime != _world.Simulation.TickSeconds)  // follow the live tick (sys_ticrate)
                 ZeroInput = new MovementInput { FrameTime = _world.Simulation.TickSeconds };
             return ZeroInput;
         }
-        if (!_tickInputs.TryGetValue(p, out TickInput? cache))
-            _tickInputs[p] = cache = new TickInput();
+
+        if (brain.TickInputCache is not TickInput cache)
+        {
+            if (!_tickInputs.TryGetValue(p, out TickInput? existing))
+                _tickInputs[p] = existing = new TickInput();
+            cache = existing;
+            brain.TickInputCache = cache;
+        }
         float now = _world.Time;
         if (cache.Time != now)
         {
@@ -443,16 +509,19 @@ public sealed class BotPopulation
     /// excess). Returns false on a spawn failure (server full), arming the 10s backoff.</summary>
     private bool FixCount(float time, bool multiplePerFrame = false)
     {
-        int activeRealPlayers = 0, realPlayers = 0;
+        int activeRealPlayers = 0, realPlayers = 0, watchOnly = 0;
         // QC MUTATOR_HOOKFUNCTION(lms, Bot_FixCount, CBC_ORDER_EXCLUSIVE) (sv_lms.qc:693): LMS overrides the
         // active-real-player count so that eliminated (out-of-game) players no longer keep a bot slot filled —
         // only INGAME real clients count as activerealplayers. Mirror that by checking OutOfGame on LmsState.
         bool lmsActive = _world.GameType is VortexArena.Common.Gameplay.LastManStanding;
         VortexArena.Common.Gameplay.LastManStanding? lms =
             lmsActive ? (VortexArena.Common.Gameplay.LastManStanding)_world.GameType! : null;
-        foreach (ClientManager.ClientInfo c in _world.Clients.Clients)
+        IReadOnlyList<ClientManager.ClientInfo> clientList = _world.Clients.Clients;
+        for (int i = 0, n = clientList.Count; i < n; i++)
         {
+            ClientManager.ClientInfo c = clientList[i];
             if (c.IsBot) continue;
+            if (!c.TakesSeat) watchOnly++;
             realPlayers++;
             if (!c.Player.IsObserver)
             {
@@ -475,7 +544,10 @@ public sealed class BotPopulation
             // QC bot_fixcount calls GetPlayerLimit() (server/client.qc:2154) — the SAME function the human join
             // gate uses, so duel's 1v1 cap, g_maxplayers and the slot count can't disagree between the two.
             playerLimit: _world.GetPlayerLimit(),
-            maxClients: MaxClients,
+            // [T80] Watch-only spectators still count as "humans around" (realPlayers: the fill keeps running for
+            // them, as for any QC spectator), but they connected through their own reserve rather than a seat, so
+            // the slot ceiling grows by exactly them and they never displace a bot's slot.
+            maxClients: MaxClients + watchOnly,
             currentBots: _currentBots,
             time: time,
             botJoinEmpty: Cvars.Bool("bot_join_empty"),
@@ -615,7 +687,7 @@ public sealed class BotPopulation
         (string botName, string model, string skin, int forcedTeam, int color, BotSkills skills)
             = string.IsNullOrWhiteSpace(name)
                 ? PickNameAndModel()
-                : (name!, "", "", 0, -1, default(BotSkills));
+                : (name!, ModelPath(RosterModel(name!)), "", 0, -1, default(BotSkills));
 
         ClientManager.ClientInfo info;
         using (Prof.Sample("bots.connect"))
@@ -732,7 +804,6 @@ public sealed class BotPopulation
             StrategyTokenHeld = false,                  // the population hands the token around
             MovementHold = MovementHeld,
         };
-        brain.OnStrategyTokenUsed = () => _tokenTaken = true;
         // QC bot_waypoint_queue_owner (navigation.qc:1925-1932): one server-wide unstuck scan at a time, so a
         // room full of wedged bots costs one reachability sweep rather than N.
         brain.TryOwnUnstuckQueueHook = b =>
@@ -749,6 +820,8 @@ public sealed class BotPopulation
             if (ReferenceEquals(_unstuckQueueOwner, b))
                 _unstuckQueueOwner = null;
         };
+        brain.OwnerPopulation = this;
+        p.BotBrainSlot = brain;
         _brains.Add(brain);
         _byPlayer[p] = brain;
         if (_currentBots >= 0)
@@ -761,6 +834,10 @@ public sealed class BotPopulation
     {
         if (_byPlayer.Remove(p, out BotBrain? brain))
         {
+            if (ReferenceEquals(p.BotBrainSlot, brain))
+                p.BotBrainSlot = null;
+            brain.OwnerPopulation = null;
+            brain.TickInputCache = null;
             int idx = _brains.IndexOf(brain);
             if (idx >= 0)
             {
@@ -781,8 +858,14 @@ public sealed class BotPopulation
 
     /// <summary>GameWorld's spawn hook for bots: re-apply the bots.txt model after every (re)spawn —
     /// PutPlayerInServer stamps sv_defaultplayermodel each time (QC FixPlayermodel honors the client's
-    /// playermodel cvar, which for a QC bot carries the bots.txt pick).</summary>
-    public void OnBotSpawned(Player p) => ApplyPreferredModel(p);
+    /// playermodel cvar, which for a QC bot carries the bots.txt pick) — and reset per-life neural state
+    /// (including GRU hidden state) on respawn.</summary>
+    public void OnBotSpawned(Player p)
+    {
+        ApplyPreferredModel(p);
+        if (BrainOf(p) is { } brain)
+            brain.ResetForNewEpisode(_world.Time, clearSuspension: false);
+    }
 
     /// <summary>QC bot_think's movement holds: the pre-match countdown + the campaign "wait for the player".</summary>
     private bool MovementHeld()
@@ -818,40 +901,46 @@ public sealed class BotPopulation
     // strategy token (QC bot.qc:786-813)
     // =============================================================================================
 
+    /// <summary>
+    /// Wave 7 F8: when set alongside <see cref="TrainingMode"/>, rotate HavocBot strategy tokens across
+    /// registered bots (enabling live-role CTF objective evaluation without FixCount roster churn).
+    /// </summary>
+    public bool ObjectiveStrategyTokens;
+
+    // Share a broad phase across decisions this tick. The narrow phase still uses
+    // each bot's position, team, velocity and turret line of sight.
+    private readonly List<Entity> _threats = new(64);
+    private float _threatTime = float.NaN;
+    internal IReadOnlyList<Entity> LiveThreats()
+    {
+        if (_threatTime == _world.Time) return _threats;
+        _threatTime = _world.Time;
+        _threats.Clear();
+        var all = Api.Entities.All;
+        if (all is null) return _threats;
+        for (int i = 0; i < all.Count; ++i)
+        {
+            var e = all[i];
+            if (!e.IsFreed && (e.BotDodge || e.ClassName.StartsWith("turret_", StringComparison.Ordinal)))
+                _threats.Add(e);
+        }
+        return _threats;
+    }
+
     private void RotateStrategyToken()
     {
-        if (_brains.Count == 0)
-            return;
-        if (_tokenTaken)
+        // One opportunity per sim tick, even for a missing/suspended client.
+        // No priority for the goal-less: a permanently blocked peer cannot monopolise it.
+        int n = _brains.Count;
+        for (int step = 1; step <= n; ++step)
         {
-            _tokenTaken = false;
-            // QC bot_relinkplayerlist (bot.qc:437) builds bot_list EXCLUDING IS_OBSERVER || bot_ispaused, and the
-            // token (bot.qc:786-813) only ever walks bot_list — so an observer can never hold the token. Mirror
-            // that: the candidate set is non-observer bots only. Pass 1 picks the first non-observer WITHOUT a
-            // goal (skipping dead, per the QC break condition); pass 2 ("simply the next one") falls to the next
-            // non-observer. If every bot is an observer (bot_list == NULL), the token can't rotate — leave it put.
-            int n = _brains.Count;
-            int next = -1;
-            for (int step = 0; step < n; step++)
-            {
-                int idx = (_tokenIndex + 1 + step) % n;
-                BotBrain b = _brains[idx];
-                if (b.Bot.IsObserver) continue;               // not in bot_list
-                // QC bot.qc:800 skips a FROZEN bot when handing out the token — it runs no role, so giving it
-                // the token wastes the hold and starves the live bots' re-rating cadence.
-                if (BotBrain.IsFrozen(b.Bot)) continue;
-                if (next < 0) next = idx;                      // pass 2 fallback: first non-observer
-                if (!b.Bot.IsDead && !b.Nav.HasGoal)          // pass 1: first goal-less (skip dead)
-                {
-                    next = idx;
-                    break;
-                }
-            }
-            if (next >= 0)
-                _tokenIndex = next;
+            int idx = (_tokenIndex + step) % n;
+            var bot = _brains[idx].Bot;
+            if (bot.IsObserver || bot.IsDead || BotBrain.IsFrozen(bot)) continue;
+            _tokenIndex = idx;
+            break;
         }
-        for (int i = 0; i < _brains.Count; i++)
-            _brains[i].StrategyTokenHeld = i == _tokenIndex;
+        for (int i = 0; i < n; ++i) _brains[i].StrategyTokenHeld = i == _tokenIndex;
     }
 
     // =============================================================================================
@@ -988,8 +1077,20 @@ public sealed class BotPopulation
         if (color < 0)
             color = _nameRng.Next(15) * 16 + _nameRng.Next(15);
 
-        string modelPath = string.IsNullOrEmpty(model) ? "" : $"models/player/{model}.iqm"; // QC appends .iqm
-        return (name, modelPath, skin, forcedTeam, color, skills);
+        return (name, ModelPath(model), skin, forcedTeam, color, skills);
+    }
+
+    /// <summary>The model file a bots.txt cell names (QC appends .iqm): <c>erebus</c>, or <c>forge/vesper</c> for a
+    /// built-in Player Forge character.</summary>
+    private static string ModelPath(string model) =>
+        string.IsNullOrEmpty(model) ? "" : $"models/player/{model}.iqm";
+
+    /// <summary>The character of a bot that bots.txt does not dress: always the same one for the same name.</summary>
+    private static string RosterModel(string name)
+    {
+        int sum = 0;
+        foreach (char c in name) sum += c;
+        return "forge/" + ForgeModels.BotSlugs[sum % ForgeModels.BotSlugs.Count];
     }
 
     private readonly Random _nameRng = new(12345);
@@ -1010,7 +1111,7 @@ public sealed class BotPopulation
         foreach (BotRow row in _botRows)
         {
             if (string.IsNullOrEmpty(row.Model)) continue;
-            string path = $"models/player/{row.Model}.iqm";   // QC appends .iqm (matches PickNameAndModel)
+            string path = ModelPath(row.Model);
             if (seen.Add(path)) models.Add(path);
         }
         return models;
@@ -1071,8 +1172,9 @@ public sealed class BotPopulation
         if (rows.Count == 0)
         {
             // no bots.txt mounted: the old built-in table (kept so a bare test floor still names its bots).
-            foreach (string n in new[] { "Hellfire", "Toxic", "Scorcher", "Discbot", "Nexus", "Eureka", "Sensible", "Mystery" })
-                rows.Add(new BotRow(n, "", "", 0, -1, default));
+            string[] names = ["Hellfire", "Toxic", "Scorcher", "Discbot", "Nexus", "Eureka", "Sensible", "Mystery"];
+            for (int i = 0; i < names.Length; i++)
+                rows.Add(new BotRow(names[i], "forge/" + ForgeModels.BotSlugs[i], "", 0, -1, default));
         }
         return rows;
     }
@@ -1090,7 +1192,7 @@ public sealed class BotPopulation
     /// <summary>QC READSKILL(f, w, r) (bot.qc:266-272) for a present cell: <c>stof(argv(prio)) * w</c>. A blank
     /// cell returns 0 (the carried columns both have stock reward factor r = 0, so absent → 0; the random
     /// per-bot variance of the r&gt;0 columns is the documented single-knob skill.modifiers divergence).</summary>
-    private static float ReadSkillColumn(string[] f, int idx, float weight, float randomReward)
+    private float ReadSkillColumn(string[] f, int idx, float weight, float randomReward)
     {
         string s = idx < f.Length ? f[idx].Trim() : "";
         if (s.Length > 0
@@ -1106,7 +1208,7 @@ public sealed class BotPopulation
     }
 
     /// <summary>RNG for the READSKILL random-variance columns (QC <c>random()</c> during bot_setnameandstuff).</summary>
-    private static readonly System.Random _skillRng = new();
+    private System.Random _skillRng = new();
 
 #if VA_BOTPLAYER
     // =============================================================================================

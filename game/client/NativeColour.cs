@@ -83,7 +83,11 @@ public static class NativeColour
     public static void Frame(double delta, Node? world = null)
     {
         // Entity-specific DarkPlaces materials can use this clock in either colour mode.
-        s_clock += delta;
+        // [T65] Under a video capture it is the capture's shader clock instead (frames since the seek / fps): the
+        // running sum counted every frame since this world first processed, which differs between two renders.
+        s_clock = VortexArena.Game.VideoCaptureHook.Active
+            ? VortexArena.Game.VideoCaptureHook.ShaderSeconds
+            : s_clock + delta;
         RenderingServer.GlobalShaderParameterSet(DpSurfaceShader.TimeUniform, (float)s_clock);
         if (!Enabled) return;
         if (!s_sunChecked && world is not null && world.IsInsideTree())

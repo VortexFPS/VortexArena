@@ -146,6 +146,7 @@ public sealed partial class DecorRenderer : Node3D
     private SavedSunState? _savedSun;
     private uint? _sceneSunLayers;
     private bool _atmosphereApplied;
+    private bool _atmosphereDeferred;
     public bool ControlsSceneLighting => _atmosphereApplied && !_lightingConfig.PreserveOriginalMapLights;
     private bool _solidDiagnosticBuilt;
 
@@ -176,6 +177,9 @@ public sealed partial class DecorRenderer : Node3D
     /// <summary>Every live <see cref="EditorDecorShader"/> material managed by this renderer (pieces + surfaces).</summary>
     public IReadOnlyList<ShaderMaterial> ActiveMaterials => _activeMaterials;
 
+    /// <summary>True when a decorated theme is actively rendered and owns the scene sky and fog.</summary>
+    internal bool OwnsThemeAtmosphere => _compareState.UsesThemeAtmosphere && _solution is not null;
+
     /// <summary>Raised whenever <see cref="SetCompareMode"/> or <see cref="SetSplitWipeX"/> updates compare state.</summary>
     public event Action<DecorCompareMode, float>? CompareStateChanged;
 
@@ -195,6 +199,14 @@ public sealed partial class DecorRenderer : Node3D
         CancelBuild();
         _picture.Shading?.Cancel();
         RestoreAtmosphere();
+        Sky? preservedSky = _savedEnv?.Sky;
+        Sky? liveSky = _targetEnv is not null && GodotObject.IsInstanceValid(_targetEnv) ? _targetEnv.Sky : null;
+        foreach (Sky? sky in _skyCache.Values)
+            if (sky is not null && !ReferenceEquals(sky, preservedSky) && !ReferenceEquals(sky, liveSky))
+                SkyboxLoader.DisposeSky(sky);
+        _skyCache.Clear();
+        Discard(_picture, keep: null);
+        _picture = new Picture();
         VmapMapBuilder.ShowCoveredFaces(true);
     }
 
@@ -208,6 +220,7 @@ public sealed partial class DecorRenderer : Node3D
     /// </summary>
     public void BindSceneAtmosphere(Godot.Environment? worldEnvironment, DirectionalLight3D? sceneSun = null)
     {
+        _atmosphereDeferred = false;
         if (!ReferenceEquals(_targetEnv, worldEnvironment) || !ReferenceEquals(_targetSun, sceneSun))
             RestoreAtmosphere();
 
@@ -233,9 +246,11 @@ public sealed partial class DecorRenderer : Node3D
         int maxDynamicPreviewLights = DecorLightingPreviewConfig.DefaultMaxDynamicPreviewLights,
         IReadOnlySet<int>? authoredLightRoomIds = null,
         float previewBrightnessScale = 1f,
-        VmapBakedCache? baked = null)
+        VmapBakedCache? baked = null,
+        float unlitAmbientFloor = 0f)
         => ApplySolution(solution, null, doc, assets, worldEnvironment, sceneSun, keepCustomLights,
-            maxDynamicPreviewLights, authoredLightRoomIds, previewBrightnessScale, baked);
+            maxDynamicPreviewLights, authoredLightRoomIds, previewBrightnessScale, baked,
+            unlitAmbientFloor: unlitAmbientFloor);
 
     /// <param name="prepared">Work already done for this solution, or null to do it here and now.</param>
     /// <param name="overFrames">Keep the present picture and build this one out of sight, a little each time
@@ -253,13 +268,16 @@ public sealed partial class DecorRenderer : Node3D
         float previewBrightnessScale = 1f,
         VmapBakedCache? baked = null,
         bool overFrames = false,
-        bool editable = false)
+        bool editable = false,
+        bool deferAtmosphere = false,
+        float unlitAmbientFloor = 0f)
     {
         EnsureContainerNodes();
 
+        _atmosphereDeferred = deferAtmosphere && worldEnvironment is null && sceneSun is null;
         if (worldEnvironment is not null || sceneSun is not null)
             BindSceneAtmosphere(worldEnvironment ?? _targetEnv, sceneSun ?? _targetSun);
-        else
+        else if (!_atmosphereDeferred)
             TryAutoDiscoverAtmosphere();
 
         var lighting = MapLighting.Read(doc);
@@ -274,6 +292,8 @@ public sealed partial class DecorRenderer : Node3D
         bool enhanced = lighting.Path == LightingPath.Enhanced;
         if (enhanced)
             maxDynamicPreviewLights = keepCustomLights ? 0 : Math.Min(maxDynamicPreviewLights, lighting.Lights);
+        else
+            maxDynamicPreviewLights = DecorRoomLight.ResolveLegacyDynamicLightBudget(maxDynamicPreviewLights, editable);
         Func<DecorSolution, DecorLightingPreviewConfig> lightingFor = shown => DecorLightingPreviewConfig.Build(
             shown,
             keepCustomLights: keepCustomLights,
@@ -288,6 +308,9 @@ public sealed partial class DecorRenderer : Node3D
             surroundings && !prepared.HasSurroundings)
             prepared = Prepared.Build(solution, doc, lighting, surroundings, baked);
 
+        float clampedUnlitFloor = float.IsFinite(unlitAmbientFloor) && unlitAmbientFloor > 0f
+            ? Math.Clamp(unlitAmbientFloor, 0f, 1.5f)
+            : 0f;
         var next = new Picture
         {
             Solution = solution,
@@ -295,6 +318,7 @@ public sealed partial class DecorRenderer : Node3D
             Assets = assets,
             MapLighting = lighting,
             Editable = editable,
+            UnlitAmbientFloor = clampedUnlitFloor,
             LightingConfig = config,
             LightingFor = lightingFor,
             Prepared = prepared,
@@ -367,21 +391,141 @@ public sealed partial class DecorRenderer : Node3D
                 ShowSurroundings(prepared);
             yield return true;
         }
-        foreach (var mat in _surfaceMaterials) LightSurface(mat);
+        int foldedBaked = 0;
+        foreach (var mat in _surfaceMaterials)
+            if (LightSurface(mat)) foldedBaked++;
+        if (Enhanced && MirrorsRooms(_mapLighting) && !_editable && foldedBaked > 0)
+            GD.Print($"[MapLighting] baked-only shading folded on {foldedBaked}/{_surfaceMaterials.Count} Balanced materials");
         if (skins.Length > 0) BuildContactShadows();
         // Every switch of a material is set now, so it can get the shader for exactly those.
+        List<(ShaderMaterial Mat, bool IsSurface)>? newExactShaders = null;
         if (_compareState.ActiveMode == DecorCompareMode.Decorated)
             using (LoadTimeline.Phase("decor.shaders"))
                 for (int i = 0; i < _activeMaterials.Count; i++)
                 {
                     int known = EditorDecorShader.ExactCount;
-                    EditorDecorShader.ApplyDiagnosticOverlay(_activeMaterials[i], EditorDecorOverlayMode.None, Colors.White,
+                    ShaderMaterial mat = _activeMaterials[i];
+                    EditorDecorShader.ApplyDiagnosticOverlay(mat, EditorDecorOverlayMode.None, Colors.White,
                         _cutawayEnabled, _cutawayYMax);
-                    if (EditorDecorShader.ExactCount != known) yield return true;
+                    if (EditorDecorShader.ExactCount != known)
+                    {
+                        if (overFrames && DisplayServer.GetName() != "headless")
+                            (newExactShaders ??= new()).Add((mat, _surfaceMaterials.Contains(mat)));
+                        yield return true;
+                    }
                 }
         GD.Print($"[Decor] {_activeMaterials.Count} materials, {EditorDecorShader.ExactCount} shaders");
+        if (newExactShaders is { Count: > 0 } && IsInsideTree())
+        {
+            // Specialized ExactShaders were just created while _piecesRoot/_surfacesRoot are hidden, so Godot
+            // would otherwise compile all of them synchronously on the single ShowBuilt() frame (>=4 s stall).
+            // Warm them 1 per frame through an offscreen shared-World3D GpuWarmPass before unhiding the picture.
+            var warmExact = BuildExactShaderWarmupNodes(newExactShaders);
+            if (warmExact.Count > 0)
+            {
+                bool warmDone = false;
+                if (Enhanced)
+                    Client.GpuWarmPass.TagEditorPostFxWarmNodes(warmExact);
+                Client.GpuWarmPass pass = Client.GpuWarmPass.WarmNodes(
+                    this,
+                    warmExact,
+                    () =>
+                    {
+                        if (warmDone) return;
+                        warmDone = true;
+                        FreeExactWarmupNodes(warmExact);
+                    },
+                    warmEditorPostProcess: false,
+                    allowLiveSceneMutation: false,
+                    maxNodesPerFrame: 1);
+                try
+                {
+                    while (!warmDone && GodotObject.IsInstanceValid(pass))
+                        yield return false;
+                }
+                finally
+                {
+                    if (!warmDone)
+                    {
+                        warmDone = true;
+                        if (GodotObject.IsInstanceValid(pass))
+                            pass.QueueFree();
+                        FreeExactWarmupNodes(warmExact);
+                    }
+                }
+            }
+        }
         if (_compareState.UsesThemeAtmosphere) SkyOf(_lightingConfig);
         yield return true;
+    }
+
+    private static readonly StringName ParamFloorPlan = "floor_plan";
+    private static readonly StringName ParamSurfaceLevels = "surface_levels";
+    private static readonly StringName ParamSurfaceAttributes = "surface_attributes";
+
+    private static List<Node3D> BuildExactShaderWarmupNodes(List<(ShaderMaterial Mat, bool IsSurface)> entries)
+    {
+        var nodes = new List<Node3D>(entries.Count);
+        ArrayMesh? kitTri = null;
+        ArrayMesh? skinTri = null;
+        ArrayMesh? skinPlanTri = null;
+        ArrayMesh? skinAttrPlanTri = null;
+        for (int i = 0; i < entries.Count; i++)
+        {
+            var (mat, isSurface) = entries[i];
+            if (!GodotObject.IsInstanceValid(mat))
+                continue;
+            ArrayMesh mesh;
+            if (!isSurface)
+            {
+                mesh = kitTri ??= BuildWarmupTriangle(withNormal: true, withUv: true, withUv2: true, withColor: true, withPlan: false);
+            }
+            else
+            {
+                bool hasPlan = mat.GetShaderParameter(ParamFloorPlan).AsBool()
+                    || mat.GetShaderParameter(ParamSurfaceLevels).AsBool();
+                bool hasAttr = mat.GetShaderParameter(ParamSurfaceAttributes).AsBool();
+                mesh = (hasPlan, hasAttr) switch
+                {
+                    (true, true) => skinAttrPlanTri ??= BuildWarmupTriangle(withNormal: true, withUv: true, withUv2: true, withColor: true, withPlan: true),
+                    (true, false) => skinPlanTri ??= BuildWarmupTriangle(withNormal: true, withUv: true, withUv2: true, withColor: false, withPlan: true),
+                    (false, true) => kitTri ??= BuildWarmupTriangle(withNormal: true, withUv: true, withUv2: true, withColor: true, withPlan: false),
+                    _ => skinTri ??= BuildWarmupTriangle(withNormal: true, withUv: true, withUv2: true, withColor: false, withPlan: false),
+                };
+            }
+            nodes.Add(new MeshInstance3D
+            {
+                Name = $"WarmExactDecor_{i}",
+                Mesh = mesh,
+                MaterialOverride = mat,
+                CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,
+                GIMode = GeometryInstance3D.GIModeEnum.Disabled,
+                Layers = EditorLighting.WorldLayerMask,
+            });
+        }
+        return nodes;
+    }
+
+    private static void FreeExactWarmupNodes(List<Node3D> nodes)
+    {
+        var meshes = new HashSet<Mesh>();
+        for (int i = 0; i < nodes.Count; i++)
+        {
+            if (!GodotObject.IsInstanceValid(nodes[i]))
+                continue;
+            if (nodes[i].GetParent() is { } parent)
+                parent.RemoveChild(nodes[i]);
+            if (nodes[i] is MeshInstance3D mi)
+            {
+                if (mi.Mesh is { } m) meshes.Add(m);
+                mi.Mesh = null;
+                mi.MaterialOverride = null;
+            }
+            nodes[i].QueueFree();
+        }
+        foreach (Mesh m in meshes)
+            if (GodotObject.IsInstanceValid(m))
+                m.Dispose();
     }
 
     /// <summary>Whether a map with these settings mirrors its rooms in what shines. Fast does not.</summary>
@@ -456,6 +600,11 @@ public sealed partial class DecorRenderer : Node3D
         var litMat = new ShaderMaterial { Shader = EditorDecorShader.LitInstance };
         var doubleLitMat = new ShaderMaterial { Shader = EditorDecorShader.DoubleSidedLitInstance };
         var glassMat = new ShaderMaterial { Shader = EditorDecorShader.TranslucentGlassInstance };
+        var noiseVol = EditorDecorShader.NoiseVolume;
+        fixedLitMat.SetShaderParameter(EditorDecorShader.NoiseVolParam, noiseVol);
+        litMat.SetShaderParameter(EditorDecorShader.NoiseVolParam, noiseVol);
+        doubleLitMat.SetShaderParameter(EditorDecorShader.NoiseVolParam, noiseVol);
+        glassMat.SetShaderParameter(EditorDecorShader.NoiseVolParam, noiseVol);
         var cutoutShadowMat = new ShaderMaterial { Shader = EditorDecorShader.CutoutShadowInstance };
         var contactMat = new ShaderMaterial { Shader = ContactShadowShader, RenderPriority = -127 };
         var scatterMat = new ShaderMaterial { Shader = ScatterShadowShader };
@@ -526,6 +675,7 @@ public sealed partial class DecorRenderer : Node3D
     public void Clear()
     {
         CancelBuild();
+        _atmosphereDeferred = false;
         RestoreAtmosphere();
         Vmap.VmapLiquids.Style(null, Vector3.Zero, Vector3.Zero);
         VmapMapBuilder.StyleMetal(Vector3.Zero);
@@ -862,12 +1012,12 @@ public sealed partial class DecorRenderer : Node3D
                         vertSum += items[cursor].Mesh.Points.Length;
                         cursor++;
                     }
-                    BuildMergedGroup(gk.RoomScope, items, start, cursor - start, drawIndex++);
+                    BuildMergedGroup(gk.RoomScope, gk.Sunlit, gk.Cx, gk.Cy, gk.Cz, items, start, cursor - start, drawIndex++);
                     yield return true;
                 }
             }
 
-            void BuildMergedGroup(int roomScope, List<ResolvedKitBatch> items, int offset, int count, int idx)
+            void BuildMergedGroup(int roomScope, bool groupSunlit, int cellX, int cellY, int cellZ, List<ResolvedKitBatch> items, int offset, int count, int idx)
             {
                 ResolvedKitBatch first = items[offset];
                 if (!_rooms.TryGetValue(roomScope, out RoomKit? kit))
@@ -885,12 +1035,19 @@ public sealed partial class DecorRenderer : Node3D
                         : () => ContentKeys.Join(Enumerable.Range(offset, count).Select(k => keys[items[k].Mesh]));
                 ArrayMesh arrayMesh = Reuse(reuseKey, () => UploadMergedKitMeshes(items, offset, count));
 
-                if (!_kitMaterials.TryGetValue(first.MaterialKey, out ShaderMaterial? material))
+                var kitMatKey = (first.MaterialKey, groupSunlit, cellX, cellY, cellZ);
+                if (!_kitMaterials.TryGetValue(kitMatKey, out ShaderMaterial? material))
                 {
                     material = CreateBatchMaterialFromResolved(first);
-                    _kitMaterials[first.MaterialKey] = material;
+                    _kitMaterials[kitMatKey] = material;
                     _activeMaterials.Add(material);
                     if (!first.Batch.IsGlass) _surfaceMaterials.Add(material);
+                }
+                if (!first.Batch.IsGlass)
+                {
+                    if (groupSunlit) _picture.SunlitMaterials.Add(material);
+                    for (int k = 0; k < count; k++)
+                        RecordMaterialBounds(material, items[offset + k].Batch.BoundsMinQuake, items[offset + k].Batch.BoundsMaxQuake);
                 }
                 if (_editable && !kit.Materials.Contains(material))
                     kit.Materials.Add(material);
@@ -914,9 +1071,10 @@ public sealed partial class DecorRenderer : Node3D
                     CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,
                     GIMode = GeometryInstance3D.GIModeEnum.Disabled,
                 };
+                if (Enhanced || !_editable)
+                    instance.Layers = EditorLighting.WorldLayerMask;
                 if (Enhanced)
                 {
-                    instance.Layers = EditorLighting.WorldLayerMask;
                     var (sVerts, sNorms, sIdx) = CombineSunlitShape(items, offset, count);
                     _picture.Sunlit.Add(new(instance, sVerts, sNorms, sIdx, sways || first.Batch.IsSoft || first.Batch.IsGlass));
                 }
@@ -1218,6 +1376,8 @@ public sealed partial class DecorRenderer : Node3D
         }
         if (batch.IsGlass)
             mat.SetShaderParameter(EditorDecorShader.GlassAlphaParam, 0.62f);
+        else if (_unlitAmbientFloor > 0f)
+            mat.SetShaderParameter(EditorDecorShader.UnlitAmbientFloorParam, _unlitAmbientFloor);
 
         return mat;
     }
@@ -1329,6 +1489,8 @@ public sealed partial class DecorRenderer : Node3D
                 mat.SetShaderParameter(EditorDecorShader.LightingTexParam, lighting);
             RegisterMaterial(batch.Runs, mat);
             _surfaceMaterials.Add(mat);
+            if (batch.Sunlit) _picture.SunlitMaterials.Add(mat);
+            RecordMaterialBounds(mat, batch.Skin.VerticesQuake);
             if (batch.Skin.SurfaceAttributes.Count != 0) mat.SetShaderParameter("surface_attributes",true);
             if (returns.Length != 0 && surface.Finish.Material != DecorMaterialSet.None)
                 BindPortalPaint(mat, batch.Skin, returns);
@@ -1351,13 +1513,33 @@ public sealed partial class DecorRenderer : Node3D
                 CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,
                 GIMode = GeometryInstance3D.GIModeEnum.Disabled,
             };
-            if (Enhanced)
-            {
+            if (Enhanced || !_editable)
                 inst.Layers = EditorLighting.WorldLayerMask;
+            if (Enhanced)
                 _picture.Sunlit.Add(new(inst, batch.Skin.VerticesQuake, batch.Skin.NormalsQuake, batch.Skin.Indices, false));
-            }
             _surfacesRoot!.AddChild(inst);
         }
+    }
+
+    private void RecordMaterialBounds(ShaderMaterial mat, NVec3 lo, NVec3 hi)
+    {
+        if (_materialBounds.TryGetValue(mat, out var bounds))
+            _materialBounds[mat] = (NVec3.Min(bounds.Min, lo), NVec3.Max(bounds.Max, hi));
+        else
+            _materialBounds[mat] = (lo, hi);
+    }
+
+    private void RecordMaterialBounds(ShaderMaterial mat, IReadOnlyList<NVec3> quakeVerts)
+    {
+        if (quakeVerts.Count == 0) return;
+        NVec3 lo = new(float.MaxValue), hi = new(float.MinValue);
+        for (int i = 0; i < quakeVerts.Count; i++)
+        {
+            NVec3 v = quakeVerts[i];
+            lo = NVec3.Min(lo, v);
+            hi = NVec3.Max(hi, v);
+        }
+        RecordMaterialBounds(mat, lo, hi);
     }
 
     private void RegisterMaterial(DecorSolvedSurface[] runs, ShaderMaterial mat)
@@ -1460,6 +1642,8 @@ public sealed partial class DecorRenderer : Node3D
             useTriplanarOverlays: true,
             useWorldMask: blendMaskTex is null);
         SetIndirectLight(mat);
+        if (_unlitAmbientFloor > 0f)
+            mat.SetShaderParameter(EditorDecorShader.UnlitAmbientFloorParam, _unlitAmbientFloor);
         var finish = surface.Finish;
         int natural = finish.Detail <= 0 || alphaCutoff > 0 ? 0 : finish.Material switch
         {
@@ -1548,12 +1732,15 @@ public sealed partial class DecorRenderer : Node3D
 
     private void BuildDynamicPreviewLights(DecorLightingPreviewConfig config, IReadOnlyList<DecorSkinBatch> skins)
     {
+        _picture.WorldLiveLights.Clear();
         IReadOnlyList<DecorPreviewLight> previewLights = config.DynamicPreviewLights;
         // NativeColour and r_shadows own the scene's Sun. They can hide or reorient
         // it after level load. The theme needs a stable light in its own compare group.
         bool directSun = Enhanced && config.HasSun && !config.PreserveOriginalMapLights && _mapLighting.Shadows > 0;
+        _picture.DirectSun = directSun;
         if (directSun)
         {
+            Client.ShadowSettings.EnsureDirectionalShadowAtlas();
             var sun = new DirectionalLight3D
             {
                 Name = "DecorSun",
@@ -1583,16 +1770,33 @@ public sealed partial class DecorRenderer : Node3D
             previewLights.Count, config.PreserveOriginalMapLights);
         var machinery = _solution is null ? null : DecorRoomLight.Machinery(_solution.Pieces, _mapLighting,
             previewLights.Count, config.PreserveOriginalMapLights);
+        int worldOmniCount = 0;
+        bool legacyRuntime = !Enhanced && !_editable;
         for (int i = 0; i < previewLights.Count; i++)
         {
-            if (i == lastShadow && window is { } cast && ProjectWindow(cast,skins)) continue;
+            if (i == lastShadow && window is { } cast && ProjectWindow(cast, skins, out NVec3 windowDir))
+            {
+                _picture.WorldLiveLights.Add(new(cast.Origin, cast.Radius, windowDir));
+                continue;
+            }
             if (i == lastShadow - (window.HasValue ? 1 : 0) && machinery is { } task && EnhancedShadows.Forward)
             {
                 LightMachinery(task);
+                NVec3 delta = task.Target - task.Origin;
+                NVec3 dir = delta.LengthSquared() > 1e-4f ? NVec3.Normalize(delta) : NVec3.Zero;
+                _picture.WorldLiveLights.Add(new(task.Origin, DecorRoomLight.MachineLightRange(task), dir));
                 continue;
             }
             DecorPreviewLight pl = previewLights[i];
             bool shadow = Enhanced && i < _mapLighting.Shadows;
+            uint cullMask = DecorRoomLight.ResolveDynamicLightCullMask(
+                Enhanced, shadow, _editable, worldOmniCount, EditorLighting.WorldLayers);
+            bool affectsWorld = (cullMask & EditorLighting.WorldLayers) != 0;
+            if (affectsWorld)
+            {
+                worldOmniCount++;
+                _picture.WorldLiveLights.Add(new(pl.PositionQuake, pl.RangeQuake));
+            }
             var omni = new OmniLight3D
             {
                 Name = $"DecorLight_{i}_{pl.SourceKind}",
@@ -1605,13 +1809,13 @@ public sealed partial class DecorRenderer : Node3D
                 // would extinguish a fixture well before the floor beneath it.
                 OmniAttenuation = shadow ? .19f : pl.Attenuation,
                 ShadowEnabled = shadow,
-                LightCullMask = Enhanced && !shadow ? 0xFFFFFu & ~EditorLighting.WorldLayers : 0xFFFFFu,
+                LightCullMask = cullMask,
                 // A lamp set in a ceiling shines away from it. Its own ceiling must not mirror it at a grazing angle.
                 LightSpecular = pl.SourceKind == DecorLightSourceKind.FairnessFill ? 0.05f
                     : (pl.DirectionQuake.Z < -.7f ? .09f : .25f),
                 DistanceFadeEnabled = true,
-                DistanceFadeBegin = 2400f,
-                DistanceFadeLength = 1200f,
+                DistanceFadeBegin = legacyRuntime ? 1200f : 2400f,
+                DistanceFadeLength = legacyRuntime ? 600f : 1200f,
             };
             if (Enhanced && shadow) EnhancedShadows.Local(omni, _mapLighting);
             _lightsRoot!.AddChild(omni);
@@ -1619,6 +1823,8 @@ public sealed partial class DecorRenderer : Node3D
         if (Enhanced)
             GD.Print($"[MapLighting] {previewLights.Count} live theme lights, " +
                 $"{Math.Min(previewLights.Count, _mapLighting.Shadows)} local shadow maps, shadowed sun={directSun}");
+        else if (legacyRuntime)
+            GD.Print($"[MapLighting] {previewLights.Count} live theme lights ({worldOmniCount} world-affecting), legacy lighting");
     }
 
     private static void ConfigureSun(DirectionalLight3D sun, DecorLightingPreviewConfig config)
@@ -1744,7 +1950,10 @@ public sealed partial class DecorRenderer : Node3D
         }
 
         if (_compareState.UsesThemeAtmosphere && _solution is not null)
-            ApplyAtmosphere(_lightingConfig);
+        {
+            if (!_atmosphereDeferred)
+                ApplyAtmosphere(_lightingConfig);
+        }
         else
             RestoreAtmosphere();
     }

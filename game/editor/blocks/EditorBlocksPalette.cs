@@ -74,16 +74,21 @@ public sealed partial class EditorBlocksPalette : Control
         {
             Name = "PaletteCenter",
             MouseFilter = MouseFilterEnum.Ignore,
+            AnchorLeft = 0f,
+            AnchorRight = 1f,
+            AnchorTop = 0f,
+            AnchorBottom = 1f,
         };
-        center.SetAnchorsAndOffsetsPreset(LayoutPreset.FullRect);
         AddChild(center);
 
         _modal = new PanelContainer
         {
             Name = "PaletteModal",
             MouseFilter = MouseFilterEnum.Stop,
+            ClipContents = true,
         };
         center.AddChild(_modal);
+        Resized += FitModalToViewport;
 
         var outer = new VBoxContainer { Name = "Outer", MouseFilter = MouseFilterEnum.Ignore };
         outer.AddThemeConstantOverride(EditorHudStyle.PropSeparation, 8);
@@ -109,7 +114,10 @@ public sealed partial class EditorBlocksPalette : Control
         for (int i = 0; i < tabs.Length; i++)
         {
             BlocksPaletteTab tab = tabs[i].Tab;
-            var btn = new EditorHudButton(tabs[i].Label, compact: true);
+            var btn = new EditorHudButton(tabs[i].Label, compact: true)
+            {
+                Role = EditorButtonRole.UnderlineTab,
+            };
             btn.Pressed += () => SelectTab(tab);
             _tabButtons[i] = btn;
             _tabRow.AddChild(btn);
@@ -118,7 +126,7 @@ public sealed partial class EditorBlocksPalette : Control
         _searchInput = new LineEdit
         {
             Name = "PaletteSearch",
-            PlaceholderText = "Search blocks, pieces, builds…",
+            PlaceholderText = "Search blocks and pieces…",
             ClearButtonEnabled = true,
             CaretBlink = true,
             SizeFlagsHorizontal = SizeFlags.ExpandFill,
@@ -126,7 +134,10 @@ public sealed partial class EditorBlocksPalette : Control
         _searchInput.TextChanged += OnSearchChanged;
         headerRow.AddChild(_searchInput);
 
-        _closeButton = new EditorHudButton("Close", EditorIconId.Close, "E", compact: true);
+        _closeButton = new EditorHudButton("Close", EditorIconId.Close, "E", compact: true)
+        {
+            Role = EditorButtonRole.Ghost,
+        };
         _closeButton.Pressed += Close;
         headerRow.AddChild(_closeButton);
 
@@ -226,10 +237,13 @@ public sealed partial class EditorBlocksPalette : Control
         detailCol.AddThemeConstantOverride(EditorHudStyle.PropSeparation, 8);
         _detailPanel.AddChild(detailCol);
 
-        var previewCenter = new CenterContainer { MouseFilter = MouseFilterEnum.Ignore };
-        detailCol.AddChild(previewCenter);
+        var previewBox = new PanelContainer { Name = "DetailPreviewWell", MouseFilter = MouseFilterEnum.Ignore };
+        detailCol.AddChild(previewBox);
 
-        _detailPreview = new EditorBlockIconTile { TileSize = 72f };
+        var previewCenter = new CenterContainer { MouseFilter = MouseFilterEnum.Ignore };
+        previewBox.AddChild(previewCenter);
+
+        _detailPreview = new EditorBlockIconTile { TileSize = 80f };
         previewCenter.AddChild(_detailPreview);
 
         _detailTitle = new Label { Name = "DetailTitle", Text = "Brick Wall", MouseFilter = MouseFilterEnum.Ignore };
@@ -253,7 +267,7 @@ public sealed partial class EditorBlocksPalette : Control
 
         _assignActiveBtn = new EditorHudButton("Put in Active Slot", EditorIconId.StatusOk, compact: true)
         {
-            IsActive = true,
+            Role = EditorButtonRole.Primary,
         };
         _assignActiveBtn.Pressed += OnAssignActiveClicked;
         detailCol.AddChild(_assignActiveBtn);
@@ -306,6 +320,12 @@ public sealed partial class EditorBlocksPalette : Control
     /// <summary>Raised whenever the palette opens or closes.</summary>
     public event Action<bool>? OpenChanged;
 
+    public override void _Ready()
+    {
+        base._Ready();
+        FitModalToViewport();
+    }
+
     public override void _Draw()
     {
         if (Visible)
@@ -336,6 +356,7 @@ public sealed partial class EditorBlocksPalette : Control
         Visible = true;
         _hoveredSlot = null;
         _searchInput.Text = _state.PaletteSearchQuery;
+        FitModalToViewport();
         RebuildTiles();
         UpdateDetailFromCurrentSelection();
         QueueRedraw();
@@ -766,11 +787,31 @@ public sealed partial class EditorBlocksPalette : Control
         _assignActiveBtn.SetLabel("Stamp Build");
     }
 
+    private void FitModalToViewport()
+    {
+        Vector2 vp = Size.X > 100f && Size.Y > 100f
+            ? Size
+            : (IsInsideTree() && GetViewportRect().Size is { X: > 100f, Y: > 100f } vr ? vr : new Vector2(1280f, 720f));
+
+        float topInset = EditorHudStyle.Px(EditorTopBar.BaseHeight + 10f, _hudScale);
+        float bottomInset = EditorHudStyle.Px(EditorStatusBar.BaseHeight + 84f, _hudScale);
+        if (_modal.GetParent() is Control center)
+        {
+            center.OffsetTop = topInset;
+            center.OffsetBottom = -bottomInset;
+        }
+
+        float availW = MathF.Max(640f, vp.X - EditorHudStyle.Px(48f, _hudScale));
+        float availH = MathF.Max(360f, vp.Y - topInset - bottomInset - EditorHudStyle.Px(16f, _hudScale));
+        float targetW = MathF.Min(availW, EditorHudStyle.Px(1080f, _hudScale));
+        float targetH = MathF.Min(availH, EditorHudStyle.Px(540f, _hudScale));
+        _modal.CustomMinimumSize = new Vector2(targetW, targetH);
+        _tileGrid.Columns = targetW >= EditorHudStyle.Px(980f, _hudScale) ? 6 : 5;
+    }
+
     private void ApplyScaleAndChrome()
     {
-        int modalW = EditorHudStyle.Px(880f, _hudScale);
-        int modalH = EditorHudStyle.Px(540f, _hudScale);
-        _modal.CustomMinimumSize = new Vector2(modalW, modalH);
+        FitModalToViewport();
         _modal.AddThemeStyleboxOverride(EditorHudStyle.PropPanel, EditorHudStyle.MakePanelBox(_hudScale, raised: true, padH: 14f, padV: 12f));
 
         for (int i = 0; i < _tabButtons.Length; i++)
@@ -779,15 +820,34 @@ public sealed partial class EditorBlocksPalette : Control
         _saveBuildButton.HudScale = _hudScale;
         _assignActiveBtn.HudScale = _hudScale;
 
-        int detailW = EditorHudStyle.Px(265f, _hudScale);
+        int detailW = EditorHudStyle.Px(264f, _hudScale);
         _detailPanel.CustomMinimumSize = new Vector2(detailW, 0f);
-        _detailPanel.AddThemeStyleboxOverride(EditorHudStyle.PropPanel, EditorHudStyle.MakePanelBox(_hudScale, raised: false, padH: 10f, padV: 10f));
-        _detailPreview.TileSize = EditorHudStyle.Px(68f, _hudScale);
+        var detailBox = new StyleBoxFlat
+        {
+            BgColor = Colors.Transparent,
+            BorderColor = EditorHudPalette.BorderSoft,
+            BorderWidthLeft = 1,
+            BorderWidthRight = 0,
+            BorderWidthTop = 0,
+            BorderWidthBottom = 0,
+            ContentMarginLeft = EditorHudStyle.Px(14f, _hudScale),
+            ContentMarginRight = EditorHudStyle.Px(2f, _hudScale),
+            ContentMarginTop = 0,
+            ContentMarginBottom = 0,
+        };
+        _detailPanel.AddThemeStyleboxOverride(EditorHudStyle.PropPanel, detailBox);
+
+        if (_detailPreview.GetParent()?.GetParent() is PanelContainer previewWell)
+        {
+            previewWell.CustomMinimumSize = new Vector2(0f, EditorHudStyle.Px(118f, _hudScale));
+            previewWell.AddThemeStyleboxOverride(EditorHudStyle.PropPanel, EditorHudStyle.MakeWellBox(_hudScale, padH: 8f, padV: 8f));
+        }
+        _detailPreview.TileSize = EditorHudStyle.Px(78f, _hudScale);
 
         int titlePx = EditorHudStyle.Px(16f, _hudScale);
         int bodyPx = EditorHudStyle.Px(EditorHudStyle.BaseBodyFontSize, _hudScale);
         int capPx = EditorHudStyle.Px(EditorHudStyle.BaseCaptionFontSize, _hudScale);
-        int keyPx = EditorHudStyle.Px(EditorHudStyle.BaseKeyFontSize, _hudScale);
+        int keyPx = EditorHudStyle.Px(EditorHudStyle.BaseSmallFontSize, _hudScale);
 
         _detailTitle.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, titlePx);
         _detailTitle.AddThemeColorOverride(EditorHudStyle.PropFontColor, EditorHudPalette.Bright);
@@ -798,25 +858,36 @@ public sealed partial class EditorBlocksPalette : Control
         }
 
         _detailDesc.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, capPx);
-        _detailDesc.AddThemeColorOverride(EditorHudStyle.PropFontColor, EditorHudPalette.Text);
+        _detailDesc.AddThemeColorOverride(EditorHudStyle.PropFontColor, EditorHudPalette.DimText);
         _detailProps.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, keyPx);
-        _detailProps.AddThemeColorOverride(EditorHudStyle.PropFontColor, EditorHudPalette.DimText);
+        _detailProps.AddThemeColorOverride(EditorHudStyle.PropFontColor, EditorHudPalette.Text);
 
-        var bannerBox = EditorHudStyle.MakePanelBox(_hudScale, raised: false, padH: 8f, padV: 7f);
-        bannerBox.BgColor = EditorHudPalette.AccentSoft;
-        bannerBox.BorderColor = EditorHudPalette.AccentBorder;
+        // Clean inline explainer matching mockup 06 (subtle top/bottom hairlines, no heavy orange box).
+        var bannerBox = new StyleBoxFlat
+        {
+            BgColor = Colors.Transparent,
+            BorderColor = EditorHudPalette.BorderSoft,
+            BorderWidthTop = 1,
+            BorderWidthBottom = 1,
+            BorderWidthLeft = 0,
+            BorderWidthRight = 0,
+            ContentMarginLeft = 0,
+            ContentMarginRight = 0,
+            ContentMarginTop = EditorHudStyle.Px(7f, _hudScale),
+            ContentMarginBottom = EditorHudStyle.Px(7f, _hudScale),
+        };
         _meaningsBanner.AddThemeStyleboxOverride(EditorHudStyle.PropPanel, bannerBox);
-        _meaningsBannerTitle.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, capPx);
-        _meaningsBannerTitle.AddThemeColorOverride(EditorHudStyle.PropFontColor, EditorHudPalette.Bright);
+        _meaningsBannerTitle.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, EditorHudStyle.Px(11.5f, _hudScale));
+        _meaningsBannerTitle.AddThemeColorOverride(EditorHudStyle.PropFontColor, EditorHudPalette.Text);
         _meaningsBannerBody.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, keyPx);
-        _meaningsBannerBody.AddThemeColorOverride(EditorHudStyle.PropFontColor, EditorHudPalette.Text);
+        _meaningsBannerBody.AddThemeColorOverride(EditorHudStyle.PropFontColor, EditorHudPalette.DimText);
 
         _controlsLegend.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, keyPx);
         _controlsLegend.AddThemeColorOverride(EditorHudStyle.PropFontColor, EditorHudPalette.DimText);
         _emptyLabel.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, bodyPx);
         _emptyLabel.AddThemeColorOverride(EditorHudStyle.PropFontColor, EditorHudPalette.DimText);
 
-        int sep = EditorHudStyle.Px(6f, _hudScale);
+        int sep = EditorHudStyle.Px(8f, _hudScale);
         _tileGrid.AddThemeConstantOverride(PropHSeparation, sep);
         _tileGrid.AddThemeConstantOverride(PropVSeparation, sep);
 
@@ -932,22 +1003,31 @@ public sealed partial class EditorBlocksPalette : Control
 
         private void ApplyChrome()
         {
-            CustomMinimumSize = new Vector2(EditorHudStyle.Px(104f, _scale), EditorHudStyle.Px(88f, _scale));
-            _icon.TileSize = EditorHudStyle.Px(38f, _scale);
+            CustomMinimumSize = new Vector2(EditorHudStyle.Px(104f, _scale), EditorHudStyle.Px(90f, _scale));
+            _icon.TileSize = EditorHudStyle.Px(44f, _scale);
 
             EditorButtonVisualState st = _active
                 ? (_hovered ? EditorButtonVisualState.ActiveHover : EditorButtonVisualState.Active)
                 : (_hovered ? EditorButtonVisualState.Hover : EditorButtonVisualState.Normal);
 
-            StyleBoxFlat box = EditorHudStyle.MakeButtonBox(st, _scale, padH: 6f, padV: 6f);
+            StyleBoxFlat box = EditorHudStyle.MakeButtonBox(st, _scale, padH: 6f, padV: 7f);
+            if (!_active && !_hovered)
+            {
+                box.BgColor = new Color(147f / 255f, 166f / 255f, 192f / 255f, 0.06f);
+                box.BorderColor = EditorHudPalette.BorderSoft;
+            }
             if (_hovered && !_active)
+            {
+                box.BgColor = EditorHudPalette.InfoSoft;
                 box.BorderColor = EditorHudPalette.Info;
+            }
+            box.SetCornerRadiusAll(EditorHudStyle.Px(4f, _scale));
             AddThemeStyleboxOverride(EditorHudStyle.PropPanel, box);
 
-            _titleLabel.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, EditorHudStyle.Px(11f, _scale));
+            _titleLabel.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, EditorHudStyle.Px(11.5f, _scale));
             _titleLabel.AddThemeColorOverride(EditorHudStyle.PropFontColor, _active || _hovered ? EditorHudPalette.Bright : EditorHudPalette.Text);
-            _tagLabel.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, Math.Max(9, EditorHudStyle.Px(10f, _scale)));
-            _tagLabel.AddThemeColorOverride(EditorHudStyle.PropFontColor, EditorHudPalette.DimText);
+            _tagLabel.AddThemeFontSizeOverride(EditorHudStyle.PropFontSize, Math.Max(9, EditorHudStyle.Px(9.5f, _scale)));
+            _tagLabel.AddThemeColorOverride(EditorHudStyle.PropFontColor, EditorHudPalette.FaintText);
         }
     }
 }

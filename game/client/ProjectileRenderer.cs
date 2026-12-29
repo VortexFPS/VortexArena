@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using Godot;
 using VortexArena.Common.Framework;
 using VortexArena.Common.Gameplay;
+using VortexArena.Engine.Simulation;
 using VortexArena.Net;
 using NVec3 = System.Numerics.Vector3;
 using PType = VortexArena.Game.Client.ProjectileCatalog.ProjectileType;
@@ -51,20 +52,24 @@ public partial class ProjectileRenderer : Node3D
         public bool Placed;
         internal MuzzleLaunch Launch;         // how it leaves the gun that fired it
         internal IEntityPresence? Presence;   // cached presence adapter reused across pooled projectile spawns
+        internal string? CachedClassName;
+        internal string? CachedModel;
+        internal string? CachedNetName;
+        internal int CachedEffects;
+        internal int CachedTeam;
+        internal bool CachedBouncing;
     }
 
     private readonly Dictionary<int, Visual> _visuals = new();
     private readonly Dictionary<PType, Stack<Visual>> _pool = new();
     private readonly List<(GpuParticles3D Trail, float Remaining)> _tails = new();
+    private static readonly List<GpuParticles3D> s_emptyTrails = new(0);
     private float _trailScale = 1f;
-    private const int MaxPooledPerType = 16;
+    private const int MaxPooledPerType = 48;
     private const float LongestLastTrail = 160f;
 
     /// <summary>Reused per-frame iteration buffer so <see cref="Process"/> never allocates a snapshot list.</summary>
     private readonly List<Visual> _iterBuffer = new();
-
-    /// <summary>Soft round glow sprite texture — identical for every energy bolt, so built once and shared.</summary>
-    private static ImageTexture? _glowTexture;
 
     /// <summary>Dependency: the effect system, used when a projectile is removed/explodes (optional).</summary>
     public EffectSystem? Effects { get; set; }
@@ -157,6 +162,12 @@ public partial class ProjectileRenderer : Node3D
                 recycled.Entity = entity;
                 recycled.Placed = placed;
                 recycled.Type = type;
+                recycled.CachedClassName = entity.ClassName;
+                recycled.CachedModel = entity.Model;
+                recycled.CachedNetName = entity.NetName;
+                recycled.CachedEffects = entity.Effects;
+                recycled.CachedTeam = (int)entity.Team;
+                recycled.CachedBouncing = entity.CsqcProjectileBouncing;
                 recycled.SpinDegPerSec = desc.SpinDegPerSec;
                 recycled.LastPos = startPos;
                 recycled.TrailPos = entity.Origin;
@@ -179,7 +190,8 @@ public partial class ProjectileRenderer : Node3D
                     recycled.DpLoop.StartLoop();
                 _visuals[entity.Index] = recycled;
                 recycled.Presence ??= new ProjectilePresence(recycled.Root);
-                entity.Presence ??= recycled.Presence;
+                if (entity.Presence is null or ProjectilePresence)
+                    entity.Presence = recycled.Presence;
                 return recycled;
             }
         }
@@ -212,7 +224,7 @@ public partial class ProjectileRenderer : Node3D
         if (!string.IsNullOrEmpty(desc.TrailEffect) && Effects?.UseFaithfulTrails == true)
         {
             segmentTrail = desc.TrailEffect;
-            trails = new List<GpuParticles3D>();
+            trails = s_emptyTrails;
         }
         else
         {
@@ -265,13 +277,20 @@ public partial class ProjectileRenderer : Node3D
             SegmentTrail = segmentTrail,
             TrailPos = entity.Origin,
             Launch = new MuzzleLaunch(ShooterFor(entity, placed, type)),
+            CachedClassName = entity.ClassName,
+            CachedModel = entity.Model,
+            CachedNetName = entity.NetName,
+            CachedEffects = entity.Effects,
+            CachedTeam = (int)entity.Team,
+            CachedBouncing = entity.CsqcProjectileBouncing,
         };
         _visuals[entity.Index] = visual;
 
         // Bind as the entity's presence link so the sim can find its node (mirrors EntityNode.Bind).
         var presence = new ProjectilePresence(visual.Root);
         visual.Presence = presence;
-        entity.Presence ??= presence;
+        if (entity.Presence is null or ProjectilePresence)
+            entity.Presence = presence;
         return visual;
     }
 
@@ -282,15 +301,49 @@ public partial class ProjectileRenderer : Node3D
             return;
         v.Entity = entity; // _Process does the actual transform follow (smooth interpolation)
 
-        // CSQCProjectile(..., true) "change type" — the porto flips its networked type from PORTO_RED to
-        // PORTO_BLUE mid-flight when a combined shot lays its in-portal and continues as the out-portal
-        // (porto.qc:251). The classifier keys on the entity's EF_RED/EF_BLUE bits, so re-classify on each update
-        // and recolour the bolt's glow + light when it changes, so the blue variant renders mid-flight.
+        // Skip reclassification completely when none of the classifier's inputs (or RocketMinsta team tint) changed.
+        bool modelChanged = !string.Equals(v.CachedModel, entity.Model, StringComparison.Ordinal);
+        if (string.Equals(v.CachedClassName, entity.ClassName, StringComparison.Ordinal)
+            && !modelChanged
+            && string.Equals(v.CachedNetName, entity.NetName, StringComparison.Ordinal)
+            && v.CachedBouncing == entity.CsqcProjectileBouncing
+            && (v.Type is not (PType.PortoRed or PType.PortoBlue) || v.CachedEffects == entity.Effects)
+            && (v.Type != PType.RocketMinstaLaser || v.CachedTeam == (int)entity.Team))
+        {
+            return;
+        }
+        v.CachedClassName = entity.ClassName;
+        v.CachedModel = entity.Model;
+        v.CachedNetName = entity.NetName;
+        v.CachedEffects = entity.Effects;
+        v.CachedTeam = (int)entity.Team;
+        v.CachedBouncing = entity.CsqcProjectileBouncing;
         PType reclass = ProjectileCatalog.Classify(entity);
         if (reclass != v.Type)
         {
-            v.Type = reclass;
-            ApplyTypeGlow(v, ProjectileCatalog.DescOf(reclass));
+            // CSQCProjectile(..., true) porto red<->blue mid-flight portal flip keeps the same flight
+            // predictor and only recolors the glow/light. Any other type change (e.g. a recycled slot
+            // reused by a different weapon projectile mid-flight) tears down the old Body/scale/spin/
+            // trail/sound/light/predictor and spawns a fresh visual for the new type.
+            bool isPortoFlip = (v.Type == PType.PortoRed && reclass == PType.PortoBlue)
+                            || (v.Type == PType.PortoBlue && reclass == PType.PortoRed);
+            if (isPortoFlip)
+            {
+                v.Type = reclass;
+                ApplyTypeGlow(v, ProjectileCatalog.DescOf(reclass));
+            }
+            else
+            {
+                OnRemove(entity.Index, entity.Origin, impactEffect: null);
+                OnSpawn(entity);
+            }
+        }
+        else if (modelChanged || v.Type == PType.RocketMinstaLaser)
+        {
+            // Model string or team tint changed on a reused projectile slot of the same catalog type:
+            // rebuild cleanly so body mesh, tint, trails, sound, and predictor reset for the new tenant.
+            OnRemove(entity.Index, entity.Origin, impactEffect: null);
+            OnSpawn(entity);
         }
     }
 
@@ -625,6 +678,9 @@ public partial class ProjectileRenderer : Node3D
     /// loader's per-vertex <c>Coords.ToGodot</c> their nose points Godot <b>+X</b>. <see cref="OrientToVelocity"/>
     /// therefore aims the root's +X down the velocity, and <see cref="ApplySpin"/> rolls about +X (the nose).
     /// </summary>
+    /// <summary>Optional <see cref="SharedMeshCache"/> ownership scope (non-null for private loaders).</summary>
+    internal object? MeshCacheScope { get; set; }
+
     private Node3D? BuildModelBody(ProjectileCatalog.Desc desc)
     {
         if (string.IsNullOrEmpty(desc.ModelPath) || ModelFactory is null)
@@ -632,7 +688,7 @@ public partial class ProjectileRenderer : Node3D
         // [crash fix 2026-07-26] one built tree per projectile model EVER; every projectile shares its
         // mesh (SharedMeshCache) — the per-spawn MD3 ArrayMesh was residual finalizer churn (#3). The
         // procedural bodies below already share via _bodyResCache; this brings the MD3 family in line.
-        MeshInstance3D? model = SharedMeshCache.Instantiate(desc.ModelPath!, () => ModelFactory(desc.ModelPath!));
+        MeshInstance3D? model = SharedMeshCache.Instantiate(desc.ModelPath!, () => ModelFactory(desc.ModelPath!), MeshCacheScope);
         if (model is null)
             return null;
         model.Name = "Body";
@@ -643,7 +699,7 @@ public partial class ProjectileRenderer : Node3D
     // type draws an IDENTICAL solid body (radius/color derive from the catalog Desc, nothing per-instance), so
     // the heavy Resources are built once and SHARED across instances (Godot lets many MeshInstance3D reference
     // the same Mesh/material) — only the lightweight MeshInstance3D node is per-projectile. Mirrors the
-    // _trailResCache / _glowTexture pattern; removes the CapsuleMesh/SphereMesh + StandardMaterial3D allocs per
+    // _trailResCache / GlowSprite pattern; removes the CapsuleMesh/SphereMesh + StandardMaterial3D allocs per
     // spawn (and the first-of-a-color pipeline compile churn) in a firefight.
     private static readonly Dictionary<(BodyFamily, int), (Mesh Mesh, StandardMaterial3D Mat)> _bodyResCache = new();
     private static readonly object _bodyResGate = new();
@@ -653,7 +709,7 @@ public partial class ProjectileRenderer : Node3D
     /// texture, and Generic fallback trail resources so <see cref="BuildWarmupInstances"/> hits cache on main.</summary>
     internal static void PrimeSharedResources()
     {
-        _glowTexture ??= MakeGlowTexture();
+        GlowSprite.Warm();
         var grenade = BodyMeshRes(BodyFamily.GrenadeMesh, ProjectileCatalog.DescOf(PType.Hookbomb).GlowColor);
         _ = grenade.Mesh.GetRid();
         _ = grenade.Mat.GetRid();
@@ -721,7 +777,7 @@ public partial class ProjectileRenderer : Node3D
         }
     }
 
-    /// <summary>Quantise a color to a 5-bit-per-channel cache key (matches <c>Decals.SolidTexture</c>) so a
+    /// <summary>Quantise a color to a 5-bit-per-channel cache key so a
     /// continuum of tints collapses to a bounded set of shared resources.</summary>
     private static int ColorKey5(Color c)
         => ((int)(c.R * 31) << 10) | ((int)(c.G * 31) << 5) | (int)(c.B * 31);
@@ -751,22 +807,7 @@ public partial class ProjectileRenderer : Node3D
                 return holder;
             }
             default: // GlowSprite / FireSprite — a bright additive billboard (no real model needed).
-            {
-                var sprite = new Sprite3D
-                {
-                    Name = "Glow",
-                    Texture = _glowTexture ??= MakeGlowTexture(),
-                    Modulate = color,
-                    Billboard = BaseMaterial3D.BillboardModeEnum.Enabled,
-                    Shaded = false,
-                    DoubleSided = true,
-                    PixelSize = desc.Body == BodyFamily.FireSprite ? 0.4f : 0.25f,
-                    NoDepthTest = false,
-                    AlphaCut = SpriteBase3D.AlphaCutMode.Disabled,
-                    TextureFilter = BaseMaterial3D.TextureFilterEnum.Linear,
-                };
-                return sprite;
-            }
+                return GlowSprite.Create(color, desc.Body == BodyFamily.FireSprite ? 0.4f : 0.25f);
         }
     }
 
@@ -857,6 +898,7 @@ public partial class ProjectileRenderer : Node3D
             // leaves view, making the trail vanish/flicker. Pin a generous box so the smoke stays drawn.
             VisibilityAabb = new Aabb(new Vector3(-256f, -256f, -256f), new Vector3(512f, 512f, 512f)),
         };
+        DeterministicParticles.Apply(p); // [T65] fixed GPU seed under capture
 
         if (!_trailResCache.TryGetValue(desc.Type, out (ParticleProcessMaterial Proc, Mesh Mesh) res))
         {
@@ -1031,29 +1073,6 @@ public partial class ProjectileRenderer : Node3D
             return null;
         try { return ResourceLoader.Load<AudioStream>(resPath); }
         catch { return null; }
-    }
-
-    /// <summary>Build a soft round glow texture for energy-bolt sprites (radial alpha falloff).</summary>
-    private static ImageTexture MakeGlowTexture()
-    {
-        const int size = 32;
-        var bytes = new byte[size * size * 4];
-        float c = (size - 1) * 0.5f;
-        int o = 0;
-        for (int y = 0; y < size; y++)
-        for (int x = 0; x < size; x++)
-        {
-            float dx = (x - c) / c, dy = (y - c) / c;
-            float d = MathF.Sqrt(dx * dx + dy * dy);
-            float a = Math.Clamp(1f - d, 0f, 1f);
-            a *= a; // sharpen the core
-            bytes[o++] = 255;
-            bytes[o++] = 255;
-            bytes[o++] = 255;
-            bytes[o++] = (byte)Math.Clamp((int)MathF.Round(a * 255f), 0, 255);
-        }
-        var img = Image.CreateFromData(size, size, false, Image.Format.Rgba8, bytes);
-        return ImageTexture.CreateFromImage(img);
     }
 
     /// <summary>

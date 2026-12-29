@@ -384,6 +384,14 @@ public sealed partial class EditorRadiantWorkspace : Control
     //  Change-gated per-frame sync (driven by EditorHudShell.SyncRadiant)
     // =========================================================================
 
+    /// <summary>Cancel any active drag and release in-flight Radiant capture/worker state immediately.</summary>
+    public void CancelPendingWork()
+    {
+        if (Interaction.DragMode != RadiantDragMode.None)
+            Interaction.CancelDrag();
+        RenderCache.CancelPending();
+    }
+
     public void Sync(
         bool visible,
         EditorController? controller,
@@ -396,25 +404,25 @@ public sealed partial class EditorRadiantWorkspace : Control
         NVec3 cameraUpQuake,
         float cameraFovDeg)
     {
-        if (Visible != visible)
+        if (!visible)
         {
-            Visible = visible;
-            if (!visible)
-            {
-                if (Interaction.DragMode != RadiantDragMode.None)
-                    Interaction.CancelDrag();
-                return;
-            }
+            if (Visible)
+                Visible = false;
+            // Always release any in-flight partial capture chunks or background worker when Radiant is hidden,
+            // even if EditorHudShell already toggled Visible directly before Sync ran.
+            CancelPendingWork();
+            return;
+        }
 
+        if (!Visible)
+        {
+            Visible = true;
             if (!_centeredOnce && hasCamera)
             {
                 _centeredOnce = true;
                 Layout.CenterAllOn(cameraPosQuake);
             }
         }
-
-        if (!visible)
-            return;
 
         // 1) Sync layout preset & interaction cvars
         if (cvars is not null)
@@ -539,7 +547,7 @@ public sealed partial class EditorRadiantWorkspace : Control
     private void ApplyChrome()
     {
         OffsetTop = EditorHudStyle.Px(EditorTopBar.BaseHeight, _hudScale);
-        OffsetBottom = -EditorHudStyle.Px(EditorStatusBar.BaseHeight, _hudScale);
+        OffsetBottom = 0f;
 
         int stripHeight = EditorHudStyle.Px(BaseStatusStripHeight, _hudScale);
         _defaultStatusPanel.CustomMinimumSize = new Vector2(0f, stripHeight);
@@ -583,6 +591,13 @@ public sealed partial class EditorRadiantWorkspace : Control
         {
             slot.Visible = false;
         }
+    }
+
+    public override void _ExitTree()
+    {
+        RenderCache.Clear();
+        RadiantDocumentRenderCache.ClearPools();
+        EditorOrthoCanvas.ClearStaticSegmentPool();
     }
 
     private static float CvarFloat(CvarService cvars, string name, float fallback)

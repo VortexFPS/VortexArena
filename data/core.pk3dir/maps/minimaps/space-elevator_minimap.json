@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "map": "space-elevator",
+  "image_size": 1024,
+  "world_mins": [-832, -4568, -545.9558],
+  "world_maxs": [960, 4568, 832.03125],
+  "center": [64, 0, 143.03772],
+  "ortho_size": 9916,
+  "tilt_degrees": 15,
+  "floor_z": -545.9558,
+  "ceiling_z": 832.03125,
+  "reference_z": -127.96875,
+  "u_from_xyz1": [0.000100847115, 0, 0, 0.49354577],
+  "v_from_xyz1": [0, -9.741083E-05, -2.6101154E-05, 0.50373346]
+}

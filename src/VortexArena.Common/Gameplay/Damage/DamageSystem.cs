@@ -396,6 +396,8 @@ public sealed class DamageSystem : IDamageSystem
             PlayerLean.AccumulateDamage(targ, info.HitLocation, force,
                 Api.Cvars.GetFloat("g_leanplayer_damage"), Api.Cvars.GetFloat("g_leanplayer_damage_max"));
 
+        if (IsPlayer(targ) || targ.IsCorpse) targ.RagdollHit = info.HitLocation;
+
         // ----- apply knockback (QC damage.qc "apply push" ~671) -----
         ApplyKnockback(targ, attacker, info.HitLocation, force);
 
@@ -433,13 +435,38 @@ public sealed class DamageSystem : IDamageSystem
         // QC dh/da: the health + armor actually removed this call (hit feedback / scoring upstream).
         float dh = baseHealth - MathF.Max(targ.GetResource(ResourceType.Health), 0f);
         float da = baseArmor  - MathF.Max(targ.GetResource(ResourceType.Armor), 0f);
+        float dealt = dh + da;
+
+        // Directional damage indicator feed (UW-0056 / UW-0063): notify server net layer whenever a player
+        // takes damage from another entity (hitscan, projectile, Arc, melee, turret, monster, world hazard)
+        // so both listen hosts and pure remote clients receive accurate attacker bearing. Self-damage is skipped.
+        if (dealt > 0f && targ is Player damagedVictim && !ReferenceEquals(attacker, damagedVictim))
+        {
+            Vector3? sourceOrigin = null;
+            if (attacker is not null)
+                sourceOrigin = attacker.Origin;
+            else if (inflictor is not null && !ReferenceEquals(inflictor, damagedVictim))
+                sourceOrigin = inflictor.Origin;
+            else if (info.HitLocation != Vector3.Zero)
+                sourceOrigin = info.HitLocation;
+
+            if (sourceOrigin is { } src)
+                PlayerDamaged?.Invoke(damagedVictim, src, dealt);
+        }
 
         // (The hit-confirmation accrual lives in the "count the damage" block ABOVE, in QC's position — the
         // per-frame HitSoundDamageDealt/TypeHitSoundCount accumulators, flushed to the networked stats by
         // GameWorld's end-of-frame flush. The old dh+da-based direct accrual here is gone: Base banks the
         // pre-split damage AMOUNT before application, never the removed health+armor.)
-        return dh + da;
+        return dealt;
     }
+
+    /// <summary>
+    /// Raised on the server whenever a <see cref="Player"/> takes non-self damage (<c>dh + da &gt; 0</c>),
+    /// carrying the victim, the attacker/inflictor world origin, and the total health+armor damage dealt.
+    /// Consumed by <c>ServerNet</c> to drive the client-side 2D directional damage indicator.
+    /// </summary>
+    public static event Action<Player, Vector3, float>? PlayerDamaged;
 
     // ===============================================================================================
     //  event_damage dispatch: live player vs corpse (QC this.event_damage = PlayerDamage / PlayerCorpseDamage)
@@ -800,6 +827,11 @@ public sealed class DamageSystem : IDamageSystem
         // the MutatorHooks.GiveFragsForKill chain (declared for this purpose) must be Called from there to be
         // able to rewrite the score. The chain + its args exist; wiring the Scores.Obituary Call site is the
         // one cross-boundary step (Scores.cs is owned by the scoring task). See the T3 report.
+        // Replay match events: the kill is reported before the death bus, so a carrier kill and the drop it causes
+        // (raised by the gametype's death handler) follow it in the stream.
+        if (victim is Player || (attacker is Player && victim.ClassName == "monster"))
+            MatchEvents.RaiseDeath(victim, attacker, deathType);
+
         var death = new DeathEvent
         {
             Victim = victim,
@@ -1014,6 +1046,9 @@ public sealed class DamageSystem : IDamageSystem
         {
             targ.Velocity += farce;
         }
+
+        if (farce != Vector3.Zero && targ.MoveType != MoveType.Noclip)
+            targ.PhysicsKnockbackCount++;
 
         targ.Flags &= ~EntFlags.OnGround; // QC UNSET_ONGROUND
 

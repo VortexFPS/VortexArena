@@ -377,10 +377,26 @@ public static class ItemPickupRules
     public static void ItemTouch(Entity item, Entity toucher)
     {
         // (1) loot in a NODROP brush / on a sky surface is removed on touch (QC ITEM_TOUCH_NEEDKILL).
-        if (item.ItemIsLoot && LootInNoDrop(item))
+        // Only test on an actual movement/world impact (TouchTrace active) or against a non-trigger toucher
+        // (players/world); trigger-vs-trigger overlap between stacked dropped items cannot hit world NODROP/sky
+        // and would otherwise trigger O(N^2) traces per tick when many dropped weapons overlap.
+        if (item.ItemIsLoot)
         {
-            RemoveItem(item);
-            return;
+            if (TouchTrace.TryGet(out TraceResult impact))
+            {
+                if ((impact.DpHitContents & NoDropContents) != 0
+                    || (impact.DpHitQ3SurfaceFlags & Q3SurfaceFlagSky) != 0
+                    || LootInNoDrop(item))
+                {
+                    RemoveItem(item);
+                    return;
+                }
+            }
+            else if (toucher.Solid != Solid.Trigger && LootInNoDrop(item))
+            {
+                RemoveItem(item);
+                return;
+            }
         }
 
         // (2) the QC gate: only a live, alive, non-owner picker, on a SOLID_TRIGGER item, past its spawnshield.
@@ -448,6 +464,7 @@ public static class ItemPickupRules
         // QC (items.qc:746): MUTATOR_CALLHOOK(ItemTouched, this, toucher); if (wasfreed(this)) return; — fired
         // AFTER the give + pickup sound. random_items re-randomizes the picked-up MAP item here: it spawns a fresh
         // replacement, schedules the replacement's respawn, and deletes THIS item — so the re-check below bails.
+        MatchEvents.RaiseItem(item, toucher); // replay match events: megas, powerups, superweapons
         MutatorHooks.FireItemTouched(item, toucher);
         if (item.IsFreed)
             return;
@@ -751,7 +768,7 @@ public static class ItemPickupRules
                 // QC: this works only if items are scheduled at the same time (the normal case). random() can't
                 // return exactly 1, so floor(time) > shared_random correctly fires once floor(time) advances.
                 float flo = System.MathF.Floor(Now);
-                if (_initialRespawnSharedRandom == 0f || flo > _initialRespawnSharedRandom)
+                if (_initialRespawnSharedRandom == 0f || flo > _initialRespawnSharedRandom || flo < _initialRespawnSharedRandom - 1f)
                     _initialRespawnSharedRandom = flo + Prandom.Float();
                 rnd = _initialRespawnSharedRandom - flo;
             }

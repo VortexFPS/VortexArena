@@ -78,6 +78,10 @@ public partial class InfoMessagesPanel : HudPanel
     /// </summary>
     public bool SuppressJoinHint { get; set; }
 
+    /// <summary>In a replay: the line shown in place of the live spectator hints, whose keys do other things there
+    /// (empty = none, for a video capture). Null = not a replay.</summary>
+    public string? ReplayHint { get; set; }
+
     /// <summary>
     /// The current sim/match time, used to compute the respawn countdown against
     /// <see cref="Player.RespawnTime"/> and to drive the blinking nag color (QC <c>time % 1</c>). If left
@@ -322,13 +326,14 @@ public partial class InfoMessagesPanel : HudPanel
         }
         float now = ResolveNow();
         // While spectating with rotating group0 hints, redraw continuously ONLY during the short 0.4s fade window.
-        if (spectating && CvarBool("group0") && (now > _imgTime || _imgFade < 0.999f))
-            return true;
+        // Record even the first fading observer frame. A player can spawn before the
+        // fade finishes, in which case the empty frame above must clear the join prompt.
+        bool fading = spectating && CvarBool("group0") && (now > _imgTime || _imgFade < 0.999f);
         int blinkHalf = (int)Mathf.Floor(now * 2f);
         int cdSec = CountdownSeconds > 0f ? Mathf.CeilToInt(CountdownSeconds) : 0;
         int rspSec = RespawnStat != 0f ? Mathf.CeilToInt(Mathf.Abs(RespawnStat) - NetServerTime)
             : (dead && Now >= 0.0 && Player!.RespawnTime > 0f ? Mathf.CeilToInt((float)(Player.RespawnTime - Now)) : 0);
-        if (!_nrHas || blinkHalf != _nrBlinkHalfSec || spectating != _nrSpec || SpectateeStatus != _nrSpecStatus
+        if (fading || !_nrHas || blinkHalf != _nrBlinkHalfSec || spectating != _nrSpec || SpectateeStatus != _nrSpecStatus
             || WantsJoinTeam != _nrWantsJoin || PlayersNeeded != _nrPlayersNeeded || MissingTeamsMask != _nrMissingMask
             || cdSec != _nrCountdownSec || rspSec != _nrRespawnSec || WarmupStage != _nrWarmup
             || ReadyWaiting != _nrReadyW || ReadyWaitingForMe != _nrReadyMe || TeamsUnbalanced != _nrUnbal
@@ -384,7 +389,12 @@ public partial class InfoMessagesPanel : HudPanel
                     : $"^1Spectating: ^7{SpectatingName}"));
 
             // QC group0: a rotating hint (3 variants) depending on observer vs chasing.
-            if (CvarBool("group0"))
+            if (ReplayHint is { } replayHint)
+            {
+                if (replayHint.Length > 0)
+                    lines.Add(Line.Of(replayHint));
+            }
+            else if (CvarBool("group0"))
             {
                 int sel = ((ImgSelect(now, ResolveFrameTime()) % 3) + 3) % 3;
                 lines.Add(Line.Of(SpectateHint(specStatus, sel, ObserveBlocked), _imgFade));
@@ -757,7 +767,7 @@ public partial class InfoMessagesPanel : HudPanel
     {
         if (Now >= 0.0 && !double.IsNaN(Now) && !double.IsInfinity(Now))
             return (float)Now;
-        return (float)(Time.GetTicksMsec() / 1000.0);
+        return (float)VortexArena.Game.Client.VisualClock.Seconds; // [T65]
     }
 
     private float _lastNow = -1f;

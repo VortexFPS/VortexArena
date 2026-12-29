@@ -105,15 +105,30 @@ To feel what a player with a bad connection feels without leaving one machine, m
 
 ```text
 set net_sim_latency 100   // milliseconds of round trip to add, half each way
-set net_sim_jitter 10     // a random extra delay of up to this many milliseconds (round trip)
+set net_sim_jitter 10     // random variation of ±10 ms per round trip
 set net_sim_loss 0.02     // share of packets thrown away in each direction (0.02 = 2%)
 ```
 
-All three default to `0` (off, and packets then bypass the simulator). They work for a remote server and for your
-own listen server, take effect at once, are never saved, and count in the scoreboard ping. The server measures the
-longer round trip like a real one, so lag compensation behaves as it would for that player. Packets on the reliable
-channel are never lost, only late, as on a real link. Code: `src/VortexArena.Net/SimulatedLink.cs`, used by
-`NetTransport.Client`.
+All three default to zero and use the same packet queues as the Developer settings below.
+A nonzero `net_fakelag`, `net_fakelag_jitter` or `net_fakeloss` takes precedence over its
+corresponding `net_sim_*` value. The simulator converts fractional loss to a percentage.
+Set both sets of controls to zero to restore the real connection. See `src/VortexArena.Net/NetLagSimulator.cs`.
+
+## Synthetic Ping & Fake Lag Simulation (`net_fakelag*`)
+
+To reproduce real-world online latency, jitter, and packet loss during local listen-server or client-server testing, configure synthetic network impairment via **Settings → Developer → Network Simulation / Fake Lag** (includes quick presets for `0 ms`, `40 ms`, `80 ms`, `150 ms`, and `Poor Wi-Fi`) or via console variables:
+
+| Cvar | Default | Meaning |
+|---|---|---|
+| `net_fakelag` *(alias: `cl_netlocalping`)* | `0` | Added round-trip ping in ms (`0`–`1000`), split evenly across outgoing and incoming packets (e.g. `80` adds 40 ms each way). Reflected in `showping`, the scoreboard, and `net_input_trace`. |
+| `net_fakelag_jitter` | `0` | Random ± latency jitter in ms (`0`–`500`) applied on top of `net_fakelag`. |
+| `net_fakeloss` | `0` | Symmetric unreliable packet loss percentage (`0`–`100`) applied to both send and receive. |
+| `net_fakeloss_send` | `0` | Outgoing unreliable packet loss percentage (`0`–`100`). |
+| `net_fakeloss_receive` | `0` | Incoming unreliable packet loss percentage (`0`–`100`). |
+| `net_fakeduplicate` | `0` | Unreliable packet duplication percentage (`0`–`100`) with a small extra delay (`1`–`15` ms). |
+
+- **Zero overhead when off:** When all simulation cvars are `0`, packets bypass the delay queue completely.
+- **Reliable-channel safety:** Unreliable datagrams (inputs, snapshots, transient sounds) are dropped/duplicated as configured; reliable control packets (handshake, chat, scoreboards) preserve FIFO order and receive a realistic retransmission delay bump instead of breaking the connection.
 
 ---
 

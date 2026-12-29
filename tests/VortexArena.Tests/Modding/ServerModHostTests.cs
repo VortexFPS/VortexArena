@@ -101,6 +101,77 @@ public sealed class ServerModHostTests : IDisposable
     }
 
     [Fact]
+    public void ModExtensionsRespectServerAuthorityAndUnload()
+    {
+        bool denyJoin = true;
+        int calls = 0;
+        var mod = new ProbeMod
+        {
+            Load = ctx =>
+            {
+                ctx.AddHook(GameHooks.ServerCommand, (ref GameHooks.ServerCommandArgs a) =>
+                {
+                    if (a.Words[0] != "probe_admin") return false;
+                    calls++;
+                    a.Reply("admin only");
+                    return true;
+                });
+                ctx.AddHook(GameHooks.ChatFormat, (ref GameHooks.ChatFormatArgs a) =>
+                {
+                    a.Text = a.Text.Replace("@test", "expanded");
+                    return false;
+                });
+                ctx.AddHook(GameHooks.Asset, (ref GameHooks.AssetArgs a) =>
+                {
+                    if (!a.Sound && a.Path == "old.md3") a.Path = "new.md3";
+                    return false;
+                });
+                ctx.AddHook(GameHooks.JoinRequest, (ref GameHooks.JoinRequestArgs a) => denyJoin);
+                ctx.AddHook(GameHooks.PlayerContact, (ref GameHooks.PlayerContactArgs a) => a.Mover.Team == a.Other.Team);
+                ctx.AddHook(MutatorHooks.OnEntityPreSpawn, (ref MutatorHooks.OnEntityPreSpawnArgs a) =>
+                {
+                    if (a.Entity.ClassName == "before_probe") a.Entity.ClassName = "after_probe";
+                    return false;
+                });
+                ctx.RegisterMapEntitySpawner("after_probe", map => { calls++; return true; });
+            }
+        };
+        GameWorld world = Boot([mod], entities: [new EntityDict("before_probe")]);
+        Assert.Equal(1, calls);
+        var p = world.Clients.ClientConnect(isBot: false, netName: "test").Player;
+        Assert.False(world.Clients.Join(p));
+        Assert.True(p.IsObserver);
+        denyJoin = false;
+        Assert.True(world.Clients.Join(p));
+        world.Commands.Execute("probe_admin", false, p);
+        Assert.Equal(1, calls);
+        Assert.Contains("admin only", world.Commands.Execute("probe_admin").Output);
+        Assert.Equal(2, calls);
+        Assert.Equal("expanded", world.Commands.Chat.FormatMessage(p, "@test"));
+        Api.Entities.SetModel(p, "old.md3");
+        Assert.Equal("new.md3", p.Model);
+        Assert.Equal("old.md3", GameHooks.ResolveAsset(p, "old.md3", true));
+        Assert.Equal("*1", GameHooks.ResolveAsset(p, "*1", false));
+        var other = Join(world, "second");
+        Api.Entities.SetOrigin(p, new Vector3(-128, 0, 50));
+        Api.Entities.SetOrigin(other, new Vector3(0, 0, 50));
+        p.Team = other.Team = Teams.Red;
+        float Sweep(float size) => Api.Trace.Trace(p.Origin, new Vector3(-size), new Vector3(size),
+            new Vector3(128, 0, 50), MoveFilter.Normal, p).Fraction;
+        Assert.Equal(1f, Sweep(8));
+        Assert.True(Sweep(0) < 1);
+        other.Team = Teams.Blue;
+        Assert.True(Sweep(8) < 1);
+        world.Shutdown();
+        _world = null;
+        Assert.Equal("old.md3", GameHooks.ResolveAsset(null, "old.md3", false));
+        Assert.Equal(0, GameHooks.JoinRequest.Count);
+        Assert.Equal(0, GameHooks.PlayerContact.Count);
+        Assert.Equal(0, GameHooks.ServerCommand.Count);
+        Assert.Equal(0, GameHooks.ChatFormat.Count);
+    }
+
+    [Fact]
     public void ReplayDoesNotLoadLiveServerMods()
     {
         var mod = new ProbeMod();
@@ -712,10 +783,13 @@ public sealed class ServerModHostTests : IDisposable
         // Several process-wide seams (PlayerPhysics.SpecialCommandGiveAll, Teleporters.OnPlayerFixAngle, ...) point
         // at the last world until the next one takes them over, and that world still knows its gametype.
         Join(Boot(Array.Empty<IVortexServerMod>()));
-        for (int i = 0; i < 20 && context.IsAlive; i++)
+        for (int i = 0; i < 40 && context.IsAlive; i++)
         {
-            GC.Collect();
+            GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: true);
             GC.WaitForPendingFinalizers();
+            GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: true);
+            if (context.IsAlive && i >= 3)
+                System.Threading.Thread.Sleep(10);
         }
         Assert.False(context.IsAlive, "something still refers to the mod's assembly");
     }
@@ -781,7 +855,14 @@ public sealed class ServerModHostTests : IDisposable
             ?? throw new InvalidOperationException("could not create bridge");
         manager.AttachTransport(bridge);
         var host = new ModClientSessionTests.RecordingHost();
-        using ModClientSession session = new(ModOfferFixture.Options(), new ModCache(_dir.Sub("roundtrip")), new ModConsentStore(), host);
+        List<string> sessionLogs = new();
+        // Give Wasmtime ample frame budget so brief OS scheduler pauses on loaded CI runners do not
+        // trip the 8 ms default epoch watchdog mid-delivery (watchdog budgets are tested in ModSandboxTests).
+        ModClientOptions sessionOptions = ModOfferFixture.Options() with
+        {
+            LimitCeiling = ModLimits.Default with { FrameBudgetMs = 250 },
+        };
+        using ModClientSession session = new(sessionOptions, new ModCache(_dir.Sub("roundtrip")), new ModConsentStore(), host, sessionLogs.Add);
         bridge.PeerAccepted(7, 0);
         for (double now = 0; now < 5 && host.Logs.Count == 0; now += 0.05)
         {
@@ -795,9 +876,9 @@ public sealed class ServerModHostTests : IDisposable
         Assert.Empty(manager.Errors);
         Assert.True(sent);
         Assert.Equal((7, "ping"), Assert.Single(received));
+        Assert.True(session.Offer.State == ModClientState.Active, $"session left Active ({session.Offer.State}): {string.Join(" | ", sessionLogs)}");
         Assert.Equal("reply", Assert.Single(host.Logs));
         Assert.Equal(0, host.DirectSends);
-        Assert.Equal(ModClientState.Active, session.Offer.State);
     }
 
     [Fact]

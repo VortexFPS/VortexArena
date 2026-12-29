@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "map": "geoplanetary",
+  "image_size": 1024,
+  "world_mins": [-1504, -2688, -328.46777],
+  "world_maxs": [2016, 6272, 1056.0312],
+  "center": [256, 1792, 363.78174],
+  "ortho_size": 9735,
+  "tilt_degrees": 15,
+  "floor_z": -328.46777,
+  "ceiling_z": 1056.0312,
+  "reference_z": 64.03125,
+  "u_from_xyz1": [0.00010272214, 0, 0, 0.47370315],
+  "v_from_xyz1": [0, -9.9221965E-05, -2.6586446E-05, 0.6874774]
+}

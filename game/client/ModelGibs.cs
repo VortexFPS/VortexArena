@@ -3,7 +3,9 @@ using System.Collections.Generic;
 using Godot;
 using VortexArena.Common.Gameplay;
 using VortexArena.Common.Services;
+using VortexArena.Engine.Effects;
 using NVec3 = System.Numerics.Vector3;
+using VortexArena.Common.Presentation;
 
 namespace VortexArena.Game.Client;
 
@@ -41,6 +43,8 @@ public sealed partial class ModelGibs : Node3D
     /// <summary>Host model loader (e.g. <c>AssetLoader.LoadModel</c>); null =&gt; generated placeholder chunks.</summary>
     public Func<string, Node3D?>? ModelLoader { get; set; }
     internal Func<string, int, Node3D?>? SkinnedModelLoader { get; set; }
+    /// <summary>Optional <see cref="SharedMeshCache"/> ownership scope (non-null for private loaders).</summary>
+    internal object? MeshCacheScope { get; set; }
 
     // The MD3 limb models a normal (type 0x01) gib splash tosses (gibs.qc). The fast chunk.mdl is a Quake1 MDL.
     private static readonly (string Path, float Height, float BaseSpeed)[] LimbModels =
@@ -131,11 +135,24 @@ public sealed partial class ModelGibs : Node3D
         public float Lifetime, FloorZ, GravityScale;
         public bool DestroyOnTouch;
         public uint FragmentRandom; // Per-fragment jitter state, advanced only on committed tics.
+        public NVec3 HalfSize, TrailFrom;
+        public float Size;          // drawn this many times its size; 0 is as it is
+        public bool Flat, Bloody;   // lies flat when it rests; leaves blood where it goes
+        public byte Marks;          // how many it has left
+        public GoreKind Kind;
     }
 
     private readonly RubblePool<Gib> _pool = new();
     private readonly RubblePool<Gib> _shellfrags = new();
     private const int ShellfragLimit = 64;
+
+    /// <summary>[T76] Remove every live gib and shell fragment (replay ClearTransients, spec §7). The next frame
+    /// hides the batches.</summary>
+    public void Clear()
+    {
+        _pool.Clear();
+        _shellfrags.Clear();
+    }
 
     /// <summary>One MultiMesh batch per distinct gib model (mesh/material resolved once via SharedMeshCache).</summary>
     private sealed class Batch
@@ -164,7 +181,12 @@ public sealed partial class ModelGibs : Node3D
         amount = Math.Min(amount, MaxSplashAmount);
         if (GibRandom() < amount)
             Toss("models/gibs/eye.md3", origin, velocity, RandomGibVector() * 150f, floorZ, false, origin, species);
-        if (GibRandom() < amount)
+        bool gore = Gore;
+        GoreKind kind = KindOf(species);
+        bool ownLimbs = gore && TossBody(origin, velocity, amount, floorZ, kind);
+        if (gore && kind != GoreKind.Machine)
+            TossInsides(origin, velocity, amount, floorZ, kind);
+        if (!ownLimbs && GibRandom() < amount)
             Toss("models/gibs/bloodyskull.md3", origin + RandomGibVector() * 16f, velocity, RandomGibVector() * 100f, floorZ, false, origin, species);
 
         // Per the QC loop: for c in 0..amount, gate each limb on (amount-c) so early iterations spawn more.
@@ -173,6 +195,9 @@ public sealed partial class ModelGibs : Node3D
             float randomValue = amount - c;
             foreach (var limb in LimbModels)
             {
+                // The player has two arms. Those built of loose fittings shed them as well.
+                if (ownLimbs && species is not (ModelSpecies.RobotRusty or ModelSpecies.RobotShiny))
+                    break;
                 if (GibRandom() < randomValue)
                 {
                     NVec3 jitter = RandomGibVector() * 16f + new NVec3(0f, 0f, limb.Height);
@@ -217,7 +242,7 @@ public sealed partial class ModelGibs : Node3D
         {
             modelPath = modelPath == "models/gibs/bloodyskull.md3"
                 ? "models/gibs/robo.md3"
-                : RobotFragments[GD.Randi() % (uint)RobotFragments.Length];
+                : RobotFragments[VisualRandom.Gibs.NextUInt() % (uint)RobotFragments.Length];
             skin = species == ModelSpecies.RobotShiny ? 1 : 0;
         }
 
@@ -229,6 +254,10 @@ public sealed partial class ModelGibs : Node3D
             FloorZ = floorZ,
             DestroyOnTouch = destroyOnTouch,
             GravityScale = 1f,
+            HalfSize = GibHalfSize,
+            Bloody = KindOf(species) != GoreKind.Machine && Gore,
+            Kind = KindOf(species),
+            TrailFrom = origin,
         };
         return this;
     }
@@ -256,7 +285,7 @@ public sealed partial class ModelGibs : Node3D
                 GravityScale = 0.15f,
                 Lifetime = 3f,
                 FloorZ = float.NegativeInfinity,
-                FragmentRandom = GD.Randi() | 1u,
+                FragmentRandom = VisualRandom.Gibs.NextUInt() | 1u,
             };
         }
     }
@@ -269,8 +298,10 @@ public sealed partial class ModelGibs : Node3D
         if (dt <= 0.0)
             return;
 
-        if (_pool.IsEmpty && _shellfrags.IsEmpty)
+        if (_pool.IsEmpty && _shellfrags.IsEmpty && _limbs.IsEmpty && _drops.IsEmpty)
         {
+            for (int i = 0; i < _limbNodes.Count; i++)
+                HideLimb(i);
             for (int b = 0; b < _batches.Count; b++)
                 if (_batches[b].Visible != 0)
                 {
@@ -288,8 +319,11 @@ public sealed partial class ModelGibs : Node3D
         Array.Clear(_packCounts, 0, _packCounts.Length);
 
         DebrisTiming timing = DebrisTiming.Read(Cvars, "cl_gibs_ticrate", "cl_gibs_sloppy", 0.1f);
-        PackGibs(_pool, dt, timing, GibHalfSize, removeOnNoImpact: true);
-        PackGibs(_shellfrags, dt, timing, NVec3.Zero, removeOnNoImpact: false);
+        (_smearsLeft, _trailsLeft) = (SmearsPerFrame, TrailsPerFrame);
+        TickLimbs(dt, timing);
+        PackGibs(_pool, dt, timing, removeOnNoImpact: true);
+        PackGibs(_shellfrags, dt, timing, removeOnNoImpact: false);
+        PackGibs(_drops, dt, timing with { Ticrate = DropTicrate }, removeOnNoImpact: true);
 
         for (int b = 0; b < _batches.Count; b++)
         {
@@ -306,8 +340,7 @@ public sealed partial class ModelGibs : Node3D
         }
     }
 
-    private void PackGibs(RubblePool<Gib> pool, double dt, DebrisTiming timing,
-        NVec3 halfSize, bool removeOnNoImpact)
+    private void PackGibs(RubblePool<Gib> pool, double dt, DebrisTiming timing, bool removeOnNoImpact)
     {
         for (int i = 0; i < pool.Length; i++)
         {
@@ -322,8 +355,11 @@ public sealed partial class ModelGibs : Node3D
             int steps = g.Motion.Schedule(dt, timing.Ticrate, out double step, out double remainder);
             for (int j = 0; j < steps && !g.Motion.Resting; j++)
             {
-                if (!g.Motion.Step((float)step, gravity, BounceFactor, g.FloorZ, halfSize,
-                    WorldTrace, g.DestroyOnTouch, removeOnNoImpact, removeInSolid: false, out _))
+                bool stays = g.Motion.Step((float)step, gravity, BounceFactor, g.FloorZ, g.HalfSize,
+                    WorldTrace, g.DestroyOnTouch, removeOnNoImpact, removeInSolid: false, out DebrisImpact? touch);
+                if (g.Bloody && touch is not null)
+                    TryMark(touch, ref g.Marks, g.HalfSize.X, g.Size > 0f ? 3f + 2f * g.Size : 9f, g.Kind);
+                if (!stays)
                 {
                     pool.Remove(i);
                     break;
@@ -345,7 +381,11 @@ public sealed partial class ModelGibs : Node3D
             float remaining = (float)(g.Lifetime - g.Age);
             float sink = (1f - Math.Clamp(remaining, 0f, 1f)) * SinkDepth;
             Transform3D pose = g.Motion.Draw((float)remainder, gravity, timing.Sloppy, g.FloorZ,
-                halfSize, WorldTrace, flattenOnGround: false, sink, out _);
+                g.HalfSize, WorldTrace, flattenOnGround: g.Flat, sink, out _);
+            if (g.Size > 0f)
+                pose.Basis = pose.Basis.Scaled(Vector3.One * g.Size);
+            if (g.Bloody && !g.DestroyOnTouch)
+                TryBleed(g.Motion, ref g.TrailFrom, g.Kind);
             b.Mesh.SetInstanceTransform(idx, pose * b.BaseXform);
         }
     }
@@ -396,9 +436,11 @@ public sealed partial class ModelGibs : Node3D
     /// gib model EVER); generated chunk fallback when the loader is unwired or the parse fails.</summary>
     private (Mesh, Material?, Transform3D) ResolveMesh(string modelPath, int skin = 0)
     {
+        if (modelPath.StartsWith(OrganPrefix, StringComparison.Ordinal))
+            return ResolveOrgan(modelPath, skin);
         string key = skin == 0 ? modelPath : $"{modelPath}#skin{skin}";
         if (SharedMeshCache.Instantiate(key,
-                () => SkinnedModelLoader?.Invoke(modelPath, skin) ?? ModelLoader?.Invoke(modelPath)) is { } mi)
+                () => SkinnedModelLoader?.Invoke(modelPath, skin) ?? ModelLoader?.Invoke(modelPath), MeshCacheScope) is { } mi)
         {
             Material? mat = mi.MaterialOverride;
             if (mat is null && mi.GetSurfaceOverrideMaterialCount() > 0)
@@ -476,11 +518,12 @@ public sealed partial class ModelGibs : Node3D
             }
         }
         AddWarm("models/vehicles/clusterbomb_fragment.md3", 0);
+        AddGoreWarmups(list, AddWarm);
         return list;
     }
 
     private static NVec3 RandomVec()
-        => new((float)GD.RandRange(-1.0, 1.0), (float)GD.RandRange(-1.0, 1.0), (float)GD.RandRange(-1.0, 1.0));
+        => new((float)VisualRandom.Gibs.Range(-1.0, 1.0), (float)VisualRandom.Gibs.Range(-1.0, 1.0), (float)VisualRandom.Gibs.Range(-1.0, 1.0));
 
     private float Cvar(string name, float fallback)
     {
@@ -490,7 +533,7 @@ public sealed partial class ModelGibs : Node3D
 
     // CSQC lib/random.qc uses three unsigned prandom() values, each in [0, 1).
     // The Raptor code uses the separate, signed randomvec() distribution.
-    private static float GibRandom() => (GD.Randi() >> 16) / 65536f;
+    private static float GibRandom() => (VisualRandom.Gibs.NextUInt() >> 16) / 65536f;
 
     private static NVec3 RandomGibVector()
     {

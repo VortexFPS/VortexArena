@@ -1079,5 +1079,216 @@ public sealed class DecorRendererModelTests
         Assert.Equal(2, batches.Length);
         Assert.Contains(1, sunlitRooms);
         Assert.DoesNotContain(2, sunlitRooms);
+        Assert.True(Assert.Single(batches, b => b.Runs[0].RoomId == 1).Sunlit);
+        Assert.False(Assert.Single(batches, b => b.Runs[0].RoomId == 2).Sunlit);
+    }
+
+    [Fact]
+    public void UnbakedAmbientFallbackContracts_AreWiredAcrossWorldBlocksDecorAndRuntime()
+    {
+        string repoRoot = TestPaths.RepoRoot;
+        string worldShaderSrc = File.ReadAllText(Path.Combine(repoRoot, "game", "vmap", "EditorWorldShader.cs"));
+        string blendShaderSrc = File.ReadAllText(Path.Combine(repoRoot, "game", "vmap", "EditorBlendShader.cs"));
+        string decorShaderSrc = File.ReadAllText(Path.Combine(repoRoot, "game", "decor", "EditorDecorShader.cs"));
+        string rendererSrc = File.ReadAllText(Path.Combine(repoRoot, "game", "decor", "DecorRenderer.cs"));
+        string vmapSrc = File.ReadAllText(Path.Combine(repoRoot, "game", "vmap", "VmapMapBuilder.cs"));
+        string vmapBgSrc = File.ReadAllText(Path.Combine(repoRoot, "game", "vmap", "VmapMapBuilder.Background.cs"));
+        string blockWorldSrc = File.ReadAllText(Path.Combine(repoRoot, "game", "vmap", "EditorBlockWorld.cs"));
+        string netGameSrc = File.ReadAllText(Path.Combine(repoRoot, "game", "net", "NetGame.cs"));
+        string netDecorSrc = File.ReadAllText(Path.Combine(repoRoot, "game", "net", "NetGame.Decor.cs"));
+        string netLightingSrc = File.ReadAllText(Path.Combine(repoRoot, "game", "net", "NetGame.MapLighting.cs"));
+
+        // L1-A world & blend shaders disable scene ambient (preventing Legacy BindSceneAtmosphere double-lighting),
+        // support two-sided alpha cutouts, and use OriginalLightFunctions for dp_framebuffer parity.
+        Assert.Contains("AmbientFloorParam = \"ambient_floor\";", worldShaderSrc, StringComparison.Ordinal);
+        Assert.Contains("UnbakedFallbackMaskedInstance", worldShaderSrc, StringComparison.Ordinal);
+        Assert.Contains("cull_disabled, depth_draw_opaque, ambient_light_disabled;", worldShaderSrc, StringComparison.Ordinal);
+        Assert.Contains("cull_back, depth_draw_opaque, ambient_light_disabled;", worldShaderSrc, StringComparison.Ordinal);
+        Assert.Contains("UnbakedFallbackOverlayInstance(VmapBlend blend)", worldShaderSrc, StringComparison.Ordinal);
+        Assert.Contains("UnbakedFallbackInstance(VmapBlend blend)", blendShaderSrc, StringComparison.Ordinal);
+        Assert.Contains("EMISSION = original_light(base, vec3(clamp(ambient_floor, 0.0, 1.5) * hemi * key_fill), glow);", worldShaderSrc, StringComparison.Ordinal);
+
+        // Decor shader declares unlit_ambient_floor, folds it into glow inside LitOutput (zero TIME usage),
+        // and runs dp_display when unlit_ambient_floor > 0 even on Legacy (decor_map_lighting == false).
+        Assert.Contains("UnlitAmbientFloorParam = \"unlit_ambient_floor\";", decorShaderSrc, StringComparison.Ordinal);
+        Assert.Contains("uniform float unlit_ambient_floor = 0.0;", decorShaderSrc, StringComparison.Ordinal);
+        Assert.Contains("if (unlit_ambient_floor > 0.0 && overlay_mode == 0)", decorShaderSrc, StringComparison.Ordinal);
+        Assert.Contains("(decor_map_lighting || unlit_ambient_floor > 0.0) && overlay_mode == 0 && dp_framebuffer > 0.5", decorShaderSrc, StringComparison.Ordinal);
+
+        // DecorRenderer stores UnlitAmbientFloor per Picture and applies it to both non-glass pieces and surfaces.
+        Assert.Contains("UnlitAmbientFloor = clampedUnlitFloor,", rendererSrc, StringComparison.Ordinal);
+        Assert.Contains("mat.SetShaderParameter(EditorDecorShader.UnlitAmbientFloorParam, _unlitAmbientFloor);", rendererSrc, StringComparison.Ordinal);
+
+        // VmapMapBuilder and EditorBlockWorld pass fallback explicitly and reset static flags on clear/background build.
+        Assert.Contains("UnbakedAmbientFallback = !lit && unbakedAmbientFallback;", vmapSrc, StringComparison.Ordinal);
+        Assert.Contains("sm.SetShaderParameter(EditorWorldShader.AmbientFloorParam, UnbakedAmbientFloor);", vmapSrc, StringComparison.Ordinal);
+        Assert.Contains("UnbakedAmbientFallback = false;", vmapBgSrc, StringComparison.Ordinal);
+        Assert.Contains("VmapMapBuilder.ResolveBlockMaterial(", blockWorldSrc, StringComparison.Ordinal);
+        Assert.Contains("unbakedAmbientFallback, unbakedAmbientFloor", blockWorldSrc, StringComparison.Ordinal);
+
+        // NetGame validates legacy baked lightmaps via TryDeserialize + IsUsable before disabling fallback.
+        Assert.Contains("VmapLightmapAtlas.TryDeserialize(legacyLmBlob", netGameSrc, StringComparison.Ordinal);
+        Assert.Contains("Register(\"r_vmap_unlit_ambient\"", netGameSrc, StringComparison.Ordinal);
+        Assert.Contains("unlitAmbientFloor: useUnbakedFallback ? unlitAmbient * 0.80f : 0f", netGameSrc, StringComparison.Ordinal);
+        Assert.Contains("unlitAmbientFloor: unlitAmbientFloor", netDecorSrc, StringComparison.Ordinal);
+        Assert.Contains("decor.BindSceneAtmosphere(_worldEnv, sun);", netLightingSrc, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void VmapLightmapAtlas_TryDeserialize_RejectsCorruptEmptyAndOverflowBlobs()
+    {
+        Assert.False(VmapLightmapAtlas.TryDeserialize(null, out _));
+        Assert.False(VmapLightmapAtlas.TryDeserialize(Array.Empty<byte>(), out _));
+        Assert.False(VmapLightmapAtlas.TryDeserialize(new byte[] { 1, 2, 3, 4, 5, 6 }, out _));
+
+        // Empty serialized atlas (0 pages / 0 charts) deserializes safely but is NOT usable.
+        var empty = VmapLightmapAtlas.BuildCharts(new VmapDocument());
+        byte[] emptyBytes = empty.Serialize();
+        Assert.True(VmapLightmapAtlas.TryDeserialize(emptyBytes, out VmapLightmapAtlas? parsedEmpty));
+        Assert.NotNull(parsedEmpty);
+        Assert.False(parsedEmpty!.IsUsable);
+    }
+
+    [Fact]
+    public void RuntimeLighting_BindsDecorAtmosphereOnLegacyAndDefersUntilSkyIsReady()
+    {
+        string repoRoot = TestPaths.RepoRoot;
+        string lightingSrc = File.ReadAllText(Path.Combine(repoRoot, "game", "net", "NetGame.MapLighting.cs"));
+        string decorNetSrc = File.ReadAllText(Path.Combine(repoRoot, "game", "net", "NetGame.Decor.cs"));
+        string rendererSrc = File.ReadAllText(Path.Combine(repoRoot, "game", "decor", "DecorRenderer.cs"));
+
+        // S19-A: BindRuntimeLighting must not early-return on LightingPath.Legacy before binding VmapRuntimeDecorRenderer.
+        int bindStart = lightingSrc.IndexOf("private void BindRuntimeLighting()", StringComparison.Ordinal);
+        int bindEnd = lightingSrc.IndexOf("private static void AddLiveLights(", bindStart, StringComparison.Ordinal);
+        string bindBody = lightingSrc[bindStart..bindEnd];
+        Assert.DoesNotContain("MapLighting.Read(_vmapDoc).Path == LightingPath.Legacy) return;", bindBody, StringComparison.Ordinal);
+        Assert.Contains("decor.BindSceneAtmosphere(_worldEnv, sun);", bindBody, StringComparison.Ordinal);
+        Assert.Contains("SceneLightingSettings.NoteSkyChanged(_worldEnv.Sky);", bindBody, StringComparison.Ordinal);
+        Assert.Contains("SceneLightingSettings.NoteMapFogChanged();", bindBody, StringComparison.Ordinal);
+
+        // AttachVmapRuntimeDecoration defers atmosphere binding until BindRuntimeLighting runs after AddLight/ApplyMapSky.
+        int attachStart = decorNetSrc.IndexOf("private void AttachVmapRuntimeDecoration(", StringComparison.Ordinal);
+        string attachBody = decorNetSrc[attachStart..];
+        Assert.Contains("deferAtmosphere: true", attachBody, StringComparison.Ordinal);
+        Assert.Contains("worldEnvironment: null", attachBody, StringComparison.Ordinal);
+
+        // DecorRenderer respects _atmosphereDeferred until BindSceneAtmosphere is called.
+        Assert.Contains("_atmosphereDeferred", rendererSrc, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void FourKShaderAndLiquidOptimizations_RemainWired()
+    {
+        string repoRoot = TestPaths.RepoRoot;
+        string shaderSrc = File.ReadAllText(Path.Combine(repoRoot, "game", "decor", "EditorDecorShader.cs"));
+        string exactSrc = File.ReadAllText(Path.Combine(repoRoot, "game", "decor", "EditorDecorShader.Exact.cs"));
+        string liquidShaderSrc = File.ReadAllText(Path.Combine(repoRoot, "game", "vmap", "VmapLiquids.Shaders.cs"));
+
+        // S22-A: 3D noise volume, dead-fetch guards, flat paved lattice, and per-batch radiance probe rows.
+        Assert.Contains("uniform sampler3D noise_vol", shaderSrc, StringComparison.Ordinal);
+        Assert.Contains("uniform bool full_material_cover = false;", shaderSrc, StringComparison.Ordinal);
+        Assert.Contains("uniform bool has_normal_map = true;", shaderSrc, StringComparison.Ordinal);
+        Assert.Contains("uniform bool has_glow_map = true;", shaderSrc, StringComparison.Ordinal);
+        Assert.Contains("void decor_material_flat(", shaderSrc, StringComparison.Ordinal);
+        Assert.Contains("uniform float capture_rows[16];", shaderSrc, StringComparison.Ordinal);
+
+        // Paving must be specialised per active value (removed from Counts).
+        int countsStart = exactSrc.IndexOf("Counts = [", StringComparison.Ordinal);
+        string countsLine = exactSrc[countsStart..exactSrc.IndexOf(';', countsStart)];
+        Assert.DoesNotContain("\"paving\"", countsLine, StringComparison.Ordinal);
+
+        // Liquid shader caches web(q, lod) once per pixel and uses scalar depth_z in reflection raymarch.
+        Assert.Contains("vec3 caust = web(q,lod);", liquidShaderSrc, StringComparison.Ordinal);
+        Assert.Contains("float depth_z(float d, mat4 inv)", liquidShaderSrc, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void BalancedBakedLightFolding_TestsSunOmniAndSpotPlaneCulling()
+    {
+        var boxMin = new Vector3(0f, 0f, 0f);
+        var boxMax = new Vector3(128f, 128f, 128f);
+
+        // Sunlit material always receives live world light regardless of local lights.
+        Assert.True(DecorRoomLight.MaterialReceivesLiveWorldLight(
+            receivesSun: true, boxMin, boxMax, Array.Empty<DecorRoomLight.LiveWorldLight>()));
+
+        // Shaded material with no local lights folds to baked-only shading.
+        Assert.False(DecorRoomLight.MaterialReceivesLiveWorldLight(
+            receivesSun: false, boxMin, boxMax, Array.Empty<DecorRoomLight.LiveWorldLight>()));
+
+        // Omnidirectional light inside range touches the box; outside range or zero range does not.
+        Assert.True(DecorRoomLight.MaterialReceivesLiveWorldLight(
+            receivesSun: false, boxMin, boxMax,
+            [new DecorRoomLight.LiveWorldLight(new Vector3(200f, 64f, 64f), 100f)]));
+        Assert.False(DecorRoomLight.MaterialReceivesLiveWorldLight(
+            receivesSun: false, boxMin, boxMax,
+            [new DecorRoomLight.LiveWorldLight(new Vector3(300f, 64f, 64f), 100f)]));
+        Assert.False(DecorRoomLight.MaterialReceivesLiveWorldLight(
+            receivesSun: false, boxMin, boxMax,
+            [new DecorRoomLight.LiveWorldLight(new Vector3(64f, 64f, 64f), 0f)]));
+
+        // Spotlight aiming toward +X excludes a room strictly behind its origin (-X), but includes one in front.
+        var spotFacingPlusX = new DecorRoomLight.LiveWorldLight(
+            CenterQuake: new Vector3(200f, 64f, 64f),
+            Range: 256f,
+            SpotDirQuake: Vector3.UnitX);
+        Assert.False(DecorRoomLight.MaterialReceivesLiveWorldLight(
+            receivesSun: false, boxMin, boxMax, [spotFacingPlusX]));
+
+        var spotFacingMinusX = spotFacingPlusX with { SpotDirQuake = -Vector3.UnitX };
+        Assert.True(DecorRoomLight.MaterialReceivesLiveWorldLight(
+            receivesSun: false, boxMin, boxMax, [spotFacingMinusX]));
+    }
+
+    [Fact]
+    public void LegacyRuntimeLightBudget_CapsDynamicAndWorldLightsWithoutRestrictingEditor()
+    {
+        const uint worldLayers = (1u << 1) | (1u << 12);
+
+        // Runtime Legacy clamps requested preview budgets to LegacyRuntimeMaxDynamicLights (8).
+        Assert.Equal(DecorRoomLight.LegacyRuntimeMaxDynamicLights,
+            DecorRoomLight.ResolveLegacyDynamicLightBudget(24, editable: false));
+        Assert.Equal(5, DecorRoomLight.ResolveLegacyDynamicLightBudget(5, editable: false));
+        Assert.Equal(0, DecorRoomLight.ResolveLegacyDynamicLightBudget(-2, editable: false));
+
+        // Editor preview stays uncapped so mappers see the requested interactive budget.
+        Assert.Equal(24, DecorRoomLight.ResolveLegacyDynamicLightBudget(24, editable: true));
+
+        // First LegacyRuntimeMaxWorldLights (4) illuminate world + actors; excess Legacy runtime lights exclude world layers.
+        for (int i = 0; i < DecorRoomLight.LegacyRuntimeMaxWorldLights; i++)
+            Assert.Equal(0xFFFFFu, DecorRoomLight.ResolveDynamicLightCullMask(false, false, false, i, worldLayers));
+        Assert.Equal(0xFFFFFu & ~worldLayers,
+            DecorRoomLight.ResolveDynamicLightCullMask(false, false, false, DecorRoomLight.LegacyRuntimeMaxWorldLights, worldLayers));
+        // Editor Legacy keeps all lights world-affecting; Enhanced only allows shadowed lights on world layers.
+        Assert.Equal(0xFFFFFu, DecorRoomLight.ResolveDynamicLightCullMask(false, false, true, 10, worldLayers));
+        Assert.Equal(0xFFFFFu, DecorRoomLight.ResolveDynamicLightCullMask(true, true, false, 10, worldLayers));
+        Assert.Equal(0xFFFFFu & ~worldLayers, DecorRoomLight.ResolveDynamicLightCullMask(true, false, false, 0, worldLayers));
+    }
+
+    [Fact]
+    public void S24_S25_S27_RuntimeWiring_RemainsIntact()
+    {
+        string repoRoot = TestPaths.RepoRoot;
+        string lightingSrc = File.ReadAllText(Path.Combine(repoRoot, "game", "decor", "DecorRenderer.Lighting.cs"));
+        string rendererSrc = File.ReadAllText(Path.Combine(repoRoot, "game", "decor", "DecorRenderer.cs"));
+        string scatterSrc = File.ReadAllText(Path.Combine(repoRoot, "game", "decor", "DecorRenderer.Scatter.cs"));
+        string netGameSrc = File.ReadAllText(Path.Combine(repoRoot, "game", "net", "NetGame.cs"));
+
+        // S24-A: LightSurface folds baked_light on out-of-range Balanced runtime materials via DecorRoomLight.
+        Assert.Contains("DecorRoomLight.MaterialReceivesLiveWorldLight(", lightingSrc, StringComparison.Ordinal);
+        Assert.Contains("var kitMatKey = (first.MaterialKey, groupSunlit, cellX, cellY, cellZ);", rendererSrc, StringComparison.Ordinal);
+
+        // S27-A: Legacy runtime caps live lights, puts meshes on WorldLayerMask, and uses ResolveDynamicLightCullMask.
+        Assert.Contains("DecorRoomLight.ResolveLegacyDynamicLightBudget(", rendererSrc, StringComparison.Ordinal);
+        Assert.Contains("DecorRoomLight.ResolveDynamicLightCullMask(", rendererSrc, StringComparison.Ordinal);
+        Assert.Contains("if (Enhanced || !_editable) instance.Layers = EditorLighting.WorldLayerMask;", scatterSrc, StringComparison.Ordinal);
+
+        // S25-A: Pure --connect clients must not overwrite decorated theme fog with pre-decoration ClientInit ServerFog.
+        Assert.Contains("internal bool OwnsThemeAtmosphere =>", rendererSrc, StringComparison.Ordinal);
+        int fogStart = netGameSrc.IndexOf("private void ApplyServerMapFog()", StringComparison.Ordinal);
+        int fogEnd = netGameSrc.IndexOf("private void ConfigureRadarMap(", fogStart, StringComparison.Ordinal);
+        string fogBody = netGameSrc[fogStart..fogEnd];
+        Assert.Contains("VmapRuntimeDecorRenderer", fogBody, StringComparison.Ordinal);
+        Assert.Contains("OwnsThemeAtmosphere: true", fogBody, StringComparison.Ordinal);
     }
 }

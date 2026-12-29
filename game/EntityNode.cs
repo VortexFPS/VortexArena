@@ -20,6 +20,11 @@ public partial class EntityNode : Node3D, IEntityPresence
     /// <summary>The bound simulation entity. Set this (and optionally <see cref="Entity.Presence"/>) after construction.</summary>
     public Entity? Entity { get; set; }
 
+    /// <summary>The model path and skin index currently built as children under this node, so
+    /// <c>ClientWorld.OnEntityUpdate</c> can detect in-place model/skin swaps on reused slots and rebuild cleanly.</summary>
+    public string BuiltModel { get; set; } = "";
+    public int BuiltSkin { get; set; }
+
     // Visibility has two independent owners that must AND together: gameplay (item respawn-ghost / death fade)
     // and the §12.8 entity PVS cull. Routing both through these setters keeps them from clobbering each other
     // (a faded-out item behind a wall stays hidden; an in-PVS ghosting item still shows its ghost).
@@ -221,7 +226,9 @@ public partial class EntityNode : Node3D, IEntityPresence
         // client time so a class bobs in phase, matching QC's anim_start_time == 0 path.
         if (Entity.ItemAnimate != 0 && !HoldStill)
         {
-            float time = Api.Services is not null ? Api.Clock.Time : 0f;
+            float time = VortexArena.Game.Client.ClientRenderTime.Clock > 0f
+                ? VortexArena.Game.Client.ClientRenderTime.Clock
+                : (Api.Services is not null ? Api.Clock.Time : 0f);
             (float bobHeight, float yawSpinDeg) = ItemBobAnim.Sample(Entity.ItemAnimate, time);
             position.Y += bobHeight; // Quake +Z (up) maps to Godot +Y under ToGodot=(x,z,-y)
             yawDeg += yawSpinDeg;
@@ -232,7 +239,9 @@ public partial class EntityNode : Node3D, IEntityPresence
         // a full 360°). Keys-only in all of Base; carried as a render-only bool on the shared edict.
         if (Entity.ModelSpinRotate)
         {
-            float time = Api.Services is not null ? Api.Clock.Time : 0f;
+            float time = VortexArena.Game.Client.ClientRenderTime.Clock > 0f
+                ? VortexArena.Game.Client.ClientRenderTime.Clock
+                : (Api.Services is not null ? Api.Clock.Time : 0f);
             yawDeg += 100f * (time % 3.6f);
         }
 

@@ -32,6 +32,9 @@ public sealed partial class AtmosphereHost : Node3D
     private SkyWorker? _worker;
     private Godot.Environment? _env;
     private WeatherView? _view;
+    private FootprintLayer? _prints;
+    private GroundState _ground;
+    private bool _groundKnown;
 
     // Sky.
     private string _skyText = "", _shownText = "";
@@ -64,6 +67,8 @@ public sealed partial class AtmosphereHost : Node3D
     public bool FogRequired { get; set; }
 
     public AtmoValues Weather { get; private set; } = new(WeatherSchema.Schema);
+    internal (string? Stage, long Started) SkyProgress => _worker?.Progress ?? default;
+    internal string? TakeSkyWarning() => _worker?.TakeWarning();
     public bool HasSky => _sky is not null;
     public int WeatherQuality => _weatherQuality;
     public SkyLight? Light { get; private set; }
@@ -98,6 +103,7 @@ public sealed partial class AtmosphereHost : Node3D
         ProcessPriority = 90;   // after everything that may write to the environment in the same frame
         _view = new WeatherView { Name = "WeatherView" };
         AddChild(_view);
+        AddChild(_prints = new FootprintLayer { Name = "Footprints" });
     }
 
     public override void _ExitTree()
@@ -110,9 +116,15 @@ public sealed partial class AtmosphereHost : Node3D
         _worker = null;
         _loading?.Drop();
         _loading = null;
-        if (_look is not null && _env is not null && IsInstanceValid(_env) && ReferenceEquals(_env.Sky, _look.Sky))
+        if (_env is not null && IsInstanceValid(_env)
+            && ((_look is not null && ReferenceEquals(_env.Sky, _look.Sky))
+                || (_wrapped is not null && ReferenceEquals(_env.Sky, _wrapped.Sky))))
             _env.Sky = _original;
         Show(null);
+        _wrapped?.Dispose();
+        _wrapped = null;
+        _reading = null;
+        _original = null;
         foreach ((SkyLook old, _) in _retired)
             old.Dispose();
         _retired.Clear();
@@ -150,6 +162,24 @@ public sealed partial class AtmosphereHost : Node3D
     /// <summary>What lies open to the sky. Null until it is known; weather then falls everywhere.</summary>
     public void SetExposure(SkyExposure? map) => _view?.SetExposure(map);
 
+    /// <summary>What lies open to the sky, or null while that is not known.</summary>
+    public SkyExposure? Exposure => _view?.Exposure;
+    internal ShelterTextures Shelter => _view?.Shelter ?? default;
+
+    /// <summary>What the weather has left on the ground at a place: water, snow, ash or nothing.</summary>
+    public GroundSample GroundAt(NVec3 point, NVec3 normal)
+        => _weatherQuality > 0 && !_clock.Order.IsEmpty ? WeatherGround.At(Exposure, point, normal, Weather, _ground.Tide, _ground.Rain) : default;
+
+    /// <summary>Finds the floor under a boot. Without it there are no footprints.</summary>
+    public GroundProbe? Floor { get; set; }
+
+    /// <summary>True while steps can leave prints.</summary>
+    public bool WantsFootfalls => _prints?.Active ?? false;
+
+    /// <summary>A boot came down. The place may be a little above or below the floor.</summary>
+    /// <param name="walker">Number of the player, to know which soles are wet.</param>
+    public void Step(int walker, in Footfall step) => _prints?.Add(walker, step);
+
     /// <summary>Call before code that rewrites the map's fog, so that it does not see the weather's share.</summary>
     public void ReleaseFog()
     {
@@ -168,14 +198,22 @@ public sealed partial class AtmosphereHost : Node3D
         if (AtmoChoice.TryParse(text, AtmoCatalog.Skies, out AtmoChoice choice))
         {
             _sky = choice.Resolve(AtmoCatalog.Skies);
-            _worker?.Ask(_sky, SizeFor(_skyQuality), editing);
+            RequestSky(_sky, _skyQuality, editing);
             return;
         }
         _sky = null;
+        _worker?.Clear();
         Show(null);
         Light = null;
         _cursor = 1f;
         Restore();
+    }
+
+    private void RequestSky(AtmoValues values, int quality, bool editing)
+    {
+        _loading?.Drop();
+        _loading = null;
+        _worker?.Ask(values, SizeFor(quality), editing);
     }
 
     private static SkyBakeSize SizeFor(int quality) => quality switch
@@ -214,7 +252,11 @@ public sealed partial class AtmosphereHost : Node3D
         {
             _original = now;
             _originalKnown = true;
-            _wrapped = null;
+            if (_wrapped is not null)
+            {
+                _retired.Add((_wrapped, 3));
+                _wrapped = null;
+            }
             _reading = null;
         }
         else if (!_originalKnown && now is not null && !SkyLook.IsOurs(now))
@@ -256,7 +298,10 @@ public sealed partial class AtmosphereHost : Node3D
                 WorldTint.SetWeather(Vector3.One, Vector3.One);
                 _fog.Update(_env, 0f, default);
             }
-            _view?.Show(new WeatherFrame(Weather, false, _weatherQuality, 0.0, 0f, 0f, default, 1f, null, default, _volume, 0f));
+            _groundKnown = false;
+            var idle = new WeatherFrame(Weather, false, _weatherQuality, 0.0, 0f, 0f, default, 1f, null, default, _volume, 0f, default);
+            _view?.Show(idle);
+            _prints?.Next(this, idle, Vector3.One, _view?.Prepared ?? false);
             if (!(_view?.Preparing ?? false))
                 _idleNeutralPushed = true;
             return;
@@ -291,11 +336,17 @@ public sealed partial class AtmosphereHost : Node3D
         float dt = (float)Math.Min(delta, 0.1);
         _seconds += delta;
         float t = (float)(_seconds % 100000.0);
-        float gust = 1f + w.Get(WeatherView.Gusts) * 0.8f * (MathF.Sin(t * 0.37f) * 0.5f + MathF.Sin(t * 0.93f + 1.3f) * 0.3f + MathF.Sin(t * 2.1f + 0.4f) * 0.2f);
+        float gust = WeatherMotion.Gust(t, w.Get(WeatherView.Gusts));
         float az = Mathf.DegToRad(w.Get(WeatherView.WindAz)), speed = w.Get(WeatherView.Wind) * WeatherView.UnitsPerMetre * gust;
         var wind = new Vector3(MathF.Cos(az) * speed, 0f, -MathF.Sin(az) * speed);
         _windX = Wrap(_windX + wind.X * dt);
         _windZ = Wrap(_windZ + wind.Z * dt);
+
+        // The dry strip behind a wall moves slowly when the wind turns or the rain ends.
+        System.Numerics.Vector2 rain = on ? WeatherMotion.MeanSlant(w) : default;
+        _ground = new GroundState(_groundKnown ? System.Numerics.Vector2.Lerp(rain, _ground.Rain, MathF.Exp(-dt / 3f)) : rain,
+            WeatherMotion.Tide(server, w, gust));
+        _groundKnown = on;
 
         SkyLook? look = _look ?? _wrapped;
         float level = look?.Level ?? 1f;
@@ -315,7 +366,9 @@ public sealed partial class AtmosphereHost : Node3D
         WorldTint.SetWeather(cool * (1f + shine * 0.45f), Vector3.One.Lerp(cool, 0.5f) * (1f + shine * 0.3f));
 
         _fog.Update(_env, fog, haze);
-        _view?.Show(new WeatherFrame(w, on, _weatherQuality, server, t, dt, wind, level, look, strike, _volume, low));
+        var frame = new WeatherFrame(w, on, _weatherQuality, server, t, dt, wind, level, look, strike, _volume, low, _ground);
+        _view?.Show(frame);
+        _prints?.Next(this, frame, _view?.Daylight ?? Vector3.One, _view?.Prepared ?? false);
     }
 
     private void LoadSky()
@@ -346,6 +399,7 @@ public sealed partial class AtmosphereHost : Node3D
             return;
         }
         Show(SkyLook.From(picture));
+        if (picture.Final) _worker?.Uploaded();
         Light = picture.Light;
         _cursor = 1f;
     }
@@ -403,7 +457,7 @@ public sealed partial class AtmosphereHost : Node3D
         {
             _skyQuality = quality;
             if (_sky is not null)
-                _worker?.Ask(_sky, SizeFor(quality), false);
+                RequestSky(_sky, quality, false);
         }
         ShowSky(false);
     }

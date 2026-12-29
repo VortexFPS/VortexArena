@@ -352,7 +352,7 @@ public class MenuHostTests
         Assert.Equal(0, rig.Handle("uri"));
         Assert.Equal(-4, rig.Float("sound"));
         Assert.Equal("192.0.2.7:26000", rig.String("resolved"));
-        Assert.False(new HashSet<string>(MenuBuiltinTable.Extensions).Contains("DP_CRYPTO"));
+        Assert.Contains("DP_CRYPTO", MenuBuiltinTable.Extensions);
         Assert.Empty(host.UnimplementedBuiltins);
     }
 

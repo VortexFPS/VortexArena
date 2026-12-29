@@ -4,43 +4,31 @@ using Godot;
 using VortexArena.Common.Framework;
 using VortexArena.Common.Services;
 using VortexArena.Engine.Collision;
+using VortexArena.Engine.Rendering;
 using VortexArena.Formats.Bsp;
 using VortexArena.Game.Loaders;
 using NVec3 = System.Numerics.Vector3;
+using VortexArena.Common.Presentation;
 
 namespace VortexArena.Game.Client.Particles;
 
 // =====================================================================================================
-//  Faithful decal SPLATS — the C# mirror of Darkplaces' R_DecalSystem (gl_rmain.c:9134-9710), the "new
-//  decal system" every particle decal routes through (CL_SpawnDecalParticleForSurface/ForPoint and
-//  CL_ImmediateBloodStain all call R_DecalSystem_SplatEntities).
+//  Marks on the world: bullet holes, scorches, blood. The successor to DarkPlaces' R_DecalSystem
+//  (gl_rmain.c:9134-9710), which every particle decal goes through (CL_SpawnDecalParticleForSurface/ForPoint
+//  and CL_ImmediateBloodStain all call R_DecalSystem_SplatEntities).
 //
-//  DP decals are NOT projected boxes: the decal quad is CLIPPED against the real surface triangles
-//  around the impact, producing geometry that CONFORMS to the wall — it wraps across edges and short
-//  ledges, and has no projection streaking. The clipped triangles draw with
-//  GL_ZERO / GL_ONE_MINUS_SRC_COLOR (gl_rmain.c:9705):
-//
-//      wall' = wall · (1 − tex·color)
-//
-//  i.e. the splat color is the amount of light REMOVED — multiplicative darkening that can never
-//  brighten the surface (a teal stain on a dark wall reads as a subtle teal-tinted burn, not a bright
-//  cyan patch), with GL_PolygonOffset for the surface bias (:9702) and double-sided, depth-tested,
-//  no-depth-write state. This node reproduces all of that:
-//
-//   * Geometry: brush faces from the static CollisionWorld overlapping the splat box are reconstructed
-//     (the corner points lying on each side plane), clipped Sutherland–Hodgman against the splat's
-//     6 box planes, fanned into triangles, and biased slightly off the surface (no polygon-offset in
-//     Godot shaders — a small geometric push reads the same).
-//   * Blend: an inline blend_mul shader outputs (1 − tex·color·fade) == DP's exact blendfunc.
-//   * Color: callers pass the INVMOD removal color exactly as DP feeds SplatEntities — staintex stains
-//     pre-complemented (1 − staincolor), blood/decal-block splats the raw particle color.
-//   * Lifecycle: full strength for DecalTime, fading over FadeTime (cl_decals_time/_fadetime), capped.
-//
-//  When no CollisionWorld is wired (pure --connect client) the splat falls back to a single flat quad
-//  perpendicular to the hit normal — still multiplicative, still streak-free, just not conforming.
+//   * Geometry: the map's own RENDER triangles around the impact are cut to the mark and the picture is laid
+//     over them, unrolled round corners (DecalWrap has the maths and why). Without render triangles the
+//     collision brushes serve, and a bare client gets one flat quad.
+//   * Colour: callers pass DarkPlaces' INVMOD colour, the light a mark REMOVES. Staintex stains come already
+//     complemented (1 - staincolor), blood and decal blocks as the raw particle colour.
+//   * Fog and light: GoreShaders.Decal lays the mark over the wall as a lit colour of its own and the engine
+//     fogs it like the wall. DarkPlaces' multiply, which this used to be, also darkens the fog in front of
+//     the wall. A legacy session keeps that multiply, since matching DarkPlaces is what it is for.
+//   * Life: full strength for DecalTime, gone over FadeTime (cl_decals_time/_fadetime), at most MaxSplats.
 // =====================================================================================================
 
-/// <summary>Surface-conforming multiplicative decal splats (DP R_DecalSystem). One node per map session;
+/// <summary>Marks that follow the world's surfaces (DP R_DecalSystem). One node per map session;
 /// the faithful particle backend routes every pt_decal / stain / blood mark here.</summary>
 public sealed partial class DecalSplats : Node3D
 {
@@ -57,12 +45,42 @@ public sealed partial class DecalSplats : Node3D
     /// multiplicative marks read at gameplay brightness.</summary>
     [Export] public float IntensityMultiplier { get; set; } = 2f;
 
-    /// <summary>Read a float cvar, honouring an explicit 0; unset returns <paramref name="fallback"/>.</summary>
-    private static float CvarOr(string name, float fallback)
+    /// <summary>Read a float cvar, honouring an explicit 0; unset returns false.</summary>
+    private static bool TryReadCvar(string name, out float value)
     {
         string s = VortexArena.Game.Menu.MenuState.Cvars.GetString(name);
-        return string.IsNullOrWhiteSpace(s) ? fallback : VortexArena.Game.Menu.MenuState.Cvars.GetFloat(name);
+        if (string.IsNullOrWhiteSpace(s))
+        {
+            value = 0f;
+            return false;
+        }
+        value = VortexArena.Game.Menu.MenuState.Cvars.GetFloat(name);
+        return true;
     }
+
+    /// <summary>The <c>cl_decals</c> switch. DarkPlaces defaults it to 1 and no shipped config sets it, so unset
+    /// means on and only an explicit 0 turns marks off.</summary>
+    public static bool Wanted => !TryReadCvar("cl_decals", out float on) || on != 0f;
+
+    private int _cvarVersion = int.MinValue;
+    private bool _cvHasDecalTime, _cvHasFadeTime;
+    private float _cvDecalTime, _cvFadeTime, _cvDrawDistance;
+
+    private void RefreshCvars()
+    {
+        int ver = VortexArena.Game.Menu.MenuState.Cvars.ChangeVersion;
+        if (ver != 0 && ver == _cvarVersion)
+            return;
+        _cvarVersion = ver;
+        _cvHasDecalTime = TryReadCvar("cl_decals_time", out _cvDecalTime);
+        _cvHasFadeTime = TryReadCvar("cl_decals_fadetime", out _cvFadeTime);
+        _cvDrawDistance = TryReadCvar("r_drawdecals_drawdistance", out float dd) ? dd : 0f;
+    }
+
+    /// <summary>Lock-free static world tracer wired by <see cref="EffectSystem.SetCollisionWorld"/> so
+    /// <see cref="ExecuteSplatPoint"/> probes static world geometry without acquiring the listen-server
+    /// simulation gate on every ray.</summary>
+    public ITraceService? WorldTrace { get; set; }
 
     /// <summary>The static collision world supplying brush faces to conform to (wired at map load via
     /// <see cref="EffectSystem.SetCollisionWorld"/>). Secondary geometry source — the render-triangle soup
@@ -78,24 +96,27 @@ public sealed partial class DecalSplats : Node3D
 
     private const float GridCell = 256f;          // qu per grid cell
     private float[]? _tris;                       // 9 floats per triangle (Quake space)
-    private Dictionary<long, List<int>> _grid = new();
+    private int[] _cellTris = Array.Empty<int>(); // flat CSR triangle index table (zero per-cell List<int> GC scan)
+    private Dictionary<long, (int Start, int Count)> _cellSpans = new();
     private int[] _triStamp = Array.Empty<int>(); // per-tri visited stamp (dedup across cells)
     private int _stamp;
 
     /// <summary>
-    /// Thread-safe precomputed splat triangle soup + spatial hash grid. Can be built on a worker thread right
-    /// after BSP parse and handed to <see cref="ApplyPreparedGeometry"/> on the main thread in &lt;0.1 ms.
+    /// Thread-safe precomputed splat triangle soup + flat CSR spatial hash grid. Can be built on a worker thread
+    /// right after BSP parse and handed to <see cref="ApplyPreparedGeometry"/> on the main thread in &lt;0.1 ms.
     /// </summary>
     public sealed class PreparedGeometry
     {
         internal readonly float[] Tris;
-        internal readonly Dictionary<long, List<int>> Grid;
+        internal readonly int[] CellTris;
+        internal readonly Dictionary<long, (int Start, int Count)> CellSpans;
         internal readonly int TriCount;
 
-        internal PreparedGeometry(float[] tris, Dictionary<long, List<int>> grid, int triCount)
+        internal PreparedGeometry(float[] tris, int[] cellTris, Dictionary<long, (int Start, int Count)> cellSpans, int triCount)
         {
             Tris = tris;
-            Grid = grid;
+            CellTris = cellTris;
+            CellSpans = cellSpans;
             TriCount = triCount;
         }
     }
@@ -104,8 +125,10 @@ public sealed partial class DecalSplats : Node3D
     /// Build the splat triangle soup + spatial grid from <paramref name="bsp"/> (pure C#, thread-safe,
     /// parallelizes patch tessellation and avoids per-triangle delegate allocations).
     /// </summary>
-    public static PreparedGeometry BuildPreparedGeometry(BspData bsp)
+    public static PreparedGeometry BuildPreparedGeometry(BspData bsp, float patchTolerance = 4f)
     {
+        // The caller passes the tolerance the drawn patches were cut with. Cut finer or coarser than the picture
+        // on the screen, a curve's marks would sink into it in places and hover in others.
         var tris = new List<float>(65536);
         if (bsp.Models.Length > 0)
         {
@@ -138,7 +161,7 @@ public sealed partial class DecalSplats : Node3D
                     System.Threading.Tasks.Parallel.For(0, patchFaces.Count, i =>
                     {
                         BspFace pf = bsp.Faces[patchFaces[i]];
-                        (int su, int sv) = BezierPatch.SubdivisionsForUV(pf, bsp.Vertices, 4.0f);
+                        (int su, int sv) = BezierPatch.SubdivisionsForUV(pf, bsp.Vertices, patchTolerance);
                         tessResults[i] = BezierPatch.Tessellate(pf, bsp.Vertices, su, sv);
                     });
                 }
@@ -147,7 +170,7 @@ public sealed partial class DecalSplats : Node3D
                     for (int i = 0; i < patchFaces.Count; i++)
                     {
                         BspFace pf = bsp.Faces[patchFaces[i]];
-                        (int su, int sv) = BezierPatch.SubdivisionsForUV(pf, bsp.Vertices, 4.0f);
+                        (int su, int sv) = BezierPatch.SubdivisionsForUV(pf, bsp.Vertices, patchTolerance);
                         tessResults[i] = BezierPatch.Tessellate(pf, bsp.Vertices, su, sv);
                     }
                 }
@@ -159,9 +182,8 @@ public sealed partial class DecalSplats : Node3D
                     var tIdx = tess.Indices;
                     for (int i = 0; i + 2 < tIdx.Count; i += 3)
                     {
-                        AddVec(tris, tVerts[tIdx[i]].Position);
-                        AddVec(tris, tVerts[tIdx[i + 1]].Position);
-                        AddVec(tris, tVerts[tIdx[i + 2]].Position);
+                        var (v0, v1, v2) = (tVerts[tIdx[i]], tVerts[tIdx[i + 1]], tVerts[tIdx[i + 2]]);
+                        AddFacing(tris, v0.Position, v1.Position, v2.Position, v0.Normal + v1.Normal + v2.Normal);
                     }
                 }
             }
@@ -171,6 +193,7 @@ public sealed partial class DecalSplats : Node3D
         int triCount = arr.Length / 9;
         var grid = new Dictionary<long, List<int>>(Math.Max(64, triCount / 32));
         const float invCell = 1f / GridCell;
+        int totalEntries = 0;
         for (int t = 0; t < triCount; t++)
         {
             int o = t * 9;
@@ -194,20 +217,35 @@ public sealed partial class DecalSplats : Node3D
                         if (!grid.TryGetValue(key, out List<int>? list))
                             grid[key] = list = new List<int>(8);
                         list.Add(t);
+                        totalEntries++;
                     }
         }
 
-        return new PreparedGeometry(arr, grid, triCount);
+        // Pack into one flat int[] + value-type span map so GC never scans thousands of long-lived List<int> objects.
+        int[] cellTris = totalEntries > 0 ? new int[totalEntries] : Array.Empty<int>();
+        var cellSpans = new Dictionary<long, (int Start, int Count)>(grid.Count);
+        int cursor = 0;
+        foreach (KeyValuePair<long, List<int>> kv in grid)
+        {
+            List<int> list = kv.Value;
+            int count = list.Count;
+            list.CopyTo(0, cellTris, cursor, count);
+            cellSpans[kv.Key] = (cursor, count);
+            cursor += count;
+        }
+
+        return new PreparedGeometry(arr, cellTris, cellSpans, triCount);
     }
 
     /// <summary>Attach a geometry soup prepared off-thread via <see cref="BuildPreparedGeometry"/>.</summary>
     public void ApplyPreparedGeometry(PreparedGeometry prepared)
     {
         _tris = prepared.Tris;
-        _grid = prepared.Grid;
+        _cellTris = prepared.CellTris;
+        _cellSpans = prepared.CellSpans;
         _triStamp = new int[prepared.TriCount];
         _stamp = 0;
-        GD.Print($"[DecalSplats] geometry: {prepared.TriCount} render triangles, {_grid.Count} grid cells");
+        GD.Print($"[DecalSplats] geometry: {prepared.TriCount} render triangles, {_cellSpans.Count} grid cells");
     }
 
     /// <summary>
@@ -215,18 +253,30 @@ public sealed partial class DecalSplats : Node3D
     /// tessellated bezier patches) — the same triangles DP's decal system clips against. Faces whose
     /// texture is NOMARKS / sky / nodraw never take marks. Call once at map load.
     /// </summary>
-    public void SetGeometry(BspData bsp) => ApplyPreparedGeometry(BuildPreparedGeometry(bsp));
+    public void SetGeometry(BspData bsp)
+        => ApplyPreparedGeometry(BuildPreparedGeometry(bsp, MapLoader.ReadSubdivisionTolerance()));
 
     private static void AddTri(List<float> tris, BspData bsp, BspFace face, int e)
     {
+        Span<int> at = stackalloc int[3];
         for (int k = 0; k < 3; k++)
         {
-            int idx = e + k;
-            int local = idx >= 0 && idx < bsp.Triangles.Length ? bsp.Triangles[idx] : 0;
-            int src = face.FirstVertex + local;
-            if (src < 0 || src >= bsp.Vertices.Length) src = 0;
-            AddVec(tris, bsp.Vertices[src].Position);
+            int src = face.FirstVertex + bsp.Triangles[e + k];
+            at[k] = src < 0 || src >= bsp.Vertices.Length ? 0 : src;
         }
+        BspVertex a = bsp.Vertices[at[0]], b = bsp.Vertices[at[1]], c = bsp.Vertices[at[2]];
+        AddFacing(tris, a.Position, b.Position, c.Position, a.Normal + b.Normal + c.Normal);
+    }
+
+    // Store the triangle so that the cross product of its edges points out of the surface. The files wind them
+    // the other way round, and the marks need to know which side of a wall is the outside.
+    private static void AddFacing(List<float> tris, NVec3 a, NVec3 b, NVec3 c, NVec3 normal)
+    {
+        // No usable normal in the file: Quake 3 winds clockwise as seen from the front.
+        bool flip = normal.LengthSquared() > 1e-6f ? NVec3.Dot(NVec3.Cross(b - a, c - a), normal) < 0f : true;
+        AddVec(tris, a);
+        AddVec(tris, flip ? c : b);
+        AddVec(tris, flip ? b : c);
     }
 
     private static void AddVec(List<float> tris, System.Numerics.Vector3 v)
@@ -245,18 +295,6 @@ public sealed partial class DecalSplats : Node3D
         return (sf & (Q3SurfaceFlags.NoMarks | Q3SurfaceFlags.Sky | Q3SurfaceFlags.NoDraw)) != 0;
     }
 
-    private static void ForEachCell(float minX, float minY, float minZ, float maxX, float maxY, float maxZ,
-        Action<long> visit)
-    {
-        int x0 = (int)MathF.Floor(minX / GridCell), x1 = (int)MathF.Floor(maxX / GridCell);
-        int y0 = (int)MathF.Floor(minY / GridCell), y1 = (int)MathF.Floor(maxY / GridCell);
-        int z0 = (int)MathF.Floor(minZ / GridCell), z1 = (int)MathF.Floor(maxZ / GridCell);
-        for (int x = x0; x <= x1; x++)
-            for (int y = y0; y <= y1; y++)
-                for (int z = z0; z <= z1; z++)
-                    visit(CellKey(x, y, z));
-    }
-
     private static long CellKey(int x, int y, int z)
         => ((long)(x & 0x1FFFFF) << 42) | ((long)(y & 0x1FFFFF) << 21) | (long)(z & 0x1FFFFF);
 
@@ -269,11 +307,8 @@ public sealed partial class DecalSplats : Node3D
 
     // Scratch buffers reused per splat (single-threaded scene calls — zero per-splat heap allocations).
     private readonly List<Brush> _brushScratch = new(32);
-    private readonly List<NVec3> _polyA = new(16);
-    private readonly List<NVec3> _polyB = new(16);
-    private readonly List<Vector3> _emitVerts = new(64);
-    private readonly List<Vector2> _emitUvs = new(64);
-    private readonly List<float> _emitFalloff = new(64);
+    private readonly List<NVec3> _face = new(16);
+    private readonly DecalWrap _wrap = new();
 
     // ---------------------------------------------------------------------------------------------
     //  Public API
@@ -288,17 +323,62 @@ public sealed partial class DecalSplats : Node3D
     /// particlefont cell.
     /// </summary>
     public void Splat(NVec3 org, NVec3 dir, float halfSize, Color removal, float alpha, int texnum)
+        => SplatOriented(org, dir, default, 1f, halfSize, removal, alpha, texnum, wet: false);
+
+    /// <summary>
+    /// A mark from a flying particle. <paramref name="travel"/> is the way it flew. DarkPlaces throws the picture
+    /// along that direction (cl_decals_newsystem_bloodsmears), which at a shallow angle smears it over
+    /// everything in the box; here the picture lies in the surface and is drawn out along the flight, longer the
+    /// shallower the hit. <paramref name="surface"/> is the surface's normal, or zero when the particle has only
+    /// just been born (CL_ImmediateBloodStain): then the surface is looked for just ahead.
+    /// </summary>
+    public void SplatStain(NVec3 org, NVec3 travel, NVec3 surface, float halfSize, Color removal, float alpha,
+        int texnum, bool wet)
+    {
+        if (DisplayFramebuffer.Active)
+        {
+            SplatOriented(org, travel, default, 1f, halfSize, removal, alpha, texnum, wet: false);
+            return;
+        }
+        float speed = travel.Length();
+        NVec3 way = speed > 1e-4f ? travel / speed : default;
+        if (surface.LengthSquared() < 0.5f)
+        {
+            if (way == default)
+                return;
+            if (WorldTrace is { } tracer)
+            {
+                float reach = Math.Clamp(halfSize, 4f, 48f);
+                TraceResult tr = tracer.Trace(org, NVec3.Zero, NVec3.Zero, org + way * reach, MoveFilter.WorldOnly, null);
+                if (tr.StartSolid || tr.Fraction >= 1f || !TakesMarks(tr))
+                    return;
+                (org, surface) = (tr.EndPos, tr.PlaneNormal);
+            }
+            else
+                surface = -way;
+        }
+        float into = MathF.Abs(NVec3.Dot(way, surface));
+        float stretch = way == default ? 1f : 1f + 1.1f * (1f - into) * (1f - into);
+        SplatOriented(org, surface, stretch > 1.12f ? way : default, stretch, halfSize, removal, alpha, texnum, wet);
+    }
+
+    private static bool TakesMarks(in TraceResult tr)
+        => (tr.DpHitContents & SuperContents.Sky) == 0 && (tr.DpHitQ3SurfaceFlags & (Q3SurfaceFlags.NoMarks | Q3SurfaceFlags.Sky)) == 0;
+
+    private void SplatOriented(NVec3 org, NVec3 dir, NVec3 along, float stretch, float halfSize, Color removal,
+        float alpha, int texnum, bool wet)
     {
         // (F9 wiring) cl_decals_time / cl_decals_fadetime: adopt the player values before this splat is
         // stamped (they feed the shader uniforms + the reaper). Read here, not per frame - a decal lifetime
         // is fixed at birth in DP too. Unset keeps the tuned defaults.
-        DecalTime = CvarOr("cl_decals_time", DecalTime);
-        FadeTime = MathF.Max(0.05f, CvarOr("cl_decals_fadetime", FadeTime));
+        RefreshCvars();
+        if (_cvHasDecalTime) DecalTime = _cvDecalTime;
+        FadeTime = MathF.Max(0.05f, _cvHasFadeTime ? _cvFadeTime : FadeTime);
         // r_drawdecals_drawdistance (DP: decals beyond this range are not drawn; preset range 200-500).
         // Approximated at SPAWN rather than per frame: a splat born beyond the range is skipped, the cheap
         // 95% of the same idea (the camera rarely closes on a fresh decal fast enough for the difference to
         // read). 0/unset = no limit.
-        float dd = CvarOr("r_drawdecals_drawdistance", 0f);
+        float dd = _cvDrawDistance;
         if (dd > 0f && GetViewport()?.GetCamera3D() is { } ddCam
             && NVec3.DistanceSquared(org, Coords.ToQuake(ddCam.GlobalPosition)) > dd * dd)
             return;
@@ -310,22 +390,15 @@ public sealed partial class DecalSplats : Node3D
             return;
         halfSize = Math.Clamp(halfSize <= 0f ? 8f : halfSize, 1f, 256f);
 
+        bool likeDarkPlaces = DisplayFramebuffer.Active;
         NVec3 n = Normalize(dir, new NVec3(0f, 0f, 1f));
-        // DP VectorVectors: an arbitrary orthonormal right/up pair around the splat axis.
-        NVec3 right = Normalize(MathF.Abs(n.Z) > 0.95f
-            ? NVec3.Cross(new NVec3(1f, 0f, 0f), n)
-            : NVec3.Cross(new NVec3(0f, 0f, 1f), n), new NVec3(1f, 0f, 0f));
-        NVec3 up = NVec3.Cross(n, right);
-
-        _emitVerts.Clear();
-        _emitUvs.Clear();
-        _emitFalloff.Clear();
-
-        // Per-vertex intensity (R_DecalSystem_SplatTriangle, gl_rmain.c:9292-9297): the mark fades with
-        // the vertex's distance from the impact plane ALONG the projection axis —
-        // f = clamp(alpha · (1 − |axial|) · intensitymultiplier). This both softens the splat-box clip
-        // boundary (no hard cutoff lines) and keeps far geometry inside the box from taking full marks.
-        var ctx = new SplatContext(org, n, right, up, halfSize, removal, alpha * IntensityMultiplier);
+        // The same eight blood pictures over and over read as a pattern, so each mark is turned its own way.
+        float roll = likeDarkPlaces ? 0f : VisualRandom.Decals.NextSingle() * MathF.Tau;
+        (NVec3 right, NVec3 up) = DecalWrap.Frame(n, along, roll);
+        var mark = new DecalWrap.Mark(org, n, right, up, halfSize * stretch, halfSize, halfSize, alpha * IntensityMultiplier);
+        _wrap.Unroll = !likeDarkPlaces;
+        _wrap.BothSides = false;
+        _wrap.Begin(mark);
 
         // Preferred geometry: the map's RENDER triangles (what DP clips against). The brush-face and flat-
         // quad fallbacks only engage when a geometry SOURCE is missing entirely — never on a per-splat clip
@@ -334,30 +407,24 @@ public sealed partial class DecalSplats : Node3D
         // only). The old per-miss flat quad was exactly the floating through-wall mark of playtest #37 —
         // an unclipped plane hanging in space, poking through the corner it failed to conform to.
         if (_tris is not null && _tris.Length > 0)
-            ClipSoupTriangles(in ctx, _emitVerts, _emitUvs, _emitFalloff);
+        {
+            ClipSoupTriangles(in mark);
+            if (_wrap.TriangleCount == 0 && !likeDarkPlaces)
+            {
+                // A grate or banner is one sheet drawn from both sides, and this hit was on its back.
+                _wrap.BothSides = true;
+                ClipSoupTriangles(in mark);
+            }
+        }
         else if (World is not null)
-            ClipBrushFaces(in ctx, _emitVerts, _emitUvs, _emitFalloff);
+            ClipBrushFaces(in mark);
         else
-            EmitQuad(in ctx, _emitVerts, _emitUvs, _emitFalloff); // no geometry at all (bare client) — soft legacy fallback
+            AddQuad(in mark); // no geometry at all (bare client)
 
-        if (_emitVerts.Count < 3)
+        if (_wrap.TriangleCount == 0)
             return; // nothing conformed → no mark (DP)
 
-        AddSplatTriangles(_emitVerts, _emitUvs, _emitFalloff, removal, texnum);
-    }
-
-    /// <summary>Per-splat parameters threaded through the clip/emit helpers.</summary>
-    private readonly struct SplatContext
-    {
-        public readonly NVec3 Org, N, Right, Up;
-        public readonly float HalfSize;
-        public readonly Color Removal;
-        public readonly float Intensity;   // alpha · intensitymultiplier, pre-clamp (DP folds it into f)
-
-        public SplatContext(NVec3 org, NVec3 n, NVec3 right, NVec3 up, float halfSize, Color removal, float intensity)
-        {
-            Org = org; N = n; Right = right; Up = up; HalfSize = halfSize; Removal = removal; Intensity = intensity;
-        }
+        AddSplatTriangles(removal, texnum, wet && !likeDarkPlaces);
     }
 
     private readonly struct PendingPointSplat
@@ -391,7 +458,7 @@ public sealed partial class DecalSplats : Node3D
     /// </summary>
     public void SplatPoint(NVec3 org, float maxDist, float halfSize, Color removal, float alpha, int texnum)
     {
-        if (Api.Services is null)
+        if (WorldTrace is null && Api.Services is null)
             return;
         if (_pointSplatsThisFrame >= MaxPointSplatsPerFrame)
         {
@@ -409,14 +476,14 @@ public sealed partial class DecalSplats : Node3D
 
     private void ExecuteSplatPoint(NVec3 org, float maxDist, float halfSize, Color removal, float alpha, int texnum)
     {
-        if (Api.Services is null)
+        ITraceService? tracer = WorldTrace ?? Api.Services?.Trace;
+        if (tracer is null)
             return;
         float dist = MathF.Max(maxDist, 4f);
 
         bool found = false;
         float bestDist = dist;
         NVec3 bestPos = org, bestNormal = new(0f, 0f, 1f);
-        ITraceService tracer = Api.Trace;
         for (int i = 0; i < 32; i++)
         {
             NVec3 d = RandomUnitVector();
@@ -425,8 +492,7 @@ public sealed partial class DecalSplats : Node3D
             TraceResult tr = tracer.Trace(org, NVec3.Zero, NVec3.Zero, org + d * bestDist, MoveFilter.WorldOnly, null);
             if (tr.Fraction >= 1f)
                 continue;
-            if ((tr.DpHitContents & SuperContents.Sky) != 0 ||
-                (tr.DpHitQ3SurfaceFlags & Q3SurfaceFlags.NoMarks) != 0)
+            if (!TakesMarks(tr))
                 continue;
             bestDist *= tr.Fraction;
             bestPos = tr.EndPos;
@@ -461,12 +527,12 @@ public sealed partial class DecalSplats : Node3D
     // ---------------------------------------------------------------------------------------------
 
     /// <summary>Clip the RENDER triangles overlapping the splat box (DP R_DecalSystem_SplatTriangle,
-    /// gl_rmain.c:9240-9300: clip each surface triangle by the 6 box planes, emit what survives). No
-    /// edge-on cull — DP keeps every surviving sliver; the axial falloff fades them naturally.</summary>
-    private void ClipSoupTriangles(in SplatContext ctx, List<Vector3> verts, List<Vector2> uvs, List<float> falloffs)
+    /// gl_rmain.c:9240-9300). This finds the few that can matter; <see cref="DecalWrap"/> cuts them.</summary>
+    private void ClipSoupTriangles(in DecalWrap.Mark mark)
     {
-        float h = ctx.HalfSize;
-        NVec3 org = ctx.Org;
+        // One size for the refusals below: the cutter itself knows the mark's true length, width and depth.
+        float h = MathF.Max(mark.HalfU, MathF.Max(mark.HalfV, mark.Depth));
+        NVec3 org = mark.Origin;
         _stamp++;
         int stamp = _stamp;
         float[] tris = _tris!;
@@ -476,29 +542,52 @@ public sealed partial class DecalSplats : Node3D
         // left (what they leave is a part of the triangle), so it is refused here on eighteen dot products
         // instead of being copied into a list and cut plane by plane. A 256-unit cell of a level holds some
         // thousands of triangles and a mark touches a handful: a burst of blood marks was 0.3 to 3 ms a mark.
-        NVec3 pr = ctx.Right, pu = ctx.Up, pn = ctx.N;
+        NVec3 pr = mark.Right, pu = mark.Up, pn = mark.Normal;
         float dr = NVec3.Dot(pr, org), du = NVec3.Dot(pu, org), dn = NVec3.Dot(pn, org);
         float rHi = dr + h, rLo = -dr + h, uHi = du + h, uLo = -du + h, nHi = dn + h, nLo = -dn + h;
 
-        int x0 = (int)MathF.Floor((org.X - h) / GridCell), x1 = (int)MathF.Floor((org.X + h) / GridCell);
-        int y0 = (int)MathF.Floor((org.Y - h) / GridCell), y1 = (int)MathF.Floor((org.Y + h) / GridCell);
-        int z0 = (int)MathF.Floor((org.Z - h) / GridCell), z1 = (int)MathF.Floor((org.Z + h) / GridCell);
+        // Exact tight world-axis AABB of the oriented splat box: rejects >95% of cell triangles in a few scalar
+        // comparisons before touching dot products, while keeping rotated corners conservatively included.
+        float extX = h * (MathF.Abs(pr.X) + MathF.Abs(pu.X) + MathF.Abs(pn.X));
+        float extY = h * (MathF.Abs(pr.Y) + MathF.Abs(pu.Y) + MathF.Abs(pn.Y));
+        float extZ = h * (MathF.Abs(pr.Z) + MathF.Abs(pu.Z) + MathF.Abs(pn.Z));
+        float boxMinX = org.X - extX, boxMaxX = org.X + extX;
+        float boxMinY = org.Y - extY, boxMaxY = org.Y + extY;
+        float boxMinZ = org.Z - extZ, boxMaxZ = org.Z + extZ;
+
+        const float invCell = 1f / GridCell;
+        int x0 = (int)MathF.Floor(boxMinX * invCell), x1 = (int)MathF.Floor(boxMaxX * invCell);
+        int y0 = (int)MathF.Floor(boxMinY * invCell), y1 = (int)MathF.Floor(boxMaxY * invCell);
+        int z0 = (int)MathF.Floor(boxMinZ * invCell), z1 = (int)MathF.Floor(boxMaxZ * invCell);
+        int[] cellTris = _cellTris;
         for (int x = x0; x <= x1; x++)
             for (int y = y0; y <= y1; y++)
                 for (int z = z0; z <= z1; z++)
                 {
-                    if (!_grid.TryGetValue(CellKey(x, y, z), out List<int>? cell))
+                    if (!_cellSpans.TryGetValue(CellKey(x, y, z), out (int Start, int Count) span))
                         continue;
-                    foreach (int t in cell)
+                    int end = span.Start + span.Count;
+                    for (int ci = span.Start; ci < end; ci++)
                     {
+                        int t = cellTris[ci];
                         if (_triStamp[t] == stamp)
                             continue;       // already processed via another overlapped cell
                         _triStamp[t] = stamp;
 
                         int o = t * 9;
-                        NVec3 va = new(tris[o], tris[o + 1], tris[o + 2]);
-                        NVec3 vb = new(tris[o + 3], tris[o + 4], tris[o + 5]);
-                        NVec3 vc = new(tris[o + 6], tris[o + 7], tris[o + 8]);
+                        float ax = tris[o], bx = tris[o + 3], cx = tris[o + 6];
+                        if ((ax < boxMinX && bx < boxMinX && cx < boxMinX) || (ax > boxMaxX && bx > boxMaxX && cx > boxMaxX))
+                            continue;
+                        float ay = tris[o + 1], by = tris[o + 4], cy = tris[o + 7];
+                        if ((ay < boxMinY && by < boxMinY && cy < boxMinY) || (ay > boxMaxY && by > boxMaxY && cy > boxMaxY))
+                            continue;
+                        float az = tris[o + 2], bz = tris[o + 5], cz = tris[o + 8];
+                        if ((az < boxMinZ && bz < boxMinZ && cz < boxMinZ) || (az > boxMaxZ && bz > boxMaxZ && cz > boxMaxZ))
+                            continue;
+
+                        NVec3 va = new(ax, ay, az);
+                        NVec3 vb = new(bx, by, bz);
+                        NVec3 vc = new(cx, cy, cz);
                         // "Outside" is the clipper's own test negated: dot(plane normal, p) - d > 0.
                         float ar = NVec3.Dot(pr, va), br = NVec3.Dot(pr, vb), cr = NVec3.Dot(pr, vc);
                         if ((ar - rHi > 0f && br - rHi > 0f && cr - rHi > 0f) || (-ar - rLo > 0f && -br - rLo > 0f && -cr - rLo > 0f))
@@ -509,26 +598,15 @@ public sealed partial class DecalSplats : Node3D
                         float an = NVec3.Dot(pn, va), bn = NVec3.Dot(pn, vb), cn = NVec3.Dot(pn, vc);
                         if ((an - nHi > 0f && bn - nHi > 0f && cn - nHi > 0f) || (-an - nLo > 0f && -bn - nLo > 0f && -cn - nLo > 0f))
                             continue;
-                        _polyA.Clear();
-                        _polyA.Add(va);
-                        _polyA.Add(vb);
-                        _polyA.Add(vc);
-                        if (!ClipPolyAgainstBox(org, ctx.N, ctx.Right, ctx.Up, h))
-                            continue;
-                        for (int i = 2; i < _polyA.Count; i++)
-                        {
-                            EmitVertex(_polyA[0], in ctx, verts, uvs, falloffs);
-                            EmitVertex(_polyA[i - 1], in ctx, verts, uvs, falloffs);
-                            EmitVertex(_polyA[i], in ctx, verts, uvs, falloffs);
-                        }
+                        _wrap.AddTriangle(va, vb, vc);
                     }
                 }
     }
 
-    private void ClipBrushFaces(in SplatContext ctx, List<Vector3> verts, List<Vector2> uvs, List<float> falloffs)
+    private void ClipBrushFaces(in DecalWrap.Mark mark)
     {
-        float halfSize = ctx.HalfSize;
-        NVec3 org = ctx.Org, n = ctx.N;
+        float halfSize = MathF.Max(mark.HalfU, MathF.Max(mark.HalfV, mark.Depth));
+        NVec3 org = mark.Origin;
         var mins = new System.Numerics.Vector3(org.X - halfSize, org.Y - halfSize, org.Z - halfSize);
         var maxs = new System.Numerics.Vector3(org.X + halfSize, org.Y + halfSize, org.Z + halfSize);
         _brushScratch.Clear();
@@ -544,121 +622,65 @@ public sealed partial class DecalSplats : Node3D
                 // Sky / NOMARKS faces never take marks (DP filters hitq3surfaceflags).
                 if ((side.SurfaceFlags & (Q3SurfaceFlags.NoMarks | Q3SurfaceFlags.Sky)) != 0)
                     continue;
-                // Skip faces nearly edge-on to the splat axis: they'd receive a sliver-stretched smear
-                // (the streak artifact). |dot| accepts both normal- and velocity-direction conventions.
-                if (MathF.Abs(NVec3.Dot(side.Normal, n)) < 0.06f)
-                    continue;
                 // Face plane must pass within the splat box at all.
                 float planeDist = NVec3.Dot(side.Normal, org) - side.Dist;
                 if (MathF.Abs(planeDist) > halfSize)
                     continue;
 
                 // Reconstruct the face polygon: the brush corner points lying on this side's plane.
-                _polyA.Clear();
+                _face.Clear();
                 foreach (NVec3 p in brush.Points)
                     if (MathF.Abs(NVec3.Dot(side.Normal, p) - side.Dist) < 0.1f)
-                        _polyA.Add(p);
-                if (_polyA.Count < 3)
+                        _face.Add(p);
+                if (_face.Count < 3)
                     continue;
-                WindAroundCentroid(_polyA, side.Normal);
-
-                // Clip against the splat's 6 box planes (DP clips each surface triangle the same way).
-                if (!ClipPolyAgainstBox(org, n, ctx.Right, ctx.Up, halfSize))
-                    continue;
-
-                // Fan-triangulate ON the surface — NO geometric displacement. DP separates decals from the
-                // wall with GL_PolygonOffset only (gl_rmain.c:9702); a per-face push opens visible gaps at
-                // shared edges (adjacent faces displaced apart). The shader applies the depth bias instead.
-                for (int i = 2; i < _polyA.Count; i++)
-                {
-                    EmitVertex(_polyA[0], in ctx, verts, uvs, falloffs);
-                    EmitVertex(_polyA[i - 1], in ctx, verts, uvs, falloffs);
-                    EmitVertex(_polyA[i], in ctx, verts, uvs, falloffs);
-                }
+                WindAroundCentroid(_face, side.Normal);
+                _wrap.AddPolygon(_face, side.Normal);
             }
         }
     }
 
-    /// <summary>Clip the polygon in <see cref="_polyA"/> against the splat box (4 side planes + front/
-    /// back along the axis). Result back in <see cref="_polyA"/>; false when fully clipped away.</summary>
-    private bool ClipPolyAgainstBox(NVec3 org, NVec3 n, NVec3 right, NVec3 up, float halfSize)
-    {
-        // Each plane keeps the half-space dot(p, axis) <= dot(org, axis) + halfSize — its mirrored axis
-        // covers the opposite side, so together the six bound the splat box.
-        Span<(NVec3 N, float D)> planes = stackalloc (NVec3, float)[6]
-        {
-            (right, NVec3.Dot(right, org) + halfSize),
-            (-right, -NVec3.Dot(right, org) + halfSize),
-            (up, NVec3.Dot(up, org) + halfSize),
-            (-up, -NVec3.Dot(up, org) + halfSize),
-            (n, NVec3.Dot(n, org) + halfSize),
-            (-n, -NVec3.Dot(n, org) + halfSize),
-        };
-        foreach ((NVec3 pn, float pd) in planes)
-        {
-            _polyB.Clear();
-            int count = _polyA.Count;
-            for (int i = 0; i < count; i++)
-            {
-                NVec3 a = _polyA[i];
-                NVec3 b = _polyA[(i + 1) % count];
-                float da = NVec3.Dot(pn, a) - pd;
-                float db = NVec3.Dot(pn, b) - pd;
-                bool ia = da <= 0f, ib = db <= 0f;
-                if (ia)
-                    _polyB.Add(a);
-                if (ia != ib)
-                {
-                    float t = da / (da - db);
-                    _polyB.Add(a + (b - a) * t);
-                }
-            }
-            _polyA.Clear();
-            _polyA.AddRange(_polyB);
-            if (_polyA.Count < 3)
-                return false;
-        }
-        return true;
-    }
-
-    /// <summary>Sort the on-plane corner points into a convex winding around their centroid.</summary>
+    /// <summary>Sort the on-plane corner points into a convex winding around their centroid (zero heap allocs).</summary>
     private static void WindAroundCentroid(List<NVec3> poly, NVec3 normal)
     {
+        int n = poly.Count;
+        if (n <= 2)
+            return;
         NVec3 c = default;
-        foreach (NVec3 p in poly) c += p;
-        c /= poly.Count;
+        for (int i = 0; i < n; i++) c += poly[i];
+        c /= n;
         NVec3 axisA = Normalize(poly[0] - c, new NVec3(1f, 0f, 0f));
         NVec3 axisB = NVec3.Cross(normal, axisA);
-        poly.Sort((p, q) =>
+
+        Span<float> angles = n <= 32 ? stackalloc float[n] : new float[n];
+        for (int i = 0; i < n; i++)
         {
-            float ap = MathF.Atan2(NVec3.Dot(p - c, axisB), NVec3.Dot(p - c, axisA));
-            float aq = MathF.Atan2(NVec3.Dot(q - c, axisB), NVec3.Dot(q - c, axisA));
-            return ap.CompareTo(aq);
-        });
+            NVec3 d = poly[i] - c;
+            angles[i] = MathF.Atan2(NVec3.Dot(d, axisB), NVec3.Dot(d, axisA));
+        }
+
+        // Brush faces have 3–12 vertices; insertion sort avoids closure allocation and computes Atan2 once per vertex.
+        for (int i = 1; i < n; i++)
+        {
+            float keyAngle = angles[i];
+            NVec3 keyPoint = poly[i];
+            int j = i - 1;
+            while (j >= 0 && angles[j] > keyAngle)
+            {
+                angles[j + 1] = angles[j];
+                poly[j + 1] = poly[j];
+                j--;
+            }
+            angles[j + 1] = keyAngle;
+            poly[j + 1] = keyPoint;
+        }
     }
 
-    private static void EmitVertex(NVec3 p, in SplatContext ctx, List<Vector3> verts, List<Vector2> uvs, List<float> falloffs)
+    private void AddQuad(in DecalWrap.Mark mark)
     {
-        verts.Add(Coords.ToGodot(p));
-        // Project into the splat plane: [-halfSize, +halfSize] → [0,1] (DP texcoord projection :9290).
-        NVec3 d = p - ctx.Org;
-        float u = NVec3.Dot(d, ctx.Right) / (2f * ctx.HalfSize) + 0.5f;
-        float v = NVec3.Dot(d, ctx.Up) / (2f * ctx.HalfSize) + 0.5f;
-        uvs.Add(new Vector2(u, v));
-        // DP per-vertex falloff (:9293): f = clamp(alpha · (1 − |axial|) · intensitymultiplier) — fades the
-        // mark with distance from the impact plane, so the splat-box clip boundary never shows a hard line.
-        float axial = MathF.Abs(NVec3.Dot(d, ctx.N)) / ctx.HalfSize;
-        falloffs.Add(Math.Clamp(ctx.Intensity * (1f - axial), 0f, 1f));
-    }
-
-    private static void EmitQuad(in SplatContext ctx, List<Vector3> verts, List<Vector2> uvs, List<float> falloffs)
-    {
-        NVec3 r = ctx.Right * ctx.HalfSize, u = ctx.Up * ctx.HalfSize;
-        NVec3 center = ctx.Org;
-        Span<NVec3> c = stackalloc NVec3[4] { center - r - u, center - r + u, center + r + u, center + r - u };
-        int[] fan = { 0, 1, 2, 0, 2, 3 };
-        foreach (int i in fan)
-            EmitVertex(c[i], in ctx, verts, uvs, falloffs);
+        NVec3 r = mark.Right * mark.HalfU, u = mark.Up * mark.HalfV, c = mark.Origin;
+        _wrap.AddTriangle(c - r - u, c + r - u, c + r + u);
+        _wrap.AddTriangle(c - r - u, c + r + u, c - r + u);
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -670,7 +692,7 @@ public sealed partial class DecalSplats : Node3D
     //  Now every clipped decal triangle is ONE instance of a static unit right-triangle MultiMesh
     //  (fixed capacity MaxTriangles, allocated ONCE at map load, 1 draw call total):
     //    * Transform3D Col0 = p1 - p0, Col1 = p2 - p0, Origin = p0  → exact world triangle
-    //    * Transform3D Col2 = (f0, f1, f2)                          → exact per-vertex axial falloff
+    //    * Transform3D Col2 = (f0, f1, f2)                          → exact per-vertex strength, +2 when wet
     //    * COLOR            = (uv0.x, uv0.y, uv1.x, uv1.y)          → full float32 UVs
     //    * INSTANCE_CUSTOM  = (uv2.x, uv2.y, spawn, ±packedRGB24)   → full float32 UV2 + spawn + RGB8/hasTex
     //
@@ -713,6 +735,18 @@ public sealed partial class DecalSplats : Node3D
     private float _appliedHold = -1f;
     private float _appliedFade = -1f;
     private bool _atlasApplied;
+
+    /// <summary>True when <paramref name="r"/> is this type's process-lifetime shared unit triangle mesh
+    /// and must never be disposed by per-session scene teardown (<see cref="VortexArena.Game.Loaders.ResourceDisposer"/>).</summary>
+    internal static bool IsShared(Resource? r) => r is not null && ReferenceEquals(r, s_unitTriangle);
+
+    /// <summary>Dispose process-lifetime decal unit mesh cleanly at application exit.</summary>
+    internal static void ReleaseStaticResources()
+    {
+        if (s_unitTriangle is not null && GodotObject.IsInstanceValid(s_unitTriangle))
+            s_unitTriangle.Dispose();
+        s_unitTriangle = null;
+    }
 
     private static ArrayMesh SharedUnitTriangle()
     {
@@ -775,9 +809,9 @@ public sealed partial class DecalSplats : Node3D
         }
     }
 
-    private void AddSplatTriangles(List<Vector3> verts, List<Vector2> uvs, List<float> falloffs, Color removal, int texnum)
+    private void AddSplatTriangles(Color removal, int texnum, bool wet)
     {
-        int triCount = verts.Count / 3;
+        int triCount = _wrap.TriangleCount;
         if (triCount <= 0)
             return;
         if (triCount > MaxTriangles)
@@ -835,24 +869,25 @@ public sealed partial class DecalSplats : Node3D
         int splatId = _nextSplatId++;
         if (_nextSplatId == int.MaxValue) _nextSplatId = 1;
         int firstSlot = _triCursor;
+        float wetFlag = wet ? 2f : 0f;
+        Vector2 AtlasUv(System.Numerics.Vector2 uv)
+            => hasTex ? rect.Position + new Vector2(uv.X, uv.Y) * rect.Size : new Vector2(uv.X, uv.Y);
 
         for (int t = 0; t < triCount; t++)
         {
             int vi = t * 3;
-            Vector3 p0 = verts[vi];
-            Vector3 p1 = verts[vi + 1];
-            Vector3 p2 = verts[vi + 2];
-
-            Vector2 uv0 = hasTex ? rect.Position + uvs[vi] * rect.Size : uvs[vi];
-            Vector2 uv1 = hasTex ? rect.Position + uvs[vi + 1] * rect.Size : uvs[vi + 1];
-            Vector2 uv2 = hasTex ? rect.Position + uvs[vi + 2] * rect.Size : uvs[vi + 2];
+            DecalWrap.Corner c0 = _wrap[vi], c1 = _wrap[vi + 1], c2 = _wrap[vi + 2];
+            Vector3 p0 = Coords.ToGodot(c0.Position);
+            Vector3 p1 = Coords.ToGodot(c1.Position);
+            Vector3 p2 = Coords.ToGodot(c2.Position);
+            Vector2 uv0 = AtlasUv(c0.Uv), uv1 = AtlasUv(c1.Uv), uv2 = AtlasUv(c2.Uv);
 
             int slot = _triCursor;
             _triCursor = (_triCursor + 1) % MaxTriangles;
             _slotOwner[slot] = splatId;
 
             var xf = new Transform3D(
-                new Basis(p1 - p0, p2 - p0, new Vector3(falloffs[vi], falloffs[vi + 1], falloffs[vi + 2])),
+                new Basis(p1 - p0, p2 - p0, new Vector3(c0.Strength + wetFlag, c1.Strength + wetFlag, c2.Strength + wetFlag)),
                 p0);
             RenderingServer.MultimeshInstanceSetTransform(mmRid, slot, xf);
             RenderingServer.MultimeshInstanceSetColor(mmRid, slot, new Color(uv0.X, uv0.Y, uv1.X, uv1.Y));
@@ -913,7 +948,7 @@ public sealed partial class DecalSplats : Node3D
     }
 
     /// <summary>A standalone one-instance MultiMesh splat for the offscreen GPU warm pass sharing the SAME
-    /// splat <see cref="Shader"/> and unit-triangle layout the live ring uses, so the blend_mul instanced
+    /// splat <see cref="Shader"/> and unit-triangle layout the live ring uses, so the instanced
     /// splat pipeline compiles at map load instead of on the first impact mark. The warm pass parents,
     /// renders, and frees it.</summary>
     public Node3D BuildWarmupInstance()
@@ -944,34 +979,32 @@ public sealed partial class DecalSplats : Node3D
         };
     }
 
-    /// <summary>The instanced-triangle splat shader: DP's INVMOD blend with SHADER-SIDE aging and zero-cost
-    /// vertex-shader expiration culling. See the class comment for the per-instance attribute packing. The
-    /// small +z nudge is the polygon-offset stand-in (Godot 4 reversed-Z: nearer = larger depth).</summary>
     // (A legacy session on display values - DisplayFramebuffer - takes the stored texel as the darkening
     // factor, as DarkPlaces does; the program is this renderer's own, so the two never meet.)
     internal static void PrimeShaders()
     {
         Shader s = DisplayFramebuffer.Active
-            ? (_shaderDisplay ??= SplatShader())
-            : (_shaderLinear ??= SplatShader());
+            ? (_shaderDisplay ??= DarkPlacesShader())
+            : (_shaderLinear ??= new Shader { Code = GoreShaders.Decal });
         using var mat = new ShaderMaterial { Shader = s };
         mat.SetShaderParameter("now", 0f);
     }
 
     private Shader SharedSplatShader()
         => DisplayFramebuffer.Active
-            ? (_shaderDisplay ??= SplatShader())
-            : (_shaderLinear ??= SplatShader());
+            ? (_shaderDisplay ??= DarkPlacesShader())
+            : (_shaderLinear ??= new Shader { Code = GoreShaders.Decal });
 
-    private static Shader SplatShader() => new()
+    /// <summary>The program of a legacy session, on display values: DP's INVMOD blend
+    /// (GL_ZERO / GL_ONE_MINUS_SRC_COLOR, gl_rmain.c:9705) with the ageing and the expiry in the vertex shader.
+    /// The small +z nudge stands in for GL_PolygonOffset (reversed Z: nearer = larger depth).</summary>
+    private static Shader DarkPlacesShader() => new()
     {
         Code =
             "shader_type spatial;\n" +
             "render_mode blend_mul, unshaded, cull_disabled, shadows_disabled, fog_disabled, depth_draw_opaque;\n" +
             ParticleFog.Shader +
-            (DisplayFramebuffer.Active
-                ? "uniform sampler2D atlas_tex : filter_linear;\n"
-                : "uniform sampler2D atlas_tex : source_color, filter_linear;\n") +
+            "uniform sampler2D atlas_tex : filter_linear;\n" +
             "uniform float now = 0.0;\n" +
             "uniform float hold = 12.0;\n" +
             "uniform float fade_dur = 2.0;\n" +
@@ -1018,9 +1051,9 @@ public sealed partial class DecalSplats : Node3D
     {
         for (int tries = 0; tries < 16; tries++)
         {
-            float x = (float)GD.RandRange(-1.0, 1.0);
-            float y = (float)GD.RandRange(-1.0, 1.0);
-            float z = (float)GD.RandRange(-1.0, 1.0);
+            float x = (float)VisualRandom.Decals.Range(-1.0, 1.0);
+            float y = (float)VisualRandom.Decals.Range(-1.0, 1.0);
+            float z = (float)VisualRandom.Decals.Range(-1.0, 1.0);
             float l2 = x * x + y * y + z * z;
             if (l2 > 0.0001f && l2 <= 1f)
                 return new NVec3(x, y, z) / MathF.Sqrt(l2);

@@ -802,4 +802,50 @@ public partial class LegacyDrawLayer : Control
             _polyColors.Add(new Color(v.Color.R, v.Color.G, v.Color.B, v.Color.A));
         }
     }
+
+    /// <summary>Release cached HUD SubViewport render target and blend materials on session teardown.</summary>
+    internal void ReleaseResources(ICollection<Resource>? into = null)
+    {
+        _source = null;
+        if (_cacheBlit is not null && GodotObject.IsInstanceValid(_cacheBlit))
+        {
+            _cacheBlit.Texture = null;
+            Material? blitMat = _cacheBlit.Material;
+            _cacheBlit.Material = null;
+            TakeOrDispose(blitMat, into);
+        }
+        if (_cacheVp is not null && GodotObject.IsInstanceValid(_cacheVp))
+        {
+            _cacheVp.RenderTargetUpdateMode = SubViewport.UpdateMode.Disabled;
+            _cacheVp.Size = Vector2I.Zero;
+        }
+        _cacheBlit = null;
+        _cacheVp = null;
+        for (int i = 0; i < _segments.Count; i++)
+            if (GodotObject.IsInstanceValid(_segments[i]))
+                _segments[i].Material = null;
+        for (int i = 0; i < _cachedSegments.Count; i++)
+            if (GodotObject.IsInstanceValid(_cachedSegments[i]))
+                _cachedSegments[i].Material = null;
+        _segments.Clear();
+        _cachedSegments.Clear();
+        _copies.Clear();
+        TakeOrDispose(_additive, into);
+        TakeOrDispose(_multiply, into);
+        TakeOrDispose(_doubleMultiply, into);
+        TakeOrDispose(_screen, into);
+        (_additive, _multiply, _doubleMultiply, _screen) = (null, null, null, null);
+    }
+
+    private static void TakeOrDispose(Resource? r, ICollection<Resource>? into)
+    {
+        if (r is null || !GodotObject.IsInstanceValid(r))
+            return;
+        if (into is not null)
+            into.Add(r);
+        else
+            r.Dispose();
+    }
+
+    public override void _ExitTree() => ReleaseResources(into: null);
 }

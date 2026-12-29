@@ -74,9 +74,13 @@ public static class Localization
     /// the engine where English has no real <c>common.en.po</c>. Tolerant: a missing/garbage file leaves the
     /// catalog empty (lookups fall through to the source), like <c>FS_LoadFile</c> returning NULL.
     /// </summary>
+    /// <summary>Monotonically incremented whenever <see cref="SetLanguage"/> changes the active catalog.</summary>
+    public static int Version { get; private set; }
+
     public static void SetLanguage(string? id, VirtualFileSystem? vfs)
     {
         CurrentLanguage = string.IsNullOrEmpty(id) ? "en" : id!;
+        Version++;
 
         if (VortexArena.Common.Localization.Ctx.IsIdentityLanguage(CurrentLanguage) || vfs is null)
         {

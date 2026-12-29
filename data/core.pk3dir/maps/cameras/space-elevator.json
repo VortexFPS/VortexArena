@@ -1,0 +1,61 @@
+{
+  "version": 1,
+  "map": "space-elevator",
+  "generated": true,
+  "cameras": [
+    {
+      "id": "red-flag",
+      "label": "Red flag",
+      "origin": [879, -4000, 379],
+      "angles": [18, 160, 0],
+      "action_weight": 1.82,
+      "hero_preview": true,
+      "tags": ["flag", "item", "jumppad", "overview"]
+    },
+    {
+      "id": "mega-health",
+      "label": "Mega health",
+      "origin": [-539, 3450, 945],
+      "angles": [54, -26, 0],
+      "action_weight": 1.73,
+      "hero_preview": false,
+      "tags": ["mega", "item", "jumppad", "overview"]
+    },
+    {
+      "id": "powerup",
+      "label": "Powerup",
+      "origin": [-476, 247, 997],
+      "angles": [54, -56, 0],
+      "action_weight": 2,
+      "hero_preview": false,
+      "tags": ["mega", "powerup", "jumppad", "overview"]
+    },
+    {
+      "id": "mega-health-2",
+      "label": "Mega health 2",
+      "origin": [441, -3201, 708],
+      "angles": [54, 151, 0],
+      "action_weight": 1.65,
+      "hero_preview": false,
+      "tags": ["mega", "item", "jumppad", "overview"]
+    },
+    {
+      "id": "blue-flag",
+      "label": "Blue flag",
+      "origin": [477, 4014, 426],
+      "angles": [20, -145, 0],
+      "action_weight": 1.48,
+      "hero_preview": false,
+      "tags": ["flag", "item", "jumppad", "overview"]
+    },
+    {
+      "id": "mega-armor",
+      "label": "Mega armor",
+      "origin": [-423, -995, 56],
+      "angles": [10, 55, 0],
+      "action_weight": 1.63,
+      "hero_preview": false,
+      "tags": ["mega", "item", "jumppad"]
+    }
+  ]
+}

@@ -1928,20 +1928,102 @@ public sealed class VmapEditLocks
 }
 
 /// <summary>
-/// The server-authoritative apply path for a co-editing session: check the locks, apply the op, and report
-/// whether it should be echoed to the other clients.
+/// Server-authoritative undo/redo availability snapshot for one co-editor guest.
+/// Sent over <c>NetControl.EditorUndoState</c> so the guest's HUD and buttons mirror its own personal undo stack.
 /// </summary>
-public sealed class VmapEditServer
+public readonly record struct VmapClientUndoState(bool CanUndo, bool CanRedo, string? UndoLabel, string? RedoLabel);
+
+/// <summary>
+/// The server-authoritative apply path for a co-editing session: check the locks, apply the op, maintain
+/// isolated per-client undo/redo stacks with conflict detection, and report what should be echoed to peers.
+/// </summary>
+public sealed class VmapEditServer : IDisposable
 {
     private readonly VmapEditSession _session;
+    private readonly Dictionary<int, ClientHistory> _clientHistories = new();
+    private readonly Dictionary<int, long> _brushSeq = new();
+    private readonly Dictionary<int, long> _patchSeq = new();
+    private readonly Dictionary<int, long> _entitySeq = new();
+    private readonly Dictionary<int, long> _meshSeq = new();
+    private readonly Dictionary<int, long> _blendMapSeq = new();
+    private readonly Dictionary<BlockCoord, long> _blockCoordSeq = new();
+    private long _blocksSeq;
+    private long _decorSeq;
+    private long _seq;
+    private bool _disposed;
+
+    private sealed class ClientStep
+    {
+        public readonly VmapEditSession.Entry Entry;
+        public readonly long AfterSeq;
+        public readonly Dictionary<int, long>? PrevBrushes;
+        public readonly Dictionary<int, long>? PrevPatches;
+        public readonly Dictionary<int, long>? PrevEntities;
+        public readonly Dictionary<int, long>? PrevMeshes;
+        public readonly Dictionary<int, long>? PrevBlends;
+        public readonly Dictionary<BlockCoord, long>? PrevBlockCoords;
+        public readonly long PrevBlocksSeq;
+        public readonly long PrevDecorSeq;
+
+        public ClientStep(
+            VmapEditSession.Entry entry,
+            long afterSeq,
+            Dictionary<int, long>? prevBrushes,
+            Dictionary<int, long>? prevPatches,
+            Dictionary<int, long>? prevEntities,
+            Dictionary<int, long>? prevMeshes,
+            Dictionary<int, long>? prevBlends,
+            Dictionary<BlockCoord, long>? prevBlockCoords,
+            long prevBlocksSeq,
+            long prevDecorSeq)
+        {
+            Entry = entry;
+            AfterSeq = afterSeq;
+            PrevBrushes = prevBrushes;
+            PrevPatches = prevPatches;
+            PrevEntities = prevEntities;
+            PrevMeshes = prevMeshes;
+            PrevBlends = prevBlends;
+            PrevBlockCoords = prevBlockCoords;
+            PrevBlocksSeq = prevBlocksSeq;
+            PrevDecorSeq = prevDecorSeq;
+        }
+    }
+
+    private sealed class ClientHistory
+    {
+        public readonly List<ClientStep> Undo = new();
+        public readonly List<ClientStep> Redo = new();
+    }
 
     public VmapEditServer(VmapEditSession session)
-        => _session = session ?? throw new ArgumentNullException(nameof(session));
+    {
+        _session = session ?? throw new ArgumentNullException(nameof(session));
+        _session.HostMutated += OnHostMutated;
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+            return;
+        _disposed = true;
+        _session.HostMutated -= OnHostMutated;
+        _clientHistories.Clear();
+    }
+
+    /// <summary>Maximum undo steps kept per remote co-editor before dropping the oldest.</summary>
+    public int PerClientUndoLimit { get; set; } = 64;
 
     public VmapEditLocks Locks { get; } = new();
 
     /// <summary>The authoritative document every client mirrors.</summary>
     public VmapDocument Document => _session.Document;
+
+    /// <summary>Raised when a remote co-editor's server-side undo/redo stack changes.</summary>
+    public event Action<int, VmapClientUndoState>? ClientUndoStateChanged;
+
+    /// <summary>Raised when an undo/redo request for a remote co-editor is refused (e.g. conflict or lock).</summary>
+    public event Action<int, string>? ClientNotice;
 
     /// <summary>Outcome of a submitted op.</summary>
     public enum Result
@@ -1957,6 +2039,41 @@ public sealed class VmapEditServer
 
         /// <summary>Undecodable payload.</summary>
         Malformed,
+    }
+
+    /// <summary>Outcome of a guest-local <see cref="Undo"/> or <see cref="Redo"/> request.</summary>
+    public enum UndoResult
+    {
+        /// <summary>Restored cleanly; session restore events have broadcast the new state to all peers.</summary>
+        Applied,
+
+        /// <summary>This client has no steps left on its personal stack.</summary>
+        Empty,
+
+        /// <summary>Another client holds a lock on one of the affected brushes.</summary>
+        Locked,
+
+        /// <summary>Another editor modified one of the affected objects after this step, so restoring would clobber their work.</summary>
+        Conflict,
+    }
+
+    /// <summary>Current undo/redo availability and labels for <paramref name="clientId"/>.</summary>
+    public VmapClientUndoState GetClientUndoState(int clientId)
+    {
+        if (!_clientHistories.TryGetValue(clientId, out ClientHistory? hist))
+            return new VmapClientUndoState(false, false, null, null);
+        return new VmapClientUndoState(
+            hist.Undo.Count > 0,
+            hist.Redo.Count > 0,
+            hist.Undo.Count > 0 ? hist.Undo[^1].Entry.Label : null,
+            hist.Redo.Count > 0 ? hist.Redo[^1].Entry.Label : null);
+    }
+
+    /// <summary>Release locks and drop personal undo history for a disconnected client.</summary>
+    public void RemoveClient(int clientId)
+    {
+        Locks.ReleaseAll(clientId);
+        _clientHistories.Remove(clientId);
     }
 
     /// <summary>Apply a wire-encoded op submitted by a client.</summary>
@@ -1984,7 +2101,7 @@ public sealed class VmapEditServer
         if (!Locks.TryAcquire(clientId, op.TouchedBrushIds))
             return Result.Locked;
 
-        bool ok = _session.Apply(op);
+        bool ok = _session.ApplyForClient(op, out VmapEditSession.Entry entry);
 
         // A lock is only held for the duration of the edit it guarded; holding it past the commit would let a
         // client silently own a brush forever if it never sent an explicit release.
@@ -1993,9 +2110,302 @@ public sealed class VmapEditServer
         if (!ok)
             return Result.Rejected;
 
+        long seq = ++_seq;
+        ClientStep step = CaptureAndStampStep(entry, seq);
+
+        ClientHistory hist = GetOrCreateHistory(clientId);
+        hist.Undo.Add(step);
+        if (hist.Undo.Count > PerClientUndoLimit)
+            hist.Undo.RemoveAt(0);
+        hist.Redo.Clear();
+
         echo = VmapOpWire.SerializeAfterApply(op, _session.Document);
+        NotifyUndoState(clientId);
         return Result.Applied;
     }
+
+    /// <summary>Undo the most recent step authored by <paramref name="clientId"/> without affecting other mappers' edits.</summary>
+    public UndoResult Undo(int clientId, out string? label)
+        => RestoreClientStep(clientId, isUndo: true, out label);
+
+    /// <summary>Redo the most recently undone step authored by <paramref name="clientId"/>.</summary>
+    public UndoResult Redo(int clientId, out string? label)
+        => RestoreClientStep(clientId, isUndo: false, out label);
+
+    private UndoResult RestoreClientStep(int clientId, bool isUndo, out string? label)
+    {
+        label = null;
+        if (!_clientHistories.TryGetValue(clientId, out ClientHistory? hist))
+            return UndoResult.Empty;
+
+        List<ClientStep> from = isUndo ? hist.Undo : hist.Redo;
+        List<ClientStep> to = isUndo ? hist.Redo : hist.Undo;
+        if (from.Count == 0)
+            return UndoResult.Empty;
+
+        ClientStep step = from[^1];
+        label = step.Entry.Label;
+
+        if (HasConflict(step, isUndo))
+        {
+            // Drop the conflicted step so it cannot permanently wedge earlier non-conflicting steps below it.
+            from.RemoveAt(from.Count - 1);
+            NotifyUndoState(clientId);
+            return UndoResult.Conflict;
+        }
+
+        List<int>? lockIds = step.Entry.Before.Count > 0 ? step.Entry.Before.Keys.ToList() : null;
+        if (lockIds is not null && !Locks.TryAcquire(clientId, lockIds))
+            return UndoResult.Locked;
+
+        try
+        {
+            from.RemoveAt(from.Count - 1);
+            _session.RestoreExternal(step.Entry, undo: isUndo);
+        }
+        finally
+        {
+            if (lockIds is not null)
+                Locks.Release(clientId, lockIds);
+        }
+
+        if (isUndo)
+            RestorePrevSeqs(step);
+        else
+            StampEntry(step.Entry, step.AfterSeq);
+
+        to.Add(step);
+        if (to.Count > PerClientUndoLimit)
+            to.RemoveAt(0);
+
+        NotifyUndoState(clientId);
+        return UndoResult.Applied;
+    }
+
+    private ClientHistory GetOrCreateHistory(int clientId)
+    {
+        if (!_clientHistories.TryGetValue(clientId, out ClientHistory? hist))
+        {
+            hist = new ClientHistory();
+            _clientHistories[clientId] = hist;
+        }
+        return hist;
+    }
+
+    private void OnHostMutated(VmapEditSession.Entry entry)
+    {
+        long seq = ++_seq;
+        StampEntry(entry, seq);
+    }
+
+    private ClientStep CaptureAndStampStep(VmapEditSession.Entry e, long afterSeq)
+    {
+        Dictionary<int, long>? prevBrushes = null;
+        if (e.Before.Count > 0)
+        {
+            prevBrushes = new Dictionary<int, long>(e.Before.Count);
+            foreach (int id in e.Before.Keys)
+            {
+                prevBrushes[id] = _brushSeq.TryGetValue(id, out long cur) ? cur : 0;
+                _brushSeq[id] = afterSeq;
+            }
+        }
+
+        Dictionary<int, long>? prevPatches = null;
+        if (e.PatchesBefore.Count > 0)
+        {
+            prevPatches = new Dictionary<int, long>(e.PatchesBefore.Count);
+            foreach (int id in e.PatchesBefore.Keys)
+            {
+                prevPatches[id] = _patchSeq.TryGetValue(id, out long cur) ? cur : 0;
+                _patchSeq[id] = afterSeq;
+            }
+        }
+
+        Dictionary<int, long>? prevEntities = null;
+        if (e.EntitiesBefore.Count > 0)
+        {
+            prevEntities = new Dictionary<int, long>(e.EntitiesBefore.Count);
+            foreach (int id in e.EntitiesBefore.Keys)
+            {
+                prevEntities[id] = _entitySeq.TryGetValue(id, out long cur) ? cur : 0;
+                _entitySeq[id] = afterSeq;
+            }
+        }
+
+        Dictionary<int, long>? prevMeshes = null;
+        if (e.MeshesBefore is { Count: > 0 })
+        {
+            prevMeshes = new Dictionary<int, long>(e.MeshesBefore.Count);
+            foreach (int id in e.MeshesBefore.Keys)
+            {
+                prevMeshes[id] = _meshSeq.TryGetValue(id, out long cur) ? cur : 0;
+                _meshSeq[id] = afterSeq;
+            }
+        }
+
+        Dictionary<int, long>? prevBlends = null;
+        if (e.BlendBefore.Count > 0)
+        {
+            prevBlends = new Dictionary<int, long>(e.BlendBefore.Count);
+            for (int i = 0; i < e.BlendBefore.Count; i++)
+            {
+                int mapId = e.BlendBefore[i].MapId;
+                prevBlends.TryAdd(mapId, _blendMapSeq.TryGetValue(mapId, out long cur) ? cur : 0);
+                _blendMapSeq[mapId] = afterSeq;
+            }
+        }
+
+        Dictionary<BlockCoord, long>? prevBlockCoords = null;
+        long prevBlocksSeq = _blocksSeq;
+        if (e.BlockDelta is { IsEmpty: false } bd)
+        {
+            _blocksSeq = afterSeq;
+            if (bd.Changes.Count > 0)
+            {
+                prevBlockCoords = new Dictionary<BlockCoord, long>(bd.Changes.Count);
+                for (int i = 0; i < bd.Changes.Count; i++)
+                {
+                    BlockCoord coord = bd.Changes[i].Coord;
+                    prevBlockCoords.TryAdd(coord, _blockCoordSeq.TryGetValue(coord, out long cur) ? cur : 0);
+                    _blockCoordSeq[coord] = afterSeq;
+                }
+            }
+        }
+
+        long prevDecorSeq = _decorSeq;
+        if (e.DecorDelta is { IsEmpty: false })
+            _decorSeq = afterSeq;
+
+        return new ClientStep(
+            e, afterSeq, prevBrushes, prevPatches, prevEntities, prevMeshes, prevBlends,
+            prevBlockCoords, prevBlocksSeq, prevDecorSeq);
+    }
+
+    private void RestorePrevSeqs(ClientStep step)
+    {
+        if (step.PrevBrushes is not null)
+            foreach ((int id, long prev) in step.PrevBrushes)
+                _brushSeq[id] = prev;
+        if (step.PrevPatches is not null)
+            foreach ((int id, long prev) in step.PrevPatches)
+                _patchSeq[id] = prev;
+        if (step.PrevEntities is not null)
+            foreach ((int id, long prev) in step.PrevEntities)
+                _entitySeq[id] = prev;
+        if (step.PrevMeshes is not null)
+            foreach ((int id, long prev) in step.PrevMeshes)
+                _meshSeq[id] = prev;
+        if (step.PrevBlends is not null)
+            foreach ((int id, long prev) in step.PrevBlends)
+                _blendMapSeq[id] = prev;
+        if (step.Entry.BlockDelta is { IsEmpty: false } bd)
+        {
+            if (bd.BlockSizeChanged)
+                _blocksSeq = step.PrevBlocksSeq;
+            if (step.PrevBlockCoords is not null)
+                foreach ((BlockCoord coord, long prev) in step.PrevBlockCoords)
+                    _blockCoordSeq[coord] = prev;
+        }
+        if (step.Entry.DecorDelta is { IsEmpty: false })
+            _decorSeq = step.PrevDecorSeq;
+    }
+
+    private void StampEntry(VmapEditSession.Entry e, long seq)
+    {
+        foreach (int id in e.Before.Keys)
+            _brushSeq[id] = seq;
+        foreach (int id in e.PatchesBefore.Keys)
+            _patchSeq[id] = seq;
+        foreach (int id in e.EntitiesBefore.Keys)
+            _entitySeq[id] = seq;
+        if (e.MeshesBefore is not null)
+            foreach (int id in e.MeshesBefore.Keys)
+                _meshSeq[id] = seq;
+        for (int i = 0; i < e.BlendBefore.Count; i++)
+            _blendMapSeq[e.BlendBefore[i].MapId] = seq;
+        if (e.BlockDelta is { IsEmpty: false } bd)
+        {
+            _blocksSeq = seq;
+            for (int i = 0; i < bd.Changes.Count; i++)
+                _blockCoordSeq[bd.Changes[i].Coord] = seq;
+        }
+        if (e.DecorDelta is { IsEmpty: false })
+            _decorSeq = seq;
+    }
+
+    private bool HasConflict(ClientStep step, bool isUndo)
+    {
+        VmapEditSession.Entry e = step.Entry;
+        if (isUndo)
+        {
+            long expected = step.AfterSeq;
+            foreach (int id in e.Before.Keys)
+                if ((_brushSeq.TryGetValue(id, out long cur) ? cur : 0) != expected)
+                    return true;
+            foreach (int id in e.PatchesBefore.Keys)
+                if ((_patchSeq.TryGetValue(id, out long cur) ? cur : 0) != expected)
+                    return true;
+            foreach (int id in e.EntitiesBefore.Keys)
+                if ((_entitySeq.TryGetValue(id, out long cur) ? cur : 0) != expected)
+                    return true;
+            if (e.MeshesBefore is not null)
+                foreach (int id in e.MeshesBefore.Keys)
+                    if ((_meshSeq.TryGetValue(id, out long cur) ? cur : 0) != expected)
+                        return true;
+            for (int i = 0; i < e.BlendBefore.Count; i++)
+                if ((_blendMapSeq.TryGetValue(e.BlendBefore[i].MapId, out long cur) ? cur : 0) != expected)
+                    return true;
+            if (e.BlockDelta is { IsEmpty: false } bd)
+            {
+                if (bd.BlockSizeChanged && _blocksSeq != expected)
+                    return true;
+                for (int i = 0; i < bd.Changes.Count; i++)
+                    if ((_blockCoordSeq.TryGetValue(bd.Changes[i].Coord, out long cur) ? cur : 0) != expected)
+                        return true;
+            }
+            if (e.DecorDelta is { IsEmpty: false } && _decorSeq != expected)
+                return true;
+            return false;
+        }
+
+        // Redo: every touched object must still be at the exact baseline seq recorded before this step applied.
+        if (step.PrevBrushes is not null)
+            foreach ((int id, long expected) in step.PrevBrushes)
+                if ((_brushSeq.TryGetValue(id, out long cur) ? cur : 0) != expected)
+                    return true;
+        if (step.PrevPatches is not null)
+            foreach ((int id, long expected) in step.PrevPatches)
+                if ((_patchSeq.TryGetValue(id, out long cur) ? cur : 0) != expected)
+                    return true;
+        if (step.PrevEntities is not null)
+            foreach ((int id, long expected) in step.PrevEntities)
+                if ((_entitySeq.TryGetValue(id, out long cur) ? cur : 0) != expected)
+                    return true;
+        if (step.PrevMeshes is not null)
+            foreach ((int id, long expected) in step.PrevMeshes)
+                if ((_meshSeq.TryGetValue(id, out long cur) ? cur : 0) != expected)
+                    return true;
+        if (step.PrevBlends is not null)
+            foreach ((int id, long expected) in step.PrevBlends)
+                if ((_blendMapSeq.TryGetValue(id, out long cur) ? cur : 0) != expected)
+                    return true;
+        if (e.BlockDelta is { IsEmpty: false } rbd)
+        {
+            if (rbd.BlockSizeChanged && _blocksSeq != step.PrevBlocksSeq)
+                return true;
+            if (step.PrevBlockCoords is not null)
+                foreach ((BlockCoord coord, long expected) in step.PrevBlockCoords)
+                    if ((_blockCoordSeq.TryGetValue(coord, out long cur) ? cur : 0) != expected)
+                        return true;
+        }
+        if (e.DecorDelta is { IsEmpty: false } && _decorSeq != step.PrevDecorSeq)
+            return true;
+        return false;
+    }
+
+    private void NotifyUndoState(int clientId)
+        => ClientUndoStateChanged?.Invoke(clientId, GetClientUndoState(clientId));
 
     // ---- deferred submission ----
     //
@@ -2004,29 +2414,80 @@ public sealed class VmapEditServer
     // class of bug as the cross-thread transport race — so an incoming op is queued here and applied by the
     // owner when it drains.
 
-    private readonly System.Collections.Concurrent.ConcurrentQueue<(int ClientId, string Line)> _pending = new();
+    private enum PendingKind : byte { Op, Undo, Redo, RemoveClient }
+
+    private readonly System.Collections.Concurrent.ConcurrentQueue<(PendingKind Kind, int ClientId, string Line)> _pending = new();
 
     /// <summary>Queue a client's op for the owning thread to apply. Safe from any thread.</summary>
     public void Enqueue(int clientId, string wireLine)
     {
         if (!string.IsNullOrWhiteSpace(wireLine))
-            _pending.Enqueue((clientId, wireLine));
+            _pending.Enqueue((PendingKind.Op, clientId, wireLine));
     }
 
+    /// <summary>Queue a guest-local undo request for the owning thread to apply. Safe from any thread.</summary>
+    public void EnqueueUndo(int clientId)
+        => _pending.Enqueue((PendingKind.Undo, clientId, string.Empty));
+
+    /// <summary>Queue a guest-local redo request for the owning thread to apply. Safe from any thread.</summary>
+    public void EnqueueRedo(int clientId)
+        => _pending.Enqueue((PendingKind.Redo, clientId, string.Empty));
+
+    /// <summary>Queue cleanup for a disconnected client on the owning thread. Safe from any thread.</summary>
+    public void EnqueueRemoveClient(int clientId)
+        => _pending.Enqueue((PendingKind.RemoveClient, clientId, string.Empty));
+
     /// <summary>
-    /// Apply every queued op, calling <paramref name="echo"/> with the line to broadcast for each one that
-    /// lands. Call from the thread that owns the document. Returns how many were applied.
+    /// Apply every queued op, undo, redo, and disconnect cleanup, calling <paramref name="echo"/> with the line
+    /// to broadcast for each op that lands. Call from the thread that owns the document. Returns how many edits
+    /// (ops + undos + redos) changed the document.
     /// </summary>
     public int Drain(Action<string>? echo = null)
     {
         int applied = 0;
-        while (_pending.TryDequeue(out (int ClientId, string Line) item))
+        while (_pending.TryDequeue(out (PendingKind Kind, int ClientId, string Line) item))
         {
-            if (Submit(item.ClientId, item.Line, out string? line) != Result.Applied)
-                continue;
-            applied++;
-            if (line is not null)
-                echo?.Invoke(line);
+            switch (item.Kind)
+            {
+                case PendingKind.Op:
+                {
+                    if (Submit(item.ClientId, item.Line, out string? line) != Result.Applied)
+                        continue;
+                    applied++;
+                    if (line is not null)
+                        echo?.Invoke(line);
+                    break;
+                }
+                case PendingKind.Undo:
+                {
+                    UndoResult res = Undo(item.ClientId, out string? label);
+                    if (res == UndoResult.Applied)
+                        applied++;
+                    else if (res == UndoResult.Conflict)
+                        ClientNotice?.Invoke(item.ClientId,
+                            $"editor: cannot undo '{label ?? "edit"}' — another editor modified the same object");
+                    else if (res == UndoResult.Locked)
+                        ClientNotice?.Invoke(item.ClientId,
+                            $"editor: cannot undo '{label ?? "edit"}' — another editor holds a lock on it");
+                    break;
+                }
+                case PendingKind.Redo:
+                {
+                    UndoResult res = Redo(item.ClientId, out string? label);
+                    if (res == UndoResult.Applied)
+                        applied++;
+                    else if (res == UndoResult.Conflict)
+                        ClientNotice?.Invoke(item.ClientId,
+                            $"editor: cannot redo '{label ?? "edit"}' — another editor modified the same object");
+                    else if (res == UndoResult.Locked)
+                        ClientNotice?.Invoke(item.ClientId,
+                            $"editor: cannot redo '{label ?? "edit"}' — another editor holds a lock on it");
+                    break;
+                }
+                case PendingKind.RemoveClient:
+                    RemoveClient(item.ClientId);
+                    break;
+            }
         }
         return applied;
     }

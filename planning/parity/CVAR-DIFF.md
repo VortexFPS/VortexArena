@@ -48,7 +48,7 @@ with the Base effective value. Bites on any path that reads before/without the c
 | cvar | Base effective | code literal | where | kind |
 |---|---|---|---|---|
 | `r_coronas_occlusionquery` | `0` | `1` | game/client/CoronaRenderer.cs:75 | fallback |
-| `r_drawdecals_drawdistance` | `300` | `0` | game/client/Decals.cs:74 | fallback |
+| `r_drawdecals_drawdistance` | `300` | `0` | game/client/particles/DecalSplats.cs:77 | fallback |
 | `r_shadow_shadowmapping` | `0` | `1` | game/client/FakeShadowRenderer.cs:89 | fallback |
 | `cl_zoomfactor` | `5` | `2.5` | game/client/FirstPersonView.cs:282 | fallback |
 | `cl_zoomfactor` | `5` | `2.5` | game/client/FirstPersonView.cs:307 | fallback |

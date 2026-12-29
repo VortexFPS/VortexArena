@@ -106,6 +106,8 @@ public partial class QcKeyBinder : MenuListBox
         Def("+fire2", "secondary fire");
         Empty();
         Header("Weapons");
+        Def("+weapon_wheel", "weapon wheel");
+        Def("+weapon_last_or_hook", "last weapon / offhand hook");
         Def("weapprev", "previous");
         Def("weapnext", "next");
         Def("weapon_last", "previously used");
@@ -145,6 +147,7 @@ public partial class QcKeyBinder : MenuListBox
         Def("screenshot", "screenshot");
         Def("+hud_panel_radar_maximized", "maximize radar");
         Def("toggle chase_active", "3rd person view");
+        Def("chase_shoulder_swap", "swap camera shoulder");
         Def("spec", "enter spectator mode");
         Empty();
         Header("Communication");

@@ -170,7 +170,7 @@ public sealed class OkMachinegun : Weapon
             WeaponSlotState s2 = pl.WeaponState(sl);
             if (s2.State != WeaponFireState.InUse) return;
             // QC's loop re-enters wr_think's auto branch only while ATCK is held; mirror by re-firing when held.
-            if (s2.ButtonAttack && pl.GetResource(AmmoType) >= Cvars.Ammo)
+            if (s2.ButtonAttack && (HasUnlimitedAmmo(pl) || pl.GetResource(AmmoType) >= Cvars.Ammo))
                 AttackAuto(pl, sl, s2);
             else
                 s2.State = WeaponFireState.Ready;

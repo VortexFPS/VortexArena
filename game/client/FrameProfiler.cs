@@ -43,6 +43,9 @@ namespace VortexArena.Game.Client;
 ///         Off by default because reading them syncs the main thread against the render thread every frame;
 ///         the perf scripts turn it on. See <see cref="RenderTimeEnabled"/>.</item>
 ///   <item><c>cl_frameprofiler_dump</c> — transient: writes the forensic ring to <c>frameprofile_ring.csv</c>.</item>
+///   <item><c>cl_frameprofiler_watch</c> — space-separated scope names (top-level or nested) printed every window
+///         as <c>[frameprofile] watch:</c> with their per-frame mean and worst frame to 0.001 ms, even when far too
+///         small for the top-10 <c>ms/frame</c> line (which stops at 0.05 ms). For measuring a small new system.</item>
 /// </list></para>
 ///
 /// <para><b>Hotkey.</b> <c>Ctrl+F11</c> toggles the expanded overlay — top live scopes
@@ -55,9 +58,6 @@ namespace VortexArena.Game.Client;
 public partial class FrameProfiler : CanvasLayer
 {
     public static FrameProfiler? Instance { get; private set; }
-
-    /// <summary>A frame is only a "hitch" if it exceeds this multiple of the rolling median (and the ms floor).</summary>
-    private const double HitchFactor = 1.8;
 
     /// <summary>Frame-time ring length — a few seconds of history for the graph + the rolling median/p99.</summary>
     private const int RingSize = 240;
@@ -77,14 +77,18 @@ public partial class FrameProfiler : CanvasLayer
     // sub-scopes (server.tick, sim.*, net.*, cw.*) are intentionally NOT here so they don't double-count.
     // The §18 effect nodes (music/weather/decals/vehicles/damagetext) are included so they leave proc:other.
     private static readonly string[] TopLevelNodeScopes =
-        { "ng.process", "cw.process", "md3.morph", "entitynode", "hud.mgr", "proj", "viewmodel", "nethud",
-          "stream.build", "particles.cpu", "particles.join", "casings", "gibs", "music", "dpaudio", "weather", "atmosphere", "decals.splat", "vehicle.vis", "damagetext",
+        { "smb.base", "ng.process", "cw.process", "monster.nav", "md3.morph", "entitynode", "hud.mgr", "proj", "viewmodel", "nethud", "loadscreen",
+          "stream.build", "particles.cpu", "particles.join", "casings", "gibs", "music", "dpaudio", "weather", "atmosphere", "footprints", "decals.splat", "vehicle.vis", "damagetext",
           // (perf-investigation 2026-06-14) the previously-unscoped client _Process nodes that leaked into
           // proc:other on big/populated maps — now attributed so the residual is provably Godot-internal.
           "cev.process", "world.pvscull", "emitters", "clientmisc", "shownames", "hud.radar", "hud.waypoints",
           // (P4 2026-07-03) the warpzone portal pass — the _Process side of the per-portal SubViewport drive
           // (the actual exit-view render lands in rcpu/gpu, but the gate/frustum/resize work is process CPU).
-          "portal.render", "cw.warpmodels",
+          "portal.render", "cw.warpmodels", "cw.silhouette", "cw.killer", "ng.killcam",
+          // The scenic view of an observer: the choice of camera with its sight lines, and the drift.
+          "lobby.cam",
+          // Moving the capes players wear (the cloth, and handing its shape to the renderer).
+          "capes",
           // (M2/M3) the newer client render nodes: nade-orb followers + dynamic-light spawns — scoped so their
           // per-frame CPU is attributed instead of leaking into proc:other.
           "nadeorbs", "dynlights", "weapon.fx",
@@ -102,12 +106,21 @@ public partial class FrameProfiler : CanvasLayer
           // (F9) r_motionblur: the per-frame camera-delta measure that drives the smear shader. Inert
           // while the cvar is 0 (it early-outs and hides the overlay).
           "motionblur",
+          // hud_postprocessing_maxbluralpha / hud_powerup: underwater blur and powerup
+          // screen-edge vignette overlay. Inert while all driving cvars are 0.
+          "postprocessfx",
+          // hud_damage_edge_*: the blurred and tinted screen edges when hurt. Draws only while a pulse lasts.
+          "damageedge",
           // (F4) r_shadow_realtime_world: the per-frame gate + light-style animation over world lights.
           "worldlights",
           // The frozen battle behind the main menu (menu only; never alive during a match).
           "menustage",
+          // The demo replay's own camera: free flight, or a followed player with the traces that keep it out of walls.
+          "spectatorcam",
           // The Vortex menu's own frame: page polling (servers, music) and the hint bar. Menu only as well.
           "vortexmenu", "menumusic", "replaybar",
+          // The player on the profile page during a match. Its node only processes while that page is on screen.
+          "heropreview",
           // The gamepad: the movement stick into the bind table, once a frame, menu or match.
           "gamepad",
           // The Vortex scoreboard: measuring its sheet when something on it changes, and drawing it.
@@ -125,6 +138,8 @@ public partial class FrameProfiler : CanvasLayer
           // the messagemode chat prompt's caret-blink _Process (only ticks while the prompt is open — it disables
           // its own _Process when closed — but scoped so the open-window cost is attributed, not proc:other).
           "chat",
+          // the radial weapon wheel overlay's animation/hover _Process (disabled when closed; zero idle cost).
+          "weaponwheel",
           // (E2) the editor's world-space alignment grid: a full-screen depth-reconstruction pass. The _Process
           // side is just cvar->uniform pushes and is inert while the grid is off, but scoped so enabling it
           // shows up as its own line rather than inflating proc:other.
@@ -136,7 +151,12 @@ public partial class FrameProfiler : CanvasLayer
           // The two session-lifetime overlays that tick outside a match as well as inside it: the engine screen
           // overlay (showfps — DP draws it from SCR_DrawScreen, so it exists at the menu too) and the drop-down
           // console (which early-outs while closed, but animates its scrolling conback layers while open).
-          "engineoverlay", "console",
+          "engineoverlay", "console", "console.inspector",
+          // [T65] Video capture: the render child's hook (ready watchdog; the drive itself runs inside replay.drive)
+          // and the capture runner's poll of its worker. Both near zero, both absent outside a capture. Plus the
+          // render child's particle restart watch (DeterministicParticles) and the same-frame second look at the
+          // materials of nodes that entered the tree (DeterministicShaders), both run from frame_pre_draw.
+          "capture", "capture.runner", "capture.particles", "capture.shaders",
           // The mod sandbox: one call into the guest per frame (specs/modding.md). No-op with no mod loaded,
           // but a loaded mod may legitimately spend its whole frame budget here, and that must show as its
           // own line rather than as proc:other.
@@ -144,7 +164,11 @@ public partial class FrameProfiler : CanvasLayer
           // Legacy compatibility mode: the whole client frame of a session on a stock Xonotic server -
           // the DarkPlaces protocol pump plus the server's own client program on the QuakeC VM
           // (specs/legacy-compat.md). Measured at ~4 ms a frame in the interpreter before anything is
-          // drawn, so it has to be its own line. Absent outside a legacy session.
+          // drawn, so it has to be its own line. Absent outside a legacy session. [T81] A recording's time
+          // controls ("legacy.timeline": the seeks, which restart, fast-forward and warm up the playback) and its
+          // camera director ("legacy.camera": evaluated inside RenderScene) have scopes of their own that are
+          // NESTED in this one, and are deliberately not listed here: a top-level entry would count them twice.
+          // So has [T65 x T75] a .dem video capture's drive ("legacy.capture": the fixed step and its seek).
           "legacy",
           // Xonotic's own menu program (menu.dat on the QuakeC VM, game/legacy/LegacyMenu.cs): m_draw runs
           // every frame while that menu exists, over a session or on its own. Absent unless --legacy-menu
@@ -158,7 +182,39 @@ public partial class FrameProfiler : CanvasLayer
           "legacy-server",
           // The unattended-run frame counter (BenchCounter): one timestamp and one array store a frame, and
           // only present on a --quit-after-seconds run.
-          "bench" };
+          "bench",
+          // [T76] Demo replay: the time-control bar. Ticks every frame of a replay and nowhere else. (The replay
+          // spectator camera's own "spectator.cam" scope went away with T77: SpectatorCamera has no per-frame work
+          // now; its FreeFly/Follow evaluation is the camera host's, counted under "camhost".)
+          "replay.bar",
+          // [match events, 2026-12-21] The replay bar's event strip (ReplayControlBar → ReplayEventStrip): places the
+          // strip, works out whose events show, and lays the icons out again only when one of those changed. Run after
+          // "replay.bar" has closed, so it is its own line, not part of the bar's. (Its icon drawing is the renderer's.)
+          "replay.events",
+          // [T77] The camera-director host (CameraDirectorHost): evaluates the active camera director (replay
+          // free fly / follow, and the live-spectate seam) and writes its pose onto the camera. Its own node,
+          // so its own line; idle (an early-out) outside a replay unless cl_camera_director is set.
+          // [T79] The action camera's evaluation is the nested scope "actioncam" (ActionCamDirector.ProfScope),
+          // deliberately NOT listed here: it runs inside camhost (or inside the legacy renderer's frame), so
+          // listing it would count its time twice when proc:other is computed. It shows as its own line in the tree.
+          "camhost",
+          // [T75] Camera-path authoring in a replay (CampathFrame): the flight recorder's sample and the first-person
+          // body hide, after the camera host. Near zero; present only in a native replay.
+          "campath",
+          // [T75 part 2] The camera-path editor overlay (CinematicEditor): its panel refresh and the in-world path
+          // gizmo rebuild, both only when the script changed. Ticks only while the editor is open in a replay.
+          "campath.editor",
+          // [T75 follow-up] The camera-path panel over a legacy .dem playback (CampathPickerPanel): the player picker,
+          // Save As / Load. Redraws only when the script, the selection or the shot at the playhead changed; ticks
+          // only while the panel is open.
+          "campath.panel",
+          // [T80 F2] The relay process's uplink listener (RelayService): polls the match server's link, files the
+          // received frames into the relay's buffer and recording, acks. Its own node for the whole run of a relay
+          // and absent everywhere else. (The match server's side, "relay.uplink", and the relay host's viewer drive,
+          // "relay.drive", are NESTED in ng.process / replay.drive and deliberately not listed: they would count
+          // twice. Likewise [T80] the relay host's per-viewer control-bar state, "relay.timeline", nested in
+          // server.tick, and a relay viewer's client-side bar pump, "relay.viewerbar", nested in ng.process.)
+          "relay" };
           // NOTE (2026-07-31): there is deliberately no "menu.warm" entry. MenuAssetWarmer briefly had one while
           // it still drained work on the main thread; it now owns none (everything runs on the streamer lane, so
           // its whole main-thread cost is the drain already counted as stream.build) and has no _Process at all.
@@ -187,7 +243,7 @@ public partial class FrameProfiler : CanvasLayer
     private double _snapshotClock;      // accumulates ms for the periodic snapshot
     private bool _defaultsRegistered;
 
-    private readonly Stopwatch _sessionSw = Stopwatch.StartNew();
+    private readonly Stopwatch _sessionSw = Stopwatch.StartNew(); // capture-audit: profiler session clock: what it measures
     private double SessionSeconds => _sessionSw.Elapsed.TotalSeconds;
 
     // ---- forensic frame records (the hitch-attribution ring) --------------------------------------------------
@@ -261,6 +317,9 @@ public partial class FrameProfiler : CanvasLayer
     private bool _runRecovery;
 
     private long _sessionHitchCount;
+
+    /// <summary>Hitches recorded since the game started.</summary>
+    public long SessionHitchCount => _sessionHitchCount;
     // (P8) The class arrays count PRIMARIES only; recovery tails (a VSYNC/PRESENT hitch within 1 s of a primary
     // = the present queue draining that primary's backlog, hitch-resolution-2026-06-14 §1) are counted apart so
     // the census reads "N primaries" instead of drowning in the tail (102 of 179 in the 2026-07-02 session).
@@ -301,6 +360,11 @@ public partial class FrameProfiler : CanvasLayer
     // (perf-investigation) per-scope inclusive-ms summed over the snapshot window → a steady-state top-scope
     // breakdown printed each snapshot, so every experiment yields comparable per-frame averages without a hitch.
     private readonly Dictionary<string, double> _windowScopeMs = new();
+    // cl_frameprofiler_watch: the watched scopes' worst single frame in the window (their mean comes from
+    // _windowScopeMs). Parsed only when the cvar's text changes.
+    private readonly Dictionary<string, double> _windowWatchMax = new();
+    private string _watchText = "";
+    private string[] _watch = Array.Empty<string>();
     private readonly Dictionary<string, double> _windowScopeAlloc = new();   // bytes per scope this window (GC audit)
     private int _initGc0, _initGc1, _initGc2;
     private double _initGcPauseMs;
@@ -312,7 +376,14 @@ public partial class FrameProfiler : CanvasLayer
 
     // ---- recording (14) --------------------------------------------------------------------------------------
     private readonly SessionProfileLog _sessionLog = new();
+    private readonly HitchLogWriter _hitchLog = new();
+    private readonly System.Collections.Concurrent.ConcurrentQueue<HitchRecord> _hitchWriteQueue = new();
+    private int _hitchDrainScheduled;
+    private int _passiveSampleCounter;
     private DateTime _launchWall;
+
+    /// <summary>Optional live match context (map, gametype, player count) attached to structured hitch JSONL logs.</summary>
+    public static Func<HitchMatchContext>? MatchContextProvider { get; set; }
 
     // ---- sampling watchdog (17) ------------------------------------------------------------------------------
     private PhaseWatchdog? _watchdog;
@@ -341,7 +412,7 @@ public partial class FrameProfiler : CanvasLayer
         _lastGcPauseMs = _initGcPauseMs = GC.GetTotalPauseDuration().TotalMilliseconds;
 
         ArmCensusSweep();   // first incremental sweep starts now, so the first snapshot has real numbers
-        _launchWall = DateTime.Now;
+        _launchWall = DateTime.Now; // capture-audit: profiler capture file timestamp
 
         _view = new FrameProfilerGraph { Name = "Graph", Visible = false };
         CanvasLayerDetach.SetActive(this, false);
@@ -390,6 +461,8 @@ public partial class FrameProfiler : CanvasLayer
         if (@event is InputEventKey { Pressed: true, Echo: false, Keycode: Key.F11, CtrlPressed: true })
         {
             _expanded = !_expanded;
+            if (ClientCvars() is { } cv)
+                cv.Set(HitchProfilerCvars.Expanded, _expanded ? "1" : "0");
             GetViewport().SetInputAsHandled();
         }
     }
@@ -464,15 +537,15 @@ public partial class FrameProfiler : CanvasLayer
                 string name = rd.GetCapturedTimestampName(i);
                 ulong g = rd.GetCapturedTimestampGpuTime(i);
                 ulong c = rd.GetCapturedTimestampCpuTime(i);
-                double dg = (g >= prevGpu ? g - prevGpu : 0) / 1000.0;
-                double dc = (c >= prevCpu ? c - prevCpu : 0) / 1000.0;
+                double dg = (g >= prevGpu ? g - prevGpu : 0) / 1_000_000.0; // GPU timestamps are ns
+                double dc = (c >= prevCpu ? c - prevCpu : 0) / 1000.0; // CPU timestamps are µs
                 prevGpu = g; prevCpu = c;
                 if (dg >= 0.01 || dc >= 0.01)
                     sb.Append($"\n  {name,-48} gpu={dg,7:F3}ms cpu={dc,7:F3}ms");
             }
             ulong endGpu = rd.GetCapturedTimestampGpuTime(count - 1);
             ulong endCpu = rd.GetCapturedTimestampCpuTime(count - 1);
-            sb.Append($"\n  TOTAL                                            gpu={(endGpu - baseGpu) / 1000.0,7:F3}ms cpu={(endCpu - baseCpu) / 1000.0,7:F3}ms");
+            sb.Append($"\n  TOTAL                                            gpu={(endGpu - baseGpu) / 1_000_000.0,7:F3}ms cpu={(endCpu - baseCpu) / 1000.0,7:F3}ms");
             GD.Print(sb.ToString());
         }));
     }
@@ -661,9 +734,16 @@ public partial class FrameProfiler : CanvasLayer
                 CanvasLayerDetach.SetActive(this, false);
             }
             _pending = null;   // a mid-session re-enable restarts the delayed-record pipeline cleanly
+            // Passive quiet hitch recording: when cl_frameprofiler is 0 (not explicitly disabled via -1) and
+            // prof_hitch_detect=1, monitor frame delta cheaply with Prof.Enabled=false (zero scope overhead)
+            // so agents still get structured hitch records in <userdir>/logs/hitches-latest.jsonl without any
+            // console spam or overlay cost.
+            if (mode == 0 && HitchDetectEnabled() && (HitchLogEnabled() || HitchConsoleEnabled()))
+                RecordPassiveFrame(delta * 1000.0);
             return;   // fully idle when off (besides the cached ChangeVersion check above)
         }
         _canvasAttached = true;
+        _expanded = ExpandedEnabled();
 
         // GC deltas across exactly one collector-to-collector window: the previous iteration's post-process tail
         // + THIS iteration's physics + process phase. Process-phase-dominant, so they charge to the PENDING
@@ -789,10 +869,11 @@ public partial class FrameProfiler : CanvasLayer
             }
 
             // ---- hitch detection + classification + collapse (on the coherent record) ------------------------
-            if (_ringCount > 30)
+            if (_ringCount > 30 && HitchDetectEnabled())
             {
                 double floor = HitchFloorMs();
-                if (ms > floor && ms > _median * HitchFactor)
+                double factor = HitchFactorValue();
+                if (HitchProfilerCvars.IsHitchFrame(ms, _median, floor, factor))
                     OnHitch(ms, Math.Max(0.0, ms - fin.ProcMs - fin.RcpuMs), fin);
             }
             MaybeFlushRun();
@@ -848,6 +929,9 @@ public partial class FrameProfiler : CanvasLayer
             // (perf-investigation) sum into the snapshot window for the steady-state top-scope dump.
             _windowScopeMs.TryGetValue(kv.Key, out double ws);
             _windowScopeMs[kv.Key] = ws + kv.Value;
+            if (_watch.Length > 0 && Array.IndexOf(_watch, kv.Key) >= 0
+                && (!_windowWatchMax.TryGetValue(kv.Key, out double wm) || kv.Value > wm))
+                _windowWatchMax[kv.Key] = kv.Value;
             // (GC audit 2026-08-03) same aggregation for ALLOCATION, so the snapshot can print a
             // steady-state allocator census (KB/s per scope) instead of only hitch-frame samples.
             if (bytes > 0)
@@ -888,7 +972,7 @@ public partial class FrameProfiler : CanvasLayer
         // OverlayRedrawHz, and at once when its size changes (F11), so every capture taken with the profiler
         // on stops paying for its own picture. The numbers it shows are the same ones, a few frames older.
         var wantSize = new Vector2(GraphWidth, _expanded ? GraphHeight + 70f + ExpandedExtraHeight : GraphHeight + 70f);
-        long nowTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+        long nowTicks = System.Diagnostics.Stopwatch.GetTimestamp(); // capture-audit: profiler overlay redraw throttle; the overlay is pinned off in a render child
         bool resized = wantSize != _overlaySize;
         if (resized)
         {
@@ -896,7 +980,7 @@ public partial class FrameProfiler : CanvasLayer
             _view.CustomMinimumSize = wantSize;
             _view.Size = wantSize;
         }
-        if (resized || nowTicks - _overlayDrawnAt >= System.Diagnostics.Stopwatch.Frequency / OverlayRedrawHz)
+        if (resized || nowTicks - _overlayDrawnAt >= System.Diagnostics.Stopwatch.Frequency / OverlayRedrawHz) // capture-audit: profiler overlay redraw throttle (off in a render child)
         {
             _overlayDrawnAt = nowTicks;
             _view.QueueRedraw();
@@ -965,13 +1049,15 @@ public partial class FrameProfiler : CanvasLayer
             _alertText = $"{ms:0.0}ms {ClassTag(cls)}";
         }
 
-        // (6) collapse: extend a run of the same class+kind seen within the last second instead of re-logging.
-        if (_runCount > 0 && _runClass == cls && _runRecovery == recovery && nowS - _runLastS < 1.0)
+        // (6) collapse: extend a run of the same class+kind seen within the last window instead of re-logging.
+        double collapseWindow = HitchWindowSeconds();
+        if (_runCount > 0 && _runClass == cls && _runRecovery == recovery && nowS - _runLastS < collapseWindow)
         {
             _runCount++;
             _runMinMs = Math.Min(_runMinMs, ms);
             _runMaxMs = Math.Max(_runMaxMs, ms);
             _runLastS = nowS;
+            EnqueueQuietHitchRecord(ms, restMs, rec, cls, reason, recovery, wdPhase, wdSamples, wdTotal, wdFresh, passive: false);
             return;
         }
 
@@ -979,6 +1065,7 @@ public partial class FrameProfiler : CanvasLayer
         FlushRun();
         _runClass = cls; _runRecovery = recovery; _runCount = 1; _runMinMs = _runMaxMs = ms;
         _runStartS = _runLastS = _runLastInterimS = nowS; _runReason = reason;
+        EnqueueQuietHitchRecord(ms, restMs, rec, cls, reason, recovery, wdPhase, wdSamples, wdTotal, wdFresh, passive: false);
         LogHitchFull(ms, restMs, rec, cls, reason, recovery, wdPhase, wdSamples, wdTotal, wdFresh);
     }
 
@@ -1093,9 +1180,10 @@ public partial class FrameProfiler : CanvasLayer
             ? $" | watchdog: {wdSamples}/{wdTotal} samples in '{wdPhase}'" : "";
         string marks = Markers();
         string late = rec.LateMs >= 1.0 ? $" late {rec.LateMs:0.0}" : "";
+        bool toConsole = HitchConsoleEnabled();
         Emit($"[hitch {Tag(cls, recovery)}] {ms:0.0}ms{drop} (med {_median:0.0}, ×{ms / Math.Max(0.1, _median):0.0}) — {reason} | " +
              $"proc {rec.ProcMs:0.0} rcpu {rec.RcpuMs:0.0} gpu {rec.GpuMs:0.0} rest {restMs:0.0}{late} | alloc {Bytes(rec.AllocBytes)}{marks}{wd}{_buildTag}",
-             toConsole: true);
+             toConsole: toConsole);
 
         // Multi-line forensic block (rate-limited so a hitch storm logs one block, not a wall).
         if (_forensicClock - _lastForensicDumpAt < 500.0)
@@ -1111,19 +1199,20 @@ public partial class FrameProfiler : CanvasLayer
         {
             double span = Math.Max(0.0, _runLastS - _runStartS);
             Emit($"[hitch {Tag(_runClass, _runRecovery)} ×{_runCount}] {_runMinMs:0.0}–{_runMaxMs:0.0}ms over {span:0.0}s " +
-                 $"(med {_median:0.0}) — {_runReason}", toConsole: true);
+                 $"(med {_median:0.0}) — {_runReason}", toConsole: HitchConsoleEnabled());
         }
         _runCount = 0;
     }
 
-    /// <summary>Flush a run that has gone quiet (&gt;1s since the last hit), or emit an interim line for a long
+    /// <summary>Flush a run that has gone quiet (&gt;window since the last hit), or emit an interim line for a long
     /// ongoing run (every ~3s) so a sustained stutter still reports progress.</summary>
     private void MaybeFlushRun()
     {
         if (_runCount == 0)
             return;
         double nowS = SessionSeconds;
-        if (nowS - _runLastS > 1.0)
+        double collapseWindow = HitchWindowSeconds();
+        if (nowS - _runLastS > collapseWindow)
         {
             FlushRun();
             return;
@@ -1133,7 +1222,7 @@ public partial class FrameProfiler : CanvasLayer
             _runLastInterimS = nowS;
             double span = Math.Max(0.0, nowS - _runStartS);
             Emit($"[hitch {Tag(_runClass, _runRecovery)} ×{_runCount}…] ongoing {_runMinMs:0.0}–{_runMaxMs:0.0}ms over {span:0.0}s " +
-                 $"— {_runReason}", toConsole: true);
+                 $"— {_runReason}", toConsole: HitchConsoleEnabled());
         }
     }
 
@@ -1150,6 +1239,7 @@ public partial class FrameProfiler : CanvasLayer
 
     private void DumpForensics(FrameRecord rec)
     {
+        bool toConsole = HitchConsoleEnabled();
         // (16) Call tree: indented self-time, with a "<parent>:other" remainder synthesised at each level. FILE
         // ONLY (Option C) — the console stays clean (the one-liner already names the dominant scope + reason);
         // the file has no width limit, so it gets the FULL tree (uncapped) for offline analysis.
@@ -1161,14 +1251,14 @@ public partial class FrameProfiler : CanvasLayer
         {
             Emit($"[hitch]   gpu: draws {rec.DrawCalls:0}, pipeline compiles +{rec.PipeCompiles}" +
                  (rec.PipeCompiles > 0 ? $" — SYNC[surface+{rec.PipeSurface} draw+{rec.PipeDraw}] async[mesh+{rec.PipeMesh} spec+{rec.PipeSpec}] canvas+{rec.PipeCanvas}" : "") +
-                 $", vram {Performance.GetMonitor(Performance.Monitor.RenderVideoMemUsed) / (1024.0 * 1024.0):0}MB", toConsole: true);
+                 $", vram {Performance.GetMonitor(Performance.Monitor.RenderVideoMemUsed) / (1024.0 * 1024.0):0}MB", toConsole: toConsole);
             if (s_syncDiff && (rec.PipeSurface > 0 || rec.PipeDraw > 0) && GetTree()?.Root is { } syncRoot)
                 DumpSyncSurfaceDiff(syncRoot);
         }
 
         if (rec.G0 + rec.G1 + rec.G2 > 0 || rec.GcPauseMs > 0.1)
             Emit($"[hitch]   gc: g0+{rec.G0} g1+{rec.G1} g2+{rec.G2} pause {rec.GcPauseMs:0.0}ms alloc {Bytes(rec.AllocBytes)} " +
-                 $"(rate {_allocRateMbPerSec:0}MB/s, heap {Bytes(_heapBytes)})", toConsole: true);
+                 $"(rate {_allocRateMbPerSec:0}MB/s, heap {Bytes(_heapBytes)})", toConsole: toConsole);
 
         // Events on this frame + the few before it.
         string events = "";
@@ -1183,7 +1273,7 @@ public partial class FrameProfiler : CanvasLayer
             }
         }
         if (events.Length > 0)
-            Emit($"[hitch]   events: {events}", toConsole: true);
+            Emit($"[hitch]   events: {events}", toConsole: toConsole);
 
         // The run-up: the preceding 8 frames' totals.
         string prev = "";
@@ -1195,7 +1285,7 @@ public partial class FrameProfiler : CanvasLayer
             prev += r.Ms.ToString("0.0");
         }
         if (prev.Length > 0)
-            Emit($"[hitch]   prev: {prev}", toConsole: true);
+            Emit($"[hitch]   prev: {prev}", toConsole: toConsole);
     }
 
     // ---- periodic snapshot (11) -------------------------------------------------------------------------------
@@ -1243,6 +1333,7 @@ public partial class FrameProfiler : CanvasLayer
             }
             Emit(sb.ToString(), toConsole: false);
         }
+        EmitWatched();
 
         // (GC audit 2026-08-03) The steady-state ALLOCATOR census: top scopes by bytes over the window,
         // as KB/s — the evidence line for the 15 MB/s ambient churn (hitch trees only sample the hitch
@@ -1268,6 +1359,8 @@ public partial class FrameProfiler : CanvasLayer
 
         _windowHist.Reset();
         _windowScopeMs.Clear();
+        _windowWatchMax.Clear();
+        RefreshWatchList();
         _windowScopeAlloc.Clear();
         Array.Clear(_windowHitchByClass);
         _windowRecovery = 0;
@@ -1335,15 +1428,218 @@ public partial class FrameProfiler : CanvasLayer
 
     public override void _ExitTree()
     {
-        // Flush the in-flight collapse run, write the summary footer, then stop the background writer cleanly.
+        // Flush the in-flight collapse run, write the summary footer, then stop the background writers cleanly.
         if (Prof.Enabled || _sessionLog.Active)
         {
             FlushRun();
             EmitSummary();
         }
+        DrainQuietHitchQueueSync();
+        _hitchLog.Stop();
         _watchdog?.Stop();
         _sessionLog.Stop();
         if (Instance == this) Instance = null;
+    }
+
+    // ---- quiet structured hitch logging + Developer Settings actions ----------------------------------------
+
+    private void RecordPassiveFrame(double ms)
+    {
+        _ring[_ringHead] = ms;
+        _ringHead = (_ringHead + 1) % RingSize;
+        if (_ringCount < RingSize) _ringCount++;
+
+        double floor = HitchFloorMs();
+        if ((_passiveSampleCounter++ & 15) == 0 || ms > floor)
+        {
+            Array.Copy(_ring, _sortScratch, _ringCount);
+            Array.Sort(_sortScratch, 0, _ringCount);
+            _median = _sortScratch[_ringCount / 2];
+        }
+
+        if (_ringCount <= 30)
+            return;
+
+        double factor = HitchFactorValue();
+        if (!HitchProfilerCvars.IsHitchFrame(ms, _median, floor, factor))
+            return;
+
+        int g0 = GC.CollectionCount(0), g1 = GC.CollectionCount(1), g2 = GC.CollectionCount(2);
+        long alloc = GC.GetTotalAllocatedBytes(false);
+        int dg0 = g0 - _lastGc0, dg1 = g1 - _lastGc1, dg2 = g2 - _lastGc2;
+        long dalloc = Math.Max(0L, alloc - _lastAllocBytes);
+        _lastGc0 = g0; _lastGc1 = g1; _lastGc2 = g2; _lastAllocBytes = alloc;
+        double pauseTotal = GC.GetTotalPauseDuration().TotalMilliseconds;
+        double dPause = Math.Max(0.0, pauseTotal - _lastGcPauseMs);
+        _lastGcPauseMs = pauseTotal;
+
+        HitchClass cls = (dg2 > 0 || dPause >= Math.Max(2.0, 0.3 * ms)) ? HitchClass.GcPause : HitchClass.Unknown;
+        string reason = cls == HitchClass.GcPause
+            ? $"GC g0+{dg0} g1+{dg1} g2+{dg2}, pause {dPause:0.0}ms"
+            : "passive hitch detected (enable cl_frameprofiler 1 for per-scope attribution)";
+
+        _sessionHitchCount++;
+        _lastHitchSummary = $"{ms:0.0}ms {ClassTag(cls)} ({reason})";
+        _lastHitchAtS = SessionSeconds;
+
+        var rec = new FrameRecord();
+        rec.Reset(_frameId++);
+        rec.Ms = ms;
+        rec.AllocBytes = dalloc;
+        rec.G0 = dg0; rec.G1 = dg1; rec.G2 = dg2;
+        rec.GcPauseMs = dPause;
+
+        EnqueueQuietHitchRecord(ms, ms, rec, cls, reason, recovery: false, null, 0, 0, wdFresh: false, passive: true);
+        if (HitchConsoleEnabled())
+        {
+            int dropped = FramesDropped(ms);
+            string drop = dropped > 0 ? $" ({dropped} dropped @{Hz():0}Hz)" : "";
+            Log.Info($"[hitch {ClassTag(cls)}] {ms:0.0}ms{drop} (med {_median:0.0}, ×{ms / Math.Max(0.1, _median):0.0}) — {reason}{_buildTag}");
+        }
+    }
+
+    private void EnqueueQuietHitchRecord(double ms, double restMs, FrameRecord rec, HitchClass cls, string reason,
+        bool recovery, string? wdPhase, int wdSamples, int wdTotal, bool wdFresh, bool passive)
+    {
+        if (!HitchLogEnabled())
+            return;
+
+        HitchScopeEntry[] topScopes = Array.Empty<HitchScopeEntry>();
+        if (rec.Scopes.Count > 0)
+        {
+            var sorted = new List<ScopeRow>(rec.Scopes);
+            sorted.Sort(static (a, b) => b.Ms.CompareTo(a.Ms));
+            int take = Math.Min(5, sorted.Count);
+            topScopes = new HitchScopeEntry[take];
+            for (int i = 0; i < take; i++)
+            {
+                ScopeRow r = sorted[i];
+                topScopes[i] = new HitchScopeEntry(r.Name, r.Ms, r.Self, (long)Math.Max(0.0, r.Bytes));
+            }
+        }
+
+        HitchMatchContext ctx = default;
+        try { if (MatchContextProvider is { } provider) ctx = provider(); } catch { }
+
+        double nowS = SessionSeconds;
+        var entry = new HitchRecord
+        {
+            TimestampUtc = _launchWall.AddSeconds(nowS).ToUniversalTime(),
+            SessionSeconds = nowS,
+            FrameId = rec.FrameId,
+            Ms = ms,
+            MedianMs = _median,
+            Multiplier = ms / Math.Max(0.1, _median),
+            DroppedFrames = FramesDropped(ms),
+            HitchClass = ClassTag(cls),
+            Recovery = recovery,
+            Reason = reason,
+            ProcMs = rec.ProcMs,
+            RcpuMs = rec.RcpuMs,
+            GpuMs = rec.GpuMs,
+            RestMs = restMs,
+            LateMs = rec.LateMs,
+            AllocBytes = rec.AllocBytes,
+            Gc0 = rec.G0,
+            Gc1 = rec.G1,
+            Gc2 = rec.G2,
+            GcPauseMs = rec.GcPauseMs,
+            DrawCalls = rec.DrawCalls,
+            PipeCompiles = rec.PipeCompiles,
+            PipeSurface = rec.PipeSurface,
+            PipeDraw = rec.PipeDraw,
+            WatchdogPhase = wdFresh ? wdPhase : null,
+            WatchdogSamples = wdFresh ? wdSamples : 0,
+            WatchdogTotal = wdFresh ? wdTotal : 0,
+            Map = ctx.Map ?? "",
+            Gametype = ctx.Gametype ?? "",
+            Players = ctx.Players,
+            DebugBuild = _debugBuild,
+            PassiveMode = passive,
+            TopScopes = topScopes,
+        };
+
+        _hitchWriteQueue.Enqueue(entry);
+        ScheduleQuietHitchDrain();
+    }
+
+    private void ScheduleQuietHitchDrain()
+    {
+        if (System.Threading.Interlocked.Exchange(ref _hitchDrainScheduled, 1) != 0)
+            return;
+        System.Threading.ThreadPool.QueueUserWorkItem(_ =>
+        {
+            try
+            {
+                DrainQuietHitchQueueSync();
+            }
+            finally
+            {
+                System.Threading.Interlocked.Exchange(ref _hitchDrainScheduled, 0);
+                if (!_hitchWriteQueue.IsEmpty)
+                    ScheduleQuietHitchDrain();
+            }
+        });
+    }
+
+    private void DrainQuietHitchQueueSync()
+    {
+        if (_hitchWriteQueue.IsEmpty)
+            return;
+        if (!_hitchLog.Active)
+        {
+            string logsDir = System.IO.Path.GetDirectoryName(UserPaths.Resolve("logs/" + HitchLogWriter.LatestJsonlFileName))
+                             ?? UserPaths.Resolve("logs");
+            _hitchLog.Start(logsDir, _launchWall, System.Environment.ProcessId, _debugBuild);
+        }
+        bool wrote = false;
+        while (_hitchWriteQueue.TryDequeue(out HitchRecord? rec))
+        {
+            _hitchLog.Record(rec, flushNow: false);
+            wrote = true;
+        }
+        if (wrote)
+            _hitchLog.Flush();
+    }
+
+    /// <summary>Immediately flush both the session profiler log/CSV and quiet hitch JSONL logs to disk.</summary>
+    public void FlushLogsNow()
+    {
+        DrainQuietHitchQueueSync();
+        if (_hitchLog.Active)
+            _hitchLog.Flush();
+        _sessionLog.FlushNow();
+        Log.Info($"[frameprofiler] logs flushed -> {UserPaths.Resolve("logs")}");
+    }
+
+    /// <summary>Trigger an immediate forensic ring CSV dump (<c>frameprofile_ring.csv</c>).</summary>
+    public void RequestRingDump()
+    {
+        if (_ringCount == 0)
+        {
+            Log.Info("[frameprofiler] ring buffer is empty — enable cl_frameprofiler 1 or play a few frames first.");
+            return;
+        }
+        DumpRingCsv();
+    }
+
+    /// <summary>Capture an on-demand steady-state profiler snapshot into the session log and flush.</summary>
+    public void CaptureSnapshotNow()
+    {
+        if (!_sessionLog.Active)
+            _sessionLog.Start(_launchWall, $"{_envBanner} rendertime={(RenderTimeEnabled() ? 1 : 0)}", ColumnsLegend);
+        if (_windowHist.Count == 0)
+        {
+            Emit($"[frameprofile] manual snapshot: med {_median:0.0}ms p99 {_p99:0.0}ms hitches {_sessionHitchCount} " +
+                 $"alloc {_allocRateMbPerSec:0}MB/s heap {Bytes(_heapBytes)}", toConsole: false);
+        }
+        else
+        {
+            EmitSnapshot();
+            _snapshotClock = 0.0;
+        }
+        FlushLogsNow();
+        Log.Info($"[frameprofiler] profiler snapshot captured -> {_sessionLog.LogPath}");
     }
 
     // ---- scope tree (16) --------------------------------------------------------------------------------------
@@ -1812,8 +2108,8 @@ public partial class FrameProfiler : CanvasLayer
 
     private static double BudgetMs()
     {
-        long now = System.Diagnostics.Stopwatch.GetTimestamp();
-        if (_budgetMs > 0.0 && now - _budgetReadAt < System.Diagnostics.Stopwatch.Frequency)
+        long now = System.Diagnostics.Stopwatch.GetTimestamp(); // capture-audit: profiler budget re-read throttle; only colours the profiler graph
+        if (_budgetMs > 0.0 && now - _budgetReadAt < System.Diagnostics.Stopwatch.Frequency) // capture-audit: profiler budget re-read throttle
             return _budgetMs;
         double hz = DisplayServer.ScreenGetRefreshRate();
         if (!(hz > 1.0)) hz = 60.0;   // also catches NaN (a display server that reports no rate, e.g. Xvfb)
@@ -1839,21 +2135,41 @@ public partial class FrameProfiler : CanvasLayer
         _defaultsRegistered = true;
     }
 
-    /// <summary>Register the <c>cl_frameprofiler*</c> defaults (archived). Idempotent; safe to call from boot.</summary>
+    /// <summary>Register the <c>cl_frameprofiler*</c> and <c>prof_hitch_*</c> defaults (archived). Idempotent; safe to call from boot.</summary>
     public static void RegisterDefaults(ICvarService cvars)
     {
         if (cvars is null) return;
-        cvars.Register("cl_frameprofiler", "0");
-        cvars.Register("cl_frameprofiler_hitchms", "12");
-        cvars.Register("cl_frameprofiler_watchdog", "1");
-        // (P7) Opt-in on-screen flash when a ≥2×floor hitch fires (class + ms at the graph) — for feel-testing
-        // sessions where the console isn't being watched.
-        cvars.Register("cl_frameprofiler_alert", "0");
-        // (threaded-renderer sync 2026-08-03) Opt-in per-frame rcpu/gpu measurement. Default 0 because reading it
-        // stalls the main thread on the render thread every frame; the perf scripts pass 1. See RenderTimeEnabled.
-        cvars.Register("cl_frameprofiler_rendertime", "0");
-        // Transient trigger (NOT archived): `set cl_frameprofiler_dump 1` writes the forensic ring CSV + re-arms.
-        cvars.Register("cl_frameprofiler_dump", "0");
+        HitchProfilerCvars.RegisterDefaults(cvars);
+        // Scopes to print every window to 0.001 ms (see the class summary); empty = none.
+        cvars.Register("cl_frameprofiler_watch", "");
+    }
+
+    /// <summary>Re-read <c>cl_frameprofiler_watch</c> (once a window; parses only when its text changed).</summary>
+    private void RefreshWatchList()
+    {
+        string text = ClientCvars()?.GetString("cl_frameprofiler_watch") ?? "";
+        if (text == _watchText)
+            return;
+        _watchText = text;
+        _watch = text.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+    }
+
+    /// <summary>The <c>cl_frameprofiler_watch</c> line: each watched scope's mean per frame over the window and its
+    /// worst frame. A scope that never ran in the window prints 0.</summary>
+    private void EmitWatched()
+    {
+        if (_watch.Length == 0 || _windowHist.Count == 0)
+            return;
+        var sb = new StringBuilder("[frameprofile] watch: ");
+        for (int i = 0; i < _watch.Length; i++)
+        {
+            _windowScopeMs.TryGetValue(_watch[i], out double total);
+            _windowWatchMax.TryGetValue(_watch[i], out double max);
+            if (i > 0) sb.Append("  ");
+            sb.Append(_watch[i]).Append(' ').Append((total / _windowHist.Count).ToString("0.000"))
+              .Append(" (max ").Append(max.ToString("0.000")).Append(')');
+        }
+        Emit(sb.ToString(), toConsole: false);
     }
 
     /// <summary>Effective mode: 0 off / 1 graph+hitch-log+record / 2 +console snapshot. Debug-default-on.</summary>
@@ -1863,6 +2179,7 @@ public partial class FrameProfiler : CanvasLayer
     private static int s_modeVer = int.MinValue;
     private static int s_modeCached;
     private static bool s_rtCached;
+    private static bool s_modeCapture;
 
     private static void RefreshModeCache()
     {
@@ -1870,17 +2187,20 @@ public partial class FrameProfiler : CanvasLayer
         if (cv is null)
         {
             s_modeCvars = null;
-            s_modeCached = s_isDebugBuild ? 1 : 0;
+            s_modeCached = s_isDebugBuild && !VideoCaptureHook.Active ? 1 : 0;
             s_rtCached = false;
             return;
         }
         int ver = cv.ChangeVersion;
-        if (ReferenceEquals(cv, s_modeCvars) && ver != 0 && ver == s_modeVer)
+        bool capture = VideoCaptureHook.Active;
+        if (ReferenceEquals(cv, s_modeCvars) && ver != 0 && ver == s_modeVer && capture == s_modeCapture)
             return;
         s_modeCvars = cv;
         s_modeVer = ver;
+        s_modeCapture = capture;
         int m = (int)cv.GetFloat("cl_frameprofiler");
-        if (m == 0 && s_isDebugBuild && !cv.IsModified("cl_frameprofiler"))
+        // [T65] Not in a capture render child: the graph is wall-clock frame times, different in every render.
+        if (m == 0 && s_isDebugBuild && !capture && !cv.IsModified("cl_frameprofiler"))
             m = 1;
         s_modeCached = m;
         s_rtCached = cv.GetFloat("cl_frameprofiler_rendertime") != 0f;
@@ -1927,11 +2247,40 @@ public partial class FrameProfiler : CanvasLayer
         return s_rtCached;
     }
 
+    private static bool ExpandedEnabled()
+    {
+        CvarService? cv = ClientCvars();
+        return cv is not null && cv.GetFloat(HitchProfilerCvars.Expanded) != 0f;
+    }
+
+    private static bool HitchDetectEnabled() => HitchProfilerCvars.IsHitchDetectEnabled(ClientCvars());
+
+    private static bool HitchLogEnabled() => HitchProfilerCvars.IsHitchLogEnabled(ClientCvars());
+
+    private static bool HitchConsoleEnabled() => HitchProfilerCvars.IsHitchConsoleEnabled(ClientCvars());
+
     private static double HitchFloorMs()
     {
-        if (Api.Services is null) return 12.0;
-        float v = Api.Cvars.GetFloat("cl_frameprofiler_hitchms");
-        return v > 0f ? v : 12.0;
+        CvarService? cv = ClientCvars();
+        if (cv is not null)
+            return HitchProfilerCvars.ReadHitchFloorMs(cv);
+        return Api.Services is not null ? HitchProfilerCvars.ReadHitchFloorMs(Api.Cvars) : HitchProfilerCvars.DefaultHitchMs;
+    }
+
+    private static double HitchFactorValue()
+    {
+        CvarService? cv = ClientCvars();
+        if (cv is not null)
+            return HitchProfilerCvars.ReadHitchFactor(cv);
+        return Api.Services is not null ? HitchProfilerCvars.ReadHitchFactor(Api.Cvars) : HitchProfilerCvars.DefaultHitchFactor;
+    }
+
+    private static double HitchWindowSeconds()
+    {
+        CvarService? cv = ClientCvars();
+        if (cv is not null)
+            return HitchProfilerCvars.ReadHitchWindowSeconds(cv);
+        return Api.Services is not null ? HitchProfilerCvars.ReadHitchWindowSeconds(Api.Cvars) : HitchProfilerCvars.DefaultHitchWindowSeconds;
     }
 }
 
@@ -2050,7 +2399,7 @@ internal sealed class PhaseWatchdog
             }
             long seq = Prof.FrameSeq;
             long started = Prof.FrameStartTicks;
-            double elapsed = Prof.SpanMs(Stopwatch.GetTimestamp() - started);
+            double elapsed = Prof.SpanMs(Stopwatch.GetTimestamp() - started); // capture-audit: profiler hitch sampler thread: measures frame time
             if (elapsed >= SampleThresholdMs)
             {
                 string phase = Prof.MainPhase ?? "(unscoped)";

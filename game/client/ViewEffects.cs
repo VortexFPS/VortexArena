@@ -34,6 +34,10 @@ namespace VortexArena.Game.Client;
 /// </summary>
 public partial class ViewEffects : CanvasLayer
 {
+    /// <summary>Live match instance (set on _Ready, cleared on _ExitTree) so sibling post-process overlays can read
+    /// <see cref="DamageFlash"/> and <see cref="UnderwaterFraction"/> without coupling into NetGame.</summary>
+    public static ViewEffects? ActiveInstance { get; private set; }
+
     // ColorRects stretched across the whole viewport; their alpha is what we animate (the RGB is the tint).
     private NightVisionOverlay _nightVision = null!;
     private ColorRect _damage = null!;        // gentle-mode solid flash (cl_gentle / cl_gentle_damage) + texture fallback
@@ -99,6 +103,7 @@ public partial class ViewEffects : CanvasLayer
 
     public override void _Ready()
     {
+        ActiveInstance = this;
         // Sit above the 3D view but below the HUD if the HUD's CanvasLayer has a higher layer (HUD defaults to 0;
         // we use a negative layer so health/ammo/crosshair composite ON TOP of the tint, matching CSQC draw order
         // where HUD_Damage/HUD_Contents run before the HUD panels but the crosshair draws last).
@@ -130,6 +135,26 @@ public partial class ViewEffects : CanvasLayer
             Api.Cvars.Register("hud_colorflash_alpha", "0.5");
 
         _myHealthPrev = 0f;
+    }
+
+    public override void _ExitTree()
+    {
+        if (ReferenceEquals(ActiveInstance, this))
+            ActiveInstance = null;
+    }
+
+    /// <summary>Eagerly resolve <c>gfx/blood</c> into <see cref="TextureCache"/> behind the loading screen so the
+    /// first damage hit never decodes/uploads it synchronously on the frame thread.</summary>
+    public void Prewarm()
+    {
+        if (_bloodSplat is null || _bloodSplatHasTex || TextureCache.VfsResolver is null)
+            return;
+        Texture2D? tex = TextureCache.Get(VortexArena.Common.Gameplay.ReticleCatalog.BloodOverlayPath);
+        if (tex is not null)
+        {
+            _bloodSplat.Texture = tex;
+            _bloodSplatHasTex = true;
+        }
     }
 
     /// <summary>The centred <c>gfx/blood</c> splatter (QC HUD_Damage <c>drawpic(splash_pos, "gfx/blood", splash_size,
@@ -247,6 +272,14 @@ public partial class ViewEffects : CanvasLayer
     {
         if (amount > 0f)
             _pendingDamage += amount;
+    }
+
+    /// <summary>[T76] Drop the accumulated damage flash (a replay seek/rewind): the red tint is the decay of hits
+    /// taken at the instant the playhead left. The next <see cref="UpdateEffects"/> repaints from zero.</summary>
+    public void ClearDamageFlash()
+    {
+        _pendingDamage = 0f;
+        _myHealthFlash = 0f;
     }
 
     /// <summary>

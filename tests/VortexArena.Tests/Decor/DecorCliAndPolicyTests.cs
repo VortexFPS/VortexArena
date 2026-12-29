@@ -853,17 +853,27 @@ public sealed class DecorCliAndPolicyTests
             Assert.Equal(0, res.ExitCode);
             Assert.Equal(mapPath, res.WrittenVmapPath);
             Assert.True(res.BakedFaceCount > 0);
+            Assert.True(res.OccluderVertexCount > 0);
+            Assert.True(res.OccluderTriangleCount > 0);
             Assert.Equal(VmapBuildCache.BakedPath(VmapBuildCache.CacheDirFor(mapPath)), res.WrittenBakedCachePath);
             Assert.True(File.Exists(res.WrittenBakedCachePath!));
 
-            // Reload and confirm baked materials & P6 baked.vcache STILL match and hit after reload
+            // Reload and confirm baked materials & P6 baked.vcache STILL match and hit after reload (both decor + P4 occluders)
             VmapDocument reloaded = VmapPackage.Read(mapPath);
             Assert.Equal("hive", reloaded.Decor.Recipe.ThemeId);
             Assert.Equal("awake", reloaded.Decor.Recipe.VariantId);
 
+            string cacheDir = VmapBuildCache.CacheDirFor(mapPath);
+            string reloadedHash = VmapBuildCache.ComputeDocumentHash(reloaded);
+            Assert.True(VmapBuildCache.TryLoadBaked(cacheDir, reloadedHash, out VmapBakedCache? loadedBaked, out _));
+            Assert.NotNull(loadedBaked);
+            Assert.True(loadedBaked!.TryGetBlob(VmapBakedCache.OccludersBlob, out byte[]? occBlob));
+            Assert.True(VmapBuildCache.TryDecodeOccluderBlob(occBlob!, out _, out int[] occIndices));
+            Assert.Equal(res.OccluderTriangleCount * 3, occIndices.Length);
+
             DecorThemeCatalog catalog = LoadShippedCatalog();
             DecorSolution? runtimeSol = DecorRuntimePolicy.ResolveForRuntime(
-                reloaded, catalog, out DecorRuntimeResolveInfo info, cacheDir: VmapBuildCache.CacheDirFor(mapPath));
+                reloaded, catalog, out DecorRuntimeResolveInfo info, cacheDir: cacheDir);
             Assert.NotNull(runtimeSol);
             Assert.True(info.CacheHit);
             Assert.Equal(res.SolutionFingerprint, runtimeSol!.SolutionFingerprint);
@@ -1047,6 +1057,148 @@ public sealed class DecorCliAndPolicyTests
             });
             Assert.False(mapInPlace.Success);
             Assert.Equal(2, mapInPlace.ExitCode);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+                Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void ResolveForRuntime_CacheMiss_PopulatesDecorAndRadiance_AndDiskHitMirrorsBoth()
+    {
+        DecorThemeCatalog catalog = LoadShippedCatalog();
+        VmapDocument doc = BuildTwoRoomArena("radiance_runtime_cache");
+        doc.Decor.Recipe.ThemeId = "foundry";
+        doc.Decor.Recipe.VariantId = "smelter";
+        doc.Decor.Recipe.Seed = 29;
+        doc.Worldspawn()!.Fields[VortexArena.Formats.Lighting.MapLighting.Key] = "enhanced 24 8 6 2 1";
+
+        string tempDir = CreateTempDir("radcache");
+        try
+        {
+            string docHash = VmapBuildCache.ComputeDocumentHash(doc);
+            var memCache = new VmapBakedCache { DocumentHash = docHash };
+
+            // Cold miss populates BOTH decor and decor.radiance into memory cache and disk baked.vcache.
+            DecorSolution? first = DecorRuntimePolicy.ResolveForRuntime(
+                doc, catalog, out DecorRuntimeResolveInfo firstInfo, bakedCache: memCache, cacheDir: tempDir);
+            Assert.NotNull(first);
+            Assert.False(firstInfo.CacheHit);
+            Assert.True(firstInfo.CachePopulated);
+            Assert.True(memCache.TryGetBlob(VmapBakedCache.DecorBlob, out _));
+            Assert.True(memCache.TryGetBlob(DecorRadiance.Blob, out byte[]? memRad) && memRad!.Length > 0);
+
+            Assert.True(VmapBuildCache.TryLoadBaked(tempDir, docHash, out VmapBakedCache? onDisk, out string? missReason), missReason);
+            Assert.True(onDisk!.TryGetBlob(VmapBakedCache.DecorBlob, out _));
+            Assert.True(onDisk.TryGetBlob(DecorRadiance.Blob, out byte[]? diskRad));
+            Assert.Equal(memRad, diskRad);
+
+            DecorSkinBatch[] skins = DecorSkinBatcher.Build(doc, first!.Surfaces).ToArray();
+            DecorRadiance? readRad = DecorRadiance.Read(onDisk, skins, first, quality: 1);
+            Assert.NotNull(readRad);
+            Assert.True(readRad!.Sites.Count > 0);
+
+            // Second resolve with a fresh empty in-memory cache hits disk and mirrors BOTH blobs into memory.
+            var mirroredMem = new VmapBakedCache { DocumentHash = docHash };
+            DecorSolution? second = DecorRuntimePolicy.ResolveForRuntime(
+                doc, catalog, out DecorRuntimeResolveInfo secondInfo, bakedCache: mirroredMem, cacheDir: tempDir);
+            Assert.NotNull(second);
+            Assert.True(secondInfo.CacheHit);
+            Assert.True(secondInfo.CachePopulated);
+            Assert.Equal(first.SolutionFingerprint, second!.SolutionFingerprint);
+            Assert.True(mirroredMem.TryGetBlob(DecorRadiance.Blob, out byte[]? mirroredRad));
+            Assert.Equal(diskRad, mirroredRad);
+            Assert.NotNull(DecorRadiance.Read(mirroredMem, skins, second, quality: 1));
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+                Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void TryPopulateBakedCache_PersistsEditorSolutionAndPrecomputedRadiance_AndRejectsMismatch()
+    {
+        DecorThemeCatalog catalog = LoadShippedCatalog();
+        VmapDocument doc = BuildTwoRoomArena("editor_save_cache");
+        doc.Decor.Recipe.ThemeId = "stone_keep";
+        doc.Decor.Recipe.VariantId = "weathered";
+        doc.Decor.Recipe.Seed = 17;
+        doc.Worldspawn()!.Fields[VortexArena.Formats.Lighting.MapLighting.Key] = "enhanced 24 8 6 2 1";
+
+        string tempDir = CreateTempDir("edsave");
+        try
+        {
+            string docHash = VmapBuildCache.ComputeDocumentHash(doc);
+            DecorSolution solved = DecorRuntimePolicy.ResolveForRuntime(doc, catalog, populateCache: false)!;
+            DecorSkinBatch[] skins = DecorSkinBatcher.Build(doc, solved.Surfaces).ToArray();
+            DecorRadiance? precomputed = DecorRadiance.Build(skins, solved, quality: 1);
+            Assert.NotNull(precomputed);
+
+            // Preserve sibling blobs (e.g. occluders) when persisting editor solution + precomputed radiance.
+            var cache = new VmapBakedCache { DocumentHash = docHash };
+            Assert.True(VmapOccluderBaker.TryBakeToCache(doc, cache));
+            Assert.True(DecorRuntimePolicy.TryPopulateBakedCache(
+                cache, doc, catalog, solved, docHash, precomputedRadiance: precomputed, skins: skins));
+
+            VmapBuildCache.SaveBaked(tempDir, docHash, cache);
+            Assert.True(VmapBuildCache.TryLoadBaked(tempDir, docHash, out VmapBakedCache? loaded, out string? err), err);
+            Assert.True(loaded!.TryGetBlob(VmapBakedCache.DecorBlob, out _));
+            Assert.True(loaded.TryGetBlob(DecorRadiance.Blob, out _));
+            Assert.True(loaded.TryGetBlob(VmapBakedCache.OccludersBlob, out _));
+
+            DecorSolution? hit = DecorRuntimePolicy.ResolveForRuntime(doc, catalog, out DecorRuntimeResolveInfo hitInfo, bakedCache: loaded);
+            Assert.NotNull(hit);
+            Assert.True(hitInfo.CacheHit);
+            Assert.Equal(solved.SolutionFingerprint, hit!.SolutionFingerprint);
+            Assert.NotNull(DecorRadiance.Read(loaded, skins, hit, quality: 1));
+
+            // Changing seed makes the prior solution mismatch and TryPopulateBakedCache refuses to write stale data.
+            doc.Decor.Recipe.Seed = 999;
+            Assert.False(DecorRuntimePolicy.TryPopulateBakedCache(
+                new VmapBakedCache { DocumentHash = docHash }, doc, catalog, solved, docHash));
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+                Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void DecorHeadlessRunner_BakeCache_WritesDecorRadianceAndOccludersBlobs()
+    {
+        VmapDocument doc = BuildTwoRoomArena("headless_all_blobs");
+        doc.Worldspawn()!.Fields[VortexArena.Formats.Lighting.MapLighting.Key] = "enhanced 24 8 6 2 1";
+        string tempDir = CreateTempDir("headlessocc");
+        try
+        {
+            string inVmap = Path.Combine(tempDir, "in.vmap");
+            string outVmap = Path.Combine(tempDir, "out.vmap");
+            VmapPackage.Write(doc, inVmap);
+
+            DecorHeadlessResult res = DecorHeadlessRunner.Run(new DecorHeadlessOptions
+            {
+                InputPath = inVmap,
+                OutPath = outVmap,
+                StyleId = "foundry",
+                WriteBakedCache = true,
+                ThemesDir = ShippedThemesDir,
+            });
+            Assert.True(res.Success, res.ErrorMessage);
+            Assert.NotNull(res.WrittenBakedCachePath);
+            Assert.True(File.Exists(res.WrittenBakedCachePath!));
+
+            string cacheDir = Path.GetDirectoryName(res.WrittenBakedCachePath!)!;
+            Assert.True(VmapBuildCache.TryLoadBaked(cacheDir, res.DocumentHash, out VmapBakedCache? baked, out string? miss), miss);
+            Assert.True(baked!.TryGetBlob(VmapBakedCache.DecorBlob, out _));
+            Assert.True(baked.TryGetBlob(DecorRadiance.Blob, out _));
+            Assert.True(baked.TryGetBlob(VmapBakedCache.OccludersBlob, out byte[]? occBytes));
+            Assert.True(VmapBuildCache.TryDecodeOccluderBlob(occBytes!, out Vector3[] verts, out int[] indices));
+            Assert.True(verts.Length >= 4 && indices.Length >= 6);
         }
         finally
         {

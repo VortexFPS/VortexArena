@@ -677,4 +677,479 @@ public class VmapCoEditTests
         Assert.True(VmapWinding.TryGetBounds(doc.Brushes[0], out Vector3 back, out _));
         Assert.Equal(0f, back.Z, 3);
     }
+
+    // ---------------------------------------------------------------- join-time document snapshot handshake
+
+    [Fact]
+    public void VmapSnapshotWire_RoundTripsFullDocumentWithIdsDecorBlocksAndBlendMaps()
+    {
+        var doc = new VmapDocument();
+        doc.Manifest.Name = "custom_coedit_arena";
+        doc.Groups.Add(new VmapGroup { Id = 4, Name = "trims", Hidden = true });
+        var b1 = Box(new Vector3(0, 0, 0), new Vector3(64, 64, 64), id: 10);
+        b1.GroupId = 4;
+        var b2 = Box(new Vector3(128, 0, 0), new Vector3(192, 64, 64), id: 42);
+        doc.Brushes.Add(b1);
+        doc.Brushes.Add(b2);
+        doc.Patches.Add(FlatPatch(id: 7));
+
+        var world = new VmapEntity { Id = 1, ClassName = "worldspawn" };
+        world.Fields["classname"] = "worldspawn";
+        world.Fields["message"] = "Snapshot Handshake Arena";
+        var door = new VmapEntity { Id = 9, ClassName = "func_door" };
+        door.Fields["classname"] = "func_door";
+        door.BrushIds.Add(42);
+        doc.Entities.Add(world);
+        doc.Entities.Add(door);
+
+        var blend = new VmapBlendMap
+        {
+            Id = 5,
+            Width = 2,
+            Height = 2,
+            UnitsPerTexel = 8f,
+            Texels = new byte[] { 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160 },
+        };
+        doc.BlendMaps.Add(blend);
+        b1.Faces[0].BlendMapId = 5;
+
+        ushort stone = doc.Blocks.InternMaterial("stone");
+        doc.Blocks.SetCell(1, 2, 3, new BlockCell(stone, BlockShape.Pillar, 1));
+
+        doc.Decor.Recipe.ThemeId = "brassworks";
+        doc.Decor.Recipe.Seed = 77;
+        doc.Decor.Recipe.PieceOverrides.Add(new DecorPieceOverride
+        {
+            PieceId = "room:6/trim/1",
+            Removed = true,
+        });
+        doc.Decor.Recipe.PlacedPieces.Add(new DecorPlacedPiece
+        {
+            Id = "hand:1",
+            KitId = "hanging_vines",
+            Position = new Vector3(32, 32, 48),
+            Normal = new Vector3(0, 0, -1),
+            YawDeg = 45f,
+            Scale = 1.25f,
+            Seed = 9,
+        });
+
+        byte[] encoded = VmapSnapshotWire.Encode(doc);
+        Assert.NotEmpty(encoded);
+
+        VmapDocument? decoded = VmapSnapshotWire.Decode(encoded, out string? error);
+        Assert.Null(error);
+        Assert.NotNull(decoded);
+
+        Assert.Equal("custom_coedit_arena", decoded!.Manifest.Name);
+        Assert.Equal(new[] { 10, 42 }, decoded.Brushes.Select(b => b.Id).ToArray());
+        Assert.Equal(43, decoded.NextBrushId());
+        Assert.Equal(4, decoded.FindBrush(10)!.GroupId);
+        Assert.Equal(5, decoded.FindBrush(10)!.Faces[0].BlendMapId);
+        Assert.Equal(7, Assert.Single(decoded.Patches).Id);
+        Assert.Equal(new[] { 1, 9 }, decoded.Entities.Select(e => e.Id).ToArray());
+        Assert.Equal("Snapshot Handshake Arena", decoded.Entities[0].Fields["message"]);
+        Assert.Equal(42, Assert.Single(decoded.Entities[1].BrushIds));
+        Assert.Equal("trims", Assert.Single(decoded.Groups).Name);
+        Assert.True(decoded.Groups[0].Hidden);
+        Assert.Equal(blend.Texels, Assert.Single(decoded.BlendMaps).Texels);
+        Assert.Equal("stone", decoded.Blocks.GetSnapshot(new BlockCoord(1, 2, 3)).Material);
+        Assert.Equal(BlockShape.Pillar, decoded.Blocks.GetCell(1, 2, 3).Shape);
+        Assert.Equal("brassworks", decoded.Decor.Recipe.ThemeId);
+        Assert.Equal(77, decoded.Decor.Recipe.Seed);
+        Assert.True(Assert.Single(decoded.Decor.Recipe.PieceOverrides).Removed);
+        Assert.Equal("hanging_vines", Assert.Single(decoded.Decor.Recipe.PlacedPieces).KitId);
+        Assert.Equal(1.25f, decoded.Decor.Recipe.PlacedPieces[0].Scale, 3);
+    }
+
+    [Fact]
+    public void VmapSnapshotWire_MultiChunkAndSingleChunkReassembly_Succeeds()
+    {
+        var doc = new VmapDocument();
+        for (int i = 1; i <= 25; i++)
+            doc.Brushes.Add(Box(new Vector3(i * 96, 0, 0), new Vector3(i * 96 + 64, 64, 64), id: i));
+
+        byte[] encoded = VmapSnapshotWire.Encode(doc);
+
+        // Multi-chunk transfer (force small chunk size so we exercise first, middle, and final frames).
+        var multi = new VmapSnapshotWire.Reassembler();
+        byte[]? completed = null;
+        int chunkCount = 0;
+        foreach ((byte flags, int total, ReadOnlyMemory<byte> chunk) in VmapSnapshotWire.SplitChunks(encoded, chunkBytes: 64))
+        {
+            chunkCount++;
+            Assert.True(multi.Feed(flags, total, chunk.Span, out completed, out string? feedError), feedError);
+            if ((flags & VmapSnapshotWire.FlagMore) != 0)
+            {
+                Assert.Null(completed);
+                Assert.True(multi.IsReceiving);
+            }
+        }
+        Assert.True(chunkCount >= 3, $"expected multi-chunk transfer, got {chunkCount} chunk(s)");
+        Assert.False(multi.IsReceiving);
+        Assert.Equal(encoded, completed);
+
+        VmapDocument? decoded = VmapSnapshotWire.Decode(completed!, out string? decodeError);
+        Assert.Null(decodeError);
+        Assert.Equal(25, decoded!.Brushes.Count);
+
+        // Single-chunk transfer (FlagFirst only, no FlagMore).
+        var single = new VmapSnapshotWire.Reassembler();
+        (byte singleFlags, int singleTotal, ReadOnlyMemory<byte> singleChunk) =
+            Assert.Single(VmapSnapshotWire.SplitChunks(encoded, chunkBytes: Math.Max(encoded.Length, 16)));
+        Assert.Equal(VmapSnapshotWire.FlagFirst, singleFlags);
+        Assert.True(single.Feed(singleFlags, singleTotal, singleChunk.Span, out byte[]? singleCompleted, out string? singleError), singleError);
+        Assert.False(single.IsReceiving);
+        Assert.Equal(encoded, singleCompleted);
+    }
+
+    [Fact]
+    public void VmapSnapshotWire_MalformedAndOversizedStreams_AreRejectedCleanly()
+    {
+        var r = new VmapSnapshotWire.Reassembler();
+
+        // Orphaned continuation chunk before any FlagFirst.
+        Assert.False(r.Feed(0, 0, new byte[] { 1, 2 }, out _, out string? err));
+        Assert.NotNull(err);
+        Assert.False(r.IsReceiving);
+
+        // Zero, negative, or oversized total size.
+        Assert.False(r.Feed(VmapSnapshotWire.FlagFirst, 0, new byte[] { 1 }, out _, out _));
+        Assert.False(r.Feed(VmapSnapshotWire.FlagFirst, -10, new byte[] { 1 }, out _, out _));
+        Assert.False(r.Feed(VmapSnapshotWire.FlagFirst, VmapSnapshotWire.MaxCompressedBytes + 1, new byte[] { 1 }, out _, out _));
+
+        // Empty chunk.
+        Assert.False(r.Feed(VmapSnapshotWire.FlagFirst, 4, ReadOnlySpan<byte>.Empty, out _, out _));
+
+        // Truncated stream (FlagMore cleared before declared total reached).
+        Assert.False(r.Feed(VmapSnapshotWire.FlagFirst, 10, new byte[] { 1, 2, 3 }, out _, out _));
+        Assert.False(r.IsReceiving);
+
+        // FlagMore still set after exact declared total received.
+        Assert.False(r.Feed((byte)(VmapSnapshotWire.FlagFirst | VmapSnapshotWire.FlagMore), 3, new byte[] { 1, 2, 3 }, out _, out _));
+        Assert.False(r.IsReceiving);
+
+        // Overflow past declared total on continuation chunk.
+        Assert.True(r.Feed((byte)(VmapSnapshotWire.FlagFirst | VmapSnapshotWire.FlagMore), 4, new byte[] { 1, 2 }, out _, out _));
+        Assert.False(r.Feed(0, 0, new byte[] { 3, 4, 5 }, out _, out _));
+        Assert.False(r.IsReceiving);
+
+        // Decode rejects empty and corrupt gzip payloads cleanly without throwing.
+        Assert.Null(VmapSnapshotWire.Decode(ReadOnlySpan<byte>.Empty, out string? emptyErr));
+        Assert.NotNull(emptyErr);
+        Assert.Null(VmapSnapshotWire.Decode(new byte[] { 0xDE, 0xAD, 0xBE, 0xEF }, out string? corruptErr));
+        Assert.NotNull(corruptErr);
+    }
+
+    [Fact]
+    public void VmapSnapshotWire_MidSessionJoinWithTrailingOps_MatchesHostDocument()
+    {
+        // Simulate a host that already applied a style and converted a piece before a guest connects, then
+        // applies two more edits while the snapshot is encoding off-thread. The guest decodes the snapshot
+        // and replays the trailing ops: both documents must converge to identical IDs, bounds, and decor state.
+        VmapDocument host = DocWithBox(Vector3.Zero, new Vector3(64, 64, 64), id: 1);
+        var hostSession = new VmapEditSession(host);
+        var hostServer = new VmapEditServer(hostSession);
+
+        var preJoinCreate = new CreateBoxBrushOp(new Vector3(128, 0, 0), new Vector3(192, 64, 64), "textures/test/wall");
+        Assert.Equal(VmapEditServer.Result.Applied, hostServer.Submit(1, preJoinCreate, out _));
+        var preJoinFreeze = new FreezeDecorPieceOp("room:6/trim/1", "trim", new AddObjectsOp(
+            [Box(new Vector3(256, 0, 0), new Vector3(272, 16, 64), id: 0)], [], []));
+        Assert.Equal(VmapEditServer.Result.Applied, hostServer.Submit(1, preJoinFreeze, out _));
+
+        // Capture snapshot at join time.
+        byte[] snapshotBytes = VmapSnapshotWire.Encode(host);
+
+        // Host performs concurrent edits while the snapshot encodes (recorded as trailingOps).
+        var trailingOps = new List<string>();
+        Assert.Equal(VmapEditServer.Result.Applied, hostServer.Submit(
+            1, new CreateBoxBrushOp(new Vector3(320, 0, 0), new Vector3(384, 64, 64), "textures/test/wall"), out string? echo1));
+        trailingOps.Add(echo1!);
+        Assert.Equal(VmapEditServer.Result.Applied, hostServer.Submit(
+            1, new TranslateBrushesOp(new[] { preJoinCreate.CreatedBrushId }, new Vector3(0, 32, 0)), out string? echo2));
+        trailingOps.Add(echo2!);
+
+        // Guest decodes snapshot and replays trailing ops in order.
+        VmapDocument guest = VmapSnapshotWire.Decode(snapshotBytes, out string? decodeErr)!;
+        Assert.Null(decodeErr);
+        Assert.NotNull(guest);
+        var guestSession = new VmapEditSession(guest);
+        foreach (string line in trailingOps)
+        {
+            IVmapOp? op = VmapOpWire.Deserialize(line, guest);
+            Assert.NotNull(op);
+            Assert.True(guestSession.Apply(op!));
+        }
+
+        Assert.Equal(host.Brushes.Select(b => b.Id).Order(), guest.Brushes.Select(b => b.Id).Order());
+        Assert.Equal(host.NextBrushId(), guest.NextBrushId());
+        Assert.True(VmapWinding.TryGetBounds(host.FindBrush(preJoinCreate.CreatedBrushId)!, out Vector3 hMin, out Vector3 hMax));
+        Assert.True(VmapWinding.TryGetBounds(guest.FindBrush(preJoinCreate.CreatedBrushId)!, out Vector3 gMin, out Vector3 gMax));
+        Assert.True((hMin - gMin).Length() < 1e-4f);
+        Assert.True((hMax - gMax).Length() < 1e-4f);
+        Assert.Equal(
+            host.Decor.Recipe.PieceOverrides.Select(o => (o.PieceId, o.Removed)),
+            guest.Decor.Recipe.PieceOverrides.Select(o => (o.PieceId, o.Removed)));
+    }
+
+    // ---------------------------------------------------------------- guest-local undo / redo
+
+    [Fact]
+    public void GuestLocalUndo_UndoesOnlyThatGuestsEditsWithoutAffectingHostOrOtherGuests()
+    {
+        var doc = new VmapDocument();
+        doc.Brushes.Add(Box(Vector3.Zero, new Vector3(64, 64, 64), id: 1));
+        var session = new VmapEditSession(doc);
+        using var server = new VmapEditServer(session);
+
+        // Host moves brush 1 locally.
+        Assert.True(session.Apply(new TranslateBrushesOp(new[] { 1 }, new Vector3(0, 0, 32))));
+
+        // Guest 101 creates brush A and translates it.
+        var g1Create = new CreateBoxBrushOp(new Vector3(128, 0, 0), new Vector3(192, 64, 64), "textures/test/wall");
+        Assert.Equal(VmapEditServer.Result.Applied, server.Submit(101, g1Create, out _));
+        int g1BrushId = g1Create.CreatedBrushId;
+        Assert.Equal(VmapEditServer.Result.Applied,
+            server.Submit(101, new TranslateBrushesOp(new[] { g1BrushId }, new Vector3(0, 64, 0)), out _));
+
+        // Guest 202 creates brush B and translates it.
+        var g2Create = new CreateBoxBrushOp(new Vector3(256, 0, 0), new Vector3(320, 64, 64), "textures/test/wall");
+        Assert.Equal(VmapEditServer.Result.Applied, server.Submit(202, g2Create, out _));
+        int g2BrushId = g2Create.CreatedBrushId;
+        Assert.Equal(VmapEditServer.Result.Applied,
+            server.Submit(202, new TranslateBrushesOp(new[] { g2BrushId }, new Vector3(0, -64, 0)), out _));
+
+        // Host's own undo stack contains ONLY Host's edit (guests' ops did not pollute Host's stack).
+        Assert.Equal(1, session.HistoryPosition);
+
+        // Guest 101 undoes its translate, then its create — Host's brush 1 and Guest 202's brush B stay untouched.
+        Assert.Equal(VmapEditServer.UndoResult.Applied, server.Undo(101, out _));
+        Assert.True(VmapWinding.TryGetBounds(doc.FindBrush(g1BrushId)!, out Vector3 g1MinAfterUndo1, out _));
+        Assert.Equal(0f, g1MinAfterUndo1.Y, 3);
+
+        Assert.Equal(VmapEditServer.UndoResult.Applied, server.Undo(101, out _));
+        Assert.Null(doc.FindBrush(g1BrushId));
+        Assert.Equal(VmapEditServer.UndoResult.Empty, server.Undo(101, out _));
+
+        // Host's brush 1 is still at Z=32 and Guest 202's brush B is still at Y=-64.
+        Assert.True(VmapWinding.TryGetBounds(doc.FindBrush(1)!, out Vector3 b1Min, out _));
+        Assert.Equal(32f, b1Min.Z, 3);
+        Assert.True(VmapWinding.TryGetBounds(doc.FindBrush(g2BrushId)!, out Vector3 b2Min, out _));
+        Assert.Equal(-64f, b2Min.Y, 3);
+
+        // Guest 101 redoes both steps and gets brush A back at Y=64.
+        Assert.Equal(VmapEditServer.UndoResult.Applied, server.Redo(101, out _));
+        Assert.NotNull(doc.FindBrush(g1BrushId));
+        Assert.Equal(VmapEditServer.UndoResult.Applied, server.Redo(101, out _));
+        Assert.True(VmapWinding.TryGetBounds(doc.FindBrush(g1BrushId)!, out Vector3 g1MinAfterRedo2, out _));
+        Assert.Equal(64f, g1MinAfterRedo2.Y, 3);
+    }
+
+    [Fact]
+    public void GuestLocalUndo_ReplicatesRestoredStateToPeersAcrossUndoAndRedo()
+    {
+        VmapDocument hostDoc = DocWithBox(Vector3.Zero, new Vector3(64, 64, 64), id: 1);
+        VmapDocument peerDoc = DocWithBox(Vector3.Zero, new Vector3(64, 64, 64), id: 1);
+
+        var hostSession = new VmapEditSession(hostDoc);
+        var peerSession = new VmapEditSession(peerDoc);
+        using var server = new VmapEditServer(hostSession);
+
+        var broadcasts = new List<string>();
+        hostSession.Applied += op =>
+        {
+            if (VmapOpWire.SerializeAfterApply(op, hostDoc) is { } line)
+                broadcasts.Add(line);
+        };
+        hostSession.Restored += (b, p, e, _) =>
+        {
+            var set = SetObjectsOp.Capture(hostDoc, b, p, e, hostSession.LastRestoredMeshIds);
+            if (!set.IsEmpty && VmapOpWire.Serialize(set) is { } line)
+                broadcasts.Add(line);
+        };
+        hostSession.DecorRestored += _ =>
+        {
+            var dec = new SetDecorStateOp(hostDoc.Decor);
+            if (VmapOpWire.Serialize(dec) is { } line)
+                broadcasts.Add(line);
+        };
+
+        void FlushToPeer()
+        {
+            foreach (string line in broadcasts)
+            {
+                IVmapOp? op = VmapOpWire.Deserialize(line, peerDoc);
+                Assert.NotNull(op);
+                Assert.True(peerSession.Apply(op!, recordInUndo: false));
+            }
+            broadcasts.Clear();
+        }
+
+        // Guest queues a box creation and a decoration freeze via the deferred queue.
+        string createWire = VmapOpWire.Serialize(
+            new CreateBoxBrushOp(new Vector3(128, 0, 0), new Vector3(192, 64, 64), "textures/test/wall"))!;
+        string freezeWire = VmapOpWire.Serialize(new FreezeDecorPieceOp("room:6/trim/1", "trim",
+            new AddObjectsOp([Box(new Vector3(256, 0, 0), new Vector3(272, 16, 64), id: 0)], [], [])))!;
+
+        server.Enqueue(101, createWire);
+        server.Enqueue(101, freezeWire);
+        Assert.Equal(2, server.Drain());
+        FlushToPeer();
+
+        Assert.Equal(3, hostDoc.Brushes.Count);
+        Assert.Equal(hostDoc.Brushes.Select(b => b.Id).Order(), peerDoc.Brushes.Select(b => b.Id).Order());
+        Assert.Single(peerDoc.Decor.Recipe.PieceOverrides);
+        Assert.False(peerSession.CanUndo);
+
+        // Guest undoes the freeze, then redoes it via EnqueueUndo/EnqueueRedo.
+        server.EnqueueUndo(101);
+        Assert.Equal(1, server.Drain());
+        FlushToPeer();
+        Assert.Equal(2, hostDoc.Brushes.Count);
+        Assert.Equal(hostDoc.Brushes.Select(b => b.Id).Order(), peerDoc.Brushes.Select(b => b.Id).Order());
+        Assert.Empty(peerDoc.Decor.Recipe.PieceOverrides);
+
+        server.EnqueueRedo(101);
+        Assert.Equal(1, server.Drain());
+        FlushToPeer();
+        Assert.Equal(3, hostDoc.Brushes.Count);
+        Assert.Equal(hostDoc.Brushes.Select(b => b.Id).Order(), peerDoc.Brushes.Select(b => b.Id).Order());
+        Assert.Single(peerDoc.Decor.Recipe.PieceOverrides);
+        Assert.False(peerSession.CanUndo);
+    }
+
+    [Fact]
+    public void GuestLocalUndo_DetectsConflictWhenAnotherEditorModifiesSameObject()
+    {
+        var doc = new VmapDocument();
+        doc.Brushes.Add(Box(Vector3.Zero, new Vector3(64, 64, 64), id: 1));
+        doc.Brushes.Add(Box(new Vector3(128, 0, 0), new Vector3(192, 64, 64), id: 2));
+        var session = new VmapEditSession(doc);
+        using var server = new VmapEditServer(session);
+
+        // Guest 101 moves brush 2 (earlier step), then moves brush 1 (top step).
+        Assert.Equal(VmapEditServer.Result.Applied,
+            server.Submit(101, new TranslateBrushesOp(new[] { 2 }, new Vector3(0, 32, 0)), out _));
+        Assert.Equal(VmapEditServer.Result.Applied,
+            server.Submit(101, new TranslateBrushesOp(new[] { 1 }, new Vector3(64, 0, 0)), out _));
+
+        // Host now edits brush 1 locally.
+        Assert.True(session.Apply(new TranslateBrushesOp(new[] { 1 }, new Vector3(128, 0, 0))));
+
+        // Guest 101's undo of brush 1 must be refused as Conflict so Host's edit is never clobbered.
+        string? notice = null;
+        server.ClientNotice += (_, msg) => notice = msg;
+        server.EnqueueUndo(101);
+        Assert.Equal(0, server.Drain());
+        Assert.NotNull(notice);
+        Assert.Contains("another editor modified", notice!);
+
+        Assert.True(VmapWinding.TryGetBounds(doc.FindBrush(1)!, out Vector3 b1Min, out _));
+        Assert.Equal(192f, b1Min.X, 3);
+
+        // Because the conflicted top step was dropped, Guest 101 can still undo its earlier non-conflicting edit on brush 2.
+        Assert.Equal(VmapEditServer.UndoResult.Applied, server.Undo(101, out _));
+        Assert.True(VmapWinding.TryGetBounds(doc.FindBrush(2)!, out Vector3 b2Min, out _));
+        Assert.Equal(0f, b2Min.Y, 3);
+
+        // Interleaved case: Guest edits brush 2 -> Host edits brush 2 -> Guest edits brush 2 again.
+        // Guest can undo its latest edit (back to Host's position), then attempting to undo past Host's edit conflicts.
+        Assert.Equal(VmapEditServer.Result.Applied,
+            server.Submit(101, new TranslateBrushesOp(new[] { 2 }, new Vector3(0, 16, 0)), out _));
+        Assert.True(session.Apply(new TranslateBrushesOp(new[] { 2 }, new Vector3(0, 32, 0))));
+        Assert.Equal(VmapEditServer.Result.Applied,
+            server.Submit(101, new TranslateBrushesOp(new[] { 2 }, new Vector3(0, 64, 0)), out _));
+
+        Assert.Equal(VmapEditServer.UndoResult.Applied, server.Undo(101, out _));
+        Assert.True(VmapWinding.TryGetBounds(doc.FindBrush(2)!, out Vector3 afterInterleavedUndo, out _));
+        Assert.Equal(48f, afterInterleavedUndo.Y, 3); // 16 + 32 (Host's edit preserved!)
+
+        Assert.Equal(VmapEditServer.UndoResult.Conflict, server.Undo(101, out _));
+        Assert.True(VmapWinding.TryGetBounds(doc.FindBrush(2)!, out Vector3 stillHost, out _));
+        Assert.Equal(48f, stillHost.Y, 3);
+    }
+
+    [Fact]
+    public void GuestLocalUndo_RefusesLockedBrushWithoutDroppingStep()
+    {
+        VmapDocument doc = DocWithBox(Vector3.Zero, new Vector3(64, 64, 64), id: 1);
+        var session = new VmapEditSession(doc);
+        using var server = new VmapEditServer(session);
+
+        Assert.Equal(VmapEditServer.Result.Applied,
+            server.Submit(101, new TranslateBrushesOp(new[] { 1 }, new Vector3(64, 0, 0)), out _));
+
+        Assert.True(server.Locks.TryAcquire(202, new[] { 1 }));
+        Assert.Equal(VmapEditServer.UndoResult.Locked, server.Undo(101, out _));
+        Assert.True(server.GetClientUndoState(101).CanUndo);
+
+        server.Locks.ReleaseAll(202);
+        Assert.Equal(VmapEditServer.UndoResult.Applied, server.Undo(101, out _));
+        Assert.True(VmapWinding.TryGetBounds(doc.FindBrush(1)!, out Vector3 b1Min, out _));
+        Assert.Equal(0f, b1Min.X, 3);
+    }
+
+    [Fact]
+    public void GuestLocalUndo_BlocksOnDisjointCellsUndoIndependentlyWhileSameCellConflicts()
+    {
+        var doc = new VmapDocument();
+        var session = new VmapEditSession(doc);
+        using var server = new VmapEditServer(session);
+
+        var c1 = new BlockCoord(1, 1, 1);
+        var c2 = new BlockCoord(5, 5, 5);
+        var c3 = new BlockCoord(2, 2, 2);
+
+        Assert.Equal(VmapEditServer.Result.Applied,
+            server.Submit(101, new SetBlockOp(c1, "stone", BlockShape.Block, 0), out _));
+        Assert.True(session.Apply(new SetBlockOp(c2, "wood", BlockShape.Block, 0)));
+
+        // Disjoint cell: Guest 101 undoes c1 cleanly while Host's c2 remains untouched.
+        Assert.Equal(VmapEditServer.UndoResult.Applied, server.Undo(101, out _));
+        Assert.True(doc.Blocks.GetCell(c1).IsEmpty);
+        Assert.Equal("wood", doc.Blocks.GetSnapshot(c2).Material);
+
+        // Same cell overwritten by Host: Guest 101's undo reports Conflict and preserves Host's block.
+        Assert.Equal(VmapEditServer.Result.Applied,
+            server.Submit(101, new SetBlockOp(c3, "stone", BlockShape.Block, 0), out _));
+        Assert.True(session.Apply(new SetBlockOp(c3, "metal", BlockShape.Block, 0)));
+        Assert.Equal(VmapEditServer.UndoResult.Conflict, server.Undo(101, out _));
+        Assert.Equal("metal", doc.Blocks.GetSnapshot(c3).Material);
+    }
+
+    [Fact]
+    public void GuestLocalUndo_EmitsClientUndoStateAndCleansUpOnRemoveClient()
+    {
+        VmapDocument doc = DocWithBox(Vector3.Zero, new Vector3(64, 64, 64), id: 1);
+        var session = new VmapEditSession(doc);
+        using var server = new VmapEditServer(session);
+
+        var states = new List<VmapClientUndoState>();
+        server.ClientUndoStateChanged += (cid, st) =>
+        {
+            if (cid == 101) states.Add(st);
+        };
+
+        Assert.Equal(VmapEditServer.Result.Applied,
+            server.Submit(101, new TranslateBrushesOp(new[] { 1 }, new Vector3(32, 0, 0)), out _));
+        Assert.Single(states);
+        Assert.True(states[^1].CanUndo);
+        Assert.False(states[^1].CanRedo);
+        Assert.False(string.IsNullOrEmpty(states[^1].UndoLabel));
+
+        Assert.Equal(VmapEditServer.UndoResult.Applied, server.Undo(101, out _));
+        Assert.False(states[^1].CanUndo);
+        Assert.True(states[^1].CanRedo);
+        Assert.False(string.IsNullOrEmpty(states[^1].RedoLabel));
+
+        server.EnqueueRemoveClient(101);
+        server.Drain();
+        VmapClientUndoState afterRemove = server.GetClientUndoState(101);
+        Assert.False(afterRemove.CanUndo);
+        Assert.False(afterRemove.CanRedo);
+
+        Assert.True(VortexArena.Server.ClientCommandRegistry.IsClientCallable("editor_op"));
+        Assert.True(VortexArena.Server.ClientCommandRegistry.IsClientCallable("editor_undo"));
+        Assert.True(VortexArena.Server.ClientCommandRegistry.IsClientCallable("editor_redo"));
+    }
 }

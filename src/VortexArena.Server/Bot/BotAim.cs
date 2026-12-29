@@ -32,6 +32,73 @@ public sealed class BotAim
     private const float Mix1Default = 0.01f, Mix2Default = 0.075f, Mix3Default = 0.01f, Mix4Default = 0.0375f, Mix5Default = 0.01f;
     private const float Filt1Default = 0.2f, Filt2Default = 0.2f, Filt3Default = 0.1f, Filt4Default = 0.2f, Filt5Default = 0.25f;
 
+    private struct AimCvarCache
+    {
+        public ICvarService? Store;
+        public int Version;
+        public float Offset, Think, Mouse, FixedRate, BlendRate;
+        public float Mix1, Mix2, Mix3, Mix4, Mix5;
+        public float Filt1, Filt2, Filt3, Filt4, Filt5;
+        public bool FireTolerance;
+    }
+
+    [ThreadStatic] private static AimCvarCache t_cvarCache;
+
+    private static AimCvarCache ReadAimCvars()
+    {
+        ICvarService? cv = Api.Services?.Cvars;
+        if (cv is null)
+        {
+            return new AimCvarCache
+            {
+                Offset = OffsetDefault,
+                Think = ThinkDefault,
+                Mouse = MouseDefault,
+                FixedRate = FixedRateDefault,
+                BlendRate = BlendRateDefault,
+                Mix1 = Mix1Default,
+                Mix2 = Mix2Default,
+                Mix3 = Mix3Default,
+                Mix4 = Mix4Default,
+                Mix5 = Mix5Default,
+                Filt1 = Filt1Default,
+                Filt2 = Filt2Default,
+                Filt3 = Filt3Default,
+                Filt4 = Filt4Default,
+                Filt5 = Filt5Default,
+                FireTolerance = true,
+            };
+        }
+        int ver = cv.ChangeVersion;
+        if (ver != 0 && ReferenceEquals(t_cvarCache.Store, cv) && t_cvarCache.Version == ver)
+            return t_cvarCache;
+
+        var c = new AimCvarCache
+        {
+            Store = cv,
+            Version = ver,
+            Offset = Cvars.FloatOr("bot_ai_aimskill_offset", OffsetDefault),
+            Think = Cvars.FloatOr("bot_ai_aimskill_think", ThinkDefault),
+            Mouse = Cvars.FloatOr("bot_ai_aimskill_mouse", MouseDefault),
+            FixedRate = Cvars.FloatOr("bot_ai_aimskill_fixedrate", FixedRateDefault),
+            BlendRate = Cvars.FloatOr("bot_ai_aimskill_blendrate", BlendRateDefault),
+            Mix1 = Cvars.FloatOr("bot_ai_aimskill_order_mix_1st", Mix1Default),
+            Mix2 = Cvars.FloatOr("bot_ai_aimskill_order_mix_2nd", Mix2Default),
+            Mix3 = Cvars.FloatOr("bot_ai_aimskill_order_mix_3th", Mix3Default),
+            Mix4 = Cvars.FloatOr("bot_ai_aimskill_order_mix_4th", Mix4Default),
+            Mix5 = Cvars.FloatOr("bot_ai_aimskill_order_mix_5th", Mix5Default),
+            Filt1 = Cvars.FloatOr("bot_ai_aimskill_order_filter_1st", Filt1Default),
+            Filt2 = Cvars.FloatOr("bot_ai_aimskill_order_filter_2nd", Filt2Default),
+            Filt3 = Cvars.FloatOr("bot_ai_aimskill_order_filter_3th", Filt3Default),
+            Filt4 = Cvars.FloatOr("bot_ai_aimskill_order_filter_4th", Filt4Default),
+            Filt5 = Cvars.FloatOr("bot_ai_aimskill_order_filter_5th", Filt5Default),
+            FireTolerance = Cvars.Bool("bot_ai_aimskill_firetolerance"),
+        };
+        if (ver != 0)
+            t_cvarCache = c;
+        return c;
+    }
+
     /// <summary>
     /// QC bot_ai_aimskill_firetolerance: gate fire on the deviation cone (vs a flat 0.2s timer).
     /// Live value is read from the bot_ai_aimskill_firetolerance cvar each frame (default on = true);
@@ -71,6 +138,16 @@ public sealed class BotAim
     /// </summary>
     public Vector3 ViewAngles;
 
+    // An old vertical lock must not survive a change to a level combat target.
+    internal static float TrackingPitch(float pitch, float height, float horizontalDistance, float maxPitch = 58f)
+    {
+        // Bound derivative spikes on a target swap by the actual elevation plus lead allowance.
+        float slope = MathF.Atan2(height, MathF.Max(1f, horizontalDistance)) * (180f / MathF.PI);
+        float up = height > 16f ? MathF.Max(22f, slope + 10f) : 22f;
+        float down = MathF.Max(22f, 10f - slope);
+        return QMath.Clamp(QMath.NormalizeSignedAngle(pitch), -MathF.Min(up, maxPitch), MathF.Min(down, maxPitch));
+    }
+
     /// <summary>Eye offset added to origin to get the shot origin (QC <c>.view_ofs</c>).</summary>
     public Vector3 ViewOffset = new(0f, 0f, 24f);
 
@@ -90,6 +167,7 @@ public sealed class BotAim
     private float _prevAimTime;
     private float _fireTimer;
     private bool _initialized;
+    private bool _filterSeeded;
 
     /// <summary>
     /// The <c>deltaT</c> the last <see cref="ComputeDesiredAngles"/> pass measured. <see cref="AimAt"/>'s
@@ -97,9 +175,11 @@ public sealed class BotAim
     /// </summary>
     private float _lastDeltaT = 1e-4f;
 
-    private readonly Random _rng;
+    private Random _rng;
 
     public BotAim(int seed = 0) => _rng = seed == 0 ? new Random() : new Random(seed);
+
+    public void Reseed(int seed) => _rng = seed == 0 ? new Random() : new Random(seed);
 
     private float Random01() => (float)_rng.NextDouble();
     private float RandomCentered() => (float)(_rng.NextDouble() * 2.0 - 1.0); // QC crandom()
@@ -119,6 +199,7 @@ public sealed class BotAim
         _f1 = _f2 = _f3 = _f4 = _f5 = Vector3.Zero;
         _fireTimer = 0f;
         _initialized = true;
+        _filterSeeded = false;
     }
 
     /// <summary>
@@ -135,14 +216,153 @@ public sealed class BotAim
     }
 
     /// <summary>
+    /// Two-iteration moving-target intercept lead scaled by <paramref name="leadFactor"/> (0..1) for the
+    /// 5-grade Weapon Skill system. At <c>leadFactor == 1</c> (Grade 5 Aimbot) solves the moving intercept
+    /// cleanly for fast strafing targets; at lower grades under-leads like a novice player.
+    /// </summary>
+    public Vector3 IterativeShotLead(
+        Vector3 targetOrigin, Vector3 targetVelocity, float shotSpeed,
+        float leadFactor = 1f, bool iterative = true, float shotDelay = 0f)
+    {
+        if (shotSpeed <= 0f || leadFactor <= 0f)
+            return targetOrigin;
+        float invSpeed = 1f / shotSpeed;
+        float t = shotDelay + (targetOrigin - ShotOrigin).Length() * invSpeed;
+        Vector3 p = targetOrigin + targetVelocity * (t * leadFactor);
+        if (iterative)
+        {
+            float t2 = shotDelay + (p - ShotOrigin).Length() * invSpeed;
+            p = targetOrigin + targetVelocity * (t2 * leadFactor);
+        }
+        return p;
+    }
+
+    /// <summary>
+    /// Smooth, skill-scaled 64 Hz combat tracking for the 5-grade Weapon Skill system. Replaces the
+    /// slow 175 deg/s traversal gaze choke during active combat so Grade 5 (Aimbot / Unhuman / Godlike)
+    /// locks onto fast-strafing opponents with near-aimbot accuracy while Grade 1 (Novice) tracks slowly
+    /// with human-like sway and reaction delay. Zero heap allocations.
+    /// </summary>
+    public void AdvanceCombatTrack(
+        Vector3 desiredDir,
+        Vector3 origin,
+        in BotWeaponTuning tuning,
+        float skill,
+        float dt,
+        float now,
+        float maxFireDeviation,
+        ref float yawRate,
+        ref float pitchRate,
+        float targetAcquiredTime,
+        Entity? enemy)
+    {
+        if (!_initialized) Reset(now);
+        ViewAngles.Y -= MathF.Floor(ViewAngles.Y / 360f) * 360f;
+        ViewAngles.Z = 0f;
+
+        if (desiredDir == Vector3.Zero)
+        {
+            UpdateShotVectors(origin);
+            return;
+        }
+
+        Vector3 normDir = QMath.Normalize(desiredDir);
+        Vector3 exact = QMath.VecToAngles(normDir);
+        exact.X = QMath.Clamp(-QMath.NormalizeSignedAngle(exact.X), -tuning.MaxCombatPitchDeg, tuning.MaxCombatPitchDeg);
+        exact.Z = 0f;
+
+        // Superbot (skill > 100): exact zero-error snap and immediate fire (unless explicit bot_weapon_skill overrides it).
+        if (skill > SuperbotSkill && !BotDifficultyProfile.HasExplicitWeaponOverride)
+        {
+            ViewAngles = exact;
+            yawRate = 0f;
+            pitchRate = 0f;
+            UpdateShotVectors(origin);
+            _fireTimer = now + 0.05f;
+            return;
+        }
+
+        // Smoothly drifting aim error scaled strictly by Weapon Skill grade (6.5 deg Novice -> 0.08 deg Aimbot).
+        // When an explicit weapon override is set, keep noise strictly on the grade's scale (no legacy skill leakage).
+        float effSkill = BotDifficultyProfile.HasExplicitWeaponOverride
+            ? BotDifficultyProfile.EffectiveSkillForWeapon(tuning.Grade)
+            : skill;
+        if (now >= _badAimTime)
+        {
+            float refresh = tuning.Grade >= BotWeaponGrade.Expert ? 0.14f : 0.25f;
+            _badAimTime = now + refresh + 0.15f * Random01();
+            _badAimOffset = new Vector3(
+                RandomCentered() * tuning.AimErrorDeg * 0.65f,
+                RandomCentered() * tuning.AimErrorDeg,
+                0f);
+        }
+
+        // Reaction-delay damping when a brand-new enemy enters sight (0.35s Novice -> 0.00s Aimbot).
+        float sinceAcquire = now - targetAcquiredTime;
+        float reactionScale = tuning.ReactionDelaySec > 1e-4f
+            ? QMath.Clamp(sinceAcquire / tuning.ReactionDelaySec, 0.15f, 1f)
+            : 1f;
+
+        Vector3 targetAng = new(
+            QMath.Clamp(exact.X + _badAimOffset.X, -tuning.MaxCombatPitchDeg, tuning.MaxCombatPitchDeg),
+            Neural.TraversalController.WrapAngle360(exact.Y + _badAimOffset.Y),
+            0f);
+
+        if (enemy is { IsFreed: false, DeadState: DeadFlag.No })
+        {
+            Vector3 offset = enemy.Origin - origin;
+            targetAng.X = TrackingPitch(targetAng.X, offset.Z, new Vector2(offset.X, offset.Y).Length(), tuning.MaxCombatPitchDeg);
+        }
+
+        float yawErr = Neural.TraversalController.WrapAngle180(targetAng.Y - ViewAngles.Y);
+        float curPitch = Neural.TraversalController.WrapAngle180(ViewAngles.X);
+        float pitchErr = targetAng.X - curPitch;
+
+        float effYawRate = tuning.MaxYawRateDegPerSec * reactionScale;
+        float effPitchRate = tuning.MaxPitchRateDegPerSec * reactionScale;
+        float effYawAccel = tuning.MaxYawAccelDegPerSec2 * reactionScale;
+        float effPitchAccel = tuning.MaxPitchAccelDegPerSec2 * reactionScale;
+
+        // Smooth critically-damped tracking across all 5 grades (eliminates instantaneous velocity snaps
+        // and robotic camera jerk while keeping Grade 5 Aimbot dead-locked on strafing opponents).
+        float dyaw = Neural.TraversalController.AdvanceAxis(
+            yawErr, ref yawRate, dt, effYawRate, effYawAccel, tuning.TrackingGain, precision: true);
+        float dpitch = Neural.TraversalController.AdvanceAxis(
+            pitchErr, ref pitchRate, dt, effPitchRate, effPitchAccel, tuning.TrackingGain, precision: true);
+        ViewAngles = new Vector3(
+            QMath.Clamp(curPitch + dpitch, -tuning.MaxCombatPitchDeg, tuning.MaxCombatPitchDeg),
+            Neural.TraversalController.WrapAngle360(ViewAngles.Y + dyaw),
+            0f);
+
+        UpdateShotVectors(origin);
+        if (maxFireDeviation <= 0f)
+            return;
+
+        // Live 64 Hz trigger gate scaled by Weapon Skill grade.
+        float scaledCone = MathF.Min(90f, maxFireDeviation * tuning.FireConeScale);
+        Vector3 deviation = WrapPitchYaw(exact - ViewAngles);
+        if (MathF.Abs(deviation.X) <= scaledCone && MathF.Abs(deviation.Y) <= scaledCone)
+        {
+            if (tuning.Grade >= BotWeaponGrade.Expert)
+            {
+                // Expert / Aimbot pulls the trigger immediately when aligned — zero artificial hesitation.
+                _fireTimer = now + 0.08f;
+            }
+            else
+            {
+                ArmFireTimer(normDir, origin, effSkill, now, scaledCone);
+            }
+        }
+    }
+
+    /// <summary>
     /// Compute an aim DIRECTION that arcs a gravity-affected projectile onto <paramref name="leadPoint"/>
     /// (QC findtrajectorywithleading for the mortar/nade lob). Solves the ballistic launch elevation for the
-    /// given <paramref name="shotSpeed"/> and <paramref name="gravity"/> so the shot drops onto the target:
-    /// it keeps the horizontal aim straight at the lead point and raises the vertical component by the
-    /// gravity drop over the projectile's flight time. Falls back to the straight-line direction if the
-    /// target is out of ballistic range (too far to reach at this speed).
+    /// given <paramref name="shotSpeed"/>, <paramref name="gravity"/>, and optional upward launch bias
+    /// (<paramref name="launchUpSpeed"/>, e.g. Mortar's <c>SpeedUp = 200</c>) so the shot drops onto the target.
+    /// Falls back to the straight-line direction if the target is out of ballistic range.
     /// </summary>
-    public Vector3 BallisticArc(Vector3 leadPoint, float shotSpeed, float gravity)
+    public Vector3 BallisticArc(Vector3 leadPoint, float shotSpeed, float gravity, float launchUpSpeed = 0f)
     {
         Vector3 delta = leadPoint - ShotOrigin;
         var flat = new Vector3(delta.X, delta.Y, 0f);
@@ -152,10 +372,9 @@ public sealed class BotAim
             return straight;
 
         // flight time to cover the horizontal distance at the projectile's horizontal speed.
-        // (approximate the horizontal speed as the full shot speed; the elevation refines below.)
         float flightTime = flatDist / shotSpeed;
-        // gravity drop over that time: rise the aim point by 0.5*g*t^2 so the projectile falls onto target.
-        float drop = 0.5f * gravity * flightTime * flightTime;
+        // Compensate gravity drop MINUS any inherent upward velocity bias (Mortar SpeedUp adds v_up * t).
+        float drop = 0.5f * gravity * flightTime * flightTime - launchUpSpeed * flightTime;
         Vector3 aimPoint = leadPoint + new Vector3(0f, 0f, drop);
         Vector3 dir = QMath.Normalize(aimPoint - ShotOrigin);
 
@@ -183,7 +402,8 @@ public sealed class BotAim
         if (skill > SuperbotSkill)
         {
             var ang = QMath.VecToAngles(QMath.Normalize(dir));
-            ang.X *= -1f; // QC negates pitch here
+            ang.X = QMath.Clamp(-QMath.NormalizeSignedAngle(ang.X), -90f, 90f);
+            ang.Z = 0f;
             ViewAngles = ang;
             UpdateShotVectors(origin);
             _fireTimer = now + 0.001f;
@@ -193,24 +413,53 @@ public sealed class BotAim
         if (dir == Vector3.Zero) return; // invalid (bot overlaps target)
 
         Vector3 desiredang = ComputeDesiredAngles(dir, skill, now, hasEnemy);
+        TurnTowardDesired(desiredang, skill, hasEnemy);
+        ArmFireTimer(dir, origin, skill, now, maxFireDeviation);
+    }
+
+    /// <summary>
+    /// Turn <see cref="ViewAngles"/> one skill-dependent, rate-limited step toward an already-computed
+    /// <paramref name="desiredang"/> (produced by <see cref="ComputeDesiredAngles"/>). Extracted from
+    /// <see cref="AimAt"/> so the neural locomotor's expert combat-tracking mode can execute
+    /// <see cref="ComputeDesiredAngles"/> exactly once per think and apply the identical skill turn step
+    /// before late movement projection (<c>ActionSpace.ToMoveValues</c>).
+    /// </summary>
+    /// <param name="desiredang">Target angles in degrees (Quake convention, pitch down-positive).</param>
+    /// <param name="skill">Bot skill level; above <see cref="SuperbotSkill"/> snaps directly.</param>
+    /// <param name="hasEnemy">True when tracking a combat target; false applies the gentler walking floor.</param>
+    /// <param name="deltaTOverride">Optional elapsed time override when <see cref="ComputeDesiredAngles"/> was not invoked (e.g. synthetic training aim targets).</param>
+    public void TurnTowardDesired(Vector3 desiredang, float skill, bool hasEnemy, float? deltaTOverride = null)
+    {
+        // keep yaw sane
+        ViewAngles.Y -= MathF.Floor(ViewAngles.Y / 360f) * 360f;
+        ViewAngles.Z = 0f;
+
+        if (skill > SuperbotSkill)
+        {
+            float pitch = QMath.NormalizeSignedAngle(desiredang.X);
+            ViewAngles = new Vector3(QMath.Clamp(pitch, -90f, 90f), desiredang.Y, 0f);
+            ViewAngles.Y -= MathF.Floor(ViewAngles.Y / 360f) * 360f;
+            return;
+        }
 
         // final turn toward desiredang, rate-limited by skill
-        float mouseCvar = Cvars.FloatOr("bot_ai_aimskill_mouse", MouseDefault);
-        float fixedRate = Cvars.FloatOr("bot_ai_aimskill_fixedrate", FixedRateDefault);
-        float blendRate = Cvars.FloatOr("bot_ai_aimskill_blendrate", BlendRateDefault);
+        AimCvarCache cv = ReadAimCvars();
+        float mouseCvar = cv.Mouse;
+        float fixedRate = cv.FixedRate;
+        float blendRate = cv.BlendRate;
         float effSkill = hasEnemy ? skill : MathF.Max(4f, skill);
+        float dt = deltaTOverride is float ov ? MathF.Max(1e-4f, ov) : _lastDeltaT;
 
         Vector3 diffang = WrapPitchYaw(desiredang - ViewAngles);
         float dist = diffang.Length();
 
         float fixedrate = fixedRate / QMath.Bound(1f, dist, 1000f);
         float r = MathF.Max(fixedrate, blendRate);
-        r = QMath.Bound(_lastDeltaT, r * _lastDeltaT * (2f + MathF.Pow(effSkill + MouseSkill, 3f) * 0.005f - Random01()), 1f); // QC aim.qc:294
+        r = QMath.Bound(dt, r * dt * (2f + MathF.Pow(effSkill + MouseSkill, 3f) * 0.005f - Random01()), 1f); // QC aim.qc:294
         ViewAngles += diffang * (r + (1f - r) * QMath.Clamp(1f - mouseCvar, 0f, 1f));
+        ViewAngles.X = QMath.Clamp(ViewAngles.X, -90f, 90f);
         ViewAngles.Z = 0f;
         ViewAngles.Y -= MathF.Floor(ViewAngles.Y / 360f) * 360f;
-
-        ArmFireTimer(dir, origin, skill, now, maxFireDeviation);
     }
 
     /// <summary>
@@ -233,27 +482,29 @@ public sealed class BotAim
         if (skill > SuperbotSkill)
         {
             var exact = QMath.VecToAngles(QMath.Normalize(dir));
-            exact.X *= -1f;
+            exact.X = QMath.Clamp(-QMath.NormalizeSignedAngle(exact.X), -90f, 90f);
+            exact.Z = 0f;
             return exact;
         }
 
-        // Live aim-skill tuning (QC reads autocvar_bot_ai_aimskill_* every frame). Falls back to the
-        // stock defaults when the cvar service is absent (headless tests), so behaviour is unchanged.
-        float offsetCvar = Cvars.FloatOr("bot_ai_aimskill_offset", OffsetDefault);
-        float thinkCvar = Cvars.FloatOr("bot_ai_aimskill_think", ThinkDefault);
-        float mouseCvar = Cvars.FloatOr("bot_ai_aimskill_mouse", MouseDefault);
-        float fixedRate = Cvars.FloatOr("bot_ai_aimskill_fixedrate", FixedRateDefault);
-        float blendRate = Cvars.FloatOr("bot_ai_aimskill_blendrate", BlendRateDefault);
-        float mix1 = Cvars.FloatOr("bot_ai_aimskill_order_mix_1st", Mix1Default);
-        float mix2 = Cvars.FloatOr("bot_ai_aimskill_order_mix_2nd", Mix2Default);
-        float mix3 = Cvars.FloatOr("bot_ai_aimskill_order_mix_3th", Mix3Default);
-        float mix4 = Cvars.FloatOr("bot_ai_aimskill_order_mix_4th", Mix4Default);
-        float mix5 = Cvars.FloatOr("bot_ai_aimskill_order_mix_5th", Mix5Default);
-        float filt1 = Cvars.FloatOr("bot_ai_aimskill_order_filter_1st", Filt1Default);
-        float filt2 = Cvars.FloatOr("bot_ai_aimskill_order_filter_2nd", Filt2Default);
-        float filt3 = Cvars.FloatOr("bot_ai_aimskill_order_filter_3th", Filt3Default);
-        float filt4 = Cvars.FloatOr("bot_ai_aimskill_order_filter_4th", Filt4Default);
-        float filt5 = Cvars.FloatOr("bot_ai_aimskill_order_filter_5th", Filt5Default);
+        // Live aim-skill tuning (QC reads autocvar_bot_ai_aimskill_* every frame). Cached per thread on
+        // ICvarService.ChangeVersion so 10 bots × 64 Hz avoid 20,000+ cvar dictionary lookups/sec.
+        AimCvarCache cv = ReadAimCvars();
+        float offsetCvar = cv.Offset;
+        float thinkCvar = cv.Think;
+        float mouseCvar = cv.Mouse;
+        float fixedRate = cv.FixedRate;
+        float blendRate = cv.BlendRate;
+        float mix1 = cv.Mix1;
+        float mix2 = cv.Mix2;
+        float mix3 = cv.Mix3;
+        float mix4 = cv.Mix4;
+        float mix5 = cv.Mix5;
+        float filt1 = cv.Filt1;
+        float filt2 = cv.Filt2;
+        float filt3 = cv.Filt3;
+        float filt4 = cv.Filt4;
+        float filt5 = cv.Filt5;
 
         // walking (no enemy) gets a gentler minimum skill so turns look natural
         float effSkill = hasEnemy ? skill : MathF.Max(4f, skill);
@@ -269,21 +520,33 @@ public sealed class BotAim
         float enemyFactor = hasEnemy ? 5f : 2f;
 
         var desiredang = QMath.VecToAngles(dir) + _badAimOffset * enemyFactor;
-        if (desiredang.X >= 180f) desiredang.X -= 360f;
-        desiredang.X = QMath.Clamp(-desiredang.X, -90f, 90f);
+        desiredang.X = QMath.Clamp(-QMath.NormalizeSignedAngle(desiredang.X), -90f, 90f);
         desiredang.Z = ViewAngles.Z;
 
-        // higher-order filters anticipate the coming aim direction
-        var diffang = WrapPitchYaw(desiredang - _olddesiredang);
-        _olddesiredang = desiredang;
+        // higher-order filters anticipate the coming aim direction.
+        // On the first sample after Reset (or if now has not advanced yet), seed _olddesiredang without
+        // injecting a 1/1e-4 Dirac derivative spike into the 1st..5th order anticipation filters.
+        float deltaT;
+        if (!_filterSeeded)
+        {
+            _filterSeeded = true;
+            _olddesiredang = desiredang;
+            _prevAimTime = now;
+            deltaT = 1f / 64f;
+        }
+        else
+        {
+            var diffang = WrapPitchYaw(desiredang - _olddesiredang);
+            _olddesiredang = desiredang;
 
-        float deltaT = MathF.Max(1e-4f, now - _prevAimTime);
-        _prevAimTime = now;
-        _f1 += (diffang * (1f / deltaT) - _f1) * QMath.Clamp(filt1, 0f, 1f);
-        _f2 += (_f1 - _f2) * QMath.Clamp(filt2, 0f, 1f);
-        _f3 += (_f2 - _f3) * QMath.Clamp(filt3, 0f, 1f);
-        _f4 += (_f3 - _f4) * QMath.Clamp(filt4, 0f, 1f);
-        _f5 += (_f4 - _f5) * QMath.Clamp(filt5, 0f, 1f);
+            deltaT = MathF.Max(1f / 144f, now - _prevAimTime);
+            _prevAimTime = now;
+            _f1 += (diffang * (1f / deltaT) - _f1) * QMath.Clamp(filt1, 0f, 1f);
+            _f2 += (_f1 - _f2) * QMath.Clamp(filt2, 0f, 1f);
+            _f3 += (_f2 - _f3) * QMath.Clamp(filt3, 0f, 1f);
+            _f4 += (_f3 - _f4) * QMath.Clamp(filt4, 0f, 1f);
+            _f5 += (_f4 - _f5) * QMath.Clamp(filt5, 0f, 1f);
+        }
 
         // QC aim.qc:242 is bound(0, skill + bot_aimskill, 10) — the port applied bot_aimskill to the fire
         // CONE but not here, which is worse than not applying it at all: a good-aim bot got a tightened cone
@@ -294,15 +557,15 @@ public sealed class BotAim
         desiredang.X = QMath.Clamp(desiredang.X, -90f, 90f);
 
         // mouse-think: jitter the intermediate aim target on a slower clock
-        diffang = WrapPitchYaw(desiredang - _mouseaim);
+        var mouseDiff = WrapPitchYaw(desiredang - _mouseaim);
         if (now >= _aimThinkTime)
         {
             _aimThinkTime = MathF.Max(_aimThinkTime + 0.5f - 0.05f * (effSkill + ThinkSkill), now); // QC aim.qc:263
-            _mouseaim += diffang * (1f - Random01() * 0.1f * QMath.Bound(1f, 10f - (effSkill + ThinkSkill), 10f));
+            _mouseaim += mouseDiff * (1f - Random01() * 0.1f * QMath.Bound(1f, 10f - (effSkill + ThinkSkill), 10f));
         }
 
-        diffang = WrapPitchYaw(_mouseaim - desiredang);
-        desiredang += diffang * QMath.Clamp(thinkCvar, 0f, 1f);
+        mouseDiff = WrapPitchYaw(_mouseaim - desiredang);
+        desiredang += mouseDiff * QMath.Clamp(thinkCvar, 0f, 1f);
 
         // The turn rate needs the same deltaT this pass measured. AimAt reads it back rather than
         // recomputing, because _prevAimTime has already advanced by the time it runs.
@@ -328,10 +591,16 @@ public sealed class BotAim
 
         UpdateShotVectors(origin);
 
+        if (skill > SuperbotSkill)
+        {
+            _fireTimer = now + 0.001f;
+            return;
+        }
+
         // QC: !autocvar_bot_ai_aimskill_firetolerance → flat 0.2s fire timer (no deviation cone).
         // Read the live cvar (default 1/on); fall back to the FireTolerance field when headless.
         bool fireTolerance = Api.Services is not null
-            ? Cvars.Bool("bot_ai_aimskill_firetolerance")
+            ? ReadAimCvars().FireTolerance
             : FireTolerance;
         if (!fireTolerance)
         {

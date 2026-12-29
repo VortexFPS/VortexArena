@@ -363,11 +363,26 @@ public static class GametypeStatusBlock
         public bool LmsLeadersVisible;
     }
 
+    /// <summary>
+    /// [T78 recorder gaps] Write the one-byte "no mode status" block (<see cref="Kind.None"/>). A replay host sends it
+    /// when the playhead moves to before the first recorded status block, so the viewer's panel does not keep the
+    /// state from later in the match. Compatible with every client: <see cref="Deserialize(ref BitReader)"/> has
+    /// always read exactly the mode byte of an unknown or None block and returned null, so an older client stays
+    /// aligned and keeps its last block, while this build's client clears it
+    /// (<see cref="Deserialize(ref BitReader, out bool)"/>).
+    /// </summary>
+    public static void WriteCleared(BitWriter w) => w.WriteByte((byte)Kind.None);
+
     /// <summary>Read a status block (the inverse of <see cref="Capture"/>'s writes). Returns null on a bad
     /// read or an unknown mode byte — the snapshot stream is then corrupt and the caller bails on BadRead.</summary>
-    public static Decoded? Deserialize(ref BitReader r)
+    public static Decoded? Deserialize(ref BitReader r) => Deserialize(ref r, out _);
+
+    /// <summary>As <see cref="Deserialize(ref BitReader)"/>; <paramref name="cleared"/> is true for the
+    /// <see cref="WriteCleared"/> block ("no mode status now"), which decodes to null.</summary>
+    public static Decoded? Deserialize(ref BitReader r, out bool cleared)
     {
         int mode = r.ReadByte();
+        cleared = mode == (int)Kind.None && !r.BadRead;
         if (mode < (int)Kind.ClanArena || mode > (int)Kind.NexBall)
             return null; // unknown mode: build-parity should make this unreachable
         var d = new Decoded

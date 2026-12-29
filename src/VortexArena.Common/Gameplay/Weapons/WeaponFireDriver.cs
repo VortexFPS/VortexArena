@@ -195,6 +195,24 @@ public static class WeaponFireDriver
                             think(player, slot);
                 }
                 st.RunningThinkDue = null;
+
+                // If the scheduled think just returned the slot to Ready while a weapon switch is pending,
+                // honor the switch BEFORE WrThink can commit another held primary attack (otherwise weapons
+                // whose animtime equals refire — e.g. Hagar — starve switching forever while fire is held).
+                if (st.State == WeaponFireState.Ready
+                    && st.SwitchWeaponId >= 0
+                    && st.SwitchWeaponId != st.CurrentWeaponId)
+                {
+                    using (VortexArena.Common.Diagnostics.Prof.Sample("wf.switch"))
+                        weapon = DriveWeaponSwitch(player, slot, st);
+                    if (weapon is null)
+                    {
+                        ClearButtons(st);
+                        if (st.State != WeaponFireState.Clear)
+                            BecomeReadyOrClear(st, ready: false);
+                        continue;
+                    }
+                }
             }
 
             // Per command, only the weapons that support it fire. The rest get their buttons once per server
@@ -491,6 +509,8 @@ public static class WeaponFireDriver
     {
         if (player.FrozenStat != 0)
             return true;
+        if (!player.HasStatusEffectStore)
+            return false;
         StatusEffectDef? frozen = StatusEffectsCatalog.Frozen;
         return frozen is not null && StatusEffectsCatalog.Has(player, frozen);
     }

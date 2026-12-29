@@ -26,6 +26,21 @@ uniform sampler2D face_nz : source_color, filter_linear, repeat_disable;
 uniform sampler2D noise : filter_linear_mipmap, repeat_enable;
 
 #if SKY_BAKED
+// Sample a pixel's footprint in direction space so the filter crosses face
+// boundaries. A rotated pattern avoids repeating rows when turning the camera.
+// A magnified face needs only the centre sample.
+vec4 landscape(vec3 d, vec3 dx, vec3 dy) {
+    float major = max(max(abs(d.x), abs(d.y)), abs(d.z));
+    float span = max(length(dx), length(dy)) * (0.5 * float(textureSize(scene, 0).x)) / major;
+    if (span <= 1.10) return textureLod(scene, d, 0.0);
+    vec3 u = dx * 0.375 + dy * 0.125;
+    vec3 v = dy * 0.375 - dx * 0.125;
+    vec4 a = (textureLod(scene, d + u, 0.0) + textureLod(scene, d - u, 0.0)
+            + textureLod(scene, d + v, 0.0) + textureLod(scene, d - v, 0.0)) * 0.25;
+    if (span >= 1.65) return a;
+    return mix(textureLod(scene, d, 0.0), a, smoothstep(1.10, 1.65, span));
+}
+
 // The same arrangement as the review pictures (sky_main.glsl.inc), with a slow twinkle.
 vec3 star_field(vec3 d, float width) {
     vec3 sum = vec3(0.0);
@@ -109,7 +124,7 @@ void sky() {
     vec3 d = EYEDIR, c;
     float land = 0.0, nearness = 0.0;
 #if SKY_BAKED
-    vec4 base = textureLod(scene, d, 0.0);
+    vec4 base = landscape(d, dFdx(d), dFdy(d));
     c = base.rgb;
     land = smoothstep(0.44, 0.56, base.a);
     nearness = pow(sat((base.a - 0.6) / 0.4), 2.0);

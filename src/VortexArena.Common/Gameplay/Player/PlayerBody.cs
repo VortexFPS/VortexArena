@@ -73,6 +73,9 @@ public static class PlayerBody
         body.Reset = static self => Api.Entities.Remove(self);
         Api.Entities.SetSize(body, player.Mins, player.Maxs);
         Api.Entities.SetOrigin(body, player.Origin);
+        (body.RagdollBody, body.RagdollPose, body.RagdollHit) = (player.RagdollBody, player.RagdollPose, player.RagdollHit);
+        player.ClearRagdoll();
+        (body.CosmeticHat, body.CosmeticCape) = (player.CosmeticHat, player.CosmeticCape);
         return body;
     }
 }

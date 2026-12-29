@@ -83,7 +83,9 @@ public static class Teleporters
     /// <summary><c>spawnfunc(info_teleport_destination)</c> / <c>misc_teleporter_dest</c> — a teleport endpoint.</summary>
     public static void TeleportDestSetup(Entity this_)
     {
-        this_.MAngle = this_.Angles; // destinations store their facing in mangle (angles cleared)
+        // Preserve explicit "mangle" (including explicit "0 0 0") if authored; otherwise copy from angles.
+        if (!this_.HasExplicitMAngle && this_.MAngle == Vector3.Zero)
+            this_.MAngle = this_.Angles; // destinations store their facing in mangle (angles cleared)
         this_.Angles = Vector3.Zero;
         this_.ClassName = "info_teleport_destination";
         MapMover.SetOrigin(this_, this_.Origin);
@@ -111,6 +113,13 @@ public static class Teleporters
     /// <summary>INITPRIO_FINDTARGET queue for <c>teleport_findtarget</c> — every <c>trigger_teleport</c> with a
     /// target (QC teleport.qc:131). Drained by <see cref="RunDeferredInit"/>.</summary>
     private static readonly List<Entity> _pendingFindTarget = new();
+
+    /// <summary>Drop any queued deferred-init entities (call before respawning or changing maps).</summary>
+    public static void ClearPending()
+    {
+        _pendingTargetTeleporter.Clear();
+        _pendingFindTarget.Clear();
+    }
 
     /// <summary>
     /// Drain the queued INITPRIO_FINDTARGET work — <c>teleport_findtarget</c> for every <c>trigger_teleport</c>
@@ -172,7 +181,8 @@ public static class Teleporters
 
             // Not targeted by any teleporter — set up as a self-target teleporter (you teleport onto yourself).
             this_.Enemy = this_;
-            this_.MAngle = this_.Angles;
+            if (!this_.HasExplicitMAngle && this_.MAngle == Vector3.Zero)
+                this_.MAngle = this_.Angles;
             this_.Angles = Vector3.Zero;
         }
 
@@ -238,6 +248,70 @@ public static class Teleporters
         // teamplay-gated as in Base) is ported here, and is now enforced by the team gate in TeleportActive.
         if (GameScores.Teamplay)
             self.Team = actor.Team;
+    }
+
+    /// <summary>
+    /// Pure navigation-usability check matching <see cref="TeleportActive"/> (lines 244-265) and destination
+    /// resolution in <see cref="SimpleTeleportPlayer"/>. Returns true only when <paramref name="self"/> is a
+    /// live-player-usable touch teleporter with a real, non-observer destination entity.
+    /// </summary>
+    public static bool TryResolveUsableDestination(Entity self, out Entity? dest)
+    {
+        dest = null;
+        if (self.IsFreed)
+            return false;
+        if (self.Active != MapMover.ActiveActive)
+            return false;
+        if (self.ClassName == "target_teleporter")
+            return false; // use-activated only; walking through does not trigger teleport
+        if (self.ClassName == "trigger_teleport" && (self.SpawnFlags & ObserversOnly) != 0)
+            return false;
+        if (self.Team != 0f)
+        {
+            if (GameScores.Teamplay || (self.SpawnFlags & InvertTeams) == 0)
+                return false;
+        }
+
+        Entity? candidate = self.Enemy is { IsFreed: false } ? self.Enemy : null;
+        if (candidate is null)
+        {
+            if (string.IsNullOrEmpty(self.Target))
+                return false;
+            if (Api.Services is not null)
+            {
+                foreach (Entity d in MapMover.FindByTargetName(self.Target))
+                {
+                    if (!d.IsFreed && IsUsableDestinationEntity(d))
+                    {
+                        candidate = d;
+                        break;
+                    }
+                }
+            }
+        }
+        else if (!IsUsableDestinationEntity(candidate))
+        {
+            candidate = null;
+        }
+
+        if (candidate is null)
+            return false;
+
+        dest = candidate;
+        return true;
+    }
+
+    private static bool IsUsableDestinationEntity(Entity dest)
+    {
+        if (dest.IsFreed) return false;
+        string cn = dest.ClassName;
+        if (cn.Equals("info_player_observer", StringComparison.OrdinalIgnoreCase)
+            || cn.Equals("info_player_intermission", StringComparison.OrdinalIgnoreCase)
+            || cn.Equals("info_intermission", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+        return true;
     }
 
     /// <summary>QC <c>Teleport_Active</c>: gate on active state, deadness, and OBSERVERS_ONLY.</summary>
@@ -370,7 +444,7 @@ public static class Teleporters
             // QC STAT(TELEPORT_TELEFRAG_AVOID): prefer a destination that won't telefrag the teleportee.
             if (telefragAvoid && (player.Flags & EntFlags.Client) != 0)
             {
-                Vector3 locout = e.Origin + new Vector3(0f, 0f, DestZNudge);
+                Vector3 locout = e.Origin + new Vector3(0f, 0f, 1f - player.Mins.Z - 24f);
                 if (CheckTdeath(player, locout))
                     priority = 0f;
             }
@@ -624,18 +698,14 @@ public static class Teleporters
         return RoundHandler.RoundGateBlocks();
     }
 
-    private static float Cvar(string name, float fallback)
-    {
-        if (Api.Services is null) return fallback;
-        float v = Api.Cvars.GetFloat(name);
-        return v != 0f ? v : fallback;
-    }
+    private static float Cvar(string name, float fallback) => CvarOr(name, fallback);
 
     /// <summary>
     /// Read a float cvar but fall back to <paramref name="fallback"/> only when the cvar is unset/empty —
-    /// distinguishing "unset" (use the Base default) from an explicit "set to 0". Needed for a cvar whose
-    /// Base default is truthy but which a server may legitimately disable (e.g. <c>g_telefrags_avoid</c>),
-    /// where the plain <see cref="Cvar"/> helper would wrongly mask a deliberate 0 back to the default.
+    /// distinguishing "unset" (use the Base default) from an explicit "set to 0". Needed for cvars whose
+    /// Base default is truthy but which a server may legitimately disable (e.g. <c>g_telefrags</c>,
+    /// <c>g_telefrags_teamplay</c>, <c>g_telefrags_avoid</c>), where treating 0 as unset would wrongly mask
+    /// a deliberate 0 back to the default.
     /// </summary>
     private static float CvarOr(string name, float fallback)
     {

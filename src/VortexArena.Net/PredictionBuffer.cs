@@ -112,6 +112,10 @@ public struct PredictedState
     public Vector3 Origin;
     public Vector3 Velocity;
     public bool OnGround;
+    /// <summary>True while the predicted player is riding the snapshot's moving <c>Solid.Bsp</c> ground brush.</summary>
+    public bool OnGroundMover;
+    /// <summary>Cumulative carry displacement applied to the rider during the current replay.</summary>
+    public Vector3 MoverCarryOffset;
 }
 
 /// <summary>
@@ -382,7 +386,9 @@ public sealed class Reconciler
             && serverState.Origin == _incBaseState.Origin
             && serverState.Velocity == _incBaseState.Velocity
             && serverState.WarpFrame == _incBaseState.WarpFrame
-            && serverState.OnGround == _incBaseState.OnGround)
+            && serverState.OnGround == _incBaseState.OnGround
+            && serverState.OnGroundMover == _incBaseState.OnGroundMover
+            && serverState.MoverCarryOffset == _incBaseState.MoverCarryOffset)
         {
             PredictedState inc = Predicted;
             for (uint seq = _incThroughSeq + 1; seq <= newest; seq++)
@@ -533,13 +539,14 @@ public sealed class Reconciler
     /// call (frameDt 0) returns the current offset without advancing. Callers do
     /// <c>renderZ = predicted.Z - GetStairSmoothOffset(frameDt)</c>, i.e. the camera sits at <c>_renderedZ</c>.</para>
     /// </summary>
-    public float GetStairSmoothOffset(float frameDt)
+    public float GetStairSmoothOffset(float frameDt, bool groundNetworkEntity = false)
     {
         float trueZ = Predicted.Origin.Z;
         float step = StairStepHeight > 0f ? StairStepHeight : MaxStairStepFallback;
 
-        // Disabled or first frame: (re)seed the rendered Z to the live Z, no offset.
-        if (StairSmoothTime <= 0f || !_stairInit)
+        // Disabled, first frame, or riding a networked mover (func_plat / func_door / func_train / func_bobbing):
+        // snap the rendered Z straight to the live Z so the camera never lags behind a moving elevator floor.
+        if (StairSmoothTime <= 0f || !_stairInit || groundNetworkEntity)
         {
             _renderedZ = trueZ;
             _stairInit = true;

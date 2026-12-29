@@ -40,7 +40,7 @@ public static class WepentResolver
     /// <param name="now">The current sim time (engine clock), used by the Arc overheat-decay expression.</param>
     public static WepentViewState Resolve(Player p, System.Func<Player, int> mineCounter, float now)
     {
-        Weapon? active = Inventory.CurrentWeapon(p);
+        Weapon? active = Inventory.HeldWeapon(p);
         if (active is null || p.IsDead || p.IsObserver)
             return WepentViewState.None; // no live weapon → every field stays at its no-data default
 

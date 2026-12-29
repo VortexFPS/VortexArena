@@ -3,6 +3,7 @@
 Operational reference for building, launching, and testing Vortex Arena from a source checkout.
 
 For specialized topics, see:
+- **[RENDER-SCALE.md](RENDER-SCALE.md)** — in-game 3D render scaling, FSR upscaling, Compatibility fallback, and live renderer checks
 - **[DEDICATED-SERVER.md](DEDICATED-SERVER.md)** — hosting `--dedicated` servers, `server.cfg`, `rcon`, and bans
 - **[CONSOLE.md](CONSOLE.md)** — developer console commands, search, shortcuts, and `+command` boot flags
 - **[MODDING.md](MODDING.md)** — WebAssembly client mod sandbox
@@ -95,19 +96,25 @@ ci/ci.sh                # add --no-smoke without Godot, or --export to also test
 
 ### Disabling the separate render thread (`--no-render-thread`)
 
-`project.godot` uses `rendering/driver/threads/thread_model=2` (separate render thread) for higher frame rates. If a machine hits an upstream Godot threaded-renderer issue (window resize, particles, or background-loading contention), switch back to single-threaded rendering:
+`project.godot` uses `rendering/driver/threads/thread_model=2` (separate render thread) for higher frame rates.
+On Linux the editor binary, including `./vx run debug`, defaults to safe rendering through
+`thread_model.linux.editor=1`. This avoids the stock engine's font atlas upload race during loading and
+render device ownership failure on exit. The patched export templates retain the separate render thread.
+Use a release export for performance comparisons. To disable the separate thread on other targets:
 
 ```bash
 ./vx build --no-render-thread    # writes gitignored override.cfg (thread_model=1)
 ./vx build --render-thread       # removes the override
 ```
 
-The setting is sticky across `./vx run` and `./vx export` (`./vx doctor` and `./vx run` remind you when active), and cannot leak into release exports because Godot ignores `override.cfg` during `--export-release`. Players on packaged builds can apply the same workaround by placing an `override.cfg` file next to the game executable containing:
+The setting is sticky across `./vx run` and `./vx export` (`./vx doctor` and `./vx run` remind you when active), and cannot leak into release exports because Godot ignores `override.cfg` during `--export-release`. Players on packaged builds can pass `--render-thread safe` on the command line or place an `override.cfg` file next to the game executable containing:
 
 ```ini
 [rendering]
 driver/threads/thread_model=1
 ```
+
+`./vx run` automatically passes `--render-thread safe` whenever `--rendering-method gl_compatibility` or `--rendering-driver opengl3*` is requested (without writing a sticky `override.cfg`), protecting stock unpatched Godot 4.6.3 binaries from aborting during OpenGL Compatibility loading.
 
 ---
 
@@ -148,7 +155,8 @@ Prebuilt releases cover Windows x86_64, Linux x86_64, and macOS universal. `ppc6
 
 - **Shipped core content:** Committed under `data/` (`core.pk3dir`, `music.pk3dir`, fonts, `decor/`, `licenses/`).
 - **Compiled maps:** 31 lockfile-pinned `.pk3` packs (`data/maps.lock.json`, published from [VortexMaps](https://github.com/VortexFPS/VortexMaps)), downloaded into `data/maps/` by `./vx maps` (or `python tools/data/fetch-maps.py`). Use `--only stormkeep` for a minimal single-map smoke setup, or `--rebuild` with the `maps-src` submodule initialized.
-- **Writable user directory:** `~/XonData/` (`game/UserPaths.cs`) stores `config.cfg`, `settings.cfg`, `favorites.cfg`, `bans.cfg`, `console_history.txt`, `logs/`, `modcache/`, and `modcompiled/`. Override with the `VORTEX_USERDIR` environment variable (recommended for isolated test/CI runs).
+- **Writable user directory:** `~/XonData/` (`game/UserPaths.cs`) stores `config.cfg`, `settings.cfg`, `favorites.cfg`, `bans.cfg`, `console_history.txt`, `logs/` (FrameProfiler session logs and quiet hitch JSONL logs `hitches-latest.jsonl` / `hitches-latest-summary.json`), `screenshots/`, `modcache/`, and `modcompiled/`. Override with the `VORTEX_USERDIR` environment variable (recommended for isolated test/CI runs).
+- **Screenshots & screenshot comments (`~/XonData/screenshots/`):** Pressing `F12` or running `screenshot` saves the frame to `~/XonData/screenshots/` (or `$VORTEX_USERDIR/screenshots/`). When developer cvar `screenshotcomments 1` is enabled (also toggleable under **Settings → Developer → Screenshot comments prompt**), a lightweight comment overlay opens *after* the frame is saved and writes your note to a paired `<screenshot_basename>.txt` file right next to the image (including UTC timestamp, map/gametype, and player position/angles when in a match). When referencing screenshot comments during debugging, inspect the `.txt` files paired with the screenshots in `~/XonData/screenshots/`.
 - **User custom content (`~/XonData/data/`):** Mounted above shipped `data/`. Drop custom `.pk3` map packs into `~/XonData/data/maps/` and run `fs_rescan` in the console to pick them up without restarting. Because the user directory outranks shipped content, packs placed here can intentionally override core assets.
 
 ---
@@ -172,9 +180,11 @@ Prebuilt releases cover Windows x86_64, Linux x86_64, and macOS universal. `ppc6
 | `+<command> [args]` | Execute a console command at boot (runs last; e.g. `+toggleconsole`, `+exec test.cfg`) |
 | `--fx-demo shockwave_attack` | Preview the native Compression pulse along the aim line on a local map. The separate Shockwave weapon is reserved for future use. |
 | `--screenshot <path>` | Capture a windowed frame PNG after settling (`--screenshot-frames N`, default 90) and quit |
+| `--capture-map-media <map> --capture-out <dir>` | Take the map's 1080p preview and its minimap, then quit; `--capture-preview` or `--capture-minimap` takes only one. For many maps use `tools/capture-map-media.py` (see [MAP-MEDIA-PIPELINE.md](MAP-MEDIA-PIPELINE.md)) |
 | `--observe "<x y z> [yaw pitch]"` | Pin an observer camera in Quake coordinates (optionally pair with `--look-at "<x y z>"`) |
 | `--check-models` | Build every shipped `.md3`, list any that would draw nothing, and exit (0 = all fine). Works headless; `ci/ci.sh` runs it |
 | `--model <name>` | Open the player-model viewer on `models/player/<name>.iqm` |
+| `--model <name> --anim-lab <routine>` | Run a player model through a scripted movement routine on a gridded floor, seen from the side and the front, then quit: `run`, `walk`, `directions`, `turn`, `jump`, `hop`, `bunnyhop`, `crouch`, `terrain`, `switch` (changes guns standing, running and in a jump), `fight`, or the deaths: `die` (standing), `dierun` (running and strafing), `dieblast` (rockets and charged shots) and `dieplaces` (a ledge, a ramp, steps, a wall). `weapons` instead shows three guns at three distances, to judge `cl_player_weapon_scale` by. Add Godot's own `--write-movie out.avi --fixed-fps 60` to film it frame for frame, and `--anim-lab-csv <file>` to write the joint positions |
 | `--menu-script "<steps>"` | Press keys, click, change page and take pictures in the menu, then quit: `"wait 60; go settings/keys; press Down; shot keys.png"` (all steps: `game/MenuScript.cs`) |
 | `--menu-screen <id>` | Open a specific menu dialog for inspection (`settings:Audio`, `multiplayer`, `nexposee:Multiplayer:Create`, etc.) |
 
@@ -187,7 +197,14 @@ Prebuilt releases cover Windows x86_64, Linux x86_64, and macOS universal. `ppc6
 | `menu_style` | `vortex` (default), or `classic` for Xonotic's fan of dialogs. Run `menu_restart` after changing it in the console |
 | `menu_size` | How large the Vortex menu is drawn, in percent: `85` large, `75` medium (default), `65` small |
 | `cl_menu_stage_quality` | The battle scene behind the menu: `0` still pictures, `1` low, `2` medium (default), `3` high |
+| `menu_stage_keep_warm` | `1` (default) keeps that scene in memory during a match, paused, so the menu is there at once when the match ends. `0` frees its video memory (about half a gigabyte at medium quality) and loads it again afterwards |
 | `cl_menu_maxfps` | The highest frame rate while that scene is up: `120` by default, `0` for no limit of its own. `cl_maxfps` applies as well, and a match is not affected |
+
+### The loading screen
+
+`cl_loading_style` (**Settings → HUD → While a match loads**) picks how it looks: `0` a banner with the match over a darkened picture of the map (the default), `1` the clear picture with the match in the corners and a thin bar on the bottom edge.
+
+The picture is the first of these that exists (jpg, png, tga or dds): `maps/previews/<map>`, `maps/<map>_preview`, `maps/<map>`, `levelshots/<map>`. The first two are for large 16:9 pictures. A square one is taken for a squeezed wide screenshot, as Xonotic ships them, and stretched back to 16:9. The list is in `src/VortexArena.Common/Loading/MapPreview.cs`.
 
 ### Gamepad
 
@@ -343,7 +360,7 @@ that need the simulation to keep advancing after loading, add `--cvar sv_autopau
 These are single-run counts. The upload results agree with the
 [font atlas race](../tools/engine-patches/README.md) and the shutdown messages match the
 separate-thread teardown documented in `project.godot`. All four runs wrote PNGs and exited
-successfully. Use safe mode for diagnosis only, since it changes rendering performance.
+successfully. For this Windows comparison safe mode was diagnostic. On Linux it is the development default.
 
 ---
 
@@ -364,13 +381,13 @@ Optional skill level: `--bot-player 5` (0–10, default 5). It prints a 5-second
 
 ### Neural bots
 
-Bots can optionally use a learned locomotion policy instead of classic waypoint steering (off by default until validated on unseen maps):
+Neural movement is enabled by default for playtesting. In **Multiplayer > Host a match**, **Singleplayer > Instant action**, or **Settings > Game > Bots**, set **Bot brain** to **Neural (Best)** or **Classic**. Open **Singleplayer > Bot brain**, select **Neural model**, or press **F11** to browse discovered models, verify weights, inspect live navigation field status, or adjust expert combat aiming, calm arrival, auto-bake, and obstacle vision. Double-click a row to apply it. **Refresh models** rescans model directories and reloads the selection on a local host.
 
-```bash
-./vx run -- --host stormkeep --bots 4 --cvar bot_neural 1 --cvar bot_neural_weights data/neural/policy.vxpw
-```
+The console switch `bot_neural 0` restores classic waypoint steering immediately. `bot_neural 1` uses the selected model. The default `bot_neural_weights auto` (also `best`) checks `data/neural/`, `runs/` and an optional `VORTEX_POLICY_ROOT`. It prefers compatible recurrent v2 models over feed-forward v1, then higher arrival rates, faster mean arrivals and newer files. Set `bot_neural_weights data/neural/policy.vxpw` to pin the bundled Wave 9 GRU-128.
 
-Run `bot_neural_status` in the console to verify policy readiness or see why it fell back to classic steering. Training lives in [VortexFPS/NeuralBotLab](https://github.com/VortexFPS/NeuralBotLab); see [`tools/neural/README.md`](../tools/neural/README.md) for the environment host contract.
+`bot_neural_status` reports the loaded policy and navigation field. Bots use local observations while the field bakes. A failed live reload retains the previous working policy. Without any usable model, bots use classic steering.
+
+Training lives in [VortexFPS/NeuralBotLab](https://github.com/VortexFPS/NeuralBotLab); see [`tools/neural/README.md`](../tools/neural/README.md) for the environment host contract.
 
 ---
 

@@ -6,6 +6,7 @@ using VortexArena.Common.Gameplay;
 using VortexArena.Common.Math;
 using VortexArena.Common.Physics;
 using VortexArena.Common.Services;
+using VortexArena.Server.Bot.Neural;
 
 namespace VortexArena.Server.Bot;
 
@@ -52,6 +53,12 @@ public sealed partial class BotBrain
     /// <summary>The player entity this brain controls (QC the bot edict).</summary>
     public readonly Player Bot;
 
+    /// <summary>Owning population for O(1) <see cref="Player.BotBrainSlot"/> cache validation.</summary>
+    internal BotPopulation? OwnerPopulation;
+
+    /// <summary>Per-tick input cache owned by <see cref="BotPopulation.InputFor"/> (avoids per-tick dictionary lookup).</summary>
+    internal object? TickInputCache;
+
     /// <summary>The shared map waypoint graph (QC g_waypoints), or null for graphless roaming.</summary>
     public WaypointNetwork? Network;
 
@@ -81,7 +88,7 @@ public sealed partial class BotBrain
     public readonly BotAim Aim;
 
     private readonly GoalRater _rater = new();
-    private readonly Random _rng;
+    private Random _rng;
 
     // Per-bot wr_aim scratch (QC the actor fields a weapon's wr_aim stamps, e.g. rifle .bot_secondary_riflemooth).
     private BotAimState _botAimState;
@@ -93,6 +100,8 @@ public sealed partial class BotBrain
     private float _aimTime;
     private float _chooseWeaponTime;
     private float _nextThink;       // QC .bot_nextthink (think throttle)
+    private int _neuralTicksUntilThink; // integer-tick cadence counter for neural locomotion (eliminates float drift)
+    private int _neuralStaggerSlot = -1; // >= 0 on live multi-bot servers to spread 16 Hz neural thinks evenly across 64 Hz ticks
     private float _jumpTime;        // QC .bot_jump_time (jump stays held 0.2s for ramp jumps)
     private Entity? _ignoreGoal;    // QC .ignoregoal (a danger-unreachable goal, snubbed for a timeout)
     private float _ignoreGoalTime;  // QC .ignoregoaltime
@@ -148,7 +157,7 @@ public sealed partial class BotBrain
 
     internal void ReleaseUnstuckQueue() => ReleaseUnstuckQueueHook?.Invoke(this);
 
-    /// <summary>A draw from this bot's RNG (QC <c>random()</c>), for the unstuck wander re-roll.</summary>
+    /// <summary>A draw from the seeded, per-bot strategy RNG.</summary>
     internal float NextRandom() => (float)_rng.NextDouble();
 
     /// <summary>
@@ -163,16 +172,6 @@ public sealed partial class BotBrain
         if (d == Vector3.Zero) return Vector3.Zero;
         Vector3 rel = p - lineFrom;
         return rel - d * QMath.Dot(rel, d);
-    }
-
-    /// <summary>
-    /// QC <c>navigation_goalrating_timeout_expire(t)</c>: push the next strategy pass out by
-    /// <paramref name="seconds"/> so an unstuck wander goal gets a moment to play out.
-    /// </summary>
-    internal void DelayStrategy(float seconds)
-    {
-        _strategyForced = false;
-        _strategyTime = Now + seconds;
     }
 
     /// <summary>Fired when the holder actually consumes the token (QC <c>bot_strategytoken_taken = true</c>).</summary>
@@ -230,24 +229,47 @@ public sealed partial class BotBrain
     public float KhRoleTimeout;
 
     /// <summary>
-    /// QC <c>.havocbot_role</c> CTF variant (sv_ctf.qc havocbot_role_ctf_*): which of the six CTF sub-roles
-    /// this bot is currently playing. <see cref="CtfBotRole.None"/> = unassigned — the first
-    /// <see cref="BotObjectiveRoles.RoleCtf"/> call runs the QC reset_role position balancing.
+    /// Current CTF squad assignment, recomputed from the flag state and live roster.
     /// </summary>
     public CtfBotRole CtfRole;
 
-    /// <summary>QC <c>.havocbot_previous_role</c>: the role Retriever/Escort revert to when their temporary
-    /// stint ends (flag returned / timeout).</summary>
+    /// <summary>Previous squad assignment, retained for diagnostics.</summary>
     public CtfBotRole CtfPreviousRole;
 
-    /// <summary>QC <c>.havocbot_role_timeout</c> CTF variant: absolute sim time the current CTF role expires
-    /// (0 = unset; each role stamps its own duration on first invocation).</summary>
+    /// <summary>Legacy role clock. Flag events can preempt the assignment immediately.</summary>
     public float CtfRoleTimeout;
 
     /// <summary>QC <c>.havocbot_cantfindflag</c> (sv_ctf.qc:1830): carrier watchdog — absolute time by which
     /// the carrier must have found a route home; QC suicides past it (the port clears the route and forces a
     /// re-rate instead — there is no bot-layer suicide path yet).</summary>
     public float CtfCantFindFlagTime;
+
+    /// <summary>Cached CTF carrier cover/shelter destination while waiting for our home flag to return.</summary>
+    internal Vector3 CtfCarrierShelterPos;
+    internal float CtfCarrierShelterUntil;
+    internal bool CtfCarrierSheltering;
+    internal bool CtfCarrierShelterCompromised;
+
+    /// <summary>Per-bot Duel/Arena major-item respawn timer and stack-aware map-control tracker.</summary>
+    public readonly BotDuelTactics DuelTactics = new();
+
+    /// <summary>True inside neural training or benchmark harnesses (including live-role CTF/Stage 15 bench).</summary>
+    internal bool IsTrainingOrBench =>
+        IntentOverride is not null || ScenarioDestinationProvider is not null || (OwnerPopulation?.TrainingMode ?? false);
+
+    /// <summary>Effective 0..10 combat skill honoring explicit <c>bot_weapon_skill</c> overrides without legacy skill leakage.</summary>
+    internal float EffectiveWeaponSkill() =>
+        BotDifficultyProfile.HasExplicitWeaponOverride
+            ? BotDifficultyProfile.EffectiveSkillForWeapon(Difficulty.Weapon)
+            : Skill;
+
+    /// <summary>Unified weapon-selection cadence for live matches while preserving legacy training/bench cadence.</summary>
+    internal float EffectiveChooseWeaponInterval() =>
+        IsTrainingOrBench
+            ? ChooseWeaponIntervalLive
+            : MathF.Min(ChooseWeaponIntervalLive, Difficulty.WeaponTuning.ChooseWeaponIntervalSec);
+
+    private float CurrentWeaponLaunchUpSpeed() => ChosenWeapon is Mortar m ? m.Primary.SpeedUp : 0f;
 
     /// <summary>QC <c>.havocbot_role</c> Freeze Tag variant (sv_freezetag.qc havocbot_role_ft_offense /
     /// _freeing). <see cref="FtBotRole.None"/> = unassigned — first call picks randomly (QC HavocBot_ChooseRole).</summary>
@@ -279,7 +301,7 @@ public sealed partial class BotBrain
         Skill = skill;
         _rng = seed == 0 ? new Random() : new Random(seed);
         Aim = new BotAim(seed);
-        Nav = new BotNavigation();
+        Nav = new BotNavigation(seed);
         Unstuck = new BotUnstuck(this);
 
         // sync hull/view from the entity (QC PL_MIN/PL_MAX, view_ofs)
@@ -290,6 +312,147 @@ public sealed partial class BotBrain
         Aim.ViewOffset = bot.ViewOfs != Vector3.Zero ? bot.ViewOfs : Aim.ViewOffset;
         Aim.ViewAngles = bot.Angles;
         Aim.Reset(Now);
+    }
+
+    internal (FlagStatus Home, FlagStatus Away, Entity? Thief, Entity? Friend) CtfState;
+    private float _commitUntil;
+    private bool _timingPickup;
+    private bool _critical;
+    internal Entity? LastBallOwner;
+    private readonly (Entity? Entity, Vector3 Point, float Until)[] _failed = new (Entity?, Vector3, float)[8];
+    private int _nextFailure;
+    private int _escapeDirection;
+    internal float LastRatingTime { get; private set; }
+
+    internal bool IsRejected(Entity? entity, Vector3 point)
+    {
+        float now = Now;
+        foreach (var bad in _failed)
+            if (bad.Until > now && ((entity != null && ReferenceEquals(entity, bad.Entity))
+                    || Vector3.DistanceSquared(point, bad.Point) < 64 * 64))
+                return true;
+        return false;
+    }
+
+    internal void RejectCurrentGoal(float now)
+    {
+        if (Nav.FinalGoal is Vector3 goal)
+        {
+            _failed[_nextFailure++ & 7] = (Nav.GoalEntity, goal, now + 3f);
+            _failed[_nextFailure++ & 7] = (null, Bot.Origin, now + 1.5f);
+        }
+        _pendingGoalSet = false;
+        Nav.ClearRoute();
+        ForceGoalRating();
+    }
+
+    internal bool IsCurrent(Entity? target, Vector3 point) =>
+        Nav.FinalGoal is Vector3 goal && target == Nav.GoalEntity
+            && (target != null || Vector3.DistanceSquared(point, goal) < 32 * 32);
+
+    internal float Commitment => Bot.Health <= 25 || InHostileTurretLos ? 1f : Now < _commitUntil ? 1.45f : 1.15f;
+
+    internal bool TryRecoveryGoal()
+    {
+        if (Neural?.Field is not { } field || !Cvars.Bool("bot_wander_enable")) return false;
+        var costs = NavDistanceField.TravelCosts.Begin(field, Bot.Origin, !Bot.OnGround, Neural.Features);
+        Vector3 start = costs.StartPosition;
+        for (int i = 0; i < 16; ++i)
+        {
+            float yaw = ((Bot.Index + _escapeDirection++ * 3) & 7) * (MathF.PI / 4);
+            var probe = start + new Vector3(MathF.Cos(yaw), MathF.Sin(yaw), 0) * (i < 8 ? 224 : 112);
+            probe.Z -= NavDistanceField.OriginAboveFloor;
+            if (!field.TryProjectSurfaceGoal(probe, out var point)
+                || MathF.Abs(point.Z - start.Z) > BotNavigation.JumpStepHeight
+                || Vector3.DistanceSquared(point, Bot.Origin) < 64 * 64 || IsRejected(null, point)
+                || costs.Distance(point, 480) >= 480) continue;
+            Nav.SetDestination(point, null);
+            return true;
+        }
+        // Off-mesh contact can have several valid walks despite no outgoing
+        // graph edge. Rotate two short probes per call to bound the trace cost.
+        for (int i = 0; Bot.OnGround && i < 2; ++i)
+        {
+            float yaw = ((Bot.Index + _escapeDirection++ * 5) & 15) * (MathF.PI / 8);
+            Vector3 probe = Bot.Origin + new Vector3(MathF.Cos(yaw) * 96, MathF.Sin(yaw) * 96,
+                -NavDistanceField.OriginAboveFloor);
+            if (!field.TryProjectSurfaceGoal(probe, out var point)
+                || Vector3.DistanceSquared(point, Bot.Origin) < 64 * 64 || IsRejected(null, point)
+                || !costs.CanWalkToEntry(Bot, point, Neural.Features)) continue;
+            Nav.SetDestination(point, null);
+            return true;
+        }
+        return false;
+    }
+
+    private void RunStrategy(Player bot, float now)
+    {
+        if (!StrategyTokenHeld) return;
+        if (Unstuck.IsStuck) Unstuck.Think(bot, Network, Nav);
+        if (!Nav.HasGoal && !_pendingGoalSet) ForceGoalRating();
+        if (Bot.Health <= 25 && !_critical) ForceGoalRating();
+        _critical = Bot.Health <= 25;
+        using var _stratScope = VortexArena.Common.Diagnostics.Prof.Sample("bot.strategy"); // [profiling] flood + role rating
+        _ratingRan = false;
+        _frameSeeds = null;
+        // QC .ignoregoal / .ignoregoaltime: hand them to the rater so the ignored goal is skipped as a
+        // CANDIDATE during the pass (roles.qc:140) instead of blanking the pass winner afterwards.
+        _rater.IgnoreGoal = _ignoreGoal;
+        _rater.IgnoreGoalUntil = _ignoreGoalTime;
+        using (VortexArena.Common.Diagnostics.Prof.Sample("bot.rate")) // [profiling] role state machine + goal-rating loop
+            Role(this, _rater);
+        if (_ratingRan)
+        {
+            bool captured = _rater.HasGoal;
+            if (captured)
+            {
+                var winner = _rater.Best;
+                if (!IsCurrent(winner.Target, winner.Position))
+                    _commitUntil = now + 0.85f;
+
+                if (Neural?.Field is not null)
+                {
+                    Nav.SetDestination(winner.Position, winner.Target);
+                    _ = RouteFor(Neural.Field, winner.Position, now, out _, out _);
+                }
+                else
+                {
+                    _pendingGoal = winner;
+                    _pendingGoalSet = true;
+                    _pendingSeeds.Clear();
+                    if (_frameSeeds is not null)
+                        for (int i = 0; i < _frameSeeds.Count; i++) _pendingSeeds.Add(_frameSeeds[i]);
+                }
+                _timingPickup = winner.Target is { Solid: Solid.Not };
+                _strategyForced = false;
+                _strategyTime = now + (IsMovableGoal(winner.Target) ? 0.2f : 0.8f);
+                Unstuck.Clear();
+            }
+            else
+            {
+                if (bot.OnGround && Neural?.Field != null && Nav.HasGoal)
+                    Nav.ClearRoute();
+                Unstuck.NoteRatingProducedNothing();
+                using (VortexArena.Common.Diagnostics.Prof.Sample("bot.unstuck"))
+                    Unstuck.Think(bot, Network, Nav);
+            }
+        }
+
+        // QC havocbot_ai:68-100: a SWIMMING bot with no goal (and none pending from this pass) pushes the
+        // closest "shore" waypoint so it doesn't tread water aimlessly between strategy passes.
+        if (!Nav.HasGoal && !_pendingGoalSet && bot.WaterLevel >= WaterLevelSwimming)
+            TryPushShoreWaypoint(bot);
+
+        OnStrategyTokenUsed?.Invoke(); // QC bot_strategytoken_taken = true (used this frame)
+    }
+
+    // Spend a strategy turn on repeats too, without changing the policy/GRU cadence.
+    private void RepeatStrategy(Player bot, float now)
+    {
+        if (StrategyTokenHeld && OwnerPopulation != null && !bot.IsDead && !bot.IsObserver && !IsFrozen(bot)
+            && Script is not { HasCommands: true } && DirectedGoalProvider is null && IntentOverride is null
+            && ScenarioDestinationProvider is null && MovementHold?.Invoke() != true)
+            RunStrategy(bot, now);
     }
 
     private static float Now => Api.Clock.Time;
@@ -367,7 +530,7 @@ public sealed partial class BotBrain
     /// role while that role is rating, it is a silent NO-OP: the post-pass stamp below clears
     /// <c>_strategyForced</c> and re-stamps the interval unconditionally whenever the pass ran. A role that
     /// wants a fast retry should simply rate nothing and clear its route — that hits the "no goal captured and
-    /// no route" arm, which re-arms in 2s.</para></summary>
+    /// no route" arm, which retries on the next token.</para></summary>
     public void ForceGoalRating() => _strategyForced = true;
 
     /// <summary>QC navigation_goalrating_timeout_expire(seconds): keep the current goal at most
@@ -389,8 +552,12 @@ public sealed partial class BotBrain
     /// </summary>
     public void BeginGoalRating(GoalRater rater)
     {
+        if (Neural?.Field is null) BotTracewalk.BeginRatingPhase(1);
         using (VortexArena.Common.Diagnostics.Prof.Sample("bot.seed")) // [profiling] entry-seed tracewalks + flood
-            _frameSeeds = rater.SeedRoute(Network, Bot.Origin);
+            _frameSeeds = rater.SeedRoute(Neural?.Field is null ? Network : null, Bot.Origin, Bot.OnGround);
+        if (Neural?.Field is null) BotTracewalk.BeginRatingPhase(2);
+        rater.BeginTravel(this);
+        LastRatingTime = Now;
         rater.Start();
         _ratingRan = true;
     }
@@ -442,6 +609,8 @@ public sealed partial class BotBrain
         {
             Nav.ClearRoute();
             bot.Enemy = null;
+            if (Locomotor is not null)
+                ResetForNewEpisode(Now);
             return;
         }
         MovementInput input = ThinkProduce(bot, dt);
@@ -456,15 +625,201 @@ public sealed partial class BotBrain
     /// (QC's CS(this).movement/buttons persist on the entity). Also writes the bot's own view angles onto the
     /// entity (bots steer by writing Angles; the server never clobbers a bot's aim from input).
     /// </summary>
+    internal static int ComputeNeuralCadenceTicks(float dt)
+    {
+        int ticks = (int)MathF.Round(Cvars.FloatOr("bot_neural_ticks_per_think", 0f));
+        if (ticks <= 0)
+        {
+            float hz = MathF.Max(1f, Cvars.FloatOr("bot_neural_hz", 16f));
+            float tickSec = dt > 1e-4f ? dt : Engine.Simulation.SimulationLoop.TicRate;
+            ticks = Math.Max(1, (int)MathF.Round(1f / (hz * tickSec)));
+        }
+        return ticks;
+    }
+
+    internal void SetNeuralStaggerSlot(int slot) => _neuralStaggerSlot = slot;
+
+    /// <summary>Reset the neural integer-tick cadence so the next think fires immediately (unstaggered) or on this bot's staggered tick lane.</summary>
+    internal void ResetNeuralCadence(float now = 0f, float dt = 0f)
+    {
+        if (_neuralStaggerSlot >= 0)
+        {
+            float tickSec = dt > 1e-4f ? dt : Engine.Simulation.SimulationLoop.TicRate;
+            int ticks = ComputeNeuralCadenceTicks(tickSec);
+            int curTick = tickSec > 1e-4f ? (int)MathF.Round(now / tickSec) : 0;
+            _neuralTicksUntilThink = ((_neuralStaggerSlot - curTick) % ticks + ticks) % ticks;
+        }
+        else
+        {
+            _neuralTicksUntilThink = 0;
+        }
+        _nextThink = 0f;
+    }
+
+    internal void ReseedForEpisode(int seed)
+    {
+        int s = seed == 0 ? 1 : seed;
+        _rng = new Random(s);
+        Aim.Reseed(s);
+        Nav.Reseed(s);
+    }
+
+    /// <summary>Resolved 3-axis difficulty profile (Tactics 1..3, Weapon Skill 1..5, Movement 1..5).</summary>
+    public BotDifficultyProfile Difficulty => BotDifficultyProfile.Resolve(Skill);
+
+    /// <summary>Reset per-life / per-episode brain and neural locomotor state (including GRU hidden state).</summary>
+    public void ResetForNewEpisode(float now, bool clearSuspension = true)
+    {
+        ResetNeuralCadence(now, Engine.Simulation.SimulationLoop.TicRate);
+        _builtRoute = null;
+        Array.Clear(_failed);
+        Unstuck.Clear();
+        _commitUntil = 0;
+        Bot.Enemy = null;
+        if (Bot.ViewAngles != Vector3.Zero)
+            Aim.ViewAngles = Bot.ViewAngles;
+        Aim.Reset(now);
+        ClearFrozenScenarioDecision();
+        _jumpTime = float.NegativeInfinity;
+        _chooseEnemyTime = 0f;
+        _chooseWeaponTime = 0f;
+        _stickEnemyTime = 0f;
+        _aimTime = 0f;
+        _neuralPrevThink = 0f;
+        _neuralWeaponCommitUntil = 0f;
+        _neuralBestRouteDist = float.MaxValue;
+        _neuralNoProgressSince = 0f;
+        _lastAttackTime = 0f;
+        ResetSettleGuardState();
+        LastInput = default;
+        if (clearSuspension)
+            NeuralSuspended = false;
+        Locomotor?.Reset(Bot, now);
+    }
+
+    /// <summary>
+    /// TRAINING / TEST ONLY. Deterministic per-tick controller for scripted non-learner bots (e.g. Wave 7 S9
+    /// combat dummies and S10 scripted defenders). Skips HavocBot/neural think throttling and locomotion.
+    /// </summary>
+    public Func<Player, float, float, MovementInput>? CustomController;
+
+    public bool IsJumpHeld(float now) => !Bot.IsDead && now < _jumpTime + 0.2f;
+
+    public bool IsWeaponCommitActive(float now) => now < _neuralWeaponCommitUntil;
+
     public MovementInput ThinkProduce(Player bot, float dt)
     {
         float now = Now;
+        bool isNeural = Locomotor is not null && Neural is { Ready: true };
 
-        // ---- think throttle (QC bot_think:62-75) ----
-        if (now < _nextThink)
+        // Finished eval/training agents (auto_reset=0) are suspended while waiting for peers so they do
+        // not keep advancing GRU hidden state or firing weapons after their episode ends.
+        if (NeuralSuspended)
         {
+            if (StrategyTokenHeld) OnStrategyTokenUsed?.Invoke();
+            return Emit(bot, Vector3.Zero, jump: false, crouch: false, attack: false, attack2: false, dt);
+        }
+
+        // Scripted scenario dummy / defender controller (Wave 7 S9/S10): runs directly without neural or
+        // HavocBot throttling so scripted crossing/chase/return-fire targets stay smooth and deterministic.
+        if (CustomController is not null)
+        {
+            if (StrategyTokenHeld) OnStrategyTokenUsed?.Invoke();
+            if (bot.IsDead)
+                return Emit(bot, Vector3.Zero, jump: bot.DeadState == DeadFlag.Dead, crouch: false,
+                    attack: false, attack2: false, dt);
+            MovementInput custom = CustomController(bot, dt, now);
+            Aim.ViewAngles = custom.ViewAngles;
+            return EmitInput(bot, custom, dt);
+        }
+
+        // ---- think throttle (QC bot_think:62-75; exact integer-tick cadence for neural) ----
+        // Bypass neural tick repeat when dead so the death path clears GRU hidden state and buttons immediately.
+        // Wave 7 F7: If an external system (DamageSystem aim shake, teleporter) perturbed bot.ViewAngles since
+        // the last Emit, adopt the perturbed view on throttled repeat ticks instead of overwriting it with the
+        // stale cached ViewAngles in PlayerPhysics.cs:289 — and re-project cached neural wishmove onto the
+        // shaken yaw so movement stays smooth while the camera disturbance persists until the next think.
+        if (isNeural && !bot.IsDead)
+        {
+            if (_neuralTicksUntilThink > 0)
+            {
+                RepeatStrategy(bot, now);
+                _neuralTicksUntilThink--;
+                MovementInput repeat = LastInput;
+                repeat.FrameTime = dt;
+                if (bot.Enemy is { IsFreed: false } curEnemy && !ShouldAttack(bot, curEnemy))
+                {
+                    bot.Enemy = null;
+                    repeat.ButtonAttack1 = false;
+                    repeat.ButtonAttack2 = false;
+                    LastInput = repeat;
+                }
+                if (bot.ViewAngles != Vector3.Zero && bot.ViewAngles != repeat.ViewAngles)
+                {
+                    repeat.ViewAngles = bot.ViewAngles;
+                    Aim.ViewAngles = bot.ViewAngles;
+                    if (!_settleGuardEngaged && Locomotor is not null)
+                        repeat.MoveValues = Locomotor.ProjectLastActionMove(bot.ViewAngles.Y, Nav.MaxSpeed);
+                    LastInput = repeat;
+                }
+                if (Locomotor is not null && (Locomotor.GazeOn || TraversalController.AnyEnabled))
+                {
+                    bool preserveMasked = _settleGuardEngaged
+                        || _settleRecenterActive
+                        || Locomotor.LastEarlyBrakeActive
+                        || LastControlMode == NeuralControlMode.SettledHold
+                        || (LastControlMode == NeuralControlMode.CombatTracking && IntentOverride is null);
+                    Locomotor.AdvanceRepeatTick(bot, Neural?.Field, dt, now, Nav.MaxSpeed, preserveMasked, ref repeat, Neural?.Features);
+                    if (Locomotor.WeaponGrade >= BotMovementGrade.Pro || Locomotor.AdvancedStage != 0)
+                        Locomotor.MovementWeapons.Tick(this, Neural?.Field, Locomotor.WeaponIntent, now, dt,
+                            Locomotor.WeaponGrade, Locomotor.AdvancedStage, ref repeat);
+                    if (Locomotor.GazeOn && LastControlMode == NeuralControlMode.CombatTracking && IntentOverride is null)
+                    {
+                        if (Locomotor.LiveGaze && bot.Enemy is { IsFreed: false, DeadState: DeadFlag.No } liveEnemy
+                            && ShouldAttack(bot, liveEnemy))
+                        {
+                            repeat.ViewAngles = AdvanceLiveCombatView(repeat.ViewAngles, dt, now, liveEnemy, updateFireButtons: true, ref repeat);
+                            if (!_settleGuardEngaged && !_settleRecenterActive && !Locomotor.LastEarlyBrakeActive)
+                                repeat.MoveValues = Locomotor.ProjectLastActionMove(repeat.ViewAngles.Y, Nav.MaxSpeed);
+                        }
+                        else
+                            repeat.ViewAngles = new(CombatPitch(bot, bot.Enemy, repeat.ViewAngles.X), repeat.ViewAngles.Y, 0f);
+                    }
+                    if (Locomotor.CancelFinalJump)
+                    {
+                        _jumpTime = float.NegativeInfinity;
+                        repeat.ButtonJump = false;
+                        LastInput = repeat;
+                    }
+                    if (Locomotor.GazeOn || TraversalController.ProStrafeEnabled)
+                    {
+                        Aim.ViewAngles = repeat.ViewAngles;
+                        bot.Angles = repeat.ViewAngles;
+                        bot.ViewAngles = repeat.ViewAngles;
+                        LastInput = repeat;
+                    }
+                }
+                return repeat;
+            }
+        }
+        else if (!isNeural && now < _nextThink)
+        {
+            RepeatStrategy(bot, now);
             MovementInput repeat = LastInput;
             repeat.FrameTime = dt;
+            if (bot.Enemy is { IsFreed: false } curEnemy && !ShouldAttack(bot, curEnemy))
+            {
+                bot.Enemy = null;
+                repeat.ButtonAttack1 = false;
+                repeat.ButtonAttack2 = false;
+                LastInput = repeat;
+            }
+            if (bot.ViewAngles != Vector3.Zero && bot.ViewAngles != repeat.ViewAngles)
+            {
+                repeat.ViewAngles = bot.ViewAngles;
+                Aim.ViewAngles = bot.ViewAngles;
+                LastInput = repeat;
+            }
             return repeat; // QC: early return leaves the persisted movement/buttons in force
         }
 
@@ -494,10 +849,13 @@ public sealed partial class BotBrain
         // trainer steps at. Letting `skill` set the rate would silently change what the network is, and
         // would make every training number an over- or under-estimate depending on the server's skill cvar.
         // See planning/neural-bots-2026-08-07.md.
-        if (Locomotor is not null && Neural is { Ready: true })
+        if (isNeural)
         {
-            float hz = MathF.Max(1f, Cvars.FloatOr("bot_neural_hz", 18f));
-            _nextThink = MathF.Max(now, _nextThink) + 1f / hz;
+            // Exact integer-tick cadence: eliminates 18 Hz vs 64 Hz floating-point phase drift so live play
+            // (64 Hz / 4 ticks = 16 Hz) and training (TicksPerStep = 4) stay in 1:1 lockstep.
+            int ticks = ComputeNeuralCadenceTicks(dt);
+            _neuralTicksUntilThink = ticks - 1;
+            _nextThink = now + ticks * dt;
         }
         // QC: SUPERBOT thinks at 0.005; others at bot_ai_thinkinterval * min(14/(skill+14), 1), floor 0.01.
         // (The per-bot bot_aiskill modifier rides on Skill here — the port folds bots.txt's "ai" column into it.)
@@ -526,10 +884,6 @@ public sealed partial class BotBrain
         bool jumpHeld = !bot.IsDead && now < _jumpTime + 0.2f; // QC bot_think:112
 
         // ---- dead / observer (QC bot_think:129-149 + havocbot_ai:113-119) ----
-        // QC havocbot_ai:103 sets bot_strategytoken_taken = true UNCONDITIONALLY when this bot holds the token,
-        // BEFORE the dead/frozen early return at :113. So a dead/observer token-holder must STILL consume the
-        // token here, or BotPopulation.RotateStrategyToken (gated on _tokenTaken) freezes it on the corpse and
-        // the whole population stops re-rating goals (observer = permanently) until this bot respawns.
         if (bot.IsObserver)
         {
             if (StrategyTokenHeld) OnStrategyTokenUsed?.Invoke();
@@ -546,8 +900,7 @@ public sealed partial class BotBrain
         // DeadState == No and Health 1, so without this it fell through to the full think: every frozen bot
         // burned a token hold on a complete goal-rating flood it cannot act on (in a 5v5 with 8 frozen, the
         // two live bots re-planned ~5x less often than Base), and its role timeout kept expiring so it thawed
-        // into a randomly re-rolled role. Consume the token like the dead branch — otherwise rotation stalls
-        // on the frozen bot and the population stops re-rating entirely.
+        // into a randomly re-rolled role.
         if (IsFrozen(bot))
         {
             if (StrategyTokenHeld) OnStrategyTokenUsed?.Invoke();
@@ -557,12 +910,18 @@ public sealed partial class BotBrain
         {
             if (StrategyTokenHeld) OnStrategyTokenUsed?.Invoke();
             Nav.ClearRoute();
+            Unstuck.Clear();
+            Array.Clear(_failed);
             _pendingGoalSet = false; // a captured-but-unbuilt route died with the bot (re-rated after respawn)
             bot.Enemy = null;
             _strategyForced = true; // QC navigation_goalrating_timeout_force while dead
             // QC havocbot_role_ast_offense/defense: clears havocbot_attack_time on death so the bot doesn't
             // remain committed to an assault push after respawning.
             AssaultAttackTime = 0f;
+            // Zero per-life neural latches and GRU hidden state immediately on death (without disturbing
+            // classic HavocBot's _nextThink throttle when no neural locomotor is attached).
+            if (Locomotor is not null)
+                ResetForNewEpisode(now, clearSuspension: false);
             // QC: jump must be RELEASED for a frame (DEAD_DYING) so PlayerThink sees the keydown edge, then
             // PRESSED while DEAD_DEAD — that's how a bot asks to respawn through the same DEAD_* machine.
             bool jump = bot.DeadState == DeadFlag.Dead;
@@ -577,6 +936,23 @@ public sealed partial class BotBrain
         // the host-owned HERE marker; movement still goes through the selected classic/neural locomotor.
         if (DirectedGoalProvider is not null)
             return DirectedThinkProduce(bot, dt, now, jumpHeld);
+
+        // Training / eval override (O1): the environment supplies the complete MoveIntent directly, so skip
+        // all classic HavocBot tactician work (Nav.SetGoal, ChooseEnemy, ChooseWeapon, Unstuck, Role/SeedRoute).
+        if (IntentOverride is not null && isNeural)
+        {
+            if (StrategyTokenHeld) OnStrategyTokenUsed?.Invoke();
+            return NeuralThinkProduce(bot, dt, now, jumpHeld);
+        }
+
+        // Wave 7 frozen authoritative scenario decision: ChooseEnemy, ChooseWeapon, and MoveIntent were
+        // already computed and frozen BEFORE the observation was written to Python/external policy, so
+        // consume that exact decision once without re-running targeting/weapon selection.
+        if (_hasFrozenScenarioDecision && ScenarioDestinationProvider is not null && isNeural)
+        {
+            if (StrategyTokenHeld) OnStrategyTokenUsed?.Invoke();
+            return NeuralThinkProduce(bot, dt, now, jumpHeld);
+        }
 
         // 0) deferred ROUTE BUILD from the last token frame's rating (see the _pendingSeeds field doc): runs
         // before steering so the fresh route applies this think. The IsFreed guard covers a goal item picked
@@ -595,110 +971,47 @@ public sealed partial class BotBrain
             // QC navigation_goalrating_timeout_expire(2) idiom: a pass whose route build produced NO goal
             // retries SOON — on the timer, never per-think.
             if (!Nav.HasGoal)
-                _strategyTime = now + 2f;
+                ForceGoalRating();
         }
 
         // 1) target selection (throttled; SUPERBOT reacts fast)
         using (VortexArena.Common.Diagnostics.Prof.Sample("bot.enemy")) // [profiling] enemy scan + vis traces
             ChooseEnemy(now);
 
-        // 1b) weapon selection: pick the best owned weapon for the enemy's range (QC havocbot_chooseweapon).
-        if (now >= _chooseWeaponTime)
+        // 1b) weapon selection: resolve combat priority BEFORE weapon selection (Wave 7 F6).
+        // When a valid combat target is acquired, immediately preempt any active movement-weapon commit and
+        // reconsider the combat weapon on this same think rather than letting a stale commit hold the wrong gun.
+        bool combatWeaponClaim = false;
+        if (isNeural && bot.Enemy is { IsFreed: false } combatTarget && ShouldAttack(bot, combatTarget))
         {
-            _chooseWeaponTime = now + ChooseWeaponIntervalLive;
+            combatWeaponClaim = ExpertAimOwnershipEnabled || HasClearCombatLine(combatTarget);
+            if (combatWeaponClaim && _neuralWeaponCommitUntil > now)
+            {
+                _neuralWeaponCommitUntil = 0f;
+                _chooseWeaponTime = 0f;
+            }
+        }
+
+        if (now >= _chooseWeaponTime && (!isNeural || combatWeaponClaim || now >= _neuralWeaponCommitUntil))
+        {
+            _chooseWeaponTime = now + EffectiveChooseWeaponInterval();
             ChooseWeapon(bot.Enemy);
         }
 
-        // 2) strategy (QC havocbot_ai:52-104): ONLY the strategy-token holder may run its role — one goal
-        // search per server frame across all bots. The ROLE runs on EVERY token hold (QC havocbot_ai:64 calls
-        // this.havocbot_role(this) each token frame) so role state machines (CTF carrier/retriever/escort,
-        // FT offense/freeing, KH, …) react at token cadence; the role itself decides whether to RE-RATE goals
-        // via the goal-rating timeout (QC navigation_goalrating_timeout inside each role → GoalRatingTimedOut
-        // here). [parity 2026-07-11: the old pass ran the WHOLE role on the 7s clock, so objective role
-        // switches — "I just grabbed the flag", "our flag was stolen" — lagged by up to a full interval.]
-        // 1c) QC bot_think:150-151 — a STUCK bot runs navigation_unstuck INSTEAD of its role, every think, until
-        // it finds somewhere it can actually walk to. This is Base's only escape from "nothing rates", and
-        // without it every other rating defect terminates in a bot standing still forever.
-        if (Unstuck.IsStuck)
+        // Scenario-driven training/eval hook (Wave 7 S9-S12): runs the REAL expert targeting, weapon
+        // selection, aiming, firing, and settle-guard pipeline above and inside NeuralThinkProduce, while
+        // bypassing HavocBot waypoint/role strategy rating because the scenario provides the destination.
+        if (ScenarioDestinationProvider is not null && isNeural)
         {
-            using (VortexArena.Common.Diagnostics.Prof.Sample("bot.unstuck"))
-                Unstuck.Think(bot, Network, Nav);
-            // CONSUME THE TOKEN, for exactly the reason the observer/frozen/dead branches above do. QC
-            // havocbot_ai:103 sets bot_strategytoken_taken = true UNCONDITIONALLY when this bot holds the
-            // token; this port defers it to the end of the strategy block, and that block is skipped while
-            // AI_STATUS_STUCK is set (the short-circuit below). So a STUCK token-holder used to consume
-            // nothing: _tokenTaken stayed false, RotateStrategyToken never rotated, and the WHOLE population
-            // stopped re-rating goals until that one bot unwedged itself. Every other bot kept whatever goal
-            // it had — or none — and simply stood there.
-            //
-            // That is the second half of the flaky BotLiveLoopTests "bot 1 did not move": the first half was
-            // BotUnstuck holding the scan token across Clear(). Fixing only that took the failure from ~1 in 3
-            // to ~1 in 10, because this one starves the population independently.
             if (StrategyTokenHeld) OnStrategyTokenUsed?.Invoke();
+            return NeuralThinkProduce(bot, dt, now, jumpHeld);
         }
 
-        // QC navigation_goalrating_start/_end short-circuit entirely while AI_STATUS_STUCK is set
-        // (navigation.qc:1833, :1848), so the role does not run and cannot re-raise the flag it is escaping.
-        if (StrategyTokenHeld && !Unstuck.IsStuck)
-        {
-            using var _stratScope = VortexArena.Common.Diagnostics.Prof.Sample("bot.strategy"); // [profiling] flood + role rating
-            _ratingRan = false;
-            _frameSeeds = null;
-            // QC .ignoregoal / .ignoregoaltime: hand them to the rater so the ignored goal is skipped as a
-            // CANDIDATE during the pass (roles.qc:140) instead of blanking the pass winner afterwards.
-            _rater.IgnoreGoal = _ignoreGoal;
-            _rater.IgnoreGoalUntil = _ignoreGoalTime;
-            using (VortexArena.Common.Diagnostics.Prof.Sample("bot.rate")) // [profiling] role state machine + goal-rating loop
-                Role(this, _rater);
-            if (_ratingRan)
-            {
-                bool captured = false;
-                if (_rater.HasGoal)
-                {
-                    // Capture the rating + seed snapshot; the route build runs at the NEXT think (block 0).
-                    _pendingGoal = _rater.Best;
-                    _pendingGoalSet = true;
-                    captured = true;
-                    _pendingSeeds.Clear();
-                    if (_frameSeeds is not null)
-                        for (int i = 0; i < _frameSeeds.Count; i++)
-                            _pendingSeeds.Add(_frameSeeds[i]);
-                }
-                // QC navigation_goalrating_timeout_set (navigation.qc:20-26): a MOVABLE goal (a player — enemy,
-                // flag/ball/key carrier) re-rates on the shorter movingtarget interval; static goals on the
-                // full interval. Stamped AFTER the rating pass, exactly like the QC roles do.
-                _strategyForced = false;
-                _strategyTime = now + (captured && IsMovableGoal(_pendingGoal.Target)
-                    ? Cvars.FloatOr("bot_ai_strategyinterval_movingtarget", 5.5f)
-                    : Cvars.FloatOr("bot_ai_strategyinterval", 7f));
-                // QC navigation_goalrating_timeout_expire(2) idiom: a pass that produced nothing to build (no
-                // rated goal, or the winner is currently ignored and no route stands) retries SOON — on the
-                // timer, never per-think (the roles gate on GoalRatingTimedOut). A captured pass re-checks
-                // after its route build.
-                if (!captured && !Nav.HasGoal)
-                {
-                    _strategyTime = now + 2f;
-                    // QC navigation_goalrating_end (navigation.qc:1861-1867): a pass with no goal ENTITY raises
-                    // AI_STATUS_STUCK, handing the bot to navigation_unstuck above. Without this the bot just
-                    // re-rates from the same spot every 2 s and fails identically, forever.
-                    Unstuck.NoteRatingProducedNothing();
-                }
-                else if (captured)
-                {
-                    Unstuck.Clear();
-                }
-            }
-
-            // QC havocbot_ai:68-100: a SWIMMING bot with no goal (and none pending from this pass) pushes the
-            // closest "shore" waypoint so it doesn't tread water aimlessly between strategy passes.
-            if (!Nav.HasGoal && !_pendingGoalSet && bot.WaterLevel >= WaterLevelSwimming)
-                TryPushShoreWaypoint(bot);
-
-            OnStrategyTokenUsed?.Invoke(); // QC bot_strategytoken_taken = true (used this frame)
-        }
+        RunStrategy(bot, now);
 
         // stale goal: the target entity was freed (QC havocbot_ai:106-111).
-        if (Nav.GoalEntity is { IsFreed: true })
+        if (Nav.GoalEntity is { IsFreed: true } or Player { IsDead: true }
+            || (!_timingPickup && Nav.GoalEntity is { Solid: Solid.Not } item && (item.Flags & EntFlags.Item) != 0))
         {
             Nav.ClearRoute();
             _strategyForced = true;
@@ -730,10 +1043,7 @@ public sealed partial class BotBrain
         // reachable from here" case is navigation_unstuck's job — see Unstuck above; this watchdog only handles
         // "this particular route stopped working".)
         if (Nav.HasGoal && Nav.CheckGoalProgress(bot, now))
-        {
-            Nav.ClearRoute();
-            _strategyForced = true;
-        }
+            RejectCurrentGoal(now);
 
         // 3b-ii) QC havocbot_ai:875-879 + navigation_goalrating_timeout_force: running the goal stack dry means
         // the bot has arrived and needs somewhere new to go. Force the re-rate rather than letting it idle out
@@ -842,7 +1152,7 @@ public sealed partial class BotBrain
             _aimTime = now + AimInterval;
 
         var enemy = bot.Enemy;
-        if (enemy is { IsFreed: false })
+        if (enemy is { IsFreed: false } && ShouldAttack(bot, enemy))
         {
             wantAttack = AimAndDecideFire(enemy, dt, now);
             // QC per-weapon wr_aim: some weapons route the bot's shot onto the SECONDARY fire by range (e.g. the
@@ -865,7 +1175,7 @@ public sealed partial class BotBrain
             // this frame, a skill >= 2 bot may remote-detonate its in-flight rockets when the predicted splash
             // damage favours it. This runs independently of the primary-fire decision and, when it fires the
             // secondary, suppresses the primary ("don't fire a new shot at the same time", devastator.qc:447-449).
-            if (ChosenWeapon is { } dw
+            if (ChosenWeapon is { SupportsBotDetonate: true } dw
                 && dw.BotWantsDetonate(bot, new WeaponSlot(0), Skill, Players(), ShouldAttackDelegate))
             {
                 wantAttack = false;
@@ -1077,25 +1387,53 @@ public sealed partial class BotBrain
     /// </summary>
     private bool AimAndDecideFire(Entity enemy, float dt, float now)
     {
-        var enemyCenter = (enemy.AbsMin != enemy.AbsMax)
+        BotWeaponTuning wt = Difficulty.WeaponTuning;
+        bool useGradedTrack = BotDifficultyProfile.HasExplicitWeaponOverride || Skill >= 8.5f;
+
+        Vector3 enemyCenter = (enemy.AbsMin != enemy.AbsMax)
             ? (enemy.AbsMin + enemy.AbsMax) * 0.5f
             : enemy.Origin + enemy.ViewOfs;
+        Vector3 aimPoint = enemyCenter;
+        if (useGradedTrack && wt.SplashAtFeet && ChosenWeapon is { } cw
+            && (cw.SpawnFlags & WeaponFlags.TypeSplash) != 0 && (enemy.Flags & EntFlags.OnGround) != 0)
+        {
+            float distSq = Vector3.DistanceSquared(enemy.Origin, Bot.Origin);
+            if (distSq <= 750f * 750f && distSq >= 110f * 110f)
+                aimPoint = new Vector3(enemyCenter.X, enemyCenter.Y, enemy.Origin.Z - 18f);
+        }
 
         float shotSpeed = CurrentShotSpeed();
-        Vector3 lead = Aim.ShotLead(enemyCenter, enemy.Velocity, shotSpeed);
+        Vector3 lead = useGradedTrack
+            ? Aim.IterativeShotLead(aimPoint, enemy.Velocity, shotSpeed, wt.LeadFactor, wt.IterativeLead)
+            : Aim.ShotLead(enemyCenter, enemy.Velocity, shotSpeed);
         Vector3 dir = lead - Aim.ShotOrigin;
 
         // Lobbed weapons (mortar/nade): arc the shot up to account for gravity drop over the flight time
-        // (QC findtrajectorywithleading). Adds the vertical compensation onto the straight-line lead dir.
+        // (QC findtrajectorywithleading), subtracting Mortar's inherent upward launch velocity (SpeedUp).
         if (shotSpeed > 0f && CurrentWeaponIsLobbed())
-            dir = Aim.BallisticArc(lead, shotSpeed, ProjectileGravity());
+            dir = Aim.BallisticArc(lead, shotSpeed, ProjectileGravity(), CurrentWeaponLaunchUpSpeed());
 
         // QC wr_aim's shot_accurate argument: a per-weapon LITERAL, not an inference from hitscan-ness. The
         // weapon base returns true (the majority); Shotgun/OkShotgun/Minelayer/Fireball/Seeker override to
         // false and the Devastator computes it. See Weapon.BotAimAccurate and F4 in the parity report.
         bool accurate = ChosenWeapon?.BotAimAccurate() ?? true;
-        float maxDev = Aim.MaxFireDeviation(lead, Skill, accurate);
-        Aim.AimAt(dir, Bot.Origin, Skill, dt, now, maxDev, hasEnemy: true);
+        float effSkill = useGradedTrack ? EffectiveWeaponSkill() : Skill;
+        float maxDev = Aim.MaxFireDeviation(lead, effSkill, accurate);
+        if (useGradedTrack)
+        {
+            if (!ReferenceEquals(_combatTrackedEnemy, enemy))
+            {
+                _combatTrackedEnemy = enemy;
+                _combatTargetAcquiredTime = now;
+            }
+            Aim.AdvanceCombatTrack(
+                dir, Bot.Origin, in wt, effSkill, dt, now, maxDev,
+                ref _combatYawRate, ref _combatPitchRate, _combatTargetAcquiredTime, enemy);
+        }
+        else
+        {
+            Aim.AimAt(dir, Bot.Origin, Skill, dt, now, maxDev, hasEnemy: true);
+        }
 
         // QC bot_aim runs the LOS traceline only on the NON-ballistic arm (aim.qc:395-402 sits in the `else` of
         // the applygravity branch): a lobbed shot is meant to arc over the cover between bot and target, so
@@ -1278,22 +1616,25 @@ public sealed partial class BotBrain
         // opposite — and because _lastAttackTime is restamped on every firing think, the early return also
         // disabled range-based weapon selection for the whole engagement whenever the held weapon was
         // TypeSplash (which includes Blaster, the spawn weapon). See planning/bot-ai-parity-2026-08-03.md F2.
-        if (enemy is not null && Now - _lastComboTime < 1f)
-            return; // QC: "Do not change weapon during the next second after a combo"
+        BotWeaponTuning wt = Difficulty.WeaponTuning;
+        float effSkill = EffectiveWeaponSkill();
+        bool heldUsable = ChosenWeapon is not null && Inventory.ClientHasWeapon(Bot, ChosenWeapon, andAmmo: true, complain: false);
+        if (enemy is not null && heldUsable && Now - _lastComboTime < wt.ComboLockoutSec)
+            return; // Do not flap weapons immediately after a combo switch (unless current weapon ran dry!)
 
         bool combo = false;
+        bool allowCombo = BotDifficultyProfile.HasExplicitWeaponOverride ? wt.SmartCombos : (wt.SmartCombos || Skill >= 5f);
         if (enemy is not null && ChosenWeapon is { } held && Cvars.Bool("bot_ai_weapon_combo")
-            && ReferenceEquals(held, LastFiredWeapon))
+            && ReferenceEquals(held, LastFiredWeapon) && allowCombo)
         {
             // QC: af = ATTACK_FINISHED(this, weaponentity); combo when it reaches past the skill-scaled
             // threshold, i.e. the held weapon is mid-refire for long enough that a second gun is worth it.
             float af = Bot.WeaponState(new WeaponSlot(0)).AttackFinished;
-            float ct = Cvars.FloatOr("bot_ai_weapon_combo_threshold", 0.4f);
-            float comboTime = Now + ct * (4f - 0.3f * (Skill + Bot.BotWeaponSkill));
+            float ct = Cvars.FloatOr("bot_ai_weapon_combo_threshold", 0.4f) * wt.ComboThresholdScale;
+            float comboTime = Now + ct * MathF.Max(0.25f, 4f - 0.3f * (effSkill + Bot.BotWeaponSkill));
             if (af > comboTime)
             {
                 combo = true;
-                _lastComboTime = Now;
             }
         }
 
@@ -1315,17 +1656,121 @@ public sealed partial class BotBrain
                 : "bot_ai_custom_weapon_priority_mid");
         }
 
-        // QC havocbot_chooseweapon: first owned weapon WITH AMMO in the band's priority list, skipping the
-        // combo weapon and anything mid-reload; fall back to the old type-bucket / any-owned pick if the bot
-        // owns none of the listed weapons (defensive — non-stock lists).
-        Weapon? best = PickFromPriority(distBand, combo) ?? PickOwned(false, false);
+        // Grade 3..5 Weapon Skill: scenario-aware weapon scoring (airborne vs grounded splash, low-HP
+        // hitscan finishers, self-damage safety, fast combos, and ammo awareness). Grade 1..2: stock list.
+        // If a combo pass finds no real secondary combat weapon (e.g. only Blaster remains while primary
+        // still has ammo), fall back to the non-combo pick so bots keep their primary rather than comboing
+        // into low-DPS Blaster at range.
+        Weapon? best = (enemy is not null && wt.ScenarioScoring)
+            ? (PickScenarioWeapon(distBand, enemy, in wt, combo)
+                ?? (combo ? PickScenarioWeapon(distBand, enemy, in wt, combo: false) : null)
+                ?? PickFromPriority(distBand, combo)
+                ?? (combo ? PickFromPriority(distBand, combo: false) : null)
+                ?? PickOwned(false, false))
+            : (PickFromPriority(distBand, combo)
+                ?? (combo ? PickFromPriority(distBand, combo: false) : null)
+                ?? PickOwned(false, false));
 
         if (best is not null)
         {
+            bool switched = !ReferenceEquals(best, ChosenWeapon);
             ChosenWeapon = best;
             if (Bot.OwnedWeaponSet.Has(best))
                 Inventory.SwitchWeapon(Bot, best);
+            if (combo && switched)
+                _lastComboTime = Now;
         }
+    }
+
+    private Weapon? PickScenarioWeapon(string distBand, Entity enemy, in BotWeaponTuning wt, bool combo)
+    {
+        if (_priorityListGeneration != GameRegistries.ResetGeneration)
+        {
+            _priorityListCache.Clear();
+            _priorityListGeneration = GameRegistries.ResetGeneration;
+        }
+        string list = Api.Cvars.GetString(distBand);
+        if (string.IsNullOrWhiteSpace(list)) return null;
+        if (!_priorityListCache.TryGetValue(distBand, out var cached) || !string.Equals(cached.Raw, list, StringComparison.Ordinal))
+        {
+            string[] tokens = list.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+            var resolved = new List<Weapon>(tokens.Length);
+            for (int i = 0; i < tokens.Length; i++)
+                if (Weapons.ByName(tokens[i]) is { } found)
+                    resolved.Add(found);
+            cached = (list, resolved.ToArray());
+            _priorityListCache[distBand] = cached;
+        }
+
+        Weapon[] arr = cached.Weapons;
+        float dist = (enemy.Origin - Bot.Origin).Length();
+        // Require genuine mid-air flight (vertical motion or elevation above the bot) rather than a bare
+        // !OnGround flag from a tiny step-off or synthetic level test target.
+        bool enemyAirborne = (enemy.Flags & EntFlags.OnGround) == 0
+            && (MathF.Abs(enemy.Velocity.Z) > 40f || (enemy.Origin.Z - Bot.Origin.Z) > 48f);
+        bool lowHpEnemy = enemy.Health is > 0f and <= 35f;
+        float myStack = Bot.Health + Bot.GetResource(ResourceType.Armor);
+        bool tightCloseSelfRisk = dist < 155f && myStack < 85f;
+        var slot = new WeaponSlot(0);
+        var ws = Bot.WeaponState(slot);
+
+        Weapon? best = null;
+        float bestScore = float.NegativeInfinity;
+        for (int i = 0; i < arr.Length; i++)
+        {
+            Weapon w = arr[i];
+            if (!Inventory.ClientHasWeapon(Bot, w, andAmmo: true, complain: false)) continue;
+            bool isBlaster = string.Equals(w.NetName, "blaster", StringComparison.OrdinalIgnoreCase);
+            if (combo && (ReferenceEquals(w, ChosenWeapon) || isBlaster)) continue;
+            if (wt.TrackAmmoAndReload && ChooseWeaponCheckReload(w)) continue;
+
+            // Preserve priority-list rank as the baseline so server custom weapon lists remain respected.
+            float score = 100f - i * 4.5f;
+            bool isHitscan = (w.SpawnFlags & WeaponFlags.TypeHitscan) != 0;
+            bool isSplash = (w.SpawnFlags & WeaponFlags.TypeSplash) != 0;
+            bool isExplosiveSelfRisk = isSplash && !isBlaster;
+
+            if (enemyAirborne)
+            {
+                if (isHitscan) score += 26f;
+                else if (isExplosiveSelfRisk && dist > 160f) score -= 32f;
+            }
+            else if (isExplosiveSelfRisk && dist is >= 170f and <= 680f)
+            {
+                score += 22f; // grounded close/mid target -> splash at feet excels
+            }
+
+            if (tightCloseSelfRisk)
+            {
+                if (isExplosiveSelfRisk) score -= 75f;
+                else if (isHitscan || isBlaster) score += 18f;
+            }
+
+            if (lowHpEnemy && isHitscan)
+                score += 28f; // instant hitscan finisher on weak opponent
+
+            // Prefer immediate fire-ready follow-up on high-skill combos.
+            if (combo && wt.SmartCombos && isHitscan)
+                score += 14f;
+
+            // Ammo-reserve awareness: slightly deprioritize nearly dry clip/reserve unless finishing.
+            if (wt.TrackAmmoAndReload && !Bot.UnlimitedAmmo && w.AmmoType != ResourceType.None)
+            {
+                float reserve = Bot.GetResource(w.AmmoType);
+                float cap = Resources.GetResourceLimit(Bot, w.AmmoType);
+                if (cap > 0f && reserve / cap < 0.12f && !lowHpEnemy)
+                    score -= 10f;
+                if ((w.SpawnFlags & WeaponFlags.Reloadable) != 0 && Weapon.GetWeaponLoad(ws, w.RegistryId) == 1 && !lowHpEnemy)
+                    score -= 6f;
+            }
+
+            if (score > bestScore)
+            {
+                bestScore = score;
+                best = w;
+            }
+        }
+        return best;
     }
 
     /// <summary>
@@ -1336,7 +1781,10 @@ public sealed partial class BotBrain
     /// </summary>
     private bool ChooseWeaponCheckReload(Weapon w)
     {
-        if (Skill < 5f) return false;
+        bool checkReload = BotDifficultyProfile.HasExplicitWeaponOverride
+            ? Difficulty.WeaponTuning.TrackAmmoAndReload
+            : (Difficulty.WeaponTuning.TrackAmmoAndReload || Skill >= 5f);
+        if (!checkReload) return false;
 
         var st = Bot.WeaponState(new WeaponSlot(0));
         if (Weapon.GetWeaponLoad(st, w.RegistryId) >= 0)
@@ -1368,7 +1816,11 @@ public sealed partial class BotBrain
     /// </summary>
     private void IdleReload(Player bot, float now)
     {
-        if (Skill < 2f) return; // bots below this skill never reload on purpose (QC skill >= 2 gate)
+        BotWeaponTuning wt = Difficulty.WeaponTuning;
+        bool allowIdleReload = BotDifficultyProfile.HasExplicitWeaponOverride
+            ? wt.TrackAmmoAndReload
+            : (wt.TrackAmmoAndReload || Skill >= 2f);
+        if (!allowIdleReload) return; // Grade 1 Novice bots never reload proactively
 
         var slot = new WeaponSlot(0);
         var st = bot.WeaponState(slot);
@@ -1410,12 +1862,18 @@ public sealed partial class BotBrain
     /// weapons are owned (the caller then falls back to any owned weapon).
     /// </summary>
     private static readonly Dictionary<string, (string Raw, Weapon[] Weapons)> _priorityListCache = new(StringComparer.Ordinal);
+    private static int _priorityListGeneration = -1;
     private static string? _cachedDistRaw;
     private static float _cachedDistClose, _cachedDistFar;
     private static bool _cachedDistValid;
 
     private Weapon? PickFromPriority(string cvarName, bool combo = false)
     {
+        if (_priorityListGeneration != GameRegistries.ResetGeneration)
+        {
+            _priorityListCache.Clear();
+            _priorityListGeneration = GameRegistries.ResetGeneration;
+        }
         string list = Api.Cvars.GetString(cvarName);
         if (string.IsNullOrWhiteSpace(list)) return null;
         if (!_priorityListCache.TryGetValue(cvarName, out var cached) || !string.Equals(cached.Raw, list, StringComparison.Ordinal))
@@ -1433,7 +1891,9 @@ public sealed partial class BotBrain
         {
             Weapon w = arr[i];
             if (!Inventory.ClientHasWeapon(Bot, w, andAmmo: true, complain: false)) continue;
-            if ((combo && ReferenceEquals(w, ChosenWeapon)) || ChooseWeaponCheckReload(w)) continue;
+            if ((combo && (ReferenceEquals(w, ChosenWeapon)
+                    || string.Equals(w.NetName, "blaster", StringComparison.OrdinalIgnoreCase)))
+                || ChooseWeaponCheckReload(w)) continue;
             return w; // first eligible in priority order wins (QC's ordered list scan)
         }
         return null;
@@ -1446,17 +1906,20 @@ public sealed partial class BotBrain
     /// </summary>
     private Weapon? PickRotating(float secsPerWeapon)
     {
+        IReadOnlyList<Weapon> all = Weapons.All;
+        int n = all.Count;
         int count = 0;
-        foreach (Weapon w in Weapons.All)
-            if (Bot.OwnedWeaponSet.Has(w))
+        for (int i = 0; i < n; i++)
+            if (Bot.OwnedWeaponSet.Has(all[i]))
                 count++;
         if (count == 0)
             return null;
         // Bot entity slots are NEGATIVE (server-assigned), so take the magnitude for the phase — the modulo
         // must see only non-negative terms or it returns a negative index and the pick silently misses.
         int idx = ((int)(Now / secsPerWeapon) + System.Math.Abs(Bot.Index)) % count;
-        foreach (Weapon w in Weapons.All)
+        for (int i = 0; i < n; i++)
         {
+            Weapon w = all[i];
             if (!Bot.OwnedWeaponSet.Has(w))
                 continue;
             if (idx-- == 0)
@@ -1621,28 +2084,47 @@ public sealed partial class BotBrain
 
         if (now < _chooseEnemyTime)
             return;
-        _chooseEnemyTime = now + (superbot ? 0.1f : EnemyDetectionIntervalLive);
+        BotWeaponGrade wg = Difficulty.Weapon;
+        bool useGradedDetect = !IsTrainingOrBench || BotDifficultyProfile.HasExplicitWeaponOverride;
+        float detectInterval = (superbot && !BotDifficultyProfile.HasExplicitWeaponOverride) ? 0.08f
+            : useGradedDetect ? wg switch
+            {
+                BotWeaponGrade.Aimbot => MathF.Min(EnemyDetectionIntervalLive, 0.08f),
+                BotWeaponGrade.Expert => MathF.Min(EnemyDetectionIntervalLive, 0.20f),
+                BotWeaponGrade.Skilled => MathF.Min(EnemyDetectionIntervalLive, 0.45f),
+                BotWeaponGrade.Casual => MathF.Min(EnemyDetectionIntervalLive, 0.90f),
+                _ => EnemyDetectionIntervalLive,
+            }
+            : EnemyDetectionIntervalLive;
+        _chooseEnemyTime = now + detectInterval;
+        bool smartTargetPriority = (superbot && !BotDifficultyProfile.HasExplicitWeaponOverride)
+            || (useGradedDetect && wg >= BotWeaponGrade.Expert);
 
         Vector3 eye = Bot.Origin + Aim.ViewOffset;
         Entity? best = null;
-        // QC: non-SUPERBOT rates by squared distance (nearest wins); SUPERBOT by bound(50,hp+armor,250)*dist
-        // (prefer the weak/close kill) — a LOWER rating is better in both, so the radius² seeds the ceiling.
-        float bestRating = EnemyDetectionRadiusLive * EnemyDetectionRadiusLive;
+        float maxDist2 = EnemyDetectionRadiusLive * EnemyDetectionRadiusLive;
+        // Initialize bestRating to PositiveInfinity (NOT maxDist2!) so weighted Expert/Aimbot ratings
+        // (bound(50,hp+armor,250) * d^2) never clip visible targets beyond 632..1000 qu!
+        float bestRating = float.PositiveInfinity;
 
         void Consider(Entity e)
         {
             if (!ShouldAttack(Bot, e)) return;
             var center = (e.AbsMin != e.AbsMax) ? (e.AbsMin + e.AbsMax) * 0.5f : e.Origin + e.ViewOfs;
             float d2 = (center - eye).LengthSquared();
+            if (d2 > maxDist2) return;
 
-            // QC SUPERBOT target rating: account for the target's health+armor so a skilled bot prefers
-            // finishing a weak/close enemy over a healthy/far one (havocbot_chooseenemy:1409-1426).
             float rating = d2;
-            if (superbot)
+            if (smartTargetPriority)
             {
                 float hp = e.Health + e.GetResource(ResourceType.Armor);
                 rating = QMath.Bound(50f, hp, 250f) * d2;
             }
+            // Incumbent target hysteresis: avoid ping-ponging 12x/sec between similarly-distant
+            // targets in crowded fights (eliminates robotic spin-whipping while still switching
+            // immediately if current dies, breaks LOS, or a much closer/weaker threat appears).
+            if (ReferenceEquals(e, current))
+                rating *= 0.45f;
             if (rating >= bestRating) return;
 
             // PVS pre-filter (QC checkpvs): a target in a non-visible cluster can't possibly be seen, so skip

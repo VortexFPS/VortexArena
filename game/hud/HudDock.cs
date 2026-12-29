@@ -1,5 +1,7 @@
 using Godot;
+using VortexArena.Engine.Hud;
 using VortexArena.Game.Menu;   // MenuState.Cvars — the shared menu/console store
+using NVec3 = System.Numerics.Vector3;
 
 namespace VortexArena.Game.Hud;
 
@@ -27,16 +29,22 @@ public partial class HudDock : Control
     /// not on a team. When set and <c>hud_dock_color_team</c> is on, the dock is tinted by it.</summary>
     public Color? TeamColor { get; set; }
 
-    /// <summary>QC <c>Team_ColorRGB</c> / <c>myteamcolors</c>: the standard team tint (1=red, 2=blue, 3=yellow,
-    /// 4=pink), matching the values the menu/scoreboard use. Anything else falls back to white (no tint).</summary>
-    public static Color TeamRgb(int team) => team switch
+    /// <summary>Resolve a canonical <see cref="VortexArena.Common.Gameplay.Teams"/> id (Red=4, Blue=13,
+    /// Yellow=12, Pink=9) to Xonotic's HUD <c>myteamcolors</c>. Returns <c>false</c> for neutral/spectator.</summary>
+    public static bool TryTeamRgb(int team, out Color color)
     {
-        1 => new Color(1f, 0.0625f, 0.0625f),
-        2 => new Color(0.0625f, 0.0625f, 1f),
-        3 => new Color(1f, 1f, 0.0625f),
-        4 => new Color(1f, 0.0625f, 1f),
-        _ => new Color(1f, 1f, 1f),
-    };
+        if (HudTeamColor.TryTeamRgb(team, out NVec3 rgb))
+        {
+            color = new Color(rgb.X, rgb.Y, rgb.Z);
+            return true;
+        }
+        color = new Color(1f, 1f, 1f);
+        return false;
+    }
+
+    /// <summary>QC <c>myteamcolors</c> (<c>colormapPaletteColor(myteam, true)</c>) for canonical team IDs
+    /// (Red=4, Blue=13, Yellow=12, Pink=9). Anything else falls back to white.</summary>
+    public static Color TeamRgb(int team) => TryTeamRgb(team, out Color c) ? c : new Color(1f, 1f, 1f);
 
     public override void _Ready()
     {
@@ -125,21 +133,14 @@ public partial class HudDock : Control
         if (!(vp.X > 0f) || !(vp.Y > 0f))
             return;
 
-        // QC color resolution: team color when teamplay + hud_dock_color_team, else hud_dock_color rgb.
+        // QC color resolution: team color when teamplay + hud_dock_color_team, else hud_dock_color rgb/literal.
         float teamFactor = MenuState.Cvars.GetFloat("hud_dock_color_team");
-        Color tint;
-        if (TeamColor is { } tc && teamFactor != 0f)
-            tint = new Color(tc.R * teamFactor, tc.G * teamFactor, tc.B * teamFactor, 1f);
-        else
-        {
-            // QC hud_dock_color literals: "team" tints the dock by the local team color (fed by the manager via
-            // TeamColor), else parse an rgb triple. Fall back to black when unresolved. (The QC "shirt"/"pants"
-            // colormap literals are NOT honoured here — the local-player colormap is not yet plumbed to the HUD;
-            // the panels punt on them too, see HudPanel.Resolve. Tracked by the cl-hud.engine.dock shirt/pants gap.)
-            string colStr = MenuState.Cvars.GetString("hud_dock_color");
-            if (colStr == "team" && TeamColor is { } team) tint = team;
-            else tint = HudPanel.TryParseRgbColor(colStr, out Color c) ? c : new Color(0f, 0f, 0f);
-        }
+        string colStr = MenuState.Cvars.GetString("hud_dock_color");
+        NVec3? teamVec = TeamColor is { } tc ? new NVec3(tc.R, tc.G, tc.B) : null;
+        NVec3? shirtVec = HudPanel.LocalShirtColor is { } sh ? new NVec3(sh.R, sh.G, sh.B) : null;
+        NVec3? pantsVec = HudPanel.LocalPantsColor is { } pa ? new NVec3(pa.R, pa.G, pa.B) : null;
+        NVec3 resolved = HudTeamColor.ResolveDockColor(colStr, teamFactor, teamVec, shirtVec, pantsVec);
+        Color tint = new(resolved.X, resolved.Y, resolved.Z, 1f);
 
         float dockAlpha = MenuState.Cvars.GetFloat("hud_dock_alpha");
         if (string.IsNullOrWhiteSpace(MenuState.Cvars.GetString("hud_dock_alpha")))

@@ -20,8 +20,11 @@ public sealed partial class SettingsPage : VxPage
 
     public static (string, Func<VxPage>)[] Tabs() => Pages.Select((p, i) => (p.Title, (Func<VxPage>)(() => new SettingsPage(i)))).ToArray();
 
-    private readonly int _at;
+    private int _at;
     private readonly List<VxItem> _categories = new();
+    private readonly Dictionary<int, string> _lastLabels = new();
+    private LineEdit _search = null!;
+    private ScrollContainer _categoryScroll = null!;
     private readonly List<VxSettingRow> _rows = new();
     private VxSettingRow? _cur;
     private string _curLabel = "", _find = "";
@@ -32,9 +35,36 @@ public sealed partial class SettingsPage : VxPage
     private Label? _value;
     private string _seen = "", _pending = "";
     private double _since;
+    private int _tickCvarVer = int.MinValue;
+    private int _tickBindTableVer = int.MinValue;
+    private int _tickBindVer = int.MinValue;
+    private int _tickLangVer = int.MinValue;
+    private DisplayServer.WindowMode _tickWinMode = (DisplayServer.WindowMode)(-1);
+    private Vector2I _tickWinSize = new(-1, -1);
+    private int? _tickWantedMode;
+    private Vector2I? _tickWantedSize;
 
     public SettingsPage(int at) => _at = at;
     public override string Shot => "settings";
+
+    /// <summary>Show another category. One page serves them all: once it is built only the options and the section list
+    /// change, and the category rail, its scroll position and the frame around them stay exactly as they are.</summary>
+    public void SwitchTo(int category)
+    {
+        if (category == _at || category < 0 || category >= Pages.Length) return;
+        _lastLabels[_at] = _curLabel;
+        bool live = !Stale && _categories.Count == Pages.Length;
+        if (live) _categories[_at].Selected = false;
+        _at = category;
+        _curLabel = _lastLabels.GetValueOrDefault(category, "");
+        if (!live) return;                  // built for this category when it is shown
+        Settle();
+        _search.Clear();
+        Fill();
+        _seen = State();
+        ShowPending();
+        _categoryScroll.EnsureControlVisible(_categories[_at]);
+    }
 
     // ------------------------------------------------------------------------------------------------ layout
 
@@ -45,9 +75,9 @@ public sealed partial class SettingsPage : VxPage
         float help = Mathf.Min(452f, total * 0.21f), list = total - CategoryW - RailW - help - Space;
         _categories.Clear();
         var categories = Vx.Col(4f);
-        var search = VxControl.Search(_find, "Find a setting", 0f, t => { _find = t; Fill(); });
-        search.ClearButtonEnabled = true;
-        categories.AddChild(Vx.Pad(search, 16f, 20f, 16f, 18f));
+        _search = VxControl.Search(_find, "Find a setting", 0f, t => { _find = t; Fill(); });
+        _search.ClearButtonEnabled = true;
+        categories.AddChild(Vx.Pad(_search, 16f, 20f, 16f, 18f));
         for (int i = 0; i < Pages.Length; i++)
         {
             int category = i;
@@ -63,13 +93,13 @@ public sealed partial class SettingsPage : VxPage
                 x.Put(Vx.F(60), cy, name, Vx.Face.Display, 21f, ink, x.Size.X - Vx.F(74));
             }, () =>
             {
-                if (category == _at) { search.Clear(); _find = _curLabel = ""; Fill(); }
+                if (category == _at) { _search.Clear(); _find = _curLabel = ""; Fill(); }
                 else Host.Go("settings/" + Pages[category].Title);
             });
             _categories.Add(button);
             categories.AddChild(button);
         }
-        Area(Vx.Scroll(categories), left, SingleTop, null, Bottom, w: CategoryW, fill: Vx.Solid);
+        Area(_categoryScroll = Vx.Scroll(categories), left, SingleTop, null, Bottom, w: CategoryW, fill: Vx.Solid);
         left += CategoryW;
         Area(Vx.Scroll(_rail = Vx.Col(0f)), left, SingleTop, null, Bottom, w: RailW);
         left += RailW;
@@ -217,6 +247,24 @@ public sealed partial class SettingsPage : VxPage
         Confirming(delta);
         if ((_since += delta) < 0.25) return;
         _since = 0;
+        int cv = MenuState.Cvars.ChangeVersion;
+        int btv = VortexArena.Engine.Console.BindTable.Version;
+        int bv = VortexArena.Engine.Console.BindHints.Version;
+        int lv = Localization.Version;
+        DisplayServer.WindowMode wm = DisplayServer.WindowGetMode();
+        Vector2I ws = DisplayServer.WindowGetSize();
+        if (cv != 0 && cv == _tickCvarVer && btv == _tickBindTableVer && bv == _tickBindVer && lv == _tickLangVer
+            && wm == _tickWinMode && ws == _tickWinSize && s_mode == _tickWantedMode && s_size == _tickWantedSize
+            && _pending.Length == 0)
+            return;
+        _tickCvarVer = cv;
+        _tickBindTableVer = btv;
+        _tickBindVer = bv;
+        _tickLangVer = lv;
+        _tickWinMode = wm;
+        _tickWinSize = ws;
+        _tickWantedMode = s_mode;
+        _tickWantedSize = s_size;
         string now = State();
         if (now != _seen) { _seen = now; foreach (VxSettingRow r in _rows) r.Refresh(); }
         ShowPending();
@@ -229,8 +277,14 @@ public sealed partial class SettingsPage : VxPage
 
     public override void Leave()
     {
-        _find = "";
         Stale = true;                       // the search is gone, and a key may have been set in a dialog
+        Settle();
+    }
+
+    /// <summary>Leaving a category: the search and a window shape nobody applied are dropped, the rest is saved.</summary>
+    private void Settle()
+    {
+        _find = "";
         s_mode = null;
         s_size = null;
         MenuState.SaveUserConfig();
@@ -395,6 +449,162 @@ public sealed partial class SettingsPage : VxPage
         p.Body.AddChild(control);
         p.Body.AddChild(Vx.Row(12f, new VxButton("Done", VxButton.Kind.Primary, 2, () => { Host.CloseOverlay(); if (IsInstanceValid(row)) row.Changed(); }, 160f)));
         Host.Overlay(p, control);
+    }
+
+    private void OpenWeaponWheelEditor(VxSettingRow row)
+    {
+        var p = new VxPanel("Weapon wheel customizer", "Fixed-position multi-layer ring", gap: 10f, fill: Vx.Solid);
+        var editor = new WeaponWheelEditor(() =>
+        {
+            Host.CloseOverlay();
+            if (IsInstanceValid(row)) row.Changed();
+            Changed();
+        });
+        p.Body.AddChild(editor);
+        Host.Overlay(p, editor.InitialFocus);
+    }
+
+    private void OpenKeybindProfiles(VxSettingRow row)
+    {
+        var p = new VxPanel("Saved keybind profiles", "Personal bind snapshots", gap: 14f, fill: Vx.Solid);
+
+        var nameEdit = new LineEdit
+        {
+            CustomMinimumSize = new Vector2(Vx.F(380), Vx.F(40)),
+            PlaceholderText = "Profile name (e.g. Duel, CTF)",
+            MaxLength = VortexArena.Common.Input.KeybindProfiles.MaxNameLength,
+            SizeFlagsHorizontal = SizeFlags.ExpandFill,
+        };
+        Label feedback = Vx.Data(" ", Vx.Face.Body, 17f, Vx.Muted);
+        VBoxContainer list = Vx.Col(4f);
+
+        bool dirty = false;
+
+        void MarkDirty() => dirty = true;
+
+        void ShowFeedback(string message, Color color)
+        {
+            feedback.Text = message;
+            feedback.AddThemeColorOverride("font_color", color);
+        }
+
+        void RebuildList()
+        {
+            foreach (Node n in list.GetChildren()) { list.RemoveChild(n); n.QueueFree(); }
+            var profiles = MenuState.ListKeybindProfiles();
+            string active = MenuState.CurrentKeybindPreset();
+
+            if (profiles.Count == 0)
+            {
+                list.AddChild(Vx.Pad(Vx.T("No saved profiles yet. Customize your keys and save a snapshot above.", Vx.Face.Body, 18f, Vx.Muted, wrap: true), 8f, 14f, 8f, 14f));
+                return;
+            }
+
+            foreach (var profile in profiles)
+            {
+                string slug = profile.Slug;
+                string title = profile.DisplayName;
+                int count = profile.BindCount;
+                bool isActive = string.Equals(active, VortexArena.Common.Input.KeybindProfiles.ProfileOptionId(slug), StringComparison.OrdinalIgnoreCase);
+
+                var info = new VxItem(0f, 44f, x =>
+                {
+                    x.RowBack(line: true);
+                    float cy = x.Size.Y * 0.5f;
+                    float leftX = Vx.F(12);
+                    if (isActive)
+                    {
+                        float cw = VxPaint.Chip(x, leftX, cy, "ACTIVE", VxPaint.Tone.Blue, size: 14f);
+                        leftX += cw + Vx.F(10);
+                    }
+                    string meta = $"{count} binds";
+                    float metaW = Vx.Width(meta, Vx.Face.Body, 16f);
+                    x.Put(x.Size.X - metaW - Vx.F(12), cy, meta, Vx.Face.Body, 16f, x.Dim, metaW + 2f);
+                    x.Put(leftX, cy, title, Vx.Face.Semi, 19f, x.Text, Mathf.Max(Vx.F(80), x.Size.X - leftX - metaW - Vx.F(24)));
+                }, () =>
+                {
+                    if (MenuState.LoadKeybindProfile(slug))
+                    {
+                        MarkDirty();
+                        ShowFeedback($"Loaded \"{title}\".", Vx.Green);
+                        RebuildList();
+                    }
+                }) { SizeFlagsHorizontal = SizeFlags.ExpandFill };
+
+                var loadBtn = new VxButton("Load", VxButton.Kind.Plain, 3, () =>
+                {
+                    if (MenuState.LoadKeybindProfile(slug))
+                    {
+                        MarkDirty();
+                        ShowFeedback($"Loaded \"{title}\".", Vx.Green);
+                        RebuildList();
+                    }
+                });
+                var updateBtn = new VxButton("Update", VxButton.Kind.Plain, 3, () =>
+                {
+                    if (MenuState.SaveKeybindProfile(title, out var saved, out string err) && saved is not null)
+                    {
+                        MarkDirty();
+                        ShowFeedback($"Updated \"{saved.DisplayName}\" ({saved.BindCount} binds).", Vx.Green);
+                        RebuildList();
+                    }
+                    else
+                    {
+                        ShowFeedback(err, Vx.Red);
+                    }
+                });
+                var deleteBtn = new VxButton("Delete", VxButton.Kind.Plain, 3, () =>
+                {
+                    if (MenuState.DeleteKeybindProfile(slug))
+                    {
+                        MarkDirty();
+                        ShowFeedback($"Deleted \"{title}\".", Vx.Amber);
+                        RebuildList();
+                    }
+                });
+
+                list.AddChild(Vx.Row(8f, info, loadBtn, updateBtn, deleteBtn));
+            }
+        }
+
+        void SaveFromInput()
+        {
+            if (MenuState.SaveKeybindProfile(nameEdit.Text, out var saved, out string err) && saved is not null)
+            {
+                MarkDirty();
+                nameEdit.Text = "";
+                ShowFeedback($"Saved \"{saved.DisplayName}\" ({saved.BindCount} binds).", Vx.Green);
+                RebuildList();
+            }
+            else
+            {
+                ShowFeedback(err, Vx.Red);
+            }
+        }
+
+        nameEdit.TextSubmitted += _ => SaveFromInput();
+        var saveBtn = new VxButton("Save current binds", VxButton.Kind.Primary, 2, SaveFromInput);
+        p.Body.AddChild(Vx.Row(10f, nameEdit, saveBtn));
+        p.Body.AddChild(feedback);
+
+        ScrollContainer scroll = Vx.Scroll(list);
+        scroll.CustomMinimumSize = new Vector2(Vx.F(680), Vx.F(280));
+        p.Body.AddChild(scroll);
+        RebuildList();
+
+        p.TreeExiting += () =>
+        {
+            if (dirty)
+                Callable.From(() => { if (IsInstanceValid(this) && IsInsideTree()) Fill(); }).CallDeferred();
+        };
+
+        p.Body.AddChild(Vx.Pad(Vx.Row(12f,
+            new VxButton("Done", VxButton.Kind.Primary, 2, () =>
+            {
+                Host.CloseOverlay();
+            }, 160f),
+            Vx.T("Console: keybind_profile list | save <name> | load <name> | delete <name>", Vx.Face.Body, 15f, Vx.Muted)), 0f, 6f, 0f, 0f));
+        Host.Overlay(p, nameEdit);
     }
 
     private const string OrderCvar = "cl_weaponpriority";

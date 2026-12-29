@@ -53,6 +53,12 @@ public static class ClientCommandRegistry
         "say",          // CLIENT_COMMAND(say)
         "say_team",     // CLIENT_COMMAND(say_team)
         "selectteam",   // CLIENT_COMMAND(selectteam)
+        "team",         // alias of selectteam (also handles spec/spectator)
+        "name",         // engine `name` command — update player display name live
+        "playermodel",  // engine `playermodel` command — validated against installed models
+        "playerskin",   // engine `playerskin` command — select player skin index
+        "forge_model",  // installed player packs only, validated in CmdForgeModel
+        VortexArena.Common.Gameplay.PlayerCosmetics.Command, // a hat and a cape by name, validated in CmdPlayerCosmetics
         "color",        // engine `color` command (host_cmd.c) → SV_ChangeTeam; FFA-only recolor (teamplay.qc:1340)
         "sentcvar",     // CLIENT_COMMAND(sentcvar) — internal, a client pushing a replicated cl_* cvar
         "spectate",     // CLIENT_COMMAND(spectate)
@@ -84,9 +90,12 @@ public static class ClientCommandRegistry
         "info",           // CommonCommand_info
         "ladder",         // CommonCommand_ladder
         "lsmaps",         // CommonCommand_lsmaps
+        "maps",           // server alias of lsmaps
+        "listmaps",       // server alias of lsmaps
         "printmaplist",   // CommonCommand_printmaplist
         "rankings",       // CommonCommand_rankings
         "records",        // CommonCommand_records
+        "status",         // engine status — match/roster summary (no IPs/secrets)
         "teamstatus",     // CommonCommand_teamstatus
         "time",           // CommonCommand_time
         "timein",         // CommonCommand_timein
@@ -104,6 +113,9 @@ public static class ClientCommandRegistry
         //      pick `cmd ons_spawn [x y z]` is a client command (a player drives it from the radar HUD), gated
         //      server-side to the active Onslaught gametype + IS_PLAYER inside the handler. ----
         "ons_spawn",
+
+        // ---- An observer who leaves a fixed camera flies on from where it stood. Observers only, inside the handler. ----
+        "flyto",
 
         // ---- sandbox (QC the SV_ParseClientCommand mutator hook in sandbox/sv_sandbox.qc). The client `sandbox`
         //      alias (commands.cfg:193) emits `cmd g_sandbox <sub> …`, so the wire verb is `g_sandbox`. It is a
@@ -128,7 +140,17 @@ public static class ClientCommandRegistry
         //      server validates every op against the real geometry before applying it, and per-brush locks stop
         //      one client interfering with another's drag. ----
         "editor_op",
+        "editor_undo",
+        "editor_redo",
         "editor_playtest",
+
+        // ---- [T80 F2] relay viewer DVR (planning/specs/demo-replay-and-spectator.md §18.5). A relay viewer's own
+        //      timeline lives on the relay host, so its time controls arrive as client commands. Inert on every
+        //      other host: NetGame refuses a remote caller's time control unless the host is a relay, and on a relay
+        //      it moves only the caller's own timeline (RelayViewers.TimelineFor). demo_at / demo_at_clear are
+        //      deliberately NOT here: a trigger runs a console command with the host's privilege. ----
+        "demo_pause", "demo_seek", "demo_speed", "demo_slower", "demo_faster", "demo_step", "demo_time",
+        "demo_live", "demo_markers", "demo_bookmark_next", "demo_bookmark_prev",
     };
 
     /// <summary>

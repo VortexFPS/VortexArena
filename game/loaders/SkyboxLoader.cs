@@ -98,6 +98,59 @@ public static class SkyboxLoader
         => BuildFromTextures(prepared.Name, prepared.Textures);
 
     /// <summary>
+    /// Deterministically unbind and dispose a <see cref="Sky"/> built by <see cref="SkyboxLoader"/>, along with its
+    /// <see cref="ShaderMaterial"/> and six standalone face <see cref="ImageTexture"/>s. Safe to call on any
+    /// <see cref="Sky"/> (non-SkyboxLoader skies, e.g. procedural or <c>SkyLook</c>, leave their material/textures
+    /// untouched when not owned by this loader).
+    /// </summary>
+    public static void DisposeSky(Sky? sky)
+    {
+        if (sky is null || !GodotObject.IsInstanceValid(sky))
+            return;
+        Material? skyMat = sky.SkyMaterial;
+        bool ours = skyMat is ShaderMaterial sm && IsSkyboxShader(sm.Shader);
+        if (!ours)
+            return;
+
+        var shaderMat = (ShaderMaterial)skyMat!;
+        var faces = new Texture2D?[Uniforms.Length];
+        for (int i = 0; i < Uniforms.Length; i++)
+        {
+            faces[i] = shaderMat.GetShaderParameter(Uniforms[i]).AsGodotObject() as Texture2D;
+            shaderMat.SetShaderParameter(Uniforms[i], default);
+        }
+        sky.SkyMaterial = null;
+        sky.Dispose();
+        shaderMat.Dispose();
+        for (int i = 0; i < faces.Length; i++)
+            if (faces[i] is { } tex && GodotObject.IsInstanceValid(tex))
+                tex.Dispose();
+    }
+
+    /// <summary>Collect a <see cref="SkyboxLoader"/>-built sky's owned resources (sky, material, 6 face textures)
+    /// into <paramref name="into"/> for deferred owner-first disposal, unbinding face uniforms only at dispose time.</summary>
+    internal static void CollectSkyResources(Sky? sky, ICollection<Resource> into)
+    {
+        if (sky is null || !GodotObject.IsInstanceValid(sky))
+            return;
+        if (sky.SkyMaterial is not ShaderMaterial sm || !GodotObject.IsInstanceValid(sm) || !IsSkyboxShader(sm.Shader))
+            return;
+        into.Add(sky);
+        into.Add(sm);
+        for (int i = 0; i < Uniforms.Length; i++)
+            if (sm.GetShaderParameter(Uniforms[i]).AsGodotObject() is Texture2D tex && GodotObject.IsInstanceValid(tex))
+                into.Add(tex);
+    }
+
+    private static bool IsSkyboxShader(Shader? shader)
+    {
+        if (shader is null)
+            return false;
+        lock (s_shaderGate)
+            return ReferenceEquals(shader, s_shaderSrgb) || ReferenceEquals(shader, s_shaderRaw);
+    }
+
+    /// <summary>
     /// Resolve the map's skybox and build a ready-to-use <see cref="Sky"/>, or null when the map declares no
     /// skybox or its faces cannot be loaded (callers then keep their fallback sky).
     /// </summary>

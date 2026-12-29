@@ -1,9 +1,9 @@
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Threading;
-using System.Threading.Tasks;
 using Godot;
 using VortexArena.Common.Services;
 using VortexArena.Engine.Collision;
@@ -101,7 +101,7 @@ public sealed partial class SdfCollisionService : Node3D
     private float _voxelSize = 8f;                 // qu, cl_particles_sdf_voxel; set in ResolveParams.
     private ulong _frame;                          // monotonic stamp for the resident LRU
 
-    private CancellationTokenSource? _genCts;      // cancels in-flight async generation on Clear()
+    private readonly SdfGenerationGate _genGate = new(); // synchronizes async generation cancellation/disposal and rejects stale callbacks
 
     // Completion accounting for the [ParticleSDF] log line (§A.3).
     private int _generatedChunks;
@@ -112,6 +112,11 @@ public sealed partial class SdfCollisionService : Node3D
     public SdfCollisionService()
     {
         Name = "SdfCollisionService";
+    }
+
+    public override void _ExitTree()
+    {
+        Clear();
     }
 
     /// <summary>The CLIENT cvar store (MenuState.Cvars) for the cl_particles_sdf_* cvars; null falls back to
@@ -179,7 +184,7 @@ public sealed partial class SdfCollisionService : Node3D
             return;
         }
 
-        StartAsyncGeneration(collision, prms, bspHash, paramsHash, cacheVpath);
+        StartAsyncGeneration(collision.ShareForThread(), prms, bspHash, paramsHash, cacheVpath);
     }
 
     /// <summary>
@@ -252,9 +257,7 @@ public sealed partial class SdfCollisionService : Node3D
     /// <summary>Remove every collider node and cancel any in-flight generation (map change).</summary>
     public void Clear()
     {
-        _genCts?.Cancel();
-        _genCts?.Dispose();
-        _genCts = null;
+        _genGate.CancelAll();
 
         lock (_chunksLock)
         {
@@ -338,68 +341,86 @@ public sealed partial class SdfCollisionService : Node3D
     private void StartAsyncGeneration(CollisionWorld collision, SdfGenParams prms, byte[] bspHash,
         uint paramsHash, string cacheVpath)
     {
-        _genCts = new CancellationTokenSource();
-        CancellationToken token = _genCts.Token;
+        SdfGenerationGate.GenerationHandle handle = _genGate.Begin();
+        long gen = handle.Generation;
+        CancellationToken token = handle.Token;
 
-        // The field we accumulate on the worker for the post-completion cache write. Append is single-threaded
-        // (Generate invokes onChunk serially per its contract), so no lock is needed on this list itself; the
-        // node creation is marshalled to the main thread.
-        var accumulated = new SdfField
+        // Run on a dedicated low-priority background thread with bounded worker concurrency so gameplay
+        // and rendering frames are never starved (issue #46).
+        string mapLabel = _mapName;
+        var worker = new Thread(() =>
         {
-            VoxelSize = prms.VoxelSize,
-            ChunkSize = prms.ChunkSize,
-            Skirt = prms.Skirt,
-            Thickness = prms.Thickness,
-            GeneratorVersion = PsdfFile.GeneratorVersion,
-            BspHash = bspHash,
-            ParamsHash = paramsHash,
-        };
-
-        _ = Task.Run(() =>
-        {
-            try
+            using (handle)
             {
-                var gen = new SdfGenerator(prms);
-                gen.Generate(collision, chunk =>
+                try
                 {
-                    if (token.IsCancellationRequested)
+                    var genWorker = new SdfGenerator(prms);
+                    SdfField generatedField = genWorker.Generate(
+                        collision,
+                        chunk =>
+                        {
+                            if (token.IsCancellationRequested || !_genGate.IsCurrent(gen))
+                                return;
+
+                            // Marshal node creation onto the main thread — Godot scene-tree mutation is main-thread only.
+                            SdfChunk captured = chunk;
+                            Callable.From(() => OnChunkReady(captured, gen)).CallDeferred();
+                        },
+                        token,
+                        SdfGenerator.RuntimeMaxDegreeOfParallelism);
+
+                    if (token.IsCancellationRequested || !_genGate.IsCurrent(gen))
                         return;
-                    // Grid metadata is filled by the generator on the field it owns; we mirror the bits we
-                    // need for the cache write off the first chunk's geometry if the generator doesn't expose
-                    // them here. The chunk itself carries everything the runtime node needs.
-                    accumulated.Chunks.Add(chunk);
 
-                    // Marshal node creation onto the main thread — Godot scene-tree mutation is main-thread only.
-                    SdfChunk captured = chunk;
-                    Callable.From(() => OnChunkReady(captured, token)).CallDeferred();
-                }, token);
+                    // Stamp cache identity onto the returned field (preserves GridMins/GridDims* for cache reload).
+                    generatedField.BspHash = bspHash;
+                    generatedField.ParamsHash = paramsHash;
 
-                if (token.IsCancellationRequested)
-                    return;
+                    // Persist the freshly generated field to the user cache for the warm path next load.
+                    WriteUserCache(cacheVpath, generatedField);
 
-                // Persist the freshly generated field to the user cache for the warm path next load.
-                WriteUserCache(cacheVpath, accumulated);
-
-                Callable.From(FinishBuild).CallDeferred();
+                    Callable.From(() => FinishBuildForGeneration(gen)).CallDeferred();
+                }
+                catch (OperationCanceledException)
+                {
+                    // Map changed mid-generation; nothing to install.
+                }
+                catch (Exception ex)
+                {
+                    GD.PushWarning($"[ParticleSDF] generation failed for '{mapLabel}': {ex.Message}");
+                    Callable.From(() => FinishBuildForGeneration(gen)).CallDeferred();
+                }
             }
-            catch (OperationCanceledException)
-            {
-                // Map changed mid-generation; nothing to install.
-            }
-            catch (Exception ex)
-            {
-                GD.PushWarning($"[ParticleSDF] generation failed for '{_mapName}': {ex.Message}");
-                Callable.From(FinishBuild).CallDeferred();
-            }
-        }, token);
+        })
+        {
+            Name = "ParticleSDF",
+            IsBackground = true,
+            Priority = ThreadPriority.BelowNormal,
+        };
+        try
+        {
+            worker.Start();
+        }
+        catch
+        {
+            handle.Dispose();
+            throw;
+        }
     }
 
     /// <summary>Main-thread: turn one generated chunk into a collider node. (CallDeferred marshal target.)</summary>
-    private void OnChunkReady(SdfChunk chunk, CancellationToken token)
+    private void OnChunkReady(SdfChunk chunk, long generation)
     {
-        if (token.IsCancellationRequested)
+        if (!_genGate.IsCurrent(generation) || !IsInsideTree())
             return;
         AddChunkNode(chunk, ref _generatedChunks);
+    }
+
+    private void FinishBuildForGeneration(long generation)
+    {
+        if (!_genGate.IsCurrent(generation))
+            return;
+        FinishBuild();
     }
 
     private void WriteUserCache(string cacheVpath, SdfField field)
@@ -410,14 +431,20 @@ public sealed partial class SdfCollisionService : Node3D
             string? dir = Path.GetDirectoryName(abs);
             if (!string.IsNullOrEmpty(dir))
                 Directory.CreateDirectory(dir);
-            // Write to a temp file then move, so a crash mid-write never leaves a truncated cache that would
-            // fail validation on the next load and trigger an avoidable regenerate.
-            string tmp = abs + ".tmp";
-            using (FileStream fs = File.Create(tmp))
-                PsdfFile.Write(fs, field);
-            if (File.Exists(abs))
-                File.Delete(abs);
-            File.Move(tmp, abs);
+            // Write to a unique temp file then replace atomically, so a crash mid-write or concurrent
+            // map reload never leaves a truncated cache or races on a shared .tmp path.
+            string tmp = $"{abs}.{Guid.NewGuid():N}.tmp";
+            try
+            {
+                using (FileStream fs = File.Create(tmp))
+                    PsdfFile.Write(fs, field);
+                File.Move(tmp, abs, overwrite: true);
+            }
+            catch
+            {
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+                throw;
+            }
         }
         catch (Exception ex)
         {
@@ -469,9 +496,6 @@ public sealed partial class SdfCollisionService : Node3D
         {
             Name = $"sdf_{chunk.Cx}_{chunk.Cy}_{chunk.Cz}",
             Size = new Vector3(boxEdge, boxEdge, boxEdge),
-            // Box is centered on its node origin (the §A.4 sampling-convention assumption), so place the node
-            // at the cell center in Godot space.
-            GlobalPosition = Coords.ToGodot(cellCenterQ),
             Texture = BuildSdfTexture(chunk),
             Visible = false, // start disabled; UpdateProximity / small-map path enables.
         };
@@ -486,6 +510,13 @@ public sealed partial class SdfCollisionService : Node3D
         };
 
         AddChild(node);
+        // Box is centered on its node origin (the §A.4 sampling-convention assumption), so place the node
+        // at the cell center in Godot space AFTER AddChild so Godot never logs !is_inside_tree() (issue #46).
+        Vector3 godotCenter = Coords.ToGodot(cellCenterQ);
+        if (IsInsideTree())
+            node.GlobalPosition = godotCenter;
+        else
+            node.Position = godotCenter;
 
         if (Cv(ParticleCvars.SdfDebug) != 0f)
             record.DebugBox = AddDebugBox(cellCenterQ, chunkSize);
@@ -539,7 +570,7 @@ public sealed partial class SdfCollisionService : Node3D
                 int qz = gy;
                 int srcIndex = qx + res * (qy + res * qz);
                 float d = (srcIndex >= 0 && srcIndex < src.Length) ? src[srcIndex] : 0f;
-                BitConverter.GetBytes(d).CopyTo(sliceBytes, o);
+                BinaryPrimitives.WriteSingleLittleEndian(sliceBytes.AsSpan(o, bytesPerTexel), d);
                 o += bytesPerTexel;
             }
             layers.Add(Image.CreateFromData(res, res, false, SdfTextureFormat, sliceBytes));
@@ -610,10 +641,14 @@ public sealed partial class SdfCollisionService : Node3D
         {
             Name = "sdf_debug_box",
             Mesh = box,
-            GlobalPosition = Coords.ToGodot(cellCenterQ),
             Visible = false,
         };
         AddChild(mi);
+        Vector3 godotCenter = Coords.ToGodot(cellCenterQ);
+        if (IsInsideTree())
+            mi.GlobalPosition = godotCenter;
+        else
+            mi.Position = godotCenter;
         return mi;
     }
 
@@ -682,5 +717,5 @@ public sealed partial class SdfCollisionService : Node3D
 
     /// <summary>Wall-clock milliseconds for the "T ms" build-time stat. Uses Godot's engine clock (not the
     /// sim clock) so the figure reflects real load latency including the async generation gap.</summary>
-    private static long NowMs() => (long)Time.GetTicksMsec();
+    private static long NowMs() => (long)Time.GetTicksMsec(); // capture-audit: build-time measurement for the log
 }

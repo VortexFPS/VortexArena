@@ -49,6 +49,14 @@ public sealed class LegacyDownloadLimits
 /// <summary>One line of the download display (Curl_downloadinfo_t).</summary>
 public readonly record struct LegacyDownloadInfo(string FileName, bool Queued, double Fraction, long Received, long Total, double BytesPerSecond, bool ForThisMap)
 {
+    /// <summary>Its place among the packages asked for since nothing was downloading, counted from 1, and how many those are.</summary>
+    public int Number { get; init; }
+    public int Count { get; init; }
+    /// <summary>The host it comes from, without user name, password or path.</summary>
+    public string Host { get; init; } = "";
+    /// <summary>The game files the server said the package is for ("maps/x.bsp"); empty when it did not say.</summary>
+    public IReadOnlyList<string> For { get; init; } = Array.Empty<string>();
+
     /// <summary>The line cl_screen.c SCR_DrawCurlDownload draws for it.</summary>
     public string Text =>
         Queued ? "Still in queue: " + FileName
@@ -85,6 +93,7 @@ public sealed class LegacyPackageDownloads : IDpPackageDownloads, IDisposable
     private readonly List<(string Name, IReadOnlyList<string> For)> _named = new();
     private readonly List<string> _failures = new();
     private int _added, _succeeded, _failed, _askedThisLevel;
+    private int _endedInQueue;   // for the display: how many have left _items since it was last empty
     private bool _whenDone;
     private long _connectionBytes;
     private bool _disposed;
@@ -268,6 +277,7 @@ public sealed class LegacyPackageDownloads : IDpPackageDownloads, IDisposable
         if (command.ForThisMap) _added++;
         double speed = _limits.MaxKiBPerSecond;
         if (command.MaxSpeed > 0 && (speed <= 0 || command.MaxSpeed < speed)) speed = command.MaxSpeed;
+        if (_items.Count == 0) _endedInQueue = 0;
         _items.Add(new Item { Name = name, Url = url, ForThisMap = command.ForThisMap, MaxKiBPerSecond = speed });
     }
 
@@ -397,6 +407,7 @@ public sealed class LegacyPackageDownloads : IDpPackageDownloads, IDisposable
     private void End(Item item, string? error)
     {
         _items.Remove(item);
+        _endedInQueue++;
         if (item.Task is { IsCompleted: false }) item.Cancel.Cancel();
         if (error is not null)
         {
@@ -471,7 +482,13 @@ public sealed class LegacyPackageDownloads : IDpPackageDownloads, IDisposable
         List<LegacyDownloadInfo> result = new(_items.Count);
         foreach (Item item in _items)
             result.Add(new LegacyDownloadInfo("dlcache/" + item.Name, item.Task is null,
-                item.Progress.Fraction, item.Progress.Received, item.Progress.Total, item.Progress.BytesPerSecond, item.ForThisMap));
+                item.Progress.Fraction, item.Progress.Received, item.Progress.Total, item.Progress.BytesPerSecond, item.ForThisMap)
+            {
+                Number = _endedInQueue + result.Count + 1,
+                Count = _endedInQueue + _items.Count,
+                Host = item.Url.Host,
+                For = _named.Find(n => string.Equals(n.Name, item.Name, StringComparison.OrdinalIgnoreCase)).For ?? Array.Empty<string>(),
+            });
         return result;
     }
 

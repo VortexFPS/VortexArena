@@ -38,8 +38,8 @@ namespace VortexArena.Game.Decor;
 /// </summary>
 public sealed partial class EditorDecorateWorkspace : Control
 {
-    private const float PipelineBarTopPx = EditorTopBar.BaseHeight + 6f;
-    private const float StepPanelTopOffsetPx = 86f;
+    private const float PipelineBarTopPx = EditorTopBar.BaseHeight + 8f;
+    internal const float StepPanelTopOffsetPx = 102f;
 
     private readonly CenterContainer _pipelineAnchor;
     private readonly EditorHudPanel _pipelineBar;
@@ -108,7 +108,26 @@ public sealed partial class EditorDecorateWorkspace : Control
     private int? _pendingRoomSolveId;
     private bool _forceResolve;
     internal bool MaintainLighting { get; set; }
+    internal string? GenerationStage => _interpretCapture != null ? "Copying map" :
+        _interpreting != null ? "Finding rooms" : _preview?.Stage;
+
     internal bool LightingPending => _interpreting != null || _interpretCapture != null || _preview?.Pending == true || _hiddenRefreshAt != 0 || _relightAt != 0;
+
+    /// <summary>
+    /// Return the live solved <see cref="DecorSolution"/> only when it matches <paramref name="doc"/> at
+    /// <paramref name="controller"/>'s exact geometry, block, decor, and sky revision with no solve pending.
+    /// </summary>
+    internal DecorSolution? CurrentSolutionForSave(EditorController controller, VmapDocument doc)
+    {
+        if (LightingPending || _shown is null || !ReferenceEquals(doc, _solvedDoc))
+            return null;
+        if (controller.GeometryVersion != _interpretedGeomVer
+            || doc.Blocks.BlockVersion != _interpretedBlockVer
+            || doc.Decor.DecorVersion != _solvedDecorVer
+            || SkyBake.Signature(doc) != _solvedSky)
+            return null;
+        return _shown;
+    }
     private ulong _hiddenRefreshAt;
     private uint _submittedDecorVer;
     private (int Geometry, uint Blocks, uint Decor, string Sky) _hiddenRequest;
@@ -202,6 +221,7 @@ public sealed partial class EditorDecorateWorkspace : Control
         _quickHoldCompareBtn = new EditorHudButton("Original", icon: null, keyHint: "C", compact: true, scale: _hudScale)
         {
             Name = "QuickHoldCompareButton",
+            Role = EditorButtonRole.Ghost,
             TooltipText = "Hold to compare with the original undecorated map (C)",
         };
         _quickHoldCompareBtn.ButtonDown += () => SetHoldCompareOriginal(true);
@@ -211,6 +231,7 @@ public sealed partial class EditorDecorateWorkspace : Control
         _quickSplitBtn = new EditorHudButton("Split", icon: null, keyHint: "V", compact: true, scale: _hudScale)
         {
             Name = "QuickSplitCompareButton",
+            Role = EditorButtonRole.Ghost,
             TooltipText = "Toggle before/after split-screen wipe (V)",
         };
         _quickSplitBtn.Pressed += ToggleSplitCompare;
@@ -219,6 +240,7 @@ public sealed partial class EditorDecorateWorkspace : Control
         _quickSolidBtn = new EditorHudButton("Solid", EditorIconId.ToolBrush, compact: true, scale: _hudScale)
         {
             Name = "QuickSolidViewButton",
+            Role = EditorButtonRole.Ghost,
             TooltipText = "Toggle 'What is solid' collision parity view",
         };
         _quickSolidBtn.Pressed += () => SetSolidView(!State.SolidViewEnabled);
@@ -227,6 +249,7 @@ public sealed partial class EditorDecorateWorkspace : Control
         _quickStyleEditorBtn = new EditorHudButton("Style Editor", EditorIconId.ModeCreate, compact: true, scale: _hudScale)
         {
             Name = "QuickStyleEditorButton",
+            Role = EditorButtonRole.Ghost,
             TooltipText = "Open the D21 'Make your own style' editor",
         };
         _quickStyleEditorBtn.Pressed += ToggleStyleEditor;
@@ -684,11 +707,11 @@ public sealed partial class EditorDecorateWorkspace : Control
         if (pointer is { } to && (to.Origin != _pointedAt.Origin || to.Direction != _pointedAt.Direction))
         {
             _pointedAt = to;
-            _pointerMovedAt = Godot.Time.GetTicksMsec();
+            _pointerMovedAt = Godot.Time.GetTicksMsec(); // capture-audit: map editor decorate workspace debounce only
         }
         if (EditsInView && pointer is { } p) Edit.Point(p);
         else Edit.Leave();
-        Edit.Tick(Godot.Time.GetTicksMsec() / 1000d);
+        Edit.Tick(Godot.Time.GetTicksMsec() / 1000d); // capture-audit: map editor decorate workspace edit timer only
     }
 
     /// <summary>A key for the Edit page. False when it means something else.</summary>
@@ -930,9 +953,9 @@ public sealed partial class EditorDecorateWorkspace : Control
             if (_hiddenRefreshAt == 0 || _hiddenRequest != key)
             {
                 _hiddenRequest = key;
-                _hiddenRefreshAt = Godot.Time.GetTicksMsec() + 240;
+                _hiddenRefreshAt = Godot.Time.GetTicksMsec() + 240; // capture-audit: map editor decorate workspace debounce only
             }
-            if (Godot.Time.GetTicksMsec() < _hiddenRefreshAt) return;
+            if (Godot.Time.GetTicksMsec() < _hiddenRefreshAt) return; // capture-audit: map editor decorate workspace debounce only
         }
 
         _hiddenRefreshAt = 0;
@@ -968,7 +991,7 @@ public sealed partial class EditorDecorateWorkspace : Control
             _interpretedGeomVer = geomVer;
             _preview = null;
             if (_solution == null) _forceResolve = true;
-            else _relightAt = Godot.Time.GetTicksMsec() + RelightPauseMs;
+            else _relightAt = Godot.Time.GetTicksMsec() + RelightPauseMs; // capture-audit: map editor decorate workspace relight debounce only
         }
 
         // A large map is read on a worker. An edit made meanwhile outdates that reading, so read it again.
@@ -1064,7 +1087,7 @@ public sealed partial class EditorDecorateWorkspace : Control
             _solution = _shown = edited;
             _solvedDecorVer = decorVer;
             _pendingRoomSolveId = null;
-            _relightAt = Godot.Time.GetTicksMsec() + RelightPauseMs;
+            _relightAt = Godot.Time.GetTicksMsec() + RelightPauseMs; // capture-audit: map editor decorate workspace relight debounce only
             SolutionChanged?.Invoke(edited, null);
         }
         else if (needSolve)
@@ -1143,7 +1166,7 @@ public sealed partial class EditorDecorateWorkspace : Control
     private void CollectPreview()
     {
         // Never under the user's hand: the piece they hold would jump.
-        if (Edit.IsBusy || _shown != null && Godot.Time.GetTicksMsec() - _pointerMovedAt < PointerRestMs || _preview?.TryTake() is not { } result) return;
+        if (Edit.IsBusy || _shown != null && Godot.Time.GetTicksMsec() - _pointerMovedAt < PointerRestMs || _preview?.TryTake() is not { } result) return; // capture-audit: map editor decorate preview debounce only
         var next = result.Solution;
         // The light could not be computed again. What is on screen still holds.
         if (next == null && _solution != null)
@@ -1171,7 +1194,7 @@ public sealed partial class EditorDecorateWorkspace : Control
     /// <summary>Generates the style again in the background after edits by hand, so that light and shadow fit them.</summary>
     private void Relight()
     {
-        if (_relightAt == 0 || Edit.IsBusy || Godot.Time.GetTicksMsec() < _relightAt) return;
+        if (_relightAt == 0 || Edit.IsBusy || Godot.Time.GetTicksMsec() < _relightAt) return; // capture-audit: map editor decorate relight debounce only
         _relightAt = 0;
         if (_document is not { } doc || _interpretedMap is not { } map || ResolveActiveTheme() is not { } theme) return;
         Queue(doc, map).Submit(doc.Decor.Recipe, theme, _catalog, new DecorFairnessSettings { MaxTouchRelief = _solvedReliefLimit },
@@ -1387,7 +1410,19 @@ public sealed partial class EditorDecorateWorkspace : Control
         float s = _hudScale;
         _pipelineAnchor.OffsetTop = EditorHudStyle.Px(PipelineBarTopPx, s);
         _pipelineAnchor.OffsetBottom = _pipelineAnchor.OffsetTop;
-        _pipelineRow.AddThemeConstantOverride(EditorHudStyle.PropSeparation, EditorHudStyle.Px(5, s));
+        StyleBoxFlat pillBox = EditorHudStyle.MakePanelBox(s, raised: false, padH: 0f, padV: 0f);
+        pillBox.SetCornerRadiusAll(EditorHudStyle.Px(19, s));
+        _pipelineBar.AddThemeStyleboxOverride(EditorHudStyle.PropPanel, pillBox);
+        if (_pipelineBar.Body.GetParent() is MarginContainer pm)
+        {
+            int padH = EditorHudStyle.Px(10, s);
+            int padV = EditorHudStyle.Px(4, s);
+            pm.AddThemeConstantOverride(EditorHudStyle.PropMarginLeft, padH);
+            pm.AddThemeConstantOverride(EditorHudStyle.PropMarginRight, padH);
+            pm.AddThemeConstantOverride(EditorHudStyle.PropMarginTop, padV);
+            pm.AddThemeConstantOverride(EditorHudStyle.PropMarginBottom, padV);
+        }
+        _pipelineRow.AddThemeConstantOverride(EditorHudStyle.PropSeparation, EditorHudStyle.Px(6, s));
         _stepControl.HudScale = s;
         _quickHoldCompareBtn.HudScale = s;
         _quickSplitBtn.HudScale = s;

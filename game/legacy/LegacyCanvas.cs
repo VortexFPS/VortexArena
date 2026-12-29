@@ -674,4 +674,30 @@ public sealed class LegacyCanvas : ILegacyDraw
         _slotFonts[slot] = (record.Version, font, metrics, outline);
         return font;
     }
+
+    /// <summary>Collects every GPU texture, glyph atlas page, and session-owned font resource held by this canvas
+    /// for deferred owner-first disposal when the legacy session shuts down.</summary>
+    internal void CollectResources(ICollection<Resource> into)
+    {
+        DrawList.Clear();
+        foreach (Texture2D tex in _definedPictures.Values)
+            if (GodotObject.IsInstanceValid(tex))
+                into.Add(tex);
+        _definedPictures.Clear();
+        _textures.Clear();
+        foreach (var entry in _slotFonts.Values)
+            if (entry.Font is FontVariation fv && GodotObject.IsInstanceValid(fv))
+                into.Add(fv);
+        _slotFonts.Clear();
+        _slotBitmaps.Clear();
+        _slotFaces.Clear();
+        foreach (FontFile file in _fontFiles.Values)
+            if (GodotObject.IsInstanceValid(file))
+                into.Add(file);
+        _fontFiles.Clear();
+        _glyphs.Clear();
+        _measured.Clear();
+        _widths.Clear();
+        Atlas.CollectResources(into);
+    }
 }

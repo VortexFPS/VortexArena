@@ -75,8 +75,9 @@ public partial class Entity
     /// </summary>
     public Action<Entity, Entity?>? ProjectileDamage;
 
-    // QC stored these on actor.(weaponentity); here a tiny per-slot table on the actor entity.
-    // Lazily created so non-player entities (projectiles) never pay for it.
+    // QC stored these on actor.(weaponentity); here slot 0 (used by every actor) lives in a direct field
+    // to avoid per-tick dictionary lookup/allocation, with a lazy table for any extra slots.
+    private WeaponSlotState? _slot0;
     private Dictionary<int, WeaponSlotState>? _weaponSlots;
 
     /// <summary>
@@ -85,6 +86,8 @@ public partial class Entity
     /// </summary>
     public WeaponSlotState WeaponState(WeaponSlot slot)
     {
+        if (slot.Index == 0)
+            return _slot0 ??= new WeaponSlotState { Owner = this };
         _weaponSlots ??= new Dictionary<int, WeaponSlotState>(2);
         if (!_weaponSlots.TryGetValue(slot.Index, out var s))
         {
@@ -94,11 +97,42 @@ public partial class Entity
         return s;
     }
 
+    /// <summary>Discard the previous life's weapon entities, including pending thinks and magazine state.
+    /// Call only at spawn/observer transitions, after removing live grapple references.
+    /// The spawn path runs each weapon's WrResetPlayer on the new slots.</summary>
+    public void ResetWeaponSlots()
+    {
+        _slot0 = null;
+        _weaponSlots?.Clear();
+        ActiveWeaponId = SwitchWeaponId = LastWeaponId = -1;
+    }
+
     /// <summary>Run <paramref name="action"/> over every populated weapon slot (QC <c>for(slot…)</c> resets).</summary>
     public void ForEachWeaponSlot(Action<WeaponSlotState> action)
     {
+        if (_slot0 is not null) action(_slot0);
         if (_weaponSlots is null) return;
         foreach (var s in _weaponSlots.Values) action(s);
+    }
+
+    /// <summary>Zero-allocation check whether any populated weapon slot holds an active grapple hook.</summary>
+    public bool HasActiveHook()
+    {
+        if (_slot0?.Hook is not null) return true;
+        if (_weaponSlots is null) return false;
+        foreach (var s in _weaponSlots.Values)
+            if (s.Hook is not null) return true;
+        return false;
+    }
+
+    /// <summary>Zero-allocation decrement of <see cref="WeaponSlotState.PortoForbidden"/> on every populated slot.</summary>
+    public void DecrementPortoForbidden()
+    {
+        if (_slot0 is not null && _slot0.PortoForbidden > 0)
+            _slot0.PortoForbidden -= 1;
+        if (_weaponSlots is null) return;
+        foreach (var s in _weaponSlots.Values)
+            if (s.PortoForbidden > 0) s.PortoForbidden -= 1;
     }
 
     // NOTE: weapon-SELECTION scratch (selectweapon / weaponcomplainindex / hasweapon_complain_spam) lives on the
@@ -412,8 +446,14 @@ public sealed class WeaponSlotState
     public int TubaLastNotesLast;
     /// <summary>QC <c>.tuba_lastnotes_cnt</c> — how many notes are valid in the ring (capped at MAX_TUBANOTES).</summary>
     public int TubaLastNotesCount;
-    /// <summary>QC <c>.tuba_lastnotes[MAX_TUBANOTES]</c> — ring of (on, off, pitch) note records.</summary>
-    public Vector3[] TubaLastNotes = new Vector3[Tuba.MaxTubaNotes];
+    /// <summary>QC <c>.tuba_lastnotes[MAX_TUBANOTES]</c> — ring of (on, off, pitch) note records (lazily
+    /// allocated on first Tuba note so projectiles/items/proxies do not allocate a 384-byte array on construction).</summary>
+    private Vector3[]? _tubaLastNotes;
+    public Vector3[] TubaLastNotes
+    {
+        get => _tubaLastNotes ??= new Vector3[Tuba.MaxTubaNotes];
+        set => _tubaLastNotes = value;
+    }
 
     // --- Hook grapple (server/hook.qc) ---
     /// <summary>QC <c>actor.(weaponentity).hook</c> — the live grapple chain entity.</summary>

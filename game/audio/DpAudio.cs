@@ -92,14 +92,32 @@ public sealed partial class DpAudio : Node
         if (s_capturePath is not null) _ = Instance;
     }
 
-    public DpSoundSystem Sound { get; } = new();
+    // [T65] The identical-sound start offset draws from the sound visual stream (seeded by replay seeks and the video
+    // capture) instead of Random.Shared. Main thread only, like every other draw from the visual streams: every
+    // StartSound caller is main-thread code (the mixer thread only mixes), so no lock is needed or taken.
+    public DpSoundSystem Sound { get; } = new() { Random = static () => VortexArena.Common.Presentation.VisualRandom.Sounds.NextDouble() };
     /// <summary>The audio server's rate: what the mixer paints at ("snd_speed").</summary>
     public int MixRate { get; private set; } = 48000;
     /// <summary>
-    /// snd_blocked: the window is inactive and snd_mutewhenidle says to be silent. Nothing is mixed and
-    /// nothing advances, as in DarkPlaces (its callback writes silence without calling the mixer).
+    /// snd_blocked: the window is inactive and snd_mutewhenidle says to be silent. Output is cleared while
+    /// active channels advance silently (retiring finished one-shots) and non-looping one-shots are dropped so
+    /// sounds from a minimized period never burst all at once when focus returns.
     /// </summary>
     public volatile bool Blocked;
+
+    /// <summary>
+    /// Update <see cref="Blocked"/> and <see cref="DpSoundSystem.Blocked"/> together. When transitioning out
+    /// of blocked state (focus regained / window unminimized), flushes any remaining stale non-looping dynamic
+    /// channels while keeping looping ambient sounds and music intact.
+    /// </summary>
+    public void SetBlocked(bool blocked)
+    {
+        bool wasBlocked = Blocked;
+        Blocked = blocked;
+        Sound.Blocked = blocked;
+        if (wasBlocked && !blocked)
+            Sound.StopNonLoopingDynamicSounds();
+    }
     /// <summary>The process frame on which a game (legacy session or native client) last ran the per-frame update; a menu behind it leaves the listener alone.</summary>
     public ulong GameFrame { get; set; } = ulong.MaxValue;
     public bool GameIsUpdating => GameFrame != ulong.MaxValue && Godot.Engine.GetProcessFrames() - GameFrame <= 2;
@@ -108,8 +126,8 @@ public sealed partial class DpAudio : Node
     private long _mixCalls, _mixFrames, _mixTicks, _mixWorstTicks;
     public long MixCalls => Interlocked.Read(ref _mixCalls);
     public long MixFrames => Interlocked.Read(ref _mixFrames);
-    public double MixSeconds => Interlocked.Read(ref _mixTicks) / (double)System.Diagnostics.Stopwatch.Frequency;
-    public double MixWorstMilliseconds => Interlocked.Read(ref _mixWorstTicks) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+    public double MixSeconds => Interlocked.Read(ref _mixTicks) / (double)System.Diagnostics.Stopwatch.Frequency; // capture-audit: mixer latency measurement / the output path fallback timer; never what is mixed
+    public double MixWorstMilliseconds => Interlocked.Read(ref _mixWorstTicks) * 1000.0 / System.Diagnostics.Stopwatch.Frequency; // capture-audit: mixer latency measurement / the output path fallback timer; never what is mixed
 
     private AudioStreamPlayer? _player, _clock;
 
@@ -121,6 +139,7 @@ public sealed partial class DpAudio : Node
     public double CaptureClock => _clock is { Playing: true } clock ? clock.GetPlaybackPosition() : -1;
     private AudioStreamGeneratorPlayback? _playback;
     private AudioEffectRecord? _record;
+    private AudioEffectAmplify? _silentCut;
     private Stream? _dump;
     private byte[] _dumpBytes = Array.Empty<byte>();
     private readonly object _dumpLock = new();
@@ -141,7 +160,7 @@ public sealed partial class DpAudio : Node
     public int QueueCapacity => _capacity;
     private long _loopLast, _loopGapTicks;
     /// <summary>The longest the mixer thread went between two passes since this was last read, in milliseconds.</summary>
-    public double TakeWorstLoopGapMilliseconds() => Interlocked.Exchange(ref _loopGapTicks, 0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+    public double TakeWorstLoopGapMilliseconds() => Interlocked.Exchange(ref _loopGapTicks, 0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency; // capture-audit: mixer latency measurement / the output path fallback timer; never what is mixed
 
     public override void _Ready()
     {
@@ -170,7 +189,8 @@ public sealed partial class DpAudio : Node
             // Three ways silent: the mixer hands over zeros (MixInto), the Master bus ends in an 80 dB cut
             // (after the capture's recorder, so a capture still sees engine-node sounds), and the bus is
             // muted - again every frame, because applying the audio settings un-mutes it.
-            AudioServer.AddBusEffect(0, new AudioEffectAmplify { VolumeDb = -80f });
+            _silentCut = new AudioEffectAmplify { VolumeDb = -80f };
+            AudioServer.AddBusEffect(0, _silentCut);
             AudioServer.SetBusMute(0, true);
         }
         if (s_latencyTest) MakeLatencyTest();
@@ -193,7 +213,7 @@ public sealed partial class DpAudio : Node
         _player = new AudioStreamPlayer { Name = "DpMixer", Bus = "Master", Stream = stream, ProcessMode = ProcessModeEnum.Always, VolumeDb = 0 };
         AddChild(_player);
         Direct = true;
-        _directStarted = System.Diagnostics.Stopwatch.GetTimestamp();
+        _directStarted = System.Diagnostics.Stopwatch.GetTimestamp(); // capture-audit: mixer latency measurement / the output path fallback timer; never what is mixed
         _player.Play();
         _directPlayback = (DpMixerPlayback)_player.GetStreamPlayback();
     }
@@ -206,12 +226,12 @@ public sealed partial class DpAudio : Node
     internal int MixDirect(IntPtr buffer, int frames)
     {
         if (frames <= 0 || buffer == IntPtr.Zero || s_noCallback) return 0;
-        long now = System.Diagnostics.Stopwatch.GetTimestamp();
+        long now = System.Diagnostics.Stopwatch.GetTimestamp(); // capture-audit: mixer latency measurement / the output path fallback timer; never what is mixed
         long last = _directLast;
         _directLast = now;
         if (last != 0)
         {
-            long gap = now - last, second = System.Diagnostics.Stopwatch.Frequency;
+            long gap = now - last, second = System.Diagnostics.Stopwatch.Frequency; // capture-audit: mixer latency measurement / the output path fallback timer; never what is mixed
             if (gap > Interlocked.Read(ref _directGapTicks)) Interlocked.Exchange(ref _directGapTicks, gap);
             if (gap > second / 40) Interlocked.Increment(ref _directLate25);
             if (gap > second / 20) Interlocked.Increment(ref _directLate50);
@@ -282,7 +302,7 @@ public sealed partial class DpAudio : Node
     /// </summary>
     public string TraceText()
     {
-        double perMs = 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+        double perMs = 1000.0 / System.Diagnostics.Stopwatch.Frequency; // capture-audit: mixer latency measurement / the output path fallback timer; never what is mixed
         long n = Interlocked.Exchange(ref _probeCount, 0), sum = Interlocked.Exchange(ref _probeSumTicks, 0), worst = Interlocked.Exchange(ref _probeMaxTicks, 0);
         long gap = Interlocked.Exchange(ref _directGapTicks, 0), late25 = Interlocked.Exchange(ref _directLate25, 0), late50 = Interlocked.Exchange(ref _directLate50, 0);
         int g0 = GC.CollectionCount(0), g1 = GC.CollectionCount(1), g2 = GC.CollectionCount(2);
@@ -323,7 +343,7 @@ public sealed partial class DpAudio : Node
         AudioStreamWav wav = new() { Format = AudioStreamWav.FormatEnum.Format16Bits, Stereo = true, MixRate = MixRate, Data = left };
         _clickPlayer = new AudioStreamPlayer { Name = "DpLatencyClick", Bus = "Master", Stream = wav, ProcessMode = ProcessModeEnum.Always, VolumeDb = 0 };
         AddChild(_clickPlayer);
-        _clickNext = System.Diagnostics.Stopwatch.GetTimestamp() + 3 * System.Diagnostics.Stopwatch.Frequency;
+        _clickNext = System.Diagnostics.Stopwatch.GetTimestamp() + 3 * System.Diagnostics.Stopwatch.Frequency; // capture-audit: mixer latency measurement / the output path fallback timer; never what is mixed
     }
 
     // VORTEX_AUDIO_QUEUE=<frames> (256 and up) sets the depth the queue starts from, for measuring how short it can be.
@@ -358,14 +378,14 @@ public sealed partial class DpAudio : Node
         AudioStreamGeneratorPlayback playback = _playback!;
         IntPtr timer = CreatePreciseTimer();
         int lastSkips = -1, floor = BaseTargetFrames;
-        long quietSince = System.Diagnostics.Stopwatch.GetTimestamp(), floorSince = quietSince;
-        long second = System.Diagnostics.Stopwatch.Frequency;
+        long quietSince = System.Diagnostics.Stopwatch.GetTimestamp(), floorSince = quietSince; // capture-audit: mixer latency measurement / the output path fallback timer; never what is mixed
+        long second = System.Diagnostics.Stopwatch.Frequency; // capture-audit: mixer latency measurement / the output path fallback timer; never what is mixed
         while (_running)
         {
             try
             {
                 int guard = 64;
-                long loopNow = System.Diagnostics.Stopwatch.GetTimestamp();
+                long loopNow = System.Diagnostics.Stopwatch.GetTimestamp(); // capture-audit: mixer latency measurement / the output path fallback timer; never what is mixed
                 long gapTicks = _loopLast != 0 ? loopNow - _loopLast : 0;
                 if (gapTicks > Interlocked.Read(ref _loopGapTicks)) Interlocked.Exchange(ref _loopGapTicks, gapTicks);
                 _loopLast = loopNow;
@@ -385,7 +405,7 @@ public sealed partial class DpAudio : Node
                 // level load) a longer queue is not the cure, and nothing changes. Skips before the first fill
                 // (the player starts before this thread does) are not counted.
                 int skips = playback.GetSkips();
-                long now = System.Diagnostics.Stopwatch.GetTimestamp();
+                long now = System.Diagnostics.Stopwatch.GetTimestamp(); // capture-audit: mixer latency measurement / the output path fallback timer; never what is mixed
                 if (lastSkips < 0) lastSkips = skips;
                 else if (skips != lastSkips)
                 {
@@ -435,16 +455,17 @@ public sealed partial class DpAudio : Node
     {
         if (Blocked)
         {
+            Sound.AdvanceSilent(frames, MixRate);
             output.Clear();
             return;
         }
-        long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+        long t0 = System.Diagnostics.Stopwatch.GetTimestamp(); // capture-audit: mixer latency measurement / the output path fallback timer; never what is mixed
         // A sound started since the last block is in this one: from its start to here, plus what is queued ahead.
         long started = Sound.LastStartTicks;
         if (started != _probeSeen)
         {
             _probeSeen = started;
-            long waited = t0 - started + queuedAhead * System.Diagnostics.Stopwatch.Frequency / MixRate;
+            long waited = t0 - started + queuedAhead * System.Diagnostics.Stopwatch.Frequency / MixRate; // capture-audit: mixer latency measurement / the output path fallback timer; never what is mixed
             if (started != 0 && waited >= 0)
             {
                 Interlocked.Increment(ref _probeCount);
@@ -453,17 +474,17 @@ public sealed partial class DpAudio : Node
             }
         }
         Sound.Mix(output, frames, MixRate);
-        long ticks = System.Diagnostics.Stopwatch.GetTimestamp() - t0;
+        long ticks = System.Diagnostics.Stopwatch.GetTimestamp() - t0; // capture-audit: mixer latency measurement / the output path fallback timer; never what is mixed
         Interlocked.Increment(ref _mixCalls);
         Interlocked.Add(ref _mixFrames, frames);
         Interlocked.Add(ref _mixTicks, ticks);
         if (ticks > Interlocked.Read(ref _mixWorstTicks)) Interlocked.Exchange(ref _mixWorstTicks, ticks);
-        if (_dump is { } dump)
+        if (_dump is not null)
         {
             int bytes = frames * 2 * sizeof(float);
             if (_dumpBytes.Length < bytes) _dumpBytes = new byte[bytes];
             System.Runtime.InteropServices.MemoryMarshal.AsBytes(output[..(frames * 2)]).CopyTo(_dumpBytes);
-            lock (_dumpLock) dump.Write(_dumpBytes, 0, bytes);
+            lock (_dumpLock) _dump?.Write(_dumpBytes, 0, bytes);
         }
         if (s_silent) output[..(frames * 2)].Clear();
     }
@@ -471,16 +492,75 @@ public sealed partial class DpAudio : Node
     public override void _ExitTree()
     {
         _running = false;
-        _thread?.Join(500);
+        bool joined = _thread is null || _thread.Join(500);
+        _thread = null;
         StopDirect();
+        // Queued-generator path: stop the player and drop the native C++ playback wrapper once the
+        // mixer thread has joined, so no managed reference lingers through teardown without disposing
+        // out from under a still-blocked mixer thread.
+        if (_player is { } player && IsInstanceValid(player))
+        {
+            player.Stop();
+            player.Stream = null;
+        }
+        _player = null;
+        if (_playback is { } playback)
+        {
+            if (joined)
+                playback.Dispose();
+            _playback = null;
+        }
+        if (_clock is { } clock && IsInstanceValid(clock))
+            clock.Stop();
+        _clock = null;
+        if (_clickPlayer is { } click && IsInstanceValid(click))
+            click.Stop();
+        _clickPlayer = null;
         SaveCapture();
+        if (_record is { } record)
+        {
+            record.SetRecordingActive(false);
+            RemoveMasterBusEffect(record);
+            record.Dispose();
+            _record = null;
+        }
+        if (_silentCut is { } cut)
+        {
+            RemoveMasterBusEffect(cut);
+            cut.Dispose();
+            _silentCut = null;
+        }
+        lock (_dumpLock)
+        {
+            if (_dump is { } dump)
+            {
+                _dump = null;
+                dump.Flush();
+                dump.Dispose();
+            }
+        }
+        if (ReferenceEquals(s_instance, this))
+            s_instance = null;
+    }
+
+    private static void RemoveMasterBusEffect(AudioEffect target)
+    {
+        if (!IsInstanceValid(target)) return;
+        ulong targetId = target.GetInstanceId();
+        for (int i = AudioServer.GetBusEffectCount(0) - 1; i >= 0; i--)
+        {
+            AudioEffect? fx = AudioServer.GetBusEffect(0, i);
+            if (fx is not null && (ReferenceEquals(fx, target) || (IsInstanceValid(fx) && fx.GetInstanceId() == targetId)))
+                AudioServer.RemoveBusEffect(0, i);
+        }
     }
 
     private void StopDirect()
     {
         if (_directPlayback is not { } playback) return;
         playback.Retire();
-        _player!.Stop();
+        if (_player is { } player && IsInstanceValid(player))
+            player.Stop();
         if (DirectCalls != 0)
         {
             // Godot mixes once more after Stop. Keep the managed playback alive until it returns EOF
@@ -496,8 +576,7 @@ public sealed partial class DpAudio : Node
     /// <summary>Write what a capture run recorded. Safe to call more than once.</summary>
     public void SaveCapture()
     {
-        if (_dump is { } dump)
-            lock (_dumpLock) dump.Flush();
+        lock (_dumpLock) _dump?.Flush();
         if (_record is null || s_capturePath is null) return;
         try
         {
@@ -516,16 +595,16 @@ public sealed partial class DpAudio : Node
     private double _sinceSave;
     public override void _Process(double delta)
     {
-        long now = System.Diagnostics.Stopwatch.GetTimestamp();
+        long now = System.Diagnostics.Stopwatch.GetTimestamp(); // capture-audit: mixer latency measurement / the output path fallback timer; never what is mixed
         if (s_silent && !AudioServer.IsBusMute(0)) AudioServer.SetBusMute(0, true);
         if (Direct && !_directConfirmed)
         {
             if (DirectCalls > 0) _directConfirmed = true;
-            else if (now - _directStarted > 2 * System.Diagnostics.Stopwatch.Frequency) FallBackToQueue();
+            else if (now - _directStarted > 2 * System.Diagnostics.Stopwatch.Frequency) FallBackToQueue(); // capture-audit: mixer latency measurement / the output path fallback timer; never what is mixed
         }
         if (_clickPlayer is { } click && _clickSfx is { } sfx && now >= _clickNext)
         {
-            _clickNext = now + System.Diagnostics.Stopwatch.Frequency;
+            _clickNext = now + System.Diagnostics.Stopwatch.Frequency; // capture-audit: mixer latency measurement / the output path fallback timer; never what is mixed
             click.Play();
             Sound.StartSound(DpSoundSystem.MaxEdicts, 0, sfx, System.Numerics.Vector3.Zero, 1f, 0f, 0f, DpSoundSystem.ChannelFlagFullVolume, 1f);
         }

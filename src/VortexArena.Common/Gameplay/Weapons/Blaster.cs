@@ -143,9 +143,17 @@ public sealed class Blaster : Weapon
     /// </summary>
     public void FirePrimaryDirect(Entity actor, WeaponSlot slot) => Attack(actor, slot);
 
+    private EntityTouch? _onTouchDel;
+    private EntityThink? _onThinkDel;
+    private static readonly EntityThink s_removeEntity = static s => Api.Entities.Remove(s);
+
     // W_Blaster_Attack — common/weapons/weapon/blaster.qc
     private void Attack(Entity actor, WeaponSlot slot)
     {
+        // Direct/offhand/secondary Blaster shots bypass PrepareAttack; drop spawn shield on fire too.
+        if (actor.SpawnShieldExpire > Api.Clock.Time)
+            actor.SpawnShieldExpire = 0f;
+
         QMath.AngleVectors(actor.Angles, out Vector3 forward, out _, out Vector3 up);
 
         // s_forward = v_forward * cos(shotangle) + v_up * sin(shotangle)
@@ -159,15 +167,15 @@ public sealed class Blaster : Weapon
         missile.ClassName = "blasterbolt";
         missile.Owner = actor;
         missile.NetName = NetName;
-        Api.Entities.SetOrigin(missile, shot.Origin);
+        missile.MoveType = MoveType.Fly;
+        Projectiles.MakeTrigger(missile); // QC PROJECTILE_MAKETRIGGER (SOLID_CORPSE): transparent to the firer's movement
+        missile.Flags = EntFlags.Item; // QC FL_PROJECTILE (no dedicated flag in EntFlags yet)
         Api.Entities.SetSize(missile, Vector3.Zero, Vector3.Zero);
+        Api.Entities.SetOrigin(missile, shot.Origin);
 
         // W_SetupProjVelocity_Explicit(missile, w_shotdir, v_up, speed, 0, 0, spread, false)
         missile.Velocity = WeaponFiring.ProjectileVelocity(actor, shot.Dir, up, Primary.Speed, 0f, 0f, Primary.Spread);
         missile.Angles = QMath.VecToAngles(missile.Velocity);
-        missile.MoveType = MoveType.Fly;
-        Projectiles.MakeTrigger(missile); // QC PROJECTILE_MAKETRIGGER (SOLID_CORPSE): transparent to the firer's movement
-        missile.Flags = EntFlags.Item; // QC FL_PROJECTILE (no dedicated flag in EntFlags yet)
 
         // QC blaster.qc:64-65,83 — mark the bolt as a dodgeable hazard (bot_dodge/bot_dodgerating + IL_PUSH on
         // the g_bot_dodge list). The havocbot_dodge danger-list consumer (findchainfloat(bot_dodge, true),
@@ -177,10 +185,10 @@ public sealed class Blaster : Weapon
         missile.BotDodgeRating = Primary.Damage;
 
         // settouch(missile, W_Blaster_Touch); — detonate + radius damage on contact.
-        missile.Touch = (self, other) => OnTouch(self, other);
+        missile.Touch = _onTouchDel ??= OnTouch;
 
         // setthink(missile, W_Blaster_Think) at +delay; the think arms MOVETYPE_FLY then SUB_Remove at +lifetime.
-        missile.Think = self => OnThink(self);
+        missile.Think = _onThinkDel ??= OnThink;
         missile.NextThink = Api.Clock.Time + Primary.Delay;
 
         // MUTATOR_CALLHOOK(EditProjectile, actor, missile) — lets mutators edit the just-spawned bolt
@@ -202,7 +210,7 @@ public sealed class Blaster : Weapon
     private void OnThink(Entity self)
     {
         self.MoveType = MoveType.Fly;
-        self.Think = s => Api.Entities.Remove(s); // SUB_Remove
+        self.Think = s_removeEntity; // SUB_Remove
         self.NextThink = Api.Clock.Time + Primary.Lifetime;
     }
 
@@ -210,6 +218,12 @@ public sealed class Blaster : Weapon
     // point, then remove the bolt. Hits other projectiles directly too (QC g_projectiles_interact path).
     private void OnTouch(Entity self, Entity other)
     {
+        if (Projectiles.NoImpactCheck(self, other))
+        {
+            Api.Entities.Remove(self);
+            return;
+        }
+
         self.Touch = null; // event_damage = func_null; prevent re-entry
 
         // QC g_projectiles_interact==1 hack (blaster.qc:16-22,38-39): if the toucher is itself a projectile
@@ -227,6 +241,14 @@ public sealed class Blaster : Weapon
         }
 
         Vector3 center = self.Origin + (self.Mins + self.Maxs) * 0.5f;
+        // Pull the splash origin slightly clear of a hit world/brush surface so RadiusDamage LOS rays
+        // never start inside/flush with the impacted plane and lose blast force on close-range shots.
+        if ((other is null || other.ClassName == "worldspawn" || other.Solid == Solid.Bsp)
+            && TouchTrace.TryGet(out TraceResult touchTrace)
+            && touchTrace.PlaneNormal != Vector3.Zero)
+        {
+            center += touchTrace.PlaneNormal * 0.5f;
+        }
         WeaponSplash.RadiusDamage(self, center, Primary.Damage, Primary.EdgeDamage, Primary.Radius,
             self.Owner, RegistryId, Primary.Force,
             forceScale: new Vector3(1f, 1f, Primary.ForceZScale), directHit: other); // QC force_xyzscale.z
@@ -235,11 +257,12 @@ public sealed class Blaster : Weapon
             other!.DamageForceScale = 0f; // restore: projectiles default to ignoring knockback
 
         WeaponSplash.ImpactSound(self, "weapons/laserimpact.wav"); // QC SND_LASERIMPACT (wr_impacteffect)
-        // QC: pointparticles(EFFECT_BLASTER_IMPACT, org2, w_backoff * 1000, 1) — the impact sprays back out of
-        // the surface along w_backoff (the impact plane normal). The bolt flew INTO the wall, so the reversed
-        // flight direction is the faithful w_backoff fallback (DP uses exactly -force_dir when no plane is hit).
-        Vector3 backoff = self.Velocity.LengthSquared() > 1e-6f ? -QMath.Normalize(self.Velocity) : Vector3.Zero;
-        EffectEmitter.Emit("BLASTER_IMPACT", center, backoff * 1000f);
+        // QC: pointparticles(EFFECT_BLASTER_IMPACT, org2, w_backoff * 1000, 1) — place 2u clear of the surface
+        // along the impact plane normal (WeaponSplash.ImpactOrigin) so particles never clip into the wall.
+        Vector3 backoff = TouchTrace.TryGet(out TraceResult impactTrace) && impactTrace.PlaneNormal != Vector3.Zero
+            ? impactTrace.PlaneNormal
+            : (self.Velocity.LengthSquared() > 1e-6f ? -QMath.Normalize(self.Velocity) : Vector3.UnitZ);
+        EffectEmitter.Emit("BLASTER_IMPACT", WeaponSplash.ImpactOrigin(self, touching: true), backoff * 1000f);
         Api.Entities.Remove(self);
     }
 }

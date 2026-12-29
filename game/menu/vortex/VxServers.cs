@@ -56,19 +56,38 @@ public static class VxServers
             if (s.Queried || s.Favorite) yield return s;
     }
 
+    private static int s_totalsRev = int.MinValue;
+    private static (int Servers, int Players) s_totals;
+    private static int s_totalsTextRev = int.MinValue;
+    private static int s_totalsTextLangVer = int.MinValue;
+    private static bool s_totalsTextLooking;
+    private static string s_totalsText = "";
+
     public static (int Servers, int Players) Totals()
     {
+        int rev = Browser.Revision;
+        if (rev == s_totalsRev) return s_totals;
         int n = 0, p = 0;
         foreach (ServerEntry s in Browser.Servers)
             if (s.Queried) { n++; p += s.Humans; }
-        return (n, p);
+        s_totalsRev = rev;
+        return s_totals = (n, p);
     }
 
     public static string TotalsText()
     {
+        int rev = Browser.Revision;
+        int langVer = Localization.Version;
         (int n, int p) = Totals();
-        if (n == 0) return Time.GetTicksMsec() - AskedAt < 4000 ? Localization.Tr("Looking for servers") : Localization.Tr("No servers found");
-        return $"{n} {Localization.Tr(n == 1 ? "server" : "servers")}, {p} {Localization.Tr(p == 1 ? "player online" : "players online")}";
+        bool looking = n == 0 && Time.GetTicksMsec() - AskedAt < 4000;
+        if (rev == s_totalsTextRev && langVer == s_totalsTextLangVer && looking == s_totalsTextLooking)
+            return s_totalsText;
+        s_totalsTextRev = rev;
+        s_totalsTextLangVer = langVer;
+        s_totalsTextLooking = looking;
+        if (n == 0)
+            return s_totalsText = looking ? Localization.Tr("Looking for servers") : Localization.Tr("No servers found");
+        return s_totalsText = $"{n} {Localization.Tr(n == 1 ? "server" : "servers")}, {p} {Localization.Tr(p == 1 ? "player online" : "players online")}";
     }
 
     // ---------------------------------------------------------------------------------------------- describing
@@ -85,7 +104,7 @@ public static class VxServers
 
     private static readonly Dictionary<string, string> ModNames = new(StringComparer.OrdinalIgnoreCase)
     {
-        ["instagib"] = "InstaGib", ["minstagib"] = "InstaGib", ["overkill"] = "Overkill", ["ok"] = "Overkill", ["cts"] = "Race CTS", ["xdf"] = "Defrag",
+        ["instagib"] = "InstaGib", ["minstagib"] = "InstaGib", ["overkill"] = "Overkill", ["ok"] = "Overkill", ["cts"] = "Race", ["xdf"] = "Defrag",
         ["defrag"] = "Defrag", ["xpm"] = "XPM", ["nix"] = "NIX", ["nexball"] = "Nexball", ["dodging"] = "Dodging", ["smb"] = "SMB",
     };
 
@@ -135,17 +154,18 @@ public static class VxServers
 
     public static string Name(ServerEntry s) => MenuColorCodes.Strip(s.Name).Trim() is { Length: > 0 } n ? n : s.Address;
 
-    public static Color PingColor(int ping, bool onLight = false) => ping < 0 ? Vx.Muted
-        : ping < 60 ? onLight ? Vx.Ink : Vx.Frost
-        : ping < 150 ? onLight ? new Color("8a5a00") : Vx.Amber
-        : onLight ? new Color("b3261e") : new Color("ff8a72");
+    public static Color PingColor(int ping) => ping < 0 ? Vx.Muted
+        : ping < 60 ? Vx.Frost
+        : ping < 150 ? Vx.Amber
+        : new Color("ff8a72");
 
     // --------------------------------------------------------------------------------------------- quick play
 
     public static HashSet<string> QuickModes()
     {
         var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (string m in MenuState.Cvars.GetString(ModesCvar).Split(' ', StringSplitOptions.RemoveEmptyEntries)) set.Add(m);
+        foreach (string m in MenuState.Cvars.GetString(ModesCvar).Split(' ', StringSplitOptions.RemoveEmptyEntries))
+            if (!GameTypes.IsHidden(m)) set.Add(m);
         return set;
     }
 
@@ -215,7 +235,13 @@ public static class VxServers
             if (MultiplayerScreen.LegacyConnectRequested is { } legacy && VortexArena.Game.Legacy.LegacyData.IsConfigured(MenuState.Cvars))
                 legacy(old.Address);
             else
-                host.Menu?.Push(new DialogIncompatibleServer(old.Name, old.Address));
+            {
+                string who = MenuColorCodes.Strip(old.Name).Trim();
+                if (who.Length == 0) who = old.Address;
+                host.Ask("Xonotic server",
+                    $"{who}\n\nThis is a stock Xonotic server. Vortex Arena joins Xonotic servers in legacy compatibility mode automatically when Xonotic game data is configured.\n\nSet legacy_xonotic_data in the console to a Xonotic \"data\" folder, or pick a Vortex Arena server.",
+                    ("OK", () => { }));
+            }
             return;
         }
         Browser.Connect(address);

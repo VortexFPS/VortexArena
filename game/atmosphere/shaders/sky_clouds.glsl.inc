@@ -66,7 +66,7 @@ vec4 cloudVolume(vec3 ro, vec3 rd, float tmax, int steps, float jitter) {
     vec3 total = vec3(0); float through = 1.0, mean = 0.0, weight = 0.0, t = a;
     float base = min((b - a) / float(steps), 260.0); int empty = 0;
     for (int i = 0; i < steps * 3 && t < b; i++) {
-        float dt = max(base * 0.7, t * 0.9 / float(steps)) * (empty > 3 ? 1.8 : 1.0); float at = t + dt * jitter; t += dt;
+        float dt = min(b - t, max(base * 0.7, t * 0.65 / float(steps)) * (empty > 3 ? 1.3 : 1.0)); float at = t + dt * jitter; t += dt;
         vec3 p = ro + rd * at; float d = cloudAt(p, true);
         if (d <= 0.001) { empty++; continue; }
         empty = 0;

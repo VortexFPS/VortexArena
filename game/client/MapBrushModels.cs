@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using Godot;
+using VortexArena.Common.Gameplay;
 using VortexArena.Net;
 using NVec3 = System.Numerics.Vector3;
 
@@ -19,12 +20,17 @@ internal sealed partial class MapBrushModels : Node3D
         public Aabb WorldAabb = localAabb;
         public bool WorldAabbValid;
         public bool CulledHidden;
+        public bool FadedHidden;
+        public float SnapshotAlpha = 1f;
+        public float LastEffectiveAlpha = 1f;
+        public WallDistanceFade? DistanceFade;
         public NVec3 Origin, Angles;
         public byte Scale;
         public MapBgmModels.ModelFade? Fade;
     }
 
     private readonly Dictionary<string, (ArrayMesh Mesh, Aabb LocalAabb)> _meshes = new();
+    private readonly Dictionary<string, WallDistanceFade> _fades = new();
     private readonly Dictionary<int, Instance> _instances = new();
     private readonly Dictionary<Shader, Shader?> _fadeShaders = new();
     private readonly List<int> _removed = new();
@@ -36,6 +42,54 @@ internal sealed partial class MapBrushModels : Node3D
     internal GeometryInstance3D.ShadowCastingSetting CastShadow { get; init; } = GeometryInstance3D.ShadowCastingSetting.Off;
 
     internal void Add(int index, ArrayMesh mesh) => _meshes.Add($"*{index}", (mesh, mesh.GetAabb()));
+
+    /// <summary>Register authored <c>func_clientwall</c>/<c>func_clientillusionary</c> distance-fade settings
+    /// for inline submodel <c>*index</c>.</summary>
+    internal void AddFade(int index, WallDistanceFade fade)
+    {
+        if (fade.IsActive)
+            _fades[$"*{index}"] = fade;
+    }
+
+    /// <summary>Append 1-triangle GPU warmup meshes for every unique surface material used by inline brush
+    /// submodels (<c>*1..*N</c> doors, lifts, grates, glass) so their Vulkan pipelines compile during map load
+    /// instead of causing mid-match <c>SYNC[surface]</c> hitches when a door/brush first enters view.</summary>
+    internal void AppendWarmupNodes(List<Node3D> dst)
+    {
+        if (_meshes.Count == 0)
+            return;
+        var seenShaders = new HashSet<Shader>();
+        var seenMats = new HashSet<ulong>();
+        ArrayMesh? tri = null;
+        int idx = 0;
+        foreach ((ArrayMesh mesh, Aabb _) in _meshes.Values)
+        {
+            int sc = mesh.GetSurfaceCount();
+            for (int s = 0; s < sc; s++)
+            {
+                Material? mat = mesh.SurfaceGetMaterial(s);
+                if (mat is null) continue;
+                if (mat is ShaderMaterial sm)
+                {
+                    if (sm.Shader is null || !seenShaders.Add(sm.Shader))
+                        continue;
+                }
+                else if (!seenMats.Add(mat.GetInstanceId()))
+                {
+                    continue;
+                }
+                tri ??= GpuWarmPass.BuildWorldTriangleForWarmup();
+                dst.Add(new MeshInstance3D
+                {
+                    Name = $"WarmBrushMat_{idx++}",
+                    Mesh = tri,
+                    MaterialOverride = mat,
+                    Layers = Layers,
+                    CastShadow = CastShadow,
+                });
+            }
+        }
+    }
 
     internal void Sync(IReadOnlyDictionary<int, NetEntityState> states)
     {
@@ -76,6 +130,8 @@ internal sealed partial class MapBrushModels : Node3D
             instance.Node.Name = $"Brush_{id}";
             instance.Node.Layers = Layers;
             instance.Node.CastShadow = CastShadow;
+            if (_fades.TryGetValue(state.Model, out WallDistanceFade fade))
+                instance.DistanceFade = fade;
             _instances.Add(id, instance);
             AddChild(instance.Node);
             _transformGen++;
@@ -83,22 +139,72 @@ internal sealed partial class MapBrushModels : Node3D
 
         if (!instance.WorldAabbValid || instance.Origin != state.Origin || instance.Angles != state.Angles || instance.Scale != state.Scale)
         {
-            instance.Origin = state.Origin;
-            instance.Angles = state.Angles;
-            instance.Scale = state.Scale;
-            Basis basis = Coords.EntityBasis(state.Angles, state.Model);
-            if (state.Scale != 0)
-                basis = basis.Scaled(Vector3.One * NetEntityState.DecodeScale(state.Scale));
-            Transform3D xform = new(basis, Coords.ToGodot(state.Origin));
-            instance.Node.Transform = xform;
-            instance.WorldAabb = TransformAabb(in xform, in instance.LocalAabb);
-            instance.WorldAabbValid = true;
-            _transformGen++;
+            ApplyTransform(instance, state.Origin, state.Angles, state.Scale, state.Model);
         }
 
-        if (state.Alpha != 0)
+        instance.SnapshotAlpha = state.Alpha == 0 ? 1f : state.Alpha / 255f;
+        ApplyEffectiveAlpha(instance);
+    }
+
+    /// <summary>
+    /// Advance moving inline brush visuals smoothly at display framerate (called once per render frame in
+    /// <c>NetGame.PumpManagedChildren</c> before <see cref="CullFrame"/>). Static brushes are unchanged so
+    /// their transform/AABB stay untouched and <c>_transformGen</c> does not bump.
+    /// </summary>
+    internal void UpdateAnimatedPoses(VortexArena.Game.Net.ClientNet? client, float subticLead)
+    {
+        if (client is null || _instances.Count == 0)
+            return;
+        using var scope = FrameProfiler.Scope("map.brush-sync");
+        foreach (var (id, instance) in _instances)
+        {
+            if (!client.TrySampleBrushPose(id, subticLead, out NVec3 origin, out NVec3 angles))
+                continue;
+            if (!float.IsFinite(origin.LengthSquared()) || !float.IsFinite(angles.LengthSquared()))
+                continue;
+            if (!instance.WorldAabbValid || instance.Origin != origin || instance.Angles != angles)
+                ApplyTransform(instance, origin, angles, instance.Scale, instance.Model);
+        }
+    }
+
+    private void ApplyTransform(Instance instance, NVec3 origin, NVec3 angles, byte scale, string model)
+    {
+        instance.Origin = origin;
+        instance.Angles = angles;
+        instance.Scale = scale;
+        Basis basis = Coords.EntityBasis(angles, model);
+        if (scale != 0)
+            basis = basis.Scaled(Vector3.One * NetEntityState.DecodeScale(scale));
+        Transform3D xform = new(basis, Coords.ToGodot(origin));
+        instance.Node.Transform = xform;
+        instance.WorldAabb = TransformAabb(in xform, in instance.LocalAabb);
+        instance.WorldAabbValid = true;
+        _transformGen++;
+    }
+
+    private void ApplyEffectiveAlpha(Instance instance)
+    {
+        float alpha = instance.SnapshotAlpha;
+        if (instance.DistanceFade is { } df && instance.WorldAabbValid && CameraFrustumCache.Valid)
+        {
+            NVec3 camQ = Coords.ToQuake(CameraFrustumCache.CameraTransform.Origin);
+            NVec3 centerQ = Coords.ToQuake(instance.WorldAabb.GetCenter());
+            alpha *= df.Evaluate(camQ, centerQ);
+        }
+
+        bool fadedHidden = alpha <= 0.003f;
+        instance.FadedHidden = fadedHidden;
+        instance.Node.Visible = !instance.CulledHidden && !fadedHidden;
+        if (!fadedHidden && (alpha < 0.999f || instance.Fade is not null))
+        {
             instance.Fade ??= new MapBgmModels.ModelFade(instance.Node, _fadeShaders);
-        instance.Fade?.SetAlpha(state.Alpha == 0 ? 1f : state.Alpha / 255f);
+            if (MathF.Abs(alpha - instance.LastEffectiveAlpha) > 0.002f
+                || (instance.LastEffectiveAlpha >= 0.999f) != (alpha >= 0.999f))
+            {
+                instance.Fade.SetAlpha(alpha);
+                instance.LastEffectiveAlpha = alpha;
+            }
+        }
     }
 
     private ulong _transformGen = 1;
@@ -157,8 +263,10 @@ internal sealed partial class MapBrushModels : Node3D
             if (hidden != inst.CulledHidden)
             {
                 inst.CulledHidden = hidden;
-                inst.Node.Visible = !hidden;
+                inst.Node.Visible = !hidden && !inst.FadedHidden;
             }
+            if (inst.DistanceFade is not null)
+                ApplyEffectiveAlpha(inst);
         }
     }
 

@@ -236,9 +236,25 @@ public static class BspCollisionBuilder
             }
             else AppendPatchBrushes(bsp, m.FirstFace, m.FaceCount, brushes.Add);
 
-            submodels.Add(modelBounds is not null
-                ? new Submodel($"*{mi}", modelBounds[mi].Mins, modelBounds[mi].Maxs, brushes.ToArray())
-                : new Submodel($"*{mi}", m.Mins, m.Maxs, brushes.ToArray()));
+            Vector3 smMins = modelBounds is not null ? modelBounds[mi].Mins : m.Mins;
+            Vector3 smMaxs = modelBounds is not null ? modelBounds[mi].Maxs : m.Maxs;
+            // Defensive fallback: if a brush-only submodel (e.g. a trigger with numFaces == 0) has degenerate
+            // header bounds in the BSP models lump, derive its bounds from its built brushes so SetModel/AbsMin/AbsMax
+            // and the trigger area grid still cover the volume.
+            if (brushes.Count > 0 && smMins == smMaxs)
+            {
+                Vector3 lo = brushes[0].Mins;
+                Vector3 hi = brushes[0].Maxs;
+                for (int bi = 1; bi < brushes.Count; bi++)
+                {
+                    lo = Vector3.Min(lo, brushes[bi].Mins);
+                    hi = Vector3.Max(hi, brushes[bi].Maxs);
+                }
+                smMins = lo;
+                smMaxs = hi;
+            }
+
+            submodels.Add(new Submodel($"*{mi}", smMins, smMaxs, brushes.ToArray()));
         }
 
         return new Result
@@ -269,7 +285,40 @@ public static class BspCollisionBuilder
             def.IsBrushModel = true;
             def.Mins = sm.Mins;
             def.Maxs = sm.Maxs;
-            def.CollisionBrushes = sm.Brushes ?? Array.Empty<Brush>();
+            Brush[] brushes = sm.Brushes ?? Array.Empty<Brush>();
+            // Precompute immutable submodel AABB SAT plane tables once at registration time instead of
+            // lazily allocating on the hot entity-trace path during gameplay / NeuralStagnantDetour.
+            // Strip any null elements (e.g. from hand-constructed Submodels) so downstream consumers
+            // such as ModelDef.GetBrushFlags never hit NullReferenceException, with zero extra
+            // allocations on the normal all-non-null path.
+            int nonNullCount = 0;
+            for (int i = 0; i < brushes.Length; i++)
+            {
+                if (brushes[i] is { } b)
+                {
+                    b.GetAabbSatPlanes();
+                    nonNullCount++;
+                }
+            }
+            if (nonNullCount == brushes.Length)
+            {
+                def.CollisionBrushes = brushes;
+            }
+            else if (nonNullCount == 0)
+            {
+                def.CollisionBrushes = Array.Empty<Brush>();
+            }
+            else
+            {
+                var compacted = new Brush[nonNullCount];
+                int dst = 0;
+                for (int i = 0; i < brushes.Length; i++)
+                {
+                    if (brushes[i] is { } b)
+                        compacted[dst++] = b;
+                }
+                def.CollisionBrushes = compacted;
+            }
             if (sm.Surfaces is not null)
                 def.Surfaces = sm.Surfaces;
         }

@@ -66,17 +66,31 @@ public sealed class ConfigInterpreter
     private static readonly HashSet<string> NonCvarCommands = new(StringComparer.OrdinalIgnoreCase)
     {
         "bind", "unbind", "unbindall", "in_bind", "in_bindmap", "in_releaseall", "bindlist",
-        "sv_cmd", "cl_cmd", "menu_cmd", "cmd", "rcon", "rcon_secure",
-        "map", "changelevel", "gotomap", "gametype", "kill", "give", "god", "noclip", "impulse",
+        "sv_cmd", "cl_cmd", "menu_cmd", "cmd", "rcon",
+        "map", "devmap", "changelevel", "chmap", "gotomap", "gametype", "endmatch",
+        "kill", "give", "god", "noclip", "impulse", "team", "selectteam",
         "say", "say_team", "tell", "name", "color", "playermodel", "playerskin",
-        "kick", "ban", "banlist", "status", "quit", "disconnect", "connect", "reconnect",
+        "kick", "ban", "banlist", "bans", "status", "quit", "disconnect", "connect", "reconnect",
+        "playdemo", "timedemo", "stopdemo", "record", "stop",
+        "saveconfig", "writeconfig", "ls", "dir", "which", "aliaslist",
         // `maxplayers <n>` (DP host_cmd.c:2517) is a COMMAND, not a cvar — xonotic-server.cfg:31 ships one and
         // without this entry the bare-assignment path below would mint a phantom `maxplayers` cvar that nothing
         // reads. ConfigLoader registers the real handler (ServerSlots.RegisterCommand) before any exec, which
         // pre-empts this list anyway; the entry is what protects a bare interpreter that skipped that wiring.
         "maxplayers",
-        "defer", "wait", "echo", "toggle", "cycle", "inc", "dec", "play", "play2", "playall",
+        "defer", "defer_clear", "defer_clear_all", "wait", "echo", "toggle", "cycle", "inc", "dec", "play", "play2", "playall",
         "cd", "sv_startdownload", "prvm_language", "fpredict", "fdisconnect", "togglemenu",
+        // The demo, camera-path, capture and relay commands live on the running world, not here: without an entry,
+        // `demo_seek 30` minted a cvar named demo_seek and the replay keys (demo_speed -1, demo_seek +5) did nothing.
+        // ReplayConsoleRoutingTests holds this in step with what game/net registers.
+        "record", "playdemo", "stop", "capture", "relay_status",
+        "camera_director", "camera_follow",
+        "demo_pause", "demo_seek", "demo_speed", "demo_slower", "demo_faster", "demo_step", "demo_time", "demo_at",
+        "demo_at_clear", "demo_bind", "demo_unbind", "demo_live", "demo_markers", "demo_bookmark",
+        "demo_bookmark_next", "demo_bookmark_prev",
+        "campath_new", "campath_load", "campath_save", "campath_list", "campath_info", "campath_key", "campath_shot",
+        "campath_play", "campath_stop", "campath_record", "campath_goto", "campath_select", "campath_players",
+        "campath_rename", "campath_undo", "campath_redo", "campath_edit", "campath_bind", "campath_unbind",
         "alias", "unalias", "exec", "set", "seta", // builtins (already handled; listed for completeness)
     };
 
@@ -140,6 +154,10 @@ public sealed class ConfigInterpreter
     /// </summary>
     public Action<string>? CvarArchiveHook { get; set; }
 
+    /// <summary>An explicit assignment of a cvar's current value. Complements a store's value-change
+    /// notification for hosts mirroring user choices to another store that can diverge independently.</summary>
+    public event Action<string>? CvarReassigned;
+
     /// <summary>
     /// Optional host callback fired with <c>(name, description)</c> for a <c>set name value "description"</c>
     /// line — DP's third <c>Cvar_Set_f</c> argument, which becomes <c>cvar_t.description</c> and is what
@@ -167,6 +185,14 @@ public sealed class ConfigInterpreter
         _commands[name] = handler;
         if (!string.IsNullOrWhiteSpace(description))
             _commandHelp[name] = description!;
+    }
+
+    /// <summary>Remove a temporary host command only if another owner hasn't replaced its handler.</summary>
+    public void UnregisterCommand(string name, Action<IReadOnlyList<string>> handler)
+    {
+        if (!_commands.TryGetValue(name, out var current) || current != handler) return;
+        _commands.Remove(name);
+        _commandHelp.Remove(name);
     }
 
     /// <summary>The one-line help for a registered command (DP <c>cmd_function_t.description</c>), or "".</summary>
@@ -493,8 +519,15 @@ public sealed class ConfigInterpreter
     /// <summary>Assign a cvar, swallowing any facade error (a ReadOnly cvar, etc.) so the load never aborts.</summary>
     private void SafeSet(string name, string value)
     {
-        try { _cvars.Set(name, value); }
-        catch (Exception ex) { Diag($"set '{name}' failed: {ex.Message}"); }
+        bool repeated;
+        try
+        {
+            // The first write of an empty value also raises no change notification.
+            repeated = CvarReassigned is not null && (_cvars.Has(name) ? _cvars.GetString(name) : "") == value;
+            _cvars.Set(name, value);
+        }
+        catch (Exception ex) { Diag($"set '{name}' failed: {ex.Message}"); return; }
+        if (repeated) CvarReassigned?.Invoke(name);
     }
 
     // =============================================================================================
@@ -659,7 +692,7 @@ public sealed class ConfigInterpreter
 
     /// <summary>
     /// Split a script/line into individual command strings, stripping <c>//</c> and <c>/* */</c> comments and
-    /// breaking on top-level <c>;</c> and newlines — all while respecting double-quoted spans (so a <c>;</c> or
+    /// breaking on physical line endings and unquoted <c>;</c> (so a <c>;</c> or
     /// <c>//</c> inside a quoted alias body or description is preserved). Quote characters and escapes are kept
     /// intact for <see cref="Tokenize"/> to interpret. Returns trimmed, non-empty command strings.
     /// </summary>
@@ -682,9 +715,18 @@ public sealed class ConfigInterpreter
         {
             char c = text[i];
 
+            // DP Cbuf_ParseText ends a command at every physical line break, even inside quotes.
+            if (c is '\r' or '\n')
+            {
+                inQuotes = false;
+                Flush();
+                i++;
+                continue;
+            }
+
             if (inQuotes)
             {
-                if (c == '\\' && i + 1 < n)
+                if (c == '\\' && i + 1 < n && text[i + 1] is not ('\r' or '\n'))
                 {
                     sb.Append(c).Append(text[i + 1]); // keep the escape pair for Tokenize
                     i += 2;
@@ -700,11 +742,14 @@ public sealed class ConfigInterpreter
             // not in quotes
             if (c == '/' && i + 1 < n && text[i + 1] == '/')
             {
-                while (i < n && text[i] != '\n')
+                while (i < n && text[i] is not ('\r' or '\n'))
                     i++;
                 continue;
             }
-            if (c == '/' && i + 1 < n && text[i + 1] == '*')
+            // Only start a /* ... */ block comment at a token boundary (start of command or after whitespace),
+            // never mid-token — otherwise path globs like `ls maps/*.bsp` (commands.cfg's `bsp` alias) get truncated.
+            if (c == '/' && i + 1 < n && text[i + 1] == '*'
+                && (sb.Length == 0 || char.IsWhiteSpace(sb[^1])))
             {
                 i += 2;
                 while (i + 1 < n && !(text[i] == '*' && text[i + 1] == '/'))
@@ -719,7 +764,7 @@ public sealed class ConfigInterpreter
                 i++;
                 continue;
             }
-            if (c == '\n' || c == ';')
+            if (c == ';')
             {
                 Flush();
                 i++;

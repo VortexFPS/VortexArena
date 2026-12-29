@@ -14,6 +14,7 @@ using System.Net;
 using System.Net.Http;
 using System.Net.Sockets;
 using System.Text;
+using VortexArena.Legacy.Crypto;
 
 namespace VortexArena.Legacy.Downloads;
 
@@ -72,6 +73,11 @@ public sealed class LegacyUriRequest
     public string? UserAgent { get; init; }
     /// <summary>See <see cref="LegacyFetchRequest.AllowPrivateHosts"/>.</summary>
     public bool AllowPrivateHosts { get; init; }
+    /// <summary>
+    /// Base64 <c>X-D0-Blind-ID-Detached-Signature</c> header value attached when <c>crypto_uri_postbuf</c>
+    /// signs a request with a local <c>d0_blind_id</c> identity slot. Null when unsigned.
+    /// </summary>
+    public string? DetachedSignatureHeader { get; init; }
 }
 
 /// <summary>The outcome of one request: a <see cref="LegacyUriStatus"/> (or an HTTP status), what was received
@@ -127,12 +133,14 @@ public sealed class HttpUriFetcher : ILegacyUriFetcher
 
         Uri url = request.Url;
         bool post = request.PostContentType is not null;
+        string? signatureHeader = request.DetachedSignatureHeader;
         int cap = Math.Clamp(request.MaxResponseBytes, 1, 1 << 20);
         for (int hop = 0; ; hop++)
         {
             using HttpRequestMessage message = new(post ? HttpMethod.Post : HttpMethod.Get, url);
             if (!string.IsNullOrEmpty(request.UserAgent)) message.Headers.TryAddWithoutValidation("User-Agent", request.UserAgent);
             if (!string.IsNullOrEmpty(request.Referer)) message.Headers.TryAddWithoutValidation("Referer", request.Referer);
+            if (!string.IsNullOrEmpty(signatureHeader)) message.Headers.TryAddWithoutValidation(D0BlindId.DetachedSignatureHeaderName, signatureHeader);
             message.Headers.TryAddWithoutValidation("Accept", "*/*");
             if (post)
             {
@@ -150,9 +158,20 @@ public sealed class HttpUriFetcher : ILegacyUriFetcher
                 if (!location.IsAbsoluteUri) location = new Uri(url, location);
                 if (HttpPackageFetcher.CheckUrl(location) is { } badTarget)
                     return new LegacyUriResult(LegacyUriStatus.Failed, Array.Empty<byte>(), "redirected to an address that is not allowed: " + badTarget);
+                bool sameOrigin = string.Equals(url.Scheme, location.Scheme, StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(url.Host, location.Host, StringComparison.OrdinalIgnoreCase)
+                    && url.Port == location.Port;
                 url = location;
                 // libcurl's default: a POST redirected by 301, 302 or 303 is repeated as a GET; 307 and 308 keep it.
-                if (status is 301 or 302 or 303) post = false;
+                if (status is 301 or 302 or 303)
+                {
+                    post = false;
+                    signatureHeader = null;
+                }
+                else if (!sameOrigin)
+                {
+                    signatureHeader = null;
+                }
                 continue;
             }
 
@@ -217,6 +236,8 @@ public sealed class LegacyUriRequests : IDisposable
     public Action<string> Print { get; set; } = _ => { };
     /// <summary>Replaces the monotonic clock of the rate limit (seconds). For tests.</summary>
     public Func<double>? Clock { get; set; }
+    /// <summary>Local identity store used to sign <c>crypto_uri_postbuf</c> requests with <c>X-D0-Blind-ID-Detached-Signature</c>.</summary>
+    public LegacyIdentityStore? IdentityStore { get; set; }
 
     /// <summary>Whether uri_get can work at all: what decides if DP_QC_URI_GET and DP_QC_URI_POST are advertised.</summary>
     public bool Available => _limits.Enabled && !_disposed;
@@ -232,7 +253,9 @@ public sealed class LegacyUriRequests : IDisposable
     /// </summary>
     /// <param name="id">The program's own number for the request, given back with the outcome.</param>
     /// <param name="postContentType">Null for a GET.</param>
-    public bool Begin(string url, float id, string? postContentType = null, byte[]? postBody = null)
+    /// <param name="postBody">Optional POST payload bytes.</param>
+    /// <param name="keyId">Optional <c>d0_blind_id</c> key slot (0..15) for detached signing; negative leaves unsigned.</param>
+    public bool Begin(string url, float id, string? postContentType = null, byte[]? postBody = null, int keyId = -1)
     {
         if (!Available) return false;   // "if(!curl_dll || !curl_enabled.integer) return false", silently
         ArgumentNullException.ThrowIfNull(url);
@@ -254,17 +277,26 @@ public sealed class LegacyUriRequests : IDisposable
         if (!TakeToken())
             return Refuse($"uri_get: \"{Shown(urlText)}\" refused: the program starts requests faster than one every {_limits.RefillSeconds.ToString("0.#", System.Globalization.CultureInfo.InvariantCulture)} s");
 
+        byte[]? effectiveBody = postContentType is null ? null : postBody ?? Array.Empty<byte>();
+        string? signatureHeader = null;
+        if (keyId >= 0 && IdentityStore is { } store)
+        {
+            byte[] payloadToSign = effectiveBody ?? Encoding.UTF8.GetBytes(address.PathAndQuery);
+            signatureHeader = store.SignDetached(keyId, payloadToSign);
+        }
+
         _items.Add(new Item
         {
             Id = id,
             Request = new LegacyUriRequest
             {
-                Url = address, PostContentType = postContentType, PostBody = postContentType is null ? null : postBody ?? Array.Empty<byte>(),
+                Url = address, PostContentType = postContentType, PostBody = effectiveBody,
                 MaxResponseBytes = Math.Clamp(_limits.MaxResponseBytes, 1, 16384), MaxRedirects = _limits.MaxRedirects,
                 ConnectTimeoutSeconds = _limits.ConnectTimeoutSeconds, TotalTimeoutSeconds = _limits.TotalTimeoutSeconds,
                 // dpsnprintf(di->referer, ..., "dp://%s/", cls.netcon ? cls.netcon->address : "notconnected.invalid")
                 Referer = ServerHost.Length == 0 ? "dp://notconnected.invalid/" : $"dp://{(ServerHost.Contains(':') && !ServerHost.StartsWith('[') ? "[" + ServerHost + "]" : ServerHost)}:{ServerPort}/",
                 UserAgent = _limits.UserAgent, AllowPrivateHosts = ServerIsPrivate,
+                DetachedSignatureHeader = signatureHeader,
             },
         });
         Started++;

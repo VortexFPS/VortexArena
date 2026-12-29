@@ -340,7 +340,7 @@ internal sealed partial class AtmoPage : VBoxContainer
         if (_values is null || _preset is null)
             return;
         AtmoValues next = _values.Clone();
-        next.Set("seed", Random.Shared.Next(1, 999));
+        next.Set("seed", Random.Shared.Next(1, 999)); // capture-audit: map editor atmosphere panel randomize button
         Commit(TextOf(next));
     }
 

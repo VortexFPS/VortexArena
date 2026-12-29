@@ -130,6 +130,9 @@ public sealed partial class SvServer
         client.Ping = 0;
         connection.LastMoveSequence = 0;
         connection.NumSkippedEntityFrames = 0;
+        connection.ConfirmedModelCount = int.MaxValue;
+        connection.InFlightModelCount = 0;
+        connection.QueuedModelCount = 0;
         connection.UnreliableMsg.Clear();
         connection.UnreliableSplitPoints.Clear();
         connection.Download?.Abort();
@@ -240,10 +243,40 @@ public sealed partial class SvServer
         }
 
         // also send MSG_ALL to people who are past ClientConnect, but not spawned yet
+        FlushReliableDatagramToClients(host);
+    }
+
+    private void FlushReliableDatagramToClients(SvqcHost host)
+    {
+        bool hadLateModel = host.ConsumeLateModelPrecache(out int firstNewIndex, out int modelCount);
+        if (host.ReliableDatagram.Length == 0 && !hadLateModel) return;
+        ReadOnlySpan<byte> payload = host.ReliableDatagram.WrittenSpan;
         foreach (SvClient client in _clients)
-            if (client.Connection is { } connection && (client.Begun || client.ClientConnectCalled))
-                connection.Message.WriteBytes(host.ReliableDatagram.WrittenSpan);
+            if (client.Connection is SvNetConnection connection && (client.Begun || client.ClientConnectCalled))
+            {
+                if (payload.Length > 0) connection.Message.WriteBytes(payload);
+                if (hadLateModel)
+                {
+                    if (connection.ConfirmedModelCount == int.MaxValue || firstNewIndex < connection.ConfirmedModelCount)
+                        connection.ConfirmedModelCount = firstNewIndex;
+                    if (modelCount > connection.QueuedModelCount)
+                        connection.QueuedModelCount = modelCount;
+                }
+            }
         host.ReliableDatagram.Clear();
+    }
+
+    private static void AdvancePrecacheConfirmation(SvNetConnection connection)
+    {
+        if (connection.Channel.ReliableInFlight) return;
+        if (connection.InFlightModelCount > connection.ConfirmedModelCount)
+            connection.ConfirmedModelCount = connection.InFlightModelCount;
+        if (connection.ConfirmedModelCount >= connection.QueuedModelCount && connection.QueuedModelCount > 0)
+        {
+            connection.ConfirmedModelCount = int.MaxValue;
+            connection.InFlightModelCount = 0;
+            connection.QueuedModelCount = 0;
+        }
     }
 
     // ---- SV_SendClientDatagram ------------------------------------------------------------------------
@@ -252,6 +285,8 @@ public sealed partial class SvServer
     {
         DpNetChannel channel = connection.Channel;
         if (!channel.CanSend(RealTime)) return;
+        AdvancePrecacheConfirmation(connection);
+        FlushReliableDatagramToClients(host);
 
         // limit the rate to the highest known good rate for the sake of old clients
         int maxRate = Math.Max(NetMinRate, (int)Cvar("sv_maxrate", 1000000));
@@ -285,6 +320,9 @@ public sealed partial class SvServer
             // add the client specific data to the datagram
             Span<int> stats = client.Stats;
             WriteClientData(host, client, connection, msg, stats);
+            // Flush any late svc_precache produced by WriteClientData (e.g. a newly used weapon model)
+            // before sending entities or transmitting the datagram so the reliable precache is queued first.
+            FlushReliableDatagramToClients(host);
             // now update the stats[] array using any registered custom fields
             UpdateCustomStats(host, client.Edict, stats);
             // set host_client->statsdeltabits
@@ -295,6 +333,7 @@ public sealed partial class SvServer
             if (connection.UnreliableMsg.Length > 0) WriteUnreliableMessages(connection, msg, maxSize / 2, maxSize2);
             // now write as many entities as we can fit, and also sends stats
             WriteEntitiesToClient(host, client, connection, msg, maxSize);
+            FlushReliableDatagramToClients(host);
         }
         else if (RealTime > connection.KeepAliveTime)
         {
@@ -310,9 +349,12 @@ public sealed partial class SvServer
 
         // send the datagram
         channel.SuppressNewReliables = client.SendSignon == 2;
+        bool wasReliableInFlight = channel.ReliableInFlight;
         _scratch.Clear();
         // NetConn_SendUnreliableMessage: nothing unreliable to say still lets a reliable message go
         channel.Transmit(msg.Overflowed ? ReadOnlySpan<byte>.Empty : msg.WrittenSpan, RealTime, _scratch, clientRate, client.RateBurst);
+        if (!wasReliableInFlight && connection.Message.Length == 0 && connection.QueuedModelCount > connection.InFlightModelCount)
+            connection.InFlightModelCount = connection.QueuedModelCount;
         foreach (byte[] datagram in _scratch) Send(connection, datagram);
         if (client.SendSignon == 1 && connection.Message.Length == 0)
             client.SendSignon = 2;   // prevent reliable until client sends prespawn (this is the keepalive phase)
@@ -779,6 +821,8 @@ public sealed partial class SvServer
             if ((s.Net.Effects & EfNoDraw) != 0) return;
             // LadyHavoc: only send entities with a model or important effects
             if (s.Net.ModelIndex == 0 && s.SpecialVisibilityRadius == 0) return;
+            // Defer entities referencing a model index whose late svc_precache has not been ACKed by this client yet.
+            if (s.Net.ModelIndex > 0 && s.Net.ModelIndex >= connection.ConfirmedModelCount) return;
 
             bool isBModel = s.Net.ModelIndex != 0 && host.ModelName(s.Net.ModelIndex) is { Length: > 0 } name && name[0] == '*';
             // viewmodels don't have visibility checking

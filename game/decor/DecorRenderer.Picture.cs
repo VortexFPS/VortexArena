@@ -23,6 +23,7 @@ public sealed partial class DecorRenderer
         public AssetSystem? Assets;
         public MapLighting MapLighting;
         public bool Editable;
+        public float UnlitAmbientFloor;
         public DecorLightingPreviewConfig LightingConfig = DecorLightingPreviewConfig.Empty;
         public Func<DecorSolution, DecorLightingPreviewConfig>? LightingFor;
         public Prepared? Prepared; // only while it is being built
@@ -32,6 +33,7 @@ public sealed partial class DecorRenderer
         public IReadOnlyList<DecorSolvedPiece> Former = [];
         public (Vector3[] Points, int[] Indices)? Skylights;
         public (Texture2D Texture, Vector4[] Sites, int Count)? Surroundings;
+        public DecorRadiance? RadianceCapture;
 
         public Node3D? PiecesRoot, ShadowsRoot, SurfacesRoot, LightsRoot;
         public MeshInstance3D? ContactShadows;
@@ -39,14 +41,18 @@ public sealed partial class DecorRenderer
         public Vector3 ContactScale, ContactOffset;
 
         public readonly HashSet<int> SunlitRooms = new();
+        public bool DirectSun;
+        public readonly List<DecorRoomLight.LiveWorldLight> WorldLiveLights = new();
+        public readonly HashSet<ShaderMaterial> SunlitMaterials = new(ReferenceEqualityComparer.Instance);
         public readonly Dictionary<int, RoomKit> Rooms = new();
         public readonly Dictionary<CasterBlock, MeshInstance3D> ShadowBlocks = new();
-        public readonly Dictionary<KitMaterialKey, ShaderMaterial> KitMaterials = new();
+        public readonly Dictionary<(KitMaterialKey Key, bool Sunlit, int Cx, int Cy, int Cz), ShaderMaterial> KitMaterials = new();
         public readonly Dictionary<CutoutShadowKey, ShaderMaterial> CutoutShadowMaterials = new();
         public RoomKit? Scatter;
         public readonly Dictionary<Resource, Func<UInt128?>> Uploaded = new(ReferenceEqualityComparer.Instance);
         public readonly List<ShaderMaterial> ActiveMaterials = new();
         public readonly List<ShaderMaterial> SurfaceMaterials = new();
+        public readonly Dictionary<ShaderMaterial, (System.Numerics.Vector3 Min, System.Numerics.Vector3 Max)> MaterialBounds = new(ReferenceEqualityComparer.Instance);
         public readonly Dictionary<int, ShaderMaterial> ResolvedSurfaces = new();
         public readonly Dictionary<(int BrushId, int FaceIndex), ShaderMaterial> ResolvedFaces = new();
         public readonly Dictionary<string, DecorSolvedPiece> PiecesById = new(StringComparer.OrdinalIgnoreCase);
@@ -66,6 +72,7 @@ public sealed partial class DecorRenderer
     private AssetSystem? _assets => _picture.Assets;
     private MapLighting _mapLighting => _picture.MapLighting;
     private bool _editable => _picture.Editable;
+    private float _unlitAmbientFloor => _picture.UnlitAmbientFloor;
     private bool Enhanced => _mapLighting.Path == LightingPath.Enhanced;
     private DecorLightingPreviewConfig _lightingConfig { get => _picture.LightingConfig; set => _picture.LightingConfig = value; }
     private Func<DecorSolution, DecorLightingPreviewConfig>? _lightingFor { get => _picture.LightingFor; set => _picture.LightingFor = value; }
@@ -76,6 +83,10 @@ public sealed partial class DecorRenderer
     private IReadOnlyList<DecorSolvedPiece> _former { get => _picture.Former; set => _picture.Former = value; }
     private (Vector3[] Points, int[] Indices)? _skylights { get => _picture.Skylights; set => _picture.Skylights = value; }
     private (Texture2D Texture, Vector4[] Sites, int Count)? _surroundings { get => _picture.Surroundings; set => _picture.Surroundings = value; }
+    private DecorRadiance? _radianceCapture { get => _picture.RadianceCapture; set => _picture.RadianceCapture = value; }
+    internal MapLighting CurrentMapLighting => _picture.MapLighting;
+    internal IReadOnlyList<DecorSkinBatch> CurrentSkins => _picture.Skins;
+    internal DecorRadiance? CurrentRadianceCapture => _picture.RadianceCapture;
     private Node3D? _piecesRoot { get => _picture.PiecesRoot; set => _picture.PiecesRoot = value; }
     private Node3D? _shadowsRoot { get => _picture.ShadowsRoot; set => _picture.ShadowsRoot = value; }
     private Node3D? _surfacesRoot { get => _picture.SurfacesRoot; set => _picture.SurfacesRoot = value; }
@@ -87,12 +98,13 @@ public sealed partial class DecorRenderer
     private HashSet<int> _sunlitRooms => _picture.SunlitRooms;
     private Dictionary<int, RoomKit> _rooms => _picture.Rooms;
     private Dictionary<CasterBlock, MeshInstance3D> _shadowBlocks => _picture.ShadowBlocks;
-    private Dictionary<KitMaterialKey, ShaderMaterial> _kitMaterials => _picture.KitMaterials;
+    private Dictionary<(KitMaterialKey Key, bool Sunlit, int Cx, int Cy, int Cz), ShaderMaterial> _kitMaterials => _picture.KitMaterials;
     private Dictionary<CutoutShadowKey, ShaderMaterial> _cutoutShadowMaterials => _picture.CutoutShadowMaterials;
     private RoomKit? _scatter { get => _picture.Scatter; set => _picture.Scatter = value; }
     private Dictionary<Resource, Func<UInt128?>> _uploaded => _picture.Uploaded;
     private List<ShaderMaterial> _activeMaterials => _picture.ActiveMaterials;
     private List<ShaderMaterial> _surfaceMaterials => _picture.SurfaceMaterials;
+    private Dictionary<ShaderMaterial, (System.Numerics.Vector3 Min, System.Numerics.Vector3 Max)> _materialBounds => _picture.MaterialBounds;
     private Dictionary<int, ShaderMaterial> _resolvedSurfaceMaterials => _picture.ResolvedSurfaces;
     private Dictionary<(int BrushId, int FaceIndex), ShaderMaterial> _resolvedFaceMaterials => _picture.ResolvedFaces;
     private Dictionary<string, DecorSolvedPiece> _piecesById => _picture.PiecesById;
@@ -153,7 +165,7 @@ public sealed partial class DecorRenderer
     {
         if (_building == null) return false;
         using var scope = Prof.Sample("decor.build");
-        long start = Stopwatch.GetTimestamp();
+        long start = Stopwatch.GetTimestamp(); // capture-audit: incremental editor preview frame budget; runtime builds synchronously before play
         for (bool first = true; ; first = false)
         {
             if (!Step())
@@ -169,7 +181,7 @@ public sealed partial class DecorRenderer
                 return true;
             }
             bool waits = !_building.Steps.Current;
-            if (waits || Stopwatch.GetElapsedTime(start).TotalMilliseconds >= budgetMs) return false;
+            if (waits || Stopwatch.GetElapsedTime(start).TotalMilliseconds >= budgetMs) return false; // capture-audit: incremental editor preview frame budget; runtime builds synchronously before play
         }
     }
 
@@ -220,7 +232,7 @@ public sealed partial class DecorRenderer
 
     private void Replace(Picture next)
     {
-        Discard(_picture);
+        Discard(_picture, keep: next);
         _picture = next;
         EnsureContainerNodes();
         ClearChildren(_solidDiagnosticRoot!);
@@ -236,12 +248,40 @@ public sealed partial class DecorRenderer
         if (_building is not { } build) return;
         _building = null;
         build.Steps.Dispose();
-        Discard(build.Picture);
+        Discard(build.Picture, keep: _picture);
     }
 
-    private void Discard(Picture picture)
+    private void Discard(Picture picture, Picture? keep = null)
     {
         picture.Shading?.Cancel();
+        var dead = new HashSet<Resource>();
+        if (picture.ContactLight is { } contact && GodotObject.IsInstanceValid(contact))
+            dead.Add(contact);
+        if (picture.Surroundings is { Texture: { } surr } && GodotObject.IsInstanceValid(surr))
+            dead.Add(surr);
+        foreach (Resource r in picture.Uploaded.Keys)
+            if ((keep is null || !keep.Uploaded.ContainsKey(r)) && GodotObject.IsInstanceValid(r))
+                dead.Add(r);
+        foreach (ShaderMaterial m in picture.ActiveMaterials)
+            if (GodotObject.IsInstanceValid(m))
+                dead.Add(m);
+        foreach (ShaderMaterial m in picture.CutoutShadowMaterials.Values)
+            if (GodotObject.IsInstanceValid(m))
+                dead.Add(m);
+        picture.ContactLight = null;
+        picture.Surroundings = null;
+        picture.Uploaded.Clear();
+        picture.ActiveMaterials.Clear();
+        picture.SurfaceMaterials.Clear();
+        picture.MaterialBounds.Clear();
+        picture.SunlitMaterials.Clear();
+        picture.WorldLiveLights.Clear();
+        picture.DirectSun = false;
+        picture.KitMaterials.Clear();
+        picture.CutoutShadowMaterials.Clear();
+        picture.ResolvedSurfaces.Clear();
+        picture.ResolvedFaces.Clear();
+
         foreach (var root in (ReadOnlySpan<Node3D?>)[picture.PiecesRoot, picture.SurfacesRoot, picture.LightsRoot, picture.Scatter?.Node])
         {
             if (root is null || !GodotObject.IsInstanceValid(root)) continue;
@@ -249,5 +289,7 @@ public sealed partial class DecorRenderer
             else if (root.GetParent() is not null) continue;
             root.QueueFree();
         }
+        if (dead.Count > 0)
+            _ = ResourceDisposer.DisposeAllAsync(Godot.Engine.GetMainLoop() as SceneTree, dead);
     }
 }

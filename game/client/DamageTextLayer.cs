@@ -58,6 +58,13 @@ public partial class DamageTextLayer : Control
         public float ShrinkRate;     // QC m_shrink_rate
         public float Size;           // QC m_size
         public string Text = "";     // QC text
+
+        // Cached parsed color-coded runs & measured width at the constant size_max cell (0 allocs per draw frame).
+        public string? CachedText;
+        public Color CachedBaseRgb;
+        public int CachedCell;
+        public List<HudText.Run>? CachedRuns;
+        public float CachedCellWidth;
     }
 
     private readonly List<Item> _items = new();
@@ -71,6 +78,16 @@ public partial class DamageTextLayer : Control
         // reach NetGame/PlayerController._UnhandledInput. Mirror every other HUD Control (HudManager:194,
         // ViewEffects:109) and pass input straight through.
         MouseFilter = MouseFilterEnum.Ignore;
+    }
+
+    /// <summary>[T76] Drop every floating damage number (replay ClearTransients, spec §7).</summary>
+    public void Clear()
+    {
+        if (_items.Count == 0)
+            return;
+        _items.Clear();
+        _screenCount = 0;
+        QueueRedraw();
     }
 
     public override void _Process(double delta) => TickFrame(delta);
@@ -373,19 +390,39 @@ public partial class DamageTextLayer : Control
             int cell = Mathf.Max(1, Mathf.RoundToInt(sizeMax)); // QC size_max font cell (constant rasterization size)
             float scale = size / sizeMax;                       // QC drawfontscale.x (continuous)
             float topY = pos.Y + (size * 0.5f) * (1f - scale);  // QC screen_pos.y after lines 56+93
-            var runs = HudText.Parse(it.Text, rgb);
-            // QC centers by the rendered (scaled) width: stringwidth at the cell, times drawfontscale.
-            float cellWidth = 0f;
-            foreach (HudText.Run run in runs)
-                cellWidth += DpText.Measure(DpText.Hud, run.Text, cell);
+            var baseRgb = new Color(rgb.R, rgb.G, rgb.B, 1f);
+            List<HudText.Run> runs;
+            float cellWidth;
+            if (it.CachedRuns is not null
+                && it.CachedCell == cell
+                && it.CachedBaseRgb == baseRgb
+                && string.Equals(it.CachedText, it.Text, System.StringComparison.Ordinal))
+            {
+                runs = it.CachedRuns;
+                cellWidth = it.CachedCellWidth;
+            }
+            else
+            {
+                runs = HudText.Parse(it.Text, baseRgb);
+                // QC centers by the rendered (scaled) width: stringwidth at the cell, times drawfontscale.
+                cellWidth = 0f;
+                for (int ri = 0; ri < runs.Count; ri++)
+                    cellWidth += DpText.Measure(DpText.Hud, runs[ri].Text, cell);
+                it.CachedText = it.Text;
+                it.CachedBaseRgb = baseRgb;
+                it.CachedCell = cell;
+                it.CachedRuns = runs;
+                it.CachedCellWidth = cellWidth;
+            }
             float anchorX = pos.X - (cellWidth * scale) * 0.5f; // QC screen_pos.x -= stringwidth*0.5 (scaled)
             // Scale the size_max cell about (anchorX, topY) so the visible glyphs are `size` px (= cell*scale) and the
             // shrink is continuous — the QC drawfontscale path, not a per-frame integer re-rasterize.
             // DrawQ_String_Scale: the font map is chosen for the size_max cell and the glyphs are then scaled by
             // drawfontscale (sw, sh) - which is what DpText's font scale is.
             float rx = anchorX;
-            foreach (HudText.Run run in runs)
+            for (int ri = 0; ri < runs.Count; ri++)
             {
+                HudText.Run run = runs[ri];
                 var rc = new Color(run.Color.R, run.Color.G, run.Color.B, alpha);
                 rx += DpText.Draw(this, DpText.Hud, new Vector2(rx, topY), run.Text, cell, rc, default, scale, scale);
             }
@@ -395,6 +432,6 @@ public partial class DamageTextLayer : Control
     private float Now()
     {
         if (Api.Services is not null) return Api.Clock.Time;
-        return (float)Time.GetTicksMsec() / 1000f;
+        return (float)VisualClock.Seconds; // [T65] the capture clock under video capture
     }
 }

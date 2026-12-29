@@ -440,6 +440,7 @@ public sealed class BuffsMutator : MutatorBase
         // QC Send_Notification(ITEM_BUFF_GOT, thebuff.m_id). The CENTER variant takes one float (the buff id)
         // and tells the picker "You got the <buff> buff!". (The buff id is the status-effect registry id.)
         NotificationSystem.Center(toucher, "ITEM_BUFF_GOT", thebuff.RegistryId);
+        MatchEvents.Raise(MatchEventKind.Item, toucher, detail: "buff:" + ShortName(thebuff));
         // QC: INFO_ITEM_BUFF to everyone else — "<name> got the <buff> buff!" (guarded by !IS_INDEPENDENT_PLAYER).
         if (!toucher.IsIndependentPlayer)
             NotificationSystem.Send(NotifBroadcast.AllExcept, toucher, MsgType.Info,
@@ -1161,9 +1162,11 @@ public sealed class BuffsMutator : MutatorBase
         return v != 0f ? v : fallback;
     }
 
-    // QC: start_items & IT_UNLIMITED_AMMO. The dominant (gametype-independent) source of that start flag is
-    // g_use_ammunition 0 (readplayerstartcvars). Read it default-1-aware so an unset cvar means "ammo used".
-    private static bool StartItemsHasUnlimitedAmmo() => !CvarBool("g_use_ammunition", true);
+    // QC: start_items & IT_UNLIMITED_AMMO — true when g_use_ammunition is 0 or an active weapon arena /
+    // loadout mutator grants UNLIMITED_AMMO (readplayerstartcvars).
+    private static bool StartItemsHasUnlimitedAmmo()
+        => !CvarBool("g_use_ammunition", true)
+        || SpawnSystem.ComputeStartItems().ItemFlags.Contains("UNLIMITED_AMMO");
 
     // Read a boolean cvar default-aware: an unset cvar uses the fallback (distinguishes "unset" from explicit 0,
     // unlike the float Cvar helper which treats 0 as "use the fallback").

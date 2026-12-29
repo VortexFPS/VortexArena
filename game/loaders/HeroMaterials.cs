@@ -18,8 +18,7 @@ namespace VortexArena.Game.Loaders;
 ///   <item><b>Water</b> — <c>surfaceparm water</c> or a <c>dpwater</c>/<c>dpwaterscroll</c> directive →
 ///   a translucent blue-green surface that scrolls its diffuse (or a flat tint when the diffuse is
 ///   missing), so a pool reads as water rather than an opaque or invisible plane.</item>
-///   <item><b>Portal / mirror / camera</b> — a <c>dpcamera</c> directive, or a name under
-///   <c>portals/</c> / <c>effects_warpzone/</c> / containing <c>mirror</c> → a dark, low-roughness,
+///   <item><b>Portal / mirror / camera</b> — a <c>dpcamera</c> directive → a dark, low-roughness,
 ///   metallic placeholder (a screen-space portal/mirror render is out of scope; this at least reads as a
 ///   reflective gateway, not a flat texture).</item>
 ///   <item><b>Force field</b> — a name under <c>effects_forcefield/</c> (or a <c>dpwater</c>-less
@@ -73,12 +72,10 @@ internal static class HeroMaterials
         DpExtensions dp = def.Dp;
 
         // ---- portal / mirror / camera ----
-        // dpcamera renders the surface as a camera view (warpzones/portals). Names cover the Xonotic
-        // portal vortex shaders and the warpzone "wavy" camera plane.
-        if (dp.Camera
-            || name.Contains("/portals/") || name.StartsWith("portals/", StringComparison.Ordinal)
-            || name.Contains("portals_") || name.Contains("/effects_warpzone/")
-            || name.Contains("mirror"))
+        // dpcamera renders the surface as a camera view (warpzones/portals), and it alone decides, as in
+        // DarkPlaces and MapLoader's window test. By name, the additive rims and the swirling backdrop that share
+        // effects_warpzone/ with the window were drawn as dark metal at a third of their brightness.
+        if (dp.Camera)
             return HeroKind.Portal;
 
         // ---- water ----
@@ -127,7 +124,7 @@ internal static class HeroMaterials
             scrollY = 0.03f * ws[1];
         }
 
-        var shader = new Shader { Code = WaterShaderCode };
+        var shader = new Shader { Code = VortexArena.Common.Presentation.CaptureShaderTime.Apply(WaterShaderCode) }; // [T65]
         var mat = new ShaderMaterial { Shader = shader, ResourceName = Combine(def.Name, Marker, "water") };
         mat.SetShaderParameter("albedo_tex", albedo ?? ctx.WhiteTexture());
         mat.SetShaderParameter("has_albedo", albedo != null);

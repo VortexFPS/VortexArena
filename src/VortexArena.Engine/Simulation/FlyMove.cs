@@ -34,6 +34,10 @@ public sealed class PhysicsContext
     /// </summary>
     public Action<Vector3, Vector3, System.Collections.Generic.List<Entity>>? EntitiesInBox { get; set; }
 
+    /// <summary>Optional trigger-only broadphase for <see cref="TouchAreaGrid"/> (skips SOLID_NOT and solid-body
+    /// entities that <see cref="TriggerTouch.Run"/> discards immediately).</summary>
+    public Action<Vector3, Vector3, System.Collections.Generic.List<Entity>>? TriggersInBox { get; set; }
+
     // Re-entrancy-safe candidate-list pool for TouchAreaGrid: a trigger .touch can recursively move another
     // entity (a nested TouchAreaGrid), so each call rents its own list (a distinct one when nested) and returns
     // it on exit — alloc-free in steady state (the common non-nested case reuses one list).
@@ -64,6 +68,11 @@ public sealed class PhysicsContext
 
     /// <summary>DP sv_gameplayfix_nudgeoutofsolid: try to push a stuck entity out of solid before giving up.</summary>
     public bool NudgeOutOfSolid = true;
+
+    /// <summary>
+    /// Moves a dead player as something better than a tossed box. Returns false for whoever has to be tossed after all.
+    /// </summary>
+    public Func<Entity, bool>? MoveCorpse { get; set; }
 
     /// <summary>
     /// Emit a server sound (DP SV_StartSound) — used by the movetype integrators for splash / land /
@@ -249,7 +258,8 @@ public sealed class PhysicsContext
     /// </summary>
     public void TouchAreaGrid(Entity ent)
     {
-        if (EntitiesInBox is null)
+        Action<Vector3, Vector3, System.Collections.Generic.List<Entity>>? query = TriggersInBox ?? EntitiesInBox;
+        if (query is null)
         {
             TriggerTouch.Run(Entities(), ent); // no grid wired (test/host) — flat scan, identical result
             return;
@@ -262,7 +272,7 @@ public sealed class PhysicsContext
             _touchListPool.Count > 0 ? _touchListPool.Pop() : new System.Collections.Generic.List<Entity>(32);
         try
         {
-            EntitiesInBox(ent.AbsMin - Vector3.One, ent.AbsMax + Vector3.One, cands);
+            query(ent.AbsMin - Vector3.One, ent.AbsMax + Vector3.One, cands);
             TriggerTouch.Run(cands, ent);
         }
         finally
@@ -453,22 +463,7 @@ public sealed class PhysicsContext
             }
 
             // compute this rider's move (rotation carries it around the pusher's pivot).
-            Vector3 move;
-            if (rotated)
-            {
-                // rotate the rider's offset by the pusher's angular delta about the pusher origin.
-                Vector3 pivot = (check.Mins + check.Maxs) * 0.5f;
-                Vector3 org = (check.Origin - pusher.Origin) + pivot;
-                VortexArena.Common.Math.QMath.AngleVectors(NegateAngles(moveAngle), out Vector3 fwd, out Vector3 right, out Vector3 up);
-                // AngleVectorsFLU: forward/left/up — DP uses left = -right.
-                Vector3 left = -right;
-                Vector3 org2 = new(Vector3.Dot(org, fwd), Vector3.Dot(org, left), Vector3.Dot(org, up));
-                move = (org2 - org) + move1;
-            }
-            else
-            {
-                move = move1;
-            }
+            Vector3 move = ComputeRiderStep(check, pushOrig, move1, moveAngle, rotated);
 
             Vector3 movedFrom = check.Origin;
             Vector3 movedFromAngles = check.Angles;
@@ -593,6 +588,34 @@ public sealed class PhysicsContext
 
     private static Vector3 NegateAngles(Vector3 a) => new(-a.X, -a.Y, -a.Z);
 
+    /// <summary>Compute the world displacement <see cref="PushMove"/> applies to a rider over one step
+    /// (<paramref name="move1"/> translation + <paramref name="moveAngle"/> rotation about
+    /// <paramref name="pusherOrigin"/>).</summary>
+    public static Vector3 ComputeRiderStep(Entity rider, Vector3 pusherOrigin, Vector3 move1, Vector3 moveAngle, bool rotated)
+    {
+        if (!rotated || moveAngle == Vector3.Zero)
+            return move1;
+        Vector3 pivot = (rider.Mins + rider.Maxs) * 0.5f;
+        Vector3 org = (rider.Origin - pusherOrigin) + pivot;
+        VortexArena.Common.Math.QMath.AngleVectors(NegateAngles(moveAngle), out Vector3 fwd, out Vector3 right, out Vector3 up);
+        Vector3 left = -right;
+        Vector3 org2 = new(Vector3.Dot(org, fwd), Vector3.Dot(org, left), Vector3.Dot(org, up));
+        return (org2 - org) + move1;
+    }
+
+    /// <summary>Instantaneous world carry velocity (u/s) that <see cref="PushMove"/> imparts to
+    /// <paramref name="rider"/> standing on <paramref name="pusher"/> (linear + rotational tangential).</summary>
+    public static Vector3 ComputeRiderCarryVelocity(Entity rider, Entity pusher, float dt = SimulationLoop.TicRate)
+    {
+        if (pusher.Velocity == Vector3.Zero && pusher.AVelocity == Vector3.Zero)
+            return Vector3.Zero;
+        if (pusher.AVelocity == Vector3.Zero)
+            return pusher.Velocity;
+        float stepDt = dt > 0f ? dt : SimulationLoop.TicRate;
+        Vector3 step = ComputeRiderStep(rider, pusher.Origin, pusher.Velocity * stepDt, pusher.AVelocity * stepDt, rotated: true);
+        return step * (1f / stepDt);
+    }
+
     private static Vector3 WrapAngles(Vector3 a) => new(
         a.X - 360f * MathF.Floor(a.X * (1f / 360f)),
         a.Y - 360f * MathF.Floor(a.Y * (1f / 360f)),
@@ -690,10 +713,14 @@ public static class FlyMove
 
                 if (!ctx.PushEntity(out _, ent, new Vector3(0, 0, stepHeight), doTouch: false)) { blocked |= 8; break; }
                 if (!ctx.PushEntity(out TraceResult fwdTrace, ent, fwdPush, doTouch: false)) { blocked |= 8; break; }
-                if (!ctx.PushEntity(out _, ent, new Vector3(0, 0, org.Z - ent.Origin.Z), doTouch: false)) { blocked |= 8; break; }
+                if (!ctx.PushEntity(out TraceResult downTrace, ent, new Vector3(0, 0, org.Z - ent.Origin.Z), doTouch: false)) { blocked |= 8; break; }
 
-                // accept if we made horizontal progress
-                if (ent.Origin.X != org.X || ent.Origin.Y != org.Y)
+                bool landedOnSteep = ent.Origin.Z > org.Z + 0.03125f
+                    && downTrace.Fraction < 1f
+                    && downTrace.PlaneNormal.Z <= FloorNormalZ;
+
+                // accept if we made horizontal progress onto walkable ground or back to org.Z
+                if (!landedOnSteep && (ent.Origin.X != org.X || ent.Origin.Y != org.Y))
                 {
                     trace = fwdTrace;
                     timeLeft *= 1f - trace.Fraction;

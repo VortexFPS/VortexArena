@@ -50,10 +50,12 @@ public readonly struct StainEvent
     public readonly bool IsBlood;
     public readonly bool Projected;     // true = no precomputed hit surface (immediate stain) -> host raycasts
     public readonly float MaxDist;      // projected-form ray reach (DP originjitter[0]); 0 = host default
+    public readonly Vector3 Normal;     // the hit surface's normal when there was a hit (Dir may be the velocity); else zero
 
     public StainEvent(Vector3 org, Vector3 dir, byte r, byte g, byte b, float size, float alpha, int texNum,
-        bool isBlood, bool projected = false, float maxDist = 0f)
+        bool isBlood, bool projected = false, float maxDist = 0f, Vector3 normal = default)
     {
+        Normal = normal;
         Org = org; Dir = dir; ColorR = r; ColorG = g; ColorB = b; Size = size; Alpha = alpha; TexNum = texNum;
         IsBlood = isBlood; Projected = projected; MaxDist = maxDist;
     }
@@ -492,6 +494,12 @@ public sealed partial class ParticleSim
                 cnt += (traillen / info.TrailSpacing) * quality;
             cnt *= fade;
             if (cnt == 0f) continue;
+            if (info.AccumulatorEpoch != _accumulatorEpoch)
+            {
+                // [T65] First spawn of this block since a restart (RestartClock): the old fraction is not carried over.
+                info.ParticleAccumulator = 0;
+                info.AccumulatorEpoch = _accumulatorEpoch;
+            }
             info.ParticleAccumulator += cnt;
 
             // immediatebloodstain (1723-1729). Decals only fire through OnStain; pure sim is unaffected.
@@ -973,7 +981,7 @@ public sealed partial class ParticleSim
                                     // :2999: a = 0xFFFFFF ^ staincolor — the COMPLEMENT is the INVMOD removal.
                                     OnStain?.Invoke(new StainEvent(p.Org, decaldir,
                                         (byte)(255 - p.StainColorR), (byte)(255 - p.StainColorG), (byte)(255 - p.StainColorB),
-                                        p.StainSize, p.StainAlpha, p.StainTexNum, p.TypeIndex == ParticleType.Blood));
+                                        p.StainSize, p.StainAlpha, p.StainTexNum, p.TypeIndex == ParticleType.Blood, normal: tr.PlaneNormal));
                                 }
 
                                 if (p.TypeIndex == ParticleType.Blood)
@@ -984,7 +992,7 @@ public sealed partial class ParticleSim
                                         // :3033: the blood decal renders INVMOD on the PARTICLE's raw color
                                         // (the 0xA8FFFF family = "remove green/blue" → reads dark red).
                                         OnStain?.Invoke(new StainEvent(p.Org, decaldir,
-                                            p.ColorR, p.ColorG, p.ColorB, p.Size, p.Alpha, -1, true));
+                                            p.ColorR, p.ColorG, p.ColorB, p.Size, p.Alpha, -1, true, normal: tr.PlaneNormal));
                                     }
                                     Kill(ref p, i); continue;
                                 }
@@ -1109,6 +1117,24 @@ public sealed partial class ParticleSim
         _lastActiveCount = 0;   // rings fully covered again (parity state)
         _traceCursor = _contentCursor = 0;
     }
+
+    /// <summary>
+    /// [T65] <see cref="Clear"/>, then the sim clock back to zero, for an owner whose own clock restarts (a replay
+    /// discontinuity, FaithfulParticleBackend.ClearAndRestartClock). The next <see cref="Update(float, in UpdateSettings)"/>
+    /// then steps from zero exactly as the first update of a new simulation does.
+    /// </summary>
+    public void RestartClock()
+    {
+        Clear();
+        _currentTime = 0f;
+        _updateTime = 0f;
+        // A new accumulator epoch (ParticleEmitterInfo.AccumulatorEpoch), unique over every simulation in the process
+        // so a block shared by two simulations is never mistaken for current.
+        _accumulatorEpoch = System.Threading.Interlocked.Increment(ref s_nextAccumulatorEpoch);
+    }
+
+    private int _accumulatorEpoch;
+    private static int s_nextAccumulatorEpoch;
 
     // -----------------------------------------------------------------------------------------------------
     //  helpers

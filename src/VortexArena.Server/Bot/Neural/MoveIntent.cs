@@ -4,6 +4,35 @@ using VortexArena.Common.Framework;
 namespace VortexArena.Server.Bot.Neural;
 
 /// <summary>
+/// Shared internal destination arrival semantic (Wave 7 F9). Mapped onto the existing
+/// <see cref="MoveIntent.StopAtGoal"/> and <see cref="MoveIntent.Urgency"/> observation channels
+/// without changing the 322-float observation contract.
+/// </summary>
+public enum ArrivalSemantic
+{
+    /// <summary>Carry speed through the destination (waypoints, items, flag pickups). Never engages settle guard.</summary>
+    PassThrough = 0,
+    /// <summary>Decelerate and come to rest at the destination.</summary>
+    Stop = 1,
+    /// <summary>Remain stationary and calm at the destination until released or threatened.</summary>
+    Hold = 2,
+}
+
+/// <summary>
+/// The three exclusive control arbitration modes between the expert tactician and the neural locomotor
+/// (Wave 7 F4 / F9).
+/// </summary>
+public enum NeuralControlMode
+{
+    /// <summary>Neural policy owns view angles, locomotion, and permitted movement weapons.</summary>
+    FreeTraversal = 0,
+    /// <summary>Expert owns view angles, combat weapon, and firing; neural owns view-decoupled locomotion only.</summary>
+    CombatTracking = 1,
+    /// <summary>Programmatic settle guard holds neutral posture at a settled Stop/Hold destination.</summary>
+    SettledHold = 2,
+}
+
+/// <summary>
 /// What the deterministic tactician (<see cref="BotBrain"/> + <see cref="BotRoles"/>) tells the learned
 /// locomotion policy each think. This is the ENTIRE contract between the two halves: a destination and a
 /// set of permissions. Nothing in here says *how* to move.
@@ -59,8 +88,16 @@ public struct MoveIntent
     /// </summary>
     public bool WeaponMovementAllowed;
 
+    /// <summary>Generated launch slab with a mandatory weapon crossing, before takeoff.</summary>
+    public bool WeaponGapLaunch;
+
+    /// <summary>Mandatory trick launches and dedicated speed drills use full strafe lead and turn gain.</summary>
+    public bool PrecisionLaunch;
+
     /// <summary>True when combat wants the crosshair somewhere specific this think.</summary>
     public bool AimRequired;
+    // Synthetic training constraints have no live target that needs instant combat tracking.
+    internal bool SmoothAimConstraint;
 
     /// <summary>
     /// Where combat wants the crosshair, in world pitch/yaw/roll degrees (Quake convention, pitch
@@ -82,6 +119,126 @@ public struct MoveIntent
     /// the same box the physics does. Crouched bots have a different one.
     /// </summary>
     public Vector3 HullMins, HullMaxs;
+
+    /// <summary>
+    /// True when the brain's 0.2 s ramp-jump latch (<c>_jumpTime</c>) is still holding jump down this think,
+    /// so the policy knows its effective jump button state matches physics.
+    /// </summary>
+    public bool EffectiveJumpHeld;
+
+    /// <summary>True when the active weapon slot is ready to fire (not switching, not reloading, past refire).</summary>
+    public bool WeaponFireReady;
+
+    /// <summary>True when a weapon drop/raise switch is currently pending or in flight.</summary>
+    public bool WeaponSwitchPending;
+
+    /// <summary>Seconds elapsed since <see cref="Route"/> was built (0 when freshly built).</summary>
+    public float RouteAgeSeconds;
+
+    /// <summary>
+    /// World-space evasion direction away from the highest-urgency incoming projectile or hazard, or zero
+    /// when no immediate danger is present.
+    /// </summary>
+    public Vector3 DangerDir;
+
+    /// <summary>0..1 urgency of the threat named by <see cref="DangerDir"/> (0 = no active danger).</summary>
+    public float DangerUrgency;
+
+    /// <summary>Estimated seconds until impact for the active danger (meaningful when <see cref="DangerUrgency"/> &gt; 0).</summary>
+    public float DangerTimeToImpact;
+
+    /// <summary>World-space velocity of a moving goal entity (flag carrier, enemy, mover), or zero for static goals.</summary>
+    public Vector3 GoalVelocity;
+
+    /// <summary>True when the tactician wants the bot to stop at <see cref="GoalPos"/> rather than carry speed through it.</summary>
+    public bool StopAtGoal;
+
+    /// <summary>
+    /// Internal arrival semantic (Wave 7 F9). Pass-through goals (waypoints, pickups, flag grabs) must never
+    /// engage the programmatic settle guard; <see cref="ArrivalSemantic.Stop"/> and
+    /// <see cref="ArrivalSemantic.Hold"/> map onto <see cref="StopAtGoal"/> and declining <see cref="Urgency"/>.
+    /// </summary>
+    public ArrivalSemantic ArrivalMode;
+
+    /// <summary>
+    /// Optional prebuilt distance field for the next leg in a multi-leg objective plan (Wave 7 D4).
+    /// Used by composite corridor/ribbon sampling to look ahead past the current leg endpoint while keeping
+    /// <see cref="GoalPos"/> and the 322-float observation contract intact.
+    /// </summary>
+    public NavDistanceField? NextRoute;
+
+    /// <summary>
+    /// True during the short post-switch commit window (~0.45 s) after the policy switches to a movement
+    /// weapon so the tactician holds off overwriting it mid-prepare.
+    /// </summary>
+    public bool WeaponCommitActive;
+
+    /// <summary>Optional pre-walked route ribbon points/hazards, extended ribbon metadata, and geodesic distance at origin
+    /// (populated by <see cref="TrainingEnv"/> and <see cref="BotBrain"/> when fusing corridor + ribbon walks).</summary>
+    internal Vector3[]? PrecomputedRibbonPoints;
+    internal float[]? PrecomputedRibbonHazards;
+    internal float[]? PrecomputedRibbonExtra;
+    internal float PrecomputedDistanceHere;
+    internal bool HasPrecomputedDistanceHere;
+
+    // ---- Wave 14 R3 execution context (offsets 546..575) ----
+
+    /// <summary>Original objective world position before any temporary detour substitution.</summary>
+    public Vector3 OriginalGoalPos;
+
+    /// <summary>True when <see cref="OriginalGoalPos"/> was explicitly supplied (false falls back to <see cref="GoalPos"/>).</summary>
+    public bool HasOriginalGoalPos;
+
+    /// <summary>True while a temporary stagnant escape, unreachable rescue, or backtrack detour is active.</summary>
+    public bool DetourActive;
+
+    /// <summary>True while a Tier-2 blocked-edge or breadcrumb backtrack detour is active.</summary>
+    public bool BacktrackActive;
+
+    /// <summary>True while actively navigating back to a safe grounded breadcrumb.</summary>
+    public bool BreadcrumbActive;
+
+    /// <summary>Consecutive tight-radius stagnant decision count.</summary>
+    public int StagnantDecisions;
+
+    /// <summary>Consecutive decisions without best-distance progress.</summary>
+    public int NoProgressDecisions;
+
+    /// <summary>Consecutive decisions stranded on an unreachable span.</summary>
+    public int UnreachableDecisions;
+
+    /// <summary>Repeated distinct-span loop revisits since last genuine progress.</summary>
+    public int SpanLoopRevisits;
+
+    /// <summary>True when the planned forward edge is currently in the banned directed-edge ring.</summary>
+    public bool PlannedEdgeBanned;
+
+    /// <summary>Number of currently active (non-expired) banned directed edges.</summary>
+    public int ActiveBanCount;
+
+    /// <summary>Decaying recent leg-change indicator in [0, 1] (1.0 on leg change, decaying over 8 decisions).</summary>
+    public float RecentLegChange;
+
+    /// <summary>True when the bot is currently carrying a CTF flag.</summary>
+    public bool CarryingFlag;
+
+    /// <summary>Validated world-space swim-exit unit direction when in water, or <see cref="Vector3.Zero"/>.</summary>
+    public Vector3 SwimExitDir;
+
+    /// <summary>True when exposed in a hostile team-relative turret's line of fire.</summary>
+    public bool TurretExposed;
+
+    /// <summary>World-space unit vector from bot toward the highest-urgency exposing turret, or <see cref="Vector3.Zero"/>.</summary>
+    public Vector3 TurretSourceDir;
+
+    /// <summary>World-space relative velocity (projectile velocity - bot velocity) of the highest-urgency incoming projectile.</summary>
+    public Vector3 IncomingProjectileRelVel;
+
+    /// <summary>True when projected velocity/ballistic trajectory leads into an unsafe landing hazard.</summary>
+    public bool ProjectedLandingDanger;
+
+    /// <summary>Estimated seconds until projected unsafe landing when <see cref="ProjectedLandingDanger"/> is true.</summary>
+    public float ProjectedLandingTimeToUnsafe;
 
     /// <summary>An intent with no goal, no aim requirement, and weapons released back to the policy.</summary>
     public static MoveIntent Idle(Vector3 at) => new()

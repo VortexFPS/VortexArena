@@ -220,7 +220,10 @@ public partial class PortalRenderer : Node3D
     public static bool ActiveMapHasPortals { get; private set; }
 
     private static Shader? _fixedCameraShader;
-    private static Shader FixedCameraShader => _fixedCameraShader ??= new Shader { Code = FixedCameraShaderCode };
+    private static Shader FixedCameraShader => _fixedCameraShader ??= new Shader
+    {
+        Code = VortexArena.Common.Presentation.CaptureShaderTime.Apply(FixedCameraShaderCode), // [T65]
+    };
     internal static Shader FixedCameraShaderForWarmup => FixedCameraShader;
 
     // The far view comes out of its own viewport finished, and that viewport shares this environment. When the
@@ -329,8 +332,7 @@ public partial class PortalRenderer : Node3D
                 p.Surface.MaterialOverride = null;
                 p.Surface.Layers = p.OriginalLayers;
             }
-            if (GodotObject.IsInstanceValid(p.Viewport))
-                p.Viewport.QueueFree();
+            ReleasePortalResources(p, queueFreeViewport: true);
         }
         _portals.Clear();
         foreach (var disc in _discs.Values) disc.QueueFree();
@@ -358,7 +360,8 @@ public partial class PortalRenderer : Node3D
             return;
         _built = true;
 
-        if (DisplayServer.GetName() == "headless" || Api.Services is null || !PortalRenderEnabled())
+        // A caller that hands over its zones (legacy mode) needs no native game services.
+        if (DisplayServer.GetName() == "headless" || (Api.Services is null && mapZones is null) || !PortalRenderEnabled())
             return; // disabled → portal surfaces keep their placeholder material
 
         _gunsEnabled = true;
@@ -498,6 +501,10 @@ public partial class PortalRenderer : Node3D
             // room whenever a config enables it (the camera is inside the wall volume). The frustum clip
             // does the real work.
             UseOcclusionCulling = false,
+            GuiDisableInput = true,
+            AudioListenerEnable2D = false,
+            AudioListenerEnable3D = false,
+            PhysicsObjectPicking = false,
         };
         if (mainVp is not null)
         {
@@ -550,14 +557,14 @@ public partial class PortalRenderer : Node3D
         mat.SetShaderParameter(ParamPortalTex, vp.GetTexture());
         if (matchedZone?.IsGunPortal == true)
             mat.SetShaderParameter("gun_rim", PortalDiscRenderer.Tint(matchedZone));
+        if (fixedCamera is null && surface.HasMeta("wz_normal_map"))
+        {
+            mat.SetShaderParameter("wz_normal_map", surface.GetMeta("wz_normal_map"));
+            mat.SetShaderParameter("wz_scroll", surface.GetMeta("wz_scroll"));
+        }
         if (fixedCamera is null && t.Valid)
         {
             mat.SetShaderParameter(ParamHalfSize, new Vector2(halfR, halfU));
-            if (surface.HasMeta("wz_normal_map"))
-            {
-                mat.SetShaderParameter("wz_normal_map", surface.GetMeta("wz_normal_map"));
-                mat.SetShaderParameter("wz_scroll", surface.GetMeta("wz_scroll"));
-            }
             mat.SetShaderParameter(ParamWzCenter, Coords.ToGodot(surfOrigin));
             mat.SetShaderParameter(ParamWzRight, Coords.ToGodot(t.InRight));
             mat.SetShaderParameter(ParamWzUp, Coords.ToGodot(t.InUp));
@@ -659,7 +666,7 @@ public partial class PortalRenderer : Node3D
                 continue;
             }
             p.Surface.MaterialOverride = null;
-            p.Viewport.QueueFree();
+            ReleasePortalResources(p, queueFreeViewport: true);
             _portals.RemoveAt(i);
         }
         foreach (var (_, zone) in _candidates)
@@ -709,10 +716,32 @@ public partial class PortalRenderer : Node3D
         portal.Material.SetShaderParameter(ParamPortalTex, portal.Viewport.GetTexture());
     }
 
+    private static void ReleasePortalResources(Portal p, bool queueFreeViewport)
+    {
+        if (GodotObject.IsInstanceValid(p.Material))
+            p.Material.SetShaderParameter(ParamPortalTex, default);
+        if (GodotObject.IsInstanceValid(p.Viewport))
+        {
+            PictureSettings.Unfollow(p.Viewport);
+            p.Viewport.RenderTargetUpdateMode = SubViewport.UpdateMode.Disabled;
+            p.Viewport.Size = Vector2I.Zero;
+            if (queueFreeViewport)
+                p.Viewport.QueueFree();
+        }
+    }
+
     public override void _ExitTree()
     {
         // Drop the published exit viewpoints with the renderer (a stale entry would feed the NEXT map's PVS
-        // cullers clusters from the WRONG tree).
+        // cullers clusters from the WRONG tree), and disable/shrink every portal SubViewport render target.
+        for (int i = 0; i < _portals.Count; i++)
+            ReleasePortalResources(_portals[i], queueFreeViewport: false);
+        _portals.Clear();
+        _brushSurfaces.Clear();
+        _discs.Clear();
+        _candidates.Clear();
+        _gunManager = null;
+        _mainCamera = null;
         ActiveExitViewsQuake.Clear();
         ActivePortalViewsQuake.Clear();
         ActiveMapHasPortals = false;
@@ -764,7 +793,7 @@ public partial class PortalRenderer : Node3D
         bool trace = false;
         if (ReadClientFloat("sv_warpzone_trace", 0f) != 0f)
         {
-            float nowS = Time.GetTicksMsec() * 0.001f;
+            float nowS = (float)VisualClock.Seconds;
             if (nowS - _lastTrace >= 1f) { _lastTrace = nowS; trace = true; }
         }
         bool force = ReadClientFloat("wz_portal_force", 0f) != 0f;
@@ -815,7 +844,7 @@ public partial class PortalRenderer : Node3D
         float minPx = _cvMinPx;
         float refractDistort = _cvRefractDistort;
         ulong processFrame = Godot.Engine.GetProcessFrames();
-        float nowSec = Time.GetTicksMsec() * 0.001f;
+        float nowSec = (float)VisualClock.Seconds;
 
         for (int pi = 0; pi < _portals.Count; pi++)
         {
@@ -1003,16 +1032,17 @@ public partial class PortalRenderer : Node3D
                 float portalFwdLen = portalFwd.Length();
                 if (portalFwdLen > 1e-6f)
                     ActivePortalViewsQuake.Add(new ParticleView(proj.PortalCamPos, portalFwd / portalFwdLen));
-                p.NextShrinkOk = nowSec + 0.75f;
+                p.NextShrinkOk = (float)VisualClock.Seconds + 0.75f;
                 p.SizeInitialized = true;
                 continue;
             }
             p.Cam.KeepAspect = Camera3D.KeepAspectEnum.Height;
 
             Vector2I curSize = p.Viewport.Size;
+            float nowR = (float)VisualClock.Seconds;
             if (WarpzoneProjection.ShouldResize(
                     curSize.X, curSize.Y, proj.TargetWidth, proj.TargetHeight,
-                    proj.WantWidth, proj.WantHeight, nowSec,
+                    proj.WantWidth, proj.WantHeight, nowR,
                     ref p.NextGrowOk, ref p.NextShrinkOk, ref p.SizeInitialized,
                     out int nextW, out int nextH))
             {

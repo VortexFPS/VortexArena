@@ -151,9 +151,15 @@ public sealed class OkHmg : Weapon
         ShotInfo shot = WeaponFiring.SetupShot(actor, forward, WeaponFiring.CurrentMaxShotDistance, penetrateWalls: true);
         Api.Sound.Play(actor, SoundChannel.WeaponAuto, "weapons/uzi_fire.wav");
 
-        // QC okhmg.qc:34-38 — punchangle recoil PRNG unless g_norecoil: random()-0.5 on pitch+yaw.
+        // QC okhmg.qc:34-38 — punchangle recoil PRNG unless g_norecoil: sets ONLY punchangle_x/_y (pitch/yaw),
+        // preserving roll (Z) to match OkMachinegun and Machinegun.
         if ((actor.Flags & EntFlags.Client) != 0 && Api.Cvars.GetFloat("g_norecoil") == 0f)
-            actor.PunchAngle = new Vector3(Prandom.Float() - 0.5f, Prandom.Float() - 0.5f, 0f);
+        {
+            Vector3 p = actor.PunchAngle;
+            p.X = Prandom.Float() - 0.5f;
+            p.Y = Prandom.Float() - 0.5f;
+            actor.PunchAngle = p;
+        }
 
         // okhmg_spread = bound(spread_min, spread_min + spread_add * misc_bulletcounter, spread_max)
         float spread = QMath.Clamp(Cvars.SpreadMin + Cvars.SpreadAdd * st.MiscBulletCounter,
@@ -186,7 +192,7 @@ public sealed class OkHmg : Weapon
             // QC W_OverkillHeavyMachineGun_Attack_Auto: re-fire only while ATCK is held (else w_ready) and ammo
             // remains; the superweapon gate is enforced at AttackAuto's entry (it switches away in QC), so route
             // the re-fire through AttackAuto rather than duplicating the gate here.
-            if (s2.ButtonAttack && pl.GetResource(AmmoType) >= Cvars.Ammo)
+            if (s2.ButtonAttack && (HasUnlimitedAmmo(pl) || pl.GetResource(AmmoType) >= Cvars.Ammo))
                 AttackAuto(pl, sl, s2);
             else
                 s2.State = WeaponFireState.Ready;

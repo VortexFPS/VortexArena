@@ -1,4 +1,5 @@
 using Godot;
+using VortexArena.Formats.Materials;
 
 namespace VortexArena.Game.Loaders;
 
@@ -240,6 +241,10 @@ varying vec3 v_eye_model; // camera minus vertex in modelspace (deluxe specular 
 vec3 srgb_to_linear(vec3 c) {
     return mix(c * (1.0 / 12.92), pow((c + 0.055) * (1.0 / 1.055), vec3(2.4)), step(vec3(0.04045), c));
 }
+vec3 linear_to_srgb(vec3 c) {
+    vec3 clamped = max(c, vec3(0.0));
+    return mix(clamped * 12.92, pow(clamped, vec3(1.0 / 2.4)) * 1.055 - 0.055, step(vec3(0.0031308), clamped));
+}
 @@DPLIGHT@@
 void vertex() {
     // In vertex() the basis is modelspace (pre view transform) — the same space the deluxemap encodes the
@@ -373,13 +378,22 @@ void fragment() {
     if (dp_framebuffer > 0.5 && dp_usenormalmap > 0.5) { NORMAL = rn; }
     // In sRGB mode combined is linear (let Godot encode it). In the default gamma-space mode it's the
     // display-ready value, so pre-encode it to linear to cancel Godot's linear->sRGB output transform.
+    // On the Compatibility (GLES3) renderer the 3D buffer already holds display (sRGB) values with no
+    // linear->sRGB output transform, so linear_combine encodes to sRGB and display modes pass through raw.
     // The baked result goes to EMISSION, not ALBEDO: emission is not affected by lighting, so the static
     // lightmap look survives exactly as-is and dynamic lights ADD to it rather than replacing it.
-    EMISSION = linear_combine ? combined
+#if CURRENT_RENDERER == RENDERER_COMPATIBILITY
+    vec3 out_emission = linear_combine ? linear_to_srgb(combined) : clamp(combined, vec3(0.0), vec3(1.0));
+    vec3 out_albedo = (linear_combine ? linear_to_srgb(albedo) : albedo) * map_tint;
+#else
+    vec3 out_emission = linear_combine ? combined
         : (dp_framebuffer > 0.5 ? clamp(combined, vec3(0.0), vec3(1.0)) : srgb_to_linear(combined));
+    vec3 out_albedo = (linear_combine || dp_framebuffer > 0.5 ? albedo : srgb_to_linear(albedo)) * map_tint;
+#endif
+    EMISSION = out_emission;
     // Linear diffuse for the dynamic-light term below. Tinted to match, so a dlight on a tinted map picks up
     // the tint too.
-    ALBEDO = (linear_combine || dp_framebuffer > 0.5 ? albedo : srgb_to_linear(albedo)) * map_tint;
+    ALBEDO = out_albedo;
     // World surfaces are OPAQUE: do NOT write ALPHA. Writing it pushes the material into Godot's transparent
     // pass, which is depth-sorted per-object and doesn't occlude — i.e. you'd see through walls. Masked
     // surfaces (grates/foliage) instead alpha-TEST via discard below, which stays in the opaque pass.
@@ -587,6 +601,7 @@ void fragment() {
     /// <summary>The shared opaque <see cref="Shader"/> instance compiled from <see cref="Code"/>.</summary>
     private static readonly object _sharedGate = new();
     private static readonly System.Collections.Generic.Dictionary<Shader, Shader> _depthBiased = new();
+    private static readonly System.Collections.Generic.Dictionary<Shader, Shader> _twoSided = new();
     private static readonly System.Collections.Generic.Dictionary<uint, Shader> _specFast = new();
     private static readonly System.Collections.Generic.Dictionary<uint, Shader> _specDlight = new();
     private static readonly System.Collections.Generic.HashSet<Shader> _allShaders = new();
@@ -612,12 +627,26 @@ void fragment() {
     private const uint SpecMasked         = 1u << 9;
     private const uint SpecTranslucent    = 1u << 10;
     private const uint SpecPolygonOffset  = 1u << 11;
+    private const uint SpecTwoSided       = 1u << 12;
 
     private static Shader TrackLocked(Shader shader, bool translucent = false)
     {
         _allShaders.Add(shader);
         if (translucent) _translucentShaders.Add(shader);
         return shader;
+    }
+
+    /// <summary>The variant of <paramref name="original"/> for a <c>cull none</c> shader (grates, chain-link,
+    /// cactus leaves): drawn from behind too, with the front's lighting (see <see cref="TwoSidedShaderSource"/>).</summary>
+    private static Shader GetTwoSidedLocked(Shader original)
+    {
+        if (!_twoSided.TryGetValue(original, out Shader? twoSided))
+        {
+            twoSided = TrackLocked(new Shader { Code = TwoSidedShaderSource.Convert(original.Code) },
+                _translucentShaders.Contains(original));
+            _twoSided.Add(original, twoSided);
+        }
+        return twoSided;
     }
 
     private static Shader GetDepthBiasedLocked(Shader original)
@@ -1033,19 +1062,25 @@ void fragment() {
         bool translucent = (mask & SpecTranslucent) != 0;
         bool masked = (mask & SpecMasked) != 0;
         bool polyOffset = (mask & SpecPolygonOffset) != 0;
+        bool twoSided = (mask & SpecTwoSided) != 0;
         Shader litBase = translucent ? TranslucentShader : masked ? MaskedShader : Shader;
         bool useSpecDlight = !VortexArena.Game.Client.DpDynamicLightBuffer.UseTierSplit;
         Shader dlightBase = translucent ? UnshadedTranslucentShader : masked ? UnshadedMaskedShader : UnshadedShader;
 
         lock (_sharedGate)
         {
+            if (twoSided)
+            {
+                litBase = GetTwoSidedLocked(litBase);
+                dlightBase = GetTwoSidedLocked(dlightBase);
+            }
             Shader lit = polyOffset ? GetDepthBiasedLocked(litBase) : litBase;
             Shader dlight;
             if (useSpecDlight)
             {
                 if (!_specDlight.TryGetValue(mask, out Shader? dl))
                 {
-                    dl = TrackLocked(new Shader { Code = BuildDlightShaderCode(mask) }, translucent);
+                    dl = TrackLocked(new Shader { Code = SidedCode(BuildDlightShaderCode(mask), twoSided) }, translucent);
                     _specDlight[mask] = dl;
                 }
                 dlight = dl;
@@ -1056,18 +1091,27 @@ void fragment() {
             }
             if (!_specFast.TryGetValue(mask, out Shader? fast))
             {
-                fast = TrackLocked(new Shader { Code = BuildFastShaderCode(mask) }, translucent);
+                fast = TrackLocked(new Shader { Code = SidedCode(BuildFastShaderCode(mask), twoSided) }, translucent);
                 _specFast[mask] = fast;
             }
             return (fast, dlight, lit);
         }
     }
 
+    private static string SidedCode(string code, bool twoSided) => twoSided ? TwoSidedShaderSource.Convert(code) : code;
+
+    /// <summary>Draw <paramref name="material"/> from both sides: its shader says <c>cull none</c>.</summary>
+    internal static void ApplyTwoSided(ShaderMaterial material)
+        => ApplySpec(material, SpecTwoSided, GetTwoSidedLocked);
+
     internal static void ApplyPolygonOffset(ShaderMaterial material)
+        => ApplySpec(material, SpecPolygonOffset, GetDepthBiasedLocked);
+
+    private static void ApplySpec(ShaderMaterial material, uint spec, System.Func<Shader, Shader> variant)
     {
         if (_matSpecs.TryGetValue(material, out SpecBox? box))
         {
-            box.Mask |= SpecPolygonOffset;
+            box.Mask |= spec;
             var (fast, dlight, lit) = GetSpecTrio(box.Mask);
             material.Shader = VortexArena.Game.Client.DpDynamicLightBuffer.SelectShader(fast, dlight, lit, box.WorldCellScoped);
             VortexArena.Game.Client.DpDynamicLightBuffer.Replace(material, fast, dlight, lit, box.WorldCellScoped);
@@ -1077,7 +1121,7 @@ void fragment() {
         Shader original = material.Shader;
         lock (_sharedGate)
         {
-            material.Shader = GetDepthBiasedLocked(original);
+            material.Shader = variant(original);
         }
     }
 
@@ -1180,7 +1224,7 @@ void fragment() {
     /// <summary>The line of <see cref="Code"/> after which the translucent variant writes ALPHA. A constant, and
     /// checked: the replacement used to name a line that a later edit had rewritten, so the variant silently
     /// stayed opaque and lightmapped glass was a solid wall.</summary>
-    internal const string TranslucentAnchor = "    ALBEDO = (linear_combine || dp_framebuffer > 0.5 ? albedo : srgb_to_linear(albedo)) * map_tint;\n";
+    internal const string TranslucentAnchor = "    ALBEDO = out_albedo;\n";
 
     internal static string MakeTranslucent(string code)
     {

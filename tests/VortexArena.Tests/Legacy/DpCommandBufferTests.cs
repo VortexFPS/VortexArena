@@ -313,6 +313,21 @@ public class DpCommandBufferTests
         Assert.Equal(new[] { "a", "b" }, replay.Ran);
     }
 
+    [Fact]
+    public void A_Replacement_Handler_Survives_Console_Detach_And_Recreation()
+    {
+        using Session s = new();
+        s.Interpreter.RegisterCommand("defer", _ => s.Ran.Add("menu"));
+        s.Console.Detach();
+        CsqcConsole next = new(s.Interpreter, s.Services);
+        next.AddText("wait; defer\n");
+        next.Execute();
+        Assert.Empty(s.Ran);
+        next.Execute();
+        Assert.Equal(new[] { "menu" }, s.Ran);
+        next.Detach();
+    }
+
     // ---- two buffers on one console (a session started from the Xonotic menu) ---------------------------
 
     [Fact]

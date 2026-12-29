@@ -316,8 +316,8 @@ public sealed partial class NetGame
             return;
         }
         WeaponFlash flash = WeaponFlash.For(weapon, mode);
-        _viewModel.Fire(flash.Effect, flash.Model);
-        if (_entityView is { ShowLocalBody: true } bodies && _client is { } client)
+        _viewModel.Fire(flash.Effect, flash.Model, fire2: mode == FireMode.Secondary);
+        if (OutsideShooterId() == 0 && _entityView is { ShowLocalBody: true } bodies && _client is { } client)
             bodies.Flash(new MuzzleFlashSource(client.LocalNetId, weapon.RegistryId, mode));
     }
 

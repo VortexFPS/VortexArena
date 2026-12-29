@@ -54,7 +54,11 @@ public sealed class ServerEntityService : IEntityService
     }
 
     /// <summary>Unregister a player (QC ClientDisconnect removes the edict from the list).</summary>
-    public void UnregisterPlayer(Player p) => _players.Remove(p);
+    public void UnregisterPlayer(Player p)
+    {
+        _players.Remove(p);
+        _inner.UnlinkEdict(p);
+    }
 
     /// <summary>Recompute a player's AbsMin/AbsMax and relink it into the engine broadphase (QC SV_LinkEdict).
     /// Routing through the engine's LinkEdict keeps the area-grid footprint in step with the player on a
@@ -110,7 +114,7 @@ public sealed class ServerEntityService : IEntityService
 
     public void SetModel(Entity e, string model)
     {
-        if (e is Player) { e.Model = model; return; }
+        if (e is Player) { e.Model = GameHooks.ResolveAsset(e, model, false); return; }
         _inner.SetModel(e, model);
     }
 
@@ -225,7 +229,7 @@ public sealed class ServerEntityService : IEntityService
 /// clients are visible to find/radius (see that type). Trace/cvar/sound/model/clock pass straight through
 /// to the engine implementations. <see cref="GameWorld"/> installs this as <see cref="Api.Services"/>.
 /// </summary>
-public sealed class ServerServices : IEngineServices
+public sealed partial class ServerServices : IEngineServices, IMonsterNavigation
 {
     private readonly EngineServices _inner;
 

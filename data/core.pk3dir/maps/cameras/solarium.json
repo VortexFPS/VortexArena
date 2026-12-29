@@ -1,0 +1,61 @@
+{
+  "version": 1,
+  "map": "solarium",
+  "generated": true,
+  "cameras": [
+    {
+      "id": "mega-armor",
+      "label": "Mega armor",
+      "origin": [-1304, -69, 524],
+      "angles": [40, -31, 0],
+      "action_weight": 2,
+      "hero_preview": true,
+      "tags": ["mega", "powerup", "weapon", "overview"]
+    },
+    {
+      "id": "mega-armor-2",
+      "label": "Mega armor 2",
+      "origin": [776, -2580, 282],
+      "angles": [2, 148, 0],
+      "action_weight": 1.31,
+      "hero_preview": false,
+      "tags": ["mega", "weapon", "spawn", "overview"]
+    },
+    {
+      "id": "mega-health",
+      "label": "Mega health",
+      "origin": [-1104, -1899, 315],
+      "angles": [28, 107, 0],
+      "action_weight": 1.55,
+      "hero_preview": false,
+      "tags": ["mega", "item", "weapon", "overview"]
+    },
+    {
+      "id": "mega-armor-3",
+      "label": "Mega armor 3",
+      "origin": [615, 81, 407],
+      "angles": [32, -133, 0],
+      "action_weight": 1.52,
+      "hero_preview": false,
+      "tags": ["mega", "weapon", "spawn", "overview"]
+    },
+    {
+      "id": "mega-armor-4",
+      "label": "Mega armor 4",
+      "origin": [-625, 6, 479],
+      "angles": [38, -134, 0],
+      "action_weight": 1.42,
+      "hero_preview": false,
+      "tags": ["mega", "weapon", "spawn", "overview"]
+    },
+    {
+      "id": "powerup",
+      "label": "Powerup",
+      "origin": [-2097, -907, 319],
+      "angles": [40, 50, 0],
+      "action_weight": 1.22,
+      "hero_preview": false,
+      "tags": ["powerup", "spawn", "item"]
+    }
+  ]
+}

@@ -91,6 +91,61 @@ public class HostPortTests
     }
 
     /// <summary>
+    /// A port held by a dual-stack IPv6 socket (how Godot's ENet binds) must be reported busy.
+    /// An IPv4-only probe misses this binder on Windows, letting the host load the whole map before
+    /// failing the late bind.
+    /// </summary>
+    [Fact]
+    public void A_Port_Held_By_Dual_Stack_IPv6_Is_Not_Free()
+    {
+        if (!Socket.OSSupportsIPv6)
+            return;
+
+        using var held = new Socket(AddressFamily.InterNetworkV6, SocketType.Dgram, ProtocolType.Udp);
+        held.DualMode = true;
+        held.Bind(new IPEndPoint(IPAddress.IPv6Any, 0));
+        int port = ((IPEndPoint)held.LocalEndPoint!).Port;
+
+        Assert.False(HostPort.IsFree(port));
+    }
+
+    /// <summary>
+    /// Dual-stack IPv6 held with address reuse (matching ENet's permissive bind) must still be reported busy.
+    /// </summary>
+    [Fact]
+    public void A_Port_Held_By_Dual_Stack_IPv6_With_Address_Reuse_Is_Still_Not_Free()
+    {
+        if (!Socket.OSSupportsIPv6)
+            return;
+
+        using var held = new Socket(AddressFamily.InterNetworkV6, SocketType.Dgram, ProtocolType.Udp);
+        held.DualMode = true;
+        held.ExclusiveAddressUse = false;
+        held.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+        held.Bind(new IPEndPoint(IPAddress.IPv6Any, 0));
+        int port = ((IPEndPoint)held.LocalEndPoint!).Port;
+
+        Assert.False(HostPort.IsFree(port));
+    }
+
+    /// <summary>
+    /// An IPv6-only binder on <c>[::]</c> also blocks a dual-stack ENet bind on the same port.
+    /// </summary>
+    [Fact]
+    public void A_Port_Held_By_IPv6_Only_Is_Not_Free()
+    {
+        if (!Socket.OSSupportsIPv6)
+            return;
+
+        using var held = new Socket(AddressFamily.InterNetworkV6, SocketType.Dgram, ProtocolType.Udp);
+        held.DualMode = false;
+        held.Bind(new IPEndPoint(IPAddress.IPv6Any, 0));
+        int port = ((IPEndPoint)held.LocalEndPoint!).Port;
+
+        Assert.False(HostPort.IsFree(port));
+    }
+
+    /// <summary>
     /// A port becomes free again once released — the probe reports live state rather than latching.
     ///
     /// <para>Retried across a few ports because the OS may hand the just-released ephemeral port to another

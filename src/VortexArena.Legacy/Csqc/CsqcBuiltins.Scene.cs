@@ -93,6 +93,7 @@ public sealed partial class CsqcBuiltins
         LegacyRenderEntity entity = new()
         {
             Edict = renderNumber,
+            SourceEdict = edict,
             Model = model,
             Origin = vm.PeekFieldVector(edict, _f.Origin),
             Angles = vm.PeekFieldVector(edict, _f.Angles),
@@ -126,6 +127,7 @@ public sealed partial class CsqcBuiltins
             ModelLightAmbient = vm.PeekFieldVector(edict, _f.ModelLightAmbient),
             ModelLightDiffuse = vm.PeekFieldVector(edict, _f.ModelLightDiffuse),
             ModelLightDir = vm.PeekFieldVector(edict, _f.ModelLightDir),
+            CameraTransform = vm.PeekFieldInt(edict, _f.CameraTransform),
         };
         return _presentation.Scene.AddEntity(entity);
     }

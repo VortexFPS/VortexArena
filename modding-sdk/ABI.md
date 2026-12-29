@@ -26,7 +26,7 @@ The host side lives in `src/VortexArena.Modding/` (`ModAbi.cs`, `WasmModSandbox.
 | `mod_frame` | `(dt: f32)` | **yes** | Once per rendered frame. Draw here. |
 | `_initialize` | `()` | no | First, once. C# modules have it automatically (it starts the .NET runtime). |
 | `mod_init` | `()` | no | Once, after `_initialize`. |
-| `mod_event` | `(id: i32, ptr: i32, len: i32)` | no | A message from the server half of the mod (`id` is the number the server half chose, zero or above; at most 4,096 bytes), or an event from the client itself (`id` below zero: see "Keys and text"). Ignore a negative `id` you do not know. Needs the `net` capability to receive server messages; the client's own events need none. |
+| `mod_event` | `(id: i32, ptr: i32, len: i32)` | no | A message from the server half of the mod (`id` is the number the server half chose, zero or above; at most 4,096 bytes), or an event from the client itself (`id` below zero; see "Keys and text" and [Client events](#client-events)). Ignore a negative `id` you do not know. Needs the `net` capability to receive server messages; client events need no capability beyond the one that registered them. |
 | `mod_alloc` | `(size: i32) -> i32` | if `mod_event` takes payloads | The host asks you for a buffer, copies a payload in, then calls `mod_event`. You own the buffer afterwards. |
 | `mod_shutdown` | `()` | no | Best effort, on disconnect or map change. |
 
@@ -55,6 +55,18 @@ Namespace `vortex_1`:
 | `input_capture` | `(flags: i32)` | Takes input from the game until you change it again: see "Input". |
 | `audio_pcm_push` | `(channel: i32, sampleRate: i32, ptr: i32, len: i32) -> i32` | Queues mono signed 16-bit samples on channel 0 to 3. `sampleRate` 8000 to 48000; `len` in bytes, even, 2 to 32,768; at most 8 pushes per call into your module. 1 if queued, 0 if dropped: a bad argument, no room in the queue, or no `sound` capability. It is never queued in part. |
 | `send_to_server` | `(ptr: i32, len: i32) -> i32` | 1 if queued, 0 if dropped. Dropped when the mod did not declare the `net` capability, was not offered by the server the player is on, the message is over 1,024 bytes, or you are over the rate (20 messages and 8 KiB a second, with a burst of twice that). A 0 is never fatal - try again later. |
+| `camera_request_director` | `(ptr: i32, len: i32) -> i32` | `camera` capability. Run a registered camera director by name (below). 1 accepted, 0 refused. |
+| `camera_set_pose` | `(ptr: i32, blendMs: i32) -> i32` | `camera` capability. Show a pose (a 28-byte Camera pose record at `ptr`). 1 accepted, 0 refused. |
+| `camera_release` | `() -> i32` | `camera` capability. Give the view back. 1 if the mod had it, 0 if not. |
+| `demo_seek` | `(seconds: f64) -> i32` | `replay_control` capability. Jump the demo playhead. |
+| `demo_speed` | `(speed: f32) -> i32` | `replay_control`. Playhead rate: negative rewinds, 0 pauses. |
+| `demo_pause` | `(paused: i32) -> i32` | `replay_control`. Non-zero pauses; 0 resumes forward play. |
+| `demo_step` | `(ticks: i32) -> i32` | `replay_control`. Pause, then step by recorded ticks (negative steps back). |
+| `demo_at` | `(seconds: f64, tag: i32) -> i32` | `replay_control`. Get a client event with `tag` when play crosses that instant. |
+| `demo_at_clear` | `() -> i32` | `replay_control`. Remove all of this mod's triggers; returns how many there were. |
+
+The camera and demo imports are described in [Camera and replay control](#camera-and-replay-control). Every
+one of them answers 0 when it refuses, and a refusal never disables the mod.
 
 The imports from `texture_create` to `audio_pcm_push` were added after the first release. A client from
 before them refuses a module that imports one, so import only what you use.
@@ -75,8 +87,11 @@ agreeing to the mod:
 |---|---|
 | `net` | `send_to_server` returns 0 and no server message reaches `mod_event`. |
 | `sound` | `asset_id` returns 0 for sounds, `PlaySound` commands are ignored and `audio_pcm_push` returns 0. |
+| `camera` | `camera_*` return 0 and `state_read(7)` returns -1. |
+| `replay_control` | `demo_*` return 0 and `state_read(8)` returns -1. |
 
-Neither failure disables the mod.
+No such failure disables the mod. A mod the player loads themselves with `mod_load` (from their own `mods`
+folder) has every capability but `net`: they chose the file.
 
 ## The command buffer
 
@@ -125,6 +140,8 @@ version you were built against defines.
 | 4 | Match | `f32 time, timeLimit; i32 scoreLimit, playerCount, flags` |
 | 5 | Input | `i32 buttons, justPressed, justReleased; f32 mouseX, mouseY; i32 mouseButtons; f32 mouseWheelDelta; i32 captureFlags` (32 bytes) |
 | 6 | HudExtra | `i32 activeWeaponId, activeWeaponFlags, ammoShells, ammoNails, ammoRockets, ammoCells, itemsMask, powerupsMask, keysMask; f32 quadTime, invulnTime, invisTime, suitTime; i32 frags, score, aliveState, spectatingEntityIndex; f32 damageFlash, underwaterFraction` (76 bytes) |
+| 7 | Camera (`camera` capability) | `f32 origin[3], pitch, yaw, roll, fov; i32 director, followedId, flags` (40 bytes) |
+| 8 | Replay (`replay_control` capability) | `f64 time, duration; f32 speed, tickSeconds; i32 flags, discontinuityGeneration` (32 bytes) |
 
 Positions are in Quake units and Quake axes (x forward, y left, z up), as everywhere in the game code.
 
@@ -140,7 +157,7 @@ What the client fills in:
 - **Match** — seconds since the match started, the time limit in seconds (0 for none), the score limit (0
   when there is none or the client does not know it: today only the host's own client is told) and the
   number of players in the match. Returns -1 before the server has sent its match clock.
-- **Every `flags` field is 0.** Version 1 reserves the fields and defines no bits yet.
+- **Every other `flags` field is 0.** Version 1 reserves the fields and defines no bits yet.
 - **Input** — see "Input" below.
 - **HudExtra** — the viewed player's weapon ID and spawn flags, kills, score and alive flag (1 alive),
   followed entity ID (0 when local), damage flash and liquid tint alpha (both 0 to 1). Ammunition and
@@ -148,6 +165,15 @@ What the client fills in:
   Powerup bits 0 through 3 indicate strength, shield, invisibility and speed. The first three timers
   give remaining seconds. Keys and suit time are zero because the snapshot lacks those fields.
   Returns -1 without a viewed state.
+- **Camera** — the view as presented this frame (Quake axes; positive pitch looks down; `fov` in the `fov`
+  cvar's unit, horizontal at 4:3). `director`: 0 none (the game's own camera), 1 freefly, 2 follow, 3 campath
+  (a camera-path script), 4 action, 5 mod (your own pose), 255 another. `followedId` is the network id of the
+  player the camera follows, or 0. `flags`: 1 a cut this frame, 2 at the followed player's own eye, 4 a director
+  is placing the camera, 8 a camera request would be accepted now, 16 the view is yours.
+- **Replay** — the demo playhead, seconds from the start; `speed` is never 0 (pause is a flag); `tickSeconds` is
+  the unit of `demo_step`; `discontinuityGeneration` changes on every seek or backward step. `flags`: 1 paused,
+  2 at the end, 4 the time controls would be accepted now. Returns -1 unless the player is watching a demo on
+  their own (see below).
 
 It is what the client itself draws: a mod is told nothing about the world that the screen does not show.
 
@@ -254,3 +280,64 @@ on with stock presentation. A mod cannot crash the client, and the client does n
 Passing a pointer or length outside your own memory to any import; an out-of-bounds memory access; an
 explicit abort (`unreachable`, an unhandled exception in C#, a panic in Rust); running past a time budget;
 unbounded recursion; calling `proc_exit`; a malformed command buffer.
+
+## Camera and replay control
+
+Two capabilities let a mod direct what the player sees: `camera` moves the local viewer's view, and
+`replay_control` drives the playhead of a demo. Both are presentation only. Nothing a mod does with them is sent to
+the server, recorded in a demo, or seen by anyone else.
+
+**When they work.** The client refuses (returns 0) rather than queueing:
+
+| The player is | `camera_*` | `demo_*` |
+|---|---|---|
+| playing a match | refused: the view is the player's own eye | refused |
+| spectating or following someone on a server, or watching through a relay | accepted | refused: the timeline is the server's |
+| watching a demo on their own (a local replay) | accepted | accepted |
+| watching a replay other people are connected to | accepted (each viewer has their own camera) | refused: the timeline is shared |
+| rendering a video capture | refused: the capture owns both | refused |
+
+Read `state_read(7)` flag 8 and `state_read(8)` flag 4 to know whether a call would be accepted now. When the
+moment passes (the player joins the match, the session ends, a capture starts) the camera goes back to the player
+and your triggers are removed, without a call from you. The same happens when your mod stops for any reason.
+
+**Camera.** `camera_request_director` names one of the client's registered directors: `freefly`, `follow`,
+`campath` (the player's loaded camera-path script); later `action`. Names are 1 to 32 characters of letters,
+digits, `_` and `-`, case-insensitive. It overrides the player's `cl_camera_director` for as long as your mod holds
+the camera; it never changes their setting. At most 2 requests a second, with a burst of 4 (a refused name counts).
+
+`camera_set_pose` shows a pose of your own. The record at `ptr`:
+
+| Offset | Field |
+|---|---|
+| 0 | `f32 origin[3]` (Quake units) |
+| 12 | `f32 pitch, yaw, roll` (degrees) |
+| 24 | `f32 fov` (0 = the player's own; otherwise 10 to 130) |
+
+`blendMs` 0 cuts to the pose; anything else glides there from what is on screen, at most 2,000 ms. Any NaN or
+infinite field refuses the pose. The origin is clamped to the map, pitch to ±90, the fov to 10–130. Call it once a
+frame from `mod_frame`; if you call it more than once in a frame, the last call wins. A pointer outside your
+memory disables the mod, like every other pointer.
+
+`camera_release` gives the view back to the player's own director.
+
+**Replay control.** `demo_seek` (clamped to the demo), `demo_speed` (clamped to ±4; negative rewinds; 0 pauses),
+`demo_pause` and `demo_step` (clamped to ±720 ticks) do what the `demo_*` console commands of the same names do.
+Seeks and steps share a rate of 4 a second with a burst of 8; speed and pause changes, 10 a second. NaN and
+infinite arguments are refused.
+
+`demo_at(seconds, tag)` registers a trigger: when forward play crosses `seconds` you receive a client event (below)
+with your `tag` (zero or above). It fires once; seeking back before it re-arms it, as the `demo_at` console command
+does. At most 64 triggers at once, added at up to 16 a second. Your triggers are yours alone: you cannot see or
+remove the player's `demo_at` triggers, and yours never run console commands. They belong to the demo they were set
+on: when the player starts another demo (or the timeline otherwise changes), they are gone and the 64 are free
+again, so set them again when the replay state's `duration` or discontinuity count says you are somewhere new.
+
+## Client events
+
+Delivered through `mod_event` with an `id` below zero, at most four a frame, before `mod_frame`. Export `mod_alloc`
+to receive their payloads.
+
+| `id` | Event | Payload |
+|---|---|---|
+| -3 | A `demo_at` trigger fired | `i32 tag; i32 reserved; f64 seconds` (16 bytes) |

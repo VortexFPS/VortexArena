@@ -164,12 +164,12 @@ public sealed partial class DemosPage : VxPage
         else Start();
     }
 
-    private void PaintCell(VxTable t, int row, int col, Rect2 r, bool sel)
+    private void PaintCell(VxTable t, int row, int col, Rect2 r)
     {
         if (row >= _list.Count) return;
         Demo d = _list[row];
         float cy = r.Position.Y + r.Size.Y * 0.5f, x = r.Position.X + Vx.F(10), w = r.Size.X - Vx.F(20);
-        Color ink = sel ? Vx.Ink : Vx.Frost, dim = sel ? Vx.MutedInk : Vx.Muted;
+        Color ink = Vx.Frost, dim = Vx.Muted;
         if (!d.Playable) (ink, dim) = (Vx.A(ink, 0.6f), Vx.A(dim, 0.6f));
         switch (col)
         {

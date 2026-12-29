@@ -27,44 +27,59 @@ public sealed partial class GodotLegacyPresentation
     public void LoadFontCommand(IReadOnlyList<string> argv) => Canvas.LoadFontCommand(argv);
 
     /// <summary>
+    /// Screen-space anchor rectangle for the engine's chat input line (<see cref="Hud.ChatPrompt"/>)
+    /// aligned with this session's <c>con_chat*</c> area so the input box never overlaps incoming chat lines.
+    /// </summary>
+    public Rect2? GetChatPromptAnchor(Vector2 viewport, float promptFontPx)
+    {
+        LegacyChatLayoutResult layout = LegacyChatLayout.Compute(
+            _cvars, View.ConWidth, View.ConHeight, viewport.X, viewport.Y, promptFontPx, promptOpen: true);
+        if (!layout.Valid) return null;
+        return new Rect2(layout.PromptXPx, layout.PromptYPx, layout.PromptWidthPx, layout.PromptHeightPx);
+    }
+
+    /// <summary>
     /// console.c Con_DrawNotify, the chat area: the engine, not the program, draws the lines that were printed
     /// with a chat mark (a first byte of 1, 2 or 3 - Con_MaskPrint), and Xonotic prints its join, kill and chat
     /// lines that way. Xonotic's chat panel only tells the engine where: con_chatrect_x / _y (fractions of the
     /// virtual screen), con_chatwidth, con_chat (how many lines), con_chatsize and con_chattime. The newest
-    /// line is at the bottom of the rectangle ("Con_DrawNotifyRect(..., align_y 1.0)"). Lines are not wrapped:
-    /// one that is wider than the area is cut by the font, not continued.
+    /// line is at the bottom of the rectangle ("Con_DrawNotifyRect(..., align_y 1.0)"). When the chat input
+    /// box is open, chat lines shift cleanly above the input box so the textbox never overlaps them.
     /// </summary>
-    public void DrawChatArea(IReadOnlyList<(double Time, string Text)> lines, double now)
+    public void DrawChatArea(
+        IReadOnlyList<(double Time, string Text, bool MentionsMe)> lines,
+        double now,
+        bool promptOpen = false,
+        Vector2 viewportSize = default,
+        float promptFontPx = 0f)
     {
-        int count = (int)_cvars.GetFloat("con_chat");
-        if (count <= 0 || lines.Count == 0) return;
-        count = Math.Min(count, 64);
-        float size = _cvars.GetFloat("con_chatsize");
-        if (!(size > 0) || size > 256) size = 8;
+        if (lines.Count == 0) return;
         float life = _cvars.GetFloat("con_chattime");
         if (!(life > 0)) return;
-        float x, top;
-        if (_cvars.GetFloat("con_chatrect") != 0)
-        {
-            x = _cvars.GetFloat("con_chatrect_x") * View.ConWidth;
-            top = _cvars.GetFloat("con_chatrect_y") * View.ConHeight;
-        }
-        else
-        {
-            // con_chatpos < 0: "-chatpos-1 empty lines" below the chat and its input line, from the bottom.
-            int position = (int)_cvars.GetFloat("con_chatpos");
-            x = 0;
-            top = position < 0 ? View.ConHeight - (-position - 1 + count + 1) * size : 0;
-        }
-        if (!float.IsFinite(x) || !float.IsFinite(top)) return;
+        float vpW = viewportSize.X > 0f ? viewportSize.X : Canvas.PixelWidth;
+        float vpH = viewportSize.Y > 0f ? viewportSize.Y : Canvas.PixelHeight;
+        LegacyChatLayoutResult layout = LegacyChatLayout.Compute(
+            _cvars, View.ConWidth, View.ConHeight, vpW, vpH, promptFontPx, promptOpen);
+        if (!layout.Valid || layout.MaxLines <= 0) return;
+
+        float x = layout.AreaXCon;
+        float size = layout.LineSizeCon;
+        float bottom = layout.LinesBottomCon;
+        int maxLines = layout.MaxLines;
         int font = Fonts.Find("chat");
         int shown = 0;
-        float bottom = top + count * size;
-        for (int i = lines.Count - 1; i >= 0 && shown < count; i--)
+        for (int i = lines.Count - 1; i >= 0 && shown < maxLines; i--)
         {
-            (double time, string text) = lines[i];
+            (double time, string text, bool mentionsMe) = lines[i];
             if (now - time > life) break;
             shown++;
+            if (mentionsMe)
+            {
+                // Not DarkPlaces': a line that calls for the local player stands on a band (gold, as its @name).
+                QcVector gold = new(1, 0.8f, 0.27f), at = new(x, bottom - shown * size, 0);
+                DrawList.Fill(at, new QcVector(layout.AreaWidthCon, size, 0), gold, 0.18f, 0);
+                DrawList.Fill(at, new QcVector(1.5f, size, 0), gold, 0.9f, 0);
+            }
             DrawList.Text(new LegacyText
             {
                 Position = new QcVector(x, bottom - shown * size, 0), Scale = new QcVector(size, size, 0), Color = new QcVector(1, 1, 1), Alpha = 1,

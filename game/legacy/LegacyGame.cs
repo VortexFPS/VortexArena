@@ -13,6 +13,7 @@ using System.Text;
 using System.Threading;
 using Godot;
 using VortexArena.Common.Config;
+using VortexArena.Common.Loading;
 using VortexArena.Engine.Console;
 using VortexArena.Engine.Simulation;
 using VortexArena.Formats.Vfs;
@@ -20,6 +21,7 @@ using VortexArena.Game.Client;
 using VortexArena.Game.Console;
 using VortexArena.Game.Loaders;
 using VortexArena.Legacy;
+using VortexArena.Legacy.Crypto;
 using VortexArena.Legacy.Csqc;
 using VortexArena.Legacy.Local;
 using VortexArena.Legacy.Presentation;
@@ -77,6 +79,9 @@ public partial class LegacyGame : Node
     public Action? DismissLoadingScreen { get; set; }
     /// <summary>Whether a menu is in front of the game (the shell's pause menu): the game then has no keyboard.</summary>
     public Func<bool>? UiHasFocus { get; set; }
+    /// <summary>Present an Xonotic client menu dialog in the native front end (verb, name, arguments).
+    /// CSQC's original Uid2Name consent remains an in-game HUD prompt, not a second dialog.</summary>
+    public Action<string, string, IReadOnlyList<string>>? NativeMenuCommand { get; set; }
     /// <summary>The "togglemenu" console command, which Xonotic's program and configuration use.</summary>
     public Action<int>? ToggleMenu { get; set; }
     /// <summary>The "messagemode" (false) and "messagemode2" (true, team chat) commands: DarkPlaces' chat input
@@ -115,6 +120,7 @@ public partial class LegacyGame : Node
     private ConfigInterpreter? _interpreter;
     private LegacyCommandLog? _commandLog;
     private LegacyClientOptions? _options;
+    private LegacyIdentityStore? _identityStore;
     private VortexArena.Legacy.Downloads.LegacyUriRequests? _uriRequests;
     private LegacyClientSession? _session;
     private ILegacyTransport? _transport;
@@ -131,8 +137,13 @@ public partial class LegacyGame : Node
     private GodotLegacyPresentation? _presentation;
     private Node3D? _sceneRoot;
     private LegacyDrawLayer? _drawLayer;
+    private LegacyPostProcessOverlay? _postProcess;
+    private bool _windowFocused = true;
+    private bool _windowMinimized;
     // The menu's console when the session runs on it (Menu is set); null for a private session.
     private VortexArena.Legacy.Menu.LegacyConsole? _shared;
+    private IDisposable? _virtualCvars;
+    private LegacyCvarSync? _cvarSync;
     private LegacyQcHost? _services;
     // The engine commands of this session ("+attack", "impulse", "+showscores", ...). Through a relay: on the
     // Xonotic menu's console the interpreter outlives the session and must not hold it (LegacySessionCommands).
@@ -145,7 +156,7 @@ public partial class LegacyGame : Node
     private int _lastStage = -1, _printsLogged;
     private DpClientState _lastState = DpClientState.Disconnected;
     private readonly StringBuilder _printLine = new();
-    private readonly List<(double Time, string Text)> _chatLines = new();
+    private readonly List<(double Time, string Text, bool MentionsMe)> _chatLines = new();
     private long _keepAlives;
 
     // Input.
@@ -156,6 +167,7 @@ public partial class LegacyGame : Node
     private readonly BindTable.TapLatch _tapLatch = new();
     private byte _pendingImpulse;
     private Vector2 _mouseDelta, _mousePosition, _reportedMousePosition = new(-1, -1);
+    private readonly VortexArena.Common.Input.MouseAccel _mouseAccel = new();
     private bool _showScores;
     private double _enteredAt;
     private const double MaxSettleSeconds = 3;
@@ -170,6 +182,126 @@ public partial class LegacyGame : Node
     /// <summary>The session, for the shell's console wiring and for tests of the node.</summary>
     public LegacyClientSession? Session => _session;
     public GodotLegacyPresentation? Presentation => _presentation;
+
+    // What the server's own client program knows about the match, read from its globals by name: main.qh
+    // spectatee_status and warmup_stage, teams.qh teamplay. A program without them (another mod) gives null.
+    private float? ProgramGlobal(string name) =>
+        !Ended && _session?.Host is { Initialized: true } host && host.Vm.FindGlobal(name) is { Type: VortexArena.QuakeC.QcType.Float } def
+            ? host.Vm.GlobalFloat(def.Offset) : null;
+
+    /// <summary>The local player only watches. The program says 0 while playing, and -1 until the server has told it;
+    /// then, or without such a global, the scoreboard does: -666 frags mark a spectator.</summary>
+    public bool IsSpectating => ProgramGlobal("spectatee_status") is { } status && status >= 0f
+        ? status != 0f
+        : _session?.State is { } state && (state.IsSpectating
+            || (state.PlayerEntity is var own and >= 1 && own <= state.MaxClients && state.Scores[own - 1].Frags == -666));
+
+    /// <summary>The names of the players on the server, for the chat line's name completion.</summary>
+    public IReadOnlyList<string> GetChatPlayerNames()
+    {
+        var names = new List<string>();
+        if (_session?.State is not { } state) return names;
+        for (int i = 0; i < state.MaxClients && i < state.Scores.Length; i++)
+            if (state.Scores[i].Name is { } name && !string.IsNullOrWhiteSpace(name)) names.Add(name);
+        return names;
+    }
+
+    /// <summary>The local player's name: as the server has it, else the one it will be asked for.</summary>
+    public string ChatLocalName
+    {
+        get
+        {
+            if (_session?.State is { } state && state.PlayerEntity is var own and >= 1 && own <= state.MaxClients && own <= state.Scores.Length
+                && state.Scores[own - 1].Name is { } name && !string.IsNullOrWhiteSpace(name))
+                return name;
+            return (PlayerCvars ?? _cvars)?.GetString("_cl_name") ?? "";
+        }
+    }
+
+    public bool IsTeamplay => ProgramGlobal("teamplay") is { } teams && teams != 0f;
+    public bool IsWarmup => ProgramGlobal("warmup_stage") is { } warmup && warmup != 0f;
+
+    /// <summary>What the quick menu says about this match: the map, the mode's short name, the server.</summary>
+    public (string Map, string Gametype, string Server) MatchInfo =>
+        (_session?.State.WorldBaseName ?? "", ProgramGametype(), IsLocal || DemoPath is { Length: > 0 } ? "" : Address);
+
+    /// <summary>The match as the menus over it show it: the engine's own scoreboard, and what the server's client program
+    /// says about the teams and the clock. A legacy server names no team scores here, so those stay unknown.</summary>
+    public VortexArena.Common.Menu.MatchSnapshot MatchSnapshot()
+    {
+        const int spectatorFrags = -666;
+        (string map, string gametype, string server) = MatchInfo;
+        bool teamplay = IsTeamplay, watchingOnly = IsSpectating, warmup = IsWarmup;
+        var players = new List<VortexArena.Common.Menu.MatchPlayer>();
+        int localTeam = 0, watchers = 0;
+        string watching = "";
+        float clock = -1f;
+        if (_session?.State is { } state)
+        {
+            int followed = watchingOnly && ProgramGlobal("spectatee_status") is > 0f and var status ? (int)status : 0;
+            for (int i = 0; i < state.MaxClients && i < state.Scores.Length; i++)
+            {
+                if (string.IsNullOrWhiteSpace(state.Scores[i].Name)) continue;
+                string name = VortexArena.Engine.Console.ChatMentions.Plain(state.Scores[i].Name);
+                // With teams the server gives everyone the colours of theirs: the lower half is the team's number.
+                int team = teamplay ? state.Scores[i].Colors & 15 : 0;
+                bool own = i + 1 == state.PlayerEntity, watcher = state.Scores[i].Frags == spectatorFrags;
+                if (watcher) watchers++;
+                else if (own && !watchingOnly) localTeam = team;
+                if (i + 1 == followed && !own) watching = name;
+                // The engine's ping of a bot is 0.
+                players.Add(new(name, team, watcher, state.Scores[i].Frags, state.Scores[i].Ping > 0 ? state.Scores[i].Ping : -1, own));
+            }
+            clock = ProgramClock((float)state.Time, warmup);
+        }
+        return new VortexArena.Common.Menu.MatchSnapshot
+        {
+            Map = map, Gametype = gametype, Server = server, ClockSeconds = clock,
+            Teamplay = teamplay, Warmup = warmup, Spectating = watchingOnly, Recording = DemoPath is { Length: > 0 },
+            Teams = teamplay ? VortexArena.Common.Menu.MatchSnapshot.CountTeams([], players, TeamsAvailableMask) : [],
+            Players = players.Count - watchers, Watchers = watchers, LocalTeam = localTeam, Watching = watching,
+        };
+    }
+
+    // common/stats.qh: each stat is a global g_stat_NAME of the client program. Without them there is no clock to show.
+    private float ProgramClock(float now, bool warmup)
+    {
+        if (ProgramGlobal("g_stat_GAMESTARTTIME") is not { } start) return -1f;
+        float limit = warmup ? ProgramGlobal("g_stat_WARMUP_TIMELIMIT") ?? 0f : (ProgramGlobal("g_stat_TIMELIMIT") ?? 0f) * 60f;
+        float shown = limit > 0f ? Math.Clamp(MathF.Ceiling(start + limit - now), 0f, limit) : MathF.Floor(now - start);
+        return float.IsFinite(shown) ? Math.Max(0f, shown) : -1f;
+    }
+
+    // What this session's datagrams have held, for the console's inspector.
+    private long _bytesIn, _bytesOut;
+
+    /// <summary>The connection and the local player, for the console's inspector and watch strip. Ping and packet
+    /// loss stay unknown: the legacy client does not measure them.</summary>
+    public VortexArena.Engine.Console.ConsoleLiveStats GetConsoleLiveStats()
+    {
+        (string map, string mode, string server) = MatchInfo;
+        bool wire = DemoPath is not { Length: > 0 };
+        var state = _session?.State;
+        bool placed = state is { PlayerEntity: > 0 };
+        System.Numerics.Vector3 origin = default;
+        if (placed)
+            state!.GetNetworkEntityPose(state.PlayerEntity, out origin, out _);
+        return new VortexArena.Engine.Console.ConsoleLiveStats(true, -1, -1f, wire ? _bytesIn : -1, wire ? _bytesOut : -1,
+            server.Length > 0 ? server : IsLocal ? "this computer" : "", map, mode,
+            placed ? origin : null,
+            placed ? new System.Numerics.Vector3(state!.InterpolatedVelocity.X, state.InterpolatedVelocity.Y, state.InterpolatedVelocity.Z) : null);
+    }
+
+    // main.qh "entity gametype": the registered mode the server told the program; its .mdl is the short name ("ctf").
+    private string ProgramGametype()
+    {
+        if (Ended || _session?.Host is not { Initialized: true } host) return LocalGame?.GameType ?? "";
+        VortexArena.QuakeC.QcVm vm = host.Vm;
+        if (vm.FindGlobal("gametype") is not { Type: VortexArena.QuakeC.QcType.Entity } def
+            || vm.FindField("mdl") is not { Type: VortexArena.QuakeC.QcType.String } name) return LocalGame?.GameType ?? "";
+        int mode = vm.GlobalInt(def.Offset);
+        return mode <= 0 ? "" : vm.GetString(vm.PeekFieldInt(mode, name.Offset));
+    }
     /// <summary>True for a local game: this session owns the server it is connected to.</summary>
     public bool IsLocal => LocalGame is not null;
     /// <summary>The local game's server, for a status line. Null on a remote session.</summary>
@@ -179,7 +311,7 @@ public partial class LegacyGame : Node
     /// <summary>Levels entered in this session: 1 in the first, one more after each level change.</summary>
     public int LevelsEntered => _levelsEntered;
 
-    private static double Now => Time.GetTicksUsec() / 1_000_000.0;
+    private static double Now => VideoCaptureHook.Active ? CaptureNow : Time.GetTicksUsec() / 1_000_000.0;   // [T75] LegacyGame.Capture.cs
     private static bool Headless => DisplayServer.GetName() == "headless";
 
     // To the process's output, and to the session's own log file (LegacyLog): a game started the ordinary
@@ -245,11 +377,16 @@ public partial class LegacyGame : Node
             _cvars.Register("pr_checkextension", "1");
             _cvars.Register("utf8_enable", "1");
             _cvars.Register("developer", "0");
+            _virtualCvars = VortexArena.Legacy.Menu.LegacyConsole.BindVirtualCvars(_cvars);
         }
+
+        PrepareLoadingScreen();
 
         // --- the scene: its nodes have to exist before the configuration runs, because loadfont is a command ---
         _sceneRoot = new Node3D { Name = "LegacyScene" };
         AddChild(_sceneRoot);
+        _postProcess = new LegacyPostProcessOverlay { Name = "LegacyPostProcess" };
+        AddChild(_postProcess);
         CanvasLayer canvas = new() { Name = "LegacyHud", Layer = 5 };
         AddChild(canvas);
         _drawLayer = new LegacyDrawLayer { Name = "LegacyDraw" };
@@ -292,8 +429,16 @@ public partial class LegacyGame : Node
                 return;
             }
             SeedFromPlayer();
-            if (PlayerCvars is { } playerSettings)
-                playerSettings.Changed += OnPlayerSettingChanged;
+            // A standalone session has no menu.dat, but CSQC only offers the server Welcome
+            // (Join!/Spectate) dialog if the menu reports that it supports it.
+            // Keep the HUD's existing Uid2Name/F1/F2 flow: that dialog is NOT routed here.
+            if (!Headless && string.IsNullOrEmpty(DemoPath))
+            {
+                _cvars.Register("_menu_welcome_dialog_available", "1");
+                _cvars.Register("_menu_cmd_closemenu_available", "1");
+                _cvars.Set("_menu_welcome_dialog_available", "1");
+                _cvars.Set("_menu_cmd_closemenu_available", "1");
+            }
             Log($"data {DataDirectory}: {_vfs.MountedPaths.Count} packages mounted, {engineCvars} engine cvars, default.cfg executed ({_interpreter.FilesExecuted} files, {_interpreter.AliasesDefined} aliases)");
         }
         else
@@ -302,6 +447,20 @@ public partial class LegacyGame : Node
             // is given the same font slots, and the player's name and settings are the ones set in that menu.
             Menu!.AttachSession(this, _presentation.Canvas);
             Log($"data {DataDirectory}: on the Xonotic menu's console ({engineCvars} engine cvars, {_cvars.Names.Count} cvars in all)");
+        }
+        if (PlayerCvars is { } playerSettings)
+            _cvarSync = new LegacyCvarSync(playerSettings, _cvars, OnPlayerSettingSyncedToLegacy);
+
+        // --- d0_blind_id identity store (reuses menu's store when launched from LegacyMenu) ---
+        if (Menu?.IdentityStore is { } menuIdentity)
+        {
+            _identityStore = menuIdentity;
+        }
+        else
+        {
+            _identityStore = new LegacyIdentityStore(LegacyData.UserRoot) { Log = text => Log("crypto: " + text) };
+            _identityStore.Load();
+            _identityStore.LoadAuthorityKeysFromVfs(path => _vfs.Exists(path) ? _vfs.ReadBytes(path) : null);
         }
 
         // --- the client ---
@@ -316,15 +475,17 @@ public partial class LegacyGame : Node
         // HTTP for the client program (uri_get), for a server somebody else runs and for a local game; a
         // recording has no use for it. Every limit comes from the player's own settings, and the session owns it.
         _uriRequests = string.IsNullOrEmpty(DemoPath)
-            ? new VortexArena.Legacy.Downloads.LegacyUriRequests(LegacyData.UriLimits(PlayerCvars)) { Print = text => Log(Printable(text.TrimEnd(), 300)) }
+            ? new VortexArena.Legacy.Downloads.LegacyUriRequests(LegacyData.UriLimits(PlayerCvars)) { IdentityStore = _identityStore, Print = text => Log(Printable(text.TrimEnd(), 300)) }
             : null;
         _options = new LegacyClientOptions
         {
             AlwaysDownloadProgram = forceDownload,
-            Host = new CsqcHostOptions { KeyBinding = KeyBinding, FindKeysForCommand = FindKeysForCommand, CenterPrint = text => ConsolePrint?.Invoke(text), UriRequests = _uriRequests },
+            Host = new CsqcHostOptions { KeyBinding = KeyBinding, FindKeysForCommand = FindKeysForCommand, CenterPrint = text => ConsolePrint?.Invoke(text), UriRequests = _uriRequests, IdentityStore = _identityStore },
             ProgramCache = (name, size, crc) => LegacyData.ReadCachedProgram(dataDirectory, name, size, crc),
             ProgramDownloaded = LegacyData.WriteCachedProgram,
         };
+        _options.Client.Crypto.IdentityStore = _identityStore;
+        _options.Client.Crypto.AesLevel = _cvars.Has("crypto_aeslevel") ? Math.Clamp((int)_cvars.GetFloat("crypto_aeslevel"), 0, 3) : 1;
         DpSignonConfig signon = _options.Client.Signon;
         _assetLoader = assets;
         if (LocalGame is null && string.IsNullOrEmpty(DemoPath))
@@ -358,10 +519,6 @@ public partial class LegacyGame : Node
 
         _shared?.EnterSession();   // from here to the end of Start is the session's own work
         _services = services;
-        _session = new LegacyClientSession(services, _interpreter, _presentation, _options) { EngineMessages = _presentation };
-        // Every block of an in-band download is acknowledged, also after a long frame (see DpDownload.MaxPendingAcks).
-        _session.Client.Download.MaxPendingAcks = 64;
-        _session.Event += text => Log("event: " + Printable(text, 600));
         // What is sent to the server as console commands, for the log file: each level's first commands in
         // full, then counted by name once a second (LegacyCommandLog; a chat line's words are never written).
         int commandLinesShown = 0;
@@ -370,23 +527,14 @@ public partial class LegacyGame : Node
             if (Headless && commandLinesShown++ < 12) Log(Printable(line));
             else LegacyLog.Write(Printable(line));
         }, () => Now);
-        _session.Client.CommandSent += _commandLog.OnSent;
-        // cmd.c Cmd_ExecuteString: what is no command, alias or cvar is "Unknown command" - a DarkPlaces client
-        // forwards "cmd ..." and a short list of its own (say, kill, status, ...: DpClientCommands), never a word
-        // it does not know. ("wait" was such a word here once, and the server's flood control counted every one.)
-        // Set after the defaults ran, so a configuration file's typos are not listed. On the menu's console the
-        // menu's handler stays.
-        if (_shared is null)
-        {
-            _session.Console.UnknownCommand = _commandLog.OnUnknown;
-            _session.Console.ForwardAsDarkPlaces();
-        }
+        _session = CreateSession(services);
         // CL_KeepaliveMessage: starting the client program parses a few hundred model files in one call.
         _presentation.ModelData.Working = () =>
         {
             if (_session is null || _transport is null) return;
             foreach (byte[] datagram in _session.KeepAlive(Now))
             {
+                _bytesOut += datagram.Length;
                 _transport.Send(datagram);
                 _keepAlives++;
             }
@@ -396,17 +544,20 @@ public partial class LegacyGame : Node
         if (DemoPath is { Length: > 0 } demoPath)
         {
             // --- a recording: CL_PlayDemo_f. The messages are read in Frame, where datagrams would be ---
-            System.IO.Stream demo;
+            Func<System.IO.Stream> openDemo;
             if (DemoFiles is { } files)
             {
-                try { demo = new System.IO.MemoryStream(files.ReadBytes(demoPath), writable: false); }
+                byte[] bytes;
+                try { bytes = files.ReadBytes(demoPath); }
                 catch (VortexArena.Formats.AssetParseException ex) { Fail(ex.Message); return; }
+                openDemo = () => new System.IO.MemoryStream(bytes, writable: false);
             }
             else
             {
-                demo = new System.IO.FileStream(demoPath, System.IO.FileMode.Open, System.IO.FileAccess.Read,
+                openDemo = () => new System.IO.FileStream(demoPath, System.IO.FileMode.Open, System.IO.FileAccess.Read,
                     System.IO.FileShare.Read, 1 << 16);
             }
+            System.IO.Stream demo = openDemo();
             bool timeDemo = Timedemo || (DemoFiles is null
                 && !string.IsNullOrEmpty(System.Environment.GetEnvironmentVariable("VORTEX_LEGACY_TIMEDEMO")));
             _transport = new NoTransport(demoPath);
@@ -414,8 +565,11 @@ public partial class LegacyGame : Node
             Log($"playing the demo {demoPath} ({demo.Length} bytes{(timeDemo ? ", as a timedemo: one message a frame" : "")})");
             // CheckConnection must observe a transition even if the demo ends during its first frame.
             _lastState = DpClientState.Connecting;
-            _session.PlayDemo(demo, Now, timeDemo);
-            LoadingScreen?.UpdateProgress(0.05f, "Reading the demo...");
+            // [T81] A recording played at its own pace gets the time controls (LegacyGame.Replay.cs); a timedemo
+            // reads one message a frame and has no timeline to move along.
+            if (!timeDemo && StartDemoTimeline(services, openDemo)) demo.Dispose();
+            else _session.PlayDemo(demo, Now, timeDemo);
+            LoadingScreen?.UpdateProgress(0.05f, "Reading the demo...", LoadingStage.Map);
             _presentation.BeginPreload(null);
             _shared?.LeaveSession();
             return;
@@ -445,6 +599,7 @@ public partial class LegacyGame : Node
             }
         }
         _transport = new DpUdpTransport(new IPEndPoint(ip, port));
+        _options.Client.Crypto.PeerAddress = ip.AddressFamily == AddressFamily.InterNetworkV6 ? $"[{ip}]:{port}" : $"{ip}:{port}";
         if (_uriRequests is { } uri)
         {
             // As for package downloads: "http:///x" means the game server, and a request may go to this
@@ -471,7 +626,7 @@ public partial class LegacyGame : Node
         Log($"connecting to {ip}:{port} as \"{Printable(signon.Name)}\" (rate {signon.Rate}, cl_netfps {_options.Client.NetFps.ToString(CultureInfo.InvariantCulture)}, " +
             $"client program {(forceDownload ? "always downloaded" : "from the game data or the download cache if it matches")}); writes go to {LegacyData.UserRoot}");
         _session.Connect(Now);
-        LoadingScreen?.UpdateProgress(0.05f, "Connecting...");
+        LoadingScreen?.UpdateProgress(0.05f, "Connecting...", LoadingStage.Connect);
         // While the server answers: the files of the last level's precache lists, on the worker threads.
         _presentation.BeginPreload(null);
         _shared?.LeaveSession();
@@ -511,6 +666,7 @@ public partial class LegacyGame : Node
             return "it could not be mounted (" + e.Message + ")";
         }
         _presentation?.GameDataChanged();
+        LoadingScreen?.LookForPictureIn(vfs);   // the package with the level usually brings its picture
         long length = 0;
         try { if (System.IO.File.Exists(path)) length = new System.IO.FileInfo(path).Length; }
         catch (System.IO.IOException) { }
@@ -536,6 +692,7 @@ public partial class LegacyGame : Node
 
     private void UpdateDownloadDisplay(LegacyClientSession session, double now)
     {
+        LoadingDownloadState? file = null;
         DpDownload download = session.Client.Download;
         StringBuilder? text = null;
         float fraction = 0.2f;
@@ -563,6 +720,17 @@ public partial class LegacyGame : Node
                 $"Downloading {Printable(download.Name, 80)} {percent,3}% ({download.ReceivedSize}/{download.ExpectedSize}) at {_downloadRate} bytes/s"));
             fraction = 0.2f + 0.1f * percent / 100f;
             _downloadLast = now;
+            file = new LoadingDownloadState
+            {
+                FileName = Printable(download.Name, 80),
+                Kind = LoadingDownloadKinds.Classify(download.Name, map: session.State.WorldBaseName),
+                BytesReceived = download.ReceivedSize,
+                TotalBytes = download.ExpectedSize,
+                BytesPerSecond = _downloadRate,
+                CurrentFileIndex = 1,
+                TotalFiles = 1,
+                SourceUrlOrServer = Address,
+            };
         }
         else if (_downloadName.Length > 0)
         {
@@ -575,13 +743,35 @@ public partial class LegacyGame : Node
         }
         if (session.Packages is { Running: true } packages)
         {
+            VortexArena.Legacy.Downloads.LegacyDownloadInfo? main = null;
+            int running = 0;
             foreach (VortexArena.Legacy.Downloads.LegacyDownloadInfo info in packages.Snapshot())
             {
+                if (!info.Queued) running++;
+                // The one the display is about: a running one before a waiting one, and the level before the rest.
+                if (main is not { } best || (!info.Queued, info.ForThisMap).CompareTo((!best.Queued, best.ForThisMap)) > 0) main = info;
                 if (text is null) text = new StringBuilder();
                 else text.Append('\n');
                 text.Append(Printable(info.Text, 160));
                 if (info.Total > 0) text.Append(CultureInfo.InvariantCulture, $"  ({info.Received}/{info.Total})");
-                if (info.Fraction > 0) fraction = 0.1f + 0.1f * (float)info.Fraction;
+            }
+            if (main is { } shownFile)
+            {
+                // Over all of them, so that the bar does not go back when the next one begins.
+                fraction = 0.1f + 0.1f * (float)((shownFile.Number - 1 + Math.Clamp(shownFile.Fraction, 0.0, 1.0)) / Math.Max(1, shownFile.Count));
+                file ??= new LoadingDownloadState
+                {
+                    FileName = Printable(shownFile.FileName[(shownFile.FileName.LastIndexOf('/') + 1)..], 80),
+                    Kind = LoadingDownloadKinds.Classify(shownFile.FileName, shownFile.For, session.State.WorldBaseName),
+                    BytesReceived = shownFile.Received,
+                    TotalBytes = shownFile.Total,
+                    BytesPerSecond = shownFile.Queued ? 0 : shownFile.BytesPerSecond,
+                    CurrentFileIndex = shownFile.Number,
+                    TotalFiles = shownFile.Count,
+                    SourceUrlOrServer = Printable(shownFile.Host, 80),
+                    StatusText = shownFile.Queued ? VortexArena.Game.Menu.Localization.Tr("Waiting in the queue")
+                        : running > 1 ? VortexArena.Game.Menu.Localization.Tr("{0} more at the same time").Replace("{0}", (running - 1).ToString(CultureInfo.InvariantCulture)) : "",
+                };
             }
             if (packages.AdditionalInfo is { } more) text?.Append('\n').Append(more);
         }
@@ -590,13 +780,18 @@ public partial class LegacyGame : Node
             if (_downloadShown)
             {
                 _downloadShown = false;
-                if (!_inGame) LoadingScreen?.UpdateProgress(0.35f, "Loading the level...");
+                LoadingScreen?.ClearDownloadProgress();
+                if (!_inGame) LoadingScreen?.UpdateProgress(0.35f, "Loading the level...", LoadingStage.Map);
             }
             return;
         }
         _downloadShown = true;
         string shown = text.ToString();
-        if (!_inGame) LoadingScreen?.UpdateProgress(fraction, shown);
+        if (!_inGame && LoadingScreen is { } screen)
+        {
+            screen.UpdateProgress(fraction, "Downloading from the server");
+            if (file is not null) screen.SetDownloadProgress(file);
+        }
         if (now >= _downloadLogAt)
         {
             _downloadLogAt = now + 1;
@@ -675,7 +870,7 @@ public partial class LegacyGame : Node
                 if (names.Length < 1500) names.Append(name).Append('=').Append(Printable(value, 24)).Append(' ');
             Log("local game: cvars for the server: " + names.ToString().TrimEnd());
         }
-        LoadingScreen?.UpdateProgress(0.05f, "Starting the server...");
+        LoadingScreen?.UpdateProgress(0.05f, "Starting the server...", LoadingStage.Map);
         // The server is loading the level on its own thread. This thread would only wait for it: it loads its
         // own copy of the map now instead, and the worker threads start on the files of the last level's lists.
         _presentation?.BeginPreload(LegacyLocalCommands.IsMapName(request.Map) ? "maps/" + request.Map + ".bsp" : null);
@@ -695,7 +890,7 @@ public partial class LegacyGame : Node
                 _shared?.EnterSession();
                 try { session.Connect(Now); }
                 finally { _shared?.LeaveSession(); }
-                LoadingScreen?.UpdateProgress(0.1f, "Connecting...");
+                LoadingScreen?.UpdateProgress(0.1f, "Connecting...", LoadingStage.Connect);
                 break;
             case LegacyLocalServerState.Running when _session is { } dropped && _reconnect.TakeConnect():
                 // "connect local": the new game's level is up and the old game's goodbye has been read.
@@ -703,7 +898,7 @@ public partial class LegacyGame : Node
                 _shared?.EnterSession();
                 try { dropped.Connect(Now); }
                 finally { _shared?.LeaveSession(); }
-                LoadingScreen?.UpdateProgress(0.1f, "Connecting...");
+                LoadingScreen?.UpdateProgress(0.1f, "Connecting...", LoadingStage.Connect);
                 break;
             case LegacyLocalServerState.Failed:
                 _reconnect.Cancel();
@@ -744,6 +939,7 @@ public partial class LegacyGame : Node
     {
         if (_shutDown || _failed || !_inGame) return;
         _levelChangePending = true;
+        _mouseAccel.Reset();
         Log($"server: leaving level {Printable(from)}; the loading screen is up until the next one is entered");
         RaiseLoadingScreen(from);
     }
@@ -754,6 +950,19 @@ public partial class LegacyGame : Node
         _loadingDismissed = false;
         LoadingScreen = ShowLoadingScreen?.Invoke(map);
         LoadingScreen?.UpdateProgress(0.05f, "Changing level...");
+        PrepareLoadingScreen(connected: true);
+    }
+
+    // What this session's loading screen has to know before anything is reported to it: the steps there are (the native
+    // game's shader step is not one of them, and only a remote server has to be connected to, once), and where Xonotic's
+    // pictures of the maps are.
+    private void PrepareLoadingScreen(bool connected = false)
+    {
+        if (LoadingScreen is not { } screen) return;
+        if (connected) screen.Connected = true;
+        if (connected || IsLocal || DemoPath is { Length: > 0 }) screen.PlanStages(LoadingStage.Map, LoadingStage.Assets, LoadingStage.Ready);
+        else screen.PlanStages(LoadingStage.Connect, LoadingStage.Map, LoadingStage.Assets, LoadingStage.Ready);
+        if (_vfs is { } files) screen.LookForPictureIn(files);
     }
 
     // The developer console belongs to the native game first: a line it understands never reaches the Xonotic
@@ -764,7 +973,7 @@ public partial class LegacyGame : Node
     {
         if (!ConsoleState.IsOpen || _server is null || _shutDown || _failed || _session is null) return;
         if (PlayerCvars is not { } player || _cvars is not { } cvars || !cvars.Has(name) || name.StartsWith("legacy_", StringComparison.Ordinal)) return;
-        if (_shared is null && (LegacyAudioCvars.IsVolumeSetting(name) || LegacyPlayerCvars.IsPlayerSetting(name))) return; // OnPlayerSettingChanged has it
+        if (LegacyAudioCvars.IsAudioSetting(name) || LegacyPlayerCvars.IsPlayerSetting(name)) return; // _cvarSync already synced it
         string value = player.GetString(name);
         if (value.Length > 512) return;
         foreach (char c in value)
@@ -826,14 +1035,19 @@ public partial class LegacyGame : Node
             session.Set("_cl_name", name);
             session.Set("name", name);
         }
+        string nameConsent = player.GetString("cl_allow_uid2name");
+        if (nameConsent is "0" or "1")
+            session.Set("cl_allow_uid2name", nameConsent);
         // These always cross, changed or not.
-        foreach (string cvar in new[] { "_cl_color", "sensitivity", "m_pitch", "m_yaw", "fov" })
+        LegacyPlayerCvars.CopyAppearance(player, session);
+        LegacyPlayerCvars.CopyChase(player, session);
+        foreach (string cvar in new[] { "_cl_color", "_cl_rate", "sensitivity", "m_pitch", "m_yaw", "m_filter", "fov", "r_drawexteriormodel" })
             LegacyPlayerCvars.Copy(player, session, cvar);
         int copied = 0;
         foreach (string cvar in player.Names)
         {
             LegacyAudioCvars.Copy(player, session, cvar);
-            if (player.IsModified(cvar) && LegacyPlayerCvars.Copy(player, session, cvar)) copied++;
+            if (player.IsModified(cvar) && !LegacyPlayerCvars.IsAppearance(cvar) && !LegacyPlayerCvars.IsLegacyChase(cvar) && LegacyPlayerCvars.Copy(player, session, cvar)) copied++;
         }
         Log($"{copied} of the player's own settings copied into the session");
     }
@@ -842,19 +1056,30 @@ public partial class LegacyGame : Node
     /// the server's own program plays (its HUD, crosshair, messages and view) can fail to.</summary>
     public bool SettingReaches(string name)
     {
-        if (_shared is not null || _cvars is not { } session) return true;
+        if (_cvars is not { } session) return true;
+        if (LegacyAudioCvars.IsAudioSetting(name))
+            return session.Has(name);
+        if (LegacyPlayerCvars.IsLegacyChase(name))
+            return session.Has("chase_active");
+        if (name.StartsWith("chase_", StringComparison.Ordinal) && !LegacyPlayerCvars.IsPlayerSetting(name))
+            return false;
+        if (_shared is not null) return true;
         bool theirs = name.StartsWith("hud_", StringComparison.Ordinal) || name.StartsWith("crosshair", StringComparison.Ordinal)
             || name.StartsWith("notification_", StringComparison.Ordinal) || name.StartsWith("g_waypointsprite_", StringComparison.Ordinal)
             || LegacyPlayerCvars.IsPlayerSetting(name) || name.StartsWith("cl_movement_", StringComparison.Ordinal)
             || name.StartsWith("cl_predict_", StringComparison.Ordinal) || name.StartsWith("cl_weaponfx_", StringComparison.Ordinal);
-        return !theirs || LegacyPlayerCvars.IsPlayerSetting(name) && session.Has(name);
+        return !theirs || (LegacyPlayerCvars.IsPlayerSetting(name) && LegacyCvarSync.HasTarget(session, name));
     }
 
-    private void OnPlayerSettingChanged(string name)
+    private void OnPlayerSettingSyncedToLegacy(string name)
     {
-        if (_shutDown || _failed || _shared is not null || PlayerCvars is not { } player || _cvars is not { } session)
+        if (_shutDown || _failed || _session is not { } session)
             return;
-        if (!LegacyAudioCvars.Copy(player, session, name)) LegacyPlayerCvars.Copy(player, session, name);
+        if (session.Client.State != DpClientState.Connected || session.Client.DemoPlayback || session.Client.Signon.Stage < 1)
+            return;
+        string canonical = LegacyCvarSync.CanonicalName(name);
+        if (LegacyPlayerCvars.IsReplicatedGameplayCvar(canonical))
+            session.Console.SendCvar(canonical);
     }
 
     /// <summary>"host" or "host:port" (the last colon, when a port number follows it).</summary>
@@ -873,9 +1098,37 @@ public partial class LegacyGame : Node
         return host.Length > 0;
     }
 
+    /// <summary>
+    /// A new session with everything this node wires into one. [T81] Also called by a recording's timeline
+    /// (LegacyGame.Replay.cs) for the playback a backward seek restarts, so nothing here may assume it runs once.
+    /// </summary>
+    private LegacyClientSession CreateSession(LegacyQcHost services)
+    {
+        LegacyClientSession session = new(services, _interpreter!, _presentation!, _options!) { EngineMessages = _presentation };
+        // Every block of an in-band download is acknowledged, also after a long frame (see DpDownload.MaxPendingAcks).
+        session.Client.Download.MaxPendingAcks = 64;
+        if (_cvars!.Has("cl_nettimesyncboundmode")) session.Clock.BoundMode = (int)_cvars.GetFloat("cl_nettimesyncboundmode");
+        session.Event += text => Log("event: " + Printable(text, 600));
+        if (_commandLog is { } commandLog) session.Client.CommandSent += commandLog.OnSent;
+        // cmd.c Cmd_ExecuteString: what is no command, alias or cvar is "Unknown command" - a DarkPlaces client
+        // forwards "cmd ..." and a short list of its own (say, kill, status, ...: DpClientCommands), never a word
+        // it does not know. ("wait" was such a word here once, and the server's flood control counted every one.)
+        // Set after the defaults ran, so a configuration file's typos are not listed. On the menu's console the
+        // menu's handler stays.
+        if (_shared is null && _commandLog is { } unknown)
+        {
+            session.Console.UnknownCommand = unknown.OnUnknown;
+            session.Console.ForwardAsDarkPlaces();
+        }
+        return session;
+    }
+
     // =====================================================================================================
     //  The session's console: the engine commands a configuration file or the server may run
     // =====================================================================================================
+
+    /// <summary>Bitmask of joinable teams advertised by CSQC via <c>_teams_available</c> (1=red, 2=blue, 4=yellow, 8=pink).</summary>
+    public int TeamsAvailableMask => _cvars is not null ? (int)_cvars.GetFloat("_teams_available") : 0;
 
     private void RegisterEngineCommands(ConfigInterpreter interpreter)
     {
@@ -885,6 +1138,32 @@ public partial class LegacyGame : Node
         // has to (LegacyConsole.RegisterPlayerCommand). A private session registers its own.
         if (_shared is null)
         {
+            // CSQC uses localcmd("menu_cmd directmenu Welcome ...") for the server's real
+            // Join!/Spectate choice. The private legacy console otherwise drops it because
+            // menu.dat is not running. Bridge only dialogs with native counterparts and
+            // NEVER Uid2Name, whose original HUD prompt must not be duplicated.
+            _commands.Register(interpreter, "menu_cmd", argv =>
+            {
+                if (Headless || !string.IsNullOrEmpty(DemoPath) || argv.Count < 3 || argv.Count > 24)
+                    return;
+                string verb = argv[1], name = argv[2];
+                if (verb is not ("directmenu" or "closemenu") ||
+                    name is not ("Welcome" or "TeamSelect"))
+                    return;
+                bool isWelcomeReset = verb == "directmenu" && name == "Welcome"
+                    && argv.Count >= 4 && argv[3].Equals("RESET", StringComparison.OrdinalIgnoreCase);
+                bool requireInGame = verb == "directmenu" && !isWelcomeReset;
+                if (requireInGame && !_inGame)
+                    return;
+                string[] args = new string[argv.Count - 3];
+                for (int i = 3; i < argv.Count; i++) args[i - 3] = argv[i];
+                // CSQC may request this from its draw callback; mutate Godot's menu tree later.
+                Callable.From(() =>
+                {
+                    if (!_shutDown && !_failed && (!requireInGame || _inGame))
+                        NativeMenuCommand?.Invoke(verb, name, args);
+                }).CallDeferred();
+            }, "route supported Xonotic client menu requests to the native interface");
             // Binds in the session's configuration (binds-xonotic.cfg) and from the server stay in the session:
             // the player's bind table is not this interpreter's to write.
             foreach (string name in new[] { "bind", "unbind", "unbindall", "in_bind", "in_unbind", "in_bindmap", "in_releaseall", "bindlist" })
@@ -918,6 +1197,23 @@ public partial class LegacyGame : Node
                 ToggleMenu?.Invoke(mode);
             }, "open or close the menu");
             _commands.Register(interpreter, "loadfont", argv => _presentation?.LoadFontCommand(argv), "loadfont slot face[,fallback...] [sizes...]");
+            if (_cvars is { } sessionCvars)
+            {
+                foreach (string cvar in new[] { "name", "playermodel", "playerskin" })
+                {
+                    string cvarName = cvar;
+                    _commands.Register(interpreter, cvarName, argv =>
+                    {
+                        if (argv.Count >= 2)
+                            sessionCvars.Set(cvarName, cvarName == "name" ? string.Join(' ', System.Linq.Enumerable.Skip(argv, 1)) : argv[1]);
+                        else
+                            OnPrint($"\"{cvarName}\" is \"{sessionCvars.GetString(cvarName)}\"\n");
+                    }, "engine cvar");
+                }
+                _commands.Register(interpreter, "color",
+                    argv => VortexArena.Legacy.Menu.LegacyConsole.ApplyColorCommand(sessionCvars, argv, OnPrint),
+                    "change your player shirt and pants colors");
+            }
         }
         if (_shared is null && LocalGame is not null)
         {
@@ -937,6 +1233,7 @@ public partial class LegacyGame : Node
         // scoreboard is drawn while that global is set. The program does not register the command itself.
         _commands.Register(interpreter, "+showscores", _ => _session?.Host?.UpdateShowingScoresState(true), "show the scoreboard while held");
         _commands.Register(interpreter, "-showscores", _ => _session?.Host?.UpdateShowingScoresState(false), "hide the scoreboard");
+        RegisterDemoTimeCommands(interpreter);   // [T81]
         _commands.Register(interpreter, "messagemode", _ => OpenChat?.Invoke(false), "open the chat input line");
         _commands.Register(interpreter, "messagemode2", _ => OpenChat?.Invoke(true), "open the team chat input line");
         _commands.Register(interpreter, "impulse", argv =>
@@ -1123,7 +1420,7 @@ public partial class LegacyGame : Node
         // threads have finished get their nodes built, a few milliseconds a frame.
         if (!_inGame && _presentation is { } waiting) waiting.PrebuildReady(0.008);
         // No transport yet: the local server is still starting, and the loading screen is all there is to draw.
-        if (_shutDown || _failed || _session is not { } session || _transport is not { } transport || _presentation is not { } presentation)
+        if (_shutDown || _failed || _session is null || _transport is null || _presentation is null)
             return;
         long began = System.Diagnostics.Stopwatch.GetTimestamp();
         if (_inGame) _frameMeter.Add(delta * 1000);
@@ -1131,7 +1428,14 @@ public partial class LegacyGame : Node
         // Everything below is the session's own work: the server's console text runs in it and its client
         // program sets cvars in it. On the menu's console that has to be told apart from the player's.
         _shared?.EnterSession();
-        try { Frame(session, transport, presentation, delta); }
+        try
+        {
+            DriveLegacyCapture();   // [T75] a .dem video capture's fixed step (LegacyGame.Capture.cs)
+            // Re-read after DriveLegacyCapture: a capture seek/restart may dispose and replace _session.
+            if (_shutDown || _failed || _session is not { } session || _transport is not { } transport || _presentation is not { } presentation)
+                return;
+            Frame(session, transport, presentation, delta);
+        }
         finally { _shared?.LeaveSession(); }
         if (_inGame) _clientMeter.Add(System.Diagnostics.Stopwatch.GetElapsedTime(began).TotalMilliseconds);
     }
@@ -1256,10 +1560,48 @@ public partial class LegacyGame : Node
     private int _statusBusy;
     private Meter _frameMeter, _clientMeter;
 
+    public override void _Notification(int what)
+    {
+        if (what == NotificationWMWindowFocusOut || what == NotificationApplicationFocusOut)
+        {
+            _windowFocused = false;
+            _presentation?.SetWindowFocus(_windowFocused, _windowMinimized, Now);
+        }
+        else if (what == NotificationWMWindowFocusIn || what == NotificationApplicationFocusIn)
+        {
+            _windowFocused = true;
+            _windowMinimized = false;
+            _presentation?.SetWindowFocus(_windowFocused, _windowMinimized, Now);
+        }
+        else if (what == NotificationWMSizeChanged)
+        {
+            if (GetWindow() is { } w)
+            {
+                _windowMinimized = w.Mode == Window.ModeEnum.Minimized;
+                _presentation?.SetWindowFocus(_windowFocused, _windowMinimized, Now);
+            }
+        }
+    }
+
+    /// <summary>Screen-space anchor rectangle for <see cref="Game.Hud.ChatPrompt"/> aligned to this session's
+    /// legacy <c>con_chat*</c> area so the input box sits cleanly below chat lines without overlapping them.</summary>
+    public Rect2? GetChatPromptAnchor(Vector2 viewport)
+        => _presentation?.GetChatPromptAnchor(viewport, ResolveChatPromptFontPx());
+
+    private float ResolveChatPromptFontPx()
+    {
+        float chatSize = (PlayerCvars ?? VortexArena.Game.Menu.MenuState.Cvars).GetFloat("con_chatsize");
+        if (!(chatSize > 0f)) chatSize = Game.Hud.ChatPanel.DefaultChatSize;
+        return Mathf.Clamp(Mathf.RoundToInt(chatSize * Game.Text.DpText.PixelsPerUnit), 8, 64);
+    }
+
     private void Frame(LegacyClientSession session, ILegacyTransport transport, GodotLegacyPresentation presentation, double delta)
     {
         double now = Now;
         double frameStartedAt = now;
+        // Guard audio BEFORE draining buffered datagrams so a refocus / minimize catch-up frame drops
+        // backlogged one-shot and announcer sounds instead of bursting them all in one millisecond.
+        presentation.BeginAudioFrame(now, delta);
         // --- the clock runs on, then the network is read (and may correct the clock) ---
         session.BeginFrame(now);
         if (LegacyPerfLog.Enabled && !_traceInstalled)
@@ -1271,6 +1613,7 @@ public partial class LegacyGame : Node
         }
         for (int i = 0; i < MaxDatagramsPerFrame && transport.TryReceive(out byte[] datagram); i++)
         {
+            _bytesIn += datagram.Length;
             session.Receive(datagram, now);
             if (_traceInstalled) CloseTracedCommand(-1);
             if (_shutDown || _failed) return;
@@ -1280,7 +1623,7 @@ public partial class LegacyGame : Node
             // CL_ReadDemoMessage: the recorded messages whose time has come.
             session.ReadDemo();
             // "pausedemo": DarkPlaces' particles and lights run on cl.time and stand still with it.
-            presentation.FreezeEffects(session.DemoPaused);
+            presentation.FreezeEffects(DemoEffectsFrozen(session));
             if (_traceInstalled) CloseTracedCommand(-1);
             if (_shutDown || _failed) return;
         }
@@ -1291,9 +1634,12 @@ public partial class LegacyGame : Node
         // --- input, the command, the send ---
         UpdateViewSize();
         // A recording has its own view angles and takes no input.
-        LegacyInput input = session.State.IsDemo ? default : SampleInput(session);
+        LegacyInput input = session.State.IsDemo ? default : SampleInput(session, (float)delta);
         foreach (byte[] datagram in session.Frame(now, input))
+        {
+            _bytesOut += datagram.Length;
             transport.Send(datagram);
+        }
 
         if (!CheckConnection(session, now, frameStartedAt)) return;
         LegacyPerfLog.Part(LegacyPerfLog.Send);
@@ -1312,15 +1658,17 @@ public partial class LegacyGame : Node
             builtinsBefore = frameProfile.BuiltinTicks;
             drawBegan = System.Diagnostics.Stopwatch.GetTimestamp();
         }
-        // cl_screen.c SCR_DrawScreen: CL_VM_UpdateView receives max(0.0, cl.time - cl.oldtime).
-        session.Draw(Math.Max(0.0, session.Clock.Time - session.Clock.OldTime));
+        BeginDemoCameraFrame(presentation, delta);   // [T81]
+        // cl_screen.c SCR_DrawScreen: CL_VM_UpdateView receives the smooth monotonic render frame delta.
+        session.Draw(session.Clock.RenderFrameTime);
         if (frameProfile is not null && System.Diagnostics.Stopwatch.GetElapsedTime(drawBegan).TotalMilliseconds >= 8) NoteSlowProgramFrame(session, frameProfile, drawBegan, builtinsBefore, profiled);
         LegacyPerfLog.Part(LegacyPerfLog.Program);
         presentation.AdvanceParticles(delta);
         // SCR_DrawScreen: the engine's own 2D goes on after the program's (Con_DrawNotify after CL_VM_UpdateView).
-        if (_inGame) presentation.DrawChatArea(_chatLines, now);
+        if (_inGame) presentation.DrawChatArea(_chatLines, now, Game.Hud.ChatPrompt.IsOpen, _viewSize, ResolveChatPromptFontPx());
         if (_inGame && session.State.Paused) presentation.DrawPause();
         presentation.EndFrame();
+        if (_cvars is { } asked) _postProcess?.Tick(asked);
         if (_timedemoStartedAt >= 0)
             _timedemoFrames++;
         // Textures the bank has compressed since they were uploaded take their uncompressed versions' place, a few a frame.
@@ -1342,6 +1690,7 @@ public partial class LegacyGame : Node
         if (now >= _nextStatus) Status(session, presentation, now);
         _commandLog?.Tick();
         CaptureForReview(now);
+        EndDemoTimelineFrame();   // [T81] seeks run here, after the session's frame
         LegacyPerfLog.Part(LegacyPerfLog.Present);
     }
 
@@ -1798,7 +2147,14 @@ public partial class LegacyGame : Node
             });
             if (!string.IsNullOrEmpty(s_shotDirectory) && stage is >= 1 and <= 3 && !Headless) SaveShot($"loading-stage{stage}");
             LoadingScreen?.UpdateProgress(stage switch { 0 => 0.1f, 1 => 0.35f, 2 => 0.8f, 3 => 0.9f, _ => 1f },
-                stage switch { 0 => "Connecting...", 1 => "Loading the game code...", 2 => "Spawning...", 3 => "Entering the game...", _ => "" });
+                stage switch { 0 => "Connecting...", 1 => "Loading the game code...", 2 => "Spawning...", 3 => "Entering the game...", _ => "" },
+                stage switch { 0 => LoadingStage.Connect, 1 => LoadingStage.Map, 2 => LoadingStage.Assets, _ => LoadingStage.Ready });
+            if (stage >= 1 && LoadingScreen is { } screen)
+            {
+                screen.Connected = true;
+                (string map, string gametype, string server) = MatchInfo;
+                screen.Found(map, gametype, server);
+            }
         }
         UpdateDownloadDisplay(session, now);
 
@@ -1812,9 +2168,20 @@ public partial class LegacyGame : Node
             ReleaseScriptButtons();
             _pendingImpulse = 0;
             _chatLines.Clear();
+            if (_shared is null && !Headless && string.IsNullOrEmpty(DemoPath))
+            {
+                Callable.From(() =>
+                {
+                    if (!_shutDown && !_failed)
+                    {
+                        NativeMenuCommand?.Invoke("closemenu", "Welcome", Array.Empty<string>());
+                        NativeMenuCommand?.Invoke("closemenu", "TeamSelect", Array.Empty<string>());
+                    }
+                }).CallDeferred();
+            }
             if (_textureBank is { } resting) resting.Playing = false;
             Log($"level change: now loading {session.State.WorldModel}");
-            RaiseLoadingScreen(session.State.WorldNameNoExtension);
+            RaiseLoadingScreen(session.State.WorldBaseName);
         }
         if (!_inGame && session.State.Signon >= DpProtocol.Signons)
         {
@@ -1997,7 +2364,7 @@ public partial class LegacyGame : Node
 
     private double _padLookAt;
 
-    private LegacyInput SampleInput(LegacyClientSession session)
+    private LegacyInput SampleInput(LegacyClientSession session, float frameDelta)
     {
         CsqcClientState state = session.State;
         bool focus = GameHasKeyFocus;
@@ -2046,6 +2413,7 @@ public partial class LegacyGame : Node
         {
             if (state.WantsMouseMove)
             {
+                _mouseAccel.Reset();
                 if (_mousePosition != _reportedMousePosition && _viewSize.X > 0 && _viewSize.Y > 0)
                 {
                     _reportedMousePosition = _mousePosition;
@@ -2054,29 +2422,36 @@ public partial class LegacyGame : Node
                     host.InputEvent(3, x, y);
                 }
             }
-            else if (focus && delta != Vector2.Zero)
+            else if (focus)
             {
-                host.InputEvent(2, delta.X, delta.Y);
+                bool consumed = delta != Vector2.Zero && host.InputEvent(2, delta.X, delta.Y);
                 float zoom = state.ViewZoom > 0 ? state.ViewZoom : 1f;
-                state.ViewAngles = LegacyInputMath.MouseLook(state.ViewAngles, delta.X, delta.Y,
-                    Positive(cvars, "sensitivity", 3), float.IsFinite(state.SensitivityScale) ? state.SensitivityScale : 1, zoom,
+                float sens = Positive(cvars, "sensitivity", 3);
+                VortexArena.Common.Input.MouseAccelParams accelParams = LegacyInputMath.ReadMouseAccelParams(cvars);
+                state.ViewAngles = LegacyInputMath.ApplyMouseLook(
+                    state.ViewAngles, consumed, state.FixAngle0, delta.X, delta.Y, frameDelta,
+                    _mouseAccel, in accelParams, sens,
+                    float.IsFinite(state.SensitivityScale) ? state.SensitivityScale : 1, zoom,
                     Number(cvars, "m_yaw", 0.022f), Number(cvars, "m_pitch", 0.022f), Number(cvars, "in_pitch_min", -90), Number(cvars, "in_pitch_max", 90));
             }
+            else
+            {
+                _mouseAccel.Reset();
+            }
+        }
+        else
+        {
+            _mouseAccel.Reset();
         }
 
         double now = Now;
         float since = (float)Math.Clamp(now - _padLookAt, 0, 0.1);
         _padLookAt = now;
-        if (focus && !state.WantsMouseMove)
-        {
-            (float yaw, float pitch) = PadInput.Look(since);
-            if (yaw != 0f || pitch != 0f)
-            {
-                float scale = float.IsFinite(state.SensitivityScale) ? state.SensitivityScale : 1;
-                QcVector v = state.ViewAngles;
-                state.ViewAngles = new QcVector(Math.Clamp(v.X + pitch * scale, Number(cvars, "in_pitch_min", -90), Number(cvars, "in_pitch_max", 90)), v.Y + yaw * scale, v.Z);
-            }
-        }
+        (float padYaw, float padPitch) = focus && !state.WantsMouseMove && !state.FixAngle0 ? PadInput.Look(since) : (0f, 0f);
+        state.ViewAngles = LegacyInputMath.ApplyPadLook(
+            state.ViewAngles, focus, state.WantsMouseMove, state.FixAngle0,
+            padYaw, padPitch, state.SensitivityScale,
+            Number(cvars, "in_pitch_min", -90), Number(cvars, "in_pitch_max", 90));
 
         LegacyMoveSpeeds speeds = new()
         {
@@ -2108,7 +2483,7 @@ public partial class LegacyGame : Node
     private void UpdateCursor(LegacyClientSession session)
     {
         if (Headless) return;
-        MouseCapture.SetWantCapture(GameHasKeyFocus && !session.State.WantsMouseMove);
+        MouseCapture.SetWantCapture(GameHasKeyFocus && !session.State.WantsMouseMove && !CampathPanelPointing);
     }
 
     /// <summary>
@@ -2168,14 +2543,32 @@ public partial class LegacyGame : Node
             // Con_MaskPrint: a line that begins with byte 1, 2 or 3 is chat (1 also plays the talk sound).
             if (line.Length > 1 && line[0] is '\u0001' or '\u0002' or '\u0003')
             {
+                string sent = line;
+                int teamMask = _cvars is not null && _cvars.Has("con_chatsound_team_mask")
+                    ? (int)_cvars.GetFloat("con_chatsound_team_mask")
+                    : PlayerCvars is not null && PlayerCvars.Has("con_chatsound_team_mask")
+                        ? (int)PlayerCvars.GetFloat("con_chatsound_team_mask")
+                        : ChatFormatting.DefaultTeamMaskChar;
+                line = ChatFormatting.ParseMessage(sent, teamMask).Text;
+                var read = new VortexArena.Engine.Console.ChatMentionLine(line, false, false);
+                if (line.Contains('@')) read = VortexArena.Engine.Console.ChatMentions.Read(line, ChatLocalName, GetChatPlayerNames());
                 if (_chatLines.Count >= 64) _chatLines.RemoveAt(0);
-                _chatLines.Add((Now, line[1..]));
-                line = line[1..];
+                _chatLines.Add((Now, read.Text, read.MentionsLocal));   // the console and the log keep the line as it came
+                PlayChatSound(sent, read.Alerts);
             }
             PostConsoleLine(ConsolePrint, line);
             if (Headless && _printsLogged++ < MaxLoggedPrints) Log("print: " + Printable(line, 300));
             else LegacyLog.Write("print: " + Printable(line, 300));
         }
+    }
+
+    // The beep of a chat line, or the chime when another player wrote "@you". Which one is LegacyChatSound's
+    // decision; the volume is the session's (S_LocalSound: channel 0, full volume, then the volume cvars).
+    private void PlayChatSound(string line, bool mentioned)
+    {
+        if (Headless || _presentation is not VortexArena.Legacy.Csqc.ILegacySound sound) return;
+        if (LegacyChatSound.Pick(_cvars, PlayerCvars, line, mentioned, Game.Hud.ChatPanel.DefaultMentionSound, sound.Precache) is { } sample)
+            sound.Local(sample, 0, 1f);
     }
 
     private static string Printable(string text, int limit = 200)
@@ -2279,6 +2672,7 @@ public partial class LegacyGame : Node
         if (_shutDown) return;
         _shutDown = true;
         _shared?.EnterSession();   // CSQC_Shutdown may set cvars: still the session's doing
+        DisposeDemoTimeline();   // [T81] (the session it played is disposed below, as any)
         try
         {
             if (_session is { } session)
@@ -2303,12 +2697,13 @@ public partial class LegacyGame : Node
         }
         finally
         {
+            _cvarSync?.Dispose();
+            _cvarSync = null;
+            _virtualCvars?.Dispose();
+            _virtualCvars = null;
             if (_shared is not null) _shared.Cvars.Changed -= OnSharedCvarChanged;
             if (PlayerCvars is { } nativeCvars)
-            {
                 nativeCvars.Changed -= OnNativeCvarTyped;
-                nativeCvars.Changed -= OnPlayerSettingChanged;
-            }
             if (_server is { } server)
             {
                 // SV_Shutdown: every other client is told, the program's shutdown hook runs, a UDP socket is
@@ -2322,10 +2717,20 @@ public partial class LegacyGame : Node
             }
             _transport?.Dispose();
             _transport = null;
-            _presentation?.Shutdown();
+            // Stop background texture compression/replacement BEFORE collecting and disposing the session's
+            // private AssetLoader caches so no worker can replace a texture RID mid-teardown.
             if (_assetLoader is { } loader) loader.Assets.DeferCompression = null;
             _textureBank?.Dispose();
             _textureBank = null;
+
+            var releasedResources = new HashSet<Resource>();
+            _presentation?.Shutdown(releasedResources);
+            _presentation = null;
+            _assetLoader?.ReleaseResources(releasedResources);
+            _assetLoader = null;
+            _sceneRoot = null;
+            _drawLayer = null;
+            _postProcess = null;
             if (_menuWarmer is { } warmer && GodotObject.IsInstanceValid(warmer)) warmer.SetProcess(true);
             _menuWarmer = null;
             _session = null;
@@ -2346,7 +2751,19 @@ public partial class LegacyGame : Node
             else _vfs?.Dispose();
             _vfs = null;
             if (!Headless) MouseCapture.SetWantCapture(false);
-            ReleaseLevelMemory(Godot.Engine.GetMainLoop() as SceneTree);
+            SceneTree? tree = Godot.Engine.GetMainLoop() as SceneTree;
+            if (releasedResources.Count > 0)
+            {
+                _ = ResourceDisposer.DisposeAllAsync(tree, releasedResources, waitFrames: 2, onDone: count =>
+                {
+                    Log($"released {count} GPU resources; {LegacyData.MemoryReport()}");
+                    ReleaseLevelMemory(tree);
+                });
+            }
+            else
+            {
+                ReleaseLevelMemory(tree);
+            }
             LegacyPerfLog.Mark("session over");
             LegacyPerfLog.Flush();
             LegacyLog.Flush();

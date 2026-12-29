@@ -30,7 +30,7 @@ When investigating rubberbanding, jitter, or unresponsive controls, **measure fi
 | `cl_netimmediatebuttons` | `1` | Immediately transmit commands carrying button or impulse changes, bypassing `cl_netfps`. |
 | `cl_movement_smoothing_faithful` | `1` | `1` = DarkPlaces-faithful stair glide and eye-height blend with snapping error correction. `0` = adaptive smoothing. |
 | `cl_movement_errorcompensation` | `0` | Error-compensation smoothing strength (only active when `cl_movement_smoothing_faithful 0`). |
-| `cl_smoothviewheight` | `0.05` | Crouch/stand eye-height blend duration in seconds. |
+| `cl_smoothviewheight` | `0.05` | How softly the first-person eye glides between the standing and the crouched height: the time constant in seconds. At `0.05` a crouch takes about a quarter of a second; `0` moves the eye at once. |
 | `cl_movement_subtic_extrapolate` | `1` | Sub-tick eye extrapolation (used on the fixed-tick fallback path; inert under `cl_movement_perframe 1`). |
 | `net_input_trace` | `0` | Enables live pipeline diagnostics (`[nettrace]` every ~0.25 s; see [NET-DEBUGGING.md](NET-DEBUGGING.md)). |
 

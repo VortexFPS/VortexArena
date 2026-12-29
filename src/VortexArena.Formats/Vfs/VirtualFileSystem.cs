@@ -49,7 +49,12 @@ public sealed class VirtualFileSystem : IDisposable
     // Replaced wholesale on every mount; never mutated in place. Readers grab the reference once.
     private volatile IReadOnlyList<IMount> _mounts = Array.Empty<IMount>();
     private readonly object _mountLock = new();
+    private int _mountVersion;
     private bool _disposed;
+
+    /// <summary>Monotonically incremented whenever mounts or lookup caches change, so downstream
+    /// caches (model/asset negative caches) can invalidate stale misses without holding callbacks.</summary>
+    public int MountVersion => Volatile.Read(ref _mountVersion);
 
     public VirtualFileSystem() => ResolveCachesDirty += OnResolveCachesDirty;
 
@@ -215,6 +220,57 @@ public sealed class VirtualFileSystem : IDisposable
     /// read in name order and the first definition of a shader counts, so a mod's must be read last.
     /// </summary>
     public bool IsModPackFile(string vpath) => FindMount(AssetPaths.Normalize(vpath)) is ModPackMount;
+
+    /// <summary>
+    /// Locate the highest-priority mounted pack or directory that provides <paramref name="vpath"/>
+    /// (DP <c>which &lt;filename&gt;</c>). Returns false when the file is not present in the search path.
+    /// </summary>
+    public bool TryLocate(string vpath, out string sourcePath)
+    {
+        if (string.IsNullOrWhiteSpace(vpath))
+        {
+            sourcePath = string.Empty;
+            return false;
+        }
+        IMount? mount = FindMount(AssetPaths.Normalize(vpath));
+        if (mount is null)
+        {
+            sourcePath = string.Empty;
+            return false;
+        }
+        sourcePath = mount.SourcePath;
+        return true;
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Generated files
+    // ---------------------------------------------------------------------------------------------
+
+    /// <summary>
+    /// Adds files that are made when they are read instead of coming from disk. They rank below every real file of
+    /// the game, whenever that was mounted, and above a mod's packs. <see cref="Rescan"/> keeps them.
+    /// </summary>
+    public void MountGenerated(IGeneratedFiles files)
+    {
+        ArgumentNullException.ThrowIfNull(files);
+        lock (_mountLock)
+        {
+            var next = new List<IMount>(_mounts);
+            int at = next.FindIndex(m => m is ModPackMount);
+            next.Insert(at < 0 ? next.Count : at, new GeneratedMount(files));
+            _mounts = next;
+            ClearLookupCaches();
+        }
+    }
+
+    /// <summary>The first source of generated files of this type, or null when none was mounted.</summary>
+    public T? Generated<T>() where T : class, IGeneratedFiles
+    {
+        foreach (IMount mount in _mounts)
+            if (mount is GeneratedMount { Files: T files })
+                return files;
+        return null;
+    }
 
     private int ReplaceModPacksLocked(IEnumerable<ModPackMount> packs)
     {
@@ -486,6 +542,8 @@ public sealed class VirtualFileSystem : IDisposable
                 }
             }
 
+            next.AddRange(old.OfType<GeneratedMount>()); // made by the program: nothing on disk to look at again
+
             // Mod packs are not recorded as sources: they belong to the running mod, not to the installation.
             // They stay as they are, still below everything, until UnmountModPacks.
             next.AddRange(old.OfType<ModPackMount>());
@@ -568,6 +626,7 @@ public sealed class VirtualFileSystem : IDisposable
     /// whenever the mount set changes, so a new mount can satisfy a previously-cached miss.</summary>
     private void ClearLookupCaches()
     {
+        Interlocked.Increment(ref _mountVersion);
         _existsCache.Clear();
         _resolveImageCache.Clear();
     }
@@ -604,6 +663,33 @@ public sealed class VirtualFileSystem : IDisposable
         if (key.Length == 0)
             return null;
         return FindMount(key)?.TryGetDiskPath(key);
+    }
+
+    /// <summary>
+    /// [T78] A cheap identity of the bytes <paramref name="vpath"/> resolves to — which file or pack provides it, with
+    /// that file's size and modification time — or null when absent. Two equal stamps mean the same bytes for any
+    /// practical purpose (the same rule <see cref="Rescan"/> uses to carry a pack over), so a cache of something
+    /// derived from a large asset (a map's content hash) can be checked without reading the asset.
+    /// </summary>
+    public string? TryGetContentStamp(string vpath)
+    {
+        string key = AssetPaths.Normalize(vpath);
+        if (key.Length == 0)
+            return null;
+        foreach (IMount m in _mounts)
+        {
+            if (!m.Contains(key))
+                continue;
+            try
+            {
+                return m.ContentStamp(key);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                return null;
+            }
+        }
+        return null;
     }
 
     /// <summary>
@@ -830,11 +916,30 @@ public sealed class VirtualFileSystem : IDisposable
                     // are two distinct strings for one file, and every cache keyed on the result (notably
                     // AssetSystem's texture cache, which exists precisely so "two names that resolve to the
                     // same file share one GPU texture") decodes and uploads it twice.
-                    return m.ResolveLink(candidate);
+                    string resolved = m.ResolveLink(candidate);
+                    // A linked JPEG can share its RGB bytes while its own name selects a different _alpha companion.
+                    if (resolved != candidate
+                        && (candidate.EndsWith(".jpg", StringComparison.Ordinal) || candidate.EndsWith(".jpeg", StringComparison.Ordinal))
+                        && (HasAlphaCompanion(mounts, candidate) || HasAlphaCompanion(mounts, resolved)))
+                        return candidate;
+                    return resolved;
                 }
             }
         }
         return null;
+    }
+
+    private static bool HasAlphaCompanion(IReadOnlyList<IMount> mounts, string path)
+    {
+        string stem = AssetPaths.StripImageExtension(path);
+        string jpgMask = stem + "_alpha.jpg";
+        string jpegMask = stem + "_alpha.jpeg";
+        foreach (IMount mount in mounts)
+        {
+            if (mount.Contains(jpgMask) || mount.Contains(jpegMask))
+                return true;
+        }
+        return false;
     }
 
     /// <summary>
@@ -1072,6 +1177,9 @@ public sealed class VirtualFileSystem : IDisposable
         /// <summary>Absolute on-disk path for <paramref name="key"/> if backed by a loose file, else null.</summary>
         string? TryGetDiskPath(string key) => null;
 
+        /// <summary>[T78] See <see cref="VirtualFileSystem.TryGetContentStamp"/>. Null = no cheap identity.</summary>
+        string? ContentStamp(string key) => null;
+
         /// <summary>Fast metadata fingerprint for <paramref name="key"/> without decompressing its contents.</summary>
         bool TryGetFastFingerprint(string key, out ulong fingerprint) { fingerprint = 0; return false; }
     }
@@ -1106,6 +1214,14 @@ public sealed class VirtualFileSystem : IDisposable
         public IEnumerable<string> Keys => _index.Keys;
         public bool Contains(string key) => _index.ContainsKey(key);
         public string? TryGetDiskPath(string key) => _index.TryGetValue(key, out string? full) ? full : null;
+
+        public string? ContentStamp(string key)
+        {
+            if (!_index.TryGetValue(key, out string? full))
+                return null;
+            var info = new FileInfo(full);
+            return info.Exists ? $"{full}|{info.Length}|{info.LastWriteTimeUtc.Ticks}" : null;
+        }
 
         public bool TryGetFastFingerprint(string key, out ulong fingerprint)
         {
@@ -1144,6 +1260,26 @@ public sealed class VirtualFileSystem : IDisposable
         }
 
         public void Dispose() { /* nothing to release */ }
+    }
+
+    /// <summary>A source of <see cref="IGeneratedFiles"/>.</summary>
+    private sealed class GeneratedMount(IGeneratedFiles files) : IMount
+    {
+        public IGeneratedFiles Files => files;
+        public string SourcePath => files.Name;
+        public IEnumerable<string> Keys => files.Keys;
+        public bool Contains(string key) => files.Contains(key);
+        public byte[] ReadBytes(string key) => files.Read(key);
+
+        public int ReadBytesInto(string key, ref byte[]? buffer)
+        {
+            byte[] bytes = files.Read(key);
+            EnsureCapacity(ref buffer, bytes.Length);
+            bytes.CopyTo(buffer!, 0);
+            return bytes.Length;
+        }
+
+        public void Dispose() => (files as IDisposable)?.Dispose();
     }
 
     /// <summary>
@@ -1331,6 +1467,11 @@ public sealed class VirtualFileSystem : IDisposable
         public string SourcePath => _path;
         public IEnumerable<string> Keys => _index.Keys;
         public bool Contains(string key) => _index.ContainsKey(key);
+
+        /// <summary>The pack's stamp from when it was opened (a rewritten pack is a different mount after a rescan),
+        /// plus the entry the key resolves to through any link.</summary>
+        public string? ContentStamp(string key)
+            => _index.ContainsKey(key) ? $"{_path}|{_stampLength}|{_stampWriteUtc.Ticks}|{FollowLinks(key)}" : null;
 
         public bool TryGetFastFingerprint(string key, out ulong fingerprint)
         {
@@ -1776,4 +1917,23 @@ public sealed class VirtualFileSystem : IDisposable
             }
         }
     }
+}
+
+/// <summary>
+/// Files a <see cref="VirtualFileSystem"/> offers without having them on disk (<see cref="VirtualFileSystem.MountGenerated"/>).
+/// Paths are normalized: lower case, forward slashes. All members are called from any thread, several at a time.
+/// </summary>
+public interface IGeneratedFiles
+{
+    /// <summary>What <c>which</c> and the list of mounts call this source.</summary>
+    string Name { get; }
+
+    /// <summary>The paths a search lists. May leave out files that <see cref="Contains"/> knows.</summary>
+    IEnumerable<string> Keys { get; }
+
+    /// <summary>Asked for every file that no real mount has, so it must be cheap for a path that is not one of these.</summary>
+    bool Contains(string path);
+
+    /// <summary>Makes the file. The array belongs to the source: do not write to it.</summary>
+    byte[] Read(string path);
 }

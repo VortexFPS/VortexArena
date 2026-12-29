@@ -111,6 +111,15 @@ public sealed partial class PadInput : Node
         return GamepadMath.Look(s.X, s.Y, pad._settings, seconds);
     }
 
+    /// <summary>Raw look-stick deflection in [-1, 1] (zeroed inside the look deadzone) for radial wheel selection.</summary>
+    public static Vector2 RawLookStick()
+    {
+        if (_instance is not { } pad || !pad.Live) return Vector2.Zero;
+        Vector2 s = pad.Stick(!pad._settings.SwapSticks);
+        float dz = Mathf.Max(0.18f, pad._settings.LookDeadZone);
+        return s.Length() < dz ? Vector2.Zero : s;
+    }
+
     /// <summary>The player was hurt: shake the pad, if that is what they play with.</summary>
     public static void Hurt(float damage)
     {
@@ -136,7 +145,8 @@ public sealed partial class PadInput : Node
         using var _ = Prof.Sample("gamepad");
         ReadSettings();
         float forward = 0f, side = 0f;
-        if (Live && !MouseCapture.MenuWantsCursor && !ConsoleState.IsOpen && !Hud.ChatPrompt.IsOpen && !GetTree().Paused)
+        if (Live && !MouseCapture.MenuWantsCursor && !ConsoleState.IsOpen && !Hud.ChatPrompt.IsOpen
+            && !Client.ScreenshotCommentPrompt.IsOpen && !GetTree().Paused)
         {
             Vector2 s = Stick(_settings.SwapSticks);
             (forward, side) = GamepadMath.Move(s.X, s.Y, _settings);
@@ -195,7 +205,7 @@ public sealed partial class PadInput : Node
             case InputEventMouseButton { Pressed: true }:
                 return _tracker.Button(InputDevice.Keyboard);
             case InputEventMouseMotion m:
-                return _tracker.Mouse(m.Relative.Length(), Time.GetTicksMsec() * 0.001);
+                return _tracker.Mouse(m.Relative.Length(), Time.GetTicksMsec() * 0.001); // capture-audit: prompt glyph mouse/pad switcher; input cut off under capture
             case InputEventJoypadButton { Pressed: true } b:
                 return _tracker.Button(InputDevice.Gamepad) | Use(b.Device);
             case InputEventJoypadMotion m:

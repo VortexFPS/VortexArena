@@ -4,8 +4,11 @@ using VortexArena.Common.Framework;
 using VortexArena.Common.Gameplay;
 using VortexArena.Common.Math;
 using VortexArena.Common.Services;
+using VortexArena.Engine.Simulation;
 using VortexArena.Game.Client;
+using NVec2 = System.Numerics.Vector2;
 using NVec3 = System.Numerics.Vector3;
+using VortexArena.Common.Presentation;
 
 namespace VortexArena.Game.Hud;
 
@@ -137,6 +140,16 @@ public partial class CrosshairPanel : HudPanel
     /// <see cref="HitColor"/>. The owner sets this to 1 on a confirmed hit; it decays each frame.
     /// </summary>
     public float HitFlash { get; set; }
+
+    /// <summary>[T76] Drop the hit-indication and pickup pulses (a replay seek/rewind): they belong to the instant the
+    /// playhead left, and decaying on after the jump would flash a hit that, at the new instant, never happened.</summary>
+    public void ClearTransients()
+    {
+        HitFlash = 0f;
+        _hitIndSize = 0f;
+        _pickupSize = 0f;
+        QueueRedraw();
+    }
 
     /// <summary>Color blended in while <see cref="HitFlash"/> is active (QC hit indication red).</summary>
     public Color HitColor { get; set; } = new(1f, 0.2f, 0.2f, 1f);
@@ -274,8 +287,9 @@ public partial class CrosshairPanel : HudPanel
         AddChild(layer);
     }
 
-    // The net view projects the chase impact in viewport coordinates.
+    // The net view projects the chase impact (or 3P obstructed-shot wall hit) in viewport coordinates.
     private Vector2? _chaseScreenPoint;
+    private Vector2 _chaseScreenOffset;
     internal bool ClassicChase { get; set; }
 
     internal void SetChaseScreenPoint(Vector2? point)
@@ -291,6 +305,10 @@ public partial class CrosshairPanel : HudPanel
         _crossPrev = _lastResolved = null;
         _changeDoneTime = _changeDoneTimeGoal = 0f;
         _smoothSeeded = _ringPrev = _trueAimHaveCache = false;
+        _resolvedCrosshairValid = false;
+        _resolvedCrosshairTex = null;
+        _chaseScreenPoint = null;
+        _chaseScreenOffset = Vector2.Zero;
     }
 
     // ---- T21: weapon-switch cross-fade (QC wcross_name_changestarttime / changedonetime) ----
@@ -552,6 +570,23 @@ public partial class CrosshairPanel : HudPanel
             dirty = true;
         }
 
+        // Smoothly glide the primary crosshair between viewport center and the projected 3P impact /
+        // obstruction point (never drawing a secondary crosshair). Snaps cleanly at < 0.25 px so idle
+        // 1P and unobstructed 3P crosshairs do zero extra redraws.
+        Vector2 targetOffset = Vector2.Zero;
+        if (_chaseScreenPoint is { } chasePoint)
+            targetOffset = (GetGlobalTransformWithCanvas().AffineInverse() * chasePoint) - (Size2 * 0.5f);
+        NVec2 nextOffset = ChaseAim.SmoothCrosshairOffset(
+            new NVec2(_chaseScreenOffset.X, _chaseScreenOffset.Y),
+            new NVec2(targetOffset.X, targetOffset.Y),
+            dt);
+        var smoothed = new Vector2(nextOffset.X, nextOffset.Y);
+        if (smoothed != _chaseScreenOffset)
+        {
+            _chaseScreenOffset = smoothed;
+            dirty = true;
+        }
+
         // QC runs the true-aim classifier after the normal crosshair draw guards.
         ShotType newShot = ComputeShotType();
         if (newShot != ShotResult)
@@ -690,8 +725,7 @@ public partial class CrosshairPanel : HudPanel
         if (!NormalCrosshairEnabled())
             return;
 
-        if (_chaseScreenPoint is { } point)
-            center = GetGlobalTransformWithCanvas().AffineInverse() * point;
+        center += _chaseScreenOffset;
 
         Weapon? weapon = ActiveWeapon();
         float baseAlpha = GlobalF("crosshair_alpha", Color.A);
@@ -900,9 +934,9 @@ public partial class CrosshairPanel : HudPanel
 
     /// <summary>QC <c>randomvec()</c>: a random vector with each component uniform in [-1,1].</summary>
     private static Vector3 RandomVec() => new(
-        (float)GD.RandRange(-1.0, 1.0),
-        (float)GD.RandRange(-1.0, 1.0),
-        (float)GD.RandRange(-1.0, 1.0));
+        (float)VisualRandom.Hud.Range(-1.0, 1.0),
+        (float)VisualRandom.Hud.Range(-1.0, 1.0),
+        (float)VisualRandom.Hud.Range(-1.0, 1.0));
 
     // -------------------------------------------------------------------------------------------------
     //  Goal-based smooth scale/alpha (QC wcross_changedonetime block)
@@ -1478,6 +1512,14 @@ public partial class CrosshairPanel : HudPanel
         return 1f;
     }
 
+    private bool _resolvedCrosshairValid;
+    private Weapon? _resolvedCrosshairWeapon;
+    private string? _resolvedCrosshairStyle;
+    private int _resolvedCrosshairNumber;
+    private bool _resolvedCrosshairPerWeapon;
+    private int _resolvedCrosshairTexGen = int.MinValue;
+    private Texture2D? _resolvedCrosshairTex;
+
     /// <summary>
     /// Resolve the crosshair texture. In per-weapon mode (QC <c>crosshair_per_weapon</c>) the active weapon's own
     /// <c>w_crosshair</c> pic wins (QC <c>wcross_name = e.w_crosshair</c>); a per-weapon-number override still
@@ -1496,26 +1538,62 @@ public partial class CrosshairPanel : HudPanel
             return TextureCache.GetFirst($"gfx/crosshair{n}", $"res://art/hud/crosshairs/crosshair{n}.png");
         }
 
+        bool perWeapon = weapon is not null && PerWeaponEnabled();
+        int texGen = TextureCache.Generation;
+        if (_resolvedCrosshairValid
+            && _resolvedCrosshairTexGen == texGen
+            && ReferenceEquals(_resolvedCrosshairWeapon, weapon)
+            && string.Equals(_resolvedCrosshairStyle, viewLocationStyle, StringComparison.Ordinal)
+            && _resolvedCrosshairNumber == number
+            && _resolvedCrosshairPerWeapon == perWeapon
+            && _resolvedCrosshairTex is not null
+            && GodotObject.IsInstanceValid(_resolvedCrosshairTex))
+        {
+            return _resolvedCrosshairTex;
+        }
+
+        Texture2D? resolved = null;
+
         // QC: crosshair_per_weapon — use the active weapon's own named crosshair pic (e.w_crosshair). Prefer the
         // pic carried on the weapon itself (its ATTRIB); fall back to the mirrored table by NetName.
-        if (weapon is not null && PerWeaponEnabled())
+        if (perWeapon)
         {
-            string? picName = weapon.Crosshair
+            string? picName = weapon!.Crosshair
                 ?? (PerWeaponPics.TryGetValue(weapon.NetName, out var e) ? e.pic : null);
             if (picName is not null)
             {
                 Texture2D? wp = TextureCache.GetFirst(picName, $"res://art/hud/crosshairs/{System.IO.Path.GetFileName(picName)}.png");
-                if (wp is not null) return wp;
+                if (wp is not null)
+                    resolved = wp;
                 // Fall through to the numbered art if the per-weapon pic isn't in the mounted data.
             }
         }
 
-        if (!string.IsNullOrEmpty(viewLocationStyle))
-            return TextureCache.GetFirst($"gfx/crosshair{viewLocationStyle}", $"res://art/hud/crosshairs/crosshair{viewLocationStyle}.png");
+        if (resolved is null)
+        {
+            if (!string.IsNullOrEmpty(viewLocationStyle))
+                resolved = TextureCache.GetFirst($"gfx/crosshair{viewLocationStyle}", $"res://art/hud/crosshairs/crosshair{viewLocationStyle}.png");
+            else if (number > 0)
+                // VFS art first (gfx/crosshair<N>), then a project override under res://.
+                resolved = TextureCache.GetFirst($"gfx/crosshair{number}", $"res://art/hud/crosshairs/crosshair{number}.png");
+        }
 
-        if (number <= 0) return null;
-        // VFS art first (gfx/crosshair<N>), then a project override under res://.
-        return TextureCache.GetFirst($"gfx/crosshair{number}", $"res://art/hud/crosshairs/crosshair{number}.png");
+        if (resolved is not null)
+        {
+            _resolvedCrosshairValid = true;
+            _resolvedCrosshairWeapon = weapon;
+            _resolvedCrosshairStyle = viewLocationStyle;
+            _resolvedCrosshairNumber = number;
+            _resolvedCrosshairPerWeapon = perWeapon;
+            _resolvedCrosshairTexGen = TextureCache.Generation;
+            _resolvedCrosshairTex = resolved;
+        }
+        else
+        {
+            _resolvedCrosshairValid = false;
+            _resolvedCrosshairTex = null;
+        }
+        return resolved;
     }
 
     /// <summary>The pic-fit scale that maps the crosshair texture onto its on-screen footprint (kept modest so

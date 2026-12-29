@@ -15,6 +15,53 @@ public class ShotIdentityTests
 {
     private const long Flash = 1, Impact = 2;
 
+    [Fact]
+    public void Primary_Slot_Retains_The_Weapon_Clock_Owner()
+    {
+        var actor = new Entity { HasWeaponClock = true, WeaponClock = 8.5 };
+        Assert.Same(actor, actor.WeaponState(new WeaponSlot(0)).Owner);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    public void Ragdoll_And_Extended_Fields_Can_Change_And_Clear_Independently(int extension)
+    {
+        var empty = NetEntityState.Empty(42);
+        var state = empty;
+        state.Ragdoll = new byte[] { 42, 17 };
+        if ((extension & 1) != 0)
+            (state.Hat, state.Cape) = (6, 9);
+        if ((extension & 2) != 0)
+            state.Shot = new ProjectileShot(7, 40000, 3, 12.5f);
+
+        var writer = new BitWriter();
+        EntityStateCodec.WriteDelta(writer, empty, state);
+        Assert.Equal(extension == 0 ? 0x40 : 0xc0, writer.WrittenSpan[3]);
+        if (extension != 0)
+            Assert.Equal(extension, writer.WrittenSpan[4]);
+        EntityStateCodec.WriteDelta(writer, state, empty);
+        writer.WriteByte(99);
+        var reader = new BitReader(writer.WrittenSpan);
+        var got = EntityStateCodec.ReadDelta(ref reader, empty);
+        Assert.Equal(state.Ragdoll, got.Ragdoll);
+        Assert.Equal((state.Hat, state.Cape, state.Shot), (got.Hat, got.Cape, got.Shot));
+        var cleared = EntityStateCodec.ReadDelta(ref reader, got);
+        Assert.Equal(EntityField.None, NetEntityState.Diff(empty, cleared));
+        Assert.Equal(99, reader.ReadByte());
+        Assert.False(reader.BadRead);
+    }
+
+    [Fact]
+    public void Missing_Extension_Byte_Fails_The_Read()
+    {
+        var reader = new BitReader(new byte[] { 0, 0, 0, 0x80 });
+        EntityStateCodec.ReadDelta(ref reader, NetEntityState.Empty(1));
+        Assert.True(reader.BadRead);
+    }
+
     // --- the ledger ---
 
     [Fact]

@@ -166,10 +166,10 @@ public partial class RaceTimerPanel : HudPanel
     {
         double now = CurrentTime();
         bool countingDown = !Observing && RaceStartTime > 0.0 && now < RaceStartTime;       // big number ticks
-        bool lapRunning = !Observing && RaceLapTime > 0.0 && RaceCheckpoint != 255;         // ms ticks per frame
-        bool splitFading = !Observing && RaceCheckpointTime > 0.0
+        bool lapRunning = !Observing && RaceLapTime != 0.0 && RaceCheckpoint != 255;        // ms ticks per frame
+        bool splitFading = !Observing && RaceCheckpointTime != 0.0
             && (now - RaceCheckpointTime) < 2.0;                                            // alpha fades per frame
-        bool anticipating = !Observing && RaceLapTime > 0.0 && RaceNextBestTime != 0f
+        bool anticipating = !Observing && RaceLapTime != 0.0 && RaceNextBestTime != 0f
             && RaceNextCheckpoint != 254;                                                   // live delta vs record
         bool penaltyFading = !Observing && RacePenaltyTime != 0f && (now - RacePenaltyEventTime) < 2.0;
         bool medalFading = !Observing && RaceStatus >= 0 && RaceStatusTime > now;           // race_new* flash
@@ -316,7 +316,7 @@ public partial class RaceTimerPanel : HudPanel
         float h = inner.Size.Y;
 
         // --- pre-race count-down-to-start (port helper): big number until the lap is armed ---
-        if (RaceStartTime > 0.0 && now < RaceStartTime && RaceLapTime <= 0.0)
+        if (RaceStartTime > 0.0 && now < RaceStartTime && RaceLapTime == 0.0)
         {
             int secs = (int)Mathf.Ceil((float)(RaceStartTime - now));
             if (secs < 0) secs = 0;
@@ -332,7 +332,7 @@ public partial class RaceTimerPanel : HudPanel
         float forceFade = 1f;                                 // expanding-split alpha (the big absolute time)
         string forcetime = "";
 
-        if (RaceCheckpointTime > 0.0)
+        if (RaceCheckpointTime != 0.0)
         {
             // ===== FROZEN branch: a checkpoint was just passed — show its split + speed (QC race_checkpointtime) =====
             float a = Mathf.Clamp(2f - (float)(now - RaceCheckpointTime), 0f, 1f);
@@ -363,7 +363,7 @@ public partial class RaceTimerPanel : HudPanel
         else
         {
             // ===== ANTICIPATION branch: live delta vs the next-checkpoint record (QC the else block) =====
-            if (RaceLapTime > 0.0 && RaceNextCheckpoint != 254 && RaceNextBestTime != 0f)
+            if (RaceLapTime != 0.0 && RaceNextCheckpoint != 254 && RaceNextBestTime != 0f)
             {
                 double penaltyNow = RacePenaltyAccumulator * 0.1; // accumulator is in tenths
                 float a = Mathf.Clamp(
@@ -406,7 +406,7 @@ public partial class RaceTimerPanel : HudPanel
             EndBoldFont();
         }
         // --- running lap time, big and bold (QC: TIME from time + accumulator - race_laptime) ---
-        else if (RaceLapTime > 0.0 && RaceCheckpoint != 255)
+        else if (RaceLapTime != 0.0 && RaceCheckpoint != 255)
         {
             float lap = (float)((now + RacePenaltyAccumulator * 0.1) - RaceLapTime);
             if (lap < 0f) lap = 0f;

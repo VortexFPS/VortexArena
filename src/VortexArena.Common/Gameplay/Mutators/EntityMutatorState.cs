@@ -101,8 +101,10 @@ namespace VortexArena.Common.Framework
         public float DodgeLastRightTime;
 
         // --- overkill (sv_overkill.qc) ---
-        /// <summary>QC .ok_lastwep[slot] — NetName of the weapon held per slot at death, restored on respawn (HMG→MG, RPC→Nex).</summary>
-        public readonly string?[] OkLastWeapon = new string?[VortexArena.Common.Gameplay.MutatorConstants.MaxWeaponSlots];
+        /// <summary>QC .ok_lastwep[slot] — NetName of the weapon held per slot at death, restored on respawn (HMG→MG, RPC→Nex).
+        /// Lazily allocated on first Overkill access so non-Overkill entities/projectiles avoid per-entity array allocation.</summary>
+        private string?[]? _okLastWeapon;
+        public string?[] OkLastWeapon => _okLastWeapon ??= new string?[VortexArena.Common.Gameplay.MutatorConstants.MaxWeaponSlots];
 
         // --- overkill weapons (okmachinegun/okshotgun/oknex/okhmg/okrpc) ---
         /// <summary>

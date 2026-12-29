@@ -76,6 +76,13 @@ public struct MovementParameters
     /// caught it. An explicitly-set 0 must be honored (a server may legitimately run the Q1 behavior).</summary>
     public bool  GameplayFixQ2AirAccelerate; // sv_gameplayfix_q2airaccelerate (1)
 
+    /// <summary>PORT EXTENSION <c>sv_player_softcollision</c> (default ON): player movement hulls pass through
+    /// other players (<c>MoveFilter.NoPlayers</c>) and the server's post-move <c>PlayerSeparation</c> pass pushes
+    /// overlapping bodies apart. 0 = stock solid player-vs-player clipping. PlayerPhysics reads the cvar ambiently
+    /// (<c>PlayerClipFilter</c>, stamped on the client by MoveVarsBlock.Apply), so this field is informational —
+    /// carried for wire completeness like <see cref="NudgeOutOfSolid"/>.</summary>
+    public bool  PlayerSoftCollision;        // sv_player_softcollision (1, port extension)
+
     // --- stair stepping / hull ---
     public float StepHeight;         // sv_stepheight          (31 in Xonotic; spec/task note 34)
     public int   StepDown;           // sv_gameplayfix_stepdown(2)  0=off 1=on 2=on+set-onground
@@ -151,8 +158,39 @@ public struct MovementParameters
             ? full
             : _cvarNameCache.GetOrAdd((prefix, name), static k => k.Prefix + k.Name);
 
+    private struct CachedFromCvars
+    {
+        public ICvarService? Store;
+        public string? Prefix;
+        public int Version;
+        public MovementParameters Value;
+    }
+
+    [System.ThreadStatic]
+    private static CachedFromCvars t_fromCvarsCache;
+
     public static MovementParameters FromCvars(string prefix = "sv_")
     {
+        MovementParameters scratch = default;
+        return FromCvarsRef(ref scratch, prefix);
+    }
+
+    /// <summary>
+    /// Zero-copy counterpart to <see cref="FromCvars"/>: returns a <c>ref readonly</c> view directly into the
+    /// thread-local cache when valid, writing into <paramref name="scratch"/> only when cvar versioning is disabled.
+    /// </summary>
+    internal static ref readonly MovementParameters FromCvarsRef(ref MovementParameters scratch, string prefix = "sv_")
+    {
+        ICvarService? cvars = Api.Services?.Cvars;
+        int version = cvars?.ChangeVersion ?? 0;
+        if (version != 0
+            && ReferenceEquals(t_fromCvarsCache.Store, cvars)
+            && t_fromCvarsCache.Version == version
+            && string.Equals(t_fromCvarsCache.Prefix, prefix, System.StringComparison.Ordinal))
+        {
+            return ref t_fromCvarsCache.Value;
+        }
+
         MovementParameters p = Defaults;
 
         // Floats: read the cvar, keep the Xonotic default if the cvar is unset (GetFloat -> 0).
@@ -200,6 +238,7 @@ public struct MovementParameters
 
         p.Gravity                   = Cvar(N(prefix, "gravity"),                 p.Gravity);
         p.GameplayFixQ2AirAccelerate = CvarBool(N(prefix, "gameplayfix_q2airaccelerate"), p.GameplayFixQ2AirAccelerate);
+        p.PlayerSoftCollision       = CvarBool(N(prefix, "player_softcollision"), p.PlayerSoftCollision);
 
         p.StepHeight                = Cvar(N(prefix, "stepheight"),              p.StepHeight);
         p.StepDown                  = (int)CvarRaw(N(prefix, "gameplayfix_stepdown"), p.StepDown);
@@ -226,7 +265,20 @@ public struct MovementParameters
         // override the hull can set the fields after FromCvars().
         // (PlayerMins/PlayerMaxs already carry the Xonotic defaults via `Defaults`.)
 
-        return p;
+        if (version != 0 && cvars is not null && cvars.ChangeVersion == version)
+        {
+            t_fromCvarsCache = new CachedFromCvars
+            {
+                Store = cvars,
+                Prefix = prefix,
+                Version = version,
+                Value = p,
+            };
+            return ref t_fromCvarsCache.Value;
+        }
+
+        scratch = p;
+        return ref scratch;
     }
 
     /// <summary>
@@ -277,6 +329,7 @@ public struct MovementParameters
 
         Gravity = 800f,
         GameplayFixQ2AirAccelerate = true, // sv_gameplayfix_q2airaccelerate — QC autocvar inline default 1
+        PlayerSoftCollision = true,        // sv_player_softcollision — port extension, default ON (Vortex Arena)
 
         StepHeight = 31f, // Xonotic physicsX.cfg value; task brief mentions 34 (the Nexuiz/Vecxis value).
         StepDown = 2,
@@ -376,6 +429,29 @@ public struct MovementParameters
     }
 
     /// <summary>
+    /// Zero-copy counterpart to <see cref="Resolve"/> for <see cref="PlayerPhysics.Move"/>: avoids copying the
+    /// ~200-byte parameter struct when reading from the thread-local cvar cache.
+    /// </summary>
+    internal static ref readonly MovementParameters ResolveRef(Entity player, bool predicted, ref MovementParameters scratch)
+    {
+        if (predicted)
+        {
+            if (OverrideStore.Prediction is { } ov)
+            {
+                scratch = ov;
+                return ref scratch;
+            }
+            return ref FromCvarsRef(ref scratch);
+        }
+        if (OverrideStore.Provider is { } provider && provider(player) is { } v)
+        {
+            scratch = FromValues(v);
+            return ref scratch;
+        }
+        return ref FromCvarsRef(ref scratch);
+    }
+
+    /// <summary>
     /// Build the parameter block positionally from a replicated <c>MoveVarsBlock</c> vector (the wire twin of
     /// <see cref="FromCvars"/> — keep the assignment order in lockstep with <c>MoveVarsBlock.MovementCvars</c>).
     /// A PRESENT wire slot is AUTHORITATIVE and assigned verbatim: <c>MoveVarsBlock.Capture</c>/<c>CaptureResolved</c>
@@ -451,6 +527,10 @@ public struct MovementParameters
         // v8 tail: sv_gameplayfix_q2airaccelerate (default ON; Capture sends unset→1 via AbsentDefaults, so a
         // configured 0 — the Q1 behavior — survives the wire; absent tail from an older peer keeps the default).
         p.GameplayFixQ2AirAccelerate = B(p.GameplayFixQ2AirAccelerate);
+
+        // v9 tail (port extension): sv_player_softcollision (default ON; Capture sends unset→1 via AbsentDefaults,
+        // so a configured 0 — stock solid players — survives the wire).
+        p.PlayerSoftCollision = B(p.PlayerSoftCollision);
 
         return p;
     }

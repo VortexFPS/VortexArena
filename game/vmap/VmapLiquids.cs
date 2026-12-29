@@ -230,6 +230,15 @@ public static partial class VmapLiquids
             Live.Remove(materials[i]);
     }
 
+    /// <summary>Drop all tracked surface/lava/slime/fall liquid materials when a vmap session closes so
+    /// <see cref="Live"/> never pins world liquid materials and textures across sessions.</summary>
+    internal static void ClearSurfaceMaterials()
+    {
+        Live.Clear();
+        if (_volumes is not null && (!GodotObject.IsInstanceValid(_volumes) || _volumes.IsQueuedForDeletion()))
+            _volumes = null;
+    }
+
     public static void ReleaseStaticResources()
     {
         Live.Clear();
@@ -342,7 +351,7 @@ public static partial class VmapLiquids
             shader = new Shader
             {
                 Code = code.Replace("#include_common", Client.DisplayFramebuffer.ShaderFunctions + "\n" + Common)
-                    .Replace("STEPS", "18"),
+                    .Replace("STEPS", "12"),
             };
             Shaders[key] = shader;
         }

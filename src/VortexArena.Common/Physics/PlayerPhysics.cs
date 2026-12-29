@@ -82,12 +82,11 @@ public sealed class PlayerPhysics : IPlayerPhysics
     // QC nextstep = time + 0.3 + random()*0.1 (player.qc:674 / :695): a 0.3s base interval with up to 0.1s of
     // jitter so footsteps don't sound metronomic. The jitter is audio-only and gated to the server tick
     // (#ifdef SVQC), so it must NOT advance the shared deterministic Prandom stream (which the predicting
-    // client also consumes for spread/effects) — a server-only draw from that stream would desync the seed.
-    // Use a dedicated, server-local RNG for the cosmetic cadence jitter instead.
+    // client also consumes for spread/effects) — yet it must still be deterministic per (entity, time) because
+    // the footstep sound it triggers draws its variant from Prandom.
     private const float FootstepIntervalBase = 0.3f;
     private const float FootstepIntervalJitter = 0.1f;
     private const float FootstepSpeedThreshold = 0.6f; // fraction of maxspeed before footsteps play
-    private static readonly System.Random FootstepJitterRng = new();
 
     // --- crouch hull (sv_player_crouch_mins/maxs) ---
     public static readonly Vector3 CrouchMins = new(-16f, -16f, -24f);
@@ -102,7 +101,11 @@ public sealed class PlayerPhysics : IPlayerPhysics
     /// (ViewOfs 0) until the first crouch-leave edge — firing the shot ~35u too LOW (the "shot low until I crouch
     /// once" bug). Public so <see cref="VortexArena.Common.Gameplay.Player.SpawnSystem"/> seeds the same value.</summary>
     public static readonly Vector3 StandViewOfs = new(0f, 0f, 35f);
+    /// <summary>The crouched eye offset (QC <c>STAT(PL_CROUCH_VIEW_OFS)</c>).</summary>
     public static readonly Vector3 CrouchViewOfs = new(0f, 0f, 20f);
+
+    /// <summary>The eye offset of a living player, from whether they are crouched.</summary>
+    public static Vector3 ViewOfsFor(bool ducked) => ducked ? CrouchViewOfs : StandViewOfs;
 
     // --- spectator free-flight speed ladder (ecs/systems/sv_physics.qc:3-5) ---
     // sv_spectator_speed_multiplier has NO inline default in QC (autocvar float → 0 when the cvar is unset;
@@ -141,6 +144,37 @@ public sealed class PlayerPhysics : IPlayerPhysics
     /// </summary>
     public static System.Func<Entity, bool>? RoundMoveForbidden { get; set; }
 
+    /// <summary>
+    /// Suppress cosmetic server-side movement audio probes (<c>UpdateMovementSounds</c>: <c>IsFlying</c>
+    /// clearance trace + <c>TraceSteps</c> footstep trace) during headless RL training. Neither
+    /// <see cref="Entity.WasFlying"/> nor <see cref="Entity.LastFootstepTime"/> affects physics or gameplay.
+    /// </summary>
+    public static bool SuppressMovementSounds { get; set; }
+
+    /// <summary>
+    /// PORT EXTENSION <c>sv_player_softcollision</c> (unset → ON): numeric interpretation matching
+    /// <see cref="MovementParameters.FromCvars"/> and <c>MoveVarsBlock.CaptureOne</c>, so values such as
+    /// <c>"0.0"</c> or <c>"00"</c> agree between server simulation, separation, and replicated client prediction.
+    /// </summary>
+    internal static bool SoftCollisionEnabledFromCvars()
+    {
+        if (Api.Services is null)
+            return true;
+        string raw = Api.Cvars.GetString("sv_player_softcollision");
+        if (string.IsNullOrWhiteSpace(raw))
+            return true;
+        return Api.Cvars.GetFloat("sv_player_softcollision") != 0f;
+    }
+
+    /// <summary>
+    /// PORT EXTENSION <c>sv_player_softcollision</c>: the clip filter for PLAYER MOVEMENT hull traces.
+    /// Driven from <see cref="MovementParameters.PlayerSoftCollision"/> so per-player presets, prediction
+    /// overrides, and replicated movevars stay exact. ONLY movement traces use this — weapon/hitscan/melee
+    /// traces keep their own filters so players stay fully shootable.
+    /// </summary>
+    private static MoveFilter PlayerClipFilter(bool softCollision)
+        => softCollision ? MoveFilter.NoPlayers : MoveFilter.Normal;
+
     public void Move(Entity player, IMovementInput input) => Move(player, input, null);
 
     internal void Move(Entity player, IMovementInput input, WarpzoneManager? zones)
@@ -172,7 +206,8 @@ public sealed class PlayerPhysics : IPlayerPhysics
         // preset-resolved when g_physics_clientselect is on. Resolve() consults the server's PresetProvider
         // (authoritative leg) or the client's replicated PredictionOverride (predicted leg); both default null
         // → the ambient FromCvars() read, byte-identical to the pre-T54 path.
-        MovementParameters mp = MovementParameters.Resolve(player, input.Predicted);
+        MovementParameters mpScratch = default;
+        ref readonly MovementParameters mp = ref MovementParameters.ResolveRef(player, input.Predicted, ref mpScratch);
 
         // Make sure the hull matches the player (QC keeps PL_MIN/PL_MAX on the entity via setsize()).
         if (player.Mins == Vector3.Zero && player.Maxs == Vector3.Zero)
@@ -198,8 +233,7 @@ public sealed class PlayerPhysics : IPlayerPhysics
         // nudges. Running the nudge anyway shoves the mover back out of any wall it enters, which is
         // indistinguishable from collision: it is what made the editor's free-fly camera still feel solid even
         // though its movetype was right and Integrate was correctly skipping the trace.
-        if (player.MoveType != MoveType.Noclip
-            && Api.Cvars.GetString("sv_gameplayfix_nudgeoutofsolid") != "0")
+        if (player.MoveType != MoveType.Noclip && mp.NudgeOutOfSolid)
             NudgeOutOfSolid(player);
 
         // ----- per-frame water detection (QC _Movetype_CheckWater) -----
@@ -247,9 +281,20 @@ public sealed class PlayerPhysics : IPlayerPhysics
             move = Vector3.Zero;
 
         // ----- conveyors: fix velocity into the conveyor frame (QC sys_phys_update) -----
-        bool onConveyor = player.ConveyorEntity is not null;
+        // Check ConveyorMoveDir directly (not just ConveyorEntity) so remote-client prediction — which receives
+        // ConveyorMoveDir via OwnerMoveCarry without a server entity ref — runs the identical conveyor frame.
+        bool onConveyor = player.ConveyorMoveDir != Vector3.Zero;
+        bool conveyorRestored = false;
         if (onConveyor)
             player.Velocity -= player.ConveyorMoveDir;
+        void RestoreConveyor()
+        {
+            if (onConveyor && !conveyorRestored)
+            {
+                player.Velocity += player.ConveyorMoveDir;
+                conveyorRestored = true;
+            }
+        }
 
         // ----- per-player movement-stat reset (QC Physics_UpdateStats:47 seeds STAT(MOVEVARS_HIGHSPEED) =
         //       autocvar_g_movement_highspeed each frame, then mutators multiply it via the hook below — the
@@ -288,8 +333,11 @@ public sealed class PlayerPhysics : IPlayerPhysics
         //       branch selection, so a mutator that drives a per-frame movement state machine off the input
         //       (dodging double-tap detection, multijump/walljump bookkeeping, buffs swapper) runs at exactly
         //       the QC point. Args: (player, ticrate=dt). -----
-        var pp = new MutatorHooks.PlayerPhysicsArgs(player, dt);
-        MutatorHooks.PlayerPhysics.Call(ref pp);
+        if (MutatorHooks.PlayerPhysics.Count > 0)
+        {
+            var pp = new MutatorHooks.PlayerPhysicsArgs(player, dt);
+            MutatorHooks.PlayerPhysics.Call(ref pp);
+        }
 
         // ----- A PlayerPhysics handler may REWRITE the wish-move intent (QC mutates CS(player).movement, which the
         //       subsequent physics reads): the CTS gametype force-quantizes analog input to keyboard cardinals/45°
@@ -321,17 +369,23 @@ public sealed class PlayerPhysics : IPlayerPhysics
         //       ApplyHighSpeed no-ops when it's 1. This is the single integration point that makes those inert
         //       writes actually affect movement. -----
         if (player.SpeedMultiplier != 1f)
-            mp.ApplyHighSpeed(player.SpeedMultiplier);
+        {
+            mpScratch = mp;
+            mpScratch.ApplyHighSpeed(player.SpeedMultiplier);
+            mp = ref mpScratch;
+        }
 
         // ----- server mods: per-step speed/gravity/air-control factors, or a whole movement step of their own -----
         bool customStep = false;
         if (GameHooks.PlayerPhysicsModify.Count > 0)
         {
             GameHooks.PlayerPhysicsModifyArgs mod = GameHooks.FirePlayerPhysicsModify(player, dt, input.Predicted);
-            mp.ApplyHighSpeed(mod.MaxSpeedMultiplier);   // no-op at 1
-            mp.Gravity *= mod.GravityMultiplier;
-            mp.AirAccelerate *= mod.AirAccelMultiplier;
-            mp.AirStrafeAccelerate *= mod.AirAccelMultiplier;
+            mpScratch = mp;
+            mpScratch.ApplyHighSpeed(mod.MaxSpeedMultiplier);   // no-op at 1
+            mpScratch.Gravity *= mod.GravityMultiplier;
+            mpScratch.AirAccelerate *= mod.AirAccelMultiplier;
+            mpScratch.AirStrafeAccelerate *= mod.AirAccelMultiplier;
+            mp = ref mpScratch;
             customStep = mod.CustomStepHandled;
         }
 
@@ -360,8 +414,10 @@ public sealed class PlayerPhysics : IPlayerPhysics
         // != 1 (a live player never reaches here), so this can't perturb a normal player's accel. No-op at 1.
         if (maxspeedMod != 1f)
         {
-            mp.ApplyHighSpeed(maxspeedMod);
-            mp.Accelerate *= maxspeedMod;
+            mpScratch = mp;
+            mpScratch.ApplyHighSpeed(maxspeedMod);
+            mpScratch.Accelerate *= maxspeedMod;
+            mp = ref mpScratch;
             // QC sys_phys_fixspeed raises cl_forwardspeed/back/side/up to max(maxspeed,maxairspeed)*maxspeed_mod so
             // the client's wishmove can reach the scaled top speed. The fly branch caps wishspeed at |wishvel| (the
             // input magnitude), so without scaling the wishmove too, a spectator would stay at BASE fly speed despite
@@ -410,6 +466,7 @@ public sealed class PlayerPhysics : IPlayerPhysics
                 player.Flags &= ~EntFlags.WaterJump;
                 player.TeleportTime = 0f;
             }
+            RestoreConveyor();
             WalkMove(player, mp, dt, applyGravity: true, viewAngles, zones, input.Predicted);
         }
         else if (MutatorHooks.PMPhysics.Count > 0 && CallPmPhysics(player, maxspeedMod, dt))
@@ -428,12 +485,14 @@ public sealed class PlayerPhysics : IPlayerPhysics
             // the last `||` term) FORCES this branch even on a walking player (e.g. a mutator that grants
             // temporary flight). Count>0 gate keeps it inert by default.
             FlyBranch(player, mp, dt, viewAngles, move);
+            RestoreConveyor();
             Integrate(player, mp, dt, viewAngles, zones, input.Predicted, applyGravity: false, noCollide: player.MoveType == MoveType.Noclip);
         }
         else if (player.WaterLevel >= WaterLevelSwimming)
         {
             SwimMove(player, mp, dt, input, viewAngles, move);
             player.JumpPadCount = 0;
+            RestoreConveyor();
             Integrate(player, mp, dt, viewAngles, zones, input.Predicted, applyGravity: false, noCollide: false);
         }
         else if (player.LadderEntity is not null)
@@ -441,21 +500,25 @@ public sealed class PlayerPhysics : IPlayerPhysics
             // The ladder branch adds +gravity to its velocity to cancel the gravity the WalkMove
             // integrator then applies (QC com_phys_gravity), netting gravity-free climbing.
             LadderMove(player, mp, dt, viewAngles, move);
+            RestoreConveyor();
             WalkMove(player, mp, dt, applyGravity: true, viewAngles, zones, input.Predicted);
         }
         else if (jetpackActive)
         {
             PMJetpack(player, input, mp, dt, viewAngles, move, maxspeedMod);
+            RestoreConveyor();
             Integrate(player, mp, dt, viewAngles, zones, input.Predicted, applyGravity: false, noCollide: false);
         }
         else if (onground && (!player.OnSlick || !SlickApplyGravity))
         {
-            GroundBranch(player, mp, dt, viewAngles, move);
+            GroundBranch(player, mp, dt, viewAngles, move, input.Predicted);
+            RestoreConveyor();
             WalkMove(player, mp, dt, applyGravity: true, viewAngles, zones, input.Predicted);
         }
         else
         {
             AirBranch(player, mp, dt, viewAngles, move);
+            RestoreConveyor();
             WalkMove(player, mp, dt, applyGravity: true, viewAngles, zones, input.Predicted);
         }
 
@@ -468,9 +531,8 @@ public sealed class PlayerPhysics : IPlayerPhysics
         float priorLastGroundTime = player.LastGroundTime;
         if (player.OnGround)
             player.LastGroundTime = Now();
-        // conveyors: restore velocity out of the conveyor frame
-        if (onConveyor)
-            player.Velocity += player.ConveyorMoveDir;
+        // conveyors: fallback restore for customStep / PMPhysics branches that didn't call WalkMove/Integrate.
+        RestoreConveyor();
         UpdateMovementSounds(player, mp, input.Predicted, priorLastGroundTime);
         CheckPunch(player, dt, input.Predicted);
         player.LastFlags = player.Flags;
@@ -645,8 +707,10 @@ public sealed class PlayerPhysics : IPlayerPhysics
     // ===============================================================================================
     //  Ground branch — friction + simple Quake accelerate (QC sys_phys_simulate, com_phys_ground)
     // ===============================================================================================
-    private static void GroundBranch(Entity player, in MovementParameters mp, float dt, Vector3 viewAngles, Vector3 move)
+    private static void GroundBranch(Entity player, in MovementParameters mp, float dt, Vector3 viewAngles, Vector3 move, bool predicted)
     {
+        if (!predicted)
+            player.PhysicsGroundMoveTicks++;
         (Vector3 wishdir, float wishspeed) = WishDir2D(viewAngles, move);
         wishspeed = MathF.Min(wishspeed, mp.MaxSpeed);
         if (player.IsDucked)
@@ -666,7 +730,18 @@ public sealed class PlayerPhysics : IPlayerPhysics
             const float dt_r = FrictionReplicaDt;
 
             float f;
-            float independentGeometric = MathF.Pow(1f - realfriction * dt_r, dt / dt_r);
+            float independentGeometric;
+            if (realfriction == t_lastFriction && dt == t_lastFrictionDt)
+            {
+                independentGeometric = t_lastFrictionGeom;
+            }
+            else
+            {
+                independentGeometric = MathF.Pow(1f - realfriction * dt_r, dt / dt_r);
+                t_lastFriction = realfriction;
+                t_lastFrictionDt = dt;
+                t_lastFrictionGeom = independentGeometric;
+            }
             if (S < speed && speed < S / independentGeometric)
             {
                 Vector3 n = QMath.Normalize(player.Velocity);
@@ -698,10 +773,25 @@ public sealed class PlayerPhysics : IPlayerPhysics
     // QC PHYS_FRICTION_REPLICA_DT = 0.00390625 (1/256).
     private const float FrictionReplicaDt = 0.00390625f;
 
+    [System.ThreadStatic] private static float t_lastFriction;
+    [System.ThreadStatic] private static float t_lastFrictionDt;
+    [System.ThreadStatic] private static float t_lastFrictionGeom;
+
     // ===============================================================================================
     //  Air branch — QW air-accel + strafe blends + airstop + CPM aircontrol (com_phys_air)
     // ===============================================================================================
     private static void AirBranch(Entity player, in MovementParameters mp, float dt, Vector3 viewAngles, Vector3 move)
+    {
+        player.Velocity = EvaluateAirAcceleration(player.Velocity, in mp, player.IsDucked, viewAngles, move, dt);
+    }
+
+    /// <summary>
+    /// Shared pure air-acceleration evaluator (Wave 15 F4): executes the exact stock <c>com_phys_air</c>
+    /// operations by value with zero heap allocations and bit-exact parity with <see cref="AirBranch"/>.
+    /// </summary>
+    public static Vector3 EvaluateAirAcceleration(
+        Vector3 velocity, in MovementParameters mp, bool isDucked,
+        Vector3 viewAngles, Vector3 move, float dt)
     {
         (Vector3 wishdir, float wishspeed) = WishDir2D(viewAngles, move);
 
@@ -710,18 +800,18 @@ public sealed class PlayerPhysics : IPlayerPhysics
 
         float airaccelqw = mp.AirAccelQW;
         float wishspeed0 = wishspeed;
-        if (player.IsDucked)
+        if (isDucked)
             wishspeed *= 0.5f;
 
         float airaccel = mp.AirAccelerate;          // com_phys_acc_rate_air
 
-        bool accelerating = QMath.Dot(player.Velocity, wishdir) > 0f;
+        bool accelerating = QMath.Dot(velocity, wishdir) > 0f;
         float wishspeed2 = wishspeed;
 
         // CPM: airstopaccelerate (slow down when pushing against current horizontal velocity)
         if (mp.AirStopAccelerate != 0f)
         {
-            float dot = QMath.Dot(QMath.Normalize(PMAccelerate.Vec2(player.Velocity)), wishdir);
+            float dot = QMath.Dot(QMath.Normalize(PMAccelerate.Vec2(velocity)), wishdir);
             if (dot < 0f)
             {
                 if (mp.AirStopAccelerateFull)
@@ -749,7 +839,7 @@ public sealed class PlayerPhysics : IPlayerPhysics
 
         if (mp.WarsowBunnyTurnAccel != 0f && accelerating && move.Y == 0f && move.X != 0f)
         {
-            PMAccelerate.AirAccelerate(player, mp, dt, wishdir, wishspeed2);
+            velocity = PMAccelerate.AirAcceleratePure(velocity, in mp, dt, wishdir, wishspeed2);
         }
         else
         {
@@ -758,12 +848,14 @@ public sealed class PlayerPhysics : IPlayerPhysics
             // duck-halved wishspeed instead of wishspeed0 — the limiter on mid-air strafe acceleration. The air
             // branch is the only Accelerate call site where wishspeed != wishspeed0, so the flag is passed here
             // only (the water/ladder/fly calls pass wishspeed twice — the fix is a no-op there by construction).
-            PMAccelerate.Accelerate(player, dt, wishdir, wishspeed, wishspeed0, airaccel, airaccelqw,
+            velocity = PMAccelerate.AcceleratePure(velocity, dt, wishdir, wishspeed, wishspeed0, airaccel, airaccelqw,
                 mp.AirAccelQWStretchFactor, sidefric, mp.AirSpeedLimitNonQW, mp.GameplayFixQ2AirAccelerate);
         }
 
         if (mp.AirControl != 0f)
-            PMAccelerate.Aircontrol(player, mp, dt, move, wishdir, wishspeed2);
+            velocity = PMAccelerate.AircontrolPure(velocity, in mp, dt, move, wishdir, wishspeed2);
+
+        return velocity;
     }
 
     // ===============================================================================================
@@ -789,6 +881,7 @@ public sealed class PlayerPhysics : IPlayerPhysics
                     player.Velocity = fwd * 50f;
                     player.Velocity = new Vector3(player.Velocity.X, player.Velocity.Y, 310f);
                     player.Flags &= ~EntFlags.OnGround;
+                    player.GroundNormal = Vector3.Zero;
                     player.Flags &= ~EntFlags.JumpReleased; // SET_JUMP_HELD
                 }
             }
@@ -1075,7 +1168,7 @@ public sealed class PlayerPhysics : IPlayerPhysics
             player.Flags |= EntFlags.JumpReleased; // UNSET_JUMP_HELD
 
         if (player.WaterLevel == WaterLevelSwimming)
-            CheckWaterJump(player, input);
+            CheckWaterJump(player, input, mp.PlayerSoftCollision);
 
         return wantThrust && player.UsingJetpack;
     }
@@ -1116,17 +1209,20 @@ public sealed class PlayerPhysics : IPlayerPhysics
         // EV_PlayerJump mutator hook (multijump/walljump grant an extra jump; bloodloss forbids it).
         // Carry the per-player resolved DOUBLEJUMP stat (mp.DoubleJump = Physics_ClientOption("doublejump",
         // sv_doublejump)) so the doublejump mutator gates on PHYS_DOUBLEJUMP(player) per Base, not just the cvar.
-        var pj = new MutatorHooks.PlayerJumpArgs(player, mjumpheight, doublejump, mp.DoubleJump)
+        if (MutatorHooks.PlayerJump.Count > 0)
         {
-            // Carry the prediction leg so PlayerJump hooks can gate their #ifdef SVQC side-effects
-            // (e.g. walljump's smoke ring / jump voice) off the predicting client — matching Base,
-            // where those run only on SVQC while the velocity impulse runs shared on CSQC+SVQC.
-            Predicted = input.Predicted,
-        };
-        if (MutatorHooks.PlayerJump.Call(ref pj))
-            return (true, pj.Multijump);
-        mjumpheight = pj.JumpHeight;
-        doublejump = pj.Multijump;
+            var pj = new MutatorHooks.PlayerJumpArgs(player, mjumpheight, doublejump, mp.DoubleJump)
+            {
+                // Carry the prediction leg so PlayerJump hooks can gate their #ifdef SVQC side-effects
+                // (e.g. walljump's smoke ring / jump voice) off the predicting client — matching Base,
+                // where those run only on SVQC while the velocity impulse runs shared on CSQC+SVQC.
+                Predicted = input.Predicted,
+            };
+            if (MutatorHooks.PlayerJump.Call(ref pj))
+                return (true, pj.Multijump);
+            mjumpheight = pj.JumpHeight;
+            doublejump = pj.Multijump;
+        }
 
         // water: jump out of the surface (handled here so it works even at the waterline)
         if (player.WaterLevel >= WaterLevelSwimming)
@@ -1164,7 +1260,7 @@ public sealed class PlayerPhysics : IPlayerPhysics
             {
                 Vector3 up = player.Origin + new Vector3(0f, 0f, 0.01f);
                 Vector3 down = player.Origin - new Vector3(0f, 0f, 0.01f);
-                TraceResult tr = Api.Trace.Trace(up, player.Mins, player.Maxs, down, MoveFilter.Normal, player);
+                TraceResult tr = Api.Trace.Trace(up, player.Mins, player.Maxs, down, PlayerClipFilter(mp.PlayerSoftCollision), player);
                 onRamp = tr.Fraction < 1f && tr.PlaneNormal.Z < 0.98f && mp.JumpSpeedCapMaxDisableOnRamps;
             }
             if (!onRamp)
@@ -1192,6 +1288,8 @@ public sealed class PlayerPhysics : IPlayerPhysics
         Vector3 vel = player.Velocity;
         vel.Z += mjumpheight;
         player.Velocity = vel;
+        if (!input.Predicted && !doublejump && player.WaterLevel < WaterLevelSwimming && player.LadderEntity is null)
+            player.PhysicsOrdinaryJumpCount++;
 
         // QC plays the jump grunt under #ifdef SVQC (common/physics/player.qc:491-495) — the authoritative
         // server tick only, GATED on autocvar_g_jump_grunt (stock 0 = SILENT). Suppress it on CLIENT-SIDE
@@ -1213,6 +1311,7 @@ public sealed class PlayerPhysics : IPlayerPhysics
         player.Flags &= ~EntFlags.OnGround;     // UNSET_ONGROUND
         player.OnSlick = false;                 // UNSET_ONSLICK
         player.GroundEntity = null;
+        player.GroundNormal = Vector3.Zero;
         player.Flags &= ~EntFlags.JumpReleased; // SET_JUMP_HELD
         _ = move;
         return (true, doublejump);
@@ -1222,22 +1321,23 @@ public sealed class PlayerPhysics : IPlayerPhysics
     /// QC <c>CheckWaterJump</c>: when swimming and facing a wall at waist height with open space at eye
     /// height, set FL_WATERJUMP and launch the player up + forward out of the water.
     /// </summary>
-    private static void CheckWaterJump(Entity player, IMovementInput input)
+    private static void CheckWaterJump(Entity player, IMovementInput input, bool softCollision)
     {
         QMath.AngleVectors(player.Angles == Vector3.Zero ? input.ViewAngles : player.Angles, out Vector3 forward, out _, out _);
         forward.Z = 0f;
         forward = QMath.Normalize(forward);
 
+        MoveFilter clip = PlayerClipFilter(softCollision);
         Vector3 start = player.Origin;
         start.Z += 8f;
         Vector3 end = start + forward * 24f;
-        TraceResult t = Api.Trace.Trace(start, Vector3.Zero, Vector3.Zero, end, MoveFilter.Normal, player);
+        TraceResult t = Api.Trace.Trace(start, Vector3.Zero, Vector3.Zero, end, clip, player);
         if (t.Fraction < 1f) // solid at waist
         {
             start.Z = start.Z + player.Maxs.Z - 8f;
             end = start + forward * 24f;
             player.MoveDir = t.PlaneNormal * -50f;
-            TraceResult t2 = Api.Trace.Trace(start, Vector3.Zero, Vector3.Zero, end, MoveFilter.Normal, player);
+            TraceResult t2 = Api.Trace.Trace(start, Vector3.Zero, Vector3.Zero, end, clip, player);
             if (t2.Fraction == 1f) // open at eye level
             {
                 player.Velocity = new Vector3(player.Velocity.X, player.Velocity.Y, 225f);
@@ -1269,10 +1369,17 @@ public sealed class PlayerPhysics : IPlayerPhysics
             return;
         }
 
+        if (!Api.Trace.HasLiquidBrushes)
+        {
+            player.WaterLevel = WaterLevelNone;
+            player.WaterType = (int)Contents.Empty;
+            return;
+        }
+
         Vector3 point = player.Origin;
         // feet
         point.Z = player.Origin.Z + player.Mins.Z + 1f;
-        int cont = Api.Trace.PointContents(point);
+        int cont = Api.Trace.PointLiquidContents(point);
         if ((cont & SuperContentsLiquidsMask) == 0)
         {
             player.WaterLevel = WaterLevelNone;
@@ -1285,12 +1392,12 @@ public sealed class PlayerPhysics : IPlayerPhysics
 
         // waist
         point.Z = player.Origin.Z + (player.Mins.Z + player.Maxs.Z) * 0.5f;
-        if ((Api.Trace.PointContents(point) & SuperContentsLiquidsMask) != 0)
+        if ((Api.Trace.PointLiquidContents(point) & SuperContentsLiquidsMask) != 0)
         {
             player.WaterLevel = WaterLevelSwimming;
             // eye / view
             point.Z = player.Origin.Z + player.ViewOfs.Z;
-            if ((Api.Trace.PointContents(point) & SuperContentsLiquidsMask) != 0)
+            if ((Api.Trace.PointLiquidContents(point) & SuperContentsLiquidsMask) != 0)
                 player.WaterLevel = WaterLevelSubmerged;
         }
     }
@@ -1300,6 +1407,11 @@ public sealed class PlayerPhysics : IPlayerPhysics
     {
         if ((player.Flags & EntFlags.OnGround) == 0)
             return;
+        if (!Api.Trace.HasSlickSurfaces)
+        {
+            player.OnSlick = false;
+            return;
+        }
         Vector3 down = player.Origin - new Vector3(0f, 0f, 1f);
         TraceResult tr = Api.Trace.Trace(player.Origin, player.Mins, player.Maxs, down, MoveFilter.NoMonsters, player);
         player.OnSlick = (tr.DpHitQ3SurfaceFlags & Q3SurfaceFlagSlick) != 0;
@@ -1330,8 +1442,7 @@ public sealed class PlayerPhysics : IPlayerPhysics
         // have_hook: a grappling hook held in ANY weapon slot forces standing (so a hooked player isn't stuck
         // ducked). QC loops weaponentities[slot] and checks .hook; the port stores the hook on the per-slot
         // WeaponSlotState, so walk the populated slots.
-        bool haveHook = false;
-        player.ForEachWeaponSlot(s => { if (s.Hook is not null) haveHook = true; });
+        bool haveHook = player.HasActiveHook();
 
         if (haveHook)
             doCrouch = false;
@@ -1341,9 +1452,12 @@ public sealed class PlayerPhysics : IPlayerPhysics
             doCrouch = false;
 
         // EV_PlayerCanCrouch mutator hook (bloodloss forces crouch below its threshold).
-        var cc = new MutatorHooks.PlayerCanCrouchArgs(player, doCrouch);
-        MutatorHooks.PlayerCanCrouch.Call(ref cc);
-        doCrouch = cc.DoCrouch;
+        if (MutatorHooks.PlayerCanCrouch.Count > 0)
+        {
+            var cc = new MutatorHooks.PlayerCanCrouchArgs(player, doCrouch);
+            MutatorHooks.PlayerCanCrouch.Call(ref cc);
+            doCrouch = cc.DoCrouch;
+        }
 
         // QC PM_ClientMovement_UpdateStatus:206-208 — disable crouching on Q1BSP, which lacks a suitable
         // cliphull (the crouch hull would equal the standing hull). Base tests STAT(PL_CROUCH_MAX).z ==
@@ -1364,8 +1478,8 @@ public sealed class PlayerPhysics : IPlayerPhysics
         }
         else if (player.IsDucked)
         {
-            // only stand up if the standing hull isn't blocked
-            TraceResult tr = Api.Trace.Trace(player.Origin, mp.PlayerMins, mp.PlayerMaxs, player.Origin, MoveFilter.Normal, player);
+            // only stand up if the standing hull isn't blocked (a nearby player never blocks under softcollision)
+            TraceResult tr = Api.Trace.Trace(player.Origin, mp.PlayerMins, mp.PlayerMaxs, player.Origin, PlayerClipFilter(mp.PlayerSoftCollision), player);
             if (!tr.StartSolid)
             {
                 player.IsDucked = false;
@@ -1455,13 +1569,14 @@ public sealed class PlayerPhysics : IPlayerPhysics
         }
 
         // No free spot within MaxNudge — leave the player put; the slide-move will report it blocked.
-        Log.Trace($"[nudge] could NOT free stuck player at {origin} (mins {player.Mins}, maxs {player.Maxs})");
+        if (Log.WillTrace)
+            Log.Trace($"[nudge] could NOT free stuck player at {origin} (mins {player.Mins}, maxs {player.Maxs})");
     }
 
     /// <summary>True when the player's hull is embedded in solid at <paramref name="pos"/> (a zero-extent box
     /// trace there reports startsolid). Uses MOVE_NOMONSTERS so only the world / brush models count.</summary>
     private static bool IsStuckAt(Entity player, Vector3 pos)
-        => Api.Trace.Trace(pos, player.Mins, player.Maxs, pos, MoveFilter.NoMonsters, player).StartSolid;
+        => Api.Trace.TestBoxStartSolid(pos, player.Mins, player.Maxs, MoveFilter.NoMonsters, player);
 
     // ===============================================================================================
     //  WalkMove / FlyMove — SV_WalkMove + SV_FlyMove slide-and-step (movetypes.qc / walk.qc)
@@ -1493,18 +1608,22 @@ public sealed class PlayerPhysics : IPlayerPhysics
         {
             Vector3 up = player.Origin + new Vector3(0f, 0f, 1f);
             Vector3 down = player.Origin - new Vector3(0f, 0f, 1f);
-            TraceResult tr = Api.Trace.Trace(up, player.Mins, player.Maxs, down, MoveFilter.Normal, player);
+            TraceResult tr = Api.Trace.Trace(up, player.Mins, player.Maxs, down, PlayerClipFilter(mp.PlayerSoftCollision), player);
             if (tr.Fraction < 1f && tr.PlaneNormal.Z > OnGroundNormalZ)
             {
                 clip |= 1;
                 player.GroundEntity = tr.Ent;
+                player.GroundNormal = tr.PlaneNormal;
             }
         }
 
         // if the move did not hit the ground at any point, we're not on ground (walk.qc:57-58 — clear-only;
         // Base's `else` arm there is the dead sv_wallclip pm_time branch, not a SET_ONGROUND).
         if ((clip & 1) == 0)
+        {
             player.Flags &= ~EntFlags.OnGround;
+            player.GroundNormal = Vector3.Zero;
+        }
 
         if ((clip & 8) != 0) // teleport
             return;
@@ -1524,6 +1643,7 @@ public sealed class PlayerPhysics : IPlayerPhysics
         Vector3 originalVelocity = player.Velocity;
         EntFlags originalFlags = player.Flags;
         Entity? originalGround = player.GroundEntity;
+        Vector3 originalGroundNormal = player.GroundNormal;
 
         bool blockedStep = (clip & 2) != 0;
         if (blockedStep)
@@ -1541,12 +1661,12 @@ public sealed class PlayerPhysics : IPlayerPhysics
             player.Velocity = startVelocity;
 
             Vector3 upmove = new(0f, 0f, mp.StepHeight);
-            if (!PushEntity(player, upmove, out _))
+            if (!PushEntity(player, upmove, mp.PlayerSoftCollision, predicted, out _))
                 return; // teleported on the up-step
 
             // move forward with z velocity zeroed, then restore it
             player.Velocity = new Vector3(player.Velocity.X, player.Velocity.Y, 0f);
-            int clip2 = FlyMove(player, mp, dt, applyGravity, 0f, out stepNormal, out _);
+            int clip2 = FlyMove(player, mp, dt, applyGravity, 0f, out stepNormal, out _, zones: null, predicted: predicted);
             player.Velocity = new Vector3(player.Velocity.X, player.Velocity.Y, player.Velocity.Z + startVelocity.Z);
             if ((clip2 & 8) != 0)
                 return; // teleported on the forward move
@@ -1560,6 +1680,7 @@ public sealed class PlayerPhysics : IPlayerPhysics
                 player.Velocity = originalVelocity;
                 player.Flags = originalFlags;
                 player.GroundEntity = originalGround;
+                player.GroundNormal = originalGroundNormal;
                 return;
             }
 
@@ -1594,7 +1715,7 @@ public sealed class PlayerPhysics : IPlayerPhysics
         }
 
         Vector3 downmove = new(0f, 0f, -mp.StepHeight + startVelocity.Z * dt);
-        if (!PushEntity(player, downmove, out TraceResult dtr))
+        if (!PushEntity(player, downmove, mp.PlayerSoftCollision, predicted, out TraceResult dtr))
             return; // teleported on the down-step
 
         if (dtr.Fraction < 1f && dtr.PlaneNormal.Z > OnGroundNormalZ)
@@ -1603,6 +1724,7 @@ public sealed class PlayerPhysics : IPlayerPhysics
             {
                 player.Flags |= EntFlags.OnGround;
                 player.GroundEntity = dtr.Ent;
+                player.GroundNormal = dtr.PlaneNormal;
             }
         }
         else
@@ -1612,6 +1734,7 @@ public sealed class PlayerPhysics : IPlayerPhysics
             player.Velocity = originalVelocity;
             player.Flags = originalFlags;
             player.GroundEntity = originalGround;
+            player.GroundNormal = originalGroundNormal;
         }
     }
 
@@ -1714,7 +1837,7 @@ public sealed class PlayerPhysics : IPlayerPhysics
 
             Vector3 push = player.Velocity * timeLeft + slideOffset;
             slideOffset = Vector3.Zero;
-            if (!PushEntity(player, push, out TraceResult trace))
+            if (!PushEntity(player, push, mp.PlayerSoftCollision, predicted, out TraceResult trace))
             {
                 blockedflag |= 8; // teleported by a touch
                 break;
@@ -1769,6 +1892,7 @@ public sealed class PlayerPhysics : IPlayerPhysics
                     blockedflag |= 1;
                     player.Flags |= EntFlags.OnGround;
                     player.GroundEntity = trace.Ent;
+                    player.GroundNormal = myPlaneNormal;
                 }
             }
             else if (stepheight != 0f)
@@ -1778,13 +1902,23 @@ public sealed class PlayerPhysics : IPlayerPhysics
                 Vector3 steppush = new(0f, 0f, stepheight);
                 push = player.Velocity * timeLeft;
 
-                if (!PushEntity(player, steppush, out _)) { blockedflag |= 8; break; }
-                if (!PushEntity(player, push, out TraceResult fwd)) { blockedflag |= 8; break; }
+                if (!PushEntity(player, steppush, mp.PlayerSoftCollision, predicted, out _)) { blockedflag |= 8; break; }
+                if (!PushEntity(player, push, mp.PlayerSoftCollision, predicted, out TraceResult fwd)) { blockedflag |= 8; break; }
                 float trace2Fraction = fwd.Fraction;
                 steppush = new Vector3(0f, 0f, org.Z - player.Origin.Z);
-                if (!PushEntity(player, steppush, out _)) { blockedflag |= 8; break; }
+                if (!PushEntity(player, steppush, mp.PlayerSoftCollision, predicted, out TraceResult down)) { blockedflag |= 8; break; }
 
-                if (player.Origin.X - org.X != 0f || player.Origin.Y - org.Y != 0f)
+                // Reject an in-loop step-up that leaves the hull perched ABOVE org.Z on an unwalkable steep
+                // surface (e.g., curved wall-mounted pipes/bevels whose equator was hit at normal.Z==0, where
+                // lifting +stepheight lets the hull advance slightly into a 60° shoulder and step-down catches
+                // immediately at fraction=0 — otherwise the player teleports +31u upward onto a steep wall).
+                // Walkable steps (down.PlaneNormal.Z > OnGroundNormalZ) and clear drops back to org.Z
+                // (down.Fraction == 1) remain unaffected, matching WalkMove's classic step-down ground guard.
+                bool landedOnSteep = player.Origin.Z > org.Z + 0.03125f
+                    && down.Fraction < 1f
+                    && down.PlaneNormal.Z <= OnGroundNormalZ;
+
+                if (!landedOnSteep && (player.Origin.X - org.X != 0f || player.Origin.Y - org.Y != 0f))
                 {
                     timeLeft *= 1f - trace2Fraction;
                     numplanes = 0;
@@ -1871,14 +2005,15 @@ public sealed class PlayerPhysics : IPlayerPhysics
 
     /// <summary>
     /// SV_PushEntity: sweep the player's hull along <paramref name="push"/> via <see cref="Api.Trace"/>,
-    /// move to the trace endpoint, dispatch the blocking touch, and report the trace. Returns false only
-    /// when a touch teleported the player (modelled via <see cref="Entity.TeleportTime"/> bumping).
+    /// move to the trace endpoint, dispatch the blocking touch (server-authoritative only, never when
+    /// <paramref name="predicted"/> is true), and report the trace. Returns false only when a touch
+    /// teleported the player (modelled via <see cref="Entity.TeleportTime"/> bumping).
     /// </summary>
-    private static bool PushEntity(Entity player, Vector3 push, out TraceResult trace)
+    private static bool PushEntity(Entity player, Vector3 push, bool softCollision, bool predicted, out TraceResult trace)
     {
         Vector3 start = player.Origin;
         Vector3 end = start + push;
-        trace = Api.Trace.Trace(start, player.Mins, player.Maxs, end, MoveFilter.Normal, player);
+        trace = Api.Trace.Trace(start, player.Mins, player.Maxs, end, PlayerClipFilter(softCollision), player);
 
         if (trace.StartSolid)
         {
@@ -1896,7 +2031,10 @@ public sealed class PlayerPhysics : IPlayerPhysics
         player.Origin = trace.EndPos;
 
         // SV_Impact: fire the blocking entity's touch (and the player's), as the slide-move expects.
-        if (trace.Ent is { } hit && !hit.IsFreed)
+        // Authoritative simulation only (!predicted): client prediction replays and speculative verifier
+        // rollouts must never invoke live entity Touch callbacks (e.g. detonating projectiles or triggering
+        // doors/buttons in the live world).
+        if (!predicted && trace.Ent is { } hit && !hit.IsFreed)
         {
             if (player.Touch is { } pt && player.Solid != Solid.Not)
                 pt(player, hit);
@@ -1936,16 +2074,23 @@ public sealed class PlayerPhysics : IPlayerPhysics
     private static float ApplyEntGravity(Entity player, in MovementParameters mp)
         => (player.Gravity != 0f ? player.Gravity : 1f) * mp.Gravity;
 
-    private static void UnsetOnGround(Entity player) => player.Flags &= ~EntFlags.OnGround;
+    private static void UnsetOnGround(Entity player)
+    {
+        player.Flags &= ~EntFlags.OnGround;
+        player.GroundNormal = Vector3.Zero;
+    }
 
     private static bool IsJumpHeld(Entity player) => (player.Flags & EntFlags.JumpReleased) == 0;
     private static bool WasOnSlick(Entity player) => player.OnSlick; // FL_ONSLICK tracked as a bool
 
-    /// <summary>QC PHYS_FROZEN(this): the gametype freeze stat OR the STATUSEFFECT_Frozen effect.</summary>
-    private static bool IsFrozen(Entity player)
+    /// <summary>QC PHYS_FROZEN(this): the gametype freeze stat OR the STATUSEFFECT_Frozen effect.
+    /// (internal: <see cref="PlayerSeparation"/> keeps frozen statues immobile in the push-apart pass.)</summary>
+    internal static bool IsFrozen(Entity player)
     {
         if (player.FrozenStat != 0)
             return true;
+        if (!player.HasStatusEffectStore)
+            return false;
         var f = Gameplay.StatusEffectsCatalog.Frozen;
         return f is not null && Gameplay.StatusEffectsCatalog.Has(player, f);
     }
@@ -1990,7 +2135,7 @@ public sealed class PlayerPhysics : IPlayerPhysics
 
     private static void UpdateMovementSounds(Entity player, in MovementParameters mp, bool predicted, float priorLastGroundTime)
     {
-        if (Api.Services is null)
+        if (SuppressMovementSounds || Api.Services is null)
             return;
         // QC plays footsteps/landing only under #ifdef SVQC — the authoritative server tick. Suppress them on
         // client-side prediction (and its reconciliation replays) so a predicted landing doesn't double up with
@@ -2013,7 +2158,7 @@ public sealed class PlayerPhysics : IPlayerPhysics
             CheckHitground(player);
             Footsteps(player, mp, priorLastGroundTime);
         }
-        else if (IsFlying(player))
+        else if (IsFlying(player, mp.PlayerSoftCollision))
         {
             player.WasFlying = true;
         }
@@ -2035,12 +2180,11 @@ public sealed class PlayerPhysics : IPlayerPhysics
         // same field UpdateCrouch's have_hook reads), so walk the populated slots like the QC loop.
         if (player.LadderEntity is not null)
             return;
-        bool haveHook = false;
-        player.ForEachWeaponSlot(s => { if (s.Hook is not null) haveHook = true; });
-        if (haveHook)
+        if (player.HasActiveHook())
             return;
         // QC nextstep = time + 0.3 + random()*0.1: jittered suppression window after landing.
-        player.LastFootstepTime = Now() + FootstepIntervalBase + FootstepJitter();
+        float now = Now();
+        player.LastFootstepTime = now + FootstepIntervalBase + FootstepJitter(player, now);
         if (TraceSteps(player, out bool metal))
         {
             float vol = player.IsDucked ? SoundLevels.VolMuffled : SoundLevels.VolBase;
@@ -2075,15 +2219,23 @@ public sealed class PlayerPhysics : IPlayerPhysics
         // (a FUTURE time). The second disjunct re-arms a clock that jumped far backwards (round reset / new map).
         if (!(now > player.LastFootstepTime || now < player.LastFootstepTime - 10f))
             return;
-        // QC nextstep = time + 0.3 + random()*0.1 (jittered cadence; audio-only, server-local RNG).
-        player.LastFootstepTime = now + FootstepIntervalBase + FootstepJitter();
+        // QC nextstep = time + 0.3 + random()*0.1 (jittered cadence; deterministic per entity/tick without advancing Prandom).
+        player.LastFootstepTime = now + FootstepIntervalBase + FootstepJitter(player, now);
         if (TraceSteps(player, out bool metal))
             PlayMovementSound(player, metal ? "STEP_METAL" : "STEP", SoundLevels.VolBase);
     }
 
-    /// <summary>QC <c>random() * 0.1</c> footstep-cadence jitter — cosmetic, server-only, so drawn from a
-    /// dedicated RNG that does NOT advance the shared deterministic <see cref="Prandom"/> stream.</summary>
-    private static float FootstepJitter() => (float)FootstepJitterRng.NextDouble() * FootstepIntervalJitter;
+    /// <summary>QC <c>random() * 0.1</c> footstep-cadence jitter — cosmetic, server-only, deterministic hash of
+    /// entity index and simulation time so it neither advances <see cref="Prandom"/> nor introduces run-to-run
+    /// divergence in when footstep sound variants draw from <see cref="Prandom"/>.</summary>
+    private static float FootstepJitter(Entity player, float now)
+    {
+        ulong x = ((ulong)(uint)player.Index << 32) ^ (uint)System.BitConverter.SingleToInt32Bits(now);
+        x = (x + 0x9E3779B97F4A7C15UL) * 0xBF58476D1CE4E5B9UL;
+        x = (x ^ (x >> 30)) * 0x94D049BB133111EBUL;
+        x ^= x >> 31;
+        return ((uint)(x >> 40) * (1.0f / 16777216.0f)) * FootstepIntervalJitter;
+    }
 
     /// <summary>Downward step-surface probe (QC <c>tracebox origin → origin-'0 0 1'</c>): false when the surface
     /// is NOSTEPS (play nothing); otherwise reports via <paramref name="metal"/> whether it is a METALSTEPS surface.</summary>
@@ -2110,14 +2262,14 @@ public sealed class PlayerPhysics : IPlayerPhysics
     /// directly below. Latches <see cref="Entity.WasFlying"/> so the landing sound fires only after a genuine
     /// fall. Distinct from the EV_IsFlying mutator hook (<see cref="CallIsFlying"/>), which forces the fly
     /// movement branch.</summary>
-    private static bool IsFlying(Entity player)
+    private static bool IsFlying(Entity player, bool softCollision)
     {
         if (player.OnGround)
             return false;
         if (player.WaterLevel >= WaterLevelSwimming)
             return false;
         Vector3 end = player.Origin - new Vector3(0f, 0f, 24f);
-        TraceResult tr = Api.Trace.Trace(player.Origin, player.Mins, player.Maxs, end, MoveFilter.Normal, player);
+        TraceResult tr = Api.Trace.Trace(player.Origin, player.Mins, player.Maxs, end, PlayerClipFilter(softCollision), player);
         return tr.Fraction >= 1f;
     }
 

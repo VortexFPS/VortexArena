@@ -86,8 +86,8 @@ plain fog, also with `r_weather 0` or `r_weather_force`. It is off by default an
 | `r_weather` | What is drawn |
 |---|---|
 | 0 | Nothing, except plain fog on a server that requires it. The sky stays. |
-| 1 | Clouds, plain fog and up to 3,000 pieces of rain or snow. No puddles, no snow on the ground. |
-| 2 | Adds wet ground, puddles that mirror the sky and the outlines of walls, ripples, snow cover, splashes and up to 13,000 pieces. |
+| 1 | Clouds, plain fog and up to 3,000 pieces of rain or snow, which slant with the wind and stop at walls. No puddles, no snow on the ground, no footprints. |
+| 2 | Adds wet ground, puddles that mirror the sky and the outlines of walls, ripples, snow cover, footprints, dry ground behind walls in wind, splashes and up to 13,000 pieces. |
 | 3 | Puddles mirror everything in view. Ground fog drifts in banks. Up to 30,000 pieces. |
 
 What the weather adds to the graphics card's time for one frame, measured on an RTX 3080 at 2560×1440 in one outdoor
@@ -98,6 +98,10 @@ spot of the map `trident`:
 | Downpour | under 0.05 ms | 0.4 ms | 1.0 ms |
 | Snow | under 0.05 ms | 0.2 ms | 0.5 ms |
 | Blizzard with fog | 0.2 ms | 0.3 ms | 1.2 ms |
+
+The table is from before slanted rain and footprints. Drawn alone at 1920×1080 on the same card, outside the game, the
+ground takes about 0.1 ms more than before in calm weather and 0.3 to 0.5 ms more in strong wind, because each pixel
+looks back along the path of the rain. A thousand footprints take about 0.04 ms.
 
 A slower card takes longer in proportion. To measure on another computer, use `r_frametimes 5 <file>` with the frame
 limit and vsync off.
@@ -116,15 +120,41 @@ Both settings are also in the menu under Settings, Effects, and the quality pres
 
 ## How it works
 
-**Sky.** `SkyBaker` runs the generator (`game/atmosphere/shaders/sky_*.glsl.inc`) once as a compute shader and stores
-the result as a cube of pictures. While you play, the sky costs a few texture reads. The parts that move are drawn
-live: drifting clouds, twinkling stars, the sun's disc, and lightning. A finished sky is kept in the user folder
-`skycache/`, so it is made once per computer. Until then, a small version that ships with the game is shown. At
-`r_sky_quality 1` the small version is all there is, and the computer does no work for a preset. `SkyCube` hands a
-finished sky to the graphics card one side per frame, because all of it at once would hold up the game.
+**Sky.** `SkyBaker` runs the generator (`game/atmosphere/shaders/sky_*.glsl.inc`) on a background thread.
+It takes nine samples per terrain pixel on shipped, Medium and High skies. Other bakes, including the
+quick custom preview, take four samples. The game filters the landscape across each screen pixel when
+the picture is larger than the view. Drifting clouds, twinkling stars, the sun's disc and lightning stay live.
+
+| Sky quality | Landscape face | Cloud face | Terrain grid |
+| --- | ---: | ---: | ---: |
+| Shipped terrain, also used on Low | 1536² | 640² | 6144 × 3072 |
+| Other shipped presets, also used on Low | 1024² | 640² | — |
+| Custom preview, also used on Low | 768² | 384² | 4096 × 2048 |
+| Medium | 2048² | 1280² | 6144 × 3072 |
+| High | 3072² | 1792² | 8192 × 4096 |
+
+**Forests.** On terrain, **Forest** controls the extent and density of groves. **Plant cover** must be
+above zero. Elevation, slope, shorelines and the snow line affect where trees can take root.
+The **Growing forest** stage builds a temporary 16 MiB lookup table of tree positions, heights and species.
+The landscape stage traces trunks, individual layers of branches and shadows out to about 2.9 km.
+Beyond that, it shades stands of trees together. Trees are part of the finished sky and cost no
+additional geometry during play.
+
+The editor shows the **Sky** stage and elapsed time below the toolbar. Percentages measure tiles completed
+in the named stage. A change replaces pending work. After a brief pause, Medium and High refine the preview.
+Low loads an unchanged preset straight from disk without generating a new sky. Higher settings take longer
+to generate and use more graphics memory. `SkyCube` assembles one side per frame during upload.
+
+Finished detailed skies are stored losslessly in the user's `skycache/` folder. The cache retains up to
+24 recent `.sky` files within a 1 GiB budget. Changing the generator version invalidates previous pictures.
 
 **Shelter.** `SkyExposure` looks down on the map's collision brushes and stores the height of the topmost surface for
-each place. Everything asks that picture whether it is outdoors. This is why rain stops at a roof.
+each place. Everything asks that picture whether it is outdoors. This is why rain stops at a roof. A second picture
+holds the underside of the roof and the floor below it, and marks open water, slime and lava, where no puddle or snow lies.
+
+**Wind and walls.** Rain that slants is followed back towards the wind (`RainReach`): a wall or roof on that path keeps
+the place dry, with a soft edge, and rain reaches a little way in under an eave or through a door. Drops, splashes and
+wet ground all use it. Without wind only the place's own column counts.
 
 **Light.** `SkyLighting` works out the lamps and the sky dome from the sky's settings alone, without its pictures, so a
 server or a build machine without a graphics card gets the same result. `SkyBake` hands them to the bakes.
@@ -133,10 +163,18 @@ server or a build machine without a graphics card gets the same result. `SkyBake
 simulated and nothing is sent to the graphics card per frame.
 
 **Ground.** One pass over the screen finds where each pixel lies in the map and adds water or snow. No map material has
-to know about it.
+to know about it. Several layers of noise and the hollows of the map decide where puddles lie, so their shores are
+irregular, with damp ground around them and a shallow rim. In rain they swell and shrink slowly, and not all at the same
+time, and gusts ruffle them. They never leave their hollows.
+
+**Footprints.** Players leave prints where a boot comes down: soles pressed into snow, dark ones in ash and on wet
+ground, rings in a puddle. The next few steps out of a puddle are wet, also indoors. Falling snow fills prints, rain
+washes them away, and the oldest go first when there are too many. Doors and lifts take no prints. Players who are nearly
+invisible leave none, and neither do others whose model has no procedural legs. `WeatherGround.At` tells the game what
+lies on the ground at a place. It uses the shaders' formulas, so change both together.
 
 **Code.** Data and presets: `src/VortexArena.Common/Atmosphere/`. Drawing and the editor panel: `game/atmosphere/`.
-Tests: `AtmosphereTests`.
+Tests: `AtmosphereTests`, `WeatherGroundTests` and `FootprintTests`.
 
 ## Add or change a preset
 
@@ -147,11 +185,12 @@ sliders from the same list.
 ### Making the shipped pictures
 
 After a change to a sky preset or to the generator, make its pictures again. For a change to the generator, first raise
-`SkyKey.Version`. This needs a Debug build and a graphics card:
+`SkyKey.Version`. For changes confined to terrain, raise `SkyKey.TerrainVersion` and pass `terrain=1` to
+update just those presets. This needs a Debug build and a graphics card.
 
 ```bash
 godot --path . res://game/atmosphere/AtmosphereReview.tscn -- out=$PWD/data/core.pk3dir/gfx/atmosphere ship=1 alpine_ring fjord
 ```
 
-Name presets or categories, or nothing for all of them. A preset takes up to 25 seconds. The test
+Name presets or categories, or nothing for all of them. The first sky using a shader can take longer to compile. The test
 `Shipped_pictures_match_the_presets` lists the ones that are out of date.

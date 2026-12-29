@@ -31,10 +31,15 @@ public static class ClientSettings
         // store at boot, so they're visible/bindable in the menu and console before a match's overlay registers
         // them. Idempotent — keeps any value the user's config already set.
         Client.VignetteOverlay.RegisterDefaults(MenuState.Cvars);
+        Client.PostProcessOverlay.RegisterDefaults(MenuState.Cvars); // hud_postprocessing*, hud_powerup, r_drawviewmodel, cl_viewmodel_scale
+        Hud.DamageIndicatorPanel.RegisterDefaults(MenuState.Cvars);  // hud_damage_indicator, hud_damage_indicator_alpha
+        VortexArena.Engine.Rendering.DamageEdgeSettings.RegisterDefaults(MenuState.Cvars); // hud_damage_edge_*
         Client.ReticleOverlay.RegisterDefaults(MenuState.Cvars); // zoom scope reticle (cl_reticle*)
         Client.FrameProfiler.RegisterDefaults(MenuState.Cvars);
+        VortexArena.Net.NetLagCvars.RegisterDefaults(MenuState.Cvars);
         Net.DemoFiles.RegisterDefaults(MenuState.Cvars);            // cl_autodemo, cl_autodemo_keep
-        Client.ScreenshotService.RegisterDefaults(MenuState.Cvars); // scr_screenshot_* (the F12 screenshot command)
+        Client.ScreenshotService.RegisterDefaults(MenuState.Cvars); // scr_screenshot_*, screenshotcomments
+        WireNetLagAliasSync(MenuState.Cvars);
 
         // HUD skin + per-panel layout/behaviour cvar defaults (luma), so the menu HUD dialogs and the console
         // can see/drive them and panels read the luma defaults until a config overrides them.
@@ -47,9 +52,48 @@ public static class ClientSettings
             "Toggle relocation near teammates when the server uses per-client spawn preferences.");
         RegisterParticleDefaults(MenuState.Cvars);
         RegisterGamepadDefaults(MenuState.Cvars);
+        RegisterChaseCameraDefaults(MenuState.Cvars);
+        RegisterKillCamDefaults(MenuState.Cvars);
+        RegisterLobbyCamDefaults(MenuState.Cvars);
+        MenuState.Cvars.Register(VortexArena.Legacy.Presentation.LegacyPostProcess.DamageBlurCvar, "0", CvarFlags.Save,
+            "blur the screen when hurt, on stock Xonotic servers only: the radius in pixels of a full hit (0 = off; also needs hud_postprocessing_maxbluralpha above 0)");
+        KeybindPresets.RegisterDefaults(MenuState.Cvars);
+        WeaponWheelCvars.RegisterDefaults(MenuState.Cvars);
         Client.AdaptiveQuality.RegisterDefaults(MenuState.Cvars);
         ApplyTextureCompression();
     }
+
+    /// <summary>The third-person camera (read by <see cref="Client.ChaseCamera"/> and the crosshair) and one's own shadow.</summary>
+    private static void RegisterChaseCameraDefaults(CvarService c)
+    {
+        const CvarFlags save = CvarFlags.Save;
+        c.Register("chase_active", "0", save, "third-person view: 0 looks through your character's eyes, 1 shows your character from behind");
+        c.Register(VortexArena.Legacy.LegacyPlayerCvars.LegacyChaseActive, "0", save, "third-person view on legacy Xonotic servers: 0 looks through your character's eyes, 1 shows your character from behind");
+        c.Register("chase_back", "48", save, "how far behind you the third-person camera is, in game units (20 to 160 is useful)");
+        c.Register("chase_up", "24", save, "how far above your eyes the third-person camera is, in game units (-10 to 80 is useful)");
+        c.Register("chase_right", "18", save, "how far to the side of you the third-person camera is, in game units; 0 is straight behind, as in Xonotic");
+        c.Register("chase_shoulder", "1", save, "the shoulder the third-person camera looks over: 1 is the right one, -1 the left one (see chase_shoulder_swap)");
+        c.Register("chase_transition_speed", "10", save, "how fast the camera glides between first and third person; higher is faster, 0 switches at once as in Xonotic");
+        c.Register("chase_smooth", "1", save, "the third-person camera eases back out after a wall has pushed it in, and follows steps and jumps gently; turning is never delayed");
+        c.Register("chase_dynamic_fov", "1", save, "the third-person camera falls back and widens a little at high speed");
+        c.Register("chase_zoom_pullin", "1", save, "zooming moves the third-person camera closer over the shoulder");
+        c.Register("chase_zoom_firstperson", "0", save, "zooming switches from third to first person for as long as it lasts");
+        c.Register("chase_aim_converge", "1", save, "in third person, shots go to the point under the crosshair in the middle of the screen; 0 moves the crosshair to where the shot goes instead, as in Xonotic");
+        c.Register("chase_muzzle_indicator", "1", save, "in third person, move the crosshair to where a wall you can see past would stop your shot (needs chase_aim_converge)");
+        c.Register("chase_smart_fade", "1", save, "in third person, fade your character to crosshair_chase_playeralpha when a wall pushes the camera against it");
+        c.Register("r_drawexteriormodel", "0", save, "your own body in first person: 0 is not there, 1 throws a shadow, 2 is drawn in full (it will cover part of the view)");
+    }
+
+    /// <summary>The camera of a player who was just killed (read by <c>NetGame.KillerCam</c>).</summary>
+    internal static void RegisterKillCamDefaults(ICvarService c)
+    {
+        c.Register("cl_killcam", "1", CvarFlags.Save, "after another player kills you, turn the view to them, light their outline through walls and show their name");
+        c.Register("cl_killcam_highlight", "4", CvarFlags.Save, "how many seconds the outline of the player who killed you can be seen at most; 0 is no outline");
+    }
+
+    /// <summary>The scenic view of a player who has not joined (read by <c>NetGame.LobbyCam</c>).</summary>
+    internal static void RegisterLobbyCamDefaults(ICvarService c) =>
+        c.Register("cl_lobby_cam_interval", "14", CvarFlags.Save, "while you have not joined and watch nobody, seconds until the view changes to another of the map's cameras; 0 stays on one");
 
     /// <summary>The gamepad (read by <see cref="GamepadSettings"/>) and which key hints to show.</summary>
     private static void RegisterGamepadDefaults(CvarService c)
@@ -219,7 +263,33 @@ public static class ClientSettings
         c.Register("showping", "0", save);
         c.Register("showposition", "0", save);
         // An engine cvar in DarkPlaces, so the shipped config only assigns it, which does not create one here.
-        c.Register("_cl_playermodel", "models/player/erebus.iqm", save);
+        c.Register("_cl_playermodel", VortexArena.Common.Gameplay.ForgeModels.Default, save);
+        c.Register(VortexArena.Legacy.LegacyPlayerCvars.LegacyModel, "models/player/erebus.iqm", save,
+            "player model on servers running the original Xonotic, used there while your own model is a Player Forge character");
+        c.Register(VortexArena.Legacy.LegacyPlayerCvars.LegacySkin, "0", save,
+            "skin of _cl_legacy_playermodel");
+        c.Register(VortexArena.Common.Gameplay.PlayerCosmetics.HatCvar, VortexArena.Common.Gameplay.PlayerCosmetics.None, save,
+            "hat worn over your player model, by name; \"none\" = bare head");
+        c.Register(VortexArena.Common.Gameplay.PlayerCosmetics.CapeCvar, VortexArena.Common.Gameplay.PlayerCosmetics.None, save,
+            "cape worn over your player model, by name; \"none\" = no cape");
+        c.Register(VortexArena.Common.Gameplay.PlayerCosmetics.ShowCvar, "1", save,
+            "draw the hats and capes players wear; 0 = hide everybody's, yours included");
+        // Other players. Unset, these leave the older cl_forceplayermodels, cl_forceplayercolors and
+        // cl_forceuniqueplayercolors in charge.
+        c.Register("cl_forceenemy_model", "", save,
+            "model all enemies are drawn with; \"\" = their own, \"highvis\" = the high-visibility character, \"mine\" = your model, or a path such as \"models/player/forge/vesper.iqm\"");
+        c.Register("cl_forceteam_model", "", save,
+            "model all teammates are drawn with; the same values as cl_forceenemy_model");
+        c.Register("cl_forceenemy_color_mode", "0", save,
+            "colors of enemies; \"0\" = their team's or their own, \"1\" = always their team's, \"2\" = cl_forceenemy_color, also in team games, \"3\" = a different one for each enemy");
+        c.Register("cl_forceenemy_color", "#39ff14", save,
+            "color of enemies while cl_forceenemy_color_mode is 2, as #rrggbb");
+        c.Register("cl_forceteam_color_mode", "0", save,
+            "colors of teammates; \"0\" = the team's, \"1\" = those of each player's character, \"2\" = cl_forceteam_color");
+        c.Register("cl_forceteam_color", "#39bcff", save,
+            "color of teammates while cl_forceteam_color_mode is 2, as #rrggbb");
+        c.Register("cl_forceenemy_glow", "0", save,
+            "makes enemies glow and gives them a bright outline, from 0 (as they are) to 1");
         c.Register("cl_showfps", "0", save);
         c.Register("cl_showping", "0", save);
         c.Register("cl_showposition", "0", save);
@@ -247,6 +317,8 @@ public static class ClientSettings
             "opacity of console background gfx/conback3 relative to scr_conalpha; when 0, gfx/conback3 is not drawn");
         c.Register("scr_conbrightness", "1", save,
             "brightness of console background (0 = black, 1 = image)");
+        c.Register("scr_conlogo_alpha", "0.12", save,
+            "opacity of the Vortex Arena emblem behind the console text, relative to scr_conalpha; when 0, it is not drawn");
         c.Register("scr_conscroll_x", "0", save, "scroll speed of gfx/conback in x direction");
         c.Register("scr_conscroll_y", "0", save, "scroll speed of gfx/conback in y direction");
         c.Register("scr_conscroll2_x", "0", save, "scroll speed of gfx/conback2 in x direction");
@@ -254,10 +326,27 @@ public static class ClientSettings
         c.Register("scr_conscroll3_x", "0", save, "scroll speed of gfx/conback3 in x direction");
         c.Register("scr_conscroll3_y", "0", save, "scroll speed of gfx/conback3 in y direction");
         c.Register("con_textsize", "8", save, "console text size in virtual 2D pixels");
+        c.Register("con_autocomplete_drawer", "1", save,
+            "show a list of matching cvars and commands above the console input while typing; when 0, Tab prints " +
+            "the matches into the console instead");
+        c.Register("con_timestamps", "0", save,
+            "show when each console line arrived, in local time: 0 = off, 1 = seconds, 2 = milliseconds");
+        c.Register("con_inspector", "0", save,
+            "show live frame, network and cvar panels on the right side of the console");
+        c.Register("con_watchbar", "1", save,
+            "show the strip of pinned values and macro buttons above the console input; it takes no room while " +
+            "nothing is pinned");
+        c.Register(VortexArena.Engine.Console.ConsolePins.WatchesCvar, "", save,
+            "what the console's strip watches, separated by spaces (use the `pin` and `unpin` commands)");
+        c.Register(VortexArena.Engine.Console.ConsolePins.MacrosCvar, "", save,
+            "the macro buttons on the console's strip (use the `macro` and `unmacro` commands)");
         c.Register("con_closeontoggleconsole", "1", save,
             "allows toggleconsole binds to close the console as well; when set to 2, this even works when not " +
             "at the start of the line in console input");
         c.Register("condump_stripcolors", "0", save, "strip color codes from console dumps");
+        c.Register("rcon_password", "", CvarFlags.Private, "password sent by the client `rcon` command (never saved or printed)");
+        c.Register("rcon_address", "", CvarFlags.None, "explicit host[:port] target for `rcon` (empty = currently connected server)");
+        c.Register("rcon_secure", "1", CvarFlags.None, "rcon authentication mode: 0 = plaintext (localhost), 1 = time HMAC-MD4, 2 = challenge HMAC-MD4");
         // The virtual 2D canvas DP measures con_textsize against (Xonotic ships 800x600). The console scales its
         // font by viewportHeight / vid_conheight, so a 10px con_textsize reads the same at every resolution.
         c.Register("vid_conwidth", "800", save, "virtual width of 2D graphics system");
@@ -352,10 +441,13 @@ public static class ClientSettings
         // why the browser keeps its favourites here rather than in a file of its own. Archived, so a bookmark
         // survives a restart the same way every other menu preference does.
         c.Register("net_slist_favorites", "", save);
+        c.Register(VortexArena.Game.Menu.Vortex.MigrationWizardPage.CheckedCvar, "0", save, "1 once the import from Xonotic has been offered at the first start, or there was no Xonotic to offer it for");
         // Listbox scroll easing (menu/item/listbox.qc AUTOCVARs — declared in QC, not in any shipped .cfg,
         // so they have to be registered here for the port's SmoothScroll/MenuListBox to read them).
         c.Register("menu_scroll_averaging_time", "0.16", save);
         c.Register("menu_scroll_averaging_time_pressed", "0.06", save);
+        c.Register(VortexArena.Common.Menu.EscapeInMatch.Cvar, VortexArena.Common.Menu.EscapeInMatch.QuickMenu, save,
+            "what Escape opens during a match: 0 = the quick menu over the match, 1 = the full main menu");
         // Local-player movement-prediction model (read live by NetGame). DEFAULT 1 = PATH A, the Base-faithful path:
         // predict the local player ONCE per RENDER frame at the real (clamped) frame dt — Xonotic Base's
         // Movetype_Physics_NoMatchTicrate — so the predicted origin lands at the exact render time and moves smoothly
@@ -545,6 +637,8 @@ public static class ClientSettings
         PlayerAccount.RegisterDefaults(c); // menu_account_server
         c.Register("cl_menu_stage_quality", "2", save,
             "the battle scene behind the menu: 0 still pictures (loads no map), 1 low, 2 medium, 3 high");
+        c.Register("menu_stage_keep_warm", "1", save,
+            "keep the menu's battle scene in memory during a match, so that it is there at once afterwards (about 500 MB of video memory); 0 frees it and loads it again");
         // Paint weapon PICKUPS with their weapon's registry color (a two-tone base/icon duotone) and dropped
         // loot with the DROPPER's player colors (default ON). Port-only cosmetic: `set cl_weapon_item_colors 0`
         // restores the stock untinted item look. Read per frame by the ClientWorld item pass.
@@ -560,6 +654,16 @@ public static class ClientSettings
         c.Register("cl_pose_cull", "1");
         c.Register("cl_player_locomotion_blend", "0.11", CvarFlags.None,
             "Seconds to blend player movement changes (0 to 0.3). Weapon actions keep their shorter transition.");
+        c.Register("cl_player_procedural_motion", "1", CvarFlags.None,
+            "Work out the steps and the body movement of players from how they move, with each boot planted on the ground under it. 0 plays the model's own walk, run and jump animations.");
+        c.Register("cl_ragdoll", "1", CvarFlags.Save,
+            "Dead players fall as jointed bodies that collide with the map (1), or play their death animation (0).");
+        c.Register("cl_ragdoll_max", "8", CvarFlags.Save,
+            "How many dead players may be falling at once. Whoever dies beyond that plays the death animation; bodies that lie still do not count.");
+        c.Register("cl_gore", "1", CvarFlags.Save,
+            "Players burst into their own limbs with guts and bones, and wounds spray blood away from the shot (1), or as in Xonotic (0). cl_gentle, cl_nogibs and cl_particles_blood apply to both.");
+        c.Register("cl_player_weapon_scale", "0.75", CvarFlags.None,
+            "Size of the weapons other players are seen holding (0.4 to 1.5). 1 is the size of the original models. Your own first-person weapon stays as it is.");
         // (perf 2026-11-19) The HUD's redraw cap - see HudManager.RedrawIntervalTicks.
         c.Register("hud_redraw_maxfps", "0", CvarFlags.None,
             "how often a HUD panel may be redrawn per second when the game renders faster than that: 0 follows the display's refresh rate, a negative value redraws every frame; the crosshair is never capped");
@@ -596,6 +700,40 @@ public static class ClientSettings
         c.Register("net_sim_latency", "0");
         c.Register("net_sim_jitter", "0");
         c.Register("net_sim_loss", "0");
+        // Motion-timeline CSV diagnostic (default-off; NOT archived). Registered at boot so Developer Settings and
+        // console search can inspect/toggle it before a match starts.
+        c.Register("cl_motion_trace", "0", CvarFlags.None,
+            "write a per-frame motion-timeline CSV for smoothness/wobble diagnostics");
+        c.Register("shownetgraph", "0", save,
+            "show a graph of packet sizes and network timing");
+    }
+
+    private static bool s_netLagAliasHooked;
+    private static bool s_syncingNetLagAlias;
+
+    /// <summary>Keep <c>net_fakelag</c> and its DarkPlaces alias <c>cl_netlocalping</c> mirrored both ways.</summary>
+    private static void WireNetLagAliasSync(CvarService cvars)
+    {
+        if (s_netLagAliasHooked || cvars is null)
+            return;
+        s_netLagAliasHooked = true;
+        cvars.Changed += name =>
+        {
+            if (s_syncingNetLagAlias)
+                return;
+            if (name.Equals(VortexArena.Net.NetLagCvars.FakeLag, System.StringComparison.OrdinalIgnoreCase))
+            {
+                s_syncingNetLagAlias = true;
+                try { cvars.Set(VortexArena.Net.NetLagCvars.LocalPingAlias, cvars.GetString(VortexArena.Net.NetLagCvars.FakeLag)); }
+                finally { s_syncingNetLagAlias = false; }
+            }
+            else if (name.Equals(VortexArena.Net.NetLagCvars.LocalPingAlias, System.StringComparison.OrdinalIgnoreCase))
+            {
+                s_syncingNetLagAlias = true;
+                try { cvars.Set(VortexArena.Net.NetLagCvars.FakeLag, cvars.GetString(VortexArena.Net.NetLagCvars.LocalPingAlias)); }
+                finally { s_syncingNetLagAlias = false; }
+            }
+        };
     }
 
     /// <summary>
@@ -1056,6 +1194,10 @@ public static class ClientSettings
         // player can still pick 1 / 2 (mailbox: no tearing, the pre-07-06 default) / 3 from console or menu.
         c.Register("vid_vsync", "0", save);
         c.Register("vid_borderless", "0", save);
+        c.Register("r_viewscale", "1", save,
+            "Live game 3D resolution per axis (0.5 to 1, native 1). HUD and editor stay native.");
+        c.Register("r_upscaler", "2", save,
+            "Below native: 0 bilinear, 1 FSR 1 spatial, 2 FSR 2.2 temporal. FSR requires Forward+, otherwise bilinear.");
         // (§12.7) AboveNormal process priority by default — see ApplyVideo's priority block. 0 = stock priority.
         c.Register("sys_priority_boost", "1", save);
         // Applied live by PictureSettings. DarkPlaces' own default is 1; 4 is what this game has always drawn with.

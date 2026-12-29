@@ -24,9 +24,14 @@ public sealed class LegacyQcHost : IQcHost
     private readonly CvarService _cvars;
     private readonly VirtualFileSystem _vfs;
     private readonly Stopwatch _clock = Stopwatch.StartNew();
+
+    /// <summary>The virtual filesystem backing file reads for this host.</summary>
+    public VirtualFileSystem Files => _vfs;
     private readonly List<string> _pendingCommands = new();
     private readonly HashSet<string> _programCvars = new(StringComparer.Ordinal);
     private long _bytesWritten;
+    private QcVm.ProgramCache? _demoProgram;
+    internal QcVm.ProgramCache DemoProgram => _demoProgram ??= new();
 
     /// <summary>Directory the program may write under (DarkPlaces' user directory + <c>data/</c>), or null to refuse all writes.</summary>
     public string? WriteRoot { get; init; }

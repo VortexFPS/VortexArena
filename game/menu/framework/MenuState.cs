@@ -131,7 +131,11 @@ public static class MenuState
         // self-quit through the normal Shell teardown), --no-save-config = the explicit opt-out.
         foreach (string a in OS.GetCmdlineArgs())
         {
-            if (a is "--no-save-config" or "--quit-after-seconds" or "--camera-trace" or "--screenshot" or "--menu-script")
+            // [T65] --capture/--capture-video/--capture-batch (a capture runner) and --capture-job (a render
+            // child): they may finish while the game that asked for the clip still runs, and the child carries
+            // --cvar pins (window size, no vsync, overlays off) that are not the player's settings.
+            if (a is "--no-save-config" or "--quit-after-seconds" or "--camera-trace" or "--screenshot" or "--menu-script"
+                  or "--capture" or "--capture-video" or "--capture-batch" or "--capture-job")
             {
                 ConfigSaveSuppressedBy = a;
                 VortexArena.Common.Diagnostics.Log.Info(
@@ -162,6 +166,7 @@ public static class MenuState
             if (vfs.MountContentRoot(root))
             {
                 DataPaths.MountedRoot = root;
+                VortexArena.Server.Bot.Neural.PolicyCatalog.DataRoot = root;
                 // The player's own gamedir (~/XonData/data), mounted SECOND so its whole block outranks the
                 // shipped content — DP's FS_Init adds the basedir gamedir and then the userdir one. This is
                 // where a downloaded map .pk3 goes, and mounting it here is what puts that map in the
@@ -174,6 +179,8 @@ public static class MenuState
                 string userGameDir = UserPaths.GameDir;
                 Loaders.AssetSystem.DropOpaqueJpegAlphaCacheEntries(vfs, userGameDir);
                 vfs.MountContentRoot(userGameDir);
+                // The Player Forge characters every install can play as, made in memory as they are first read.
+                VortexArena.Formats.Forge.ForgeBuiltins.Attach(vfs, Vortex.ForgePaint.Decode, WebpToPng);
                 _vfs = vfs;
                 MapInfoCache.Invalidate();
                 VortexArena.Common.Diagnostics.Log.Info(
@@ -258,10 +265,89 @@ public static class MenuState
         // because this is where the VFS lives and the command needs nothing from the Godot front-end — so the
         // one registration serves a console line, a bind, and a server.cfg alike.
         _interp.RegisterCommand("fs_rescan",
-            _ => VortexArena.Common.Diagnostics.Log.Help(RescanContent()));
+            _ => VortexArena.Common.Diagnostics.Log.Help(RescanContent()),
+            "rescan mounted .pk3/.pk3dir content directories without restarting");
 
         // The default F11 bind reaches the shared console interpreter directly. This is a Vortex menu command.
-        _interp.RegisterCommand("menu_showbotpolicies", _ => MenuCommand.Run("menu_showbotpolicies"));
+        _interp.RegisterCommand("menu_showbotpolicies", _ => MenuCommand.Run("menu_showbotpolicies"),
+            "open the Bot Policies dialog");
+        _interp.RegisterCommand("menu_showplayerforge", _ => MenuCommand.Run("menu_showplayerforge"),
+            "open the Player Forge character dialog");
+        // The third-person camera. Here for the same reason: binds, the quick menu and the console all share this interpreter.
+        _interp.RegisterCommand("thirdperson", _ => _cvars?.Set("chase_active", "1"),
+            "see your own character from behind (same as chase_active 1)");
+        _interp.RegisterCommand("firstperson", _ => _cvars?.Set("chase_active", "0"),
+            "look through your character's eyes (same as chase_active 0)");
+        _interp.RegisterCommand("chase_shoulder_swap",
+            _ => _cvars?.Set("chase_shoulder", _cvars.GetFloat("chase_shoulder") < 0f ? "1" : "-1"),
+            "move the third-person camera to the other shoulder");
+        _interp.RegisterCommand("keybind_preset", argv =>
+        {
+            if (argv.Count < 2)
+            {
+                string current = CurrentKeybindPreset();
+                string names = string.Join(", ", VortexArena.Common.Input.KeybindPresets.All.Select(p => p.Id));
+                VortexArena.Common.Diagnostics.Log.Help($"keybind_preset: active=\"{current}\" (built-in: {names}; use keybind_profile for saved profiles)");
+                return;
+            }
+            if (!ApplyKeybindPreset(argv[1]))
+            {
+                string names = string.Join(", ", VortexArena.Common.Input.KeybindPresets.All.Select(p => p.Id));
+                VortexArena.Common.Diagnostics.Log.Help($"keybind_preset: unknown preset \"{argv[1]}\" (built-in: {names})");
+            }
+        }, "switch keyboard/mouse bindings to a built-in preset (vortex, classic) or profile:<slug>");
+
+        _interp.RegisterCommand("keybind_profile", argv =>
+        {
+            string sub = argv.Count >= 2 ? argv[1].Trim().ToLowerInvariant() : "list";
+            switch (sub)
+            {
+                case "list":
+                {
+                    var profiles = ListKeybindProfiles();
+                    string active = CurrentKeybindPreset();
+                    if (profiles.Count == 0)
+                        VortexArena.Common.Diagnostics.Log.Help($"keybind_profile: no saved profiles yet (active=\"{active}\"). Use: keybind_profile save <name>");
+                    else
+                    {
+                        string listed = string.Join(", ", profiles.Select(p => $"{p.DisplayName} [{p.Slug}, {p.BindCount} binds]"));
+                        VortexArena.Common.Diagnostics.Log.Help($"keybind_profile: active=\"{active}\" — {listed}");
+                    }
+                    return;
+                }
+                case "save":
+                {
+                    string name = argv.Count >= 3 ? string.Join(' ', argv.Skip(2)) : "";
+                    if (SaveKeybindProfile(name, out var saved, out string err) && saved is not null)
+                        VortexArena.Common.Diagnostics.Log.Help($"keybind_profile: saved \"{saved.DisplayName}\" ({saved.BindCount} binds).");
+                    else
+                        VortexArena.Common.Diagnostics.Log.Help($"keybind_profile: {err}");
+                    return;
+                }
+                case "load":
+                {
+                    string target = argv.Count >= 3 ? string.Join(' ', argv.Skip(2)) : "";
+                    if (LoadKeybindProfile(target))
+                        VortexArena.Common.Diagnostics.Log.Help($"keybind_profile: loaded \"{target}\".");
+                    else
+                        VortexArena.Common.Diagnostics.Log.Help($"keybind_profile: profile \"{target}\" not found.");
+                    return;
+                }
+                case "delete":
+                case "rm":
+                {
+                    string target = argv.Count >= 3 ? string.Join(' ', argv.Skip(2)) : "";
+                    if (DeleteKeybindProfile(target))
+                        VortexArena.Common.Diagnostics.Log.Help($"keybind_profile: deleted \"{target}\".");
+                    else
+                        VortexArena.Common.Diagnostics.Log.Help($"keybind_profile: profile \"{target}\" not found.");
+                    return;
+                }
+                default:
+                    VortexArena.Common.Diagnostics.Log.Help("usage: keybind_profile <list | save <name> | load <name> | delete <name>>");
+                    return;
+            }
+        }, "manage personal saved keybind profiles (list, save, load, delete)");
 
         // --- THE LINCHPIN: populate the canonical keybind table from binds-xonotic.cfg. ---
         // xonotic-client.cfg:603 already exec'd binds-xonotic.cfg above, but `bind` is on the interpreter's
@@ -287,6 +373,10 @@ public static class MenuState
         // the thin KeyBindings.Defaults so the game is still playable. With a data dir the cfg already filled it.
         if (!VortexArena.Engine.Console.BindTable.List().Any())
             BindInput.SeedFromActions(KeyBindings.Defaults);
+
+        // Layer the default keybind preset (Vortex Default) on top of stock binds-xonotic.cfg + gamepad binds
+        // before LoadUserConfig runs, so first-run players get Vortex Default and saved user config.cfg still wins.
+        ApplyPresetOverridesToBindTable(VortexArena.Common.Input.KeybindPresets.ResolveOrDefault(VortexArena.Common.Input.KeybindPresets.DefaultId));
 
         // (perf §12.7) The PORT "smoothest play" video defaults — vid_fullscreen 2 and vid_vsync 0 — used to
         // be assigned here in C#. They now live in data/core.pk3dir/vortex-client.cfg (D8/§11), exec'd via
@@ -327,6 +417,7 @@ public static class MenuState
         if (!freshCvars)
             LoadUserConfig();
         SeedGamepadBinds();
+        SeedThirdPersonBinds();
 
         // --- i18n: load the active language's gettext catalog so the menu builds translated (menu.qc m_init +
         //     the engine's PRVM_PO_Load at progs load). prvm_language defaults to "en" (xonotic-client.cfg:91);
@@ -400,15 +491,137 @@ public static class MenuState
                + $"{maps} maps, {sw.ElapsedMilliseconds} ms.";
     }
 
+    /// <summary>Directory holding user-saved keybind profiles (<c>~/XonData/keybinds</c>).</summary>
+    public static string KeybindProfilesDir => Path.Combine(UserPaths.BaseDir, "keybinds");
+
+    /// <summary>Detect which built-in preset or saved profile currently matches <see cref="BindTable"/>, or "custom".</summary>
+    public static string CurrentKeybindPreset()
+    {
+        string stored = _cvars?.GetString(VortexArena.Common.Input.KeybindPresets.PresetCvar) ?? "";
+        if (VortexArena.Common.Input.KeybindProfiles.TryExtractSlug(stored, out string slug)
+            && VortexArena.Common.Input.KeybindProfiles.TryLoad(KeybindProfilesDir, slug, out _, out _, out var profileBinds)
+            && VortexArena.Common.Input.KeybindProfiles.Matches(profileBinds, VortexArena.Engine.Console.BindTable.List()))
+        {
+            return VortexArena.Common.Input.KeybindProfiles.ProfileOptionId(slug);
+        }
+        return VortexArena.Common.Input.KeybindPresets.Detect(VortexArena.Engine.Console.BindTable.Get);
+    }
+
+    /// <summary>List all user-saved keybind profiles on disk.</summary>
+    public static System.Collections.Generic.IReadOnlyList<VortexArena.Common.Input.KeybindProfiles.SavedProfile> ListKeybindProfiles() =>
+        VortexArena.Common.Input.KeybindProfiles.List(KeybindProfilesDir);
+
+    /// <summary>Save the current <see cref="BindTable"/> as a named user keybind profile.</summary>
+    public static bool SaveKeybindProfile(
+        string? name,
+        out VortexArena.Common.Input.KeybindProfiles.SavedProfile? saved,
+        out string error)
+    {
+        if (!VortexArena.Common.Input.KeybindProfiles.Save(
+                KeybindProfilesDir,
+                name,
+                VortexArena.Engine.Console.BindTable.List(),
+                out saved,
+                out error) || saved is null)
+            return false;
+
+        if (_cvars is not null)
+        {
+            _cvars.Set(VortexArena.Common.Input.KeybindPresets.PresetCvar,
+                VortexArena.Common.Input.KeybindProfiles.ProfileOptionId(saved.Slug));
+            _cvars.MarkArchived(VortexArena.Common.Input.KeybindPresets.PresetCvar);
+        }
+        SaveUserConfig();
+        return true;
+    }
+
+    /// <summary>Load a previously saved user keybind profile into <see cref="BindTable"/>.</summary>
+    public static bool LoadKeybindProfile(string? nameOrSlug)
+    {
+        if (!VortexArena.Common.Input.KeybindProfiles.TryLoad(
+                KeybindProfilesDir,
+                nameOrSlug,
+                out string slug,
+                out _,
+                out var binds))
+            return false;
+
+        VortexArena.Engine.Console.BindTable.UnbindAll();
+        for (int i = 0; i < binds.Count; i++)
+        {
+            string? key = BindInput.TranslateEngineKey(binds[i].Key);
+            if (key is not null)
+                VortexArena.Engine.Console.BindTable.Bind(key, binds[i].Command);
+        }
+
+        if (_cvars is not null)
+        {
+            _cvars.Set(VortexArena.Common.Input.KeybindPresets.PresetCvar,
+                VortexArena.Common.Input.KeybindProfiles.ProfileOptionId(slug));
+            _cvars.MarkArchived(VortexArena.Common.Input.KeybindPresets.PresetCvar);
+        }
+        SaveUserConfig();
+        return true;
+    }
+
+    /// <summary>Delete a saved user keybind profile from disk.</summary>
+    public static bool DeleteKeybindProfile(string? nameOrSlug)
+    {
+        if (!VortexArena.Common.Input.KeybindProfiles.Delete(KeybindProfilesDir, nameOrSlug, out string deletedSlug))
+            return false;
+
+        if (_cvars is not null)
+        {
+            string active = _cvars.GetString(VortexArena.Common.Input.KeybindPresets.PresetCvar);
+            if (string.Equals(active, VortexArena.Common.Input.KeybindProfiles.ProfileOptionId(deletedSlug), StringComparison.OrdinalIgnoreCase))
+            {
+                _cvars.Set(VortexArena.Common.Input.KeybindPresets.PresetCvar,
+                    VortexArena.Common.Input.KeybindPresets.Detect(VortexArena.Engine.Console.BindTable.Get));
+                _cvars.MarkArchived(VortexArena.Common.Input.KeybindPresets.PresetCvar);
+            }
+        }
+        SaveUserConfig();
+        return true;
+    }
+
     /// <summary>
-    /// Reload the runtime keybind table from the canonical <c>binds-xonotic.cfg</c> — the menu "Reset all"
-    /// (keybinder.qc <c>KeyBinder_Bind_Reset_All</c> does <c>unbindall; exec binds-xonotic.cfg</c>). Uses a fresh
-    /// interpreter wired to <see cref="BindInput"/>'s translating <c>bind</c> sink so engine key names map to the
-    /// canonical strings. The cfg's <c>seta</c> side-effects go
-    /// to a throwaway store (the real values are already in <see cref="Cvars"/>); only the <c>bind</c> lines, which
-    /// land in the process-global <c>BindTable</c>, matter here. Falls back to the thin defaults with no data dir.
+    /// Reset <see cref="BindTable"/> to a built-in keybind preset (<c>"vortex"</c> or <c>"classic"</c>) or a
+    /// saved profile (<c>"profile:&lt;slug&gt;"</c>), update <c>cl_keybind_preset</c>, and persist the user config.
+    /// Returns false if <paramref name="presetId"/> is unknown.
+    /// </summary>
+    public static bool ApplyKeybindPreset(string presetId)
+    {
+        if (VortexArena.Common.Input.KeybindProfiles.TryExtractSlug(presetId, out string slug))
+            return LoadKeybindProfile(slug);
+
+        VortexArena.Common.Input.KeybindPresets.Preset? preset =
+            VortexArena.Common.Input.KeybindPresets.Find(presetId);
+        if (preset is null)
+            return false;
+
+        LoadKeybindPresetBinds(preset);
+        if (_cvars is not null)
+        {
+            _cvars.Set(VortexArena.Common.Input.KeybindPresets.PresetCvar, preset.Id);
+            _cvars.MarkArchived(VortexArena.Common.Input.KeybindPresets.PresetCvar);
+        }
+        SaveUserConfig();
+        return true;
+    }
+
+    /// <summary>
+    /// Reload the runtime keybind table from the active preset (defaults to Vortex Default — <c>binds-xonotic.cfg</c>
+    /// plus <c>vortex-binds.cfg</c>) — the menu "Reset all" action.
     /// </summary>
     public static void ReloadDefaultBinds()
+    {
+        string wanted = _cvars?.GetString(VortexArena.Common.Input.KeybindPresets.PresetCvar)
+            ?? VortexArena.Common.Input.KeybindPresets.DefaultId;
+        var preset = VortexArena.Common.Input.KeybindPresets.ResolveOrDefault(wanted);
+        LoadKeybindPresetBinds(preset);
+    }
+
+    private static void LoadKeybindPresetBinds(VortexArena.Common.Input.KeybindPresets.Preset preset)
     {
         VortexArena.Engine.Console.BindTable.UnbindAll();
         Func<string, string?> reader = p => _vfs?.ReadBaseText(p);
@@ -417,15 +630,29 @@ public static class MenuState
             var scratch = new ConfigInterpreter(new CvarService(), reader);
             BindInput.RegisterBindCommands(scratch);
             scratch.ExecuteFile("binds-xonotic.cfg");
-            // The Vortex bind layer must follow here too. "Reset all" means "back to SHIPPED defaults",
-            // and the Vortex binds are part of what we ship — omitting this would make the menu's reset
-            // quietly produce a different bind set than a fresh boot does.
             scratch.ExecuteFile("vortex-binds.cfg");
         }
         else
         {
             BindInput.SeedFromActions(KeyBindings.Defaults);
         }
+        ApplyPresetOverridesToBindTable(preset);
+    }
+
+    private static void ApplyPresetOverridesToBindTable(VortexArena.Common.Input.KeybindPresets.Preset preset)
+    {
+        VortexArena.Common.Input.KeybindPresets.ApplyOverrides(
+            preset,
+            (k, cmd) =>
+            {
+                string? ck = BindInput.TranslateEngineKey(k);
+                if (ck is not null) VortexArena.Engine.Console.BindTable.Bind(ck, cmd);
+            },
+            k =>
+            {
+                string? ck = BindInput.TranslateEngineKey(k);
+                if (ck is not null) VortexArena.Engine.Console.BindTable.Unbind(ck);
+            });
     }
 
     /// <summary>
@@ -444,6 +671,19 @@ public static class MenuState
                 VortexArena.Engine.Console.BindTable.BindIfFree(key, argv[2]);
         });
         scratch.ExecuteFile("vortex-binds.cfg");
+        _cvars.Set(done, "1");
+        _cvars.MarkArchived(done);
+    }
+
+    /// <summary>The same, for the third-person camera's two keys: a player who uses C or H for something keeps it, and
+    /// one who already has a key for either command gets no second one.</summary>
+    private static void SeedThirdPersonBinds()
+    {
+        const string done = "_cl_thirdperson_binds";
+        if (_cvars is null || _cvars.GetFloat(done) != 0f) return;
+        foreach (string id in new[] { "thirdperson", "shoulder_swap" })
+            if (BindInput.KeyForAction(id).Length == 0)
+                VortexArena.Engine.Console.BindTable.BindIfFree(KeyBindings.Defaults[id], BindInput.CommandForAction(id));
         _cvars.Set(done, "1");
         _cvars.MarkArchived(done);
     }
@@ -576,11 +816,12 @@ public static class MenuState
         {
             _interp.ExecuteFile(ConfigLoader.VortexCommonEntry, forwardUnknownCommands: false);
             _interp.ExecuteFile("vortex-binds.cfg", forwardUnknownCommands: false);
+            ApplyPresetOverridesToBindTable(VortexArena.Common.Input.KeybindPresets.ResolveOrDefault(_cvars?.GetString(VortexArena.Common.Input.KeybindPresets.PresetCvar)));
         }
     }
 
     // DP Host_SaveConfig guards: skip automated runs and sessions that never booted the config chain.
-    private static bool CanSaveConfig() => _booted && _cvars is not null && ConfigSaveSuppressedBy is null;
+    internal static bool CanSaveConfig() => _booted && _cvars is not null && ConfigSaveSuppressedBy is null;
 
     private static string SerializeConfig(bool forExec)
     {
@@ -630,6 +871,13 @@ public static class MenuState
             v = v[1..^1].Replace("\\\"", "\"").Replace("\\\\", "\\");
         value = v;
         return name.Length > 0;
+    }
+
+    // For the pictures of the built-in characters: the engine reads WebP, the picture lookup asks for PNG.
+    private static byte[] WebpToPng(byte[] webp)
+    {
+        using var img = new Godot.Image();
+        return img.LoadWebpFromBuffer(webp) == Error.Ok ? img.SavePngToBuffer() : [];
     }
 
     private static string Escape(string s) => s.Replace("\\", "\\\\").Replace("\"", "\\\"");

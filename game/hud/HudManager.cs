@@ -41,6 +41,8 @@ public partial class Hud : CanvasLayer
     public ChatPanel Chat { get; private set; } = null!;
     public NotifyPanel Notify { get; private set; } = null!;
     public CrosshairPanel Crosshair { get; private set; } = null!;
+    public DamageIndicatorPanel DamageIndicator { get; private set; } = null!;
+    public KilledByPanel KilledBy { get; private set; } = null!;
     public TimerPanel Timer { get; private set; } = null!;
     public InfoMessagesPanel InfoMessages { get; private set; } = null!;
     public VehicleHud Vehicle { get; private set; } = null!;
@@ -134,7 +136,7 @@ public partial class Hud : CanvasLayer
     // Panels that use special blend modes (Add or hint_screen_texture), redraw every frame, or draw nothing
     // live directly on the Hud CanvasLayer; pure blend_mix panels live inside _hudCacheVp and composite with PremultAlpha.
     private static bool ShouldBypassHudCache(HudPanel panel)
-        => panel is CrosshairPanel or RadarPanel or VehicleHud or ShownamesPanel;
+        => panel is CrosshairPanel or DamageIndicatorPanel or KilledByPanel or RadarPanel or VehicleHud or ShownamesPanel;
 
     private sealed partial class HudCacheBlit : Control
     {
@@ -186,6 +188,12 @@ public partial class Hud : CanvasLayer
     /// <summary>The full-screen HUD dock background (QC HUD_Main dock-draw block). Added first so it composites
     /// behind every panel; self-blanks unless <c>hud_dock</c> is enabled. Driven each frame from the HUD fade.</summary>
     public HudDock Dock { get; private set; } = null!;
+
+    /// <summary>Full-screen damage/underwater blur and powerup screen-edge vignette overlay (Layer 1, below HUD).</summary>
+    public VortexArena.Game.Client.PostProcessOverlay? PostProcess { get; private set; }
+
+    /// <summary>The screen edges when hurt (Layer 2, below the HUD). Fed by <c>NetGame</c>.</summary>
+    public VortexArena.Game.Client.DamageEdgeOverlay? DamageEdge { get; private set; }
 
     public override void _Ready()
     {
@@ -262,10 +270,12 @@ public partial class Hud : CanvasLayer
             else if (GodotObject.InstanceFromId(centerPrintId) is CenterPrintPanel panel && panel.IsInsideTree())
                 panel.Add(args[1]);
         }, "show a center-screen message on this client");
-        Chat         = Get<ChatPanel>();
-        Notify       = Get<NotifyPanel>();
-        Crosshair    = Get<CrosshairPanel>();
-        Timer        = Get<TimerPanel>();
+        Chat            = Get<ChatPanel>();
+        Notify          = Get<NotifyPanel>();
+        Crosshair       = Get<CrosshairPanel>();
+        DamageIndicator = Get<DamageIndicatorPanel>();
+        KilledBy        = Get<KilledByPanel>();
+        Timer           = Get<TimerPanel>();
         InfoMessages = Get<InfoMessagesPanel>();
         Vehicle      = Get<VehicleHud>();
         Vehicle.CrosshairColors = Crosshair;
@@ -297,6 +307,22 @@ public partial class Hud : CanvasLayer
         // (QC HUD_Configure_PostDraw runs after the panel draws). Input is routed in from NetGame._UnhandledInput.
         ConfigEditor = new HudConfigEditor(this) { ZIndex = 2 };
         AddChild(ConfigEditor);
+
+        // Fullscreen underwater blur (hud_postprocessing_maxbluralpha) and powerup edge
+        // vignette (hud_powerup). Own CanvasLayer at Layer = 1 sits above the 3D view and below the HUD (Layer 4);
+        // zero GPU/shader cost while disabled or idle.
+        PostProcess = new VortexArena.Game.Client.PostProcessOverlay
+        {
+            Name = "PostProcessOverlay",
+            PlayerProvider = () => Player,
+            TimeProvider = () => VortexArena.Common.Services.Api.Services is not null
+                ? VortexArena.Common.Services.Api.Clock.Time
+                : (float)_shakeClock,
+            SuppressProvider = () => Observing || Intermission,
+        };
+        AddChild(PostProcess);
+        DamageEdge = new VortexArena.Game.Client.DamageEdgeOverlay { Name = "DamageEdgeOverlay" };
+        AddChild(DamageEdge);
 
         ApplyPlayer();
 
@@ -336,6 +362,10 @@ public partial class Hud : CanvasLayer
     /// </summary>
     private long RedrawIntervalTicks(long now)
     {
+        // [T65] Under video capture every panel redraws every frame: a wall-clock cap would decide per render
+        // which frames show a panel's new state.
+        if (VortexArena.Common.Presentation.PresentationDeterminism.Active)
+            return _redrawInterval = 0;
         _ = now;
         var cvars = global::VortexArena.Game.Menu.MenuState.Cvars;
         int ver = cvars.ChangeVersion;
@@ -359,7 +389,7 @@ public partial class Hud : CanvasLayer
             hz = _cachedDisplayRefreshHz;
         }
         // A hair under the period, so a game running AT the cap redraws every frame instead of every other one.
-        return _redrawInterval = (long)(System.Diagnostics.Stopwatch.Frequency / hz * 0.9);
+        return _redrawInterval = (long)(System.Diagnostics.Stopwatch.Frequency / hz * 0.9); // capture-audit: the redraw cap, off under capture (every panel redraws every frame)
     }
 
     private int _hmCvarVer = int.MinValue;
@@ -370,6 +400,9 @@ public partial class Hud : CanvasLayer
     private Vector2 _cachedViewport;
     private Vector2 _lastOffset;
     private Vector2 _lastScale = Vector2.One;
+
+    // Presentation messages age on the recording clock, not the UI/input clock.
+    internal float ReplayMessageScale { get; set; } = 1f;
 
     public override void _Process(double delta) => TickFrame(delta);
 
@@ -400,21 +433,10 @@ public partial class Hud : CanvasLayer
             Notify.SetIntermission(Intermission);
         }
 
-        // Drive the HUD dock background (QC HUD_Main dock block): it draws at hud_dock_alpha * hud_fade_alpha,
-        // tinted by the local team color when hud_dock_color_team + teamplay. Self-blanks while hud_dock is off.
-        if (Dock is not null)
-        {
-            Dock.HudFadeAlpha = fade;
-            Dock.TeamColor = Player is { } dp && VortexArena.Common.Gameplay.Scoring.GameScores.Teamplay
-                ? HudDock.TeamRgb((int)dp.Team)
-                : (Color?)null;
-            Dock.TickFrame(delta);
-        }
-
         // Resolve the local player's colormap shirt/pants + team colors once per frame (QC HUD_Panel_GetColor's
-        // "shirt"/"pants"/"team" literals read _cl_color = clientcolors = 16*shirt+pants). Fed to the static so any
-        // panel's hud_panel_<id>_bg_color and the dock's hud_dock_color can tint to the player's own colors. Null
-        // when there is no local player (pre-spawn / pure --connect) — the literals then fall back to inherit.
+        // "shirt"/"pants"/"team" literals + hud_panel_bg_color_team). In teamplay, free-fly observers reset to
+        // neutral (null), while players and spectators following a player inherit that player's team color.
+        Color? localTeamColor = null;
         if (Player is { } cp)
         {
             int cm = cp.ClientColors;
@@ -424,12 +446,24 @@ public partial class Hud : CanvasLayer
                 cm & 0x0F, isPants: true, (float)_shakeClock);
             HudPanel.LocalShirtColor = new Color(sh.r, sh.g, sh.b);
             HudPanel.LocalPantsColor = new Color(pa.r, pa.g, pa.b);
-            HudPanel.LocalTeamColor = VortexArena.Common.Gameplay.Scoring.GameScores.Teamplay
-                ? HudDock.TeamRgb((int)cp.Team) : (Color?)null;
+            int hudTeam = VortexArena.Common.Gameplay.Scoring.GameScores.Teamplay && !Observing
+                ? (int)(cp.Spectatee?.Team ?? cp.Team)
+                : Teams.None;
+            localTeamColor = HudDock.TryTeamRgb(hudTeam, out Color tc) ? tc : (Color?)null;
+            HudPanel.LocalTeamColor = localTeamColor;
         }
         else
         {
             HudPanel.LocalShirtColor = HudPanel.LocalPantsColor = HudPanel.LocalTeamColor = null;
+        }
+
+        // Drive the HUD dock background (QC HUD_Main dock block): it draws at hud_dock_alpha * hud_fade_alpha,
+        // tinted by the local team color when hud_dock_color_team + teamplay. Self-blanks while hud_dock is off.
+        if (Dock is not null)
+        {
+            Dock.HudFadeAlpha = fade;
+            Dock.TeamColor = localTeamColor;
+            Dock.TickFrame(delta);
         }
 
         // Damage-keyed whole-HUD shake (QC Hud_Dynamic_Frame): nudge the HUD root by the per-frame shake offset.
@@ -497,10 +531,15 @@ public partial class Hud : CanvasLayer
         // overriding HudPanel.DriveFrame. Runs BEFORE the visibility/redraw gating below so a panel whose
         // animation drives its own NeedsRedraw sees this frame's clock — and, unlike the old per-node
         // callback, it keeps ticking on the same schedule whether or not the panel ends up visible.
-        for (int i = 0; i < _panelEntries.Count; i++)
-            _panelEntries[i].Panel.DriveFrame(delta);
+        Chat.MapVoteActive = MapVote.Visible;
 
-        long nowTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+        for (int i = 0; i < _panelEntries.Count; i++)
+        {
+            HudPanel panel = _panelEntries[i].Panel;
+            panel.DriveFrame(panel is NotifyPanel or ChatPanel or CenterPrintPanel ? delta * ReplayMessageScale : delta);
+        }
+
+        long nowTicks = System.Diagnostics.Stopwatch.GetTimestamp(); // capture-audit: the redraw cap, off under capture (every panel redraws every frame)
         long redrawInterval = RedrawIntervalTicks(nowTicks);
 
         for (int i = 0; i < _panelEntries.Count; i++)

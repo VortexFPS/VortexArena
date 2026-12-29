@@ -100,12 +100,13 @@ public static class SdfBakeCli
 
         SdfGenParams p = prms ?? new SdfGenParams();
 
-        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var sw = System.Diagnostics.Stopwatch.StartNew(); // capture-audit: the --bake-sdf command-line tool; never runs in a game
         SdfField field;
         try
         {
             // The exact load-time generator (§A.3) — zero drift between compiler-time and runtime output.
-            field = new SdfGenerator(p).Generate(world);
+            int bakeWorkers = Math.Max(1, Environment.ProcessorCount - 1);
+            field = new SdfGenerator(p).Generate(world, maxDegreeOfParallelism: bakeWorkers);
         }
         catch (Exception ex)
         {

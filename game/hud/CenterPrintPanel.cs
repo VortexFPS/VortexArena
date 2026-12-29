@@ -61,6 +61,9 @@ public partial class CenterPrintPanel : HudPanel
     /// <summary>Show a standard message for the configured hud_panel_centerprint_time.</summary>
     public void Add(string text) => AddTimed(text, TimeCvar);
 
+    /// <summary>[T76] <see cref="Add(string)"/> backdated by <paramref name="ageSeconds"/> (a replay rebuild).</summary>
+    public void Add(string text, double ageSeconds) => Push(text, TimeCvar, "", -1, ageSeconds);
+
     /// <summary>
     /// Push a fully-formed centerprint line — the entry point the notification/net layer calls for a
     /// MSG_CENTER notification (after it has localized + arg-expanded the format string). Supports the
@@ -68,9 +71,15 @@ public partial class CenterPrintPanel : HudPanel
     /// replace/kill semantics: a new push with the same non-empty id replaces the existing one. A
     /// non-positive <paramref name="duration"/> makes the message sticky/forced (QC duration &lt; 0).
     /// </summary>
-    public void Push(string text, float duration = DefaultDuration, string id = "", int count = -1)
+    /// <para>[T76] <paramref name="ageSeconds"/> backdates the message: a replay seek rebuilds centerprints from
+    /// the recorded notifications of the last few seconds, and one that started 2 s before the target instant must
+    /// be 2 s into its lifetime (or countdown) — the next <see cref="_Process"/> applies the expiry/countdown rules
+    /// to the backdated times exactly as if it had been on screen all along.</para>
+    public void Push(string text, float duration = DefaultDuration, string id = "", int count = -1,
+        double ageSeconds = 0)
     {
         if (string.IsNullOrWhiteSpace(text)) return;
+        double start = _now - (double.IsFinite(ageSeconds) && ageSeconds > 0 ? ageSeconds : 0);
 
         // QC cpid: an id of an existing message replaces it in place (used by countdowns/announcements).
         if (!string.IsNullOrEmpty(id))
@@ -92,10 +101,10 @@ public partial class CenterPrintPanel : HudPanel
         {
             Text = StripEdgeNewlines(text),
             Id = id ?? "",
-            StartTime = _now,
+            StartTime = start,
             Duration = dur,
             // QC defers expire_time to the draw loop; sticky/forced (duration<0) never expires by time.
-            ExpireTime = dur > 0f ? _now + dur : double.PositiveInfinity,
+            ExpireTime = dur > 0f ? start + dur : double.PositiveInfinity,
             Count = count,
         };
         if (string.IsNullOrEmpty(msg.Text) && string.IsNullOrEmpty(msg.Id)) return;
@@ -128,21 +137,30 @@ public partial class CenterPrintPanel : HudPanel
 
     /// <summary>Fade out the message(s) with the given id (QC <c>centerprint_Kill</c> → <c>centerprint_Add(id, "",
     /// 0, 0)</c>, which doesn't delete the line but re-arms it to fade out over <c>fade_out</c> seconds so the
-    /// kill is graceful; the faded-out entry is then reaped by <see cref="_Process"/>).</summary>
-    public void Kill(string id)
+    /// kill is graceful; the faded-out entry is then reaped by <see cref="_Process"/>).
+    /// <para>[T76] <paramref name="ageSeconds"/> backdates the kill for a replay seek's silent rebuild: a line killed
+    /// 3 s before the target instant has finished fading by then and is dropped, rather than fading out again after
+    /// the seek (<see cref="VortexArena.Common.Gameplay.CenterPrintKillTiming"/>).</para></summary>
+    public void Kill(string id, double ageSeconds = 0)
     {
         if (string.IsNullOrEmpty(id)) return;
+        var timing = VortexArena.Common.Gameplay.CenterPrintKillTiming.Compute(_now, FadeOutTime, ageSeconds);
         bool changed = false;
-        foreach (Message m in _messages)
+        if (timing.Gone)
         {
-            if (m.Id != id) continue;
-            // QC: start_time=0, time=min(5,fade_out), expire_time set so it fades from full → 0 over fade_out.
-            double fade = System.Math.Min(5.0, System.Math.Max(0.0, FadeOutTime));
-            m.Count = -1;                       // stop any countdown so it actually fades
-            m.Duration = fade;
-            m.StartTime = _now - fade;          // QC start_time=0 → past fade-in, so 'a' is driven by fade-out only
-            m.ExpireTime = _now + fade;
-            changed = true;
+            changed = _messages.RemoveAll(m => m.Id == id) > 0;
+        }
+        else
+        {
+            foreach (Message m in _messages)
+            {
+                if (m.Id != id) continue;
+                m.Count = -1;                       // stop any countdown so it actually fades
+                m.Duration = timing.Fade;
+                m.StartTime = timing.StartTime;
+                m.ExpireTime = timing.ExpireTime;
+                changed = true;
+            }
         }
         if (changed) QueueRedraw();
     }

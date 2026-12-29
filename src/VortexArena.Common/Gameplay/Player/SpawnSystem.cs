@@ -104,9 +104,44 @@ public static class SpawnSystem
 
     // player model (QC FixPlayermodel → setplayermodel; server/client.qc). sv_defaultplayermodel is the universal
     // default; sv_defaultplayerskin the skin. DefaultPlayerModel is the hardcoded fallback (xonotic-server.cfg:105).
+
+    /// <summary>Start of the path of an exported Forge pack. Built-in characters: <see cref="ForgeModels"/>.</summary>
+    public const string ForgePrefix = ForgeModels.PackPrefix;
+
+    /// <summary>Whether this is a Player Forge model: a built-in character or an exported pack.</summary>
+    public static bool IsForgeModel(string? model) => ForgeModels.IsBuiltin(model) || ForgeModels.IsPack(model);
+
+    /// <summary>Whether this is a Player Forge character that every copy of the game has.</summary>
+    public static bool IsBuiltinForgeModel(string? model) => ForgeModels.IsBuiltin(model);
+
+    /// <summary>Only a validated model name crosses the wire. ServerEntities.SetModel keeps the player hull.</summary>
+    public static void ApplyPlayerModel(Player p)
+    {
+        bool forceDefault = CvarBool("sv_defaultcharacter", false);
+        bool customForge = !forceDefault && IsForgeModel(p.ForgeModel);
+        string model;
+        if (customForge)
+            model = p.ForgeModel;
+        else if (!forceDefault && !string.IsNullOrEmpty(p.DesiredPlayerModel))
+            model = p.DesiredPlayerModel;
+        else
+            model = CvarStr(CvarDefaultPlayerModel);
+
+        if (string.IsNullOrEmpty(model)) model = DefaultPlayerModel;
+        if (Api.Services is not null) Api.Entities.SetModel(p, model);
+        else p.Model = model;
+
+        if (IsForgeModel(model))
+            p.Skin = 0; // they have only one
+        else if (!forceDefault && p.DesiredPlayerSkin >= 0)
+            p.Skin = p.DesiredPlayerSkin;
+        else
+            p.Skin = Cvar(CvarDefaultPlayerSkin, 0f);
+    }
+
     private const string CvarDefaultPlayerModel = "sv_defaultplayermodel";
     private const string CvarDefaultPlayerSkin  = "sv_defaultplayerskin";
-    public  const string DefaultPlayerModel     = "models/player/erebus.iqm";
+    public  const string DefaultPlayerModel     = ForgeModels.Default;
 
     // random-start-weapons + start_items (QC server/world.qc; defaults make these no-ops in stock DM).
     private const string CvarRandomStartCount    = "g_random_start_weapons_count"; // 0
@@ -1027,6 +1062,11 @@ public static class SpawnSystem
         // wipes score progress. Restores the QC semantics the scores-table port enables.
         p.FragsStatus = Player.FragsPlayer;
 
+        // QC CL_SpawnWeaponentity / PutPlayerInServer: a fresh weapon entity and fresh magazines.
+        // Cancel the old slot's pending thinks before assigning the new starting weapon.
+        Hook.RemoveGrapplingHooks(p);
+        p.ResetWeaponSlots();
+
         // --- starting loadout (QC PutPlayerInServer: warmup vs non-warmup branch) ---
         if (warmup)
             ApplyWarmupLoadout(p);
@@ -1060,6 +1100,8 @@ public static class SpawnSystem
         // Playermodel lean (QC lean_players PutClientInServer: leanangle_damage_force = '0 0 0'): a fresh
         // spawn stands straight — clear the networked offset and the working state (the velocity tracker
         // seeds at rest so the first tick reads zero acceleration, not a spawn-teleport spike).
+        p.ClearRagdoll();
+        p.LiveKnown = false;
         p.LeanAngles = Vector3.Zero;
         p.LeanAvgVel = Vector3.Zero;
         p.LeanDmgLoc = Vector3.Zero;
@@ -1179,19 +1221,7 @@ public static class SpawnSystem
 
         // --- player model (QC PutPlayerInServer: this.model = ""; FixPlayermodel(this) → setplayermodel;
         //     server/client.qc:720-721 / :241-248) ---
-        // sv_defaultplayermodel is the universal default ("models/player/erebus.iqm"). With sv_defaultcharacter 0
-        // (stock) the model is really the client's own `playermodel` cvar, which isn't plumbed client→server yet —
-        // so every player AND bot resolves to the same default for now (a faithful stand-in; QC also falls back to
-        // erebus.iqm for an empty/invalid choice). The model is networked by NAME (NetEntityState.Model) so the
-        // client loads the skeletal IQM. The hull set by SetSize above is unchanged (a Player keeps its mins/maxs).
-        string playerModel = CvarStr(CvarDefaultPlayerModel);
-        if (string.IsNullOrEmpty(playerModel))
-            playerModel = DefaultPlayerModel;
-        if (Api.Services is not null)
-            Api.Entities.SetModel(p, playerModel);
-        else
-            p.Model = playerModel;
-        p.Skin = Cvar(CvarDefaultPlayerSkin, 0f);
+        ApplyPlayerModel(p);
 
         // NOTE (client/networking): weapon view entities (CL_SpawnWeaponentity), SpawnEvent networking, the bot
         // aim reset and fixangle/v_angle are client-render / bot-AI concerns handled by the renderer and bot
@@ -1213,6 +1243,146 @@ public static class SpawnSystem
         foreach (Weapon wep in Registry<Weapon>.All)
             for (int slot = 0; slot < WeaponFireDriver.MaxWeaponSlots; ++slot)
                 wep.WrResetPlayer(p, new WeaponSlot(slot));
+    }
+
+    /// <summary>
+    /// Cached per-world parameters for <see cref="PutPlayerInServerFast"/> during headless neural training
+    /// auto-resets. Captures the exact same spawn/loadout cvars as <see cref="PutPlayerInServer"/> once per
+    /// world boot so frequent O5 respawns avoid repeated cvar scans, spawnpoint LOS searches, and cosmetic
+    /// audio/particle emissions while resetting every physics and combat field identically.
+    /// </summary>
+    public sealed class FastTrainingSpawnConfig
+    {
+        public StartLoadout Loadout = null!;
+        public Weapon[] StartWeapons = System.Array.Empty<Weapon>();
+        public string[] StartWeaponNames = System.Array.Empty<string>();
+        public int StartItemsBits;
+        public float DamageForceScale;
+        public float SpawnShieldTime;
+        public float PauseRegenSpawn;
+        public float PauseRotHealthSpawn;
+        public float PauseRotArmorSpawn;
+        public float PauseRotFuelSpawn;
+
+        public static FastTrainingSpawnConfig Capture()
+        {
+            StartLoadout l = ComputeStartItems();
+            var weps = new List<Weapon>(l.Weapons.Count);
+            var names = new List<string>(l.Weapons.Count);
+            foreach (string wn in l.Weapons)
+            {
+                names.Add(wn);
+                if (Weapons.ByName(wn) is { } w) weps.Add(w);
+            }
+            return new FastTrainingSpawnConfig
+            {
+                Loadout = l,
+                StartWeapons = weps.ToArray(),
+                StartWeaponNames = names.ToArray(),
+                StartItemsBits = (int)Cvar(CvarStartItems, 0f) | StartItemFlagBits(l),
+                DamageForceScale = Cvar("g_player_damageforcescale", 2f),
+                SpawnShieldTime = CvarOr(CvarSpawnShieldTime, DefSpawnShieldTime),
+                PauseRegenSpawn = CvarOr("g_balance_pause_health_regen_spawn", 0f),
+                PauseRotHealthSpawn = CvarOr("g_balance_pause_health_rot_spawn", 5f),
+                PauseRotArmorSpawn = CvarOr("g_balance_pause_armor_rot_spawn", 5f),
+                PauseRotFuelSpawn = CvarOr("g_balance_pause_fuel_rot_spawn", 10f),
+            };
+        }
+    }
+
+    /// <summary>
+    /// Fast parity-exact respawn for headless neural training auto-reset: resets every physics, damage,
+    /// resource, weapon, and timer field identically to <see cref="PutPlayerInServer"/> without spawnpoint
+    /// selection, cosmetic particle/sound emission, or repeated cvar dictionary scans.
+    /// </summary>
+    public static void PutPlayerInServerFast(Player p, Vector3 origin, FastTrainingSpawnConfig cfg)
+    {
+        p.MoveType = MoveType.Walk;
+        p.Solid = Solid.SlideBox;
+        p.TakeDamage = DamageMode.Aim;
+        p.Flags = EntFlags.Client;
+        p.DeadState = DeadFlag.No;
+
+        p.IsCorpse = false;
+        p.CorpseHullPending = false;
+        p.CorpseFadeStart = 0f;
+        p.TossSuspended = false;
+        p.AnimUpperAction = AnimDecide.AnimUpperAction.None;
+        p.AnimActionStart = 0f;
+        p.AntilagNeedsClear = true;
+        p.Alpha = MutatorHooks.DefaultPlayerAlpha;
+        p.BallisticsDensity = 0f;
+        p.RespawnFlags = RespawnFlag.None;
+        p.RespawnTime = 0f;
+        p.RespawnTimeMax = 0f;
+        p.RespawnCountdown = 0;
+        p.RespawnTimeStat = 0f;
+        p.DamageForceScale = cfg.DamageForceScale;
+        p.FragsStatus = Player.FragsPlayer;
+        p.SpawnPointTarg = null;
+        p.Think = null;
+        p.NextThink = 0f;
+
+        Hook.RemoveGrapplingHooks(p);
+        p.ResetWeaponSlots();
+
+        StartLoadout start = cfg.Loadout;
+        p.MaxHealth = start.Health;
+        p.SetResource(ResourceType.Health, start.Health);
+        p.SetResource(ResourceType.Armor, start.Armor);
+        p.SetResource(ResourceType.Shells, start.AmmoShells);
+        p.SetResource(ResourceType.Bullets, start.AmmoBullets);
+        p.SetResource(ResourceType.Rockets, start.AmmoRockets);
+        p.SetResource(ResourceType.Cells, start.AmmoCells);
+        p.SetResource(ResourceType.Fuel, start.AmmoFuel);
+
+        p.OwnedWeapons.Clear();
+        p.OwnedWeaponSet.Clear();
+        for (int i = 0; i < cfg.StartWeaponNames.Length; i++)
+            p.OwnedWeapons.Add(cfg.StartWeaponNames[i]);
+        for (int i = 0; i < cfg.StartWeapons.Length; i++)
+            p.OwnedWeaponSet.Add(cfg.StartWeapons[i]);
+        p.Items = cfg.StartItemsBits;
+        Inventory.SwitchToBest(p);
+
+        p.Velocity = Vector3.Zero;
+        p.AVelocity = Vector3.Zero;
+        p.PunchAngle = Vector3.Zero;
+        p.PunchVector = Vector3.Zero;
+        p.LeanAngles = Vector3.Zero;
+        p.LeanAvgVel = Vector3.Zero;
+        p.LeanDmgLoc = Vector3.Zero;
+        p.LeanDmgForce = Vector3.Zero;
+        p.WaterLevel = 0;
+        p.WaterType = (int)Contents.Empty;
+
+        p.IsDucked = false;
+        p.ViewOfs = VortexArena.Common.Physics.PlayerPhysics.StandViewOfs;
+        p.Mins = PlayerMins;
+        p.Maxs = PlayerMaxs;
+        p.Size = PlayerMaxs - PlayerMins;
+        p.Origin = origin;
+        p.OldOrigin = origin;
+
+        float now = Api.Services is not null ? Api.Clock.Time : 0f;
+        p.SpawnTime = now;
+        p.SpawnParity = !p.SpawnParity;
+        p.SpawnShieldExpire = now + cfg.SpawnShieldTime;
+        p.PauseRegenFinished = now + cfg.PauseRegenSpawn;
+        p.PauseRotHealthFinished = now + cfg.PauseRotHealthSpawn;
+        p.PauseRotArmorFinished = now + cfg.PauseRotArmorSpawn;
+        p.PauseRotFuelFinished = now + cfg.PauseRotFuelSpawn;
+        if (StatusEffectsCatalog.SpawnShield is { } shieldDef && p.SpawnShieldExpire > now)
+            StatusEffectsCatalog.Apply(p, shieldDef, p.SpawnShieldExpire - now);
+
+        p.CanPickupItems = true;
+        p.IsObserver = false;
+        p.Winning = false;
+
+        var allWeps = Registry<Weapon>.All;
+        var slot0 = new WeaponSlot(0);
+        for (int i = 0; i < allWeps.Count; i++)
+            allWeps[i].WrResetPlayer(p, slot0);
     }
 
     /// <summary>
@@ -1291,9 +1461,18 @@ public static class SpawnSystem
 
     private static string ResolveWeaponArena() => MutatorHooks.FireSetWeaponArena(CvarStr("g_weaponarena"));
 
-    internal static bool WeaponArenaActive() => IsWeaponArena(ResolveWeaponArena());
+    /// <summary>Whether an effective weapon arena (via <c>g_weaponarena</c> or a gametype's SetWeaponArena hook) is active.</summary>
+    public static bool WeaponArenaActive() => IsWeaponArena(ResolveWeaponArena());
 
-    private static bool IsWeaponArena(string arena) => !string.IsNullOrEmpty(arena) && arena is not ("0" or "off");
+    /// <summary>Whether a raw <c>g_weaponarena</c> string enables weapon arena (non-empty and not <c>"0"</c>/<c>"off"</c>).</summary>
+    public static bool IsWeaponArena(string? arena)
+    {
+        if (string.IsNullOrWhiteSpace(arena))
+            return false;
+        string trimmed = arena.Trim();
+        return !trimmed.Equals("0", System.StringComparison.OrdinalIgnoreCase)
+            && !trimmed.Equals("off", System.StringComparison.OrdinalIgnoreCase);
+    }
 
     /// <summary>
     /// Port of the <c>g_weaponarena</c> string → weapon-set expansion in <c>readplayerstartcvars()</c>

@@ -92,7 +92,7 @@ internal readonly record struct PlayerArmIk(int LeftShoulder, int RightShoulder,
         return band > 1e-5f && value > start ? limit - band * MathF.Exp((start - value) / band) : value;
     }
 
-    private static void Bend(PlayerSkeleton player, int armBone, int elbowBone, int wristBone,
+    internal static void Bend(PlayerSkeleton player, int armBone, int elbowBone, int wristBone,
         BoneMatrix upper, BoneMatrix elbow, in BoneMatrix hand, Vector3 target, float weight)
     {
         // Soften the last few percent of extension to prevent an elbow pop.

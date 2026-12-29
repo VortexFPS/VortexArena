@@ -7,6 +7,7 @@ using VortexArena.Common.Atmosphere;
 using VortexArena.Common.Diagnostics;
 using VortexArena.Common.Framework;
 using VortexArena.Common.Gameplay;
+using VortexArena.Common.Voting;
 using VortexArena.Common.Physics;
 using VortexArena.Common.Services;
 using VortexArena.Formats.Vfs;
@@ -45,7 +46,7 @@ namespace VortexArena.Game.Net;
 /// (<see cref="BeginLagComp"/>/<see cref="EndLagComp"/>). Delta-compression of the snapshot is also in place
 /// (<see cref="ServerSnapshotHistory"/>).
 /// </summary>
-public sealed class ServerNet : IDisposable
+public sealed partial class ServerNet : IDisposable
 {
     private readonly NetTransport.Server _transport;
     private readonly GameWorld _world;
@@ -86,18 +87,42 @@ public sealed class ServerNet : IDisposable
     /// flushed event bundle is recorded verbatim. Null = not recording (the live path pays one null check).</summary>
     public VortexArena.Net.Demo.IDemoSink? DemoSink { get; set; }
 
+    // --- Phase 1 defensive server-side anti-cheat telemetry sidecar (.vxac.gz) ---
+    private VortexArena.Net.AntiCheat.VxacTelemetryWriter? _antiCheatTelemetry;
+    private readonly ServerCombatContextTracker _combatContext = new();
+    private uint _vxacTick;
+
+    /// <summary>
+    /// Optional lock-free <c>.vxac</c> telemetry writer (<c>sv_anticheat_telemetry 1</c>). Records strictly
+    /// anonymized human <c>InputCommand</c> substeps, lag-compensated shot projections, periodic enemy
+    /// visibility/acoustic context, and kill events off the simulation thread. Null = off (single null check).
+    /// </summary>
+    public VortexArena.Net.AntiCheat.VxacTelemetryWriter? AntiCheatTelemetry
+    {
+        get => _antiCheatTelemetry;
+        set => SetAntiCheatTelemetry(value);
+    }
+
+    private void SetAntiCheatTelemetry(VortexArena.Net.AntiCheat.VxacTelemetryWriter? writer)
+    {
+        _antiCheatTelemetry = writer;
+        _combatContext.Clear();
+        Action<Player, Weapon?>? hook = writer is not null ? OnTelemetryShotFired : null;
+        foreach (PeerState peer in _peers.Values)
+            if (peer.Player is { IsBot: false } pl)
+                pl.TelemetryShot = hook;
+    }
+
     /// <summary>[T63] The replay entity injector: when set, <see cref="BuildEntitySet"/> uses the recorded set
     /// INSTEAD of the live world scan (a replay host's humans are all observers, which the scan skips anyway),
     /// and observer join-edges are suppressed so viewers stay free-flying spectators.</summary>
     public VortexArena.Net.Demo.IReplayEntitySource? ReplaySource { get; set; }
 
-    /// <summary>[T63] Re-broadcast a recorded server→client wire packet (an effect/sound/notification bundle,
-    /// leading control byte included) to every viewer — the replay host emits these as the demo playhead
-    /// crosses their recorded timestamps.
-    /// <para>Routes through <see cref="BroadcastPacket"/>, not the transport directly: today's only caller is
-    /// the replay drive in NetGame._Process (main thread, where this is a straight passthrough), but going
-    /// through the funnel keeps it ordered against worker-staged outbox packets and safe if it is ever called
-    /// from the sim worker.</para></summary>
+    /// <summary>[T63] Broadcast a raw server→client wire packet (leading control byte included) to every viewer.
+    /// <para>The replay drive no longer uses this: recorded events are drained by <see cref="FlushReplayEvents"/>
+    /// inside the encode so they stay ordered after their snapshot ([T76]). Kept for hosts that inject packets
+    /// of their own (the relay, T80). Routes through <see cref="BroadcastPacket"/>, so it is outbox-safe from
+    /// the sim worker.</para></summary>
     public void BroadcastRaw(ReadOnlySpan<byte> packet, bool reliable) => BroadcastPacket(packet, reliable);
 
     // Reused writers (the networking spec's allocation discipline: one writer per send path, reset+refilled).
@@ -141,10 +166,12 @@ public sealed class ServerNet : IDisposable
     // Per-recipient viewpoint clusters for the PVS entity cull: the viewer's own cluster plus the exit cluster
     // of every linked warpzone whose window the viewer can see (see RelevantEntitiesFor's warpzone union).
     private readonly List<int> _viewClustersScratch = new();
+    private readonly List<NVec3> _losEyesScratch = new(4);
+    private readonly List<int> _pvsPruneScratch = new();
     // Memoized "<classname> <netname>" catalog keys for model-less projectiles so BuildEntitySet doesn't
     // allocate a fresh interpolated string per projectile per tick-frame (3.2-4). Keyed by (classname, netname)
     // — both stable per projectile — so the set of distinct entries is tiny (one per projectile type).
-    private readonly Dictionary<(string, string), string> _projKeyCache = new();
+    private readonly Dictionary<(string, string, bool, int), string> _projKeyCache = new();
 
     // Small stable per-player net ids (humans AND bots), decoupled from the large/random ENet peer id and kept
     // below EntityNetBase so the player and non-player id spaces never collide.
@@ -203,6 +230,9 @@ public sealed class ServerNet : IDisposable
 
     // --- master-server registration (server browser): periodic heartbeat + answer getinfo probes ---
     private MasterServerLink? _master;
+
+    /// <summary>UDP port bound for out-of-band queries and rcon, or null if no OOB listener is active.</summary>
+    public int? RconPort => _master?.LocalEndPoint.Port;
     // DS-7: the modern announce lane (HTTPS to Conductor), running alongside the dpmaster heartbeat above.
     // Null until EnableMasterAnnounce. Its Tick only compares a clock and hands a value snapshot to a worker,
     // so it is safe on the pump thread; nothing here ever waits on the network.
@@ -245,6 +275,9 @@ public sealed class ServerNet : IDisposable
     /// <summary>Per-frame captured positional sounds (broadcast unreliable in the sound bundle, DP SV_StartSound).</summary>
     private readonly List<CapturedSound> _soundQueue = new();
 
+    /// <summary>Per-frame captured directional player damage hits (sent to the victim + their follow-spectators).</summary>
+    private readonly List<(Player Victim, NVec3 SourceOrigin, float Damage)> _damageIndicatorQueue = new();
+
     /// <summary>One connected client: its peer id, its player, the input ring + ack cursor.</summary>
     private readonly record struct CasingDelivery(int QueueIndex, bool FirstPerson);
 
@@ -255,12 +288,18 @@ public sealed class ServerNet : IDisposable
         public int NetId;               // the small stable entity id sent on the wire (not the raw ENet peer id)
         public Player? Player;          // null until the handshake completes
         public bool Accepted;
+        public bool AwaitingEditorSnapshot;
         public bool SentVisibleWaypoints;
         public uint WaypointSequence;
+        public byte[] ModeHudSent = Array.Empty<byte>(); // the last ModeHud packet (ServerNet.DemoLive.cs); empty = panels down
+        public VortexArena.Net.Replay.ReplayViewerLive? ReplayLive; // [T78 recorder gaps] replay send gates (ServerNet.DemoLive.cs)
         // Session-owned and naturally ordered by effect index. Reused after each send.
         public List<CasingDelivery>? CasingDeliveries;
         public int LastServerFlags;
         public WeatherOrder? LastWeather;
+        public VoteStatus? LastVoteStatus = VoteStatus.None;
+        public int VoteMenuRevision = -1;
+        public VoteMenuState? LastVoteMenuState;
         public bool AcceptsMapVisualSuggestions;
         public float? JoinNoticeAt;
         public OnslaughtDestruction? LastOnslaughtDestruction;
@@ -309,6 +348,16 @@ public sealed class ServerNet : IDisposable
 
         /// <summary>Per-client delta-compression baseline ring (the entity stream this client interpolates).</summary>
         public readonly ServerSnapshotHistory SnapHistory = new();
+
+        // Per-client exact PVS visibility memoization: static items and motionless entities skip recursive BSP
+        // descents whenever the peer's viewpoint cluster set and entity bounds match the previous tick.
+        public int PvsStamp;
+        public VortexArena.Formats.Bsp.BspPvs? LastPvs;
+        public readonly List<int> LastViewClusters = new(4);
+        public readonly Dictionary<int, (int Stamp, NVec3 Min, NVec3 Max, bool Visible)> PvsCache = new();
+
+        /// <summary>Per-peer deterministic LOS trace culling linger + PRNG state (sv_cullentities_trace).</summary>
+        public readonly PeerLosCullState LosCull = new();
 
         /// <summary>The movevars hash last sent to this client (re-send the block only when the physics changes).</summary>
         public uint LastMoveVarsHash;
@@ -374,6 +423,20 @@ public sealed class ServerNet : IDisposable
         public string PendingName = "";    // the requested name, applied on successful auth
         public string IdentityFingerprint = "";
 
+        /// <summary>[T80] What the client asked for in its handshake, and the join-password proof it sent with its
+        /// auth (empty = none). Judged by <see cref="EnforceJoinAccess"/> once the identity signature verifies.</summary>
+        public JoinIntent Intent;
+        public HandshakeWire.ClientFeatures Features; // [T80] e.g. the relay control bar's timeline message
+        public byte[] PasswordProof = System.Array.Empty<byte>();
+
+        /// <summary>[T80] Admitted as a spectator for the whole connection; counted against sv_maxspectators and
+        /// never against the maxplayers seats.</summary>
+        public bool SpectatorOnly;
+
+        /// <summary>[T80] Admitted on a server that takes no spectators: put into the match at once, may not
+        /// `spectate` (ClientManager.ClientInfo.MustPlay).</summary>
+        public bool MustPlay;
+
         /// <summary>True for the host's own in-process client (see <see cref="SetLocalClient"/>).</summary>
         public bool IsLocalHost;
 
@@ -411,6 +474,9 @@ public sealed class ServerNet : IDisposable
         // method (not a lambda) so Dispose() can unsubscribe and a re-host on a reused world won't double-subscribe.
         _world.Services.SoundImpl.Broadcast += OnSoundEmitted;
         _world.Services.SoundImpl.SamplePrecached += OnSoundPrecached;
+        VortexArena.Common.Gameplay.Damage.DamageSystem.PlayerDamaged += OnPlayerDamaged;
+        _killedByHandler = OnPlayerKilled;
+        VortexArena.Common.Gameplay.Damage.Combat.Death.Add(_killedByHandler, VortexArena.Common.Framework.HookOrder.Last);
 
         // Install the lag-compensation hook so hitscan weapon traces rewind other players to the shooter's view
         // time (antilag.qc). Weapons call LagComp.Begin/End ambiently; this routes it to our rewind/restore.
@@ -474,8 +540,15 @@ public sealed class ServerNet : IDisposable
     /// <summary>Convenience: start a server on <paramref name="port"/> and drive <paramref name="world"/>.</summary>
     public static ServerNet? Start(GameWorld world, int port, int maxClients = 32, string serverName = "VortexArena Server")
     {
-        NetTransport.Server? t = NetTransport.Server.Start(port, maxClients);
-        return t is null ? null : new ServerNet(t, world, serverName) { _maxClients = maxClients };
+        // [T80] Watch-only spectators get connections of their own beyond the maxplayers seats
+        // (ServerNet.Access.cs), so the transport opens seats + that reserve; the seat budget stays maxClients.
+        int spectatorReserve = SpectatorReserveFor(world, maxClients);
+        NetTransport.Server? t = NetTransport.Server.Start(port, maxClients + spectatorReserve);
+        return t is null ? null : new ServerNet(t, world, serverName)
+        {
+            _maxClients = maxClients,
+            _spectatorReserve = spectatorReserve,
+        };
     }
 
     /// <summary>Attach an in-process listen-server client transport bypassing ENet/UDP loopback.</summary>
@@ -497,7 +570,10 @@ public sealed class ServerNet : IDisposable
         int ticksRan = StepWorld(realDelta);
         PumpMods();
         PumpPendingDrops();
-        TransportSend(realDelta, ticksRan > 0);
+        // A movie samples the recording at n/fps, independently of simulation ticks. Even
+        // with the same world stamp the newer sample replaces the previous one in the
+        // view/clock histories, and the snapshot must precede this frame's event drain.
+        TransportSend(realDelta, ticksRan > 0 || (ReplaySource is not null && VideoCaptureHook.Active));
     }
 
     // =====================================================================================
@@ -560,7 +636,7 @@ public sealed class ServerNet : IDisposable
     // Wall time, not world time: a download must keep moving and a timeout must keep counting while the sim
     // is paused or slowed (slowmo 0), and the offer flow's rate limits are per real second.
     private static double WallSeconds =>
-        System.Diagnostics.Stopwatch.GetTimestamp() / (double)System.Diagnostics.Stopwatch.Frequency;
+        System.Diagnostics.Stopwatch.GetTimestamp() / (double)System.Diagnostics.Stopwatch.Frequency; // capture-audit: download and offer rate limits: network only
 
     /// <summary>Once per host step: send the offer frames and file pieces that are due, apply the offer
     /// timeouts, and drop the peers the offer flow says must go. Then hand the messages of the clients' mods to
@@ -657,6 +733,14 @@ public sealed class ServerNet : IDisposable
             lock (_simGate)
                 using (Prof.Sample("net.send")) EncodeGameState(); // → SendPacket stages (OnSimWorker)
             System.Threading.Interlocked.Exchange(ref _pendingBroadcastFlag, 1); // flush/master cadence signal
+        }
+        else if (_world.Simulation.TimeScale != _lastSentTimeScale)
+        {
+            // slowmo changed while 0 ticks ran (e.g. slowmo 0 pause or between slowed ticks): push MatchState
+            // immediately so remote clients adopt the new timescale without waiting for a sim tick.
+            lock (_simGate)
+                SendMatchState();
+            System.Threading.Interlocked.Exchange(ref _pendingBroadcastFlag, 1);
         }
     }
 
@@ -912,13 +996,15 @@ public sealed class ServerNet : IDisposable
         _world.RefreshZeroInput();   // the default InputProvider's shared zero input follows the live tick too
         // The engine keeps wall-clock APIs out of the sim source (DeterminismTests) — the host injects the clock.
         _world.Simulation.WallClock ??= static () =>
-            System.Diagnostics.Stopwatch.GetTimestamp() / (double)System.Diagnostics.Stopwatch.Frequency;
+            System.Diagnostics.Stopwatch.GetTimestamp() / (double)System.Diagnostics.Stopwatch.Frequency; // capture-audit: live sim backlog pacing; a capture steps the replay playhead by the drive's fixed step
         _world.Simulation.BacklogDropSeconds =
             (string.IsNullOrWhiteSpace(cv.GetString("sv_overload_timedrop")) || cv.GetFloat("sv_overload_timedrop") != 0f)
                 ? 0.1f : 0f;
         string budgetMs = cv.GetString("sv_catchup_wallbudget_ms");
-        _world.Simulation.CatchupWallBudgetSeconds =
-            (string.IsNullOrWhiteSpace(budgetMs) ? 0f : MathF.Max(0f, cv.GetFloat("sv_catchup_wallbudget_ms"))) / 1000f;
+        // [T65] Never under video capture: a wall-clock cap on catch-up ticks would make how many ticks a frame runs
+        // depend on the machine's speed (PresentationDeterminism).
+        _world.Simulation.CatchupWallBudgetSeconds = VortexArena.Common.Presentation.PresentationDeterminism.Active ? 0f
+            : (string.IsNullOrWhiteSpace(budgetMs) ? 0f : MathF.Max(0f, cv.GetFloat("sv_catchup_wallbudget_ms"))) / 1000f;
 
         // The world runs its fixed ticks, pulling each client's queued input via ProvideInput and firing
         // effect/notification emissions into our sinks. ticksRan == 0 when the host renders faster than 72 Hz.
@@ -940,6 +1026,8 @@ public sealed class ServerNet : IDisposable
             else
                 DriveObserverJoins();
         }
+        else
+            DriveReplayFollowButtons(); // [T78 recorder gaps] +attack / +attack2 cycle the followed recorded player
         return ticksRan;
     }
 
@@ -969,9 +1057,11 @@ public sealed class ServerNet : IDisposable
         SendScoreboardIgnores();
         SendMinigameState(); // [T38] push per-peer minigame session snapshots (reliable channel)
         SendMatchState();    // global match clock (GAMESTARTTIME/TIMELIMIT/warmup) → TIMER panel
+        SendVotes();         // the running vote and the vote menu
         SendMapVote();       // per-peer end-of-match map/gametype ballot (QC ENT_CLIENT_MAPVOTE) → MapVotePanel
         SendWaypoints(); // per-peer waypoint sprites (CTF flags + player pings…) → 3D markers + radar icons
         SendOnslaughtDestruction();
+        SendModeHud();      // Race/CTS timer + splits + records, Assault role → the player and their spectators
         SendWarpzoneCameraPoses();
         SendRadarLinks(); // Onslaught control-point/generator connection lines (QC ENT_CLIENT_RADARLINK) → radar
         SendItemsTime(); // per-peer item respawn-time table (QC itemstime IT_Write) → ItemsTimePanel countdowns
@@ -988,9 +1078,17 @@ public sealed class ServerNet : IDisposable
         // the world is identical to the last broadcast: re-encoding a duplicate snapshot per peer is pure waste.
         // Sending at the sim rate (DP networks at sys_ticrate, not the render rate) also lets a 0-tick frame
         // after a hitch recover a frame sooner. Events/minigame state are only produced inside a tick.
+        bool pushedSlowmo = false;
         using (Prof.Sample("net.send"))
-        if (worldAdvanced)
-            EncodeGameState();
+        {
+            if (worldAdvanced)
+                EncodeGameState();
+            else if (_world.Simulation.TimeScale != _lastSentTimeScale)
+            {
+                SendMatchState();
+                pushedSlowmo = true;
+            }
+        }
 
         // Master-server registration: answer browser probes + re-heartbeat periodically. Variance program WS4:
         // not every render frame — at 144+ fps ~2/3 of frames run 0 ticks and polling the master socket on each
@@ -1010,7 +1108,7 @@ public sealed class ServerNet : IDisposable
         // Variance program WS4: only on tick frames — snapshots/bundles are only queued when the world advanced,
         // so a 0-tick flush had nothing to push; the rare 0-tick queued reply (a handshake accept from this
         // frame's TransportReceive) departs on the NEXT frame's Poll (enet service sends too) — ≤1 render frame.
-        if (worldAdvanced)
+        if (worldAdvanced || pushedSlowmo)
             using (Prof.Sample("net.flush")) _transport.Flush();
     }
 
@@ -1031,7 +1129,7 @@ public sealed class ServerNet : IDisposable
     {
         foreach (PeerState st in _peers.Values)
         {
-            if (!st.Accepted || st.Player is not { IsObserver: true } observer)
+            if (!st.Accepted || st.Rejected || st.Player is not { IsObserver: true } observer)
                 continue;
             // A REQUIRED mod (sv_mod_required 1): the client watches until it is running the mod. For an
             // optional mod MayPlay is true from the moment the offer is made, so this never holds anyone.
@@ -1046,7 +1144,12 @@ public sealed class ServerNet : IDisposable
                 attack = (b & InputButtons.Attack) != 0;
                 attack2 = (b & InputButtons.Attack2) != 0;
             }
-            _world.Clients.ObserverOrSpectatorThink(observer, jump, attack, attack2);
+            if (!_world.Clients.ObserverOrSpectatorThink(observer, jump, attack, attack2) && st.MustPlay)
+            {
+                // The roster has released the seat. Stop sending snapshots during the rejection linger.
+                st.Accepted = false;
+                RejectAndDropLater(st.PeerId, "Could not join the match. This server does not accept spectators.");
+            }
         }
     }
 
@@ -1077,7 +1180,9 @@ public sealed class ServerNet : IDisposable
             try
             {
                 _master = new MasterServerLink(candidate);
-                _master.GetInfoRequested += (from, _) => _master!.SendInfoResponse(from, BuildServerInfo(gamePort));
+                // The challenge is echoed: the browser matches on it, and Conductor lists nothing whose reply
+                // lacks it (announce-v1 §4).
+                _master.GetInfoRequested += (from, challenge) => _master!.SendInfoResponse(from, BuildServerInfo(gamePort), challenge);
                 WireRcon(candidate); // DS-6: rcon rides the same OOB socket
                 GD.Print($"[ServerNet] LAN discovery: answering getinfo on UDP {candidate} (game port {gamePort}).");
                 return;
@@ -1094,8 +1199,11 @@ public sealed class ServerNet : IDisposable
     {
         bool freshLink = _master is null;
         _master ??= new MasterServerLink();
-        _master.GetInfoRequested += (from, _) => _master!.SendInfoResponse(from, BuildServerInfo(port));
-        if (freshLink) WireRcon(_master.LocalEndPoint.Port); // DS-6: only wire once per link (EnableLanDiscovery may have already)
+        if (freshLink)
+        {
+            _master.GetInfoRequested += (from, challenge) => _master!.SendInfoResponse(from, BuildServerInfo(port), challenge);
+            WireRcon(_master.LocalEndPoint.Port); // DS-6: only wire once per link (EnableLanDiscovery may have already)
+        }
         foreach (string addr in masters)
         {
             if (TryResolve(addr, out IPEndPoint? ep))
@@ -1206,14 +1314,17 @@ public sealed class ServerNet : IDisposable
             NetProtocol: unchecked((int)NetProtocol.BuildParity()),
             Mutators: ActiveMutatorNames(),
             SvPublic: (int)cv.GetFloat("sv_public"),
-            // No join-password cvar exists in this port yet; the identity handshake (SessionAuth) is the
-            // access story. Reported honestly as false rather than guessed from an unrelated cvar.
-            PasswordProtected: false,
+            // [T80] sv_password: the browser shows a lock and the player knows to set `password` first.
+            PasswordProtected: cv.GetString("sv_password").Length > 0,
             AvailableForControl: offerControl,
             ControlKeyFingerprint: offerControl ? fingerprint : null,
             ReportCatalog: reportCatalog,
             PackagePaths: packages ?? System.Array.Empty<string>(),
-            CatalogDownloadUrl: cv.GetString("sv_master_catalog_url"));
+            CatalogDownloadUrl: cv.GetString("sv_master_catalog_url"),
+            // announce-v1 §3 query_port: the game socket is ENet and drops the master's getinfo challenge,
+            // so the challenge has to go to the out-of-band socket EnableLanDiscovery bound beside it. Null
+            // when none bound (all eight candidates taken): nothing here could answer the challenge anyway.
+            QueryPort: _master?.LocalEndPoint.Port);
     }
 
     /// <summary>
@@ -1375,6 +1486,7 @@ public sealed class ServerNet : IDisposable
         if (prettyMutators.Length > 0)
             info["modifications"] = prettyMutators;
 
+        AddRelayServerInfo(info); // [T80] vx_relay (and a relay host's own keys) for the server browser
         info["qcstatus"] = BuildQcStatus();
         return info;
     }
@@ -1486,9 +1598,14 @@ public sealed class ServerNet : IDisposable
     private void OnPeerDisconnectedCore(int peerId)
     {
         _mods?.PeerDisconnected(peerId);
+        RelayPeerLeft(peerId); // [T80] release a relay viewer's DVR playback
+        ReplayFollowPeerLeft(peerId); // [T78 recorder gaps]
         if (_peers.Remove(peerId, out PeerState? st) && st.Player is not null)
         {
+            st.Player.TelemetryShot = null;
+            _combatContext.RemovePlayer(st.NetId);
             _byPlayer.Remove(st.Player);
+            _world.Commands.EditorOps?.EnqueueRemoveClient(st.Player.GetHashCode());
             _antilag.Remove(st.Player);
             _lastSnapOrigin.Remove(st.Player);
             _statusBlob.Remove(st.Player);
@@ -1539,6 +1656,14 @@ public sealed class ServerNet : IDisposable
             case NetControl.MapVisualSubscription:
                 if (channel == NetProtocol.ReliableChannel)
                     HandleMapVisualSubscription(from, ref r);
+                break;
+            case NetControl.ReplayFollow: // [T78 recorder gaps] a replay viewer's followed player (ServerNet.DemoLive.cs)
+                if (channel == NetProtocol.ReliableChannel)
+                    HandleReplayFollow(from, ref r);
+                break;
+            case NetControl.VoteMenuCall:
+                if (channel == NetProtocol.ReliableChannel)
+                    HandleVoteMenuCall(from, ref r);
                 break;
             default:
                 // unknown / not-server-bound control byte — ignore (a malformed or out-of-phase packet).
@@ -1698,8 +1823,15 @@ public sealed class ServerNet : IDisposable
         _transport.Flush();
     }
 
+    private readonly System.Collections.Concurrent.ConcurrentQueue<int> _pendingEditorSnapshotPeers = new();
+
+    /// <summary>Dequeue the next remote co-editor peer waiting for its initial <see cref="NetControl.EditorSnapshot"/>.</summary>
+    public bool TryDequeueEditorSnapshotPeer(out int peerId)
+        => _pendingEditorSnapshotPeers.TryDequeue(out peerId);
+
     /// <summary>
-    /// Broadcast one applied map-editor op to every accepted client (design doc §11.7, phase E6).
+    /// Broadcast one applied map-editor op to every accepted client that has already received its initial
+    /// document snapshot (design doc §11.7, phase E6).
     ///
     /// The line is the op as it was APPLIED, so a create carries the id the server assigned rather than a
     /// request for one — that is what keeps every peer's document numbered identically. Sent to the sender too:
@@ -1724,9 +1856,94 @@ public sealed class ServerNet : IDisposable
             _scratchWriter.WriteByte(at + len < wireLine.Length ? (byte)1 : (byte)0);   // more to come
             _scratchWriter.WriteString(wireLine.Substring(at, len));
             foreach (PeerState st in _peers.Values)
-                if (st.Accepted)
+                if (st.Accepted && !st.AwaitingEditorSnapshot)
                     SendPacket(st.PeerId, _scratchWriter.WrittenSpan, reliable: true);
         }
+    }
+
+    private void SendEditorOpToPeer(int peerId, string wireLine)
+    {
+        if (string.IsNullOrEmpty(wireLine))
+            return;
+
+        for (int at = 0; at < wireLine.Length; at += EditorOpChunkChars)
+        {
+            int len = Math.Min(EditorOpChunkChars, wireLine.Length - at);
+            _scratchWriter.Reset();
+            _scratchWriter.WriteByte((byte)NetControl.EditorOp);
+            _scratchWriter.WriteByte(at + len < wireLine.Length ? (byte)1 : (byte)0);
+            _scratchWriter.WriteString(wireLine.Substring(at, len));
+            SendPacket(peerId, _scratchWriter.WrittenSpan, reliable: true);
+        }
+    }
+
+    /// <summary>
+    /// Send a compressed <see cref="VortexArena.Formats.Vmap.VmapSnapshotWire"/> document snapshot to one
+    /// joining co-editor peer, followed atomically by any <paramref name="trailingOps"/> applied while the
+    /// snapshot was encoding, then clear its <see cref="PeerState.AwaitingEditorSnapshot"/> gate so future
+    /// <see cref="BroadcastEditorOp"/> calls reach it normally.
+    /// </summary>
+    public bool SendEditorSnapshot(int peerId, byte[] compressedSnapshot, IReadOnlyList<string>? trailingOps = null)
+    {
+        if (compressedSnapshot is null || compressedSnapshot.Length == 0)
+            return false;
+        if (!_peers.TryGetValue(peerId, out PeerState? st) || !st.Accepted)
+            return false;
+
+        foreach ((byte flags, int totalBytes, ReadOnlyMemory<byte> chunk) in
+                 VortexArena.Formats.Vmap.VmapSnapshotWire.SplitChunks(compressedSnapshot))
+        {
+            _scratchWriter.Reset();
+            _scratchWriter.WriteByte((byte)NetControl.EditorSnapshot);
+            _scratchWriter.WriteByte(flags);
+            if ((flags & VortexArena.Formats.Vmap.VmapSnapshotWire.FlagFirst) != 0)
+                _scratchWriter.WriteLong(totalBytes);
+            _scratchWriter.WriteUShort(chunk.Length);
+            _scratchWriter.WriteBytes(chunk.Span);
+            SendPacket(peerId, _scratchWriter.WrittenSpan, reliable: true);
+        }
+
+        if (trailingOps is not null)
+        {
+            for (int i = 0; i < trailingOps.Count; i++)
+                SendEditorOpToPeer(peerId, trailingOps[i]);
+        }
+
+        st.AwaitingEditorSnapshot = false;
+        _transport.Flush();
+        return true;
+    }
+
+    /// <summary>Release a peer from <see cref="PeerState.AwaitingEditorSnapshot"/> if snapshot encoding failed.</summary>
+    public void ClearAwaitingEditorSnapshot(int peerId)
+    {
+        if (_peers.TryGetValue(peerId, out PeerState? st))
+            st.AwaitingEditorSnapshot = false;
+    }
+
+    /// <summary>
+    /// Send one remote co-editor its personal server-tracked undo/redo availability and labels so its HUD and
+    /// Undo/Redo buttons mirror its own stack rather than other mappers' edits.
+    /// </summary>
+    public void SendEditorUndoState(Player player, bool canUndo, bool canRedo, string? undoLabel, string? redoLabel)
+    {
+        if (player is null)
+            return;
+        if (!_byPlayer.TryGetValue(player, out PeerState? st) || !st.Accepted)
+            return;
+        if (st.PeerId == NetTransport.LocalLoopbackPeerId)
+            return;
+
+        byte flags = 0;
+        if (canUndo) flags |= 1;
+        if (canRedo) flags |= 2;
+
+        _scratchWriter.Reset();
+        _scratchWriter.WriteByte((byte)NetControl.EditorUndoState);
+        _scratchWriter.WriteByte(flags);
+        _scratchWriter.WriteString(undoLabel ?? string.Empty);
+        _scratchWriter.WriteString(redoLabel ?? string.Empty);
+        SendPacket(st.PeerId, _scratchWriter.WrittenSpan, reliable: true);
     }
 
     /// <summary>
@@ -1902,11 +2119,13 @@ public sealed class ServerNet : IDisposable
         int MonstersKilled,
         int SecretsTotal,
         int SecretsFound,
-        ulong MapWeapons);
+        ulong MapWeapons,
+        int TimeScaleBits);
 
     private readonly record struct ItemsTimeKey(bool Valid, int Tier, bool SendFull, int Count, ulong TableHash);
 
     private float _nextMatchStateSend;
+    private float _lastSentTimeScale = float.NaN;
     private MatchStateKey _lastMatchStateKey;
     private Func<Player, int>? _countLiveMinesDelegate;
 
@@ -1916,6 +2135,8 @@ public sealed class ServerNet : IDisposable
     /// second. Reliable + tiny (~18 bytes). Same field order as <see cref="ClientNet.HandleMatchState"/>.</summary>
     private void SendMatchState()
     {
+        if (TrySendReplayMatchState()) // [T78] a replay shows the recorded match clock
+            return;
         float gameStart = _world.GameStartTime;
         // A mode with no match clock reports NO limit, whatever the cvar happens to say — that is what makes
         // the HUD timer count up (TimerPanel: countUp = increment || timelimit <= 0).
@@ -1945,6 +2166,7 @@ public sealed class ServerNet : IDisposable
         int secretsTotal = MapObjectsState.SecretsTotal;
         int secretsFound = MapObjectsState.SecretsFound;
         ulong mapWeapons = _world.MapWeaponBits;
+        float timeScale = ResolveSlowmo(_world.Services.Cvars);
 
         var key = new MatchStateKey(
             Valid: true,
@@ -1960,31 +2182,38 @@ public sealed class ServerNet : IDisposable
             MonstersKilled: monstersKilled,
             SecretsTotal: secretsTotal,
             SecretsFound: secretsFound,
-            MapWeapons: mapWeapons);
+            MapWeapons: mapWeapons,
+            TimeScaleBits: BitConverter.SingleToInt32Bits(timeScale));
         if (key == _lastMatchStateKey && _world.Time < _nextMatchStateSend)
             return;
         _lastMatchStateKey = key;
+        _lastSentTimeScale = timeScale;
         _nextMatchStateSend = _world.Time + 1f;
 
         _scratchWriter.Reset();
         _scratchWriter.WriteByte((byte)NetControl.MatchState);
-        _scratchWriter.WriteFloat(gameStart);
-        _scratchWriter.WriteFloat(timeLimitSec);
-        _scratchWriter.WriteBool(warmup);
-        _scratchWriter.WriteFloat(warmupLimit);
-        _scratchWriter.WriteBool(intermission);
-        _scratchWriter.WriteString(nextMap);
-        _scratchWriter.WriteLong(overtimes); // 32-bit: OVERTIME_SUDDENDEATH (1<<24) exceeds the 24-bit range
-        // [W14a] QC randomseed.cnt (0..65535) — APPENDED at the END (an old client stops reading before this and is
-        // unaffected; ClientNet.HandleMatchState reads it in this same trailing position). Reserve a comment for any
-        // future trailing match-state field: it MUST go AFTER this and be read in the same order.
-        _scratchWriter.WriteUShort(randomSeed);
-        _scratchWriter.WriteLong(monstersTotal);
-        _scratchWriter.WriteLong(monstersKilled);
-        _scratchWriter.WriteLong(secretsTotal);
-        _scratchWriter.WriteLong(secretsFound);
-        _scratchWriter.WriteULong((uint)mapWeapons);
-        _scratchWriter.WriteULong((uint)(mapWeapons >> 32));
+        // [T78] The body layout is MatchStateWire (shared with ClientNet.HandleMatchState and the demo's rebase of
+        // the game start, which must stay the first field). [W14a] randomSeed and everything after it are trailing
+        // fields an old client stops reading before; any future field goes after them, in MatchStateWire.
+        new MatchStateWire
+        {
+            GameStart = gameStart,
+            TimeLimitSeconds = timeLimitSec,
+            Warmup = warmup,
+            WarmupLimit = warmupLimit,
+            Intermission = intermission,
+            NextMap = nextMap,
+            Overtimes = overtimes,
+            RandomSeed = randomSeed,
+            MonstersTotal = monstersTotal,
+            MonstersKilled = monstersKilled,
+            SecretsTotal = secretsTotal,
+            SecretsFound = secretsFound,
+            MapWeaponBits = mapWeapons,
+            HasTimeScale = true,
+            TimeScale = timeScale,
+        }.Write(_scratchWriter);
+        RecordDemoMatchState(_scratchWriter.WrittenSpan); // [T78] the demo keeps the match clock (game start stays first)
 
         foreach (PeerState st in _peers.Values)   // real network peers (matches BroadcastSnapshots; excludes bots)
             if (st.Accepted && st.Player is not null)
@@ -1993,89 +2222,130 @@ public sealed class ServerNet : IDisposable
 
     private float _nextMapVoteSend;
     private bool _lastMapVoteShowing;
+    private int _lastMapVoteRevision;
 
-    /// <summary>QC the <c>mapvote</c> net entity (server/mapvoting.qc) sent to every client: push the live
-    /// end-of-match ballot so a pure remote client's <c>MapVotePanel</c> (QC client/mapvoting.qc MapVote_Draw)
-    /// lights up. Sent PER-PEER because the own-vote field (QC <c>mv_ownvote</c>) differs per client — the rest of
-    /// the ballot is identical, but stamping each peer's <see cref="MapVoting.SelectionOf"/> is cheap. Throttled to
-    /// ~2×/s while the vote runs (live counts), plus an immediate edge send on the running→idle transition so the
-    /// panel hides promptly. Field order mirrors <c>ClientNet.HandleMapVote</c>. Reliable channel.</summary>
+    /// <summary>QC the <c>mapvote</c> net entity (server/mapvoting.qc) sent to every client: the live end-of-match
+    /// ballot. Sent per peer because each one's own vote differs. Twice a second while the vote runs, at once when
+    /// something is banned, drops out or wins, and once more when the vote is gone so the screen closes. Reliable.</summary>
     private void SendMapVote()
     {
+        if (TrySendReplayMapVote()) // [T78 recorder gaps] a replay shows the recorded ballot
+            return;
         MapVoting vote = _world.MapVote;
         // QC mv_active: the panel draws while the vote runs or while the finished winner is being revealed.
         bool showing = vote.Running || (vote.Finished && !string.IsNullOrEmpty(vote.WinningMap));
-        if (!showing)
-        {
-            // Edge: send one final "not showing" frame so a remote panel clears, then go quiet.
-            if (!_lastMapVoteShowing)
-                return;
-            _lastMapVoteShowing = false;
-        }
-        else
-        {
-            // Throttle live updates to ~2×/s except on the first showing frame (push the ballot identity at once).
-            if (_lastMapVoteShowing && _world.Time < _nextMapVoteSend)
-                return;
-            _lastMapVoteShowing = true;
-            _nextMapVoteSend = _world.Time + 0.5f;
-        }
+        if (!showing && !_lastMapVoteShowing)
+            return;
+        if (showing && _lastMapVoteShowing && vote.Revision == _lastMapVoteRevision && _world.Time < _nextMapVoteSend)
+            return;
+        _lastMapVoteShowing = showing;
+        _lastMapVoteRevision = vote.Revision;
+        _nextMapVoteSend = _world.Time + 0.5f;
 
-        IReadOnlyList<MapVoteCandidate> cands = vote.Candidates;
-        // The reliable ballot can arrive independently of the unreliable movement snapshot.
-        // Send its server-time sample and absolute timeout on the same simulation clock.
-        float serverTime = _world.Time;
-        float deadline = vote.Timeout > 0f ? vote.Timeout : -1f;
-        // QC mv_winner (1-based, 0 = not yet): the ballot index of the chosen map among the non-abstain options.
-        int winner1Based = 0;
-        if (vote.Finished && !string.IsNullOrEmpty(vote.WinningMap))
+        // [T78 recorder gaps] Record the spectator ballot (no own vote, cannot choose) in the live MapVoteWire format.
+        if (DemoSink is not null)
         {
-            int slot = 0;
-            foreach (MapVoteCandidate c in cands)
-            {
-                if (c.IsAbstain) continue;
-                slot++;
-                if (string.Equals(c.MapName, vote.WinningMap, System.StringComparison.OrdinalIgnoreCase)) { winner1Based = slot; break; }
-            }
+            _scratchWriter.Reset();
+            _scratchWriter.WriteByte((byte)NetControl.MapVote);
+            MapVoteBallot recorded = _world.MapVoteFor(_demoSpectatorView, NetIdForPlayer);
+            if (recorded.Showing)
+                recorded = recorded with { Own = -1, CanChoose = false };
+            MapVoteWire.Write(_scratchWriter, recorded);
+            RecordDemoMapVote(_scratchWriter.WrittenSpan);
         }
 
         foreach (PeerState st in _peers.Values)   // real network peers (matches SendMatchState; excludes bots)
         {
             if (!st.Accepted || st.Player is null)
                 continue;
-
             _scratchWriter.Reset();
             _scratchWriter.WriteByte((byte)NetControl.MapVote);
-            _scratchWriter.WriteBool(showing);
-            _scratchWriter.WriteBool(vote.Finished);
-            _scratchWriter.WriteBool(vote.IsGametypeVote);
-            _scratchWriter.WriteBool(_world.Services.Cvars.GetFloat("sv_vote_gametype_detail") != 0f); // QC mv_detail
-            _scratchWriter.WriteFloat(serverTime);
-            _scratchWriter.WriteFloat(deadline);
-            _scratchWriter.WriteShort(winner1Based);
-            // QC mv_ownvote: this peer's choice, including the appended abstain row (-1 = none).
-            _scratchWriter.WriteShort(vote.BallotSelectionOf(st.Player));
-            // QC mv_abstain: the appended "Don't care" slot is present on the ballot.
-            bool abstain = false;
-            foreach (MapVoteCandidate c in cands) if (c.IsAbstain) { abstain = true; break; }
-            _scratchWriter.WriteBool(abstain);
-            // Candidate list (excluding the abstain slot — the client renders it from the abstain flag). The
-            // client computes the pic/pretty-name/description from the name itself (GameTypes registry / map pic),
-            // exactly like the listen-server feed in NetGame.UpdateMapVotePanel, so only the raw fields ride here.
-            int n = 0;
-            foreach (MapVoteCandidate c in cands) if (!c.IsAbstain) n++;
-            _scratchWriter.WriteByte((byte)n);
-            foreach (MapVoteCandidate c in cands)
-            {
-                if (c.IsAbstain) continue;
-                _scratchWriter.WriteString(c.MapName);
-                _scratchWriter.WriteShort(c.Available ? c.Votes : -1); // QC mv_votes: -1 = unavailable/hidden
-                _scratchWriter.WriteBool(c.Available);
-                _scratchWriter.WriteString(c.Suggester ?? "");
-            }
-
+            MapVoteWire.Write(_scratchWriter, _world.MapVoteFor(st.Player, NetIdForPlayer));
             SendPacket(st.PeerId, _scratchWriter.WrittenSpan, reliable: true);
         }
+    }
+
+    private float _nextVoteStatusCheck, _nextVoteMenuCheck;
+
+    /// <summary>The running vote, the vote menu, and what of it each player can call. Each goes to a peer only when it
+    /// differs from what that peer was sent last.</summary>
+    private void SendVotes()
+    {
+        float now = _world.Time;
+        bool status = now >= _nextVoteStatusCheck || _nextVoteStatusCheck - now > 1f;
+        bool menu = now >= _nextVoteMenuCheck || _nextVoteMenuCheck - now > 1f;
+        if (status) _nextVoteStatusCheck = now + 0.1f;
+        if (menu) _nextVoteMenuCheck = now + 0.5f;
+        if (!status && !menu)
+            return;
+        foreach (PeerState st in _peers.Values)
+        {
+            if (!st.Accepted || st.Player is null)
+                continue;
+            if (status) SendVoteStatus(st);
+            if (menu) SendVoteMenu(st);
+        }
+    }
+
+    private void SendVoteStatus(PeerState st)
+    {
+        VoteStatus status = _world.Voting.StatusFor(st.Player!, NetIdForPlayer);
+        if (status.SameAs(st.LastVoteStatus))
+            return;
+        st.LastVoteStatus = status;
+        _scratchWriter.Reset();
+        _scratchWriter.WriteByte((byte)NetControl.VoteStatus);
+        VoteStatusWire.Write(_scratchWriter, status);
+        SendPacket(st.PeerId, _scratchWriter.WrittenSpan, reliable: true);
+    }
+
+    private void SendVoteMenu(PeerState st)
+    {
+        VoteMenu? menu = _world.VoteMenu.Menu;
+        int revision = menu?.Revision ?? 0;
+        if (st.VoteMenuRevision != revision)
+        {
+            st.VoteMenuRevision = revision;
+            st.LastVoteMenuState = null;
+            _scratchWriter.Reset();
+            _scratchWriter.WriteByte((byte)NetControl.VoteMenu);
+            VoteMenuWire.Write(_scratchWriter, menu);
+            SendPacket(st.PeerId, _scratchWriter.WrittenSpan, reliable: true);
+        }
+        if (_world.VoteMenu.StateFor(st.Player!) is not { } state || state.SameAs(st.LastVoteMenuState))
+            return;
+        st.LastVoteMenuState = state;
+        _scratchWriter.Reset();
+        _scratchWriter.WriteByte((byte)NetControl.VoteMenuState);
+        VoteMenuStateWire.Write(_scratchWriter, state);
+        SendPacket(st.PeerId, _scratchWriter.WrittenSpan, reliable: true);
+    }
+
+    /// <summary>A player picked a tile of the vote menu. It passes the same gates as a typed command: bans, and the
+    /// limit on how fast a client may send them.</summary>
+    private void HandleVoteMenuCall(int peerId, ref BitReader r)
+    {
+        if (VoteMenuCallWire.Read(ref r) is not { } call
+            || !_peers.TryGetValue(peerId, out PeerState? st) || !st.Accepted || st.Player is null)
+            return;
+        if (!st.BanChecked)
+        {
+            st.BanChecked = true;
+            if (_world.Bans.MaybeEnforceBan(st.Player))
+                return;
+        }
+        if (!ClientCommandRegistry.TryPassFlood(ref st.CmdFloodTime, _world.Time,
+                Cvars.FloatOr("sv_clientcommand_antispam_count", 8f), Cvars.FloatOr("sv_clientcommand_antispam_time", 1f)))
+        {
+            SendPrint(peerId, "^3CMD FLOOD CONTROL: wait a moment before calling a vote.");
+            return;
+        }
+        if (_world.VoteMenu.Call(st.Player, call, out bool menuChanged) is { } refusal)
+            SendPrint(peerId, refusal);
+        if (menuChanged)
+            st.VoteMenuRevision = -1;   // send it again even if it is the one they were sent before
+        SendVoteMenu(st);
+        SendVoteStatus(st);
     }
 
     private void HandleMapVisualSubscription(int peerId, ref BitReader reader)
@@ -2194,44 +2464,62 @@ public sealed class ServerNet : IDisposable
     /// countdowns. Reliable + small; resent to a peer only when ITS view changes (the table, the tier, or its
     /// own send-gate flipping on join/observe/spawn — covers QC's ClientConnect / MakePlayerObserver / PlayerSpawn
     /// hooks). The client decode mirrors this field order (<see cref="ClientNet.HandleItemsTime"/>).</summary>
+    private VortexArena.Common.Gameplay.ItemstimeMutator? _cachedItemstimeMutator;
+    private System.Collections.Generic.IReadOnlyDictionary<string, float>? _lastItemsTimeRef;
+    private ulong _lastItemsTimeHash;
+
     private void SendItemsTime()
     {
-        if (VortexArena.Common.Gameplay.Mutators.ByName("itemstime")
-            is not VortexArena.Common.Gameplay.ItemstimeMutator itm || !itm.IsEnabled)
+        RecordDemoItemsTime(); // [T78 recorder gaps] the spectator's table into the recording (ServerNet.DemoLive.cs)
+        if (TrySendReplayItemsTime()) // [T78 recorder gaps] a replay shows the recorded table
+            return;
+        _cachedItemstimeMutator ??= VortexArena.Common.Gameplay.Mutators.ByName("itemstime") as VortexArena.Common.Gameplay.ItemstimeMutator;
+        if (_cachedItemstimeMutator is not { IsEnabled: true } itm)
             return;
 
         int tier = itm.Tier; // QC STAT(ITEMSTIME) = autocvar_sv_itemstime (0/1/2)
         bool warmup = _world.Warmup.WarmupStage;
         System.Collections.Generic.IReadOnlyDictionary<string, float> times = itm.CurrentTimes;
 
-        // Order-independent zero-alloc hash over the current item-respawn table (centisecond precision matching F2).
-        ulong tableHash = 14695981039346656037UL;
+        // ItemstimeMutator.CurrentTimes is an immutable snapshot swapped only when contents change: reuse the
+        // previous hash directly by reference instead of re-hashing every item name at 64 Hz.
         int itemCount = times.Count;
-        if (times is Dictionary<string, float> concreteTimes)
+        ulong tableHash;
+        if (ReferenceEquals(times, _lastItemsTimeRef))
         {
-            foreach (KeyValuePair<string, float> kv in concreteTimes)
-            {
-                ulong entryHash = 14695981039346656037UL;
-                string k = kv.Key;
-                for (int c = 0; c < k.Length; c++)
-                    entryHash = (entryHash ^ k[c]) * 1099511628211UL;
-                int centi = (int)MathF.Round(kv.Value * 100f);
-                entryHash = (entryHash ^ unchecked((uint)centi)) * 1099511628211UL;
-                tableHash ^= entryHash;
-            }
+            tableHash = _lastItemsTimeHash;
         }
         else
         {
-            foreach (KeyValuePair<string, float> kv in times)
+            tableHash = 14695981039346656037UL;
+            if (times is Dictionary<string, float> concreteTimes)
             {
-                ulong entryHash = 14695981039346656037UL;
-                string k = kv.Key;
-                for (int c = 0; c < k.Length; c++)
-                    entryHash = (entryHash ^ k[c]) * 1099511628211UL;
-                int centi = (int)MathF.Round(kv.Value * 100f);
-                entryHash = (entryHash ^ unchecked((uint)centi)) * 1099511628211UL;
-                tableHash ^= entryHash;
+                foreach (KeyValuePair<string, float> kv in concreteTimes)
+                {
+                    ulong entryHash = 14695981039346656037UL;
+                    string k = kv.Key;
+                    for (int c = 0; c < k.Length; c++)
+                        entryHash = (entryHash ^ k[c]) * 1099511628211UL;
+                    int centi = (int)MathF.Round(kv.Value * 100f);
+                    entryHash = (entryHash ^ unchecked((uint)centi)) * 1099511628211UL;
+                    tableHash ^= entryHash;
+                }
             }
+            else
+            {
+                foreach (KeyValuePair<string, float> kv in times)
+                {
+                    ulong entryHash = 14695981039346656037UL;
+                    string k = kv.Key;
+                    for (int c = 0; c < k.Length; c++)
+                        entryHash = (entryHash ^ k[c]) * 1099511628211UL;
+                    int centi = (int)MathF.Round(kv.Value * 100f);
+                    entryHash = (entryHash ^ unchecked((uint)centi)) * 1099511628211UL;
+                    tableHash ^= entryHash;
+                }
+            }
+            _lastItemsTimeRef = times;
+            _lastItemsTimeHash = tableHash;
         }
 
         foreach (PeerState st in _peers.Values)
@@ -2398,6 +2686,8 @@ public sealed class ServerNet : IDisposable
 
     private void SendOnslaughtDestruction()
     {
+        if (TrySendReplayOnslaughtDestruction()) // a replay shows the recorded one
+            return;
         OnslaughtDestruction? state = (_world.GameType as Onslaught)?.CpCombat.GeneratorDestruction;
         foreach (PeerState peer in _peers.Values)
         {
@@ -2424,11 +2714,14 @@ public sealed class ServerNet : IDisposable
     /// to no visible waypoints is reliable, including when team or visibility rules hide the last marker.</summary>
     private void SendWaypoints()
     {
+        if (TrySendReplayWaypoints()) // [T78 recorder gaps] a replay shows the recorded sprites
+            return;
         var mgr = VortexArena.Common.Gameplay.Waypoints.WaypointSprites.Active;
         _wpScratch.Clear();
         _world.GameType?.CollectWaypoints(_wpScratch);
 
         float now = _world.Time;
+        RecordDemoWaypoints(mgr, _wpScratch, now); // [T78 recorder gaps] the spectator's sprites (ServerNet.DemoLive.cs)
         foreach (PeerState st in _peers.Values)
         {
             if (!st.Accepted || st.Player is null)
@@ -2438,8 +2731,16 @@ public sealed class ServerNet : IDisposable
             // Gather the peer-visible subset (manager persistents + gametype objectives), capped to a byte count.
             _wpVisible.Clear();
             Player view = peer.Spectatee ?? peer;
-            foreach (var wp in mgr) if (WaypointVisible(wp, view) && _wpVisible.Count < 255) _wpVisible.Add(wp);
-            foreach (var wp in _wpScratch) if (WaypointVisible(wp, view) && _wpVisible.Count < 255) _wpVisible.Add(wp);
+            for (int wi = 0, wn = mgr.Count; wi < wn && _wpVisible.Count < 255; wi++)
+            {
+                var wp = mgr[wi];
+                if (WaypointVisible(wp, view)) _wpVisible.Add(wp);
+            }
+            for (int wi = 0, wn = _wpScratch.Count; wi < wn && _wpVisible.Count < 255; wi++)
+            {
+                var wp = _wpScratch[wi];
+                if (WaypointVisible(wp, view)) _wpVisible.Add(wp);
+            }
 
             bool hasVisible = _wpVisible.Count != 0;
             if (!hasVisible && !st.SentVisibleWaypoints)
@@ -2452,35 +2753,42 @@ public sealed class ServerNet : IDisposable
             _scratchWriter.WriteFloat(now);
             _scratchWriter.WriteByte((byte)_wpVisible.Count);
             foreach (var wp in _wpVisible)
-            {
-                System.Numerics.Vector3 o = wp.Origin;
-                _scratchWriter.WriteLong(wp.Id);
-                _scratchWriter.WriteFloat(o.X);
-                _scratchWriter.WriteFloat(o.Y);
-                _scratchWriter.WriteFloat(o.Z);
-                _scratchWriter.WriteByte((byte)(wp.Team & 0xFF));
-                // QC Draw_WaypointSprite SPRITERULE_TEAMPLAY (waypointsprites.qc:514): a teamplay waypoint shows a
-                // DIFFERENT image to own-team / enemy / spectator (model2 / model1 / model3). The port resolves it
-                // here, per peer, instead of networking the triple. Non-teamplay rules return SpriteName unchanged.
-                string spriteFor = wp.SpriteFor((int)view.Team, view.IsObserver);
-                _scratchWriter.WriteString(spriteFor);
-                // QC packs the radar-icon byte: low 7 bits = m_radaricon (0/1), bit 7 = "ping now" (cnt|BIT(7)),
-                // which the client turns into an expanding gfx/teamradar_ping ring. waypointsprites.qc:187-192.
-                bool pinging = VortexArena.Common.Gameplay.Waypoints.WaypointSprites.IsPinging(wp);
-                _scratchWriter.WriteByte((byte)((wp.RadarIcon & 0x7F) | (pinging ? 0x80 : 0)));
-                if (pinging)
-                    _scratchWriter.WriteLong(unchecked((int)wp.PingSequence));
-                _scratchWriter.WriteByte(Clamp255(wp.Color.X));
-                _scratchWriter.WriteByte(Clamp255(wp.Color.Y));
-                _scratchWriter.WriteByte(Clamp255(wp.Color.Z));
-                _scratchWriter.WriteFloat(wp.Health);
-                _scratchWriter.WriteFloat(VortexArena.Common.Gameplay.Waypoints.WaypointSprites.FadeAlpha(wp));
-                _scratchWriter.WriteByte(wp.WpExtra is >= 0 and < 255 ? wp.WpExtra : 255);
-                _scratchWriter.WriteFloat(wp.MaxDistance);
-                _scratchWriter.WriteByte((byte)wp.DisplayFor(view, now));
-            }
+                WriteWaypointEntry(_scratchWriter, wp, view, now);
             SendPacket(st.PeerId, _scratchWriter.WrittenSpan, reliable: !hasVisible);
         }
+    }
+
+    /// <summary>One waypoint sprite as <see cref="NetControl.Waypoints"/> lists it, resolved for <paramref name="peer"/>
+    /// (the teamplay image). Shared by the live send and the demo's spectator view (ServerNet.DemoLive.cs), so the two
+    /// cannot drift apart. Field order mirrors <c>ClientNet.HandleWaypoints</c>.</summary>
+    private static void WriteWaypointEntry(BitWriter w, VortexArena.Common.Gameplay.Waypoints.WaypointSprite wp,
+        Player view, float now)
+    {
+        System.Numerics.Vector3 o = wp.Origin;
+        w.WriteLong(wp.Id);
+        w.WriteFloat(o.X);
+        w.WriteFloat(o.Y);
+        w.WriteFloat(o.Z);
+        w.WriteByte((byte)(wp.Team & 0xFF));
+        // QC Draw_WaypointSprite SPRITERULE_TEAMPLAY (waypointsprites.qc:514): a teamplay waypoint shows a
+        // DIFFERENT image to own-team / enemy / spectator (model2 / model1 / model3). The port resolves it
+        // here, per viewer, instead of networking the triple. Non-teamplay rules return SpriteName unchanged.
+        string spriteFor = wp.SpriteFor((int)view.Team, view.IsObserver);
+        w.WriteString(spriteFor);
+        // QC packs the radar-icon byte: low 7 bits = m_radaricon (0/1), bit 7 = "ping now" (cnt|BIT(7)),
+        // which the client turns into an expanding gfx/teamradar_ping ring. waypointsprites.qc:187-192.
+        bool pinging = VortexArena.Common.Gameplay.Waypoints.WaypointSprites.IsPinging(wp);
+        w.WriteByte((byte)((wp.RadarIcon & 0x7F) | (pinging ? 0x80 : 0)));
+        if (pinging)
+            w.WriteLong(unchecked((int)wp.PingSequence));
+        w.WriteByte(Clamp255(wp.Color.X));
+        w.WriteByte(Clamp255(wp.Color.Y));
+        w.WriteByte(Clamp255(wp.Color.Z));
+        w.WriteFloat(wp.Health);
+        w.WriteFloat(VortexArena.Common.Gameplay.Waypoints.WaypointSprites.FadeAlpha(wp));
+        w.WriteByte(wp.WpExtra is >= 0 and < 255 ? wp.WpExtra : 255);
+        w.WriteFloat(wp.MaxDistance);
+        w.WriteByte((byte)wp.DisplayFor(view, now));
     }
 
     private readonly System.Collections.Generic.List<VortexArena.Common.Gameplay.Onslaught.RadarLinkSegment> _radarLinkScratch = new();
@@ -2493,6 +2801,8 @@ public sealed class ServerNet : IDisposable
     /// The last empty graph is reliable so a peer can clear its HUD even after packet loss.</summary>
     private void SendRadarLinks()
     {
+        if (TrySendReplayRadarLinks()) // [T78] a replay shows the recorded radar graph
+            return;
         _radarLinkScratch.Clear();
         if (_world.GameType is VortexArena.Common.Gameplay.Onslaught ons)
             ons.CollectRadarLinks(_radarLinkScratch);
@@ -2503,8 +2813,8 @@ public sealed class ServerNet : IDisposable
 
         int count = System.Math.Min(_radarLinkScratch.Count, 255);
         _scratchWriter.Reset();
-        _scratchWriter.WriteByte((byte)NetControl.RadarLinks);
-        _scratchWriter.WriteLong(unchecked((int)++_radarLinkSequence));
+        // [T78] The header layout is shared with the demo's recorded graph (DemoStateIndex.RadarLinksHeaderBytes).
+        VortexArena.Net.Demo.DemoStateIndex.WriteRadarLinksHeader(_scratchWriter, (byte)NetControl.RadarLinks, ++_radarLinkSequence);
         _scratchWriter.WriteByte((byte)count);
         for (int i = 0; i < count; i++)
         {
@@ -2516,6 +2826,7 @@ public sealed class ServerNet : IDisposable
             _scratchWriter.WriteFloat(seg.B.Y);
             _scratchWriter.WriteByte((byte)(seg.TeamB & 0xFF));
         }
+        RecordDemoRadarLinks(_scratchWriter.WrittenSpan); // [T78]
 
         foreach (PeerState st in _peers.Values)
             if (st.Accepted && st.Player is not null)
@@ -2583,7 +2894,9 @@ public sealed class ServerNet : IDisposable
     /// </summary>
     public void ForgetPlayer(Player p)
     {
-        _playerNetIds.TryRemove(p, out _);
+        p.TelemetryShot = null;
+        if (_playerNetIds.TryRemove(p, out int oldNetId))
+            _combatContext.RemovePlayer(oldNetId);
         _byPlayer.Remove(p);
         _antilag.Remove(p);
         _lastSnapOrigin.Remove(p);
@@ -2639,6 +2952,7 @@ public sealed class ServerNet : IDisposable
     /// <summary>Once per host step: close the links of peers whose reason has had time to arrive. Only peers waiting for rejection are queued.</summary>
     private void PumpPendingDrops()
     {
+        PumpDelayedRejects(); // [T80] wrong-password answers held back (ServerNet.Access.cs)
         if (_pendingDrops.Count == 0) return;
         double now = WallSeconds;
         for (int i = _pendingDrops.Count - 1; i >= 0; i--)
@@ -2663,6 +2977,8 @@ public sealed class ServerNet : IDisposable
         uint clientParity = r.ReadULong();
         st.PendingName = r.ReadString();
         var publicKey = r.ReadBytes(r.ReadUShort()).ToArray(); // the client's identity public key (SPKI)
+        st.Intent = HandshakeWire.ReadIntent(ref r);           // [T80] tail: play or spectate (absent = play)
+        st.Features = HandshakeWire.ReadClientFeatures(ref r);  // [T80] tail: what the client understands (absent = none)
         uint serverParity = NetProtocol.BuildParity();
 
         if (clientParity != serverParity)
@@ -2681,6 +2997,7 @@ public sealed class ServerNet : IDisposable
         _scratchWriter.WriteByte((byte)NetControl.HandshakeChallenge);
         _scratchWriter.WriteUShort(st.AuthChallenge.Length);
         _scratchWriter.WriteBytes(st.AuthChallenge);
+        HandshakeWire.WriteChallengeFlags(_scratchWriter, JoinChallengeFlags()); // [T80] tail: password wanted?
         SendPacket(peerId, _scratchWriter.WrittenSpan, reliable: true);
     }
 
@@ -2690,6 +3007,8 @@ public sealed class ServerNet : IDisposable
             return;
 
         var signature = r.ReadBytes(r.ReadUShort()).ToArray();
+        if (!r.BadRead)
+            st.PasswordProof = HandshakeWire.ReadPasswordProof(ref r); // [T80] tail: join-password proof
         if (r.BadRead || !ServerChallenge.Verify(st.PendingPublicKey, st.AuthChallenge, signature))
         {
             Reject(peerId, "identity verification failed");
@@ -2697,20 +3016,18 @@ public sealed class ServerNet : IDisposable
             return;
         }
         st.IdentityFingerprint = PlayerIdentity.ComputeFingerprint(st.PendingPublicKey);
-        st.AuthChallenge = null;
         st.IsLocalHost = _localClientFingerprint is { Length: > 0 } local && local == st.IdentityFingerprint;
-
-        // DP SV_ConnectClient's full-server check. `maxplayers` counts humans AND bots in ONE budget (host_cmd.c
-        // :3070 "how many players (or bots) may be connected"), but bots are not ENet peers — so the transport's
-        // peer cap alone would let maxplayers humans in ON TOP OF a full bot roster, and a "16 slot" server would
-        // quietly hold 31. The roster is the authority, so the gate belongs here.
-        if (_world.Clients.PlayerCount >= _maxClients)
-        {
-            Reject(peerId, "server is full");
-            GD.Print($"[ServerNet] peer {peerId} REJECTED: server full " +
-                     $"({_world.Clients.PlayerCount}/{_maxClients}: {_world.Clients.HumanCount} human, {_world.Clients.BotCount} bot).");
+        // [T80] password / allowlist / spectator pool / relay redirect, then DP SV_ConnectClient's full-server
+        // check against the maxplayers seats (watch-only spectators excluded). JoinGate owns the order.
+        if (!AdmitThroughJoinGate(peerId, st))
             return;
-        }
+        st.AuthChallenge = null;
+
+        // Validate/sanitize the requested client name (strip emojis/PUA/controls and require minimum readable length).
+        string rawRequestedName = st.PendingName;
+        PlayerNameValidationResult nameCheck = PlayerNamePolicy.Validate(rawRequestedName);
+        string acceptedName = PlayerNamePolicy.EnsureValid(rawRequestedName, fallback: $"Player{peerId}");
+        bool nameWasAdjusted = !string.IsNullOrEmpty(rawRequestedName) && (!nameCheck.IsValid || !string.Equals(rawRequestedName, acceptedName, StringComparison.Ordinal));
 
         // admit: create the player on the world's client roster (spawns it via PutClientInServer).
         ClientManager.ClientInfo info;
@@ -2718,7 +3035,7 @@ public sealed class ServerNet : IDisposable
         try
         {
             info = _world.Clients.ClientConnect(isBot: false,
-                netName: string.IsNullOrEmpty(st.PendingName) ? null : st.PendingName,
+                netName: acceptedName,
                 netAddress: st.IsLocalHost ? "local" : st.Address,
                 persistentId: st.IdentityFingerprint);
         }
@@ -2731,9 +3048,16 @@ public sealed class ServerNet : IDisposable
             RejectAndDropLater(peerId, reason);
             return;
         }
+        info.SpectatorOnly = st.SpectatorOnly;
+        info.MustPlay = st.MustPlay;
         st.Player = info.Player;
         st.NetId = NetIdFor(info.Player);
         st.Accepted = true;
+        if (_world.GameType is EditorMode && peerId != NetTransport.LocalLoopbackPeerId)
+        {
+            st.AwaitingEditorSnapshot = true;
+            _pendingEditorSnapshotPeers.Enqueue(peerId);
+        }
         if (_world.Services.Cvars.GetString("sv_join_notices").Length > 0)
             st.JoinNoticeAt = _world.Time + 1f;
         _byPlayer[info.Player] = st;
@@ -2755,8 +3079,7 @@ public sealed class ServerNet : IDisposable
         string warpzoneKey = _world.GameType is EditorMode ? ""
             : VortexArena.Engine.Collision.BspWarpzoneViews.PredictionKey(
                 _world.HasInlineModels ? _world.MapBsp?.Entities ?? _world.MapEntityFields : null, _world.Warpzones);
-        if (warpzoneKey.Length > 0)
-            _scratchWriter.WriteString(warpzoneKey);
+        WriteAcceptReplayTail(_scratchWriter, warpzoneKey, st); // the optional warpzone key, then [T80] the replay flag
         SendPacket(peerId, _scratchWriter.WrittenSpan, reliable: true);
         if (_mapTransitionAnnounced)
             SendPacket(peerId, stackalloc byte[] { (byte)NetControl.MapTransition }, reliable: true);
@@ -2774,6 +3097,11 @@ public sealed class ServerNet : IDisposable
 
         // Offer this server's mod, if it has one. The offer itself goes out on the next PumpMods.
         _mods?.PeerAccepted(peerId, WallSeconds);
+        if (_antiCheatTelemetry is not null && !info.Player.IsBot)
+            info.Player.TelemetryShot = OnTelemetryShotFired;
+
+        if (nameWasAdjusted)
+            SendPrint(peerId, $"^3Your name was adjusted to \"{info.Player.NetName}\" ({nameCheck.ErrorReason ?? "invalid player name"}).");
 
         GD.Print($"[ServerNet] peer {peerId} accepted as '{info.Player.NetName}' (netId {peerId}, id {st.IdentityFingerprint[..8]}).");
     }
@@ -2953,6 +3281,8 @@ public sealed class ServerNet : IDisposable
         if (st.Pending.Count > 0)
         {
             cmd = st.Pending.Dequeue();
+            var san = SanitizeClientCommand(p, ref cmd, now, _world.Simulation.FrameTime, _world.Simulation.FrameTime);
+            RecordVxacInput(st, p, in cmd, now, starvedRepeat: false, san);
             st.Last = cmd;
             st.HasLast = true;
             st.LastProcessedSeq = cmd.Seq;     // ack cursor: highest input we've applied
@@ -2985,6 +3315,7 @@ public sealed class ServerNet : IDisposable
         else if (st.HasLast)
         {
             cmd = st.Last;                      // starved: repeat the last input (held keys keep moving)
+            RecordVxacInput(st, p, in cmd, now, starvedRepeat: true, default);
         }
         else
         {
@@ -3014,8 +3345,8 @@ public sealed class ServerNet : IDisposable
     // stamping it (NetGame.MinInputDt/MaxInputDt) so re-clamping here is a no-op for an honest client and keeps
     // client prediction in lockstep; it only tames a buggy/cheating client. The per-tick budget caps how much
     // simulated time one server tick may drain (drain the rest next tick) so a flooded queue can't fast-forward.
-    private const float PerFrameMinCommandDt = 0.0005f;
-    private const float PerFrameMaxCommandDt = 0.05f;
+    private const float PerFrameMinCommandDt = PerFrameInputPacer.MinCommandDt;
+    private const float PerFrameMaxCommandDt = PerFrameInputPacer.MaxSubStepDt;
     // Diagnostic counters surfaced by net_input_trace (see NetGame [nettrace]). Cumulative, all peers: DbgRecv =
     // input commands deserialized off the wire; DbgEnqueued = passed the seq-dedup into a per-peer queue; DbgBatch =
     // drained into a movement batch. recv≫enq ⇒ heavy redundancy or dup; enq≫batch ⇒ queue not draining. Single
@@ -3044,10 +3375,11 @@ public sealed class ServerNet : IDisposable
         while (st.Pending.Count > 0 && consumed < PerFrameTickBudget)
         {
             InputCommand cmd = st.Pending.Dequeue();
-            // Clamp this command's dt server-side (untrusted client); the client clamps to the same bounds, so an
-            // honest command is unchanged → prediction stays in lockstep.
-            float dt = ClampCommandTime(cmd.DeltaTime);
-            cmd.DeltaTime = dt;
+            // Deterministically sanitize untrusted client input (NaN/Inf/range/clock-budget guards) before
+            // movement or statistics see it. Honest commands stay bit-for-bit unchanged → prediction lockstep.
+            var san = SanitizeClientCommand(p, ref cmd, now, PerFrameMinCommandDt, PerFrameMaxCommandDt);
+            RecordVxacInput(st, p, in cmd, now, starvedRepeat: false, san);
+            float dt = cmd.DeltaTime;
 
             st.Last = cmd;
             st.HasLast = true;
@@ -3126,16 +3458,13 @@ public sealed class ServerNet : IDisposable
 
     /// <summary>
     /// The +use rising-edge dispatcher (QC PlayerUseKey, client.qc): the engine fires PlayerUseKey once per press
-    /// and every interested mutator/gametype hooks it. We run the vehicle board/exit hook first (matching the
-    /// shipped order), then — if no vehicle consumed the key — the active gametype's +use hook. CTF's hook
-    /// (Ctf.HandleUseKey) throws the carried flag (g_ctf_throw) or requests a pass from the nearest carrier
-    /// (g_ctf_pass_request); the roster is the live player list it scans to find a carrier to request from.
+    /// and every interested mutator/gametype hooks it. VehicleBoarding handles seated exit / vehicle boarding first;
+    /// if no vehicle consumed the key it fires <see cref="MutatorHooks.FirePlayerUseKey"/> which reaches CTF flag
+    /// passing/requesting/throwing, Keepaway/Nexball drops, and KeyHunt key drops without double-firing on exit.
     /// </summary>
     private void UseKeyEdge(Player p)
     {
         VehicleBoarding.UseKey(p);
-        if (_world.GameType is Ctf ctf)
-            ctf.HandleUseKey(p, _world.Clients.Players);
     }
 
     /// <summary>
@@ -3226,7 +3555,170 @@ public sealed class ServerNet : IDisposable
     /// </summary>
     private int _broadcastCvarVer = int.MinValue;
     private bool _cachedCullEntitiesPvs;
+    private LosCullSettings _cachedLosCull = LosCullSettings.Default;
+    private bool _cachedEnforceDeterministic;
     private bool _cachedRadarShowEnemies;
+    private bool _cachedSimpleItems = true;
+
+    private AntiCheat.InputSanitizeResult SanitizeClientCommand(
+        Player p, ref InputCommand cmd, float now, float minDt, float maxDt)
+    {
+        if (p.IsBot)
+            return default;
+        NVec3 angles = cmd.ViewAngles;
+        float fwd = cmd.Forward;
+        float side = cmd.Side;
+        float up = cmd.Up;
+        float dt = cmd.DeltaTime;
+        var res = _world.AntiCheat.SanitizeAndTrackInput(
+            p, ref angles, ref fwd, ref side, ref up, ref dt, now, minDt, maxDt, _cachedEnforceDeterministic);
+        cmd.ViewAngles = angles;
+        cmd.Forward = fwd;
+        cmd.Side = side;
+        cmd.Up = up;
+        cmd.DeltaTime = dt;
+        if (res.HadInvalidFields && Log.WillTrace)
+            Log.Trace($"[AntiCheat] sanitized invalid client InputCommand from '{p.NetName}' (slot {p.PlayerId}).");
+        else if (res.ClockBudgetExceeded && Log.WillTrace)
+            Log.Trace($"[AntiCheat] client clock budget exceeded for '{p.NetName}' (slot {p.PlayerId}).");
+        return res;
+    }
+
+    private void RecordVxacInput(
+        PeerState st, Player p, in InputCommand cmd, float now, bool starvedRepeat, AntiCheat.InputSanitizeResult san)
+    {
+        var vxac = _antiCheatTelemetry;
+        if (vxac is null || !vxac.Active || p.IsBot)
+            return;
+
+        using (Prof.Sample("net.vxac"))
+        {
+            var flags = VortexArena.Net.AntiCheat.VxacInputFlags.None;
+            if (_world.AntiCheat.IsFixAngleSuppressed(p, now))
+                flags |= VortexArena.Net.AntiCheat.VxacInputFlags.FixAngleSuppressed;
+            if (p.OnGround)
+                flags |= VortexArena.Net.AntiCheat.VxacInputFlags.OnGround;
+            if (p.IsDucked)
+                flags |= VortexArena.Net.AntiCheat.VxacInputFlags.Ducked;
+            if (p.IsDead || p.IsObserver)
+                flags |= VortexArena.Net.AntiCheat.VxacInputFlags.DeadOrObserver;
+            if (starvedRepeat)
+                flags |= VortexArena.Net.AntiCheat.VxacInputFlags.StarvedRepeat;
+            if (san.HadInvalidFields)
+                flags |= VortexArena.Net.AntiCheat.VxacInputFlags.InvalidSanitized;
+            if (san.ClockBudgetExceeded)
+                flags |= VortexArena.Net.AntiCheat.VxacInputFlags.ClockBudgetExceeded;
+
+            float pingMs = st.HasRtt ? st.MeasuredRtt * 1000f : 0f;
+            float lossPct = _peerNetStats.TryGetValue(st.PeerId, out var ns) ? ns.Loss * 100f : 0f;
+            float jitterMs = st.HasRtt && _peerNetStats.TryGetValue(st.PeerId, out var ns2)
+                ? MathF.Abs(ns2.PingMs - pingMs)
+                : 0f;
+
+            vxac.TryRecordInputSubstep(new VortexArena.Net.AntiCheat.VxacInputSubstep
+            {
+                Tick = _vxacTick,
+                ServerTime = now,
+                SlotId = (ushort)Math.Clamp(st.NetId, 0, ushort.MaxValue),
+                Flags = flags,
+                ViewPitch = cmd.ViewAngles.X,
+                ViewYaw = cmd.ViewAngles.Y,
+                ViewRoll = cmd.ViewAngles.Z,
+                Forward = cmd.Forward,
+                Side = cmd.Side,
+                Up = cmd.Up,
+                Buttons = (ushort)(cmd.Buttons & 0xFFFF),
+                Impulse = (byte)Math.Clamp(cmd.Impulse, 0, 255),
+                WeaponId = (byte)Math.Clamp(HeldWeaponId(p), 0, 255),
+                CmdDt = cmd.DeltaTime,
+                OriginX = p.Origin.X,
+                OriginY = p.Origin.Y,
+                OriginZ = p.Origin.Z,
+                VelX = p.Velocity.X,
+                VelY = p.Velocity.Y,
+                VelZ = p.Velocity.Z,
+                SmoothedPingMs = pingMs,
+                PacketLossPct = lossPct,
+                JitterMs = jitterMs,
+            });
+        }
+    }
+
+    private void OnTelemetryShotFired(Player shooter, Weapon? weapon)
+    {
+        var vxac = _antiCheatTelemetry;
+        if (vxac is null || !vxac.Active || shooter.IsBot || shooter.IsObserver)
+            return;
+
+        using (Prof.Sample("net.vxac"))
+        {
+            float now = _world.Time;
+            int shooterNetId = NetIdForPlayer(shooter);
+            NVec3 origin = shooter.Origin + shooter.ViewOfs;
+            VortexArena.Common.Math.QMath.AngleVectors(shooter.Angles, out NVec3 forward, out NVec3 right, out NVec3 up);
+
+            ushort targetSlot = 0;
+            var hitFlags = VortexArena.Net.AntiCheat.VxacShotFlags.None;
+            float normX = float.NaN;
+            float normY = float.NaN;
+            float dist = 0f;
+            float targetSpeed = 0f;
+            float firstLosAgeMs = -1f;
+            float lastSoundAgeMs = -1f;
+            float angleErrDeg = -1f;
+
+            try
+            {
+                LagComp.Begin(shooter, force: true);
+                hitFlags |= VortexArena.Net.AntiCheat.VxacShotFlags.LagCompActive;
+                TraceResult trace = Api.Trace.Trace(origin, NVec3.Zero, NVec3.Zero,
+                    origin + forward * WeaponFiring.CurrentMaxShotDistance, MoveFilter.Normal, shooter);
+                dist = (trace.EndPos - origin).Length();
+                if (trace.Ent is Player targetPlayer && !ReferenceEquals(targetPlayer, shooter))
+                {
+                    int targetNetId = NetIdForPlayer(targetPlayer);
+                    targetSlot = (ushort)Math.Clamp(targetNetId, 0, ushort.MaxValue);
+                    hitFlags |= VortexArena.Net.AntiCheat.VxacShotFlags.HitPlayer;
+                    NVec3 proj = HitPlots.ProjectNormalized(origin, targetPlayer, forward, right, up, trace.EndPos);
+                    normX = proj.X;
+                    normY = proj.Y;
+                    dist = proj.Z;
+                    targetSpeed = targetPlayer.Velocity.Length();
+                    NVec3 targetCenter = targetPlayer.Origin + (targetPlayer.Mins + targetPlayer.Maxs) * 0.5f;
+                    angleErrDeg = ServerCombatContextTracker.AngleErrorDegrees(origin, forward, targetCenter);
+                    if (_combatContext.TryGetPairVisibility(shooterNetId, targetNetId, out bool inPvs, out bool hasLos))
+                    {
+                        if (inPvs) hitFlags |= VortexArena.Net.AntiCheat.VxacShotFlags.TargetInPvs;
+                        if (hasLos) hitFlags |= VortexArena.Net.AntiCheat.VxacShotFlags.TargetHasLos;
+                    }
+                    firstLosAgeMs = _combatContext.GetFirstLosAgeMs(shooterNetId, targetNetId, now);
+                    lastSoundAgeMs = _combatContext.GetLastSoundAgeMs(targetNetId, now);
+                }
+            }
+            finally
+            {
+                LagComp.End();
+            }
+
+            vxac.TryRecordShotEngagement(new VortexArena.Net.AntiCheat.VxacShotEngagement
+            {
+                Tick = _vxacTick,
+                ServerTime = now,
+                ShooterSlot = (ushort)Math.Clamp(shooterNetId, 0, ushort.MaxValue),
+                TargetSlot = targetSlot,
+                WeaponId = (byte)Math.Clamp(WeaponOrder.ToXonoticRegistryId(weapon?.NetName), 0, 255),
+                HitFlags = hitFlags,
+                HitboxNormX = normX,
+                HitboxNormY = normY,
+                Distance = dist,
+                ShooterSpeed = shooter.Velocity.Length(),
+                TargetSpeed = targetSpeed,
+                TargetFirstLosAgeMs = firstLosAgeMs,
+                TargetLastSoundAgeMs = lastSoundAgeMs,
+                PreAimAngleErrorDeg = angleErrDeg,
+            });
+        }
+    }
 
     private void BroadcastSnapshots()
     {
@@ -3242,7 +3734,11 @@ public sealed class ServerNet : IDisposable
             _moveVars = MoveVarsBlock.Capture(_world.Services.Cvars);
             _moveVarsHash = MoveVarsBlock.Hash(_moveVars);
             _cachedCullEntitiesPvs = _world.Services.Cvars.GetFloat("sv_cullentities_pvs") != 0f;
+            _cachedLosCull = LosCullSettings.FromCvars(_world.Services.Cvars);
+            _cachedEnforceDeterministic = _world.Services.Cvars.GetFloat("sv_anticheat_enforce_deterministic") != 0f;
             _cachedRadarShowEnemies = _world.Services.Cvars.GetFloat("radar_showenemies") != 0f;
+            _cachedSimpleItems = _world.Services.Cvars.GetString("sv_simple_items") is not { Length: > 0 }
+                || _world.Services.Cvars.GetFloat("sv_simple_items") != 0f;
         }
 
         BuildEntitySet(now);
@@ -3254,9 +3750,11 @@ public sealed class ServerNet : IDisposable
         // scoreboard: mirror the authoritative team totals into the score table so its Version reflects team
         // changes too, then snapshot every player's networked columns + the team totals once (same to all).
         BuildScoreboard();
+        DemoTapAfterScoreboard(); // [T78] record angles/scores/edges; in a replay, swap in the recorded score blocks
 
         _snapshotSeq++;
         if (_snapshotSeq == 0) _snapshotSeq = 1; // 0 is the "no baseline" sentinel
+        _vxacTick++;
 
         bool cullEntitiesPvs = _cachedCullEntitiesPvs;
         bool radarShowEnemies = _cachedRadarShowEnemies;
@@ -3268,6 +3766,7 @@ public sealed class ServerNet : IDisposable
                 continue;
 
             Player owner = st.Player;
+            RelayBeginPeer(st); // [T80] a relay viewer off the live edge gets its own DVR's score blocks (ServerNet.Relay.cs)
             if (st.JoinNoticeAt is float noticeAt && now >= noticeAt)
             {
                 st.JoinNoticeAt = null;
@@ -3280,12 +3779,11 @@ public sealed class ServerNet : IDisposable
                     SendPacket(st.PeerId, _scratchWriter.WrittenSpan, reliable: true);
                 }
             }
-            if (!st.IsLocalHost && owner.FixAngle)
+            if (owner.FixAngle)
             {
                 _scratchWriter.Reset();
                 _scratchWriter.WriteByte((byte)NetControl.FixAngle);
-                _scratchWriter.WriteFloat(owner.FixAngleAngles.X);
-                _scratchWriter.WriteFloat(owner.FixAngleAngles.Y);
+                FixAngleWire.Write(_scratchWriter, owner.FixAngleAngles);
                 SendPacket(st.PeerId, _scratchWriter.WrittenSpan, reliable: true);
                 owner.FixAngle = false;
             }
@@ -3339,7 +3837,7 @@ public sealed class ServerNet : IDisposable
             _snapshotWriter.WriteBool(sendScoreInfo);
             if (sendScoreInfo)
             {
-                VortexArena.Net.ScoreInfoBlock.Serialize(_snapshotWriter);
+                WriteScoreInfoBlock(_snapshotWriter); // [T78] the recorded layout in a replay
                 st.LastScoreInfoHash = _scoreInfoHash;
                 st.SentScoreInfo = true;
             }
@@ -3352,8 +3850,7 @@ public sealed class ServerNet : IDisposable
             _snapshotWriter.WriteBool(sendScores);
             if (sendScores)
             {
-                VortexArena.Net.ScoreboardBlock.Serialize(_snapshotWriter, _scoreRows, _scoreTeams, _scoreRankings,
-                    _scoreSpeedAward, _itemStatsScratch);
+                WriteScoreboardBlock(_snapshotWriter); // [T78] the recorded scoreboard in a replay
                 st.LastScoreVersion = _scoreVersion;
                 st.LastItemStatsHash = itemStatsHash;
             }
@@ -3367,6 +3864,7 @@ public sealed class ServerNet : IDisposable
             bool haveModeStatus = VortexArena.Net.GametypeStatusBlock.Capture(
                 _modeStatusScratch, _world.GameType, owner, _world.Clients.Players, NetIdFor,
                 roundStarted: _world.Rounds is { IsRoundStarted: true });
+            haveModeStatus = ReplayModeStatus(st, haveModeStatus); // [T78 recorder gaps] a replay shows the recorded block
             uint modeStatusHash = haveModeStatus ? VortexArena.Net.GametypeStatusBlock.Hash(_modeStatusScratch.WrittenSpan) : 0u;
             bool sendModeStatus = haveModeStatus && st.LastModeStatusHash != modeStatusHash;
             _snapshotWriter.WriteBool(sendModeStatus);
@@ -3383,8 +3881,8 @@ public sealed class ServerNet : IDisposable
             // delta-compressed entity section (everyone but the recipient's own entity). DP-faithful per-client
             // PVS cull (sv_cullentities_pvs): out-of-PVS entities are dropped from THIS client's set and the
             // delta encoder removes them against its baseline (re-spawning them when they return into view).
-            IReadOnlyDictionary<int, NetEntityState> sendSet =
-                RelevantEntitiesFor(st, owner, st.NetId, cullEntitiesPvs, radarShowEnemies, teamplay);
+            IReadOnlyDictionary<int, NetEntityState> sendSet = RelayPeerEntities(st, now) // [T80] relay DVR / go-live snap
+                ?? RelevantEntitiesFor(st, owner, st.NetId, cullEntitiesPvs, radarShowEnemies, teamplay);
             // v14: the recipient's OWN entity is included (it used to be excluded via excludeEntNum). The client
             // never interpolates it — ClientNet.HandleSnapshot diverts it into LocalState, the decoded own-entity
             // slice every "watched == self" consumer reads (viewmodel anim frame/colors, vortex glow, powerup
@@ -3405,10 +3903,15 @@ public sealed class ServerNet : IDisposable
                 reliable: sendScoreInfo || sendScores || snapshot.Length > NetProtocol.MaxUnreliablePayload);
             SendAttachedDamage(st, sendSet, now);
         }
+        RelayEndPeers(); // [T80] restore the shared score blocks
+        if (DemoSink is not null)
+            SendAttachedDamage(null, _entityScratch, now); // [T78 recorder gaps] every hit on the omniscient set, recorded
         _attachedDamageHits.Clear();
     }
 
-    private void SendAttachedDamage(PeerState peer, IReadOnlyDictionary<int, NetEntityState> visible, float now)
+    /// <summary>The attached-damage hits on what <paramref name="visible"/> holds, to <paramref name="peer"/>; with no
+    /// peer, into the demo tap instead ([T78 recorder gaps]: the omniscient set, so a replay viewer sees every hit).</summary>
+    private void SendAttachedDamage(PeerState? peer, IReadOnlyDictionary<int, NetEntityState> visible, float now)
     {
         if (_attachedDamageHits.Count == 0)
             return;
@@ -3429,7 +3932,7 @@ public sealed class ServerNet : IDisposable
                 || state.Alpha == 255 || state.Kind == NetEntityKind.Projectile)
                 continue;
 
-            int shot = shooter is not null && ReferenceEquals(shooter, peer.Player) ? tag : 0;
+            int shot = shooter is not null && ReferenceEquals(shooter, peer?.Player) ? tag : 0;
             if (shot != lastShot)
             {
                 VortexArena.Net.ShotTag.WriteEffectRecord(_eventWriter, shot, ownFlash: false);
@@ -3443,7 +3946,7 @@ public sealed class ServerNet : IDisposable
                 > NetProtocol.MaxUnreliablePayload)
             {
                 PatchCount(_eventWriter, countPosition, count);
-                SendPacket(peer.PeerId, _eventWriter.WrittenSpan, reliable: false);
+                EmitAttachedDamage(peer);
                 _eventWriter.Reset();
                 _eventWriter.WriteByte((byte)NetControl.EventBundle);
                 countPosition = ReserveCount(_eventWriter);
@@ -3454,7 +3957,7 @@ public sealed class ServerNet : IDisposable
         if (count > 0)
         {
             PatchCount(_eventWriter, countPosition, count);
-            SendPacket(peer.PeerId, _eventWriter.WrittenSpan, reliable: false);
+            EmitAttachedDamage(peer);
         }
     }
 
@@ -3509,17 +4012,34 @@ public sealed class ServerNet : IDisposable
         && _world.Services.Cvars.GetFloat("sv_predict_hits") != 0f
         && _world.Services.Cvars.GetFloat("sv_predict_weapons") != 0f;
 
-    /// <summary>The memoized "&lt;classname&gt; &lt;netname&gt;" catalog key a model-less projectile networks in its
-    /// (otherwise unused) model field so the client's <c>ProjectileCatalog</c> picks the right type. Cached per
-    /// (classname, netname) so the per-tick entity build allocates no interpolated string (3.2-4).</summary>
-    private string ProjectileCatalogKey(string className, string netName)
+    private void EmitAttachedDamage(PeerState? peer)
     {
-        if (string.IsNullOrEmpty(netName))
+        if (peer is null)
+            DemoSink?.RecordEventPacket(_eventWriter.WrittenSpan, reliable: false);
+        else
+            SendPacket(peer.PeerId, _eventWriter.WrittenSpan, reliable: false);
+    }
+
+    /// <summary>The memoized "&lt;classname&gt; &lt;netname&gt; [bouncing] [&lt;nadetype&gt;]" catalog key a
+    /// model-less projectile networks in its (otherwise unused) model field so the client's
+    /// <c>ProjectileCatalog</c> picks the right type. Cached so the per-tick entity build allocates nothing.</summary>
+    private string ProjectileCatalogKey(string className, string netName, bool bouncing, int nadeBonusType)
+    {
+        int nadeKey = className == "nade" ? nadeBonusType : 0;
+        if (string.IsNullOrEmpty(netName) && !bouncing && nadeKey == 0)
             return className;
-        var key = (className, netName);
+        var key = (className, netName ?? "", bouncing, nadeKey);
         if (!_projKeyCache.TryGetValue(key, out string? combined))
         {
-            combined = $"{className} {netName}";
+            combined = string.IsNullOrEmpty(netName) ? className : $"{className} {netName}";
+            if (bouncing)
+                combined += " bouncing";
+            if (nadeKey != 0)
+            {
+                var def = VortexArena.Common.Gameplay.Nades.NadeRegistry.ById(nadeKey);
+                if (def is not null && def.Id != 0)
+                    combined += " " + def.NetName;
+            }
             _projKeyCache[key] = combined;
         }
         return combined;
@@ -3539,7 +4059,7 @@ public sealed class ServerNet : IDisposable
         _onslaughtShields.Clear();
         _scratchHasOwnerPrivate = false;
         // sv_simple_items: whether this server lets its players draw pickups as flat icons (yes unless it says no).
-        bool simpleItems = _world.Services.Cvars.GetString("sv_simple_items") is not { Length: > 0 } || _world.Services.Cvars.GetFloat("sv_simple_items") != 0f;
+        bool simpleItems = _cachedSimpleItems;
 
         // [T63] Replay injection (spec §6): the recorded set REPLACES the live scan — a replay world has no
         // match players (all humans are observers, skipped below) and its own map entities must not shadow the
@@ -3550,7 +4070,7 @@ public sealed class ServerNet : IDisposable
         // conservatively keeps every recorded entity; antilag rings are pointless here (no shooting).
         if (ReplaySource is not null)
         {
-            ReplaySource.CopyEntities(_entityScratch);
+            ReplaySource.CopyEntities(_entityScratch, now); // [T76] `now` rebases recorded absolute times
             return;
         }
 
@@ -3613,6 +4133,9 @@ public sealed class ServerNet : IDisposable
                 // render-only angle transform the client composes onto the body basis. Zero for a player at
                 // constant velocity / with lean disabled, so the EntityField.Lean bit stays clear then.
                 Lean = p.LeanAngles,
+                Ragdoll = p.RagdollPose,
+                Hat = p.CosmeticHat,
+                Cape = p.CosmeticCape,
                 // The remote player's velocity drives the client-side locomotion pick (LocomotionBlend.SelectLegs
                 // → run/walk/idle) for the skeletal PlayerModel — exactly as CSQC's animdecide derives walk/run
                 // from the networked velocity. Without it every remote velocity reads 0 and (combined with the
@@ -3762,6 +4285,10 @@ public sealed class ServerNet : IDisposable
             Entity e = all[i];
             if (e is null || e.IsFreed || e is Player)
                 continue;
+            // Antilag breadth (world.qc:EndFrame): record monsters/nades/manned vehicles BEFORE render skips so
+            // antilag-eligibility remains independent of render-eligibility without a second full pass over `all`.
+            if (IsAntilagged(e))
+                RecordAntilagEntity(e, altime);
             if (!string.IsNullOrEmpty(e.Model) && e.Model.StartsWith('*'))
             {
                 int brushId = EntityNetBase + e.Index;
@@ -3771,8 +4298,9 @@ public sealed class ServerNet : IDisposable
                     _entityScratch[brushId] = brush;
                 continue;
             }
-            // Keep the model name for respawn, but remove the broken prop from client snapshots.
-            if (e.ClassName is "misc_breakablemodel" or "func_breakable" && e.MoverState == Breakable.StateBroken)
+            // Keep the model name for respawn; only drop broken breakables when they have no valid mdl_dead wreck model.
+            if (e.ClassName is "misc_breakablemodel" or "func_breakable" && e.MoverState == Breakable.StateBroken
+                && !(Breakable.HasDeadModel(e.MdlDead) && e.Model == e.MdlDead))
                 continue;
             if (e.PhysNetSuppressed)
                 continue;                          // QC setSendEntity(func_null): physical_items hid this item
@@ -3798,22 +4326,7 @@ public sealed class ServerNet : IDisposable
             // model field. ProjectileRenderer ignores the model geometry, so this only feeds ProjectileCatalog.
             string netModel = e.Model;
             if (kind == NetEntityKind.Projectile && string.IsNullOrEmpty(netModel))
-            {
-                netModel = ProjectileCatalogKey(e.ClassName, e.NetName);
-                // QC CSQCProjectile sub-variant: a bouncing grenade (mortar type 1) networks its own model token so
-                // the client picks PROJECTILE_GRENADE_BOUNCING (sideways tumble) instead of PROJECTILE_GRENADE.
-                if (e.CsqcProjectileBouncing)
-                    netModel += " bouncing";
-                // [W-nadeclient] a thrown nade encodes its TYPE into the same catalog key so the client classifier
-                // picks the right CSQCProjectile model/trail (napalm/ice/heal/…) instead of the generic nade. The
-                // registry id 0 is the "random/null" sentinel (no specific type) — only append a concrete netname.
-                if (e.ClassName == "nade")
-                {
-                    var def = VortexArena.Common.Gameplay.Nades.NadeRegistry.ById(e.NadeBonusType);
-                    if (def is not null && def.Id != 0)
-                        netModel += " " + def.NetName;
-                }
-            }
+                netModel = ProjectileCatalogKey(e.ClassName, e.NetName, e.CsqcProjectileBouncing, e.NadeBonusType);
 
             int netId = EntityNetBase + e.Index;
             if (netId > ushort.MaxValue)
@@ -3821,7 +4334,7 @@ public sealed class ServerNet : IDisposable
             if (e.ClassName == OnslaughtControlPoint.ShieldClassName)
                 _onslaughtShields[netId] = e;
             var (modelOrigin, modelAngles) = Follow.RenderPose(e);
-            _entityScratch[netId] = new NetEntityState
+            var s = new NetEntityState
             {
                 EntNum = netId,
                 Kind = kind,
@@ -3843,6 +4356,9 @@ public sealed class ServerNet : IDisposable
                 Colors = kind == NetEntityKind.Body ? e.Colors : 0,
                 UpperAction = kind == NetEntityKind.Body ? (byte)e.AnimUpperAction : (byte)0,
                 AnimActionTime = kind == NetEntityKind.Body ? e.AnimActionStart : 0f,
+                Ragdoll = e.RagdollPose,
+                Hat = e.CosmeticHat,
+                Cape = e.CosmeticCape,
                 Origin = modelOrigin,
                 Angles = modelAngles,
                 Velocity = e.Velocity,             // static entities keep 0 → the delta never sends it
@@ -3860,7 +4376,9 @@ public sealed class ServerNet : IDisposable
                 Alpha = QuantizeAlpha(kind == NetEntityKind.Projectile
                     ? Crylink.ProjectileRenderAlpha(e, _world.Time, _world.Simulation.TickSeconds)
                     : e.Alpha),
-                Owner = (e.Owner is Player op && _byPlayer.TryGetValue(op, out PeerState? ops)) ? ops.PeerId : 0,
+                Owner = e.GtCarrier is Player carrier
+                    ? NetIdFor(carrier)
+                    : (e.Owner is Player op ? NetIdFor(op) : 0),
                 Shot = kind == NetEntityKind.Projectile && e.ShotOwner is Player shooter
                     ? new VortexArena.Net.ProjectileShot((ushort)NetIdFor(shooter), (ushort)e.ShotSeq, (byte)e.ShotIndex, e.ShotBorn)
                     : default,
@@ -3880,10 +4398,8 @@ public sealed class ServerNet : IDisposable
             };
 
             // [objstream] Fold the turret-head + objective-state extras into the SAME snapshot record (no second
-            // loop): both groups stay default on every non-turret/non-objective entity, so NetEntityState.Diff
-            // leaves EntityField.TurretHead / EntityField.ObjState clear and a normal item/projectile costs nothing
-            // for them. Read the struct back, set the extras, write it back (NetEntityState is a value type).
-            var s = _entityScratch[netId];
+            // loop or extra dictionary roundtrip): both groups stay default on every non-turret/non-objective entity,
+            // so NetEntityState.Diff leaves EntityField.TurretHead / EntityField.ObjState clear.
             // TURRET head aim/active (QC cl_turrets tur_head.angles/.avelocity + .active/DEAD_DEAD): TryGetState is the
             // non-allocating probe (State(e) would alloc for every non-turret entity each tick), so only a real turret
             // populates the head block; everything else leaves it default.
@@ -3919,14 +4435,15 @@ public sealed class ServerNet : IDisposable
                 s.OrbRadius = (int)(e.Maxs.X * 2f);
             }
             _entityScratch[netId] = s;
-            _entityBounds[netId] = RelevanceBounds(modelOrigin, e.Mins, e.Maxs);
+            (NVec3 relMins, NVec3 relMaxs) = modelAngles != NVec3.Zero && (e.Mins != NVec3.Zero || e.Maxs != NVec3.Zero)
+                ? VortexArena.Common.Gameplay.MapMover.RotationBounds(e.Mins, e.Maxs, modelAngles, default)
+                : (e.Mins, e.Maxs);
+            _entityBounds[netId] = RelevanceBounds(modelOrigin, relMins, relMaxs);
         }
 
-        // Antilag breadth (world.qc:EndFrame): besides players, record the position history of every MONSTER and
-        // every NADE so they can also be rewound at fire time (antilag_takeback_all/restore_all walk g_monsters +
-        // g_projectiles[classname=="nade"] too). Done as its own pass over `all` because antilag-eligibility is
-        // independent of render-eligibility — a monster/nade is recorded whether or not it made the snapshot set.
-        RecordAntilagEntities(all, altime);
+        // Prune antilag rings for monsters/nades/vehicles that died/expired since last frame (recording was
+        // folded into the single pass over `all` above).
+        PruneAntilagEntities();
     }
 
     /// <summary>
@@ -3973,8 +4490,7 @@ public sealed class ServerNet : IDisposable
     /// </summary>
     private static int HeldWeaponId(Player p)
     {
-        int held = p.WeaponState(new WeaponSlot(0)).CurrentWeaponId;
-        return held >= 0 ? held : p.ActiveWeaponId;
+        return Inventory.HeldWeaponId(p);
     }
 
     /// <summary>
@@ -3995,7 +4511,7 @@ public sealed class ServerNet : IDisposable
     /// the PVS, only private ent_cs contacts survive, as lightweight Nameplate records.
     /// Returns <see cref="_entityScratch"/> unchanged only when NEITHER filter applies (a fast no-op path).
     /// </summary>
-    private IReadOnlyDictionary<int, NetEntityState> RelevantEntitiesFor(
+    private Dictionary<int, NetEntityState> RelevantEntitiesFor(
         PeerState st, Player owner, int ownNetId, bool cullPvs, bool radarShowEnemies, bool teamplay)
     {
         // ent_cs privacy applies only when the recipient is an enemy that could read another player's private
@@ -4005,50 +4521,110 @@ public sealed class ServerNet : IDisposable
         bool applyPrivacy = !radarShowEnemies && !owner.IsObserver;
 
         bool havePvsCull = cullPvs && _world.Pvs is { HasVis: true } && !owner.IsDead && !owner.IsObserver;
+        LosCullSettings losCfg = _cachedLosCull;
+        VortexArena.Common.Services.ITraceService? losTrace = _world.Services.Trace;
+        bool haveLosCull = losCfg.Enabled && losTrace is not null && !radarShowEnemies
+            && !owner.IsDead && (!owner.IsObserver || losCfg.CullSpectators);
+
+        bool recordVxacVis = _antiCheatTelemetry is { Active: true } && !owner.IsBot && !owner.IsDead && !owner.IsObserver;
+        NVec3 ownerForward = NVec3.Zero;
+        if (recordVxacVis && (_vxacTick & 3u) == 0u)
+            VortexArena.Common.Math.QMath.AngleVectors(owner.Angles, out ownerForward, out _, out _);
 
         // Fast path: neither filter narrows the set → send the shared scratch as-is.
-        if (!havePvsCull && !applyPrivacy && !_scratchHasOwnerPrivate && _onslaughtShields.Count == 0)
+        if (!havePvsCull && !haveLosCull && !recordVxacVis && !applyPrivacy && !_scratchHasOwnerPrivate && _onslaughtShields.Count == 0)
             return _entityScratch;
 
         int viewerCluster = -1;
         VortexArena.Formats.Bsp.BspPvs? pvs = null;
+        NVec3 eye = ViewLocationState.FromTrigger(owner.ViewLoc)?.CameraOrigin(owner.Origin)
+            ?? (owner.Origin + owner.ViewOfs);
         if (havePvsCull)
         {
             pvs = _world.Pvs;
-            NVec3 eye = ViewLocationState.FromTrigger(owner.ViewLoc)?.CameraOrigin(owner.Origin)
-                ?? (owner.Origin + owner.ViewOfs);
             viewerCluster = pvs!.LeafCluster(pvs.FindLeaf(eye));
             if (viewerCluster < 0)
                 havePvsCull = false; // eye in solid / outside the tree → conservatively send all (no PVS cull)
         }
 
-        // [warpzone] Cluster UNION through visible portals: if the recipient can see a linked warpzone's window,
-        // everything at its EXIT is on-screen through the portal — Base networks csqc items with NO PVS gate
-        // (ItemSend) and DP's culling never blocks the warpzone view, so a per-client PVS cull that ignores
-        // portals makes far-side items/players/projectiles VANISH from the through-portal view (the live
-        // "can't see items through the warpzone" report). Zone windows are static; two FindLeaf calls per
-        // linked zone per recipient per snapshot are negligible.
+        // [warpzone] Cluster UNION + exit-eye collection through visible portals: if the recipient can see a linked
+        // warpzone's window, everything at its EXIT is on-screen through the portal — keep both PVS and LOS
+        // culling portal-aware so far-side entities never vanish through a warpzone.
         _viewClustersScratch.Clear();
-        if (havePvsCull)
+        _losEyesScratch.Clear();
+        if (haveLosCull)
+            _losEyesScratch.Add(eye);
+        if (havePvsCull || haveLosCull)
         {
-            _viewClustersScratch.Add(viewerCluster);
+            if (havePvsCull)
+                _viewClustersScratch.Add(viewerCluster);
             IReadOnlyList<VortexArena.Common.Gameplay.Warpzone> zones = _world.Warpzones.Zones;
             for (int zi = 0; zi < zones.Count; zi++)
             {
                 VortexArena.Common.Gameplay.Warpzone wz = zones[zi];
                 if (!wz.Linked) continue;
                 NVec3 inP = wz.Transform.InOrigin + wz.Transform.InForward * 8f;
-                int inC = pvs!.LeafCluster(pvs.FindLeaf(inP));
-                if (inC < 0 || !pvs.ClustersVisible(viewerCluster, inC)) continue;
-                NVec3 outP = wz.Transform.OutOrigin + wz.Transform.OutForward * 8f;
-                int outC = pvs.LeafCluster(pvs.FindLeaf(outP));
-                if (outC >= 0 && !_viewClustersScratch.Contains(outC)) _viewClustersScratch.Add(outC);
+                if (havePvsCull)
+                {
+                    int inC = pvs!.LeafCluster(pvs.FindLeaf(inP));
+                    if (inC < 0 || !pvs.ClustersVisible(viewerCluster, inC)) continue;
+                    NVec3 outP = wz.Transform.OutOrigin + wz.Transform.OutForward * 8f;
+                    int outC = pvs.LeafCluster(pvs.FindLeaf(outP));
+                    if (outC >= 0 && !_viewClustersScratch.Contains(outC)) _viewClustersScratch.Add(outC);
+                }
+                if (haveLosCull && _losEyesScratch.Count < 8)
+                    _losEyesScratch.Add(wz.Transform.TransformOrigin(eye));
             }
         }
 
-        // Privacy still applies even with PVS culling off, so if neither now narrows the set, take the fast path.
-        if (!havePvsCull && !applyPrivacy && !_scratchHasOwnerPrivate && _onslaughtShields.Count == 0)
+        // Privacy still applies even with PVS/LOS culling off, so if none now narrows the set, take the fast path.
+        if (!havePvsCull && !haveLosCull && !recordVxacVis && !applyPrivacy && !_scratchHasOwnerPrivate && _onslaughtShields.Count == 0)
             return _entityScratch;
+
+        int peerPvsStamp = 0;
+        if (havePvsCull)
+        {
+            bool sameView = ReferenceEquals(st.LastPvs, pvs)
+                && st.LastViewClusters.Count == _viewClustersScratch.Count;
+            if (sameView)
+            {
+                for (int vc = 0; vc < _viewClustersScratch.Count; vc++)
+                    if (st.LastViewClusters[vc] != _viewClustersScratch[vc]) { sameView = false; break; }
+            }
+            if (!sameView)
+            {
+                if (!ReferenceEquals(st.LastPvs, pvs))
+                {
+                    st.LastPvs = pvs;
+                    st.PvsCache.Clear();
+                }
+                st.LastViewClusters.Clear();
+                for (int vc = 0; vc < _viewClustersScratch.Count; vc++)
+                    st.LastViewClusters.Add(_viewClustersScratch[vc]);
+                st.PvsStamp++;
+                if (st.PvsStamp == 0)
+                {
+                    st.PvsCache.Clear();
+                    st.PvsStamp = 1;
+                }
+            }
+            peerPvsStamp = st.PvsStamp;
+            if (st.PvsCache.Count > _entityScratch.Count + 64)
+            {
+                _pvsPruneScratch.Clear();
+                foreach (int k in st.PvsCache.Keys)
+                    if (!_entityScratch.ContainsKey(k))
+                        _pvsPruneScratch.Add(k);
+                for (int pi = 0; pi < _pvsPruneScratch.Count; pi++)
+                    st.PvsCache.Remove(_pvsPruneScratch[pi]);
+            }
+        }
+        if (haveLosCull && st.LosCull.VisibleUntil.Count > _entityScratch.Count + 64)
+            st.LosCull.PruneDeadEntities(_entityScratch.ContainsKey, _pvsPruneScratch);
+
+        float viewerPingSec = st.HasRtt ? st.MeasuredRtt : 0f;
+        float worldNow = _world.Time;
+        ReadOnlySpan<NVec3> losEyes = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_losEyesScratch);
 
         int ownerTeam = (int)owner.Team;
         bool enemyHealth = applyPrivacy && PredictsKills(owner);
@@ -4073,19 +4649,105 @@ public sealed class ServerNet : IDisposable
             // To the client that flies its own copy of a projectile, one missing from a snapshot is one that ended.
             bool ownProjectile = kv.Value.Shot.Index != 0 && kv.Value.Shot.Shooter == ownNetId;
 
+            bool hasBounds = _entityBounds.TryGetValue(kv.Key, out (NVec3 Min, NVec3 Max) b);
+
             // PVS cull: never cull the recipient's own entity (it ships as the client's LocalState slice); keep anything
             // whose bounds touch a cluster the recipient can see — DIRECTLY or THROUGH a visible portal (the
-            // warpzone cluster union above).
-            if (havePvsCull && !isOwn && !ownProjectile
-                && _entityBounds.TryGetValue(kv.Key, out (NVec3 Min, NVec3 Max) b))
+            // warpzone cluster union above). Exact memoization per (peer view cluster set, entity bounds) skips
+            // redundant BSP tree descents for motionless pickups/props (~95% of entities).
+            if (havePvsCull && !isOwn && !ownProjectile && hasBounds)
             {
-                bool anyVisible = false;
-                for (int vc = 0; vc < _viewClustersScratch.Count && !anyVisible; vc++)
-                    anyVisible = pvs!.BoxAnyClusterVisibleFrom(_viewClustersScratch[vc], b.Min, b.Max);
-                modelVisible = anyVisible;
+                if (st.PvsCache.TryGetValue(kv.Key, out var cached)
+                    && cached.Stamp == peerPvsStamp && cached.Min == b.Min && cached.Max == b.Max)
+                {
+                    modelVisible = cached.Visible;
+                }
+                else
+                {
+                    bool anyVisible = false;
+                    for (int vc = 0; vc < _viewClustersScratch.Count && !anyVisible; vc++)
+                        anyVisible = pvs!.BoxAnyClusterVisibleFrom(_viewClustersScratch[vc], b.Min, b.Max);
+                    st.PvsCache[kv.Key] = (peerPvsStamp, b.Min, b.Max, anyVisible);
+                    modelVisible = anyVisible;
+                }
             }
 
             NetEntityState state = kv.Value;
+            bool pvsVisible = modelVisible;
+            bool directLosThisTick = modelVisible;
+
+            // Deterministic LOS trace cull (sv_cullentities_trace): layer multi-sample world-geometry occlusion
+            // traces with peek-lookahead and linger delay on top of PVS so occluded enemies are withheld from
+            // remote clients. Teammates, world submodels (*...), viewmodels, and nameplates are never LOS-culled.
+            if (modelVisible && haveLosCull && !isOwn && hasBounds
+                && state.Kind != NetEntityKind.Nameplate && state.Kind != NetEntityKind.ViewModel)
+            {
+                bool isPlayerEntity = state.Kind == NetEntityKind.Player;
+                bool isTeammate = isPlayerEntity && teamplay && ownerTeam != 0 && state.Colormap == ownerTeam;
+                bool isBModel = !string.IsNullOrEmpty(state.Model) && state.Model[0] == '*';
+                if (!isTeammate && !isBModel && (!losCfg.PlayersOnly || isPlayerEntity))
+                {
+                    using (Prof.Sample("net.los_cull"))
+                    {
+                        modelVisible = ServerVisibilityCuller.CanSeeEntity(
+                            losTrace!, st.LosCull, in losCfg, kv.Key, isPlayerEntity,
+                            worldNow, losEyes, owner.Velocity, viewerPingSec,
+                            b.Min, b.Max, state.Velocity, out directLosThisTick);
+                    }
+                }
+            }
+
+            // Phase 1 defensive telemetry: track viewer-to-enemy visibility/sound context and emit sampled
+            // VisibilityPair records every 4 ticks (~16–18 Hz) for human viewers against nearby enemy players.
+            if (recordVxacVis && !isOwn && state.Kind == NetEntityKind.Player)
+            {
+                bool isTeammate = teamplay && ownerTeam != 0 && state.Colormap == ownerTeam;
+                if (!isTeammate)
+                {
+                    using (Prof.Sample("net.vxac"))
+                    {
+                        bool exactLos = directLosThisTick;
+                        if (!haveLosCull && pvsVisible && losTrace is not null && hasBounds)
+                        {
+                            NVec3 center = (b.Min + b.Max) * 0.5f;
+                            exactLos = losTrace.Trace(eye, NVec3.Zero, NVec3.Zero, center, MoveFilter.WorldOnly, null).Fraction >= 1f;
+                        }
+                        _combatContext.UpdatePairVisibility(ownNetId, kv.Key, pvsVisible, exactLos, worldNow);
+                        if ((_vxacTick & 3u) == 0u)
+                        {
+                            NVec3 enemyCenter = hasBounds ? (b.Min + b.Max) * 0.5f : state.Origin;
+                            float dist = (enemyCenter - eye).Length();
+                            if (dist <= 2500f)
+                            {
+                                float soundAgeMs = _combatContext.GetLastSoundAgeMs(kv.Key, worldNow);
+                                var vflags = VortexArena.Net.AntiCheat.VxacVisFlags.None;
+                                if (pvsVisible) vflags |= VortexArena.Net.AntiCheat.VxacVisFlags.InPvs;
+                                if (exactLos) vflags |= VortexArena.Net.AntiCheat.VxacVisFlags.HasLos;
+                                if (soundAgeMs >= 0f && soundAgeMs <= 2000f) vflags |= VortexArena.Net.AntiCheat.VxacVisFlags.TargetAudibleRecent;
+                                _antiCheatTelemetry!.TryRecordVisibilityPair(new VortexArena.Net.AntiCheat.VxacVisibilityPair
+                                {
+                                    Tick = _vxacTick,
+                                    ServerTime = worldNow,
+                                    ViewerSlot = (ushort)Math.Clamp(ownNetId, 0, ushort.MaxValue),
+                                    EnemySlot = (ushort)Math.Clamp(kv.Key, 0, ushort.MaxValue),
+                                    VisFlags = vflags,
+                                    Distance = dist,
+                                    CrosshairAngleDeg = ServerCombatContextTracker.AngleErrorDegrees(eye, ownerForward, enemyCenter),
+                                    LastLosAgeMs = _combatContext.GetLastLosAgeMs(ownNetId, kv.Key, worldNow),
+                                    LastSoundAgeMs = soundAgeMs,
+                                    EnemyOriginX = state.Origin.X,
+                                    EnemyOriginY = state.Origin.Y,
+                                    EnemyOriginZ = state.Origin.Z,
+                                    EnemyVelX = state.Velocity.X,
+                                    EnemyVelY = state.Velocity.Y,
+                                    EnemyVelZ = state.Velocity.Z,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+
             if (!isOwn && state.Kind == NetEntityKind.Player)
             {
                 bool privateData = !applyPrivacy || (teamplay && ownerTeam != 0 && state.Colormap == ownerTeam);
@@ -4148,35 +4810,29 @@ public sealed class ServerNet : IDisposable
     /// subsystem that spawns it is T11, so this is currently a no-op until those entities exist, but the rewind is
     /// in place for when they do).
     /// </summary>
-    private void RecordAntilagEntities(IReadOnlyList<Entity> all, float altime)
+    private void RecordAntilagEntity(Entity e, float altime)
     {
-        for (int i = 0; i < all.Count; i++)
+        if (!_antilagEntities.TryGetValue(e, out AntilagBuffer? hist))
         {
-            Entity e = all[i];
-            if (e is null || e.IsFreed || e is Player)
-                continue;
-            if (!IsAntilagged(e))
-                continue;
-
-            if (!_antilagEntities.TryGetValue(e, out AntilagBuffer? hist))
-            {
-                hist = new AntilagBuffer();
-                _antilagEntities[e] = hist;
-            }
-            // A monster/nade/vehicle that teleported or (re)spawned in place gets its ring wiped first, mirroring
-            // the player-side antilag_clear, so a shot can't rewind it to a pre-jump position. altime is strictly
-            // newer than every stored stamp, so SampleAt(altime) returns the head (last recorded) origin to
-            // diff against without a new API. The explicit one-shot AntilagNeedsClear flag is the QC
-            // antilag_clear lifecycle (vehicle enter/exit sets it on the body, sv_vehicles.qc) — it catches a
-            // board/unboard that doesn't move the body far enough to trip the jump heuristic.
-            bool explicitClear = e.AntilagNeedsClear;
-            e.AntilagNeedsClear = false;
-            if (explicitClear
-                || (hist.HasData && (e.Origin - hist.SampleAt(altime)).Length() > TeleportTickDistance))
-                hist.Clear();
-            hist.Store(altime, e.Origin);
+            hist = new AntilagBuffer();
+            _antilagEntities[e] = hist;
         }
+        // A monster/nade/vehicle that teleported or (re)spawned in place gets its ring wiped first, mirroring
+        // the player-side antilag_clear, so a shot can't rewind it to a pre-jump position. altime is strictly
+        // newer than every stored stamp, so SampleAt(altime) returns the head (last recorded) origin to
+        // diff against without a new API. The explicit one-shot AntilagNeedsClear flag is the QC
+        // antilag_clear lifecycle (vehicle enter/exit sets it on the body, sv_vehicles.qc) — it catches a
+        // board/unboard that doesn't move the body far enough to trip the jump heuristic.
+        bool explicitClear = e.AntilagNeedsClear;
+        e.AntilagNeedsClear = false;
+        if (explicitClear
+            || (hist.HasData && (e.Origin - hist.SampleAt(altime)).Length() > TeleportTickDistance))
+            hist.Clear();
+        hist.Store(altime, e.Origin);
+    }
 
+    private void PruneAntilagEntities()
+    {
         // prune rings for monsters/nades that died/expired since last frame (freed, or no longer antilagged) so the
         // dictionary tracks only live entities — the QC equivalent is the entity simply leaving its intrusive list
         // on remove. Cheap over a small dict, so done every frame rather than gated on a (churn-blind) count check.
@@ -4275,7 +4931,7 @@ public sealed class ServerNet : IDisposable
 
         // Wire order supplies the QC client-slot tiebreak without changing stable entity IDs.
         _scoreRows.Clear();
-        foreach (Player p in _world.Clients.PlayersByClientSlot)
+        foreach (Player p in _world.Clients.PlayersByClientSlotValues)
         {
             // QC ping_packetloss (server/world.qc:74): a connected human's measured ENet packet loss, quantized
             // to a 0..255 byte (min(ceil(loss*255),255)); bots and unmapped players send 0.
@@ -4378,7 +5034,7 @@ public sealed class ServerNet : IDisposable
     }
 
     /// <summary>Net-id base for non-player entities, above the small ENet peer ids (so the two id spaces can't collide).</summary>
-    private const int EntityNetBase = 16384;
+    internal const int EntityNetBase = 16384;
 
     /// <summary>
     /// [W1-alpha-net] Quantize an entity's render alpha (QC csqcmodel m_alpha) to the wire byte: a fully-opaque
@@ -4403,18 +5059,22 @@ public sealed class ServerNet : IDisposable
     /// <summary>Classify a networked non-player entity into its CSQC render kind (None = not networkable).</summary>
     private static NetEntityKind Classify(Entity e)
     {
-        string cn = e.ClassName.ToLowerInvariant();
+        string cn = e.ClassName ?? "";
 
-        if (cn == PlayerBody.ClassName)
+        if (string.Equals(cn, PlayerBody.ClassName, StringComparison.OrdinalIgnoreCase))
             return NetEntityKind.Body;
 
         // Pickups (map items, weapon/ammo boxes, dropped loot) rest with MOVETYPE_TOSS but are NOT projectiles —
         // they must render their item MODEL via an EntityNode, not the procedural projectile visual. Match them by
         // their item classnames FIRST, because the projectile test below also keys on the shared FL_ITEM marker
         // (the port reuses EntFlags.Item as the FL_PROJECTILE stand-in) and would otherwise steal every Toss item.
-        if (cn == "item" || cn.StartsWith("item_") || cn.StartsWith("weapon_") || cn.StartsWith("ammo_"))
+        if (string.Equals(cn, "item", StringComparison.OrdinalIgnoreCase)
+            || cn.StartsWith("item_", StringComparison.OrdinalIgnoreCase)
+            || cn.StartsWith("weapon_", StringComparison.OrdinalIgnoreCase)
+            || cn.StartsWith("ammo_", StringComparison.OrdinalIgnoreCase))
             return NetEntityKind.Item;
-        if (cn.Contains("gib") || cn.Contains("debris"))
+        if (cn.Contains("gib", StringComparison.OrdinalIgnoreCase)
+            || cn.Contains("debris", StringComparison.OrdinalIgnoreCase))
             return NetEntityKind.Gib;
 
         // A live projectile: the port marks every projectile with EntFlags.Item (its FL_PROJECTILE stand-in — see
@@ -4430,16 +5090,18 @@ public sealed class ServerNet : IDisposable
         // (mine.md3 / hook.md3) oriented from their angles as DarkPlaces draws an alias model; as a generic entity
         // the mine went through EntityNode's yaw/pitch shortcuts and sat flipped off the surface, and the latched
         // hook head vanished from the snapshot (playtests #85, #88).
-        if ((e.Flags & EntFlags.Item) != 0 && e.Owner is not null && cn is "mine" or "grapplinghook")
+        if ((e.Flags & EntFlags.Item) != 0 && e.Owner is not null
+            && (string.Equals(cn, "mine", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(cn, "grapplinghook", StringComparison.OrdinalIgnoreCase)))
             return NetEntityKind.Projectile;
 
         // [W-nadeclient] the nade_orb effect entity (heal/ammo/entrap/veil/ice/darkness orb) is SOLID_TRIGGER, so the
         // generic Trigger→Item branch below would mis-classify it as an Item AND then drop it for carrying no server
         // model (orbs render procedurally, like projectiles). Classify it explicitly BEFORE that branch.
-        if (cn == "nade_orb")
+        if (string.Equals(cn, "nade_orb", StringComparison.OrdinalIgnoreCase))
             return NetEntityKind.NadeOrb;
 
-        if (cn.Contains("_item") || e.Solid == Solid.Trigger)
+        if (cn.Contains("_item", StringComparison.OrdinalIgnoreCase) || e.Solid == Solid.Trigger)
             return NetEntityKind.Item;
         return NetEntityKind.Generic; // monsters, turrets, vehicles, mapobjects with alias models
     }
@@ -4502,7 +5164,7 @@ public sealed class ServerNet : IDisposable
         // descriptor when the matching ring is active so a pure client's g_balance_* needn't match the server.
         hagarLoadMax = 4f;
         mineLimit = 3f;
-        Weapon? active = Inventory.CurrentWeapon(p);
+        Weapon? active = Inventory.HeldWeapon(p);
         if (active is null || p.IsDead || p.IsObserver)
             return;
         if (active is Hagar hg && hg.Secondary.LoadMax > 0f)
@@ -4555,8 +5217,13 @@ public sealed class ServerNet : IDisposable
     private int CountLiveMines(Player p)
     {
         int n = 0;
-        foreach (Entity e in _world.Services.Entities.FindByClass("mine"))
-            if (ReferenceEquals(e.Owner, p) && !e.IsFreed) ++n;
+        IReadOnlyList<Entity> all = _world.Services.EntityTable.All;
+        for (int i = 0, count = all.Count; i < count; i++)
+        {
+            Entity e = all[i];
+            if (e is not null && !e.IsFreed && ReferenceEquals(e.Owner, p) && e.ClassName == "mine")
+                ++n;
+        }
         return n;
     }
 
@@ -4566,6 +5233,11 @@ public sealed class ServerNet : IDisposable
     /// <c>ClientNet.HandleSnapshot</c>'s owner read, appending new fields at the END.</summary>
     private void WriteOwnerState(BitWriter w, Player p, PeerState st)
     {
+        // [T78 recorder gaps] A replay viewer following a recorded player gets that player's recorded HUD in the fields
+        // a live spectator's SpectateCopy fills (health, armor, weapon, respawn, keys, rings, ammo), and, when the host
+        // owns the follow (relay / remote viewer), the follow in the spectatee field; a local replay's own camera keeps
+        // "observing" there (followedId 0). Null everywhere else (ServerNet.DemoLive.cs, ReplayFollowView.Select).
+        VortexArena.Net.Demo.DemoPlayerView? followed = ReplayFollowedView(st, out int followedId);
         w.WriteVector(p.Origin, VortexArena.Net.NetPrecision.Float);
         w.WriteVector(p.Velocity, VortexArena.Net.NetPrecision.Float);
         w.WriteBool(p.OnGround);
@@ -4578,24 +5250,26 @@ public sealed class ServerNet : IDisposable
         // client, so `hidden` in EquipNetworkedWeapon (Health <= 0) stayed false and the first-person weapon
         // model kept drawing through the whole death — but only after a /kill, since a normal frag leaves health
         // only slightly negative and round-trips fine. Clamp (preserving sign) instead of truncating.
-        w.WriteShort(System.Math.Clamp((int)p.Health, short.MinValue, short.MaxValue));
-        w.WriteShort(System.Math.Clamp((int)p.ArmorValue, short.MinValue, short.MaxValue));
-        // A busy weapon can defer the requested switch, for example while the Hagar is loading or firing
-        // its salvo. Keep showing the gun actually performing that action until the drop can begin.
-        WeaponSlotState heldSlot = p.WeaponState(new WeaponSlot(0));
-        w.WriteShort(heldSlot.State == WeaponFireState.InUse ? HeldWeaponId(p) : p.ActiveWeaponId);
+        w.WriteShort(System.Math.Clamp(followed?.Health ?? (int)p.Health, short.MinValue, short.MaxValue));
+        w.WriteShort(System.Math.Clamp(followed?.Armor ?? (int)p.ArmorValue, short.MinValue, short.MaxValue));
+        // A busy or dropping weapon keeps its physical m_weapon on screen until the slot actually clears.
+        w.WriteShort(followed?.WeaponId ?? (p.IsObserver
+            ? (p.Spectatee is { IsDead: false, IsObserver: false } observed ? HeldWeaponId(observed) : p.ActiveWeaponId)
+            : HeldWeaponId(p)));
 
         // QC STAT(RESPAWN_TIME) (server/client.qc:2419-2436): the dead-player respawn countdown / "press fire"
         // prompt. Absolute sim time, negated while DEAD_RESPAWNING, 0 while alive/silent. Float (a sim time can
         // exceed a short over a long match).
-        w.WriteFloat(p.RespawnTimeStat);
+        w.WriteFloat(followed?.RespawnTime ?? p.RespawnTimeStat);
 
         // QC spectatee_status (server/client.qc:1904, networked in ClientData BIT(1)): 0 = this owner is a live
         // player; its own net id = observing (free-fly; the client maps it to -1); another player's net id = it
         // is spectating that player (the client renders from their eyes). Net ids are assigned here, so the
         // Player-ref spectatee link is resolved to a wire id at send time.
         int spec;
-        if (p.Spectatee is { } tgt && !tgt.IsDead && !tgt.IsObserver)
+        if (followedId != 0)
+            spec = followedId;           // [T78 recorder gaps] following a recorded player in a replay
+        else if (p.Spectatee is { } tgt && !tgt.IsDead && !tgt.IsObserver)
             spec = NetIdFor(tgt);
         else if (p.IsObserver)
             spec = NetIdFor(p);          // observing (not following anyone)
@@ -4611,7 +5285,7 @@ public sealed class ServerNet : IDisposable
         // it, and SpectateCopy copies the spectatee's bits onto a following observer — so this single owner-block
         // field already carries the RIGHT keys whether the owner is playing or spectating someone, and the client
         // HUD's pressedkeys/strafe cluster can show a SPECTATED player's keys (closes the frame.pressed_keys net gap).
-        w.WriteShort(p.PressedKeys);
+        w.WriteShort(followed?.PressedKeys ?? p.PressedKeys);
 
         // QC view punch (PM_check_punch): the weapon-recoil view kick, decayed server-side and applied to the
         // owner's rendered view angles client-side. Owner-only (only the local player sees their own kick), so
@@ -4662,21 +5336,21 @@ public sealed class ServerNet : IDisposable
             out float wsHagarLoad, out float wsHagarLoadMax,
             out float wsMineCount, out float wsMineLimit,
             out float wsArcHeat);
-        new VortexArena.Net.OwnerWeaponRings
+        (followed?.Rings ?? new VortexArena.Net.OwnerWeaponRings
         {
             VortexCharge = wsCharge, VortexChargePool = wsChargePool,
             ClipLoad = wsClipLoad, ClipSize = wsClipSize,
             HagarLoad = wsHagarLoad, HagarLoadMax = wsHagarLoadMax,
             MineCount = wsMineCount, MineLimit = wsMineLimit,
             ArcHeat = wsArcHeat,
-        }.Write(w); // ClientNet.HandleSnapshot reads this via OwnerWeaponRings.Read, in lockstep
+        }).Write(w); // ClientNet.HandleSnapshot reads this via OwnerWeaponRings.Read, in lockstep
 
         // Owner inventory (QC the ammo/items STATs, stats.qh RES_* + STAT_WEAPONS + the STAT_ITEMS flag bits):
         // what a PURE remote client's full HUD (ammo panel, weapons panel, powerups item rows, crosshair ring
         // color) needs; a listen host reads the same values straight off LocalServerPlayer. Appended at the END
         // of the owner block; ClientNet.HandleSnapshot reads it via OwnerInventory.Read, in lockstep — the
         // struct's single Write/Read pair owns the wire layout (see OwnerWeaponRings for why).
-        new VortexArena.Net.OwnerInventory
+        (followed?.Inventory ?? new VortexArena.Net.OwnerInventory
         {
             Shells = p.GetResource(ResourceType.Shells),
             Bullets = p.GetResource(ResourceType.Bullets),
@@ -4686,6 +5360,32 @@ public sealed class ServerNet : IDisposable
             WeaponBits = p.OwnedWeaponSet.Bits,
             UnlimitedAmmo = p.UnlimitedAmmo,
             ItemFlags = p.Items,
+        }).Write(w);
+
+        // Per-player gravity multiplier (trigger_gravity, e.g. Xoylent's low-grav zone), conveyor velocity,
+        // and ground-brush mover carry velocity (func_plat / func_door / func_train / func_bobbing / func_rotating)
+        // so client prediction stays in lockstep with server authority and view smoothing snaps on movers.
+        ushort groundBrushNetId = 0;
+        NVec3 groundVelocity = NVec3.Zero;
+        float groundYawSpeed = 0f;
+        if (p.OnGround && p.GroundEntity is { IsFreed: false, Solid: Solid.Bsp } gb)
+        {
+            int bid = EntityNetBase + gb.Index;
+            if (bid > 0 && bid <= ushort.MaxValue)
+            {
+                groundBrushNetId = (ushort)bid;
+                groundVelocity = VortexArena.Engine.Simulation.PhysicsContext.ComputeRiderCarryVelocity(
+                    p, gb, _world.Simulation.FrameTime);
+                groundYawSpeed = gb.AVelocity.Y;
+            }
+        }
+        new VortexArena.Net.OwnerMoveCarry
+        {
+            Gravity = p.Gravity,
+            ConveyorMoveDir = p.ConveyorMoveDir,
+            GroundBrushNetId = groundBrushNetId,
+            GroundVelocity = groundVelocity,
+            GroundYawSpeed = groundYawSpeed,
         }.Write(w);
 
         // The state of the weapons after the acknowledged command, for the client that predicts them.
@@ -4870,8 +5570,12 @@ public sealed class ServerNet : IDisposable
     internal void CaptureNotification(in NotificationDispatch d) => _notifyQueue.Add(new CapturedNotification(d));
 
     /// <summary>SoundService.Broadcast handler — queue a server-emitted sound for this frame's sound bundle.</summary>
-    private void OnSoundEmitted(VortexArena.Engine.Simulation.SoundEvent e) 
-        => _soundQueue.Add(new CapturedSound(e, WeaponShot.Actor, VortexArena.Net.ShotTag.Current));
+    private void OnSoundEmitted(VortexArena.Engine.Simulation.SoundEvent e)
+    {
+        _soundQueue.Add(new CapturedSound(e, WeaponShot.Actor, VortexArena.Net.ShotTag.Current));
+        if (_antiCheatTelemetry is not null && !e.Stop && e.Volume > 0.05f && e.Source is Player sp)
+            _combatContext.RecordAudibleSound(NetIdForPlayer(sp), _world.Time);
+    }
 
     private void OnSoundPrecached(string sample)
     {
@@ -4902,6 +5606,122 @@ public sealed class ServerNet : IDisposable
         FlushFireballBlasts();
         FlushSounds();
         FlushNotifications();
+        FlushReplayEvents();
+        FlushDamageIndicators();
+        FlushKilledBy();
+    }
+
+    private VortexArena.Common.Framework.HookHandler<VortexArena.Common.Gameplay.Damage.DeathEvent>? _killedByHandler;
+    private readonly List<(Player Victim, Player Killer, int WeaponId)> _killedByQueue = new();
+
+    // Runs last on the death bus, once a gametype had its chance to change who gets the kill.
+    private bool OnPlayerKilled(ref VortexArena.Common.Gameplay.Damage.DeathEvent ev)
+    {
+        if (ev.Victim is Player victim && ev.Attacker is Player killer && !ReferenceEquals(victim, killer)
+            && _byPlayer.ContainsKey(victim))
+        {
+            string weapon = VortexArena.Common.Gameplay.Damage.DeathTypes.WeaponNetNameOf(ev.DeathType);
+            int weaponId = weapon.Length > 0 && Weapons.ByName(weapon) is { } w ? w.RegistryId : -1;
+            _killedByQueue.Add((victim, killer, weaponId));
+        }
+        if (_antiCheatTelemetry is { Active: true } vxac && ev.Victim is Player vxVictim)
+        {
+            string weapon = VortexArena.Common.Gameplay.Damage.DeathTypes.WeaponNetNameOf(ev.DeathType);
+            int weaponId = weapon.Length > 0 && Weapons.ByName(weapon) is { } w ? w.RegistryId : 0;
+            ushort killerSlot = ev.Attacker is Player vxKiller ? (ushort)Math.Clamp(NetIdForPlayer(vxKiller), 0, ushort.MaxValue) : (ushort)0;
+            ushort victimSlot = (ushort)Math.Clamp(NetIdForPlayer(vxVictim), 0, ushort.MaxValue);
+            vxac.TryRecordMatchEvent(new VortexArena.Net.AntiCheat.VxacMatchEvent
+            {
+                Tick = _vxacTick,
+                ServerTime = _world.Time,
+                EventKind = VortexArena.Net.AntiCheat.VxacEventKind.Kill,
+                WeaponId = (byte)Math.Clamp(weaponId, 0, 255),
+                ActorSlot = killerSlot,
+                TargetSlot = victimSlot,
+            });
+        }
+        return false;
+    }
+
+    private void FlushKilledBy()
+    {
+        foreach (var (victim, killer, weaponId) in _killedByQueue)
+        {
+            if (!_byPlayer.TryGetValue(victim, out PeerState? peer) || !peer.Accepted)
+                continue;
+            _scratchWriter.Reset();
+            _scratchWriter.WriteByte((byte)NetControl.KilledBy);
+            KilledByWire.Write(_scratchWriter, new KilledBy(NetIdFor(killer), weaponId));
+            SendPacket(peer.PeerId, _scratchWriter.WrittenSpan, reliable: true);
+        }
+        _killedByQueue.Clear();
+    }
+
+    private readonly List<VortexArena.Net.Demo.DemoEventPacket> _replayEvents = new();
+
+    /// <summary>
+    /// [T76] Re-broadcast the recorded event packets the demo playhead crossed. Drained HERE — inside the same
+    /// encode, right after the snapshot carrying the matching recorded entity state — instead of from the replay
+    /// drive in NetGame._Process: there they went straight to the transport before the tick that built the
+    /// snapshot, so a viewer could get a projectile's sound before the projectile, and on a threaded host they
+    /// skipped the worker outbox altogether and raced the staged snapshots. Live order is snapshot, then this
+    /// tick's events (the recorder stamps events with the tick just recorded); this keeps it. A replay world is
+    /// inert, so the live effect/sound/notification queues above are empty and add nothing in between.
+    /// </summary>
+    private void FlushReplayEvents()
+    {
+        if (ReplaySource is null || FlushRoutedReplayEvents()) // [T80] a relay routes each viewer's own events
+            return;
+        ReplaySource.DrainEvents(_replayEvents);
+        for (int i = 0; i < _replayEvents.Count; i++)
+            BroadcastPacket(_replayEvents[i].Data, _replayEvents[i].Reliable);
+        _replayEvents.Clear();
+    }
+
+    private void OnPlayerDamaged(Player victim, NVec3 sourceOrigin, float damage)
+    {
+        if (damage <= 0f)
+            return;
+        if (_byPlayer.ContainsKey(victim))
+        {
+            _damageIndicatorQueue.Add((victim, sourceOrigin, damage));
+            return;
+        }
+        foreach (PeerState st in _peers.Values)
+        {
+            if (st.Accepted && st.Player is { IsObserver: true } obs && ReferenceEquals(obs.Spectatee, victim))
+            {
+                _damageIndicatorQueue.Add((victim, sourceOrigin, damage));
+                return;
+            }
+        }
+    }
+
+    private void FlushDamageIndicators()
+    {
+        if (_damageIndicatorQueue.Count == 0)
+            return;
+        for (int i = 0; i < _damageIndicatorQueue.Count; i++)
+        {
+            var (victim, sourceOrigin, damage) = _damageIndicatorQueue[i];
+            foreach (PeerState st in _peers.Values)
+            {
+                if (!st.Accepted || st.Player is null)
+                    continue;
+                bool match = ReferenceEquals(st.Player, victim)
+                    || (st.Player.IsObserver && ReferenceEquals(st.Player.Spectatee, victim));
+                if (!match)
+                    continue;
+                _scratchWriter.Reset();
+                _scratchWriter.WriteByte((byte)NetControl.DamageIndicator);
+                _scratchWriter.WriteFloat(sourceOrigin.X);
+                _scratchWriter.WriteFloat(sourceOrigin.Y);
+                _scratchWriter.WriteFloat(sourceOrigin.Z);
+                _scratchWriter.WriteFloat(damage);
+                SendPacket(st.PeerId, _scratchWriter.WrittenSpan, reliable: false);
+            }
+        }
+        _damageIndicatorQueue.Clear();
     }
 
     private void CaptureFireballBlast(FireballBlastEffect effect)
@@ -4929,6 +5749,7 @@ public sealed class ServerNet : IDisposable
             foreach (PeerState peer in _peers.Values)
                 if (peer.Accepted)
                     SendPacket(peer.PeerId, _eventWriter.WrittenSpan, reliable: true);
+            DemoSink?.RecordEventPacket(_eventWriter.WrittenSpan, reliable: true); // [T78] blasts replay like effects
 
             _fireballBlasts[i] = blast with { Published = true };
         }
@@ -4958,7 +5779,7 @@ public sealed class ServerNet : IDisposable
     }
 
     private readonly record struct EncodedEffect(Entity? Except, int CasingQueueIndex,
-        int Offset, int FirstPersonOffset, int Length, Entity? Shooter, int Shot);
+        int Offset, int FirstPersonOffset, int Length, Entity? Shooter, int Shot, Entity? ShotOwner);
 
     private void FlushEffects()
     {
@@ -4967,7 +5788,7 @@ public sealed class ServerNet : IDisposable
 
         // [T62] Demo tap: the demo is omniscient, so record EVERY effect unfiltered (the per-recipient "except"
         // routing below is a live-shooter courtesy that doesn't apply to a replay viewer).
-        if (DemoSink is not null)
+        if (DemoSink is { } demoSink) // [T80] read once: the host may swap the tap between ticks
         {
             _scratchWriter.Reset();
             _scratchWriter.WriteByte((byte)NetControl.EventBundle);
@@ -4977,10 +5798,10 @@ public sealed class ServerNet : IDisposable
                 if (WriteEffect(_scratchWriter, _effectQueue[i].Request)) dn++;
             PatchCount(_scratchWriter, dpos, dn);
             if (dn > 0)
-                DemoSink.RecordEventPacket(_scratchWriter.WrittenSpan, reliable: false);
+                demoSink.RecordEventPacket(_scratchWriter.WrittenSpan, reliable: false);
         }
 
-        if (_effectQueue.Exists(static e => e.Request.Except is not null || e.Request.CasingOwner is not null || e.Shot != 0))
+        if (_effectQueue.Exists(static e => e.Request.Except is not null || e.Request.CasingOwner is not null || e.Shot != 0 || e.Request.ShotOwner is not null))
         {
             // Encode once, then filter in queue order so casings stay in sequence with shared gib splashes.
             _effectRecordsWriter.Reset();
@@ -4994,9 +5815,11 @@ public sealed class ServerNet : IDisposable
                 int viewOffset = _effectRecordsWriter.Length;
                 if (request.CasingOwner is not null)
                     WriteEffect(_effectRecordsWriter, request, firstPersonCasing: true);
+                else if (request.ShotOwner is not null)
+                    WriteEffect(_effectRecordsWriter, request, ownShot: true);
                 int casingQueueIndex = request.CasingOwner is not null ? i : -1;
                 _encodedEffects.Add(new EncodedEffect(request.Except, casingQueueIndex, offset, viewOffset, length,
-                    _effectQueue[i].Shooter, _effectQueue[i].Shot));
+                    _effectQueue[i].Shooter, _effectQueue[i].Shot, request.ShotOwner));
             }
 
             foreach (PeerState peer in _peers.Values)
@@ -5058,6 +5881,11 @@ public sealed class ServerNet : IDisposable
                 if (casingDeliveries[deliveryIndex++].FirstPerson)
                     offset = effect.FirstPersonOffset;
             }
+            else if (effect.ShotOwner is { } shooter && (ReferenceEquals(recipient, shooter)
+                || recipient.IsObserver && ReferenceEquals(recipient.Spectatee, shooter)))
+            {
+                offset = effect.FirstPersonOffset;
+            }
 
             if (marked != (shot, ownFlash))
             {
@@ -5090,7 +5918,7 @@ public sealed class ServerNet : IDisposable
     /// <see cref="EffectNetProtocol.Encode"/> (the faithful QC Net_Write_Effect layout). Returns false for a
     /// non-networkable request (no registered effect / count-0 point effect) so the count stays accurate.
     /// </summary>
-    private bool WriteEffect(BitWriter w, in EffectRequest r, bool firstPersonCasing = false)
+    private bool WriteEffect(BitWriter w, in EffectRequest r, bool firstPersonCasing = false, bool ownShot = false)
     {
         // Engine-fallback by-name path (QC Send_Effect_ → __pointparticles(_particleeffectnum(name))): no registered
         // Effect carries the name, so write the ByNameSentinelId + the effectinfo NAME and let the client resolve it
@@ -5109,6 +5937,8 @@ public sealed class ServerNet : IDisposable
             body[12] |= MuzzleFlashSource.Flag; // extraflags immediately after the origin
         if (r.ArcPath is not null)
             body[12] |= ArcPathWire.Flag;
+        if (ownShot)
+            body[12] |= EffectNetProtocol.NetOwnShot;
         w.WriteUShort(r.Effect?.RegistryId ?? EffectNetProtocol.ByNameSentinelId);
         int sizePos = w.Length;
         w.WriteUShort(length + (shooter > 0 ? MuzzleFlashSource.Size : 0)
@@ -5260,7 +6090,7 @@ public sealed class ServerNet : IDisposable
         // [T62] Demo tap: record the BROADCAST notifications (kill-feed / captures — NOTIF_ALL/ALL_EXCEPT; a
         // replay viewer is never the excluded player). Targeted per-player notifications (pickup messages,
         // private centerprints) are personal to the original recipient and stay out of the demo.
-        if (DemoSink is not null)
+        if (DemoSink is { } demoSink) // [T80] read once: the host may swap the tap between ticks
         {
             _scratchWriter.Reset();
             _scratchWriter.WriteByte((byte)NetControl.ReliableBundle);
@@ -5272,11 +6102,12 @@ public sealed class ServerNet : IDisposable
                 if (d.Broadcast is not (NotifBroadcast.All or NotifBroadcast.AllExcept))
                     continue;
                 WriteNotification(_scratchWriter, d);
+                RecordDemoMarker(d); // [T78] frags, flag events, round ends → timeline markers
                 dn++;
             }
             PatchCount(_scratchWriter, dpos, dn);
             if (dn > 0)
-                DemoSink.RecordEventPacket(_scratchWriter.WrittenSpan, reliable: true);
+                demoSink.RecordEventPacket(_scratchWriter.WrittenSpan, reliable: true);
         }
 
         foreach (PeerState st in _peers.Values)
@@ -5383,16 +6214,22 @@ public sealed class ServerNet : IDisposable
 
     public void Dispose()
     {
+        // (Any in-progress demo is finalized by NetGame.Shutdown → StopDemoRecording before this runs.)
+        SetAntiCheatTelemetry(null);
+
         _fireballBlasts.Clear();
+        ListenForMatchEvents(false); // [match events] the static event must not keep a torn-down server alive
         if (_world.GameType is Onslaught ons)
             ons.RadarRequested -= SendOnslaughtRadar;
-        // (Any in-progress demo is finalized by NetGame.Shutdown → StopDemoRecording before this runs.)
-
         // restore the default recording sinks so a torn-down server doesn't leave dangling net sinks.
         if (EffectEmitter.Sink is EffectNetSink) EffectEmitter.Sink = EffectEmitter.Recorder;
         if (NotificationSystem.Sink is NotificationNetSink) NotificationSystem.Sink = NotificationSystem.Recorder;
         _world.Services.SoundImpl.Broadcast -= OnSoundEmitted; // drop the sound capture (avoid a re-host double-subscribe)
         _world.Services.SoundImpl.SamplePrecached -= OnSoundPrecached;
+        VortexArena.Common.Gameplay.Damage.DamageSystem.PlayerDamaged -= OnPlayerDamaged;
+        _damageIndicatorQueue.Clear();
+        if (_killedByHandler is not null) VortexArena.Common.Gameplay.Damage.Combat.Death.Remove(_killedByHandler);
+        _killedByQueue.Clear();
         if (LagComp.Provider is LagCompProvider) LagComp.Provider = null;
         // drop the per-player physics resolver only if it is still OURS (a re-host may have installed a new one).
         if (ReferenceEquals(MovementParameters.PresetProvider, _presetProvider))

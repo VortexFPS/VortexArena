@@ -91,8 +91,8 @@ public class ChatEngineTests
             new EntityDict("trigger_relay") { Fields = { ["targetname"] = "Egg_IdDoor" } },
             new EntityDict("trigger_relay") { Fields = { ["targetname"] = "Egg_PwSevDelay" } },
         });
-        var caller = AddPlayer(world, "a");
-        var other = AddPlayer(world, "b");
+        var caller = AddPlayer(world, "Alice");
+        var other = AddPlayer(world, "Bob");
         var inbox = CaptureDelivery(world);
         var fired = new List<string>();
         foreach (var relay in Api.Entities.FindByClass("trigger_relay"))
@@ -116,7 +116,7 @@ public class ChatEngineTests
         Assert.All(output, line => Assert.Empty(line));
         Assert.Empty(inbox);
 
-        world.Commands.Execute("tell b sev", listenHost, caller);
+        world.Commands.Execute("tell Bob sev", listenHost, caller);
         Assert.True(Received(inbox, other) > 0);
         Assert.Equal(2, fired.Count);
         world.RespawnMapEntities(System.Array.Empty<EntityDict>());
@@ -505,8 +505,8 @@ public class ChatEngineTests
     public void Command_Tell_SelfTell_Rejected()
     {
         var world = NewWorld();
-        Player a = AddPlayer(world, "a");
-        CommandContext ctx = world.Commands.Execute($"tell a hello", isServerConsole: false, caller: a);
+        Player a = AddPlayer(world, "Alice");
+        CommandContext ctx = world.Commands.Execute($"tell Alice hello", isServerConsole: false, caller: a);
         Assert.Contains("yourself", ctx.Output);
     }
 
@@ -514,17 +514,17 @@ public class ChatEngineTests
     public void Command_Ignore_Unignore_Roundtrip()
     {
         var world = NewWorld();
-        Player a = AddPlayer(world, "a", uid: "uid_a");
-        Player b = AddPlayer(world, "b", uid: "uid_b");
+        Player a = AddPlayer(world, "Alice", uid: "uid_a");
+        Player b = AddPlayer(world, "Bob", uid: "uid_b");
 
-        CommandContext add = world.Commands.Execute("ignore b", isServerConsole: false, caller: a);
+        CommandContext add = world.Commands.Execute("ignore Bob", isServerConsole: false, caller: a);
         Assert.Contains("no longer receive", add.Output);
         Assert.True(Chat.IgnorePlayerInList(a, b));
 
-        CommandContext already = world.Commands.Execute("ignore b", isServerConsole: false, caller: a);
+        CommandContext already = world.Commands.Execute("ignore Bob", isServerConsole: false, caller: a);
         Assert.Contains("already ignored", already.Output);
 
-        CommandContext rm = world.Commands.Execute("unignore b", isServerConsole: false, caller: a);
+        CommandContext rm = world.Commands.Execute("unignore Bob", isServerConsole: false, caller: a);
         Assert.Contains("again", rm.Output);
         Assert.False(Chat.IgnorePlayerInList(a, b));
     }
@@ -539,5 +539,35 @@ public class ChatEngineTests
         CommandContext ctx = world.Commands.Execute("clear_ignores", isServerConsole: false, caller: a);
         Assert.Contains("cleared", ctx.Output);
         Assert.False(Chat.IgnorePlayerInList(a, b));
+    }
+
+    // ============================================================================== [T78] demo recording tap
+
+    [Fact]
+    public void DemoTap_Sees_Each_Public_Team_And_Spectator_Message_Once_And_Never_A_Tell()
+    {
+        var world = NewWorld("tdm");
+        Player red1 = AddPlayer(world, "red1", Teams.Red);
+        Player red2 = AddPlayer(world, "red2", Teams.Red);
+        Player blue = AddPlayer(world, "blue", Teams.Blue);
+        Player spec = AddSpectator(world, "spec");
+        var inbox = CaptureDelivery(world);
+        var recorded = new List<(int Scope, string Line)>();
+        world.Commands.ChatRecorded = (scope, line) => recorded.Add((scope, line));
+
+        world.Commands.Chat.Say(red1, 0, null, "hello all", false);
+        world.Commands.Chat.Say(red1, 1, null, "push mid", false);
+        world.Commands.Chat.Say(spec, 1, null, "nice", false);      // a spectator's team say → spectator chat
+        world.Commands.Chat.Say(red1, 0, blue, "psst", false);      // private: never recorded
+
+        Assert.Equal(3, recorded.Count);                             // once per message, not per recipient
+        Assert.Equal(0, recorded[0].Scope);
+        Assert.Contains("hello all", recorded[0].Line);
+        Assert.True(recorded[1].Scope > 0);
+        Assert.Contains("push mid", recorded[1].Line);
+        Assert.True(recorded[2].Scope < 0);
+        Assert.DoesNotContain(recorded, r => r.Line.Contains("psst"));
+        Assert.True(Received(inbox, blue) > 0);                      // the tell itself was still delivered
+        Assert.True(Received(inbox, red2) > 0);
     }
 }

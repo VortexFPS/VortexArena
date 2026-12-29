@@ -4,6 +4,7 @@
 // svc_updatefrags / svc_updatecolors / svc_updatestat cases), cl_main.c CL_LerpPlayer and cl_input.c
 // CL_RotateMoves.
 using System.Numerics;
+using VortexArena.Legacy.Crypto;
 using VortexArena.Legacy.Protocol;
 using VortexArena.QuakeC;
 
@@ -125,9 +126,41 @@ public sealed class CsqcClientState
     public float MovementMinPing { get; set; }
     /// <summary>cl_movement_track_canjump: require releasing jump between hops in engine prediction.</summary>
     public bool MovementTrackCanJump { get; set; } = true;
+    /// <summary>
+    /// Gentle interpolation grace past 1.0 used when spectating with <c>cl_lerpexcess 0</c>, so minor
+    /// packet arrival jitter bridges smoothly instead of freezing the spectated view and spiking CSQC
+    /// weapon-sway filters.
+    /// </summary>
+    public const float SpectateLerpExcess = 0.25f;
+
     /// <summary>cl.fixangle[0] and [1]: whether svc_setangle arrived in the newest / previous server message.</summary>
     public bool FixAngle0 { get; private set; }
     public bool FixAngle1 { get; private set; }
+    /// <summary>
+    /// True when the latest <c>svc_setangle</c> represents an actual snap/teleport (entering spectate,
+    /// switching spectate target, teleporter cut, or large turn after a gap) rather than a brief single-tick
+    /// dropped <c>svc_setangle</c> during continuous spectating.
+    /// </summary>
+    public bool IsTeleportFixAngle { get; private set; }
+    /// <summary>True while actively spectating another entity via server <c>svc_setangle</c>.</summary>
+    public bool IsSpectating => FixAngle0 && ViewEntity > 0 && RealPlayerEntity > 0 && ViewEntity != RealPlayerEntity;
+    /// <summary>
+    /// Effective extrapolation allowance past 1.0: uses <see cref="LerpExcess"/>, or at least
+    /// <see cref="SpectateLerpExcess"/> while spectating on a live connection (outside demos and <c>cl_nolerp</c>).
+    /// </summary>
+    public float EffectiveLerpExcess
+    {
+        get
+        {
+            float baseExcess = float.IsFinite(LerpExcess) ? MathF.Max(0f, LerpExcess) : 0f;
+            return !NoLerp && !IsDemo && IsSpectating ? MathF.Max(baseExcess, SpectateLerpExcess) : baseExcess;
+        }
+    }
+    private int _consecutiveFixAngles;
+    private int _missedFixAngleTicks;
+    private int _lastFixAngleViewEntity;
+    private double _lastFixAngleTime;
+    private bool _viewEntityChanged;
     public QcVector MViewAngles0 { get; private set; }
     public QcVector MViewAngles1 { get; private set; }
     public QcVector MPunchAngle0 { get; private set; }
@@ -182,6 +215,12 @@ public sealed class CsqcClientState
     /// <summary>cl.entities, as far as getentity (#504) needs it. Null until something supplies one.</summary>
     public DpEntityTable? NetworkEntities { get; set; }
 
+    /// <summary>Peer address of the active legacy connection (e.g. "192.0.2.1:26000"), for crypto_get* lookups.</summary>
+    public string PeerAddress { get; set; } = "";
+
+    /// <summary>Live negotiated crypto state for the active connection, or null when unauthenticated/disconnected.</summary>
+    public PeerCryptoInfo? ActivePeerCrypto { get; set; }
+
     public CsqcClientState()
     {
         ResetMoveCommands();
@@ -216,7 +255,12 @@ public sealed class CsqcClientState
         MovementPredicted = false;
         MovementReplay = false;
         MovementOrigin = default;
-        FixAngle0 = FixAngle1 = false;
+        FixAngle0 = FixAngle1 = IsTeleportFixAngle = false;
+        _consecutiveFixAngles = 0;
+        _missedFixAngleTicks = 0;
+        _lastFixAngleViewEntity = 0;
+        _lastFixAngleTime = 0;
+        _viewEntityChanged = false;
         MViewAngles0 = MViewAngles1 = default;
         MPunchAngle0 = MPunchAngle1 = default;
         MPunchVector0 = MPunchVector1 = default;
@@ -258,6 +302,13 @@ public sealed class CsqcClientState
     public void SetView(int entity)
     {
         if ((uint)entity >= DpProtocol.MaxEdicts) return;
+        if (ViewEntity != 0 && entity != ViewEntity)
+        {
+            _consecutiveFixAngles = 0;
+            _missedFixAngleTicks = 0;
+            _lastFixAngleViewEntity = 0;
+            _viewEntityChanged = true;
+        }
         ViewEntity = entity;
         // "assume first setview recieved is the real player entity"
         if (RealPlayerEntity == 0) RealPlayerEntity = entity;
@@ -303,29 +354,66 @@ public sealed class CsqcClientState
     private void OnNetworkTimeShifted()
     {
         // cl_parse.c CL_NetworkTimeReceived (lines 3393-3420)
+        bool clearLerp = EffectiveLerpExcess > 0;
+        bool hadFix = FixAngle0;
         MovementReplay = true;
         OnGround = false;
         FixAngle1 = FixAngle0;
         FixAngle0 = false;
+        IsTeleportFixAngle = false;
+        if (!hadFix && _consecutiveFixAngles > 0)
+        {
+            _missedFixAngleTicks++;
+            if (_missedFixAngleTicks > 1)
+                _consecutiveFixAngles = 0;
+        }
         if (!IsDemo) MViewAngles1 = MViewAngles0;
-        if (LerpExcess > 0) NetworkEntities?.ClearLerpDeltaTimes();
+        if (clearLerp) NetworkEntities?.ClearLerpDeltaTimes();
     }
 
     /// <summary>
     /// svc_setangle (cl_parse.c:3992-4003): sets <see cref="ViewAngles"/> and records the target for
-    /// <see cref="LerpPlayer"/>. A first-frame fixangle (teleporter or newly starting to spectate) snaps
-    /// both endpoints so the camera never interpolates across the cut; consecutive fixangles (spectating)
-    /// interpolate smoothly between server updates.
+    /// <see cref="LerpPlayer"/>. A first-frame fixangle (teleporter, newly starting to spectate, or
+    /// switching spectate target) snaps both endpoints so the camera never interpolates across the cut;
+    /// consecutive fixangles (spectating) interpolate smoothly between server updates, tolerating a
+    /// brief single-tick dropped <c>svc_setangle</c> on the same spectated entity without snapping.
     /// </summary>
     public void ApplySetAngle(QcVector angles)
     {
         ViewAngles = angles;
         if (!IsDemo)
         {
+            bool spectatingSameTarget = ViewEntity > 0 && RealPlayerEntity > 0 && ViewEntity != RealPlayerEntity
+                && !_viewEntityChanged && ViewEntity == _lastFixAngleViewEntity;
+            bool briefGapWhileSpectating = spectatingSameTarget
+                && _consecutiveFixAngles >= 2
+                && _missedFixAngleTicks == 1
+                && (ServerTime - _lastFixAngleTime) <= 0.25
+                && MaxAngleDelta(MViewAngles0, angles) < 90f;
+
             FixAngle0 = true;
             MViewAngles0 = angles;
-            // disable interpolation if this is new
-            if (!FixAngle1) MViewAngles1 = angles;
+            bool shouldSnap = _viewEntityChanged || (!FixAngle1 && !briefGapWhileSpectating);
+            if (shouldSnap) MViewAngles1 = angles;
+            IsTeleportFixAngle = shouldSnap;
+
+            _viewEntityChanged = false;
+            _missedFixAngleTicks = 0;
+            _lastFixAngleViewEntity = ViewEntity;
+            _lastFixAngleTime = ServerTime;
+            _consecutiveFixAngles = shouldSnap ? 1 : _consecutiveFixAngles + 1;
+        }
+
+        static float MaxAngleDelta(QcVector a, QcVector b)
+        {
+            static float AxisDelta(float x, float y)
+            {
+                float d = (y - x) % 360f;
+                if (d > 180f) d -= 360f;
+                else if (d < -180f) d += 360f;
+                return MathF.Abs(d);
+            }
+            return MathF.Max(AxisDelta(a.X, b.X), MathF.Max(AxisDelta(a.Y, b.Y), AxisDelta(a.Z, b.Z)));
         }
     }
 
@@ -412,7 +500,7 @@ public sealed class CsqcClientState
     /// </summary>
     public void GetNetworkEntityPose(int number, out Vector3 origin, out Vector3 angles)
     {
-        if (number == PlayerEntity && PlayerEntity > 0 && MovementPredicted && (!FixAngle1 || !FixAngle0))
+        if (number == PlayerEntity && PlayerEntity > 0 && MovementPredicted && !IsSpectating && (!FixAngle1 || !FixAngle0))
         {
             origin = new Vector3(MovementOrigin.X, MovementOrigin.Y, MovementOrigin.Z);
             angles = new Vector3(0f, ViewAngles.Y, 0f);
@@ -424,7 +512,7 @@ public sealed class CsqcClientState
             angles = default;
             return;
         }
-        entities.EvaluatePose(number, Time, NoLerp || (IsDemo && TimeDemo), LerpExcess, out origin, out angles);
+        entities.EvaluatePose(number, Time, NoLerp || (IsDemo && TimeDemo), EffectiveLerpExcess, out origin, out angles);
     }
 
     /// <summary>

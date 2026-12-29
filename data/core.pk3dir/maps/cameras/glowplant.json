@@ -1,0 +1,61 @@
+{
+  "version": 1,
+  "map": "glowplant",
+  "generated": true,
+  "cameras": [
+    {
+      "id": "control-point",
+      "label": "Control point",
+      "origin": [-1818, -50, 803],
+      "angles": [28, 5, 0],
+      "action_weight": 2,
+      "hero_preview": true,
+      "tags": ["mega", "control-point", "item", "overview"]
+    },
+    {
+      "id": "control-point-2",
+      "label": "Control point 2",
+      "origin": [-732, 668, 1109],
+      "angles": [38, -134, 0],
+      "action_weight": 1.65,
+      "hero_preview": false,
+      "tags": ["control-point", "item", "weapon", "overview"]
+    },
+    {
+      "id": "control-point-3",
+      "label": "Control point 3",
+      "origin": [-1390, -557, 431],
+      "angles": [24, 92, 0],
+      "action_weight": 1.79,
+      "hero_preview": false,
+      "tags": ["control-point", "item", "jumppad", "overview"]
+    },
+    {
+      "id": "control-point-4",
+      "label": "Control point 4",
+      "origin": [-1909, 802, 1109],
+      "angles": [38, -41, 0],
+      "action_weight": 1.78,
+      "hero_preview": false,
+      "tags": ["control-point", "item", "jumppad", "overview"]
+    },
+    {
+      "id": "control-point-5",
+      "label": "Control point 5",
+      "origin": [-557, -503, 1109],
+      "angles": [46, 151, 0],
+      "action_weight": 1.72,
+      "hero_preview": false,
+      "tags": ["control-point", "item", "weapon", "overview"]
+    },
+    {
+      "id": "control-point-6",
+      "label": "Control point 6",
+      "origin": [-1227, 753, 605],
+      "angles": [24, -103, 0],
+      "action_weight": 1.92,
+      "hero_preview": false,
+      "tags": ["control-point", "item", "jumppad", "overview"]
+    }
+  ]
+}

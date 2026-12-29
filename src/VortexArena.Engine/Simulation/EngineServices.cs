@@ -63,6 +63,7 @@ public sealed class EngineServices : IEngineServices
         ClockImpl = new GameClock();
         SurfacesImpl = new SurfaceService(ModelsImpl);
         EntityTable.Models = ModelsImpl; // setmodel resolves index + brush bounds through the model catalog
+        EntityTable.Clock = ClockImpl;   // short slot-reuse cooldown so clients observe removals before reuse
     }
 
     /// <summary>
@@ -94,13 +95,25 @@ public sealed class EntityService : IEntityService, TraceService.IEntityProvider
 {
     private readonly List<Entity> _all = new();          // dense, indexed by Entity.Index
     private readonly List<Entity> _solid = new();        // cache of non-freed solid entities for traces
-    private readonly Queue<int> _freeSlots = new();
+    private readonly Queue<(int Index, float FreedAt)> _freeSlots = new();
+    private const int MaxPreferredSlots = 16384;
     private bool _solidDirty = true;
 
     /// <summary>The dynamic-entity broadphase (D1) — DP's SV_AreaGrid. Kept in sync with the flat <see cref="_all"/>
     /// list: every entity is linked on spawn + relinked on every <see cref="LinkEdict"/> + unlinked on free, so a
     /// box query returns the same set the old flat scan did, with far fewer candidates.</summary>
     private readonly Collision.EntityAreaGrid _grid = new();
+    private readonly Collision.EntityAreaGrid _solidGrid = new();    // Solid >= Solid.BBox (traces)
+    private readonly Collision.EntityAreaGrid _triggerGrid = new();  // Solid == Solid.Trigger (TouchAreaGrid)
+    private readonly List<Entity> _bspEntities = new();              // Solid == Solid.Bsp (NoMonsters / PointContents)
+    private readonly List<Entity> _tracked = new();                  // all currently-linked entities (incl. players)
+    private readonly List<Solid> _trackedBucket = new();             // parallel to _tracked: bucket each entity is in
+    private readonly Dictionary<Entity, int> _trackedIndex = new();
+    private int _syncedSolidEpoch = -1;
+    private int _bspChangeVersion = 1;
+    private int _bspFlagsVersion;
+    private bool _hasAnyBspSlick;
+    private bool _hasAnyBspLiquid;
 
     public IReadOnlyList<Entity> All => _all;
 
@@ -119,12 +132,35 @@ public sealed class EntityService : IEntityService, TraceService.IEntityProvider
     /// </summary>
     public int SetOriginEpoch { get; private set; }
 
+    /// <summary>Optional simulation clock used to enforce <see cref="ReuseCooldownSeconds"/> on freed slots
+    /// so clients observe an entity's removal before its index is handed to a new tenant. Null disables the
+    /// timed cooldown and reuses freed slots immediately in FIFO order.</summary>
+    public IGameClock? Clock { get; set; }
+
+    /// <summary>Minimum sim seconds a freed entity slot stays quarantined before reuse when <see cref="Clock"/>
+    /// is set (matches DarkPlaces' PRVM_ED_CanAlloc quarantine concept).</summary>
+    public float ReuseCooldownSeconds { get; set; } = 0.5f;
+
     public Entity Spawn()
     {
         Entity e;
+        bool canReuse = false;
         if (_freeSlots.Count > 0)
         {
-            int idx = _freeSlots.Dequeue();
+            if (Clock is not { } clock || ReuseCooldownSeconds <= 0f || _all.Count >= MaxPreferredSlots)
+            {
+                canReuse = true;
+            }
+            else
+            {
+                float freedAt = _freeSlots.Peek().FreedAt;
+                float now = clock.Time;
+                canReuse = float.IsNaN(freedAt) || now < freedAt || (now - freedAt) >= ReuseCooldownSeconds;
+            }
+        }
+        if (canReuse)
+        {
+            int idx = _freeSlots.Dequeue().Index;
             e = new Entity { Index = idx };
             _all[idx] = e;
         }
@@ -135,6 +171,7 @@ public sealed class EntityService : IEntityService, TraceService.IEntityProvider
         }
         _solidDirty = true;
         _grid.Link(e); // link from spawn (at its default bounds) so the grid set == the flat _all set for FindInRadius
+        TrackAndUpdateBucket(e, relinkActiveBucket: true);
         return e;
     }
 
@@ -147,9 +184,10 @@ public sealed class EntityService : IEntityService, TraceService.IEntityProvider
         e.Touch = null;
         e.NextThink = 0f;
         if (e.Index >= 0 && e.Index < _all.Count)
-            _freeSlots.Enqueue(e.Index);
+            _freeSlots.Enqueue((e.Index, Clock is { } clock ? clock.Time : float.NaN));
         _solidDirty = true;
         _grid.Unlink(e);
+        UntrackEntity(e);
     }
 
     // --- spatial builtins (relink bounds; DP SV_LinkEdict recomputes absmin/absmax) ---
@@ -180,29 +218,46 @@ public sealed class EntityService : IEntityService, TraceService.IEntityProvider
     /// </summary>
     public void SetModel(Entity e, string model)
     {
+        model = VortexArena.Common.Gameplay.GameHooks.ResolveAsset(e, model, false);
         e.Model = model;
         e.ModelIndex = Models?.IndexOf(model) ?? 0;
 
-        if (e.Solid == Solid.Bsp && Models is not null && MeshModels?.Get(model) is { } mesh)
+        if ((e.Solid == Solid.Bsp || e.Solid == Solid.Not) && Models is not null && MeshModels?.Get(model) is { } mesh)
         {
             e.ModelIndex = Models.Register(model, mesh.Mins, mesh.Maxs);
             if (Models.TryGetModel(model, out var external))
                 external.Mesh = mesh;
 
-            // DarkPlaces uses a conservative box for grid queries, then tests the actual triangles.
-            Vector3 extent = Vector3.Max(Vector3.Abs(mesh.Mins), Vector3.Abs(mesh.Maxs));
-            if (e.Angles.X != 0 || e.Angles.Z != 0)
+            float scale = e.ScaleFactor > 0f ? e.ScaleFactor : 1f;
+            Vector3 mins = mesh.Mins * scale;
+            Vector3 maxs = mesh.Maxs * scale;
+
+            if (e.Solid == Solid.Bsp)
             {
-                Vector3 radius = new(extent.Length());
-                SetSize(e, -radius, radius);
+                // DarkPlaces uses a conservative box for grid queries, then tests the actual triangles.
+                Vector3 extent = Vector3.Max(Vector3.Abs(mins), Vector3.Abs(maxs));
+                if (e.Angles.X != 0 || e.Angles.Z != 0)
+                {
+                    Vector3 radius = new(extent.Length());
+                    SetSize(e, -radius, radius);
+                }
+                else if (e.Angles.Y != 0)
+                {
+                    float r = MathF.Sqrt(extent.X * extent.X + extent.Y * extent.Y);
+                    SetSize(e, new(-r, -r, mins.Z), new(r, r, maxs.Z));
+                }
+                else
+                    SetSize(e, mins, maxs);
+                return;
             }
-            else if (e.Angles.Y != 0)
-            {
-                float r = MathF.Sqrt(extent.X * extent.X + extent.Y * extent.Y);
-                SetSize(e, new(-r, -r, mesh.Mins.Z), new(r, r, mesh.Maxs.Z));
-            }
+
+            // Non-solid external model props (e.g. misc_gamemodel / misc_clientmodel / misc_model): populate
+            // scaled model bounds without forcing Solid.Bsp so DropBySpawnflags (ALIGN_BOTTOM / ALIGN_ORIGIN)
+            // and PVS RelevanceBounds see the real prop size instead of zero bounds. Keep explicit mapper mins/maxs.
+            if (e.Mins == Vector3.Zero && e.Maxs == Vector3.Zero)
+                SetSize(e, mins, maxs);
             else
-                SetSize(e, mesh.Mins, mesh.Maxs);
+                LinkEdict(e);
             return;
         }
 
@@ -214,6 +269,14 @@ public sealed class EntityService : IEntityService, TraceService.IEntityProvider
                 e.Mins = def.Mins;
                 e.Maxs = def.Maxs;
                 e.Size = def.Maxs - def.Mins;
+            }
+            else if (e.Solid == Solid.Not && e.Mins == Vector3.Zero && e.Maxs == Vector3.Zero
+                     && (def.Mins != Vector3.Zero || def.Maxs != Vector3.Zero))
+            {
+                float scale = e.ScaleFactor > 0f ? e.ScaleFactor : 1f;
+                e.Mins = def.Mins * scale;
+                e.Maxs = def.Maxs * scale;
+                e.Size = e.Maxs - e.Mins;
             }
         }
         LinkEdict(e);
@@ -228,11 +291,145 @@ public sealed class EntityService : IEntityService, TraceService.IEntityProvider
     /// </summary>
     public void LinkEdict(Entity e)
     {
-        if (e.IsFreed) return;
+        if (e.IsFreed)
+        {
+            _grid.Unlink(e);
+            UntrackEntity(e);
+            return;
+        }
         e.AbsMin = e.Origin + e.Mins;
         e.AbsMax = e.Origin + e.Maxs;
         _grid.Link(e);
+        TrackAndUpdateBucket(e, relinkActiveBucket: true);
         _solidDirty = true;
+    }
+
+    /// <summary>Remove a non-table entity (such as a disconnecting player) from all broadphase grids.</summary>
+    public void UnlinkEdict(Entity e)
+    {
+        _grid.Unlink(e);
+        UntrackEntity(e);
+        _solidDirty = true;
+    }
+
+    private void TrackAndUpdateBucket(Entity e, bool relinkActiveBucket)
+    {
+        Solid solid = e.Solid;
+        if (_trackedIndex.TryGetValue(e, out int idx))
+        {
+            Solid old = _trackedBucket[idx];
+            if (old != solid)
+                MoveBucket(idx, e, old, solid);
+            else if (relinkActiveBucket)
+            {
+                if (solid >= Solid.BBox) _solidGrid.Link(e);
+                else if (solid == Solid.Trigger) _triggerGrid.Link(e);
+            }
+            return;
+        }
+
+        int newIdx = _tracked.Count;
+        _tracked.Add(e);
+        _trackedBucket.Add(solid);
+        _trackedIndex[e] = newIdx;
+        if (solid >= Solid.BBox)
+        {
+            _solidGrid.Link(e);
+            if (solid == Solid.Bsp)
+            {
+                _bspEntities.Add(e);
+                _bspChangeVersion++;
+            }
+        }
+        else if (solid == Solid.Trigger)
+        {
+            _triggerGrid.Link(e);
+        }
+    }
+
+    private void MoveBucket(int idx, Entity e, Solid oldSolid, Solid newSolid)
+    {
+        if (oldSolid >= Solid.BBox)
+        {
+            if (newSolid < Solid.BBox) _solidGrid.Unlink(e);
+            if (oldSolid == Solid.Bsp && newSolid != Solid.Bsp)
+            {
+                _bspEntities.Remove(e);
+                _bspChangeVersion++;
+            }
+        }
+        else if (oldSolid == Solid.Trigger && newSolid != Solid.Trigger)
+        {
+            _triggerGrid.Unlink(e);
+        }
+
+        _trackedBucket[idx] = newSolid;
+
+        if (newSolid >= Solid.BBox)
+        {
+            _solidGrid.Link(e);
+            if (newSolid == Solid.Bsp && oldSolid != Solid.Bsp)
+            {
+                _bspEntities.Add(e);
+                _bspChangeVersion++;
+            }
+        }
+        else if (newSolid == Solid.Trigger)
+        {
+            _triggerGrid.Link(e);
+        }
+    }
+
+    private void UntrackEntity(Entity e)
+    {
+        if (!_trackedIndex.TryGetValue(e, out int idx))
+            return;
+        Solid old = _trackedBucket[idx];
+        if (old >= Solid.BBox)
+        {
+            _solidGrid.Unlink(e);
+            if (old == Solid.Bsp)
+            {
+                _bspEntities.Remove(e);
+                _bspChangeVersion++;
+            }
+        }
+        else if (old == Solid.Trigger)
+        {
+            _triggerGrid.Unlink(e);
+        }
+
+        int last = _tracked.Count - 1;
+        if (idx != last)
+        {
+            Entity moved = _tracked[last];
+            _tracked[idx] = moved;
+            _trackedBucket[idx] = _trackedBucket[last];
+            _trackedIndex[moved] = idx;
+        }
+        _tracked.RemoveAt(last);
+        _trackedBucket.RemoveAt(last);
+        _trackedIndex.Remove(e);
+    }
+
+    private void SyncSolidBuckets()
+    {
+        int epoch = Entity.SolidMutationEpoch;
+        if (_syncedSolidEpoch == epoch)
+            return;
+        _syncedSolidEpoch = epoch;
+        for (int i = _tracked.Count - 1; i >= 0; i--)
+        {
+            Entity e = _tracked[i];
+            if (e.IsFreed)
+            {
+                UntrackEntity(e);
+                continue;
+            }
+            Solid cur = e.Solid;
+            if (_trackedBucket[i] != cur)
+                MoveBucket(i, e, _trackedBucket[i], cur);
+        }
     }
 
     /// <summary>
@@ -243,6 +440,82 @@ public sealed class EntityService : IEntityService, TraceService.IEntityProvider
     /// </summary>
     public void EntitiesInBox(Vector3 mins, Vector3 maxs, List<Entity> results)
         => _grid.EntitiesInBox(mins, maxs, results);
+
+    /// <summary>Gather only <see cref="Solid"/> &gt;= <see cref="Solid.BBox"/> entities overlapping the XY box
+    /// (skips decorative <see cref="Solid.Not"/> and <see cref="Solid.Trigger"/> edicts during sweeps).</summary>
+    public void SolidEntitiesInBox(Vector3 mins, Vector3 maxs, List<Entity> results)
+    {
+        SyncSolidBuckets();
+        _solidGrid.EntitiesInBox(mins, maxs, results);
+    }
+
+    public bool TryGetSingleSolidCell(Vector3 mins, Vector3 maxs, out List<Entity>? cell)
+    {
+        SyncSolidBuckets();
+        return _solidGrid.TryGetSingleCell(mins, maxs, out cell);
+    }
+
+    /// <summary>Gather only <see cref="Solid.Trigger"/> entities overlapping the XY box (for <c>TouchAreaGrid</c>).</summary>
+    public void TriggerEntitiesInBox(Vector3 mins, Vector3 maxs, List<Entity> results)
+    {
+        SyncSolidBuckets();
+        _triggerGrid.EntitiesInBox(mins, maxs, results);
+    }
+
+    public IReadOnlyList<Entity>? BspEntities
+    {
+        get
+        {
+            SyncSolidBuckets();
+            return _bspEntities;
+        }
+    }
+
+    public bool HasAnyBspSlick
+    {
+        get
+        {
+            SyncSolidBuckets();
+            if (_bspEntities.Count == 0) return false;
+            EnsureBspFlags();
+            return _hasAnyBspSlick;
+        }
+    }
+
+    public bool HasAnyBspLiquid
+    {
+        get
+        {
+            SyncSolidBuckets();
+            if (_bspEntities.Count == 0) return false;
+            EnsureBspFlags();
+            return _hasAnyBspLiquid;
+        }
+    }
+
+    private void EnsureBspFlags()
+    {
+        if (_bspFlagsVersion == _bspChangeVersion)
+            return;
+        bool slick = false;
+        bool liquid = false;
+        ModelService? models = Models;
+        if (models is not null)
+        {
+            for (int i = 0; i < _bspEntities.Count && !(slick && liquid); i++)
+            {
+                Entity e = _bspEntities[i];
+                if (e.IsFreed || string.IsNullOrEmpty(e.Model)) continue;
+                if (!models.TryGetModel(e.Model, out ModelService.ModelDef def)) continue;
+                def.GetBrushFlags(out bool ms, out bool ml);
+                if (ms) slick = true;
+                if (ml) liquid = true;
+            }
+        }
+        _hasAnyBspSlick = slick;
+        _hasAnyBspLiquid = liquid;
+        _bspFlagsVersion = _bspChangeVersion;
+    }
 
     public IEnumerable<Entity> FindByClass(string className)
     {
@@ -692,6 +965,24 @@ public sealed class CvarService : ICvarService
         System.Threading.Interlocked.Increment(ref _changeVersion);
     }
 
+    /// <summary>
+    /// [T81] Forget a cvar entirely, as if it had never been set or registered (raises <see cref="Changed"/>).
+    /// DarkPlaces has no such command; it exists for legacy .dem playback, which restarts a recording on a backward
+    /// seek and must take back the cvars the recording itself created, so the restarted playback sees the store as
+    /// linear play did at that instant (VortexArena.Legacy.Replay.LegacyDemoCvarJournal). Returns false if absent.
+    /// </summary>
+    public bool Remove(string name)
+    {
+        bool removed = _varsSafe is not null ? _varsSafe.TryRemove(name, out _) : _varsFast!.Remove(name);
+        if (removed)
+            Changed?.Invoke(name);
+        return removed;
+    }
+
+    /// <summary>[T81] True when the cvar was created by a bare <c>set</c> rather than declared by a code
+    /// <see cref="Register(string, string, CvarFlags)"/> (DP CF_ALLOCATED).</summary>
+    public bool IsAllocated(string name) => TryGetVar(name, out var v) && v.Allocated;
+
     // ---- menu-facing extras (the DP cvar-store features the front-end binds to) ---------------------------
 
     /// <summary>Whether a cvar exists in the store (set or registered).</summary>
@@ -725,6 +1016,10 @@ public sealed class CvarService : ICvarService
 
     /// <summary>The cvar's baseline default (registered default, or the first value a cfg set). "" if unknown.</summary>
     public string GetDefault(string name) => TryGetVar(name, out var v) ? v.Default : "";
+
+    /// <summary>The flags the cvar was declared with (<see cref="CvarFlags.None"/> when it does not exist). See
+    /// also <see cref="IsArchived"/> and <see cref="IsPrivate"/>, which know the cases a flag alone does not.</summary>
+    public CvarFlags GetFlags(string name) => TryGetVar(name, out var v) ? v.Flags : CvarFlags.None;
 
     public bool IsPrivate(string name) =>
         name.Equals("rcon_password", StringComparison.OrdinalIgnoreCase) ||
@@ -955,6 +1250,7 @@ public sealed class SoundService : ISoundService
         // IsAllowed early-returns true when bot_sound_monopoly==0 (the default) so this is a no-op in normal play,
         // and is idempotent for the SoundSystem family (re-checking returns the same answer). A null emitter passes.
         if (!SoundAllowedGate.IsAllowed(e)) return;
+        sample = VortexArena.Common.Gameplay.GameHooks.ResolveAsset(e, sample, true);
         // SV_StartSound emits from the entity's box center (DP uses ent.origin + 0.5*(mins+maxs)).
         Vector3 origin = e.Origin + (e.Mins + e.Maxs) * 0.5f;
         // (perf 2.1) snd.play: the listen host's in-process sound mirror runs INSIDE this event — a cold
@@ -967,7 +1263,7 @@ public sealed class SoundService : ISoundService
         // A point sound with NO emitter entity (DP CSQC wr_impacteffect impact sounds, played at the trace
         // endpoint). Source is null → the wire encodes net-id 0, so the client plays it at this fixed point
         // with no emitter-follow and no (entity,channel) keying — exactly right for a stationary impact.
-        => Broadcast?.Invoke(new SoundEvent(null, channel, sample, volume, attenuation, point));
+        => Broadcast?.Invoke(new SoundEvent(null, channel, VortexArena.Common.Gameplay.GameHooks.ResolveAsset(null, sample, true), volume, attenuation, point));
 
     public void PlayAtFor(Entity recipient, Vector3 point, SoundChannel channel, string sample, float volume = 1f, float attenuation = 1f)
     {
@@ -1028,6 +1324,61 @@ public sealed class ModelService : IModelService
         // Built lazily and keyed on the current Mins/Maxs so a re-sized model rebuilds it.
         private Collision.Brush[]? _boxBrush;
         private Vector3 _boxMins, _boxMaxs;
+
+        private Collision.Brush[]? _flagsBrushes;
+        private bool _flagsChecked;
+        private bool _hasSlick;
+        private bool _hasLiquid;
+
+        internal void GetBrushFlags(out bool hasSlick, out bool hasLiquid)
+        {
+            if (Mesh is not null)
+            {
+                hasSlick = true;
+                hasLiquid = false;
+                return;
+            }
+            Collision.Brush[]? brushes = CollisionBrushes;
+            if (brushes is null)
+            {
+                hasSlick = false;
+                hasLiquid = false;
+                return;
+            }
+            if (!_flagsChecked || !ReferenceEquals(_flagsBrushes, brushes))
+            {
+                bool s = false, l = false;
+                for (int i = 0; i < brushes.Length && !(s && l); i++)
+                {
+                    Collision.Brush b = brushes[i];
+                    if (!l && (b.Contents & Collision.SuperContents.LiquidsMask) != 0)
+                        l = true;
+                    if (!s)
+                    {
+                        if ((b.SurfaceFlags & Collision.Q3SurfaceFlags.Slick) != 0)
+                            s = true;
+                        else
+                        {
+                            Collision.BrushPlane[] sides = b.Sides;
+                            for (int p = 0; p < sides.Length; p++)
+                            {
+                                if ((sides[p].SurfaceFlags & Collision.Q3SurfaceFlags.Slick) != 0)
+                                {
+                                    s = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                _hasSlick = s;
+                _hasLiquid = l;
+                _flagsBrushes = brushes;
+                _flagsChecked = true;
+            }
+            hasSlick = _hasSlick;
+            hasLiquid = _hasLiquid;
+        }
 
         /// <summary>
         /// The local-space clip geometry for a brush-model trace: the loaded <see cref="CollisionBrushes"/>
@@ -1099,6 +1450,17 @@ public sealed class ModelService : IModelService
 
     /// <summary>SV_GetModelIndex: the precache index of a model name (0 if unregistered / empty).</summary>
     public int IndexOf(string name) => _byName.TryGetValue(name, out var d) ? d.Index : 0;
+
+    /// <summary>Look up a registered model name by its precache index (empty string when 0 or out of range).</summary>
+    public string NameForIndex(int index) => (uint)index < (uint)_models.Count ? _models[index].Name : "";
+
+    /// <summary>Look up a registered model definition by its precache index.</summary>
+    public bool TryGetModelByIndex(int index, out ModelDef def)
+    {
+        if ((uint)index < (uint)_models.Count) { def = _models[index]; return true; }
+        def = null!;
+        return false;
+    }
 
     /// <summary>Look up a registered model by name.</summary>
     public bool TryGetModel(string name, out ModelDef def)

@@ -123,6 +123,10 @@ namespace VortexArena.Common.Framework
         public string WeatherText = "";  // key "atmo_weather": a preset with changes, a cycle, or "map"
         public float WeatherFade = VortexArena.Common.Gameplay.TargetWeather.DefaultFade; // key "fade_time": seconds a change takes
         public bool WeatherOn;           // a toggling one that is in effect
+
+        // ---- destination orientation (teleport_dest / target_position) ----
+        /// <summary>True when the map entity carried an explicit <c>mangle</c> key (so setup must not overwrite it with <see cref="Angles"/>, even if <c>mangle</c> is <c>0 0 0</c>).</summary>
+        public bool HasExplicitMAngle;
     }
 }
 
@@ -151,12 +155,23 @@ namespace VortexArena.Common.Gameplay
                 e.Angles = new Vector3(-90, 0, 0);
             else if (e.Angles == new Vector3(0, -2, 0))
                 e.Angles = new Vector3(90, 0, 0);
+            if (TryVec(fields, "mangle", out Vector3 mangle))
+            {
+                e.MAngle = mangle;
+                e.HasExplicitMAngle = true;
+            }
 
             // --- effect / emitter keys ---
             if (fields.TryGetValue("mdl", out string? mdl)) e.Mdl = mdl;
             if (TryF(fields, "impulse", out float imp)) e.Impulse = imp;
-            if (e.ClassName == "trigger_magicear" && TryF(fields, "radius", out float earRadius))
-                e.ImpulseRadius = Nonnegative(earRadius);
+            if (e.ClassName is "trigger_magicear" or "trigger_impulse" && TryF(fields, "radius", out float triggerRadius))
+                e.ImpulseRadius = Nonnegative(triggerRadius);
+            // trigger_gravity / entity gravity multiplier (worldspawn uses "gravity" for sv_gravity, not Entity.Gravity).
+            if (e.ClassName != "worldspawn" && TryF(fields, "gravity", out float grav))
+                e.Gravity = grav;
+            // trigger_impulse strength + radial falloff mode (FALLOFF_NO/LINEAR/LINEAR_INV).
+            if (TryF(fields, "strength", out float strength)) e.Strength = strength;
+            if (TryF(fields, "falloff", out float falloff)) e.Falloff = (int)falloff;
             if (TryF(fields, "waterlevel", out float wl)) e.ParticleJitter = wl;
             if (TryF(fields, "count", out float cntF))
             {
@@ -239,6 +254,7 @@ namespace VortexArena.Common.Gameplay
                 if (TryF(fields, "dmg_radius", out float radius)) e.DmgRadius = radius;
                 if (TryF(fields, "dmg_edge", out float edge)) e.DmgEdge = edge;
                 if (TryF(fields, "dmg_force", out float force)) e.DmgForce = force;
+                if (fields.TryGetValue("mdl_dead", out string? mdlDead)) e.MdlDead = mdlDead;
             }
 
             // --- keys GameWorld promotes but GameDemo's slimmer twin never did (demo-path completion) ---

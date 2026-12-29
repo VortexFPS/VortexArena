@@ -24,8 +24,15 @@ public static class NavFieldIo
     /// <summary>File magic: "VXNF" little-endian.</summary>
     private const uint Magic = 0x464E5856;
 
-    /// <summary>Bump when the on-disk layout changes; an older file is rejected and re-baked.</summary>
-    public const int Version = 1;
+    /// <summary>Bump when the on-disk layout or semantics change; an older file is rejected and re-baked.</summary>
+    public const int Version = 4;
+
+    /// <summary>
+    /// Canonical Wave 18 W18-A1 deterministic baker fingerprint salt (<c>"W18A1_V1"</c> in ASCII).
+    /// Mixed deterministically into <see cref="GeometryHash"/> so pre-W18-A1 cached <c>.navfield</c>
+    /// files are rejected and canonically re-baked while keeping <see cref="Version"/> == 4 unchanged.
+    /// </summary>
+    public const ulong CanonicalBakeAlgorithmSalt = 0x5731_3841_315F_5631UL;
 
     /// <summary>The conventional filename for a map's field.</summary>
     public static string FileNameFor(string mapName) => $"maps/{mapName}.navfield";
@@ -117,7 +124,7 @@ public static class NavFieldIo
 
             return new NavField(mapName, hash, new Vector3(ox, oy, 0f), width, height, starts, counts, spans);
         }
-        catch (EndOfStreamException)
+        catch (FormatException)
         {
             return null;
         }
@@ -128,45 +135,21 @@ public static class NavFieldIo
     }
 
     /// <summary>
-    /// A cheap, order-stable fingerprint of the collision geometry: brush count, world bounds, and the plane
-    /// set of every 37th brush. Full-geometry hashing would cost more than the bake it is protecting; the
-    /// stride catches a recompile (which moves brushes and changes the count) without walking millions of
-    /// planes.
-    ///
-    /// <para>37 is coprime with any power of two, so the stride does not land on the same structural
-    /// position in every map's brush ordering.</para>
+    /// A cheap, order-stable fingerprint of the collision geometry plus the canonical baker algorithm salt
+    /// (<see cref="CanonicalBakeAlgorithmSalt"/>): mixes <see cref="CollisionWorld.GetGeometryHash"/> with
+    /// <see cref="CanonicalBakeAlgorithmSalt"/> via SplitMix64 avalanche so pre-W18-A1 cached
+    /// <c>.navfield</c> files are automatically invalidated and canonically re-baked while keeping
+    /// <see cref="Version"/> == 4 unchanged.
     /// </summary>
     public static ulong GeometryHash(CollisionWorld world)
     {
-        // FNV-1a 64.
-        const ulong offset = 14695981039346656037UL;
-        const ulong prime = 1099511628211UL;
-        ulong h = offset;
-
-        void Mix(float f)
-        {
-            uint bits = (uint)BitConverter.SingleToInt32Bits(f);
-            for (int b = 0; b < 4; b++)
-            {
-                h ^= (byte)(bits >> (b * 8));
-                h *= prime;
-            }
-        }
-
-        var brushes = world.Brushes;
-        h ^= (ulong)brushes.Count;
-        h *= prime;
-        Mix(world.WorldMins.X); Mix(world.WorldMins.Y); Mix(world.WorldMins.Z);
-        Mix(world.WorldMaxs.X); Mix(world.WorldMaxs.Y); Mix(world.WorldMaxs.Z);
-
-        for (int i = 0; i < brushes.Count; i += 37)
-        {
-            Brush b = brushes[i];
-            Mix(b.Mins.X); Mix(b.Mins.Y); Mix(b.Mins.Z);
-            Mix(b.Maxs.X); Mix(b.Maxs.Y); Mix(b.Maxs.Z);
-            h ^= (ulong)b.Contents;
-            h *= prime;
-        }
-        return h;
+        ulong raw = world.GetGeometryHash();
+        ulong h = raw ^ CanonicalBakeAlgorithmSalt;
+        h ^= h >> 30;
+        h *= 0xBF58476D1CE4E5B9UL;
+        h ^= h >> 27;
+        h *= 0x94D049BB133111EBUL;
+        h ^= h >> 31;
+        return h != raw ? h : (h ^ CanonicalBakeAlgorithmSalt);
     }
 }

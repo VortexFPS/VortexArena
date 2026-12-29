@@ -263,6 +263,10 @@ The generator knows geometry and not intent. Rooms of the source map that are on
 
 ## How the editor builds the preview
 
+While a preview is being built, **Decorating** below the toolbar shows the stage and elapsed time. Placement
+counts rooms and the lighting pass measures the share of surfaces processed. These numbers apply to the
+current stage. A simultaneous **Sky** job has its own timer.
+
 * **Layout.** The playable-air grid starts at 16 units. Its cell size grows to keep the entire padded map within 1.6 million cells. This keeps distant spawn areas in bounds. Thin openings can still merge or disappear in the inferred layout. Exact source geometry stays in the inventory.
 * **Mounting.** The solver finds the visible corner when a brush extends behind its neighbour. It checks that the hidden tail is covered, then fits panels and trim to the same intersection. The solver cuts trim around doors and open passages and joins matching profiles with bounded miters. Joined lengths share a texture phase, including an integral repeat count around closed loops. Sweep ends retain caps so a neighbour can be removed by the fairness pass. Support probes reject unsupported pieces. Raised openings alone cannot receive panes or bars. Explicit glazing and semantic window blocks are eligible.
 * **Relief.** A higher Detail value keeps the pieces of a lower one and adds to them. A moulding that was pinned or edited by hand stays when a lower value removes the rest of its circuit. Explicit floor inlays rise at most 0.84 units. Relief stays within 8 units at the height of a player and 24 units above. The same override, clear-mask, batching and fairness paths apply to all pieces.

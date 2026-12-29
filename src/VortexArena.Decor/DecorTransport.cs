@@ -42,7 +42,7 @@ public sealed partial class DecorMaskFrame
     internal static DecorLightSamples? BakeLighting(VmapDocument doc, DecorRecipeState recipe, DecorVariantSpec variant,
         IList<DecorSolvedSurface> surfaces, IReadOnlyList<DecorSolvedPiece> pieces,
         IReadOnlyList<DecorSolvedLight> lights, DecorFieldSampler fields,
-        DecorLightSamples? before = null, IReadOnlySet<int>? near = null)
+        DecorLightSamples? before = null, IReadOnlySet<int>? near = null, Action<string>? progress = null)
     {
         var settings = MapLighting.Read(doc);
         if (settings.Path != LightingPath.Enhanced)
@@ -154,7 +154,24 @@ public sealed partial class DecorMaskFrame
         var changed = before == null ? [] : shining.Except(before.Sources).Concat(before.Sources.Except(shining)).ToArray();
         bool Stale(DecorSolvedSurface surface, InterpretedSurfaceRun run) => near?.Contains(surface.RoomId) == true || Array.Exists(changed, l =>
             Vector3.DistanceSquared(l.Position, Vector3.Clamp(l.Position, run.BoundsMin, run.BoundsMax)) < l.Radius * l.Radius);
+        int finished = 0;
         Parallel.For(0, surfaces.Count, index =>
+        {
+            Measure(index);
+            if (progress != null)
+            {
+                // Multiple workers finish out of order. Serialize only the short publication.
+                lock (results)
+                {
+                    finished++;
+                    if (finished % Math.Max(1, surfaces.Count / 100) == 0)
+                        progress($"Baking light · {100 * finished / surfaces.Count}%");
+                }
+            }
+        });
+        progress?.Invoke("Balancing light");
+
+        void Measure(int index)
         {
             var surface = surfaces[index];
             if (frames[index] is not { } frame) return;
@@ -178,7 +195,7 @@ public sealed partial class DecorMaskFrame
                 var bounce = DiffuseGather.Sample(trace, p, normal, settings.Rays, reflect, out float visibility, sky);
                 result[i] = (direct + bounce, visibility);
             }
-        });
+        }
         VmapPatch? Patch(DecorMaskFrame frame) => frame.Run.IsPatch ? fields.Patches.GetValueOrDefault(frame.Run.SourceFaces[0].FaceIndex) : null;
 
         // One bounce leaves the far side of a room black. The light that is still under way after it has lost its

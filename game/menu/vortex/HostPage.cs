@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.Linq;
 using Godot;
 using VortexArena.Common.Gameplay;
+using VortexArena.Common.Menu;
+using VortexArena.Server.Bot;
 
 namespace VortexArena.Game.Menu.Vortex;
 
@@ -39,6 +41,8 @@ public sealed partial class HostPage : VxPage
     private HashSet<string> _list = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<(string Map, string Title)> _maps = new();
     private bool _loading;
+    private readonly GametypeSpotlight _spot = new();
+    private VxModeCard _card = null!;
     private VBoxContainer _match = null!;
     private Label _mapNote = null!, _ruleNote = null!, _foot = null!, _joinHint = null!;
     private GridContainer _grid = null!;
@@ -46,11 +50,12 @@ public sealed partial class HostPage : VxPage
     private readonly List<VxSettingRow> _rows = new();
     private readonly List<VxItem> _chips = new();
     private string _state = "";
+    private int _policyRev = -1;
     private double _since;
 
     protected override void Build()
     {
-        if (MenuState.Cvars.GetString(ModeCvar) is { Length: > 0 } mode && GameTypes.ByName(mode) is not null) _mode = mode;
+        if (MenuState.Cvars.GetString(ModeCvar) is { Length: > 0 } mode && GameTypes.IsVisibleInMenu(mode)) _mode = mode;
         if (_map.Length == 0) _map = MenuState.Cvars.GetString(MapCvar);
         _list = CreateGameScreen.MaplistSet();
 
@@ -64,12 +69,28 @@ public sealed partial class HostPage : VxPage
                 x.RowBack(line: false);
                 x.Icon(Vx.ModeIcon(id) ?? Vx.ModeIcon("dm"), Vx.F(48), x.Size.Y * 0.5f, 26f);
                 x.Put(Vx.F(88), x.Size.Y * 0.5f, name, Vx.Face.Semi, 20f, null, x.Size.X - Vx.F(98));
-            }) { Selected = id == _mode, TooltipText = gt.MenuSummary };
+            }) { Selected = id == _mode };
             row.OnPress = () => PickMode(row, id);
+            // The card follows the pointer and the keyboard, so a mode can be read about without choosing it.
+            row.MouseEntered += () => { _spot.Hover(id, true); ShowMode(); };
+            row.MouseExited += () => { _spot.Hover(id, false); ShowMode(); };
+            row.FocusEntered += () => { if (Vx.KeyNav) { _spot.Focus(id, true); ShowMode(); } };
+            row.FocusExited += () => { _spot.Focus(id, false); ShowMode(); };
             modes.AddChild(row);
             if (id == _mode) First = row;
         }
-        Area(Vx.Scroll(Vx.Pad(modes, 0f, 24f, 0f, 24f)), 0f, Top, null, Bottom, w: SideW, fill: Vx.Side);
+        // The card has the height of the longest text, so nothing moves under the pointer while it changes. In a window too
+        // low for both, the list and the card each scroll.
+        MarginContainer listed = Vx.Pad(modes, 0f, 24f, 0f, 12f);
+        float room = Vx.F(High - Top - Bottom), under = Vx.F(24), list = listed.GetCombinedMinimumSize().Y;
+        _card = new VxModeCard(Modes().Select(GametypeCatalog.Of), SideW - 20f);
+        float card = Mathf.Min(_card.Tallest, Mathf.Max(room - under - list, (room - under) * 0.45f));
+        ScrollContainer top = Vx.Scroll(listed), bottom = _card.InScroll(card);
+        top.SizeFlagsVertical = SizeFlags.ShrinkBegin;
+        top.CustomMinimumSize = new Vector2(0f, Mathf.Max(0f, Mathf.Floor(Mathf.Min(list, room - under - card))));
+        Area(Vx.Col(0f, top, Vx.Pad(bottom, 10f, 0f, 10f, 0f)), 0f, Top, null, Bottom, w: SideW, fill: Vx.Side);
+        _spot.Choose(_mode);
+        ShowMode();
 
         // ---- the maps
         _grid = new GridContainer { MouseFilter = MouseFilterEnum.Ignore };
@@ -99,7 +120,7 @@ public sealed partial class HostPage : VxPage
     {
         string[] first = CreateGameScreen.DefaultGametypeOrder;
         int Rank(GameType g) { int i = Array.FindIndex(first, n => n.Equals(g.NetName, StringComparison.OrdinalIgnoreCase)); return i < 0 ? int.MaxValue : i; }
-        return GameTypes.All.OrderBy(Rank).ThenBy(g => g.DisplayName, StringComparer.OrdinalIgnoreCase);
+        return GameTypes.MenuVisible.OrderBy(Rank).ThenBy(g => g.DisplayName, StringComparer.OrdinalIgnoreCase);
     }
 
     public override Control BarTools() => VxControl.Search(_search, "Find a map", 260f, t => { _search = t; Fill(); });
@@ -122,7 +143,14 @@ public sealed partial class HostPage : VxPage
 
         Step("Player slots", "menu_maxplayers", Range(1, CreateGameScreen.MenuMaxSlots, 1), "The most players the match will take, you and the bots included.");
         Step("Number of bots", "bot_number", Range(0, CreateGameScreen.MenuMaxSlots - 1, 1), "Bots leave to make room as players join.");
-        Step("Bot skill", "skill", CreateGameScreen.BotSkillNames.Select((s, i) => (s, i.ToString())), "How good the bots are.");
+        Step("Bot skill", "skill", CreateGameScreen.BotSkillNames.Select((s, i) => (s, i.ToString())), "Overall bot difficulty preset (used when per-axis settings are Auto).");
+        Step("Tactics", BotDifficultyProfile.TacticsCvar, BotDifficultyProfile.TacticsChoices, "Decision making, CTF roles, human role detection, and Duel item timing.");
+        Step("Weapon skill", BotDifficultyProfile.WeaponCvar, BotDifficultyProfile.WeaponChoices, "Aim precision, tracking speed, weapon selection, combos, and ammo tracking.");
+        Step("Movement", BotDifficultyProfile.MovementCvar, BotDifficultyProfile.MovementChoices, "Bunnyhop speed, strafejumping, and corner air-control.");
+        Row(BotBrainPage.BrainChoiceSetting());
+        Row(BotBrainPage.ModelPickerSetting(Host));
+        BotBrainPage.EnsureCatalogLoaded();
+        _policyRev = BotBrainPage.CatalogRevision;
         Step("Time limit", "timelimit_override", new[] { ("Set by the map", "-1") }.Concat(Range(1, 10, 1, "min")).Concat(Range(15, 30, 5, "min")).Concat(Range(40, 60, 10, "min")).Append(("None", "0")));
         CreateGameScreen.ModeMenu cfg = CreateGameScreen.ModeMenus.TryGetValue(_mode, out CreateGameScreen.ModeMenu? m) ? m! : new("Frag limit:", "fraglimit_override", 5, 100, 5, null);
         if (cfg.FragCvar.Length > 0)
@@ -155,13 +183,13 @@ public sealed partial class HostPage : VxPage
             flow.AddChild(chip);
         }
         _match.AddChild(flow);
-        _match.AddChild(Vx.Pad(Vx.Row(0f, new VxButton("Every rule and weapon arena", VxButton.Kind.Plain, 3, () => Host.Menu?.Push(new DialogMutators()))), 0f, 14f, 0f, 20f));
+        _match.AddChild(Vx.Pad(Vx.Row(0f, new VxButton("Every rule and weapon arena", VxButton.Kind.Plain, 3, () => VxMutatorsOverlay.Open(Host, () => { ShowRules(); Fill(); }))), 0f, 14f, 0f, 20f));
         ShowRules();
     }
 
     private void Row(VxSetting it)
     {
-        var row = new VxSettingRow(Host, it, _ => { }, Told, 0f, 0f, 270f) { TooltipText = Localization.Tr(it.Help) };
+        var row = new VxSettingRow(Host, it, _ => { }, Told, 0f, 0f, 308f) { TooltipText = Localization.Tr(it.Help) };
         _rows.Add(row);
         _match.AddChild(row);
     }
@@ -204,7 +232,8 @@ public sealed partial class HostPage : VxPage
     private static string RuleState()
     {
         var c = MenuState.Cvars;
-        return string.Join('|', Rules.Select(r => c.GetString(r.Cvar))) + "|" + c.GetString("g_weaponarena") + "|" + c.GetString("g_balance_blaster_weaponstartoverride");
+        return string.Join('|', Rules.Select(r => c.GetString(r.Cvar))) + "|" + c.GetString("g_weaponarena") + "|" + c.GetString("g_balance_blaster_weaponstartoverride")
+            + "|" + c.GetString("bot_neural") + "|" + c.GetString("bot_neural_weights");
     }
 
     private void ShowRules()
@@ -234,8 +263,15 @@ public sealed partial class HostPage : VxPage
         _mode = mode;
         VxServers.Save(ModeCvar, mode);
         foreach (Node n in row.GetParent().GetChildren()) if (n is VxItem x) x.Selected = ReferenceEquals(x, row);
+        _spot.Choose(mode);
+        ShowMode();
         BuildMatch();
         Fill();
+    }
+
+    private void ShowMode()
+    {
+        if (IsInstanceValid(_card) && GameTypes.ByName(_spot.Shown) is { } mode) _card.Show(GametypeCatalog.Of(mode));
     }
 
     /// <summary>The maps this mode can be played on. What a map supports is read from its files, which takes a moment
@@ -336,11 +372,23 @@ public sealed partial class HostPage : VxPage
 
     public override void PictureLoaded() { foreach (Node n in _grid.GetChildren()) (n as Control)?.QueueRedraw(); }
 
+    public override void Enter()
+    {
+        BotBrainPage.EnsureCatalogLoaded();
+        _policyRev = BotBrainPage.CatalogRevision;
+        foreach (VxSettingRow r in _rows) r.Refresh();
+    }
+
     public override void Tick(double delta)
     {
-        // The full rules dialog, or the console, may have changed what the chips show.
+        // The full rules dialog, Bot brain page, or the console may have changed what the chips and rows show.
         if ((_since += delta) < 0.3) return;
         _since = 0.0;
+        if (_policyRev != BotBrainPage.CatalogRevision)
+        {
+            _policyRev = BotBrainPage.CatalogRevision;
+            foreach (VxSettingRow r in _rows) r.Refresh();
+        }
         if (RuleState() == _state) return;
         ShowRules();
         Fill();
@@ -396,7 +444,16 @@ public sealed partial class HostPage : VxPage
         {
             float cap = Vx.F(40), top = Size.Y - cap;
             Cover(Vx.MapThumb(Map), new Rect2(0f, 0f, Size.X, top), Hot || Selected ? Colors.White : new Color(0.86f, 0.86f, 0.86f));
-            Vx.Cut(GetCanvasItem(), new Rect2(0f, top, Size.X, cap), Selected ? Vx.Frost : Hot ? new Color("2b333e") : new Color("1b212a"), Vx.F(11));
+            var strip = new Rect2(0f, top, Size.X, cap);
+            if (Selected)
+            {
+                PickedBack(strip);
+                Vx.Outline(this, new Rect2(0f, 0f, Size.X, top), Vx.Blue, Vx.L(2));
+            }
+            else
+            {
+                Vx.Cut(GetCanvasItem(), strip, Hot ? new Color("2b333e") : new Color("1b212a"), Vx.F(11));
+            }
             float cy = top + cap * 0.5f;
             Put(Vx.F(12), cy, _title, Vx.Face.Semi, 19f, null, Size.X - Vx.F(12 + 48));
             Tick(Size.X - Vx.F(36), cy, _page._list.Contains(Map));

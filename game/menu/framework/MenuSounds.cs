@@ -41,7 +41,8 @@ public static class MenuSounds
             tree.Root.AddChild(_player);
         }
         if (!_player.Playing) _player.Play();
-        ((AudioStreamPlaybackPolyphonic)_player.GetStreamPlayback()).PlayStream(stream);
+        using var playback = _player.GetStreamPlayback() as AudioStreamPlaybackPolyphonic;
+        playback?.PlayStream(stream);
         VortexArena.Common.Diagnostics.Log.Debug($"[menu] sound {sound}");
     }
 }

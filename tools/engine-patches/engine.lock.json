@@ -250,7 +250,7 @@
         "MACOS/APPLE METAL ONLY (drivers/metal/). NO binary marker: verify behaviourally by running a cold",
         "Metal shader cache boot-and-quit test (--windowed --quit-after-seconds 5) with zero exit-139 crashes.",
         "",
-        "Target template: vortex8 (pending VortexEngine build-templates workflow dispatch)."
+        "Ships in vortex8 (built 2026-12-29, VortexEngine Actions runs 52634532551 and 52637150547 at d0973d58)."
       ]
     },
     {
@@ -272,7 +272,7 @@
         "CROSS-PLATFORM (servers/audio/). NO binary marker: verify behaviourally via --windowed --verbose",
         "--quit-after-seconds 5 and confirm zero AudioStreamPlayback leaks and zero orphan 'Master' StringNames.",
         "",
-        "Target template: vortex8 (pending VortexEngine build-templates workflow dispatch)."
+        "Ships in vortex8 (built 2026-12-29, VortexEngine Actions runs 52634532551 and 52637150547 at d0973d58)."
       ]
     }
   ],
@@ -461,13 +461,13 @@
       "'presets' is what verify-engine-template.py reads to tell a preset it knows from a preset name",
       "someone typo'd. Keep it in step with export_presets.cfg; --audit-presets fails if they drift."
     ],
-    "tag": "engine-4.6.3-stable-vortex7",
-    "release_url": "https://github.com/VortexFPS/VortexEngine/releases/tag/engine-4.6.3-stable-vortex7",
+    "tag": "engine-4.6.3-stable-vortex8",
+    "release_url": "https://github.com/VortexFPS/VortexEngine/releases/tag/engine-4.6.3-stable-vortex8",
     "platforms": {
       "windows": {
         "filename": "godot.windows.template_release.x86_64.mono.exe",
-        "url": "https://github.com/VortexFPS/VortexEngine/releases/download/engine-4.6.3-stable-vortex7/godot.windows.template_release.x86_64.mono.exe",
-        "sha256": "0c2eb8cde1053ee769f9e218fd2c18440e19bebfb083ce5a97893f8ee83c44e2",
+        "url": "https://github.com/VortexFPS/VortexEngine/releases/download/engine-4.6.3-stable-vortex8/godot.windows.template_release.x86_64.mono.exe",
+        "sha256": "ae6f2505b1993d2999b6e2788ea04026aa847499ac93110cf1e1b84e739cc4d9",
         "bytes": 65805824,
         "template_form": "pe",
         "presets": [
@@ -476,6 +476,8 @@
         ],
         "patched": true,
         "$comment": [
+          "vortex8 (built 2026-12-29, VortexEngine Actions run 52634532551 at d0973d58): vortex7 plus",
+          "metal-shader-cache-shutdown.patch (macOS Metal) and audio-server-finish-playback-leak.patch (cross-platform).",
           "vortex7 (built 2026-12-25, VortexEngine Actions run 51890083227 at ae23d3577e): vortex6 plus the",
           "TAA rg16f motion-vector copy routine (CopyEffects::copy_rg16f_to_rect) in rd-buffer-sync-and-depth-copy.patch,",
           "clearing the remaining 143 R16G16_SFLOAT storage-image format warnings under Vulkan validation.",
@@ -494,8 +496,8 @@
       },
       "linux": {
         "filename": "godot.linuxbsd.template_release.x86_64.mono",
-        "url": "https://github.com/VortexFPS/VortexEngine/releases/download/engine-4.6.3-stable-vortex7/godot.linuxbsd.template_release.x86_64.mono",
-        "sha256": "f4f1ddb488e75b76c8ce0735d2fe71b2378935eb8a16db7028b6e9ecc4bffa78",
+        "url": "https://github.com/VortexFPS/VortexEngine/releases/download/engine-4.6.3-stable-vortex8/godot.linuxbsd.template_release.x86_64.mono",
+        "sha256": "0cbd162176c65682dcc2b1912157a412f6f80e24f149ce2349193310c33dd181",
         "bytes": 87505672,
         "template_form": "elf",
         "presets": [
@@ -503,31 +505,31 @@
           "linux-dedicated"
         ],
         "patched": true,
-        "$comment": "vortex7 (built 2026-12-25 on Ubuntu 24.04, VortexEngine Actions run 51890083227)."
+        "$comment": "vortex8 (built 2026-12-29 on Ubuntu 24.04, VortexEngine Actions run 52634532551)."
       },
       "linux-arm64": {
         "filename": "godot.linuxbsd.template_release.arm64.mono",
-        "url": "https://github.com/VortexFPS/VortexEngine/releases/download/engine-4.6.3-stable-vortex7/godot.linuxbsd.template_release.arm64.mono",
-        "sha256": "7854955f63ff5fb320c6a5d9f4df9df95b7ea699aa2b337239d51d96994dbb80",
+        "url": "https://github.com/VortexFPS/VortexEngine/releases/download/engine-4.6.3-stable-vortex8/godot.linuxbsd.template_release.arm64.mono",
+        "sha256": "a9eb32eb0d26037829ca9c61a8fec65256862d0de2393996aaaae14c465f7b7f",
         "bytes": 82535568,
         "template_form": "elf",
         "presets": [
           "linux-dedicated-arm64"
         ],
         "patched": true,
-        "$comment": "vortex7 (built 2026-12-25 on Ubuntu 24.04 for ARM64, VortexEngine Actions run 51890083227)."
+        "$comment": "vortex8 (built 2026-12-29 on Ubuntu 24.04 for ARM64, VortexEngine Actions run 52634532551)."
       },
       "macos": {
         "filename": "godot.macos.template_release.universal.mono.zip",
-        "url": "https://github.com/VortexFPS/VortexEngine/releases/download/engine-4.6.3-stable-vortex7/godot.macos.template_release.universal.mono.zip",
-        "sha256": "e3c7be7ed648835e20c910c7006a04a7b80a295b6fbfba50e382ff6e366fee40",
-        "bytes": 50040078,
+        "url": "https://github.com/VortexFPS/VortexEngine/releases/download/engine-4.6.3-stable-vortex8/godot.macos.template_release.universal.mono.zip",
+        "sha256": "044a55272e5d745a174c00459f05c2cfa000a4cde3bc687c88fa32f900bffe93",
+        "bytes": 50040369,
         "template_form": "macos_app_zip",
         "presets": [
           "macos-client"
         ],
         "patched": true,
-        "$comment": "vortex7 (built 2026-12-25, VortexEngine Actions run 51890083227): arm64 + x86_64 in one binary, wrapped by tools/make-macos-template-zip.py. Release exports only; it holds no debug binary."
+        "$comment": "vortex8 (built 2026-12-29, VortexEngine Actions run 52637150547): arm64 + x86_64 in one binary, wrapped by tools/make-macos-template-zip.py. Release exports only; it holds no debug binary."
       }
     }
   }

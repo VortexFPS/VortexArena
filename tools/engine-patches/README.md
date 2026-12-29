@@ -161,7 +161,7 @@ preset added later cannot go unchecked.
   `--accurate-breadcrumbs`, which is slower. Vulkan only; Metal and Direct3D 12 ignore the marks. A deliberate deviation from
   upstream, so re-check the guards on every engine upgrade.
 
-- **godot-4.6.3-metal-shader-cache-shutdown.patch** (2026-12-24, target `vortex8`) — fixes the macOS
+- **godot-4.6.3-metal-shader-cache-shutdown.patch** (2026-12-24, template `vortex8`) — fixes the macOS
   Metal cold-cache shutdown SIGSEGV (`EXC_BAD_ACCESS` in `RenderingDeviceDriverMetal::shader_cache_free_entry`
   on Apple Metal's `MTLCompilerScheduler` background dispatch queue during `exit()`) and backports the
   `_shader_cache` mutex from [godotengine/godot#120545](https://github.com/godotengine/godot/pull/120545)
@@ -174,7 +174,7 @@ preset added later cannot go unchecked.
   `~RenderingDeviceDriverMetal()`. Metal-only (`drivers/metal/`), no binary marker. Drop at Godot 4.8
   (both fixes ship in `4.8-stable`; `4.7.2-stable` has the destructor wait only).
 
-- **godot-4.6.3-audio-server-finish-playback-leak.patch** (2026-12-24, target `vortex8`) — backport of
+- **godot-4.6.3-audio-server-finish-playback-leak.patch** (2026-12-24, template `vortex8`) — backport of
   [godotengine/godot@dfbb674fa5](https://github.com/godotengine/godot/commit/dfbb674fa5)
   (*"Audio: Fix stream playbacks leaking at exit"*). In `servers/audio/audio_server.cpp`,
   `AudioServer::finish()` now erases every remaining node in `playback_list` and calls `_cleanup_lists()`

@@ -55,6 +55,15 @@ public static class SpectatorRules
         return Teams.SameTeam(spectator, target);
     }
 
+    /// <summary>QC ObserverOrSpectatorThink uses these wheel impulses to cycle only while following.
+    /// Free observers keep the same impulses for flight speed.</summary>
+    public static int FollowStep(int impulse) => impulse switch
+    {
+        10 or 15 or 18 or >= 200 and <= 209 => 1,
+        12 or 16 or 19 or >= 220 and <= 229 => -1,
+        _ => 0,
+    };
+
     /// <summary>
     /// QC <c>SpectateNext</c>/<c>SpectatePrev</c>: pick the next valid spectatee after <paramref name="current"/>,
     /// cycling through <paramref name="players"/> (skipping anyone <see cref="CanSpectate"/> forbids). Returns the
@@ -67,6 +76,7 @@ public static class SpectatorRules
         if (n == 0) return null;
 
         int start = current is null ? -1 : IndexOf(players, current);
+        if (start < 0 && !forward) start = 0; // first backward step wraps to the last slot
         for (int step = 1; step <= n; step++)
         {
             int idx = start + (forward ? step : -step);

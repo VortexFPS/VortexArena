@@ -543,8 +543,10 @@ public sealed class ClientManager
     /// <param name="jumpHeld">QC PHYS_INPUT_BUTTON_JUMP this tick.</param>
     /// <param name="attackHeld">QC PHYS_INPUT_BUTTON_ATCK this tick (cycle to the next spectatee).</param>
     /// <param name="attack2Held">QC PHYS_INPUT_BUTTON_ATCK2 this tick (drop back to free-fly observing).</param>
+    /// <param name="followStep">One-shot spectator request, negative for previous and positive for next.</param>
     /// <returns>False if the client is no longer on the roster and its transport should close.</returns>
-    public bool ObserverOrSpectatorThink(Player p, bool jumpHeld, bool attackHeld, bool attack2Held = false)
+    public bool ObserverOrSpectatorThink(Player p, bool jumpHeld, bool attackHeld, bool attack2Held = false,
+        int followStep = 0)
     {
         ClientInfo? info = InfoOf(p);
         if (info is null || !info.IsConnected)
@@ -608,21 +610,16 @@ public sealed class ClientManager
         // pre-spawn connect window (before the autojoin) doesn't briefly snap the camera to another player.
         if (!withinGrace)
         {
-            if (info.SpecNextReleased)
+            bool nextPressed = info.SpecNextReleased && attackHeld;
+            info.SpecNextReleased = !attackHeld;
+            if (nextPressed || followStep != 0)
             {
-                if (attackHeld)
-                {
-                    info.SpecNextReleased = false;
-                    // QC ObserverOrSpectatorThink (client.qc:2544-2545): sv_spectate 2 forbids following a SPECIFIC
-                    // player (free-fly is still allowed) outside warmup — show CENTER_SPECTATE_SPEC_NOTALLOWED
-                    // instead of cycling. vote_master (an admin override) isn't modeled, so this applies to all.
-                    if (Api.Cvars.GetFloat("sv_spectate") == 2f && !(IsWarmup?.Invoke() ?? false))
-                        NotificationSystem.Center(p, "SPECTATE_SPEC_NOTALLOWED");
-                    else
-                        SpectateNext(p);
-                }
+                // Both directions obey the server's free-flight-only restriction outside warmup.
+                if (Api.Cvars.GetFloat("sv_spectate") == 2f && !(IsWarmup?.Invoke() ?? false))
+                    NotificationSystem.Center(p, "SPECTATE_SPEC_NOTALLOWED");
+                else
+                    SpectateNext(p, forward: followStep >= 0);
             }
-            else if (!attackHeld) { info.SpecNextReleased = true; }
 
             if (info.SpecFreeflyReleased)
             {
@@ -631,13 +628,17 @@ public sealed class ClientManager
             else if (!attack2Held) { info.SpecFreeflyReleased = true; }
         }
 
-        // QC SpectateUpdate (run each tick while following): mirror the spectatee's view/state onto this
-        // observer so the owner-state snapshot (origin/health/armor) tracks the player being watched, and drop
-        // back to free-fly if the spectatee left / died / itself became an observer.
+        // QC SpectateUpdate keeps the same player through death and respawn. Only a lost
+        // player slot (disconnect or becoming an observer) calls for a new target.
         if (p.Spectatee is { } spec)
         {
-            if (InfoOf(spec) is null || spec.IsObserver || spec.IsDead)
-                StopSpectating(p);
+            if (InfoOf(spec) is null || spec.IsObserver)
+            {
+                if (Api.Cvars.GetFloat("sv_spectate") != 2f || (IsWarmup?.Invoke() ?? false))
+                    SpectateNext(p);
+                if (ReferenceEquals(p.Spectatee, spec))
+                    StopSpectating(p);
+            }
             else
                 SpectateCopy(p, spec);
         }
@@ -871,7 +872,7 @@ public sealed class ClientManager
             mode = SpectatorRules.SpectateTeammatesOnly; // CA -1 restricts free-fly, not following teammates.
         Player? next = SpectatorRules.CycleSpectatee(
             p, _players, p.Spectatee, clanParticipant, mode, _teamplay.IsTeamGame, forward,
-            skipObservers: Arena is not null);
+            skipObservers: true);
         if (next is not null)
             Spectate(p, next);
     }
@@ -880,10 +881,10 @@ public sealed class ClientManager
     /// via <see cref="SpectateCopy"/> each tick) and mark this observer as following it.</summary>
     public void Spectate(Player p, Player target)
     {
-        if (Arena is { } ca
-            && (target.IsObserver || target.IsDead || target == p
-                || (ClanArena.IsParticipant(p) && ca.SpectateEnemies != SpectatorRules.SpectateAnyone
-                    && !Teams.SameTeam(p, target))))
+        if (!p.IsObserver || target.IsObserver || target.IsDead || target == p)
+            return;
+        if (Arena is { } ca && ClanArena.IsParticipant(p) && ca.SpectateEnemies != SpectatorRules.SpectateAnyone
+            && !Teams.SameTeam(p, target))
             return;
         p.Spectatee = target;
         p.MoveType = MoveType.None;   // QC SpectateSet: MOVETYPE_NONE — the spectator is glued to the spectatee
@@ -894,8 +895,28 @@ public sealed class ClientManager
     /// <summary>QC the <c>+attack2</c> drop-to-free-fly: stop following and return to free-fly observing.</summary>
     public void StopSpectating(Player p)
     {
+        if (!p.IsObserver || p.Spectatee is null) return;
         p.Spectatee = null;
-        p.MoveType = MoveType.FlyWorldOnly;
+        // Undo SpectateCopy in place. Re-entering PutObserverInServer would move the
+        // camera to a spawn and reset the join timer and spectator button latches.
+        p.Velocity = Vector3.Zero;
+        p.ViewOfs = Vector3.Zero;
+        p.PressedKeys = 0;
+        p.SetResourceExplicit(ResourceType.Health, 0f);
+        p.SetResourceExplicit(ResourceType.Armor, Cvars.FloatOr("g_balance_armor_start", 0f));
+        p.SetResourceExplicit(ResourceType.Shells, 0f);
+        p.SetResourceExplicit(ResourceType.Bullets, 0f);
+        p.SetResourceExplicit(ResourceType.Rockets, 0f);
+        p.SetResourceExplicit(ResourceType.Cells, 0f);
+        p.SetResourceExplicit(ResourceType.Fuel, 0f);
+        p.Items = 0;
+        p.OwnedWeapons.Clear();
+        p.OwnedWeaponSet.Clear();
+        p.ResetWeaponSlots();
+        p.NadeTimer = p.NadeBonusScore = 0f;
+        p.NadeBonusType = p.NadeBonus = 0;
+        p.PokenadeType = null;
+        UpdateObserverFlight(p);
     }
 
     /// <summary>

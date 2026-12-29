@@ -255,8 +255,12 @@ public sealed partial class NetGame : Node3D
             replayClient.SendReplayFollow(target, owned: false);
             return $"camera_follow: asked the replay for player {target}";
         }
-        return "camera_follow: live, the server cycles forward only — camera_follow next (or +attack), or none for "
-               + "free flight; prev and a player number work in a replay";
+        if (arg.Equals("prev", StringComparison.OrdinalIgnoreCase))
+        {
+            _cameraFollowPulse = VortexArena.Net.InputButtons.SpectatePrevious;
+            return "camera_follow: asked the server for the previous player";
+        }
+        return "camera_follow: use next, prev or none for free flight. Player numbers work in a replay.";
     }
 
     /// <summary>The player to go back to when <c>camera_follow free</c> is run in free flight.</summary>

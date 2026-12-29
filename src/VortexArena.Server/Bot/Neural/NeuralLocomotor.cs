@@ -30,7 +30,8 @@ public sealed class NeuralLocomotor
     internal MoveIntent WeaponIntent;
     internal BotMovementGrade WeaponGrade;
     internal bool LiveGaze;
-    internal bool GazeOn => WeaponGrade >= BotMovementGrade.Pro || AdvancedStage != 0 || LiveGaze || TraversalController.GazeEnabled;
+    internal bool WeaponGaze;
+    internal bool GazeOn => LiveGaze || AdvancedStage != 0 || WeaponGaze || TraversalController.GazeEnabled;
     private bool _lastJumpArcUnsafe;
     private bool _lastWeaponAttackRequested;
 
@@ -255,6 +256,7 @@ public sealed class NeuralLocomotor
         MovementWeapons = default;
         WeaponIntent = default;
         WeaponGrade = default;
+        WeaponGaze = false;
     }
 
     /// <summary>Adopt an externally replaced destination immediately instead of slewing from the stale one.</summary>

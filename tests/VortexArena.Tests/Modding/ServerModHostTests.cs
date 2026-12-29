@@ -855,7 +855,14 @@ public sealed class ServerModHostTests : IDisposable
             ?? throw new InvalidOperationException("could not create bridge");
         manager.AttachTransport(bridge);
         var host = new ModClientSessionTests.RecordingHost();
-        using ModClientSession session = new(ModOfferFixture.Options(), new ModCache(_dir.Sub("roundtrip")), new ModConsentStore(), host);
+        List<string> sessionLogs = new();
+        // Give Wasmtime ample frame budget so brief OS scheduler pauses on loaded CI runners do not
+        // trip the 8 ms default epoch watchdog mid-delivery (watchdog budgets are tested in ModSandboxTests).
+        ModClientOptions sessionOptions = ModOfferFixture.Options() with
+        {
+            LimitCeiling = ModLimits.Default with { FrameBudgetMs = 250 },
+        };
+        using ModClientSession session = new(sessionOptions, new ModCache(_dir.Sub("roundtrip")), new ModConsentStore(), host, sessionLogs.Add);
         bridge.PeerAccepted(7, 0);
         for (double now = 0; now < 5 && host.Logs.Count == 0; now += 0.05)
         {
@@ -869,9 +876,9 @@ public sealed class ServerModHostTests : IDisposable
         Assert.Empty(manager.Errors);
         Assert.True(sent);
         Assert.Equal((7, "ping"), Assert.Single(received));
+        Assert.True(session.Offer.State == ModClientState.Active, $"session left Active ({session.Offer.State}): {string.Join(" | ", sessionLogs)}");
         Assert.Equal("reply", Assert.Single(host.Logs));
         Assert.Equal(0, host.DirectSends);
-        Assert.Equal(ModClientState.Active, session.Offer.State);
     }
 
     [Fact]

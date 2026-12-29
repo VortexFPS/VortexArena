@@ -109,8 +109,21 @@ public static class NotificationSystem
 
     public static readonly RecordingSink Recorder = new();
 
-    /// <summary>The active sink. Defaults to <see cref="Recorder"/>; the host replaces it with a networking sink.</summary>
-    public static INotificationSink Sink { get; set; } = Recorder;
+    private static INotificationSink _sink = Recorder;
+
+    /// <summary>The active sink. Defaults to <see cref="Recorder"/>; the host replaces it with a networking sink.
+    /// A predicting client's messages go nowhere: only the server announces.</summary>
+    public static INotificationSink Sink
+    {
+        get => PredictionContext.Active ? Discard.Instance : _sink;
+        set => _sink = value;
+    }
+
+    private sealed class Discard : INotificationSink
+    {
+        public static readonly Discard Instance = new();
+        public void Dispatch(in NotificationDispatch dispatch) { }
+    }
 
     /// <summary>If true, gentle-mode message variants are preferred when present (QC normal_or_gentle / cl_gentle).</summary>
     public static bool GentleMode { get; set; }
@@ -425,6 +438,10 @@ public static class NotificationSystem
         Array.Copy(src, dst, count);
         return dst;
     }
+
+    /// <summary>The text of a centerprint, or "" when there is none of that name.</summary>
+    public static string FormatCenter(string name, string[] strs, float[] flts)
+        => Notifications.ByName(MsgType.Center, name) is { } n ? FormatTokens(n, strs, flts) : "";
 
     /// <summary>
     /// Format a notification by resolving its declared arg tokens (QC <c>args</c> / NOTIF_ARGUMENT_LIST)

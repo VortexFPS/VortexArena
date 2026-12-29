@@ -89,8 +89,8 @@ public sealed class PlayerPhysics : IPlayerPhysics
     private const float FootstepSpeedThreshold = 0.6f; // fraction of maxspeed before footsteps play
 
     // --- crouch hull (sv_player_crouch_mins/maxs) ---
-    private static readonly Vector3 CrouchMins = new(-16f, -16f, -24f);
-    private static readonly Vector3 CrouchMaxs = new(16f, 16f, 25f);
+    public static readonly Vector3 CrouchMins = new(-16f, -16f, -24f);
+    public static readonly Vector3 CrouchMaxs = new(16f, 16f, 25f);
 
     // --- view offset, standing vs crouched (sv_player_viewoffset '0 0 35' / sv_player_crouch_viewoffset '0 0 20').
     //     QC PM_ClientMovement_UpdateStatus sets this.view_ofs to STAT(PL_VIEW_OFS) / STAT(PL_CROUCH_VIEW_OFS) on the

@@ -45,8 +45,8 @@ public static class PostProcessFxMath
     /// Xonotic / DarkPlaces <c>r_drawviewmodel</c> visibility gate: 0 hides the viewmodel, 1 shows it in
     /// first-person only (hides in chase), 2+ shows it even while chase camera is active.
     /// </summary>
-    public static bool ShouldDrawViewModel(int drawViewModelMode, bool chaseActive)
-        => drawViewModelMode != 0 && (!chaseActive || drawViewModelMode >= 2);
+    public static bool ShouldDrawViewModel(int drawViewModelMode, bool chaseActive, bool freeObserver = false)
+        => !freeObserver && drawViewModelMode != 0 && (!chaseActive || drawViewModelMode >= 2);
 
     /// <summary>
     /// Compute underwater blur alpha + radius and powerup screen-edge vignette tint for the current frame.

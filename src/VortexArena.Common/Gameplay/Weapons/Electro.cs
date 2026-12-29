@@ -196,6 +196,15 @@ public sealed class Electro : Weapon
         return PrepareAttack(actor, slot, fire, attackTime);
     }
 
+    public override bool SupportsPrediction => true;
+
+    private const byte TagCheckAttack = WeaponThinkTag.WeaponFirst;
+    private Action<Entity, WeaponSlot>? _checkAttackThink;
+    private Action<Entity, WeaponSlot> CheckAttackThink => _checkAttackThink ??= CheckAttack;
+
+    protected override Action<Entity, WeaponSlot>? ResolveWeaponThink(byte tag)
+        => tag == TagCheckAttack ? CheckAttackThink : null;
+
     // METHOD(Electro, wr_think) — common/weapons/weapon/electro.qc
     public override void WrThink(Entity actor, WeaponSlot slot, FireMode fire)
     {
@@ -207,7 +216,7 @@ public sealed class Electro : Weapon
             // QC: if (time >= electro_secondarytime + refire2*rate && weapon_prepareattack(..., refire)) {...}
             // The refire2 interlock keeps the primary briefly locked out after lobbing an orb so the two modes
             // don't overlap; primary itself uses the shared ATTACK_FINISHED (positive attacktime).
-            if (Api.Clock.Time >= st.ElectroSecondaryTime + Secondary.Refire2 * rate
+            if (WeaponTime.Now(actor) >= st.ElectroSecondaryTime + Secondary.Refire2 * rate
                 && ReadyToFire(actor, slot, fire, attackTime: Primary.Refire))
                 AttackBolt(actor, slot);
         }
@@ -217,12 +226,12 @@ public sealed class Electro : Weapon
             // the FIRST orb, set electro_count = count, electro_secondarytime = time, and schedule
             // W_Electro_CheckAttack after animtime to stream the rest one-per-tick while ATCK2 stays held.
             // attacktime = -1: the secondary runs on its private electro_secondarytime, not ATTACK_FINISHED.
-            if (Api.Clock.Time >= st.ElectroSecondaryTime + Secondary.Refire * rate
+            if (WeaponTime.Now(actor) >= st.ElectroSecondaryTime + Secondary.Refire * rate
                 && ReadyToFire(actor, slot, fire, attackTime: -1f))
             {
                 AttackOrb(actor, slot);
                 st.ElectroCount = (int)MathF.Max(1f, Secondary.Count);
-                st.ElectroSecondaryTime = Api.Clock.Time;
+                st.ElectroSecondaryTime = WeaponTime.Now(actor);
                 ScheduleCheckAttack(actor, slot);
             }
         }
@@ -238,7 +247,7 @@ public sealed class Electro : Weapon
         {
             AttackOrb(actor, slot);
             --st.ElectroCount;
-            st.ElectroSecondaryTime = Api.Clock.Time;
+            st.ElectroSecondaryTime = WeaponTime.Now(actor);
             ScheduleCheckAttack(actor, slot);
             return;
         }
@@ -252,7 +261,7 @@ public sealed class Electro : Weapon
     {
         var st = actor.WeaponState(slot);
         float animtime = MathF.Max(0f, Secondary.Animtime) * WeaponRateFactor(actor);
-        WeaponFireDriver.ScheduleThink(st, animtime, (pl, sl) => CheckAttack(pl, sl));
+        WeaponFireDriver.ScheduleThink(st, animtime, CheckAttackThink, TagCheckAttack);
     }
 
     // Refire/animtime from the (cvar-seeded) per-mode balance blocks.
@@ -329,9 +338,9 @@ public sealed class Electro : Weapon
         proj.BotDodge = true;
         proj.BotDodgeRating = Primary.Damage;
 
-        float deathTime = Api.Clock.Time + Primary.Lifetime;
+        proj.ProjectileExpires = Api.Clock.Time + Primary.Lifetime;
         proj.Touch = _explodeBoltDel ??= ExplodeBolt;
-        proj.Think = self => BoltThink(self, deathTime); // W_Electro_Bolt_Think: midair combo + lifetime
+        proj.Think = BoltThink; // W_Electro_Bolt_Think: midair combo + lifetime
         proj.NextThink = Api.Clock.Time;
 
         // MUTATOR_CALLHOOK(EditProjectile, actor, proj) (electro.qc).
@@ -344,9 +353,9 @@ public sealed class Electro : Weapon
 
     // W_Electro_Bolt_Think — while in flight, trigger nearby orbs into a combo (midaircombo); explode at end
     // of lifetime. electro.qc
-    private void BoltThink(Entity self, float deathTime)
+    private void BoltThink(Entity self)
     {
-        if (Api.Clock.Time >= deathTime)
+        if (Api.Clock.Time >= self.ProjectileExpires)
         {
             ExplodeBolt(self, null);
             return;
@@ -365,11 +374,11 @@ public sealed class Electro : Weapon
                 ExplodeBolt(self, null);
                 return;
             }
-            self.NextThink = MathF.Min(Api.Clock.Time + Primary.MidairComboInterval, deathTime);
+            self.NextThink = MathF.Min(Api.Clock.Time + Primary.MidairComboInterval, self.ProjectileExpires);
             return;
         }
         // QC default branch (midaircombo off): nextthink = ltime — no per-tick think.
-        self.NextThink = deathTime;
+        self.NextThink = self.ProjectileExpires;
     }
 
     /// <summary>
@@ -530,7 +539,7 @@ public sealed class Electro : Weapon
 
         if (Secondary.Limit > 0)
         {
-            orb.ElectroRubbleOrder = ++_orbSpawnOrder;
+            orb.ElectroRubbleOrder = System.Threading.Interlocked.Increment(ref _orbSpawnOrder);
             EnforceOrbLimit(actor);
         }
 

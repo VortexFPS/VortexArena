@@ -55,7 +55,14 @@ public static class Combat
         public float Apply(in DamageInfo info) => 0f;  // no-op until installed
     }
 
-    public static IDamageSystem System { get; set; } = new NoDamage();
+    private static IDamageSystem _system = new NoDamage();
+
+    /// <summary>The installed damage system. While a client predicts a shot it is that context's recorder instead.</summary>
+    public static IDamageSystem System
+    {
+        get => PredictionContext.Current?.ActiveDamage ?? _system;
+        set => _system = value;
+    }
 
     /// <summary>The obituary/kill hook (gametypes subscribe to award frags). Fired by the damage system.</summary>
     public static readonly HookChain<DeathEvent> Death = new();

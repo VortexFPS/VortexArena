@@ -285,15 +285,16 @@ public sealed partial class FaithfulParticleBackend : Node3D
     /// Spawn a POINT effect: every block of one effect fires at <paramref name="origin"/> with the supplied
     /// emit <paramref name="velocity"/> (CL_NewParticlesFromEffectinfo with originmins==originmaxs and
     /// velmins==velmaxs). <paramref name="count"/> is DP's <c>pcount</c> (quality/countmultiplier applied
-    /// inside the sim). Coordinates are Quake space (the sim's space).
+    /// inside the sim). Coordinates are Quake space (the sim's space). A <paramref name="tie"/> refers to one of
+    /// <see cref="Muzzles"/>.
     /// </summary>
     public void Spawn(IReadOnlyList<EffectInfoEmitter> blocks, NVec3 origin, NVec3 velocity, float count,
-        uint tintRgba = 0xFFFFFFFFu)
+        uint tintRgba = 0xFFFFFFFFu, in ParticleTie tie = default)
     {
         if (blocks is null || blocks.Count == 0)
             return;
         ParticleEmitterInfo[] converted = Convert(blocks);
-        _runner.Spawn(converted, count, origin, origin, velocity, velocity, tintRgba, wantTrail: false);
+        _runner.Spawn(converted, count, origin, origin, velocity, velocity, tintRgba, wantTrail: false, tie: tie);
     }
 
     /// <summary>
@@ -303,12 +304,12 @@ public sealed partial class FaithfulParticleBackend : Node3D
     /// <paramref name="count"/> is DP's <c>pcount</c>.
     /// </summary>
     public void Trail(IReadOnlyList<EffectInfoEmitter> blocks, NVec3 start, NVec3 end, NVec3 velocity, float count,
-        uint tintRgba = 0xFFFFFFFFu, float fade = 1f)
+        uint tintRgba = 0xFFFFFFFFu, float fade = 1f, in ParticleTie tie = default)
     {
         if (blocks is null || blocks.Count == 0)
             return;
         ParticleEmitterInfo[] converted = Convert(blocks);
-        _runner.Spawn(converted, count, start, end, velocity, velocity, tintRgba, fade, wantTrail: true);
+        _runner.Spawn(converted, count, start, end, velocity, velocity, tintRgba, fade, wantTrail: true, tie: tie);
     }
 
     /// <summary>Drop all live particles (map change / mode switch). Does not touch already-spawned decals.</summary>
@@ -571,11 +572,9 @@ public sealed partial class FaithfulParticleBackend : Node3D
             && _lastInlineMs < InlineMaxRecentMs))
         {
             long inlineStart = System.Diagnostics.Stopwatch.GetTimestamp(); // capture-audit: inline particle step perf telemetry only
-            _runner.Flush();
             long began = VortexArena.Game.Legacy.LegacyPerfLog.Stamp();
-            _runner.SyncRng(); // [T65] a reseed reaches the simulation here, in call order (VisualParticleRng)
             using (VortexArena.Common.Diagnostics.Prof.Sample("particles.sim"))
-                _sim.Update(_clientTime, updateSettings);
+                _runner.Begin(_clientTime, updateSettings, null, Carriers, runInline: true);
             VortexArena.Game.Legacy.LegacyPerfLog.Extra(VortexArena.Game.Legacy.LegacyPerfLog.XParticleSim, began);
             began = VortexArena.Game.Legacy.LegacyPerfLog.Stamp();
             using (VortexArena.Common.Diagnostics.Prof.Sample("particles.sync"))
@@ -595,9 +594,13 @@ public sealed partial class FaithfulParticleBackend : Node3D
         _packTime = _clientTime;
         _packSettings = _renderer.ReadSyncSettings(cam);
         _uploadPending = true;
-        _runner.Begin(_clientTime, updateSettings, _packOnWorker);
+        _runner.Begin(_clientTime, updateSettings, _packOnWorker, Carriers);
     }
 
     private float _clientTime;   // accumulating client render clock driving the sim
+
+    /// <summary>The guns that particles can be tied to.</summary>
+    internal MuzzleAnchors? Muzzles { get; set; }
+    private ReadOnlySpan<ParticleCarrier> Carriers => Muzzles is { } muzzles ? muzzles.Carriers : default;
     private double _lastInlineMs; // duration of the most recent inline step+pack; guards against burst spikes
 }

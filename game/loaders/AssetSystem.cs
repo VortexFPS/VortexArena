@@ -121,8 +121,9 @@ public sealed class AssetSystem
     // Godot 4.6's dummy texture storage allocates resource IDs on the calling thread,
     // even in safe render-thread mode. Its slot table is not thread-safe. Check once
     // here so map-loading workers never have to query the display or render server.
-    internal bool SupportsParallelTextureUploads { get; } =
-        DisplayServer.GetName() != "headless" || RenderingServer.GetRenderingDevice() is not null;
+    internal bool UsesDummyTextureStorage { get; } =
+        DisplayServer.GetName() == "headless" && RenderingServer.GetRenderingDevice() is null;
+    internal bool SupportsParallelTextureUploads => !UsesDummyTextureStorage;
 
     /// <summary>The virtual filesystem this facade reads assets from.</summary>
     public VirtualFileSystem Vfs => _vfs;

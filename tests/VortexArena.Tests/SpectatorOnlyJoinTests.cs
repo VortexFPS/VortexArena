@@ -42,6 +42,110 @@ public class SpectatorOnlyJoinTests
     }
 
     [Fact]
+    public void PreviousIsOneShotAndRespectsGraceAndServerRestrictions()
+    {
+        GameWorld world = World();
+        var clients = world.Clients;
+        Api.Cvars.Set("sv_spectate", "1");
+        var info = clients.ClientConnect(false, "watcher");
+        Player watcher = info.Player;
+        Player first = clients.ClientConnect(false, "first").Player;
+        Player last = clients.ClientConnect(false, "last").Player;
+        Assert.True(clients.Join(first));
+        Assert.True(clients.Join(last));
+        void Step(int step) => clients.ObserverOrSpectatorThink(watcher, false, false, followStep: step);
+        Step(-1);
+        Assert.Null(watcher.Spectatee);
+        float graceEnd = info.JoinTime + ClientManager.MinSpecTime;
+        for (int i = 0; i < 200 && Api.Clock.Time <= graceEnd; i++)
+            world.Frame(SimulationLoop.TicRate);
+        Assert.True(Api.Clock.Time > graceEnd, $"clock={Api.Clock.Time} join={info.JoinTime} world={world.Time}");
+        Assert.Contains(first, clients.Players);
+        Assert.Contains(last, clients.Players);
+        Assert.False(first.IsDead || last.IsDead);
+        clients.IsWarmup = () => false;
+        Api.Cvars.Set("sv_spectate", "2");
+        Step(-1);
+        Assert.Null(watcher.Spectatee);
+        Api.Cvars.Set("sv_spectate", "1");
+        Step(-1);
+        Assert.Same(last, watcher.Spectatee);
+        Step(0);
+        Assert.Same(last, watcher.Spectatee);
+        Step(1);
+        Assert.Same(first, watcher.Spectatee);
+        Step(-1);
+        Assert.Same(last, watcher.Spectatee);
+    }
+
+    [Fact]
+    public void FollowSurvivesDeathAndRespawnAndSkipsObserversOnTargetLoss()
+    {
+        GameWorld world = World();
+        var clients = world.Clients;
+        Player watcher = clients.ClientConnect(false, "watcher").Player;
+        Player first = clients.ClientConnect(true, "first").Player;
+        Player observer = clients.ClientConnect(false, "observer").Player;
+        Player second = clients.ClientConnect(true, "second").Player;
+        void Think() => clients.ObserverOrSpectatorThink(watcher, false, false);
+        clients.SpectateNext(watcher);
+        Assert.Same(first, watcher.Spectatee);
+
+        first.DeadState = DeadFlag.Dead;
+        first.Health = -20;
+        Think();
+        Assert.Same(first, watcher.Spectatee);
+        Assert.Equal(MoveType.None, watcher.MoveType);
+        Assert.True(watcher.Health <= 0);
+        first.DeadState = DeadFlag.No;
+        first.Health = 100;
+        first.Origin = new Vector3(100, 120, 80);
+        Think();
+        Assert.Same(first, watcher.Spectatee);
+        Assert.Equal(first.Origin, watcher.Origin);
+        Assert.Equal(100f, watcher.Health);
+
+        clients.PutObserverInServer(first);
+        Think();
+        Assert.True(observer.IsObserver);
+        Assert.Same(second, watcher.Spectatee);
+        clients.ClientDisconnect(second);
+        Think();
+        Assert.Null(watcher.Spectatee);
+        Assert.Equal(-1, watcher.ActiveWeaponId);
+    }
+
+    [Fact]
+    public void FreeFlightClearsTheWatchedLoadoutWithoutMovingOrRejoining()
+    {
+        GameWorld world = World();
+        var clients = world.Clients;
+        Player watcher = clients.ClientConnect(false, "watcher").Player;
+        Player target = clients.ClientConnect(true, "target").Player;
+        target.ActiveWeaponId = target.SwitchWeaponId = 3;
+        target.Velocity = Vector3.UnitX * 400f;
+        target.PressedKeys = 7;
+        target.SetResourceExplicit(ResourceType.Rockets, 15);
+        clients.Spectate(watcher, target);
+        Assert.Equal(3, watcher.ActiveWeaponId);
+        Assert.Equal(15f, watcher.GetResource(ResourceType.Rockets));
+        clients.StopSpectating(watcher);
+        Assert.True(watcher.IsObserver);
+        Assert.Null(watcher.Spectatee);
+        Assert.Equal(target.Origin, watcher.Origin);
+        Assert.Equal(Vector3.Zero, watcher.Velocity);
+        Assert.Equal(Vector3.Zero, watcher.ViewOfs);
+        Assert.Equal(0, watcher.PressedKeys);
+        Assert.Equal(0f, watcher.Health);
+        Assert.Equal(-1, watcher.ActiveWeaponId);
+        Assert.Equal(-1, watcher.SwitchWeaponId);
+        Assert.Empty(watcher.OwnedWeapons);
+        Assert.Equal(0f, watcher.GetResource(ResourceType.Rockets));
+        Assert.Equal(3, target.ActiveWeaponId);
+        Assert.Equal(15f, target.GetResource(ResourceType.Rockets));
+    }
+
+    [Fact]
     public void SpectatorOnly_CannotJoin_ButAnOrdinaryClientCan()
     {
         GameWorld world = World();

@@ -68,7 +68,7 @@ public sealed class ConfigInterpreter
         "bind", "unbind", "unbindall", "in_bind", "in_bindmap", "in_releaseall", "bindlist",
         "sv_cmd", "cl_cmd", "menu_cmd", "cmd", "rcon",
         "map", "devmap", "changelevel", "chmap", "gotomap", "gametype", "endmatch",
-        "kill", "give", "god", "noclip", "team", "selectteam",
+        "kill", "give", "god", "noclip", "impulse", "team", "selectteam",
         "say", "say_team", "tell", "name", "color", "playermodel", "playerskin",
         "kick", "ban", "banlist", "bans", "status", "quit", "disconnect", "connect", "reconnect",
         "playdemo", "timedemo", "stopdemo", "record", "stop",

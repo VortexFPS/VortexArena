@@ -179,7 +179,9 @@ public static class NetProtocol
     ///      (<see cref="NetControl.VoteMenu"/>, <see cref="NetControl.VoteMenuState"/>, <see cref="NetControl.VoteMenuCall"/>),
     ///      and a new body for <see cref="NetControl.MapVote"/> with styles, modes, kinds and voters
     ///      (<see cref="VortexArena.Net.MapVoteWire"/>).
-    public const uint ProtocolVersion = 43;
+    /// v44: optional entity field extension for cosmetics and projectile identity, owner weapon state,
+    ///      weapon settings, shot tags, damage numbers and input view time.
+    public const uint ProtocolVersion = 44;
 
     /// <summary>Ordered, reliable ENet channel — handshake, spawns/removes, notifications, scores.</summary>
     public const int ReliableChannel = 0;
@@ -462,4 +464,12 @@ public enum NetControl : byte
     /// Body: <see cref="VortexArena.Net.ModeHud"/>; its empty kind takes the panels down. Unknown to old clients (dispatch
     /// falls through harmlessly), so no protocol bump, for the same reason as <see cref="ReplayChat"/>.</summary>
     ModeHud = VortexArena.Net.ModeHud.Control,
+
+    /// <summary>Server → client (reliable): the weapon settings a client needs to predict its own shots
+    /// (<c>WeaponBalanceBlock</c>). Sent on join and when one of them changes.</summary>
+    WeaponBalance = 54,
+
+    /// <summary>S→C, reliable: floating damage numbers this player may see. A 16-bit count and that many
+    /// <see cref="DamageNumberWire"/>.</summary>
+    DamageNumbers = 55,
 }

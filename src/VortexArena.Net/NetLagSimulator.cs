@@ -70,6 +70,10 @@ public static class NetLagCvars
         float recvLoss = cvars.GetFloat(FakeLossReceive);
         float dup = cvars.GetFloat(FakeDuplicate);
 
+        // Prediction diagnostics use round-trip milliseconds and fractional loss. Prefer explicit fake-lag settings.
+        if (lag == 0f) lag = cvars.GetFloat("net_sim_latency");
+        if (jitter == 0f) jitter = cvars.GetFloat("net_sim_jitter");
+        if (symLoss == 0f) symLoss = 100f * cvars.GetFloat("net_sim_loss");
         return NetSimConfig.Create(lag, jitter, symLoss, sendLoss, recvLoss, dup);
     }
 

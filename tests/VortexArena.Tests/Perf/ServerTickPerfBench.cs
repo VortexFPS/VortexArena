@@ -69,7 +69,15 @@ public class ServerTickPerfBench
     [Fact]
     public void Benchmark_AtelierServerTick()
     {
-        if (!Directory.Exists(DataDir)) { _out.WriteLine("content dir missing — skipped"); return; }
+        bool requireMap = Environment.GetEnvironmentVariable("VA_PERF_REQUIRE_MAP") == "1";
+        if (!Directory.Exists(DataDir))
+        {
+            string msg = $"perf-smoke measured nothing: content dir '{DataDir}' is missing. " +
+                         "Run `./vx update` or `python tools/data/fetch-maps.py` (or set VA_DATA_DIR).";
+            if (requireMap) Assert.Fail(msg);
+            _out.WriteLine(msg);
+            return;
+        }
 
         var sb = new StringBuilder();
         void Line(string s) { _out.WriteLine(s); sb.AppendLine(s); }
@@ -78,9 +86,17 @@ public class ServerTickPerfBench
         using var vfs = new VirtualFileSystem();
         Assert.True(vfs.MountContentRoot(DataDir));
         string bspPath = $"maps/{Map}.bsp";
-        // Compiled maps are fetched, not committed (restructure D7) — skip rather than fail when
-        // they are absent. Run tools/data/fetch-maps.py to benchmark against real map geometry.
-        if (!vfs.Exists(bspPath)) return;
+        // Compiled maps are fetched, not committed (restructure D7) — skip in ordinary `dotnet test`
+        // when absent, but fail loudly when invoked via perf-smoke (VA_PERF_REQUIRE_MAP=1) so the
+        // pre-merge perf gate never reports success without measuring anything.
+        if (!vfs.Exists(bspPath))
+        {
+            string msg = $"perf-smoke measured nothing: {bspPath} is missing under '{DataDir}'. " +
+                         "Run `./vx update` or `python tools/data/fetch-maps.py` (or set VA_DATA_DIR).";
+            if (requireMap) Assert.Fail(msg);
+            _out.WriteLine(msg);
+            return;
+        }
         BspData bsp = BspReader.Read(vfs.ReadBytes(bspPath));
         BspCollisionBuilder.Result built = BspCollisionBuilder.Build(bsp);
 

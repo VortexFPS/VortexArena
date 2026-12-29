@@ -164,7 +164,7 @@ public sealed class OkMachinegun : Weapon
 
         // ATTACK_FINISHED + weapon_thinkf(WFRAME_FIRE1, refire, Attack_Auto): self-reschedule while held.
         float rate = WeaponRateFactor(actor);
-        st.AttackFinished = Api.Clock.Time + Cvars.Refire * rate;
+        st.AttackFinished = WeaponTime.Now(actor) + Cvars.Refire * rate;
         WeaponFireDriver.ScheduleThink(st, Cvars.Refire * rate, (pl, sl) =>
         {
             WeaponSlotState s2 = pl.WeaponState(sl);

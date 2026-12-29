@@ -24,6 +24,7 @@ public enum InputButtons
                        // sets it even while ordinary input is suppressed (movement keys are zeroed while typing,
                        // but the typing FLAG itself must still reach the server).
     Drag = 1 << 8,     // PHYS_INPUT_BUTTON_DRAG (+button8).
+    SpectatePrevious = 1 << 9, // camera_follow prev, including from free flight where the wheel changes speed
 }
 
 /// <summary>
@@ -73,6 +74,17 @@ public struct InputCommand
     /// exact dt the client predicted with.</summary>
     public float DeltaTime;
 
+    /// <summary>
+    /// The server time at which this client was drawing the other players when it made the command, 0 for none.
+    /// Only sent while a fire button is held. The server checks it before using it (<see cref="ShotViewTimes"/>).
+    /// </summary>
+    public float ViewTime;
+
+    private const int FireButtons = (int)(InputButtons.Attack | InputButtons.Attack2 | InputButtons.Hook);
+
+    /// <summary>A button that can fire a weapon is held.</summary>
+    public readonly bool FireHeld => (Buttons & FireButtons) != 0;
+
     public readonly InputButtons TypedButtons => (InputButtons)Buttons;
 
     /// <summary>
@@ -94,6 +106,8 @@ public struct InputCommand
         // bumping NetProtocol.ProtocolVersion (it folds into the build-parity handshake).
         w.WriteByte(Impulse < 0 ? 0 : (Impulse > 255 ? 255 : Impulse));
         w.WriteFloat(DeltaTime);
+        if (FireHeld)
+            w.WriteFloat(ViewTime);
     }
 
     /// <summary>Read back an input payload written by <see cref="Serialize"/>.</summary>
@@ -108,6 +122,8 @@ public struct InputCommand
         c.Buttons = r.ReadUShort();
         c.Impulse = r.ReadByte();
         c.DeltaTime = r.ReadFloat();
+        if (c.FireHeld)
+            c.ViewTime = r.ReadFloat();
         return c;
     }
 

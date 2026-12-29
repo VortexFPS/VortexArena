@@ -120,16 +120,26 @@ public sealed partial class ClientEntityView : Node
 
     internal void Flash(in MuzzleFlashSource source)
     {
-        if (source.ShooterId != _net.LocalNetId)
+        if (source.ShooterId != _net.LocalNetId || ShowLocalBody)
             _viewEntities.Flash(source);
     }
 
+    /// <summary>Where the muzzle of this player's gun is drawn on their body. False while no gun is drawn there.</summary>
+    internal bool TryGetMuzzlePose(int id, out MuzzlePose pose)
+    {
+        NVec3 velocity = id == _net.LocalNetId ? _net.PredictedVelocity
+            : _net.TryGetRemoteState(id, out NetEntityState s) ? s.Velocity : default;
+        return _viewEntities.TryGetMuzzlePose(id, velocity, out pose);
+    }
     /// <summary>The local player's own shot, predicted, on the third-person gun.</summary>
     internal void FlashPredicted(string model) => _viewEntities.Flash(_net.LocalNetId, model);
 
     internal bool TryGetGun(int netId, out NVec3 muzzle, out NVec3 hand) => _viewEntities.TryGetGun(netId, out muzzle, out hand);
 
     internal Func<int, bool>? LocalBgmModel { get; set; }
+
+    /// <summary>Whether the server's projectile with this network id is one the client draws from its own flight.</summary>
+    internal Func<int, bool>? IsDrawnElsewhere { get; set; }
     internal bool ShowLocalBody { get; set; }
     internal NVec3? LocalBodyOrigin { get; set; }
     internal NVec3? LocalCarrierOrigin { get; set; }
@@ -223,6 +233,9 @@ public sealed partial class ClientEntityView : Node
                 // A player leaving the PVS can remain on radar. Let CullDeparted
                 // remove its previous model and weapon even though the id still exists.
                 if (s.Kind == NetEntityKind.Nameplate)
+                    continue;
+                // The player's own projectile, which this client flies and draws itself.
+                if (s.Kind == NetEntityKind.Projectile && IsDrawnElsewhere?.Invoke(id) == true)
                     continue;
                 _seen.Add(id);
                 ApplyCarriedItemAttachment(in s, renderTime, ref origin, ref angles);
@@ -532,7 +545,7 @@ public sealed partial class ClientEntityView : Node
         // QC ENT_CLIENT_STATUSEFFECTS read: decode the networked status-effect bitmap onto the proxy so a remote
         // entity carries the same frozen/burning/buff set the server has — the data ClientWorld's overlay pass
         // (and any consumer of Entity.StatusEffects) reads to draw the burning particles / frozen tint.
-        ApplyStatusEffects(e, s.StatusEffects);
+        StatusEffectsCatalog.Replace(e, s.StatusEffects);
         string oldModel = e.Model;
         bool newLook = false;
         if (e.ClassName == OnslaughtControlPoint.IconClassName)
@@ -681,32 +694,6 @@ public sealed partial class ClientEntityView : Node
         NetEntityRouting.ResolveIdentity(s.Kind, s.Model, s.ModelIndex, ResolveModelIndex, out string className, out string model);
         e.ClassName = className;
         e.Model = model;
-    }
-
-    /// <summary>
-    /// Decode the networked status-effect bitmap (QC <c>ENT_CLIENT_STATUSEFFECTS</c>) onto a proxy entity: rebuild
-    /// its <see cref="Entity.StatusEffects"/> list from the full snapshot the server packed. The blob is the full
-    /// bitmap each time it's networked (delta-resent only on change), so a clear-and-refill is correct — a null or
-    /// empty blob (the "no effects" / "effects cleared" case) leaves the list empty. The per-effect
-    /// <c>Strength</c> isn't networked (the QC wire carries only time + flags), so it's defaulted; the overlays
-    /// only need the effect's PRESENCE + timer, which round-trip exactly.
-    /// </summary>
-    internal static void ApplyStatusEffects(Entity e, byte[]? blob)
-    {
-        // The blob is delta-resent only on change, so its reference is stable while unchanged — skip the re-decode
-        // (StatusEffectsCatalog.Read allocates a dictionary) when it's the same blob we last applied. This runs
-        // every render frame per remote entity AND for the pure-client HUD mirror, so the skip is real gen0 relief.
-        if (ReferenceEquals(blob, e.LastStatusBlob))
-            return;
-        e.LastStatusBlob = blob;
-
-        List<ActiveStatusEffect> list = e.StatusEffects;
-        if (list.Count == 0 && (blob is null || blob.Length == 0))
-            return; // common case: no effects either side — nothing to do
-        list.Clear();
-        if (blob is null || blob.Length == 0)
-            return;
-        StatusEffectsCatalog.ReadInto(blob, list);
     }
 
     private Entity GetOrCreateProxy(int id, NetEntityKind kind, out bool newlyCreated)

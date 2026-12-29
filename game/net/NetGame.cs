@@ -341,7 +341,7 @@ public sealed partial class NetGame : Node3D
     private readonly BindTable.TapLatch _tapLatch = new();
     private readonly BindTable.ShiftFlyGuard _shiftFly = new();
 
-    // Local fire prediction (cl_predictfire, default on): a client-side refire clock that fires the view-model
+    // Local fire prediction (cl_predict_weapons, default on): a client-side refire clock that fires the view-model
     // muzzle flash + a local fire SOUND on every shot the moment the player fires (not just the first), so
     // sustained fire feels instant; the local player's own networked fire-sound/muzzle-flash is then suppressed
     // so it isn't doubled. _fireClock is a monotonic frame accumulator. _weaponReadyTime is a PERSISTENT
@@ -366,10 +366,12 @@ public sealed partial class NetGame : Node3D
     private bool _inputActive;                   // tracks the active→inactive edge to release held buttons (pause/console)
     private bool _nadeDarknessActive;            // tracks the 0→positive darkness-remaining edge so SND_BLIND plays once per blind onset
 
-    // C2S impulse (QC usercmd.impulse): a one-shot weapon-switch/reload number a weapon bind set this frame.
-    // Edge-triggered — SampleInput stamps it onto the next InputCommand then clears it, so it is sent (and
-    // processed server-side) exactly once. 0 = nothing pending.
+    // C2S impulse (QC usercmd.impulse): a one-shot weapon-switch/reload number a weapon bind or console command
+    // set this frame. Edge-triggered — SampleInput stamps it onto the next InputCommand then clears it, so it is
+    // sent (and processed server-side) exactly once. 0 = nothing pending. Console-originated impulses bypass the
+    // GameplayInputActive gate so typing `weapnext` / `weapon_devastator` / `impulse 9` in the open console works.
     private int _pendingImpulse;
+    private bool _pendingImpulseFromConsole;
 
     // Spawn-zoom edge (QC cl_spawnzoom): the net path has no Teleport, so derive the (re)spawn from a Health
     // 0→>0 transition and arm the shared view's spawn-zoom on that edge. -1 until the first health snapshot.
@@ -2940,6 +2942,7 @@ public sealed partial class NetGame : Node3D
         }
         _client.LocalPlayerName = PlayerNamePolicy.EnsureValid(_playerName);
         ConfigureJoinAccess(_client); // [T80] password + spectate intent (NetGame.Relay.cs)
+        _client.SharesServerSettings = _serverWorld is not null;
         if (_sharedCvars is { } clientCvars)
             _client.ReplicatedCvarSource = clientCvars.GetString;
         // Relay server console output (clc_stringcmd replies / notices) to the in-game console via the Shell.
@@ -3210,8 +3213,7 @@ public sealed partial class NetGame : Node3D
     /// living bot, so the capture camera experiences real gameplay — map traversal, combat, and first-person
     /// gunplay via the follow-cam (<see cref="UpdateCamera"/>) + the spectated viewmodel — instead of idling
     /// at a spawn point. Host-side twin of the manual <c>spectate</c> client command (same ClientManager
-    /// calls). Re-glues after the spectatee dies (the per-tick glue drops a follower whose target died or
-    /// re-observed — ClientManager's SpectateCopy gate) or leaves; if the host somehow joined the match (a
+    /// calls). Picks another living bot after the watched bot dies or leaves. If the host joined the match (a
     /// stray +jump), it is pulled back to observer — bench mode owns the camera by design. Runs inside the
     /// _Process sim-gate span, so the server-state mutations are safe under sv_threaded too.
     /// </summary>
@@ -3235,13 +3237,11 @@ public sealed partial class NetGame : Node3D
             clients.PutObserverInServer(host);
             return;
         }
-        if (host.Spectatee is not null)
+        if (host.Spectatee is { IsDead: false, IsObserver: false })
             return; // glued — SpectateCopy tracks the bot each tick
         foreach (var p in clients.Players)
         {
-            // First living bot in roster order = a deterministic pick for captures. After a spectatee death
-            // (which drops the follower to free-fly) this re-attaches — usually to the same bot once its
-            // forced respawn lands, else to the next living one.
+            // Only benchmark captures automatically switch away from a dead bot.
             if (p.IsBot && !p.IsObserver && !p.IsDead)
             {
                 clients.Spectate(host, p);
@@ -3394,6 +3394,7 @@ public sealed partial class NetGame : Node3D
             _entityView.FlashModelFactory = BuildFlashModel;
             _entityView.FlashFramesFactory = GetFlashFrameMeshes;
             _entityView.LocalBgmModel = _bgmModels is { } bgmModels ? bgmModels.RendersAlias : null;
+            _entityView.IsDrawnElsewhere = id => _weapons?.Projectiles?.Hides(id) == true;
             AddChild(_entityView);
             // Publish this frame's proxies before ClientWorld poses and splits their meshes.
             MoveChild(_entityView, _render.GetIndex());
@@ -3402,10 +3403,12 @@ public sealed partial class NetGame : Node3D
             // spatial AudioStreamPlayer3D (DP SV_StartSound). Announcer voices are wired separately in
             // SetupCameraAndHud (they need a HUD host); other notification text still goes to the console.
             _client.EffectReceived += OnEffectReceived;
+            _render.EffectsArriveInBundles = true;
             _client.FireballBlastReceived += OnFireballBlastReceived;
             _client.DamageIndicatorReceived += OnDamageIndicatorReceived;
             _client.KilledByReceived += OnKilledBy;
             _client.AttachedDamageReceived += _render.OnAttachedDamage;
+            _client.DamageNumberReceived += OnDamageNumberReceived;
             _render.DamageSpawnParity = id => _client.TryGetViewedState(id, out NetEntityState state)
                 && state.Alpha != 255 && (state.ModelIndex != 0 || !string.IsNullOrEmpty(state.Model))
                 ? (state.Flags & NetEntityFlags.SpawnParity) != 0 : null;
@@ -4031,11 +4034,10 @@ public sealed partial class NetGame : Node3D
         _viewModel.FlashFramesFactory = GetFlashFrameMeshes;
         _viewModel.FireOutside = FireOutside;
         _render.OwnShotStart = StartShotAtGun;
-        _render.Projectiles.ShotMuzzle = projectile => OutsideShooterId() is var id and > 0
-            && _client is not null && _client.TryGetRemoteState(projectile.Index, out NetEntityState shot) && shot.Owner == id
-            && TryGetOutsideGun(out NVec3 muzzle, out _) ? muzzle : null;
         _camera.AddChild(_viewModel);
         _render.ViewModel = _viewModel;
+        _render.Muzzles.Source = TryGetMuzzlePose;
+        _render.Projectiles.ShooterOf = ShooterOfProjectile;
 
         // Porto_Draw aim-trajectory preview: feed it the local player's view angles, active weapon id, and the
         // alive/spectating/intermission gate (QC Porto_Draw early-return). The preview node itself reads the
@@ -4562,7 +4564,8 @@ public sealed partial class NetGame : Node3D
         // ALSO hidden at intermission: QC FixIntermissionClient sets each weapon entity's effects = EF_NODRAW so the
         // viewmodel disappears once the match ends and the scoreboard takes over.
         int drawViewModel = (int)CvarOr(ClientViewCvars ?? MenuState.Cvars, "r_drawviewmodel", 1f);
-        bool hidden = !VortexArena.Engine.Rendering.PostProcessFxMath.ShouldDrawViewModel(drawViewModel, CameraDetachedFromEye)
+        bool hidden = !VortexArena.Engine.Rendering.PostProcessFxMath.ShouldDrawViewModel(drawViewModel, CameraDetachedFromEye,
+                freeObserver: IsLocalObserving && !ReplayAtPlayersEye)
             || id < 0 || id >= VortexArena.Common.Gameplay.Weapons.Count
             || _client.Health <= 0 || _client.MatchIntermission;
 
@@ -4970,7 +4973,7 @@ public sealed partial class NetGame : Node3D
                 // client / for a spectated charge. Same vortex_glowcolor ramp either way.
                 int specNet = ViewedPlayerId;
                 float? charge = null;
-                if (LocalServerPlayer is { } p && specNet == 0)
+                if (ShownWeaponPlayer is { } p && specNet == 0)
                 {
                     if (!p.IsDead && !p.IsObserver)
                         charge = p.WeaponState(new WeaponSlot(0)).VortexCharge;
@@ -5099,7 +5102,7 @@ public sealed partial class NetGame : Node3D
         if (_viewModel is null || !GodotObject.IsInstanceValid(_viewModel))
             return;
         bool reloading = false;
-        if (LocalServerPlayer is { } p && !p.IsDead && !p.IsObserver)
+        if (ShownWeaponPlayer is { } p && !p.IsDead && !p.IsObserver)
         {
             WeaponSlotState st = p.WeaponState(new WeaponSlot(0));
             // clip_load == -1 = QC reload-in-progress sentinel; clip_size>0 guards non-reloadable weapons (clip 0).
@@ -5113,18 +5116,20 @@ public sealed partial class NetGame : Node3D
             // ATTACK_FINISHED bump: every shot pushes it forward. An int-frame rising edge can't re-trigger
             // during sustained fire; the AttackFinished VALUE change can.
             float af = st.AttackFinished;
+            // The refire timer follows the player's weapon clock, or the server's time while it has none.
+            float weaponNow = p.HasWeaponClock ? WeaponTime.Now(p) : _serverWorld?.Time ?? 0f;
             if (!reloading && st.CurrentWeaponId == _equippedWeaponId && af > _viewmodelLastAttackFinished
-                && _serverWorld is { } sw && af > (float)sw.Time)
+                && af > weaponNow)
             {
                 bool fire2 = st.FireAnimFrame == VortexArena.Common.Gameplay.Weapon.WFrameFire2;
                 _viewModel.PlayFireClip(fire2: fire2);
-                if (fire2 && Weapons.ById(st.CurrentWeaponId) is Hagar { SecondaryLoad: true })
+                if (!WeaponShowsItsOwnShots && fire2 && Weapons.ById(st.CurrentWeaponId) is Hagar { SecondaryLoad: true })
                 {
                     _viewModel.TriggerFireEffects();
                     _hud?.PulseFire();
                 }
             }
-            else if (_serverWorld is { } sw2 && af <= (float)sw2.Time)
+            else if (af <= weaponNow)
                 // Attack window closed (refire expired, no new shot): re-assert idle like Base's weapon state
                 // machine does explicitly (w_ready → weapon_thinkf(WFRAME_IDLE)). Needed because SOME fire
                 // clips are authored LOOPING (h_hagar fire loop=1) — the end-of-clip idle recovery never
@@ -5201,7 +5206,7 @@ public sealed partial class NetGame : Node3D
         int watched;
         if (ViewedPlayerId != 0)
             watched = ViewedPlayerId;            // following another player → their networked anim frame
-        else if (LocalServerPlayer is null)
+        else if (ShownWeaponPlayer is null)
             watched = _client.LocalNetId;                 // pure client (no local slot) → our own networked anim frame
         else
             return;                                        // listen host: the host-derived reload anim owns the frame
@@ -5212,7 +5217,7 @@ public sealed partial class NetGame : Node3D
         // (playtest #51, the remote twin of the r12 host fix).
         if (watched != 0 && _client.TryGetViewedState(watched, out var rs))
             _viewModel.SetNetAnimFrame(rs.WepentView.ViewmodelFrame,
-                flashSecondary: rs.Weapon >= 0 && rs.Weapon < Weapons.Count
+                flashSecondary: (watched != _client.LocalNetId || !WeaponShowsItsOwnShots) && rs.Weapon >= 0 && rs.Weapon < Weapons.Count
                     && Weapons.ById(rs.Weapon) is Hagar { SecondaryLoad: true });
     }
 
@@ -6212,7 +6217,6 @@ public sealed partial class NetGame : Node3D
 
     private volatile bool _shutDown;
     private RaceRecordFile? _raceRecordFile;
-    private DamagetextMutator? _cachedDamageTextMutator;
     private ItemstimeMutator? _cachedItemsTimeMutator;
     private VortexArena.Game.Client.VignetteOverlay? _vignette;
     private WorldPvsCuller? _pumpedPvs;
@@ -6256,6 +6260,7 @@ public sealed partial class NetGame : Node3D
         }
         _joinNoticeOverlay?.TickFrame(delta);
         _entityView?.TickFrame(delta);
+        _viewModel?.TickFrame(delta); // muzzle poses must be current before drawing weapon effects
         _render?.TickFrame(delta);
         if (_brushModels is { } brushes && GodotObject.IsInstanceValid(brushes))
         {
@@ -6265,7 +6270,6 @@ public sealed partial class NetGame : Node3D
         }
         _streamer?.TickFrame(delta);
         _musicPlayer?.TickFrame(delta);
-        _viewModel?.TickFrame(delta);
         if (_fullHud is not null)
         {
             _fullHud.ReplayMessageScale = ReplayVisualTimeScale();
@@ -6440,6 +6444,7 @@ public sealed partial class NetGame : Node3D
             EndKillerCam();
             if (_render is not null)
                 _client.AttachedDamageReceived -= _render.OnAttachedDamage;
+            _client.DamageNumberReceived -= OnDamageNumberReceived;
             _client.OnslaughtDestructionChanged -= OnOnslaughtDestructionChanged;
             _client.OnslaughtRadarRequested -= ToggleClickRadar;
             _client.SoundReceived -= OnSoundReceived;
@@ -6470,6 +6475,7 @@ public sealed partial class NetGame : Node3D
         // the finalizer thread, which would race the renderer.
         _flashFramesCache.Clear();
         _editorThumbs?.Clear();
+        CloseWeaponPrediction();
         _client?.Dispose();
         // S5: join the server-sim worker BEFORE disposing ServerNet/the world, so the socket + world teardown is
         // single-threaded and no in-flight tick races the Dispose (the worker holds the gate around its whole
@@ -6517,7 +6523,6 @@ public sealed partial class NetGame : Node3D
     // With no shared store (bare CLI client) the seeds match the old per-frame defaults.
     private bool _processCvarsHooked;
     private float _bgmVolumeCv = 1f;
-    private bool _predictFireCv = true;
     private bool _perFrameInputCv;
     // Path A send model. cl_netfps (DP-faithful, default 72) = datagram send rate; cl_movement_send_all (default 0):
     // 0 = BASE-FAITHFUL — transmit gated at 1/cl_netfps with bounded redundancy (intermediate frames coalesce above
@@ -6561,7 +6566,7 @@ public sealed partial class NetGame : Node3D
     private void OnProcessCvarChanged(string name)
     {
         if (name.Equals("bgmvolume", StringComparison.OrdinalIgnoreCase)
-            || name.Equals("cl_predictfire", StringComparison.OrdinalIgnoreCase)
+            || name.StartsWith("cl_predict_", StringComparison.OrdinalIgnoreCase)
             || name.Equals("cl_movement_perframe", StringComparison.OrdinalIgnoreCase)
             || name.Equals("cl_netfps", StringComparison.OrdinalIgnoreCase)
             || name.Equals("cl_movement_send_all", StringComparison.OrdinalIgnoreCase)
@@ -6589,14 +6594,21 @@ public sealed partial class NetGame : Node3D
     private void RefreshProcessCvars()
     {
         _bgmVolumeCv = CvOr("bgmvolume", 1f);   // unset → DP's default 1; an explicit 0 mutes the music
-        // cl_predictfire defaults ON: unset GetString reads "" → treat anything but "0" as on.
-        _predictFireCv = (_sharedCvars?.GetString("cl_predictfire") ?? "") != "0";
+        // On by default: unset GetString reads "" → treat anything but "0" as on.
+        _predictWeaponsCv = (_sharedCvars?.GetString("cl_predict_weapons") ?? "") != "0";
+        _predictHitsCv = (_sharedCvars?.GetString("cl_predict_hits") ?? "") != "0";
+        _predictProjectileHitsCv = CvOr("cl_predict_projectile_hits", 0f) != 0f;
+        _predictKillsCv = CvOr("cl_predict_kills", 0f) != 0f;
+        _predictProjectilesCv = (int)CvOr("cl_predict_projectiles", 1f);
+        _projectileBlendMs = CvOr("cl_projectile_blend_ms", VortexArena.Net.PredictedProjectiles.DefaultBlendMs);
+        _predictPushCv = CvOr("cl_predict_push", 1f) != 0f;
         _perFrameInputCv = _sharedCvars?.GetFloat("cl_movement_perframe") is float pf && pf != 0f;
         _netFpsCv = _sharedCvars?.GetFloat("cl_netfps") is float nf && nf > 0f ? nf : 64f; // paired with the 64 Hz tick
         _sendAllCv = _sharedCvars?.GetFloat("cl_movement_send_all") is float sa && sa != 0f;
         // cl_netclock_smooth defaults ON (unset → on): treat anything but "0" as enabled.
         _netClockSmoothCv = (_sharedCvars?.GetString("cl_netclock_smooth") ?? "") != "0";
         _netInputTraceCv = (_sharedCvars?.GetString("net_input_trace") ?? "") == "1";
+        _weaponTraceCv = (_sharedCvars?.GetString("net_weapon_trace") ?? "") == "1";
         // cl_movement_hitch_hold defaults ON (unset → on): treat anything but "0" as enabled.
         _hitchHoldCv = (_sharedCvars?.GetString("cl_movement_hitch_hold") ?? "") != "0";
         // cl_smoothdt defaults OFF (unset → off, note the "0" fallback): raw measured delta, Base-faithful.
@@ -6879,34 +6891,15 @@ public sealed partial class NetGame : Node3D
             else if (_serverWorld is not null) _musicPlayer.BgmVolume = _serverWorld.Services.Cvars.GetFloat("bgmvolume");
         }
 
-        // [T51] HUD feeds produced by the server-side mutators (host path only — a pure remote client has no
-        // local server mutators). damagetext: drain the floating-number events to the client draw layer,
-        // projecting the victim's Quake-space origin into Godot via Coords.ToGodot and the first-person camera.
+        if (_damageText is not null)
+            _damageText.Camera = _camera;
+
+        // [T51] HUD feed produced by a server-side mutator (host path only — a pure remote client has no
+        // local server mutators).
         // itemstime: push the item-respawn-time table (with the negative "available now" encoding the panel
         // already handles) to the existing ItemsTimePanel.
         if (_server is not null)
         {
-            _cachedDamageTextMutator ??= Mutators.ByName("damagetext") as DamagetextMutator;
-            if (_damageText is not null && _cachedDamageTextMutator is { } dtm)
-            {
-                _damageText.Camera = _camera;
-                bool canUse2d = _client is not null && !_client.IsObserving;
-                float dtTier = _svDamagetextCv;
-                Player? dtViewer = LocalServerPlayer;
-                bool dtObserver = _client?.IsObserving ?? false;
-                IReadOnlyList<DamageTextEvent> pendingDt = dtm.DrainPending();
-                for (int dti = 0, dtn = pendingDt.Count; dti < dtn; dti++)
-                {
-                    DamageTextEvent ev = pendingDt[dti];
-                    if (!DamagetextMutator.ShouldShowTo(dtTier,
-                            viewerIsAttacker: dtViewer is not null && ReferenceEquals(ev.Attacker, dtViewer),
-                            viewerIsObserver: dtObserver))
-                        continue;
-                    string wn = VortexArena.Common.Gameplay.Damage.DeathTypes.WeaponNetNameOf(ev.DeathType);
-                    int colorKey = Weapons.ByName(wn) is { } w ? w.RegistryId : -1;
-                    _damageText.Add(ev, Coords.ToGodot(ev.Target.Origin), colorKey, canUse2d);
-                }
-            }
             _cachedItemsTimeMutator ??= Mutators.ByName("itemstime") as ItemstimeMutator;
             if (_cachedItemsTimeMutator is { IsEnabled: true } itm)
             {
@@ -6973,6 +6966,7 @@ public sealed partial class NetGame : Node3D
 
         // Advance the announcer queue (play the next queued voice if the current one finished).
         _notifications?.ProcessAnnouncerQueue();
+        _notifications?.RetractPredictedKills(VisualClock.Seconds);
         }   // ng.feeds
 
         // Pump the client transport (handshake + snapshots + event bundles) before reading predicted state.
@@ -7229,15 +7223,16 @@ public sealed partial class NetGame : Node3D
             // Local fire feedback runs EVERY render frame (before the input drain below), so the muzzle flash,
             // recoil, sound and HUD pulse pop the same frame as the click rather than waiting for the next 1/72 s
             // input tick — the felt "snap" on high-refresh displays. It also latches the press for the next sampled
-            // command so a sub-tick tap can't be dropped, and (cl_predictfire) drives the predicted refire clock.
-            // cl_predictfire defaults ON (cached; refreshed via the Changed hook).
-            _predictFire = _predictFireCv;
+            // command so a sub-tick tap can't be dropped, and (cl_predict_weapons) drives the predicted refire
+            // clock of the weapons WeaponPredictor does not run yet (cached; refreshed via the Changed hook).
+            _predictFire = _predictWeaponsCv;
             // Tell the in-process effect mirror to drop the host's own muzzle flash (predicted locally) when on.
             if (_render is not null && GodotObject.IsInstanceValid(_render))
             {
                 _render.SuppressOwnFireEffects = _predictFire;
                 _render.LocalHostPlayer = LocalServerPlayer;
             }
+            UpdateWeaponPrediction();
             UpdateLocalFireFeedback(dt * slowmo);
 
             // Input cadence. The client tells the server which mode it's in (PerFrameInput rides the input-frame
@@ -7260,6 +7255,7 @@ public sealed partial class NetGame : Node3D
             _client.ImmediateButtons = _immediateButtonsCv;
             // (perf 2.0) ng.input: the per-frame prediction + input transmit — the using's embedded
             // statement is the whole if/else, so both cadence paths are covered by one scope.
+            PlaceOthersForWeapons();
             using (VortexArena.Game.Client.FrameProfiler.Scope("ng.input"))
             if (_perFrameInput)
             {
@@ -7303,6 +7299,7 @@ public sealed partial class NetGame : Node3D
                     ConsumePredictedFixAngle(); // teleporter view-snap, inside the loop so a 2nd tick samples it
                 }
             }
+            ShowPredictedShots();
         }
 
         // The fixed --observe camera can be positioned before the handshake. Keep the loading screen
@@ -7443,7 +7440,7 @@ public sealed partial class NetGame : Node3D
             && (_client.Health > 0 || MenuState.Cvars.GetFloat("cl_unpress_zoom_on_death") == 0f);
         VortexArena.Common.Gameplay.Weapon? activeWep =
             _client.ActiveWeaponId >= 0 ? VortexArena.Common.Gameplay.Weapons.ById(_client.ActiveWeaponId) : null;
-        bool weaponZoom = activeWep is not null && activeWep.ZoomOnSecondary && BindTable.Attack2Held;
+        bool weaponZoom = !IsSpectating && activeWep is not null && activeWep.ZoomOnSecondary && BindTable.Attack2Held;
         _view.ZoomHeld = zoomActive && (BindTable.ZoomHeld || weaponZoom);
 
         _view.CameraMode = !IsLocalObserving && _cvChaseActive != 0f
@@ -8085,6 +8082,16 @@ public sealed partial class NetGame : Node3D
     // networked LocalState slice (the EntityField.Feedback block, protocol v18).
     private int _arcWeaponId = int.MinValue; // lazily-resolved Arc registry id (the QC have_arc check)
 
+    /// <summary>QC have_arc (view.qc:918-925): a viewmodel slot holding the Arc bypasses the beep antispam window
+    /// at cl_hitsound >= 2 (the beam's pitch shift must sound continuous). _equippedWeaponId mirrors
+    /// viewmodels[slot].activeweapon.</summary>
+    private bool HoldsArc()
+    {
+        if (_arcWeaponId == int.MinValue)
+            _arcWeaponId = Weapons.ByName("arc") is { } arc ? arc.RegistryId : -1;
+        return _arcWeaponId >= 0 && _equippedWeaponId == _arcWeaponId;
+    }
+
     /// <summary>
     /// Feed the crosshair panel the local player's objective-ring stats (QC view.qc HUD_Draw 1006-1022:
     /// NADE_TIMER &gt; CAPTURE_PROGRESS &gt; REVIVE_PROGRESS) and drive the hit/typehit/kill feedback sounds +
@@ -8129,12 +8136,7 @@ public sealed partial class NetGame : Node3D
             }
         }
 
-        // QC have_arc (view.qc:918-925): a viewmodel slot holding the Arc bypasses the beep antispam window
-        // at cl_hitsound >= 2 (the beam's pitch shift must sound continuous). _equippedWeaponId mirrors
-        // viewmodels[slot].activeweapon.
-        if (_arcWeaponId == int.MinValue)
-            _arcWeaponId = Weapons.ByName("arc") is { } arc ? arc.RegistryId : -1;
-        bool haveArc = _arcWeaponId >= 0 && _equippedWeaponId == _arcWeaponId;
+        bool haveArc = HoldsArc();
 
         if (LocalServerPlayer is { } host)
         {
@@ -8159,7 +8161,7 @@ public sealed partial class NetGame : Node3D
             // `spectate` command), and the server-side EndFrame stamp already mirrors the spectatee's feedback
             // onto this player — so pass the real spectatee id through, or view.qc:907's "drop accumulated
             // damage on a spectatee switch" never fires here.
-            if (_hitSound is not null
+            if (!UpdatePredictedHitFeedback(haveArc) && _hitSound is not null
                 && _hitSound.Update(haveArc, _client?.SpectatingNetId ?? 0, host.HitTime,
                                     host.HitsoundDamageDealtTotal, host.TypeHitTime, host.KillTime))
                 x.HitFlash = 1f;
@@ -8210,7 +8212,7 @@ public sealed partial class NetGame : Node3D
 
         // QC UpdateDamage/HitSound off the networked stats; the spectatee id drops accumulated damage on a
         // spectatee switch (view.qc:907). The first slice seeds baselines silently (mid-match join).
-        if (_hitSound is not null
+        if (!UpdatePredictedHitFeedback(haveArc) && _hitSound is not null
             && _hitSound.Update(haveArc, _client.SpectateeStatus, ls.HitTime, ls.HitDamageDealtTotal,
                                 ls.TypeHitTime, ls.KillTime))
             x.HitFlash = 1f;
@@ -8313,7 +8315,7 @@ public sealed partial class NetGame : Node3D
     private void UpdateCrosshairWeaponRings()
     {
         CrosshairPanel x = _fullHud.Crosshair;
-        Player? p = LocalServerPlayer;
+        Player? p = ShownWeaponPlayer;
 
         // [W-wepent-view smoke consumer] when following another player, read the watched player's networked wepent
         // view-state (charge/clip/heat) off the entity stream and drive the same crosshair rings — previously a
@@ -9099,7 +9101,7 @@ public sealed partial class NetGame : Node3D
         // Powerup timers (strength/shield/…): the server networks every player's status-effect bitmap in the
         // entity stream — including our own entity now (v14), whose decoded slice ClientNet keeps as LocalState.
         m.CountdownIndicator = _client.LocalState?.CountdownIndicator ?? default;
-        ClientEntityView.ApplyStatusEffects(m, _client.LocalState?.StatusEffects);
+        StatusEffectsCatalog.Replace(m, _client.LocalState?.StatusEffects);
     }
 
     private void UpdateFullHudPlayer()
@@ -10893,22 +10895,37 @@ public sealed partial class NetGame : Node3D
         int imp = WeaponCommandToImpulse(command);
         if (imp != 0)
         {
-            _pendingImpulse = imp; // edge-triggered: SampleInput consumes it on the next command, then clears it
-            // Instant local feedback: begin lowering the gun the moment a weapon-SELECT key is pressed, so the
-            // switch starts visibly the same frame instead of waiting for the server round-trip (EquipNetworkedWeapon
-            // then raises the new gun when the change confirms). Only weapon-select impulses (group/next/prev/last/
-            // best/by-id) — NOT drop (17) or reload (20) — and only when the switch could actually succeed
-            // (SwitchCouldSucceedNow, playtest #31): Base plays NO animation on a denied switch, just the
-            // "weapons/unavailable" sound. Auto-recovers if the server still denies (pure-client fallback).
-            if (IsWeaponSwitchImpulse(imp) && SwitchCouldSucceedNow(imp) && !HagarChargingOrHeldSecondary()
-                && _viewModel is not null && GodotObject.IsInstanceValid(_viewModel))
-                _viewModel.PlayHolster();
+            TryQueueImpulse(imp, fromConsole: false);
             return;
         }
 
         // Not a weapon command — forward to the shared interpreter (kill/say/team/…). Unknown commands there are
         // just counted (DP Cmd_ForwardToServer is not wired for the net path), so this is a no-op for them.
         RunCommand?.Invoke(command);
+    }
+
+    /// <summary>
+    /// Queue a one-shot client impulse onto the next <see cref="InputCommand"/> so both client-side weapon
+    /// prediction and the server see it through the same path as bound weapon keys. Returns false when no local
+    /// client is active (e.g. a dedicated server) or <paramref name="imp"/> is non-positive.
+    /// </summary>
+    public bool TryQueueImpulse(int imp, bool fromConsole = false)
+    {
+        if (imp <= 0 || _client is null)
+            return false;
+        _pendingImpulse = imp; // edge-triggered: SampleInput consumes it on the next command, then clears it
+        _pendingImpulseFromConsole |= fromConsole;
+        // Instant local feedback: begin lowering the gun the moment a weapon-SELECT key is pressed, so the
+        // switch starts visibly the same frame instead of waiting for the server round-trip (EquipNetworkedWeapon
+        // then raises the new gun when the change confirms). Only weapon-select impulses (group/next/prev/last/
+        // best/by-id) — NOT drop (17) or reload (20) — and only when the switch could actually succeed
+        // (SwitchCouldSucceedNow, playtest #31): Base plays NO animation on a denied switch, just the
+        // "weapons/unavailable" sound. Auto-recovers if the server still denies (pure-client fallback).
+        // With the weapons predicted the switch itself happens on the next command, so nothing is guessed here.
+        if (!IsSpectating && IsWeaponSwitchImpulse(imp) && _client.PredictedWeapons is null && SwitchCouldSucceedNow(imp) && !HagarChargingOrHeldSecondary()
+            && _viewModel is not null && GodotObject.IsInstanceValid(_viewModel))
+            _viewModel.PlayHolster();
+        return true;
     }
 
     private bool HandleGameplayHudCommand(IReadOnlyList<string> args)
@@ -17139,40 +17156,19 @@ public sealed partial class NetGame : Node3D
     /// <c>weapon_reload</c>/<c>reload</c> (20), and <c>weapon_byid_N</c> (230+N). Returns 0 for a non-weapon
     /// command. Case-insensitive.
     /// </summary>
-    private static int WeaponCommandToImpulse(string command)
+    private int WeaponCommandToImpulse(string command)
     {
-        // weapon_group_N (the 1..9 keys via binds-xonotic.cfg) → impulse N (group 0 → 14).
-        if (command.StartsWith("weapon_group_", StringComparison.OrdinalIgnoreCase)
-            && int.TryParse(command.AsSpan("weapon_group_".Length), out int group) && group is >= 0 and <= 9)
-            return group == 0 ? 14 : group;
-
-        // weapon_byid_N → 230+N (direct weapon by unique id).
-        if (command.StartsWith("weapon_byid_", StringComparison.OrdinalIgnoreCase)
-            && int.TryParse(command.AsSpan("weapon_byid_".Length), out int byid) && byid is >= 0 and <= 23)
-            return 230 + byid;
-
-        return command.ToLowerInvariant() switch
-        {
-            "weapnext" => 10,
-            "weapprev" => 12,
-            "weapon_last" or "weaplast" => 11,
-            "weapon_best" or "weapbest" => 13,
-            "weapon_drop" or "dropweapon" => 17,
-            "weapon_reload" or "reload" => 20,
-            _ when command.StartsWith("weapon_", StringComparison.OrdinalIgnoreCase)
-                => VortexArena.Common.Gameplay.WeaponOrder.NamedWeaponImpulse(command.AsSpan("weapon_".Length)),
-            _ => 0,
-        };
+        int useForCycling = (int)(_sharedCvars?.GetFloat("cl_weaponpriority_useforcycling") ?? 0f);
+        return WeaponImpulses.CommandToImpulse(command, useForCycling);
     }
 
     /// <summary>
     /// True when an impulse number is a weapon-SELECT action (so the viewmodel should lower-then-raise): the
-    /// group keys + next/prev/last/best (1..14, matching <see cref="WeaponCommandToImpulse"/>: groups 1..9, 10
-    /// next, 11 last, 12 prev, 13 best, 14 group-0) and the direct weapon_byid_N (230+). Excludes drop (17) and
-    /// reload (20), which keep the current weapon shown.
+    /// group keys + next/prev/last/best (1..16, 18..19), priority groups (200..229), and direct weapon_byid_N
+    /// (230..253). Excludes drop (17) and reload (20), which keep the current weapon shown.
     /// </summary>
     private static bool IsWeaponSwitchImpulse(int imp)
-        => (imp >= 1 && imp <= 14) || (imp >= 230 && imp <= 253);
+        => WeaponImpulses.ActsOnWeapons(imp) && imp != 17 && imp != 20;
 
     /// <summary>
     /// Whether a weapon-select impulse could actually change the weapon — the gate for the keypress-predicted
@@ -17214,8 +17210,7 @@ public sealed partial class NetGame : Node3D
                 return false; // out of range → QC WEP_Null no-op, nothing to animate
             if (w.RegistryId != currentId && Inventory.ClientHasWeapon(p, w, andAmmo: true, complain: false))
                 return true;
-            bool fallback = Api.Services is not null
-                && Api.Cvars.GetFloat("cl_weapon_switch_fallback_to_impulse") != 0f;
+            bool fallback = CvOr("cl_weapon_switch_fallback_to_impulse", 1f) != 0f;
             return fallback && AnyOtherUsableWeapon(p, currentId, w.Impulse);
         }
 
@@ -17416,10 +17411,10 @@ public sealed partial class NetGame : Node3D
 
     /// <summary>
     /// Per-render-frame local fire prediction + feedback, decoupled from the 1/72 s input cadence. With
-    /// cl_predictfire (default on) a client-side REFIRE CLOCK fires the view-model muzzle flash + a local fire
+    /// cl_predict_weapons (default on) a client-side REFIRE CLOCK fires the view-model muzzle flash + a local fire
     /// SOUND on every shot the instant the player fires (first on the press edge, then every <c>refire</c> s while
     /// held), gated on the active weapon / alive / ammo — so sustained fire feels instant; the local player's own
-    /// NETWORKED fire-sound + muzzle-flash are suppressed elsewhere so they aren't doubled. With cl_predictfire 0
+    /// NETWORKED fire-sound + muzzle-flash are suppressed elsewhere so they aren't doubled. With cl_predict_weapons 0
     /// it falls back to a single muzzle flash on the press edge (the networked sustained FX play). Both modes gate
     /// every predicted shot on a PERSISTENT per-weapon ready clock (<see cref="_weaponReadyTime"/>, a client mirror
     /// of the server's ATTACK_FINISHED) so spamming / wheel-firing the button can't out-run the weapon's real
@@ -17462,9 +17457,12 @@ public sealed partial class NetGame : Node3D
         bool serverWeaponBusy = _client?.LocalState is { WepPhase: 1 or 2 };
         bool preMatchFrozen = _client is { HasMatchState: true, MatchWarmup: false }
             && _client.LatestServerTime < _client.MatchStartTime;
-        if (_switchDropLeft >= 0f || _switchRaiseLeft >= 0f || serverWeaponBusy || preMatchFrozen)
+        // Spectator controls still need the button edges, but must never fire the watched weapon.
+        if (IsSpectating || _switchDropLeft >= 0f || _switchRaiseLeft >= 0f || WeaponShowsItsOwnShots || serverWeaponBusy || preMatchFrozen)
         {
+            if (IsSpectating) _burstFlashesLeft = 0;
             _orbFlashes.Cancel();
+            _burstFlashesLeft = 0;
             bool a2Drop = BindTable.Attack2Held;
             if (a2Drop && !_attack2Held)
                 _attack2Latch = true;
@@ -17494,7 +17492,7 @@ public sealed partial class NetGame : Node3D
                 _rlReleaseMirror = true; // QC wr_setup: rl_release = 1 on equip
             }
 
-            // cl_predictfire on: predict the view-model flash + local fire sound on every shot (first on the press
+            // cl_predict_weapons on: predict the view-model flash + local fire sound on every shot (first on the press
             // edge, then one per `refire` s while held) — but ONLY once the weapon's persistent ready clock has
             // elapsed, so a burst of taps / wheel-fire can't out-run the refire rate. FirePredictReady + the
             // MarkFirePredicted cadence are the client mirror of the server's ATTACK_FINISHED gate.
@@ -17511,7 +17509,7 @@ public sealed partial class NetGame : Node3D
                  && TryActiveRefire(VortexArena.Common.Gameplay.FireMode.Primary, out int widOff, out float refireOff)
                  && FirePredictReady(widOff))
         {
-            // cl_predictfire off: a single muzzle flash on the press edge (Phase 1; the networked sustained FX play),
+            // cl_predict_weapons off: a single muzzle flash on the press edge (Phase 1; the networked sustained FX play),
             // still gated by the ready clock so tap-spam can't repeat it faster than the refire rate.
             _hud?.PulseFire();
             _viewModel?.Fire();
@@ -17718,7 +17716,7 @@ public sealed partial class NetGame : Node3D
 
     /// <summary>The active weapon's id + refire interval for <paramref name="mode"/>, or false when there's no
     /// active weapon. Unlike <see cref="TryActivePrimaryFire"/> this needs no fire-sound entry, so it also serves
-    /// weapons that aren't sound-predicted (the cl_predictfire-off press-edge flash + the secondary flash) — the
+    /// weapons that aren't sound-predicted (the cl_predict_weapons-off press-edge flash + the secondary flash) — the
     /// refire only feeds the ready clock. Both modes key the SAME ready slot (Base ATTACK_FINISHED is per-slot).</summary>
     private bool TryActiveRefire(VortexArena.Common.Gameplay.FireMode mode, out int weaponId, out float refire)
     {
@@ -17846,6 +17844,7 @@ public sealed partial class NetGame : Node3D
                 // agent can drive weapon switches etc. at a running bot-player session.
                 int bpImpulse = _pendingImpulse;
                 _pendingImpulse = 0;
+                _pendingImpulseFromConsole = false;
                 return new InputCommand
                 {
                     ViewAngles = bp.ViewAngles,
@@ -18007,8 +18006,9 @@ public sealed partial class NetGame : Node3D
         // clear the pending value so it rides exactly one InputCommand — the redundant input tail re-sends the
         // same Seq (carrying the impulse), but the server's Seq-dedup processes it once, and the server zeroes it
         // on the cached command so the starve-repeat can't re-fire it. Suppressed while input is inactive.
-        int impulse = active ? _pendingImpulse : 0;
+        int impulse = (active || _pendingImpulseFromConsole) ? _pendingImpulse : 0;
         _pendingImpulse = 0;
+        _pendingImpulseFromConsole = false;
 
         if (_client is { IsObserving: false, SpectatingNetId: 0,
             ActiveViewLocation: { SideScroll: true, FreeAim: false } region } && !ObserverCamera.Active)
@@ -18188,11 +18188,6 @@ public sealed partial class NetGame : Node3D
             _view.CameraMode = CvarOr(ClientViewCvars, "chase_active", 0f) != 0f
                 ? Client.FirstPersonView.ChaseMode.Chase
                 : Client.FirstPersonView.ChaseMode.None;
-            // The camera sits inside the followed player in first person — hide that body exactly like one's
-            // own (which never even reaches the client's entity stream; the spectatee does). Chase shows it.
-            _render?.SetViewedFirstPerson(
-                _client.ActiveViewLocation is null && _view.CameraMode == Client.FirstPersonView.ChaseMode.None
-                    ? _client.SpectatingNetId : 0, _cvExteriorModel);
             if (_client.NoLerp)
                 _specAngForId = 0; // Re-seed the angle smoother when interpolation is re-enabled.
             NVec3 viewAngles = _client.NoLerp ? specAng : SmoothSpectateAngles(specAng, dtSim);
@@ -18210,8 +18205,9 @@ public sealed partial class NetGame : Node3D
             }
             // The followed player's own motion moves the view as it does theirs (jump, landing, bob); at rest for a
             // corpse and in third person.
-            bool specAlive = _client.TryGetViewedState(_client.SpectatingNetId, out var specState)
-                && (specState.Flags & NetEntityFlags.Dead) == 0 && !_client.MatchIntermission;
+            bool hasSpecState = _client.TryGetViewedState(_client.SpectatingNetId, out var specState);
+            bool specDead = hasSpecState && (specState.Flags & NetEntityFlags.Dead) != 0;
+            bool specAlive = hasSpecState && !specDead && !_client.MatchIntermission;
             var (viewVel, viewGround) = _spectateViewSmoother.FirstPersonMotion(specAlive,
                 firstPerson: _view.CameraMode == Client.FirstPersonView.ChaseMode.None);
             var sst = new Client.FirstPersonView.ViewState
@@ -18223,11 +18219,15 @@ public sealed partial class NetGame : Node3D
                 // See what the spectated player sees — through a smoother: a bot only re-aims every AI think
                 // and a human's angles arrive at the tick rate, so the raw follow angles pan in visible steps.
                 ViewAnglesQuake = viewAngles,
-                IsDead = false,              // following a live player — no death-cam pullback
+                IsDead = specDead && !_client.MatchIntermission,
                 EyeHeightZ = SmoothEyeHeight(_client.SpectatingNetId,
                     PlayerPhysics.ViewOfsFor(FollowedPlayerCrouched).Z, dt),
             };
             _view.UpdateView(_camera, sst, dt);
+            // Event chase can pull back on death even with chase_active off.
+            _render?.SetViewedFirstPerson(
+                _client.ActiveViewLocation is null && !_view.ChaseActive && _view.CameraMode == Client.FirstPersonView.ChaseMode.None
+                    ? _client.SpectatingNetId : 0, _cvExteriorModel);
             _viewSeen = true;
             return;
         }
@@ -18531,6 +18531,20 @@ public sealed partial class NetGame : Node3D
         string name = e.Effect?.Name ?? e.EffectName ?? "";
         if (string.IsNullOrEmpty(name))
             return;
+        if (e.OwnFlash)
+        {
+            ShowOwnFlash(e.Flash.ShooterId > 0 && e.Flash.WeaponId < Weapons.Count ? Weapons.ById(e.Flash.WeaponId) : null,
+                e.Flash.Mode);
+            return;
+        }
+        ShowEffect(e, name, ShooterOf(e, name));
+    }
+
+    /// <param name="shooter">Whose gun made the effect, as <see cref="MuzzleAnchors"/> counts them.</param>
+    private void ShowEffect(in ClientNet.EffectEvent e, string name, int shooter)
+    {
+        if (_render is null || !GodotObject.IsInstanceValid(_render))
+            return;
         Color? tint = (e.ColorMin != default || e.ColorMax != default)
             ? new Color((e.ColorMin.X + e.ColorMax.X) * 0.5f, (e.ColorMin.Y + e.ColorMax.Y) * 0.5f, (e.ColorMin.Z + e.ColorMax.Z) * 0.5f)
             : (Color?)null;
@@ -18547,9 +18561,9 @@ public sealed partial class NetGame : Node3D
         else if ((e.FirstPersonCasing || e.Flash.ShooterId > 0 && e.Flash.ShooterId == OutsideShooterId())
             && TryGetOutsideGun(out NVec3 muzzle, out NVec3 hand))
             origin = ThirdPersonMuzzle.BurstOrigin(e.FirstPersonCasing ? NVec3.Lerp(hand, muzzle, 0.3f) : muzzle, origin);
-        if (e.Flash.ShooterId > 0)
+        if (e.Flash.ShooterId > 0 && !ShowWatchedFlash(e.Flash))
             _entityView?.Flash(e.Flash);
-        _render.OnEffect(name, origin, e.Velocity, Math.Max(1, e.Count), tint, path);
+        _render.OnEffect(name, origin, e.Velocity, Math.Max(1, e.Count), tint, path, shooter);
     }
 
     /// <summary>A decoded positional sound (DP SV_StartSound) → play it on the renderer. Routes by the wire flags:
@@ -18562,7 +18576,7 @@ public sealed partial class NetGame : Node3D
             return;
 
         // Drop the local player's OWN fire sound when it is the echo of a shot already played locally
-        // (cl_predictfire). Only samples a primary press can predict are checked, and only from the local player;
+        // (cl_predict_weapons). Only samples a primary press can predict are checked, and only from the local player;
         // the ledger then drops the sound ONLY if it pairs with a predicted copy still waiting for its echo. A
         // secondary attack that shares a primary's sample (Machinegun burst, Mortar/Hagar/HLAC secondaries, the
         // Vaporizer laser) has no predicted partner and plays — the old sample-only match silenced all of those
@@ -19047,8 +19061,6 @@ public sealed partial class NetGame : Node3D
     private ulong _nextBenchSpectateQueueMs;
     private Action? _benchSpectateAction;
     private int _ngFeedMenuCvarVer = int.MinValue;
-    private int _ngFeedSrvCvarVer = int.MinValue;
-    private float _svDamagetextCv = 2f;
     private int _hudItemsTimeModeCv;
     private readonly ClientWorld.AppearanceContext _appearanceCtx = new();
 
@@ -19060,16 +19072,6 @@ public sealed partial class NetGame : Node3D
         {
             _ngFeedMenuCvarVer = mver;
             _hudItemsTimeModeCv = Mathf.RoundToInt(menuCv.GetFloat("hud_panel_itemstime"));
-        }
-        var srvCv = _serverWorld?.Services.Cvars;
-        if (srvCv is not null)
-        {
-            int sver = srvCv.ChangeVersion;
-            if (sver == 0 || sver != _ngFeedSrvCvarVer)
-            {
-                _ngFeedSrvCvarVer = sver;
-                _svDamagetextCv = srvCv.GetFloat("sv_damagetext");
-            }
         }
     }
 
@@ -19248,6 +19250,7 @@ public sealed partial class NetGame : Node3D
 
     private void AttachRemoteBrushCollision(VortexArena.Engine.Simulation.EngineServices es, BspCollisionBuilder.Result built)
     {
+        _clientSubmodels = built.Submodels;
         // Only the pure client needs mirrors. The listen server already has live
         // brush entities, and duplicating them would block a door at its old pose.
         if (_client is not null)

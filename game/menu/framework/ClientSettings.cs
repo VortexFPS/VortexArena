@@ -297,6 +297,7 @@ public static class ClientSettings
         c.Register("showdate", "0", save, "shows the date during a match (useful on screenshots)");
         c.Register("cl_showtime", "0", save, "shows the time of day during a match; the menus set showtime");
         c.Register("cl_showdate", "0", save, "shows the date during a match; the menus set showdate");
+        c.Register("r_drawviewmodel", "1", save, "draw your first-person weapon model");
 
         // ---- the drop-down console's look (DP cl_screen.c + console.c) ------------------------------------
         // Xonotic's xonotic-client.cfg assigns most of these, but bare (`scr_conalpha 1`), so with no content
@@ -537,7 +538,28 @@ public static class ClientSettings
         // smooth-feeling controls — vsync ON and a hard-engaged cap — share). 0 = off. An explicit cl_maxfps
         // remains the upper bound; floor 60.
         c.Register("cl_frame_governor", "0");
-        c.Register("cl_predictfire", "1");       // intentionally default ON (NetGame: unset → on)
+        // Run the player's own weapons ahead of the server: firing, ammo, refire, reloading and switching answer at
+        // once, and the server's word replaces the guess when the two differ. The server can turn it off or on for
+        // everyone (sv_predict_weapons).
+        c.Register("cl_predict_weapons", "1");
+        // Of a hit with those weapons, show the hit sound, the crosshair's flash, the blood and the damage number
+        // at once (sv_predict_hits), and also announce the kill (sv_predict_kills). The server alone decides
+        // whether anyone was hurt: a wrong guess is taken back quietly.
+        c.Register("cl_predict_hits", "1");
+        // Flying projectiles can miss a moving target even when the local impact looks direct.
+        c.Register("cl_predict_projectile_hits", "0", CvarFlags.None,
+            "predict hit feedback for close projectile impacts when cl_predict_hits is on (0 waits for server confirmation)");
+        c.Register("cl_predict_kills", "0");
+        // Fly the projectiles of those weapons from the click on: 1 = and let them ease back to the server's time,
+        // 2 = keep them ahead for the whole flight, 0 = show the server's only. And let the player's own explosions
+        // push them at once, for blaster and rocket jumps.
+        c.Register("cl_predict_projectiles", "1");
+        c.Register("cl_projectile_blend_ms", "100", save,
+            "milliseconds to blend small server corrections to your predicted projectile position and direction (0 = instant, maximum 200)");
+        c.Register("cl_predict_push", "1");
+        c.Register("cl_weaponfx_attach", "1");           // flashes, smoke, beams and trails follow the drawn gun
+        c.Register("cl_weaponfx_inherit_velocity", "1"); // share of the shooter's speed that smoke and shells keep
+        c.Register("cl_weaponfx_trail_attach", "0.1");   // seconds a projectile's trail stays joined to the muzzle
         // Release +attack/+attack2 (until a physical re-press) when the server FORCE-switches a weapon that ran
         // DRY while the trigger is still down, so the switched-to weapon doesn't surprise-fire the moment it
         // raises. Port addition, default ON: Base's cl_unpress_attack_on_weapon_switch covers EVERY switch and
@@ -669,6 +691,15 @@ public static class ClientSettings
         // throttle/loss/rtt → predicted-vs-authoritative origin → reconcile error. The end-to-end view for diagnosing
         // movement/networking issues (it found the ENet packet-throttle spawn-stutter). See docs/NET-DEBUGGING.md.
         c.Register("net_input_trace", "0");
+        // The same for the weapons the client runs ahead of the server: `set net_weapon_trace 1` logs [weapontrace].
+        c.Register("net_weapon_trace", "0");
+        // Play at a chosen ping on one machine (NetTransport.Client; NOT archived, so a test never sticks). It holds
+        // back this client's packets in both directions, on a listen server too: net_sim_latency is the round trip
+        // added in milliseconds, net_sim_jitter a random extra of up to that many milliseconds, net_sim_loss the
+        // share of packets lost each way (0.02 = 2%). See docs/NET-DEBUGGING.md.
+        c.Register("net_sim_latency", "0");
+        c.Register("net_sim_jitter", "0");
+        c.Register("net_sim_loss", "0");
         // Motion-timeline CSV diagnostic (default-off; NOT archived). Registered at boot so Developer Settings and
         // console search can inspect/toggle it before a match starts.
         c.Register("cl_motion_trace", "0", CvarFlags.None,

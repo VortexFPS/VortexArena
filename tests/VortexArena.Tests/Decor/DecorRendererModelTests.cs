@@ -1291,4 +1291,22 @@ public sealed class DecorRendererModelTests
         Assert.Contains("VmapRuntimeDecorRenderer", fogBody, StringComparison.Ordinal);
         Assert.Contains("OwnsThemeAtmosphere: true", fogBody, StringComparison.Ordinal);
     }
+
+    [Fact]
+    public void S30_DecorReview_FinalizerTimeoutStartsAfterLibraryRelease()
+    {
+        string reviewSrc = File.ReadAllText(Path.Combine(TestPaths.RepoRoot, "game", "decor", "DecorReview.cs"));
+        int shutdownStart = reviewSrc.IndexOf("private async Task ShutdownReview()", StringComparison.Ordinal);
+        int shutdownEnd = reviewSrc.IndexOf("public override void _ExitTree()", shutdownStart, StringComparison.Ordinal);
+        Assert.True(shutdownStart >= 0 && shutdownEnd > shutdownStart);
+        string body = reviewSrc[shutdownStart..shutdownEnd];
+
+        int releaseIdx = body.IndexOf("DecorRenderer.ReleaseReviewLibrary();", StringComparison.Ordinal);
+        int timerIdx = body.IndexOf("var finalizerWait = System.Diagnostics.Stopwatch.StartNew();", StringComparison.Ordinal);
+        int drainIdx = body.IndexOf("Task.Run(GC.WaitForPendingFinalizers)", StringComparison.Ordinal);
+        Assert.True(releaseIdx >= 0 && timerIdx > releaseIdx && drainIdx > timerIdx,
+            "finalizerWait stopwatch must start after ReleaseReviewLibrary() and before WaitForPendingFinalizers.");
+        Assert.Contains("if (finalizerWait.Elapsed.TotalSeconds > 20)", body, StringComparison.Ordinal);
+        Assert.DoesNotContain("if (_shutdown.Elapsed.TotalSeconds > 20)", body, StringComparison.Ordinal);
+    }
 }

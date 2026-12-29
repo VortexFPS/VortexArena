@@ -72,6 +72,8 @@ public sealed class Blaster : Weapon
         Primary.ShotAngle   = Bal("g_balance_blaster_primary_shotangle", 0f);
     }
 
+    public override bool SupportsPrediction => true;
+
     // METHOD(Blaster, wr_think) — common/weapons/weapon/blaster.qc
     public override void WrThink(Entity actor, WeaponSlot slot, FireMode fire)
     {
@@ -114,9 +116,13 @@ public sealed class Blaster : Weapon
         }
         // No recorded previous weapon: pick the best owned weapon that isn't us.
         Weapon? best = null;
-        foreach (var w in actor.OwnedWeaponSet.Weapons())
-            if (w.RegistryId != RegistryId && (best is null || w.Impulse > best.Impulse))
+        for (int id = 0; id < Registry<Weapon>.Count; id++)
+        {
+            if (id == RegistryId || !actor.OwnedWeaponSet.Has(id)) continue;
+            Weapon w = Registry<Weapon>.ById(id);
+            if (best is null || w.Impulse > best.Impulse)
                 best = w;
+        }
         if (best is not null) Inventory.SwitchWeapon(actor, best);
     }
 

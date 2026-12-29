@@ -43,6 +43,7 @@ public static class WeaponAccuracyEvents
     public static void Add(Entity? attacker, Weapon? weapon, float fired, float hit, float real)
     {
         if (attacker is null || weapon is null) return;          // w == WEP_Null
+        if (PredictionContext.Active) return;                     // only the server keeps score
         if (attacker.IsIndependentPlayer) return;                 // IS_INDEPENDENT_PLAYER(this)
         if (fired == 0f && hit == 0f && real == 0f) return;       // !hit && !fired && !real
         Added?.Invoke(attacker, weapon, fired, hit, real);
@@ -62,11 +63,15 @@ public static class WeaponAccuracyEvents
 
     /// <summary>Publish the per-frame damage-dealt score feed (player.qc:443).</summary>
     public static void ScoreFrameDamage(Entity attacker, float realDamage)
-        => DamageDealtScored?.Invoke(attacker, realDamage);
+    {
+        if (!PredictionContext.Active) DamageDealtScored?.Invoke(attacker, realDamage);
+    }
 
     /// <summary>Publish the per-frame damage-taken score feed (player.qc:446).</summary>
     public static void ScoreFrameDamageTaken(Entity victim, float realDamage)
-        => DamageTakenScored?.Invoke(victim, realDamage);
+    {
+        if (!PredictionContext.Active) DamageTakenScored?.Invoke(victim, realDamage);
+    }
 
     /// <summary>
     /// Port of QC's <c>AccuracyTargetValid</c> mutator-hook return enum (server/mutators/events.qh): a gametype

@@ -190,6 +190,10 @@ public static class Inventory
     /// </summary>
     public static string WeaponPriority(Entity e)
     {
+        if (PredictionContext.Current is { } prediction)
+            return WeaponOrder.FixWeaponOrderForceComplete(
+                WeaponOrder.NumberWeaponOrder((prediction.PlayerCvars ?? Api.Cvars).GetString("cl_weaponpriority")),
+                prediction.DefaultWeaponPriority);
         string? per = PriorityProvider?.Invoke(e);
         if (!string.IsNullOrEmpty(per))
             return per;
@@ -221,7 +225,10 @@ public static class Inventory
         if (number is < 0 or > 9)
             return WeaponPriority(e);
 
-        string? per = PriorityProviderForGroup?.Invoke(e, number);
+        string? per = PredictionContext.Current is { } prediction // the client's own list, corrected as the server does
+            ? WeaponOrder.FixWeaponOrder(WeaponOrder.NumberWeaponOrder(
+                (prediction.PlayerCvars ?? Api.Cvars).GetString("cl_weaponpriority" + number)), complete: false)
+            : PriorityProviderForGroup?.Invoke(e, number);
         if (!string.IsNullOrEmpty(per))
             return per;
 
@@ -250,7 +257,7 @@ public static class Inventory
     /// </summary>
     public static string WeaponOrderByImpulse(Entity e)
     {
-        string? per = WeaponOrderByImpulseProvider?.Invoke(e);
+        string? per = PredictionContext.Active ? null : WeaponOrderByImpulseProvider?.Invoke(e);
         return string.IsNullOrEmpty(per) ? WeaponOrderByImpulseDefault : per;
     }
 
@@ -327,7 +334,7 @@ public static class Inventory
     public static bool ClientHasWeapon(Entity e, Weapon? w, bool andAmmo, bool complain)
     {
         var st = e.WeaponState(new WeaponSlot(0));
-        float now = Api.Services is not null ? Api.Clock.Time : 0f;
+        float now = WeaponTime.Now(e);
         if (now < st.HasWeaponComplainSpam)
             complain = false;
         if (complain)
@@ -360,7 +367,7 @@ public static class Inventory
         // spawn somewhere on the map (weaponsInMap & WepSet), point the player at it with WP_Weapon spawn-markers
         // (Weapon_whereis) instead of the "you don't have it" complaint. The port has no cached weaponsInMap flag,
         // so Weapon_whereis scans the live item set directly (same answer: a marker per matching spawn, or none).
-        if (complain && e is Player { IsBot: false })
+        if (complain && e is Player { IsBot: false } && !PredictionContext.Active)
         {
             // QC selection.qc:109-112: g_showweaponspawns < 3 → just this weapon; == 3 → every weapon sharing the
             // pressed weapon's impulse group (so all alternatives bound to the same key are revealed).
@@ -537,11 +544,56 @@ public static class Inventory
         return -1;
     }
 
+    /// <summary>PER-CLIENT <c>cl_weapon_switch_reload</c> (re-press active weapon key → reload). Null = not replicated.</summary>
+    public static Func<Entity, bool?>? SwitchReloadProvider;
+
+    /// <summary>PER-CLIENT <c>cl_weaponimpulsemode</c> (0 = skip missing, 1 = cycle all). Null = not replicated.</summary>
+    public static Func<Entity, int?>? ImpulseModeProvider;
+
+    /// <summary>PER-CLIENT <c>cl_weapon_switch_fallback_to_impulse</c> (fall back to group when direct weapon missing). Null = not replicated.</summary>
+    public static Func<Entity, bool?>? SwitchFallbackToImpulseProvider;
+
+    /// <summary>Whether <c>cl_weapon_switch_reload</c> is enabled for <paramref name="e"/>.</summary>
+    public static bool SwitchReloadEnabled(Entity e)
+    {
+        if (PredictionContext.Current is { } prediction)
+            return ReadPlayerCvarFloat(prediction.PlayerCvars ?? Api.Cvars, "cl_weapon_switch_reload", fallback: 1f) != 0f;
+        if (SwitchReloadProvider?.Invoke(e) is { } per)
+            return per;
+        return Api.Services is not null && Api.Cvars.GetFloat("cl_weapon_switch_reload") != 0f;
+    }
+
+    /// <summary>Whether <c>cl_weaponimpulsemode</c> is 0 (skip missing weapons) for <paramref name="e"/>.</summary>
+    public static bool ImpulseModeSkipsMissing(Entity e)
+    {
+        if (PredictionContext.Current is { } prediction)
+            return ReadPlayerCvarFloat(prediction.PlayerCvars ?? Api.Cvars, "cl_weaponimpulsemode", fallback: 0f) == 0f;
+        if (ImpulseModeProvider?.Invoke(e) is { } per)
+            return per == 0;
+        return Api.Services is null || Api.Cvars.GetFloat("cl_weaponimpulsemode") == 0f;
+    }
+
+    /// <summary>Whether <c>cl_weapon_switch_fallback_to_impulse</c> is enabled for <paramref name="e"/>.</summary>
+    public static bool SwitchFallbackToImpulseEnabled(Entity e)
+    {
+        if (PredictionContext.Current is { } prediction)
+            return ReadPlayerCvarFloat(prediction.PlayerCvars ?? Api.Cvars, "cl_weapon_switch_fallback_to_impulse", fallback: 1f) != 0f;
+        if (SwitchFallbackToImpulseProvider?.Invoke(e) is { } per)
+            return per;
+        return Api.Services is not null && Api.Cvars.GetFloat("cl_weapon_switch_fallback_to_impulse") != 0f;
+    }
+
+    private static float ReadPlayerCvarFloat(ICvarService cvars, string name, float fallback)
+    {
+        string s = cvars.GetString(name);
+        return string.IsNullOrWhiteSpace(s) ? fallback : cvars.GetFloat(name);
+    }
+
     /// <summary>
     /// Port of <c>W_SwitchWeapon</c> (server/weapons/selection.qc): request a switch to <paramref name="w"/>. If
     /// the actor owns it (with ammo), force the switch; otherwise update only the select-cursor and complain.
     /// Returns false if the player does not have the weapon. (The QC "already out → reload" branch is honored when
-    /// <c>cl_weapon_switch_reload</c> is set — modeled here via the always-on reload-on-reselect behavior.)
+    /// <c>cl_weapon_switch_reload</c> is set — read per-client via <see cref="SwitchReloadProvider"/>.)
     /// </summary>
     public static bool SwitchWeaponWithComplain(Entity e, Weapon w)
     {
@@ -556,7 +608,7 @@ public static class Inventory
             return false;
         }
         // already switching to this weapon: QC re-presses trigger a reload if cl_weapon_switch_reload is set.
-        if (Api.Services is not null && Api.Cvars.GetFloat("cl_weapon_switch_reload") != 0f)
+        if (SwitchReloadEnabled(e))
             w.WrReload(e, new WeaponSlot(0));
         return true;
     }
@@ -603,7 +655,7 @@ public static class Inventory
     /// <summary>Port of <c>W_NextWeaponOnImpulse</c> (selection.qc): next weapon in the impulse-share group.</summary>
     public static void NextWeaponOnImpulse(Entity e, float imp)
     {
-        bool impulseMode0 = Api.Services is null || Api.Cvars.GetFloat("cl_weaponimpulsemode") == 0f;
+        bool impulseMode0 = ImpulseModeSkipsMissing(e);
         int w = GetCycleWeapon(e, WeaponPriority(e), +1, imp, complain: true, skipMissing: impulseMode0);
         if (w >= 0) SwitchWeaponWithComplain(e, Registry<Weapon>.ById(w));
     }

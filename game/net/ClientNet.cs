@@ -172,7 +172,9 @@ public sealed partial class ClientNet : IDisposable
     /// IT_UNLIMITED_AMMO + the STAT_ITEMS flag bits) — feeds the full HUD's ammo/weapons/powerups panels on a
     /// pure remote client (NetGame's HUD mirror player). One struct, read in lockstep with the server's
     /// <c>OwnerInventory.Write</c>.</summary>
-    public VortexArena.Net.OwnerInventory LocalInventory { get; private set; } = VortexArena.Net.OwnerInventory.None;
+    /// <remarks>The ammo and weapons are the predicted ones while the weapons are predicted.</remarks>
+    public VortexArena.Net.OwnerInventory LocalInventory => PredictedWeapons?.ToInventory() ?? _serverInventory;
+    private VortexArena.Net.OwnerInventory _serverInventory = VortexArena.Net.OwnerInventory.None;
 
     /// <summary>Whether the PREDICTED local player is on the ground this frame (the reconciler's live predicted
     /// state, seeded from the owner block's onground bool) — feeds the HUD mirror's OnGround flag so the
@@ -235,9 +237,27 @@ public sealed partial class ClientNet : IDisposable
     private bool _wasAliveLastSnap;
     private bool _settlingAfterSpawn;
 
+    /// <summary>
+    /// Runs the local player's weapons ahead of the server, or null while there is no map to run them in. The host
+    /// installs it with the map. Fed here with every command issued and every weapon state the server reports.
+    /// </summary>
+    public VortexArena.Net.WeaponPredictor? Predictor { get; set; }
+
+    private readonly VortexArena.Net.OwnerWeaponState _incomingWeapons = new();
+
+    /// <summary>The state of the local player's weapons to show: predicted if that is running, or null.</summary>
+    public VortexArena.Net.OwnerWeaponState? PredictedWeapons
+        => SpectateeStatus == 0 && Predictor is { Running: true } weapons ? weapons.State : null;
+
     /// <summary>The local player's active weapon id (registry id; -1 = none/holstered), from the owner block —
     /// the first-person viewmodel selector (QC wepent m_weapon → viewmodels[slot].activeweapon).</summary>
-    public int ActiveWeaponId { get; private set; } = -1;
+    /// <remarks>The predicted one while the weapons are predicted. A weapon that is still busy defers the switch,
+    /// so until it is done the gun shown is the one in hand; the server applies the same rule to what it sends.</remarks>
+    public int ActiveWeaponId => PredictedWeapons is { } mine
+        ? mine.Phase == VortexArena.Common.Framework.WeaponFireState.InUse && mine.HeldWeaponId >= 0
+            ? mine.HeldWeaponId : mine.ActiveWeaponId
+        : _serverActiveWeaponId;
+    private int _serverActiveWeaponId = -1;
 
     /// <summary>The last networked scoreboard (per-player columns + team totals), for the client scoreboard HUD. Null until first received.</summary>
     public VortexArena.Net.ScoreboardWire? LatestScoreboard { get; private set; }
@@ -339,6 +359,12 @@ public sealed partial class ClientNet : IDisposable
     public event Action<EffectEvent>? EffectReceived;
     public event Action<FireballBlastEffect>? FireballBlastReceived;
     public event Action<AttachedDamageWire>? AttachedDamageReceived;
+
+    /// <summary>
+    /// The server shows a damage number. The second argument is the predicted number it replaces
+    /// (<see cref="PredictedHitLedger.Number.Id"/>), 0 for none.
+    /// </summary>
+    public event Action<DamageNumberWire, int>? DamageNumberReceived;
     public WarpzoneStateWire.Receiver MapPortals { get; private set; } = new();
     private readonly WarpzoneCameraWire.Receiver _warpzoneCameras = new();
     public IReadOnlyDictionary<int, WarpzoneCamera.Pose?> WarpzoneCameraPoses => _warpzoneCameras.Poses;
@@ -383,12 +409,15 @@ public sealed partial class ClientNet : IDisposable
         public readonly bool OwnShot;         // a beam or tracer from the gun of the player this client plays or follows
         public readonly ArcPath? ArcPath;
         public readonly MuzzleFlashSource Flash;
+        /// <summary>The local player's own muzzle flash, to be drawn on the gun in their hands. The server sends it
+        /// for a shot of theirs that this client did not show itself.</summary>
+        public readonly bool OwnFlash;
         public EffectEvent(Effect? effect, NVec3 origin, NVec3 velocity, int count, NVec3 colorMin, NVec3 colorMax)
             : this(effect, effect?.Name ?? "", origin, velocity, count, colorMin, colorMax) { }
 
         public EffectEvent(Effect? effect, string effectName, NVec3 origin, NVec3 velocity, int count,
             NVec3 colorMin, NVec3 colorMax, bool firstPersonCasing = false, MuzzleFlashSource flash = default, ArcPath? arcPath = null,
-            bool ownShot = false)
+            bool ownFlash = false, bool ownShot = false)
         {
             OwnShot = ownShot;
             Effect = effect;
@@ -401,6 +430,7 @@ public sealed partial class ClientNet : IDisposable
             FirstPersonCasing = firstPersonCasing;
             ArcPath = arcPath;
             Flash = flash;
+            OwnFlash = ownFlash;
         }
     }
 
@@ -626,6 +656,7 @@ public sealed partial class ClientNet : IDisposable
     //  Per-frame drive
     // =====================================================================================
 
+
     private ulong _nextPausedPing;
 
     /// <summary>
@@ -791,6 +822,7 @@ public sealed partial class ClientNet : IDisposable
         using (VortexArena.Common.Diagnostics.Prof.Sample("cn.sample"))
             cmd = _sampleInput();
         cmd.ViewAngles = ViewFrame.ToCommand(cmd.ViewAngles);
+        cmd.ViewTime = cmd.FireHeld ? PlayerRenderTime : 0f;
         uint seq = _inputBuffer.Push(cmd);
         DbgPush++; // net_input_trace diagnostic
         _pushedSinceSend++;
@@ -800,6 +832,17 @@ public sealed partial class ClientNet : IDisposable
         // state we have; if none yet, the reconciler simply replays from the current predicted state.
         using (VortexArena.Common.Diagnostics.Prof.Sample("cn.predict"))
             Predict(now);
+
+        // The weapons run for the command right after it moved the player, as they do on the server. This is where
+        // the player's own shot happens; the server's version of it arrives a round trip later.
+        if (Predictor is { } weapons)
+            using (VortexArena.Common.Diagnostics.Prof.Sample("cn.weapons"))
+            {
+                cmd.Seq = seq;
+                weapons.Step(cmd, _reconciler.Predicted, _entityMovement?.Body);
+                if (weapons.Pushes.TakeFresh(out NVec3 push))
+                    _reconciler.Push(push); // a rocket jump starts here, not when the server says so
+            }
 
         // Send the redundant tail (unreliable): a single dropped datagram won't strand an input. Lead with the
         // newest snapshot we decoded so the server can delta the next snapshot against a baseline we hold. The
@@ -942,6 +985,14 @@ public sealed partial class ClientNet : IDisposable
             case NetControl.Weather:
                 if (Accepted && WeatherWire.Read(ref r) is { } weather)
                     Weather = weather;
+                break;
+            case NetControl.WeaponBalance:
+                if (Accepted)
+                    HandleWeaponBalance(ref r);
+                break;
+            case NetControl.DamageNumbers:
+                if (Accepted)
+                    HandleDamageNumbers(ref r);
                 break;
             case NetControl.EditorOp: HandleEditorOp(ref r); break;
             case NetControl.EditorSnapshot: HandleEditorSnapshot(ref r); break;
@@ -1201,6 +1252,29 @@ public sealed partial class ClientNet : IDisposable
         NexballMeterPeriod = nexballMeter;
         ServerMapVisualSuggestions = _mapVisualSubscription ? MapVisualSuggestionsWire.Read(ref r) : default;
         HasClientInit = true;
+    }
+
+    /// <summary>
+    /// True when this process also runs the server. Its weapon settings and weapon list are then already the
+    /// server's own, so the copy sent to clients is not laid over them.
+    /// </summary>
+    public bool SharesServerSettings { get; set; }
+
+    /// <summary>The server's weapon settings have arrived, so shots can be predicted with them.</summary>
+    public bool HasWeaponBalance { get; private set; }
+
+    private readonly WeaponBalanceOverlay _weaponBalance = new();
+
+    private void HandleWeaponBalance(ref BitReader r)
+    {
+        if (WeaponBalanceBlock.Unpack(r.ReadBytes(r.Remaining)) is not { } values)
+        {
+            GD.PrintErr("[ClientNet] rejected invalid weapon settings from the server");
+            return;
+        }
+        if (!SharesServerSettings)
+            _weaponBalance.Apply(Api.Cvars, values);
+        HasWeaponBalance = true;
     }
 
     // ---- end-of-match map / gametype vote ballot (S2C NetControl.MapVote) ----
@@ -1614,6 +1688,9 @@ public sealed partial class ClientNet : IDisposable
     private static readonly string[] ReplicatedCvars =
     {
         "cl_autoswitch",
+        "cl_weapon_switch_reload",
+        "cl_weaponimpulsemode",
+        "cl_weapon_switch_fallback_to_impulse",
         "cl_autoscreenshot",
         "cl_casings",
         "r_drawviewmodel",
@@ -1623,6 +1700,7 @@ public sealed partial class ClientNet : IDisposable
         "cl_handicap_damage_given",
         "cl_handicap_damage_taken",
         "cl_noantilag",
+        "cl_predict_kills",     // whether the server may send the health of enemies in view (sv_predict_kills)
         "cl_allow_uidtracking",
         "cl_allow_uid2name",
         "cl_spawn_near_teammate",
@@ -1799,6 +1877,8 @@ public sealed partial class ClientNet : IDisposable
         var localWeaponRings = VortexArena.Net.OwnerWeaponRings.Read(ref r);
         var localInventory = VortexArena.Net.OwnerInventory.Read(ref r);
         var localMoveCarry = VortexArena.Net.OwnerMoveCarry.Read(ref r);
+        _incomingWeapons.Read(ref r);
+        _incomingWeapons.SetInventory(localInventory);
 
         if (!r.BadRead && !stale)
         {
@@ -1809,14 +1889,14 @@ public sealed partial class ClientNet : IDisposable
             Health = health;
             Armor = armor;
             // A server mod may add weapons this client has never heard of; to it, such a one is no weapon.
-            ActiveWeaponId = activeWeaponId < Registry<Weapon>.Count ? activeWeaponId : -1;
+            _serverActiveWeaponId = activeWeaponId < Registry<Weapon>.Count ? activeWeaponId : -1;
             RespawnTimeStat = respawnTimeStat;
             OwnerPressedKeys = ownerPressedKeys;
             PunchAngle = punchAngle;
             PunchVector = punchVector;
             LocalSpeedMultiplier = localSpeedMultiplier;
             LocalWeaponRings = localWeaponRings;
-            LocalInventory = localInventory;
+            _serverInventory = localInventory;
             if (localMoveCarry != LocalMoveCarry)
             {
                 LocalMoveCarry = localMoveCarry;
@@ -2000,10 +2080,17 @@ public sealed partial class ClientNet : IDisposable
                 MoverCarryOffset = NVec3.Zero,
             };
             _serverAckedSeq = ackedSeq;
+            _reconciler.Pushes = Predictor?.Pushes;
+            _reconciler.Pushes?.OnServer(_incomingWeapons, ackedSeq, _inputBuffer.NextSeq - 1);
 
             // Reconcile immediately so prediction error is measured + smoothing armed the moment the ack lands.
             _reconciler.Reconcile(_serverState, _serverAckedSeq, _vars, serverTime, _previousPredictionAtAck);
         }
+        // The weapons have no view to smooth, so the hold above does not apply: they always follow the newest ack.
+        // After the brushes and the players' stand-ins moved, because the commands since the ack may run again.
+        if (Predictor is { } weapons)
+            using (VortexArena.Common.Diagnostics.Prof.Sample("cn.weapons"))
+                weapons.OnServerState(_incomingWeapons, ackedSeq, _inputBuffer);
 
         // Spawn/respawn settle-snap: a freshly spawned player teleports to its spawn point and FALLS to the floor.
         // The client predicts that whole fall in one replay (it lands instantly) while the server descends one tick
@@ -2079,6 +2166,16 @@ public sealed partial class ClientNet : IDisposable
         // (e.g. a fire viewmodel frame latched at the moment of death).
         if (LocalNetId != 0 && !entities.ContainsKey(LocalNetId))
             LocalState = null;
+
+        if (Predictor is { } predictor)
+        {
+            if (LocalState is { } own)
+                predictor.Hits.OnServer(ackedSeq, predictor.Shots.TimeOf(ackedSeq), own.HitTime, own.HitDamageDealtTotal,
+                    own.TypeHitTime, own.KillTime);
+            else
+                predictor.Hits.Clear();
+            predictor.Projectiles?.OnSnapshot(serverTime, ackedSeq, _inputBuffer.NextSeq - 1, LocalNetId, entities);
+        }
 
         HasEntitySnapshot = true;
         SnapshotRevision++;
@@ -2249,6 +2346,8 @@ public sealed partial class ClientNet : IDisposable
     private void HandleEventBundle(ref BitReader r)
     {
         int count = r.ReadUShort();
+        int shot = 0; // which of the player's own shots the following effects belong to (ShotTag)
+        bool ownFlash = false;
         for (int i = 0; i < count; i++)
         {
             int effectId = r.ReadUShort();
@@ -2258,15 +2357,39 @@ public sealed partial class ClientNet : IDisposable
                 return;
             if (effectId == AttachedDamageWire.EffectRecordId)
             {
-                if (Accepted && AttachedDamageWire.Read(body) is { } hit && hit.WeaponId < Weapons.Count)
+                if (Accepted && AttachedDamageWire.Read(body) is { } hit && hit.WeaponId < Weapons.Count
+                    && !AlreadyShown(shot, PredictedShotLedger.HitKey(hit.TargetId, hit.WeaponId), default))
                     AttachedDamageReceived?.Invoke(hit);
             }
+            else if (effectId == ShotTag.EffectRecordId)
+            {
+                (shot, ownFlash) = ShotTag.ReadEffectRecord(body);
+            }
             else if (effectId == EffectNetProtocol.ByNameSentinelId)
-                DecodeEffectByName(body);
+                DecodeEffectByName(body, shot, ownFlash);
             else
-                DecodeEffect(effectId, body);
+                DecodeEffect(effectId, body, shot, ownFlash);
         }
     }
+
+    private void HandleDamageNumbers(ref BitReader r)
+    {
+        int count = r.ReadUShort();
+        for (int i = 0; i < count; i++)
+        {
+            if (DamageNumberWire.Read(ref r) is not { } number)
+                return;
+            uint shot = ShotTag.Resolve(number.Shot, _inputBuffer.NextSeq - 1);
+            int predicted = shot != 0 && Predictor is { } weapons
+                ? weapons.Hits.Confirm(shot, weapons.Shots.TimeOf(shot), number.Target, number.Weapon) : 0;
+            DamageNumberReceived?.Invoke(number, predicted);
+        }
+    }
+
+    /// <summary>Whether the prediction of the player's own shots has already shown this (section 4.4 of the spec).</summary>
+    private bool AlreadyShown(int shot, long key, NVec3 at)
+        => shot != 0 && Predictor is { } weapons
+            && weapons.Covers(ShotTag.Resolve(shot, _inputBuffer.NextSeq - 1), ShotTag.IndexOf(shot), key, at);
 
     /// <summary>
     /// Decode an engine-fallback by-name effect record (the QC <c>Send_Effect_</c> →
@@ -2275,7 +2398,7 @@ public sealed partial class ClientNet : IDisposable
     /// is carried verbatim so the renderer can look it up in the effectinfo.txt catalog (DP's _particleeffectnum
     /// equivalent), exactly as the listen-server in-process mirror already does.
     /// </summary>
-    private void DecodeEffectByName(ReadOnlySpan<byte> body)
+    private void DecodeEffectByName(ReadOnlySpan<byte> body, int shot, bool ownFlash)
     {
         var br = new BitReader(body);
         string name = br.ReadString();
@@ -2297,8 +2420,11 @@ public sealed partial class ClientNet : IDisposable
         var flash = MuzzleFlashSource.Read(ref br, flags);
         if (br.BadRead || string.IsNullOrEmpty(name))
             return;
+        if (AlreadyShown(shot, PredictedShotLedger.EffectKey(null, name), origin))
+            return;
 
-        EffectReceived?.Invoke(new EffectEvent(null, name, origin, velocity, count, colorMin, colorMax, flash: flash));
+        EffectReceived?.Invoke(new EffectEvent(null, name, origin, velocity, count, colorMin, colorMax,
+            flash: flash, ownFlash: ownFlash));
     }
 
     /// <summary>
@@ -2307,7 +2433,7 @@ public sealed partial class ClientNet : IDisposable
     /// by the flags — velocity (3 floats), color-min triple, color-max triple, and (point effects only) a
     /// count byte. Trail effects carry no count.
     /// </summary>
-    private void DecodeEffect(int effectId, ReadOnlySpan<byte> body)
+    private void DecodeEffect(int effectId, ReadOnlySpan<byte> body, int shot, bool ownFlash)
     {
         Effect? effect = (effectId >= 0 && effectId < Effects.Count) ? Effects.ById(effectId) : null;
         var br = new BitReader(body);
@@ -2331,12 +2457,14 @@ public sealed partial class ClientNet : IDisposable
         var flash = MuzzleFlashSource.Read(ref br, flags);
         if (br.BadRead)
             return;
+        if (AlreadyShown(shot, PredictedShotLedger.EffectKey(effect, ""), origin))
+            return;
 
         ArcPath? path = (flags & ArcPathWire.Flag) != 0 && trail
             ? ArcPathWire.Read(ref br, origin, velocity) : null;
         bool firstPersonCasing = (flags & EffectNetProtocol.NetFirstPersonCasing) != 0;
         EffectReceived?.Invoke(new EffectEvent(effect, effect?.Name ?? "", origin, velocity, count,
-            colorMin, colorMax, firstPersonCasing, flash, path, (flags & EffectNetProtocol.NetOwnShot) != 0));
+            colorMin, colorMax, firstPersonCasing, flash, path, ownFlash, (flags & EffectNetProtocol.NetOwnShot) != 0));
     }
 
     // EFF_NET color components are quantized as rint(bound(0,16*c,255)); decode back to the [0,16) float range.
@@ -2362,6 +2490,13 @@ public sealed partial class ClientNet : IDisposable
             VortexArena.Net.SoundWire rec = VortexArena.Net.SoundWire.Read(ref r);
             if (r.BadRead)
                 return;
+            // Naming one of this player's own commands, a sound without a source is an impact and one with
+            // another source is that player's or thing's own voice, which is never predicted. One of the
+            // command's projectiles makes its own sounds, such as a bounce.
+            bool fromPlayer = rec.SourceNetId != 0 && rec.SourceNetId == LocalNetId;
+            if (rec.Shot != 0 && (rec.SourceNetId == 0 || fromPlayer || (ShotTag.IndexOf(rec.Shot) != 0 && !rec.Loop && !rec.Stop))
+                && AlreadyShown(rec.Shot, PredictedShotLedger.SoundKey(rec.Channel, fromPlayer), fromPlayer ? default : rec.Origin))
+                continue;
             SoundReceived?.Invoke(new SoundEvent(rec.Sample, rec.Origin, rec.Volume, rec.Attenuation,
                 rec.Channel, rec.SourceNetId, rec.Loop, rec.Stop, rec.Pitch));
         }
@@ -2488,6 +2623,9 @@ public sealed partial class ClientNet : IDisposable
         // Drop the per-player physics override this session may have installed — it's session state, and a
         // later session (or a local GameDemo) must not predict with a stale preset.
         MovementParameters.PredictionOverride = null;
+        // Same for the server's weapon settings: put this player's own values back.
+        if (_weaponBalance.Active && Api.Services is not null)
+            _weaponBalance.Restore(Api.Cvars);
         // The connection is over: the server's mod stops and everything about this connection's offer is forgotten.
         OwnedModLayer()?.EndServerSession();
         _modSession = false;

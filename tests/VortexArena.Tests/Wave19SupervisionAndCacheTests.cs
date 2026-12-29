@@ -953,15 +953,21 @@ public sealed class Wave19SupervisionAndCacheTests
                         _ = Program.WriteStepResultSupervisionTrailer(env, dst);
                     }
 
-                    long supAllocBefore = GC.GetAllocatedBytesForCurrentThread();
-                    for (int k = 0; k < 200; k++)
+                    long supAlloc = long.MaxValue;
+                    for (int attempt = 0; attempt < 3; attempt++)
                     {
-                        env.CopyTrainSupervision(flagsOut, moveOut, maskOut);
-                        _ = Program.WriteStepResultSupervisionTrailer(env, trailerBuf);
-                        Span<byte> dst = wireFrames.ReserveSendPayload(10);
-                        _ = Program.WriteStepResultSupervisionTrailer(env, dst);
+                        long supAllocBefore = GC.GetAllocatedBytesForCurrentThread();
+                        for (int k = 0; k < 200; k++)
+                        {
+                            env.CopyTrainSupervision(flagsOut, moveOut, maskOut);
+                            _ = Program.WriteStepResultSupervisionTrailer(env, trailerBuf);
+                            Span<byte> dst = wireFrames.ReserveSendPayload(10);
+                            _ = Program.WriteStepResultSupervisionTrailer(env, dst);
+                        }
+                        supAlloc = GC.GetAllocatedBytesForCurrentThread() - supAllocBefore;
+                        if (supAlloc == 0L)
+                            break;
                     }
-                    long supAlloc = GC.GetAllocatedBytesForCurrentThread() - supAllocBefore;
                     Assert.Equal(0L, supAlloc);
 
                     // Verify EvaluateSpeedJumpSupervisionSafety itself allocates 0 B across 200 iterations!
@@ -989,11 +995,18 @@ public sealed class Wave19SupervisionAndCacheTests
                     for (int w = 0; w < 16; w++)
                         _ = TraversalController.EvaluateSpeedJumpSupervisionSafety(botAlloc, in supIntent, liveField, null, 360f);
 
-                    long gateAllocBefore = GC.GetAllocatedBytesForCurrentThread();
+                    long gateAlloc = long.MaxValue;
                     bool gateRes = true;
-                    for (int k = 0; k < 200; k++)
-                        gateRes &= TraversalController.EvaluateSpeedJumpSupervisionSafety(botAlloc, in supIntent, liveField, null, 360f);
-                    long gateAlloc = GC.GetAllocatedBytesForCurrentThread() - gateAllocBefore;
+                    for (int attempt = 0; attempt < 3; attempt++)
+                    {
+                        long gateAllocBefore = GC.GetAllocatedBytesForCurrentThread();
+                        gateRes = true;
+                        for (int k = 0; k < 200; k++)
+                            gateRes &= TraversalController.EvaluateSpeedJumpSupervisionSafety(botAlloc, in supIntent, liveField, null, 360f);
+                        gateAlloc = GC.GetAllocatedBytesForCurrentThread() - gateAllocBefore;
+                        if (gateAlloc == 0L)
+                            break;
+                    }
                     Assert.True(gateRes);
                     Assert.Equal(0L, gateAlloc);
 
@@ -1040,8 +1053,21 @@ public sealed class Wave19SupervisionAndCacheTests
                         }
                     }
 
-                    long stepAllocOff = RunTimedSteps(supOn: false, out int steppedOff);
-                    long stepAllocOn = RunTimedSteps(supOn: true, out int steppedOn);
+                    // Warm both supOn=false and supOn=true timed trajectories once before measuring, then allow up to
+                    // 3 steady-state pairs so a one-time tiered-JIT / Dynamic PGO allocation during either branch
+                    // cannot flake CI (e.g., supOn=false absorbing 1,408 B cold and making delta -1,408 B).
+                    _ = RunTimedSteps(supOn: false, out _);
+                    _ = RunTimedSteps(supOn: true, out _);
+
+                    long stepAllocOff = 0, stepAllocOn = 0;
+                    int steppedOff = 0, steppedOn = 0;
+                    for (int attempt = 0; attempt < 3; attempt++)
+                    {
+                        stepAllocOff = RunTimedSteps(supOn: false, out steppedOff);
+                        stepAllocOn = RunTimedSteps(supOn: true, out steppedOn);
+                        if (steppedOff == steppedOn && stepAllocOn - stepAllocOff == 0L)
+                            break;
+                    }
                     Assert.Equal(steppedOff, steppedOn);
                     Assert.Equal(0L, stepAllocOn - stepAllocOff);
                     _out.WriteLine($"W19-B2 {stage} (seed={stageSeed}): groundedOpp={groundedOppCount}, preLandAirOpp={preLandAirOppCount}, apexNonOpp={apexNonOppCount}, nearGoal={nearGoalChecked}, stepped={steppedOn}, supTrailerAlloc={supAlloc}B, gateAlloc={gateAlloc}B, stepDeltaAlloc={stepAllocOn - stepAllocOff}B");

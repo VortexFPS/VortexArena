@@ -3210,8 +3210,7 @@ public sealed partial class NetGame : Node3D
     /// living bot, so the capture camera experiences real gameplay — map traversal, combat, and first-person
     /// gunplay via the follow-cam (<see cref="UpdateCamera"/>) + the spectated viewmodel — instead of idling
     /// at a spawn point. Host-side twin of the manual <c>spectate</c> client command (same ClientManager
-    /// calls). Re-glues after the spectatee dies (the per-tick glue drops a follower whose target died or
-    /// re-observed — ClientManager's SpectateCopy gate) or leaves; if the host somehow joined the match (a
+    /// calls). Picks another living bot after the watched bot dies or leaves. If the host joined the match (a
     /// stray +jump), it is pulled back to observer — bench mode owns the camera by design. Runs inside the
     /// _Process sim-gate span, so the server-state mutations are safe under sv_threaded too.
     /// </summary>
@@ -3235,13 +3234,11 @@ public sealed partial class NetGame : Node3D
             clients.PutObserverInServer(host);
             return;
         }
-        if (host.Spectatee is not null)
+        if (host.Spectatee is { IsDead: false, IsObserver: false })
             return; // glued — SpectateCopy tracks the bot each tick
         foreach (var p in clients.Players)
         {
-            // First living bot in roster order = a deterministic pick for captures. After a spectatee death
-            // (which drops the follower to free-fly) this re-attaches — usually to the same bot once its
-            // forced respawn lands, else to the next living one.
+            // Only benchmark captures automatically switch away from a dead bot.
             if (p.IsBot && !p.IsObserver && !p.IsDead)
             {
                 clients.Spectate(host, p);
@@ -4562,7 +4559,8 @@ public sealed partial class NetGame : Node3D
         // ALSO hidden at intermission: QC FixIntermissionClient sets each weapon entity's effects = EF_NODRAW so the
         // viewmodel disappears once the match ends and the scoreboard takes over.
         int drawViewModel = (int)CvarOr(ClientViewCvars ?? MenuState.Cvars, "r_drawviewmodel", 1f);
-        bool hidden = !VortexArena.Engine.Rendering.PostProcessFxMath.ShouldDrawViewModel(drawViewModel, CameraDetachedFromEye)
+        bool hidden = !VortexArena.Engine.Rendering.PostProcessFxMath.ShouldDrawViewModel(drawViewModel, CameraDetachedFromEye,
+                freeObserver: IsLocalObserving && !ReplayAtPlayersEye)
             || id < 0 || id >= VortexArena.Common.Gameplay.Weapons.Count
             || _client.Health <= 0 || _client.MatchIntermission;
 
@@ -7443,7 +7441,7 @@ public sealed partial class NetGame : Node3D
             && (_client.Health > 0 || MenuState.Cvars.GetFloat("cl_unpress_zoom_on_death") == 0f);
         VortexArena.Common.Gameplay.Weapon? activeWep =
             _client.ActiveWeaponId >= 0 ? VortexArena.Common.Gameplay.Weapons.ById(_client.ActiveWeaponId) : null;
-        bool weaponZoom = activeWep is not null && activeWep.ZoomOnSecondary && BindTable.Attack2Held;
+        bool weaponZoom = !IsSpectating && activeWep is not null && activeWep.ZoomOnSecondary && BindTable.Attack2Held;
         _view.ZoomHeld = zoomActive && (BindTable.ZoomHeld || weaponZoom);
 
         _view.CameraMode = !IsLocalObserving && _cvChaseActive != 0f
@@ -10900,7 +10898,7 @@ public sealed partial class NetGame : Node3D
             // best/by-id) — NOT drop (17) or reload (20) — and only when the switch could actually succeed
             // (SwitchCouldSucceedNow, playtest #31): Base plays NO animation on a denied switch, just the
             // "weapons/unavailable" sound. Auto-recovers if the server still denies (pure-client fallback).
-            if (IsWeaponSwitchImpulse(imp) && SwitchCouldSucceedNow(imp) && !HagarChargingOrHeldSecondary()
+            if (!IsSpectating && IsWeaponSwitchImpulse(imp) && SwitchCouldSucceedNow(imp) && !HagarChargingOrHeldSecondary()
                 && _viewModel is not null && GodotObject.IsInstanceValid(_viewModel))
                 _viewModel.PlayHolster();
             return;
@@ -17462,8 +17460,10 @@ public sealed partial class NetGame : Node3D
         bool serverWeaponBusy = _client?.LocalState is { WepPhase: 1 or 2 };
         bool preMatchFrozen = _client is { HasMatchState: true, MatchWarmup: false }
             && _client.LatestServerTime < _client.MatchStartTime;
-        if (_switchDropLeft >= 0f || _switchRaiseLeft >= 0f || serverWeaponBusy || preMatchFrozen)
+        // Spectator controls still need the button edges, but must never fire the watched weapon.
+        if (IsSpectating || _switchDropLeft >= 0f || _switchRaiseLeft >= 0f || serverWeaponBusy || preMatchFrozen)
         {
+            if (IsSpectating) _burstFlashesLeft = 0;
             _orbFlashes.Cancel();
             bool a2Drop = BindTable.Attack2Held;
             if (a2Drop && !_attack2Held)
@@ -18188,11 +18188,6 @@ public sealed partial class NetGame : Node3D
             _view.CameraMode = CvarOr(ClientViewCvars, "chase_active", 0f) != 0f
                 ? Client.FirstPersonView.ChaseMode.Chase
                 : Client.FirstPersonView.ChaseMode.None;
-            // The camera sits inside the followed player in first person — hide that body exactly like one's
-            // own (which never even reaches the client's entity stream; the spectatee does). Chase shows it.
-            _render?.SetViewedFirstPerson(
-                _client.ActiveViewLocation is null && _view.CameraMode == Client.FirstPersonView.ChaseMode.None
-                    ? _client.SpectatingNetId : 0, _cvExteriorModel);
             if (_client.NoLerp)
                 _specAngForId = 0; // Re-seed the angle smoother when interpolation is re-enabled.
             NVec3 viewAngles = _client.NoLerp ? specAng : SmoothSpectateAngles(specAng, dtSim);
@@ -18210,8 +18205,9 @@ public sealed partial class NetGame : Node3D
             }
             // The followed player's own motion moves the view as it does theirs (jump, landing, bob); at rest for a
             // corpse and in third person.
-            bool specAlive = _client.TryGetViewedState(_client.SpectatingNetId, out var specState)
-                && (specState.Flags & NetEntityFlags.Dead) == 0 && !_client.MatchIntermission;
+            bool hasSpecState = _client.TryGetViewedState(_client.SpectatingNetId, out var specState);
+            bool specDead = hasSpecState && (specState.Flags & NetEntityFlags.Dead) != 0;
+            bool specAlive = hasSpecState && !specDead && !_client.MatchIntermission;
             var (viewVel, viewGround) = _spectateViewSmoother.FirstPersonMotion(specAlive,
                 firstPerson: _view.CameraMode == Client.FirstPersonView.ChaseMode.None);
             var sst = new Client.FirstPersonView.ViewState
@@ -18223,11 +18219,15 @@ public sealed partial class NetGame : Node3D
                 // See what the spectated player sees — through a smoother: a bot only re-aims every AI think
                 // and a human's angles arrive at the tick rate, so the raw follow angles pan in visible steps.
                 ViewAnglesQuake = viewAngles,
-                IsDead = false,              // following a live player — no death-cam pullback
+                IsDead = specDead && !_client.MatchIntermission,
                 EyeHeightZ = SmoothEyeHeight(_client.SpectatingNetId,
                     PlayerPhysics.ViewOfsFor(FollowedPlayerCrouched).Z, dt),
             };
             _view.UpdateView(_camera, sst, dt);
+            // Event chase can pull back on death even with chase_active off.
+            _render?.SetViewedFirstPerson(
+                _client.ActiveViewLocation is null && !_view.ChaseActive && _view.CameraMode == Client.FirstPersonView.ChaseMode.None
+                    ? _client.SpectatingNetId : 0, _cvExteriorModel);
             _viewSeen = true;
             return;
         }

@@ -126,6 +126,40 @@ public class KillerCameraTests
     }
 
     [Fact]
+    public void TrackingEasesOffWithTheOutlineThenHoldsUntilSightReturns()
+    {
+        var camera = new KillerCamera { HighlightSeconds = 10f };
+        camera.Begin(3, Vector3.Zero);
+        Run(camera, 1f, Vector3.UnitX * 500f, true);
+        var side = Vector3.UnitY * 500f;
+        Run(camera, 1.8f, Vector3.UnitX * 500f, false);
+        camera.Update(Frame, Vector3.Zero, side, false);
+        Assert.InRange(camera.Angles.Y, 0.1f, 1.5f); // full tracking would turn about ten degrees
+        Run(camera, 0.3f, side, false);
+        Assert.Equal(0f, camera.Highlight);
+        Vector3 held = camera.Angles;
+        Run(camera, 1f, -side, false);
+        Assert.Equal(held, camera.Angles);
+        Run(camera, 1f, -side, true);
+        Assert.True(Degrees(Forward(camera), -side) < 1f);
+    }
+
+    [Theory]
+    [InlineData(0f)]
+    [InlineData(1f)]
+    public void WithNoOutlineOnlyVisibleKillersAreTracked(float duration)
+    {
+        var camera = new KillerCamera { HighlightSeconds = duration };
+        camera.Begin(3, Vector3.Zero);
+        Run(camera, 1.1f, Vector3.UnitX * 500f, true);
+        Run(camera, 1f, Vector3.UnitY * 500f, false);
+        Assert.Equal(Vector3.Zero, camera.Angles);
+        Run(camera, 1f, Vector3.UnitY * 500f, true);
+        Assert.True(Degrees(Forward(camera), Vector3.UnitY) < 1f);
+        Assert.Equal(0f, camera.Highlight);
+    }
+
+    [Fact]
     public void AKillerHiddenFromTheStartIsLitForAMoment()
     {
         var camera = new KillerCamera();

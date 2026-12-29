@@ -24,6 +24,7 @@ public enum InputButtons
                        // sets it even while ordinary input is suppressed (movement keys are zeroed while typing,
                        // but the typing FLAG itself must still reach the server).
     Drag = 1 << 8,     // PHYS_INPUT_BUTTON_DRAG (+button8).
+    SpectatePrevious = 1 << 9, // camera_follow prev, including from free flight where the wheel changes speed
 }
 
 /// <summary>

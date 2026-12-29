@@ -51,6 +51,15 @@ public sealed class XonoticParityFeaturesTests : IDisposable
     }
 
     [Theory]
+    [InlineData(1, false)]
+    [InlineData(2, false)]
+    [InlineData(2, true)]
+    public void FreeFlightNeverShowsACopiedWeapon(int mode, bool chaseActive)
+    {
+        Assert.False(PostProcessFxMath.ShouldDrawViewModel(mode, chaseActive, freeObserver: true));
+    }
+
+    [Theory]
     [InlineData(1.0f, 1.0f)]
     [InlineData(0.1f, 0.25f)]
     [InlineData(5.0f, 2.0f)]

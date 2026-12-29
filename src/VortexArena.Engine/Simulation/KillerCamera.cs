@@ -94,13 +94,18 @@ public sealed class KillerCamera
 
         if (killer is not { } target)
             return;
+        // A visible killer can still be followed after the outline timer ends. Behind
+        // cover, ease off with the actual outline and hold the last angle once it goes dark.
+        float tracking = inSight ? 1f : Highlight;
+        if (tracking <= 0.001f)
+            return;
         Vector3 wanted = target - from;
         float length = wanted.Length();
         if (!(length > 1f) || !float.IsFinite(length))
             return;
         float ease = Math.Clamp(middle / EaseInSeconds, 0f, 1f);
         ease = ease * ease * (3f - 2f * ease);
-        Turn(wanted / length, 1f - MathF.Exp(-FollowRate * ease * dt));
+        Turn(wanted / length, 1f - MathF.Exp(-FollowRate * ease * tracking * dt));
     }
 
     private void Turn(Vector3 wanted, float share)

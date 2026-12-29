@@ -74,7 +74,8 @@ public sealed partial class NetGame
             if (!_client.SampleRemote(_killerCam.KillerId, _client.PlayerRenderTime, out NVec3 origin, out _))
                 origin = state.Origin;
             killer = origin + new NVec3(0f, 0f, 16f);
-            if (_killerCam.Highlighting && _camera is not null && Api.Services is not null)
+            // Tracking still needs the same sight test when the outline is disabled or has expired.
+            if (_camera is not null && Api.Services is not null)
             {
                 NVec3 eye = Coords.ToQuake(_camera.GlobalPosition);
                 inSight = Clear(eye, origin + new NVec3(0f, 0f, 32f)) || Clear(eye, origin);

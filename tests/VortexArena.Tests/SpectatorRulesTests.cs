@@ -60,6 +60,42 @@ public class SpectatorRulesTests
     }
 
     [Fact]
+    public void PreviousWrapsAndSkipsDeadPlayersObserversAndOpponents()
+    {
+        var spec = NewPlayer(Teams.Red);
+        var first = NewPlayer(Teams.Red);
+        var last = NewPlayer(Teams.Red);
+        var dead = NewPlayer(Teams.Red);
+        dead.DeadState = DeadFlag.Dead;
+        var observer = NewPlayer(Teams.Red);
+        observer.IsObserver = true;
+        Player[] players = [spec, first, last, dead, observer, NewPlayer(Teams.Blue)];
+        Player? Previous(Player? current) => SpectatorRules.CycleSpectatee(spec, players, current, true,
+            SpectatorRules.SpectateTeammatesOnly, teamGame: true, forward: false, skipObservers: true);
+        Assert.Same(last, Previous(first));
+        Assert.Same(first, Previous(last));
+        Assert.Same(last, Previous(null));
+        Assert.Same(last, SpectatorRules.CycleSpectatee(spec, [first, last], null, false,
+            SpectatorRules.SpectateAnyone, teamGame: false, forward: false));
+    }
+
+    [Theory]
+    [InlineData(10, 1)]
+    [InlineData(12, -1)]
+    [InlineData(15, 1)]
+    [InlineData(16, -1)]
+    [InlineData(18, 1)]
+    [InlineData(19, -1)]
+    [InlineData(200, 1)]
+    [InlineData(209, 1)]
+    [InlineData(220, -1)]
+    [InlineData(229, -1)]
+    [InlineData(11, 0)]
+    [InlineData(230, 0)]
+    public void WheelImpulseDirection(int impulse, int expected)
+        => Assert.Equal(expected, SpectatorRules.FollowStep(impulse));
+
+    [Fact]
     public void ClanArena_NoFriendlyFireOrSelfDamage()
     {
         Api.Services = new EngineServices(new CollisionWorld());

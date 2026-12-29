@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "source": "VortexFPS/VortexMaps",
-  "release": "maps-2026.08",
+  "release": "maps-2026.12.4",
   "backend": "split-pack",
   "provenance": {
     "source": "VortexFPS/VortexMaps",
@@ -47,220 +47,220 @@
   },
   "packs": {
     "_hudsetup": {
-      "size": 716626,
-      "sha256": "6aa2fc9228aec401b89d33f7db4c1edb7cf8c483cb000a554f382700ac8067a7",
+      "size": 720390,
+      "sha256": "e6f6c0f90897866ea44007a028d22feec4a4855210865b52605c98a9224d8b45",
       "urls": [
-        "https://github.com/VortexFPS/VortexMaps/releases/download/maps-2026.08/_hudsetup.pk3"
+        "https://github.com/VortexFPS/VortexMaps/releases/download/maps-2026.12.4/_hudsetup.pk3"
       ]
     },
     "afterslime": {
-      "size": 6493594,
-      "sha256": "168cf2fa3627240f136a2379934b7c1641b06e27af5e0dc75679b244e6b63593",
+      "size": 6522206,
+      "sha256": "3eceed0609e47c1547c893904c4c44519a120d6d965ffba0723bb894d8678b93",
       "urls": [
-        "https://github.com/VortexFPS/VortexMaps/releases/download/maps-2026.08/afterslime.pk3"
+        "https://github.com/VortexFPS/VortexMaps/releases/download/maps-2026.12.4/afterslime.pk3"
       ]
     },
     "atelier": {
-      "size": 4121704,
-      "sha256": "9cb3e838da43b2e578dbdf42337b8cfb3c4dd957a45a1152bf09f691941b00e2",
+      "size": 4125602,
+      "sha256": "3f2f173d454215abfb752dabffb04d4fc78d695d36bd6d2c70a87ceef7299343",
       "urls": [
-        "https://github.com/VortexFPS/VortexMaps/releases/download/maps-2026.08/atelier.pk3"
+        "https://github.com/VortexFPS/VortexMaps/releases/download/maps-2026.12.4/atelier.pk3"
       ]
     },
     "boil": {
-      "size": 2653287,
-      "sha256": "812135a1541b5aa7daebe5963114d1555bfc41e77677b6e887192908b4dd9faf",
+      "size": 2678665,
+      "sha256": "613fa31299e0fcbd83ebdf2a3e61a14c8d2b4c9d8389b27dd582ee515e4b45bf",
       "urls": [
-        "https://github.com/VortexFPS/VortexMaps/releases/download/maps-2026.08/boil.pk3"
+        "https://github.com/VortexFPS/VortexMaps/releases/download/maps-2026.12.4/boil.pk3"
       ]
     },
     "bromine": {
-      "size": 4803108,
-      "sha256": "c20bf6099ec06586c37a2dd80cc8ff24a8933599c2d078c5fba85f1903b7daff",
+      "size": 4832600,
+      "sha256": "b6fe8a6fb5c7d87153fccb586e72f54bfd58addee4767f151146bbf231fa38ea",
       "urls": [
-        "https://github.com/VortexFPS/VortexMaps/releases/download/maps-2026.08/bromine.pk3"
+        "https://github.com/VortexFPS/VortexMaps/releases/download/maps-2026.12.4/bromine.pk3"
       ]
     },
     "catharsis": {
-      "size": 19736746,
-      "sha256": "1d6798e94772eae585f2a6230f5dfbb6be381c5ddf854247a284bfcbbc3d76f6",
+      "size": 19756786,
+      "sha256": "d2f0bc0bbb18bca591e6bd74a48936f9813e7df30030b5c20695fd199eef8bca",
       "urls": [
-        "https://github.com/VortexFPS/VortexMaps/releases/download/maps-2026.08/catharsis.pk3"
+        "https://github.com/VortexFPS/VortexMaps/releases/download/maps-2026.12.4/catharsis.pk3"
       ]
     },
     "courtfun": {
-      "size": 6059681,
-      "sha256": "e23fed73330122145c3aaa471d0f2123dd8c482e4c2ea28189c27584086aa321",
+      "size": 6113931,
+      "sha256": "fbf7c73c1e6487dd6cac70a565e1ee65b1e043cdd6ef88f7463ec575c11a6756",
       "urls": [
-        "https://github.com/VortexFPS/VortexMaps/releases/download/maps-2026.08/courtfun.pk3"
+        "https://github.com/VortexFPS/VortexMaps/releases/download/maps-2026.12.4/courtfun.pk3"
       ]
     },
     "dance": {
-      "size": 6168765,
-      "sha256": "893892bd2e15ef8683fd5edfb4ef317ca9b457a516c09b643d964ef066ae3855",
+      "size": 6225715,
+      "sha256": "be680a094ac82ef9054e773133328c3152122731729a9de0b10b6e113bf63624",
       "urls": [
-        "https://github.com/VortexFPS/VortexMaps/releases/download/maps-2026.08/dance.pk3"
+        "https://github.com/VortexFPS/VortexMaps/releases/download/maps-2026.12.4/dance.pk3"
       ]
     },
     "darkzone": {
-      "size": 3043295,
-      "sha256": "68395e6a1a3019dd22a59dd19a7cbd5f117b92c8cda856d83c6ef138d351e2fe",
+      "size": 3062584,
+      "sha256": "846395c65563396c1962150c46e865e491a5e8176b858bd7de49cbe39a024bc9",
       "urls": [
-        "https://github.com/VortexFPS/VortexMaps/releases/download/maps-2026.08/darkzone.pk3"
+        "https://github.com/VortexFPS/VortexMaps/releases/download/maps-2026.12.4/darkzone.pk3"
       ]
     },
     "erbium": {
-      "size": 20186865,
-      "sha256": "42cd80d719b4ef3b3a2bdde8167472404f02912d0eccc67bcd96c2e333df96fa",
+      "size": 19915590,
+      "sha256": "a9cae525fdcec369c1aeb3bfcfd993d11c82e13047fa5b06351bd006c28da4c4",
       "urls": [
-        "https://github.com/VortexFPS/VortexMaps/releases/download/maps-2026.08/erbium.pk3"
+        "https://github.com/VortexFPS/VortexMaps/releases/download/maps-2026.12.4/erbium.pk3"
       ]
     },
     "finalrage": {
-      "size": 3559446,
-      "sha256": "5c85201f36611dc55868720848667c46104ba396332f711a8ea668373e70bd60",
+      "size": 3567735,
+      "sha256": "cb41c6af0c4e81ea3dd522b6c986a7c6bf8d6e40dcce624b15cad9acc598294a",
       "urls": [
-        "https://github.com/VortexFPS/VortexMaps/releases/download/maps-2026.08/finalrage.pk3"
+        "https://github.com/VortexFPS/VortexMaps/releases/download/maps-2026.12.4/finalrage.pk3"
       ]
     },
     "fuse": {
-      "size": 3164578,
-      "sha256": "484c16e859cafa9e60f3d65a4048dfe9acace8e560f02c48414d4e2302b719b7",
+      "size": 3124956,
+      "sha256": "969cd0fd1b0475fe4c968c5f747f9791a172ab09749f56194d7d5dd59d8c3d76",
       "urls": [
-        "https://github.com/VortexFPS/VortexMaps/releases/download/maps-2026.08/fuse.pk3"
+        "https://github.com/VortexFPS/VortexMaps/releases/download/maps-2026.12.4/fuse.pk3"
       ]
     },
     "geoplanetary": {
-      "size": 6518483,
-      "sha256": "e3d2d92144d59f8c6345642dd63487d17871f3555bee82f0b12ed98c03e79d67",
+      "size": 6576834,
+      "sha256": "d935b30a79fd8eaf0725fc94fd35ec5197c7250ad593bf94de6a25de02164c75",
       "urls": [
-        "https://github.com/VortexFPS/VortexMaps/releases/download/maps-2026.08/geoplanetary.pk3"
+        "https://github.com/VortexFPS/VortexMaps/releases/download/maps-2026.12.4/geoplanetary.pk3"
       ]
     },
     "glowplant": {
-      "size": 4784390,
-      "sha256": "924cae31fe3fea506e99c6ae6dadab46b04cf2036fcba17e9639be4b4e9f932f",
+      "size": 4747009,
+      "sha256": "f18e95505939eb8d47d36dfd3321c06498110743dee673377ae4cfced02a6bf9",
       "urls": [
-        "https://github.com/VortexFPS/VortexMaps/releases/download/maps-2026.08/glowplant.pk3"
+        "https://github.com/VortexFPS/VortexMaps/releases/download/maps-2026.12.4/glowplant.pk3"
       ]
     },
     "go": {
-      "size": 4848834,
-      "sha256": "6dc0639556d82f721b97c6f92c8019ddd047ef4e54b9fbfaa880ae9c80f20835",
+      "size": 4867345,
+      "sha256": "bd0ca2e6f703907d1f4cfaee86de465ad80f9957cb4570b98bc896b66203c077",
       "urls": [
-        "https://github.com/VortexFPS/VortexMaps/releases/download/maps-2026.08/go.pk3"
+        "https://github.com/VortexFPS/VortexMaps/releases/download/maps-2026.12.4/go.pk3"
       ]
     },
     "implosion": {
-      "size": 10666213,
-      "sha256": "33ee6363ae88262fd13b36731c0dea6de74e0032cc984b58ca2795f69a9feb0e",
+      "size": 10684503,
+      "sha256": "c7484bbd1d6c6cb58120ac958c1b88b471685b3e411023e2128d0d7a3445fab6",
       "urls": [
-        "https://github.com/VortexFPS/VortexMaps/releases/download/maps-2026.08/implosion.pk3"
+        "https://github.com/VortexFPS/VortexMaps/releases/download/maps-2026.12.4/implosion.pk3"
       ]
     },
     "leave_em_behind": {
-      "size": 1503152,
-      "sha256": "31300fcbef4470afd81497665831095755808b0579d7cbd357f3677761a75ff9",
+      "size": 1509962,
+      "sha256": "c36e6f909dbc149cbb2fe0dd08814eceb359752578cd45567aeb6c4be402a1c9",
       "urls": [
-        "https://github.com/VortexFPS/VortexMaps/releases/download/maps-2026.08/leave_em_behind.pk3"
+        "https://github.com/VortexFPS/VortexMaps/releases/download/maps-2026.12.4/leave_em_behind.pk3"
       ]
     },
     "nexballarena": {
-      "size": 791570,
-      "sha256": "44128c64cd680504e2013cb55a081c1f3fe4b26e6b2d86e07f4212b5412da56a",
+      "size": 790766,
+      "sha256": "01728eb44dc1f661d17266691645d9be58f982a3238a22cac83f015103f4154d",
       "urls": [
-        "https://github.com/VortexFPS/VortexMaps/releases/download/maps-2026.08/nexballarena.pk3"
+        "https://github.com/VortexFPS/VortexMaps/releases/download/maps-2026.12.4/nexballarena.pk3"
       ]
     },
     "opium": {
-      "size": 1947676,
-      "sha256": "b3db9b10b28d251bfd55b761f12354911d1dd9c2886edb23746be018df28e796",
+      "size": 1961671,
+      "sha256": "21877370e260e600f9cc52b80b0a83d1afeeead0467effdd5f40869dccc95542",
       "urls": [
-        "https://github.com/VortexFPS/VortexMaps/releases/download/maps-2026.08/opium.pk3"
+        "https://github.com/VortexFPS/VortexMaps/releases/download/maps-2026.12.4/opium.pk3"
       ]
     },
     "runningman": {
-      "size": 2865849,
-      "sha256": "606e5bdc5e9da3bb173183634feb0aa2a3f76740b505847a521e556f6be31664",
+      "size": 2882278,
+      "sha256": "654b4327fa800a93b63f1312d1c12029e5cd95e0b36d2e9c714db03a568ab38b",
       "urls": [
-        "https://github.com/VortexFPS/VortexMaps/releases/download/maps-2026.08/runningman.pk3"
+        "https://github.com/VortexFPS/VortexMaps/releases/download/maps-2026.12.4/runningman.pk3"
       ]
     },
     "runningmanctf": {
-      "size": 6138659,
-      "sha256": "b247d3a0533b69813414f8f14f3b58ae0c96309837c59fb691dfac1c190a6fda",
+      "size": 6129830,
+      "sha256": "d39cec82d218853bca22eeada8580ab6b46c1f787e781d52bc240cefb5d4de57",
       "urls": [
-        "https://github.com/VortexFPS/VortexMaps/releases/download/maps-2026.08/runningmanctf.pk3"
+        "https://github.com/VortexFPS/VortexMaps/releases/download/maps-2026.12.4/runningmanctf.pk3"
       ]
     },
     "shared": {
-      "size": 513633528,
-      "sha256": "ff3f5f60e76226cc147b47cac3b5a107650de3da0a1368ee7e356ff4c98b9b97",
+      "size": 505102442,
+      "sha256": "c5a5559a537b96ed9c3b823f2cca2e1fa0e07fe0cb11957014e45ff57a106bd8",
       "urls": [
-        "https://github.com/VortexFPS/VortexMaps/releases/download/maps-2026.08/shared-2026.08.pk3"
+        "https://github.com/VortexFPS/VortexMaps/releases/download/maps-2026.12.4/shared-2026.12.4.pk3"
       ]
     },
     "silentsiege": {
-      "size": 4120991,
-      "sha256": "1dc2af5df859d03c80fc9289b7cc2ac7a1b9d0cd97117a7ace3428df2c6e98c7",
+      "size": 4161642,
+      "sha256": "18c2c2b40959b3fbcb3efd2307e5ddd411e60faf5af5a69e7d98060f668b6c5a",
       "urls": [
-        "https://github.com/VortexFPS/VortexMaps/releases/download/maps-2026.08/silentsiege.pk3"
+        "https://github.com/VortexFPS/VortexMaps/releases/download/maps-2026.12.4/silentsiege.pk3"
       ]
     },
     "solarium": {
-      "size": 6345023,
-      "sha256": "0fdf039a11b8de2cb44763a2ccebe7543a86dccf6919a505951d30f431e57f8c",
+      "size": 6329280,
+      "sha256": "9fecad56d42c8a124740fd642f09a7bf7867352ce25276e679297127573a2298",
       "urls": [
-        "https://github.com/VortexFPS/VortexMaps/releases/download/maps-2026.08/solarium.pk3"
+        "https://github.com/VortexFPS/VortexMaps/releases/download/maps-2026.12.4/solarium.pk3"
       ]
     },
     "space-elevator": {
-      "size": 4999331,
-      "sha256": "e9ce3a88fc37c85faadc45dc006bffede374053190ad26c6d298986098dd2143",
+      "size": 5008768,
+      "sha256": "3958b032e27fa33808093ac267653ed63e4851d53cac7343887629c3b02f46fa",
       "urls": [
-        "https://github.com/VortexFPS/VortexMaps/releases/download/maps-2026.08/space-elevator.pk3"
+        "https://github.com/VortexFPS/VortexMaps/releases/download/maps-2026.12.4/space-elevator.pk3"
       ]
     },
     "stormkeep": {
-      "size": 10819667,
-      "sha256": "8d08dc53313b34c32ce669f38e630d264a0cc0698ef703235f759d6b9d6f7dd2",
+      "size": 10751135,
+      "sha256": "4d6a48fd06954245e2b566e351f36ec2fabe5e2de6a3f2abf5283b8d368b4a9f",
       "urls": [
-        "https://github.com/VortexFPS/VortexMaps/releases/download/maps-2026.08/stormkeep.pk3"
+        "https://github.com/VortexFPS/VortexMaps/releases/download/maps-2026.12.4/stormkeep.pk3"
       ]
     },
     "techassault": {
-      "size": 4467600,
-      "sha256": "1b9c66a36717d81885c5180d5ca46fd4896b9d9c610c9d6992b8d0fb548549b3",
+      "size": 4542437,
+      "sha256": "b1646e177c1f3ada41645791e60dbb3ec45d6b83c0ba282b1605c113e6fb7ec0",
       "urls": [
-        "https://github.com/VortexFPS/VortexMaps/releases/download/maps-2026.08/techassault.pk3"
+        "https://github.com/VortexFPS/VortexMaps/releases/download/maps-2026.12.4/techassault.pk3"
       ]
     },
     "trident": {
-      "size": 2237520,
-      "sha256": "9881c78535f37b3c918336f4789d097f36ea2207a506fd067e0eea2175392a1e",
+      "size": 2272960,
+      "sha256": "97ae56d3c48d6f2a0f93e598fc14556499b1703751f35d1e6ac01d3d6812f89a",
       "urls": [
-        "https://github.com/VortexFPS/VortexMaps/releases/download/maps-2026.08/trident.pk3"
+        "https://github.com/VortexFPS/VortexMaps/releases/download/maps-2026.12.4/trident.pk3"
       ]
     },
     "vorix": {
-      "size": 7395488,
-      "sha256": "37f476cda8c06d9e07147b6b122b2d67caf458526e2dc7660486f3db259bc837",
+      "size": 7355276,
+      "sha256": "68b60a85bde6e8fd9a2f5321aa779df2bdc0ed16c983c4efa4ac4fa6d8acdb16",
       "urls": [
-        "https://github.com/VortexFPS/VortexMaps/releases/download/maps-2026.08/vorix.pk3"
+        "https://github.com/VortexFPS/VortexMaps/releases/download/maps-2026.12.4/vorix.pk3"
       ]
     },
     "warfare": {
-      "size": 3772510,
-      "sha256": "2f256bae24df113eb5383c1c395810d1d6554014fc6907b7036bce8a6df1908a",
+      "size": 3748441,
+      "sha256": "f4ecb65635294c24244f5c423f7ad524a9eb2528dd07928230aa2b5747184d6c",
       "urls": [
-        "https://github.com/VortexFPS/VortexMaps/releases/download/maps-2026.08/warfare.pk3"
+        "https://github.com/VortexFPS/VortexMaps/releases/download/maps-2026.12.4/warfare.pk3"
       ]
     },
     "xoylent": {
-      "size": 20140845,
-      "sha256": "6fbd75507a6721af429a17ebf65cdfa1baa4969dedf40b4f270a11ab51e3e0fe",
+      "size": 19751846,
+      "sha256": "0ac1834bbfdbfe1155a705c3f27f4025f64bfaecda288177cbcf17fa55a0c226",
       "urls": [
-        "https://github.com/VortexFPS/VortexMaps/releases/download/maps-2026.08/xoylent.pk3"
+        "https://github.com/VortexFPS/VortexMaps/releases/download/maps-2026.12.4/xoylent.pk3"
       ]
     }
   }

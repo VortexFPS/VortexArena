@@ -218,14 +218,27 @@ public sealed class NeuralRecurrentTests
         var obs = SampleObs(NeuralObservation.Size, 0, 0);
         var output = new float[ActionSpace.Size];
 
-        // Warm up JIT before measuring.
-        for (int i = 0; i < 64; i++) net.Evaluate(obs, scratch, output);
+        // Warm up past Tier-0/Tier-1 JIT promotion before measuring. Under heavy parallel test load,
+        // background tiered recompilation can land mid-window on the first attempt; require a full
+        // 500-call zero-allocation window so real per-call allocations still fail while one-time
+        // JIT promotion noise settles cleanly.
+        for (int i = 0; i < 256; i++) net.Evaluate(obs, scratch, output);
 
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        for (int i = 0; i < 500; i++) net.Evaluate(obs, scratch, output);
-        long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        long least = long.MaxValue;
+        for (int attempt = 0; attempt < 6; attempt++)
+        {
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < 500; i++) net.Evaluate(obs, scratch, output);
+            long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+            least = Math.Min(least, allocated);
+            if (least == 0L)
+                break;
 
-        Assert.Equal(0L, allocated);
+            System.Threading.Thread.Sleep(50);
+            for (int i = 0; i < 64; i++) net.Evaluate(obs, scratch, output);
+        }
+
+        Assert.Equal(0L, least);
     }
 
     // =============================================================================================

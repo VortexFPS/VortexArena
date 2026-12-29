@@ -3013,6 +3013,9 @@ public sealed partial class NavDistanceField
     /// next-hop parent buffers to avoid Large Object Heap allocations on repeated probes.
     /// </summary>
     public static NavDistanceField Build(NavField field, Vector3 goal, float[]? reuse = null, int[]? reuseNext = null)
+        => BuildCore(field, goal, reuse, reuseNext, 0);
+
+    private static NavDistanceField BuildCore(NavField field, Vector3 goal, float[]? reuse, int[]? reuseNext, float walkStep)
     {
         SpanIndex index = GetOrBuildSpanIndex(field);
         int total = index.Total;
@@ -3042,7 +3045,7 @@ public sealed partial class NavDistanceField
         heap.Enqueue(seed, 0f);
 
         _warpCache.TryGetValue(field, out WarpLinks? warps);
-        if (warps is not null && warps.IntoDest.Count == 0) warps = null;
+        if (walkStep > 0 || warps is not null && warps.IntoDest.Count == 0) warps = null;
 
         int[] edgeOffset = index.EdgeOffset;
         int[] edgePred = index.EdgePred;
@@ -3073,6 +3076,12 @@ public sealed partial class NavDistanceField
             for (int e = edgeOffset[cur]; e < edgeEnd; e++)
             {
                 int ni = edgePred[e];
+                // Only ordinary neighbouring steps. A diagonal costs sqrt(2) cells.
+                // Gaps cost >= 2 cells, jump-overs add 64 and harmful spans add 600.
+                if (walkStep > 0 && (edgeCost[e] > NavField.CellSize * 1.415f
+                    || MathF.Abs(index.SettledFloorZ[cur] - index.SettledFloorZ[ni]) > walkStep
+                    || field.SpanAt(ni).Has(NavContent.Lethal | NavContent.Void | NavContent.Harmful)))
+                    continue;
                 float nd = d + edgeCost[e];
                 if (nd < dist[ni])
                 {

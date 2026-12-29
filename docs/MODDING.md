@@ -152,6 +152,26 @@ public sealed class SmbMod : IVortexServerMod
 - **What clients see:** a client does not have the server mod's code. It shows no weapon for a mod weapon, and it predicts movement without the mod's physics changes, so the server corrects it.
 - **Unloading:** put into `OnUnload` whatever the server cannot know about, such as timers, threads and static events. Something left behind keeps the old assembly in memory.
 
+### Walking monsters
+
+Monsters using `MonsterAI.Move` automatically share the neural bots' map navigation field.
+Custom movement scripts such as SMBMod's can use `IMonsterNavigation` from
+`VortexArena.Common.Services` on the simulation thread.
+
+```csharp
+if (Api.Services is IMonsterNavigation nav &&
+    nav.WalkTarget(monster, goal.Origin, stepHeight: 18f) is { } waypoint)
+    direction = waypoint - monster.Origin;
+```
+
+Use the waypoint for steering only. Keep the actual goal for attack range, arrival and script triggers.
+Pass the monster's step limit in map units. Walking routes exclude jumps and special transit links.
+Keep local movement for flyers, swimmers and any frame where the service returns null, including
+while a route is being built or when the monster's body cannot fit the next step.
+
+With `bot_neural 0`, the first walking request loads the field without loading a bot policy.
+`bot_neural_bake 0` limits both systems to existing compatible `.navfield` files.
+
 ---
 
 ## For Mod Authors

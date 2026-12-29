@@ -815,7 +815,7 @@ public sealed partial class GameWorld
         //    also see client edicts — the entity-table fix (QC the client list joins the global entity list).
         //    GameInit.Boot sets Api.Services itself, so we hand IT the wrapper (not the bare facade) to keep
         //    the player-visible entity service ambient.
-        ServerServices = new ServerServices(Services);
+        ServerServices = new ServerServices(Services) { MonsterField = GetMonsterField };
         GameInit.Boot(ServerServices);              // Api.Services = ServerServices; + movement/damage/registries
 
         // Wire the Porto weapon's portal placement to the warpzone manager (QC the lib/warpzone portal subsystem):
@@ -1405,6 +1405,19 @@ public sealed partial class GameWorld
         if (_policyDirty) SyncBotPolicy();
     }
 
+    private Bot.Neural.NavField? GetMonsterField()
+    {
+        if (Bots.Neural != null) return Bots.Neural.Field;
+        if (TrainingMode) return null;
+        // Classic bot servers need no policy or bake until a monster actually moves.
+        if (NeuralBots == null)
+        {
+            NeuralBots = new Bot.Neural.NeuralBotService { Log = NeuralLog, VfsReader = NavFieldReader };
+            NeuralBots.BeginMap(MapName, Collision, Services.EntityTable.All, null, Cvars.Bool("bot_neural_bake"), Warpzones.Zones);
+        }
+        return NeuralBots.Field;
+    }
+
     private void SyncBotPolicy()
     {
         _policyDirty = false;
@@ -1421,7 +1434,10 @@ public sealed partial class GameWorld
             Bots.Neural = NeuralBots = service;
         }
         else
+        {
             NeuralBots.LoadWeights(weights);
+            Bots.Neural = NeuralBots;
+        }
     }
 
     /// <summary>

@@ -98,7 +98,7 @@ public sealed class NeuralBotService
     /// Load or bake everything for a map. Returns immediately; a bake that has to run happens on the thread
     /// pool and publishes the complete <see cref="Field"/> when it lands.
     /// </summary>
-    public void BeginMap(string mapName, CollisionWorld world, IReadOnlyList<Entity> entities, string weightsPath,
+    public void BeginMap(string mapName, CollisionWorld world, IReadOnlyList<Entity> entities, string? weightsPath,
         bool allowBake = true, IReadOnlyList<Warpzone>? warpzones = null)
     {
         CancelBake();
@@ -111,7 +111,7 @@ public sealed class NeuralBotService
         _features = new MapFeatures();
         _features.Build(entities, warpzones);
 
-        LoadWeights(weightsPath);
+        if (weightsPath != null) LoadWeights(weightsPath);
 
         ulong hash = NavFieldIo.GeometryHash(world);
 

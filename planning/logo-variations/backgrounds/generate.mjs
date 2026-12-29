@@ -72,8 +72,8 @@ export const BACKGROUNDS = [
     s => tile('#16191c', { r: 72 }) + blades(s, s ? 486 : 460)],
   ['B04', 'Steel Frame', 'Dark tile in a metal frame shaded like the VORTEX wordmark.',
     s => DARK + lin('st', [[0, '#ffffff'], [.5, '#c9d0d6'], [1, '#7d8995']]) + tile('url(#st)') + tile(dk, { inset: s ? 32 : 24 }) + blades(s, s ? 400 : 396)],
-  ['B05', 'Inset Line', "Today's dark tile with a fine line just inside the edge. The line is dropped at 32 px and under.",
-    s => DARK + tile(dk) + (s ? '' : tile('none', { inset: 24, r: 90, extra: 'stroke="#4b6075" stroke-width="5"' })) + blades(s, s ? 486 : 400)],
+  ['B05', 'Inset Line', "The plain dark tile with a fine line just inside the edge. The line is dropped at 32 px and under.",
+    s => DARK + tile(dk) + (s ? '' : tile('none', { inset: 24, r: 88, extra: 'stroke="#4b6075" stroke-width="5"' })) + blades(s, s ? 486 : 400)],
   ['B06', 'Disc', 'A dark round badge.',
     s => DARK + `<circle cx="256" cy="256" r="256" fill="${dk}"/>` + blades(s, s ? 420 : 404, { spin: true })],
   ['B07', 'Halo', 'Dark tile with a soft blue light behind the blades.',
@@ -114,7 +114,7 @@ export const BACKGROUNDS = [
 ];
 
 /* What ships today, for comparison: V01's own dark tile. */
-export const TODAY = ['B00', 'Today', "The dark tile the icon ships on now.", s => DARK + tile(dk) + blades(s, s ? 486 : 461)];
+export const TODAY = ['B00', 'Plain Dark', 'The plain dark tile the icon had before Inset Line.', s => DARK + tile(dk) + blades(s, s ? 486 : 461)];
 
 function draw(body, small) {
   studio.resetUid();

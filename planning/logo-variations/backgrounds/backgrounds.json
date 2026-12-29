@@ -1,9 +1,9 @@
 [
  {
   "id": "B00",
-  "name": "Today",
-  "note": "The dark tile the icon ships on now.",
-  "folder": "B00-today"
+  "name": "Plain Dark",
+  "note": "The plain dark tile the icon had before Inset Line.",
+  "folder": "B00-plain-dark"
  },
  {
   "id": "B01",
@@ -32,7 +32,7 @@
  {
   "id": "B05",
   "name": "Inset Line",
-  "note": "Today's dark tile with a fine line just inside the edge. The line is dropped at 32 px and under.",
+  "note": "The plain dark tile with a fine line just inside the edge. The line is dropped at 32 px and under.",
   "folder": "B05-inset-line"
  },
  {

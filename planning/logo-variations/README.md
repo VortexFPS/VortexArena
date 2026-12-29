@@ -48,8 +48,9 @@ python planning/logo-variations/sheet.py
 
 ## Backgrounds
 
-`backgrounds/` holds 22 backgrounds for the chosen Bold blades (`B01` to `B22`), plus the shipped dark tile as
-`B00` for comparison. No background has been chosen yet, so the shipped icon still uses the dark tile.
+`backgrounds/` holds 22 backgrounds for the chosen Bold blades (`B01` to `B22`), plus the plain dark tile it had before as
+`B00` for comparison. **B05 Inset Line was chosen and is now the shipped icon.** At 32 px and under the line is
+dropped, so those sizes look the same as `B00`.
 
 - `backgrounds/overview.png`: every background, large.
 - `backgrounds/places.png`: all of them side by side on taskbars, title bars, wallpapers, a round chat avatar and a dock,

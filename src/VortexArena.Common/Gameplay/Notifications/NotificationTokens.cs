@@ -104,8 +104,9 @@ public static class NotifTokens
         "f2" => Ftos(F(f, 1)),
         "f3" => Ftos(F(f, 2)),
         "f4" => Ftos(F(f, 3)),
-        "f1dtime" => F(f, 0).ToString("0.00", CultureInfo.InvariantCulture),
-        "f2dtime" => F(f, 1).ToString("0.00", CultureInfo.InvariantCulture),
+        // QC f1dtime / f2dtime (all.qh): TIME_DECODE(f1) = f1 / 100 (TIME_ENCODE'd hundredths -> seconds, 2 decimals).
+        "f1dtime" => Scoring.GameScores.TimeDecode((int)MathF.Round(F(f, 0))).ToString("0.00", CultureInfo.InvariantCulture),
+        "f2dtime" => Scoring.GameScores.TimeDecode((int)MathF.Round(F(f, 1))).ToString("0.00", CultureInfo.InvariantCulture),
         "f2primsec" => F(f, 1) != 0f ? "secondary" : "primary",
         "f3primsec" => F(f, 2) != 0f ? "secondary" : "primary",
         "f1secs" => CountSeconds((int)F(f, 0)),

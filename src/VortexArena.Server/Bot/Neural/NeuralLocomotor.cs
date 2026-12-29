@@ -25,23 +25,36 @@ public sealed class NeuralLocomotor
     private int _observationSize;
     private bool _observationSizeExplicit;
     private TraversalState _traversal;
+    internal CourseGenerator.Stage AdvancedStage;
+    internal MovementWeaponController MovementWeapons;
+    internal MoveIntent WeaponIntent;
+    internal BotMovementGrade WeaponGrade;
     internal bool LiveGaze;
-    internal bool GazeOn => LiveGaze || TraversalController.GazeEnabled;
+    internal bool GazeOn => WeaponGrade >= BotMovementGrade.Pro || AdvancedStage != 0 || LiveGaze || TraversalController.GazeEnabled;
     private bool _lastJumpArcUnsafe;
     private bool _lastWeaponAttackRequested;
 
     /// <summary>Read-only view of the Wave 15 per-locomotor value-type traversal controller state.</summary>
     public ref readonly TraversalState Traversal => ref _traversal;
 
-    /// <summary>True when W18-C effective jump cancellation vetoed a high-confidence unsafe optional speed hop.</summary>
     /// <summary>
     /// Optional 5-grade live movement profile (Basic .. Speedrunner) injected by <see cref="BotBrain"/> on
-    /// live matches. Remains <c>null</c> inside training and benchmark harnesses so all Wave 14–25 contracts
-    /// stay 100% bit-exact.
+    /// live matches. Null during training and benchmarks.
     /// </summary>
     public BotMovementTuning? LiveMovementTuning { get; set; }
 
+    internal void AdoptMovementWeaponView(Vector3 view)
+    {
+        _traversal.LastPitch = view.X;
+        _traversal.LastYaw = view.Y;
+        _traversal.PitchRate = 0;
+    }
+
+    /// <summary>True when the safety check vetoed an optional speed hop.</summary>
     public bool LastUnsafeHopCancelled => _traversal.UnsafeHopCancelled;
+
+    // The optional-hop veto runs before the movement controller validates a mandatory launch.
+    internal bool CancelFinalJump => LastUnsafeHopCancelled && !MovementWeapons.Claimed;
 
     /// <summary>True when W22-F3a landing-validated climb-restricted stagnant recovery engaged on the most recent decision.</summary>
     public bool LastClimbRecoveryActive => _traversal.ClimbRecoveryActive;
@@ -239,6 +252,9 @@ public sealed class NeuralLocomotor
         _lastJumpArcUnsafe = false;
         _lastWeaponAttackRequested = false;
         TraversalController.Reset(ref _traversal, bot);
+        MovementWeapons = default;
+        WeaponIntent = default;
+        WeaponGrade = default;
     }
 
     /// <summary>Adopt an externally replaced destination immediately instead of slewing from the stale one.</summary>
@@ -473,7 +489,8 @@ public sealed class NeuralLocomotor
                 ref move,
                 ref effectiveJump,
                 features: features,
-                movementTuning: LiveMovementTuning);
+                movementTuning: LiveMovementTuning,
+                weaponPitchLimit: MovementWeapons.PitchLimit);
 
             if (!_traversal.UnsafeHopCancelled
                 && ShouldVetoHighSpeedMovementWeaponHop(
@@ -587,7 +604,8 @@ public sealed class NeuralLocomotor
             ref move,
             ref buttonJump,
             features: features,
-            movementTuning: LiveMovementTuning);
+            movementTuning: LiveMovementTuning,
+            weaponPitchLimit: MovementWeapons.PitchLimit);
         if (!_traversal.UnsafeHopCancelled
             && ShouldVetoHighSpeedMovementWeaponHop(
                 bot, field, features, strafeOn, buttonJump, preserveMaskedMove,

@@ -434,7 +434,7 @@ public readonly record struct BotDifficultyProfile(
             EnableSpeedBlasterBoost: true,
             StrafeMaxYawRate: 320f,
             StrafeMaxYawAccel: 4200f,
-            StrafeGazeLeadDeg: 24f,
+            StrafeGazeLeadDeg: 32f,
             MinCorridorClearanceQu: 36f,
             CorridorLateralMarginQu: 28f,
             TargetSpeedCapQu: 1400f),

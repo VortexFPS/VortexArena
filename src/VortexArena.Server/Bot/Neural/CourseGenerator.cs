@@ -84,6 +84,10 @@ public static class CourseGenerator
         ObjectiveChoice = 14,
         /// <summary>Timed full flag round trips on reachable real maps with physics-tick camera scoring.</summary>
         FastCaptureAndCamera = 15,
+        SpeedCorridor = 16,
+        BlasterHighClimb = 17,
+        DevastatorVoidSave = 18,
+        CrylinkSpeedPull = 19,
     }
 
     /// <summary>An explicit seamless-portal endpoint spawned after the generated world's normal entities.</summary>
@@ -141,6 +145,7 @@ public static class CourseGenerator
         var rng = new Random(seed);
         return stage switch
         {
+            >= Stage.SpeedCorridor and <= Stage.CrylinkSpeedPull => GenerateIsolated(stage, seed, 1),
             Stage.PathfindingGauntlet or Stage.ObjectiveChoice => Gauntlet(stage, rng),
             Stage.Flat => Flat(rng),
             Stage.Corridor => Corridor(rng),
@@ -257,7 +262,8 @@ public static class CourseGenerator
     /// </summary>
     public static Course GenerateIsolated(Stage stage, int seed, int laneCount)
     {
-        if (laneCount <= 1 || stage is not (Stage.WeaponGaps or Stage.Transits or Stage.TrickJumps or Stage.PathfindingGauntlet or Stage.ObjectiveChoice))
+        bool advanced = stage is >= Stage.SpeedCorridor and <= Stage.CrylinkSpeedPull;
+        if (!advanced && (laneCount <= 1 || stage is not (Stage.WeaponGaps or Stage.Transits or Stage.TrickJumps or Stage.PathfindingGauntlet or Stage.ObjectiveChoice)))
         {
             Course single = Generate(stage, seed);
             single.LaneSpawns.Add(single.Spawn);
@@ -268,15 +274,19 @@ public static class CourseGenerator
 
         var combined = new Course();
         var world = new CollisionWorld();
-        int cols = (int)MathF.Ceiling(MathF.Sqrt(laneCount));
+        laneCount = Math.Max(laneCount, 1);
+        int cols = advanced ? 1 : (int)MathF.Ceiling(MathF.Sqrt(laneCount));
 
-        // Non-overlapping per-lane stride guaranteeing ZERO AABB overlap and >= 640 qu void clearance
+        // Advanced lanes are parallel, separated by more than the maximum jump edge.
+        // The older centered lanes retain >= 640 qu void clearance
         // between EVERY pair of centered lanes in both X and Y across all seeds and up to 24+ lanes:
         //   WeaponGaps max centered half-extent =  920 qu -> stride 2560 qu gives >= 720 qu clearance
         //   Transits   max centered half-extent = 1360 qu -> stride 3520 qu gives >= 800 qu clearance
         //   TrickJumps max centered half-extent = 1040 qu -> stride 2880 qu gives >= 800 qu clearance
         float stride = stage switch
         {
+            Stage.SpeedCorridor => Math.Abs(seed % 3) == 2 ? 3584 : 1024,
+            Stage.BlasterHighClimb or Stage.DevastatorVoidSave or Stage.CrylinkSpeedPull => 768,
             Stage.WeaponGaps => 2560f,
             Stage.Transits => 3520f,
             Stage.TrickJumps => 2880f,
@@ -298,6 +308,9 @@ public static class CourseGenerator
             Vector3 spawn, target;
             switch (stage)
             {
+                case >= Stage.SpeedCorridor and <= Stage.CrylinkSpeedPull:
+                    BuildAdvancedLane(world, stage, offset, seed, laneRng, out spawn, out target);
+                    break;
                 case Stage.PathfindingGauntlet:
                 case Stage.ObjectiveChoice:
                     BuildGauntletLane(world, stage, laneRng, offset, out spawn, out target);
@@ -351,6 +364,70 @@ public static class CourseGenerator
         combined.Spawn = combined.LaneSpawns[0];
         combined.Target = combined.LaneTargets[0];
         return combined;
+    }
+
+    private static void BuildAdvancedLane(CollisionWorld world, Stage stage, Vector3 offset, int seed,
+        Random rng, out Vector3 spawn, out Vector3 target)
+    {
+        float y = offset.Y;
+        spawn = new(0, y, 26);
+        if (stage == Stage.BlasterHighClimb)
+        {
+            // Cycle through the full band in 20-qu increments, starting at 240.
+            float height = 140 + 20 * ((Math.Abs(seed % 12) + 5) % 12);
+            AddSlab(world, -224, y - 160, 128, y + 160, 0);
+            AddSlab(world, 128, y - 160, 896, y + 160, height);
+            target = new(672, y, height + 26);
+            return;
+        }
+        if (stage == Stage.DevastatorVoidSave)
+        {
+            spawn.Z = 48;
+            AddSlab(world, 72, y - 192, 896, y + 192, 0);
+            target = new(640, y, 26);
+            return;
+        }
+        int shape = stage == Stage.CrylinkSpeedPull ? 0 : Math.Abs(seed % 3);
+        int length = stage == Stage.CrylinkSpeedPull ? 6144 : 4096 + 512 * rng.Next(5);
+        int half = stage == Stage.CrylinkSpeedPull ? 160 : rng.Next(5, 11) * 16;
+        target = new(length, y, 26);
+        if (shape == 0)
+        {
+            AddSlab(world, -192, y - half, length + 256, y + half, 0);
+            AddPerimeter(world, -192, y - half, length + 256, y + half);
+            return;
+        }
+        // Overlapping floor tiles with solid rails along each normal. The rounded
+        // right angle leaves room for an airborne turn at corridor speeds.
+        void Tile(float x, float dy, float angle)
+        {
+            AddSlab(world, x - half, y + dy - half, x + half, y + dy + half, 0);
+            for (int side = -1; side <= 1; side += 2)
+            {
+                float wx = x - side * (half + 24) * MathF.Sin(angle);
+                float wy = y + dy + side * (half + 24) * MathF.Cos(angle);
+                world.AddBrush(Brush.FromBox(new(wx - 24, wy - 24, 0), new(wx + 24, wy + 24, 512), SuperContents.Solid));
+            }
+        }
+        if (shape == 1)
+        {
+            for (int x = -128; x <= length + 192; x += 32)
+            {
+                float phase = 2 * MathF.PI * x / length;
+                Tile(x, 128 * MathF.Sin(phase), MathF.Atan(256 * MathF.PI / length * MathF.Cos(phase)));
+            }
+            return;
+        }
+        const int radius = 768;
+        int first = length - 1200 - 1920;
+        for (int x = first; x >= -128; x -= 32) Tile(x, 0, 0);
+        for (int i = 1; i < 48; i++)
+        {
+            float angle = i * MathF.PI / 96;
+            Tile(first + radius * MathF.Sin(angle), radius * (1 - MathF.Cos(angle)), angle);
+        }
+        for (int d = 0; d <= 2112; d += 32) Tile(first + radius, radius + d, MathF.PI / 2);
+        target = new(first + radius, y + radius + 1920, 26);
     }
 
     private static Course Gauntlet(Stage stage, Random rng)

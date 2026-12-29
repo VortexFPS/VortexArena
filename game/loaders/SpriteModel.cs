@@ -25,6 +25,7 @@ namespace VortexArena.Game.Loaders;
 public sealed class SpriteShared
 {
     private readonly Texture2D?[] _textures;
+    private readonly bool[] _ownedTextures;
     private readonly bool[] _hasAlpha;
     private readonly Dictionary<(int Frame, SpriteBlend Mode, bool SelfFacing), ShaderMaterial> _materials = new();
 
@@ -35,6 +36,7 @@ public sealed class SpriteShared
         Data = sprite ?? throw new ArgumentNullException(nameof(sprite));
         palette ??= QuakePalette.Default;
         _textures = new Texture2D?[sprite.FrameCount];
+        _ownedTextures = new bool[sprite.FrameCount];
         _hasAlpha = new bool[sprite.FrameCount];
         for (int slot = 0; slot < sprite.GroupRanges.Length; slot++)
         {
@@ -63,12 +65,15 @@ public sealed class SpriteShared
                         alpha = AssetSystem.MayHaveAlpha(external);
                     }
                 }
+                bool owned = false;
                 if (texture is null && frame.ToRgba(palette) is { } rgba)
                 {
                     texture = ImageTexture.CreateFromImage(Image.CreateFromData(frame.Width, frame.Height, false, Image.Format.Rgba8, rgba));
                     alpha = frame.HasAlpha;
+                    owned = true;
                 }
                 _textures[index] = texture;
+                _ownedTextures[index] = owned;
                 _hasAlpha[index] = alpha;
             }
         }
@@ -83,12 +88,38 @@ public sealed class SpriteShared
         if (!HasPicture(frame))
             return null;
         SpriteBlend mode = SpriteBlendRules.Classify(Data.Additive, additive, translucent, _hasAlpha[frame]);
-        if (_materials.TryGetValue((frame, mode, selfFacing), out ShaderMaterial? material))
+        if (_materials.TryGetValue((frame, mode, selfFacing), out ShaderMaterial? material)
+            && GodotObject.IsInstanceValid(material))
             return material;
         material = new ShaderMaterial { Shader = Shader(mode, selfFacing ? SpriteBlendRules.FacingOf(Data.SpriteType) : null) };
         material.SetShaderParameter("picture", _textures[frame]!);
         _materials[(frame, mode, selfFacing)] = material;
         return material;
+    }
+
+    /// <summary>Collects this sprite's cached materials and embedded frame textures for owner-first disposal
+    /// when a private <see cref="AssetLoader"/> shuts down (external textures belong to <see cref="AssetSystem"/>).</summary>
+    internal void ReleaseResources(ICollection<Resource> into)
+    {
+        foreach (ShaderMaterial mat in _materials.Values)
+            if (GodotObject.IsInstanceValid(mat))
+                into.Add(mat);
+        _materials.Clear();
+        for (int i = 0; i < _textures.Length; i++)
+        {
+            if (_ownedTextures[i] && _textures[i] is { } tex && GodotObject.IsInstanceValid(tex))
+                into.Add(tex);
+            _textures[i] = null;
+            _ownedTextures[i] = false;
+        }
+    }
+
+    internal static void ReleaseStaticShaders()
+    {
+        foreach (Shader shader in s_shaders.Values)
+            if (GodotObject.IsInstanceValid(shader))
+                shader.Dispose();
+        s_shaders.Clear();
     }
 
     private static readonly Dictionary<(SpriteBlend, SpriteFacing?), Shader> s_shaders = new();
@@ -201,7 +232,25 @@ public partial class SpriteModel : Node3D
     }
 
     private static QuadMesh? s_unitQuad;
-    private static QuadMesh UnitQuad() => s_unitQuad ??= new QuadMesh { Size = Vector2.One };
+    private static QuadMesh UnitQuad()
+    {
+        if (s_unitQuad is null || !GodotObject.IsInstanceValid(s_unitQuad))
+            s_unitQuad = new QuadMesh { Size = Vector2.One };
+        return s_unitQuad;
+    }
+
+    /// <summary>True when <paramref name="r"/> is this type's process-lifetime shared unit quad mesh
+    /// and must never be disposed by per-session scene teardown (<see cref="ResourceDisposer"/>).</summary>
+    internal static bool IsShared(Resource? r) => r is not null && ReferenceEquals(r, s_unitQuad);
+
+    /// <summary>Dispose process-lifetime sprite mesh/shader singletons cleanly at application exit.</summary>
+    internal static void ReleaseStaticResources()
+    {
+        if (s_unitQuad is not null && GodotObject.IsInstanceValid(s_unitQuad))
+            s_unitQuad.Dispose();
+        s_unitQuad = null;
+        SpriteShared.ReleaseStaticShaders();
+    }
 
     /// <summary>
     /// Shows one picture (an index into <see cref="SpriteData.Frames"/>: a pose, not a <c>.frame</c> value)

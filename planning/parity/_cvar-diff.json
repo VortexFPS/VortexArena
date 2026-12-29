@@ -62,7 +62,7 @@
    "name": "r_drawdecals_drawdistance",
    "base": "300",
    "code": "0",
-   "where": "game/client/Decals.cs:74",
+   "where": "game/client/particles/DecalSplats.cs:77",
    "kind": "fallback"
   },
   {

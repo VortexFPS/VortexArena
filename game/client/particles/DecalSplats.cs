@@ -736,6 +736,18 @@ public sealed partial class DecalSplats : Node3D
     private float _appliedFade = -1f;
     private bool _atlasApplied;
 
+    /// <summary>True when <paramref name="r"/> is this type's process-lifetime shared unit triangle mesh
+    /// and must never be disposed by per-session scene teardown (<see cref="VortexArena.Game.Loaders.ResourceDisposer"/>).</summary>
+    internal static bool IsShared(Resource? r) => r is not null && ReferenceEquals(r, s_unitTriangle);
+
+    /// <summary>Dispose process-lifetime decal unit mesh cleanly at application exit.</summary>
+    internal static void ReleaseStaticResources()
+    {
+        if (s_unitTriangle is not null && GodotObject.IsInstanceValid(s_unitTriangle))
+            s_unitTriangle.Dispose();
+        s_unitTriangle = null;
+    }
+
     private static ArrayMesh SharedUnitTriangle()
     {
         if (s_unitTriangle is not null && GodotObject.IsInstanceValid(s_unitTriangle))

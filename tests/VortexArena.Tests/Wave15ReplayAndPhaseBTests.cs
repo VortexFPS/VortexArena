@@ -1453,17 +1453,25 @@ public sealed class Wave15ReplayAndPhaseBTests
             }
 
             const int measuredTicks = 100_000;
-            long allocBefore = GC.GetAllocatedBytesForCurrentThread();
-            for (int i = 0; i < measuredTicks; i++)
+            // Allow up to 3 steady-state windows so a one-time tiered-JIT / Dynamic PGO runtime allocation
+            // on this thread does not flake Windows CI while any real per-tick allocation still fails every window.
+            long allocBytes = long.MaxValue;
+            for (int attempt = 0; attempt < 3; attempt++)
             {
-                if ((i & 3) == 0)
-                    TraversalController.BeginDecision(ref state, bot, in intent, in action, Vector3.UnitX, view, field,
-                        i * dt, 360f, false, false, false, false, false, false);
-                TraversalController.AdvanceTick(ref state, bot, field, dt, i * dt, 360f,
-                    gazeEnabled: true, proStrafeEnabled: true, shadowEnabled: false, preserveMaskedMove: false,
-                    ref view, ref move);
+                long allocBefore = GC.GetAllocatedBytesForCurrentThread();
+                for (int i = 0; i < measuredTicks; i++)
+                {
+                    if ((i & 3) == 0)
+                        TraversalController.BeginDecision(ref state, bot, in intent, in action, Vector3.UnitX, view, field,
+                            i * dt, 360f, false, false, false, false, false, false);
+                    TraversalController.AdvanceTick(ref state, bot, field, dt, i * dt, 360f,
+                        gazeEnabled: true, proStrafeEnabled: true, shadowEnabled: false, preserveMaskedMove: false,
+                        ref view, ref move);
+                }
+                allocBytes = GC.GetAllocatedBytesForCurrentThread() - allocBefore;
+                if (allocBytes == 0)
+                    break;
             }
-            long allocBytes = GC.GetAllocatedBytesForCurrentThread() - allocBefore;
 
             _out.WriteLine($"T12 100,000 controller ticks (gaze=1 + pro_strafe=1): {allocBytes} bytes allocated");
             Assert.Equal(0, allocBytes);

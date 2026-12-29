@@ -33,6 +33,7 @@ public sealed partial class NetGame : Node3D
 {
     // --- demo record/replay (T62/T63/T65, planning/specs/demo-replay-and-spectator.md) ---
     private VortexArena.Net.Demo.DemoRecorder? _demoRecorder;   // active `record` sink on ServerNet.DemoSink
+    private VortexArena.Net.AntiCheat.VxacTelemetryWriter? _vxacTelemetry; // optional .vxac.gz telemetry sidecar
     private VortexArena.Net.Demo.DemoPlayback? _demoPlayback;   // active replay source on ServerNet.ReplaySource
     private string _replayDemoPath = "";        // non-empty → this listen server boots in replay mode
     private Client.SpectatorCamera? _spectatorCam; // [T65] free-roam replay camera (replaces the predicted eye; T77 host-driven)
@@ -428,6 +429,8 @@ public sealed partial class NetGame : Node3D
         // exist), so an sv_autodemo match is flagged Recording with no writer attached — catch up now.
         if (_serverWorld.Demo.Recording && _demoRecorder is null && !IsReplay)
             StartDemoRecording(_serverWorld.Demo.CurrentDemoName);
+        if (_vxacTelemetry is null && !IsReplay && _serverWorld.Services.Cvars.GetFloat("sv_anticheat_telemetry") != 0f)
+            StartAntiCheatTelemetry(pairedDemoPath: _demoRecorder?.Path);
         SetupRelayUplink(); // [T80] push the match to sv_relay_uplink (NetGame.Relay.cs)
 
         cmd.Register("record", "record <filename> — record a server-side demo to demos/<filename>.xgd", ctx =>
@@ -686,6 +689,8 @@ public sealed partial class NetGame : Node3D
             _demoRecorder = recorder;
             RefreshDemoSink(); // [T80] beside the relay uplink, if any
             GD.Print($"[NetGame] demo recording started: {_demoRecorder.Path}");
+            if (_vxacTelemetry is null && _serverWorld.Services.Cvars.GetFloat("sv_anticheat_telemetry") != 0f)
+                StartAntiCheatTelemetry(pairedDemoPath: _demoRecorder.Path);
         }
         catch (System.Exception ex)
         {
@@ -756,6 +761,63 @@ public sealed partial class NetGame : Node3D
         if (recorder.Fault is null)
             GD.Print($"[NetGame] demo recording finished: {recorder.Path} "
                      + $"({recorder.DurationSeconds:0.0}s, {recorder.FrameCount} frames)");
+        StopAntiCheatTelemetry();
+    }
+
+    private void StartAntiCheatTelemetry(string? pairedDemoPath)
+    {
+        if (_serverWorld is null || _server is null || _vxacTelemetry is not null || IsReplay)
+            return;
+        try
+        {
+            long startMs = System.DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            string path = !string.IsNullOrEmpty(pairedDemoPath)
+                ? System.IO.Path.ChangeExtension(pairedDemoPath, ".vxac.gz")
+                : System.IO.Path.Combine(OS.GetUserDataDir(), "telemetry", $"{_map}_{_gametype}_{startMs}.vxac.gz");
+            var header = new VortexArena.Net.AntiCheat.VxacHeader(
+                BuildParity: NetProtocol.BuildParity(),
+                TickRate: 1f / _serverWorld.Simulation.TickSeconds,
+                StartUnixMs: startMs,
+                MatchId: System.Guid.NewGuid(),
+                MapName: _map,
+                Gametype: _gametype,
+                MapHash: MapContentHash(_map) ?? "",
+                Flags: VortexArena.Net.AntiCheat.VxacHeaderFlags.None);
+            var writer = VortexArena.Net.AntiCheat.VxacTelemetryWriter.CreateFile(path, in header, compressGzip: true);
+            writer.Faulted += ex =>
+            {
+                GD.PrintErr($"[NetGame] anti-cheat telemetry failed: {writer.Path}: {ex.Message}");
+                if (ReferenceEquals(_vxacTelemetry, writer))
+                {
+                    _vxacTelemetry = null;
+                    if (_server is not null) _server.AntiCheatTelemetry = null;
+                }
+            };
+            _vxacTelemetry = writer;
+            _server.AntiCheatTelemetry = writer;
+            GD.Print($"[NetGame] anti-cheat telemetry started: {writer.Path}");
+        }
+        catch (System.Exception ex)
+        {
+            GD.PrintErr($"[NetGame] could not start anti-cheat telemetry: {ex.Message}");
+            _vxacTelemetry?.Dispose();
+            _vxacTelemetry = null;
+            if (_server is not null) _server.AntiCheatTelemetry = null;
+        }
+    }
+
+    private void StopAntiCheatTelemetry()
+    {
+        if (_vxacTelemetry is not { } writer)
+            return;
+        _vxacTelemetry = null;
+        if (_server is not null)
+            _server.AntiCheatTelemetry = null;
+        writer.Stop(finalServerTime: _serverWorld?.Time ?? 0f);
+        if (writer.Fault is null)
+            GD.Print($"[NetGame] anti-cheat telemetry finished: {writer.Path} "
+                     + $"({writer.WrittenRecords} records, {writer.DroppedRecords} dropped)");
+        writer.Dispose();
     }
 
     /// <summary>Resolve a user-typed demo name to a full path: absolute paths pass through; anything else lands

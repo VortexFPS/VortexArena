@@ -237,6 +237,8 @@ public static class WeaponFiring
 
         if (actor is Player { HitPlotShot: { } hitPlot } shooter)
             hitPlot(shooter, wep ?? Inventory.CurrentWeapon(shooter));
+        if (actor is Player { TelemetryShot: { } telemetryShot } telemetryShooter)
+            telemetryShot(telemetryShooter, wep ?? Inventory.CurrentWeapon(telemetryShooter));
 
         // QC W_SetupShot: `if (!autocvar_g_norecoil) ent.punchangle_x = -recoil;` — the view kicks UP on firing
         // (pitch −recoil°), then decays via PM_check_punch (PlayerPhysics.CheckPunch, −10°/s). Players only (a

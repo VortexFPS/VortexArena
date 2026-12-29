@@ -6480,6 +6480,7 @@ public sealed partial class NetGame : Node3D
         // [T62/T76] Finalize any in-flight demo recording (seek index + patched duration, so a quit mid-match
         // still leaves a playable file) — now that no worker tick can be inside DemoSink.RecordTick.
         StopDemoRecording();
+        StopAntiCheatTelemetry();
         ShutdownRelayUplink(); // [T80] Bye to the relay, also after the worker join
         if (_server is not null)
             _server.SimGate = null;

@@ -114,3 +114,8 @@ runs/
 # the same reason as /override.cfg above: it holds a path that is true on one machine, and a machine-specific
 # path riding along in someone else's commit is exactly what a separate file exists to prevent.
 neural-host.json
+
+# Server-side anti-cheat gameplay telemetry sidecars (sv_anticheat_telemetry 1): runtime captures, never source.
+*.vxac
+*.vxac.gz
+telemetry/

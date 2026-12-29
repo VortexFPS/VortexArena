@@ -791,6 +791,29 @@ public static class Cvars
         // See ServerNet.BuildEntitySet/RelevantEntitiesFor.
         new("sv_cullentities_pvs", "1", "PVS-cull networked entities per client (DP SV_MarkWriteEntityStateToClient)"),
 
+        // Server-side deterministic line-of-sight entity trace culling (wallhack mitigation, Phase 0):
+        // layers multi-sample world-geometry occlusion traces with velocity/latency peek-lookahead and a
+        // brief post-visibility linger window on top of sv_cullentities_pvs so clients never receive
+        // positions of fully occluded enemies.
+        new("sv_cullentities_trace", "1", "Line-of-sight trace-cull occluded networked entities per client (wallhack mitigation)"),
+        new("sv_cullentities_trace_players_only", "1", "Restrict sv_cullentities_trace to player entities (1 = lowest CPU cost, 0 = all non-bmodel entities)"),
+        new("sv_cullentities_trace_samples_players", "8", "Max world-only LOS trace samples per occluded player check"),
+        new("sv_cullentities_trace_samples", "2", "Max world-only LOS trace samples per non-player entity check"),
+        new("sv_cullentities_trace_eyejitter", "16", "Wall-clamped eye jitter radius (qu) for LOS anti-wallhack probes"),
+        new("sv_cullentities_trace_enlarge", "0", "Proportional bounding-box expansion factor for LOS culling"),
+        new("sv_cullentities_trace_expand", "8", "Fixed bounding-box padding (qu) for LOS culling"),
+        new("sv_cullentities_trace_delay_players", "0.25", "Seconds a player remains networked after losing LOS (prevents corner flicker)"),
+        new("sv_cullentities_trace_delay", "1.0", "Seconds a non-player entity remains networked after losing LOS"),
+        new("sv_cullentities_trace_lookahead_max", "0.25", "Max velocity/latency peek-lookahead horizon (seconds) for LOS culling"),
+        new("sv_cullentities_trace_spectators", "0", "Also apply sv_cullentities_trace to observers/spectators (0 = off, 1 = on)"),
+
+        // Deterministic anti-cheat enforcement & privacy-safe Alpha gameplay telemetry sidecar (.vxac).
+        new("sv_anticheat_enforce_deterministic", "0", "Deterministic input/clock violation enforcement (0 = sanitize + log only, 1 = also enforce clock-budget clamping)"),
+        new("sv_anticheat_telemetry", "0", "Record anonymized server-side gameplay telemetry sidecars (.vxac.gz) for defensive anti-cheat research (0 = off, 1 = on)"),
+        new("sv_anticheat_telemetry_notice",
+            "Fair-play notice: this server records anonymized gameplay telemetry and match demos for server-side anti-cheat analysis (no client scanning, chat, or IP data in training exports).",
+            "Disclosure line appended to WelcomeBriefing whenever sv_anticheat_telemetry is enabled"),
+
         // ---- itemstime mutator (common/mutators/mutator/itemstime/itemstime.qc) ----
         // The itemstime mutator tracks respawn times for "timed" items (Mega/Big Health+Armor, Strength, Shield,
         // Superweapons) and sends them to clients so the HUD panel can draw countdowns. sv_itemstime (xonotic-

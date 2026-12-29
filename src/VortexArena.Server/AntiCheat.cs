@@ -24,9 +24,20 @@ public struct Mean
     /// <summary>QC <c>mean_accumulate(value, weight)</c>.</summary>
     public void Accumulate(double value, double weight)
     {
-        if (weight == 0.0) return;
-        if (M == 0f) _acc *= System.Math.Pow(value, weight);
-        else _acc += System.Math.Pow(value, M) * weight;
+        if (!double.IsFinite(value) || !double.IsFinite(weight) || weight <= 0.0) return;
+        if (M == 0f)
+        {
+            if (value <= 0.0) return;
+            double term = System.Math.Pow(value, weight);
+            if (!double.IsFinite(term)) return;
+            _acc *= term;
+        }
+        else
+        {
+            double term = System.Math.Pow(value, M) * weight;
+            if (!double.IsFinite(term)) return;
+            _acc += term;
+        }
         _count += weight;
     }
 
@@ -67,6 +78,15 @@ public sealed class PlayerAnticheatState
     // speedhack (new decaying accumulator)
     public float SpeedhackAccu;
     public float SpeedhackLastTime;
+
+    // Deterministic input-hygiene & sliding-window command-clock budget tracking (Phase 0 hardening).
+    public int InvalidInputCount;
+    public int ClockBudgetExceededCount;
+    public float ClockBudgetBank;
+    public float LastClockUpdateTime;
+    public bool ClockBudgetInitialized;
+    public float ClockExcessSeconds;
+    public float LastSanitizePingMs;
 
     // the MEANs
     public Mean Evade = new(5);
@@ -138,7 +158,31 @@ public sealed class AntiCheat
         new("idle_snapaim_m7", s => s.SnapaimM7.Evaluate(), 120, 0, 9999),
         new("idle_snapaim_m10", s => s.SnapaimM10.Evaluate(), 120, 0, 9999),
         new("div0_snapback", s => s.Snapback.Evaluate(), 120, 0, 9999),
+        new("invalid_inputs", s => s.InvalidInputCount, 0, 0, 1),
+        new("clock_budget_exceeded", s => s.ClockBudgetExceededCount, 0, 0, 10),
+        new("clock_excess_seconds", s => s.ClockExcessSeconds, 0, 0.25f, 1.0f),
     };
+
+    /// <summary>Outcome of <see cref="SanitizeAndTrackInput"/> for one received client input command.</summary>
+    public readonly record struct InputSanitizeResult(
+        bool HadInvalidFields,
+        bool ClockBudgetExceeded,
+        float ClampedDeltaTime);
+
+    /// <summary>Deterministic invariant summary for one player (used for audit logs and optional Tier 1 kicks).</summary>
+    public readonly record struct DeterministicViolationSummary(
+        int InvalidInputCount,
+        int ClockBudgetExceededCount,
+        float ClockExcessSeconds)
+    {
+        public bool ShouldFlag => InvalidInputCount >= 8 || ClockBudgetExceededCount >= 24 || ClockExcessSeconds >= 1.5f;
+    }
+
+    /// <summary>Allowed clock-drift margin (8%) to tolerate harmless client/server oscillator skew and burst jitter.</summary>
+    public const float ClockDriftAllowance = 0.08f;
+
+    /// <summary>Maximum banked command-time burst (seconds) accumulated over idle/stuttered frames.</summary>
+    public const float MaxClockBurstSeconds = 0.35f;
 
     /// <summary>The per-player state (created on demand), e.g. for the report or a test.</summary>
     public PlayerAnticheatState Of(Player p)
@@ -159,7 +203,128 @@ public sealed class AntiCheat
         PlayerAnticheatState st = Of(p);
         st.SpeedhackOffset = 0f;
         st.JoinTime = serverTime;
+        st.InvalidInputCount = 0;
+        st.ClockBudgetExceededCount = 0;
+        st.ClockBudgetBank = MaxClockBurstSeconds;
+        st.LastClockUpdateTime = serverTime;
+        st.ClockBudgetInitialized = true;
+        st.ClockExcessSeconds = 0f;
     }
+
+    /// <summary>
+    /// Deterministically sanitize an untrusted client's <c>InputCommand</c> fields before simulation or
+    /// statistics consume them, and account for its <paramref name="deltaTime"/> against a sliding-window
+    /// server-clock budget. Eliminates <c>NaN</c>/<c>Infinity</c> passthrough bugs (e.g. a <c>NaN</c>
+    /// <c>DeltaTime</c> bypassing comparison clamps or poisoning power-mean accumulators) and bounds sustained
+    /// client clock-speed manipulation.
+    /// </summary>
+    public InputSanitizeResult SanitizeAndTrackInput(
+        Player p,
+        ref Vector3 viewAngles,
+        ref float forward,
+        ref float side,
+        ref float up,
+        ref float deltaTime,
+        float serverTime,
+        float minDt,
+        float maxDt,
+        bool enforceClockBudget = false)
+    {
+        PlayerAnticheatState st = Of(p);
+        bool invalid = false;
+
+        // 1. View angles: reject NaN/Infinity, clamp pitch to [-90, 90], wrap yaw to [-180, 180], zero crazy roll.
+        if (!float.IsFinite(viewAngles.X) || !float.IsFinite(viewAngles.Y) || !float.IsFinite(viewAngles.Z))
+        {
+            invalid = true;
+            viewAngles = new Vector3(
+                float.IsFinite(viewAngles.X) ? viewAngles.X : 0f,
+                float.IsFinite(viewAngles.Y) ? viewAngles.Y : 0f,
+                0f);
+        }
+        if (viewAngles.X < -90.5f || viewAngles.X > 90.5f || MathF.Abs(viewAngles.Z) > 90.5f)
+            invalid = true;
+        viewAngles = new Vector3(
+            System.Math.Clamp(viewAngles.X, -90f, 90f),
+            QMath.NormalizeSignedAngle(viewAngles.Y),
+            System.Math.Clamp(viewAngles.Z, -45f, 45f));
+
+        // 2. Movement axes: finite and bounded to [-1, 1] (normalized wire axes) or clamped safely.
+        if (!float.IsFinite(forward) || !float.IsFinite(side) || !float.IsFinite(up))
+        {
+            invalid = true;
+            forward = float.IsFinite(forward) ? forward : 0f;
+            side = float.IsFinite(side) ? side : 0f;
+            up = float.IsFinite(up) ? up : 0f;
+        }
+        forward = System.Math.Clamp(forward, -1f, 1f);
+        side = System.Math.Clamp(side, -1f, 1f);
+        up = System.Math.Clamp(up, -1f, 1f);
+
+        // 3. DeltaTime: finite and within [minDt, maxDt] (note: naive `dt < min ? min : dt` lets NaN through!).
+        if (!float.IsFinite(deltaTime) || deltaTime <= 0f || deltaTime > maxDt * 4f)
+        {
+            invalid = true;
+            deltaTime = minDt;
+        }
+        float clampedDt = System.Math.Clamp(deltaTime, minDt, maxDt);
+        deltaTime = clampedDt;
+
+        if (invalid)
+            st.InvalidInputCount++;
+
+        // 4. Sliding-window command-clock budget: refill at (1 + ClockDriftAllowance) * realServerElapsed.
+        bool clockExceeded = false;
+        if (!st.ClockBudgetInitialized)
+        {
+            st.ClockBudgetInitialized = true;
+            st.ClockBudgetBank = MaxClockBurstSeconds;
+            st.LastClockUpdateTime = serverTime;
+        }
+        else if (serverTime > st.LastClockUpdateTime)
+        {
+            float elapsed = serverTime - st.LastClockUpdateTime;
+            st.LastClockUpdateTime = serverTime;
+            st.ClockBudgetBank = MathF.Min(
+                MaxClockBurstSeconds,
+                st.ClockBudgetBank + elapsed * (1f + ClockDriftAllowance));
+        }
+
+        if (clampedDt > st.ClockBudgetBank + 1e-4f)
+        {
+            float excess = clampedDt - MathF.Max(0f, st.ClockBudgetBank);
+            clockExceeded = true;
+            st.ClockBudgetExceededCount++;
+            st.ClockExcessSeconds += excess;
+            st.ClockBudgetBank = 0f;
+            if (enforceClockBudget)
+            {
+                // Clamp simulated dt to the remaining budget (or minDt if exhausted) so sustained speedhack
+                // packets cannot outrun authoritative server time.
+                clampedDt = MathF.Max(minDt, clampedDt - excess);
+                deltaTime = clampedDt;
+            }
+        }
+        else
+        {
+            st.ClockBudgetBank -= clampedDt;
+        }
+
+        st.LastSanitizePingMs = PingMsOf(p);
+        return new InputSanitizeResult(invalid, clockExceeded, clampedDt);
+    }
+
+    /// <summary>Return the current deterministic violation counters for <paramref name="p"/>.</summary>
+    public DeterministicViolationSummary EvaluateDeterministicViolations(Player p)
+    {
+        if (!_states.TryGetValue(p, out var st))
+            return default;
+        return new DeterministicViolationSummary(st.InvalidInputCount, st.ClockBudgetExceededCount, st.ClockExcessSeconds);
+    }
+
+    /// <summary>True when <paramref name="p"/> is currently inside its teleport/spawn forced-view suppression window.</summary>
+    public bool IsFixAngleSuppressed(Player p, float serverTime)
+        => _states.TryGetValue(p, out var st) && serverTime <= st.FixAngleEndTime;
 
     /// <summary>QC <c>anticheat_prethink</c>: force a div0-evade reseed this frame.</summary>
     public void PreThink(Player p) => Of(p).EvadeOffset = 0f;

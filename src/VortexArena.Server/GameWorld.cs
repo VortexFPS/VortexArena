@@ -2228,6 +2228,16 @@ public sealed partial class GameWorld
             motd = motd.Replace("\\n", "\n");
             yield return motdHeading ? $"^9↓ Server's message ↓^7\n{motd}" : motd;
         }
+
+        // Alpha fair-play disclosure: whenever server-side anti-cheat gameplay telemetry (.vxac) is active,
+        // surface an unambiguous disclosure line inside WelcomeBriefing on connect (zero wire-version bump).
+        if (Cvars.Bool("sv_anticheat_telemetry"))
+        {
+            string notice = Api.Cvars.GetString("sv_anticheat_telemetry_notice") ?? "";
+            if (string.IsNullOrWhiteSpace(notice))
+                notice = "Fair-play notice: this server records anonymized gameplay telemetry and match demos for server-side anti-cheat analysis.";
+            yield return $"^5{notice}^7";
+        }
     }
 
     /// <summary>

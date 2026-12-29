@@ -222,6 +222,9 @@ public sealed class Player : Entity
     /// <summary>Authoritative shot observer installed only while this client's hitplot is open.</summary>
     public Action<Player, Weapon?>? HitPlotShot { get; set; }
 
+    /// <summary>Authoritative shot observer installed only while server anti-cheat telemetry (.vxac) is active.</summary>
+    public Action<Player, Weapon?>? TelemetryShot { get; set; }
+
     /// <summary>
     /// QC <c>.playerid</c>: a per-match unique integer id for this client (distinct from the net id), used as
     /// the stable key in the event log and player-stats reports. Assigned by the host on connect (0 = unset).

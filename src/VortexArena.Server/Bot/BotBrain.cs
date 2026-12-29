@@ -1654,9 +1654,18 @@ public sealed partial class BotBrain
 
         // Grade 3..5 Weapon Skill: scenario-aware weapon scoring (airborne vs grounded splash, low-HP
         // hitscan finishers, self-damage safety, fast combos, and ammo awareness). Grade 1..2: stock list.
+        // If a combo pass finds no real secondary combat weapon (e.g. only Blaster remains while primary
+        // still has ammo), fall back to the non-combo pick so bots keep their primary rather than comboing
+        // into low-DPS Blaster at range.
         Weapon? best = (enemy is not null && wt.ScenarioScoring)
-            ? (PickScenarioWeapon(distBand, enemy, in wt, combo) ?? PickFromPriority(distBand, combo) ?? PickOwned(false, false))
-            : (PickFromPriority(distBand, combo) ?? PickOwned(false, false));
+            ? (PickScenarioWeapon(distBand, enemy, in wt, combo)
+                ?? (combo ? PickScenarioWeapon(distBand, enemy, in wt, combo: false) : null)
+                ?? PickFromPriority(distBand, combo)
+                ?? (combo ? PickFromPriority(distBand, combo: false) : null)
+                ?? PickOwned(false, false))
+            : (PickFromPriority(distBand, combo)
+                ?? (combo ? PickFromPriority(distBand, combo: false) : null)
+                ?? PickOwned(false, false));
 
         if (best is not null)
         {
@@ -1691,7 +1700,10 @@ public sealed partial class BotBrain
 
         Weapon[] arr = cached.Weapons;
         float dist = (enemy.Origin - Bot.Origin).Length();
-        bool enemyAirborne = (enemy.Flags & EntFlags.OnGround) == 0;
+        // Require genuine mid-air flight (vertical motion or elevation above the bot) rather than a bare
+        // !OnGround flag from a tiny step-off or synthetic level test target.
+        bool enemyAirborne = (enemy.Flags & EntFlags.OnGround) == 0
+            && (MathF.Abs(enemy.Velocity.Z) > 40f || (enemy.Origin.Z - Bot.Origin.Z) > 48f);
         bool lowHpEnemy = enemy.Health is > 0f and <= 35f;
         float myStack = Bot.Health + Bot.GetResource(ResourceType.Armor);
         bool tightCloseSelfRisk = dist < 155f && myStack < 85f;
@@ -1704,14 +1716,14 @@ public sealed partial class BotBrain
         {
             Weapon w = arr[i];
             if (!Inventory.ClientHasWeapon(Bot, w, andAmmo: true, complain: false)) continue;
-            if (combo && ReferenceEquals(w, ChosenWeapon)) continue;
+            bool isBlaster = string.Equals(w.NetName, "blaster", StringComparison.OrdinalIgnoreCase);
+            if (combo && (ReferenceEquals(w, ChosenWeapon) || isBlaster)) continue;
             if (wt.TrackAmmoAndReload && ChooseWeaponCheckReload(w)) continue;
 
             // Preserve priority-list rank as the baseline so server custom weapon lists remain respected.
             float score = 100f - i * 4.5f;
             bool isHitscan = (w.SpawnFlags & WeaponFlags.TypeHitscan) != 0;
             bool isSplash = (w.SpawnFlags & WeaponFlags.TypeSplash) != 0;
-            bool isBlaster = string.Equals(w.NetName, "blaster", StringComparison.OrdinalIgnoreCase);
             bool isExplosiveSelfRisk = isSplash && !isBlaster;
 
             if (enemyAirborne)
@@ -1875,7 +1887,9 @@ public sealed partial class BotBrain
         {
             Weapon w = arr[i];
             if (!Inventory.ClientHasWeapon(Bot, w, andAmmo: true, complain: false)) continue;
-            if ((combo && ReferenceEquals(w, ChosenWeapon)) || ChooseWeaponCheckReload(w)) continue;
+            if ((combo && (ReferenceEquals(w, ChosenWeapon)
+                    || string.Equals(w.NetName, "blaster", StringComparison.OrdinalIgnoreCase)))
+                || ChooseWeaponCheckReload(w)) continue;
             return w; // first eligible in priority order wins (QC's ordered list scan)
         }
         return null;
